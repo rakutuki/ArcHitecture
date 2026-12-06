@@ -2,6 +2,8 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later AND MIT -->
 # ArcHitecture-core
 
+**English** | [日本語](README.ja.md)
+
 ![License: LGPL-3.0+ & MIT](https://img.shields.io/badge/license-LGPL--3.0%2B%20%26%20MIT-green)
 ![External libs: 0](https://img.shields.io/badge/external%20libraries-0-brightgreen)
 ![Bundled DLLs: 0](https://img.shields.io/badge/bundled%20DLLs-0-brightgreen)
@@ -103,6 +105,7 @@ It re-structures them for a single environment (AMD Zen 5 + Intel Arc Pro B70, W
 
 ## Documentation
 
+- [日本語 README](README.ja.md)
 - [Build guide](docs/BUILD.md)
 - [Usage and benchmarks](docs/USAGE_AND_BENCHMARKS.md)
 - [Changelog](CHANGELOG.md)
@@ -113,6 +116,8 @@ It re-structures them for a single environment (AMD Zen 5 + Intel Arc Pro B70, W
 - [License](LICENSE)
 
 ## 日本語概要 (Japanese Overview)
+
+詳細版は [README.ja.md](README.ja.md) を参照してください。
 
 **プロジェクト概要**: ArcHitecture-core は、単一の構成に特化した、自己完結型の LLM 推論エンジンです（二層ライセンス: `LGPL-3.0-or-later` と `MIT`）。OpenAI 互換 API（SSE ストリーミング、Tool Calling、Vision）を `:8080` で提供します。
 

@@ -37,7 +37,7 @@ BUNDLE_FILES = (
     "tools/build_pack.py", "tools/prepare_model.py", "tools/audit_zero_deps.py", "tools/package_release.py",
     "config/architec.example.json", "setup.bat", "download_model.bat", "start.bat", "requirements.txt",
     "COPYING", "COPYING.LESSER", "LICENSE", "own/LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md",
-    "README.md", "CHANGELOG.md",
+    "README.md", "README.ja.md", "CHANGELOG.md",
     "docs/BUILD.md", "docs/USAGE_AND_BENCHMARKS.md",
 )
 SRC_EXCLUDE_DIRS = set(azd.SKIP_DIRS) | {"dist", ".venv", "venv", "data", "models"}
