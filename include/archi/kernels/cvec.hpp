@@ -14,6 +14,7 @@ struct Cvec {
     const float* dir = nullptr;
     const float* s = nullptr;
     const int* on = nullptr;
+    const float* req_scale = nullptr;
     int mode = 0;
     int first = 0, last = -1;
     int64_t n_embd = 0, hc = 0;
@@ -25,7 +26,12 @@ struct Cvec {
 
 const Cvec& cvec();
 
-struct CvecTables { const float* dir = nullptr; const float* s = nullptr; const int* on = nullptr; };
+struct CvecTables {
+    const float* dir = nullptr;
+    const float* s = nullptr;
+    const int* on = nullptr;
+    const float* req_scale = nullptr;
+};
 CvecTables cvec_tables();
 
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
@@ -35,6 +41,9 @@ bool cvec_replicate(std::string& err);
 
 void cvec_set_enabled(bool on);
 bool cvec_enabled();
+void cvec_set_scale(float scale);
+float cvec_scale();
+void cvec_bind_scale_ptr(float* dev_scale_ptr);
 
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream);

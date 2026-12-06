@@ -17,6 +17,7 @@ if __package__ in (None, ""):                       # allow `python own/serve/se
     __package__ = "own.serve"
 
 from . import chat_codec as cc
+from . import control_vector as cv
 from . import lang_guard as lg
 from .engine_ipc import EngineDied, EngineStarting, StrataEngine
 from .vision_ipc import ResidentVision, VisionUnavailableError
@@ -186,6 +187,7 @@ class Service:
         self.tok = cc.LockedTokenizer(tok)
         self.ptc = cc.PromptTokenCache(self.tok, maxsize=32)
         self.lang_guard = lg.LangGuardManager(tok, lang_guard_cfg, engine_env=engine_env, cvec_cfg=cvec_cfg)
+        self.cvec = cv.ControlVectorManager(cvec_cfg, engine_env=engine_env)
         if self.lang_guard.cfg.enabled and not self.lang_guard.kill_switched():
             self.lang_guard.warmup(engine)
         self.fifo, self.engine_failure = FifoLock(), None
@@ -230,7 +232,13 @@ class Service:
                     "engine_failure": self.engine_failure, "latency_summary": self._latency_summary(),
                     "keepwarm": dict(self.keepwarm_stats), "prompt_cache": self.ptc.stats(),
                     "vision": self.vision.stats() if hasattr(self.vision, "stats") else None,
-                    "runtime_control": self.lang_guard.metrics(getattr(self.engine, "info", None))}
+                    "runtime_control": self._runtime_control_metrics()}
+
+    def _runtime_control_metrics(self):
+        info = getattr(self.engine, "info", None)
+        rc = self.lang_guard.metrics(info)
+        rc["control_vector"] = self.cvec.metrics(info)
+        return rc
 
     def _latency_summary(self):
         """Ordinary (non-keepwarm) requests in `history` only. Caller holds self.mu."""
@@ -286,11 +294,16 @@ class Service:
                                                 "frequency_penalty", "presence_penalty", "seed", "strata_checkpoint",
                                                 "logit_bias")}
             lg_plan = self.lang_guard.resolve_request(req, messages, thinking, internal_keepwarm=internal_keepwarm)
+            cvec_plan = self.cvec.resolve_request(
+                req, getattr(self.engine, "info", None), internal_keepwarm=internal_keepwarm
+            )
             parser = cc.IncrementalOutputParser(thinking, tools)
             self.fifo.acquire()
             held = True
             if lg_plan is not None and self.lang_guard.ensure_registered(self.engine):
                 sampling.update(lg_plan)
+            if cvec_plan is not None:
+                sampling.update(cvec_plan)
             with self.mu:
                 self.live.update(state="reading", prompt_read=0, prompt_total=len(ids), generated=0, tok_s=0.0)
             yield ("start",)
@@ -617,7 +630,7 @@ class OwnServer(ThreadingHTTPServer):
         self.svc = svc
 
 
-def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None, lang_guard_mode=None):
+def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None, lang_guard_mode=None, cvec_cli=None):
     """engine_kind: "strata" and "architec" (rebrand alias) start the same StrataEngine; "mock" starts no child."""
     tdir = tokenizer or cfg.get("tokenizer")
     root = Path(__file__).resolve().parents[2]
@@ -629,7 +642,8 @@ def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None, lang
     name = cfg.get("model_name") or "default"
     lg_cli = lang_guard_mode if lang_guard_mode is not None else cfg.get("_cli_lang_guard")
     lg_cfg = lg.LangGuardConfig.from_dict(cfg.get("lang_guard"), cli_mode=lg_cli)
-    cvec_cfg = cfg.get("control_vector") if isinstance(cfg.get("control_vector"), dict) else None
+    cv_cli = cvec_cli if cvec_cli is not None else cfg.get("_cli_cvec")
+    cvec_cfg = cv.ControlVectorConfig.from_dict(cfg.get("control_vector"), cli_overrides=cv_cli)
     rbt = cfg.get("reasoning_budget_tokens")
     if isinstance(rbt, float) and rbt.is_integer():
         rbt = int(rbt)
@@ -644,6 +658,7 @@ def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None, lang
     job = WinJob()
     args = conversation_save_args(cfg, list(cfg.get("args", [])))
     args = learned_profile_args(cfg, args)
+    args = cv.control_vector_args(cfg, args, env=cfg.get("env"), cli_overrides=cv_cli)
     v = cfg.get("vision")
     if isinstance(v, dict) and v.get("exe") and "--vision" not in args:
         args.append("--vision")
@@ -685,11 +700,32 @@ def main(argv=None):
     ap.add_argument("--tokenizer")
     ap.add_argument("--keepwarm-s", type=float)
     ap.add_argument("--lang-guard", choices=["off", "auto", "ja"], default=None)
+    ap.add_argument("--cvec-path", default=None)
+    ap.add_argument("--cvec-enabled", choices=["off", "on"], default=None)
+    ap.add_argument("--cvec-scale", type=float, default=None)
+    ap.add_argument("--cvec-mode", choices=["project", "add"], default=None)
+    ap.add_argument("--cvec-dir", default=None)
+    ap.add_argument("--cvec-layers", default=None)
     a = ap.parse_args(argv)
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}
     if a.lang_guard is not None:
         cfg = dict(cfg)
         cfg["_cli_lang_guard"] = a.lang_guard
+    cvec_cli = {
+        k: v
+        for k, v in (
+            ("path", a.cvec_path),
+            ("enabled", a.cvec_enabled),
+            ("default_scale", a.cvec_scale),
+            ("mode", a.cvec_mode),
+            ("dir", a.cvec_dir),
+            ("layers", a.cvec_layers),
+        )
+        if v is not None
+    }
+    if cvec_cli:
+        cfg = dict(cfg)
+        cfg["_cli_cvec"] = cvec_cli
     svc = build_service(cfg, a.engine, a.tokenizer, a.keepwarm_s)
     host, port = a.host or cfg.get("host") or "127.0.0.1", a.port if a.port is not None else int(cfg.get("port", 8080))
     srv = OwnServer((host, port), svc)

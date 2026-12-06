@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "runtime/conversation_memory_win.hpp"
+#include "runtime/runtime_control_b70.hpp"
 #include "runtime/serve_protocol_b70.hpp"
 #include "runtime/serve_loop_b70.hpp"
 #include "runtime/cli_options_b70.hpp"
@@ -1592,10 +1593,14 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     std::string cvec_summary = "0";
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
     if (!o.cvec_files.empty()) {
-        std::string ce;
-        if (!O::load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
-            std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
-            return 2;
+        if (archi_own::rt_ctl::cvec_kill_switched()) {
+            std::fprintf(stderr, "strata generate: control vector disabled by kill-switch (STRATA_CVEC_ENABLE=0 / ARCHI_CVEC_ENABLE=0)\n");
+        } else {
+            std::string ce;
+            if (!O::load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
+                std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
+                return 2;
+            }
         }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {

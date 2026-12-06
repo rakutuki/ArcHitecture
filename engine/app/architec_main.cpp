@@ -342,7 +342,7 @@ struct GenDriverOps : GpuCommonOps {
     ARCHI_FWD_EACH(, archi::core, register_stall_hook, run_stall_hook, session_config_fingerprint, session_model_fingerprint, session_model_inputs, set_tail_skip_rank)
     ARCHI_FWD_EACH(, archi::core, tail_skip_rank, write_expert_profile, parse_logit_bias)
     ARCHI_FWD_EACH(gpu_, archi::gpu, device_pointer, event_query, stream_wait_event, kernels_read_host, kernels_read_registered, pin_reserve_release)
-    ARCHI_FWD_EACH(, archi::kernels, cvec, cvec_set_enabled, kv_q4_bytes_per_head, kv_stream_counters, penalty_rows, qsa_real_shapes, sample_tokens)
+    ARCHI_FWD_EACH(, archi::kernels, cvec, cvec_set_enabled, cvec_set_scale, cvec_bind_scale_ptr, kv_q4_bytes_per_head, kv_stream_counters, penalty_rows, qsa_real_shapes, sample_tokens)
     ARCHI_FWD(cpu_share_setting, archi::prefill::cpu_share_setting)
     ARCHI_FWD(expert_layout, archi::kernels::cpu::expert_layout)
     ARCHI_FWD(logits_selected, archi::program::logits_selection::selected)

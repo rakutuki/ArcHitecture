@@ -533,7 +533,7 @@ inline void print_usage(std::FILE* out = stderr) {
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
-                 "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --cvec-dir per-layer|shared|single:L  per-layer directions (default), shared first layer, or layer L\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -1037,8 +1037,9 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             const std::string d = next("--cvec-dir");
             if (missing) return missing_error();
             if (d == "per-layer") o.cvec_single = -1;
+            else if (d == "shared") o.cvec_single = -2;
             else if (d.rfind("single:", 0) == 0) o.cvec_single = (int) std::strtol(d.c_str() + 7, nullptr, 10);
-            else return fail("--cvec-dir: per-layer or single:L, got '" + d + "'");
+            else return fail("--cvec-dir: per-layer, shared, or single:L, got '" + d + "'");
         }
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {

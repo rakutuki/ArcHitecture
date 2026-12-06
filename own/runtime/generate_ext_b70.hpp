@@ -210,7 +210,9 @@ inline archi_own::kv_grow_b70::ControlVecFileOps make_control_vec_file_ops() {
         out->name = t.name.c_str();
         out->type = static_cast<int32_t>(t.type);
         out->n_elements = t.elements();
-        out->data = reinterpret_cast<const float*>(f->tensor_data(t));
+        const void* ptr = f->tensor_data(t);
+        out->data = reinterpret_cast<const float*>(ptr);
+        out->raw_data = ptr;
         return true;
     };
     return ops;

@@ -84,6 +84,12 @@ def sampling_keys(s):
         brr = s.get("bias_relax_run")
         if brr is not None:
             k.append("bias_relax_run=%d" % max(0, int(brr)))
+    cv = s.get("cvec")
+    if cv is not None:
+        k.append("cvec=%d" % (1 if int(cv) != 0 else 0))
+    cvs = s.get("cvec_scale")
+    if cvs is not None:
+        k.append("cvec_scale=%g" % float(cvs))
     return (" " + " ".join(k)) if k else ""
 
 

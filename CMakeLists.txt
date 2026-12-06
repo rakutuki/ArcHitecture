@@ -442,4 +442,15 @@ if(ARCHI_BUILD_TESTS)
     add_test(NAME archi_lang_guard_test COMMAND archi_lang_guard_test)
     set_tests_properties(archi_lang_guard_test PROPERTIES TIMEOUT 120)
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_cvec_test.cpp")
+    add_executable(archi_cvec_test tests/archi_cvec_test.cpp)
+    target_include_directories(archi_cvec_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(archi_cvec_test PRIVATE archi_prefill archi_kernels_xe archi_core Threads::Threads)
+    target_compile_options(archi_cvec_test PRIVATE -fno-fast-math -ffp-contract=off)
+    add_test(NAME archi_cvec_test COMMAND archi_cvec_test)
+    set_tests_properties(archi_cvec_test PROPERTIES TIMEOUT 120)
+  endif()
 endif()

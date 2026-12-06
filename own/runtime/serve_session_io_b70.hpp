@@ -60,6 +60,7 @@ inline int handle_save_restore(B& b) {
     auto& live_ok = b.live_ok; (void) live_ok;
     auto& checks = b.checks; (void) checks;
     auto& cvec_cached = b.cvec_cached; (void) cvec_cached;
+    auto& cvec_scale_cached = b.cvec_scale_cached; (void) cvec_scale_cached;
     auto& tail_ckpt_len = b.tail_ckpt_len; (void) tail_ckpt_len;
     auto& nan_flush = b.nan_flush; (void) nan_flush;
     auto& check_clock = b.check_clock; (void) check_clock;
@@ -284,6 +285,7 @@ inline int handle_save_restore(B& b) {
                     checks = std::move(image.checkpoints);
                     for (const typename O::ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;
+                    cvec_scale_cached = image.cvec ? 1.0f : 0.0f;
                     live_ok = true;
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones and idle slots go
                         nan_flush = false;

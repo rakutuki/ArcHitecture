@@ -109,6 +109,7 @@ inline int handle_gen_request(BindT& b) {
     auto& live_ok = b.live_ok; (void) live_ok;
     auto& checks = b.checks; (void) checks;
     auto& cvec_cached = b.cvec_cached; (void) cvec_cached;
+    auto& cvec_scale_cached = b.cvec_scale_cached; (void) cvec_scale_cached;
     auto& tail_ckpt_len = b.tail_ckpt_len; (void) tail_ckpt_len;
     auto& nan_flush = b.nan_flush; (void) nan_flush;
     auto& check_clock = b.check_clock; (void) check_clock;
@@ -431,7 +432,22 @@ inline int handle_gen_request(BindT& b) {
             auto starts_with = [&](const std::vector<int32_t>& pre, const std::vector<typename O::ImgKey>& pre_imgs) -> bool {
                 return archi_own::conv_ckpt_b70::starts_with(pre, pre_imgs, ids, n, req_imgs);
             };
-            const bool want_cvec = O::cvec().loaded() ? req_cvec != 0 : true;
+            const bool cvec_loaded = O::cvec().loaded();
+            const bool cvec_kill = archi_own::rt_ctl::cvec_kill_switched();
+            float req_cvec_scale = 0.0f;
+            if (cvec_loaded && !cvec_kill) {
+                if (spec.cvec_scale_set) {
+                    req_cvec_scale = std::isfinite(spec.cvec_scale) ? spec.cvec_scale : 0.0f;
+                    if (req_cvec == 0) req_cvec_scale = 0.0f;
+                } else {
+                    req_cvec_scale = (req_cvec != 0) ? 1.0f : 0.0f;
+                }
+            }
+            const bool want_cvec = cvec_loaded ? (req_cvec_scale != 0.0f) : true;
+            const float want_cvec_scale = cvec_loaded ? req_cvec_scale : 1.0f;
+            const bool cvec_exact_match = (want_cvec == cvec_cached) &&
+                (!cvec_loaded || std::fabs(want_cvec_scale - cvec_scale_cached) <= 1e-6f);
+            const bool cvec_std_scale = !cvec_loaded || !want_cvec || std::fabs(want_cvec_scale - 1.0f) <= 1e-6f;
             // the last request's final commit may still run on the verifier's queue (set_commit_async): everything
             // below reads, restores or zeroes the session from other queues and the host
             if (!ver.wait_commit(err)) {
@@ -495,7 +511,7 @@ inline int handle_gen_request(BindT& b) {
             // prompt again from the start (or from a parked conversation read the other way)
             {
                 const archi_own::conv_ckpt_b70::ResumeChoice rc = archi_own::conv_ckpt_b70::select_resume<typename O::ConvCheckpoint>(
-                    o.prompt_cache > 0, want_cvec == cvec_cached, live_ok, live, live_imgs, checks, ids, n, req_imgs);
+                    o.prompt_cache > 0, cvec_exact_match, live_ok, live, live_imgs, checks, ids, n, req_imgs);
                 resume = rc.resume;
                 from_live = rc.from_live;
             }
@@ -509,7 +525,7 @@ inline int handle_gen_request(BindT& b) {
             {
                 const archi_own::conv_ckpt_b70::SlotChoice<typename O::ConvCheckpoint> sc =
                     archi_own::conv_ckpt_b70::select_slot_source<typename O::ConvCheckpoint>(
-                        o.prompt_cache > 0 && req_imgs.empty() && !multi_gpu && !split_same, resume, want_cvec, bs, ids, n, req_imgs);
+                        o.prompt_cache > 0 && cvec_std_scale && req_imgs.empty() && !multi_gpu && !split_same, resume, want_cvec, bs, ids, n, req_imgs);
                 slot_source = sc.source;
                 slot_tokens = sc.tokens;
                 slot_ck = sc.checkpoint;
@@ -526,14 +542,15 @@ inline int handle_gen_request(BindT& b) {
                                          "tokens but picture %zu (at token %lld) is not the same as when it was saved: it "
                                          "cannot be reused (#2228)\n", (long long) mm.deep, mm.picture, (long long) mm.at);
             }
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            const auto parked = cvec_std_scale ? conversations.best(ids, req_imgs, want_cvec)
+                                               : decltype(conversations.best(ids, req_imgs, want_cvec)){};
             std::optional<typename O::SavedConvT> incoming;
             int64_t in_tokens = 0;
             bool in_live = false;
             const char* in_source = "ram";
             // --conversation-save: a file goes further than the live session and every parked conversation
-            const auto saved = disk.enabled() ? disk.best(ids, req_imgs, want_cvec)
-                                              : typename O::ConvDiskMatch{};
+            const auto saved = (disk.enabled() && cvec_std_scale) ? disk.best(ids, req_imgs, want_cvec)
+                                                                  : typename O::ConvDiskMatch{};
             if (archi_own::conv_ckpt_b70::disk_wins((int64_t) saved.tokens, resume, slot_tokens, (int64_t) parked.tokens)) {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
                 const size_t need = disk.load_bytes(saved.index);
@@ -704,6 +721,7 @@ inline int handle_gen_request(BindT& b) {
                 for (const typename O::ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
                 cvec_cached = donor->cvec;
+                cvec_scale_cached = donor->cvec ? 1.0f : 0.0f;
                 resume = parked.tokens;
                 from_live = false;
                 conversations.count_borrow();
@@ -742,6 +760,7 @@ inline int handle_gen_request(BindT& b) {
                 live_imgs = std::move(incoming->live.imgs);
                 checks = std::move(incoming->checkpoints);
                 cvec_cached = incoming->cvec;
+                cvec_scale_cached = incoming->cvec ? 1.0f : 0.0f;
                 resume = in_tokens;
                 from_live = in_live;
                 // (a layer split captures in full: its K/V is copied from several devices)
@@ -754,12 +773,18 @@ inline int handle_gen_request(BindT& b) {
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
             }
-            if (want_cvec != cvec_cached) {
+            if (want_cvec != cvec_cached || (cvec_loaded && std::fabs(want_cvec_scale - cvec_scale_cached) > 1e-6f)) {
                 live_ok = false;
                 checks.clear();
                 cvec_cached = want_cvec;
+                cvec_scale_cached = want_cvec_scale;
             }
-            if (O::cvec().loaded()) O::cvec_set_enabled(want_cvec);
+            if (cvec_loaded) {
+                if (h_rt_ctl != nullptr) {
+                    archi_own::rt_ctl::set_cvec_scale(h_rt_ctl, want_cvec_scale, O::cvec().mode == 1);
+                }
+                O::cvec_set_scale(want_cvec_scale);
+            }
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const typename O::ConvCheckpoint& c) {

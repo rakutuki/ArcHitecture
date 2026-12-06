@@ -21,6 +21,7 @@
 #include <sycl/sycl.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -53,6 +54,7 @@ struct Tables {
     float* dir = nullptr;
     float* s = nullptr;
     int* on = nullptr;
+    float* req_scale = nullptr;   // Phase 27 (R2): per-request continuous scale (device or host-mapped USM)
 };
 
 // the fused hyper-connection read's gate (fused_gr), so a write done here is bitwise the one it would have folded
@@ -66,6 +68,7 @@ inline sycl::event apply(sycl::queue& q, float* R, int64_t layer, int64_t T, int
     const float* dir = t.dir;
     const float* s_l = t.s;
     const int* on = t.on;
+    const float* req_scale = t.req_scale;
     const int wr = write ? 1 : 0;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> part(sycl::range<1>(kThreads / kWarp), h);
@@ -78,7 +81,8 @@ inline sycl::event apply(sycl::queue& q, float* R, int64_t layer, int64_t T, int
             const int tid = (int) it.get_local_id(1);
             float* r = R + t * r_ld + (int64_t) c * n;
             const float sv = s_l[layer];
-            const bool steer = *on != 0 && sv != 0.0f;   // uniform over the group
+            const float rs_mul = (req_scale != nullptr) ? *req_scale : 1.0f;
+            const bool steer = (*on != 0) && (sv != 0.0f) && (rs_mul != 0.0f);   // uniform over the group
             if (!steer && !wr) return;
             const float* v = dir + layer * n;
             const float w = wr ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
@@ -104,13 +108,16 @@ inline sycl::event apply(sycl::queue& q, float* R, int64_t layer, int64_t T, int
                     if (tid == 0) part[0] = p;
                 }
                 sycl::group_barrier(it.get_group());
-                dot = part[0] * sv;   // s (h . v)
+                dot = part[0] * (sv * rs_mul);   // (s * req_scale) * (h . v)
             }
             for (int k = 0; k < kMaxK; ++k) {
                 const int d = tid + k * kThreads;
                 if (d < n) {
                     float xv = x[k];
-                    if (steer) xv = mode == 0 ? sycl::fma(-dot, v[d], xv) : xv + v[d];
+                    if (steer) {
+                        xv = mode == 0 ? sycl::fma(-dot, v[d], xv)
+                                       : (rs_mul == 1.0f ? (xv + v[d]) : sycl::fma(rs_mul, v[d], xv));
+                    }
                     r[d] = xv;
                 }
             }
@@ -130,11 +137,14 @@ struct Meta {
 class State {
 public:
     bool loaded() const { return meta.home.dir != nullptr; }
-    bool enabled() const { return loaded() && on_host; }
+    bool enabled() const { return loaded() && on_host && scale_host != 0.0f; }
+    float scale() const { return loaded() && on_host ? scale_host : 0.0f; }
 
     Meta meta;
     bool on_host = false;
+    float scale_host = 1.0f;
     std::array<Tables, kMaxDevices> devs{};
+    std::array<float*, kMaxDevices> owned_req_scale{};
     std::vector<float> dir_host, s_host;
 };
 
@@ -150,10 +160,16 @@ template <class Ops>
 inline void free_tables(State& st, Ops& ops) {
     for (int d = 0; d < kMaxDevices; ++d) {
         Tables& t = st.devs[(size_t) d];
-        if (t.dir == nullptr && t.s == nullptr && t.on == nullptr) continue;
+        float*& owned_sc = st.owned_req_scale[(size_t) d];
+        if (t.dir == nullptr && t.s == nullptr && t.on == nullptr && owned_sc == nullptr) {
+            t = Tables{};
+            continue;
+        }
         ops.free(d, t.dir);
         ops.free(d, t.s);
         ops.free(d, t.on);
+        ops.free(d, owned_sc);
+        owned_sc = nullptr;
         t = Tables{};
     }
 }
@@ -165,20 +181,26 @@ inline bool upload_here(State& st, Ops& ops, std::string& err) {
     if (t.dir != nullptr) return true;
     auto& q = ops.queue(d);
     const int flag = st.on_host ? 1 : 0;
+    const float sc = st.scale_host;
     t.dir = sycl::malloc_device<float>(st.dir_host.size(), q.get_device(), q.get_context());
     t.s = sycl::malloc_device<float>(st.s_host.size(), q.get_device(), q.get_context());
     t.on = sycl::malloc_device<int>(1, q.get_device(), q.get_context());
-    if (!t.dir || !t.s || !t.on) {
+    t.req_scale = sycl::malloc_device<float>(1, q.get_device(), q.get_context());
+    if (!t.dir || !t.s || !t.on || !t.req_scale) {
         err = "control vector: device allocation failed";
         ops.free(d, t.dir);
         ops.free(d, t.s);
         ops.free(d, t.on);
+        ops.free(d, t.req_scale);
         t = Tables{};
+        st.owned_req_scale[(size_t) d] = nullptr;
         return false;
     }
+    st.owned_req_scale[(size_t) d] = t.req_scale;
     q.memcpy(t.dir, st.dir_host.data(), st.dir_host.size() * sizeof(float));
     q.memcpy(t.s, st.s_host.data(), st.s_host.size() * sizeof(float));
     q.memcpy(t.on, &flag, sizeof(int));
+    q.memcpy(t.req_scale, &sc, sizeof(float));
     ops.finish_queue(d, q);
     return true;
 }
@@ -204,6 +226,7 @@ inline bool upload(State& st, Ops& ops, const std::vector<float>& dir, const std
     st.dir_host = dir;
     st.s_host = s;
     st.on_host = true;
+    st.scale_host = 1.0f;
     if (!detail::upload_here(st, ops, err)) return false;
     const Tables& t = detail::here(st, ops.current_device());
     st.meta.home = t;
@@ -223,6 +246,18 @@ inline bool replicate(State& st, Ops& ops, std::string& err) {
     return !st.loaded() || detail::upload_here(st, ops, err);
 }
 
+/// Bind an external device-visible 4-byte scale pointer (e.g. host-mapped RuntimeControlState::cvec_scale)
+/// for the current device BEFORE SYCL graph capture. Passing nullptr restores the owned device buffer.
+template <class Ops>
+inline void bind_scale_ptr(State& st, Ops& ops, float* dev_scale_ptr) {
+    if (!st.loaded()) return;
+    const int d = ops.current_device();
+    Tables& t = detail::here(st, d);
+    if (t.dir == nullptr) return;
+    t.req_scale = (dev_scale_ptr != nullptr) ? dev_scale_ptr : st.owned_req_scale[(size_t) d];
+    if (st.meta.home.dir == t.dir) st.meta.home.req_scale = t.req_scale;
+}
+
 /// The per-request switch, on every device that holds the vector.
 template <class Ops>
 inline void set_enabled(State& st, Ops& ops, bool on) {
@@ -234,6 +269,32 @@ inline void set_enabled(State& st, Ops& ops, bool on) {
         ops.wait(d, ops.queue(d).memcpy(st.devs[(size_t) d].on, &v, sizeof(int)), "cvec_set_enabled");
     }
     st.on_host = on;
+}
+
+/// Phase 27 (R2): continuous per-request scale update. Devices bound to host-mapped RuntimeControlState::cvec_scale
+/// need zero GPU synchronization or memcpy (their `on` stays 1 and `rs_mul == 0.0f` disables steering).
+template <class Ops>
+inline void set_scale(State& st, Ops& ops, float scale) {
+    if (!st.loaded()) return;
+    if (!std::isfinite(scale)) scale = 0.0f;
+    const bool want_on = (scale != 0.0f);
+    for (int d = 0; d < kMaxDevices; ++d) {
+        Tables& t = st.devs[(size_t) d];
+        if (t.dir == nullptr) continue;
+        const bool ext_bound = (t.req_scale != nullptr && t.req_scale != st.owned_req_scale[(size_t) d]);
+        if (ext_bound) continue;   // host already updated mapped RuntimeControlState::cvec_scale
+        const int v = want_on ? 1 : 0;
+        const bool need_on = (want_on != st.on_host);
+        const bool need_sc = (scale != st.scale_host);
+        if (!need_on && !need_sc) continue;
+        ops.finish(d);
+        if (need_on && t.on != nullptr)
+            ops.wait(d, ops.queue(d).memcpy(t.on, &v, sizeof(int)), "cvec_set_scale_on");
+        if (need_sc && t.req_scale != nullptr)
+            ops.wait(d, ops.queue(d).memcpy(t.req_scale, &scale, sizeof(float)), "cvec_set_scale");
+    }
+    st.on_host = want_on;
+    st.scale_host = scale;
 }
 
 }  // namespace own::cvec_b70

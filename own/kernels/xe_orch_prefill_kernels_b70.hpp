@@ -126,7 +126,8 @@ inline void gr_write_cvec_norm_rs(Queue q, const Tables& tb, int64_t n_embd, int
                                   const float* inj, int64_t inj_ld, int64_t layer, const float* w, float eps, float* rs_out, uint16_t* xn16,
                                   int64_t T, uint16_t* xn16_lo) {
     if (tb.dir == nullptr || n_embd != N || hc != HC) throw DeviceError("gr_write_cvec_norm_rs: no control vector");
-    pe::gr_write_cvec_norm_rs_b70(q, R, bo, inj, inj_ld, layer, tb.dir, tb.s, tb.on, mode, w, eps, rs_out, xn16, T, xn16_lo);
+    pe::gr_write_cvec_norm_rs_b70(q, R, bo, inj, inj_ld, layer, tb.dir, tb.s, tb.on, mode, w, eps, rs_out, xn16, T, xn16_lo,
+                                  tb.req_scale);
 }
 inline void gr_write(Queue q, float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T) { pe::gr_write_b70(q, R, bo, inj, inj_ld, T); }
 inline void gr_broadcast(Queue q, const float* e, float* R, int64_t T) {

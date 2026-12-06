@@ -38,7 +38,14 @@ inline bool replicate(Ops& ops, std::string& err) { return own_cv::replicate(g_s
 template <class Ops>
 inline void set_enabled(Ops& ops, bool on) { own_cv::set_enabled(g_state, ops, on); }
 
+template <class Ops>
+inline void set_scale(Ops& ops, float scale) { own_cv::set_scale(g_state, ops, scale); }
+
+template <class Ops>
+inline void bind_scale_ptr(Ops& ops, float* dev_scale_ptr) { own_cv::bind_scale_ptr(g_state, ops, dev_scale_ptr); }
+
 inline bool enabled() { return g_state.enabled(); }
+inline float scale() { return g_state.scale(); }
 
 /// The public view (the engine's Cvec) of the state: the uploading device's pointers and the loader's meta.
 template <class V>
@@ -47,6 +54,7 @@ inline void fill_view(V& v) {
     v.dir = m.home.dir;
     v.s = m.home.s;
     v.on = m.home.on;
+    v.req_scale = m.home.req_scale;
     v.mode = m.mode;
     v.first = m.first;
     v.last = m.last;

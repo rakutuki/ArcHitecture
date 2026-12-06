@@ -349,6 +349,16 @@ inline int run_serve_mode(B& b) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             return true;
         };
+        if (O::cvec().loaded()) {
+            std::string rt_err;
+            if (!ensure_rt_ctl(rt_err)) {
+                std::fprintf(stderr, "strata serve: %s\n", rt_err.c_str());
+                return 1;
+            }
+            const typename O::OnDeviceT on_c(hist_dev);
+            archi_own::rt_ctl::set_cvec_scale(h_rt_ctl, 1.0f, O::cvec().mode == 1);
+            O::cvec_bind_scale_ptr(&m_rt_ctl->cvec_scale);
+        }
         typename O::VerifierT ver;
         typename O::VerifyHitsT vh;
         vh.d_res = thits.d_res;
@@ -771,6 +781,7 @@ inline int run_serve_mode(B& b) {
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
+        float cvec_scale_cached = 1.0f;   // Phase 27 (R2): continuous scale cached in live session/checkpoints
         // ---- parked conversations (--conversation-cache-mib, upstream ccc660b-cecf697): when a request continues
         // another conversation than the live one, the live one's K/V, running state and checkpoints are copied to
         // host RAM first, and a parked one whose tokens start the request is put back instead of read again.  Saved
@@ -2601,6 +2612,7 @@ inline int run_serve_mode(B& b) {
                     decltype(live_ok)& live_ok;
                     decltype(checks)& checks;
                     decltype(cvec_cached)& cvec_cached;
+                    decltype(cvec_scale_cached)& cvec_scale_cached;
                     decltype(tail_ckpt_len)& tail_ckpt_len;
                     decltype(nan_flush)& nan_flush;
                     decltype(check_clock)& check_clock;
@@ -2611,7 +2623,7 @@ inline int run_serve_mode(B& b) {
                     decltype(kvg_ensure)& kvg_ensure;
                     decltype(session_identity)& session_identity;
                     decltype(err)& err;
-                } bind_ServeIoBind{cmd, o, g, ss, mtp, ver, stages, multi_gpu, use_mtp, live, live_imgs, live_ok, checks, cvec_cached, tail_ckpt_len, nan_flush, check_clock, bs, conversations, disk, adapt_quiesce, kvg_ensure, session_identity, err};
+                } bind_ServeIoBind{cmd, o, g, ss, mtp, ver, stages, multi_gpu, use_mtp, live, live_imgs, live_ok, checks, cvec_cached, cvec_scale_cached, tail_ckpt_len, nan_flush, check_clock, bs, conversations, disk, adapt_quiesce, kvg_ensure, session_identity, err};
                 if (archi_own::serve_session_io_b70::handle_save_restore<O>(bind_ServeIoBind) != 0) return 1;
                 continue;
             }
@@ -2677,6 +2689,7 @@ inline int run_serve_mode(B& b) {
                     decltype(live_ok)& live_ok;
                     decltype(checks)& checks;
                     decltype(cvec_cached)& cvec_cached;
+                    decltype(cvec_scale_cached)& cvec_scale_cached;
                     decltype(tail_ckpt_len)& tail_ckpt_len;
                     decltype(nan_flush)& nan_flush;
                     decltype(check_clock)& check_clock;
@@ -2773,7 +2786,7 @@ inline int run_serve_mode(B& b) {
                     decltype(h_rt_ctl)& h_rt_ctl;
                     decltype(m_rt_ctl)& m_rt_ctl;
                     decltype(ensure_rt_ctl)& ensure_rt_ctl;
-                } bind_ServeReqBind{cmd, line, o, g, K, n_vocab, ss, main_cs, d_mrope, mrope_host, mrope_identity, xcache, srcp, src, pool, profile, host_res, logits, fill_tmp, err, stages, multi_gpu, n_stages, use_mtp, mtp, slot_mtp, ver, ver_b, sp, prefill_helper_src, req_imgs, row_ptr, remote_experts, drive, split_drive, split_drive_b, win_pool_fn, win_pool_user, stage_ver, stage_ver_p, pipe, PV, PSD, pl_mtp_ev, pl_mtp_live, pl_nf, pl_snaps, pl_snap_ok, pl_snap_overlap, pl_prepare, pl_drain, pl_stream, live, live_imgs, live_ok, checks, cvec_cached, tail_ckpt_len, nan_flush, check_clock, conversations, conv_stages, disk, park_current, checkpoint_at, nonfinite_hit, snapshot_validate, kvg, kvg_ensure, kvg_trim, lend_slots, lend_slots_of, lend_bytes, lend_bytes_of, lend_first, lend_first_now, st_lend_first, res_upload, sync_no_pcie, pcie_num_of, bs, batch_mtp, batch_on, batch_step, copy_to_slot, copy_from_slot, admit_slot, admit_max_new, pump, in_prompt_read, in_queue, stop_req, adapt_ctl, adapt_auto, adapt_period, adapt_swaps_n, adapt_quiesce, adapt_tick, apply_pending, a_arena, a_batch, a_gap, a_inline, a_pl_settle, a_wait, ajob, pcie_move_decided, routed_seen, routing, sr_cost, nf_hit, nf_prompt_windows, d_hist, hist_dev, hist_stage, img_rows, imgs_below, finish_staged, part_at, part_mu, part_next, pp_reached, pp_t0, pp_tail_saved, pp_total, helper_blobs_before, helper_bytes_before, kImagePad, kPenaltyWindowCap, sfx, S, S_mtp, adapt, adapt_sync_n, cur, main_stream, pcie_split_ptr, pending, pending_age, policy, pp_from, pp_next_check, rounds, short_read_off_once, split_same, st_lend_first_now, tr, trace, wset, bias_registry, h_rt_ctl, m_rt_ctl, ensure_rt_ctl};
+                } bind_ServeReqBind{cmd, line, o, g, K, n_vocab, ss, main_cs, d_mrope, mrope_host, mrope_identity, xcache, srcp, src, pool, profile, host_res, logits, fill_tmp, err, stages, multi_gpu, n_stages, use_mtp, mtp, slot_mtp, ver, ver_b, sp, prefill_helper_src, req_imgs, row_ptr, remote_experts, drive, split_drive, split_drive_b, win_pool_fn, win_pool_user, stage_ver, stage_ver_p, pipe, PV, PSD, pl_mtp_ev, pl_mtp_live, pl_nf, pl_snaps, pl_snap_ok, pl_snap_overlap, pl_prepare, pl_drain, pl_stream, live, live_imgs, live_ok, checks, cvec_cached, cvec_scale_cached, tail_ckpt_len, nan_flush, check_clock, conversations, conv_stages, disk, park_current, checkpoint_at, nonfinite_hit, snapshot_validate, kvg, kvg_ensure, kvg_trim, lend_slots, lend_slots_of, lend_bytes, lend_bytes_of, lend_first, lend_first_now, st_lend_first, res_upload, sync_no_pcie, pcie_num_of, bs, batch_mtp, batch_on, batch_step, copy_to_slot, copy_from_slot, admit_slot, admit_max_new, pump, in_prompt_read, in_queue, stop_req, adapt_ctl, adapt_auto, adapt_period, adapt_swaps_n, adapt_quiesce, adapt_tick, apply_pending, a_arena, a_batch, a_gap, a_inline, a_pl_settle, a_wait, ajob, pcie_move_decided, routed_seen, routing, sr_cost, nf_hit, nf_prompt_windows, d_hist, hist_dev, hist_stage, img_rows, imgs_below, finish_staged, part_at, part_mu, part_next, pp_reached, pp_t0, pp_tail_saved, pp_total, helper_blobs_before, helper_bytes_before, kImagePad, kPenaltyWindowCap, sfx, S, S_mtp, adapt, adapt_sync_n, cur, main_stream, pcie_split_ptr, pending, pending_age, policy, pp_from, pp_next_check, rounds, short_read_off_once, split_same, st_lend_first_now, tr, trace, wset, bias_registry, h_rt_ctl, m_rt_ctl, ensure_rt_ctl};
                 if (archi_own::serve_request_driver_b70::handle_gen_request<O>(bind_ServeReqBind) != 0) return 1;
             }
         }

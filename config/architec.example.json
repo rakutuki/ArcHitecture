@@ -61,6 +61,14 @@
     "whitelist_conversation_chars": true,
     "relax_consecutive_hits": 3
   },
+  "control_vector": {
+    "enabled": false,
+    "path": "",
+    "mode": "project",
+    "dir": "per-layer",
+    "layers": [4, 44],
+    "default_scale": 1.0
+  },
   "vision": {
     "exe": "build/architec-vision.exe",
     "mmproj": "data/models/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",

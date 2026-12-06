@@ -31,10 +31,50 @@ struct ControlVecSpec {
 
 struct ControlVecTensorInfo {
     const char* name = nullptr;
-    int32_t type = 0;         // 0 == f32
+    int32_t type = 0;         // 0 == f32, 1 == f16, 30 == bf16
     uint64_t n_elements = 0;
     const float* data = nullptr;
+    const void* raw_data = nullptr;   // optional raw bytes for f16/bf16 (nullptr keeps legacy f32-only contract)
 };
+
+namespace detail {
+
+inline float cvec_f16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int e = -14;
+            while ((m & 0x0400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline float cvec_bf16_to_f32(uint16_t b) {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+}  // namespace detail
 
 struct ControlVecFileOps {
     void* (*open_file)(const char* path, std::string* err, void* ctx) = nullptr;
@@ -169,17 +209,49 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                 if (tname.rfind("direction.", 0) != 0) continue;
                 const long l = std::strtol(tname.c_str() + 10, nullptr, 10);
                 if (l < 1 || l >= L) continue;  // layer 0 has no vector; past the model is ignored, as in llama.cpp
-                if (t.type != 0 || t.n_elements != static_cast<uint64_t>(N)) {
+                const bool supported_type =
+                    (t.type == 0) ||
+                    ((t.type == 1 || t.type == 30) && t.raw_data != nullptr);
+                if (!supported_type || t.n_elements != static_cast<uint64_t>(N)) {
                     err = path + ": " + tname + " must be " + std::to_string(static_cast<long long>(N)) + " f32";
                     return false;
                 }
-                const float* src = t.data;
-                if (src == nullptr) {
+                const void* raw_ptr = t.raw_data != nullptr ? t.raw_data : static_cast<const void*>(t.data);
+                if (raw_ptr == nullptr) {
                     err = path + ": " + tname + " has null tensor data";
                     return false;
                 }
+                std::vector<float> tmp(static_cast<size_t>(N));
+                bool all_finite = std::isfinite(scale);
+                if (t.type == 0) {
+                    const float* src = static_cast<const float*>(raw_ptr);
+                    for (int64_t j = 0; j < N; ++j) {
+                        const float v = src[j];
+                        if (!std::isfinite(v)) { all_finite = false; break; }
+                        tmp[static_cast<size_t>(j)] = scale * v;
+                    }
+                } else if (t.type == 1) {
+                    const uint16_t* src = static_cast<const uint16_t*>(raw_ptr);
+                    for (int64_t j = 0; j < N; ++j) {
+                        const float v = detail::cvec_f16_to_f32(src[j]);
+                        if (!std::isfinite(v)) { all_finite = false; break; }
+                        tmp[static_cast<size_t>(j)] = scale * v;
+                    }
+                } else {
+                    const uint16_t* src = static_cast<const uint16_t*>(raw_ptr);
+                    for (int64_t j = 0; j < N; ++j) {
+                        const float v = detail::cvec_bf16_to_f32(src[j]);
+                        if (!std::isfinite(v)) { all_finite = false; break; }
+                        tmp[static_cast<size_t>(j)] = scale * v;
+                    }
+                }
+                if (!all_finite) {
+                    std::fprintf(stderr, "strata generate: control vector warning: skipping non-finite layer %ld in %s\n",
+                                 l, path.c_str());
+                    continue;
+                }
                 for (int64_t j = 0; j < N; ++j) {
-                    data[static_cast<size_t>(l * N + j)] += scale * src[j];
+                    data[static_cast<size_t>(l * N + j)] += tmp[static_cast<size_t>(j)];
                 }
                 have[static_cast<size_t>(l)] = true;
                 ++found;
@@ -196,8 +268,24 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
 
     const int first = cvec_first <= 0 ? 1 : cvec_first;
     const int last = (cvec_last <= 0 || cvec_last >= L) ? static_cast<int>(L) - 1 : cvec_last;
-    const int single = cvec_mode == 0 ? cvec_single : -1;
-    if (single >= 0 && (single >= L || !have[static_cast<size_t>(single)])) {
+    int single = cvec_mode == 0 ? cvec_single : -1;
+    if (cvec_single == -2) {
+        // --cvec-dir shared: pick the first available direction layer (preferring [first..last])
+        int picked = -1;
+        for (int64_t l = first; l <= last; ++l) {
+            if (have[static_cast<size_t>(l)]) { picked = static_cast<int>(l); break; }
+        }
+        if (picked < 0) {
+            for (int64_t l = 1; l < L; ++l) {
+                if (have[static_cast<size_t>(l)]) { picked = static_cast<int>(l); break; }
+            }
+        }
+        if (picked < 0) {
+            err = "--cvec-dir shared: the vector has no valid direction layer";
+            return false;
+        }
+        single = picked;
+    } else if (single >= 0 && (single >= L || !have[static_cast<size_t>(single)])) {
         err = "--cvec-dir single:" + std::to_string(single) + ": the vector has no direction for that layer";
         return false;
     }
@@ -207,16 +295,26 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
     std::vector<std::vector<float>> layers(static_cast<size_t>(L));
     std::vector<uint8_t> active(static_cast<size_t>(L), 0);
     int steered = 0;
+    constexpr double kMinNorm = 1e-12;
 
     for (int64_t l = first; l <= last; ++l) {
         const int64_t src = single >= 0 ? single : l;
         if (!have[static_cast<size_t>(src)]) continue;
         const float* d = data.data() + static_cast<size_t>(src * N);
+        double nrm2 = 0.0;
+        bool finite_ok = true;
+        for (int64_t j = 0; j < N; ++j) {
+            const double dj = static_cast<double>(d[j]);
+            if (!std::isfinite(dj)) { finite_ok = false; break; }
+            nrm2 += dj * dj;
+        }
+        const double nrm = finite_ok ? std::sqrt(nrm2) : 0.0;
+        if (!finite_ok || !std::isfinite(nrm) || nrm < kMinNorm) {
+            std::fprintf(stderr, "strata generate: control vector warning: skipping zero/non-finite layer %lld (norm=%.3e)\n",
+                         static_cast<long long>(l), nrm);
+            continue;
+        }
         if (cvec_mode == 0) {
-            double nrm = 0.0;
-            for (int64_t j = 0; j < N; ++j) nrm += static_cast<double>(d[j]) * d[j];
-            nrm = std::sqrt(nrm);
-            if (nrm <= 0.0) continue;
             s[static_cast<size_t>(l)] = static_cast<float>(nrm);
             for (int64_t j = 0; j < N; ++j) {
                 dir[static_cast<size_t>(l * N + j)] = static_cast<float>(d[j] / nrm);
@@ -248,9 +346,12 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
     out.summary = std::string(cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" +
                   std::to_string(last) + (single >= 0 ? ":single" + std::to_string(single) : "");
 
-    // the line llama.cpp's patched build prints, so a log shows the same thing
-    std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
-                 cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
+    const float log_scale = cvec_files.empty() ? 1.0f : cvec_files.front().scale;
+    // compatible with llama.cpp / Strata control-vector startup log
+    std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered), scale = %.3f\n",
+                 cvec_mode == 0 ? "project" : "add",
+                 cvec_single == -2 ? "shared" : (single >= 0 ? "single" : "per-layer"),
+                 first, last, steered, log_scale);
     return true;
 }
 

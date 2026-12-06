@@ -400,7 +400,8 @@ inline sycl::event gr_write_norm_rs_b70(sycl::queue& q, float* R, const float* b
 // (device int); mode: 0 = projection, else additive.  The caller has checked that a vector is loaded.
 inline sycl::event gr_write_cvec_norm_rs_b70(sycl::queue& q, float* R, const float* bo, const float* inj_in, int64_t inj_ld, int64_t layer,
                                              const float* dir_tab, const float* s_l, const int* on, int mode, const float* w, float eps,
-                                             float* rs_out, uint16_t* xn16, int64_t T, uint16_t* xn16_lo) {
+                                             float* rs_out, uint16_t* xn16, int64_t T, uint16_t* xn16_lo,
+                                             const float* req_scale = nullptr) {
     if (T <= 0) return sycl::event();
     constexpr int PER = (kN + 255) / 256;
     const float* inj = inj_in;
@@ -418,7 +419,8 @@ inline sycl::event gr_write_cvec_norm_rs_b70(sycl::queue& q, float* R, const flo
             float* r = R + row * kN;
             const float sc = 2.0f * detail::sigm(inj[t * inj_ld + c] / (float) kHC);
             const float sv = s_l[layer];
-            const bool steer = *on != 0 && sv != 0.0f;   // uniform over the group
+            const float rs_mul = (req_scale != nullptr) ? *req_scale : 1.0f;
+            const bool steer = (*on != 0) && (sv != 0.0f) && (rs_mul != 0.0f);   // uniform over the group
             float x[PER];
             float dot = 0.0f;
             int k = 0;
@@ -437,13 +439,16 @@ inline sycl::event gr_write_cvec_norm_rs_b70(sycl::queue& q, float* R, const flo
                     if (tid == 0) part[0] = p;
                 }
                 sycl::group_barrier(it.get_group());
-                dot = part[0] * sv;
+                dot = part[0] * (sv * rs_mul);
             }
             float ss = 0.0f;
             k = 0;
             for (int d = tid; d < kN; d += 256, ++k) {   // the update, then gr_norm_rs's sum of squares
                 float xv = x[k];
-                if (steer) xv = mode == 0 ? sycl::fma(-dot, dir[d], xv) : xv + dir[d];
+                if (steer) {
+                    xv = mode == 0 ? sycl::fma(-dot, dir[d], xv)
+                                   : (rs_mul == 1.0f ? (xv + dir[d]) : sycl::fma(rs_mul, dir[d], xv));
+                }
                 r[d] = xv;
                 x[k] = xv;
                 ss += xv * xv;
