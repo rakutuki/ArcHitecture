@@ -27,6 +27,7 @@ struct SamplerParams {
     bool greedy = false;
     const float* logit_bias = nullptr;
     bool gumbel = false;
+    float bias_scale = 1.0f;
 };
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -34,6 +35,10 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 
 void sample_greedy_prob_map(const float* logits, int n_rows, int n_vocab, const int32_t* sub_to_id, int32_t* ids_out,
                             float* probs_out, void* stream);
+
+void sample_greedy_prob_map_biased(const float* logits, int n_rows, int n_vocab, const int32_t* sub_to_id,
+                                   const float* logit_bias, const float* bias_scale_ptr,
+                                   int32_t* ids_out, float* probs_out, void* stream);
 
 size_t coupled_draft_scratch_bytes(int nv);
 

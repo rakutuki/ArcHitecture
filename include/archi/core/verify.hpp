@@ -129,6 +129,13 @@ public:
 
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
 
+    const float* logit_bias_device() const { return logit_bias_host_.empty() ? nullptr : logit_bias_device_; }
+
+    void set_bias_scale(float s) {
+        sampling_.bias_scale = s;
+        archi::runtime::verify_forward_next(next_, [&](auto& n) { n.set_sampling(sampling_); });
+    }
+
     void set_history(const int32_t* history, int history_len) {
         hist_d_ = history;
         hist_len_ = history_len;

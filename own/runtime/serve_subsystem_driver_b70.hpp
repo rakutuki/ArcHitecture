@@ -37,6 +37,8 @@
 #include "runtime/batch_scheduler_b70.hpp"
 #include "runtime/cli_options_b70.hpp"
 #include "runtime/conv_checkpoint_b70.hpp"
+#include "runtime/lang_guard_b70.hpp"
+#include "runtime/runtime_control_b70.hpp"
 #include "runtime/serve_loop_b70.hpp"
 #include "runtime/serve_protocol_b70.hpp"
 #include "runtime/serve_request_driver_b70.hpp"
@@ -315,6 +317,38 @@ inline int run_serve_mode(B& b) {
             std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
             return 1;
         }
+        // Phase 26 (R3/R2): lazy 64-byte mapped runtime control block (0 B allocated while OFF) + bias group registry
+        archi_own::lang_guard::BiasGroupRegistry bias_registry;
+        archi_own::rt_ctl::RuntimeControlState* h_rt_ctl = nullptr;
+        archi_own::rt_ctl::RuntimeControlState* m_rt_ctl = nullptr;
+        struct RtCtlGuard {
+            archi_own::rt_ctl::RuntimeControlState*& hp;
+            int dev;
+            ~RtCtlGuard() {
+                if (hp != nullptr) {
+                    const typename O::OnDeviceT on_c(dev);
+                    O::gpu_free(hp);
+                    hp = nullptr;
+                }
+            }
+        } rt_ctl_guard{h_rt_ctl, hist_dev};
+        auto ensure_rt_ctl = [&](std::string& rerr) -> bool {
+            if (h_rt_ctl != nullptr && m_rt_ctl != nullptr) return true;
+            const typename O::OnDeviceT on_c(hist_dev);
+            void* hp = nullptr;
+            void* mp = nullptr;
+            if (!O::gpu_alloc_host(&hp, sizeof(archi_own::rt_ctl::RuntimeControlState)) ||
+                !O::gpu_device_pointer(&mp, hp)) {
+                if (hp != nullptr) O::gpu_free(hp);
+                rerr = "runtime_control: mapped state allocation failed";
+                return false;
+            }
+            h_rt_ctl = static_cast<archi_own::rt_ctl::RuntimeControlState*>(hp);
+            m_rt_ctl = static_cast<archi_own::rt_ctl::RuntimeControlState*>(mp);
+            *h_rt_ctl = archi_own::rt_ctl::RuntimeControlState{};
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            return true;
+        };
         typename O::VerifierT ver;
         typename O::VerifyHitsT vh;
         vh.d_res = thits.d_res;
@@ -1764,6 +1798,9 @@ inline int run_serve_mode(B& b) {
             info.batch_slots = o.batch;
             info.batch_groups = o.batch > 0 ? o.batch_groups : 1;
             info.slot_cache = o.batch > 0 && o.prompt_cache > 0 ? 1 : 0;
+            info.rt_ctl = 1;
+            info.bias_def = 1;
+            info.cvec_loaded = O::cvec().loaded() ? 1 : 0;
             info.experts_ram = experts_ram;
             info.igc_workaround = igc_workaround.c_str();
             info.engine = O::engine_version();
@@ -2520,6 +2557,33 @@ inline int run_serve_mode(B& b) {
             // (fingerprint file, state capture, file flush, rename + folder flush, validation, device transfer):
             // that step is allowed <seconds> (session_phase_limit_s) by the watchdog and by the server, no more.
             // (A verifier commit that fails before the command still answers ERR and exits, as for a request.)
+            if (cmd.kind == archi_own::serve_proto::CommandKind::BiasDef) {
+                std::string grp_name, berr;
+                size_t cnt = 0;
+                if (bias_registry.define_group(cmd.text, n_vocab, grp_name, cnt, berr)) {
+                    std::fprintf(stdout, "OK bias_def %s %zu\n", grp_name.c_str(), cnt);
+                } else {
+                    std::fputs(archi_own::serve_proto::format_err(berr).c_str(), stdout);
+                }
+                std::fflush(stdout);
+                continue;
+            }
+            if (cmd.kind == archi_own::serve_proto::CommandKind::BiasMeta) {
+                std::string berr;
+                if (bias_registry.define_meta(cmd.text, n_vocab, berr)) {
+                    std::fputs("OK bias_meta\n", stdout);
+                } else {
+                    std::fputs(archi_own::serve_proto::format_err(berr).c_str(), stdout);
+                }
+                std::fflush(stdout);
+                continue;
+            }
+            if (cmd.kind == archi_own::serve_proto::CommandKind::BiasClear) {
+                bias_registry.clear();
+                std::fputs("OK bias_clear\n", stdout);
+                std::fflush(stdout);
+                continue;
+            }
             if (cmd.kind == archi_own::serve_proto::CommandKind::Save ||
                 cmd.kind == archi_own::serve_proto::CommandKind::Restore) {
                 struct ServeIoBind {
@@ -2705,7 +2769,11 @@ inline int run_serve_mode(B& b) {
                     decltype(tr)& tr;
                     decltype(trace)& trace;
                     decltype(wset)& wset;
-                } bind_ServeReqBind{cmd, line, o, g, K, n_vocab, ss, main_cs, d_mrope, mrope_host, mrope_identity, xcache, srcp, src, pool, profile, host_res, logits, fill_tmp, err, stages, multi_gpu, n_stages, use_mtp, mtp, slot_mtp, ver, ver_b, sp, prefill_helper_src, req_imgs, row_ptr, remote_experts, drive, split_drive, split_drive_b, win_pool_fn, win_pool_user, stage_ver, stage_ver_p, pipe, PV, PSD, pl_mtp_ev, pl_mtp_live, pl_nf, pl_snaps, pl_snap_ok, pl_snap_overlap, pl_prepare, pl_drain, pl_stream, live, live_imgs, live_ok, checks, cvec_cached, tail_ckpt_len, nan_flush, check_clock, conversations, conv_stages, disk, park_current, checkpoint_at, nonfinite_hit, snapshot_validate, kvg, kvg_ensure, kvg_trim, lend_slots, lend_slots_of, lend_bytes, lend_bytes_of, lend_first, lend_first_now, st_lend_first, res_upload, sync_no_pcie, pcie_num_of, bs, batch_mtp, batch_on, batch_step, copy_to_slot, copy_from_slot, admit_slot, admit_max_new, pump, in_prompt_read, in_queue, stop_req, adapt_ctl, adapt_auto, adapt_period, adapt_swaps_n, adapt_quiesce, adapt_tick, apply_pending, a_arena, a_batch, a_gap, a_inline, a_pl_settle, a_wait, ajob, pcie_move_decided, routed_seen, routing, sr_cost, nf_hit, nf_prompt_windows, d_hist, hist_dev, hist_stage, img_rows, imgs_below, finish_staged, part_at, part_mu, part_next, pp_reached, pp_t0, pp_tail_saved, pp_total, helper_blobs_before, helper_bytes_before, kImagePad, kPenaltyWindowCap, sfx, S, S_mtp, adapt, adapt_sync_n, cur, main_stream, pcie_split_ptr, pending, pending_age, policy, pp_from, pp_next_check, rounds, short_read_off_once, split_same, st_lend_first_now, tr, trace, wset};
+                    decltype(bias_registry)& bias_registry;
+                    decltype(h_rt_ctl)& h_rt_ctl;
+                    decltype(m_rt_ctl)& m_rt_ctl;
+                    decltype(ensure_rt_ctl)& ensure_rt_ctl;
+                } bind_ServeReqBind{cmd, line, o, g, K, n_vocab, ss, main_cs, d_mrope, mrope_host, mrope_identity, xcache, srcp, src, pool, profile, host_res, logits, fill_tmp, err, stages, multi_gpu, n_stages, use_mtp, mtp, slot_mtp, ver, ver_b, sp, prefill_helper_src, req_imgs, row_ptr, remote_experts, drive, split_drive, split_drive_b, win_pool_fn, win_pool_user, stage_ver, stage_ver_p, pipe, PV, PSD, pl_mtp_ev, pl_mtp_live, pl_nf, pl_snaps, pl_snap_ok, pl_snap_overlap, pl_prepare, pl_drain, pl_stream, live, live_imgs, live_ok, checks, cvec_cached, tail_ckpt_len, nan_flush, check_clock, conversations, conv_stages, disk, park_current, checkpoint_at, nonfinite_hit, snapshot_validate, kvg, kvg_ensure, kvg_trim, lend_slots, lend_slots_of, lend_bytes, lend_bytes_of, lend_first, lend_first_now, st_lend_first, res_upload, sync_no_pcie, pcie_num_of, bs, batch_mtp, batch_on, batch_step, copy_to_slot, copy_from_slot, admit_slot, admit_max_new, pump, in_prompt_read, in_queue, stop_req, adapt_ctl, adapt_auto, adapt_period, adapt_swaps_n, adapt_quiesce, adapt_tick, apply_pending, a_arena, a_batch, a_gap, a_inline, a_pl_settle, a_wait, ajob, pcie_move_decided, routed_seen, routing, sr_cost, nf_hit, nf_prompt_windows, d_hist, hist_dev, hist_stage, img_rows, imgs_below, finish_staged, part_at, part_mu, part_next, pp_reached, pp_t0, pp_tail_saved, pp_total, helper_blobs_before, helper_bytes_before, kImagePad, kPenaltyWindowCap, sfx, S, S_mtp, adapt, adapt_sync_n, cur, main_stream, pcie_split_ptr, pending, pending_age, policy, pp_from, pp_next_check, rounds, short_read_off_once, split_same, st_lend_first_now, tr, trace, wset, bias_registry, h_rt_ctl, m_rt_ctl, ensure_rt_ctl};
                 if (archi_own::serve_request_driver_b70::handle_gen_request<O>(bind_ServeReqBind) != 0) return 1;
             }
         }

@@ -95,7 +95,7 @@ struct Ops {
         quantize_q8_0_scaled, rope_neox_apply, rope_scaling)
     ARCHI_FWD_EACH(, archi::kernels, router_top10, row_top_prob, sample_tokens, shared_expert, shared_expert_scratch_bytes,
         window_ids, native_mmvq_pair2, shared_expert_multi, shared_expert_native_bf16, sample_greedy_prob_map,
-        native_mmvq_supported)
+        sample_greedy_prob_map_biased, native_mmvq_supported)
     ARCHI_FWD_EACH(, archi::core, coupled_draft_cell, coupled_draft_env, coupled_hist_base, coupled_hist_len,
         current_device, native_embed, progress_at, qsa_attn_pools, qsa_kv_format, qsa_kv_hybrid, qsa_kv_int8,
         qsa_set_kv_hybrid)
@@ -108,6 +108,8 @@ struct Ops {
     F(max_drafts, max_drafts_) F(hnorm_stream, hnorm_stream_) F(top2, top2_) F(dvocab_host, dvocab_host_) F(lg_host, lg_host_) \
     F(n_vocab, n_vocab_) F(vram, vram_) F(cs, cs_) F(side, side_) F(prefill_exec, prefill_exec_) \
     F(prefill_dev_exec, prefill_dev_exec_) F(step_exec, step_exec_) F(round_exec, round_exec_) F(round_exec_c, round_exec_c_) F(step_exec_c, step_exec_c_) \
+    F(round_exec_b, round_exec_b_) F(step_exec_b, step_exec_b_) F(bias_dev, bias_dev_) F(bias_dev_captured, bias_dev_captured_) \
+    F(h_bias_scale, h_bias_scale_) F(m_bias_scale, m_bias_scale_) F(bias_rec, bias_rec_) \
     F(coupled_ok, coupled_ok_) F(coupled_active, coupled_active_) F(coupled_rec, coupled_rec_) F(coupled_j, coupled_j_) F(h_cparams, h_cparams_) \
     F(m_cparams, m_cparams_) F(cparams, cparams_) F(h_chist, h_chist_) F(m_chist, m_chist_) F(cring, cring_) \
     F(dinv, dinv_) F(cscratch, cscratch_) F(force_on, force_on_) F(chain_live, chain_live_) F(src_R, src_R_) \
@@ -147,6 +149,7 @@ bool MtpDrafter::top2_env() { return mx::top2_env(); }
 void MtpDrafter::record_top2(int j) { MTP_SELF(self); mx::record_top2(self, j); }
 bool MtpDrafter::setup_coupled(std::string& err) { MTP_SELF(self); return mx::setup_coupled(self, err); }
 void MtpDrafter::set_draft_sampling(const archi::kernels::SamplerParams& sp) { MTP_SELF(self); mls::mtp_set_draft_sampling<Ops>(self, sp); }
+void MtpDrafter::set_draft_bias(const float* d_bias, const float* h_scale, const float* m_scale) { MTP_SELF(self); mls::mtp_set_draft_bias<Ops>(self, d_bias, h_scale, m_scale); }
 void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next) { MTP_SELF(self); mls::mtp_set_draft_history<Ops>(self, tail, n_tail, next); }
 
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err, int64_t window, const MtpDrafter* shared) {

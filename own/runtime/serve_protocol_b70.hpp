@@ -86,6 +86,13 @@ struct SamplingSpec {
     int aux_cpus = -1;                    // 0|1; -1 = the start-up value
     std::string logit_bias;               // the raw text, parsed by the engine (it needs the vocabulary size)
     bool logit_bias_present = false;
+    std::string bias_groups;              // Phase 26 (R3): "ja_zh[:pen],ja_ko,..."
+    std::string bias_allow;               // Phase 26 (R3): conversation whitelist id ranges
+    std::string bias_phase;               // Phase 26 (R3): "always" | "after_think"
+    int bias_code_exempt = 1;             // Phase 26 (R3): 0|1 exempt ``` code blocks
+    int bias_relax_run = 3;               // Phase 26 (R3): consecutive hit auto-relax (0 = off)
+    float cvec_scale = 1.0f;              // Phase 27 (R2): reserved continuous control-vector scale
+    bool cvec_scale_set = false;
     std::vector<uint64_t> img_keys;       // GENI: each picture's key, in prompt order (hex); empty on any bad entry
 };
 
@@ -115,6 +122,12 @@ inline void parse_img_keys(const std::string& v, std::vector<uint64_t>& out) {
 inline bool parse_sampling_kv(std::string_view key, std::string_view val, SamplingSpec& spec, std::string& err) {
     const std::string v(val);
     if (key == "logit_bias") { spec.logit_bias = v; spec.logit_bias_present = true; }
+    else if (key == "bias_groups") spec.bias_groups = v;
+    else if (key == "bias_allow") spec.bias_allow = v;
+    else if (key == "bias_phase") spec.bias_phase = v;
+    else if (key == "bias_code_exempt") spec.bias_code_exempt = detail::to_long(v) != 0 ? 1 : 0;
+    else if (key == "bias_relax_run") spec.bias_relax_run = std::max(0, (int) detail::to_long(v));
+    else if (key == "cvec_scale") { spec.cvec_scale = detail::to_float(v); spec.cvec_scale_set = true; }
     else if (key == "cvec") spec.cvec = (int) detail::to_long(v);
     else if (key == "ckpt") spec.ckpt = detail::to_long(v) != 0;
     else if (key == "pin") spec.pin = std::max<long long>(0, detail::to_ll(v));
@@ -229,7 +242,11 @@ inline void strip_cr(std::string& s) {
     if (!s.empty() && s.back() == '\r') s.pop_back();
 }
 
-enum class CommandKind { Empty, Unknown, Quit, Stop, BStop, BYield, Vram, Save, Restore, BGen, BGenI, Gen, GenI };
+enum class CommandKind {
+    Empty, Unknown, Quit, Stop, BStop, BYield, Vram, Save, Restore,
+    BiasDef, BiasMeta, BiasClear,
+    BGen, BGenI, Gen, GenI
+};
 
 struct ServeCommand {
     CommandKind kind = CommandKind::Unknown;
@@ -277,6 +294,14 @@ inline ServeCommand parse_serve_command(std::string_view raw) {
     } else if (starts_with(line, "RESTORE ")) {
         c.kind = CommandKind::Restore;
         c.text = line.substr(8);
+    } else if (starts_with(line, "BIAS_DEF ")) {
+        c.kind = CommandKind::BiasDef;
+        c.text = line.substr(9);
+    } else if (starts_with(line, "BIAS_META ")) {
+        c.kind = CommandKind::BiasMeta;
+        c.text = line.substr(10);
+    } else if (line == "BIAS_CLEAR") {
+        c.kind = CommandKind::BiasClear;
     } else if (starts_with(line, "GENI ")) {
         c.kind = CommandKind::GenI;
     } else if (starts_with(line, "GEN ")) {
@@ -343,6 +368,7 @@ struct InfoFields {
     int conversation_cache_slots = 0;
     long long conversation_cache_min_free_mib = 0, conversation_cache_min_tokens = 0, tail_role_token = 0;
     int vram_elastic = 0, batch_slots = 0, batch_groups = 0, slot_cache = 0;
+    int rt_ctl = 1, bias_def = 1, cvec_loaded = 0;
     const char* experts_ram = "";
     const char* igc_workaround = "";
     const char* engine = "";
@@ -353,13 +379,13 @@ inline std::string format_info(const InfoFields& f) {
                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                        "spec_min_p=%.2f spec_window=%s conversation_cache_mib=%lld conversation_cache_slots=%d "
                        "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld tail_role_token=%lld "
-                       "vram_elastic=%d batch_slots=%d batch_groups=%d slot_cache=%d experts_ram=%s "
-                       "igc_workaround=%s engine=%s\n",
+                       "vram_elastic=%d batch_slots=%d batch_groups=%d slot_cache=%d rt_ctl=%d bias_def=%d cvec_loaded=%d "
+                       "experts_ram=%s igc_workaround=%s engine=%s\n",
                        f.context, f.kv, f.kv_resident, f.expert_slots, f.expert_cache_mib, f.spec, f.mtp_max, f.lookup,
                        f.vram_free_mib, f.cvec, f.arena_mib, f.pool_workers, f.pcie_frac, f.spec_min_p, f.spec_window,
                        f.conversation_cache_mib, f.conversation_cache_slots, f.conversation_cache_min_free_mib,
                        f.conversation_cache_min_tokens, f.tail_role_token, f.vram_elastic, f.batch_slots, f.batch_groups,
-                       f.slot_cache, f.experts_ram, f.igc_workaround, f.engine);
+                       f.slot_cache, f.rt_ctl, f.bias_def, f.cvec_loaded, f.experts_ram, f.igc_workaround, f.engine);
 }
 
 /// "VRAM reserve_mib=... prompt_chunk=...\n", the answer to a VRAM command.

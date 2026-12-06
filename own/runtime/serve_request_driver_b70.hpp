@@ -37,6 +37,8 @@
 #include "runtime/cli_options_b70.hpp"
 #include "runtime/cli_runner_b70.hpp"
 #include "runtime/conv_checkpoint_b70.hpp"
+#include "runtime/lang_guard_b70.hpp"
+#include "runtime/runtime_control_b70.hpp"
 #include "runtime/serve_loop_b70.hpp"
 #include "runtime/serve_protocol_b70.hpp"
 
@@ -199,6 +201,10 @@ inline int handle_gen_request(BindT& b) {
     auto& tr = b.tr; (void) tr;
     auto& trace = b.trace; (void) trace;
     auto& wset = b.wset; (void) wset;
+    auto& bias_registry = b.bias_registry; (void) bias_registry;
+    auto& h_rt_ctl = b.h_rt_ctl; (void) h_rt_ctl;
+    auto& m_rt_ctl = b.m_rt_ctl; (void) m_rt_ctl;
+    auto& ensure_rt_ctl = b.ensure_rt_ctl; (void) ensure_rt_ctl;
 
             const bool geni = cmd.kind == archi_own::serve_proto::CommandKind::GenI;
             if (!geni && cmd.kind != archi_own::serve_proto::CommandKind::Gen) {
@@ -254,15 +260,34 @@ inline int handle_gen_request(BindT& b) {
             // (before sampling, penalties and temperature).  -1 (absent): no LP lines
             int req_logprobs = spec.logprobs;
             std::vector<float> req_bias;
+            std::vector<float> manual_bias;
             std::string bias_error;
             if (req_bias_present && (o.batch > 0 ||
-                !O::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error))) {
+                !O::parse_logit_bias(req_bias_text, (int) n_vocab, manual_bias, bias_error))) {
                 std::fputs(archi_own::serve_proto::format_err(
                                std::string("logit_bias: ") +
                                (o.batch > 0 ? "continuous batching is not supported" : bias_error)).c_str(),
                            stdout);
                 std::fflush(stdout);
                 return 0;
+            }
+            bool req_has_guard_bias = false;
+            const bool lg_kill = archi_own::rt_ctl::lang_guard_kill_switched();
+            if (!lg_kill && !spec.bias_groups.empty()) {
+                if (o.batch > 0) {
+                    std::fputs(archi_own::serve_proto::format_err(
+                                   "bias_groups: continuous batching is not supported").c_str(), stdout);
+                    std::fflush(stdout);
+                    return 0;
+                }
+                if (!bias_registry.compose_request_bias(spec.bias_groups, spec.bias_allow, manual_bias,
+                                                        n_vocab, req_bias, req_has_guard_bias, bias_error)) {
+                    std::fputs(archi_own::serve_proto::format_err(bias_error).c_str(), stdout);
+                    std::fflush(stdout);
+                    return 0;
+                }
+            } else {
+                req_bias = std::move(manual_bias);
             }
             const std::string& emb_path = hdr.emb_path;
             std::vector<int64_t> ids;
@@ -1224,9 +1249,32 @@ inline int handle_gen_request(BindT& b) {
                 std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
                 return 1;
             }
+            archi_own::lang_guard::LangGuardPhaseTracker lg_tracker;
+            if (req_has_guard_bias) {
+                if (!ensure_rt_ctl(err)) {
+                    std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
+                    return 1;
+                }
+                lg_tracker.reset(bias_registry.meta(), archi_own::lang_guard::parse_bias_phase(spec.bias_phase),
+                                 spec.bias_code_exempt != 0, spec.bias_relax_run, &req_bias);
+                const float init_sc = lg_tracker.active_scale();
+                archi_own::rt_ctl::set_bias_scale(h_rt_ctl, init_sc);
+                req_sp.bias_scale = init_sc;
+            } else {
+                lg_tracker.reset_inactive();
+                req_sp.bias_scale = 1.0f;
+            }
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
-            if (use_mtp) mtp.set_draft_sampling(req_sp);
+            if (use_mtp) {
+                mtp.set_draft_sampling(req_sp);
+                if (req_has_guard_bias && stage_ver(n_stages - 1).device() == mtp.device()) {
+                    const float* d_bias_ptr = stage_ver(n_stages - 1).logit_bias_device();
+                    mtp.set_draft_bias(d_bias_ptr, &h_rt_ctl->bias_scale, &m_rt_ctl->bias_scale);
+                } else {
+                    mtp.set_draft_bias(nullptr, nullptr, nullptr);
+                }
+            }
             {   // aux_cpus=0|1: where the non-pool, non-host threads run for this request (-1 = the start-up --aux-cpus); moves
                 // threads only.  An enabled placement is swept at every request: it catches threads created since.
                 static const bool aux_start = O::aux_cpus_enabled();
@@ -1925,8 +1973,18 @@ inline int handle_gen_request(BindT& b) {
                         std::fputs(archi_own::serve_proto::format_token((int) outp[(size_t) i]).c_str(), stdout);
                         O::progress_beat();
                         ++produced_n;
+                        if (req_has_guard_bias) lg_tracker.on_token(outp[(size_t) i]);
                         if (sfx_on) sfx.append(outp[(size_t) i]);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
+                    }
+                    if (req_has_guard_bias) {
+                        const float next_sc = lg_tracker.active_scale();
+                        if (next_sc != req_sp.bias_scale) {
+                            req_sp.bias_scale = next_sc;
+                            ver.set_bias_scale(next_sc);
+                            if (pipe) ver_b.set_bias_scale(next_sc);
+                            archi_own::rt_ctl::set_bias_scale(h_rt_ctl, next_sc);
+                        }
                     }
                     std::fflush(stdout);
                     if (nf) finish = "nonfinite";
@@ -2309,11 +2367,21 @@ inline int handle_gen_request(BindT& b) {
                     }
                     O::progress_beat();
                     ++produced_n;
+                    if (req_has_guard_bias) lg_tracker.on_token(outv[(size_t) i]);
                     if (sfx_on) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) O::call_extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 std::fflush(stdout);
+                if (req_has_guard_bias) {
+                    const float next_sc = lg_tracker.active_scale();
+                    if (next_sc != req_sp.bias_scale) {
+                        req_sp.bias_scale = next_sc;
+                        ver.set_bias_scale(next_sc);
+                        if (pipe) ver_b.set_bias_scale(next_sc);
+                        archi_own::rt_ctl::set_bias_scale(h_rt_ctl, next_sc);
+                    }
+                }
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)

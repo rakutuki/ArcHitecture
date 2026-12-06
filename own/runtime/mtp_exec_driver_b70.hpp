@@ -83,6 +83,13 @@ struct Self {
     typename Ops::Graph* (&round_exec)[9];
     typename Ops::Graph* (&round_exec_c)[9];
     typename Ops::Graph* (&step_exec_c)[9];
+    typename Ops::Graph* (&round_exec_b)[9];
+    typename Ops::Graph* (&step_exec_b)[9];
+    const float*& bias_dev;
+    const float*& bias_dev_captured;
+    const float*& h_bias_scale;
+    const float*& m_bias_scale;
+    bool& bias_rec;
     bool& coupled_ok;
     bool& coupled_active;
     bool& coupled_rec;
@@ -1029,6 +1036,14 @@ bool record_forward(Self<Ops, Tensors>& self, int T, int step_row0, typename Ops
             dp_stamp<Ops>(13, cs);
             return true;
         }
+        if (self.bias_rec && self.bias_dev != nullptr && self.m_bias_scale != nullptr) {
+            // Phase 26 (R3): biased greedy draft graph reading mapped 4 B bias_scale at run time
+            Ops::sample_greedy_prob_map_biased(self.head_logits, T, (int) nv, sub ? self.dvocab : nullptr,
+                                               self.bias_dev, self.m_bias_scale, self.out_ids, self.probs, cs);
+            dp_stamp<Ops>(12, cs);
+            dp_stamp<Ops>(13, cs);
+            return true;
+        }
         if (md::m14_mtp_opt() && !top2_env()) {
             // Phase 14 D1: sample_tokens + row_top_prob + map_ids in one launch (the same ids and probability bits)
             Ops::sample_greedy_prob_map(self.head_logits, T, (int) nv, sub ? self.dvocab : nullptr, self.out_ids, self.probs, cs);
@@ -1089,10 +1104,11 @@ bool capture_prefill_dev(Self<Ops, Tensors>& self, int T, std::string& err) {
 }
 
 template <class Ops, class Tensors>
-bool capture_round(Self<Ops, Tensors>& self, int T, bool coupled, std::string& err) {
-    typename Ops::Graph*& exec = coupled ? self.round_exec_c[T] : self.round_exec[T];
+bool capture_round(Self<Ops, Tensors>& self, int T, bool coupled, std::string& err, bool biased = false) {
+    const bool use_b = !coupled && biased;
+    typename Ops::Graph*& exec = coupled ? self.round_exec_c[T] : (use_b ? self.round_exec_b[T] : self.round_exec[T]);
     if (exec) return true;
-    typename Ops::GraphScope wt_scope("mtp_round", T, coupled ? 1 : 0, Ops::mtp_caps());   // P6-2
+    typename Ops::GraphScope wt_scope("mtp_round", T, coupled ? 1 : (use_b ? 2 : 0), Ops::mtp_caps());   // P6-2
     const int64_t HCN = self.g->hc * self.g->n_embd;
     dp_prepare<Ops>(0);
     if (!Ops::begin_capture(self.cs)) { err = "mtp: begin capture"; return wt_scope.done(false); }
@@ -1121,24 +1137,29 @@ bool capture_round(Self<Ops, Tensors>& self, int T, bool coupled, std::string& e
     }
     if (ok) {
         self.coupled_rec = coupled;
+        self.bias_rec = use_b;
         self.coupled_j = 0;
         ok = record_forward(self, 1, ra, self.cs, err, /*rest_only=*/true);
         self.coupled_rec = false;
+        self.bias_rec = false;
     }
     if (ok) Ops::mtp_select(self.R, HCN, self.out_ids, self.row + 1, self.Rin, self.tok, self.m_out, 0, self.cs, self.probs, self.m_prob);
     if (ok && self.force_on && !coupled) Ops::force_token(self.tok, self.m_force, 0, self.cs);   // chain_launch: step 1's input
     if (ok) dp_stamp<Ops>(14, self.cs);
     g_dp_base = -1;
-    return wt_scope.done(finish_capture<Ops>(self.cs, ok, exec, coupled ? "round (coupled)" : "round", err));
+    const bool done = finish_capture<Ops>(self.cs, ok, exec, coupled ? "round (coupled)" : (use_b ? "round (biased)" : "round"), err);
+    if (done && use_b) self.bias_dev_captured = self.bias_dev;
+    return wt_scope.done(done);
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 template <class Ops, class Tensors>
-bool capture_step(Self<Ops, Tensors>& self, int j, bool coupled, std::string& err) {
-    typename Ops::Graph*& exec = coupled ? self.step_exec_c[j] : self.step_exec[j];
+bool capture_step(Self<Ops, Tensors>& self, int j, bool coupled, std::string& err, bool biased = false) {
+    const bool use_b = !coupled && biased;
+    typename Ops::Graph*& exec = coupled ? self.step_exec_c[j] : (use_b ? self.step_exec_b[j] : self.step_exec[j]);
     if (exec) return true;
-    typename Ops::GraphScope wt_scope("mtp_step", j, coupled ? 1 : 0, Ops::mtp_caps());   // P6-2
+    typename Ops::GraphScope wt_scope("mtp_step", j, coupled ? 1 : (use_b ? 2 : 0), Ops::mtp_caps());   // P6-2
     const int64_t HCN = self.g->hc * self.g->n_embd;
     const int row = self.max_t + j - 1;
     dp_prepare<Ops>((1 + j) * kDpN);
@@ -1149,14 +1170,18 @@ bool capture_step(Self<Ops, Tensors>& self, int j, bool coupled, std::string& er
     Ops::copy_from_mapped_multi(in, 2, self.cs);
     dp_stamp<Ops>(1, self.cs);
     self.coupled_rec = coupled;
+    self.bias_rec = use_b;
     self.coupled_j = j;
     bool ok = record_forward(self, 1, row, self.cs, err);
     self.coupled_rec = false;
+    self.bias_rec = false;
     if (ok) Ops::mtp_select(self.R, HCN, self.out_ids, self.row + 1, self.Rin, self.tok, self.m_out, j, self.cs, self.probs, self.m_prob);
     if (ok && self.force_on && !coupled) Ops::force_token(self.tok, self.m_force, j, self.cs);   // chain_launch: step j+1's input
     if (ok) dp_stamp<Ops>(14, self.cs);
     g_dp_base = -1;
-    return wt_scope.done(finish_capture<Ops>(self.cs, ok, exec, coupled ? "step (coupled)" : "step", err));
+    const bool done = finish_capture<Ops>(self.cs, ok, exec, coupled ? "step (coupled)" : (use_b ? "step (biased)" : "step"), err);
+    if (done && use_b) self.bias_dev_captured = self.bias_dev;
+    return wt_scope.done(done);
 }
 
 template <class Ops, class Tensors>
@@ -1320,12 +1345,18 @@ bool draft(Self<Ops, Tensors>& self, int T, const int32_t* tokens, int64_t p, in
     // up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = self.coupled_active;   // coupled draft sampling for this request: its own graphs
-    if (!capture_round(self, T, cp, err)) return false;
+    const float cur_bs = (self.bias_dev != nullptr) ? (self.h_bias_scale != nullptr ? *self.h_bias_scale : 1.0f) : 0.0f;
+    if (cp && self.h_cparams != nullptr) {
+        self.h_cparams->logit_bias = (cur_bs != 0.0f) ? self.bias_dev : nullptr;
+        self.h_cparams->bias_scale = cur_bs;
+    }
+    const bool use_b = !cp && self.bias_dev != nullptr && self.m_bias_scale != nullptr && cur_bs != 0.0f;
+    if (!capture_round(self, T, cp, err, use_b)) return false;
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
     const int max_steps = (int) std::min<int64_t>(std::min(self.max_t - 1, self.max_drafts), self.st.max_cells - (p + a));
     for (int j = 1; j < max_steps; ++j)
-        if (!capture_step(self, j, cp, err)) return false;
+        if (!capture_step(self, j, cp, err, use_b)) return false;
     const Clock::time_point t0 = Clock::now();
     md::stage_round_rows(self.h_tok, self.h_step, self.h_pos, self.g->n_head, tokens, T, max_steps, self.max_t,
                          [&](int j) { return Ops::coupled_draft_cell(p, a, j); }, p);
@@ -1340,10 +1371,10 @@ bool draft(Self<Ops, Tensors>& self, int T, const int32_t* tokens, int64_t p, in
     struct Drv {
         Self<Ops, Tensors>& m;
         int T;
-        bool cp, do_ple;
+        bool cp, use_b, do_ple;
         int32_t ple_prev[2];
-        bool launch_round() { return Ops::graph_launch(cp ? m.round_exec_c[T] : m.round_exec[T], m.cs); }
-        bool launch_step(int j) { return Ops::graph_launch(cp ? m.step_exec_c[j] : m.step_exec[j], m.cs); }
+        bool launch_round() { return Ops::graph_launch(cp ? m.round_exec_c[T] : (use_b ? m.round_exec_b[T] : m.round_exec[T]), m.cs); }
+        bool launch_step(int j) { return Ops::graph_launch(cp ? m.step_exec_c[j] : (use_b ? m.step_exec_b[j] : m.step_exec[j]), m.cs); }
         void idle() { (void) Ops::stream_idle(m.cs); }
         md::State stream_state() { return to_state<Ops>(Ops::stream_status(m.cs)); }
         bool sync() { return Ops::stream_sync(m.cs); }
@@ -1366,7 +1397,7 @@ bool draft(Self<Ops, Tensors>& self, int T, const int32_t* tokens, int64_t p, in
         const char* last_error() { return Ops::last_error(); }
     };
     const bool do_ple = self.ss != nullptr && self.ss->ple.ready() && self.ss->ple.table != nullptr;
-    Drv ops{self, T, cp, do_ple, {do_ple ? self.ss->ple_prev[0] : 0, do_ple ? self.ss->ple_prev[1] : 0}};
+    Drv ops{self, T, cp, use_b, do_ple, {do_ple ? self.ss->ple_prev[0] : 0, do_ple ? self.ss->ple_prev[1] : 0}};
     float pl[Ops::kVerifyMaxT];   // the drafts' probabilities for `more`, where the caller keeps none
     md::DraftRun run;
     run.h_out = (volatile int32_t*) self.h_out;
@@ -1384,7 +1415,7 @@ bool draft(Self<Ops, Tensors>& self, int T, const int32_t* tokens, int64_t p, in
     // when no other kernel follows it or runs beside it: no side branch, no force_token (reads mapped h_force the next
     // draft rewrites), no coupled graph (mapped params), no stage profile (host copy after the sync)
     run.skip_final_sync = md::m14_mtp_opt() && !(mtp_shared_branch_on() && self.side != nullptr) && !self.force_on && !cp &&
-                          !draft_profile_env<Ops>();
+                          !use_b && !draft_profile_env<Ops>();
     int n = 0;
     if (!md::run_draft_chain(ops, run, more, g_dss, t0, err, n)) return false;
     if (n_drafts) *n_drafts = n;

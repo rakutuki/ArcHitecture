@@ -55,6 +55,35 @@ def sampling_keys(s):
         k.append("seed=%d" % int(sd))
     if s.get("strata_checkpoint") is False:
         k.append("ckpt=0")
+    lb = s.get("logit_bias")
+    if isinstance(lb, dict) and lb:
+        pairs = []
+        for tid, val in lb.items():
+            try:
+                itid = int(tid)
+                fval = float(val)
+            except (TypeError, ValueError):
+                continue
+            pairs.append("%d:%g" % (itid, fval))
+        if pairs:
+            k.append("logit_bias=%s" % ",".join(pairs))
+    elif isinstance(lb, str) and lb.strip():
+        k.append("logit_bias=%s" % lb.strip())
+    bg = s.get("bias_groups")
+    if bg:
+        k.append("bias_groups=%s" % bg)
+        ba = s.get("bias_allow")
+        if ba:
+            k.append("bias_allow=%s" % ba)
+        bp = s.get("bias_phase")
+        if bp:
+            k.append("bias_phase=%s" % bp)
+        bce = s.get("bias_code_exempt")
+        if bce is not None:
+            k.append("bias_code_exempt=%d" % (1 if bce else 0))
+        brr = s.get("bias_relax_run")
+        if brr is not None:
+            k.append("bias_relax_run=%d" % max(0, int(brr)))
     return (" " + " ".join(k)) if k else ""
 
 
@@ -175,6 +204,49 @@ class StrataEngine:
             self.proc.stdin.flush()
         except Exception as e:
             raise EngineDied("engine stdin closed: %s" % e)
+
+    def _control_cmd(self, cmd_line, timeout_s=15.0):
+        """Send a synchronous control command between requests and await OK / ERR."""
+        if not self.ready.is_set():
+            raise EngineDied(self.error) if self.error else EngineStarting("engine is starting")
+        with self.lock:
+            while True:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
+            self._send(cmd_line.rstrip("\r\n") + "\n")
+            deadline = time.time() + timeout_s
+            while True:
+                rem = deadline - time.time()
+                if rem <= 0:
+                    raise EngineDied("control command timeout: %s" % cmd_line.split()[0])
+                try:
+                    line = self._q.get(timeout=min(0.5, rem))
+                except queue.Empty:
+                    continue
+                if line is None:
+                    self.error = "engine exited (rc=%s)" % self.proc.poll()
+                    raise EngineDied(self.error)
+                t = line.split()
+                if not t:
+                    continue
+                if t[0] == "OK":
+                    return line
+                if t[0] == "ERR":
+                    raise ValueError(" ".join(t[1:]) or "engine control error")
+
+    def define_bias_group(self, name, penalty, id_ranges):
+        return self._control_cmd("BIAS_DEF %s %g %s" % (name, float(penalty), id_ranges or "-"))
+
+    def define_bias_meta(self, think_end=-1, fence="-", bt1="-", bt2="-"):
+        return self._control_cmd(
+            "BIAS_META think_end=%d fence=%s bt1=%s bt2=%s"
+            % (int(think_end), fence or "-", bt1 or "-", bt2 or "-")
+        )
+
+    def clear_bias_groups(self):
+        return self._control_cmd("BIAS_CLEAR")
 
     def generate(self, ids, max_new, sampling, cancel_ev, embeddings=None):
         """Yields token ids (int) and None (progress / keep-alive tick). One request at a time (self.lock)."""

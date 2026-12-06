@@ -78,6 +78,7 @@ inline void sample_tokens(sycl::queue& q, void* st, const float* logits, int n_t
         gp.penalty_freq = p.penalty_freq;
         gp.penalty_present = p.penalty_present;
         gp.logit_bias = p.logit_bias;
+        gp.bias_scale = p.bias_scale;
         const bool hist = history != nullptr && history_len > 0 && p.penalty_last_n > 0;
         sh::finish_if_sync(st, ::own::head_embed_ple_b70::sample_greedy_b70(q, logits, n_tokens, n_vocab, hist ? history : nullptr,
                                                                              hist ? history_len : 0, gp, out));
@@ -110,6 +111,17 @@ inline void sample_greedy_prob_map(sycl::queue& q, void* st, const float* logits
         st, wg == 1024  ? os::sample_greedy_prob_map_b70<1024>(q, logits, n_rows, n_vocab, sub_to_id, ids_out, probs_out)
             : wg == 512 ? os::sample_greedy_prob_map_b70<512>(q, logits, n_rows, n_vocab, sub_to_id, ids_out, probs_out)
                         : os::sample_greedy_prob_map_b70<256>(q, logits, n_rows, n_vocab, sub_to_id, ids_out, probs_out));
+}
+
+inline void sample_greedy_prob_map_biased(sycl::queue& q, void* st, const float* logits, int n_rows, int n_vocab,
+                                          const int32_t* sub_to_id, const float* logit_bias, const float* bias_scale_ptr,
+                                          int32_t* ids_out, float* probs_out) {
+    if (n_rows <= 0 || n_vocab <= 0) return;
+    const int wg = ::own::xe_dev::work_group_upto_1024(q);
+    sh::finish_if_sync(
+        st, wg == 1024  ? os::sample_greedy_prob_map_biased_b70<1024>(q, logits, n_rows, n_vocab, sub_to_id, logit_bias, bias_scale_ptr, ids_out, probs_out)
+            : wg == 512 ? os::sample_greedy_prob_map_biased_b70<512>(q, logits, n_rows, n_vocab, sub_to_id, logit_bias, bias_scale_ptr, ids_out, probs_out)
+                        : os::sample_greedy_prob_map_biased_b70<256>(q, logits, n_rows, n_vocab, sub_to_id, logit_bias, bias_scale_ptr, ids_out, probs_out));
 }
 
 inline size_t coupled_draft_scratch_bytes(int nv) { return os::coupled_draft_scratch_bytes(nv); }

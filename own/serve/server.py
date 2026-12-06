@@ -17,6 +17,7 @@ if __package__ in (None, ""):                       # allow `python own/serve/se
     __package__ = "own.serve"
 
 from . import chat_codec as cc
+from . import lang_guard as lg
 from .engine_ipc import EngineDied, EngineStarting, StrataEngine
 from .vision_ipc import ResidentVision, VisionUnavailableError
 from .winjob import KeepAwake, WinJob
@@ -111,17 +112,34 @@ class MockEngine:
 
     def __init__(self, tok, ctx=8192):
         self.tok, self.max_context, self.known_ctx, self.can_stop = tok, ctx, ctx, True
-        self.info = {"version": "mock", "expert_slots": 0, "spec_window": "mock"}
+        self.info = {"version": "mock", "expert_slots": 0, "spec_window": "mock", "rt_ctl": 1, "bias_def": 1}
         self.ready, self.error = threading.Event(), None
         self.ready.set()
         self.progress = self.progress_total = self.reused = 0
         self.progress_ms = self.prefill_tok_s_mean = 0.0
         self.last = {}
+        self.last_sampling = {}
+        self.bias_defs = {}
+        self.bias_meta = {}
 
     def alive(self):
         return True
 
+    def define_bias_group(self, name, penalty, id_ranges):
+        self.bias_defs[name] = (float(penalty), id_ranges)
+        return "OK bias_def %s 0" % name
+
+    def define_bias_meta(self, think_end=-1, fence="-", bt1="-", bt2="-"):
+        self.bias_meta = {"think_end": int(think_end), "fence": fence, "bt1": bt1, "bt2": bt2}
+        return "OK bias_meta"
+
+    def clear_bias_groups(self):
+        self.bias_defs.clear()
+        self.bias_meta.clear()
+        return "OK bias_clear"
+
     def generate(self, ids, max_new, sampling, cancel_ev, embeddings=None):
+        self.last_sampling = dict(sampling or {})
         self.progress = self.progress_total = len(ids)
         out = self.tok.encode("OK")[:max_new]
         for t in out:
@@ -160,13 +178,16 @@ def _pct(vals, q):
 
 class Service:
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None):
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
         self.reasoning_budget_tokens = int(reasoning_budget_tokens or 0)
         self.keep_awake = keep_awake
         self.tok = cc.LockedTokenizer(tok)
         self.ptc = cc.PromptTokenCache(self.tok, maxsize=32)
+        self.lang_guard = lg.LangGuardManager(tok, lang_guard_cfg, engine_env=engine_env, cvec_cfg=cvec_cfg)
+        if self.lang_guard.cfg.enabled and not self.lang_guard.kill_switched():
+            self.lang_guard.warmup(engine)
         self.fifo, self.engine_failure = FifoLock(), None
         self.history = collections.deque(maxlen=32)
         self.keepwarm_stats = dict(count=0, last_ok_ts=None, last_ms=None, failures=0)
@@ -208,7 +229,8 @@ class Service:
                     "totals": dict(self.totals, since=self.since), "time": time.time(),
                     "engine_failure": self.engine_failure, "latency_summary": self._latency_summary(),
                     "keepwarm": dict(self.keepwarm_stats), "prompt_cache": self.ptc.stats(),
-                    "vision": self.vision.stats() if hasattr(self.vision, "stats") else None}
+                    "vision": self.vision.stats() if hasattr(self.vision, "stats") else None,
+                    "runtime_control": self.lang_guard.metrics(getattr(self.engine, "info", None))}
 
     def _latency_summary(self):
         """Ordinary (non-keepwarm) requests in `history` only. Caller holds self.mu."""
@@ -261,10 +283,14 @@ class Service:
                 raise ValueError("prompt (%d tokens) exceeds context %d" % (len(ids), ctx))
             max_new = max(1, min(int(want), ctx - len(ids)) if ctx else int(want))
             sampling = {k: req.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
-                                                "frequency_penalty", "presence_penalty", "seed", "strata_checkpoint")}
+                                                "frequency_penalty", "presence_penalty", "seed", "strata_checkpoint",
+                                                "logit_bias")}
+            lg_plan = self.lang_guard.resolve_request(req, messages, thinking, internal_keepwarm=internal_keepwarm)
             parser = cc.IncrementalOutputParser(thinking, tools)
             self.fifo.acquire()
             held = True
+            if lg_plan is not None and self.lang_guard.ensure_registered(self.engine):
+                sampling.update(lg_plan)
             with self.mu:
                 self.live.update(state="reading", prompt_read=0, prompt_total=len(ids), generated=0, tok_s=0.0)
             yield ("start",)
@@ -351,6 +377,8 @@ class Service:
                     yield ev
                 prompt_cur = prompt_cur + seg_out + extra
                 cur_emb = None
+                if "bias_phase" in sampling:
+                    sampling = dict(sampling, bias_phase="always")
             for ev in route(parser.finish() if not stopped else []):
                 n_calls += ev[0] == "tool_call"
                 yield ev
@@ -589,7 +617,7 @@ class OwnServer(ThreadingHTTPServer):
         self.svc = svc
 
 
-def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None):
+def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None, lang_guard_mode=None):
     """engine_kind: "strata" and "architec" (rebrand alias) start the same StrataEngine; "mock" starts no child."""
     tdir = tokenizer or cfg.get("tokenizer")
     root = Path(__file__).resolve().parents[2]
@@ -599,6 +627,9 @@ def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None):
     kw = cfg.get("keepwarm") if keepwarm is None else keepwarm
     kw = 25.0 if kw is True else (float(kw) if kw else 0.0)
     name = cfg.get("model_name") or "default"
+    lg_cli = lang_guard_mode if lang_guard_mode is not None else cfg.get("_cli_lang_guard")
+    lg_cfg = lg.LangGuardConfig.from_dict(cfg.get("lang_guard"), cli_mode=lg_cli)
+    cvec_cfg = cfg.get("control_vector") if isinstance(cfg.get("control_vector"), dict) else None
     rbt = cfg.get("reasoning_budget_tokens")
     if isinstance(rbt, float) and rbt.is_integer():
         rbt = int(rbt)
@@ -608,7 +639,8 @@ def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None):
     ka = KeepAwake.create(cfg.get("prevent_sleep") is True)
     if engine_kind == "mock":
         return Service(MockEngine(tok), tok, tmpl, name, MockVision(), kw,
-                       int(cfg.get("default_max_tokens", 4096)), rbt, ka)
+                       int(cfg.get("default_max_tokens", 4096)), rbt, ka,
+                       lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg)
     job = WinJob()
     args = conversation_save_args(cfg, list(cfg.get("args", [])))
     args = learned_profile_args(cfg, args)
@@ -638,7 +670,8 @@ def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None):
         raise
     if rbt > 0:
         print(f"[strata] thinking budget: {rbt} tokens (reasoning_budget_tokens)", flush=True)
-    svc = Service(eng, tok, tmpl, name, vis, kw, int(cfg.get("default_max_tokens", 4096)), rbt, ka)
+    svc = Service(eng, tok, tmpl, name, vis, kw, int(cfg.get("default_max_tokens", 4096)), rbt, ka,
+                  lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg)
     svc.winjob = job
     return svc
 
@@ -651,8 +684,12 @@ def main(argv=None):
     ap.add_argument("--host")
     ap.add_argument("--tokenizer")
     ap.add_argument("--keepwarm-s", type=float)
+    ap.add_argument("--lang-guard", choices=["off", "auto", "ja"], default=None)
     a = ap.parse_args(argv)
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}
+    if a.lang_guard is not None:
+        cfg = dict(cfg)
+        cfg["_cli_lang_guard"] = a.lang_guard
     svc = build_service(cfg, a.engine, a.tokenizer, a.keepwarm_s)
     host, port = a.host or cfg.get("host") or "127.0.0.1", a.port if a.port is not None else int(cfg.get("port", 8080))
     srv = OwnServer((host, port), svc)

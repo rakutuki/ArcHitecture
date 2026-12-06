@@ -45,6 +45,7 @@ struct Params {
     bool greedy = false;
     const float* logit_bias = nullptr;
     bool gumbel = false;
+    float bias_scale = 1.0f;
 };
 
 inline uint64_t coupled_draft_counter(int64_t cell) {
@@ -310,7 +311,8 @@ inline sycl::event sample_launch(sycl::queue& q, const float* logits, int n_toke
                 float wv;
                 int wi;
                 block_argmax<THREADS>(it, n_vocab, &sv[0], &si[0], [&](int v, float& s) {
-                    s = apply_penalties(pp.logit_bias ? l[v] + pp.logit_bias[v] : l[v], hit_count(w, b, v), pp);
+                    const float raw = (pp.logit_bias && pp.bias_scale != 0.0f) ? l[v] + pp.logit_bias[v] * pp.bias_scale : l[v];
+                    s = apply_penalties(raw, hit_count(w, b, v), pp);
                     return true;
                 }, wv, wi);
                 if (tid == 0) out[t] = (wi < n_vocab) ? wi : 0;
@@ -325,7 +327,8 @@ inline sycl::event sample_launch(sycl::queue& q, const float* logits, int n_toke
                 int wi;
                 block_argmax<THREADS>(it, n_vocab, &sv[0], &si[0], [&](int v, float& s) {
                     for (int j = 0; j < i; ++j) if (sel_ids[j] == v) return false;
-                    s = apply_penalties(pp.logit_bias ? l[v] + pp.logit_bias[v] : l[v], hit_count(w, b, v), pp);
+                    const float raw = (pp.logit_bias && pp.bias_scale != 0.0f) ? l[v] + pp.logit_bias[v] * pp.bias_scale : l[v];
+                    s = apply_penalties(raw, hit_count(w, b, v), pp);
                     return true;
                 }, wv, wi);
                 if (tid == 0) {
@@ -392,7 +395,10 @@ inline sycl::event split_stage1(sycl::queue& q, const float* logits, int n_token
             }
             for (int c = tid; c < n; c += kSplitT) {
                 const int cnt = use_bits && (bits[c >> 5] & (1u << (c & 31))) ? history_count(hrow, hlen, base + c) : 0;
-                sc[c] = apply_penalties(pp.logit_bias ? l[base + c] + pp.logit_bias[base + c] : l[base + c], cnt, pp);
+                const float raw = (pp.logit_bias && pp.bias_scale != 0.0f)
+                                      ? l[base + c] + pp.logit_bias[base + c] * pp.bias_scale
+                                      : l[base + c];
+                sc[c] = apply_penalties(raw, cnt, pp);
                 taken[c] = 0;
             }
             sycl::group_barrier(it.get_group());
@@ -521,7 +527,13 @@ inline void coupled_draft_sample(sycl::queue& q, bool has_fp64, float* logits, i
                              sycl::access::address_space::global_space>(counts[sub]).fetch_add(1);
     });
     q.parallel_for(sycl::range<1>((size_t) nv), [=](sycl::id<1> i) {
-        logits[i] = apply_penalties(logits[i], counts[i], *params);
+        float raw = logits[i];
+        const float bs = params->bias_scale;
+        if (params->logit_bias && bs != 0.0f) {
+            const int fid = sub_to_id ? sub_to_id[(int) i[0]] : (int) i[0];
+            if (fid >= 0 && fid < id_vocab) raw += params->logit_bias[fid] * bs;
+        }
+        logits[i] = apply_penalties(raw, counts[i], *params);
     });
     Params unpenalized;
     split_stage1(q, logits, 1, nv, nullptr, 0, unpenalized, k, nb, lv, li);
@@ -562,6 +574,55 @@ inline sycl::event sample_greedy_prob_map_b70(sycl::queue& q, const float* logit
             const float m = l[best];
             float s = 0.0f;
             for (int i = tid; i < n_vocab; i += THREADS) s += sycl::exp(l[i] - m);
+            for (int off = 16; off > 0; off >>= 1) s += sycl::permute_group_by_xor(sg, s, off);
+            if ((tid & 31) == 0) part[tid >> 5] = s;
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int w = 0; w < THREADS / kWarp; ++w) tot += part[w];
+                probs_out[t] = 1.0f / tot;
+                ids_out[t] = sub_to_id ? sub_to_id[best] : best;
+            }
+        });
+    });
+}
+
+// Phase 26 (R3): biased variant of sample_greedy_prob_map_b70 for MTP draft graphs.
+// Reads the 4-byte scalar *bias_scale_ptr from mapped USM at execution time (graph-capture invariant,
+// no ContractionOff pragma, no h.depends_on). Maps sub-vocab index via sub_to_id when dhead is active.
+template <int THREADS>
+inline sycl::event sample_greedy_prob_map_biased_b70(sycl::queue& q, const float* logits, int n_rows, int n_vocab,
+                                                     const int32_t* sub_to_id, const float* logit_bias,
+                                                     const float* bias_scale_ptr, int32_t* ids_out, float* probs_out) {
+    static_assert(THREADS % kWarp == 0 && THREADS / kWarp <= kWarp, "work-group of 1..32 sub-groups");
+    return q.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(THREADS / kWarp), hd);
+        sycl::local_accessor<int, 1> si(sycl::range<1>(THREADS / kWarp), hd);
+        sycl::local_accessor<float, 1> part(sycl::range<1>(THREADS / kWarp), hd);
+        sycl::local_accessor<int, 1> pick(sycl::range<1>(1), hd);
+        hd.parallel_for(sycl::nd_range<1>((size_t) n_rows * THREADS, THREADS),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int t = (int) it.get_group(0), tid = (int) it.get_local_id(0);
+            const float* l = logits + (size_t) t * n_vocab;
+            const float bs = (logit_bias != nullptr && bias_scale_ptr != nullptr) ? *bias_scale_ptr : 0.0f;
+            auto score = [&](int v) -> float {
+                float x = l[v];
+                if (bs != 0.0f) {
+                    const int fid = sub_to_id ? sub_to_id[v] : v;
+                    x += logit_bias[fid] * bs;
+                }
+                return x;
+            };
+            float wv;
+            int wi;
+            block_argmax<THREADS>(it, n_vocab, &sv[0], &si[0], [&](int v, float& s) { s = score(v); return true; }, wv, wi);
+            if (tid == 0) pick[0] = wi < n_vocab ? wi : 0;
+            sycl::group_barrier(it.get_group());
+            const int best = pick[0];
+            const float m = score(best);
+            float s = 0.0f;
+            for (int i = tid; i < n_vocab; i += THREADS) s += sycl::exp(score(i) - m);
             for (int off = 16; off > 0; off >>= 1) s += sycl::permute_group_by_xor(sg, s, off);
             if ((tid & 31) == 0) part[tid >> 5] = s;
             sycl::group_barrier(it.get_group());

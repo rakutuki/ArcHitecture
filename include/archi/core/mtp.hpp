@@ -75,6 +75,8 @@ public:
 
     void set_draft_sampling(const archi::kernels::SamplerParams& sp);
 
+    void set_draft_bias(const float* d_bias, const float* h_scale, const float* m_scale);
+
     void set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next);
     bool coupled() const { return coupled_active_; }
 
@@ -117,6 +119,13 @@ private:
     bool setup_coupled(std::string& err);
     archi::gpu::Graph* round_exec_c_[9] = {};
     archi::gpu::Graph* step_exec_c_[9] = {};
+    archi::gpu::Graph* round_exec_b_[9] = {};
+    archi::gpu::Graph* step_exec_b_[9] = {};
+    const float* bias_dev_ = nullptr;
+    const float* bias_dev_captured_ = nullptr;
+    const float* h_bias_scale_ = nullptr;
+    const float* m_bias_scale_ = nullptr;
+    bool bias_rec_ = false;
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;
     int coupled_j_ = 0;

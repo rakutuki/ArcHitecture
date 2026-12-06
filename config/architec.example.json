@@ -50,6 +50,17 @@
   "expert_profile_save_every": 600,
   "conversation_save": "data/conversations",
   "conversation_save_compress": true,
+  "lang_guard": {
+    "enabled": false,
+    "mode": "off",
+    "penalty_non_jis": -4.5,
+    "penalty_hangul": -4.5,
+    "penalty_zh_func": -3.5,
+    "exempt_thinking": true,
+    "exempt_code_block": true,
+    "whitelist_conversation_chars": true,
+    "relax_consecutive_hits": 3
+  },
   "vision": {
     "exe": "build/architec-vision.exe",
     "mmproj": "data/models/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",

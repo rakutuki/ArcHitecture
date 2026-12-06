@@ -191,6 +191,20 @@ class BpeTokenizer:
             out.extend(self._encode_plain(text))
         return out
 
+    def token_to_bytes(self, tid):
+        """Return raw UTF-8 bytes of a single non-special token ID (empty bytes if unknown/special)."""
+        tok = self.id_to_token.get(int(tid))
+        if tok is None or tok in self._special_tokens:
+            return b""
+        buf = bytearray()
+        for c in tok:
+            b = _U2B.get(c)
+            if b is not None:
+                buf.append(b)
+            else:
+                buf.extend(c.encode("utf-8"))
+        return bytes(buf)
+
     def decode(self, ids):
         out, buf = [], bytearray()
         for i in ids:

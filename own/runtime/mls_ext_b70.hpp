@@ -99,6 +99,8 @@ inline void mtp_destroy(SelfT& s) {
     for (auto& e : s.step_exec) if (e) Ops::graph_destroy(e);
     for (auto& e : s.round_exec_c) if (e) Ops::graph_destroy(e);
     for (auto& e : s.step_exec_c) if (e) Ops::graph_destroy(e);
+    for (auto& e : s.round_exec_b) if (e) Ops::graph_destroy(e);
+    for (auto& e : s.step_exec_b) if (e) Ops::graph_destroy(e);
     if (s.cparams) Ops::free(s.cparams);
     if (s.cring) Ops::free(s.cring);
     if (s.dinv) Ops::free(s.dinv);
@@ -126,7 +128,26 @@ inline void mtp_set_draft_sampling(SelfT& s, const SamplerParamsT& sp) {
     s.coupled_active = s.coupled_ok && !sp.greedy && sp.temperature > 0.0f;
     if (!s.coupled_active) return;
     *s.h_cparams = sp;
+    if (s.bias_dev != nullptr) s.h_cparams->logit_bias = s.bias_dev;
     std::fill(s.h_chist, s.h_chist + Ops::kCoupledHistCap, -1);
+}
+
+template <class Ops, class SelfT>
+inline void mtp_set_draft_bias(SelfT& s, const float* d_bias, const float* h_scale, const float* m_scale) {
+    if (d_bias != nullptr && s.bias_dev_captured != nullptr && d_bias != s.bias_dev_captured) {
+        if (s.cs) Ops::stream_sync(s.cs);
+        for (auto& e : s.round_exec_b) { if (e) { Ops::graph_destroy(e); e = nullptr; } }
+        for (auto& e : s.step_exec_b)  { if (e) { Ops::graph_destroy(e); e = nullptr; } }
+        s.bias_dev_captured = nullptr;
+    }
+    s.bias_dev = d_bias;
+    s.h_bias_scale = h_scale;
+    s.m_bias_scale = m_scale;
+    if (s.coupled_active && s.h_cparams != nullptr) {
+        const float sc = (d_bias != nullptr) ? (h_scale != nullptr ? *h_scale : 1.0f) : 0.0f;
+        s.h_cparams->logit_bias = (sc != 0.0f) ? d_bias : nullptr;
+        s.h_cparams->bias_scale = sc;
+    }
 }
 
 template <class Ops, class SelfT>

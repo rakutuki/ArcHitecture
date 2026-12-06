@@ -77,6 +77,7 @@ struct GreedyParams {
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
     const float* logit_bias = nullptr; // device array [n_vocab], added before the penalties
+    float bias_scale = 1.0f;           // runtime scalar multiplier (0.0f disables bias without realloc)
 };
 
 namespace detail {
@@ -184,7 +185,7 @@ inline sycl::event greedy_launch(sycl::queue& q, const float* logits, int n_toke
             // the engine's score(v): the logit plus the bias, the penalties; a candidate wins only with a strictly larger
             // value (NaN never), each lane scanning its indices in increasing order
             auto take = [&](int v, float raw) {
-                float x = p.logit_bias ? raw + p.logit_bias[v] : raw;
+                float x = (p.logit_bias && p.bias_scale != 0.0f) ? raw + p.logit_bias[v] * p.bias_scale : raw;
                 int cnt = 0;
                 if (use_bits && (b[v >> 5] & (1u << (v & 31)))) cnt = history_count(hrow, hlen, v);
                 const float s = apply_penalties(x, cnt, p);
