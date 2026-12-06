@@ -1,0 +1,493 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Automatic environment & toolchain detector + offline build command generator.
+// Detects:
+//  (1) Prebuilt binaries (architec.exe, architec-vision.exe)
+//  (2) Python .venv / system Python & own/serve/server.py (supports side-by-side prod layouts)
+//  (3) Model pack / GGUF presence
+//  (4) Build toolchain (Intel oneAPI setvars.bat, CMake, Ninja, Visual Studio Build Tools)
+#pragma once
+
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "launcher_config.hpp"
+#include "log_engine.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace archi::launcher {
+
+namespace fs = std::filesystem;
+
+enum class BuildPreset {
+    Zen5B70Release = 0,       // architec + architec-vision + architec-launcher (Release, icx + Ninja)
+    Zen5B70WithTests = 1,     // Full Release build + pure-MIT test suites
+    CpuOnlyTools = 2,         // architec-vision + architec-launcher (fast CPU-only build)
+};
+
+inline std::wstring build_preset_id(BuildPreset p) {
+    switch (p) {
+        case BuildPreset::Zen5B70Release: return L"zen5-b70-release";
+        case BuildPreset::Zen5B70WithTests: return L"zen5-b70-with-tests";
+        case BuildPreset::CpuOnlyTools: return L"vision-and-launcher-only";
+    }
+    return L"zen5-b70-release";
+}
+
+inline std::wstring build_preset_label(BuildPreset p) {
+    switch (p) {
+        case BuildPreset::Zen5B70Release:
+            return L"Zen 5 + B70 本線 Release (architec + vision + launcher)";
+        case BuildPreset::Zen5B70WithTests:
+            return L"Zen 5 + B70 全ターゲット + 純 MIT テスト (Release)";
+        case BuildPreset::CpuOnlyTools:
+            return L"CPU ツールのみ高速ビルド (vision + launcher)";
+    }
+    return L"Zen 5 + B70 本線 Release";
+}
+
+inline BuildPreset parse_build_preset(std::string_view s) {
+    const std::string low = to_lower_ascii(s);
+    if (low == "zen5-b70-with-tests" || low == "with-tests" || low == "full") {
+        return BuildPreset::Zen5B70WithTests;
+    }
+    if (low == "vision-and-launcher-only" || low == "cpu-only" || low == "tools") {
+        return BuildPreset::CpuOnlyTools;
+    }
+    return BuildPreset::Zen5B70Release;
+}
+
+struct EnvironmentStatus {
+    fs::path root_dir;
+    fs::path source_dir;  // Where CMakeLists.txt lives (may equal root_dir)
+
+    // (1) Binaries
+    bool has_engine_exe = false;
+    fs::path engine_exe;
+    bool has_vision_exe = false;
+    fs::path vision_exe;
+
+    // (2) Python & serve layer
+    bool has_venv_python = false;
+    fs::path python_exe;
+    bool has_server_py = false;
+    fs::path server_py;
+    fs::path serve_pythonpath;  // Directory to prepend to PYTHONPATH (e.g. own-serve-m27 or root)
+
+    // (3) Model / Pack
+    bool has_model_pack = false;
+    fs::path model_pack_path;
+    bool has_config_file = false;
+    fs::path config_file;
+
+    // (4) Build toolchain
+    bool has_source_tree = false;
+    bool has_oneapi_setvars = false;
+    fs::path oneapi_setvars;
+    fs::path oneapi_root;
+    bool has_cmake = false;
+    fs::path cmake_exe;
+    bool has_ninja = false;
+    fs::path ninja_exe;
+    bool has_vs_build_tools = false;
+    fs::path vs_install_dir;
+
+    bool ready_to_launch() const {
+        return has_engine_exe && has_venv_python && has_server_py && has_config_file;
+    }
+
+    bool ready_to_build() const {
+        return has_source_tree && has_oneapi_setvars && has_cmake && has_ninja;
+    }
+
+    bool ready_to_build_cpu_only() const {
+        return has_source_tree && has_cmake && has_ninja && (has_oneapi_setvars || has_vs_build_tools);
+    }
+};
+
+inline std::wstring get_env_wide(const wchar_t* name) {
+#ifdef _WIN32
+    DWORD need = ::GetEnvironmentVariableW(name, nullptr, 0);
+    if (need == 0) return {};
+    std::wstring buf(need, L'\0');
+    DWORD got = ::GetEnvironmentVariableW(name, buf.data(), need);
+    buf.resize(got);
+    return buf;
+#else
+    (void)name;
+    return {};
+#endif
+}
+
+inline fs::path resolve_rel_path(const fs::path& base, const std::string& raw) {
+    if (raw.empty()) return {};
+    fs::path p(utf8_to_wide(raw));
+    if (p.is_absolute()) return p.lexically_normal();
+    return (base / p).lexically_normal();
+}
+
+inline fs::path find_in_path_win(const std::wstring& exe_name) {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH * 4]{};
+    DWORD n = ::SearchPathW(nullptr, exe_name.c_str(), nullptr,
+                            static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])), buf, nullptr);
+    if (n > 0 && n < sizeof(buf) / sizeof(buf[0])) {
+        return fs::path(buf);
+    }
+#else
+    (void)exe_name;
+#endif
+    return {};
+}
+
+inline fs::path detect_oneapi_setvars() {
+    std::error_code ec;
+    std::vector<fs::path> candidates;
+    std::wstring env_root = get_env_wide(L"ONEAPI_ROOT");
+    if (!env_root.empty()) {
+        candidates.push_back(fs::path(env_root) / L"setvars.bat");
+    }
+    std::wstring pf86 = get_env_wide(L"ProgramFiles(x86)");
+    if (!pf86.empty()) candidates.push_back(fs::path(pf86) / L"Intel" / L"oneAPI" / L"setvars.bat");
+    std::wstring pf = get_env_wide(L"ProgramFiles");
+    if (!pf.empty()) candidates.push_back(fs::path(pf) / L"Intel" / L"oneAPI" / L"setvars.bat");
+    candidates.push_back(L"C:\\Program Files (x86)\\Intel\\oneAPI\\setvars.bat");
+    candidates.push_back(L"C:\\Program Files\\Intel\\oneAPI\\setvars.bat");
+    for (const auto& c : candidates) {
+        if (fs::is_regular_file(c, ec)) return c.lexically_normal();
+    }
+    return {};
+}
+
+inline fs::path detect_cmake_exe() {
+    std::error_code ec;
+    if (auto p = find_in_path_win(L"cmake.exe"); !p.empty() && fs::is_regular_file(p, ec)) return p;
+    std::vector<fs::path> candidates;
+    std::wstring pf = get_env_wide(L"ProgramFiles");
+    if (!pf.empty()) candidates.push_back(fs::path(pf) / L"CMake" / L"bin" / L"cmake.exe");
+    candidates.push_back(L"C:\\Program Files\\CMake\\bin\\cmake.exe");
+    for (const auto& c : candidates) {
+        if (fs::is_regular_file(c, ec)) return c.lexically_normal();
+    }
+    return {};
+}
+
+inline fs::path detect_ninja_exe() {
+    std::error_code ec;
+    if (auto p = find_in_path_win(L"ninja.exe"); !p.empty() && fs::is_regular_file(p, ec)) return p;
+    std::wstring local_app = get_env_wide(L"LOCALAPPDATA");
+    if (!local_app.empty()) {
+        fs::path wg = fs::path(local_app) / L"Microsoft" / L"WinGet" / L"Packages";
+        if (fs::is_directory(wg, ec)) {
+            for (const auto& e : fs::directory_iterator(wg, ec)) {
+                std::wstring n = e.path().filename().wstring();
+                if (n.find(L"Ninja") != std::wstring::npos) {
+                    fs::path cand = e.path() / L"ninja.exe";
+                    if (fs::is_regular_file(cand, ec)) return cand.lexically_normal();
+                }
+            }
+        }
+    }
+    return {};
+}
+
+inline fs::path detect_vs_build_tools() {
+    std::error_code ec;
+    // Check common Visual Studio 2022 / 2026 (18) / BuildTools paths without spawning external processes
+    std::vector<fs::path> roots;
+    std::wstring pf = get_env_wide(L"ProgramFiles");
+    std::wstring pf86 = get_env_wide(L"ProgramFiles(x86)");
+    if (!pf.empty()) roots.push_back(fs::path(pf) / L"Microsoft Visual Studio");
+    if (!pf86.empty()) roots.push_back(fs::path(pf86) / L"Microsoft Visual Studio");
+
+    const std::vector<std::wstring> years = {L"18", L"2026", L"2022", L"2019"};
+    const std::vector<std::wstring> editions = {L"BuildTools", L"Community", L"Professional", L"Enterprise"};
+    for (const auto& r : roots) {
+        for (const auto& y : years) {
+            for (const auto& ed : editions) {
+                fs::path base = r / y / ed;
+                fs::path vcvars = base / L"VC" / L"Auxiliary" / L"Build" / L"vcvars64.bat";
+                if (fs::is_regular_file(vcvars, ec)) {
+                    return base.lexically_normal();
+                }
+            }
+        }
+    }
+    // Also check vswhere.exe presence as indicator of VS installation
+    if (!pf86.empty()) {
+        fs::path vswhere = fs::path(pf86) / L"Microsoft Visual Studio" / L"Installer" / L"vswhere.exe";
+        if (fs::is_regular_file(vswhere, ec)) {
+            return vswhere.parent_path().lexically_normal();
+        }
+    }
+    return {};
+}
+
+// Collect oneAPI runtime bin directories so child `architec.exe` finds sycl8.dll even when
+// launched by double-clicking the GUI without running setvars.bat in a terminal.
+inline std::vector<fs::path> collect_oneapi_runtime_bins(const fs::path& oneapi_root) {
+    std::vector<fs::path> bins;
+    if (oneapi_root.empty()) return bins;
+    std::error_code ec;
+    const std::vector<fs::path> rels = {
+        L"compiler\\latest\\bin",
+        L"compiler\\latest\\windows\\redist\\intel64_win\\compiler",
+        L"tbb\\latest\\bin",
+        L"umf\\latest\\bin",
+    };
+    for (const auto& rel : rels) {
+        fs::path p = (oneapi_root / rel).lexically_normal();
+        if (fs::is_directory(p, ec)) bins.push_back(p);
+    }
+    return bins;
+}
+
+// Determine the workspace/installation root given the executable directory (supports bin/ or build/ subdirs).
+inline fs::path infer_root_from_exe_dir(const fs::path& exe_dir) {
+    std::error_code ec;
+    auto looks_like_root = [&](const fs::path& d) -> bool {
+        return fs::is_regular_file(d / L"CMakeLists.txt", ec) ||
+               fs::is_directory(d / L"config", ec) ||
+               fs::is_directory(d / L"own" / L"serve", ec) ||
+               fs::is_regular_file(d / L"START-HERE21.bat", ec);
+    };
+    if (looks_like_root(exe_dir)) return exe_dir.lexically_normal();
+    if (exe_dir.has_parent_path() && looks_like_root(exe_dir.parent_path())) {
+        return exe_dir.parent_path().lexically_normal();
+    }
+    return exe_dir.lexically_normal();
+}
+
+// Pick the newest side-by-side own-serve-* directory or standard root/own/serve/server.py.
+inline bool detect_serve_script(const fs::path& root, fs::path& server_py_out, fs::path& pythonpath_out) {
+    std::error_code ec;
+    // 1) Check side-by-side production serve dirs (own-serve-m27, own-serve-m26, own-serve-m5, ...)
+    std::vector<fs::path> side_dirs;
+    if (fs::is_directory(root, ec)) {
+        for (const auto& e : fs::directory_iterator(root, ec)) {
+            if (!e.is_directory(ec)) continue;
+            std::wstring name = e.path().filename().wstring();
+            if (name.rfind(L"own-serve-", 0) == 0) {
+                fs::path sp = e.path() / L"own" / L"serve" / L"server.py";
+                if (fs::is_regular_file(sp, ec)) {
+                    side_dirs.push_back(e.path());
+                }
+            }
+        }
+    }
+    if (!side_dirs.empty()) {
+        // Natural numeric sort on suffix so own-serve-m27 beats own-serve-m26 and own-serve-m5
+        auto extract_num = [](const fs::path& p) -> int {
+            std::wstring n = p.filename().wstring();
+            int val = 0;
+            bool in_num = false;
+            for (wchar_t c : n) {
+                if (c >= L'0' && c <= L'9') {
+                    val = val * 10 + (c - L'0');
+                    in_num = true;
+                } else if (in_num) {
+                    break;
+                }
+            }
+            return val;
+        };
+        std::sort(side_dirs.begin(), side_dirs.end(), [&](const fs::path& a, const fs::path& b) {
+            int na = extract_num(a), nb = extract_num(b);
+            if (na != nb) return na > nb;
+            return a.filename().wstring() > b.filename().wstring();
+        });
+        pythonpath_out = side_dirs.front().lexically_normal();
+        server_py_out = (pythonpath_out / L"own" / L"serve" / L"server.py").lexically_normal();
+        return true;
+    }
+
+    // 2) Standard repository / release layout
+    fs::path std_sp = root / L"own" / L"serve" / L"server.py";
+    if (fs::is_regular_file(std_sp, ec)) {
+        pythonpath_out = root.lexically_normal();
+        server_py_out = std_sp.lexically_normal();
+        return true;
+    }
+    return false;
+}
+
+inline EnvironmentStatus detect_environment(
+    const fs::path& root_dir,
+    const LauncherConfig* cfg = nullptr,
+    bool probe_system_toolchain = true) {
+    EnvironmentStatus st;
+    std::error_code ec;
+    st.root_dir = root_dir.lexically_normal();
+
+    // Source tree detection (root itself, or sibling ArcHitecture-core if running inside prod dir)
+    if (fs::is_regular_file(st.root_dir / L"CMakeLists.txt", ec)) {
+        st.has_source_tree = true;
+        st.source_dir = st.root_dir;
+    } else if (st.root_dir.has_parent_path() &&
+               fs::is_regular_file(st.root_dir.parent_path() / L"ArcHitecture-core" / L"CMakeLists.txt", ec)) {
+        st.has_source_tree = true;
+        st.source_dir = (st.root_dir.parent_path() / L"ArcHitecture-core").lexically_normal();
+    }
+
+    // Config file detection
+    if (cfg && !cfg->config_path.empty()) {
+        fs::path cp = resolve_rel_path(st.root_dir, cfg->config_path);
+        if (fs::is_regular_file(cp, ec)) {
+            st.has_config_file = true;
+            st.config_file = cp;
+        }
+    }
+    if (!st.has_config_file) {
+        auto profiles = discover_config_profiles(st.root_dir);
+        if (!profiles.empty()) {
+            st.has_config_file = true;
+            st.config_file = profiles.front();
+        }
+    }
+
+    // (1) Engine & Vision binaries
+    std::vector<fs::path> eng_cands;
+    if (cfg && !cfg->exe.empty()) {
+        fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
+        eng_cands.push_back(resolve_rel_path(base, cfg->exe));
+        eng_cands.push_back(resolve_rel_path(st.root_dir, cfg->exe));
+    }
+    eng_cands.push_back(st.root_dir / L"bin" / L"architec.exe");
+    eng_cands.push_back(st.root_dir / L"build" / L"architec.exe");
+    eng_cands.push_back(st.root_dir / L"architec.exe");
+    for (const auto& c : eng_cands) {
+        if (!c.empty() && fs::is_regular_file(c, ec)) {
+            st.has_engine_exe = true;
+            st.engine_exe = c.lexically_normal();
+            break;
+        }
+    }
+
+    std::vector<fs::path> vis_cands;
+    if (cfg && !cfg->vision_exe.empty()) {
+        fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
+        vis_cands.push_back(resolve_rel_path(base, cfg->vision_exe));
+        vis_cands.push_back(resolve_rel_path(st.root_dir, cfg->vision_exe));
+    }
+    vis_cands.push_back(st.root_dir / L"bin" / L"architec-vision.exe");
+    vis_cands.push_back(st.root_dir / L"build" / L"architec-vision.exe");
+    vis_cands.push_back(st.root_dir / L"architec-vision.exe");
+    for (const auto& c : vis_cands) {
+        if (!c.empty() && fs::is_regular_file(c, ec)) {
+            st.has_vision_exe = true;
+            st.vision_exe = c.lexically_normal();
+            break;
+        }
+    }
+
+    // (2) Python .venv & server.py
+    fs::path venv_py = st.root_dir / L".venv" / L"Scripts" / L"python.exe";
+    if (fs::is_regular_file(venv_py, ec)) {
+        st.has_venv_python = true;
+        st.python_exe = venv_py.lexically_normal();
+    } else if (probe_system_toolchain) {
+        fs::path sys_py = find_in_path_win(L"python.exe");
+        if (!sys_py.empty()) {
+#ifdef _WIN32
+            DWORD attr = ::GetFileAttributesW(sys_py.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                st.python_exe = sys_py;
+            }
+#else
+            if (fs::is_regular_file(sys_py, ec)) st.python_exe = sys_py;
+#endif
+        }
+    }
+    st.has_server_py = detect_serve_script(st.root_dir, st.server_py, st.serve_pythonpath);
+
+    // (3) Model pack presence
+    if (cfg && !cfg->pack_dir.empty()) {
+        fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
+        fs::path pk = resolve_rel_path(base, cfg->pack_dir);
+        if (fs::is_directory(pk, ec)) {
+            st.has_model_pack = true;
+            st.model_pack_path = pk;
+        }
+    }
+    if (!st.has_model_pack) {
+        fs::path packs = st.root_dir / L"data" / L"packs";
+        if (fs::is_directory(packs, ec)) {
+            for (const auto& e : fs::directory_iterator(packs, ec)) {
+                if (e.is_directory(ec)) {
+                    st.has_model_pack = true;
+                    st.model_pack_path = e.path().lexically_normal();
+                    break;
+                }
+            }
+        }
+    }
+
+    // (4) Build toolchain
+    if (probe_system_toolchain) {
+        st.oneapi_setvars = detect_oneapi_setvars();
+        st.has_oneapi_setvars = !st.oneapi_setvars.empty();
+        if (st.has_oneapi_setvars) st.oneapi_root = st.oneapi_setvars.parent_path();
+
+        st.cmake_exe = detect_cmake_exe();
+        st.has_cmake = !st.cmake_exe.empty();
+
+        st.ninja_exe = detect_ninja_exe();
+        st.has_ninja = !st.ninja_exe.empty();
+
+        st.vs_install_dir = detect_vs_build_tools();
+        st.has_vs_build_tools = !st.vs_install_dir.empty();
+    }
+    return st;
+}
+
+// Build a cmd.exe command line that initializes oneAPI setvars.bat, configures CMake+Ninja offline,
+// and compiles the chosen preset targets.
+inline std::wstring build_offline_compile_cmdline(
+    const EnvironmentStatus& env,
+    BuildPreset preset,
+    const fs::path& build_dir_override = {}) {
+    const fs::path src = env.source_dir.empty() ? env.root_dir : env.source_dir;
+    const fs::path bdir = build_dir_override.empty() ? (src / L"build") : build_dir_override;
+    const std::wstring cmake_cmd = env.cmake_exe.empty() ? L"cmake" : quote_win_arg(env.cmake_exe.wstring());
+
+    std::wstring script;
+    if (env.has_oneapi_setvars) {
+        script += L"call " + quote_win_arg(env.oneapi_setvars.wstring()) + L" intel64 >nul && ";
+    }
+    if (!env.ninja_exe.empty()) {
+        script += L"set \"PATH=" + env.ninja_exe.parent_path().wstring() + L";%PATH%\" && ";
+    }
+
+    const bool with_tests = (preset == BuildPreset::Zen5B70WithTests);
+    script += cmake_cmd + L" -S " + quote_win_arg(src.wstring()) +
+              L" -B " + quote_win_arg(bdir.wstring()) +
+              L" -G Ninja -DCMAKE_BUILD_TYPE=Release"
+              L" -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx"
+              L" -DARCHI_BUILD_TESTS=" + std::wstring(with_tests ? L"ON" : L"OFF") +
+              L" -DARCHI_BUILD_LAUNCHER=ON && ";
+
+    script += cmake_cmd + L" --build " + quote_win_arg(bdir.wstring());
+    if (preset == BuildPreset::Zen5B70Release) {
+        script += L" --target architec architec-vision architec-launcher";
+    } else if (preset == BuildPreset::CpuOnlyTools) {
+        script += L" --target architec-vision architec-launcher";
+    }
+    script += L" --parallel";
+
+    return L"cmd.exe /d /s /c \"" + script + L"\"";
+}
+
+}  // namespace archi::launcher

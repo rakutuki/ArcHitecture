@@ -31,6 +31,7 @@ if(WIN32)
 endif()
 
 option(ARCHI_BUILD_TESTS "Build pure-MIT unit and GPU test suites" ON)
+option(ARCHI_BUILD_LAUNCHER "Build pure-MIT Win32 GUI launcher (architec-launcher.exe)" ON)
 option(ARCHI_WERROR "Treat warnings as errors" OFF)
 option(ARCHI_XE_IQ4_LUT_SWAR "Use SWAR LUT for IQ4_NL codebook lookup" OFF)
 
@@ -332,6 +333,25 @@ if(WIN32)
   target_link_libraries(architec-vision PRIVATE windowscodecs ole32)
 endif()
 
+# Pure-MIT Win32 GUI Launcher: zero SYCL/GPU, zero external DLLs (static CRT + Windows system DLLs only).
+if(WIN32 AND ARCHI_BUILD_LAUNCHER)
+  add_executable(architec-launcher WIN32 engine/app/launcher_main.cpp)
+  target_include_directories(architec-launcher PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/own)
+  target_compile_definitions(architec-launcher PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(architec-launcher PRIVATE -Wall -Wextra -Os /GR-)
+  set_property(TARGET architec-launcher PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  target_link_libraries(architec-launcher PRIVATE
+    user32 gdi32 comctl32 comdlg32 shell32 advapi32 winhttp dwmapi uxtheme ole32
+  )
+  set(_launcher_manifest "${CMAKE_CURRENT_SOURCE_DIR}/cmake/architec-launcher.manifest")
+  target_link_options(architec-launcher PRIVATE
+    "LINKER:/MANIFESTINPUT:${_launcher_manifest}"
+    "LINKER:/OPT:REF"
+    "LINKER:/OPT:ICF"
+    "LINKER:/DEBUG:NONE"
+  )
+endif()
+
 configure_file(cmake/BUILD.json.in BUILD.json @ONLY)
 
 # ---- Pure-MIT Test Suites --------------------------------------------------
@@ -452,5 +472,22 @@ if(ARCHI_BUILD_TESTS)
     target_compile_options(archi_cvec_test PRIVATE -fno-fast-math -ffp-contract=off)
     add_test(NAME archi_cvec_test COMMAND archi_cvec_test)
     set_tests_properties(archi_cvec_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_launcher_test.cpp")
+    add_executable(archi_launcher_test tests/archi_launcher_test.cpp)
+    target_include_directories(archi_launcher_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/own)
+    target_compile_options(archi_launcher_test PRIVATE -Wall -Wextra)
+    target_link_libraries(archi_launcher_test PRIVATE Threads::Threads)
+    if(WIN32)
+      target_compile_definitions(archi_launcher_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+      set_property(TARGET archi_launcher_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+      target_link_libraries(archi_launcher_test PRIVATE winhttp)
+    endif()
+    add_test(NAME archi_launcher_test COMMAND archi_launcher_test)
+    set_tests_properties(archi_launcher_test PROPERTIES TIMEOUT 60)
+  endif()
+  if(WIN32 AND ARCHI_BUILD_LAUNCHER)
+    add_test(NAME architec_launcher_selftest COMMAND architec-launcher --selftest)
+    set_tests_properties(architec_launcher_selftest PROPERTIES TIMEOUT 60)
   endif()
 endif()

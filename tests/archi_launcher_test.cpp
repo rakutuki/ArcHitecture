@@ -1,0 +1,402 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Pure-MIT unit & integration test suite for Phase 28 GUI Launcher (architec-launcher).
+// Tests: JSON round-trip, config/CLI generation, R3/R2 default-OFF contract, keepwarm filter,
+// UTF-8/CP932 split-chunk decoding, environment & toolchain detection, and Win32 Job Object process lifecycle.
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "launcher/env_detector.hpp"
+#include "launcher/json_lite.hpp"
+#include "launcher/launcher_config.hpp"
+#include "launcher/log_engine.hpp"
+#include "launcher/process_monitor.hpp"
+
+using namespace archi::launcher;
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const char* expr, int line) {
+    if (cond) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "[FAIL] line %d: %s\n", line, expr);
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+void test_json_roundtrip_and_unknown_preservation() {
+    const std::string src = "\xEF\xBB\xBF"
+        R"({
+  "exe": "C:\\opt\\engine\\architec.exe",
+  "host": "0.0.0.0",
+  "port": 8080,
+  "keepwarm": 25,
+  "args": ["--pack", "data/packs/iq3_s", "--max-context", "262144", "--kv", "int8", "--spec", "4"],
+  "env": {"ZES_ENABLE_SYSMAN": "1", "STRATA_KVA": "1"},
+  "conversation_save_compress": true,
+  "reasoning_budget_tokens": 4096,
+  "vision": {"exe": "build/architec-vision.exe", "gpu": false, "max_tokens": 1024},
+  "lang_guard": {"enabled": false, "mode": "off", "penalty_non_jis": -4.5},
+  "control_vector": {"enabled": false, "path": "", "mode": "project", "dir": "per-layer", "layers": [4, 44], "default_scale": 1.0}
+})";
+
+    LauncherConfig cfg;
+    std::string err;
+    CHECK(load_config_from_json_string(src, cfg, &err));
+    CHECK(cfg.host == "0.0.0.0");
+    CHECK(cfg.port == 8080);
+    CHECK(cfg.max_context == 262144);
+    CHECK(cfg.pack_dir == "data/packs/iq3_s");
+    CHECK(cfg.vision_exe == "build/architec-vision.exe");
+    CHECK(!cfg.lang_guard_enabled);
+    CHECK(cfg.lang_guard_mode == "off");
+    CHECK(!cfg.cvec_enabled);
+    CHECK(cfg.cvec_path.empty());
+    CHECK(std::fabs(cfg.cvec_scale - 1.0) < 1e-9);
+
+    // Modify UI-editable fields and serialize back
+    cfg.port = 18080;
+    cfg.max_context = 131072;
+    cfg.lang_guard_enabled = true;
+    cfg.lang_guard_mode = "auto";
+    cfg.cvec_enabled = true;
+    cfg.cvec_path = "synth.gguf";
+    cfg.cvec_scale = 0.75;
+    cfg.cvec_dir = "shared";
+
+    JsonValue out = apply_config_to_json(cfg);
+    std::string dumped = dump_json(out, 2);
+
+    // Re-parse and verify unknown keys & flags are completely preserved
+    LauncherConfig cfg2;
+    CHECK(load_config_from_json_string(dumped, cfg2, &err));
+    CHECK(cfg2.port == 18080);
+    CHECK(cfg2.max_context == 131072);
+    CHECK(cfg2.lang_guard_enabled);
+    CHECK(cfg2.lang_guard_mode == "auto");
+    CHECK(cfg2.cvec_enabled);
+    CHECK(cfg2.cvec_path == "synth.gguf");
+    CHECK(cfg2.cvec_dir == "shared");
+    CHECK(std::fabs(cfg2.cvec_scale - 0.75) < 1e-6);
+
+    // Verify unknown keys & engine flags survived untouched
+    CHECK(cfg2.raw_json.find("conversation_save_compress") != nullptr);
+    CHECK(cfg2.raw_json.find("conversation_save_compress")->as_bool(false) == true);
+    CHECK(cfg2.raw_json.find("reasoning_budget_tokens")->as_int() == 4096);
+    CHECK(cfg2.raw_json.find("env")->find("STRATA_KVA")->as_string() == "1");
+    CHECK(get_arg_flag(*cfg2.raw_json.find("args"), "--kv") == "int8");
+    CHECK(get_arg_flag(*cfg2.raw_json.find("args"), "--spec") == "4");
+    CHECK(cfg2.raw_json.find("vision")->find("max_tokens")->as_int() == 1024);
+
+    // Unicode surrogate pair & escapes
+    JsonValue uj;
+    CHECK(parse_json(R"({"ja":"\u65E5\u672C\u8A9E","emoji":"\uD83D\uDE80"})", uj, &err));
+    CHECK(uj.find("ja")->as_string() == "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E");
+    CHECK(uj.find("emoji")->as_string() == "\xF0\x9F\x9A\x80");
+}
+
+void test_cli_generation_and_quoting() {
+    CHECK(quote_win_arg(L"simple") == L"simple");
+    CHECK(quote_win_arg(L"path with space\\a") == L"\"path with space\\a\"");
+    CHECK(quote_win_arg(L"C:\\Program Files\\") == L"\"C:\\Program Files\\\\\"");
+    CHECK(quote_win_arg(L"a\"b") == L"\"a\\\"b\"");
+
+    LauncherConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 18080;
+    cfg.keepwarm_s = 25.0;
+    cfg.lang_guard_enabled = false;
+    cfg.lang_guard_mode = "off";
+    cfg.cvec_enabled = false;
+    cfg.cvec_path = "";
+
+    auto argv = build_server_argv(L".venv\\Scripts\\python.exe", L"own\\serve\\server.py",
+                                  L"config\\architec.json", cfg, L"architec");
+    std::wstring cmd = join_win_cmdline(argv);
+    CHECK(cmd.find(L"--engine architec") != std::wstring::npos);
+    CHECK(cmd.find(L"--host 127.0.0.1") != std::wstring::npos);
+    CHECK(cmd.find(L"--port 18080") != std::wstring::npos);
+    CHECK(cmd.find(L"--lang-guard off") != std::wstring::npos);
+    CHECK(cmd.find(L"--cvec-enabled off") != std::wstring::npos);
+    CHECK(cmd.find(L"--cvec-path") == std::wstring::npos);
+
+    // Enable both R3 and R2
+    cfg.lang_guard_enabled = true;
+    cfg.lang_guard_mode = "ja";
+    cfg.cvec_enabled = true;
+    cfg.cvec_path = "C:\\temp\\my vec.gguf";
+    cfg.cvec_scale = 0.5;
+    cfg.cvec_dir = "shared";
+    auto argv2 = build_server_argv(L"python.exe", L"server.py", L"cfg.json", cfg, L"architec");
+    std::wstring cmd2 = join_win_cmdline(argv2);
+    CHECK(cmd2.find(L"--lang-guard ja") != std::wstring::npos);
+    CHECK(cmd2.find(L"--cvec-enabled on") != std::wstring::npos);
+    CHECK(cmd2.find(L"--cvec-path \"C:\\temp\\my vec.gguf\"") != std::wstring::npos);
+    CHECK(cmd2.find(L"--cvec-scale 0.5") != std::wstring::npos);
+    CHECK(cmd2.find(L"--cvec-dir shared") != std::wstring::npos);
+
+    // Validation guards
+    LauncherConfig bad = cfg;
+    bad.cvec_enabled = true;
+    bad.cvec_path.clear();
+    CHECK(!validate_launcher_config(bad).empty());
+    bad.cvec_enabled = false;
+    bad.port = 70000;
+    CHECK(!validate_launcher_config(bad).empty());
+}
+
+void test_keepwarm_filter_and_ring_buffer() {
+    // Filtered lines
+    CHECK(is_keepwarm_log_line("[keepwarm] ok 14.2 ms"));
+    CHECK(is_keepwarm_log_line("Keepwarm: tick #12 ok"));
+    CHECK(is_keepwarm_log_line("internal_keepwarm completed"));
+    CHECK(is_keepwarm_log_line("127.0.0.1 - - \"GET /health HTTP/1.1\" 200 -"));
+    CHECK(is_keepwarm_log_line("127.0.0.1 - - \"GET /metrics HTTP/1.1\" 200 -"));
+    CHECK(is_keepwarm_log_line("GEN 1 ckpt=0 1,2,3"));
+    CHECK(is_keepwarm_log_line(": keep-alive"));
+
+    // NEVER filtered lines (normal logs + keepwarm errors!)
+    CHECK(!is_keepwarm_log_line("ready: http://127.0.0.1:8080"));
+    CHECK(!is_keepwarm_log_line("strata: startup_timing_ms: total=4174.1"));
+    CHECK(!is_keepwarm_log_line("[keepwarm] ERROR: engine died (rc=1)"));
+    CHECK(!is_keepwarm_log_line("keepwarm failed: timeout exception"));
+    CHECK(!is_keepwarm_log_line("keepwarm interval configured: 25s"));
+    CHECK(!is_keepwarm_log_line("127.0.0.1 - - \"GET /health HTTP/1.1\" 503 -"));
+
+    LogRingBuffer buf(100);
+    CHECK(buf.append(L"ready: http://127.0.0.1:8080", true) == true);
+    CHECK(buf.append(L"[keepwarm] ok 11.0 ms", true) == false);
+    CHECK(buf.append(L"[keepwarm] ERROR: connection lost", true) == true);
+    CHECK(buf.append(L"keepwarm: ping 2", true) == false);
+    CHECK(buf.total_count() == 4);
+    CHECK(buf.keepwarm_hidden_count() == 2);
+
+    std::string filtered = buf.render_utf8(true);
+    std::string unfiltered = buf.render_utf8(false);
+    CHECK(filtered.find("ready:") != std::string::npos);
+    CHECK(filtered.find("ERROR: connection lost") != std::string::npos);
+    CHECK(filtered.find("[keepwarm] ok") == std::string::npos);
+    CHECK(unfiltered.find("[keepwarm] ok") != std::string::npos);
+    CHECK(unfiltered.find("keepwarm: ping 2") != std::string::npos);
+}
+
+void test_utf8_and_cp932_split_chunk_decoder() {
+    // Valid UTF-8 Japanese string split mid-character across chunks
+    const std::string jp_utf8 = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88";  // 日本語テスト
+    CHECK(is_valid_utf8(jp_utf8));
+    std::string full_utf8 = "\x1b[32m" + jp_utf8 + "\x1b[0m\r\n";
+
+    TextStreamDecoder dec;
+    auto l1 = dec.feed(std::string_view(full_utf8).substr(0, 7));  // split inside multi-byte char
+    CHECK(l1.empty());
+    auto l2 = dec.feed(std::string_view(full_utf8).substr(7));
+    CHECK(l2.size() == 1);
+    CHECK(wide_to_utf8(l2[0]) == jp_utf8);
+
+    // CP932 bytes for "日本語" = 93 FA 96 7B 8C EA (invalid UTF-8 -> auto CP932 decode on Windows)
+    const std::string jp_cp932("\x93\xFA\x96\x7B\x8C\xEA", 6);
+    CHECK(!is_valid_utf8(jp_cp932));
+#ifdef _WIN32
+    std::wstring w_cp932 = decode_line_auto(jp_cp932);
+    CHECK(w_cp932 == L"\u65E5\u672C\u8A9E");
+#endif
+
+    // Build progress parser
+    int cur = 0, tot = 0;
+    CHECK(parse_build_progress("[1/95] Building CXX object foo.cpp.obj", cur, tot));
+    CHECK(cur == 1 && tot == 95);
+    CHECK(parse_build_progress("  [95/95] Linking CXX executable architec.exe", cur, tot));
+    CHECK(cur == 95 && tot == 95);
+    CHECK(!parse_build_progress("[96/95] invalid", cur, tot));
+    CHECK(!parse_build_progress("[info] not progress", cur, tot));
+}
+
+void test_env_detection_and_build_cmdline() {
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_test_env";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / L"config", ec);
+    fs::create_directories(tmp / L"own-serve-m26" / L"own" / L"serve", ec);
+    fs::create_directories(tmp / L"own-serve-m27" / L"own" / L"serve", ec);
+    fs::create_directories(tmp / L".venv" / L"Scripts", ec);
+    fs::create_directories(tmp / L"data" / L"packs" / L"iq3_s", ec);
+
+    // Unbuilt state: CMakeLists.txt exists, no architec.exe yet
+    std::ofstream(tmp / L"CMakeLists.txt") << "# dummy\n";
+    std::ofstream(tmp / L"own-serve-m26" / L"own" / L"serve" / L"server.py") << "# m26\n";
+    std::ofstream(tmp / L"own-serve-m27" / L"own" / L"serve" / L"server.py") << "# m27\n";
+    std::ofstream(tmp / L".venv" / L"Scripts" / L"python.exe") << "MZ";
+    std::ofstream(tmp / L"config" / L"prod-architec-m27b.json") << R"({"exe":"build/architec.exe","port":8080})";
+
+    EnvironmentStatus st_unbuilt = detect_environment(tmp, nullptr, false);
+    CHECK(!st_unbuilt.has_engine_exe);
+    CHECK(st_unbuilt.has_venv_python);
+    CHECK(st_unbuilt.has_server_py);
+    CHECK(st_unbuilt.serve_pythonpath.filename() == L"own-serve-m27");  // newest side-by-side wins
+    CHECK(st_unbuilt.has_model_pack);
+    CHECK(st_unbuilt.has_config_file);
+    CHECK(st_unbuilt.has_source_tree);
+    CHECK(!st_unbuilt.ready_to_launch());
+
+    // Simulate toolchain detected -> verify build command generation
+    st_unbuilt.has_oneapi_setvars = true;
+    st_unbuilt.oneapi_setvars = L"C:\\Program Files (x86)\\Intel\\oneAPI\\setvars.bat";
+    st_unbuilt.has_cmake = true;
+    st_unbuilt.cmake_exe = L"C:\\Program Files\\CMake\\bin\\cmake.exe";
+    st_unbuilt.has_ninja = true;
+    st_unbuilt.ninja_exe = L"C:\\tools\\ninja.exe";
+    CHECK(st_unbuilt.ready_to_build());
+    std::wstring bcmd = build_offline_compile_cmdline(st_unbuilt, BuildPreset::Zen5B70Release);
+    CHECK(bcmd.find(L"setvars.bat") != std::wstring::npos);
+    CHECK(bcmd.find(L"-G Ninja") != std::wstring::npos);
+    CHECK(bcmd.find(L"-DCMAKE_CXX_COMPILER=icx") != std::wstring::npos);
+    CHECK(bcmd.find(L"--target architec architec-vision architec-launcher") != std::wstring::npos);
+
+    // After build completes: binaries exist -> ready_to_launch becomes true
+    fs::create_directories(tmp / L"build", ec);
+    std::ofstream(tmp / L"build" / L"architec.exe") << "MZ";
+    std::ofstream(tmp / L"build" / L"architec-vision.exe") << "MZ";
+    EnvironmentStatus st_built = detect_environment(tmp, nullptr, false);
+    CHECK(st_built.has_engine_exe);
+    CHECK(st_built.has_vision_exe);
+    CHECK(st_built.ready_to_launch());
+
+    // Save/load config file round-trip on disk
+    LauncherConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 18081;
+    cfg.lang_guard_enabled = false;
+    cfg.cvec_enabled = false;
+    std::string err;
+    fs::path cfg_out = tmp / L"config" / L"saved.json";
+    CHECK(save_config_file(cfg_out, cfg, &err));
+    LauncherConfig cfg_reloaded;
+    CHECK(load_config_file(cfg_out, cfg_reloaded, &err));
+    CHECK(cfg_reloaded.port == 18081);
+
+    fs::remove_all(tmp, ec);
+}
+
+void test_metrics_parser() {
+    const std::string health = R"({"loaded": true, "status": "ok"})";
+    bool loaded = false;
+    std::string status;
+    CHECK(parse_health_json(health, loaded, status));
+    CHECK(loaded && status == "ok");
+
+    const std::string metrics = R"({
+        "engine": {"version": "architec-core-1.0.0", "expert_slots": 11520, "vram_free_mib": 1030},
+        "live": {"state": "idle", "tok_s": 88.5},
+        "vision": {"ready": true},
+        "keepwarm": {"count": 14},
+        "runtime_control": {
+            "lang_guard": {"enabled": true, "mode": "auto"},
+            "control_vector": {"enabled": false, "loaded": true, "default_scale": 1.0}
+        }
+    })";
+    HealthSnapshot snap;
+    CHECK(parse_metrics_json(metrics, snap));
+    CHECK(snap.version == "architec-core-1.0.0");
+    CHECK(snap.expert_slots == 11520);
+    CHECK(snap.vram_free_mib == 1030);
+    CHECK(std::fabs(snap.tok_s - 88.5) < 1e-6);
+    CHECK(snap.vision_ready);
+    CHECK(snap.keepwarm_count == 14);
+    CHECK(snap.lang_guard_enabled && snap.lang_guard_mode == "auto");
+    CHECK(!snap.cvec_enabled && snap.cvec_loaded);
+}
+
+#ifdef _WIN32
+void test_win32_managed_process_and_job_cleanup() {
+    ManagedProcess proc;
+    std::mutex mu;
+    std::vector<std::wstring> lines;
+    std::atomic<bool> exited{false};
+    std::atomic<DWORD> rc{999};
+    std::string err;
+
+    // 1) Short-lived child: verify async pipe capture + EOF exit (no deadlock)
+    bool ok = proc.start(
+        L"cmd.exe /d /c \"echo HELLO_LAUNCHER_LINE1 && echo [keepwarm] tick && echo HELLO_LAUNCHER_LINE2\"",
+        L"", {}, {},
+        [&](const std::wstring& ln) {
+            std::lock_guard<std::mutex> lk(mu);
+            lines.push_back(ln);
+        },
+        [&](DWORD code) {
+            rc.store(code);
+            exited.store(true);
+        },
+        &err);
+    CHECK(ok);
+    for (int i = 0; i < 100 && !exited.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    proc.stop(1000);
+    CHECK(exited.load());
+    CHECK(rc.load() == 0);
+    bool got1 = false, got2 = false;
+    for (const auto& l : lines) {
+        if (l.find(L"HELLO_LAUNCHER_LINE1") != std::wstring::npos) got1 = true;
+        if (l.find(L"HELLO_LAUNCHER_LINE2") != std::wstring::npos) got2 = true;
+    }
+    CHECK(got1 && got2);
+
+    // 2) Long-lived child tree: verify Job Object clean termination leaves 0 survivors
+    std::atomic<bool> exited2{false};
+    bool ok2 = proc.start(
+        L"cmd.exe /d /c \"ping -n 30 127.0.0.1 >nul\"",
+        L"", {}, {},
+        nullptr,
+        [&](DWORD) { exited2.store(true); },
+        &err);
+    CHECK(ok2);
+    DWORD child_pid = proc.pid();
+    CHECK(child_pid != 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    proc.stop(200);  // Escalates to TerminateJobObject cleanly
+    CHECK(!proc.is_running());
+
+    // Confirm PID is genuinely gone
+    HANDLE hCheck = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child_pid);
+    bool alive = false;
+    if (hCheck) {
+        DWORD code = 0;
+        if (::GetExitCodeProcess(hCheck, &code) && code == STILL_ACTIVE) alive = true;
+        ::CloseHandle(hCheck);
+    }
+    CHECK(!alive);
+}
+#endif
+
+}  // namespace
+
+int main() {
+    test_json_roundtrip_and_unknown_preservation();
+    test_cli_generation_and_quoting();
+    test_keepwarm_filter_and_ring_buffer();
+    test_utf8_and_cp932_split_chunk_decoder();
+    test_env_detection_and_build_cmdline();
+    test_metrics_parser();
+#ifdef _WIN32
+    test_win32_managed_process_and_job_cleanup();
+#endif
+
+    std::printf("archi_launcher_test: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

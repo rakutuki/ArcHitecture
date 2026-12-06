@@ -133,9 +133,10 @@ class StrataEngine:
             logf.write("[strata] %s engine started: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(self.cmd)))
             logf.flush()
         proc_env = None if self.env is None else {**os.environ, **{str(k): str(v) for k, v in self.env.items()}}
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if (os.name == "nt" and os.environ.get("ARCHI_NO_WINDOW") == "1") else 0
         self.proc = subprocess.Popen(self.cmd, cwd=self.cwd, env=proc_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=logf if logf else subprocess.DEVNULL, text=True, encoding="utf-8",
-                                     errors="replace", bufsize=1)
+                                     errors="replace", bufsize=1, creationflags=cflags)
         if logf:
             logf.close()
         if self.winjob:

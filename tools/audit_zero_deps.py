@@ -451,12 +451,13 @@ def audit(repo: pathlib.Path, sources_dir: pathlib.Path | None, binaries: list[p
         dlls = parse_pe_imports(b)
         pe_report[b.name] = dlls
         is_vision = "vision" in b.name.lower()
+        is_launcher = "launcher" in b.name.lower()
         for dll in dlls:
             low = dll.lower()
             if any(bad in low for bad in FORBIDDEN_PE_DLL_SUBSTR):
                 g15.append({"binary": b.name, "dll": dll, "kind": "forbidden_external_dll"})
-            if is_vision and any(bad in low for bad in FORBIDDEN_VISION_GPU_SUBSTR):
-                g15.append({"binary": b.name, "dll": dll, "kind": "forbidden_gpu_dll_in_vision"})
+            if (is_vision or is_launcher) and any(bad in low for bad in FORBIDDEN_VISION_GPU_SUBSTR):
+                g15.append({"binary": b.name, "dll": dll, "kind": "forbidden_gpu_dll_in_cpu_binary"})
 
     # G16: Offline reproducible build metadata / self-contained notices
     g16: list[dict] = []

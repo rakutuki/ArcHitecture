@@ -116,9 +116,10 @@ class ResidentVision:
     def _launch(self):
         logf = open(self._log, "a", encoding="utf-8", errors="replace") if self._log else None
         try:
+            cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if (os.name == "nt" and os.environ.get("ARCHI_NO_WINDOW") == "1") else 0
             self.proc = subprocess.Popen(self._cmd, cwd=str(self.dir), env=self._proc_env, stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=logf if logf else subprocess.DEVNULL,
-                                         text=True, encoding="utf-8", errors="replace", bufsize=1)
+                                         text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=cflags)
         finally:
             if logf:
                 logf.close()

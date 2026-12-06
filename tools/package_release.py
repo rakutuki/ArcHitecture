@@ -28,10 +28,10 @@ import audit_zero_deps as azd  # noqa: E402
 
 FIXED_DATE = (2026, 12, 6, 0, 0, 0)
 REQUIRED_BINARIES = (
-    "architec.exe", "architec-vision.exe", "architec-device.exe",
+    "architec.exe", "architec-vision.exe", "architec-launcher.exe", "architec-device.exe",
     "architec-gguf.exe", "architec-dequant.exe", "architec-plan.exe",
 )
-PE_CHECKED = ("architec.exe", "architec-vision.exe", "architec-device.exe")
+PE_CHECKED = ("architec.exe", "architec-vision.exe", "architec-launcher.exe", "architec-device.exe")
 BUNDLE_FILES = (
     "own/weights/b70_pack_converter.py", "own/weights/__init__.py",
     "tools/build_pack.py", "tools/prepare_model.py", "tools/audit_zero_deps.py", "tools/package_release.py",
@@ -140,11 +140,12 @@ def collect_bundle(repo: pathlib.Path, build_dir: pathlib.Path) -> tuple[dict[st
             raise ReleaseError(f"PE parse failed for {b}: {e}") from e
         pe_imports[b] = imps
         vision = "vision" in b.lower()
+        launcher = "launcher" in b.lower()
         for dll in imps:
             low = dll.lower()
             if any(bad in low for bad in azd.FORBIDDEN_PE_DLL_SUBSTR):
                 raise ReleaseError(f"{b} imports forbidden external DLL: {dll}")
-            if vision and any(bad in low for bad in azd.FORBIDDEN_VISION_GPU_SUBSTR):
+            if (vision or launcher) and any(bad in low for bad in azd.FORBIDDEN_VISION_GPU_SUBSTR):
                 raise ReleaseError(f"{b} imports forbidden GPU DLL: {dll}")
 
     bj = build_dir / "BUILD.json"

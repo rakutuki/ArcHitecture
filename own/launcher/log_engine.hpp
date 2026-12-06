@@ -1,0 +1,359 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Async-pipe stream decoder (UTF-8 / CP932 auto-detection, split-chunk safe),
+// keepwarm periodic log filter (with error safety guard), ring buffer, and build progress parser.
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace archi::launcher {
+
+// Returns true iff the entire byte sequence is strictly valid UTF-8.
+inline bool is_valid_utf8(std::string_view s) {
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        const uint8_t c = static_cast<uint8_t>(s[i]);
+        if (c <= 0x7F) {
+            ++i;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            if (i + 1 >= n) return false;
+            const uint8_t c1 = static_cast<uint8_t>(s[i + 1]);
+            if ((c1 & 0xC0) != 0x80) return false;
+            i += 2;
+        } else if (c == 0xE0) {
+            if (i + 2 >= n) return false;
+            const uint8_t c1 = static_cast<uint8_t>(s[i + 1]);
+            const uint8_t c2 = static_cast<uint8_t>(s[i + 2]);
+            if (c1 < 0xA0 || c1 > 0xBF || (c2 & 0xC0) != 0x80) return false;
+            i += 3;
+        } else if ((c >= 0xE1 && c <= 0xEC) || (c >= 0xEE && c <= 0xEF)) {
+            if (i + 2 >= n) return false;
+            const uint8_t c1 = static_cast<uint8_t>(s[i + 1]);
+            const uint8_t c2 = static_cast<uint8_t>(s[i + 2]);
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) return false;
+            i += 3;
+        } else if (c == 0xED) {
+            if (i + 2 >= n) return false;
+            const uint8_t c1 = static_cast<uint8_t>(s[i + 1]);
+            const uint8_t c2 = static_cast<uint8_t>(s[i + 2]);
+            if (c1 < 0x80 || c1 > 0x9F || (c2 & 0xC0) != 0x80) return false;
+            i += 3;
+        } else if (c == 0xF0) {
+            if (i + 3 >= n) return false;
+            const uint8_t c1 = static_cast<uint8_t>(s[i + 1]);
+            const uint8_t c2 = static_cast<uint8_t>(s[i + 2]);
+            const uint8_t c3 = static_cast<uint8_t>(s[i + 3]);
+            if (c1 < 0x90 || c1 > 0xBF || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return false;
+            i += 4;
+        } else if (c >= 0xF1 && c <= 0xF3) {
+            if (i + 3 >= n) return false;
+            const uint8_t c1 = static_cast<uint8_t>(s[i + 1]);
+            const uint8_t c2 = static_cast<uint8_t>(s[i + 2]);
+            const uint8_t c3 = static_cast<uint8_t>(s[i + 3]);
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return false;
+            i += 4;
+        } else if (c == 0xF4) {
+            if (i + 3 >= n) return false;
+            const uint8_t c1 = static_cast<uint8_t>(s[i + 1]);
+            const uint8_t c2 = static_cast<uint8_t>(s[i + 2]);
+            const uint8_t c3 = static_cast<uint8_t>(s[i + 3]);
+            if (c1 < 0x80 || c1 > 0x8F || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Convert UTF-8 string to UTF-16 wstring.
+inline std::wstring utf8_to_wide(std::string_view s) {
+    if (s.empty()) return {};
+#ifdef _WIN32
+    int len = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring w(static_cast<size_t>(len), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
+    return w;
+#else
+    std::wstring w;
+    w.reserve(s.size());
+    for (unsigned char c : s) w.push_back(static_cast<wchar_t>(c));
+    return w;
+#endif
+}
+
+// Convert UTF-16 wstring to UTF-8 string.
+inline std::string wide_to_utf8(std::wstring_view w) {
+    if (w.empty()) return {};
+#ifdef _WIN32
+    int len = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string s(static_cast<size_t>(len), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), len, nullptr, nullptr);
+    return s;
+#else
+    std::string s;
+    s.reserve(w.size());
+    for (wchar_t c : w) s.push_back(static_cast<char>(c & 0xFF));
+    return s;
+#endif
+}
+
+// Decode a single raw line into UTF-16: prefers strict UTF-8, automatically falls back to CP932
+// (Shift-JIS) on Windows so cmd.exe / setvars.bat / CMake Japanese output never turns into mojibake.
+inline std::wstring decode_line_auto(std::string_view raw) {
+    if (raw.empty()) return {};
+    // Strip UTF-8 BOM if present at start of line
+    if (raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB &&
+        static_cast<unsigned char>(raw[2]) == 0xBF) {
+        raw.remove_prefix(3);
+    }
+    if (is_valid_utf8(raw)) {
+        return utf8_to_wide(raw);
+    }
+#ifdef _WIN32
+    // Fallback to CP932 (Japanese Windows default console code page)
+    int len = ::MultiByteToWideChar(932, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (len > 0) {
+        std::wstring w(static_cast<size_t>(len), L'\0');
+        ::MultiByteToWideChar(932, 0, raw.data(), static_cast<int>(raw.size()), w.data(), len);
+        return w;
+    }
+    // Last resort: system ANSI code page
+    len = ::MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (len > 0) {
+        std::wstring w(static_cast<size_t>(len), L'\0');
+        ::MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), w.data(), len);
+        return w;
+    }
+#endif
+    return utf8_to_wide(raw);
+}
+
+// Strip ANSI CSI escape sequences (e.g. \x1b[32m) so Win32 Edit log output stays clean.
+inline std::string strip_ansi_escapes(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\x1b' && i + 1 < raw.size() && raw[i + 1] == '[') {
+            i += 2;
+            while (i < raw.size() && !(raw[i] >= '@' && raw[i] <= '~')) {
+                ++i;
+            }
+            continue;
+        }
+        if (raw[i] != '\0') {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
+// Incremental line splitter + UTF-8/CP932 decoder safe across arbitrary pipe read boundaries.
+class TextStreamDecoder {
+public:
+    std::vector<std::wstring> feed(std::string_view chunk) {
+        std::vector<std::wstring> lines;
+        pending_.append(chunk.data(), chunk.size());
+        size_t start = 0;
+        while (start < pending_.size()) {
+            size_t nl = pending_.find('\n', start);
+            if (nl == std::string::npos) break;
+            size_t end = nl;
+            if (end > start && pending_[end - 1] == '\r') --end;
+            std::string clean = strip_ansi_escapes(std::string_view(pending_).substr(start, end - start));
+            lines.push_back(decode_line_auto(clean));
+            start = nl + 1;
+        }
+        if (start > 0) {
+            pending_.erase(0, start);
+        }
+        // Guard against unbounded single line without newline (e.g. progress bar \r updates)
+        if (pending_.size() > 16384) {
+            std::string clean = strip_ansi_escapes(pending_);
+            lines.push_back(decode_line_auto(clean));
+            pending_.clear();
+        }
+        return lines;
+    }
+
+    std::vector<std::wstring> flush() {
+        std::vector<std::wstring> lines;
+        if (!pending_.empty()) {
+            while (!pending_.empty() && (pending_.back() == '\r' || pending_.back() == '\n')) {
+                pending_.pop_back();
+            }
+            if (!pending_.empty()) {
+                std::string clean = strip_ansi_escapes(pending_);
+                lines.push_back(decode_line_auto(clean));
+            }
+            pending_.clear();
+        }
+        return lines;
+    }
+
+    void reset() { pending_.clear(); }
+
+private:
+    std::string pending_;
+};
+
+inline std::string to_lower_ascii(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c));
+    }
+    return out;
+}
+
+// Safety-preserving keepwarm periodic log filter.
+// Returns true if the line should be hidden when keepwarm filtering is ON (default).
+// Error / crash / warning diagnostics are NEVER filtered out.
+inline bool is_keepwarm_log_line(std::string_view utf8_line) {
+    const std::string low = to_lower_ascii(utf8_line);
+    if (low.empty()) return false;
+
+    // Never hide error / failure / crash / exception lines even if they mention keepwarm
+    static constexpr std::string_view kNeverHide[] = {
+        "error", "fatal", "exception", "traceback", "crash", "died", "fail",
+        "nonfinite", "non-finite", "refuse", "abort", "panic", "oom"
+    };
+    for (auto kw : kNeverHide) {
+        if (low.find(kw) != std::string::npos) return false;
+    }
+
+    // Explicit keepwarm / keep-alive periodic markers
+    if (low.find("[keepwarm]") != std::string::npos) return true;
+    if (low.find("keepwarm:") != std::string::npos) return true;
+    if (low.find("keepwarm ") != std::string::npos && low.find("startup") == std::string::npos &&
+        low.find("config") == std::string::npos && low.find("interval") == std::string::npos) {
+        return true;
+    }
+    if (low.find("internal_keepwarm") != std::string::npos) return true;
+    if (low.find(": keep-alive") != std::string::npos) return true;
+
+    // Periodic health/metrics poll access logs (if any proxy/server emits HTTP access lines)
+    if ((low.find("\"get /health") != std::string::npos ||
+         low.find("\"get /api/health") != std::string::npos ||
+         low.find("\"get /metrics") != std::string::npos) &&
+        low.find(" 200 ") != std::string::npos) {
+        return true;
+    }
+
+    // Engine periodic 1-token keepwarm / draft_cost micro-telemetry lines
+    if (low.find("ckpt=0") != std::string::npos &&
+        (low.find("gen 1 ") != std::string::npos || low.find("keepwarm") != std::string::npos)) {
+        return true;
+    }
+    return false;
+}
+
+inline bool is_keepwarm_log_line_w(std::wstring_view line) {
+    return is_keepwarm_log_line(wide_to_utf8(line));
+}
+
+// Parse Ninja/CMake build progress prefix "[cur/total] ..." -> returns true if matched.
+inline bool parse_build_progress(std::string_view utf8_line, int& cur_out, int& total_out) {
+    size_t i = 0;
+    while (i < utf8_line.size() && (utf8_line[i] == ' ' || utf8_line[i] == '\t')) ++i;
+    if (i >= utf8_line.size() || utf8_line[i] != '[') return false;
+    ++i;
+    int cur = 0;
+    size_t d1 = i;
+    while (i < utf8_line.size() && utf8_line[i] >= '0' && utf8_line[i] <= '9') {
+        cur = cur * 10 + (utf8_line[i] - '0');
+        ++i;
+        if (cur > 1000000) return false;
+    }
+    if (i == d1 || i >= utf8_line.size() || utf8_line[i] != '/') return false;
+    ++i;
+    int total = 0;
+    size_t d2 = i;
+    while (i < utf8_line.size() && utf8_line[i] >= '0' && utf8_line[i] <= '9') {
+        total = total * 10 + (utf8_line[i] - '0');
+        ++i;
+        if (total > 1000000) return false;
+    }
+    if (i == d2 || i >= utf8_line.size() || utf8_line[i] != ']' || total <= 0 || cur > total) return false;
+    cur_out = cur;
+    total_out = total;
+    return true;
+}
+
+struct LogEntry {
+    std::wstring text;
+    bool keepwarm = false;
+};
+
+// Bounded ring buffer storing raw log entries so toggling keepwarm filter re-renders instantly.
+class LogRingBuffer {
+public:
+    explicit LogRingBuffer(size_t max_lines = 4000) : max_lines_(max_lines) {}
+
+    bool append(std::wstring line, bool filter_keepwarm) {
+        const bool kw = is_keepwarm_log_line_w(line);
+        if (kw) ++keepwarm_total_;
+        entries_.push_back(LogEntry{std::move(line), kw});
+        while (entries_.size() > max_lines_) {
+            entries_.pop_front();
+        }
+        return !(filter_keepwarm && kw);
+    }
+
+    std::wstring render(bool filter_keepwarm) const {
+        std::wstring out;
+        out.reserve(entries_.size() * 64);
+        for (const auto& e : entries_) {
+            if (filter_keepwarm && e.keepwarm) continue;
+            out.append(e.text);
+            out.append(L"\r\n");
+        }
+        return out;
+    }
+
+    std::string render_utf8(bool filter_keepwarm) const {
+        std::string out;
+        out.reserve(entries_.size() * 64);
+        for (const auto& e : entries_) {
+            if (filter_keepwarm && e.keepwarm) continue;
+            out.append(wide_to_utf8(e.text));
+            out.push_back('\n');
+        }
+        return out;
+    }
+
+    void clear() {
+        entries_.clear();
+        keepwarm_total_ = 0;
+    }
+
+    size_t total_count() const { return entries_.size(); }
+    size_t keepwarm_hidden_count() const { return keepwarm_total_; }
+
+private:
+    size_t max_lines_;
+    std::deque<LogEntry> entries_;
+    size_t keepwarm_total_ = 0;
+};
+
+}  // namespace archi::launcher

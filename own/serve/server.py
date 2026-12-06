@@ -691,6 +691,42 @@ def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None, lang
     return svc
 
 
+def _start_shutdown_event_watcher(srv):
+    """If ARCHI_SHUTDOWN_EVENT is set on Windows (GUI launcher), cleanly shut down HTTP server when signaled."""
+    ev_name = os.environ.get("ARCHI_SHUTDOWN_EVENT", "").strip()
+    if os.name != "nt" or not ev_name:
+        return None
+    stop_watch = threading.Event()
+
+    def _watch():
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenEventW.restype = wintypes.HANDLE
+            k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            SYNCHRONIZE = 0x00100000
+            h = k32.OpenEventW(SYNCHRONIZE, False, ev_name)
+            if not h:
+                return
+            try:
+                while not stop_watch.is_set():
+                    rc = k32.WaitForSingleObject(h, 250)
+                    if rc == 0:  # WAIT_OBJECT_0
+                        srv.shutdown()
+                        return
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            pass
+
+    threading.Thread(target=_watch, daemon=True, name="own-shutdown-watch").start()
+    return stop_watch
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="own minimal OpenAI-compatible serve layer")
     ap.add_argument("--engine", choices=["architec", "strata", "mock"], default="strata")
@@ -729,12 +765,15 @@ def main(argv=None):
     svc = build_service(cfg, a.engine, a.tokenizer, a.keepwarm_s)
     host, port = a.host or cfg.get("host") or "127.0.0.1", a.port if a.port is not None else int(cfg.get("port", 8080))
     srv = OwnServer((host, port), svc)
+    watch_stop = _start_shutdown_event_watcher(srv)
     print("ready: http://%s:%d" % (host, srv.server_address[1]), flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if watch_stop is not None:
+            watch_stop.set()
         srv.server_close()
         svc.close()
 

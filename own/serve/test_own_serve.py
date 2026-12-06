@@ -952,6 +952,44 @@ class TestVisionRobustness(unittest.TestCase):
         finally:
             v.shutdown()
 
+    def test_windows_shutdown_event_graceful_stop(self):
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+        from own.serve import server as srvmod
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.SetEvent.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        ev_name = f"Local\\ArcHitectureServeStopTest_{os.getpid()}"
+        h = k32.CreateEventW(None, True, False, ev_name)
+        self.assertTrue(bool(h))
+        old_ev = os.environ.get("ARCHI_SHUTDOWN_EVENT")
+        try:
+            os.environ["ARCHI_SHUTDOWN_EVENT"] = ev_name
+            svc = srvmod.build_service({}, engine_kind="mock")
+            srv = OwnServer(("127.0.0.1", 0), svc)
+            watch_stop = srvmod._start_shutdown_event_watcher(srv)
+            self.assertIsNotNone(watch_stop)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            k32.SetEvent(h)
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            watch_stop.set()
+            srv.server_close()
+            svc.close()
+        finally:
+            if old_ev is None:
+                os.environ.pop("ARCHI_SHUTDOWN_EVENT", None)
+            else:
+                os.environ["ARCHI_SHUTDOWN_EVENT"] = old_ev
+            k32.CloseHandle(h)
+
 
 if __name__ == "__main__":
     unittest.main()
