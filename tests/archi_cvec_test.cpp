@@ -15,6 +15,7 @@
 #include "runtime/runtime_control_b70.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -428,6 +429,58 @@ void test_gpu_cvec_parity_and_graph() {
         }
         gpu::graph_destroy(gr);
         gpu::free(dR);
+    }
+
+    // ---- B2. 41-layer Graph Capture micro-benchmark (T=4, HC=4, N=2560, write=true) ----
+    {
+        std::string err;
+        CHECK(ks::cvec_upload(dir_proj, s_proj, 0, kFirst, kLast, kN, kHC, err));
+        rc::set_cvec_scale(h_rt, 1.0f, false);
+        ks::cvec_bind_scale_ptr(&m_rt->cvec_scale);
+
+        constexpr int64_t T = 4;
+        const size_t nR = (size_t) (T * kHC * kN);
+        const size_t nBo = (size_t) (T * kN);
+        const size_t nInj = (size_t) (T * kHC);
+        float *dR = nullptr, *dBo = nullptr, *dInj = nullptr;
+        CHECK(gpu::alloc_device(&dR, nR * sizeof(float)));
+        CHECK(gpu::alloc_device(&dBo, nBo * sizeof(float)));
+        CHECK(gpu::alloc_device(&dInj, nInj * sizeof(float)));
+        CHECK(gpu::memset(dR, 0, nR * sizeof(float)));
+        CHECK(gpu::memset(dBo, 0, nBo * sizeof(float)));
+        CHECK(gpu::memset(dInj, 0, nInj * sizeof(float)));
+
+        gpu::Graph* gr41 = nullptr;
+        CHECK(gpu::begin_capture(st));
+        for (int l = kFirst; l <= kLast; ++l) {
+            ks::cvec_apply(dR, l, T, kHC * kN, dBo, kN, dInj, kHC, true, st);
+        }
+        CHECK(gpu::end_capture(st, &gr41) && gr41 != nullptr);
+
+        // Warmup + timed 100 launches for ON (scale=1.0) and OFF (scale=0.0)
+        constexpr int kIters = 100;
+        for (int i = 0; i < 10; ++i) CHECK(gpu::graph_launch(gr41, st));
+        CHECK(gpu::stream_sync(st));
+
+        rc::set_cvec_scale(h_rt, 1.0f, false);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) CHECK(gpu::graph_launch(gr41, st));
+        CHECK(gpu::stream_sync(st));
+        const double on_41_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kIters;
+
+        rc::set_cvec_scale(h_rt, 0.0f, false);
+        const auto t1 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kIters; ++i) CHECK(gpu::graph_launch(gr41, st));
+        CHECK(gpu::stream_sync(st));
+        const double off_41_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / kIters;
+
+        std::printf("archi_cvec_test 41-layer graph (T=4, HC=4, N=2560): ON=%.4f ms (%.2f us/layer) OFF_wr=%.4f ms (delta=%.4f ms)\n",
+                    on_41_ms, on_41_ms * 1000.0 / 41.0, off_41_ms, on_41_ms - off_41_ms);
+
+        gpu::graph_destroy(gr41);
+        gpu::free(dR);
+        gpu::free(dBo);
+        gpu::free(dInj);
     }
 
     // ---- C. Prefill fused gr_write_cvec_norm_rs parity & 0-ULP identity vs gr_write_norm_rs when scale=0 ----

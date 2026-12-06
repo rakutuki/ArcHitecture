@@ -62,9 +62,99 @@ inline float sigmoidf_(float x) {
     return 1.0f / (1.0f + sycl::exp(-x));
 }
 
+/// Fast path for B70 target geometry (n == 2560, 16-byte aligned buffers/strides):
+/// 1 sub-group (32 lanes) per (token, stream), 20 float4/lane, zero SLM, zero group_barrier.
+inline sycl::event apply_2560_sg32(sycl::queue& q, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo,
+                                   int64_t bo_ld, const float* inj, int64_t inj_ld, bool write, const Tables& t,
+                                   int mode, int hc) {
+    constexpr int kN = 2560;
+    constexpr int kVec = kN / (4 * kWarp);   // 20 float4 per lane
+    const float* dir = t.dir + layer * kN;
+    const float* s_l = t.s;
+    const int* on = t.on;
+    const float* req_scale = t.req_scale;
+    const int wr = write ? 1 : 0;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>((size_t) (T * hc) * kWarp, kWarp),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t row = (int64_t) it.get_group(0);
+            const int64_t tok = row / hc;
+            const int c = (int) (row % hc);
+            const int lane = (int) it.get_local_id(0);
+            const float sv = s_l[layer];
+            const float rs_mul = (req_scale != nullptr) ? *req_scale : 1.0f;
+            const bool steer = (*on != 0) && (sv != 0.0f) && (rs_mul != 0.0f);
+            if (!steer && !wr) return;
+
+            auto* r4 = reinterpret_cast<sycl::float4*>(R + tok * r_ld + (int64_t) c * kN);
+            const auto* v4 = reinterpret_cast<const sycl::float4*>(dir);
+            const auto* b4 = wr ? reinterpret_cast<const sycl::float4*>(bo + tok * bo_ld) : nullptr;
+            const float w = wr ? 2.0f * sigmoidf_(inj[tok * inj_ld + c] / (float) hc) : 0.0f;
+
+            sycl::float4 x[kVec];
+            float dot = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < kVec; ++k) {
+                const int idx = lane + k * kWarp;
+                sycl::float4 xv = r4[idx];
+                if (wr) {
+                    const sycl::float4 bv = b4[idx];
+                    xv.x() = sycl::fma(bv.x(), w, xv.x());
+                    xv.y() = sycl::fma(bv.y(), w, xv.y());
+                    xv.z() = sycl::fma(bv.z(), w, xv.z());
+                    xv.w() = sycl::fma(bv.w(), w, xv.w());
+                }
+                x[k] = xv;
+                if (steer && mode == 0) {
+                    const sycl::float4 vv = v4[idx];
+                    dot = sycl::fma(xv.x(), vv.x(), dot);
+                    dot = sycl::fma(xv.y(), vv.y(), dot);
+                    dot = sycl::fma(xv.z(), vv.z(), dot);
+                    dot = sycl::fma(xv.w(), vv.w(), dot);
+                }
+            }
+            if (steer && mode == 0) {
+                for (int o = 16; o > 0; o >>= 1) dot += sycl::permute_group_by_xor(sg, dot, o);
+                dot *= (sv * rs_mul);
+            }
+            #pragma unroll
+            for (int k = 0; k < kVec; ++k) {
+                const int idx = lane + k * kWarp;
+                sycl::float4 xv = x[k];
+                if (steer) {
+                    const sycl::float4 vv = v4[idx];
+                    if (mode == 0) {
+                        xv.x() = sycl::fma(-dot, vv.x(), xv.x());
+                        xv.y() = sycl::fma(-dot, vv.y(), xv.y());
+                        xv.z() = sycl::fma(-dot, vv.z(), xv.z());
+                        xv.w() = sycl::fma(-dot, vv.w(), xv.w());
+                    } else if (rs_mul == 1.0f) {
+                        xv.x() += vv.x(); xv.y() += vv.y(); xv.z() += vv.z(); xv.w() += vv.w();
+                    } else {
+                        xv.x() = sycl::fma(rs_mul, vv.x(), xv.x());
+                        xv.y() = sycl::fma(rs_mul, vv.y(), xv.y());
+                        xv.z() = sycl::fma(rs_mul, vv.z(), xv.z());
+                        xv.w() = sycl::fma(rs_mul, vv.w(), xv.w());
+                    }
+                }
+                r4[idx] = xv;
+            }
+        });
+    });
+}
+
 /// Layer `layer`'s vector on T tokens' residual stacks (`R + t * r_ld`, hc streams of n).  `t` is the calling device's tables.
 inline sycl::event apply(sycl::queue& q, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld,
                          const float* inj, int64_t inj_ld, bool write, const Tables& t, int mode, int n, int hc) {
+    const bool aligned_2560 =
+        (n == 2560) && ((r_ld & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(R) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(t.dir) & 15u) == 0u) &&
+        (!write || (((bo_ld & 3) == 0) && ((reinterpret_cast<uintptr_t>(bo) & 15u) == 0u)));
+    if (aligned_2560) {
+        return apply_2560_sg32(q, R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, t, mode, hc);
+    }
     const float* dir = t.dir;
     const float* s_l = t.s;
     const int* on = t.on;
