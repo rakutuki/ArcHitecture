@@ -99,8 +99,12 @@ inline void mtp_destroy(SelfT& s) {
     for (auto& e : s.step_exec) if (e) Ops::graph_destroy(e);
     for (auto& e : s.round_exec_c) if (e) Ops::graph_destroy(e);
     for (auto& e : s.step_exec_c) if (e) Ops::graph_destroy(e);
-    for (auto& e : s.round_exec_b) if (e) Ops::graph_destroy(e);
-    for (auto& e : s.step_exec_b) if (e) Ops::graph_destroy(e);
+    if constexpr (requires { s.round_exec_b; }) {
+        for (auto& e : s.round_exec_b) if (e) Ops::graph_destroy(e);
+    }
+    if constexpr (requires { s.step_exec_b; }) {
+        for (auto& e : s.step_exec_b) if (e) Ops::graph_destroy(e);
+    }
     if (s.cparams) Ops::free(s.cparams);
     if (s.cring) Ops::free(s.cring);
     if (s.dinv) Ops::free(s.dinv);
@@ -128,7 +132,9 @@ inline void mtp_set_draft_sampling(SelfT& s, const SamplerParamsT& sp) {
     s.coupled_active = s.coupled_ok && !sp.greedy && sp.temperature > 0.0f;
     if (!s.coupled_active) return;
     *s.h_cparams = sp;
-    if (s.bias_dev != nullptr) s.h_cparams->logit_bias = s.bias_dev;
+    if constexpr (requires { s.bias_dev; }) {
+        if (s.bias_dev != nullptr) s.h_cparams->logit_bias = s.bias_dev;
+    }
     std::fill(s.h_chist, s.h_chist + Ops::kCoupledHistCap, -1);
 }
 
