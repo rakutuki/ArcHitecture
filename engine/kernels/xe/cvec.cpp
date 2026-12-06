@@ -1,0 +1,36 @@
+// Origin: own (ArcHitecture)
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
+// SPDX-License-Identifier: MIT
+
+#include "archi/kernels/cvec.hpp"
+#include "archi/core/on_device.hpp"
+#include "archi/core/runtime.hpp"
+#include "kernels/xe_orch_cvec_b70.hpp"
+namespace archi::kernels {
+namespace {
+namespace ox = ::own::xe_orch::cvec;
+
+struct XeOps {
+    int current_device() const { return core::current_device(); }
+    sycl::queue& queue(int d) const { return core::Runtime::at(d).compute(); }
+    void free(int d, void* p) const { core::Runtime::at(d).free(p); }
+    void finish(int d) const { core::Runtime::at(d).finish(); }
+    void finish_queue(int d, sycl::queue& q) const { core::Runtime::at(d).finish(q); }
+    void wait(int d, sycl::event e, const char* what) const { core::Runtime::at(d).wait(e, what); }
+    sycl::queue& stream(void* s) const { return core::Runtime::get().stream(s); }
+};
+Cvec g_cvec;
+}
+const Cvec& cvec() { return g_cvec; }
+CvecTables cvec_tables() { XeOps ops; const auto t = ox::tables(ops); return CvecTables{t.dir, t.s, t.on}; }
+bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
+    XeOps ops;
+    return ox::upload(ops, g_cvec, dir, s, mode, first, last, n_embd, hc, err);
+}
+bool cvec_replicate(std::string& err) { XeOps ops; return ox::replicate(ops, err); }
+void cvec_set_enabled(bool on) { XeOps ops; ox::set_enabled(ops, on); }
+void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj, int64_t inj_ld, bool write, void* stream) {
+    XeOps ops;
+    ox::apply(ops, R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, stream);
+}
+}

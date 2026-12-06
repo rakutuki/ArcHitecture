@@ -1,0 +1,434 @@
+# Origin: own (ArcHitecture)
+# SPDX-FileCopyrightText: 2026 ArcHitecture contributors
+# SPDX-License-Identifier: MIT
+cmake_minimum_required(VERSION 3.24)
+project(ArcHitectureCore VERSION 1.0.0 LANGUAGES CXX C)
+
+if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Windows|Linux)$")
+  message(FATAL_ERROR "ArcHitecture-core builds for Windows and Linux")
+endif()
+
+set(ARCHI_CORE_VERSION "architec-core-1.0.0")
+add_compile_definitions(
+  ARCHI_CORE_VERSION="${ARCHI_CORE_VERSION}"
+  STRATA_VERSION="${ARCHI_CORE_VERSION}"
+  STRATA_BACKEND="xe"
+  STRATA_UPSTREAM_VERSION="1.0.0"
+  STRATA_UPSTREAM_COMMIT="core-mit"
+  STRATA_KEEP_LEGACY_FALLBACK=0
+  STRATA_BUILD_PLAIN_MODELS=0
+  STRATA_MULTI_GPU=0
+)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+if(WIN32)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
+
+option(ARCHI_BUILD_TESTS "Build pure-MIT unit and GPU test suites" ON)
+option(ARCHI_WERROR "Treat warnings as errors" OFF)
+option(ARCHI_XE_IQ4_LUT_SWAR "Use SWAR LUT for IQ4_NL codebook lookup" OFF)
+
+function(archi_utf8_manifest target)
+  if(WIN32)
+    set(_manifest "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/cmake/architec-utf8.manifest")
+    target_link_options(${target} PRIVATE "LINKER:/MANIFESTINPUT:${_manifest}")
+  endif()
+endfunction()
+
+# ---- Host compiler flags (Zen 5 native AVX-512) ----------------------------
+add_library(archi_warnings INTERFACE)
+target_compile_options(archi_warnings INTERFACE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+  $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+)
+if(ARCHI_WERROR)
+  target_compile_options(archi_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
+endif()
+
+set(ARCHI_AVX512_FLAGS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-march=native ARCHI_HAVE_MARCH_NATIVE)
+if(ARCHI_HAVE_MARCH_NATIVE)
+  target_compile_options(archi_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-march=native>)
+else()
+  foreach(_f IN LISTS ARCHI_AVX512_FLAGS)
+    target_compile_options(archi_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:${_f}>)
+  endforeach()
+endif()
+
+find_package(Threads REQUIRED)
+
+# ---- SYCL toolchain (Intel Arc Pro B70 SPIR-V JIT) -------------------------
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS -fsycl)
+check_cxx_source_compiles("#include <sycl/sycl.hpp>
+int main() { return 0; }" ARCHI_HAVE_SYCL)
+check_cxx_source_compiles("#include <sycl/sycl.hpp>
+#if __LIBSYCL_MAJOR_VERSION < 9
+#error old
+#endif
+int main() {}" ARCHI_HAVE_SYCL9)
+unset(CMAKE_REQUIRED_FLAGS)
+if(NOT ARCHI_HAVE_SYCL OR NOT ARCHI_HAVE_SYCL9)
+  message(FATAL_ERROR "ArcHitecture-core requires Intel oneAPI icx / DPC++ with libsycl >= 9")
+endif()
+
+add_library(archi_sycl INTERFACE)
+cmake_host_system_information(RESULT _archi_link_jobs QUERY NUMBER_OF_LOGICAL_CORES)
+target_compile_options(archi_sycl INTERFACE -fsycl -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
+target_link_options(archi_sycl INTERFACE
+  -fsycl -foffload-fp32-prec-div -foffload-fp32-prec-sqrt
+  -fsycl-max-parallel-link-jobs=${_archi_link_jobs}
+  "SHELL:-Xspirv-translator --spirv-ext=+SPV_KHR_integer_dot_product"
+)
+
+# ---- Header-only interface libraries ---------------------------------------
+add_library(archi_artifact INTERFACE)
+target_include_directories(archi_artifact INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/own
+)
+target_link_libraries(archi_artifact INTERFACE archi_warnings)
+
+add_library(archi_plan INTERFACE)
+target_include_directories(archi_plan INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/own
+)
+target_link_libraries(archi_plan INTERFACE archi_warnings)
+
+# ---- Platform & N-gram (PLE) -----------------------------------------------
+add_library(archi_platform STATIC
+  engine/platform/memory.cpp
+  engine/platform/direct_file.cpp
+)
+target_include_directories(archi_platform PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/own
+)
+target_link_libraries(archi_platform PUBLIC archi_warnings Threads::Threads)
+
+add_library(archi_ngram STATIC
+  engine/ngram/ngram.cpp
+  engine/ngram/ple_reader.cpp
+)
+target_include_directories(archi_ngram PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/own)
+target_link_libraries(archi_ngram PUBLIC archi_platform archi_artifact)
+
+# ---- Speculation -----------------------------------------------------------
+add_library(archi_spec STATIC
+  engine/spec/suffix_drafter.cpp
+  engine/spec/controller.cpp
+  engine/spec/draft_policy.cpp
+  engine/spec/draft_source.cpp
+)
+target_include_directories(archi_spec PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/own
+)
+target_link_libraries(archi_spec PUBLIC archi_warnings)
+
+# ---- CPU kernels (13 TUs, strict ISA separation) ---------------------------
+add_library(archi_kernels_cpu STATIC
+  engine/kernels/cpu/expert.cpp
+  engine/kernels/cpu/pool.cpp
+  engine/kernels/cpu/expert_layout.cpp
+  engine/kernels/cpu/q2_avx2.cpp
+  engine/kernels/cpu/hadamard.cpp
+  engine/kernels/cpu/kq_avx2.cpp
+  engine/kernels/cpu/native_expert.cpp
+  engine/kernels/cpu/iq_avx512.cpp
+  engine/kernels/cpu/iq_avx2.cpp
+  engine/kernels/cpu/canon_expert.cpp
+  engine/kernels/cpu/tq_cpu.cpp
+  engine/kernels/cpu/tq_avx2.cpp
+  engine/kernels/cpu/tq_avx512.cpp
+)
+target_include_directories(archi_kernels_cpu PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/own
+)
+set_source_files_properties(
+  engine/kernels/cpu/expert.cpp
+  engine/kernels/cpu/iq_avx512.cpp
+  engine/kernels/cpu/tq_avx512.cpp
+  PROPERTIES COMPILE_OPTIONS "${ARCHI_AVX512_FLAGS}"
+)
+set_source_files_properties(
+  engine/kernels/cpu/q2_avx2.cpp
+  engine/kernels/cpu/kq_avx2.cpp
+  engine/kernels/cpu/iq_avx2.cpp
+  engine/kernels/cpu/canon_expert.cpp
+  engine/kernels/cpu/tq_avx2.cpp
+  PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c"
+)
+
+set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c")
+check_cxx_source_compiles([=[
+#include <immintrin.h>
+__attribute__((target("avxvnni")))
+static __m256i dots(__m256i a, __m256i b) {
+  return _mm256_dpbusd_avx_epi32(_mm256_dpwssd_avx_epi32(a, a, b), a, b);
+}
+int main() {
+  volatile int x = 1;
+  return _mm256_extract_epi32(dots(_mm256_set1_epi32(x), _mm256_set1_epi32(x)), 0) == 0;
+}
+]=] ARCHI_HAVE_AVXVNNI_INTRINSICS)
+unset(CMAKE_REQUIRED_FLAGS)
+
+if(ARCHI_HAVE_AVXVNNI_INTRINSICS)
+  set(_archi_avxvnni STRATA_AVXVNNI=1)
+  target_compile_definitions(archi_kernels_cpu PRIVATE STRATA_HAVE_AVXVNNI=1)
+else()
+  set(_archi_avxvnni STRATA_AVXVNNI=0)
+endif()
+set_property(SOURCE
+  engine/kernels/cpu/q2_avx2.cpp
+  engine/kernels/cpu/canon_expert.cpp
+  engine/kernels/cpu/iq_avx2.cpp
+  APPEND PROPERTY COMPILE_DEFINITIONS ${_archi_avxvnni}
+)
+target_link_libraries(archi_kernels_cpu PUBLIC Threads::Threads)
+target_compile_definitions(archi_kernels_cpu PUBLIC STRATA_NATIVE_EXPERTS=1)
+
+# ---- Core GPU runtime (7 TUs) ----------------------------------------------
+add_library(archi_core STATIC
+  engine/core/device.cpp
+  engine/core/pinned.cpp
+  engine/core/gpu.cpp
+  engine/core/graph.cpp
+  engine/core/stall_hook.cpp
+  engine/core/weights.cpp
+  engine/core/layout.cpp
+)
+target_include_directories(archi_core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/own
+)
+target_link_libraries(archi_core PUBLIC archi_sycl archi_warnings archi_plan archi_platform)
+
+# ---- Xe2 GPU kernels (40 TUs, exact SPIR-V image boundary preservation) ----
+add_library(archi_kernels_xe STATIC
+  engine/kernels/xe/elementwise.cpp
+  engine/kernels/xe/iq_kernels.cpp
+  engine/kernels/xe/native_mmvq.cpp
+  engine/kernels/xe/rope.cpp
+  engine/kernels/xe/router.cpp
+  engine/kernels/xe/bf16_gemv.cpp
+  engine/kernels/xe/quantize_act.cpp
+  engine/kernels/xe/qsa.cpp
+  engine/kernels/xe/kv_q8.cpp
+  engine/kernels/xe/kv_q4.cpp
+  engine/kernels/xe/qsa_decode_attn.cpp
+  engine/kernels/xe/kv_stream.cpp
+  engine/kernels/xe/gdn.cpp
+  engine/kernels/xe/gr.cpp
+  engine/kernels/xe/fused_gr.cpp
+  engine/kernels/xe/cvec.cpp
+  engine/kernels/xe/verify_kernels.cpp
+  engine/kernels/xe/s_gemv.cpp
+  engine/kernels/xe/s2_gemv.cpp
+  engine/kernels/xe/shared_expert.cpp
+  engine/kernels/xe/sampler.cpp
+  engine/kernels/xe/native_gdn.cpp
+  engine/kernels/xe/native_moe.cpp
+  engine/kernels/xe/fused_gdn.cpp
+  engine/kernels/xe/native_gdn_preprocess.cpp
+  engine/kernels/xe/native_ple_postops.cpp
+  engine/kernels/xe/native_qsa.cpp
+  engine/kernels/xe/native_qsa_indexer.cpp
+  engine/kernels/xe/native_flash_attn.cpp
+  engine/kernels/xe/qsa_select.cpp
+  engine/kernels/xe/dequant_bf16.cpp
+  engine/kernels/xe/ple.cpp
+  engine/kernels/xe/s2_expert_grouped.cpp
+  engine/kernels/xe/qsa_prompt_attn.cpp
+  engine/kernels/xe/xmx_gemm.cpp
+  engine/kernels/xe/iq_mmq.cpp
+  engine/kernels/xe/matrix_report.cpp
+  engine/kernels/xe/expert_own.cpp
+  engine/kernels/xe/native_mmvq_ext.cpp
+  engine/kernels/xe/iq_gemm_f16.cpp
+)
+target_include_directories(archi_kernels_xe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/own)
+target_link_libraries(archi_kernels_xe PUBLIC archi_core archi_ngram)
+if(ARCHI_XE_IQ4_LUT_SWAR)
+  target_compile_definitions(archi_kernels_xe PRIVATE STRATA_XE_IQ4_LUT_SWAR=1)
+endif()
+target_compile_options(archi_kernels_xe PRIVATE -fno-fast-math -ffp-contract=off)
+if(MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+  # Preserve exact non-contracted IEEE FP on iq_kernels TU without polluting RoPE/pow images
+  set_source_files_properties(engine/kernels/xe/iq_kernels.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
+
+# ---- Engine runtime (15 TUs) -----------------------------------------------
+add_library(archi_engine STATIC
+  engine/core/layer.cpp
+  engine/core/session.cpp
+  engine/core/expert_source.cpp
+  engine/core/expert_cache.cpp
+  engine/core/native_head.cpp
+  engine/core/native_dense.cpp
+  engine/core/verify.cpp
+  engine/core/pcie_split.cpp
+  engine/core/mtp.cpp
+  engine/core/conv_snapshot.cpp
+  engine/core/conv_state.cpp
+  engine/core/conv_memory.cpp
+  engine/core/conv_disk.cpp
+  engine/core/conv_file.cpp
+  engine/core/vmm.cpp
+)
+target_include_directories(archi_engine PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/own
+)
+target_link_libraries(archi_engine PUBLIC archi_core archi_kernels_xe archi_kernels_cpu)
+
+# ---- Prefill pipeline (4 TUs) ----------------------------------------------
+add_library(archi_prefill STATIC
+  engine/prefill/gemm.cpp
+  engine/prefill/kernels.cpp
+  engine/prefill/prefill.cpp
+  engine/prefill/moe_mmq.cpp
+)
+target_include_directories(archi_prefill PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/own
+)
+target_link_libraries(archi_prefill PUBLIC archi_engine)
+
+# ---- Executables -----------------------------------------------------------
+add_executable(architec engine/app/architec_main.cpp)
+archi_utf8_manifest(architec)
+target_link_libraries(architec PRIVATE archi_engine archi_prefill archi_spec)
+
+add_executable(architec-device engine/app/device_main.cpp)
+archi_utf8_manifest(architec-device)
+target_link_libraries(architec-device PRIVATE archi_core archi_kernels_cpu)
+
+add_executable(architec-gguf engine/app/gguf_main.cpp)
+target_link_libraries(architec-gguf PRIVATE archi_artifact)
+
+add_executable(architec-dequant engine/app/dequant_main.cpp)
+target_link_libraries(architec-dequant PRIVATE archi_artifact)
+target_compile_definitions(architec-dequant PRIVATE STRATA_DEQUANT_SELFTEST)
+
+add_executable(architec-plan engine/app/plan_main.cpp)
+target_link_libraries(architec-plan PRIVATE archi_plan)
+
+# Pure-CPU vision runner: no SYCL / GPU API / external library is linked (zero resident VRAM).
+add_executable(architec-vision engine/app/vision_main.cpp)
+archi_utf8_manifest(architec-vision)
+target_link_libraries(architec-vision PRIVATE archi_artifact archi_warnings Threads::Threads)
+if(WIN32)
+  target_link_libraries(architec-vision PRIVATE windowscodecs ole32)
+endif()
+
+configure_file(cmake/BUILD.json.in BUILD.json @ONLY)
+
+# ---- Pure-MIT Test Suites --------------------------------------------------
+if(ARCHI_BUILD_TESTS)
+  enable_testing()
+
+  function(archi_add_own_test name src)
+    add_executable(${name} ${src})
+    target_include_directories(${name} PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/own_host
+    )
+    target_link_libraries(${name} PRIVATE archi_warnings Threads::Threads)
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+  endfunction()
+
+  archi_add_own_test(own_memory_test own/memory/test_own_memory.cpp)
+  archi_add_own_test(native_dense_loader_test own/memory/test_native_dense_loader.cpp)
+  archi_add_own_test(expert_source_b70_test own/memory/test_expert_source_b70.cpp)
+  archi_add_own_test(prefill_stager_core_test own/memory/test_prefill_stager_core.cpp)
+  archi_add_own_test(prefill_planner_b70_test own/runtime/test_prefill_planner_b70.cpp)
+  archi_add_own_test(p7_runtime_test own/runtime/test_p7_runtime.cpp)
+  archi_add_own_test(p72_runtime_test own/runtime/test_p72_runtime.cpp)
+  archi_add_own_test(p73_serve_loop_test own/runtime/test_p73_serve_loop.cpp)
+  archi_add_own_test(p74_runtime_test own/runtime/test_p74_runtime.cpp)
+  archi_add_own_test(p75_runtime_test own/runtime/test_p75_runtime.cpp)
+  archi_add_own_test(p76_runtime_test own/runtime/test_p76_runtime.cpp)
+  archi_add_own_test(p77_runtime_test own/runtime/test_p77_runtime.cpp)
+  archi_add_own_test(p78_runtime_test own/runtime/test_p78_runtime.cpp)
+  archi_add_own_test(p79_runtime_test own/runtime/test_p79_runtime.cpp)
+  archi_add_own_test(m22_phase22_own_test own/runtime/test_m22_phase22_own.cpp)
+  if(MSVC)
+    target_compile_options(m22_phase22_own_test PRIVATE /fp:precise)
+  else()
+    target_compile_options(m22_phase22_own_test PRIVATE -fno-fast-math -ffp-contract=off)
+  endif()
+
+  archi_add_own_test(m12_host_runtime_test tests/own_host/m12_host_runtime_test.cpp)
+  archi_add_own_test(m13_host_runtime_test tests/own_host/m13_host_runtime_test.cpp)
+  archi_add_own_test(m16_host_runtime_test tests/own_host/m16_host_runtime_test.cpp)
+  archi_add_own_test(m17_host_xe_helpers_test tests/own_host/m17_host_xe_helpers_test.cpp)
+
+  # SYCL-header pure-MIT host tests
+  foreach(_st m18_xe_orch_host_test m19_host_own_test m20_phase20_own_test m21_phase21_own_test)
+    add_executable(${_st} tests/own_host/${_st}.cpp)
+    target_include_directories(${_st} PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/own_host
+    )
+    target_link_libraries(${_st} PRIVATE archi_sycl archi_warnings Threads::Threads)
+    add_test(NAME ${_st} COMMAND ${_st})
+    set_tests_properties(${_st} PROPERTIES TIMEOUT 60)
+  endforeach()
+
+  # Pure-MIT B70 GPU dispatch parity test
+  add_executable(archi_gpu_dispatch_test tests/archi_gpu_dispatch_test.cpp)
+  target_include_directories(archi_gpu_dispatch_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/own
+  )
+  target_link_libraries(archi_gpu_dispatch_test PRIVATE archi_prefill archi_kernels_xe archi_core)
+  target_compile_options(archi_gpu_dispatch_test PRIVATE -fno-fast-math -ffp-contract=off)
+  add_test(NAME archi_gpu_dispatch_test COMMAND archi_gpu_dispatch_test)
+  set_tests_properties(archi_gpu_dispatch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+  add_test(NAME architec_device_selftest COMMAND architec-device --selftest)
+  set_tests_properties(architec_device_selftest PROPERTIES TIMEOUT 60)
+
+  # Pure-MIT, pure-CPU vision runner tests
+  add_executable(archi_vision_test tests/archi_vision_test.cpp)
+  target_link_libraries(archi_vision_test PRIVATE archi_artifact archi_warnings Threads::Threads)
+  if(WIN32)
+    target_link_libraries(archi_vision_test PRIVATE windowscodecs ole32)
+  endif()
+  add_test(NAME archi_vision_test COMMAND archi_vision_test)
+  set_tests_properties(archi_vision_test PROPERTIES TIMEOUT 120)
+  add_test(NAME architec_vision_selftest COMMAND architec-vision --selftest)
+  set_tests_properties(architec_vision_selftest PROPERTIES TIMEOUT 60)
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_core_test.cpp")
+    add_executable(archi_core_test tests/archi_core_test.cpp)
+    target_link_libraries(archi_core_test PRIVATE archi_engine archi_spec archi_ngram archi_artifact)
+    add_test(NAME archi_core_test COMMAND archi_core_test)
+    set_tests_properties(archi_core_test PROPERTIES TIMEOUT 60)
+  endif()
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_cpu_parity_test.cpp")
+    add_executable(archi_cpu_parity_test tests/archi_cpu_parity_test.cpp engine/core/stall_hook.cpp)
+    target_link_libraries(archi_cpu_parity_test PRIVATE archi_kernels_cpu archi_artifact)
+    add_test(NAME archi_cpu_parity_test COMMAND archi_cpu_parity_test)
+    set_tests_properties(archi_cpu_parity_test PROPERTIES TIMEOUT 120)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_zero_deps_test.cpp")
+    add_executable(archi_zero_deps_test tests/archi_zero_deps_test.cpp)
+    target_link_libraries(archi_zero_deps_test PRIVATE archi_kernels_cpu archi_artifact Threads::Threads)
+    add_test(NAME archi_zero_deps_test COMMAND archi_zero_deps_test)
+    set_tests_properties(archi_zero_deps_test PROPERTIES TIMEOUT 120)
+  endif()
+endif()

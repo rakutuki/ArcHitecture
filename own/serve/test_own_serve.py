@@ -1,0 +1,957 @@
+# Origin: own (ArcHitecture)
+"""Unit/integration tests for own.serve (stdlib unittest; dummy child processes stand in for strata / strata-vision)."""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from own.serve import chat_codec as cc
+from own.serve.engine_ipc import StrataEngine, sampling_keys
+from own.serve.server import OwnServer, Service, conversation_save_args, learned_profile_args
+from own.serve.vision_ipc import ResidentVision, VisionUnavailableError
+from own.serve.winjob import ES_CONTINUOUS, ES_SYSTEM_REQUIRED, KeepAwake, WinJob
+
+ROOT = Path(__file__).resolve().parents[2]
+TINY_PNG = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+            "+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+
+FAKE_ENGINE = r'''
+import queue, sys, threading, time
+q, stop = queue.Queue(), threading.Event()
+def rd():
+    for line in sys.stdin:
+        if line.strip() == "STOP":
+            stop.set()
+        else:
+            q.put(line)
+    q.put(None)
+threading.Thread(target=rd, daemon=True).start()
+print("INFO engine=fake-1.0 expert_slots=7 spec_window=min-p", flush=True)
+print("READY 4096 stop", flush=True)
+while True:
+    line = q.get()
+    if line is None:
+        break
+    t = line.split()
+    if not t:
+        continue
+    if t[0] == "QUIT":
+        break
+    open("cmds.log", "a").write(line)
+    if t[0] not in ("GEN", "GENI"):
+        continue
+    stop.clear()
+    ids = [int(i) for i in t[-1].split(",")]
+    n = int(t[1])
+    prompt = bytes(i for i in ids if i < 256).decode("utf-8", "replace")
+    slow = "SLOWREQ" in prompt
+    text = "OK"
+    if "add_numbers" in prompt:
+        text = '<tool_call>{"name":"add_numbers","arguments":{"a":2,"b":3}}</tool_call>'
+    elif slow:
+        text = "x" * 400
+    elif "STOPTEST" in prompt:
+        text = "hello STOP world"
+    elif "JPTEST" in prompt:
+        text = "日本語😀ok"
+    elif "THINK_BUDGET" in prompt:
+        if "I have thought about this long enough" in prompt:
+            text = "final answer"
+        else:
+            text = "step1 step2 step3 step4 step5 step6 step7 </think> late"
+    out = text.encode()[:n] if "add_numbers" not in prompt else text.encode()
+    print("RESUME 0", flush=True)
+    print("PP 0 %d 1 100" % len(ids), flush=True)
+    print("PP %d %d 2 100" % (len(ids), len(ids)), flush=True)
+    sent = 0
+    for b in out:
+        if stop.is_set():
+            break
+        print("T", b, flush=True)
+        sent += 1
+        if slow:
+            time.sleep(0.02)
+    print("DONE %d %d 5 10 stop 3 4 0" % (sent, len(ids)), flush=True)
+'''
+
+FAKE_VISION = r'''
+import os, sys, time
+open("vis_args.log", "w").write(" ".join(sys.argv[1:]) + "\n")
+print("READY", flush=True)
+for line in sys.stdin:
+    t = line.split()
+    if not t:
+        continue
+    if t[0] == "QUIT":
+        break
+    if t[0] == "ENC":
+        data = open(t[1], "rb").read()
+        open("enc.log", "a").write(t[1] + "\n")
+        if os.path.exists("hang.flag"):
+            os.remove("hang.flag")
+            time.sleep(3600)
+        if os.path.exists("slow.flag"):
+            time.sleep(1.5)
+        open(t[2], "wb").write(b"SVE" + data[:8])
+        print("OK 4", flush=True)
+    else:
+        print("ERR bad command", flush=True)
+'''
+
+
+def http_json(url, payload=None, timeout=10):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+class Rig:
+    """Temp dir with fake engine/vision scripts."""
+
+    def __init__(self):
+        self.d = Path(tempfile.mkdtemp(prefix="ownserve-"))
+        (self.d / "fake_engine.py").write_text(FAKE_ENGINE, encoding="utf-8")
+        (self.d / "fake_vision.py").write_text(FAKE_VISION, encoding="utf-8")
+        self.engine_cmd = [sys.executable, "-I", str(self.d / "fake_engine.py")]
+        self.vision_cmd = [sys.executable, "-I", str(self.d / "fake_vision.py")]
+
+    def engine(self, **kw):
+        e = StrataEngine(self.engine_cmd, ["--max-context", "4096"], cwd=str(self.d), **kw)
+        return e.wait_ready(20)
+
+    def cmds(self):
+        p = self.d / "cmds.log"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def cleanup(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+
+class TestWinJob(unittest.TestCase):
+    def test_create_assign_close(self):
+        job = WinJob()
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            ok = job.assign(p)
+            self.assertIsInstance(ok, bool)
+            job.close()
+            job.close()                                   # idempotent
+            if os.name == "nt" and ok:                    # KILL_ON_JOB_CLOSE
+                p.wait(timeout=10)
+                self.assertIsNotNone(p.poll())
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+
+class TestCodec(unittest.TestCase):
+    def collect(self, text, step, thinking=False, tools=None):
+        pr = cc.IncrementalOutputParser(thinking, tools)
+        ev = []
+        for i in range(0, len(text), step):
+            ev += pr.feed(text[i:i + step])
+        ev += pr.finish()
+        r = "".join(t for k, t in ev if k == "reasoning")
+        c = "".join(t for k, t in ev if k == "content")
+        calls = [t for k, t in ev if k == "tool_call"]
+        return r, c, calls
+
+    def test_tool_xml(self):
+        tools = [{"type": "function", "function": {"name": "calc", "parameters": {"properties": {"x": {"type": "integer"}}}}}]
+        txt = "<tool_call><function=calc><parameter=x>42</parameter></function></tool_call>"
+        for step in (1, 2, 3, 100):
+            for dt in (tools, None):
+                r, c, calls = self.collect(txt, step, tools=dt)
+                self.assertEqual((r, c), ("", ""))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual((calls[0]["name"], calls[0]["arguments"]), ("calc", {"x": 42}))
+                self.assertTrue(calls[0]["id"].startswith("call_"))
+
+    def test_tool_json_and_fence(self):
+        body = '{"name":"calc","arguments":{"x":42}}'
+        for txt in ("<tool_call>%s</tool_call>" % body, "<tool_call>\n```json\n%s\n```\n</tool_call>" % body):
+            for step in (1, 3, 100):
+                _, c, calls = self.collect(txt, step)
+                self.assertEqual(c, "")
+                self.assertEqual(calls[0]["arguments"], {"x": 42})
+
+    def test_think_split(self):
+        txt = "plan it</think>\n\nanswer<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>"
+        for step in (1, 2, 3, 7, 100):
+            r, c, calls = self.collect(txt, step, thinking=True)
+            self.assertEqual((r, c), ("plan it", "answer"))
+            self.assertEqual([x["name"] for x in calls], ["f"])
+            self.assertNotIn("<", r + c)                  # no raw tag leaks
+
+    def test_vision_expand_and_tokenizer(self):
+        tok = cc.ByteTokenizer()
+        self.assertEqual(tok.decode(tok.encode("héllo<think>x</think>")), "héllo<think>x</think>")
+        lit = tok.encode("a" + cc.IMAGE_PAD + "b", parse_special=False)
+        self.assertNotIn(tok.special_ids[cc.IMAGE_PAD], lit)
+        ids = tok.encode("q" + cc.IMAGE_PLACEHOLDER + "z" + cc.IMAGE_PAD)
+        out = cc.expand_image_tokens(ids, tok, [(None, 3)])
+        pad = tok.special_ids[cc.IMAGE_PAD]
+        self.assertEqual(out.count(pad), 3)               # literal pad was demoted to plain bytes
+        self.assertEqual(tok.decode(out[-len(cc.IMAGE_PAD):]), cc.IMAGE_PAD)
+        with self.assertRaises(ValueError):
+            cc.expand_image_tokens(ids, tok, [(None, 3), (None, 3)])
+        msgs, imgs = cc.extract_messages_and_images({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]}]})
+        self.assertEqual(imgs, ["data:image/png;base64,AA"])
+        self.assertIn(cc.IMAGE_PLACEHOLDER, msgs[0]["content"])
+
+    def test_template_and_sampling(self):
+        t = cc.ChatTemplateWrapper(None).render([{"role": "user", "content": "hi"}], None, True, True)
+        self.assertTrue(t.endswith("assistant\n<think>\n"))
+        self.assertEqual(sampling_keys({"temperature": 0.7, "top_k": 0, "repetition_penalty": 1.1, "seed": 5,
+                                        "strata_checkpoint": False}),
+                         " temperature=0.7 top_k=64 penalty_repeat=1.1 penalty_last_n=64 seed=5 ckpt=0")
+        self.assertEqual(sampling_keys({"temperature": 0, "top_p": 1}), "")
+
+        class DummyTok:
+            special_ids = {"tokenizer.ggml.eos_token_id": 248046}
+
+            def encode(self, text, parse_special=False):
+                return {"<|im_end|>": [248046], "<|endoftext|>": [248044]}.get(text, [1, 2])
+
+            def decode(self, ids):
+                return ""
+
+        self.assertEqual(cc._StrataTok(DummyTok()).eos_ids, [248044, 248046])
+
+
+class TestIpc(unittest.TestCase):
+    def setUp(self):
+        self.rig = Rig()
+
+    def tearDown(self):
+        self.rig.cleanup()
+
+    def test_engine_generate_and_stop(self):
+        e = self.rig.engine(env={"OWN_SERVE_TEST_VAR": "42"})
+        try:
+            self.assertEqual((e.max_context, e.can_stop, e.info["version"], e.info["expert_slots"]), (4096, True, "fake-1.0", 7))
+            ids = list(b"hello")
+            toks = [t for t in e.generate(ids, 8, {"temperature": 0}, threading.Event()) if t is not None]
+            self.assertEqual(bytes(toks), b"OK")
+            self.assertEqual((e.last["generated"], e.last["finish"], e.last["drafts_accepted"], e.reused, e.progress), (2, "stop", 3, 0, 5))
+            ev, got = threading.Event(), []
+            for t in e.generate(list(b"SLOWREQ"), 400, {}, ev):
+                if t is not None:
+                    got.append(t)
+                    if len(got) == 3:
+                        ev.set()
+            self.assertLess(len(got), 100)                # STOP honoured, then drained to DONE
+            self.assertEqual(bytes(t for t in e.generate(ids, 8, {}, threading.Event()) if t is not None), b"OK")
+            _ = [x for x in e.generate(ids, 8, {"temperature": 0.5}, threading.Event(), embeddings="C:\\tmp\\img.sve")]
+            self.assertEqual(self.rig.cmds()[-1].split()[:4], ["GENI", "8", "temperature=0.5", "C:\\tmp\\img.sve"])
+        finally:
+            e.close()
+
+    def test_build_service_appends_vision_flag(self):
+        from own.serve.server import build_service
+        cfg = {
+            "exe": self.rig.engine_cmd,
+            "args": ["--max-context", "4096"],
+            "cwd": str(self.rig.d),
+            "vision": {"exe": self.rig.vision_cmd, "mmproj": "mm.gguf", "model": "m.gguf", "gpu": False},
+        }
+        svc = build_service(cfg, engine_kind="strata")
+        try:
+            self.assertIn("--vision", svc.engine.cmd)
+        finally:
+            svc.close()
+
+    def test_vision_cache(self):
+        v = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf", gpu=False, max_tokens=1024)
+        try:
+            args_text = (v.dir / "vis_args.log").read_text()
+            self.assertNotIn("--gpu", args_text)
+            self.assertIn("--max-tokens 1024", args_text)
+            src = "data:image/png;base64," + TINY_PNG
+            p1, n1 = v.encode(src)
+            p2, n2 = v.encode(src)
+            self.assertEqual((p1, n1), (p2, n2))
+            self.assertTrue(p1.exists())
+            self.assertEqual(len((v.dir / "enc.log").read_text().split()), 1)    # second call was a cache hit
+            self.assertEqual(list(v.dir.glob("*.img")), [])
+            with self.assertRaises(ValueError):
+                v.encode("\\\\host\\share\\x.png")
+            d = v.dir
+        finally:
+            v.shutdown()
+        self.assertFalse(d.exists())
+
+
+class ServerRig(unittest.TestCase):
+    keepwarm = 0.0
+
+    def setUp(self):
+        self.rig = Rig()
+        self.eng = self.rig.engine()
+        self.vis = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf")
+        tok = cc.ByteTokenizer()
+        self.svc = Service(self.eng, tok, cc.ChatTemplateWrapper(None), "own-test", self.vis, self.keepwarm)
+        self.srv = OwnServer(("127.0.0.1", 0), self.svc)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.svc.close()
+        self.rig.cleanup()
+
+
+class TestServer(ServerRig):
+    def test_smoke_5_of_5(self):
+        spec = importlib.util.spec_from_file_location("smoke_api_vision", ROOT / "own" / "harness" / "smoke_api_vision.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        res = mod.run_smoke(self.url, model="own-test", timeout=15)
+        self.assertEqual([s["step"] for s in res["steps"]],
+                         ["health_metrics", "chat_stream", "tool_calling", "vision_input", "post_metrics_health"])
+        self.assertTrue(res["ok"], json.dumps(res, indent=1))
+        tool = res["steps"][2]["detail"]
+        self.assertEqual((tool["tool_calls_count"], tool["finish_reason"]), (1, "tool_calls"))
+        self.assertTrue(any(c.startswith("GENI") for c in self.rig.cmds()))
+
+    def test_metrics_schema(self):
+        http_json(self.url + "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4})
+        m = http_json(self.url + "/metrics")
+        self.assertEqual((m["engine"]["version"], m["engine"]["expert_slots"], m["engine"]["spec_window"]),
+                         ("fake-1.0", 7, "min-p"))
+        self.assertEqual((m["engine"]["model"], m["engine"]["max_context"], m["engine"]["images"]), ("own-test", 4096, True))
+        self.assertIsNone(m["engine_failure"])
+        self.assertIn("since", m["totals"])
+        self.assertEqual(m["totals"]["requests"], 1)
+        for k in ("state", "queued", "prompt_read", "prompt_total", "generated", "tok_s", "prefill_tok_s_mean"):
+            self.assertIn(k, m["live"])
+        r = m["requests"][0]
+        for k in ("time", "duration_s", "finish", "prompt_tokens", "reused", "output_tokens", "prompt_total", "prompt_read",
+                  "engine_generated", "prompt_ms", "decode_ms", "decode_tok_s", "hit_rate", "drafts_offered",
+                  "drafts_accepted", "wallclock_s"):
+            self.assertIn(k, r)
+        self.assertEqual((r["output_tokens"], r["drafts_offered"], r["drafts_accepted"]), (2, 4, 3))
+        self.assertEqual(http_json(self.url + "/health"), {"loaded": True, "status": "ok"})
+        self.assertEqual(http_json(self.url + "/v1/models")["data"][0]["id"], "own-test")
+
+    def test_bad_request_is_400(self):
+        try:
+            http_json(self.url + "/v1/chat/completions", {"messages": []})
+            self.fail("expected 400")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 400)
+            e.close()
+
+
+class TestKeepwarm(ServerRig):
+    keepwarm = 0.2
+
+    def test_keepwarm_probes_when_idle(self):
+        end = time.time() + 8
+        while time.time() < end and self.svc.metrics()["keepwarm"]["count"] < 2:
+            time.sleep(0.1)
+        m = self.svc.metrics()
+        self.assertGreaterEqual(m["keepwarm"]["count"], 2)       # keepwarm probes are counted in their own section
+        self.assertTrue(any(c.startswith("GEN 1 ") and "ckpt=0" in c for c in self.rig.cmds()))
+        self.assertEqual((m["requests"], m["totals"]["requests"]), ([], 0))     # ... and never in history/totals
+        self.assertEqual((m["keepwarm"]["failures"], m["latency_summary"]["samples"]), (0, 0))
+        self.assertIsNotNone(m["keepwarm"]["last_ok_ts"])
+
+
+class TestProdHooks(unittest.TestCase):
+    def test_conversation_save_and_learned_profile_args(self):
+        import struct
+        with tempfile.TemporaryDirectory(prefix="ownhooks-") as td:
+            d = Path(td)
+            base_p = d / "base.bin"
+            learned_p = d / "learned.bin"
+            mismatch_p = d / "mismatch.bin"
+            base_p.write_bytes(b"STRP" + struct.pack("<5I", 1, 48, 512, 100, 1) + struct.pack("<2H", 0, 0) + b"\x00" * 16)
+            learned_p.write_bytes(b"STRP" + struct.pack("<5I", 1, 48, 512, 100, 1) + struct.pack("<2H", 1, 2) + b"\x00" * 16)
+            mismatch_p.write_bytes(b"STRP" + struct.pack("<5I", 1, 32, 512, 100, 1) + struct.pack("<2H", 0, 0) + b"\x00" * 16)
+
+            cfg = {
+                "cwd": str(d),
+                "conversation_save": "conv",
+                "conversation_save_compress": True,
+                "conversation_save_mib": 2048,
+                "expert_profile_save": "learned.bin",
+                "expert_profile_save_every": 15,
+            }
+            args = ["--expert-profile", "base.bin"]
+            args = conversation_save_args(cfg, args)
+            args = learned_profile_args(cfg, args)
+            self.assertIn("--conversation-save", args)
+            self.assertIn("--conversation-save-compress", args)
+            self.assertIn("--conversation-save-mib", args)
+            self.assertIn("--expert-profile-save", args)
+            self.assertIn("--expert-profile-save-every", args)
+            self.assertEqual(args[args.index("--expert-profile") + 1], "learned.bin")
+
+            cfg2 = {"cwd": str(d), "expert_profile_save": "mismatch.bin"}
+            args2 = learned_profile_args(cfg2, ["--expert-profile", "base.bin"])
+            self.assertEqual(args2[args2.index("--expert-profile") + 1], "base.bin")
+
+            with self.assertRaises(ValueError):
+                conversation_save_args({"conversation_save": "c", "conversation_save_compress": "yes"}, [])
+
+    def test_keepawake_and_reasoning_budget(self):
+        states = []
+        ev = threading.Event()
+
+        def rec(flag):
+            states.append(flag)
+            ev.set()
+
+        ka = KeepAwake(rec)
+        rig = Rig()
+        eng = rig.engine()
+        tok = cc.ByteTokenizer()
+        svc = Service(eng, tok, cc.ChatTemplateWrapper(None), "own-hooks", None, 0.0, 4096,
+                      reasoning_budget_tokens=6, keep_awake=ka)
+        srv = OwnServer(("127.0.0.1", 0), svc)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d" % srv.server_address[1]
+        try:
+            r = http_json(url + "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "THINK_BUDGET"}],
+                "max_tokens": 128,
+                "chat_template_kwargs": {"enable_thinking": True},
+            })
+            msg = r["choices"][0]["message"]
+            self.assertEqual(msg["content"], "final answer")
+            self.assertIn("step1", msg["reasoning_content"])
+            self.assertTrue(ev.wait(timeout=3))
+            deadline = time.time() + 3
+            while len(states) < 2 and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertIn(ES_CONTINUOUS | ES_SYSTEM_REQUIRED, states)
+            self.assertEqual(states[-1], ES_CONTINUOUS)
+            try:
+                http_json(url + "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}],
+                                                          "reasoning_budget_tokens": "bad"})
+                self.fail("expected 400")
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 400)
+                e.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            svc.close()
+            rig.cleanup()
+
+
+class TestAsyncVision(unittest.TestCase):
+    def setUp(self):
+        self.rig = Rig()
+        self.src = "data:image/png;base64," + TINY_PNG
+
+    def tearDown(self):
+        self.rig.cleanup()
+
+    def test_deferred_start_then_encode(self):
+        ev = threading.Event()
+        t0 = time.time()
+        v = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf", async_ready=True, defer_until=ev)
+        try:
+            self.assertLess(time.time() - t0, 1.0)
+            time.sleep(0.4)
+            self.assertIsNone(v.proc)
+            self.assertFalse((v.dir / "vis_args.log").exists())
+            ev.set()
+            v.ensure_ready(20)
+            self.assertTrue(v.alive())
+            p, n = v.encode(self.src)
+            self.assertEqual(n, 4)
+            self.assertTrue(p.exists())
+        finally:
+            v.shutdown()
+
+    def test_early_encode_kicks_launch(self):
+        v = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf", async_ready=True, defer_until=threading.Event())
+        try:
+            self.assertIsNone(v.proc)
+            p, n = v.encode(self.src)                    # defer_until never set: encode must kick it
+            self.assertEqual(n, 4)
+            self.assertTrue(v._started)
+        finally:
+            v.shutdown()
+
+    def test_shutdown_before_defer_never_launches(self):
+        v = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf", async_ready=True, defer_until=threading.Event())
+        d = v.dir
+        v.shutdown()
+        self.assertIsNone(v.proc)
+        self.assertFalse(v._started)
+        self.assertFalse(v._bg_thread.is_alive())
+        self.assertFalse(v.alive())
+        self.assertFalse(d.exists())
+        with self.assertRaises(VisionUnavailableError):
+            v.ensure_ready(1)
+
+    def test_failed_start_is_503_bad_image_is_400(self):
+        bad = [sys.executable, "-I", "-c", "import sys; sys.exit(3)"]
+        v = ResidentVision(bad, "mm.gguf", "m.gguf", async_ready=True, ready_timeout_s=10)
+        eng = self.rig.engine()
+        svc = Service(eng, cc.ByteTokenizer(), cc.ChatTemplateWrapper(None), "own-test", v, 0.0)
+        srv = OwnServer(("127.0.0.1", 0), svc)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/v1/chat/completions" % srv.server_address[1]
+        try:
+            def post(img):
+                body = {"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": img}}]}], "max_tokens": 4}
+                try:
+                    http_json(url, body)
+                except urllib.error.HTTPError as e:
+                    e.close()
+                    return e.code
+                return 200
+            self.assertEqual(post(self.src), 503)
+            self.assertEqual(post("//host/share/x.png"), 400)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            svc.close()
+
+
+def sse(url, payload, timeout=15):
+    """POST a streaming request; returns (parsed data chunks, saw_done)."""
+    req = urllib.request.Request(url, data=json.dumps(dict(payload, stream=True)).encode(),
+                                 headers={"Content-Type": "application/json"})
+    chunks, done = [], False
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for raw in r:
+            line = raw.decode("utf-8").strip()
+            if line == "data: [DONE]":
+                done = True
+            elif line.startswith("data: "):
+                chunks.append(json.loads(line[6:]))
+    return chunks, done
+
+
+def sse_text(chunks):
+    return "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c.get("choices"))
+
+
+class CountingTok:
+    """ByteTokenizer wrapper counting the characters sent to encode()."""
+    is_fallback = True
+
+    def __init__(self):
+        self.t, self.chars, self.calls = cc.ByteTokenizer(), 0, 0
+        self.eos_ids = self.t.eos_ids
+
+    def encode(self, text, parse_special=True):
+        self.chars += len(text)
+        self.calls += 1
+        return self.t.encode(text, parse_special=parse_special)
+
+    def decode(self, ids):
+        return self.t.decode(ids)
+
+
+class SpmLikeTok:
+    """Context-dependent detokenizer: the first token of a decode() call loses one leading space (SentencePiece style)."""
+
+    def __init__(self, pieces):
+        self.pieces = pieces
+
+    def decode(self, ids):
+        s = "".join(self.pieces[i] for i in ids)
+        return s[1:] if s.startswith(" ") else s
+
+
+class TestIncrementalDecoder(unittest.TestCase):
+    def run_dec(self, tok, ids):
+        d, parts = cc.IncrementalTokenDecoder(tok), []
+        for t in ids:
+            parts.append(d.push(t))
+        parts.append(d.flush())
+        return "".join(parts), parts
+
+    def test_exact_vs_full_decode(self):
+        tok = cc.ByteTokenizer()
+        cases = ["plain ascii text, with  spaces\n", "日本語のテキスト、マルチバイトが分割される", "emoji 😀🎉 and 👨‍👩‍👧 mix é",
+                 "<think>考える</think>答え<tool_call>{\"name\":\"f\",\"arguments\":{\"x\":\"日本\"}}</tool_call>",
+                 "<|im_start|>assistant\nhi<|im_end|>\n"]
+        for text in cases:
+            ids = tok.encode(text)
+            got, parts = self.run_dec(tok, ids)
+            self.assertEqual(got, tok.decode(ids), text)
+            self.assertNotIn(chr(0xFFFD), "".join(parts))
+        # multi-byte chars are held back until complete: "日" = 3 byte tokens -> "", "", "日"
+        _, parts = self.run_dec(tok, tok.encode("日"))
+        self.assertEqual(parts[:3], ["", "", "日"])
+
+    def test_leading_space_context(self):
+        tok = SpmLikeTok({0: "Hello", 1: " world", 2: " again"})
+        got, _ = self.run_dec(tok, [0, 1, 2])
+        self.assertEqual(got, "Hello world again")                 # naive per-token decode would give "Helloworldagain"
+
+    def test_forced_flush_on_broken_bytes(self):
+        tok = cc.ByteTokenizer()
+        d = cc.IncrementalTokenDecoder(tok)
+        outs = [d.push(0xE6) for _ in range(12)]                    # lone lead bytes never resolve
+        self.assertTrue(any(outs))                                   # force-flushed after MAX_PENDING
+        self.assertEqual(sum(len(o) for o in outs) + len(d.flush()), len(tok.decode([0xE6] * 12)))
+
+
+class TestPromptCache(unittest.TestCase):
+    def convo(self, n, tools=None):
+        msgs = [{"role": "system", "content": "sys"}]
+        for i in range(n):
+            msgs += [{"role": "user", "content": "質問 %d " % i + "q" * 50}, {"role": "assistant", "content": "answer %d" % i}]
+        msgs.append({"role": "user", "content": "next"})
+        return cc.ChatTemplateWrapper(None).render(msgs, tools, True, None)
+
+    def test_turn_boundary_reuse_is_exact(self):
+        tok = CountingTok()
+        pc = cc.PromptTokenCache(tok, verify=False)
+        ref = cc.ByteTokenizer()
+        p1, p2, p3 = self.convo(3), self.convo(4), self.convo(6)
+        ids1, hit1 = pc.encode(p1)
+        self.assertFalse(hit1)
+        self.assertEqual(ids1, ref.encode(p1))
+        before = tok.chars
+        ids2, hit2 = pc.encode(p2)
+        self.assertTrue(hit2)
+        self.assertEqual(ids2, ref.encode(p2))
+        self.assertLess(tok.chars - before, len(p2) // 2)           # only the tail was tokenized
+        ids3, hit3 = pc.encode(p3)
+        self.assertEqual((ids3, hit3), (ref.encode(p3), True))
+        self.assertEqual(pc.encode(p3), (ref.encode(p3), True))     # exact hit
+        self.assertEqual(pc.verify_fail, 0)
+        self.assertEqual(pc.stats()["prefix_hits"], 2)
+
+    def test_divergence_inside_turn_and_literal_specials(self):
+        pc = cc.PromptTokenCache(cc.ByteTokenizer(), verify=True)
+        ref = cc.ByteTokenizer()
+        base = self.convo(3)
+        pc.encode(base)
+        # edit an early turn: only the part before the edit may be reused, result must still be exact
+        edited = base.replace("answer 1", "answer ONE", 1)
+        self.assertEqual(pc.encode(edited)[0], ref.encode(edited))
+        # a literal "<|im_end|>\n" typed by a user (still parsed as special) must not break equality
+        tricky = base.replace("answer 2", "x<|im_end|>\ny<|im_start|>z", 1)
+        self.assertEqual(pc.encode(tricky)[0], ref.encode(tricky))
+        self.assertEqual(pc.encode(tricky + "<|im_end|>\n<|im_start|>user\nmore")[0],
+                         ref.encode(tricky + "<|im_end|>\n<|im_start|>user\nmore"))
+        self.assertEqual(pc.verify_fail, 0)
+
+    def test_lru_and_fallback_when_specials_do_not_split(self):
+        pc = cc.PromptTokenCache(cc.ByteTokenizer(), maxsize=3)
+        for i in range(6):
+            pc.encode("<|im_start|>user\n%d<|im_end|>\n" % i)
+        self.assertEqual(len(pc.entries), 3)
+
+        class Glue:                                                  # specials are NOT segment boundaries here
+            def encode(self, text, parse_special=True):
+                return [ord(c) % 7 + len(text) % 3 for c in text]
+        g = Glue()
+        pc2 = cc.PromptTokenCache(g)
+        a, b = self.convo(2), self.convo(3)
+        pc2.encode(a)
+        ids, hit = pc2.encode(b)
+        self.assertFalse(pc2.stats()["partial_reuse_enabled"])
+        self.assertEqual((ids, hit), (g.encode(b), False))
+
+    def test_tool_normalization(self):
+        t1 = [{"type": "function", "function": {"name": "f", "description": "d",
+                                                "parameters": {"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "integer"}}}}}]
+        t2 = [{"function": {"parameters": {"properties": {"a": {"type": "integer"}, "b": {"type": "string"}}, "type": "object"},
+                            "description": "d", "name": "f"}, "type": "function"}]
+        w = cc.ChatTemplateWrapper(None)
+        m = [{"role": "user", "content": "hi"}]
+        self.assertEqual(w.render(m, t1), w.render(m, t2))
+        self.assertEqual(list(cc.normalize_tools(t1)[0]), ["function", "type"])
+        two = [{"b": 1}, {"a": 1}]
+        self.assertEqual(cc.normalize_tools(two), [{"b": 1}, {"a": 1}])      # array order is kept
+        self.assertEqual(w.render(m, t1)[:0], "")
+
+    def test_parse_stop_and_tool_choice_and_filter(self):
+        self.assertEqual(cc.parse_stop(None), [])
+        self.assertEqual(cc.parse_stop("a"), ["a"])
+        self.assertEqual(cc.parse_stop(["a", "", "b"]), ["a", "b"])
+        self.assertEqual(len(cc.parse_stop([str(i) for i in range(20)])), 8)
+        for bad in (5, ["a", 1], {"x": 1}):
+            with self.assertRaises(ValueError):
+                cc.parse_stop(bad)
+        tools = [{"type": "function", "function": {"name": "a"}}, {"type": "function", "function": {"name": "b"}}]
+        self.assertIsNone(cc.resolve_tool_choice(tools, "none"))
+        for tc in (None, "auto", "required", "weird", 3):
+            self.assertEqual(cc.resolve_tool_choice(tools, tc), tools)
+        self.assertEqual(cc.resolve_tool_choice(tools, {"type": "function", "function": {"name": "b"}}), tools[1:])
+        self.assertEqual(cc.resolve_tool_choice(tools, {"type": "function", "function": {"name": "zzz"}}), tools)
+        text, stops = "alpha END beta", ["END", "STOPX"]
+        for step in (1, 2, 3, 100):
+            f, out = cc.StopSequenceFilter(stops), ""
+            for i in range(0, len(text), step):
+                out += f.feed(text[i:i + step])
+            out += f.flush()
+            self.assertEqual((out, f.hit), ("alpha ", True))
+        f = cc.StopSequenceFilter(["STOPX"])                         # partial match never completes -> released at flush
+        out = f.feed("abc STO") + f.feed("P") + f.flush()
+        self.assertEqual((out, f.hit), ("abc STOP", False))
+
+    def test_bytetokenizer_fallback_warns(self):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            tok = cc.load_tokenizer(None)
+        self.assertTrue(tok.is_fallback)
+        self.assertIn("[own-serve] WARNING: fell back to ByteTokenizer", err.getvalue())
+
+
+class TestServeFeatures(ServerRig):
+    def chat(self, content, **kw):
+        return http_json(self.url + "/v1/chat/completions",
+                         dict({"messages": [{"role": "user", "content": content}], "max_tokens": 64}, **kw))
+
+    def test_multibyte_stream_exact(self):
+        r = self.chat("JPTEST")
+        self.assertEqual(r["choices"][0]["message"]["content"], "日本語😀ok")
+        chunks, done = sse(self.url + "/v1/chat/completions", {"messages": [{"role": "user", "content": "JPTEST"}], "max_tokens": 64})
+        self.assertTrue(done)
+        self.assertEqual(sse_text(chunks), "日本語😀ok")
+        self.assertNotIn(chr(0xFFFD), sse_text(chunks))
+
+    def test_stop_sequences(self):
+        m = self.chat("STOPTEST", stop="STOP")
+        self.assertEqual((m["choices"][0]["message"]["content"], m["choices"][0]["finish_reason"]), ("hello ", "stop"))
+        m = self.chat("STOPTEST", stop=["zzz", "o STO", "wor"])      # earliest match wins
+        self.assertEqual(m["choices"][0]["message"]["content"], "hell")
+        m = self.chat("STOPTEST", stop=["hello STOP worldX"])        # never completes: held text is released intact
+        self.assertEqual((m["choices"][0]["message"]["content"], m["choices"][0]["finish_reason"]),
+                         ("hello STOP world", "stop"))
+        chunks, done = sse(self.url + "/v1/chat/completions",
+                           {"messages": [{"role": "user", "content": "STOPTEST"}], "max_tokens": 64, "stop": ["STOP", "nope"]})
+        self.assertTrue(done)
+        self.assertEqual(sse_text(chunks), "hello ")
+        self.assertNotIn("S", sse_text(chunks).replace("hello ", ""))   # no fragment of the stop string leaked
+        fin = [c["choices"][0]["finish_reason"] for c in chunks if c.get("choices") and c["choices"][0]["finish_reason"]]
+        self.assertEqual(fin, ["stop"])
+        # the engine is told to stop and the FIFO lock is released: the next request works
+        self.assertEqual(self.chat("hi")["choices"][0]["message"]["content"], "OK")
+        try:
+            self.chat("hi", stop=5)
+            self.fail("expected 400")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 400)
+            e.close()
+
+    def test_tool_choice(self):
+        tools = [{"type": "function", "function": {"name": "add_numbers", "parameters": {"properties": {}}}},
+                 {"type": "function", "function": {"name": "other", "parameters": {"properties": {}}}}]
+        r = self.chat("hi", tools=tools)
+        self.assertEqual(r["choices"][0]["finish_reason"], "tool_calls")
+        r = self.chat("hi", tools=tools, tool_choice="none")
+        self.assertEqual((r["choices"][0]["finish_reason"], r["choices"][0]["message"]["content"]), ("stop", "OK"))
+        for tc in ("auto", "required", {"type": "function", "function": {"name": "add_numbers"}}):
+            r = self.chat("hi", tools=tools, tool_choice=tc)
+            self.assertEqual(r["choices"][0]["finish_reason"], "tool_calls", tc)
+
+    def test_stream_options(self):
+        url = self.url + "/v1/chat/completions"
+        base = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
+        has_usage = lambda chunks: any("usage" in c for c in chunks)
+        for so, expect in ((None, True), ({"include_usage": True}, True), ({}, True), ({"include_usage": False}, False)):
+            chunks, done = sse(url, dict(base, **({"stream_options": so} if so is not None else {})))
+            self.assertTrue(done)
+            self.assertEqual(has_usage(chunks), expect, so)
+            self.assertEqual(sse_text(chunks), "OK")
+
+    def test_metrics_new_fields(self):
+        src = "data:image/png;base64," + TINY_PNG
+        self.chat("hi")
+        self.chat("hi")
+        http_json(self.url + "/v1/chat/completions", {"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": src}}]}], "max_tokens": 4})
+        m = http_json(self.url + "/metrics")
+        for r in m["requests"]:
+            for k in ("ttft_ms", "tokenize_ms", "vision_ms", "reused_tokens", "prompt_cache_hit"):
+                self.assertIn(k, r)
+        img, txt = m["requests"][0], m["requests"][1]
+        self.assertGreater(img["vision_ms"], 0)
+        self.assertEqual(txt["vision_ms"], 0)
+        self.assertGreater(txt["ttft_ms"], 0)
+        self.assertGreaterEqual(txt["tokenize_ms"], 0)
+        self.assertTrue(txt["prompt_cache_hit"])                      # identical prompt the 2nd time
+        ls = m["latency_summary"]
+        for k in ("ttft_ms_p50", "ttft_ms_p95", "tokenize_ms_mean", "vision_ms_mean", "prefix_reuse_rate"):
+            self.assertIn(k, ls)
+        self.assertEqual(ls["samples"], 3)
+        self.assertGreater(ls["vision_ms_mean"], 0)
+        self.assertLessEqual(ls["ttft_ms_p50"], ls["ttft_ms_p95"])
+        v = m["vision"]
+        for k in ("ready", "alive", "dead", "cache_hits", "cache_misses", "cache_size", "cache_max", "timeouts", "restarts"):
+            self.assertIn(k, v)
+        self.assertEqual((v["ready"], v["alive"], v["cache_misses"], v["cache_max"], v["timeouts"]), (True, True, 1, 64, 0))
+        self.assertEqual(m["keepwarm"], {"count": 0, "last_ok_ts": None, "last_ms": None, "failures": 0})
+        self.assertEqual(self.svc.history.maxlen, 32)
+
+    def test_history_cap_32(self):
+        for _ in range(35):
+            self.chat("hi", max_tokens=2)
+        self.assertEqual(len(http_json(self.url + "/metrics")["requests"]), 32)
+
+    def test_text_request_not_blocked_by_vision_encode(self):
+        (self.vis.dir / "slow.flag").write_text("1")                  # fake vision takes 1.5 s per ENC
+        src = "data:image/png;base64," + TINY_PNG
+        done = {}
+
+        def image_req():
+            http_json(self.url + "/v1/chat/completions", {"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": src}}]}], "max_tokens": 4}, timeout=30)
+            done["image"] = time.time()
+        th = threading.Thread(target=image_req)
+        th.start()
+        end = time.time() + 10
+        while not (self.vis.dir / "enc.log").exists() and time.time() < end:
+            time.sleep(0.02)
+        self.assertTrue((self.vis.dir / "enc.log").exists())          # the image request is inside vision encode now
+        self.assertFalse(self.svc.fifo.busy())                        # ... without holding the engine FIFO
+        r = self.chat("hi", max_tokens=4)
+        done["text"] = time.time()
+        th.join(30)
+        self.assertEqual(r["choices"][0]["message"]["content"], "OK")
+        self.assertLess(done["text"], done["image"])
+
+
+class TestVisionRobustness(unittest.TestCase):
+    def setUp(self):
+        self.rig = Rig()
+
+    def tearDown(self):
+        self.rig.cleanup()
+
+    def png(self, n):
+        import base64
+        raw = base64.b64decode(TINY_PNG) + bytes([n])
+        return "data:image/png;base64," + __import__("base64").b64encode(raw).decode()
+
+    def test_timeout_releases_lock_and_recovers(self):
+        v = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf", encode_timeout=1.0)
+        try:
+            self.assertEqual(v.encode_timeout, 1.0)
+            (v.dir / "hang.flag").write_text("1")
+            t0 = time.time()
+            with self.assertRaises(VisionUnavailableError) as cm:
+                v.encode(self.png(1))
+            self.assertIn("timed out", str(cm.exception))
+            self.assertLess(time.time() - t0, 8)
+            self.assertTrue(v.lock.acquire(blocking=False))           # lock was released: no server-wide deadlock
+            v.lock.release()
+            st = v.stats()
+            self.assertEqual((st["timeouts"], st["restarts"], st["dead"]), (1, 0, None))
+            p, n = v.encode(self.png(2))                              # next request restarts the child automatically
+            self.assertEqual(n, 4)
+            self.assertTrue(p.exists())
+            st = v.stats()
+            self.assertEqual((st["timeouts"], st["restarts"], st["alive"], st["ready"]), (1, 1, True, True))
+            self.assertEqual(v.encode(self.png(2))[1], 4)
+            self.assertEqual(v.stats()["cache_hits"], 1)
+        finally:
+            v.shutdown()
+
+    def test_timeout_is_503_over_http(self):
+        v = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf", encode_timeout=1.0)
+        svc = Service(self.rig.engine(), cc.ByteTokenizer(), cc.ChatTemplateWrapper(None), "own-test", v, 0.0)
+        srv = OwnServer(("127.0.0.1", 0), svc)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/v1/chat/completions" % srv.server_address[1]
+        try:
+            body = {"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": self.png(3)}}]}], "max_tokens": 4}
+            (v.dir / "hang.flag").write_text("1")
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                http_json(url, body, timeout=20)
+            self.assertEqual(cm.exception.code, 503)
+            cm.exception.close()
+            self.assertFalse(svc.fifo.busy())
+            self.assertEqual(http_json(url, body, timeout=20)["choices"][0]["message"]["content"], "OK")   # recovered
+            self.assertEqual(http_json(url, {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4})
+                             ["choices"][0]["message"]["content"], "OK")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            svc.close()
+
+    def test_timeout_config_env_and_cache_max(self):
+        old = os.environ.get("ARCHI_VISION_TIMEOUT_S")
+        os.environ["ARCHI_VISION_TIMEOUT_S"] = "7.5"
+        try:
+            v = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf", cache_max=2)
+            try:
+                self.assertEqual((v.encode_timeout, v.cache_max), (7.5, 2))
+            finally:
+                v.shutdown()
+            v = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf", encode_timeout=3)      # explicit setting wins
+            try:
+                self.assertEqual(v.encode_timeout, 3.0)
+            finally:
+                v.shutdown()
+        finally:
+            if old is None:
+                os.environ.pop("ARCHI_VISION_TIMEOUT_S")
+            else:
+                os.environ["ARCHI_VISION_TIMEOUT_S"] = old
+        v = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf")
+        try:
+            self.assertEqual((v.encode_timeout, v.cache_max), (60.0, 64))
+        finally:
+            v.shutdown()
+
+    def test_build_service_vision_settings_and_engine_alias(self):
+        from unittest import mock
+        from own.serve import server as srvmod
+        cfg = {"exe": self.rig.engine_cmd, "args": ["--max-context", "4096"], "cwd": str(self.rig.d),
+               "vision": {"exe": self.rig.vision_cmd, "mmproj": "mm.gguf", "model": "m.gguf", "gpu": False,
+                          "cache_max": 5, "encode_timeout_s": 12}}
+        for kind in ("architec", "strata"):
+            svc = srvmod.build_service(cfg, engine_kind=kind)
+            try:
+                self.assertIsInstance(svc.engine, StrataEngine)
+                self.assertEqual((svc.vision.cache_max, svc.vision.encode_timeout), (5, 12.0))
+            finally:
+                svc.close()
+        seen = []
+        with mock.patch.object(srvmod, "build_service", side_effect=lambda cfg, kind, *a: seen.append(kind) or (_ for _ in ()).throw(SystemExit(0))):
+            for kind in ("architec", "strata", "mock"):
+                with self.assertRaises(SystemExit):
+                    srvmod.main(["--engine", kind])
+        self.assertEqual(seen, ["architec", "strata", "mock"])
+        with self.assertRaises(SystemExit):
+            srvmod.main(["--engine", "bogus"])
+
+    def test_pinned_embeddings_survive_eviction(self):
+        v = ResidentVision(self.rig.vision_cmd, "mm.gguf", "m.gguf", cache_max=1)
+        try:
+            enc_a = v.encode_all([self.png(10)])
+            pa = enc_a[0][0]
+            v.encode_all([self.png(11)])
+            v.encode(self.png(12))
+            self.assertTrue(pa.exists())                              # pinned by a request that is still waiting for the engine
+            v.release(enc_a)
+            v.encode(self.png(13))
+            self.assertFalse(pa.exists())
+        finally:
+            v.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,259 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+//
+// own/runtime/platform_memory_b70.hpp - ArcHitecture M7-4 (B1): the OS memory helpers (keep a host region resident,
+// the GPU's shared-memory budget from dxgi.dll, physical RAM, read-ahead advice, file-cache drop, free RAM) as
+// header-only code with no engine include.  <windows.h> is included only here, behind the macro guard below, so no
+// -fsycl translation unit that includes this header sees it unless it asked for it.  The two process-wide caches
+// (STRATA_READ_AHEAD, the WSL probe) are NOT held here: this header has `*_probe()` functions, and the engine's
+// src/platform/memory.cpp caches their answers once.
+#pragma once
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#if defined(_WIN32)
+#pragma push_macro("WIN32_LEAN_AND_MEAN")
+#pragma push_macro("NOMINMAX")
+#pragma push_macro("near")
+#pragma push_macro("far")
+#pragma push_macro("ERROR")
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
+#pragma pop_macro("ERROR")
+#pragma pop_macro("far")
+#pragma pop_macro("near")
+#pragma pop_macro("NOMINMAX")
+#pragma pop_macro("WIN32_LEAN_AND_MEAN")
+#else
+#include <algorithm>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace archi_own::platform_mem_b70 {
+
+struct LockResultB70 {
+    bool ok = false;
+    uint64_t locked_bytes = 0;   // may be less than requested; the rest stays pageable
+    std::string note;            // what was done or why it failed
+};
+
+inline constexpr uint64_t kAdviseStep = 128ull << 10;
+
+#if defined(_WIN32)
+inline LockResultB70 lock_resident(void* p, uint64_t bytes) {
+    LockResultB70 r;
+    if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
+    HANDLE self = GetCurrentProcess();
+    SIZE_T min_ws = 0, max_ws = 0;
+    DWORD flags = 0;
+    if (!GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags)) {
+        r.note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
+        return r;
+    }
+    // Locked pages count against the minimum working set, so it must grow by the region plus headroom for the
+    // rest of the process. Soft limits: the maximum is not enforced, only the minimum is raised.
+    const SIZE_T margin = (SIZE_T) 512 << 20;
+    const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
+    const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
+    if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
+                                    QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
+        r.note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
+                 " MiB) failed (error " + std::to_string(GetLastError()) + ")";
+        return r;
+    }
+    const uint64_t chunk = 1ull << 30;
+    uint8_t* base = (uint8_t*) p;
+    for (uint64_t off = 0; off < bytes; off += chunk) {
+        const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
+        if (!VirtualLock(base + off, (SIZE_T) n)) {
+            r.note = "VirtualLock stopped at " + std::to_string((unsigned long long) (off >> 20)) + " of " +
+                     std::to_string((unsigned long long) (bytes >> 20)) + " MiB (error " +
+                     std::to_string(GetLastError()) + ")";
+            r.ok = off > 0;
+            return r;
+        }
+        r.locked_bytes = off + n;
+    }
+    r.ok = true;
+    r.note = "locked " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB via working-set minimum + VirtualLock";
+    return r;
+}
+
+inline void unlock_resident(void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return;
+    const uint64_t chunk = 1ull << 30;
+    for (uint64_t off = 0; off < bytes; off += chunk)
+        VirtualUnlock((uint8_t*) p + off, (SIZE_T) (bytes - off < chunk ? bytes - off : chunk));
+}
+
+/// The GPU's shared (non-local) memory budget and this process's use of it, from DXGI, for the adapter whose LUID is
+/// the 8 bytes at `luid`.  dxgi.dll is loaded when asked, not linked.
+inline bool gpu_shared_memory_budget(const void* luid, uint64_t& budget, uint64_t& usage, std::string& why) {
+    budget = usage = 0;
+    HMODULE dxgi = LoadLibraryA("dxgi.dll");
+    if (dxgi == nullptr) { why = "dxgi.dll not found"; return false; }
+    using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+    const auto create = (CreateFactory) (void*) GetProcAddress(dxgi, "CreateDXGIFactory1");
+    IDXGIFactory1* factory = nullptr;
+    if (create == nullptr || FAILED(create(__uuidof(IDXGIFactory1), (void**) &factory)) || factory == nullptr) {
+        why = "CreateDXGIFactory1 failed";
+        FreeLibrary(dxgi);
+        return false;
+    }
+    bool ok = false;
+    why = "no DXGI adapter has the GPU's LUID";
+    for (UINT i = 0; !ok; ++i) {
+        IDXGIAdapter1* a = nullptr;
+        if (factory->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND || a == nullptr) break;
+        DXGI_ADAPTER_DESC1 d{};
+        if (SUCCEEDED(a->GetDesc1(&d)) && std::memcmp(&d.AdapterLuid, luid, sizeof d.AdapterLuid) == 0) {
+            IDXGIAdapter3* a3 = nullptr;
+            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+            if (SUCCEEDED(a->QueryInterface(__uuidof(IDXGIAdapter3), (void**) &a3)) && a3 != nullptr &&
+                SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info))) {
+                budget = info.Budget;
+                usage = info.CurrentUsage;
+                ok = budget > 0;
+                why = ok ? "" : "the adapter reports no shared-memory budget";
+            } else {
+                why = "QueryVideoMemoryInfo failed";
+            }
+            if (a3 != nullptr) a3->Release();
+            a->Release();
+            break;
+        }
+        a->Release();
+    }
+    factory->Release();
+    FreeLibrary(dxgi);
+    return ok;
+}
+
+inline uint64_t total_physical_memory() {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullTotalPhys : 0;
+}
+
+inline bool read_ahead_probe() { return false; }
+inline void advise_willneed(const void*, uint64_t, bool) {}
+inline void advise_willneed(int, uint64_t, uint64_t, bool) {}
+inline void drop_file_cache(const std::string&) {}
+inline bool free_and_cached(uint64_t&, uint64_t&) { return false; }
+inline void make_free_ram(uint64_t) {}
+#else
+inline LockResultB70 lock_resident(void* p, uint64_t bytes) {
+    LockResultB70 r;
+    if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
+    if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
+    r.ok = true;
+    r.locked_bytes = bytes;
+    r.note = "mlock";
+    return r;
+}
+
+inline void unlock_resident(void* p, uint64_t bytes) {
+    if (p != nullptr && bytes != 0) munlock(p, bytes);
+}
+
+inline bool gpu_shared_memory_budget(const void*, uint64_t& budget, uint64_t& usage, std::string& why) {
+    budget = usage = 0;
+    why = "DXGI is Windows-only";
+    return false;
+}
+
+inline uint64_t total_physical_memory() {
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+    return pages > 0 && page > 0 ? (uint64_t) pages * (uint64_t) page : 0;
+}
+
+/// STRATA_READ_AHEAD (unset or non-zero = on); the caller caches the answer.
+inline bool read_ahead_probe() {
+    const char* v = std::getenv("STRATA_READ_AHEAD");
+    return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+}
+
+/// `read_ahead` is the cached read_ahead_probe() of the caller.
+inline void advise_willneed(const void* p, uint64_t bytes, bool read_ahead) {
+    if (p == nullptr || bytes == 0 || !read_ahead) return;
+    const long ps = sysconf(_SC_PAGE_SIZE);
+    const uintptr_t pg = ps > 0 ? (uintptr_t) ps : 4096, end = (uintptr_t) p + bytes;
+    for (uintptr_t a = (uintptr_t) p & ~(pg - 1); a < end; a += kAdviseStep)
+        (void) madvise((void*) a, (size_t) std::min<uintptr_t>(kAdviseStep, end - a), MADV_WILLNEED);
+}
+
+inline void advise_willneed(int fd, uint64_t offset, uint64_t bytes, bool read_ahead) {
+    if (fd < 0 || !read_ahead) return;
+    for (uint64_t at = 0; at < bytes; at += kAdviseStep)
+        (void) posix_fadvise(fd, (off_t) (offset + at), (off_t) std::min(kAdviseStep, bytes - at), POSIX_FADV_WILLNEED);
+}
+
+inline void drop_file_cache(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    (void) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    ::close(fd);
+}
+
+// /proc/meminfo's value of `key` ("MemFree:"), in bytes; false when it is not there
+inline bool meminfo(const char* key, uint64_t& bytes) {
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (f == nullptr) return false;
+    char line[256];
+    bool found = false;
+    const size_t n = std::strlen(key);
+    while (!found && std::fgets(line, sizeof line, f) != nullptr)
+        if (std::strncmp(line, key, n) == 0) {
+            bytes = (uint64_t) std::strtoull(line + n, nullptr, 10) << 10;
+            found = true;
+        }
+    std::fclose(f);
+    return found;
+}
+
+inline bool free_and_cached(uint64_t& free, uint64_t& cached) {
+    return meminfo("MemFree:", free) && meminfo("Cached:", cached);
+}
+
+inline void make_free_ram(uint64_t bytes) {
+    uint64_t mem_free = 0, avail = 0;
+    if (!meminfo("MemFree:", mem_free) || !meminfo("MemAvailable:", avail)) return;
+    if (mem_free >= bytes || avail <= mem_free + (1ull << 30)) return;
+    const uint64_t take = std::min<uint64_t>(bytes - mem_free, avail - mem_free - (1ull << 30));
+    void* p = mmap(nullptr, (size_t) take, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return;
+    const long ps = sysconf(_SC_PAGE_SIZE);
+    for (uint64_t at = 0; at < take; at += ps > 0 ? (uint64_t) ps : 4096) static_cast<volatile char*>(p)[at] = 0;
+    munmap(p, (size_t) take);
+}
+#endif
+
+/// Linux under WSL 2 ("microsoft" in /proc/sys/kernel/osrelease); false elsewhere.  The caller caches the answer.
+inline bool under_wsl_probe() {
+#if defined(__linux__)
+    std::string rel;
+    if (std::FILE* f = std::fopen("/proc/sys/kernel/osrelease", "r")) {
+        char line[256] = {0};
+        if (std::fgets(line, sizeof line, f) != nullptr) rel = line;
+        std::fclose(f);
+    }
+    return rel.find("microsoft") != std::string::npos || rel.find("Microsoft") != std::string::npos;
+#else
+    return false;
+#endif
+}
+
+}  // namespace archi_own::platform_mem_b70

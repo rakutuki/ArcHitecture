@@ -1,0 +1,10 @@
+# Origin: own (ArcHitecture)
+# Minimal Python dependencies of the :8080 serve layer and the model preparation tools.
+# The C++ engine itself has zero external library links.
+
+# Chat template rendering (own/serve/chat_codec.py)
+jinja2>=3.1
+# Tokenizer pre-tokenization patterns (own/serve/bpe_tokenizer.py)
+regex>=2023.0
+# mmproj BF16 -> Q8_0 quantization, optional accelerator (tools/build_pack.py)
+numpy>=1.26

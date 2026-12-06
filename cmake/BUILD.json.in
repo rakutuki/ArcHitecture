@@ -1,0 +1,10 @@
+{
+  "name": "ArcHitecture-core",
+  "version": "@ARCHI_CORE_VERSION@",
+  "backend": "xe-b70",
+  "license": "LGPL-3.0-or-later AND MIT",
+  "external_libraries": "none (self-contained)",
+  "compiler": {"id": "@CMAKE_CXX_COMPILER_ID@", "version": "@CMAKE_CXX_COMPILER_VERSION@"},
+  "device_code": "SPIR-V JIT",
+  "target": "Windows-Zen5-ArcProB70"
+}

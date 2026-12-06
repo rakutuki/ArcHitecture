@@ -1,0 +1,48 @@
+// Origin: own (ArcHitecture)
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
+#include "kernels/kernel_iface_helpers_b70.hpp"
+
+namespace archi::kernels {
+
+struct SamplerParams {
+    int top_k = 20;
+    float top_p = 0.95f;
+    float min_p = 0.0f;
+    float temperature = 1.0f;
+    int min_keep = 1;
+    int penalty_last_n = 0;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
+    uint64_t seed = 0;
+    uint64_t counter = 0;
+    bool greedy = false;
+    const float* logit_bias = nullptr;
+    bool gumbel = false;
+};
+
+void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                   const SamplerParams& p, int* out, void* stream);
+
+void sample_greedy_prob_map(const float* logits, int n_rows, int n_vocab, const int32_t* sub_to_id, int32_t* ids_out,
+                            float* probs_out, void* stream);
+
+size_t coupled_draft_scratch_bytes(int nv);
+
+void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
+                         int32_t* ring, int cap, void* stream);
+
+void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                          const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
+                          void* scratch, int32_t* out_id, float* out_prob, void* stream);
+
+
+}

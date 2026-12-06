@@ -1,0 +1,670 @@
+# Origin: own (ArcHitecture)
+"""Minimal OpenAI-compatible :8080 server: /v1/chat/completions (SSE, tools, vision), /metrics, /health, keepwarm."""
+import argparse
+import collections
+import json
+import os
+import struct
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+if __package__ in (None, ""):                       # allow `python own/serve/server.py`
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    __package__ = "own.serve"
+
+from . import chat_codec as cc
+from .engine_ipc import EngineDied, EngineStarting, StrataEngine
+from .vision_ipc import ResidentVision, VisionUnavailableError
+from .winjob import KeepAwake, WinJob
+
+REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
+
+
+def conversation_save_args(cfg: dict, args: list[str]) -> list[str]:
+    """Expand `conversation_save*` config hooks into engine CLI flags without overriding explicit args."""
+    folder = cfg.get("conversation_save")
+    if not isinstance(folder, str) or not folder.strip() or "--conversation-save" in args:
+        return args
+    args = list(args) + ["--conversation-save", folder]
+    compress = cfg.get("conversation_save_compress")
+    if compress is not None and not isinstance(compress, bool):
+        raise ValueError(f'"conversation_save_compress" must be true or false, not {compress!r}')
+    if compress and "--conversation-save-compress" not in args:
+        args.append("--conversation-save-compress")
+    for key in ("conversation_save_checkpoints", "conversation_save_mib", "conversation_save_hours"):
+        v = cfg.get(key)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise ValueError(f'"{key}" must be a whole number >= 0, not {v!r}')
+        flag = "--" + key.replace("_", "-")
+        if flag not in args:
+            args.extend([flag, str(v)])
+    return args
+
+
+def _profile_shape(path: str):
+    """Return (n_layers, n_expert) from a `STRP` v1 expert profile header, or None if invalid/missing."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+            size = os.fstat(f.fileno()).st_size
+    except OSError:
+        return None
+    if len(head) < 24 or head[:4] != b"STRP":
+        return None
+    ver, nl, ne, _slots, n = struct.unpack("<5I", head[4:])
+    return (nl, ne) if ver == 1 and size >= 24 + 4 * n else None
+
+
+def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
+    """Expand `expert_profile_save*` hooks and auto-select the learned profile when its STRP shape matches."""
+    save = cfg.get("expert_profile_save")
+    if not isinstance(save, str) or not save.strip() or "--expert-profile-save" in args:
+        return args
+    args = list(args) + ["--expert-profile-save", save]
+    every = cfg.get("expert_profile_save_every")
+    if isinstance(every, (int, float)) and not isinstance(every, bool) and every >= 0:
+        args.extend(["--expert-profile-save-every", str(every)])
+    if "--expert-profile" in args[:-1]:
+        i = args.index("--expert-profile") + 1
+        here = cfg.get("cwd") or "."
+        learned = _profile_shape(save if os.path.isabs(save) else os.path.join(here, save))
+        base = _profile_shape(args[i] if os.path.isabs(args[i]) else os.path.join(here, args[i]))
+        if learned is not None and learned == base:
+            args[i] = save
+    return args
+
+
+class FifoLock:
+    """Fair lock: Vision encode + engine.generate run under one ticket, in arrival order."""
+
+    def __init__(self):
+        self.cv, self.next_t, self.serving, self.waiting = threading.Condition(), 0, 0, 0
+
+    def acquire(self, blocking=True):
+        with self.cv:
+            if not blocking and self.next_t != self.serving:
+                return False
+            t, self.next_t = self.next_t, self.next_t + 1
+            self.waiting += 1
+            while self.serving != t:
+                self.cv.wait()
+            self.waiting -= 1
+            return True
+
+    def release(self):
+        with self.cv:
+            self.serving += 1
+            self.cv.notify_all()
+
+    def busy(self):
+        return self.next_t != self.serving
+
+
+class MockEngine:
+    """--engine mock: no child process; answers 'OK'."""
+
+    def __init__(self, tok, ctx=8192):
+        self.tok, self.max_context, self.known_ctx, self.can_stop = tok, ctx, ctx, True
+        self.info = {"version": "mock", "expert_slots": 0, "spec_window": "mock"}
+        self.ready, self.error = threading.Event(), None
+        self.ready.set()
+        self.progress = self.progress_total = self.reused = 0
+        self.progress_ms = self.prefill_tok_s_mean = 0.0
+        self.last = {}
+
+    def alive(self):
+        return True
+
+    def generate(self, ids, max_new, sampling, cancel_ev, embeddings=None):
+        self.progress = self.progress_total = len(ids)
+        out = self.tok.encode("OK")[:max_new]
+        for t in out:
+            yield t
+        self.last = {"generated": len(out), "prompt_tokens": len(ids), "prompt_ms": 1, "decode_ms": 1, "finish": "stop",
+                     "drafts_accepted": 0, "drafts_offered": 0, "reused": 0, "hits": 0, "lookups": 0}
+
+    def close(self):
+        pass
+
+
+class MockVision:
+    def encode_all(self, sources):
+        return [(None, 4) for _ in sources]
+
+    def combine_embeddings(self, encoded):
+        return None
+
+    def release(self, encoded):
+        pass
+
+    def stats(self):
+        return {"ready": True, "alive": True, "dead": None, "cache_hits": 0, "cache_misses": 0, "cache_size": 0,
+                "cache_max": 0, "timeouts": 0, "restarts": 0}
+
+    def shutdown(self):
+        pass
+
+
+def _pct(vals, q):
+    if not vals:
+        return None
+    v = sorted(vals)
+    return v[min(len(v) - 1, int(round(q * (len(v) - 1))))]
+
+
+class Service:
+    def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
+                 reasoning_budget_tokens=0, keep_awake=None):
+        self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
+        self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
+        self.reasoning_budget_tokens = int(reasoning_budget_tokens or 0)
+        self.keep_awake = keep_awake
+        self.tok = cc.LockedTokenizer(tok)
+        self.ptc = cc.PromptTokenCache(self.tok, maxsize=32)
+        self.fifo, self.engine_failure = FifoLock(), None
+        self.history = collections.deque(maxlen=32)
+        self.keepwarm_stats = dict(count=0, last_ok_ts=None, last_ms=None, failures=0)
+        self.since = time.time()
+        self.totals = dict(requests=0, prompt_tokens=0, reused=0, output_tokens=0, prompt_ms=0.0, decode_ms=0.0,
+                           drafts_offered=0, drafts_accepted=0)
+        self.live = dict(state="idle", prompt_read=0, prompt_total=0, generated=0, tok_s=0.0)
+        self.last_request_at = time.time()
+        self.stop_ev = threading.Event()
+        self.mu = threading.Lock()
+        if self.keepwarm_s > 0:
+            threading.Thread(target=self._keepwarm, daemon=True).start()
+
+    def _reasoning_budget(self, req):
+        v = req.get("reasoning_budget_tokens") if isinstance(req, dict) else None
+        if v is None:
+            v = self.reasoning_budget_tokens
+        if isinstance(v, float) and v.is_integer():
+            v = int(v)
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(f"reasoning_budget_tokens={v!r}: expected an integer (0: no budget)")
+        return v if v > 0 else None
+
+    # ---- status -------------------------------------------------------
+    def loaded(self):
+        return bool(self.engine and self.engine.ready.is_set() and self.engine.alive() and self.engine_failure is None)
+
+    def reported_ctx(self):
+        return self.engine.max_context or self.engine.known_ctx
+
+    def metrics(self):
+        with self.mu:
+            live = dict(self.live, queued=self.fifo.waiting, prefill_tok_s_mean=self.engine.prefill_tok_s_mean)
+            if not self.loaded() and live["state"] == "idle":
+                live["state"] = "unloaded"
+            return {"engine": {"model": self.model_name, "max_context": self.reported_ctx(),
+                               "images": self.vision is not None, **self.engine.info},
+                    "live": live, "requests": list(reversed(self.history)),
+                    "totals": dict(self.totals, since=self.since), "time": time.time(),
+                    "engine_failure": self.engine_failure, "latency_summary": self._latency_summary(),
+                    "keepwarm": dict(self.keepwarm_stats), "prompt_cache": self.ptc.stats(),
+                    "vision": self.vision.stats() if hasattr(self.vision, "stats") else None}
+
+    def _latency_summary(self):
+        """Ordinary (non-keepwarm) requests in `history` only. Caller holds self.mu."""
+        h = list(self.history)
+        ttft = [r["ttft_ms"] for r in h if r.get("ttft_ms") is not None]
+        tok_ms = [r["tokenize_ms"] for r in h if r.get("tokenize_ms") is not None]
+        vis = [r["vision_ms"] for r in h if r.get("vision_ms")]
+        ptoks = sum(r.get("prompt_tokens") or 0 for r in h)
+        return {"samples": len(h), "ttft_ms_p50": _pct(ttft, 0.5), "ttft_ms_p95": _pct(ttft, 0.95),
+                "tokenize_ms_mean": (sum(tok_ms) / len(tok_ms)) if tok_ms else 0.0,
+                "vision_ms_mean": (sum(vis) / len(vis)) if vis else 0.0,
+                "prefix_reuse_rate": (sum(r.get("reused_tokens") or 0 for r in h) / ptoks) if ptoks else 0.0}
+
+    # ---- generation ---------------------------------------------------
+    def events(self, req, cancel_ev, internal_keepwarm=False):
+        """Generator: ('start',) then ('reasoning'|'content', str) / ('tool_call', dict) / ('tick',), then ('done', info).
+        internal_keepwarm requests are accounted in the `keepwarm` section only (never in history/totals)."""
+        t0 = time.time()
+        ka = self.keep_awake
+        if ka is not None:
+            ka.acquire()
+        held, emb_file, encoded = False, None, []
+        rec = {"time": t0, "finish": "error", "prompt_tokens": 0, "reused": 0, "output_tokens": 0, "reused_tokens": 0,
+               "ttft_ms": None, "tokenize_ms": None, "vision_ms": 0.0, "prompt_cache_hit": False}
+        try:
+            # ---- preparation: runs outside the FifoLock so it never blocks another request's GPU work ----
+            budget = self._reasoning_budget(req)
+            stops = cc.parse_stop(req.get("stop"))
+            messages, images = cc.extract_messages_and_images(req)
+            tools = cc.resolve_tool_choice(req.get("tools") or None, req.get("tool_choice"))
+            kw = req.get("chat_template_kwargs") or {}
+            tt = time.time()
+            prompt = self.tmpl.render(messages, tools, True, kw.get("enable_thinking"))
+            thinking = prompt.rstrip().endswith("<think>")
+            ids, rec["prompt_cache_hit"] = self.ptc.encode(prompt)
+            rec["tokenize_ms"] = (time.time() - tt) * 1000.0
+            if images:
+                if self.vision is None:
+                    raise ValueError("this server has no vision encoder")
+                tv = time.time()
+                encoded = self.vision.encode_all(images)
+                ids = cc.expand_image_tokens(ids, self.tok, encoded)
+                emb_file = self.vision.combine_embeddings(encoded)
+                rec["vision_ms"] = (time.time() - tv) * 1000.0
+            elif cc.IMAGE_PLACEHOLDER in prompt:
+                ids = cc.expand_image_tokens(ids, self.tok, [])
+            ctx = self.reported_ctx()
+            want = req.get("max_completion_tokens") or req.get("max_tokens") or self.default_max
+            if ctx and len(ids) >= ctx:
+                raise ValueError("prompt (%d tokens) exceeds context %d" % (len(ids), ctx))
+            max_new = max(1, min(int(want), ctx - len(ids)) if ctx else int(want))
+            sampling = {k: req.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
+                                                "frequency_penalty", "presence_penalty", "seed", "strata_checkpoint")}
+            parser = cc.IncrementalOutputParser(thinking, tools)
+            self.fifo.acquire()
+            held = True
+            with self.mu:
+                self.live.update(state="reading", prompt_read=0, prompt_total=len(ids), generated=0, tok_s=0.0)
+            yield ("start",)
+            out, n_calls, tg = [], 0, None
+            dec, sf, stopped = cc.IncrementalTokenDecoder(self.tok), cc.StopSequenceFilter(stops), False
+
+            def route(evs):
+                """parser events -> events to emit, applying `stop` to content (held-back text keeps event order)."""
+                nonlocal stopped
+                res = []
+                for ev in evs:
+                    if stopped:
+                        break
+                    if ev[0] == "content" and stops:
+                        t = sf.feed(ev[1])
+                        if t:
+                            res.append(("content", t))
+                        stopped = sf.hit
+                        continue
+                    if stops and sf.buf:
+                        res.append(("content", sf.flush()))
+                    res.append(ev)
+                return res
+            eos = set(getattr(self.tok, "eos_ids", None) or [])
+            prompt_cur = list(ids)
+            cur_emb = str(emb_file) if emb_file else None
+            segments = []
+            thought, wrapped, eng_fin = 0, False, "stop"
+            while len(out) < max_new and not cancel_ev.is_set():
+                seg_cancel = threading.Event()
+                seg_out, seg_wrap = [], False
+                rem_new = max_new - len(out)
+                for item in self.engine.generate(prompt_cur, rem_new, sampling, seg_cancel, embeddings=cur_emb):
+                    if cancel_ev.is_set():
+                        seg_cancel.set()
+                    if item is None:
+                        with self.mu:
+                            self.live.update(prompt_read=self.engine.progress,
+                                             prompt_total=self.engine.progress_total or len(prompt_cur))
+                        yield ("tick",)
+                        continue
+                    if seg_wrap or stopped or cancel_ev.is_set():
+                        continue
+                    if item in eos:
+                        seg_cancel.set()
+                        continue
+                    if tg is None:
+                        tg = time.time()
+                    seg_out.append(item)
+                    out.append(item)
+                    delta = dec.push(item)
+                    with self.mu:
+                        self.live.update(state="generating", generated=len(out),
+                                         tok_s=len(out) / max(1e-6, time.time() - tg))
+                    if delta:
+                        for ev in route(parser.feed(delta)):
+                            n_calls += ev[0] == "tool_call"
+                            yield ev
+                        if stopped:
+                            seg_cancel.set()
+                            continue
+                    if thinking and parser.state == "reasoning":
+                        thought += 1
+                        if budget is not None and not wrapped and thought >= budget:
+                            seg_wrap = True
+                            seg_cancel.set()
+                tail = dec.flush()
+                if tail and not stopped:
+                    for ev in route(parser.feed(tail)):
+                        n_calls += ev[0] == "tool_call"
+                        yield ev
+                segments.append(dict(self.engine.last or {}))
+                eng_fin = str(segments[-1].get("finish", "stop"))
+                if stopped or not seg_wrap or cancel_ev.is_set() or parser.state != "reasoning":
+                    break
+                wrapped = True
+                extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
+                if max_new - len(out) - len(extra) < 1:
+                    break
+                out.extend(extra)
+                delta = "".join(dec.push(t) for t in extra) + dec.flush()
+                for ev in route(parser.feed(delta)):
+                    n_calls += ev[0] == "tool_call"
+                    yield ev
+                prompt_cur = prompt_cur + seg_out + extra
+                cur_emb = None
+            for ev in route(parser.finish() if not stopped else []):
+                n_calls += ev[0] == "tool_call"
+                yield ev
+            if stops and not stopped and sf.buf:
+                yield ("content", sf.flush())
+            gen = len(out)
+            finish = ("tool_calls" if n_calls else "stop" if stopped
+                      else ("length" if (eng_fin == "length" or gen >= max_new) else "stop"))
+            dur = time.time() - t0
+            dms = sum(float(s.get("decode_ms") or 0) for s in segments)
+            pms = sum(float(s.get("prompt_ms") or 0) for s in segments)
+            hits = sum(int(s.get("hits") or 0) for s in segments)
+            lookups = sum(int(s.get("lookups") or 0) for s in segments)
+            reused = int(segments[0].get("reused") or 0) if segments else 0
+            rec = {"time": time.time(), "duration_s": dur, "finish": finish, "prompt_tokens": len(ids),
+                   "reused": reused, "reused_tokens": reused, "output_tokens": gen,
+                   "ttft_ms": ((tg - t0) * 1000.0) if tg else None, "tokenize_ms": rec["tokenize_ms"],
+                   "vision_ms": rec["vision_ms"], "prompt_cache_hit": rec["prompt_cache_hit"],
+                   "prompt_total": self.engine.progress_total or len(ids), "prompt_read": self.engine.progress,
+                   "engine_generated": sum(int(s.get("generated") or 0) for s in segments),
+                   "prompt_ms": pms, "decode_ms": dms, "decode_tok_s": (gen / (dms / 1000.0)) if dms > 0 else 0.0,
+                   "hit_rate": (hits / lookups) if lookups else 0.0,
+                   "drafts_offered": sum(int(s.get("drafts_offered") or 0) for s in segments),
+                   "drafts_accepted": sum(int(s.get("drafts_accepted") or 0) for s in segments), "wallclock_s": dur}
+            tps = rec["decode_tok_s"] or (gen / max(1e-6, time.time() - (tg or t0)))
+            yield ("done", {"finish": finish, "usage": {"prompt_tokens": len(ids), "completion_tokens": gen,
+                                                        "total_tokens": len(ids) + gen}, "tok_s": tps})
+        except EngineDied as e:
+            self.engine_failure = str(e)
+            raise
+        finally:
+            if emb_file and Path(str(emb_file)).name.startswith("comb-"):
+                try:
+                    os.unlink(str(emb_file))
+                except OSError:
+                    pass
+            if encoded and hasattr(self.vision, "release"):
+                self.vision.release(encoded)
+            with self.mu:
+                if not internal_keepwarm:
+                    self.history.append(rec)
+                    t = self.totals
+                    t["requests"] += 1
+                    for k in ("prompt_tokens", "reused", "output_tokens", "prompt_ms", "decode_ms", "drafts_offered",
+                              "drafts_accepted"):
+                        t[k] += rec.get(k, 0)
+                self.live.update(state="idle", generated=0)
+                self.last_request_at = time.time()
+            if held:
+                self.fifo.release()
+            if ka is not None:
+                ka.release()
+
+    # ---- keepwarm -----------------------------------------------------
+    def _keepwarm(self):
+        req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "temperature": 0,
+               "strata_checkpoint": False}
+        while not self.stop_ev.wait(min(1.0, max(0.05, self.keepwarm_s / 4))):
+            if not self.loaded() or self.fifo.busy() or time.time() - self.last_request_at < self.keepwarm_s:
+                continue
+            t1 = time.time()
+            try:
+                for _ in self.events(req, threading.Event(), internal_keepwarm=True):
+                    pass
+                with self.mu:
+                    self.keepwarm_stats.update(count=self.keepwarm_stats["count"] + 1, last_ok_ts=time.time(),
+                                               last_ms=(time.time() - t1) * 1000.0)
+            except Exception:
+                with self.mu:
+                    self.keepwarm_stats["failures"] += 1
+
+    def close(self):
+        self.stop_ev.set()
+        if self.keep_awake is not None:
+            try:
+                self.keep_awake.close()
+            except Exception:
+                pass
+        for c in (self.engine, self.vision):
+            try:
+                c.close() if hasattr(c, "close") else c.shutdown()
+            except Exception:
+                pass
+
+
+def _tool_json(i, c):
+    return {"index": i, "id": c["id"], "type": "function",
+            "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "own-serve/1"
+
+    def log_message(self, *a):
+        pass
+
+    @property
+    def svc(self):
+        return self.server.svc
+
+    def _json(self, code, obj):
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        p, s = self.path.split("?")[0], self.svc
+        if p in ("/health", "/api/health"):
+            ok = s.loaded()
+            self._json(200, {"loaded": ok, "status": "ok" if ok else "loading"})
+        elif p in ("/v1/models", "/models"):
+            self._json(200, {"object": "list", "data": [{"id": s.model_name, "object": "model", "owned_by": "architecture"}]})
+        elif p == "/metrics":
+            self._json(200, s.metrics())
+        else:
+            self._json(404, {"error": {"message": "not found"}})
+
+    def do_POST(self):
+        if self.path.split("?")[0] not in ("/v1/chat/completions", "/chat/completions"):
+            return self._json(404, {"error": {"message": "not found"}})
+        try:
+            req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("body must be a JSON object")
+        except ValueError as e:
+            return self._json(400, {"error": {"message": "bad JSON: %s" % e}})
+        if not self.svc.loaded():
+            return self._json(503, {"error": {"message": "engine is not ready"}})
+        cancel = threading.Event()
+        gen = self.svc.events(req, cancel)
+        try:
+            first = next(gen)
+        except ValueError as e:
+            return self._json(400, {"error": {"message": str(e)}})
+        except (EngineDied, EngineStarting, VisionUnavailableError) as e:
+            return self._json(503, {"error": {"message": str(e)}})
+        except StopIteration:
+            return self._json(500, {"error": {"message": "no output"}})
+        try:
+            if req.get("stream"):
+                self._stream(req, gen, cancel)
+            else:
+                self._full(gen)
+        finally:
+            cancel.set()
+            try:
+                for _ in gen:                         # drain so the engine reaches DONE and the FIFO lock is released
+                    pass
+            except Exception:
+                pass
+
+    def _head(self, rid):
+        return {"id": rid, "object": "chat.completion.chunk", "created": int(time.time()), "model": self.svc.model_name}
+
+    def _stream(self, req, gen, cancel):
+        rid, w = "chatcmpl-" + uuid.uuid4().hex[:24], self.wfile
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+
+        def send(delta=None, finish=None, **extra):
+            c = self._head(rid)
+            c["choices"] = [] if delta is None and finish is None else [
+                {"index": 0, "delta": delta or {}, "finish_reason": finish}]
+            c.update(extra)
+            w.write(b"data: " + json.dumps(c, ensure_ascii=False).encode("utf-8") + b"\n\n")
+            w.flush()
+        try:
+            send({"role": "assistant"})
+            n, info = 0, {}
+            for ev in gen:
+                k = ev[0]
+                if k == "tick":
+                    w.write(b": keep-alive\n\n")
+                    w.flush()
+                elif k == "reasoning":
+                    send({"reasoning_content": ev[1]})
+                elif k == "content":
+                    send({"content": ev[1]})
+                elif k == "tool_call":
+                    send({"tool_calls": [_tool_json(n, ev[1])]})
+                    n += 1
+                elif k == "done":
+                    info = ev[1]
+            send({}, info.get("finish", "stop"))
+            so = req.get("stream_options")
+            if not (isinstance(so, dict) and so.get("include_usage") is False):
+                send(usage=info.get("usage", {}), timings={"predicted_per_second": info.get("tok_s", 0.0)})
+            w.write(b"data: [DONE]\n\n")
+            w.flush()
+        except (EngineDied, VisionUnavailableError, ValueError) as e:
+            try:
+                w.write(b"data: " + json.dumps({"error": {"message": str(e)}}).encode("utf-8") + b"\n\ndata: [DONE]\n\n")
+            except OSError:
+                pass
+        except OSError:
+            cancel.set()                              # client went away
+
+    def _full(self, gen):
+        text, reasoning, calls, info = [], [], [], {}
+        try:
+            for ev in gen:
+                if ev[0] == "content":
+                    text.append(ev[1])
+                elif ev[0] == "reasoning":
+                    reasoning.append(ev[1])
+                elif ev[0] == "tool_call":
+                    calls.append(_tool_json(len(calls), ev[1]))
+                elif ev[0] == "done":
+                    info = ev[1]
+        except ValueError as e:
+            return self._json(400, {"error": {"message": str(e)}})
+        except (EngineDied, EngineStarting, VisionUnavailableError) as e:
+            return self._json(503, {"error": {"message": str(e)}})
+        msg = {"role": "assistant", "content": "".join(text) or (None if calls else "")}
+        if reasoning:
+            msg["reasoning_content"] = "".join(reasoning)
+        if calls:
+            msg["tool_calls"] = [{k: v for k, v in c.items() if k != "index"} for c in calls]
+        self._json(200, {"id": "chatcmpl-" + uuid.uuid4().hex[:24], "object": "chat.completion",
+                         "created": int(time.time()), "model": self.svc.model_name,
+                         "choices": [{"index": 0, "message": msg, "finish_reason": info.get("finish", "stop")}],
+                         "usage": info.get("usage", {}), "timings": {"predicted_per_second": info.get("tok_s", 0.0)}})
+
+
+class OwnServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, svc):
+        super().__init__(addr, Handler)
+        self.svc = svc
+
+
+def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None):
+    """engine_kind: "strata" and "architec" (rebrand alias) start the same StrataEngine; "mock" starts no child."""
+    tdir = tokenizer or cfg.get("tokenizer")
+    root = Path(__file__).resolve().parents[2]
+    cwd = Path(cfg.get("cwd") or ".")
+    tok = cc.load_tokenizer(tdir, search_roots=[root, cwd, Path.cwd()])
+    tmpl = cc.ChatTemplateWrapper(tdir)
+    kw = cfg.get("keepwarm") if keepwarm is None else keepwarm
+    kw = 25.0 if kw is True else (float(kw) if kw else 0.0)
+    name = cfg.get("model_name") or "default"
+    rbt = cfg.get("reasoning_budget_tokens")
+    if isinstance(rbt, float) and rbt.is_integer():
+        rbt = int(rbt)
+    if rbt is not None and (isinstance(rbt, bool) or not isinstance(rbt, int) or rbt < 0):
+        raise ValueError(f'"reasoning_budget_tokens" must be an integer >= 0, not {rbt!r}')
+    rbt = int(rbt or 0)
+    ka = KeepAwake.create(cfg.get("prevent_sleep") is True)
+    if engine_kind == "mock":
+        return Service(MockEngine(tok), tok, tmpl, name, MockVision(), kw,
+                       int(cfg.get("default_max_tokens", 4096)), rbt, ka)
+    job = WinJob()
+    args = conversation_save_args(cfg, list(cfg.get("args", [])))
+    args = learned_profile_args(cfg, args)
+    v = cfg.get("vision")
+    if isinstance(v, dict) and v.get("exe") and "--vision" not in args:
+        args.append("--vision")
+    eng = StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=cfg.get("env"),
+                       ready_timeout_s=float(cfg.get("ready_timeout_s", 900)), winjob=job)
+    vis = None
+    try:
+        if isinstance(v, dict) and v.get("exe"):
+            def _vp(p):
+                if isinstance(p, (list, tuple)):
+                    return [str(x) for x in p]
+                return str(Path(p) if os.path.isabs(str(p)) else (cwd / str(p)).resolve())
+            sync_vis = bool(cfg.get("vision_sync_startup")) or os.environ.get("STRATA_VISION_SYNC_STARTUP") == "1"
+            vis = ResidentVision(_vp(v["exe"]), _vp(v["mmproj"]), _vp(v["model"]), v.get("gpu"), v.get("gpu_pci"),
+                                 v.get("threads"), v.get("max_tokens"), v.get("min_tokens"), env=cfg.get("env"),
+                                 log=cfg.get("log"), winjob=job, async_ready=not sync_vis,
+                                 defer_until=(None if sync_vis else eng.ready),
+                                 cache_max=int(v.get("cache_max", 64)), encode_timeout=v.get("encode_timeout_s"))
+    except Exception:
+        if ka is not None:
+            ka.close()
+        eng.close()
+        job.close()
+        raise
+    if rbt > 0:
+        print(f"[strata] thinking budget: {rbt} tokens (reasoning_budget_tokens)", flush=True)
+    svc = Service(eng, tok, tmpl, name, vis, kw, int(cfg.get("default_max_tokens", 4096)), rbt, ka)
+    svc.winjob = job
+    return svc
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="own minimal OpenAI-compatible serve layer")
+    ap.add_argument("--engine", choices=["architec", "strata", "mock"], default="strata")
+    ap.add_argument("--config")
+    ap.add_argument("--port", type=int)
+    ap.add_argument("--host")
+    ap.add_argument("--tokenizer")
+    ap.add_argument("--keepwarm-s", type=float)
+    a = ap.parse_args(argv)
+    cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}
+    svc = build_service(cfg, a.engine, a.tokenizer, a.keepwarm_s)
+    host, port = a.host or cfg.get("host") or "127.0.0.1", a.port if a.port is not None else int(cfg.get("port", 8080))
+    srv = OwnServer((host, port), svc)
+    print("ready: http://%s:%d" % (host, srv.server_address[1]), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        svc.close()
+
+
+if __name__ == "__main__":
+    main()

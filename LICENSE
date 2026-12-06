@@ -1,0 +1,56 @@
+ArcHitecture-core - License
+===========================
+
+Copyright (c) 2026 ArcHitecture contributors
+
+ArcHitecture-core is dual-layer licensed.
+
+Layer 1 - the repository as a whole and the text inference engine (architec.exe)
+--------------------------------------------------------------------------------
+
+The repository as a whole, and the text inference engine `architec.exe` as a combined work, are licensed under the
+GNU Lesser General Public License, version 3 or (at your option) any later version (LGPL-3.0-or-later), with the
+additional permission under GNU GPL version 3 section 7 given below. The full license texts are in `COPYING.LESSER`
+(GNU LGPL v3) and `COPYING` (GNU GPL v3, which the LGPL supplements).
+
+ArcHitecture-core is free software: you can redistribute it and/or modify it under the terms of the GNU Lesser General
+Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any
+later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details.
+
+Additional permission under GNU GPL version 3 section 7
+
+If you modify ArcHitecture-core, or any covered work, by linking or combining it with a math or compute library that the maker of
+a GPU or CPU publishes for its processors, or with the runtime libraries such a library or its compiler needs (for
+example Intel oneMKL and the runtime libraries of Intel's oneAPI compilers, NVIDIA cuBLAS and the CUDA runtime and
+driver), or with the C and C++ runtime libraries of the operating system it runs on or of that system's standard
+compiler (for example Microsoft's Universal C Runtime and Visual C++ runtime libraries), or with a modified version of
+such a library, containing parts covered by the terms of that library's license, the licensors of ArcHitecture-core
+grant you additional permission to convey the resulting work.
+
+Layer 2 - independently authored components (MIT)
+-------------------------------------------------
+
+The following components were written from scratch for ArcHitecture-core and are licensed under the MIT License, whose
+text is in `own/LICENSE`:
+
+`own/serve/` (the OpenAI-compatible `:8080` server and `bpe_tokenizer.py`), `own/vision/` and
+`engine/app/vision_main.cpp` (`architec-vision`), `tools/` (`build_pack.py`, `prepare_model.py`,
+`package_release.py`, `audit_zero_deps.py`), `own/runtime/conv_disk_codec_b70.hpp` (the `ACZ1` codec),
+`own/kernels/cpu/gguf_cpu_traits_b70.hpp`, the Windows `.bat` launchers and `config/architec.example.json`.
+
+Taken on their own, these components may be used under the MIT License. When they are combined into the engine and
+conveyed as part of `architec.exe`, the combined work is governed by Layer 1.
+
+Origin and third-party notices
+------------------------------
+
+ArcHitecture-core is derived from Strata (Copyright (c) 2026 Niko1221 and the Strata contributors, MIT License) and XeStrata (Copyright (C) 2026 MistVVK and the XeStrata contributors,
+LGPL-3.0-or-later with the GPL version 3 section 7 additional permission above), re-structured for a single target
+(AMD Zen 5 + Intel Arc Pro B70, Windows 11 24H2) with most components replaced by independent implementations. The
+only content derived from ggml is a set of specification-fixed constant tables, isolated in
+`own/kernels/iq_ggml_grids_mit.hpp` (MIT, Copyright (c) 2023-2026 The ggml authors). The detailed copyright notices and the full upstream license
+texts are in `NOTICE` and `THIRD_PARTY_NOTICES.md`.
+
+SPDX-License-Identifier: LGPL-3.0-or-later AND MIT

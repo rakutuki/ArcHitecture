@@ -1,0 +1,578 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+#pragma once
+
+#include <sycl/sycl.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+
+namespace own::m13_sampler {
+
+inline bool own_on() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("STRATA_M13_SAMPLER_OWN");
+        return env == nullptr || env[0] != '0';
+    }();
+    return enabled;
+}
+
+}  // namespace own::m13_sampler
+
+namespace own::sampler_b70 {
+
+inline constexpr int kWarp = 32;
+inline constexpr int kKMax = 64;
+inline constexpr int kSplitBl = 4096;
+inline constexpr int kSplitT = 256;
+inline constexpr int kSplitMax = 4096;
+
+struct Params {
+    int top_k = 20;
+    float top_p = 0.95f;
+    float min_p = 0.0f;
+    float temperature = 1.0f;
+    int min_keep = 1;
+    int penalty_last_n = 0;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
+    uint64_t seed = 0;
+    uint64_t counter = 0;
+    bool greedy = false;
+    const float* logit_bias = nullptr;
+    bool gumbel = false;
+};
+
+inline uint64_t coupled_draft_counter(int64_t cell) {
+    return (uint64_t) (cell + 1);
+}
+
+inline int coupled_hist_len(int penalty_last_n, int cap) {
+    if (penalty_last_n <= 0 || cap <= 0) return 0;
+    return penalty_last_n < cap ? penalty_last_n : cap;
+}
+
+inline int coupled_hist_start(int cap, int j, int h) {
+    return cap + j - h;
+}
+
+inline void philox4x32_round(uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3, uint32_t k0, uint32_t k1) {
+    const uint32_t hi0 = sycl::mul_hi(0x9E3779B9u, c0);
+    const uint32_t hi1 = sycl::mul_hi(0xBB67AE85u, c2);
+    const uint32_t lo0 = 0x9E3779B9u * c0;
+    const uint32_t lo1 = 0xBB67AE85u * c2;
+    const uint32_t n0 = hi1 ^ c1 ^ k0;
+    const uint32_t n1 = lo1;
+    const uint32_t n2 = hi0 ^ c3 ^ k1;
+    const uint32_t n3 = lo0;
+    c0 = n0;
+    c1 = n1;
+    c2 = n2;
+    c3 = n3;
+}
+
+inline float philox_uniform(uint64_t seed, uint64_t counter) {
+    uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
+    uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
+    for (int i = 0; i < 10; ++i) philox4x32_round(c0, c1, c2, c3, (uint32_t) i, 0u);
+    return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+
+template <typename D>
+inline D gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
+    z += 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    if constexpr (sizeof(D) == 8) {
+        const D u = ((D) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+        return -sycl::log(u);
+    } else {
+        const D u = ((D) (uint32_t) (z >> 40) + 0.5f) * (1.0f / 16777216.0f);
+        return -sycl::log(u);
+    }
+}
+
+inline int history_count(const int* h, int n, int v) {
+    int c = 0;
+    for (int i = 0; i < n; ++i) if (h[i] == v) ++c;
+    return c;
+}
+
+inline float apply_penalties(float logit, int count, const Params& p) {
+    if (count <= 0) return logit;
+    if (logit <= 0.0f) logit *= p.penalty_repeat;
+    else               logit /= p.penalty_repeat;
+    logit -= (float) count * p.penalty_freq + (count > 0 ? 1.0f : 0.0f) * p.penalty_present;
+    return logit;
+}
+
+inline void argmax_step(const sycl::sub_group& sg, float& bv, int& best) {
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = sycl::permute_group_by_xor(sg, bv, off);
+        const int oi = sycl::permute_group_by_xor(sg, best, off);
+        if (ov > bv || (ov == bv && oi < best)) {
+            bv = ov;
+            best = oi;
+        }
+    }
+}
+
+struct Window {
+    const int* hrow = nullptr;
+    int hlen = 0;
+    bool use_bits = false;
+};
+
+template <int THREADS>
+inline Window load_window(const sycl::nd_item<1>& it, const int* history, int history_len, int last_n, int n_vocab,
+                          int t, unsigned* bits) {
+    Window w;
+    w.hrow = history ? history + (size_t) t * history_len : nullptr;
+    if (w.hrow) {
+        w.hlen = last_n < history_len ? last_n : history_len;
+        if (w.hlen < 0) w.hlen = 0;
+        w.hrow += history_len - w.hlen;
+    }
+    const int bits_words = (n_vocab + 31) / 32;
+    w.use_bits = w.hrow != nullptr && w.hlen > 0 && bits_words > 0;
+    if (w.use_bits) {
+        const int tid = (int) it.get_local_id(0);
+        for (int i = tid; i < bits_words; i += THREADS) bits[i] = 0u;
+        sycl::group_barrier(it.get_group());
+        for (int i = tid; i < w.hlen; i += THREADS) {
+            const int v = w.hrow[i];
+            if (v >= 0 && v < n_vocab) {
+                sycl::atomic_ref<unsigned, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>(bits[v >> 5]).fetch_or(1u << (v & 31));
+            }
+        }
+        sycl::group_barrier(it.get_group());
+    }
+    return w;
+}
+
+inline int hit_count(const Window& w, const unsigned* bits, int v) {
+    if (!w.use_bits || !(bits[v >> 5] & (1u << (v & 31)))) return 0;
+    return history_count(w.hrow, w.hlen, v);
+}
+
+template <int THREADS, class Score>
+inline void block_argmax(const sycl::nd_item<1>& it, int n_vocab, float* sv, int* si, Score score, float& wv, int& wi) {
+    const sycl::sub_group sg = it.get_sub_group();
+    const int tid = (int) it.get_local_id(0);
+    float bv = -std::numeric_limits<float>::infinity();
+    int best = n_vocab;
+    for (int v = tid; v < n_vocab; v += THREADS) {
+        float s;
+        if (!score(v, s)) continue;
+        if (s > bv) {
+            bv = s;
+            best = v;
+        }
+    }
+    argmax_step(sg, bv, best);
+    constexpr int NW = THREADS / kWarp;
+    const int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = best;
+    }
+    sycl::group_barrier(it.get_group());
+    wv = -std::numeric_limits<float>::infinity();
+    wi = n_vocab;
+    if (warp == 0) {
+        wv = lane < NW ? sv[lane] : -std::numeric_limits<float>::infinity();
+        wi = lane < NW ? si[lane] : n_vocab;
+        argmax_step(sg, wv, wi);
+    }
+}
+
+template <typename D>
+inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, const Params& pp, int t,
+                          float* probability = nullptr, const int32_t* sub_to_id = nullptr) {
+    const float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
+    int n_keep = k;
+    float mx = sel_logit[0];
+    for (int i = 1; i < k; ++i) mx = sycl::fmax(mx, sel_logit[i]);
+    if (pp.top_p < 1.0f) {
+        D sum = 0;
+        for (int i = 0; i < k; ++i) sum += sycl::exp((D) sel_logit[i] - (D) mx);
+        D cum = 0;
+        int cut = k;
+        for (int i = 0; i < k; ++i) {
+            cum += sycl::exp((D) sel_logit[i] - (D) mx) / sum;
+            if (cum >= (D) pp.top_p) {
+                cut = i + 1;
+                break;
+            }
+        }
+        if (cut < pp.min_keep) cut = pp.min_keep < k ? pp.min_keep : k;
+        n_keep = cut;
+    }
+    if (pp.min_p > 0.0f) {
+        const float thresh = sel_logit[0] + sycl::log(pp.min_p);
+        for (int i = 0; i < n_keep; ++i)
+            if (sel_logit[i] < thresh) {
+                n_keep = i;
+                break;
+            }
+    }
+    auto scaled = [&](int i) { return sel_logit[i] * inv_t; };
+    float smx = scaled(0);
+    for (int i = 1; i < n_keep; ++i) smx = sycl::fmax(smx, scaled(i));
+    D sum = 0;
+    for (int i = 0; i < n_keep; ++i) sum += sycl::exp((D) scaled(i) - (D) smx);
+    int selected = n_keep - 1;
+    int pick = sel_ids[selected];
+    if (pp.gumbel) {
+        D best = -1;
+        for (int i = 0; i < n_keep; ++i) {
+            const int id = sub_to_id != nullptr ? sub_to_id[sel_ids[i]] : sel_ids[i];
+            const D r = sycl::exp((D) scaled(i) - (D) smx) / sum /
+                        gumbel_exp<D>(pp.seed, pp.counter + (uint64_t) t, (uint32_t) id);
+            if (r > best) {
+                best = r;
+                pick = sel_ids[i];
+                selected = i;
+            }
+        }
+    } else {
+        const float u = philox_uniform(pp.seed, pp.counter + (uint64_t) t);
+        D cum = 0;
+        for (int i = 0; i < n_keep; ++i) {
+            cum += sycl::exp((D) scaled(i) - (D) smx) / sum;
+            if ((D) u < cum) {
+                pick = sel_ids[i];
+                selected = i;
+                break;
+            }
+        }
+    }
+    if (probability) *probability = (float) (sycl::exp((D) scaled(selected) - (D) smx) / sum);
+    return pick;
+}
+
+inline void group_argmax_local(const sycl::nd_item<2>& it, const float* val, const uint8_t* taken, int n, float* sv,
+                               int* si, float& wv, int& wi) {
+    const sycl::sub_group sg = it.get_sub_group();
+    const int tid = (int) it.get_local_id(1);
+    float bv = -std::numeric_limits<float>::infinity();
+    int best = n;
+    for (int c = tid; c < n; c += kSplitT) {
+        if (taken[c]) continue;
+        const float x = val[c];
+        if (x > bv) {
+            bv = x;
+            best = c;
+        }
+    }
+    argmax_step(sg, bv, best);
+    const int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = best;
+    }
+    sycl::group_barrier(it.get_group());
+    wv = -std::numeric_limits<float>::infinity();
+    wi = n;
+    if (warp == 0) {
+        constexpr int nw = kSplitT / kWarp;
+        wv = lane < nw ? sv[lane] : -std::numeric_limits<float>::infinity();
+        wi = lane < nw ? si[lane] : n;
+        argmax_step(sg, wv, wi);
+    }
+}
+
+template <int THREADS, typename D>
+inline sycl::event sample_launch(sycl::queue& q, const float* logits, int n_tokens, int n_vocab, const int* history,
+                                 int history_len, Params pp, bool greedy, size_t words, int* out) {
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<unsigned, 1> bits(sycl::range<1>(words), h);
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(THREADS / kWarp), h);
+        sycl::local_accessor<int, 1> si(sycl::range<1>(THREADS / kWarp), h);
+        sycl::local_accessor<int, 1> sel_ids(sycl::range<1>(kKMax), h);
+        sycl::local_accessor<float, 1> sel_logit(sycl::range<1>(kKMax), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * THREADS, THREADS),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+            const int t = (int) it.get_group(0);
+            const int tid = (int) it.get_local_id(0);
+            const float* l = logits + (size_t) t * n_vocab;
+            unsigned* b = &bits[0];
+            const Window w = load_window<THREADS>(it, history, history_len, pp.penalty_last_n, n_vocab, t, b);
+
+            if (greedy) {
+                float wv;
+                int wi;
+                block_argmax<THREADS>(it, n_vocab, &sv[0], &si[0], [&](int v, float& s) {
+                    s = apply_penalties(pp.logit_bias ? l[v] + pp.logit_bias[v] : l[v], hit_count(w, b, v), pp);
+                    return true;
+                }, wv, wi);
+                if (tid == 0) out[t] = (wi < n_vocab) ? wi : 0;
+                return;
+            }
+
+            int k = (pp.top_k > 0 && pp.top_k < kKMax) ? pp.top_k : kKMax;
+            if (k > n_vocab) k = n_vocab;
+
+            for (int i = 0; i < k; ++i) {
+                float wv;
+                int wi;
+                block_argmax<THREADS>(it, n_vocab, &sv[0], &si[0], [&](int v, float& s) {
+                    for (int j = 0; j < i; ++j) if (sel_ids[j] == v) return false;
+                    s = apply_penalties(pp.logit_bias ? l[v] + pp.logit_bias[v] : l[v], hit_count(w, b, v), pp);
+                    return true;
+                }, wv, wi);
+                if (tid == 0) {
+                    sel_ids[i] = (wi < n_vocab) ? wi : 0;
+                    sel_logit[i] = wv;
+                }
+                sycl::group_barrier(it.get_group());
+            }
+
+            const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], k, pp, t);
+            if (tid == 0) out[t] = pick;
+        });
+    });
+}
+
+inline sycl::event sample_launch_dispatch(sycl::queue& q, int wg, bool has_fp64, const float* logits, int n_tokens,
+                                          int n_vocab, const int* history, int history_len, Params pp, bool greedy,
+                                          size_t words, int* out) {
+    if (has_fp64) {
+        if (wg == 1024)
+            return sample_launch<1024, double>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
+        if (wg == 512)
+            return sample_launch<512, double>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
+        return sample_launch<256, double>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
+    }
+    if (wg == 1024)
+        return sample_launch<1024, float>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
+    if (wg == 512)
+        return sample_launch<512, float>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
+    return sample_launch<256, float>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
+}
+
+inline sycl::event split_stage1(sycl::queue& q, const float* logits, int n_tokens, int n_vocab, const int* history,
+                                int history_len, Params pp, int k, int nb, float* lv, int* li) {
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sc(sycl::range<1>(kSplitBl), h);
+        sycl::local_accessor<uint8_t, 1> taken(sycl::range<1>(kSplitBl), h);
+        sycl::local_accessor<unsigned, 1> bits(sycl::range<1>(kSplitBl / 32), h);
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(kSplitT / kWarp), h);
+        sycl::local_accessor<int, 1> si(sycl::range<1>(kSplitT / kWarp + 1), h);
+        h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) nb * kSplitT}, {1, (size_t) kSplitT}),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+            const int t = (int) it.get_group(0), j = (int) it.get_group(1), tid = (int) it.get_local_id(1);
+            const int base = j * kSplitBl, n = sycl::min(kSplitBl, n_vocab - base);
+            const float* l = logits + (size_t) t * n_vocab;
+            const int* hrow = history ? history + (size_t) t * history_len : nullptr;
+            int hlen = 0;
+            if (hrow) {
+                hlen = pp.penalty_last_n < history_len ? pp.penalty_last_n : history_len;
+                if (hlen < 0) hlen = 0;
+                hrow += history_len - hlen;
+            }
+            const bool use_bits = hrow != nullptr && hlen > 0;
+            if (use_bits) {
+                for (int i = tid; i < kSplitBl / 32; i += kSplitT) bits[i] = 0u;
+                sycl::group_barrier(it.get_group());
+                for (int i = tid; i < hlen; i += kSplitT) {
+                    const int v = hrow[i] - base;
+                    if (v >= 0 && v < n)
+                        sycl::atomic_ref<unsigned, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                         sycl::access::address_space::local_space>(bits[v >> 5]).fetch_or(1u << (v & 31));
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            for (int c = tid; c < n; c += kSplitT) {
+                const int cnt = use_bits && (bits[c >> 5] & (1u << (c & 31))) ? history_count(hrow, hlen, base + c) : 0;
+                sc[c] = apply_penalties(pp.logit_bias ? l[base + c] + pp.logit_bias[base + c] : l[base + c], cnt, pp);
+                taken[c] = 0;
+            }
+            sycl::group_barrier(it.get_group());
+            float* ov = lv + ((size_t) t * nb + j) * k;
+            int* oi = li + ((size_t) t * nb + j) * k;
+            for (int i = 0; i < k; ++i) {
+                float wv;
+                int wi;
+                group_argmax_local(it, &sc[0], &taken[0], n, &sv[0], &si[0], wv, wi);
+                if (tid == 0) {
+                    ov[i] = wv;
+                    oi[i] = wi < n ? base + wi : n_vocab;
+                    if (wi < n) taken[wi] = 1;
+                    si[kSplitT / kWarp] = wi < n;
+                }
+                sycl::group_barrier(it.get_group());
+                if (!si[kSplitT / kWarp]) {
+                    for (int r = i + 1 + tid; r < k; r += kSplitT) {
+                        ov[r] = -std::numeric_limits<float>::infinity();
+                        oi[r] = n_vocab;
+                    }
+                    break;
+                }
+            }
+        });
+    });
+}
+
+template <typename D>
+inline sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, Params pp, int k, int nb, const float* lv,
+                                const int* li, int* out, const Params* device_params = nullptr,
+                                const int32_t* step_rec = nullptr, const int32_t* sub_to_id = nullptr,
+                                int32_t* ring_out = nullptr, float* probability = nullptr) {
+    const int m = nb * k;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> cv(sycl::range<1>((size_t) m), h);
+        sycl::local_accessor<int, 1> ci(sycl::range<1>((size_t) m), h);
+        sycl::local_accessor<uint8_t, 1> taken(sycl::range<1>((size_t) m), h);
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(kSplitT / kWarp), h);
+        sycl::local_accessor<int, 1> si(sycl::range<1>(kSplitT / kWarp), h);
+        sycl::local_accessor<int, 1> sel_ids(sycl::range<1>(kKMax), h);
+        sycl::local_accessor<float, 1> sel_logit(sycl::range<1>(kKMax), h);
+        h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) kSplitT}, {1, (size_t) kSplitT}),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+            const int t = (int) it.get_group(0), tid = (int) it.get_local_id(1);
+            for (int c = tid; c < m; c += kSplitT) {
+                const int id = li[(size_t) t * m + c];
+                cv[c] = id < n_vocab ? lv[(size_t) t * m + c] : -std::numeric_limits<float>::infinity();
+                ci[c] = id;
+                taken[c] = 0;
+            }
+            sycl::group_barrier(it.get_group());
+            for (int i = 0; i < k; ++i) {
+                float wv;
+                int wi;
+                group_argmax_local(it, &cv[0], &taken[0], m, &sv[0], &si[0], wv, wi);
+                if (tid == 0) {
+                    sel_ids[i] = wi < m ? ci[wi] : 0;
+                    sel_logit[i] = wv;
+                    if (wi < m) taken[wi] = 1;
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            Params chain = device_params ? *device_params : pp;
+            int keep = device_params ? ((chain.top_k > 0 && chain.top_k < kKMax) ? chain.top_k : kKMax) : k;
+            keep = sycl::min(keep, n_vocab);
+            if (step_rec) chain.counter = coupled_draft_counter(step_rec[0]);
+            float prob = 0;
+            const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], keep, chain, t, &prob, sub_to_id);
+            if (tid == 0) {
+                const int id = sub_to_id ? sub_to_id[pick] : pick;
+                out[t] = id;
+                if (ring_out) *ring_out = id;
+                if (probability) *probability = prob;
+            }
+        });
+    });
+}
+
+inline sycl::event split_sample(sycl::queue& q, bool has_fp64, const float* logits, int n_tokens, int n_vocab,
+                                const int* history, int history_len, Params pp, int k, int nb, void* scratch,
+                                int* out) {
+    const size_t lists = (size_t) n_tokens * nb * k;
+    auto* lv = static_cast<float*>(scratch);
+    auto* li = reinterpret_cast<int*>(lv + lists);
+    split_stage1(q, logits, n_tokens, n_vocab, history, history_len, pp, k, nb, lv, li);
+    return has_fp64 ? split_stage2<double>(q, n_tokens, n_vocab, pp, k, nb, lv, li, out)
+                    : split_stage2<float>(q, n_tokens, n_vocab, pp, k, nb, lv, li, out);
+}
+
+inline size_t coupled_draft_scratch_bytes(int nv) {
+    if (nv <= 0) return 0;
+    const size_t nb = ((size_t) nv + kSplitBl - 1) / kSplitBl;
+    if (nb * kKMax > kSplitMax) return 0;
+    return nb * kKMax * 8 + (size_t) nv * sizeof(int32_t);
+}
+
+inline void coupled_draft_stage(sycl::queue& q, const Params* mapped_params, const int32_t* mapped_hist,
+                                Params* params, int32_t* ring, int cap, bool gumbel) {
+    q.single_task([=] {
+        *params = *mapped_params;
+        params->gumbel = gumbel;
+    });
+    q.parallel_for(sycl::range<1>((size_t) cap), [=](sycl::id<1> i) {
+        ring[i] = mapped_hist[i];
+    });
+}
+
+inline void coupled_draft_sample(sycl::queue& q, bool has_fp64, float* logits, int nv, const int32_t* sub_to_id,
+                                 const int32_t* id_to_sub, int id_vocab, const Params* params, int32_t* ring, int cap,
+                                 int j, const int32_t* step_rec, void* scratch, int32_t* out_id, float* out_prob) {
+    const int nb = (nv + kSplitBl - 1) / kSplitBl;
+    const int k = sycl::min(nv, kKMax);
+    auto* lv = static_cast<float*>(scratch);
+    auto* li = reinterpret_cast<int32_t*>(lv + (size_t) nb * kKMax);
+    auto* counts = li + (size_t) nb * kKMax;
+    q.memset(counts, 0, (size_t) nv * sizeof(int32_t));
+    q.parallel_for(sycl::range<1>((size_t) cap), [=](sycl::id<1> i) {
+        const int h = coupled_hist_len(params->penalty_last_n, cap);
+        if ((int) i[0] >= h) return;
+        const int id = ring[coupled_hist_start(cap, j, h) + i[0]];
+        if (id < 0 || id >= id_vocab) return;
+        const int sub = id_to_sub ? id_to_sub[id] : id;
+        if (sub >= 0 && sub < nv)
+            sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space>(counts[sub]).fetch_add(1);
+    });
+    q.parallel_for(sycl::range<1>((size_t) nv), [=](sycl::id<1> i) {
+        logits[i] = apply_penalties(logits[i], counts[i], *params);
+    });
+    Params unpenalized;
+    split_stage1(q, logits, 1, nv, nullptr, 0, unpenalized, k, nb, lv, li);
+    if (has_fp64) {
+        split_stage2<double>(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j,
+                             out_prob);
+    } else {
+        split_stage2<float>(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j,
+                            out_prob);
+    }
+}
+
+// Phase 14 D1: greedy argmax, the argmax token's softmax probability and the sub-vocabulary map in ONE launch (a work-group a
+// row; two reads of the row, none of a launch between them).  The probability is row_top_prob's bits for the same WG: each
+// work-item sums exp(l[i] - l[best]) over i = tid, tid + WG, ..., a sub-group xor-sum, then the WG / 32 sub-group sums added in
+// order; p = 1 / total.  best is block_argmax's (ties: the lowest index, as the greedy sampler).  sub_to_id == nullptr: no map.
+// Not wired by this file alone: the caller opts in (it replaces sample_tokens + row_top_prob + map_ids on the draft head).
+template <int THREADS>
+inline sycl::event sample_greedy_prob_map_b70(sycl::queue& q, const float* logits, int n_rows, int n_vocab,
+                                              const int32_t* sub_to_id, int32_t* ids_out, float* probs_out) {
+    static_assert(THREADS % kWarp == 0 && THREADS / kWarp <= kWarp, "work-group of 1..32 sub-groups");
+    return q.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(THREADS / kWarp), hd);
+        sycl::local_accessor<int, 1> si(sycl::range<1>(THREADS / kWarp), hd);
+        sycl::local_accessor<float, 1> part(sycl::range<1>(THREADS / kWarp), hd);
+        sycl::local_accessor<int, 1> pick(sycl::range<1>(1), hd);
+        hd.parallel_for(sycl::nd_range<1>((size_t) n_rows * THREADS, THREADS),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int t = (int) it.get_group(0), tid = (int) it.get_local_id(0);
+            const float* l = logits + (size_t) t * n_vocab;
+            float wv;
+            int wi;
+            block_argmax<THREADS>(it, n_vocab, &sv[0], &si[0], [&](int v, float& s) { s = l[v]; return true; }, wv, wi);
+            if (tid == 0) pick[0] = wi < n_vocab ? wi : 0;
+            sycl::group_barrier(it.get_group());
+            const int best = pick[0];
+            const float m = l[best];
+            float s = 0.0f;
+            for (int i = tid; i < n_vocab; i += THREADS) s += sycl::exp(l[i] - m);
+            for (int off = 16; off > 0; off >>= 1) s += sycl::permute_group_by_xor(sg, s, off);
+            if ((tid & 31) == 0) part[tid >> 5] = s;
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int w = 0; w < THREADS / kWarp; ++w) tot += part[w];
+                probs_out[t] = 1.0f / tot;
+                ids_out[t] = sub_to_id ? sub_to_id[best] : best;
+            }
+        });
+    });
+}
+
+}  // namespace own::sampler_b70

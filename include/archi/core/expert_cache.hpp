@@ -1,0 +1,152 @@
+// Origin: own (ArcHitecture)
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "archi/core/vmm.hpp"
+
+namespace archi::gpu { struct VmemSegment; }
+
+namespace archi::core {
+
+inline constexpr int32_t kNotResident = -1;
+
+bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
+                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err);
+
+std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, int64_t n_expert,
+                                                              const std::vector<uint8_t>& resident,
+                                                              const std::vector<double>& heat,
+                                                              const std::vector<std::pair<int32_t, int32_t>>& prior);
+
+bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
+                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
+
+class ExpertCache {
+public:
+    ExpertCache() = default;
+    ~ExpertCache();
+    ExpertCache(const ExpertCache&) = delete;
+    ExpertCache& operator=(const ExpertCache&) = delete;
+
+    bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err);
+
+    bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err);
+
+    const uint64_t* slot_offsets() const { return off_.empty() ? nullptr : off_.data(); }
+
+    void set_max_piece(uint64_t bytes) { piece_max_ = bytes; }
+
+    int64_t last_piece_first() const { return last_piece_first_; }
+
+    bool zero_arena();
+
+    void set_skip_initial_zero(bool skip) { skip_initial_zero_ = skip; }
+    bool skip_initial_zero() const { return skip_initial_zero_; }
+    bool zero_slot(int32_t slot);
+    void close();
+
+    bool valid() const { return base_ != nullptr; }
+
+    int64_t slots() const { return live_slots_; }
+    int64_t full_slots() const { return slots_; }
+
+    int64_t resident() const { return per_layer_ ? admitted_ : next_free_; }
+
+    int64_t bytes() const { return slot_end(live_slots_); }
+    int64_t full_bytes() const { return slot_end(slots_); }
+
+    void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
+    bool segmented() const { return !segs_.empty(); }
+    int64_t segment_bytes() const { return seg_; }
+
+    int64_t mapped_bytes() const;
+
+    bool shrink(int64_t keep_bytes, std::string& err);
+
+    bool grow(int64_t want_bytes, std::string& err);
+
+    int64_t slots_within(int64_t bytes) const;
+
+    int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
+    double gib() const { return (double) bytes() / 1073741824.0; }
+
+    int32_t slot_of(int64_t layer, int64_t expert) const;
+
+    int32_t admit(int64_t layer, int64_t expert);
+
+    void set_per_layer_admission(bool on) { per_layer_ = on; }
+    bool per_layer_admission() const { return per_layer_; }
+
+    void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
+
+    uint8_t* device_slot(int32_t slot);
+    const uint8_t* device_slot(int32_t slot) const;
+
+    bool fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes = 0);
+
+    bool fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+
+    bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    bool sync_queued(std::string& err);
+
+    bool verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+
+    int64_t fills() const { return fills_; }
+
+    void add_fills(int64_t n) { fills_ += n; }
+
+    static void set_vmm(bool enabled);
+
+    VmmRange* vmm_range() { return vmm_.get(); }
+
+    uint64_t slot_offset(int64_t s) const { return off_.empty() ? (uint64_t) s * (uint64_t) blob_ : off_[(size_t) s]; }
+
+private:
+    int64_t slot_end(int64_t n) const {
+        return !size_off_.empty() ? (int64_t) size_off_[(size_t) n] : off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n];
+    }
+    bool open_segmented(uint64_t want, std::string& err);
+    bool open_pieces(const std::vector<uint64_t>& size_off, std::string& err);
+
+    bool alloc_pieces(const std::vector<uint64_t>& size_off, uint64_t piece_max, bool best_effort, int64_t* fitted,
+                      std::string& err);
+    void start_tables(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes);
+    uint64_t piece_max_ = 0;
+    bool alloc_refused_ = false;
+    std::vector<void*> pieces_;
+    std::vector<uint64_t> size_off_;
+    int64_t last_piece_first_ = 0;
+    bool skip_initial_zero_ = false;
+    void release_segmented();
+    uint8_t* base_ = nullptr;
+    int64_t live_slots_ = 0;
+    int64_t seg_req_ = 0;
+    int64_t seg_ = 0;
+    uint64_t reserved_ = 0;
+    std::vector<archi::gpu::VmemSegment*> segs_;
+    std::vector<int64_t> seg_size_;
+    int64_t mapped_segs_ = 0;
+    std::unique_ptr<VmmRange> vmm_;
+    std::vector<int32_t> residency_;
+    int64_t slots_ = 0;
+    int64_t n_layers_ = 0;
+    int64_t n_expert_ = 0;
+    int64_t blob_ = 0;
+    int64_t next_free_ = 0;
+    int64_t fills_ = 0;
+
+    bool per_layer_ = false;
+    std::vector<int32_t> layer_next_;
+    std::vector<uint64_t> off_;
+    int64_t admitted_ = 0;
+};
+
+}

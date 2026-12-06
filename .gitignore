@@ -1,0 +1,19 @@
+# Origin: own (ArcHitecture)
+build*/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.log
+*.tsv
+*.bundle
+
+# Local runtime state and large artifacts (never committed)
+.venv/
+data/
+models/
+dist/
+bin/
+config/architec.json
+*.gguf
+*.bin

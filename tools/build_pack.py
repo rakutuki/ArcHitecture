@@ -1,0 +1,488 @@
+# Origin: own (ArcHitecture)
+# SPDX-License-Identifier: MIT
+"""Build an ArcHitecture `pack/` from two GGUF shards, write an initial expert profile, and convert a BF16 mmproj.
+
+Pure standard library (numpy is used for the mmproj BF16 -> Q8_0 quantization when installed).
+
+  build_pack.py pack   SHARD1 SHARD2 OUT_DIR       dense.bin, index.txt, experts.bin, native_experts.txt, tokenizer/
+  build_pack.py profile OUT_FILE [--layers N] [--experts N]
+  build_pack.py mmproj SRC_GGUF DST_GGUF            BF16 mmproj -> Q8_0 (2D linear weights) / F32 (the rest)
+
+Formats written (see own/memory/weight_table_b70.hpp, own/weights/expert_layout_b70.hpp,
+own/runtime/expert_profile_io.hpp):
+  index.txt            19-column rows, header "# align 64 pool <bytes> tensors <n>"
+  native_experts.txt   "# strata native experts v4: ..." then one line per layer
+  profile              "STRP" | <5I version n_layers n_expert slots n_ranked | n_ranked x <2H | n_layers*n_expert x <i
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import struct
+import sys
+
+try:  # optional accelerator
+    import numpy as _np
+except ImportError:  # pragma: no cover - depends on environment
+    _np = None
+
+CHUNK = 4 << 20
+DENSE_ALIGN = 64
+GGUF_MAGIC = b"GGUF"
+
+# ggml type -> (elements per block, bytes per block)
+_GEOM = {
+    0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34), 9: (32, 36),
+    10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292),
+    16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82),
+    23: (256, 136), 24: (1, 1), 30: (1, 2), 34: (256, 54), 35: (256, 66), 42: (64, 18),
+}
+T_F32, T_F16, T_Q8_0, T_BF16 = 0, 1, 8, 30
+
+
+def block_geometry(t):
+    """(elements per block, bytes per block) of a GGUF tensor type."""
+    try:
+        return _GEOM[int(t)]
+    except KeyError:
+        raise ValueError("unsupported GGUF tensor type %d" % t) from None
+
+
+# ---------------------------------------------------------------- GGUF v3 reader
+_SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+
+
+class Tensor:
+    __slots__ = ("name", "dims", "type", "offset", "abs_off", "nbytes", "n_elems")
+
+    def __init__(self, name, dims, ttype, offset):
+        self.name, self.dims, self.type, self.offset = name, list(dims), ttype, offset
+        self.abs_off = 0
+        self.n_elems = 1
+        for d in self.dims:
+            self.n_elems *= d
+        be, bb = block_geometry(ttype)
+        if self.n_elems % be:
+            raise ValueError("tensor %s: %d elements not a multiple of the block size %d" % (name, self.n_elems, be))
+        self.nbytes = self.n_elems // be * bb
+
+
+class Gguf:
+    """A parsed GGUF v3 header: kv (key -> value), tensors, data_start, alignment, raw kv byte range."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.kv = {}
+        self.kv_types = {}
+        self.tensors = []
+        with open(self.path, "rb", buffering=1 << 20) as f:
+            if f.read(4) != GGUF_MAGIC:
+                raise ValueError("%s: not a GGUF file" % self.path)
+            self.version = self._u(f, "<I")
+            if self.version != 3:
+                raise ValueError("%s: GGUF version %d (only v3 is supported)" % (self.path, self.version))
+            self.n_tensors = self._u(f, "<Q")
+            self.n_kv = self._u(f, "<Q")
+            self.kv_start = f.tell()
+            for _ in range(self.n_kv):
+                key = self._str(f)
+                vt = self._u(f, "<I")
+                self.kv[key] = self._value(f, vt)
+                self.kv_types[key] = vt
+            self.kv_end = f.tell()
+            for _ in range(self.n_tensors):
+                name = self._str(f)
+                nd = self._u(f, "<I")
+                dims = struct.unpack("<%dQ" % nd, f.read(8 * nd)) if nd else ()
+                ttype = self._u(f, "<I")
+                off = self._u(f, "<Q")
+                self.tensors.append(Tensor(name, dims, ttype, off))
+            self.info_end = f.tell()
+        self.alignment = int(self.kv.get("general.alignment", 32)) or 32
+        self.data_start = (self.info_end + self.alignment - 1) // self.alignment * self.alignment
+        for t in self.tensors:
+            t.abs_off = self.data_start + t.offset
+        self.by_name = {t.name: t for t in self.tensors}
+
+    @staticmethod
+    def _u(f, fmt):
+        n = struct.calcsize(fmt)
+        b = f.read(n)
+        if len(b) != n:
+            raise ValueError("unexpected end of GGUF header")
+        return struct.unpack(fmt, b)[0]
+
+    def _str(self, f):
+        n = self._u(f, "<Q")
+        b = f.read(n)
+        if len(b) != n:
+            raise ValueError("unexpected end of GGUF header")
+        return b.decode("utf-8", "replace")
+
+    def _value(self, f, vt):
+        if vt in _SCALAR:
+            return self._u(f, _SCALAR[vt])
+        if vt == 8:
+            return self._str(f)
+        if vt == 9:
+            et = self._u(f, "<I")
+            n = self._u(f, "<Q")
+            if et in _SCALAR:
+                fmt = _SCALAR[et]
+                sz = struct.calcsize(fmt)
+                raw = f.read(sz * n)
+                if len(raw) != sz * n:
+                    raise ValueError("unexpected end of GGUF header")
+                return list(struct.unpack("<%d%s" % (n, fmt[1]), raw))
+            return [self._value(f, et) for _ in range(n)]
+        raise ValueError("unknown GGUF KV type %d" % vt)
+
+
+def _copy_range(src, off, n, dst, h=None):
+    """Copy n bytes at absolute offset `off` of open file `src` to `dst` in 4 MiB chunks."""
+    src.seek(off)
+    left = n
+    while left > 0:
+        b = src.read(min(CHUNK, left))
+        if not b:
+            raise IOError("short read while copying")
+        dst.write(b)
+        if h is not None:
+            h.update(b)
+        left -= len(b)
+
+
+def _pad(dst, n, h=None):
+    if n > 0:
+        z = b"\0" * n
+        dst.write(z)
+        if h is not None:
+            h.update(z)
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(CHUNK), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- pack
+_EXPS_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
+
+
+def _is_expert_or_ple(name):
+    return _EXPS_RE.match(name) is not None or "per_layer_token_embd" in name
+
+
+def _write_dense(shards, out_dir):
+    """dense.bin + index.txt; returns (rows, conversions)."""
+    rows, conv, seen = [], [], set()
+    cur = 0
+    dense_path = os.path.join(out_dir, "dense.bin")
+    with open(dense_path, "wb") as dst:
+        for g in shards:
+            with open(g.path, "rb") as src:
+                for t in g.tensors:
+                    if _is_expert_or_ple(t.name) or t.name in seen:
+                        continue
+                    seen.add(t.name)
+                    ne0 = t.dims[0] if t.dims else 1
+                    ne1 = 0
+                    if len(t.dims) >= 2:
+                        ne1 = 1
+                        for d in t.dims[1:]:
+                            ne1 *= d
+                    kind = {T_F32: 2, T_BF16: 4, T_F16: 5}.get(t.type)
+                    if kind is not None:
+                        _pad(dst, cur - dst.tell())
+                        _copy_range(src, t.abs_off, t.nbytes, dst)
+                        rows.append((t.name, kind, cur, t.nbytes, cur, t.nbytes, ne0, ne1, 0, 1))
+                        conv.append({"tensor": t.name, "ggml_type": t.type, "index_kind": kind, "bytes": t.nbytes,
+                                     "action": "copy"})
+                        cur = (cur + t.nbytes + DENSE_ALIGN - 1) // DENSE_ALIGN * DENSE_ALIGN
+                    else:
+                        rows.append((t.name, 0, 0, 0, cur, 0, ne0, ne1, 8, 32))
+                        conv.append({"tensor": t.name, "ggml_type": t.type, "index_kind": 0, "bytes": 0,
+                                     "action": "native"})
+        _pad(dst, cur - dst.tell())
+    with open(os.path.join(out_dir, "index.txt"), "w", newline="\n") as ix:
+        ix.write("# architec pack index v3 -- generated by tools/build_pack.py (native experts) from %s\n"
+                 % os.path.basename(shards[0].path))
+        ix.write("# align %d pool %d tensors %d\n" % (DENSE_ALIGN, cur, len(rows)))
+        for (name, kind, so, sb, do, db, ne0, ne1, cb, ge) in rows:
+            ix.write("%s 0 %d %d %d %d %d %d %d %d 0 %d 0 0 0 0 0 0 0\n"
+                     % (name, kind, so, sb, do, db, ne0, ne1, cb, ge))
+    return rows, conv, cur
+
+
+def _write_experts(shards, out_dir):
+    """experts.bin + native_experts.txt; returns the experts.bin.src.json dict."""
+    found = {}  # (layer, role) -> (gguf, tensor)
+    for g in shards:
+        for t in g.tensors:
+            m = _EXPS_RE.match(t.name)
+            if m and (int(m.group(1)), m.group(2)) not in found:
+                found[(int(m.group(1)), m.group(2))] = (g, t)
+    if not found:
+        raise ValueError("no blk.N.ffn_{gate,up,down}_exps.weight tensors in the shards")
+    n_layers = max(l for l, _ in found) + 1
+    layers = []
+    n_expert = None
+    for l in range(n_layers):
+        trio = []
+        for role in ("gate", "up", "down"):
+            if (l, role) not in found:
+                raise ValueError("layer %d has no ffn_%s_exps.weight" % (l, role))
+            g, t = found[(l, role)]
+            if len(t.dims) != 3:
+                raise ValueError("%s is not a 3D tensor" % t.name)
+            if n_expert is None:
+                n_expert = t.dims[2]
+            elif t.dims[2] != n_expert:
+                raise ValueError("%s: expert count %d != %d" % (t.name, t.dims[2], n_expert))
+            trio.append((g, t, t.nbytes // n_expert))
+        if trio[0][1].type != trio[1][1].type:
+            raise ValueError("layer %d: gate and up types differ" % l)
+        layers.append(trio)
+    shard1 = os.path.basename(shards[0].path)
+    exp_path = os.path.join(out_dir, "experts.bin")
+    h = hashlib.sha256()
+    lines = []
+    offset = 0
+    handles = {g.path: open(g.path, "rb") for g in shards}
+    try:
+        with open(exp_path, "wb") as dst:
+            for l, trio in enumerate(layers):
+                blob = sum(x[2] for x in trio)
+                names = [os.path.basename(x[0].path) for x in trio]
+                cols = [l, trio[0][1].type, trio[2][1].type, offset, blob,
+                        trio[0][1].abs_off, trio[1][1].abs_off, trio[2][1].abs_off]
+                line = " ".join(str(c) for c in cols)
+                if any(n != shard1 for n in names):
+                    line += " " + ",".join(names)
+                lines.append(line)
+                for e in range(n_expert):
+                    for g, t, per in trio:
+                        _copy_range(handles[g.path], t.abs_off + e * per, per, dst, h)
+                offset += blob * n_expert
+    finally:
+        for fh in handles.values():
+            fh.close()
+    with open(os.path.join(out_dir, "native_experts.txt"), "w", newline="\n") as nf:
+        nf.write("# strata native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
+                 "(n_expert %d, total %d)\n" % (n_expert, offset))
+        nf.write("\n".join(lines) + "\n")
+    return {"file": "experts.bin", "bytes": offset, "sha256": h.hexdigest(), "n_layers": n_layers,
+            "n_expert": n_expert,
+            "shards": [{"name": os.path.basename(g.path), "bytes": os.path.getsize(g.path)} for g in shards]}
+
+
+_QWEN_PRE = (r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"
+             r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+
+
+def _write_tokenizer(g, out_dir):
+    tdir = os.path.join(out_dir, "tokenizer")
+    os.makedirs(tdir, exist_ok=True)
+    kv = g.kv
+    toks = kv.get("tokenizer.ggml.tokens")
+    if toks is None:
+        raise ValueError("%s has no tokenizer.ggml.tokens" % g.path)
+    vocab = {}
+    for i, t in enumerate(toks):
+        vocab.setdefault(t, i)
+    with open(os.path.join(tdir, "vocab.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(vocab, f, ensure_ascii=False)
+    merges = kv.get("tokenizer.ggml.merges") or []
+    with open(os.path.join(tdir, "merges.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("".join(m + "\n" for m in merges))
+    if "tokenizer.ggml.token_type" in kv:
+        with open(os.path.join(tdir, "token_type.json"), "w", newline="\n") as f:
+            json.dump(kv["tokenizer.ggml.token_type"], f)
+    if "tokenizer.chat_template" in kv:
+        with open(os.path.join(tdir, "chat_template.jinja"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(kv["tokenizer.chat_template"])
+    special = {k: v for k, v in kv.items() if re.match(r"^tokenizer\.ggml\.\w+_token_id$", k)}
+    pre = kv.get("tokenizer.ggml.pre")
+    meta = {"model": kv.get("tokenizer.ggml.model"), "pre": pre, "vocab_size": len(toks), "n_merges": len(merges),
+            "special_ids": special, "add_bos_token": bool(kv.get("tokenizer.ggml.add_bos_token", False)),
+            "pre_pattern": _QWEN_PRE if pre and "qwen" in str(pre).lower() else None}
+    with open(os.path.join(tdir, "tokenizer.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+
+
+def build_pack(shard1, shard2, out_dir, **_unused):
+    """Write dense.bin/index.txt/experts.bin/native_experts.txt/tokenizer/ into out_dir. Returns a summary dict."""
+    os.makedirs(out_dir, exist_ok=True)
+    shards = [Gguf(shard1)] + ([Gguf(shard2)] if shard2 else [])
+    rows, conv, pool = _write_dense(shards, out_dir)
+    src = _write_experts(shards, out_dir)
+    _write_tokenizer(shards[0], out_dir)
+    with open(os.path.join(out_dir, "conversions.json"), "w", newline="\n") as f:
+        json.dump({"tool": "tools/build_pack.py", "dense_pool_bytes": pool, "tensors": conv}, f, indent=1)
+    with open(os.path.join(out_dir, "experts.bin.src.json"), "w", newline="\n") as f:
+        json.dump(src, f, indent=1)
+    return {"dense_bytes": pool, "tensors": len(rows), "experts_bytes": src["bytes"],
+            "n_layers": src["n_layers"], "n_expert": src["n_expert"]}
+
+
+# ---------------------------------------------------------------- expert profile
+def write_initial_expert_profile(path, n_layers=48, n_expert=512):
+    """STRP v1 profile ranking every (layer, expert), layers round-robin so every layer gets top slots evenly."""
+    n = n_layers * n_expert
+    pairs = bytearray()
+    ranks = [0] * n  # ranks[l * n_expert + e] = rank r of (layer l, expert e)
+    r = 0
+    for e in range(n_expert):
+        for l in range(n_layers):
+            pairs += struct.pack("<2H", l, e)
+            ranks[l * n_expert + e] = r
+            r += 1
+    with open(path, "wb") as f:
+        f.write(b"STRP")
+        f.write(struct.pack("<5I", 1, n_layers, n_expert, n, n))
+        f.write(bytes(pairs))
+        f.write(struct.pack("<%di" % n, *ranks))
+    return n
+
+
+# ---------------------------------------------------------------- mmproj BF16 -> Q8_0
+def _q8_0_quantize(raw, n_elems, src_type):
+    """Bytes of Q8_0 blocks (fp16 d, 32 x int8) for a F32/F16/BF16 buffer."""
+    if _np is not None:
+        x = _to_f32_np(raw, src_type).reshape(-1, 32)
+        amax = _np.abs(x).max(axis=1)
+        d16 = (amax / 127.0).astype(_np.float16)
+        d32 = d16.astype(_np.float32)
+        safe = _np.where(d32 == 0, 1.0, d32)[:, None]
+        q = _np.clip(_np.rint(x / safe), -127, 127).astype(_np.int8)
+        q[d32 == 0] = 0
+        out = _np.empty((x.shape[0], 34), dtype=_np.uint8)
+        out[:, :2] = d16.view(_np.uint8).reshape(-1, 2)
+        out[:, 2:] = q.view(_np.uint8)
+        return out.tobytes()
+    vals = _to_f32_list(raw, n_elems, src_type)
+    out = bytearray()
+    for i in range(0, n_elems, 32):
+        blk = vals[i:i + 32]
+        d = max(abs(v) for v in blk) / 127.0
+        d16 = struct.pack("<e", d)
+        d = struct.unpack("<e", d16)[0]
+        out += d16
+        if d == 0:
+            out += bytes(32)
+        else:
+            out += struct.pack("<32b", *[max(-127, min(127, round(v / d))) for v in blk])
+    return bytes(out)
+
+
+def _to_f32_np(raw, src_type):
+    if src_type == T_F32:
+        return _np.frombuffer(raw, dtype="<f4").astype(_np.float32)
+    if src_type == T_F16:
+        return _np.frombuffer(raw, dtype="<f2").astype(_np.float32)
+    return (_np.frombuffer(raw, dtype="<u2").astype(_np.uint32) << 16).view(_np.float32)
+
+
+def _to_f32_list(raw, n, src_type):
+    if src_type == T_F32:
+        return list(struct.unpack("<%df" % n, raw))
+    if src_type == T_F16:
+        return list(struct.unpack("<%de" % n, raw))
+    u = struct.unpack("<%dH" % n, raw)
+    return list(struct.unpack("<%df" % n, struct.pack("<%dI" % n, *[v << 16 for v in u])))
+
+
+def _bf16_to_f32_bytes(raw, n):
+    if _np is not None:
+        return (_np.frombuffer(raw, dtype="<u2").astype(_np.uint32) << 16).astype("<u4").tobytes()
+    u = struct.unpack("<%dH" % n, raw)
+    return struct.pack("<%dI" % n, *[v << 16 for v in u])
+
+
+def _mmproj_plan(t):
+    """Target type of one mmproj tensor."""
+    lname = t.name
+    if (len(t.dims) == 2 and t.dims[0] % 32 == 0 and t.type in (T_F32, T_F16, T_BF16)
+            and not any(s in lname for s in ("patch_embd", "position_embd", "pos_embd"))):
+        return T_Q8_0
+    if t.type == T_BF16:
+        return T_F32
+    return t.type
+
+
+def convert_mmproj_to_q8_0(src_gguf, dst_gguf):
+    """Rewrite a mmproj GGUF: KVs kept verbatim, 2D linear weights -> Q8_0, other BF16 -> F32. Returns a stats dict."""
+    g = Gguf(src_gguf)
+    al = g.alignment
+    plan = [(t, _mmproj_plan(t)) for t in g.tensors]
+    infos = bytearray()
+    off = 0
+    new_sizes = []
+    for t, nt in plan:
+        be, bb = block_geometry(nt)
+        size = t.n_elems // be * bb
+        new_sizes.append(size)
+        nb = t.name.encode("utf-8")
+        infos += struct.pack("<Q", len(nb)) + nb + struct.pack("<I", len(t.dims))
+        infos += struct.pack("<%dQ" % len(t.dims), *t.dims) + struct.pack("<IQ", nt, off)
+        off = (off + size + al - 1) // al * al
+    stats = {"q8_0": 0, "f32": 0, "kept": 0}
+    with open(src_gguf, "rb") as src, open(dst_gguf, "wb") as dst:
+        dst.write(GGUF_MAGIC + struct.pack("<IQQ", 3, g.n_tensors, g.n_kv))
+        src.seek(g.kv_start)
+        dst.write(src.read(g.kv_end - g.kv_start))
+        dst.write(infos)
+        _pad(dst, (-dst.tell()) % al)
+        data0 = dst.tell()
+        pos = 0
+        for (t, nt), size in zip(plan, new_sizes):
+            _pad(dst, pos - (dst.tell() - data0))
+            src.seek(t.abs_off)
+            raw = src.read(t.nbytes)
+            if len(raw) != t.nbytes:
+                raise IOError("short read on %s" % t.name)
+            if nt == t.type:
+                dst.write(raw)
+                stats["kept"] += 1
+            elif nt == T_Q8_0:
+                dst.write(_q8_0_quantize(raw, t.n_elems, t.type))
+                stats["q8_0"] += 1
+            else:  # BF16 -> F32
+                dst.write(_bf16_to_f32_bytes(raw, t.n_elems))
+                stats["f32"] += 1
+            pos = (pos + size + al - 1) // al * al
+        _pad(dst, pos - (dst.tell() - data0))
+    return stats
+
+
+# ---------------------------------------------------------------- CLI
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("pack")
+    p.add_argument("shard1")
+    p.add_argument("shard2")
+    p.add_argument("out_dir")
+    p = sub.add_parser("profile")
+    p.add_argument("path")
+    p.add_argument("--layers", type=int, default=48)
+    p.add_argument("--experts", type=int, default=512)
+    p = sub.add_parser("mmproj")
+    p.add_argument("src")
+    p.add_argument("dst")
+    a = ap.parse_args(argv)
+    if a.cmd == "pack":
+        print(json.dumps(build_pack(a.shard1, a.shard2, a.out_dir)))
+    elif a.cmd == "profile":
+        print("ranked", write_initial_expert_profile(a.path, a.layers, a.experts))
+    else:
+        print(json.dumps(convert_mmproj_to_q8_0(a.src, a.dst)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

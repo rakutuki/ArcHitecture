@@ -1,0 +1,752 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace archi_own::kv_grow_b70 {
+
+// ============================================================================
+// 1. Control vector file parser & host loader
+// ============================================================================
+
+struct ControlVecSpec {
+    std::string path;
+    float scale = 1.0f;
+};
+
+struct ControlVecTensorInfo {
+    const char* name = nullptr;
+    int32_t type = 0;         // 0 == f32
+    uint64_t n_elements = 0;
+    const float* data = nullptr;
+};
+
+struct ControlVecFileOps {
+    void* (*open_file)(const char* path, std::string* err, void* ctx) = nullptr;
+    void (*close_file)(void* file, void* ctx) = nullptr;
+    bool (*get_meta_string)(void* file, const char* key, std::string* out, void* ctx) = nullptr;
+    int64_t (*tensor_count)(void* file, void* ctx) = nullptr;
+    bool (*get_tensor)(void* file, int64_t index, ControlVecTensorInfo* out, std::string* err, void* ctx) = nullptr;
+    void* ctx = nullptr;
+};
+
+struct ControlVecHostResult {
+    std::vector<float> dir;                  // L * N flattened table (0.0f for unsteered layers)
+    std::vector<float> scales;               // L per-layer scales (0.0f for unsteered layers)
+    std::vector<std::vector<float>> layers;  // L per-layer vectors (N floats if steered, empty otherwise)
+    std::vector<uint8_t> active;             // L flags (1 if steered, 0 otherwise)
+    int first = 1;
+    int last = 0;
+    int single = -1;
+    int steered = 0;
+    std::string summary;
+};
+
+inline bool parse_control_vector_spec(std::string_view spec, ControlVecSpec& out, std::string& err) {
+    if (spec.empty()) {
+        err = "empty control vector specification";
+        return false;
+    }
+    const size_t colon = spec.rfind(':');
+    const bool is_win_drive = (colon == 1 && spec.size() >= 3 &&
+                               std::isalpha(static_cast<unsigned char>(spec[0])) != 0 &&
+                               (spec[2] == '\\' || spec[2] == '/'));
+    if (colon != std::string_view::npos && !is_win_drive) {
+        if (colon == 0 || colon + 1 >= spec.size()) {
+            err = "invalid control vector specification: " + std::string(spec);
+            return false;
+        }
+        const std::string scale_str(spec.substr(colon + 1));
+        char* end = nullptr;
+        const float scale = std::strtof(scale_str.c_str(), &end);
+        if (end == scale_str.c_str() || *end != '\0' || !std::isfinite(scale)) {
+            err = "invalid control vector scale in specification: " + std::string(spec);
+            return false;
+        }
+        out.path = std::string(spec.substr(0, colon));
+        out.scale = scale;
+        return true;
+    }
+    out.path = std::string(spec);
+    out.scale = 1.0f;
+    return true;
+}
+
+inline bool parse_control_vector_spec(std::string_view path, std::string_view scale_str,
+                                      ControlVecSpec& out, std::string& err) {
+    if (path.empty()) {
+        err = "empty control vector path";
+        return false;
+    }
+    if (scale_str.empty()) {
+        out.path = std::string(path);
+        out.scale = 1.0f;
+        return true;
+    }
+    const std::string s(scale_str);
+    char* end = nullptr;
+    const float scale = std::strtof(s.c_str(), &end);
+    if (end == s.c_str() || *end != '\0' || !std::isfinite(scale)) {
+        err = "invalid control vector scale: " + s;
+        return false;
+    }
+    out.path = std::string(path);
+    out.scale = scale;
+    return true;
+}
+
+inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_files,
+                                      int64_t n_layers, int64_t n_embd,
+                                      int cvec_mode, int cvec_first, int cvec_last, int cvec_single,
+                                      const ControlVecFileOps& ops,
+                                      ControlVecHostResult& out, std::string& err) {
+    out = ControlVecHostResult{};
+    if (ops.open_file == nullptr || ops.close_file == nullptr || ops.get_meta_string == nullptr ||
+        ops.tensor_count == nullptr || ops.get_tensor == nullptr) {
+        err = "control vector loader callbacks are not configured";
+        return false;
+    }
+    const int64_t L = n_layers;
+    const int64_t N = n_embd;
+    std::vector<float> data(static_cast<size_t>(L * N), 0.0f);
+    std::vector<bool> have(static_cast<size_t>(L), false);
+
+    struct FileGuard {
+        void* handle = nullptr;
+        void (*close_fn)(void*, void*) = nullptr;
+        void* ctx = nullptr;
+        ~FileGuard() {
+            if (handle != nullptr && close_fn != nullptr) close_fn(handle, ctx);
+        }
+    };
+
+    for (const auto& spec : cvec_files) {
+        const std::string& path = spec.path;
+        const float scale = spec.scale;
+        try {
+            FileGuard fg{nullptr, ops.close_file, ops.ctx};
+            std::string open_err;
+            fg.handle = ops.open_file(path.c_str(), &open_err, ops.ctx);
+            if (fg.handle == nullptr) {
+                err = open_err.empty() ? (path + ": failed to open control vector GGUF") : open_err;
+                return false;
+            }
+            std::string arch;
+            if (!ops.get_meta_string(fg.handle, "general.architecture", &arch, ops.ctx) || arch != "controlvector") {
+                err = path + ": not a control vector GGUF (general.architecture is not 'controlvector')";
+                return false;
+            }
+            std::string hint;
+            if (ops.get_meta_string(fg.handle, "controlvector.model_hint", &hint, ops.ctx) && hint != "qwen4exp") {
+                std::fprintf(stderr, "strata generate: %s was made for '%s', not qwen4exp\n",
+                             path.c_str(), hint.c_str());
+            }
+            int found = 0;
+            const int64_t n_tensors = ops.tensor_count(fg.handle, ops.ctx);
+            for (int64_t ti = 0; ti < n_tensors; ++ti) {
+                ControlVecTensorInfo t{};
+                std::string t_err;
+                if (!ops.get_tensor(fg.handle, ti, &t, &t_err, ops.ctx)) {
+                    err = t_err.empty() ? (path + ": failed to read tensor info") : t_err;
+                    return false;
+                }
+                const std::string tname = t.name != nullptr ? t.name : "";
+                if (tname.rfind("direction.", 0) != 0) continue;
+                const long l = std::strtol(tname.c_str() + 10, nullptr, 10);
+                if (l < 1 || l >= L) continue;  // layer 0 has no vector; past the model is ignored, as in llama.cpp
+                if (t.type != 0 || t.n_elements != static_cast<uint64_t>(N)) {
+                    err = path + ": " + tname + " must be " + std::to_string(static_cast<long long>(N)) + " f32";
+                    return false;
+                }
+                const float* src = t.data;
+                if (src == nullptr) {
+                    err = path + ": " + tname + " has null tensor data";
+                    return false;
+                }
+                for (int64_t j = 0; j < N; ++j) {
+                    data[static_cast<size_t>(l * N + j)] += scale * src[j];
+                }
+                have[static_cast<size_t>(l)] = true;
+                ++found;
+            }
+            if (found == 0) {
+                err = path + ": no direction.<layer> tensors";
+                return false;
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+
+    const int first = cvec_first <= 0 ? 1 : cvec_first;
+    const int last = (cvec_last <= 0 || cvec_last >= L) ? static_cast<int>(L) - 1 : cvec_last;
+    const int single = cvec_mode == 0 ? cvec_single : -1;
+    if (single >= 0 && (single >= L || !have[static_cast<size_t>(single)])) {
+        err = "--cvec-dir single:" + std::to_string(single) + ": the vector has no direction for that layer";
+        return false;
+    }
+
+    std::vector<float> dir(static_cast<size_t>(L * N), 0.0f);
+    std::vector<float> s(static_cast<size_t>(L), 0.0f);
+    std::vector<std::vector<float>> layers(static_cast<size_t>(L));
+    std::vector<uint8_t> active(static_cast<size_t>(L), 0);
+    int steered = 0;
+
+    for (int64_t l = first; l <= last; ++l) {
+        const int64_t src = single >= 0 ? single : l;
+        if (!have[static_cast<size_t>(src)]) continue;
+        const float* d = data.data() + static_cast<size_t>(src * N);
+        if (cvec_mode == 0) {
+            double nrm = 0.0;
+            for (int64_t j = 0; j < N; ++j) nrm += static_cast<double>(d[j]) * d[j];
+            nrm = std::sqrt(nrm);
+            if (nrm <= 0.0) continue;
+            s[static_cast<size_t>(l)] = static_cast<float>(nrm);
+            for (int64_t j = 0; j < N; ++j) {
+                dir[static_cast<size_t>(l * N + j)] = static_cast<float>(d[j] / nrm);
+            }
+        } else {
+            s[static_cast<size_t>(l)] = 1.0f;
+            std::copy(d, d + N, dir.begin() + static_cast<std::ptrdiff_t>(l * N));
+        }
+        layers[static_cast<size_t>(l)].assign(
+            dir.begin() + static_cast<std::ptrdiff_t>(l * N),
+            dir.begin() + static_cast<std::ptrdiff_t>((l + 1) * N));
+        active[static_cast<size_t>(l)] = 1;
+        ++steered;
+    }
+
+    if (steered == 0) {
+        err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last);
+        return false;
+    }
+
+    out.dir = std::move(dir);
+    out.scales = std::move(s);
+    out.layers = std::move(layers);
+    out.active = std::move(active);
+    out.first = first;
+    out.last = last;
+    out.single = single;
+    out.steered = steered;
+    out.summary = std::string(cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" +
+                  std::to_string(last) + (single >= 0 ? ":single" + std::to_string(single) : "");
+
+    // the line llama.cpp's patched build prints, so a log shows the same thing
+    std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
+                 cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
+    return true;
+}
+
+// ============================================================================
+// 2. PCIe split / adaptive-period / prompt-usage / CPU-share policy helpers
+// ============================================================================
+
+struct PcieSplitTimes {
+    double c = 0.0;
+    double cb = 0.0;
+    double p = 0.0;
+    double pb = 0.0;
+    double q = 0.0;
+    int64_t layer = 0;
+};
+
+struct PcieSplitPolicyOps {
+    bool (*measure)(int64_t n_layers, PcieSplitTimes* out_times, std::string* out_why, void* ctx) = nullptr;
+    std::string (*format_row)(const PcieSplitTimes* t, bool overlap, void* ctx) = nullptr;
+    int (*split_m)(const PcieSplitTimes* t, bool overlap, int f, int h, void* ctx) = nullptr;
+    void* ctx = nullptr;
+};
+
+inline bool setup_pcie_split_policy(int64_t n_layers, double pcie_frac, const std::string& pcie_mode,
+                                    bool pcie_given, bool layer_split, bool overlap,
+                                    PcieSplitTimes& t, const PcieSplitPolicyOps& ops) {
+    const char* keep = pcie_given ? "--pcie-frac is given"
+                       : layer_split ? "a layer split (each GPU's link)"
+                       : (pcie_mode == "dma" || pcie_mode == "direct") ? "--pcie-mode is not the copy kernel"
+                                                                        : nullptr;
+    std::string why;
+    if (keep == nullptr && (ops.measure == nullptr || !ops.measure(n_layers, &t, &why, ops.ctx))) {
+        keep = ops.measure == nullptr ? "no measure callback" : why.c_str();
+    }
+    if (keep != nullptr) {
+        std::fprintf(stderr, "strata generate: PCIe split: the share %.2f of the missed experts (%s)\n",
+                     pcie_frac, keep);
+        return false;
+    }
+    std::string row;
+    if (ops.format_row != nullptr) {
+        row = ops.format_row(&t, overlap, ops.ctx);
+    } else if (ops.split_m != nullptr) {
+        for (int f = 1; f <= 16; ++f) {
+            row += ' ';
+            row += std::to_string(ops.split_m(&t, overlap, f, f, ops.ctx));
+        }
+    }
+    std::fprintf(stderr, "strata generate: PCIe split, measured: an expert %.3f ms on the CPU (%.3f beside the link), "
+                         "%.3f ms over PCIe (%.3f beside the CPU), %.3f ms on the GPU, layer %lld -> of 1..16 missed "
+                         "experts (as many hits) PCIe takes%s%s\n",
+                 t.c, t.cb, t.p, t.pb, t.q, static_cast<long long>(t.layer),
+                 row.c_str(), overlap ? " (beside the hits)" : "");
+    return true;
+}
+
+struct PcieMovePlan {
+    bool valid = false;
+    double f = 0.0;
+    int m = 0;
+};
+
+struct PcieMovePolicyOps {
+    bool (*has_device_alias)(int64_t layer, int64_t expert, void* ctx) = nullptr;
+    PcieMovePlan (*plan_move)(const PcieSplitTimes* t, bool overlap, void* ctx) = nullptr;
+    bool (*make_kernel_readable)(std::string* out_err, void* ctx) = nullptr;
+    void* ctx = nullptr;
+};
+
+inline bool pcie_move_if_pays_policy(const PcieSplitTimes* t, bool overlap, bool has_routed,
+                                     const PcieMovePolicyOps& ops) {
+    if (t == nullptr || !has_routed || ops.has_device_alias == nullptr ||
+        ops.has_device_alias(t->layer, 0, ops.ctx)) {
+        return false;
+    }
+    const PcieMovePlan plan = ops.plan_move != nullptr ? ops.plan_move(t, overlap, ops.ctx) : PcieMovePlan{};
+    if (!plan.valid) return false;
+    const double f = plan.f;
+    const int m = plan.m;
+    if (m <= 0) {
+        std::fprintf(stderr, "strata generate: PCIe split: the prompt routes %.2f missed experts a layer a window, which "
+                             "the CPU takes: the expert arena stays registered for copies\n", f);
+        return true;
+    }
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (ops.make_kernel_readable != nullptr && ops.make_kernel_readable(&err, ops.ctx)) {
+        std::fprintf(stderr, "strata generate: the expert arena moved into host USM for the PCIe share (%.1f s; the "
+                             "prompt routes %.2f missed experts a layer a window, %d of them over PCIe)\n",
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), f, m);
+    } else {
+        std::fprintf(stderr, "strata generate: the expert arena stays registered for copies (%s): the CPU takes every "
+                             "missed expert\n", err.c_str());
+    }
+    return true;
+}
+
+struct AdaptPeriodOps {
+    int64_t (*calc)(double ms_wait, double ms_pool, double ms_host, double ms_commit,
+                    int64_t period, bool from_files, const char* who, void* ctx) = nullptr;
+    void* ctx = nullptr;
+};
+
+inline int64_t auto_adapt_period_calc(double ms_wait, double ms_pool, double ms_host, double ms_commit,
+                                      int64_t period, bool from_files, const char* who,
+                                      const AdaptPeriodOps& ops) {
+    if (ops.calc != nullptr) {
+        return ops.calc(ms_wait, ms_pool, ms_host, ms_commit, period, from_files, who, ops.ctx);
+    }
+    return period;
+}
+
+struct SeedUsageOps {
+    void (*seed_fn)(bool on, std::vector<float>& usage, const int32_t* routed, size_t routed_count,
+                    int32_t routed_k, std::vector<int64_t>& seen, int64_t n_expert,
+                    int64_t period, double decay, void* ctx) = nullptr;
+    void* ctx = nullptr;
+};
+
+inline void seed_usage_from_prompt_calc(std::vector<float>& usage, const std::vector<int32_t>& routed,
+                                        int32_t routed_k, std::vector<int64_t>& seen,
+                                        int64_t n_expert, int64_t period, double decay,
+                                        const SeedUsageOps& ops) {
+    const char* v = std::getenv("STRATA_USAGE_SEED");
+    const bool on = (v == nullptr || *v != '0');
+    if (ops.seed_fn != nullptr) {
+        ops.seed_fn(on, usage, routed.data(), routed.size(), routed_k, seen, n_expert, period, decay, ops.ctx);
+    }
+}
+
+struct CpuShareVerdict {
+    bool arm = true;
+    std::string why;
+};
+
+struct CpuShareOps {
+    bool (*default_share_has_work)(int64_t slots, int64_t pairs, void* ctx) = nullptr;
+    bool (*available_host_bytes)(uint64_t* out_bytes, void* ctx) = nullptr;
+    bool (*is_file_inplace_candidate)(int64_t layer, int64_t expert, void* ctx) = nullptr;
+    uint64_t (*layer_blob_bytes)(int64_t layer, void* ctx) = nullptr;
+    CpuShareVerdict (*memory_verdict)(bool has_avail_ram, uint64_t avail_ram,
+                                      uint64_t buffer_bytes, uint64_t inplace_bytes, void* ctx) = nullptr;
+    void* ctx = nullptr;
+};
+
+inline bool cpu_share_default_ok_check(int64_t n_layers, int64_t n_expert, int64_t n_embd,
+                                       int64_t xcache_slots, bool has_file_source,
+                                       const CpuShareOps& ops) {
+    const char* ev = std::getenv("STRATA_PREFILL_CPU_SHARE");
+    const int64_t pairs = n_layers * n_expert;
+    const bool has_work = ops.default_share_has_work != nullptr
+                          ? ops.default_share_has_work(xcache_slots, pairs, ops.ctx)
+                          : (xcache_slots < pairs);
+    if (ev == nullptr && !has_work) {
+        std::fprintf(stderr, "strata: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has nothing "
+                             "to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
+                     static_cast<long long>(xcache_slots), static_cast<long long>(pairs));
+        return false;
+    }
+
+    uint64_t avail_ram = 0;
+    const bool has_avail = ops.available_host_bytes != nullptr && ops.available_host_bytes(&avail_ram, ops.ctx);
+    const uint64_t buffer_bytes =
+        static_cast<uint64_t>(1024 + 8 * n_expert) * static_cast<uint64_t>(n_embd) * 4 + (256ull << 20);
+    uint64_t inplace_bytes = 0;
+    if (has_file_source && ops.is_file_inplace_candidate != nullptr && ops.layer_blob_bytes != nullptr) {
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const uint64_t blob_bytes = ops.layer_blob_bytes(l, ops.ctx);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                if (ops.is_file_inplace_candidate(l, e, ops.ctx)) {
+                    inplace_bytes += blob_bytes;
+                }
+            }
+        }
+    }
+
+    const CpuShareVerdict v = ops.memory_verdict != nullptr
+                              ? ops.memory_verdict(has_avail, avail_ram, buffer_bytes, inplace_bytes, ops.ctx)
+                              : CpuShareVerdict{true, {}};
+    if (v.arm) return true;
+    if (ev == nullptr) {
+        std::fprintf(stderr, "strata: the CPU prefill share is not armed by default: %s. STRATA_PREFILL_CPU_SHARE=auto "
+                             "turns it on anyway\n", v.why.c_str());
+        return false;
+    }
+    if (std::strcmp(ev, "0") != 0) {
+        std::fprintf(stderr, "strata: WARNING STRATA_PREFILL_CPU_SHARE=%s is set and kept, but %s: the share can slow "
+                             "prompts or fail on a machine this short of memory (STRATA_PREFILL_CPU_SHARE=0 turns it off)\n",
+                     ev, v.why.c_str());
+    }
+    return true;
+}
+
+// ============================================================================
+// 3. Elastic K/V state machine (KvGrowState & KvGrowOps)
+// ============================================================================
+
+struct KvGrowProfileEntry {
+    int64_t layer = 0;
+    int64_t expert = 0;
+};
+
+struct KvGrowState {
+    bool on = false;
+    int64_t top = 0, lo = 0;          // slots [lo, top) hold no expert; their whole chunks may be with the K/V
+    int64_t floor = 128;              // the cache keeps at least these slots
+    int64_t step = 8192;              // the K/V grows in whole steps of cells
+    int64_t cells = 0;                // what every K/V pool holds now
+    std::vector<uint64_t> spare;      // VmmChunk handles out of the cache, not (yet) in the K/V
+    int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
+};
+
+struct KvGrowOps {
+    bool (*kv_elastic_enabled)(void* ctx) = nullptr;
+    bool (*has_vmm_range)(void* ctx) = nullptr;
+    int64_t (*kv_elastic_cells)(void* ctx) = nullptr;
+    uint64_t (*kv_elastic_mapped_bytes)(void* ctx) = nullptr;
+    uint64_t (*kv_elastic_full_bytes)(void* ctx) = nullptr;
+    int64_t (*kv_elastic_need)(int64_t target_cells, void* ctx) = nullptr;
+    bool (*kv_elastic_grow)(int64_t target_cells, uint64_t (*next_chunk)(void* chunk_ctx),
+                            void* chunk_ctx, void* ctx) = nullptr;
+    void (*kv_elastic_shrink)(int64_t target_cells, void (*give_chunk)(uint64_t h, void* chunk_ctx),
+                              void* chunk_ctx, void* ctx) = nullptr;
+    void (*quiesce)(void* ctx) = nullptr;
+    uint64_t (*vmm_granularity)(void* ctx) = nullptr;
+    uint64_t (*slot_offset)(int64_t slot, void* ctx) = nullptr;
+    bool (*vmm_mapped)(int64_t chunk, void* ctx) = nullptr;
+    uint64_t (*vmm_unmap)(int64_t chunk, void* ctx) = nullptr;
+    bool (*vmm_map_range)(int64_t c0, int64_t cend, uint64_t (*next_chunk)(void* chunk_ctx),
+                          void* chunk_ctx, void* ctx) = nullptr;
+    uint64_t (*blob_bytes)(int64_t layer, void* ctx) = nullptr;
+    bool (*copy_slot)(int32_t dst_slot, int32_t src_slot, size_t bytes, void* ctx) = nullptr;
+    bool (*refill_slot)(int32_t dst_slot, int64_t layer, int64_t expert, void* ctx) = nullptr;
+    bool (*device_sync)(void* ctx) = nullptr;
+    bool (*upload_res)(const int32_t* host_res, size_t count, void* ctx) = nullptr;
+    const char* (*last_error)(void* ctx) = nullptr;
+    void* ctx = nullptr;
+};
+
+inline void start(KvGrowState& kvg, int64_t top, int64_t max_context, int64_t xcache_slots,
+                  bool has_d_res, bool has_host_res, bool has_src, const KvGrowOps& ops) {
+    const bool elastic = ops.kv_elastic_enabled != nullptr && ops.kv_elastic_enabled(ops.ctx);
+    const bool has_vmm = ops.has_vmm_range != nullptr && ops.has_vmm_range(ops.ctx);
+    kvg.on = elastic && has_vmm && has_d_res && has_host_res && has_src && top > kvg.floor;
+    if (!kvg.on) return;
+    kvg.top = kvg.lo = top;
+    kvg.cells = ops.kv_elastic_cells != nullptr ? ops.kv_elastic_cells(ops.ctx) : 0;
+    if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::strtoll(v, nullptr, 10) > 0) {
+        kvg.step = std::strtoll(v, nullptr, 10);
+    }
+    // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
+    if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr && std::strtoll(v, nullptr, 10) > 0) {
+        kvg.floor = std::strtoll(v, nullptr, 10);
+    }
+    const double mapped_gib = ops.kv_elastic_mapped_bytes != nullptr
+                              ? static_cast<double>(ops.kv_elastic_mapped_bytes(ops.ctx)) / 1073741824.0
+                              : 0.0;
+    const double full_gib = ops.kv_elastic_full_bytes != nullptr
+                            ? static_cast<double>(ops.kv_elastic_full_bytes(ops.ctx)) / 1073741824.0
+                            : 0.0;
+    std::fprintf(stderr, "strata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
+                         "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n",
+                 static_cast<long long>(kvg.cells), static_cast<long long>(max_context),
+                 mapped_gib, full_gib, static_cast<long long>(xcache_slots), static_cast<long long>(top));
+}
+
+inline bool ensure_cells(KvGrowState& kvg, int64_t cells, int64_t max_context, int64_t xcache_slots,
+                         int64_t n_expert, std::vector<int32_t>& host_res, const std::vector<float>& usage,
+                         const KvGrowProfileEntry* profile, size_t profile_count,
+                         const KvGrowOps& ops, int32_t not_resident = -1) {
+    if (!kvg.on || cells <= kvg.cells) return true;
+    const int64_t target = std::min<int64_t>(max_context, (cells + kvg.step - 1) / kvg.step * kvg.step);
+    const int64_t need = ops.kv_elastic_need != nullptr ? ops.kv_elastic_need(target, ops.ctx) : 0;
+    if (need == 0) {
+        kvg.cells = ops.kv_elastic_cells != nullptr ? ops.kv_elastic_cells(ops.ctx) : kvg.cells;
+        return true;
+    }
+    if (ops.quiesce != nullptr) ops.quiesce(ops.ctx);
+    const uint64_t G = ops.vmm_granularity(ops.ctx);
+    std::vector<int32_t> owner;  // slot -> residency index
+    std::vector<int32_t> rank;
+    std::vector<std::pair<float, int32_t>> cold;  // the loan region's residents, hottest first
+    auto heat = [&](int32_t i) -> float {
+        const float u = usage.empty() ? 0.0f : usage[static_cast<size_t>(i)];
+        return u * 1048576.0f - static_cast<float>(rank[static_cast<size_t>(i)]);
+    };
+    int64_t gave = 0, moved = 0;
+    auto freeable = [&]() -> int64_t {  // mapped chunks wholly inside [lo, top): a chunk a live slot shares stays
+        const int64_t c0 = static_cast<int64_t>((ops.slot_offset(kvg.lo, ops.ctx) + G - 1) / G);
+        const int64_t c1 = static_cast<int64_t>(ops.slot_offset(kvg.top, ops.ctx) / G);
+        int64_t k = 0;
+        for (int64_t c = c0; c < c1; ++c) k += ops.vmm_mapped(c, ops.ctx) ? 1 : 0;
+        return k;
+    };
+
+    while (static_cast<int64_t>(kvg.spare.size()) + freeable() < need && kvg.lo > kvg.floor) {
+        if (owner.empty()) {
+            owner.assign(static_cast<size_t>(xcache_slots), -1);
+            for (size_t i = 0; i < host_res.size(); ++i) {
+                if (host_res[i] >= 0 && host_res[i] < xcache_slots) {
+                    owner[static_cast<size_t>(host_res[i])] = static_cast<int32_t>(i);
+                }
+            }
+            rank.assign(host_res.size(), static_cast<int32_t>(profile_count));
+            for (size_t q = 0; q < profile_count; ++q) {
+                rank[static_cast<size_t>(profile[q].layer) * static_cast<size_t>(n_expert) +
+                     static_cast<size_t>(profile[q].expert)] = static_cast<int32_t>(q);
+            }
+            for (size_t i = 0; i < host_res.size(); ++i) {
+                if (host_res[i] >= kvg.top) cold.emplace_back(heat(static_cast<int32_t>(i)), static_cast<int32_t>(i));
+            }
+            std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        }
+        --kvg.lo;
+        ++gave;
+        if (const int32_t oi = owner[static_cast<size_t>(kvg.lo)]; oi >= 0) {
+            const int64_t layer = oi / n_expert;
+            int32_t vi = -1;
+            if (!cold.empty() && cold.back().first < heat(oi)) {
+                vi = cold.back().second;
+                const int32_t vs = host_res[static_cast<size_t>(vi)];
+                const uint64_t bytes = ops.blob_bytes(layer, ops.ctx);
+                if (ops.slot_offset(vs + 1, ops.ctx) - ops.slot_offset(vs, ops.ctx) < bytes ||
+                    ops.copy_slot == nullptr ||
+                    !ops.copy_slot(vs, static_cast<int32_t>(kvg.lo), static_cast<size_t>(bytes), ops.ctx)) {
+                    vi = -1;
+                } else {
+                    cold.pop_back();
+                    host_res[static_cast<size_t>(oi)] = vs;
+                    host_res[static_cast<size_t>(vi)] = not_resident;
+                    ++moved;
+                }
+            }
+            if (vi < 0) host_res[static_cast<size_t>(oi)] = not_resident;
+            ++kvg.evicted;
+        }
+    }
+
+    // the moves still read the slots given up, and a chunk unmapped under a copy would fault it
+    if (gave > 0 && ops.device_sync != nullptr && !ops.device_sync(ops.ctx)) {
+        std::fprintf(stderr, "strata: moving experts for the K/V failed: %s\n",
+                     ops.last_error != nullptr ? ops.last_error(ops.ctx) : "unknown error");
+        return false;
+    }
+
+    {
+        const int64_t c0 = static_cast<int64_t>((ops.slot_offset(kvg.lo, ops.ctx) + G - 1) / G);
+        const int64_t c1 = static_cast<int64_t>(ops.slot_offset(kvg.top, ops.ctx) / G);
+        for (int64_t c = c0; c < c1; ++c) {
+            if (ops.vmm_mapped(c, ops.ctx)) {
+                if (const uint64_t h = ops.vmm_unmap(c, ops.ctx)) kvg.spare.push_back(h);
+            }
+        }
+    }
+
+    if (gave > 0 && ops.upload_res != nullptr && !ops.upload_res(host_res.data(), host_res.size(), ops.ctx)) {
+        std::fprintf(stderr, "strata: the residency table upload failed: %s\n",
+                     ops.last_error != nullptr ? ops.last_error(ops.ctx) : "unknown error");
+        return false;
+    }
+
+    int64_t fresh = 0;
+    struct GrowChunkCtx {
+        std::vector<uint64_t>* spare;
+        int64_t* fresh;
+    } grow_ctx{&kvg.spare, &fresh};
+    const bool ok = ops.kv_elastic_grow != nullptr && ops.kv_elastic_grow(
+        target,
+        [](void* c) -> uint64_t {
+            auto* x = static_cast<GrowChunkCtx*>(c);
+            if (x->spare->empty()) {
+                ++(*x->fresh);
+                return 0;
+            }
+            const uint64_t h = x->spare->back();
+            x->spare->pop_back();
+            return h;
+        },
+        &grow_ctx, ops.ctx);
+
+    kvg.fresh += fresh;
+    kvg.cells = ops.kv_elastic_cells != nullptr ? ops.kv_elastic_cells(ops.ctx) : kvg.cells;
+    ++kvg.grows;
+    const double mapped_gib = ops.kv_elastic_mapped_bytes != nullptr
+                              ? static_cast<double>(ops.kv_elastic_mapped_bytes(ops.ctx)) / 1073741824.0
+                              : 0.0;
+    std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
+                         "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
+                 static_cast<long long>(kvg.cells), mapped_gib,
+                 static_cast<long long>(gave), static_cast<long long>(moved),
+                 static_cast<long long>(kvg.lo) + static_cast<long long>(xcache_slots - kvg.top),
+                 static_cast<long long>(xcache_slots),
+                 fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
+    if (!ok) {
+        std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n",
+                     static_cast<long long>(target),
+                     ops.last_error != nullptr ? ops.last_error(ops.ctx) : "unknown error");
+    }
+    return ok;
+}
+
+inline bool trim_to_cells(KvGrowState& kvg, int64_t cells, int64_t hold, int64_t xcache_slots,
+                          int64_t n_expert, std::vector<int32_t>& host_res,
+                          const KvGrowProfileEntry* profile, size_t profile_count,
+                          const KvGrowOps& ops) {
+    if (!kvg.on) return true;
+    // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
+    // size is grown again (its experts shuffled again) after every short request in between: with
+    // STRATA_KV_GROW_HOLD=1 the K/V keeps the longest parked conversation's cells while it is parked
+    const int64_t want = std::max<int64_t>(cells, hold);
+    const int64_t target = std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
+    if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
+
+    if (ops.kv_elastic_shrink != nullptr) {
+        ops.kv_elastic_shrink(
+            target,
+            [](uint64_t h, void* c) {
+                static_cast<std::vector<uint64_t>*>(c)->push_back(h);
+            },
+            &kvg.spare, ops.ctx);
+    }
+    kvg.cells = ops.kv_elastic_cells != nullptr ? ops.kv_elastic_cells(ops.ctx) : kvg.cells;
+
+    const uint64_t G = ops.vmm_granularity(ops.ctx);
+    const int64_t c1 = static_cast<int64_t>(ops.slot_offset(kvg.top, ops.ctx) / G);
+    {  // one run from the lowest unmapped chunk, as long as the chunks handed back last
+        const int64_t c0 = static_cast<int64_t>(ops.slot_offset(kvg.lo, ops.ctx) / G);
+        int64_t cend = c0, need = static_cast<int64_t>(kvg.spare.size());
+        while (cend < c1 && need > 0) need -= ops.vmm_mapped(cend++, ops.ctx) ? 0 : 1;
+        if (ops.vmm_map_range == nullptr ||
+            !ops.vmm_map_range(
+                c0, cend,
+                [](void* c) -> uint64_t {
+                    auto* sp = static_cast<std::vector<uint64_t>*>(c);
+                    if (sp->empty()) return 0;
+                    const uint64_t h = sp->back();
+                    sp->pop_back();
+                    return h;
+                },
+                &kvg.spare, ops.ctx)) {
+            std::fprintf(stderr, "strata: the expert cache could not take its VRAM back from the K/V\n");
+        }
+    }
+
+    const int64_t lo0 = kvg.lo;
+    size_t p_idx = 0;
+    int64_t refilled = 0;
+    while (kvg.lo < kvg.top) {  // a slot whose chunks are all mapped again holds an expert again
+        const int64_t a = static_cast<int64_t>(ops.slot_offset(kvg.lo, ops.ctx) / G);
+        const int64_t b = static_cast<int64_t>((ops.slot_offset(kvg.lo + 1, ops.ctx) + G - 1) / G);
+        bool all = true;
+        for (int64_t c = a; c < b && all; ++c) all = ops.vmm_mapped(c, ops.ctx);
+        if (!all) break;
+
+        const uint64_t cap = ops.slot_offset(kvg.lo + 1, ops.ctx) - ops.slot_offset(kvg.lo, ops.ctx);
+        while (p_idx < profile_count) {
+            const int64_t layer = profile[p_idx].layer;
+            const int64_t expert = profile[p_idx].expert;
+            ++p_idx;
+            const size_t idx = static_cast<size_t>(layer) * static_cast<size_t>(n_expert) +
+                               static_cast<size_t>(expert);
+            if (idx >= host_res.size() || host_res[idx] >= 0) continue;
+            if (ops.blob_bytes != nullptr && ops.blob_bytes(layer, ops.ctx) > cap) continue;
+            if (ops.refill_slot != nullptr &&
+                ops.refill_slot(static_cast<int32_t>(kvg.lo), layer, expert, ops.ctx)) {
+                host_res[idx] = static_cast<int32_t>(kvg.lo);
+                ++refilled;
+                ++kvg.refilled;
+                break;
+            }
+        }
+        ++kvg.lo;
+    }
+
+    if (refilled > 0 && ops.device_sync != nullptr && !ops.device_sync(ops.ctx)) {
+        std::fprintf(stderr, "strata: refilling experts from the K/V failed: %s\n",
+                     ops.last_error != nullptr ? ops.last_error(ops.ctx) : "unknown error");
+        return false;
+    }
+    if (refilled > 0 && ops.upload_res != nullptr && !ops.upload_res(host_res.data(), host_res.size(), ops.ctx)) {
+        std::fprintf(stderr, "strata: the residency table upload failed: %s\n",
+                     ops.last_error != nullptr ? ops.last_error(ops.ctx) : "unknown error");
+        return false;
+    }
+
+    ++kvg.trims;
+    const double mapped_gib = ops.kv_elastic_mapped_bytes != nullptr
+                              ? static_cast<double>(ops.kv_elastic_mapped_bytes(ops.ctx)) / 1073741824.0
+                              : 0.0;
+    std::fprintf(stderr, "strata: K/V trimmed to %lld cells (%.2f GiB); %lld slots back to the expert cache, "
+                         "%lld experts refilled (%lld of %lld slots hold experts)\n",
+                 static_cast<long long>(kvg.cells), mapped_gib,
+                 static_cast<long long>(kvg.lo - lo0), static_cast<long long>(refilled),
+                 static_cast<long long>(kvg.lo) + static_cast<long long>(xcache_slots - kvg.top),
+                 static_cast<long long>(xcache_slots));
+    return true;
+}
+
+}  // namespace archi_own::kv_grow_b70

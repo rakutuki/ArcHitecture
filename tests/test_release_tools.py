@@ -1,0 +1,449 @@
+# Origin: own (ArcHitecture)
+# SPDX-License-Identifier: MIT
+"""Tests for tools/build_pack.py and tools/prepare_model.py on synthetic GGUF files."""
+import json
+import os
+import random
+import struct
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, ROOT)
+
+import build_pack as bp  # noqa: E402
+import audit_zero_deps as azd  # noqa: E402
+import package_release as pr  # noqa: E402
+import prepare_model as pm  # noqa: E402
+from own.serve.bpe_tokenizer import BpeTokenizer, _bytes_to_unicode  # noqa: E402
+
+N_EXPERT = 3
+
+
+# ---------------------------------------------------------------- synthetic GGUF writer
+def _s(x):
+    b = x.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def _kv(key, vt, val):
+    out = _s(key) + struct.pack("<I", vt)
+    if vt == 8:
+        return out + _s(val)
+    if vt == 4:
+        return out + struct.pack("<I", val)
+    if vt == 7:
+        return out + struct.pack("<?", val)
+    if vt == 9:  # (elem type, list)
+        et, items = val
+        out += struct.pack("<IQ", et, len(items))
+        for it in items:
+            out += _s(it) if et == 8 else struct.pack("<i", it)
+        return out
+    raise AssertionError(vt)
+
+
+def write_gguf(path, kvs, tensors, align=32):
+    """kvs: [(key, type, value)]; tensors: [(name, dims, ggml_type, bytes)]."""
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kvs))
+    head += b"".join(_kv(*k) for k in kvs)
+    off, infos, datas = 0, b"", []
+    for name, dims, tt, data in tensors:
+        be, bb = bp.block_geometry(tt)
+        n = 1
+        for d in dims:
+            n *= d
+        assert len(data) == n // be * bb, name
+        infos += _s(name) + struct.pack("<I", len(dims)) + struct.pack("<%dQ" % len(dims), *dims)
+        infos += struct.pack("<IQ", tt, off)
+        datas.append((off, data))
+        off = (off + len(data) + align - 1) // align * align
+    blob = head + infos
+    blob += b"\0" * (-len(blob) % align)
+    body = bytearray(off)
+    for o, d in datas:
+        body[o:o + len(d)] = d
+    with open(path, "wb") as f:
+        f.write(blob + bytes(body))
+
+
+def rnd(seed, n):
+    return random.Random(seed).randbytes(n)
+
+
+def bf16_bytes(vals):
+    return struct.pack("<%dH" % len(vals), *[struct.unpack("<I", struct.pack("<f", v))[0] >> 16 for v in vals])
+
+
+def exps_data(seed, per, n=N_EXPERT):
+    return [rnd(seed * 100 + e, per) for e in range(n)]
+
+
+@pytest.fixture()
+def shards(tmp_path):
+    chars = _bytes_to_unicode()
+    byte_toks = [chars[b] for b in range(256)]
+    toks = byte_toks + ["he", "hel", "hell", "hello", "<|im_end|>"]
+    merges = ["h e", "he l", "hel l", "hell o"]
+    types = [1] * 260 + [3]
+    kvs = [
+        ("general.architecture", 8, "synthetic"),
+        ("tokenizer.ggml.model", 8, "gpt2"),
+        ("tokenizer.ggml.pre", 8, "qwen2"),
+        ("tokenizer.ggml.tokens", 9, (8, toks)),
+        ("tokenizer.ggml.merges", 9, (8, merges)),
+        ("tokenizer.ggml.token_type", 9, (5, types)),
+        ("tokenizer.ggml.eos_token_id", 4, 260),
+        ("tokenizer.ggml.add_bos_token", 7, False),
+        ("tokenizer.chat_template", 8, "{{ messages }}"),
+    ]
+    gate = exps_data(1, 220)   # IQ3_S [256,1,3]: 110 B per expert x 2 rows
+    up = exps_data(2, 220)
+    down = exps_data(3, 36)    # IQ4_NL [32,2,3]: 18 B x 2 rows
+    gate_t = ("blk.0.ffn_gate_exps.weight", [256, 2, N_EXPERT], 21, b"".join(gate))
+    up_t = ("blk.0.ffn_up_exps.weight", [256, 2, N_EXPERT], 21, b"".join(up))
+    down_t = ("blk.0.ffn_down_exps.weight", [32, 2, N_EXPERT], 20, b"".join(down))
+    f32 = struct.pack("<8f", *range(8))
+    s1 = tmp_path / "m-00001-of-00002.gguf"
+    s2 = tmp_path / "m-00002-of-00002.gguf"
+    write_gguf(s1, kvs, [
+        ("norm.weight", [8], 0, f32),
+        ("w.bf16", [4, 2], 30, rnd(10, 16)),
+        ("w.f16", [4, 2], 1, rnd(11, 16)),
+        ("w.q8", [32, 2], 8, rnd(12, 68)),
+        ("w.iq3s", [256, 1], 21, rnd(13, 110)),
+        ("w.iq4nl", [32, 1], 20, rnd(14, 18)),
+        gate_t, up_t,
+    ])
+    write_gguf(s2, [("general.alignment", 4, 64)], [
+        ("per_layer_token_embd.weight", [4, 2], 1, rnd(15, 16)),
+        down_t,
+    ], align=64)
+    return {"s1": s1, "s2": s2, "gate": gate, "up": up, "down": down, "f32": f32, "toks": toks, "tmp": tmp_path}
+
+
+def test_block_geometry():
+    assert bp.block_geometry(21) == (256, 110)
+    assert bp.block_geometry(8) == (32, 34)
+    assert bp.block_geometry(42) == (64, 18)
+    with pytest.raises(ValueError):
+        bp.block_geometry(99)
+
+
+def test_gguf_parse(shards):
+    g = bp.Gguf(shards["s2"])
+    assert g.alignment == 64 and g.data_start % 64 == 0
+    assert g.by_name["blk.0.ffn_down_exps.weight"].dims == [32, 2, N_EXPERT]
+    g1 = bp.Gguf(shards["s1"])
+    assert g1.kv["tokenizer.ggml.model"] == "gpt2" and len(g1.kv["tokenizer.ggml.tokens"]) == 261
+
+
+@pytest.fixture()
+def pack(shards):
+    out = shards["tmp"] / "pack"
+    summary = bp.build_pack(str(shards["s1"]), str(shards["s2"]), str(out))
+    return out, summary
+
+
+def test_dense_and_index(shards, pack):
+    out, summary = pack
+    lines = (out / "index.txt").read_text().splitlines()
+    assert lines[0].startswith("# architec pack index v3 -- generated by tools/build_pack.py (native experts) from "
+                               "m-00001-of-00002.gguf")
+    rows = {}
+    for ln in lines[2:]:
+        f = ln.split()
+        assert len(f) == 19, ln
+        rows[f[0]] = [int(x) for x in f[1:]]
+    h = lines[1].split()
+    assert h[:3] == ["#", "align", "64"] and h[3] == "pool" and int(h[4]) == (out / "dense.bin").stat().st_size
+    assert int(h[6]) == len(rows) == 6
+    assert "per_layer_token_embd.weight" not in rows and not any("_exps" in n for n in rows)
+    dense = (out / "dense.bin").read_bytes()
+    r = rows["norm.weight"]  # file kind src_off src_bytes dst_off dst_bytes ne0 ne1 code_bits ...
+    assert r[1] == 2 and r[2] == r[4] and r[3] == r[5] == 32 and r[6] == 8 and r[7] == 0 and r[8] == 0 and r[10] == 1
+    assert dense[r[4]:r[4] + 32] == shards["f32"]
+    assert rows["w.bf16"][1] == 4 and rows["w.f16"][1] == 5
+    for n in ("w.bf16", "w.f16", "norm.weight"):
+        assert rows[n][4] % 64 == 0
+    for n in ("w.q8", "w.iq3s", "w.iq4nl"):
+        q = rows[n]
+        assert q[1] == 0 and q[2] == 0 and q[3] == 0 and q[5] == 0 and q[8] == 8 and q[10] == 32
+    assert rows["w.bf16"][6:8] == [4, 2]
+    assert rnd(10, 16) == dense[rows["w.bf16"][4]:rows["w.bf16"][4] + 16]
+    assert summary["tensors"] == 6
+
+
+def test_experts_bit_exact(shards, pack):
+    out, summary = pack
+    exp = (out / "experts.bin").read_bytes()
+    want = b"".join(shards["gate"][e] + shards["up"][e] + shards["down"][e] for e in range(N_EXPERT))
+    assert exp == want
+    lines = (out / "native_experts.txt").read_text().splitlines()
+    assert lines[0] == ("# strata native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
+                        "(n_expert 3, total %d)" % len(want))
+    f = lines[1].split()
+    g1, g2 = bp.Gguf(shards["s1"]), bp.Gguf(shards["s2"])
+    assert [int(x) for x in f[:8]] == [0, 21, 20, 0, 220 * 2 + 36,
+                                       g1.by_name["blk.0.ffn_gate_exps.weight"].abs_off,
+                                       g1.by_name["blk.0.ffn_up_exps.weight"].abs_off,
+                                       g2.by_name["blk.0.ffn_down_exps.weight"].abs_off]
+    assert f[8] == "m-00001-of-00002.gguf,m-00001-of-00002.gguf,m-00002-of-00002.gguf"
+    src = json.loads((out / "experts.bin.src.json").read_text())
+    import hashlib
+    assert src["sha256"] == hashlib.sha256(want).hexdigest() and src["bytes"] == len(want)
+    assert [s["name"] for s in src["shards"]] == ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"]
+    conv = json.loads((out / "conversions.json").read_text())
+    assert len(conv["tensors"]) == 6
+
+
+def test_tokenizer(shards, pack):
+    out, _ = pack
+    t = out / "tokenizer"
+    vocab = json.loads((t / "vocab.json").read_text(encoding="utf-8"))
+    assert vocab["hello"] == 259 and len(vocab) == 261
+    assert (t / "merges.txt").read_text().splitlines() == ["h e", "he l", "hel l", "hell o"]
+    assert json.loads((t / "token_type.json").read_text())[260] == 3
+    assert (t / "chat_template.jinja").read_text() == "{{ messages }}"
+    meta = json.loads((t / "tokenizer.json").read_text())
+    assert meta["model"] == "gpt2" and meta["vocab_size"] == 261 and meta["n_merges"] == 4
+    assert meta["special_ids"]["tokenizer.ggml.eos_token_id"] == 260 and meta["add_bos_token"] is False
+    tok = BpeTokenizer.from_dir(str(t))
+    ids = tok.encode("hello")
+    assert ids == [259] and tok.decode(ids) == "hello"
+    assert tok.decode(tok.encode("hi there")) == "hi there"
+    assert 260 in tok.eos_ids
+
+
+def test_expert_profile(tmp_path):
+    p = tmp_path / "prof.bin"
+    bp.write_initial_expert_profile(str(p), n_layers=4, n_expert=5)
+    b = p.read_bytes()
+    assert b[:4] == b"STRP"
+    assert struct.unpack_from("<5I", b, 4) == (1, 4, 5, 20, 20)
+    assert len(b) == 4 + 20 + 20 * 4 + 20 * 4
+    pairs = [struct.unpack_from("<2H", b, 24 + 4 * i) for i in range(20)]
+    assert set(pairs) == {(l, e) for l in range(4) for e in range(5)}
+    assert pairs[:4] == [(0, 0), (1, 0), (2, 0), (3, 0)]
+    ranks = struct.unpack_from("<20i", b, 24 + 80)
+    n_expert = 5
+    assert sorted(ranks) == list(range(20))
+    for rank_idx, (l, e) in enumerate(pairs):
+        assert ranks[l * n_expert + e] == rank_idx
+
+
+def _dequant_q8(raw, n):
+    out = []
+    for i in range(n // 32):
+        blk = raw[i * 34:(i + 1) * 34]
+        d = struct.unpack("<e", blk[:2])[0]
+        out += [q * d for q in struct.unpack("<32b", blk[2:])]
+    return out
+
+
+@pytest.mark.parametrize("use_numpy", [True, False])
+def test_mmproj(tmp_path, monkeypatch, use_numpy):
+    if use_numpy and bp._np is None:
+        pytest.skip("numpy not installed")
+    if not use_numpy:
+        monkeypatch.setattr(bp, "_np", None)
+    r = random.Random(7)
+    w = [r.uniform(-1, 1) for _ in range(64 * 4)]
+    w_bf = [struct.unpack("<f", struct.pack("<I", struct.unpack("<I", struct.pack("<f", v))[0] & 0xFFFF0000))[0]
+            for v in w]
+    bias = [0.5, -0.25, 1.0, 2.0]
+    patch = [r.uniform(-1, 1) for _ in range(32 * 4)]
+    src, dst = tmp_path / "mm_bf16.gguf", tmp_path / "mm_q8.gguf"
+    write_gguf(src, [("general.architecture", 8, "clip"), ("clip.vision.block_count", 4, 1)], [
+        ("v.blk.0.attn_q.weight", [64, 4], 30, bf16_bytes(w_bf)),
+        ("v.blk.0.attn_q.bias", [4], 30, bf16_bytes(bias)),
+        ("v.patch_embd.weight", [32, 4], 30, bf16_bytes(patch)),
+        ("v.ln.weight", [4], 0, struct.pack("<4f", 1, 2, 3, 4)),
+    ])
+    stats = bp.convert_mmproj_to_q8_0(str(src), str(dst))
+    assert stats == {"q8_0": 1, "f32": 2, "kept": 1}
+    g = bp.Gguf(dst)
+    assert g.kv == bp.Gguf(src).kv
+    assert g.by_name["v.blk.0.attn_q.weight"].type == 8
+    assert g.by_name["v.blk.0.attn_q.bias"].type == 0
+    assert g.by_name["v.patch_embd.weight"].type == 0
+    assert g.by_name["v.ln.weight"].type == 0
+    with open(dst, "rb") as f:
+        t = g.by_name["v.blk.0.attn_q.weight"]
+        f.seek(t.abs_off)
+        got = _dequant_q8(f.read(t.nbytes), 256)
+        assert max(abs(a - b) for a, b in zip(got, w_bf)) < 0.02
+        t = g.by_name["v.blk.0.attn_q.bias"]
+        f.seek(t.abs_off)
+        assert list(struct.unpack("<4f", f.read(16))) == bias
+        t = g.by_name["v.patch_embd.weight"]
+        f.seek(t.abs_off)
+        assert len(f.read(t.nbytes)) == 32 * 4 * 4
+    for t in g.tensors:
+        assert t.abs_off % g.alignment == 0
+
+
+def test_write_config_only(tmp_path, capsys):
+    assert pm.main(["--root", str(tmp_path), "--write-config-only"]) == 0
+    raw = (tmp_path / "config" / "architec.json").read_text()
+    cfg = json.loads(raw)
+    assert str(tmp_path) not in raw and str(tmp_path).replace("\\", "/") not in raw
+
+    def strings(x):
+        if isinstance(x, str):
+            yield x
+        elif isinstance(x, dict):
+            for v in x.values():
+                yield from strings(v)
+        elif isinstance(x, list):
+            for v in x:
+                yield from strings(v)
+
+    for s in strings(cfg):
+        assert not os.path.isabs(s) and ":\\" not in s and not s.startswith("/"), s
+    a = cfg["args"]
+    assert a[a.index("--pack") + 1] == "data/packs/iq3_s"
+    assert a[a.index("--native") + 1].endswith("00001-of-00002.gguf")
+    assert a[a.index("--ple-gguf") + 1].endswith("00002-of-00002.gguf")
+    assert a[a.index("--spec") + 1] == "4" and a[a.index("--max-context") + 1] == "262144"
+    assert a[a.index("--kv") + 1] == "int8" and a[a.index("--expert-cache") + 1] == "auto"
+    assert cfg["exe"] == "build/architec.exe" and cfg["keepwarm"] == 25
+    assert cfg["conversation_save_compress"] is True
+    assert cfg["vision"]["mmproj"].endswith("mmproj-Qwen3.8-Flash-Next-Q8_0.gguf")
+    assert cfg["vision"]["model"].endswith("00001-of-00002.gguf") and cfg["vision"]["gpu"] is False
+    assert cfg["vision"]["max_tokens"] == 1024
+    assert cfg["env"]["ZES_ENABLE_SYSMAN"] == "1" and cfg["env"]["STRATA_KVA"] == "1"
+    assert len(cfg["env"]) == 9
+
+
+def test_config_no_vision_and_engine_detect(tmp_path):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "architec.exe").write_bytes(b"")
+    pm.main(["--root", str(tmp_path), "--write-config-only", "--no-vision"])
+    cfg = json.loads((tmp_path / "config" / "architec.json").read_text())
+    assert cfg["exe"] == "bin/architec.exe" and "vision" not in cfg
+
+
+def test_check_only(tmp_path, capsys):
+    assert pm.main(["--root", str(tmp_path), "--check-only"]) == 1
+    assert "MISSING" in capsys.readouterr().out
+
+
+def test_download_resume(tmp_path, monkeypatch):
+    payload = rnd(99, 5000)
+    calls = []
+
+    class Resp:
+        def __init__(self, data, status):
+            self.data, self.status, self.pos = data, status, 0
+
+        def read(self, n):
+            b = self.data[self.pos:self.pos + n]
+            self.pos += len(b)
+            return b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake(req, timeout=0):
+        rng = req.get_header("Range")
+        calls.append(rng)
+        start = int(rng.split("=")[1].rstrip("-")) if rng else 0
+        return Resp(payload[start:], 206 if rng else 200)
+
+    monkeypatch.setattr(pm.urllib.request, "urlopen", fake)
+    dest = tmp_path / "x.gguf"
+    (tmp_path / "x.gguf.part").write_bytes(payload[:1200])
+    pm.download("https://example.invalid/x", str(dest), len(payload), log=lambda *_: None)
+    assert dest.read_bytes() == payload and calls == ["bytes=1200-"] and not (tmp_path / "x.gguf.part").exists()
+    pm.download("https://example.invalid/x", str(dest), len(payload), log=lambda *_: None)
+    assert len(calls) == 1  # already complete: skipped
+
+
+# ---------------------------------------------------------------- package_release
+def _fake_repo(tmp_path):
+    repo = tmp_path / "repo"  # no .git: the source archive takes the tree-walk path
+    (repo / "own" / "serve").mkdir(parents=True)
+    (repo / "own" / "serve" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    return repo
+
+
+def test_package_src_only_then_verify(tmp_path, monkeypatch, capsys):
+    repo = _fake_repo(tmp_path)
+    out = tmp_path / "dist"
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--repo", str(repo), "--out-dir", str(out), "--src-only"])
+    assert pr.main() == 0
+    assert (out / "ArcHitecture-core-v1.0.0-src.zip").is_file()
+    assert not list(out.glob("*-win-x64-*.zip"))
+    assert (out / "SHA256SUMS.txt").is_file() and (out / pr.MANIFEST).is_file()
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--out-dir", str(out), "--verify"])
+    assert pr.main() == 0
+    assert "VERIFY OK" in capsys.readouterr().out
+
+
+def test_package_verify_detects_tampered_archive(tmp_path, monkeypatch, capsys):
+    repo = _fake_repo(tmp_path)
+    out = tmp_path / "dist"
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--repo", str(repo), "--out-dir", str(out), "--src-only"])
+    assert pr.main() == 0
+    with open(out / "ArcHitecture-core-v1.0.0-src.zip", "ab") as f:
+        f.write(b"tampered")
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--out-dir", str(out), "--verify"])
+    assert pr.main() == 1
+    assert "FAIL" in capsys.readouterr().out
+
+
+def test_package_rejects_dummy_dll_in_build_dir(tmp_path, monkeypatch, capsys):
+    repo = _fake_repo(tmp_path)
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "dummy.dll").write_bytes(b"MZ not a real dll")
+    out = tmp_path / "dist"
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--repo", str(repo), "--build-dir", str(build),
+                                      "--out-dir", str(out)])
+    assert pr.main() == 1
+    assert "dll_count != 0" in capsys.readouterr().out
+    assert not list(out.glob("*-win-x64-*.zip"))
+
+
+# ---------------------------------------------------------------- Plan A (dual license) additions
+def test_bundle_files_include_lgpl_distribution_files():
+    for f in ("COPYING", "COPYING.LESSER", "NOTICE"):
+        assert f in pr.BUNDLE_FILES
+    assert pr.RELEASE_LICENSE == "LGPL-3.0-or-later AND MIT"
+
+
+def test_allowed_public_handle_does_not_whitelist_local_paths(tmp_path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    # built at runtime so this test file itself never contains a literal local path
+    bad = "C:" + chr(92) + "Users" + chr(92) + "rakutuki" + chr(92) + "Desktop" + chr(92) + "secret"
+    (repo / "a.py").write_text("# Origin: own (ArcHitecture)\nP = r'" + bad + "'\n", encoding="utf-8")
+    (repo / "b.py").write_text("# Origin: own (ArcHitecture)\n# Author: rakutuki\n", encoding="utf-8")
+    res = azd.audit(repo, None, [], skip_git_history=True, allowed_public_handles=["rakutuki"])
+    g8 = res["gates"]["G8_zero_pii_secrets"]
+    assert g8["status"] == "fail"
+    assert {(f["file"], f["kind"]) for f in g8["findings"]} == {("a.py", "win_user_path")}
+
+
+def test_allowed_public_handle_excluded_from_bare_word_pii(monkeypatch):
+    monkeypatch.setenv("USERNAME", "rakutuki")
+    monkeypatch.setenv("USER", "rakutuki")
+    assert not any(k == "env_user" for k, _ in azd.load_dynamic_pii(None, ["RakUtuki"]))
+    assert any(k == "env_user" for k, _ in azd.load_dynamic_pii(None, []))
+
+
+def test_dual_license_gate_g4_requires_files(tmp_path):
+    res = azd.audit(tmp_path, None, [], skip_git_history=True)
+    g4 = res["gates"]["G4_dual_license_complete"]
+    assert g4["status"] == "fail"
+    assert {f["file"] for f in g4["findings"] if f["kind"] == "missing_license_file"} >= {
+        "COPYING", "COPYING.LESSER", "LICENSE", "own/LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"}
