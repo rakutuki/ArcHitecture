@@ -1041,7 +1041,7 @@ inline bool should_inject_nan(const NanInjectConfig& cfg, long long window_1base
 
 inline std::string format_nonfinite_note(long long window_1based) {
     char buf[128];
-    std::snprintf(buf, sizeof buf, "strata verify: STRATA_NAN_INJECT: window %lld reported as non-finite\n",
+    std::snprintf(buf, sizeof buf, "architec verify: STRATA_NAN_INJECT: window %lld reported as non-finite\n",
                   window_1based);
     return std::string(buf);
 }

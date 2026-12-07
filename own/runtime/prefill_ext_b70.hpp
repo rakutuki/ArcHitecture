@@ -258,7 +258,7 @@ inline bool in_process_wait(std::future<bool>& run_fut, const std::string& store
 inline void hcw_engine_note(const char* what) {
     static std::atomic<bool> once{false};
     if (!once.exchange(true))
-        std::fprintf(stderr, "strata: prefill hc write: a half-layer took the engine path (%s)\n", what);
+        std::fprintf(stderr, "architec: prefill hc write: a half-layer took the engine path (%s)\n", what);
 }
 
 // ---- kernel dispatch decision helpers (MoE, prep, GDN)
@@ -309,7 +309,7 @@ inline int own_mode() {
 inline void gdn_path_line(const char* path, const char* why) {
     static std::atomic<bool> done{false};
     if (done.exchange(true)) return;
-    std::fprintf(stderr, "strata: gdn rec path: %s (%s)\n", path, why);
+    std::fprintf(stderr, "architec: gdn rec path: %s (%s)\n", path, why);
 }
 
 inline bool gdn_conv_serial() {
@@ -332,7 +332,7 @@ inline bool gdn_lane_ok(bool keep_legacy_fallback, EuSimdOkFn&& eu_simd_ge16, Bu
     if (!eu_simd_ge16()) return false;
     if (buildable()) return true;
     if (!keep_legacy_fallback) {
-        std::fprintf(stderr, "strata: the GPU does not build the DeltaNet recurrence with the large register file: the prompt "
+        std::fprintf(stderr, "architec: the GPU does not build the DeltaNet recurrence with the large register file: the prompt "
                              "path has no work-group kernel (STRATA_KEEP_LEGACY_FALLBACK=0)\n");
     }
     return false;

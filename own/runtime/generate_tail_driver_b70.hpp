@@ -115,7 +115,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         [[maybe_unused]] auto& hit_fn = std::get<65>(tail_vars_);
         [[maybe_unused]] auto& pool_user = std::get<66>(tail_vars_);
         [[maybe_unused]] auto& gr = std::get<67>(tail_vars_);
-    std::fprintf(stderr, "strata generate: session is up (engine %s)\n", Ops::engine_version());
+    std::fprintf(stderr, "architec generate: session is up (engine %s)\n", Ops::engine_version());
     auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())
             return Ops::core_lm_head(wt, g, ss.block, d_logits, stream, err);
@@ -124,7 +124,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     };
     float* d_emb = nullptr;
     if (!Ops::gpu_alloc_device(&d_emb, (size_t) g.n_embd * 4)) {
-        std::fprintf(stderr, "strata generate: the embedding buffer failed\n");
+        std::fprintf(stderr, "architec generate: the embedding buffer failed\n");
         return 1;
     }
     // **`sample_tokens` TAKES DEVICE POINTERS.**  It is a kernel launch; `logits` and `out` are both read and
@@ -133,7 +133,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     // illegal access on a weight plane.  Nothing in the parameter names said device.
     int* d_next = nullptr;
     if (!Ops::gpu_alloc_device(&d_next, sizeof(int))) {
-        std::fprintf(stderr, "strata generate: the sampler output buffer failed\n");
+        std::fprintf(stderr, "architec generate: the sampler output buffer failed\n");
         return 1;
     }
 
@@ -144,7 +144,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     void* token_stream = o.stream_token ? main_cs : nullptr;
     auto put_input = [&](int64_t tok, int64_t pos) -> bool {
         if (!Ops::core_embed_row(wt, g, tok, d_emb, token_stream, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return false;
         }
         if (pos == 0) {
@@ -152,7 +152,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         } else {
             for (int64_t c = 0; c < g.hc; ++c)
                 if (!Ops::gpu_copy_async(ss.R + (size_t) c * g.n_embd, d_emb, (size_t) g.n_embd * 4, token_stream)) {
-                    std::fprintf(stderr, "strata generate: the residual broadcast failed\n");
+                    std::fprintf(stderr, "architec generate: the residual broadcast failed\n");
                     return false;
                 }
         }
@@ -169,9 +169,9 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     // per request instead
     if (!o.serve) {
         if (sp.greedy || sp.temperature <= 0.0f)
-            std::fprintf(stderr, "strata generate: sampling greedy\n");
+            std::fprintf(stderr, "architec generate: sampling greedy\n");
         else
-            std::fprintf(stderr, "strata generate: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
+            std::fprintf(stderr, "architec generate: sampling temperature=%g top_k=%d top_p=%g seed=%llu\n",
                          (double) sp.temperature, sp.top_k > 0 && sp.top_k < 64 ? sp.top_k : 64, (double) sp.top_p,
                          (unsigned long long) sp.seed);
     }
@@ -183,12 +183,12 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     const int64_t dump_positions = (int64_t) o.tokens.size() - 1 - dump_first + o.max_new;
     if (!o.dump_logits.empty()) {
         if (dump_positions > INT32_MAX || n_vocab > INT32_MAX) {
-            std::fprintf(stderr, "strata generate: logits dump dimensions exceed int32\n");
+            std::fprintf(stderr, "architec generate: logits dump dimensions exceed int32\n");
             return 2;
         }
         dump = std::fopen(o.dump_logits.c_str(), "wb");
         if (dump == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_logits.c_str());
+            std::fprintf(stderr, "architec generate: cannot write %s\n", o.dump_logits.c_str());
             return 1;
         }
         // **THE COUNT IS `n_prompt - 1 + max_new`, NOT `n_prompt + max_new`.**  The loop writes one row per
@@ -201,7 +201,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         const int32_t n_rows = (int32_t) Ops::program_logits_selection_row_count(dump_positions, o.logits_stride);
         const int32_t hdr[2] = {(int32_t) n_vocab, n_rows};
         if (std::fwrite(hdr, sizeof hdr, 1, dump) != 1) {
-            std::fprintf(stderr, "strata generate: cannot write logits header\n");
+            std::fprintf(stderr, "architec generate: cannot write logits header\n");
             std::fclose(dump);
             return 1;
         }
@@ -219,11 +219,11 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         layer_dump_file.reset(std::fopen(o.dump_layers.c_str(), "wb"));
         layer_dump = layer_dump_file.get();
         if (layer_dump == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_layers.c_str());
+            std::fprintf(stderr, "architec generate: cannot write %s\n", o.dump_layers.c_str());
             return 1;
         }
         if (!Ops::gpu_alloc_host((void**) &layer_stage, layer_floats * sizeof(float))) {
-            std::fprintf(stderr, "strata generate: cannot pin the layer-dump staging buffer\n");
+            std::fprintf(stderr, "architec generate: cannot pin the layer-dump staging buffer\n");
             return 1;
         }
     }
@@ -339,7 +339,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     // passing a default-constructed one is an error rather than a fallback.  (It was, and the guard caught it -
     // which is the point of the guard.)  One allocation at setup either way.
     if (!loop_scratch.init((size_t) K * g.n_embd * 4, err)) {
-        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        std::fprintf(stderr, "architec generate: %s\n", err.c_str());
         return 1;
     }
     // Plan v0.3 P3: the whole token as ONE graph whenever nothing needs a host step between the ring and post[l]
@@ -467,7 +467,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         if (!Ops::gpu_alloc_device((void**) &d_res, host_res.size() * sizeof(int32_t)) ||
             !Ops::gpu_alloc_device((void**) &d_hit_count, sizeof(int32_t)) ||
             !Ops::gpu_copy(d_res, host_res.data(), host_res.size() * sizeof(int32_t))) {
-            std::fprintf(stderr, "strata generate: the device residency table could not be staged\n");
+            std::fprintf(stderr, "architec generate: the device residency table could not be staged\n");
             return 1;
         }
         thits.d_res = d_res;
@@ -484,7 +484,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
                     if (host_res[i] != Ops::core_kNotResident)
                         released += srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
             if (released > 0)
-                std::fprintf(stderr, "strata generate: expert arena: %.2f GiB of VRAM-held experts handed back to the OS\n",
+                std::fprintf(stderr, "architec generate: expert arena: %.2f GiB of VRAM-held experts handed back to the OS\n",
                              (double) released / (1024.0 * 1024.0 * 1024.0));
             if (!arena_src.is_own_pager())
                 for (size_t i = 0; i < host_res.size(); ++i)
@@ -516,14 +516,14 @@ inline int run_generate_tail(Vars&& tail_vars_) {
             const bool async_pin = o.serve && [] { const char* v = std::getenv("STRATA_OWN_HOST_PIN_ASYNC"); return !(v != nullptr && v[0] == '0'); }();
             arena_src.apply_host_pin_budget(ranked_non_vram, (uint64_t) (std::max(0.0, budget_gib) * 1073741824.0),
                                             (uint64_t) (std::max(0.0, headroom_gib) * 1073741824.0), locked, summary, async_pin);
-            std::fprintf(stderr, "strata generate: own host pin (post-prefill, %s): %s\n", async_pin ? "async" : "sync", summary.c_str());
+            std::fprintf(stderr, "architec generate: own host pin (post-prefill, %s): %s\n", async_pin ? "async" : "sync", summary.c_str());
             startup_chrono.mark("host_pin");
         }
         for (auto& st : stages) {   // layer split across GPUs: the same table on every device
             const core_OnDevice on(st->dev);
             if (!Ops::gpu_alloc_device((void**) &st->d_res, host_res.size() * sizeof(int32_t)) ||
                 !Ops::gpu_copy(st->d_res, host_res.data(), host_res.size() * sizeof(int32_t))) {
-                std::fprintf(stderr, "strata generate: layer split: CUDA%d residency table failed\n", st->dev);
+                std::fprintf(stderr, "architec generate: layer split: CUDA%d residency table failed\n", st->dev);
                 return 1;
             }
         }
@@ -537,17 +537,17 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         thits.scratch = drive.d.hit_scratch;
         thits.hit_out = drive.d.hit_out;
         drive.d.host_res = host_res.data();
-        std::fprintf(stderr, "strata generate: token graph hit path: %lld resident experts, decided on the device\n",
+        std::fprintf(stderr, "architec generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
     }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack) {
         if (!Ops::core_session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
                                                  tgraph, err, thits.on() ? &thits : nullptr)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: token graph captured (48 layers, one launch per token)\n");
+        std::fprintf(stderr, "architec generate: token graph captured (48 layers, one launch per token)\n");
     }
 
     // ================================ WHERE THE HOST TERM GOES, PER TOKEN ================================
@@ -662,7 +662,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         in.resident_bytes = in.complement_ready ? src.resident_bytes() : 0;
         const archi_own::batch_sched_b70::BigChunkResult r = archi_own::batch_sched_b70::plan_big_chunk(in);
         if (r.fits) return true;
-        std::fprintf(stderr, "strata generate: prompt chunks of %lld tokens not taken: they would hold %llu MiB more "
+        std::fprintf(stderr, "architec generate: prompt chunks of %lld tokens not taken: they would hold %llu MiB more "
                              "in RAM during a prompt, and %llu MiB is available for %llu MiB of resident experts plus "
                              "that (#2090; STRATA_BIG_CHUNK=1 takes them anyway)\n", (long long) c,
                      (unsigned long long) (r.extra >> 20), (unsigned long long) (hm.available >> 20),
@@ -720,7 +720,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     // adapt_tick); STRATA_PIPELINE_ADAPT_ASYNC=0 keeps the blocking tier beside it instead (upstream 13eee452).
     auto adapt_async_off = [&](const char* why) {
         if (o.adapt_async > 0)
-            std::fprintf(stderr, "strata generate: --adapt-async 1 is off (%s): the blocking adaptive tier\n", why);
+            std::fprintf(stderr, "architec generate: --adapt-async 1 is off (%s): the blocking adaptive tier\n", why);
         o.adapt_async = 0;
     };
     if (o.adapt_async) {
@@ -790,12 +790,12 @@ inline int run_generate_tail(Vars&& tail_vars_) {
                                       stages.empty() ? &profile : &profile_all)) {
             // upstream #403 / #467: a RAM copy that cannot be made is not a reason to stop - the experts it would have
             // held are read from the files like the ones outside it (pin_cache_complement leaves nothing half-built)
-            std::fprintf(stderr, "strata generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
+            std::fprintf(stderr, "architec generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
                                  "GPU does not hold are read from the model files through the OS file cache "
                                  "(--mmap-experts), which is slower when the RAM cannot keep them\n", err.c_str());
         } else {
             if (o.adapt_every > 0 && o.adapt_swaps > 0 && !src.reserve_exchanges(o.adapt_swaps, err)) {
-                std::fprintf(stderr, "strata generate: CPU expert residency: %s\n", err.c_str()); return 1;
+                std::fprintf(stderr, "architec generate: CPU expert residency: %s\n", err.c_str()); return 1;
             }
             // --adapt-async: twice the exchange buffers of a round (a_cap below) - the second half bounces the copies in
             // whose source is not page-locked (an asynchronous copy instead of the driver's staged, synchronous one);
@@ -810,13 +810,13 @@ inline int run_generate_tail(Vars&& tail_vars_) {
             // Said, never capped: --prefill is the user's, and with the RAM for them it is the faster one (+21-35%).
             if (lend_from >= 0 && o.prefill_chunk > 8192 && xcache.slots() > lend_from &&
                 src.resident_lent_slots() < xcache.slots() - lend_from)
-                std::fprintf(stderr, "strata generate: WARNING: a prompt chunk of %lld tokens lends %lld cache slots to the "
+                std::fprintf(stderr, "architec generate: WARNING: a prompt chunk of %lld tokens lends %lld cache slots to the "
                                      "prompt path, but only %lld of their experts fit in RAM: the others are read from the "
                                      "SSD on every chunk, and prompts can read ~3x slower than with --prefill auto (#669). "
                                      "A smaller --prefill, or auto, keeps them all in RAM\n",
                              (long long) o.prefill_chunk, (long long) (xcache.slots() - lend_from),
                              (long long) src.resident_lent_slots());
-            std::fprintf(stderr, "strata generate: resident CPU experts: %.2f GiB, %lld experts\n",
+            std::fprintf(stderr, "architec generate: resident CPU experts: %.2f GiB, %lld experts\n",
                          (double) src.resident_bytes() / 1073741824.0, (long long) src.resident_count());
             Ops::mem_mark("the resident experts");
             startup_chrono.mark("resident");
@@ -829,7 +829,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     // decoded 16.1-16.2 tok/s, min-p 17.0; at 1K 26.0-26.3 against 26.1.
     if (!o.spec_window_given && o.spec_window == "auto" && srcp == &src && !src.complement_ready()) {
         o.spec_window = "min-p";
-        std::fprintf(stderr, "strata generate: the verify window takes the min-p rule (the experts are read from the "
+        std::fprintf(stderr, "architec generate: the verify window takes the min-p rule (the experts are read from the "
                              "files; --spec-window auto keeps the measured costs)\n");
     }
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)

@@ -127,7 +127,7 @@ class KeepAwake:
             return None
         import atexit
         atexit.register(ka.close)
-        say("[strata] prevent_sleep: keeping Windows awake while a request runs", flush=True)
+        say("[architec] prevent_sleep: keeping Windows awake while a request runs", flush=True)
         return ka
 
     def _loop(self):

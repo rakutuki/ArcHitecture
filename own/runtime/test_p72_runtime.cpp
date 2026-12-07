@@ -2131,7 +2131,7 @@ void test_cli() {
         g_hook_log.clear();
         cli::Options p;
         r = parse({"strata", "--aux-cpus", "bad", "--prefill-cpu-share", "1"}, p, t, s, hooks);   // the error stops the loop
-        CHECK(r.status == Status::error && r.exit_code == 2 && r.error_message == "strata generate: bad aux spec");
+        CHECK(r.status == Status::error && r.exit_code == 2 && r.error_message == "architec generate: bad aux spec");
         CHECK((g_hook_log == std::vector<std::string>{"aux:bad"}));
         g_hook_log.clear();
         r = parse({"strata", "--aux-cpus"}, p, t, s, hooks);   // no value: the hook is not called

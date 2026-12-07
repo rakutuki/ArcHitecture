@@ -251,7 +251,7 @@ bool draft_profile_env() {
     static const bool on = [] {
         if (std::getenv("STRATA_DRAFT_PROFILE") == nullptr) return false;
         if (!Ops::gpu_stamp_available()) {
-            std::fprintf(stderr, "strata draft: STRATA_DRAFT_PROFILE needs a device-scope clock; the stage profile is off\n");
+            std::fprintf(stderr, "architec draft: STRATA_DRAFT_PROFILE needs a device-scope clock; the stage profile is off\n");
             return false;
         }
         return true;
@@ -540,7 +540,7 @@ bool load(Self<Ops, Tensors>& self, const std::string& rt_dir, const typename Op
     if (!Ops::alloc_device(&self.state_arena, sb)) { err = "mtp: the K/V state does not fit"; return false; }
     if (Ops::qsa_state_init(g, max_cells, self.state_arena, self.st, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
         if (self.st.kv_mode == 0) { err = "mtp: state init failed"; return false; }
-        std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
+        std::fprintf(stderr, "architec mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
         Ops::free(self.state_arena);
         self.st = typename Ops::QsaState{};
         ring = -1;   // fully resident
@@ -629,10 +629,10 @@ bool load(Self<Ops, Tensors>& self, const std::string& rt_dir, const typename Op
     }
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     if (shared != nullptr)
-        std::fprintf(stderr, "strata mtp: shared draft weights, %.0f MiB of private state and buffers\n",
+        std::fprintf(stderr, "architec mtp: shared draft weights, %.0f MiB of private state and buffers\n",
                      (double) self.vram / 1048576.0);
     else
-        std::fprintf(stderr, "strata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in "
+        std::fprintf(stderr, "architec mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in "
                              "%.2f s (%.0f MiB/s)\n",
                      (double) self.vram / 1048576.0, (double) g.n_expert * Ops::kBlob / 1048576.0,
                      (double) self.tensors.back().off / 1048576.0, files_s,
@@ -676,7 +676,7 @@ bool setup_coupled(Self<Ops, Tensors>& self, std::string& err) {
     const int64_t nv = self.dhead != nullptr ? self.n_dvocab : self.n_vocab;
     const size_t scratch = Ops::coupled_draft_scratch_bytes((int) nv);
     if (scratch == 0) {
-        std::fprintf(stderr, "strata mtp: STRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
+        std::fprintf(stderr, "architec mtp: STRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
                              "argmax drafts\n", (long long) nv);
         return true;
     }
@@ -707,7 +707,7 @@ bool setup_coupled(Self<Ops, Tensors>& self, std::string& err) {
         return false;
     }
     self.coupled_ok = true;
-    std::fprintf(stderr, "strata mtp: coupled draft sampling on (STRATA_SPEC_COUPLED): sampled requests draft with the "
+    std::fprintf(stderr, "architec mtp: coupled draft sampling on (STRATA_SPEC_COUPLED): sampled requests draft with the "
                          "target's chain and Philox draw over %lld tokens\n", (long long) nv);
     return true;
 }
@@ -768,7 +768,7 @@ bool bind(Self<Ops, Tensors>& self, const typename Ops::WeightTable& wt, const t
             Ops::gather_rows((const uint8_t*) head->weights(), row_bytes, self.dvocab, self.n_dvocab, self.dhead, nullptr);
             Ops::device_sync();
             self.vram += (uint64_t) (self.n_dvocab * row_bytes) + raw.size();
-            std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) self.n_dvocab,
+            std::fprintf(stderr, "architec mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) self.n_dvocab,
                          (double) (self.n_dvocab * row_bytes) / 1048576.0);
         }
     }

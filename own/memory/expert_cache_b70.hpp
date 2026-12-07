@@ -326,7 +326,7 @@ public:
                     std::vector<uint64_t> off((size_t) n_slots + 1, 0);
                     for (size_t i = 0; i < (size_t) n_slots; ++i) off[i + 1] = off[i] + (uint64_t) blob_bytes;
                     if (alloc_pieces(off, piece, true, &fitted, err)) {
-                        std::fprintf(stderr, "strata: expert cache: the one allocation of %lld MiB was refused; %lld slots "
+                        std::fprintf(stderr, "architec: expert cache: the one allocation of %lld MiB was refused; %lld slots "
                                              "(%lld MiB) taken in pieces instead\n",
                                      (long long) (want >> 20), (long long) fitted,
                                      (long long) (slot_end(fitted) >> 20));
@@ -489,7 +489,7 @@ public:
             const uint64_t piece = std::min(std::max<uint64_t>(want / 8, 256u << 20), max_alloc());
             int64_t fitted = 0;
             if (alloc_refused_ && want > piece && alloc_pieces(off, piece, true, &fitted, err)) {
-                std::fprintf(stderr, "strata: expert cache: the one allocation of %lld MiB was refused; %lld slots "
+                std::fprintf(stderr, "architec: expert cache: the one allocation of %lld MiB was refused; %lld slots "
                                      "(%lld MiB) taken in pieces instead\n",
                              (long long) (want >> 20), (long long) fitted, (long long) (slot_end(fitted) >> 20));
                 start_tables(fitted, n_layers, n_expert, mx);   // seeds the layers' cursors on these slots (#369)

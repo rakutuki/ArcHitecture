@@ -12,7 +12,7 @@
 // 362 rows an expert), so the policy returns those answers and the timing is skipped.  Each function returns nullopt
 // - "run the timing as before" - when:
 //   * STRATA_OWN_STARTUP_POLICY=0 (the whole policy is off), or
-//   * the device is not an Arc Pro B70, or
+//   * the device is not an Arc Pro B70 (or ARCHI_FORCE_GENERIC_GPU=1), or
 //   * the operator fixed the thing by its own environment variable (the variable always wins), or
 //   * the shape / type is not the one the answer was measured on.
 #pragma once
@@ -51,8 +51,30 @@ inline bool contains_ci(std::string_view hay, std::string_view needle) {
 }  // namespace detail
 
 /// "Intel(R) Arc(TM) Pro B70 Graphics": the name holds "intel" and "b70" (case-insensitive).
+/// ARCHI_FORCE_GENERIC_GPU=1: treat every GPU (a B70 too) as an unknown device, so the dynamic-probe path of an Arc Pro
+/// B65 (or any other card) can be exercised on a B70.
+inline bool force_generic_gpu() {
+    const char* v = std::getenv("ARCHI_FORCE_GENERIC_GPU");
+    return v != nullptr && v[0] == '1';
+}
+
+/// "Intel(R) Arc(TM) Pro B65 Graphics": the name holds "intel" and "b65" (case-insensitive).  Not given the B70's fixed
+/// start-up answers: it takes the dynamic probes plus the CU-count auto-scaling already in the engine.
+inline bool is_arc_pro_b65(std::string_view device_name) {
+    return detail::contains_ci(device_name, "intel") && detail::contains_ci(device_name, "b65");
+}
+
 inline bool is_arc_pro_b70(std::string_view device_name) {
+    if (force_generic_gpu()) return false;
     return detail::contains_ci(device_name, "intel") && detail::contains_ci(device_name, "b70");
+}
+
+/// "b70-fast" | "b65-compat" | "generic-probe" | "generic-probe-forced" (diagnostic log only).
+inline const char* gpu_profile_name(std::string_view device_name) {
+    if (force_generic_gpu()) return "generic-probe-forced";
+    if (is_arc_pro_b70(device_name)) return "b70-fast";
+    if (is_arc_pro_b65(device_name)) return "b65-compat";
+    return "generic-probe";
 }
 
 /// ggml type ids of the shapes the 362 was measured on (gguf_reader.hpp).
@@ -224,6 +246,10 @@ private:
     std::vector<std::pair<std::string, double>> marks_;
 };
 
+/// Engine log prefixes of the start-up timing lines (Phase 30 Track B: "architec:"; log parsers also accept the old strata-form).
+inline constexpr const char* kStartupTimingPrefix = "architec: startup_timing_ms:";
+inline constexpr const char* kGpuInitDetailPrefix = "architec: gpu_init_detail_ms:";
+
 /// Start-up phase timer: names and milliseconds, one stderr line.  Never writes to stdout.  Not thread-safe (one thread
 /// marks); a local object, no static state.
 class StartupChrono {
@@ -241,9 +267,16 @@ public:
 
     double total_ms() const { return ms(t_begin_, clock::now()); }
 
-    /// "strata: startup_timing_ms: a=1.0 b=2.0 total=3.0\n" on stderr, flushed.
+    /// "architec: startup_timing_ms: a=1.0 b=2.0 total=3.0\n" on stderr, flushed.
     void emit_stderr() const {
-        std::string line = "strata: startup_timing_ms:";
+        const std::string line = format_line();
+        std::fputs(line.c_str(), stderr);
+        std::fflush(stderr);
+    }
+
+    /// The line emit_stderr writes: kStartupTimingPrefix, " label=ms" per phase, " total=ms\n".
+    std::string format_line() const {
+        std::string line = kStartupTimingPrefix;
         char buf[96];
         for (const auto& p : phases_) {
             std::snprintf(buf, sizeof buf, " %s=%.1f", p.first.c_str(), p.second);
@@ -251,8 +284,7 @@ public:
         }
         std::snprintf(buf, sizeof buf, " total=%.1f\n", total_ms());
         line += buf;
-        std::fputs(line.c_str(), stderr);
-        std::fflush(stderr);
+        return line;
     }
 
 private:

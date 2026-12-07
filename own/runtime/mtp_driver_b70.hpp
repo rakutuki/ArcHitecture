@@ -97,12 +97,12 @@ inline void finish_round_stats(DraftStepStats& s, Clock::time_point sync_start, 
     ++s.rounds;
     if (s.rounds % 64 != 0) return;
     const double r = (double) s.rounds;
-    std::fprintf(stderr, "strata draft steps: %lld rounds, per round: staging %.3f ms, round graph %.3f ms (max %.3f), "
+    std::fprintf(stderr, "architec draft steps: %lld rounds, per round: staging %.3f ms, round graph %.3f ms (max %.3f), "
                          "%.2f further steps x %.3f ms (max %.3f), final sync %.3f ms, call %.3f ms\n",
                  s.rounds, s.stage / r, s.round / r, s.round_max, s.steps / r,
                  s.steps ? s.step / (double) s.steps : 0.0, s.step_max, s.sync / r, s.total / r);
     const double sn = s.steps ? (double) s.steps : 1.0;
-    std::fprintf(stderr, "strata draft host split: %lld rounds, round: launch %.3f ms, idle+ple %.3f ms; step: launch %.3f ms, "
+    std::fprintf(stderr, "architec draft host split: %lld rounds, round: launch %.3f ms, idle+ple %.3f ms; step: launch %.3f ms, "
                          "idle+ple %.3f ms\n", s.rounds, s.r_launch / r, s.r_ple / r, s.s_launch / sn, s.s_ple / sn);
     s = DraftStepStats{};
 }
@@ -122,7 +122,7 @@ inline void dp_accumulate(const unsigned long long* st, DpSum& a) {
 }
 inline void dp_report(DpSum& a, int k) {   // k: 0 round, 1 step
     if (a.n == 0) return;
-    std::fprintf(stderr, "strata draft GPU stages, %s (M ticks, mean over %lld %s):", k == 0 ? "round" : "step", a.n,
+    std::fprintf(stderr, "architec draft GPU stages, %s (M ticks, mean over %lld %s):", k == 0 ? "round" : "step", a.n,
                  k == 0 ? "rounds" : "steps");
     double tot = 0;
     for (int i = 1; i < kDpSec; ++i) { tot += a.d[i]; std::fprintf(stderr, " %s %.3f |", kDpNames[i], a.d[i] / 1e6 / (double) a.n); }

@@ -181,7 +181,7 @@ template <class Ckpt, class SessionState, class Geom, class Fn>
 inline bool checkpoint_io(const char* what, Ckpt&& c, SessionState&& ss, const Geom& g, Fn&& fn) {
     std::string error;
     if (fn(c, ss, g, error)) return true;
-    std::fprintf(stderr, "strata serve: checkpoint %s: %s\n", what, error.c_str());
+    std::fprintf(stderr, "architec serve: checkpoint %s: %s\n", what, error.c_str());
     return false;
 }
 

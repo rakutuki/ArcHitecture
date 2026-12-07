@@ -9,6 +9,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -27,6 +28,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <intrin.h>
 #endif
 
 namespace archi::launcher {
@@ -34,42 +36,116 @@ namespace archi::launcher {
 namespace fs = std::filesystem;
 
 enum class BuildPreset {
-    Zen5B70Release = 0,       // architec + architec-vision + architec-launcher (Release, icx + Ninja)
-    Zen5B70WithTests = 1,     // Full Release build + pure-MIT test suites
-    CpuOnlyTools = 2,         // architec-vision + architec-launcher (fast CPU-only build)
+    GenericX86_64V3Release = 0,    // ArcHitecture-H default: generic x86-64-v3 CPU + Arc Pro B70/B65 (architec + vision + launcher)
+    GenericX86_64V3WithTests = 1,  // generic x86-64-v3, every target + pure-MIT test suites
+    Zen5B70Release = 2,            // Zen 5 native (-march=native, AVX-512) + B70
+    Zen5B70WithTests = 3,          // Zen 5 native, every target + pure-MIT test suites
+    CpuOnlyTools = 4,              // architec-vision + architec-launcher (fast CPU-only build, generic x86-64-v3)
 };
+
+/// The order of the GUI preset drop-down (index 0 = default recommendation).
+inline constexpr std::array<BuildPreset, 5> kBuildPresetOrder = {
+    BuildPreset::GenericX86_64V3Release, BuildPreset::GenericX86_64V3WithTests, BuildPreset::Zen5B70Release,
+    BuildPreset::Zen5B70WithTests, BuildPreset::CpuOnlyTools};
+
+inline bool build_preset_is_zen5(BuildPreset p) {
+    return p == BuildPreset::Zen5B70Release || p == BuildPreset::Zen5B70WithTests;
+}
+inline bool build_preset_with_tests(BuildPreset p) {
+    return p == BuildPreset::GenericX86_64V3WithTests || p == BuildPreset::Zen5B70WithTests;
+}
+/// The CMake ARCHI_CPU_TARGET value a preset builds.
+inline const wchar_t* build_preset_cpu_target(BuildPreset p) {
+    return build_preset_is_zen5(p) ? L"zen5-b70-native" : L"generic-x86_64-v3";
+}
 
 inline std::wstring build_preset_id(BuildPreset p) {
     switch (p) {
+        case BuildPreset::GenericX86_64V3Release: return L"generic-x86_64-v3-release";
+        case BuildPreset::GenericX86_64V3WithTests: return L"generic-x86_64-v3-with-tests";
         case BuildPreset::Zen5B70Release: return L"zen5-b70-release";
         case BuildPreset::Zen5B70WithTests: return L"zen5-b70-with-tests";
         case BuildPreset::CpuOnlyTools: return L"vision-and-launcher-only";
     }
-    return L"zen5-b70-release";
+    return L"generic-x86_64-v3-release";
 }
 
 inline std::wstring build_preset_label(BuildPreset p) {
     switch (p) {
+        case BuildPreset::GenericX86_64V3Release:
+            return L"汎用 x86-64-v3 + Arc Pro B70/B65 Release (既定推奨: architec + vision + launcher)";
+        case BuildPreset::GenericX86_64V3WithTests:
+            return L"汎用 x86-64-v3 + Arc Pro B70/B65 全ターゲット + 純 MIT テスト (Release)";
         case BuildPreset::Zen5B70Release:
-            return L"Zen 5 + B70 本線 Release (architec + vision + launcher)";
+            return L"Zen 5 ネイティブ + B70 Release (AVX-512 全面, architec + vision + launcher)";
         case BuildPreset::Zen5B70WithTests:
-            return L"Zen 5 + B70 全ターゲット + 純 MIT テスト (Release)";
+            return L"Zen 5 ネイティブ + B70 全ターゲット + 純 MIT テスト (Release)";
         case BuildPreset::CpuOnlyTools:
             return L"CPU ツールのみ高速ビルド (vision + launcher)";
     }
-    return L"Zen 5 + B70 本線 Release";
+    return L"汎用 x86-64-v3 + Arc Pro B70/B65 Release";
 }
 
+/// Accepts the new ids and every older id ("zen5-b70-release", "with-tests", "full", "cpu-only", "tools", ...).
+/// Unknown / empty -> GenericX86_64V3Release (the ArcHitecture-H default).
 inline BuildPreset parse_build_preset(std::string_view s) {
     const std::string low = to_lower_ascii(s);
+    if (low == "generic-x86_64-v3-with-tests" || low == "generic-with-tests" || low == "generic-full") {
+        return BuildPreset::GenericX86_64V3WithTests;
+    }
     if (low == "zen5-b70-with-tests" || low == "with-tests" || low == "full") {
         return BuildPreset::Zen5B70WithTests;
+    }
+    if (low == "zen5-b70-release" || low == "zen5" || low == "zen5-b70" || low == "zen5-b70-native") {
+        return BuildPreset::Zen5B70Release;
     }
     if (low == "vision-and-launcher-only" || low == "cpu-only" || low == "tools") {
         return BuildPreset::CpuOnlyTools;
     }
-    return BuildPreset::Zen5B70Release;
+    return BuildPreset::GenericX86_64V3Release;
 }
+
+/// Host CPU class from the three CPUID/XCR0 facts: "AVX-512", "AVX2+AVX-VNNI", "AVX2 (x86-64-v3)", "pre-AVX2".
+inline std::string classify_cpu_isa(bool avx2, bool avxvnni, bool avx512) {
+    if (!avx2) return "pre-AVX2";
+    if (avx512) return "AVX-512";
+    if (avxvnni) return "AVX2+AVX-VNNI";
+    return "AVX2 (x86-64-v3)";
+}
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+#if defined(__clang__)
+__attribute__((target("xsave"), noinline))
+#endif
+inline unsigned long long read_xcr0_for_isa() { return _xgetbv(0); }
+
+inline std::string detect_cpu_isa() {
+    int x[4] = {0, 0, 0, 0};
+    __cpuidex(x, 0, 0);
+    if (x[0] < 7) return classify_cpu_isa(false, false, false);
+    __cpuidex(x, 1, 0);
+    const unsigned ecx1 = static_cast<unsigned>(x[2]);
+    // FMA (12), OSXSAVE (27), AVX (28), F16C (29)
+    if (!((ecx1 >> 12) & 1u) || !((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u) || !((ecx1 >> 29) & 1u))
+        return classify_cpu_isa(false, false, false);
+    const unsigned long long xcr0 = read_xcr0_for_isa();
+    if ((xcr0 & 0x6) != 0x6) return classify_cpu_isa(false, false, false);
+    __cpuidex(x, 7, 0);
+    const unsigned max_sub = static_cast<unsigned>(x[0]);
+    const unsigned ebx7 = static_cast<unsigned>(x[1]), ecx7 = static_cast<unsigned>(x[2]);
+    if (!((ebx7 >> 5) & 1u)) return classify_cpu_isa(false, false, false);
+    const bool avx512 = (xcr0 & 0xE6) == 0xE6 && ((ebx7 >> 16) & 1u) && ((ebx7 >> 30) & 1u) && ((ebx7 >> 31) & 1u) &&
+                        ((ecx7 >> 11) & 1u);
+    bool vnni = false;
+    if (max_sub >= 1) {
+        __cpuidex(x, 7, 1);
+        vnni = ((static_cast<unsigned>(x[0]) >> 4) & 1u) != 0;
+    }
+    return classify_cpu_isa(true, vnni, avx512);
+}
+#else
+inline std::string detect_cpu_isa() { return "unknown"; }
+#endif
 
 struct EnvironmentStatus {
     fs::path root_dir;
@@ -108,6 +184,9 @@ struct EnvironmentStatus {
     bool has_vs_build_tools = false;
     fs::path vs_install_dir;
 
+    // (5) Host CPU class (CPUID/XCR0): "AVX-512" | "AVX2+AVX-VNNI" | "AVX2 (x86-64-v3)" | "pre-AVX2"
+    std::string cpu_isa;
+
     bool ready_to_launch() const {
         return has_engine_exe && has_venv_python && has_server_py && has_config_file;
     }
@@ -120,6 +199,8 @@ struct EnvironmentStatus {
         return has_source_tree && has_cmake && has_ninja && (has_oneapi_setvars || has_vs_build_tools);
     }
 };
+
+using EnvironmentReport = EnvironmentStatus;
 
 inline std::wstring get_env_wide(const wchar_t* name) {
 #ifdef _WIN32
@@ -451,6 +532,7 @@ inline EnvironmentStatus detect_environment(
     EnvironmentStatus st;
     std::error_code ec;
     st.root_dir = root_dir.lexically_normal();
+    st.cpu_isa = detect_cpu_isa();
 
     // Source tree detection (root itself, or sibling ArcHitecture-core if running inside prod dir)
     if (fs::is_regular_file(st.root_dir / L"CMakeLists.txt", ec)) {
@@ -616,16 +698,17 @@ inline std::wstring build_offline_compile_cmdline(
         script += L"set \"PATH=" + env.ninja_exe.parent_path().wstring() + L";%PATH%\" && ";
     }
 
-    const bool with_tests = (preset == BuildPreset::Zen5B70WithTests);
+    const bool with_tests = build_preset_with_tests(preset);
     script += cmake_cmd + L" -S " + quote_win_arg(src.wstring()) +
               L" -B " + quote_win_arg(bdir.wstring()) +
               L" -G Ninja -DCMAKE_BUILD_TYPE=Release"
               L" -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx"
+              L" -DARCHI_CPU_TARGET=" + std::wstring(build_preset_cpu_target(preset)) +
               L" -DARCHI_BUILD_TESTS=" + std::wstring(with_tests ? L"ON" : L"OFF") +
               L" -DARCHI_BUILD_LAUNCHER=ON && ";
 
     script += cmake_cmd + L" --build " + quote_win_arg(bdir.wstring());
-    if (preset == BuildPreset::Zen5B70Release) {
+    if (preset == BuildPreset::GenericX86_64V3Release || preset == BuildPreset::Zen5B70Release) {
         script += L" --target architec architec-vision architec-launcher";
     } else if (preset == BuildPreset::CpuOnlyTools) {
         script += L" --target architec-vision architec-launcher";

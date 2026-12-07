@@ -101,7 +101,7 @@ bool elastic_pool_grow(ElasticPool& p,
         if (fresh.empty()) continue;
         if (!ops.range_map_range(p.range, c0, c1, take, ops.ctx)) {
             std::fprintf(stderr,
-                         "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
+                         "architec: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
                          fresh.size());
             return false;
         }
@@ -109,7 +109,7 @@ bool elastic_pool_grow(ElasticPool& p,
         for (const int64_t c : fresh) {
             if (!ops.gpu_memset(base + static_cast<uint64_t>(c) * G, 0, static_cast<size_t>(G), ops.ctx)) {
                 const char* msg = ops.gpu_last_error ? ops.gpu_last_error(ops.ctx) : "";
-                std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
+                std::fprintf(stderr, "architec: the elastic K/V could not clear a chunk: %s\n",
                              msg ? msg : "");
                 return false;
             }
@@ -146,7 +146,7 @@ bool elastic_pool_create_and_map(ElasticPoolRegistry& reg,
         !elastic_pool_grow<ChunkT>(*pool, init_cells, std::function<ChunkT()>(alloc_new), ops)) {
         if (pool->range && ops.range_destroy) ops.range_destroy(pool->range, ops.ctx);
         pool->range = nullptr;
-        std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
+        std::fprintf(stderr, "architec: the elastic K/V could not reserve or map its pools\n");
         return false;
     }
     out_base = ops.range_base(pool->range, ops.ctx);
@@ -702,7 +702,7 @@ uint64_t qsa_state_init_host(const ll::LayerGeometry& g,
             !init_ops.device_pointer(reinterpret_cast<void**>(&d), h, init_ops.ctx)) {
             if (p.mode == 1) {
                 std::fprintf(stderr,
-                             "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
+                             "architec: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
                              "(%.2f GiB pinned so far) - lower the context, or run without --kv-resident\n",
                              static_cast<double>(bytes) / 1073741824.0,
                              static_cast<double>(kv_host_bytes_acc) / 1073741824.0);

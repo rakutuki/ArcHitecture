@@ -141,7 +141,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         if (!own_pager_lazy && !(keep != nullptr && std::strcmp(keep, "keep") == 0) && O::core_detail_host_available_memory(hm) &&
             !O::core_detail_resident_pin_fits(need, 0, 8ull << 30, hm.available, why) &&
             hm.cgroup_limit >= need) {
-            std::fprintf(stderr, "strata generate: the expert arena needs %.2f GiB of RAM and %.0f GiB beside it, but "
+            std::fprintf(stderr, "architec generate: the expert arena needs %.2f GiB of RAM and %.0f GiB beside it, but "
                                  "%.2f GiB is available: starting as with --resident-experts (the experts the GPU does "
                                  "not hold in RAM as far as it has room, the rest from the model files; "
                                  "STRATA_ARENA_LOW_RAM=keep loads the whole arena anyway)\n",
@@ -159,17 +159,17 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         // upstream 3889344): each blob assembled from its gate, up and down slices when it is needed.
         if (native_pack && !std::ifstream(o.pack + "/experts.bin", std::ios::binary)) {
             if (o.native_preset.empty()) {
-                std::fprintf(stderr, "strata generate: --mmap-experts on the native pack %s without experts.bin needs "
+                std::fprintf(stderr, "architec generate: --mmap-experts on the native pack %s without experts.bin needs "
                                      "--native (the experts are read from the GGUF files)\n", o.pack.c_str());
                 return 2;
             }
             src.set_gguf(o.native_preset);
         }
         if (!src.open(o.pack, g.n_layers, g.n_expert, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: experts via mmap (--mmap-experts: %s, through the OS file cache)\n",
+        std::fprintf(stderr, "architec generate: experts via mmap (--mmap-experts: %s, through the OS file cache)\n",
                      src.gguf_mode() ? "the GGUF files in place" : "experts.bin");
         if (const char* v = std::getenv("STRATA_FETCH_THREADS")) {
             const long threads = std::strtol(v, nullptr, 10);
@@ -188,7 +188,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             const char* cv = std::getenv("STRATA_COLD_OVERLAP");
             const bool zc = cv != nullptr && cv[0] != '\0' ? std::strtol(cv, nullptr, 10) == 4 : src.gguf_mode();
             if (src.io_prefetch())
-                std::fprintf(stderr, "strata generate: file tier (Linux%s): %s, io prefetch with whole-blob preads on %s I/O "
+                std::fprintf(stderr, "architec generate: file tier (Linux%s): %s, io prefetch with whole-blob preads on %s I/O "
                                      "threads, the decode's read-ahead %s; off: STRATA_COLD_OVERLAP=0, "
                                      "STRATA_IO_PREFETCH=0, STRATA_IO_PF_GATE=0\n",
                              io_pf_default ? " defaults" : ", STRATA_IO_PREFETCH=1",
@@ -198,7 +198,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                              th != nullptr ? th : "8",
                              src.gate_on() ? "only while the page cache has room for it and it pays" : "always (STRATA_IO_PF_GATE=0)");
             else if (!io_pf_default)
-                std::fprintf(stderr, "strata generate: STRATA_IO_PREFETCH=1 is not available here (the Linux mapped file "
+                std::fprintf(stderr, "architec generate: STRATA_IO_PREFETCH=1 is not available here (the Linux mapped file "
                                      "tier only); the file tier reads as before\n");
         } else if (const char* sv = std::getenv("STRATA_IO_STATS"); sv != nullptr && std::strtol(sv, nullptr, 10) != 0) {
             src.set_io_stats(true);
@@ -212,14 +212,14 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             const bool arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, o.shared_expert_arena);
             O::gpu_pin_reserve_release_soft();
             if (!arena_ok) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
         }
         if (!arena_src.ram_warning().empty())   // #633: said before the load's numbers, which it explains
-            std::fprintf(stderr, "strata generate: WARNING: %s\n", arena_src.ram_warning().c_str());
-        std::fprintf(stderr, "strata generate: expert arena: %s\n", arena_src.note().c_str());
-        std::fprintf(stderr, "strata generate: loaded %.2f GiB at %.2f GiB/s\n",
+            std::fprintf(stderr, "architec generate: WARNING: %s\n", arena_src.ram_warning().c_str());
+        std::fprintf(stderr, "architec generate: expert arena: %s\n", arena_src.note().c_str());
+        std::fprintf(stderr, "architec generate: loaded %.2f GiB at %.2f GiB/s\n",
                      (double) O::kernels_cpu_expert_layout().total / (1024.0 * 1024 * 1024),
                      arena_src.load_gib_per_second());
         srcp = &arena_src;
@@ -229,7 +229,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     const bool cpu_split = o.batch_cpu_split[0] > 0 && multi_gpu && split_devs.size() == 1 && o.batch_groups > 1 &&
                            o.batch > 0;
     if (o.batch_cpu_split[0] > 0 && !cpu_split)
-        std::fprintf(stderr, "strata generate: --batch-cpu-split is off: it needs --batch with --batch-groups over a "
+        std::fprintf(stderr, "architec generate: --batch-cpu-split is off: it needs --batch with --batch-groups over a "
                              "layer split on two GPUs\n");
     const int pipe_n0 = cpu_split ? o.batch_cpu_split[0] : 0, pipe_n1 = cpu_split ? o.batch_cpu_split[1] : 0;
     {   // --aux-cpus / STRATA_AUX_CPUS: read the CPUs this process may use now, before any thread is pinned; the plan
@@ -239,13 +239,13 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             if (const char* e = std::getenv("STRATA_AUX_CPUS")) ac = e;
         std::string aerr;
         if (!O::aux_cpus_configure(ac, aerr)) {
-            std::fprintf(stderr, "strata generate: STRATA_AUX_CPUS: %s\n", aerr.c_str());
+            std::fprintf(stderr, "architec generate: STRATA_AUX_CPUS: %s\n", aerr.c_str());
             return 2;
         }
     }
     kernels_cpu_ExpertPool pool(pipe_n0 > 0 ? pipe_n0 : o.pool_workers, /*pin=*/true,
                                           /*host_works=*/!o.no_host_worker, /*first_core=*/0, o.pool_tasks);
-    std::fprintf(stderr, "strata generate: CPU pool tasks/phase: %d%s, participating threads: %d\n",
+    std::fprintf(stderr, "architec generate: CPU pool tasks/phase: %d%s, participating threads: %d\n",
                  o.pool_tasks ? o.pool_tasks : 3 * (pool.workers() + (pool.host_works() ? 1 : 0)),
                  o.pool_tasks ? " (capped by rows)" : " (automatic)",
                  pool.workers() + (pool.host_works() ? 1 : 0));
@@ -253,7 +253,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     if (pipe_n1 > 0) {
         pool1 = std::make_unique<kernels_cpu_ExpertPool>(pipe_n1, true, !o.no_host_worker, pipe_n0,
                                                                    o.pool_tasks);
-        std::fprintf(stderr, "strata generate: --batch-cpu-split (experimental): CPU experts in two pools, %d + %d "
+        std::fprintf(stderr, "architec generate: --batch-cpu-split (experimental): CPU experts in two pools, %d + %d "
                              "workers\n", pipe_n0, pipe_n1);
     }
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
@@ -273,7 +273,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                         : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64"
                         : !O::gpu_vmem_supported() ? "this GPU's runtime has no virtual memory" : nullptr;
         if (why != nullptr) {
-            std::fprintf(stderr, "strata generate: --vram-elastic is off: %s\n", why);
+            std::fprintf(stderr, "architec generate: --vram-elastic is off: %s\n", why);
             o.vram_elastic = false;
         } else {
             xcache.set_segment_bytes(o.vram_segment_mib << 20);
@@ -289,14 +289,14 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             profile = std::move(meta_prescan.profile);
             pslots = meta_prescan.profile_slots;
         } else if (!O::core_read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
         // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
         // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
         // every pair (issue #46: a card that holds more than the old 8,000 used to stop there), so it means auto.
         if (o.expert_cache == 0) o.expert_cache = -1;
-        std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
+        std::fprintf(stderr, "architec generate: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
     }
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
@@ -331,7 +331,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         const core_OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (const bool e = O::gpu_mem_info(&fb, &tb); !e)
-            std::fprintf(stderr, "strata generate: layer split: CUDA%d free memory: %s\n", dev < 0 ? 0 : dev,
+            std::fprintf(stderr, "architec generate: layer split: CUDA%d free memory: %s\n", dev < 0 ? 0 : dev,
                          O::gpu_last_error());
         const bool own = o.no_prefill_borrow || o.expert_profile.empty();
         const int64_t pf = o.prefill_chunk > 0 && own
@@ -343,7 +343,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     };
     for (size_t i = 0; i < split_at.size(); ++i)
         if (split_at[i] >= g.n_layers) {
-            std::fprintf(stderr, "strata generate: --layer-split: layer %lld is past the last (%lld)\n",
+            std::fprintf(stderr, "architec generate: --layer-split: layer %lld is past the last (%lld)\n",
                          (long long) split_at[i], (long long) (g.n_layers - 1));
             return 2;
         }
@@ -373,7 +373,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
         : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
     if (pipe_first > 0)
-        std::fprintf(stderr, "strata generate: --pipeline-windows %d: %lld MiB of CUDA0 kept out of the expert cache "
+        std::fprintf(stderr, "architec generate: --pipeline-windows %d: %lld MiB of CUDA0 kept out of the expert cache "
                              "(the second verifier%s)\n", o.pipeline_windows, (long long) (pipe_first >> 20),
                      o.pipeline_windows >= 2 ? ", the GDN snapshots" : "");
     if (o.expert_cache < 0) {
@@ -420,15 +420,15 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                 size_cache();
             }
             if (o.batch > 0)
-                std::fprintf(stderr, "strata generate: --batch %d: %d slots run - more leave the expert cache fewer "
+                std::fprintf(stderr, "architec generate: --batch %d: %d slots run - more leave the expert cache fewer "
                                      "than the %lld slots it needs (fewer requests at once: the config's "
                                      "\"parallel\", --batch)\n", batch_asked, o.batch, (long long) min_slots);
             else
-                std::fprintf(stderr, "strata generate: --batch is off: two slots leave the expert cache fewer than the "
+                std::fprintf(stderr, "architec generate: --batch is off: two slots leave the expert cache fewer than the "
                                      "%lld slots it needs\n", (long long) min_slots);
         }
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
-        std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
+        std::fprintf(stderr, "architec generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head; %lld MiB of it the matrix library's) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20),
                      (long long) (blas_bytes >> 20), o.expert_cache);
@@ -451,7 +451,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                 // not below the slots a working cache needs (s2 >= min_slots: r leaves them)
                 s2 = std::max<int64_t>(min_slots, s2);
                 if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
-                std::fprintf(stderr, "strata generate: expert cache auto: the %d MiB reserve leaves too few slots on "
+                std::fprintf(stderr, "architec generate: expert cache auto: the %d MiB reserve leaves too few slots on "
                                      "this card (a working cache needs %lld): a %d MiB reserve instead -> %lld slots\n",
                              o.vram_reserve_mib, (long long) min_slots, r, (long long) s2);
                 o.vram_reserve_mib = r;
@@ -471,7 +471,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                     ? ", a smaller --vram-reserve-mib (" + std::to_string(o.vram_reserve_mib) + " now; " +
                           std::to_string(kSmallReserveMib) + " is enough on a small card)"
                     : std::string();
-            std::fprintf(stderr, "strata generate: no VRAM is left for the expert cache: it needs at least %lld slots "
+            std::fprintf(stderr, "architec generate: no VRAM is left for the expert cache: it needs at least %lld slots "
                                  "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "
                                  "--max-context (the session, mostly its KV cache, takes %lld MiB at %lld tokens), "
                                  "--kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes "
@@ -489,7 +489,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + pipe_first;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) O::kernels_cpu_expert_layout().max_blob, 0);
         if (o.expert_cache > fit) {
-            std::fprintf(stderr, "strata generate: layer split: --expert-cache %d leaves no room for the prompt path's "
+            std::fprintf(stderr, "architec generate: layer split: --expert-cache %d leaves no room for the prompt path's "
                                  "buffers (%lld MiB) on CUDA0: %lld slots\n", o.expert_cache, (long long) prefill_mib,
                          (long long) fit);
             o.expert_cache = (int) fit;
@@ -498,7 +498,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     // the speculative loop and the serve path read the residency table, which an empty cache does not have: say so now,
     // before a long prompt is read for nothing (an 8 GB card at a 262K context, its KV cache in VRAM: four minutes)
     if (o.spec > 0 && o.expert_cache == 0) {
-        std::fprintf(stderr, "strata generate: --spec %d needs an expert cache, and this card has no VRAM left for one "
+        std::fprintf(stderr, "architec generate: --spec %d needs an expert cache, and this card has no VRAM left for one "
                              "(see above): stopping before the prompt\n", o.spec);
         return 2;
     }
@@ -529,7 +529,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             for (int64_t l = 0; l < g.n_layers; ++l)
                 for (int64_t k = 0; k < q; ++k) sized_slots.push_back((int64_t) lay.blob_bytes(l));
             o.expert_cache = (int) sized_slots.size();
-            std::fprintf(stderr, "strata generate: per-layer slots use each layer's blob: %d uniform slots "
+            std::fprintf(stderr, "architec generate: per-layer slots use each layer's blob: %d uniform slots "
                                  "(%.2f GiB) -> %d slots, %lld per layer (%.2f GiB)\n",
                          asked, (double) budget / 1073741824.0, o.expert_cache, (long long) q,
                          (double) ((uint64_t) q * per_layer_bytes) / 1073741824.0);
@@ -555,11 +555,11 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             archi_own::PlannerResult plan = archi_own::plan_expert_cache(pin);
             std::string perr;
             if (!archi_own::verify_plan(pin, plan, perr)) {
-                std::fprintf(stderr, "strata generate: own cache planner: plan rejected (%s); using the built-in sizing\n", perr.c_str());
+                std::fprintf(stderr, "architec generate: own cache planner: plan rejected (%s); using the built-in sizing\n", perr.c_str());
             } else {
                 sized_slots = std::move(plan.sized_slots);
                 o.expert_cache = (int) sized_slots.size();
-                std::fprintf(stderr, "strata generate: own cache planner: %zu slots (%.2f GiB), reserve %.0f MiB + headroom %lld MiB -> predicted free ~%.0f MiB\n",
+                std::fprintf(stderr, "architec generate: own cache planner: %zu slots (%.2f GiB), reserve %.0f MiB + headroom %lld MiB -> predicted free ~%.0f MiB\n",
                              sized_slots.size(), (double) plan.planned_vram_bytes / 1073741824.0, (double) pin.vram_reserve_bytes / 1048576.0,
                              headroom_mib, (double) plan.predicted_free_bytes / 1048576.0);
                 planned = true;
@@ -580,7 +580,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         // upstream #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an
         // explicit --expert-cache above it used to be cut with no word.  A warning only (the allocation is the same).
         if (!auto_cache && o.expert_cache > 0 && sized_slots.size() == profile.size() && (size_t) o.expert_cache > profile.size())
-            std::fprintf(stderr, "strata generate: WARNING: --expert-cache %d is more than the %zu pairs of the profile %s: "
+            std::fprintf(stderr, "architec generate: WARNING: --expert-cache %d is more than the %zu pairs of the profile %s: "
                                  "%zu slots (the profile is the ceiling on a native pack; a profile that ranks every "
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.c_str(), profile.size());
@@ -727,11 +727,11 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                     from = std::min<int64_t>(from, (int64_t) fb - (((int64_t) o.vram_reserve_mib << 20) + (64ll << 20)));
                 if (auto_cache && failed < 8 && shrink_to(from)) {
                     ++failed;
-                    std::fprintf(stderr, "strata generate: %s; trying a smaller expert cache: %d slots\n", err.c_str(),
+                    std::fprintf(stderr, "architec generate: %s; trying a smaller expert cache: %d slots\n", err.c_str(),
                                  o.expert_cache);
                     continue;
                 }
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
             if (!auto_cache || attempt - failed >= 6) break;
@@ -745,18 +745,18 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             int64_t give = want - (int64_t) free_b + (64ll << 20);
             if (free_b < ((size_t) 16 << 20)) give = std::max<int64_t>(give, xcache.bytes() / 4);
             const int64_t keep_bytes = xcache.bytes() - give;
-            std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (reserve %d MiB); "
+            std::fprintf(stderr, "architec generate: only %lld MiB free once the slots are written (reserve %d MiB); "
                                  "shrinking the expert cache\n", (long long) (free_b >> 20), o.vram_reserve_mib);
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
         }
         if (failed > 0 && o.expert_cache > 0)
-            std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
+            std::fprintf(stderr, "architec generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
     }
     if (o.expert_cache > 0) {
-        std::fprintf(stderr, "strata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
+        std::fprintf(stderr, "architec generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
         O::mem_mark("opening the expert cache");
         startup_chrono.mark("xcache_alloc");
@@ -769,7 +769,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         // forced on 2,557 tokens (bench/results/2026-09-27-cache-parity): 95-98% same top-1, and perplexity equal
         // (on - off = -0.005 +- 0.005 nats). Neither output is more correct than the other.
         std::fprintf(stderr,
-                     "strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
+                     "architec generate: the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
                      "                 so a reply can differ slightly from a run without the cache (same quality:\n"
                      "                 Strata's bench/results/2026-09-27-cache-parity).\n");
         if (o.expert_cache_per_layer) {
@@ -793,17 +793,17 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     xcache_preloader.stop();   // M7-8 (A3): joined before load_expert_cache touches borrowed slab
     const auto xcache_pre_res = xcache_preloader.result();
     if (xcache_pre_res.prefix > 0 || xcache_preloader.scratch_bytes_read() > 0)
-        std::fprintf(stderr, "strata: xcache_preload: %zu/%zu slots staged, %.1f MiB warmed\n",
+        std::fprintf(stderr, "architec: xcache_preload: %zu/%zu slots staged, %.1f MiB warmed\n",
                      xcache_pre_res.prefix, xcache_preloader.slots_planned(),
                      (double) xcache_preloader.scratch_bytes_read() / 1048576.0);
     const uint64_t startup_prewarmed_upto =
         same_view_pf.spans_prefetched() > 0 ? same_view_pf.max_prefetched_offset()
                                             : startup_prefetcher.max_prefetched_offset();
     if (startup_prefetcher.spans_prefetched() > 0)
-        std::fprintf(stderr, "strata: startup_prefetch: prewarmed %zu/%zu spans\n", startup_prefetcher.spans_prefetched(),
+        std::fprintf(stderr, "architec: startup_prefetch: prewarmed %zu/%zu spans\n", startup_prefetcher.spans_prefetched(),
                      startup_prefetcher.spans_total());
     if (same_view_pf.spans_prefetched() > 0)
-        std::fprintf(stderr, "strata: same_view_prefetch: prewarmed %zu/%zu spans\n", same_view_pf.spans_prefetched(),
+        std::fprintf(stderr, "architec: same_view_prefetch: prewarmed %zu/%zu spans\n", same_view_pf.spans_prefetched(),
                      same_view_pf.spans_total());
     int64_t prefilled = 0;
     if (!profile.empty() && srcp != nullptr) {
@@ -814,7 +814,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             const char* v = std::getenv("STRATA_FILL_AHEAD");
             fill_ahead = v == nullptr ? 256 : std::max<int64_t>(0, std::strtol(v, nullptr, 10));
             if (fill_ahead > 0 && !src.advise_pairs(profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
-            std::fprintf(stderr, "strata generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
+            std::fprintf(stderr, "architec generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
         const auto fill_t0 = std::chrono::steady_clock::now();
@@ -918,12 +918,12 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                               lstats.h2d_calls, cq_guard.st != nullptr ? 1 : 0, contig_order);
                 own_loader_tag = tag;
             } else {
-                std::fprintf(stderr, "strata generate: the own cache loader %s: the blocking fill\n",
+                std::fprintf(stderr, "architec generate: the own cache loader %s: the blocking fill\n",
                              status == cl::LoadStatus::Error ? "failed" : "is not available");
                 for (const cl::LoadItem& it : items) {   // the same slots, one by one (idempotent over a partial run)
                     const uint8_t* b = O::blob_to_copy(srcp, it.layer, it.expert, fill_tmp);
                     if (b == nullptr || !xcache.fill_slot_blocking(it.slot, b, err, (int64_t) it.bytes)) {
-                        std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
+                        std::fprintf(stderr, "architec generate: the profile fill failed at pair %lld: %s\n",
                                      (long long) prefilled, err.c_str());
                         return 1;
                     }
@@ -941,7 +941,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             const uint8_t* b = O::blob_to_copy(srcp, fb_pairs[(size_t) i].first, fb_pairs[(size_t) i].second, fill_tmp);
             if (b == nullptr || !xcache.fill_slot_blocking(slot, b, err,
                     (int64_t) O::kernels_cpu_expert_layout().blob_bytes(fb_pairs[(size_t) i].first))) {
-                std::fprintf(stderr, "strata generate: the profile fill failed at pair %lld: %s\n",
+                std::fprintf(stderr, "architec generate: the profile fill failed at pair %lld: %s\n",
                              (long long) i, err.c_str());
                 return 1;
             }
@@ -960,7 +960,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             for (int32_t sl = 0; sl < (int32_t) xcache.slots(); ++sl) {
                 if (!filled_bm[(size_t) sl]) {
                     if (!xcache.zero_slot(sl)) {
-                        std::fprintf(stderr, "strata generate: failed to zero unfilled expert cache slot %d\n", sl);
+                        std::fprintf(stderr, "architec generate: failed to zero unfilled expert cache slot %d\n", sl);
                         return 1;
                     }
                     ++zeroed_rem;
@@ -975,12 +975,12 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         if (prefilled > 0 && !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
                                 O::blob_to_copy(srcp, profile[0].first, profile[0].second, fill_tmp), err,
                                 (int64_t) O::kernels_cpu_expert_layout().blob_bytes(profile[0].first))) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
         O::mem_mark("the profile fill");
         startup_chrono.mark("xcache_prefill");
-        std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s)%s; "
+        std::fprintf(stderr, "architec generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s)%s; "
                              "slot 0 verified\n",
                      (long long) prefilled, (long long) want, fill_s,
                      fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0, own_loader_tag.c_str());
@@ -994,7 +994,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     // M7-6 (A2): the embedding table's background copy must be done before the first gather (the layer graphs, the
     // prompt path, the verify windows and the drafter all read it)
     if (!native_embed.wait_ready(err)) {
-        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        std::fprintf(stderr, "architec generate: %s\n", err.c_str());
         return 1;
     }
 
@@ -1012,7 +1012,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         // swaps copied from it as pageable memory (B70 + 4070, iq3_s: the swaps took 4.5 ms a window against 0.1).
         // LAYER SPLIT, same process only: one RAM expert region serves every stage
         if (st.dev != 0 && !srcp->register_on(st.dev, err))
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s; its copies from the arena are slower\n",
+            std::fprintf(stderr, "architec generate: layer split, CUDA%d: %s; its copies from the arena are slower\n",
                          st.dev, err.c_str());
         std::vector<int64_t> sized;
         int64_t used = 0;
@@ -1044,14 +1044,14 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                                      : st.cache.open((int64_t) sized.size(), g.n_layers, g.n_expert, (int64_t) lay.max_blob, err);
             if (stage_open || attempt >= 3) break;
             const size_t keep = sized.size() * 9 / 10;
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s; trying %zu of %zu slots "
+            std::fprintf(stderr, "architec generate: layer split, CUDA%d expert cache: %s; trying %zu of %zu slots "
                                  "(try %d of 3)\n", st.dev, err.c_str(), keep, sized.size(), attempt + 1);
             if (keep == 0) break;
             st.cache.close();
             sized.resize(keep);
         }
         if (!stage_open) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s\n", st.dev,
+            std::fprintf(stderr, "architec generate: layer split, CUDA%d expert cache: %s\n", st.dev,
                          sized.empty() ? ("no room (" + std::to_string(room >> 20) + " MiB left after the reserve; on a "
                                           "GPU without memory of its own the RAM the expert arena holds is gone)")
                                              .c_str()
@@ -1065,7 +1065,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             if (slot == O::core_kNotResident) break;
             const uint8_t* b = O::blob_to_copy(srcp, pr.first, pr.second, fill_tmp);
             if (b == nullptr || !st.cache.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first))) {
-                std::fprintf(stderr, "strata generate: layer split, CUDA%d profile fill failed at pair %lld: %s\n",
+                std::fprintf(stderr, "architec generate: layer split, CUDA%d profile fill failed at pair %lld: %s\n",
                              st.dev, (long long) filled, err.c_str());
                 return 1;
             }
@@ -1075,23 +1075,23 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         if (filled == 0 || !st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
                                                  O::blob_to_copy(srcp, st.profile[0].first, st.profile[0].second, fill_tmp), err,
                                                  (int64_t) lay.blob_bytes(st.profile[0].first))) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d expert cache: %s\n", st.dev,
+            std::fprintf(stderr, "architec generate: layer split, CUDA%d expert cache: %s\n", st.dev,
                          filled == 0 ? "nothing filled" : err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
+        std::fprintf(stderr, "architec generate: layer split: CUDA%d runs layers %lld-%lld, expert cache %lld slots "
                              "(%.2f GiB), %lld of its %zu profiled pairs; slot 0 verified\n",
                      st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
                      (long long) filled, st.profile.size());
     }
     if (multi_gpu)
-        std::fprintf(stderr, "strata generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
+        std::fprintf(stderr, "architec generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
 
     std::array<core_RemoteExperts, 3> remote_experts;
     const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
     if (o.expert_cache_remote[0] > 0) {
         if (o.expert_cache <= 0 || profile.empty() || o.no_pool) {
-            std::fprintf(stderr, "strata generate: remote experts need --expert-profile, "
+            std::fprintf(stderr, "architec generate: remote experts need --expert-profile, "
                                  "a CUDA0 expert cache and the expert pool\n");
             return 2;
         }
@@ -1113,7 +1113,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                 for (int64_t l = 0; l < g.n_layers; ++l)
                     if (!seen[(size_t) l * (size_t) g.n_expert + (size_t) e])
                         ranked.emplace_back((int32_t) l, (int32_t) e);
-            std::fprintf(stderr, "strata generate: remote ranking: %zu profiled pairs, "
+            std::fprintf(stderr, "architec generate: remote ranking: %zu profiled pairs, "
                                  "%zu other pairs to fill CUDA1..3\n", profile.size(), ranked.size() - profile.size());
         }
         std::array<std::vector<std::pair<int32_t, int32_t>>, 3> by_device;
@@ -1148,7 +1148,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                 by_device[(size_t) target].push_back(pair);
                 next = (target + 1) % devices;
             }
-            std::fprintf(stderr, "strata generate: remote ranks %s across %d CUDA devices\n",
+            std::fprintf(stderr, "architec generate: remote ranks %s across %d CUDA devices\n",
                          o.expert_cache_remote_placement == "layer" ? "grouped by layer" : "striped", devices);
         } else {
             by_device[0] = std::move(ranked);
@@ -1161,10 +1161,10 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
             if (!remote_experts[(size_t) r].open(remote_dev[r], o.expert_cache_remote[(size_t) r],
                      g.n_layers, g.n_expert, by_device[(size_t) r], xcache, *srcp, claimed, err)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
-            std::fprintf(stderr, "strata generate: CUDA%d: %lld additional experts, %.2f GiB; "
+            std::fprintf(stderr, "architec generate: CUDA%d: %lld additional experts, %.2f GiB; "
                                  "results return through pinned host rows\n", remote_dev[r],
                          (long long) remote_experts[(size_t) r].resident(), remote_experts[(size_t) r].gib());
         }
@@ -1204,9 +1204,9 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                 lookahead.set_depth((int) std::strtol(dv, nullptr, 10));
             else if (src.io_prefetch())
                 lookahead.set_depth(2);
-            std::fprintf(stderr, "strata generate: routing-aware prefetch of the file tier on (the next layer's router)\n");
+            std::fprintf(stderr, "architec generate: routing-aware prefetch of the file tier on (the next layer's router)\n");
         } else {
-            std::fprintf(stderr, "strata generate: routing-aware prefetch off (%s)\n",
+            std::fprintf(stderr, "architec generate: routing-aware prefetch off (%s)\n",
                          ok ? err.c_str() : "the routers are not BF16 in the arena");
             err.clear();
         }
@@ -1231,7 +1231,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             // every chunk, and the reason enabling the cache changed the tokens.
             !O::gpu_alloc_device((void**) &d_hit_q8_scale, (size_t) (g.n_embd / 32) * sizeof(float)) ||
             !O::gpu_alloc_device((void**) &d_hit_out, (size_t) K * g.n_embd * 4)) {
-            std::fprintf(stderr, "strata generate: the R4 hit path could not allocate its device buffers\n");
+            std::fprintf(stderr, "architec generate: the R4 hit path could not allocate its device buffers\n");
             return 1;
         }
         drive.d.cache = &xcache;
@@ -1251,7 +1251,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         drive.d.h_slot.resize((size_t) K);
         gpu_Event* hit_done = nullptr;
         if (!O::gpu_event_create(&hit_done)) {
-            std::fprintf(stderr, "strata generate: the hit path could not create its probe event\n");
+            std::fprintf(stderr, "architec generate: the hit path could not create its probe event\n");
             return 1;
         }
         drive.d.hit_done = (void*) hit_done;
@@ -1259,7 +1259,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         drive.d.h_dst.resize((size_t) K);
         O::mem_mark("the R4 hit path");
         startup_chrono.mark("hit_path");
-        std::fprintf(stderr, "strata generate: R4 hit path ON - resident experts are computed on the GPU\n");
+        std::fprintf(stderr, "architec generate: R4 hit path ON - resident experts are computed on the GPU\n");
     }
     // ---- P0.S8: the routing trace.  Only meaningful with the pool running, because the ids arrive through
     // the doorbell that the pool consumes - so `--no-pool` is refused rather than silently producing an empty
@@ -1269,13 +1269,13 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     // "every stage is free".  Refusing is the fix.
     if (o.stage_timing) {
         if (!o.no_capture) {
-            std::fprintf(stderr, "strata generate: --stage-timing records CUDA events inside the layer path, "
+            std::fprintf(stderr, "architec generate: --stage-timing records CUDA events inside the layer path, "
                                  "and an event record inside a stream capture is silently dropped. Pass "
                                  "--no-capture as well.\n");
             return 2;
         }
         if (!O::core_stage_timing_enable()) {
-            std::fprintf(stderr, "strata generate: stage_timing_enable failed\n");
+            std::fprintf(stderr, "architec generate: stage_timing_enable failed\n");
             return 1;
         }
         O::core_stage_timing_name(0, "gr_read (attn)");
@@ -1300,13 +1300,13 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     std::FILE* routing = nullptr;
     if (!o.dump_routing.empty()) {
         if (o.no_pool) {
-            std::fprintf(stderr, "strata generate: --dump-routing needs the expert pool; the routed ids reach "
+            std::fprintf(stderr, "architec generate: --dump-routing needs the expert pool; the routed ids reach "
                                  "the host through the doorbell the pool reads. Drop --no-pool.\n");
             return 2;
         }
         routing = std::fopen(o.dump_routing.c_str(), "wb");
         if (routing == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_routing.c_str());
+            std::fprintf(stderr, "architec generate: cannot write %s\n", o.dump_routing.c_str());
             return 1;
         }
         drive.routing = routing;
@@ -1317,11 +1317,11 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     core_HitFn hit_fn =
         (o.no_pool || o.expert_cache <= 0) ? nullptr : O::core_expert_hit_run;
     void* pool_user = o.no_pool ? nullptr : (void*) &drive;
-    std::fprintf(stderr, "strata generate: %d expert-pool workers%s%s\n", pool.workers(),
+    std::fprintf(stderr, "architec generate: %d expert-pool workers%s%s\n", pool.workers(),
                  pool.host_works() ? " + the host thread" : "",
                  o.no_pool ? " (UNUSED: --no-pool)" : "");
     if (const std::string where = pool.placement_line(); !where.empty())
-        std::fprintf(stderr, "strata generate: %s\n", where.c_str());
+        std::fprintf(stderr, "architec generate: %s\n", where.c_str());
     {   // --aux-cpus: the plan, now the workers' CPUs are known (the host takes the first physical core, as
         // SessionLoopScratch pins it); the threads that exist already (the GPU runtime's) move now when it is on, the
         // ones created later pin themselves (strata/platform/aux_cpus.hpp)
@@ -1349,7 +1349,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     core_SessionGraphs gr;
     if (!o.no_capture && !native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
         if (!O::core_session_capture(wt, g, ss, d_parts, gr, err, /*split=*/o.gpu_stages)) {
-            std::fprintf(stderr, "strata generate: session_capture: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: session_capture: %s\n", err.c_str());
             return 1;
         }
     }
@@ -1365,7 +1365,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     // Refusing is the fix.  `--no-pool` is the explicit way to say "I want the GPU-only floor".
     if (o.no_capture && !o.no_pool) {
         std::fprintf(stderr,
-                     "strata generate: --no-capture runs `session_token`, which has NO CPU expert pool hook, so "
+                     "architec generate: --no-capture runs `session_token`, which has NO CPU expert pool hook, so "
                      "the routed experts would silently contribute nothing. Pass --no-pool as well if the "
                      "GPU-only floor is what you want.\n");
         return 2;
@@ -1375,13 +1375,13 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     // than as a mistake.  `--no-capture` without `--no-pool` is already refused above, so this catches the pair.
     if (o.no_capture && !o.dump_layers.empty()) {
         std::fprintf(stderr,
-                     "strata generate: --dump-layers is written by `session_loop`; `--no-capture` runs "
+                     "architec generate: --dump-layers is written by `session_loop`; `--no-capture` runs "
                      "`session_token` instead, which never fills the staging buffer. Drop one of the two.\n");
         return 2;
     }
     if (o.no_capture && !o.dump_halves.empty()) {
         std::fprintf(stderr,
-                     "strata generate: --dump-halves is CAPTURED into the layer graphs, so it needs the "
+                     "architec generate: --dump-halves is CAPTURED into the layer graphs, so it needs the "
                      "captured path; `--no-capture` never records it. Drop one of the two.\n");
         return 2;
     }
@@ -1393,7 +1393,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         try {
             if (ts != nullptr) core_Verifier::tune_device(g, ts);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "strata generate: verify window tuning: %s\n", e.what());
+            std::fprintf(stderr, "architec generate: verify window tuning: %s\n", e.what());
             O::gpu_stream_destroy(ts);
             return 1;
         }

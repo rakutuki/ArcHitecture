@@ -173,7 +173,7 @@ inline int run_serve_mode(B& b) {
     auto& profile_loaded = b.profile_loaded; (void) profile_loaded;
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
-            std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
+            std::fprintf(stderr, "architec serve: needs --spec T and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
             return 2;
         }
@@ -182,7 +182,7 @@ inline int run_serve_mode(B& b) {
         // cache.  The parked and saved conversations carry the draft layer's K/V, so they are off without it.
         const bool use_mtp = !o.mtp.empty();
         if (!use_mtp && ((o.prompt_cache > 0 && o.conversation_cache_mib > 0) || !o.conversation_save.empty())) {
-            std::fprintf(stderr, "strata serve: without --mtp the conversation cache's parked conversations and "
+            std::fprintf(stderr, "architec serve: without --mtp the conversation cache's parked conversations and "
                                  "--conversation-save are off (a parked conversation carries the draft layer's K/V)\n");
             o.conversation_save.clear();
         }
@@ -200,7 +200,7 @@ inline int run_serve_mode(B& b) {
             srcp != nullptr && !multi_gpu && stages.empty() && o.batch <= 0 && !prefill_helpers.empty()) {
             prefill_helper_src = std::make_unique<typename O::RemotePrefillSourceT>(*srcp, prefill_helpers);
             prefill_src = prefill_helper_src.get();
-            std::fprintf(stderr, "strata serve: the prompt path reads the experts a helper cache holds from that "
+            std::fprintf(stderr, "architec serve: the prompt path reads the experts a helper cache holds from that "
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
         }
         typename O::PrefillT sp;
@@ -226,10 +226,10 @@ inline int run_serve_mode(B& b) {
             int64_t chunk = o.prefill_chunk;
             if (const int64_t k = plan_lend(chunk); k > 0) {
                 if (o.prefill_auto)
-                    std::fprintf(stderr, "strata serve: prompt chunk auto: %lld tokens%s\n", (long long) chunk,
+                    std::fprintf(stderr, "architec serve: prompt chunk auto: %lld tokens%s\n", (long long) chunk,
                                  O::prefill_group_cap() ? " (the int8 group scratch holds one group's rows)" : "");
                 else if (chunk != o.prefill_chunk)
-                    std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens so its buffers fit in the "
+                    std::fprintf(stderr, "architec serve: prompt chunk %lld -> %lld tokens so its buffers fit in the "
                                          "expert cache\n", (long long) o.prefill_chunk, (long long) chunk);
                 o.prefill_chunk = chunk;
                 lend_first = (int32_t) (xcache.slots() - k);
@@ -245,7 +245,7 @@ inline int run_serve_mode(B& b) {
                     if (kb + 128 <= ns && (!o.prefill_auto || kb * 100 <= lend_pct() * ns)) continue;
                     const std::string pct =
                         o.prefill_auto ? ", and lend at most " + std::to_string(lend_pct()) + "%" : "";
-                    std::fprintf(stderr, "strata serve: WARNING: prompt chunk %lld tokens, not %lld: CUDA%d (%s) has "
+                    std::fprintf(stderr, "architec serve: WARNING: prompt chunk %lld tokens, not %lld: CUDA%d (%s) has "
                                          "%lld expert-cache slots, and a %lld-token chunk borrows %lld of them (it "
                                          "must keep 128%s) - prompts read slower than on CUDA0 alone (upstream "
                                          "#448)\n",
@@ -260,10 +260,10 @@ inline int run_serve_mode(B& b) {
             o.prefill_chunk = 1024;       // #85: no expert cache at all (a full 8 GB card): small buffers of its own
         }
         if (borrow != nullptr)
-            std::fprintf(stderr, "strata serve: the prompt path borrows %lld cache slots (%.2f GiB)\n",
+            std::fprintf(stderr, "architec serve: the prompt path borrows %lld cache slots (%.2f GiB)\n",
                          (long long) (xcache.slots() - lend_first), (double) borrow_bytes / 1073741824.0);
         else
-            std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
+            std::fprintf(stderr, "architec serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next; with CUDA0's
         // loan each borrows the chunk's buffers from the end of its own GPU's cache (plan_lend chose a chunk they fit)
         std::vector<int32_t> st_lend_first(stages.size(), -1), st_lend_first_now(stages.size(), -1);
@@ -277,13 +277,13 @@ inline int run_serve_mode(B& b) {
                 st_lend_first[i] = st_lend_first_now[i] = (int32_t) (st.cache.slots() - k);
                 st_borrow = st.cache.device_slot(st_lend_first[i]);
                 st_borrow_bytes = lend_bytes_of(st.cache, st_lend_first[i]);
-                std::fprintf(stderr, "strata serve: layer split, CUDA%d: the prompt path borrows %lld cache slots "
+                std::fprintf(stderr, "architec serve: layer split, CUDA%d: the prompt path borrows %lld cache slots "
                                      "(%.2f GiB)\n", st.dev, (long long) k, (double) st_borrow_bytes / 1073741824.0);
             }
             const typename O::OnDeviceT on(st.dev);
             if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream, err,
                             st_borrow, st_borrow_bytes)) {
-                std::fprintf(stderr, "strata serve: layer split, CUDA%d prompt path: %s\n", st.dev, err.c_str());
+                std::fprintf(stderr, "architec serve: layer split, CUDA%d prompt path: %s\n", st.dev, err.c_str());
                 return 1;
             }
         }
@@ -293,9 +293,9 @@ inline int run_serve_mode(B& b) {
             sp.set_cpu_pool(&pool);
         mem_mark("before the prompt path init");
         if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes)) {
-            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+            std::fprintf(stderr, "architec serve: %s\n", err.c_str());
             if (err.find("fit") != std::string::npos)   // #85: say what frees VRAM
-                std::fprintf(stderr, "strata serve: the GPU has too little free VRAM for the prompt path: turn images "
+                std::fprintf(stderr, "architec serve: the GPU has too little free VRAM for the prompt path: turn images "
                                      "off (setup: --vision no), close other programs using the GPU, use a shorter "
                                      "context, or read prompts in smaller chunks (--prefill 512)\n");
             return 1;
@@ -314,7 +314,7 @@ inline int run_serve_mode(B& b) {
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
         if (const typename O::OnDeviceT on_h(hist_dev); !O::gpu_alloc_device(&d_hist, kHistSlots * sizeof(int32_t))) {
-            std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
+            std::fprintf(stderr, "architec serve: the penalty-history allocation failed\n");
             return 1;
         }
         // Phase 26 (R3/R2): lazy 64-byte mapped runtime control block (0 B allocated while OFF) + bias group registry
@@ -352,7 +352,7 @@ inline int run_serve_mode(B& b) {
         if (O::cvec().loaded()) {
             std::string rt_err;
             if (!ensure_rt_ctl(rt_err)) {
-                std::fprintf(stderr, "strata serve: %s\n", rt_err.c_str());
+                std::fprintf(stderr, "architec serve: %s\n", rt_err.c_str());
                 return 1;
             }
             const typename O::OnDeviceT on_c(hist_dev);
@@ -413,7 +413,7 @@ inline int run_serve_mode(B& b) {
                 const typename O::OnDeviceT on(stages[(size_t) st - 1]->dev);
                 ok_p = (pl_stream[(size_t) st] = O::gpu_stream_create()) != nullptr;
             }
-            if (!ok_p) { std::fprintf(stderr, "strata serve: --pipeline-windows: stream creation failed\n"); return 1; }
+            if (!ok_p) { std::fprintf(stderr, "architec serve: --pipeline-windows: stream creation failed\n"); return 1; }
             for (int st = 0; st < n_stages; ++st)
                 for (int par = 0; par < 2; ++par) {
                     stage_ver_p(st, par).set_stream(pl_stream[(size_t) st]);
@@ -438,7 +438,7 @@ inline int run_serve_mode(B& b) {
                 hand_in[(size_t) st] =
                     dev_of(st + 1) == dev_of(st) ? hand_out[(size_t) st] : hand_alloc(dev_of(st + 1));
                 if (!hand_out[(size_t) st] || !hand_in[(size_t) st]) {
-                    std::fprintf(stderr, "strata serve: the layer-split hand-off allocation failed\n");
+                    std::fprintf(stderr, "architec serve: the layer-split hand-off allocation failed\n");
                     return 1;
                 }
             }
@@ -490,15 +490,15 @@ inline int run_serve_mode(B& b) {
                     const bool registered = srcp->register_on(gs.dev, reg_err) && srcp->registered_on(gs.dev);
                     gs.pcie_reads = host_expert == nullptr || O::gpu_kernels_read_host(host_expert) ||
                                     (O::gpu_kernels_read_registered() && registered);
-                    if (!reg_err.empty()) std::fprintf(stderr, "strata serve: layer split, CUDA%d: %s\n", gs.dev, reg_err.c_str());
+                    if (!reg_err.empty()) std::fprintf(stderr, "architec serve: layer split, CUDA%d: %s\n", gs.dev, reg_err.c_str());
                     if (!gs.pcie_reads && gs.pcie_frac > 0.0)
-                        std::fprintf(stderr, "strata serve: layer split, CUDA%d: its kernels cannot read the experts in "
+                        std::fprintf(stderr, "architec serve: layer split, CUDA%d: its kernels cannot read the experts in "
                                              "CUDA0's host memory: the CPU takes its missed experts (no PCIe share)\n",
                                      gs.dev);
                     split_drive.pcie_num[st] = gs.pcie_reads ? pcie_num_of(gs.pcie_frac) : 0;
                 }
                 if (!ok_s) {
-                    std::fprintf(stderr, "strata serve: layer split, stage %d: %s\n", st + 1, err.c_str());
+                    std::fprintf(stderr, "architec serve: layer split, stage %d: %s\n", st + 1, err.c_str());
                     return 1;
                 }
             }
@@ -507,7 +507,7 @@ inline int run_serve_mode(B& b) {
             for (int st = 1; st < n_stages; ++st)
                 plan_s += ", " + std::to_string(split_at[(size_t) st - 1]) + "-" + std::to_string(split_drive.end[st] - 1) +
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
-            std::fprintf(stderr, "strata serve: layer split: layers %s, one hand-off per window\n", plan_s.c_str());
+            std::fprintf(stderr, "architec serve: layer split: layers %s, one hand-off per window\n", plan_s.c_str());
         }
         // --pipeline-windows: the odd windows' verifiers and their hand-off (initialized before `ver`, which stays the
         // watchdog's verifier), and the drafter's own row buffer, which either parity's rows are copied into.  The
@@ -530,7 +530,7 @@ inline int run_serve_mode(B& b) {
                 hand_out_b[(size_t) st] = hand_alloc(st == 0 ? 0 : stages[(size_t) st - 1]->dev);
                 hand_in_b[(size_t) st] = hand_alloc(stages[(size_t) st]->dev);
                 if (hand_out_b[(size_t) st] == nullptr || hand_in_b[(size_t) st] == nullptr) {
-                    std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off allocation failed\n");
+                    std::fprintf(stderr, "architec serve: --pipeline-windows: the second hand-off allocation failed\n");
                     return 1;
                 }
             }
@@ -549,19 +549,19 @@ inline int run_serve_mode(B& b) {
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
-                    std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): "
+                    std::fprintf(stderr, "architec serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): "
                                          "%s (raise --vram-reserve-later-mib by ~200, or --pipeline-windows 0)\n",
                                  gs.dev, st + 1, err.c_str());
                     return 1;
                 }
                 if (last && !O::gpu_alloc_device(&pl_mtp_R, (size_t) O::kVerifyMaxT *
                                                                       (size_t) (g.hc * g.n_embd) * sizeof(float))) {
-                    std::fprintf(stderr, "strata serve: --pipeline-windows: the drafter's row buffer does not fit\n");
+                    std::fprintf(stderr, "architec serve: --pipeline-windows: the drafter's row buffer does not fit\n");
                     return 1;
                 }
             }
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
-                std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
+                std::fprintf(stderr, "architec serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
                 return 1;
             }
@@ -577,7 +577,7 @@ inline int run_serve_mode(B& b) {
             (use_mtp &&
              !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                        pipe ? pl_mtp_R : ver.final_R_all(), err))) {
-            std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+            std::fprintf(stderr, "architec serve: %s\n", err.c_str());
             return 1;
         }
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
@@ -593,18 +593,18 @@ inline int run_serve_mode(B& b) {
             const typename O::OnDeviceT on_slot_mtp(mtp.device());
             float* r = nullptr;
             if (!O::gpu_alloc_device(&r, (size_t) o.spec * (size_t) g.hc * (size_t) g.n_embd * sizeof(float))) {
-                std::fprintf(stderr, "strata serve: batch MTP slot %zu: the residual buffer does not fit%s\n", b,
+                std::fprintf(stderr, "architec serve: batch MTP slot %zu: the residual buffer does not fit%s\n", b,
                              vram_free_note().c_str());
                 return 1;
             }
             slot_mtp_rows.push_back(r);
             if (!slot_mtp[b]->bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err, &mtp)) {
-                std::fprintf(stderr, "strata serve: batch MTP slot %zu: %s%s\n", b, err.c_str(), vram_free_note().c_str());
+                std::fprintf(stderr, "architec serve: batch MTP slot %zu: %s%s\n", b, err.c_str(), vram_free_note().c_str());
                 return 1;
             }
         }
         if (batch_mtp)
-            std::fprintf(stderr, "strata serve: --batch-mtp: %d slots, each verifying one MTP proposal a window\n",
+            std::fprintf(stderr, "architec serve: --batch-mtp: %d slots, each verifying one MTP proposal a window\n",
                          o.batch);
         if (o.batch > 0) {   // the verifier gets the slot sessions; one that cannot take them runs without slots
             std::vector<typename O::SessionStateT*> ptrs;
@@ -621,7 +621,7 @@ inline int run_serve_mode(B& b) {
                 slots_ok = stage_ver(st).init_slots(sp_ptrs, err);
             }
             if (!slots_ok) {
-                std::fprintf(stderr, "strata serve: --batch is off: %s\n", err.c_str());
+                std::fprintf(stderr, "architec serve: --batch is off: %s\n", err.c_str());
                 err.clear();
                 o.batch = 0;
             }
@@ -683,7 +683,7 @@ inline int run_serve_mode(B& b) {
                 sn.state = (void*) sst.gdn_state;
                 const typename O::OnDeviceT on(sn.dev);
                 if (sn.bytes > 0 && !O::gpu_alloc_device(&sn.buf[0], sn.bytes)) {
-                    std::fprintf(stderr, "strata serve: --pipeline-windows 2: the GDN snapshot of stage %d (%.1f MiB) "
+                    std::fprintf(stderr, "architec serve: --pipeline-windows 2: the GDN snapshot of stage %d (%.1f MiB) "
                                          "does not fit; the decode stays serial\n",
                                  st + 1, (double) sn.bytes / 1048576.0);
                     sn.buf[0] = nullptr;
@@ -700,7 +700,7 @@ inline int run_serve_mode(B& b) {
             }
         }
         if (pipe)
-            std::fprintf(stderr, "strata serve: --pipeline-windows %d: two verifiers per stage, %d stages overlap "
+            std::fprintf(stderr, "architec serve: --pipeline-windows %d: two verifiers per stage, %d stages overlap "
                                  "across windows%s\n", o.pipeline_windows, n_stages,
                          !pl_snap_ok ? "" : pl_snap_overlap ? " (decode too; the GDN snapshots beside the window)"
                                                             : " (decode too; the GDN snapshot on the critical path)");
@@ -848,11 +848,11 @@ inline int run_serve_mode(B& b) {
             dopt.stage_parts = multi_gpu ? stages.size() : 0;
             std::string de;
             if (disk.open(std::move(dopt), de))
-                std::fprintf(stderr, "strata serve: conversation save: %s holds %zu usable conversations (%zu MiB in "
+                std::fprintf(stderr, "architec serve: conversation save: %s holds %zu usable conversations (%zu MiB in "
                                      "the folder)%s\n", o.conversation_save.c_str(), disk.size(),
                              disk.folder_bytes() >> 20, o.conversation_save_compress ? "; writing compressed" : "");
             else
-                std::fprintf(stderr, "strata serve: conversation save: off (%s)\n", de.c_str());
+                std::fprintf(stderr, "architec serve: conversation save: off (%s)\n", de.c_str());
         }
         Clock::time_point disk_expired_at = Clock::now();
         // a failed write loses only the saved copy: the conversation is read again when it comes back
@@ -862,12 +862,12 @@ inline int run_serve_mode(B& b) {
             size_t written = 0;
             std::string de;
             if (disk.save(image, written, de))
-                std::fprintf(stderr, "strata serve: conversation save: wrote %zu tokens (%s, %zu MiB) in %.1f ms; "
+                std::fprintf(stderr, "architec serve: conversation save: wrote %zu tokens (%s, %zu MiB) in %.1f ms; "
                                      "files=%zu folder=%zu MiB\n", image.live.ids.size(), why, written >> 20,
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), disk.size(),
                              disk.folder_bytes() >> 20);
             else
-                std::fprintf(stderr, "strata serve: conversation save: %zu tokens not written (%s)\n",
+                std::fprintf(stderr, "architec serve: conversation save: %zu tokens not written (%s)\n",
                              image.live.ids.size(), de.c_str());
         };
         std::vector<typename O::SavedConvT> evicted;   // what the RAM cache pushed out, until written
@@ -981,7 +981,7 @@ inline int run_serve_mode(B& b) {
             // and, once the cache is full, evict the long conversation they were interleaved with (oldest first) - the
             // reuse it wanted.  Returning true is the same non-error skip the byte-budget and RAM-floor paths take.
             if (!conversations.wants((int64_t) live.size())) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens, below the %lld "
+                std::fprintf(stderr, "architec serve: conversation cache: skip parking (%zu tokens, below the %lld "
                                      "minimum; parked=%zu)\n",
                              live.size(), (long long) o.conversation_cache_min_tokens, conversations.size());
                 return true;
@@ -990,7 +990,7 @@ inline int run_serve_mode(B& b) {
             auto reuse = conversations.take_reuse();
             size_t estimate = 0;
             if (!snapshot_bytes(view, estimate, err)) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", err.c_str());
+                std::fprintf(stderr, "architec serve: conversation cache: skip parking (%s)\n", err.c_str());
                 err.clear();   // a recoverable miss must not poison the batched draft prefill's error channel
                 return true;
             }
@@ -1007,7 +1007,7 @@ inline int run_serve_mode(B& b) {
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
             // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
             if (const size_t dropped = conversations.drop_superseded(live, live_imgs, checks, cvec_cached))
-                std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
+                std::fprintf(stderr, "architec serve: conversation cache: dropped %zu superseded cop%s of this "
                              "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
             const bool room = conversations.make_room(estimate, held, disk.enabled() ? &evicted : nullptr);
             save_evicted();   // before the capture allocates: the pushed-out images are freed once written
@@ -1024,27 +1024,27 @@ inline int run_serve_mode(B& b) {
                 try {
                     if (!O::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(),
                                                                      serr)) {
-                        std::fprintf(stderr, "strata serve: conversation cache: streamed park skipped (%s)\n",
+                        std::fprintf(stderr, "architec serve: conversation cache: streamed park skipped (%s)\n",
                                      serr.c_str());
                         return false;
                     }
                     size_t written = 0;
                     if (!disk.save_streamed(meta, sources, written, serr)) {
-                        std::fprintf(stderr, "strata serve: conversation cache: streamed park failed (%s)\n",
+                        std::fprintf(stderr, "architec serve: conversation cache: streamed park failed (%s)\n",
                                      serr.c_str());
                         return false;
                     }
-                    std::fprintf(stderr, "strata serve: conversation cache: streamed park to disk: %zu tokens, "
+                    std::fprintf(stderr, "architec serve: conversation cache: streamed park to disk: %zu tokens, "
                                          "%zu MiB written (the RAM gate refused the snapshot)\n",
                                  view.ids.size(), written >> 20);
                     return true;
                 } catch (const std::bad_alloc&) {
-                    std::fprintf(stderr, "strata serve: conversation cache: streamed park ran out of RAM\n");
+                    std::fprintf(stderr, "architec serve: conversation cache: streamed park ran out of RAM\n");
                     return false;
                 }
             };
             if (!room) {
-                std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available "
+                std::fprintf(stderr, "architec serve: conversation cache: skip parking (snapshot %zu MiB exceeds available "
                                      "budget)\n", estimate >> 20);
                 stream_park();   // R1: the cache budget cannot hold it, stream it to disk
                 return true;
@@ -1090,7 +1090,7 @@ inline int run_serve_mode(B& b) {
                 const archi_own::conv_ckpt_b70::ParkAdmit park_gate = archi_own::conv_ckpt_b70::park_admit(admit_ops);
                 freed = park_gate.freed;
                 if (!park_gate.admitted) {
-                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need "
+                    std::fprintf(stderr, "architec serve: conversation cache: skip parking (physical RAM admission; need "
                                          "%zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  freed, conversations.size());
@@ -1098,7 +1098,7 @@ inline int run_serve_mode(B& b) {
                     return true;
                 }
                 if (freed)
-                    std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to admit "
+                    std::fprintf(stderr, "architec serve: conversation cache: evicted %zu parked conversation%s to admit "
                                          "this snapshot (%zu MiB plus %lld MiB floor)\n",
                                  freed, freed == 1 ? "" : "s", additional >> 20,
                                  (long long) o.conversation_cache_min_free_mib);
@@ -1119,7 +1119,7 @@ inline int run_serve_mode(B& b) {
                 const auto mem_after = O::sample_host_memory();
                 if (!O::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld "
+                    std::fprintf(stderr, "architec serve: conversation cache: skip parking (RAM floor after capture: %lld "
                                          "MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     save_one(image, "floor-refused");   // R1: the capture exists, write it out before it is dropped
@@ -1127,7 +1127,7 @@ inline int run_serve_mode(B& b) {
                 }
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held, disk.enabled() ? &evicted : nullptr);
-                std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
+                std::fprintf(stderr, "architec serve: conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
                                      "evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
                              stored ? "parked" : "skipped", live.size(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -1137,7 +1137,7 @@ inline int run_serve_mode(B& b) {
             } catch (const std::bad_alloc&) {
                 evicted.clear();
                 // the live session is untouched: read the prompt the ordinary way instead of ending the server
-                std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
+                std::fprintf(stderr, "architec serve: conversation cache: allocation failed; skip parking\n");
                 stream_park();   // R1: the full capture died on RAM; the streamed one may still fit
             }
             return true;
@@ -1154,7 +1154,7 @@ inline int run_serve_mode(B& b) {
         auto nonfinite_hit = [&](const typename O::VerifierT& v, const char* what) -> bool {
             const int row = v.nonfinite_row();
             if (row < 0) return false;
-            std::fprintf(stderr, "strata serve: non-finite logits (#879) in a %s window at position %lld (row %d): its "
+            std::fprintf(stderr, "architec serve: non-finite logits (#879) in a %s window at position %lld (row %d): its "
                                  "tokens are not emitted, the request ends (DONE nonfinite) and the next request reads "
                                  "its prompt from token 0\n", what, (long long) v.nonfinite_pos(), row);
             std::fflush(stderr);
@@ -1246,10 +1246,10 @@ inline int run_serve_mode(B& b) {
                     if (!said && (batched || (e.empty() && why != nullptr))) {
                         said = true;
                         if (batched)
-                            std::fprintf(stderr, "strata serve: draft layer prompt K/V batched on CUDA%d (E-9 on the "
+                            std::fprintf(stderr, "architec serve: draft layer prompt K/V batched on CUDA%d (E-9 on the "
                                                  "layer split)\n", stages.back()->dev);
                         else
-                            std::fprintf(stderr, "strata serve: the batched draft layer prompt K/V declined, the "
+                            std::fprintf(stderr, "architec serve: the batched draft layer prompt K/V declined, the "
                                                  "drafter's own pass runs: %s\n", why);
                     }
                 }
@@ -1344,14 +1344,14 @@ inline int run_serve_mode(B& b) {
             const bool nearly_all_cached = !host_res.empty() && !all_experts_resident &&
                                            (double) cached_experts >= max_cached * (double) host_res.size();
             if (tse == nullptr && nearly_all_cached && o.batch <= 0 && !helper)
-                std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP is off by default: %.1f%% of the experts are in "
+                std::fprintf(stderr, "architec serve: STRATA_ROUTE_TAIL_SKIP is off by default: %.1f%% of the experts are in "
                                      "the GPU cache, so few are missed and skipping them costs more draft acceptance than "
                                      "it saves; STRATA_ROUTE_TAIL_SKIP=7 turns it on\n",
                              100.0 * (double) cached_experts / (double) host_res.size());
             if (tse == nullptr && !all_experts_resident && !nearly_all_cached && o.batch <= 0 && !helper)
                 O::set_tail_skip_rank(7);
             if (O::tail_skip_rank() > 0 && !all_experts_resident)
-                std::fprintf(stderr, "strata serve: STRATA_ROUTE_TAIL_SKIP=%d is ON%s: a missed expert a token routes at rank "
+                std::fprintf(stderr, "architec serve: STRATA_ROUTE_TAIL_SKIP=%d is ON%s: a missed expert a token routes at rank "
                                      "%d or lower contributes zero to it (answers differ slightly); "
                                      "STRATA_ROUTE_TAIL_SKIP=0 turns it off\n", O::tail_skip_rank(),
                              tse == nullptr ? " (default)" : "", O::tail_skip_rank());
@@ -1362,7 +1362,7 @@ inline int run_serve_mode(B& b) {
         std::vector<double> heat;
         if (!o.expert_profile_save.empty()) {
             if (drive.d.usage.empty() || host_res.empty())
-                std::fprintf(stderr, "strata serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
+                std::fprintf(stderr, "architec serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
                                      "--adapt-swaps above 0) and --expert-profile: nothing will be saved\n");
             else
                 heat.assign(drive.d.usage.size(), 0.0);
@@ -1370,7 +1370,7 @@ inline int run_serve_mode(B& b) {
         Clock::time_point profile_saved_at = Clock::now();
         typename O::GpuStreamT adapt_stream = O::gpu_stream_create();
         if (!adapt_stream) {
-            std::fprintf(stderr, "strata serve: cannot create the refill stream\n");
+            std::fprintf(stderr, "architec serve: cannot create the refill stream\n");
             return 1;
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
@@ -1537,7 +1537,7 @@ inline int run_serve_mode(B& b) {
             ahomes.push_back({&xcache, adapt_stream, adapt_ev, 0});
             for (auto& st : stages) ahomes.push_back({&st->cache, st->adapt_stream, st->adapt_ev, st->dev});
             ajob = std::make_unique<JobThread>();
-            std::fprintf(stderr, "strata serve: adaptive tier asynchronous (--adapt-async 1): up to %lld swaps per round, "
+            std::fprintf(stderr, "architec serve: adaptive tier asynchronous (--adapt-async 1): up to %lld swaps per round, "
                                  "a round every %d windows%s\n", (long long) a_cap, o.adapt_every,
                          a_arena ? " (arena: copy-in only)" : "");
         }
@@ -1587,7 +1587,7 @@ inline int run_serve_mode(B& b) {
             const typename O::OnDeviceT on(h.dev);
             if (!O::gpu_copy_async(x.src.exchange_buffer(w.j, w.layer), h.cache->device_slot(w.slot),
                                          (size_t) O::expert_layout().blob_bytes(w.layer), h.stream)) {
-                std::fprintf(stderr, "strata serve: adaptive tier: copy back of layer %d slot %d (GPU %d) failed: %s\n",
+                std::fprintf(stderr, "architec serve: adaptive tier: copy back of layer %d slot %d (GPU %d) failed: %s\n",
                              (int) w.layer, (int) w.slot, h.dev, O::gpu_last_error());
                 return false;
             }
@@ -1603,7 +1603,7 @@ inline int run_serve_mode(B& b) {
             if (x.arena) {   // the arena's blob, pinned or not (a pageable one blocks the job thread, not the host)
                 const uint8_t* b = static_cast<typename O::ArenaExpertSourceT*>(x.srcp)->blob_at(w.layer, w.in);   // (blob() counts reads_: not from this thread)
                 if (b == nullptr)
-                    std::fprintf(stderr, "strata serve: adaptive tier: layer %d expert %d is not in the arena\n",
+                    std::fprintf(stderr, "architec serve: adaptive tier: layer %d expert %d is not in the arena\n",
                                  (int) w.layer, (int) w.in);
                 return b;
             }
@@ -1612,7 +1612,7 @@ inline int run_serve_mode(B& b) {
             // pageable, or not in the RAM copy: through a bounce buffer (an async copy)
             uint8_t* bb = x.src.exchange_buffer(x.cap + w.j);
             if (bb == nullptr || !x.src.copy_blob(w.layer, w.in, bb)) {
-                std::fprintf(stderr, "strata serve: adaptive tier: layer %d expert %d could not be read\n", (int) w.layer,
+                std::fprintf(stderr, "architec serve: adaptive tier: layer %d expert %d could not be read\n", (int) w.layer,
                              (int) w.in);
                 return nullptr;
             }
@@ -1623,7 +1623,7 @@ inline int run_serve_mode(B& b) {
             const typename O::OnDeviceT on(h.dev);
             if (!O::gpu_copy_async(h.cache->device_slot(w.slot), b,
                                          (size_t) O::expert_layout().blob_bytes(w.layer), h.stream)) {
-                std::fprintf(stderr, "strata serve: adaptive tier: copy of layer %d into slot %d (GPU %d) failed: %s\n",
+                std::fprintf(stderr, "architec serve: adaptive tier: copy of layer %d into slot %d (GPU %d) failed: %s\n",
                              (int) w.layer, (int) w.slot, h.dev, O::gpu_last_error());
                 return false;
             }
@@ -1692,10 +1692,10 @@ inline int run_serve_mode(B& b) {
             const auto ranked = O::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
                                                                    profile_loaded);
             if (O::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
-                std::fprintf(stderr, "strata serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
+                std::fprintf(stderr, "architec serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
                              why);
             else
-                std::fprintf(stderr, "strata serve: the expert profile was not saved: %s\n", e.c_str());
+                std::fprintf(stderr, "architec serve: the expert profile was not saved: %s\n", e.c_str());
             profile_saved_at = Clock::now();
         };
         // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
@@ -1719,7 +1719,7 @@ inline int run_serve_mode(B& b) {
         const bool trace = std::getenv("STRATA_TRACE") != nullptr;
         auto tr = [&](const char* what, long long a = -1, long long b = -1) {
             if (!trace) return;
-            std::fprintf(stderr, "strata trace: %s %lld %lld\n", what, a, b);
+            std::fprintf(stderr, "architec trace: %s %lld %lld\n", what, a, b);
             std::fflush(stderr);
         };
         {
@@ -1730,22 +1730,22 @@ inline int run_serve_mode(B& b) {
             // the driver page GPU memory, and a verify graph spinning on a host flag then never finishes
             const int64_t free_mib = (int64_t) (free_b >> 20);
             if (free_mib >= 256) {
-                std::fprintf(stderr, "strata serve: %lld MiB of VRAM free with everything loaded\n", (long long) free_mib);
+                std::fprintf(stderr, "architec serve: %lld MiB of VRAM free with everything loaded\n", (long long) free_mib);
             } else if (reserve_adapted) {
                 // #496: the reserve was already lowered to make the cache fit - a bigger one would leave it no room
-                std::fprintf(stderr, "strata serve: WARNING: %lld MiB of VRAM free with everything loaded - this card "
+                std::fprintf(stderr, "architec serve: WARNING: %lld MiB of VRAM free with everything loaded - this card "
                                      "only just fits the model (the VRAM reserve was lowered to %d MiB so the expert "
                                      "cache fits): requests may stall. Close other programs that use the GPU, or lower "
                                      "--max-context\n", (long long) free_mib, o.vram_reserve_mib);
             } else {
-                std::fprintf(stderr, "strata serve: %lld MiB of VRAM free with everything loaded - LOW: requests may stall;"
+                std::fprintf(stderr, "architec serve: %lld MiB of VRAM free with everything loaded - LOW: requests may stall;"
                                      " add --vram-reserve-mib %lld to the config's args (or lower --max-context)\n",
                              (long long) free_mib, (long long) (o.vram_reserve_mib + 512 - free_mib));
                 // #781 / #831: an explicit --expert-cache N is a byte budget that is not checked against the VRAM once
                 // the slots are written (auto is), so on a card it fills a smaller N is the cure: a few hundred slots
                 // can be the difference between 14 and 100 tok/s under WDDM.  Said, never changed.
                 if (!auto_cache)
-                    std::fprintf(stderr, "strata serve: the expert cache was set with --expert-cache (%lld slots): a "
+                    std::fprintf(stderr, "architec serve: the expert cache was set with --expert-cache (%lld slots): a "
                                          "smaller one - or --expert-cache auto, which checks the free VRAM once the "
                                          "slots are written - leaves room; decode can be several times slower with the "
                                          "card this full\n", (long long) xcache.slots());
@@ -1760,10 +1760,10 @@ inline int run_serve_mode(B& b) {
                 const int64_t sf_mib = (int64_t) (sf >> 20);
                 const int later_reserve = o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
                 if (sf_mib >= 512)
-                    std::fprintf(stderr, "strata serve: GPU %d: %lld MiB of VRAM free with everything loaded\n", stp->dev,
+                    std::fprintf(stderr, "architec serve: GPU %d: %lld MiB of VRAM free with everything loaded\n", stp->dev,
                                  (long long) sf_mib);
                 else
-                    std::fprintf(stderr, "strata serve: GPU %d: %lld MiB of VRAM free with everything loaded - LOW: its "
+                    std::fprintf(stderr, "architec serve: GPU %d: %lld MiB of VRAM free with everything loaded - LOW: its "
                                          "window graphs are captured on first use and need room too, and a full card can "
                                          "stall a request; add --vram-reserve-later-mib %lld to the config's args (or "
                                          "lower --max-context)\n",
@@ -1856,7 +1856,7 @@ inline int run_serve_mode(B& b) {
                             if (now - io_active_at < std::chrono::seconds(10)) {
                                 if (!io_noted) {
                                     io_noted = true;
-                                    std::fprintf(stderr, "strata serve: no step finished for %d s, but the file tier is still being read "
+                                    std::fprintf(stderr, "architec serve: no step finished for %d s, but the file tier is still being read "
                                                          "(slow storage or low RAM): waiting up to %d s in all (STRATA_WATCHDOG_IO_S) (#1407)\n",
                                                  limit, io_limit);
                                 }
@@ -1865,7 +1865,7 @@ inline int run_serve_mode(B& b) {
                         }
                         // a blocking step's explicit allowance (session files): still within it, not yet stuck
                         if (O::progress_now_ms() < p.allow_until_ms.load()) continue;
-                        std::fprintf(stderr, "strata serve: no progress for %d s during a request (%s) - stopping "
+                        std::fprintf(stderr, "architec serve: no progress for %d s during a request (%s) - stopping "
                                              "the engine so the server starts it again (issue #29)\n",
                                      limit, stage_text().c_str());
                         stall_report(stderr, p.ticks.load() - ticks_at);
@@ -1897,12 +1897,12 @@ inline int run_serve_mode(B& b) {
             std::string werr;
             wset = O::WindowSetT::parse(std::getenv("STRATA_WINDOW_SET"), werr).limited(S);
             if (!werr.empty()) {
-                std::fprintf(stderr, "strata serve: %s\n", werr.c_str());
+                std::fprintf(stderr, "architec serve: %s\n", werr.c_str());
                 return 1;
             }
             if (wset.on()) {
                 policy.set_window_set(wset);
-                std::fprintf(stderr, "strata serve: STRATA_WINDOW_SET: verify windows of %s tokens only\n", wset.str().c_str());
+                std::fprintf(stderr, "architec serve: STRATA_WINDOW_SET: verify windows of %s tokens only\n", wset.str().c_str());
             }
         }
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
@@ -1985,7 +1985,7 @@ inline int run_serve_mode(B& b) {
             }
             relend();
             O::gpu_mem_info(&free_b, &total_b);
-            std::fprintf(stderr, "strata serve: VRAM %lld MiB kept free: the expert cache %lld -> %lld of %lld slots "
+            std::fprintf(stderr, "architec serve: VRAM %lld MiB kept free: the expert cache %lld -> %lld of %lld slots "
                                  "(%.2f of %.2f GiB), %lld MiB free now, prompt chunk %lld, in %.0f ms%s\n",
                          reserve, (long long) before, (long long) xcache.slots(), (long long) xcache.full_slots(),
                          (double) xcache.mapped_bytes() / 1073741824.0, (double) xcache.full_bytes() / 1073741824.0,
@@ -2206,7 +2206,7 @@ inline int run_serve_mode(B& b) {
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
                 for (int r = first[a]; r < first[a] + (batch_mtp ? 2 : 1); ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
-                    std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends "
+                    std::fprintf(stderr, "architec batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[a]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
@@ -2274,7 +2274,7 @@ inline int run_serve_mode(B& b) {
                 else if (!drive.d.usage.empty())
                     std::snprintf(adapt_txt, sizeof adapt_txt, "; adaptive tier: %lld rounds, %lld experts swapped in",
                                   (long long) bt_adapt_rounds, (long long) bt_adapt_swaps);
-                std::fprintf(stderr, "strata batch: %lld windows, avg %.2f rows, %.2f ms/window = run %.2f (GPU-reach wait "
+                std::fprintf(stderr, "architec batch: %lld windows, avg %.2f rows, %.2f ms/window = run %.2f (GPU-reach wait "
                                      "%.2f + CPU experts %.2f) + commit %.2f + emit %.2f + adapt wait %.2f%s; "
                                      "%.1f rows/s over %.0f ms of wall time (admissions included)\n",
                              (long long) bt_windows, (double) bt_rows / w,
@@ -2283,7 +2283,7 @@ inline int run_serve_mode(B& b) {
                              bt_adapt_wait / w, adapt_txt, 1000.0 * (double) bt_rows / std::max(wall, 1e-9), wall);
                 // each slot-window offers one proposal and yields 1 + (accepted) tokens (upstream 70fc0ba4)
                 if (batch_mtp)
-                    std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
+                    std::fprintf(stderr, "architec batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
                                  (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
                                  100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
@@ -2330,7 +2330,7 @@ inline int run_serve_mode(B& b) {
             }
         std::vector<double> pipe_pool0((size_t) n_pipe, 0.0);   // each stage's CPU-expert time at the run's start
         if (piped)
-            std::fprintf(stderr, "strata serve: --batch %d in %d groups of %d, pipelined through %d GPUs\n", o.batch,
+            std::fprintf(stderr, "architec serve: --batch %d in %d groups of %d, pipelined through %d GPUs\n", o.batch,
                          o.batch_groups, GS, n_pipe);
         struct PipeCtx {
             std::vector<BSlot>& bs;
@@ -2436,14 +2436,14 @@ inline int run_serve_mode(B& b) {
             if (!(no_inflight && !x.batch_on_fn() && x.bt_windows > 0)) return;   // all idle: one timing line
             const double wall = std::chrono::duration<double, std::milli>(Clock::now() - x.bt_start).count();
             std::fprintf(stderr,
-                         "strata batch (pipelined, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = %.1f "
+                         "architec batch (pipelined, %d groups of %d): %lld group-steps, %lld rows in %.0f ms = %.1f "
                          "rows/s (admissions included)\n", x.o.batch_groups, x.GS, (long long) x.bt_windows,
                          (long long) x.bt_rows, wall, 1000.0 * (double) x.bt_rows / std::max(wall, 1e-9));
             // the host thread serves every stage's CPU experts in turn: how much of the wall time that took
             std::string pools;
             for (int k = 0; k < x.n_pipe; ++k)
                 pools += " " + std::to_string((int) (x.stage_ver_fn(k).ms_pool - x.pipe_pool0[(size_t) k])) + " ms";
-            std::fprintf(stderr, "strata batch (pipelined): CPU experts per stage:%s of %.0f ms\n", pools.c_str(), wall);
+            std::fprintf(stderr, "architec batch (pipelined): CPU experts per stage:%s of %.0f ms\n", pools.c_str(), wall);
             if (x.pipe_threads) {   // stage 1's routing counts go back to the one the adaptive tier reads
                 for (size_t i = 0; i < x.drive.d.usage.size() && i < x.drive1.d.usage.size(); ++i) {
                     x.drive.d.usage[i] += x.drive1.d.usage[i];
@@ -2524,7 +2524,7 @@ inline int run_serve_mode(B& b) {
             // --conversation-save: files past their age go between requests too, not only at the next start
             if (x.disk.enabled() && !quit && Clock::now() - x.disk_expired_at >= std::chrono::minutes(10)) {
                 if (const size_t n = x.disk.expire())
-                    std::fprintf(stderr, "strata serve: conversation save: deleted %zu old file%s\n", n, n == 1 ? "" : "s");
+                    std::fprintf(stderr, "architec serve: conversation save: deleted %zu old file%s\n", n, n == 1 ? "" : "s");
                 x.disk_expired_at = Clock::now();
             }
         };
@@ -2813,10 +2813,10 @@ inline int run_serve_mode(B& b) {
                 try {
                     typename O::SavedConvT image;
                     if (capture(image)) save_one(image, "exit");
-                    else std::fprintf(stderr, "strata serve: conversation save: live session not written (%s)\n",
+                    else std::fprintf(stderr, "architec serve: conversation save: live session not written (%s)\n",
                                       de.c_str());
                 } catch (const std::bad_alloc&) {
-                    std::fprintf(stderr, "strata serve: conversation save: live session not written (allocation "
+                    std::fprintf(stderr, "architec serve: conversation save: live session not written (allocation "
                                          "failed)\n");
                 }
             }

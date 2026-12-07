@@ -184,7 +184,7 @@ public:
             }
             if (hard != nullptr) {
                 free_fn(hard);
-                std::fprintf(stderr, "strata: pinned memory: %zu bytes refused, the reserve given back for them\n", bytes);
+                std::fprintf(stderr, "architec: pinned memory: %zu bytes refused, the reserve given back for them\n", bytes);
                 p = alloc_fn(bytes);
             }
         }

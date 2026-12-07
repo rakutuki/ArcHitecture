@@ -498,10 +498,10 @@ struct PreloadStats {
 inline std::string format_preload_trace(const PreloadStats& stats) {
     char buf[128];
     const int n = std::snprintf(buf, sizeof(buf),
-                                "strata trace: %d kernels built ahead, %d not for this GPU\n",
+                                "architec trace: %d kernels built ahead, %d not for this GPU\n",
                                 stats.built, stats.skipped);
     if (n >= 0 && static_cast<size_t>(n) < sizeof(buf)) return std::string(buf, static_cast<size_t>(n));
-    return "strata trace: " + std::to_string(stats.built) + " kernels built ahead, " +
+    return "architec trace: " + std::to_string(stats.built) + " kernels built ahead, " +
            std::to_string(stats.skipped) + " not for this GPU\n";
 }
 

@@ -6,5 +6,6 @@
   "external_libraries": "none (self-contained)",
   "compiler": {"id": "@CMAKE_CXX_COMPILER_ID@", "version": "@CMAKE_CXX_COMPILER_VERSION@"},
   "device_code": "SPIR-V JIT",
-  "target": "Windows-Zen5-ArcProB70"
+  "cpu_target": "@ARCHI_CPU_TARGET@",
+  "target": "Windows-@ARCHI_CPU_TARGET@-ArcProXe2"
 }

@@ -61,7 +61,7 @@ inline PeriodDecision decide_adapt_period(double ms_wait, double ms_pool, double
 inline int64_t auto_adapt_period(double ms_wait, double ms_pool, double ms_host, double ms_commit, int64_t period,
                                  bool from_files, const char* who) {
     const PeriodDecision d = decide_adapt_period(ms_wait, ms_pool, ms_host, ms_commit, period, from_files);
-    std::fprintf(stderr, "strata %s: adaptive tier every %lld tokens: the CPU pool took %.0f%% of the verify windows "
+    std::fprintf(stderr, "architec %s: adaptive tier every %lld tokens: the CPU pool took %.0f%% of the verify windows "
                          "(a round every window from %.0f%%%s; --adapt-every sets it)\n",
                  who, (long long) d.next, 100.0 * d.share, 100.0 * kAdaptPoolShare,
                  from_files ? ", not while the experts are read from the files" : "");
@@ -349,7 +349,7 @@ public:
                     const size_t out = (size_t) w.layer * (size_t) cfg_.n_expert + (size_t) w.out;
                     if (host_res[out] != w.slot) continue;   // the table moved since the snapshot: not this one
                     if (w.exchange && !ops_.stage_exchange(ops_.ctx, w)) {
-                        std::fprintf(stderr, "strata serve: adaptive tier: stage_exchange refused layer %d in %d out %d\n",
+                        std::fprintf(stderr, "architec serve: adaptive tier: stage_exchange refused layer %d in %d out %d\n",
                                      (int) w.layer, (int) w.in, (int) w.out);
                         return false;
                     }
@@ -456,7 +456,7 @@ public:
             for (int st = 0; st < (int) used_.size(); ++st) gap(st);
             if (res_dirty_) ops_.res_upload(ops_.ctx);
         } else {   // the loop did not drain (a window failed): the round cannot go on, the next tick says so
-            std::fprintf(stderr, "strata serve: adaptive tier: a window is still in flight after the pipelined loop\n");
+            std::fprintf(stderr, "architec serve: adaptive tier: a window is still in flight after the pipelined loop\n");
             err_.store(true);
         }
         pl_idle_ = nullptr;

@@ -129,7 +129,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // actions stay here, in the original order: version, CUDA_MODULE_LOADING, --gpu, the benches.
     const archi_own::cli::EarlyScanResult early = archi_own::cli::scan_early_args(argc, argv);
     if (early.action == archi_own::cli::EarlyAction::version) {
-        std::printf("strata %s\n", STRATA_VERSION);
+        std::printf("architec %s\n", STRATA_VERSION);
         return 0;
     }
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
@@ -194,10 +194,10 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             constexpr double GiB = 1073741824.0;
             const auto mem = O::core_sample_host_memory();
             if (!mem) {
-                std::fprintf(stderr, "strata generate: memory guard: the available RAM cannot be read; parking and session "
+                std::fprintf(stderr, "architec generate: memory guard: the available RAM cannot be read; parking and session "
                                      "save/restore are refused\n");
             } else {
-                std::fprintf(stderr, "strata generate: memory guard: limit %.1f GiB (source: %s), current %.1f GiB, "
+                std::fprintf(stderr, "architec generate: memory guard: limit %.1f GiB (source: %s), current %.1f GiB, "
                                      "reclaimable cache credited %.1f GiB; available %.1f GiB (MemAvailable %.1f GiB%s), "
                                      "floor %lld MiB\n",
                              (double) mem->limit / GiB, O::core_memory_source_name(mem->source),
@@ -209,17 +209,17 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         }
     }
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
-        std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
+        std::fprintf(stderr, "architec serve: warning: conversation caching is disabled by %s\n",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
     if (o.conversation_save_compress && !O::core_conversation_disk_can_compress()) {
-        std::fprintf(stderr, "strata: --conversation-save-compress: this build has no ACZ1 compression codec\n");
+        std::fprintf(stderr, "architec: --conversation-save-compress: this build has no ACZ1 compression codec\n");
         return 2;
     }
     // the folder keeps what the RAM cache parks: without parking there is nothing to write
     if (!o.conversation_save.empty() &&
         (o.conversation_cache_mib == 0 || o.conversation_cache_slots == 0 || o.prompt_cache == 0)) {
         if (o.serve)
-            std::fprintf(stderr, "strata serve: warning: --conversation-save needs conversation parking "
+            std::fprintf(stderr, "architec serve: warning: --conversation-save needs conversation parking "
                                  "(--conversation-cache-mib); not saving conversations\n");
         o.conversation_save.clear();
     }
@@ -260,7 +260,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                     for (int d = 0; d < n_dev && found < 0; ++d)
                         if (O::core_device_info(d).pci == t) found = d;
                     if (found < 0) {
-                        std::fprintf(stderr, "strata generate: --split-device: no usable GPU at PCI address %s\n",
+                        std::fprintf(stderr, "architec generate: --split-device: no usable GPU at PCI address %s\n",
                                      t.c_str());
                         return false;
                     }
@@ -277,7 +277,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         if (ok && !split_auto && split_devs.empty() && split_at.size() == 1) split_devs.push_back(0);   // one GPU
         split_same = ok && split_devs.size() == 1 && split_devs[0] == 0 && !split_auto;
         if (ok && split_auto && split_devs.empty()) {
-            std::fprintf(stderr, "strata generate: --layer-split auto: one GPU visible, so no split\n");
+            std::fprintf(stderr, "architec generate: --layer-split auto: one GPU visible, so no split\n");
             o.layer_split.clear();
             split_auto = false;
         } else if (ok) {
@@ -289,7 +289,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             }
         }
         if (!ok) {
-            std::fprintf(stderr, "strata generate: --layer-split K[,K2..]|auto needs --serve, rising K from 2, and one "
+            std::fprintf(stderr, "architec generate: --layer-split K[,K2..]|auto needs --serve, rising K from 2, and one "
                                  "distinct GPU per K in --split-device (1..%d; or 0 with one K: the same GPU). K is the "
                                  "FIRST LAYER of each later GPU, not a count of layers per card: \"24,36,42\" for 4 "
                                  "GPUs, not \"24,12,6,6\" (got \"%s\")\n", n_dev - 1, o.layer_split.c_str());
@@ -298,10 +298,10 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     }
     O::core_set_coupled_draft(o.coupled_draft);
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
-        std::fprintf(stderr, "strata generate: --shared-expert-arena cannot use --mmap-experts\n"); return 2;
+        std::fprintf(stderr, "architec generate: --shared-expert-arena cannot use --mmap-experts\n"); return 2;
     }
     if (o.resident_cpu_experts && (!o.mmap_experts || o.expert_profile.empty() || !split_devs.empty())) {
-        std::fprintf(stderr, "strata generate: --resident-cpu-experts needs --mmap-experts and a static --expert-profile\n");
+        std::fprintf(stderr, "architec generate: --resident-cpu-experts needs --mmap-experts and a static --expert-profile\n");
         return 2;
     }
     // a layer split across GPUs; --layer-split auto may give its GPU the helper cache's role instead (below)
@@ -311,7 +311,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     int remote_dev[3] = {1, 2, 3};
     if (multi_gpu) {
         if (o.expert_profile.empty()) {
-            std::fprintf(stderr, "strata generate: a layer split across GPUs needs --expert-profile\n");
+            std::fprintf(stderr, "architec generate: a layer split across GPUs needs --expert-profile\n");
             return 2;
         }
         const int n_vis = core_Runtime::count();
@@ -321,7 +321,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             while (next_free < n_vis &&
                    std::find(split_devs.begin(), split_devs.end(), next_free) != split_devs.end()) ++next_free;
             if (next_free >= n_vis) {
-                std::fprintf(stderr, "strata generate: --expert-cache-remote with a layer split needs a GPU that runs no "
+                std::fprintf(stderr, "architec generate: --expert-cache-remote with a layer split needs a GPU that runs no "
                                      "stage (%d visible, %zu used by the split)\n", n_vis, split_devs.size() + 1);
                 return 2;
             }
@@ -329,7 +329,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         }
         std::string devs;
         for (const int d : split_devs) devs += (devs.empty() ? "" : ",") + std::to_string(d);
-        std::fprintf(stderr, "strata generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
+        std::fprintf(stderr, "architec generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
     }
     // --pipeline-windows (opt-in): one conversation's windows with the stages of a layer split overlapped.  Decided
@@ -347,7 +347,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                         : helpers ? "not with the helper caches (--expert-cache-device1..3)"
                         : nullptr;
         if (off != nullptr) {
-            std::fprintf(stderr, "strata generate: --pipeline-windows %d is off: %s\n", o.pipeline_windows, off);
+            std::fprintf(stderr, "architec generate: --pipeline-windows %d is off: %s\n", o.pipeline_windows, off);
             o.pipeline_windows = 0;
         }
     }
@@ -373,7 +373,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         o.stop_eos = true;
     }
     if (!have_tokens) {
-        std::fprintf(stderr, "strata generate: --tokens is required (this build has no tokenizer; see the "
+        std::fprintf(stderr, "architec generate: --tokens is required (this build has no tokenizer; see the "
                              "header of src/program/generate.cpp)\n");
         O::usage();
         return 2;
@@ -381,12 +381,12 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
 
     if ((o.ple_io != "direct" && o.ple_io != "mmap" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
-        std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
+        std::fprintf(stderr, "architec generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
     if (o.kv == "q4") o.kv = "q4_0";
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+        std::fprintf(stderr, "architec generate: --kv must be fp16, int8, q4_0 or k8v4\n");
         return 2;
     }
     O::core_qsa_set_kv_int8(o.kv == "int8");
@@ -398,7 +398,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     O::core_qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
     O::core_qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V (upstream 2aa8f72)
     if (o.kv_resident < 0) {
-        std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
+        std::fprintf(stderr, "architec generate: --kv-resident must be >= 0\n");
         return 2;
     }
     O::core_qsa_set_kv_resident(o.kv_resident);
@@ -425,7 +425,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         try {
             native_shards = O::gguf_split_paths(o.native_preset);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "strata generate: %s\n", e.what());
+            std::fprintf(stderr, "architec generate: %s\n", e.what());
             return 2;
         }
         // --ple-gguf defaults to the shard that holds the PLE table (shard 2 of the ISTA files and of UD-Q4_K_XL)
@@ -435,12 +435,12 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                 size_t at = 0;
                 if (model.find("per_layer_token_embd.weight", &at)) o.ple_gguf = model.shard(at).path();
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata generate: %s\n", e.what());
+                std::fprintf(stderr, "architec generate: %s\n", e.what());
                 return 2;
             }
         }
         if (o.no_ple || o.ple_gguf.empty()) {
-            std::fprintf(stderr, "strata generate: --native requires --ple-gguf (the PLE key is native too)\n");
+            std::fprintf(stderr, "architec generate: --native requires --ple-gguf (the PLE key is native too)\n");
             return 2;
         }
         o.stream_token = true;
@@ -469,29 +469,29 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
-        std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
+        std::fprintf(stderr, "architec generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
         return 2;
     }
     if (o.no_ple && !o.ple_gguf.empty()) {
-        std::fprintf(stderr, "strata generate: --no-ple and --ple-gguf are mutually exclusive\n");
+        std::fprintf(stderr, "architec generate: --no-ple and --ple-gguf are mutually exclusive\n");
         return 2;
     }
     if (o.native_ple_postops && o.no_ple) {
-        std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
+        std::fprintf(stderr, "architec generate: --native-ple-postops requires PLE enabled\n");
         return 2;
     }
     if (!o.no_ple && o.ple_gguf.empty()) {
-        std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
+        std::fprintf(stderr, "architec generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
     }
     // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
-        std::fprintf(stderr, "strata generate: --max-context must be below 2^31\n");
+        std::fprintf(stderr, "architec generate: --max-context must be below 2^31\n");
         return 2;
     }
     if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
         o.tokens.size() > (size_t) (o.max_context - o.max_new)) {
-        std::fprintf(stderr, "strata generate: positive --max-new and --max-context must fit the prompt and generation\n");
+        std::fprintf(stderr, "architec generate: positive --max-new and --max-context must fit the prompt and generation\n");
         return 2;
     }
     // The rope knobs' ranges, at second zero; the configuration itself resolves once the model file has had its say
@@ -502,7 +502,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         else if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
         else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
         else if (!o.rope_scaling.empty()) {
-            std::fprintf(stderr, "strata generate: --rope-scaling must be none, linear or yarn (got '%s')\n",
+            std::fprintf(stderr, "architec generate: --rope-scaling must be none, linear or yarn (got '%s')\n",
                          o.rope_scaling.c_str());
             return 2;
         }
@@ -510,20 +510,20 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         for (const double v : {o.rope_scale, o.rope_freq_base, o.rope_freq_scale, o.yarn_orig_ctx, o.yarn_ext_factor,
                                o.yarn_attn_factor, o.yarn_beta_fast, o.yarn_beta_slow})
             if (!std::isfinite(v)) {
-                std::fprintf(stderr, "strata generate: a rope scaling knob is not a finite number (%g)\n", v);
+                std::fprintf(stderr, "architec generate: a rope scaling knob is not a finite number (%g)\n", v);
                 return 2;
             }
         if (o.rope_scale != 0 && o.rope_scale < 1.0) {
-            std::fprintf(stderr, "strata generate: --rope-scale %g must be >= 1 (it extends the context)\n", o.rope_scale);
+            std::fprintf(stderr, "architec generate: --rope-scale %g must be >= 1 (it extends the context)\n", o.rope_scale);
             return 2;
         }
         if (o.rope_freq_base != 0 && o.rope_freq_base <= 1.0) {
-            std::fprintf(stderr, "strata generate: --rope-freq-base must be a base above 1 (0 = the model's)\n");
+            std::fprintf(stderr, "architec generate: --rope-freq-base must be a base above 1 (0 = the model's)\n");
             return 2;
         }
         if (o.rope_freq_scale < 0 || o.yarn_orig_ctx < 0 || o.yarn_ext_factor < -1.0 || o.yarn_attn_factor <= 0 ||
             o.yarn_beta_fast <= 0 || o.yarn_beta_slow <= 0) {
-            std::fprintf(stderr, "strata generate: invalid rope scaling knob (--yarn-ext-factor < 0 = auto, "
+            std::fprintf(stderr, "architec generate: invalid rope scaling knob (--yarn-ext-factor < 0 = auto, "
                                  "--yarn-orig-ctx 0 = default, the rest positive)\n");
             return 2;
         }
@@ -534,7 +534,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                                            [](int slots) { return slots < 0; }) ||
         (o.expert_cache_remote[1] > 0 && o.expert_cache_remote[0] == 0) ||
         (o.expert_cache_remote[2] > 0 && o.expert_cache_remote[1] == 0)) {
-        std::fprintf(stderr, "strata generate: invalid sampling or resource parameter\n");
+        std::fprintf(stderr, "architec generate: invalid sampling or resource parameter\n");
         return 2;
     }
     {   // --pool-cores / STRATA_POOL_CORES (experimental): before any expert pool is built.  A list that cannot be read
@@ -546,28 +546,28 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             std::vector<int> cpus;
             std::string why;
             if (O::kernels_cpu_parse_pool_cores(text, cpus, why)) O::kernels_cpu_set_pool_cores(cpus);
-            else std::fprintf(stderr, "strata generate: --pool-cores: %s; the pool uses its default placement\n", why.c_str());
+            else std::fprintf(stderr, "architec generate: --pool-cores: %s; the pool uses its default placement\n", why.c_str());
         }
     }
     if (o.expert_cache_remote_placement != "stripe" && o.expert_cache_remote_placement != "layer") {
-        std::fprintf(stderr, "strata generate: --expert-cache-remote-placement must be stripe or layer\n");
+        std::fprintf(stderr, "architec generate: --expert-cache-remote-placement must be stripe or layer\n");
         return 2;
     }
 
     if (o.native_flash_attn_short && o.max_context > 256) {
-        std::fprintf(stderr, "strata generate: --native-flash-attn-short requires --max-context <=256\n");
+        std::fprintf(stderr, "architec generate: --native-flash-attn-short requires --max-context <=256\n");
         return 2;
     }
     if (o.native_flash_attn_short && (o.gpu_only_full || o.graph_only || o.gpu_stages)) {
-        std::fprintf(stderr, "strata generate: --native-flash-attn-short requires the normal decode loop for status validation\n");
+        std::fprintf(stderr, "architec generate: --native-flash-attn-short requires the normal decode loop for status validation\n");
         return 2;
     }
     if (o.native_ple_key && (o.native_dense_gguf.empty() || o.no_ple)) {
-        std::fprintf(stderr, "strata generate: --native-ple-key requires PLE and --native-dense-gguf\n");
+        std::fprintf(stderr, "architec generate: --native-ple-key requires PLE and --native-dense-gguf\n");
         return 2;
     }
     if (o.cpu_oracle_q8_0 && (o.expert_cache != 0 || !o.expert_profile.empty())) {
-        std::fprintf(stderr, "strata generate: --cpu-oracle-q8-0 cannot be combined with --expert-cache or --expert-profile until the GPU expert contract matches\n");
+        std::fprintf(stderr, "architec generate: --cpu-oracle-q8-0 cannot be combined with --expert-cache or --expert-profile until the GPU expert contract matches\n");
         return 2;
     }
 
@@ -587,7 +587,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     {
         const core_ModelGeometry g0;
         if (!O::kernels_cpu_expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
@@ -596,11 +596,11 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
             if (O::kernels_cpu_native_mixed_gu(f)) {   // this engine's experts take one gate/up type
-                std::fprintf(stderr, "strata generate: layer %lld has gate and up of different types\n", (long long) l);
+                std::fprintf(stderr, "architec generate: layer %lld has gate and up of different types\n", (long long) l);
                 return 1;
             }
             if (!O::kernels_native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) {
-                std::fprintf(stderr, "strata generate: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
+                std::fprintf(stderr, "architec generate: layer %lld's experts are %s/%s (ggml types %d/%d), which this "
                                      "engine has no GPU kernels for\n", (long long) l,
                              O::ggml_type_name((uint32_t) f.gu_type), O::ggml_type_name((uint32_t) f.d_type),
                              f.gu_type, f.d_type);
@@ -648,10 +648,10 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // allocating GPU0 weights or mapping the large host expert arena.
         double free_gib = 0;
         if (!core_RemoteExperts::preflight(remote_dev[0], free_gib, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
+        std::fprintf(stderr, "architec generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
                      remote_dev[0], free_gib);
     }
     // M7-6c: overlap pure-CPU GGUF/index metadata scans (served_names + hc_side_names) with Level Zero GPU init below.
@@ -741,7 +741,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     {
         size_t total_b = 0;
         O::gpu_mem_info(&start_free_b, &total_b);
-        std::fprintf(stderr, "strata generate: %llu MiB of VRAM free at the start%s\n",
+        std::fprintf(stderr, "architec generate: %llu MiB of VRAM free at the start%s\n",
                      (unsigned long long) (start_free_b >> 20),
                      o.vram_free_mib >= 0 ? (" (the cache counts at most " + std::to_string(o.vram_free_mib) +
                                              ": --vram-free-mib)").c_str() : "");
@@ -815,7 +815,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         const core_DeviceInfo gi = O::core_device_info(0);
         // the experts' products beside the dense ones: a user read "DP4a" alone and took it that RDNA3's WMMA ran
         // nowhere, while the experts' int8 products took it
-        std::fprintf(stderr, "strata generate: GPU %s, %u compute units, %.1f GiB, prompt matrix products on %s; the "
+        std::fprintf(stderr, "architec generate: GPU %s, %u compute units, %.1f GiB, prompt matrix products on %s; the "
                              "experts' in %s\n",
                      gi.name.c_str(), gi.compute_units, (double) gi.total_bytes / (1024.0 * 1024 * 1024),
                      prefill_Gemm::path(), O::prefill_experts_path().c_str());
@@ -827,7 +827,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             said.push_back(d);
             const core_OnDevice on(d);
             const core_DeviceInfo di = O::core_device_info(d);
-            std::fprintf(stderr, "strata generate: GPU %d %s, %u compute units, %.1f GiB, prompt matrix products on %s; "
+            std::fprintf(stderr, "architec generate: GPU %d %s, %u compute units, %.1f GiB, prompt matrix products on %s; "
                                  "the experts' in %s\n",
                          d, di.name.c_str(), di.compute_units, (double) di.total_bytes / (1024.0 * 1024 * 1024),
                          prefill_Gemm::path(), O::prefill_experts_path().c_str());
@@ -851,17 +851,17 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         const double bw = (native_pack && !pcie_skip.has_value()) ? O::probe_pcie_h2d_gbps(&bursts) : -1.0;
         if (pcie_skip.has_value()) {
             o.pcie_frac = *pcie_skip;
-            std::fprintf(stderr, "strata: b70_startup_policy: PCIe probe -> pcie_frac %.2f [bench skipped]\n",
+            std::fprintf(stderr, "architec: b70_startup_policy: PCIe probe -> pcie_frac %.2f [bench skipped]\n",
                          o.pcie_frac);
         } else if (!native_pack) {
             o.pcie_frac = base;
         } else if (bw > 0.0) {
             o.pcie_frac = O::pcie_frac_for_gbps(bw, base);
-            std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
+            std::fprintf(stderr, "architec generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
                                  "(default %.2f)\n", bw, bursts.c_str(), o.pcie_frac, base);
         } else {
             o.pcie_frac = base;
-            std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
+            std::fprintf(stderr, "architec generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
     }
     gpu_sub.mark("pcie_probe");
@@ -874,7 +874,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         if (!O::kernels_cpu_cpu_features().usable()) {
             std::error_code ec;
             const std::filesystem::path pk(o.pack);
-            std::fprintf(stderr, "strata generate: %s has no native_experts.txt, so it is read as the canonical Q2_0 "
+            std::fprintf(stderr, "architec generate: %s has no native_experts.txt, so it is read as the canonical Q2_0 "
                                  "pack, whose CPU kernel needs AVX-512.\n"
                                  "        An i-quant or Unsloth pack has that file in the folder given as --pack and "
                                  "runs on an AVX2 CPU as well;\n",
@@ -888,14 +888,14 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         }
         O::kernels_cpu_cpu_require_expert_support();
     } else if (!O::kernels_cpu_cpu_avx512_ok())
-        std::fprintf(stderr, "strata generate: this CPU has no AVX-512: the expert kernels run on %s "
+        std::fprintf(stderr, "architec generate: this CPU has no AVX-512: the expert kernels run on %s "
                              "(multi-token for the i-quant gate/up rows)\n",
                      std::getenv("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "CPU traits vec_dot (STRATA_NO_IQ256 set)");
     core_NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
-            std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
+            std::fprintf(stderr, "architec generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
@@ -904,11 +904,11 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // M7-6 (A2): the pinned allocation and the device alias now (the allocation order is unchanged), the 322 MiB
         // copy on a background thread; joined (wait_ready) after the profile fill, before any gather
         if (!native_embed.load_async(o.embd_gguf.empty() ? o.native_preset : o.embd_gguf, g0.n_embd, 248320, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
         O::core_set_native_embed(&native_embed);
-        std::fprintf(stderr, "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
+        std::fprintf(stderr, "architec generate: native pack: %s experts (largest blob %.2f MB), token embedding "
                              "%s in mapped host memory (%.0f MiB, %.1f s)\n",
                      o.pack.c_str(), (double) O::kernels_cpu_expert_layout().max_blob / 1e6,
                      O::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
@@ -924,12 +924,12 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                 meta_prescan.join();
                 if (!meta_prescan.served_ok) {
                     err = meta_prescan.served_err;
-                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                     return 1;
                 }
                 skip = std::move(meta_prescan.served_skip);
             } else if (!core_NativeDense::served_names(o.native_dense_gguf, o.native_ple_key, skip, err)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
         }
@@ -937,7 +937,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
         if (!native_pack) skip.erase("blk.1.ple_key.weight");
         else if (!core_NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1;
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str()); return 1;
         }
         if (native_pack) skip.insert("token_embd.weight");
     }
@@ -964,7 +964,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                 if (const MetaValue* v = model_gguf.get("qwen4exp.expert_count")) ga.n_expert = (int64_t) v->u;
                 if (const MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) Ka = (int64_t) v->u;
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata generate: layer split auto: %s (sizes from the default geometry)\n", e.what());
+                std::fprintf(stderr, "architec generate: layer split auto: %s (sizes from the default geometry)\n", e.what());
             }
         }
         const auto& lay = O::kernels_cpu_expert_layout();
@@ -973,7 +973,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         std::vector<std::pair<int32_t, int32_t>> prof;
         int64_t pslots = 0;
         if (!O::core_read_expert_profile(o.expert_profile, ga.n_layers, ga.n_expert, prof, pslots, err)) {
-            std::fprintf(stderr, "strata generate: --layer-split auto: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: --layer-split auto: %s\n", err.c_str());
             return 1;
         }
         auto dev_of_stage = [&](int i) { return i == 0 ? 0 : split_devs[(size_t) i - 1]; };
@@ -984,7 +984,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // the weights a range holds: the canonical arena's and the native projections'
         uint64_t canon_all = 0;
         if (!core_WeightTable::pool_bytes(o.pack, canon_all, err, skip.empty() ? nullptr : &skip)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
         std::vector<uint64_t> canon_layer((size_t) L, 0);
@@ -1013,7 +1013,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         uint64_t nat_shared = 0, nat_all = 0;
         if (!o.native_dense_gguf.empty() &&
             !core_NativeDense::layer_bytes(o.native_dense_gguf, o.native_ple_key, L, nat_layer, nat_shared, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
         nat_layer.resize((size_t) L, 0);
@@ -1026,7 +1026,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                 size_t at = 0;
                 if (const TensorInfo* t = hm.find("output.weight", &at)) head_bytes = O::tensor_payload_bytes(*t);
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata generate: layer split auto: %s (the head left out of the sizes)\n", e.what());
+                std::fprintf(stderr, "architec generate: layer split auto: %s (the head left out of the sizes)\n", e.what());
             }
         }
         // the drafter on the last stage, not loaded yet: its files (the layer as it loads) and at most a head's bytes
@@ -1145,10 +1145,10 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                 const double f = p != nullptr ? std::strtod(p, nullptr) : 0.0;
                 if (f > 0.0) bw[(size_t) i] *= f;
             }
-            std::fprintf(stderr, "strata generate: layer split auto: CUDA%d reads %.0f GB/s, %.2f GiB free\n",
+            std::fprintf(stderr, "architec generate: layer split auto: CUDA%d reads %.0f GB/s, %.2f GiB free\n",
                          dev_of_stage(i), bw[(size_t) i] / 1e6, (double) free0[(size_t) i] / 1073741824.0);
         }
-        std::fprintf(stderr, "strata generate: layer split auto: the CPU experts read RAM at %.0f GB/s\n", cpu_bw / 1e6);
+        std::fprintf(stderr, "architec generate: layer split auto: the CPU experts read RAM at %.0f GB/s\n", cpu_bw / 1e6);
         // each stage's link (upstream 0391e478): the prompt path streams a stage's missed experts over its own link,
         // so a stage on a narrow one pays more per missed expert (upstream: 2x 4090 D, CUDA1 on a x1 link at 1.6 GB/s,
         // K=22 -> 38, prompts ~350 -> ~1410 tok/s).
@@ -1283,7 +1283,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     if (stage_trim) {
         add_foreign(0, split_at[0], skip, o.mmap_experts);
         core_NativeDense::set_layer_range(0, (int) split_at[0]);
-        std::fprintf(stderr, "strata generate: layer split: CUDA0 loads the dense weights of layers 0-%lld only\n",
+        std::fprintf(stderr, "architec generate: layer split: CUDA0 loads the dense weights of layers 0-%lld only\n",
                      (long long) split_at[0] - 1);
     }
     // STRATA_HC_Q8 (upstream b60aab1b, one GPU): the layers' hyper-connection down / up projections are left out of
@@ -1310,7 +1310,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     if (hc_side_on) skip.insert(hc_side.begin(), hc_side.end());
     uint64_t pool_bytes = 0;
     if (!core_WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
-        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        std::fprintf(stderr, "architec generate: %s\n", err.c_str());
         return 1;
     }
     void* arena = nullptr;
@@ -1319,7 +1319,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // context, so what is missing is held by something else: say how much was free
         size_t free_b = 0, total_b = 0;
         O::gpu_mem_info(&free_b, &total_b);
-        std::fprintf(stderr, "strata generate: device allocation of %llu bytes for the weight arena failed (%s): %llu "
+        std::fprintf(stderr, "architec generate: device allocation of %llu bytes for the weight arena failed (%s): %llu "
                              "MiB of %llu MiB VRAM free on this GPU. The arena is allocated first, before the KV and "
                              "expert caches: another program (or an engine that is still exiting) holds the rest\n",
                      (unsigned long long) pool_bytes, O::gpu_last_error(), (unsigned long long) (free_b >> 20),
@@ -1327,8 +1327,14 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         return 1;
     }
     O::mem_mark("the GPU context and the weight arena");
+    {   // ArcHitecture-H: one diagnostic line naming the start-up policy profile (b70-fast / b65-compat / generic-probe)
+        const std::string gpu_name_diag = O::gpu_device_name(0);
+        std::fprintf(stderr, "architec: startup policy: device=%s profile=%s cpu_isa=%s\n", gpu_name_diag.c_str(),
+                     archi_own::b70_startup::gpu_profile_name(gpu_name_diag),
+                     O::kernels_cpu_cpu_avx512_ok() ? "avx512" : "avx2");
+    }
     gpu_sub.mark("wt_arena_alloc");   // M7-9 (A1): gpu_init's last sub-phase, then the detail line
-    gpu_sub.emit_stderr("strata: gpu_init_detail_ms:");
+    gpu_sub.emit_stderr(archi_own::b70_startup::kGpuInitDetailPrefix);
     startup_chrono.mark("gpu_init");
     auto load_t0 = std::chrono::steady_clock::now();
     auto load_s = [&] {
@@ -1410,17 +1416,17 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
 #endif
     file_prewarmer.stop();
     if (file_prewarmer.bytes_warmed() > 0)
-        std::fprintf(stderr, "strata: startup_prewarm: %.1f MiB in %.1f ms\n",
+        std::fprintf(stderr, "architec: startup_prewarm: %.1f MiB in %.1f ms\n",
                      (double) file_prewarmer.bytes_warmed() / 1048576.0, file_prewarmer.elapsed_ms());
     core_WeightTable wt;
     // the compute queue is in order: the weights' copies are drained through their events + stream_sync before the staging
     // is reused, and the next consumer (hc_wt / dense / the session) is queued behind them, so no device_sync is owed
     if (!startup_paused([&] { return wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip, sview_p,
                                               /*skip_final_device_sync=*/true); })) {
-        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        std::fprintf(stderr, "architec generate: %s\n", err.c_str());
         return 1;
     }
-    std::fprintf(stderr, "strata generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
+    std::fprintf(stderr, "architec generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
                          "skipped: served natively)\n",
                  (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
     O::mem_mark("the pack weights");
@@ -1433,7 +1439,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             !O::gpu_alloc_device(&hc_arena, hc_bytes) ||
             !startup_paused([&] { return hc_wt.load(o.pack, hc_arena, hc_bytes, err, &hc_others, sview_p,
                                                      /*skip_final_device_sync=*/true); })) {
-            std::fprintf(stderr, "strata generate: the hyper-connection projections: %s\n",
+            std::fprintf(stderr, "architec generate: the hyper-connection projections: %s\n",
                          err.empty() ? O::gpu_last_error() : err.c_str());
             return 1;
         }
@@ -1449,20 +1455,20 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         const bool dense_ok = startup_paused([&] { return native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key); });
         native_dense.set_staging_view(nullptr, 0, nullptr, 0);
         if (!dense_ok) {
-            std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
         if (hc_side_on && native_dense.hc_q8_chosen()) {
             if (!native_dense.drop_hc_bf16(wt, err)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
             O::gpu_free(hc_arena);
             hc_arena = nullptr;
-            std::fprintf(stderr, "strata generate: STRATA_HC_Q8: the BF16 hyper-connection projections freed (%.2f "
+            std::fprintf(stderr, "architec generate: STRATA_HC_Q8: the BF16 hyper-connection projections freed (%.2f "
                                  "GiB back to the expert cache)\n", (double) hc_wt.report().arena_bytes / 1073741824.0);
         }
-        std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
+        std::fprintf(stderr, "architec generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
     }
     startup_chrono.mark("dense_load");   // M7-6 (A3): `session` below is now the session and the PLE table alone
@@ -1500,7 +1506,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
         // M7-7: only the allocation is here (the VRAM order is unchanged); the copy is queued on main_stream below
         if (!O::gpu_alloc_device(&d_mrope, mrope_host.size() * sizeof(int32_t))) {
-            std::fprintf(stderr, "strata generate: cannot allocate the image position table\n");
+            std::fprintf(stderr, "architec generate: cannot allocate the image position table\n");
             return 1;
         }
         O::kernels_mrope_table_set(d_mrope);
@@ -1519,7 +1525,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             ModelSpec spec;
             std::string err;
             if (!O::read_model_spec(model_gguf, spec, err) || !O::core_geometry_from_spec(spec, g, err)) {
-                std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), err.c_str());
+                std::fprintf(stderr, "architec generate: %s: %s\n", o.native_preset.c_str(), err.c_str());
                 return 1;
             }
             K = spec.n_expert_used;
@@ -1528,7 +1534,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             gguf_rope_factor = spec.rope_scaling_factor;
             gguf_rope_orig_ctx = spec.rope_scaling_orig_ctx;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "strata generate: reading the model's expert shape from %s: %s\n",
+            std::fprintf(stderr, "architec generate: reading the model's expert shape from %s: %s\n",
                          o.native_preset.c_str(), e.what());
             return 1;
         }
@@ -1543,7 +1549,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             if (gguf_rope_type == "linear") rope_cfg.type = RST::Linear;
             else if (gguf_rope_type == "yarn") rope_cfg.type = RST::YaRN;
             else if (gguf_rope_type != "none") {
-                std::fprintf(stderr, "strata generate: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
+                std::fprintf(stderr, "architec generate: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
                              o.native_preset.c_str(), gguf_rope_type.c_str());
                 return 2;
             }
@@ -1567,11 +1573,11 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             rope_cfg = kernels_RopeScaling{};
             rope_cfg.freq_base = base;
             if (knobs)
-                std::fprintf(stderr, "strata generate: note: no rope scaling is active (none), so --rope-scale, "
+                std::fprintf(stderr, "architec generate: note: no rope scaling is active (none), so --rope-scale, "
                                      "--rope-freq-scale and the --yarn-* knobs have no effect\n");
         }
         if (const char* why = O::kernels_rope_scaling_invalid(rope_cfg)) {
-            std::fprintf(stderr, "strata generate: invalid rope scaling configuration: %s (factor %g, freq_scale %g, "
+            std::fprintf(stderr, "architec generate: invalid rope scaling configuration: %s (factor %g, freq_scale %g, "
                                  "base %g, original context %g)\n",
                          why, rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.orig_ctx);
             return 2;
@@ -1579,12 +1585,12 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         O::kernels_rope_scaling_set(rope_cfg);
         if (rope_cfg.type != RST::None) {
             std::fprintf(stderr,
-                         "strata generate: rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
+                         "architec generate: rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
                          "--max-context %lld against a trained context of %.0f\n",
                          rope_cfg.type == RST::YaRN ? "yarn" : "linear", rope_cfg.factor, rope_cfg.freq_scale(),
                          rope_cfg.freq_base, rope_cfg.mscale(), (long long) o.max_context, rope_cfg.orig_ctx);
             if ((double) o.max_context <= rope_cfg.orig_ctx)
-                std::fprintf(stderr, "strata generate: note: the context is within the trained %.0f - no position "
+                std::fprintf(stderr, "architec generate: note: the context is within the trained %.0f - no position "
                                      "needs the extension, and the scaling still applies to every angle\n",
                              rope_cfg.orig_ctx);
         }
@@ -1594,17 +1600,17 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
     if (!o.cvec_files.empty()) {
         if (archi_own::rt_ctl::cvec_kill_switched()) {
-            std::fprintf(stderr, "strata generate: control vector disabled by kill-switch (STRATA_CVEC_ENABLE=0 / ARCHI_CVEC_ENABLE=0)\n");
+            std::fprintf(stderr, "architec generate: control vector disabled by kill-switch (STRATA_CVEC_ENABLE=0 / ARCHI_CVEC_ENABLE=0)\n");
         } else {
             std::string ce;
             if (!O::load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
-                std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
+                std::fprintf(stderr, "architec generate: control vector: %s\n", ce.c_str());
                 return 2;
             }
         }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
-        std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
+        std::fprintf(stderr, "architec generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
         return 2;
     }
@@ -1626,7 +1632,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                         // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                         o.batch == 0 && !o.vram_elastic;
         if (want > 0 && !on)
-            std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU with virtual memory, a profile, the whole "
+            std::fprintf(stderr, "architec generate: --kv-grow is off (one GPU with virtual memory, a profile, the whole "
                                  "K/V in VRAM, every expert in RAM, no --batch or --vram-elastic)\n");
         const char* iv = std::getenv("STRATA_KV_GROW_INIT");
         const long long init = iv != nullptr ? std::strtoll(iv, nullptr, 10) : 0;
@@ -1641,7 +1647,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     auto stage_lo = [&](size_t i) { return split_at[i]; };
     auto stage_hi = [&](size_t i) { return i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers; };
     if (!O::gpu_alloc_device(&sbuf, O::core_session_bytes(g, o.max_context, K, 0, hi0))) {
-        std::fprintf(stderr, "strata generate: session state allocation failed\n");
+        std::fprintf(stderr, "architec generate: session state allocation failed\n");
         return 1;
     }
     core_SessionState ss;
@@ -1653,7 +1659,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // 0.805 us inside a graph.  **That is an ~8x penalty on every launch in the engine.**
     gpu_Stream main_stream = O::gpu_stream_create();
     if (!main_stream) {
-        std::fprintf(stderr, "strata generate: cannot create the main stream\n");
+        std::fprintf(stderr, "architec generate: cannot create the main stream\n");
         return 1;
     }
     void* const main_cs = (void*) main_stream;
@@ -1664,13 +1670,13 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     } mrope_guard{main_cs, false};
     if (d_mrope != nullptr) {
         if (!O::gpu_copy_async(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), main_cs)) {
-            std::fprintf(stderr, "strata generate: cannot allocate the image position table\n");   // as the synchronous copy said
+            std::fprintf(stderr, "architec generate: cannot allocate the image position table\n");   // as the synchronous copy said
             return 1;
         }
         mrope_guard.armed = true;   // drains async DMA before mrope_host destruction on any early return
     }
     if (O::core_session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
-        std::fprintf(stderr, "strata generate: session_init failed\n");
+        std::fprintf(stderr, "architec generate: session_init failed\n");
         return 1;
     }
     // The session state starts zeroed for every pack (upstream 853aa46, ec64796): a native pack, and a canonical one
@@ -1678,7 +1684,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // and a reused allocation then held overflow/NaN that saturated the layer stack.  --serve zeroes it per request.
     O::core_session_zero(ss, g, nullptr, main_cs);
     if (!O::gpu_stream_sync(main_cs)) {
-        std::fprintf(stderr, "strata generate: zeroing the session state failed\n");
+        std::fprintf(stderr, "architec generate: zeroing the session state failed\n");
         return 1;
     }
     mrope_guard.armed = false;
@@ -1699,7 +1705,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         }
     }
     if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-        std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+        std::fprintf(stderr, "architec generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                              "%.2f GiB of pinned RAM\n", (long long) ss.qsa_states[ss.qsa_primary()].n_slots * 4,
                      (long long) o.max_context, (double) O::core_qsa_kv_host_bytes() / 1073741824.0);
 
@@ -1718,12 +1724,12 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         half_dump_file.reset(std::fopen(o.dump_halves.c_str(), "wb"));
         half_dump = half_dump_file.get();
         if (half_dump == nullptr) {
-            std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_halves.c_str());
+            std::fprintf(stderr, "architec generate: cannot write %s\n", o.dump_halves.c_str());
             return 1;
         }
         const size_t n = (size_t) g.n_layers * (size_t) half_stride;
         if (!O::gpu_alloc_host((void**) &half_stage, n * sizeof(float))) {
-            std::fprintf(stderr, "strata generate: cannot pin the half-dump staging buffer\n");
+            std::fprintf(stderr, "architec generate: cannot pin the half-dump staging buffer\n");
             return 1;
         }
         ss.block.dump = half_stage;
@@ -1731,7 +1737,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
 
     core_Doorbell db;
     if (O::core_doorbell_init(g, K, db) == 0) {
-        std::fprintf(stderr, "strata generate: doorbell_init failed\n");
+        std::fprintf(stderr, "architec generate: doorbell_init failed\n");
         return 1;
     }
     ss.db = &db;
@@ -1766,7 +1772,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             if (pio.mode != kernels_PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
         }
         if (!ple_table.open(o.ple_gguf, err, pio)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
         // Recommend, never force: when the default direct reads measure slow, say so.  The switch to the mapped reads
@@ -1780,16 +1786,16 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             const auto pol_rps = archi_own::b70_startup::ple_probe_policy(O::gpu_device_name(0), force_ple_probe);
             const double rps = pol_rps.has_value() ? *pol_rps : O::ple_direct_rows_per_s(ple_table);
             if (pol_rps.has_value())
-                std::fprintf(stderr, "strata: b70_startup_policy: PLE direct read probe -> %.0f rows/s [bench skipped]\n", rps);
+                std::fprintf(stderr, "architec: b70_startup_policy: PLE direct read probe -> %.0f rows/s [bench skipped]\n", rps);
             else if (rps >= kSlowRowsPerS)
-                std::fprintf(stderr, "strata generate: PLE direct read probe: %.0f rows/s (fine)\n", rps);
+                std::fprintf(stderr, "architec generate: PLE direct read probe: %.0f rows/s (fine)\n", rps);
             static const bool auto_mmap = [] {
                 const char* v = std::getenv("STRATA_PLE_AUTO_MMAP");
                 return v != nullptr && std::strtol(v, nullptr, 10) == 1;
             }();
             if (rps > 0 && rps < kSlowRowsPerS) {
                 if (!o.ple_io_explicit && auto_mmap) {
-                    std::fprintf(stderr, "strata generate: --ple-io direct measures slow here (%.0f rows/s, about %.0f MB/s of "
+                    std::fprintf(stderr, "architec generate: --ple-io direct measures slow here (%.0f rows/s, about %.0f MB/s of "
                                          "random 4 KiB reads): using --ple-io mmap instead (the OS file cache holds the pages; "
                                          "--ple-io direct forces the old mode, --ple-io ram keeps the table in RAM)\n",
                                  rps, rps * 4096.0 / 1e6);
@@ -1797,11 +1803,11 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                     pio.mode = kernels_PleIo::Mmap;
                     pio.keepalive_ms = 0;
                     if (!ple_table.open(o.ple_gguf, err, pio)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                        std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                         return 1;
                     }
                 } else {
-                    std::fprintf(stderr, "strata generate: WARNING: --ple-io direct measures slow here (%.0f rows/s, about %.0f "
+                    std::fprintf(stderr, "architec generate: WARNING: --ple-io direct measures slow here (%.0f rows/s, about %.0f "
                                          "MB/s of random 4 KiB reads): a prompt can spend minutes reading layer 1 and trip the "
                                          "stall watchdog (#1425, #1629). --ple-io mmap was 40-100x faster on some DRAM-less "
                                          "NVMe drives but 7x slower on a SATA SSD (#2040), so it is not chosen for you; "
@@ -1819,19 +1825,19 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             // forced.  (WSL's virtual disk says rotational: not there.)
             std::string dev;
             if (!O::platform_under_wsl() && O::on_rotational_disk(o.ple_gguf, dev) == 1)
-                std::fprintf(stderr, "strata generate: WARNING: the n-gram table (%s) is on a rotational disk (%s): "
+                std::fprintf(stderr, "architec generate: WARNING: the n-gram table (%s) is on a rotational disk (%s): "
                                      "--ple-io direct reads it at random and can stall a prompt for minutes (#605). "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
                                      "recommended\n", o.ple_gguf.c_str(), dev.c_str());
         }
 #endif
         if (pio.lock)
-            std::fprintf(stderr, "strata generate: PLE table %s (--ple-io ram) in %.1f s\n",
+            std::fprintf(stderr, "architec generate: PLE table %s (--ple-io ram) in %.1f s\n",
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
                          std::chrono::duration<double>(Clock::now() - tpl).count());
-        std::fprintf(stderr, "strata generate: PLE table format %s\n", ple_table.format());
+        std::fprintf(stderr, "architec generate: PLE table format %s\n", ple_table.format());
         if (pio.keepalive_ms > 0)
-            std::fprintf(stderr, "strata generate: the SSD is kept awake while rows are read: one page of the table after "
+            std::fprintf(stderr, "architec generate: the SSD is kept awake while rows are read: one page of the table after "
                                  "%.0f ms without a read, until %.0f s after the last request "
                                  "(STRATA_SSD_KEEPALIVE=0 turns it off)\n", pio.keepalive_ms, pio.keepalive_window_s);
         const core_WeightRef* wk = wt.find("blk.1.ple_key.weight");
@@ -1841,7 +1847,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         const core_WeightRef* wnc = wt.find("blk.1.ple_norm_conv.weight");
         const core_WeightRef* wc = wt.find("blk.1.ple_conv1d.weight");
         if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
-            std::fprintf(stderr, "strata generate: the pack has no blk.1.ple_* tensors, so the PLE cannot be "
+            std::fprintf(stderr, "architec generate: the pack has no blk.1.ple_* tensors, so the PLE cannot be "
                                  "wired - and running without it is a DIFFERENT MODEL (LEDGER L123)\n");
             return 1;
         }
@@ -1853,7 +1859,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         const bool conv_f16 = wc->kind == core_WeightKind::F16InF32 ||
                               (wc->kind == core_WeightKind::Verbatim && wc->code_bits == 0);
         if (!conv_f16 || wc->bytes != (uint64_t) wc->elements * 2) {
-            std::fprintf(stderr, "strata generate: blk.1.ple_conv1d.weight is not stored as F16 (pack index kind %d, "
+            std::fprintf(stderr, "architec generate: blk.1.ple_conv1d.weight is not stored as F16 (pack index kind %d, "
                                  "%llu B for %lld values); the PLE conv1d kernel reads F16 - repack with "
                                  "tools/iq_pack.py\n",
                          (int) wc->kind, (unsigned long long) wc->bytes, (long long) wc->elements);
@@ -1874,7 +1880,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             if (!wk->native_data || (wk->native_type != 42 && wk->native_type != 18 && wk->native_type != 23 &&
                                      wk->native_type != 8 && wk->native_type != O::kernels_kNativeQ8Rows) ||
                 !wk->native_q8_1) {
-                std::fprintf(stderr, "strata generate: native PLE key is absent or incompatible\n");
+                std::fprintf(stderr, "architec generate: native PLE key is absent or incompatible\n");
                 return 1;
             }
             ss.ple.w.key_native_data = wk->native_data;
@@ -1895,20 +1901,20 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         ss.ple.emb_host = ple_emb_host.data();
         if (!O::gpu_alloc_device((void**) &ple_emb_dev, (size_t) O::kernels_NG_N_EMBD * 4) ||
             !O::gpu_alloc_device((void**) &ple_scratch, O::core_ple_run_scratch_bytes())) {
-            std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
+            std::fprintf(stderr, "architec generate: the PLE buffers failed\n");
             return 1;
         }
         ss.ple.emb_dev = ple_emb_dev;
         ss.ple.scratch = ple_scratch;
         if (!ss.ple.ready()) {
-            std::fprintf(stderr, "strata generate: the PLE run is not ready after construction\n");
+            std::fprintf(stderr, "architec generate: the PLE run is not ready after construction\n");
             return 1;
         }
-        std::fprintf(stderr, "strata generate: PLE on, table %llu rows of %s\n",
+        std::fprintf(stderr, "architec generate: PLE on, table %llu rows of %s\n",
                      (unsigned long long) ple_table.rows(), o.ple_gguf.c_str());
     } else {
         std::fprintf(stderr,
-                     "strata generate: PLE OFF by explicit --no-ple diagnostic request.\n"
+                     "architec generate: PLE OFF by explicit --no-ple diagnostic request.\n"
                      "  The tokens below are NOT this model's; this is only useful for A/B measurement.\n");
     }
     O::mem_mark("the session (KV, GDN state, PLE history)");
@@ -1917,7 +1923,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     float* d_parts = nullptr;
     if (!O::gpu_alloc_device(&d_parts, (size_t) K * g.n_embd * 4) ||
         !O::gpu_memset(d_parts, 0, (size_t) K * g.n_embd * 4)) {
-        std::fprintf(stderr, "strata generate: the parts buffer failed\n");
+        std::fprintf(stderr, "architec generate: the parts buffer failed\n");
         return 1;
     }
 
@@ -1932,7 +1938,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         const bool last = i + 1 == split_devs.size();
         double free_gib = 0;
         if (!core_RemoteExperts::preflight(st.dev, free_gib, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
         const core_OnDevice on(st.dev);
@@ -1944,22 +1950,22 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             add_foreign(lb, le, skip_s, false);
             core_NativeDense::set_layer_range((int) lb, (int) le);
             if (!core_WeightTable::pool_bytes(o.pack, pool_s, err, &skip_s)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
             std::fprintf(stderr,
-                         "strata generate: layer split: CUDA%d loads the dense weights of layers %lld-%lld only\n",
+                         "architec generate: layer split: CUDA%d loads the dense weights of layers %lld-%lld only\n",
                          st.dev, (long long) lb, (long long) le - 1);
         }
         void* arena_s = nullptr;
         if (!O::gpu_alloc_device(&arena_s, pool_s) ||
             !st.wt.load(o.pack, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s)) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d weights: %s\n", st.dev,
+            std::fprintf(stderr, "architec generate: layer split, CUDA%d weights: %s\n", st.dev,
                          err.empty() ? "the weight arena does not fit" : err.c_str());
             return 1;
         }
         if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
+            std::fprintf(stderr, "architec generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
                          err.c_str());
             return 1;
         }
@@ -1971,20 +1977,20 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         if (session_ok) st.stream = O::gpu_stream_create();
         if (session_ok && st.stream) st.adapt_stream = O::gpu_stream_create();
         if (!session_ok || !st.stream || !st.adapt_stream || !O::gpu_event_create(&st.adapt_ev)) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d: the session state failed\n", st.dev);
+            std::fprintf(stderr, "architec generate: layer split, CUDA%d: the session state failed\n", st.dev);
             return 1;
         }
         const core_WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
             (last && !o.native_head_gguf.empty() && !st.head.load(o.native_head_gguf, g.n_embd, wo_s->ne1, err))) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d head: %s%s\n", st.dev,
+            std::fprintf(stderr, "architec generate: layer split, CUDA%d head: %s%s\n", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
                          wo_s == nullptr ? "" : O::vram_free_note().c_str());
             return 1;
         }
         // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
         if (!O::kernels_cvec_replicate(err)) {
-            std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
+            std::fprintf(stderr, "architec generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
         }
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
@@ -1992,7 +1998,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         if (o.vision) {
             if (!O::gpu_alloc_device(&st.mrope, mrope_host.size() * sizeof(int32_t)) ||
                 !O::gpu_copy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t))) {
-                std::fprintf(stderr, "strata generate: layer split, CUDA%d: the image position table failed\n", st.dev);
+                std::fprintf(stderr, "architec generate: layer split, CUDA%d: the image position table failed\n", st.dev);
                 return 1;
             }
             O::kernels_mrope_table_set(st.mrope);
@@ -2003,12 +2009,12 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             std::string bursts;
             const double bw = O::probe_pcie_h2d_gbps(&bursts);
             if (bw > 0.0) st.pcie_frac = O::pcie_frac_for_gbps(bw, 0.55);
-            std::fprintf(stderr, "strata generate: layer split: CUDA%d PCIe probe %.1f GB/s (best of %s) -> pcie_frac "
+            std::fprintf(stderr, "architec generate: layer split: CUDA%d PCIe probe %.1f GB/s (best of %s) -> pcie_frac "
                                  "%.2f\n", st.dev, bw, bursts.c_str(), st.pcie_frac);
         }
         size_t fb = 0, tb = 0;
         O::gpu_mem_info(&fb, &tb);
-        std::fprintf(stderr, "strata generate: layer split: CUDA%d holds its weights, session%s; %.2f GiB free\n",
+        std::fprintf(stderr, "architec generate: layer split: CUDA%d holds its weights, session%s; %.2f GiB free\n",
                      st.dev, last ? " and head" : "", (double) fb / 1073741824.0);
     }
     GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
@@ -2061,7 +2067,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                             ? "it is not run with helper expert caches on a layer split"
                         : !o.serve ? "it needs --serve" : nullptr;
         if (why != nullptr) {
-            if (want_batch_mtp > 0) std::fprintf(stderr, "strata generate: WARNING: --batch-mtp is off: %s\n", why);
+            if (want_batch_mtp > 0) std::fprintf(stderr, "architec generate: WARNING: --batch-mtp is off: %s\n", why);
             batch_mtp = false;
         }
     }
@@ -2073,7 +2079,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     static const core_ModelGeometry draft_geometry{};
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
-            std::fprintf(stderr, "strata generate: --mtp is ignored without --spec T (T >= 2)\n");
+            std::fprintf(stderr, "architec generate: --mtp is ignored without --spec T (T >= 2)\n");
             o.mtp.clear();
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
@@ -2088,7 +2094,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                              pool_ev_u64.size());
         const bool mtp_failed = !o.mtp.empty() && !startup_paused([&] { return mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, mtp_t, err, o.mtp_window); });
         mtp.set_staging_view(nullptr, 0, nullptr, 0);
-        if (mtp_failed) { std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), O::vram_free_note().c_str()); return 1; }
+        if (mtp_failed) { std::fprintf(stderr, "architec generate: %s%s\n", err.c_str(), O::vram_free_note().c_str()); return 1; }
     }
     startup_chrono.mark("mtp_load");
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
@@ -2098,7 +2104,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // arena registers tens of GiB of host pages, like the drafter above (on Windows the driver then refused the
     // head's allocation with GiBs free).
     const core_WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
+    if (wo == nullptr) { std::fprintf(stderr, "architec generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
     core_NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
@@ -2108,10 +2114,10 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         const bool head_ok = startup_paused([&] { return native_head.load(o.native_head_gguf, g.n_embd, n_vocab, err); });
         native_head.set_staging_view(nullptr, 0, nullptr, 0);
         if (!head_ok) {
-            std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), O::vram_free_note().c_str());
+            std::fprintf(stderr, "architec generate: %s%s\n", err.c_str(), O::vram_free_note().c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: experimental native Q5_K head, %llu bytes, in %.1f s\n",
+        std::fprintf(stderr, "architec generate: experimental native Q5_K head, %llu bytes, in %.1f s\n",
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
     }
@@ -2120,7 +2126,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     startup_chrono.mark("head_load");
     float* d_logits = nullptr;
     if (!O::gpu_alloc_device(&d_logits, (size_t) n_vocab * 4)) {
-        std::fprintf(stderr, "strata generate: the logits buffer failed%s\n", O::vram_free_note().c_str());
+        std::fprintf(stderr, "architec generate: the logits buffer failed%s\n", O::vram_free_note().c_str());
         return 1;
     }
     std::vector<std::unique_ptr<core_SessionState>> bslot_ss;
@@ -2154,23 +2160,23 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         if (o.batch_groups > 1 && (keep == 0 || keep % o.batch_groups != 0)) o.batch_groups = 1;
         if (!say) return;
         if (keep > 0)
-            std::fprintf(stderr, "strata generate: --batch %d: %d slots run - more leave %s no VRAM on this GPU "
+            std::fprintf(stderr, "architec generate: --batch %d: %d slots run - more leave %s no VRAM on this GPU "
                                  "(fewer requests at once: the config's \"parallel\", --batch)\n", batch_asked, keep,
                          beside);
         else
-            std::fprintf(stderr, "strata generate: --batch is off: two slots leave %s no VRAM on this GPU\n", beside);
+            std::fprintf(stderr, "architec generate: --batch is off: two slots leave %s no VRAM on this GPU\n", beside);
     };
     if (o.batch != 0) {
         const char* why = !o.serve ? "it needs --serve"
                         : o.batch < 2 ? "it needs at least 2 slots"
                         : nullptr;
         if (o.batch > O::kernels_kVerifyMaxT && !batch_mtp) {   // --batch-mtp: the slots rotate through the windows
-            std::fprintf(stderr, "strata generate: --batch %d: a window holds %d rows, so %d slots\n", o.batch,
+            std::fprintf(stderr, "architec generate: --batch %d: a window holds %d rows, so %d slots\n", o.batch,
                          O::kernels_kVerifyMaxT, O::kernels_kVerifyMaxT);
             o.batch = O::kernels_kVerifyMaxT;
         }
         if (why != nullptr) {
-            std::fprintf(stderr, "strata generate: --batch is off: %s\n", why);
+            std::fprintf(stderr, "architec generate: --batch is off: %s\n", why);
             o.batch = 0;
         }
         const uint64_t bytes = O::core_session_bytes(g, o.max_context, K, 0, hi0);
@@ -2180,7 +2186,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             if (!O::gpu_alloc_device(&buf, bytes) ||
                 O::core_session_init(g, o.max_context, K, buf, *u, 0, hi0) == 0) {
                 if (buf) O::gpu_free(buf);
-                std::fprintf(stderr, "strata generate: --batch: slot %d's session does not fit (%.2f GiB each)\n", b,
+                std::fprintf(stderr, "architec generate: --batch: slot %d's session does not fit (%.2f GiB each)\n", b,
                              (double) bytes / 1073741824.0);
                 break;
             }
@@ -2201,7 +2207,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                 if (!O::gpu_alloc_device(&buf, sbytes) ||
                     O::core_session_init(g, o.max_context, K, buf, *u, st.ss.layer_lo, st.ss.layer_hi) == 0) {
                     if (buf) O::gpu_free(buf);
-                    std::fprintf(stderr, "strata generate: --batch: CUDA%d holds %zu slot sessions\n", st.dev,
+                    std::fprintf(stderr, "architec generate: --batch: CUDA%d holds %zu slot sessions\n", st.dev,
                                  st.bslots.size());
                     break;
                 }
@@ -2223,7 +2229,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                 stp->bslots.pop_back();
             }
         if (o.batch > 0 && bslot_ss.size() < 2) {
-            std::fprintf(stderr, "strata generate: --batch is off: not two slot sessions fit\n");
+            std::fprintf(stderr, "architec generate: --batch is off: not two slot sessions fit\n");
             for (void* b : bslot_buf) O::gpu_free(b);
             bslot_ss.clear();
             bslot_buf.clear();
@@ -2259,19 +2265,19 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             if (r.from_auto) {
                 o.batch_groups = r.groups;
                 if (r.serial == program_batch_groups_Serial::TwoCardsSerialFaster)
-                    std::fprintf(stderr, "strata generate: --batch-groups auto: 1 group of %d slots - %s; --batch-groups "
+                    std::fprintf(stderr, "architec generate: --batch-groups auto: 1 group of %d slots - %s; --batch-groups "
                                          "%d asks for the pipelined groups\n", o.batch,
                                  O::program_batch_groups_serial_what(r.serial), r.would_be);
                 else if (r.serial != program_batch_groups_Serial::None)
-                    std::fprintf(stderr, "strata generate: --batch-groups auto: 1 group of %d slots - %s does not run "
+                    std::fprintf(stderr, "architec generate: --batch-groups auto: 1 group of %d slots - %s does not run "
                                          "in pipelined groups; --batch-groups %d would pipeline them and turn it off\n",
                                  o.batch, O::program_batch_groups_serial_what(r.serial), r.would_be);
                 else
-                    std::fprintf(stderr, "strata generate: --batch-groups auto: %d group%s of %d slot%s\n", r.groups,
+                    std::fprintf(stderr, "architec generate: --batch-groups auto: %d group%s of %d slot%s\n", r.groups,
                                  r.groups == 1 ? "" : "s", o.batch / r.groups, o.batch / r.groups == 1 ? "" : "s");
             }
             if (o.batch_groups > 1 && (stages.empty() || o.batch % o.batch_groups != 0)) {
-                std::fprintf(stderr, "strata generate: --batch-groups %d is off: it needs a layer split over GPUs of "
+                std::fprintf(stderr, "architec generate: --batch-groups %d is off: it needs a layer split over GPUs of "
                                      "their own and to divide --batch %d\n", o.batch_groups, o.batch);
                 o.batch_groups = 1;
             }
@@ -2280,7 +2286,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             O::gpu_stream_sync(main_cs);
             size_t fb = 0, tb = 0;
             O::gpu_mem_info(&fb, &tb);
-            std::fprintf(stderr, "strata generate: --batch: %d slot sessions (%.2f GiB each); %.2f GiB free\n", o.batch,
+            std::fprintf(stderr, "architec generate: --batch: %d slot sessions (%.2f GiB each); %.2f GiB free\n", o.batch,
                          (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
         }
     }
@@ -2295,7 +2301,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             core_SessionState& slot_ss = last_st ? *last_st->bslots[(size_t) b] : *bslot_ss[(size_t) b];
             if (!d->load(o.mtp, draft_geometry, slot_ss, o.spec, err, o.mtp_window, &mtp)) {
                 // the slot sessions took what VRAM they could: this slot and the ones after it are given back
-                std::fprintf(stderr, "strata generate: --batch: slot %d's drafter does not fit (%s)%s\n", b,
+                std::fprintf(stderr, "architec generate: --batch: slot %d's drafter does not fit (%s)%s\n", b,
                              err.c_str(), O::vram_free_note().c_str());
                 drop_slots(b, "their drafters", true);
                 break;
@@ -2309,10 +2315,10 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     for (int r = 1; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) {
         double free_gib = 0;
         if (!core_RemoteExperts::preflight(remote_dev[r], free_gib, err)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
+        std::fprintf(stderr, "architec generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
                      remote_dev[r], free_gib);
     }
 

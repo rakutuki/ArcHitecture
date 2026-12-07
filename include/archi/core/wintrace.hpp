@@ -38,7 +38,7 @@ inline void event(const char* fmt, ...) {
     va_start(ap, fmt);
     std::vsnprintf(b, sizeof b, fmt, ap);
     va_end(ap);
-    std::fprintf(stderr, "strata trace: graph %s\n", b);
+    std::fprintf(stderr, "architec trace: graph %s\n", b);
     std::fflush(stderr);
 }
 

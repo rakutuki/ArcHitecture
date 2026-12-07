@@ -122,7 +122,7 @@ public:
         } else if (stage && ops_.staging_ready && ops_.n_stages == 0 && staged_len_ < 0) {
             std::string e;
             if (!ops_.stage_save(ops_.ctx, L, e)) {
-                std::fprintf(stderr, "strata serve: checkpoint stage: %s\n", e.c_str());
+                std::fprintf(stderr, "architec serve: checkpoint stage: %s\n", e.c_str());
                 return false;
             }
             staged_ = std::move(c);
@@ -148,7 +148,7 @@ public:
         std::string e;
         const bool ok = ops_.unstage(ops_.ctx, staged_, e);
         if (ok) keep_checkpoint(std::move(staged_), staged_len_, staged_tail_);
-        else std::fprintf(stderr, "strata serve: checkpoint unstage: %s\n", e.c_str());
+        else std::fprintf(stderr, "architec serve: checkpoint unstage: %s\n", e.c_str());
         staged_ = Ck{};
         staged_len_ = -1;
         return ok;

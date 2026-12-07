@@ -364,7 +364,7 @@ inline void report_first_nonfinite(const float* logits, int T, int64_t n_vocab, 
         for (int64_t v = 0; v < n_vocab; ++v) bad += !std::isfinite(logits[(size_t) t * n_vocab + v]);
         if (bad) {
             reported = true;
-            std::fprintf(stderr, "strata dbg: verify window at position %lld, row %d: %lld of %lld logits non-finite "
+            std::fprintf(stderr, "architec dbg: verify window at position %lld, row %d: %lld of %lld logits non-finite "
                                  "(token out %d)\n", (long long) pos0, t, (long long) bad, (long long) n_vocab, out[t]);
         }
     }

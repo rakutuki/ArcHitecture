@@ -401,7 +401,7 @@ struct Options {
 
 inline void print_usage(std::FILE* out = stderr) {
     std::fprintf(out,
-                 "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
+                 "architec generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
@@ -856,7 +856,7 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             if (missing) return missing_error();
             std::string aerr;
             if (hooks.validate_aux_cpus != nullptr && !hooks.validate_aux_cpus(o.aux_cpus, aerr))
-                return fail("strata generate: " + aerr);
+                return fail("architec generate: " + aerr);
         }
         else if (a == "--pool-tasks") {
             const char* v = next("--pool-tasks");
@@ -864,7 +864,7 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             char* end = nullptr;
             const long tasks = std::strtol(v, &end, 10);
             if (end == v || *end != '\0' || tasks < 0 || tasks > kMaxPoolTasks)
-                return fail("strata generate: --pool-tasks expects an integer in 0..4096 (0 = automatic)");
+                return fail("architec generate: --pool-tasks expects an integer in 0..4096 (0 = automatic)");
             o.pool_tasks = (int) tasks;
         }
         else if (a == "--no-host-worker") o.no_host_worker = true;
@@ -920,7 +920,7 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             o.batch_cpu_split[0] = (int) std::strtol(v, &e, 10);
             o.batch_cpu_split[1] = e != v && *e == ',' ? (int) std::strtol(e + 1, nullptr, 10) : 0;
             if (o.batch_cpu_split[0] < 1 || o.batch_cpu_split[1] < 1)
-                return fail("strata generate: --batch-cpu-split takes N0,N1 (CPU workers for each stage)");
+                return fail("architec generate: --batch-cpu-split takes N0,N1 (CPU workers for each stage)");
         }
         else if (a == "--spec-oracle") o.spec_oracle = next("--spec-oracle");
         else if (a == "--spec-corrupt") o.spec_corrupt = (int) std::strtol(next("--spec-corrupt"), nullptr, 10);
@@ -942,7 +942,7 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             if (missing) return missing_error();
             o.spec_window_given = true;
             if (o.spec_window != "auto" && o.spec_window != "min-p")
-                return fail("strata generate: --spec-window takes auto or min-p, not " + o.spec_window);
+                return fail("architec generate: --spec-window takes auto or min-p, not " + o.spec_window);
         }
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
@@ -1002,7 +1002,7 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
         else if (a == "--mtp-hnorm") {
             const std::string v = next("--mtp-hnorm");
             if (missing) return missing_error();
-            if (v != "pooled" && v != "stream") return fail("strata generate: --mtp-hnorm takes pooled or stream");
+            if (v != "pooled" && v != "stream") return fail("architec generate: --mtp-hnorm takes pooled or stream");
             o.mtp_hnorm_stream = v == "stream";
         }
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
@@ -1068,7 +1068,7 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             o.mmap_experts = o.resident_pin = true;
             o.resident_gib = std::strtod(next("--resident-budget-gib"), nullptr);
             if (missing) return missing_error();
-            if (!(o.resident_gib > 0)) return fail("strata generate: --resident-budget-gib takes a positive number of GiB");
+            if (!(o.resident_gib > 0)) return fail("architec generate: --resident-budget-gib takes a positive number of GiB");
         }
         else if (a == "--stats") o.stats = true;
         else if (a == "--shared-late") o.shared_late = true;

@@ -49,7 +49,7 @@ inline bool intel_fits(sycl::queue& q) {
         (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(q.get_context(), {d}, {sycl::get_kernel_id<Big>()});
         return true;
     } catch (const sycl::exception& e) {
-        std::fprintf(stderr, "strata: the int8 XMX products do not build for this GPU (%s)\n", e.what());
+        std::fprintf(stderr, "architec: the int8 XMX products do not build for this GPU (%s)\n", e.what());
         return false;
     }
 }
@@ -63,7 +63,7 @@ inline bool intel_layout_ok(sycl::queue& q) {
         ::own::iq_mmq_probe_b70::launch_intel_layout_check_b70<1, kIntel, STRATA_SUB_GROUP(16)>(q, out);
         q.memcpy(&res, out, sizeof(int)).wait();
     } catch (const sycl::exception& e) {
-        std::fprintf(stderr, "strata: the int8 XMX layout check did not run (%s)\n", e.what());
+        std::fprintf(stderr, "architec: the int8 XMX layout check did not run (%s)\n", e.what());
         res = 0;
     }
     sycl::free(out, q);
@@ -94,7 +94,7 @@ inline int intel_shape_of(sycl::queue& q, CombosFn combos) {
         }
         if (!rep || !intel_fits(q)) return 0;
         if (intel_layout_ok(q)) return 1;
-        std::fprintf(stderr, "strata: the GPU's int8 XMX accumulators are laid out otherwise: the experts' prompt "
+        std::fprintf(stderr, "architec: the GPU's int8 XMX accumulators are laid out otherwise: the experts' prompt "
                              "products do not take them\n");
         return 0;
     });

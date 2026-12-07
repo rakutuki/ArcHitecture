@@ -539,14 +539,14 @@ inline int run_gpu_stages_diag(const StageDiagOps& ops, int64_t n_layers) {
     std::string err;
     double mix = 0, ffn = 0, post = 0;
     if (!ops.replay_stages || !ops.replay_stages(mix, ffn, post, err, ops.ctx)) {
-        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        std::fprintf(stderr, "architec generate: %s\n", err.c_str());
         return 1;
     }
     const int reps = 20;
     double t_mix = 0, t_ffn = 0, t_post = 0;
     for (int r = 0; r < reps; ++r) {
         if (!ops.replay_stages(mix, ffn, post, err, ops.ctx)) {
-            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
         t_mix += mix;
@@ -569,7 +569,7 @@ inline int run_gpu_stages_diag(const StageDiagOps& ops, int64_t n_layers) {
         double f2 = 0, p2 = 0;
         for (int r = 0; r < reps; ++r) {
             if (!ops.replay_stages_per_layer || !ops.replay_stages_per_layer(per, f2, p2, err, ops.ctx)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
             for (int64_t l = 0; l < n_layers; ++l) acc[(size_t) l] += per[(size_t) l];
@@ -595,7 +595,7 @@ inline int run_gpu_stages_diag(const StageDiagOps& ops, int64_t n_layers) {
         std::vector<double> acc5(5, 0.0), per, s5;
         for (int r = 0; r < reps; ++r) {
             if (!ops.replay_stage_prefixes || !ops.replay_stage_prefixes(s5, per, err, ops.ctx)) {
-                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
             for (int k = 0; k < 5; ++k) acc5[(size_t) k] += s5[(size_t) k];
@@ -629,7 +629,7 @@ inline int run_gpu_stages_diag(const StageDiagOps& ops, int64_t n_layers) {
                 double acc = 0, one = 0;
                 for (int r = 0; r < reps; ++r) {
                     if (!ops.replay_stage_sweep || !ops.replay_stage_sweep(k, one, err, ops.ctx)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                        std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                         return 1;
                     }
                     acc += one;
@@ -660,24 +660,24 @@ inline int run_graph_only_diag(const StageDiagOps& ops, int64_t n_layers) {
     std::string err;
     // one warm pass so the first launch does not pay for page mapping
     if (!ops.replay_pre || !ops.replay_pre(err, ops.ctx)) {
-        std::fprintf(stderr, "strata generate: session_replay warm: %s\n", err.c_str());
+        std::fprintf(stderr, "architec generate: session_replay warm: %s\n", err.c_str());
         return 1;
     }
     if (!ops.device_sync || !ops.device_sync(ops.ctx)) {
-        std::fprintf(stderr, "strata generate: session_replay warm faulted\n");
+        std::fprintf(stderr, "architec generate: session_replay warm faulted\n");
         return 1;
     }
     const int reps = 20;
     const auto t0 = std::chrono::steady_clock::now();
     for (int r = 0; r < reps; ++r) {
         if (!ops.replay_pre(err, ops.ctx)) {
-            std::fprintf(stderr, "strata generate: session_replay: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: session_replay: %s\n", err.c_str());
             return 1;
         }
     }
     if (!ops.device_sync(ops.ctx)) {
         const char* le = ops.last_error ? ops.last_error(ops.ctx) : "";
-        std::fprintf(stderr, "strata generate: session_replay faulted: %s\n", le ? le : "");
+        std::fprintf(stderr, "architec generate: session_replay faulted: %s\n", le ? le : "");
         return 1;
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (double) reps;
@@ -696,23 +696,23 @@ inline int run_gpu_only_full_diag(const StageDiagOps& ops, int64_t n_layers,
     for (int r = -1; r < reps; ++r) {   // r == -1 is the warm pass, not counted
         const auto t0 = std::chrono::steady_clock::now();
         if (!ops.replay_full || !ops.replay_full(err, ops.ctx)) {
-            std::fprintf(stderr, "strata generate: session_replay_full: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: session_replay_full: %s\n", err.c_str());
             return 1;
         }
         // The sync is INSIDE the interval on purpose: it is the wait for the GPU, so t1 - t0 is GPU time.
         if (!ops.stream_sync || !ops.stream_sync(ops.ctx)) {
             const char* le = ops.last_error ? ops.last_error(ops.ctx) : "";
-            std::fprintf(stderr, "strata generate: gpu-only-full layers faulted: %s\n", le ? le : "");
+            std::fprintf(stderr, "architec generate: gpu-only-full layers faulted: %s\n", le ? le : "");
             return 1;
         }
         const auto t1 = std::chrono::steady_clock::now();
         if (!ops.run_head || !ops.run_head(err, ops.ctx)) {
-            std::fprintf(stderr, "strata generate: gpu-only-full lm_head: %s\n", err.c_str());
+            std::fprintf(stderr, "architec generate: gpu-only-full lm_head: %s\n", err.c_str());
             return 1;
         }
         if (!ops.stream_sync(ops.ctx)) {
             const char* le = ops.last_error ? ops.last_error(ops.ctx) : "";
-            std::fprintf(stderr, "strata generate: gpu-only-full head faulted: %s\n", le ? le : "");
+            std::fprintf(stderr, "architec generate: gpu-only-full head faulted: %s\n", le ? le : "");
             return 1;
         }
         const auto t2 = std::chrono::steady_clock::now();

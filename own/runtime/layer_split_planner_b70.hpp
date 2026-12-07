@@ -206,7 +206,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
     for (int i = 0; i < ns; ++i) {
         const double lbw = link_gbps[(size_t) i];
         append_log(res.stderr_log, in.log_file,
-                   "strata generate: layer split auto: CUDA%d link %.1f GB/s (a 64 KiB copy %.3f ms) -> "
+                   "architec generate: layer split auto: CUDA%d link %.1f GB/s (a 64 KiB copy %.3f ms) -> "
                    "miss cost x%.2f\n",
                    dev_of_stage(i), lbw, copy_ms[(size_t) i], link_scale[(size_t) i]);
     }
@@ -281,7 +281,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
         int64_t held = 0;
         const double one = predict({}, hm, held);
         append_log(res.stderr_log, in.log_file,
-                   "strata generate: layer split auto: CUDA0 alone would take %.1f ms per window (~%.1f%% "
+                   "architec generate: layer split auto: CUDA0 alone would take %.1f ms per window (~%.1f%% "
                    "of the routed mass cached)\n",
                    one, 100.0 * hm);
     }
@@ -382,7 +382,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
         if (pick_ms >= given_ms * 0.98) pick = given;
         else
             append_log(res.stderr_log, in.log_file,
-                       "strata generate: layer split auto: stage order %s (%.1f ms per decode window, "
+                       "architec generate: layer split auto: stage order %s (%.1f ms per decode window, "
                        "%.1f in the given order %s; --split-order as-given keeps that)\n",
                        order_text(pick).c_str(), pick_ms, given_ms, order_text(given).c_str());
 
@@ -410,7 +410,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
                     pcis += (pcis.empty() ? "" : ",") + pci;
                 }
                 append_log(res.stderr_log, in.log_file,
-                           "strata generate: layer split auto: with %s first the window is predicted at "
+                           "architec generate: layer split auto: with %s first the window is predicted at "
                            "%.1f ms: setup --gpus in that order (the cards %s) would be faster\n",
                            order_text(first_best).c_str(), first_ms, pcis.c_str());
             }
@@ -452,7 +452,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
                 share_pick = !best.empty();
                 if (share_pick)
                     append_log(res.stderr_log, in.log_file,
-                               "strata generate: layer split auto: K=%s would give a stage fewer than "
+                               "architec generate: layer split auto: K=%s would give a stage fewer than "
                                "%lld layers (a tiny expert cache there clamps the prompt chunk of every "
                                "card) and leave that card idle; chose K=%s instead, which gives each card "
                                "at least its share of the layers by its room for experts (%.1f ms per "
@@ -472,13 +472,13 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
                 best_held = first_held; best_room = first_room;
                 priced = std::move(first_priced);
                 append_log(res.stderr_log, in.log_file,
-                           "strata generate: layer split auto: K=%s gives a stage fewer than %lld "
+                           "architec generate: layer split auto: K=%s gives a stage fewer than %lld "
                            "layers (a tiny expert cache clamps the prompt chunk), but no placement with "
                            "at least that many layers can start; keeping it\n",
                            fmt(first).c_str(), (long long) kMinStageLayers);
             } else {
                 append_log(res.stderr_log, in.log_file,
-                           "strata generate: layer split auto: K=%s would give a stage fewer than %lld "
+                           "architec generate: layer split auto: K=%s would give a stage fewer than %lld "
                            "layers (a tiny expert cache there clamps the prompt chunk of every card); "
                            "chose K=%s instead (%.1f ms per decode window, not %.1f)\n",
                            fmt(first).c_str(), (long long) kMinStageLayers,
@@ -491,7 +491,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
         gate = false;
         search();
         append_log(res.stderr_log, in.log_file,
-                   "strata generate: layer split auto: WARNING: no placement leaves every card room for the "
+                   "architec generate: layer split auto: WARNING: no placement leaves every card room for the "
                    "prompt path's buffers (%lld MiB a stage%s); the engine may run out of VRAM at start: a "
                    "smaller --max-context, a smaller --prefill chunk or a smaller --vram-reserve-mib leaves "
                    "more\n",
@@ -506,7 +506,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
         const size_t i = pick_with_headroom(cand, in.headroom_tol);
         if (cand[i].cuts != best) {
             append_log(res.stderr_log, in.log_file,
-                       "strata generate: layer split auto: K=%s instead of K=%s (%.1f against %.1f ms per "
+                       "architec generate: layer split auto: K=%s instead of K=%s (%.1f against %.1f ms per "
                        "decode window, its fullest card keeps %lld MiB, not %lld; #1440, "
                        "STRATA_SPLIT_HEADROOM=0 keeps K=%s)\n",
                        fmt(cand[i].cuts).c_str(), fmt(best).c_str(), cand[i].ms, best_ms,
@@ -526,7 +526,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
     std::string ks;
     for (const int64_t k : best) ks += (ks.empty() ? "" : ",") + std::to_string(k);
     append_log(res.stderr_log, in.log_file,
-               "strata generate: layer split auto: K=%s - predicted %.1f ms per decode window; the caches "
+               "architec generate: layer split auto: K=%s - predicted %.1f ms per decode window; the caches "
                "hold %lld of %zu profiled pairs (~%.1f%% of the routed mass)\n",
                ks.c_str(), best_ms, (long long) best_held, in.prof.size(), 100.0 * best_mass);
 
@@ -552,7 +552,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
             std::string as;
             for (const int64_t k : *alt) as += (as.empty() ? "" : ",") + std::to_string(k);
             append_log(res.stderr_log, in.log_file,
-                       "strata generate: layer split auto: NEAR TIE - K=%s is predicted %.1f ms per "
+                       "architec generate: layer split auto: NEAR TIE - K=%s is predicted %.1f ms per "
                        "decode window, within %.1f%% of K=%s (%.1f ms); the cards differ, so the "
                        "prediction may not rank them (it prices decode, not the prompt).  To try the "
                        "other: --layer-split %s\n",
@@ -602,7 +602,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
         const bool faster = ms < best_ms * (1.0 - gain_pct / 100.0);
         const bool helper = nh > 0 && (role == "helper" || (role.empty() && faster));
         append_log(res.stderr_log, in.log_file,
-                   "strata generate: layer split auto: CUDA%d as a helper expert cache instead: %.1f ms per "
+                   "architec generate: layer split auto: CUDA%d as a helper expert cache instead: %.1f ms per "
                    "decode window (%lld more experts there, ~%.1f%% of the routed mass on the GPUs) "
                    "against %.1f split at K=%s -> %s%s\n",
                    dev_of_stage(h), ms, (long long) nh, all > 0 ? 100.0 * kept / all : 0.0, best_ms, ks.c_str(),

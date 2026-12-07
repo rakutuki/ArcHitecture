@@ -1,0 +1,84 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "generic-x86_64-v3",
+      "displayName": "generic-x86_64-v3",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "icx",
+        "CMAKE_CXX_COMPILER": "icx",
+        "ARCHI_CPU_TARGET": "generic-x86_64-v3",
+        "ARCHI_BUILD_TESTS": "ON",
+        "ARCHI_BUILD_LAUNCHER": "ON"
+      }
+    },
+    {
+      "name": "generic-x86_64-v3-release",
+      "displayName": "generic-x86_64-v3-release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "icx",
+        "CMAKE_CXX_COMPILER": "icx",
+        "ARCHI_CPU_TARGET": "generic-x86_64-v3",
+        "ARCHI_BUILD_TESTS": "OFF",
+        "ARCHI_BUILD_LAUNCHER": "ON"
+      }
+    },
+    {
+      "name": "zen5-b70-native",
+      "displayName": "zen5-b70-native",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-zen5",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "icx",
+        "CMAKE_CXX_COMPILER": "icx",
+        "ARCHI_CPU_TARGET": "zen5-b70-native",
+        "ARCHI_BUILD_TESTS": "ON",
+        "ARCHI_BUILD_LAUNCHER": "ON"
+      }
+    },
+    {
+      "name": "zen5-b70-native-release",
+      "displayName": "zen5-b70-native-release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-zen5-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "icx",
+        "CMAKE_CXX_COMPILER": "icx",
+        "ARCHI_CPU_TARGET": "zen5-b70-native",
+        "ARCHI_BUILD_TESTS": "OFF",
+        "ARCHI_BUILD_LAUNCHER": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "generic-x86_64-v3",
+      "configurePreset": "generic-x86_64-v3"
+    },
+    {
+      "name": "generic-x86_64-v3-release",
+      "configurePreset": "generic-x86_64-v3-release"
+    },
+    {
+      "name": "zen5-b70-native",
+      "configurePreset": "zen5-b70-native"
+    },
+    {
+      "name": "zen5-b70-native-release",
+      "configurePreset": "zen5-b70-native-release"
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 // Origin: own (ArcHitecture)
 // SPDX-License-Identifier: MIT
-// Pure Win32 API GUI Launcher v1.2.2 (C++20, zero external dependencies, zero external DLLs).
+// Pure Win32 API GUI Launcher v1.3.0 (C++20, zero external dependencies, zero external DLLs).
 // Features:
 //   - Clean 3-tab Owner-Draw layout (Main / Advanced / Environment & Build) with seamless Dark/Light theme
 //   - Strict running-state input locking (all non-runtime-mutable settings disabled while server/build runs)
@@ -8,6 +8,7 @@
 //   - Default <AppRoot>/models root (user-configurable & persisted in config/launcher-prefs.json)
 //   - Hidden keepwarm (internally preserved at 25s to prevent Intel Arc 60s offload DRAM OOM)
 //   - Verified-model simple Control Vector preset (IQ3_S normal / UD-IQ4_XS normal; zero bundled .gguf)
+//   - ArcHitecture-H build presets (generic x86-64-v3 default / Zen 5 native) + host CPU ISA diagnostics (CPUID/XCR0)
 //   - Clean engine log prefix display ("architec:") & keepwarm 4-line filter
 #pragma once
 
@@ -713,9 +714,10 @@ private:
         lbl_toolchain_  = make_card_label(L"ツールチェーン: 確認中...", &tab_env_ctrls_);
         lbl_preset_     = make_card_label(L"ビルドプリセット:", &tab_env_ctrls_);
         cmb_preset_     = make_combo(CBS_DROPDOWNLIST, IDC_CMB_PRESET, &tab_env_ctrls_);
-        ::SendMessageW(cmb_preset_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Zen 5 + B70 Release (全バイナリ)"));
-        ::SendMessageW(cmb_preset_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Zen 5 + B70 + テスト一式"));
-        ::SendMessageW(cmb_preset_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Vision + Launcher のみ (CPU)"));
+        for (BuildPreset bp : kBuildPresetOrder) {
+            const std::wstring lbl = build_preset_label(bp);
+            ::SendMessageW(cmb_preset_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+        }
         ::SendMessageW(cmb_preset_, CB_SETCURSEL, 0, 0);
         chk_auto_start_ = make_check(L"ビルド完了後に自動でサーバーを起動", IDC_CHK_AUTO_START, &tab_env_ctrls_);
         ::SendMessageW(chk_auto_start_, BM_SETCHECK, BST_CHECKED, 0);
@@ -1144,14 +1146,16 @@ private:
         detail += L"oneAPI      : " + (env_.has_oneapi_setvars ? env_.oneapi_setvars.wstring() : L"未検出") + L"\r\n";
         detail += L"CMake       : " + (env_.has_cmake ? env_.cmake_exe.wstring() : L"未検出") + L"\r\n";
         detail += L"Ninja       : " + (env_.has_ninja ? env_.ninja_exe.wstring() : L"未検出") + L"\r\n";
-        detail += L"VS Tools    : " + (env_.has_vs_build_tools ? env_.vs_install_dir.wstring() : L"未検出");
+        detail += L"VS Tools    : " + (env_.has_vs_build_tools ? env_.vs_install_dir.wstring() : L"未検出") + L"\r\n";
+        detail += L"CPU ISA     : " + utf8_to_wide(env_.cpu_isa.empty() ? std::string("unknown") : env_.cpu_isa);
         set_ctrl_text(edt_env_detail_, detail);
 
         auto mark = [](bool ok) -> const wchar_t* { return ok ? L"OK" : L"未検出"; };
         std::wstring tc = L"ツールチェーン: oneAPI=" + std::wstring(mark(env_.has_oneapi_setvars)) +
                           L" | CMake=" + mark(env_.has_cmake) +
                           L" | Ninja=" + mark(env_.has_ninja) +
-                          L" | VS BuildTools=" + mark(env_.has_vs_build_tools);
+                          L" | VS BuildTools=" + mark(env_.has_vs_build_tools) +
+                          L" | CPU ISA: " + utf8_to_wide(env_.cpu_isa.empty() ? std::string("unknown") : env_.cpu_isa);
         if (!env_.has_engine_exe) {
             tc += env_.ready_to_build()
                       ? L"  -> 未ビルド検出: 下の [⚙ オフラインビルド実行] で完結可能"
@@ -1373,9 +1377,8 @@ private:
         if (mode_ != RunMode::Idle) return;
         refresh_environment(false, false);
         int pidx = static_cast<int>(::SendMessageW(cmb_preset_, CB_GETCURSEL, 0, 0));
-        BuildPreset preset = (pidx == 1) ? BuildPreset::Zen5B70WithTests
-                           : (pidx == 2) ? BuildPreset::CpuOnlyTools
-                                         : BuildPreset::Zen5B70Release;
+        BuildPreset preset = (pidx >= 0 && pidx < static_cast<int>(kBuildPresetOrder.size())) ? kBuildPresetOrder[static_cast<size_t>(pidx)]
+                                                                                              : BuildPreset::GenericX86_64V3Release;
         if (preset != BuildPreset::CpuOnlyTools && !env_.ready_to_build()) {
             ::MessageBoxW(hwnd_,
                           L"フルビルドには Intel oneAPI (setvars.bat)・CMake・Ninja・ソースツリーが必要です。",

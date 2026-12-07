@@ -401,7 +401,7 @@ inline int run_single_shot_per_token(const SingleShotConfig& cfg, SingleShotStat
             ops.set_ple_prev(prev0, prev1, ops.ctx);
         }
         std::fprintf(stderr,
-                     "strata generate: prefill %lld tokens in %lld chunks, %.1f ms (%.1f tok/s); experts "
+                     "architec generate: prefill %lld tokens in %lld chunks, %.1f ms (%.1f tok/s); experts "
                      "streamed %lld (%lld by DMA, host %.1f ms), resident %lld, on the CPU %lld (share %.2f); "
                      "PLE %.1f ms\n",
                      (long long) stats.prefill_tokens, (long long) stats.prefill_chunks, stats.prefill_total_ms,
@@ -427,7 +427,7 @@ inline int run_single_shot_per_token(const SingleShotConfig& cfg, SingleShotStat
             break;
         }
         if (pos >= cfg.max_context) {
-            std::fprintf(stderr, "strata generate: ran out of context at position %lld\n", (long long) pos);
+            std::fprintf(stderr, "architec generate: ran out of context at position %lld\n", (long long) pos);
             return 2;
         }
 
@@ -453,7 +453,7 @@ inline int run_single_shot_per_token(const SingleShotConfig& cfg, SingleShotStat
         }
 
         if (pos % 256 == 0 || pos + 1 >= n_prompt - 1) {
-            std::fprintf(stderr, "strata generate: position %lld, token %lld%s\n", (long long) pos, (long long) tok,
+            std::fprintf(stderr, "architec generate: position %lld, token %lld%s\n", (long long) pos, (long long) tok,
                          pos < n_prompt ? " (prompt)" : "");
         }
 
@@ -488,7 +488,7 @@ inline int run_single_shot_per_token(const SingleShotConfig& cfg, SingleShotStat
                 if (!std::isfinite(v)) ++bad;
             }
             if (bad != 0) {
-                std::fprintf(stderr, "strata generate: %d of %lld logits are not finite at position %lld\n", bad,
+                std::fprintf(stderr, "architec generate: %d of %lld logits are not finite at position %lld\n", bad,
                              (long long) cfg.n_vocab, (long long) pos);
                 return 1;
             }
@@ -508,7 +508,7 @@ inline int run_single_shot_per_token(const SingleShotConfig& cfg, SingleShotStat
         int next = 0;
         if (ops.sample_token == nullptr || !ops.sample_token(pos, &next, ops.ctx)) return 1;
         if (next < 0 || next >= cfg.n_vocab) {
-            std::fprintf(stderr, "strata generate: the sampler returned %d, outside 0..%lld\n", next,
+            std::fprintf(stderr, "architec generate: the sampler returned %d, outside 0..%lld\n", next,
                          (long long) (cfg.n_vocab - 1));
             return 1;
         }
@@ -559,11 +559,11 @@ inline int run_single_shot_spec(const SingleShotConfig& cfg, SingleShotStats& st
 
     std::vector<int64_t> oracle, follow;
     if (!cfg.spec_oracle.empty() && !read_ids(cfg.spec_oracle, oracle)) {
-        std::fprintf(stderr, "strata generate: cannot read --spec-oracle %s\n", cfg.spec_oracle.c_str());
+        std::fprintf(stderr, "architec generate: cannot read --spec-oracle %s\n", cfg.spec_oracle.c_str());
         return 2;
     }
     if (!cfg.spec_follow.empty() && !read_ids(cfg.spec_follow, follow)) {
-        std::fprintf(stderr, "strata generate: cannot read --spec-follow %s\n", cfg.spec_follow.c_str());
+        std::fprintf(stderr, "architec generate: cannot read --spec-follow %s\n", cfg.spec_follow.c_str());
         return 2;
     }
 
@@ -604,7 +604,7 @@ inline int run_single_shot_spec(const SingleShotConfig& cfg, SingleShotStats& st
     std::vector<uint8_t> fdiff((size_t) cfg.spec, 0);
     std::FILE* hashes = cfg.window_hashes.empty() ? nullptr : std::fopen(cfg.window_hashes.c_str(), "w");
     if (!cfg.window_hashes.empty() && hashes == nullptr) {
-        std::fprintf(stderr, "strata generate: cannot write %s\n", cfg.window_hashes.c_str());
+        std::fprintf(stderr, "architec generate: cannot write %s\n", cfg.window_hashes.c_str());
         return 1;
     }
 
@@ -676,7 +676,7 @@ inline int run_single_shot_spec(const SingleShotConfig& cfg, SingleShotStats& st
         const bool timed_round = !first_window;
         ++window_hist[(size_t) T];
         if (p + T > cfg.max_context) {
-            std::fprintf(stderr, "strata generate: ran out of context at position %lld\n", (long long) p);
+            std::fprintf(stderr, "architec generate: ran out of context at position %lld\n", (long long) p);
             if (hashes != nullptr) std::fclose(hashes);
             return 2;
         }
@@ -844,7 +844,7 @@ inline int run_single_shot_spec(const SingleShotConfig& cfg, SingleShotStats& st
             ops.policy_observe_chain(T_mtp, chain_n, a, cm, round_ms, ops.ctx);
         }
         if (rounds % 64 == 0) {
-            std::fprintf(stderr, "strata generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
+            std::fprintf(stderr, "architec generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                          (long long) stats.produced.size(), (long long) rounds);
         }
     }

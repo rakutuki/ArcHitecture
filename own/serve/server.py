@@ -684,7 +684,7 @@ def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None, lang
         job.close()
         raise
     if rbt > 0:
-        print(f"[strata] thinking budget: {rbt} tokens (reasoning_budget_tokens)", flush=True)
+        print(f"[architec] thinking budget: {rbt} tokens (reasoning_budget_tokens)", flush=True)
     svc = Service(eng, tok, tmpl, name, vis, kw, int(cfg.get("default_max_tokens", 4096)), rbt, ka,
                   lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg)
     svc.winjob = job

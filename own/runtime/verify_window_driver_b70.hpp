@@ -491,7 +491,7 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
     // The stamps are recorded in the window graph, so they need a clock a kernel reads: without one the profile is off
     // rather than the capture failing.  Level Zero native commands and profiling tags cannot be recorded in a graph.
     if (prof_on_ && !k_gpu_stamp_available()) {
-        std::fprintf(stderr, "strata verify: STRATA_VERIFY_PROFILE needs a device-scope clock (ext_oneapi_clock_device), "
+        std::fprintf(stderr, "architec verify: STRATA_VERIFY_PROFILE needs a device-scope clock (ext_oneapi_clock_device), "
                              "which this device does not have; the stage profile is off\n");
         prof_on_ = false;
     }
@@ -557,7 +557,7 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
         else if (const auto pol = archi_own::b70_startup::graph_branch_policy(
                      gpu_device_name(core_current_device()), false)) {
             df_branch_ = *pol;   // the Arc Pro B70: 223.5 us in a row, 243.8 branched, at every logged start
-            std::fprintf(stderr, "strata: b70_startup_policy: graph side branches: not used [bench skipped]\n");
+            std::fprintf(stderr, "architec: b70_startup_policy: graph side branches: not used [bench skipped]\n");
         } else {
             try {
                 df_branch_ = k_graph_branch_pays(cs_, df_side_[0], df_side_[1]);
@@ -579,7 +579,7 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
         const char* v = std::getenv("STRATA_VERIFY_SEGMENTED");
         segmented_ = v != nullptr ? vd::env_flag(v, false) : !k_doorbell_visible(cs_);
         if (segmented_)
-            std::fprintf(stderr, "strata verify: the GPU's running kernels do not see the host's writes: each window "
+            std::fprintf(stderr, "architec verify: the GPU's running kernels do not see the host's writes: each window "
                                  "runs as segments the host launches (slower)\n");
     }
     // E-6: a layer whose routed experts are all resident is planned on the device (STRATA_VERIFY_DEVICE_PLAN=1: on;
@@ -602,7 +602,7 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
         }
         if (!ok2) { device_plan_ = false; res_graph_ = false; }
     }
-    std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers\n", max_t,
+    std::fprintf(stderr, "architec verify: window up to %d tokens, %.1f MiB of device buffers\n", max_t,
                  (double) lay.arena_bytes / 1048576.0);
     return true;
 }
@@ -1700,7 +1700,7 @@ inline bool capture_impl(Bind& vwb, int T, std::string& err, bool nopcie) {
     {   // said before the capture: a process that exits inside it leaves this line as the trace (upstream 0f931943)
         size_t total_b = 0;
         if (gpu_mem_info(&free0, &total_b))
-            std::fprintf(stderr, "strata verify: capturing the %d-token window (%zu MiB of VRAM free)\n", T, free0 >> 20);
+            std::fprintf(stderr, "architec verify: capturing the %d-token window (%zu MiB of VRAM free)\n", T, free0 >> 20);
     }
     if (!gpu_begin_capture(cs_)) {
         err = "verify: begin capture failed";
@@ -1734,10 +1734,10 @@ inline bool capture_impl(Bind& vwb, int T, std::string& err, bool nopcie) {
     if (segmented_) segs_[T].push_back(last);
     else slot = last;
     if (std::getenv("STRATA_VERIFY_NODES") != nullptr)   // what the window graph holds (SYCL names no kernels)
-        std::fprintf(stderr, "strata verify: the %d-token window graph has %zu nodes%s\n", T,
+        std::fprintf(stderr, "architec verify: the %d-token window graph has %zu nodes%s\n", T,
                      gpu_graph_nodes(segmented_ ? segs_[T].back() : slot), nopcie ? " (no PCIe path)" : "");
     const bool synced = gpu_stream_sync(cs_);
-    std::fprintf(stderr, "strata verify: captured the %d-token window (sync %s)\n", T,
+    std::fprintf(stderr, "architec verify: captured the %d-token window (sync %s)\n", T,
                  synced ? "ok" : gpu_last_error());
     graph_free0_ = free0;   // what the graph takes shows at its first run, measured once run() has the window's tokens
     return wt_scope.done(true);
@@ -1781,7 +1781,7 @@ inline bool capture_res(Bind& vwb, int T, std::string& err) {
         return wt_scope.done(false);
     }
     const bool synced = gpu_stream_sync(cs_);
-    std::fprintf(stderr, "strata verify: captured the %d-token window with every expert resident (sync %s)\n", T,
+    std::fprintf(stderr, "architec verify: captured the %d-token window with every expert resident (sync %s)\n", T,
                  synced ? "ok" : gpu_last_error());
     return wt_scope.done(true);
 }
@@ -2022,7 +2022,7 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
     if (!(res ? capture_res(T, err) : use_nopcie ? capture_nopcie(T, err) : capture(T, err)) || !capture_commit(err)) return false;
     if (use_nopcie) {
         static bool said = false;
-        if (!said) { said = true; std::fprintf(stderr, "strata verify: M6 skip-empty-pcie ON (pcie_num=0)\n"); }
+        if (!said) { said = true; std::fprintf(stderr, "architec verify: M6 skip-empty-pcie ON (pcie_num=0)\n"); }
     }
     VWD_DBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
@@ -2206,7 +2206,7 @@ inline bool init_slots(Bind& vwb, const std::vector<typename O::t_SessionState*>
     tail_snap_b_ = reinterpret_cast<float*>(static_cast<uint8_t*>(arena_b_) + a);
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
-    std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences\n", (long long) S);
+    std::fprintf(stderr, "architec verify: batch windows of up to %lld sequences\n", (long long) S);
     return true;
 }
 
@@ -2252,7 +2252,7 @@ inline bool capture_batch(Bind& vwb, const int* rows, int S, int hbase, std::str
         return false;
     }
     const bool synced = gpu_stream_sync(cs_);
-    std::fprintf(stderr, "strata verify: captured the batch window over slots %s (sync %s)\n",
+    std::fprintf(stderr, "architec verify: captured the batch window over slots %s (sync %s)\n",
                  vd::format_row_list(rows, S).c_str(),
                  synced ? "ok" : gpu_last_error());
     return true;

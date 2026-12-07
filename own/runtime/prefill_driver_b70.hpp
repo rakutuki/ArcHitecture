@@ -113,7 +113,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
         // STRATA_KVA_ANY_MODEL=1 (research): allowed on a shape KVA was not measured on, with a warning once
         std::atomic<bool>& warned = O::once_flag(0);
         if (!warned.exchange(true))
-            std::fprintf(stderr, "strata prefill: WARNING: STRATA_KVA_ANY_MODEL=1: KVA was only measured on Qwen3.8-Flash-Next "
+            std::fprintf(stderr, "architec prefill: WARNING: STRATA_KVA_ANY_MODEL=1: KVA was only measured on Qwen3.8-Flash-Next "
                                  "(48 layers, 512 experts); this model has %lld layers and %lld experts\n",
                          (long long) g.n_layers, (long long) g.n_expert);
     }
@@ -183,7 +183,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
     const bool hcw_check = hcw_own && O::hcf_env_flag("STRATA_HCW_OWN_CHECK", false);
     if (hcw_own) {
         std::atomic<bool>& hcw_said = O::once_flag(1);
-        if (!hcw_said.exchange(true)) std::fprintf(stderr, "strata: prefill hc write (own) on\n");
+        if (!hcw_said.exchange(true)) std::fprintf(stderr, "architec: prefill hc write (own) on\n");
     }
     HcwScratch hcw_sc;
     std::vector<uint8_t> hcw_seen((size_t) O::kHcfMaxLayers * 2, 0);   // (layer, half) checked this chunk: 1 seen, 2 norm, 4 xn16_lo
@@ -275,7 +275,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
     }
     for (int64_t c0 = 0; c0 < n; c0 += m.T) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
-        if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
+        if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "architec trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(m.T, n - c0), p0 = pos0 + c0;
         // STRATA_KVA: this chunk is approximated in the layers at and after the split when its last position is
         // before the suffix frontier (v1 keeps the frontier on a chunk boundary: no layer ever splits one chunk
@@ -602,7 +602,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     std::string& hcf_why = O::hcf_why();
                     static const bool hcf_on = [&] {
                         const bool ok = O::hcf_static_ok(hc_own, hcf_why);
-                        std::fprintf(stderr, "strata: prefill hc fused up+mix (own) %s%s%s%s\n", ok ? "on" : "off",
+                        std::fprintf(stderr, "architec: prefill hc fused up+mix (own) %s%s%s%s\n", ok ? "on" : "off",
                                      ok ? "" : " (", ok ? "" : hcf_why.c_str(), ok ? "" : ")");
                         return ok;
                     }();
@@ -616,7 +616,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     if (hcf_on && !hc_fused_done) {
                         std::atomic<bool>& said = O::once_flag(2);
                         if (!said.exchange(true))
-                            std::fprintf(stderr, "strata: prefill hc fused up+mix: a half-layer took the P28 path "
+                            std::fprintf(stderr, "architec: prefill hc fused up+mix: a half-layer took the P28 path "
                                                  "(layer %lld half %d: weight view, alignment or kernel build)\n",
                                          (long long) l, half);
                     }
@@ -806,7 +806,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                             std::sort(u.begin(), u.end());
                             sum_u += (double) (std::unique(u.begin(), u.end()) - u.begin());
                         }
-                        std::fprintf(stderr, "strata prefill: selection overlap at %lld: 16-query tiles read %.1f%% of the "
+                        std::fprintf(stderr, "architec prefill: selection overlap at %lld: 16-query tiles read %.1f%% of the "
                                              "cells one query at a time does\n", (long long) p0, sum_w > 0 ? 100.0 * sum_u / sum_w : 0.0);
                     }
                     // STRATA_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming
@@ -853,7 +853,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                             if (p0 + t + 1 > m.cap) { ++sel_queries; shared += (double) c; cells += (double) w; }
                         }
                         if (qsa_index + 1 == g.n_qsa_layers())
-                            std::fprintf(stderr, "strata prefill: FP16 indexer keys: %lld of %lld selections identical; "
+                            std::fprintf(stderr, "architec prefill: FP16 indexer keys: %lld of %lld selections identical; "
                                                  "where the selection is sparse, %.4f%% of cells shared (%lld queries)\n",
                                          same, queries, cells > 0 ? 100.0 * shared / cells : 100.0, sel_queries);
                     }
@@ -1548,7 +1548,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                     {   // P31-1: say once which dequant path the FP16 streamed walk takes (the slot rule reads this line)
                         std::atomic<bool>& dqg_said = O::once_flag(4);
                         if (stream_all && !use_mmq && lay.native && !dqg_said.exchange(true))
-                            std::fprintf(stderr, "strata: prefill dequant group (own) %s (var %d)%s\n", dqg_on ? "on" : "off", dqg_var,
+                            std::fprintf(stderr, "architec: prefill dequant group (own) %s (var %d)%s\n", dqg_on ? "on" : "off", dqg_var,
                                          dqg_env ? (dq_fused_g ? "" : " (STRATA_PF_DQ_FUSED=0)") : " (STRATA_PF_DQ_GROUP=0)");
                     }
                     size_t dqg_cur = 0;               // this layer's cursor into m.dqg_ptrs
@@ -1832,7 +1832,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                         stats_.experts_helper += n_help;
                         if (static bool said = false; !said) {
                             said = true;
-                            std::fprintf(stderr, "strata: the helper GPU computes the prompt's experts it holds that at "
+                            std::fprintf(stderr, "architec: the helper GPU computes the prompt's experts it holds that at "
                                                  "most %lld tokens O::route to (%lld of a layer's, %lld rows)\n",
                                          (long long) hs.max_rows, (long long) n_help, (long long) rows_help);
                         }
@@ -1847,7 +1847,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                         stats_.experts_cpu += n_cpu;
                         if (static bool said = false; !said) {
                             said = true;
-                            std::fprintf(stderr, "strata: STRATA_PREFILL_CPU_SHARE: the CPU pool computes %lld of a layer's "
+                            std::fprintf(stderr, "architec: STRATA_PREFILL_CPU_SHARE: the CPU pool computes %lld of a layer's "
                                          "%lld streamed experts (share %.2f)\n", (long long) n_cpu, (long long) n_stream,
                                          stats_.cpu_share);
                         }
@@ -1876,7 +1876,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                         static int64_t reported = -1;
                         if ((bgu || bdm || bbo || bh > 0) && reported != stats_.chunks) {
                             reported = stats_.chunks;
-                            std::fprintf(stderr, "strata dbg: layer %lld (mmq %d, types %d/%d, %zu experts): non-finite GU %lld "
+                            std::fprintf(stderr, "architec dbg: layer %lld (mmq %d, types %d/%d, %zu experts): non-finite GU %lld "
                                          "H %lld Dm %lld bo %lld of T %lld\n", (long long) l, (int) use_mmq, mmq_gt, mmq_dt,
                                          order.size(), (long long) bgu, (long long) bh, (long long) bdm, (long long) bbo,
                                          (long long) T);
@@ -2077,7 +2077,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
         const char* mode = kva.skip == KvaConfig::Skip::Moe ? "moe-skip" : "identity";
         const char* only = kva.only == KvaConfig::Only::Gdn ? ", gdn layers only"
                          : kva.only == KvaConfig::Only::Qsa ? ", qsa layers only" : "";
-        std::fprintf(stderr, "strata prefill: KVA on: split %lld, suffix %lld, approximated %lld of %lld positions "
+        std::fprintf(stderr, "architec prefill: KVA on: split %lld, suffix %lld, approximated %lld of %lld positions "
                              "in %lld of %lld chunks, mode %s%s\n",
                      (long long) kva_split, (long long) kva_suffix, (long long) kva_positions, (long long) n,
                      (long long) kva_chunks, (long long) (n > 0 && m.T > 0 ? (n + m.T - 1) / m.T : 0), mode, only);
@@ -2086,7 +2086,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
             // it and reads only the new tokens, exactly, over the cells this read left; nothing is approximated twice.
             std::atomic<bool>& said = O::once_flag(5);
             if (!said.exchange(true))
-                std::fprintf(stderr, "strata prefill: KVA: the late layers (%lld and up) hold approximated cells for "
+                std::fprintf(stderr, "architec prefill: KVA: the late layers (%lld and up) hold approximated cells for "
                                      "the first %lld positions of this prompt; a follow-up turn that continues from "
                                      "this state reads its new tokens exactly on top of them (nothing is approximated "
                                      "twice); STRATA_KVA=0 reads every prompt exactly\n",
@@ -2096,11 +2096,11 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
         // KVA-8 (observability): a run that was configured for KVA but fell back completely must say so and why,
         // or an operator cannot tell it apart from a run where the feature was never asked for.
         if (kva_why_not == O::kKvaShapeReason)
-            std::fprintf(stderr, "strata prefill: KVA configured but NOT applied: this model's shape (%lld layers, %lld experts) "
+            std::fprintf(stderr, "architec prefill: KVA configured but NOT applied: this model's shape (%lld layers, %lld experts) "
                                  "is not one KVA was measured on (STRATA_KVA_ANY_MODEL=1 allows it)\n",
                          (long long) g.n_layers, (long long) g.n_expert);
         else
-            std::fprintf(stderr, "strata prefill: KVA configured but NOT applied: %s (prompt %lld positions, "
+            std::fprintf(stderr, "architec prefill: KVA configured but NOT applied: %s (prompt %lld positions, "
                                  "min_prompt %lld, suffix %lld, split %lld)\n",
                          kva_why_not != nullptr ? kva_why_not : "not applicable", (long long) n, (long long) kva.min_prompt,
                          (long long) kva_suffix, (long long) kva_split);
@@ -2119,7 +2119,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
             std::fprintf(stderr, " %lld non-finite (max |x| %.3g)", (long long) c, mx);
         };
         const int64_t last = (n - 1) % m.T;
-        std::fprintf(stderr, "strata dbg: prompt end: last residual row");
+        std::fprintf(stderr, "architec dbg: prompt end: last residual row");
         bad(m.R + last * O::D, O::D);
         if (ss.ple.ready()) { std::fprintf(stderr, "; PLE history"); bad(ss.ple.hist, (int64_t) O::k_NG_HIST * O::k_NG_HC_DIM); }
         std::fprintf(stderr, "; GDN state 0");
@@ -2146,9 +2146,9 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
             std::snprintf(b, sizeof b, " %s %.0f (%.1f%%)", O::kPfNames[i], pt.ms[i], total > 0 ? 100.0 * pt.ms[i] / total : 0.0);
             line += b;
         }
-        std::fprintf(stderr, "strata prefill timing: %lld tokens, GPU timeline %.0f ms, wall %.0f ms, host staging %.0f ms:%s\n",
+        std::fprintf(stderr, "architec prefill timing: %lld tokens, GPU timeline %.0f ms, wall %.0f ms, host staging %.0f ms:%s\n",
                      (long long) n, total, O::ms_since(t_start), stats_.ms_experts_host, line.c_str());
-        std::fprintf(stderr, "strata prefill timing: host: chunk setup (PLE rows, the expert stream plan) %.0f ms, "
+        std::fprintf(stderr, "architec prefill timing: host: chunk setup (PLE rows, the expert stream plan) %.0f ms, "
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms; at each MoE layer: the routing's sync %.0f ms, folding these marks %.0f ms "
                              "(the timing's own cost, charged to 'host grouping'), the grouping %.0f ms\n",
@@ -2166,7 +2166,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
             std::snprintf(h, sizeof(h), "%04llx ", (unsigned long long) (x & 0xffff));
             line += h;
         }
-        std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
+        std::fprintf(stderr, "architec prefill: GDN_HASH %s\n", line.c_str());
     }
     return true;
     return true;
@@ -2766,9 +2766,9 @@ inline bool init(Impl& m, Stats* stats, int64_t& stage_lb, int64_t& stage_le, Li
         {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true))
-                std::fprintf(stderr, "strata prefill: M6 pipeline ring=%d stager_kRing=%d stager_nt=%d(avx512=%d)\n",
-                             O::ring_slots(T), m.stager->kRing, (int) (m6_stager_nt_on() && psb::kHaveAvx512),
-                             (int) psb::kHaveAvx512);
+                std::fprintf(stderr, "architec prefill: M6 pipeline ring=%d stager_kRing=%d stager_nt=%d(avx512=%d)\n",
+                             O::ring_slots(T), m.stager->kRing, (int) (m6_stager_nt_on() && psb::have_avx512_runtime()),
+                             (int) psb::have_avx512_runtime());
         }
         if (!m.stager->init(O::stager_ops(m.stager_host.get()), (size_t) O::MAXBLOB(), threads)) ok = false;
     }
@@ -2917,7 +2917,7 @@ inline int64_t int8_rows_below(const typename O::kcpu_NativeFmt& f, size_t blob)
     // start; STRATA_PREFILL_MMQ (mmq_env) or another shape / device / STRATA_OWN_STARTUP_POLICY=0 runs the timing.
     if (const auto pol = archi_own::b70_startup::mmq_int8_rows_below_policy(
             O::gpu_device_name(O::core_current_device()), f.gu_type, f.d_type, f.n_embd, f.n_ff, mmq_env() >= 0)) {
-        std::fprintf(stderr, "strata: b70_startup_policy: experts' prompt products int8 below %lld [bench skipped]\n",
+        std::fprintf(stderr, "architec: b70_startup_policy: experts' prompt products int8 below %lld [bench skipped]\n",
                      (long long) *pol);
         return *pol;
     }
@@ -2956,7 +2956,7 @@ inline int64_t int8_rows_below(const typename O::kcpu_NativeFmt& f, size_t blob)
     auto* ident = static_cast<int32_t*>(dev((size_t) RMAX * 4));
     auto* wtab = static_cast<const uint8_t**>(dev((size_t) G * sizeof(void*)));
     auto give_up = [&](const char* why) {
-        std::fprintf(stderr, "strata: timing the experts' prompt products: %s (%s); %s\n", why, O::gpu_last_error(),
+        std::fprintf(stderr, "architec: timing the experts' prompt products: %s (%s); %s\n", why, O::gpu_last_error(),
                      fixed == 0 ? "the FP16 path" : "the int8 products");
         return fixed;
     };
@@ -3020,17 +3020,17 @@ inline int64_t int8_rows_below(const typename O::kcpu_NativeFmt& f, size_t blob)
             said += buf;
             if (us8 >= us16) {
                 const int64_t below = won == 0 ? 0 : (int64_t) std::llround(std::sqrt((double) won * (double) r));
-                std::fprintf(stderr, "strata: the experts' prompt products: int8 below %lld rows an expert, FP16 from "
+                std::fprintf(stderr, "architec: the experts' prompt products: int8 below %lld rows an expert, FP16 from "
                                      "there (us int8/FP16 at rows %s)\n", (long long) below, said.c_str());
                 return below;
             }
             won = r;
         }
-        std::fprintf(stderr, "strata: the experts' prompt products: int8 at every size (us int8/FP16 at rows %s)\n",
+        std::fprintf(stderr, "architec: the experts' prompt products: int8 at every size (us int8/FP16 at rows %s)\n",
                      said.c_str());
         return INT64_MAX;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "strata: timing the experts' prompt products: %s; %s\n", e.what(),
+        std::fprintf(stderr, "architec: timing the experts' prompt products: %s; %s\n", e.what(),
                      fixed == 0 ? "the FP16 path" : "the int8 products");
         return fixed;
     }
@@ -3300,7 +3300,7 @@ inline bool draft_kv(Impl& m, Mtp& mtp, const float* R_rows, const int32_t* next
     }
     mtp.ms_prefill += O::ms_since(t0);
     if (timing)
-        std::fprintf(stderr, "strata draft kv: %lld cells from %lld (first needed %lld), batch %lld: drafter idle %.1f ms, "
+        std::fprintf(stderr, "architec draft kv: %lld cells from %lld (first needed %lld), batch %lld: drafter idle %.1f ms, "
                      "the batches %.1f ms, all %.1f ms\n", (long long) n, (long long) cell0,
                      (long long) cell0 + (long long) r0, (long long) B, ms_idle, O::ms_since(tl0), O::ms_since(t0));
     return true;

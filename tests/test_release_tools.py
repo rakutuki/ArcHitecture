@@ -562,3 +562,55 @@ def test_build_pack_four_shards_and_unsloth_normalization(tmp_path, monkeypatch,
     src_meta = json.loads((out / "experts.bin.src.json").read_text())
     assert len(src_meta["shards"]) == 4
     assert src_meta["shards"][-1]["name"] == "m-UD-IQ4_XS-00004-of-00004.gguf"
+
+
+# ---------------------------------------------------------------- ArcHitecture-H additions
+def test_package_target_arch_default_and_validation(tmp_path, monkeypatch, capsys):
+    assert pr.DEFAULT_TARGET_ARCH == "win-x64-b70-b65-x86_64_v3"
+    repo = _fake_repo(tmp_path)
+    out = tmp_path / "dist"
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--repo", str(repo), "--out-dir", str(out),
+                                      "--src-only", "--target-arch", "linux-evil"])
+    assert pr.main() == 1
+    assert "invalid --target-arch" in capsys.readouterr().out
+    # a valid custom arch is accepted (source-only run does not create the bundle, but must not be rejected)
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--repo", str(repo), "--out-dir", str(out),
+                                      "--src-only", "--target-arch", "win-x64-b70-zen5"])
+    assert pr.main() == 0
+
+
+def test_audit_avx512_isa_classifier_and_parsers():
+    import audit_avx512_isa as aa  # noqa: E402
+    # dumpbin format: AVX2 / AVX-VNNI (VEX) lines are clean, EVEX / zmm / mask lines are hits
+    dumpbin = [
+        "  0000000000000000: 48 83 EC 28        sub         rsp,28h",
+        "  0000000000000004: C5 FC 10 04 0A     vmovups     ymm0,ymmword ptr [rdx+rcx]",
+        "  000000000000000A: C4 E2 7D 50 C1     vpdpbusd    ymm0,ymm0,ymm1",
+        "  0000000000000010: 62 B1 7C 48 10 04  vmovups     zmm0,zmmword ptr [rdx+r9]",
+        "                    0A",
+        "  0000000000000020: 62 F2 7D 28 50 C1  vpdpbusd    ymm0,ymm0,ymm1",
+        "  0000000000000030: 62 F1 7C 29 10 C1  vmovups     ymm0 {k1}{z},ymm1",
+    ]
+    r = aa.scan_lines(dumpbin, "dumpbin")
+    assert r["instructions"] == 6
+    assert r["total"] == 3
+    assert r["hits"]["zmm"] == 1 and r["hits"]["evex_bytes"] == 3 and r["hits"]["mask_regs"] >= 1 and r["hits"]["mask_syntax"] == 1
+    # llvm-objdump format
+    llvm = [
+        "      10: 62 f1 7c 48 10 00            	vmovups	zmm0, zmmword ptr [rax]",
+        "      16: c5 fc 28 c1                  	vmovaps	ymm0, ymm1",
+        "      1a: 66 0f 6f 00                  	movdqa	xmm0, xmmword ptr [rax]",
+    ]
+    r = aa.scan_lines(llvm, "llvm")
+    assert r["instructions"] == 3 and r["total"] == 1
+    # plain AVX2 mnemonics that look AVX-512-ish are not hits
+    for m in ("vcvtdq2ps", "vpmovzxbd", "vpmovmskb", "vextractf128", "vpsravd", "vpdpbusd", "vmovdqu"):
+        assert not aa._RE_MNEMONIC.match(m), m
+    for m in ("vcvtudq2ps", "vpmovqd", "vextractf32x4", "vmovdqu64", "kmovw", "vpternlogd"):
+        assert aa._RE_MNEMONIC.match(m), m
+
+
+def test_audit_avx512_isa_allow_list_names():
+    import audit_avx512_isa as aa  # noqa: E402
+    assert set(aa.ALLOWED_AVX512_OBJS) == {"expert.cpp.obj", "iq_avx512.cpp.obj", "tq_avx512.cpp.obj",
+                                           "pinned_copy_avx512.cpp.obj", "vision_kernels_avx512.cpp.obj"}

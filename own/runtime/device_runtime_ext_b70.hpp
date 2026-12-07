@@ -536,7 +536,7 @@ inline std::vector<DeviceT> discover_and_select_devices(Ops&& ops) {
     if (archi_own::b70_startup::subchrono_enabled()) {
         const double total_enum_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enum0).count();
-        std::fprintf(stderr, "strata: device_enum_ms: get_devices=%.1f%s total=%.1f\n",
+        std::fprintf(stderr, "architec: device_enum_ms: get_devices=%.1f%s total=%.1f\n",
                      get_dev_ms, dev_detail.c_str(), total_enum_ms);
     }
     const devrt::DeviceSelectionResult sel = devrt::select_and_rank_devices(meta, pci_env);
@@ -561,7 +561,7 @@ inline bool measure_marks_with_subchrono(int ordinal, MeasureFn&& measure_fn) {
     if (archi_own::b70_startup::subchrono_enabled()) {
         const double marks_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count();
-        std::fprintf(stderr, "strata: runtime_init_ms: ordinal=%d measure_marks=%.1f\n", ordinal, marks_ms);
+        std::fprintf(stderr, "architec: runtime_init_ms: ordinal=%d measure_marks=%.1f\n", ordinal, marks_ms);
     }
     return result;
 }
@@ -574,7 +574,7 @@ inline bool resolve_event_mark_mode(NameFn&& device_name, WarmupFn&& warmup_barr
         if (dec.has_value()) {
             // one cheap submit keeps the Level Zero lazy init here, not in the first cold prefill
             warmup_barrier();
-            std::fputs("strata: b70_startup_policy: event mark -> barrier [bench skipped]\n", stderr);
+            std::fputs("architec: b70_startup_policy: event mark -> barrier [bench skipped]\n", stderr);
             std::fflush(stderr);
             return *dec;
         }

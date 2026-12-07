@@ -490,7 +490,7 @@ inline void refine_split(SplitRefineState& r, PcieSplitTimes& t, bool both, int 
     t.c *= f;
     t.cb0 *= f;
     t.cb *= f;
-    std::fprintf(stderr, "strata: PCIe split: the decode's CPU pool calls took %.2fx the start-up times; an expert on "
+    std::fprintf(stderr, "architec: PCIe split: the decode's CPU pool calls took %.2fx the start-up times; an expert on "
                          "the CPU is now %.3f ms (%.3f beside the link), update %d of 3\n", ratio, t.c, t.cb, r.updates);
 }
 

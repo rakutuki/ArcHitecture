@@ -490,7 +490,7 @@ inline int handle_gen_request(BindT& b) {
                         sl.checks.clear();
                         ++n_slots;
                     }
-                std::fprintf(stderr, "strata serve: after non-finite logits (#879): dropped the live session, %zu "
+                std::fprintf(stderr, "architec serve: after non-finite logits (#879): dropped the live session, %zu "
                                      "checkpoint%s, %zu parked conversation%s and %zu idle slot%s (%zu running slot%s "
                                      "not kept after their reply); reading this prompt from token 0\n", n_checks,
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
@@ -538,7 +538,7 @@ inline int handle_gen_request(BindT& b) {
                 const archi_own::conv_ckpt_b70::ImageMismatch mm = archi_own::conv_ckpt_b70::find_image_mismatch<typename O::ConvCheckpoint>(
                     resume, live_ok, live, live_imgs, checks, ids, n, req_imgs);
                 if (mm.deep > 0)
-                    std::fprintf(stderr, "strata serve: conversation cache: the state at %lld tokens has this prompt's "
+                    std::fprintf(stderr, "architec serve: conversation cache: the state at %lld tokens has this prompt's "
                                          "tokens but picture %zu (at token %lld) is not the same as when it was saved: it "
                                          "cannot be reused (#2228)\n", (long long) mm.deep, mm.picture, (long long) mm.at);
             }
@@ -556,7 +556,7 @@ inline int handle_gen_request(BindT& b) {
                 const size_t need = disk.load_bytes(saved.index);
                 if (!O::conversation_memory_admit(O::available_host_bytes(), need,
                                                              floor)) {
-                    std::fprintf(stderr, "strata serve: conversation save: skip reading %zu MiB (physical RAM "
+                    std::fprintf(stderr, "architec serve: conversation save: skip reading %zu MiB (physical RAM "
                                          "admission)\n", need >> 20);
                 } else {
                     const auto t0 = Clock::now();
@@ -569,14 +569,14 @@ inline int handle_gen_request(BindT& b) {
                             in_tokens = saved.tokens;
                             in_live = saved.live;
                             in_source = "disk";
-                            std::fprintf(stderr, "strata serve: conversation save: read %zu MiB in %.1f ms\n",
+                            std::fprintf(stderr, "architec serve: conversation save: read %zu MiB in %.1f ms\n",
                                          need >> 20,
                                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                         } else {
-                            std::fprintf(stderr, "strata serve: conversation save: %s\n", de.c_str());
+                            std::fprintf(stderr, "architec serve: conversation save: %s\n", de.c_str());
                         }
                     } catch (const std::bad_alloc&) {
-                        std::fprintf(stderr, "strata serve: conversation save: allocation failed; reading the prompt\n");
+                        std::fprintf(stderr, "architec serve: conversation save: allocation failed; reading the prompt\n");
                     }
                 }
             }
@@ -595,7 +595,7 @@ inline int handle_gen_request(BindT& b) {
             // the whole image is checked before the outgoing state is parked or overwritten: an invalid one is
             // dropped and the request falls back to the prefix it had
             if (incoming && !snapshot_validate(*incoming, err)) {
-                std::fprintf(stderr, "strata serve: conversation cache: discard invalid snapshot from %s (%s)\n",
+                std::fprintf(stderr, "architec serve: conversation cache: discard invalid snapshot from %s (%s)\n",
                              in_source, err.c_str());
                 incoming.reset();
                 err.clear();
@@ -603,7 +603,7 @@ inline int handle_gen_request(BindT& b) {
             if (borrow) {
                 const typename O::SavedConvT* donor = conversations.find(parked.serial);
                 if (donor == nullptr || !snapshot_validate(*donor, err)) {
-                    std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
+                    std::fprintf(stderr, "architec serve: conversation cache: cannot borrow from a parked conversation "
                                          "(%s)\n", err.empty() ? "gone" : err.c_str());
                     borrow = false;
                     err.clear();
@@ -642,7 +642,7 @@ inline int handle_gen_request(BindT& b) {
                 if (blocked) {
                     // the outgoing conversation fits only in the donor's room: it keeps its place, the donor is
                     // taken whole as before (it was validated above)
-                    std::fprintf(stderr, "strata serve: conversation cache: no room beside the parked conversation "
+                    std::fprintf(stderr, "architec serve: conversation cache: no room beside the parked conversation "
                                          "this request starts with; taking it instead of borrowing\n");
                     borrow = false;
                     if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
@@ -661,7 +661,7 @@ inline int handle_gen_request(BindT& b) {
                 const auto t0 = Clock::now();
                 if (!copy_from_slot(slot_source, slot_ck, err)) {
                     // the main session may be half written: read this prompt from the start
-                    std::fprintf(stderr, "strata batch: restoring slot %d failed (%s); reading the prompt\n",
+                    std::fprintf(stderr, "architec batch: restoring slot %d failed (%s); reading the prompt\n",
                                  slot_source, err.c_str());
                     err.clear();
                     live.clear();
@@ -688,7 +688,7 @@ inline int handle_gen_request(BindT& b) {
                     live_imgs.clear();
                     resume = slot_tokens;
                     from_live = true;
-                    std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
+                    std::fprintf(stderr, "architec batch: slot %d gave back %lld tokens of this conversation (%s) in "
                                  "%.1f ms\n", slot_source, (long long) slot_tokens,
                                  slot_ck != nullptr ? "its turn checkpoint" : "all it holds",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -725,7 +725,7 @@ inline int handle_gen_request(BindT& b) {
                 resume = parked.tokens;
                 from_live = false;
                 conversations.count_borrow();
-                std::fprintf(stderr, "strata serve: conversation cache: borrowed %lld tokens from a parked "
+                std::fprintf(stderr, "architec serve: conversation cache: borrowed %lld tokens from a parked "
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
@@ -750,7 +750,7 @@ inline int handle_gen_request(BindT& b) {
                                    stdout);
                         return 1;
                     }
-                    std::fprintf(stderr, "strata serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s "
+                    std::fprintf(stderr, "architec serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s "
                                          "resident=%lld\n",
                                  (unsigned long long) draft_hash, (long long) incoming->kv.back().cells,
                                  mtp.kv_state().kv_mode, in_source,
@@ -767,7 +767,7 @@ inline int handle_gen_request(BindT& b) {
                 if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr && conv_stages.empty())
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()));
                 incoming.reset();   // the running state and checkpoint copies are not needed any more
-                std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s, from %s) in %.1f ms; "
+                std::fprintf(stderr, "architec serve: conversation cache: restored %lld tokens (%s, from %s) in %.1f ms; "
                                      "parked=%zu bytes=%zu\n",
                              (long long) resume, from_live ? "live" : "checkpoint", in_source,
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -844,7 +844,7 @@ inline int handle_gen_request(BindT& b) {
                         O::gpu_stream_sync(st->stream);
                     }
                     reread_to = resume;
-                    std::fprintf(stderr, "strata serve: STRATA_CKPT_REREAD: reading %lld tokens again instead of "
+                    std::fprintf(stderr, "architec serve: STRATA_CKPT_REREAD: reading %lld tokens again instead of "
                                          "restoring\n", (long long) resume);
                 } else if (c == nullptr || !O::call_checkpoint_restore(*c, ss, g) || c->stage_parts.size() != stages.size() ||
                            !restore_stages(*c)) {
@@ -886,7 +886,7 @@ inline int handle_gen_request(BindT& b) {
             if (short_read_off_once) {   // upstream #3465: the request after non-finite logits in a prompt window
                 short_read_off_once = false;
                 req_short_read = 0;
-                std::fprintf(stderr, "strata serve: after non-finite logits in a prompt window (#3465): this request reads "
+                std::fprintf(stderr, "architec serve: after non-finite logits in a prompt window (#3465): this request reads "
                                      "its whole prompt through the batched path, none of it through the verify windows\n");
             }
             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
@@ -920,7 +920,7 @@ inline int handle_gen_request(BindT& b) {
                     if (const char* q = std::strstr(buf, "theta=")) pl_theta = (float) std::strtod(q + 6, nullptr);
                     if (const char* q = std::strstr(buf, "force_miss=")) pl_force_miss = std::max(0, (int) std::strtol(q + 11, nullptr, 10));
                     if (const char* q = std::strstr(buf, "short_read=")) req_short_read = std::max(0LL, std::strtoll(q + 11, nullptr, 10));
-                    std::fprintf(stderr, "strata pipeline switch: pw=%d theta=%.3f force_miss=%d short_read=%lld\n", pl_pw,
+                    std::fprintf(stderr, "architec pipeline switch: pw=%d theta=%.3f force_miss=%d short_read=%lld\n", pl_pw,
                                  pl_theta, pl_force_miss, (long long) req_short_read);
                 }
             }
@@ -1171,7 +1171,7 @@ inline int handle_gen_request(BindT& b) {
                     if (!sp.run(ids.data() + a0, b0 - a0, a0, e)) return false;
                     // the measured share, which setup's warm-up writes into the config (--prefill-cpu-share)
                     if (O::cpu_share_setting() < 0.0 && sp.stats().experts_cpu > cpu0)
-                        std::fprintf(stderr, "strata serve: prefill CPU share %.2f (measured)\n", sp.stats().cpu_share);
+                        std::fprintf(stderr, "architec serve: prefill CPU share %.2f (measured)\n", sp.stats().cpu_share);
                     return true;
                 }
                 const int64_t C = std::max<int64_t>(sp.chunk(), 1);
@@ -1218,14 +1218,14 @@ inline int handle_gen_request(BindT& b) {
                                     sl.checks.push_back(c);
                             yielded_at = q;
                             yielded_slot = ys;
-                            std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
+                            std::fprintf(stderr, "architec batch: the prompt read gives way at %lld of %lld tokens; slot %d "
                                                  "holds it (copied in %.1f ms)\n", (long long) q, (long long) n, ys,
                                          std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
                             e = "yield";
                             return false;
                         }
                         if (can) bs[(size_t) ys].cached = false;   // half written
-                        std::fprintf(stderr, "strata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
+                        std::fprintf(stderr, "architec batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
                                      (long long) n, ye.empty() ? "" : ": ", ye.c_str());
                     }
                     if (decode_share <= 0.0 || !batch_on()) continue;
@@ -1244,7 +1244,7 @@ inline int handle_gen_request(BindT& b) {
                     ++il_parts;
                     il_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
                     if (trace) {
-                        std::fprintf(stderr, "strata trace: prompt chunk to %lld, then the slots decoded %.0f ms\n",
+                        std::fprintf(stderr, "architec trace: prompt chunk to %lld, then the slots decoded %.0f ms\n",
                                      (long long) q, std::chrono::duration<double, std::milli>(Clock::now() - td).count());
                         std::fflush(stderr);
                     }
@@ -1307,7 +1307,7 @@ inline int handle_gen_request(BindT& b) {
                 const bool want = req_aux_cpus < 0 ? aux_start : req_aux_cpus != 0;
                 O::aux_cpus_set_enabled(want);
                 if (want != was_on)
-                    std::fprintf(stderr, "strata serve: aux cpus %s for this request%s\n",
+                    std::fprintf(stderr, "architec serve: aux cpus %s for this request%s\n",
                                  O::aux_cpus_enabled() ? "ON" : "off",
                                  want && !O::aux_cpus_enabled() ? " (asked for, but no CPU is spare: see the start-up line)" : "");
             }
@@ -1376,14 +1376,14 @@ inline int handle_gen_request(BindT& b) {
             };
             if (req_pin > 0) {
                 if (o.prompt_cache < 3 || !req_ckpt)
-                    std::fprintf(stderr, "strata serve: pin=%lld ignored: %s\n", (long long) req_pin,
+                    std::fprintf(stderr, "architec serve: pin=%lld ignored: %s\n", (long long) req_pin,
                                  req_ckpt ? "it needs --prompt-cache 3 or more" : "ckpt=0 keeps no checkpoint");
                 else if (req_pin >= n - 1)
-                    std::fprintf(stderr, "strata serve: pin=%lld ignored: the prefix must be shorter than the prompt "
+                    std::fprintf(stderr, "architec serve: pin=%lld ignored: the prefix must be shorter than the prompt "
                                  "(%lld tokens)\n", (long long) req_pin, (long long) n);
                 else if (req_pin > read_from) pin_at = req_pin;
                 else if (!pin_checkpoint(req_pin))
-                    std::fprintf(stderr, "strata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
+                    std::fprintf(stderr, "architec serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
@@ -1421,7 +1421,7 @@ inline int handle_gen_request(BindT& b) {
                     }
                 }
                 if (trace) {
-                    std::fprintf(stderr, "strata trace: read %lld tokens (%s) in %.1f ms\n", (long long) (to - at),
+                    std::fprintf(stderr, "architec trace: read %lld tokens (%s) in %.1f ms\n", (long long) (to - at),
                                  win ? "windows" : "batched",
                                  std::chrono::duration<double, std::milli>(Clock::now() - tsp).count());
                     std::fflush(stderr);
@@ -1432,7 +1432,7 @@ inline int handle_gen_request(BindT& b) {
                 }
                 if (!sp_ok) {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
-                        std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                        std::fprintf(stderr, "architec serve: %s\n", err.c_str());
                         std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
                         return 1;
                     }
@@ -1450,9 +1450,9 @@ inline int handle_gen_request(BindT& b) {
                     return 1;
                 }
                 if (to == pin_at && !pin_checkpoint(pin_at))
-                    std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                    std::fprintf(stderr, "architec serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
                 if (trace && to == message_at)
-                    std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
+                    std::fprintf(stderr, "architec serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
             const auto tref = Clock::now();
@@ -1468,7 +1468,7 @@ inline int handle_gen_request(BindT& b) {
             if (!o.short_read_given) {
                 const int64_t lim = sr_cost.limit_now(read_from);
                 if (lim >= 0 && (sr_cost.said < 0 || std::llabs(lim - sr_cost.said) * 4 > std::max<int64_t>(sr_cost.said, 4))) {
-                    std::fprintf(stderr, "strata serve: short reads go through the verify windows up to %lld tokens (a "
+                    std::fprintf(stderr, "architec serve: short reads go through the verify windows up to %lld tokens (a "
                                  "window token %.1f ms, a batched read %.0f ms + %.1f ms a token)\n", (long long) lim,
                                  sr_cost.window_ms(read_from), sr_cost.batched_ms(0, read_from),
                                  sr_cost.batched_ms(1, read_from) - sr_cost.batched_ms(0, read_from));
@@ -1477,7 +1477,7 @@ inline int handle_gen_request(BindT& b) {
             }
             tr("prompt done (slots refilled)");
             if (il_parts > 0)
-                std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
+                std::fprintf(stderr, "architec batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
                                      "them\n", (long long) il_parts + 1, il_ms);
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             std::fputs(archi_own::serve_proto::format_reused(resume).c_str(), stdout);   // the prompt is read; the first window comes next
@@ -1558,7 +1558,7 @@ inline int handle_gen_request(BindT& b) {
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
                 if (said.insert(pl_serial).second)
-                    std::fprintf(stderr, "strata serve: --pipeline-windows: a request with %s decodes serially\n",
+                    std::fprintf(stderr, "architec serve: --pipeline-windows: a request with %s decodes serially\n",
                                  pl_serial);
             }
             if (pl_want && pl_serial == nullptr && !cancelled && produced_n < max_new && kvg.on &&
@@ -1633,7 +1633,7 @@ inline int handle_gen_request(BindT& b) {
                 // window in flight keeps spinning on a flag nobody raises (the asynchronous tier's job does host work
                 // alone: it ends)
                 auto die = [&](const std::string& m) -> int {
-                    std::fprintf(stderr, "strata serve: pipelined decode: %s\n", m.c_str());
+                    std::fprintf(stderr, "architec serve: pipelined decode: %s\n", m.c_str());
                     O::diag_pipeline_fn().store(nullptr);
                     O::release_gpu_waits(stderr);
                     if (ajob) {
@@ -1908,7 +1908,7 @@ inline int handle_gen_request(BindT& b) {
                                 b_done = true;
                                 pl_tr("CD", A.seq, chain_kind, (int) (1000.0f * B.p_on));
                                 if (pl_log)
-                                    std::fprintf(stderr, "strata pipeline: chain %d for p=%lld T=%d: B T=%d p_on %.3f (%d "
+                                    std::fprintf(stderr, "architec pipeline: chain %d for p=%lld T=%d: B T=%d p_on %.3f (%d "
                                                          "outputs)\n", chain_kind, (long long) A.p, A.T, B.T, B.p_on, k);
                             }
                         }
@@ -2035,7 +2035,7 @@ inline int handle_gen_request(BindT& b) {
                         last_verdict = now;
                     }
                     if (pl_log)
-                        std::fprintf(stderr, "strata pipeline: verdict p=%lld T=%d a=%d B %s%s\n", (long long) A.p, A.T, a,
+                        std::fprintf(stderr, "architec pipeline: verdict p=%lld T=%d a=%d B %s%s\n", (long long) A.p, A.T, a,
                                      B.launched ? "launched" : B.ready ? "ready" : "none", on ? " ON" : "");
                     x = outp[(size_t) a];
                     p = A.p + a + 1;
@@ -2112,11 +2112,11 @@ inline int handle_gen_request(BindT& b) {
                 dt_run += pl_ms;
                 if (dec_timing) {
                     auto avg = [](double s_, double n_) { return n_ > 0 ? s_ / n_ : 0.0; };
-                    std::fprintf(stderr, "strata pipeline: %lld windows in %.0f ms (%.2f ms/window): %lld speculative, %lld on "
+                    std::fprintf(stderr, "architec pipeline: %lld windows in %.0f ms (%.2f ms/window): %lld speculative, %lld on "
                                          "the path, %lld rolled back, %lld below the gate (theta %.2f)\n",
                                  (long long) dec_windows, pl_ms, avg(pl_ms, (double) dec_windows), (long long) pl_spec,
                                  (long long) pl_on, (long long) pl_undo, (long long) pl_gate, theta);
-                    std::fprintf(stderr, "strata pipeline classes: fresh %.0f windows %.2f ms %.2f tok | speculative %.0f "
+                    std::fprintf(stderr, "architec pipeline classes: fresh %.0f windows %.2f ms %.2f tok | speculative %.0f "
                                          "windows %.2f ms %.2f tok | forced-chain disagreements %lld, chain late %lld\n",
                                  cls_n[0], avg(cls_ms[0], cls_n[0]), avg(cls_tok[0], cls_n[0]), cls_n[1],
                                  avg(cls_ms[1], cls_n[1]), avg(cls_tok[1], cls_n[1]), (long long) pl_disagree,
@@ -2128,7 +2128,7 @@ inline int handle_gen_request(BindT& b) {
                             std::snprintf(b, sizeof b, " %.1f:%lld/%lld", i / 10.0, (long long) cal_on[i], (long long) cal_n[i]);
                             cal += b;
                         }
-                    std::fprintf(stderr, "strata pipeline calibration (p_on decile: on/scored):%s\n", cal.c_str());
+                    std::fprintf(stderr, "architec pipeline calibration (p_on decile: on/scored):%s\n", cal.c_str());
                 }
             }
             if (!pcie_move_decided && drive.d.pcie_split == pcie_split_ptr)
@@ -2307,7 +2307,7 @@ inline int handle_gen_request(BindT& b) {
                         const std::string path = std::string(fl) + "." + std::to_string(fl_n++);
                         std::FILE* f = ver.copy_logits(0, row.data()) ? std::fopen(path.c_str(), "wb") : nullptr;
                         if (f == nullptr || std::fwrite(row.data(), sizeof(float), row.size(), f) != row.size())
-                            std::fprintf(stderr, "strata serve: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", path.c_str());
+                            std::fprintf(stderr, "architec serve: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", path.c_str());
                         if (f) std::fclose(f);
                     }
                 }
@@ -2476,7 +2476,7 @@ inline int handle_gen_request(BindT& b) {
                         if (wt_n <= 50 || wt_n % 50 == 0)
                             std::snprintf(fb, sizeof fb, " free_mib=%lld", O::wt_free_mib());
                         std::fprintf(stderr,
-                                     "strata trace: win n=%lld T=%d T_mtp=%d chain=%d lookup=%d acc=%d p=%lld timed=%d "
+                                     "architec trace: win n=%lld T=%d T_mtp=%d chain=%d lookup=%d acc=%d p=%lld timed=%d "
                                      "round_ms=%.3f pre_ms=%.3f verify_ms=%.3f commit_ms=%.3f draft_ms=%.3f join_ms=%.3f "
                                      "vgraph=%s mnew=%lld vcaps=%lld mcaps=%lld skip=%d table_in=%s tab_cost=%.2f tab_n=%.0f%s\n",
                                      wt_n, T, T_mtp, chain_n, from_sfx ? 1 : 0, a, (long long) p, timed_round ? 1 : 0, wt_round,
@@ -2503,7 +2503,7 @@ inline int handle_gen_request(BindT& b) {
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
-                std::fprintf(stderr, "strata decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
+                std::fprintf(stderr, "architec decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
                                      "verify %.2f (GPU-reach wait %.2f + per-layer host %.2f [plan %.2f actq %.2f jobs %.2f "
                                      "CPU %.2f] + stage %.2f) + commit/emit %.2f + draft %.2f; per layer-window: CPU experts "
                                      "%.2f (%.2f entries), VRAM hits %.2f, PCIe %.2f; before the window %.2f, adapt join %.2f "
@@ -2519,9 +2519,9 @@ inline int handle_gen_request(BindT& b) {
                     const std::string pr = stage_ver(st).profile_report();
                     if (pr.empty()) continue;
                     if (st == 0)   // the first card's line keeps its text
-                        std::fprintf(stderr, "strata decode GPU stages (millions of device-clock ticks per window):%s\n", pr.c_str());
+                        std::fprintf(stderr, "architec decode GPU stages (millions of device-clock ticks per window):%s\n", pr.c_str());
                     else
-                        std::fprintf(stderr, "strata decode GPU stages, stage %d (millions of device-clock ticks per window):%s\n",
+                        std::fprintf(stderr, "architec decode GPU stages, stage %d (millions of device-clock ticks per window):%s\n",
                                      st, pr.c_str());
                 }
             }
@@ -2572,7 +2572,7 @@ inline int handle_gen_request(BindT& b) {
                         std::snprintf(b, sizeof(b), "%04llx ", (unsigned long long) (hash_dev((const uint8_t*) ss.gdn_state + i * per, per, 1469598103934665603ull) & 0xffff));
                         s += b;
                     }
-                    std::fprintf(stderr, "strata serve: STATE_HASH_GDN %s\n", s.c_str());
+                    std::fprintf(stderr, "architec serve: STATE_HASH_GDN %s\n", s.c_str());
                 }
                 uint64_t h_ple = hash_dev(ss.ple_hist, ss.ple_hist ? z.ple : 0, 1469598103934665603ull);
                 uint64_t h_tail = 1469598103934665603ull, h_pool = h_tail, h_kv = h_tail, h_stale = h_tail;
@@ -2620,7 +2620,7 @@ inline int handle_gen_request(BindT& b) {
                 const int64_t mL = std::min<int64_t>(L, ms.max_cells);
                 for (const auto& [pool, w] : kv_arrays(ms))
                     if (pool != nullptr) h_mtp = hash_cells(pool, w, 0, mL, h_mtp);
-                std::fprintf(stderr, "strata serve: STATE_HASH L=%lld gdn=%016llx ple=%016llx tail=%016llx pooled=%016llx "
+                std::fprintf(stderr, "architec serve: STATE_HASH L=%lld gdn=%016llx ple=%016llx tail=%016llx pooled=%016llx "
                                      "kv=%016llx mtp=%016llx stale=%016llx dead=%016llx pooled_full=%016llx ple_prev=%d,%d\n",
                              (long long) L,
                              (unsigned long long) h_gdn, (unsigned long long) h_ple, (unsigned long long) h_tail,
@@ -2679,7 +2679,7 @@ inline int handle_gen_request(BindT& b) {
                             (int64_t) live.size() == p;
                 const auto tc0 = Clock::now();
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
-                    std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
+                    std::fprintf(stderr, "architec serve: batch admission failed: %s\n", err.c_str());
                     err.clear();
                     bs[(size_t) admit_slot].cached = false;   // its session may be half written
                     cont = false;
@@ -2698,7 +2698,7 @@ inline int handle_gen_request(BindT& b) {
                     if (batch_mtp) {   // the slot's first proposal, from the prompt's last row
                         if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x, sl.p - 1,
                                                                         sl.draft.data(), err)) {
-                            std::fprintf(stderr, "strata batch: MTP admission for slot %d failed: %s\n", admit_slot,
+                            std::fprintf(stderr, "architec batch: MTP admission for slot %d failed: %s\n", admit_slot,
                                          err.c_str());
                             return 1;
                         }
@@ -2712,7 +2712,7 @@ inline int handle_gen_request(BindT& b) {
                             std::equal(c.ids.begin(), c.ids.end(), live.begin()))
                             best = &c;
                     if (best != nullptr && !sl.img) sl.checks.push_back(*best);
-                    std::fprintf(stderr, "strata batch: slot %d takes %lld tokens (copied in %.1f ms)\n", admit_slot,
+                    std::fprintf(stderr, "architec batch: slot %d takes %lld tokens (copied in %.1f ms)\n", admit_slot,
                                  (long long) live.size(),
                                  std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
                 }
@@ -2726,7 +2726,7 @@ inline int handle_gen_request(BindT& b) {
                 std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
             else
                 std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
-            std::fprintf(stderr, "strata serve: prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), "
+            std::fprintf(stderr, "architec serve: prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), "
                                  "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s\n",
                          (long long) n, (long long) resume, read_txt, prompt_ms,
                          prompt_ms > 0 ? 1000.0 * (double) read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
@@ -2735,7 +2735,7 @@ inline int handle_gen_request(BindT& b) {
             {   // ArcHitecture P2-1 diagnostics (STRATA_DRAFT_COST_LOG=1): the draft policy's cost table after this request
                 static const bool kCostLog = [] { const char* v = std::getenv("STRATA_DRAFT_COST_LOG"); return v && *v && *v != '0'; }();
                 if (kCostLog) {
-                    std::string line = "strata serve: draft cost table:";
+                    std::string line = "architec serve: draft cost table:";
                     char cell[48];
                     for (int t = 1; t <= O::kDraftMaxT; ++t) {
                         if (policy.cost_count(t) <= 0) continue;
@@ -2764,18 +2764,18 @@ inline int handle_gen_request(BindT& b) {
                                   "all %lld routed)", (long long) req_offload,
                                   100.0 * (double) req_offload / (double) (req_look + req_offload),
                                   (long long) req_look + (long long) req_offload);
-                std::fprintf(stderr, "strata serve: decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s\n",
+                std::fprintf(stderr, "architec serve: decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s\n",
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
-                std::fprintf(stderr, "strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
+                std::fprintf(stderr, "architec serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
             if (src.ram_adapts() > 0)   // STRATA_RAM_ADAPT, cumulative
-                std::fprintf(stderr, "strata serve: resident RAM: %lld experts moved in from the file in place of "
+                std::fprintf(stderr, "architec serve: resident RAM: %lld experts moved in from the file in place of "
                                      "unused ones (STRATA_RAM_ADAPT)\n", (long long) src.ram_adapts());
             if (ajob)   // --adapt-async, cumulative (a round may still be in flight: it lands before the next request)
-                std::fprintf(stderr, "strata serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
+                std::fprintf(stderr, "architec serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
                                      "%.1f ms per round (start to flip, between windows)%s\n",
                              (long long) adapt_ctl.rounds(), (long long) adapt_ctl.swapped(), adapt_ctl.rounds() > 0 ? adapt_ctl.ms() / (double) adapt_ctl.rounds() : 0.0,
                              a_arena ? (" (arena, copy-in only, batch " + std::to_string(a_batch) + ", wait " +
@@ -2784,7 +2784,7 @@ inline int handle_gen_request(BindT& b) {
                                            .c_str()
                                      : "");
             if (src.exchange_rotation())
-                std::fprintf(stderr, "strata serve: exchange rotation: %llu blocks, %llu host memcpy bytes avoided "
+                std::fprintf(stderr, "architec serve: exchange rotation: %llu blocks, %llu host memcpy bytes avoided "
                                      "(cumulative payload)\n", (unsigned long long) src.rotated_exchanges(),
                              (unsigned long long) src.avoided_exchange_copy_bytes());
             // STRATA_SPLIT_TIMING: where each verify stage's host time went, cumulative per window since the start
@@ -2793,7 +2793,7 @@ inline int handle_gen_request(BindT& b) {
                 for (int st = 0; st < n_stages; ++st) {
                     const typename O::VerifierT& v = stage_ver(st);
                     const double w = v.windows > 0 ? (double) v.windows : 1.0;
-                    std::fprintf(stderr, "strata serve: stage %d: %lld windows; per window: wait for the GPU %.3f ms, "
+                    std::fprintf(stderr, "architec serve: stage %d: %lld windows; per window: wait for the GPU %.3f ms, "
                                          "pool + plan %.3f ms, host staging %.3f ms, commit %.3f ms\n", st,
                                  (long long) v.windows, v.ms_wait / w, v.ms_pool / w, v.ms_host / w, v.ms_commit / w);
                 }
@@ -2805,29 +2805,29 @@ inline int handle_gen_request(BindT& b) {
                     const typename O::KvStreamCountersT c = O::kv_stream_counters(ss.qsa_states[i].map);
                     miss += c.misses; look += c.lookups; over = over || c.overflow;
                 }
-                std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
+                std::fprintf(stderr, "architec serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
                                      "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
                              (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
             if (sfx_windows > 0)
-                std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
+                std::fprintf(stderr, "architec serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
             if (o.lookup_chain > 0)
-                std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
+                std::fprintf(stderr, "architec serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);
             if (std::getenv("STRATA_SPEC_DEPTH") != nullptr)
-                std::fprintf(stderr, "strata serve: spec depth: accepted/tested %lld/%lld %lld/%lld %lld/%lld %lld/%lld %lld/%lld\n",
+                std::fprintf(stderr, "architec serve: spec depth: accepted/tested %lld/%lld %lld/%lld %lld/%lld %lld/%lld %lld/%lld\n",
                              (long long) dp_ok[0], (long long) dp_tested[0], (long long) dp_ok[1], (long long) dp_tested[1],
                              (long long) dp_ok[2], (long long) dp_tested[2], (long long) dp_ok[3], (long long) dp_tested[3],
                              (long long) dp_ok[4], (long long) dp_tested[4]);
             if (O::mtp_top2_env())
-                std::fprintf(stderr, "strata serve: mtp top2: rejected/runner-up by depth %lld/%lld %lld/%lld %lld/%lld %lld/%lld "
+                std::fprintf(stderr, "architec serve: mtp top2: rejected/runner-up by depth %lld/%lld %lld/%lld %lld/%lld %lld/%lld "
                                      "of %lld windows\n", (long long) t2_rej[0], (long long) t2_hit[0], (long long) t2_rej[1],
                              (long long) t2_hit[1], (long long) t2_rej[2], (long long) t2_hit[2], (long long) t2_rej[3],
                              (long long) t2_hit[3], (long long) dec_windows);
             for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
-                std::fprintf(stderr, "strata serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
+                std::fprintf(stderr, "architec serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
                                      "(%.1f MiB with full rows) in this request; host %.0f ms staging+launching, %.0f ms "
                                      "waiting for it (since start)\n", r + 1,
                              (long long) (remote_experts[(size_t) r].computed() - remote_before[(size_t) r]),
@@ -2837,7 +2837,7 @@ inline int handle_gen_request(BindT& b) {
                              remote_experts[(size_t) r].ms_begin(), remote_experts[(size_t) r].ms_wait());
             if (prefill_helper_src) {
                 const uint64_t blobs = prefill_helper_src->helper_blobs(), bytes = prefill_helper_src->helper_bytes();
-                std::fprintf(stderr, "strata serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "
+                std::fprintf(stderr, "architec serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "
                                      "cache in this request\n",
                              (long long) (blobs - helper_blobs_before), (double) (bytes - helper_bytes_before) / 1048576.0);
                 helper_blobs_before = blobs;

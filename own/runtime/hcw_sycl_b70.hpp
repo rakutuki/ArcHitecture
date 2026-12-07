@@ -45,7 +45,7 @@ struct SyclAllocOps {
         static_cast<sycl::queue*>(qq)->memset(p, 0, n * sizeof(uint32_t)).wait();
     }
     void log_alloc_failed() const {
-        std::fprintf(stderr, "strata: HCW_OWN_CHECK: scratch allocation failed (the check is off)\n");
+        std::fprintf(stderr, "architec: HCW_OWN_CHECK: scratch allocation failed (the check is off)\n");
     }
     void wait(void* qq) const {
         if (qq) static_cast<sycl::queue*>(qq)->wait();

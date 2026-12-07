@@ -611,7 +611,7 @@ private:
         MEMORYSTATUSEX ms;
         ms.dwLength = sizeof(ms);
         if (GlobalMemoryStatusEx(&ms) && need > ms.ullTotalPhys / 2)
-            std::fprintf(stderr, "strata: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
+            std::fprintf(stderr, "architec: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
                          (double) need / (1ull << 30), (double) ms.ullTotalPhys / (1ull << 30));
         const auto lr = Host::lock_resident((void*) data_, need);
         if (lr.ok && lr.locked_bytes >= need) {
@@ -619,7 +619,7 @@ private:
         } else {
             // a partial lock is not a lock: the unlocked rest would fault on the token path, so give it back
             if (lr.locked_bytes > 0) Host::unlock_resident((void*) data_, lr.locked_bytes);
-            std::fprintf(stderr, "strata: PLE table lock failed (%s): touching its pages instead\n",
+            std::fprintf(stderr, "architec: PLE table lock failed (%s): touching its pages instead\n",
                          lr.note.c_str());
             volatile uint8_t sink = 0;
             for (uint64_t off = 0; off < need; off += 4096) sink = sink + data_[off];
@@ -652,7 +652,7 @@ private:
         if (mlock((const void*) a0, a1 - a0) == 0) {
             locked_ = true;
         } else {
-            std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
+            std::fprintf(stderr, "architec: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
                                  "but may be reclaimed\n", std::strerror(errno));
         }
 #endif

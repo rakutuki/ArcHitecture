@@ -8,6 +8,8 @@
 // prefill ring / stager-ring depth rules.
 #pragma once
 
+#include "pinned_copy_hook.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -21,25 +23,85 @@
 #include <utility>
 #include <vector>
 
-#if defined(__AVX512F__)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
+#if defined(__AVX2__) || defined(__AVX512F__)
 #include <immintrin.h>
 #endif
 
 namespace archi_own::prefill_stager_b70 {
 
+// ArcHitecture-H: the AVX-512 NT copy of a generic x86-64-v3 build lives in its own TU (engine/platform/
+// pinned_copy_avx512.cpp, compiled with -mavx512f) and registers itself in pinned_copy_hook.hpp.  This header never
+// executes a 512-bit instruction unless the CPU and the OS run them (CPUID + XCR0 checked at run time).
 #if defined(__AVX512F__)
-inline constexpr bool kHaveAvx512 = true;
+inline constexpr bool kHaveAvx512 = true;      // compile-time AVX-512 build (zen5-b70-native)
 #else
 inline constexpr bool kHaveAvx512 = false;
 #endif
 
-// dst: host pinned memory.  NT path: AVX-512 build, use_nt, bytes >= 4096, dst 64-byte aligned (the stores need it
-// to stay full-line write-combining); else std::memcpy.  The sfence makes the stores globally visible before the
-// caller publishes the job (ready.store(release)) and the DMA is queued.
+namespace isa_detail {
+inline bool env_is_one(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
+}
+// CPU + OS run AVX-512F: OSXSAVE (1.0:ECX[27]), XCR0 & 0xE6 == 0xE6, AVX512F (7.0:EBX[16]).
+inline bool cpu_avx512f_raw() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int x[4] = {0, 0, 0, 0};
+    __cpuidex(x, 0, 0);
+    if (x[0] < 7) return false;
+    __cpuidex(x, 1, 0);
+    if (!(((unsigned) x[2] >> 27) & 1u)) return false;
+    if ((_xgetbv(0) & 0xE6) != 0xE6) return false;
+    __cpuidex(x, 7, 0);
+    return (((unsigned) x[1] >> 16) & 1u) != 0;
+#elif defined(__x86_64__) || defined(__i386__)
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(0, 0, a, b, c, d);
+    if (a < 7) return false;
+    __cpuid_count(1, 0, a, b, c, d);
+    if (!((c >> 27) & 1u)) return false;
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 0xE6u) != 0xE6u) return false;
+    __cpuid_count(7, 0, a, b, c, d);
+    return ((b >> 16) & 1u) != 0;
+#else
+    return false;
+#endif
+}
+}  // namespace isa_detail
+
+/// The CPU and the OS run AVX-512F.  STRATA_FORCE_AVX2=1 / ARCHI_FORCE_AVX2=1 answer false (read on every call, so a
+/// test can flip them; the CPUID part is cached).
+inline bool runtime_avx512f_ok() {
+    if (isa_detail::env_is_one("STRATA_FORCE_AVX2") || isa_detail::env_is_one("ARCHI_FORCE_AVX2")) return false;
+    static const bool hw = isa_detail::cpu_avx512f_raw();
+    return hw;
+}
+
+/// An AVX-512 NT copy is available now: built in (AVX-512 build) or registered by pinned_copy_avx512.cpp, and the CPU
+/// and the OS run it.
+inline bool have_avx512_runtime() {
+#if defined(__AVX512F__)
+    return runtime_avx512f_ok();
+#else
+    return avx512_nt_fn_slot().load(std::memory_order_acquire) != nullptr && runtime_avx512f_ok();
+#endif
+}
+
+// dst: host pinned memory.  NT path (use_nt, bytes >= 4096): AVX-512 when the CPU runs it and dst is 64-byte aligned,
+// else AVX2 (dst 32-byte aligned), else std::memcpy.  The stores need the alignment to stay full-line write-combining.
+// The sfence makes the stores globally visible before the caller publishes the job (ready.store(release)) and the DMA
+// is queued.
 inline void copy_to_pinned_b70(void* dst, const void* src, size_t bytes, bool use_nt) {
     if (bytes == 0) return;
+    if (use_nt && bytes >= 4096 && (reinterpret_cast<uintptr_t>(dst) & 63u) == 0 && have_avx512_runtime()) {
 #if defined(__AVX512F__)
-    if (use_nt && bytes >= 4096 && (reinterpret_cast<uintptr_t>(dst) & 63u) == 0) {
         uint8_t* d = static_cast<uint8_t*>(dst);
         const uint8_t* s = static_cast<const uint8_t*>(src);
         size_t i = 0;
@@ -58,10 +120,37 @@ inline void copy_to_pinned_b70(void* dst, const void* src, size_t bytes, bool us
         if (i < bytes) std::memcpy(d + i, s + i, bytes - i);
         _mm_sfence();   // flush the write-combining buffers
         return;
-    }
 #else
-    (void) use_nt;
+        if (CopyNtFn fn = avx512_nt_fn_slot().load(std::memory_order_acquire)) {
+            fn(dst, src, bytes);
+            return;
+        }
 #endif
+    }
+#if defined(__AVX2__)
+    if (use_nt && bytes >= 4096 && (reinterpret_cast<uintptr_t>(dst) & 31u) == 0) {
+        uint8_t* d = static_cast<uint8_t*>(dst);
+        const uint8_t* s = static_cast<const uint8_t*>(src);
+        size_t i = 0;
+        for (; i + 128 <= bytes; i += 128) {
+            const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+            const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 32));
+            const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 64));
+            const __m256i e = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 96));
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i), a);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 32), b);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 64), c);
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 96), e);
+        }
+        for (; i + 32 <= bytes; i += 32)
+            _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i),
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i)));
+        if (i < bytes) std::memcpy(d + i, s + i, bytes - i);
+        _mm_sfence();
+        return;
+    }
+#endif
+    (void) use_nt;
     std::memcpy(dst, src, bytes);
 }
 

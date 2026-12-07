@@ -152,7 +152,7 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
         // anything keyed on the layer index, which is exactly what a cache profile is, would have been wrong.
         const int32_t layer_idx = (int32_t) (t->d.layers - 1);
         if (layer_idx < 0 || layer_idx >= 48) {
-            std::fprintf(stderr, "strata generate: the routing trace saw layer %d, outside 0..47\n", layer_idx);
+            std::fprintf(stderr, "architec generate: the routing trace saw layer %d, outside 0..47\n", layer_idx);
             return;
         }
         const int32_t rec[2] = {layer_idx, (int32_t) k};
@@ -306,17 +306,17 @@ void attach_prompt_helper(Prefill& sp, Helper& helper, const char* who, const st
     }
     if (rows <= 0) {
         if (l0 <= 0.0 || lh <= 0.0)
-            std::fprintf(stderr, "strata %s: the helper GPU takes no share of the prompt's experts%s\n", who,
+            std::fprintf(stderr, "architec %s: the helper GPU takes no share of the prompt's experts%s\n", who,
                          std::getenv("STRATA_PREFILL_HELPER_ROWS") ? " (STRATA_PREFILL_HELPER_ROWS)" : ": a link was not read");
         return;
     }
     std::string err;
     if (!sp.set_helper(&helper, rows, err)) {
-        std::fprintf(stderr, "strata %s: the helper GPU's prompt share: %s; this GPU streams those experts\n", who,
+        std::fprintf(stderr, "architec %s: the helper GPU's prompt share: %s; this GPU streams those experts\n", who,
                      err.c_str());
         return;
     }
-    std::fprintf(stderr, "strata %s: the helper GPU computes the prompt's experts it holds that at most %lld of a chunk's "
+    std::fprintf(stderr, "architec %s: the helper GPU computes the prompt's experts it holds that at most %lld of a chunk's "
                          "tokens route to (links %.1f and %.1f GB/s)\n", who, (long long) rows, l0, lh);
 }
 
@@ -329,7 +329,7 @@ int kernel_bench(const std::string& pack) {
     const int64_t K = Ops::hidden(pack);
     const int expert_type = Ops::expert_type(pack);
     if (K <= 0 || K % 128 != 0) {
-        std::fprintf(stderr, "strata --kernel-bench: no hidden size in %s/index.txt\n", pack.c_str());
+        std::fprintf(stderr, "architec --kernel-bench: no hidden size in %s/index.txt\n", pack.c_str());
         return 2;
     }
     void* cs = Ops::stream_create();
@@ -555,12 +555,12 @@ void mem_mark(const char* where) {
     // Only a diagnostic: it adds a synchronisation per mark.
     if (env[0] == '2') {
         const bool ok = Ops::device_sync();
-        std::fprintf(stderr, "strata trace: device %s after %s%s%s\n", ok ? "ok" : "ERROR", where, ok ? "" : ": ",
+        std::fprintf(stderr, "architec trace: device %s after %s%s%s\n", ok ? "ok" : "ERROR", where, ok ? "" : ": ",
                      ok ? "" : Ops::last_error());
     }
     size_t free_b = 0, total_b = 0;
     Ops::mem_info(&free_b, &total_b);
-    std::fprintf(stderr, "strata trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
+    std::fprintf(stderr, "architec trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
 }
 
 // Issue #10: an exception that leaves the engine (a kernel launch the GPU runtime refused, a GPU that fell off the

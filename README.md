@@ -39,13 +39,17 @@ start.bat
 
 `setup.bat` flags: `--check-only` (diagnose only), `--skip-build`, `--skip-model`, `--yes` (no prompts). Once `start.bat` is running, the API is at `http://127.0.0.1:8080/v1`.
 
+## ArcHitecture-H (generic x86-64-v3 + Arc Pro B70 / B65)
+
+The default build (`generic-x86_64-v3`, `build.bat`) no longer assumes AVX-512: it runs on any x86-64-v3 CPU, for example an Intel Core Ultra without AVX-512, and selects AVX-512, AVX-VNNI or AVX2 kernels at run time (CPUID/XCR0). The Zen 5 build stays available as `build.bat --preset zen5-b70-native`. The Intel Arc Pro B65 (32 GB) is supported by design through the dynamic-probe path and has not been tested on real hardware yet; test reports are welcome. See [docs/BUILD.md](docs/BUILD.md).
+
 ## Target Hardware & Requirements
 
 | Item | Requirement |
 |---|---|
-| CPU | AMD Zen 5 with AVX-512 / VNNI / VBMI |
+| CPU | Any x86-64-v3 CPU (AVX2 + FMA + F16C) for the generic `ArcHitecture-H` build; AMD Zen 5 with AVX-512 / VNNI / VBMI for the `zen5-b70-native` build (AVX-512 / AVX-VNNI paths are chosen at run time) |
 | RAM | 64 GB (DDR5-5600 used for the measurements) |
-| GPU | Intel Arc Pro B70, 32 GB, Xe2 |
+| GPU | Intel Arc Pro B70, 32 GB, Xe2 (measured); Intel Arc Pro B65, 32 GB: compatible by design, **community test reports welcome** |
 | OS | Windows 11 24H2 |
 | Toolchain (build only) | Intel oneAPI 2026 (`icx`), CMake, Ninja |
 | Python | 3.11 or newer (serve layer and model tools) |

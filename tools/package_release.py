@@ -5,7 +5,9 @@
 
 Creates (deterministically):
   ArcHitecture-core-<ver>-src.zip                  source archive (git archive, or filtered tree walk)
-  ArcHitecture-core-<ver>-win-x64-b70-zen5.zip     Windows binary bundle (needs --build-dir)
+  ArcHitecture-core-<ver>-<target-arch>.zip         Windows binary bundle (needs --build-dir); <target-arch> from --target-arch,
+                                                   default win-x64-b70-b65-x86_64_v3 (ArcHitecture-H generic build),
+                                                   e.g. win-x64-b70-zen5 for the zen5-b70-native build
   SHA256SUMS.txt, release-manifest.json            top-level checksums / manifest
 
 `--verify` re-hashes everything in --out-dir and re-asserts "zero external DLL".
@@ -45,6 +47,7 @@ REQUIRED_BUNDLE_LICENSE_FILES = ("COPYING", "COPYING.LESSER", "LICENSE", "NOTICE
 RELEASE_LICENSE = "LGPL-3.0-or-later AND MIT"
 INNER_SUMS = "SHA256SUMS.txt"
 MANIFEST = "release-manifest.json"
+DEFAULT_TARGET_ARCH = "win-x64-b70-b65-x86_64_v3"   # ArcHitecture-H: generic x86-64-v3 CPU + Arc Pro B70/B65
 
 
 class ReleaseError(Exception):
@@ -264,6 +267,8 @@ def main() -> int:
     ap.add_argument("--build-dir", default="")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--version", default="v1.0.0")
+    ap.add_argument("--target-arch", default=DEFAULT_TARGET_ARCH,
+                    help="bundle name suffix, must start with 'win-x64-' (default %(default)s; e.g. win-x64-b70-zen5)")
     ap.add_argument("--src-only", action="store_true")
     ap.add_argument("--verify", action="store_true")
     args = ap.parse_args()
@@ -281,6 +286,8 @@ def main() -> int:
 
         if not re.fullmatch(r"[A-Za-z0-9._-]+", args.version):
             raise ReleaseError(f"invalid version string: {args.version!r}")
+        if not re.fullmatch(r"win-x64-[A-Za-z0-9._-]+", args.target_arch):
+            raise ReleaseError(f"invalid --target-arch (must be win-x64-<name>): {args.target_arch!r}")
         repo = pathlib.Path(args.repo).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         archives: list[pathlib.Path] = [build_source_archive(repo, args.version, out_dir)]
@@ -290,7 +297,7 @@ def main() -> int:
             if not build_dir.is_dir():
                 raise ReleaseError(f"build dir not found: {build_dir.name}")
             entries, extra = collect_bundle(repo, build_dir)
-            bundle = out_dir / f"ArcHitecture-core-{args.version}-win-x64-b70-zen5.zip"
+            bundle = out_dir / f"ArcHitecture-core-{args.version}-{args.target_arch}.zip"
             write_zip(bundle, entries, exec_prefixes=("bin/",))
             archives.append(bundle)
         elif not args.src_only:

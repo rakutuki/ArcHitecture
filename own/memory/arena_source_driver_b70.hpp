@@ -337,7 +337,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
             err = std::string("ArenaExpertSource: ") + e.what();
             return false;
         }
-        std::fprintf(stderr, "strata: %s; the expert arena takes host USM instead\n", e.what());
+        std::fprintf(stderr, "architec: %s; the expert arena takes host USM instead\n", e.what());
         try {
             arena = env.new_arena_usm(want + (uint64_t) blob, bounds, (uint64_t) blob);
         } catch (const std::exception& e2) {
@@ -379,7 +379,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
         std::filesystem::path(path).parent_path(), space_ec).available : 0;
     const bool room = !space_ec && free_disk >= want + (uint64_t) blob + (2ull << 30);
     if (arena_mmap && from_gguf && !room)
-        std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: NOT writing %s - %.1f GiB free on that drive, it needs "
+        std::fprintf(stderr, "architec generate: STRATA_ARENA_MMAP: NOT writing %s - %.1f GiB free on that drive, it needs "
                              "%.1f GiB plus 2 GiB to spare; this start keeps the arena in RAM\n", path.c_str(),
                      (double) free_disk / 1073741824.0, (double) (want + (uint64_t) blob) / 1073741824.0);
     if (arena_mmap && from_gguf && room) {
@@ -393,7 +393,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
         if (f) ok = std::fclose(f) == 0 && ok;
         if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
         if (!ok) std::remove(tmp.c_str());
-        std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: %s %s (the next start maps it)\n",
+        std::fprintf(stderr, "architec generate: STRATA_ARENA_MMAP: %s %s (the next start maps it)\n",
                      ok ? "wrote" : "could NOT write", path.c_str());
     }
     r.arena = arena;

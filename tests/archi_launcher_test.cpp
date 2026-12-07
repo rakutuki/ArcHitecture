@@ -691,6 +691,72 @@ void test_win32_managed_process_and_job_cleanup() {
 }
 #endif
 
+// ArcHitecture-H: five build presets, old ids still accepted, explicit -DARCHI_CPU_TARGET, host CPU ISA label
+void test_h_presets_and_cpu_isa() {
+    // ids round-trip
+    CHECK(build_preset_id(BuildPreset::GenericX86_64V3Release) == L"generic-x86_64-v3-release");
+    CHECK(build_preset_id(BuildPreset::GenericX86_64V3WithTests) == L"generic-x86_64-v3-with-tests");
+    CHECK(build_preset_id(BuildPreset::Zen5B70Release) == L"zen5-b70-release");
+    CHECK(build_preset_id(BuildPreset::Zen5B70WithTests) == L"zen5-b70-with-tests");
+    CHECK(build_preset_id(BuildPreset::CpuOnlyTools) == L"vision-and-launcher-only");
+    for (BuildPreset p : kBuildPresetOrder) {
+        const std::string id = wide_to_utf8(build_preset_id(p));
+        CHECK(parse_build_preset(id) == p);
+        CHECK(!build_preset_label(p).empty());
+    }
+    CHECK(kBuildPresetOrder[0] == BuildPreset::GenericX86_64V3Release);   // default recommendation first
+    // defaults and older ids
+    CHECK(parse_build_preset("") == BuildPreset::GenericX86_64V3Release);
+    CHECK(parse_build_preset("nonsense") == BuildPreset::GenericX86_64V3Release);
+    CHECK(parse_build_preset("zen5-b70-release") == BuildPreset::Zen5B70Release);
+    CHECK(parse_build_preset("ZEN5-B70-WITH-TESTS") == BuildPreset::Zen5B70WithTests);
+    CHECK(parse_build_preset("with-tests") == BuildPreset::Zen5B70WithTests);
+    CHECK(parse_build_preset("full") == BuildPreset::Zen5B70WithTests);
+    CHECK(parse_build_preset("cpu-only") == BuildPreset::CpuOnlyTools);
+    CHECK(parse_build_preset("tools") == BuildPreset::CpuOnlyTools);
+
+    // command lines
+    EnvironmentStatus st;
+    st.root_dir = L"C:\\src";
+    st.source_dir = L"C:\\src";
+    st.has_cmake = true;
+    st.cmake_exe = L"C:\\cmake\\cmake.exe";
+    st.has_ninja = true;
+    st.ninja_exe = L"C:\\tools\\ninja.exe";
+    const std::wstring g_rel = build_offline_compile_cmdline(st, BuildPreset::GenericX86_64V3Release);
+    CHECK(g_rel.find(L"-DARCHI_CPU_TARGET=generic-x86_64-v3") != std::wstring::npos);
+    CHECK(g_rel.find(L"zen5-b70-native") == std::wstring::npos);
+    CHECK(g_rel.find(L"-DARCHI_BUILD_TESTS=OFF") != std::wstring::npos);
+    CHECK(g_rel.find(L"--target architec architec-vision architec-launcher") != std::wstring::npos);
+    const std::wstring g_tst = build_offline_compile_cmdline(st, BuildPreset::GenericX86_64V3WithTests);
+    CHECK(g_tst.find(L"-DARCHI_CPU_TARGET=generic-x86_64-v3") != std::wstring::npos);
+    CHECK(g_tst.find(L"-DARCHI_BUILD_TESTS=ON") != std::wstring::npos);
+    CHECK(g_tst.find(L"--target") == std::wstring::npos);
+    const std::wstring z_rel = build_offline_compile_cmdline(st, BuildPreset::Zen5B70Release);
+    CHECK(z_rel.find(L"-DARCHI_CPU_TARGET=zen5-b70-native") != std::wstring::npos);
+    CHECK(z_rel.find(L"-DARCHI_BUILD_TESTS=OFF") != std::wstring::npos);
+    const std::wstring z_tst = build_offline_compile_cmdline(st, BuildPreset::Zen5B70WithTests);
+    CHECK(z_tst.find(L"-DARCHI_CPU_TARGET=zen5-b70-native") != std::wstring::npos);
+    CHECK(z_tst.find(L"-DARCHI_BUILD_TESTS=ON") != std::wstring::npos);
+    const std::wstring c_only = build_offline_compile_cmdline(st, BuildPreset::CpuOnlyTools);
+    CHECK(c_only.find(L"-DARCHI_CPU_TARGET=generic-x86_64-v3") != std::wstring::npos);
+    CHECK(c_only.find(L"--target architec-vision architec-launcher") != std::wstring::npos);
+    CHECK(c_only.find(L"--target architec architec-vision") == std::wstring::npos);
+
+    // CPU class labels
+    CHECK(classify_cpu_isa(false, false, false) == "pre-AVX2");
+    CHECK(classify_cpu_isa(false, true, true) == "pre-AVX2");
+    CHECK(classify_cpu_isa(true, false, false) == "AVX2 (x86-64-v3)");
+    CHECK(classify_cpu_isa(true, true, false) == "AVX2+AVX-VNNI");
+    CHECK(classify_cpu_isa(true, true, true) == "AVX-512");
+    CHECK(classify_cpu_isa(true, false, true) == "AVX-512");
+    const std::string isa = detect_cpu_isa();
+    std::printf("  host cpu_isa = %s\n", isa.c_str());
+    CHECK(isa == "AVX-512" || isa == "AVX2+AVX-VNNI" || isa == "AVX2 (x86-64-v3)" || isa == "pre-AVX2");
+    const EnvironmentStatus det = detect_environment(fs::temp_directory_path(), nullptr, false);
+    CHECK(det.cpu_isa == isa);
+}
+
 }  // namespace
 
 int main() {
@@ -702,6 +768,7 @@ int main() {
     test_pack_discovery_and_companion_sync();
     test_v12_prefs_protected_profiles_and_verified_cvec_preset();
     test_metrics_parser();
+    test_h_presets_and_cpu_isa();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

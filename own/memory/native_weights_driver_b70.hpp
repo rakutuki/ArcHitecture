@@ -202,7 +202,7 @@ bool hc_q8_faster(Ops& ops, const std::vector<std::pair<Ref*, const void*>>& q8,
         const auto dec = archi_own::b70_startup::hc_q8_policy(ops.device_name(), false, fuse_v != nullptr && *fuse_v != 0);
         if (dec) {
             ops.set_q8_fuse(dec->fuse_q8_1);
-            std::fprintf(stderr, "strata: b70_startup_policy: STRATA_HC_Q8 -> Q8_0 (q8_1 in the read) [bench skipped]\n");
+            std::fprintf(stderr, "architec: b70_startup_policy: STRATA_HC_Q8 -> Q8_0 (q8_1 in the read) [bench skipped]\n");
             return dec->use_q8;
         }
     }
@@ -232,7 +232,7 @@ bool hc_q8_faster(Ops& ops, const std::vector<std::pair<Ref*, const void*>>& q8,
             ops.time_q8(w, 1, 20, stream, b1, q1, f1);
             ops.time_q8(w, 4, 20, stream, b4, q4, f4);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "strata: STRATA_HC_Q8: timing the read failed (%s): the BF16 read\n", e.what());
+            std::fprintf(stderr, "architec: STRATA_HC_Q8: timing the read failed (%s): the BF16 read\n", e.what());
             return false;
         }
         // the read with the launch that quantizes mixed after it, or (the 32-column Q8_0 up) writing the q8_1 itself
@@ -244,7 +244,7 @@ bool hc_q8_faster(Ops& ops, const std::vector<std::pair<Ref*, const void*>>& q8,
         const auto out = ndp::evaluate_hc_q8_timing(b1, b4, q1, q4, f1, f4, fuse_env);
         const bool fuse = out.fuse, faster = out.faster;
         ops.set_q8_fuse(out.fuse);
-        std::fprintf(stderr, "strata: STRATA_HC_Q8: the hyper-connection read and mixed's q8_1, 1 and 4 tokens: BF16 "
+        std::fprintf(stderr, "architec: STRATA_HC_Q8: the hyper-connection read and mixed's q8_1, 1 and 4 tokens: BF16 "
                              "%.1f + %.1f us, Q8_0 %.1f + %.1f us, Q8_0 writing the q8_1 %.1f + %.1f us: the %s read "
                              "(STRATA_HC_Q8=0/1 picks one)\n",
                      b1, b4, q1, q4, f1, f4, faster ? (fuse ? "Q8_0 (q8_1 in the read)" : "Q8_0") : "BF16");
@@ -524,7 +524,7 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
                 loader_note = note;
             } else {
                 // some destinations may be written: redo every one from the mapping, as the serial path does
-                std::fprintf(stderr, "strata: own dense loader: %s (%s): the serial upload\n",
+                std::fprintf(stderr, "architec: own dense loader: %s (%s): the serial upload\n",
                              status == dl::DenseLoadStatus::Error ? "failed" : "not started", why.c_str());
                 ops.compute_wait();
                 for (const DenseJob& j : djobs) {
@@ -558,7 +558,7 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
             const double share = Ops::mem_info(&free_b, &total_b) && free_b + q8_bytes > 0
                                      ? (double) q8_bytes / (double) (free_b + q8_bytes) : 1.0;
             if (!mem.hc_side && share > 0.05) {
-                std::fprintf(stderr, "strata: STRATA_HC_Q8: the Q8_0 hyper-connection projections would take %.1f%% "
+                std::fprintf(stderr, "architec: STRATA_HC_Q8: the Q8_0 hyper-connection projections would take %.1f%% "
                                      "of the free VRAM from the expert cache: the BF16 read (STRATA_HC_Q8=1 keeps "
                                      "them)\n", 100.0 * share);
                 hc_q8.clear();
@@ -598,12 +598,12 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
         mem.hc_q8_arena = hc_arena.release();
         for (auto& d : loose_hc) mem.loose.push_back(d.release());
         mem.bytes = total + hc_q8_bytes;
-        if (!loader_note.empty()) std::fprintf(stderr, "strata: native dense:%s\n", loader_note.c_str());
+        if (!loader_note.empty()) std::fprintf(stderr, "architec: native dense:%s\n", loader_note.c_str());
         if (!mem.hc_q8.empty())
-            std::fprintf(stderr, "strata: STRATA_HC_Q8: %.2f GiB of Q8_0 hyper-connection projections (%zu)\n",
+            std::fprintf(stderr, "architec: STRATA_HC_Q8: %.2f GiB of Q8_0 hyper-connection projections (%zu)\n",
                          (double) hc_q8_bytes / 1073741824.0, mem.hc_q8.size());
         else if (hc_q8_short)
-            std::fprintf(stderr, "strata: STRATA_HC_Q8: no VRAM for the Q8_0 hyper-connection projections, the BF16 "
+            std::fprintf(stderr, "architec: STRATA_HC_Q8: no VRAM for the Q8_0 hyper-connection projections, the BF16 "
                                  "read\n");
         return true;
     } catch (const std::exception& error) {
@@ -652,11 +652,11 @@ bool upload_head_with_loader(const Gguf& gguf, const Tensor& tensor, void* weigh
         dl::DenseLoadStats stats;
         std::string why;
         if (dl::run_parallel_load(shards, jobs, cfg, ops, stats, &why) != dl::DenseLoadStatus::Ok) {
-            std::fprintf(stderr, "strata: own head loader: %s: the serial upload\n", why.c_str());
+            std::fprintf(stderr, "architec: own head loader: %s: the serial upload\n", why.c_str());
             return false;
         }
         if (!dl::skip_redundant_wait(stats)) Ops::compute_wait();   // M7-8
-        std::fprintf(stderr, "strata: own head loader [w=%zu s=%zu io=%s]\n", stats.workers, stats.slots,
+        std::fprintf(stderr, "architec: own head loader [w=%zu s=%zu io=%s]\n", stats.workers, stats.slots,
                      stats.used_readfile ? (cfg.unbuffered ? "direct" : "rf") : "mmap");
         return true;
     } catch (const std::exception&) {

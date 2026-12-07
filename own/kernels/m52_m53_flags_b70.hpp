@@ -54,7 +54,7 @@ inline bool decode_gdn_own_on(int bit) {
     const bool on = (mask & bit) != 0;
     if (on) {
         static std::atomic<bool> said{false};
-        if (!said.exchange(true)) std::fprintf(stderr, "strata: decode GDN (own) on\n");
+        if (!said.exchange(true)) std::fprintf(stderr, "architec: decode GDN (own) on\n");
     }
     return on;
 }

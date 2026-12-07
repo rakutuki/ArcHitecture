@@ -85,8 +85,8 @@ static void test_a1_policies() {
     sc.mark("cli_parse");
     sc.mark("sycl_mem_info");
     sc.mark("wt_arena_alloc");
-    const std::string line = sc.format_line("strata: gpu_init_detail_ms:");
-    CHECK(line.find("strata: gpu_init_detail_ms:") == 0);
+    const std::string line = sc.format_line("architec: gpu_init_detail_ms:");
+    CHECK(line.find("architec: gpu_init_detail_ms:") == 0);
     CHECK(line.find("cli_parse=") != std::string::npos);
     CHECK(line.find("sycl_mem_info=") != std::string::npos);
     CHECK(line.find("wt_arena_alloc=") != std::string::npos);

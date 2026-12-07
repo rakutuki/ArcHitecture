@@ -193,7 +193,7 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
             }
             std::string hint;
             if (ops.get_meta_string(fg.handle, "controlvector.model_hint", &hint, ops.ctx) && hint != "qwen4exp") {
-                std::fprintf(stderr, "strata generate: %s was made for '%s', not qwen4exp\n",
+                std::fprintf(stderr, "architec generate: %s was made for '%s', not qwen4exp\n",
                              path.c_str(), hint.c_str());
             }
             int found = 0;
@@ -246,7 +246,7 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                     }
                 }
                 if (!all_finite) {
-                    std::fprintf(stderr, "strata generate: control vector warning: skipping non-finite layer %ld in %s\n",
+                    std::fprintf(stderr, "architec generate: control vector warning: skipping non-finite layer %ld in %s\n",
                                  l, path.c_str());
                     continue;
                 }
@@ -310,7 +310,7 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
         }
         const double nrm = finite_ok ? std::sqrt(nrm2) : 0.0;
         if (!finite_ok || !std::isfinite(nrm) || nrm < kMinNorm) {
-            std::fprintf(stderr, "strata generate: control vector warning: skipping zero/non-finite layer %lld (norm=%.3e)\n",
+            std::fprintf(stderr, "architec generate: control vector warning: skipping zero/non-finite layer %lld (norm=%.3e)\n",
                          static_cast<long long>(l), nrm);
             continue;
         }
@@ -348,7 +348,7 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
 
     const float log_scale = cvec_files.empty() ? 1.0f : cvec_files.front().scale;
     // compatible with llama.cpp / Strata control-vector startup log
-    std::fprintf(stderr, "strata generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered), scale = %.3f\n",
+    std::fprintf(stderr, "architec generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered), scale = %.3f\n",
                  cvec_mode == 0 ? "project" : "add",
                  cvec_single == -2 ? "shared" : (single >= 0 ? "single" : "per-layer"),
                  first, last, steered, log_scale);
@@ -387,7 +387,7 @@ inline bool setup_pcie_split_policy(int64_t n_layers, double pcie_frac, const st
         keep = ops.measure == nullptr ? "no measure callback" : why.c_str();
     }
     if (keep != nullptr) {
-        std::fprintf(stderr, "strata generate: PCIe split: the share %.2f of the missed experts (%s)\n",
+        std::fprintf(stderr, "architec generate: PCIe split: the share %.2f of the missed experts (%s)\n",
                      pcie_frac, keep);
         return false;
     }
@@ -400,7 +400,7 @@ inline bool setup_pcie_split_policy(int64_t n_layers, double pcie_frac, const st
             row += std::to_string(ops.split_m(&t, overlap, f, f, ops.ctx));
         }
     }
-    std::fprintf(stderr, "strata generate: PCIe split, measured: an expert %.3f ms on the CPU (%.3f beside the link), "
+    std::fprintf(stderr, "architec generate: PCIe split, measured: an expert %.3f ms on the CPU (%.3f beside the link), "
                          "%.3f ms over PCIe (%.3f beside the CPU), %.3f ms on the GPU, layer %lld -> of 1..16 missed "
                          "experts (as many hits) PCIe takes%s%s\n",
                  t.c, t.cb, t.p, t.pb, t.q, static_cast<long long>(t.layer),
@@ -432,18 +432,18 @@ inline bool pcie_move_if_pays_policy(const PcieSplitTimes* t, bool overlap, bool
     const double f = plan.f;
     const int m = plan.m;
     if (m <= 0) {
-        std::fprintf(stderr, "strata generate: PCIe split: the prompt routes %.2f missed experts a layer a window, which "
+        std::fprintf(stderr, "architec generate: PCIe split: the prompt routes %.2f missed experts a layer a window, which "
                              "the CPU takes: the expert arena stays registered for copies\n", f);
         return true;
     }
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
     if (ops.make_kernel_readable != nullptr && ops.make_kernel_readable(&err, ops.ctx)) {
-        std::fprintf(stderr, "strata generate: the expert arena moved into host USM for the PCIe share (%.1f s; the "
+        std::fprintf(stderr, "architec generate: the expert arena moved into host USM for the PCIe share (%.1f s; the "
                              "prompt routes %.2f missed experts a layer a window, %d of them over PCIe)\n",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), f, m);
     } else {
-        std::fprintf(stderr, "strata generate: the expert arena stays registered for copies (%s): the CPU takes every "
+        std::fprintf(stderr, "architec generate: the expert arena stays registered for copies (%s): the CPU takes every "
                              "missed expert\n", err.c_str());
     }
     return true;
@@ -506,7 +506,7 @@ inline bool cpu_share_default_ok_check(int64_t n_layers, int64_t n_expert, int64
                           ? ops.default_share_has_work(xcache_slots, pairs, ops.ctx)
                           : (xcache_slots < pairs);
     if (ev == nullptr && !has_work) {
-        std::fprintf(stderr, "strata: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has nothing "
+        std::fprintf(stderr, "architec: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has nothing "
                              "to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
                      static_cast<long long>(xcache_slots), static_cast<long long>(pairs));
         return false;
@@ -533,12 +533,12 @@ inline bool cpu_share_default_ok_check(int64_t n_layers, int64_t n_expert, int64
                               : CpuShareVerdict{true, {}};
     if (v.arm) return true;
     if (ev == nullptr) {
-        std::fprintf(stderr, "strata: the CPU prefill share is not armed by default: %s. STRATA_PREFILL_CPU_SHARE=auto "
+        std::fprintf(stderr, "architec: the CPU prefill share is not armed by default: %s. STRATA_PREFILL_CPU_SHARE=auto "
                              "turns it on anyway\n", v.why.c_str());
         return false;
     }
     if (std::strcmp(ev, "0") != 0) {
-        std::fprintf(stderr, "strata: WARNING STRATA_PREFILL_CPU_SHARE=%s is set and kept, but %s: the share can slow "
+        std::fprintf(stderr, "architec: WARNING STRATA_PREFILL_CPU_SHARE=%s is set and kept, but %s: the share can slow "
                              "prompts or fail on a machine this short of memory (STRATA_PREFILL_CPU_SHARE=0 turns it off)\n",
                      ev, v.why.c_str());
     }
@@ -612,7 +612,7 @@ inline void start(KvGrowState& kvg, int64_t top, int64_t max_context, int64_t xc
     const double full_gib = ops.kv_elastic_full_bytes != nullptr
                             ? static_cast<double>(ops.kv_elastic_full_bytes(ops.ctx)) / 1073741824.0
                             : 0.0;
-    std::fprintf(stderr, "strata generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
+    std::fprintf(stderr, "architec generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
                          "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n",
                  static_cast<long long>(kvg.cells), static_cast<long long>(max_context),
                  mapped_gib, full_gib, static_cast<long long>(xcache_slots), static_cast<long long>(top));
@@ -692,7 +692,7 @@ inline bool ensure_cells(KvGrowState& kvg, int64_t cells, int64_t max_context, i
 
     // the moves still read the slots given up, and a chunk unmapped under a copy would fault it
     if (gave > 0 && ops.device_sync != nullptr && !ops.device_sync(ops.ctx)) {
-        std::fprintf(stderr, "strata: moving experts for the K/V failed: %s\n",
+        std::fprintf(stderr, "architec: moving experts for the K/V failed: %s\n",
                      ops.last_error != nullptr ? ops.last_error(ops.ctx) : "unknown error");
         return false;
     }
@@ -708,7 +708,7 @@ inline bool ensure_cells(KvGrowState& kvg, int64_t cells, int64_t max_context, i
     }
 
     if (gave > 0 && ops.upload_res != nullptr && !ops.upload_res(host_res.data(), host_res.size(), ops.ctx)) {
-        std::fprintf(stderr, "strata: the residency table upload failed: %s\n",
+        std::fprintf(stderr, "architec: the residency table upload failed: %s\n",
                      ops.last_error != nullptr ? ops.last_error(ops.ctx) : "unknown error");
         return false;
     }
@@ -738,7 +738,7 @@ inline bool ensure_cells(KvGrowState& kvg, int64_t cells, int64_t max_context, i
     const double mapped_gib = ops.kv_elastic_mapped_bytes != nullptr
                               ? static_cast<double>(ops.kv_elastic_mapped_bytes(ops.ctx)) / 1073741824.0
                               : 0.0;
-    std::fprintf(stderr, "strata: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
+    std::fprintf(stderr, "architec: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
                          "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
                  static_cast<long long>(kvg.cells), mapped_gib,
                  static_cast<long long>(gave), static_cast<long long>(moved),
@@ -746,7 +746,7 @@ inline bool ensure_cells(KvGrowState& kvg, int64_t cells, int64_t max_context, i
                  static_cast<long long>(xcache_slots),
                  fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
     if (!ok) {
-        std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n",
+        std::fprintf(stderr, "architec: the K/V could not grow to %lld cells (%s)\n",
                      static_cast<long long>(target),
                      ops.last_error != nullptr ? ops.last_error(ops.ctx) : "unknown error");
     }
@@ -792,7 +792,7 @@ inline bool trim_to_cells(KvGrowState& kvg, int64_t cells, int64_t hold, int64_t
                     return h;
                 },
                 &kvg.spare, ops.ctx)) {
-            std::fprintf(stderr, "strata: the expert cache could not take its VRAM back from the K/V\n");
+            std::fprintf(stderr, "architec: the expert cache could not take its VRAM back from the K/V\n");
         }
     }
 
@@ -827,12 +827,12 @@ inline bool trim_to_cells(KvGrowState& kvg, int64_t cells, int64_t hold, int64_t
     }
 
     if (refilled > 0 && ops.device_sync != nullptr && !ops.device_sync(ops.ctx)) {
-        std::fprintf(stderr, "strata: refilling experts from the K/V failed: %s\n",
+        std::fprintf(stderr, "architec: refilling experts from the K/V failed: %s\n",
                      ops.last_error != nullptr ? ops.last_error(ops.ctx) : "unknown error");
         return false;
     }
     if (refilled > 0 && ops.upload_res != nullptr && !ops.upload_res(host_res.data(), host_res.size(), ops.ctx)) {
-        std::fprintf(stderr, "strata: the residency table upload failed: %s\n",
+        std::fprintf(stderr, "architec: the residency table upload failed: %s\n",
                      ops.last_error != nullptr ? ops.last_error(ops.ctx) : "unknown error");
         return false;
     }
@@ -841,7 +841,7 @@ inline bool trim_to_cells(KvGrowState& kvg, int64_t cells, int64_t hold, int64_t
     const double mapped_gib = ops.kv_elastic_mapped_bytes != nullptr
                               ? static_cast<double>(ops.kv_elastic_mapped_bytes(ops.ctx)) / 1073741824.0
                               : 0.0;
-    std::fprintf(stderr, "strata: K/V trimmed to %lld cells (%.2f GiB); %lld slots back to the expert cache, "
+    std::fprintf(stderr, "architec: K/V trimmed to %lld cells (%.2f GiB); %lld slots back to the expert cache, "
                          "%lld experts refilled (%lld of %lld slots hold experts)\n",
                  static_cast<long long>(kvg.cells), mapped_gib,
                  static_cast<long long>(kvg.lo - lo0), static_cast<long long>(refilled),

@@ -131,6 +131,7 @@ int run_check_env(const fs::path& root, const fs::path& cfg_path, const fs::path
     j.set("has_ninja", JsonValue::make_bool(st.has_ninja));
     j.set("ninja_exe", JsonValue::make_string(wide_to_utf8(st.ninja_exe.wstring())));
     j.set("has_vs_build_tools", JsonValue::make_bool(st.has_vs_build_tools));
+    j.set("cpu_isa", JsonValue::make_string(st.cpu_isa));
     j.set("ready_to_launch", JsonValue::make_bool(st.ready_to_launch()));
     j.set("ready_to_build", JsonValue::make_bool(st.ready_to_build()));
 
@@ -417,7 +418,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     bool cvec_on_ov = false;
     bool cvec_simple_ov = false;
     double cvec_scale_ov = 1.0;
-    std::string preset_str = "zen5-b70-release";
+    std::string preset_str = "generic-x86_64-v3-release";
     int ready_timeout_s = 120;
     int hold_ms = 1000;
 

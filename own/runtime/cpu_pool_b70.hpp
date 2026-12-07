@@ -147,7 +147,7 @@ template <class Ops, class DoPublish>
 inline uint32_t begin_batch(std::atomic<uint32_t>& done, std::atomic<uint32_t>& epoch, std::atomic<uint64_t>& head, int n,
                             DoPublish&& do_publish) {
     if (n < 0 || n > 0xffff) {
-        std::fprintf(stderr, "strata: expert pool batch of %d jobs is out of range\n", n);
+        std::fprintf(stderr, "architec: expert pool batch of %d jobs is out of range\n", n);
         Ops::run_stall_hook();   // R2
         std::abort();
     }
@@ -181,10 +181,10 @@ inline uint64_t umwait_cycles() {
         const char* e = std::getenv("STRATA_POOL_UMWAIT");
         if (e == nullptr || std::strtoll(e, nullptr, 10) <= 0) return (uint64_t) 0;
         if (!cpu_waitpkg()) {
-            std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
+            std::fprintf(stderr, "architec: STRATA_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
             return (uint64_t) 0;
         }
-        std::fprintf(stderr, "strata: STRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", std::strtoll(e, nullptr, 10));
+        std::fprintf(stderr, "architec: STRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", std::strtoll(e, nullptr, 10));
         return (uint64_t) std::strtoll(e, nullptr, 10);
     }();
     return c;
@@ -262,7 +262,7 @@ inline void wait_parked(const std::atomic<uint32_t>& parked, int n, std::atomic<
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u) t0 = now;
         else if (now - t0 > stall) {
-            std::fprintf(stderr, "strata: the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
+            std::fprintf(stderr, "architec: the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
                                  "so the server can start it again (issue #29)\n",
                          what, parked.load(), n);
             Ops::release_gpu_waits(stderr);   // #267: the GPU may be spinning on this layer's flag
@@ -290,7 +290,7 @@ inline void wait_done(const std::atomic<uint32_t>& done, const std::atomic<uint3
         const auto now = std::chrono::steady_clock::now();
         if (spins == 1024u || d != seen) { t0 = now; seen = d; }     // progress restarts the clock
         else if (now - t0 > stall) {
-            std::fprintf(stderr, "strata: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
+            std::fprintf(stderr, "architec: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
                                  "stopping the engine so the server can start it again (issue #29)\n",
                          d, n, parked.load(), n_workers);
             Ops::release_gpu_waits(stderr);   // #267
@@ -483,7 +483,7 @@ inline void pin_this_thread(int core) {
     target.Group = (WORD) (core / 64);
     target.Mask = KAFFINITY(1) << (core & 63);
     if (!SetThreadGroupAffinity(GetCurrentThread(), &target, nullptr))
-        std::fprintf(stderr, "strata cpu pool: affinity for processor %d failed: %lu; previous affinity kept\n", core,
+        std::fprintf(stderr, "architec cpu pool: affinity for processor %d failed: %lu; previous affinity kept\n", core,
                      (unsigned long) GetLastError());
 #else
     cpu_set_t set;
@@ -507,7 +507,7 @@ inline Aff pin_current_thread(int core) {
     previous.cpu_sets.resize(count);
     if ((count != 0 && !GetThreadSelectedCpuSets(GetCurrentThread(), previous.cpu_sets.data(), count, &count)) ||
         !cpu_set_for_core(core, target) || !SetThreadSelectedCpuSets(GetCurrentThread(), &target, 1)) {
-        std::fprintf(stderr, "strata cpu pool: host CPU Set selection for processor %d failed: %lu; previous placement "
+        std::fprintf(stderr, "architec cpu pool: host CPU Set selection for processor %d failed: %lu; previous placement "
                              "kept\n", core, (unsigned long) GetLastError());
         return {};
     }
@@ -531,7 +531,7 @@ inline void restore_thread_affinity(const Aff& previous) {
     // an empty selection puts the thread back on the process defaults
     if (!SetThreadSelectedCpuSets(GetCurrentThread(), previous.cpu_sets.empty() ? nullptr : previous.cpu_sets.data(),
                                   (ULONG) previous.cpu_sets.size()))
-        std::fprintf(stderr, "strata cpu pool: host CPU Set restoration failed: %lu\n", (unsigned long) GetLastError());
+        std::fprintf(stderr, "architec cpu pool: host CPU Set restoration failed: %lu\n", (unsigned long) GetLastError());
 #else
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -702,10 +702,10 @@ inline bool select_pool_cores(const std::vector<int>& setting, Check&& check, st
     static std::atomic<bool> told{false};
     const bool say = !told.exchange(true);
     if (say)
-        for (const std::string& w : chk.warnings) std::fprintf(stderr, "strata cpu pool: --pool-cores: %s\n", w.c_str());
+        for (const std::string& w : chk.warnings) std::fprintf(stderr, "architec cpu pool: --pool-cores: %s\n", w.c_str());
     if (chk.cpus.empty()) {
         if (say)
-            std::fprintf(stderr, "strata cpu pool: --pool-cores: no usable logical processor in the list; the pool "
+            std::fprintf(stderr, "architec cpu pool: --pool-cores: no usable logical processor in the list; the pool "
                                  "uses its default placement\n");
         return false;
     }

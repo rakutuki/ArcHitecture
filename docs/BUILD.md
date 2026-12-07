@@ -15,22 +15,45 @@ ArcHitecture-core is self-contained and dual-licensed (`LGPL-3.0-or-later AND MI
 ```bat
 build.bat
 build.bat --test
+build.bat --preset zen5-b70-native
 ```
 
 `build.bat` finds `setvars.bat` (`%ONEAPI_ROOT%`, then `C:\Program Files (x86)\Intel\oneAPI`, then `C:\Program Files\Intel\oneAPI`), checks `icx`, `cmake` and `ninja`, then configures and builds into `build\`. With `--test` it also runs `ctest`; with `--no-test` it skips the question and the tests (`setup.bat` uses this). It exits with code 1 and prints install hints if a tool is missing.
+
+## ArcHitecture-H: CPU target presets
+
+`ArcHitecture-H` is the generic build: any x86-64-v3 CPU (AVX2 + FMA + F16C: Intel Haswell and later, AMD Zen 1 and later, Intel Core Ultra) together with an Intel Arc Pro B70 or B65 (32 GB). The CMake cache variable `ARCHI_CPU_TARGET` selects the CPU target:
+
+| `ARCHI_CPU_TARGET` | Host flags | `build.bat` | Build dir |
+|---|---|---|---|
+| `generic-x86_64-v3` (default) | `-march=x86-64-v3` only (no `-march=native`, no `-mavx512*` outside the dedicated AVX-512 translation units) | `build.bat` or `build.bat --preset generic-x86_64-v3` | `build\` |
+| `zen5-b70-native` | `-march=native` (AVX-512 everywhere, as before) | `build.bat --preset zen5-b70-native` | `build-zen5\` |
+
+The same two targets, each with and without tests, are in `CMakePresets.json` (`generic-x86_64-v3`, `generic-x86_64-v3-release`, `zen5-b70-native`, `zen5-b70-native-release`):
+
+```bat
+cmake --preset generic-x86_64-v3-release
+cmake --build --preset generic-x86_64-v3-release
+```
+
+In the generic build the AVX-512 code lives in a few dedicated translation units (`expert.cpp`, `iq_avx512.cpp`, `tq_avx512.cpp`, `pinned_copy_avx512.cpp`, `vision_kernels_avx512.cpp`) and is only called after a run-time CPUID/XCR0 check. `architec-vision` picks one of three tiers at start-up (`isa=avx512`, `avxvnni` or `avx2`, shown on stderr). Set `ARCHI_FORCE_AVX2=1` (or the older `STRATA_FORCE_AVX2=1`) to force the AVX2 paths, `ARCHI_NO_AVXVNNI=1` (or `STRATA_NO_AVXVNNI=1`) to drop AVX-VNNI. `python tools\audit_avx512_isa.py --build-dir build` proves that no other object file contains an AVX-512 instruction.
+
+### Intel Arc Pro B65 (32 GB)
+
+The Arc Pro B65 (BMG-G31, 20 Xe2 cores) is supported by design: the B70-specific fixed start-up answers (work-group counts, row thresholds, probe skips) are applied only to a device whose name says B70, so a B65 runs the dynamic probes and the existing compute-unit auto-scaling (`--expert-cache auto`, `fill_rows`). `ARCHI_FORCE_GENERIC_GPU=1` makes a B70 take the same dynamic-probe path, which is how that path is tested without a B65. The engine logs `architec: startup policy: device=... profile=b70-fast|b65-compat|generic-probe cpu_isa=...` at start-up. **There is no B65 test hardware yet: community test reports are welcome.**
 
 ## Manual build
 
 From a oneAPI-initialized shell (after `setvars.bat`):
 
 ```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx -DARCHI_CPU_TARGET=generic-x86_64-v3
 cmake --build build --parallel
 ```
 
 Outputs include `architec.exe` (`architec-core-1.0.0`), `architec-vision.exe` (`architec-vision-core-1.0.0`), and `architec-launcher.exe` (`architec-launcher-1.0.0`, pure C++20 + Win32 GUI launcher, zero external DLLs, compatible with `start.bat` / `START-HERE*.bat`). Expected sizes: ~28.5 MiB (`architec.exe`), ~278 KiB (`architec-vision.exe`), and ~0.5 MiB (`architec-launcher.exe`). `architec-vision.exe` alone builds in about 3.66 s.
 
-CMake options: `ARCHI_BUILD_TESTS` (default ON), `ARCHI_BUILD_LAUNCHER` (default ON on Windows), `ARCHI_WERROR` (default OFF).
+CMake options: `ARCHI_CPU_TARGET` (`generic-x86_64-v3` default, or `zen5-b70-native`), `ARCHI_BUILD_TESTS` (default ON), `ARCHI_BUILD_LAUNCHER` (default ON on Windows), `ARCHI_WERROR` (default OFF).
 
 ## Tests
 

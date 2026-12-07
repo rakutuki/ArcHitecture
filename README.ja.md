@@ -48,18 +48,22 @@ start.bat
 
 想定モデルは `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` です。`IQ3_S` の 2 シャードと `mmproj` を取得し、パックの生成と `mmproj` の Q8_0 変換は自動で行われます。推奨空き容量は約 140 GB です。`start.bat` の起動後は、`http://127.0.0.1:8080/v1` に OpenAI 互換クライアントから接続できます。
 
+## ArcHitecture-H（汎用 x86-64-v3 ＋ Arc Pro B70 / B65）
+
+既定ビルド（`generic-x86_64-v3`、`build.bat`）は AVX-512 を前提にしません。AVX-512 を持たない Intel Core Ultra などの x86-64-v3 CPU で動作し、AVX-512 / AVX-VNNI / AVX2 のカーネルを実行時に CPUID で自動選択します。Zen 5 向けビルドは `build.bat --preset zen5-b70-native` で引き続き使えます。Intel Arc Pro B65（32 GB）は動的プローブ経路による互換設計済みで、実機での検証はまだありません。**実機テストにご協力いただける方を募集しています。** 詳細は [docs/BUILD.md](docs/BUILD.md)（英語）を参照してください。
+
 ## 対象ハードウェアと動作要件
 
 | 項目 | 要件 |
 |---|---|
-| CPU | AVX-512 / VNNI / VBMI を備えた AMD Zen 5 |
+| CPU | 汎用 x86-64-v3 CPU（AVX2 ＋ FMA ＋ F16C。`ArcHitecture-H` の既定ビルド。AVX-512 / AVX-VNNI / AVX2 は実行時に自動選択）。または AVX-512 / VNNI / VBMI を備えた AMD Zen 5（`build.bat --preset zen5-b70-native`） |
 | RAM | 64 GB（測定は DDR5-5600 で実施） |
-| GPU | Intel Arc Pro B70、32 GB、Xe2 |
+| GPU | Intel Arc Pro B70、32 GB、Xe2（実測済み）。Intel Arc Pro B65、32 GB は互換設計済み（実機テスト協力を募集中） |
 | OS | Windows 11 24H2 |
 | ツールチェーン（ビルド時のみ） | Intel oneAPI 2026（`icx`）、CMake、Ninja |
 | Python | 3.11 以上（serve 層とモデル用ツール） |
 
-上記以外のハードウェアは対象外です。
+上記以外のハードウェア（x86-64-v3 未満の CPU、Intel Arc Pro B70 / B65 以外の GPU）は対象外です。
 
 ## アーキテクチャ概要
 

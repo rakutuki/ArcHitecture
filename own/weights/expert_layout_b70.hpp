@@ -79,10 +79,11 @@ inline const char* missing_text(const Avx512Bits& b, char* buf, size_t cap) {
     return buf;
 }
 
-/// The CPU and the OS run the AVX-512 kernels (F, BW, VL, VNNI, VBMI; the OS saves the state).  STRATA_FORCE_AVX2=1: no.
+/// The CPU and the OS run the AVX-512 kernels (F, BW, VL, VNNI, VBMI; the OS saves the state).  STRATA_FORCE_AVX2=1 / ARCHI_FORCE_AVX2=1: no.
 inline bool avx512_ok() {
     static const bool ok = [] {
         if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+        if (const char* f = std::getenv("ARCHI_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
         unsigned r[4] = {0, 0, 0, 0};
         cpuid_regs(0, 0, r);
         if (r[0] < 7) return false;
@@ -119,6 +120,7 @@ inline bool avxvnni_ok(bool build_has) {
     if (!build_has) return false;
     static const bool ok = [] {
         if (const char* e = std::getenv("STRATA_NO_AVXVNNI"); e != nullptr && e[0] == '1') return false;
+        if (const char* e = std::getenv("ARCHI_NO_AVXVNNI"); e != nullptr && e[0] == '1') return false;
         if (!avx2_ok()) return false;
         unsigned r[4] = {0, 0, 0, 0};
         cpuid_regs(0, 0, r);
@@ -381,7 +383,7 @@ inline const char* features_reason(const Features& f, char* buf, std::size_t n) 
 /// cpu_require_expert_support's message and exit: the engine needs AVX512-VNNI and AVX512-VBMI.
 [[noreturn]] inline void exit_without_expert_support(const char* reason) {
     std::fprintf(stderr,
-                 "strata: this CPU cannot run the expert kernel: %s.\n"
+                 "architec: this CPU cannot run the expert kernel: %s.\n"
                  "        The engine needs AVX512-VNNI and AVX512-VBMI (Intel Ice Lake / AMD Zen 4 or newer).\n"
                  "        The scalar fallback exists for tests only and is far too slow to decode with.\n",
                  reason);

@@ -142,6 +142,17 @@ def run_self_test() -> int:
     ok_low_tps, r_tps = evaluate_launch({"probe_ok": True, "probe_tok_s": 50.0})
     assert not ok_low_tps and any("decode_tps_low" in x for x in r_tps), (ok_low_tps, r_tps)
 
+    # Phase 30 Track B: the engine now logs "architec ..."; the old "strata ..." form must parse to the same values.
+    new_log = fast_log.replace("strata ", "architec ")
+    assert "strata" not in new_log, new_log
+    m_new = parse_engine_metrics(new_log)
+    assert m_new == m_fast, (m_new, m_fast)
+    assert m_new["qsa_attention_ticks"] == 4.28 and m_new["last_gen_tok_s"] == 71.1, m_new
+    m_new_slow = parse_engine_metrics(slow_log.replace("strata ", "architec "))
+    assert m_new_slow == m_slow, (m_new_slow, m_slow)
+    mixed = parse_engine_metrics(slow_log + new_log)   # a log that spans the rename
+    assert mixed["last_gen_tok_s"] == 71.1, mixed
+
     print(json.dumps({"self_test": True, "ok": True, "fast_metrics": m_fast, "slow_reasons": r_slow}, ensure_ascii=False))
     return 0
 

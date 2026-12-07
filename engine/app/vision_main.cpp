@@ -12,11 +12,23 @@
 #include <thread>
 
 #include "vision/vision_ipc_server_b70.hpp"
+#if defined(ARCHI_VISION_DISPATCH_LINKED)
+#include "vision/vision_dispatch.hpp"
+#endif
 #include "vision/vision_synth_mmproj_b70.hpp"
 
 namespace {
 
 constexpr const char* kVersion = "architec-vision-core-1.0.0";
+
+// ArcHitecture-H: the CPU kernel tier chosen at run time (avx512 | avxvnni | avx2); stderr only, never part of the protocol.
+const char* isa_name() {
+#if defined(ARCHI_VISION_DISPATCH_LINKED)
+    return archi::vision::active_vision_isa_name();
+#else
+    return "native";
+#endif
+}
 
 void usage() {
     std::fprintf(stderr,
@@ -75,6 +87,7 @@ int run_selftest() {
         return fail(".sve header mismatch");
     if (std::memcmp(back.data(), res.embeddings.data(), back.size() * sizeof(float)) != 0) return fail(".sve payload mismatch");
     cleanup();
+    std::fprintf(stderr, "architec-vision: selftest isa=%s\n", isa_name());
     std::fputs("ARCHITEC_VISION_SELFTEST_OK\n", stdout);
     return 0;
 }
@@ -145,6 +158,7 @@ int main(int argc, char** argv) {
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
     std::fprintf(stderr, "architec-vision: %s ready in %.3f s (CPU, %d threads, layers=%d, proj_dim=%d, min_tokens=%d, max_tokens=%d)\n",
                  kVersion, load_s, threads, enc.n_layers(), enc.projection_dim(), min_tokens, max_tokens);
+    std::fprintf(stderr, "architec-vision: isa=%s\n", isa_name());
     std::fflush(stderr);
     return run_ipc_loop(std::cin, std::cout, enc, min_tokens, max_tokens);
 }

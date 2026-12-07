@@ -42,7 +42,14 @@ function(archi_utf8_manifest target)
   endif()
 endfunction()
 
-# ---- Host compiler flags (Zen 5 native AVX-512) ----------------------------
+# ---- Host compiler flags (ArcHitecture-H: generic x86-64-v3 or Zen 5 native) ----
+set(ARCHI_CPU_TARGET "generic-x86_64-v3" CACHE STRING "CPU target ISA preset: generic-x86_64-v3 or zen5-b70-native")
+set_property(CACHE ARCHI_CPU_TARGET PROPERTY STRINGS generic-x86_64-v3 zen5-b70-native)
+if(NOT ARCHI_CPU_TARGET STREQUAL "generic-x86_64-v3" AND NOT ARCHI_CPU_TARGET STREQUAL "zen5-b70-native")
+  message(FATAL_ERROR "ARCHI_CPU_TARGET must be generic-x86_64-v3 or zen5-b70-native (got '${ARCHI_CPU_TARGET}')")
+endif()
+add_compile_definitions(ARCHI_CPU_TARGET_NAME="${ARCHI_CPU_TARGET}")
+
 add_library(archi_warnings INTERFACE)
 target_compile_options(archi_warnings INTERFACE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall>
@@ -55,10 +62,24 @@ endif()
 set(ARCHI_AVX512_FLAGS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
 include(CheckCXXCompilerFlag)
 check_cxx_compiler_flag(-march=native ARCHI_HAVE_MARCH_NATIVE)
-if(ARCHI_HAVE_MARCH_NATIVE)
-  target_compile_options(archi_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-march=native>)
+check_cxx_compiler_flag(-march=x86-64-v3 ARCHI_HAVE_MARCH_X86_64_V3)
+if(ARCHI_HAVE_MARCH_X86_64_V3)
+  set(ARCHI_X86_64_V3_FLAGS "-march=x86-64-v3")
 else()
-  foreach(_f IN LISTS ARCHI_AVX512_FLAGS)
+  set(ARCHI_X86_64_V3_FLAGS "-mavx2;-mfma;-mf16c;-mbmi;-mbmi2;-mlzcnt;-mpopcnt")
+endif()
+
+if(ARCHI_CPU_TARGET STREQUAL "zen5-b70-native")
+  if(ARCHI_HAVE_MARCH_NATIVE)
+    target_compile_options(archi_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-march=native>)
+  else()
+    foreach(_f IN LISTS ARCHI_AVX512_FLAGS)
+      target_compile_options(archi_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:${_f}>)
+    endforeach()
+  endif()
+else()
+  # generic-x86_64-v3: never -march=native / -mavx512* here (AVX-512 lives in dedicated TUs only)
+  foreach(_f IN LISTS ARCHI_X86_64_V3_FLAGS)
     target_compile_options(archi_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:${_f}>)
   endforeach()
 endif()
@@ -114,6 +135,15 @@ target_include_directories(archi_platform PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/own
 )
 target_link_libraries(archi_platform PUBLIC archi_warnings Threads::Threads)
+
+# AVX-512 NT copy lives in its own TU (runtime-dispatched via CPUID/XCR0; does not inherit archi_warnings)
+add_library(archi_pinned_copy_avx512 STATIC engine/platform/pinned_copy_avx512.cpp)
+target_include_directories(archi_pinned_copy_avx512 PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/own
+)
+target_compile_options(archi_pinned_copy_avx512 PRIVATE -Wall -Wextra -mavx512f)
+target_link_libraries(archi_platform PRIVATE archi_pinned_copy_avx512)
 
 add_library(archi_ngram STATIC
   engine/ngram/ngram.cpp
@@ -198,6 +228,37 @@ set_property(SOURCE
 )
 target_link_libraries(archi_kernels_cpu PUBLIC Threads::Threads)
 target_compile_definitions(archi_kernels_cpu PUBLIC STRATA_NATIVE_EXPERTS=1)
+
+# ---- Vision kernels (strict per-TU ISA separation, runtime CPUID dispatch) -----
+set(_archi_vision_srcs
+  engine/vision/vision_dispatch.cpp
+  engine/vision/vision_kernels_avx2.cpp
+  engine/vision/vision_kernels_avx512.cpp
+)
+if(ARCHI_HAVE_AVXVNNI_INTRINSICS)
+  list(APPEND _archi_vision_srcs engine/vision/vision_kernels_avxvnni.cpp)
+endif()
+add_library(archi_vision_kernels STATIC ${_archi_vision_srcs})
+target_include_directories(archi_vision_kernels PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/own
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine
+)
+target_link_libraries(archi_vision_kernels PUBLIC Threads::Threads)
+target_compile_definitions(archi_vision_kernels PUBLIC ARCHI_VISION_DISPATCH_LINKED=1)
+set_source_files_properties(
+  engine/vision/vision_dispatch.cpp
+  engine/vision/vision_kernels_avx2.cpp
+  PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;${ARCHI_X86_64_V3_FLAGS}"
+)
+if(ARCHI_HAVE_AVXVNNI_INTRINSICS)
+  set_source_files_properties(engine/vision/vision_dispatch.cpp
+    PROPERTIES COMPILE_DEFINITIONS "ARCHI_VISION_HAVE_AVXVNNI=1")
+  set_source_files_properties(engine/vision/vision_kernels_avxvnni.cpp
+    PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;${ARCHI_X86_64_V3_FLAGS};-mavxvnni")
+endif()
+set_source_files_properties(engine/vision/vision_kernels_avx512.cpp
+  PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;${ARCHI_AVX512_FLAGS}")
 
 # ---- Core GPU runtime (7 TUs) ----------------------------------------------
 add_library(archi_core STATIC
@@ -328,7 +389,7 @@ target_link_libraries(architec-plan PRIVATE archi_plan)
 # Pure-CPU vision runner: no SYCL / GPU API / external library is linked (zero resident VRAM).
 add_executable(architec-vision engine/app/vision_main.cpp)
 archi_utf8_manifest(architec-vision)
-target_link_libraries(architec-vision PRIVATE archi_artifact archi_warnings Threads::Threads)
+target_link_libraries(architec-vision PRIVATE archi_artifact archi_vision_kernels archi_warnings Threads::Threads)
 if(WIN32)
   target_link_libraries(architec-vision PRIVATE windowscodecs ole32)
 endif()
@@ -423,7 +484,7 @@ if(ARCHI_BUILD_TESTS)
 
   # Pure-MIT, pure-CPU vision runner tests
   add_executable(archi_vision_test tests/archi_vision_test.cpp)
-  target_link_libraries(archi_vision_test PRIVATE archi_artifact archi_warnings Threads::Threads)
+  target_link_libraries(archi_vision_test PRIVATE archi_artifact archi_vision_kernels archi_warnings Threads::Threads)
   if(WIN32)
     target_link_libraries(archi_vision_test PRIVATE windowscodecs ole32)
   endif()
@@ -431,6 +492,17 @@ if(ARCHI_BUILD_TESTS)
   set_tests_properties(archi_vision_test PROPERTIES TIMEOUT 120)
   add_test(NAME architec_vision_selftest COMMAND architec-vision --selftest)
   set_tests_properties(architec_vision_selftest PROPERTIES TIMEOUT 60)
+
+  # ArcHitecture-H runtime ISA dispatch test (copy_to_pinned / vision / B65 policy / AVX2 force)
+  add_executable(archi_h_dispatch_test tests/archi_h_dispatch_test.cpp)
+  target_include_directories(archi_h_dispatch_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/own
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+  )
+  target_link_libraries(archi_h_dispatch_test PRIVATE archi_platform archi_vision_kernels archi_kernels_cpu archi_artifact Threads::Threads)
+  add_test(NAME archi_h_dispatch_test COMMAND archi_h_dispatch_test)
+  set_tests_properties(archi_h_dispatch_test PROPERTIES TIMEOUT 120)
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_core_test.cpp")
     add_executable(archi_core_test tests/archi_core_test.cpp)

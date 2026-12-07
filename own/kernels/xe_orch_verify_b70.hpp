@@ -104,7 +104,7 @@ inline const int32_t* gdn_dbg_keep(sycl::queue& q, const int32_t* n_keep, int n_
     });
     sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::system> seen(d.bad[0]);
     if (const int32_t n = seen.exchange(0); n != 0)
-        std::fprintf(stderr, "strata DBG: gdn_step commit: n_keep %d is past the window's %d rows: commit skipped (#937)\n",
+        std::fprintf(stderr, "architec DBG: gdn_step commit: n_keep %d is past the window's %d rows: commit skipped (#937)\n",
                      n, d.bad[1]);
     int32_t *keep = d.keep, *bad = d.bad;
     own::verify_ops_b70::gdn_dbg_keep_b70(q, n_keep, n_max, keep, bad);
@@ -197,7 +197,7 @@ inline bool graph_branch_pays(sycl::queue& q, sycl::queue& side0, sycl::queue& s
             if (round > 0 && (t_min[v] == 0.0 || us < t_min[v])) t_min[v] = us;
         }
     sycl::free(buf, q);
-    std::fprintf(stderr, "strata: graph side branches: %.1f us in a row, %.1f us branched: %s\n", t_min[0], t_min[1],
+    std::fprintf(stderr, "architec: graph side branches: %.1f us in a row, %.1f us branched: %s\n", t_min[0], t_min[1],
                  t_min[1] <= 0.95 * t_min[0] ? "used" : "not used");
     return t_min[1] <= 0.95 * t_min[0];
 }
@@ -326,7 +326,7 @@ inline void fetch_blobs_tune(sycl::queue& q) {
         // ArcHitecture M7-1 (B2): the Arc Pro B70 has picked 18 work-groups at every logged start (53.6 GB/s; 512: 53.5)
         if (const auto wg = archi_own::b70_startup::fetch_blobs_wg_policy(
                 q.get_device().get_info<sycl::info::device::name>(), false)) {
-            std::fprintf(stderr, "strata: b70_startup_policy: the PCIe share's fetch runs %d work-groups [bench skipped]\n", *wg);
+            std::fprintf(stderr, "architec: b70_startup_policy: the PCIe share's fetch runs %d work-groups [bench skipped]\n", *wg);
             return *wg;
         }
         // two blobs of 2 MiB from host memory, as a layer's PCIe share; each count 8 launches in a row, the best of
@@ -364,7 +364,7 @@ inline void fetch_blobs_tune(sycl::queue& q) {
         size_t pick = counts.size() - 1;
         for (size_t c = 0; c < counts.size(); ++c)
             if (t_min[c] <= best * 1.02) { pick = c; break; }
-        std::fprintf(stderr, "strata: the PCIe share's fetch runs %d work-groups (%.1f GB/s; %d: %.1f GB/s)\n", counts[pick],
+        std::fprintf(stderr, "architec: the PCIe share's fetch runs %d work-groups (%.1f GB/s; %d: %.1f GB/s)\n", counts[pick],
                      (double) nb * blob * 8 / t_min[pick] / 1e3, most, (double) nb * blob * 8 / t_min.back() / 1e3);
         return counts[pick];
     });
@@ -496,7 +496,7 @@ inline bool gpu_stamp_available(sycl::queue& compute) {
             const auto ctx = compute.get_context();
             return own::verify_ops_b70::stamp_kernel_buildable_b70(ctx, d);
         } catch (const sycl::exception& e) {
-            std::fprintf(stderr, "strata verify: the stamp kernel does not build on this device (%s)\n", e.what());
+            std::fprintf(stderr, "architec verify: the stamp kernel does not build on this device (%s)\n", e.what());
             return false;
         }
     });

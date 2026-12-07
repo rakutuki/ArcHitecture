@@ -247,7 +247,7 @@ struct StallReportOps {
 inline void emit_stall_report(std::FILE* f, const StallReportOps& ops) {
     if (f == nullptr) return;
     const std::string st = format_stage_text(ops.where, ops.detail, ops.chunk);
-    std::fprintf(f, "strata serve: stall report (engine %s): stage \"%s\" for %lld s; %llu layers served since the "
+    std::fprintf(f, "architec serve: stall report (engine %s): stage \"%s\" for %lld s; %llu layers served since the "
                     "last finished step (0 = stopped, more = slow)\n",
                  ops.version != nullptr ? ops.version : "?", st.c_str(), (long long) ops.elapsed_s,
                  (unsigned long long) ops.layers_during);
@@ -301,7 +301,7 @@ inline void write_fd_raw(int fd, const char* s) {
 inline void handle_fatal_signal(int sig, const char* where) {
     const char* name = fatal_signal_name(sig);
     const char* w = where != nullptr ? where : "?";
-    write_fd_raw(2, "strata generate: FATAL signal ");
+    write_fd_raw(2, "architec generate: FATAL signal ");
     write_fd_raw(2, name);
     write_fd_raw(2, " while ");
     write_fd_raw(2, w);
@@ -337,7 +337,7 @@ inline void emit_fatal_exception_lines(std::FILE* err_stream, std::FILE* out_str
                                        const std::string& report) {
     const char* w = where != nullptr ? where : "?";
     if (err_stream != nullptr) {
-        std::fprintf(err_stream, "strata generate: FATAL while %s (detail %lld, prompt chunk at %lld): %s\n",
+        std::fprintf(err_stream, "architec generate: FATAL while %s (detail %lld, prompt chunk at %lld): %s\n",
                      w, (long long) detail, (long long) chunk, report.c_str());
         std::fflush(err_stream);
     }
@@ -369,9 +369,9 @@ inline void run_stall_hook() {
     try {
         hook();
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "strata: stall save failed: %s\n", e.what());
+        std::fprintf(stderr, "architec: stall save failed: %s\n", e.what());
     } catch (...) {
-        std::fprintf(stderr, "strata: stall save failed (unknown exception)\n");
+        std::fprintf(stderr, "architec: stall save failed (unknown exception)\n");
     }
     std::fflush(stderr);
 }

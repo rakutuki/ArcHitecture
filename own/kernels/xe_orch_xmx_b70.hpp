@@ -68,7 +68,7 @@ inline bool large_grf_ok(const sycl::queue& compute, const sycl::device& d) {
             compute.get_context(), {d}, {sycl::get_kernel_id<::own::xmx_gemm_b70::detail::GemmB70<sycl::half, 128, 256, false, 2>>()});
         return true;
     } catch (const sycl::exception& e) {
-        std::fprintf(stderr, "strata: the GPU does not build kernels with the large register file (%s): XeStrata's own "
+        std::fprintf(stderr, "architec: the GPU does not build kernels with the large register file (%s): XeStrata's own "
                      "matrix-product kernels take their DP4a form\n", e.what());
         return false;
     }
