@@ -191,6 +191,24 @@ inline fs::path detect_cmake_exe() {
 inline fs::path detect_ninja_exe() {
     std::error_code ec;
     if (auto p = find_in_path_win(L"ninja.exe"); !p.empty() && fs::is_regular_file(p, ec)) return p;
+
+    // Visual Studio bundled CMake/Ninja (VS 2026/18, 2022, 2019 — BuildTools/Community/Pro/Enterprise)
+    std::vector<fs::path> vs_roots;
+    std::wstring pf = get_env_wide(L"ProgramFiles");
+    std::wstring pf86 = get_env_wide(L"ProgramFiles(x86)");
+    if (!pf.empty()) vs_roots.push_back(fs::path(pf) / L"Microsoft Visual Studio");
+    if (!pf86.empty()) vs_roots.push_back(fs::path(pf86) / L"Microsoft Visual Studio");
+    const std::vector<std::wstring> years = {L"18", L"2026", L"2022", L"2019"};
+    const std::vector<std::wstring> editions = {L"BuildTools", L"Community", L"Professional", L"Enterprise"};
+    for (const auto& r : vs_roots) {
+        for (const auto& y : years) {
+            for (const auto& ed : editions) {
+                fs::path cand = r / y / ed / L"Common7" / L"IDE" / L"CommonExtensions" / L"Microsoft" / L"CMake" / L"Ninja" / L"ninja.exe";
+                if (fs::is_regular_file(cand, ec)) return cand.lexically_normal();
+            }
+        }
+    }
+
     std::wstring local_app = get_env_wide(L"LOCALAPPDATA");
     if (!local_app.empty()) {
         fs::path wg = fs::path(local_app) / L"Microsoft" / L"WinGet" / L"Packages";
@@ -536,8 +554,13 @@ inline EnvironmentStatus detect_environment(
             st.model_pack_path = pk;
         }
     } else {
-        fs::path packs = st.root_dir / L"data" / L"packs";
-        if (fs::is_directory(packs, ec)) {
+        const std::vector<fs::path> scan_roots = {
+            st.root_dir / L"models",
+            st.root_dir / L"models" / L"packs",
+            st.root_dir / L"data" / L"packs",
+        };
+        for (const auto& packs : scan_roots) {
+            if (!fs::is_directory(packs, ec)) continue;
             for (const auto& e : fs::directory_iterator(packs, ec)) {
                 if (e.is_directory(ec) && is_valid_model_pack_dir(e.path())) {
                     st.has_model_pack = true;
@@ -545,6 +568,7 @@ inline EnvironmentStatus detect_environment(
                     break;
                 }
             }
+            if (st.has_model_pack) break;
         }
     }
     if (cfg && !cfg->native_gguf.empty()) {

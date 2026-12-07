@@ -266,14 +266,19 @@ inline bool is_keepwarm_log_line(std::string_view utf8_line) {
         return true;
     }
     // Engine stderr keepwarm 1-token probe & per-probe periodic telemetry lines
-    if (low.find("strata serve: prompt ") != std::string::npos &&
+    // Supports both current engine prefix ("strata serve:") and future Phase 30 unified prefix ("architec serve:").
+    if ((low.find("strata serve: prompt ") != std::string::npos ||
+         low.find("architec serve: prompt ") != std::string::npos) &&
         low.find(" 1 generated in ") != std::string::npos &&
         low.find("0 checkpoints") != std::string::npos) {
         return true;
     }
     if (low.find("strata serve: draft cost table:") != std::string::npos ||
         low.find("strata serve: decode expert cache hit rate:") != std::string::npos ||
-        low.find("strata serve: route tail skip:") != std::string::npos) {
+        low.find("strata serve: route tail skip:") != std::string::npos ||
+        low.find("architec serve: draft cost table:") != std::string::npos ||
+        low.find("architec serve: decode expert cache hit rate:") != std::string::npos ||
+        low.find("architec serve: route tail skip:") != std::string::npos) {
         return true;
     }
     return false;
@@ -281,6 +286,28 @@ inline bool is_keepwarm_log_line(std::string_view utf8_line) {
 
 inline bool is_keepwarm_log_line_w(std::wstring_view line) {
     return is_keepwarm_log_line(wide_to_utf8(line));
+}
+
+// Normalize legacy engine stderr log prefixes ("strata:", "strata serve:", "strata generate:")
+// to "architec..." for clean UI display without modifying the immutable engine binary.
+inline std::wstring format_engine_log_line_w(std::wstring_view raw) {
+    size_t lead = 0;
+    while (lead < raw.size() && (raw[lead] == L' ' || raw[lead] == L'\t')) ++lead;
+    std::wstring_view rest = raw.substr(lead);
+    if (rest.size() >= 6) {
+        std::wstring head6(rest.substr(0, 6));
+        for (auto& ch : head6) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        if (head6 == L"strata" &&
+            (rest.size() == 6 || rest[6] == L':' || rest[6] == L' ' || rest[6] == L'-')) {
+            std::wstring out(raw.substr(0, lead));
+            out += L"architec";
+            out.append(rest.substr(6));
+            return out;
+        }
+    }
+    return std::wstring(raw);
 }
 
 // Parse Ninja/CMake build progress prefix "[cur/total] ..." -> returns true if matched.

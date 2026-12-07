@@ -170,11 +170,19 @@ void test_keepwarm_filter_and_ring_buffer() {
     CHECK(is_keepwarm_log_line("GEN 1 ckpt=0 1,2,3"));
     CHECK(is_keepwarm_log_line(": keep-alive"));
 
-    // Real Desktop engine.log 25s keepwarm 4-line probe pattern
+    // Real Desktop engine.log 25s keepwarm 4-line probe pattern (both current strata and future architec prefix)
     CHECK(is_keepwarm_log_line("strata serve: prompt 53 tokens = 0 reused + 53 read in 259 ms (204.6 tok/s), 1 generated in 17 ms (58.8 tok/s), drafts accepted 0 of 0, 0 checkpoints"));
+    CHECK(is_keepwarm_log_line("architec serve: prompt 53 tokens = 0 reused + 53 read in 259 ms (204.6 tok/s), 1 generated in 17 ms (58.8 tok/s), drafts accepted 0 of 0, 0 checkpoints"));
     CHECK(is_keepwarm_log_line("strata serve: draft cost table: n=1 17.0ms"));
+    CHECK(is_keepwarm_log_line("architec serve: draft cost table: n=1 17.0ms"));
     CHECK(is_keepwarm_log_line("strata serve: decode expert cache hit rate: 98.4% (hits=120/122)"));
     CHECK(is_keepwarm_log_line("strata serve: route tail skip: 12 / 64"));
+
+    // Engine log prefix display normalization (legacy "strata:" -> "architec:")
+    CHECK(format_engine_log_line_w(L"strata: startup_timing_ms: total=4200.0") == L"architec: startup_timing_ms: total=4200.0");
+    CHECK(format_engine_log_line_w(L"strata serve: prompt 10 tokens") == L"architec serve: prompt 10 tokens");
+    CHECK(format_engine_log_line_w(L"  strata generate: ready") == L"  architec generate: ready");
+    CHECK(format_engine_log_line_w(L"path C:\\Strata-data\\models unchanged") == L"path C:\\Strata-data\\models unchanged");
 
     // NEVER filtered lines (normal logs + real generation + keepwarm errors!)
     CHECK(!is_keepwarm_log_line("strata serve: prompt 128 tokens = 0 reused + 128 read in 400 ms, 64 generated in 800 ms, drafts accepted 20 of 30, 1 checkpoints"));
@@ -396,6 +404,109 @@ void test_pack_discovery_and_companion_sync() {
     fs::remove_all(tmp, ec);
 }
 
+void test_v12_prefs_protected_profiles_and_verified_cvec_preset() {
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_test_v12";
+    fs::remove_all(tmp, ec);
+
+    // 1) LauncherPrefs default (<root>/models) & custom save/load
+    LauncherPrefs prefs;
+    CHECK(resolve_models_root(prefs, tmp) == (tmp / L"models").lexically_normal());
+    prefs.models_root = wide_to_utf8((tmp / L"custom_models").wstring());
+    CHECK(save_launcher_prefs(tmp, prefs));
+    LauncherPrefs prefs2;
+    CHECK(load_launcher_prefs(tmp, prefs2));
+    CHECK(resolve_models_root(prefs2, tmp) == (tmp / L"custom_models").lexically_normal());
+
+    // 2) Protected production profiles & priority ordering (architec-user.json first, launcher-prefs.json excluded)
+    CHECK(is_protected_prod_profile(L"prod-architec-m27b.json"));
+    CHECK(is_protected_prod_profile(L"prod-abl.json"));
+    CHECK(!is_protected_prod_profile(L"architec-user.json"));
+    CHECK(!is_protected_prod_profile(L"custom.json"));
+    fs::create_directories(tmp / L"config", ec);
+    std::ofstream(tmp / L"config" / L"prod-architec-m27b.json") << "{}";
+    std::ofstream(tmp / L"config" / L"architec-user.json") << "{}";
+    auto profs = discover_config_profiles(tmp);
+    CHECK(profs.size() == 2);
+    CHECK(profs[0].filename() == L"architec-user.json");
+    CHECK(profs[1].filename() == L"prod-architec-m27b.json");
+
+    // 3) Verified-model simple Control Vector preset classification & resolution
+    fs::path data = tmp / L"DataRoot";
+    fs::create_directories(data / L"packs" / L"iq3_s43", ec);
+    fs::create_directories(data / L"packs" / L"iq3_s_abl", ec);
+    fs::create_directories(data / L"packs" / L"ud_iq4_xs", ec);
+    fs::create_directories(data / L"packs" / L"other_model", ec);
+    fs::create_directories(data / L"abliteration", ec);
+
+    std::ofstream(data / L"packs" / L"iq3_s43" / L"dense.bin") << "D";
+    std::ofstream(data / L"packs" / L"iq3_s43" / L"experts.bin") << "E";
+    std::ofstream(data / L"packs" / L"iq3_s43" / L"experts.bin.src.json")
+        << R"({"schema":1,"shards":[{"name":"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"}]})";
+
+    std::ofstream(data / L"packs" / L"iq3_s_abl" / L"dense.bin") << "D";
+    std::ofstream(data / L"packs" / L"iq3_s_abl" / L"experts.bin") << "E";
+    std::ofstream(data / L"packs" / L"iq3_s_abl" / L"experts.bin.src.json")
+        << R"({"schema":1,"shards":[{"name":"Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf"}]})";
+
+    std::ofstream(data / L"packs" / L"ud_iq4_xs" / L"dense.bin") << "D";
+    std::ofstream(data / L"packs" / L"ud_iq4_xs" / L"experts.bin") << "E";
+    std::ofstream(data / L"packs" / L"other_model" / L"dense.bin") << "D";
+    std::ofstream(data / L"packs" / L"other_model" / L"experts.bin") << "E";
+
+    // Local convention Control Vector .gguf (tiny synthetic file, cleaned up below)
+    fs::path cv_file = data / L"abliteration" / L"default-refusal-v2.gguf";
+    std::ofstream(cv_file) << "GGUF_SYNTH";
+
+    // (a) IQ3_S normal -> eligible + auto-discovered default GGUF + one-click resolve succeeds without cvec_path
+    LauncherConfig c_norm;
+    c_norm.pack_dir = wide_to_utf8((data / L"packs" / L"iq3_s43").wstring());
+    c_norm.cvec_enabled = true;
+    c_norm.cvec_use_preset = true;
+    c_norm.cvec_path.clear();
+    auto p_norm = detect_verified_cvec_preset(c_norm, tmp);
+    CHECK(p_norm.kind == VerifiedModelKind::VerifiedIQ3SNormal);
+    CHECK(p_norm.eligible);
+    CHECK(p_norm.has_default_gguf);
+    CHECK(p_norm.default_gguf_path.filename() == L"default-refusal-v2.gguf");
+    LauncherConfig eff;
+    std::string err;
+    CHECK(resolve_effective_cvec_config(c_norm, p_norm, eff, &err));
+    CHECK(eff.cvec_path.find("default-refusal-v2.gguf") != std::string::npos);
+    CHECK(eff.cvec_mode == "project" && eff.cvec_dir == "per-layer" && std::fabs(eff.cvec_scale - 1.0) < 1e-9);
+
+    // (b) UD-IQ4_XS normal -> eligible (future verified model slot)
+    LauncherConfig c_ud;
+    c_ud.pack_dir = wide_to_utf8((data / L"packs" / L"ud_iq4_xs").wstring());
+    auto p_ud = detect_verified_cvec_preset(c_ud, tmp);
+    CHECK(p_ud.kind == VerifiedModelKind::VerifiedUDIQ4XSNormal);
+    CHECK(p_ud.eligible && p_ud.has_default_gguf);
+
+    // (c) IQ3_S abliterated -> AlreadyAbliterated (simple preset disabled, requires explicit custom GGUF)
+    LauncherConfig c_abl;
+    c_abl.pack_dir = wide_to_utf8((data / L"packs" / L"iq3_s_abl").wstring());
+    c_abl.cvec_enabled = true;
+    c_abl.cvec_use_preset = true;
+    auto p_abl = detect_verified_cvec_preset(c_abl, tmp);
+    CHECK(p_abl.kind == VerifiedModelKind::AlreadyAbliterated);
+    CHECK(!p_abl.eligible);
+    CHECK(!resolve_effective_cvec_config(c_abl, p_abl, eff, &err));
+    c_abl.cvec_path = wide_to_utf8(cv_file.wstring());
+    CHECK(resolve_effective_cvec_config(c_abl, p_abl, eff, &err));
+
+    // (d) Unverified model -> None (simple preset disabled, custom GGUF required)
+    LauncherConfig c_other;
+    c_other.pack_dir = wide_to_utf8((data / L"packs" / L"other_model").wstring());
+    c_other.cvec_enabled = true;
+    c_other.cvec_use_preset = true;
+    auto p_other = detect_verified_cvec_preset(c_other, tmp);
+    CHECK(p_other.kind == VerifiedModelKind::None);
+    CHECK(!p_other.eligible);
+    CHECK(!resolve_effective_cvec_config(c_other, p_other, eff, &err));
+
+    fs::remove_all(tmp, ec);
+}
+
 void test_metrics_parser() {
     const std::string health = R"({"loaded": true, "status": "ok"})";
     bool loaded = false;
@@ -520,6 +631,7 @@ int main() {
     test_utf8_and_cp932_split_chunk_decoder();
     test_env_detection_and_build_cmdline();
     test_pack_discovery_and_companion_sync();
+    test_v12_prefs_protected_profiles_and_verified_cvec_preset();
     test_metrics_parser();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();

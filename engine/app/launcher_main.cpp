@@ -149,6 +149,7 @@ int run_headless_server(const fs::path& root,
                         const std::string& lg_mode_ov,
                         const std::string& cvec_path_ov,
                         bool cvec_on_ov,
+                        bool cvec_simple_ov,
                         double cvec_scale_ov,
                         int ready_timeout_s,
                         int hold_ms,
@@ -161,20 +162,37 @@ int run_headless_server(const fs::path& root,
     }
     if (!host_override.empty()) cfg.host = host_override;
     if (port_override > 0) cfg.port = port_override;
+    LauncherPrefs prefs;
+    load_launcher_prefs(root, prefs);
+    const fs::path models_root = resolve_models_root(prefs, root);
+
     std::vector<std::string> pack_notes;
     if (!pack_override.empty()) {
         cfg.pack_dir = pack_override;
-        sync_pack_companions(cfg, root, &pack_notes);
+        sync_pack_companions(cfg, root, &pack_notes, models_root);
     }
     if (!lg_mode_ov.empty()) {
         cfg.lang_guard_mode = lg_mode_ov;
         cfg.lang_guard_enabled = (lg_mode_ov != "off");
     }
-    if (!cvec_path_ov.empty()) {
+    if (cvec_simple_ov) {
+        cfg.cvec_enabled = true;
+        cfg.cvec_use_preset = true;
+        cfg.cvec_path.clear();
+    } else if (!cvec_path_ov.empty()) {
+        cfg.cvec_use_preset = false;
         cfg.cvec_path = cvec_path_ov;
         cfg.cvec_enabled = cvec_on_ov;
         cfg.cvec_scale = cvec_scale_ov;
     }
+
+    VerifiedCvecPreset preset = detect_verified_cvec_preset(cfg, root, models_root);
+    LauncherConfig eff_cfg;
+    if (!resolve_effective_cvec_config(cfg, preset, eff_cfg, &err)) {
+        emit_stdout_utf8("ERROR: " + err + "\n");
+        return 2;
+    }
+    cfg = eff_cfg;
 
     EnvironmentStatus env = detect_environment(root, &cfg, true);
     if (!env.has_venv_python || !env.has_server_py) {
@@ -272,6 +290,9 @@ int run_headless_server(const fs::path& root,
     j.set("version", JsonValue::make_string(kLauncherVersion));
     j.set("pack_dir", JsonValue::make_string(cfg.pack_dir));
     j.set("native_gguf", JsonValue::make_string(cfg.native_gguf));
+    j.set("cvec_preset_label", JsonValue::make_string(preset.model_label));
+    j.set("cvec_preset_eligible", JsonValue::make_bool(preset.eligible));
+    j.set("cvec_resolved_path", JsonValue::make_string(cfg.cvec_path));
     j.set("setvars_env_count", JsonValue::make_int(static_cast<int64_t>(setvars_env.size())));
     j.set("cmdline", JsonValue::make_string(wide_to_utf8(cmdline)));
     j.set("child_pid", JsonValue::make_int(static_cast<int64_t>(child_pid)));
@@ -391,6 +412,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     std::string lg_mode_ov;
     std::string cvec_path_ov;
     bool cvec_on_ov = false;
+    bool cvec_simple_ov = false;
     double cvec_scale_ov = 1.0;
     std::string preset_str = "zen5-b70-release";
     int ready_timeout_s = 120;
@@ -418,6 +440,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         else if (a == L"--lang-guard") lg_mode_ov = wide_to_utf8(next_val());
         else if (a == L"--cvec-path") cvec_path_ov = wide_to_utf8(next_val());
         else if (a == L"--cvec-on") cvec_on_ov = true;
+        else if (a == L"--cvec-simple") cvec_simple_ov = true;
         else if (a == L"--cvec-scale") cvec_scale_ov = std::stod(wide_to_utf8(next_val()));
         else if (a == L"--ready-timeout-s") ready_timeout_s = std::stoi(wide_to_utf8(next_val()));
         else if (a == L"--hold-ms") hold_ms = std::stoi(wide_to_utf8(next_val()));
@@ -438,7 +461,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     }
     if (do_headless_run) {
         return run_headless_server(root_dir, cfg_path, port_ov, host_ov, pack_ov, engine_kind,
-                                   lg_mode_ov, cvec_path_ov, cvec_on_ov, cvec_scale_ov,
+                                   lg_mode_ov, cvec_path_ov, cvec_on_ov, cvec_simple_ov, cvec_scale_ov,
                                    ready_timeout_s, hold_ms, out_file);
     }
     if (do_headless_build) {

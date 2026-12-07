@@ -46,6 +46,7 @@ struct LauncherConfig {
 
     // R2 Control Vector (strictly OFF by default, no bundled .gguf)
     bool cvec_enabled = false;
+    bool cvec_use_preset = true;           // Use verified-model simple preset when eligible
     std::string cvec_path;
     std::string cvec_mode = "project";     // "project" | "add"
     std::string cvec_dir = "per-layer";    // "per-layer" | "shared"
@@ -157,6 +158,7 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
 
     // R2 Control Vector (default OFF)
     cfg.cvec_enabled = false;
+    cfg.cvec_use_preset = true;
     cfg.cvec_path.clear();
     cfg.cvec_mode = "project";
     cfg.cvec_dir = "per-layer";
@@ -165,6 +167,7 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     cfg.cvec_scale = 1.0;
     if (auto* cv = doc.find("control_vector"); cv && cv->is_object()) {
         if (auto* v = cv->find("enabled")) cfg.cvec_enabled = v->as_bool(false);
+        if (auto* v = cv->find("use_preset")) cfg.cvec_use_preset = v->as_bool(true);
         if (auto* v = cv->find("path")) cfg.cvec_path = v->as_string("");
         if (auto* v = cv->find("mode")) cfg.cvec_mode = normalize_cvec_mode(v->as_string("project"));
         if (auto* v = cv->find("dir")) cfg.cvec_dir = normalize_cvec_dir(v->as_string("per-layer"));
@@ -239,6 +242,7 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     // R2 Control Vector
     JsonValue& cv = doc.ensure_object("control_vector");
     cv.set("enabled", JsonValue::make_bool(cfg.cvec_enabled));
+    cv.set("use_preset", JsonValue::make_bool(cfg.cvec_use_preset));
     cv.set("path", JsonValue::make_string(cfg.cvec_path));
     cv.set("mode", JsonValue::make_string(normalize_cvec_mode(cfg.cvec_mode)));
     cv.set("dir", JsonValue::make_string(normalize_cvec_dir(cfg.cvec_dir)));
@@ -391,7 +395,8 @@ inline std::vector<std::wstring> build_server_argv(
 }
 
 // Validate basic fields before launching. Returns empty string on OK, or human-readable error.
-inline std::string validate_launcher_config(const LauncherConfig& cfg) {
+inline std::string validate_launcher_config(const LauncherConfig& cfg,
+                                            bool allow_empty_cvec_for_preset = false) {
     if (cfg.host.empty()) return "Bind IP (host) cannot be empty";
     if (cfg.port < 1 || cfg.port > 65535) return "Port must be between 1 and 65535";
     if (cfg.max_context < 1024 || cfg.max_context > 1048576) {
@@ -400,10 +405,67 @@ inline std::string validate_launcher_config(const LauncherConfig& cfg) {
     if (!std::isfinite(cfg.cvec_scale) || cfg.cvec_scale < -10.0 || cfg.cvec_scale > 10.0) {
         return "Control Vector scale must be a finite number in [-10.0, 10.0]";
     }
-    if (cfg.cvec_enabled && cfg.cvec_path.empty()) {
+    if (cfg.cvec_enabled && cfg.cvec_path.empty() && !(allow_empty_cvec_for_preset && cfg.cvec_use_preset)) {
         return "Control Vector is enabled, but no .gguf file path is selected";
     }
     return {};
+}
+
+// Launcher-side preferences persisted separately in config/launcher-prefs.json
+// so immutable production configs are never altered.
+struct LauncherPrefs {
+    std::string models_root;  // Default: <AppRoot>/models when empty
+};
+
+inline fs::path launcher_prefs_path(const fs::path& root) {
+    return (root / L"config" / L"launcher-prefs.json").lexically_normal();
+}
+
+inline fs::path resolve_models_root(const LauncherPrefs& prefs, const fs::path& root) {
+    if (!prefs.models_root.empty()) {
+        fs::path p(utf8_to_wide(prefs.models_root));
+        if (p.is_absolute()) return p.lexically_normal();
+        return (root / p).lexically_normal();
+    }
+    return (root / L"models").lexically_normal();
+}
+
+inline bool load_launcher_prefs(const fs::path& root, LauncherPrefs& prefs) {
+    prefs = LauncherPrefs{};
+    std::ifstream ifs(launcher_prefs_path(root), std::ios::binary);
+    if (!ifs) return false;
+    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    JsonValue doc;
+    if (!parse_json(body, doc) || !doc.is_object()) return false;
+    if (auto* v = doc.find("models_root")) prefs.models_root = v->as_string("");
+    return true;
+}
+
+inline bool save_launcher_prefs(const fs::path& root, const LauncherPrefs& prefs, std::string* err_out = nullptr) {
+    JsonValue doc = JsonValue::make_object();
+    doc.set("models_root", JsonValue::make_string(prefs.models_root));
+    const std::string text = dump_json(doc, 2);
+    fs::path p = launcher_prefs_path(root);
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (err_out) *err_out = "cannot save launcher-prefs.json";
+        return false;
+    }
+    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(ofs);
+}
+
+// Protect immutable production rollback configs (prod-architec-*.json / prod-abl*.json) from accidental overwrite.
+inline bool is_protected_prod_profile(const fs::path& path) {
+    std::wstring n = path.filename().wstring();
+    for (auto& c : n) c = static_cast<wchar_t>(::towlower(c));
+    return (n.rfind(L"prod-architec-", 0) == 0 || n.rfind(L"prod-abl", 0) == 0 || n == L"prod-architec.json");
+}
+
+inline fs::path default_user_config_path(const fs::path& root) {
+    return (root / L"config" / L"architec-user.json").lexically_normal();
 }
 
 // Enumerate candidate JSON config profiles under root/config/.
@@ -414,6 +476,10 @@ inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
     if (!fs::is_directory(cfg_dir, ec)) return out;
     for (const auto& entry : fs::directory_iterator(cfg_dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
+        std::wstring fname = entry.path().filename().wstring();
+        std::wstring low = fname;
+        for (auto& ch : low) ch = static_cast<wchar_t>(::towlower(ch));
+        if (low == L"launcher-prefs.json") continue;
         auto ext = entry.path().extension().wstring();
         for (auto& ch : ext) ch = static_cast<wchar_t>(::towlower(ch));
         if (ext == L".json") {
@@ -424,11 +490,12 @@ inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
         auto rank = [](const fs::path& p) -> int {
             std::wstring n = p.filename().wstring();
             for (auto& c : n) c = static_cast<wchar_t>(::towlower(c));
-            if (n.find(L"prod-architec-m27") != std::wstring::npos) return 0;
-            if (n.find(L"prod-architec-") != std::wstring::npos) return 1;
-            if (n == L"architec.json") return 2;
-            if (n == L"architec.example.json") return 4;
-            return 3;
+            if (n == L"architec-user.json") return 0;
+            if (n.find(L"prod-architec-m27") != std::wstring::npos) return 1;
+            if (n.find(L"prod-architec-") != std::wstring::npos) return 2;
+            if (n == L"architec.json") return 3;
+            if (n == L"architec.example.json") return 5;
+            return 4;
         };
         int ra = rank(a), rb = rank(b);
         if (ra != rb) return ra < rb;
@@ -446,9 +513,17 @@ inline bool is_valid_model_pack_dir(const fs::path& pack_dir) {
            fs::is_regular_file(pack_dir / L"experts.bin", ec);
 }
 
-// Discover valid sibling model packs around the current pack path and root/data/packs.
-inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg, const fs::path& root) {
+// Discover valid sibling model packs around configured models_root (default: <AppRoot>/models),
+// current pack path, and legacy root/data/packs.
+inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
+                                                  const fs::path& root,
+                                                  const fs::path& models_root = {}) {
     std::vector<fs::path> dirs_to_scan;
+    const fs::path mroot = models_root.empty() ? (root / L"models") : models_root;
+    dirs_to_scan.push_back(mroot);
+    dirs_to_scan.push_back(mroot / L"packs");
+    dirs_to_scan.push_back(root / L"models");
+    dirs_to_scan.push_back(root / L"models" / L"packs");
     if (!cfg.pack_dir.empty()) {
         fs::path cur(utf8_to_wide(cfg.pack_dir));
         if (!cur.is_absolute()) {
@@ -472,6 +547,7 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg, con
 
     for (const auto& parent : dirs_to_scan) {
         if (!fs::is_directory(parent, ec)) continue;
+        if (is_valid_model_pack_dir(parent)) push_unique(parent);
         for (const auto& entry : fs::directory_iterator(parent, ec)) {
             if (entry.is_directory(ec) && is_valid_model_pack_dir(entry.path())) {
                 push_unique(entry.path());
@@ -488,10 +564,16 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg, con
 inline fs::path find_shard_gguf(const std::string& shard_name,
                                 const fs::path& pack_dir,
                                 const LauncherConfig& cfg,
-                                const fs::path& root) {
+                                const fs::path& root,
+                                const fs::path& models_root = {}) {
     if (shard_name.empty()) return {};
     const std::wstring wname = utf8_to_wide(shard_name);
     std::vector<fs::path> search_roots;
+    if (!models_root.empty()) {
+        search_roots.push_back(models_root);
+        if (models_root.has_parent_path()) search_roots.push_back(models_root.parent_path() / L"models");
+    }
+    search_roots.push_back(root / L"models");
     if (!cfg.native_gguf.empty()) {
         fs::path np(utf8_to_wide(cfg.native_gguf));
         if (np.has_parent_path()) {
@@ -518,13 +600,190 @@ inline fs::path find_shard_gguf(const std::string& shard_name,
     return {};
 }
 
+// Verified model classification for simple Control Vector preset eligibility.
+// Zero real .gguf files are bundled in the repo; default vectors are auto-discovered locally
+// only for verified standard (non-abliterated) models (IQ3_S normal & future UD-IQ4_XS normal).
+enum class VerifiedModelKind {
+    None,
+    VerifiedIQ3SNormal,
+    VerifiedUDIQ4XSNormal,
+    AlreadyAbliterated,
+};
+
+struct VerifiedCvecPreset {
+    VerifiedModelKind kind = VerifiedModelKind::None;
+    std::string model_label = "未検証モデル";
+    bool eligible = false;          // true only for VerifiedIQ3SNormal / VerifiedUDIQ4XSNormal
+    bool has_default_gguf = false;
+    fs::path default_gguf_path;
+    std::string mode = "project";
+    std::string dir = "per-layer";
+    int layer_start = 4;
+    int layer_end = 44;
+    double scale = 1.0;
+};
+
+// Scan convention directories for a locally placed Control Vector .gguf (< 128 MiB guard to prevent
+// ever matching multi-GB model weight shards).
+inline fs::path find_local_default_cvec_gguf(const fs::path& pack_dir,
+                                             const fs::path& root,
+                                             const fs::path& models_root = {}) {
+    std::error_code ec;
+    constexpr uintmax_t kMaxCvecBytes = 128ull * 1024ull * 1024ull;
+    auto is_small_gguf = [&](const fs::path& p) -> bool {
+        if (!fs::is_regular_file(p, ec)) return false;
+        auto ext = p.extension().wstring();
+        for (auto& c : ext) c = static_cast<wchar_t>(::towlower(c));
+        if (ext != L".gguf") return false;
+        uintmax_t sz = fs::file_size(p, ec);
+        return (!ec && sz > 0 && sz < kMaxCvecBytes);
+    };
+
+    if (!pack_dir.empty()) {
+        fs::path direct = pack_dir / L"control_vector.gguf";
+        if (is_small_gguf(direct)) return direct.lexically_normal();
+    }
+
+    std::vector<fs::path> scan_dirs;
+    const fs::path mroot = models_root.empty() ? (root / L"models") : models_root;
+    scan_dirs.push_back(mroot / L"control_vectors");
+    scan_dirs.push_back(mroot / L"abliteration");
+    scan_dirs.push_back(root / L"models" / L"control_vectors");
+    if (!pack_dir.empty() && pack_dir.has_parent_path() && pack_dir.parent_path().has_parent_path()) {
+        fs::path data_root = pack_dir.parent_path().parent_path();
+        scan_dirs.push_back(data_root / L"control_vectors");
+        scan_dirs.push_back(data_root / L"abliteration");
+    }
+    scan_dirs.push_back(root / L"data" / L"control_vectors");
+
+    for (const auto& d : scan_dirs) {
+        if (!fs::is_directory(d, ec)) continue;
+        std::vector<fs::path> matches;
+        for (const auto& e : fs::directory_iterator(d, ec)) {
+            if (is_small_gguf(e.path())) matches.push_back(e.path().lexically_normal());
+        }
+        if (!matches.empty()) {
+            std::sort(matches.begin(), matches.end());
+            return matches.front();
+        }
+    }
+    return {};
+}
+
+// Classify active model pack to decide whether simple (one-click preset) Control Vector mode is available.
+inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
+                                                      const fs::path& root,
+                                                      const fs::path& models_root = {}) {
+    VerifiedCvecPreset out;
+    fs::path pdir;
+    if (!cfg.pack_dir.empty()) {
+        pdir = fs::path(utf8_to_wide(cfg.pack_dir));
+        if (!pdir.is_absolute()) {
+            fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+            if (!base.is_absolute()) base = root / base;
+            pdir = (base / pdir).lexically_normal();
+        }
+    }
+
+    std::string combined = to_lower_ascii(wide_to_utf8(pdir.filename().wstring())) + " " +
+                           to_lower_ascii(wide_to_utf8(fs::path(utf8_to_wide(cfg.native_gguf)).filename().wstring()));
+
+    // Also inspect <pack>/experts.bin.src.json shard name if present for authoritative identification
+    std::error_code ec;
+    if (!pdir.empty() && fs::is_regular_file(pdir / L"experts.bin.src.json", ec)) {
+        std::ifstream ifs(pdir / L"experts.bin.src.json", std::ios::binary);
+        if (ifs) {
+            std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            JsonValue doc;
+            if (parse_json(body, doc) && doc.is_object()) {
+                if (auto* shards = doc.find("shards"); shards && shards->is_array() && !shards->aval.empty()) {
+                    if (auto* n0 = shards->aval[0].find("name"); n0 && n0->is_string()) {
+                        combined += " " + to_lower_ascii(n0->sval);
+                    }
+                }
+            }
+        }
+    }
+
+    const bool is_abl = (combined.find("abliterat") != std::string::npos ||
+                         combined.find("_abl") != std::string::npos ||
+                         combined.find("-abl") != std::string::npos);
+    const bool is_iq3s = (combined.find("iq3_s") != std::string::npos ||
+                          combined.find("iq3-s") != std::string::npos);
+    const bool is_udiq4 = (combined.find("ud-iq4_xs") != std::string::npos ||
+                           combined.find("ud_iq4_xs") != std::string::npos ||
+                           combined.find("iq4_xs") != std::string::npos ||
+                           combined.find("iq4-xs") != std::string::npos);
+
+    if (is_abl) {
+        out.kind = VerifiedModelKind::AlreadyAbliterated;
+        out.model_label = is_udiq4 ? "UD-IQ4_XS (既abl版)" : "IQ3_S (既abl版)";
+        out.eligible = false;
+        return out;
+    }
+    if (is_udiq4) {
+        out.kind = VerifiedModelKind::VerifiedUDIQ4XSNormal;
+        out.model_label = "UD-IQ4_XS (通常版)";
+        out.eligible = true;
+    } else if (is_iq3s) {
+        out.kind = VerifiedModelKind::VerifiedIQ3SNormal;
+        out.model_label = "IQ3_S (通常版)";
+        out.eligible = true;
+    } else {
+        out.kind = VerifiedModelKind::None;
+        out.model_label = "未検証モデル";
+        out.eligible = false;
+        return out;
+    }
+
+    out.default_gguf_path = find_local_default_cvec_gguf(pdir, root, models_root);
+    out.has_default_gguf = !out.default_gguf_path.empty();
+    return out;
+}
+
+// Resolve effective launch config taking verified-model simple preset into account.
+inline bool resolve_effective_cvec_config(const LauncherConfig& cfg,
+                                          const VerifiedCvecPreset& preset,
+                                          LauncherConfig& effective_out,
+                                          std::string* err_out = nullptr) {
+    effective_out = cfg;
+    if (!cfg.cvec_enabled) {
+        effective_out.cvec_enabled = false;
+        return true;
+    }
+    if (cfg.cvec_use_preset && preset.eligible) {
+        if (!preset.has_default_gguf) {
+            if (err_out) {
+                *err_out = "対応モデル (" + preset.model_label +
+                           ") の既定 Control Vector (.gguf) が見つかりません。models\\control_vectors\\ へ配置するか、詳細設定で GGUF を指定してください。";
+            }
+            return false;
+        }
+        effective_out.cvec_path = wide_to_utf8(preset.default_gguf_path.wstring());
+        effective_out.cvec_mode = preset.mode;
+        effective_out.cvec_dir = preset.dir;
+        effective_out.cvec_layer_start = preset.layer_start;
+        effective_out.cvec_layer_end = preset.layer_end;
+        effective_out.cvec_scale = preset.scale;
+        return true;
+    }
+    if (cfg.cvec_path.empty()) {
+        if (err_out) {
+            *err_out = "Control Vector を有効にするには、詳細設定タブで .gguf ファイルを指定してください。";
+        }
+        return false;
+    }
+    return true;
+}
+
 // When the user switches model pack (e.g. iq3_s_abl -> iq3_s43), automatically synchronize:
 //  - tokenizer (<pack>/tokenizer if present)
 //  - --native, --ple-gguf, and vision.model (resolved via <pack>/experts.bin.src.json shards[0..1])
 // Returns true if any companion field was updated.
 inline bool sync_pack_companions(LauncherConfig& cfg,
                                  const fs::path& root,
-                                 std::vector<std::string>* notes_out = nullptr) {
+                                 std::vector<std::string>* notes_out = nullptr,
+                                 const fs::path& models_root = {}) {
     if (cfg.pack_dir.empty()) return false;
     fs::path pdir(utf8_to_wide(cfg.pack_dir));
     if (!pdir.is_absolute()) {
@@ -554,7 +813,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             if (parse_json(body, doc) && doc.is_object()) {
                 if (auto* shards = doc.find("shards"); shards && shards->is_array() && !shards->aval.empty()) {
                     if (auto* n0 = shards->aval[0].find("name"); n0 && n0->is_string()) {
-                        fs::path g0 = find_shard_gguf(n0->sval, pdir, cfg, root);
+                        fs::path g0 = find_shard_gguf(n0->sval, pdir, cfg, root, models_root);
                         if (!g0.empty()) {
                             std::string g0_u8 = wide_to_utf8(g0.wstring());
                             if (cfg.native_gguf != g0_u8) {
@@ -571,7 +830,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                     }
                     if (shards->aval.size() >= 2) {
                         if (auto* n1 = shards->aval[1].find("name"); n1 && n1->is_string()) {
-                            fs::path g1 = find_shard_gguf(n1->sval, pdir, cfg, root);
+                            fs::path g1 = find_shard_gguf(n1->sval, pdir, cfg, root, models_root);
                             if (!g1.empty()) {
                                 std::string g1_u8 = wide_to_utf8(g1.wstring());
                                 if (cfg.ple_gguf != g1_u8) {
