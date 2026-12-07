@@ -260,9 +260,20 @@ inline bool is_keepwarm_log_line(std::string_view utf8_line) {
         return true;
     }
 
-    // Engine periodic 1-token keepwarm / draft_cost micro-telemetry lines
+    // Engine periodic 1-token keepwarm / micro-telemetry lines
     if (low.find("ckpt=0") != std::string::npos &&
         (low.find("gen 1 ") != std::string::npos || low.find("keepwarm") != std::string::npos)) {
+        return true;
+    }
+    // Engine stderr keepwarm 1-token probe & per-probe periodic telemetry lines
+    if (low.find("strata serve: prompt ") != std::string::npos &&
+        low.find(" 1 generated in ") != std::string::npos &&
+        low.find("0 checkpoints") != std::string::npos) {
+        return true;
+    }
+    if (low.find("strata serve: draft cost table:") != std::string::npos ||
+        low.find("strata serve: decode expert cache hit rate:") != std::string::npos ||
+        low.find("strata serve: route tail skip:") != std::string::npos) {
         return true;
     }
     return false;

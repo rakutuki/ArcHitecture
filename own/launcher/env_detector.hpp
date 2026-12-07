@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -90,6 +91,8 @@ struct EnvironmentStatus {
     // (3) Model / Pack
     bool has_model_pack = false;
     fs::path model_pack_path;
+    bool has_native_gguf = false;
+    fs::path native_gguf_path;
     bool has_config_file = false;
     fs::path config_file;
 
@@ -236,17 +239,20 @@ inline fs::path detect_vs_build_tools() {
     return {};
 }
 
-// Collect oneAPI runtime bin directories so child `architec.exe` finds sycl8.dll even when
-// launched by double-clicking the GUI without running setvars.bat in a terminal.
+// Collect oneAPI runtime bin directories (including tcm & ocloc required by Level Zero UR in oneAPI 2026)
+// as a fast fallback when setvars.bat environment capture is unavailable.
 inline std::vector<fs::path> collect_oneapi_runtime_bins(const fs::path& oneapi_root) {
     std::vector<fs::path> bins;
     if (oneapi_root.empty()) return bins;
     std::error_code ec;
     const std::vector<fs::path> rels = {
+        L"tcm\\latest\\bin",
+        L"umf\\latest\\bin",
+        L"ocloc\\latest\\bin",
+        L"compiler\\latest\\lib\\ocloc",
         L"compiler\\latest\\bin",
         L"compiler\\latest\\windows\\redist\\intel64_win\\compiler",
         L"tbb\\latest\\bin",
-        L"umf\\latest\\bin",
     };
     for (const auto& rel : rels) {
         fs::path p = (oneapi_root / rel).lexically_normal();
@@ -254,6 +260,102 @@ inline std::vector<fs::path> collect_oneapi_runtime_bins(const fs::path& oneapi_
     }
     return bins;
 }
+
+#ifdef _WIN32
+// Execute `call "<setvars.bat>" intel64 >nul && set` hidden (CREATE_NO_WINDOW) once and return
+// the full environment map identical to START-HERE*.bat (zero console window flash).
+inline bool capture_oneapi_setvars_env(const fs::path& setvars_bat,
+                                       std::map<std::wstring, std::wstring>& env_out,
+                                       std::string* err_out = nullptr) {
+    env_out.clear();
+    std::error_code ec;
+    if (setvars_bat.empty() || !fs::is_regular_file(setvars_bat, ec)) {
+        if (err_out) *err_out = "oneAPI setvars.bat not found";
+        return false;
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!::CreatePipe(&hRead, &hWrite, &sa, 128 * 1024)) {
+        if (err_out) *err_out = "CreatePipe failed for setvars";
+        return false;
+    }
+    ::SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE hNullIn = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE hNullErr = ::CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = (hNullIn != INVALID_HANDLE_VALUE) ? hNullIn : nullptr;
+    si.hStdOutput = hWrite;
+    si.hStdError = (hNullErr != INVALID_HANDLE_VALUE) ? hNullErr : hWrite;
+
+    // Emit a unique sentinel line before `set` so any banner printed by setvars.bat is cleanly skipped
+    std::wstring cmd = L"cmd.exe /d /s /c \"call " + quote_win_arg(setvars_bat.wstring()) +
+                       L" intel64 >nul 2>&1 && echo __ARCHI_ENV_BEGIN__ && set\"";
+    PROCESS_INFORMATION pi{};
+    BOOL ok = ::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    ::CloseHandle(hWrite);
+    if (hNullIn != INVALID_HANDLE_VALUE) ::CloseHandle(hNullIn);
+    if (hNullErr != INVALID_HANDLE_VALUE) ::CloseHandle(hNullErr);
+
+    if (!ok) {
+        ::CloseHandle(hRead);
+        if (err_out) *err_out = "CreateProcessW failed for setvars.bat";
+        return false;
+    }
+
+    std::string raw;
+    char buf[8192];
+    DWORD got = 0;
+    while (::ReadFile(hRead, buf, sizeof(buf), &got, nullptr) && got > 0) {
+        raw.append(buf, got);
+        if (raw.size() > 2 * 1024 * 1024) break;
+    }
+    ::CloseHandle(hRead);
+    ::WaitForSingleObject(pi.hProcess, 15000);
+    DWORD rc = 1;
+    ::GetExitCodeProcess(pi.hProcess, &rc);
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+
+    bool in_env = false;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? raw.size() : nl;
+        size_t trim = end;
+        if (trim > pos && raw[trim - 1] == '\r') --trim;
+        std::string_view line(raw.data() + pos, trim - pos);
+        pos = (nl == std::string::npos) ? raw.size() : (nl + 1);
+        if (!in_env) {
+            if (line.find("__ARCHI_ENV_BEGIN__") != std::string_view::npos) in_env = true;
+            continue;
+        }
+        size_t eq = line.find('=');
+        if (eq != std::string_view::npos && eq > 0) {
+            std::wstring k = decode_line_auto(line.substr(0, eq));
+            std::wstring v = decode_line_auto(line.substr(eq + 1));
+            if (!k.empty() && k[0] != L'=') {
+                env_out[k] = v;
+            }
+        }
+    }
+    if (env_out.empty()) {
+        if (err_out) *err_out = "setvars.bat produced empty environment";
+        return false;
+    }
+    return true;
+}
+#endif
 
 // Determine the workspace/installation root given the executable directory (supports bin/ or build/ subdirs).
 inline fs::path infer_root_from_exe_dir(const fs::path& exe_dir) {
@@ -358,38 +460,50 @@ inline EnvironmentStatus detect_environment(
         }
     }
 
-    // (1) Engine & Vision binaries
-    std::vector<fs::path> eng_cands;
+    // (1) Engine & Vision binaries (strictly verify explicit config paths when provided)
     if (cfg && !cfg->exe.empty()) {
         fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
-        eng_cands.push_back(resolve_rel_path(base, cfg->exe));
-        eng_cands.push_back(resolve_rel_path(st.root_dir, cfg->exe));
-    }
-    eng_cands.push_back(st.root_dir / L"bin" / L"architec.exe");
-    eng_cands.push_back(st.root_dir / L"build" / L"architec.exe");
-    eng_cands.push_back(st.root_dir / L"architec.exe");
-    for (const auto& c : eng_cands) {
-        if (!c.empty() && fs::is_regular_file(c, ec)) {
+        fs::path c1 = resolve_rel_path(base, cfg->exe);
+        fs::path c2 = resolve_rel_path(st.root_dir, cfg->exe);
+        if (fs::is_regular_file(c1, ec)) {
             st.has_engine_exe = true;
-            st.engine_exe = c.lexically_normal();
-            break;
+            st.engine_exe = c1.lexically_normal();
+        } else if (fs::is_regular_file(c2, ec)) {
+            st.has_engine_exe = true;
+            st.engine_exe = c2.lexically_normal();
+        }
+    } else {
+        for (const auto& c : {st.root_dir / L"bin" / L"architec.exe",
+                              st.root_dir / L"build" / L"architec.exe",
+                              st.root_dir / L"architec.exe"}) {
+            if (fs::is_regular_file(c, ec)) {
+                st.has_engine_exe = true;
+                st.engine_exe = c.lexically_normal();
+                break;
+            }
         }
     }
 
-    std::vector<fs::path> vis_cands;
     if (cfg && !cfg->vision_exe.empty()) {
         fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
-        vis_cands.push_back(resolve_rel_path(base, cfg->vision_exe));
-        vis_cands.push_back(resolve_rel_path(st.root_dir, cfg->vision_exe));
-    }
-    vis_cands.push_back(st.root_dir / L"bin" / L"architec-vision.exe");
-    vis_cands.push_back(st.root_dir / L"build" / L"architec-vision.exe");
-    vis_cands.push_back(st.root_dir / L"architec-vision.exe");
-    for (const auto& c : vis_cands) {
-        if (!c.empty() && fs::is_regular_file(c, ec)) {
+        fs::path c1 = resolve_rel_path(base, cfg->vision_exe);
+        fs::path c2 = resolve_rel_path(st.root_dir, cfg->vision_exe);
+        if (fs::is_regular_file(c1, ec)) {
             st.has_vision_exe = true;
-            st.vision_exe = c.lexically_normal();
-            break;
+            st.vision_exe = c1.lexically_normal();
+        } else if (fs::is_regular_file(c2, ec)) {
+            st.has_vision_exe = true;
+            st.vision_exe = c2.lexically_normal();
+        }
+    } else {
+        for (const auto& c : {st.root_dir / L"bin" / L"architec-vision.exe",
+                              st.root_dir / L"build" / L"architec-vision.exe",
+                              st.root_dir / L"architec-vision.exe"}) {
+            if (fs::is_regular_file(c, ec)) {
+                st.has_vision_exe = true;
+                st.vision_exe = c.lexically_normal();
+                break;
+            }
         }
     }
 
@@ -413,25 +527,32 @@ inline EnvironmentStatus detect_environment(
     }
     st.has_server_py = detect_serve_script(st.root_dir, st.server_py, st.serve_pythonpath);
 
-    // (3) Model pack presence
+    // (3) Model pack & native GGUF presence (strict check: never silently fall back when user specified a path)
     if (cfg && !cfg->pack_dir.empty()) {
         fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
         fs::path pk = resolve_rel_path(base, cfg->pack_dir);
-        if (fs::is_directory(pk, ec)) {
+        if (is_valid_model_pack_dir(pk)) {
             st.has_model_pack = true;
             st.model_pack_path = pk;
         }
-    }
-    if (!st.has_model_pack) {
+    } else {
         fs::path packs = st.root_dir / L"data" / L"packs";
         if (fs::is_directory(packs, ec)) {
             for (const auto& e : fs::directory_iterator(packs, ec)) {
-                if (e.is_directory(ec)) {
+                if (e.is_directory(ec) && is_valid_model_pack_dir(e.path())) {
                     st.has_model_pack = true;
                     st.model_pack_path = e.path().lexically_normal();
                     break;
                 }
             }
+        }
+    }
+    if (cfg && !cfg->native_gguf.empty()) {
+        fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
+        fs::path ng = resolve_rel_path(base, cfg->native_gguf);
+        if (fs::is_regular_file(ng, ec)) {
+            st.has_native_gguf = true;
+            st.native_gguf_path = ng;
         }
     }
 

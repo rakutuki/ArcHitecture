@@ -170,7 +170,14 @@ void test_keepwarm_filter_and_ring_buffer() {
     CHECK(is_keepwarm_log_line("GEN 1 ckpt=0 1,2,3"));
     CHECK(is_keepwarm_log_line(": keep-alive"));
 
-    // NEVER filtered lines (normal logs + keepwarm errors!)
+    // Real Desktop engine.log 25s keepwarm 4-line probe pattern
+    CHECK(is_keepwarm_log_line("strata serve: prompt 53 tokens = 0 reused + 53 read in 259 ms (204.6 tok/s), 1 generated in 17 ms (58.8 tok/s), drafts accepted 0 of 0, 0 checkpoints"));
+    CHECK(is_keepwarm_log_line("strata serve: draft cost table: n=1 17.0ms"));
+    CHECK(is_keepwarm_log_line("strata serve: decode expert cache hit rate: 98.4% (hits=120/122)"));
+    CHECK(is_keepwarm_log_line("strata serve: route tail skip: 12 / 64"));
+
+    // NEVER filtered lines (normal logs + real generation + keepwarm errors!)
+    CHECK(!is_keepwarm_log_line("strata serve: prompt 128 tokens = 0 reused + 128 read in 400 ms, 64 generated in 800 ms, drafts accepted 20 of 30, 1 checkpoints"));
     CHECK(!is_keepwarm_log_line("ready: http://127.0.0.1:8080"));
     CHECK(!is_keepwarm_log_line("strata: startup_timing_ms: total=4174.1"));
     CHECK(!is_keepwarm_log_line("[keepwarm] ERROR: engine died (rc=1)"));
@@ -236,12 +243,22 @@ void test_env_detection_and_build_cmdline() {
     fs::create_directories(tmp / L".venv" / L"Scripts", ec);
     fs::create_directories(tmp / L"data" / L"packs" / L"iq3_s", ec);
 
-    // Unbuilt state: CMakeLists.txt exists, no architec.exe yet
+    // Unbuilt state: CMakeLists.txt exists, no architec.exe yet.
+    // Also verify strict pack validation: empty pack dir must NOT pass as valid pack.
     std::ofstream(tmp / L"CMakeLists.txt") << "# dummy\n";
     std::ofstream(tmp / L"own-serve-m26" / L"own" / L"serve" / L"server.py") << "# m26\n";
     std::ofstream(tmp / L"own-serve-m27" / L"own" / L"serve" / L"server.py") << "# m27\n";
     std::ofstream(tmp / L".venv" / L"Scripts" / L"python.exe") << "MZ";
     std::ofstream(tmp / L"config" / L"prod-architec-m27b.json") << R"({"exe":"build/architec.exe","port":8080})";
+
+    CHECK(!is_valid_model_pack_dir(tmp / L"data" / L"packs" / L"iq3_s"));
+    EnvironmentStatus st_empty_pack = detect_environment(tmp, nullptr, false);
+    CHECK(!st_empty_pack.has_model_pack);
+
+    // Populate required pack payload files (dense.bin & experts.bin)
+    std::ofstream(tmp / L"data" / L"packs" / L"iq3_s" / L"dense.bin") << "DENSE";
+    std::ofstream(tmp / L"data" / L"packs" / L"iq3_s" / L"experts.bin") << "EXPERTS";
+    CHECK(is_valid_model_pack_dir(tmp / L"data" / L"packs" / L"iq3_s"));
 
     EnvironmentStatus st_unbuilt = detect_environment(tmp, nullptr, false);
     CHECK(!st_unbuilt.has_engine_exe);
@@ -276,6 +293,16 @@ void test_env_detection_and_build_cmdline() {
     CHECK(st_built.has_vision_exe);
     CHECK(st_built.ready_to_launch());
 
+    // Strict check: explicit non-existent exe or pack_dir in cfg MUST report false (no silent fallback)
+    LauncherConfig strict_cfg;
+    strict_cfg.cwd = wide_to_utf8(tmp.wstring());
+    strict_cfg.exe = wide_to_utf8((tmp / L"missing" / L"architec.exe").wstring());
+    strict_cfg.pack_dir = wide_to_utf8((tmp / L"data" / L"packs" / L"does_not_exist").wstring());
+    EnvironmentStatus st_strict = detect_environment(tmp, &strict_cfg, false);
+    CHECK(!st_strict.has_engine_exe);
+    CHECK(!st_strict.has_model_pack);
+    CHECK(!st_strict.ready_to_launch());
+
     // Save/load config file round-trip on disk
     LauncherConfig cfg;
     cfg.host = "127.0.0.1";
@@ -288,6 +315,83 @@ void test_env_detection_and_build_cmdline() {
     LauncherConfig cfg_reloaded;
     CHECK(load_config_file(cfg_out, cfg_reloaded, &err));
     CHECK(cfg_reloaded.port == 18081);
+
+    fs::remove_all(tmp, ec);
+}
+
+void test_pack_discovery_and_companion_sync() {
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_test_packs";
+    fs::remove_all(tmp, ec);
+
+    fs::path packs = tmp / L"Strata-data" / L"packs";
+    fs::path models = tmp / L"Strata-data" / L"models";
+    fs::create_directories(packs / L"iq3_s_abl" / L"tokenizer", ec);
+    fs::create_directories(packs / L"iq3_s43" / L"tokenizer", ec);
+    fs::create_directories(packs / L"broken_pack", ec);  // missing dense.bin/experts.bin
+    fs::create_directories(models / L"IQ3_S_abl", ec);
+    fs::create_directories(models / L"IQ3_S", ec);
+
+    // Pack payloads
+    std::ofstream(packs / L"iq3_s_abl" / L"dense.bin") << "D1";
+    std::ofstream(packs / L"iq3_s_abl" / L"experts.bin") << "E1";
+    std::ofstream(packs / L"iq3_s_abl" / L"experts.bin.src.json")
+        << R"({"schema":1,"shards":[{"name":"Model-ABL-00001-of-00002.gguf"},{"name":"Model-ABL-00002-of-00002.gguf"}]})";
+
+    std::ofstream(packs / L"iq3_s43" / L"dense.bin") << "D2";
+    std::ofstream(packs / L"iq3_s43" / L"experts.bin") << "E2";
+    std::ofstream(packs / L"iq3_s43" / L"experts.bin.src.json")
+        << R"({"schema":1,"shards":[{"name":"Model-NORM-00001-of-00002.gguf"},{"name":"Model-NORM-00002-of-00002.gguf"}]})";
+
+    // Matching GGUF shards (dummy tiny files, cleaned up at end of test)
+    std::ofstream(models / L"IQ3_S_abl" / L"Model-ABL-00001-of-00002.gguf") << "G";
+    std::ofstream(models / L"IQ3_S_abl" / L"Model-ABL-00002-of-00002.gguf") << "G";
+    std::ofstream(models / L"IQ3_S" / L"Model-NORM-00001-of-00002.gguf") << "G";
+    std::ofstream(models / L"IQ3_S" / L"Model-NORM-00002-of-00002.gguf") << "G";
+
+    // Start from iq3_s_abl config (with raw_json containing vision object like prod-architec-m27b.json)
+    LauncherConfig cfg;
+    cfg.raw_json.ensure_object("vision").set("exe", JsonValue::make_string("build/architec-vision.exe"));
+    cfg.cwd = wide_to_utf8(tmp.wstring());
+    cfg.pack_dir = wide_to_utf8((packs / L"iq3_s_abl").wstring());
+    cfg.tokenizer_dir = wide_to_utf8((packs / L"iq3_s_abl" / L"tokenizer").wstring());
+    cfg.native_gguf = wide_to_utf8((models / L"IQ3_S_abl" / L"Model-ABL-00001-of-00002.gguf").wstring());
+    cfg.ple_gguf = wide_to_utf8((models / L"IQ3_S_abl" / L"Model-ABL-00002-of-00002.gguf").wstring());
+    cfg.vision_model = cfg.native_gguf;
+    cfg.raw_json.ensure_object("vision").set("model", JsonValue::make_string(cfg.vision_model));
+
+    // Discover valid packs only (broken_pack excluded)
+    auto discovered = discover_model_packs(cfg, tmp);
+    CHECK(discovered.size() == 2);
+    CHECK(discovered[0].filename() == L"iq3_s43");
+    CHECK(discovered[1].filename() == L"iq3_s_abl");
+
+    // Switch pack -> iq3_s43 and sync companions
+    cfg.pack_dir = wide_to_utf8((packs / L"iq3_s43").wstring());
+    std::vector<std::string> notes;
+    CHECK(sync_pack_companions(cfg, tmp, &notes));
+    CHECK(notes.size() == 4);
+    CHECK(cfg.tokenizer_dir.find("iq3_s43") != std::string::npos);
+    CHECK(cfg.native_gguf.find("Model-NORM-00001-of-00002.gguf") != std::string::npos);
+    CHECK(cfg.ple_gguf.find("Model-NORM-00002-of-00002.gguf") != std::string::npos);
+    CHECK(cfg.vision_model == cfg.native_gguf);
+
+    // Verify apply_config_to_json persists all 4 companion fields cleanly
+    JsonValue out = apply_config_to_json(cfg);
+    CHECK(out.find("tokenizer") != nullptr && out.find("tokenizer")->as_string() == cfg.tokenizer_dir);
+    CHECK(out.find("args") != nullptr);
+    CHECK(get_arg_flag(*out.find("args"), "--pack") == cfg.pack_dir);
+    CHECK(get_arg_flag(*out.find("args"), "--native") == cfg.native_gguf);
+    CHECK(get_arg_flag(*out.find("args"), "--ple-gguf") == cfg.ple_gguf);
+    CHECK(out.find("vision") != nullptr && out.find("vision")->find("model") != nullptr);
+    if (out.find("vision") && out.find("vision")->find("model")) {
+        CHECK(out.find("vision")->find("model")->as_string() == cfg.vision_model);
+    }
+
+    // Strict env check confirms has_native_gguf == true
+    EnvironmentStatus st = detect_environment(tmp, &cfg, false);
+    CHECK(st.has_model_pack);
+    CHECK(st.has_native_gguf);
 
     fs::remove_all(tmp, ec);
 }
@@ -381,6 +485,29 @@ void test_win32_managed_process_and_job_cleanup() {
         ::CloseHandle(hCheck);
     }
     CHECK(!alive);
+
+    // 3) Verify base_env + prepend_paths + case-insensitive override merging
+    std::map<std::wstring, std::wstring> base_env;
+    base_env[L"Path"] = L"C:\\Windows\\System32";
+    base_env[L"ONEAPI_ROOT"] = L"C:\\opt\\oneapi";
+    std::map<std::wstring, std::wstring> ov;
+    ov[L"oneapi_root"] = L"C:\\opt\\oneapi2";
+    ov[L"ZES_ENABLE_SYSMAN"] = L"1";
+    auto blk = build_merged_env_block(ov, {L"C:\\opt\\bin"}, &base_env);
+    std::vector<std::wstring> entries;
+    for (size_t i = 0; i < blk.size() && blk[i] != L'\0'; ) {
+        std::wstring s(&blk[i]);
+        i += s.size() + 1;
+        entries.push_back(s);
+    }
+    CHECK(entries.size() == 3);  // Path, ONEAPI_ROOT (overridden, no duplicate), ZES_ENABLE_SYSMAN
+    bool path_ok = false, oneapi_ok = false, sysman_ok = false;
+    for (const auto& e : entries) {
+        if (e.find(L"C:\\opt\\bin;C:\\Windows\\System32") != std::wstring::npos) path_ok = true;
+        if (e.find(L"=C:\\opt\\oneapi2") != std::wstring::npos) oneapi_ok = true;
+        if (e == L"ZES_ENABLE_SYSMAN=1") sysman_ok = true;
+    }
+    CHECK(path_ok && oneapi_ok && sysman_ok);
 }
 #endif
 
@@ -392,6 +519,7 @@ int main() {
     test_keepwarm_filter_and_ring_buffer();
     test_utf8_and_cp932_split_chunk_decoder();
     test_env_detection_and_build_cmdline();
+    test_pack_discovery_and_companion_sync();
     test_metrics_parser();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();

@@ -32,6 +32,10 @@ struct LauncherConfig {
     int port = 8080;
     std::string model_name = "Qwen3.8-Flash-Next-IQ3_S";
     std::string pack_dir = "data/packs/iq3_s";
+    std::string tokenizer_dir = "data/packs/iq3_s/tokenizer";
+    std::string native_gguf;
+    std::string ple_gguf;
+    std::string vision_model;
     int max_context = 262144;
     double keepwarm_s = 25.0;
     std::string log_path = "data/logs/architec.log";
@@ -109,15 +113,20 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     if (auto* v = doc.find("host")) cfg.host = v->as_string(cfg.host);
     if (auto* v = doc.find("port")) cfg.port = static_cast<int>(v->as_int(cfg.port));
     if (auto* v = doc.find("model_name")) cfg.model_name = v->as_string(cfg.model_name);
+    if (auto* v = doc.find("tokenizer")) cfg.tokenizer_dir = v->as_string(cfg.tokenizer_dir);
     if (auto* v = doc.find("log")) cfg.log_path = v->as_string(cfg.log_path);
     if (auto* v = doc.find("keepwarm")) {
         if (v->is_bool()) cfg.keepwarm_s = v->as_bool() ? 25.0 : 0.0;
         else if (v->is_number()) cfg.keepwarm_s = v->as_double(25.0);
     }
 
+    cfg.native_gguf.clear();
+    cfg.ple_gguf.clear();
     if (auto* args = doc.find("args"); args && args->is_array()) {
         std::string pack = get_arg_flag(*args, "--pack");
         if (!pack.empty()) cfg.pack_dir = pack;
+        cfg.native_gguf = get_arg_flag(*args, "--native");
+        cfg.ple_gguf = get_arg_flag(*args, "--ple-gguf");
         std::string ctx = get_arg_flag(*args, "--max-context");
         if (!ctx.empty()) {
             try {
@@ -128,8 +137,10 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
         }
     }
 
+    cfg.vision_model.clear();
     if (auto* vis = doc.find("vision"); vis && vis->is_object()) {
         if (auto* ve = vis->find("exe")) cfg.vision_exe = ve->as_string(cfg.vision_exe);
+        if (auto* vm = vis->find("model")) cfg.vision_model = vm->as_string("");
     }
 
     // R3 Language Guard (default OFF)
@@ -180,6 +191,7 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     doc.set("host", JsonValue::make_string(cfg.host.empty() ? "127.0.0.1" : cfg.host));
     doc.set("port", JsonValue::make_int(cfg.port > 0 && cfg.port <= 65535 ? cfg.port : 8080));
     if (!cfg.model_name.empty()) doc.set("model_name", JsonValue::make_string(cfg.model_name));
+    if (!cfg.tokenizer_dir.empty()) doc.set("tokenizer", JsonValue::make_string(cfg.tokenizer_dir));
     if (!cfg.log_path.empty()) doc.set("log", JsonValue::make_string(cfg.log_path));
     if (cfg.keepwarm_s == static_cast<double>(static_cast<int64_t>(cfg.keepwarm_s))) {
         doc.set("keepwarm", JsonValue::make_int(static_cast<int64_t>(cfg.keepwarm_s)));
@@ -187,7 +199,7 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.set("keepwarm", JsonValue::make_double(cfg.keepwarm_s));
     }
 
-    // Preserve all existing engine args; only update --pack and --max-context
+    // Preserve all existing engine args; update --pack, --native, --ple-gguf, and --max-context
     JsonValue* args = doc.find_mut("args");
     if (!args || !args->is_array()) {
         args = &doc.set("args", JsonValue::make_array());
@@ -195,15 +207,20 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     if (!cfg.pack_dir.empty()) {
         set_arg_flag(*args, "--pack", cfg.pack_dir);
     }
+    if (!cfg.native_gguf.empty()) {
+        set_arg_flag(*args, "--native", cfg.native_gguf);
+    }
+    if (!cfg.ple_gguf.empty()) {
+        set_arg_flag(*args, "--ple-gguf", cfg.ple_gguf);
+    }
     if (cfg.max_context > 0) {
         set_arg_flag(*args, "--max-context", std::to_string(cfg.max_context));
     }
 
     // Preserve existing vision fields if present
-    if (!cfg.vision_exe.empty()) {
-        if (auto* vis = doc.find_mut("vision"); vis && vis->is_object()) {
-            vis->set("exe", JsonValue::make_string(cfg.vision_exe));
-        }
+    if (auto* vis = doc.find_mut("vision"); vis && vis->is_object()) {
+        if (!cfg.vision_exe.empty()) vis->set("exe", JsonValue::make_string(cfg.vision_exe));
+        if (!cfg.vision_model.empty()) vis->set("model", JsonValue::make_string(cfg.vision_model));
     }
 
     // R3 Language Guard (preserve penalty / exemption keys if already present)
@@ -419,6 +436,157 @@ inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
         return a.filename().wstring() > b.filename().wstring();
     });
     return out;
+}
+
+// Check whether a pack directory contains required pack payload files (dense.bin & experts.bin).
+inline bool is_valid_model_pack_dir(const fs::path& pack_dir) {
+    std::error_code ec;
+    if (!fs::is_directory(pack_dir, ec)) return false;
+    return fs::is_regular_file(pack_dir / L"dense.bin", ec) &&
+           fs::is_regular_file(pack_dir / L"experts.bin", ec);
+}
+
+// Discover valid sibling model packs around the current pack path and root/data/packs.
+inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg, const fs::path& root) {
+    std::vector<fs::path> dirs_to_scan;
+    if (!cfg.pack_dir.empty()) {
+        fs::path cur(utf8_to_wide(cfg.pack_dir));
+        if (!cur.is_absolute()) {
+            fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+            if (!base.is_absolute()) base = root / base;
+            cur = (base / cur).lexically_normal();
+        }
+        if (cur.has_parent_path()) dirs_to_scan.push_back(cur.parent_path());
+    }
+    dirs_to_scan.push_back(root / L"data" / L"packs");
+
+    std::vector<fs::path> out;
+    std::error_code ec;
+    auto push_unique = [&](const fs::path& p) {
+        fs::path norm = p.lexically_normal();
+        for (const auto& ex : out) {
+            if (_wcsicmp(ex.wstring().c_str(), norm.wstring().c_str()) == 0) return;
+        }
+        out.push_back(norm);
+    };
+
+    for (const auto& parent : dirs_to_scan) {
+        if (!fs::is_directory(parent, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(parent, ec)) {
+            if (entry.is_directory(ec) && is_valid_model_pack_dir(entry.path())) {
+                push_unique(entry.path());
+            }
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const fs::path& a, const fs::path& b) {
+        return a.filename().wstring() < b.filename().wstring();
+    });
+    return out;
+}
+
+// Search candidate models roots (up to depth 2) for a GGUF shard filename recorded in experts.bin.src.json.
+inline fs::path find_shard_gguf(const std::string& shard_name,
+                                const fs::path& pack_dir,
+                                const LauncherConfig& cfg,
+                                const fs::path& root) {
+    if (shard_name.empty()) return {};
+    const std::wstring wname = utf8_to_wide(shard_name);
+    std::vector<fs::path> search_roots;
+    if (!cfg.native_gguf.empty()) {
+        fs::path np(utf8_to_wide(cfg.native_gguf));
+        if (np.has_parent_path()) {
+            search_roots.push_back(np.parent_path());
+            if (np.parent_path().has_parent_path()) search_roots.push_back(np.parent_path().parent_path());
+        }
+    }
+    if (pack_dir.has_parent_path() && pack_dir.parent_path().has_parent_path()) {
+        search_roots.push_back(pack_dir.parent_path().parent_path() / L"models");
+    }
+    search_roots.push_back(root / L"data" / L"models");
+
+    std::error_code ec;
+    for (const auto& sr : search_roots) {
+        if (!fs::is_directory(sr, ec)) continue;
+        fs::path direct = sr / wname;
+        if (fs::is_regular_file(direct, ec)) return direct.lexically_normal();
+        for (const auto& sub : fs::directory_iterator(sr, ec)) {
+            if (!sub.is_directory(ec)) continue;
+            fs::path cand = sub.path() / wname;
+            if (fs::is_regular_file(cand, ec)) return cand.lexically_normal();
+        }
+    }
+    return {};
+}
+
+// When the user switches model pack (e.g. iq3_s_abl -> iq3_s43), automatically synchronize:
+//  - tokenizer (<pack>/tokenizer if present)
+//  - --native, --ple-gguf, and vision.model (resolved via <pack>/experts.bin.src.json shards[0..1])
+// Returns true if any companion field was updated.
+inline bool sync_pack_companions(LauncherConfig& cfg,
+                                 const fs::path& root,
+                                 std::vector<std::string>* notes_out = nullptr) {
+    if (cfg.pack_dir.empty()) return false;
+    fs::path pdir(utf8_to_wide(cfg.pack_dir));
+    if (!pdir.is_absolute()) {
+        fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+        if (!base.is_absolute()) base = root / base;
+        pdir = (base / pdir).lexically_normal();
+    }
+    std::error_code ec;
+    bool changed = false;
+
+    fs::path tok_dir = pdir / L"tokenizer";
+    if (fs::is_directory(tok_dir, ec)) {
+        std::string tok_u8 = wide_to_utf8(tok_dir.wstring());
+        if (cfg.tokenizer_dir != tok_u8) {
+            cfg.tokenizer_dir = tok_u8;
+            changed = true;
+            if (notes_out) notes_out->push_back("tokenizer -> " + tok_u8);
+        }
+    }
+
+    fs::path src_json = pdir / L"experts.bin.src.json";
+    if (fs::is_regular_file(src_json, ec)) {
+        std::ifstream ifs(src_json, std::ios::binary);
+        if (ifs) {
+            std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            JsonValue doc;
+            if (parse_json(body, doc) && doc.is_object()) {
+                if (auto* shards = doc.find("shards"); shards && shards->is_array() && !shards->aval.empty()) {
+                    if (auto* n0 = shards->aval[0].find("name"); n0 && n0->is_string()) {
+                        fs::path g0 = find_shard_gguf(n0->sval, pdir, cfg, root);
+                        if (!g0.empty()) {
+                            std::string g0_u8 = wide_to_utf8(g0.wstring());
+                            if (cfg.native_gguf != g0_u8) {
+                                cfg.native_gguf = g0_u8;
+                                changed = true;
+                                if (notes_out) notes_out->push_back("--native -> " + g0_u8);
+                            }
+                            if (!cfg.vision_model.empty() && cfg.vision_model != g0_u8) {
+                                cfg.vision_model = g0_u8;
+                                changed = true;
+                                if (notes_out) notes_out->push_back("vision.model -> " + g0_u8);
+                            }
+                        }
+                    }
+                    if (shards->aval.size() >= 2) {
+                        if (auto* n1 = shards->aval[1].find("name"); n1 && n1->is_string()) {
+                            fs::path g1 = find_shard_gguf(n1->sval, pdir, cfg, root);
+                            if (!g1.empty()) {
+                                std::string g1_u8 = wide_to_utf8(g1.wstring());
+                                if (cfg.ple_gguf != g1_u8) {
+                                    cfg.ple_gguf = g1_u8;
+                                    changed = true;
+                                    if (notes_out) notes_out->push_back("--ple-gguf -> " + g1_u8);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return changed;
 }
 
 }  // namespace archi::launcher

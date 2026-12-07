@@ -144,6 +144,7 @@ int run_headless_server(const fs::path& root,
                         const fs::path& cfg_path,
                         int port_override,
                         const std::string& host_override,
+                        const std::string& pack_override,
                         const std::string& engine_kind,
                         const std::string& lg_mode_ov,
                         const std::string& cvec_path_ov,
@@ -160,6 +161,11 @@ int run_headless_server(const fs::path& root,
     }
     if (!host_override.empty()) cfg.host = host_override;
     if (port_override > 0) cfg.port = port_override;
+    std::vector<std::string> pack_notes;
+    if (!pack_override.empty()) {
+        cfg.pack_dir = pack_override;
+        sync_pack_companions(cfg, root, &pack_notes);
+    }
     if (!lg_mode_ov.empty()) {
         cfg.lang_guard_mode = lg_mode_ov;
         cfg.lang_guard_enabled = (lg_mode_ov != "off");
@@ -176,8 +182,20 @@ int run_headless_server(const fs::path& root,
         return 3;
     }
 
+    // Write runtime config reflecting live overrides (same path as GUI start_server)
+    fs::path runtime_cfg = root / L"logs" / L"launcher-headless-config.json";
+    if (!save_config_file(runtime_cfg, cfg, &err)) {
+        emit_stdout_utf8("ERROR: save runtime config failed: " + err + "\n");
+        return 3;
+    }
+
+    std::map<std::wstring, std::wstring> setvars_env;
+    if (env.has_oneapi_setvars && engine_kind != "mock") {
+        capture_oneapi_setvars_env(env.oneapi_setvars, setvars_env);
+    }
+
     auto argv = build_server_argv(env.python_exe.wstring(), env.server_py.wstring(),
-                                  cfg_path.wstring(), cfg, utf8_to_wide(engine_kind));
+                                  runtime_cfg.wstring(), cfg, utf8_to_wide(engine_kind));
     std::wstring cmdline = join_win_cmdline(argv);
 
     std::map<std::wstring, std::wstring> env_ov;
@@ -191,8 +209,10 @@ int run_headless_server(const fs::path& root,
                                     : (env.serve_pythonpath.wstring() + L";" + cur_pp);
     }
     std::vector<std::wstring> extra_paths;
-    for (const auto& b : collect_oneapi_runtime_bins(env.oneapi_root)) {
-        extra_paths.push_back(b.wstring());
+    if (setvars_env.empty()) {
+        for (const auto& b : collect_oneapi_runtime_bins(env.oneapi_root)) {
+            extra_paths.push_back(b.wstring());
+        }
     }
 
     ManagedProcess proc;
@@ -201,6 +221,7 @@ int run_headless_server(const fs::path& root,
     std::atomic<bool> exited{false};
     std::atomic<DWORD> exit_code{0};
 
+    const auto* base_env_ptr = setvars_env.empty() ? nullptr : &setvars_env;
     if (!proc.start(
             cmdline, root.wstring(), env_ov, extra_paths,
             [&](const std::wstring& ln) {
@@ -211,7 +232,7 @@ int run_headless_server(const fs::path& root,
                 exit_code.store(rc);
                 exited.store(true);
             },
-            &err)) {
+            &err, base_env_ptr)) {
         emit_stdout_utf8("ERROR: start failed: " + err + "\n");
         return 4;
     }
@@ -249,6 +270,9 @@ int run_headless_server(const fs::path& root,
 
     JsonValue j = JsonValue::make_object();
     j.set("version", JsonValue::make_string(kLauncherVersion));
+    j.set("pack_dir", JsonValue::make_string(cfg.pack_dir));
+    j.set("native_gguf", JsonValue::make_string(cfg.native_gguf));
+    j.set("setvars_env_count", JsonValue::make_int(static_cast<int64_t>(setvars_env.size())));
     j.set("cmdline", JsonValue::make_string(wide_to_utf8(cmdline)));
     j.set("child_pid", JsonValue::make_int(static_cast<int64_t>(child_pid)));
     j.set("became_ready", JsonValue::make_bool(became_ready));
@@ -362,6 +386,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     int gui_smoke_ms = 0;
     int port_ov = 0;
     std::string host_ov;
+    std::string pack_ov;
     std::string engine_kind = "architec";
     std::string lg_mode_ov;
     std::string cvec_path_ov;
@@ -388,6 +413,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         else if (a == L"--preset") preset_str = wide_to_utf8(next_val());
         else if (a == L"--port") port_ov = std::stoi(wide_to_utf8(next_val()));
         else if (a == L"--host") host_ov = wide_to_utf8(next_val());
+        else if (a == L"--pack") pack_ov = wide_to_utf8(next_val());
         else if (a == L"--engine") engine_kind = wide_to_utf8(next_val());
         else if (a == L"--lang-guard") lg_mode_ov = wide_to_utf8(next_val());
         else if (a == L"--cvec-path") cvec_path_ov = wide_to_utf8(next_val());
@@ -411,7 +437,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         return run_check_env(root_dir, cfg_path, out_file);
     }
     if (do_headless_run) {
-        return run_headless_server(root_dir, cfg_path, port_ov, host_ov, engine_kind,
+        return run_headless_server(root_dir, cfg_path, port_ov, host_ov, pack_ov, engine_kind,
                                    lg_mode_ov, cvec_path_ov, cvec_on_ov, cvec_scale_ov,
                                    ready_timeout_s, hold_ms, out_file);
     }

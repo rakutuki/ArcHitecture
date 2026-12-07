@@ -177,16 +177,32 @@ inline HealthSnapshot poll_server_health(const std::string& host, int port, int 
     return snap;
 }
 
-// Construct a Windows Unicode environment block merging current process env + overrides.
+// Returns true if the current process has Administrator (elevated) privileges.
+inline bool is_process_elevated() {
+    HANDLE hTok = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &hTok)) return false;
+    TOKEN_ELEVATION elev{};
+    DWORD ret = 0;
+    BOOL ok = ::GetTokenInformation(hTok, TokenElevation, &elev, sizeof(elev), &ret);
+    ::CloseHandle(hTok);
+    return ok && elev.TokenIsElevated != 0;
+}
+
+// Construct a Windows Unicode environment block merging current process env (or explicit base_env) + overrides.
 inline std::vector<wchar_t> build_merged_env_block(const std::map<std::wstring, std::wstring>& overrides,
-                                                   const std::vector<std::wstring>& prepend_paths = {}) {
+                                                   const std::vector<std::wstring>& prepend_paths = {},
+                                                   const std::map<std::wstring, std::wstring>* base_env = nullptr) {
     struct CaseInsensitiveLess {
         bool operator()(const std::wstring& a, const std::wstring& b) const {
             return _wcsicmp(a.c_str(), b.c_str()) < 0;
         }
     };
     std::map<std::wstring, std::wstring, CaseInsensitiveLess> env_map;
-    if (wchar_t* block = ::GetEnvironmentStringsW()) {
+    if (base_env && !base_env->empty()) {
+        for (const auto& kv : *base_env) {
+            if (!kv.first.empty()) env_map[kv.first] = kv.second;
+        }
+    } else if (wchar_t* block = ::GetEnvironmentStringsW()) {
         for (const wchar_t* p = block; *p != L'\0'; p += wcslen(p) + 1) {
             std::wstring_view entry(p);
             size_t eq = entry.find(L'=');
@@ -245,7 +261,8 @@ public:
                const std::vector<std::wstring>& prepend_paths,
                LineCallback on_line,
                ExitCallback on_exit,
-               std::string* err_out = nullptr) {
+               std::string* err_out = nullptr,
+               const std::map<std::wstring, std::wstring>* base_env = nullptr) {
         stop(2000);
 
         // Create Job Object with KILL_ON_JOB_CLOSE so no child (python / architec / vision) can ever leak
@@ -293,7 +310,7 @@ public:
         if (hStopEv) {
             merged_ov[L"ARCHI_SHUTDOWN_EVENT"] = ev_name;
         }
-        auto env_block = build_merged_env_block(merged_ov, prepend_paths);
+        auto env_block = build_merged_env_block(merged_ov, prepend_paths, base_env);
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
