@@ -319,8 +319,6 @@ private:
     HWND cmb_ctx_ = nullptr;
     HWND chk_lg_en_ = nullptr;
     HWND lbl_lg_badge_ = nullptr;
-    HWND chk_cv_en_ = nullptr;
-    HWND lbl_cv_badge_ = nullptr;
     HWND chk_filter_kw_ = nullptr;
     HWND lbl_kw_count_ = nullptr;
     HWND chk_autoscroll_ = nullptr;
@@ -342,6 +340,7 @@ private:
     HWND lbl_lg_mode_ = nullptr;
     HWND cmb_lg_mode_ = nullptr;
     HWND lbl_lg_desc_ = nullptr;
+    HWND chk_cv_en_ = nullptr;
     HWND lbl_cv_model_info_ = nullptr;
     HWND chk_cv_preset_ = nullptr;
     HWND lbl_cv_path_ = nullptr;
@@ -644,11 +643,9 @@ private:
             ::SendMessageW(cmb_ctx_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(c));
         }
 
-        // Runtime controls (toggle levers only on Main tab — zero R2/R3 internal labels)
+        // Runtime control on Main tab (Language Guard toggle only; Control Vector lives in Advanced tab)
         chk_lg_en_    = make_check(L"日本語出力ガード（他言語混入を抑制）", IDC_CHK_LG_EN, &tab_main_ctrls_);
         lbl_lg_badge_ = make_card_label(L"モード: auto", &tab_main_ctrls_);
-        chk_cv_en_    = make_check(L"Control Vector ステアリング", IDC_CHK_CV_EN, &tab_main_ctrls_);
-        lbl_cv_badge_ = make_card_label(L"", &tab_main_ctrls_);
 
         // Log viewer
         chk_filter_kw_  = make_check(L"定期チェック(keepwarm)ログを除外", IDC_CHK_FILTER_KW, &tab_main_ctrls_);
@@ -685,6 +682,7 @@ private:
         lbl_lg_desc_ = make_card_label(L"非JIS漢字・ハングル・中国語機能語の混入を抑制します。auto 時は中国語/韓国語入力・コードブロックを自動保護します。",
                                        &tab_adv_ctrls_);
 
+        chk_cv_en_         = make_check(L"Control Vector ステアリングを有効にする", IDC_CHK_CV_EN, &tab_adv_ctrls_);
         lbl_cv_model_info_ = make_card_label(L"選択中モデル判定: -", &tab_adv_ctrls_, font_bold_);
         chk_cv_preset_     = make_check(L"検証済みモデルのシンプル設定（規定値）を使用（GGUF指定不要）", IDC_CHK_CV_PRESET, &tab_adv_ctrls_);
         lbl_cv_path_       = make_card_label(L"カスタム GGUF:", &tab_adv_ctrls_);
@@ -786,15 +784,12 @@ private:
             move(cmb_ctx_,  x, cy, std::max(dp(120), ix + iw - x), dp(160));
             y += c1_h + dp(10);
 
-            // Card 2: Runtime toggles (clean levers only)
-            const int c2_h = card_hdr + row_h * 2 + gap + dp(14);
+            // Card 2: Runtime toggle (Language Guard only; Control Vector ON/OFF lives in Advanced tab)
+            const int c2_h = card_hdr + row_h + dp(14);
             sections_.push_back({{pad, y, pad + cw, y + c2_h}, L"ランタイム制御（既定 OFF・詳細設定タブで調整可能）"});
             cy = y + card_hdr + dp(4);
             move(chk_lg_en_, ix, cy, dp(290), row_h);
             move(lbl_lg_badge_, ix + dp(298), cy + dp(4), iw - dp(298), row_h);
-            cy += row_h + gap;
-            move(chk_cv_en_, ix, cy, dp(245), row_h);
-            move(lbl_cv_badge_, ix + dp(253), cy + dp(4), iw - dp(253), row_h);
             y += c2_h + dp(10);
 
             // Card 3: Real-time Log Viewer (fills remaining height)
@@ -839,11 +834,12 @@ private:
             move(lbl_lg_desc_, ix, cy + dp(2), iw, row_h);
             y += c2_h + dp(10);
 
-            // Card 3: Control Vector details
+            // Card 3: Control Vector ON/OFF & details (all in Advanced tab)
             const int c3_h = card_hdr + row_h * 5 + gap * 4 + dp(18);
-            sections_.push_back({{pad, y, pad + cw, y + c3_h}, L"Control Vector ステアリング詳細"});
+            sections_.push_back({{pad, y, pad + cw, y + c3_h}, L"Control Vector ステアリング（既定 OFF）"});
             cy = y + card_hdr + dp(4);
-            move(lbl_cv_model_info_, ix, cy + dp(3), iw, row_h);
+            move(chk_cv_en_, ix, cy, dp(288), row_h);
+            move(lbl_cv_model_info_, ix + dp(296), cy + dp(3), iw - dp(296), row_h);
             cy += row_h + gap;
             move(chk_cv_preset_, ix, cy, iw, row_h);
             cy += row_h + gap;
@@ -1025,25 +1021,19 @@ private:
         if (cvec_preset_.eligible) {
             if (cfg_.cvec_use_preset) {
                 if (cvec_preset_.has_default_gguf) {
-                    set_ctrl_text(lbl_cv_badge_, L"シンプル設定 (" + mlabel + L"): 規定値自動適用 (GGUF指定不要)");
                     set_ctrl_text(lbl_cv_model_info_,
                                   L"判定: " + mlabel + L" | 既定ベクトル検出済み: " +
                                       cvec_preset_.default_gguf_path.filename().wstring());
                 } else {
-                    set_ctrl_text(lbl_cv_badge_, L"シンプル設定 (" + mlabel + L"): 既定ベクトル未配置（詳細設定を確認）");
                     set_ctrl_text(lbl_cv_model_info_,
-                                  L"判定: " + mlabel + L" | 既定ベクトル未配置（models\\control_vectors\\ へ配置または下でカスタム指定）");
+                                  L"判定: " + mlabel + L" | 既定ベクトル未配置（models\\control_vectors\\ へ配置またはカスタム指定）");
                 }
             } else {
-                set_ctrl_text(lbl_cv_badge_, L"カスタム設定 (" + mlabel + L"): " +
-                                                 (cfg_.cvec_path.empty() ? L"GGUF未指定" : fs::path(utf8_to_wide(cfg_.cvec_path)).filename().wstring()));
                 set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L" | 詳細カスタムモード");
             }
         } else if (cvec_preset_.kind == VerifiedModelKind::AlreadyAbliterated) {
-            set_ctrl_text(lbl_cv_badge_, L"対象外 (" + mlabel + L": 既にabl版・必要時は詳細設定でカスタムGGUF指定)");
-            set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（シンプル設定は通常版モデル専用・カスタムGGUF指定のみ可）");
+            set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（シンプル設定は通常版専用・カスタムGGUF指定のみ可）");
         } else {
-            set_ctrl_text(lbl_cv_badge_, L"詳細モード (" + mlabel + L": 詳細設定タブでGGUF指定が必要)");
             set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（シンプル設定対象外・カスタムGGUF指定必須）");
         }
     }
@@ -1086,11 +1076,12 @@ private:
         ::EnableWindow(btn_save_as_, idle);
         ::EnableWindow(cmb_lg_mode_, idle);
 
-        // Control Vector preset vs custom enablement
+        // Control Vector preset vs custom enablement (active only when Control Vector is checked ON)
+        const bool cv_on = (::SendMessageW(chk_cv_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         const bool can_simple = cvec_preset_.eligible;
-        ::EnableWindow(chk_cv_preset_, idle && can_simple);
+        ::EnableWindow(chk_cv_preset_, idle && cv_on && can_simple);
         const bool use_simple = can_simple && (::SendMessageW(chk_cv_preset_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-        const bool custom_enabled = idle && !use_simple;
+        const bool custom_enabled = idle && cv_on && !use_simple;
         ::EnableWindow(edt_cv_path_, custom_enabled);
         ::EnableWindow(btn_cv_browse_, custom_enabled);
         ::EnableWindow(edt_cv_scale_, custom_enabled);
@@ -1807,15 +1798,7 @@ private:
                     case IDC_CHK_CV_EN:
                         sync_config_from_ui(false);
                         update_cvec_preset_display();
-                        if (cfg_.cvec_enabled) {
-                            LauncherConfig dummy;
-                            std::string verr;
-                            if (!resolve_effective_cvec_config(cfg_, cvec_preset_, dummy, &verr)) {
-                                ::MessageBoxW(hwnd_, utf8_to_wide(verr).c_str(),
-                                              L"Control Vector 設定案内", MB_OK | MB_ICONINFORMATION);
-                                switch_tab(1);
-                            }
-                        }
+                        update_option_enable_state();
                         break;
                     case IDC_CHK_CV_PRESET:
                         sync_config_from_ui(false);
