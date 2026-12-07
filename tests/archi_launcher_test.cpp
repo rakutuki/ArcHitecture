@@ -401,6 +401,29 @@ void test_pack_discovery_and_companion_sync() {
     CHECK(st.has_model_pack);
     CHECK(st.has_native_gguf);
 
+    // 4-shard pack (UD-IQ4_XS): --native -> shard 1, --ple-gguf -> last shard (shard 4)
+    fs::create_directories(packs / L"ud_iq4_xs" / L"tokenizer", ec);
+    fs::create_directories(models / L"UD-IQ4_XS", ec);
+    std::ofstream(packs / L"ud_iq4_xs" / L"dense.bin") << "d";
+    std::ofstream(packs / L"ud_iq4_xs" / L"experts.bin") << "e";
+    std::ofstream(packs / L"ud_iq4_xs" / L"experts.bin.src.json")
+        << "{\"shards\":[{\"name\":\"Model-UD-IQ4_XS-00001-of-00004.gguf\"},"
+           "{\"name\":\"Model-UD-IQ4_XS-00002-of-00004.gguf\"},"
+           "{\"name\":\"Model-UD-IQ4_XS-00003-of-00004.gguf\"},"
+           "{\"name\":\"Model-UD-IQ4_XS-00004-of-00004.gguf\"}]}";
+    std::ofstream(models / L"UD-IQ4_XS" / L"Model-UD-IQ4_XS-00001-of-00004.gguf") << "G";
+    std::ofstream(models / L"UD-IQ4_XS" / L"Model-UD-IQ4_XS-00002-of-00004.gguf") << "G";
+    std::ofstream(models / L"UD-IQ4_XS" / L"Model-UD-IQ4_XS-00003-of-00004.gguf") << "G";
+    std::ofstream(models / L"UD-IQ4_XS" / L"Model-UD-IQ4_XS-00004-of-00004.gguf") << "G";
+    cfg.pack_dir = wide_to_utf8((packs / L"ud_iq4_xs").wstring());
+    notes.clear();
+    CHECK(sync_pack_companions(cfg, tmp, &notes));
+    CHECK(notes.size() == 4);
+    CHECK(cfg.tokenizer_dir.find("ud_iq4_xs") != std::string::npos);
+    CHECK(cfg.native_gguf.find("Model-UD-IQ4_XS-00001-of-00004.gguf") != std::string::npos);
+    CHECK(cfg.ple_gguf.find("Model-UD-IQ4_XS-00004-of-00004.gguf") != std::string::npos);
+    CHECK(cfg.vision_model == cfg.native_gguf);
+
     fs::remove_all(tmp, ec);
 }
 

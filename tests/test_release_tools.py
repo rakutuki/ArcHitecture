@@ -447,3 +447,118 @@ def test_dual_license_gate_g4_requires_files(tmp_path):
     assert g4["status"] == "fail"
     assert {f["file"] for f in g4["findings"] if f["kind"] == "missing_license_file"} >= {
         "COPYING", "COPYING.LESSER", "LICENSE", "own/LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"}
+
+
+# ---------------------------------------------------------------- Phase 29a: 4-shard & Unsloth UD-IQ4_XS normalization
+def _make_q8_0_block(scale_f16, qs32):
+    assert len(qs32) == 32
+    return struct.pack("<e", scale_f16) + struct.pack("<32b", *qs32)
+
+
+def _bf16_to_f32_list(raw):
+    u16 = struct.unpack("<%dH" % (len(raw) // 2), raw)
+    return [struct.unpack("<f", struct.pack("<I", v << 16))[0] for v in u16]
+
+
+@pytest.mark.parametrize("use_numpy", [True, False])
+def test_build_pack_four_shards_and_unsloth_normalization(tmp_path, monkeypatch, capsys, use_numpy):
+    if use_numpy and bp._np is None:
+        pytest.skip("numpy not installed")
+    if not use_numpy:
+        monkeypatch.setattr(bp, "_np", None)
+
+    assert bp.block_geometry(29) == (256, 56)
+
+    chars = _bytes_to_unicode()
+    toks = [chars[b] for b in range(256)] + ["hello", "<|im_end|>"]
+    kvs = [
+        ("general.architecture", 8, "qwen4exp"),
+        ("tokenizer.ggml.model", 8, "gpt2"),
+        ("tokenizer.ggml.pre", 8, "qwen2"),
+        ("tokenizer.ggml.tokens", 9, (8, toks)),
+        ("tokenizer.ggml.merges", 9, (8, [])),
+        ("tokenizer.ggml.eos_token_id", 4, 257),
+    ]
+
+    # Shard 1: metadata + tokenizer only (0 tensors, matching Unsloth UD-IQ4_XS-00001-of-00004)
+    s1 = tmp_path / "m-UD-IQ4_XS-00001-of-00004.gguf"
+    s2 = tmp_path / "m-UD-IQ4_XS-00002-of-00004.gguf"
+    s3 = tmp_path / "m-UD-IQ4_XS-00003-of-00004.gguf"
+    s4 = tmp_path / "m-UD-IQ4_XS-00004-of-00004.gguf"
+
+    conv_vals = [0.25, -0.5, 1.5, -2.25]
+    gate_inp_vals = [1.0, -3.5, 0.125, 2.0]
+    q8_qs = [i - 16 for i in range(32)]
+    q8_blk = _make_q8_0_block(0.5, q8_qs)
+
+    # Layer 0: IQ4_XS (23) gate/up + Q5_0 (6) down, cross-shard up on shard 3
+    gate_l0 = exps_data(11, 136)   # IQ4_XS [256, 1, 3]
+    up_l0 = exps_data(12, 136)
+    down_l0 = exps_data(13, 22)    # Q5_0 [32, 1, 3]
+
+    write_gguf(s1, kvs, [])
+    write_gguf(s2, [("general.alignment", 4, 32)], [
+        ("blk.1.ple_conv1d.weight", [4], 0, struct.pack("<4f", *conv_vals)),
+        ("blk.0.ffn_gate_inp_shexp.weight", [4], 0, struct.pack("<4f", *gate_inp_vals)),
+        ("blk.0.ffn_gate_inp.weight", [4, 1], 0, struct.pack("<4f", *gate_inp_vals)),
+        ("blk.0.hc_attn_inject.weight", [4, 1], 0, struct.pack("<4f", *gate_inp_vals)),
+        ("blk.0.ssm_alpha.weight", [4, 1], 0, struct.pack("<4f", *gate_inp_vals)),
+        ("blk.0.hc_attn_down.weight", [32, 1], 8, q8_blk),
+        ("output_hc_up.weight", [32, 1], 8, q8_blk),
+        ("blk.1.ple_value.weight", [32, 1], 8, q8_blk),
+        ("blk.1.ple_key.weight", [32, 1], 8, q8_blk),           # must remain native (kind=0)
+        ("blk.0.ssm_conv1d.weight", [4, 1], 0, struct.pack("<4f", *conv_vals)),  # must remain F32 (kind=2)
+        ("blk.0.ffn_gate_exps.weight", [256, 1, N_EXPERT], 23, b"".join(gate_l0)),
+        ("blk.0.ffn_down_exps.weight", [32, 1, N_EXPERT], 6, b"".join(down_l0)),
+    ])
+    write_gguf(s3, [("general.alignment", 4, 32)], [
+        ("blk.0.ffn_up_exps.weight", [256, 1, N_EXPERT], 23, b"".join(up_l0)),
+    ])
+    write_gguf(s4, [("general.alignment", 4, 32)], [
+        ("per_layer_token_embd.weight", [32, 1], 20, rnd(44, 18)),
+    ])
+
+    out = tmp_path / ("pack_np" if use_numpy else "pack_py")
+    assert bp.main(["pack", str(s1), str(s2), str(s3), str(s4), str(out)]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["n_shards"] == 4 and summary["n_layers"] == 1 and summary["n_expert"] == N_EXPERT
+
+    rows = {}
+    for ln in (out / "index.txt").read_text().splitlines()[2:]:
+        f = ln.split()
+        rows[f[0]] = [int(x) for x in f[1:]]
+    dense = (out / "dense.bin").read_bytes()
+
+    # ple_conv1d narrowed to F16 (kind=5, 8 bytes)
+    rc = rows["blk.1.ple_conv1d.weight"]
+    assert rc[1] == 5 and rc[3] == 8 and rc[5] == 8
+    assert list(struct.unpack("<4e", dense[rc[4]:rc[4] + 8])) == pytest.approx(conv_vals, abs=1e-3)
+
+    # F32 -> BF16 (kind=4, 8 bytes)
+    for name in ("blk.0.ffn_gate_inp_shexp.weight", "blk.0.ffn_gate_inp.weight",
+                 "blk.0.hc_attn_inject.weight", "blk.0.ssm_alpha.weight"):
+        r = rows[name]
+        assert r[1] == 4 and r[3] == 8 and r[5] == 8
+        assert _bf16_to_f32_list(dense[r[4]:r[4] + 8]) == pytest.approx(gate_inp_vals, abs=1e-2)
+
+    # Q8_0 -> BF16 (kind=4, 64 bytes)
+    want_q8 = [0.5 * q for q in q8_qs]
+    for name in ("blk.0.hc_attn_down.weight", "output_hc_up.weight", "blk.1.ple_value.weight"):
+        r = rows[name]
+        assert r[1] == 4 and r[3] == 64 and r[5] == 64
+        assert _bf16_to_f32_list(dense[r[4]:r[4] + 64]) == pytest.approx(want_q8, abs=0.05)
+
+    # ple_key (Q8_0) stays native (kind=0), ssm_conv1d stays F32 (kind=2)
+    assert rows["blk.1.ple_key.weight"][1] == 0 and rows["blk.1.ple_key.weight"][5] == 0
+    assert rows["blk.0.ssm_conv1d.weight"][1] == 2 and rows["blk.0.ssm_conv1d.weight"][5] == 16
+
+    # Cross-shard experts bit-exact + native_experts.txt role shard names
+    want_exp = b"".join(gate_l0[e] + up_l0[e] + down_l0[e] for e in range(N_EXPERT))
+    assert (out / "experts.bin").read_bytes() == want_exp
+    ne_line = (out / "native_experts.txt").read_text().splitlines()[1].split()
+    assert [int(x) for x in ne_line[:5]] == [0, 23, 6, 0, 136 * 2 + 22]
+    assert ne_line[8] == "m-UD-IQ4_XS-00002-of-00004.gguf,m-UD-IQ4_XS-00003-of-00004.gguf,m-UD-IQ4_XS-00002-of-00004.gguf"
+
+    src_meta = json.loads((out / "experts.bin.src.json").read_text())
+    assert len(src_meta["shards"]) == 4
+    assert src_meta["shards"][-1]["name"] == "m-UD-IQ4_XS-00004-of-00004.gguf"

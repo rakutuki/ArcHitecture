@@ -829,8 +829,8 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                         }
                     }
                     if (shards->aval.size() >= 2) {
-                        if (auto* n1 = shards->aval[1].find("name"); n1 && n1->is_string()) {
-                            fs::path g1 = find_shard_gguf(n1->sval, pdir, cfg, root, models_root);
+                        if (auto* nlast = shards->aval.back().find("name"); nlast && nlast->is_string()) {
+                            fs::path g1 = find_shard_gguf(nlast->sval, pdir, cfg, root, models_root);
                             if (!g1.empty()) {
                                 std::string g1_u8 = wide_to_utf8(g1.wstring());
                                 if (cfg.ple_gguf != g1_u8) {

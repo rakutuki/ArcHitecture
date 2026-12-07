@@ -1,10 +1,10 @@
 # Origin: own (ArcHitecture)
 # SPDX-License-Identifier: MIT
-"""Build an ArcHitecture `pack/` from two GGUF shards, write an initial expert profile, and convert a BF16 mmproj.
+"""Build an ArcHitecture `pack/` from two or more GGUF shards, write an initial expert profile, and convert a BF16 mmproj.
 
-Pure standard library (numpy is used for the mmproj BF16 -> Q8_0 quantization when installed).
+Pure standard library (numpy is used for fast F32/Q8_0 -> BF16/F16/Q8_0 conversion when installed).
 
-  build_pack.py pack   SHARD1 SHARD2 OUT_DIR       dense.bin, index.txt, experts.bin, native_experts.txt, tokenizer/
+  build_pack.py pack   SHARD1 [SHARD2 ...] OUT_DIR  dense.bin, index.txt, experts.bin, native_experts.txt, tokenizer/
   build_pack.py profile OUT_FILE [--layers N] [--experts N]
   build_pack.py mmproj SRC_GGUF DST_GGUF            BF16 mmproj -> Q8_0 (2D linear weights) / F32 (the rest)
 
@@ -36,7 +36,7 @@ _GEOM = {
     0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34), 9: (32, 36),
     10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292),
     16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82),
-    23: (256, 136), 24: (1, 1), 30: (1, 2), 34: (256, 54), 35: (256, 66), 42: (64, 18),
+    23: (256, 136), 24: (1, 1), 29: (256, 56), 30: (1, 2), 34: (256, 54), 35: (256, 66), 42: (64, 18),
 }
 T_F32, T_F16, T_Q8_0, T_BF16 = 0, 1, 8, 30
 
@@ -177,8 +177,107 @@ def _is_expert_or_ple(name):
     return _EXPS_RE.match(name) is not None or "per_layer_token_embd" in name
 
 
+_BF16_REQUIRED_SUFFIXES = (
+    ".ffn_gate_inp.weight",
+    ".ffn_gate_inp_shexp.weight",
+    ".hc_attn_inject.weight",
+    ".hc_ffn_inject.weight",
+    ".hc_attn_down.weight",
+    ".hc_attn_up.weight",
+    ".hc_ffn_down.weight",
+    ".hc_ffn_up.weight",
+    ".ssm_alpha.weight",
+    ".ssm_beta.weight",
+)
+_BF16_REQUIRED_NAMES = frozenset({
+    "output_hc_down.weight",
+    "output_hc_up.weight",
+    "blk.1.ple_value.weight",
+})
+
+
+def _dense_target_type(name, src_type):
+    """Target on-disk dense.bin type for a non-expert tensor, or None when served via --native."""
+    if name == "blk.1.ple_conv1d.weight" and src_type == T_F32:
+        return T_F16, "f32_to_f16"
+    if src_type in (T_F32, T_Q8_0) and (name in _BF16_REQUIRED_NAMES or name.endswith(_BF16_REQUIRED_SUFFIXES)):
+        return T_BF16, ("f32_to_bf16" if src_type == T_F32 else "q8_0_to_bf16")
+    if src_type in (T_F32, T_BF16, T_F16):
+        return src_type, "copy"
+    return None, "native"
+
+
+def _f32_to_bf16_bytes(raw, n_elems):
+    """IEEE-754 float32 -> bfloat16 (round-to-nearest-even)."""
+    if _np is not None:
+        u = _np.frombuffer(raw, dtype="<u4")
+        # NaN payload preservation + RNE rounding for finite/inf values
+        is_nan = (u & 0x7FFFFFFF) > 0x7F800000
+        lsb = (u >> 16) & 1
+        rounded = (u + 0x7FFF + lsb) >> 16
+        nan_val = (u >> 16) | 0x0040
+        out = _np.where(is_nan, nan_val, rounded).astype("<u2")
+        return out.tobytes()
+    out = bytearray(n_elems * 2)
+    vals = struct.unpack("<%dI" % n_elems, raw)
+    for i, u in enumerate(vals):
+        if (u & 0x7FFFFFFF) > 0x7F800000:
+            b16 = ((u >> 16) | 0x0040) & 0xFFFF
+        else:
+            b16 = ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0xFFFF
+        struct.pack_into("<H", out, i * 2, b16)
+    return bytes(out)
+
+
+def _f32_to_f16_bytes(raw, n_elems):
+    """IEEE-754 float32 -> float16."""
+    if _np is not None:
+        x = _np.frombuffer(raw, dtype="<f4")
+        return x.astype("<f2").tobytes()
+    vals = struct.unpack("<%df" % n_elems, raw)
+    out = bytearray(n_elems * 2)
+    for i, v in enumerate(vals):
+        if v > 65504.0:
+            v = 65504.0
+        elif v < -65504.0:
+            v = -65504.0
+        struct.pack_into("<e", out, i * 2, v)
+    return bytes(out)
+
+
+def _q8_0_to_bf16_bytes(raw, n_elems):
+    """Dequantize Q8_0 (34 B / 32 elems: fp16 d + 32 x int8) -> float32 -> bfloat16 (RNE)."""
+    if n_elems % 32 != 0:
+        raise ValueError("Q8_0 element count %d not a multiple of 32" % n_elems)
+    n_blk = n_elems // 32
+    if _np is not None:
+        buf = _np.frombuffer(raw, dtype=_np.uint8).reshape(n_blk, 34)
+        d = buf[:, :2].copy().view("<f2").astype(_np.float32)  # (n_blk, 1)
+        qs = buf[:, 2:].view(_np.int8).astype(_np.float32)     # (n_blk, 32)
+        f32 = (qs * d).reshape(-1)
+        return _f32_to_bf16_bytes(f32.tobytes(), n_elems)
+    f32_buf = bytearray(n_elems * 4)
+    pos = 0
+    for b in range(n_blk):
+        off = b * 34
+        d = struct.unpack_from("<e", raw, off)[0]
+        qs = struct.unpack_from("<32b", raw, off + 2)
+        for q in qs:
+            struct.pack_into("<f", f32_buf, pos, d * q)
+            pos += 4
+    return _f32_to_bf16_bytes(bytes(f32_buf), n_elems)
+
+
+def _read_exact(src, off, n):
+    src.seek(off)
+    data = src.read(n)
+    if len(data) != n:
+        raise IOError("short read at offset %d (wanted %d, got %d)" % (off, n, len(data)))
+    return data
+
+
 def _write_dense(shards, out_dir):
-    """dense.bin + index.txt; returns (rows, conversions)."""
+    """dense.bin + index.txt; returns (rows, conversions, pool_bytes)."""
     rows, conv, seen = [], [], set()
     cur = 0
     dense_path = os.path.join(out_dir, "dense.bin")
@@ -195,14 +294,31 @@ def _write_dense(shards, out_dir):
                         ne1 = 1
                         for d in t.dims[1:]:
                             ne1 *= d
-                    kind = {T_F32: 2, T_BF16: 4, T_F16: 5}.get(t.type)
+                    target_type, action = _dense_target_type(t.name, t.type)
+                    kind = {T_F32: 2, T_BF16: 4, T_F16: 5}.get(target_type)
                     if kind is not None:
                         _pad(dst, cur - dst.tell())
-                        _copy_range(src, t.abs_off, t.nbytes, dst)
-                        rows.append((t.name, kind, cur, t.nbytes, cur, t.nbytes, ne0, ne1, 0, 1))
-                        conv.append({"tensor": t.name, "ggml_type": t.type, "index_kind": kind, "bytes": t.nbytes,
-                                     "action": "copy"})
-                        cur = (cur + t.nbytes + DENSE_ALIGN - 1) // DENSE_ALIGN * DENSE_ALIGN
+                        if action == "copy":
+                            _copy_range(src, t.abs_off, t.nbytes, dst)
+                            out_bytes = t.nbytes
+                        elif action == "f32_to_f16":
+                            buf = _f32_to_f16_bytes(_read_exact(src, t.abs_off, t.nbytes), t.n_elems)
+                            dst.write(buf)
+                            out_bytes = len(buf)
+                        elif action == "f32_to_bf16":
+                            buf = _f32_to_bf16_bytes(_read_exact(src, t.abs_off, t.nbytes), t.n_elems)
+                            dst.write(buf)
+                            out_bytes = len(buf)
+                        elif action == "q8_0_to_bf16":
+                            buf = _q8_0_to_bf16_bytes(_read_exact(src, t.abs_off, t.nbytes), t.n_elems)
+                            dst.write(buf)
+                            out_bytes = len(buf)
+                        else:
+                            raise AssertionError(action)
+                        rows.append((t.name, kind, cur, out_bytes, cur, out_bytes, ne0, ne1, 0, 1))
+                        conv.append({"tensor": t.name, "ggml_type": t.type, "index_kind": kind, "bytes": out_bytes,
+                                     "action": action})
+                        cur = (cur + out_bytes + DENSE_ALIGN - 1) // DENSE_ALIGN * DENSE_ALIGN
                     else:
                         rows.append((t.name, 0, 0, 0, cur, 0, ne0, ne1, 8, 32))
                         conv.append({"tensor": t.name, "ggml_type": t.type, "index_kind": 0, "bytes": 0,
@@ -298,7 +414,7 @@ def _write_tokenizer(g, out_dir):
         json.dump(vocab, f, ensure_ascii=False)
     merges = kv.get("tokenizer.ggml.merges") or []
     with open(os.path.join(tdir, "merges.txt"), "w", encoding="utf-8", newline="\n") as f:
-        f.write("".join(m + "\n" for m in merges))
+        f.write("\n".join(merges))
     if "tokenizer.ggml.token_type" in kv:
         with open(os.path.join(tdir, "token_type.json"), "w", newline="\n") as f:
             json.dump(kv["tokenizer.ggml.token_type"], f)
@@ -314,19 +430,35 @@ def _write_tokenizer(g, out_dir):
         json.dump(meta, f, ensure_ascii=False, indent=1)
 
 
-def build_pack(shard1, shard2, out_dir, **_unused):
-    """Write dense.bin/index.txt/experts.bin/native_experts.txt/tokenizer/ into out_dir. Returns a summary dict."""
+def build_pack(shard1, shard2=None, out_dir=None, *, shards=None, **_unused):
+    """Write dense.bin/index.txt/experts.bin/native_experts.txt/tokenizer/ into out_dir. Returns a summary dict.
+
+    Accepts either the legacy 2-shard call `build_pack(shard1, shard2, out_dir)` or an N-shard list via
+    `build_pack([s1, s2, ...], out_dir=out_dir)` / `build_pack(None, out_dir=out_dir, shards=[s1, ...])`.
+    """
+    if shards is not None:
+        shard_paths = [p for p in shards if p]
+    elif isinstance(shard1, (list, tuple)):
+        shard_paths = [p for p in shard1 if p]
+        if out_dir is None and shard2 is not None:
+            out_dir = shard2
+    else:
+        shard_paths = [p for p in (shard1, shard2) if p]
+    if not shard_paths:
+        raise ValueError("at least one GGUF shard is required")
+    if not out_dir:
+        raise ValueError("out_dir is required")
     os.makedirs(out_dir, exist_ok=True)
-    shards = [Gguf(shard1)] + ([Gguf(shard2)] if shard2 else [])
-    rows, conv, pool = _write_dense(shards, out_dir)
-    src = _write_experts(shards, out_dir)
-    _write_tokenizer(shards[0], out_dir)
+    parsed = [Gguf(p) for p in shard_paths]
+    rows, conv, pool = _write_dense(parsed, out_dir)
+    src = _write_experts(parsed, out_dir)
+    _write_tokenizer(parsed[0], out_dir)
     with open(os.path.join(out_dir, "conversions.json"), "w", newline="\n") as f:
         json.dump({"tool": "tools/build_pack.py", "dense_pool_bytes": pool, "tensors": conv}, f, indent=1)
     with open(os.path.join(out_dir, "experts.bin.src.json"), "w", newline="\n") as f:
         json.dump(src, f, indent=1)
     return {"dense_bytes": pool, "tensors": len(rows), "experts_bytes": src["bytes"],
-            "n_layers": src["n_layers"], "n_expert": src["n_expert"]}
+            "n_layers": src["n_layers"], "n_expert": src["n_expert"], "n_shards": len(parsed)}
 
 
 # ---------------------------------------------------------------- expert profile
@@ -464,9 +596,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pack")
-    p.add_argument("shard1")
-    p.add_argument("shard2")
-    p.add_argument("out_dir")
+    p.add_argument("paths", nargs="+", metavar="SHARD ... OUT_DIR",
+                   help="One or more input GGUF shards followed by the output pack directory")
     p = sub.add_parser("profile")
     p.add_argument("path")
     p.add_argument("--layers", type=int, default=48)
@@ -476,7 +607,9 @@ def main(argv=None):
     p.add_argument("dst")
     a = ap.parse_args(argv)
     if a.cmd == "pack":
-        print(json.dumps(build_pack(a.shard1, a.shard2, a.out_dir)))
+        if len(a.paths) < 2:
+            ap.error("pack requires at least one GGUF shard and an output directory")
+        print(json.dumps(build_pack(a.paths[:-1], out_dir=a.paths[-1])))
     elif a.cmd == "profile":
         print("ranked", write_initial_expert_profile(a.path, a.layers, a.experts))
     else:
