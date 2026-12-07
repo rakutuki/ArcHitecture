@@ -290,6 +290,9 @@ int run_headless_server(const fs::path& root,
     j.set("version", JsonValue::make_string(kLauncherVersion));
     j.set("pack_dir", JsonValue::make_string(cfg.pack_dir));
     j.set("native_gguf", JsonValue::make_string(cfg.native_gguf));
+    j.set("ple_gguf", JsonValue::make_string(cfg.ple_gguf));
+    j.set("model_name", JsonValue::make_string(cfg.model_name));
+    j.set("expert_cache", JsonValue::make_string(cfg.expert_cache));
     j.set("cvec_preset_label", JsonValue::make_string(preset.model_label));
     j.set("cvec_preset_eligible", JsonValue::make_bool(preset.eligible));
     j.set("cvec_resolved_path", JsonValue::make_string(cfg.cvec_path));

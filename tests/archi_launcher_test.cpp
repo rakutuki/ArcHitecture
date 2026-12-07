@@ -367,6 +367,7 @@ void test_pack_discovery_and_companion_sync() {
     cfg.ple_gguf = wide_to_utf8((models / L"IQ3_S_abl" / L"Model-ABL-00002-of-00002.gguf").wstring());
     cfg.vision_model = cfg.native_gguf;
     cfg.raw_json.ensure_object("vision").set("model", JsonValue::make_string(cfg.vision_model));
+    cfg.model_name = "my-custom-alias";  // protected custom name: never auto-overwritten
 
     // Discover valid packs only (broken_pack excluded)
     auto discovered = discover_model_packs(cfg, tmp);
@@ -423,6 +424,33 @@ void test_pack_discovery_and_companion_sync() {
     CHECK(cfg.native_gguf.find("Model-UD-IQ4_XS-00001-of-00004.gguf") != std::string::npos);
     CHECK(cfg.ple_gguf.find("Model-UD-IQ4_XS-00004-of-00004.gguf") != std::string::npos);
     CHECK(cfg.vision_model == cfg.native_gguf);
+    CHECK(cfg.model_name == "my-custom-alias");  // custom name preserved across both syncs
+
+    // v1.2.2: auto-managed model_name / expert_cache sync
+    LauncherConfig c2;
+    c2.cwd = wide_to_utf8(tmp.wstring());
+    c2.model_name = "xe-strata-iq3-s";
+    c2.expert_cache = "8811";
+    c2.pack_dir = wide_to_utf8((packs / L"ud_iq4_xs").wstring());
+    notes.clear();
+    CHECK(sync_pack_companions(c2, tmp, &notes));
+    CHECK(c2.model_name == "xe-strata-ud-iq4-xs");
+    CHECK(c2.ple_gguf.find("00004-of-00004.gguf") != std::string::npos);
+    CHECK(c2.expert_cache == "auto");
+    JsonValue o2 = apply_config_to_json(c2);
+    CHECK(get_arg_flag(*o2.find("args"), "--expert-cache") == "auto");
+    {
+        std::string s2 = dump_json(o2);
+        CHECK(s2.find("xe-strata-ud-iq4-xs") != std::string::npos || o2.find("model_name") == nullptr);
+    }
+    // ud_iq4_xs -> iq3_s43 (2-shard)
+    c2.pack_dir = wide_to_utf8((packs / L"iq3_s43").wstring());
+    CHECK(sync_pack_companions(c2, tmp, &notes));
+    CHECK(c2.model_name == "xe-strata-iq3-s");
+
+    CHECK(is_auto_managed_model_name(""));
+    CHECK(is_auto_managed_model_name("Qwen3.8-Flash-Next-IQ3_S"));
+    CHECK(!is_auto_managed_model_name("my-custom-alias"));
 
     fs::remove_all(tmp, ec);
 }
@@ -453,6 +481,24 @@ void test_v12_prefs_protected_profiles_and_verified_cvec_preset() {
     CHECK(profs.size() == 2);
     CHECK(profs[0].filename() == L"architec-user.json");
     CHECK(profs[1].filename() == L"prod-architec-m27b.json");
+    for (const wchar_t* n : {L"prod-architec-m9.json", L"prod-architec-m92c.json", L"prod-architec-m26a.json", L"prod-architec-m29a.json"}) {
+        std::ofstream(tmp / L"config" / n) << "{}";
+    }
+    profs = discover_config_profiles(tmp);
+    CHECK(profs.size() == 6);
+    if (profs.size() == 6) {
+        CHECK(profs[0].filename() == L"architec-user.json");
+        CHECK(profs[1].filename() == L"prod-architec-m29a.json");
+        CHECK(profs[2].filename() == L"prod-architec-m27b.json");
+        CHECK(profs[3].filename() == L"prod-architec-m26a.json");
+        // Historical Phase 9 wave-coded m92c & m9 rank below current m10..m69 series
+        CHECK(profs[4].filename() == L"prod-architec-m92c.json");
+        CHECK(profs[5].filename() == L"prod-architec-m9.json");
+    }
+    fs::remove(tmp / L"config" / L"prod-architec-m9.json", ec);
+    fs::remove(tmp / L"config" / L"prod-architec-m92c.json", ec);
+    fs::remove(tmp / L"config" / L"prod-architec-m26a.json", ec);
+    fs::remove(tmp / L"config" / L"prod-architec-m29a.json", ec);
 
     // 3) Verified-model simple Control Vector preset classification & resolution
     fs::path data = tmp / L"DataRoot";

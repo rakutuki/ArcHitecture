@@ -1,13 +1,13 @@
 // Origin: own (ArcHitecture)
 // SPDX-License-Identifier: MIT
-// Pure Win32 API GUI Launcher v1.2 (C++20, zero external dependencies, zero external DLLs).
+// Pure Win32 API GUI Launcher v1.2.2 (C++20, zero external dependencies, zero external DLLs).
 // Features:
 //   - Clean 3-tab Owner-Draw layout (Main / Advanced / Environment & Build) with seamless Dark/Light theme
 //   - Strict running-state input locking (all non-runtime-mutable settings disabled while server/build runs)
 //   - Protected production profiles (user saves go to config/architec-user.json; prod-architec-*.json untouched)
 //   - Default <AppRoot>/models root (user-configurable & persisted in config/launcher-prefs.json)
 //   - Hidden keepwarm (internally preserved at 25s to prevent Intel Arc 60s offload DRAM OOM)
-//   - Verified-model simple Control Vector preset (IQ3_S normal / future UD-IQ4_XS normal; zero bundled .gguf)
+//   - Verified-model simple Control Vector preset (IQ3_S normal / UD-IQ4_XS normal; zero bundled .gguf)
 //   - Clean engine log prefix display ("architec:") & keepwarm 4-line filter
 #pragma once
 
@@ -698,7 +698,7 @@ private:
         cmb_cv_dir_        = make_combo(CBS_DROPDOWNLIST, IDC_CMB_CV_DIR, &tab_adv_ctrls_);
         ::SendMessageW(cmb_cv_dir_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"per-layer（層別・推奨）"));
         ::SendMessageW(cmb_cv_dir_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"shared（全層共通）"));
-        lbl_cv_desc_       = make_card_label(L"検証済み通常版モデル（IQ3_S通常版 / 将来UD-IQ4_XS通常版）のみシンプル設定が有効です。その他は詳細カスタムでGGUFを指定してください。",
+        lbl_cv_desc_       = make_card_label(L"検証済み通常版モデル（IQ3_S通常版 / UD-IQ4_XS通常版）のみシンプル設定が有効です。その他は詳細カスタムでGGUFを指定してください。",
                                              &tab_adv_ctrls_);
 
         // ========= Tab 3: Environment & Build =========

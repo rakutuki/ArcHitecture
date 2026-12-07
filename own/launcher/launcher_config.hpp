@@ -35,6 +35,7 @@ struct LauncherConfig {
     std::string tokenizer_dir = "data/packs/iq3_s/tokenizer";
     std::string native_gguf;
     std::string ple_gguf;
+    std::string expert_cache;
     std::string vision_model;
     int max_context = 262144;
     double keepwarm_s = 25.0;
@@ -123,11 +124,13 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
 
     cfg.native_gguf.clear();
     cfg.ple_gguf.clear();
+    cfg.expert_cache.clear();
     if (auto* args = doc.find("args"); args && args->is_array()) {
         std::string pack = get_arg_flag(*args, "--pack");
         if (!pack.empty()) cfg.pack_dir = pack;
         cfg.native_gguf = get_arg_flag(*args, "--native");
         cfg.ple_gguf = get_arg_flag(*args, "--ple-gguf");
+        cfg.expert_cache = get_arg_flag(*args, "--expert-cache");
         std::string ctx = get_arg_flag(*args, "--max-context");
         if (!ctx.empty()) {
             try {
@@ -215,6 +218,9 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     }
     if (!cfg.ple_gguf.empty()) {
         set_arg_flag(*args, "--ple-gguf", cfg.ple_gguf);
+    }
+    if (!cfg.expert_cache.empty()) {
+        set_arg_flag(*args, "--expert-cache", cfg.expert_cache);
     }
     if (cfg.max_context > 0) {
         set_arg_flag(*args, "--max-context", std::to_string(cfg.max_context));
@@ -487,20 +493,42 @@ inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
         }
     }
     std::sort(out.begin(), out.end(), [](const fs::path& a, const fs::path& b) {
-        auto rank = [](const fs::path& p) -> int {
+        static const std::wstring kM = L"prod-architec-m";
+        auto lower = [](const fs::path& p) {
             std::wstring n = p.filename().wstring();
             for (auto& c : n) c = static_cast<wchar_t>(::towlower(c));
+            return n;
+        };
+        auto mnum = [&](const std::wstring& n) -> long long {
+            if (n.compare(0, kM.size(), kM) != 0) return -1;
+            size_t i = kM.size();
+            long long v = -1;
+            while (i < n.size() && n[i] >= L'0' && n[i] <= L'9') {
+                v = (v < 0 ? 0 : v) * 10 + (n[i] - L'0');
+                if (v > 1000000000LL) v = 1000000000LL;
+                ++i;
+            }
+            return v;
+        };
+        auto rank = [&](const std::wstring& n) -> int {
             if (n == L"architec-user.json") return 0;
-            if (n.find(L"prod-architec-m27") != std::wstring::npos) return 1;
-            if (n.find(L"prod-architec-") != std::wstring::npos) return 2;
+            const long long num = mnum(n);
+            // Current milestone series: m10..m69 (historical Phase 7-9 used wave codes like m79b, m82, m92c).
+            if (num >= 10 && num <= 69) return 1;
+            if (num >= 0) return 2;
+            if (n == L"prod-architec.json" || n.compare(0, 14, L"prod-architec-") == 0) return 2;
             if (n == L"architec.json") return 3;
             if (n == L"architec.example.json") return 5;
             return 4;
         };
-        int ra = rank(a), rb = rank(b);
+        const std::wstring la = lower(a), lb = lower(b);
+        int ra = rank(la), rb = rank(lb);
         if (ra != rb) return ra < rb;
-        // Prefer lexicographically higher prod-architec-mXX version first
-        return a.filename().wstring() > b.filename().wstring();
+        if (ra == 1) {
+            long long na = mnum(la), nb = mnum(lb);
+            if (na != nb) return na > nb;
+        }
+        return la > lb;
     });
     return out;
 }
@@ -776,6 +804,32 @@ inline bool resolve_effective_cvec_config(const LauncherConfig& cfg,
     return true;
 }
 
+// True if model_name is empty or one of the launcher's own auto-generated names (safe to overwrite).
+inline bool is_auto_managed_model_name(std::string_view name) {
+    if (name.empty()) return true;
+    const std::string low = to_lower_ascii(std::string(name));
+    for (const char* pre : {"xe-strata-", "architec-", "qwen3.8-flash-next"}) {
+        if (low.rfind(pre, 0) == 0) return true;
+    }
+    return low == "ud-iq4-xs" || low == "iq3-s" || low == "iq3-s43" || low == "default";
+}
+
+// Infer served model name from pack identity. Empty string = leave unchanged.
+inline std::string infer_model_name_for_pack(const fs::path& pdir,
+                                             const std::string& native_gguf,
+                                             const std::string& shard0_name) {
+    const std::string combined = to_lower_ascii(
+        wide_to_utf8(pdir.filename().wstring()) + " " +
+        wide_to_utf8(fs::path(utf8_to_wide(native_gguf)).filename().wstring()) + " " + shard0_name);
+    auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
+    if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("iq4_xs") || has("iq4-xs")) {
+        if (has("abliterat") || has("_abl") || has("-abl")) return "xe-strata-ud-iq4-xs-abl";
+        return "xe-strata-ud-iq4-xs";
+    }
+    if (has("iq3_s") || has("iq3-s")) return "xe-strata-iq3-s";
+    return "";
+}
+
 // When the user switches model pack (e.g. iq3_s_abl -> iq3_s43), automatically synchronize:
 //  - tokenizer (<pack>/tokenizer if present)
 //  - --native, --ple-gguf, and vision.model (resolved via <pack>/experts.bin.src.json shards[0..1])
@@ -793,6 +847,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
     }
     std::error_code ec;
     bool changed = false;
+    std::string shard0_name;
 
     fs::path tok_dir = pdir / L"tokenizer";
     if (fs::is_directory(tok_dir, ec)) {
@@ -813,6 +868,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             if (parse_json(body, doc) && doc.is_object()) {
                 if (auto* shards = doc.find("shards"); shards && shards->is_array() && !shards->aval.empty()) {
                     if (auto* n0 = shards->aval[0].find("name"); n0 && n0->is_string()) {
+                        shard0_name = n0->sval;
                         fs::path g0 = find_shard_gguf(n0->sval, pdir, cfg, root, models_root);
                         if (!g0.empty()) {
                             std::string g0_u8 = wide_to_utf8(g0.wstring());
@@ -843,6 +899,21 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                     }
                 }
             }
+        }
+    }
+
+    {
+        const std::string inferred = infer_model_name_for_pack(pdir, cfg.native_gguf, shard0_name);
+        if (!inferred.empty() && is_auto_managed_model_name(cfg.model_name) && cfg.model_name != inferred) {
+            cfg.model_name = inferred;
+            changed = true;
+            if (notes_out) notes_out->push_back("model_name -> " + inferred);
+        }
+        if (inferred.rfind("xe-strata-ud-iq4-xs", 0) == 0 && !cfg.expert_cache.empty() &&
+            to_lower_ascii(cfg.expert_cache) != "auto") {
+            cfg.expert_cache = "auto";
+            changed = true;
+            if (notes_out) notes_out->push_back("--expert-cache -> auto");
         }
     }
     return changed;
