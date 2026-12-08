@@ -51,7 +51,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -
 cmake --build build --parallel
 ```
 
-Outputs include `architec.exe` (`architec-core-1.1.0`), `architec-vision.exe` (`architec-vision-core-1.1.0`), and `architec-launcher.exe` (`architec-launcher-1.1.0`, pure C++20 + Win32 GUI launcher, zero external DLLs, compatible with `start.bat` / `START-HERE*.bat`). Expected sizes: ~28.50 MiB (`architec.exe`), ~297.0 KiB (`architec-vision.exe`), and ~0.753 MiB (`architec-launcher.exe`). `architec-vision.exe` alone builds in about 3.66 s.
+Outputs include `architec.exe` (`architec-core-1.1.0`), `architec-vision.exe` (`architec-vision-core-1.1.0`), and `architec-launcher.exe` (`architec-launcher-1.1.0`, pure C++20 + Win32 GUI launcher, zero external DLLs, compatible with `start.bat` / `START-HERE*.bat`). Expected sizes: ~28.50 MiB (`architec.exe`), ~297.0 KiB (`architec-vision.exe`), and ~0.769 MiB (`architec-launcher.exe`). `architec-vision.exe` alone builds in about 3.66 s.
 
 CMake options: `ARCHI_CPU_TARGET` (`generic-x86_64-v3` default, or `zen5-b70-native`), `ARCHI_BUILD_TESTS` (default ON), `ARCHI_BUILD_LAUNCHER` (default ON on Windows), `ARCHI_WERROR` (default OFF).
 

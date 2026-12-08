@@ -36,7 +36,7 @@ For `UD-IQ4_XS` (N-shard GGUF) or `Gyro-M` (`TQ2_T` + `prism.hadamard`), build t
 Run `bin\architec-launcher.exe` (or `build\architec-launcher.exe` after a local build). It provides:
 - environment diagnostics (oneAPI / CMake / Ninja / Python `.venv` / RAM & commit-limit check);
 - in-app build (`generic-x86_64-v3` or `zen5-b70-native`) if binaries are not yet built;
-- pack selection (`UD-IQ4_XS` / `IQ3_S` / `Gyro-M` auto-sync), memory profile (`Auto` / `Standard 64 GB` / `ArcHitecture-L 32 GB`), Bind IP/Port, context length, optional Language Guard / Runtime Control Vector toggles (both default OFF), and live log viewer with automatic `keepwarm` filtering;
+- standard pack selection (`UD-IQ4_XS（unsloth）` / `GSQ-RCO-IQ3_S（ISTA-DASLab）` / `Gyro-M-TQ2_0（agentionai）` auto-sync, excluding `abl` variants from UI choices), memory profile (`Auto` / `Standard 64 GB` / `ArcHitecture-L 32 GB`), Bind IP/Port, context length, optional Language Guard / Runtime Control Vector toggles (both default OFF), and live log viewer with automatic `keepwarm` filtering;
 - graceful shutdown via Win32 Named Event + Job Object (0 orphan processes) and full compatibility with `start.bat` / `START-HERE*.bat`.
 
 ### Option B: CLI / Batch (`start.bat`)
@@ -149,7 +149,7 @@ JSON has no comments, so keys starting with `_comment` are ignored notes.
 
 Reference platform: Windows 11 24H2, AMD Zen 5 16C/32T, Intel Arc Pro B70 32 GB, 64 GB DDR5-5600, Intel oneAPI 2026 (`generic-x86_64-v3` default preset).
 
-1. Build with `build.bat --test` (expect 36/36 CTest passing on x86-64-v3 and ~28.50 MiB `architec.exe`, ~297.0 KiB `architec-vision.exe`, ~0.753 MiB `architec-launcher.exe`).
+1. Build with `build.bat --test` (expect 36/36 CTest passing on x86-64-v3 and ~28.50 MiB `architec.exe`, ~297.0 KiB `architec-vision.exe`, ~0.769 MiB `architec-launcher.exe`).
 2. Run `download_model.bat`, then `start.bat` (or launch `architec-launcher.exe`); warm startup should be about 4.2-4.7 s.
 3. Send a 32K-token and a 252K-token prompt with `spec=4`, `kv=int8`, and read the timings: cold prefill and decode throughput.
 4. Close other GPU and memory-heavy applications first; the reference runs keep about 1,030-1,101 MiB of VRAM free and peak at about 36.0-37.0 GiB Private RAM.
