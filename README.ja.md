@@ -52,12 +52,21 @@ start.bat
 
 既定ビルド（`generic-x86_64-v3`、`build.bat`）は AVX-512 を前提にしません。AVX-512 を持たない Intel Core Ultra などの x86-64-v3 CPU で動作し、AVX-512 / AVX-VNNI / AVX2 のカーネルを実行時に CPUID で自動選択します。Zen 5 向けビルドは `build.bat --preset zen5-b70-native` で引き続き使えます。Intel Arc Pro B65（32 GB）は動的プローブ経路による互換設計済みで、実機での検証はまだありません。**実機テストにご協力いただける方を募集しています。** 詳細は [docs/BUILD.md](docs/BUILD.md)（英語）を参照してください。
 
+## ArcHitecture-L（32 GB RAM 省 DRAM プロファイル）
+
+同一バイナリのまま、**32 GB RAM**（**Windows ページファイル 32 GB 以上**＝総コミット上限 56 GiB 以上が前提）＋ Intel Arc Pro B70 / B65（32 GB）環境での動作に対応しています。推奨モデルは **Gyro-M**（`TQ2_T`＋Hadamard 回転＋51B Engram `Q8_0`、`experts.bin` 29.88 GiB）です。
+
+- **自動検出と GUI v1.4.0**：起動時の物理 RAM が `<= 40 GiB` の場合、エンジンが自動的に `memory profile=low-ram-32g`（`pin_budget_gib=1.0`, `os_headroom_gib=6.5`, `trim_ws=true`；環境変数 `ARCHI_LOW_RAM_PROFILE=0|1` や `STRATA_ARENA_PIN_BUDGET_GIB` で上書き可）を適用します。GUI ランチャー（`architec-launcher.exe` v1.4.0）は **既定 128K コンテキスト**（`--max-context 131072`）・`--conversation-cache-mib 512` を自動適用し、Gyro-M パックも自動認識します。
+- **32 GB バルーン模擬実測結果（Gyro-M、128K 既定／252K）**：
+  - **128K 既定（検証 3 構成すべて PASS）**：`auto-c512`（`pin=1.0 GiB`, `conv-cache=512 MiB`）で 4K デコード床 **79.07 tok/s**、83K デコード床 **70.57 tok/s**（64 GB 本線比 **86.3%**）、83K TTFT 床 **41.56 s**、最小空き物理 RAM **2.00 GiB**、仮想 32 GB コミット **40.59 GiB**、WDDM Shared GPU ピーク **2.00 GiB**、最小空き VRAM **980 MiB**（`18,966` スロット常駐）、`smoke 5/5`（5.70 s）、緊急解放・クラッシュ **0 件**。`pin=0`（`pin0-c512`）では最小空き RAM **2.62 GiB**、83K デコード床 **74.01 tok/s**（本線比 **90.5%**）を達成しました。
+  - **252K（設定可・32 GB 環境では実験的）**：227K トークン単発入力はデコード **69.97〜71.63 tok/s**（TTFT 83.8〜85.0 s、キャッシュヒット率 100%）で応答し、4.1 GiB の会話スナップショットも RAM ゲートにより安全にディスク退避されました。一方で物理 RAM 空きが **1.29 GiB** まで低下（125.2 s 時点で安全解放発動）し大量ページフォルト（`6.52M`）が発生します。**32 GB RAM 環境では 128K を既定とし、252K を継続利用する場合は 64 GB RAM を推奨します。**
+
 ## 対象ハードウェアと動作要件
 
 | 項目 | 要件 |
 |---|---|
 | CPU | 汎用 x86-64-v3 CPU（AVX2 ＋ FMA ＋ F16C。`ArcHitecture-H` の既定ビルド。AVX-512 / AVX-VNNI / AVX2 は実行時に自動選択）。または AVX-512 / VNNI / VBMI を備えた AMD Zen 5（`build.bat --preset zen5-b70-native`） |
-| RAM | 64 GB（測定は DDR5-5600 で実施） |
+| RAM | **64 GB 推奨**（252K コンテキスト、`UD-IQ4_XS` / `IQ3_S`、測定は DDR5-5600 で実施）。**32 GB** は `ArcHitecture-L` で対応（**Windows ページファイル 32 GB 以上必須**、`Gyro-M`・**既定 128K**） |
 | GPU | Intel Arc Pro B70、32 GB、Xe2（実測済み）。Intel Arc Pro B65、32 GB は互換設計済み（実機テスト協力を募集中） |
 | OS | Windows 11 24H2 |
 | ツールチェーン（ビルド時のみ） | Intel oneAPI 2026（`icx`）、CMake、Ninja |

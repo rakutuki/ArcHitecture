@@ -119,6 +119,10 @@ JSON has no comments, so keys starting with `_comment` are ignored notes.
 | `ARCHI_PROMPT_CACHE_VERIFY` | `1` verifies the prompt cache |
 | `STRATA_VISION_SYNC_STARTUP` | `1` loads the vision runner synchronously at startup |
 | `ONEAPI_ROOT` | Location of oneAPI used by `build.bat` and `start.bat` |
+| `ARCHI_LOW_RAM_PROFILE` | `1` forces `low-ram-32g` (`pin_budget=1.0 GiB`, `os_headroom=6.5 GiB`, `trim_ws=true`); `0` forces `standard` (unset = auto on `<= 40 GiB` physical RAM) |
+| `STRATA_ARENA_PIN_BUDGET_GIB` | Overrides host arena pin budget in GiB (e.g. `0` for maximum 32 GB RAM headroom) |
+| `STRATA_ARENA_OS_HEADROOM_GIB` | Overrides OS headroom target in GiB |
+| `STRATA_ARENA_TRIM_WS` | `1` enables working-set trimming before async pin; `0` disables |
 
 ## Reproducing the benchmarks
 
@@ -141,10 +145,34 @@ Vision runner: startup 48.74 ms; idle Private RAM 7.3 MiB; 295.2 MiB after 5 ima
 
 Decode speed varies with the speculative acceptance rate, so repeat the run several times and compare medians.
 
+## ArcHitecture-L (32 GB RAM Low-DRAM Profile)
+
+`ArcHitecture-L` runs the same `generic-x86_64-v3` binary on **32 GB RAM** hosts with an Intel Arc Pro B70 / B65 (32 GB) GPU.
+
+### Prerequisites & recommended pack
+
+- **Windows page file**: Configure **>= 32 GB** (total commit limit `>= 56 GiB`). If commit limit is below 56 GiB on a `<= 40 GiB` RAM host, both `architec.exe` and `architec-launcher.exe` v1.4.0 emit a pagefile warning.
+- **Model pack (`Gyro-M`)**: Single GGUF (`Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf`, 85.65 GiB, APR Trellis `TQ2_T (144)` + Hadamard rotation + 51B Engram `Q8_0`). Build the pack with `tools/build_pack.py` (supports `TQ2_T` + `prism.hadamard` -> `native_experts.txt` v5 + `hadamard.txt`, generating `experts.bin` 29.88 GiB and `dense.bin` 1.38 GiB).
+- **Default settings**: When physical RAM `<= 40 GiB`, `architec.exe` activates `memory profile=low-ram-32g` (`pin_budget_gib=1.0`, `os_headroom_gib=6.5`, `trim_ws=true`), and `architec-launcher.exe` v1.4.0 defaults to **`--max-context 131072` (128K)** and `--conversation-cache-mib 512`.
+
+### Measured 32 GB balloon-simulated benchmarks (Gyro-M)
+
+Measured on Windows 11 24H2 with a 29.58 GiB `VirtualLock`-pinned memory balloon simulating a 32 GB physical RAM ceiling (`lock_failures=0`), Intel Arc Pro B70 32 GB, `spec=4`, `kv=int8`, single-shot PDH WDDM shared GPU telemetry:
+
+| Arm / Context | Config (`pin` / `conv-cache`) | Verdict | Emergency Release | Min Avail RAM | Virtual 32G Commit | WDDM Shared Peak | Expert Slots / Min VRAM | 4K Decode Floor | Long Decode Floor | Long TTFT Floor |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `128k-auto-c512` (default) | `1.0 GiB` / `512 MiB` | **PASS** | `False` | `2.001 GiB` | `40.590 GiB` | `1.997 GiB` | `18,966` / `980 MiB` | `79.07 tok/s` | **`70.57 tok/s`** (83K, 86.3%) | `41.56 s` |
+| `128k-auto-c1024` | `1.0 GiB` / `1024 MiB` | **PASS** | `False` | `2.104 GiB` | `40.632 GiB` | `2.120 GiB` | `18,966` / `980 MiB` | `75.91 tok/s` | **`68.72 tok/s`** (83K, 84.0%) | `41.91 s` |
+| `128k-pin0-c512` | `0.0 GiB` / `512 MiB` | **PASS** | `False` | **`2.623 GiB`** | `40.714 GiB` | `2.118 GiB` | `18,966` / `980 MiB` | **`80.36 tok/s`** | **`74.01 tok/s`** (83K, 90.5%) | `40.97 s` |
+| `252k-auto-c512` (experimental) | `1.0 GiB` / `512 MiB` | **LIMIT** | `True` (at 125.2 s) | `1.290 GiB` | `40.380 GiB` | n/a | `17,308` / `391 MiB` | `72.71 tok/s` | `69.97-71.63 tok/s` (227K x2) | `83.77-84.99 s` |
+
+All three 128K arms passed `smoke 5/5` in `5.45-5.70 s` with 0 crashes and 0 legacy `strata:` log lines. On 252K, single 227K-token turns succeeded (100% cache hit rate, RAM gate streamed 4.1 GiB conversation snapshots to disk), but physical RAM fell to `1.290 GiB` with `6.52M` page faults; **128K is therefore the official default on 32 GB RAM, and 64 GB RAM is recommended for sustained 252K sessions**.
+
 ## Known limitations
 
-- Single-target by design: only Zen 5 + Arc Pro B70 on Windows 11 is supported. Other CPUs, GPUs and operating systems are not tested and not a goal.
-- One model family (Qwen3.8-Flash-Next, `IQ3_S`) is verified.
+- Target hardware: x86-64-v3 CPU + Intel Arc Pro B70 / B65 (32 GB) on Windows 11 24H2 (B65 is compatible by design; community hardware reports welcome). Other GPUs and operating systems are not supported.
+- 32 GB RAM (`ArcHitecture-L`) requires a Windows page file >= 32 GB and recommends `Gyro-M` at 128K context; sustained 252K context requires 64 GB RAM.
+- Verified model packs: Qwen3.8-Flash-Next `UD-IQ4_XS`, `IQ3_S`, and `Gyro-M` (`TQ2_T` + Hadamard).
 - A build needs Intel oneAPI 2026; there is no fallback compiler.
 - The Arc Pro B70 can move VRAM contents to system memory after about a minute idle; keep `keepwarm` on.
 - The server is a local, single-user service: bind to `127.0.0.1` and do not expose it to a network without your own authentication layer.

@@ -43,12 +43,21 @@ start.bat
 
 The default build (`generic-x86_64-v3`, `build.bat`) no longer assumes AVX-512: it runs on any x86-64-v3 CPU, for example an Intel Core Ultra without AVX-512, and selects AVX-512, AVX-VNNI or AVX2 kernels at run time (CPUID/XCR0). The Zen 5 build stays available as `build.bat --preset zen5-b70-native`. The Intel Arc Pro B65 (32 GB) is supported by design through the dynamic-probe path and has not been tested on real hardware yet; test reports are welcome. See [docs/BUILD.md](docs/BUILD.md).
 
+## ArcHitecture-L (32 GB RAM Low-DRAM Profile)
+
+The same binary supports **32 GB system RAM** hosts (requiring **Windows page file >= 32 GB**, i.e., total commit limit >= 56 GiB) paired with Intel Arc Pro B70 / B65 (32 GB) and the **Gyro-M** pack (`TQ2_T` + Hadamard rotation + 51B Engram `Q8_0`, `experts.bin` 29.88 GiB):
+
+- **Automatic detection**: When physical RAM is `<= 40 GiB` (`GlobalMemoryStatusEx`), the engine automatically activates `memory profile=low-ram-32g` (`pin_budget_gib=1.0`, `os_headroom_gib=6.5`, `trim_ws=true`; override via `ARCHI_LOW_RAM_PROFILE=0|1` or `STRATA_ARENA_PIN_BUDGET_GIB`). The GUI launcher (`architec-launcher.exe` v1.4.0) defaults to **128K context** (`--max-context 131072`) and `--conversation-cache-mib 512`, and detects Gyro-M packs automatically.
+- **Measured 32 GB balloon-simulated results (Gyro-M, 128K default vs 252K)**:
+  - **128K default (all 3 tested variants PASS)**: `auto-c512` (`pin=1.0 GiB`, `conv-cache=512 MiB`) achieved 4K decode floor **79.07 tok/s**, 83K decode floor **70.57 tok/s** (86.3% of the 64 GB baseline), 83K TTFT floor **41.56 s**, min free physical RAM **2.00 GiB**, virtual 32 GB commit **40.59 GiB**, WDDM shared GPU peak **2.00 GiB**, min free VRAM **980 MiB** (`18,966` cached expert slots), `smoke 5/5` in 5.70 s, and 0 emergency releases/crashes. `pin=0` (`pin0-c512`) further improved headroom (**2.62 GiB** min free RAM) and speed (**74.01 tok/s** at 83K, 90.5% of baseline).
+  - **252K context (configurable, experimental on 32 GB)**: Single 227K-token prompts completed at **69.97-71.63 tok/s** decode (`83.8-85.0 s` TTFT, 100% expert cache hit rate), with the RAM gate safely streaming 4.1 GiB conversation snapshots to disk; however, physical RAM dropped to **1.29 GiB** (triggering balloon safety release at 125.2 s) with heavy paging (`6.52M` page faults). **Use 128K as the default on 32 GB RAM; 64 GB RAM is recommended for sustained 252K workloads.**
+
 ## Target Hardware & Requirements
 
 | Item | Requirement |
 |---|---|
 | CPU | Any x86-64-v3 CPU (AVX2 + FMA + F16C) for the generic `ArcHitecture-H` build; AMD Zen 5 with AVX-512 / VNNI / VBMI for the `zen5-b70-native` build (AVX-512 / AVX-VNNI paths are chosen at run time) |
-| RAM | 64 GB (DDR5-5600 used for the measurements) |
+| RAM | **64 GB** recommended (252K context, `UD-IQ4_XS` / `IQ3_S`; DDR5-5600 used for measurements); **32 GB** supported via `ArcHitecture-L` (`Gyro-M`, **Windows page file >= 32 GB** required, **128K default**) |
 | GPU | Intel Arc Pro B70, 32 GB, Xe2 (measured); Intel Arc Pro B65, 32 GB: compatible by design, **community test reports welcome** |
 | OS | Windows 11 24H2 |
 | Toolchain (build only) | Intel oneAPI 2026 (`icx`), CMake, Ninja |
@@ -125,7 +134,7 @@ It re-structures them for a single environment (AMD Zen 5 + Intel Arc Pro B70, W
 
 **プロジェクト概要**: ArcHitecture-core は、単一の構成に特化した、自己完結型の LLM 推論エンジンです（二層ライセンス: `LGPL-3.0-or-later` と `MIT`）。OpenAI 互換 API（SSE ストリーミング、Tool Calling、Vision）を `:8080` で提供します。
 
-**対象ハードウェア**: AMD Zen 5（AVX-512 / VNNI / VBMI）、RAM 64 GB、Intel Arc Pro B70（32 GB、Xe2）、Windows 11 24H2。ビルドには Intel oneAPI 2026、CMake、Ninja、実行には Python 3.11 以上が必要です。
+**対象ハードウェア**: 汎用 x86-64-v3 CPU（AMD Zen 5 は AVX-512 自動活用）、RAM 64 GB 推奨（**32 GB RAM ＋ ページファイル 32 GB 以上** 向けの `ArcHitecture-L` / `Gyro-M` 128K 既定プロファイルにも対応）、Intel Arc Pro B70（32 GB、Xe2；B65 互換設計）、Windows 11 24H2。ビルドには Intel oneAPI 2026、CMake、Ninja、実行には Python 3.11 以上が必要です。
 
 **Windows バッチファイルによる簡単セットアップ**:
 
