@@ -665,11 +665,167 @@ inline bool is_valid_model_pack_dir(const fs::path& pack_dir) {
            fs::is_regular_file(pack_dir / L"experts.bin", ec);
 }
 
+// Read shards[0].name from <pack>/experts.bin.src.json when available.
+inline std::string read_pack_shard0_name(const fs::path& pdir) {
+    if (pdir.empty()) return {};
+    std::error_code ec;
+    fs::path src_json = pdir / L"experts.bin.src.json";
+    if (!fs::is_regular_file(src_json, ec)) return {};
+    std::ifstream ifs(src_json, std::ios::binary);
+    if (!ifs) return {};
+    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    JsonValue doc;
+    if (!parse_json(body, doc) || !doc.is_object()) return {};
+    if (auto* shards = doc.find("shards"); shards && shards->is_array() && !shards->aval.empty()) {
+        if (auto* n0 = shards->aval[0].find("name"); n0 && n0->is_string()) {
+            return n0->sval;
+        }
+    }
+    return {};
+}
+
+// True if a pack/shard name refers to an abliterated variant (excluded from UI selector).
+inline bool name_is_abliterated(std::string_view text) {
+    const std::string low = to_lower_ascii(text);
+    return low == "abl" ||
+           low.find("abliterat") != std::string::npos ||
+           low.find("_abl") != std::string::npos ||
+           low.find("-abl") != std::string::npos;
+}
+
+inline bool is_abliterated_pack_dir(const fs::path& pdir) {
+    if (pdir.empty()) return false;
+    if (name_is_abliterated(wide_to_utf8(pdir.filename().wstring()))) return true;
+    const std::string shard0 = read_pack_shard0_name(pdir);
+    return !shard0.empty() && name_is_abliterated(shard0);
+}
+
+// ---- v1.1.0: Gyro-M single-file GGUF pack (embedded 51B Engram PLE Q8_0) ----
+inline bool name_is_gyro_m(std::string_view name) {
+    const std::string low = to_lower_ascii(name);
+    return low.find("gyro_m") != std::string::npos || low.find("gyro-m") != std::string::npos ||
+           low.find("gyrom") != std::string::npos;
+}
+
+struct GyroMPackInfo {
+    bool is_gyro_m = false;
+    bool name_match = false;
+    bool has_v5 = false;        // native_experts.txt declares format v5
+    bool has_hadamard = false;  // hadamard.txt present
+};
+
+inline GyroMPackInfo detect_gyro_m_pack(const fs::path& pdir) {
+    GyroMPackInfo info;
+    if (pdir.empty()) return info;
+    std::error_code ec;
+    info.name_match = name_is_gyro_m(wide_to_utf8(pdir.filename().wstring()));
+    info.has_hadamard = fs::is_regular_file(pdir / L"hadamard.txt", ec);
+    if (fs::is_regular_file(pdir / L"native_experts.txt", ec)) {
+        std::ifstream ifs(pdir / L"native_experts.txt", std::ios::binary);
+        if (ifs) {
+            std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            const std::string low = to_lower_ascii(body);
+            for (const char* k : {"v5", "version 5", "version=5", "version: 5", "version:5", "version5"}) {
+                if (low.find(k) != std::string::npos) {
+                    info.has_v5 = true;
+                    break;
+                }
+            }
+        }
+    }
+    info.is_gyro_m = info.name_match || (info.has_v5 && info.has_hadamard);
+    return info;
+}
+
+enum class ModelPackKind { Unknown, UDIQ4XS, GSQRCOIQ3S, GyroMTQ20 };
+
+struct ModelPackInfo {
+    fs::path path;
+    std::string folder_name;
+    ModelPackKind kind = ModelPackKind::Unknown;
+    bool is_abliterated = false;
+    bool is_canonical_dir = false;
+    std::string display_name;
+    std::string canonical_dir_name;
+};
+
+// Classify a model pack and separate its UI display name ("Quant (Author)") from its physical directory.
+inline ModelPackInfo classify_model_pack(const fs::path& pdir, std::string_view native_gguf_hint = "") {
+    ModelPackInfo info;
+    info.path = pdir;
+    info.folder_name = wide_to_utf8(pdir.filename().wstring());
+    const std::string low_folder = to_lower_ascii(info.folder_name);
+    const std::string shard0 = read_pack_shard0_name(pdir);
+    const std::string native_fname =
+        native_gguf_hint.empty()
+            ? std::string{}
+            : wide_to_utf8(fs::path(utf8_to_wide(native_gguf_hint)).filename().wstring());
+    const std::string combined =
+        low_folder + " " + to_lower_ascii(native_fname) + " " + to_lower_ascii(shard0);
+
+    info.is_abliterated = name_is_abliterated(combined);
+    auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
+
+    if (name_is_gyro_m(combined) || detect_gyro_m_pack(pdir).is_gyro_m) {
+        info.kind = ModelPackKind::GyroMTQ20;
+        info.canonical_dir_name = "gyro_m_tq2_0";
+        info.is_canonical_dir = (low_folder == "gyro_m_tq2_0" || low_folder == "gyro_m");
+        info.display_name = "Gyro-M-TQ2_0（agentionai）";
+        return info;
+    }
+    if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("ud-iq4-xs") || has("iq4_xs") || has("iq4-xs")) {
+        info.kind = ModelPackKind::UDIQ4XS;
+        info.canonical_dir_name = "ud_iq4_xs";
+        info.is_canonical_dir = (low_folder == "ud_iq4_xs");
+        info.display_name = "UD-IQ4_XS（unsloth）";
+        return info;
+    }
+    const bool is_xxs = (has("iq3_xxs") || has("iq3-xxs"));
+    if (!is_xxs && (has("gsq_rco_iq3_s") || has("gsq-rco-iq3_s") || has("gsq-rco-iq3-s") ||
+                    has("iq3_s") || has("iq3-s"))) {
+        info.kind = ModelPackKind::GSQRCOIQ3S;
+        info.canonical_dir_name = "gsq_rco_iq3_s";
+        info.is_canonical_dir = (low_folder == "gsq_rco_iq3_s");
+        info.display_name = "GSQ-RCO-IQ3_S（ISTA-DASLab）";
+        return info;
+    }
+    info.kind = ModelPackKind::Unknown;
+    info.display_name = info.folder_name.empty() ? wide_to_utf8(pdir.wstring()) : info.folder_name;
+    return info;
+}
+
+inline std::string format_pack_display_label(const fs::path& pdir, std::string_view native_gguf_hint = "") {
+    return classify_model_pack(pdir, native_gguf_hint).display_name;
+}
+
+// Build UI combo-box labels: pure "Quant (Author)" when unique, appending "[folder]" only when duplicates exist.
+inline std::vector<std::string> build_pack_combo_labels(const std::vector<fs::path>& packs) {
+    std::vector<ModelPackInfo> infos;
+    infos.reserve(packs.size());
+    std::map<std::string, int> counts;
+    for (const auto& p : packs) {
+        ModelPackInfo mi = classify_model_pack(p);
+        ++counts[mi.display_name];
+        infos.push_back(std::move(mi));
+    }
+    std::vector<std::string> labels;
+    labels.reserve(infos.size());
+    for (const auto& mi : infos) {
+        if (counts[mi.display_name] > 1 && !mi.folder_name.empty()) {
+            labels.push_back(mi.display_name + " [" + mi.folder_name + "]");
+        } else {
+            labels.push_back(mi.display_name);
+        }
+    }
+    return labels;
+}
+
 // Discover valid sibling model packs around configured models_root (default: <AppRoot>/models),
-// current pack path, and legacy root/data/packs.
+// current pack path, and legacy root/data/packs. Excludes abliterated variants by default for UI selection.
 inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
                                                   const fs::path& root,
-                                                  const fs::path& models_root = {}) {
+                                                  const fs::path& models_root = {},
+                                                  bool include_abliterated = false) {
     std::vector<fs::path> dirs_to_scan;
     const fs::path mroot = models_root.empty() ? (root / L"models") : models_root;
     dirs_to_scan.push_back(mroot);
@@ -691,6 +847,7 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
     std::error_code ec;
     auto push_unique = [&](const fs::path& p) {
         fs::path norm = p.lexically_normal();
+        if (!include_abliterated && is_abliterated_pack_dir(norm)) return;
         for (const auto& ex : out) {
             if (_wcsicmp(ex.wstring().c_str(), norm.wstring().c_str()) == 0) return;
         }
@@ -707,7 +864,26 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
         }
     }
     std::sort(out.begin(), out.end(), [](const fs::path& a, const fs::path& b) {
-        return a.filename().wstring() < b.filename().wstring();
+        const ModelPackInfo ia = classify_model_pack(a);
+        const ModelPackInfo ib = classify_model_pack(b);
+        auto kind_rank = [](ModelPackKind k) -> int {
+            switch (k) {
+                case ModelPackKind::UDIQ4XS: return 0;
+                case ModelPackKind::GSQRCOIQ3S: return 1;
+                case ModelPackKind::GyroMTQ20: return 2;
+                default: return 3;
+            }
+        };
+        const int ka = kind_rank(ia.kind), kb = kind_rank(ib.kind);
+        if (ka != kb) return ka < kb;
+        if (ia.is_canonical_dir != ib.is_canonical_dir) return ia.is_canonical_dir;
+        const std::string la = to_lower_ascii(ia.folder_name);
+        const std::string lb = to_lower_ascii(ib.folder_name);
+        if (ia.kind == ModelPackKind::GyroMTQ20 && la != lb) {
+            if (la == "gyro_m_tq2_0") return true;
+            if (lb == "gyro_m_tq2_0") return false;
+        }
+        return la < lb;
     });
     return out;
 }
@@ -733,8 +909,12 @@ inline fs::path find_shard_gguf(const std::string& shard_name,
             if (np.parent_path().has_parent_path()) search_roots.push_back(np.parent_path().parent_path());
         }
     }
-    if (pack_dir.has_parent_path() && pack_dir.parent_path().has_parent_path()) {
-        search_roots.push_back(pack_dir.parent_path().parent_path() / L"models");
+    if (pack_dir.has_parent_path()) {
+        search_roots.push_back(pack_dir.parent_path());
+        if (pack_dir.parent_path().has_parent_path()) {
+            search_roots.push_back(pack_dir.parent_path().parent_path());
+            search_roots.push_back(pack_dir.parent_path().parent_path() / L"models");
+        }
     }
     search_roots.push_back(root / L"data" / L"models");
 
@@ -823,7 +1003,6 @@ inline fs::path find_local_default_cvec_gguf(const fs::path& pack_dir,
 }
 
 // Classify active model pack to decide whether simple (one-click preset) Control Vector mode is available.
-inline bool name_is_gyro_m(std::string_view name);
 inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
                                                       const fs::path& root,
                                                       const fs::path& models_root = {}) {
@@ -838,56 +1017,27 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
         }
     }
 
-    std::string combined = to_lower_ascii(wide_to_utf8(pdir.filename().wstring())) + " " +
-                           to_lower_ascii(wide_to_utf8(fs::path(utf8_to_wide(cfg.native_gguf)).filename().wstring()));
+    const ModelPackInfo info = classify_model_pack(pdir, cfg.native_gguf);
 
-    // Also inspect <pack>/experts.bin.src.json shard name if present for authoritative identification
-    std::error_code ec;
-    if (!pdir.empty() && fs::is_regular_file(pdir / L"experts.bin.src.json", ec)) {
-        std::ifstream ifs(pdir / L"experts.bin.src.json", std::ios::binary);
-        if (ifs) {
-            std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            JsonValue doc;
-            if (parse_json(body, doc) && doc.is_object()) {
-                if (auto* shards = doc.find("shards"); shards && shards->is_array() && !shards->aval.empty()) {
-                    if (auto* n0 = shards->aval[0].find("name"); n0 && n0->is_string()) {
-                        combined += " " + to_lower_ascii(n0->sval);
-                    }
-                }
-            }
-        }
-    }
-
-    if (name_is_gyro_m(combined)) {
-        out.kind = VerifiedModelKind::None;
-        out.model_label = "Gyro-M (未検証)";
-        out.eligible = false;
-        return out;
-    }
-
-    const bool is_abl = (combined.find("abliterat") != std::string::npos ||
-                         combined.find("_abl") != std::string::npos ||
-                         combined.find("-abl") != std::string::npos);
-    const bool is_iq3s = (combined.find("iq3_s") != std::string::npos ||
-                          combined.find("iq3-s") != std::string::npos);
-    const bool is_udiq4 = (combined.find("ud-iq4_xs") != std::string::npos ||
-                           combined.find("ud_iq4_xs") != std::string::npos ||
-                           combined.find("iq4_xs") != std::string::npos ||
-                           combined.find("iq4-xs") != std::string::npos);
-
-    if (is_abl) {
+    if (info.is_abliterated) {
         out.kind = VerifiedModelKind::AlreadyAbliterated;
-        out.model_label = is_udiq4 ? "UD-IQ4_XS (既abl版)" : "IQ3_S (既abl版)";
+        out.model_label = info.display_name + "（abl設定・対象外）";
         out.eligible = false;
         return out;
     }
-    if (is_udiq4) {
+    if (info.kind == ModelPackKind::GyroMTQ20) {
+        out.kind = VerifiedModelKind::None;
+        out.model_label = info.display_name;
+        out.eligible = false;
+        return out;
+    }
+    if (info.kind == ModelPackKind::UDIQ4XS) {
         out.kind = VerifiedModelKind::VerifiedUDIQ4XSNormal;
-        out.model_label = "UD-IQ4_XS (通常版)";
+        out.model_label = info.display_name;
         out.eligible = true;
-    } else if (is_iq3s) {
+    } else if (info.kind == ModelPackKind::GSQRCOIQ3S) {
         out.kind = VerifiedModelKind::VerifiedIQ3SNormal;
-        out.model_label = "IQ3_S (通常版)";
+        out.model_label = info.display_name;
         out.eligible = true;
     } else {
         out.kind = VerifiedModelKind::None;
@@ -943,44 +1093,8 @@ inline bool is_auto_managed_model_name(std::string_view name) {
     for (const char* pre : {"xe-strata-", "architec-", "qwen3.8-flash-next"}) {
         if (low.rfind(pre, 0) == 0) return true;
     }
-    return low == "ud-iq4-xs" || low == "iq3-s" || low == "iq3-s43" || low == "default";
-}
-
-// ---- v1.4.0: Gyro-M single-file GGUF pack (embedded 51B Engram PLE Q8_0) ----
-inline bool name_is_gyro_m(std::string_view name) {
-    const std::string low = to_lower_ascii(name);
-    return low.find("gyro_m") != std::string::npos || low.find("gyro-m") != std::string::npos ||
-           low.find("gyrom") != std::string::npos;
-}
-
-struct GyroMPackInfo {
-    bool is_gyro_m = false;
-    bool name_match = false;
-    bool has_v5 = false;        // native_experts.txt declares format v5
-    bool has_hadamard = false;  // hadamard.txt present
-};
-
-inline GyroMPackInfo detect_gyro_m_pack(const fs::path& pdir) {
-    GyroMPackInfo info;
-    if (pdir.empty()) return info;
-    std::error_code ec;
-    info.name_match = name_is_gyro_m(wide_to_utf8(pdir.filename().wstring()));
-    info.has_hadamard = fs::is_regular_file(pdir / L"hadamard.txt", ec);
-    if (fs::is_regular_file(pdir / L"native_experts.txt", ec)) {
-        std::ifstream ifs(pdir / L"native_experts.txt", std::ios::binary);
-        if (ifs) {
-            std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            const std::string low = to_lower_ascii(body);
-            for (const char* k : {"v5", "version 5", "version=5", "version: 5", "version:5", "version5"}) {
-                if (low.find(k) != std::string::npos) {
-                    info.has_v5 = true;
-                    break;
-                }
-            }
-        }
-    }
-    info.is_gyro_m = info.name_match || (info.has_v5 && info.has_hadamard);
-    return info;
+    return low == "ud-iq4-xs" || low == "iq3-s" || low == "iq3-s43" || low == "gsq-rco-iq3-s" ||
+           low == "gyro-m" || low == "gyro-m-tq2-0" || low == "default";
 }
 
 // Locate the single Gyro-M .gguf (the only .gguf in its model directory) under candidate model roots.
@@ -1001,8 +1115,12 @@ inline fs::path find_gyro_m_single_gguf(const fs::path& pack_dir,
             if (np.parent_path().has_parent_path()) search_roots.push_back(np.parent_path().parent_path());
         }
     }
-    if (pack_dir.has_parent_path() && pack_dir.parent_path().has_parent_path()) {
-        search_roots.push_back(pack_dir.parent_path().parent_path() / L"models");
+    if (pack_dir.has_parent_path()) {
+        search_roots.push_back(pack_dir.parent_path());
+        if (pack_dir.parent_path().has_parent_path()) {
+            search_roots.push_back(pack_dir.parent_path().parent_path());
+            search_roots.push_back(pack_dir.parent_path().parent_path() / L"models");
+        }
     }
     search_roots.push_back(root / L"data" / L"models");
 
@@ -1044,11 +1162,14 @@ inline std::string infer_model_name_for_pack(const fs::path& pdir,
         wide_to_utf8(fs::path(utf8_to_wide(native_gguf)).filename().wstring()) + " " + shard0_name);
     auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
     if (name_is_gyro_m(combined)) return "xe-strata-gyro-m";
-    if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("iq4_xs") || has("iq4-xs")) {
-        if (has("abliterat") || has("_abl") || has("-abl")) return "xe-strata-ud-iq4-xs-abl";
+    if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("ud-iq4-xs") || has("iq4_xs") || has("iq4-xs")) {
+        if (name_is_abliterated(combined)) return "xe-strata-ud-iq4-xs-abl";
         return "xe-strata-ud-iq4-xs";
     }
-    if (has("iq3_s") || has("iq3-s")) return "xe-strata-iq3-s";
+    if (!has("iq3_xxs") && !has("iq3-xxs") &&
+        (has("gsq_rco_iq3_s") || has("gsq-rco-iq3_s") || has("gsq-rco-iq3-s") || has("iq3_s") || has("iq3-s"))) {
+        return "xe-strata-iq3-s";
+    }
     return "";
 }
 

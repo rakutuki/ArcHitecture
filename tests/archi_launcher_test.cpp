@@ -13,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "launcher/env_detector.hpp"
@@ -370,11 +371,12 @@ void test_pack_discovery_and_companion_sync() {
     cfg.raw_json.ensure_object("vision").set("model", JsonValue::make_string(cfg.vision_model));
     cfg.model_name = "my-custom-alias";  // protected custom name: never auto-overwritten
 
-    // Discover valid packs only (broken_pack excluded)
+    // Discover valid standard packs only (broken_pack and abliterated iq3_s_abl excluded)
     auto discovered = discover_model_packs(cfg, tmp);
-    CHECK(discovered.size() == 2);
-    CHECK(discovered[0].filename() == L"iq3_s43");
-    CHECK(discovered[1].filename() == L"iq3_s_abl");
+    CHECK(discovered.size() == 1);
+    if (!discovered.empty()) CHECK(discovered[0].filename() == L"iq3_s43");
+    auto discovered_with_abl = discover_model_packs(cfg, tmp, {}, true);
+    CHECK(discovered_with_abl.size() == 2);
 
     // Switch pack -> iq3_s43 and sync companions
     cfg.pack_dir = wide_to_utf8((packs / L"iq3_s43").wstring());
@@ -976,6 +978,176 @@ void test_v14_gyro_m_single_gguf_sync() {
     fs::remove_all(tmp, ec);
 }
 
+// ---- v1.1.0: Model selection refresh (exclude abl, Quant (Author) display, <AppRoot>/models/packs canonical layout) ----
+void test_v110_model_selection_and_canonical_dirs() {
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_test_v110_models";
+    fs::remove_all(tmp, ec);
+
+    fs::path models = tmp / L"models";
+    fs::path packs = models / L"packs";
+    auto make_pack = [&](const std::wstring& name, const std::string& src_json = "") {
+        fs::path d = packs / name;
+        fs::create_directories(d / L"tokenizer", ec);
+        std::ofstream(d / L"dense.bin") << "D";
+        std::ofstream(d / L"experts.bin") << "E";
+        if (!src_json.empty()) {
+            std::ofstream(d / L"experts.bin.src.json") << src_json;
+        }
+        return d;
+    };
+
+    // Standard packs (canonical + legacy) + unregistered + abl variants (to be excluded)
+    fs::path p_ud = make_pack(
+        L"ud_iq4_xs",
+        R"({"shards":[{"name":"Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"},{"name":"Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf"}]})");
+    fs::path p_iq3 = make_pack(
+        L"gsq_rco_iq3_s",
+        R"({"shards":[{"name":"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"},{"name":"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"}]})");
+    fs::path p_gyro_canon = make_pack(L"gyro_m_tq2_0");
+    std::ofstream(p_gyro_canon / L"native_experts.txt") << "native_experts v5\n";
+    std::ofstream(p_gyro_canon / L"hadamard.txt") << "hadamard\n";
+    fs::path p_gyro_old = make_pack(L"gyro_m");
+    std::ofstream(p_gyro_old / L"native_experts.txt") << "native_experts v5\n";
+    std::ofstream(p_gyro_old / L"hadamard.txt") << "hadamard\n";
+    fs::path p_iq3_old = make_pack(
+        L"iq3_s43",
+        R"({"shards":[{"name":"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"},{"name":"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"}]})");
+    fs::path p_custom = make_pack(L"custom_local_q4");
+    fs::path p_xxs = make_pack(L"gsq_rco_iq3_xxs");
+
+    // Excluded abl variants: folder name abl, hyphen abl, and neutral folder name with abliterated shard
+    fs::path p_abl1 = make_pack(L"iq3_s_abl");
+    fs::path p_abl2 = make_pack(L"ud_iq4_xs-abl");
+    fs::path p_abl3 = make_pack(
+        L"neutral_dir",
+        R"({"shards":[{"name":"Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf"}]})");
+
+    // GGUF files placed under <AppRoot>/models/<ModelDir>/
+    fs::create_directories(models / L"UD-IQ4_XS", ec);
+    fs::create_directories(models / L"GSQ-RCO-IQ3_S", ec);
+    fs::create_directories(models / L"Gyro-M", ec);
+    std::ofstream(models / L"UD-IQ4_XS" / L"Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf") << "G";
+    std::ofstream(models / L"UD-IQ4_XS" / L"Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf") << "G";
+    std::ofstream(models / L"GSQ-RCO-IQ3_S" / L"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf") << "G";
+    std::ofstream(models / L"GSQ-RCO-IQ3_S" / L"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf") << "G";
+    std::ofstream(models / L"Gyro-M" / L"Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf") << "G";
+
+    // 1) Classification & fallback display names
+    CHECK(classify_model_pack(p_ud).display_name == "UD-IQ4_XS（unsloth）");
+    CHECK(classify_model_pack(p_iq3).display_name == "GSQ-RCO-IQ3_S（ISTA-DASLab）");
+    CHECK(classify_model_pack(p_gyro_canon).display_name == "Gyro-M-TQ2_0（agentionai）");
+    CHECK(classify_model_pack(p_custom).kind == ModelPackKind::Unknown);
+    CHECK(classify_model_pack(p_custom).display_name == "custom_local_q4");
+    CHECK(classify_model_pack(p_xxs).kind == ModelPackKind::Unknown);
+    CHECK(classify_model_pack(p_xxs).display_name == "gsq_rco_iq3_xxs");
+    CHECK(is_abliterated_pack_dir(p_abl1));
+    CHECK(is_abliterated_pack_dir(p_abl2));
+    CHECK(is_abliterated_pack_dir(p_abl3));
+    CHECK(!is_abliterated_pack_dir(p_ud));
+    CHECK(!is_abliterated_pack_dir(p_iq3));
+    CHECK(!is_abliterated_pack_dir(p_gyro_canon));
+
+    // 2) Discovery excludes all 3 abl packs and orders canonical standard packs first
+    LauncherConfig cfg;
+    cfg.cwd = wide_to_utf8(tmp.wstring());
+    const auto disc = discover_model_packs(cfg, tmp, models);
+    CHECK(disc.size() == 7);
+    for (const auto& d : disc) {
+        CHECK(!is_abliterated_pack_dir(d));
+    }
+    if (disc.size() == 7) {
+        CHECK(disc[0].filename() == L"ud_iq4_xs");
+        CHECK(disc[1].filename() == L"gsq_rco_iq3_s");
+        CHECK(disc[2].filename() == L"iq3_s43");
+        CHECK(disc[3].filename() == L"gyro_m_tq2_0");
+        CHECK(disc[4].filename() == L"gyro_m");
+        CHECK(disc[5].filename() == L"custom_local_q4");
+        CHECK(disc[6].filename() == L"gsq_rco_iq3_xxs");
+    }
+
+    // 3) Combo labels: pure "Quant (Author)" when unique, "[folder]" only when duplicates exist
+    const auto unique_labels = build_pack_combo_labels({p_ud, p_iq3, p_gyro_canon, p_custom});
+    CHECK(unique_labels.size() == 4);
+    if (unique_labels.size() == 4) {
+        CHECK(unique_labels[0] == "UD-IQ4_XS（unsloth）");
+        CHECK(unique_labels[1] == "GSQ-RCO-IQ3_S（ISTA-DASLab）");
+        CHECK(unique_labels[2] == "Gyro-M-TQ2_0（agentionai）");
+        CHECK(unique_labels[3] == "custom_local_q4");
+    }
+    const auto dup_labels = build_pack_combo_labels(disc);
+    CHECK(dup_labels.size() == 7);
+    if (dup_labels.size() == 7) {
+        CHECK(dup_labels[0] == "UD-IQ4_XS（unsloth）");
+        CHECK(dup_labels[1] == "GSQ-RCO-IQ3_S（ISTA-DASLab） [gsq_rco_iq3_s]");
+        CHECK(dup_labels[2] == "GSQ-RCO-IQ3_S（ISTA-DASLab） [iq3_s43]");
+        CHECK(dup_labels[3] == "Gyro-M-TQ2_0（agentionai） [gyro_m_tq2_0]");
+        CHECK(dup_labels[4] == "Gyro-M-TQ2_0（agentionai） [gyro_m]");
+        CHECK(dup_labels[5] == "custom_local_q4");
+        CHECK(dup_labels[6] == "gsq_rco_iq3_xxs");
+    }
+
+    // 4) sync_pack_companions() works for canonical <AppRoot>/models/packs/* AND legacy iq3_s43
+    for (const auto& [pack_path, exp_model, exp_nat_sub, exp_ple_sub] :
+         std::vector<std::tuple<fs::path, std::string, std::string, std::string>>{
+             {p_ud, "xe-strata-ud-iq4-xs", "UD-IQ4_XS-00001-of-00004.gguf", "UD-IQ4_XS-00004-of-00004.gguf"},
+             {p_iq3, "xe-strata-iq3-s", "GSQ-RCO-IQ3_S-00001-of-00002.gguf", "GSQ-RCO-IQ3_S-00002-of-00002.gguf"},
+             {p_iq3_old, "xe-strata-iq3-s", "GSQ-RCO-IQ3_S-00001-of-00002.gguf", "GSQ-RCO-IQ3_S-00002-of-00002.gguf"},
+             {p_gyro_canon, "xe-strata-gyro-m", "Gyro-M-TQ2_0.gguf", "Gyro-M-TQ2_0.gguf"},
+         }) {
+        LauncherConfig c;
+        c.cwd = wide_to_utf8(tmp.wstring());
+        c.pack_dir = wide_to_utf8(pack_path.wstring());
+        c.expert_cache = "8811";
+        std::vector<std::string> notes;
+        CHECK(sync_pack_companions(c, tmp, &notes, models));
+        CHECK(c.tokenizer_dir.find(wide_to_utf8(pack_path.filename().wstring())) != std::string::npos);
+        CHECK(c.native_gguf.find(exp_nat_sub) != std::string::npos);
+        CHECK(c.ple_gguf.find(exp_ple_sub) != std::string::npos);
+        CHECK(c.model_name == exp_model);
+        if (exp_model == "xe-strata-ud-iq4-xs" || exp_model == "xe-strata-gyro-m") {
+            CHECK(c.expert_cache == "auto");
+        }
+    }
+
+    // 5) Manual legacy config pointing at an abl pack loads & validates safely without appearing in UI choices
+    LauncherConfig abl_cfg;
+    std::string err;
+    const std::string abl_json =
+        "{\"exe\":\"build/architec.exe\",\"host\":\"127.0.0.1\",\"port\":8080,\"args\":[\"--pack\",\"" +
+        [&]() {
+            std::string s = wide_to_utf8(p_abl1.wstring());
+            std::string out;
+            for (char ch : s) {
+                if (ch == '\\') out += "\\\\";
+                else out += ch;
+            }
+            return out;
+        }() +
+        "\",\"--max-context\",\"262144\"]}";
+    CHECK(load_config_from_json_string(abl_json, abl_cfg, &err));
+    CHECK(validate_launcher_config(abl_cfg).empty());
+    fs::create_directories(tmp / L"build", ec);
+    fs::create_directories(tmp / L"config", ec);
+    fs::create_directories(tmp / L".venv" / L"Scripts", ec);
+    fs::create_directories(tmp / L"own" / L"serve", ec);
+    std::ofstream(tmp / L"build" / L"architec.exe") << "MZ";
+    std::ofstream(tmp / L".venv" / L"Scripts" / L"python.exe") << "MZ";
+    std::ofstream(tmp / L"own" / L"serve" / L"server.py") << "# ok\n";
+    std::ofstream(tmp / L"config" / L"manual-abl.json") << abl_json;
+    abl_cfg.config_path = wide_to_utf8((tmp / L"config" / L"manual-abl.json").wstring());
+    const EnvironmentStatus st_abl = detect_environment(tmp, &abl_cfg, false);
+    CHECK(st_abl.has_model_pack);
+    CHECK(st_abl.ready_to_launch());
+    CHECK(is_abliterated_pack_dir(st_abl.model_pack_path));
+    const auto disc_from_abl = discover_model_packs(abl_cfg, tmp, models);
+    for (const auto& d : disc_from_abl) {
+        CHECK(!is_abliterated_pack_dir(d));
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -990,6 +1162,7 @@ int main() {
     test_h_presets_and_cpu_isa();
     test_v14_ram_diagnostics_and_memory_profile();
     test_v14_gyro_m_single_gguf_sync();
+    test_v110_model_selection_and_canonical_dirs();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

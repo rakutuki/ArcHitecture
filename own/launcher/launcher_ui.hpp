@@ -1,6 +1,6 @@
 // Origin: own (ArcHitecture)
 // SPDX-License-Identifier: MIT
-// Pure Win32 API GUI Launcher v1.4.0 (C++20, zero external dependencies, zero external DLLs).
+// Pure Win32 API GUI Launcher v1.1.0 (C++20, zero external dependencies, zero external DLLs).
 // Features:
 //   - Clean 3-tab Owner-Draw layout (Main / Advanced / Environment & Build) with seamless Dark/Light theme
 //   - Strict running-state input locking (all non-runtime-mutable settings disabled while server/build runs)
@@ -285,6 +285,7 @@ private:
     EnvironmentStatus env_;
     std::vector<fs::path> profiles_;
     std::vector<fs::path> packs_;
+    bool warned_abl_pack_ = false;
     std::map<std::wstring, std::wstring> cached_setvars_env_;
     bool setvars_captured_ = false;
 
@@ -710,7 +711,7 @@ private:
         cmb_cv_dir_        = make_combo(CBS_DROPDOWNLIST, IDC_CMB_CV_DIR, &tab_adv_ctrls_);
         ::SendMessageW(cmb_cv_dir_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"per-layer（層別・推奨）"));
         ::SendMessageW(cmb_cv_dir_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"shared（全層共通）"));
-        lbl_cv_desc_       = make_card_label(L"検証済み通常版モデル（IQ3_S通常版 / UD-IQ4_XS通常版）のみシンプル設定が有効です。その他は詳細カスタムでGGUFを指定してください。",
+        lbl_cv_desc_       = make_card_label(L"通常版モデル（UD-IQ4_XS / GSQ-RCO-IQ3_S）でシンプル設定が有効です。Control Vector により通常版のまま挙動調整できます。その他はカスタムGGUFを指定してください。",
                                              &tab_adv_ctrls_);
 
         // ========= Tab 3: Environment & Build =========
@@ -933,6 +934,7 @@ private:
         const fs::path mroot = resolve_models_root(prefs_, root_dir_);
         packs_ = discover_model_packs(cfg_, root_dir_, mroot);
         fs::path cur_pack;
+        bool cur_is_abl = false;
         if (!cfg_.pack_dir.empty()) {
             cur_pack = fs::path(utf8_to_wide(cfg_.pack_dir));
             if (!cur_pack.is_absolute()) {
@@ -942,29 +944,46 @@ private:
             } else {
                 cur_pack = cur_pack.lexically_normal();
             }
-            bool found = false;
-            for (const auto& p : packs_) {
-                if (_wcsicmp(p.wstring().c_str(), cur_pack.wstring().c_str()) == 0) {
-                    found = true;
-                    break;
+            cur_is_abl = is_abliterated_pack_dir(cur_pack);
+            if (!cur_is_abl) {
+                bool found = false;
+                for (const auto& p : packs_) {
+                    if (_wcsicmp(p.wstring().c_str(), cur_pack.wstring().c_str()) == 0) {
+                        found = true;
+                        break;
+                    }
                 }
+                if (!found && !cur_pack.empty()) packs_.insert(packs_.begin(), cur_pack);
             }
-            if (!found && !cur_pack.empty()) packs_.insert(packs_.begin(), cur_pack);
         }
 
+        const std::vector<std::string> labels = build_pack_combo_labels(packs_);
         ::SendMessageW(cmb_pack_, CB_RESETCONTENT, 0, 0);
-        int sel = 0;
+        int sel = cur_is_abl ? -1 : 0;
         for (size_t i = 0; i < packs_.size(); ++i) {
-            std::wstring name = packs_[i].filename().wstring();
-            if (name.empty()) name = packs_[i].wstring();
-            std::wstring label = name + L"  [" + packs_[i].parent_path().wstring() + L"]";
-            ::SendMessageW(cmb_pack_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-            if (!cur_pack.empty() && _wcsicmp(packs_[i].wstring().c_str(), cur_pack.wstring().c_str()) == 0) {
+            const std::wstring wlabel = utf8_to_wide(labels[i]);
+            ::SendMessageW(cmb_pack_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wlabel.c_str()));
+            if (!cur_is_abl && !cur_pack.empty() &&
+                _wcsicmp(packs_[i].wstring().c_str(), cur_pack.wstring().c_str()) == 0) {
                 sel = static_cast<int>(i);
             }
         }
-        if (!packs_.empty()) {
-            ::SendMessageW(cmb_pack_, CB_SETCURSEL, sel, 0);
+#ifndef CB_SETCUEBANNER
+#define CB_SETCUEBANNER 0x1703
+#endif
+        if (cur_is_abl) {
+            ::SendMessageW(cmb_pack_, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+            ::SendMessageW(cmb_pack_, CB_SETCUEBANNER, 0,
+                           reinterpret_cast<LPARAM>(L"旧設定(abl)を参照中 — 通常版モデルを選択してください"));
+            if (!warned_abl_pack_) {
+                warned_abl_pack_ = true;
+                append_log_ui(L"[launcher] 注意: 現在の設定は旧 abl パックを参照しています。通常版モデル＋Control Vector の利用を推奨します。");
+            }
+        } else {
+            ::SendMessageW(cmb_pack_, CB_SETCUEBANNER, 0, reinterpret_cast<LPARAM>(L""));
+            if (!packs_.empty()) {
+                ::SendMessageW(cmb_pack_, CB_SETCURSEL, sel, 0);
+            }
         }
     }
 
@@ -1079,7 +1098,7 @@ private:
                 set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L" | 詳細カスタムモード");
             }
         } else if (cvec_preset_.kind == VerifiedModelKind::AlreadyAbliterated) {
-            set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（シンプル設定は通常版専用・カスタムGGUF指定のみ可）");
+            set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（通常版モデルの選択を推奨・カスタムGGUFのみ可）");
         } else {
             set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（シンプル設定対象外・カスタムGGUF指定必須）");
         }
@@ -1168,7 +1187,11 @@ private:
         auto short_dir = [](const fs::path& p) -> std::wstring {
             return p.empty() ? L"未検出" : p.parent_path().filename().wstring();
         };
-        std::wstring pack_tag = env_.has_model_pack ? (L"OK(" + env_.model_pack_path.filename().wstring() + L")") : L"未検出";
+        const std::wstring pack_display =
+            env_.has_model_pack
+                ? utf8_to_wide(format_pack_display_label(env_.model_pack_path, cfg_.native_gguf))
+                : L"未検出";
+        std::wstring pack_tag = env_.has_model_pack ? (L"OK(" + pack_display + L")") : L"未検出";
         std::wstring eng_tag  = env_.has_engine_exe ? (L"OK(" + short_dir(env_.engine_exe) + L")") : L"未検出";
         std::wstring srv_tag  = env_.has_server_py ? (L"OK(" + env_.serve_pythonpath.filename().wstring() + L")") : L"未検出";
         std::wstring gguf_tag = cfg_.native_gguf.empty() ? L"-" : (env_.has_native_gguf ? L"OK" : L"未検出");
@@ -1184,6 +1207,7 @@ private:
         detail += L"Python .venv: " + (env_.has_venv_python ? env_.python_exe.wstring() : L"未検出") + L"\r\n";
         detail += L"Serve Layer : " + (env_.has_server_py ? env_.server_py.wstring() : L"未検出") + L"\r\n";
         detail += L"Models Root : " + resolve_models_root(prefs_, root_dir_).wstring() + L"\r\n";
+        detail += L"Model       : " + pack_display + L"\r\n";
         detail += L"Model Pack  : " + (env_.has_model_pack ? env_.model_pack_path.wstring() : L"未検出 (" + utf8_to_wide(cfg_.pack_dir) + L")") + L"\r\n";
         detail += L"Native GGUF : " + (env_.has_native_gguf ? env_.native_gguf_path.wstring() : (cfg_.native_gguf.empty() ? L"-" : L"未検出")) + L"\r\n";
         detail += L"Model Class : " + utf8_to_wide(cvec_preset_.model_label) + L"\r\n";
@@ -1421,7 +1445,8 @@ private:
         }
 
         mode_ = RunMode::ServerRunning;
-        std::wstring pack_short = fs::path(utf8_to_wide(eff_cfg.pack_dir)).filename().wstring();
+        std::wstring pack_short =
+            utf8_to_wide(format_pack_display_label(fs::path(utf8_to_wide(eff_cfg.pack_dir)), eff_cfg.native_gguf));
         set_ctrl_text(lbl_status_, L"状態: 起動中... (" + pack_short + L" / PID=" + std::to_wstring(proc_.pid()) + L")");
         append_log_ui(L"[launcher] サーバー起動開始 (黒窓なし / PID=" + std::to_wstring(proc_.pid()) + L")");
         append_log_ui(L"[launcher] Pack=" + pack_short +
@@ -1740,7 +1765,8 @@ private:
                     std::lock_guard<std::mutex> lk(health_mu_);
                     s = latest_health_;
                 }
-                std::wstring pack_short = fs::path(utf8_to_wide(cfg_.pack_dir)).filename().wstring();
+                std::wstring pack_short =
+                    utf8_to_wide(format_pack_display_label(fs::path(utf8_to_wide(cfg_.pack_dir)), cfg_.native_gguf));
                 if (s.reachable && s.loaded) {
                     set_ctrl_text(lbl_status_,
                                   L"状態: 稼働中 (READY) — http://" +

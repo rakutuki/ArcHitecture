@@ -96,8 +96,12 @@ int run_selftest(const fs::path& out_file) {
         RamStatus r64{64ull * kGiB, 96ull * kGiB, 40ull * kGiB};
         if (resolve_memory_profile(MemoryProfile::Auto, r32) != MemoryProfile::LowRam ||
             resolve_memory_profile(MemoryProfile::Auto, r64) != MemoryProfile::Standard ||
-            parse_memory_profile("low-ram") != MemoryProfile::LowRam || !name_is_gyro_m("Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf")) {
-            emit_stdout_utf8("SELFTEST FAIL: memory profile mismatch\n");
+            parse_memory_profile("low-ram") != MemoryProfile::LowRam || !name_is_gyro_m("Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf") ||
+            !name_is_abliterated("iq3_s_abl") ||
+            classify_model_pack(L"ud_iq4_xs").display_name != "UD-IQ4_XS（unsloth）" ||
+            classify_model_pack(L"gsq_rco_iq3_s").display_name != "GSQ-RCO-IQ3_S（ISTA-DASLab）" ||
+            classify_model_pack(L"gyro_m_tq2_0").display_name != "Gyro-M-TQ2_0（agentionai）") {
+            emit_stdout_utf8("SELFTEST FAIL: memory profile or model display mismatch\n");
             return 1;
         }
     }
@@ -134,6 +138,10 @@ int run_check_env(const fs::path& root, const fs::path& cfg_path, const fs::path
     j.set("server_py", JsonValue::make_string(wide_to_utf8(st.server_py.wstring())));
     j.set("has_model_pack", JsonValue::make_bool(st.has_model_pack));
     j.set("model_pack_path", JsonValue::make_string(wide_to_utf8(st.model_pack_path.wstring())));
+    j.set("model_display_name", JsonValue::make_string(
+        st.has_model_pack ? format_pack_display_label(st.model_pack_path, cfg_ok ? cfg.native_gguf : "") : ""));
+    j.set("current_pack_is_abliterated", JsonValue::make_bool(
+        st.has_model_pack && is_abliterated_pack_dir(st.model_pack_path)));
     j.set("has_config_file", JsonValue::make_bool(st.has_config_file));
     j.set("config_file", JsonValue::make_string(wide_to_utf8(st.config_file.wstring())));
     j.set("has_source_tree", JsonValue::make_bool(st.has_source_tree));
@@ -148,6 +156,21 @@ int run_check_env(const fs::path& root, const fs::path& cfg_path, const fs::path
     {
         LauncherPrefs prefs;
         load_launcher_prefs(root, prefs);
+        const fs::path mroot = resolve_models_root(prefs, root);
+        const auto discovered = discover_model_packs(cfg, root, mroot);
+        const auto labels = build_pack_combo_labels(discovered);
+        JsonValue arr = JsonValue::make_array();
+        for (size_t i = 0; i < discovered.size(); ++i) {
+            const ModelPackInfo mi = classify_model_pack(discovered[i]);
+            JsonValue item = JsonValue::make_object();
+            item.set("display_name", JsonValue::make_string(mi.display_name));
+            item.set("combo_label", JsonValue::make_string(labels[i]));
+            item.set("folder", JsonValue::make_string(mi.folder_name));
+            item.set("path", JsonValue::make_string(wide_to_utf8(discovered[i].wstring())));
+            item.set("canonical", JsonValue::make_bool(mi.is_canonical_dir));
+            arr.aval.push_back(std::move(item));
+        }
+        j.set("discovered_packs", std::move(arr));
         const RamDiagnosis rd = classify_ram(st.ram);
         j.set("ram_total_phys_gib", JsonValue::make_double(rd.phys_gib));
         j.set("ram_commit_limit_gib", JsonValue::make_double(rd.commit_gib));
