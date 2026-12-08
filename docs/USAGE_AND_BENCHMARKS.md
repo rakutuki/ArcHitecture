@@ -1,17 +1,17 @@
 <!-- Origin: own (ArcHitecture) -->
 # Usage and Benchmarks
 
-## Target model
+## Target models
 
-Public model: `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`, quantization `IQ3_S`.
+ArcHitecture-core supports three verified model packs for Qwen3.8-Flash-Next:
 
-| File | Size |
-|---|---|
-| IQ3_S shard 1 | about 54.8 GB |
-| IQ3_S shard 2 | about 28.8 GB |
-| `mmproj-Qwen3.8-Flash-Next-BF16.gguf` | about 907.5 MB |
+| Pack | Recommended RAM / Context | Source / Structure | Notes |
+|---|---|---|---|
+| **`UD-IQ4_XS`** | 64 GB / 252K | 4-shard GGUF (~87.24 GiB) + embedded 51B Engram `IQ4_NL` | Highest quality (-21% to -37% PPL vs `IQ3_S`), `experts.bin` 56.24 GiB, 9,330 VRAM slots |
+| **`IQ3_S`** (`download_model.bat` default) | 64 GB / 252K | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (2 shards: ~54.8 GB + ~28.8 GB) | Fast & compact, 11,513-11,520 VRAM slots |
+| **`Gyro-M`** (`ArcHitecture-L`) | **32 GB** / **128K default** | Single GGUF (`TQ2_T` + Hadamard + embedded 51B Engram `Q8_0`, 85.65 GiB) | Requires Windows page file >= 32 GB, `experts.bin` 29.88 GiB, 18,966 VRAM slots |
 
-Make sure the disk has enough free space for both shards plus the generated pack before you start.
+Vision uses `mmproj-Qwen3.8-Flash-Next-BF16.gguf` (~907.5 MB), automatically converted to `Q8_0` for CPU Vision (`architec-vision.exe`). Make sure the disk has enough free space for the downloaded shards plus the generated pack before you start.
 
 ## Get the model
 
@@ -23,13 +23,23 @@ It runs `tools\prepare_model.py` (with `.venv\Scripts\python.exe`, or the system
 
 1. downloads the two `IQ3_S` shards and the `mmproj` file into `data\models\`;
 2. generates the model pack in `data\packs\iq3_s\`;
-3. converts `mmproj` from BF16 to `Q8_0` for Zen 5 AVX-512 VNNI (Vision), written to `data\models\mmproj-Qwen3.8-Flash-Next-Q8_0.gguf`;
+3. converts `mmproj` from BF16 to `Q8_0` for `architec-vision.exe`, written to `data\models\mmproj-Qwen3.8-Flash-Next-Q8_0.gguf`;
 4. generates the initial expert profile at `data\expert-profile.bin`;
 5. writes `config\architec.json`.
 
-Extra arguments are passed through to `prepare_model.py` (`download_model.bat --help` lists them).
+For `UD-IQ4_XS` (N-shard GGUF) or `Gyro-M` (`TQ2_T` + `prism.hadamard`), build the pack directly with `tools\build_pack.py` (which writes `native_experts.txt` v5 + `hadamard.txt` when applicable). Extra arguments are passed through to `prepare_model.py` (`download_model.bat --help` lists them).
 
-## Start the server
+## Start the server (GUI launcher or `.bat`)
+
+### Option A: Pure Win32 GUI Launcher (`architec-launcher.exe`)
+
+Run `bin\architec-launcher.exe` (or `build\architec-launcher.exe` after a local build). It provides:
+- environment diagnostics (oneAPI / CMake / Ninja / Python `.venv` / RAM & commit-limit check);
+- in-app build (`generic-x86_64-v3` or `zen5-b70-native`) if binaries are not yet built;
+- pack selection (`UD-IQ4_XS` / `IQ3_S` / `Gyro-M` auto-sync), memory profile (`Auto` / `Standard 64 GB` / `ArcHitecture-L 32 GB`), Bind IP/Port, context length, optional Language Guard / Runtime Control Vector toggles (both default OFF), and live log viewer with automatic `keepwarm` filtering;
+- graceful shutdown via Win32 Named Event + Job Object (0 orphan processes) and full compatibility with `start.bat` / `START-HERE*.bat`.
+
+### Option B: CLI / Batch (`start.bat`)
 
 ```bat
 start.bat
@@ -85,6 +95,13 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 Vision needs the `vision` block in the config and `bin\architec-vision.exe`.
 
+## Optional runtime controls (default OFF)
+
+Both controls are **OFF by default** (0-ULP identical output, +0 B resident VRAM, and 0 overhead when OFF) and report their state under `/metrics` -> `runtime_control`:
+
+- **Language Guard**: Dynamically suppresses stray non-JIS CJK/Hangul tokens during Japanese generation while preserving JIS X 0213:2004, code blocks, quotes, and automatically releasing on multilingual prompts. Controllable via GUI, CLI/config, or per-request API fields; hard-disabled via `ARCHI_LANG_GUARD=0`.
+- **Runtime Control Vector**: Applies 41-layer orthogonal projection with continuous per-request scale (`cvec_scale` / `control_vector`). No `.gguf` control vectors are bundled — supply your own local `.gguf` via CLI/config/GUI; hard-disabled via `STRATA_CVEC_ENABLE=0` or `ARCHI_CVEC_ENABLE=0`.
+
 ## Configuration: `config/architec.example.json`
 
 `download_model.bat` generates `config\architec.json` from this shape (the generated file is git-ignored). All paths are relative to the repository root.
@@ -119,27 +136,31 @@ JSON has no comments, so keys starting with `_comment` are ignored notes.
 | `ARCHI_PROMPT_CACHE_VERIFY` | `1` verifies the prompt cache |
 | `STRATA_VISION_SYNC_STARTUP` | `1` loads the vision runner synchronously at startup |
 | `ONEAPI_ROOT` | Location of oneAPI used by `build.bat` and `start.bat` |
-| `ARCHI_LOW_RAM_PROFILE` | `1` forces `low-ram-32g` (`pin_budget=1.0 GiB`, `os_headroom=6.5 GiB`, `trim_ws=true`); `0` forces `standard` (unset = auto on `<= 40 GiB` physical RAM) |
-| `STRATA_ARENA_PIN_BUDGET_GIB` | Overrides host arena pin budget in GiB (e.g. `0` for maximum 32 GB RAM headroom) |
+| `ARCHI_LANG_GUARD` | `0` hard-disables Language Guard (Kill-Switch) |
+| `STRATA_CVEC_ENABLE` / `ARCHI_CVEC_ENABLE` | `0` hard-disables Runtime Control Vector loading and execution (Kill-Switch) |
+| `ARCHI_FORCE_AVX2` | `1` forces pure AVX2 CPU paths (disables AVX-512 / AVX-VNNI dispatch for testing) |
+| `ARCHI_FORCE_GENERIC_GPU` | `1` forces generic dynamic-probe GPU startup path (Arc Pro B65 compatibility mode) |
+| `ARCHI_LOW_RAM_PROFILE` | `1` forces `low-ram-32g` (`pin_budget=0.0 GiB`, `os_headroom=6.5 GiB`, `trim_ws=true`); `0` forces `standard` (unset = auto on `<= 40 GiB` physical RAM) |
+| `STRATA_ARENA_PIN_BUDGET_GIB` | Overrides host arena pin budget in GiB (e.g. `1.0` to pin 1 GiB on low-RAM) |
 | `STRATA_ARENA_OS_HEADROOM_GIB` | Overrides OS headroom target in GiB |
 | `STRATA_ARENA_TRIM_WS` | `1` enables working-set trimming before async pin; `0` disables |
 
 ## Reproducing the benchmarks
 
-Reference platform: Windows 11 24H2, AMD Zen 5 16C/32T, Intel Arc Pro B70 32 GB, 64 GB DDR5-5600, Intel oneAPI 2026.
+Reference platform: Windows 11 24H2, AMD Zen 5 16C/32T, Intel Arc Pro B70 32 GB, 64 GB DDR5-5600, Intel oneAPI 2026 (`generic-x86_64-v3` default preset).
 
-1. Build with `build.bat --test` (expect 30/30 tests passing and an `architec.exe` of 29,786,624 B).
-2. Run `download_model.bat`, then `start.bat`; warm startup should be about 4.2-4.3 s.
+1. Build with `build.bat --test` (expect 36/36 CTest passing on x86-64-v3 and ~28.50 MiB `architec.exe`, ~297.0 KiB `architec-vision.exe`, ~0.753 MiB `architec-launcher.exe`).
+2. Run `download_model.bat`, then `start.bat` (or launch `architec-launcher.exe`); warm startup should be about 4.2-4.7 s.
 3. Send a 32K-token and a 252K-token prompt with `spec=4`, `kv=int8`, and read the timings: cold prefill and decode throughput.
-4. Close other GPU and memory-heavy applications first; the reference runs keep about 1,030 MiB of VRAM free and peak at about 37.0 GiB Private RAM.
+4. Close other GPU and memory-heavy applications first; the reference runs keep about 1,030-1,101 MiB of VRAM free and peak at about 36.0-37.0 GiB Private RAM.
 
-Reference results (measured):
+Reference results (measured, `generic-x86_64-v3` single binary):
 
-| Metric | 32K | 252K |
+| Metric | `UD-IQ4_XS` (32K / 252K) | `IQ3_S` (32K / 252K) |
 |---|---|---|
-| Cold prefill | 12.85 s | 83.19 s |
-| Decode | 82.3 tok/s (E2E), 102.8 tok/s (live server guard) | about 77-80 tok/s |
-| Own-kernel GPU share (`R_all`) | 97.0% | 98.4% |
+| Cold prefill | 13.77 s / 86.48 s | 12.85 s / 83.19 s |
+| Decode | 81.8 tok/s / 76.8 tok/s (live guard ~85-95 tok/s) | 82.3 tok/s / 77-80 tok/s (live guard ~103 tok/s) |
+| Own-kernel GPU share (`R_all`) | 97.0% / 98.3% | 97.0% / 98.4% |
 
 Vision runner: startup 48.74 ms; idle Private RAM 7.3 MiB; 295.2 MiB after 5 images; encode 200.4 ms (256x256) and 875.5 ms (640x480).
 
@@ -151,9 +172,9 @@ Decode speed varies with the speculative acceptance rate, so repeat the run seve
 
 ### Prerequisites & recommended pack
 
-- **Windows page file**: Configure **>= 32 GB** (total commit limit `>= 56 GiB`). If commit limit is below 56 GiB on a `<= 40 GiB` RAM host, both `architec.exe` and `architec-launcher.exe` v1.4.0 emit a pagefile warning.
+- **Windows page file**: Configure **>= 32 GB** (total commit limit `>= 56 GiB`). If commit limit is below 56 GiB, both `architec.exe` and `architec-launcher.exe` emit a pagefile warning.
 - **Model pack (`Gyro-M`)**: Single GGUF (`Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf`, 85.65 GiB, APR Trellis `TQ2_T (144)` + Hadamard rotation + 51B Engram `Q8_0`). Build the pack with `tools/build_pack.py` (supports `TQ2_T` + `prism.hadamard` -> `native_experts.txt` v5 + `hadamard.txt`, generating `experts.bin` 29.88 GiB and `dense.bin` 1.38 GiB).
-- **Default settings**: When physical RAM `<= 40 GiB`, `architec.exe` activates `memory profile=low-ram-32g` (`pin_budget_gib=1.0`, `os_headroom_gib=6.5`, `trim_ws=true`), and `architec-launcher.exe` v1.4.0 defaults to **`--max-context 131072` (128K)** and `--conversation-cache-mib 512`.
+- **Default settings**: When physical RAM `<= 40 GiB`, `architec.exe` activates `memory profile=low-ram-32g` (`pin_budget_gib=0.0`, `os_headroom_gib=6.5`, `trim_ws=true`), and `architec-launcher.exe` defaults to **`--max-context 131072` (128K)** and `--conversation-cache-mib 512`.
 
 ### Measured 32 GB balloon-simulated benchmarks (Gyro-M)
 
@@ -161,12 +182,12 @@ Measured on Windows 11 24H2 with a 29.58 GiB `VirtualLock`-pinned memory balloon
 
 | Arm / Context | Config (`pin` / `conv-cache`) | Verdict | Emergency Release | Min Avail RAM | Virtual 32G Commit | WDDM Shared Peak | Expert Slots / Min VRAM | 4K Decode Floor | Long Decode Floor | Long TTFT Floor |
 |---|---|---|---|---|---|---|---|---|---|---|
-| `128k-auto-c512` (default) | `1.0 GiB` / `512 MiB` | **PASS** | `False` | `2.001 GiB` | `40.590 GiB` | `1.997 GiB` | `18,966` / `980 MiB` | `79.07 tok/s` | **`70.57 tok/s`** (83K, 86.3%) | `41.56 s` |
-| `128k-auto-c1024` | `1.0 GiB` / `1024 MiB` | **PASS** | `False` | `2.104 GiB` | `40.632 GiB` | `2.120 GiB` | `18,966` / `980 MiB` | `75.91 tok/s` | **`68.72 tok/s`** (83K, 84.0%) | `41.91 s` |
-| `128k-pin0-c512` | `0.0 GiB` / `512 MiB` | **PASS** | `False` | **`2.623 GiB`** | `40.714 GiB` | `2.118 GiB` | `18,966` / `980 MiB` | **`80.36 tok/s`** | **`74.01 tok/s`** (83K, 90.5%) | `40.97 s` |
+| **`128k-pin0-c512`** (v1.1.0 default) | `0.0 GiB` / `512 MiB` | **PASS** | `False` | **`2.623 GiB`** | `40.714 GiB` | **`2.118 GiB`** | `18,966` / `980 MiB` | **`80.36 tok/s`** | **`74.01 tok/s`** (83K, **90.5%**) | `40.97 s` |
+| `128k-auto-c512` | `1.0 GiB` / `512 MiB` | **PASS** | `False` | `2.001 GiB` | `40.590 GiB` | `1.997 GiB` | `18,966` / `980 MiB` | `79.07 tok/s` | `70.57 tok/s` (83K, 86.3%) | `41.56 s` |
+| `128k-auto-c1024` | `1.0 GiB` / `1024 MiB` | **PASS** | `False` | `2.104 GiB` | `40.632 GiB` | `2.120 GiB` | `18,966` / `980 MiB` | `75.91 tok/s` | `68.72 tok/s` (83K, 84.0%) | `41.91 s` |
 | `252k-auto-c512` (experimental) | `1.0 GiB` / `512 MiB` | **LIMIT** | `True` (at 125.2 s) | `1.290 GiB` | `40.380 GiB` | n/a | `17,308` / `391 MiB` | `72.71 tok/s` | `69.97-71.63 tok/s` (227K x2) | `83.77-84.99 s` |
 
-All three 128K arms passed `smoke 5/5` in `5.45-5.70 s` with 0 crashes and 0 legacy `strata:` log lines. On 252K, single 227K-token turns succeeded (100% cache hit rate, RAM gate streamed 4.1 GiB conversation snapshots to disk), but physical RAM fell to `1.290 GiB` with `6.52M` page faults; **128K is therefore the official default on 32 GB RAM, and 64 GB RAM is recommended for sustained 252K sessions**.
+All three 128K arms passed `smoke 5/5` in `5.45-5.70 s` with 0 crashes and 0 legacy `strata:` log lines. Because `pin=0.0 GiB` achieved both the highest physical RAM headroom (`2.623 GiB`) and highest 83K decode throughput (`74.01 tok/s`, 90.5% of 64 GB baseline), `v1.1.0` sets `pin_budget_gib=0.0` as the `low-ram-32g` default. On 252K, single 227K-token turns succeeded (100% cache hit rate, RAM gate streamed 4.1 GiB conversation snapshots to disk), but physical RAM fell to `1.290 GiB` with `6.52M` page faults under `pin=1.0`; **128K is therefore the official default on 32 GB RAM, and 64 GB RAM is recommended for sustained 252K sessions**.
 
 ## Known limitations
 

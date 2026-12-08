@@ -1,7 +1,7 @@
 <!-- Origin: own (ArcHitecture) -->
 # Build Guide
 
-ArcHitecture-core is self-contained and dual-licensed (`LGPL-3.0-or-later AND MIT`, see `LICENSE`). It builds fully offline: no network access, `FetchContent` or `third_party/` is involved. Reference build: 89.05 s for `architec.exe` on Windows 11 24H2 with an AMD Zen 5 16C/32T CPU, Intel oneAPI 2026 `icx` and Ninja.
+ArcHitecture-core is self-contained and dual-licensed (`LGPL-3.0-or-later AND MIT`, see `LICENSE`). It builds fully offline: no network access, `FetchContent` or `third_party/` is involved. Reference build: 93.47 s for `architec.exe` (`generic-x86_64-v3`) on Windows 11 24H2 with an AMD Zen 5 16C/32T CPU, Intel oneAPI 2026 `icx` and Ninja.
 
 ## Prerequisites
 
@@ -51,7 +51,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -
 cmake --build build --parallel
 ```
 
-Outputs include `architec.exe` (`architec-core-1.0.0`), `architec-vision.exe` (`architec-vision-core-1.0.0`), and `architec-launcher.exe` (`architec-launcher-1.0.0`, pure C++20 + Win32 GUI launcher, zero external DLLs, compatible with `start.bat` / `START-HERE*.bat`). Expected sizes: ~28.5 MiB (`architec.exe`), ~278 KiB (`architec-vision.exe`), and ~0.5 MiB (`architec-launcher.exe`). `architec-vision.exe` alone builds in about 3.66 s.
+Outputs include `architec.exe` (`architec-core-1.1.0`), `architec-vision.exe` (`architec-vision-core-1.1.0`), and `architec-launcher.exe` (`architec-launcher-1.1.0`, pure C++20 + Win32 GUI launcher, zero external DLLs, compatible with `start.bat` / `START-HERE*.bat`). Expected sizes: ~28.50 MiB (`architec.exe`), ~297.0 KiB (`architec-vision.exe`), and ~0.753 MiB (`architec-launcher.exe`). `architec-vision.exe` alone builds in about 3.66 s.
 
 CMake options: `ARCHI_CPU_TARGET` (`generic-x86_64-v3` default, or `zen5-b70-native`), `ARCHI_BUILD_TESTS` (default ON), `ARCHI_BUILD_LAUNCHER` (default ON on Windows), `ARCHI_WERROR` (default OFF).
 

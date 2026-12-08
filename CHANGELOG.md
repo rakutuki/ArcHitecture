@@ -3,6 +3,32 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.1.0] - 2026-12-08
+
+Major feature and hardware-reach release unifying `architec.exe` (`architec-core-1.1.0`), `architec-vision.exe` (`architec-vision-core-1.1.0`), and `architec-launcher.exe` (`architec-launcher-1.1.0`) under a single `generic-x86_64-v3` binary with zero external dependencies and zero bundled DLLs.
+
+### Added
+- **ArcHitecture-H (generic x86-64-v3 + Arc Pro B70 / B65 compatibility)**:
+  - Default `generic-x86_64-v3` CMake preset (`CMakePresets.json`) with runtime CPUID/XCR0 dispatch for AVX-512, AVX-VNNI, and AVX2 across both `architec.exe` (separated AVX-512 NT copy TU) and `architec-vision.exe` (3-ISA TU separation). `zen5-b70-native` preset remains available.
+  - Dynamic GPU probe path (`ARCHI_FORCE_GENERIC_GPU=1`) and Intel Arc Pro B65 (32 GB) compatibility design.
+  - Static ISA audit tool `tools/audit_avx512_isa.py` and dispatch unit suite `tests/archi_h_dispatch_test.cpp`.
+- **ArcHitecture-L (32 GB RAM Low-DRAM Profile & `Gyro-M` pack)**:
+  - Automatic low-RAM detection (`own/memory/low_ram_profile_b70.hpp`, `ullTotalPhys <= 40 GiB`) activating `memory profile=low-ram-32g` (`pin_budget_gib=0.0`, `os_headroom_gib=6.5`, `trim_ws=true`; overridable via `ARCHI_LOW_RAM_PROFILE` / `STRATA_ARENA_PIN_BUDGET_GIB`) plus Windows commit-limit (`< 56 GiB`) pagefile warning.
+  - Full `tools/build_pack.py` integration for APR Trellis `TQ2_T (144)` + `prism.hadamard` (`native_experts.txt` v5 + `hadamard.txt`) supporting the `Gyro-M` pack (128K default verified PASS on 32 GB balloon simulation at up to 74.01 tok/s 83K decode floor, 90.5% of 64 GB baseline).
+- **Pure Win32 GUI Launcher (`architec-launcher.exe`, MIT)**:
+  - Native C++20 + Win32 GUI launcher (0 external DLLs, 0 GPU DLLs, Dark/Light themes, 3-tab UI) with environment & RAM/commit diagnostics, in-app CMake/Ninja/oneAPI build, pack auto-sync (`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`), memory profile selector, live log viewer with automatic `keepwarm` filtering, and graceful Named Event + Job Object shutdown; fully compatible with `.bat` scripts.
+- **`UD-IQ4_XS` 4-shard pack support**:
+  - N-shard `tools/build_pack.py` support and automatic 4-shard `--ple-gguf` sync for Qwen3.8-Flash-Next `UD-IQ4_XS` + embedded 51B Engram `IQ4_NL` (-21% to -37% PPL vs `IQ3_S`).
+- **Optional Runtime Controls (both default OFF, 0-ULP / +0 B VRAM / 0 overhead when OFF)**:
+  - Unified 64 B host-mapped USM runtime control contract (`own/runtime/runtime_control_b70.hpp`) and `/metrics` `runtime_control` telemetry.
+  - **Language Guard** (`own/runtime/lang_guard_b70.hpp`, `own/serve/lang_guard.py`, Kill-Switch `ARCHI_LANG_GUARD=0`): dynamic soft logit bias preserving JIS X 0213:2004, code blocks, quotes, and automatic multilingual release.
+  - **Runtime Control Vector** (`own/kernels/cvec_b70.hpp`, `own/serve/control_vector.py`, Kill-Switch `STRATA_CVEC_ENABLE=0` / `ARCHI_CVEC_ENABLE=0`): 41-layer zero-barrier `apply_2560_sg32` orthogonal projection with continuous per-request scale (bring-your-own GGUF; 0 `.gguf` files bundled).
+
+### Changed
+- Unified engine and serve log prefixes from `strata:` to `architec:` / `[architec]` while preserving `STRATA_*` environment variable compatibility.
+- Unified binary version strings to `architec-core-1.1.0`, `architec-vision-core-1.1.0`, and `architec-launcher-1.1.0`.
+- Updated `README.md`, `README.ja.md`, `docs/BUILD.md`, and `docs/USAGE_AND_BENCHMARKS.md` to reflect `v1.1.0` capabilities, hardware matrix, and benchmarks.
+
 ## [1.0.0] - 2026-12-06
 
 First public release: a standalone, self-contained LLM inference engine for AMD Zen 5 + Intel Arc Pro B70 on Windows 11, re-structured from Strata (MIT) and XeStrata (LGPL-3.0-or-later) with most components replaced by independent implementations.

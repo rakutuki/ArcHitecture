@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "architec-vision-core-1.0.0";
+constexpr const char* kVersion = "architec-vision-core-1.1.0";
 
 // ArcHitecture-H: the CPU kernel tier chosen at run time (avx512 | avxvnni | avx2); stderr only, never part of the protocol.
 const char* isa_name() {

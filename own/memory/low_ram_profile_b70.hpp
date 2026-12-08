@@ -80,7 +80,7 @@ inline LowRamProfile resolve_low_ram_profile(const MemProbe& probe, EnvGetter en
     else if (ov != nullptr && ov[0] == '0') low = false;
     r.low_ram = low;
     if (low) {
-        r.pin_budget_gib = 1.0;
+        r.pin_budget_gib = 0.0;
         r.os_headroom_gib = 6.5;
         r.trim_mode = 1;
     }

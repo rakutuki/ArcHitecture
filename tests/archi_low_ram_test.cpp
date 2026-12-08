@@ -23,7 +23,7 @@ int main() {
     // auto-detect
     g_env.clear();
     auto p = resolve_low_ram_profile(probe(32, 64), fake_env);
-    CHECK(p.low_ram && approx(p.pin_budget_gib, 1.0) && approx(p.os_headroom_gib, 6.5) && p.trim_mode == 1);
+    CHECK(p.low_ram && approx(p.pin_budget_gib, 0.0) && approx(p.os_headroom_gib, 6.5) && p.trim_mode == 1);
     p = resolve_low_ram_profile(probe(64, 96), fake_env);
     CHECK(!p.low_ram && approx(p.pin_budget_gib, 12.0) && approx(p.os_headroom_gib, 12.0) && p.trim_mode == -1);
     CHECK(!p.commit_warning);
@@ -38,12 +38,15 @@ int main() {
     // forced
     g_env["ARCHI_LOW_RAM_PROFILE"] = "1";
     p = resolve_low_ram_profile(probe(64, 96), fake_env);
-    CHECK(p.low_ram && approx(p.pin_budget_gib, 1.0));
+    CHECK(p.low_ram && approx(p.pin_budget_gib, 0.0));
     g_env["ARCHI_LOW_RAM_PROFILE"] = "0";
     p = resolve_low_ram_profile(probe(32, 64), fake_env);
     CHECK(!p.low_ram && approx(p.pin_budget_gib, 12.0) && approx(p.os_headroom_gib, 12.0) && p.trim_mode == -1);
-    // explicit precedence
+    // explicit precedence (including explicit pin=1.0 override on low-RAM)
     g_env.clear();
+    g_env["STRATA_ARENA_PIN_BUDGET_GIB"] = "1.0";
+    p = resolve_low_ram_profile(probe(32, 64), fake_env);
+    CHECK(p.low_ram && approx(p.pin_budget_gib, 1.0));
     g_env["STRATA_ARENA_PIN_BUDGET_GIB"] = "0.5";
     g_env["STRATA_ARENA_OS_HEADROOM_GIB"] = "9";
     g_env["STRATA_ARENA_TRIM_WS"] = "0";
@@ -74,7 +77,7 @@ int main() {
     CHECK(d.rfind("architec:", 0) == 0 && w.rfind("architec:", 0) == 0);
     CHECK(d.find("strata:") == std::string::npos && w.find("strata:") == std::string::npos);
     CHECK(d.find("low-ram-32g") != std::string::npos && d.find("total_phys_gib=32.00") != std::string::npos &&
-          d.find("commit_limit_gib=40.00") != std::string::npos && d.find("pin_budget_gib=1.00") != std::string::npos &&
+          d.find("commit_limit_gib=40.00") != std::string::npos && d.find("pin_budget_gib=0.00") != std::string::npos &&
           d.find("os_headroom_gib=6.50") != std::string::npos && d.find("trim_ws=true") != std::string::npos);
     p = resolve_low_ram_profile(probe(64, 96), fake_env);
     CHECK(format_low_ram_diagnostic(p).find("profile=standard") != std::string::npos);
