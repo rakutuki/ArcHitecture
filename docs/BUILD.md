@@ -61,12 +61,12 @@ CMake options: `ARCHI_CPU_TARGET` (`generic-x86_64-v3` default, or `zen5-b70-nat
 ctest --test-dir build --output-on-failure
 ```
 
-The self-contained suite has 30 tests, all self-contained, and all must pass (for example `archi_zero_deps_test` 5,492/5,492 and `archi_vision_test` 775/775 on Zen 5). GPU tests need the Arc Pro B70.
+The self-contained suite has 36 tests, all self-contained, and all must pass (for example `archi_zero_deps_test` 5,492/5,492, `archi_vision_test` 775/775, and `archi_launcher_test` 411/411 on Zen 5). GPU tests need the Arc Pro B70.
 
 ## Audit
 
 ```bat
-python tools\audit_zero_deps.py --binary build\architec.exe --binary build\architec-vision.exe
+python tools\audit_zero_deps.py --binary build\architec.exe --binary build\architec-vision.exe --binary build\architec-launcher.exe
 ```
 
 The script checks the self-contained (dual-licensed, `LGPL-3.0-or-later AND MIT`) and zero-external-dependency gates (sources, history, CMake, notices, Origin tags, and the PE import tables of the given binaries). All gates must report `pass`. `--json-out <file>` writes a machine-readable report.
@@ -74,7 +74,7 @@ The script checks the self-contained (dual-licensed, `LGPL-3.0-or-later AND MIT`
 ## Release packaging
 
 1. Run the full build, the tests and the audit above on a clean checkout.
-2. Create `dist\` with `bin\architec.exe`, `bin\architec-vision.exe`, `config\architec.example.json`, `own\`, `tools\`, `requirements.txt`, the four `.bat` scripts, `LICENSE`, `COPYING`, `COPYING.LESSER`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `CHANGELOG.md` and `docs\`.
+2. Create `dist\` with `bin\architec.exe`, `bin\architec-vision.exe`, `bin\architec-launcher.exe`, `config\architec.example.json`, `own\`, `tools\`, `requirements.txt`, the four `.bat` scripts, `LICENSE`, `COPYING`, `COPYING.LESSER`, `NOTICE`, `THIRD_PARTY_NOTICES.md`, `CHANGELOG.md` and `docs\`.
 3. Zip `dist\`. A user who unpacks it runs `setup.bat` and `start.bat`; `setup.bat` skips the build because `bin\architec.exe` exists.
 
 Do not put models (`*.gguf`), `data\`, `.venv\` or `config\architec.json` into the archive.
@@ -82,7 +82,7 @@ Do not put models (`*.gguf`), `data\`, `.venv\` or `config\architec.json` into t
 The packaging tool `tools\package_release.py` does steps 2 and 3 as a reproducible, checksummed build:
 
 ```bat
-python tools\package_release.py --build-dir build --out-dir dist --version v1.0.0
+python tools\package_release.py --build-dir build --out-dir dist --version v1.1.0
 python tools\package_release.py --out-dir dist --verify
 ```
 

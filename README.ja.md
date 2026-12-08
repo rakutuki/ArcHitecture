@@ -90,7 +90,7 @@ start.bat
 
 測定環境: Windows 11 24H2、AMD Zen 5（16C/32T）、Intel Arc Pro B70 32 GB、64 GB DDR5-5600、Intel oneAPI 2026 `icx` ＋ Ninja（`generic-x86_64-v3` 単一バイナリ）。
 
-**バイナリ（v1.1.0；サイズはリリース直前 M31B 基準値・リリースビルド時に再照合）**
+**バイナリ（v1.1.0；リリースビルド実測検証済み）**
 
 | 項目 | `architec.exe` | `architec-vision.exe` | `architec-launcher.exe` |
 |---|---|---|---|
