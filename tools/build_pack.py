@@ -11,7 +11,8 @@ Pure standard library (numpy is used for fast F32/Q8_0 -> BF16/F16/Q8_0 conversi
 Formats written (see own/memory/weight_table_b70.hpp, own/weights/expert_layout_b70.hpp,
 own/runtime/expert_profile_io.hpp):
   index.txt            19-column rows, header "# align 64 pool <bytes> tensors <n>"
-  native_experts.txt   "# strata native experts v4: ..." then one line per layer
+  native_experts.txt   "# strata native experts v4|v5: ..." then one line per layer
+  hadamard.txt         "# strata hadamard v1: ..." / "block B" / "signs W v..." / "layer L g u d" (only with prism.hadamard.*)
   profile              "STRP" | <5I version n_layers n_expert slots n_ranked | n_ranked x <2H | n_layers*n_expert x <i
 """
 import argparse
@@ -37,8 +38,10 @@ _GEOM = {
     10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292),
     16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82),
     23: (256, 136), 24: (1, 1), 29: (256, 56), 30: (1, 2), 34: (256, 54), 35: (256, 66), 42: (64, 18),
+    143: (128, 28), 144: (128, 34), 145: (128, 26), 146: (128, 30),  # APR Trellis (PTQ1_0 / TQ2_T / TQK6 / TQK7)
 }
 T_F32, T_F16, T_Q8_0, T_BF16 = 0, 1, 8, 30
+T_Q2_0 = 42
 
 
 def block_geometry(t):
@@ -334,8 +337,86 @@ def _write_dense(shards, out_dir):
     return rows, conv, cur
 
 
+def _is_pow2(v):
+    return isinstance(v, int) and v > 0 and v & (v - 1) == 0
+
+
+def hadamard_spec(meta, layers, n_embd, n_ff):
+    """prism.hadamard.* -> text of hadamard.txt, or None when the model has no prism.hadamard.version.
+
+    `layers` is a list (index = layer) of (gate_type, up_type, down_type).  Raises ValueError for anything the engine
+    cannot apply (a folded weight run unrotated computes plausible garbage).  Parser spec:
+    own/kernels/hadamard_cpu_b70.hpp; validation follows ArcHitecture-engine-m2 tools/iq_pack.py hadamard_spec.
+    """
+    if "prism.hadamard.version" not in meta:
+        return None
+    if meta["prism.hadamard.version"] != 1:
+        raise ValueError("unsupported prism.hadamard.version %r" % (meta["prism.hadamard.version"],))
+    block = meta.get("prism.hadamard.block_size")
+    if not _is_pow2(block) or not 2 <= block <= 4096:
+        raise ValueError("invalid prism.hadamard.block_size %r (need a power of two in 2..4096)" % (block,))
+    if meta.get("prism.hadamard.transform") != "normalized-sylvester-walsh-hadamard":
+        raise ValueError("unsupported prism.hadamard.transform %r" % (meta.get("prism.hadamard.transform"),))
+    if meta.get("prism.hadamard.axis") != "input-last-dimension":
+        raise ValueError("unsupported prism.hadamard.axis %r" % (meta.get("prism.hadamard.axis"),))
+    mode = meta.get("prism.hadamard.sign_mode")
+    if mode not in ("identity", "explicit"):
+        raise ValueError("unsupported prism.hadamard.sign_mode %r" % (mode,))
+    inv = meta.get("prism.hadamard.inverse_weight_names")
+    if inv:
+        raise ValueError("prism.hadamard.inverse_weight_names (a rotated token embedding) is not supported: %s"
+                         % ", ".join(str(x) for x in inv[:4]))
+    names = meta.get("prism.hadamard.weight_names") or []
+    if not names:
+        raise ValueError("prism.hadamard.weight_names is empty")
+    n_layers = len(layers)
+    roles = [0] * n_layers
+    for name in names:
+        m = _EXPS_RE.match(str(name))
+        if not m or int(m.group(1)) >= n_layers:
+            raise ValueError("prism.hadamard folds %s; only blk.N.ffn_{gate,up,down}_exps.weight of the packed layers "
+                             "can be rotated" % (name,))
+        bit = {"gate": 1, "up": 2, "down": 4}[m.group(2)]
+        li = int(m.group(1))
+        if roles[li] & bit:
+            raise ValueError("duplicate prism.hadamard weight %s" % (name,))
+        roles[li] |= bit
+    for li, r in enumerate(roles):
+        if bool(r & 1) != bool(r & 2):
+            raise ValueError("layer %d: prism.hadamard folds only one of gate/up (they share one input)" % li)
+        gt, ut, dt = layers[li]
+        if (r & 3 and T_Q2_0 in (gt, ut)) or (r & 4 and dt == T_Q2_0):
+            raise ValueError("layer %d: a Hadamard-folded Q2_0 (42) expert cannot be rotated by the engine" % li)
+    widths = {n_embd for r in roles if r & 3} | {n_ff for r in roles if r & 4}
+    if any(w % block for w in widths):
+        raise ValueError("prism.hadamard block %d does not divide the expert widths %s" % (block, sorted(widths)))
+    lines = ["# strata hadamard v1: prism.hadamard (normalized-sylvester-walsh-hadamard, input-last-dimension, "
+             "sign_mode %s)" % mode, "block %d" % block]
+    if mode == "explicit":
+        sw = meta.get("prism.hadamard.sign_widths") or []
+        sv = meta.get("prism.hadamard.sign_values") or []
+        if (not sw or not all(isinstance(w, int) and not isinstance(w, bool) for w in sw)
+                or sum(sw) != len(sv) or any(w <= 0 or w % block for w in sw) or len(set(sw)) != len(sw)):
+            raise ValueError("prism.hadamard sign_widths / sign_values are inconsistent")
+        if any(v not in (1, -1) for v in sv):
+            raise ValueError("prism.hadamard sign values must be +1/-1")
+        at, table = 0, {}
+        for w in sw:
+            table[w] = [int(v) for v in sv[at:at + w]]
+            at += w
+        missing = sorted(widths - set(table))
+        if missing:
+            raise ValueError("prism.hadamard has no sign vector for width(s) %s" % missing)
+        for w in sorted(table):
+            lines.append("signs %d %s" % (w, " ".join(str(v) for v in table[w])))
+    for li, r in enumerate(roles):
+        if r:
+            lines.append("layer %d %d %d %d" % (li, r & 1, (r >> 1) & 1, (r >> 2) & 1))
+    return "\n".join(lines) + "\n"
+
+
 def _write_experts(shards, out_dir):
-    """experts.bin + native_experts.txt; returns the experts.bin.src.json dict."""
+    """experts.bin + native_experts.txt (+ hadamard.txt); returns the experts.bin.src.json dict."""
     found = {}  # (layer, role) -> (gguf, tensor)
     for g in shards:
         for t in g.tensors:
@@ -363,6 +444,14 @@ def _write_experts(shards, out_dir):
         if trio[0][1].type != trio[1][1].type:
             raise ValueError("layer %d: gate and up types differ" % l)
         layers.append(trio)
+    n_embd, n_ff = layers[0][0][1].dims[0], layers[0][0][1].dims[1]
+    for l, trio in enumerate(layers):
+        if trio[0][1].dims[:2] != [n_embd, n_ff]:
+            raise ValueError("layer %d: expert widths %s differ from layer 0 (%d, %d)"
+                             % (l, trio[0][1].dims[:2], n_embd, n_ff))
+    # validate Hadamard before the (large) experts.bin copy starts
+    had_text = hadamard_spec(shards[0].kv, [(x[0][1].type, x[1][1].type, x[2][1].type) for x in layers], n_embd, n_ff)
+    version = 5 if had_text is not None else 4
     shard1 = os.path.basename(shards[0].path)
     exp_path = os.path.join(out_dir, "experts.bin")
     h = hashlib.sha256()
@@ -388,11 +477,16 @@ def _write_experts(shards, out_dir):
         for fh in handles.values():
             fh.close()
     with open(os.path.join(out_dir, "native_experts.txt"), "w", newline="\n") as nf:
-        nf.write("# strata native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
-                 "(n_expert %d, total %d)\n" % (n_expert, offset))
+        nf.write("# strata native experts v%d: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
+                 "(n_expert %d, total %d)\n" % (version, n_expert, offset))
         nf.write("\n".join(lines) + "\n")
+    if had_text is not None:
+        with open(os.path.join(out_dir, "hadamard.txt"), "w", newline="\n") as hf:
+            hf.write(had_text)
     return {"file": "experts.bin", "bytes": offset, "sha256": h.hexdigest(), "n_layers": n_layers,
-            "n_expert": n_expert,
+            "n_expert": n_expert, "native_experts_version": version, "hadamard_written": had_text is not None,
+            "n_embd": n_embd, "n_ff": n_ff,
+            "layer_types": [[x[0][1].type, x[1][1].type, x[2][1].type] for x in layers],
             "shards": [{"name": os.path.basename(g.path), "bytes": os.path.getsize(g.path)} for g in shards]}
 
 
@@ -458,7 +552,8 @@ def build_pack(shard1, shard2=None, out_dir=None, *, shards=None, **_unused):
     with open(os.path.join(out_dir, "experts.bin.src.json"), "w", newline="\n") as f:
         json.dump(src, f, indent=1)
     return {"dense_bytes": pool, "tensors": len(rows), "experts_bytes": src["bytes"],
-            "n_layers": src["n_layers"], "n_expert": src["n_expert"], "n_shards": len(parsed)}
+            "n_layers": src["n_layers"], "n_expert": src["n_expert"], "n_shards": len(parsed),
+            "native_experts_version": src["native_experts_version"], "hadamard_written": src["hadamard_written"]}
 
 
 # ---------------------------------------------------------------- expert profile

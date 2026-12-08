@@ -8,7 +8,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <algorithm>
+#include <cstdint>
 #include <iterator>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -419,8 +422,127 @@ inline std::string validate_launcher_config(const LauncherConfig& cfg,
 
 // Launcher-side preferences persisted separately in config/launcher-prefs.json
 // so immutable production configs are never altered.
+// v1.4.0 memory profile (ArcHitecture-L 32 GB low-DRAM mode). Default Auto keeps 64 GB machines
+// bit-identical to v1.3.0 behaviour (no extra environment variables are exported).
+enum class MemoryProfile { Auto, Standard, LowRam };
+
+inline std::string memory_profile_id(MemoryProfile p) {
+    switch (p) {
+        case MemoryProfile::Standard: return "standard";
+        case MemoryProfile::LowRam: return "low-ram";
+        default: return "auto";
+    }
+}
+
+inline MemoryProfile parse_memory_profile(std::string_view s) {
+    const std::string low = to_lower_ascii(s);
+    if (low == "standard" || low == "std" || low == "64" || low == "64gb") return MemoryProfile::Standard;
+    if (low == "low-ram" || low == "low_ram" || low == "lowram" || low == "low" || low == "l" ||
+        low == "32" || low == "32gb" || low == "architec-l") {
+        return MemoryProfile::LowRam;
+    }
+    return MemoryProfile::Auto;
+}
+
+inline const char* memory_profile_label_ja(MemoryProfile p) {
+    switch (p) {
+        case MemoryProfile::Standard: return "標準 (64 GB)";
+        case MemoryProfile::LowRam: return "ArcHitecture-L (32 GB)";
+        default: return "自動 (RAM 容量で判定)";
+    }
+}
+
+// Injectable snapshot of GlobalMemoryStatusEx() (unit-testable without Win32).
+struct RamStatus {
+    std::uint64_t total_phys = 0;       // ullTotalPhys (bytes)
+    std::uint64_t total_page_file = 0;  // ullTotalPageFile (= commit limit: RAM + pagefile, bytes)
+    std::uint64_t avail_phys = 0;       // ullAvailPhys (bytes)
+};
+
+inline constexpr std::uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+inline constexpr std::uint64_t kLowRamThresholdBytes = 40ull * kGiB;   // total_phys <= 40 GiB -> ArcHitecture-L
+inline constexpr std::uint64_t kCommitWarnBytes = 56ull * kGiB;        // commit limit < 56 GiB -> warn
+inline constexpr int kLowRamDefaultContext = 131072;                   // 128K
+inline constexpr const char* kLowRamDefaultConvCacheMib = "512";
+
+struct RamDiagnosis {
+    bool valid = false;
+    double phys_gib = 0.0;
+    double commit_gib = 0.0;
+    MemoryProfile recommended = MemoryProfile::Standard;  // never Auto
+    bool commit_warning = false;
+    std::string recommended_label_ja;
+    std::string summary_ja;  // one line
+    std::string warning_ja;  // empty when no warning
+};
+
+inline RamDiagnosis classify_ram(const RamStatus& ram) {
+    RamDiagnosis d;
+    d.valid = ram.total_phys > 0;
+    d.phys_gib = static_cast<double>(ram.total_phys) / static_cast<double>(kGiB);
+    d.commit_gib = static_cast<double>(ram.total_page_file) / static_cast<double>(kGiB);
+    d.recommended = (d.valid && ram.total_phys <= kLowRamThresholdBytes) ? MemoryProfile::LowRam : MemoryProfile::Standard;
+    d.recommended_label_ja = (d.recommended == MemoryProfile::LowRam) ? "ArcHitecture-L 省 DRAM (32 GB)"
+                                                                       : "ArcHitecture 標準 (64 GB+)";
+    if (!d.valid) {
+        d.summary_ja = "メモリ情報を取得できませんでした (推奨: " + d.recommended_label_ja + ")";
+        return d;
+    }
+    d.commit_warning = (ram.total_page_file < kCommitWarnBytes);
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "物理 RAM: %.1f GiB | コミット上限: %.1f GiB | 推奨: ", d.phys_gib, d.commit_gib);
+    d.summary_ja = std::string(buf) + d.recommended_label_ja;
+    if (d.commit_warning) {
+        std::snprintf(buf, sizeof(buf),
+                      "警告: コミット上限 %.1f GiB が 56 GiB 未満です。Windows のページファイルを 32 GB 以上に設定してください"
+                      " (システムのプロパティ > 詳細設定 > パフォーマンス > 仮想メモリ)。",
+                      d.commit_gib);
+        d.warning_ja = buf;
+    }
+    return d;
+}
+
+// Resolve requested profile to a concrete one (Standard or LowRam). Auto follows total physical RAM.
+inline MemoryProfile resolve_memory_profile(MemoryProfile requested, const RamStatus& ram) {
+    if (requested == MemoryProfile::Standard || requested == MemoryProfile::LowRam) return requested;
+    return classify_ram(ram).recommended;
+}
+
+// Child-process environment: Auto resolved to Standard exports nothing (identical to v1.3.0);
+// explicit Standard exports ARCHI_LOW_RAM_PROFILE=0; LowRam (explicit or auto) exports =1.
+inline void apply_memory_profile_env(std::map<std::wstring, std::wstring>& env_ov,
+                                     MemoryProfile requested,
+                                     const RamStatus& ram) {
+    const MemoryProfile resolved = resolve_memory_profile(requested, ram);
+    if (resolved == MemoryProfile::LowRam) {
+        env_ov[L"ARCHI_LOW_RAM_PROFILE"] = L"1";
+    } else if (requested == MemoryProfile::Standard) {
+        env_ov[L"ARCHI_LOW_RAM_PROFILE"] = L"0";
+    }
+}
+
+// ArcHitecture-L serve defaults: context 128K and --conversation-cache-mib 512.
+// force=true (GUI profile switch): overwrite. force=false (headless/auto): only cap an over-large
+// context and fill a missing cache flag, so explicit user choices (64K via config) survive.
+inline void apply_low_ram_serve_defaults(LauncherConfig& cfg, bool force, std::vector<std::string>* notes_out = nullptr) {
+    if (force ? (cfg.max_context != kLowRamDefaultContext) : (cfg.max_context > kLowRamDefaultContext)) {
+        cfg.max_context = kLowRamDefaultContext;
+        if (notes_out) notes_out->push_back("--max-context -> 131072");
+    }
+    JsonValue* args = cfg.raw_json.find_mut("args");
+    if (!args || !args->is_array()) {
+        args = &cfg.raw_json.set("args", JsonValue::make_array());
+    }
+    const std::string cur = get_arg_flag(*args, "--conversation-cache-mib");
+    if ((force || cur.empty()) && cur != kLowRamDefaultConvCacheMib) {
+        set_arg_flag(*args, "--conversation-cache-mib", kLowRamDefaultConvCacheMib);
+        if (notes_out) notes_out->push_back("--conversation-cache-mib -> 512");
+    }
+}
+
 struct LauncherPrefs {
     std::string models_root;  // Default: <AppRoot>/models when empty
+    MemoryProfile memory_profile = MemoryProfile::Auto;
 };
 
 inline fs::path launcher_prefs_path(const fs::path& root) {
@@ -444,12 +566,14 @@ inline bool load_launcher_prefs(const fs::path& root, LauncherPrefs& prefs) {
     JsonValue doc;
     if (!parse_json(body, doc) || !doc.is_object()) return false;
     if (auto* v = doc.find("models_root")) prefs.models_root = v->as_string("");
+    if (auto* v = doc.find("memory_profile")) prefs.memory_profile = parse_memory_profile(v->as_string("auto"));
     return true;
 }
 
 inline bool save_launcher_prefs(const fs::path& root, const LauncherPrefs& prefs, std::string* err_out = nullptr) {
     JsonValue doc = JsonValue::make_object();
     doc.set("models_root", JsonValue::make_string(prefs.models_root));
+    doc.set("memory_profile", JsonValue::make_string(memory_profile_id(prefs.memory_profile)));
     const std::string text = dump_json(doc, 2);
     fs::path p = launcher_prefs_path(root);
     std::error_code ec;
@@ -699,6 +823,7 @@ inline fs::path find_local_default_cvec_gguf(const fs::path& pack_dir,
 }
 
 // Classify active model pack to decide whether simple (one-click preset) Control Vector mode is available.
+inline bool name_is_gyro_m(std::string_view name);
 inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
                                                       const fs::path& root,
                                                       const fs::path& models_root = {}) {
@@ -731,6 +856,13 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
                 }
             }
         }
+    }
+
+    if (name_is_gyro_m(combined)) {
+        out.kind = VerifiedModelKind::None;
+        out.model_label = "Gyro-M (未検証)";
+        out.eligible = false;
+        return out;
     }
 
     const bool is_abl = (combined.find("abliterat") != std::string::npos ||
@@ -814,6 +946,95 @@ inline bool is_auto_managed_model_name(std::string_view name) {
     return low == "ud-iq4-xs" || low == "iq3-s" || low == "iq3-s43" || low == "default";
 }
 
+// ---- v1.4.0: Gyro-M single-file GGUF pack (embedded 51B Engram PLE Q8_0) ----
+inline bool name_is_gyro_m(std::string_view name) {
+    const std::string low = to_lower_ascii(name);
+    return low.find("gyro_m") != std::string::npos || low.find("gyro-m") != std::string::npos ||
+           low.find("gyrom") != std::string::npos;
+}
+
+struct GyroMPackInfo {
+    bool is_gyro_m = false;
+    bool name_match = false;
+    bool has_v5 = false;        // native_experts.txt declares format v5
+    bool has_hadamard = false;  // hadamard.txt present
+};
+
+inline GyroMPackInfo detect_gyro_m_pack(const fs::path& pdir) {
+    GyroMPackInfo info;
+    if (pdir.empty()) return info;
+    std::error_code ec;
+    info.name_match = name_is_gyro_m(wide_to_utf8(pdir.filename().wstring()));
+    info.has_hadamard = fs::is_regular_file(pdir / L"hadamard.txt", ec);
+    if (fs::is_regular_file(pdir / L"native_experts.txt", ec)) {
+        std::ifstream ifs(pdir / L"native_experts.txt", std::ios::binary);
+        if (ifs) {
+            std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            const std::string low = to_lower_ascii(body);
+            for (const char* k : {"v5", "version 5", "version=5", "version: 5", "version:5", "version5"}) {
+                if (low.find(k) != std::string::npos) {
+                    info.has_v5 = true;
+                    break;
+                }
+            }
+        }
+    }
+    info.is_gyro_m = info.name_match || (info.has_v5 && info.has_hadamard);
+    return info;
+}
+
+// Locate the single Gyro-M .gguf (the only .gguf in its model directory) under candidate model roots.
+inline fs::path find_gyro_m_single_gguf(const fs::path& pack_dir,
+                                        const LauncherConfig& cfg,
+                                        const fs::path& root,
+                                        const fs::path& models_root = {}) {
+    std::vector<fs::path> search_roots;
+    if (!models_root.empty()) {
+        search_roots.push_back(models_root);
+        if (models_root.has_parent_path()) search_roots.push_back(models_root.parent_path() / L"models");
+    }
+    search_roots.push_back(root / L"models");
+    if (!cfg.native_gguf.empty()) {
+        fs::path np(utf8_to_wide(cfg.native_gguf));
+        if (np.has_parent_path()) {
+            search_roots.push_back(np.parent_path());
+            if (np.parent_path().has_parent_path()) search_roots.push_back(np.parent_path().parent_path());
+        }
+    }
+    if (pack_dir.has_parent_path() && pack_dir.parent_path().has_parent_path()) {
+        search_roots.push_back(pack_dir.parent_path().parent_path() / L"models");
+    }
+    search_roots.push_back(root / L"data" / L"models");
+
+    std::error_code ec;
+    auto single_gyro_in = [&](const fs::path& dir) -> fs::path {
+        std::vector<fs::path> matches;
+        const bool dir_gyro = name_is_gyro_m(wide_to_utf8(dir.filename().wstring()));
+        size_t total = 0;
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            std::wstring ext = e.path().extension().wstring();
+            for (auto& c : ext) c = static_cast<wchar_t>(::towlower(c));
+            if (ext != L".gguf") continue;
+            ++total;
+            if (name_is_gyro_m(wide_to_utf8(e.path().filename().wstring())) || dir_gyro) {
+                matches.push_back(e.path().lexically_normal());
+            }
+        }
+        if (matches.size() == 1 && (!dir_gyro || total == 1)) return matches.front();
+        return {};
+    };
+    for (const auto& sr : search_roots) {
+        if (!fs::is_directory(sr, ec)) continue;
+        if (auto f = single_gyro_in(sr); !f.empty()) return f;
+        for (const auto& sub : fs::directory_iterator(sr, ec)) {
+            if (!sub.is_directory(ec)) continue;
+            if (auto f = single_gyro_in(sub.path()); !f.empty()) return f;
+        }
+    }
+    return {};
+}
+
 // Infer served model name from pack identity. Empty string = leave unchanged.
 inline std::string infer_model_name_for_pack(const fs::path& pdir,
                                              const std::string& native_gguf,
@@ -822,6 +1043,7 @@ inline std::string infer_model_name_for_pack(const fs::path& pdir,
         wide_to_utf8(pdir.filename().wstring()) + " " +
         wide_to_utf8(fs::path(utf8_to_wide(native_gguf)).filename().wstring()) + " " + shard0_name);
     auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
+    if (name_is_gyro_m(combined)) return "xe-strata-gyro-m";
     if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("iq4_xs") || has("iq4-xs")) {
         if (has("abliterat") || has("_abl") || has("-abl")) return "xe-strata-ud-iq4-xs-abl";
         return "xe-strata-ud-iq4-xs";
@@ -848,6 +1070,8 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
     std::error_code ec;
     bool changed = false;
     std::string shard0_name;
+    fs::path g0_found;
+    size_t shard_count = 0;
 
     fs::path tok_dir = pdir / L"tokenizer";
     if (fs::is_directory(tok_dir, ec)) {
@@ -869,7 +1093,9 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                 if (auto* shards = doc.find("shards"); shards && shards->is_array() && !shards->aval.empty()) {
                     if (auto* n0 = shards->aval[0].find("name"); n0 && n0->is_string()) {
                         shard0_name = n0->sval;
+                        shard_count = shards->aval.size();
                         fs::path g0 = find_shard_gguf(n0->sval, pdir, cfg, root, models_root);
+                        g0_found = g0;
                         if (!g0.empty()) {
                             std::string g0_u8 = wide_to_utf8(g0.wstring());
                             if (cfg.native_gguf != g0_u8) {
@@ -902,12 +1128,48 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
         }
     }
 
+    // v1.4.0 Gyro-M: single .gguf carries both experts and embedded 51B Engram PLE -> sync --native AND --ple-gguf.
+    const bool gyro_pack = detect_gyro_m_pack(pdir).is_gyro_m;
+    if (gyro_pack) {
+        fs::path gg;
+        if (!g0_found.empty() && shard_count == 1) {
+            gg = g0_found;
+        } else if (!cfg.native_gguf.empty()) {
+            fs::path np(utf8_to_wide(cfg.native_gguf));
+            if (name_is_gyro_m(wide_to_utf8(np.filename().wstring())) && fs::is_regular_file(np, ec)) gg = np;
+        }
+        if (gg.empty()) gg = find_gyro_m_single_gguf(pdir, cfg, root, models_root);
+        if (!gg.empty()) {
+            const std::string gg_u8 = wide_to_utf8(gg.wstring());
+            if (cfg.native_gguf != gg_u8) {
+                cfg.native_gguf = gg_u8;
+                changed = true;
+                if (notes_out) notes_out->push_back("--native -> " + gg_u8);
+            }
+            if (cfg.ple_gguf != gg_u8) {
+                cfg.ple_gguf = gg_u8;
+                changed = true;
+                if (notes_out) notes_out->push_back("--ple-gguf -> " + gg_u8);
+            }
+            if (!cfg.vision_model.empty() && cfg.vision_model != gg_u8) {
+                cfg.vision_model = gg_u8;
+                changed = true;
+                if (notes_out) notes_out->push_back("vision.model -> " + gg_u8);
+            }
+        }
+    }
+
     {
         const std::string inferred = infer_model_name_for_pack(pdir, cfg.native_gguf, shard0_name);
         if (!inferred.empty() && is_auto_managed_model_name(cfg.model_name) && cfg.model_name != inferred) {
             cfg.model_name = inferred;
             changed = true;
             if (notes_out) notes_out->push_back("model_name -> " + inferred);
+        }
+        if (inferred == "xe-strata-gyro-m" && to_lower_ascii(cfg.expert_cache) != "auto") {
+            cfg.expert_cache = "auto";
+            changed = true;
+            if (notes_out) notes_out->push_back("--expert-cache -> auto");
         }
         if (inferred.rfind("xe-strata-ud-iq4-xs", 0) == 0 && !cfg.expert_cache.empty() &&
             to_lower_ascii(cfg.expert_cache) != "auto") {

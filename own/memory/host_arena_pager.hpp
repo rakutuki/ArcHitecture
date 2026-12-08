@@ -63,6 +63,10 @@
 
 namespace archi_own {
 
+// Phase 31b: process-wide trim-working-set mode set by the low-RAM profile.
+// -1 = legacy (sync trims, async does not; AD-456), 0 = never, 1 = always.
+inline std::atomic<int>& host_arena_trim_mode() { static std::atomic<int> m{-1}; return m; }
+
 struct PinStats {
     uint64_t requested_bytes = 0, locked_bytes = 0, os_avail_before = 0, os_avail_after = 0, ranges_locked = 0;
     bool trimmed_ws = false, truncated_by_os = false;
@@ -157,6 +161,7 @@ public:
         stats = PinStats{};
         if (base_ == nullptr) { stats.note = "not open"; return false; }
         unlock_all();
+        if (host_arena_trim_mode().load(std::memory_order_relaxed) == 0) trim_ws = false;   // Phase 31b override
         if (trim_ws) stats.trimmed_ws = trim_working_set();
 
         std::vector<Range> merged;
@@ -193,6 +198,7 @@ public:
             was_paused = paused_.load(std::memory_order_relaxed);
         }
         unlock_all();   // stops any previous async pin first (joins without pin_mu_)
+        if (host_arena_trim_mode().load(std::memory_order_relaxed) == 1) stats.trimmed_ws = trim_working_set();   // Phase 31b low-RAM
         if (budget_bytes == 0 || ranked_non_vram.empty()) {
             stats.os_avail_before = os_available_bytes();
             stats.os_avail_after = stats.os_avail_before;

@@ -187,6 +187,9 @@ struct EnvironmentStatus {
     // (5) Host CPU class (CPUID/XCR0): "AVX-512" | "AVX2+AVX-VNNI" | "AVX2 (x86-64-v3)" | "pre-AVX2"
     std::string cpu_isa;
 
+    // (6) v1.4.0 RAM / commit-limit snapshot (GlobalMemoryStatusEx)
+    RamStatus ram;
+
     bool ready_to_launch() const {
         return has_engine_exe && has_venv_python && has_server_py && has_config_file;
     }
@@ -201,6 +204,21 @@ struct EnvironmentStatus {
 };
 
 using EnvironmentReport = EnvironmentStatus;
+
+// Query live RAM / commit limit (GlobalMemoryStatusEx). Tests inject RamStatus directly instead.
+inline RamStatus query_ram_status() {
+    RamStatus r;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms)) {
+        r.total_phys = ms.ullTotalPhys;
+        r.total_page_file = ms.ullTotalPageFile;
+        r.avail_phys = ms.ullAvailPhys;
+    }
+#endif
+    return r;
+}
 
 inline std::wstring get_env_wide(const wchar_t* name) {
 #ifdef _WIN32
@@ -533,6 +551,7 @@ inline EnvironmentStatus detect_environment(
     std::error_code ec;
     st.root_dir = root_dir.lexically_normal();
     st.cpu_isa = detect_cpu_isa();
+    st.ram = query_ram_status();
 
     // Source tree detection (root itself, or sibling ArcHitecture-core if running inside prod dir)
     if (fs::is_regular_file(st.root_dir / L"CMakeLists.txt", ec)) {

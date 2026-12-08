@@ -504,6 +504,12 @@ if(ARCHI_BUILD_TESTS)
   add_test(NAME archi_h_dispatch_test COMMAND archi_h_dispatch_test)
   set_tests_properties(archi_h_dispatch_test PROPERTIES TIMEOUT 120)
 
+  # Phase 31b low-RAM auto-profile test (pure MIT, header-only, no GPU)
+  add_executable(archi_low_ram_test tests/archi_low_ram_test.cpp)
+  target_include_directories(archi_low_ram_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/own)
+  add_test(NAME archi_low_ram_test COMMAND archi_low_ram_test)
+  set_tests_properties(archi_low_ram_test PROPERTIES TIMEOUT 60)
+
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_core_test.cpp")
     add_executable(archi_core_test tests/archi_core_test.cpp)
     target_link_libraries(archi_core_test PRIVATE archi_engine archi_spec archi_ngram archi_artifact)

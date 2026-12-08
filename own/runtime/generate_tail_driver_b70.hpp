@@ -20,6 +20,8 @@
 #include <utility>
 #include <vector>
 
+#include "memory/host_arena_pager.hpp"
+#include "memory/low_ram_profile_b70.hpp"
 #include "runtime/batch_scheduler_b70.hpp"
 #include "runtime/cli_bench_diag_b70.hpp"
 #include "runtime/cli_exec_driver_b70.hpp"
@@ -507,8 +509,12 @@ inline int run_generate_tail(Vars&& tail_vars_) {
                 for (int64_t e = 0; e < g.n_expert; ++e) take(l, e);
             const char* pg = std::getenv("STRATA_ARENA_PIN_BUDGET_GIB");
             const char* hg = std::getenv("STRATA_ARENA_OS_HEADROOM_GIB");
-            const double budget_gib = pg ? std::atof(pg) : 12.0;
-            const double headroom_gib = hg ? std::atof(hg) : 12.0;
+            // Phase 31b: low-RAM (<= 40 GiB) auto profile; the standard profile keeps 12/12 exactly (AD-456)
+            const archi_own::LowRamProfile mem_prof = archi_own::announce_low_ram_profile();
+            archi_own::host_arena_trim_mode().store(mem_prof.trim_mode, std::memory_order_relaxed);
+            (void) pg; (void) hg;
+            const double budget_gib = mem_prof.pin_budget_gib;
+            const double headroom_gib = mem_prof.os_headroom_gib;
             uint64_t locked = 0;
             std::string summary;
             // M7-4 (A4): in --serve the pin runs on a background thread (paused while a request runs, see the busy hooks);

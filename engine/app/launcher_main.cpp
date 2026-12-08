@@ -36,7 +36,7 @@ namespace {
 using namespace archi::launcher;
 namespace fs = std::filesystem;
 
-constexpr const char* kLauncherVersion = "architec-launcher-1.0.0";
+constexpr const char* kLauncherVersion = "architec-launcher-1.4.0";
 
 void emit_stdout_utf8(const std::string& text) {
     HANDLE hOut = ::GetStdHandle(STD_OUTPUT_HANDLE);
@@ -90,7 +90,20 @@ int run_selftest(const fs::path& out_file) {
         emit_stdout_utf8("SELFTEST FAIL: progress parser mismatch\n");
         return 1;
     }
-    std::string msg = std::string(kLauncherVersion) + " selftest OK\n";
+    // v1.4.0: memory profile / RAM diagnostics / Gyro-M helpers
+    {
+        RamStatus r32{32ull * kGiB, 64ull * kGiB, 20ull * kGiB};
+        RamStatus r64{64ull * kGiB, 96ull * kGiB, 40ull * kGiB};
+        if (resolve_memory_profile(MemoryProfile::Auto, r32) != MemoryProfile::LowRam ||
+            resolve_memory_profile(MemoryProfile::Auto, r64) != MemoryProfile::Standard ||
+            parse_memory_profile("low-ram") != MemoryProfile::LowRam || !name_is_gyro_m("Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf")) {
+            emit_stdout_utf8("SELFTEST FAIL: memory profile mismatch\n");
+            return 1;
+        }
+    }
+    const RamDiagnosis ram_diag = classify_ram(query_ram_status());
+    std::string msg = std::string(kLauncherVersion) + " selftest OK\n" + "[ram] " + ram_diag.summary_ja + "\n";
+    if (!ram_diag.warning_ja.empty()) msg += "[ram] " + ram_diag.warning_ja + "\n";
     emit_stdout_utf8(msg);
     write_optional_file(out_file, msg);
     return 0;
@@ -132,6 +145,19 @@ int run_check_env(const fs::path& root, const fs::path& cfg_path, const fs::path
     j.set("ninja_exe", JsonValue::make_string(wide_to_utf8(st.ninja_exe.wstring())));
     j.set("has_vs_build_tools", JsonValue::make_bool(st.has_vs_build_tools));
     j.set("cpu_isa", JsonValue::make_string(st.cpu_isa));
+    {
+        LauncherPrefs prefs;
+        load_launcher_prefs(root, prefs);
+        const RamDiagnosis rd = classify_ram(st.ram);
+        j.set("ram_total_phys_gib", JsonValue::make_double(rd.phys_gib));
+        j.set("ram_commit_limit_gib", JsonValue::make_double(rd.commit_gib));
+        j.set("ram_recommended_profile", JsonValue::make_string(memory_profile_id(rd.recommended)));
+        j.set("ram_recommended_label", JsonValue::make_string(rd.recommended_label_ja));
+        j.set("ram_commit_warning", JsonValue::make_bool(rd.commit_warning));
+        j.set("ram_warning", JsonValue::make_string(rd.warning_ja));
+        j.set("memory_profile", JsonValue::make_string(memory_profile_id(prefs.memory_profile)));
+        j.set("memory_profile_resolved", JsonValue::make_string(memory_profile_id(resolve_memory_profile(prefs.memory_profile, st.ram))));
+    }
     j.set("ready_to_launch", JsonValue::make_bool(st.ready_to_launch()));
     j.set("ready_to_build", JsonValue::make_bool(st.ready_to_build()));
 
@@ -152,6 +178,7 @@ int run_headless_server(const fs::path& root,
                         bool cvec_on_ov,
                         bool cvec_simple_ov,
                         double cvec_scale_ov,
+                        const std::string& memory_profile_ov,
                         int ready_timeout_s,
                         int hold_ms,
                         const fs::path& out_file) {
@@ -166,6 +193,10 @@ int run_headless_server(const fs::path& root,
     LauncherPrefs prefs;
     load_launcher_prefs(root, prefs);
     const fs::path models_root = resolve_models_root(prefs, root);
+    const MemoryProfile mem_requested =
+        memory_profile_ov.empty() ? prefs.memory_profile : parse_memory_profile(memory_profile_ov);
+    const RamStatus ram_now = query_ram_status();
+    const MemoryProfile mem_resolved = resolve_memory_profile(mem_requested, ram_now);
 
     std::vector<std::string> pack_notes;
     if (!pack_override.empty()) {
@@ -194,6 +225,9 @@ int run_headless_server(const fs::path& root,
         return 2;
     }
     cfg = eff_cfg;
+    if (mem_resolved == MemoryProfile::LowRam) {
+        apply_low_ram_serve_defaults(cfg, false, &pack_notes);
+    }
 
     EnvironmentStatus env = detect_environment(root, &cfg, true);
     if (!env.has_venv_python || !env.has_server_py) {
@@ -221,6 +255,7 @@ int run_headless_server(const fs::path& root,
     env_ov[L"ZES_ENABLE_SYSMAN"] = L"1";
     env_ov[L"STRATA_SKIP_DEVICE_TUNE"] = L"1";
     env_ov[L"STRATA_ARENA_NO_REGISTER"] = L"1";
+    apply_memory_profile_env(env_ov, mem_requested, ram_now);
     if (!env.serve_pythonpath.empty()) {
         std::wstring cur_pp = get_env_wide(L"PYTHONPATH");
         env_ov[L"PYTHONPATH"] = cur_pp.empty()
@@ -294,6 +329,10 @@ int run_headless_server(const fs::path& root,
     j.set("ple_gguf", JsonValue::make_string(cfg.ple_gguf));
     j.set("model_name", JsonValue::make_string(cfg.model_name));
     j.set("expert_cache", JsonValue::make_string(cfg.expert_cache));
+    j.set("memory_profile", JsonValue::make_string(memory_profile_id(mem_requested)));
+    j.set("memory_profile_resolved", JsonValue::make_string(memory_profile_id(mem_resolved)));
+    j.set("max_context", JsonValue::make_int(cfg.max_context));
+    j.set("ram_summary", JsonValue::make_string(classify_ram(ram_now).summary_ja));
     j.set("cvec_preset_label", JsonValue::make_string(preset.model_label));
     j.set("cvec_preset_eligible", JsonValue::make_bool(preset.eligible));
     j.set("cvec_resolved_path", JsonValue::make_string(cfg.cvec_path));
@@ -415,6 +454,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     std::string engine_kind = "architec";
     std::string lg_mode_ov;
     std::string cvec_path_ov;
+    std::string memory_profile_ov;
     bool cvec_on_ov = false;
     bool cvec_simple_ov = false;
     double cvec_scale_ov = 1.0;
@@ -443,6 +483,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         else if (a == L"--engine") engine_kind = wide_to_utf8(next_val());
         else if (a == L"--lang-guard") lg_mode_ov = wide_to_utf8(next_val());
         else if (a == L"--cvec-path") cvec_path_ov = wide_to_utf8(next_val());
+        else if (a == L"--memory-profile") memory_profile_ov = wide_to_utf8(next_val());
         else if (a == L"--cvec-on") cvec_on_ov = true;
         else if (a == L"--cvec-simple") cvec_simple_ov = true;
         else if (a == L"--cvec-scale") cvec_scale_ov = std::stod(wide_to_utf8(next_val()));
@@ -466,7 +507,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     if (do_headless_run) {
         return run_headless_server(root_dir, cfg_path, port_ov, host_ov, pack_ov, engine_kind,
                                    lg_mode_ov, cvec_path_ov, cvec_on_ov, cvec_simple_ov, cvec_scale_ov,
-                                   ready_timeout_s, hold_ms, out_file);
+                                   memory_profile_ov, ready_timeout_s, hold_ms, out_file);
     }
     if (do_headless_build) {
         return run_headless_build(root_dir, preset_str, build_dir, out_file);

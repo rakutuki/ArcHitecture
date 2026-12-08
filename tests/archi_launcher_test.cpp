@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -757,6 +758,224 @@ void test_h_presets_and_cpu_isa() {
     CHECK(det.cpu_isa == isa);
 }
 
+// ---- v1.4.0: ArcHitecture-L memory profile / RAM diagnostics / Gyro-M ----
+void test_v14_ram_diagnostics_and_memory_profile() {
+    const RamStatus r64{64ull * kGiB, 96ull * kGiB, 40ull * kGiB};
+    const RamStatus r32{32ull * kGiB, 64ull * kGiB, 20ull * kGiB};
+    const RamStatus r32_low_commit{32ull * kGiB, 48ull * kGiB, 20ull * kGiB};
+    const RamStatus r40{40ull * kGiB, 72ull * kGiB, 20ull * kGiB};
+    const RamStatus r_unknown{};
+
+    const RamDiagnosis d64 = classify_ram(r64);
+    CHECK(d64.valid);
+    CHECK(std::fabs(d64.phys_gib - 64.0) < 1e-9);
+    CHECK(std::fabs(d64.commit_gib - 96.0) < 1e-9);
+    CHECK(d64.recommended == MemoryProfile::Standard);
+    CHECK(!d64.commit_warning && d64.warning_ja.empty());
+    CHECK(d64.recommended_label_ja == "ArcHitecture 標準 (64 GB+)");
+
+    const RamDiagnosis d32 = classify_ram(r32);
+    CHECK(d32.recommended == MemoryProfile::LowRam);
+    CHECK(!d32.commit_warning);
+    CHECK(d32.recommended_label_ja == "ArcHitecture-L 省 DRAM (32 GB)");
+    CHECK(d32.summary_ja.find("32.0 GiB") != std::string::npos);
+    CHECK(classify_ram(r40).recommended == MemoryProfile::LowRam);                              // boundary: <= 40 GiB
+    CHECK(classify_ram({41ull * kGiB, 80ull * kGiB, 0}).recommended == MemoryProfile::Standard);  // just above
+
+    const RamDiagnosis dw = classify_ram(r32_low_commit);
+    CHECK(dw.commit_warning);
+    CHECK(dw.warning_ja.find("56 GiB") != std::string::npos);
+    CHECK(dw.warning_ja.find("32 GB") != std::string::npos);
+    CHECK(!classify_ram({64ull * kGiB, 56ull * kGiB, 0}).commit_warning);   // exactly 56 GiB: no warning
+    CHECK(classify_ram({64ull * kGiB, 56ull * kGiB - 1, 0}).commit_warning);
+
+    const RamDiagnosis du = classify_ram(r_unknown);
+    CHECK(!du.valid && !du.commit_warning && du.recommended == MemoryProfile::Standard);
+
+    // Parse / id round trip; unknown strings fall back to Auto
+    CHECK(parse_memory_profile("auto") == MemoryProfile::Auto);
+    CHECK(parse_memory_profile("") == MemoryProfile::Auto);
+    CHECK(parse_memory_profile("garbage") == MemoryProfile::Auto);
+    CHECK(parse_memory_profile("Standard") == MemoryProfile::Standard);
+    CHECK(parse_memory_profile("low-ram") == MemoryProfile::LowRam);
+    CHECK(parse_memory_profile("LOW_RAM") == MemoryProfile::LowRam);
+    for (MemoryProfile p : {MemoryProfile::Auto, MemoryProfile::Standard, MemoryProfile::LowRam}) {
+        CHECK(parse_memory_profile(memory_profile_id(p)) == p);
+    }
+
+    // Resolution
+    CHECK(resolve_memory_profile(MemoryProfile::Auto, r64) == MemoryProfile::Standard);
+    CHECK(resolve_memory_profile(MemoryProfile::Auto, r32) == MemoryProfile::LowRam);
+    CHECK(resolve_memory_profile(MemoryProfile::Standard, r32) == MemoryProfile::Standard);
+    CHECK(resolve_memory_profile(MemoryProfile::LowRam, r64) == MemoryProfile::LowRam);
+
+    // Environment generation
+    std::map<std::wstring, std::wstring> env;
+    apply_memory_profile_env(env, MemoryProfile::Auto, r64);
+    CHECK(env.empty());  // 64 GB + Auto => identical to v1.3.0 (no new env var)
+    apply_memory_profile_env(env, MemoryProfile::Auto, r32);
+    CHECK(env[L"ARCHI_LOW_RAM_PROFILE"] == L"1");
+    env.clear();
+    apply_memory_profile_env(env, MemoryProfile::LowRam, r64);
+    CHECK(env[L"ARCHI_LOW_RAM_PROFILE"] == L"1");
+    env.clear();
+    apply_memory_profile_env(env, MemoryProfile::Standard, r32);
+    CHECK(env[L"ARCHI_LOW_RAM_PROFILE"] == L"0");
+
+    // Serve defaults: force (GUI switch) vs non-force (headless/auto)
+    LauncherConfig cfg;
+    std::string err;
+    CHECK(load_config_from_json_string(R"({"args":["--pack","p","--max-context","262144"]})", cfg, &err));
+    std::vector<std::string> notes;
+    apply_low_ram_serve_defaults(cfg, false, &notes);
+    CHECK(cfg.max_context == 131072);
+    CHECK(get_arg_flag(*cfg.raw_json.find("args"), "--conversation-cache-mib") == "512");
+    CHECK(notes.size() == 2);
+    JsonValue out = apply_config_to_json(cfg);
+    CHECK(get_arg_flag(*out.find("args"), "--max-context") == "131072");
+    CHECK(get_arg_flag(*out.find("args"), "--conversation-cache-mib") == "512");
+    CHECK(get_arg_flag(*out.find("args"), "--pack") == "p");
+
+    cfg.max_context = 65536;
+    set_arg_flag(*cfg.raw_json.find_mut("args"), "--conversation-cache-mib", "1024");
+    apply_low_ram_serve_defaults(cfg, false);  // user choices survive
+    CHECK(cfg.max_context == 65536);
+    CHECK(get_arg_flag(*cfg.raw_json.find("args"), "--conversation-cache-mib") == "1024");
+    apply_low_ram_serve_defaults(cfg, true);   // explicit profile switch resets
+    CHECK(cfg.max_context == 131072);
+    CHECK(get_arg_flag(*cfg.raw_json.find("args"), "--conversation-cache-mib") == "512");
+
+    // Config without any args array
+    LauncherConfig bare;
+    apply_low_ram_serve_defaults(bare, true);
+    CHECK(bare.raw_json.find("args") != nullptr);
+    CHECK(get_arg_flag(*bare.raw_json.find("args"), "--conversation-cache-mib") == "512");
+
+    // Prefs persistence: default Auto, round trip, legacy prefs file without the key stays Auto
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_test_v14_prefs";
+    fs::remove_all(tmp, ec);
+    LauncherPrefs prefs;
+    CHECK(prefs.memory_profile == MemoryProfile::Auto);
+    fs::create_directories(tmp / L"config", ec);
+    std::ofstream(tmp / L"config" / L"launcher-prefs.json") << R"({"models_root":"models"})";
+    CHECK(load_launcher_prefs(tmp, prefs));
+    CHECK(prefs.memory_profile == MemoryProfile::Auto);
+    prefs.memory_profile = MemoryProfile::LowRam;
+    CHECK(save_launcher_prefs(tmp, prefs));
+    LauncherPrefs back;
+    CHECK(load_launcher_prefs(tmp, back));
+    CHECK(back.memory_profile == MemoryProfile::LowRam && back.models_root == "models");
+    fs::remove_all(tmp, ec);
+
+    // Live query sanity (real Win32 GlobalMemoryStatusEx) + environment snapshot
+    const RamStatus live = query_ram_status();
+    CHECK(live.total_phys > 0 && live.total_page_file >= live.total_phys / 2);
+    const EnvironmentStatus det = detect_environment(fs::temp_directory_path(), nullptr, false);
+    CHECK(det.ram.total_phys > 0);
+}
+
+void test_v14_gyro_m_single_gguf_sync() {
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_test_v14_gyro";
+    fs::remove_all(tmp, ec);
+    fs::path packs = tmp / L"data" / L"packs";
+    fs::path models = tmp / L"models";
+    fs::create_directories(packs / L"gyro_m" / L"tokenizer", ec);
+    fs::create_directories(packs / L"mystery_v5", ec);
+    fs::create_directories(packs / L"plain_pack", ec);
+    fs::create_directories(models / L"Qwen3.8-Flash-Next-Gyro-M", ec);
+    fs::create_directories(models / L"UD-IQ4_XS", ec);
+
+    for (const wchar_t* n : {L"gyro_m", L"mystery_v5", L"plain_pack"}) {
+        std::ofstream(packs / n / L"dense.bin") << "D";
+        std::ofstream(packs / n / L"experts.bin") << "E";
+    }
+    std::ofstream(packs / L"gyro_m" / L"native_experts.txt") << "native_experts v5\n";
+    std::ofstream(packs / L"gyro_m" / L"hadamard.txt") << "hadamard\n";
+    std::ofstream(packs / L"mystery_v5" / L"native_experts.txt") << "# native_experts.txt v5\n";
+    std::ofstream(packs / L"mystery_v5" / L"hadamard.txt") << "h\n";
+    std::ofstream(packs / L"plain_pack" / L"native_experts.txt") << "v5\n";  // no hadamard.txt => not Gyro-M
+
+    const fs::path gyro_gguf = models / L"Qwen3.8-Flash-Next-Gyro-M" / L"Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf";
+    std::ofstream(gyro_gguf) << "G";
+    for (int i = 1; i <= 4; ++i) {
+        std::ofstream(models / L"UD-IQ4_XS" / (L"Model-UD-IQ4_XS-0000" + std::to_wstring(i) + L"-of-00004.gguf")) << "G";
+    }
+
+    // Detection
+    const GyroMPackInfo gi = detect_gyro_m_pack(packs / L"gyro_m");
+    CHECK(gi.is_gyro_m && gi.name_match && gi.has_v5 && gi.has_hadamard);
+    const GyroMPackInfo mi = detect_gyro_m_pack(packs / L"mystery_v5");
+    CHECK(mi.is_gyro_m && !mi.name_match && mi.has_v5 && mi.has_hadamard);
+    CHECK(!detect_gyro_m_pack(packs / L"plain_pack").is_gyro_m);
+    CHECK(name_is_gyro_m("Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf") && name_is_gyro_m("GYRO_M") && !name_is_gyro_m("iq3_s"));
+
+    // Sync: single .gguf -> BOTH --native and --ple-gguf, model_name + expert-cache auto
+    LauncherConfig cfg;
+    cfg.cwd = wide_to_utf8(tmp.wstring());
+    cfg.pack_dir = wide_to_utf8((packs / L"gyro_m").wstring());
+    cfg.expert_cache = "1024";
+    cfg.ple_gguf = "stale-ple.gguf";
+    std::vector<std::string> notes;
+    CHECK(sync_pack_companions(cfg, tmp, &notes));
+    CHECK(fs::path(utf8_to_wide(cfg.native_gguf)).filename() == gyro_gguf.filename());
+    CHECK(cfg.ple_gguf == cfg.native_gguf);
+    CHECK(cfg.model_name == "xe-strata-gyro-m");
+    CHECK(cfg.expert_cache == "auto");
+    CHECK(cfg.tokenizer_dir.find("gyro_m") != std::string::npos);
+    JsonValue out = apply_config_to_json(cfg);
+    CHECK(get_arg_flag(*out.find("args"), "--native") == get_arg_flag(*out.find("args"), "--ple-gguf"));
+    CHECK(get_arg_flag(*out.find("args"), "--expert-cache") == "auto");
+
+    // Custom model_name is protected; re-sync is idempotent
+    cfg.model_name = "my-alias";
+    CHECK(!sync_pack_companions(cfg, tmp));
+    CHECK(cfg.model_name == "my-alias");
+
+    // Gyro-M is never eligible for the simple Control Vector preset (--cvec-simple stays rc=2 upstream)
+    const VerifiedCvecPreset pr = detect_verified_cvec_preset(cfg, tmp);
+    CHECK(!pr.eligible && pr.kind == VerifiedModelKind::None);
+    LauncherConfig eff;
+    LauncherConfig simple = cfg;
+    simple.cvec_enabled = true;
+    simple.cvec_use_preset = true;
+    simple.cvec_path.clear();
+    std::string err;
+    CHECK(!resolve_effective_cvec_config(simple, pr, eff, &err));
+
+    // Unnamed pack recognised by v5 + hadamard.txt
+    LauncherConfig cfg2;
+    cfg2.cwd = cfg.cwd;
+    cfg2.pack_dir = wide_to_utf8((packs / L"mystery_v5").wstring());
+    CHECK(sync_pack_companions(cfg2, tmp));
+    CHECK(cfg2.ple_gguf == cfg2.native_gguf && !cfg2.native_gguf.empty());
+
+    // Non-Gyro pack (plain_pack) never gets the single-file treatment
+    LauncherConfig cfg3;
+    cfg3.cwd = cfg.cwd;
+    cfg3.pack_dir = wide_to_utf8((packs / L"plain_pack").wstring());
+    sync_pack_companions(cfg3, tmp);
+    CHECK(cfg3.native_gguf.empty() && cfg3.ple_gguf.empty());
+
+    // Regression: 4-shard UD-IQ4_XS keeps last-shard PLE sync, model name, and cvec eligibility
+    fs::create_directories(packs / L"ud_iq4_xs", ec);
+    std::ofstream(packs / L"ud_iq4_xs" / L"dense.bin") << "D";
+    std::ofstream(packs / L"ud_iq4_xs" / L"experts.bin") << "E";
+    std::ofstream(packs / L"ud_iq4_xs" / L"experts.bin.src.json")
+        << R"({"shards":[{"name":"Model-UD-IQ4_XS-00001-of-00004.gguf"},{"name":"Model-UD-IQ4_XS-00002-of-00004.gguf"},{"name":"Model-UD-IQ4_XS-00003-of-00004.gguf"},{"name":"Model-UD-IQ4_XS-00004-of-00004.gguf"}]})";
+    LauncherConfig ud;
+    ud.cwd = cfg.cwd;
+    ud.pack_dir = wide_to_utf8((packs / L"ud_iq4_xs").wstring());
+    CHECK(sync_pack_companions(ud, tmp));
+    CHECK(ud.native_gguf.find("00001-of-00004") != std::string::npos);
+    CHECK(ud.ple_gguf.find("00004-of-00004") != std::string::npos);
+    CHECK(ud.model_name == "xe-strata-ud-iq4-xs");
+    CHECK(detect_verified_cvec_preset(ud, tmp).kind == VerifiedModelKind::VerifiedUDIQ4XSNormal);
+
+    fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -769,6 +988,8 @@ int main() {
     test_v12_prefs_protected_profiles_and_verified_cvec_preset();
     test_metrics_parser();
     test_h_presets_and_cpu_isa();
+    test_v14_ram_diagnostics_and_memory_profile();
+    test_v14_gyro_m_single_gguf_sync();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

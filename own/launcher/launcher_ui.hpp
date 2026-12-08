@@ -1,6 +1,6 @@
 // Origin: own (ArcHitecture)
 // SPDX-License-Identifier: MIT
-// Pure Win32 API GUI Launcher v1.3.0 (C++20, zero external dependencies, zero external DLLs).
+// Pure Win32 API GUI Launcher v1.4.0 (C++20, zero external dependencies, zero external DLLs).
 // Features:
 //   - Clean 3-tab Owner-Draw layout (Main / Advanced / Environment & Build) with seamless Dark/Light theme
 //   - Strict running-state input locking (all non-runtime-mutable settings disabled while server/build runs)
@@ -71,6 +71,7 @@ enum ControlId : int {
     IDC_EDT_HOST        = 1104,
     IDC_EDT_PORT        = 1105,
     IDC_CMB_CTX         = 1106,
+    IDC_CMB_MEM_PROFILE = 1114,
     IDC_CHK_LG_EN       = 1107,
     IDC_CHK_CV_EN       = 1108,
     IDC_CHK_FILTER_KW   = 1109,
@@ -318,6 +319,9 @@ private:
     HWND edt_port_ = nullptr;
     HWND lbl_ctx_ = nullptr;
     HWND cmb_ctx_ = nullptr;
+    HWND lbl_mem_ = nullptr;
+    HWND cmb_mem_ = nullptr;
+    HWND lbl_mem_diag_ = nullptr;
     HWND chk_lg_en_ = nullptr;
     HWND lbl_lg_badge_ = nullptr;
     HWND chk_filter_kw_ = nullptr;
@@ -643,6 +647,13 @@ private:
         for (auto* c : {L"32768", L"65536", L"131072", L"262144"}) {
             ::SendMessageW(cmb_ctx_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(c));
         }
+        lbl_mem_ = make_card_label(L"メモリ構成:", &tab_main_ctrls_);
+        cmb_mem_ = make_combo(CBS_DROPDOWNLIST, IDC_CMB_MEM_PROFILE, &tab_main_ctrls_);
+        for (auto* c : {L"自動 (RAM 容量で判定・既定)", L"標準 (64 GB)", L"ArcHitecture-L (32 GB)"}) {
+            ::SendMessageW(cmb_mem_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(c));
+        }
+        ::SendMessageW(cmb_mem_, CB_SETCURSEL, 0, 0);
+        lbl_mem_diag_ = make_card_label(L"RAM: 確認中...", &tab_main_ctrls_);
 
         // Runtime control on Main tab (Language Guard toggle only; Control Vector lives in Advanced tab)
         chk_lg_en_    = make_check(L"日本語出力ガード（他言語混入を抑制）", IDC_CHK_LG_EN, &tab_main_ctrls_);
@@ -770,7 +781,7 @@ private:
             y += dp(44);
 
             // Card 1: Basic settings
-            const int c1_h = card_hdr + row_h * 2 + gap * 2 + dp(12);
+            const int c1_h = card_hdr + row_h * 3 + gap * 3 + dp(12);
             sections_.push_back({{pad, y, pad + cw, y + c1_h}, L"基本設定"});
             int cy = y + card_hdr + dp(4);
             move(lbl_pack_, ix, cy + dp(3), dp(68), row_h);
@@ -784,6 +795,10 @@ private:
             move(edt_port_, x, cy, dp(82), row_h); x += dp(96);
             move(lbl_ctx_,  x, cy + dp(3), dp(106), row_h); x += dp(110);
             move(cmb_ctx_,  x, cy, std::max(dp(120), ix + iw - x), dp(160));
+            cy += row_h + gap;
+            move(lbl_mem_, ix, cy + dp(3), dp(84), row_h);
+            move(cmb_mem_, ix + dp(88), cy, dp(230), dp(160));
+            move(lbl_mem_diag_, ix + dp(328), cy + dp(3), std::max(dp(100), iw - dp(328)), row_h);
             y += c1_h + dp(10);
 
             // Card 2: Runtime toggle (Language Guard only; Control Vector ON/OFF lives in Advanced tab)
@@ -959,6 +974,9 @@ private:
         set_ctrl_text(edt_host_, utf8_to_wide(cfg_.host));
         set_ctrl_text(edt_port_, std::to_wstring(cfg_.port));
         set_ctrl_text(cmb_ctx_, std::to_wstring(cfg_.max_context));
+        ::SendMessageW(cmb_mem_, CB_SETCURSEL,
+                       prefs_.memory_profile == MemoryProfile::Standard ? 1 : (prefs_.memory_profile == MemoryProfile::LowRam ? 2 : 0), 0);
+        update_mem_diag();
 
         ::SendMessageW(chk_lg_en_, BM_SETCHECK, cfg_.lang_guard_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
         ::SendMessageW(cmb_lg_mode_, CB_SETCURSEL, (cfg_.lang_guard_mode == "ja") ? 1 : 0, 0);
@@ -1009,6 +1027,33 @@ private:
         cfg_.cvec_mode = (cm == 1) ? "add" : "project";
         int cd = static_cast<int>(::SendMessageW(cmb_cv_dir_, CB_GETCURSEL, 0, 0));
         cfg_.cvec_dir = (cd == 1) ? "shared" : "per-layer";
+    }
+
+    void update_mem_diag() {
+        const RamStatus ram = query_ram_status();
+        const RamDiagnosis d = classify_ram(ram);
+        const MemoryProfile res = resolve_memory_profile(prefs_.memory_profile, ram);
+        std::wstring t = utf8_to_wide(d.summary_ja) + L" | 適用: " + utf8_to_wide(memory_profile_label_ja(res));
+        if (d.commit_warning) t += L" | ⚠ ページファイル 32 GB 以上を推奨";
+        set_ctrl_text(lbl_mem_diag_, t);
+    }
+
+    void on_memory_profile_changed() {
+        const int idx = static_cast<int>(::SendMessageW(cmb_mem_, CB_GETCURSEL, 0, 0));
+        prefs_.memory_profile = (idx == 1) ? MemoryProfile::Standard : (idx == 2 ? MemoryProfile::LowRam : MemoryProfile::Auto);
+        std::string perr;
+        save_launcher_prefs(root_dir_, prefs_, &perr);
+        const MemoryProfile res = resolve_memory_profile(prefs_.memory_profile, query_ram_status());
+        if (res == MemoryProfile::LowRam) {
+            sync_config_from_ui(false);
+            std::vector<std::string> notes;
+            apply_low_ram_serve_defaults(cfg_, true, &notes);
+            set_ctrl_text(cmb_ctx_, std::to_wstring(cfg_.max_context));
+            for (const auto& n : notes) append_log_ui(L"[launcher] ArcHitecture-L 既定適用: " + utf8_to_wide(n));
+        }
+        append_log_ui(L"[launcher] メモリ構成: " + utf8_to_wide(memory_profile_label_ja(prefs_.memory_profile)) +
+                      L" -> " + utf8_to_wide(memory_profile_label_ja(res)));
+        update_mem_diag();
     }
 
     void update_cvec_preset_display() {
@@ -1066,6 +1111,7 @@ private:
         ::EnableWindow(edt_host_, idle);
         ::EnableWindow(edt_port_, idle);
         ::EnableWindow(cmb_ctx_, idle);
+        ::EnableWindow(cmb_mem_, idle);
         ::EnableWindow(chk_lg_en_, idle);
         ::EnableWindow(chk_cv_en_, idle);
 
@@ -1148,6 +1194,14 @@ private:
         detail += L"Ninja       : " + (env_.has_ninja ? env_.ninja_exe.wstring() : L"未検出") + L"\r\n";
         detail += L"VS Tools    : " + (env_.has_vs_build_tools ? env_.vs_install_dir.wstring() : L"未検出") + L"\r\n";
         detail += L"CPU ISA     : " + utf8_to_wide(env_.cpu_isa.empty() ? std::string("unknown") : env_.cpu_isa);
+        {
+            const RamDiagnosis rd = classify_ram(env_.ram);
+            detail += L"\r\nRAM         : " + utf8_to_wide(rd.summary_ja);
+            detail += L"\r\nMem Profile : " + utf8_to_wide(memory_profile_label_ja(prefs_.memory_profile)) + L" -> " +
+                      utf8_to_wide(memory_profile_label_ja(resolve_memory_profile(prefs_.memory_profile, env_.ram)));
+            if (!rd.warning_ja.empty()) detail += L"\r\n" + utf8_to_wide(rd.warning_ja);
+        }
+        update_mem_diag();
         set_ctrl_text(edt_env_detail_, detail);
 
         auto mark = [](bool ok) -> const wchar_t* { return ok ? L"OK" : L"未検出"; };
@@ -1280,6 +1334,14 @@ private:
             switch_tab(1);
             return;
         }
+        // v1.4.0: ArcHitecture-L serve defaults when resolved profile is low-RAM (Auto on <= 40 GiB or explicit)
+        const RamStatus ram_now = query_ram_status();
+        const MemoryProfile mem_resolved = resolve_memory_profile(prefs_.memory_profile, ram_now);
+        if (mem_resolved == MemoryProfile::LowRam) {
+            std::vector<std::string> mem_notes;
+            apply_low_ram_serve_defaults(eff_cfg, false, &mem_notes);
+            for (const auto& n : mem_notes) append_log_ui(L"[launcher] ArcHitecture-L 既定適用: " + utf8_to_wide(n));
+        }
         verr = validate_launcher_config(eff_cfg, false);
         if (!verr.empty()) {
             ::MessageBoxW(hwnd_, utf8_to_wide(verr).c_str(), L"設定エラー", MB_OK | MB_ICONWARNING);
@@ -1325,6 +1387,7 @@ private:
         env_ov[L"ZES_ENABLE_SYSMAN"] = L"1";
         env_ov[L"STRATA_SKIP_DEVICE_TUNE"] = L"1";
         env_ov[L"STRATA_ARENA_NO_REGISTER"] = L"1";
+        apply_memory_profile_env(env_ov, prefs_.memory_profile, ram_now);
         if (!env_.serve_pythonpath.empty()) {
             std::wstring cur_pp = get_env_wide(L"PYTHONPATH");
             env_ov[L"PYTHONPATH"] = cur_pp.empty()
@@ -1746,6 +1809,9 @@ private:
                             sync_config_from_ui(true);
                             refresh_environment(false, true);
                         }
+                        break;
+                    case IDC_CMB_MEM_PROFILE:
+                        if (code == CBN_SELCHANGE) on_memory_profile_changed();
                         break;
                     case IDC_CMB_PROFILE:
                         if (code == CBN_SELCHANGE) {
