@@ -1,0 +1,87 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Q4 derivative of own/kernels/xe_orch_cvec_b70.hpp for Qwen4-35B-A3B (n_embd 2048, hc 4, hc_lr 256, 256 experts / top-8, 40 layers = 30 GDN + 10 QSA,
+// 16 query heads / 2 KV heads x 256, GDN 16/32 x 128).  Only the includes, the geometry and the Q4 wiring differ; see own/q4/tools/derive_b3.py.
+// own/kernels/xe_orch_cvec_b70.hpp - ArcHitecture Phase 18 Batch 2D: the host-side orchestration of the Xe control vector (the one
+// process-wide State behind the per-device tables, upload / replicate / switch, the apply launch with its wait-unless-streamed rule),
+// free of any engine header.  `Ops` is the engine runtime (current_device, queue, free, finish, finish_queue, wait, and
+// `stream(void*)` for the apply's queue).  Pure MIT, header only (SYCL 2020).  Includes exactly the kernel header the old cvec.cpp did.
+#pragma once
+
+#include <sycl/sycl.hpp>
+
+#include "../../kernels/xe_shim_helpers_b70.hpp"
+#include "cvec_b70.hpp"
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace own::xe_orch::cvec {
+
+namespace own_cv = ::own::cvec_b70;
+namespace sh = ::own::xe_shim;
+
+inline own_cv::State g_state;   // the loaded vector, its host copies and every device's tables
+
+template <class Ops>
+inline own_cv::Tables tables(Ops& ops) { return own_cv::tables(g_state, ops); }
+
+template <class Ops>
+inline bool upload(Ops& ops, const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last, int64_t n_embd,
+                   int64_t hc, std::string& err) {
+    return own_cv::upload(g_state, ops, dir, s, mode, first, last, n_embd, hc, err);
+}
+
+template <class Ops>
+inline bool replicate(Ops& ops, std::string& err) { return own_cv::replicate(g_state, ops, err); }
+
+template <class Ops>
+inline void set_enabled(Ops& ops, bool on) { own_cv::set_enabled(g_state, ops, on); }
+
+template <class Ops>
+inline void set_scale(Ops& ops, float scale) { own_cv::set_scale(g_state, ops, scale); }
+
+template <class Ops>
+inline void bind_scale_ptr(Ops& ops, float* dev_scale_ptr) { own_cv::bind_scale_ptr(g_state, ops, dev_scale_ptr); }
+
+inline bool enabled() { return g_state.enabled(); }
+inline float scale() { return g_state.scale(); }
+
+/// The public view (the engine's Cvec) of the state: the uploading device's pointers and the loader's meta.
+template <class V>
+inline void fill_view(V& v) {
+    const own_cv::Meta& m = g_state.meta;
+    v.dir = m.home.dir;
+    v.s = m.home.s;
+    v.on = m.home.on;
+    v.req_scale = m.home.req_scale;
+    v.mode = m.mode;
+    v.first = m.first;
+    v.last = m.last;
+    v.n_embd = m.n_embd;
+    v.hc = m.hc;
+    v.steered = m.steered;
+}
+
+template <class Ops>
+inline void apply(Ops& ops, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
+                  int64_t inj_ld, bool write, void* stream) {
+    if (!g_state.loaded() || T < 1) return;
+    const auto t = own_cv::tables(g_state, ops);
+    if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
+    sh::finish_if_sync(stream, own_cv::apply(ops.stream(stream), R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, t, g_state.meta.mode,
+                                             (int) g_state.meta.n_embd, (int) g_state.meta.hc));
+}
+
+/// Phase 20 (Track 2 round 2): upload, then (when it succeeded) fill the engine's public view `view`; false with `err` set when the upload failed.
+template <class Ops, class V>
+inline bool upload(Ops& ops, V& view, const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
+                   int64_t n_embd, int64_t hc, std::string& err) {
+    if (!upload(ops, dir, s, mode, first, last, n_embd, hc, err)) return false;
+    fill_view(view);
+    return true;
+}
+
+}  // namespace own::xe_orch::cvec

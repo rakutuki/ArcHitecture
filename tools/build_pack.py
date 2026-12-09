@@ -41,6 +41,7 @@ _GEOM = {
     143: (128, 28), 144: (128, 34), 145: (128, 26), 146: (128, 30),  # APR Trellis (PTQ1_0 / TQ2_T / TQK6 / TQK7)
 }
 T_F32, T_F16, T_Q8_0, T_BF16 = 0, 1, 8, 30
+T_Q5_K, T_Q6_K = 13, 14
 T_Q2_0 = 42
 
 
@@ -203,8 +204,10 @@ def _dense_target_type(name, src_type):
     """Target on-disk dense.bin type for a non-expert tensor, or None when served via --native."""
     if name == "blk.1.ple_conv1d.weight" and src_type == T_F32:
         return T_F16, "f32_to_f16"
-    if src_type in (T_F32, T_Q8_0) and (name in _BF16_REQUIRED_NAMES or name.endswith(_BF16_REQUIRED_SUFFIXES)):
-        return T_BF16, ("f32_to_bf16" if src_type == T_F32 else "q8_0_to_bf16")
+    if (src_type in (T_F32, T_Q8_0, T_Q6_K, T_Q5_K)
+            and (name in _BF16_REQUIRED_NAMES or name.endswith(_BF16_REQUIRED_SUFFIXES))):
+        return T_BF16, {T_F32: "f32_to_bf16", T_Q8_0: "q8_0_to_bf16",
+                        T_Q6_K: "q6_k_to_bf16", T_Q5_K: "q5_k_to_bf16"}[src_type]
     if src_type in (T_F32, T_BF16, T_F16):
         return src_type, "copy"
     return None, "native"
@@ -271,6 +274,225 @@ def _q8_0_to_bf16_bytes(raw, n_elems):
     return _f32_to_bf16_bytes(bytes(f32_buf), n_elems)
 
 
+def _f32(x):
+    """Round a Python float to the nearest float32 (mirrors a C `float` operation)."""
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def _scale_min_k4(j, q):
+    """ggml get_scale_min_k4 (own/weights/dequant_b70.hpp)."""
+    if j < 4:
+        return q[j] & 63, q[j + 4] & 63
+    return (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4)
+
+
+def _dequantize_q6_k_py(raw, n_elems):
+    """Q6_K (210 B / 256 elems: ql[128], qh[64], scales[16] int8, fp16 d) -> float32 bytes; pure Python.
+
+    Transcribed from dequantize_row_q6_K / own/weights/dequant_b70.hpp dequantize_q6_K.
+    """
+    if n_elems % 256:
+        raise ValueError("Q6_K element count %d not a multiple of 256" % n_elems)
+    out = []
+    for b in range(n_elems // 256):
+        blk = raw[b * 210:(b + 1) * 210]
+        ql, qh = blk[:128], blk[128:192]
+        sc = struct.unpack_from("<16b", blk, 192)
+        d = struct.unpack_from("<e", blk, 208)[0]
+        y = [0.0] * 256
+        for half in range(2):
+            o, qo, ho, so = half * 128, half * 64, half * 32, half * 8
+            for l in range(32):
+                is_ = l // 16
+                q1 = ((ql[qo + l] & 0x0F) | (((qh[ho + l] >> 0) & 3) << 4)) - 32
+                q2 = ((ql[qo + l + 32] & 0x0F) | (((qh[ho + l] >> 2) & 3) << 4)) - 32
+                q3 = ((ql[qo + l] >> 4) | (((qh[ho + l] >> 4) & 3) << 4)) - 32
+                q4 = ((ql[qo + l + 32] >> 4) | (((qh[ho + l] >> 6) & 3) << 4)) - 32
+                y[o + l + 0] = _f32(_f32(d * sc[so + is_ + 0]) * q1)
+                y[o + l + 32] = _f32(_f32(d * sc[so + is_ + 2]) * q2)
+                y[o + l + 64] = _f32(_f32(d * sc[so + is_ + 4]) * q3)
+                y[o + l + 96] = _f32(_f32(d * sc[so + is_ + 6]) * q4)
+        out.extend(y)
+    return struct.pack("<%df" % len(out), *out)
+
+
+def _dequantize_q6_k_np(raw, n_elems):
+    if n_elems % 256:
+        raise ValueError("Q6_K element count %d not a multiple of 256" % n_elems)
+    nb = n_elems // 256
+    buf = _np.frombuffer(raw, dtype=_np.uint8).reshape(nb, 210)
+    ql = buf[:, :128].reshape(nb, 2, 64)
+    qh = buf[:, 128:192].reshape(nb, 2, 32)
+    sc = buf[:, 192:208].copy().view(_np.int8).reshape(nb, 2, 8).astype(_np.float32)
+    d = buf[:, 208:210].copy().view("<f2").astype(_np.float32).reshape(nb, 1, 1)
+    lo, hi = ql[:, :, :32], ql[:, :, 32:]
+    quad = []
+    for qs, shift_h, nib in ((lo, 0, 0), (hi, 2, 0), (lo, 4, 4), (hi, 6, 4)):
+        low = (qs & 0x0F) if nib == 0 else (qs >> 4)
+        q = ((low.astype(_np.int16) | (((qh >> shift_h) & 3).astype(_np.int16) << 4)) - 32).astype(_np.float32)
+        quad.append(q)
+    y = _np.empty((nb, 2, 4, 32), dtype=_np.float32)
+    for g in range(4):
+        s = _np.repeat(sc[:, :, 2 * g:2 * g + 2], 16, axis=2)  # sc[is + 2g], is = l // 16
+        y[:, :, g, :] = (d * s) * quad[g]
+    return y.reshape(-1).astype("<f4").tobytes()
+
+
+def _dequantize_q5_k_py(raw, n_elems):
+    """Q5_K (176 B / 256 elems: fp16 d, fp16 dmin, scales[12], qh[32], qs[128]) -> float32 bytes; pure Python."""
+    if n_elems % 256:
+        raise ValueError("Q5_K element count %d not a multiple of 256" % n_elems)
+    out = []
+    for b in range(n_elems // 256):
+        blk = raw[b * 176:(b + 1) * 176]
+        d, dmin = struct.unpack_from("<2e", blk, 0)
+        scales, qh, qs = blk[4:16], blk[16:48], blk[48:176]
+        u1, u2 = 1, 2
+        for c in range(4):
+            sc, m = _scale_min_k4(2 * c, scales)
+            d1, m1 = _f32(d * sc), _f32(dmin * m)
+            sc, m = _scale_min_k4(2 * c + 1, scales)
+            d2, m2 = _f32(d * sc), _f32(dmin * m)
+            ql = qs[c * 32:(c + 1) * 32]
+            out.extend(_f32(_f32(d1 * ((ql[l] & 0x0F) + (16 if qh[l] & u1 else 0))) - m1) for l in range(32))
+            out.extend(_f32(_f32(d2 * ((ql[l] >> 4) + (16 if qh[l] & u2 else 0))) - m2) for l in range(32))
+            u1 <<= 2
+            u2 <<= 2
+    return struct.pack("<%df" % len(out), *out)
+
+
+def _dequantize_q5_k_np(raw, n_elems):
+    if n_elems % 256:
+        raise ValueError("Q5_K element count %d not a multiple of 256" % n_elems)
+    nb = n_elems // 256
+    buf = _np.frombuffer(raw, dtype=_np.uint8).reshape(nb, 176)
+    d = buf[:, 0:2].copy().view("<f2").astype(_np.float32).reshape(nb, 1)
+    dmin = buf[:, 2:4].copy().view("<f2").astype(_np.float32).reshape(nb, 1)
+    s = buf[:, 4:16].astype(_np.int32)
+    qh, qs = buf[:, 16:48], buf[:, 48:176]
+
+    def scale_min(j):
+        if j < 4:
+            return s[:, j] & 63, s[:, j + 4] & 63
+        return (s[:, j + 4] & 0x0F) | ((s[:, j - 4] >> 6) << 4), (s[:, j + 4] >> 4) | ((s[:, j] >> 6) << 4)
+
+    y = _np.empty((nb, 4, 2, 32), dtype=_np.float32)
+    for c in range(4):
+        ql = qs[:, c * 32:(c + 1) * 32]
+        for half, bit in ((0, 1 << (2 * c)), (1, 2 << (2 * c))):
+            sc, m = scale_min(2 * c + half)
+            dd = d * sc.astype(_np.float32).reshape(nb, 1)
+            mm = dmin * m.astype(_np.float32).reshape(nb, 1)
+            nib = (ql & 0x0F) if half == 0 else (ql >> 4)
+            v = (nib.astype(_np.int16) + ((qh & bit) != 0).astype(_np.int16) * 16).astype(_np.float32)
+            y[:, c, half, :] = dd * v - mm
+    return y.reshape(-1).astype("<f4").tobytes()
+
+
+def dequantize_q6_k(raw, n_elems):
+    """Q6_K -> little-endian float32 bytes (numpy when installed, else pure Python; bit-identical)."""
+    return (_dequantize_q6_k_np if _np is not None else _dequantize_q6_k_py)(raw, n_elems)
+
+
+def dequantize_q5_k(raw, n_elems):
+    """Q5_K -> little-endian float32 bytes (numpy when installed, else pure Python; bit-identical)."""
+    return (_dequantize_q5_k_np if _np is not None else _dequantize_q5_k_py)(raw, n_elems)
+
+
+def _to_bf16_bytes(raw, n_elems, src_type):
+    """Any supported dense source type -> BF16 bytes."""
+    if src_type == T_BF16:
+        return bytes(raw)
+    if src_type == T_F32:
+        return _f32_to_bf16_bytes(raw, n_elems)
+    if src_type == T_F16:
+        f32 = (_np.frombuffer(raw, dtype="<f2").astype("<f4").tobytes() if _np is not None
+               else struct.pack("<%df" % n_elems, *struct.unpack("<%de" % n_elems, raw)))
+        return _f32_to_bf16_bytes(f32, n_elems)
+    if src_type == T_Q8_0:
+        return _q8_0_to_bf16_bytes(raw, n_elems)
+    if src_type == T_Q6_K:
+        return _f32_to_bf16_bytes(dequantize_q6_k(raw, n_elems), n_elems)
+    if src_type == T_Q5_K:
+        return _f32_to_bf16_bytes(dequantize_q5_k(raw, n_elems), n_elems)
+    raise ValueError("cannot convert GGUF type %d to BF16" % src_type)
+
+
+# ---- Qwen4-35B-A3B (ArcHitecture-F): MTP layer exclusion and offline expansion of fused tensors
+_BLK_RE = re.compile(r"^blk\.(\d+)\.")
+_FUSED_RE = re.compile(r"^(blk\.\d+)\.(hc_attn_down_inject|hc_ffn_down_inject|ssm_beta_alpha|attn_qkv_gate)\.weight$")
+_FUSED_BF16 = frozenset({T_F32, T_BF16, T_F16, T_Q8_0, T_Q6_K, T_Q5_K})
+
+
+def _kv_get(shards, key, default=None):
+    for g in shards:
+        if key in g.kv:
+            return g.kv[key]
+    return default
+
+
+def body_layer_limit(shards):
+    """Number of body layers (blk.0 .. blk.n-1) when the model carries MTP layers, else None (= every layer)."""
+    nextn = _kv_get(shards, "qwen4exp.nextn_predict_layers")
+    count = _kv_get(shards, "qwen4exp.block_count")
+    if isinstance(nextn, int) and nextn > 0 and isinstance(count, int) and count > nextn:
+        return count - nextn
+    return None
+
+
+def _is_mtp_tensor(name, limit):
+    if limit is None:
+        return False
+    m = _BLK_RE.match(name)
+    return m is not None and int(m.group(1)) >= limit
+
+
+def _split_fused(t, shards, raw_reader):
+    """Offline expansion of a fused Qwen4 tensor (llama.cpp qwen4exp.cpp create_merged order).
+
+    Returns [(name, ne0, ne1, bf16_bytes_or_None, src_byte_off, src_bytes)]: bf16 bytes go to dense.bin; None = served
+    natively by --native (src_byte_off/src_bytes = the slice of the source tensor, 0 copy), otherwise src_* are None.
+    """
+    m = _FUSED_RE.match(t.name)
+    base, kind = m.group(1), m.group(2)
+    if len(t.dims) != 2:
+        raise ValueError("%s: expected a 2D tensor, got %s" % (t.name, t.dims))
+    ne0, ne1 = t.dims
+    if kind in ("hc_attn_down_inject", "hc_ffn_down_inject"):
+        hc = int(_kv_get(shards, "qwen4exp.hyper_connection.count", 4))
+        hc_lr = ne1 - hc
+        if hc_lr <= 0:
+            raise ValueError("%s: ne1 %d <= hyper_connection.count %d" % (t.name, ne1, hc))
+        first, last = ("hc_attn_down", "hc_attn_inject") if kind == "hc_attn_down_inject" else ("hc_ffn_down", "hc_ffn_inject")
+        parts = [(first, hc_lr), (last, hc)]
+    elif kind == "ssm_beta_alpha":
+        if ne1 % 2:
+            raise ValueError("%s: ne1 %d is odd" % (t.name, ne1))
+        parts = [("ssm_beta", ne1 // 2), ("ssm_alpha", ne1 // 2)]
+    else:  # attn_qkv_gate: native byte-offset slices
+        vd = _kv_get(shards, "qwen4exp.ssm.inner_size")
+        if vd is None:
+            vd = _kv_get(shards, "qwen4exp.ssm.state_size", 0) * _kv_get(shards, "qwen4exp.ssm.time_step_rank", 0)
+        vd = int(vd)
+        if vd <= 0 or vd >= ne1:
+            raise ValueError("%s: cannot derive value_dim (%d) from ne1 %d" % (t.name, vd, ne1))
+        be, bb = block_geometry(t.type)
+        if ne0 % be:
+            raise ValueError("%s: row length %d not a multiple of the block size %d" % (t.name, ne0, be))
+        row_bytes = ne0 // be * bb
+        cd = ne1 - vd
+        return [("%s.attn_qkv.weight" % base, ne0, cd, None, 0, cd * row_bytes),
+                ("%s.attn_gate.weight" % base, ne0, vd, None, cd * row_bytes, vd * row_bytes)]
+    if t.type not in _FUSED_BF16:
+        raise ValueError("%s: unsupported source type %d for BF16 expansion" % (t.name, t.type))
+    bf = _to_bf16_bytes(raw_reader(), t.n_elems, t.type)
+    out, row0 = [], 0
+    for suffix, rows in parts:
+        out.append(("%s.%s.weight" % (base, suffix), ne0, rows, bf[row0 * ne0 * 2:(row0 + rows) * ne0 * 2], None, None))
+        row0 += rows
+    return out
+
+
 def _read_exact(src, off, n):
     src.seek(off)
     data = src.read(n)
@@ -283,14 +505,31 @@ def _write_dense(shards, out_dir):
     """dense.bin + index.txt; returns (rows, conversions, pool_bytes)."""
     rows, conv, seen = [], [], set()
     cur = 0
+    limit = body_layer_limit(shards)
     dense_path = os.path.join(out_dir, "dense.bin")
     with open(dense_path, "wb") as dst:
         for g in shards:
             with open(g.path, "rb") as src:
                 for t in g.tensors:
-                    if _is_expert_or_ple(t.name) or t.name in seen:
+                    if _is_expert_or_ple(t.name) or t.name in seen or _is_mtp_tensor(t.name, limit):
                         continue
                     seen.add(t.name)
+                    if _FUSED_RE.match(t.name):
+                        for (n_, a0, a1, buf, so_, sb_) in _split_fused(
+                                t, shards, lambda: _read_exact(src, t.abs_off, t.nbytes)):
+                            if buf is None:
+                                rows.append((n_, 0, 0, 0, cur, 0, a0, a1, 8, 32))
+                                conv.append({"tensor": n_, "ggml_type": t.type, "index_kind": 0, "bytes": 0,
+                                             "action": "native_split", "source_tensor": t.name,
+                                             "source_byte_offset": so_, "source_bytes": sb_})
+                            else:
+                                _pad(dst, cur - dst.tell())
+                                dst.write(buf)
+                                rows.append((n_, 4, cur, len(buf), cur, len(buf), a0, a1, 0, 1))
+                                conv.append({"tensor": n_, "ggml_type": t.type, "index_kind": 4, "bytes": len(buf),
+                                             "action": "split_to_bf16", "source_tensor": t.name})
+                                cur = (cur + len(buf) + DENSE_ALIGN - 1) // DENSE_ALIGN * DENSE_ALIGN
+                        continue
                     ne0 = t.dims[0] if t.dims else 1
                     ne1 = 0
                     if len(t.dims) >= 2:
@@ -314,6 +553,10 @@ def _write_dense(shards, out_dir):
                             out_bytes = len(buf)
                         elif action == "q8_0_to_bf16":
                             buf = _q8_0_to_bf16_bytes(_read_exact(src, t.abs_off, t.nbytes), t.n_elems)
+                            dst.write(buf)
+                            out_bytes = len(buf)
+                        elif action in ("q6_k_to_bf16", "q5_k_to_bf16"):
+                            buf = _to_bf16_bytes(_read_exact(src, t.abs_off, t.nbytes), t.n_elems, t.type)
                             dst.write(buf)
                             out_bytes = len(buf)
                         else:
@@ -418,9 +661,12 @@ def hadamard_spec(meta, layers, n_embd, n_ff):
 def _write_experts(shards, out_dir):
     """experts.bin + native_experts.txt (+ hadamard.txt); returns the experts.bin.src.json dict."""
     found = {}  # (layer, role) -> (gguf, tensor)
+    limit = body_layer_limit(shards)
     for g in shards:
         for t in g.tensors:
             m = _EXPS_RE.match(t.name)
+            if m and _is_mtp_tensor(t.name, limit):
+                continue
             if m and (int(m.group(1)), m.group(2)) not in found:
                 found[(int(m.group(1)), m.group(2))] = (g, t)
     if not found:

@@ -568,3 +568,158 @@ if(ARCHI_BUILD_TESTS)
     set_tests_properties(architec_launcher_selftest PROPERTIES TIMEOUT 60)
   endif()
 endif()
+
+# ---- Dedicated Qwen4-35B-A3B Engine (ArcHitecture-F / Wave 3b) -------------
+# Zero-modification isolation: architec.exe (engine/, include/, own/{kernels,runtime,weights,memory}/)
+# is untouched; architec-q4 overlays include_q4/ and own/q4/ BEFORE include/ and own/.
+option(ARCHI_BUILD_Q4 "Build dedicated Qwen4-35B-A3B engine (architec-q4.exe)" ON)
+if(ARCHI_BUILD_Q4)
+  set(_archi_q4_inc_before
+    ${CMAKE_CURRENT_SOURCE_DIR}/include_q4
+    ${CMAKE_CURRENT_SOURCE_DIR}/own/q4
+  )
+  set(_archi_q4_inc_base
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/own
+  )
+
+  add_library(archi_q4_ngram STATIC
+    own/q4/runtime/ngram_table_q4.cpp
+    engine/ngram/ple_reader.cpp
+  )
+  target_include_directories(archi_q4_ngram BEFORE PUBLIC ${_archi_q4_inc_before})
+  target_include_directories(archi_q4_ngram PUBLIC ${_archi_q4_inc_base})
+  target_link_libraries(archi_q4_ngram PUBLIC archi_warnings archi_platform Threads::Threads)
+
+  add_library(archi_q4_kernels_cpu STATIC
+    engine/kernels/cpu/expert.cpp
+    engine/kernels/cpu/pool.cpp
+    engine/kernels/cpu/expert_layout.cpp
+    engine/kernels/cpu/q2_avx2.cpp
+    engine/kernels/cpu/hadamard.cpp
+    engine/kernels/cpu/kq_avx2.cpp
+    engine/kernels/cpu/native_expert.cpp
+    engine/kernels/cpu/iq_avx512.cpp
+    engine/kernels/cpu/iq_avx2.cpp
+    engine/kernels/cpu/canon_expert.cpp
+    engine/kernels/cpu/tq_cpu.cpp
+    engine/kernels/cpu/tq_avx2.cpp
+    engine/kernels/cpu/tq_avx512.cpp
+  )
+  target_include_directories(archi_q4_kernels_cpu BEFORE PUBLIC ${_archi_q4_inc_before})
+  target_include_directories(archi_q4_kernels_cpu PUBLIC ${_archi_q4_inc_base})
+  if(ARCHI_HAVE_AVXVNNI_INTRINSICS)
+    target_compile_definitions(archi_q4_kernels_cpu PRIVATE ARCHI_HAVE_AVXVNNI=1)
+  endif()
+  target_link_libraries(archi_q4_kernels_cpu PUBLIC Threads::Threads)
+  target_compile_definitions(archi_q4_kernels_cpu PUBLIC ARCHI_NATIVE_EXPERTS=1)
+
+  add_library(archi_q4_core STATIC
+    engine/core/device.cpp
+    engine/core/pinned.cpp
+    engine/core/gpu.cpp
+    engine/core/graph.cpp
+    engine/core/stall_hook.cpp
+    engine/core/weights.cpp
+    engine_q4/core/layout.cpp
+  )
+  target_include_directories(archi_q4_core BEFORE PUBLIC ${_archi_q4_inc_before})
+  target_include_directories(archi_q4_core PUBLIC ${_archi_q4_inc_base})
+  target_link_libraries(archi_q4_core PUBLIC archi_sycl archi_warnings archi_platform)
+
+  add_library(archi_q4_kernels_xe STATIC
+    engine/kernels/xe/elementwise.cpp
+    engine/kernels/xe/iq_kernels.cpp
+    engine/kernels/xe/native_mmvq.cpp
+    engine/kernels/xe/rope.cpp
+    engine/kernels/xe/router.cpp
+    engine/kernels/xe/bf16_gemv.cpp
+    engine/kernels/xe/quantize_act.cpp
+    engine/kernels/xe/qsa.cpp
+    engine/kernels/xe/kv_q8.cpp
+    engine/kernels/xe/kv_q4.cpp
+    engine/kernels/xe/qsa_decode_attn.cpp
+    engine/kernels/xe/kv_stream.cpp
+    engine/kernels/xe/gdn.cpp
+    engine/kernels/xe/gr.cpp
+    engine/kernels/xe/fused_gr.cpp
+    engine/kernels/xe/cvec.cpp
+    engine/kernels/xe/verify_kernels.cpp
+    engine/kernels/xe/s_gemv.cpp
+    engine/kernels/xe/s2_gemv.cpp
+    engine/kernels/xe/shared_expert.cpp
+    engine/kernels/xe/sampler.cpp
+    engine/kernels/xe/native_gdn.cpp
+    engine/kernels/xe/native_moe.cpp
+    engine/kernels/xe/fused_gdn.cpp
+    engine/kernels/xe/native_gdn_preprocess.cpp
+    engine/kernels/xe/native_ple_postops.cpp
+    engine/kernels/xe/native_qsa.cpp
+    engine/kernels/xe/native_qsa_indexer.cpp
+    engine/kernels/xe/native_flash_attn.cpp
+    engine/kernels/xe/qsa_select.cpp
+    engine/kernels/xe/dequant_bf16.cpp
+    engine/kernels/xe/ple.cpp
+    engine/kernels/xe/s2_expert_grouped.cpp
+    engine/kernels/xe/qsa_prompt_attn.cpp
+    engine/kernels/xe/xmx_gemm.cpp
+    engine/kernels/xe/iq_mmq.cpp
+    engine/kernels/xe/matrix_report.cpp
+    engine/kernels/xe/expert_own.cpp
+    engine/kernels/xe/native_mmvq_ext.cpp
+    engine/kernels/xe/iq_gemm_f16.cpp
+  )
+  target_include_directories(archi_q4_kernels_xe BEFORE PUBLIC ${_archi_q4_inc_before})
+  target_include_directories(archi_q4_kernels_xe PUBLIC ${_archi_q4_inc_base})
+  target_link_libraries(archi_q4_kernels_xe PUBLIC archi_q4_core archi_q4_ngram)
+  if(ARCHI_XE_IQ4_LUT_SWAR)
+    target_compile_definitions(archi_q4_kernels_xe PRIVATE ARCHI_XE_IQ4_LUT_SWAR=1)
+  endif()
+  target_compile_options(archi_q4_kernels_xe PRIVATE -fno-fast-math -ffp-contract=off)
+
+  add_library(archi_q4_engine STATIC
+    engine/core/layer.cpp
+    engine/core/session.cpp
+    engine/core/expert_source.cpp
+    engine/core/expert_cache.cpp
+    engine/core/native_head.cpp
+    engine_q4/core/native_dense.cpp
+    engine/core/verify.cpp
+    engine/core/pcie_split.cpp
+    engine/core/mtp.cpp
+    engine/core/conv_snapshot.cpp
+    engine/core/conv_state.cpp
+    engine/core/conv_memory.cpp
+    engine/core/conv_disk.cpp
+    engine/core/conv_file.cpp
+    engine/core/vmm.cpp
+  )
+  target_include_directories(archi_q4_engine BEFORE PUBLIC ${_archi_q4_inc_before})
+  target_include_directories(archi_q4_engine PUBLIC ${_archi_q4_inc_base})
+  target_link_libraries(archi_q4_engine PUBLIC archi_q4_core archi_q4_kernels_xe archi_q4_kernels_cpu)
+
+  add_library(archi_q4_prefill STATIC
+    engine/prefill/gemm.cpp
+    engine/prefill/kernels.cpp
+    engine/prefill/prefill.cpp
+    engine/prefill/moe_mmq.cpp
+  )
+  target_include_directories(archi_q4_prefill BEFORE PUBLIC ${_archi_q4_inc_before})
+  target_include_directories(archi_q4_prefill PUBLIC ${_archi_q4_inc_base})
+  target_link_libraries(archi_q4_prefill PUBLIC archi_q4_engine)
+
+  add_executable(architec-q4 engine_q4/app/architec_q4_main.cpp)
+  archi_utf8_manifest(architec-q4)
+  target_include_directories(architec-q4 BEFORE PRIVATE ${_archi_q4_inc_before})
+  target_include_directories(architec-q4 PRIVATE ${_archi_q4_inc_base})
+  target_link_libraries(architec-q4 PRIVATE archi_q4_engine archi_q4_prefill archi_spec)
+
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_q4_core_test.cpp")
+    add_executable(archi_q4_core_test tests/archi_q4_core_test.cpp)
+    target_include_directories(archi_q4_core_test BEFORE PRIVATE ${_archi_q4_inc_before})
+    target_include_directories(archi_q4_core_test PRIVATE ${_archi_q4_inc_base})
+    target_link_libraries(archi_q4_core_test PRIVATE archi_warnings Threads::Threads)
+    add_test(NAME archi_q4_core_test COMMAND archi_q4_core_test)
+    set_tests_properties(archi_q4_core_test PROPERTIES TIMEOUT 60)
+  endif()
+endif()

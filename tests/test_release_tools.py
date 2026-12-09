@@ -817,7 +817,8 @@ def test_qwen4_catalog_entry():
     assert m["native"] == 0 and m["ple"] == 1 and m["max_context"] == 65536
     assert m["ram_gib"] == 32 and m["vram_gib"] == 10 and m["pack_estimate"] == 21 * pm.GIB
     assert m["extra_args"] == ["--conversation-cache-mib", "512"]
-    assert m["engine_family"] == "qwen4-35b-a3b" and m["download_only_preview"] is True
+    assert m["engine_family"] == "qwen4-35b-a3b" and not m.get("download_only_preview")
+    assert (m["n_layers"], m["n_expert"]) == (40, 256)
     assert (m["mmproj_repo"], m["mmproj_rel"], m["mmproj_size"], m["mmproj_q8_name"]) == (
         "unsloth/Qwen4-35B-A3B-GGUF", "mmproj-BF16.gguf", 902822144, "mmproj-Qwen4-35B-A3B-Q8_0.gguf")
     for k, v in pm.MODEL_CATALOG.items():
@@ -898,7 +899,7 @@ def test_qwen4_write_config_only_and_list_and_check(tmp_path, capsys):
     capsys.readouterr()
     assert pm.main(["--list-models"]) == 0
     out = capsys.readouterr().out
-    assert Q4 in out and "preview" in out
+    assert Q4 in out and "preview" not in out
     for m in ALL_MODELS:
         assert m in out
     assert pm.main(["--root", str(tmp_path), "--check-only", "--model", "qwen4"]) == 1
@@ -906,18 +907,22 @@ def test_qwen4_write_config_only_and_list_and_check(tmp_path, capsys):
     assert "model: qwen4-35b-a3b" in out and "shard2" in out and "mmproj_bf16" in out and "MISSING" in out
 
 
-def test_qwen4_download_only_preview_main(tmp_path, monkeypatch, capsys):
-    """All files present (--skip-download): verify, print the Wave 3b notice and exit 0 without building a pack."""
-    present = {"all": True}
-    monkeypatch.setattr(pm, "_present", lambda path, size: present["all"] or "mmproj" not in path)  # no 20 GB files
+def test_qwen4_full_onboarding_main(tmp_path, monkeypatch, capsys):
+    """All files present (--skip-download): the pack, profile (40 x 256), mmproj and config steps all run."""
+    monkeypatch.setattr(pm, "_present", lambda path, size: True)  # no 20 GB files
     import build_pack
-    monkeypatch.setattr(build_pack, "build_pack", lambda *a, **k: pytest.fail("pack step must be skipped"))
+    calls = {}
+    monkeypatch.setattr(build_pack, "build_pack", lambda *a, **k: calls.setdefault("pack", k) and {"ok": 1})
+    monkeypatch.setattr(build_pack, "write_initial_expert_profile",
+                        lambda path, n_layers=48, n_expert=512: calls.setdefault("profile", (n_layers, n_expert)))
+    monkeypatch.setattr(build_pack, "convert_mmproj_to_q8_0", lambda s_, d_: calls.setdefault("mmproj", (s_, d_)) and {})
     assert pm.main(["--root", str(tmp_path), "--skip-download", "--model", Q4]) == 0
-    out = capsys.readouterr().out
-    assert "Wave 3b" in out and "architec-q4.exe" in out
-    assert not (tmp_path / "data" / "packs").exists() and not (tmp_path / "config" / "architec.json").exists()
+    assert calls["profile"] == (40, 256) and len(calls["pack"]["shards"]) == 2
+    assert calls["mmproj"][1].endswith("mmproj-Qwen4-35B-A3B-Q8_0.gguf")
+    assert (tmp_path / "config" / "architec.json").is_file()
+    assert "Wave 3b" not in capsys.readouterr().out
     # missing file with --skip-download is still an error
-    present["all"] = False  # mmproj missing
+    monkeypatch.setattr(pm, "_present", lambda path, size: "mmproj" not in path)
     assert pm.main(["--root", str(tmp_path), "--skip-download", "--model", Q4]) == 2
 
 
@@ -925,6 +930,10 @@ def test_qwen4_download_job_list(tmp_path, monkeypatch, capsys):
     jobs = []
     monkeypatch.setattr(pm, "download", lambda url, dest, size, token=None, log=print: jobs.append((url, dest, size)))
     monkeypatch.setattr(pm, "space_report", lambda *a, **k: (10 ** 15, 1, 2))
+    import build_pack
+    monkeypatch.setattr(build_pack, "build_pack", lambda *a, **k: {})
+    monkeypatch.setattr(build_pack, "write_initial_expert_profile", lambda *a, **k: 0)
+    monkeypatch.setattr(build_pack, "convert_mmproj_to_q8_0", lambda *a, **k: {})
     assert pm.main(["--root", str(tmp_path), "--model", Q4]) == 0
     assert [u for u, _, _ in jobs] == [
         "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
@@ -932,7 +941,7 @@ def test_qwen4_download_job_list(tmp_path, monkeypatch, capsys):
         "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-BF16.gguf"]
     assert [s for _, _, s in jobs] == [20516282464, 11520258240, 902822144]
     assert jobs[2][1].endswith(os.path.join("qwen4_35b_a3b_ud_iq4_xs", "mmproj-BF16.gguf"))
-    assert "Wave 3b" in capsys.readouterr().out
+    assert "Wave 3b" not in capsys.readouterr().out
 
 
 def test_qwen4_insufficient_space_refuses(tmp_path, monkeypatch, capsys):

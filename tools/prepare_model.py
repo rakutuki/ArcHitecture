@@ -3,7 +3,7 @@
 """Download a public model, build the ArcHitecture pack and write config/architec.json.
 
 Standard library only. Four models are supported (--list-models): ud-iq4-xs, iq3-s (default), gyro-m and
-qwen4-35b-a3b (ArcHitecture-F preview: GGUF + mmproj download/verify only until the dedicated architec-q4.exe ships).
+qwen4-35b-a3b (ArcHitecture-F: full onboarding, runs on the dedicated architec-q4.exe).
 Layout under --root (default: the repository root), iq3-s shown (other models use per-model subfolders):
   data/models/<shard1>.gguf, <shard2>.gguf, mmproj-...-BF16.gguf, mmproj-...-Q8_0.gguf (mmproj is shared)
   data/packs/iq3_s/            (tools/build_pack.py output)
@@ -11,7 +11,8 @@ Layout under --root (default: the repository root), iq3-s shown (other models us
   config/architec.json
 
 Options: --model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}, --list-models, --check-only (diagnose and exit), --skip-download,
---no-vision, --write-config-only, --root DIR, --hf-token TOKEN (or the HF_TOKEN environment variable).
+--no-vision, --write-config-only, --vram-budget-mib N (adds --vram-budget-mib to the generated engine args),
+--root DIR, --hf-token TOKEN (or the HF_TOKEN environment variable).
 """
 import argparse
 import json
@@ -57,6 +58,7 @@ MODEL_CATALOG = {
         "ram_gib": 64,
         "vram_gib": 32,
         "note": "highest quality",
+        "n_layers": 48, "n_expert": 512,
         "engine_family": "qwen3.8-flash-next",
     },
     "iq3-s": {
@@ -76,6 +78,7 @@ MODEL_CATALOG = {
         "ram_gib": 64,
         "vram_gib": 32,
         "note": "fast & compact",
+        "n_layers": 48, "n_expert": 512,
         "engine_family": "qwen3.8-flash-next",
     },
     "gyro-m": {
@@ -95,6 +98,7 @@ MODEL_CATALOG = {
         "ram_gib": 32,
         "vram_gib": 32,
         "note": "32 GB RAM",
+        "n_layers": 48, "n_expert": 512,
         "engine_family": "qwen3.8-flash-next",
     },
     "qwen4-35b-a3b": {
@@ -116,15 +120,15 @@ MODEL_CATALOG = {
         "pack_estimate": 21 * GIB,
         "ram_gib": 32,
         "vram_gib": 10,
-        "note": "ArcHitecture-F (preview)",
+        "note": "ArcHitecture-F",
+        # body layers blk.0..blk.39 (block_count 41 - nextn_predict_layers 1; the MTP layer blk.40 is not packed)
+        "n_layers": 40, "n_expert": 256,
         "engine_family": "qwen4-35b-a3b",
         # model-specific vision weights, stored inside the model's own folder (never collides with the shared mmproj)
         "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
         "mmproj_rel": "mmproj-BF16.gguf",
         "mmproj_size": 902822144,
         "mmproj_q8_name": "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
-        # the dedicated derived engine (architec-q4.exe) lands in Wave 3b: download + verify only for now
-        "download_only_preview": True,
     },
 }
 
@@ -363,7 +367,7 @@ def find_q4_engine(root):
     return "build/architec-q4.exe"
 
 
-def make_config(root, vision=True, model=DEFAULT_MODEL):
+def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None):
     rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
     spec = _spec(model)
     p = paths(root, model)
@@ -391,7 +395,7 @@ def make_config(root, vision=True, model=DEFAULT_MODEL):
             "--spec", "4",
             "--max-context", str(spec["max_context"]),
             "--kv", "int8",
-        ] + list(spec["extra_args"]),
+        ] + list(spec["extra_args"]) + (["--vram-budget-mib", str(int(vram_budget_mib))] if vram_budget_mib else []),
         "env": {
             "ZES_ENABLE_SYSMAN": "1",
             "ARCHI_SKIP_DEVICE_TUNE": "1",
@@ -421,11 +425,11 @@ def make_config(root, vision=True, model=DEFAULT_MODEL):
     return cfg
 
 
-def write_config(root, vision=True, model=DEFAULT_MODEL):
+def write_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None):
     p = paths(root, model)
     os.makedirs(os.path.dirname(p["config"]), exist_ok=True)
     with open(p["config"], "w", encoding="utf-8", newline="\n") as f:
-        json.dump(make_config(root, vision, model), f, indent=2)
+        json.dump(make_config(root, vision, model, vram_budget_mib), f, indent=2)
         f.write("\n")
     return p["config"]
 
@@ -448,6 +452,8 @@ def main(argv=None):
     ap.add_argument("--skip-download", action="store_true")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--write-config-only", action="store_true")
+    ap.add_argument("--vram-budget-mib", type=int, default=None, metavar="N",
+                    help="append --vram-budget-mib N to the engine args of the generated config")
     ap.add_argument("--hf-token", default=os.environ.get("HF_TOKEN"))
     a = ap.parse_args(argv)
     if a.list_models:
@@ -461,7 +467,7 @@ def main(argv=None):
         print("auto -> %s" % model)
 
     if a.write_config_only:
-        print("wrote", write_config(root, vision, model))
+        print("wrote", write_config(root, vision, model, a.vram_budget_mib))
         return 0
 
     p, items, missing = status(root, vision, model)
@@ -503,10 +509,10 @@ def main(argv=None):
     print("building pack ...")
     print(build_pack.build_pack(p["shards"][0], out_dir=p["pack"], shards=p["shards"]))
     os.makedirs(os.path.dirname(p["profile"]), exist_ok=True)
-    build_pack.write_initial_expert_profile(p["profile"])
+    build_pack.write_initial_expert_profile(p["profile"], n_layers=spec["n_layers"], n_expert=spec["n_expert"])
     if vision:
         print("converting mmproj ...", build_pack.convert_mmproj_to_q8_0(p["mmproj_bf16"], p["mmproj_q8"]))
-    print("wrote", write_config(root, vision, model))
+    print("wrote", write_config(root, vision, model, a.vram_budget_mib))
     return 0
 
 
