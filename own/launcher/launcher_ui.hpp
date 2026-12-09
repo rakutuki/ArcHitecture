@@ -1,6 +1,6 @@
 // Origin: own (ArcHitecture)
 // SPDX-License-Identifier: MIT
-// Pure Win32 API GUI Launcher v1.2.0 (C++20, zero external dependencies, zero external DLLs).
+// Pure Win32 API GUI Launcher v1.3.0 (C++20, zero external dependencies, zero external DLLs).
 // Features:
 //   - Clean 3-tab Owner-Draw layout (Main / Advanced / Environment & Build) with seamless Dark/Light theme
 //   - Strict running-state input locking (all non-runtime-mutable settings disabled while server/build runs)
@@ -33,6 +33,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -67,6 +68,7 @@ enum ControlId : int {
     // Tab 1: Main
     IDC_BTN_START       = 1101,
     IDC_BTN_STOP        = 1102,
+    IDC_BTN_COPY_URL    = 1115,
     IDC_CMB_PACK        = 1103,
     IDC_EDT_HOST        = 1104,
     IDC_EDT_PORT        = 1105,
@@ -311,6 +313,7 @@ private:
     // Tab 1: Main
     HWND btn_start_ = nullptr;
     HWND btn_stop_ = nullptr;
+    HWND btn_copy_url_ = nullptr;
     HWND lbl_lock_hint_ = nullptr;
     HWND lbl_pack_ = nullptr;
     HWND cmb_pack_ = nullptr;
@@ -634,6 +637,7 @@ private:
         // ========= Tab 1: Main =========
         btn_start_     = make_owner_btn(L"▶ サーバー起動", IDC_BTN_START, &tab_main_ctrls_);
         btn_stop_      = make_owner_btn(L"■ 停止", IDC_BTN_STOP, &tab_main_ctrls_);
+        btn_copy_url_  = make_owner_btn(L"API URL コピー", IDC_BTN_COPY_URL, &tab_main_ctrls_);
         lbl_lock_hint_ = make_ctrl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 0, 0, font_ui_, &tab_main_ctrls_);
 
         lbl_pack_ = make_card_label(L"モデル:", &tab_main_ctrls_);
@@ -778,7 +782,8 @@ private:
             // === Tab 1: Main ===
             move(btn_start_, pad, y, dp(164), dp(34));
             move(btn_stop_,  pad + dp(174), y, dp(108), dp(34));
-            move(lbl_lock_hint_, pad + dp(294), y + dp(7), cw - dp(294), dp(22));
+            move(btn_copy_url_, pad + dp(292), y, dp(136), dp(34));
+            move(lbl_lock_hint_, pad + dp(440), y + dp(7), cw - dp(440), dp(22));
             y += dp(44);
 
             // Card 1: Basic settings
@@ -1162,6 +1167,48 @@ private:
         for (HWND b : owner_btns_) ::InvalidateRect(b, nullptr, FALSE);
     }
 
+    // Copies http://<host>:<port>/v1 as CF_UNICODETEXT (USER32 + KERNEL32 only).
+    void copy_api_url_to_clipboard() {
+        const std::wstring url = utf8_to_wide(build_api_base_url(cfg_.host, cfg_.port));
+        bool ok = false;
+        if (::OpenClipboard(hwnd_)) {
+            ::EmptyClipboard();
+            const size_t bytes = (url.size() + 1) * sizeof(wchar_t);
+            if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+                if (void* p = ::GlobalLock(h)) {
+                    std::memcpy(p, url.c_str(), bytes);
+                    ::GlobalUnlock(h);
+                    if (::SetClipboardData(CF_UNICODETEXT, h)) ok = true;  // clipboard owns h on success
+                }
+                if (!ok) ::GlobalFree(h);
+            }
+            ::CloseClipboard();
+        }
+        append_log_ui(ok ? L"[launcher] API URL をクリップボードにコピーしました: " + url
+                         : L"[launcher] ERROR: クリップボードへのコピーに失敗しました");
+    }
+
+    // Compact status of the 3 verified model packs among the discovered packs.
+    std::wstring format_model_onboarding() const {
+        bool has_ud = false, has_iq3 = false, has_gyro = false;
+        for (const auto& pk : packs_) {
+            switch (classify_model_pack(pk).kind) {
+                case ModelPackKind::UDIQ4XS: has_ud = true; break;
+                case ModelPackKind::GSQRCOIQ3S: has_iq3 = true; break;
+                case ModelPackKind::GyroMTQ20: has_gyro = true; break;
+                default: break;
+            }
+        }
+        auto mk = [](bool b) -> const wchar_t* { return b ? L"導入済み" : L"未導入"; };
+        std::wstring t = L"\r\n\r\n[検証済み3モデル]\r\n";
+        t += std::wstring(L"  UD-IQ4_XS      : ") + mk(has_ud) + L"\r\n";
+        t += std::wstring(L"  GSQ-RCO-IQ3_S  : ") + mk(has_iq3) + L"\r\n";
+        t += std::wstring(L"  Gyro-M-TQ2_0   : ") + mk(has_gyro);
+        if (!(has_ud && has_iq3 && has_gyro))
+            t += L"\r\n  未導入のモデルは download_model.bat --model <ud-iq4-xs|iq3-s|gyro-m|auto> で取得できます。";
+        return t;
+    }
+
     void refresh_environment(bool load_default_cfg, bool log_details = false) {
         if (load_default_cfg) {
             profiles_ = discover_config_profiles(root_dir_);
@@ -1225,6 +1272,7 @@ private:
                       utf8_to_wide(memory_profile_label_ja(resolve_memory_profile(prefs_.memory_profile, env_.ram)));
             if (!rd.warning_ja.empty()) detail += L"\r\n" + utf8_to_wide(rd.warning_ja);
         }
+        detail += format_model_onboarding();
         update_mem_diag();
         set_ctrl_text(edt_env_detail_, detail);
 
@@ -1772,12 +1820,8 @@ private:
                                   L"状態: 稼働中 (READY) — http://" +
                                       utf8_to_wide(cfg_.host == "0.0.0.0" ? "127.0.0.1" : cfg_.host) +
                                       L":" + std::to_wstring(cfg_.port));
-                    std::wstring m = L"API: OK | モデル: " + pack_short +
-                                     L" | slots: " + std::to_wstring(s.expert_slots) +
-                                     L" | VRAM空き: " + std::to_wstring(s.vram_free_mib) + L" MiB" +
-                                     L" | 日本語ガード: " + (s.lang_guard_enabled ? utf8_to_wide(s.lang_guard_mode) : L"OFF") +
-                                     L" | ステアリング: " + (s.cvec_enabled ? (L"ON(" + utf8_to_wide(format_double_compact(s.cvec_scale)) + L")") : L"OFF");
-                    set_ctrl_text(lbl_metrics_, m);
+                    set_ctrl_text(lbl_metrics_,
+                                  L"API: OK | " + utf8_to_wide(format_live_metrics_summary(s, wide_to_utf8(pack_short))));
                 } else if (s.reachable) {
                     set_ctrl_text(lbl_status_, L"状態: モデルロード中 (" + pack_short + L")...");
                 }
@@ -1823,6 +1867,7 @@ private:
 
                     case IDC_BTN_START: start_server(); break;
                     case IDC_BTN_STOP:  stop_current(); break;
+                    case IDC_BTN_COPY_URL: copy_api_url_to_clipboard(); break;
                     case IDC_BTN_BUILD: start_build(); break;
                     case IDC_BTN_RESCAN:
                         sync_config_from_ui(true);

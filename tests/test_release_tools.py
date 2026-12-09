@@ -626,3 +626,173 @@ def test_example_config_has_no_legacy_env_keys():
     assert cfg["model_name"] == "architec-iq3-s"
     assert not [k for k in cfg["env"] if k.startswith("STRATA_")]
     assert len([k for k in cfg["env"] if k.startswith("ARCHI_")]) == 8
+
+
+# ---------------------------------------------------------------- v1.3.0: 3-model onboarding
+ALL_MODELS = ("ud-iq4-xs", "iq3-s", "gyro-m")
+
+
+@pytest.mark.parametrize("name,want", [
+    ("ud-iq4-xs", "ud-iq4-xs"), ("ud_iq4_xs", "ud-iq4-xs"), ("UD4XS", "ud-iq4-xs"),
+    ("iq3-s", "iq3-s"), ("iq3_s", "iq3-s"), ("gsq-rco-iq3-s", "iq3-s"), ("gsq_rco_iq3_s", "iq3-s"),
+    ("gyro-m", "gyro-m"), ("gyro_m", "gyro-m"), ("gyro-m-tq2-0", "gyro-m"), ("gyro_m_tq2_0", "gyro-m"),
+    ("auto", "auto"), (" Auto ", "auto"),
+])
+def test_normalize_model_id(name, want):
+    assert pm.normalize_model_id(name) == want
+
+
+def test_normalize_model_id_invalid():
+    for bad in ("nope", "", "xe-strata-iq3-s"):
+        with pytest.raises(ValueError):
+            pm.normalize_model_id(bad)
+
+
+def test_resolve_auto_model():
+    assert pm.resolve_auto_model(32.0) == "gyro-m"
+    assert pm.resolve_auto_model(40.0) == "gyro-m"
+    assert pm.resolve_auto_model(61.6) == "ud-iq4-xs"
+    assert pm.resolve_auto_model(None) == "ud-iq4-xs"
+    ram = pm.detect_total_ram_gib()
+    assert ram is None or ram > 0
+
+
+def test_paths_backward_compatible_default(tmp_path):
+    p = pm.paths(str(tmp_path))
+    for k in ("models", "shard1", "shard2", "mmproj_bf16", "mmproj_q8", "pack", "profile", "config",
+              "model", "shards", "native_shard", "ple_shard"):
+        assert k in p, k
+    assert p["models"] == os.path.join(str(tmp_path), "data", "models")
+    assert p["pack"].endswith(os.path.join("packs", "iq3_s"))
+    assert p["profile"].endswith(os.path.join("data", "expert-profile.bin"))
+    assert p["shards"] == [p["shard1"], p["shard2"]]
+    assert p["native_shard"] == p["shard1"] and p["ple_shard"] == p["shard2"]
+
+
+def test_paths_per_model(tmp_path):
+    r = str(tmp_path)
+    ud = pm.paths(r, "ud-iq4-xs")
+    assert len(ud["shards"]) == 4 and ud["ple_shard"] == ud["shards"][3] == ud["shard4"]
+    assert ud["native_shard"] == ud["shards"][0]
+    assert os.path.dirname(ud["shards"][0]).endswith(os.path.join("data", "models", "ud_iq4_xs"))
+    assert ud["pack"].endswith(os.path.join("packs", "ud_iq4_xs"))
+    assert ud["profile"].endswith("expert-profile-ud-iq4-xs.bin")
+    gy = pm.paths(r, "gyro-m")
+    assert len(gy["shards"]) == 1 and gy["native_shard"] == gy["ple_shard"]
+    assert os.path.dirname(gy["shards"][0]).endswith(os.path.join("data", "models", "gyro_m_tq2_0"))
+    assert gy["pack"].endswith(os.path.join("packs", "gyro_m_tq2_0"))
+    # shared vision weights
+    for m in ALL_MODELS:
+        q = pm.paths(r, m)
+        assert q["mmproj_bf16"] == pm.paths(r)["mmproj_bf16"] and q["mmproj_q8"] == pm.paths(r)["mmproj_q8"]
+        assert os.path.dirname(q["mmproj_q8"]).endswith(os.path.join("data", "models"))
+
+
+def test_status_and_space_report_per_model(tmp_path):
+    r = str(tmp_path)
+    want = {"ud-iq4-xs": 4, "iq3-s": 2, "gyro-m": 1}
+    for m, n in want.items():
+        p, items, missing = pm.status(r, True, m)
+        assert len(items) == n + 1 and len(missing) == n + 1
+        assert [k for k, _, _ in items][-1] == "mmproj_bf16"
+        p, items, missing = pm.status(r, False, m)
+        assert len(items) == n
+        free, dl, need = pm.space_report(r, missing, False, m)
+        assert dl == sum(s for _, _, s in missing) and need > dl and free > 0
+    assert pm.status(r, False, "ud-iq4-xs")[1][1][2] == 49604491008
+    assert pm.status(r, False, "gyro-m")[1][0][2] == 91965774272
+    assert pm.space_report(r, [], False, "ud-iq4-xs")[2] == 62 * pm.GIB
+    assert pm.space_report(r, [], False, "gyro-m")[2] == 34 * pm.GIB
+
+
+def _arg(cfg, flag):
+    a = cfg["args"]
+    return a[a.index(flag) + 1]
+
+
+def test_make_config_all_models(tmp_path):
+    r = str(tmp_path)
+    ud = pm.make_config(r, True, "ud-iq4-xs")
+    assert ud["model_name"] == "architec-ud-iq4-xs" and _arg(ud, "--max-context") == "262144"
+    assert _arg(ud, "--native").endswith("00001-of-00004.gguf")
+    assert _arg(ud, "--ple-gguf").endswith("00004-of-00004.gguf")
+    assert _arg(ud, "--pack") == "data/packs/ud_iq4_xs"
+    assert _arg(ud, "--expert-profile") == "data/expert-profile-ud-iq4-xs.bin"
+    assert ud["expert_profile_save"] == "data/expert_profile_ud_iq4_xs_learned.bin"
+    assert ud["conversation_save"] == "data/conversations-ud-iq4-xs"
+    assert ud["vision"]["mmproj"] == "data/models/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
+
+    iq = pm.make_config(r, True, "iq3-s")
+    assert iq == pm.make_config(r)  # default model is iq3-s
+    assert iq["model_name"] == "architec-iq3-s" and _arg(iq, "--max-context") == "262144"
+    assert _arg(iq, "--native").endswith("00001-of-00002.gguf")
+    assert _arg(iq, "--ple-gguf").endswith("00002-of-00002.gguf")
+    assert _arg(iq, "--native").startswith("data/models/Qwen3.8")
+    assert iq["expert_profile_save"] == "data/expert_profile_learned.bin"
+    assert iq["conversation_save"] == "data/conversations"
+    assert "--conversation-cache-mib" not in iq["args"]
+
+    gy = pm.make_config(r, True, "gyro-m")
+    assert gy["model_name"] == "architec-gyro-m" and _arg(gy, "--max-context") == "131072"
+    assert _arg(gy, "--native") == _arg(gy, "--ple-gguf") == "data/models/gyro_m_tq2_0/Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf"
+    assert _arg(gy, "--conversation-cache-mib") == "512"
+    assert gy["expert_profile_save"] == "data/expert_profile_gyro_m_learned.bin"
+    assert gy["conversation_save"] == "data/conversations-gyro-m"
+    assert gy["vision"]["model"] == _arg(gy, "--native")
+
+    for cfg in (ud, iq, gy):
+        raw = json.dumps(cfg)
+        assert "xe-strata" not in raw.lower() and "STRATA_" not in raw
+        assert not [k for k in cfg["env"] if k.startswith("STRATA_")]
+        assert str(tmp_path) not in raw
+
+
+def test_list_models_cli(capsys):
+    assert pm.main(["--list-models"]) == 0
+    out = capsys.readouterr().out
+    for m in ALL_MODELS:
+        assert m in out
+    assert "auto on this host" in out
+
+
+@pytest.mark.parametrize("model,name", [("ud-iq4-xs", "architec-ud-iq4-xs"), ("gyro-m", "architec-gyro-m"),
+                                         ("GYRO_M", "architec-gyro-m"), ("auto", None)])
+def test_write_config_only_model(tmp_path, capsys, model, name):
+    assert pm.main(["--root", str(tmp_path), "--write-config-only", "--model", model]) == 0
+    cfg = json.loads((tmp_path / "config" / "architec.json").read_text())
+    assert cfg["model_name"] == (name or cfg["model_name"])
+    assert cfg["model_name"] in {"architec-ud-iq4-xs", "architec-gyro-m"}
+    assert not [k for k in cfg["env"] if k.startswith("STRATA_")]
+
+
+def test_invalid_model_cli_exits(tmp_path):
+    with pytest.raises(SystemExit):
+        pm.main(["--root", str(tmp_path), "--model", "bogus"])
+
+
+def test_check_only_per_model(tmp_path, capsys):
+    assert pm.main(["--root", str(tmp_path), "--check-only", "--model", "gyro-m"]) == 1
+    out = capsys.readouterr().out
+    assert "shard1" in out and "shard2" not in out and "model: gyro-m" in out
+
+
+def test_build_pack_accepts_shard_lists(tmp_path, shards):
+    """build_pack(shards[0], out_dir=..., shards=[...]) works for 1 and 2 shards (4 is covered above)."""
+    kvs = [("general.architecture", 8, "synthetic"), ("tokenizer.ggml.model", 8, "gpt2"),
+           ("tokenizer.ggml.pre", 8, "qwen2"),
+           ("tokenizer.ggml.tokens", 9, (8, shards["toks"])),
+           ("tokenizer.ggml.merges", 9, (8, ["h e"])),
+           ("tokenizer.ggml.eos_token_id", 4, 260)]
+
+    single = tmp_path / "single.gguf"
+    write_gguf(single, kvs, [
+        ("blk.0.ffn_gate_exps.weight", [256, 2, N_EXPERT], 21, b"".join(shards["gate"])),
+        ("blk.0.ffn_up_exps.weight", [256, 2, N_EXPERT], 21, b"".join(shards["up"])),
+        ("blk.0.ffn_down_exps.weight", [32, 2, N_EXPERT], 20, b"".join(shards["down"])),
+    ])
+    one = bp.build_pack(str(single), out_dir=str(tmp_path / "p1"), shards=[str(single)])
+    assert one["n_shards"] == 1
+    want = b"".join(shards["gate"][e] + shards["up"][e] + shards["down"][e] for e in range(N_EXPERT))
+    assert (tmp_path / "p1" / "experts.bin").read_bytes() == want
+    two = bp.build_pack(str(shards["s1"]), out_dir=str(tmp_path / "p2"), shards=[str(shards["s1"]), str(shards["s2"])])
+    assert two["n_shards"] == 2

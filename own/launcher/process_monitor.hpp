@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -49,6 +50,15 @@ struct HealthSnapshot {
     double cvec_scale = 0.0;
     int64_t keepwarm_count = 0;
     std::string engine_failure;
+    // v1.3.0 (all optional: older servers simply leave these at their defaults)
+    std::string model_name;
+    int64_t max_context = 0;
+    double ttft_ms_p50 = 0.0;
+    int64_t requests_total = 0;
+    double uptime_s = 0.0;
+    bool conv_enabled = false;
+    int64_t conv_count = 0;
+    double conv_total_mib = 0.0;
 };
 
 inline bool parse_health_json(std::string_view body, bool& loaded_out, std::string& status_out) {
@@ -66,6 +76,24 @@ inline bool parse_metrics_json(std::string_view body, HealthSnapshot& snap) {
         if (auto* v = eng->find("version")) snap.version = v->as_string("");
         if (auto* v = eng->find("expert_slots")) snap.expert_slots = v->as_int(0);
         if (auto* v = eng->find("vram_free_mib")) snap.vram_free_mib = v->as_int(-1);
+        if (auto* v = eng->find("model"); v && v->is_string()) snap.model_name = v->sval;
+        if (auto* v = eng->find("max_context")) snap.max_context = v->as_int(0);
+    }
+    {
+        const JsonValue* lat = j.find("latency_summary");
+        if (!(lat && lat->is_object())) lat = j.find("latency");
+        if (lat && lat->is_object()) {
+            if (auto* v = lat->find("ttft_ms_p50")) snap.ttft_ms_p50 = v->as_double(0.0);
+        }
+    }
+    if (auto* tot = j.find("totals"); tot && tot->is_object()) {
+        if (auto* v = tot->find("requests")) snap.requests_total = v->as_int(0);
+    }
+    if (auto* v = j.find("uptime_s")) snap.uptime_s = v->as_double(0.0);
+    if (auto* cv = j.find("conversations"); cv && cv->is_object()) {
+        if (auto* v = cv->find("enabled")) snap.conv_enabled = v->as_bool(false);
+        if (auto* v = cv->find("count")) snap.conv_count = v->as_int(0);
+        if (auto* v = cv->find("total_mib")) snap.conv_total_mib = v->as_double(0.0);
     }
     if (auto* live = j.find("live"); live && live->is_object()) {
         if (auto* v = live->find("state")) snap.live_state = v->as_string("");
@@ -92,6 +120,34 @@ inline bool parse_metrics_json(std::string_view body, HealthSnapshot& snap) {
         }
     }
     return true;
+}
+
+// One-line live status for the main bar (UTF-8). Pure; unit-tested.
+inline std::string format_live_metrics_summary(const HealthSnapshot& s, const std::string& fallback_pack_label) {
+    auto num = [](double v, int prec) {
+        char b[48];
+        std::snprintf(b, sizeof b, "%.*f", prec, v);
+        return std::string(b);
+    };
+    std::string o = "モデル: " + (s.model_name.empty() ? fallback_pack_label : s.model_name);
+    o += " | slots=" + std::to_string(s.expert_slots);
+    if (s.vram_free_mib >= 0) o += " | VRAM空き " + std::to_string(s.vram_free_mib) + " MiB";
+    if (s.tok_s > 0.0) o += " | " + num(s.tok_s, 1) + " tok/s";
+    else if (s.ttft_ms_p50 > 0.0) o += " | TTFT " + num(s.ttft_ms_p50, 0) + "ms";
+    o += std::string(" | Vision: ") + (s.vision_ready ? "OK" : "待機");
+    o += " | 日本語ガード: " + (s.lang_guard_enabled ? s.lang_guard_mode : std::string("OFF"));
+    o += " | ステアリング: ";
+    if (s.cvec_enabled) o += "ON(" + num(s.cvec_scale, 2) + ")";
+    else o += "OFF";
+    if (s.conv_enabled) o += " | 会話: " + std::to_string(s.conv_count) + "件 (" + num(s.conv_total_mib, 1) + "MiB)";
+    return o;
+}
+
+// OpenAI-compatible base URL for clients (wildcard / empty bind hosts map to loopback).
+inline std::string build_api_base_url(const std::string& host, int port) {
+    std::string h = host;
+    if (h.empty() || h == "0.0.0.0" || h == "::") h = "127.0.0.1";
+    return "http://" + h + ":" + std::to_string(port) + "/v1";
 }
 
 #ifdef _WIN32

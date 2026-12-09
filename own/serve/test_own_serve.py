@@ -346,6 +346,9 @@ class TestServer(ServerRig):
         self.assertEqual((r["output_tokens"], r["drafts_offered"], r["drafts_accepted"]), (2, 4, 3))
         self.assertEqual(http_json(self.url + "/health"), {"loaded": True, "status": "ok"})
         self.assertEqual(http_json(self.url + "/v1/models")["data"][0]["id"], "own-test")
+        self.assertGreaterEqual(m["uptime_s"], 0.0)
+        self.assertEqual(m["conversations"], {"enabled": False, "count": 0, "total_mib": 0.0})
+        self.assertEqual(m["structured_outputs"], {"requests": 0, "valid_json": 0, "invalid_json": 0})
 
     def test_bad_request_is_400(self):
         try:

@@ -3,6 +3,26 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.3.0] - 2026-12-09
+
+Feature release: 3-model onboarding (`BL-06`), structured outputs and conversation management in `own/serve/`, and a richer GUI launcher. No SPIR-V kernel changes; existing configs, packs, and clients keep working.
+
+### Added
+- **3-model onboarding in `download_model.bat` / `tools/prepare_model.py`**: `--model {auto,ud-iq4-xs,iq3-s,gyro-m}` (aliases such as `ud_iq4_xs`, `ud4xs`, `gsq-rco-iq3-s`, `gyro_m_tq2_0` accepted; default stays `iq3-s` for backward compatibility) and `--list-models` (RAM, context, shard count, download size, and the `auto` recommendation for this host). `auto` picks `gyro-m` at <= 40 GiB RAM, otherwise `ud-iq4-xs`.
+  - `ud-iq4-xs`: 4 shards from `unsloth/Qwen3.8-Flash-Next-GGUF` into `data/models/ud_iq4_xs/`, pack `data/packs/ud_iq4_xs`, `--max-context 262144`.
+  - `iq3-s`: unchanged layout (`data/models/`, `data/packs/iq3_s`).
+  - `gyro-m`: single GGUF from `agentionai/Qwen3.8-Flash-Next-Gyro-GGUF` into `data/models/gyro_m_tq2_0/`, pack `data/packs/gyro_m_tq2_0`, `--max-context 131072`, `--conversation-cache-mib 512`.
+  - The Vision `mmproj` is shared in `data/models/`, so it is downloaded and converted once for all models. `download_model.bat` without arguments shows the catalog and an interactive prompt (Enter = `auto`); with arguments it forwards them unchanged.
+- **OpenAI `response_format`** (`json_object` / `json_schema`) support in `own/serve/`.
+- **Conversation snapshot management** in `own/serve/`: `GET /v1/conversations` (inspection) and `DELETE /v1/conversations/<id>` (safe deletion); `/metrics` now reports `conversations`, `structured_outputs`, and `uptime_s`.
+- **GUI launcher**: expanded live metrics bar (served model ID, live tok/s / TTFT, Vision readiness, conversation cache summary), a one-click API URL copy button, and 3-model onboarding status in the Environment tab.
+
+### Changed
+- Bumped version references to `1.3.0`.
+
+### Tests
+- Added `tests/test_release_tools.py` coverage for model-id normalization, `auto` resolution, per-model `paths` / `status` / `space_report` / `make_config`, `--list-models`, `--write-config-only --model ...`, and 1/2/4-shard `build_pack`.
+
 ## [1.2.0] - 2026-12-09
 
 Independent-branding canonicalization release updating `architec.exe` (`architec-core-1.2.0`), `architec-vision.exe` (`architec-vision-core-1.2.0`), and `architec-launcher.exe` (`architec-launcher-1.2.0`). No SPIR-V kernel changes; existing configs, packs, and clients keep working through silent backward-compatibility paths.

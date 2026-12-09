@@ -610,6 +610,70 @@ void test_metrics_parser() {
     CHECK(!snap.cvec_enabled && snap.cvec_loaded);
 }
 
+void test_v13_metrics_fields_and_live_summary() {
+    const char* full = R"({
+        "engine": {"model": "architec-ud-iq4-xs", "max_context": 262144, "version": "v", "expert_slots": 64, "vram_free_mib": 2048},
+        "live": {"state": "idle", "tok_s": 0.0},
+        "latency_summary": {"samples": 3, "ttft_ms_p50": 412.6},
+        "totals": {"requests": 7},
+        "uptime_s": 123.4,
+        "vision": {"ready": true},
+        "conversations": {"enabled": true, "count": 3, "total_mib": 12.34},
+        "runtime_control": {"lang_guard": {"enabled": true, "mode": "ja"}, "control_vector": {"enabled": true, "default_scale": 0.5}}
+    })";
+    HealthSnapshot s;
+    CHECK(parse_metrics_json(full, s));
+    CHECK(s.model_name == "architec-ud-iq4-xs");
+    CHECK(s.max_context == 262144);
+    CHECK(std::fabs(s.ttft_ms_p50 - 412.6) < 1e-6);
+    CHECK(s.requests_total == 7);
+    CHECK(std::fabs(s.uptime_s - 123.4) < 1e-6);
+    CHECK(s.conv_enabled && s.conv_count == 3 && std::fabs(s.conv_total_mib - 12.34) < 1e-6);
+
+    // Legacy server without any v1.3.0 field: defaults, still parses.
+    HealthSnapshot old;
+    CHECK(parse_metrics_json(R"({"engine": {"version": "x", "expert_slots": 5}, "live": {"tok_s": 1.5}})", old));
+    CHECK(old.model_name.empty() && old.max_context == 0 && old.ttft_ms_p50 == 0.0);
+    CHECK(old.requests_total == 0 && old.uptime_s == 0.0);
+    CHECK(!old.conv_enabled && old.conv_count == 0 && old.conv_total_mib == 0.0);
+
+    // TTFT shown when idle (tok_s == 0); served model id preferred over fallback.
+    std::string line = format_live_metrics_summary(s, "fallback-pack");
+    CHECK(line.find("architec-ud-iq4-xs") != std::string::npos);
+    CHECK(line.find("fallback-pack") == std::string::npos);
+    CHECK(line.find("slots=64") != std::string::npos);
+    CHECK(line.find("VRAM空き 2048 MiB") != std::string::npos);
+    CHECK(line.find("TTFT 413ms") != std::string::npos);
+    CHECK(line.find("tok/s") == std::string::npos);
+    CHECK(line.find("Vision: OK") != std::string::npos);
+    CHECK(line.find("日本語ガード: ja") != std::string::npos);
+    CHECK(line.find("ステアリング: ON(0.50)") != std::string::npos);
+    CHECK(line.find("会話: 3件 (12.3MiB)") != std::string::npos);
+
+    // tok/s wins over TTFT while generating.
+    s.tok_s = 42.25;
+    line = format_live_metrics_summary(s, "fallback-pack");
+    CHECK(line.find("tok/s") != std::string::npos && line.find("TTFT") == std::string::npos);
+
+    // Legacy snapshot: fallback label, Vision waiting, guard/steering OFF, no conversation segment.
+    line = format_live_metrics_summary(old, "fallback-pack");
+    CHECK(line.find("fallback-pack") != std::string::npos);
+    CHECK(line.find("1.5 tok/s") != std::string::npos);
+    CHECK(line.find("Vision: 待機") != std::string::npos);
+    CHECK(line.find("日本語ガード: OFF") != std::string::npos);
+    CHECK(line.find("ステアリング: OFF") != std::string::npos);
+    CHECK(line.find("会話:") == std::string::npos);
+    old.tok_s = 0.0;
+    line = format_live_metrics_summary(old, "fallback-pack");
+    CHECK(line.find("TTFT") == std::string::npos && line.find("tok/s") == std::string::npos);
+
+    CHECK(build_api_base_url("0.0.0.0", 8080) == "http://127.0.0.1:8080/v1");
+    CHECK(build_api_base_url("::", 9000) == "http://127.0.0.1:9000/v1");
+    CHECK(build_api_base_url("", 1) == "http://127.0.0.1:1/v1");
+    CHECK(build_api_base_url("127.0.0.1", 8080) == "http://127.0.0.1:8080/v1");
+    CHECK(build_api_base_url("192.168.1.10", 8081) == "http://192.168.1.10:8081/v1");
+}
+
 #ifdef _WIN32
 void test_win32_managed_process_and_job_cleanup() {
     ManagedProcess proc;
@@ -1233,6 +1297,7 @@ int main() {
     test_pack_discovery_and_companion_sync();
     test_v12_prefs_protected_profiles_and_verified_cvec_preset();
     test_metrics_parser();
+    test_v13_metrics_fields_and_live_summary();
     test_h_presets_and_cpu_isa();
     test_v14_ram_diagnostics_and_memory_profile();
     test_v14_gyro_m_single_gguf_sync();

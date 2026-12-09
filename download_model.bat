@@ -1,8 +1,9 @@
 @echo off
 rem Origin: own (ArcHitecture)
-rem Download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF (IQ3_S, 2 shards) + mmproj, build the pack,
+rem Download one of 3 models (ud-iq4-xs / iq3-s / gyro-m) + the shared mmproj, build the pack,
 rem convert mmproj to Q8_0, generate the initial profile and config\architec.json.
-rem Extra arguments are passed to tools\prepare_model.py.
+rem With arguments: passed as-is to tools\prepare_model.py (e.g. --model gyro-m).
+rem Without arguments: print the model catalog and ask which model to prepare (Enter = auto).
 setlocal EnableExtensions
 cd /d "%~dp0"
 
@@ -20,7 +21,28 @@ if errorlevel 1 (
 )
 
 echo [download_model] python: %PY%
-"%PY%" tools\prepare_model.py %*
+if not "%~1"=="" (
+  "%PY%" tools\prepare_model.py %*
+  goto :after
+)
+
+"%PY%" tools\prepare_model.py --list-models
+echo.
+echo Select a model:
+echo   [1] ud-iq4-xs (64 GB recommended, highest quality)
+echo   [2] iq3-s     (64 GB, fast)
+echo   [3] gyro-m    (32 GB RAM / ArcHitecture-L)
+echo   [A] auto [default]
+set "MODEL_CHOICE=auto"
+set "ANSWER="
+set /p "ANSWER=Choice [1/2/3/A, Enter = auto]: "
+if "%ANSWER%"=="1" set "MODEL_CHOICE=ud-iq4-xs"
+if "%ANSWER%"=="2" set "MODEL_CHOICE=iq3-s"
+if "%ANSWER%"=="3" set "MODEL_CHOICE=gyro-m"
+echo [download_model] model: %MODEL_CHOICE%
+"%PY%" tools\prepare_model.py --model %MODEL_CHOICE%
+
+:after
 if errorlevel 1 (
   echo [download_model] ERROR: prepare_model.py failed.
   exit /b 1

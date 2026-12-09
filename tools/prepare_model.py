@@ -1,15 +1,16 @@
 # Origin: own (ArcHitecture)
 # SPDX-License-Identifier: MIT
-"""Download the public model, build the ArcHitecture pack and write config/architec.json.
+"""Download a public model, build the ArcHitecture pack and write config/architec.json.
 
-Standard library only. Layout under --root (default: the repository root):
-  data/models/<shard1>.gguf, <shard2>.gguf, mmproj-...-BF16.gguf, mmproj-...-Q8_0.gguf
+Standard library only. Three models are supported (--list-models): ud-iq4-xs, iq3-s (default), gyro-m.
+Layout under --root (default: the repository root), iq3-s shown (other models use per-model subfolders):
+  data/models/<shard1>.gguf, <shard2>.gguf, mmproj-...-BF16.gguf, mmproj-...-Q8_0.gguf (mmproj is shared)
   data/packs/iq3_s/            (tools/build_pack.py output)
   data/expert-profile.bin      (initial STRP profile)
   config/architec.json
 
-Options: --check-only (diagnose and exit), --skip-download, --no-vision, --write-config-only, --root DIR,
---hf-token TOKEN (or the HF_TOKEN environment variable).
+Options: --model {auto,ud-iq4-xs,iq3-s,gyro-m}, --list-models, --check-only (diagnose and exit), --skip-download,
+--no-vision, --write-config-only, --root DIR, --hf-token TOKEN (or the HF_TOKEN environment variable).
 """
 import argparse
 import json
@@ -30,23 +31,167 @@ GIB = 1 << 30
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+DEFAULT_MODEL = "iq3-s"
+# Shared vision weights live in data/models/ for every model (downloaded once).
+MODEL_CATALOG = {
+    "ud-iq4-xs": {
+        "title": "Qwen3.8-Flash-Next UD-IQ4_XS (Unsloth, highest quality)",
+        "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+        "shards": [
+            ("UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf", 10946618),
+            ("UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00004.gguf", 49604491008),
+            ("UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00004.gguf", 15256783680),
+            ("UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf", 28800138432),
+        ],
+        "native": 0, "ple": 3,
+        "models_subdir": "ud_iq4_xs",
+        "pack": "ud_iq4_xs",
+        "profile": "expert-profile-ud-iq4-xs.bin",
+        "profile_save": "expert_profile_ud_iq4_xs_learned.bin",
+        "conversation_save": "conversations-ud-iq4-xs",
+        "model_name": "architec-ud-iq4-xs",
+        "max_context": 262144,
+        "extra_args": [],
+        "pack_estimate": 62 * GIB,
+        "ram_gib": 64,
+        "note": "highest quality",
+    },
+    "iq3-s": {
+        "title": "Qwen3.8-Flash-Next GSQ-RCO IQ3_S (fast & compact, default)",
+        "repo": HF_REPO,
+        "shards": [(SHARD1_REL, SIZES[SHARD1_REL]), (SHARD2_REL, SIZES[SHARD2_REL])],
+        "native": 0, "ple": 1,
+        "models_subdir": "",
+        "pack": "iq3_s",
+        "profile": "expert-profile.bin",
+        "profile_save": "expert_profile_learned.bin",
+        "conversation_save": "conversations",
+        "model_name": "architec-iq3-s",
+        "max_context": 262144,
+        "extra_args": [],
+        "pack_estimate": SIZES[SHARD1_REL] + SIZES[SHARD2_REL],
+        "ram_gib": 64,
+        "note": "fast & compact",
+    },
+    "gyro-m": {
+        "title": "Qwen3.8-Flash-Next Gyro-M TQ2_0 (ArcHitecture-L, 32 GB)",
+        "repo": "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF",
+        "shards": [("Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf", 91965774272)],
+        "native": 0, "ple": 0,
+        "models_subdir": "gyro_m_tq2_0",
+        "pack": "gyro_m_tq2_0",
+        "profile": "expert-profile-gyro-m.bin",
+        "profile_save": "expert_profile_gyro_m_learned.bin",
+        "conversation_save": "conversations-gyro-m",
+        "model_name": "architec-gyro-m",
+        "max_context": 131072,
+        "extra_args": ["--conversation-cache-mib", "512"],
+        "pack_estimate": 34 * GIB,
+        "ram_gib": 32,
+        "note": "32 GB RAM",
+    },
+}
+
+MODEL_ALIASES = {
+    "ud-iq4-xs": "ud-iq4-xs", "ud_iq4_xs": "ud-iq4-xs", "ud4xs": "ud-iq4-xs",
+    "iq3-s": "iq3-s", "iq3_s": "iq3-s", "gsq-rco-iq3-s": "iq3-s", "gsq_rco_iq3_s": "iq3-s",
+    "gyro-m": "gyro-m", "gyro_m": "gyro-m", "gyro-m-tq2-0": "gyro-m", "gyro_m_tq2_0": "gyro-m",
+    "auto": "auto",
+}
+AUTO_RAM_THRESHOLD_GIB = 40.0
+
+
+def normalize_model_id(name):
+    """Canonical model id ('ud-iq4-xs' | 'iq3-s' | 'gyro-m' | 'auto') from a name or alias; ValueError otherwise."""
+    key = str(name).strip().lower()
+    if key not in MODEL_ALIASES:
+        raise ValueError("unknown model %r (choose from: %s)" % (name, ", ".join(["auto"] + list(MODEL_CATALOG))))
+    return MODEL_ALIASES[key]
+
+
+def detect_total_ram_gib():
+    """Total physical RAM in GiB (stdlib only), or None when it cannot be detected."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("sullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            st = MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return None
+            return st.ullTotalPhys / GIB
+        with open("/proc/meminfo", "r", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024 / GIB
+    except Exception:
+        return None
+    return None
+
+
+def resolve_auto_model(ram_gib=None):
+    """'auto' choice: <= 40 GiB RAM -> gyro-m; otherwise (or unknown) -> ud-iq4-xs."""
+    if ram_gib is not None and ram_gib <= AUTO_RAM_THRESHOLD_GIB:
+        return "gyro-m"
+    return "ud-iq4-xs"
+
+
+def _spec(model):
+    return MODEL_CATALOG[normalize_model_id_strict(model)]
+
+
+def normalize_model_id_strict(model):
+    m = normalize_model_id(model)
+    if m == "auto":
+        m = resolve_auto_model(detect_total_ram_gib())
+    return m
+
+
+def list_models(out=print):
+    ram = detect_total_ram_gib()
+    rec = resolve_auto_model(ram)
+    out("%-10s %-8s %-9s %-7s %-10s %s" % ("model", "RAM", "context", "shards", "download", "description"))
+    for mid, m in MODEL_CATALOG.items():
+        dl = sum(sz for _, sz in m["shards"])
+        out("%-10s %-8s %-9d %-7d %-10s %s%s" % (
+            mid, "%d GB" % m["ram_gib"], m["max_context"], len(m["shards"]), "%.1f GiB" % (dl / GIB), m["title"],
+            "  [default]" if mid == DEFAULT_MODEL else ""))
+    out("shared vision mmproj: %.2f GiB (downloaded once, reused by all models)" % (SIZES[MMPROJ_REL] / GIB))
+    out("auto on this host (%s RAM): %s" % ("%.1f GiB" % ram if ram is not None else "unknown", rec))
+
 
 def _base(rel):
     return rel.rsplit("/", 1)[-1]
 
 
-def paths(root):
-    m = os.path.join(root, "data", "models")
-    return {
+def paths(root, model=DEFAULT_MODEL):
+    spec = _spec(model)
+    mid = normalize_model_id_strict(model)
+    shared = os.path.join(root, "data", "models")  # mmproj is shared by all models
+    m = os.path.join(shared, spec["models_subdir"]) if spec["models_subdir"] else shared
+    shards = [os.path.join(m, _base(rel)) for rel, _ in spec["shards"]]
+    p = {
+        "model": mid,
         "models": m,
-        "shard1": os.path.join(m, _base(SHARD1_REL)),
-        "shard2": os.path.join(m, _base(SHARD2_REL)),
-        "mmproj_bf16": os.path.join(m, _base(MMPROJ_REL)),
-        "mmproj_q8": os.path.join(m, MMPROJ_Q8_NAME),
-        "pack": os.path.join(root, "data", "packs", "iq3_s"),
-        "profile": os.path.join(root, "data", "expert-profile.bin"),
+        "mmproj_bf16": os.path.join(shared, _base(MMPROJ_REL)),
+        "mmproj_q8": os.path.join(shared, MMPROJ_Q8_NAME),
+        "pack": os.path.join(root, "data", "packs", spec["pack"]),
+        "profile": os.path.join(root, "data", spec["profile"]),
         "config": os.path.join(root, "config", "architec.json"),
+        "shards": shards,
+        "native_shard": shards[spec["native"]],
+        "ple_shard": shards[spec["ple"]],
     }
+    for i, sp in enumerate(shards, 1):
+        p["shard%d" % i] = sp
+    return p
 
 
 # ---------------------------------------------------------------- download
@@ -104,16 +249,17 @@ def _present(path, size):
     return os.path.isfile(path) and os.path.getsize(path) == size
 
 
-def status(root, vision=True):
-    p = paths(root)
-    items = [("shard1", p["shard1"], SIZES[SHARD1_REL]), ("shard2", p["shard2"], SIZES[SHARD2_REL])]
+def status(root, vision=True, model=DEFAULT_MODEL):
+    spec = _spec(model)
+    p = paths(root, model)
+    items = [("shard%d" % i, p["shards"][i - 1], size) for i, (_, size) in enumerate(spec["shards"], 1)]
     if vision:
         items.append(("mmproj_bf16", p["mmproj_bf16"], SIZES[MMPROJ_REL]))
     missing = [(k, path, size) for k, path, size in items if not _present(path, size)]
     return p, items, missing
 
 
-def space_report(root, missing, vision=True):
+def space_report(root, missing, vision=True, model=DEFAULT_MODEL):
     """(free_bytes, download_bytes, total_needed_bytes) for the missing downloads plus the pack expansion."""
     probe = root
     while not os.path.isdir(probe) and os.path.dirname(probe) != probe:
@@ -121,7 +267,7 @@ def space_report(root, missing, vision=True):
     free = shutil.disk_usage(probe).free
     dl = sum(s for _, path, s in missing) - sum(
         os.path.getsize(path + ".part") for _, path, s in missing if os.path.isfile(path + ".part"))
-    pack = SIZES[SHARD1_REL] + SIZES[SHARD2_REL]  # experts.bin ~ the expert tensors of both shards (upper bound)
+    pack = _spec(model)["pack_estimate"]  # experts.bin ~ the expert tensors of the shards (upper bound)
     q8 = SIZES[MMPROJ_REL] // 2 if vision else 0
     return free, max(dl, 0), max(dl, 0) + pack + q8
 
@@ -141,14 +287,15 @@ def find_vision_engine(root):
     return "build/architec-vision.exe"
 
 
-def make_config(root, vision=True):
+def make_config(root, vision=True, model=DEFAULT_MODEL):
     rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
-    p = paths(root)
+    spec = _spec(model)
+    p = paths(root, model)
     cfg = {
         "exe": find_engine(root),
         "cwd": ".",
         "tokenizer": rel(p["pack"]) + "/tokenizer",
-        "model_name": "architec-iq3-s",
+        "model_name": spec["model_name"],
         "host": "127.0.0.1",
         "port": 8080,
         "keepwarm": 25,
@@ -159,16 +306,16 @@ def make_config(root, vision=True):
         "log": "data/logs/architec.log",
         "args": [
             "--pack", rel(p["pack"]),
-            "--native", rel(p["shard1"]),
-            "--ple-gguf", rel(p["shard2"]),
+            "--native", rel(p["native_shard"]),
+            "--ple-gguf", rel(p["ple_shard"]),
             "--expert-profile", rel(p["profile"]),
             "--expert-cache", "auto",
             "--pcie-frac", "0.00",
             "--prefill", "auto",
             "--spec", "4",
-            "--max-context", "262144",
+            "--max-context", str(spec["max_context"]),
             "--kv", "int8",
-        ],
+        ] + list(spec["extra_args"]),
         "env": {
             "ZES_ENABLE_SYSMAN": "1",
             "ARCHI_SKIP_DEVICE_TUNE": "1",
@@ -180,16 +327,16 @@ def make_config(root, vision=True):
             "ARCHI_SERVE_SKIP_CAPTURE": "2",
             "ARCHI_ROUTE_TOP10_SKIP": "1",
         },
-        "expert_profile_save": "data/expert_profile_learned.bin",
+        "expert_profile_save": "data/" + spec["profile_save"],
         "expert_profile_save_every": 600,
-        "conversation_save": "data/conversations",
+        "conversation_save": "data/" + spec["conversation_save"],
         "conversation_save_compress": True,
     }
     if vision:
         cfg["vision"] = {
             "exe": find_vision_engine(root),
             "mmproj": rel(p["mmproj_q8"]),
-            "model": rel(p["shard1"]),  # server.py requires vision.model
+            "model": rel(p["native_shard"]),  # server.py requires vision.model
             "gpu": False,
             "max_tokens": 1024,
             "threads": 8,
@@ -198,35 +345,53 @@ def make_config(root, vision=True):
     return cfg
 
 
-def write_config(root, vision=True):
-    p = paths(root)
+def write_config(root, vision=True, model=DEFAULT_MODEL):
+    p = paths(root, model)
     os.makedirs(os.path.dirname(p["config"]), exist_ok=True)
     with open(p["config"], "w", encoding="utf-8", newline="\n") as f:
-        json.dump(make_config(root, vision), f, indent=2)
+        json.dump(make_config(root, vision, model), f, indent=2)
         f.write("\n")
     return p["config"]
 
 
 # ---------------------------------------------------------------- main
+def _model_arg(value):
+    try:
+        return normalize_model_id(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=os.path.dirname(HERE))
+    ap.add_argument("--model", type=_model_arg, default=DEFAULT_MODEL,
+                    help="auto, ud-iq4-xs, iq3-s (default) or gyro-m (aliases accepted)")
+    ap.add_argument("--list-models", action="store_true", help="print the model catalog and exit")
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--skip-download", action="store_true")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--write-config-only", action="store_true")
     ap.add_argument("--hf-token", default=os.environ.get("HF_TOKEN"))
     a = ap.parse_args(argv)
+    if a.list_models:
+        list_models()
+        return 0
     root = os.path.abspath(a.root)
     vision = not a.no_vision
+    model = normalize_model_id_strict(a.model)
+    spec = MODEL_CATALOG[model]
+    if a.model == "auto":
+        print("auto -> %s" % model)
 
     if a.write_config_only:
-        print("wrote", write_config(root, vision))
+        print("wrote", write_config(root, vision, model))
         return 0
 
-    p, items, missing = status(root, vision)
-    free, dl, need = space_report(root, missing, vision)
+    p, items, missing = status(root, vision, model)
+    free, dl, need = space_report(root, missing, vision, model)
     print("root: %s" % root)
+    print("model: %s (%s)" % (model, spec["title"]))
     for k, path, size in items:
         print("  %-12s %s" % (k, "OK" if _present(path, size) else "MISSING (%.1f GiB)" % (size / GIB)))
     print("  pack         %s" % ("OK" if os.path.isfile(os.path.join(p["pack"], "index.txt")) else "not built"))
@@ -240,13 +405,13 @@ def main(argv=None):
             return 2
         if free < need:
             print("warning: free space is below the download + pack estimate; the pack step may fail")
-        for rel, key in ((SHARD1_REL, "shard1"), (SHARD2_REL, "shard2"), (MMPROJ_REL, "mmproj_bf16")):
-            if key == "mmproj_bf16" and not vision:
-                continue
-            url = "https://huggingface.co/%s/resolve/main/%s" % (HF_REPO, rel)
-            download(url, p[key], SIZES[rel], a.hf_token)
+        jobs = [(spec["repo"], rel, p["shard%d" % i], size) for i, (rel, size) in enumerate(spec["shards"], 1)]
+        if vision:
+            jobs.append((HF_REPO, MMPROJ_REL, p["mmproj_bf16"], SIZES[MMPROJ_REL]))
+        for repo, rel, dest, size in jobs:
+            download("https://huggingface.co/%s/resolve/main/%s" % (repo, rel), dest, size, a.hf_token)
     else:
-        _, _, missing = status(root, vision)
+        _, _, missing = status(root, vision, model)
         if missing:
             print("ERROR: missing: %s" % ", ".join(k for k, _, _ in missing), file=sys.stderr)
             return 2
@@ -254,12 +419,12 @@ def main(argv=None):
     sys.path.insert(0, HERE)
     import build_pack
     print("building pack ...")
-    print(build_pack.build_pack(p["shard1"], p["shard2"], p["pack"]))
+    print(build_pack.build_pack(p["shards"][0], out_dir=p["pack"], shards=p["shards"]))
     os.makedirs(os.path.dirname(p["profile"]), exist_ok=True)
     build_pack.write_initial_expert_profile(p["profile"])
     if vision:
         print("converting mmproj ...", build_pack.convert_mmproj_to_q8_0(p["mmproj_bf16"], p["mmproj_q8"]))
-    print("wrote", write_config(root, vision))
+    print("wrote", write_config(root, vision, model))
     return 0
 
 

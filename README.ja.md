@@ -16,9 +16,9 @@
 ## 主な特徴（Highlights）
 
 - **自己完結。** エンジン全体は `LGPL-3.0-or-later`（GPLv3 Section 7 追加許諾つき）、独立して自作したコンポーネント（`architec-vision`、`architec-launcher`、`own/serve/`、`tools/`、`ACZ1` コーデック、CPU traits 等）は `MIT` です。外部ライブラリのリンクは 0、`FetchContent` は 0、`third_party/` は 0、同梱する外部 DLL は 0 です。
-- **`architec.exe`（`architec-core-1.2.0`）**: 約 28.52 MiB、オフラインで約 96.5 s でビルド可能（既定 `generic-x86_64-v3`；Zen 5 では AVX-512 を実行時自動選択し性能劣化なし）。
-- **`architec-vision.exe`（`architec-vision-core-1.2.0`）**: 約 298.0 KiB の純 CPU 実装（3 ISA 実行時ディスパッチ：`avx512` / `avxvnni` / `avx2`、常駐 VRAM は 0）。
-- **`architec-launcher.exe`（`architec-launcher-1.2.0`）**: 約 0.77 MiB の純 C++20 ＋ Win32 GUI ランチャー（外部 DLL 0・GPU DLL 0、Dark/Light テーマ、環境診断、GUI 内ビルド完結、`.bat` 起動と完全両立）。
+- **`architec.exe`（`architec-core-1.3.0`）**: 約 28.52 MiB、オフラインで約 96.5 s でビルド可能（既定 `generic-x86_64-v3`；Zen 5 では AVX-512 を実行時自動選択し性能劣化なし）。
+- **`architec-vision.exe`（`architec-vision-core-1.3.0`）**: 約 298.0 KiB の純 CPU 実装（3 ISA 実行時ディスパッチ：`avx512` / `avxvnni` / `avx2`、常駐 VRAM は 0）。
+- **`architec-launcher.exe`（`architec-launcher-1.3.0`）**: 約 0.77 MiB の純 C++20 ＋ Win32 GUI ランチャー（外部 DLL 0・GPU DLL 0、Dark/Light テーマ、環境診断、GUI 内ビルド完結、`.bat` 起動と完全両立）。
 - **検証済みモデルパック**: `UD-IQ4_XS`（64 GB 推奨；`IQ3_S` 比で PPL -21%〜-37%、32K 約 81.8 tok/s・252K 約 76.8 tok/s）、`IQ3_S`（32K 約 82〜103 tok/s・252K 約 77〜80 tok/s）、および `Gyro-M`（`TQ2_T`＋Hadamard＋51B Engram `Q8_0`、32 GB RAM `ArcHitecture-L` 向け）。
 - **任意のランタイム制御機能（双方既定 OFF、OFF 時は 0-ULP・オーバーヘッド 0）**: 動的 **Language Guard**（JIS X 0213:2004 保護＋多言語入力時の自動解除）および **Runtime Control Vector**（41 層直交射影・連続スケール・GGUF 持ち込み方式／`.gguf` 非同梱）。
 - **自己完結テスト**: 非 AVX-512 の x86-64-v3 実機で CTest 36/36 PASS（既定 AVX-VNNI・強制純 AVX2 とも不正命令 0 件）＋ Desktop Zen 5 / B70 GPU テストスイート全通過。
@@ -48,7 +48,15 @@ start.bat
 - `--skip-model`: モデルの取得を省略します。
 - `--yes`: 確認の入力を求めません。
 
-`download_model.bat` の既定モデルは `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`（`IQ3_S` 2 シャード＋`mmproj`、推奨空き容量約 140 GB）です。より高品質な `UD-IQ4_XS`（64 GB 推奨）や 32 GB 向け `Gyro-M` も `tools\build_pack.py` と `architec-launcher.exe` で正式対応しています。起動後は `http://127.0.0.1:8080/v1` に OpenAI 互換クライアントから接続できます。
+`download_model.bat` は 3 つのモデルに対応しています。引数なしで実行するとモデル一覧を表示して選択を求めます（Enter で `auto`：RAM 40 GiB 以下は `gyro-m`、それ以外は `ud-iq4-xs`）。スクリプトからは `download_model.bat --model {auto,ud-iq4-xs,iq3-s,gyro-m}`（既定は従来どおり `iq3-s`）または `python tools\prepare_model.py --list-models` を使います。
+
+| `--model` | 取得元 | 構成 | 推奨 RAM / コンテキスト |
+|---|---|---|---|
+| `ud-iq4-xs` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 4 シャード（`data\models\ud_iq4_xs\`） | 64 GB / 252K（最高品質） |
+| `iq3-s` | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` | 2 シャード（`data\models\`、推奨空き容量約 140 GB） | 64 GB / 252K（高速・コンパクト） |
+| `gyro-m` | `agentionai/Qwen3.8-Flash-Next-Gyro-GGUF` | 単一 GGUF（`data\models\gyro_m_tq2_0\`） | 32 GB（`ArcHitecture-L`）/ 128K |
+
+Vision 用 `mmproj` は 3 モデルで共有され、複数モデルを用意しても取得は 1 回だけです。起動後は `http://127.0.0.1:8080/v1` に OpenAI 互換クライアントから接続できます。
 
 ## ArcHitecture-H（汎用 x86-64-v3 ＋ Arc Pro B70 / B65）
 
@@ -90,11 +98,11 @@ start.bat
 
 測定環境: Windows 11 24H2、AMD Zen 5（16C/32T）、Intel Arc Pro B70 32 GB、64 GB DDR5-5600、Intel oneAPI 2026 `icx` ＋ Ninja（`generic-x86_64-v3` 単一バイナリ）。
 
-**バイナリ（v1.2.0；リリースビルド実測検証済み）**
+**バイナリ（v1.3.0；リリースビルド実測検証済み）**
 
 | 項目 | `architec.exe` | `architec-vision.exe` | `architec-launcher.exe` |
 |---|---|---|---|
-| バージョン | `architec-core-1.2.0` | `architec-vision-core-1.2.0` | `architec-launcher-1.2.0` |
+| バージョン | `architec-core-1.3.0` | `architec-vision-core-1.3.0` | `architec-launcher-1.3.0` |
 | サイズ | 約 28.52 MiB（29,903,360 B） | 約 298.0 KiB（305,152 B） | 約 0.770 MiB（807,424 B） |
 | クリーンビルド | 約 96.51 s（オフライン） | 約 3.7 s | 約 5.3 s |
 | その他 | SPIR-V 92 個、92/92 有効（`ContractionOff` 13/275）、同梱 DLL 0 | 3 ISA 自動選択、起動 48.7 ms、待機 Private 7.3 MiB、GPU DLL 0 | 純 C++20＋Win32、待機 Private 約 2.7 MiB、外部/GPU DLL 0 |

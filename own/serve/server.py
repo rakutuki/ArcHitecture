@@ -19,7 +19,9 @@ if __package__ in (None, ""):                       # allow `python own/serve/se
 
 from . import chat_codec as cc
 from . import control_vector as cv
+from . import conversations as conv
 from . import lang_guard as lg
+from . import structured_output as so
 from .engine_ipc import EngineDied, EngineStarting, ArchitecEngine
 from .env_util import get_env_layered
 from .vision_ipc import ResidentVision, VisionUnavailableError
@@ -204,7 +206,7 @@ class Service:
         return matches_model_id(requested, self.model_name)
 
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None):
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
         self.reasoning_budget_tokens = int(reasoning_budget_tokens or 0)
@@ -219,6 +221,10 @@ class Service:
         self.history = collections.deque(maxlen=32)
         self.keepwarm_stats = dict(count=0, last_ok_ts=None, last_ms=None, failures=0)
         self.since = time.time()
+        self.started_at = time.time()
+        self.conversation_save_dir = conversation_save_dir
+        self._stat_lock = threading.Lock()
+        self.structured_stats = {"requests": 0, "valid_json": 0, "invalid_json": 0}
         self.totals = dict(requests=0, prompt_tokens=0, reused=0, output_tokens=0, prompt_ms=0.0, decode_ms=0.0,
                            drafts_offered=0, drafts_accepted=0)
         self.live = dict(state="idle", prompt_read=0, prompt_total=0, generated=0, tok_s=0.0)
@@ -257,7 +263,18 @@ class Service:
                     "engine_failure": self.engine_failure, "latency_summary": self._latency_summary(),
                     "keepwarm": dict(self.keepwarm_stats), "prompt_cache": self.ptc.stats(),
                     "vision": self.vision.stats() if hasattr(self.vision, "stats") else None,
-                    "runtime_control": self._runtime_control_metrics()}
+                    "runtime_control": self._runtime_control_metrics(),
+                    "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
+                    "conversations": conv.summarize_conversations(self.conversation_save_dir),
+                    "structured_outputs": self.structured_snapshot()}
+
+    def structured_snapshot(self):
+        with self._stat_lock:
+            return dict(self.structured_stats)
+
+    def record_structured(self, key):
+        with self._stat_lock:
+            self.structured_stats[key] += 1
 
     def _runtime_control_metrics(self):
         info = getattr(self.engine, "info", None)
@@ -292,7 +309,11 @@ class Service:
             # ---- preparation: runs outside the FifoLock so it never blocks another request's GPU work ----
             budget = self._reasoning_budget(req)
             stops = cc.parse_stop(req.get("stop"))
+            rf_spec = so.parse_response_format(req.get("response_format"))
             messages, images = cc.extract_messages_and_images(req)
+            if rf_spec is not None:
+                messages = so.apply_response_format_messages(messages, rf_spec)
+                self.record_structured("requests")
             tools = cc.resolve_tool_choice(req.get("tools") or None, req.get("tool_choice"))
             kw = req.get("chat_template_kwargs") or {}
             raw_prefix = req.get("architec_prefix")
@@ -466,7 +487,8 @@ class Service:
                    "drafts_accepted": sum(int(s.get("drafts_accepted") or 0) for s in segments), "wallclock_s": dur}
             tps = rec["decode_tok_s"] or (gen / max(1e-6, time.time() - (tg or t0)))
             yield ("done", {"finish": finish, "usage": {"prompt_tokens": len(ids), "completion_tokens": gen,
-                                                        "total_tokens": len(ids) + gen}, "tok_s": tps})
+                                                        "total_tokens": len(ids) + gen}, "tok_s": tps,
+                                "response_format": rf_spec})
         except EngineDied as e:
             self.engine_failure = str(e)
             raise
@@ -563,8 +585,28 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, {"error": {"message": "model not found: %s" % mid}})
         elif p == "/metrics":
             self._json(200, s.metrics())
+        elif p in ("/v1/conversations", "/conversations"):
+            self._json(200, conv.list_conversations(s.conversation_save_dir))
         else:
             self._json(404, {"error": {"message": "not found"}})
+
+    def do_DELETE(self):
+        p, s = self.path.split("?")[0], self.svc
+        pre = next((x for x in ("/v1/conversations/", "/conversations/") if p.startswith(x)), None)
+        if pre is None:
+            return self._json(404, {"error": {"message": "not found"}})
+        sid = urllib.parse.unquote(p[len(pre):])
+        if not sid or not conv.is_valid_session_id(sid):
+            return self._json(400, {"error": {"message": "invalid conversation id"}})
+        if not s.conversation_save_dir:
+            return self._json(400, {"error": {"message": "conversation_save is disabled"}})
+        try:
+            r = conv.delete_conversation(s.conversation_save_dir, sid)
+        except ValueError as e:
+            return self._json(400, {"error": {"message": str(e)}})
+        except OSError as e:
+            return self._json(500, {"error": {"message": "delete failed: %s" % e}})
+        self._json(404 if r.get("not_found") else 200, r)
 
     def do_POST(self):
         if self.path.split("?")[0] not in ("/v1/chat/completions", "/chat/completions"):
@@ -664,7 +706,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": {"message": str(e)}})
         except (EngineDied, EngineStarting, VisionUnavailableError) as e:
             return self._json(503, {"error": {"message": str(e)}})
-        msg = {"role": "assistant", "content": "".join(text) or (None if calls else "")}
+        content = "".join(text)
+        rf = info.get("response_format")
+        if rf is not None and content and not calls:
+            content, ok = so.normalize_json_content(content)
+            self.svc.record_structured("valid_json" if ok else "invalid_json")
+        msg = {"role": "assistant", "content": content or (None if calls else "")}
         if reasoning:
             msg["reasoning_content"] = "".join(reasoning)
         if calls:
@@ -689,6 +736,10 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     tdir = tokenizer or cfg.get("tokenizer")
     root = Path(__file__).resolve().parents[2]
     cwd = Path(cfg.get("cwd") or ".")
+    cs = cfg.get("conversation_save")
+    conv_dir = None
+    if isinstance(cs, str) and cs.strip():
+        conv_dir = str(Path(cs) if os.path.isabs(cs) else (cwd / cs))
     tok = cc.load_tokenizer(tdir, search_roots=[root, cwd, Path.cwd()])
     tmpl = cc.ChatTemplateWrapper(tdir)
     kw = cfg.get("keepwarm") if keepwarm is None else keepwarm
@@ -708,7 +759,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     if engine_kind == "mock":
         return Service(MockEngine(tok), tok, tmpl, name, MockVision(), kw,
                        int(cfg.get("default_max_tokens", 4096)), rbt, ka,
-                       lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg)
+                       lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg,
+                       conversation_save_dir=conv_dir)
     job = WinJob()
     args = conversation_save_args(cfg, list(cfg.get("args", [])))
     args = learned_profile_args(cfg, args)
@@ -740,7 +792,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     if rbt > 0:
         print(f"[architec] thinking budget: {rbt} tokens (reasoning_budget_tokens)", flush=True)
     svc = Service(eng, tok, tmpl, name, vis, kw, int(cfg.get("default_max_tokens", 4096)), rbt, ka,
-                  lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg)
+                  lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg,
+                  conversation_save_dir=conv_dir)
     svc.winjob = job
     return svc
 

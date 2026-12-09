@@ -16,18 +16,30 @@ Vision uses `mmproj-Qwen3.8-Flash-Next-BF16.gguf` (~907.5 MB), automatically con
 ## Get the model
 
 ```bat
-download_model.bat
+download_model.bat                      :: shows the model catalog, asks which model (Enter = auto)
+download_model.bat --model gyro-m       :: scripted: arguments go straight to tools\prepare_model.py
+python tools\prepare_model.py --list-models
 ```
 
-It runs `tools\prepare_model.py` (with `.venv\Scripts\python.exe`, or the system `python` if there is no `.venv`) and:
+`tools\prepare_model.py --model {auto,ud-iq4-xs,iq3-s,gyro-m}` (default `iq3-s`, so existing scripts behave as before) supports all three packs. `--list-models` prints RAM, context, shard count, download size, and the `auto` recommendation for the host (`<= 40 GiB` RAM -> `gyro-m`, otherwise `ud-iq4-xs`).
 
-1. downloads the two `IQ3_S` shards and the `mmproj` file into `data\models\`;
-2. generates the model pack in `data\packs\iq3_s\`;
-3. converts `mmproj` from BF16 to `Q8_0` for `architec-vision.exe`, written to `data\models\mmproj-Qwen3.8-Flash-Next-Q8_0.gguf`;
-4. generates the initial expert profile at `data\expert-profile.bin`;
-5. writes `config\architec.json`.
+| `--model` | Source | Files | Pack / profile | Context | Notes |
+|---|---|---|---|---|---|
+| `ud-iq4-xs` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 4 shards in `data\models\ud_iq4_xs\` (`--native` = shard 1, `--ple-gguf` = shard 4) | `data\packs\ud_iq4_xs`, `data\expert-profile-ud-iq4-xs.bin` | 262144 | 64 GB RAM, highest quality |
+| `iq3-s` | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` | 2 shards in `data\models\` | `data\packs\iq3_s`, `data\expert-profile.bin` | 262144 | 64 GB RAM, fast & compact |
+| `gyro-m` | `agentionai/Qwen3.8-Flash-Next-Gyro-GGUF` | 1 GGUF in `data\models\gyro_m_tq2_0\` (`--native` = `--ple-gguf`) | `data\packs\gyro_m_tq2_0`, `data\expert-profile-gyro-m.bin` | 131072 | 32 GB RAM (`ArcHitecture-L`), `--conversation-cache-mib 512` |
 
-For `UD-IQ4_XS` (N-shard GGUF) or `Gyro-M` (`TQ2_T` + `prism.hadamard`), build the pack directly with `tools\build_pack.py` (which writes `native_experts.txt` v5 + `hadamard.txt` when applicable). Extra arguments are passed through to `prepare_model.py` (`download_model.bat --help` lists them).
+The Vision `mmproj` (`data\models\mmproj-Qwen3.8-Flash-Next-BF16.gguf`, converted to `...-Q8_0.gguf`) is shared by all models and downloaded only once. Each model has its own `model_name` (`architec-ud-iq4-xs` / `architec-iq3-s` / `architec-gyro-m`), learned-profile file, and `conversation_save` folder.
+
+The script runs with `.venv\Scripts\python.exe` (or the system `python` if there is no `.venv`) and:
+
+1. downloads the model shards and the `mmproj` file (resumable);
+2. generates the model pack in `data\packs\<pack>\` with `tools\build_pack.py` (1, 2, or 4 shards);
+3. converts `mmproj` from BF16 to `Q8_0` for `architec-vision.exe`;
+4. generates the initial expert profile;
+5. writes `config\architec.json` (rerun with `--write-config-only --model <id>` to switch models without downloading).
+
+Extra arguments are passed through to `prepare_model.py` (`download_model.bat --help` lists them).
 
 ## Start the server (GUI launcher or `.bat`)
 
@@ -51,7 +63,13 @@ start.bat
 python own\serve\server.py --engine architec --config config\architec.json --port 8080
 ```
 
-It stops with a hint if `config\architec.json` (run `download_model.bat`) or `bin\architec.exe` / `build\architec.exe` (run `build.bat`) is missing. Endpoints: `/v1/chat/completions`, `/v1/models`, `/health`, `/metrics`.
+It stops with a hint if `config\architec.json` (run `download_model.bat`) or `bin\architec.exe` / `build\architec.exe` (run `build.bat`) is missing. Endpoints: `/v1/chat/completions`, `/v1/models`, `/health`, `/metrics`, `/v1/conversations`.
+
+### v1.3.0 additions
+
+- **Structured outputs**: `POST /v1/chat/completions` accepts the OpenAI `response_format` field (`{"type": "json_object"}` or `{"type": "json_schema", "json_schema": {...}}`).
+- **Conversation snapshots**: `GET /v1/conversations` lists/inspects saved snapshots; `DELETE /v1/conversations/<id>` deletes one safely. `/metrics` additionally reports `conversations`, `structured_outputs`, and `uptime_s`.
+- **GUI launcher**: the live metrics bar now shows the served model ID, live tok/s / TTFT, Vision readiness, and a conversation cache summary; a button copies the API URL (`http://127.0.0.1:8080/v1`) in one click; the Environment tab shows the 3-model onboarding status.
 
 ## API examples
 

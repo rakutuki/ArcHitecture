@@ -2,17 +2,17 @@
 # SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.24)
-project(ArcHitectureCore VERSION 1.2.0 LANGUAGES CXX C)
+project(ArcHitectureCore VERSION 1.3.0 LANGUAGES CXX C)
 
 if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Windows|Linux)$")
   message(FATAL_ERROR "ArcHitecture-core builds for Windows and Linux")
 endif()
 
-set(ARCHI_CORE_VERSION "architec-core-1.2.0")
+set(ARCHI_CORE_VERSION "architec-core-1.3.0")
 add_compile_definitions(
   ARCHI_CORE_VERSION="${ARCHI_CORE_VERSION}"
   ARCHI_BACKEND="xe"
-  ARCHI_UPSTREAM_VERSION="1.2.0"
+  ARCHI_UPSTREAM_VERSION="1.3.0"
   ARCHI_UPSTREAM_COMMIT="core-mit"
   ARCHI_KEEP_LEGACY_FALLBACK=0
   ARCHI_BUILD_PLAIN_MODELS=0

@@ -36,7 +36,7 @@ namespace {
 using namespace archi::launcher;
 namespace fs = std::filesystem;
 
-constexpr const char* kLauncherVersion = "architec-launcher-1.2.0";
+constexpr const char* kLauncherVersion = "architec-launcher-1.3.0";
 
 void emit_stdout_utf8(const std::string& text) {
     HANDLE hOut = ::GetStdHandle(STD_OUTPUT_HANDLE);

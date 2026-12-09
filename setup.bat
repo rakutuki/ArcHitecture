@@ -130,10 +130,12 @@ if "%SKIP_MODEL%"=="1" (
   echo config\architec.json exists: model step skipped. Delete it to prepare again.
 ) else (
   if "%YES%"=="0" (
-    set /p "ANS=Download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF IQ3_S (about 84 GB)? [y/N]: "
+    set /p "ANS=Download a Qwen3.8-Flash-Next model pack now (UD-IQ4_XS / IQ3_S / Gyro-M, ~84-94 GB)? [y/N]: "
     if /i not "%ANS%"=="y" goto skipmodel
+    call download_model.bat
+  ) else (
+    call download_model.bat --model auto
   )
-  call download_model.bat
   if errorlevel 1 (
     echo ERROR: model preparation failed.
     exit /b 1
