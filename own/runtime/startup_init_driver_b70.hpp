@@ -453,11 +453,16 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
             o.native_dense_gguf = native_shards;
-            // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple) holds no projections
+            // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple, or a standalone GGUF holding only
+            // per_layer_token_embd.weight) holds no dense projections and must not be appended to native_dense_gguf
             bool ple_only = false;
             try {
                 GgufFile pg(o.ple_gguf);
-                if (const MetaValue* v = pg.get("general.architecture")) ple_only = v->s == "strata-ple";
+                if (const MetaValue* v = pg.get("general.architecture"); v && v->s == "strata-ple") {
+                    ple_only = true;
+                } else if (pg.tensors().size() == 1 && pg.find("per_layer_token_embd.weight") != nullptr) {
+                    ple_only = true;
+                }
             } catch (const std::exception&) {
                 ple_only = false;   // an unreadable table fails with its own message when it loads
             }

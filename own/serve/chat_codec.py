@@ -36,6 +36,22 @@ class ByteTokenizer:
                 out.extend(part.encode("utf-8"))
         return out
 
+    def encode_plain_spans(self, text, plain_spans):
+        if not plain_spans:
+            return self.encode(text, parse_special=True)
+        out, pos = [], 0
+        for m in self._re.finditer(text):
+            s, e = m.start(), m.end()
+            if any(ps <= s and e <= pe for ps, pe in plain_spans):
+                continue
+            if s > pos:
+                out.extend(text[pos:s].encode("utf-8"))
+            out.append(self.special_ids[m.group(0)])
+            pos = e
+        if pos < len(text):
+            out.extend(text[pos:].encode("utf-8"))
+        return out
+
     def decode(self, ids):
         buf, out = bytearray(), []
         for i in ids:
@@ -449,6 +465,10 @@ class LockedTokenizer:
         with self._mu:
             return self._tok.encode(text, parse_special=parse_special)
 
+    def encode_plain_spans(self, text, plain_spans):
+        with self._mu:
+            return encode_with_plain_spans(self._tok, text, plain_spans)
+
     def decode(self, ids):
         with self._mu:
             return self._tok.decode(ids)
@@ -568,3 +588,188 @@ class PromptTokenCache:
             self.misses += 1
         self._store(text, ids)
         return ids, False
+
+
+# ---- Opt-in shared-prefix / teacher-forcing (`strata_prefix` -> engine `pin=N`) ----------------------
+
+STRATA_PREFIX_LITERAL_TAGS = ("<think>", "</think>", IM_START, IM_END, EOT)
+
+
+def _unique_marker(base, haystack):
+    m = base
+    n = 0
+    while m in haystack:
+        n += 1
+        m = f"{base}{n}\u0001"
+    return m
+
+
+def _collect_strings(obj, out):
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_strings(v, out)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _collect_strings(v, out)
+
+
+def _mark_str(text, tags):
+    for t, mk in tags.items():
+        if t in text:
+            text = text.replace(t, mk)
+    return text
+
+
+def _mark_deep(obj, tags):
+    if isinstance(obj, str):
+        return _mark_str(obj, tags)
+    if isinstance(obj, dict):
+        return {k: _mark_deep(v, tags) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_mark_deep(v, tags) for v in obj]
+    return obj
+
+
+def _mark_message_literals(messages, tools):
+    """Replace literal think/control tags inside message/tool text with unique placeholders so template-emitted
+    specials stay special while user-supplied literals encode as plain text."""
+    chunks = []
+    _collect_strings(messages, chunks)
+    _collect_strings(tools, chunks)
+    joined = "\n".join(chunks)
+    present = [t for t in STRATA_PREFIX_LITERAL_TAGS if t in joined]
+    if not present:
+        return messages, tools, {}
+    tags = {}
+    for idx, t in enumerate(present):
+        tags[t] = _unique_marker(f"\u0001archi-lit-{idx}\u0001", joined)
+    out = []
+    for m in messages:
+        nm = dict(m)
+        content = nm.get("content")
+        for k, v in nm.items():
+            if k != "role":
+                nm[k] = _mark_deep(v, tags)
+        if nm.get("role") == "assistant" and isinstance(content, str):
+            stripped = content.lstrip()
+            if stripped.startswith("<think>") and "</think>" in content:
+                i = content.index("<think>") + len("<think>")
+                j = content.index("</think>")
+                nm["content"] = content[:i] + _mark_str(content[i:j], tags) + "</think>" + _mark_str(content[j + len("</think>"):], tags)
+        out.append(nm)
+    return out, _mark_deep(tools, tags), tags
+
+
+def _unmark_prompt_literals(prompt, tags):
+    if not tags:
+        return prompt, []
+    rev = {mk: t for t, mk in tags.items()}
+    pat = re.compile("|".join(re.escape(mk) for mk in rev))
+    out, spans, pos, cur = [], [], 0, 0
+    for m in pat.finditer(prompt):
+        seg = prompt[pos:m.start()]
+        out.append(seg)
+        cur += len(seg)
+        tag = rev[m.group(0)]
+        out.append(tag)
+        spans.append((cur, cur + len(tag)))
+        cur += len(tag)
+        pos = m.end()
+    out.append(prompt[pos:])
+    return "".join(out), spans
+
+
+def encode_with_plain_spans(tok, text, plain_spans):
+    """Encode `text` keeping `plain_spans` as ordinary text (preserving BPE merges with adjacent chars)."""
+    if not plain_spans:
+        return list(tok.encode(text, parse_special=True))
+    if hasattr(tok, "encode_plain_spans"):
+        return list(tok.encode_plain_spans(text, plain_spans))
+    # Fallback for external tokenizers without encode_plain_spans: split only at non-plain special tokens.
+    pat = re.compile("|".join(re.escape(s) for s in SPECIALS))
+    out, pos = [], 0
+    for m in pat.finditer(text):
+        s, e = m.start(), m.end()
+        if any(ps <= s and e <= pe for ps, pe in plain_spans):
+            continue
+        if s > pos:
+            out.extend(tok.encode(text[pos:s], parse_special=False))
+        out.extend(tok.encode(m.group(0), parse_special=True))
+        pos = e
+    if pos < len(text):
+        out.extend(tok.encode(text[pos:], parse_special=False))
+    return out
+
+
+def validate_strata_prefix(spec):
+    """Validate opt-in `strata_prefix` request field; raise ValueError (-> HTTP 400) on malformed schema."""
+    keys = ("messages", "message", "chars", "tokens")
+    if (not isinstance(spec, dict) or not spec or any(k not in keys for k in spec) or
+            set(spec) not in ({"messages"}, {"tokens"}, {"message", "chars"})):
+        raise ValueError('strata_prefix: {"messages": K} (the first K messages), {"message": I, "chars": N} '
+                         '(the first N characters of message I) or {"tokens": N}')
+    for k, v in spec.items():
+        if not isinstance(v, int) or isinstance(v, bool) or v < (0 if k == "message" else 1):
+            raise ValueError(f"strata_prefix.{k}: a whole number ({'0' if k == 'message' else '1'} or more)")
+
+
+def render_and_encode_with_literal_protection(tmpl, tok, messages, tools, add_generation_prompt, enable_thinking, cut_marker=None):
+    """Render prompt with literal protection for user-supplied control/think tags, optionally cut at `cut_marker`,
+    and return `(prompt_text, token_ids)`."""
+    marked_msgs, marked_tools, tags = _mark_message_literals(messages, tools)
+    prompt = tmpl.render(marked_msgs, marked_tools, add_generation_prompt, enable_thinking)
+    if cut_marker is not None:
+        cut = prompt.find(cut_marker)
+        if cut >= 0:
+            prompt = prompt[:cut]
+    prompt, spans = _unmark_prompt_literals(prompt, tags)
+    ids = encode_with_plain_spans(tok, prompt, spans)
+    return prompt, ids
+
+
+def resolve_strata_prefix(spec, messages, tools, enable_thinking, ids, tmpl, tok, has_images=False):
+    """Resolve validated `strata_prefix` to `{"tokens": N}` for engine `pin=N`, or `{}` when unusable (logged, never refused)."""
+    validate_strata_prefix(spec)
+    if has_images:
+        print("[architec] strata_prefix ignored: the request has images", flush=True)
+        return {}
+    what = ",".join(f"{k}={v}" for k, v in spec.items())
+
+    def lcp(a, b):
+        n = 0
+        for x, y in zip(a, b):
+            if x != y:
+                break
+            n += 1
+        return n
+
+    if "tokens" in spec:
+        n = spec["tokens"]
+    elif "messages" in spec:
+        k = spec["messages"]
+        if k >= len(messages):
+            print(f"[architec] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and "
+                  "the prefix must leave at least the last one", flush=True)
+            return {}
+        _, head = render_and_encode_with_literal_protection(tmpl, tok, messages[:k], tools, False, enable_thinking)
+        n = lcp(head, ids)
+    else:
+        i, chars = spec["message"], spec["chars"]
+        text = messages[i].get("content") if 0 <= i < len(messages) else None
+        if not isinstance(text, str) or chars > len(text):
+            print(f"[architec] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
+            return {}
+        chunks = []
+        _collect_strings(messages[:i + 1], chunks)
+        marker = _unique_marker("\u0001archi-prefix-end\u0001", "\n".join(chunks))
+        cut_msgs = messages[:i] + [{**messages[i], "content": text[:chars] + marker}]
+        _, head = render_and_encode_with_literal_protection(tmpl, tok, cut_msgs, tools, False, enable_thinking, cut_marker=marker)
+        n = lcp(head, ids)
+
+    if n < 1 or n >= len(ids) - 1:
+        print(f"[architec] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
+              f"(common start {n})", flush=True)
+        return {}
+    return {"tokens": n}

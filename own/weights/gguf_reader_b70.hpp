@@ -642,4 +642,13 @@ private:
     std::map<std::string, std::pair<size_t, const TensorInfo*>> index_;
 };
 
+// Standalone PLE GGUF detector (v1.1.1 / AD-461): true for explicit `general.architecture == "strata-ple"` tables
+// as well as single-tensor GGUF files carrying only `per_layer_token_embd.weight` without `general.architecture`.
+inline bool is_ple_only_gguf(const GgufFile& pg) {
+    if (const MetaValue* v = pg.get("general.architecture"); v && v->s == "strata-ple") {
+        return true;
+    }
+    return pg.tensors().size() == 1 && pg.find("per_layer_token_embd.weight") != nullptr;
+}
+
 } // namespace archi::weights

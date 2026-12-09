@@ -191,6 +191,29 @@ class BpeTokenizer:
             out.extend(self._encode_plain(text))
         return out
 
+    def encode_plain_spans(self, text, plain_spans):
+        """Encode `text` with special-token parsing, treating matches inside `plain_spans` as ordinary text."""
+        if not plain_spans:
+            return self.encode(text, parse_special=True)
+        out = []
+        if self.add_bos_token and self._bos_id is not None:
+            out.append(self._bos_id)
+        if self._special_re is None:
+            out.extend(self._encode_plain(text))
+            return out
+        pos = 0
+        for m in self._special_re.finditer(text):
+            s, e = m.start(), m.end()
+            if any(ps <= s and e <= pe for ps, pe in plain_spans):
+                continue
+            if s > pos:
+                out.extend(self._encode_plain(text[pos:s]))
+            out.append(self.vocab[m.group(0)])
+            pos = e
+        if pos < len(text):
+            out.extend(self._encode_plain(text[pos:]))
+        return out
+
     def token_to_bytes(self, tid):
         """Return raw UTF-8 bytes of a single non-special token ID (empty bytes if unknown/special)."""
         tok = self.id_to_token.get(int(tid))

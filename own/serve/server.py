@@ -270,10 +270,20 @@ class Service:
             messages, images = cc.extract_messages_and_images(req)
             tools = cc.resolve_tool_choice(req.get("tools") or None, req.get("tool_choice"))
             kw = req.get("chat_template_kwargs") or {}
+            raw_prefix = req.get("strata_prefix")
+            if raw_prefix is not None:
+                cc.validate_strata_prefix(raw_prefix)
             tt = time.time()
-            prompt = self.tmpl.render(messages, tools, True, kw.get("enable_thinking"))
-            thinking = prompt.rstrip().endswith("<think>")
-            ids, rec["prompt_cache_hit"] = self.ptc.encode(prompt)
+            if raw_prefix is None:
+                prompt = self.tmpl.render(messages, tools, True, kw.get("enable_thinking"))
+                thinking = prompt.rstrip().endswith("<think>")
+                ids, rec["prompt_cache_hit"] = self.ptc.encode(prompt)
+            else:
+                prompt, ids = cc.render_and_encode_with_literal_protection(
+                    self.tmpl, self.tok, messages, tools, True, kw.get("enable_thinking")
+                )
+                thinking = prompt.rstrip().endswith("<think>")
+                rec["prompt_cache_hit"] = False
             rec["tokenize_ms"] = (time.time() - tt) * 1000.0
             if images:
                 if self.vision is None:
@@ -285,6 +295,12 @@ class Service:
                 rec["vision_ms"] = (time.time() - tv) * 1000.0
             elif cc.IMAGE_PLACEHOLDER in prompt:
                 ids = cc.expand_image_tokens(ids, self.tok, [])
+            resolved_prefix = None
+            if raw_prefix is not None:
+                resolved_prefix = cc.resolve_strata_prefix(
+                    raw_prefix, messages, tools, kw.get("enable_thinking"), ids, self.tmpl, self.tok,
+                    has_images=bool(images),
+                )
             ctx = self.reported_ctx()
             want = req.get("max_completion_tokens") or req.get("max_tokens") or self.default_max
             if ctx and len(ids) >= ctx:
@@ -293,6 +309,8 @@ class Service:
             sampling = {k: req.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
                                                 "frequency_penalty", "presence_penalty", "seed", "strata_checkpoint",
                                                 "logit_bias")}
+            if resolved_prefix:
+                sampling["strata_prefix"] = resolved_prefix
             lg_plan = self.lang_guard.resolve_request(req, messages, thinking, internal_keepwarm=internal_keepwarm)
             cvec_plan = self.cvec.resolve_request(
                 req, getattr(self.engine, "info", None), internal_keepwarm=internal_keepwarm

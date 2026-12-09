@@ -991,5 +991,229 @@ class TestVisionRobustness(unittest.TestCase):
             k32.CloseHandle(h)
 
 
+class TestStrataPrefix(unittest.TestCase):
+    """v1.1.1: opt-in `strata_prefix` -> `pin=N` for standalone own/serve teacher-forcing & shared prefixes."""
+
+    MSGS = [
+        {"role": "system", "content": "You answer questions about the document."},
+        {"role": "user", "content": " ".join(["DOC"] * 40)},
+        {"role": "user", "content": "Which word repeats?"},
+    ]
+
+    def test_sampling_keys_pin_only_when_valid(self):
+        self.assertIn("pin=1234", sampling_keys({"strata_prefix": {"tokens": 1234}}).split())
+        for absent in (
+            {},
+            {"strata_prefix": {}},
+            {"strata_prefix": {"messages": 2}},
+            {"strata_prefix": {"tokens": 0}},
+            {"strata_prefix": {"tokens": -5}},
+            {"strata_prefix": {"tokens": True}},
+            {"strata_prefix": "x"},
+        ):
+            self.assertFalse(
+                [k for k in sampling_keys(absent).split() if k.startswith("pin=")],
+                msg=f"unexpected pin= for {absent!r}",
+            )
+
+    def test_resolve_messages_chars_tokens_and_validation(self):
+        import contextlib
+        import io
+
+        tok = cc.ByteTokenizer()
+        tmpl = cc.ChatTemplateWrapper(None)
+        _, ids = cc.render_and_encode_with_literal_protection(tmpl, tok, self.MSGS, None, True, False)
+
+        # {"messages": 2}
+        r_msg = cc.resolve_strata_prefix({"messages": 2}, self.MSGS, None, False, ids, tmpl, tok)
+        self.assertIn("tokens", r_msg)
+        n = r_msg["tokens"]
+        self.assertTrue(tok.decode(ids[:n]).endswith("DOC<|im_end|>\n"))
+        self.assertEqual(tok.decode(ids[n:n + 1]), "<|im_start|>")
+
+        # {"tokens": 100}
+        self.assertEqual(
+            cc.resolve_strata_prefix({"tokens": 100}, self.MSGS, None, False, ids, tmpl, tok),
+            {"tokens": 100},
+        )
+
+        # {"message": 0, "chars": 160} and {"message": 1, "chars": 160}
+        body = "DOC " * 40 + "Which word repeats?"
+        msgs_one = [{"role": "user", "content": body}]
+        _, ids1 = cc.render_and_encode_with_literal_protection(tmpl, tok, msgs_one, None, True, False)
+        r1 = cc.resolve_strata_prefix({"message": 0, "chars": 160}, msgs_one, None, False, ids1, tmpl, tok)
+        self.assertEqual(tok.decode(ids1[:r1["tokens"]]).split("user\n", 1)[1], "DOC " * 40)
+
+        msgs_two = [{"role": "system", "content": "S"}, {"role": "user", "content": body}]
+        _, ids2 = cc.render_and_encode_with_literal_protection(tmpl, tok, msgs_two, None, True, False)
+        r2 = cc.resolve_strata_prefix({"message": 1, "chars": 160}, msgs_two, None, False, ids2, tmpl, tok)
+        self.assertEqual(tok.decode(ids2[:r2["tokens"]]).split("user\n", 1)[1], "DOC " * 40)
+
+        # Unusable prefixes: logged with [architec] prefix, never refused
+        for spec in (
+            {"messages": 3},
+            {"messages": 9},
+            {"tokens": len(ids)},
+            {"message": 1, "chars": 5000},
+            {"message": 7, "chars": 3},
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                res = cc.resolve_strata_prefix(spec, self.MSGS, None, False, ids, tmpl, tok)
+            self.assertEqual(res, {}, msg=str(spec))
+            self.assertIn("[architec]", buf.getvalue())
+            self.assertNotIn("[strata]", buf.getvalue())
+
+        # Images present -> ignored, logged with [architec]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            res = cc.resolve_strata_prefix({"tokens": 50}, self.MSGS, None, False, ids, tmpl, tok, has_images=True)
+        self.assertEqual(res, {})
+        self.assertIn("[architec]", buf.getvalue())
+
+        # Malformed specs -> ValueError (HTTP 400)
+        for bad in (
+            {"messages": 0},
+            {"messages": "2"},
+            {"messages": True},
+            {"tokens": 1.5},
+            {"x": 1},
+            {"messages": 1, "tokens": 2},
+            {"message": 1},
+            {"chars": 3},
+            {"message": -1, "chars": 3},
+            [],
+            "pin",
+            {},
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                cc.validate_strata_prefix(bad)
+
+    def test_literal_end_think_protected_in_byte_and_bpe_tokenizer(self):
+        # User text containing literal `</think>` and `<|im_start|>` must encode as ordinary bytes/BPE, not special IDs.
+        tok = cc.ByteTokenizer()
+        tmpl = cc.ChatTemplateWrapper(None)
+        doc = ("prefix text `</think>` middle " * 5) + "TAIL `</think>` and <|im_start|> end"
+        cut_chars = len("prefix text `</think>` middle " * 5)
+        msgs = [{"role": "user", "content": doc}]
+        _, ids = cc.render_and_encode_with_literal_protection(tmpl, tok, msgs, None, True, True)
+        # Template's own <|im_start|>, <|im_end|>, <think> stay special; literal </think> never becomes special ID.
+        self.assertNotIn(tok.special_ids["</think>"], ids)
+        self.assertEqual(ids.count(tok.special_ids["<|im_start|>"]), 2)  # user + assistant only
+        self.assertIn(tok.special_ids["<think>"], ids)
+        res = cc.resolve_strata_prefix({"message": 0, "chars": cut_chars}, msgs, None, True, ids, tmpl, tok)
+        self.assertGreater(res["tokens"], 10)
+        self.assertEqual(tok.decode(ids[:res["tokens"]]).split("user\n", 1)[1], doc[:cut_chars])
+
+        # Verify BpeTokenizer.encode_plain_spans preserves BPE merges around literal </think>
+        from own.serve.bpe_tokenizer import BpeTokenizer
+        tmp = Path(tempfile.mkdtemp(prefix="bpe-plain-"))
+        try:
+            vocab = {chr(c): c for c in range(33, 127)}
+            vocab["Ġ"] = 200
+            vocab["</"] = 201
+            vocab["think"] = 202
+            vocab["`</"] = 203
+            vocab["<|im_start|>"] = 300
+            vocab["<|im_end|>"] = 301
+            vocab["</think>"] = 302
+            (tmp / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
+            (tmp / "merges.txt").write_text("#version: 0.2\n< /\n` </\nt h\nth i\nthi n\nthin k\n", encoding="utf-8")
+            (tmp / "tokenizer_config.json").write_text(
+                json.dumps({"added_tokens_decoder": {
+                    "300": {"content": "<|im_start|>", "special": True},
+                    "301": {"content": "<|im_end|>", "special": True},
+                    "302": {"content": "</think>", "special": True},
+                }}),
+                encoding="utf-8",
+            )
+            btok = BpeTokenizer.from_dir(tmp)
+            self.assertEqual(btok.encode("</think>", parse_special=True), [302])
+            s = "<|im_start|>a`</think>`<|im_end|>"
+            span_start = s.index("</think>")
+            ids_bpe = btok.encode_plain_spans(s, [(span_start, span_start + len("</think>"))])
+            self.assertEqual(ids_bpe[0], 300)
+            self.assertEqual(ids_bpe[-1], 301)
+            self.assertNotIn(302, ids_bpe)
+            self.assertIn(203, ids_bpe)  # BPE merged '`' with '</' across the plain span start
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_http_e2e_tf_style_sends_pin_and_normal_request_has_no_pin(self):
+        rig = Rig()
+        eng = rig.engine()
+        tok = cc.ByteTokenizer()
+        svc = Service(eng, tok, cc.ChatTemplateWrapper(None), "test-model")
+        srv = OwnServer(("127.0.0.1", 0), svc)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        try:
+            # 1) Normal request without strata_prefix -> no pin= in GEN command
+            r_norm = http_json(base + "/v1/chat/completions", {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello normal"}],
+                "max_tokens": 2,
+                "temperature": 0,
+            })
+            self.assertEqual(r_norm["choices"][0]["message"]["content"], "OK")
+            cmds1 = rig.cmds()
+            self.assertEqual(len(cmds1), 1)
+            self.assertNotIn("pin=", cmds1[0])
+
+            # 2) tf_http.py style streaming request with strata_prefix={"message":0,"chars":C} -> pin=N in GEN
+            doc = ("ALPHA " * 20) + "TAIL `</think>` END"
+            c_len = len("ALPHA " * 20)
+            req = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({
+                    "model": "test-model",
+                    "stream": True,
+                    "temperature": 0,
+                    "max_tokens": 1,
+                    "stream_options": {"include_usage": True},
+                    "messages": [{"role": "user", "content": doc}],
+                    "strata_prefix": {"message": 0, "chars": c_len},
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            usage = None
+            with urllib.request.urlopen(req, timeout=10) as r:
+                for raw in r:
+                    ln = raw.decode("utf-8").strip()
+                    if ln.startswith("data:") and ln[5:].strip() != "[DONE]":
+                        j = json.loads(ln[5:])
+                        if j.get("usage"):
+                            usage = j["usage"]
+            self.assertIsNotNone(usage)
+            self.assertGreater(usage["prompt_tokens"], c_len)
+            cmds2 = rig.cmds()
+            self.assertEqual(len(cmds2), 2)
+            pin_toks = [x for x in cmds2[1].split() if x.startswith("pin=")]
+            self.assertEqual(len(pin_toks), 1)
+            pin_n = int(pin_toks[0].split("=")[1])
+            self.assertGreater(pin_n, c_len)
+            self.assertLess(pin_n, usage["prompt_tokens"])
+
+            # 3) Malformed strata_prefix -> HTTP 400
+            bad_req = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "strata_prefix": {"message": 0},
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad_req, timeout=10)
+            self.assertEqual(ctx.exception.code, 400)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            svc.close()
+            rig.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -55,6 +55,11 @@ def sampling_keys(s):
         k.append("seed=%d" % int(sd))
     if s.get("strata_checkpoint") is False:
         k.append("ckpt=0")
+    prefix = s.get("strata_prefix")
+    if isinstance(prefix, dict):
+        pn = prefix.get("tokens")
+        if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
+            k.append("pin=%d" % pn)
     lb = s.get("logit_bias")
     if isinstance(lb, dict) and lb:
         pairs = []

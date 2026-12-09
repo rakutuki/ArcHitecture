@@ -34,6 +34,7 @@
 #include "archi/spec/controller.hpp"
 #include "archi/spec/suffix_drafter.hpp"
 #include "archi/spec/window_set.hpp"
+#include "weights/gguf_reader_b70.hpp"
 
 namespace {
 
@@ -877,6 +878,104 @@ void test_aux_cpus() {
     CHECK(ac::derive({}, 0, {}).empty());
 }
 
+void write_synth_gguf(const std::filesystem::path& p,
+                      const std::vector<std::pair<std::string, std::string>>& str_kv,
+                      const std::vector<std::string>& tensor_names) {
+    std::vector<uint8_t> buf;
+    auto put_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) buf.push_back((uint8_t)((v >> (8 * i)) & 0xFF));
+    };
+    auto put_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) buf.push_back((uint8_t)((v >> (8 * i)) & 0xFF));
+    };
+    auto put_str = [&](const std::string& s) {
+        put_u64(s.size());
+        buf.insert(buf.end(), s.begin(), s.end());
+    };
+    // Header: GGUF v3
+    buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+    put_u32(3);
+    put_u64(tensor_names.size());
+    put_u64(str_kv.size());
+    for (const auto& [k, v] : str_kv) {
+        put_str(k);
+        put_u32(8);  // GGUF_TYPE_STRING
+        put_str(v);
+    }
+    uint64_t offset = 0;
+    for (const auto& name : tensor_names) {
+        put_str(name);
+        put_u32(1);   // n_dims = 1
+        put_u64(4);   // ne[0] = 4 (F32 -> 16 bytes)
+        put_u32(0);   // GGML_TYPE_F32
+        put_u64(offset);
+        offset += 32;
+    }
+    // Align to 32 bytes for data section
+    while (buf.size() % 32 != 0) buf.push_back(0);
+    // Append payload bytes covering all tensors
+    if (!tensor_names.empty()) {
+        buf.resize(buf.size() + (size_t)offset, 0);
+    }
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize)buf.size());
+}
+
+void test_ple_only_gguf_detection() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = fs::temp_directory_path(ec) / "archi_core_ple_only_test";
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    // 1) Explicit general.architecture == "strata-ple" -> true
+    const fs::path p_arch = dir / "explicit_strata_ple.gguf";
+    write_synth_gguf(p_arch, {{"general.architecture", "strata-ple"}}, {"per_layer_token_embd.weight"});
+    CHECK(archi::weights::is_ple_only_gguf(archi::weights::GgufFile(p_arch.string())));
+
+    // 2) Standalone PLE GGUF without general.architecture (AD-461 / v1.1.1 case: n_tensors==1 & per_layer_token_embd.weight) -> true
+    const fs::path p_standalone = dir / "standalone_ple_q5_1.gguf_file";
+    write_synth_gguf(p_standalone, {}, {"per_layer_token_embd.weight"});
+    CHECK(archi::weights::is_ple_only_gguf(archi::weights::GgufFile(p_standalone.string())));
+
+    // 3) Mixed shard holding PLE + dense weight (like IQ3_S shard 2 / Gyro-M single GGUF) -> false
+    const fs::path p_mixed = dir / "mixed_shard.gguf";
+    write_synth_gguf(p_mixed, {{"general.architecture", "qwen3_5_moe"}},
+                     {"per_layer_token_embd.weight", "blk.0.attn_norm.weight"});
+    CHECK(!archi::weights::is_ple_only_gguf(archi::weights::GgufFile(p_mixed.string())));
+
+    // 4) Single-tensor GGUF with a different tensor name -> false
+    const fs::path p_other = dir / "other_single.gguf";
+    write_synth_gguf(p_other, {}, {"blk.0.attn_norm.weight"});
+    CHECK(!archi::weights::is_ple_only_gguf(archi::weights::GgufFile(p_other.string())));
+
+    // 5) Empty GGUF (0 tensors, no strata-ple arch) -> false
+    const fs::path p_empty = dir / "empty.gguf";
+    write_synth_gguf(p_empty, {}, {});
+    CHECK(!archi::weights::is_ple_only_gguf(archi::weights::GgufFile(p_empty.string())));
+
+    // 6) Simulate startup_init_driver_b70 native_dense_gguf preservation for 4-shard UD-IQ4_XS vs standalone PLE override
+    {
+        std::vector<std::string> native_shards = {"s1.gguf", "s2.gguf", "s3.gguf", p_standalone.string()};
+        std::vector<std::string> native_dense = native_shards;
+        const bool ple_only = archi::weights::is_ple_only_gguf(archi::weights::GgufFile(p_standalone.string()));
+        if (!ple_only && std::find(native_dense.begin(), native_dense.end(), p_standalone.string()) == native_dense.end()) {
+            native_dense.push_back(p_standalone.string());
+        }
+        CHECK(native_dense == native_shards);  // 4-shard UD-IQ4_XS list unchanged
+
+        // External standalone PLE passed alongside 3 model shards: must NOT be appended to native_dense
+        std::vector<std::string> three_shards = {"s1.gguf", "s2.gguf", "s3.gguf"};
+        std::vector<std::string> dense_ext = three_shards;
+        if (!ple_only && std::find(dense_ext.begin(), dense_ext.end(), p_standalone.string()) == dense_ext.end()) {
+            dense_ext.push_back(p_standalone.string());
+        }
+        CHECK(dense_ext == three_shards);
+    }
+
+    fs::remove_all(dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -897,6 +996,7 @@ int main() {
     test_controller();
     test_suffix_drafter();
     test_aux_cpus();
+    test_ple_only_gguf_detection();
 
     std::printf("archi_core_test: %d passed, %d failed\n", g_pass, g_fail);
     if (g_fail == 0) {

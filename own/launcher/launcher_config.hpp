@@ -618,6 +618,7 @@ inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
     }
     std::sort(out.begin(), out.end(), [](const fs::path& a, const fs::path& b) {
         static const std::wstring kM = L"prod-architec-m";
+        static const std::wstring kV = L"prod-architec-v";
         auto lower = [](const fs::path& p) {
             std::wstring n = p.filename().wstring();
             for (auto& c : n) c = static_cast<wchar_t>(::towlower(c));
@@ -634,22 +635,95 @@ inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
             }
             return v;
         };
+        struct VKey {
+            bool valid = false;
+            long long major = 0;
+            long long minor = 0;
+            long long patch = 0;
+            bool ge_111() const {
+                if (!valid) return false;
+                if (major != 1) return major > 1;
+                if (minor != 1) return minor > 1;
+                return patch >= 1;
+            }
+            bool operator==(const VKey& o) const {
+                return valid == o.valid && major == o.major && minor == o.minor && patch == o.patch;
+            }
+            bool operator>(const VKey& o) const {
+                if (major != o.major) return major > o.major;
+                if (minor != o.minor) return minor > o.minor;
+                return patch > o.patch;
+            }
+        };
+        auto parse_v = [&](const std::wstring& n) -> VKey {
+            VKey out_v;
+            if (n.compare(0, kV.size(), kV) != 0) return out_v;
+            size_t i = kV.size();
+            auto read_num = [&]() -> long long {
+                long long v = -1;
+                while (i < n.size() && n[i] >= L'0' && n[i] <= L'9') {
+                    v = (v < 0 ? 0 : v) * 10 + (n[i] - L'0');
+                    if (v > 1000000000LL) v = 1000000000LL;
+                    ++i;
+                }
+                return v;
+            };
+            const long long first = read_num();
+            if (first < 0) return out_v;
+            if (i < n.size() && n[i] == L'.' && (i + 1 < n.size() && n[i + 1] >= L'0' && n[i + 1] <= L'9')) {
+                ++i;
+                const long long second = read_num();
+                if (second < 0) return out_v;
+                long long third = 0;
+                if (i < n.size() && n[i] == L'.' && (i + 1 < n.size() && n[i + 1] >= L'0' && n[i + 1] <= L'9')) {
+                    ++i;
+                    const long long p = read_num();
+                    if (p >= 0) third = p;
+                }
+                out_v.valid = true;
+                out_v.major = first;
+                out_v.minor = second;
+                out_v.patch = third;
+                return out_v;
+            }
+            out_v.valid = true;
+            if (first >= 100) {
+                out_v.major = first / 100;
+                out_v.minor = (first / 10) % 10;
+                out_v.patch = first % 10;
+            } else {
+                out_v.major = 0;
+                out_v.minor = 0;
+                out_v.patch = first;
+            }
+            return out_v;
+        };
         auto rank = [&](const std::wstring& n) -> int {
             if (n == L"architec-user.json") return 0;
+            const VKey vk = parse_v(n);
+            if (vk.valid) {
+                // v1.1.1+ (e.g. prod-architec-v111.json) ranks above m33..m69; legacy v110 stays below m33a.
+                return vk.ge_111() ? 1 : 3;
+            }
             const long long num = mnum(n);
-            // Current milestone series: m10..m69 (historical Phase 7-9 used wave codes like m79b, m82, m92c).
-            if (num >= 10 && num <= 69) return 1;
-            if (num >= 0) return 2;
-            if (n == L"prod-architec.json" || n.compare(0, 14, L"prod-architec-") == 0) return 2;
-            if (n == L"architec.json") return 3;
-            if (n == L"architec.example.json") return 5;
-            return 4;
+            if (num >= 33 && num <= 69) return 2;
+            if (num >= 10 && num <= 32) return 4;
+            if (num >= 0) return 5;
+            if (n.compare(0, 14, L"prod-architec-") == 0) return 5;
+            if (n == L"prod-architec.json") return 6;
+            if (n == L"architec.json") return 7;
+            if (n == L"architec.example.json") return 9;
+            return 8;
         };
         const std::wstring la = lower(a), lb = lower(b);
-        int ra = rank(la), rb = rank(lb);
+        const int ra = rank(la), rb = rank(lb);
         if (ra != rb) return ra < rb;
-        if (ra == 1) {
-            long long na = mnum(la), nb = mnum(lb);
+        if (ra == 1 || ra == 3) {
+            const VKey va = parse_v(la), vb = parse_v(lb);
+            if (!(va == vb)) return va > vb;
+        }
+        if (ra == 2 || ra == 4) {
+            const long long na = mnum(la), nb = mnum(lb);
             if (na != nb) return na > nb;
         }
         return la > lb;

@@ -1148,6 +1148,78 @@ void test_v110_model_selection_and_canonical_dirs() {
     fs::remove_all(tmp, ec);
 }
 
+// ---- v1.1.1: discover_config_profiles() prod-architec-v* semantic/numeric priority ----
+void test_v111_discover_config_profile_priority() {
+    std::error_code ec;
+    fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_test_v111_profiles";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / L"config", ec);
+
+    // 1) Core contract: user > v111 > m33a > v110 > m30a > m92c > prod-architec.json
+    const std::vector<std::wstring> core_files = {
+        L"prod-architec.json",
+        L"prod-architec-m92c.json",
+        L"prod-architec-m30a.json",
+        L"prod-architec-v110.json",
+        L"prod-architec-m33a.json",
+        L"prod-architec-v111.json",
+        L"architec-user.json",
+    };
+    for (const auto& f : core_files) {
+        std::ofstream(tmp / L"config" / f) << "{}";
+    }
+    auto profs = discover_config_profiles(tmp);
+    CHECK(profs.size() == 7);
+    if (profs.size() == 7) {
+        CHECK(profs[0].filename() == L"architec-user.json");
+        CHECK(profs[1].filename() == L"prod-architec-v111.json");
+        CHECK(profs[2].filename() == L"prod-architec-m33a.json");
+        CHECK(profs[3].filename() == L"prod-architec-v110.json");
+        CHECK(profs[4].filename() == L"prod-architec-m30a.json");
+        CHECK(profs[5].filename() == L"prod-architec-m92c.json");
+        CHECK(profs[6].filename() == L"prod-architec.json");
+    }
+
+    // 2) Without architec-user.json and without v111: m33a still outranks legacy v110 (zero regression on AD-462)
+    fs::remove(tmp / L"config" / L"architec-user.json", ec);
+    fs::remove(tmp / L"config" / L"prod-architec-v111.json", ec);
+    profs = discover_config_profiles(tmp);
+    CHECK(profs.size() == 5);
+    if (profs.size() == 5) {
+        CHECK(profs[0].filename() == L"prod-architec-m33a.json");
+        CHECK(profs[1].filename() == L"prod-architec-v110.json");
+        CHECK(profs[2].filename() == L"prod-architec-m30a.json");
+        CHECK(profs[3].filename() == L"prod-architec-m92c.json");
+        CHECK(profs[4].filename() == L"prod-architec.json");
+    }
+
+    // 3) Semantic & numeric descending order across v200 / v1.10.0 / v1.2.0 / v112 / v111 / m33a / v110 / v100 / m30a
+    for (const wchar_t* f : {L"prod-architec-v111.json", L"prod-architec-v112.json", L"prod-architec-v1.2.0.json",
+                             L"prod-architec-v1.10.0.json", L"prod-architec-v200.json", L"prod-architec-v100.json",
+                             L"architec.json", L"architec.example.json"}) {
+        std::ofstream(tmp / L"config" / f) << "{}";
+    }
+    profs = discover_config_profiles(tmp);
+    CHECK(profs.size() == 13);
+    if (profs.size() == 13) {
+        CHECK(profs[0].filename() == L"prod-architec-v200.json");
+        CHECK(profs[1].filename() == L"prod-architec-v1.10.0.json");
+        CHECK(profs[2].filename() == L"prod-architec-v1.2.0.json");
+        CHECK(profs[3].filename() == L"prod-architec-v112.json");
+        CHECK(profs[4].filename() == L"prod-architec-v111.json");
+        CHECK(profs[5].filename() == L"prod-architec-m33a.json");
+        CHECK(profs[6].filename() == L"prod-architec-v110.json");
+        CHECK(profs[7].filename() == L"prod-architec-v100.json");
+        CHECK(profs[8].filename() == L"prod-architec-m30a.json");
+        CHECK(profs[9].filename() == L"prod-architec-m92c.json");
+        CHECK(profs[10].filename() == L"prod-architec.json");
+        CHECK(profs[11].filename() == L"architec.json");
+        CHECK(profs[12].filename() == L"architec.example.json");
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1163,6 +1235,7 @@ int main() {
     test_v14_ram_diagnostics_and_memory_profile();
     test_v14_gyro_m_single_gguf_sync();
     test_v110_model_selection_and_canonical_dirs();
+    test_v111_discover_config_profile_priority();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

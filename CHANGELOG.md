@@ -3,6 +3,18 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.1.1] - 2026-12-09
+
+Lightweight maintenance release updating `architec.exe` (`architec-core-1.1.1`), `architec-vision.exe` (`architec-vision-core-1.1.1`), and `architec-launcher.exe` (`architec-launcher-1.1.1`) with zero SPIR-V kernel changes (byte-identical SPIR-V images, `ContractionOff 13/275`) and full backward compatibility.
+
+### Fixed / Improved
+- **Standalone PLE GGUF auto-detection** (`own/runtime/startup_init_driver_b70.hpp`, `own/weights/gguf_reader_b70.hpp`): Automatically recognizes standalone single-tensor PLE GGUF files (`n_tensors == 1` containing only `per_layer_token_embd.weight`, even without `general.architecture == "strata-ple"`) as `ple_only = true` so they are not erroneously appended to `native_dense_gguf`. Existing 4-shard `UD-IQ4_XS`, `IQ3_S`, `Gyro-M`, and `strata-ple` behavior is completely unchanged.
+- **GUI launcher profile discovery priority** (`own/launcher/launcher_config.hpp`): Evaluates `prod-architec-v*` profiles in semantic/numeric descending order (`v111+` ranked above `m33..m69`, while preserving `architec-user.json` top priority and keeping legacy `prod-architec-v110.json` below `prod-architec-m33a.json` to prevent migration regressions).
+- **Standalone `own/serve/` shared-prefix / teacher-forcing (`strata_prefix` -> `pin=N`)** (`own/serve/{bpe_tokenizer,chat_codec,engine_ipc,server}.py`): Opt-in `strata_prefix` support (`{"messages": K}`, `{"message": I, "chars": N}`, `{"tokens": N}`) with literal protection for user-supplied control/think tags and `[architec]` logging, enabling 0-ULP teacher-forcing directly on `own/serve/` without external serve dependencies. Default inference paths (`strata_prefix` absent) are untouched.
+
+### Changed
+- Bumped binary version strings to `architec-core-1.1.1`, `architec-vision-core-1.1.1`, and `architec-launcher-1.1.1`.
+
 ## [1.1.0] - 2026-12-08
 
 Major feature and hardware-reach release unifying `architec.exe` (`architec-core-1.1.0`), `architec-vision.exe` (`architec-vision-core-1.1.0`), and `architec-launcher.exe` (`architec-launcher-1.1.0`) under a single `generic-x86_64-v3` binary with zero external dependencies and zero bundled DLLs.
