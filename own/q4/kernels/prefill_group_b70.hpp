@@ -70,7 +70,8 @@ inline void hist_and_scan_512_b70(sycl::queue& q, const int32_t* ids, int64_t N,
         });
     });
     q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<1>(16 * kWarp, kWarp), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        static_assert(kExperts % kWarp == 0, "kExperts must be a multiple of kWarp");
+        h.parallel_for(sycl::nd_range<1>((size_t) kExperts, kWarp), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             const int e = (int) it.get_global_id(0);
             int32_t sum = 0;
             for (int b = 0; b < kBlocks; ++b) {
