@@ -14,8 +14,8 @@
 ## Highlights
 
 - **Self-contained.** `LGPL-3.0-or-later` (with GPLv3 Section 7 additional permission) for the engine as a whole; `MIT` for standalone self-authored components (`architec-vision`, `architec-launcher`, `own/serve/`, `tools/`, `ACZ1` codec, CPU traits). 0 external library links, 0 `FetchContent`, 0 `third_party/`, 0 bundled external DLLs.
-- **`architec.exe` (`architec-core-1.2.0`)**: ~28.50 MiB, offline clean build in ~93.5 s (`generic-x86_64-v3` default; Zen 5 AVX-512 dispatched at run time with 0% regression).
-- **`architec-vision.exe` (`architec-vision-core-1.2.0`)**: ~297.0 KiB, pure-CPU with 3-ISA runtime dispatch (`avx512` / `avxvnni` / `avx2`) and 0 resident VRAM.
+- **`architec.exe` (`architec-core-1.2.0`)**: ~28.52 MiB, offline clean build in ~96.5 s (`generic-x86_64-v3` default; Zen 5 AVX-512 dispatched at run time with 0% regression).
+- **`architec-vision.exe` (`architec-vision-core-1.2.0`)**: ~298.0 KiB, pure-CPU with 3-ISA runtime dispatch (`avx512` / `avxvnni` / `avx2`) and 0 resident VRAM.
 - **`architec-launcher.exe` (`architec-launcher-1.2.0`)**: ~0.77 MiB, pure C++20 + Win32 GUI launcher (0 external DLLs, 0 GPU DLLs, Dark/Light themes, environment diagnostics, in-app build, fully compatible with `.bat` scripts).
 - **Verified model packs**: `UD-IQ4_XS` (64 GB recommended; -21% to -37% PPL vs `IQ3_S`, ~81.8 tok/s at 32K / ~76.8 tok/s at 252K), `IQ3_S` (~82-103 tok/s at 32K / ~77-80 tok/s at 252K), and `Gyro-M` (`TQ2_T` + Hadamard + 51B Engram `Q8_0` for 32 GB RAM `ArcHitecture-L`).
 - **Optional runtime controls (default OFF, 0-ULP / 0 overhead when OFF)**: dynamic **Language Guard** (JIS X 0213:2004 preservation with automatic multilingual release) and **Runtime Control Vector** (41-layer orthogonal projection, continuous scale, bring-your-own GGUF — no `.gguf` files bundled).
@@ -86,8 +86,8 @@ Measured on Windows 11 24H2, AMD Zen 5 (16C/32T), Intel Arc Pro B70 32 GB, 64 GB
 | Item | `architec.exe` | `architec-vision.exe` | `architec-launcher.exe` |
 |---|---|---|---|
 | Version | `architec-core-1.2.0` | `architec-vision-core-1.2.0` | `architec-launcher-1.2.0` |
-| Size | ~28.50 MiB (29,887,488 B) | ~297.0 KiB (304,128 B) | ~0.769 MiB (805,888 B) |
-| Clean build | ~93.47 s (offline) | ~3.7 s | ~5.3 s |
+| Size | ~28.52 MiB (29,903,360 B) | ~298.0 KiB (305,152 B) | ~0.770 MiB (807,424 B) |
+| Clean build | ~96.51 s (offline) | ~3.7 s | ~5.3 s |
 | Other | 92 SPIR-V images, 92/92 valid (`ContractionOff` 13/275), 0 bundled DLLs | 3-ISA runtime dispatch, startup 48.7 ms, idle Private RAM 7.3 MiB, 0 GPU DLLs | Pure C++20 + Win32, idle Private RAM ~2.7 MiB, 0 external/GPU DLLs |
 
 **Text inference (64 GB RAM, `spec=4`, `kv=int8`, R3/R2 default OFF)**
@@ -101,7 +101,7 @@ Measured on Windows 11 24H2, AMD Zen 5 (16C/32T), Intel Arc Pro B70 32 GB, 64 GB
 
 Other: warm startup about 4.2-4.7 s; peak Private RAM about 36.0-37.0 GiB.
 
-Tests: 36/36 CTest pass on non-AVX-512 x86-64-v3 (AVX-VNNI and forced AVX2) and full Desktop Zen 5/B70 GPU suite (`archi_zero_deps_test` 5,492/5,492, `archi_cvec_test` 844/844, `archi_vision_test` 775/775, `archi_h_dispatch_test` 579/579, `archi_launcher_test` 411/411, `archi_lang_guard_test` 138/138).
+Tests: 36/36 CTest pass on non-AVX-512 x86-64-v3 (AVX-VNNI and forced AVX2) and full Desktop Zen 5/B70 GPU suite (`archi_zero_deps_test` 5,492/5,492, `archi_cvec_test` 844/844, `archi_vision_test` 775/775, `archi_h_dispatch_test` 579/579, `archi_launcher_test` 441/441, `archi_core_test` 406/406, `archi_lang_guard_test` 138/138).
 
 ## License
 
