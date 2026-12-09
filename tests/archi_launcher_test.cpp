@@ -1286,6 +1286,207 @@ void test_v111_discover_config_profile_priority() {
     fs::remove_all(tmp, ec);
 }
 
+// ---------------------------------------------------------------- Wave 2-C2: conversations
+void test_c2_conversation_id_and_json() {
+    CHECK(is_valid_conversation_id("session-1"));
+    CHECK(is_valid_conversation_id("A.b_c-9"));
+    CHECK(is_valid_conversation_id("a"));
+    CHECK(is_valid_conversation_id(std::string(128, 'x')));
+    CHECK(!is_valid_conversation_id(""));
+    CHECK(!is_valid_conversation_id("."));
+    CHECK(!is_valid_conversation_id(".."));
+    CHECK(is_valid_conversation_id("..."));  // same contract as own/serve/conversations.py (only "." and ".." rejected)
+    CHECK(!is_valid_conversation_id("a/b"));
+    CHECK(!is_valid_conversation_id("a\\b"));
+    CHECK(!is_valid_conversation_id("../x"));
+    CHECK(!is_valid_conversation_id("sp ace"));
+    CHECK(!is_valid_conversation_id("日本語"));
+    CHECK(!is_valid_conversation_id(std::string(129, 'x')));
+
+    // normal 2 items (no "dir" key)
+    const std::string ok_body = R"({"enabled": true, "count": 2, "total_bytes": 3145728, "total_mib": 3.0,
+      "items": [
+        {"id": "chat-b", "kind": "dir", "files": 3, "bytes": 2097152, "mib": 2.0, "mtime": 1760000000.5, "compressed": true},
+        {"id": "chat-a", "kind": "file", "files": 1, "bytes": 1048576, "mib": 1.0, "mtime": 1750000000.0, "compressed": false}
+      ]})";
+    ConversationListSnapshot snap;
+    snap.http_status = 200;
+    CHECK(parse_conversations_json(ok_body, snap));
+    CHECK(snap.ok && snap.enabled && snap.count == 2 && snap.total_bytes == 3145728);
+    CHECK(std::fabs(snap.total_mib - 3.0) < 1e-9);
+    CHECK(snap.http_status == 200);
+    CHECK(snap.items.size() == 2);
+    if (snap.items.size() == 2) {
+        CHECK(snap.items[0].id == "chat-b" && snap.items[0].kind == "dir" && snap.items[0].files == 3);
+        CHECK(snap.items[0].bytes == 2097152 && std::fabs(snap.items[0].mib - 2.0) < 1e-9);
+        CHECK(std::fabs(snap.items[0].mtime - 1760000000.5) < 1e-3 && snap.items[0].compressed);
+        CHECK(snap.items[1].id == "chat-a" && !snap.items[1].compressed);
+    }
+
+    // with an extra "dir" key + an entry lacking "mib" / garbage entries are skipped
+    ConversationListSnapshot s2;
+    CHECK(parse_conversations_json(
+        R"({"enabled": true, "dir": "C:\\data\\conversations", "count": 1, "total_bytes": 1048576, "total_mib": 1.0,
+            "items": [42, {"kind": "x"}, {"id": "only", "bytes": 1048576}]})", s2));
+    CHECK(s2.items.size() == 1 && s2.items[0].id == "only" && std::fabs(s2.items[0].mib - 1.0) < 1e-9);
+
+    // disabled
+    ConversationListSnapshot s3;
+    CHECK(parse_conversations_json(R"({"enabled": false, "count": 0, "total_bytes": 0, "total_mib": 0.0, "items": []})", s3));
+    CHECK(s3.ok && !s3.enabled && s3.count == 0 && s3.items.empty());
+
+    // invalid
+    ConversationListSnapshot s4;
+    s4.http_status = 200;
+    CHECK(!parse_conversations_json("not json", s4));
+    CHECK(!s4.ok && !s4.error.empty() && s4.items.empty() && s4.http_status == 200);
+    CHECK(!parse_conversations_json("[1,2,3]", s4));
+    CHECK(!parse_conversations_json("", s4));
+
+    // row formatting
+    ConversationItem it;
+    it.id = "chat-b";
+    it.kind = "dir";
+    it.files = 3;
+    it.mib = 2.0;
+    it.compressed = true;
+    const std::string row = format_conversation_list_row(it);
+    CHECK(row.find("chat-b") == 0);
+    CHECK(row.find("dir") != std::string::npos && row.find("2.00 MiB") != std::string::npos);
+    CHECK(row.find("3 files") != std::string::npos && row.find("ACZ1") != std::string::npos);
+    it.compressed = false;
+    it.mib = 0.126;
+    const std::string row2 = format_conversation_list_row(it);
+    CHECK(row2.find("ACZ1") == std::string::npos && row2.find("0.13 MiB") != std::string::npos);
+
+#ifdef _WIN32
+    // Network helpers fail closed (nothing listens on port 1) and never accept invalid ids.
+    ConversationListSnapshot net = fetch_conversations_local("127.0.0.1", 1, 500);
+    CHECK(!net.ok && net.http_status == 0 && !net.error.empty());
+    std::string err;
+    int st = -1;
+    CHECK(!delete_conversation_local("127.0.0.1", 1, "../evil", err, &st, 500));
+    CHECK(st == 0 && !err.empty());
+    CHECK(!delete_conversation_local("127.0.0.1", 1, "good-id", err, &st, 500));
+    CHECK(st == 0 && !err.empty());
+    std::string body;
+    int code = -1;
+    CHECK(!http_get_local("127.0.0.1", 1, L"/health", 500, body, &code));
+    CHECK(code == 0 && body.empty());
+#endif
+}
+
+// ---------------------------------------------------------------- Wave 2-C2: model onboarding
+void test_c2_onboarding_catalog_and_disk() {
+    const auto cat = get_model_onboarding_catalog();
+    CHECK(cat.size() == 5);
+    if (cat.size() == 5) {
+        CHECK(cat[0].id == "auto" && cat[1].id == "ud-iq4-xs" && cat[2].id == "iq3-s");
+        CHECK(cat[3].id == "gyro-m" && cat[4].id == "qwen4-35b-a3b");
+        CHECK(cat[0].label == "自動推奨 (auto)");
+        CHECK(cat[1].label.find("UD-IQ4_XS") == 0 && cat[1].label.find("87.2 GiB") != std::string::npos);
+        CHECK(cat[4].label.find("Qwen4-35B-A3B") == 0 && cat[4].label.find("ArcHitecture-F") != std::string::npos);
+        CHECK(cat[1].ram_gib == 64 && cat[3].ram_gib == 32 && cat[4].ram_gib == 32 && cat[4].vram_gib == 10);
+        for (size_t i = 0; i < cat.size(); ++i) {
+            CHECK(cat[i].preview_only == (i == 4));
+            if (i > 0) CHECK(cat[i].download_gib > 0.0 && cat[i].total_need_gib > cat[i].download_gib);
+        }
+        // Qwen4: shards 20516282464 + 11520258240 + mmproj 902822144 bytes ~= 30.7 GiB
+        CHECK(std::fabs(cat[4].download_gib - 30.7) < 0.1);
+    }
+    for (const auto& sp : cat) CHECK(is_known_onboarding_model_id(sp.id));
+    CHECK(!is_known_onboarding_model_id("bogus"));
+
+    // auto resolution mirrors tools/prepare_model.py
+    CHECK(resolve_onboarding_model_id("auto", 32.0) == "gyro-m");
+    CHECK(resolve_onboarding_model_id("auto", 40.0) == "gyro-m");
+    CHECK(resolve_onboarding_model_id("auto", 40.5) == "ud-iq4-xs");
+    CHECK(resolve_onboarding_model_id("auto", 63.9) == "ud-iq4-xs");
+    CHECK(resolve_onboarding_model_id("auto", 0.0) == "ud-iq4-xs");
+    CHECK(resolve_onboarding_model_id("iq3-s", 16.0) == "iq3-s");
+    CHECK(resolve_onboarding_model_id("qwen4-35b-a3b", 128.0) == "qwen4-35b-a3b");
+    CHECK(resolve_onboarding_model_id("evil & calc", 64.0).empty());
+
+    // disk evaluation (ud-iq4-xs: download 88.1 / total 150.5)
+    const ModelOnboardingSpec& ud = cat[1];
+    DiskSpaceCheck c = evaluate_disk_space_for_model(ud.download_gib - 1.0, ud);
+    CHECK(!c.ok && !c.enough_for_download && !c.enough_for_pack && !c.message.empty());
+    c = evaluate_disk_space_for_model(ud.download_gib + 5.0, ud);
+    CHECK(c.ok && c.enough_for_download && !c.enough_for_pack);
+    c = evaluate_disk_space_for_model(ud.total_need_gib + 1.0, ud);
+    CHECK(c.ok && c.enough_for_download && c.enough_for_pack);
+    CHECK(std::fabs(c.required_download_gib - ud.download_gib) < 1e-9 && std::fabs(c.recommended_need_gib - ud.total_need_gib) < 1e-9);
+    c = evaluate_disk_space_for_model(ud.download_gib, ud);  // boundary: exactly enough to download
+    CHECK(c.enough_for_download && !c.enough_for_pack);
+    c = evaluate_disk_space_for_model(ud.total_need_gib, ud);  // boundary: exactly the recommended size
+    CHECK(c.enough_for_pack);
+
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path(ec) / L"archi_c2_disk_probe";
+    fs::remove_all(tmp, ec);
+    double free_gib = 0.0;
+    // missing dir probes its nearest existing parent
+    CHECK(query_free_disk_gib(tmp / L"data" / L"models", free_gib) && free_gib > 0.0);
+    fs::create_directories(tmp, ec);
+    double free2 = 0.0;
+    CHECK(query_free_disk_gib(tmp, free2) && free2 > 0.0);
+    fs::remove_all(tmp, ec);
+}
+
+void test_c2_prepare_model_command_and_progress() {
+    std::error_code ec;
+    const fs::path root = fs::temp_directory_path(ec) / L"archi c2 cmd root";  // contains spaces: must be quoted
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+
+    EnvironmentStatus env;
+    env.python_exe = fs::path(L"C:\\Python 3\\python.exe");
+    auto q = [](const std::wstring& w) { return wide_to_utf8(quote_win_arg(w)); };
+    const std::string script = q((root / L"tools" / L"prepare_model.py").wstring());
+    const std::string rootq = q(root.wstring());
+
+    // env.python_exe used when there is no .venv
+    std::string cmd = build_prepare_model_command(env, root, "gyro-m");
+    CHECK(cmd == q(env.python_exe.wstring()) + " " + script + " --root " + rootq + " --model gyro-m");
+    CHECK(cmd.find("\"C:\\Python 3\\python.exe\"") == 0);
+    CHECK(cmd.find("--no-vision") == std::string::npos);
+
+    cmd = build_prepare_model_command(env, root, "qwen4-35b-a3b", true);
+    CHECK(cmd.find(" --model qwen4-35b-a3b --no-vision") != std::string::npos);
+    CHECK(build_prepare_model_command(env, root, "auto").find("--model auto") != std::string::npos);
+
+    // rejected ids
+    CHECK(build_prepare_model_command(env, root, "").empty());
+    CHECK(build_prepare_model_command(env, root, "bogus").empty());
+    CHECK(build_prepare_model_command(env, root, "gyro-m & calc").empty());
+    CHECK(build_prepare_model_command(env, root, "gyro-m\" --evil").empty());
+
+    // .venv python has priority; fallback to bare "python" when nothing is known
+    fs::create_directories(root / L".venv" / L"Scripts", ec);
+    std::ofstream(root / L".venv" / L"Scripts" / L"python.exe") << "x";
+    cmd = build_prepare_model_command(env, root, "iq3-s");
+    CHECK(cmd.find(q((root / L".venv" / L"Scripts" / L"python.exe").wstring())) == 0);
+    fs::remove_all(root / L".venv", ec);
+    EnvironmentStatus empty_env;
+    cmd = build_prepare_model_command(empty_env, root, "iq3-s");
+    CHECK(cmd.find("python ") == 0);
+    fs::remove_all(root, ec);
+
+    // progress parser
+    CHECK(parse_model_download_progress("[DL 42%] x.gguf 1.0/2.0 GiB 10.0 MB/s") == 42);
+    CHECK(parse_model_download_progress("[model] [DL 7%] x.gguf") == 7);
+    CHECK(parse_model_download_progress("\r[DL 0%] x") == 0);
+    CHECK(parse_model_download_progress("[DL 100%] done: x.gguf") == 100);
+    CHECK(parse_model_download_progress("x.gguf 1.0/2.0 GiB (100%) 3 MB/s") == 100);
+    CHECK(parse_model_download_progress("x.gguf (42%)") == 42);
+    CHECK(parse_model_download_progress("[DL 150%] overflow") == 100);
+    CHECK(parse_model_download_progress("downloading...") == -1);
+    CHECK(parse_model_download_progress("") == -1);
+    CHECK(parse_model_download_progress("(abc%)") == -1);
+    CHECK(parse_model_download_progress("[DL x%]") == -1);
+    CHECK(parse_model_download_progress("50% done") == -1);
+}
+
 }  // namespace
 
 int main() {
@@ -1303,6 +1504,9 @@ int main() {
     test_v14_gyro_m_single_gguf_sync();
     test_v110_model_selection_and_canonical_dirs();
     test_v111_discover_config_profile_priority();
+    test_c2_conversation_id_and_json();
+    test_c2_onboarding_catalog_and_disk();
+    test_c2_prepare_model_command_and_progress();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

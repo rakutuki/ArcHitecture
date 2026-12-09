@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Pure Win32 API GUI Launcher v1.3.0 (C++20, zero external dependencies, zero external DLLs).
 // Features:
-//   - Clean 3-tab Owner-Draw layout (Main / Advanced / Environment & Build) with seamless Dark/Light theme
+//   - Clean 4-tab Owner-Draw layout (Main / Advanced / Environment & Build / Conversations) with seamless Dark/Light theme
 //   - Strict running-state input locking (all non-runtime-mutable settings disabled while server/build runs)
 //   - Protected production profiles (user saves go to config/architec-user.json; prod-architec-*.json untouched)
 //   - Default <AppRoot>/models root (user-configurable & persisted in config/launcher-prefs.json)
@@ -10,6 +10,8 @@
 //   - Verified-model simple Control Vector preset (IQ3_S normal / UD-IQ4_XS normal; zero bundled .gguf)
 //   - ArcHitecture-H build presets (generic x86-64-v3 default / Zen 5 native) + host CPU ISA diagnostics (CPUID/XCR0)
 //   - Clean engine log prefix display ("architec:") & keepwarm 4-line filter
+//   - Wave 2-C2: saved-conversation list/delete (GET/DELETE /v1/conversations, confirm dialog) and
+//     4-model onboarding from the Environment tab (tools/prepare_model.py with progress, disk check, safe cancel)
 #pragma once
 
 #ifdef _WIN32
@@ -34,10 +36,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cwctype>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -55,6 +59,8 @@ namespace fs = std::filesystem;
 constexpr UINT WM_APP_LOG_READY   = WM_APP + 101;
 constexpr UINT WM_APP_HEALTH_UP   = WM_APP + 102;
 constexpr UINT WM_APP_PROC_EXITED = WM_APP + 103;
+constexpr UINT WM_APP_CONV_LOADED  = WM_APP + 104;
+constexpr UINT WM_APP_CONV_DELETED = WM_APP + 105;
 constexpr UINT_PTR TIMER_TAIL_LOG   = 1001;
 constexpr UINT_PTR TIMER_SMOKE_EXIT = 1002;
 
@@ -64,6 +70,7 @@ enum ControlId : int {
     IDC_TAB_MAIN        = 1002,
     IDC_TAB_ADV         = 1003,
     IDC_TAB_ENV         = 1004,
+    IDC_TAB_CONV        = 1005,
 
     // Tab 1: Main
     IDC_BTN_START       = 1101,
@@ -106,9 +113,32 @@ enum ControlId : int {
     IDC_CHK_AUTO_START  = 1305,
     IDC_BTN_BUILD       = 1306,
     IDC_PRG_BUILD       = 1307,
+    IDC_CMB_ONBOARD_MODEL = 1308,
+    IDC_BTN_MODEL_SETUP = 1309,
+    IDC_BTN_MODEL_CANCEL = 1310,
+    IDC_LBL_MODEL_STATUS = 1311,
+
+    // Tab 4: Conversations
+    IDC_BTN_CONV_REFRESH = 1401,
+    IDC_BTN_CONV_DELETE  = 1402,
+    IDC_LST_CONV         = 1403,
 };
 
-enum class RunMode { Idle, ServerRunning, Building };
+enum class RunMode { Idle, ServerRunning, Building, ModelSetup };
+
+// State shared with detached worker threads (never touches LauncherWindow: safe after window destruction).
+struct ConvShared {
+    std::mutex mu;
+    bool fetch_busy = false;
+    bool has_snapshot = false;
+    ConversationListSnapshot snapshot;
+    bool delete_busy = false;
+    bool has_delete = false;
+    std::string delete_id;
+    std::string delete_err;
+    bool delete_ok = false;
+    int delete_status = 0;
+};
 
 struct ThemeColors {
     bool dark = false;
@@ -223,6 +253,7 @@ public:
     }
 
     ~LauncherWindow() {
+        alive_->store(false);
         stop_health_poller();
         proc_.stop(3000);
         if (font_ui_) ::DeleteObject(font_ui_);
@@ -279,7 +310,17 @@ private:
     ThemeColors theme_;
 
     RunMode mode_ = RunMode::Idle;
-    int active_tab_ = 0;  // 0=Main, 1=Advanced, 2=Env/Build
+    int active_tab_ = 0;  // 0=Main, 1=Advanced, 2=Env/Build, 3=Conversations
+
+    // Conversation tab async state: workers capture only these shared_ptrs + the HWND value.
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    std::shared_ptr<ConvShared> conv_shared_ = std::make_shared<ConvShared>();
+    std::vector<ConversationItem> conv_items_;
+
+    // Model onboarding (RunMode::ModelSetup) state
+    bool model_cancel_requested_ = false;
+    int model_last_logged_bucket_ = -1;
+    std::string model_running_id_;
 
     LauncherPrefs prefs_;
     LauncherConfig cfg_;
@@ -309,6 +350,7 @@ private:
     HWND btn_tab_main_ = nullptr;
     HWND btn_tab_adv_ = nullptr;
     HWND btn_tab_env_ = nullptr;
+    HWND btn_tab_conv_ = nullptr;
 
     // Tab 1: Main
     HWND btn_start_ = nullptr;
@@ -374,10 +416,22 @@ private:
     HWND chk_auto_start_ = nullptr;
     HWND btn_build_ = nullptr;
     HWND prg_build_ = nullptr;
+    HWND lbl_onboard_ = nullptr;
+    HWND cmb_onboard_ = nullptr;
+    HWND btn_model_setup_ = nullptr;
+    HWND btn_model_cancel_ = nullptr;
+    HWND lbl_model_status_ = nullptr;
+
+    // Tab 4: Conversations
+    HWND lbl_conv_summary_ = nullptr;
+    HWND btn_conv_refresh_ = nullptr;
+    HWND btn_conv_delete_ = nullptr;
+    HWND lst_conv_ = nullptr;
 
     std::vector<HWND> tab_main_ctrls_;
     std::vector<HWND> tab_adv_ctrls_;
     std::vector<HWND> tab_env_ctrls_;
+    std::vector<HWND> tab_conv_ctrls_;
     std::vector<HWND> card_statics_;
     std::vector<HWND> card_checks_;
     std::vector<HWND> edits_;
@@ -477,13 +531,14 @@ private:
     }
 
     bool is_tab_button(HWND h) const {
-        return h == btn_tab_main_ || h == btn_tab_adv_ || h == btn_tab_env_;
+        return h == btn_tab_main_ || h == btn_tab_adv_ || h == btn_tab_env_ || h == btn_tab_conv_;
     }
 
     bool is_active_tab_button(HWND h) const {
         return (active_tab_ == 0 && h == btn_tab_main_) ||
                (active_tab_ == 1 && h == btn_tab_adv_) ||
-               (active_tab_ == 2 && h == btn_tab_env_);
+               (active_tab_ == 2 && h == btn_tab_env_) ||
+               (active_tab_ == 3 && h == btn_tab_conv_);
     }
 
     void draw_owner_button(const DRAWITEMSTRUCT* dis) {
@@ -525,8 +580,8 @@ private:
             return;
         }
 
-        const bool is_accent = (h == btn_start_ || h == btn_build_);
-        const bool is_danger = (h == btn_stop_);
+        const bool is_accent = (h == btn_start_ || h == btn_build_ || h == btn_model_setup_);
+        const bool is_danger = (h == btn_stop_ || h == btn_conv_delete_ || h == btn_model_cancel_);
 
         COLORREF bg = theme_.btn_bg;
         COLORREF fg = theme_.text;
@@ -574,6 +629,7 @@ private:
         const wchar_t* combo_theme = theme_.dark ? L"DarkMode_CFD" : L"CFD";
         for (HWND h : edits_) ::SetWindowTheme(h, edit_theme, nullptr);
         if (edt_log_) ::SetWindowTheme(edt_log_, edit_theme, nullptr);
+        if (lst_conv_) ::SetWindowTheme(lst_conv_, edit_theme, nullptr);
         for (HWND h : combos_) ::SetWindowTheme(h, combo_theme, nullptr);
         for (HWND h : card_checks_) ::SetWindowTheme(h, L"", L"");
     }
@@ -591,7 +647,7 @@ private:
     }
 
     void switch_tab(int tab) {
-        active_tab_ = std::clamp(tab, 0, 2);
+        active_tab_ = std::clamp(tab, 0, 3);
         auto set_vis = [](const std::vector<HWND>& ctrls, bool vis) {
             for (HWND h : ctrls) {
                 if (h) ::ShowWindow(h, vis ? SW_SHOW : SW_HIDE);
@@ -600,12 +656,14 @@ private:
         set_vis(tab_main_ctrls_, active_tab_ == 0);
         set_vis(tab_adv_ctrls_,  active_tab_ == 1);
         set_vis(tab_env_ctrls_,  active_tab_ == 2);
+        set_vis(tab_conv_ctrls_, active_tab_ == 3);
 
         RECT rc{};
         ::GetClientRect(hwnd_, &rc);
         layout(rc.right - rc.left, rc.bottom - rc.top);
         ::RedrawWindow(hwnd_, nullptr, nullptr,
                        RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        if (active_tab_ == 3 && lst_conv_) refresh_conversations();
     }
 
     void build_controls() {
@@ -629,10 +687,11 @@ private:
                                  SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 0, 0, font_ui_);
         btn_theme_   = make_owner_btn(theme_.dark ? L"☀ ライト" : L"☾ ダーク", IDC_BTN_THEME);
 
-        // Top 3-tab bar (always visible, owner-drawn for crisp Dark/Light rendering)
+        // Top 4-tab bar (always visible, owner-drawn for crisp Dark/Light rendering)
         btn_tab_main_ = make_owner_btn(L"  メイン  ", IDC_TAB_MAIN);
         btn_tab_adv_  = make_owner_btn(L"  詳細設定  ", IDC_TAB_ADV);
         btn_tab_env_  = make_owner_btn(L"  環境・ビルド  ", IDC_TAB_ENV);
+        btn_tab_conv_ = make_owner_btn(L"  会話  ", IDC_TAB_CONV);
 
         // ========= Tab 1: Main =========
         btn_start_     = make_owner_btn(L"▶ サーバー起動", IDC_BTN_START, &tab_main_ctrls_);
@@ -741,6 +800,29 @@ private:
         prg_build_      = make_ctrl(PROGRESS_CLASSW, L"", PBS_SMOOTH, IDC_PRG_BUILD, 0, font_ui_, &tab_env_ctrls_);
         ::SendMessageW(prg_build_, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
+        // Model onboarding (tools/prepare_model.py)
+        lbl_onboard_      = make_card_label(L"導入モデル:", &tab_env_ctrls_);
+        cmb_onboard_      = make_combo(CBS_DROPDOWNLIST, IDC_CMB_ONBOARD_MODEL, &tab_env_ctrls_);
+        for (const auto& sp : get_model_onboarding_catalog()) {
+            const std::wstring lbl = utf8_to_wide(sp.label);
+            ::SendMessageW(cmb_onboard_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+        }
+        ::SendMessageW(cmb_onboard_, CB_SETCURSEL, 0, 0);
+        btn_model_setup_  = make_owner_btn(L"⬇ モデル導入開始", IDC_BTN_MODEL_SETUP, &tab_env_ctrls_);
+        btn_model_cancel_ = make_owner_btn(L"導入を中断", IDC_BTN_MODEL_CANCEL, &tab_env_ctrls_);
+        lbl_model_status_ = make_ctrl(L"STATIC", L"導入状況: 待機中", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
+                                      IDC_LBL_MODEL_STATUS, 0, font_ui_, &tab_env_ctrls_);
+        card_statics_.push_back(lbl_model_status_);
+        ::EnableWindow(btn_model_cancel_, FALSE);
+
+        // ========= Tab 4: Conversations =========
+        lbl_conv_summary_ = make_card_label(L"会話: 未取得（[更新] で /v1/conversations を取得）", &tab_conv_ctrls_, font_bold_);
+        btn_conv_refresh_ = make_owner_btn(L"↻ 更新", IDC_BTN_CONV_REFRESH, &tab_conv_ctrls_);
+        btn_conv_delete_  = make_owner_btn(L"選択した会話を削除", IDC_BTN_CONV_DELETE, &tab_conv_ctrls_);
+        lst_conv_ = make_ctrl(L"LISTBOX", L"",
+                              LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_HSCROLL | WS_BORDER | WS_TABSTOP,
+                              IDC_LST_CONV, 0, font_mono_, &tab_conv_ctrls_);
+
         apply_child_control_themes();
         switch_tab(0);
     }
@@ -766,12 +848,13 @@ private:
         move(lbl_metrics_, pad, y, W - pad * 2, dp(20));
         y += dp(24);
 
-        // 3-tab bar
+        // 4-tab bar
         const int tab_w = dp(136);
         const int tab_h = dp(30);
         move(btn_tab_main_, pad, y, tab_w, tab_h);
         move(btn_tab_adv_,  pad + tab_w + dp(4), y, tab_w, tab_h);
         move(btn_tab_env_,  pad + (tab_w + dp(4)) * 2, y, tab_w + dp(14), tab_h);
+        move(btn_tab_conv_, pad + (tab_w + dp(4)) * 3 + dp(14), y, tab_w - dp(36), tab_h);
         y += tab_h + dp(10);
 
         const int cw = W - pad * 2;
@@ -879,10 +962,21 @@ private:
             move(cmb_cv_dir_,   x, cy, std::max(dp(140), ix + iw - x), dp(140));
             cy += row_h + gap;
             move(lbl_cv_desc_, ix, cy + dp(2), iw, row_h);
+        } else if (active_tab_ == 3) {
+            // === Tab 4: Conversations ===
+            const int c_h = std::max(dp(260), H - y - pad);
+            sections_.push_back({{pad, y, pad + cw, y + c_h}, L"保存済み会話セッション（/v1/conversations）"});
+            int cy = y + card_hdr + dp(4);
+            move(lbl_conv_summary_, ix, cy + dp(2), iw - dp(332), dp(22));
+            move(btn_conv_refresh_, ix + iw - dp(324), cy, dp(100), row_h);
+            move(btn_conv_delete_,  ix + iw - dp(216), cy, dp(216), row_h);
+            cy += row_h + dp(8);
+            move(lst_conv_, ix, cy, iw, std::max(dp(120), y + c_h - cy - dp(10)));
         } else {
             // === Tab 3: Environment & Build ===
             const int c2_h = card_hdr + row_h * 3 + gap * 2 + dp(18);
-            const int c1_h = std::max(dp(220), H - y - c2_h - pad * 2);
+            const int c3_h = card_hdr + row_h * 2 + gap + dp(18);
+            const int c1_h = std::max(dp(200), H - y - c2_h - c3_h - pad * 3);
             sections_.push_back({{pad, y, pad + cw, y + c1_h}, L"環境診断・解決パス一覧"});
             int cy = y + card_hdr + dp(4);
             move(lbl_env_summary_, ix, cy + dp(2), iw - dp(296), dp(22));
@@ -891,6 +985,16 @@ private:
             cy += row_h + dp(8);
             move(edt_env_detail_, ix, cy, iw, std::max(dp(120), y + c1_h - cy - dp(10)));
             y += c1_h + dp(10);
+
+            sections_.push_back({{pad, y, pad + cw, y + c3_h}, L"モデル選択導入 (tools/prepare_model.py)"});
+            cy = y + card_hdr + dp(4);
+            move(lbl_onboard_, ix, cy + dp(3), dp(88), row_h);
+            move(cmb_onboard_, ix + dp(92), cy, std::max(dp(200), iw - dp(92) - dp(304)), dp(200));
+            move(btn_model_setup_,  ix + iw - dp(296), cy, dp(152), dp(28));
+            move(btn_model_cancel_, ix + iw - dp(136), cy, dp(136), dp(28));
+            cy += row_h + gap;
+            move(lbl_model_status_, ix, cy + dp(2), iw, row_h);
+            y += c3_h + dp(10);
 
             sections_.push_back({{pad, y, pad + cw, y + c2_h}, L"ツールチェーン診断・オフラインビルド"});
             cy = y + card_hdr + dp(4);
@@ -1114,7 +1218,10 @@ private:
 
         // Action buttons
         ::EnableWindow(btn_start_, idle && env_.ready_to_launch());
-        ::EnableWindow(btn_stop_, !idle);
+        ::EnableWindow(btn_stop_, mode_ == RunMode::ServerRunning || mode_ == RunMode::Building);
+        ::EnableWindow(btn_model_setup_, idle);
+        ::EnableWindow(btn_model_cancel_, mode_ == RunMode::ModelSetup);
+        ::EnableWindow(cmb_onboard_, idle);
         ::EnableWindow(btn_build_, idle && (env_.ready_to_build() || env_.ready_to_build_cpu_only()));
         ::EnableWindow(btn_rescan_, idle);
         if (!is_process_elevated()) ::EnableWindow(btn_admin_, idle);
@@ -1124,6 +1231,8 @@ private:
             set_ctrl_text(lbl_lock_hint_, L"稼働中 — 設定ロック中（変更するには一度停止してください）");
         } else if (mode_ == RunMode::Building) {
             set_ctrl_text(lbl_lock_hint_, L"ビルド実行中 — 設定ロック中");
+        } else if (mode_ == RunMode::ModelSetup) {
+            set_ctrl_text(lbl_lock_hint_, L"モデル導入中 — 設定ロック中（[環境・ビルド] タブで中断できます）");
         } else {
             set_ctrl_text(lbl_lock_hint_, env_.ready_to_launch()
                                               ? L"起動準備完了（停止中）"
@@ -1188,9 +1297,9 @@ private:
                          : L"[launcher] ERROR: クリップボードへのコピーに失敗しました");
     }
 
-    // Compact status of the 3 verified model packs among the discovered packs.
+    // Compact status of the 4 model slots (3 verified packs + ArcHitecture-F preview GGUF pre-download).
     std::wstring format_model_onboarding() const {
-        bool has_ud = false, has_iq3 = false, has_gyro = false;
+        bool has_ud = false, has_iq3 = false, has_gyro = false, has_q4_pack = false;
         for (const auto& pk : packs_) {
             switch (classify_model_pack(pk).kind) {
                 case ModelPackKind::UDIQ4XS: has_ud = true; break;
@@ -1198,14 +1307,25 @@ private:
                 case ModelPackKind::GyroMTQ20: has_gyro = true; break;
                 default: break;
             }
+            std::wstring fn = pk.filename().wstring();
+            std::transform(fn.begin(), fn.end(), fn.begin(), [](wchar_t c) { return static_cast<wchar_t>(::towlower(c)); });
+            if (fn.find(L"qwen4") != std::wstring::npos) has_q4_pack = true;
         }
+        std::error_code ec;
+        const fs::path q4dir = root_dir_ / L"data" / L"models" / L"qwen4_35b_a3b_ud_iq4_xs";
+        const bool has_q4_gguf =
+            fs::is_regular_file(q4dir / L"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", ec) &&
+            fs::is_regular_file(q4dir / L"Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", ec);
         auto mk = [](bool b) -> const wchar_t* { return b ? L"導入済み" : L"未導入"; };
-        std::wstring t = L"\r\n\r\n[検証済み3モデル]\r\n";
+        std::wstring t = L"\r\n\r\n[モデル4枠]\r\n";
         t += std::wstring(L"  UD-IQ4_XS      : ") + mk(has_ud) + L"\r\n";
         t += std::wstring(L"  GSQ-RCO-IQ3_S  : ") + mk(has_iq3) + L"\r\n";
-        t += std::wstring(L"  Gyro-M-TQ2_0   : ") + mk(has_gyro);
-        if (!(has_ud && has_iq3 && has_gyro))
-            t += L"\r\n  未導入のモデルは download_model.bat --model <ud-iq4-xs|iq3-s|gyro-m|auto> で取得できます。";
+        t += std::wstring(L"  Gyro-M-TQ2_0   : ") + mk(has_gyro) + L"\r\n";
+        t += L"  Qwen4-35B-A3B  : " +
+             std::wstring(has_q4_pack ? L"導入済み" : (has_q4_gguf ? L"GGUF 事前DL済み (専用エンジン architec-q4.exe 待ち)" : L"未導入")) +
+             L"  [ArcHitecture-F / プレビュー枠]";
+        if (!(has_ud && has_iq3 && has_gyro && (has_q4_pack || has_q4_gguf)))
+            t += L"\r\n  未導入のモデルは下の [モデル選択導入] または download_model.bat --model <ud-iq4-xs|iq3-s|gyro-m|qwen4-35b-a3b|auto> で取得できます。";
         return t;
     }
 
@@ -1318,6 +1438,27 @@ private:
                 ::SendMessageW(prg_build_, PBM_SETPOS, static_cast<WPARAM>(pct), 0);
                 set_ctrl_text(lbl_status_, L"状態: ビルド中 [" + std::to_wstring(cur) + L"/" +
                                                std::to_wstring(tot) + L"] (" + std::to_wstring(pct) + L"%)");
+            }
+        }
+
+        if (mode_ == RunMode::ModelSetup) {
+            const std::string u8 = wide_to_utf8(line);
+            const int pct = parse_model_download_progress(u8);
+            if (pct >= 0) {
+                ::SendMessageW(prg_build_, PBM_SETPOS, static_cast<WPARAM>(pct), 0);
+                std::wstring shown = line;
+                if (shown.rfind(L"[model] ", 0) == 0) shown.erase(0, 8);
+                while (!shown.empty() && (shown.front() == L'\r' || shown.front() == L' ')) shown.erase(shown.begin());
+                set_ctrl_text(lbl_model_status_, L"導入状況: " + shown);
+                set_ctrl_text(lbl_status_, L"状態: モデル導入中 (" + std::to_wstring(pct) + L"%)");
+                // Keep the log view readable: per-second progress lines are logged only every 5% (and on completion).
+                if (u8.find("done:") == std::string::npos) {
+                    const int bucket = pct / 5;
+                    if (bucket == model_last_logged_bucket_) return;
+                    model_last_logged_bucket_ = bucket;
+                } else {
+                    model_last_logged_bucket_ = -1;
+                }
             }
         }
 
@@ -1556,6 +1697,279 @@ private:
         append_log_ui(L"[launcher] クリーン終了完了 (子プロセス残存 0)");
     }
 
+    void refresh_packs() { repopulate_pack_combo(); }
+
+    // ---------------------------------------------------------------- Conversations tab
+    void conv_target(std::string& host, int& port) const {
+        host = wide_to_utf8(get_ctrl_text(edt_host_));
+        if (host.empty()) host = cfg_.host;
+        port = cfg_.port;
+        try {
+            const int p = std::stoi(wide_to_utf8(get_ctrl_text(edt_port_)));
+            if (p > 0 && p < 65536) port = p;
+        } catch (...) {}
+    }
+
+    // Background GET /v1/conversations -> WM_APP_CONV_LOADED. Workers touch only shared_ptr state + the HWND value.
+    void refresh_conversations() {
+        {
+            std::lock_guard<std::mutex> lk(conv_shared_->mu);
+            if (conv_shared_->fetch_busy) return;
+            conv_shared_->fetch_busy = true;
+        }
+        set_ctrl_text(lbl_conv_summary_, L"会話: 取得中...");
+        std::string host;
+        int port = 0;
+        conv_target(host, port);
+        std::thread([alive = alive_, shared = conv_shared_, hwnd = hwnd_, host, port]() {
+            ConversationListSnapshot snap = fetch_conversations_local(host, port, 2000);
+            {
+                std::lock_guard<std::mutex> lk(shared->mu);
+                shared->snapshot = std::move(snap);
+                shared->has_snapshot = true;
+                shared->fetch_busy = false;
+            }
+            if (alive->load()) ::PostMessageW(hwnd, WM_APP_CONV_LOADED, 0, 0);
+        }).detach();
+    }
+
+    void on_conv_loaded() {
+        ConversationListSnapshot snap;
+        {
+            std::lock_guard<std::mutex> lk(conv_shared_->mu);
+            if (!conv_shared_->has_snapshot) return;
+            snap = conv_shared_->snapshot;
+            conv_shared_->has_snapshot = false;
+        }
+        ::SendMessageW(lst_conv_, LB_RESETCONTENT, 0, 0);
+        conv_items_.clear();
+        wchar_t b[64];
+        if (!snap.ok) {
+            set_ctrl_text(lbl_conv_summary_, L"会話: 取得失敗 — " + utf8_to_wide(snap.error));
+            return;
+        }
+        if (!snap.enabled) {
+            set_ctrl_text(lbl_conv_summary_, L"会話: 保存機能が無効です（conversation_save 未設定） | 接続: OK");
+            return;
+        }
+        conv_items_ = snap.items;
+        size_t longest = 0;
+        for (const auto& it : conv_items_) {
+            const std::wstring row = utf8_to_wide(format_conversation_list_row(it));
+            longest = std::max(longest, row.size());
+            ::SendMessageW(lst_conv_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.c_str()));
+        }
+        ::SendMessageW(lst_conv_, LB_SETHORIZONTALEXTENT, static_cast<WPARAM>(longest * static_cast<size_t>(dp(8)) + dp(24)), 0);
+        std::swprintf(b, sizeof(b) / sizeof(b[0]), L"%.1f", snap.total_mib);
+        set_ctrl_text(lbl_conv_summary_, L"会話: " + std::to_wstring(snap.count) + L" 件 | 総容量 " + b +
+                                             L" MiB | 接続: OK (HTTP " + std::to_wstring(snap.http_status) + L")");
+    }
+
+    void on_conv_delete() {
+        const int sel = static_cast<int>(::SendMessageW(lst_conv_, LB_GETCURSEL, 0, 0));
+        if (sel < 0 || static_cast<size_t>(sel) >= conv_items_.size()) {
+            ::MessageBoxW(hwnd_, L"削除する会話をリストから選択してください。", L"会話セッション削除",
+                          MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        const ConversationItem item = conv_items_[static_cast<size_t>(sel)];
+        if (!is_valid_conversation_id(item.id)) {
+            ::MessageBoxW(hwnd_, L"不正なセッション ID のため削除できません。", L"会話セッション削除", MB_OK | MB_ICONERROR);
+            return;
+        }
+        wchar_t mib[48];
+        std::swprintf(mib, sizeof(mib) / sizeof(mib[0]), L"%.2f", item.mib);
+        const std::wstring msg = L"次の会話セッションを削除します。この操作は元に戻せません。\r\n\r\n"
+                                 L"セッション ID: " + utf8_to_wide(item.id) + L"\r\n容量: " + mib + L" MiB\r\n\r\n削除しますか？";
+        if (::MessageBoxW(hwnd_, msg.c_str(), L"会話セッション削除の確認", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(conv_shared_->mu);
+            if (conv_shared_->delete_busy) return;
+            conv_shared_->delete_busy = true;
+        }
+        std::string host;
+        int port = 0;
+        conv_target(host, port);
+        set_ctrl_text(lbl_conv_summary_, L"会話: 削除中... " + utf8_to_wide(item.id));
+        std::thread([alive = alive_, shared = conv_shared_, hwnd = hwnd_, host, port, id = item.id]() {
+            std::string err;
+            int status = 0;
+            const bool ok = delete_conversation_local(host, port, id, err, &status, 5000);
+            {
+                std::lock_guard<std::mutex> lk(shared->mu);
+                shared->delete_id = id;
+                shared->delete_err = err;
+                shared->delete_ok = ok;
+                shared->delete_status = status;
+                shared->has_delete = true;
+                shared->delete_busy = false;
+            }
+            if (alive->load()) ::PostMessageW(hwnd, WM_APP_CONV_DELETED, 0, 0);
+        }).detach();
+    }
+
+    void on_conv_deleted() {
+        std::string id, err;
+        bool ok = false;
+        int status = 0;
+        {
+            std::lock_guard<std::mutex> lk(conv_shared_->mu);
+            if (!conv_shared_->has_delete) return;
+            id = conv_shared_->delete_id;
+            err = conv_shared_->delete_err;
+            ok = conv_shared_->delete_ok;
+            status = conv_shared_->delete_status;
+            conv_shared_->has_delete = false;
+        }
+        if (ok) {
+            append_log_ui(L"[launcher] 会話セッションを削除しました: " + utf8_to_wide(id) + L" (HTTP " + std::to_wstring(status) + L")");
+        } else {
+            append_log_ui(L"[launcher] ERROR: 会話セッション削除に失敗: " + utf8_to_wide(id) + L" — " + utf8_to_wide(err));
+            ::MessageBoxW(hwnd_, (L"会話セッションを削除できませんでした。\r\n" + utf8_to_wide(err)).c_str(),
+                          L"会話セッション削除", MB_OK | MB_ICONERROR);
+        }
+        refresh_conversations();
+    }
+
+    // ---------------------------------------------------------------- Model onboarding (Environment tab)
+    void start_model_setup() {
+        if (mode_ != RunMode::Idle) return;
+        refresh_environment(false, false);
+
+        const fs::path script = root_dir_ / L"tools" / L"prepare_model.py";
+        std::error_code ec;
+        if (!fs::is_regular_file(script, ec)) {
+            ::MessageBoxW(hwnd_, (L"tools\\prepare_model.py が見つかりません。\r\n" + script.wstring() +
+                                  L"\r\nリリースパッケージを再展開するか、Rootフォルダを確認してください。").c_str(),
+                          L"モデル導入不可", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        const bool have_python = fs::is_regular_file(root_dir_ / L".venv" / L"Scripts" / L"python.exe", ec) ||
+                                 !env_.python_exe.empty();
+        if (!have_python) {
+            ::MessageBoxW(hwnd_, L"Python が見つかりません。.venv を作成するか、Python 3 を PATH に追加してから再スキャンしてください。",
+                          L"モデル導入不可", MB_OK | MB_ICONWARNING);
+            return;
+        }
+
+        const auto catalog = get_model_onboarding_catalog();
+        const int idx = static_cast<int>(::SendMessageW(cmb_onboard_, CB_GETCURSEL, 0, 0));
+        if (idx < 0 || static_cast<size_t>(idx) >= catalog.size()) return;
+        const double ram_gib = static_cast<double>(env_.ram.total_phys) / (1024.0 * 1024.0 * 1024.0);
+        const std::string model_id = resolve_onboarding_model_id(catalog[static_cast<size_t>(idx)].id, ram_gib);
+        const ModelOnboardingSpec* spec = nullptr;
+        for (const auto& sp : catalog) {
+            if (sp.id == model_id) spec = &sp;
+        }
+        if (!spec) return;
+
+        const fs::path dest = root_dir_ / L"data" / L"models";
+        double free_gib = 0.0;
+        const bool have_free = query_free_disk_gib(dest, free_gib);
+        wchar_t nb[160];
+        if (!have_free) {
+            if (::MessageBoxW(hwnd_, L"保存先の空き容量を取得できませんでした。このまま導入を続行しますか？",
+                              L"空き容量を確認できません", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+                return;
+            }
+        } else {
+            const DiskSpaceCheck chk = evaluate_disk_space_for_model(free_gib, *spec);
+            if (!chk.enough_for_download) {
+                ::MessageBoxW(hwnd_, (utf8_to_wide(chk.message) + L"\r\n保存先: " + dest.wstring() +
+                                      L"\r\n空き容量を確保してから再実行してください。").c_str(),
+                              L"空き容量不足 — 導入を開始できません", MB_OK | MB_ICONERROR);
+                return;
+            }
+            if (!chk.enough_for_pack) {
+                if (::MessageBoxW(hwnd_, (utf8_to_wide(chk.message) +
+                                          L"\r\n\r\nダウンロードは可能ですが、パック展開で容量が不足する可能性があります。\r\n続行しますか？").c_str(),
+                                  L"容量逼迫の警告", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+                    return;
+                }
+            }
+        }
+        {
+            std::swprintf(nb, sizeof(nb) / sizeof(nb[0]), L"%.1f GiB（現在の空き容量: %.1f GiB）", spec->download_gib, free_gib);
+            std::wstring msg = L"次のモデルを導入します。\r\n\r\nモデル: " + utf8_to_wide(spec->id) +
+                               L"\r\n目安ダウンロード量: " + nb + L"\r\n保存先: " + dest.wstring();
+            if (spec->preview_only) {
+                msg += L"\r\n\r\n※ ArcHitecture-F 事前ダウンロード枠です。専用エンジン (architec-q4.exe) は未公開のため、"
+                       L"GGUF とビジョン重みの取得・検証のみ行います（パック変換は行いません）。";
+            }
+            msg += L"\r\n\r\n中断しても .part が残り、次回再開できます。開始しますか？";
+            if (::MessageBoxW(hwnd_, msg.c_str(), L"モデル導入の確認", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+        }
+
+        const std::string cmd = build_prepare_model_command(env_, root_dir_, model_id, false);
+        if (cmd.empty()) {
+            ::MessageBoxW(hwnd_, L"不正なモデル指定のため導入を開始できません。", L"モデル導入不可", MB_OK | MB_ICONERROR);
+            return;
+        }
+        std::map<std::wstring, std::wstring> env_ov;
+        env_ov[L"PYTHONUNBUFFERED"] = L"1";
+        env_ov[L"PYTHONIOENCODING"] = L"utf-8";
+        std::string err;
+        if (!proc_.start(
+                utf8_to_wide(cmd), root_dir_.wstring(), env_ov, {},
+                [this](const std::wstring& ln) { enqueue_log_from_worker(L"[model] " + ln); },
+                [this](DWORD rc) {
+                    if (hwnd_) ::PostMessageW(hwnd_, WM_APP_PROC_EXITED, static_cast<WPARAM>(rc), 0);
+                },
+                &err)) {
+            append_log_ui(L"[model] ERROR: 導入プロセス起動失敗: " + utf8_to_wide(err));
+            ::MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"起動失敗", MB_OK | MB_ICONERROR);
+            return;
+        }
+        mode_ = RunMode::ModelSetup;
+        model_cancel_requested_ = false;
+        model_last_logged_bucket_ = -1;
+        model_running_id_ = model_id;
+        ::SendMessageW(prg_build_, PBM_SETPOS, 0, 0);
+        set_ctrl_text(lbl_model_status_, L"導入状況: " + utf8_to_wide(model_id) + L" を開始しました...");
+        set_ctrl_text(lbl_status_, L"状態: モデル導入中 (" + utf8_to_wide(model_id) + L")");
+        append_log_ui(L"[model] モデル導入開始: " + utf8_to_wide(model_id) + L" (空き " +
+                      (have_free ? std::to_wstring(static_cast<int>(free_gib)) + L" GiB" : std::wstring(L"不明")) + L")");
+        update_option_enable_state();
+    }
+
+    void cancel_model_setup() {
+        if (mode_ != RunMode::ModelSetup) return;
+        if (::MessageBoxW(hwnd_,
+                          L"モデル導入を中断しますか？\r\n\r\nダウンロード済みの分は .part ファイルとして残り、次回の導入時に続きから再開できます。",
+                          L"導入の中断", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+        if (mode_ != RunMode::ModelSetup) return;  // finished while the dialog was open
+        model_cancel_requested_ = true;
+        append_log_ui(L"[model] 中断要求を送信中 (Job Object ごと停止)...");
+        proc_.stop(3000);  // exit notification is posted as WM_APP_PROC_EXITED and finalised there
+    }
+
+    void on_model_setup_exited(DWORD rc) {
+        const std::wstring id = utf8_to_wide(model_running_id_);
+        if (model_cancel_requested_) {
+            ::SendMessageW(prg_build_, PBM_SETPOS, 0, 0);
+            set_ctrl_text(lbl_status_, L"状態: モデル導入を中断しました");
+            set_ctrl_text(lbl_model_status_, L"導入状況: 中断しました（.part から再開できます）");
+            append_log_ui(L"[model] モデル導入を中断しました: " + id + L" (rc=" + std::to_wstring(rc) + L")");
+        } else if (rc == 0) {
+            ::SendMessageW(prg_build_, PBM_SETPOS, 100, 0);
+            set_ctrl_text(lbl_status_, L"状態: モデル導入完了 (OK)");
+            set_ctrl_text(lbl_model_status_, L"導入状況: 完了 (" + id + L")");
+            append_log_ui(L"[model] モデル導入が正常終了しました: " + id + L" (exit=0)");
+        } else {
+            const wchar_t* why = (rc == 2) ? L" — 空き容量不足または未取得ファイルあり" : L"";
+            set_ctrl_text(lbl_status_, L"状態: モデル導入失敗 (rc=" + std::to_wstring(rc) + L")");
+            set_ctrl_text(lbl_model_status_, L"導入状況: 失敗 (rc=" + std::to_wstring(rc) + L")" + why);
+            append_log_ui(L"[model] ERROR: モデル導入に失敗しました: " + id + L" (exit=" + std::to_wstring(rc) + L")" + why);
+        }
+        model_cancel_requested_ = false;
+        refresh_environment(false, true);
+        refresh_packs();
+    }
+
     void relaunch_as_admin() {
         if (mode_ != RunMode::Idle) stop_current();
         wchar_t exe[MAX_PATH * 4]{};
@@ -1764,7 +2178,7 @@ private:
                 if (ctrl == lbl_lock_hint_) {
                     ::SetTextColor(hdc, mode_ != RunMode::Idle ? theme_.warn_text : theme_.muted);
                 } else if (ctrl == lbl_save_note_ || ctrl == lbl_lg_desc_ || ctrl == lbl_cv_desc_ ||
-                           ctrl == lbl_metrics_ || ctrl == lbl_kw_count_) {
+                           ctrl == lbl_metrics_ || ctrl == lbl_kw_count_ || ctrl == lbl_model_status_) {
                     ::SetTextColor(hdc, theme_.muted);
                 } else {
                     ::SetTextColor(hdc, theme_.text);
@@ -1827,6 +2241,12 @@ private:
                 }
                 return 0;
             }
+            case WM_APP_CONV_LOADED:
+                on_conv_loaded();
+                return 0;
+            case WM_APP_CONV_DELETED:
+                on_conv_deleted();
+                return 0;
             case WM_APP_PROC_EXITED: {
                 DWORD rc = static_cast<DWORD>(wp);
                 RunMode prev = mode_;
@@ -1849,6 +2269,8 @@ private:
                         set_ctrl_text(lbl_status_, L"状態: ビルド失敗 (rc=" + std::to_wstring(rc) + L")");
                         append_log_ui(L"[build] ERROR: ビルド失敗 (exit=" + std::to_wstring(rc) + L")");
                     }
+                } else if (prev == RunMode::ModelSetup) {
+                    on_model_setup_exited(rc);
                 } else if (prev == RunMode::ServerRunning) {
                     set_ctrl_text(lbl_status_, L"状態: 終了 (rc=" + std::to_wstring(rc) + L")");
                     append_log_ui(L"[launcher] サーバープロセス終了 (rc=" + std::to_wstring(rc) + L")");
@@ -1863,6 +2285,7 @@ private:
                     case IDC_TAB_MAIN: switch_tab(0); break;
                     case IDC_TAB_ADV:  switch_tab(1); break;
                     case IDC_TAB_ENV:  switch_tab(2); break;
+                    case IDC_TAB_CONV: switch_tab(3); break;
                     case IDC_BTN_THEME: apply_theme(!theme_.dark); break;
 
                     case IDC_BTN_START: start_server(); break;
@@ -1874,6 +2297,10 @@ private:
                         refresh_environment(false, true);
                         break;
                     case IDC_BTN_ADMIN: relaunch_as_admin(); break;
+                    case IDC_BTN_MODEL_SETUP:  start_model_setup(); break;
+                    case IDC_BTN_MODEL_CANCEL: cancel_model_setup(); break;
+                    case IDC_BTN_CONV_REFRESH: refresh_conversations(); break;
+                    case IDC_BTN_CONV_DELETE:  on_conv_delete(); break;
 
                     case IDC_CMB_PACK:
                         if (code == CBN_SELCHANGE) {
@@ -1962,6 +2389,7 @@ private:
                 ::DestroyWindow(hwnd_);
                 return 0;
             case WM_DESTROY:
+                alive_->store(false);
                 ::PostQuitMessage(0);
                 return 0;
             default:

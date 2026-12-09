@@ -2,14 +2,15 @@
 # SPDX-License-Identifier: MIT
 """Download a public model, build the ArcHitecture pack and write config/architec.json.
 
-Standard library only. Three models are supported (--list-models): ud-iq4-xs, iq3-s (default), gyro-m.
+Standard library only. Four models are supported (--list-models): ud-iq4-xs, iq3-s (default), gyro-m and
+qwen4-35b-a3b (ArcHitecture-F preview: GGUF + mmproj download/verify only until the dedicated architec-q4.exe ships).
 Layout under --root (default: the repository root), iq3-s shown (other models use per-model subfolders):
   data/models/<shard1>.gguf, <shard2>.gguf, mmproj-...-BF16.gguf, mmproj-...-Q8_0.gguf (mmproj is shared)
   data/packs/iq3_s/            (tools/build_pack.py output)
   data/expert-profile.bin      (initial STRP profile)
   config/architec.json
 
-Options: --model {auto,ud-iq4-xs,iq3-s,gyro-m}, --list-models, --check-only (diagnose and exit), --skip-download,
+Options: --model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}, --list-models, --check-only (diagnose and exit), --skip-download,
 --no-vision, --write-config-only, --root DIR, --hf-token TOKEN (or the HF_TOKEN environment variable).
 """
 import argparse
@@ -32,7 +33,7 @@ GIB = 1 << 30
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_MODEL = "iq3-s"
-# Shared vision weights live in data/models/ for every model (downloaded once).
+# Shared vision weights live in data/models/ for the Qwen3.8 models (downloaded once); a spec may carry its own mmproj_*.
 MODEL_CATALOG = {
     "ud-iq4-xs": {
         "title": "Qwen3.8-Flash-Next UD-IQ4_XS (Unsloth, highest quality)",
@@ -54,7 +55,9 @@ MODEL_CATALOG = {
         "extra_args": [],
         "pack_estimate": 62 * GIB,
         "ram_gib": 64,
+        "vram_gib": 32,
         "note": "highest quality",
+        "engine_family": "qwen3.8-flash-next",
     },
     "iq3-s": {
         "title": "Qwen3.8-Flash-Next GSQ-RCO IQ3_S (fast & compact, default)",
@@ -71,7 +74,9 @@ MODEL_CATALOG = {
         "extra_args": [],
         "pack_estimate": SIZES[SHARD1_REL] + SIZES[SHARD2_REL],
         "ram_gib": 64,
+        "vram_gib": 32,
         "note": "fast & compact",
+        "engine_family": "qwen3.8-flash-next",
     },
     "gyro-m": {
         "title": "Qwen3.8-Flash-Next Gyro-M TQ2_0 (ArcHitecture-L, 32 GB)",
@@ -88,7 +93,38 @@ MODEL_CATALOG = {
         "extra_args": ["--conversation-cache-mib", "512"],
         "pack_estimate": 34 * GIB,
         "ram_gib": 32,
+        "vram_gib": 32,
         "note": "32 GB RAM",
+        "engine_family": "qwen3.8-flash-next",
+    },
+    "qwen4-35b-a3b": {
+        "title": "Qwen4-35B-A3B UD-IQ4_XS (ArcHitecture-F, 32 GB RAM / 10 GB VRAM)",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "shards": [
+            ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20516282464),
+            ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", 11520258240),
+        ],
+        "native": 0, "ple": 1,
+        "models_subdir": "qwen4_35b_a3b_ud_iq4_xs",
+        "pack": "qwen4_35b_a3b_ud_iq4_xs",
+        "profile": "expert-profile-qwen4-35b-a3b.bin",
+        "profile_save": "expert_profile_qwen4_35b_a3b_learned.bin",
+        "conversation_save": "conversations-qwen4-35b-a3b",
+        "model_name": "architec-qwen4-35b-a3b",
+        "max_context": 65536,
+        "extra_args": ["--conversation-cache-mib", "512"],
+        "pack_estimate": 21 * GIB,
+        "ram_gib": 32,
+        "vram_gib": 10,
+        "note": "ArcHitecture-F (preview)",
+        "engine_family": "qwen4-35b-a3b",
+        # model-specific vision weights, stored inside the model's own folder (never collides with the shared mmproj)
+        "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "mmproj_rel": "mmproj-BF16.gguf",
+        "mmproj_size": 902822144,
+        "mmproj_q8_name": "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+        # the dedicated derived engine (architec-q4.exe) lands in Wave 3b: download + verify only for now
+        "download_only_preview": True,
     },
 }
 
@@ -96,13 +132,15 @@ MODEL_ALIASES = {
     "ud-iq4-xs": "ud-iq4-xs", "ud_iq4_xs": "ud-iq4-xs", "ud4xs": "ud-iq4-xs",
     "iq3-s": "iq3-s", "iq3_s": "iq3-s", "gsq-rco-iq3-s": "iq3-s", "gsq_rco_iq3_s": "iq3-s",
     "gyro-m": "gyro-m", "gyro_m": "gyro-m", "gyro-m-tq2-0": "gyro-m", "gyro_m_tq2_0": "gyro-m",
+    "qwen4-35b-a3b": "qwen4-35b-a3b", "qwen4_35b_a3b": "qwen4-35b-a3b", "qwen4": "qwen4-35b-a3b",
+    "archi-f": "qwen4-35b-a3b", "flash": "qwen4-35b-a3b",
     "auto": "auto",
 }
 AUTO_RAM_THRESHOLD_GIB = 40.0
 
 
 def normalize_model_id(name):
-    """Canonical model id ('ud-iq4-xs' | 'iq3-s' | 'gyro-m' | 'auto') from a name or alias; ValueError otherwise."""
+    """Canonical model id ('ud-iq4-xs' | 'iq3-s' | 'gyro-m' | 'qwen4-35b-a3b' | 'auto') from a name or alias; ValueError otherwise."""
     key = str(name).strip().lower()
     if key not in MODEL_ALIASES:
         raise ValueError("unknown model %r (choose from: %s)" % (name, ", ".join(["auto"] + list(MODEL_CATALOG))))
@@ -157,18 +195,27 @@ def normalize_model_id_strict(model):
 def list_models(out=print):
     ram = detect_total_ram_gib()
     rec = resolve_auto_model(ram)
-    out("%-10s %-8s %-9s %-7s %-10s %s" % ("model", "RAM", "context", "shards", "download", "description"))
+    out("%-14s %-8s %-9s %-7s %-10s %s" % ("model", "RAM", "context", "shards", "download", "description"))
     for mid, m in MODEL_CATALOG.items():
         dl = sum(sz for _, sz in m["shards"])
-        out("%-10s %-8s %-9d %-7d %-10s %s%s" % (
+        out("%-14s %-8s %-9d %-7d %-10s %s%s%s" % (
             mid, "%d GB" % m["ram_gib"], m["max_context"], len(m["shards"]), "%.1f GiB" % (dl / GIB), m["title"],
-            "  [default]" if mid == DEFAULT_MODEL else ""))
-    out("shared vision mmproj: %.2f GiB (downloaded once, reused by all models)" % (SIZES[MMPROJ_REL] / GIB))
+            "  [default]" if mid == DEFAULT_MODEL else "",
+            "  [preview: download only]" if m.get("download_only_preview") else ""))
+    out("shared vision mmproj: %.2f GiB (downloaded once, reused by the Qwen3.8 models; qwen4-35b-a3b keeps its own)"
+        % (SIZES[MMPROJ_REL] / GIB))
     out("auto on this host (%s RAM): %s" % ("%.1f GiB" % ram if ram is not None else "unknown", rec))
 
 
 def _base(rel):
     return rel.rsplit("/", 1)[-1]
+
+
+def mmproj_info(spec):
+    """(repo, rel_path_in_repo, size_bytes, q8_file_name, own_dir) of the vision weights for a catalog spec."""
+    if "mmproj_rel" in spec:
+        return spec["mmproj_repo"], spec["mmproj_rel"], spec["mmproj_size"], spec["mmproj_q8_name"], True
+    return HF_REPO, MMPROJ_REL, SIZES[MMPROJ_REL], MMPROJ_Q8_NAME, False
 
 
 def paths(root, model=DEFAULT_MODEL):
@@ -177,11 +224,13 @@ def paths(root, model=DEFAULT_MODEL):
     shared = os.path.join(root, "data", "models")  # mmproj is shared by all models
     m = os.path.join(shared, spec["models_subdir"]) if spec["models_subdir"] else shared
     shards = [os.path.join(m, _base(rel)) for rel, _ in spec["shards"]]
+    _, mm_rel, _, mm_q8, mm_own = mmproj_info(spec)
+    mm_dir = m if mm_own else shared
     p = {
         "model": mid,
         "models": m,
-        "mmproj_bf16": os.path.join(shared, _base(MMPROJ_REL)),
-        "mmproj_q8": os.path.join(shared, MMPROJ_Q8_NAME),
+        "mmproj_bf16": os.path.join(mm_dir, _base(mm_rel)),
+        "mmproj_q8": os.path.join(mm_dir, mm_q8),
         "pack": os.path.join(root, "data", "packs", spec["pack"]),
         "profile": os.path.join(root, "data", spec["profile"]),
         "config": os.path.join(root, "config", "architec.json"),
@@ -195,6 +244,13 @@ def paths(root, model=DEFAULT_MODEL):
 
 
 # ---------------------------------------------------------------- download
+def _stdout_isatty():
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
+
+
 def download(url, dest, expected, token=None, log=print):
     """Resumable download to dest (.part file, Range requests). Skips when dest already has the expected size."""
     if os.path.isfile(dest) and os.path.getsize(dest) == expected:
@@ -223,6 +279,20 @@ def download(url, dest, expected, token=None, log=print):
         last = time.time()
         start = time.time()
         got0 = pos
+        name = os.path.basename(dest)
+        tty = _stdout_isatty()
+
+        def progress(rate):
+            # "[DL 42%] name 1.0/2.0 GiB 10.0 MB/s": one line per second; '\r' only on a real terminal so that
+            # pipe readers (GUI launcher) get plain, flushed lines.
+            msg = "[DL %.0f%%] %s %.1f/%.1f GiB %.1f MB/s" % (100.0 * pos / expected, name, pos / GIB, expected / GIB, rate)
+            log(("\r" + msg) if tty else msg)
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+        progress(0.0)
         with resp, open(part, "ab" if pos else "wb") as out:
             while True:
                 b = resp.read(1 << 20)
@@ -232,9 +302,7 @@ def download(url, dest, expected, token=None, log=print):
                 pos += len(b)
                 now = time.time()
                 if now - last >= 1.0:
-                    rate = (pos - got0) / max(now - start, 1e-6) / 1e6
-                    log("\r%s %.1f/%.1f GiB (%.0f%%) %.1f MB/s" % (
-                        os.path.basename(dest), pos / GIB, expected / GIB, 100.0 * pos / expected, rate))
+                    progress((pos - got0) / max(now - start, 1e-6) / 1e6)
                     last = now
         if pos < expected:
             log("connection ended at %d of %d bytes; retrying" % (pos, expected))
@@ -242,7 +310,7 @@ def download(url, dest, expected, token=None, log=print):
     if os.path.getsize(part) != expected:
         raise RuntimeError("%s: size %d != expected %d" % (dest, os.path.getsize(part), expected))
     os.replace(part, dest)
-    log("done: %s" % os.path.basename(dest))
+    log("[DL 100%%] done: %s" % os.path.basename(dest))
 
 
 def _present(path, size):
@@ -254,7 +322,7 @@ def status(root, vision=True, model=DEFAULT_MODEL):
     p = paths(root, model)
     items = [("shard%d" % i, p["shards"][i - 1], size) for i, (_, size) in enumerate(spec["shards"], 1)]
     if vision:
-        items.append(("mmproj_bf16", p["mmproj_bf16"], SIZES[MMPROJ_REL]))
+        items.append(("mmproj_bf16", p["mmproj_bf16"], mmproj_info(spec)[2]))
     missing = [(k, path, size) for k, path, size in items if not _present(path, size)]
     return p, items, missing
 
@@ -268,7 +336,7 @@ def space_report(root, missing, vision=True, model=DEFAULT_MODEL):
     dl = sum(s for _, path, s in missing) - sum(
         os.path.getsize(path + ".part") for _, path, s in missing if os.path.isfile(path + ".part"))
     pack = _spec(model)["pack_estimate"]  # experts.bin ~ the expert tensors of the shards (upper bound)
-    q8 = SIZES[MMPROJ_REL] // 2 if vision else 0
+    q8 = mmproj_info(_spec(model))[2] // 2 if vision else 0
     return free, max(dl, 0), max(dl, 0) + pack + q8
 
 
@@ -287,12 +355,20 @@ def find_vision_engine(root):
     return "build/architec-vision.exe"
 
 
+def find_q4_engine(root):
+    """Dedicated derived engine for the qwen4-35b-a3b (ArcHitecture-F) family (Wave 3b)."""
+    for rel in ("bin/architec-q4.exe", "build/architec-q4.exe"):
+        if os.path.isfile(os.path.join(root, rel)):
+            return rel
+    return "build/architec-q4.exe"
+
+
 def make_config(root, vision=True, model=DEFAULT_MODEL):
     rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
     spec = _spec(model)
     p = paths(root, model)
     cfg = {
-        "exe": find_engine(root),
+        "exe": find_q4_engine(root) if spec["engine_family"] == "qwen4-35b-a3b" else find_engine(root),
         "cwd": ".",
         "tokenizer": rel(p["pack"]) + "/tokenizer",
         "model_name": spec["model_name"],
@@ -366,7 +442,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=os.path.dirname(HERE))
     ap.add_argument("--model", type=_model_arg, default=DEFAULT_MODEL,
-                    help="auto, ud-iq4-xs, iq3-s (default) or gyro-m (aliases accepted)")
+                    help="auto, ud-iq4-xs, iq3-s (default), gyro-m or qwen4-35b-a3b (aliases accepted)")
     ap.add_argument("--list-models", action="store_true", help="print the model catalog and exit")
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--skip-download", action="store_true")
@@ -407,7 +483,8 @@ def main(argv=None):
             print("warning: free space is below the download + pack estimate; the pack step may fail")
         jobs = [(spec["repo"], rel, p["shard%d" % i], size) for i, (rel, size) in enumerate(spec["shards"], 1)]
         if vision:
-            jobs.append((HF_REPO, MMPROJ_REL, p["mmproj_bf16"], SIZES[MMPROJ_REL]))
+            mm_repo, mm_rel, mm_size, _, _ = mmproj_info(spec)
+            jobs.append((mm_repo, mm_rel, p["mmproj_bf16"], mm_size))
         for repo, rel, dest, size in jobs:
             download("https://huggingface.co/%s/resolve/main/%s" % (repo, rel), dest, size, a.hf_token)
     else:
@@ -415,6 +492,11 @@ def main(argv=None):
         if missing:
             print("ERROR: missing: %s" % ", ".join(k for k, _, _ in missing), file=sys.stderr)
             return 2
+
+    if spec.get("download_only_preview"):
+        print("Wave 3b (architec-q4.exe) 準備待ちのため GGUF 事前ダウンロードのみ完了 "
+              "(pack conversion skipped: the dedicated %s engine is not released yet)" % spec["engine_family"])
+        return 0
 
     sys.path.insert(0, HERE)
     import build_pack

@@ -796,3 +796,186 @@ def test_build_pack_accepts_shard_lists(tmp_path, shards):
     assert (tmp_path / "p1" / "experts.bin").read_bytes() == want
     two = bp.build_pack(str(shards["s1"]), out_dir=str(tmp_path / "p2"), shards=[str(shards["s1"]), str(shards["s2"])])
     assert two["n_shards"] == 2
+
+
+# ---------------------------------------------------------------- Wave 2-C2: 4th model (qwen4-35b-a3b, ArcHitecture-F preview)
+Q4 = "qwen4-35b-a3b"
+
+
+@pytest.mark.parametrize("name", ["qwen4-35b-a3b", "qwen4_35b_a3b", "qwen4", "archi-f", "flash", "QWEN4", " Flash "])
+def test_qwen4_aliases(name):
+    assert pm.normalize_model_id(name) == Q4
+
+
+def test_qwen4_catalog_entry():
+    m = pm.MODEL_CATALOG[Q4]
+    assert m["repo"] == "unsloth/Qwen4-35B-A3B-GGUF"
+    assert [s for _, s in m["shards"]] == [20516282464, 11520258240]
+    assert [r for r, _ in m["shards"]] == [
+        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"]
+    assert m["native"] == 0 and m["ple"] == 1 and m["max_context"] == 65536
+    assert m["ram_gib"] == 32 and m["vram_gib"] == 10 and m["pack_estimate"] == 21 * pm.GIB
+    assert m["extra_args"] == ["--conversation-cache-mib", "512"]
+    assert m["engine_family"] == "qwen4-35b-a3b" and m["download_only_preview"] is True
+    assert (m["mmproj_repo"], m["mmproj_rel"], m["mmproj_size"], m["mmproj_q8_name"]) == (
+        "unsloth/Qwen4-35B-A3B-GGUF", "mmproj-BF16.gguf", 902822144, "mmproj-Qwen4-35B-A3B-Q8_0.gguf")
+    for k, v in pm.MODEL_CATALOG.items():
+        assert "vram_gib" in v and "engine_family" in v
+        if k != Q4:
+            assert v["engine_family"] == "qwen3.8-flash-next" and not v.get("download_only_preview")
+            assert "mmproj_rel" not in v  # keep the shared MMPROJ_REL / MMPROJ_Q8_NAME
+
+
+def test_auto_contract_unchanged_with_4th_model():
+    assert pm.resolve_auto_model(40.0) == "gyro-m"
+    assert pm.resolve_auto_model(40.1) == "ud-iq4-xs"
+    assert pm.resolve_auto_model(None) == "ud-iq4-xs"
+    assert pm.normalize_model_id("auto") == "auto"
+
+
+def test_qwen4_paths_own_mmproj_no_collision(tmp_path):
+    r = str(tmp_path)
+    q = pm.paths(r, Q4)
+    mdir = os.path.join(r, "data", "models", "qwen4_35b_a3b_ud_iq4_xs")
+    assert q["models"] == mdir and q["shards"] == [q["shard1"], q["shard2"]]
+    assert os.path.basename(q["shard1"]) == "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+    assert q["mmproj_bf16"] == os.path.join(mdir, "mmproj-BF16.gguf")
+    assert q["mmproj_q8"] == os.path.join(mdir, "mmproj-Qwen4-35B-A3B-Q8_0.gguf")
+    assert q["pack"].endswith(os.path.join("packs", "qwen4_35b_a3b_ud_iq4_xs"))
+    assert q["profile"].endswith("expert-profile-qwen4-35b-a3b.bin")
+    shared = pm.paths(r, "iq3-s")
+    for m in ALL_MODELS:
+        o = pm.paths(r, m)
+        assert o["mmproj_bf16"] == shared["mmproj_bf16"] and o["mmproj_q8"] == shared["mmproj_q8"]
+        assert o["mmproj_bf16"] != q["mmproj_bf16"] and o["mmproj_q8"] != q["mmproj_q8"]
+
+
+def test_qwen4_status_and_space(tmp_path):
+    r = str(tmp_path)
+    p, items, missing = pm.status(r, True, Q4)
+    assert [(k, s) for k, _, s in items] == [("shard1", 20516282464), ("shard2", 11520258240),
+                                              ("mmproj_bf16", 902822144)]
+    assert len(missing) == 3
+    free, dl, need = pm.space_report(r, missing, True, Q4)
+    assert dl == 20516282464 + 11520258240 + 902822144
+    assert need == dl + 21 * pm.GIB + 902822144 // 2 and free > 0
+    assert len(pm.status(r, False, Q4)[1]) == 2
+
+
+def test_qwen4_make_config(tmp_path):
+    r = str(tmp_path)
+    cfg = pm.make_config(r, True, Q4)
+    assert cfg["model_name"] == "architec-qwen4-35b-a3b" and _arg(cfg, "--max-context") == "65536"
+    assert _arg(cfg, "--pack") == "data/packs/qwen4_35b_a3b_ud_iq4_xs"
+    assert _arg(cfg, "--native").endswith("qwen4_35b_a3b_ud_iq4_xs/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+    assert _arg(cfg, "--ple-gguf").endswith("00002-of-00002.gguf")
+    assert _arg(cfg, "--expert-profile") == "data/expert-profile-qwen4-35b-a3b.bin"
+    assert _arg(cfg, "--conversation-cache-mib") == "512"
+    assert cfg["expert_profile_save"] == "data/expert_profile_qwen4_35b_a3b_learned.bin"
+    assert cfg["conversation_save"] == "data/conversations-qwen4-35b-a3b"
+    assert cfg["exe"] == "build/architec-q4.exe"
+    assert cfg["vision"]["mmproj"] == "data/models/qwen4_35b_a3b_ud_iq4_xs/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+    assert cfg["vision"]["model"] == _arg(cfg, "--native")
+    assert pm.make_config(r, False, Q4).get("vision") is None
+    assert str(tmp_path) not in json.dumps(cfg)
+    # existing models keep the Qwen3.8 engine
+    assert pm.make_config(r, True, "gyro-m")["exe"] == "build/architec.exe"
+
+
+def test_find_q4_engine(tmp_path):
+    assert pm.find_q4_engine(str(tmp_path)) == "build/architec-q4.exe"
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "architec-q4.exe").write_bytes(b"")
+    assert pm.find_q4_engine(str(tmp_path)) == "bin/architec-q4.exe"
+    assert pm.make_config(str(tmp_path), True, Q4)["exe"] == "bin/architec-q4.exe"
+
+
+def test_qwen4_write_config_only_and_list_and_check(tmp_path, capsys):
+    assert pm.main(["--root", str(tmp_path), "--write-config-only", "--model", "archi-f"]) == 0
+    cfg = json.loads((tmp_path / "config" / "architec.json").read_text())
+    assert cfg["model_name"] == "architec-qwen4-35b-a3b" and cfg["exe"] == "build/architec-q4.exe"
+    capsys.readouterr()
+    assert pm.main(["--list-models"]) == 0
+    out = capsys.readouterr().out
+    assert Q4 in out and "preview" in out
+    for m in ALL_MODELS:
+        assert m in out
+    assert pm.main(["--root", str(tmp_path), "--check-only", "--model", "qwen4"]) == 1
+    out = capsys.readouterr().out
+    assert "model: qwen4-35b-a3b" in out and "shard2" in out and "mmproj_bf16" in out and "MISSING" in out
+
+
+def test_qwen4_download_only_preview_main(tmp_path, monkeypatch, capsys):
+    """All files present (--skip-download): verify, print the Wave 3b notice and exit 0 without building a pack."""
+    present = {"all": True}
+    monkeypatch.setattr(pm, "_present", lambda path, size: present["all"] or "mmproj" not in path)  # no 20 GB files
+    import build_pack
+    monkeypatch.setattr(build_pack, "build_pack", lambda *a, **k: pytest.fail("pack step must be skipped"))
+    assert pm.main(["--root", str(tmp_path), "--skip-download", "--model", Q4]) == 0
+    out = capsys.readouterr().out
+    assert "Wave 3b" in out and "architec-q4.exe" in out
+    assert not (tmp_path / "data" / "packs").exists() and not (tmp_path / "config" / "architec.json").exists()
+    # missing file with --skip-download is still an error
+    present["all"] = False  # mmproj missing
+    assert pm.main(["--root", str(tmp_path), "--skip-download", "--model", Q4]) == 2
+
+
+def test_qwen4_download_job_list(tmp_path, monkeypatch, capsys):
+    jobs = []
+    monkeypatch.setattr(pm, "download", lambda url, dest, size, token=None, log=print: jobs.append((url, dest, size)))
+    monkeypatch.setattr(pm, "space_report", lambda *a, **k: (10 ** 15, 1, 2))
+    assert pm.main(["--root", str(tmp_path), "--model", Q4]) == 0
+    assert [u for u, _, _ in jobs] == [
+        "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-BF16.gguf"]
+    assert [s for _, _, s in jobs] == [20516282464, 11520258240, 902822144]
+    assert jobs[2][1].endswith(os.path.join("qwen4_35b_a3b_ud_iq4_xs", "mmproj-BF16.gguf"))
+    assert "Wave 3b" in capsys.readouterr().out
+
+
+def test_qwen4_insufficient_space_refuses(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pm, "space_report", lambda *a, **k: (1, 100, 200))
+    monkeypatch.setattr(pm, "download", lambda *a, **k: pytest.fail("must not download"))
+    assert pm.main(["--root", str(tmp_path), "--model", Q4]) == 2
+
+
+@pytest.mark.parametrize("tty", [False, True])
+def test_download_progress_lines(tmp_path, monkeypatch, tty):
+    payload = rnd(7, 3000)
+
+    class Resp:
+        def __init__(self):
+            self.pos = 0
+
+        def read(self, n):
+            b = payload[self.pos:self.pos + 1000]
+            self.pos += len(b)
+            return b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    clock = {"t": 1000.0}
+
+    def fake_time():
+        clock["t"] += 1.5  # >= 1 s between reads -> one progress line per chunk
+        return clock["t"]
+
+    monkeypatch.setattr(pm.urllib.request, "urlopen", lambda req, timeout=0: Resp())
+    monkeypatch.setattr(pm.time, "time", fake_time)
+    monkeypatch.setattr(pm, "_stdout_isatty", lambda: tty)
+    lines = []
+    pm.download("https://example.invalid/x", str(tmp_path / "y.gguf"), len(payload), log=lines.append)
+    import re
+    rx = re.compile(r"^\r?\[DL (\d+)%\] y\.gguf [0-9.]+/[0-9.]+ GiB [0-9.]+ MB/s$")
+    prog = [l for l in lines if l.lstrip("\r").startswith("[DL") and "done:" not in l]
+    assert len(prog) >= 3 and all(rx.match(l) for l in prog)
+    assert all(l.startswith("\r") == tty for l in prog)
+    pcts = [int(rx.match(l).group(1)) for l in prog]
+    assert pcts == sorted(pcts) and pcts[-1] == 100
+    assert lines[-1] == "[DL 100%] done: y.gguf"

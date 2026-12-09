@@ -2,6 +2,7 @@
 """Minimal OpenAI-compatible :8080 server: /v1/chat/completions (SSE, tools, vision), /metrics, /health, keepwarm."""
 import argparse
 import collections
+import hmac
 import json
 import os
 import struct
@@ -198,6 +199,17 @@ def matches_model_id(requested, served):
     return requested == served or requested in canonical_model_aliases(served)
 
 
+def resolve_api_key(cli=None, cfg=None, env=None):
+    """CLI --api-key > config "api_key" > env ARCHI_API_KEY. Blank/unset -> None (auth OFF)."""
+    env = os.environ if env is None else env
+    for v in (cli, (cfg or {}).get("api_key"), env.get("ARCHI_API_KEY")):
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+        if v is not None and not isinstance(v, str):
+            raise ValueError('"api_key" must be a string')
+    return None
+
+
 class Service:
     def model_card(self):
         return {"id": self.model_name, "object": "model", "owned_by": "architecture"}
@@ -206,7 +218,7 @@ class Service:
         return matches_model_id(requested, self.model_name)
 
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None):
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
         self.reasoning_budget_tokens = int(reasoning_budget_tokens or 0)
@@ -223,8 +235,9 @@ class Service:
         self.since = time.time()
         self.started_at = time.time()
         self.conversation_save_dir = conversation_save_dir
+        self.api_key = api_key if isinstance(api_key, str) and api_key.strip() else None
         self._stat_lock = threading.Lock()
-        self.structured_stats = {"requests": 0, "valid_json": 0, "invalid_json": 0}
+        self.structured_stats = {"requests": 0, "valid_json": 0, "invalid_json": 0, "retries": 0, "schema_invalid": 0}
         self.totals = dict(requests=0, prompt_tokens=0, reused=0, output_tokens=0, prompt_ms=0.0, decode_ms=0.0,
                            drafts_offered=0, drafts_accepted=0)
         self.live = dict(state="idle", prompt_read=0, prompt_total=0, generated=0, tok_s=0.0)
@@ -266,7 +279,8 @@ class Service:
                     "runtime_control": self._runtime_control_metrics(),
                     "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
                     "conversations": conv.summarize_conversations(self.conversation_save_dir),
-                    "structured_outputs": self.structured_snapshot()}
+                    "structured_outputs": self.structured_snapshot(),
+                    "auth_enabled": bool(self.api_key)}
 
     def structured_snapshot(self):
         with self._stat_lock:
@@ -295,7 +309,7 @@ class Service:
                 "prefix_reuse_rate": (sum(r.get("reused_tokens") or 0 for r in h) / ptoks) if ptoks else 0.0}
 
     # ---- generation ---------------------------------------------------
-    def events(self, req, cancel_ev, internal_keepwarm=False):
+    def events(self, req, cancel_ev, internal_keepwarm=False, _is_structured_retry=False):
         """Generator: ('start',) then ('reasoning'|'content', str) / ('tool_call', dict) / ('tick',), then ('done', info).
         internal_keepwarm requests are accounted in the `keepwarm` section only (never in history/totals)."""
         t0 = time.time()
@@ -313,7 +327,8 @@ class Service:
             messages, images = cc.extract_messages_and_images(req)
             if rf_spec is not None:
                 messages = so.apply_response_format_messages(messages, rf_spec)
-                self.record_structured("requests")
+                if not _is_structured_retry:
+                    self.record_structured("requests")
             tools = cc.resolve_tool_choice(req.get("tools") or None, req.get("tool_choice"))
             kw = req.get("chat_template_kwargs") or {}
             raw_prefix = req.get("architec_prefix")
@@ -562,16 +577,44 @@ class Handler(BaseHTTPRequestHandler):
     def svc(self):
         return self.server.svc
 
-    def _json(self, code, obj):
+    def _json(self, code, obj, headers=None):
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
+    def _check_auth(self, path):
+        """True if allowed. Otherwise sends 401 (OpenAI-style) and returns False. Auth is OFF unless an api_key is set."""
+        key = self.svc.api_key
+        if not key:
+            return True
+        if self.command == "OPTIONS" or (self.command == "GET" and path in ("/health", "/api/health")):
+            return True
+        want = key.encode("utf-8")
+        cands = []
+        parts = (self.headers.get("Authorization") or "").strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            cands.append(parts[1].strip())
+        xk = self.headers.get("X-API-Key")
+        if xk is not None:
+            cands.append(xk.strip())
+        ok = False
+        for c in cands:
+            ok = hmac.compare_digest(c.encode("utf-8"), want) or ok
+        if ok:
+            return True
+        self._json(401, {"error": {"message": "Invalid or missing API key", "type": "authentication_error",
+                                   "code": "invalid_api_key"}}, {"WWW-Authenticate": "Bearer"})
+        return False
+
     def do_GET(self):
         p, s = self.path.split("?")[0], self.svc
+        if not self._check_auth(p):
+            return
         if p in ("/health", "/api/health"):
             ok = s.loaded()
             self._json(200, {"loaded": ok, "status": "ok" if ok else "loading"})
@@ -592,6 +635,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         p, s = self.path.split("?")[0], self.svc
+        if not self._check_auth(p):
+            return
         pre = next((x for x in ("/v1/conversations/", "/conversations/") if p.startswith(x)), None)
         if pre is None:
             return self._json(404, {"error": {"message": "not found"}})
@@ -608,8 +653,45 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"error": {"message": "delete failed: %s" % e}})
         self._json(404 if r.get("not_found") else 200, r)
 
+    def _tokenize(self, req):
+        s = self.svc
+        given = [k for k in ("text", "prompt", "messages") if req.get(k) is not None]
+        if len(given) != 1:
+            return self._json(400, {"error": {"message": 'exactly one of "text", "prompt", "messages" is required'}})
+        flags = {}
+        for k, d in (("add_special_tokens", None), ("parse_special", None), ("return_tokens", False),
+                     ("add_generation_prompt", True), ("enable_thinking", False)):
+            v = req.get(k, d)
+            if v is not None and not isinstance(v, bool):
+                return self._json(400, {"error": {"message": "%s must be a boolean" % k}})
+            flags[k] = v
+        special = next((flags[k] for k in ("add_special_tokens", "parse_special") if flags[k] is not None), True)
+        k = given[0]
+        if k == "messages":
+            msgs = req["messages"]
+            if not isinstance(msgs, list) or not msgs or not all(isinstance(m, dict) for m in msgs):
+                return self._json(400, {"error": {"message": "messages must be a non-empty list of objects"}})
+            try:
+                text = s.tmpl.render(msgs, req.get("tools") or None, flags["add_generation_prompt"],
+                                     flags["enable_thinking"])
+            except Exception as e:
+                return self._json(400, {"error": {"message": "cannot render messages: %s" % e}})
+        else:
+            text = req[k]
+            if not isinstance(text, str):
+                return self._json(400, {"error": {"message": "%s must be a string" % k}})
+        ids = [int(t) for t in s.tok.encode(text, parse_special=special)]
+        out = {"model": s.model_name, "count": len(ids), "tokens": ids, "max_context": s.reported_ctx()}
+        if flags["return_tokens"]:
+            out["token_strings"] = [s.tok.decode([t]) for t in ids]
+        self._json(200, out)
+
     def do_POST(self):
-        if self.path.split("?")[0] not in ("/v1/chat/completions", "/chat/completions"):
+        path = self.path.split("?")[0]
+        if not self._check_auth(path):
+            return
+        is_tok = path in ("/v1/tokenize", "/tokenize")
+        if not is_tok and path not in ("/v1/chat/completions", "/chat/completions"):
             return self._json(404, {"error": {"message": "not found"}})
         try:
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8"))
@@ -617,6 +699,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("body must be a JSON object")
         except ValueError as e:
             return self._json(400, {"error": {"message": "bad JSON: %s" % e}})
+        if is_tok:
+            return self._tokenize(req)
         if not self.svc.loaded():
             return self._json(503, {"error": {"message": "engine is not ready"}})
         cancel = threading.Event()
@@ -633,7 +717,7 @@ class Handler(BaseHTTPRequestHandler):
             if req.get("stream"):
                 self._stream(req, gen, cancel)
             else:
-                self._full(gen)
+                self._full(gen, req)
         finally:
             cancel.set()
             try:
@@ -690,18 +774,23 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             cancel.set()                              # client went away
 
-    def _full(self, gen):
+    @staticmethod
+    def _collect(gen):
         text, reasoning, calls, info = [], [], [], {}
+        for ev in gen:
+            if ev[0] == "content":
+                text.append(ev[1])
+            elif ev[0] == "reasoning":
+                reasoning.append(ev[1])
+            elif ev[0] == "tool_call":
+                calls.append(_tool_json(len(calls), ev[1]))
+            elif ev[0] == "done":
+                info = ev[1]
+        return text, reasoning, calls, info
+
+    def _full(self, gen, req=None):
         try:
-            for ev in gen:
-                if ev[0] == "content":
-                    text.append(ev[1])
-                elif ev[0] == "reasoning":
-                    reasoning.append(ev[1])
-                elif ev[0] == "tool_call":
-                    calls.append(_tool_json(len(calls), ev[1]))
-                elif ev[0] == "done":
-                    info = ev[1]
+            text, reasoning, calls, info = self._collect(gen)
         except ValueError as e:
             return self._json(400, {"error": {"message": str(e)}})
         except (EngineDied, EngineStarting, VisionUnavailableError) as e:
@@ -709,8 +798,33 @@ class Handler(BaseHTTPRequestHandler):
         content = "".join(text)
         rf = info.get("response_format")
         if rf is not None and content and not calls:
-            content, ok = so.normalize_json_content(content)
-            self.svc.record_structured("valid_json" if ok else "invalid_json")
+            s = self.svc
+            new, ok, errs = so.validate_structured_content(content, rf)
+            if not ok and req is not None and so.should_retry_structured(rf):
+                s.record_structured("retries")
+                try:
+                    rreq = dict(req, messages=so.build_retry_messages(req.get("messages") or [], content, errs, rf),
+                                stream=False)
+                    rt, rr, rc, ri = self._collect(s.events(rreq, threading.Event(), _is_structured_retry=True))
+                except ValueError as e:
+                    return self._json(400, {"error": {"message": str(e)}})
+                except (EngineDied, EngineStarting, VisionUnavailableError) as e:
+                    return self._json(503, {"error": {"message": str(e)}})
+                reasoning, calls, info = rr, rc, ri
+                content = "".join(rt)
+                if content and not calls:
+                    new, ok, errs = so.validate_structured_content(content, rf)
+                else:
+                    new, ok, errs = content, True, []        # tool calls / empty: nothing to validate
+                    rf = None
+            if rf is not None:
+                content = new
+                if ok:
+                    s.record_structured("valid_json")
+                else:
+                    s.record_structured("invalid_json")
+                    if errs != [so.SYNTAX_ERROR]:
+                        s.record_structured("schema_invalid")
         msg = {"role": "assistant", "content": content or (None if calls else "")}
         if reasoning:
             msg["reasoning_content"] = "".join(reasoning)
@@ -731,7 +845,7 @@ class OwnServer(ThreadingHTTPServer):
         self.svc = svc
 
 
-def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, lang_guard_mode=None, cvec_cli=None):
+def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, lang_guard_mode=None, cvec_cli=None, api_key=None):
     """engine_kind: "architec" (default; "strata" is a silently accepted legacy alias) starts ArchitecEngine; "mock" starts no child."""
     tdir = tokenizer or cfg.get("tokenizer")
     root = Path(__file__).resolve().parents[2]
@@ -749,6 +863,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     lg_cfg = lg.LangGuardConfig.from_dict(cfg.get("lang_guard"), cli_mode=lg_cli)
     cv_cli = cvec_cli if cvec_cli is not None else cfg.get("_cli_cvec")
     cvec_cfg = cv.ControlVectorConfig.from_dict(cfg.get("control_vector"), cli_overrides=cv_cli)
+    api_key = resolve_api_key(api_key, cfg)
     rbt = cfg.get("reasoning_budget_tokens")
     if isinstance(rbt, float) and rbt.is_integer():
         rbt = int(rbt)
@@ -760,7 +875,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
         return Service(MockEngine(tok), tok, tmpl, name, MockVision(), kw,
                        int(cfg.get("default_max_tokens", 4096)), rbt, ka,
                        lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg,
-                       conversation_save_dir=conv_dir)
+                       conversation_save_dir=conv_dir, api_key=api_key)
     job = WinJob()
     args = conversation_save_args(cfg, list(cfg.get("args", [])))
     args = learned_profile_args(cfg, args)
@@ -793,7 +908,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
         print(f"[architec] thinking budget: {rbt} tokens (reasoning_budget_tokens)", flush=True)
     svc = Service(eng, tok, tmpl, name, vis, kw, int(cfg.get("default_max_tokens", 4096)), rbt, ka,
                   lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg,
-                  conversation_save_dir=conv_dir)
+                  conversation_save_dir=conv_dir, api_key=api_key)
     svc.winjob = job
     return svc
 
@@ -850,6 +965,7 @@ def main(argv=None):
     ap.add_argument("--cvec-mode", choices=["project", "add"], default=None)
     ap.add_argument("--cvec-dir", default=None)
     ap.add_argument("--cvec-layers", default=None)
+    ap.add_argument("--api-key", default=None, help="require this key (Bearer / X-API-Key); default: ARCHI_API_KEY or off")
     a = ap.parse_args(argv)
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}
     if a.lang_guard is not None:
@@ -870,6 +986,8 @@ def main(argv=None):
     if cvec_cli:
         cfg = dict(cfg)
         cfg["_cli_cvec"] = cvec_cli
+    if a.api_key is not None:
+        cfg = dict(cfg, api_key=a.api_key)          # CLI wins over config/env (resolve_api_key)
     svc = build_service(cfg, a.engine, a.tokenizer, a.keepwarm_s)
     host, port = a.host or cfg.get("host") or "127.0.0.1", a.port if a.port is not None else int(cfg.get("port", 8080))
     srv = OwnServer((host, port), svc)

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -735,6 +736,144 @@ inline std::wstring build_offline_compile_cmdline(
     script += L" --parallel";
 
     return L"cmd.exe /d /s /c \"" + script + L"\"";
+}
+
+// ---- Wave 2-C2: model onboarding (tools/prepare_model.py) -------------------------------------------------
+// Catalog of the 4 supported model slots (+ "auto"). Sizes are measured first-party values (shards + mmproj).
+struct ModelOnboardingSpec {
+    std::string id;     // "auto", "ud-iq4-xs", "iq3-s", "gyro-m", "qwen4-35b-a3b"
+    std::string label;  // UTF-8 drop-down text
+    int ram_gib = 0;
+    int vram_gib = 0;
+    double download_gib = 0.0;    // approx. download size (GGUF shards + mmproj)
+    double total_need_gib = 0.0;  // download + pack expansion estimate
+    bool preview_only = false;    // true: GGUF pre-download only (dedicated engine not released yet)
+};
+
+inline std::vector<ModelOnboardingSpec> get_model_onboarding_catalog() {
+    return {
+        {"auto", "自動推奨 (auto)", 0, 0, 0.0, 0.0, false},
+        {"ud-iq4-xs", "UD-IQ4_XS (最高品質 / 64GB RAM / 約87.2 GiB)", 64, 32, 88.1, 150.5, false},
+        {"iq3-s", "GSQ-RCO-IQ3_S (高速標準 / 64GB RAM / 約77.9 GiB)", 64, 32, 78.7, 157.0, false},
+        {"gyro-m", "Gyro-M TQ2_0 (32GB ArcHitecture-L / 約85.6 GiB)", 32, 32, 86.5, 120.9, false},
+        {"qwen4-35b-a3b", "Qwen4-35B-A3B UD-IQ4_XS (ArcHitecture-F 予定枠 / 32GB+10GB VRAM / 約30.7 GiB)", 32, 10,
+         30.7, 52.1, true},
+    };
+}
+
+inline bool is_known_onboarding_model_id(std::string_view id) {
+    for (const auto& sp : get_model_onboarding_catalog()) {
+        if (sp.id == id) return true;
+    }
+    return false;
+}
+
+// "auto": <= 40 GiB RAM -> gyro-m, otherwise (or unknown, <= 0) -> ud-iq4-xs. Unknown ids -> "".
+inline std::string resolve_onboarding_model_id(const std::string& id, double host_ram_gib) {
+    if (id == "auto") return (host_ram_gib > 0.0 && host_ram_gib <= 40.0) ? "gyro-m" : "ud-iq4-xs";
+    return is_known_onboarding_model_id(id) ? id : std::string();
+}
+
+struct DiskSpaceCheck {
+    bool ok = false;
+    double free_gib = 0.0;
+    double required_download_gib = 0.0;
+    double recommended_need_gib = 0.0;
+    bool enough_for_download = false;
+    bool enough_for_pack = false;
+    std::string message;
+};
+
+// free < download -> refuse; free < download + pack -> warn (confirm); otherwise OK.
+inline DiskSpaceCheck evaluate_disk_space_for_model(double free_gib, const ModelOnboardingSpec& spec) {
+    DiskSpaceCheck c;
+    c.free_gib = free_gib;
+    c.required_download_gib = spec.download_gib;
+    c.recommended_need_gib = spec.total_need_gib;
+    c.enough_for_download = free_gib >= spec.download_gib;
+    c.enough_for_pack = c.enough_for_download && free_gib >= spec.total_need_gib;
+    c.ok = c.enough_for_download;
+    char b[256];
+    if (!c.enough_for_download) {
+        std::snprintf(b, sizeof b, "空き容量不足: 空き %.1f GiB / ダウンロードに約 %.1f GiB 必要です", free_gib,
+                      spec.download_gib);
+    } else if (!c.enough_for_pack) {
+        std::snprintf(b, sizeof b, "容量逼迫: 空き %.1f GiB / ダウンロード約 %.1f GiB + パック展開を含め約 %.1f GiB 推奨", free_gib,
+                      spec.download_gib, spec.total_need_gib);
+    } else {
+        std::snprintf(b, sizeof b, "容量OK: 空き %.1f GiB / 推奨 %.1f GiB", free_gib, spec.total_need_gib);
+    }
+    c.message = b;
+    return c;
+}
+
+// Free space (GiB) available to the caller on the volume holding `dir`; a missing dir probes its nearest parent.
+inline bool query_free_disk_gib(const fs::path& dir, double& free_gib_out) {
+    free_gib_out = 0.0;
+    std::error_code ec;
+    fs::path probe = dir.empty() ? fs::current_path(ec) : dir;
+    if (probe.is_relative()) probe = fs::absolute(probe, ec);
+    while (!probe.empty() && !fs::is_directory(probe, ec)) {
+        fs::path parent = probe.parent_path();
+        if (parent == probe) break;
+        probe = parent;
+    }
+    if (probe.empty()) return false;
+#ifdef _WIN32
+    ULARGE_INTEGER avail{}, total{}, freeb{};
+    if (!::GetDiskFreeSpaceExW(probe.c_str(), &avail, &total, &freeb)) return false;
+    free_gib_out = static_cast<double>(avail.QuadPart) / (1024.0 * 1024.0 * 1024.0);
+    return true;
+#else
+    auto si = fs::space(probe, ec);
+    if (ec) return false;
+    free_gib_out = static_cast<double>(si.available) / (1024.0 * 1024.0 * 1024.0);
+    return true;
+#endif
+}
+
+// "<python>" "<root>/tools/prepare_model.py" --root "<root>" --model <id> [--no-vision]  (UTF-8, safely quoted).
+// python: <root>\.venv\Scripts\python.exe -> env.python_exe -> "python". Unknown model ids yield "".
+inline std::string build_prepare_model_command(const EnvironmentStatus& env, const fs::path& root,
+                                               const std::string& model_id, bool no_vision = false) {
+    if (!is_known_onboarding_model_id(model_id)) return {};
+    std::error_code ec;
+    std::wstring py = L"python";
+    const fs::path venv_py = root / L".venv" / L"Scripts" / L"python.exe";
+    if (fs::is_regular_file(venv_py, ec)) {
+        py = venv_py.wstring();
+    } else if (!env.python_exe.empty()) {
+        py = env.python_exe.wstring();
+    }
+    std::vector<std::wstring> argv = {py, (root / L"tools" / L"prepare_model.py").wstring(), L"--root", root.wstring(),
+                                      L"--model", utf8_to_wide(model_id)};
+    if (no_vision) argv.push_back(L"--no-vision");
+    return wide_to_utf8(join_win_cmdline(argv));
+}
+
+// Percent (0..100) from "[DL 42%] ..." or "(42%)" anywhere in the line; -1 when absent.
+inline int parse_model_download_progress(std::string_view line) {
+    auto digits_pct = [](std::string_view s, size_t pos, std::string_view closer) -> int {
+        size_t i = pos, n = 0;
+        int v = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9' && n < 4) {
+            v = v * 10 + (s[i] - '0');
+            ++i;
+            ++n;
+        }
+        if (n == 0 || i >= s.size() || s[i] != '%') return -1;
+        if (s.substr(i + 1, closer.size()) != closer) return -1;
+        return std::clamp(v, 0, 100);
+    };
+    if (size_t p = line.find("[DL "); p != std::string_view::npos) {
+        int v = digits_pct(line, p + 4, "]");
+        if (v >= 0) return v;
+    }
+    for (size_t p = line.find('('); p != std::string_view::npos; p = line.find('(', p + 1)) {
+        int v = digits_pct(line, p + 1, ")");
+        if (v >= 0) return v;
+    }
+    return -1;
 }
 
 }  // namespace archi::launcher

@@ -150,11 +150,109 @@ inline std::string build_api_base_url(const std::string& host, int port) {
     return "http://" + h + ":" + std::to_string(port) + "/v1";
 }
 
+// ---- Saved conversations (/v1/conversations) -------------------------------------------------------------
+// Same contract as own/serve/conversations.py: 1..128 chars of [A-Za-z0-9._-], never "." or "..".
+inline bool is_valid_conversation_id(std::string_view id) {
+    if (id.empty() || id.size() > 128) return false;
+    if (id == "." || id == "..") return false;
+    for (char c : id) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+struct ConversationItem {
+    std::string id;
+    std::string kind;
+    int64_t files = 0;
+    int64_t bytes = 0;
+    double mib = 0.0;
+    double mtime = 0.0;
+    bool compressed = false;
+};
+
+struct ConversationListSnapshot {
+    bool ok = false;
+    bool enabled = false;
+    int64_t count = 0;
+    int64_t total_bytes = 0;
+    double total_mib = 0.0;
+    std::vector<ConversationItem> items;
+    std::string error;
+    int http_status = 0;
+};
+
+// Parses a GET /v1/conversations body. Unknown / missing keys (e.g. "dir") are tolerated; http_status is kept.
+inline bool parse_conversations_json(std::string_view body, ConversationListSnapshot& out) {
+    const int keep_status = out.http_status;
+    out = ConversationListSnapshot{};
+    out.http_status = keep_status;
+    JsonValue j;
+    if (!parse_json(body, j) || !j.is_object()) {
+        out.error = "invalid JSON";
+        return false;
+    }
+    if (auto* v = j.find("enabled")) out.enabled = v->as_bool(false);
+    if (auto* v = j.find("total_bytes")) out.total_bytes = v->as_int(0);
+    if (auto* v = j.find("total_mib")) out.total_mib = v->as_double(0.0);
+    if (auto* arr = j.find("items"); arr && arr->is_array()) {
+        for (const auto& it : arr->aval) {
+            if (!it.is_object()) continue;
+            ConversationItem ci;
+            if (auto* v = it.find("id"); v && v->is_string()) ci.id = v->sval;
+            if (ci.id.empty()) continue;
+            if (auto* v = it.find("kind")) ci.kind = v->as_string("");
+            if (auto* v = it.find("files")) ci.files = v->as_int(0);
+            if (auto* v = it.find("bytes")) ci.bytes = v->as_int(0);
+            if (auto* v = it.find("mib")) ci.mib = v->as_double(0.0);
+            else ci.mib = static_cast<double>(ci.bytes) / (1024.0 * 1024.0);
+            if (auto* v = it.find("mtime")) ci.mtime = v->as_double(0.0);
+            if (auto* v = it.find("compressed")) ci.compressed = v->as_bool(false);
+            out.items.push_back(std::move(ci));
+        }
+    }
+    out.count = static_cast<int64_t>(out.items.size());
+    if (auto* v = j.find("count")) out.count = v->as_int(out.count);
+    out.ok = true;
+    return true;
+}
+
+// One list-box row (UTF-8): "<id>  |  <kind>  |  <MiB> MiB  |  <files> files  |  ACZ1 | raw".
+inline std::string format_conversation_list_row(const ConversationItem& item) {
+    char mib[48];
+    std::snprintf(mib, sizeof mib, "%.2f", item.mib);
+    std::string o = item.id;
+    o += "  |  " + (item.kind.empty() ? std::string("-") : item.kind);
+    o += "  |  " + std::string(mib) + " MiB";
+    o += "  |  " + std::to_string(item.files) + " files";
+    o += item.compressed ? "  |  ACZ1" : "  |  raw";
+    return o;
+}
+
 #ifdef _WIN32
 
-// Pure WinHTTP GET helper (zero external dependencies, bypasses system proxy for localhost).
-inline bool http_get_local(const std::string& host, int port, const std::wstring& path,
-                           int timeout_ms, std::string& body_out, int* status_out = nullptr) {
+// API key for the local server (ARCHI_API_KEY), UTF-8; empty when unset. CR/LF-bearing values are rejected.
+inline std::string get_env_api_key() {
+    DWORD need = ::GetEnvironmentVariableW(L"ARCHI_API_KEY", nullptr, 0);
+    if (need == 0) return {};
+    std::wstring buf(need, L'\0');
+    DWORD got = ::GetEnvironmentVariableW(L"ARCHI_API_KEY", buf.data(), need);
+    buf.resize(got);
+    std::string key = wide_to_utf8(buf);
+    const auto b = key.find_first_not_of(" \t");
+    const auto e = key.find_last_not_of(" \t");
+    key = (b == std::string::npos) ? std::string() : key.substr(b, e - b + 1);
+    if (key.find_first_of("\r\n") != std::string::npos) return {};
+    return key;
+}
+
+// Pure WinHTTP request helper (zero external dependencies, bypasses system proxy for localhost).
+// When api_key is non-empty an "Authorization: Bearer <key>" header is attached. Returns true on HTTP 2xx.
+inline bool http_request_local(const std::wstring& method, const std::string& host, int port,
+                               const std::wstring& path, int timeout_ms, std::string& body_out,
+                               int* status_out = nullptr, const std::string& api_key = "") {
     body_out.clear();
     if (status_out) *status_out = 0;
 
@@ -177,13 +275,18 @@ inline bool http_get_local(const std::string& host, int port, const std::wstring
         return false;
     }
 
-    HINTERNET hRequest = ::WinHttpOpenRequest(hConnect, L"GET", path.c_str(),
+    HINTERNET hRequest = ::WinHttpOpenRequest(hConnect, method.c_str(), path.c_str(),
                                               nullptr, WINHTTP_NO_REFERER,
                                               WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
     if (!hRequest) {
         ::WinHttpCloseHandle(hConnect);
         ::WinHttpCloseHandle(hSession);
         return false;
+    }
+
+    if (!api_key.empty() && api_key.find_first_of("\r\n") == std::string::npos) {
+        const std::wstring hdr = L"Authorization: Bearer " + utf8_to_wide(api_key);
+        ::WinHttpAddRequestHeaders(hRequest, hdr.c_str(), static_cast<DWORD>(-1L), WINHTTP_ADDREQ_FLAG_ADD);
     }
 
     bool ok = false;
@@ -203,7 +306,10 @@ inline bool http_get_local(const std::string& host, int port, const std::wstring
                 size_t old_sz = body_out.size();
                 body_out.resize(old_sz + avail);
                 DWORD read_n = 0;
-                if (!::WinHttpReadData(hRequest, body_out.data() + old_sz, avail, &read_n)) break;
+                if (!::WinHttpReadData(hRequest, body_out.data() + old_sz, avail, &read_n)) {
+                    body_out.resize(old_sz);
+                    break;
+                }
                 body_out.resize(old_sz + read_n);
                 if (read_n == 0) break;
             }
@@ -215,6 +321,55 @@ inline bool http_get_local(const std::string& host, int port, const std::wstring
     ::WinHttpCloseHandle(hConnect);
     ::WinHttpCloseHandle(hSession);
     return ok;
+}
+
+// GET wrapper (kept for /health and /metrics); attaches ARCHI_API_KEY when it is set in the environment.
+inline bool http_get_local(const std::string& host, int port, const std::wstring& path,
+                           int timeout_ms, std::string& body_out, int* status_out = nullptr) {
+    return http_request_local(L"GET", host, port, path, timeout_ms, body_out, status_out, get_env_api_key());
+}
+
+// GET /v1/conversations (blocking: call from a worker thread).
+inline ConversationListSnapshot fetch_conversations_local(const std::string& host, int port, int timeout_ms = 2000) {
+    ConversationListSnapshot snap;
+    std::string body;
+    int code = 0;
+    const bool ok = http_request_local(L"GET", host, port, L"/v1/conversations", timeout_ms, body, &code,
+                                       get_env_api_key());
+    snap.http_status = code;
+    if (!ok) {
+        snap.error = code == 0 ? "サーバーに接続できません"
+                               : (code == 401 ? "認証エラー (HTTP 401: ARCHI_API_KEY を確認してください)"
+                                              : "HTTP " + std::to_string(code));
+        return snap;
+    }
+    if (!parse_conversations_json(body, snap)) {
+        snap.http_status = code;
+        if (snap.error.empty()) snap.error = "応答の解析に失敗しました";
+    }
+    return snap;
+}
+
+// DELETE /v1/conversations/<id> (blocking: call from a worker thread). The id is validated first.
+inline bool delete_conversation_local(const std::string& host, int port, const std::string& session_id,
+                                      std::string& err_out, int* status_out = nullptr, int timeout_ms = 5000) {
+    err_out.clear();
+    if (status_out) *status_out = 0;
+    if (!is_valid_conversation_id(session_id)) {
+        err_out = "不正なセッション ID です";
+        return false;
+    }
+    std::string body;
+    int code = 0;
+    const bool ok = http_request_local(L"DELETE", host, port, L"/v1/conversations/" + utf8_to_wide(session_id),
+                                       timeout_ms, body, &code, get_env_api_key());
+    if (status_out) *status_out = code;
+    if (ok) return true;
+    if (code == 0) err_out = "サーバーに接続できません";
+    else if (code == 404) err_out = "会話が見つかりません (HTTP 404)";
+    else if (code == 401) err_out = "認証エラー (HTTP 401: ARCHI_API_KEY を確認してください)";
+    else err_out = "HTTP " + std::to_string(code);
+    return false;
 }
 
 inline HealthSnapshot poll_server_health(const std::string& host, int port, int timeout_ms = 1200) {

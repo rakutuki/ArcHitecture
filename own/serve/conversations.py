@@ -66,9 +66,9 @@ def _scan_entry(p):
 
 def list_conversations(conv_dir):
     if not conv_dir:
-        return {"enabled": False, "dir": None, "count": 0, "total_bytes": 0, "total_mib": 0.0, "items": []}
+        return {"enabled": False, "count": 0, "total_bytes": 0, "total_mib": 0.0, "items": []}
     root = Path(conv_dir)
-    empty = {"enabled": True, "dir": str(conv_dir), "count": 0, "total_bytes": 0, "total_mib": 0.0, "items": []}
+    empty = {"enabled": True, "count": 0, "total_bytes": 0, "total_mib": 0.0, "items": []}
     if not root.is_dir():
         return empty
     items, total = [], 0
@@ -87,7 +87,7 @@ def list_conversations(conv_dir):
         items.append({"id": p.name, "kind": kind, "files": files, "bytes": size,
                       "mib": round(size / (1024 * 1024), 3), "mtime": mt, "compressed": comp})
     items.sort(key=lambda x: x["mtime"], reverse=True)
-    return {"enabled": True, "dir": str(conv_dir), "count": len(items), "total_bytes": total,
+    return {"enabled": True, "count": len(items), "total_bytes": total,
             "total_mib": round(total / (1024 * 1024), 3), "items": items}
 
 
