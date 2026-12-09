@@ -24,7 +24,7 @@ namespace xh = ::own::xe_host_meta;
 static_assert(xh::kQ81Bytes == sizeof(::own::mmvq_b70::Q81Block), "block_q8_1 is 36 bytes");
 static_assert(xh::kTypeQ6KRows == ::own::mmvq_b70::kTypeQ6KRows && xh::kTypeQ8Rows == ::own::mmvq_b70::kTypeQ8Rows, "own/ type ids");
 
-// STRATA_MMVQ_OWN (unset or empty = 1) and STRATA_MMVQ_OWN_VAR (0..kVariants-1, else 0), read at each call
+// ARCHI_MMVQ_OWN (unset or empty = 1) and ARCHI_MMVQ_OWN_VAR (0..kVariants-1, else 0), read at each call
 inline bool own_on() { return xh::MmvqOverride{}.own_on(); }
 inline int own_var() { return xh::MmvqOverride{}.own_var(::own::mmvq_b70::kVariants); }
 inline void require_stream(bool has_stream) {
@@ -35,7 +35,7 @@ inline void require_n_out(int n_out) {
 }
 }  // namespace mmvq_detail
 
-/// Whether STRATA_MMVQ_OWN leaves the K-quants' and mixed pairs to own/.
+/// Whether ARCHI_MMVQ_OWN leaves the K-quants' and mixed pairs to own/.
 inline bool mmvq_own_on() { return mmvq_detail::own_on(); }
 
 /// One of the five own::mmvq_b70 formats (Q8_0 rows, Q6_K rows, Q4_K, Q5_K, IQ4_XS).
@@ -68,7 +68,7 @@ inline bool mmvq5_pair(sycl::queue& q, bool has_stream, int type, const void* w1
 }
 
 /// Phase 14 D3: two products of different own5 types and row counts over the same activations in one launch; false (nothing launched)
-/// for another type or when STRATA_MMVQ_OWN = 0 or own/ declines.
+/// for another type or when ARCHI_MMVQ_OWN = 0 or own/ declines.
 inline bool mmvq_pair2(sycl::queue& q, bool has_stream, int type1, const void* w1, int n_out1, int type2, const void* w2, int n_out2,
                        const void* x_q8_1, float* y1, float* y2, int n_in, int ncols) {
     using namespace mmvq_detail;

@@ -1,7 +1,7 @@
 // Origin: own (ArcHitecture)
 // SPDX-License-Identifier: MIT
 #pragma once
-// legacy-include/spec/window_set.hpp - ArcHitecture P9-1: STRATA_WINDOW_SET=1,2,4,6, the verify window sizes allowed.
+// legacy-include/spec/window_set.hpp - ArcHitecture P9-1: ARCHI_WINDOW_SET=1,2,4,6, the verify window sizes allowed.
 //
 // A verify window of T tokens has its own graph (Verifier::capture) and its own work area (about 79 MiB each); with
 // little VRAM left the rarely used sizes (T = 3, 5) cannot get theirs, and their rounds are then slow enough that the
@@ -35,7 +35,7 @@ public:
             char* end = nullptr;
             const long v = std::strtol(p, &end, 10);
             if (end == p || v < 1 || v > kMax || (*end != ',' && *end != '\0')) {
-                err = std::string("STRATA_WINDOW_SET: not a list of sizes 1..") + std::to_string(kMax) + ": " + s;
+                err = std::string("ARCHI_WINDOW_SET: not a list of sizes 1..") + std::to_string(kMax) + ": " + s;
                 return WindowSet();
             }
             m |= 1u << v;
@@ -43,7 +43,7 @@ public:
         }
         m |= 1u << 1;
         if (m == (1u << 1)) {
-            err = std::string("STRATA_WINDOW_SET: the set holds only size 1: ") + s;
+            err = std::string("ARCHI_WINDOW_SET: the set holds only size 1: ") + s;
             return WindowSet();
         }
         w.mask_ = m;

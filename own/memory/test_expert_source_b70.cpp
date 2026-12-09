@@ -207,7 +207,7 @@ static uint64_t lay_bytes(void* c, int64_t) { return ((LayoutCtx*) c)->bytes; }
 static void test_pager_bridge(const fs::path& dir) {
     const int64_t NL = 3, NE = 64; const uint64_t B = 8192;
     const fs::path p = dir / "arena.bin";
-    write_file(p, (size_t) (NL * NE * B + B), 11);   // padded by one blob, as STRATA_ARENA_MMAP's file
+    write_file(p, (size_t) (NL * NE * B + B), 11);   // padded by one blob, as ARCHI_ARENA_MMAP's file
     LayoutCtx lc{B, NE};
     es::LayoutView view; view.ctx = &lc; view.n_layers = NL; view.n_expert = NE; view.max_blob = B;
     view.blob_offset = lay_off; view.blob_bytes = lay_bytes;

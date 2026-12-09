@@ -9,7 +9,7 @@
 // src/kernels/xe/iq_kernels.cpp: gate/up and down rows over GGUF blocks (launch_native_gu / launch_native_down), the q8_1
 // quantizer with the canonical scale, the SwiGLU (FP32) and the one-pass SwiGLU + q8_1, and the BF16 experts.
 // launch_native_expert_grouped / launch_native_expert_grouped_bf16 are the whole call after the bridge has decided the layout:
-// the bridge's hooks (STRATA_EXPERT_OWN's fused gate/up and down kernels) are tried first where it says they may apply.
+// the bridge's hooks (ARCHI_EXPERT_OWN's fused gate/up and down kernels) are tried first where it says they may apply.
 // Header only (SYCL 2020); no strata includes, no clang fp pragma, no waits.
 #pragma once
 

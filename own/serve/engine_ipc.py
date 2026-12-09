@@ -1,5 +1,5 @@
 # Origin: own (ArcHitecture)
-"""StrataEngine: line-protocol IPC to a resident `strata --serve` child (INFO/READY/GEN/GENI/PP/T/DONE/STOP)."""
+"""ArchitecEngine: line-protocol IPC to a resident `architec --serve` child (INFO/READY/GEN/GENI/PP/T/DONE/STOP)."""
 import json
 import os
 import queue
@@ -53,9 +53,14 @@ def sampling_keys(s):
     sd = s.get("seed")
     if sd is not None and sd > 0:
         k.append("seed=%d" % int(sd))
-    if s.get("strata_checkpoint") is False:
+    ckpt = s.get("architec_checkpoint")
+    if ckpt is None:
+        ckpt = s.get("strata_checkpoint")
+    if ckpt is False:
         k.append("ckpt=0")
-    prefix = s.get("strata_prefix")
+    prefix = s.get("architec_prefix")
+    if prefix is None:
+        prefix = s.get("strata_prefix")
     if isinstance(prefix, dict):
         pn = prefix.get("tokens")
         if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
@@ -98,7 +103,7 @@ def sampling_keys(s):
     return (" " + " ".join(k)) if k else ""
 
 
-class StrataEngine:
+class ArchitecEngine:
     def __init__(self, exe, args, cwd=None, log=None, env=None, ready_timeout_s=900.0, silence_s=0.0, winjob=None):
         base = [str(x) for x in (exe if isinstance(exe, (list, tuple)) else [exe])]
         self.exe_path = Path(base[-1])
@@ -346,3 +351,7 @@ class StrataEngine:
     def restart(self):
         self.close()
         self._start()
+
+
+# Hidden backward-compat alias (pre-1.2.0 name).
+StrataEngine = ArchitecEngine

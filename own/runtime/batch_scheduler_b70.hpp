@@ -62,7 +62,7 @@ inline bool lend_fits(int64_t k, int64_t slots, int64_t pct) {
     return k + 128 <= slots && (pct < 0 || k * 100 <= pct * slots);
 }
 
-/// The loan percentage: STRATA_PREFILL_LEND_PCT when given (`env_pct`, null: not set), else 90 when the copies are DMA
+/// The loan percentage: ARCHI_PREFILL_LEND_PCT when given (`env_pct`, null: not set), else 90 when the copies are DMA
 /// from pinned RAM (pinned share >= 0.9), 85 when host copies are the limit.
 inline int64_t lend_pct(const char* env_pct, double pinned_share) {
     return env_pct ? (int64_t) std::strtol(env_pct, nullptr, 10) : (int64_t) (pinned_share >= 0.9 ? 90 : 85);
@@ -99,7 +99,7 @@ inline int64_t auto_slots(const LendOps& ops, int64_t pct, int64_t c) {
 struct PlanLendConfig {
     bool prefill_auto = false;
     int64_t max_context = 0;
-    int64_t auto_max = 32768;   ///< STRATA_PREFILL_AUTO_MAX
+    int64_t auto_max = 32768;   ///< ARCHI_PREFILL_AUTO_MAX
     int64_t pct = 85;           ///< lend_pct()
 };
 
@@ -124,7 +124,7 @@ inline int64_t plan_lend(const LendOps& ops, const PlanLendConfig& cfg, int64_t&
 }
 
 struct BigChunkInput {
-    bool force = false;              ///< STRATA_BIG_CHUNK=1
+    bool force = false;              ///< ARCHI_BIG_CHUNK=1
     bool arena_source = false;       ///< the experts are in the arena (it holds them all already): nothing to check
     bool have_memory = false;        ///< the host's available memory was read
     uint64_t available = 0;

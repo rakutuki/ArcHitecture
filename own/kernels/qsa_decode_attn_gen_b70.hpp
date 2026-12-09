@@ -4,7 +4,7 @@
 //
 // own/kernels/qsa_decode_attn_gen_b70.hpp - ArcHitecture Phase 16 (Track K2): the generic split-K decode-attention kernels of
 // src/kernels/xe/qsa_decode_attn.cpp - the chunk kernel launch_chunk<HD, G, KV_MODE> (FP16 / INT8 / rotated Q4_0 / K8V4 KV; (256, 12),
-// (256, 8) and (128, 10), selection or dense), the merge and the active merge (STRATA_ATTN_MERGE_ACTIVE) - moved verbatim from the
+// (256, 8) and (128, 10), selection or dense), the merge and the active merge (ARCHI_ATTN_MERGE_ACTIVE) - moved verbatim from the
 // engine: 0-ULP against m16_legacy (sycl::fma kept, precise sycl::exp, reduce12's pairing order).  The INT8 24/2 x 256 fast path of
 // own/kernels/qsa_decode_attn_b70.hpp stays as it is.  Header only (SYCL 2020); the launch takes the queue, enqueues without waiting
 // (two kernels in the in-order queue: chunks, then merge) and returns the merge's event.

@@ -11,13 +11,14 @@
 // every logged start (AD-419 runs: Q8_0 with the q8_1 in the read; 18 work-groups; side branches not used; int8 below
 // 362 rows an expert), so the policy returns those answers and the timing is skipped.  Each function returns nullopt
 // - "run the timing as before" - when:
-//   * STRATA_OWN_STARTUP_POLICY=0 (the whole policy is off), or
+//   * ARCHI_OWN_STARTUP_POLICY=0 (the whole policy is off), or
 //   * the device is not an Arc Pro B70 (or ARCHI_FORCE_GENERIC_GPU=1), or
 //   * the operator fixed the thing by its own environment variable (the variable always wins), or
 //   * the shape / type is not the one the answer was measured on.
 #pragma once
 
 #include <cctype>
+#include "runtime/env_b70.hpp"
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -30,9 +31,9 @@
 
 namespace archi_own::b70_startup {
 
-/// STRATA_OWN_STARTUP_POLICY unset or anything but "0": on.
+/// ARCHI_OWN_STARTUP_POLICY unset or anything but "0": on.
 inline bool enabled() {
-    const char* v = std::getenv("STRATA_OWN_STARTUP_POLICY");
+    const char* v = archi::env::get("ARCHI_OWN_STARTUP_POLICY");
     return !(v != nullptr && v[0] == '0');
 }
 
@@ -54,7 +55,7 @@ inline bool contains_ci(std::string_view hay, std::string_view needle) {
 /// ARCHI_FORCE_GENERIC_GPU=1: treat every GPU (a B70 too) as an unknown device, so the dynamic-probe path of an Arc Pro
 /// B65 (or any other card) can be exercised on a B70.
 inline bool force_generic_gpu() {
-    const char* v = std::getenv("ARCHI_FORCE_GENERIC_GPU");
+    const char* v = archi::env::get("ARCHI_FORCE_GENERIC_GPU");
     return v != nullptr && v[0] == '1';
 }
 
@@ -91,21 +92,21 @@ struct HcQ8Decision {
     bool fuse_q8_1 = true;   ///< the Q8_0 up writes mixed's q8_1 itself ("Q8_0 (q8_1 in the read)")
 };
 
-/// STRATA_HC_Q8_FUSE and the choice STRATA_HC_Q8 fixes are the operator's: either set -> nullopt.
+/// ARCHI_HC_Q8_FUSE and the choice ARCHI_HC_Q8 fixes are the operator's: either set -> nullopt.
 inline std::optional<HcQ8Decision> hc_q8_policy(std::string_view device_name, bool env_hc_q8_set,
                                                 bool env_hc_q8_fuse_set) {
     if (!enabled() || !is_arc_pro_b70(device_name) || env_hc_q8_set || env_hc_q8_fuse_set) return std::nullopt;
     return HcQ8Decision{true, true};
 }
 
-/// The PCIe share's fetch work-groups (fetch_blobs_tune), 0 -> the timing runs.  STRATA_FETCH_GROUPS set -> nullopt.
+/// The PCIe share's fetch work-groups (fetch_blobs_tune), 0 -> the timing runs.  ARCHI_FETCH_GROUPS set -> nullopt.
 inline std::optional<int> fetch_blobs_wg_policy(std::string_view device_name, bool env_fetch_groups_set) {
     if (!enabled() || !is_arc_pro_b70(device_name) || env_fetch_groups_set) return std::nullopt;
     return 18;
 }
 
 /// Whether the mixer's side branches pay (graph_branch_pays): not on the B70 (223.5 us in a row, 243.8 branched).
-/// STRATA_DF_BRANCH / STRATA_FETCH_BRANCH set -> nullopt.
+/// ARCHI_DF_BRANCH / ARCHI_FETCH_BRANCH set -> nullopt.
 inline std::optional<bool> graph_branch_policy(std::string_view device_name, bool env_df_branch_set) {
     if (!enabled() || !is_arc_pro_b70(device_name) || env_df_branch_set) return std::nullopt;
     return false;
@@ -116,7 +117,7 @@ inline std::optional<bool> graph_branch_policy(std::string_view device_name, boo
 ///   (IQ3_XXS 18, IQ4_NL 20)  the production iq3_s_abl pack's layer 0
 ///   (IQ3_XXS 18, IQ3_XXS 18), (IQ3_XXS 18, Q2_0 42)
 ///   (IQ3_S 21, IQ4_NL 20), (IQ3_S 21, IQ3_S 21), (IQ3_S 21, IQ4_XS 23), (IQ3_S 21, Q2_0 42)
-/// Any other pair (IQ4_XS or a K-quant gate/up, an unmeasured down) or shape -> nullopt (time it).  STRATA_PREFILL_MMQ
+/// Any other pair (IQ4_XS or a K-quant gate/up, an unmeasured down) or shape -> nullopt (time it).  ARCHI_PREFILL_MMQ
 /// set -> nullopt.
 inline std::optional<int64_t> mmq_int8_rows_below_policy(std::string_view device_name, int gu_type, int d_type,
                                                          int64_t n_embd, int64_t n_ff, bool has_env_override) {
@@ -134,14 +135,14 @@ inline std::optional<int64_t> mmq_int8_rows_below_policy(std::string_view device
 }
 
 /// Whether the event marks are barriers, without the 64 x 6 round benchmark (Runtime::measure_marks).  On the B70 the
-/// barrier won every logged start.  STRATA_EVENT_MARK set (env_override_set) -> nullopt: the operator's choice wins.
+/// barrier won every logged start.  ARCHI_EVENT_MARK set (env_override_set) -> nullopt: the operator's choice wins.
 inline std::optional<bool> event_mark_policy(const std::string& device_name, bool env_override_set) {
     if (!enabled() || env_override_set || !is_arc_pro_b70(device_name)) return std::nullopt;
     return std::optional<bool>(true);
 }
 
 /// M7-5 (A4): skip the redundant temporary sycl::context + ProbeKernel JIT inside find_devices()/unusable() on
-/// Windows Level Zero Intel Arc Pro B70 when hardware metadata is valid and STRATA_FORCE_PROBE_KERNEL!=1.
+/// Windows Level Zero Intel Arc Pro B70 when hardware metadata is valid and ARCHI_FORCE_PROBE_KERNEL!=1.
 inline bool skip_probe_kernel_policy(std::string_view device_name, bool is_level_zero, bool is_gpu,
                                      uint64_t compute_units, uint64_t global_mem_bytes, bool env_force_probe) {
     if (!enabled() || env_force_probe || !is_level_zero || !is_gpu) return false;
@@ -150,15 +151,15 @@ inline bool skip_probe_kernel_policy(std::string_view device_name, bool is_level
 }
 
 /// M7-5 (A5): deterministic PLE direct-read probe policy on Arc Pro B70 (~150k-175k rows/s measured in AD-420..423).
-/// Returns nullopt when STRATA_PLE_PROBE=1 or non-B70 or policy disabled.
+/// Returns nullopt when ARCHI_PLE_PROBE=1 or non-B70 or policy disabled.
 inline std::optional<double> ple_probe_policy(std::string_view device_name, bool env_force_probe) {
     if (!enabled() || env_force_probe || !is_arc_pro_b70(device_name)) return std::nullopt;
     return 150000.0;
 }
 
 /// M7-6 (A5): defer background kernel preloading until after xcache_alloc (during xcache_prefill) to avoid
-/// Level Zero runtime lock contention with dense/xcache allocations. Controlled by STRATA_OWN_DEFER_PRELOAD (default 1 on B70).
-/// `env_defer` is the raw value of STRATA_OWN_DEFER_PRELOAD (nullptr when unset): a non-empty value always wins.
+/// Level Zero runtime lock contention with dense/xcache allocations. Controlled by ARCHI_OWN_DEFER_PRELOAD (default 1 on B70).
+/// `env_defer` is the raw value of ARCHI_OWN_DEFER_PRELOAD (nullptr when unset): a non-empty value always wins.
 inline bool defer_preload_policy(std::string_view device_name, const char* env_defer) {
     if (env_defer != nullptr && env_defer[0] != '\0') return env_defer[0] != '0';
     (void) device_name;
@@ -166,8 +167,8 @@ inline bool defer_preload_policy(std::string_view device_name, const char* env_d
     return false;
 }
 
-/// M7-9 (A1): PCIe host->device bench skip.  On an Arc Pro B70 with no --pcie-frac given and STRATA_PCIE_PROBE!=1 the
-/// 1.25 GiB probe_pcie_h2d_gbps is replaced by the default share 0.55.  `force_probe` = STRATA_PCIE_PROBE=1.
+/// M7-9 (A1): PCIe host->device bench skip.  On an Arc Pro B70 with no --pcie-frac given and ARCHI_PCIE_PROBE!=1 the
+/// 1.25 GiB probe_pcie_h2d_gbps is replaced by the default share 0.55.  `force_probe` = ARCHI_PCIE_PROBE=1.
 inline std::optional<double> skip_pcie_probe_policy(std::string_view device_name, bool pcie_frac_given,
                                                     bool force_probe) {
     if (!enabled() || pcie_frac_given || force_probe || !is_arc_pro_b70(device_name)) return std::nullopt;
@@ -175,8 +176,8 @@ inline std::optional<double> skip_pcie_probe_policy(std::string_view device_name
 }
 
 /// M7-9 (A1): true = the ProbeKernel JIT (temporary sycl::context + kernel bundle) may be skipped for a device that
-/// cannot be the engine's target: one STRATA_GPU_PCI does not name, or an integrated GPU.  Pure.  Kill-switches:
-/// force_probe (STRATA_FORCE_PROBE_KERNEL=1) and env_skip_non_target == "0" (STRATA_SKIP_NON_TARGET_PROBE=0).
+/// cannot be the engine's target: one ARCHI_GPU_PCI does not name, or an integrated GPU.  Pure.  Kill-switches:
+/// force_probe (ARCHI_FORCE_PROBE_KERNEL=1) and env_skip_non_target == "0" (ARCHI_SKIP_NON_TARGET_PROBE=0).
 /// nullptr env_skip_non_target = unset = on.
 inline bool skip_non_target_probe_policy(bool integrated_gpu, bool pci_filter_set, bool pci_matches, bool force_probe,
                                          const char* env_skip_non_target) {
@@ -189,20 +190,20 @@ inline bool skip_non_target_probe_policy(bool integrated_gpu, bool pci_filter_se
 /// M7-9b (A1): Arc Pro B70 (Xe2 BMG-G31, Level Zero) supports grf_size<256> and Xe2 8x16x32 int8 XMX natively.
 /// Skipping the 3 synchronous startup JIT/layout probes (xmx_gemm large_grf_ok, iq_mmq intel_fits, intel_layout_ok)
 /// saves ~59 ms from gemm_info while preload_kernels compiles the real kernels on the background thread.
-/// Kill-switches: STRATA_OWN_STARTUP_POLICY=0 or STRATA_FORCE_PROBE_KERNEL=1.
+/// Kill-switches: ARCHI_OWN_STARTUP_POLICY=0 or ARCHI_FORCE_PROBE_KERNEL=1.
 inline bool skip_xmx_probe_policy(std::string_view device_name, bool is_level_zero, bool force_probe) {
     if (!enabled() || force_probe || !is_level_zero) return false;
     return is_arc_pro_b70(device_name);
 }
 
-/// STRATA_STARTUP_SUBCHRONO unset or anything but "0": the sub-phase detail lines are written.
+/// ARCHI_STARTUP_SUBCHRONO unset or anything but "0": the sub-phase detail lines are written.
 inline bool subchrono_enabled() {
-    const char* v = std::getenv("STRATA_STARTUP_SUBCHRONO");
+    const char* v = archi::env::get("ARCHI_STARTUP_SUBCHRONO");
     return !(v != nullptr && v[0] == '0' && v[1] == '\0');
 }
 
 /// M7-9 (A1): sub-phase timer for one start-up phase (e.g. gpu_init).  mark(name) closes the interval since the previous
-/// mark / construction; format_line(prefix) = "<prefix> a=1.2 b=3.4 total=4.6\n" (empty when STRATA_STARTUP_SUBCHRONO=0).
+/// mark / construction; format_line(prefix) = "<prefix> a=1.2 b=3.4 total=4.6\n" (empty when ARCHI_STARTUP_SUBCHRONO=0).
 /// Not thread-safe; local object.
 class StartupSubChrono {
 public:

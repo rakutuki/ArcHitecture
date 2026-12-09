@@ -8,6 +8,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -22,21 +23,12 @@ extern SYCL_EXTERNAL int __spirv_SDotKHR(int a, int b, int packed_format);
 namespace own::m15 {
 
 inline bool read_env_default_on(const char* name) {
-#if defined(_WIN32)
-    char* buf = nullptr;
-    std::size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return true;
-    const bool on = !(buf[0] == '0' && buf[1] == '\0');
-    std::free(buf);
-    return on;
-#else
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return !(v != nullptr && v[0] == '0' && v[1] == '\0');
-#endif
 }
 
 inline bool master_own_on() {
-    static const bool on = read_env_default_on("STRATA_M15_OWN");
+    static const bool on = read_env_default_on("ARCHI_M15_OWN");
     return on;
 }
 
@@ -56,19 +48,19 @@ struct TrackSwitch {
 };
 
 // Track 4: router.cpp / gr.cpp / shared_expert.cpp
-inline bool router_gr_own_on() { return TrackSwitch<4>::enabled("STRATA_M15_ROUTER_GR_OWN"); }
+inline bool router_gr_own_on() { return TrackSwitch<4>::enabled("ARCHI_M15_ROUTER_GR_OWN"); }
 inline void set_router_gr_override(int mode) { TrackSwitch<4>::set_override(mode); }
 
 // Track 2: native_mmvq.cpp (non-5 types + aux kernels)
-inline bool mmvq_own_on() { return TrackSwitch<2>::enabled("STRATA_M15_MMVQ_OWN"); }
+inline bool mmvq_own_on() { return TrackSwitch<2>::enabled("ARCHI_M15_MMVQ_OWN"); }
 inline void set_mmvq_override(int mode) { TrackSwitch<2>::set_override(mode); }
 
 // Track 3: s2_expert_grouped.cpp / s_gemv.cpp / s2_gemv.cpp
-inline bool gemv_own_on() { return TrackSwitch<3>::enabled("STRATA_M15_GEMV_OWN"); }
+inline bool gemv_own_on() { return TrackSwitch<3>::enabled("ARCHI_M15_GEMV_OWN"); }
 inline void set_gemv_override(int mode) { TrackSwitch<3>::set_override(mode); }
 
 // Track 1: iq_kernels.cpp
-inline bool iq_own_on() { return TrackSwitch<1>::enabled("STRATA_M15_IQ_OWN"); }
+inline bool iq_own_on() { return TrackSwitch<1>::enabled("ARCHI_M15_IQ_OWN"); }
 inline void set_iq_override(int mode) { TrackSwitch<1>::set_override(mode); }
 
 // POD mirror of strata::kernels::NativeExpertLayout (zero strata header dependency).

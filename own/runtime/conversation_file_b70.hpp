@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -602,7 +603,7 @@ inline constexpr int kODirect = 0;   // not offered by this system: buffered I/O
 #endif
 
 inline bool buffered_forced() {
-    const char* e = std::getenv("STRATA_SESSION_BUFFERED");
+    const char* e = archi::env::get("ARCHI_SESSION_BUFFERED");
     return e != nullptr && e[0] == '1';
 }
 

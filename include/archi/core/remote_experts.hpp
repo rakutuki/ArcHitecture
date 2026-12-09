@@ -15,8 +15,8 @@
 #include <utility>
 #include <vector>
 
-#ifndef STRATA_MULTI_GPU
-#define STRATA_MULTI_GPU 1
+#ifndef ARCHI_MULTI_GPU
+#define ARCHI_MULTI_GPU 1
 #endif
 
 namespace archi::core {
@@ -130,22 +130,22 @@ private:
 namespace archi::core {
 inline bool RemoteExperts::preflight(int, double& free_gib, std::string& err) {
     free_gib = 0;
-    err = "multi-GPU disabled (STRATA_MULTI_GPU=OFF)";
+    err = "multi-GPU disabled (ARCHI_MULTI_GPU=OFF)";
     return false;
 }
 inline bool RemoteExperts::open(int, int, int64_t, int64_t, const std::vector<std::pair<int32_t, int32_t>>&,
                                 const ExpertCache&, ExpertSource&, std::vector<uint8_t>&, std::string& err) {
-    err = "multi-GPU disabled (STRATA_MULTI_GPU=OFF)";
+    err = "multi-GPU disabled (ARCHI_MULTI_GPU=OFF)";
     return false;
 }
 inline void RemoteExperts::close() {}
 inline bool RemoteExperts::begin(int64_t, const float*, const int32_t*, int64_t, int64_t, const int32_t*,
                                  const int32_t*, std::string& err) {
-    err = "multi-GPU disabled (STRATA_MULTI_GPU=OFF)";
+    err = "multi-GPU disabled (ARCHI_MULTI_GPU=OFF)";
     return false;
 }
 inline bool RemoteExperts::finish(float*, std::string& err) {
-    err = "multi-GPU disabled (STRATA_MULTI_GPU=OFF)";
+    err = "multi-GPU disabled (ARCHI_MULTI_GPU=OFF)";
     return false;
 }
 inline bool RemoteExperts::copy_cached_blobs(const int32_t*, const int32_t*, uint8_t* const*, size_t n, uint8_t* hit,

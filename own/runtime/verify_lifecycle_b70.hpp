@@ -4,6 +4,7 @@
 #pragma once
 
 #include <chrono>
+#include "runtime/env_b70.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -33,11 +34,11 @@ constexpr bool window_within_phase14_cap(const Phase14DecodeHooks& hooks, int t)
     return t >= 1 && (hooks.max_window_t <= 0 || t <= hooks.max_window_t);
 }
 
-// Phase 14 D6 (STRATA_M14_HOOKS, cached, default on unless "0"): whether the engine routes its decode-structure choices
+// Phase 14 D6 (ARCHI_M14_HOOKS, cached, default on unless "0"): whether the engine routes its decode-structure choices
 // through Phase14DecodeHooks.  Off: the legacy bare flags decide (identical behaviour either way).
 inline bool phase14_hooks_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_M14_HOOKS");
+        const char* v = archi::env::get("ARCHI_M14_HOOKS");
         return v == nullptr || std::strcmp(v, "0") != 0;
     }();
     return on;

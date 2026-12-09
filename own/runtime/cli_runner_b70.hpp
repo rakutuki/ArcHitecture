@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -623,7 +624,7 @@ inline int run_single_shot_spec(const SingleShotConfig& cfg, SingleShotStats& st
 
     const long long majflt0 = read_major_faults(ops);
 
-    if (const char* sw = std::getenv("STRATA_SPEC_WATCH"); sw != nullptr && std::atoi(sw) > 0) {
+    if (const char* sw = archi::env::get("ARCHI_SPEC_WATCH"); sw != nullptr && std::atoi(sw) > 0) {
         if (ops.check_stall != nullptr) ops.check_stall(std::atoi(sw), ops.ctx);
     }
 

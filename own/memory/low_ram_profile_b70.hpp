@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include "runtime/env_b70.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -22,7 +23,8 @@ struct MemProbe {
     uint64_t commit_limit = 0;   // bytes (RAM + pagefile)
 };
 
-/// Injectable environment reader (nullptr = unset).
+/// Injectable raw environment reader (nullptr = unset). Canonical ARCHI_* names are resolved through
+/// archi::env::get_with, so a legacy STRATA_* entry is honoured only when its ARCHI_* twin is unset.
 using EnvGetter = const char* (*)(const char*);
 
 inline const char* low_ram_default_getenv(const char* k) { return std::getenv(k); }
@@ -74,7 +76,7 @@ inline LowRamProfile resolve_low_ram_profile(const MemProbe& probe, EnvGetter en
     LowRamProfile r;
     r.total_phys_gib = (double) probe.total_phys / 1073741824.0;
     r.commit_limit_gib = (double) probe.commit_limit / 1073741824.0;
-    const char* ov = env("ARCHI_LOW_RAM_PROFILE");
+    const char* ov = archi::env::get_with(env, "ARCHI_LOW_RAM_PROFILE");
     bool low = probe.total_phys != 0 && probe.total_phys <= kLowRamThresholdBytes;
     if (ov != nullptr && ov[0] == '1') low = true;
     else if (ov != nullptr && ov[0] == '0') low = false;
@@ -85,11 +87,11 @@ inline LowRamProfile resolve_low_ram_profile(const MemProbe& probe, EnvGetter en
         r.trim_mode = 1;
     }
     double v = 0.0;
-    if (low_ram_parse_gib(env("STRATA_ARENA_PIN_BUDGET_GIB"), v)) r.pin_budget_gib = v;   // explicit override wins
+    if (low_ram_parse_gib(archi::env::get_with(env, "ARCHI_ARENA_PIN_BUDGET_GIB"), v)) r.pin_budget_gib = v;   // explicit override wins
     else if (low) r.pin_budget_gib = low_ram_clamp(r.pin_budget_gib, 0.0, kLowRamPinMaxGib);
-    if (low_ram_parse_gib(env("STRATA_ARENA_OS_HEADROOM_GIB"), v)) r.os_headroom_gib = v;
+    if (low_ram_parse_gib(archi::env::get_with(env, "ARCHI_ARENA_OS_HEADROOM_GIB"), v)) r.os_headroom_gib = v;
     else if (low) r.os_headroom_gib = low_ram_clamp(r.os_headroom_gib, kLowRamHeadroomMinGib, kLowRamHeadroomMaxGib);
-    const char* tw = env("STRATA_ARENA_TRIM_WS");
+    const char* tw = archi::env::get_with(env, "ARCHI_ARENA_TRIM_WS");
     if (tw != nullptr && tw[0] != '\0') r.trim_mode = (tw[0] == '0') ? 0 : 1;
     r.commit_warning = probe.commit_limit != 0 ? probe.commit_limit < kMinCommitLimitBytes : false;
     if (low && probe.commit_limit == 0) r.commit_warning = true;

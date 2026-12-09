@@ -9,6 +9,7 @@
 #pragma once
 
 #include "qsa_ops_b70.hpp"
+#include "runtime/env_b70.hpp"
 #include "rope_ops_b70.hpp"
 #include "xe_rope_table_b70.hpp"
 #include "xe_shim_helpers_b70.hpp"
@@ -30,19 +31,19 @@ inline bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
 inline bool misaligned4(const void* p) { return reinterpret_cast<uintptr_t>(p) % 4 != 0; }
 }  // namespace detail
 
-/// STRATA_ROPE_TABLE=1: the process's float64 angle table is used (read once).
+/// ARCHI_ROPE_TABLE=1: the process's float64 angle table is used (read once).
 inline bool rope_table_env_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_ROPE_TABLE");
+        const char* v = archi::env::get("ARCHI_ROPE_TABLE");
         return v != nullptr && v[0] == '1';
     }();
     return on;
 }
 
-/// STRATA_NO_NORM_ROPE (unset or 0 = on) and the shapes the fused norm + RoPE kernel takes.
+/// ARCHI_NO_NORM_ROPE (unset or 0 = on) and the shapes the fused norm + RoPE kernel takes.
 inline bool norm_rope_usable(int head_dim, int n_rot) {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_NO_NORM_ROPE");
+        const char* v = archi::env::get("ARCHI_NO_NORM_ROPE");
         return v == nullptr || std::strtol(v, nullptr, 10) == 0;
     }();
     return on && (head_dim == 128 || head_dim == 256) && (n_rot == 64 || n_rot == head_dim);
@@ -121,7 +122,7 @@ inline void table_release(Tabs& tabs, const float* cos_tab) {
         if (t.cos == cos_tab) t = typename Tabs::value_type{};
 }
 
-/// The current device's table when STRATA_ROPE_TABLE=1 and its scaling is `same(sc, ...)` as asked for, else an empty table; `dev()` is the device slot (asked only when the env is on).
+/// The current device's table when ARCHI_ROPE_TABLE=1 and its scaling is `same(sc, ...)` as asked for, else an empty table; `dev()` is the device slot (asked only when the env is on).
 template <class Tabs, class Scs, class Scaling, class Dev, class Same>
 inline typename Tabs::value_type table_for(const Tabs& tabs, const Scs& scs, const Scaling& sc, Dev&& dev, Same&& same) {
     if (!rope_table_env_on()) return typename Tabs::value_type{};

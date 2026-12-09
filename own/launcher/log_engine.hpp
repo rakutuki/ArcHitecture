@@ -266,7 +266,8 @@ inline bool is_keepwarm_log_line(std::string_view utf8_line) {
         return true;
     }
     // Engine stderr keepwarm 1-token probe & per-probe periodic telemetry lines
-    // Supports both current engine prefix ("strata serve:") and future Phase 30 unified prefix ("architec serve:").
+    // Matches the canonical "architec serve:" prefix and the legacy "strata serve:" prefix
+    // still emitted by older rollback engine binaries.
     if ((low.find("strata serve: prompt ") != std::string::npos ||
          low.find("architec serve: prompt ") != std::string::npos) &&
         low.find(" 1 generated in ") != std::string::npos &&
@@ -288,8 +289,8 @@ inline bool is_keepwarm_log_line_w(std::wstring_view line) {
     return is_keepwarm_log_line(wide_to_utf8(line));
 }
 
-// Normalize legacy engine stderr log prefixes ("strata:", "strata serve:", "strata generate:")
-// to "architec..." for clean UI display without modifying the immutable engine binary.
+// Display-only: normalize the legacy engine stderr prefixes ("strata:", "strata serve:", "strata generate:")
+// emitted by older rollback engine binaries to "architec..." (canonical prefixes pass through unchanged).
 inline std::wstring format_engine_log_line_w(std::wstring_view raw) {
     size_t lead = 0;
     while (lead < raw.size() && (raw[lead] == L' ' || raw[lead] == L'\t')) ++lead;

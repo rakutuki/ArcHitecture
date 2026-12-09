@@ -84,6 +84,15 @@ class TestControlVectorConfigAndArgs(unittest.TestCase):
         out_ks2 = cv.control_vector_args(cfg, ["--pack", "p"], env={"ARCHI_CVEC_ENABLE": "off"})
         self.assertEqual(out_ks2, ["--pack", "p"])
 
+    def test_kill_switch_precedence(self):
+        from own.serve import lang_guard as lg
+        for fn in (cv.is_kill_switched, lg.is_cvec_kill_switched):
+            self.assertTrue(fn({"ARCHI_CVEC_ENABLE": "0"}))
+            self.assertTrue(fn({"STRATA_CVEC_ENABLE": "0"}))                       # hidden fallback
+            self.assertFalse(fn({"ARCHI_CVEC_ENABLE": "1", "STRATA_CVEC_ENABLE": "0"}))   # ARCHI_* wins
+            self.assertTrue(fn({"ARCHI_CVEC_ENABLE": "off", "STRATA_CVEC_ENABLE": "1"}))
+            self.assertFalse(fn({}))
+
     def test_validation_errors(self):
         with self.assertRaises(ValueError):
             cv.ControlVectorConfig.from_dict({"mode": "invalid"})

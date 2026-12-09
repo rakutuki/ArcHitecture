@@ -14,9 +14,9 @@
 ## Highlights
 
 - **Self-contained.** `LGPL-3.0-or-later` (with GPLv3 Section 7 additional permission) for the engine as a whole; `MIT` for standalone self-authored components (`architec-vision`, `architec-launcher`, `own/serve/`, `tools/`, `ACZ1` codec, CPU traits). 0 external library links, 0 `FetchContent`, 0 `third_party/`, 0 bundled external DLLs.
-- **`architec.exe` (`architec-core-1.1.1`)**: ~28.50 MiB, offline clean build in ~93.5 s (`generic-x86_64-v3` default; Zen 5 AVX-512 dispatched at run time with 0% regression).
-- **`architec-vision.exe` (`architec-vision-core-1.1.1`)**: ~297.0 KiB, pure-CPU with 3-ISA runtime dispatch (`avx512` / `avxvnni` / `avx2`) and 0 resident VRAM.
-- **`architec-launcher.exe` (`architec-launcher-1.1.1`)**: ~0.77 MiB, pure C++20 + Win32 GUI launcher (0 external DLLs, 0 GPU DLLs, Dark/Light themes, environment diagnostics, in-app build, fully compatible with `.bat` scripts).
+- **`architec.exe` (`architec-core-1.2.0`)**: ~28.50 MiB, offline clean build in ~93.5 s (`generic-x86_64-v3` default; Zen 5 AVX-512 dispatched at run time with 0% regression).
+- **`architec-vision.exe` (`architec-vision-core-1.2.0`)**: ~297.0 KiB, pure-CPU with 3-ISA runtime dispatch (`avx512` / `avxvnni` / `avx2`) and 0 resident VRAM.
+- **`architec-launcher.exe` (`architec-launcher-1.2.0`)**: ~0.77 MiB, pure C++20 + Win32 GUI launcher (0 external DLLs, 0 GPU DLLs, Dark/Light themes, environment diagnostics, in-app build, fully compatible with `.bat` scripts).
 - **Verified model packs**: `UD-IQ4_XS` (64 GB recommended; -21% to -37% PPL vs `IQ3_S`, ~81.8 tok/s at 32K / ~76.8 tok/s at 252K), `IQ3_S` (~82-103 tok/s at 32K / ~77-80 tok/s at 252K), and `Gyro-M` (`TQ2_T` + Hadamard + 51B Engram `Q8_0` for 32 GB RAM `ArcHitecture-L`).
 - **Optional runtime controls (default OFF, 0-ULP / 0 overhead when OFF)**: dynamic **Language Guard** (JIS X 0213:2004 preservation with automatic multilingual release) and **Runtime Control Vector** (41-layer orthogonal projection, continuous scale, bring-your-own GGUF — no `.gguf` files bundled).
 - **Self-contained tests**: 36/36 CTest pass on non-AVX-512 x86-64-v3 (both AVX-VNNI and forced AVX2, 0 illegal instructions) plus full Desktop Zen 5 / B70 GPU parity & E2E suites.
@@ -49,7 +49,7 @@ The default build (`generic-x86_64-v3`, `build.bat`) no longer assumes AVX-512: 
 
 The same binary supports **32 GB system RAM** hosts (requiring **Windows page file >= 32 GB**, i.e., total commit limit >= 56 GiB) paired with Intel Arc Pro B70 / B65 (32 GB) and the **Gyro-M** pack (`TQ2_T` + Hadamard rotation + 51B Engram `Q8_0`, `experts.bin` 29.88 GiB):
 
-- **Automatic detection**: When physical RAM is `<= 40 GiB` (`GlobalMemoryStatusEx`), the engine automatically activates `memory profile=low-ram-32g` (`pin_budget_gib=0.0`, `os_headroom_gib=6.5`, `trim_ws=true`; override via `ARCHI_LOW_RAM_PROFILE=0|1` or `STRATA_ARENA_PIN_BUDGET_GIB`). The GUI launcher (`architec-launcher.exe`) defaults to **128K context** (`--max-context 131072`) and `--conversation-cache-mib 512`, and detects Gyro-M packs automatically.
+- **Automatic detection**: When physical RAM is `<= 40 GiB` (`GlobalMemoryStatusEx`), the engine automatically activates `memory profile=low-ram-32g` (`pin_budget_gib=0.0`, `os_headroom_gib=6.5`, `trim_ws=true`; override via `ARCHI_LOW_RAM_PROFILE=0|1` or `ARCHI_ARENA_PIN_BUDGET_GIB`). The GUI launcher (`architec-launcher.exe`) defaults to **128K context** (`--max-context 131072`) and `--conversation-cache-mib 512`, and detects Gyro-M packs automatically.
 - **Measured 32 GB balloon-simulated results (Gyro-M, 128K default vs 252K)**:
   - **128K default (all 3 tested variants PASS)**: Default `pin=0.0 GiB` (`pin0-c512`, `conv-cache=512 MiB`) achieved 4K decode floor **80.36 tok/s**, 83K decode floor **74.01 tok/s** (**90.5%** of the 64 GB baseline), 83K TTFT floor **40.97 s**, min free physical RAM **2.62 GiB**, virtual 32 GB commit **40.71 GiB**, WDDM shared GPU peak **2.12 GiB**, min free VRAM **980 MiB** (`18,966` cached expert slots), `smoke 5/5` in 5.67 s, and 0 emergency releases/crashes. (`pin=1.0 GiB` also passed at 2.00 GiB min free RAM and 70.57 tok/s.)
   - **252K context (configurable, experimental on 32 GB)**: Single 227K-token prompts completed at **69.97-71.63 tok/s** decode (`83.8-85.0 s` TTFT, 100% expert cache hit rate), with the RAM gate safely streaming 4.1 GiB conversation snapshots to disk; however, under `pin=1.0` physical RAM dropped to **1.29 GiB** (triggering balloon safety release at 125.2 s) with heavy paging (`6.52M` page faults). **Use 128K as the default on 32 GB RAM; 64 GB RAM is recommended for sustained 252K workloads.**
@@ -81,11 +81,11 @@ Other hardware is not a supported target.
 
 Measured on Windows 11 24H2, AMD Zen 5 (16C/32T), Intel Arc Pro B70 32 GB, 64 GB DDR5-5600, Intel oneAPI 2026 `icx` + Ninja (`generic-x86_64-v3` single binary).
 
-**Binaries (v1.1.1; release-build verified)**
+**Binaries (v1.2.0; release-build verified)**
 
 | Item | `architec.exe` | `architec-vision.exe` | `architec-launcher.exe` |
 |---|---|---|---|
-| Version | `architec-core-1.1.1` | `architec-vision-core-1.1.1` | `architec-launcher-1.1.1` |
+| Version | `architec-core-1.2.0` | `architec-vision-core-1.2.0` | `architec-launcher-1.2.0` |
 | Size | ~28.50 MiB (29,887,488 B) | ~297.0 KiB (304,128 B) | ~0.769 MiB (805,888 B) |
 | Clean build | ~93.47 s (offline) | ~3.7 s | ~5.3 s |
 | Other | 92 SPIR-V images, 92/92 valid (`ContractionOff` 13/275), 0 bundled DLLs | 3-ISA runtime dispatch, startup 48.7 ms, idle Private RAM 7.3 MiB, 0 GPU DLLs | Pure C++20 + Win32, idle Private RAM ~2.7 MiB, 0 external/GPU DLLs |

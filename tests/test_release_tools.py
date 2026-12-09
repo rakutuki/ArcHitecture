@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Tests for tools/build_pack.py and tools/prepare_model.py on synthetic GGUF files."""
 import json
+from pathlib import Path
 import os
 import random
 import struct
@@ -182,7 +183,7 @@ def test_experts_bit_exact(shards, pack):
     want = b"".join(shards["gate"][e] + shards["up"][e] + shards["down"][e] for e in range(N_EXPERT))
     assert exp == want
     lines = (out / "native_experts.txt").read_text().splitlines()
-    assert lines[0] == ("# strata native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
+    assert lines[0] == ("# architec native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
                         "(n_expert 3, total %d)" % len(want))
     f = lines[1].split()
     g1, g2 = bp.Gguf(shards["s1"]), bp.Gguf(shards["s2"])
@@ -314,7 +315,10 @@ def test_write_config_only(tmp_path, capsys):
     assert cfg["vision"]["mmproj"].endswith("mmproj-Qwen3.8-Flash-Next-Q8_0.gguf")
     assert cfg["vision"]["model"].endswith("00001-of-00002.gguf") and cfg["vision"]["gpu"] is False
     assert cfg["vision"]["max_tokens"] == 1024
-    assert cfg["env"]["ZES_ENABLE_SYSMAN"] == "1" and cfg["env"]["STRATA_KVA"] == "1"
+    assert cfg["env"]["ZES_ENABLE_SYSMAN"] == "1" and cfg["env"]["ARCHI_KVA"] == "1"
+    assert cfg["model_name"] == "architec-iq3-s"
+    assert not [k for k in cfg["env"] if k.startswith("STRATA_")]
+    assert len([k for k in cfg["env"] if k.startswith("ARCHI_")]) == 8
     assert len(cfg["env"]) == 9
 
 
@@ -614,3 +618,11 @@ def test_audit_avx512_isa_allow_list_names():
     import audit_avx512_isa as aa  # noqa: E402
     assert set(aa.ALLOWED_AVX512_OBJS) == {"expert.cpp.obj", "iq_avx512.cpp.obj", "tq_avx512.cpp.obj",
                                            "pinned_copy_avx512.cpp.obj", "vision_kernels_avx512.cpp.obj"}
+
+
+def test_example_config_has_no_legacy_env_keys():
+    p = Path(__file__).resolve().parents[1] / "config" / "architec.example.json"
+    cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+    assert cfg["model_name"] == "architec-iq3-s"
+    assert not [k for k in cfg["env"] if k.startswith("STRATA_")]
+    assert len([k for k in cfg["env"] if k.startswith("ARCHI_")]) == 8

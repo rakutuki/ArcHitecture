@@ -236,7 +236,7 @@ static void test_job_thread() {
         jt.wait();
     }
     CHECK(ran == 3);
-    CHECK(init.cpu == -1 || init.cpu >= 0);   // STRATA_ADAPT_JOB_CPU unset in the test environment: -1, not given
+    CHECK(init.cpu == -1 || init.cpu >= 0);   // ARCHI_ADAPT_JOB_CPU unset in the test environment: -1, not given
     CHECK(sl::adapt_round_due(false, 10, 5, 4) && !sl::adapt_round_due(false, 8, 5, 4) && !sl::adapt_round_due(true, 99, 0, 4));
     CHECK(sl::adapt_lag() >= 1);
 }

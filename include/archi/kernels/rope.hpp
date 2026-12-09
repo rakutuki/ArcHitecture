@@ -11,14 +11,14 @@
 #include "archi/kernels/rope_scaling.hpp"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
-#define STRATA_ROPE_HD __host__ __device__
+#define ARCHI_ROPE_HD __host__ __device__
 #else
-#define STRATA_ROPE_HD
+#define ARCHI_ROPE_HD
 #endif
 
 namespace archi::kernels {
 
-STRATA_ROPE_HD inline void rope_neox_pair(float a, float b, float c, float s, float& oa, float& ob) {
+ARCHI_ROPE_HD inline void rope_neox_pair(float a, float b, float c, float s, float& oa, float& ob) {
     oa = a * c - b * s;
     ob = a * s + b * c;
 }

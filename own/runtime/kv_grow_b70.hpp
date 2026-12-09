@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -475,7 +476,7 @@ inline void seed_usage_from_prompt_calc(std::vector<float>& usage, const std::ve
                                         int32_t routed_k, std::vector<int64_t>& seen,
                                         int64_t n_expert, int64_t period, double decay,
                                         const SeedUsageOps& ops) {
-    const char* v = std::getenv("STRATA_USAGE_SEED");
+    const char* v = archi::env::get("ARCHI_USAGE_SEED");
     const bool on = (v == nullptr || *v != '0');
     if (ops.seed_fn != nullptr) {
         ops.seed_fn(on, usage, routed.data(), routed.size(), routed_k, seen, n_expert, period, decay, ops.ctx);
@@ -500,14 +501,14 @@ struct CpuShareOps {
 inline bool cpu_share_default_ok_check(int64_t n_layers, int64_t n_expert, int64_t n_embd,
                                        int64_t xcache_slots, bool has_file_source,
                                        const CpuShareOps& ops) {
-    const char* ev = std::getenv("STRATA_PREFILL_CPU_SHARE");
+    const char* ev = archi::env::get("ARCHI_PREFILL_CPU_SHARE");
     const int64_t pairs = n_layers * n_expert;
     const bool has_work = ops.default_share_has_work != nullptr
                           ? ops.default_share_has_work(xcache_slots, pairs, ops.ctx)
                           : (xcache_slots < pairs);
     if (ev == nullptr && !has_work) {
         std::fprintf(stderr, "architec: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has nothing "
-                             "to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
+                             "to take, so it is not armed by default (ARCHI_PREFILL_CPU_SHARE=auto forces it)\n",
                      static_cast<long long>(xcache_slots), static_cast<long long>(pairs));
         return false;
     }
@@ -533,13 +534,13 @@ inline bool cpu_share_default_ok_check(int64_t n_layers, int64_t n_expert, int64
                               : CpuShareVerdict{true, {}};
     if (v.arm) return true;
     if (ev == nullptr) {
-        std::fprintf(stderr, "architec: the CPU prefill share is not armed by default: %s. STRATA_PREFILL_CPU_SHARE=auto "
+        std::fprintf(stderr, "architec: the CPU prefill share is not armed by default: %s. ARCHI_PREFILL_CPU_SHARE=auto "
                              "turns it on anyway\n", v.why.c_str());
         return false;
     }
     if (std::strcmp(ev, "0") != 0) {
-        std::fprintf(stderr, "architec: WARNING STRATA_PREFILL_CPU_SHARE=%s is set and kept, but %s: the share can slow "
-                             "prompts or fail on a machine this short of memory (STRATA_PREFILL_CPU_SHARE=0 turns it off)\n",
+        std::fprintf(stderr, "architec: WARNING ARCHI_PREFILL_CPU_SHARE=%s is set and kept, but %s: the share can slow "
+                             "prompts or fail on a machine this short of memory (ARCHI_PREFILL_CPU_SHARE=0 turns it off)\n",
                      ev, v.why.c_str());
     }
     return true;
@@ -599,11 +600,11 @@ inline void start(KvGrowState& kvg, int64_t top, int64_t max_context, int64_t xc
     if (!kvg.on) return;
     kvg.top = kvg.lo = top;
     kvg.cells = ops.kv_elastic_cells != nullptr ? ops.kv_elastic_cells(ops.ctx) : 0;
-    if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::strtoll(v, nullptr, 10) > 0) {
+    if (const char* v = archi::env::get("ARCHI_KV_GROW_STEP"); v != nullptr && std::strtoll(v, nullptr, 10) > 0) {
         kvg.step = std::strtoll(v, nullptr, 10);
     }
     // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
-    if (const char* v = std::getenv("STRATA_KV_GROW_FLOOR"); v != nullptr && std::strtoll(v, nullptr, 10) > 0) {
+    if (const char* v = archi::env::get("ARCHI_KV_GROW_FLOOR"); v != nullptr && std::strtoll(v, nullptr, 10) > 0) {
         kvg.floor = std::strtoll(v, nullptr, 10);
     }
     const double mapped_gib = ops.kv_elastic_mapped_bytes != nullptr
@@ -760,7 +761,7 @@ inline bool trim_to_cells(KvGrowState& kvg, int64_t cells, int64_t hold, int64_t
     if (!kvg.on) return true;
     // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
     // size is grown again (its experts shuffled again) after every short request in between: with
-    // STRATA_KV_GROW_HOLD=1 the K/V keeps the longest parked conversation's cells while it is parked
+    // ARCHI_KV_GROW_HOLD=1 the K/V keeps the longest parked conversation's cells while it is parked
     const int64_t want = std::max<int64_t>(cells, hold);
     const int64_t target = std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
     if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;

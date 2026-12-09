@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -61,9 +62,9 @@ inline double now_us() {
     return (double) duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count() / 1000.0;
 }
 
-/// The number of issuing threads: STRATA_IO_THREADS, else `dflt`, clamped to 1..64.
+/// The number of issuing threads: ARCHI_IO_THREADS, else `dflt`, clamped to 1..64.
 inline int io_threads(int dflt) {
-    const char* v = std::getenv("STRATA_IO_THREADS");
+    const char* v = archi::env::get("ARCHI_IO_THREADS");
     const int n = v ? std::atoi(v) : dflt;
     return std::clamp(n, 1, 64);
 }

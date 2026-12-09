@@ -3,6 +3,7 @@
 #pragma once
 
 #include "cpu_pool_b70.hpp"
+#include "runtime/env_b70.hpp"
 #include "ops_fwd_b70.hpp"
 
 #include <algorithm>
@@ -68,7 +69,7 @@ inline void init_pool(int n_workers, bool pin, int first_core, int tasks, int ma
                       OnRegisterDiagFn&& register_diag,
                       SpawnWorkerFn&& spawn_worker) {
     validate_task_count(tasks, max_tasks);
-    spin_before_sleep = resolve_spin_before_sleep(spin_before_sleep, std::getenv("STRATA_POOL_SPIN_US"));
+    spin_before_sleep = resolve_spin_before_sleep(spin_before_sleep, archi::env::get("ARCHI_POOL_SPIN_US"));
     pinned = pin;
     std::vector<int> cores = cp::physical_cores(true);
     explicit_cores = cp::select_pool_cores(pool_cores_setting, std::forward<CheckCoresFn>(check_cores), cores);

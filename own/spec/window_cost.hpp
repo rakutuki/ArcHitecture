@@ -41,7 +41,7 @@ public:
     // the line's intercept is at least this share of the smallest measured median (B70 32K: about 21 of 25 ms)
     static constexpr double kFixedShare = 0.5;
 
-    // P20-5 (STRATA_POLICY_OWN=2): the line is fitted on the sizes 1..kLineMax only (the sizes the MTP chooses among;
+    // P20-5 (ARCHI_POLICY_OWN=2): the line is fitted on the sizes 1..kLineMax only (the sizes the MTP chooses among;
     // larger windows come from lookups and bend away from the line), and the price of such a size is its median held
     // within +-dev ms of that line. The marginal cost of one more token (the policy's step test) is then the line's
     // slope, give or take 2*dev, not a difference of two noisy medians. dev <= 0: off (P20-4's table).

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -333,7 +334,7 @@ inline int handle_gen_request(BindT& b) {
                         if (got == 0) break;
                         if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
                             (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
-                            ve = "bad embeddings file (expected strata-vision records of width " +
+                            ve = "bad embeddings file (expected architec-vision records of width" +
                                  std::to_string((long long) g.n_embd) + ")";
                             break;
                         }
@@ -741,7 +742,7 @@ inline int handle_gen_request(BindT& b) {
                                stdout);
                     return 1;
                 }
-                if (std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
+                if (archi::env::get("ARCHI_SNAPSHOT_VERIFY") != nullptr) {
                     const typename O::OnDeviceT on_draft(conv_stages.empty() ? -1 : conv_stages.back().device);
                     uint64_t draft_hash = 0;
                     if (!O::conversation_kv_verify(incoming->kv.back(), mtp.kv_state(), g,
@@ -764,7 +765,7 @@ inline int handle_gen_request(BindT& b) {
                 resume = in_tokens;
                 from_live = in_live;
                 // (a layer split captures in full: its K/V is copied from several devices)
-                if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr && conv_stages.empty())
+                if (archi::env::get("ARCHI_SNAPSHOT_FULL_CAPTURE") == nullptr && conv_stages.empty())
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()));
                 incoming.reset();   // the running state and checkpoint copies are not needed any more
                 std::fprintf(stderr, "architec serve: conversation cache: restored %lld tokens (%s, from %s) in %.1f ms; "
@@ -795,10 +796,10 @@ inline int handle_gen_request(BindT& b) {
             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
             if (kvg.on) {
                 kv_quiesce();
-                // STRATA_KV_GROW_HOLD=1 (opt-in, #1128): keep the K/V as long as the longest parked conversation;
+                // ARCHI_KV_GROW_HOLD=1 (opt-in, #1128): keep the K/V as long as the longest parked conversation;
                 // default: trim to this request alone
                 static const bool hold_on = [] {
-                    const char* v = std::getenv("STRATA_KV_GROW_HOLD");
+                    const char* v = archi::env::get("ARCHI_KV_GROW_HOLD");
                     return v != nullptr && std::strtol(v, nullptr, 10) != 0;
                 }();
                 if (!kvg_trim(n + 256, hold_on ? conversations.longest_tokens() + 256 : 0)) {
@@ -808,7 +809,7 @@ inline int handle_gen_request(BindT& b) {
                     return 1;
                 }
             }
-            int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
+            int64_t reread_to = -1;   // ARCHI_CKPT_REREAD only: read [0, reread_to) again instead of restoring
             if (resume == 0) {
                 O::session_zero(ss, g, nullptr, main_cs);
                 O::gpu_stream_sync(main_stream);
@@ -822,7 +823,7 @@ inline int handle_gen_request(BindT& b) {
                 typename O::ConvCheckpoint* c = nullptr;
                 for (typename O::ConvCheckpoint& k : checks) if ((int64_t) k.ids.size() == resume) c = &k;
                 if (c != nullptr) c->used = ++check_clock;   // mounting through it is the use LRU counts
-                static const bool reread = std::getenv("STRATA_CKPT_REREAD") != nullptr;
+                static const bool reread = archi::env::get("ARCHI_CKPT_REREAD") != nullptr;
                 auto restore_stages = [&](const typename O::ConvCheckpoint& cp) {   // a layer split's later stages, each on its card
                     for (size_t i = 0; i < stages.size(); ++i) {
                         const typename O::OnDeviceT on(stages[i]->dev);
@@ -844,7 +845,7 @@ inline int handle_gen_request(BindT& b) {
                         O::gpu_stream_sync(st->stream);
                     }
                     reread_to = resume;
-                    std::fprintf(stderr, "architec serve: STRATA_CKPT_REREAD: reading %lld tokens again instead of "
+                    std::fprintf(stderr, "architec serve: ARCHI_CKPT_REREAD: reading %lld tokens again instead of "
                                          "restoring\n", (long long) resume);
                 } else if (c == nullptr || !O::call_checkpoint_restore(*c, ss, g) || c->stage_parts.size() != stages.size() ||
                            !restore_stages(*c)) {
@@ -880,9 +881,9 @@ inline int handle_gen_request(BindT& b) {
             // not in VRAM over PCIe), and it borrows slots it must refill after (~180 ms); a window costs ~16 ms a
             // token, with the misses on the CPU.  Each part below is decided on its own, so a long first message is
             // read batched and its header still goes through the windows.  Picture rows need the batched path.
-            // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
-            static const bool no_short = std::getenv("STRATA_CKPT_REREAD") != nullptr;
-            int64_t req_short_read = o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
+            // ARCHI_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
+            static const bool no_short = archi::env::get("ARCHI_CKPT_REREAD") != nullptr;
+            int64_t req_short_read = o.short_read;   // ARCHI_PIPELINE_SWITCH may set it per request (short_read=)
             if (short_read_off_once) {   // upstream #3465: the request after non-finite logits in a prompt window
                 short_read_off_once = false;
                 req_short_read = 0;
@@ -898,19 +899,19 @@ inline int handle_gen_request(BindT& b) {
                         if (sp.embd_rows[i] != nullptr) return false;
                 return true;
             };
-            // --pipeline-windows, testing: STRATA_PIPELINE_SWITCH=<file> (with STRATA_PIPELINE_DEBUG=1) is read at every
+            // --pipeline-windows, testing: ARCHI_PIPELINE_SWITCH=<file> (with ARCHI_PIPELINE_DEBUG=1) is read at every
             // request, "pw=<0|1|2> theta=<f> force_miss=<k> short_read=<n>" - an A/B of the pipelined and the serial loops
             // (and forced rollbacks) on one server, with the same expert placement
             int pl_pw = pipe ? o.pipeline_windows : 0;
             float pl_theta = [] {   // a speculative window is launched only when its estimated chance is at least this
-                const char* v = O::call_pipe_dbg_env("STRATA_PIPELINE_THETA");
+                const char* v = O::call_pipe_dbg_env("ARCHI_PIPELINE_THETA");
                 return v ? (float) std::strtod(v, nullptr) : 0.2f;
             }();
             int pl_force_miss = [] {   // exactness test: every k-th speculative window gets a wrong first token
-                const char* v = O::call_pipe_dbg_env("STRATA_PIPELINE_FORCE_MISS");
+                const char* v = O::call_pipe_dbg_env("ARCHI_PIPELINE_FORCE_MISS");
                 return v ? std::max(0, (int) std::strtol(v, nullptr, 10)) : 0;
             }();
-            if (static const char* sw = O::call_pipe_dbg_env("STRATA_PIPELINE_SWITCH"); sw != nullptr && pipe) {
+            if (static const char* sw = O::call_pipe_dbg_env("ARCHI_PIPELINE_SWITCH"); sw != nullptr && pipe) {
                 if (std::FILE* f = std::fopen(sw, "r")) {
                     char buf[256] = {};
                     const size_t nr = std::fread(buf, 1, sizeof buf - 1, f);
@@ -1012,10 +1013,10 @@ inline int handle_gen_request(BindT& b) {
             };
             // tokens [a, b) through the windows: commit all of them, then give the draft layer their residuals
             auto read_windows = [&](int64_t a, int64_t b, std::string& e) -> bool {
-                // (STRATA_LOGPOS reads every window's logits: the serial loop)
+                // (ARCHI_LOGPOS reads every window's logits: the serial loop)
                 // the pipelined prompt read stays two-stage (three or more stages read serially; only the decode
                 // overlaps there)
-                if (pipe && n_stages == 2 && pl_pw >= 1 && std::getenv("STRATA_LOGPOS") == nullptr)
+                if (pipe && n_stages == 2 && pl_pw >= 1 && archi::env::get("ARCHI_LOGPOS") == nullptr)
                     return read_windows_pl(a, b, e);
                 // every token is committed and the picks are discarded: no head sampling (see set_head_sampling)
                 struct NoHeadSampling {
@@ -1042,16 +1043,16 @@ inline int handle_gen_request(BindT& b) {
                         e = "non-finite logits (#879)";
                         return false;
                     }
-                    // STRATA_LOGPOS=<path>: the teacher-forced log-probability of every token read here (every token
+                    // ARCHI_LOGPOS=<path>: the teacher-forced log-probability of every token read here (every token
                     // is committed and nxt[t] is the prompt's own next token), appended to <path>; the last column
-                    // is that of STRATA_LOGPOS_EXTRA (default 248046, <|im_end|>), so the end-of-turn mass a chat
+                    // is that of ARCHI_LOGPOS_EXTRA (default 248046, <|im_end|>), so the end-of-turn mass a chat
                     // model puts on raw text can be taken out (upstream 06b82fe)
                     static std::FILE* logpos = [] {
-                        const char* p = std::getenv("STRATA_LOGPOS");
+                        const char* p = archi::env::get("ARCHI_LOGPOS");
                         return p != nullptr ? std::fopen(p, "ab") : nullptr;
                     }();
                     static const int32_t logpos_extra = [] {
-                        const char* p = std::getenv("STRATA_LOGPOS_EXTRA");
+                        const char* p = archi::env::get("ARCHI_LOGPOS_EXTRA");
                         return p != nullptr ? (int32_t) std::strtol(p, nullptr, 10) : (int32_t) 248046;
                     }();
                     if (logpos != nullptr && !ver.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
@@ -1087,7 +1088,7 @@ inline int handle_gen_request(BindT& b) {
                     typename O::ExpertCacheT& c = st < 0 ? xcache : stages[(size_t) st]->cache;
                     const typename O::OnDeviceT on(st < 0 ? -1 : stages[(size_t) st]->dev);
                     bool any = false;
-                    for (const auto& [i, slot] : lent_now) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                    for (const auto& [i, slot] : lent_now) {   // D-4: queued, one wait (ARCHI_REFILL_BLOCKING=1: each)
                         if (stage_at(i) != st) continue;
                         // a transient source's blob is copied into fill_tmp, so each fill must be over before the next
                         const bool tb = srcp->transient(i / g.n_expert, i % g.n_expert);
@@ -1149,11 +1150,11 @@ inline int handle_gen_request(BindT& b) {
             };
             // --batch: a prompt read while slots are decoding goes one prompt chunk at a time (the same chunks as one
             // run: each run starts where the last ended, at a multiple of the chunk), and between two chunks the slots
-            // decode for a share of the time the chunk took (STRATA_BATCH_DECODE_SHARE, default 0.5), so a long
+            // decode for a share of the time the chunk took (ARCHI_BATCH_DECODE_SHARE, default 0.5), so a long
             // prompt does not stop the others.  The slots' windows then see the cache without the slots this prompt
             // borrowed (marked missing: those experts run on the CPU), never a prompt buffer (#465).
             static const double decode_share = [] {
-                const char* v = std::getenv("STRATA_BATCH_DECODE_SHARE");
+                const char* v = archi::env::get("ARCHI_BATCH_DECODE_SHARE");
                 return v != nullptr ? std::max(0.0, std::strtod(v, nullptr)) : 0.5;
             }();
             bool batch_fatal = false;
@@ -1357,7 +1358,7 @@ inline int handle_gen_request(BindT& b) {
                         break;
                     }
             static const bool message_checkpoint = [] {
-                const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
+                const char* e = archi::env::get("ARCHI_CACHE_MESSAGE_BOUNDARY");
                 return e != nullptr && std::strtol(e, nullptr, 10) != 0;
             }();
             // Only add a snapshot; the existing token and image checks still decide reuse.
@@ -1503,11 +1504,11 @@ inline int handle_gen_request(BindT& b) {
             bool first_window = true;
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
-            int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
-            int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
+            int64_t t2_rej[8] = {}, t2_hit[8] = {};   // ARCHI_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
+            int64_t dp_tested[8] = {}, dp_ok[8] = {};   // ARCHI_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
             std::vector<int32_t> cbuf((size_t) S, 0), ctail;
             typename O::PromptLookupSourceT lookup_src(sfx);
-            static const bool chain_fixed = std::getenv("STRATA_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
+            static const bool chain_fixed = archi::env::get("ARCHI_LOOKUP_CHAIN_FIXED") != nullptr;   // no policy gate
             int64_t draft_offered = 0, draft_accepted = 0;
             // what the session holds once this request is done: the prompt read so far, then every committed token
             std::vector<int32_t> consumed;
@@ -1515,8 +1516,8 @@ inline int handle_gen_request(BindT& b) {
             for (int64_t i = 0; i < n - 1; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
             const char* finish = "length";
             const Clock::time_point d0 = Clock::now();
-            // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
-            static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
+            // ARCHI_DECODE_TIMING=1: where a request's decode time goes (one line per request)
+            static const bool dec_timing = archi::env::get("ARCHI_DECODE_TIMING") != nullptr;
             struct DecSnap {
                 double wait, pool, host, plan, actq, jobs, run;
                 int64_t misses, entries, hits, pcie;
@@ -1546,7 +1547,7 @@ inline int handle_gen_request(BindT& b) {
             // window's own commit inputs are intact in its parity's verifier).  Stage 1 never runs a speculative
             // window, and the tokens are picked by the serial loop's rules (sampled requests with the same Philox draw
             // per position).  The windows are cut differently, and a window row's rounding can depend on the window's
-            // rows (B70 + 4070 and the B70 alone, STRATA_IQ_MT_MIN=1: a near-tie flipped as it does between serial
+            // rows (B70 + 4070 and the B70 alone, ARCHI_IQ_MT_MIN=1: a near-tie flipped as it does between serial
             // runs with another --spec-min-p), so greedy output is not bit for bit the serial loop's.
             bool pl_ran = false;
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
@@ -1595,7 +1596,7 @@ inline int handle_gen_request(BindT& b) {
                 auto SDf = [&](const PW& w) { return (void*) PSD[w.seq & 1]; };
                 const float theta = pl_theta;
                 const int force_miss = pl_force_miss;
-                static const bool pl_log = O::call_pipe_dbg_env("STRATA_PIPELINE_LOG") != nullptr;
+                static const bool pl_log = O::call_pipe_dbg_env("ARCHI_PIPELINE_LOG") != nullptr;
                 // the snapshot of the GDN state window `seq` reads on front stage `st` (overlapped: before its launch
                 // there, on the stage's side stream)
                 auto snap_take = [&](int st, int seq) -> bool {
@@ -1644,8 +1645,8 @@ inline int handle_gen_request(BindT& b) {
                     std::fflush(stdout);
                     return 1;
                 };
-                // STRATA_PIPELINE_TRACE=<file>: every event of the loop with its time (appended per request)
-                static const char* pl_trace_path = O::call_pipe_dbg_env("STRATA_PIPELINE_TRACE");
+                // ARCHI_PIPELINE_TRACE=<file>: every event of the loop with its time (appended per request)
+                static const char* pl_trace_path = O::call_pipe_dbg_env("ARCHI_PIPELINE_TRACE");
                 std::string pl_trace;
                 const Clock::time_point pl_tr0 = Clock::now();
                 auto pl_tr = [&](const char* ev, int seq, int x0 = 0, int x1 = 0) {
@@ -1660,8 +1661,8 @@ inline int handle_gen_request(BindT& b) {
                     typename O::VerifierT& v = VF(w.fr, w);
                     // a doomed window (its guess was wrong) gets empty plans: no expert work on the CPU or the GPU for
                     // its remaining layers, so it frees stage 0 and the pool sooner (its rows are discarded and the
-                    // undo restores everything it wrote).  STRATA_PIPELINE_DOOM_SKIP=0: served in full.
-                    static const bool doom_skip = [] { const char* e = O::call_pipe_dbg_env("STRATA_PIPELINE_DOOM_SKIP"); return e == nullptr || (int) std::strtol(e, nullptr, 10) != 0; }();
+                    // undo restores everything it wrote).  ARCHI_PIPELINE_DOOM_SKIP=0: served in full.
+                    static const bool doom_skip = [] { const char* e = O::call_pipe_dbg_env("ARCHI_PIPELINE_DOOM_SKIP"); return e == nullptr || (int) std::strtol(e, nullptr, 10) != 0; }();
                     const bool skip = doom_skip && doomed && &w == &D;
                     if (v.service(skip ? nullptr : O::call_drive_pool_split, SDf(w), err) < 0) return false;
                     if (v.done(err)) {
@@ -1720,10 +1721,10 @@ inline int handle_gen_request(BindT& b) {
                 // drafter's own first guess agrees, the policy may take the lookup's continuation (up to S rows)
                 std::vector<int32_t> pl_sbuf((size_t) (2 * S), 0);
                 // a lookup window's continuation goes on past it: the next window (B) is taken from the same lookup and
-                // speculated behind it (a copied stretch is mostly accepted whole).  STRATA_PIPELINE_LOOKUP_PON: B's
+                // speculated behind it (a copied stretch is mostly accepted whole).  ARCHI_PIPELINE_LOOKUP_PON: B's
                 // estimate (default 0.75; 0 = no lookup B)
                 static const float pl_lookup_pon = [] {
-                    const char* v = O::call_pipe_dbg_env("STRATA_PIPELINE_LOOKUP_PON");
+                    const char* v = O::call_pipe_dbg_env("ARCHI_PIPELINE_LOOKUP_PON");
                     return v ? (float) std::strtod(v, nullptr) : 0.75f;
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
@@ -1769,12 +1770,12 @@ inline int handle_gen_request(BindT& b) {
                 int64_t cal_n[10] = {}, cal_on[10] = {};   // per p_on decile: windows scored, on the path
                 double last_verdict = 0.0;
                 int64_t pl_disagree = 0, pl_late = 0;
-                static const bool pl_prestage = [] {   // STRATA_PIPELINE_PRESTAGE=0: B staged at its launch
-                    const char* v = O::call_pipe_dbg_env("STRATA_PIPELINE_PRESTAGE");
+                static const bool pl_prestage = [] {   // ARCHI_PIPELINE_PRESTAGE=0: B staged at its launch
+                    const char* v = O::call_pipe_dbg_env("ARCHI_PIPELINE_PRESTAGE");
                     return v == nullptr || (int) std::strtol(v, nullptr, 10) != 0;
                 }();
-                static const bool pl_agree = [] {   // STRATA_PIPELINE_AGREE=0: only the old chain's probabilities
-                    const char* v = O::call_pipe_dbg_env("STRATA_PIPELINE_AGREE");
+                static const bool pl_agree = [] {   // ARCHI_PIPELINE_AGREE=0: only the old chain's probabilities
+                    const char* v = O::call_pipe_dbg_env("ARCHI_PIPELINE_AGREE");
                     return v == nullptr || (int) std::strtol(v, nullptr, 10) != 0;
                 }();
                 auto ms_now = [&]() { return std::chrono::duration<double, std::milli>(Clock::now() - pl_t0).count(); };
@@ -1929,9 +1930,9 @@ inline int handle_gen_request(BindT& b) {
                     // ---- the front stages: B, speculatively, one stage behind A.  On each stage A is committed there
                     // (its snapshot taken first) right before B launches, as stage 0 alone did with two stages; B goes
                     // on a stage only once A has left it, so nothing is queued behind a window in flight there.
-                    // STRATA_PIPELINE_SPEC_DEPTH=k (debug): B runs speculatively on the first k front stages only
+                    // ARCHI_PIPELINE_SPEC_DEPTH=k (debug): B runs speculatively on the first k front stages only
                     static const int pl_spec_depth = [] {
-                        const char* v = O::call_pipe_dbg_env("STRATA_PIPELINE_SPEC_DEPTH");
+                        const char* v = O::call_pipe_dbg_env("ARCHI_PIPELINE_SPEC_DEPTH");
                         return v ? std::max(1, (int) std::strtol(v, nullptr, 10)) : 1 << 20;
                     }();
                     if (B.ready && !B.fl && B.fr < pl_nf && B.fr < pl_spec_depth && A.fr > B.fr && !doomed) {
@@ -2219,7 +2220,7 @@ inline int handle_gen_request(BindT& b) {
                 T += chain_n;
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
-                // P6-2 STRATA_WINDOW_TRACE: this window's parts (stay 0 when the trace is off)
+                // P6-2 ARCHI_WINDOW_TRACE: this window's parts (stay 0 when the trace is off)
                 const long long wt_vcaps0 = O::wt_ver_caps().load(std::memory_order_relaxed);
                 const long long wt_mcaps0 = O::wt_mtp_caps().load(std::memory_order_relaxed);
                 double wt_pre = 0, wt_ver = 0, wt_commit = 0, wt_draft = 0, wt_join = 0;
@@ -2232,10 +2233,10 @@ inline int handle_gen_request(BindT& b) {
                 drive.d.failed = false;
                 // #463: the previous adapt round's copies land first - with a non-blocking query, whether a swapped-in
                 // expert ran on the GPU or the CPU (they round differently) depended on the copy's timing
-                // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
+                // (ARCHI_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
                 if (O::call_adapt_nowait()) apply_pending(false);
                 else if (pending.empty() || ++pending_age >= O::call_adapt_lag()) apply_pending(true);
-                // STRATA_RAM_ADAPT=<n> (opt-in, the resident RAM mode on one GPU): the RAM copy is chosen once, at
+                // ARCHI_RAM_ADAPT=<n> (opt-in, the resident RAM mode on one GPU): the RAM copy is chosen once, at
                 // start, so an expert it does not hold is read from the file every time the conversation routes to
                 // it.  With this, before a window and while no adaptive round is in flight, up to n experts the windows
                 // keep routing to (the adaptive tier's decayed count, at least its own candidate floor of 2) take the
@@ -2243,7 +2244,7 @@ inline int handle_gen_request(BindT& b) {
                 // the largest difference first.  One blob read each, on this thread; the RAM stays the same size, and
                 // the routing, the weights and the VRAM tier's own rule are untouched.
                 static const int ram_adapt_n = [] {
-                    const char* e = std::getenv("STRATA_RAM_ADAPT");
+                    const char* e = archi::env::get("ARCHI_RAM_ADAPT");
                     return e != nullptr ? std::max(0, (int) std::strtol(e, nullptr, 10)) : 0;
                 }();
                 if (ram_adapt_n > 0 && !first_window && !drive.d.usage.empty() && pending.empty() &&
@@ -2297,17 +2298,17 @@ inline int handle_gen_request(BindT& b) {
                                    drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str()).c_str(), stdout);
                     return 1;
                 }
-                // Diagnostics (as in generate): STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
+                // Diagnostics (as in generate): ARCHI_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
                 if (first_window) {
-                    static const char* fl = std::getenv("STRATA_DUMP_FIRST_LOGITS");
+                    static const char* fl = archi::env::get("ARCHI_DUMP_FIRST_LOGITS");
                     static int fl_n = 0;
                     if (fl != nullptr) {
                         std::vector<float> row((size_t) ver.vocab());
                         const std::string path = std::string(fl) + "." + std::to_string(fl_n++);
                         std::FILE* f = ver.copy_logits(0, row.data()) ? std::fopen(path.c_str(), "wb") : nullptr;
                         if (f == nullptr || std::fwrite(row.data(), sizeof(float), row.size(), f) != row.size())
-                            std::fprintf(stderr, "architec serve: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", path.c_str());
+                            std::fprintf(stderr, "architec serve: ARCHI_DUMP_FIRST_LOGITS: cannot write %s\n", path.c_str());
                         if (f) std::fclose(f);
                     }
                 }
@@ -2335,7 +2336,7 @@ inline int handle_gen_request(BindT& b) {
                 if (!drive.d.usage.empty() && !ajob &&
                     (adapt_period > 0 ? (p + a + 1) / adapt_period > p / adapt_period : ((rounds + 1) % o.adapt_every) == 0))
                     adapt_thr = std::thread([&] {
-                        O::name_this_thread("strata-adapt");
+                        O::name_this_thread("architec-adapt");
                         O::aux_cpus_pin_current_thread();
                         const Clock::time_point ta = Clock::now();
                         adapt_ok = adapt();
@@ -2432,11 +2433,11 @@ inline int handle_gen_request(BindT& b) {
                     std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
                     return 1;
                 }
-                // ArcHitecture P2-1 (AD-025): STRATA_SERVE_SKIP_CAPTURE=1 keeps a round that captured its window's
+                // ArcHitecture P2-1 (AD-025): ARCHI_SERVE_SKIP_CAPTURE=1 keeps a round that captured its window's
                 // graph out of the cost table (as the CLI loop does); =2 also the next timed round of that size.
                 // Unset/0 = the original behaviour (such a round prices its size, and a priced-out size stays out).
                 static const int kSkipCapture = [] {
-                    const char* v = std::getenv("STRATA_SERVE_SKIP_CAPTURE");
+                    const char* v = archi::env::get("ARCHI_SERVE_SKIP_CAPTURE");
                     return v ? std::atoi(v) : 0;
                 }();
                 static std::array<int, O::kDraftMaxT + 1> skip_next_{};
@@ -2533,7 +2534,7 @@ inline int handle_gen_request(BindT& b) {
                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
             }
-            static const bool state_hash = std::getenv("STRATA_STATE_HASH") != nullptr;
+            static const bool state_hash = archi::env::get("ARCHI_STATE_HASH") != nullptr;
             if (state_hash && !cancelled && o.prompt_cache > 0) {   // every finished request, ckpt=0 too (parity gates)
                 // DEBUG: a fingerprint of every part of the session over the positions it holds ([0, L)), and
                 // separately of what lies past them in the last KV page (stale cells, fine unless something reads them)
@@ -2564,7 +2565,7 @@ inline int handle_gen_request(BindT& b) {
                 // the GDN rows this session owns (a layer split's carve holds its own layers only)
                 const size_t per_gdn = g.n_gdn_layers() > 0 ? z.gdn / (size_t) g.n_gdn_layers() : 0;
                 uint64_t h_gdn = hash_dev(ss.gdn_state, per_gdn * (size_t) ss.gdn_alloc, 1469598103934665603ull);
-                if (std::getenv("STRATA_STATE_HASH_GDN") != nullptr && ss.gdn_alloc > 0) {   // which layer first
+                if (archi::env::get("ARCHI_STATE_HASH_GDN") != nullptr && ss.gdn_alloc > 0) {   // which layer first
                     const size_t per = per_gdn;
                     std::string s;
                     char b[8];
@@ -2732,8 +2733,8 @@ inline int handle_gen_request(BindT& b) {
                          prompt_ms > 0 ? 1000.0 * (double) read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
                          decode_ms > 0 ? 1000.0 * (double) produced_n / decode_ms : 0.0, (long long) draft_accepted,
                          (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
-            {   // ArcHitecture P2-1 diagnostics (STRATA_DRAFT_COST_LOG=1): the draft policy's cost table after this request
-                static const bool kCostLog = [] { const char* v = std::getenv("STRATA_DRAFT_COST_LOG"); return v && *v && *v != '0'; }();
+            {   // ArcHitecture P2-1 diagnostics (ARCHI_DRAFT_COST_LOG=1): the draft policy's cost table after this request
+                static const bool kCostLog = [] { const char* v = archi::env::get("ARCHI_DRAFT_COST_LOG"); return v && *v && *v != '0'; }();
                 if (kCostLog) {
                     std::string line = "architec serve: draft cost table:";
                     char cell[48];
@@ -2768,12 +2769,12 @@ inline int handle_gen_request(BindT& b) {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
-            if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
+            if (drive.d.tail_experts > 0)   // ARCHI_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "architec serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
                                      "start\n", (long long) drive.d.tail_experts, (long long) drive.d.tail_skipped);
-            if (src.ram_adapts() > 0)   // STRATA_RAM_ADAPT, cumulative
+            if (src.ram_adapts() > 0)   // ARCHI_RAM_ADAPT, cumulative
                 std::fprintf(stderr, "architec serve: resident RAM: %lld experts moved in from the file in place of "
-                                     "unused ones (STRATA_RAM_ADAPT)\n", (long long) src.ram_adapts());
+                                     "unused ones (ARCHI_RAM_ADAPT)\n", (long long) src.ram_adapts());
             if (ajob)   // --adapt-async, cumulative (a round may still be in flight: it lands before the next request)
                 std::fprintf(stderr, "architec serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
                                      "%.1f ms per round (start to flip, between windows)%s\n",
@@ -2787,9 +2788,9 @@ inline int handle_gen_request(BindT& b) {
                 std::fprintf(stderr, "architec serve: exchange rotation: %llu blocks, %llu host memcpy bytes avoided "
                                      "(cumulative payload)\n", (unsigned long long) src.rotated_exchanges(),
                              (unsigned long long) src.avoided_exchange_copy_bytes());
-            // STRATA_SPLIT_TIMING: where each verify stage's host time went, cumulative per window since the start
+            // ARCHI_SPLIT_TIMING: where each verify stage's host time went, cumulative per window since the start
             // (waiting for its GPU to ring a layer, the CPU pool and plan per layer, staging the window)
-            if (static const bool st_timing = std::getenv("STRATA_SPLIT_TIMING") != nullptr; st_timing)
+            if (static const bool st_timing = archi::env::get("ARCHI_SPLIT_TIMING") != nullptr; st_timing)
                 for (int st = 0; st < n_stages; ++st) {
                     const typename O::VerifierT& v = stage_ver(st);
                     const double w = v.windows > 0 ? (double) v.windows : 1.0;
@@ -2816,7 +2817,7 @@ inline int handle_gen_request(BindT& b) {
             if (o.lookup_chain > 0)
                 std::fprintf(stderr, "architec serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);
-            if (std::getenv("STRATA_SPEC_DEPTH") != nullptr)
+            if (archi::env::get("ARCHI_SPEC_DEPTH") != nullptr)
                 std::fprintf(stderr, "architec serve: spec depth: accepted/tested %lld/%lld %lld/%lld %lld/%lld %lld/%lld %lld/%lld\n",
                              (long long) dp_ok[0], (long long) dp_tested[0], (long long) dp_ok[1], (long long) dp_tested[1],
                              (long long) dp_ok[2], (long long) dp_tested[2], (long long) dp_ok[3], (long long) dp_tested[3],

@@ -9,6 +9,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -36,9 +37,9 @@ namespace ppl = archi_own::prefill_planner_b70;
 
 // Origin: own (ArcHitecture) - M9-1: opt-in switches of this file (default off: unset, empty or "0" = off), each read once per process.
 // With all of them unset the prompt path is the AD-431 (archi/m8-1) path, bit for bit.
-// M9-2 P1: STRATA_M9_SEL_BATCH (default 512; =256 restores AD-431).  Clamped by ppl::m9_clamp_sel_batch (+0 bytes of VRAM).
+// M9-2 P1: ARCHI_M9_SEL_BATCH (default 512; =256 restores AD-431).  Clamped by ppl::m9_clamp_sel_batch (+0 bytes of VRAM).
 inline int64_t m9_sel_batch_request() {
-    static const int64_t v = [] { const char* e = std::getenv("STRATA_M9_SEL_BATCH"); return (e && e[0] != '\0') ? (int64_t) std::strtoll(e, nullptr, 10) : (int64_t) 512; }();
+    static const int64_t v = [] { const char* e = archi::env::get("ARCHI_M9_SEL_BATCH"); return (e && e[0] != '\0') ? (int64_t) std::strtoll(e, nullptr, 10) : (int64_t) 512; }();
     return v;
 }
 
@@ -97,11 +98,11 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
     core_SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
-    // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
+    // ARCHI_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
     // stage).  Positions [0, kva_frontier) are approximated in the layers at and after the split.  This fork's
     // SYCL kernel tree has no state-only GDN recurrence kernel (upstream's lives in kernels.cu), so a state-only
     // layer runs the full recurrence and skips only the out projection, the residual write and the MoE half
-    // (upstream's STRATA_KVA_GDN_NORM=1 form); the capture and oracle taps are not ported here.
+    // (upstream's ARCHI_KVA_GDN_NORM=1 form); the capture and oracle taps are not ported here.
     const KvaConfig& kva = O::kva_config();
     const KvaEngine& kva_eng = O::kva_engine();
     const int64_t kva_suffix = kva.effective_suffix();
@@ -110,10 +111,10 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                                           embd_rows != nullptr, false, &kva_routine,
                                           g.n_layers != 48 || g.n_expert != 512);
     if (kva_why_not == nullptr && (g.n_layers != 48 || g.n_expert != 512)) {
-        // STRATA_KVA_ANY_MODEL=1 (research): allowed on a shape KVA was not measured on, with a warning once
+        // ARCHI_KVA_ANY_MODEL=1 (research): allowed on a shape KVA was not measured on, with a warning once
         std::atomic<bool>& warned = O::once_flag(0);
         if (!warned.exchange(true))
-            std::fprintf(stderr, "architec prefill: WARNING: STRATA_KVA_ANY_MODEL=1: KVA was only measured on Qwen3.8-Flash-Next "
+            std::fprintf(stderr, "architec prefill: WARNING: ARCHI_KVA_ANY_MODEL=1: KVA was only measured on Qwen3.8-Flash-Next "
                                  "(48 layers, 512 experts); this model has %lld layers and %lld experts\n",
                          (long long) g.n_layers, (long long) g.n_expert);
     }
@@ -131,7 +132,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
         }
     } next_wait{next_};
     int hand_buf = 0;
-    double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // STRATA_PREFILL_TIMING: the host's share
+    double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // ARCHI_PREFILL_TIMING: the host's share
     double host_route_ms = 0, host_fold_ms = 0, host_group_ms = 0;   // ...at each MoE layer: the routing's sync, the
                                                                      // timer's own folding, the grouping
     k_QsaShapes s = O::k_qsa_real_shapes();
@@ -150,9 +151,9 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
     const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
     // the PLE block batched over the chunk: the pinned postops and a BF16 or GGUF-native key (else token by token);
-    // STRATA_PLE_BATCH=0 keeps the per-token block (the A/B)
+    // ARCHI_PLE_BATCH=0 keeps the per-token block (the A/B)
     static const bool ple_batch_env = [] {
-        const char* v = std::getenv("STRATA_PLE_BATCH");
+        const char* v = archi::env::get("ARCHI_PLE_BATCH");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     const bool ple_batch = ple_on && ple_batch_env && O::k_ple_native_postops_enabled() &&
@@ -176,11 +177,11 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
 
-    std::vector<uint8_t> hcf_seen((size_t) O::kHcfMaxLayers * 6, 0);   // STRATA_HC_FUSED_CHECK: (layer, half, out) checked this chunk
+    std::vector<uint8_t> hcf_seen((size_t) O::kHcfMaxLayers * 6, 0);   // ARCHI_HC_FUSED_CHECK: (layer, half, out) checked this chunk
     long hcf_lines = 0;
-    // ArcHitecture P30-2: STRATA_PREFILL_HCW_OWN (default 1) / STRATA_HCW_OWN_CHECK (default 0), see hcw_write
-    const bool hcw_own = O::hcf_env_flag("STRATA_PREFILL_HCW_OWN", true);
-    const bool hcw_check = hcw_own && O::hcf_env_flag("STRATA_HCW_OWN_CHECK", false);
+    // ArcHitecture P30-2: ARCHI_PREFILL_HCW_OWN (default 1) / ARCHI_HCW_OWN_CHECK (default 0), see hcw_write
+    const bool hcw_own = O::hcf_env_flag("ARCHI_PREFILL_HCW_OWN", true);
+    const bool hcw_check = hcw_own && O::hcf_env_flag("ARCHI_HCW_OWN_CHECK", false);
     if (hcw_own) {
         std::atomic<bool>& hcw_said = O::once_flag(1);
         if (!hcw_said.exchange(true)) std::fprintf(stderr, "architec: prefill hc write (own) on\n");
@@ -188,7 +189,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
     HcwScratch hcw_sc;
     std::vector<uint8_t> hcw_seen((size_t) O::kHcfMaxLayers * 2, 0);   // (layer, half) checked this chunk: 1 seen, 2 norm, 4 xn16_lo
     long hcw_lines = 0;
-    // ---- ArcHitecture M5-3b (STRATA_PREFILL_CROSS_CHUNK, default 1; B2-reduced): when two or more chunks stream every layer's
+    // ---- ArcHitecture M5-3b (ARCHI_PREFILL_CROSS_CHUNK, default 1; B2-reduced): when two or more chunks stream every layer's
     // experts (stream_all), one stager generation and one issuer thread carry the stream of all of them, so the copy
     // stream does not drain and refill at each chunk boundary.  The stream of a chunk is the same entries in the same
     // order as the chunk's own issuer would make, at global indices (ring slot = index % ring, as one long chunk).
@@ -196,7 +197,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
     // joined).  =0, or fewer than two such chunks: each chunk's own issuer, as before.
     using StreamEntry = ppl::StreamEntry;
     static const bool issuer_on = [] {
-        const char* v = std::getenv("STRATA_PREFILL_ISSUER");
+        const char* v = archi::env::get("ARCHI_PREFILL_ISSUER");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     const kcpu_ExpertLayout& xlay = O::kcpu_expert_layout();
@@ -275,9 +276,9 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
     }
     for (int64_t c0 = 0; c0 < n; c0 += m.T) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
-        if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "architec trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
+        if (archi::env::get("ARCHI_TRACE")) { std::fprintf(stderr, "architec trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(m.T, n - c0), p0 = pos0 + c0;
-        // STRATA_KVA: this chunk is approximated in the layers at and after the split when its last position is
+        // ARCHI_KVA: this chunk is approximated in the layers at and after the split when its last position is
         // before the suffix frontier (v1 keeps the frontier on a chunk boundary: no layer ever splits one chunk
         // into two regimes)
         const bool kva_approx = kvp.chunk_approx(p0, T);
@@ -292,7 +293,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
         if (hand_in_ != nullptr && hand_ev_ != nullptr) {
-            // STRATA_HANDOFF_PIPE: each piece's upload is queued once its download on the stage before has landed.
+            // ARCHI_HANDOFF_PIPE: each piece's upload is queued once its download on the stage before has landed.
             // The stage before split the chunk it handed on (n rows); one chunk here is all of it, otherwise (a
             // smaller chunk here) every piece is waited for before the one copy.
             const bool whole = c0 == 0 && T == n;
@@ -307,7 +308,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
             }
             if (ok && !whole) ok = O::gpu_copy_async(m.R, hand_in_ + (size_t) c0 * O::D, (size_t) T * O::D * 4, m.cs);
             if (!ok) {
-                err = std::string("prefill: the layer split's hand-off upload failed (STRATA_HANDOFF_PIPE): ") +
+                err = std::string("prefill: the layer split's hand-off upload failed (ARCHI_HANDOFF_PIPE): ") +
                       O::gpu_last_error();
                 return false;
             }
@@ -433,7 +434,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const kcpu_ExpertLayout& lay0 = O::kcpu_expert_layout();
-        // STRATA_KVA: a layer that will not run its MoE half must not queue expert transfers either (its seq
+        // ARCHI_KVA: a layer that will not run its MoE half must not queue expert transfers either (its seq
         // range stays empty; the consumer releases it with the layer's state-only break)
         auto kva_skips_layer = [&](int64_t l) { return kvp.skips_layer(kva_approx, l, O::core_is_qsa_layer(g, l)); };
         const bool stream_all = m.ring > O::STAGE && T >= O::STREAM_ALL_MIN && m.src != nullptr;
@@ -469,7 +470,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
         // O::D-5: the stream is issued by its own host thread, so the thread launching the layers' kernels never waits
         // behind a host copy of an unpinned blob (that wait left the GPU idle: the 'wait copy' / 'dequant' time of the
         // i-quant prompts).  The same copies in the same order into the same slots, and a slot is refilled only once
-        // the compute stream has recorded that it is done with it: the same results.  STRATA_PREFILL_ISSUER=0: inline.
+        // the compute stream has recorded that it is done with it: the same results.  ARCHI_PREFILL_ISSUER=0: inline.
         double iss_ms = 0;
         int64_t iss_streamed = 0, iss_dma = 0;
         IssueCtx c_ctx{&m, &lay0, &iss_ms, &iss_streamed, &iss_dma};
@@ -497,8 +498,8 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
             O::core_progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             O::core_progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
             const core_LayerView v(*m.wt, l);
-            // STRATA_KVA: `kva_layer` means this layer's output has no consumer left for this chunk, so only its
-            // state advances; `kva_state_only` is the default form, STRATA_KVA_SKIP=moe runs the attention half
+            // ARCHI_KVA: `kva_layer` means this layer's output has no consumer left for this chunk, so only its
+            // state advances; `kva_state_only` is the default form, ARCHI_KVA_SKIP=moe runs the attention half
             // in full and skips only the MoE half
             const bool kva_layer = kvp.skips_layer(kva_approx, l, O::core_is_qsa_layer(g, l));
             const bool kva_moe_only = kva_layer && kva.skip == KvaConfig::Skip::Moe;
@@ -582,20 +583,20 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                 // recomputes them from R)
                 if (!normed) O::gr_norm_rs(m.R, (const float*) wn->data, O::EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo);
                 normed = false;
-                // STRATA_HC_Q8 with the BF16 copies dropped: each from its Q8_0 copy, dequantized on m.cs
+                // ARCHI_HC_Q8 with the BF16 copies dropped: each from its Q8_0 copy, dequantized on m.cs
                 core_WeightRef wdv = *wd, wuv = *wu;
                 if (wd->data == nullptr) wdv.data = O::core_hc_bf16_view(wd, 0, m.cs);
                 if (wu->data == nullptr) wuv.data = O::core_hc_bf16_view(wu, 1, m.cs);
                 if (!O::bf16_proj(m.gemm, &wdv, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo)) return false;
-                // STRATA_PREFILL_HC_OWN (default 1): silu and mix of the read from own/kernels/hc_mix_silu.hpp (0: the
-                // engine's O::gr_silu / O::gr_mix_r).  STRATA_HC_MIXED32_SKIP (M8-2: default 1, =0 turns it off): the FP32 'mixed' is not written in
+                // ARCHI_PREFILL_HC_OWN (default 1): silu and mix of the read from own/kernels/hc_mix_silu.hpp (0: the
+                // engine's O::gr_silu / O::gr_mix_r).  ARCHI_HC_MIXED32_SKIP (M8-2: default 1, =0 turns it off): the FP32 'mixed' is not written in
                 // the attention half (only the MoE half reads m.mixed)
-                static const bool hc_own = [] { const char* e = std::getenv("STRATA_PREFILL_HC_OWN"); return e == nullptr || e[0] != '0'; }();
-                static const bool mixed32_skip = [] { const char* e = std::getenv("STRATA_HC_MIXED32_SKIP"); return e == nullptr || e[0] == '\0' || e[0] != '0'; }();
+                static const bool hc_own = [] { const char* e = archi::env::get("ARCHI_PREFILL_HC_OWN"); return e == nullptr || e[0] != '0'; }();
+                static const bool mixed32_skip = [] { const char* e = archi::env::get("ARCHI_HC_MIXED32_SKIP"); return e == nullptr || e[0] == '\0' || e[0] != '0'; }();
                 float* const mixed_arg = (mixed32_skip && half == 0) ? nullptr : m.mixed;
                 if (hc_own) O::own_hc_silu(O::core_runtime().stream(m.cs), m.lo, m.lo16, T, m.lo16_lo);
                 else O::gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
-                // STRATA_PREFILL_HC_FUSED (default 1): the up product and the mix in one own kernel, when every condition
+                // ARCHI_PREFILL_HC_FUSED (default 1): the up product and the mix in one own kernel, when every condition
                 // holds and the kernel reports it was submitted (else this half takes the path below, as P28)
                 bool hc_fused_done = false;
                 {
@@ -624,8 +625,8 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                 if (!hc_fused_done && !O::bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T, su, err, 0, m.lo16_lo)) return false;
                 if (!O::bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo)) return false;
                 if (hc_fused_done) {
-                    // STRATA_HC_FUSED_CHECK=1 (default 0): only here, in the branch where the fused call ran
-                    static const bool hcf_check = O::hcf_env_flag("STRATA_HC_FUSED_CHECK", false);
+                    // ARCHI_HC_FUSED_CHECK=1 (default 0): only here, in the branch where the fused call ran
+                    static const bool hcf_check = O::hcf_env_flag("ARCHI_HC_FUSED_CHECK", false);
                     if (hcf_check && l < O::kHcfMaxLayers) {
                         auto& cq = O::core_runtime().stream(m.cs);
                         if (!O::bf16_proj(m.gemm, &wuv, m.lo16, m.gated, T, su, err, 0, m.lo16_lo)) return false;
@@ -746,9 +747,9 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     const k_QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_bf16};
                     pt.mark(O::kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
-                    // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
+                    // the queries below read it only after the whole chunk is appended). ARCHI_INDEXER_PER_TOKEN=1: the old
                     try {
-                        static const bool per_token = std::getenv("STRATA_INDEXER_PER_TOKEN") != nullptr;
+                        static const bool per_token = archi::env::get("ARCHI_INDEXER_PER_TOKEN") != nullptr;
                         if (!per_token) {
                             O::k_native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
                                                                              O::EPS, ib, s, st.max_cells,
@@ -779,8 +780,8 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * O::k_kStepCount +
                                                                                 O::k_kStepNBid)] + 1;
-                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise); STRATA_SELECT_OLD=1: the warp kernel
-                        static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise); ARCHI_SELECT_OLD=1: the warp kernel
+                        static const bool old_sel = archi::env::get("ARCHI_SELECT_OLD") != nullptr;
                         if (old_sel || !O::k_qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                              m.cs, active, st.idx_pooled_bf16))
@@ -789,9 +790,9 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         O::k_qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs);
                     }
-                    // STRATA_SEL_OVERLAP (debug, O::D-1's question): how much do neighbouring queries' selections share?
+                    // ARCHI_SEL_OVERLAP (debug, O::D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
-                    if (static const bool ovl = std::getenv("STRATA_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
+                    if (static const bool ovl = archi::env::get("ARCHI_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
                         std::vector<int32_t> ids((size_t) (T * m.cap));
                         O::gpu_copy_async(ids.data(), m.sel_ids, ids.size() * 4, m.cs);
                         O::gpu_stream_sync(m.cs);
@@ -809,11 +810,11 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         std::fprintf(stderr, "architec prefill: selection overlap at %lld: 16-query tiles read %.1f%% of the "
                                              "cells one query at a time does\n", (long long) p0, sum_w > 0 ? 100.0 * sum_u / sum_w : 0.0);
                     }
-                    // STRATA_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming
+                    // ARCHI_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming
                     // design's last question). Every query is selected again from the pooled keys and `dead` rounded
                     // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
                     // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
-                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk) {
+                    if (static const bool f16chk = archi::env::get("ARCHI_IDX_FP16_CHECK") != nullptr; f16chk) {
                         auto& dbg = O::f16_dbg();
                         float *&pooled16 = dbg.pooled16, *&dead16 = dbg.dead16;
                         int32_t*& ids16 = dbg.ids16;
@@ -824,7 +825,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                             (!O::gpu_alloc_device((void**) &pooled16, (size_t) rows * s.idx_dim * 4) ||
                              !O::gpu_alloc_device((void**) &dead16, (size_t) s.idx_dim * 4) ||
                              !O::gpu_alloc_device((void**) &ids16, (size_t) (m.T * m.cap) * 4))) {
-                            err = "STRATA_IDX_FP16_CHECK: no room for its buffers";
+                            err = "ARCHI_IDX_FP16_CHECK: no room for its buffers";
                             return false;
                         }
                         O::round_f16(st.idx_pooled, pooled16, rows * s.idx_dim, m.cs);
@@ -857,12 +858,12 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                                                  "where the selection is sparse, %.4f%% of cells shared (%lld queries)\n",
                                          same, queries, cells > 0 ? 100.0 * shared / cells : 100.0, sel_queries);
                     }
-                    // STRATA_QSA_DUMP=<file>: append every QSA layer's selected cells for the prompt's last
-                    // STRATA_QSA_DUMP_LAST (4096) positions - records of int32 {qsa layer, pos0, T, cap} + T*cap cells,
+                    // ARCHI_QSA_DUMP=<file>: append every QSA layer's selected cells for the prompt's last
+                    // ARCHI_QSA_DUMP_LAST (4096) positions - records of int32 {qsa layer, pos0, T, cap} + T*cap cells,
                     // for tools/qsa_locality.py (how local the sparse attention's reads are: the KV-streaming question)
-                    if (static const char* dump = std::getenv("STRATA_QSA_DUMP"); dump != nullptr) {
-                        static const long long last = std::getenv("STRATA_QSA_DUMP_LAST")
-                                                          ? std::strtoll(std::getenv("STRATA_QSA_DUMP_LAST"), nullptr, 10) : 4096;
+                    if (static const char* dump = archi::env::get("ARCHI_QSA_DUMP"); dump != nullptr) {
+                        static const long long last = archi::env::get("ARCHI_QSA_DUMP_LAST")
+                                                          ? std::strtoll(archi::env::get("ARCHI_QSA_DUMP_LAST"), nullptr, 10) : 4096;
                         if (p0 + T > pos0 + n - last) {
                             std::vector<int32_t> h((size_t) (T * m.cap));
                             O::gpu_copy_async(h.data(), m.sel_ids, h.size() * 4, m.cs);
@@ -880,8 +881,8 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     pt.mark(O::kPfQsaAttn, cs);
                     // perf-review O::D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
                     // accuracy but not bitwise (qsa_prompt_attn.hpp). The pools it has no kernel for on this device,
-                    // or STRATA_PROMPT_ATTN_OLD=1: the decode kernel, 32 queries at a time
-                    static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
+                    // or ARCHI_PROMPT_ATTN_OLD=1: the decode kernel, 32 queries at a time
+                    static const bool old_attn = archi::env::get("ARCHI_PROMPT_ATTN_OLD") != nullptr;
                     if (old_attn || !O::k_qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                             m.attn, T, m.cs))
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
@@ -903,7 +904,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                                           *wsu = O::need(v, "ffn_up_shexp.weight", err),
                                           *wsd = O::need(v, "ffn_down_shexp.weight", err);
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
-                    // ArcHitecture M5-3b (STRATA_GPU_GROUP_OWN, default 1): the grouping's histogram on the GPU and its counts
+                    // ArcHitecture M5-3b (ARCHI_GPU_GROUP_OWN, default 1): the grouping's histogram on the GPU and its counts
                     // alone to the host; the shared expert runs while the host waits for them (no stream_sync, no ids D2H).
                     // The workspace and event are made on first use; a failure keeps the host path for good.
                     bool use_gpu_group = O::u_gpu_group_own_on() && stream_all && !helper_ && m.g->n_expert == O::kPrefillGroupExperts;
@@ -951,7 +952,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                                      lay_c.native && !lay_c.fmt.empty();
                     // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                     // nothing left (upstream 04dbe561, 0.1.41 report: tight RAM, chats failing).  A buffer that cannot be
-                    // had ends the share for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0
+                    // had ends the share for this engine - the GPU takes every expert, as with ARCHI_PREFILL_CPU_SHARE=0
                     // - instead of failing the request.
                     auto cpu_share_off = [&](const char* what) {
                         m.cpu_dead = true;
@@ -968,10 +969,10 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     // g / (c + g) cannot see, as both sides are measured with the share on.  The first eligible layers
                     // alternate, without first, until CPU_MIN_RATIOS ratios are in; then the cheaper arm, and every
                     // CPU_PROBE-th layer the other one (a prime: the probes move across the layers from one chunk to the
-                    // next), so both stay measured.  Opt-in (STRATA_PREFILL_CPU_GATE=1): the arms without the share cost
+                    // next), so both stay measured.  Opt-in (ARCHI_PREFILL_CPU_GATE=1): the arms without the share cost
                     // more than the gate saved on XeStrata's GPUs, 1K IQ3_XXS prompts 844 -> 833 tok/s on a B70 and
                     // 296 -> 283 on an RTX 4070 (2026-10-11, four interleaved rounds).
-                    static const bool cpu_gate_on = [] { const char* e = std::getenv("STRATA_PREFILL_CPU_GATE"); return e != nullptr && e[0] == '1'; }();
+                    static const bool cpu_gate_on = [] { const char* e = archi::env::get("ARCHI_PREFILL_CPU_GATE"); return e != nullptr && e[0] == '1'; }();
                     if (cpu_maybe && O::cpu_share_env() < 0.0 && cpu_gate_on) {
                         const ppl::CpuShareController::Arm arm = m.cpu_ctl.pick_arm(l);
                         cpu_arm = arm.share;
@@ -1032,8 +1033,8 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                         float w_ms = 0;
                         if (O::gpu_event_elapsed_ms(&w_ms, m.cpu_wall[(size_t) 2 * m.cpu_ctl.pend_set], m.cpu_wall[(size_t) 2 * m.cpu_ctl.pend_set + 1])) {
                             const double w = m.cpu_ctl.on_wall(w_ms);
-                            // debug: STRATA_DBG_CPU_GATE=1 prints each reading and what the next layers do
-                            if (static const bool dbg = std::getenv("STRATA_DBG_CPU_GATE") != nullptr; dbg)
+                            // debug: ARCHI_DBG_CPU_GATE=1 prints each reading and what the next layers do
+                            if (static const bool dbg = archi::env::get("ARCHI_DBG_CPU_GATE") != nullptr; dbg)
                                 std::fprintf(stderr, "cpu gate: layer %d %s, %lld non-resident, %.2f ms (%.4f a expert) -> %s\n",
                                              m.cpu_ctl.pend_l, m.cpu_ctl.pend_wall == 2 ? "shared" : "not shared",
                                              (long long) m.cpu_ctl.pend_wall_n, w_ms, w, m.cpu_ctl.cpu_gate ? "share" : "do not share");
@@ -1115,9 +1116,9 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     // memory to the same FP16 values: the same bits as dequantizing and multiplying, without writing
                     // 9.4 MiB an expert; more rows than one work-group's would decode the weights again per group).
                     // The rows are laid out in this order, so the others' groups stay contiguous.
-                    // STRATA_PREFILL_FUSED=0: every expert dequantized.
+                    // ARCHI_PREFILL_FUSED=0: every expert dequantized.
                     static const bool fused_on = [] {
-                        const char* v = std::getenv("STRATA_PREFILL_FUSED");
+                        const char* v = archi::env::get("ARCHI_PREFILL_FUSED");
                         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
                     }();
                     const kcpu_NativeFmt* ffmt = lay.native ? &lay.fmt[(size_t) l] : nullptr;
@@ -1129,13 +1130,13 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     auto fusable = [&](int32_t e) {
                         return fuse_res && m.cnt[(size_t) e] <= O::k_kIqGemmTileRows && resident[e];   // (fuse_res: a cache)
                     };
-                    // upstream 62fc7c8a (STRATA_MMQ_GROUP_SORT): an MMQ group's launch covers its largest expert's
+                    // upstream 62fc7c8a (ARCHI_MMQ_GROUP_SORT): an MMQ group's launch covers its largest expert's
                     // rows (max_rows), so a layer whose GPU experts are all resident takes them in falling row count:
                     // the groups' padding shrinks.  XeStrata's int8 products give each row the same bits whatever its
                     // group-mates (no stream-k split), so the order changes no answer.  The streamed walk reads its
-                    // entries in id order: only a layer with nothing streamed.  STRATA_MMQ_GROUP_SORT=0: id order.
+                    // entries in id order: only a layer with nothing streamed.  ARCHI_MMQ_GROUP_SORT=0: id order.
                     static const bool group_sort = [] {
-                        const char* v = std::getenv("STRATA_MMQ_GROUP_SORT");
+                        const char* v = archi::env::get("ARCHI_MMQ_GROUP_SORT");
                         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
                     }();
                     // the GPU's experts in launch order (fusable first), the rows' offsets (GPU, CPU's block, helper's last)
@@ -1465,9 +1466,9 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                     // e8de49eb): a wait, a gather and a mark an expert were three submissions each, and the RTX 4070's
                     // copy engine stood idle behind them.  Its slots go back to the issuer only then; a skipped ring
                     // entry first flushes the open group (`flush`), so at most a group's entries are held back.
-                    // STRATA_PREFILL_GROUP_GATHER=0: one wait, gather and mark an expert.
+                    // ARCHI_PREFILL_GROUP_GATHER=0: one wait, gather and mark an expert.
                     static const bool group_env = [] {
-                        const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
+                        const char* v = archi::env::get("ARCHI_PREFILL_GROUP_GATHER");
                         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
                     }();
                     const bool group_gather = group_env && stream_all && use_mmq && !mmq_direct;
@@ -1509,7 +1510,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                     // wait for it once, not each copy for its own (upstream 653f0113's grouped staged walk); -1: none yet
                     int grp_last_copy = -1;
                     int64_t grp_rows_last = 0;   // the rows of the last int8 group (GU and H hold that group's)
-                    // ArcHitecture P23-2d / P31-1: STRATA_PF_DQ_GROUP (default 1 since P31; 0 = the per-expert path; read once).  The FP16 native path's per-expert
+                    // ArcHitecture P23-2d / P31-1: ARCHI_PF_DQ_GROUP (default 1 since P31; 0 = the per-expert path; read once).  The FP16 native path's per-expert
                     // wait / launch / slot release was host-issue bound (P23-2c: ~118 us host vs ~23 us kernel).  In this
                     // mode compute() only RECORDS an expert's blob pointer and ring slot; `dq_flush` then waits once on the
                     // group's last copy (the copy queue is in order), expands the gathered experts in ONE launch
@@ -1521,13 +1522,13 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                     // k can be issued only while k < consumed + ring.  Before waiting for an entry with k >= consumed + ring
                     // the open group is flushed early (the launch of what is gathered, the GEMMs still wait for the full
                     // group), and a skipped (not routed) entry flushes too, because consumed must advance in order.
-                    static const bool dqg_env = O::hcf_env_flag("STRATA_PF_DQ_GROUP", true);
+                    static const bool dqg_env = O::hcf_env_flag("ARCHI_PF_DQ_GROUP", true);
                     static const int dqg_var = [] {
-                        const char* v = std::getenv("STRATA_PF_DQ_GROUP_VAR");
+                        const char* v = archi::env::get("ARCHI_PF_DQ_GROUP_VAR");
                         const long x = v ? std::strtol(v, nullptr, 10) : 1;   // P31-1: default variant 1 (P23-2d B1)
                         return (int) (x == 0 ? 0 : 1);
                     }();
-                    static const bool dqg_check = O::hcf_env_flag("STRATA_PF_DQ_GROUP_CHECK", false);   // P31-1
+                    static const bool dqg_check = O::hcf_env_flag("ARCHI_PF_DQ_GROUP_CHECK", false);   // P31-1
                     // P31-1b: DQG_CHECK lines per layer (cap 32 = two groups a layer; the token chunks of a layer each run the
                     // check, so a process-wide cap was used up by the first layers, AD-383)
                     static std::atomic<int> dqg_check_lines[256] = {};
@@ -1538,7 +1539,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                         std::fprintf(stderr, "DQG_CHECK_LAYERS n=%d cap=32 fmt=%s\n", (int) lay.fmt.size(), fl.c_str());
                     }
                     static const bool dq_fused_g = [] {
-                        const char* v = std::getenv("STRATA_PF_DQ_FUSED");
+                        const char* v = archi::env::get("ARCHI_PF_DQ_FUSED");
                         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
                     }();
                     bool dqg_on = dqg_env && dq_fused_g && stream_all && !use_mmq && lay.native && nf <= order.size();
@@ -1549,7 +1550,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                         std::atomic<bool>& dqg_said = O::once_flag(4);
                         if (stream_all && !use_mmq && lay.native && !dqg_said.exchange(true))
                             std::fprintf(stderr, "architec: prefill dequant group (own) %s (var %d)%s\n", dqg_on ? "on" : "off", dqg_var,
-                                         dqg_env ? (dq_fused_g ? "" : " (STRATA_PF_DQ_FUSED=0)") : " (STRATA_PF_DQ_GROUP=0)");
+                                         dqg_env ? (dq_fused_g ? "" : " (ARCHI_PF_DQ_FUSED=0)") : " (ARCHI_PF_DQ_GROUP=0)");
                     }
                     size_t dqg_cur = 0;               // this layer's cursor into m.dqg_ptrs
                     int dqg_n = 0, dqg_q0 = 0;        // experts gathered, and the first one's slot in dq_gu / dq_d
@@ -1576,7 +1577,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                                                                            b + f.down_off, d0 + (int64_t) i * O::D_ELEMS, m.cs);
                                 }
                             } else if (dqg_check && dqg_q0 == 0 && l < 256 && dqg_check_lines[l].load() < 32) {
-                                // P31-1: STRATA_PF_DQ_GROUP_CHECK=1 (default 0; slot check arm only).  The layer's first group:
+                                // P31-1: ARCHI_PF_DQ_GROUP_CHECK=1 (default 0; slot check arm only).  The layer's first group:
                                 // each slot against the engine's one-expert iq_dequant_expert_f16 of the same blob, compared
                                 // half by half on the host (one sync per expert; slow, so not for production).  At most 32 lines a layer.
                                 static uint16_t *ref_gu = nullptr, *ref_d = nullptr, *h_a = nullptr, *h_b = nullptr;
@@ -1702,16 +1703,16 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                         } else if (lay.native) {
                             // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                             const auto& f = lay.fmt[(size_t) l];
-                            // STRATA_PF_DQ_FUSED=0: the two launches (upstream 75109596 fused them)
+                            // ARCHI_PF_DQ_FUSED=0: the two launches (upstream 75109596 fused them)
                             static const bool dq_fused = [] {
-                                const char* v = std::getenv("STRATA_PF_DQ_FUSED");
+                                const char* v = archi::env::get("ARCHI_PF_DQ_FUSED");
                                 return v == nullptr || std::strtol(v, nullptr, 10) != 0;
                             }();
                             // ArcHitecture P23-2: own/'s one-launch dequantizer where it takes the pair.  Default on since M5-2
-                            // (STRATA_PF_DQ_OWN=0 or the master switch STRATA_M52_OWN=0: off)
+                            // (ARCHI_PF_DQ_OWN=0 or the master switch ARCHI_M52_OWN=0: off)
                             static const bool dq_own = [] {
-                                const char* m = std::getenv("STRATA_M52_OWN");
-                                const char* v = std::getenv("STRATA_PF_DQ_OWN");
+                                const char* m = archi::env::get("ARCHI_M52_OWN");
+                                const char* v = archi::env::get("ARCHI_PF_DQ_OWN");
                                 return !(m != nullptr && m[0] == '0') && !(v != nullptr && v[0] == '0');
                             }();
                             if (dq_fused && dq_own &&
@@ -1847,7 +1848,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                         stats_.experts_cpu += n_cpu;
                         if (static bool said = false; !said) {
                             said = true;
-                            std::fprintf(stderr, "architec: STRATA_PREFILL_CPU_SHARE: the CPU pool computes %lld of a layer's "
+                            std::fprintf(stderr, "architec: ARCHI_PREFILL_CPU_SHARE: the CPU pool computes %lld of a layer's "
                                          "%lld streamed experts (share %.2f)\n", (long long) n_cpu, (long long) n_stream,
                                          stats_.cpu_share);
                         }
@@ -1858,8 +1859,8 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                         m.cpu_ctl.note_wall(cpu_set, cpu_arm, l, n_stream);
                     }
                     O::moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
-                    // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
-                    if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {
+                    // debug: ARCHI_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
+                    if (static const bool dbg = archi::env::get("ARCHI_DBG_NAN") != nullptr; dbg) {
                         O::gpu_stream_sync(m.cs);
                         auto bad = [&](const float* d, int64_t n) {
                             std::vector<float> h((size_t) n);
@@ -1889,9 +1890,9 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                 const int64_t nl = half == 0 ? l : l + 1;
                 pt.mark(O::kPfHcWrite, cs);   // (after layer 0's: the wait for the PLE rows, ple_land)
                 // a steered layer's write, vector and next norm as one pass too (upstream 6448f0f7; the same bits);
-                // STRATA_CVEC_FUSE=0: O::gr_write, cvec_apply, then the next half's own norm
+                // ARCHI_CVEC_FUSE=0: O::gr_write, cvec_apply, then the next half's own norm
                 static const bool cvec_fuse = [] {
-                    const char* e = std::getenv("STRATA_CVEC_FUSE");
+                    const char* e = archi::env::get("ARCHI_CVEC_FUSE");
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
                 const bool steered = half == 1 && O::k_cvec().covers(l);
@@ -1941,7 +1942,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
         stats_.tokens += T;
         O::core_progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         if (std::any_of(hcf_seen.begin(), hcf_seen.end(), [](uint8_t b) { return b != 0; })) {
-            // STRATA_HC_FUSED_CHECK: one read of the counters for the whole chunk (this host wait exists only in the check)
+            // ARCHI_HC_FUSED_CHECK: one read of the counters for the whole chunk (this host wait exists only in the check)
             auto& cq = O::core_runtime().stream(m.cs);
             uint32_t* ctr = O::hcf_counters(cq);
             std::vector<uint32_t> host((size_t) O::kHcfMaxLayers * 6, 0u);
@@ -1958,7 +1959,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
             cq.memset(ctr, 0, host.size() * sizeof(uint32_t)).wait();
         }
         if (std::any_of(hcw_seen.begin(), hcw_seen.end(), [](uint8_t b) { return b != 0; })) {
-            // STRATA_HCW_OWN_CHECK: one read of the counters for the whole chunk (this host wait exists only in the check)
+            // ARCHI_HCW_OWN_CHECK: one read of the counters for the whole chunk (this host wait exists only in the check)
             auto& cq = O::core_runtime().stream(m.cs);
             std::vector<uint32_t> host((size_t) O::kHcfMaxLayers * 2 * O::kHcwOuts, 0u);
             cq.wait();
@@ -1987,7 +1988,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
             float* h = m.hand[hand_buf];
             const int hp = m.hand_pieces;
             if (hp > 0) {
-                // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
+                // ARCHI_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
                 // state on_stage_chunk saves, the error check), the next stage's uploads for the pieces' events
                 bool ok = O::gpu_event_record(m.hand_done[hand_buf], m.cs);
                 for (int i = 0; ok && i < hp; ++i) {
@@ -2016,7 +2017,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
             hand_buf ^= 1;
             continue;   // the last stage reports the chunk (on_chunk)
         }
-        if (const char* dump = std::getenv("STRATA_PREFILL_DUMP_R")) {   // debug: the final residuals, every 64th
+        if (const char* dump = archi::env::get("ARCHI_PREFILL_DUMP_R")) {   // debug: the final residuals, every 64th
             O::gpu_stream_sync(m.cs);                                  // position (A/B quality of this path)
             if (std::FILE* f = std::fopen(dump, c0 == 0 ? "wb" : "ab")) {
                 std::vector<float> row((size_t) O::D);
@@ -2029,7 +2030,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                 std::fclose(f);
             }
         }
-        if (const char* dump = std::getenv("STRATA_PREFILL_DUMP_R_ALL")) {
+        if (const char* dump = archi::env::get("ARCHI_PREFILL_DUMP_R_ALL")) {
             // draft-layer distillation data (opt-in, upstream 48d10a49): every position's final multi-stream residual
             // as BF16 (round-to-nearest-even), rows in position order, appended across chunks and requests:
             // [n][hc*n_embd]
@@ -2071,7 +2072,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
         err = "prefill: the expert source could not copy a blob";
         return false;
     }
-    // STRATA_KVA (observability): what the read did, or why a run configured for KVA fell back completely —
+    // ARCHI_KVA (observability): what the read did, or why a run configured for KVA fell back completely —
     // an operator must be able to tell an approximate read from an exact one in the log.
     if (kva_run) {
         const char* mode = kva.skip == KvaConfig::Skip::Moe ? "moe-skip" : "identity";
@@ -2089,7 +2090,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                 std::fprintf(stderr, "architec prefill: KVA: the late layers (%lld and up) hold approximated cells for "
                                      "the first %lld positions of this prompt; a follow-up turn that continues from "
                                      "this state reads its new tokens exactly on top of them (nothing is approximated "
-                                     "twice); STRATA_KVA=0 reads every prompt exactly\n",
+                                     "twice); ARCHI_KVA=0 reads every prompt exactly\n",
                              (long long) kva_split, (long long) kva_positions);
         }
     } else if (kva.on && (kva.explicit_on || (n >= kva.min_prompt && !kva_routine && kva_eng.blocked.empty()))) {
@@ -2097,7 +2098,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
         // or an operator cannot tell it apart from a run where the feature was never asked for.
         if (kva_why_not == O::kKvaShapeReason)
             std::fprintf(stderr, "architec prefill: KVA configured but NOT applied: this model's shape (%lld layers, %lld experts) "
-                                 "is not one KVA was measured on (STRATA_KVA_ANY_MODEL=1 allows it)\n",
+                                 "is not one KVA was measured on (ARCHI_KVA_ANY_MODEL=1 allows it)\n",
                          (long long) g.n_layers, (long long) g.n_expert);
         else
             std::fprintf(stderr, "architec prefill: KVA configured but NOT applied: %s (prompt %lld positions, "
@@ -2108,7 +2109,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
     if (next_ != nullptr && !next_->wait(err)) return false;
     ss.ple_prev[0] = prev[0];
     ss.ple_prev[1] = prev[1];
-    if (std::getenv("STRATA_DBG_NAN") != nullptr) {   // debug: the state the prompt leaves for the token path
+    if (archi::env::get("ARCHI_DBG_NAN") != nullptr) {   // debug: the state the prompt leaves for the token path
         O::gpu_stream_sync(m.cs);
         auto bad = [&](const float* d, int64_t n) {
             std::vector<float> h((size_t) n);
@@ -2126,7 +2127,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
         bad(ss.gdn_state, (int64_t) 64 * 1024);
         std::fprintf(stderr, "\n");
     }
-    if (hcf_lines > 0 || O::hcf_env_flag("STRATA_HC_FUSED_CHECK", false))
+    if (hcf_lines > 0 || O::hcf_env_flag("ARCHI_HC_FUSED_CHECK", false))
         std::fprintf(stderr, "HCF_CHECK_DONE n=%ld\n", hcf_lines);
     if (hcw_lines > 0 || hcw_check)
         std::fprintf(stderr, "HCW_CHECK_DONE n=%ld\n", hcw_lines);
@@ -2154,7 +2155,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                              "(the timing's own cost, charged to 'host grouping'), the grouping %.0f ms\n",
                      host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple, host_route_ms, host_fold_ms, host_group_ms);
     }
-    if (std::getenv("STRATA_STATE_HASH_GDN") != nullptr) {   // debug: the GDN states as the prompt path leaves them
+    if (archi::env::get("ARCHI_STATE_HASH_GDN") != nullptr) {   // debug: the GDN states as the prompt path leaves them
         O::gpu_stream_sync(m.cs);
         std::vector<uint8_t> b((size_t) gdn_floats * 4);
         std::string line;
@@ -2179,33 +2180,33 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
 // ======================================================================================================================
 
 // ---- switches (host only) ---------------------------------------------------------------------------------------------
-// STRATA_TEST_PAGEABLE=1 (upstream cfe09ab5) makes every pinned host allocation with a pageable fallback in
+// ARCHI_TEST_PAGEABLE=1 (upstream cfe09ab5) makes every pinned host allocation with a pageable fallback in
 // Prefill::init fail, so the fallbacks (what a container's memlock limit forces) run on a PC that can pin - for ASan /
 // MALLOC_CHECK_=3 runs.
 // #1454 (upstream 199fd1d5, 55dee8ed): `bo` shares `emb`'s storage (carve), which frees T * N floats per chunk.  The
 // planner keeps counting them by default, so the auto chunk and the borrowed cache slots (and with them the prompt
-// path's bits) stay as before; STRATA_EMB_REUSE_ACCOUNT=1 lets it use the saved bytes: a larger chunk or more borrowed
+// path's bits) stay as before; ARCHI_EMB_REUSE_ACCOUNT=1 lets it use the saved bytes: a larger chunk or more borrowed
 // slots where VRAM is the limit (upstream, RTX 3060, IQ3_XXS: chunk 6400 -> 6656, prompt +3.9%).
 inline bool env_off(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v != nullptr && std::strtol(v, nullptr, 10) == 0;
 }
 inline bool env_on(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v != nullptr && std::strtol(v, nullptr, 10) != 0;
 }
 inline bool emb_reuse_account() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_EMB_REUSE_ACCOUNT"); return v != nullptr && v[0] == '1'; }();
+    static const bool on = [] { const char* v = archi::env::get("ARCHI_EMB_REUSE_ACCOUNT"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 inline bool force_pageable() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_PAGEABLE"); return e != nullptr && e[0] == '1'; }();
+    static const bool v = [] { const char* e = archi::env::get("ARCHI_TEST_PAGEABLE"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
 // The streamed ring: 384 slots when (nearly) every streamed expert is DMA'd from pinned RAM - measured on Q2_0,
 // 8192-token chunks: 96 slots 1153 tok/s, 384 1294 (the next layer's experts arrive during its attention half) -
 // and 96 when a large share goes through host copies (IQ3_S on 64 GB, a third unpinned: 96 slots 1216, 256 1070 -
-// the host copies are the limit and the bigger ring only takes cache slots).  STRATA_PREFILL_RING overrides.
+// the host copies are the limit and the bigger ring only takes cache slots).  ARCHI_PREFILL_RING overrides.
 // On a card with little memory the ring takes at most an eighth of it (384 of IQ3_S's 2.7 MB blobs is 1 GiB, 3% of
 // a 32 GB card), so the prompt path's buffers do not crowd out the chunk.  From 8192-token chunks on, up to 512 as
 // long as the ring stays within kRingBigBytes (RTX 4070, IQ2_XS's 1.5 MB blobs, a 32K prompt in 8192-token chunks: 384
@@ -2215,29 +2216,29 @@ inline constexpr uint64_t kRingBigBytes = 800ull << 20;
 // ArcHitecture M6-W2: own/memory/prefill_stager_b70.hpp (MIT) - the ring rule for a 24 GiB+ card, the stager's deeper
 // pinned ring and the non-temporal host copy.  Each has an off switch (=0): the earlier behaviour.
 inline bool m6_env_on(const char* name) {
-    const char* e = std::getenv(name);
+    const char* e = archi::env::get(name);
     return e == nullptr || e[0] == '\0' || std::strtol(e, nullptr, 10) != 0;
 }
-inline bool m6_ring_own_on() { static const bool on = m6_env_on("STRATA_M6_RING_OWN"); return on; }
-inline bool m6_stager_own_on() { static const bool on = m6_env_on("STRATA_M6_STAGER_OWN"); return on; }
-inline bool m6_stager_nt_on() { static const bool on = m6_env_on("STRATA_M6_STAGER_NT"); return on; }
-inline int m6_ring_target(int ring_max) {   // STRATA_M6_RING_TARGET: 32..ring_max, default 384
+inline bool m6_ring_own_on() { static const bool on = m6_env_on("ARCHI_M6_RING_OWN"); return on; }
+inline bool m6_stager_own_on() { static const bool on = m6_env_on("ARCHI_M6_STAGER_OWN"); return on; }
+inline bool m6_stager_nt_on() { static const bool on = m6_env_on("ARCHI_M6_STAGER_NT"); return on; }
+inline int m6_ring_target(int ring_max) {   // ARCHI_M6_RING_TARGET: 32..ring_max, default 384
     static const int t = [ring_max] {
-        const char* e = std::getenv("STRATA_M6_RING_TARGET");
+        const char* e = archi::env::get("ARCHI_M6_RING_TARGET");
         const long v = (e != nullptr && e[0] != '\0') ? std::strtol(e, nullptr, 10) : 384;
         return (int) std::clamp<long>(v, 32, ring_max);
     }();
     return t;
 }
-// `dev_mem()`: the current device's memory (read once for each GPU by the caller), asked only when STRATA_PREFILL_RING is unset
+// `dev_mem()`: the current device's memory (read once for each GPU by the caller), asked only when ARCHI_PREFILL_RING is unset
 template <class MemFn>
 inline int ring_slots(size_t T, uint64_t blob_b, MemFn&& dev_mem, double pinned_share, int ring_override, int ring_max,
                       int64_t stream_all_min, int stage) {
-    const char* v = std::getenv("STRATA_PREFILL_RING");
+    const char* v = archi::env::get("ARCHI_PREFILL_RING");
     uint64_t mem = 0;
     if (!v) {
         mem = dev_mem();
-        if (m6_ring_own_on()) {   // STRATA_PREFILL_RING (explicit) stays first; the mem/8 cap is inside
+        if (m6_ring_own_on()) {   // ARCHI_PREFILL_RING (explicit) stays first; the mem/8 cap is inside
             const int r6 = psb::ring_slots_b70(T, blob_b, mem, pinned_share, ring_override, ring_max, m6_ring_target(ring_max));
             return (int64_t) T >= stream_all_min ? r6 : stage;
         }
@@ -2249,13 +2250,13 @@ inline int ring_slots(size_t T, uint64_t blob_b, MemFn&& dev_mem, double pinned_
     return (int64_t) T >= stream_all_min ? big : stage;
 }
 // The BF16-weight projections (hyper-connection, SSM alpha/beta, indexer, router, shared gate, PLE key/value) take
-// BF16 activations here and FP32 ones in decode.  STRATA_PREFILL_BF16X2 adds each activation's BF16 remainder as a
+// BF16 activations here and FP32 ones in decode.  ARCHI_PREFILL_BF16X2 adds each activation's BF16 remainder as a
 // second GEMM (Y = W.hi + W.lo, ~16 mantissa bits; upstream 61638c1, 4e0592b): a router that picks its top 10 from
 // the x decode would.  2 = all but the hyper-connection's; 1 = the hyper-connection's too (its activations are 10240
 // wide and its up projection writes as much: slower); 0 (the default: it changes the prompt path's numbers) = off.
 inline int bf16x2_mode() {
     static const int v = [] {
-        const char* e = std::getenv("STRATA_PREFILL_BF16X2");
+        const char* e = archi::env::get("ARCHI_PREFILL_BF16X2");
         return e != nullptr ? (int) std::strtol(e, nullptr, 10) : 0;
     }();
     return v;
@@ -2265,16 +2266,16 @@ inline bool bf16x2_hc() { return bf16x2_mode() == 1; }
 // A small card's prompt chunk is what its buffers leave room for, and every chunk streams the experts again (an
 // 8 GB RTX 4070 at a 64K prompt: 2048-token chunks, 291 tok/s against 1,066 with 12 GB).  Two places the buffers
 // overlap: the hyper-connection block's rows (xn16, lo, lo16, gated: written and read before a half's GDN, QSA or MoE
-// work starts, and xn16 again after it ends) live in the region that work uses (STRATA_PREFILL_HC_IN_REGION=0: their
+// work starts, and xn16 again after it ends) live in the region that work uses (ARCHI_PREFILL_HC_IN_REGION=0: their
 // own place); the FP16 experts' input rows (Xs) live in the upper half of their down outputs' rows (Dm), each group's
-// down written after its gate/up read them, the rows in ascending order (STRATA_PREFILL_XS_IN_DM=0: their own place).
-// ArcHitecture M5-3b: STRATA_GPU_GROUP_OWN (default 1): the MoE grouping on the GPU, overlapped with the shared expert;
-// STRATA_PREFILL_CROSS_CHUNK (default 1): one expert-stream issuer across the stream_all chunks of a run.  =0: the legacy paths.
-inline bool gpu_group_own_on() { static const bool v = !env_off("STRATA_GPU_GROUP_OWN"); return v; }
-inline bool cross_chunk_on() { static const bool v = !env_off("STRATA_PREFILL_CROSS_CHUNK"); return v; }
-inline bool hc_in_region() { static const bool v = !env_off("STRATA_PREFILL_HC_IN_REGION"); return v; }
-inline bool xs_in_dm() { static const bool v = !env_off("STRATA_PREFILL_XS_IN_DM"); return v; }
-// STRATA_PREFILL_CPU_SHARE (set_cpu_pool, upstream 978d3558, opt-in there): a chunk below STREAM_ALL_MIN hands the
+// down written after its gate/up read them, the rows in ascending order (ARCHI_PREFILL_XS_IN_DM=0: their own place).
+// ArcHitecture M5-3b: ARCHI_GPU_GROUP_OWN (default 1): the MoE grouping on the GPU, overlapped with the shared expert;
+// ARCHI_PREFILL_CROSS_CHUNK (default 1): one expert-stream issuer across the stream_all chunks of a run.  =0: the legacy paths.
+inline bool gpu_group_own_on() { static const bool v = !env_off("ARCHI_GPU_GROUP_OWN"); return v; }
+inline bool cross_chunk_on() { static const bool v = !env_off("ARCHI_PREFILL_CROSS_CHUNK"); return v; }
+inline bool hc_in_region() { static const bool v = !env_off("ARCHI_PREFILL_HC_IN_REGION"); return v; }
+inline bool xs_in_dm() { static const bool v = !env_off("ARCHI_PREFILL_XS_IN_DM"); return v; }
+// ARCHI_PREFILL_CPU_SHARE (set_cpu_pool, upstream 978d3558, opt-in there): a chunk below STREAM_ALL_MIN hands the
 // decode CPU pool - idle while a prompt is read - the non-resident experts few of its tokens route to, instead of
 // streaming them.  `auto` (the default here): the share measured (each layer's CPU time per expert and the GPU's per
 // streamed expert, events around its expert work read after the next layer's routing sync, as running means): the
@@ -2285,7 +2286,7 @@ inline bool xs_in_dm() { static const bool v = !env_off("STRATA_PREFILL_XS_IN_DM
 // greedy runs of one prompt parted (2026-10-16, an RTX 4070: logits up to 1.5 apart at the first generated token).
 inline double cpu_share_env(double fixed) {   // -1: measured; `fixed` is set_cpu_share's, read at the first call
     static const double v = [fixed] {
-        const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE");
+        const char* e = archi::env::get("ARCHI_PREFILL_CPU_SHARE");
         if (e == nullptr) return fixed;
         if (std::strcmp(e, "auto") == 0) return -1.0;
         return std::clamp(std::strtod(e, nullptr), 0.0, 1.0);
@@ -2297,7 +2298,7 @@ inline double cpu_share_env(double fixed) {   // -1: measured; `fixed` is set_cp
 // left the GPU without queued work while each ~2 MB memcpy ran (~15 s of a 32K prompt on IQ3_S).
 inline bool stager_sleep() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_STAGER_SLEEP");
+        const char* v = archi::env::get("ARCHI_STAGER_SLEEP");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     return on;
@@ -2308,47 +2309,47 @@ inline bool stager_sleep() {
 // so at least T).  Chunk-sized, GU/H/Hq took 0.69 GB of an 8192-token chunk's buffers and kept a 12 GB card
 // (RTX 4070) at that chunk for a 32K prompt; capped at a chunk's rows / 8 they take 0.1 GB.  Off where the
 // chunk-sized buffers fit: the smaller groups cost launches (B70, 1K: prefill 1167 -> 1039 tok/s), and a group's
-// tile shape rounds its sums, so the answer can differ from the uncapped run's.  STRATA_MMQ_GROUP_CAP=0 / 1: never /
+// tile shape rounds its sums, so the answer can differ from the uncapped run's.  ARCHI_MMQ_GROUP_CAP=0 / 1: never /
 // always.
 inline bool group_cap_on(bool g_group_cap) {
-    static const int env = [] { const char* v = std::getenv("STRATA_MMQ_GROUP_CAP"); return v == nullptr ? -1 : (*v != '0' ? 1 : 0); }();
+    static const int env = [] { const char* v = archi::env::get("ARCHI_MMQ_GROUP_CAP"); return v == nullptr ? -1 : (*v != '0' ? 1 : 0); }();
     return env < 0 ? g_group_cap : env != 0;
 }
 // The MMQ products read a resident expert where it is, in its cache slot, through a pointer table (upstream 7d9b50dc's
-// STRATA_MMQ_DIRECT; XeStrata's int8 products read no byte past a matrix, so no guard): it is no longer copied into
-// the group's buffer or ring slot first.  The same bytes are read, so the same answers.  STRATA_MMQ_TAB=0: copied, as
+// ARCHI_MMQ_DIRECT; XeStrata's int8 products read no byte past a matrix, so no guard): it is no longer copied into
+// the group's buffer or ring slot first.  The same bytes are read, so the same answers.  ARCHI_MMQ_TAB=0: copied, as
 // before.
 inline bool mmq_tab_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_MMQ_TAB");
+        const char* v = archi::env::get("ARCHI_MMQ_TAB");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     return on;
 }
-// STRATA_PREFILL_MMQ: 0 the FP16 path, 1 the int8 products in every layer that takes them; unset, each chunk's layer
+// ARCHI_PREFILL_MMQ: 0 the FP16 path, 1 the int8 products in every layer that takes them; unset, each chunk's layer
 // by its experts' rows against what this GPU measured (int8_rows_below).
 inline int mmq_env() {
-    const char* env = std::getenv("STRATA_PREFILL_MMQ");
+    const char* env = archi::env::get("ARCHI_PREFILL_MMQ");
     return env == nullptr || env[0] == '\0' ? -1 : (int) std::strtol(env, nullptr, 10);
 }
 template <class O> inline bool mmq_wanted() { return O::mmq_chosen() && mmq_env() != 0; }
-// ArcHitecture P29-2 (STRATA_PREFILL_HC_FUSED etc.): the hc read's up product and mix in one kernel.  The conditions that
+// ArcHitecture P29-2 (ARCHI_PREFILL_HC_FUSED etc.): the hc read's up product and mix in one kernel.  The conditions that
 // do not change between half-layers; `why` says what is missing (empty: on)
 inline bool hcf_env_flag(const char* name, bool dflt) {
-    const char* e = std::getenv(name);
+    const char* e = archi::env::get(name);
     return e == nullptr ? dflt : e[0] != '0';
 }
 template <class O> inline bool hcf_static_ok(bool hc_own, std::string& why) {
-    if (!hcf_env_flag("STRATA_PREFILL_HC_FUSED", true)) { why = "STRATA_PREFILL_HC_FUSED=0"; return false; }
-    if (!hc_own) { why = "STRATA_PREFILL_HC_OWN=0"; return false; }
-    if (bf16x2()) { why = "STRATA_PREFILL_BF16X2 is set"; return false; }
+    if (!hcf_env_flag("ARCHI_PREFILL_HC_FUSED", true)) { why = "ARCHI_PREFILL_HC_FUSED=0"; return false; }
+    if (!hc_own) { why = "ARCHI_PREFILL_HC_OWN=0"; return false; }
+    if (bf16x2()) { why = "ARCHI_PREFILL_BF16X2 is set"; return false; }
     if (!O::k_xmx_available(O::k_XmxType::bf16)) { why = "no bf16 XMX"; return false; }
     if (std::strncmp(O::Gemm::path(), "XeStrata", 8) != 0) { why = "the up product goes through oneMath"; return false; }
     why.clear();
     return true;
 }
 
-// ---- STRATA_PREFILL_TIMING=1: the prompt path's GPU time by phase -------------------------------------------------------
+// ---- ARCHI_PREFILL_TIMING=1: the prompt path's GPU time by phase -------------------------------------------------------
 // Events are recorded on the compute stream in order; the time between two consecutive marks is charged to the phase of
 // the first, so a gap where the GPU waits (for the host's expert grouping, or for an expert's copy) lands on the phase
 // that was waiting.  Events are reused: the marks are folded at every MoE layer's host sync, after which all of them have
@@ -2364,7 +2365,7 @@ inline constexpr const char* const kPfNames[kPfCount] = {"embed+steps", "hc read
                                         "gdn recurrence", "gdn out proj", "hc write"};
 template <class E>   // E: Event, Stream, event_create / event_record / event_elapsed_ms / event_destroy
 struct PfTimerT {
-    bool on = env_on("STRATA_PREFILL_TIMING");
+    bool on = env_on("ARCHI_PREFILL_TIMING");
     std::vector<typename E::Event*> ev;
     std::vector<int> ph;
     size_t used = 0;
@@ -2473,10 +2474,10 @@ template <class T> inline T* at(uint8_t* base, uint64_t off) {
     return base != nullptr && off != ppl::kNone ? reinterpret_cast<T*>(base + off) : nullptr;
 }
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
-// STRATA_KV_STAGE_OWN (A/B only): the staging pool gets its own allocation instead of borrowed expert slots, so a
+// ARCHI_KV_STAGE_OWN (A/B only): the staging pool gets its own allocation instead of borrowed expert slots, so a
 // streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
-inline bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
+inline bool stage_own() { static const bool v = archi::env::get("ARCHI_KV_STAGE_OWN") != nullptr; return v; }
 template <class O>
 inline typename O::k_QsaShapes qsa_shapes_of(const typename O::core_ModelGeometry& g) {
     typename O::k_QsaShapes s = O::k_qsa_real_shapes();
@@ -2701,7 +2702,7 @@ inline bool init(Impl& m, Stats* stats, int64_t& stage_lb, int64_t& stage_le, Li
             ok = ok && make(m.hand_done[b]);
             for (int i = 0; ok && i < O::handoff_pipe_pieces(); ++i) ok = make(m.hand_ev[b][i]);
         }
-        if (!ok) { err = "prefill: the layer split's hand-off events (STRATA_HANDOFF_PIPE)"; return false; }
+        if (!ok) { err = "prefill: the layer split's hand-off events (ARCHI_HANDOFF_PIPE)"; return false; }
         m.hand_pieces = O::handoff_pipe_pieces();
     }
     if (m.tok_dev == nullptr) {
@@ -2734,7 +2735,7 @@ inline bool init(Impl& m, Stats* stats, int64_t& stage_lb, int64_t& stage_le, Li
         m.stager_host->nt = m6_stager_nt_on();
         m.stager = std::make_unique<Stager>();
         const int hw = (int) std::thread::hardware_concurrency();
-        const char* stv = std::getenv("STRATA_STAGER_THREADS");   // D-5: the host copy threads of unpinned blobs
+        const char* stv = archi::env::get("ARCHI_STAGER_THREADS");   // D-5: the host copy threads of unpinned blobs
         // The GGUF read in place (the low-RAM mode): most of a chunk's blobs are page faults on the SSD, so the copies
         // need many reads in flight (upstream 361537b: 32 threads and a 128-deep ring, measured on an RTX 5070 / NVMe
         // PC).  Here as many threads as the CPU has, up to 32, and a ring 4 x as deep; every other source keeps
@@ -2748,7 +2749,7 @@ inline bool init(Impl& m, Stats* stats, int64_t& stage_lb, int64_t& stage_le, Li
         // ask the OS: the SSD profile only when fewer than 90% of a sample of the blobs' pages are resident (-1: it
         // cannot tell, keep it).
         if (files && !stv) {
-            const char* ev = std::getenv("STRATA_STAGER_SSD");   // 1 / 0: force the profile (A/B, support)
+            const char* ev = archi::env::get("ARCHI_STAGER_SSD");   // 1 / 0: force the profile (A/B, support)
             if (ev != nullptr && ev[0] != '\0') files = ev[0] != '0';
             else if (const double warm = src->cached_share(256); warm >= 0.9) {
                 files = false;
@@ -2758,10 +2759,10 @@ inline bool init(Impl& m, Stats* stats, int64_t& stage_lb, int64_t& stage_le, Li
         }
         const int threads = stv ? std::clamp((int) std::strtol(stv, nullptr, 10), 1, 32)
                           : files ? std::clamp(hw, 4, 32) : std::max(2, std::min(4, hw / 4));
-        if (files && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
-        // ArcHitecture M6-W2: the RAM profile's pinned ring 32 deep (STRATA_STAGER_RING and the SSD profile stay as they were);
-        // the thread count and STRATA_STAGER_SLEEP are untouched (M6-Diag: 12 threads + sleep 0 was slower)
-        if (!files && std::getenv("STRATA_STAGER_RING") == nullptr && m6_stager_own_on())
+        if (files && archi::env::get("ARCHI_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
+        // ArcHitecture M6-W2: the RAM profile's pinned ring 32 deep (ARCHI_STAGER_RING and the SSD profile stay as they were);
+        // the thread count and ARCHI_STAGER_SLEEP are untouched (M6-Diag: 12 threads + sleep 0 was slower)
+        if (!files && archi::env::get("ARCHI_STAGER_RING") == nullptr && m6_stager_own_on())
             m.stager->kRing = psb::stager_k_ring_b70(m.stager->kRing, files);
         {
             static std::atomic<bool> logged{false};
@@ -2914,7 +2915,7 @@ inline int64_t int8_rows_below(const typename O::kcpu_NativeFmt& f, size_t blob)
     using k_XmxType = typename O::k_XmxType;
     using mmq_Product = typename O::mmq_Product;
     // ArcHitecture M7-1 (B2): the Arc Pro B70 with the qwen4exp IQ3 pack has crossed at 362 rows an expert at every logged
-    // start; STRATA_PREFILL_MMQ (mmq_env) or another shape / device / STRATA_OWN_STARTUP_POLICY=0 runs the timing.
+    // start; ARCHI_PREFILL_MMQ (mmq_env) or another shape / device / ARCHI_OWN_STARTUP_POLICY=0 runs the timing.
     if (const auto pol = archi_own::b70_startup::mmq_int8_rows_below_policy(
             O::gpu_device_name(O::core_current_device()), f.gu_type, f.d_type, f.n_embd, f.n_ff, mmq_env() >= 0)) {
         std::fprintf(stderr, "architec: b70_startup_policy: experts' prompt products int8 below %lld [bench skipped]\n",
@@ -3037,7 +3038,7 @@ inline int64_t int8_rows_below(const typename O::kcpu_NativeFmt& f, size_t blob)
 }
 // Step 2b: which layers' experts go through MMQ (a native pack's layer whose two weight types it covers; a Strata
 // pack's experts keep the FP16 path), whether any layer keeps the FP16 path (a type MMQ lacks), and the largest
-// gate/up and down matrices a group buffer slot holds.  STRATA_PREFILL_MMQ=0: the FP16 path everywhere (the A/B).
+// gate/up and down matrices a group buffer slot holds.  ARCHI_PREFILL_MMQ=0: the FP16 path everywhere (the A/B).
 // The caller caches the plan per GPU (a layer split's stages can differ, and a stage that took the first GPU's plan
 // ran int8 products its own GPU lacks: B70 + RTX 4070, the 4070's prompt chunk stopped at its first layer).
 template <class O>
@@ -3156,22 +3157,22 @@ inline bool draft_kv(Impl& m, Mtp& mtp, const float* R_rows, const int32_t* next
         return false;
     };
     static const bool off = [] {
-        const char* v = std::getenv("STRATA_MTP_BATCH");
+        const char* v = archi::env::get("ARCHI_MTP_BATCH");
         return v != nullptr && v[0] == '0';
     }();
     // A ring (KV streaming: the drafter's window, page p in slot p % n_slots over a host copy) takes the same appends
     // with its own page table and host copy, as a streamed main layer does; the cells written are those the window can
-    // still reach (r0 below), which the ring holds, so no two of them share a slot.  STRATA_MTP_BATCH_RING=0: the
+    // still reach (r0 below), which the ring holds, so no two of them share a slot.  ARCHI_MTP_BATCH_RING=0: the
     // drafter's own pass for a ring (the A/B).
     static const bool ring_ok = [] {
-        const char* v = std::getenv("STRATA_MTP_BATCH_RING");
+        const char* v = archi::env::get("ARCHI_MTP_BATCH_RING");
         return v == nullptr || v[0] != '0';
     }();
     auto& st = mtp.kv_state_rw();
-    if (off) return decline("STRATA_MTP_BATCH=0");
+    if (off) return decline("ARCHI_MTP_BATCH=0");
     if (n <= 0 || m.g == nullptr || m.region == nullptr) return decline("no prompt scratch region on this path");
     if (st.kv_mode != 0 && !(st.kv_mode == 2 && ring_ok))
-        return decline(st.kv_mode == 2 ? "the drafter's K/V is a ring and STRATA_MTP_BATCH_RING=0"
+        return decline(st.kv_mode == 2 ? "the drafter's K/V is a ring and ARCHI_MTP_BATCH_RING=0"
                                        : "the drafter's K/V mode is not paged or a ring");
     if (mtp.device() != m.device) return decline("the drafter is on another device than this prompt path");
     const typename O::core_OnDevice on_device(m.device);
@@ -3229,7 +3230,7 @@ inline bool draft_kv(Impl& m, Mtp& mtp, const float* R_rows, const int32_t* next
     auto* Vc = (float*) carve((size_t) B * KV * 4);
     auto* tok = (int32_t*) carve((size_t) B * 4);
     if ((uint64_t) (q - m.region) > m.region_bytes) return decline("the batch buffers do not fit the scratch region");
-    static const bool timing = std::getenv("STRATA_DRAFT_TIMING") != nullptr;   // debug: where this pass's time goes
+    static const bool timing = archi::env::get("ARCHI_DRAFT_TIMING") != nullptr;   // debug: where this pass's time goes
     if (timing) O::gpu_stream_sync(m.cs);
     const auto ti0 = Clock::now();
     if (!mtp.idle(err)) return false;   // the drafter's own stream (its graph uploads) before this writes its K/V

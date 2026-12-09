@@ -1,5 +1,5 @@
 # Origin: own (ArcHitecture)
-"""Unit/integration tests for own.serve (stdlib unittest; dummy child processes stand in for strata / strata-vision)."""
+"""Unit/integration tests for own.serve (stdlib unittest; dummy child processes stand in for architec / architec-vision)."""
 import importlib.util
 import json
 import os
@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 
 from own.serve import chat_codec as cc
-from own.serve.engine_ipc import StrataEngine, sampling_keys
+from own.serve.engine_ipc import ArchitecEngine, StrataEngine, sampling_keys
 from own.serve.server import OwnServer, Service, conversation_save_args, learned_profile_args
 from own.serve.vision_ipc import ResidentVision, VisionUnavailableError
 from own.serve.winjob import ES_CONTINUOUS, ES_SYSTEM_REQUIRED, KeepAwake, WinJob
@@ -126,7 +126,7 @@ class Rig:
         self.vision_cmd = [sys.executable, "-I", str(self.d / "fake_vision.py")]
 
     def engine(self, **kw):
-        e = StrataEngine(self.engine_cmd, ["--max-context", "4096"], cwd=str(self.d), **kw)
+        e = ArchitecEngine(self.engine_cmd, ["--max-context", "4096"], cwd=str(self.d), **kw)
         return e.wait_ready(20)
 
     def cmds(self):
@@ -215,7 +215,7 @@ class TestCodec(unittest.TestCase):
         t = cc.ChatTemplateWrapper(None).render([{"role": "user", "content": "hi"}], None, True, True)
         self.assertTrue(t.endswith("assistant\n<think>\n"))
         self.assertEqual(sampling_keys({"temperature": 0.7, "top_k": 0, "repetition_penalty": 1.1, "seed": 5,
-                                        "strata_checkpoint": False}),
+                                        "architec_checkpoint": False}),
                          " temperature=0.7 top_k=64 penalty_repeat=1.1 penalty_last_n=64 seed=5 ckpt=0")
         self.assertEqual(sampling_keys({"temperature": 0, "top_p": 1}), "")
 
@@ -228,7 +228,7 @@ class TestCodec(unittest.TestCase):
             def decode(self, ids):
                 return ""
 
-        self.assertEqual(cc._StrataTok(DummyTok()).eos_ids, [248044, 248046])
+        self.assertEqual(cc._LegacyTok(DummyTok()).eos_ids, [248044, 248046])
 
 
 class TestIpc(unittest.TestCase):
@@ -267,7 +267,7 @@ class TestIpc(unittest.TestCase):
             "cwd": str(self.rig.d),
             "vision": {"exe": self.rig.vision_cmd, "mmproj": "mm.gguf", "model": "m.gguf", "gpu": False},
         }
-        svc = build_service(cfg, engine_kind="strata")
+        svc = build_service(cfg, engine_kind="architec")
         try:
             self.assertIn("--vision", svc.engine.cmd)
         finally:
@@ -354,6 +354,49 @@ class TestServer(ServerRig):
         except urllib.error.HTTPError as e:
             self.assertEqual(e.code, 400)
             e.close()
+
+
+class TestModelAliases(ServerRig):
+    def setUp(self):
+        super().setUp()
+        self.svc.model_name = "architec-ud-iq4-xs"
+
+    def _status(self, path):
+        try:
+            return 200, http_json(self.url + path)
+        except urllib.error.HTTPError as e:
+            e.close()
+            return e.code, None
+
+    def test_models_list_canonical_only(self):
+        for p in ("/v1/models", "/models"):
+            d = http_json(self.url + p)
+            self.assertEqual(d["data"], [{"id": "architec-ud-iq4-xs", "object": "model", "owned_by": "architecture"}])
+            self.assertNotIn("xe-strata", json.dumps(d))
+
+    def test_model_by_id_accepts_canonical_and_legacy(self):
+        card = {"id": "architec-ud-iq4-xs", "object": "model", "owned_by": "architecture"}
+        for p in ("/v1/models/architec-ud-iq4-xs", "/models/architec-ud-iq4-xs",
+                  "/v1/models/xe-strata-ud-iq4-xs", "/models/xe-strata-ud-iq4-xs"):
+            self.assertEqual(self._status(p), (200, card), p)
+        self.assertEqual(self._status("/v1/models/unknown-model")[0], 404)
+        self.assertEqual(self._status("/v1/models/xe-strata-iq3-s")[0], 404)
+
+    def test_chat_with_legacy_model_returns_canonical(self):
+        for m in ("xe-strata-ud-iq4-xs", "architec-ud-iq4-xs", None):
+            body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "temperature": 0}
+            if m:
+                body["model"] = m
+            r = http_json(self.url + "/v1/chat/completions", body)
+            self.assertEqual(r["model"], "architec-ud-iq4-xs")
+
+    def test_alias_helpers(self):
+        from own.serve.server import canonical_model_aliases, matches_model_id
+        self.assertEqual(canonical_model_aliases("architec-iq3-s"), ["xe-strata-iq3-s"])
+        self.assertEqual(canonical_model_aliases("xe-strata-iq3-s"), ["architec-iq3-s"])
+        self.assertEqual(canonical_model_aliases("default"), [])
+        self.assertTrue(matches_model_id("xe-strata-iq3-s", "architec-iq3-s"))
+        self.assertFalse(matches_model_id("xe-strata-gyro-m", "architec-iq3-s"))
 
 
 class TestKeepwarm(ServerRig):
@@ -925,16 +968,16 @@ class TestVisionRobustness(unittest.TestCase):
         for kind in ("architec", "strata"):
             svc = srvmod.build_service(cfg, engine_kind=kind)
             try:
-                self.assertIsInstance(svc.engine, StrataEngine)
+                self.assertIsInstance(svc.engine, ArchitecEngine)
                 self.assertEqual((svc.vision.cache_max, svc.vision.encode_timeout), (5, 12.0))
             finally:
                 svc.close()
         seen = []
         with mock.patch.object(srvmod, "build_service", side_effect=lambda cfg, kind, *a: seen.append(kind) or (_ for _ in ()).throw(SystemExit(0))):
-            for kind in ("architec", "strata", "mock"):
+            for argv in ([], ["--engine", "architec"], ["--engine", "strata"], ["--engine", "mock"]):
                 with self.assertRaises(SystemExit):
-                    srvmod.main(["--engine", kind])
-        self.assertEqual(seen, ["architec", "strata", "mock"])
+                    srvmod.main(argv)
+        self.assertEqual(seen, ["architec", "architec", "strata", "mock"])    # default is canonical "architec"
         with self.assertRaises(SystemExit):
             srvmod.main(["--engine", "bogus"])
 
@@ -991,8 +1034,42 @@ class TestVisionRobustness(unittest.TestCase):
             k32.CloseHandle(h)
 
 
-class TestStrataPrefix(unittest.TestCase):
-    """v1.1.1: opt-in `strata_prefix` -> `pin=N` for standalone own/serve teacher-forcing & shared prefixes."""
+class TestCanonicalCompat(unittest.TestCase):
+    """v1.2.0: canonical names win; legacy names stay as hidden fallbacks."""
+
+    def test_engine_alias(self):
+        self.assertIs(StrataEngine, ArchitecEngine)
+
+    def test_codec_aliases(self):
+        self.assertIs(cc.validate_strata_prefix, cc.validate_architec_prefix)
+        self.assertIs(cc.resolve_strata_prefix, cc.resolve_architec_prefix)
+        self.assertIs(cc.STRATA_PREFIX_LITERAL_TAGS, cc.ARCHITEC_PREFIX_LITERAL_TAGS)
+        self.assertIs(cc._StrataTok, cc._LegacyTok)
+
+    def test_checkpoint_keys_and_precedence(self):
+        self.assertEqual(sampling_keys({"architec_checkpoint": False}).split(), ["ckpt=0"])
+        self.assertEqual(sampling_keys({"strata_checkpoint": False}).split(), ["ckpt=0"])
+        self.assertEqual(sampling_keys({"architec_checkpoint": True, "strata_checkpoint": False}), "")
+        self.assertEqual(sampling_keys({"architec_checkpoint": False, "strata_checkpoint": True}).split(), ["ckpt=0"])
+
+    def test_prefix_keys_and_precedence(self):
+        self.assertIn("pin=7", sampling_keys({"architec_prefix": {"tokens": 7}}).split())
+        self.assertIn("pin=8", sampling_keys({"strata_prefix": {"tokens": 8}}).split())
+        both = sampling_keys({"architec_prefix": {"tokens": 7}, "strata_prefix": {"tokens": 8}}).split()
+        self.assertIn("pin=7", both)
+        self.assertNotIn("pin=8", both)
+
+    def test_vision_sync_env_precedence(self):
+        from own.serve.env_util import get_env_layered
+        sync = lambda env, cfg_env=None: get_env_layered("ARCHI_VISION_SYNC_STARTUP", env, cfg_env) == "1"
+        self.assertTrue(sync({"ARCHI_VISION_SYNC_STARTUP": "1"}))
+        self.assertTrue(sync({"STRATA_VISION_SYNC_STARTUP": "1"}))
+        self.assertFalse(sync({"ARCHI_VISION_SYNC_STARTUP": "0", "STRATA_VISION_SYNC_STARTUP": "1"}))
+        self.assertTrue(sync({}, {"ARCHI_VISION_SYNC_STARTUP": "1"}))
+
+
+class TestArchitecPrefix(unittest.TestCase):
+    """v1.2.0: opt-in `architec_prefix` (hidden legacy `strata_prefix`) -> `pin=N` for standalone own/serve teacher-forcing & shared prefixes."""
 
     MSGS = [
         {"role": "system", "content": "You answer questions about the document."},
@@ -1001,15 +1078,15 @@ class TestStrataPrefix(unittest.TestCase):
     ]
 
     def test_sampling_keys_pin_only_when_valid(self):
-        self.assertIn("pin=1234", sampling_keys({"strata_prefix": {"tokens": 1234}}).split())
+        self.assertIn("pin=1234", sampling_keys({"architec_prefix": {"tokens": 1234}}).split())
         for absent in (
             {},
-            {"strata_prefix": {}},
-            {"strata_prefix": {"messages": 2}},
-            {"strata_prefix": {"tokens": 0}},
-            {"strata_prefix": {"tokens": -5}},
-            {"strata_prefix": {"tokens": True}},
-            {"strata_prefix": "x"},
+            {"architec_prefix": {}},
+            {"architec_prefix": {"messages": 2}},
+            {"architec_prefix": {"tokens": 0}},
+            {"architec_prefix": {"tokens": -5}},
+            {"architec_prefix": {"tokens": True}},
+            {"architec_prefix": "x"},
         ):
             self.assertFalse(
                 [k for k in sampling_keys(absent).split() if k.startswith("pin=")],
@@ -1025,7 +1102,7 @@ class TestStrataPrefix(unittest.TestCase):
         _, ids = cc.render_and_encode_with_literal_protection(tmpl, tok, self.MSGS, None, True, False)
 
         # {"messages": 2}
-        r_msg = cc.resolve_strata_prefix({"messages": 2}, self.MSGS, None, False, ids, tmpl, tok)
+        r_msg = cc.resolve_architec_prefix({"messages": 2}, self.MSGS, None, False, ids, tmpl, tok)
         self.assertIn("tokens", r_msg)
         n = r_msg["tokens"]
         self.assertTrue(tok.decode(ids[:n]).endswith("DOC<|im_end|>\n"))
@@ -1033,7 +1110,7 @@ class TestStrataPrefix(unittest.TestCase):
 
         # {"tokens": 100}
         self.assertEqual(
-            cc.resolve_strata_prefix({"tokens": 100}, self.MSGS, None, False, ids, tmpl, tok),
+            cc.resolve_architec_prefix({"tokens": 100}, self.MSGS, None, False, ids, tmpl, tok),
             {"tokens": 100},
         )
 
@@ -1041,12 +1118,12 @@ class TestStrataPrefix(unittest.TestCase):
         body = "DOC " * 40 + "Which word repeats?"
         msgs_one = [{"role": "user", "content": body}]
         _, ids1 = cc.render_and_encode_with_literal_protection(tmpl, tok, msgs_one, None, True, False)
-        r1 = cc.resolve_strata_prefix({"message": 0, "chars": 160}, msgs_one, None, False, ids1, tmpl, tok)
+        r1 = cc.resolve_architec_prefix({"message": 0, "chars": 160}, msgs_one, None, False, ids1, tmpl, tok)
         self.assertEqual(tok.decode(ids1[:r1["tokens"]]).split("user\n", 1)[1], "DOC " * 40)
 
         msgs_two = [{"role": "system", "content": "S"}, {"role": "user", "content": body}]
         _, ids2 = cc.render_and_encode_with_literal_protection(tmpl, tok, msgs_two, None, True, False)
-        r2 = cc.resolve_strata_prefix({"message": 1, "chars": 160}, msgs_two, None, False, ids2, tmpl, tok)
+        r2 = cc.resolve_architec_prefix({"message": 1, "chars": 160}, msgs_two, None, False, ids2, tmpl, tok)
         self.assertEqual(tok.decode(ids2[:r2["tokens"]]).split("user\n", 1)[1], "DOC " * 40)
 
         # Unusable prefixes: logged with [architec] prefix, never refused
@@ -1059,7 +1136,7 @@ class TestStrataPrefix(unittest.TestCase):
         ):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                res = cc.resolve_strata_prefix(spec, self.MSGS, None, False, ids, tmpl, tok)
+                res = cc.resolve_architec_prefix(spec, self.MSGS, None, False, ids, tmpl, tok)
             self.assertEqual(res, {}, msg=str(spec))
             self.assertIn("[architec]", buf.getvalue())
             self.assertNotIn("[strata]", buf.getvalue())
@@ -1067,7 +1144,7 @@ class TestStrataPrefix(unittest.TestCase):
         # Images present -> ignored, logged with [architec]
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            res = cc.resolve_strata_prefix({"tokens": 50}, self.MSGS, None, False, ids, tmpl, tok, has_images=True)
+            res = cc.resolve_architec_prefix({"tokens": 50}, self.MSGS, None, False, ids, tmpl, tok, has_images=True)
         self.assertEqual(res, {})
         self.assertIn("[architec]", buf.getvalue())
 
@@ -1087,7 +1164,7 @@ class TestStrataPrefix(unittest.TestCase):
             {},
         ):
             with self.assertRaises(ValueError, msg=repr(bad)):
-                cc.validate_strata_prefix(bad)
+                cc.validate_architec_prefix(bad)
 
     def test_literal_end_think_protected_in_byte_and_bpe_tokenizer(self):
         # User text containing literal `</think>` and `<|im_start|>` must encode as ordinary bytes/BPE, not special IDs.
@@ -1101,7 +1178,7 @@ class TestStrataPrefix(unittest.TestCase):
         self.assertNotIn(tok.special_ids["</think>"], ids)
         self.assertEqual(ids.count(tok.special_ids["<|im_start|>"]), 2)  # user + assistant only
         self.assertIn(tok.special_ids["<think>"], ids)
-        res = cc.resolve_strata_prefix({"message": 0, "chars": cut_chars}, msgs, None, True, ids, tmpl, tok)
+        res = cc.resolve_architec_prefix({"message": 0, "chars": cut_chars}, msgs, None, True, ids, tmpl, tok)
         self.assertGreater(res["tokens"], 10)
         self.assertEqual(tok.decode(ids[:res["tokens"]]).split("user\n", 1)[1], doc[:cut_chars])
 
@@ -1149,7 +1226,7 @@ class TestStrataPrefix(unittest.TestCase):
         th.start()
         base = "http://127.0.0.1:%d" % srv.server_address[1]
         try:
-            # 1) Normal request without strata_prefix -> no pin= in GEN command
+            # 1) Normal request without architec_prefix -> no pin= in GEN command
             r_norm = http_json(base + "/v1/chat/completions", {
                 "model": "test-model",
                 "messages": [{"role": "user", "content": "hello normal"}],
@@ -1161,7 +1238,7 @@ class TestStrataPrefix(unittest.TestCase):
             self.assertEqual(len(cmds1), 1)
             self.assertNotIn("pin=", cmds1[0])
 
-            # 2) tf_http.py style streaming request with strata_prefix={"message":0,"chars":C} -> pin=N in GEN
+            # 2) tf_http.py style streaming request with architec_prefix={"message":0,"chars":C} -> pin=N in GEN
             doc = ("ALPHA " * 20) + "TAIL `</think>` END"
             c_len = len("ALPHA " * 20)
             req = urllib.request.Request(
@@ -1173,7 +1250,7 @@ class TestStrataPrefix(unittest.TestCase):
                     "max_tokens": 1,
                     "stream_options": {"include_usage": True},
                     "messages": [{"role": "user", "content": doc}],
-                    "strata_prefix": {"message": 0, "chars": c_len},
+                    "architec_prefix": {"message": 0, "chars": c_len},
                 }).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
             )
@@ -1195,13 +1272,13 @@ class TestStrataPrefix(unittest.TestCase):
             self.assertGreater(pin_n, c_len)
             self.assertLess(pin_n, usage["prompt_tokens"])
 
-            # 3) Malformed strata_prefix -> HTTP 400
+            # 3) Malformed architec_prefix -> HTTP 400
             bad_req = urllib.request.Request(
                 base + "/v1/chat/completions",
                 data=json.dumps({
                     "model": "test-model",
                     "messages": [{"role": "user", "content": "hi"}],
-                    "strata_prefix": {"message": 0},
+                    "architec_prefix": {"message": 0},
                 }).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
             )

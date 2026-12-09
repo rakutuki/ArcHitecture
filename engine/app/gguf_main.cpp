@@ -5,7 +5,7 @@
 #include "archi/artifact/gguf_reader.hpp"
 #include "weights/artifact_cli_b70.hpp"
 
-#ifndef STRATA_GGUF_MAIN_DISABLED
+#ifndef ARCHI_GGUF_MAIN_DISABLED
 int main(int argc, char** argv) {
     struct Ops {
         bool block_geometry(int type, int& el, int& by) const { return archi::block_geometry(type, el, by); }

@@ -43,25 +43,25 @@ static void test_a1_policies() {
     const std::string b70 = "Intel(R) Arc(TM) Pro B70 Graphics";
     const std::string other = "Intel(R) UHD Graphics 770";
 
-    set_env_var("STRATA_OWN_STARTUP_POLICY", "");
+    set_env_var("ARCHI_OWN_STARTUP_POLICY", "");
     auto p1 = sp::skip_pcie_probe_policy(b70, false, false);
     CHECK(p1.has_value() && std::fabs(*p1 - 0.55) < 1e-9);
     CHECK(!sp::skip_pcie_probe_policy(b70, true, false).has_value());
     CHECK(!sp::skip_pcie_probe_policy(b70, false, true).has_value());
     CHECK(!sp::skip_pcie_probe_policy(other, false, false).has_value());
 
-    set_env_var("STRATA_OWN_STARTUP_POLICY", "0");
+    set_env_var("ARCHI_OWN_STARTUP_POLICY", "0");
     CHECK(!sp::skip_pcie_probe_policy(b70, false, false).has_value());
-    set_env_var("STRATA_OWN_STARTUP_POLICY", "");
+    set_env_var("ARCHI_OWN_STARTUP_POLICY", "");
 
     // skip_xmx_probe_policy (M7-9b)
     CHECK(sp::skip_xmx_probe_policy(b70, true, false) == true);
     CHECK(sp::skip_xmx_probe_policy(b70, false, false) == false);
     CHECK(sp::skip_xmx_probe_policy(b70, true, true) == false);
     CHECK(sp::skip_xmx_probe_policy(other, true, false) == false);
-    set_env_var("STRATA_OWN_STARTUP_POLICY", "0");
+    set_env_var("ARCHI_OWN_STARTUP_POLICY", "0");
     CHECK(sp::skip_xmx_probe_policy(b70, true, false) == false);
-    set_env_var("STRATA_OWN_STARTUP_POLICY", "");
+    set_env_var("ARCHI_OWN_STARTUP_POLICY", "");
 
     // skip_non_target_probe_policy
     CHECK(sp::skip_non_target_probe_policy(true, false, true, false, nullptr) == true);
@@ -73,13 +73,13 @@ static void test_a1_policies() {
     CHECK(sp::skip_non_target_probe_policy(true, false, true, false, "1") == true);
 
     // subchrono_enabled & StartupSubChrono
-    set_env_var("STRATA_STARTUP_SUBCHRONO", "");
+    set_env_var("ARCHI_STARTUP_SUBCHRONO", "");
     CHECK(sp::subchrono_enabled() == true);
-    set_env_var("STRATA_STARTUP_SUBCHRONO", "0");
+    set_env_var("ARCHI_STARTUP_SUBCHRONO", "0");
     CHECK(sp::subchrono_enabled() == false);
-    set_env_var("STRATA_STARTUP_SUBCHRONO", "1");
+    set_env_var("ARCHI_STARTUP_SUBCHRONO", "1");
     CHECK(sp::subchrono_enabled() == true);
-    set_env_var("STRATA_STARTUP_SUBCHRONO", "");
+    set_env_var("ARCHI_STARTUP_SUBCHRONO", "");
 
     sp::StartupSubChrono sc;
     sc.mark("cli_parse");
@@ -95,29 +95,29 @@ static void test_a1_policies() {
 
 static void test_a2_pool_env() {
     namespace pool = archi_own::startup_staging_pool_b70;
-    set_env_var("STRATA_STARTUP_POOL_MIB", "");
-    set_env_var("STRATA_STARTUP_POOL_EVENTS", "");
+    set_env_var("ARCHI_STARTUP_POOL_MIB", "");
+    set_env_var("ARCHI_STARTUP_POOL_EVENTS", "");
     CHECK(pool::pool_slab_bytes_from_env(132ull << 20) == (132ull << 20));
     CHECK(pool::pool_event_count_from_env(48) == 48);
 
-    set_env_var("STRATA_STARTUP_POOL_MIB", "192");
+    set_env_var("ARCHI_STARTUP_POOL_MIB", "192");
     CHECK(pool::pool_slab_bytes_from_env(132ull << 20) == (192ull << 20));
-    set_env_var("STRATA_STARTUP_POOL_MIB", "999");
+    set_env_var("ARCHI_STARTUP_POOL_MIB", "999");
     CHECK(pool::pool_slab_bytes_from_env(132ull << 20) == (256ull << 20));
-    set_env_var("STRATA_STARTUP_POOL_MIB", "10");
+    set_env_var("ARCHI_STARTUP_POOL_MIB", "10");
     CHECK(pool::pool_slab_bytes_from_env(132ull << 20) == (64ull << 20));
-    set_env_var("STRATA_STARTUP_POOL_MIB", "abc");
+    set_env_var("ARCHI_STARTUP_POOL_MIB", "abc");
     CHECK(pool::pool_slab_bytes_from_env(132ull << 20) == (132ull << 20));
 
-    set_env_var("STRATA_STARTUP_POOL_EVENTS", "64");
+    set_env_var("ARCHI_STARTUP_POOL_EVENTS", "64");
     CHECK(pool::pool_event_count_from_env(48) == 64);
-    set_env_var("STRATA_STARTUP_POOL_EVENTS", "500");
+    set_env_var("ARCHI_STARTUP_POOL_EVENTS", "500");
     CHECK(pool::pool_event_count_from_env(48) == 128);
-    set_env_var("STRATA_STARTUP_POOL_EVENTS", "2");
+    set_env_var("ARCHI_STARTUP_POOL_EVENTS", "2");
     CHECK(pool::pool_event_count_from_env(48) == 16);
 
-    set_env_var("STRATA_STARTUP_POOL_MIB", "");
-    set_env_var("STRATA_STARTUP_POOL_EVENTS", "");
+    set_env_var("ARCHI_STARTUP_POOL_MIB", "");
+    set_env_var("ARCHI_STARTUP_POOL_EVENTS", "");
 }
 
 static void test_a2_coalesced_grouping() {
@@ -272,8 +272,8 @@ static void test_a2_end_to_end_coalesced_file() {
     };
     ops.stream_sync = [](void* c) { static_cast<MockH2dCtx*>(c)->stream_sync_calls++; return true; };
 
-    set_env_var("STRATA_XCACHE_COALESCE_MIB", "");
-    set_env_var("STRATA_XCACHE_BARRIER_EV", "");
+    set_env_var("ARCHI_XCACHE_COALESCE_MIB", "");
+    set_env_var("ARCHI_XCACHE_BARRIER_EV", "");
 
     cl::LoaderConfig cfg;
     cfg.file_path = tmp.string();

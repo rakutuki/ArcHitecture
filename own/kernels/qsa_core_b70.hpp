@@ -4,6 +4,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <cfloat>
 #include <cstddef>
@@ -16,7 +17,7 @@ namespace own::m13_qsa {
 
 inline bool own_on() {
     static const bool enabled = []() {
-        const char* env = std::getenv("STRATA_M13_QSA_OWN");
+        const char* env = archi::env::get("ARCHI_M13_QSA_OWN");
         return !env || env[0] != '0';
     }();
     return enabled;

@@ -118,12 +118,12 @@ class KeepAwake:
         if not enabled:
             return None
         if not sys.platform.startswith("win"):
-            say('[strata] "prevent_sleep" is Windows-only: ignored here', flush=True)
+            say('[architec] "prevent_sleep" is Windows-only: ignored here', flush=True)
             return None
         try:
             ka = cls(_set_thread_execution_state_fn())
         except (ImportError, AttributeError, OSError) as e:
-            say(f'[strata] "prevent_sleep" could not be initialized: {e}', flush=True)
+            say(f'[architec] "prevent_sleep" could not be initialized: {e}', flush=True)
             return None
         import atexit
         atexit.register(ka.close)

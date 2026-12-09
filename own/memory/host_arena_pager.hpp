@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -94,10 +95,10 @@ public:
         if (wn <= 0) { err = "HostArenaPager: bad path " + path; return false; }
         std::wstring wpath((size_t) wn, L'\0');
         MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wn);
-        // M7-7 A-1: STRATA_OWN_ARENA_SEQ_OPEN=1 omits FILE_FLAG_RANDOM_ACCESS (A/B for xcache_prefill); default keeps it.
+        // M7-7 A-1: ARCHI_OWN_ARENA_SEQ_OPEN=1 omits FILE_FLAG_RANDOM_ACCESS (A/B for xcache_prefill); default keeps it.
         DWORD open_flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS;
         {
-            const char* seq = std::getenv("STRATA_OWN_ARENA_SEQ_OPEN");
+            const char* seq = archi::env::get("ARCHI_OWN_ARENA_SEQ_OPEN");
             if (seq != nullptr && seq[0] == '1' && seq[1] == 0) open_flags = FILE_ATTRIBUTE_NORMAL;
         }
         HANDLE f = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,

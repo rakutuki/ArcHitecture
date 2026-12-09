@@ -8,6 +8,7 @@
 #pragma once
 
 #include "pinned_arena_b70.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -49,7 +50,7 @@ struct DriverOps {
     void (*device_roundtrip)(void* ctx, int device, uint8_t* dev_buf, const uint8_t* src, uint8_t* back,
                              size_t n) = nullptr;
 
-    // Windows STRATA_ARENA_NO_REGISTER=1 path: keep ordinary mapping resident.
+    // Windows ARCHI_ARENA_NO_REGISTER=1 path: keep ordinary mapping resident.
     bool (*lock_resident)(void* ctx, uint8_t* base, uint64_t bytes, std::string& note) = nullptr;
 };
 
@@ -109,20 +110,20 @@ inline bool init_private(const ArenaView<BackingT>& s, uint64_t bytes, const std
     bool huge = false;
     std::string thp_skip;
 #if defined(_WIN32)
-    if (const char* e = std::getenv("STRATA_ARENA_NO_REGISTER"); e && *e == '1') {
+    if (const char* e = archi::env::get("ARCHI_ARENA_NO_REGISTER"); e && *e == '1') {
         std::string lock_note;
         const bool ok =
             ops.lock_resident && ops.lock_resident(ops.ctx, static_cast<uint8_t*>(s.base), bytes, lock_note);
         if (!ok) {
             pb::unmap_region(s.map, s.map_bytes, false);
             s.map = s.base = nullptr;
-            err = "STRATA_ARENA_NO_REGISTER: keeping the expert arena resident failed: " + lock_note;
+            err = "ARCHI_ARENA_NO_REGISTER: keeping the expert arena resident failed: " + lock_note;
             return false;
         }
         s.backing = s.normal_pages;
         s.registered_bytes = 0;
         s.registered_slices = 0;
-        s.note = "registration skipped (STRATA_ARENA_NO_REGISTER); " + lock_note + "; 4 KB pages";
+        s.note = "registration skipped (ARCHI_ARENA_NO_REGISTER); " + lock_note + "; 4 KB pages";
         return true;
     }
 #else

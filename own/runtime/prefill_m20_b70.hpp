@@ -9,6 +9,7 @@
 #pragma once
 
 #include "../kernels/hc_compare_b70.hpp"
+#include "runtime/env_b70.hpp"
 #include "../kernels/hc_expand_mix.hpp"
 #include "../kernels/prefill_group_b70.hpp"
 #include "b70_startup_policy.hpp"
@@ -44,7 +45,7 @@ inline bool group_cap_on() { return drv::group_cap_on(cfg().group_cap); }
 inline int64_t mmq_group_rows_cap(size_t T) { return ppl::mmq_group_rows_cap(T, PG::K, group_cap_on()); }
 
 inline int handoff_pipe_pieces() {
-    static const int v = psb::handoff_pipe_pieces_b70(std::getenv("STRATA_HANDOFF_PIPE"), 8, PG::kHandPiecesMax);
+    static const int v = psb::handoff_pipe_pieces_b70(archi::env::get("ARCHI_HANDOFF_PIPE"), 8, PG::kHandPiecesMax);
     return v;
 }
 inline bool handoff_pipe_worker() { return pex::handoff_pipe_worker_enabled(handoff_pipe_pieces()); }

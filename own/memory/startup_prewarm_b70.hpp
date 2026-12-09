@@ -9,8 +9,8 @@
 //
 // FilePrewarmer     - reads a few pack files (dense.bin, the MTP files) into the OS cache during gpu_init (~0.7-0.9 s of
 //                     CPU / driver work with an idle NVMe).  Per-worker 2 MiB scratch (heap, freed on worker exit); the data
-//                     is discarded, only the cache pages matter.  stop() ends it at once.  STRATA_OWN_STARTUP_PREWARM=0 off,
-//                     STRATA_OWN_PREWARM_WORKERS (1..16, default 8).
+//                     is discarded, only the cache pages matter.  stop() ends it at once.  ARCHI_OWN_STARTUP_PREWARM=0 off,
+//                     ARCHI_OWN_PREWARM_WORKERS (1..16, default 8).
 // XcacheEarlyPreloader
 //                   - during the expert cache's device allocation (xcache_alloc ~0.4 s) reads the FIRST pairs of the profile
 //                     fill straight into the leading slots of the borrowed staging slab, in exactly the layout
@@ -18,13 +18,14 @@
 //                     stage base = slab aligned to 64), and pre-reads the rest into scratch so the OS cache is warm.
 //                     stop() joins the workers and reports the largest contiguous prefix P of slots that are complete;
 //                     the loader (LoaderConfig::preloaded_*) then starts its workers at chunk P.
-//                     STRATA_OWN_XCACHE_PRELOAD=0 off; STRATA_OWN_XCACHE_PRELOAD_PHASE2=1 enables opt-in phase-2 scratch warm (default off).
+//                     ARCHI_OWN_XCACHE_PRELOAD=0 off; ARCHI_OWN_XCACHE_PRELOAD_PHASE2=1 enables opt-in phase-2 scratch warm (default off).
 //
 // Thread safety: start / stop / the getters are for ONE owning thread.  The destructor calls stop(), so declare an instance
 // AFTER the object that owns the slab (reverse destruction joins the workers before the slab is freed).
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -67,34 +68,34 @@ namespace archi_own::startup_prewarm_b70 {
 
 // ---- env switches --------------------------------------------------------------------------------------------------
 
-/// STRATA_OWN_STARTUP_PREWARM: opt-in ("1" = on, default off).
+/// ARCHI_OWN_STARTUP_PREWARM: opt-in ("1" = on, default off).
 /// Measured in P7-8 4-arm E2E (own-serve-m3 sync Vision): prewarming 2.25 GiB during gpu_init contends with
 /// concurrent strata-vision.exe startup, pushing vision load from 1.6s to 3.3-4.8s and stalling xcache_prefill by +470ms.
 inline bool prewarm_enabled() {
-    const char* v = std::getenv("STRATA_OWN_STARTUP_PREWARM");
+    const char* v = archi::env::get("ARCHI_OWN_STARTUP_PREWARM");
     return v != nullptr && v[0] == '1';
 }
-/// STRATA_OWN_PREWARM_WORKERS: 1..16, default 8.
+/// ARCHI_OWN_PREWARM_WORKERS: 1..16, default 8.
 inline int prewarm_workers() {
-    const char* v = std::getenv("STRATA_OWN_PREWARM_WORKERS");
+    const char* v = archi::env::get("ARCHI_OWN_PREWARM_WORKERS");
     if (v == nullptr || *v == 0) return 8;
     char* end = nullptr;
     const long long n = std::strtoll(v, &end, 10);
     if (end == v || n < 1) return 8;
     return (int) std::min<long long>(n, 16);
 }
-/// STRATA_OWN_XCACHE_PRELOAD: opt-in ("1" = on, default off).
+/// ARCHI_OWN_XCACHE_PRELOAD: opt-in ("1" = on, default off).
 /// Measured in P7-8 4-arm E2E & sweep: overlapping 48-slot (0.42%) preload with sycl::malloc_device adds +25ms to
 /// xcache_alloc (~7ms prefill gain), net +18-22ms slower than pure CachedReadFile.
 inline bool xcache_preload_enabled() {
-    const char* v = std::getenv("STRATA_OWN_XCACHE_PRELOAD");
+    const char* v = archi::env::get("ARCHI_OWN_XCACHE_PRELOAD");
     return v != nullptr && v[0] == '1';
 }
-/// STRATA_OWN_XCACHE_PRELOAD_PHASE2: opt-in ("1" = on, default off).
+/// ARCHI_OWN_XCACHE_PRELOAD_PHASE2: opt-in ("1" = on, default off).
 /// Measured on Arc Pro B70 / WDDM (P7-8 sweep): reading 10+ GiB into scratch concurrently with sycl::malloc_device
 /// stalls xcache_alloc by +150-170 ms, whereas Phase 1 alone (48 slots ~96 MiB into the borrowed slab) has 0 overhead.
 inline bool xcache_preload_phase2_enabled() {
-    const char* v = std::getenv("STRATA_OWN_XCACHE_PRELOAD_PHASE2");
+    const char* v = archi::env::get("ARCHI_OWN_XCACHE_PRELOAD_PHASE2");
     return v != nullptr && v[0] == '1';
 }
 

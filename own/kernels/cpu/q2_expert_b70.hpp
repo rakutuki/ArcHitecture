@@ -18,6 +18,7 @@
 #pragma once
 
 #include <immintrin.h>
+#include "runtime/env_b70.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -51,9 +52,9 @@ inline float h2f(const std::uint8_t* p) {
     return h2f_strict(h);
 }
 
-/// STRATA_CPU_YMM set: the 256-bit row dot instead of the 512-bit one (read once).
+/// ARCHI_CPU_YMM set: the 256-bit row dot instead of the 512-bit one (read once).
 inline bool zmm_enabled() {
-    static const bool on = std::getenv("STRATA_CPU_YMM") == nullptr;
+    static const bool on = archi::env::get("ARCHI_CPU_YMM") == nullptr;
     return on;
 }
 

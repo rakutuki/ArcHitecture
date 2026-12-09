@@ -15,6 +15,7 @@
 #pragma once
 
 #include <immintrin.h>
+#include "runtime/env_b70.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -44,11 +45,11 @@ struct KSigns {
 };
 inline constexpr KSigns ksigns{};
 
-// E-2: the IQ3 grids by one AVX-512 gather (the same words, the same results), opt-in: STRATA_IQ_GATHER=1 (set at all).
-const bool gather = std::getenv("STRATA_IQ_GATHER") != nullptr;
-// E-2: software prefetch distance in bytes (STRATA_IQ_PREFETCH; 0 = off; default 2048).
+// E-2: the IQ3 grids by one AVX-512 gather (the same words, the same results), opt-in: ARCHI_IQ_GATHER=1 (set at all).
+const bool gather = archi::env::get("ARCHI_IQ_GATHER") != nullptr;
+// E-2: software prefetch distance in bytes (ARCHI_IQ_PREFETCH; 0 = off; default 2048).
 const int prefetch_ahead = [] {
-    const char* v = std::getenv("STRATA_IQ_PREFETCH");
+    const char* v = archi::env::get("ARCHI_IQ_PREFETCH");
     return v ? std::atoi(v) : 2048;
 }();
 

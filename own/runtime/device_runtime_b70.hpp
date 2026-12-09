@@ -87,7 +87,7 @@ inline std::string parse_gpu_pci_filter(const char* env_gpu_pci) {
     return to_lower_ascii(env_gpu_pci);
 }
 
-/// Parses comma/semicolon-separated non-negative device ordinals (e.g. STRATA_DEVICES="0,1" or STRATA_GPU="0").
+/// Parses comma/semicolon-separated non-negative device ordinals (e.g. ARCHI_DEVICES="0,1" or ARCHI_GPU="0").
 inline std::vector<int> parse_device_ordinal_list(std::string_view spec) {
     std::vector<int> ordinals;
     size_t pos = 0;
@@ -232,7 +232,7 @@ inline DeviceSelectionResult select_and_rank_devices(const std::vector<DeviceCan
             if (c->pci == want_pci) ++matches;
         }
         if (matches != 1) {
-            out.error_message = std::string("STRATA_GPU_PCI=") + env_gpu_pci +
+            out.error_message = std::string("ARCHI_GPU_PCI=") + env_gpu_pci +
                                 ": no usable GPU at that PCI address" + out.refused_summary;
             return out;
         }

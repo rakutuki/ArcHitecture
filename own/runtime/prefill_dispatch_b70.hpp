@@ -8,6 +8,7 @@
 #pragma once
 
 #include "b70_startup_policy.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -42,22 +43,22 @@ inline constexpr int64_t kGatherNativeWgSize = 256;
 inline constexpr int64_t kGatherNativeMaxGroups = 1024;
 inline constexpr int64_t kGatherGroupMaxGroups = 256;
 
-/// STRATA_IQ_MMQ_OWN: unset or empty => true (own/ kernels enabled); "0" => false.
+/// ARCHI_IQ_MMQ_OWN: unset or empty => true (own/ kernels enabled); "0" => false.
 inline bool parse_own_mmq_ops_env(const char* env_val) noexcept {
     return (env_val != nullptr && env_val[0] != '\0') ? (std::atoi(env_val) != 0) : true;
 }
 
 inline bool own_mmq_ops_env_enabled() noexcept {
-    return parse_own_mmq_ops_env(std::getenv("STRATA_IQ_MMQ_OWN"));
+    return parse_own_mmq_ops_env(archi::env::get("ARCHI_IQ_MMQ_OWN"));
 }
 
-/// STRATA_QUANT_GATHER: "1" => true; anything else => false.
+/// ARCHI_QUANT_GATHER: "1" => true; anything else => false.
 inline bool parse_quant_gather_env(const char* env_val) noexcept {
     return env_val != nullptr && env_val[0] == '1';
 }
 
 inline bool quant_gather_env_enabled() noexcept {
-    return parse_quant_gather_env(std::getenv("STRATA_QUANT_GATHER"));
+    return parse_quant_gather_env(archi::env::get("ARCHI_QUANT_GATHER"));
 }
 
 /// Check whether a device's supported sub-group sizes list includes 16 lanes (Xe2/B70).
@@ -164,17 +165,17 @@ inline GatherGroupPlan plan_gather_native_group(const BlobPtr* blobs, int first,
 inline constexpr int64_t kBf16ThroughF16XSliceElems = 16ll << 20;   // 32 MiB of FP16 activations per slice
 inline constexpr int64_t kNativeSliceRowAlign = 16;
 
-/// STRATA_BF16_TC: "0" => disabled (true); unset or anything else => enabled (false).
+/// ARCHI_BF16_TC: "0" => disabled (true); unset or anything else => enabled (false).
 inline bool parse_bf16_tc_disabled_env(const char* env_val) noexcept {
     return env_val != nullptr && env_val[0] == '0';
 }
 
 inline bool bf16_tc_disabled_env() noexcept {
-    return parse_bf16_tc_disabled_env(std::getenv("STRATA_BF16_TC"));
+    return parse_bf16_tc_disabled_env(archi::env::get("ARCHI_BF16_TC"));
 }
 
 inline std::string format_gemm_path(std::string_view kernel_path) {
-    std::string out("XeStrata's own kernels (");
+    std::string out("ArcHitecture's own kernels (");
     out.append(kernel_path);
     out.push_back(')');
     return out;

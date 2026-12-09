@@ -33,7 +33,7 @@ using ::own::xe_shim::DeviceError;
 using CombosFn = std::vector<mx::combination> (*)(const sycl::device&);   // the engine's matrix_combinations
 
 // Intel's int8 XMX tiles of 8 x N x 32 on N lanes (the IS bodies) exist only in Intel's device compile
-constexpr bool kIntel = (STRATA_DEVICE_NOT_INTEL == 0);
+constexpr bool kIntel = (ARCHI_DEVICE_NOT_INTEL == 0);
 
 /// Whether the kernel the products launch builds for this GPU: own/'s 64-row tile of a scale-per-16 type (IQ2_XS) and of a K-quant with
 /// a min term (Q4_K), 256 work-items on 16 lanes with the large register file (as iq_mmq_b70::pick takes them).
@@ -60,7 +60,7 @@ inline bool intel_layout_ok(sycl::queue& q) {
     if (out == nullptr) return false;
     int res = 0;
     try {
-        ::own::iq_mmq_probe_b70::launch_intel_layout_check_b70<1, kIntel, STRATA_SUB_GROUP(16)>(q, out);
+        ::own::iq_mmq_probe_b70::launch_intel_layout_check_b70<1, kIntel, ARCHI_SUB_GROUP(16)>(q, out);
         q.memcpy(&res, out, sizeof(int)).wait();
     } catch (const sycl::exception& e) {
         std::fprintf(stderr, "architec: the int8 XMX layout check did not run (%s)\n", e.what());
@@ -71,7 +71,7 @@ inline bool intel_layout_ok(sycl::queue& q) {
 }
 
 /// 1: the device takes Xe2's 8 x 16 x 32 int8 XMX shape (at 16 lanes, its local memory and work-group size permitting) with its
-/// accumulators laid out as the kernels read them; else 0.  STRATA_NO_XMX=1: 0.  Worked out once for each GPU.
+/// accumulators laid out as the kernels read them; else 0.  ARCHI_NO_XMX=1: 0.  Worked out once for each GPU.
 inline int intel_shape_of(sycl::queue& q, CombosFn combos) {
     static ::own::xe_shim::DeviceCache<int> per_device;
     return per_device.get(q.get_device(), [&q, combos] {
@@ -111,7 +111,7 @@ inline void own_required(sycl::queue& q, CombosFn combos) {
         throw DeviceError("iq_mmq: own::iq_mmq_b70 needs Xe2's int8 XMX shape; the legacy fallback is disabled");
 }
 
-// STRATA_IQ_MMQ_OWN_VAR (read at each call)
+// ARCHI_IQ_MMQ_OWN_VAR (read at each call)
 inline int own_var() { return xh::MmqOverride{}.own_var(::own::iq_mmq_b70::kVariants); }
 
 inline sycl::event quantize(sycl::queue& q, CombosFn combos, const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld,

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -14,7 +15,7 @@ namespace own::m13_sampler {
 
 inline bool own_on() {
     static const bool enabled = [] {
-        const char* env = std::getenv("STRATA_M13_SAMPLER_OWN");
+        const char* env = archi::env::get("ARCHI_M13_SAMPLER_OWN");
         return env == nullptr || env[0] != '0';
     }();
     return enabled;

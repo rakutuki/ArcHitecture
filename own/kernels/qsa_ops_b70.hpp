@@ -39,6 +39,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -99,7 +100,7 @@ struct IndexerBuffers {
     float* dead = nullptr;
     float* pooled = nullptr;
     int32_t* block_pos = nullptr;
-    uint16_t* pooled_bf16 = nullptr;   // ArcHitecture M8-1: a BF16 mirror of `pooled` (STRATA_M8_QSA_POOLED_BF16), or null
+    uint16_t* pooled_bf16 = nullptr;   // ArcHitecture M8-1: a BF16 mirror of `pooled` (ARCHI_M8_QSA_POOLED_BF16), or null
     IndexerBuffers() = default;
     template <class B>
     IndexerBuffers(const B& b)
@@ -137,10 +138,10 @@ using f32x4 = float __attribute__((ext_vector_type(4)));
 
 inline bool aligned(const void* p, std::uintptr_t a) { return (reinterpret_cast<std::uintptr_t>(p) & (a - 1)) == 0; }
 
-// STRATA_KV_WIDE_HOST (default on): the host copy and the staging pool are written four bytes a lane.
+// ARCHI_KV_WIDE_HOST (default on): the host copy and the staging pool are written four bytes a lane.
 inline bool wide_host_env() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_KV_WIDE_HOST");
+        const char* v = archi::env::get("ARCHI_KV_WIDE_HOST");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     return on;
@@ -192,7 +193,7 @@ inline bool overlaps(Span a, Span b) {
 // ===================================================================================================================
 // 1. prefill_rope_b70  (legacy: src/prefill/kernels.cpp  rope)
 // x: T rows of `ld` floats; each row holds `heads` heads of `dim`; the first 64 values of a head are rotated as 32 NEOX
-// pairs (i, i + 32) at position pos0 + t (M-RoPE: mrope_pos(mtab, pos0 + t, pair); STRATA_ROPE_TABLE: `tab`).
+// pairs (i, i + 32) at position pos0 + t (M-RoPE: mrope_pos(mtab, pos0 + t, pair); ARCHI_ROPE_TABLE: `tab`).
 // One work-group of 256 a token: lane = pair, the 8 sub-groups' items step over the heads; the pair's cos / sin is
 // computed once and applied to every head (the same call, the same bits).  mtab / tab: the process's tables (null / empty
 // when there is none); the overload without them reads archi::kernels::b70_mrope_table() / b70_rope_table_for(scaling) (declared in b70_rope_math.hpp, defined by the engine's rope unit).
@@ -234,7 +235,7 @@ inline sycl::event prefill_rope_b70(sycl::queue& q, float* x, int64_t T, int64_t
 // group, K or V).  k_pool != nullptr: FP16 pools (v_pool too); else INT8: k_q / v_q codes and k_scale / v_scale (one fp16
 // scale per 64 values: sb = f16(amax / 127), q = clamp(rint(x / f32(sb)), -127, 127)).  The pool page is written only when
 // the block is resident (page_table >= 0); `host` and `stage` (identity layout, row_id from the position) always when
-// present.  wide: 4-byte stores to host / stage (-1: STRATA_KV_WIDE_HOST, default on).
+// present.  wide: 4-byte stores to host / stage (-1: ARCHI_KV_WIDE_HOST, default on).
 inline sycl::event prefill_kv_append_b70(sycl::queue& q, const float* K, const float* V, int64_t T, int64_t pos0,
                                          const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool,
                                          int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
@@ -397,7 +398,7 @@ inline sycl::event qsa_rms_norm_rope_b70(sycl::queue& q, const float* x, int in_
 // plane, head, 64-value group): scale sb = f16(amax / 127), q = clamp(rint(x / f32(sb)), -127, 127).  Pool page written
 // when the block is resident; `host` (and `stage`, when given) always, in identity layout.
 // One sub-group of 16 a group: four consecutive values a lane (a float4 load and a 4-byte store when aligned, else the
-// scalar form); the amax is the lane's four, then fmax over xor 8..1.  wide (-1: STRATA_KV_WIDE_HOST): 4-byte stores to
+// scalar form); the amax is the lane's four, then fmax over xor 8..1.  wide (-1: ARCHI_KV_WIDE_HOST): 4-byte stores to
 // host / stage.
 inline sycl::event kv_append_q8_steps_b70(sycl::queue& q, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                                           const int32_t* page_table, const int32_t* step, int step_stride, const float* kcur,

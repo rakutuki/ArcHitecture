@@ -6,6 +6,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include "kernels/xe_shim_helpers_b70.hpp"
 #include "kernels/xe_device_helpers_b70.hpp"
@@ -55,7 +56,7 @@ inline void* split_scratch(sycl::queue& q, size_t bytes) {
 
 inline bool gumbel_env() {
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_SPEC_GUMBEL");
+        const char* e = archi::env::get("ARCHI_SPEC_GUMBEL");
         return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
     }();
     return on;
@@ -86,7 +87,7 @@ inline void sample_tokens(sycl::queue& q, void* st, const float* logits, int n_t
     }
     const size_t words = (history != nullptr && history_len > 0 && p.penalty_last_n > 0) ? (size_t) ((n_vocab + 31) / 32) : 1;
     const os::Params pp = to_own(p);
-    static const bool old_sampler = std::getenv("STRATA_OLD_SAMPLER") != nullptr;
+    static const bool old_sampler = archi::env::get("ARCHI_OLD_SAMPLER") != nullptr;
     int k = (pp.top_k > 0 && pp.top_k < os::kKMax) ? pp.top_k : os::kKMax;
     if (k > n_vocab) k = n_vocab;
     const int nb = (n_vocab + os::kSplitBl - 1) / os::kSplitBl;

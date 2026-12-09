@@ -100,7 +100,7 @@ Vision needs the `vision` block in the config and `bin\architec-vision.exe`.
 Both controls are **OFF by default** (0-ULP identical output, +0 B resident VRAM, and 0 overhead when OFF) and report their state under `/metrics` -> `runtime_control`:
 
 - **Language Guard**: Dynamically suppresses stray non-JIS CJK/Hangul tokens during Japanese generation while preserving JIS X 0213:2004, code blocks, quotes, and automatically releasing on multilingual prompts. Controllable via GUI, CLI/config, or per-request API fields; hard-disabled via `ARCHI_LANG_GUARD=0`.
-- **Runtime Control Vector**: Applies 41-layer orthogonal projection with continuous per-request scale (`cvec_scale` / `control_vector`). No `.gguf` control vectors are bundled — supply your own local `.gguf` via CLI/config/GUI; hard-disabled via `STRATA_CVEC_ENABLE=0` or `ARCHI_CVEC_ENABLE=0`.
+- **Runtime Control Vector**: Applies 41-layer orthogonal projection with continuous per-request scale (`cvec_scale` / `control_vector`). No `.gguf` control vectors are bundled — supply your own local `.gguf` via CLI/config/GUI; hard-disabled via `ARCHI_CVEC_ENABLE=0`.
 
 ## Configuration: `config/architec.example.json`
 
@@ -134,16 +134,18 @@ JSON has no comments, so keys starting with `_comment` are ignored notes.
 | `ZES_ENABLE_SYSMAN` | Set to `1` by `start.bat` (Level Zero system management) |
 | `ARCHI_VISION_TIMEOUT_S` | Vision encode timeout in seconds (default 60) |
 | `ARCHI_PROMPT_CACHE_VERIFY` | `1` verifies the prompt cache |
-| `STRATA_VISION_SYNC_STARTUP` | `1` loads the vision runner synchronously at startup |
+| `ARCHI_VISION_SYNC_STARTUP` | `1` loads the vision runner synchronously at startup |
 | `ONEAPI_ROOT` | Location of oneAPI used by `build.bat` and `start.bat` |
 | `ARCHI_LANG_GUARD` | `0` hard-disables Language Guard (Kill-Switch) |
-| `STRATA_CVEC_ENABLE` / `ARCHI_CVEC_ENABLE` | `0` hard-disables Runtime Control Vector loading and execution (Kill-Switch) |
+| `ARCHI_CVEC_ENABLE` | `0` hard-disables Runtime Control Vector loading and execution (Kill-Switch) |
 | `ARCHI_FORCE_AVX2` | `1` forces pure AVX2 CPU paths (disables AVX-512 / AVX-VNNI dispatch for testing) |
 | `ARCHI_FORCE_GENERIC_GPU` | `1` forces generic dynamic-probe GPU startup path (Arc Pro B65 compatibility mode) |
 | `ARCHI_LOW_RAM_PROFILE` | `1` forces `low-ram-32g` (`pin_budget=0.0 GiB`, `os_headroom=6.5 GiB`, `trim_ws=true`); `0` forces `standard` (unset = auto on `<= 40 GiB` physical RAM) |
-| `STRATA_ARENA_PIN_BUDGET_GIB` | Overrides host arena pin budget in GiB (e.g. `1.0` to pin 1 GiB on low-RAM) |
-| `STRATA_ARENA_OS_HEADROOM_GIB` | Overrides OS headroom target in GiB |
-| `STRATA_ARENA_TRIM_WS` | `1` enables working-set trimming before async pin; `0` disables |
+| `ARCHI_ARENA_PIN_BUDGET_GIB` | Overrides host arena pin budget in GiB (e.g. `1.0` to pin 1 GiB on low-RAM) |
+| `ARCHI_ARENA_OS_HEADROOM_GIB` | Overrides OS headroom target in GiB |
+| `ARCHI_ARENA_TRIM_WS` | `1` enables working-set trimming before async pin; `0` disables |
+
+Environment variable names from earlier releases remain silently supported for backward compatibility; `ARCHI_*` always takes precedence.
 
 ## Reproducing the benchmarks
 
@@ -187,7 +189,7 @@ Measured on Windows 11 24H2 with a 29.58 GiB `VirtualLock`-pinned memory balloon
 | `128k-auto-c1024` | `1.0 GiB` / `1024 MiB` | **PASS** | `False` | `2.104 GiB` | `40.632 GiB` | `2.120 GiB` | `18,966` / `980 MiB` | `75.91 tok/s` | `68.72 tok/s` (83K, 84.0%) | `41.91 s` |
 | `252k-auto-c512` (experimental) | `1.0 GiB` / `512 MiB` | **LIMIT** | `True` (at 125.2 s) | `1.290 GiB` | `40.380 GiB` | n/a | `17,308` / `391 MiB` | `72.71 tok/s` | `69.97-71.63 tok/s` (227K x2) | `83.77-84.99 s` |
 
-All three 128K arms passed `smoke 5/5` in `5.45-5.70 s` with 0 crashes and 0 legacy `strata:` log lines. Because `pin=0.0 GiB` achieved both the highest physical RAM headroom (`2.623 GiB`) and highest 83K decode throughput (`74.01 tok/s`, 90.5% of 64 GB baseline), `v1.1.0` sets `pin_budget_gib=0.0` as the `low-ram-32g` default. On 252K, single 227K-token turns succeeded (100% cache hit rate, RAM gate streamed 4.1 GiB conversation snapshots to disk), but physical RAM fell to `1.290 GiB` with `6.52M` page faults under `pin=1.0`; **128K is therefore the official default on 32 GB RAM, and 64 GB RAM is recommended for sustained 252K sessions**.
+All three 128K arms passed `smoke 5/5` in `5.45-5.70 s` with 0 crashes and 0 legacy-prefixed engine log lines. Because `pin=0.0 GiB` achieved both the highest physical RAM headroom (`2.623 GiB`) and highest 83K decode throughput (`74.01 tok/s`, 90.5% of 64 GB baseline), `v1.1.0` sets `pin_budget_gib=0.0` as the `low-ram-32g` default. On 252K, single 227K-token turns succeeded (100% cache hit rate, RAM gate streamed 4.1 GiB conversation snapshots to disk), but physical RAM fell to `1.290 GiB` with `6.52M` page faults under `pin=1.0`; **128K is therefore the official default on 32 GB RAM, and 64 GB RAM is recommended for sustained 252K sessions**.
 
 ## Known limitations
 

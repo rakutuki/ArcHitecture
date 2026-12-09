@@ -88,7 +88,7 @@ inline void gdn_ab_multi(sycl::queue& q, bool is_sync, WaitFn&& wait, const floa
          "gdn_ab_multi (own)", wait);
 }
 
-// STRATA_DBG_GDN=1: the window count a commit-only launch reads from device memory is checked first by a one-work-item
+// ARCHI_DBG_GDN=1: the window count a commit-only launch reads from device memory is checked first by a one-work-item
 // kernel (a count past the window's rows becomes 0, the commit skipped) and left in host memory: the next call reports it.
 struct GdnDbg { int32_t* keep; int32_t* bad; };
 inline const int32_t* gdn_dbg_keep(sycl::queue& q, const int32_t* n_keep, int n_max) {
@@ -303,7 +303,7 @@ inline void copy_indexed(sycl::queue& q, bool is_sync, WaitFn&& wait, float* dst
 
 // ---- fetch_blobs -----------------------------------------------------------------------------------------------------
 // fetch_blobs' work-groups (of 256): the loads wait on the link, not the GPU, so a few work-groups keep enough in flight.
-// fetch_blobs_tune measures the device once; until then two a compute unit.  STRATA_FETCH_GROUPS=N fixes the count.
+// fetch_blobs_tune measures the device once; until then two a compute unit.  ARCHI_FETCH_GROUPS=N fixes the count.
 inline sh::DeviceCache<int>& fetch_groups() {
     static sh::DeviceCache<int> groups;
     return groups;
@@ -445,7 +445,7 @@ template <class WaitFn>
 inline void row_top_prob(sycl::queue& q, bool is_sync, WaitFn&& wait, const float* logits, int n_rows, int n_vocab,
                          const int32_t* ids, float* probs) {
     const int wg = ::own::xe_dev::work_group_upto_1024(q);   // the draft probabilities sum in another order below 1024
-    static const bool split = ::own::xe_verify_host::top_prob_split_env();   // STRATA_TOP_PROB_SPLIT=0: one work-group a row
+    static const bool split = ::own::xe_verify_host::top_prob_split_env();   // ARCHI_TOP_PROB_SPLIT=0: one work-group a row
     // the split for the main model's head, not for a draft head's subset
     if (::own::xe_verify_host::top_prob_split_applies(split, n_rows, n_vocab, kVerifyMaxT)) {
         const TopScratch sc = top_scratch(q);

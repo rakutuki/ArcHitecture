@@ -116,6 +116,15 @@ void test_copy() {
     set_env("STRATA_FORCE_AVX2", "1");
     CHECK(!psb::runtime_avx512f_ok(), "STRATA_FORCE_AVX2=1 disables the AVX-512 copy");
     copy_matrix("STRATA_FORCE_AVX2=1");
+    // v1.2.0 precedence: canonical ARCHI_FORCE_AVX2=0 overrides legacy STRATA_FORCE_AVX2=1 (no force -> hardware answer)
+    set_env("STRATA_FORCE_AVX2", "1");
+    set_env("ARCHI_FORCE_AVX2", "0");
+    CHECK(psb::have_avx512_runtime() == (hw && (psb::kHaveAvx512 || psb::avx512_nt_fn_slot().load() != nullptr)),
+          "ARCHI_FORCE_AVX2=0 overrides STRATA_FORCE_AVX2=1");
+    set_env("ARCHI_FORCE_AVX2", "1");
+    set_env("STRATA_FORCE_AVX2", "0");
+    CHECK(!psb::runtime_avx512f_ok(), "ARCHI_FORCE_AVX2=1 overrides STRATA_FORCE_AVX2=0");
+    clear_env("ARCHI_FORCE_AVX2");
     clear_env("STRATA_FORCE_AVX2");
     CHECK(psb::have_avx512_runtime() == (hw && (psb::kHaveAvx512 || psb::avx512_nt_fn_slot().load() != nullptr)),
           "AVX-512 copy back after the force is cleared");
@@ -155,6 +164,20 @@ void test_vision() {
     set_env("STRATA_NO_AVXVNNI", "1"); vision_isa_reset_for_test();
     CHECK(active_vision_isa() == (a5 ? VisionIsa::Avx512 : VisionIsa::Avx2), "STRATA_NO_AVXVNNI=1 removes only the avxvnni tier");
     clear_env("STRATA_NO_AVXVNNI");
+    set_env("ARCHI_NO_AVXVNNI", "1"); vision_isa_reset_for_test();
+    CHECK(active_vision_isa() == (a5 ? VisionIsa::Avx512 : VisionIsa::Avx2), "ARCHI_NO_AVXVNNI=1 removes only the avxvnni tier");
+    clear_env("ARCHI_NO_AVXVNNI");
+    // v1.2.0 precedence: ARCHI_* wins over STRATA_* in both directions
+    set_env("STRATA_FORCE_AVX2", "1"); set_env("ARCHI_FORCE_AVX2", "0"); vision_isa_reset_for_test();
+    CHECK(active_vision_isa() == best, "ARCHI_FORCE_AVX2=0 overrides STRATA_FORCE_AVX2=1");
+    set_env("ARCHI_FORCE_AVX2", "1"); set_env("STRATA_FORCE_AVX2", "0"); vision_isa_reset_for_test();
+    CHECK(active_vision_isa() == VisionIsa::Avx2, "ARCHI_FORCE_AVX2=1 overrides STRATA_FORCE_AVX2=0");
+    clear_env("ARCHI_FORCE_AVX2"); clear_env("STRATA_FORCE_AVX2");
+    set_env("STRATA_NO_AVXVNNI", "1"); set_env("ARCHI_NO_AVXVNNI", "0"); vision_isa_reset_for_test();
+    CHECK(active_vision_isa() == best, "ARCHI_NO_AVXVNNI=0 overrides STRATA_NO_AVXVNNI=1");
+    set_env("ARCHI_NO_AVXVNNI", "1"); set_env("STRATA_NO_AVXVNNI", "0"); vision_isa_reset_for_test();
+    CHECK(active_vision_isa() == (a5 ? VisionIsa::Avx512 : VisionIsa::Avx2), "ARCHI_NO_AVXVNNI=1 overrides STRATA_NO_AVXVNNI=0");
+    clear_env("ARCHI_NO_AVXVNNI"); clear_env("STRATA_NO_AVXVNNI");
     vision_isa_reset_for_test();
     CHECK(active_vision_isa() == best, "tier restored");
 

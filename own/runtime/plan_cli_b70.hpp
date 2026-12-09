@@ -26,7 +26,7 @@ struct PlanCliArgs {
 };
 
 inline const char* usage_text() noexcept {
-    return "usage: strata-plan [--max-context N] [--vram BYTES] [--dense B] [--embd B]\n"
+    return "usage: architec-plan[--max-context N] [--vram BYTES] [--dense B] [--embd B]\n"
            "                   [--workspace B] [--state B] [--pool B]\n"
            "  --state defaults to the geometry's own GDN recurrence + conv history, NOT to 0:\n"
            "  the flag used to default to zero and nothing passed it, so the planner silently\n"
@@ -105,7 +105,7 @@ inline int run_plan_cli(int argc, char** argv, const OpsT& ops) {
         std::printf("%s", ops.to_string(p).c_str());
         return 0;
     } catch (const DoesNotCloseT& e) {
-        std::fprintf(stderr, "strata-plan: %s\n", e.what());
+        std::fprintf(stderr, "architec-plan: %s\n", e.what());
         return 1;
     }
 }

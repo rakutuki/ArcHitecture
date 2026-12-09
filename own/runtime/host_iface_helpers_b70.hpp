@@ -16,7 +16,7 @@
 namespace archi::runtime {
 
 // ---- program/draft_kv_plan.hpp ----------------------------------------------------------------------------------
-/// `STRATA_SPLIT_MTP_BATCH`'s value: `0` turns it off; unset, empty, any other whole number and text that is not a
+/// `ARCHI_SPLIT_MTP_BATCH`'s value: `0` turns it off; unset, empty, any other whole number and text that is not a
 /// number leave it on.
 inline bool draft_kv_split_env_on(const char* value) {
     char* end = nullptr;

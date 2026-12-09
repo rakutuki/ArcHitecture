@@ -11,8 +11,8 @@ Pure standard library (numpy is used for fast F32/Q8_0 -> BF16/F16/Q8_0 conversi
 Formats written (see own/memory/weight_table_b70.hpp, own/weights/expert_layout_b70.hpp,
 own/runtime/expert_profile_io.hpp):
   index.txt            19-column rows, header "# align 64 pool <bytes> tensors <n>"
-  native_experts.txt   "# strata native experts v4|v5: ..." then one line per layer
-  hadamard.txt         "# strata hadamard v1: ..." / "block B" / "signs W v..." / "layer L g u d" (only with prism.hadamard.*)
+  native_experts.txt   "# architec native experts v4|v5: ..." then one line per layer
+  hadamard.txt         "# architec hadamard v1: ..." / "block B" / "signs W v..." / "layer L g u d" (only with prism.hadamard.*)
   profile              "STRP" | <5I version n_layers n_expert slots n_ranked | n_ranked x <2H | n_layers*n_expert x <i
 """
 import argparse
@@ -390,7 +390,7 @@ def hadamard_spec(meta, layers, n_embd, n_ff):
     widths = {n_embd for r in roles if r & 3} | {n_ff for r in roles if r & 4}
     if any(w % block for w in widths):
         raise ValueError("prism.hadamard block %d does not divide the expert widths %s" % (block, sorted(widths)))
-    lines = ["# strata hadamard v1: prism.hadamard (normalized-sylvester-walsh-hadamard, input-last-dimension, "
+    lines = ["# architec hadamard v1: prism.hadamard (normalized-sylvester-walsh-hadamard, input-last-dimension, "
              "sign_mode %s)" % mode, "block %d" % block]
     if mode == "explicit":
         sw = meta.get("prism.hadamard.sign_widths") or []
@@ -477,7 +477,7 @@ def _write_experts(shards, out_dir):
         for fh in handles.values():
             fh.close()
     with open(os.path.join(out_dir, "native_experts.txt"), "w", newline="\n") as nf:
-        nf.write("# strata native experts v%d: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
+        nf.write("# architec native experts v%d: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
                  "(n_expert %d, total %d)\n" % (version, n_expert, offset))
         nf.write("\n".join(lines) + "\n")
     if had_text is not None:

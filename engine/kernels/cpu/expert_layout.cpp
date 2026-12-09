@@ -14,12 +14,12 @@ namespace xl = archi_own::expert_layout_b70;
 ExpertLayout g_layout;
 std::atomic<bool> g_oracle_q8_0{false};
 
-#if defined(STRATA_HAVE_AVXVNNI)
+#if defined(ARCHI_HAVE_AVXVNNI)
 constexpr bool kBuildAvxVnni = true;
 #else
 constexpr bool kBuildAvxVnni = false;
 #endif
-#if defined(STRATA_NATIVE_EXPERTS)
+#if defined(ARCHI_NATIVE_EXPERTS)
 constexpr bool kNativeExperts = true;
 #else
 constexpr bool kNativeExperts = false;

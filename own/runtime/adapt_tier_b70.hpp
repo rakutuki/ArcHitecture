@@ -69,7 +69,7 @@ inline int64_t auto_adapt_period(double ms_wait, double ms_pool, double ms_host,
 }
 
 /// After a prompt, the usage counts start from its routing: an expert the prompt routed with probability p holds
-/// p * period / (1 - decay) rows at the tier's steady state.  `enabled` is STRATA_USAGE_SEED != 0 (the host reads it).
+/// p * period / (1 - decay) rows at the tier's steady state.  `enabled` is ARCHI_USAGE_SEED != 0 (the host reads it).
 inline void seed_usage_from_prompt(bool enabled, std::vector<float>& usage, const std::vector<int64_t>& routed,
                                    int64_t routed_k, std::vector<int64_t>& seen, int64_t n_expert, int64_t period,
                                    double decay) {
@@ -201,9 +201,9 @@ struct AdaptTierConfig {
     int64_t every = 4;        ///< --adapt-every: a round every this many windows
     int64_t cap = 96;         ///< the swaps of one round at most
     bool arena = false;       ///< every expert is in the arena already: no exchange, no RAM move
-    bool inline_pick = false; ///< the arena chooses in the tick that starts the round (STRATA_ADAPT_PICK_INLINE)
-    bool wait_async = false;  ///< the tick waits for the batch's copies (STRATA_ADAPT_ASYNC_WAIT)
-    size_t batch = 0;         ///< copies per tick in the arena mode, 0 = all (STRATA_ADAPT_ASYNC_BATCH)
+    bool inline_pick = false; ///< the arena chooses in the tick that starts the round (ARCHI_ADAPT_PICK_INLINE)
+    bool wait_async = false;  ///< the tick waits for the batch's copies (ARCHI_ADAPT_ASYNC_WAIT)
+    size_t batch = 0;         ///< copies per tick in the arena mode, 0 = all (ARCHI_ADAPT_ASYNC_BATCH)
     size_t homes = 1;         ///< CUDA0's cache and one per layer-split stage
 };
 

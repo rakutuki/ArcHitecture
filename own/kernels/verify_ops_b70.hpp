@@ -123,7 +123,7 @@ struct StampKernel {
 
 // ---- single_task kernels ----
 
-// STRATA_DBG_GDN=1: the window count a commit-only launch reads from device memory is checked by a one-work-item kernel
+// ARCHI_DBG_GDN=1: the window count a commit-only launch reads from device memory is checked by a one-work-item kernel
 inline sycl::event gdn_dbg_keep_b70(sycl::queue& q, const int32_t* n_keep, int n_max, int32_t* keep, int32_t* bad) {
     return q.single_task([=] {
         const int n = *n_keep;

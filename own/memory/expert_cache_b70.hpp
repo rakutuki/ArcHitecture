@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -74,7 +75,7 @@ namespace detail {
 inline const char* lasterr(const CacheMemOps& o) { return o.last_error != nullptr ? o.last_error(o.ctx) : ""; }
 
 inline bool env_countdown(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     char* end = nullptr;
     const long n = v != nullptr ? std::strtol(v, &end, 10) : 0;
     if (n <= 0 || end == v) return false;
@@ -88,11 +89,11 @@ inline bool env_countdown(const char* name) {
     return true;
 }
 
-/// STRATA_TEST_ALLOC_FAIL=N: the first N single allocations of the cache fail as a refused allocation does.
-inline bool fake_alloc_fail() { return env_countdown("STRATA_TEST_ALLOC_FAIL"); }
+/// ARCHI_TEST_ALLOC_FAIL=N: the first N single allocations of the cache fail as a refused allocation does.
+inline bool fake_alloc_fail() { return env_countdown("ARCHI_TEST_ALLOC_FAIL"); }
 
-/// STRATA_TEST_PIECE_FAIL=N: the first N piece allocations from the second piece on fail (never the first).
-inline bool fake_piece_fail(bool first) { return first ? false : env_countdown("STRATA_TEST_PIECE_FAIL"); }
+/// ARCHI_TEST_PIECE_FAIL=N: the first N piece allocations from the second piece on fail (never the first).
+inline bool fake_piece_fail(bool first) { return first ? false : env_countdown("ARCHI_TEST_PIECE_FAIL"); }
 
 }  // namespace detail
 

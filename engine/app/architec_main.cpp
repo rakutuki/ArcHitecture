@@ -80,7 +80,7 @@ struct GpuCommonOps {
     ARCHI_FWD_EACH(gpu_, archi::gpu, alloc_device, alloc_host, copy, copy_async, device_name, device_sync)
     ARCHI_FWD_EACH(gpu_, archi::gpu, event_create, event_destroy, event_record, event_sync, free, last_error)
     ARCHI_FWD_EACH(gpu_, archi::gpu, mem_info, memset, stream_create, stream_destroy, stream_sync)
-    static const char* engine_version() { return STRATA_VERSION; }
+    static const char* engine_version() { return ARCHI_CORE_VERSION; }
 };
 
 namespace {
@@ -150,7 +150,7 @@ void pl_diag_print(std::FILE* f) { ge::pl_diag_print(f, g_pl_diag); }
 
 std::atomic<int64_t> g_req_vram_free_mib{-1};
 struct StallApi {
-    static const char* version() { return STRATA_VERSION; }
+    static const char* version() { return ARCHI_CORE_VERSION; }
     ARCHI_FWD_EACH(, archi::core, progress_now_ms, diag_pool_fn, diag_verify_fn, diag_pipeline_fn)
 };
 using StallOps = g19::StallOpsT<ProgressSrc, StallApi>;

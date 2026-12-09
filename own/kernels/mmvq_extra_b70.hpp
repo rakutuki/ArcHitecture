@@ -21,8 +21,8 @@
 
 #include "kernels/m15_common_b70.hpp"
 
-#ifndef STRATA_XE_IQ4_LUT_SWAR
-#define STRATA_XE_IQ4_LUT_SWAR 0
+#ifndef ARCHI_XE_IQ4_LUT_SWAR
+#define ARCHI_XE_IQ4_LUT_SWAR 0
 #endif
 
 namespace own::mmvq_extra_b70 {
@@ -97,7 +97,7 @@ alignas(4) inline constexpr int8_t iq4nl_values[16] = {-127, -104, -83, -65, -49
                                                        1,    13,   25,  38,  53,  69,  89,  113};
 struct Int2 { int x, y; };
 
-#if STRATA_XE_IQ4_LUT_SWAR
+#if ARCHI_XE_IQ4_LUT_SWAR
 inline uint32_t bsel(uint32_t a, uint32_t b, uint32_t m) {
 #if defined(__SYCL_DEVICE_ONLY__)
     return sycl::bitselect(a, b, m);
@@ -125,7 +125,7 @@ inline uint32_t iq4_lut4_swar(uint32_t q4) {
 
 // {low nibbles, high nibbles} of q4 through the codebook (CUDA's get_int_from_table_16)
 inline Int2 iq4_table_lookup(int q4) {
-#if STRATA_XE_IQ4_LUT_SWAR
+#if ARCHI_XE_IQ4_LUT_SWAR
     const uint32_t u = (uint32_t) q4;
     return {(int) iq4_lut4_swar(u & 0x0F0F0F0Fu), (int) iq4_lut4_swar((u >> 4) & 0x0F0F0F0Fu)};
 #else

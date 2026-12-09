@@ -3,6 +3,20 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.2.0] - 2026-12-09
+
+Independent-branding canonicalization release updating `architec.exe` (`architec-core-1.2.0`), `architec-vision.exe` (`architec-vision-core-1.2.0`), and `architec-launcher.exe` (`architec-launcher-1.2.0`). No SPIR-V kernel changes; existing configs, packs, and clients keep working through silent backward-compatibility paths.
+
+### Changed
+- **`ARCHI_*` environment variables are canonical** (`own/serve/env_util.py`, `own/serve/{control_vector,lang_guard,server}.py`, launcher, `config/architec.example.json`, `tools/prepare_model.py`, docs): `ARCHI_*` takes precedence over the legacy names, which remain a silent fallback when the canonical name is unset (e.g. `ARCHI_CVEC_ENABLE`, `ARCHI_VISION_SYNC_STARTUP`, `ARCHI_SKIP_DEVICE_TUNE`, `ARCHI_ARENA_NO_REGISTER`).
+- **`own/serve/` naming**: `ArchitecEngine` (legacy `StrataEngine` kept as an alias), `--engine architec` as the default (the previous value stays accepted), request fields `architec_prefix` / `architec_checkpoint` (the previous field names remain accepted; canonical fields win when both are present), `[architec]` log prefixes only.
+- **Served model names are `architec-*`** (e.g. `architec-iq3-s`, `architec-ud-iq4-xs`, `architec-gyro-m`). `GET /v1/models` advertises only canonical ids; `GET /v1/models/<id>` and `POST /v1/chat/completions` silently accept the previous `xe-strata-*` ids, and responses always report the canonical name. The GUI launcher upgrades auto-generated legacy model names on pack switch.
+- **Internal `ARCHI_*` build macros** and **`# architec` pack headers** (`native_experts.txt`, `hadamard.txt`) emitted by `tools/build_pack.py`; the reader remains backward compatible with previously built packs.
+- Bumped binary version strings to `architec-core-1.2.0`, `architec-vision-core-1.2.0`, and `architec-launcher-1.2.0`.
+
+### Tests
+- Added canonical/legacy precedence tests for the kill-switch, request fields, engine alias, model-id aliases, and launcher model-name upgrade.
+
 ## [1.1.1] - 2026-12-09
 
 Lightweight maintenance release updating `architec.exe` (`architec-core-1.1.1`), `architec-vision.exe` (`architec-vision-core-1.1.1`), and `architec-launcher.exe` (`architec-launcher-1.1.1`) with zero SPIR-V kernel changes (byte-identical SPIR-V images, `ContractionOff 13/275`) and full backward compatibility.

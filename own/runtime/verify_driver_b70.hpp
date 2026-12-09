@@ -356,7 +356,7 @@ inline bool prestaged_matches(bool prestaged, int last_t, int T, int64_t last_po
     return staged;
 }
 
-// STRATA_DBG_NAN: the first window whose head has a non-finite logit says where (`reported`: said once)
+// ARCHI_DBG_NAN: the first window whose head has a non-finite logit says where (`reported`: said once)
 inline void report_first_nonfinite(const float* logits, int T, int64_t n_vocab, int64_t pos0, const int32_t* out,
                                    bool& reported) {
     for (int t = 0; t < T && !reported; ++t) {

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,17 +14,8 @@ namespace own::m13_gdn {
 
 inline bool own_on() {
     static const bool on = []() {
-#if defined(_WIN32)
-        char* buf = nullptr;
-        std::size_t len = 0;
-        if (_dupenv_s(&buf, &len, "STRATA_M13_GDN_OWN") != 0 || !buf) return true;
-        const bool enabled = buf[0] != '0';
-        std::free(buf);
-        return enabled;
-#else
-        const char* v = std::getenv("STRATA_M13_GDN_OWN");
+        const char* v = archi::env::get("ARCHI_M13_GDN_OWN");
         return !(v && v[0] == '0');
-#endif
     }();
     return on;
 }

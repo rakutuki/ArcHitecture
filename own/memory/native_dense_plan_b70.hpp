@@ -266,7 +266,7 @@ inline bool plan_bf16_hc_q8_entries(TableMap& table_map, InRangeFn&& in_range, I
             continue;
         if (ref.ne0 > INT_MAX || ref.ne1 > INT_MAX || ref.elements != ref.ne0 * ref.ne1 ||
             ref.bytes != (uint64_t) ref.elements * 2 || !q8_rows_ok((int) ref.ne0)) {
-            err = "native dense (STRATA_HC_Q8): the arena copy of " + name + " is not a BF16 matrix";
+            err = "native dense (ARCHI_HC_Q8): the arena copy of " + name + " is not a BF16 matrix";
             return false;
         }
         const uint64_t nb = (uint64_t) ref.elements / 32;

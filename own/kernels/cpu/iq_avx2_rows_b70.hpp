@@ -6,18 +6,18 @@
 // (IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S, IQ4_XS), the K-quants Q2_K..Q6_K, IQ4_NL and Q8_0, plain and canonical rows.
 //
 // NOT a self-standing header and deliberately without an include guard: iq_avx2_b70.hpp includes it twice, inside
-// own::cpu::iq256_detail::plain (STRATA_ROWS_VNNI 0, STRATA_ROWS_FN empty) and own::cpu::iq256_detail::vnni
-// (STRATA_ROWS_VNNI 1, STRATA_ROWS_FN = target("avxvnni"); only with STRATA_AVXVNNI).  The VNNI copy runs the same loops
+// own::cpu::iq256_detail::plain (ARCHI_ROWS_VNNI 0, ARCHI_ROWS_FN empty) and own::cpu::iq256_detail::vnni
+// (ARCHI_ROWS_VNNI 1, ARCHI_ROWS_FN = target("avxvnni"); only with ARCHI_AVXVNNI).  The VNNI copy runs the same loops
 // with vpdpwssd / vpdpbusd (integer sums, the same bits).  It needs Fmt32<>, h2f, u16, u64, hsum8, sc16/sc32,
 // prefetch_distance, rows_ahead and swiglu_expr from the enclosing iq256_detail.  The SwiGLU limit is an argument.
-// Every function is STRATA_ROWS_FN so the AVX-VNNI intrinsics compile in the VNNI copy only.
-#if !defined(STRATA_ROWS_VNNI) || !defined(STRATA_ROWS_FN)
-#error "iq_avx2_rows_b70.hpp is included by iq_avx2_b70.hpp only (define STRATA_ROWS_VNNI and STRATA_ROWS_FN first)"
+// Every function is ARCHI_ROWS_FN so the AVX-VNNI intrinsics compile in the VNNI copy only.
+#if !defined(ARCHI_ROWS_VNNI) || !defined(ARCHI_ROWS_FN)
+#error "iq_avx2_rows_b70.hpp is included by iq_avx2_b70.hpp only (define ARCHI_ROWS_VNNI and ARCHI_ROWS_FN first)"
 #endif
 
 // acc + madd(p16, sc).  vpdpwssd is the madd and the add in one uop; both wrap the same way.
-STRATA_ROWS_FN inline __m256i madd_add(__m256i acc, __m256i p16, __m256i sc) {
-#if STRATA_ROWS_VNNI
+ARCHI_ROWS_FN inline __m256i madd_add(__m256i acc, __m256i p16, __m256i sc) {
+#if ARCHI_ROWS_VNNI
     return _mm256_dpwssd_avx_epi32(acc, p16, sc);
 #else
     return _mm256_add_epi32(acc, _mm256_madd_epi16(p16, sc));
@@ -26,15 +26,15 @@ STRATA_ROWS_FN inline __m256i madd_add(__m256i acc, __m256i p16, __m256i sc) {
 
 // Four u8 x s8 products per int32 lane.  vpdpbusd does not saturate where maddubs would, but maddubs cannot here: the
 // u8 side is an IQ4_NL |w| <= 127, so a pair is at most 2 * 127 * 128.
-STRATA_ROWS_FN inline __m256i dot4u(__m256i u8, __m256i s8) {
-#if STRATA_ROWS_VNNI
+ARCHI_ROWS_FN inline __m256i dot4u(__m256i u8, __m256i s8) {
+#if ARCHI_ROWS_VNNI
     return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u8, s8);
 #else
     return _mm256_madd_epi16(_mm256_maddubs_epi16(u8, s8), _mm256_set1_epi16(1));
 #endif
 }
 
-template <int TY, int NT> STRATA_ROWS_FN
+template <int TY, int NT> ARCHI_ROWS_FN
 inline void row_dot(const std::uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const int pf = prefetch_distance();
     __m256 accf[NT];
@@ -65,19 +65,19 @@ inline void row_dot(const std::uint8_t* row, int nblocks, const block_q8_K* cons
 
 // The (block k0, block k0 + 1) sums of tokens t and t + 1 (8 int32 lanes each: e, o, e2, o2) in one go:
 // [token t's even, its odd, token t + 1's even, its odd] (exact).
-STRATA_ROWS_FN inline __m128 pair_sums2(__m256i e, __m256i o, __m256i e2, __m256i o2) {
+ARCHI_ROWS_FN inline __m128 pair_sums2(__m256i e, __m256i o, __m256i e2, __m256i o2) {
     const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(e, o), _mm256_hadd_epi32(e2, o2));
     return _mm_cvtepi32_ps(_mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)));
 }
 
 // Token u's (0 or 1) row of a token pair's sums [t's even blocks, t's odd blocks, u's even, u's odd]: even + odd.
-STRATA_ROWS_FN inline float canon_pair_sum(__m128 a, int u) {
+ARCHI_ROWS_FN inline float canon_pair_sum(__m128 a, int u) {
     const __m128 v = u ? _mm_movehl_ps(a, a) : a;
     return _mm_cvtss_f32(v) + _mm_cvtss_f32(_mm_shuffle_ps(v, v, 1));
 }
 
 // One token's: [its even block's sum, its odd block's, the same again] (exact).
-STRATA_ROWS_FN inline __m128 pair_sums1(__m256i e, __m256i o) {
+ARCHI_ROWS_FN inline __m128 pair_sums1(__m256i e, __m256i o) {
     const __m256i h = _mm256_hadd_epi32(e, o);
     const __m128i f = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
     return _mm_cvtepi32_ps(_mm_hadd_epi32(f, f));
@@ -91,7 +91,7 @@ STRATA_ROWS_FN inline __m128 pair_sums1(__m256i e, __m256i o) {
 // a maddubs, a madd and an add per half, into alternating accumulators.
 // C: the canonical rows (row_dot_canon below) against xq / xd instead of y: a block's integer sum, and two blocks'
 // (d x the scale x 0.125) x sum into the even and the odd lane with one fma.
-template <bool C, int NT> STRATA_ROWS_FN
+template <bool C, int NT> ARCHI_ROWS_FN
 inline void row_dot_iq2xs_impl(const std::uint8_t* row, int nblocks, const block_q8_K* const* y, const std::int8_t* const* xq,
                                const float* const* xd, float* res) {
     static const std::uint8_t bit_sel[32] = {
@@ -215,7 +215,7 @@ inline void row_dot_iq2xs_impl(const std::uint8_t* row, int nblocks, const block
     }
 }
 
-template <int NT> STRATA_ROWS_FN
+template <int NT> ARCHI_ROWS_FN
 inline void row_dot_iq2xs(const std::uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     row_dot_iq2xs_impl<false, NT>(row, nblocks, y, nullptr, nullptr, res);
 }
@@ -225,7 +225,7 @@ inline void row_dot_iq2xs(const std::uint8_t* row, int nblocks, const block_q8_K
 // dmin * y.d * sum(m * (the activation's 32-value sums, two bsums each)).  The nibbles (and Q5_K's fifth bits) are
 // unpacked once per block for all tokens; a token pays a load, a maddubs and a madd per 32 values, and one madd of
 // its bsums against the mins per block.
-template <bool Q5, int NT> STRATA_ROWS_FN
+template <bool Q5, int NT> ARCHI_ROWS_FN
 inline void row_dot_q45k(const std::uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     constexpr int bytes = Q5 ? 176 : 144, qs_off = Q5 ? 48 : 16;
     constexpr std::uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
@@ -283,7 +283,7 @@ inline void row_dot_q45k(const std::uint8_t* row, int nblocks, const block_q8_K*
 // ---- Q6_K (14): ql[128], qh[64], 16 signed scales (one per 16 values), d.  ggml's ggml_vec_dot_q6_K_q8_K:
 // x = d * sc * (q - 32) with q in 0..63, so a block is d * y.d * (sum(sc * q.y) - 32 * sum(sc * bsums)).  The
 // 6-bit values are assembled once per block for all tokens; the offset is one madd of the token's bsums.
-template <int NT> STRATA_ROWS_FN
+template <int NT> ARCHI_ROWS_FN
 inline void row_dot_q6k(const std::uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const __m256i m4 = _mm256_set1_epi8(0x0f), m3 = _mm256_set1_epi8(0x03);
     const __m256i mc = _mm256_set1_epi8(0x0c), m30 = _mm256_set1_epi8(0x30);
@@ -331,7 +331,7 @@ inline void row_dot_q6k(const std::uint8_t* row, int nblocks, const block_q8_K* 
 // ---- Q2_K (10): scales[16] (a 4-bit scale and a 4-bit min a 16 values), qs[64], d, dmin.  ggml's
 // ggml_vec_dot_q2_K_q8_K: x = d * sc * q - dmin * m with q in 0..3, so a block is d * y.d * sum(sc * q.y) minus
 // dmin * y.d * sum(m * bsums) (a bsum a 16 values, as the scales).  Value 128k + 32j + l is bits 2j of qs[32k + l].
-template <int NT> STRATA_ROWS_FN
+template <int NT> ARCHI_ROWS_FN
 inline void row_dot_q2k(const std::uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const __m256i m3 = _mm256_set1_epi8(0x03);
     const int pf = prefetch_distance();
@@ -372,7 +372,7 @@ inline void row_dot_q2k(const std::uint8_t* row, int nblocks, const block_q8_K* 
 // x = d * sc * (q - 4 * (1 - h)) with q in 0..3 and h the hmask bit, so with q' = q + 4h in 0..7 a block is
 // d * y.d * (sum(sc * q'.y) - 4 * sum(sc * bsums)).  Value 128k + 32j + l: bits 2j of qs[32k + l], bit 4k + j of
 // hmask[l].
-template <int NT> STRATA_ROWS_FN
+template <int NT> ARCHI_ROWS_FN
 inline void row_dot_q3k(const std::uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     constexpr std::uint32_t kmask1 = 0x03030303, kmask2 = 0x0f0f0f0f;
     const __m256i m3 = _mm256_set1_epi8(0x03), four = _mm256_set1_epi8(0x04);
@@ -423,7 +423,7 @@ inline void row_dot_q3k(const std::uint8_t* row, int nblocks, const block_q8_K* 
     for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
 }
 
-template <int TY, int NT> STRATA_ROWS_FN
+template <int TY, int NT> ARCHI_ROWS_FN
 inline void row_dot_any(const std::uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     if constexpr (TY == 17)      row_dot_iq2xs<NT>(row, nblocks, y, res);
     else if constexpr (TY == 12) row_dot_q45k<false, NT>(row, nblocks, y, res);
@@ -434,7 +434,7 @@ inline void row_dot_any(const std::uint8_t* row, int nblocks, const block_q8_K* 
     else                         row_dot<TY, NT>(row, nblocks, y, res);
 }
 
-template <int TY, int NT> STRATA_ROWS_FN
+template <int TY, int NT> ARCHI_ROWS_FN
 void gu_rows(const std::uint8_t* blob, std::size_t gu_row, std::size_t up_off, int n, const void* const* act, float* const* ff,
              int r0, int r1, float (*lim_fn)()) {
     const block_q8_K* y[NT];
@@ -449,7 +449,7 @@ void gu_rows(const std::uint8_t* blob, std::size_t gu_row, std::size_t up_off, i
     }
 }
 
-template <int TY, int NT> STRATA_ROWS_FN
+template <int TY, int NT> ARCHI_ROWS_FN
 void dot_rows(const std::uint8_t* w, std::size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
@@ -460,7 +460,7 @@ void dot_rows(const std::uint8_t* w, std::size_t row_bytes, int n, const void* c
     }
 }
 
-template <int TY> STRATA_ROWS_FN
+template <int TY> ARCHI_ROWS_FN
 void gu_rows_nt(int nt, const std::uint8_t* blob, std::size_t gu_row, std::size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1, float (*lim_fn)()) {
     switch (nt) {
@@ -479,7 +479,7 @@ void gu_rows_nt(int nt, const std::uint8_t* blob, std::size_t gu_row, std::size_
 // for each 256 (xd, a float each), a block's eight 32-value units' (2 ls + 1)-weighted integer sums added first, then
 // (d x the activation's scale) x K x that sum with one fma into the even or the odd blocks' sum, two blocks a step;
 // the two sums added at the end.  The same bits as the GPU's row.
-template <int TY, int NT> STRATA_ROWS_FN
+template <int TY, int NT> ARCHI_ROWS_FN
 inline void row_dot_canon_gen(const std::uint8_t* row, int nblocks, const std::int8_t* const* xq, const float* const* xd,
                               float* res) {
     constexpr int NP = (NT + 1) / 2;   // token pairs: lanes 0, 1 the first token's even and odd sums, 2, 3 the second's
@@ -531,14 +531,14 @@ inline void row_dot_canon_gen(const std::uint8_t* row, int nblocks, const std::i
     }
 }
 
-template <int TY, int NT> STRATA_ROWS_FN
+template <int TY, int NT> ARCHI_ROWS_FN
 inline void row_dot_canon(const std::uint8_t* row, int nblocks, const std::int8_t* const* xq, const float* const* xd,
                           float* res) {
     if constexpr (TY == 17) row_dot_iq2xs_impl<true, NT>(row, nblocks, nullptr, xq, xd, res);
     else row_dot_canon_gen<TY, NT>(row, nblocks, xq, xd, res);
 }
 
-template <int TY, int NT> STRATA_ROWS_FN
+template <int TY, int NT> ARCHI_ROWS_FN
 void canon_rows(const std::uint8_t* w, std::size_t row_bytes, int n, const std::int8_t* const* xq, const float* const* xd,
                 float* const* out, int r0, int r1) {
     float res[NT];
@@ -548,7 +548,7 @@ void canon_rows(const std::uint8_t* w, std::size_t row_bytes, int n, const std::
     }
 }
 
-template <int TY> STRATA_ROWS_FN
+template <int TY> ARCHI_ROWS_FN
 void canon_rows_nt(int nt, const std::uint8_t* w, std::size_t row_bytes, int n, const std::int8_t* const* xq, const float* const* xd,
                    float* const* out, int r0, int r1) {
     switch (nt) {
@@ -563,7 +563,7 @@ void canon_rows_nt(int nt, const std::uint8_t* w, std::size_t row_bytes, int n, 
     }
 }
 
-template <bool G> STRATA_ROWS_FN
+template <bool G> ARCHI_ROWS_FN
 void canon_type(int type, int nt, const std::uint8_t* w, std::size_t row_bytes, int n, const std::int8_t* const* xq,
                 const float* const* xd, float* const* out, int r0, int r1) {
     switch (type) {
@@ -577,7 +577,7 @@ void canon_type(int type, int nt, const std::uint8_t* w, std::size_t row_bytes, 
     }
 }
 
-template <int TY> STRATA_ROWS_FN
+template <int TY> ARCHI_ROWS_FN
 void dot_rows_nt(int nt, const std::uint8_t* w, std::size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
     switch (nt) {
@@ -594,7 +594,7 @@ void dot_rows_nt(int nt, const std::uint8_t* w, std::size_t row_bytes, int n, co
 
 // The decode of each format for a variant: the gathered one (kIq256Gather) for IQ3_XXS, IQ3_S and IQ2_S.  The K-quants
 // (10-14, kq256_*) have one decode.
-template <bool G> STRATA_ROWS_FN
+template <bool G> ARCHI_ROWS_FN
 void gu_type(int type, int nt, const std::uint8_t* blob, std::size_t gu_row, std::size_t up_off, int n, const void* const* act,
              float* const* ff, int r0, int r1, float (*lim_fn)()) {
     switch (type) {
@@ -614,7 +614,7 @@ void gu_type(int type, int nt, const std::uint8_t* blob, std::size_t gu_row, std
     }
 }
 
-template <bool G> STRATA_ROWS_FN
+template <bool G> ARCHI_ROWS_FN
 void dot_type(int type, int nt, const std::uint8_t* w, std::size_t row_bytes, int n, const void* const* act, float* const* out,
               int r0, int r1) {
     switch (type) {
@@ -639,7 +639,7 @@ void dot_type(int type, int nt, const std::uint8_t* w, std::size_t row_bytes, in
 // kvalues_iq4nl pshufb decode and the |w| half of the signed x signed product.  Here both are computed once
 // per block; every token then costs a sign, a maddubs, a madd and an fmadd.  The arithmetic is ggml's - only
 // the order of the float additions differs.
-template <int NT> STRATA_ROWS_FN
+template <int NT> ARCHI_ROWS_FN
 void iq4nl_rows(const std::uint8_t* w, std::size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
                 int r0, int r1) {
     const __m128i values = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_iq4nl));
@@ -671,7 +671,7 @@ void iq4nl_rows(const std::uint8_t* w, std::size_t row_bytes, int n, const block
     }
 }
 
-STRATA_ROWS_FN void iq4nl_nt(const std::uint8_t* w, std::size_t row_bytes, int n, const block_q8_0* const* y, int nt,
+ARCHI_ROWS_FN void iq4nl_nt(const std::uint8_t* w, std::size_t row_bytes, int n, const block_q8_0* const* y, int nt,
                              float* const* out, int r0, int r1) {
     switch (nt) {
         case 1: iq4nl_rows<1>(w, row_bytes, n, y, out, r0, r1); break;
@@ -688,7 +688,7 @@ STRATA_ROWS_FN void iq4nl_nt(const std::uint8_t* w, std::size_t row_bytes, int n
 // ---- Q8_0 (type 8): 32-value blocks of 34 bytes (f16 d + 32 int8) against Q8_0 activations.  ggml-cpu's dot
 // (ggml_vec_dot_q8_0_q8_0) is single-token and takes |w| and w's sign for every token; here once per block, and a
 // token costs a sign, the dot4u and an fmadd.  |w| <= 127 for every block ggml's quantizer writes.
-template <int NT> STRATA_ROWS_FN
+template <int NT> ARCHI_ROWS_FN
 inline void q80_row(const std::uint8_t* row, int nb, const block_q8_0* const* y, float* res) {
     const int pf = prefetch_distance();
     __m256 accf[NT];
@@ -709,7 +709,7 @@ inline void q80_row(const std::uint8_t* row, int nb, const block_q8_0* const* y,
     for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
 }
 
-template <int NT> STRATA_ROWS_FN
+template <int NT> ARCHI_ROWS_FN
 void q80_rows(const std::uint8_t* w, std::size_t row_bytes, int n, const block_q8_0* const* y, float* const* out, int r0, int r1) {
     float res[NT];
     for (int r = r0; r < r1; ++r) {
@@ -718,7 +718,7 @@ void q80_rows(const std::uint8_t* w, std::size_t row_bytes, int n, const block_q
     }
 }
 
-template <int NT> STRATA_ROWS_FN
+template <int NT> ARCHI_ROWS_FN
 void q80_gu(const std::uint8_t* blob, std::size_t gu_row, std::size_t up_off, int n, const block_q8_0* const* y, float* const* ff,
             int r0, int r1, float (*lim_fn)()) {
     float g[NT], u[NT];
@@ -730,7 +730,7 @@ void q80_gu(const std::uint8_t* blob, std::size_t gu_row, std::size_t up_off, in
     }
 }
 
-STRATA_ROWS_FN void q80_rows_nt(const std::uint8_t* w, std::size_t row_bytes, int n, const block_q8_0* const* y, int nt,
+ARCHI_ROWS_FN void q80_rows_nt(const std::uint8_t* w, std::size_t row_bytes, int n, const block_q8_0* const* y, int nt,
                                 float* const* out, int r0, int r1) {
     switch (nt) {
         case 1: q80_rows<1>(w, row_bytes, n, y, out, r0, r1); break;
@@ -744,7 +744,7 @@ STRATA_ROWS_FN void q80_rows_nt(const std::uint8_t* w, std::size_t row_bytes, in
     }
 }
 
-STRATA_ROWS_FN void q80_gu_nt(const std::uint8_t* blob, std::size_t gu_row, std::size_t up_off, int n, const block_q8_0* const* y,
+ARCHI_ROWS_FN void q80_gu_nt(const std::uint8_t* blob, std::size_t gu_row, std::size_t up_off, int n, const block_q8_0* const* y,
                               int nt, float* const* ff, int r0, int r1, float (*lim_fn)()) {
     switch (nt) {
         case 1: q80_gu<1>(blob, gu_row, up_off, n, y, ff, r0, r1, lim_fn); break;
@@ -759,5 +759,5 @@ STRATA_ROWS_FN void q80_gu_nt(const std::uint8_t* blob, std::size_t gu_row, std:
 }
 
 
-#undef STRATA_ROWS_VNNI
-#undef STRATA_ROWS_FN
+#undef ARCHI_ROWS_VNNI
+#undef ARCHI_ROWS_FN

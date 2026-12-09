@@ -12,6 +12,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -44,7 +45,7 @@ constexpr int N = 2560;           // n_embd
 constexpr int HC = 4;             // streams
 constexpr int D = N * HC;         // 10240
 constexpr int LR = 320;           // hc_lr
-// STRATA_HC_Q8: `down` on (10 groups of 32 rows + the inject rows) x 16 chunks of 640 columns, each staging its chunk of
+// ARCHI_HC_Q8: `down` on (10 groups of 32 rows + the inject rows) x 16 chunks of 640 columns, each staging its chunk of
 // R' * w_norm (unscaled) for the T tokens and writing the chunk's partial dots and sums of squares; `up` adds them per stream in
 // a fixed order, applies rs and runs the epilogue.  The weights are kNativeQ8Rows' (each row's int8 values, then its fp16 scales).
 constexpr int Q8_KC = 640, Q8_NKC = D / Q8_KC;     // 16 chunks, 4 per stream
@@ -67,9 +68,9 @@ struct GrMulti {
     int T;
 };
 
-// STRATA_HC_DOWN_OWN: 2 = one row pair a sub-group (11 work-groups a chunk) instead of two (6), a timing option with the same bits.
+// ARCHI_HC_DOWN_OWN: 2 = one row pair a sub-group (11 work-groups a chunk) instead of two (6), a timing option with the same bits.
 inline int gr_down_own() {
-    static const int v = ::own::xe_verify_host::env_int_or("STRATA_HC_DOWN_OWN", 1);   // unset or empty = 1; "0" = off
+    static const int v = ::own::xe_verify_host::env_int_or("ARCHI_HC_DOWN_OWN", 1);   // unset or empty = 1; "0" = off
     return v;
 }
 
@@ -102,7 +103,7 @@ sycl::event gr_down_own_run(sycl::queue& q, const GrMulti<Args>& m, float* part,
     return gr_down_own() == 2 ? archi_own::hc_down_q8<T, 1>(q, d) : archi_own::hc_down_q8<T, 2>(q, d);
 }
 
-// STRATA_HC_Q8: the read from the Q8_0 projections; `part` holds T * Q8_NKC * PR partial dots and then T * Q8_NKC sums of
+// ARCHI_HC_Q8: the read from the Q8_0 projections; `part` holds T * Q8_NKC * PR partial dots and then T * Q8_NKC sums of
 // squares.  `stamp(buf, i)` writes a device-clock stamp (the norm is in `down`: both of the BF16 read's stamps after it).
 template <int T, class Args, class StampFn>
 sycl::event gr_read_q8(sycl::queue& q, const GrMulti<Args>& m, float* part, unsigned long long* stamp_buf, int stamp_i0,
@@ -125,7 +126,7 @@ inline void fused_gr_read_multi(sycl::queue& q, bool is_sync, WaitFn&& wait, Sta
     for (int t = 0; t < n_tok; ++t) {
         m.a[t] = a[t];
         const Args& x = a[t];
-        // the BF16 projections, or (STRATA_HC_Q8 with the BF16 copies dropped) the Q8_0 ones alone
+        // the BF16 projections, or (ARCHI_HC_Q8 with the BF16 copies dropped) the Q8_0 ones alone
         if (!x.R || !x.w_norm || (!(x.w_down && x.w_up) && !x.q8_down) || !x.lo || !x.rs || !x.mixed ||
             (x.w_inject && !x.inject_out) ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
@@ -136,7 +137,7 @@ inline void fused_gr_read_multi(sycl::queue& q, bool is_sync, WaitFn&& wait, Sta
     }
     m.xn = xn_scratch;
     m.T = n_tok;
-    if (a[0].q8_down != nullptr) {   // STRATA_HC_Q8: its partials in the scratch (T * 5,200 of its T * 10,240 floats)
+    if (a[0].q8_down != nullptr) {   // ARCHI_HC_Q8: its partials in the scratch (T * 5,200 of its T * 10,240 floats)
         const auto e = n_tok == 1   ? gr_read_q8<1>(q, m, xn_scratch, stamp_buf, stamp_i0, stamp)
                        : n_tok == 2 ? gr_read_q8<2>(q, m, xn_scratch, stamp_buf, stamp_i0, stamp)
                        : n_tok == 3 ? gr_read_q8<3>(q, m, xn_scratch, stamp_buf, stamp_i0, stamp)
@@ -396,7 +397,7 @@ inline void gr_write_multi(sycl::queue& q, bool is_sync, FinishFn&& finish, cons
                            const float* inject, const Shapes& s, float* R_out, int n_tok) {
     if (n_tok <= 0 || s.n_embd <= 0 || s.hc <= 0) return;
     static const bool per_token = [] {
-        const char* v = std::getenv("STRATA_NO_MULTI_GR");
+        const char* v = archi::env::get("ARCHI_NO_MULTI_GR");
         return v != nullptr && std::strtol(v, nullptr, 10) != 0;
     }();
     if (native_mmvf_cell() && n_tok > 1 && !per_token) {

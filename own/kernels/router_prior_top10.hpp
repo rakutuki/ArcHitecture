@@ -125,7 +125,7 @@ sycl::event router_prior_top10(sycl::queue& q, const float* logits, const std::i
     });
 }
 
-// ArcHitecture Phase 15 (Track 4): the route-prior top-10 fused with the doorbell (STRATA_ROUTE_FUSE=1 / 2).
+// ArcHitecture Phase 15 (Track 4): the route-prior top-10 fused with the doorbell (ARCHI_ROUTE_FUSE=1 / 2).
 struct RouterPriorPublishArgs {
     const float* logits = nullptr;
     const std::int32_t* resident = nullptr;

@@ -9,6 +9,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -66,9 +67,9 @@ public:
 
     explicit DraftPolicyCore(int max_t, double margin = 0.03)
         : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin) {
-        const char* e = std::getenv("STRATA_DRAFT_COST_ROBUST");
+        const char* e = archi::env::get("ARCHI_DRAFT_COST_ROBUST");
         robust_ = e && e[0] == '1';
-        const char* o = std::getenv("STRATA_POLICY_OWN");
+        const char* o = archi::env::get("ARCHI_POLICY_OWN");
         // unset or empty = 2 (own_ and prices held within 0.3 ms); "0" off, "1" own_ only, "2" own_ + set_dev
         const char mode = o && o[0] != 0 ? o[0] : '2';
         own_ = mode == '1' || mode == '2';
@@ -259,7 +260,7 @@ private:
     static constexpr double kStaleRounds = 300.0;
     static constexpr double kDraftPrior = 0.7;
     static constexpr double kProbeHeld = 0.5;
-    // STRATA_DRAFT_COST_ROBUST=1: the first kProbes samples set the cost to their minimum; a size priced dearer than a
+    // ARCHI_DRAFT_COST_ROBUST=1: the first kProbes samples set the cost to their minimum; a size priced dearer than a
     // larger measured one is re-measured every kSuspectRounds rounds.
     static constexpr double kSuspectRounds = 20.0;
     static constexpr double kSuspectRatio = 1.05;

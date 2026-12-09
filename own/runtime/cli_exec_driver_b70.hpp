@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -213,7 +214,7 @@ inline int run_cli_exec(B& b) {
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
-            for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+            for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (ARCHI_REFILL_BLOCKING=1: each)
                 const bool tb = srcp->transient(i / g.n_expert, i % g.n_expert);   // see the serve loop's refill
                 const uint8_t* b = O::call_blob_to_copy(srcp, i / g.n_expert, i % g.n_expert, fill_tmp);
                 const int64_t nb = (int64_t) O::expert_layout().blob_bytes(i / g.n_expert);
@@ -567,9 +568,9 @@ inline int run_cli_exec(B& b) {
         typename O::GpuEventT* adapt_ev = nullptr;
         O::gpu_event_create(&adapt_ev);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
-        // STRATA_TRACE_ADAPT=1: whether a round's copies had landed when the next window read the table, and why an
+        // ARCHI_TRACE_ADAPT=1: whether a round's copies had landed when the next window read the table, and why an
         // adapt round did or did not swap
-        static const bool trace_adapt = std::getenv("STRATA_TRACE_ADAPT") != nullptr;
+        static const bool trace_adapt = archi::env::get("ARCHI_TRACE_ADAPT") != nullptr;
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
             if (wait) O::gpu_event_sync(adapt_ev);
@@ -710,10 +711,10 @@ inline int run_cli_exec(B& b) {
         const uint64_t file_bytes0 = src.file_read_bytes();
         const typename O::FileIoCounters io0 = src.io_counters();
         const int64_t zc0 = src.zero_copies();
-        // STRATA_SPEC_WATCH=<seconds> (diagnostics, off by default; upstream 4c3edf476): the serve watchdog for this
+        // ARCHI_SPEC_WATCH=<seconds> (diagnostics, off by default; upstream 4c3edf476): the serve watchdog for this
         // loop.  A run whose verify windows and prompt chunks stop beating for that long prints the stage it is in and
         // the stall report, then ends.
-        if (const char* sw = std::getenv("STRATA_SPEC_WATCH"); sw != nullptr && std::atoi(sw) > 0) {
+        if (const char* sw = archi::env::get("ARCHI_SPEC_WATCH"); sw != nullptr && std::atoi(sw) > 0) {
             const int limit = std::atoi(sw);
             O::progress().busy.store(true);
             std::thread([limit] {
@@ -774,7 +775,7 @@ inline int run_cli_exec(B& b) {
                 chain_n = O::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
                                                              std::min(o.lookup_chain, room - T), o.lookup_chain_min,
                                                              cbuf.data(), &cm, &csrc);
-                if (chain_n > 0 && std::getenv("STRATA_LOOKUP_CHAIN_FIXED") == nullptr) {
+                if (chain_n > 0 && archi::env::get("ARCHI_LOOKUP_CHAIN_FIXED") == nullptr) {
                     double p_mtp = 1.0;
                     for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
                     chain_n = policy.chain(T, p_mtp, chain_n, cm);
@@ -802,7 +803,7 @@ inline int run_cli_exec(B& b) {
             drive.d.failed = false;
             // #463: the previous adapt round's copies land first - with a non-blocking query, whether a swapped-in
             // expert ran on the GPU or the CPU (they round differently) depended on the copy's timing
-            // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
+            // (ARCHI_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
             if (O::call_adapt_nowait()) apply_pending(false);
             else if (pending.empty() || ++pending_age >= O::call_adapt_lag()) apply_pending(true);
             if (!ver.run(T, window.data(), p, O::call_drive_pool_multi, &drive, outv.data(), err)) {
@@ -854,7 +855,7 @@ inline int run_cli_exec(B& b) {
             }
             if (adapt_period > 0 && (p + a + 1) / adapt_period > p / adapt_period)
                 adapt_thr = std::thread([&] {
-                    O::name_this_thread("strata-adapt");
+                    O::name_this_thread("architec-adapt");
                     O::aux_cpus_pin_current_thread();
                     adapt_ok = adapt();
                 });

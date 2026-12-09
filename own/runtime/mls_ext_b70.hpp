@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -180,12 +181,12 @@ inline decltype(auto) mtp_clear_staging_guard(SelfT& s, Fn&& fn) {
 // ---- Layer runtime flags, GDN zero-state, QSA resolve, and adapter builders (layer.cpp) ----
 
 inline bool kv_ring_off_env() {
-    static const bool v = std::getenv("STRATA_KV_RING_OFF") != nullptr;
+    static const bool v = archi::env::get("ARCHI_KV_RING_OFF") != nullptr;
     return v;
 }
 
 inline bool kv_main_off_env() {
-    static const bool v = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
+    static const bool v = archi::env::get("ARCHI_KV_MAIN_OFF") != nullptr;
     return v;
 }
 
@@ -366,7 +367,7 @@ inline DstStatus map_gpu_status(SrcStatus st) {
 
 inline int session_tg_flush_us() {
     static const int v = [] {
-        const char* e = std::getenv("STRATA_TG_FLUSH_US");
+        const char* e = archi::env::get("ARCHI_TG_FLUSH_US");
         return e ? std::atoi(e) : 2000;
     }();
     return v;

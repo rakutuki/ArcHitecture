@@ -6,11 +6,12 @@
 // the GPU's shared-memory budget from dxgi.dll, physical RAM, read-ahead advice, file-cache drop, free RAM) as
 // header-only code with no engine include.  <windows.h> is included only here, behind the macro guard below, so no
 // -fsycl translation unit that includes this header sees it unless it asked for it.  The two process-wide caches
-// (STRATA_READ_AHEAD, the WSL probe) are NOT held here: this header has `*_probe()` functions, and the engine's
+// (ARCHI_READ_AHEAD, the WSL probe) are NOT held here: this header has `*_probe()` functions, and the engine's
 // src/platform/memory.cpp caches their answers once.
 #pragma once
 
 #include <cstdint>
+#include "runtime/env_b70.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -180,9 +181,9 @@ inline uint64_t total_physical_memory() {
     return pages > 0 && page > 0 ? (uint64_t) pages * (uint64_t) page : 0;
 }
 
-/// STRATA_READ_AHEAD (unset or non-zero = on); the caller caches the answer.
+/// ARCHI_READ_AHEAD (unset or non-zero = on); the caller caches the answer.
 inline bool read_ahead_probe() {
-    const char* v = std::getenv("STRATA_READ_AHEAD");
+    const char* v = archi::env::get("ARCHI_READ_AHEAD");
     return v == nullptr || std::strtol(v, nullptr, 10) != 0;
 }
 

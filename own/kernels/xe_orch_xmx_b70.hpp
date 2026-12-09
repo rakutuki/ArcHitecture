@@ -10,6 +10,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
@@ -40,9 +41,9 @@ struct Env {
 };
 
 /// Whether the device runs these kernels: a joint_matrix combination of 8 x 16 x 16 for the input type with FP32 accumulators,
-/// and 16-wide sub-groups.  STRATA_NO_XMX=1 says no.
+/// and 16-wide sub-groups.  ARCHI_NO_XMX=1 says no.
 inline bool device_has_xmx(const sycl::device& d, mx::matrix_type in, CombosFn combos) {
-    if (const char* v = std::getenv("STRATA_NO_XMX"); v != nullptr && std::strtol(v, nullptr, 10) != 0) return false;
+    if (const char* v = archi::env::get("ARCHI_NO_XMX"); v != nullptr && std::strtol(v, nullptr, 10) != 0) return false;
     const auto sg = d.get_info<sycl::info::device::sub_group_sizes>();
     if (std::find(sg.begin(), sg.end(), size_t(16)) == sg.end()) return false;
     for (const auto& c : combos(d)) {
@@ -57,7 +58,7 @@ inline bool device_has_xmx(const sycl::device& d, mx::matrix_type in, CombosFn c
 
 /// Whether the device builds the kernels' large register file (grf_size<256>): one kernel is asked for once, before any launch.
 inline bool large_grf_ok(const sycl::queue& compute, const sycl::device& d) {
-    const char* fp = std::getenv("STRATA_FORCE_PROBE_KERNEL");
+    const char* fp = archi::env::get("ARCHI_FORCE_PROBE_KERNEL");
     const bool force_probe = (fp != nullptr && fp[0] == '1' && fp[1] == '\0');
     if (::archi_own::b70_startup::skip_xmx_probe_policy(d.get_info<sycl::info::device::name>(),
                                                         d.get_backend() == sycl::backend::ext_oneapi_level_zero, force_probe))
@@ -68,7 +69,7 @@ inline bool large_grf_ok(const sycl::queue& compute, const sycl::device& d) {
             compute.get_context(), {d}, {sycl::get_kernel_id<::own::xmx_gemm_b70::detail::GemmB70<sycl::half, 128, 256, false, 2>>()});
         return true;
     } catch (const sycl::exception& e) {
-        std::fprintf(stderr, "architec: the GPU does not build kernels with the large register file (%s): XeStrata's own "
+        std::fprintf(stderr, "architec: the GPU does not build kernels with the large register file (%s): ArcHitecture's own "
                      "matrix-product kernels take their DP4a form\n", e.what());
         return false;
     }
@@ -102,9 +103,9 @@ inline bool xmx_gemm_ok(const void* X, const void* W, const float* Y, int64_t N,
     return N >= 16 && N % 16 == 0 && K >= 32 && K % 32 == 0 && ldy >= N && ldy % 16 == 0 && al(X) && al(W) && al(Y);
 }
 
-// STRATA_XMX_GEMM_OWN_VAR (0..kVariants-1, else clamped), read at each call
+// ARCHI_XMX_GEMM_OWN_VAR (0..kVariants-1, else clamped), read at each call
 inline int own_var() {
-    const char* e = std::getenv("STRATA_XMX_GEMM_OWN_VAR");
+    const char* e = archi::env::get("ARCHI_XMX_GEMM_OWN_VAR");
     const int v = e != nullptr && e[0] != 0 ? std::atoi(e) : 0;
     return std::clamp(v, 0, ::own::xmx_gemm_b70::kVariants - 1);
 }

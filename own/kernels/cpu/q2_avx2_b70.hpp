@@ -7,7 +7,7 @@
 //
 // Include this only from a translation unit compiled for AVX2 + FMA + F16C (NOT AVX-512), so nothing here can fault on
 // those CPUs.  The row kernel's AVX-VNNI copy (vpdpbusd, the same sums) is compiled under its own target attribute
-// (STRATA_AVXVNNI, #795) and called only where the caller says the CPU has AVX-VNNI (`avxvnni_ok` / `vnni`).
+// (ARCHI_AVXVNNI, #795) and called only where the caller says the CPU has AVX-VNNI (`avxvnni_ok` / `vnni`).
 // Internals live in own::cpu::q2x256, apart from the AVX-512 kernels (q2_expert_b70.hpp), to keep their inline
 // symbols from ever being merged across translation units compiled for different ISAs.
 //
@@ -24,6 +24,7 @@
 #pragma once
 
 #include <immintrin.h>
+#include "runtime/env_b70.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -33,8 +34,8 @@
 
 #include "cpu_common_b70.hpp"
 
-// STRATA_AVXVNNI (CMake: the compiler has the AVX-VNNI intrinsics; cpu_common_b70.hpp defaults it to 0)
-#if STRATA_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
+// ARCHI_AVXVNNI (CMake: the compiler has the AVX-VNNI intrinsics; cpu_common_b70.hpp defaults it to 0)
+#if ARCHI_AVXVNNI && (defined(__GNUC__) || defined(__clang__))
 #define OWN_Q2AVX2_VNNI_FN __attribute__((target("avxvnni")))
 #else
 #define OWN_Q2AVX2_VNNI_FN
@@ -126,7 +127,7 @@ inline void rows_nt(const std::uint8_t* w, std::size_t row_bytes, int nblocks, c
 
 }  // namespace plain
 
-#if STRATA_AVXVNNI
+#if ARCHI_AVXVNNI
 namespace vnni {
 
 // vpdpbusd is one uop where maddubs + madd(ones) take two on the multiply ports; maddubs cannot saturate (a pair is at
@@ -188,9 +189,9 @@ inline void rows_nt(const std::uint8_t* w, std::size_t row_bytes, int nblocks, c
 }
 
 }  // namespace vnni
-#endif  // STRATA_AVXVNNI
+#endif  // ARCHI_AVXVNNI
 
-// ========================== the "bit-plane" row dot (default; STRATA_Q2_BITPLANE=0: off) ==========================
+// ========================== the "bit-plane" row dot (default; ARCHI_Q2_BITPLANE=0: off) ==========================
 //   * NO INTERLEAVE: byte i of a block's 16 code bytes holds the codes of values 4i..4i+3; `(bytes >> 2k) & 3` is
 //     "plane k".  The activation is permuted once per token (act_quant_q8_1_avx2 -> qp) into the same plane order.
 //     Two blocks share one ymm (one per 128-bit lane).
@@ -296,21 +297,21 @@ inline void bitplane_image(AQ& a) {
 
 }  // namespace q2x256
 
-/// Unless STRATA_Q2_BITPLANE=0 (read once): the AVX-2 Q2_0 kernel reads the bit-plane image instead of the plain one.
+/// Unless ARCHI_Q2_BITPLANE=0 (read once): the AVX-2 Q2_0 kernel reads the bit-plane image instead of the plain one.
 inline bool q2_bitplane_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRATA_Q2_BITPLANE");
+        const char* e = archi::env::get("ARCHI_Q2_BITPLANE");
         return e == nullptr || std::strtol(e, nullptr, 10) != 0;
     }();
     return on;
 }
 
 /// Rows [r0, r1) of a Q2_0 GGUF matrix against `nt` activations with AVX-VNNI on or off (`vnni` is honoured only where
-/// the build has STRATA_AVXVNNI; the caller guarantees the CPU runs it).
+/// the build has ARCHI_AVXVNNI; the caller guarantees the CPU runs it).
 template <class AQ>
 inline void q2_0_gguf_rows_multi_avx2_v(bool vnni_rows, const std::uint8_t* w, std::size_t row_bytes, int nblocks,
                                         const AQ* const* a, int nt, float* const* out, int r0, int r1) {
-#if STRATA_AVXVNNI
+#if ARCHI_AVXVNNI
     if (vnni_rows) {
         q2x256::vnni::rows_nt(w, row_bytes, nblocks, a, nt, out, r0, r1);
         return;
@@ -320,12 +321,12 @@ inline void q2_0_gguf_rows_multi_avx2_v(bool vnni_rows, const std::uint8_t* w, s
     q2x256::plain::rows_nt(w, row_bytes, nblocks, a, nt, out, r0, r1);
 }
 
-/// The pre-bit-plane AVX-2 kernel (STRATA_Q2_BITPLANE=0).  `avxvnni_ok` = the CPU (and OS) runs AVX-VNNI
-/// (cpu_avxvnni_ok() in the engine); it is used only where the build has STRATA_AVXVNNI.
+/// The pre-bit-plane AVX-2 kernel (ARCHI_Q2_BITPLANE=0).  `avxvnni_ok` = the CPU (and OS) runs AVX-VNNI
+/// (cpu_avxvnni_ok() in the engine); it is used only where the build has ARCHI_AVXVNNI.
 template <class AQ>
 inline void q2_0_gguf_rows_multi_avx2_legacy(bool avxvnni_ok, const std::uint8_t* w, std::size_t row_bytes, int nblocks,
                                              const AQ* const* a, int nt, float* const* out, int r0, int r1) {
-    q2_0_gguf_rows_multi_avx2_v(STRATA_AVXVNNI && avxvnni_ok, w, row_bytes, nblocks, a, nt, out, r0, r1);
+    q2_0_gguf_rows_multi_avx2_v(ARCHI_AVXVNNI && avxvnni_ok, w, row_bytes, nblocks, a, nt, out, r0, r1);
 }
 
 template <class AQ>
@@ -352,7 +353,7 @@ inline void q2_0_gguf_rows_multi_avx2(bool avxvnni_ok, const std::uint8_t* w, st
 }
 
 /// `x` -> `a`, AVX2 form of the scalar rule (max |x|, one multiply, +-0.5 away from zero, truncation, clamp), plus the
-/// bit-plane image when STRATA_Q2_BITPLANE is on.
+/// bit-plane image when ARCHI_Q2_BITPLANE is on.
 template <class AQ>
 inline void act_quant_q8_1_avx2(const float* x, int n, AQ& a) {
     using q2x256::QKA;

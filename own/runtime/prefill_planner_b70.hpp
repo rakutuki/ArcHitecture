@@ -184,7 +184,7 @@ struct CarveIn {
     int64_t n_expert = 0;
     QsaIn qsa;
     bool mmq_any = false, mmq_fallback = true, xs_in_dm = true, hc_in_region = true, bf16x2_hc = false;
-    bool group_cap = false;              // mmq_group_rows_cap's switch (Prefill::set_group_cap or STRATA_MMQ_GROUP_CAP)
+    bool group_cap = false;              // mmq_group_rows_cap's switch (Prefill::set_group_cap or ARCHI_MMQ_GROUP_CAP)
     // q8_bytes(rows, cols) of the engine's MMQ module, as the two sizes moe_layout needs; computed by the caller from
     // gr_rows(): gr = mmq_any && !mmq_fallback ? mmq_group_rows_cap(T, K, group_cap) : T * K
     uint64_t q8_x_bytes = 0, q8_h_bytes = 0;
@@ -220,7 +220,7 @@ inline CarvePlan carve_plan(const CarveIn& in) {
 }
 
 /// Origin: own (ArcHitecture) - M9-1 (P1): the qsa select batch (queries scored per launch).  `requested` <= 256 (the default:
-/// STRATA_M9_SEL_BATCH unset or 0) returns 256 = the engine's value, the carve unchanged.  A larger request is rounded down to a
+/// ARCHI_M9_SEL_BATCH unset or 0) returns 256 = the engine's value, the carve unchanged.  A larger request is rounded down to a
 /// multiple of 256 and clamped to the largest value for which the QSA half's scratch (qsa_layout(..).used) still fits the region
 /// the carve already has at 256 (the max over the GDN / QSA / MoE / hc halves): +0 bytes of VRAM by construction.  Pure;
 /// `base`'s qsa.sel_batch is ignored.
@@ -327,7 +327,7 @@ inline uint64_t bytes_needed_b70(const BytesIn& in) {
     o.take<float>(T * N); o.take<float>(T * (size_t) d.D); o.take<float>(T * (size_t) d.HC);
     if (!in.carve.hc_in_region) o.take<uint8_t>((size_t) hc_set_bytes(T, in.carve.bf16x2_hc, d));
     o.take<float>(T * (size_t) d.HC); o.take<float>(T * N); o.take<uint16_t>(T * N); o.take<uint16_t>(T * N);
-    if (!in.emb_reuse_account) o.take<float>(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
+    if (!in.emb_reuse_account) o.take<float>(T * N);   // bo: aliases emb in carve; still counted unless ARCHI_EMB_REUSE_ACCOUNT=1
     if (in.bf16x2) o.take<uint16_t>(T * N);
     o.take<int32_t>(T * (size_t) in.step_count);
     const CarvePlan cp = carve_plan(in.carve);
@@ -351,7 +351,7 @@ inline uint64_t bytes_needed_b70(const BytesIn& in) {
 // B. KVA applicability and the expert stream
 // =====================================================================================================================
 
-/// STRATA_KVA's approximate-prefix plan of one run: positions [0, frontier) are approximated in the layers at and after
+/// ARCHI_KVA's approximate-prefix plan of one run: positions [0, frontier) are approximated in the layers at and after
 /// `split`.  `only`: 0 all, 1 GDN layers only, 2 QSA layers only (KvaConfig::Only's order).
 struct KvaPlan {
     bool run = false;
@@ -429,7 +429,7 @@ inline bool build_chunk_stream(const SeqOps& ops, int64_t lb, int64_t le, int64_
     return true;
 }
 
-/// The cross-chunk stream (STRATA_PREFILL_CROSS_CHUNK): one sequence over the run's stream_all chunks, at global
+/// The cross-chunk stream (ARCHI_PREFILL_CROSS_CHUNK): one sequence over the run's stream_all chunks, at global
 /// indices (ring slot = index % ring).
 struct CrossStream {
     std::vector<StreamEntry> seq;
@@ -530,7 +530,7 @@ private:
 // C. CPU/GPU share controller and the MoE 3-way host grouping
 // =====================================================================================================================
 
-/// STRATA_PREFILL_CPU_SHARE (auto): the measured share and the gate.  Running means of the CPU's ms per expert and the
+/// ARCHI_PREFILL_CPU_SHARE (auto): the measured share and the gate.  Running means of the CPU's ms per expert and the
 /// GPU's per streamed expert; adjacent layers of the two arms give a ratio (with / without) and the median of the last
 /// kRatios decides.  All the arithmetic is the engine's, in its order.
 class CpuShareController {
@@ -785,7 +785,7 @@ struct PrefillMoeGroupPlanner {
 // D. The layer-split hand-off's worker queue
 // =====================================================================================================================
 
-/// STRATA_HANDOFF_PIPE: one thread that runs the jobs in turn (a thread per chunk was ~1 ms from the hand-off to the
+/// ARCHI_HANDOFF_PIPE: one thread that runs the jobs in turn (a thread per chunk was ~1 ms from the hand-off to the
 /// next stage's first call).  `on_start` (a plain function, copied by value) pins the thread to the spare CPUs.
 class PrefillWorkerQueue {
 public:

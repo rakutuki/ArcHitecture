@@ -1,5 +1,5 @@
 # Origin: own (ArcHitecture)
-"""ResidentVision: resident `strata-vision` child; image -> .sve embedding file via ENC/OK line protocol."""
+"""ResidentVision: resident `architec-vision` child; image -> .sve embedding file via ENC/OK line protocol."""
 import base64
 import hashlib
 import io

@@ -5,6 +5,7 @@
 // engine/vision/vision_dispatch.cpp - ArcHitecture-H: CPUID/XCR0 based tier selection and the validated entry points.
 // Compiled with x86-64-v3 only (no AVX-512 / AVX-VNNI instruction here).
 #include "vision_dispatch.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <atomic>
 #include <cstdlib>
@@ -86,7 +87,7 @@ const Cpu& cpu() {
 }
 
 bool env_one(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v != nullptr && v[0] == '1';
 }
 
@@ -119,9 +120,9 @@ const VisionIsaKernels* kernels_of(VisionIsa isa) {
 }
 
 VisionIsa select_isa() {
-    if (env_one("STRATA_FORCE_AVX2") || env_one("ARCHI_FORCE_AVX2")) return VisionIsa::Avx2;
+    if (env_one("ARCHI_FORCE_AVX2")) return VisionIsa::Avx2;
     if (vision_isa_available(VisionIsa::Avx512)) return VisionIsa::Avx512;
-    if (!env_one("STRATA_NO_AVXVNNI") && !env_one("ARCHI_NO_AVXVNNI") && vision_isa_available(VisionIsa::AvxVnni))
+    if (!env_one("ARCHI_NO_AVXVNNI") && vision_isa_available(VisionIsa::AvxVnni))
         return VisionIsa::AvxVnni;
     return VisionIsa::Avx2;
 }

@@ -23,7 +23,7 @@
 // GRF, 1: 256 GRF (K step 32, single-buffered; the tail blocks in a second small launch); topk 0: work-group 1024 for nq < 32,
 // 256 from 32, 1: 512.  A variant outside 0..kVariants - 1 runs 0.
 //
-// ArcHitecture M8-1 (variant 2 of each; opt-in, the callers' STRATA_M8_QSA_* switches default to off):
+// ArcHitecture M8-1 (variant 2 of each; opt-in, the callers' ARCHI_M8_QSA_* switches default to off):
 //   scores_dec 2      ScoresDecMultiK: a sub-group scores BPG = 8 consecutive blocks with the queries' q_idx and the dead key
 //                     loaded once for the 8 (1/8 of the q_idx / dead loads); the same arithmetic as variants 0 and 1, so the
 //                     same score bits.  nq == 1 runs the lean ScoresDec1K (measured faster there).
@@ -33,19 +33,20 @@
 //                     accumulation; 32 queries x 4 heads x 64 blocks a work-group of 16 sub-groups).  Rounds q_idx and the keys
 //                     to FP16 (clamped to +-65504): gated by dnll.
 //
-// ArcHitecture M9-1 (opt-in; the callers' STRATA_M9_QSA_* switches default to off):
-//   ScoresPrefillXMXBF16K  the variant-2 tile scorer with the keys from the BF16 mirror (STRATA_M9_QSA_PF_BF16_KEY)
+// ArcHitecture M9-1 (opt-in; the callers' ARCHI_M9_QSA_* switches default to off):
+//   ScoresPrefillXMXBF16K  the variant-2 tile scorer with the keys from the BF16 mirror (ARCHI_M9_QSA_PF_BF16_KEY)
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 
-#ifndef STRATA_DEVICE_NOT_INTEL
-#define STRATA_DEVICE_NOT_INTEL 0
+#ifndef ARCHI_DEVICE_NOT_INTEL
+#define ARCHI_DEVICE_NOT_INTEL 0
 #endif
 
 namespace own::qsa_sel {
@@ -61,12 +62,12 @@ constexpr int kCandCells = 8188;      // a radix bin of at most this many cells 
 // ArcHitecture M14 kill-switches (default ON unless the variable is exactly "0"; read once).  Every one is 0-ULP: "=1" yields the
 // same scores / ids bit for bit as "=0".
 inline bool m14_env_on(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return !(v != nullptr && v[0] == '0' && v[1] == '\0');
 }
-inline bool m14_topk_pf_bm() { static const bool on = m14_env_on("STRATA_M14_TOPK_PF_BM"); return on; }
-inline bool m14_scores_pf_opt() { static const bool on = m14_env_on("STRATA_M14_SCORES_PF_OPT"); return on; }
-inline bool m14_qsa_dec_opt() { static const bool on = m14_env_on("STRATA_M14_QSA_DEC_OPT"); return on; }
+inline bool m14_topk_pf_bm() { static const bool on = m14_env_on("ARCHI_M14_TOPK_PF_BM"); return on; }
+inline bool m14_scores_pf_opt() { static const bool on = m14_env_on("ARCHI_M14_SCORES_PF_OPT"); return on; }
+inline bool m14_qsa_dec_opt() { static const bool on = m14_env_on("ARCHI_M14_QSA_DEC_OPT"); return on; }
 
 namespace detail {
 namespace syclex = sycl::ext::oneapi::experimental;
@@ -498,7 +499,7 @@ struct ScoresPrefillXMXK {
     }
 
     void operator()(sycl::nd_item<2> it) const {
-#if defined(STRATA_DEVICE_NOT_INTEL) && STRATA_DEVICE_NOT_INTEL
+#if defined(ARCHI_DEVICE_NOT_INTEL) && ARCHI_DEVICE_NOT_INTEL
         (void) it;
 #else
         namespace mx = sycl::ext::oneapi::experimental::matrix;
@@ -570,7 +571,7 @@ struct ScoresPrefillXMXK {
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Kernel 2c (M9-1 P1-A, opt-in STRATA_M9_QSA_PF_BF16_KEY): ScoresPrefillXMXK with the keys read from the BF16 mirror of the pooled
+// Kernel 2c (M9-1 P1-A, opt-in ARCHI_M9_QSA_PF_BF16_KEY): ScoresPrefillXMXK with the keys read from the BF16 mirror of the pooled
 // keys (idx_pooled_bf16, [blocks, 128] row-major) instead of the FP32 `pooled`: half the key bytes.  The matrix engine stays the
 // native FP16 one (8 x 16 x 16 DPAS, FP32 accumulation, SLM 10 + 5 + 8 KiB): each BF16 key is widened to FP32 (exact: the high half
 // of the FP32), then clamped and rounded to FP16 exactly as ScoresPrefillXMXK rounds a pooled FP32 key.  A key that is already a
@@ -603,7 +604,7 @@ struct ScoresPrefillXMXBF16K {
     static float bf16_to_f32(uint32_t u) { return sycl::bit_cast<float>((uint32_t) (u & 0xffffu) << 16); }
 
     void operator()(sycl::nd_item<2> it) const {
-#if defined(STRATA_DEVICE_NOT_INTEL) && STRATA_DEVICE_NOT_INTEL
+#if defined(ARCHI_DEVICE_NOT_INTEL) && ARCHI_DEVICE_NOT_INTEL
         (void) it;
 #else
         namespace mx = sycl::ext::oneapi::experimental::matrix;
@@ -693,7 +694,7 @@ struct ScoresPrefillXMXBF16K {
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Kernel 2d (M14 P2, STRATA_M14_SCORES_PF_OPT): ScoresPrefillXMXBF16K with a 64-query tile.  Per output element the arithmetic is
+// Kernel 2d (M14 P2, ARCHI_M14_SCORES_PF_OPT): ScoresPrefillXMXBF16K with a 64-query tile.  Per output element the arithmetic is
 // the same (FP16 DPAS over K = 128 in the same four steps of 32, FP32 accumulation, relu per head summed in head order), so the
 // scores are bit-identical; only the tile is bigger: 64 queries (256 rows) x 64 blocks, so each BF16 key row is read from global
 // memory once per 64 queries instead of 32 (half the pooled_bf16 traffic).  Sub-group (m, n) = (s / 2, s % 2) owns 32 rows (8
@@ -728,7 +729,7 @@ struct ScoresPrefillXMXBF16OptK {
     static float bf16_to_f32(uint32_t u) { return sycl::bit_cast<float>((uint32_t) (u & 0xffffu) << 16); }
 
     void operator()(sycl::nd_item<2> it) const {
-#if defined(STRATA_DEVICE_NOT_INTEL) && STRATA_DEVICE_NOT_INTEL
+#if defined(ARCHI_DEVICE_NOT_INTEL) && ARCHI_DEVICE_NOT_INTEL
         (void) it;
 #else
         namespace mx = sycl::ext::oneapi::experimental::matrix;
@@ -895,7 +896,7 @@ inline void pick_digit(const sycl::nd_item<1>& it, int t, int h, int above, int6
     it.barrier(sycl::access::fence_space::local_space);
 }
 
-// M11-2 D3_BM (default ON for <1024,16>; STRATA_M11_TOPK_BM=0 restores AD-432): the count pass records gt/tied blocks in
+// M11-2 D3_BM (default ON for <1024,16>; ARCHI_M11_TOPK_BM=0 restores AD-432): the count pass records gt/tied blocks in
 // the idle `hist` SLM array (2 x 2048 words, +0 B SLM/VRAM, nb <= 65536) so emit reads no global scores.  0-ULP ids exact.
 template <int WG_VAL, int N_HIST, bool BM = false>
 struct TopkK {
@@ -1085,7 +1086,7 @@ inline sycl::event launch_scores_dec_multi_t(sycl::queue& q, const float* pooled
         return q.parallel_for(sycl::nd_range<1>(rg1 * K1::WG, K1::WG),
                               K1{pooled, pooled_bf16, dead, q_idx, steps, nq, max_blocks, scores});
     }
-    if (nq == 5 && m14_qsa_dec_opt()) {   // M14 D2 (STRATA_M14_QSA_DEC_OPT): the MTP window's 5 queries in ONE pass over the keys
+    if (nq == 5 && m14_qsa_dec_opt()) {   // M14 D2 (ARCHI_M14_QSA_DEC_OPT): the MTP window's 5 queries in ONE pass over the keys
         using K5 = ScoresDecMultiK<BF16, 5>;
         const size_t rg5 = (size_t) ((reach + K5::BLOCKS_PER_WG - 1) / K5::BLOCKS_PER_WG);
         return q.parallel_for(sycl::nd_range<1>(rg5 * K5::WG, K5::WG),
@@ -1239,7 +1240,7 @@ inline sycl::event scores_prefill_xmx_bf16(sycl::queue& q, const uint16_t* poole
                                            float* scores) {
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     return detail::launch_scores_prefill_xmx_bf16(q, pooled_bf16, dead, q_idx, steps, nq, max_blocks, reach, scores,
-                                                  m14_scores_pf_opt());   // M14 P2: STRATA_M14_SCORES_PF_OPT
+                                                  m14_scores_pf_opt());   // M14 P2: ARCHI_M14_SCORES_PF_OPT
 }
 
 /// The selection for nq queries; ids [nq, cap].  Variant 0: work-group 1024 for nq < 32 (when `allow_1024`, else 512), 256
@@ -1247,7 +1248,7 @@ inline sycl::event scores_prefill_xmx_bf16(sycl::queue& q, const uint16_t* poole
 /// allow_1024).
 inline bool topk_bm_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_M11_TOPK_BM");
+        const char* v = archi::env::get("ARCHI_M11_TOPK_BM");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;
@@ -1261,7 +1262,7 @@ inline sycl::event launch_topk_b70(sycl::queue& q, const float* scores, const in
         return bm ? detail::launch_topk_t<1024, 16, true>(q, scores, steps, nq, max_blocks, cap, ids)
                   : detail::launch_topk_t<1024, 16, false>(q, scores, steps, nq, max_blocks, cap, ids);
     }
-    // M14 P2 (STRATA_M14_TOPK_PF_BM): the prefill window (nq >= 32) with the block bitmap in SLM (16 x 256 words) so the emit
+    // M14 P2 (ARCHI_M14_TOPK_PF_BM): the prefill window (nq >= 32) with the block bitmap in SLM (16 x 256 words) so the emit
     // pass reads no scores (the 8-row histogram re-read them); SLM ~ 26 KiB (4 work-groups a core); the same ids.
     if (m14_topk_pf_bm()) return detail::launch_topk_t<256, 16, true>(q, scores, steps, nq, max_blocks, cap, ids);
     return detail::launch_topk_t<256, 8>(q, scores, steps, nq, max_blocks, cap, ids);

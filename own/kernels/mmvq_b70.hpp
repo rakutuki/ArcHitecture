@@ -29,6 +29,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -460,12 +461,12 @@ inline void launch_var(sycl::queue& q, const void* w, const void* x, float* y, i
     }
 }
 
-// M9 (opt-in): STRATA_M9_MMVQ_2560_CFG = p4 | p1r4 | p1r8 | p8 | p2 forces the launch configuration of Q8 rows ONLY with
+// M9 (opt-in): ARCHI_M9_MMVQ_2560_CFG = p4 | p1r4 | p1r8 | p8 | p2 forces the launch configuration of Q8 rows ONLY with
 // n_in == 2560 and n_out < 65536 (B70 micro-bench: Q8 n_in 2560 kP1R4 is 15.5% .. 24.2% faster, while Q6_K there keeps kP2:
 // 48.4 vs 79.6 us, so Q6_K is never overridden).  Unset / empty / unknown = -1 = no override (pick_cfg unchanged).  Read once.
 inline int cfg_2560_override() {
     static const int v = [] {
-        const char* e = std::getenv("STRATA_M9_MMVQ_2560_CFG");
+        const char* e = archi::env::get("ARCHI_M9_MMVQ_2560_CFG");
         if (e == nullptr || e[0] == 0) return (int) kP1R4;   // M9-2: B70 Q8Rows n_in=2560 winner (-15.5%..-24.2%); =p2 restores AD-431
         if (std::strcmp(e, "p4") == 0) return (int) kP4;
         if (std::strcmp(e, "p1r4") == 0) return (int) kP1R4;
@@ -477,12 +478,12 @@ inline int cfg_2560_override() {
     return v;
 }
 
-// ArcHitecture M14 (D3): STRATA_M14_MMVQ_PAIR (default ON unless "0"): launch_pair_mixed also fuses the pairs it used to split into two
+// ArcHitecture M14 (D3): ARCHI_M14_MMVQ_PAIR (default ON unless "0"): launch_pair_mixed also fuses the pairs it used to split into two
 // launches (every mix of Q4_K / Q5_K / IQ4_XS, and Q6_K rows with each of them) - a work-group of 64 runs ITS matrix's own
 // configuration, so every row is bit for bit the single launch's.  Only ncols 1..6 are fused (the --spec 4 / --spec 6 windows);
 // more columns keep the two launches.  Read once.
 inline bool m14_mmvq_pair_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_M14_MMVQ_PAIR"); return !(v != nullptr && v[0] == '0' && v[1] == 0); }();
+    static const bool on = [] { const char* v = archi::env::get("ARCHI_M14_MMVQ_PAIR"); return !(v != nullptr && v[0] == '0' && v[1] == 0); }();
     return on;
 }
 
@@ -878,7 +879,7 @@ inline bool launch_pair_mixed(sycl::queue& q, int type1, const void* w1, float* 
             return true;
         }
     }
-    // M14 D3 (STRATA_M14_MMVQ_PAIR): (Q4_K | Q5_K | IQ4_XS | Q6_K rows) mixes, one launch even when the two pick different configurations
+    // M14 D3 (ARCHI_M14_MMVQ_PAIR): (Q4_K | Q5_K | IQ4_XS | Q6_K rows) mixes, one launch even when the two pick different configurations
     if (m14_mmvq_pair_on() && launch_pair_m14(q, type1, w1, y1, n_out1, type2, w2, y2, n_out2, x_q8_1, n_in, ncols, c1, c2)) return true;
     return launch(q, type1, w1, x_q8_1, y1, n_in, n_out1, ncols, var) &&
            launch(q, type2, w2, x_q8_1, y2, n_in, n_out2, ncols, var);

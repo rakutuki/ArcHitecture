@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -129,9 +130,9 @@ inline uint64_t free_huge_bytes() {
 /// Why MADV_HUGEPAGE should not be asked for (an empty string: ask).  Upstream #771: with THP "always" the kernel
 /// backs a mapping with huge pages anyway and an extra madvise only adds direct reclaim; upstream 6b395578: with
 /// defrag "madvise" and under half the arena in free 2 MiB blocks every fault compacts, minutes per GiB.
-/// STRATA_NO_ARENA_THP=1 skips it anywhere, STRATA_ARENA_THP=1 asks for it anyway.
+/// ARCHI_NO_ARENA_THP=1 skips it anywhere, ARCHI_ARENA_THP=1 asks for it anyway.
 inline std::string thp_request_skipped(uint64_t bytes) {
-    if (std::getenv("STRATA_NO_ARENA_THP") != nullptr) return "transparent huge pages skipped (STRATA_NO_ARENA_THP)";
+    if (archi::env::get("ARCHI_NO_ARENA_THP") != nullptr) return "transparent huge pages skipped (ARCHI_NO_ARENA_THP)";
     std::string mode;
     if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r")) {
         char line[128] = {0};
@@ -144,12 +145,12 @@ inline std::string thp_request_skipped(uint64_t bytes) {
     }
     if (mode == "always")
         return "transparent huge pages are on for every mapping (THP always): MADV_HUGEPAGE not requested";
-    if (std::getenv("STRATA_ARENA_THP") == nullptr) {
+    if (archi::env::get("ARCHI_ARENA_THP") == nullptr) {
         const uint64_t free_huge = free_huge_bytes();
         if (free_huge < bytes / 2) {
             std::string why = "transparent huge pages NOT requested: only " + std::to_string(free_huge >> 30) +
                               " GiB of free 2 MiB blocks for a " + std::to_string(bytes >> 30) +
-                              " GiB arena, compaction would stall the load (STRATA_ARENA_THP=1 requests them anyway)";
+                              " GiB arena, compaction would stall the load (ARCHI_ARENA_THP=1 requests them anyway)";
             std::fprintf(stderr, "architec: expert arena: %s\n", why.c_str());   // now: the load that follows can be long
             return why;
         }
@@ -395,14 +396,14 @@ struct HostUsmOps {
 };
 
 inline uint64_t host_usm_reserve_bytes() {
-    const char* v = std::getenv("STRATA_HOST_USM_RESERVE_MIB");
+    const char* v = archi::env::get("ARCHI_HOST_USM_RESERVE_MIB");
     return (uint64_t) (v != nullptr ? std::strtoull(v, nullptr, 10) : 1024) << 20;
 }
 
 /// Moves each layer of the mapping at `base` (`bounds`: each layer's start, then the end) into its own host block of
 /// its bytes plus `pad`, a layer at a time and its pages given back once copied, so the arena is never held twice.
 /// Issue #10: host USM is GPU driver memory the OS cannot take back, so a layer moves only while the RAM has room for
-/// it plus STRATA_HOST_USM_RESERVE_MIB (default 1024).  On a refusal the moved layers go back into the mapping and
+/// it plus ARCHI_HOST_USM_RESERVE_MIB (default 1024).  On a refusal the moved layers go back into the mapping and
 /// its registrations are made again (`ops.reregister`): false, `err` says which layer.
 inline bool move_layers_to_host_usm(uint8_t* base, const std::vector<uint64_t>& bounds, uint64_t pad, bool file_view,
                                     const HostUsmOps& ops, std::vector<uint8_t*>& blocks, std::string& err) {

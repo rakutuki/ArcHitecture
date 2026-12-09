@@ -508,7 +508,7 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
             append_log(res.stderr_log, in.log_file,
                        "architec generate: layer split auto: K=%s instead of K=%s (%.1f against %.1f ms per "
                        "decode window, its fullest card keeps %lld MiB, not %lld; #1440, "
-                       "STRATA_SPLIT_HEADROOM=0 keeps K=%s)\n",
+                       "ARCHI_SPLIT_HEADROOM=0 keeps K=%s)\n",
                        fmt(cand[i].cuts).c_str(), fmt(best).c_str(), cand[i].ms, best_ms,
                        (long long) (cand[i].min_spare >> 20), (long long) (best_room >> 20), fmt(best).c_str());
             best = cand[i].cuts; best_ms = cand[i].ms; best_mass = scored[i].mass; best_held = scored[i].held;
@@ -607,8 +607,8 @@ inline SplitAutoResult plan_layer_split_auto(const SplitAutoInput& in) {
                    "against %.1f split at K=%s -> %s%s\n",
                    dev_of_stage(h), ms, (long long) nh, all > 0 ? 100.0 * kept / all : 0.0, best_ms, ks.c_str(),
                    helper ? "the helper" : "the split",
-                   !role.empty() ? " (STRATA_SPLIT_ROLE)"
-                   : !helper && nh > 0 && ms < best_ms ? " (not faster by STRATA_SPLIT_HELPER_GAIN_PCT; the "
+                   !role.empty() ? " (ARCHI_SPLIT_ROLE)"
+                   : !helper && nh > 0 && ms < best_ms ? " (not faster by ARCHI_SPLIT_HELPER_GAIN_PCT; the "
                                                          "split also reads the prompt on both GPUs)" : "");
         if (helper) {
             res.use_helper = true;

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "archi/core/gpu.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <atomic>
 #include <cstdarg>
@@ -16,7 +17,7 @@ namespace archi::core::wintrace {
 
 inline long long limit() {
     static const long long n = [] {
-        const char* v = std::getenv("STRATA_WINDOW_TRACE");
+        const char* v = archi::env::get("ARCHI_WINDOW_TRACE");
         return v ? std::atoll(v) : 0LL;
     }();
     return n;

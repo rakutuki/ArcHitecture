@@ -24,6 +24,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -122,9 +123,9 @@ struct LoaderConfig {
     size_t preloaded_total_items = 0;     ///< must match items.size()
     const void* preloaded_stage_base = nullptr;   ///< must equal the aligned stage base this call derives from the slab
     uint64_t preloaded_fingerprint = 0;   ///< order_fingerprint of the first preloaded_prefix_count planned items
-    /// M7-9 (Track A2): coalesce contiguous file_offset runs up to coalesce_bytes (0 = disabled; STRATA_XCACHE_COALESCE_MIB).
+    /// M7-9 (Track A2): coalesce contiguous file_offset runs up to coalesce_bytes (0 = disabled; ARCHI_XCACHE_COALESCE_MIB).
     size_t coalesce_bytes = 0;
-    /// M7-9 (Track A2): use copy_async_nodone + event_record instead of copy_async_done (STRATA_XCACHE_BARRIER_EV=1).
+    /// M7-9 (Track A2): use copy_async_nodone + event_record instead of copy_async_done (ARCHI_XCACHE_BARRIER_EV=1).
     bool use_barrier_ev = false;
 };
 
@@ -150,38 +151,38 @@ inline uint64_t order_fingerprint(const Items& items, const std::vector<size_t>&
 
 inline void apply_env(LoaderConfig& cfg) {
     auto number = [](const char* name, int lo, int hi, int& out) {
-        const char* v = std::getenv(name);
+        const char* v = archi::env::get(name);
         if (v == nullptr || *v == 0) return;
         char* end = nullptr;
         const long long n = std::strtoll(v, &end, 10);
         if (end != v && n >= lo) out = (int) std::min<long long>(n, hi);
     };
-    number("STRATA_OWN_CACHE_LOADER_WORKERS", 1, 16, cfg.workers);
-    number("STRATA_OWN_CACHE_LOADER_INFLIGHT", 1, 64, cfg.max_inflight);
-    number("STRATA_OWN_CACHE_LOADER_SLOTS", 4, 128, cfg.stage_slots);
-    number("STRATA_OWN_CACHE_LOADER_QD", 1, 64, cfg.overlapped_qd);
-    number("STRATA_OWN_CACHE_LOADER_OV_SLOTS", 8, 128, cfg.overlapped_slots);
-    number("STRATA_OWN_CACHE_LOADER_OV_INFLIGHT", 1, 64, cfg.overlapped_inflight);
-    number("STRATA_OWN_CACHE_LOADER_PREFETCH_AHEAD", 0, 4096, cfg.prefetch_ahead);
-    number("STRATA_OWN_CACHE_LOADER_PREFETCH_BATCH", 16, 512, cfg.prefetch_batch);
-    number("STRATA_OWN_CACHE_LOADER_SYNC_BATCH", 1, 16, cfg.sync_batch);
-    if (const char* nt = std::getenv("STRATA_OWN_CACHE_LOADER_NT")) {
+    number("ARCHI_OWN_CACHE_LOADER_WORKERS", 1, 16, cfg.workers);
+    number("ARCHI_OWN_CACHE_LOADER_INFLIGHT", 1, 64, cfg.max_inflight);
+    number("ARCHI_OWN_CACHE_LOADER_SLOTS", 4, 128, cfg.stage_slots);
+    number("ARCHI_OWN_CACHE_LOADER_QD", 1, 64, cfg.overlapped_qd);
+    number("ARCHI_OWN_CACHE_LOADER_OV_SLOTS", 8, 128, cfg.overlapped_slots);
+    number("ARCHI_OWN_CACHE_LOADER_OV_INFLIGHT", 1, 64, cfg.overlapped_inflight);
+    number("ARCHI_OWN_CACHE_LOADER_PREFETCH_AHEAD", 0, 4096, cfg.prefetch_ahead);
+    number("ARCHI_OWN_CACHE_LOADER_PREFETCH_BATCH", 16, 512, cfg.prefetch_batch);
+    number("ARCHI_OWN_CACHE_LOADER_SYNC_BATCH", 1, 16, cfg.sync_batch);
+    if (const char* nt = archi::env::get("ARCHI_OWN_CACHE_LOADER_NT")) {
         if (*nt == '0') cfg.use_nt = false;
         else if (*nt == '1') cfg.use_nt = true;
     }
-    if (const char* io = std::getenv("STRATA_OWN_CACHE_LOADER_IO")) {
+    if (const char* io = archi::env::get("ARCHI_OWN_CACHE_LOADER_IO")) {
         const std::string_view sv(io);
         if (sv == "mmap") { cfg.io_mode = IoMode::Mmap; cfg.use_direct_io = false; }
         else if (sv == "direct") { cfg.io_mode = IoMode::Direct; cfg.use_direct_io = true; }
         else if (sv == "overlapped" || sv == "iocp") { cfg.io_mode = IoMode::Overlapped; cfg.use_direct_io = true; }
         else if (sv == "cached_rf" || sv == "rf") { cfg.io_mode = IoMode::CachedReadFile; cfg.use_direct_io = false; }
     }
-    if (const char* cv = std::getenv("STRATA_XCACHE_COALESCE_MIB"); cv != nullptr && *cv != 0) {
+    if (const char* cv = archi::env::get("ARCHI_XCACHE_COALESCE_MIB"); cv != nullptr && *cv != 0) {
         int coal_mib = 0;
-        number("STRATA_XCACHE_COALESCE_MIB", 0, 32, coal_mib);
+        number("ARCHI_XCACHE_COALESCE_MIB", 0, 32, coal_mib);
         cfg.coalesce_bytes = (size_t) std::max(0, coal_mib) << 20;
     }
-    if (const char* bev = std::getenv("STRATA_XCACHE_BARRIER_EV")) {
+    if (const char* bev = archi::env::get("ARCHI_XCACHE_BARRIER_EV")) {
         if (*bev == '0') cfg.use_barrier_ev = false;
         else if (*bev == '1') cfg.use_barrier_ev = true;
     }

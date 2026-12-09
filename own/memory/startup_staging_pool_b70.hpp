@@ -14,6 +14,7 @@
 #pragma once
 
 #include <cstddef>
+#include "runtime/env_b70.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -39,16 +40,16 @@ struct BorrowedStagingView {
     size_t event_count = 0;
 };
 
-/// STRATA_OWN_STAGING_POOL=0 disables the pool (every loader then allocates its own staging, as before M7-7).
+/// ARCHI_OWN_STAGING_POOL=0 disables the pool (every loader then allocates its own staging, as before M7-7).
 inline bool pool_enabled() {
-    const char* v = std::getenv("STRATA_OWN_STAGING_POOL");
+    const char* v = archi::env::get("ARCHI_OWN_STAGING_POOL");
     return !(v != nullptr && v[0] == '0' && v[1] == 0);
 }
 
 /// M7-9 (Track A2): integer env override, `lo..hi` inclusive (out-of-range values are clamped; unset / unparsable /
 /// empty -> `def`, so an unset environment is exactly the pre-M7-9 behavior).
 inline size_t env_size_in_range(const char* name, size_t def, size_t lo, size_t hi) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     if (v == nullptr || *v == 0) return def;
     char* end = nullptr;
     const long long n = std::strtoll(v, &end, 10);
@@ -57,16 +58,16 @@ inline size_t env_size_in_range(const char* name, size_t def, size_t lo, size_t 
     return u < lo ? lo : (u > hi ? hi : u);
 }
 
-/// STRATA_STARTUP_POOL_MIB (64..256): the slab size in MiB that replaces the caller's `slab_bytes`.  Unset: `def_bytes`.
+/// ARCHI_STARTUP_POOL_MIB (64..256): the slab size in MiB that replaces the caller's `slab_bytes`.  Unset: `def_bytes`.
 inline size_t pool_slab_bytes_from_env(size_t def_bytes) {
-    const char* v = std::getenv("STRATA_STARTUP_POOL_MIB");
+    const char* v = archi::env::get("ARCHI_STARTUP_POOL_MIB");
     if (v == nullptr || *v == 0) return def_bytes;
-    return env_size_in_range("STRATA_STARTUP_POOL_MIB", def_bytes >> 20, 64, 256) << 20;
+    return env_size_in_range("ARCHI_STARTUP_POOL_MIB", def_bytes >> 20, 64, 256) << 20;
 }
 
-/// STRATA_STARTUP_POOL_EVENTS (16..128): the event count that replaces the caller's `event_count`.  Unset: `def_count`.
+/// ARCHI_STARTUP_POOL_EVENTS (16..128): the event count that replaces the caller's `event_count`.  Unset: `def_count`.
 inline size_t pool_event_count_from_env(size_t def_count) {
-    return env_size_in_range("STRATA_STARTUP_POOL_EVENTS", def_count, 16, 128);
+    return env_size_in_range("ARCHI_STARTUP_POOL_EVENTS", def_count, 16, 128);
 }
 
 class StartupStagingPool {
@@ -84,7 +85,7 @@ public:
     bool init(size_t slab_bytes, size_t event_count, const PoolOps& ops) {
         if (slab_ != nullptr) return false;
         if (!pool_enabled()) return false;
-        // M7-9 (Track A2): STRATA_STARTUP_POOL_MIB (64..256) / STRATA_STARTUP_POOL_EVENTS (16..128) override the caller's
+        // M7-9 (Track A2): ARCHI_STARTUP_POOL_MIB (64..256) / ARCHI_STARTUP_POOL_EVENTS (16..128) override the caller's
         // sizes; both unset (the default) leaves `slab_bytes` / `event_count` untouched.
         slab_bytes = pool_slab_bytes_from_env(slab_bytes);
         event_count = pool_event_count_from_env(event_count);

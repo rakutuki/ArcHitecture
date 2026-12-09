@@ -18,8 +18,8 @@
 #include <cstring>
 #include <limits>
 
-#ifndef STRATA_DEVICE_NOT_INTEL
-#define STRATA_DEVICE_NOT_INTEL 0
+#ifndef ARCHI_DEVICE_NOT_INTEL
+#define ARCHI_DEVICE_NOT_INTEL 0
 #endif
 
 namespace own::qsa_pf_gen {
@@ -175,7 +175,7 @@ struct PromptAttn {
     uint32_t zbits;                         // 0 at run time (split_hw)
 
     void operator()(sycl::nd_item<2> it) const {
-#if STRATA_DEVICE_NOT_INTEL
+#if ARCHI_DEVICE_NOT_INTEL
         (void) it;
 #else
         const auto grp = it.get_group();

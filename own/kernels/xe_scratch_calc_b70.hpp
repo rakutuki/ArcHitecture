@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstddef>
+#include "runtime/env_b70.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -90,29 +91,29 @@ inline std::uint64_t kv_block_bytes(int64_t n_head_kv, int64_t page_size, int64_
 }
 
 // ---- qsa_select.cpp -------------------------------------------------------------------------------------------------
-// STRATA_QSA_SEL_OWN / _OWN_VAR (read at each call; the prof override, >= 0, takes precedence)
+// ARCHI_QSA_SEL_OWN / _OWN_VAR (read at each call; the prof override, >= 0, takes precedence)
 struct SelOverride {
     int own = -1, var = -1;
     bool own_on() const {
         if (own >= 0) return own != 0;
-        return env_int_or("STRATA_QSA_SEL_OWN", 1) != 0;
+        return env_int_or("ARCHI_QSA_SEL_OWN", 1) != 0;
     }
     int own_var(int n_variants) const {
         int v = var;
-        if (v < 0) v = env_int_or("STRATA_QSA_SEL_OWN_VAR", 0);
+        if (v < 0) v = env_int_or("ARCHI_QSA_SEL_OWN_VAR", 0);
         return v >= 0 && v < n_variants ? v : 0;
     }
 };
-// STRATA_QSA_ROWS=1 (exactly "1"), STRATA_SELECT_SIMT (unset = on, strtol != 0), STRATA_TOPK_OLD (set at all)
+// ARCHI_QSA_ROWS=1 (exactly "1"), ARCHI_SELECT_SIMT (unset = on, strtol != 0), ARCHI_TOPK_OLD (set at all)
 inline bool qsa_rows_env() {
-    const char* v = std::getenv("STRATA_QSA_ROWS");
+    const char* v = archi::env::get("ARCHI_QSA_ROWS");
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 inline bool select_simt_env() {
-    const char* v = std::getenv("STRATA_SELECT_SIMT");
+    const char* v = archi::env::get("ARCHI_SELECT_SIMT");
     return v == nullptr || std::strtol(v, nullptr, 10) != 0;
 }
-inline bool topk_old_env() { return std::getenv("STRATA_TOPK_OLD") != nullptr; }
+inline bool topk_old_env() { return archi::env::get("ARCHI_TOPK_OLD") != nullptr; }
 
 // the per-device memo of topk_b70_1024_fits: `probe` asks the kernel once a device
 template <class Dev>
@@ -139,9 +140,9 @@ inline bool router_overlap(const void* a, std::size_t an, const void* b, std::si
     const auto ap = reinterpret_cast<std::uintptr_t>(a), bp = reinterpret_cast<std::uintptr_t>(b);
     return ap < bp + bn && bp < ap + an;
 }
-// STRATA_ROUTER_OWN (unset or empty = 1), read once; the test hook (router_own_override, >= 0) takes precedence
+// ARCHI_ROUTER_OWN (unset or empty = 1), read once; the test hook (router_own_override, >= 0) takes precedence
 inline int router_own_mode_env() {
-    static const int v = env_int_or("STRATA_ROUTER_OWN", 1);
+    static const int v = env_int_or("ARCHI_ROUTER_OWN", 1);
     return v;
 }
 

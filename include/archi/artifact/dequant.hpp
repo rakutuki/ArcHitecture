@@ -4,7 +4,7 @@
 
 #pragma once
 
-#define STRATA_GGUF_MAIN_DISABLED 1
+#define ARCHI_GGUF_MAIN_DISABLED 1
 #include "archi/artifact/gguf_reader.hpp"
 #include "weights/dequant_b70.hpp"
 

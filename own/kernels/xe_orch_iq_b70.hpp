@@ -200,7 +200,7 @@ inline void native_expert_grouped(sycl::queue& sq, void* stream, const Lay& L, c
     if (cap_groups <= 0 || cap_entries <= 0) return;
     sycl::queue* const prof_q = hooks.prof_queue();   // ex_parity's profiling queue while it times a call (else nullptr)
     sycl::queue& q = prof_q != nullptr ? *prof_q : sq;   // in order: the launches below follow one another
-    // upstream 0bc1594: the gate/up and down grids take grid_groups rows of groups; STRATA_GROUPED_V1=1: a row per possible group (A/B)
+    // upstream 0bc1594: the gate/up and down grids take grid_groups rows of groups; ARCHI_GROUPED_V1=1: a row per possible group (A/B)
     static const bool v1 = xh::grouped_v1_env();
     // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
     const bool had = L.had_block > 0;
@@ -216,7 +216,7 @@ inline void native_expert_grouped(sycl::queue& sq, void* stream, const Lay& L, c
                           grid_bytes + xbytes + (size_t) ied::kEntriesPass * ied::kM8Rows * sizeof(float) <= local_mem_bytes(q);
     const bool lds_down = m8 && (L.d_type == 20 || L.d_type == 42) &&
                           (size_t) ied::kEntriesPass * (size_t) (L.n_ff / 32) * sizeof(gg::block_q8_1) <= local_mem_bytes(q);
-    const int ex_own = hooks.own_mode();   // STRATA_EXPERT_OWN (default 1; 0 = off): the mode-8 launches from own/ where it has them
+    const int ex_own = hooks.own_mode();   // ARCHI_EXPERT_OWN (default 1; 0 = off): the mode-8 launches from own/ where it has them
     const auto* X = (const gg::block_q8_1*) x_q8_1;
     sycl::event e_gu;
     const sycl::event e = ied::launch_native_expert_grouped(
@@ -225,7 +225,7 @@ inline void native_expert_grouped(sycl::queue& sq, void* stream, const Lay& L, c
         [&](sycl::event& ev, float* gate, float* up, gg::block_q8_1* hq) {   // the fused gate/up + SwiGLU + q8_1
             return ex_own != 0 && hooks.gu_own(q, (size_t) cap_groups, grp_ptr, grp_start, n_groups, ent_tok, X, hq, ev, gate, up);
         },
-        [&](sycl::event& ev, gg::block_q8_1* hq) {   // M4-1: STRATA_EXPERT_OWN_DOWN (default 1), not bit-identical (ex_parity --ex-tol)
+        [&](sycl::event& ev, gg::block_q8_1* hq) {   // M4-1: ARCHI_EXPERT_OWN_DOWN (default 1), not bit-identical (ex_parity --ex-tol)
             return ex_own != 0 && hooks.down_own_mode() != 0 &&
                    hooks.down_own(q, (size_t) cap_groups, grp_ptr, grp_start, n_groups, ent_dst, hq, out, ev);
         });

@@ -34,7 +34,7 @@
 // `#pragma clang fp contract(off)` (the explicit sycl::fma calls stay fused) and each function that divides says
 // `#pragma clang fp reciprocal(off)` (x / (float) N, 1 / (1 + exp(-x)), x / (1 + exp(-x)) stay true divisions).
 //
-// Switches (the engine's glue, not here): STRATA_M52_OWN=0 master off; mask STRATA_BF16_GEMV_MASK (proposed default 15):
+// Switches (the engine's glue, not here): ARCHI_M52_OWN=0 master off; mask ARCHI_BF16_GEMV_MASK (proposed default 15):
 //   1 mmvf multi (T >= 2: indexer q/k proj, PLE key/val)   2 mmvf single (T == 1, and the aux form: router + shared gate)
 //   4 fused_gr_read_bf16_multi_b70 (norm + up kernels)     8 its down kernel with the token tile (off: tile 1)
 #pragma once

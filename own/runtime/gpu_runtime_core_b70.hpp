@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -135,7 +136,7 @@ public:
     template <class DefaultMibFn, class AllocHostNoThrowFn>
     void take(DefaultMibFn&& default_mib, AllocHostNoThrowFn&& host_usm) {
         uint64_t mib = 0;
-        if (const char* e = std::getenv("STRATA_PIN_RESERVE_MIB"); e != nullptr && *e != '\0') {
+        if (const char* e = archi::env::get("ARCHI_PIN_RESERVE_MIB"); e != nullptr && *e != '\0') {
             mib = std::strtoull(e, nullptr, 10);
         } else {
             mib = default_mib();

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -129,13 +130,13 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // actions stay here, in the original order: version, CUDA_MODULE_LOADING, --gpu, the benches.
     const archi_own::cli::EarlyScanResult early = archi_own::cli::scan_early_args(argc, argv);
     if (early.action == archi_own::cli::EarlyAction::version) {
-        std::printf("architec %s\n", STRATA_VERSION);
+        std::printf("architec %s\n", ARCHI_CORE_VERSION);
         return 0;
     }
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
     // default lazy loading, a kernel first used mid-prompt (MMQ for IQ3_XXS at 64K+ on a 12 GB card) found no VRAM
     // left for its code and the engine ended ("out of memory: cudaFuncSetAttribute").  Costs ~30 MB of VRAM.
-    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
+    if (archi::env::get("CUDA_MODULE_LOADING") == nullptr) {
 #if defined(_WIN32)
         _putenv_s("CUDA_MODULE_LOADING", "EAGER");
 #else
@@ -143,20 +144,20 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
 #endif
     }
     // --gpu ADDR: the GPU by PCI address from the command line instead of the caller's environment (upstream #852).
-    // The runtime reads STRATA_GPU_PCI when it starts, so this has to happen before anything else; the option loop
+    // The runtime reads ARCHI_GPU_PCI when it starts, so this has to happen before anything else; the option loop
     // below consumes the value again.
     if (early.has_gpu_pci) {
 #if defined(_WIN32)
-        _putenv_s("STRATA_GPU_PCI", early.gpu_pci.c_str());
+        _putenv_s("ARCHI_GPU_PCI", early.gpu_pci.c_str());
 #else
-        setenv("STRATA_GPU_PCI", early.gpu_pci.c_str(), 1);
+        setenv("ARCHI_GPU_PCI", early.gpu_pci.c_str(), 1);
 #endif
     }
     // setup's --bench: the machine and the kernels alone, no model loaded
     if (early.action == archi_own::cli::EarlyAction::hw_bench) return O::hw_bench(early.bench_pack, early.bench_native);
     if (early.action == archi_own::cli::EarlyAction::kernel_bench) return O::kernel_bench(early.bench_pack);
     // a model with one residual stream (Ornith-1.5): plain_generate.cpp runs it
-#if STRATA_BUILD_PLAIN_MODELS
+#if ARCHI_BUILD_PLAIN_MODELS
     if (const int r = O::program_plain_main(argc, argv); r >= 0) return r;
 #endif
     Options o;
@@ -180,11 +181,11 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     }
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next discrete ones); "auto" chooses the K before anything is loaded (below).
-    {   // the RAM guard (parking, session save/restore): --memory-limit-mib, else STRATA_MEMORY_LIMIT_MIB, else none
+    {   // the RAM guard (parking, session save/restore): --memory-limit-mib, else ARCHI_MEMORY_LIMIT_MIB, else none
         int64_t mib = o.memory_limit_mib;
         if (mib < 0) {
             std::string limit_err;   // ArcHitecture M7-1: own/runtime/conversation_memory_win.hpp
-            if (!archi_own::conv_mem::parse_limit_mib(std::getenv("STRATA_MEMORY_LIMIT_MIB"), mib, limit_err)) {
+            if (!archi_own::conv_mem::parse_limit_mib(archi::env::get("ARCHI_MEMORY_LIMIT_MIB"), mib, limit_err)) {
                 std::fprintf(stderr, "%s\n", limit_err.c_str());
                 return 2;
             }
@@ -391,10 +392,10 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     }
     O::core_qsa_set_kv_int8(o.kv == "int8");
     O::core_qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
-    // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses (upstream 270650e).  Opt-in:
+    // ARCHI_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses (upstream 270650e).  Opt-in:
     // upstream measured the first token's KL to FP16 K/V better on an NVFP4 pack (0.0066 -> 0.0051), worse on
     // IQ2_XS (0.0022 -> 0.0054)
-    const char* kv_rot = std::getenv("STRATA_KV_ROT");
+    const char* kv_rot = archi::env::get("ARCHI_KV_ROT");
     O::core_qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
     O::core_qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V (upstream 2aa8f72)
     if (o.kv_resident < 0) {
@@ -542,11 +543,11 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         std::fprintf(stderr, "architec generate: invalid sampling or resource parameter\n");
         return 2;
     }
-    {   // --pool-cores / STRATA_POOL_CORES (experimental): before any expert pool is built.  A list that cannot be read
+    {   // --pool-cores / ARCHI_POOL_CORES (experimental): before any expert pool is built.  A list that cannot be read
         // is said and ignored (the default placement), never a reason to stop.
         std::string text = o.pool_cores;
         if (text.empty())
-            if (const char* e = std::getenv("STRATA_POOL_CORES")) text = e;
+            if (const char* e = archi::env::get("ARCHI_POOL_CORES")) text = e;
         if (!text.empty()) {
             std::vector<int> cpus;
             std::string why;
@@ -625,8 +626,8 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         return load_fn();
     };
     // M7-6c: Slot 2 AB/BA proved separate-view StartupPrefetcher regressed xcache_prefill (+365 ms) and mtp_load
-    // (+93 ms) by starving arena_src's own PTE prefetch; keep opt-in via STRATA_OWN_STARTUP_PREFETCH=1 (default OFF).
-    const char* sp_env = std::getenv("STRATA_OWN_STARTUP_PREFETCH");
+    // (+93 ms) by starving arena_src's own PTE prefetch; keep opt-in via ARCHI_OWN_STARTUP_PREFETCH=1 (default OFF).
+    const char* sp_env = archi::env::get("ARCHI_OWN_STARTUP_PREFETCH");
     const bool startup_prefetch_opt_in = (sp_env != nullptr && sp_env[0] == '1' && sp_env[1] == '\0');
     if (startup_prefetch_opt_in && !o.mmap_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
         const core_ModelGeometry gp;
@@ -760,9 +761,9 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         if (o.expert_cache_remote[(size_t) r] > 0) preloaded.push_back(remote_dev[r]);
     // M7-6 (A5): on the B70 the kernel preload starts after the expert cache is allocated (xcache_alloc), not beside the
     // weight loads: its Level Zero module builds took the runtime's lock from the dense / cache allocations.
-    // STRATA_OWN_DEFER_PRELOAD=0 starts it here as before, =1 forces the deferral.
+    // ARCHI_OWN_DEFER_PRELOAD=0 starts it here as before, =1 forces the deferral.
     const bool defer_preload = archi_own::b70_startup::defer_preload_policy(O::core_device_info(0).name,
-                                                                            std::getenv("STRATA_OWN_DEFER_PRELOAD"));
+                                                                            archi::env::get("ARCHI_OWN_DEFER_PRELOAD"));
     bool preload_started = false;
     auto start_preload = [&]() {
         if (preload_started) return;
@@ -789,8 +790,8 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     {
         O::core_progress_at("starting: loading the matrix products' library and running its first products");
         // M7-7: on the B70 prepare() / settle() hold 0 MiB (measured), so the two VRAM probes around them are skipped
-        // unless STRATA_MEASURE_BLAS_BYTES is set (blas_bytes then stays 0, as measured).
-        const char* mb_env = std::getenv("STRATA_MEASURE_BLAS_BYTES");
+        // unless ARCHI_MEASURE_BLAS_BYTES is set (blas_bytes then stays 0, as measured).
+        const char* mb_env = archi::env::get("ARCHI_MEASURE_BLAS_BYTES");
         const bool measure_blas = (mb_env != nullptr && mb_env[0] != '\0' && mb_env[0] != '0');
         size_t f0 = 0, f1 = 0, tot = 0;
         if (measure_blas) O::gpu_mem_info(&f0, &tot);
@@ -847,8 +848,8 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     if (o.pcie_frac < 0.0) {
         const double base = native_pack ? 0.55 : 0.2;
         std::string bursts;
-        // M7-9 (A1): on the B70 the 1.25 GiB host->device probe is replaced by the default share (STRATA_PCIE_PROBE=1 runs it)
-        const char* pcie_probe_env = std::getenv("STRATA_PCIE_PROBE");
+        // M7-9 (A1): on the B70 the 1.25 GiB host->device probe is replaced by the default share (ARCHI_PCIE_PROBE=1 runs it)
+        const char* pcie_probe_env = archi::env::get("ARCHI_PCIE_PROBE");
         const bool force_pcie_probe = (pcie_probe_env != nullptr && pcie_probe_env[0] == '1' && pcie_probe_env[1] == '\0');
         const auto pcie_skip = native_pack ? archi_own::b70_startup::skip_pcie_probe_policy(
                                                  O::core_device_info(0).name, false, force_pcie_probe)
@@ -895,7 +896,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     } else if (!O::kernels_cpu_cpu_avx512_ok())
         std::fprintf(stderr, "architec generate: this CPU has no AVX-512: the expert kernels run on %s "
                              "(multi-token for the i-quant gate/up rows)\n",
-                     std::getenv("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "CPU traits vec_dot (STRATA_NO_IQ256 set)");
+                     archi::env::get("ARCHI_NO_IQ256") == nullptr ? "AVX-2" : "CPU traits vec_dot (ARCHI_NO_IQ256 set)");
     core_NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -958,7 +959,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     //   used: free now, less the reserve, the weights, the sessions (--batch slots too), the prompt path and, on the
     //   last GPU, the head; a later GPU keeps 1 GiB more (its windows and the drafter; and what KV streaming's staging
     //   would take, which is not counted here).  A window routes about k x rows experts a layer (rows:
-    //   STRATA_SPLIT_ROWS, default 3, the average verify window with MTP drafts).
+    //   ARCHI_SPLIT_ROWS, default 3, the average verify window with MTP drafts).
     if (multi_gpu && split_auto) {
         // the geometry, as set up below (the canonical one, the model file's MoE shape)
         core_ModelGeometry ga;
@@ -1112,9 +1113,9 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             std::sort(got.begin(), got.end());
             return got[got.size() / 2];
         };
-        // the RAM as the CPU expert pool reads it (one reader per hardware thread; STRATA_SPLIT_CPU_GBPS overrides)
+        // the RAM as the CPU expert pool reads it (one reader per hardware thread; ARCHI_SPLIT_CPU_GBPS overrides)
         const double cpu_bw = [&] {
-            if (const char* v = std::getenv("STRATA_SPLIT_CPU_GBPS")) return std::strtod(v, nullptr) * 1e6;
+            if (const char* v = archi::env::get("ARCHI_SPLIT_CPU_GBPS")) return std::strtod(v, nullptr) * 1e6;
             const int nt = std::max(1, (int) std::thread::hardware_concurrency());
             const size_t per = (size_t) 32 << 20;
             std::vector<std::vector<uint64_t>> bufs((size_t) nt, std::vector<uint64_t>(per / 8, 1));
@@ -1136,9 +1137,9 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             }
             return best;
         }();
-        // STRATA_SPLIT_SPEED_SCALE="1,0.55" (upstream 4a1ef86b, a test seam): each stage's speed times this factor, an
+        // ARCHI_SPLIT_SPEED_SCALE="1,0.55" (upstream 4a1ef86b, a test seam): each stage's speed times this factor, an
         // unequal pair on two equal cards (#2644); unset = nothing changes
-        const char* speed_scale = std::getenv("STRATA_SPLIT_SPEED_SCALE");
+        const char* speed_scale = archi::env::get("ARCHI_SPLIT_SPEED_SCALE");
         for (int i = 0; i < ns; ++i) {
             bw[(size_t) i] = gpu_bandwidth(dev_of_stage(i));
             if (speed_scale != nullptr && *speed_scale != '\0') {
@@ -1160,7 +1161,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // #2007 (upstream 9d41e18b): the same scale moved 2x Tesla T10 from K=23 to K=14 (prompt -23%, decode -15%), so
         // it is now relative to the stage with the fastest link and applies only from a 4x gap on
         // (split_rules::link_miss_scale): a symmetric rig, or a moderate gap, keeps the fitted formula.
-        // STRATA_SPLIT_LINK_ABS=1: the 20 GB/s rule.
+        // ARCHI_SPLIT_LINK_ABS=1: the 20 GB/s rule.
         std::vector<double> link_gbps((size_t) ns, -1.0);
         std::vector<double> copy_ms((size_t) ns, -1.0);
         for (int i = 0; i < ns; ++i) {
@@ -1168,12 +1169,12 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             link_gbps[(size_t) i] = native_pack ? O::probe_pcie_h2d_gbps() : -1.0;
             copy_ms[(size_t) i] = O::probe_copy_latency_ms();
         }
-        static const bool link_abs = [] { const char* v = std::getenv("STRATA_SPLIT_LINK_ABS"); return v && v[0] == '1'; }();
-        // STRATA_SPLIT_UNIFORM=1 (opt-in, upstream b8844516): no per-link scaling at all (the uniform miss cost before
+        static const bool link_abs = [] { const char* v = archi::env::get("ARCHI_SPLIT_LINK_ABS"); return v && v[0] == '1'; }();
+        // ARCHI_SPLIT_UNIFORM=1 (opt-in, upstream b8844516): no per-link scaling at all (the uniform miss cost before
         // upstream 0.1.41), for links where any scaling moves auto off the balanced placement (2x RTX 3090 on x16 + x4:
         // decode -4..-8%)
         static const bool split_uniform = [] {
-            const char* v = std::getenv("STRATA_SPLIT_UNIFORM");
+            const char* v = archi::env::get("ARCHI_SPLIT_UNIFORM");
             return v && v[0] == '1';
         }();
         std::vector<double> link_scale = O::program_split_rules_link_miss_scale(link_gbps);
@@ -1210,13 +1211,13 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         sin.head_bytes = head_bytes;
         sin.handoff_bytes = (int64_t) core_Verifier::handoff_floats(ga) * (int64_t) sizeof(float);
         sin.prompt_min = prompt_min;
-        sin.rows = std::getenv("STRATA_SPLIT_ROWS") ? std::strtod(std::getenv("STRATA_SPLIT_ROWS"), nullptr) : 3.0;
-        sin.mass_exp = std::getenv("STRATA_SPLIT_MASS_EXP") ? std::strtod(std::getenv("STRATA_SPLIT_MASS_EXP"), nullptr) : 0.8;
-        sin.gain_pct = std::getenv("STRATA_SPLIT_HELPER_GAIN_PCT") ? std::strtod(std::getenv("STRATA_SPLIT_HELPER_GAIN_PCT"), nullptr) : 5.0;
-        if (const char* rv = std::getenv("STRATA_SPLIT_ROLE")) sin.role_env = rv;
-        if (const char* hv = std::getenv("STRATA_SPLIT_HEADROOM")) sin.headroom = (hv[0] != '0');
-        if (const char* ht = std::getenv("STRATA_SPLIT_HEADROOM_TOL")) sin.headroom_tol = std::strtod(ht, nullptr);
-        if (const char* nt = std::getenv("STRATA_SPLIT_NEAR_TIE_PCT")) sin.near_tie_pct = std::strtod(nt, nullptr);
+        sin.rows = archi::env::get("ARCHI_SPLIT_ROWS") ? std::strtod(archi::env::get("ARCHI_SPLIT_ROWS"), nullptr) : 3.0;
+        sin.mass_exp = archi::env::get("ARCHI_SPLIT_MASS_EXP") ? std::strtod(archi::env::get("ARCHI_SPLIT_MASS_EXP"), nullptr) : 0.8;
+        sin.gain_pct = archi::env::get("ARCHI_SPLIT_HELPER_GAIN_PCT") ? std::strtod(archi::env::get("ARCHI_SPLIT_HELPER_GAIN_PCT"), nullptr) : 5.0;
+        if (const char* rv = archi::env::get("ARCHI_SPLIT_ROLE")) sin.role_env = rv;
+        if (const char* hv = archi::env::get("ARCHI_SPLIT_HEADROOM")) sin.headroom = (hv[0] != '0');
+        if (const char* ht = archi::env::get("ARCHI_SPLIT_HEADROOM_TOL")) sin.headroom_tol = std::strtod(ht, nullptr);
+        if (const char* nt = archi::env::get("ARCHI_SPLIT_NEAR_TIE_PCT")) sin.near_tie_pct = std::strtod(nt, nullptr);
         sin.layer_blob_bytes.resize((size_t) L);
         sin.layer_slot_cost.resize((size_t) L);
         for (int64_t l = 0; l < L; ++l) {
@@ -1265,7 +1266,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     }
     // Layer split across GPUs (upstream e50f2663, 12c099b3, 13f70a34): every GPU holds only the dense weights of ITS
     // layers (the PLE tensors stay everywhere).  A full copy on each card (~1.5 GB for IQ2_XS) is VRAM the expert cache
-    // wants: upstream's opt-in STRATA_STAGE_TRIM=1 is always on here (IQ2_XS, 8 GB cards: hits 22% -> 32%, 7% faster).
+    // wants: upstream's opt-in ARCHI_STAGE_TRIM=1 is always on here (IQ2_XS, 8 GB cards: hits 22% -> 32%, 7% faster).
     const std::set<std::string> skip_base = skip;
     const bool stage_trim = multi_gpu && !split_auto && !split_at.empty();
     // keep_routers (upstream efec5694): CUDA0 with --mmap-experts keeps every layer's router (ffn_gate_inp, ~2.5 MiB a
@@ -1291,7 +1292,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         std::fprintf(stderr, "architec generate: layer split: CUDA0 loads the dense weights of layers 0-%lld only\n",
                      (long long) split_at[0] - 1);
     }
-    // STRATA_HC_Q8 (upstream b60aab1b, one GPU): the layers' hyper-connection down / up projections are left out of
+    // ARCHI_HC_Q8 (upstream b60aab1b, one GPU): the layers' hyper-connection down / up projections are left out of
     // the arena and loaded beside it, so that when NativeDense chooses their Q8_0 read their BF16 (1.17 GiB with
     // IQ3_XXS, against 0.62 GiB of Q8_0) goes back to the expert cache.
     std::set<std::string> hc_side, hc_others;
@@ -1351,7 +1352,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // M7-7 (A-2): ONE pinned staging slab (100 MiB: >= weight_table_b70::par_slab_bytes(4 MiB) = 96 MiB + 4 KiB and >= the
     // expert cache fill's 32 slots x 2.66 MiB) and 32 events, borrowed in turn by wt / hc_wt / dense / mtp / head /
     // xcache_prefill instead of six alloc_host + free_host and event_create + event_destroy cycles.  Released right after
-    // xcache_prefill (before the steady state); the destructor covers every early return.  Off (STRATA_OWN_STAGING_POOL=0,
+    // xcache_prefill (before the steady state); the destructor covers every early return.  Off (ARCHI_OWN_STAGING_POOL=0,
     // a refused allocation, a layer split): every loader allocates its own staging as before.
     archi_own::startup_staging_pool_b70::StartupStagingPool startup_pool;
     archi_own::startup_staging_pool_b70::BorrowedStagingView sview;
@@ -1374,7 +1375,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     }
     const archi_own::startup_staging_pool_b70::BorrowedStagingView* const sview_p = sview.slab != nullptr ? &sview : nullptr;
     // M7-7b: declare arena_src and same_view_pf here (zero VRAM, reverse destruction stops same_view_pf before arena_src
-    // unmaps).  When STRATA_OWN_SV_EARLY=1 on Windows HostArenaPager, open experts.bin right after gpu_init and run
+    // unmaps).  When ARCHI_OWN_SV_EARLY=1 on Windows HostArenaPager, open experts.bin right after gpu_init and run
     // SameViewPrefetcher across wt/hc/dense/session/mtp/head/xcache_alloc (~1.8 s) so 100% of hot spans are prewarmed
     // before xcache_prefill starts.
     core_ArenaExpertSource arena_src;
@@ -1384,9 +1385,9 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     bool same_view_started = false;
 #if defined(_WIN32)
     {
-        const char* sv_early_env = std::getenv("STRATA_OWN_SV_EARLY");
+        const char* sv_early_env = archi::env::get("ARCHI_OWN_SV_EARLY");
         const bool sv_early = (sv_early_env != nullptr && sv_early_env[0] == '1');
-        const char* op_env = std::getenv("STRATA_ARENA_OWN_PAGER");
+        const char* op_env = archi::env::get("ARCHI_ARENA_OWN_PAGER");
         const bool own_pager_on = (op_env == nullptr || op_env[0] != '0');
         if (sv_early && !o.mmap_experts && !multi_gpu && o.shared_expert_arena.empty() && own_pager_on &&
             archi_own::same_view_prefetch_b70::enabled() && !o.expert_profile.empty() &&
@@ -1470,7 +1471,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             }
             O::gpu_free(hc_arena);
             hc_arena = nullptr;
-            std::fprintf(stderr, "architec generate: STRATA_HC_Q8: the BF16 hyper-connection projections freed (%.2f "
+            std::fprintf(stderr, "architec generate: ARCHI_HC_Q8: the BF16 hyper-connection projections freed (%.2f "
                                  "GiB back to the expert cache)\n", (double) hc_wt.report().arena_bytes / 1073741824.0);
         }
         std::fprintf(stderr, "architec generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
@@ -1605,7 +1606,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
     if (!o.cvec_files.empty()) {
         if (archi_own::rt_ctl::cvec_kill_switched()) {
-            std::fprintf(stderr, "architec generate: control vector disabled by kill-switch (STRATA_CVEC_ENABLE=0 / ARCHI_CVEC_ENABLE=0)\n");
+            std::fprintf(stderr, "architec generate: control vector disabled by kill-switch (ARCHI_CVEC_ENABLE=0 / ARCHI_CVEC_ENABLE=0)\n");
         } else {
             std::string ce;
             if (!O::load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
@@ -1624,7 +1625,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up; set before the
     // session and the cache are sized
     {
-        const char* ev = std::getenv("STRATA_KV_GROW");
+        const char* ev = archi::env::get("ARCHI_KV_GROW");
         bool remote = false;
         for (const int r : o.expert_cache_remote) remote = remote || r > 0;
         const int want = ev != nullptr && ev[0] != '\0' ? (ev[0] != '0' ? 1 : 0) : o.kv_grow;
@@ -1639,7 +1640,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         if (want > 0 && !on)
             std::fprintf(stderr, "architec generate: --kv-grow is off (one GPU with virtual memory, a profile, the whole "
                                  "K/V in VRAM, every expert in RAM, no --batch or --vram-elastic)\n");
-        const char* iv = std::getenv("STRATA_KV_GROW_INIT");
+        const char* iv = archi::env::get("ARCHI_KV_GROW_INIT");
         const long long init = iv != nullptr ? std::strtoll(iv, nullptr, 10) : 0;
         O::core_qsa_set_kv_elastic(on, init > 0 ? init : 16384);
         core_ExpertCache::set_vmm(on);
@@ -1697,11 +1698,11 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // this pinned buffer as one batch of copies, and into its RAM vectors after the reply: the copies one by one into
     // pageable memory (~118 MB of running state) took 48-58 ms of every follow-up's wait on the RTX 4070's PCIe 4.0 x4.
     // Pinned host memory, not VRAM: 118 MB of the expert cache is 68 of the RTX 4070's 3,419 slots, which costs its
-    // decode more.  STRATA_CKPT_STAGE=0: the copies to RAM as before.
+    // decode more.  ARCHI_CKPT_STAGE=0: the copies to RAM as before.
     void* ckpt_staging = nullptr;
     gpu_Stream ckpt_stream = nullptr;
     if (o.serve && o.prompt_cache > 0 && split_devs.empty()) {
-        const char* v = std::getenv("STRATA_CKPT_STAGE");
+        const char* v = archi::env::get("ARCHI_CKPT_STAGE");
         const size_t bytes = O::core_conversation_checkpoint_staged_bytes(ss, g);
         if ((v == nullptr || std::strtol(v, nullptr, 10) != 0) && bytes > 0) {
             ckpt_stream = O::gpu_stream_create();
@@ -1766,12 +1767,12 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         pio.cache_rows = (uint64_t) o.ple_row_cache;
         pio.io_thread = !o.ple_sync_submit;
         // Keep the SSD awake while rows are asked for (PleReader::set_keepalive, upstream e128d6d): some SSDs stall
-        // the first reads 50-150 ms after ~250 ms without a command.  STRATA_SSD_KEEPALIVE = ms without a read
-        // before one page is read anyway (default 100, 0 = off), STRATA_SSD_KEEPALIVE_WINDOW = seconds after the
+        // the first reads 50-150 ms after ~250 ms without a command.  ARCHI_SSD_KEEPALIVE = ms without a read
+        // before one page is read anyway (default 100, 0 = off), ARCHI_SSD_KEEPALIVE_WINDOW = seconds after the
         // last row request that this goes on (default 60).
         {
-            const char* ka = std::getenv("STRATA_SSD_KEEPALIVE");
-            const char* kw = std::getenv("STRATA_SSD_KEEPALIVE_WINDOW");
+            const char* ka = archi::env::get("ARCHI_SSD_KEEPALIVE");
+            const char* kw = archi::env::get("ARCHI_SSD_KEEPALIVE_WINDOW");
             pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::strtod(ka, nullptr), 0.0, 10000.0) : 100.0;
             pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::strtod(kw, nullptr), 1.0, 86400.0) : 60.0;
             if (pio.mode != kernels_PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
@@ -1781,10 +1782,10 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             return 1;
         }
         // Recommend, never force: when the default direct reads measure slow, say so.  The switch to the mapped reads
-        // (40-100x faster on some DRAM-less NVMe drives) is made only with STRATA_PLE_AUTO_MMAP=1 (upstream #2040: the
+        // (40-100x faster on some DRAM-less NVMe drives) is made only with ARCHI_PLE_AUTO_MMAP=1 (upstream #2040: the
         // 15K rows/s bar is NVMe-calibrated, a SATA SSD tops out at 10-14K with direct's 16 reads in flight, and mapped
         // reads were 7x slower there); an explicit --ple-io direct is kept and only warned about.
-        const char* ple_probe_env = std::getenv("STRATA_PLE_PROBE");
+        const char* ple_probe_env = archi::env::get("ARCHI_PLE_PROBE");
         const bool force_ple_probe = ple_probe_env != nullptr && ple_probe_env[0] == '1';
         if (pio.mode == kernels_PleIo::Direct && (ple_probe_env == nullptr || force_ple_probe)) {
             constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
@@ -1795,7 +1796,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             else if (rps >= kSlowRowsPerS)
                 std::fprintf(stderr, "architec generate: PLE direct read probe: %.0f rows/s (fine)\n", rps);
             static const bool auto_mmap = [] {
-                const char* v = std::getenv("STRATA_PLE_AUTO_MMAP");
+                const char* v = archi::env::get("ARCHI_PLE_AUTO_MMAP");
                 return v != nullptr && std::strtol(v, nullptr, 10) == 1;
             }();
             if (rps > 0 && rps < kSlowRowsPerS) {
@@ -1844,7 +1845,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         if (pio.keepalive_ms > 0)
             std::fprintf(stderr, "architec generate: the SSD is kept awake while rows are read: one page of the table after "
                                  "%.0f ms without a read, until %.0f s after the last request "
-                                 "(STRATA_SSD_KEEPALIVE=0 turns it off)\n", pio.keepalive_ms, pio.keepalive_window_s);
+                                 "(ARCHI_SSD_KEEPALIVE=0 turns it off)\n", pio.keepalive_ms, pio.keepalive_window_s);
         const core_WeightRef* wk = wt.find("blk.1.ple_key.weight");
         const core_WeightRef* wv = wt.find("blk.1.ple_value.weight");
         const core_WeightRef* wnk = wt.find("blk.1.ple_norm_key.weight");
@@ -2023,8 +2024,8 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                      st.dev, last ? " and head" : "", (double) fb / 1073741824.0);
     }
     GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
-    auto batch_mtp_serial = [] {   // STRATA_BATCH_MTP_SERIAL=1: --batch-mtp keeps its serial windows (batch_groups.hpp)
-        const char* v = std::getenv("STRATA_BATCH_MTP_SERIAL");
+    auto batch_mtp_serial = [] {   // ARCHI_BATCH_MTP_SERIAL=1: --batch-mtp keeps its serial windows (batch_groups.hpp)
+        const char* v = archi::env::get("ARCHI_BATCH_MTP_SERIAL");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     };
 
@@ -2034,10 +2035,10 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // --batch-mtp (upstream 8cfb3fd7 / c8c79b17, opt-in there; the default here with --batch and --mtp): a slot also
     // verifies one MTP proposal per window, its text the same as without (greedy, 4 slots of 200 tokens: identical to
     // the solo runs on the B70 and the RTX 4070).  4 slots, aggregate: B70 87.4 / 86.8 -> 90.6 / 90.6 tok/s, RTX 4070
-    // 45.2 / 44.0 -> 44.6 / 43.8 (the run-to-run spread); 49 MiB a slot.  --no-batch-mtp / STRATA_BATCH_MTP=0: off.
+    // 45.2 / 44.0 -> 44.6 / 43.8 (the run-to-run spread); 49 MiB a slot.  --no-batch-mtp / ARCHI_BATCH_MTP=0: off.
     // When it was asked for and cannot run it is said and left off (plain batching still starts).
     int want_batch_mtp = o.batch_mtp;
-    if (const char* v = std::getenv("STRATA_BATCH_MTP"); v != nullptr && v[0] != '\0') want_batch_mtp = v[0] != '0' ? 1 : 0;
+    if (const char* v = archi::env::get("ARCHI_BATCH_MTP"); v != nullptr && v[0] != '\0') want_batch_mtp = v[0] != '0' ? 1 : 0;
     bool batch_mtp = want_batch_mtp != 0;
     if (batch_mtp) {
         // a layer split (upstream 48f2c47d): the slots' drafters live on the LAST stage's GPU, where the solo drafter,
@@ -2045,7 +2046,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // with pipelined slot groups given on the command line (the default groups give way to it: below), and not
         // run with helper expert caches on a layer split (upstream f90bec6f)
         // upstream a0116b27 (#2038): the default groups no longer give way to --batch-mtp (four streams on two GPUs ran
-        // 25-30% faster pipelined than in the serial MTP windows); STRATA_BATCH_MTP_SERIAL=1 or --batch-groups 1 keeps
+        // 25-30% faster pipelined than in the serial MTP windows); ARCHI_BATCH_MTP_SERIAL=1 or --batch-groups 1 keeps
         // the serial windows with the slots' drafts
         auto groups_given = [&] {
             program_batch_groups_Input bin;
@@ -2065,7 +2066,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                             ? (groups_given().mtp_dropped
                                    ? "a layer split with --batch pipelines the slots in groups by default and the "
                                      "pipelined groups run no slot drafts (4 streams on 2 GPUs: 25-30% faster than the "
-                                     "serial MTP windows); --batch-groups 1 or STRATA_BATCH_MTP_SERIAL=1 keeps --batch-mtp "
+                                     "serial MTP windows); --batch-groups 1 or ARCHI_BATCH_MTP_SERIAL=1 keeps --batch-mtp "
                                      "with serial windows"
                                    : "it does not combine with --batch-groups (pipelined slot groups) yet")
                         : !stages.empty() && o.expert_cache_remote[0] > 0
@@ -2244,7 +2245,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // most one per GPU of the layer split, that divide the slots, so every card is busy (upstream, 4 x R9700, 8
         // clients: 90 tok/s in one group, 136 in 2, 166 in 4); auto is the default for a layer split with 2 or more
         // slots, and that default no longer gives way to --batch-mtp (upstream a0116b27: --batch-mtp is off there, as
-        // the pipelined groups run no drafts; STRATA_BATCH_MTP_SERIAL=1 keeps it in one serial group).
+        // the pipelined groups run no drafts; ARCHI_BATCH_MTP_SERIAL=1 keeps it in one serial group).
         // Resolved here, with the slots that fit, so INFO batch_groups says what the serve loop runs.  It also gives
         // way to --adapt-async 1 when asked for (upstream b5d52031): the default (-1, on where it applies) does not,
         // and the asynchronous tier is then off beside the pipelined groups.
@@ -2260,8 +2261,8 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             bin.adapt_async = o.adapt_async == 1;
             {   // upstream f680a80d8: two NVIDIA cards run --batch faster in one serial group (2x A4000, aggregate tok/s
                 // +12..18% at 2 to 8 slots); every GPU of the split on CUDA, as upstream's NVIDIA build.  Unmeasured
-                // here (no machine with two NVIDIA cards).  STRATA_BATCH_GROUPS_NV_SERIAL=0 keeps the pipeline
-                const char* nv = std::getenv("STRATA_BATCH_GROUPS_NV_SERIAL");
+                // here (no machine with two NVIDIA cards).  ARCHI_BATCH_GROUPS_NV_SERIAL=0 keeps the pipeline
+                const char* nv = archi::env::get("ARCHI_BATCH_GROUPS_NV_SERIAL");
                 bool all_cuda = O::core_device_info(O::core_current_device()).backend == "CUDA";
                 for (const auto& st : stages) all_cuda = all_cuda && O::core_device_info(st->dev).backend == "CUDA";
                 bin.nv_serial_faster = all_cuda && (nv == nullptr || nv[0] != '0');

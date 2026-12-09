@@ -10,7 +10,7 @@
 // only (duck typing), so nothing here knows their types.
 //
 //   1. the parallel loader's ops over an `Ops` GPU facade (shared by the dense, head and MTP loads)
-//   2. NativeDense: the plan queries (served names, layer bytes, PLE key, HC side names), the STRATA_HC_Q8 timing,
+//   2. NativeDense: the plan queries (served names, layer bytes, PLE key, HC side names), the ARCHI_HC_Q8 timing,
 //      the HC BF16 scratch, and `load_dense` (2-pass arena plan -> arenas -> parallel / serial upload -> publish)
 //   3. NativeHead: `upload_head_with_loader`, `load_head`, `run_head`
 //   4. NativeEmbed: the 4-thread NT table copy, `embed_load`, `embed_load_async`, `embed_wait_ready`, `embed_table_for`,
@@ -21,6 +21,7 @@
 #pragma once
 
 #include "native_dense_loader_b70.hpp"
+#include "runtime/env_b70.hpp"
 #include "native_dense_plan_b70.hpp"
 #include "prefill_stager_b70.hpp"
 #include "../runtime/b70_startup_policy.hpp"
@@ -87,7 +88,7 @@ void fill_loader_ops(dl::DenseLoaderOps& o) {
 
 // ---- 2. NativeDense -------------------------------------------------------------------------------------------------
 
-// STRATA_HC_Q8 (upstream fe6c5260, 58729711): the hyper-connection down and up projections (the final mixer's too)
+// ARCHI_HC_Q8 (upstream fe6c5260, 58729711): the hyper-connection down and up projections (the final mixer's too)
 // as the GGUF's Q8_0 values for the verify window's read, beside the pack's BF16 rounding of them.  The GGUF's inject
 // rows are F32 holding BF16 values, so the read keeps the pack's BF16 for them.  Another summation order and other
 // weights: the output changes (KL 0.025-0.031 against the BF16 read, IQ3_XXS, 2026-10-14).  =1 always, =0 never;
@@ -95,11 +96,11 @@ void fill_loader_ops(dl::DenseLoaderOps& o) {
 // of 2026-10-15: 32K decode B70 +3.7%, RX 9060 XT -2.9% with it).
 using HcQ8 = ndp::HcQ8Mode;
 inline HcQ8 hc_q8_mode() {
-    static const HcQ8 mode = ndp::parse_hc_q8_env(std::getenv("STRATA_HC_Q8"));
+    static const HcQ8 mode = ndp::parse_hc_q8_env(archi::env::get("ARCHI_HC_Q8"));
     return mode;
 }
 inline bool hc_q8_requested() { return hc_q8_mode() != HcQ8::Off; }
-inline bool env_on(const char* name, bool dflt) { return ndp::parse_env_on(std::getenv(name), dflt); }
+inline bool env_on(const char* name, bool dflt) { return ndp::parse_env_on(archi::env::get(name), dflt); }
 
 /// One tensor's upload.  The allocation was made on the main thread in the GGUF scan order (the VRAM layout is the
 /// serial path's); the bytes follow (own/memory/native_dense_loader_b70.hpp), then the row rewrite.
@@ -109,7 +110,7 @@ struct DenseJob {
     uint64_t file_offset, bytes;
     int ne0, ne1;
     uint8_t post;
-    bool hc;          // an STRATA_HC_Q8 copy (dropped with the others when the VRAM runs short)
+    bool hc;          // an ARCHI_HC_Q8 copy (dropped with the others when the VRAM runs short)
     std::string name;
 };
 template <class Ops>
@@ -183,26 +184,26 @@ bool drop_hc_bf16(TableMap& table_map, void* (&scratch)[4], std::string& err) {
     const uint64_t largest = ndp::detach_hc_bf16_entries(table_map);
     for (void*& p : scratch) {
         if (p == nullptr && !Ops::alloc_device(&p, largest)) {
-            err = std::string("native dense (STRATA_HC_Q8): the BF16 scratch: ") + Ops::last_error();
+            err = std::string("native dense (ARCHI_HC_Q8): the BF16 scratch: ") + Ops::last_error();
             return false;
         }
     }
     return true;
 }
 
-// STRATA_HC_Q8 unset: the first layer's attention-half read timed with its Q8_0 copies and without, on one token and
+// ARCHI_HC_Q8 unset: the first layer's attention-half read timed with its Q8_0 copies and without, on one token and
 // on a window of four; true when the Q8_0 read is faster over both.  Said either way.
 // `ops` also provides `find(name)` (the weight table's), `device_name()`, `set_q8_fuse(bool)` and `time_q8(...)`.
 template <class Ops, class Ref>
 bool hc_q8_faster(Ops& ops, const std::vector<std::pair<Ref*, const void*>>& q8, void* stream) {
     // ArcHitecture M7-1 (B2): on the Arc Pro B70 the timing below has always picked the Q8_0 read with the q8_1 written
-    // in it (AD-419); STRATA_OWN_STARTUP_POLICY=0, another device, or STRATA_HC_Q8_FUSE set runs the timing.
+    // in it (AD-419); ARCHI_OWN_STARTUP_POLICY=0, another device, or ARCHI_HC_Q8_FUSE set runs the timing.
     {
-        const char* fuse_v = std::getenv("STRATA_HC_Q8_FUSE");
+        const char* fuse_v = archi::env::get("ARCHI_HC_Q8_FUSE");
         const auto dec = archi_own::b70_startup::hc_q8_policy(ops.device_name(), false, fuse_v != nullptr && *fuse_v != 0);
         if (dec) {
             ops.set_q8_fuse(dec->fuse_q8_1);
-            std::fprintf(stderr, "architec: b70_startup_policy: STRATA_HC_Q8 -> Q8_0 (q8_1 in the read) [bench skipped]\n");
+            std::fprintf(stderr, "architec: b70_startup_policy: ARCHI_HC_Q8 -> Q8_0 (q8_1 in the read) [bench skipped]\n");
             return dec->use_q8;
         }
     }
@@ -232,21 +233,21 @@ bool hc_q8_faster(Ops& ops, const std::vector<std::pair<Ref*, const void*>>& q8,
             ops.time_q8(w, 1, 20, stream, b1, q1, f1);
             ops.time_q8(w, 4, 20, stream, b4, q4, f4);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "architec: STRATA_HC_Q8: timing the read failed (%s): the BF16 read\n", e.what());
+            std::fprintf(stderr, "architec: ARCHI_HC_Q8: timing the read failed (%s): the BF16 read\n", e.what());
             return false;
         }
         // the read with the launch that quantizes mixed after it, or (the 32-column Q8_0 up) writing the q8_1 itself
-        // STRATA_HC_Q8_FUSE=0/1 overrides the choice between the two Q8_0 forms (the same bits either way)
+        // ARCHI_HC_Q8_FUSE=0/1 overrides the choice between the two Q8_0 forms (the same bits either way)
         static const int fuse_env = [] {
-            const char* v = std::getenv("STRATA_HC_Q8_FUSE");
+            const char* v = archi::env::get("ARCHI_HC_Q8_FUSE");
             return v == nullptr || *v == 0 ? -1 : (int) (std::strtol(v, nullptr, 10) != 0);
         }();
         const auto out = ndp::evaluate_hc_q8_timing(b1, b4, q1, q4, f1, f4, fuse_env);
         const bool fuse = out.fuse, faster = out.faster;
         ops.set_q8_fuse(out.fuse);
-        std::fprintf(stderr, "architec: STRATA_HC_Q8: the hyper-connection read and mixed's q8_1, 1 and 4 tokens: BF16 "
+        std::fprintf(stderr, "architec: ARCHI_HC_Q8: the hyper-connection read and mixed's q8_1, 1 and 4 tokens: BF16 "
                              "%.1f + %.1f us, Q8_0 %.1f + %.1f us, Q8_0 writing the q8_1 %.1f + %.1f us: the %s read "
-                             "(STRATA_HC_Q8=0/1 picks one)\n",
+                             "(ARCHI_HC_Q8=0/1 picks one)\n",
                      b1, b4, q1, q4, f1, f4, faster ? (fuse ? "Q8_0 (q8_1 in the read)" : "Q8_0") : "BF16");
         return faster;
     }
@@ -293,13 +294,13 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0;
-        bool hc_q8_short = false;   // STRATA_HC_Q8 unset: no VRAM for the Q8_0 copies, the BF16 read
+        bool hc_q8_short = false;   // ARCHI_HC_Q8 unset: no VRAM for the Q8_0 copies, the BF16 read
         std::vector<DensePlan> dense;
         std::vector<HcPlan> hcs;
         uint64_t dense_total = 0, hc_total = 0;
         uint32_t seq = 0;
         ndp::SplitShardValidator shard_val;
-        const bool own_loader = env_on("STRATA_OWN_DENSE_LOADER", true);
+        const bool own_loader = env_on("ARCHI_OWN_DENSE_LOADER", true);
         // ---------------- pass 1: validate and plan (no device allocation) ----------------
         for (const auto& path : shards) {
             const auto& gguf = ops.open_shard(path);   // the mappings outlive the scan: the loader reads them
@@ -369,7 +370,7 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
                 if (tensor.shape.size() != 2 || tensor.shape[0] != (uint64_t) ref.ne0 ||
                     tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 > INT_MAX || ref.ne1 > INT_MAX ||
                     !Ops::q8_rows_ok((int) ref.ne0)) {
-                    err = "native dense (STRATA_HC_Q8): incompatible matrix " + tensor.name; return false;
+                    err = "native dense (ARCHI_HC_Q8): incompatible matrix " + tensor.name; return false;
                 }
                 const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
                 hcs.push_back(HcPlan{&ref, bytes, arena_place(hc_total, bytes), seq++, true, shard_id,
@@ -434,7 +435,7 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
                     loose_hc.emplace_back(q);
                     if (!ok1) {
                         if (hc_q8_mode() == HcQ8::Auto) { hc_q8_short = true; break; }
-                        err = std::string(h.from_gguf ? "native dense (STRATA_HC_Q8) upload " : "native dense (STRATA_HC_Q8) alloc ") +
+                        err = std::string(h.from_gguf ? "native dense (ARCHI_HC_Q8) upload " : "native dense (ARCHI_HC_Q8) alloc ") +
                               h.name + ": " + Ops::last_error();
                         return false;
                     }
@@ -443,7 +444,7 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
             }
         }
         if (hc_q8_short) { loose_hc.clear(); hc_arena.reset(); }
-        // the serial path (STRATA_OWN_DENSE_LOADER=0): the copy and the row rewrite, tensor by tensor, as before
+        // the serial path (ARCHI_OWN_DENSE_LOADER=0): the copy and the row rewrite, tensor by tensor, as before
         if (!own_loader) {
             for (const DensePlan& p : dense) {
                 if (!Ops::copy(p.dev, p.src, p.bytes)) {
@@ -456,7 +457,7 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
                     if (!h.from_gguf) continue;
                     if (!Ops::copy(h.dev, h.src, h.bytes)) {
                         if (hc_q8_mode() == HcQ8::Auto) { hc_q8_short = true; break; }
-                        err = "native dense (STRATA_HC_Q8) upload " + h.name + ": " + Ops::last_error();
+                        err = "native dense (ARCHI_HC_Q8) upload " + h.name + ": " + Ops::last_error();
                         return false;
                     }
                     ops.run_post(h.dev, h.ne0, h.ne1, kPostQ8Rows);
@@ -558,8 +559,8 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
             const double share = Ops::mem_info(&free_b, &total_b) && free_b + q8_bytes > 0
                                      ? (double) q8_bytes / (double) (free_b + q8_bytes) : 1.0;
             if (!mem.hc_side && share > 0.05) {
-                std::fprintf(stderr, "architec: STRATA_HC_Q8: the Q8_0 hyper-connection projections would take %.1f%% "
-                                     "of the free VRAM from the expert cache: the BF16 read (STRATA_HC_Q8=1 keeps "
+                std::fprintf(stderr, "architec: ARCHI_HC_Q8: the Q8_0 hyper-connection projections would take %.1f%% "
+                                     "of the free VRAM from the expert cache: the BF16 read (ARCHI_HC_Q8=1 keeps "
                                      "them)\n", 100.0 * share);
                 hc_q8.clear();
             } else if (!hc_q8_faster(ops, hc_q8, compute)) {
@@ -600,10 +601,10 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
         mem.bytes = total + hc_q8_bytes;
         if (!loader_note.empty()) std::fprintf(stderr, "architec: native dense:%s\n", loader_note.c_str());
         if (!mem.hc_q8.empty())
-            std::fprintf(stderr, "architec: STRATA_HC_Q8: %.2f GiB of Q8_0 hyper-connection projections (%zu)\n",
+            std::fprintf(stderr, "architec: ARCHI_HC_Q8: %.2f GiB of Q8_0 hyper-connection projections (%zu)\n",
                          (double) hc_q8_bytes / 1073741824.0, mem.hc_q8.size());
         else if (hc_q8_short)
-            std::fprintf(stderr, "architec: STRATA_HC_Q8: no VRAM for the Q8_0 hyper-connection projections, the BF16 "
+            std::fprintf(stderr, "architec: ARCHI_HC_Q8: no VRAM for the Q8_0 hyper-connection projections, the BF16 "
                                  "read\n");
         return true;
     } catch (const std::exception& error) {
@@ -624,7 +625,7 @@ bool upload_head_with_loader(const Gguf& gguf, const Tensor& tensor, void* weigh
                              void* borrowed_slab = nullptr, size_t borrowed_slab_bytes = 0,
                              const uint64_t* borrowed_events = nullptr, size_t borrowed_event_count = 0) {
 #ifdef _WIN32
-    const char* on = std::getenv("STRATA_OWN_DENSE_LOADER");
+    const char* on = archi::env::get("ARCHI_OWN_DENSE_LOADER");
     if (on != nullptr && *on != 0 && std::strtol(on, nullptr, 10) == 0) return false;
     try {
         const uint64_t file_offset = gguf.data_start() + tensor.offset;
@@ -646,7 +647,7 @@ bool upload_head_with_loader(const Gguf& gguf, const Tensor& tensor, void* weigh
         cfg.borrowed_slab_bytes = borrowed_slab_bytes;
         cfg.borrowed_events = borrowed_events;
         cfg.borrowed_event_count = borrowed_event_count;
-        dl::apply_env(cfg);   // STRATA_DENSE_LOADER_UNBUF=0 / _IO=mmap / _WORKERS / _SLOTS still win
+        dl::apply_env(cfg);   // ARCHI_DENSE_LOADER_UNBUF=0 / _IO=mmap / _WORKERS / _SLOTS still win
         dl::DenseLoaderOps ops;
         fill_loader_ops<Ops>(ops);
         dl::DenseLoadStats stats;
@@ -932,7 +933,7 @@ bool embed_load_async(EmbedMembers& m, const std::string& path, int64_t n_embd, 
         err = "native embedding: already loaded";
         return false;
     }
-    const char* on = std::getenv("STRATA_OWN_EMBED_ASYNC");
+    const char* on = archi::env::get("ARCHI_OWN_EMBED_ASYNC");
     if (on != nullptr && on[0] == '0') return embed_load<Ops>(m, path, n_embd, n_vocab, err);
     try {
         auto model = std::make_unique<typename Ops::GgufModel>(Ops::GgufModel::open(path));

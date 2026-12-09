@@ -1164,7 +1164,8 @@ inline bool resolve_effective_cvec_config(const LauncherConfig& cfg,
 inline bool is_auto_managed_model_name(std::string_view name) {
     if (name.empty()) return true;
     const std::string low = to_lower_ascii(std::string(name));
-    for (const char* pre : {"xe-strata-", "architec-", "qwen3.8-flash-next"}) {
+    // "xe-strata-" is the pre-1.2.0 auto name: still recognized so old configs upgrade to "architec-*" on pack switch.
+    for (const char* pre : {"architec-", "xe-strata-", "qwen3.8-flash-next"}) {
         if (low.rfind(pre, 0) == 0) return true;
     }
     return low == "ud-iq4-xs" || low == "iq3-s" || low == "iq3-s43" || low == "gsq-rco-iq3-s" ||
@@ -1235,14 +1236,14 @@ inline std::string infer_model_name_for_pack(const fs::path& pdir,
         wide_to_utf8(pdir.filename().wstring()) + " " +
         wide_to_utf8(fs::path(utf8_to_wide(native_gguf)).filename().wstring()) + " " + shard0_name);
     auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
-    if (name_is_gyro_m(combined)) return "xe-strata-gyro-m";
+    if (name_is_gyro_m(combined)) return "architec-gyro-m";
     if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("ud-iq4-xs") || has("iq4_xs") || has("iq4-xs")) {
-        if (name_is_abliterated(combined)) return "xe-strata-ud-iq4-xs-abl";
-        return "xe-strata-ud-iq4-xs";
+        if (name_is_abliterated(combined)) return "architec-ud-iq4-xs-abl";
+        return "architec-ud-iq4-xs";
     }
     if (!has("iq3_xxs") && !has("iq3-xxs") &&
         (has("gsq_rco_iq3_s") || has("gsq-rco-iq3_s") || has("gsq-rco-iq3-s") || has("iq3_s") || has("iq3-s"))) {
-        return "xe-strata-iq3-s";
+        return "architec-iq3-s";
     }
     return "";
 }
@@ -1361,12 +1362,12 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             changed = true;
             if (notes_out) notes_out->push_back("model_name -> " + inferred);
         }
-        if (inferred == "xe-strata-gyro-m" && to_lower_ascii(cfg.expert_cache) != "auto") {
+        if (inferred == "architec-gyro-m" && to_lower_ascii(cfg.expert_cache) != "auto") {
             cfg.expert_cache = "auto";
             changed = true;
             if (notes_out) notes_out->push_back("--expert-cache -> auto");
         }
-        if (inferred.rfind("xe-strata-ud-iq4-xs", 0) == 0 && !cfg.expert_cache.empty() &&
+        if (inferred.rfind("architec-ud-iq4-xs", 0) == 0 && !cfg.expert_cache.empty() &&
             to_lower_ascii(cfg.expert_cache) != "auto") {
             cfg.expert_cache = "auto";
             changed = true;

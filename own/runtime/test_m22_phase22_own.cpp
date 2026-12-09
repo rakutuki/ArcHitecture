@@ -947,10 +947,19 @@ static void test_ple_table_core() {
         CHECK(!core.open("x.gguf", err) && err.find("not IQ4_NL, Q5_0") != std::string::npos);
 
         f = make_table("I8", 160, 8, false, 1.0);   // FP8 without its metadata
-        CHECK(!core.open("x.gguf", err) && err.find("strata.ple.scale") != std::string::npos);
+        CHECK(!core.open("x.gguf", err) && err.find("architec.ple.scale") != std::string::npos);
         f = make_table("I8", 160, 8, true, 0.0);    // a non-positive scale
         CHECK(!core.open("x.gguf", err));
-        f = make_table("I8", 160, 8, true, 2.0);
+        f = make_table("I8", 160, 8, true, 2.0);    // legacy strata.ple.* compatibility
+        CHECK(core.open("x.gguf", err));
+        core.close();
+        f = make_table("I8", 160, 8, false, 1.0);   // canonical architec.ple.* metadata
+        {
+            MockMeta fm; fm.s = "f8_e4m3";
+            MockMeta sc; sc.v = 2.0;
+            f.meta["architec.ple.format"] = fm;
+            f.meta["architec.ple.scale"] = sc;
+        }
         CHECK(core.open("x.gguf", err));
         core.close();
 
@@ -1793,9 +1802,9 @@ static void test_kva_and_vmm() {
     CHECK(ar::kKvaSuffixDefault == 2048 && ar::kKvaSplitDefault == 36);
     CHECK(std::strstr(ar::kKvaShapeReason, "not one KVA was measured on") != nullptr);
     CHECK(ar::kva_engine().blocked.empty());
-    const char* names[] = {"STRATA_KVA", "STRATA_KVA_SPLIT", "STRATA_KVA_SUFFIX", "STRATA_KVA_MIN_PROMPT", "STRATA_KVA_PARITY", "STRATA_KVA_DRAFT_FLOOR",
-                           "STRATA_KVA_ANY_MODEL", "STRATA_KVA_CAPTURE", "STRATA_KVA_ORACLE", "STRATA_KVA_PROJECTOR", "STRATA_KVA_MODE", "STRATA_KVA_SKIP",
-                           "STRATA_KVA_ONLY", "STRATA_KVA_CAPTURE_FP32", "STRATA_KVA_ORACLE_FP32"};
+    const char* names[] = {"ARCHI_KVA", "ARCHI_KVA_SPLIT", "ARCHI_KVA_SUFFIX", "ARCHI_KVA_MIN_PROMPT", "ARCHI_KVA_PARITY", "ARCHI_KVA_DRAFT_FLOOR",
+                           "ARCHI_KVA_ANY_MODEL", "ARCHI_KVA_CAPTURE", "ARCHI_KVA_ORACLE", "ARCHI_KVA_PROJECTOR", "ARCHI_KVA_MODE", "ARCHI_KVA_SKIP",
+                           "ARCHI_KVA_ONLY", "ARCHI_KVA_CAPTURE_FP32", "ARCHI_KVA_ORACLE_FP32"};
     auto clear_env = [&] { for (const char* n : names) set_env(n, nullptr); };
     clear_env();
 #ifdef _WIN32
@@ -1806,33 +1815,33 @@ static void test_kva_and_vmm() {
     CHECK(k.split == 36 && k.suffix_env == 0 && k.min_prompt == 4096);
     CHECK(k.mode == ar::KvaConfig::Mode::Identity && k.only == ar::KvaConfig::Only::All && k.skip == ar::KvaConfig::Skip::StateOnly);
     CHECK(k.effective_suffix() == 2048);
-    set_env("STRATA_KVA", "1"); set_env("STRATA_KVA_SPLIT", "40"); set_env("STRATA_KVA_SUFFIX", "512"); set_env("STRATA_KVA_MIN_PROMPT", "1000");
-    set_env("STRATA_KVA_PARITY", "1"); set_env("STRATA_KVA_ONLY", "gdn"); set_env("STRATA_KVA_SKIP", "moe"); set_env("STRATA_KVA_MODE", "linear");
-    set_env("STRATA_KVA_CAPTURE", "/tmp/cap"); set_env("STRATA_KVA_CAPTURE_FP32", "1");
+    set_env("ARCHI_KVA", "1"); set_env("ARCHI_KVA_SPLIT", "40"); set_env("ARCHI_KVA_SUFFIX", "512"); set_env("ARCHI_KVA_MIN_PROMPT", "1000");
+    set_env("ARCHI_KVA_PARITY", "1"); set_env("ARCHI_KVA_ONLY", "gdn"); set_env("ARCHI_KVA_SKIP", "moe"); set_env("ARCHI_KVA_MODE", "linear");
+    set_env("ARCHI_KVA_CAPTURE", "/tmp/cap"); set_env("ARCHI_KVA_CAPTURE_FP32", "1");
     k = ar::kva_config_from_env();
     CHECK(k.on && k.explicit_on && k.split == 40 && k.suffix_env == 512 && k.min_prompt == 1000 && k.parity);
     CHECK(k.only == ar::KvaConfig::Only::Gdn && k.skip == ar::KvaConfig::Skip::Moe && k.mode == ar::KvaConfig::Mode::Linear);
     CHECK(k.capture && k.capture_dir == "/tmp/cap" && k.capture_fp32);
     CHECK(k.effective_suffix() == 512);
-    set_env("STRATA_KVA", "0");
+    set_env("ARCHI_KVA", "0");
     k = ar::kva_config_from_env();
     CHECK(!k.on && !k.explicit_on);
-    set_env("STRATA_KVA", "1"); set_env("STRATA_KVA_MODE", "oracle"); set_env("STRATA_KVA_ONLY", "qsa"); set_env("STRATA_KVA_SUFFIX", "-5");
-    set_env("STRATA_KVA_ORACLE", "/tmp/o"); set_env("STRATA_KVA_ORACLE_FP32", "1");
+    set_env("ARCHI_KVA", "1"); set_env("ARCHI_KVA_MODE", "oracle"); set_env("ARCHI_KVA_ONLY", "qsa"); set_env("ARCHI_KVA_SUFFIX", "-5");
+    set_env("ARCHI_KVA_ORACLE", "/tmp/o"); set_env("ARCHI_KVA_ORACLE_FP32", "1");
     k = ar::kva_config_from_env();
     CHECK(k.mode == ar::KvaConfig::Mode::Oracle && k.only == ar::KvaConfig::Only::Qsa && k.suffix_env == 0 && k.oracle_dir == "/tmp/o" && k.oracle_fp32);
-    set_env("STRATA_KVA_PROJECTOR", "/tmp/p"); set_env("STRATA_KVA_MODE", "bogus");
+    set_env("ARCHI_KVA_PROJECTOR", "/tmp/p"); set_env("ARCHI_KVA_MODE", "bogus");
     k = ar::kva_config_from_env();
     CHECK(k.projector == "/tmp/p" && k.mode == ar::KvaConfig::Mode::Identity);
     clear_env();
-    CHECK(ar::kva_env_i64("STRATA_KVA_NOPE", 17) == 17);
-    set_env("STRATA_KVA_NOPE", "23");
-    CHECK(ar::kva_env_i64("STRATA_KVA_NOPE", 17) == 23);
-    CHECK(ar::kva_env_flag("STRATA_KVA_NOPE", false));
-    set_env("STRATA_KVA_NOPE", "0");
-    CHECK(!ar::kva_env_flag("STRATA_KVA_NOPE", true));
-    set_env("STRATA_KVA_NOPE", nullptr);
-    CHECK(ar::kva_env_flag("STRATA_KVA_NOPE", true));
+    CHECK(ar::kva_env_i64("ARCHI_KVA_NOPE", 17) == 17);
+    set_env("ARCHI_KVA_NOPE", "23");
+    CHECK(ar::kva_env_i64("ARCHI_KVA_NOPE", 17) == 23);
+    CHECK(ar::kva_env_flag("ARCHI_KVA_NOPE", false));
+    set_env("ARCHI_KVA_NOPE", "0");
+    CHECK(!ar::kva_env_flag("ARCHI_KVA_NOPE", true));
+    set_env("ARCHI_KVA_NOPE", nullptr);
+    CHECK(ar::kva_env_flag("ARCHI_KVA_NOPE", true));
 
     // decline reasons, in order
     ar::KvaConfig c;

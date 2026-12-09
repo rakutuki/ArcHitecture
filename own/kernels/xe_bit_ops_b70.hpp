@@ -26,10 +26,10 @@ namespace own::xe_bits {
 // compile in CMakeLists.txt), which the B70 runs 4.2 times faster than the byte loop it replaces; CUDA's __dp4a
 // does not saturate either, so the sum is the same integer.  The others are written out with their PTX meaning.
 // Compiled for NVIDIA GPUs (__NVPTX__), __dp4a and __byte_perm are the PTX instructions themselves; sm_60 (Pascal
-// GP100) has no dp4a instruction, and takes the byte loop, the same integer (upstream e200e08f's STRATA_DP4A).  For
+// GP100) has no dp4a instruction, and takes the byte loop, the same integer (upstream e200e08f's ARCHI_DP4A).  For
 // AMD GPUs (__AMDGCN__), the dot instruction of the GPU's family and v_perm_b32.
 inline int dp4a(int a, int b, int c) {
-#if defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__) && STRATA_NV_ARCH >= 610
+#if defined(__SYCL_DEVICE_ONLY__) && defined(__NVPTX__) && ARCHI_NV_ARCH >= 610
     int r;
     asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
     return r;

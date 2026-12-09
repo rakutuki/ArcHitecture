@@ -14,8 +14,8 @@ namespace archi::kernels {
 namespace archi_ex {
 namespace eg = own::expert_glue;
 
-int own_mode() { static const int env = eg::env_mode_default1("STRATA_EXPERT_OWN"); return env; }
-int down_own_mode() { static const int env = eg::env_mode_default1("STRATA_EXPERT_OWN_DOWN"); return env; }
+int own_mode() { static const int env = eg::env_mode_default1("ARCHI_EXPERT_OWN"); return env; }
+int down_own_mode() { static const int env = eg::env_mode_default1("ARCHI_EXPERT_OWN_DOWN"); return env; }
 int down_own_variant(int v) { return eg::down_variant(v, -1); }
 sycl::queue* prof_queue() { return nullptr; }
 bool force_default() { return false; }

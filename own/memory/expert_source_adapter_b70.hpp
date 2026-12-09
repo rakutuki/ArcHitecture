@@ -16,6 +16,7 @@
 //        run_split_multi_native(d, l, jobs, k)                 (measure_cpu_expert_ms)
 
 #include "expert_source_b70.hpp"
+#include "runtime/env_b70.hpp"
 #include "../runtime/expert_dispatch_planner_b70.hpp"
 
 #include <algorithm>
@@ -36,7 +37,7 @@ namespace es = archi_own::expert_source_b70;
 namespace edp = archi_own::expert_dispatch_b70;
 
 // ---------------------------------------------------------------------------------------------------------------
-// STRATA_ROUTE_TAIL_SKIP
+// ARCHI_ROUTE_TAIL_SKIP
 // ---------------------------------------------------------------------------------------------------------------
 
 /// The rank from which a missed expert that every token of the window routes that low is skipped (upstream b4e3407b).
@@ -49,7 +50,7 @@ inline int tail_skip_rank() {
     auto& g = tail_skip_state();
     int r = g.load(std::memory_order_relaxed);
     if (r < 0) {
-        r = edp::resolve_tail_skip_rank(std::getenv("STRATA_ROUTE_TAIL_SKIP"));
+        r = edp::resolve_tail_skip_rank(archi::env::get("ARCHI_ROUTE_TAIL_SKIP"));
         g.store(r, std::memory_order_relaxed);
     }
     return r;
@@ -120,18 +121,18 @@ inline bool measure_cpu_expert_ms(D& d, int64_t n_layers, double& c0, double& c,
 template <class D, class Env>
 inline int plan_multi_window(D& d, const int32_t* ids, int64_t n_tok, int64_t k, uint64_t layer_blob_bytes,
                              int32_t* kind) {
-    // STRATA_FREE_MISSES=1 (measuring only, the output is wrong; after nextsycl's NS_FREE_MISSES): a missed expert
+    // ARCHI_FREE_MISSES=1 (measuring only, the output is wrong; after nextsycl's NS_FREE_MISSES): a missed expert
     // is computed on the GPU from the slot of a resident expert of the layer instead of fetched or computed on the
     // CPU, so a run times the decode as if every expert were in VRAM - the bound the CPU / PCIe split works toward
     static const bool free_misses = [] {
-        const char* v = std::getenv("STRATA_FREE_MISSES");
+        const char* v = archi::env::get("ARCHI_FREE_MISSES");
         return v != nullptr && std::strtol(v, nullptr, 10) != 0;
     }();
-    // STRATA_PCIE_MIN1 (opt-in, upstream ab6bce05): the share pcie_num/256 rounds to 0 at 1-2 misses a layer, so the
+    // ARCHI_PCIE_MIN1 (opt-in, upstream ab6bce05): the share pcie_num/256 rounds to 0 at 1-2 misses a layer, so the
     // PCIe lane idles on the typical decode step; with two misses or more one goes over PCIe (the last in routing
     // order; only where its blob is pinned).  Not with the measured split.
     static const bool pcie_min1 = [] {
-        const char* v = std::getenv("STRATA_PCIE_MIN1");
+        const char* v = archi::env::get("ARCHI_PCIE_MIN1");
         return v != nullptr && std::strtol(v, nullptr, 10) != 0;
     }();
     edp::GpuPlanSink sink;
@@ -201,7 +202,7 @@ inline int plan_multi_window(D& d, const int32_t* ids, int64_t n_tok, int64_t k,
     static thread_local edp::DispatchMultiPlan plan;   // its vectors keep their capacity from window to window
     edp::build_dispatch_multi_plan(in, ops, plan);
     std::copy_n(plan.kind.begin(), (size_t) (n_tok * k), kind);
-    d.tail_experts += plan.tail_experts_delta;   // STRATA_ROUTE_TAIL_SKIP: experts neither copied nor computed
+    d.tail_experts += plan.tail_experts_delta;   // ARCHI_ROUTE_TAIL_SKIP: experts neither copied nor computed
     d.pcie_experts += plan.pcie_experts_delta;
     return plan.split_m;
 }
@@ -228,7 +229,7 @@ struct ArenaRefs {
 template <class R, class L, class O>
 inline const uint8_t* arena_blob_ptr(const R& r, const L& lay, const O& o, int64_t layer, int64_t expert) {
     const uint64_t off = lay.blob_offset(layer, expert);
-    return r.arena != nullptr ? o.arena_at(r.arena, off) : r.base + off;   // else STRATA_ARENA_MMAP's map
+    return r.arena != nullptr ? o.arena_at(r.arena, off) : r.base + off;   // else ARCHI_ARENA_MMAP's map
 }
 
 template <class R, class L>

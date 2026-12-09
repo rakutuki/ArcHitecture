@@ -23,6 +23,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -98,7 +99,7 @@ inline bool hc_side_tensor_name(std::string_view name) {
     return false;
 }
 
-/// STRATA_HC_Q8's tensors: the side names plus the final mixer's.
+/// ARCHI_HC_Q8's tensors: the side names plus the final mixer's.
 inline bool hc_q8_tensor_name(std::string_view name) {
     return name == "output_hc_down.weight" || name == "output_hc_up.weight" || hc_side_tensor_name(name);
 }
@@ -147,7 +148,7 @@ struct DenseLoaderConfig {
     size_t ring_slots = 16;
     size_t num_workers = 4;
     /// M7-6d: ReadFile (4 MiB sequential NVMe bursts) beats mmap by -378 ms on GGUF dense weights when experts.bin
-    /// evicts GGUF pages from OS Standby List; STRATA_DENSE_LOADER_IO=mmap remains selectable.
+    /// evicts GGUF pages from OS Standby List; ARCHI_DENSE_LOADER_IO=mmap remains selectable.
     bool prefer_direct_readfile = true;
     bool use_nt_copy = true;
     /// M7-4 (A5b): FILE_FLAG_NO_BUFFERING reads (4 KiB-aligned offset / length / 4 KiB-aligned slot, the head bytes skipped)
@@ -161,13 +162,13 @@ struct DenseLoaderConfig {
     bool contiguous_slab = false;
     /// M7-7 A-1: one completion event per `sync_batch` copies (needs ops.copy_h2d_async_nodone + the event pool; the queue
     /// is in-order).  1 = one event per copy (unchanged).  Clamped so that F + B - 1 <= S (see run_parallel_load).
-    /// STRATA_DENSE_LOADER_SYNC_BATCH (1..8) overrides.
+    /// ARCHI_DENSE_LOADER_SYNC_BATCH (1..8) overrides.
     int sync_batch = 1;
     /// M7-8 A1: copies in flight (F).  0 = automatic (S/2 for S >= 8, else S-2).  Clamped to 1..S-1; the sync batch is then
-    /// clamped so that F + B - 1 <= S.  STRATA_DENSE_LOADER_INFLIGHT (1..64) overrides.
+    /// clamped so that F + B - 1 <= S.  ARCHI_DENSE_LOADER_INFLIGHT (1..64) overrides.
     size_t max_inflight = 0;
     /// M7-8 A1 kill-switches: false / true restore the M7-7 behaviour (SetFilePointerEx + SEQUENTIAL_SCAN handle; 20 us
-    /// sleeps in the spin loops).  STRATA_DENSE_LOADER_POSREAD=0, STRATA_DENSE_LOADER_SPIN_SLEEP=1.
+    /// sleeps in the spin loops).  ARCHI_DENSE_LOADER_POSREAD=0, ARCHI_DENSE_LOADER_SPIN_SLEEP=1.
     bool positional_read = true;
     bool spin_sleep = false;
     /// M7-7 A-1: borrowed startup staging (startup_staging_pool_b70).  Used only when large enough and never
@@ -178,38 +179,38 @@ struct DenseLoaderConfig {
     size_t borrowed_event_count = 0;
 };
 
-/// STRATA_DENSE_LOADER_WORKERS, _SLOTS, _CHUNK_MIB (1..16), _SYNC_BATCH (1..8), _IO=readfile|mmap over `cfg`.
+/// ARCHI_DENSE_LOADER_WORKERS, _SLOTS, _CHUNK_MIB (1..16), _SYNC_BATCH (1..8), _IO=readfile|mmap over `cfg`.
 inline void apply_env(DenseLoaderConfig& cfg) {
     auto number = [](const char* name, size_t lo, size_t hi, size_t& out) {
-        const char* v = std::getenv(name);
+        const char* v = archi::env::get(name);
         if (v == nullptr || *v == 0) return;
         char* end = nullptr;
         const long long n = std::strtoll(v, &end, 10);
         if (end != v && n >= (long long) lo) out = (size_t) std::min<long long>(n, (long long) hi);
     };
-    number("STRATA_DENSE_LOADER_WORKERS", 1, 16, cfg.num_workers);
-    number("STRATA_DENSE_LOADER_INFLIGHT", 1, 64, cfg.max_inflight);
-    number("STRATA_DENSE_LOADER_SLOTS", 2, 64, cfg.ring_slots);
+    number("ARCHI_DENSE_LOADER_WORKERS", 1, 16, cfg.num_workers);
+    number("ARCHI_DENSE_LOADER_INFLIGHT", 1, 64, cfg.max_inflight);
+    number("ARCHI_DENSE_LOADER_SLOTS", 2, 64, cfg.ring_slots);
     {
         size_t mib = 0, sb = 0;
-        number("STRATA_DENSE_LOADER_CHUNK_MIB", 1, 16, mib);
+        number("ARCHI_DENSE_LOADER_CHUNK_MIB", 1, 16, mib);
         if (mib != 0) cfg.chunk_bytes = mib * 1024 * 1024;
-        number("STRATA_DENSE_LOADER_SYNC_BATCH", 1, 8, sb);
+        number("ARCHI_DENSE_LOADER_SYNC_BATCH", 1, 8, sb);
         if (sb != 0) cfg.sync_batch = (int) sb;
     }
-    if (const char* v = std::getenv("STRATA_DENSE_LOADER_POSREAD")) {
+    if (const char* v = archi::env::get("ARCHI_DENSE_LOADER_POSREAD")) {
         if (*v == '0') cfg.positional_read = false;
         else if (*v == '1') cfg.positional_read = true;
     }
-    if (const char* v = std::getenv("STRATA_DENSE_LOADER_SPIN_SLEEP")) {
+    if (const char* v = archi::env::get("ARCHI_DENSE_LOADER_SPIN_SLEEP")) {
         if (*v == '0') cfg.spin_sleep = false;
         else if (*v == '1') cfg.spin_sleep = true;
     }
-    if (const char* ub = std::getenv("STRATA_DENSE_LOADER_UNBUF")) {
+    if (const char* ub = archi::env::get("ARCHI_DENSE_LOADER_UNBUF")) {
         if (*ub == '0') cfg.unbuffered = false;
         else if (*ub == '1') cfg.unbuffered = true;
     }
-    if (const char* io = std::getenv("STRATA_DENSE_LOADER_IO")) {
+    if (const char* io = archi::env::get("ARCHI_DENSE_LOADER_IO")) {
         if (std::string_view(io) == "mmap") cfg.prefer_direct_readfile = false;
         else if (std::string_view(io) == "readfile") cfg.prefer_direct_readfile = true;
     }
@@ -252,9 +253,9 @@ struct DenseLoadStats {
 };
 
 /// M7-8 A1: run_parallel_load ends with ops.wait_queue on the in-order compute queue, so a caller's own trailing
-/// compute.wait() is redundant after an Ok run that moved chunks.  STRATA_DENSE_LOADER_KEEP_WAIT=1 keeps it (kill-switch).
+/// compute.wait() is redundant after an Ok run that moved chunks.  ARCHI_DENSE_LOADER_KEEP_WAIT=1 keeps it (kill-switch).
 inline bool skip_redundant_wait(const DenseLoadStats& st) {
-    const char* v = std::getenv("STRATA_DENSE_LOADER_KEEP_WAIT");
+    const char* v = archi::env::get("ARCHI_DENSE_LOADER_KEEP_WAIT");
     if (v != nullptr && *v == '1') return false;
     return st.chunks_loaded > 0;
 }

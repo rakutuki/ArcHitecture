@@ -18,13 +18,13 @@ namespace {
 namespace oe = ::own::xe_orch::shared_expert;
 using RT = ::own::xe_orch::tail::Rt<core::Runtime>;
 
-#define STRATA_FWD(name) template <class... A> static decltype(auto) name(A&&... a) { return ::archi::kernels::name(std::forward<A>(a)...); }
+#define ARCHI_FWD(name) template <class... A> static decltype(auto) name(A&&... a) { return ::archi::kernels::name(std::forward<A>(a)...); }
 struct Api {
-    STRATA_FWD(native_quantize_q8_1) STRATA_FWD(native_mmvq) STRATA_FWD(native_mmvq_pair) STRATA_FWD(native_mmvq_pair2) STRATA_FWD(native_mmvq_supported)
-    STRATA_FWD(native_mmvq_weight_bytes) STRATA_FWD(native_swiglu_q8_1) STRATA_FWD(bf16_gemv_fp32_mmvf) STRATA_FWD(bf16_gemv_fp32_mmvf_multi)
-    STRATA_FWD(s2_gemv_q8) STRATA_FWD(s_gemv_q8k_split) STRATA_FWD(s_gemv_q8_0_split) STRATA_FWD(quantize_q8_K) STRATA_FWD(quantize_q8_0)
+    ARCHI_FWD(native_quantize_q8_1) ARCHI_FWD(native_mmvq) ARCHI_FWD(native_mmvq_pair) ARCHI_FWD(native_mmvq_pair2) ARCHI_FWD(native_mmvq_supported)
+    ARCHI_FWD(native_mmvq_weight_bytes) ARCHI_FWD(native_swiglu_q8_1) ARCHI_FWD(bf16_gemv_fp32_mmvf) ARCHI_FWD(bf16_gemv_fp32_mmvf_multi)
+    ARCHI_FWD(s2_gemv_q8) ARCHI_FWD(s_gemv_q8k_split) ARCHI_FWD(s_gemv_q8_0_split) ARCHI_FWD(quantize_q8_K) ARCHI_FWD(quantize_q8_0)
 };
-#undef STRATA_FWD
+#undef ARCHI_FWD
 }
 void shared_expert_set_native_bf16(bool enabled) { oe::native_bf16() = enabled; }
 bool shared_expert_native_bf16() { return oe::native_bf16(); }

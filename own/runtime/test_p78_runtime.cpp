@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -72,7 +73,7 @@ unsigned long long current_pid() {
 class EnvGuard {
 public:
     EnvGuard(const char* name, const char* value) : name_(name) {
-        const char* old = std::getenv(name);
+        const char* old = archi::env::get(name);
         if (old != nullptr) {
             had_old_ = true;
             old_val_ = old;
@@ -543,14 +544,14 @@ void test_native_dense_loader(const std::filesystem::path& tmp) {
 
         // skip_redundant_wait checks
         {
-            EnvGuard g_keep("STRATA_DENSE_LOADER_KEEP_WAIT", nullptr);
+            EnvGuard g_keep("ARCHI_DENSE_LOADER_KEEP_WAIT", nullptr);
             CHECK(skip_redundant_wait(st));
             DenseLoadStats empty_st{};
             empty_st.chunks_loaded = 0;
             CHECK(!skip_redundant_wait(empty_st));
         }
         {
-            EnvGuard g_keep("STRATA_DENSE_LOADER_KEEP_WAIT", "1");
+            EnvGuard g_keep("ARCHI_DENSE_LOADER_KEEP_WAIT", "1");
             CHECK(!skip_redundant_wait(st));
         }
     }
@@ -670,12 +671,12 @@ void test_native_dense_loader(const std::filesystem::path& tmp) {
 void test_weight_table(const std::filesystem::path& tmp) {
     using namespace archi_own::weight_table_b70;
 
-    EnvGuard g_async("STRATA_OWN_WEIGHT_ASYNC", nullptr);
-    EnvGuard g_par("STRATA_OWN_WEIGHT_PARALLEL", nullptr);
-    EnvGuard g_fast("STRATA_OWN_WEIGHT_COPY_FAST", nullptr);
-    EnvGuard g_pos("STRATA_OWN_WEIGHT_POSREAD", nullptr);
-    EnvGuard g_w("STRATA_OWN_WEIGHT_WORKERS", nullptr);
-    EnvGuard g_cmib("STRATA_OWN_WEIGHT_CHUNK_MIB", nullptr);
+    EnvGuard g_async("ARCHI_OWN_WEIGHT_ASYNC", nullptr);
+    EnvGuard g_par("ARCHI_OWN_WEIGHT_PARALLEL", nullptr);
+    EnvGuard g_fast("ARCHI_OWN_WEIGHT_COPY_FAST", nullptr);
+    EnvGuard g_pos("ARCHI_OWN_WEIGHT_POSREAD", nullptr);
+    EnvGuard g_w("ARCHI_OWN_WEIGHT_WORKERS", nullptr);
+    EnvGuard g_cmib("ARCHI_OWN_WEIGHT_CHUNK_MIB", nullptr);
 
     // 2a. Copy-only pack >= 32 MiB (34 MiB total) to exercise run_parallel_copy_only vs run_parallel vs sequential sync
     {
@@ -776,12 +777,12 @@ void test_weight_table(const std::filesystem::path& tmp) {
                               static_cast<size_t>(sizes[i])) == 0);
         }
 
-        // (2) Standard parallel path (STRATA_OWN_WEIGHT_COPY_FAST=0) + skip_final_device_sync = false
+        // (2) Standard parallel path (ARCHI_OWN_WEIGHT_COPY_FAST=0) + skip_final_device_sync = false
         std::vector<uint8_t> arena_par(static_cast<size_t>(pool), 0xCC);
         std::vector<TableEntry> entries_par;
         LoadStats stats_par;
         {
-            EnvGuard g_cf("STRATA_OWN_WEIGHT_COPY_FAST", "0");
+            EnvGuard g_cf("ARCHI_OWN_WEIGHT_COPY_FAST", "0");
             MockWeightCtx ctx;
             LoadOptions opt;
             opt.skip_final_device_sync = false;
@@ -797,12 +798,12 @@ void test_weight_table(const std::filesystem::path& tmp) {
         }
         CHECK(arena_fast == arena_par);
 
-        // (3) Sequential sync path (STRATA_OWN_WEIGHT_ASYNC=0)
+        // (3) Sequential sync path (ARCHI_OWN_WEIGHT_ASYNC=0)
         std::vector<uint8_t> arena_seq(static_cast<size_t>(pool), 0xCC);
         std::vector<TableEntry> entries_seq;
         LoadStats stats_seq;
         {
-            EnvGuard g_as("STRATA_OWN_WEIGHT_ASYNC", "0");
+            EnvGuard g_as("ARCHI_OWN_WEIGHT_ASYNC", "0");
             MockWeightCtx ctx;
             CHECK(load(pack_dir.string(), arena_seq.data(), arena_seq.size(), err, nullptr,
                        ctx.make_ops(), entries_seq, stats_seq));
@@ -812,12 +813,12 @@ void test_weight_table(const std::filesystem::path& tmp) {
         }
         CHECK(arena_fast == arena_seq);
 
-        // (4) Legacy non-positional ReadFile (STRATA_OWN_WEIGHT_POSREAD=0)
+        // (4) Legacy non-positional ReadFile (ARCHI_OWN_WEIGHT_POSREAD=0)
         std::vector<uint8_t> arena_leg(static_cast<size_t>(pool), 0xCC);
         std::vector<TableEntry> entries_leg;
         LoadStats stats_leg;
         {
-            EnvGuard g_pr("STRATA_OWN_WEIGHT_POSREAD", "0");
+            EnvGuard g_pr("ARCHI_OWN_WEIGHT_POSREAD", "0");
             MockWeightCtx ctx;
             LoadOptions opt;
             opt.skip_final_device_sync = true;
@@ -1028,7 +1029,7 @@ void test_weight_table(const std::filesystem::path& tmp) {
         std::vector<TableEntry> entries_seq;
         LoadStats st_seq;
         {
-            EnvGuard g_as("STRATA_OWN_WEIGHT_ASYNC", "0");
+            EnvGuard g_as("ARCHI_OWN_WEIGHT_ASYNC", "0");
             MockWeightCtx ctx;
             CHECK(load(pack_dir.string(), arena_seq.data(), arena_seq.size(), err, nullptr,
                        ctx.make_ops(), entries_seq, st_seq));
@@ -1043,11 +1044,11 @@ void test_file_prewarmer(const std::filesystem::path& tmp) {
     using namespace archi_own::startup_prewarm_b70;
 
     {
-        EnvGuard g_en_def("STRATA_OWN_STARTUP_PREWARM", nullptr);
+        EnvGuard g_en_def("ARCHI_OWN_STARTUP_PREWARM", nullptr);
         CHECK(!prewarm_enabled());
     }
-    EnvGuard g_en("STRATA_OWN_STARTUP_PREWARM", "1");
-    EnvGuard g_w("STRATA_OWN_PREWARM_WORKERS", nullptr);
+    EnvGuard g_en("ARCHI_OWN_STARTUP_PREWARM", "1");
+    EnvGuard g_w("ARCHI_OWN_PREWARM_WORKERS", nullptr);
 
     // Empty ranges -> false
     {
@@ -1106,7 +1107,7 @@ void test_file_prewarmer(const std::filesystem::path& tmp) {
 
     // Disabled via env -> false
     {
-        EnvGuard g_off("STRATA_OWN_STARTUP_PREWARM", "0");
+        EnvGuard g_off("ARCHI_OWN_STARTUP_PREWARM", "0");
         FilePrewarmer pw;
         CHECK(!pw.start(ranges, 4));
         CHECK(!pw.running());
@@ -1120,16 +1121,16 @@ void test_xcache_early_preloader_and_loader(const std::filesystem::path& tmp) {
     using namespace archi_own::cache_loader_b70;
 
     {
-        EnvGuard g_xp_def("STRATA_OWN_XCACHE_PRELOAD", nullptr);
+        EnvGuard g_xp_def("ARCHI_OWN_XCACHE_PRELOAD", nullptr);
         CHECK(!xcache_preload_enabled());
     }
-    EnvGuard g_xp("STRATA_OWN_XCACHE_PRELOAD", "1");
-    EnvGuard g_xp2("STRATA_OWN_XCACHE_PRELOAD_PHASE2", nullptr);
-    EnvGuard g_io("STRATA_OWN_CACHE_LOADER_IO", nullptr);
-    EnvGuard g_w("STRATA_OWN_CACHE_LOADER_WORKERS", nullptr);
-    EnvGuard g_inf("STRATA_OWN_CACHE_LOADER_INFLIGHT", nullptr);
-    EnvGuard g_sl("STRATA_OWN_CACHE_LOADER_SLOTS", nullptr);
-    EnvGuard g_sb("STRATA_OWN_CACHE_LOADER_SYNC_BATCH", nullptr);
+    EnvGuard g_xp("ARCHI_OWN_XCACHE_PRELOAD", "1");
+    EnvGuard g_xp2("ARCHI_OWN_XCACHE_PRELOAD_PHASE2", nullptr);
+    EnvGuard g_io("ARCHI_OWN_CACHE_LOADER_IO", nullptr);
+    EnvGuard g_w("ARCHI_OWN_CACHE_LOADER_WORKERS", nullptr);
+    EnvGuard g_inf("ARCHI_OWN_CACHE_LOADER_INFLIGHT", nullptr);
+    EnvGuard g_sl("ARCHI_OWN_CACHE_LOADER_SLOTS", nullptr);
+    EnvGuard g_sb("ARCHI_OWN_CACHE_LOADER_SYNC_BATCH", nullptr);
 
     // Build synthetic experts.bin with 80 items of varying sizes (8 KiB .. 32 KiB, including odd sizes)
     constexpr size_t kItems = 80;
@@ -1208,8 +1209,8 @@ void test_xcache_early_preloader_and_loader(const std::filesystem::path& tmp) {
         CHECK(preloader.result().prefix == preload_res.prefix);
     }
     {
-        // Opt-in Phase 2 (STRATA_OWN_XCACHE_PRELOAD_PHASE2=1) warms items beyond K into scratch.
-        EnvGuard g_xp2_on("STRATA_OWN_XCACHE_PRELOAD_PHASE2", "1");
+        // Opt-in Phase 2 (ARCHI_OWN_XCACHE_PRELOAD_PHASE2=1) warms items beyond K into scratch.
+        EnvGuard g_xp2_on("ARCHI_OWN_XCACHE_PRELOAD_PHASE2", "1");
         CHECK(xcache_preload_phase2_enabled());
         std::vector<uint8_t> slab2(kSlots * stride + 128, 0);
         XcacheEarlyPreloader preloader2;

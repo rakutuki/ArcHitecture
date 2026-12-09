@@ -6,8 +6,8 @@
 //   Tier 1 avx512  : AVX-512 F + BW + VL + VNNI (Zen 4/5, Xeon)            vision_kernels_avx512.cpp
 //   Tier 2 avxvnni : AVX2 + AVX-VNNI, no AVX-512 (Core Ultra 258V etc.)     vision_kernels_avxvnni.cpp
 //   Tier 3 avx2    : generic x86-64-v3 (AVX2 + FMA + F16C)                  vision_kernels_avx2.cpp
-// Each tier is its own TU with exactly its own ISA flags.  STRATA_FORCE_AVX2=1 / ARCHI_FORCE_AVX2=1 select avx2,
-// STRATA_NO_AVXVNNI=1 / ARCHI_NO_AVXVNNI=1 remove the avxvnni tier.
+// Each tier is its own TU with exactly its own ISA flags.  ARCHI_FORCE_AVX2=1 / ARCHI_FORCE_AVX2=1 select avx2,
+// ARCHI_NO_AVXVNNI=1 / ARCHI_NO_AVXVNNI=1 remove the avxvnni tier.
 #pragma once
 
 #include <cstddef>

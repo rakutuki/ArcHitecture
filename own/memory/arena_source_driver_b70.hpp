@@ -7,7 +7,7 @@
 // M7-7 B3a: the host side of the arena expert source (src/core/expert_source.cpp) as header-only, engine-free code:
 //   1. `build_layout_from_gguf`: the geometry validation of `expert_layout_from_gguf` (the model's tensors against the
 //      requested geometry), with the layout, the GGUF model and the format probe behind a duck-typed `Env`
-//   2. `arena_open_run`: the state machine of `ArenaExpertSource::open` - the size check, STRATA_ARENA_MMAP's read-only
+//   2. `arena_open_run`: the state machine of `ArenaExpertSource::open` - the size check, ARCHI_ARENA_MMAP's read-only
 //      map, the own pager (HostArenaPager through ArenaPagerBridge), the RAM / cgroup refusal and warning, the
 //      PinnedArena (shared, registered, or host USM) with its bounds and cuts, the load, and the experts.bin write
 // Every function is a move of the former expert_source.cpp body; nothing here changes what is mapped, read or written.
@@ -149,9 +149,9 @@ struct ArenaOpenArgs {
     std::string pack_dir, path, gguf, shared_arena_file;
     int64_t n_layers = 0, n_expert = 0;
     int threads = 0;
-    bool arena_mmap = false;      ///< STRATA_ARENA_MMAP=1 (not on Windows)
-    bool own_pager_on = true;     ///< STRATA_ARENA_OWN_PAGER is not 0
-    bool host_usm = false;        ///< STRATA_ARENA_HOST_USM=1
+    bool arena_mmap = false;      ///< ARCHI_ARENA_MMAP=1 (not on Windows)
+    bool own_pager_on = true;     ///< ARCHI_ARENA_OWN_PAGER is not 0
+    bool host_usm = false;        ///< ARCHI_ARENA_HOST_USM=1
 };
 
 /// What a successful open hands the owner (it assigns its members from this).
@@ -159,7 +159,7 @@ struct ArenaOpened {
     bool from_gguf = false;
     bool touch_ram_warning = false;   ///< `ram_warning` replaces the owner's (set once the open got past the map path)
     std::string ram_warning, note;
-    void* map = nullptr;              ///< STRATA_ARENA_MMAP's read-only mapping
+    void* map = nullptr;              ///< ARCHI_ARENA_MMAP's read-only mapping
     uint64_t map_bytes = 0;
     void* own_pager = nullptr;        ///< an ArenaPagerBridge
     void* arena = nullptr;            ///< the PinnedArena
@@ -201,7 +201,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) { err = "ArenaExpertSource: cannot open " + path; return false; }
         const uint64_t got = (uint64_t) f.tellg();
-        if (got != want && got != want + (uint64_t) blob) {   // + one blob: STRATA_ARENA_MMAP's padded file
+        if (got != want && got != want + (uint64_t) blob) {   // + one blob: ARCHI_ARENA_MMAP's padded file
             char buf[400];
             std::snprintf(buf, sizeof buf,
                           "ArenaExpertSource: %s is %llu B but %lld layers x %lld experts (blobs up to %lld B) "
@@ -213,7 +213,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
         }
     }
 
-    // STRATA_ARENA_MMAP=1 (a small-RAM machine whose GPUs hold most experts): the arena is the pack's experts.bin
+    // ARCHI_ARENA_MMAP=1 (a small-RAM machine whose GPUs hold most experts): the arena is the pack's experts.bin
     // mapped READ-ONLY - not locked, not pinned.  The page cache keeps what the CPU pool and the prompt path
     // actually read (the experts no VRAM cache holds) and gives back the rest under memory pressure; a page
     // dropped is re-read from the file, so a result never depends on what is resident.  The GPUs then get no
@@ -240,7 +240,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
             r.base = (const uint8_t*) v;
             r.blobs = n_layers * n_expert;
             r.n_expert = n_expert;
-            r.note = "mapped read-only from " + path + " (STRATA_ARENA_MMAP: not locked, not pinned)";
+            r.note = "mapped read-only from " + path + " (ARCHI_ARENA_MMAP: not locked, not pinned)";
             return true;
         }
     }
@@ -252,7 +252,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
     // engine still exiting) is only a warning - the OS may make room - per the recommend-not-force rule.
     r.touch_ram_warning = true;
     // M3-1: the arena as archi_own::HostArenaPager's read-only mapping (no copy into anonymous memory); the hottest
-    // non-VRAM ranges are locked later by apply_host_pin_budget.  STRATA_ARENA_OWN_PAGER=0 keeps the PinnedArena.
+    // non-VRAM ranges are locked later by apply_host_pin_budget.  ARCHI_ARENA_OWN_PAGER=0 keeps the PinnedArena.
     if (!from_gguf && a.shared_arena_file.empty() && !a.host_usm && a.own_pager_on) {
         if (!std::filesystem::exists(path)) { err = "ArenaExpertSource: cannot open " + path; return false; }
         const es::LayoutView view{
@@ -277,7 +277,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
         r.n_expert = n_expert;
         r.load_seconds = secs;
         r.gib_per_s = secs > 0.0 ? (double) bridge->mapped_bytes() / 1073741824.0 / secs : 0.0;
-        r.note = "own-pager: " + path + " mapped read-only (not copied, not registered; STRATA_ARENA_OWN_PAGER=0 for the PinnedArena)";
+        r.note = "own-pager: " + path + " mapped read-only (not copied, not registered; ARCHI_ARENA_OWN_PAGER=0 for the PinnedArena)";
         return true;
     }
     // (a shared arena, --shared-expert-arena, may already be in RAM for another engine: not checked)
@@ -318,7 +318,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
     }
     bounds.push_back(want);
     cuts.push_back(want);
-    // STRATA_ARENA_HOST_USM=1: every layer in its own host USM block, which GPU kernels can read (the PCIe share).
+    // ARCHI_ARENA_HOST_USM=1: every layer in its own host USM block, which GPU kernels can read (the PCIe share).
     // Without it the one registered mapping, moved into host USM later only when the measured split reads experts
     // over PCIe and the runtime's registration is for copies only (Level Zero's): make_kernel_readable.
     const bool host_usm = a.host_usm;
@@ -379,7 +379,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
         std::filesystem::path(path).parent_path(), space_ec).available : 0;
     const bool room = !space_ec && free_disk >= want + (uint64_t) blob + (2ull << 30);
     if (arena_mmap && from_gguf && !room)
-        std::fprintf(stderr, "architec generate: STRATA_ARENA_MMAP: NOT writing %s - %.1f GiB free on that drive, it needs "
+        std::fprintf(stderr, "architec generate: ARCHI_ARENA_MMAP: NOT writing %s - %.1f GiB free on that drive, it needs "
                              "%.1f GiB plus 2 GiB to spare; this start keeps the arena in RAM\n", path.c_str(),
                      (double) free_disk / 1073741824.0, (double) (want + (uint64_t) blob) / 1073741824.0);
     if (arena_mmap && from_gguf && room) {
@@ -393,7 +393,7 @@ inline bool arena_open_run(Env& env, const Layout& lay, const ArenaOpenArgs& a, 
         if (f) ok = std::fclose(f) == 0 && ok;
         if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
         if (!ok) std::remove(tmp.c_str());
-        std::fprintf(stderr, "architec generate: STRATA_ARENA_MMAP: %s %s (the next start maps it)\n",
+        std::fprintf(stderr, "architec generate: ARCHI_ARENA_MMAP: %s %s (the next start maps it)\n",
                      ok ? "wrote" : "could NOT write", path.c_str());
     }
     r.arena = arena;

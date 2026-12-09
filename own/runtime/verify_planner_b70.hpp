@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -534,8 +535,8 @@ inline RouteResidentConfig parse_route_resident_env(const char* resident_env, co
 }
 
 inline RouteResidentConfig parse_route_resident_env() {
-    return parse_route_resident_env(std::getenv("STRATA_ROUTE_RESIDENT"),
-                                    std::getenv("STRATA_ROUTE_RESIDENT_RANKS"));
+    return parse_route_resident_env(archi::env::get("ARCHI_ROUTE_RESIDENT"),
+                                    archi::env::get("ARCHI_ROUTE_RESIDENT_RANKS"));
 }
 
 inline std::string format_route_resident_alloc_failed(int dev) {
@@ -1032,7 +1033,7 @@ inline NanInjectConfig parse_nan_inject_list(const char* e) {
     return cfg;
 }
 
-inline NanInjectConfig parse_nan_inject_list() { return parse_nan_inject_list(std::getenv("STRATA_NAN_INJECT")); }
+inline NanInjectConfig parse_nan_inject_list() { return parse_nan_inject_list(archi::env::get("ARCHI_NAN_INJECT")); }
 
 inline bool should_inject_nan(const NanInjectConfig& cfg, long long window_1based) {
     return !cfg.windows.empty() &&
@@ -1041,7 +1042,7 @@ inline bool should_inject_nan(const NanInjectConfig& cfg, long long window_1base
 
 inline std::string format_nonfinite_note(long long window_1based) {
     char buf[128];
-    std::snprintf(buf, sizeof buf, "architec verify: STRATA_NAN_INJECT: window %lld reported as non-finite\n",
+    std::snprintf(buf, sizeof buf, "architec verify: ARCHI_NAN_INJECT: window %lld reported as non-finite\n",
                   window_1based);
     return std::string(buf);
 }

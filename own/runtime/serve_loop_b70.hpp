@@ -14,7 +14,7 @@
 //   * PromptCutPlanner   when a prompt's chunk boundary takes a periodic or a tail checkpoint, and which checkpoint
 //                         leaves when there are too many (LRU / --prompt-cache-spread; the victim rules are injected).
 //   * JobThread          the --adapt-async background worker, AdaptPhase / adapt_round_due its round state.
-//   * adapt_* knobs      STRATA_ADAPT_NOWAIT / STRATA_ADAPT_LAG / STRATA_ADAPT_CUT.
+//   * adapt_* knobs      ARCHI_ADAPT_NOWAIT / ARCHI_ADAPT_LAG / ARCHI_ADAPT_CUT.
 //   * BusyScope          the watchdog's "a request is running" guard.
 //   * ServeLoopDriver    the head of the command loop: which line is read, when the slots decode instead, BSTOP, BYIELD,
 //                         BGEN -> GEN, QUIT and VRAM; what is left (SAVE, RESTORE, GEN, GENI) is handed back.
@@ -23,6 +23,7 @@
 #pragma once
 
 #include "runtime/serve_protocol_b70.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -348,35 +349,35 @@ struct PromptCutPlanner {
 
 // ---- --adapt-async ---------------------------------------------------------------------------------------------------------
 
-/// #463's A/B: STRATA_ADAPT_NOWAIT=1 lets a verify window start before the adaptive tier's copies have landed (0.1.37)
+/// #463's A/B: ARCHI_ADAPT_NOWAIT=1 lets a verify window start before the adaptive tier's copies have landed (0.1.37)
 inline bool adapt_nowait() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_ADAPT_NOWAIT"); return e && e[0] == '1'; }();
+    static const bool v = [] { const char* e = archi::env::get("ARCHI_ADAPT_NOWAIT"); return e && e[0] == '1'; }();
     return v;
 }
 
 /// #463 without the stall (upstream d69424c9, #764): a verify window takes the adaptive tier's previous swaps only once
 /// they are this many windows old, and then waits for their copies (which have landed by then).  Default 2;
-/// STRATA_ADAPT_LAG=1 is #463's (the very next window waits for the copies).  The batch paths are not lagged.
+/// ARCHI_ADAPT_LAG=1 is #463's (the very next window waits for the copies).  The batch paths are not lagged.
 inline int adapt_lag() {
     static const int v = [] {
-        const char* e = std::getenv("STRATA_ADAPT_LAG");
+        const char* e = archi::env::get("ARCHI_ADAPT_LAG");
         return e ? std::max(1, (int) std::strtol(e, nullptr, 10)) : 2;
     }();
     return v;
 }
 
-/// A window that may start before the adaptive tier's swaps reach the device's residency table (STRATA_ADAPT_NOWAIT=1,
-/// STRATA_ADAPT_LAG > 1) plans every layer on the host: the device-side plan and the resident graph read that table and
+/// A window that may start before the adaptive tier's swaps reach the device's residency table (ARCHI_ADAPT_NOWAIT=1,
+/// ARCHI_ADAPT_LAG > 1) plans every layer on the host: the device-side plan and the resident graph read that table and
 /// would take an expert the host already evicted as resident.
 inline bool adapt_device_table_lags() { return adapt_nowait() || adapt_lag() > 1; }
 
 /// Whether a decode window ends at the adaptive tier's next position (#152).  A swap moves experts between the CPU and
 /// the GPU, and the window is cut there so every row sees the same residency whatever the window size - needed only
-/// where the two sides round differently.  STRATA_ADAPT_CUT=0|1 forces it; otherwise `layout_cuts` (the expert layout's
+/// where the two sides round differently.  ARCHI_ADAPT_CUT=0|1 forces it; otherwise `layout_cuts` (the expert layout's
 /// answer: true when any layer's two sides round differently and it is not a trellis layer) decides, once.
 inline bool adapt_cuts_windows(bool (*layout_cuts)(void* ctx), void* ctx) {
     static const bool v = [&] {
-        const char* e = std::getenv("STRATA_ADAPT_CUT");
+        const char* e = archi::env::get("ARCHI_ADAPT_CUT");
         if (e && *e) return e[0] != '0';
         return layout_cuts != nullptr ? layout_cuts(ctx) : true;
     }();
@@ -398,7 +399,7 @@ inline bool adapt_round_due(bool drain, int64_t windows_seen, int64_t last_round
 class JobThread {
 public:
     using JobFn = void (*)(void* ctx);
-    /// Runs first on the job thread: STRATA_ADAPT_JOB_CPU (`env_cpu`, -1 when unset; `env_given` says it was set) - the
+    /// Runs first on the job thread: ARCHI_ADAPT_JOB_CPU (`env_cpu`, -1 when unset; `env_given` says it was set) - the
     /// host pins the thread (off the host's core and the pool's), or with no variable lets --aux-cpus place it.
     using InitFn = void (*)(void* ctx, int env_cpu, bool env_given);
 
@@ -436,7 +437,7 @@ public:
 private:
     void loop() {
         if (init_ != nullptr) {
-            const char* c = std::getenv("STRATA_ADAPT_JOB_CPU");
+            const char* c = archi::env::get("ARCHI_ADAPT_JOB_CPU");
             init_(init_ctx_, c != nullptr ? (int) std::strtol(c, nullptr, 10) : -1, c != nullptr);
         }
         for (;;) {

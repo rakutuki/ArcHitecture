@@ -12,6 +12,7 @@
 #include "qsa_decode_attn_b70.hpp"       // the INT8 24/2 x 256 decode kernel
 #include "qsa_decode_attn_gen_b70.hpp"   // the generic chunk + merge kernels
 #include "xe_shim_helpers_b70.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -28,19 +29,19 @@ struct Geo {
     int64_t n_head = 0, n_head_kv = 0, head_dim = 0, page_size = 0;
 };
 
-/// STRATA_QSA_DEC_ATTN_OWN (unset or empty = 1: own/'s INT8 24/2 x 256 kernel with a selection; "0" = the generic one), read at each call.
+/// ARCHI_QSA_DEC_ATTN_OWN (unset or empty = 1: own/'s INT8 24/2 x 256 kernel with a selection; "0" = the generic one), read at each call.
 inline int own_mode() {
-    const char* v = std::getenv("STRATA_QSA_DEC_ATTN_OWN");
+    const char* v = archi::env::get("ARCHI_QSA_DEC_ATTN_OWN");
     return v != nullptr && v[0] != 0 ? std::atoi(v) : 1;
 }
-/// STRATA_QSA_DEC_ATTN_OWN_VAR (0..kVariants-1, else 0), read at each call.
+/// ARCHI_QSA_DEC_ATTN_OWN_VAR (0..kVariants-1, else 0), read at each call.
 inline int own_var() {
-    const char* e = std::getenv("STRATA_QSA_DEC_ATTN_OWN_VAR");
+    const char* e = archi::env::get("ARCHI_QSA_DEC_ATTN_OWN_VAR");
     const int v = e != nullptr && e[0] != 0 ? std::atoi(e) : 0;
     return v >= 0 && v < ::own::qsa_dec::kVariants ? v : 0;
 }
 inline bool merge_active_on() {
-    static const bool on = [] { const char* e = std::getenv("STRATA_ATTN_MERGE_ACTIVE"); return e && e[0] == '1'; }();
+    static const bool on = [] { const char* e = archi::env::get("ARCHI_ATTN_MERGE_ACTIVE"); return e && e[0] == '1'; }();
     return on;
 }
 

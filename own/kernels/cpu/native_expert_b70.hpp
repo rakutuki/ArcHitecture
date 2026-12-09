@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cmath>
+#include "runtime/env_b70.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -63,7 +64,7 @@ bool native_mixed_gu(const typename Ops::Fmt& f) { return f.up_type >= 0 && f.up
 namespace native_detail {
 
 inline const char* mt_min_env() {
-    static const char* env = std::getenv("STRATA_IQ_MT_MIN");
+    static const char* env = archi::env::get("ARCHI_IQ_MT_MIN");
     return env;
 }
 
@@ -73,7 +74,7 @@ void init_once() {
     std::call_once(once, [] { Ops::cpu_init(); });
 }
 
-// Do the trellis rows take Strata's own kernels?  Always, unless STRATA_NO_TQ_KERNELS=1 asks for the CPU traits' vec_dot AND this
+// Do the trellis rows take Strata's own kernels?  Always, unless ARCHI_NO_TQ_KERNELS=1 asks for the CPU traits' vec_dot AND this
 // traits have a dot for the type (they have none for the trellis ids, which must never be asked about).
 template <class Ops>
 bool tq_rows_own(int type) {
@@ -83,24 +84,24 @@ bool tq_rows_own(int type) {
 }
 
 // Q8_K (the activations of every i-quant row): the AVX2 quantizer writes the same bytes as the scalar traits' one.
-// STRATA_NO_Q8K_AVX2=1: the scalar traits' on any CPU.
+// ARCHI_NO_Q8K_AVX2=1: the scalar traits' on any CPU.
 template <class Ops>
 bool q8k_avx2(int type) {
-    static const bool on = Ops::cpu_avx2_ok() && std::getenv("STRATA_NO_Q8K_AVX2") == nullptr;
+    static const bool on = Ops::cpu_avx2_ok() && archi::env::get("ARCHI_NO_Q8K_AVX2") == nullptr;
     return on && type == kNxQ8_K;
 }
 
-// The K-quants and Q8_0 on the AVX-2 multi-token kernels.  STRATA_NO_KQ256=1: the CPU traits' dot for every token count.  Q8_0
+// The K-quants and Q8_0 on the AVX-2 multi-token kernels.  ARCHI_NO_KQ256=1: the CPU traits' dot for every token count.  Q8_0
 // only with AVX-VNNI.
 template <class Ops>
 bool kq_on(int type) {
-    static const bool on = Ops::cpu_avx2_ok() && std::getenv("STRATA_NO_KQ256") == nullptr;
+    static const bool on = Ops::cpu_avx2_ok() && archi::env::get("ARCHI_NO_KQ256") == nullptr;
     static const bool q80 = on && Ops::cpu_avxvnni_ok();
     return type == kNxQ8_0 ? q80 : on && native_kq256_supported(type);
 }
 
 // From how many tokens a K-quant or Q8_0 part takes the multi-token kernel, the same at every token count (#152):
-// Q4_K, Q5_K and Q6_K from one token; Q2_K, Q3_K and Q8_0 never.  STRATA_IQ_MT_MIN set: the earlier rules.
+// Q4_K, Q5_K and Q6_K from one token; Q2_K, Q3_K and Q8_0 never.  ARCHI_IQ_MT_MIN set: the earlier rules.
 template <class Ops>
 int kq_mt_min(int type, int mt_min) {
     const bool k23 = type == kNxQ2_K || type == kNxQ3_K;
@@ -239,7 +240,7 @@ void native_quant_h(const typename Ops::Fmt& f, const float* h, void* dst) {
 
 // From how many tokens native_gu_rows gives this gate/up type to a multi-token kernel.  #152: a token's expert rows must
 // round the same alone as in a group, or greedy output depends on how many drafts a verify window held.  So the multi-token
-// kernels from ONE token on, on every CPU: native_gu_mt_min = 1 (the verify-window contract).  STRATA_IQ_MT_MIN=N (A/B): from
+// kernels from ONE token on, on every CPU: native_gu_mt_min = 1 (the verify-window contract).  ARCHI_IQ_MT_MIN=N (A/B): from
 // N tokens, and the K-quant rules before 2026-10-16.
 template <class Ops>
 int native_gu_mt_min(int) {
@@ -282,15 +283,15 @@ void native_gu_rows(const typename Ops::Fmt& f, const std::uint8_t* blob, const 
             for (int r = r0; r < r1; ++r) ff[t][r] = Ops::swiglu_host(ff[t][r], up[t][r], lim);
         return;
     }
-    // the multi-token kernels decode the weights once for all tokens.  AVX-512 first, then the AVX-2 one.  STRATA_NO_IQ512
-    // drops an AVX-512 CPU to the AVX-2 kernel, STRATA_NO_IQ256 drops the AVX-2 kernel; the CPU traits' single-token vec_dot is
+    // the multi-token kernels decode the weights once for all tokens.  AVX-512 first, then the AVX-2 one.  ARCHI_NO_IQ512
+    // drops an AVX-512 CPU to the AVX-2 kernel, ARCHI_NO_IQ256 drops the AVX-2 kernel; the CPU traits' single-token vec_dot is
     // reached only with both set.
-    static const bool avx512 = Ops::cpu_avx512_ok() && std::getenv("STRATA_NO_IQ512") == nullptr;
-    static const bool avx2 = std::getenv("STRATA_NO_IQ256") == nullptr;
+    static const bool avx512 = Ops::cpu_avx512_ok() && archi::env::get("ARCHI_NO_IQ512") == nullptr;
+    static const bool avx2 = archi::env::get("ARCHI_NO_IQ256") == nullptr;
     const int mt_min = native_gu_mt_min<Ops>(f.gu_type);   // #152
     // Unsloth UD-Q4_K_XL's Q4_K gate/up: bit-exact against the traits' per-token dot (any group size, no #152 rule).  Opt-in,
-    // STRATA_KQ256=1.
-    static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return Ops::cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
+    // ARCHI_KQ256=1.
+    static const bool kq = [] { const char* v = archi::env::get("ARCHI_KQ256"); return Ops::cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
     if (kq && f.gu_type == kNxQ4_K && nt >= 2) {   // one token: the traits' own dot below (the same bits, less overhead)
         Ops::kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
@@ -338,11 +339,11 @@ void native_down_rows(const typename Ops::Fmt& f, const std::uint8_t* blob, cons
                       int r0, int r1) {
     using namespace native_detail;
     if (Ops::canon_layer(f)) { Ops::canon_down_rows(f, blob, hq, nt, out, r0, r1); return; }
-    // IQ4_NL down rows: the AVX-2 multi-token kernel; STRATA_NO_IQ4NL falls back to the CPU traits' dot.  From one token on, as the
+    // IQ4_NL down rows: the AVX-2 multi-token kernel; ARCHI_NO_IQ4NL falls back to the CPU traits' dot.  From one token on, as the
     // gate/up rows (#152).
-    static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
+    static const bool iq4nl_mt = archi::env::get("ARCHI_NO_IQ4NL") == nullptr;
     const int mt_min = native_gu_mt_min<Ops>(f.gu_type);
-    static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool kq = [] { const char* v = archi::env::get("ARCHI_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
     if (tq_rows_own<Ops>(f.d_type)) {   // the trellis types, as in native_gu_rows
         Ops::tq_rows(Ops::tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
@@ -357,7 +358,7 @@ void native_down_rows(const typename Ops::Fmt& f, const std::uint8_t* blob, cons
     }
     // the i-quant down rows by the gate/up rows' AVX-2 kernel on its Q8_K rows, on AVX-2 CPUs only (an AVX-512 CPU keeps
     // the CPU traits' dot for them)
-    static const bool avx2 = std::getenv("STRATA_NO_IQ256") == nullptr;
+    static const bool avx2 = archi::env::get("ARCHI_NO_IQ256") == nullptr;
     static const bool cpu512 = Ops::cpu_avx512_ok();
     if (nt >= mt_min && avx2 && !cpu512 && native_iq256_supported(f.d_type)) {
         Ops::iq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);

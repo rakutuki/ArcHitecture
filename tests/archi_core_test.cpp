@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "archi/spec/controller.hpp"
 #include "archi/spec/suffix_drafter.hpp"
 #include "archi/spec/window_set.hpp"
+#include "runtime/env_b70.hpp"
 #include "weights/gguf_reader_b70.hpp"
 
 namespace {
@@ -933,6 +935,16 @@ void test_ple_only_gguf_detection() {
     write_synth_gguf(p_arch, {{"general.architecture", "strata-ple"}}, {"per_layer_token_embd.weight"});
     CHECK(archi::weights::is_ple_only_gguf(archi::weights::GgufFile(p_arch.string())));
 
+    // 1b) Canonical v1.2.0 general.architecture == "architec-ple" -> true
+    const fs::path p_architec = dir / "explicit_architec_ple.gguf";
+    write_synth_gguf(p_architec, {{"general.architecture", "architec-ple"}}, {"per_layer_token_embd.weight"});
+    CHECK(archi::weights::is_ple_only_gguf(archi::weights::GgufFile(p_architec.string())));
+    // 1c) "architec-ple" tag wins even with more than one tensor (explicit architecture, not the single-tensor rule)
+    const fs::path p_architec_multi = dir / "explicit_architec_ple_multi.gguf";
+    write_synth_gguf(p_architec_multi, {{"general.architecture", "architec-ple"}},
+                     {"per_layer_token_embd.weight", "blk.0.attn_norm.weight"});
+    CHECK(archi::weights::is_ple_only_gguf(archi::weights::GgufFile(p_architec_multi.string())));
+
     // 2) Standalone PLE GGUF without general.architecture (AD-461 / v1.1.1 case: n_tensors==1 & per_layer_token_embd.weight) -> true
     const fs::path p_standalone = dir / "standalone_ple_q5_1.gguf_file";
     write_synth_gguf(p_standalone, {}, {"per_layer_token_embd.weight"});
@@ -976,6 +988,90 @@ void test_ple_only_gguf_detection() {
     fs::remove_all(dir, ec);
 }
 
+// v1.2.0: canonical ARCHI_* lookup with hidden legacy STRATA_* fallback (own/runtime/env_b70.hpp)
+void set_env_var(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value != nullptr ? value : "");  // an empty value removes the variable on Windows
+#else
+    if (value != nullptr) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+void test_env_precedence() {
+    const char* kA = "ARCHI_ENVTEST_PROBE";
+    const char* kS = "STRATA_ENVTEST_PROBE";
+    set_env_var(kA, nullptr);
+    set_env_var(kS, nullptr);
+    CHECK(archi::env::get(kA) == nullptr);
+    CHECK(!archi::env::has(kA));
+    CHECK(!archi::env::is_on(kA));
+    CHECK(!archi::env::is_disabled(kA));
+
+    // (a) canonical alone
+    set_env_var(kA, "1");
+    CHECK(archi::env::get(kA) != nullptr && std::strcmp(archi::env::get(kA), "1") == 0);
+    CHECK(archi::env::is_on(kA));
+    CHECK(archi::env::get(kS) != nullptr && std::strcmp(archi::env::get(kS), "1") == 0);  // either spelling resolves
+    set_env_var(kA, nullptr);
+
+    // (b) hidden legacy fallback
+    set_env_var(kS, "1");
+    CHECK(archi::env::get(kA) != nullptr && std::strcmp(archi::env::get(kA), "1") == 0);
+    CHECK(archi::env::has(kA) && archi::env::is_on(kA));
+    set_env_var(kS, "off");
+    CHECK(archi::env::is_disabled(kA));
+
+    // (c) canonical wins, including "0" and "" over STRATA_*="1"
+    set_env_var(kS, "1");
+    set_env_var(kA, "0");
+    CHECK(std::strcmp(archi::env::get(kA), "0") == 0);
+    CHECK(!archi::env::is_on(kA) && archi::env::is_disabled(kA));
+    CHECK(std::strcmp(archi::env::get(kS), "0") == 0);  // STRATA_ name resolves ARCHI_ first too
+#if !defined(_WIN32)
+    set_env_var(kA, "");  // an empty value is "set" on POSIX only (Windows _putenv removes it)
+    CHECK(archi::env::get(kA) != nullptr && archi::env::get(kA)[0] == '\0');
+    CHECK(!archi::env::is_on(kA));
+#endif
+    set_env_var(kA, "1");
+    set_env_var(kS, "0");
+    CHECK(archi::env::is_on(kA) && !archi::env::is_disabled(kA));
+    set_env_var(kA, nullptr);
+    set_env_var(kS, nullptr);
+
+    // get_copy
+    std::string out = "x";
+    CHECK(!archi::env::get_copy(kA, out) && out.empty());
+    set_env_var(kS, "abc");
+    CHECK(archi::env::get_copy(kA, out) && out == "abc");
+    set_env_var(kS, nullptr);
+
+    // non-prefixed names pass straight through
+    set_env_var("ARCHI_ENVTEST_OTHER_PLAIN", nullptr);
+    CHECK(archi::env::get("PATH_NOT_A_ARCHI_NAME_XYZ") == nullptr);
+
+    // get_with: injectable lookup
+    std::map<std::string, std::string> m;
+    auto look = [&m](const char* k) -> const char* {
+        auto it = m.find(k);
+        return it == m.end() ? nullptr : it->second.c_str();
+    };
+    CHECK(archi::env::get_with(look, "ARCHI_FOO") == nullptr);
+    m["ARCHI_FOO"] = "canon";
+    CHECK(std::strcmp(archi::env::get_with(look, "ARCHI_FOO"), "canon") == 0);
+    m.clear();
+    m["STRATA_FOO"] = "legacy";
+    CHECK(std::strcmp(archi::env::get_with(look, "ARCHI_FOO"), "legacy") == 0);
+    CHECK(std::strcmp(archi::env::get_with(look, "STRATA_FOO"), "legacy") == 0);
+    m["ARCHI_FOO"] = "";
+    CHECK(std::strcmp(archi::env::get_with(look, "ARCHI_FOO"), "") == 0);  // "" overrides legacy
+    CHECK(std::strcmp(archi::env::get_with(look, "STRATA_FOO"), "") == 0);
+    m["ARCHI_FOO"] = "0";
+    CHECK(std::strcmp(archi::env::get_with(look, "ARCHI_FOO"), "0") == 0);
+    CHECK(archi::env::get_with(look, nullptr) == nullptr);
+    CHECK(archi::env::get_with(look, "UNRELATED") == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -997,6 +1093,7 @@ int main() {
     test_suffix_drafter();
     test_aux_cpus();
     test_ple_only_gguf_detection();
+    test_env_precedence();
 
     std::printf("archi_core_test: %d passed, %d failed\n", g_pass, g_fail);
     if (g_fail == 0) {

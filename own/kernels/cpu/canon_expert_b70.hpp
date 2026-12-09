@@ -18,7 +18,7 @@
 // activation's values in the order its rows decode the weights (act_pos).
 //
 // This file includes itself once per row-kernel flavour (OWN_CANON_EXPERT_ROWS_PASS): namespace plain (AVX2) and, with
-// STRATA_AVXVNNI, namespace vnni (AVX-VNNI's vpdpwssd / vpdpbusd for the integer sums: the same bits).
+// ARCHI_AVXVNNI, namespace vnni (AVX-VNNI's vpdpwssd / vpdpbusd for the integer sums: the same bits).
 #if defined(OWN_CANON_EXPERT_ROWS_PASS)
 
 // ---- the AVX2 rows of the down projection and of Q2_0 gate/up (this section is compiled twice, see above)
@@ -261,6 +261,7 @@ template <int NT> OWN_CANON_ROWS_FN void q20_gu_rows_nt(const uint8_t* row, int 
 #endif
 
 #include <immintrin.h>
+#include "runtime/env_b70.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -465,7 +466,7 @@ namespace plain {
 #undef OWN_CANON_ROWS_VNNI
 #undef OWN_CANON_ROWS_FN
 }  // namespace plain
-#if STRATA_AVXVNNI
+#if ARCHI_AVXVNNI
 namespace vnni {
 #define OWN_CANON_ROWS_VNNI 1
 #define OWN_CANON_ROWS_FN __attribute__((target("avxvnni")))
@@ -478,7 +479,7 @@ namespace vnni {
 #endif
 
 inline bool vnni_on(const Ops& ops) {
-#if STRATA_AVXVNNI
+#if ARCHI_AVXVNNI
     static const bool on = ops.avxvnni_ok != nullptr && ops.avxvnni_ok();
     return on;
 #else
@@ -503,8 +504,8 @@ template <class F> inline void with_nt(int nt, F&& f) {
 /// Whether this layer's experts take the canonical rows.
 template <class Fmt>
 inline bool canon_layer(const Fmt& f, const Ops& ops) {
-    static const bool on = [] {   // STRATA_CANON=0: the CPU's former kernels (comparisons; no longer the GPU's bits)
-        const char* v = std::getenv("STRATA_CANON");
+    static const bool on = [] {   // ARCHI_CANON=0: the CPU's former kernels (comparisons; no longer the GPU's bits)
+        const char* v = archi::env::get("ARCHI_CANON");
         return v == nullptr || v[0] != '0';
     }();
     const auto gu_ok = [](int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 42; };
@@ -525,7 +526,7 @@ inline void canon_quant(const float* x, int64_t n, int group, void* dst, Order o
     float* ds = static_cast<float*>(dst);
     int32_t* sums = reinterpret_cast<int32_t*>(ds + n / group);   // one for each 32
     int8_t* q = static_cast<int8_t*>(dst) + qs_offset(n, group);
-    static const bool scalar = std::getenv("STRATA_CANON_SCALAR") != nullptr;   // the reference loops (A/B)
+    static const bool scalar = archi::env::get("ARCHI_CANON_SCALAR") != nullptr;   // the reference loops (A/B)
     if (scalar) {
         for (int64_t g0 = 0; g0 < n; g0 += group) {
             float amax = 0.0f;
@@ -610,7 +611,7 @@ inline void canon_gu_rows(const Fmt& f, const uint8_t* blob, const void* const* 
         for (int t = 0; t < nt; ++t) qs32[t] = act_sums(act[t], n, QK_K);
     // iq_avx2's canonical rows (or the reference loops of IQ2_XS, A/B), a chunk of rows at a time for the gate and the
     // up rows, then the SwiGLU
-    static const bool scalar_env = std::getenv("STRATA_CANON_SCALAR") != nullptr;
+    static const bool scalar_env = archi::env::get("ARCHI_CANON_SCALAR") != nullptr;
     const bool scalar = scalar_env && f.gu_type == up_type && (f.gu_type == 17 || f.gu_type == 42);
     constexpr int kChunk = 32;
     float gb[8][kChunk], ub[8][kChunk];
@@ -639,7 +640,7 @@ inline void canon_gu_rows(const Fmt& f, const uint8_t* blob, const void* const* 
                 constexpr int NT = decltype(NTc)::value;
                 float gr[NT], ur[NT];
                 for (int r = c0; r < c1; ++r) {
-#if STRATA_AVXVNNI
+#if ARCHI_AVXVNNI
                     if (vnni_on(ops)) {
                         vnni::q20_gu_rows_nt<NT>(blob + (size_t) r * f.gu_row, n, x, dx, qs32, gr, pf);
                         vnni::q20_gu_rows_nt<NT>(blob + f.up_off + (size_t) r * up_row, n, x, dx, qs32, ur, pf);
@@ -679,7 +680,7 @@ inline void canon_down_rows(const Fmt& f, const uint8_t* blob, const void* const
         x[t] = act_values(hq[t], n, QK4_NL);
         dx[t] = act_scales(hq[t]);
     }
-    static const bool scalar = std::getenv("STRATA_CANON_SCALAR") != nullptr;
+    static const bool scalar = archi::env::get("ARCHI_CANON_SCALAR") != nullptr;
     if (f.d_type == 42) {   // Q2_0
         const int32_t* qs32[8];
         for (int t = 0; t < nt; ++t) qs32[t] = act_sums(hq[t], n, 32);
@@ -688,7 +689,7 @@ inline void canon_down_rows(const Fmt& f, const uint8_t* blob, const void* const
             for (int r = r0; r < r1; ++r) {
                 const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
                 float o[NT];
-#if STRATA_AVXVNNI
+#if ARCHI_AVXVNNI
                 if (vnni_on(ops)) vnni::q20_rows_nt<NT>(dr, n, x, dx, qs32, o, pf);
                 else
 #endif
@@ -706,7 +707,7 @@ inline void canon_down_rows(const Fmt& f, const uint8_t* blob, const void* const
             if (scalar)
                 for (int t = 0; t < NT; ++t) o[t] = iq4nl_row(reinterpret_cast<const block_iq4_nl*>(dr), n, hq[t]);
             else
-#if STRATA_AVXVNNI
+#if ARCHI_AVXVNNI
                 if (vnni_on(ops)) vnni::iq4nl_rows_nt<NT>(dr, n, x, dx, o, pf);
                 else
 #endif

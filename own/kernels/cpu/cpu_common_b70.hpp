@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cmath>
+#include "runtime/env_b70.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -25,8 +26,8 @@
 #define OWN_CPU_NO_CONTRACT
 #endif
 
-#if !defined(STRATA_AVXVNNI)
-#define STRATA_AVXVNNI 0
+#if !defined(ARCHI_AVXVNNI)
+#define ARCHI_AVXVNNI 0
 #endif
 
 namespace own::cpu {
@@ -284,7 +285,7 @@ static inline float swiglu_host(float gate, float up, float lim) noexcept {
 
 // Environment switch: enabled unless the variable is set to exactly "0".
 static inline bool env_flag_default_on(const char* name) noexcept {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return !(v != nullptr && v[0] == '0' && v[1] == '\0');
 }
 

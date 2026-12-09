@@ -43,11 +43,11 @@
 #include <cstdint>
 #include <exception>
 
-#ifndef STRATA_DEVICE_NOT_INTEL
-#define STRATA_DEVICE_NOT_INTEL 0
+#ifndef ARCHI_DEVICE_NOT_INTEL
+#define ARCHI_DEVICE_NOT_INTEL 0
 #endif
-#ifndef STRATA_SUB_GROUP
-#define STRATA_SUB_GROUP(SG) (STRATA_DEVICE_NOT_INTEL ? 32 : (SG))
+#ifndef ARCHI_SUB_GROUP
+#define ARCHI_SUB_GROUP(SG) (ARCHI_DEVICE_NOT_INTEL ? 32 : (SG))
 #endif
 
 namespace own::iq_mmq_b70 {
@@ -494,7 +494,7 @@ struct GroupedKernel {
     sycl::local_accessor<uint8_t, 1> lm;
 
     void operator()(sycl::nd_item<1> it) const {
-#if !STRATA_DEVICE_NOT_INTEL
+#if !ARCHI_DEVICE_NOT_INTEL
         const int64_t g = (int64_t) it.get_group(0), per = tiles_m * tiles_n, e = g / per, r = g % per;
         const int64_t m0 = r % tiles_m * WM, n0 = r / tiles_m * WN;
         const int64_t row0 = bounds[e], rows = bounds[e + 1] - row0;
@@ -599,7 +599,7 @@ struct GroupedKernel {
 #endif
     }
     auto get(syclex::properties_tag) const {
-        return syclex::properties{syclex::sub_group_size<STRATA_SUB_GROUP(16)>,
+        return syclex::properties{syclex::sub_group_size<ARCHI_SUB_GROUP(16)>,
                                   sycl::ext::intel::experimental::grf_size<256>};
     }
 };

@@ -21,6 +21,7 @@
 #pragma once
 
 #include "mtp_driver_b70.hpp"
+#include "runtime/env_b70.hpp"
 #include "mtp_planner_b70.hpp"
 #include "../memory/native_dense_loader_b70.hpp"
 #include "../memory/native_weights_driver_b70.hpp"
@@ -222,26 +223,26 @@ struct Shared {
 
 // ---- 1. env switches, the stage profile, mapped staging, the parallel-load helpers ----
 
-// STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
-// The shared expert's side branch (upstream 4a5713fb).  Phase 14 D1 (STRATA_M14_MTP_OPT, default on): the fork/join costs
+// ARCHI_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
+// The shared expert's side branch (upstream 4a5713fb).  Phase 14 D1 (ARCHI_M14_MTP_OPT, default on): the fork/join costs
 // ~20 us a call on B70, so the default is the one queue (the same kernels in the same order: bit-exact); an explicit
-// STRATA_MTP_SHARED_BRANCH still decides.
+// ARCHI_MTP_SHARED_BRANCH still decides.
 inline bool mtp_shared_branch_on() {
-    static const bool on = std::getenv("STRATA_MTP_SHARED_BRANCH") != nullptr
-                               ? md::env_not_zero("STRATA_MTP_SHARED_BRANCH")
+    static const bool on = archi::env::get("ARCHI_MTP_SHARED_BRANCH") != nullptr
+                               ? md::env_not_zero("ARCHI_MTP_SHARED_BRANCH")
                                : !md::m14_mtp_opt();
     return on;
 }
-inline bool mtp_catchup_all() { static const bool on = md::env_nonzero("STRATA_MTP_CATCHUP_ALL"); return on; }
-// P3-1 (ArcH): STRATA_DRAFT_STEP_TIMING=1 splits the draft call's host time (default off)
-inline bool draft_step_timing_env() { static const bool on = md::env_set_not_zero("STRATA_DRAFT_STEP_TIMING"); return on; }
-// STRATA_MTP_FULL_HEAD=1 (a diagnostic): draft over the whole vocabulary (the main head itself) instead of
+inline bool mtp_catchup_all() { static const bool on = md::env_nonzero("ARCHI_MTP_CATCHUP_ALL"); return on; }
+// P3-1 (ArcH): ARCHI_DRAFT_STEP_TIMING=1 splits the draft call's host time (default off)
+inline bool draft_step_timing_env() { static const bool on = md::env_set_not_zero("ARCHI_DRAFT_STEP_TIMING"); return on; }
+// ARCHI_MTP_FULL_HEAD=1 (a diagnostic): draft over the whole vocabulary (the main head itself) instead of
 // rt/draft_vocab.bin's subset - the reference head, to measure what the subset costs in acceptance
-inline bool full_head_env() { static const bool on = md::env_first_is("STRATA_MTP_FULL_HEAD", '1'); return on; }
-inline bool top2_env() { static const bool on = md::env_first_is("STRATA_MTP_TOP2", '1'); return on; }
+inline bool full_head_env() { static const bool on = md::env_first_is("ARCHI_MTP_FULL_HEAD", '1'); return on; }
+inline bool top2_env() { static const bool on = md::env_first_is("ARCHI_MTP_TOP2", '1'); return on; }
 inline md::DraftStepStats g_dss;
 
-// P3-2 (ArcH): STRATA_DRAFT_PROFILE=1 records device-clock stamps on the drafter's stream inside the round and step graphs
+// P3-2 (ArcH): ARCHI_DRAFT_PROFILE=1 records device-clock stamps on the drafter's stream inside the round and step graphs
 // (kDpN slots a graph: round at 0, step j at (1 + j) * kDpN); off, no graph changes.  Read back at the end of draft().
 inline unsigned long long* g_dp_buf = nullptr;   // device stamps, 10 graphs
 inline int g_dp_base = -1;                       // the graph being recorded (-1: none, no stamps)
@@ -249,9 +250,9 @@ inline md::DpSum g_dp[2];                        // [round, step]
 template <class Ops>
 bool draft_profile_env() {
     static const bool on = [] {
-        if (std::getenv("STRATA_DRAFT_PROFILE") == nullptr) return false;
+        if (archi::env::get("ARCHI_DRAFT_PROFILE") == nullptr) return false;
         if (!Ops::gpu_stamp_available()) {
-            std::fprintf(stderr, "architec draft: STRATA_DRAFT_PROFILE needs a device-scope clock; the stage profile is off\n");
+            std::fprintf(stderr, "architec draft: ARCHI_DRAFT_PROFILE needs a device-scope clock; the stage profile is off\n");
             return false;
         }
         return true;
@@ -294,7 +295,7 @@ bool upload_both_parallel(const std::string& dense_path, void* dense_dev, uint64
                           const std::string& experts_path, void* experts_dev, uint64_t experts_bytes,
                           const std::function<void()>& post_dense, void* borrowed_slab, size_t borrowed_slab_bytes,
                           const uint64_t* borrowed_events, size_t borrowed_event_count) {
-    const char* on = std::getenv("STRATA_OWN_DENSE_LOADER");
+    const char* on = archi::env::get("ARCHI_OWN_DENSE_LOADER");
     if (on != nullptr && *on != 0 && std::strtol(on, nullptr, 10) == 0) return false;
     if (dense_bytes == 0 || dense_dev == nullptr || experts_bytes == 0 || experts_dev == nullptr) return false;
     try {
@@ -618,9 +619,9 @@ bool load(Self<Ops, Tensors>& self, const std::string& rt_dir, const typename Op
         const std::vector<int32_t> id = md::identity_table(T, self.cap);
         Ops::copy(self.ident, id.data(), id.size() * 4);
     }
-    // STRATA_MTP_PRIO=1: the drafter's stream at high priority, so its round is not queued behind the verifier's copies
+    // ARCHI_MTP_PRIO=1: the drafter's stream at high priority, so its round is not queued behind the verifier's copies
     // and the next window (upstream 1d21b9cd6, 655145426: on HIP, R9700)
-    static const bool prio = md::env_nonzero("STRATA_MTP_PRIO");
+    static const bool prio = md::env_nonzero("ARCHI_MTP_PRIO");
     self.cs = Ops::stream_create(prio);
     self.side = self.cs ? Ops::stream_create() : nullptr;
     if (!self.cs || !self.side) {
@@ -641,7 +642,7 @@ bool load(Self<Ops, Tensors>& self, const std::string& rt_dir, const typename Op
     return true;
 }
 
-// STRATA_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
+// ARCHI_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
 // the step just wrote (row 0), on the host.  Slow; only for measuring what a second branch would have caught.
 template <class Ops, class Tensors>
 void record_top2(Self<Ops, Tensors>& self, int j) {
@@ -664,7 +665,7 @@ uint64_t bind_bytes(const std::string& rt_dir, int max_t, bool has_head_logits, 
     if (!has_dhead && owns_draft_head && !full_head_env()) {
         bytes += md::draft_vocab_bytes(rt_dir + "/draft_vocab.bin", head_row_bytes);
     }
-    // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
+    // coupled draft sampling (ARCHI_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
     // the split scratch (64 lists of 64 entries at most) and the parameters
     if (Ops::coupled_draft_env() && !has_cparams)
         bytes += (uint64_t) n_vocab * 4 + (uint64_t) (Ops::kCoupledHistCap + max_t) * 4 + Ops::coupled_draft_scratch_bytes((int) n_vocab) + 4096;
@@ -676,7 +677,7 @@ bool setup_coupled(Self<Ops, Tensors>& self, std::string& err) {
     const int64_t nv = self.dhead != nullptr ? self.n_dvocab : self.n_vocab;
     const size_t scratch = Ops::coupled_draft_scratch_bytes((int) nv);
     if (scratch == 0) {
-        std::fprintf(stderr, "architec mtp: STRATA_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
+        std::fprintf(stderr, "architec mtp: ARCHI_SPEC_COUPLED: %lld draft logits are too wide for the coupled sampler; "
                              "argmax drafts\n", (long long) nv);
         return true;
     }
@@ -707,7 +708,7 @@ bool setup_coupled(Self<Ops, Tensors>& self, std::string& err) {
         return false;
     }
     self.coupled_ok = true;
-    std::fprintf(stderr, "architec mtp: coupled draft sampling on (STRATA_SPEC_COUPLED): sampled requests draft with the "
+    std::fprintf(stderr, "architec mtp: coupled draft sampling on (ARCHI_SPEC_COUPLED): sampled requests draft with the "
                          "target's chain and Philox draw over %lld tokens\n", (long long) nv);
     return true;
 }
@@ -846,7 +847,7 @@ bool record_forward(Self<Ops, Tensors>& self, int T, int step_row0, typename Ops
         }
         // ---- attention: K/V into the layer's own cache, then (full) dense attention over every cell
         Ops::native_quantize_q8_1(self.mixed, self.xq, (int) N, T, cs);
-        // Phase 14 D1 (STRATA_M14_MTP_OPT): k_proj + v_proj in one launch (native_mmvq_pair2: every output the two calls' bits;
+        // Phase 14 D1 (ARCHI_M14_MTP_OPT): k_proj + v_proj in one launch (native_mmvq_pair2: every output the two calls' bits;
         // false = nothing launched, the two separate calls below)
         if (!(md::m14_mtp_opt() &&
               Ops::native_mmvq_pair2(q8_type(self, "self_attn.k_proj.weight"), q8(self, "self_attn.k_proj.weight"), (int) (NKV * HD),
@@ -856,8 +857,8 @@ bool record_forward(Self<Ops, Tensors>& self, int T, int step_row0, typename Ops
             Ops::native_mmvq(q8_type(self, "self_attn.v_proj.weight"), q8(self, "self_attn.v_proj.weight"), self.xq, self.vcur, (int) N, (int) (NKV * HD), T, cs);
         }
         // the T tokens' K norm, rotation and K/V append each run once over all T rows (the rope keeps each token's
-        // positions); STRATA_NO_BATCH_KV_STEP=1 appends per token
-        static const bool no_batch_kv = md::env_nonzero("STRATA_NO_BATCH_KV_STEP");
+        // positions); ARCHI_NO_BATCH_KV_STEP=1 appends per token
+        static const bool no_batch_kv = md::env_nonzero("ARCHI_NO_BATCH_KV_STEP");
         Ops::native_qsa_rms_norm_weighted(self.kcur, f32(self, "self_attn.k_norm.weight"), self.kcur, (int) HD, (int) (T * NKV), EPS, cs);
         for (int t = 0; t < T; ++t) {
             float* kc = self.kcur + t * NKV * HD;
@@ -936,7 +937,7 @@ bool record_forward(Self<Ops, Tensors>& self, int T, int step_row0, typename Ops
         const bool multi = T > 1 && Ops::native_router_enabled() && Ops::native_moe_combine_enabled() && g.n_expert == 512 &&
                            K == 10;
         // The shared expert reads mixed_ (and xq_, x_bf16_, its scratch) and writes shared_ only: a branch beside the
-        // router and the routed experts, joined before the combine (upstream 4a5713fb).  STRATA_MTP_SHARED_BRANCH=0:
+        // router and the routed experts, joined before the combine (upstream 4a5713fb).  ARCHI_MTP_SHARED_BRANCH=0:
         // one queue.
         const bool branch_on = mtp_shared_branch_on();
         const bool branch = branch_on && self.side != nullptr;
@@ -951,7 +952,7 @@ bool record_forward(Self<Ops, Tensors>& self, int T, int step_row0, typename Ops
         nsw.down_type = q8_type(self, "mlp.shared_expert.down_proj.weight"); nsw.down_data = q8(self, "mlp.shared_expert.down_proj.weight");
         nsw.q8_1 = self.xq;
         const typename Ops::SForm none{};
-        // Phase 14 D1 (STRATA_M14_MTP_OPT): T == 1 with the native BF16 gate - the single-token shared expert is shared_expert_multi on
+        // Phase 14 D1 (ARCHI_M14_MTP_OPT): T == 1 with the native BF16 gate - the single-token shared expert is shared_expert_multi on
         // one row (bitwise the same: quantize, gate+up pair, SwiGLU+q8_1, down, raw gate, sigmoid scale = 6 launches, not 9; the unused
         // f32 -> bf16 copy is gone).  The scratch is shared_expert's own carve (gate | up | ... | g).
         bool shared_done = false;
@@ -1003,8 +1004,8 @@ bool record_forward(Self<Ops, Tensors>& self, int T, int step_row0, typename Ops
         Ops::gr_write_multi(self.R, self.y, self.inj2, gs, self.R, T, cs);   // the T residual writes in one launch
         dp_stamp<Ops>(9, cs);
         // ---- the final mixer and the main model's head: the rows in one fused read (upstream edc592b1; the layers'
-        // read without an injection weight); STRATA_HEAD_MIX_MULTI=0: gr_read per row
-        static const bool head_mix_multi_on = md::env_not_zero("STRATA_HEAD_MIX_MULTI");
+        // read without an injection weight); ARCHI_HEAD_MIX_MULTI=0: gr_read per row
+        static const bool head_mix_multi_on = md::env_not_zero("ARCHI_HEAD_MIX_MULTI");
         if (head_mix_multi_on && Ops::fused_gr_supported(N, HC, g.hc_lr)) {
             typename Ops::FusedGrArgs fa[Ops::kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
@@ -1235,16 +1236,16 @@ bool prefill(Self<Ops, Tensors>& self, const float* R_rows, const int32_t* next_
     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
     // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
     // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
-    // order.  STRATA_MTP_PREFILL_SYNC=1 keeps the old loop, =0 forces E-4.
+    // order.  ARCHI_MTP_PREFILL_SYNC=1 keeps the old loop, =0 forces E-4.
     // HIP defaults to the old loop: on gfx1201 / ROCm 7.2.4 the E-4 queue (a graph launch and four device copies per
     // group, no sync) sometimes never completes - R9700, full IQ3_XXS, --kv-resident 32768: E-4 hung in the first round
     // on 2 of 2 tries, the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
-#if defined(STRATA_USE_HIP)
+#if defined(ARCHI_USE_HIP)
     constexpr bool kSyncDefault = true;
 #else
     constexpr bool kSyncDefault = false;
 #endif
-    static const bool per_group_sync = md::env_flag_or("STRATA_MTP_PREFILL_SYNC", kSyncDefault);
+    static const bool per_group_sync = md::env_flag_or("ARCHI_MTP_PREFILL_SYNC", kSyncDefault);
     const int64_t NHp = self.g->n_head;
     if (!per_group_sync && n > 0) {
         const int64_t need = md::prefill_record_ints(n, NHp);

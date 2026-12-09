@@ -3,7 +3,7 @@
 // Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
 //
 // own/kernels/xe_orch_qsa_prompt_attn_b70.hpp - ArcHitecture Phase 18 Batch 2E: the checks and the choice of format of the QSA prompt attention
-// on Xe's matrix engines (src/kernels/xe/qsa_prompt_attn.cpp used to hold them): the INT8 24/2 x 256 fast path (STRATA_QSA_PF_ATTN_OWN) or
+// on Xe's matrix engines (src/kernels/xe/qsa_prompt_attn.cpp used to hold them): the INT8 24/2 x 256 fast path (ARCHI_QSA_PF_ATTN_OWN) or
 // the generic F16 / INT8 / Q4_0 kernel.  The engine's pool struct is a template parameter, read field by field.  Pure MIT, header only.
 #pragma once
 
@@ -11,6 +11,7 @@
 #include "qsa_prompt_attn_b70.hpp"       // the INT8 24/2 x 256 kernel
 #include "qsa_prompt_attn_gen_b70.hpp"   // the generic F16 / INT8 / Q4_0 kernel
 #include "xe_shim_helpers_b70.hpp"
+#include "runtime/env_b70.hpp"
 #include "xe_shim_tail_m20_b70.hpp"
 
 #include <cstddef>
@@ -24,14 +25,14 @@ constexpr int G = 12;     // query heads per KV head
 // the KV formats of the generic kernel: K and V alike
 constexpr int kFmtF16 = ::own::qsa_pf_gen::kFmtF16, kFmtI8 = ::own::qsa_pf_gen::kFmtI8, kFmtQ4 = ::own::qsa_pf_gen::kFmtQ4;
 
-/// STRATA_QSA_PF_ATTN_OWN (unset or empty = 1: own/'s INT8 kernel; "0" = the generic one), read at each call.
+/// ARCHI_QSA_PF_ATTN_OWN (unset or empty = 1: own/'s INT8 kernel; "0" = the generic one), read at each call.
 inline int pf_attn_own_mode() {
-    const char* v = std::getenv("STRATA_QSA_PF_ATTN_OWN");
+    const char* v = archi::env::get("ARCHI_QSA_PF_ATTN_OWN");
     return v != nullptr && v[0] != 0 ? std::atoi(v) : 1;
 }
-/// STRATA_QSA_PF_ATTN_OWN_VAR (0..kVariants-1, else 0), read at each call.
+/// ARCHI_QSA_PF_ATTN_OWN_VAR (0..kVariants-1, else 0), read at each call.
 inline int pf_attn_own_var() {
-    const char* e = std::getenv("STRATA_QSA_PF_ATTN_OWN_VAR");
+    const char* e = archi::env::get("ARCHI_QSA_PF_ATTN_OWN_VAR");
     const int v = e != nullptr && e[0] != 0 ? std::atoi(e) : 0;
     return v >= 0 && v < ::own::qsa_pf::kVariants ? v : 0;
 }
@@ -54,9 +55,9 @@ inline bool run(sycl::queue& queue, void* stream, XmxF16&& xmx_f16, const float*
     const size_t slm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
     if (head_dim != HD || n_head != (int64_t) G * n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table) return false;
     if (!xmx_f16()) return false;
-    // STRATA_PROMPT_ATTN_Q4=0: Q4_0 K or V (--kv q4_0, --kv k8v4) to the FP32 kernel, as before upstream 778e1f6 (A/B)
+    // ARCHI_PROMPT_ATTN_Q4=0: Q4_0 K or V (--kv q4_0, --kv k8v4) to the FP32 kernel, as before upstream 778e1f6 (A/B)
     static const bool q4_on = [] {
-        const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");
+        const char* v = archi::env::get("ARCHI_PROMPT_ATTN_Q4");
         return v == nullptr || v[0] != '0';
     }();
     const int64_t nkv = n_head_kv, ps = page_size;

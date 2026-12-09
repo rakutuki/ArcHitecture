@@ -133,13 +133,13 @@ void test_startup_staging_pool() {
     }
 
     // Env disable
-    set_env_var("STRATA_OWN_STAGING_POOL", "0");
+    set_env_var("ARCHI_OWN_STAGING_POOL", "0");
     {
         sp::StartupStagingPool pool;
         check(!sp::pool_enabled(), "pool_enabled false when env=0");
         check(!pool.init(4096, 4, ops), "init refused when env=0");
     }
-    set_env_var("STRATA_OWN_STAGING_POOL", "");
+    set_env_var("ARCHI_OWN_STAGING_POOL", "");
     check(sp::pool_enabled(), "pool_enabled true after clearing env");
 }
 

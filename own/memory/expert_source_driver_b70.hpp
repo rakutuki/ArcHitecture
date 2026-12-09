@@ -13,6 +13,7 @@
 //        willneed(const void*, uint64_t); zc_layer(layer) -> bool (the layout allows a zero-copy read of the layer).
 
 #include "file_expert_source_b70.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -473,7 +474,7 @@ inline double cached_share(const R& r, int64_t samples) {
 // ---------------------------------------------------------------------------------------------------------------
 
 /// The claim half of `prefetch` (the blobs this call must fill); `zc`: leave the experts the page cache holds whole in
-/// the mapping (their keys in zc_keys) - upstream 149, STRATA_COLD_OVERLAP=4, decided before the lock.
+/// the mapping (their keys in zc_keys) - upstream 149, ARCHI_COLD_OVERLAP=4, decided before the lock.
 template <class R, class O>
 inline void claim_todo(R& r, const O& o, int64_t layer, const int64_t* experts, int64_t n, std::vector<BlobFill>& todo,
                        bool zc) {
@@ -760,11 +761,11 @@ inline void set_io_prefetch(R& r, const O& o, bool on, int threads) {
     }
     if (!r.warm_stamp) r.warm_stamp.reset(new std::atomic<uint32_t>[(size_t) (r.n_layers * r.n_expert)]());
     r.io_threads = threads > 0 ? threads : 8;
-    if (const char* v = std::getenv("STRATA_IO_PF_AHEAD")) r.io_ahead = std::strtol(v, nullptr, 10) != 0;
+    if (const char* v = archi::env::get("ARCHI_IO_PF_AHEAD")) r.io_ahead = std::strtol(v, nullptr, 10) != 0;
     r.io_fill = r.role_ptr.empty();   // experts.bin: fill the page cache, the kernels read the mapping
-    // the decode gate comes with io prefetch; STRATA_IO_PF_GATE=0 turns it off
-    r.gate.configure(std::getenv("STRATA_IO_PF_GATE"), std::getenv("STRATA_IO_PF_GATE_LO"),
-                     std::getenv("STRATA_IO_PF_GATE_HI"), std::getenv("STRATA_IO_PF_GATE_USEFUL"));
+    // the decode gate comes with io prefetch; ARCHI_IO_PF_GATE=0 turns it off
+    r.gate.configure(archi::env::get("ARCHI_IO_PF_GATE"), archi::env::get("ARCHI_IO_PF_GATE_LO"),
+                     archi::env::get("ARCHI_IO_PF_GATE_HI"), archi::env::get("ARCHI_IO_PF_GATE_USEFUL"));
     if (r.io_fill && !r.pf_mark) {
         r.pf_mark.reset(new std::atomic<uint8_t>[(size_t) (r.n_layers * r.n_expert)]);
         for (int64_t i = 0; i < r.n_layers * r.n_expert; ++i) r.pf_mark[(size_t) i].store(0, rx);

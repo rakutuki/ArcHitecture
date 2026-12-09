@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -57,9 +58,9 @@ struct Span {
     size_t bytes = 0;
 };
 
-/// STRATA_OWN_SAME_VIEW_PREFETCH: default ON; only "0" turns it off.
+/// ARCHI_OWN_SAME_VIEW_PREFETCH: default ON; only "0" turns it off.
 inline bool enabled() {
-    const char* v = std::getenv("STRATA_OWN_SAME_VIEW_PREFETCH");
+    const char* v = archi::env::get("ARCHI_OWN_SAME_VIEW_PREFETCH");
     return !(v != nullptr && v[0] == '0' && v[1] == 0);
 }
 

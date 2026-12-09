@@ -14,6 +14,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -23,11 +24,11 @@
 #ifndef OWN_M12_XE_OWN_SWITCH
 #define OWN_M12_XE_OWN_SWITCH
 namespace own::m12_xe {
-// STRATA_M12_XE_OWN (default 1 = the own/ kernels, 0 = the legacy bodies where the build carries them).  Read once: a
+// ARCHI_M12_XE_OWN (default 1 = the own/ kernels, 0 = the legacy bodies where the build carries them).  Read once: a
 // decode window is recorded once, and a process sets the variable before its first launch.
 inline bool own_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_M12_XE_OWN");
+        const char* v = archi::env::get("ARCHI_M12_XE_OWN");
         return !(v != nullptr && v[0] == '0');
     }();
     return on;

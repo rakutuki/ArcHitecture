@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -186,7 +187,7 @@ inline int run_serve_mode(B& b) {
                                  "--conversation-save are off (a parked conversation carries the draft layer's K/V)\n");
             o.conversation_save.clear();
         }
-        // STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path may take a blob a helper's VRAM cache already
+        // ARCHI_PREFILL_HELPER_SOURCE (opt-in): the prompt path may take a blob a helper's VRAM cache already
         // holds from that cache instead of reading the files again.  The helpers are idle while a prompt is read
         // (the serve path is serial: no batch slots), so the copy needs no ordering against their kernel streams.
         // Default off: the prompt path's source is srcp, exactly as before.
@@ -196,12 +197,12 @@ inline int run_serve_mode(B& b) {
         std::unique_ptr<typename O::RemotePrefillSourceT> prefill_helper_src;
         typename O::ExpertSourceT* prefill_src = srcp;
         uint64_t helper_blobs_before = 0, helper_bytes_before = 0;
-        if (const char* hv = std::getenv("STRATA_PREFILL_HELPER_SOURCE"); hv != nullptr && std::strtol(hv, nullptr, 10) != 0 &&
+        if (const char* hv = archi::env::get("ARCHI_PREFILL_HELPER_SOURCE"); hv != nullptr && std::strtol(hv, nullptr, 10) != 0 &&
             srcp != nullptr && !multi_gpu && stages.empty() && o.batch <= 0 && !prefill_helpers.empty()) {
             prefill_helper_src = std::make_unique<typename O::RemotePrefillSourceT>(*srcp, prefill_helpers);
             prefill_src = prefill_helper_src.get();
             std::fprintf(stderr, "architec serve: the prompt path reads the experts a helper cache holds from that "
-                                 "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
+                                 "cache (ARCHI_PREFILL_HELPER_SOURCE)\n");
         }
         typename O::PrefillT sp;
         void* borrow = nullptr;
@@ -655,7 +656,7 @@ inline int run_serve_mode(B& b) {
         // --pipeline-windows 2: stage 0's GDN state before a speculative commit, restored when the guess was wrong.
         // Window W reads the state its snapshot must hold and no window writes it (only commits do), so it is copied
         // on a side stream while W runs, into the buffer of W's parity, and only W's speculative commit waits for it
-        // (STRATA_PIPELINE_SNAP_OVERLAP=0: one buffer, copied on the critical path).  With three or more stages every
+        // (ARCHI_PIPELINE_SNAP_OVERLAP=0: one buffer, copied on the critical path).  With three or more stages every
         // front stage (all but the last) runs speculative windows, so each keeps its own pair of snapshots, side stream
         // and events (upstream 553b0b78); a stage with no GDN layer has nothing to keep.
         struct PlSnap {
@@ -672,7 +673,7 @@ inline int run_serve_mode(B& b) {
         if (pipe && o.pipeline_windows >= 2) {
             pl_snap_ok = true;
             pl_snap_overlap = [] {
-                const char* v = pipe_dbg_env("STRATA_PIPELINE_SNAP_OVERLAP");
+                const char* v = pipe_dbg_env("ARCHI_PIPELINE_SNAP_OVERLAP");
                 return v == nullptr || (int) std::strtol(v, nullptr, 10) != 0;
             }();
             for (int st = 0; st < pl_nf && pl_snap_ok; ++st) {
@@ -828,7 +829,7 @@ inline int run_serve_mode(B& b) {
                 fpin.entries.back().has_scale = true;
                 fpin.entries.back().scale = (double) scale;
             }
-            const char* rot = std::getenv("STRATA_KV_ROT");
+            const char* rot = archi::env::get("ARCHI_KV_ROT");
             fpin.kv = o.kv;
             fpin.rot = rot ? rot : "";
             fpin.max_context = (int64_t) o.max_context;
@@ -930,7 +931,7 @@ inline int run_serve_mode(B& b) {
         auto session_config_fp = [&]() -> uint64_t {
                 typename O::SessionConfigT c;
                 c.engine_version = O::engine_version();
-#if defined(STRATA_USE_HIP)
+#if defined(ARCHI_USE_HIP)
                 c.backend = "hip";
 #else
                 c.backend = "cuda";
@@ -939,7 +940,7 @@ inline int run_serve_mode(B& b) {
                 c.max_context = o.max_context;
                 c.kv_resident = o.kv_resident;
                 c.mtp_window = o.mtp.empty() ? -1 : o.mtp_window;
-                const char* rot = std::getenv("STRATA_KV_ROT");
+                const char* rot = archi::env::get("ARCHI_KV_ROT");
                 c.kv_rot = rot != nullptr && rot[0] == '1';
                 c.rope = {(int64_t) rope_cfg.type, rope_cfg.freq_base, rope_cfg.factor, rope_cfg.freq_scale(),
                           rope_cfg.orig_ctx, rope_cfg.ext_factor, rope_cfg.attn_factor, rope_cfg.beta_fast,
@@ -1223,17 +1224,17 @@ inline int run_serve_mode(B& b) {
         };
         // the staged checkpoint into RAM and the checkpoints (after the reply that it did not delay)
         auto finish_staged = [&]() -> bool { return ckpt_mgr.finish_staged(); };
-        // STRATA_SPLIT_MTP_BATCH (on by default here, opt-in upstream a22a0e8c; 0 turns it off, draft_kv_plan.hpp): a
+        // ARCHI_SPLIT_MTP_BATCH (on by default here, opt-in upstream a22a0e8c; 0 turns it off, draft_kv_plan.hpp): a
         // layer split's drafter is on the last stage, so E-9 (Prefill::draft_kv) runs there, on the prompt path that
         // ran the chunk, instead of the drafter's own pass.
         // Its K/V come from the prompt path's products, not the drafter's own: the drafts may differ, the target's
         // tokens never.
         static const bool split_mtp_batch =
-            O::draft_kv_split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+            O::draft_kv_split_env_on(archi::env::get("ARCHI_SPLIT_MTP_BATCH"));
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
             std::vector<int32_t> nxt((size_t) T);
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
-            // E-9: batched through the prompt path when it can (a layer split: not with STRATA_SPLIT_MTP_BATCH=0)
+            // E-9: batched through the prompt path when it can (a layer split: not with ARCHI_SPLIT_MTP_BATCH=0)
             bool batched = false;
             const typename O::DraftKvPlanT dkv = O::draft_kv_plan(
                 use_mtp, multi_gpu, split_mtp_batch, O::native_embed() != nullptr);
@@ -1323,37 +1324,37 @@ inline int run_serve_mode(B& b) {
         typename O::PcieSplitTimesT* const pcie_split_ptr = drive.d.pcie_split;
         bool pcie_move_decided = false;   // the arena's move into host USM: decided once, after a prompt is read
         std::vector<int64_t> routed_seen;   // the prompts' routings already given to the adaptive tier's counts
-        {   // STRATA_ROUTE_TAIL_SKIP: ON BY DEFAULT (rank 7, upstream b4e3407b; measured on XeStrata's GPUs, docs/DETAILS.md): a
+        {   // ARCHI_ROUTE_TAIL_SKIP: ON BY DEFAULT (rank 7, upstream b4e3407b; measured on XeStrata's GPUs, docs/DETAILS.md): a
             // missed expert that every token of a verify window routes at rank 7 or lower is neither copied nor computed
             // (answers differ slightly; =0 restores the bytes of a build without it).  No default and no line when every
             // expert is in VRAM (nothing to skip); off with --batch slots (a window then mixes requests, and one request's
             // skip would depend on another's tokens) and with a helper GPU (the dispatch skips nothing there).  A layer
             // split is fine: each stage skips by itself.
-            const char* tse = std::getenv("STRATA_ROUTE_TAIL_SKIP");
+            const char* tse = archi::env::get("ARCHI_ROUTE_TAIL_SKIP");
             const bool all_experts_resident = !host_res.empty() &&
                 std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
             const bool helper = std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                             [](int n) { return n > 0; });
             // #1884 (upstream 6ab541f6): with nearly every expert in the GPU cache the few misses are cheap and the skip
             // costs more draft acceptance than it saves (upstream: V100 32 GB, Coder IQ1_M, 94.8% cached, -1..2% decode).
-            // STRATA_TAIL_SKIP_MAX_CACHED=<percent> (default 90) moves the line; 101 = never.
+            // ARCHI_TAIL_SKIP_MAX_CACHED=<percent> (default 90) moves the line; 101 = never.
             size_t cached_experts = 0;
             for (int32_t r : host_res) cached_experts += r >= 0 ? 1 : 0;
-            const char* mcs = std::getenv("STRATA_TAIL_SKIP_MAX_CACHED");
+            const char* mcs = archi::env::get("ARCHI_TAIL_SKIP_MAX_CACHED");
             const double max_cached = mcs != nullptr && mcs[0] != 0 ? std::strtod(mcs, nullptr) / 100.0 : 0.90;
             const bool nearly_all_cached = !host_res.empty() && !all_experts_resident &&
                                            (double) cached_experts >= max_cached * (double) host_res.size();
             if (tse == nullptr && nearly_all_cached && o.batch <= 0 && !helper)
-                std::fprintf(stderr, "architec serve: STRATA_ROUTE_TAIL_SKIP is off by default: %.1f%% of the experts are in "
+                std::fprintf(stderr, "architec serve: ARCHI_ROUTE_TAIL_SKIP is off by default: %.1f%% of the experts are in "
                                      "the GPU cache, so few are missed and skipping them costs more draft acceptance than "
-                                     "it saves; STRATA_ROUTE_TAIL_SKIP=7 turns it on\n",
+                                     "it saves; ARCHI_ROUTE_TAIL_SKIP=7 turns it on\n",
                              100.0 * (double) cached_experts / (double) host_res.size());
             if (tse == nullptr && !all_experts_resident && !nearly_all_cached && o.batch <= 0 && !helper)
                 O::set_tail_skip_rank(7);
             if (O::tail_skip_rank() > 0 && !all_experts_resident)
-                std::fprintf(stderr, "architec serve: STRATA_ROUTE_TAIL_SKIP=%d is ON%s: a missed expert a token routes at rank "
+                std::fprintf(stderr, "architec serve: ARCHI_ROUTE_TAIL_SKIP=%d is ON%s: a missed expert a token routes at rank "
                                      "%d or lower contributes zero to it (answers differ slightly); "
-                                     "STRATA_ROUTE_TAIL_SKIP=0 turns it off\n", O::tail_skip_rank(),
+                                     "ARCHI_ROUTE_TAIL_SKIP=0 turns it off\n", O::tail_skip_rank(),
                              tse == nullptr ? " (default)" : "", O::tail_skip_rank());
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
@@ -1407,7 +1408,7 @@ inline int run_serve_mode(B& b) {
             res_upload();
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
-        int64_t adapt_swaps_n = 0, adapt_sync_n = 0;   // STRATA_DECODE_TIMING: swaps issued, of them synchronous
+        int64_t adapt_swaps_n = 0, adapt_sync_n = 0;   // ARCHI_DECODE_TIMING: swaps issued, of them synchronous
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             using Swap = archi_own::adapt_tier_b70::Swap;
@@ -1515,10 +1516,10 @@ inline int run_serve_mode(B& b) {
         // The arena mode (upstream 1aa0abf6, one GPU, --adapt-async 1): every expert is in the arena already, a copy
         // that never moves, so a round has no exchange and no RAM move - choose, mark the evicted experts non-resident,
         // copy the new ones in, mark them resident (steps 1-3 reduced to the copy in; RamFence and step 4 pass through).
-        // By default (STRATA_ADAPT_PICK_INLINE) the choice runs on this thread in the tick that starts the round and the
-        // copies in are posted in the same tick; the next tick lands them (STRATA_ADAPT_ASYNC_WAIT: it waits for them,
+        // By default (ARCHI_ADAPT_PICK_INLINE) the choice runs on this thread in the tick that starts the round and the
+        // copies in are posted in the same tick; the next tick lands them (ARCHI_ADAPT_ASYNC_WAIT: it waits for them,
         // so the window an expert first runs on the GPU does not depend on timing).  The job thread's copies read the
-        // arena (blob_at: no counter); STRATA_ADAPT_ASYNC_BATCH caps the copies per tick (the copy engine is shared with
+        // arena (blob_at: no counter); ARCHI_ADAPT_ASYNC_BATCH caps the copies per tick (the copy engine is shared with
         // the windows).  At a tick nothing in flight reads a slot (a window's run ends with a stream sync, the draft is
         // synchronous and the commit reads no expert slot), so a slot whose expert was marked non-resident may be
         // overwritten at once; anything that gives a slot away (a K/V growth, the VRAM command) calls adapt_quiesce.
@@ -1526,12 +1527,12 @@ inline int run_serve_mode(B& b) {
         // as the blocking tier's exchange buffers; the arena has none, so its rounds are as large as the blocking tier's
         const int64_t a_cap = a_arena ? o.adapt_swaps : std::min<int64_t>(o.adapt_swaps, 96);
         const auto a_env = [](const char* name, int def) {
-            const char* v = std::getenv(name);
+            const char* v = archi::env::get(name);
             return v != nullptr && *v != 0 ? (int) std::strtol(v, nullptr, 10) : def;
         };
-        const bool a_inline = a_arena && a_env("STRATA_ADAPT_PICK_INLINE", 1) != 0;
-        const bool a_wait = a_arena && a_env("STRATA_ADAPT_ASYNC_WAIT", 1) != 0;
-        const size_t a_batch = a_arena ? (size_t) std::max(0, a_env("STRATA_ADAPT_ASYNC_BATCH", 0)) : 0;
+        const bool a_inline = a_arena && a_env("ARCHI_ADAPT_PICK_INLINE", 1) != 0;
+        const bool a_wait = a_arena && a_env("ARCHI_ADAPT_ASYNC_WAIT", 1) != 0;
+        const size_t a_batch = a_arena ? (size_t) std::max(0, a_env("ARCHI_ADAPT_ASYNC_BATCH", 0)) : 0;
         if (o.adapt_async && !drive.d.usage.empty() &&
             ((src.complement_ready() && src.exchange_capacity() >= 2 * a_cap) || a_arena)) {
             ahomes.push_back({&xcache, adapt_stream, adapt_ev, 0});
@@ -1715,8 +1716,8 @@ inline int run_serve_mode(B& b) {
         });
         std::atomic<bool>& stop_req = in_queue.stop_flag();
         sp.should_stop = [&] { return stop_req.load(); };
-        // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
-        const bool trace = std::getenv("STRATA_TRACE") != nullptr;
+        // ARCHI_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
+        const bool trace = archi::env::get("ARCHI_TRACE") != nullptr;
         auto tr = [&](const char* what, long long a = -1, long long b = -1) {
             if (!trace) return;
             std::fprintf(stderr, "architec trace: %s %lld %lld\n", what, a, b);
@@ -1819,14 +1820,14 @@ inline int run_serve_mode(B& b) {
         }
         // issue #29: a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on
         // a flag nobody will raise - end the engine with where it was, so the server starts it again instead of the
-        // GPU spinning forever.  STRATA_WATCHDOG_S=0 turns it off.  Issue #31: before it does, it reports what every
+        // GPU spinning forever.  ARCHI_WATCHDOG_S=0 turns it off.  Issue #31: before it does, it reports what every
         // part was doing (stall_report), so one occurrence says where the wait is.
         {
-            const char* ws = std::getenv("STRATA_WATCHDOG_S");
+            const char* ws = archi::env::get("ARCHI_WATCHDOG_S");
             const int limit = ws ? (int) std::strtol(ws, nullptr, 10) : 60;   // one step (a prompt layer, a verify window) takes seconds
             // #1407: while the OS is still reading the file tier (major faults / bytes read advance), a silent step is
-            // slow, not stuck; it gets up to STRATA_WATCHDOG_IO_S (default 10 x the limit) of such time. 0 = no allowance.
-            const char* wio = std::getenv("STRATA_WATCHDOG_IO_S");
+            // slow, not stuck; it gets up to ARCHI_WATCHDOG_IO_S (default 10 x the limit) of such time. 0 = no allowance.
+            const char* wio = archi::env::get("ARCHI_WATCHDOG_IO_S");
             const int io_limit = wio ? (int) std::strtol(wio, nullptr, 10) : limit * 10;
             if (limit > 0)
                 std::thread([limit, io_limit] {
@@ -1857,7 +1858,7 @@ inline int run_serve_mode(B& b) {
                                 if (!io_noted) {
                                     io_noted = true;
                                     std::fprintf(stderr, "architec serve: no step finished for %d s, but the file tier is still being read "
-                                                         "(slow storage or low RAM): waiting up to %d s in all (STRATA_WATCHDOG_IO_S) (#1407)\n",
+                                                         "(slow storage or low RAM): waiting up to %d s in all (ARCHI_WATCHDOG_IO_S) (#1407)\n",
                                                  limit, io_limit);
                                 }
                                 continue;
@@ -1889,20 +1890,20 @@ inline int run_serve_mode(B& b) {
         if (use_mtp && (S_mtp < S || mtp.max_t() > S_mtp)) mtp.set_max_drafts(S_mtp - 1);
         typename O::SuffixDrafterT sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         typename O::DraftPolicyT policy(S);   // MTP or lookup window, learned over the whole process
-        // ArcHitecture P9-1: STRATA_WINDOW_SET=1,2,4,6 - the verify window sizes that run (unset = every size, as before).
+        // ArcHitecture P9-1: ARCHI_WINDOW_SET=1,2,4,6 - the verify window sizes that run (unset = every size, as before).
         // The decode loop rounds its window to the set, the policy prices only the set's sizes, and a prompt is read in
         // windows of the set's sizes, so no graph (and no work area) is made for a size outside it.
         typename O::WindowSetT wset;
         {
             std::string werr;
-            wset = O::WindowSetT::parse(std::getenv("STRATA_WINDOW_SET"), werr).limited(S);
+            wset = O::WindowSetT::parse(archi::env::get("ARCHI_WINDOW_SET"), werr).limited(S);
             if (!werr.empty()) {
                 std::fprintf(stderr, "architec serve: %s\n", werr.c_str());
                 return 1;
             }
             if (wset.on()) {
                 policy.set_window_set(wset);
-                std::fprintf(stderr, "architec serve: STRATA_WINDOW_SET: verify windows of %s tokens only\n", wset.str().c_str());
+                std::fprintf(stderr, "architec serve: ARCHI_WINDOW_SET: verify windows of %s tokens only\n", wset.str().c_str());
             }
         }
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
@@ -2175,7 +2176,7 @@ inline int run_serve_mode(B& b) {
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 &&
                 pending.empty())
                 adapt_run.th = std::thread([&] {
-                    O::name_this_thread("strata-adapt");
+                    O::name_this_thread("architec-adapt");
                     adapt_run.ok = adapt();
                 });
             // --batch-mtp: a proposal is kept when the target picked it and there is room to emit both tokens

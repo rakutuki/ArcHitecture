@@ -16,11 +16,12 @@
 // After stop(), max_prefetched_offset() is the end offset of the highest span asked for; the cache loader skips its own
 // prefetch requests below it (LoaderConfig::prewarmed_upto_offset).
 //
-// STRATA_OWN_STARTUP_PREFETCH=0 disables it (start() returns false).  Non-Windows: start() returns false, the rest are
+// ARCHI_OWN_STARTUP_PREFETCH=0 disables it (start() returns false).  Non-Windows: start() returns false, the rest are
 // no-ops.
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -68,9 +69,9 @@ struct Span {
     size_t bytes = 0;
 };
 
-/// STRATA_OWN_STARTUP_PREFETCH unset or anything but "0": on.
+/// ARCHI_OWN_STARTUP_PREFETCH unset or anything but "0": on.
 inline bool enabled() {
-    const char* v = std::getenv("STRATA_OWN_STARTUP_PREFETCH");
+    const char* v = archi::env::get("ARCHI_OWN_STARTUP_PREFETCH");
     return !(v != nullptr && v[0] == '0');
 }
 

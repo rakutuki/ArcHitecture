@@ -4,7 +4,7 @@
 //
 // own/kernels/xe_orch_qsa_select_b70.hpp - ArcHitecture Phase 18 Batch 2E: the checks and the choice of kernel of the QSA block scores for many
 // queries and of the per-query top-k over cells (a radix threshold, ties to the lowest index, the cells written ascending), the
-// orchestration src/kernels/xe/qsa_select.cpp used to hold.  Phase 14's winners (STRATA_M14_*) are inside own/kernels/qsa_select_b70.hpp
+// orchestration src/kernels/xe/qsa_select.cpp used to hold.  Phase 14's winners (ARCHI_M14_*) are inside own/kernels/qsa_select_b70.hpp
 // and are untouched.  `xmx_f16()` (a callable) tells whether the device has FP16 matrix engines.  Pure MIT, header only.
 #pragma once
 
@@ -28,7 +28,7 @@ struct Geo {
 
 namespace detail {
 using ::own::xe_scratch_calc::env_default_on;
-// STRATA_QSA_SEL_OWN (unset or empty = 1: own/'s kernels) and STRATA_QSA_SEL_OWN_VAR (0..kVariants-1, else 0), read at each call.
+// ARCHI_QSA_SEL_OWN (unset or empty = 1: own/'s kernels) and ARCHI_QSA_SEL_OWN_VAR (0..kVariants-1, else 0), read at each call.
 inline bool sel_own_on() { return ::own::xe_scratch_calc::SelOverride{}.own_on(); }
 inline int sel_own_var() { return ::own::xe_scratch_calc::SelOverride{}.own_var(::own::qsa_sel::kVariants); }
 inline bool geometry_ok(const Geo& g) { return g.idx_dim == IDX_DIM && g.idx_n_head == IDX_HEADS && g.idx_block == R; }
@@ -62,8 +62,8 @@ inline void scores(sycl::queue& q, void* stream, const float* pooled, const floa
     // a block past a query's n_bid returns at once: the launch need only reach the batch's largest n_bid
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     if (nq <= 16 && detail::sel_own_on()) {   // 16 lanes x 8 dimensions, the key read once for 4 queries
-        static const bool m8_bf16 = detail::env_default_on("STRATA_M8_QSA_POOLED_BF16"),
-                          m8_multi = detail::env_default_on("STRATA_M8_QSA_DEC_MULTI");
+        static const bool m8_bf16 = detail::env_default_on("ARCHI_M8_QSA_POOLED_BF16"),
+                          m8_multi = detail::env_default_on("ARCHI_M8_QSA_DEC_MULTI");
         sycl::event eo;
         if (m8_bf16 && pooled_bf16 != nullptr) {   // 8 blocks a sub-group over the BF16 mirror of the pooled keys
             eo = ::own::qsa_sel::launch_scores_dec_bf16_b70(q, pooled_bf16, dead, q_idx, steps, nq, max_blocks, reach, out);
@@ -75,7 +75,7 @@ inline void scores(sycl::queue& q, void* stream, const float* pooled, const floa
         ::own::xe_shim::finish_if_sync(stream, eo);
         return;
     }
-    // QSAROWS (upstream 5b6c9398, STRATA_QSA_ROWS=1 exactly, opt-in): the verify window's <= 4 queries scored in ONE launch, the same score bits
+    // QSAROWS (upstream 5b6c9398, ARCHI_QSA_ROWS=1 exactly, opt-in): the verify window's <= 4 queries scored in ONE launch, the same score bits
     static const bool rows_on = ::own::xe_scratch_calc::qsa_rows_env();
     if (rows_on && nq <= 4 && active_blocks <= 0) {
         ::own::xe_shim::finish_if_sync(stream, ::own::qsa_sel_ext::launch_scores_rows4_b70(q, pooled, dead, q_idx, steps, nq, max_blocks, out));
@@ -91,8 +91,8 @@ inline void scores_rows(sycl::queue& q, void* stream, const float* pooled, const
     if (nq <= 0) return;
     if (!detail::geometry_ok(g)) throw ::own::xe_shim::DeviceError("qsa_block_scores_rows: unsupported indexer geometry");
     if (nq <= 16 && detail::sel_own_on()) {
-        static const bool m8_bf16 = detail::env_default_on("STRATA_M8_QSA_POOLED_BF16"),
-                          m8_multi = detail::env_default_on("STRATA_M8_QSA_DEC_MULTI");
+        static const bool m8_bf16 = detail::env_default_on("ARCHI_M8_QSA_POOLED_BF16"),
+                          m8_multi = detail::env_default_on("ARCHI_M8_QSA_DEC_MULTI");
         sycl::event eo;
         if (m8_bf16 && pooled_bf16 != nullptr) {
             eo = ::own::qsa_sel::launch_scores_dec_bf16_b70(q, pooled_bf16, dead, q_idx, steps, nq, max_blocks, max_blocks, out);
@@ -114,15 +114,15 @@ inline bool scores_tc(sycl::queue& q, void* stream, XmxF16&& xmx_f16, const floa
                       const int32_t* steps, int64_t nq, int64_t max_blocks, const Geo& g, float* out, int64_t active_blocks,
                       const uint16_t* pooled_bf16) {
     if (nq <= 0) return true;
-    // STRATA_SELECT_SIMT=0: refused, and the caller runs scores
+    // ARCHI_SELECT_SIMT=0: refused, and the caller runs scores
     static const bool simt = ::own::xe_scratch_calc::select_simt_env();
     if (!simt || !detail::geometry_ok(g)) return false;
     if (!detail::sel_own_on()) return false;
-    static const bool m8_xmx = detail::env_default_on("STRATA_M8_QSA_PF_XMX");
+    static const bool m8_xmx = detail::env_default_on("ARCHI_M8_QSA_PF_XMX");
     int var = detail::sel_own_var();
     if (var == 0 && m8_xmx) var = 2;                    // the FP16 XMX scorer
     if (var == 2 && !xmx_f16()) var = 0;                // no FP16 matrix engine: the FP32 tile scorer
-    if (var == 2 && m8_xmx && pooled_bf16 != nullptr && detail::env_default_on("STRATA_M9_QSA_PF_BF16_KEY")) {   // keys from the BF16 mirror
+    if (var == 2 && m8_xmx && pooled_bf16 != nullptr && detail::env_default_on("ARCHI_M9_QSA_PF_BF16_KEY")) {   // keys from the BF16 mirror
         ::own::xe_shim::finish_if_sync(stream, ::own::qsa_sel::scores_prefill_xmx_bf16(q, pooled_bf16, dead, q_idx, steps, nq, max_blocks,
                                                                                      active_blocks, out));
         return true;
@@ -143,7 +143,7 @@ inline void topk_ref(sycl::queue& q, void* stream, const float* scores_in, const
 /// The per-query top-k over cells: own/'s 512 / 1,024-item kernels where the shape and the device allow, else the reference.
 inline void topk(sycl::queue& q, void* stream, const float* scores_in, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                  int64_t idx_block, int64_t min_cap, int32_t* ids) {
-    // STRATA_TOPK_OLD=1: the kernel with one shared histogram; the same ids
+    // ARCHI_TOPK_OLD=1: the kernel with one shared histogram; the same ids
     static const bool old = ::own::xe_scratch_calc::topk_old_env();
     if (nq <= 0) return;
     // the bin the threshold lies in kept in local memory; variant 1 needs a 512 work-group

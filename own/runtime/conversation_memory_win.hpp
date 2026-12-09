@@ -8,7 +8,7 @@
 //
 //   * Windows 11 live host sample (GlobalMemoryStatusEx): available = min(ullAvailPhys, ullAvailPageFile).  The
 //     commit clamp matters because a pinned / VRAM-evicting workload can exhaust the commit limit while physical
-//     memory still looks free; the operator's cap (--memory-limit-mib / STRATA_MEMORY_LIMIT_MIB) is measured against
+//     memory still looks free; the operator's cap (--memory-limit-mib / ARCHI_MEMORY_LIMIT_MIB) is measured against
 //     ullTotalPhys - ullAvailPhys and is applied strictly (a tie goes to the cap).
 //   * The pure combination step is platform independent (combine_windows) so it is tested everywhere.
 //   * The Linux sources (/proc/meminfo, cgroup v1/v2 limits, the reclaimable-cache credit) stay available through
@@ -74,7 +74,7 @@ struct ProbePaths {
 
 // ---- the operator's cap ---------------------------------------------------------------------------------------------
 
-/// STRATA_MEMORY_LIMIT_MIB: a nonnegative integer that fits in bytes.  Empty / null = 0 (no cap).  False with `err`
+/// ARCHI_MEMORY_LIMIT_MIB: a nonnegative integer that fits in bytes.  Empty / null = 0 (no cap).  False with `err`
 /// on anything else (the caller refuses to start rather than guard against the wrong number).
 inline bool parse_limit_mib(const char* text, int64_t& mib, std::string& err) {
     if (text == nullptr || text[0] == '\0') { mib = 0; return true; }
@@ -82,7 +82,7 @@ inline bool parse_limit_mib(const char* text, int64_t& mib, std::string& err) {
     int64_t v = 0;
     const auto parsed = std::from_chars(text, text + len, v);
     if (parsed.ec != std::errc{} || parsed.ptr != text + len || v < 0 || v > INT64_MAX / (1024LL * 1024)) {
-        err = std::string("STRATA_MEMORY_LIMIT_MIB needs a nonnegative integer within range (got \"") + text + "\")";
+        err = std::string("ARCHI_MEMORY_LIMIT_MIB needs a nonnegative integer within range (got \"") + text + "\")";
         return false;
     }
     mib = v;

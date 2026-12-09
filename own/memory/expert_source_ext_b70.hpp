@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include "runtime/env_b70.hpp"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -87,13 +88,13 @@ inline bool copy_blob_bytes(const uint8_t* src, uint8_t* dst, size_t bytes) {
 }
 
 inline bool env_exchange_rotate() {
-    const char* v = std::getenv("STRATA_EXCHANGE_ROTATE");
+    const char* v = archi::env::get("ARCHI_EXCHANGE_ROTATE");
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
 inline int env_cold_overlap() {
     static const int v = [] {
-        const char* e = std::getenv("STRATA_COLD_OVERLAP");
+        const char* e = archi::env::get("ARCHI_COLD_OVERLAP");
         return e == nullptr || e[0] == '\0' ? -1 : (std::strtol(e, nullptr, 10) == 4 ? 4 : 0);
     }();
     return v;
@@ -101,7 +102,7 @@ inline int env_cold_overlap() {
 
 inline bool env_dec_batch() {
     static const bool v = [] {
-        const char* e = std::getenv("STRATA_DEC_BATCH");
+        const char* e = archi::env::get("ARCHI_DEC_BATCH");
         return e == nullptr || std::strtol(e, nullptr, 10) != 0;
     }();
     return v;
@@ -109,7 +110,7 @@ inline bool env_dec_batch() {
 
 inline bool env_verify_device_plan() {
     static const bool v = [] {
-        const char* e = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
+        const char* e = archi::env::get("ARCHI_VERIFY_DEVICE_PLAN");
         return e != nullptr && std::strtol(e, nullptr, 10) != 0;
     }();
     return v;
@@ -117,7 +118,7 @@ inline bool env_verify_device_plan() {
 
 inline bool env_arena_mmap() {
     static const bool v = [] {
-        const char* e = std::getenv("STRATA_ARENA_MMAP");
+        const char* e = archi::env::get("ARCHI_ARENA_MMAP");
         return e != nullptr && e[0] == '1';
     }();
     return v;
@@ -125,7 +126,7 @@ inline bool env_arena_mmap() {
 
 inline bool env_arena_own_pager() {
     static const bool v = [] {
-        const char* e = std::getenv("STRATA_ARENA_OWN_PAGER");
+        const char* e = archi::env::get("ARCHI_ARENA_OWN_PAGER");
         return !(e != nullptr && e[0] == '0');
     }();
     return v;
@@ -133,14 +134,14 @@ inline bool env_arena_own_pager() {
 
 inline bool env_arena_host_usm() {
     static const bool v = [] {
-        const char* e = std::getenv("STRATA_ARENA_HOST_USM");
+        const char* e = archi::env::get("ARCHI_ARENA_HOST_USM");
         return e != nullptr && *e == '1';
     }();
     return v;
 }
 
 inline void pool_trace_log(int64_t layer, const char* what, long long a) {
-    static const bool ptrace = std::getenv("STRATA_POOL_TRACE") != nullptr;
+    static const bool ptrace = archi::env::get("ARCHI_POOL_TRACE") != nullptr;
     if (ptrace) {
         std::fprintf(stderr, "pool trace: layer %lld %s %lld\n", (long long) layer, what, a);
         std::fflush(stderr);

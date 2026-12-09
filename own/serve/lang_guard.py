@@ -13,6 +13,8 @@ import os
 import re
 import threading
 
+from .env_util import is_env_disabled
+
 DEFAULT_ZH_FUNC_WORDS = (
     "不是", "不行", "也是", "了一", "但是", "只是", "可以", "如果", "就是", "并且",
     "或者", "所以", "是一", "没有", "然后", "的一", "而且", "而是", "能够", "都是",
@@ -47,12 +49,7 @@ def is_kill_switched(env=None) -> bool:
 
 def is_cvec_kill_switched(env=None) -> bool:
     """Shared R2 kill-switch helper for /metrics reporting."""
-    src = os.environ if env is None else env
-    for key in ("STRATA_CVEC_ENABLE", "ARCHI_CVEC_ENABLE"):
-        v = src.get(key)
-        if v is not None and str(v).strip().lower() in ("0", "false", "off", "no"):
-            return True
-    return False
+    return is_env_disabled("ARCHI_CVEC_ENABLE", env)
 
 
 def _is_cjk_or_bopomofo_cp(cp: int) -> bool:

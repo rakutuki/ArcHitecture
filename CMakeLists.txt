@@ -2,22 +2,21 @@
 # SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.24)
-project(ArcHitectureCore VERSION 1.1.1 LANGUAGES CXX C)
+project(ArcHitectureCore VERSION 1.2.0 LANGUAGES CXX C)
 
 if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Windows|Linux)$")
   message(FATAL_ERROR "ArcHitecture-core builds for Windows and Linux")
 endif()
 
-set(ARCHI_CORE_VERSION "architec-core-1.1.1")
+set(ARCHI_CORE_VERSION "architec-core-1.2.0")
 add_compile_definitions(
   ARCHI_CORE_VERSION="${ARCHI_CORE_VERSION}"
-  STRATA_VERSION="${ARCHI_CORE_VERSION}"
-  STRATA_BACKEND="xe"
-  STRATA_UPSTREAM_VERSION="1.1.1"
-  STRATA_UPSTREAM_COMMIT="core-mit"
-  STRATA_KEEP_LEGACY_FALLBACK=0
-  STRATA_BUILD_PLAIN_MODELS=0
-  STRATA_MULTI_GPU=0
+  ARCHI_BACKEND="xe"
+  ARCHI_UPSTREAM_VERSION="1.2.0"
+  ARCHI_UPSTREAM_COMMIT="core-mit"
+  ARCHI_KEEP_LEGACY_FALLBACK=0
+  ARCHI_BUILD_PLAIN_MODELS=0
+  ARCHI_MULTI_GPU=0
 )
 
 set(CMAKE_CXX_STANDARD 20)
@@ -215,10 +214,10 @@ int main() {
 unset(CMAKE_REQUIRED_FLAGS)
 
 if(ARCHI_HAVE_AVXVNNI_INTRINSICS)
-  set(_archi_avxvnni STRATA_AVXVNNI=1)
-  target_compile_definitions(archi_kernels_cpu PRIVATE STRATA_HAVE_AVXVNNI=1)
+  set(_archi_avxvnni ARCHI_AVXVNNI=1)
+  target_compile_definitions(archi_kernels_cpu PRIVATE ARCHI_HAVE_AVXVNNI=1)
 else()
-  set(_archi_avxvnni STRATA_AVXVNNI=0)
+  set(_archi_avxvnni ARCHI_AVXVNNI=0)
 endif()
 set_property(SOURCE
   engine/kernels/cpu/q2_avx2.cpp
@@ -227,7 +226,7 @@ set_property(SOURCE
   APPEND PROPERTY COMPILE_DEFINITIONS ${_archi_avxvnni}
 )
 target_link_libraries(archi_kernels_cpu PUBLIC Threads::Threads)
-target_compile_definitions(archi_kernels_cpu PUBLIC STRATA_NATIVE_EXPERTS=1)
+target_compile_definitions(archi_kernels_cpu PUBLIC ARCHI_NATIVE_EXPERTS=1)
 
 # ---- Vision kernels (strict per-TU ISA separation, runtime CPUID dispatch) -----
 set(_archi_vision_srcs
@@ -322,7 +321,7 @@ add_library(archi_kernels_xe STATIC
 target_include_directories(archi_kernels_xe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/own)
 target_link_libraries(archi_kernels_xe PUBLIC archi_core archi_ngram)
 if(ARCHI_XE_IQ4_LUT_SWAR)
-  target_compile_definitions(archi_kernels_xe PRIVATE STRATA_XE_IQ4_LUT_SWAR=1)
+  target_compile_definitions(archi_kernels_xe PRIVATE ARCHI_XE_IQ4_LUT_SWAR=1)
 endif()
 target_compile_options(archi_kernels_xe PRIVATE -fno-fast-math -ffp-contract=off)
 if(MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
@@ -381,7 +380,7 @@ target_link_libraries(architec-gguf PRIVATE archi_artifact)
 
 add_executable(architec-dequant engine/app/dequant_main.cpp)
 target_link_libraries(architec-dequant PRIVATE archi_artifact)
-target_compile_definitions(architec-dequant PRIVATE STRATA_DEQUANT_SELFTEST)
+target_compile_definitions(architec-dequant PRIVATE ARCHI_DEQUANT_SELFTEST)
 
 add_executable(architec-plan engine/app/plan_main.cpp)
 target_link_libraries(architec-plan PRIVATE archi_plan)

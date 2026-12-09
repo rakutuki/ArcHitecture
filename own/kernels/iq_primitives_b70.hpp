@@ -22,8 +22,8 @@
 
 // IQ4_NL's codebook through the exact bit-select SWAR lookup (same bytes as the byte_perm tree); a compile definition of
 // the library, as before.
-#ifndef STRATA_XE_IQ4_LUT_SWAR
-#define STRATA_XE_IQ4_LUT_SWAR 0
+#ifndef ARCHI_XE_IQ4_LUT_SWAR
+#define ARCHI_XE_IQ4_LUT_SWAR 0
 #endif
 
 namespace own::iq_prim {
@@ -96,7 +96,7 @@ inline uint32_t iq4_lut4_swar(uint32_t q) {
 
 // IQ4_NL's eight nibbles of q4 through its codebook, {low nibbles, high nibbles}.
 inline Int2 get_int_iq4nl(int q4, const int8_t* table) {
-#if STRATA_XE_IQ4_LUT_SWAR
+#if ARCHI_XE_IQ4_LUT_SWAR
     (void) table;
     const uint32_t u = (uint32_t) q4;
     return {(int) iq4_lut4_swar(u & 0x0F0F0F0Fu), (int) iq4_lut4_swar((u >> 4) & 0x0F0F0F0Fu)};

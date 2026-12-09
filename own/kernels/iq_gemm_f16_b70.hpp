@@ -18,7 +18,7 @@
 // same barriers.
 //
 // B70 rules the kernel follows: a functor with grf_size<256> + sub_group_size<16>; no joint_matrix_prefetch; group_barrier
-// only on paths every work-item of the group takes; the matrix code is inside `#if !STRATA_DEVICE_NOT_INTEL`.
+// only on paths every work-item of the group takes; the matrix code is inside `#if !ARCHI_DEVICE_NOT_INTEL`.
 #pragma once
 
 #include <sycl/sycl.hpp>
@@ -27,8 +27,8 @@
 #include <cstddef>
 #include <cstdint>
 
-#ifndef STRATA_DEVICE_NOT_INTEL
-#define STRATA_DEVICE_NOT_INTEL 0
+#ifndef ARCHI_DEVICE_NOT_INTEL
+#define ARCHI_DEVICE_NOT_INTEL 0
 #endif
 
 namespace own::iq_gemm_f16_b70 {
@@ -84,7 +84,7 @@ struct Kernel {
         }
     }
 
-#if !STRATA_DEVICE_NOT_INTEL
+#if !ARCHI_DEVICE_NOT_INTEL
     // One block of K for a sub-group's tile with all its 32 rows (WHOLE) or not.
     template<bool WHOLE>
     void block(sycl::sub_group sg, const sycl::half* x, int64_t rows, int64_t m0, int nl, int64_t k0,
@@ -130,7 +130,7 @@ struct Kernel {
 #endif
 
     void operator()(sycl::nd_item<1> it) const {
-#if STRATA_DEVICE_NOT_INTEL
+#if ARCHI_DEVICE_NOT_INTEL
         (void) it;
 #else
         const auto sg = it.get_sub_group();

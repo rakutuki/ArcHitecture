@@ -5,7 +5,7 @@
 #include "archi/artifact/dequant.hpp"
 #include "weights/artifact_cli_b70.hpp"
 
-#ifdef STRATA_DEQUANT_SELFTEST
+#ifdef ARCHI_DEQUANT_SELFTEST
 int main(int argc, char** argv) {
     namespace ad = archi_own::artifact_dequant_b70;
     struct Ops {

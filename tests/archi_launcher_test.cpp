@@ -49,7 +49,7 @@ void test_json_roundtrip_and_unknown_preservation() {
   "port": 8080,
   "keepwarm": 25,
   "args": ["--pack", "data/packs/iq3_s", "--max-context", "262144", "--kv", "int8", "--spec", "4"],
-  "env": {"ZES_ENABLE_SYSMAN": "1", "STRATA_KVA": "1"},
+  "env": {"ZES_ENABLE_SYSMAN": "1", "ARCHI_KVA": "1"},
   "conversation_save_compress": true,
   "reasoning_budget_tokens": 4096,
   "vision": {"exe": "build/architec-vision.exe", "gpu": false, "max_tokens": 1024},
@@ -100,7 +100,7 @@ void test_json_roundtrip_and_unknown_preservation() {
     CHECK(cfg2.raw_json.find("conversation_save_compress") != nullptr);
     CHECK(cfg2.raw_json.find("conversation_save_compress")->as_bool(false) == true);
     CHECK(cfg2.raw_json.find("reasoning_budget_tokens")->as_int() == 4096);
-    CHECK(cfg2.raw_json.find("env")->find("STRATA_KVA")->as_string() == "1");
+    CHECK(cfg2.raw_json.find("env")->find("ARCHI_KVA")->as_string() == "1");
     CHECK(get_arg_flag(*cfg2.raw_json.find("args"), "--kv") == "int8");
     CHECK(get_arg_flag(*cfg2.raw_json.find("args"), "--spec") == "4");
     CHECK(cfg2.raw_json.find("vision")->find("max_tokens")->as_int() == 1024);
@@ -172,7 +172,7 @@ void test_keepwarm_filter_and_ring_buffer() {
     CHECK(is_keepwarm_log_line("GEN 1 ckpt=0 1,2,3"));
     CHECK(is_keepwarm_log_line(": keep-alive"));
 
-    // Real Desktop engine.log 25s keepwarm 4-line probe pattern (both current strata and future architec prefix)
+    // Real Desktop engine.log 25s keepwarm 4-line probe pattern (canonical architec prefix and legacy strata prefix from older rollback engines)
     CHECK(is_keepwarm_log_line("strata serve: prompt 53 tokens = 0 reused + 53 read in 259 ms (204.6 tok/s), 1 generated in 17 ms (58.8 tok/s), drafts accepted 0 of 0, 0 checkpoints"));
     CHECK(is_keepwarm_log_line("architec serve: prompt 53 tokens = 0 reused + 53 read in 259 ms (204.6 tok/s), 1 generated in 17 ms (58.8 tok/s), drafts accepted 0 of 0, 0 checkpoints"));
     CHECK(is_keepwarm_log_line("strata serve: draft cost table: n=1 17.0ms"));
@@ -432,25 +432,27 @@ void test_pack_discovery_and_companion_sync() {
     // v1.2.2: auto-managed model_name / expert_cache sync
     LauncherConfig c2;
     c2.cwd = wide_to_utf8(tmp.wstring());
-    c2.model_name = "xe-strata-iq3-s";
+    c2.model_name = "xe-strata-iq3-s";  // legacy (pre-1.2.0) auto name: must upgrade to architec-*
     c2.expert_cache = "8811";
     c2.pack_dir = wide_to_utf8((packs / L"ud_iq4_xs").wstring());
     notes.clear();
     CHECK(sync_pack_companions(c2, tmp, &notes));
-    CHECK(c2.model_name == "xe-strata-ud-iq4-xs");
+    CHECK(c2.model_name == "architec-ud-iq4-xs");
     CHECK(c2.ple_gguf.find("00004-of-00004.gguf") != std::string::npos);
     CHECK(c2.expert_cache == "auto");
     JsonValue o2 = apply_config_to_json(c2);
     CHECK(get_arg_flag(*o2.find("args"), "--expert-cache") == "auto");
     {
         std::string s2 = dump_json(o2);
-        CHECK(s2.find("xe-strata-ud-iq4-xs") != std::string::npos || o2.find("model_name") == nullptr);
+        CHECK(s2.find("architec-ud-iq4-xs") != std::string::npos || o2.find("model_name") == nullptr);
     }
     // ud_iq4_xs -> iq3_s43 (2-shard)
     c2.pack_dir = wide_to_utf8((packs / L"iq3_s43").wstring());
     CHECK(sync_pack_companions(c2, tmp, &notes));
-    CHECK(c2.model_name == "xe-strata-iq3-s");
+    CHECK(c2.model_name == "architec-iq3-s");
 
+    CHECK(is_auto_managed_model_name("xe-strata-iq3-s"));   // legacy auto name still managed
+    CHECK(is_auto_managed_model_name("architec-iq3-s"));
     CHECK(is_auto_managed_model_name(""));
     CHECK(is_auto_managed_model_name("Qwen3.8-Flash-Next-IQ3_S"));
     CHECK(!is_auto_managed_model_name("my-custom-alias"));
@@ -923,7 +925,7 @@ void test_v14_gyro_m_single_gguf_sync() {
     CHECK(sync_pack_companions(cfg, tmp, &notes));
     CHECK(fs::path(utf8_to_wide(cfg.native_gguf)).filename() == gyro_gguf.filename());
     CHECK(cfg.ple_gguf == cfg.native_gguf);
-    CHECK(cfg.model_name == "xe-strata-gyro-m");
+    CHECK(cfg.model_name == "architec-gyro-m");
     CHECK(cfg.expert_cache == "auto");
     CHECK(cfg.tokenizer_dir.find("gyro_m") != std::string::npos);
     JsonValue out = apply_config_to_json(cfg);
@@ -972,7 +974,7 @@ void test_v14_gyro_m_single_gguf_sync() {
     CHECK(sync_pack_companions(ud, tmp));
     CHECK(ud.native_gguf.find("00001-of-00004") != std::string::npos);
     CHECK(ud.ple_gguf.find("00004-of-00004") != std::string::npos);
-    CHECK(ud.model_name == "xe-strata-ud-iq4-xs");
+    CHECK(ud.model_name == "architec-ud-iq4-xs");
     CHECK(detect_verified_cvec_preset(ud, tmp).kind == VerifiedModelKind::VerifiedUDIQ4XSNormal);
 
     fs::remove_all(tmp, ec);
@@ -1090,10 +1092,10 @@ void test_v110_model_selection_and_canonical_dirs() {
     // 4) sync_pack_companions() works for canonical <AppRoot>/models/packs/* AND legacy iq3_s43
     for (const auto& [pack_path, exp_model, exp_nat_sub, exp_ple_sub] :
          std::vector<std::tuple<fs::path, std::string, std::string, std::string>>{
-             {p_ud, "xe-strata-ud-iq4-xs", "UD-IQ4_XS-00001-of-00004.gguf", "UD-IQ4_XS-00004-of-00004.gguf"},
-             {p_iq3, "xe-strata-iq3-s", "GSQ-RCO-IQ3_S-00001-of-00002.gguf", "GSQ-RCO-IQ3_S-00002-of-00002.gguf"},
-             {p_iq3_old, "xe-strata-iq3-s", "GSQ-RCO-IQ3_S-00001-of-00002.gguf", "GSQ-RCO-IQ3_S-00002-of-00002.gguf"},
-             {p_gyro_canon, "xe-strata-gyro-m", "Gyro-M-TQ2_0.gguf", "Gyro-M-TQ2_0.gguf"},
+             {p_ud, "architec-ud-iq4-xs", "UD-IQ4_XS-00001-of-00004.gguf", "UD-IQ4_XS-00004-of-00004.gguf"},
+             {p_iq3, "architec-iq3-s", "GSQ-RCO-IQ3_S-00001-of-00002.gguf", "GSQ-RCO-IQ3_S-00002-of-00002.gguf"},
+             {p_iq3_old, "architec-iq3-s", "GSQ-RCO-IQ3_S-00001-of-00002.gguf", "GSQ-RCO-IQ3_S-00002-of-00002.gguf"},
+             {p_gyro_canon, "architec-gyro-m", "Gyro-M-TQ2_0.gguf", "Gyro-M-TQ2_0.gguf"},
          }) {
         LauncherConfig c;
         c.cwd = wide_to_utf8(tmp.wstring());
@@ -1105,7 +1107,7 @@ void test_v110_model_selection_and_canonical_dirs() {
         CHECK(c.native_gguf.find(exp_nat_sub) != std::string::npos);
         CHECK(c.ple_gguf.find(exp_ple_sub) != std::string::npos);
         CHECK(c.model_name == exp_model);
-        if (exp_model == "xe-strata-ud-iq4-xs" || exp_model == "xe-strata-gyro-m") {
+        if (exp_model == "architec-ud-iq4-xs" || exp_model == "architec-gyro-m") {
             CHECK(c.expert_cache == "auto");
         }
     }

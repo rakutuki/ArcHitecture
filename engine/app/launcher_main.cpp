@@ -36,7 +36,7 @@ namespace {
 using namespace archi::launcher;
 namespace fs = std::filesystem;
 
-constexpr const char* kLauncherVersion = "architec-launcher-1.1.1";
+constexpr const char* kLauncherVersion = "architec-launcher-1.2.0";
 
 void emit_stdout_utf8(const std::string& text) {
     HANDLE hOut = ::GetStdHandle(STD_OUTPUT_HANDLE);
@@ -276,8 +276,8 @@ int run_headless_server(const fs::path& root,
 
     std::map<std::wstring, std::wstring> env_ov;
     env_ov[L"ZES_ENABLE_SYSMAN"] = L"1";
-    env_ov[L"STRATA_SKIP_DEVICE_TUNE"] = L"1";
-    env_ov[L"STRATA_ARENA_NO_REGISTER"] = L"1";
+    env_ov[L"ARCHI_SKIP_DEVICE_TUNE"] = L"1";
+    env_ov[L"ARCHI_ARENA_NO_REGISTER"] = L"1";
     apply_memory_profile_env(env_ov, mem_requested, ram_now);
     if (!env.serve_pythonpath.empty()) {
         std::wstring cur_pp = get_env_wide(L"PYTHONPATH");

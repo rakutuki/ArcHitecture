@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -122,15 +123,15 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     // 33 GiB of IQ2_XS in 28 GiB free).  Such a start runs as --resident-experts would: the experts the GPU's cache
     // does not hold are copied into RAM as far as it has room, the rest read from the model files.  #11: the arena is
     // page-locked as well, so it also needs the resident copy's headroom beside it (resident_pin_fits).
-    // STRATA_ARENA_LOW_RAM=keep: the whole arena anyway (the warning below only).
+    // ARCHI_ARENA_LOW_RAM=keep: the whole arena anyway (the warning below only).
     if (!o.mmap_experts && o.shared_expert_arena.empty() &&
         !(native_pack && !std::ifstream(o.pack + "/experts.bin", std::ios::binary) && o.native_preset.empty())) {
-        const char* keep = std::getenv("STRATA_ARENA_LOW_RAM");
+        const char* keep = archi::env::get("ARCHI_ARENA_LOW_RAM");
         // M3-1: the own pager maps experts.bin lazily (no anonymous copy), so the whole-arena RAM check does not apply
         bool own_pager_lazy = false;
 #if defined(_WIN32)
         {
-            const char* op = std::getenv("STRATA_ARENA_OWN_PAGER");
+            const char* op = archi::env::get("ARCHI_ARENA_OWN_PAGER");
             own_pager_lazy = (op == nullptr || op[0] != '0') && std::ifstream(o.pack + "/experts.bin", std::ios::binary).good();
         }
 #endif
@@ -144,7 +145,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             std::fprintf(stderr, "architec generate: the expert arena needs %.2f GiB of RAM and %.0f GiB beside it, but "
                                  "%.2f GiB is available: starting as with --resident-experts (the experts the GPU does "
                                  "not hold in RAM as far as it has room, the rest from the model files; "
-                                 "STRATA_ARENA_LOW_RAM=keep loads the whole arena anyway)\n",
+                                 "ARCHI_ARENA_LOW_RAM=keep loads the whole arena anyway)\n",
                          (double) need / 1073741824.0, 8.0, (double) hm.available / 1073741824.0);
             o.mmap_experts = o.resident_pin = true;
             o.resident_gib = -1;
@@ -171,36 +172,36 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         }
         std::fprintf(stderr, "architec generate: experts via mmap (--mmap-experts: %s, through the OS file cache)\n",
                      src.gguf_mode() ? "the GGUF files in place" : "experts.bin");
-        if (const char* v = std::getenv("STRATA_FETCH_THREADS")) {
+        if (const char* v = archi::env::get("ARCHI_FETCH_THREADS")) {
             const long threads = std::strtol(v, nullptr, 10);
             if (threads > 0) src.set_fetch_threads((int) std::min<long>(threads, std::numeric_limits<int>::max()));
         }
         // Linux, the file tier's I/O path (upstream 149 and 0.2.1): by default for the GGUF read in place, and for an
         // experts.bin pack while the page cache has room for 55% of its experts - whole-blob preads, the predicted
         // experts of the next layers read ahead on I/O threads with the decode gate, and (the GGUF in place) the experts
-        // the page cache holds computed from the mapping (zero-copy).  STRATA_IO_PREFETCH=0, STRATA_IO_PF_GATE=0 and
-        // STRATA_COLD_OVERLAP=0 turn them off, STRATA_IO_PREFETCH=1 on where they are not the default.
-        const char* io_pf_env = std::getenv("STRATA_IO_PREFETCH");
+        // the page cache holds computed from the mapping (zero-copy).  ARCHI_IO_PREFETCH=0, ARCHI_IO_PF_GATE=0 and
+        // ARCHI_COLD_OVERLAP=0 turn them off, ARCHI_IO_PREFETCH=1 on where they are not the default.
+        const char* io_pf_env = archi::env::get("ARCHI_IO_PREFETCH");
         const bool io_pf_default = (io_pf_env == nullptr || io_pf_env[0] == '\0') && src.linux_io_defaults();
         if (io_pf_default || (io_pf_env != nullptr && std::strtol(io_pf_env, nullptr, 10) != 0)) {
-            const char* th = std::getenv("STRATA_IO_PF_THREADS");
+            const char* th = archi::env::get("ARCHI_IO_PF_THREADS");
             src.set_io_prefetch(true, th != nullptr ? (int) std::strtol(th, nullptr, 10) : 0);
-            const char* cv = std::getenv("STRATA_COLD_OVERLAP");
+            const char* cv = archi::env::get("ARCHI_COLD_OVERLAP");
             const bool zc = cv != nullptr && cv[0] != '\0' ? std::strtol(cv, nullptr, 10) == 4 : src.gguf_mode();
             if (src.io_prefetch())
                 std::fprintf(stderr, "architec generate: file tier (Linux%s): %s, io prefetch with whole-blob preads on %s I/O "
-                                     "threads, the decode's read-ahead %s; off: STRATA_COLD_OVERLAP=0, "
-                                     "STRATA_IO_PREFETCH=0, STRATA_IO_PF_GATE=0\n",
-                             io_pf_default ? " defaults" : ", STRATA_IO_PREFETCH=1",
+                                     "threads, the decode's read-ahead %s; off: ARCHI_COLD_OVERLAP=0, "
+                                     "ARCHI_IO_PREFETCH=0, ARCHI_IO_PF_GATE=0\n",
+                             io_pf_default ? " defaults" : ", ARCHI_IO_PREFETCH=1",
                              src.gguf_mode() ? (zc ? "page-cached experts computed from the mapping (zero-copy)"
-                                                   : "page-cached experts copied (STRATA_COLD_OVERLAP=0)")
+                                                   : "page-cached experts copied (ARCHI_COLD_OVERLAP=0)")
                                              : "experts.bin read from the mapping, its pages filled by the I/O threads",
                              th != nullptr ? th : "8",
-                             src.gate_on() ? "only while the page cache has room for it and it pays" : "always (STRATA_IO_PF_GATE=0)");
+                             src.gate_on() ? "only while the page cache has room for it and it pays" : "always (ARCHI_IO_PF_GATE=0)");
             else if (!io_pf_default)
-                std::fprintf(stderr, "architec generate: STRATA_IO_PREFETCH=1 is not available here (the Linux mapped file "
+                std::fprintf(stderr, "architec generate: ARCHI_IO_PREFETCH=1 is not available here (the Linux mapped file "
                                      "tier only); the file tier reads as before\n");
-        } else if (const char* sv = std::getenv("STRATA_IO_STATS"); sv != nullptr && std::strtol(sv, nullptr, 10) != 0) {
+        } else if (const char* sv = archi::env::get("ARCHI_IO_STATS"); sv != nullptr && std::strtol(sv, nullptr, 10) != 0) {
             src.set_io_stats(true);
         }
         srcp = &src;
@@ -232,14 +233,14 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         std::fprintf(stderr, "architec generate: --batch-cpu-split is off: it needs --batch with --batch-groups over a "
                              "layer split on two GPUs\n");
     const int pipe_n0 = cpu_split ? o.batch_cpu_split[0] : 0, pipe_n1 = cpu_split ? o.batch_cpu_split[1] : 0;
-    {   // --aux-cpus / STRATA_AUX_CPUS: read the CPUs this process may use now, before any thread is pinned; the plan
+    {   // --aux-cpus / ARCHI_AUX_CPUS: read the CPUs this process may use now, before any thread is pinned; the plan
         // follows once the pool exists (it needs the workers' CPUs)
         std::string ac = o.aux_cpus;
         if (ac.empty())
-            if (const char* e = std::getenv("STRATA_AUX_CPUS")) ac = e;
+            if (const char* e = archi::env::get("ARCHI_AUX_CPUS")) ac = e;
         std::string aerr;
         if (!O::aux_cpus_configure(ac, aerr)) {
-            std::fprintf(stderr, "architec generate: STRATA_AUX_CPUS: %s\n", aerr.c_str());
+            std::fprintf(stderr, "architec generate: ARCHI_AUX_CPUS: %s\n", aerr.c_str());
             return 2;
         }
     }
@@ -316,7 +317,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     //     the routed mass of rank r is taken as (r+1)^-1.2 (fits the sweep's hit rates: K=24/26/28 predicted
     //     99.53/99.34/99.15%, measured 99.5/99.4/99.0%).
     // Up to 3 GPUs every placement is tried; beyond, the layers are shared in proportion to speed.
-    // STRATA_SPLIT_MISS_MS tunes the miss cost (a slower CPU: higher).
+    // ARCHI_SPLIT_MISS_MS tunes the miss cost (a slower CPU: higher).
     // A stage's prompt path borrows its buffers from the stage's expert cache, as one GPU's does; without a profile or
     // with --no-prefill-borrow it has buffers of its own: its chunk's buffers and the streamed ring, as
     // Prefill::bytes_needed counts them on that GPU.  (Upstream's 160 MiB + 680 KiB a token left the ring out: ~1 GiB
@@ -538,11 +539,11 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         size_t free_b = 0, total_b = 0;
         O::gpu_mem_info(&free_b, &total_b);
         const auto& lay = O::kernels_cpu_expert_layout();
-        // M3-1: own planner (STRATA_EXPERT_CACHE_OWN=0 keeps the loop below): headroom beside the reserve
-        static const bool plan_own = [] { const char* v = std::getenv("STRATA_EXPERT_CACHE_OWN"); return !(v && v[0] == '0'); }();
+        // M3-1: own planner (ARCHI_EXPERT_CACHE_OWN=0 keeps the loop below): headroom beside the reserve
+        static const bool plan_own = [] { const char* v = archi::env::get("ARCHI_EXPERT_CACHE_OWN"); return !(v && v[0] == '0'); }();
         bool planned = false;
         if (plan_own) {
-            const char* hv = std::getenv("STRATA_VRAM_MIN_HEADROOM_MIB");
+            const char* hv = archi::env::get("ARCHI_VRAM_MIN_HEADROOM_MIB");
             const long long headroom_mib = hv != nullptr ? std::max(0LL, std::atoll(hv)) : 640LL;   // M8-2: 1024 -> 640
             archi_own::PlannerInput pin;
             pin.free_vram_bytes = (uint64_t) free_b;
@@ -587,11 +588,11 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         o.expert_cache = (int) sized_slots.size();
         }
     }
-    // M7-9 (Track A2): optional file_offset slot ordering (STRATA_XCACHE_CONTIG_ORDER=1: fixed front half; =2: front
+    // M7-9 (Track A2): optional file_offset slot ordering (ARCHI_XCACHE_CONTIG_ORDER=1: fixed front half; =2: front
     // half and lent tail half each sorted independently by file_offset, preserving the hot/cold partition boundary and
     // total VRAM bytes identically so contiguous items can coalesce into multi-MiB H2D DMAs).
     int contig_order = 0;
-    if (const char* co_env = std::getenv("STRATA_XCACHE_CONTIG_ORDER")) {
+    if (const char* co_env = archi::env::get("ARCHI_XCACHE_CONTIG_ORDER")) {
         const long v = std::strtol(co_env, nullptr, 10);
         if (v == 1 || v == 2) contig_order = (int) v;
     }
@@ -613,7 +614,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     // M7-7 (A-2): the NVMe is idle for the expert cache's allocation (~0.4 s): ask the OS, on arena_src's OWN view of
     // experts.bin (the mapping HostArenaPager made: no second view, no unmap), for the profiled pairs' pages.  Stopped and
     // joined right before the profile fill; the loader skips what it asked for.  A hint only.
-    const char* cl_io_env = std::getenv("STRATA_OWN_CACHE_LOADER_IO");
+    const char* cl_io_env = archi::env::get("ARCHI_OWN_CACHE_LOADER_IO");
     const bool xcache_uses_mmap = (cl_io_env != nullptr && std::string_view(cl_io_env) == "mmap");
     if (!same_view_started && xcache_uses_mmap && o.expert_cache > 0 && archi_own::same_view_prefetch_b70::enabled() &&
         srcp == &arena_src && !arena_src.arena_file_path().empty() && !profile.empty()) {
@@ -689,8 +690,8 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         };
         // With `--expert-cache auto` the reserve must still be free once the slots are written. Zero the slots,
         // check free memory again, and reopen a smaller cache if the reserve is short.
-        // STRATA_TEST_CACHE_FAIL=N: the first N opens fail as an out-of-commit cudaMalloc does (tests the retry)
-        int fake_fails = std::getenv("STRATA_TEST_CACHE_FAIL") ? (int) std::strtol(std::getenv("STRATA_TEST_CACHE_FAIL"), nullptr, 10) : 0;
+        // ARCHI_TEST_CACHE_FAIL=N: the first N opens fail as an out-of-commit cudaMalloc does (tests the retry)
+        int fake_fails = archi::env::get("ARCHI_TEST_CACHE_FAIL") ? (int) std::strtol(archi::env::get("ARCHI_TEST_CACHE_FAIL"), nullptr, 10) : 0;
         int failed = 0;
         // the xe driver gives VRAM only with as much RAM free beside it, and the file cache does not count as free
         // there: the OS is made to give it back first (PlainModel's open_experts)
@@ -700,11 +701,11 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             bool ok = false;
             if (fake_fails > 0) {
                 --fake_fails;
-                err = "ExpertCache: device allocation failed: out of memory (STRATA_TEST_CACHE_FAIL)";
+                err = "ExpertCache: device allocation failed: out of memory (ARCHI_TEST_CACHE_FAIL)";
             } else {
                 // M7-5 (A3): skip full 21.42 GiB initial memset(0) when profile fill will immediately overwrite every slot.
                 static const bool skip_zero_env = [] {
-                    const char* v = std::getenv("STRATA_OWN_CACHE_SKIP_ZERO");
+                    const char* v = archi::env::get("ARCHI_OWN_CACHE_SKIP_ZERO");
                     return !(v != nullptr && v[0] == '0');
                 }();
                 const size_t want_slots_sz = sized_slots.empty() ? (size_t) std::max(0, o.expert_cache) : sized_slots.size();
@@ -771,7 +772,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         std::fprintf(stderr,
                      "architec generate: the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
                      "                 so a reply can differ slightly from a run without the cache (same quality:\n"
-                     "                 Strata's bench/results/2026-09-27-cache-parity).\n");
+                     "                 measured teacher-forced on 2,557 tokens: 95-98%% same top-1).\n");
         if (o.expert_cache_per_layer) {
             int64_t lo = 0, hi = 0;
             xcache.layer_slot_range(0, lo, hi);
@@ -808,23 +809,23 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     int64_t prefilled = 0;
     if (!profile.empty() && srcp != nullptr) {
         const int64_t want = std::min<int64_t>((int64_t) profile.size(), xcache.slots());
-        // mapped reads: advise the next `fill_ahead` pairs so their reads overlap; STRATA_FILL_AHEAD=0 turns it off
+        // mapped reads: advise the next `fill_ahead` pairs so their reads overlap; ARCHI_FILL_AHEAD=0 turns it off
         int64_t fill_ahead = 0;
         if (srcp == &src && !src.unbuffered()) {
-            const char* v = std::getenv("STRATA_FILL_AHEAD");
+            const char* v = archi::env::get("ARCHI_FILL_AHEAD");
             fill_ahead = v == nullptr ? 256 : std::max<int64_t>(0, std::strtol(v, nullptr, 10));
             if (fill_ahead > 0 && !src.advise_pairs(profile.data(), std::min<int64_t>(fill_ahead, want))) fill_ahead = 0;
-            std::fprintf(stderr, "architec generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
+            std::fprintf(stderr, "architec generate: the profile fill asks for %lld pairs ahead (ARCHI_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
         const auto fill_t0 = std::chrono::steady_clock::now();
         uint64_t fill_bytes = 0;
         // M7-1 (B1): the arena's profile fill as a pipeline (own/memory/expert_cache_loader_b70.hpp).  Same slots, same
         // bytes as the blocking loop below (admission order unchanged); only the read order and the copies overlap.
-        // STRATA_OWN_CACHE_LOADER=0 keeps the blocking loop.
+        // ARCHI_OWN_CACHE_LOADER=0 keeps the blocking loop.
         std::string own_loader_tag;
         bool own_loader_done = false;
-        if (srcp == &arena_src && want > 0 && [] { const char* v = std::getenv("STRATA_OWN_CACHE_LOADER"); return !(v != nullptr && v[0] == '0'); }()) {
+        if (srcp == &arena_src && want > 0 && [] { const char* v = archi::env::get("ARCHI_OWN_CACHE_LOADER"); return !(v != nullptr && v[0] == '0'); }()) {
             namespace cl = archi_own::cache_loader_b70;
             const auto& lay0 = O::kernels_cpu_expert_layout();
             std::vector<cl::LoadItem> items;
@@ -857,7 +858,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             lcfg.preloaded_total_items = xcache_pre_res.total_items;
             lcfg.preloaded_stage_base = xcache_pre_res.stage_base;
             lcfg.preloaded_fingerprint = xcache_pre_res.fingerprint;
-            // M7-9 (Track A2): optional dedicated hardware Copy Engine queue (STRATA_XCACHE_COPY_QUEUE=1)
+            // M7-9 (Track A2): optional dedicated hardware Copy Engine queue (ARCHI_XCACHE_COPY_QUEUE=1)
             struct CopyQueueGuard {
                 typename O::gpu_Stream st = nullptr;
                 ~CopyQueueGuard() {
@@ -867,7 +868,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                     }
                 }
             } cq_guard;
-            if (const char* cqe = std::getenv("STRATA_XCACHE_COPY_QUEUE"); cqe != nullptr && cqe[0] == '1') {
+            if (const char* cqe = archi::env::get("ARCHI_XCACHE_COPY_QUEUE"); cqe != nullptr && cqe[0] == '1') {
                 cq_guard.st = O::gpu_stream_create_copy();
             }
             struct LoaderCallCtx {
@@ -1181,11 +1182,11 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     drive.d.jobs.resize((size_t) K);
     // CS-T: routing-aware prefetch of the file tier: the next layer's router on this layer's MoE input predicts its
     // experts, and with io prefetch (upstream 149) the I/O threads read them ahead (else their pages are only advised).
-    // It never changes what is computed; STRATA_LOOKAHEAD=0 is the A/B arm, STRATA_LOOKAHEAD_K the experts per token
+    // It never changes what is computed; ARCHI_LOOKAHEAD=0 is the A/B arm, ARCHI_LOOKAHEAD_K the experts per token
     // (default 10).  Measured on the RX 9060 XT in a 32 GiB cgroup (IQ3_XXS, upstream v0.2.2, 1K): decode 22.4 tok/s
     // with it, 18.8 without; as a page hint alone (2026-10-04, UD-Q4_K_XL in 62 GiB) it was no faster.
     core_RouterLookahead lookahead;
-    if (srcp == &src && src.warms() && [] { const char* v = std::getenv("STRATA_LOOKAHEAD"); return v == nullptr || std::strtol(v, nullptr, 10) != 0; }()) {
+    if (srcp == &src && src.warms() && [] { const char* v = archi::env::get("ARCHI_LOOKAHEAD"); return v == nullptr || std::strtol(v, nullptr, 10) != 0; }()) {
         std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
         bool ok = true;
         for (int64_t l = 0; l < g.n_layers && ok; ++l) {
@@ -1196,11 +1197,11 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             routers[(size_t) l].resize((size_t) (g.n_expert * g.n_embd));
             ok = O::gpu_copy(routers[(size_t) l].data(), w->data, (size_t) w->bytes) == true;
         }
-        const char* kv = std::getenv("STRATA_LOOKAHEAD_K");
+        const char* kv = archi::env::get("ARCHI_LOOKAHEAD_K");
         if (ok && lookahead.start(std::move(routers), g.n_embd, g.n_expert, kv ? (int) std::strtol(kv, nullptr, 10) : 10, &src, err)) {
             drive.d.lookahead = &lookahead;
-            // two layers ahead with io prefetch (upstream 149's default); STRATA_IO_PREFETCH_DEPTH 1..4
-            if (const char* dv = std::getenv("STRATA_IO_PREFETCH_DEPTH"); dv != nullptr && std::strtol(dv, nullptr, 10) > 0)
+            // two layers ahead with io prefetch (upstream 149's default); ARCHI_IO_PREFETCH_DEPTH 1..4
+            if (const char* dv = archi::env::get("ARCHI_IO_PREFETCH_DEPTH"); dv != nullptr && std::strtol(dv, nullptr, 10) > 0)
                 lookahead.set_depth((int) std::strtol(dv, nullptr, 10));
             else if (src.io_prefetch())
                 lookahead.set_depth(2);

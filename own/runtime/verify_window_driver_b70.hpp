@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -38,15 +39,15 @@ namespace vd = archi_own::verify_driver_b70;
 // Origin: own (ArcHitecture) - M9-1: opt-in switches of this file (default off: unset, empty or "0" = off), each read once per process.
 // With all of them unset the verify window is the AD-431 (archi/m8-1) path, bit for bit.
 inline bool m9_env_flag_default_on(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v == nullptr || v[0] == '\0' || std::strtol(v, nullptr, 10) != 0;
 }
-inline bool m9_gdn_qkv_z_pair() { static const bool f = m9_env_flag_default_on("STRATA_M9_GDN_QKV_Z_PAIR"); return f; }   // D2: qkv and z projections in one launch
-// Phase 14 D6 (cached, default on unless "0"): STRATA_M14_MMVQ_PAIR - the QSA layers' K and V in one pair2 launch where their
-// types differ; STRATA_M14_HOOKS - the verify window's closing sync of the copy stream is skipped when nothing was queued on it
-inline bool m14_flag_default_on(const char* name) { const char* v = std::getenv(name); return v == nullptr || std::strcmp(v, "0") != 0; }
-inline bool m14_mmvq_pair() { static const bool f = m14_flag_default_on("STRATA_M14_MMVQ_PAIR"); return f; }
-inline bool m14_hooks() { static const bool f = m14_flag_default_on("STRATA_M14_HOOKS"); return f; }
+inline bool m9_gdn_qkv_z_pair() { static const bool f = m9_env_flag_default_on("ARCHI_M9_GDN_QKV_Z_PAIR"); return f; }   // D2: qkv and z projections in one launch
+// Phase 14 D6 (cached, default on unless "0"): ARCHI_M14_MMVQ_PAIR - the QSA layers' K and V in one pair2 launch where their
+// types differ; ARCHI_M14_HOOKS - the verify window's closing sync of the copy stream is skipped when nothing was queued on it
+inline bool m14_flag_default_on(const char* name) { const char* v = archi::env::get(name); return v == nullptr || std::strcmp(v, "0") != 0; }
+inline bool m14_mmvq_pair() { static const bool f = m14_flag_default_on("ARCHI_M14_MMVQ_PAIR"); return f; }
+inline bool m14_hooks() { static const bool f = m14_flag_default_on("ARCHI_M14_HOOKS"); return f; }
 
 // Which copy streams have work queued since their last sync: the only producer is Verifier::fetch_dma (the PCIe share's DMA
 // and the host function that raises flag B), which marks the stream; run_verify syncs it only when it was marked.
@@ -57,7 +58,7 @@ inline bool m14_copy_take(const void* stream) {   // true: work was queued (clea
     std::lock_guard<std::mutex> g(m14_copy_mu());
     return m14_copy_marked().erase(stream) != 0;
 }
-inline bool m9_skip_hit_parts() { static const bool f = m9_env_flag_default_on("STRATA_M9_SKIP_HIT_PARTS"); return f; }   // D3: hit rows not written / not read
+inline bool m9_skip_hit_parts() { static const bool f = m9_env_flag_default_on("ARCHI_M9_SKIP_HIT_PARTS"); return f; }   // D3: hit rows not written / not read
 
 inline double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -394,7 +395,7 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
     O::f_register_diag(vwb.self);
     
     device_ = current_device();   // a layer split's stage on another GPU: init runs on it (OnDevice)
-    rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
+    rr_stats_ = route_resident_cfg().stats_on(device_);   // ARCHI_ROUTE_RESIDENT: this GPU's counters, outside graph capture
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;
@@ -487,11 +488,11 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
         return false;
     }
     gpu_memset(arena_, 0, lay.arena_bytes);
-    prof_on_ = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
+    prof_on_ = archi::env::get("ARCHI_VERIFY_PROFILE") != nullptr;
     // The stamps are recorded in the window graph, so they need a clock a kernel reads: without one the profile is off
     // rather than the capture failing.  Level Zero native commands and profiling tags cannot be recorded in a graph.
     if (prof_on_ && !k_gpu_stamp_available()) {
-        std::fprintf(stderr, "architec verify: STRATA_VERIFY_PROFILE needs a device-scope clock (ext_oneapi_clock_device), "
+        std::fprintf(stderr, "architec verify: ARCHI_VERIFY_PROFILE needs a device-scope clock (ext_oneapi_clock_device), "
                              "which this device does not have; the stage profile is off\n");
         prof_on_ = false;
     }
@@ -527,8 +528,8 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
     }
     sink_.staging = (unsigned long long) staging_;
     sink_.staging_cap = kStagingBlobs;
-    // STRATA_COPY_PRIO=1: the copy stream at high priority (upstream 728097fb6, opt-in)
-    static const bool copy_prio = vd::env_flag(std::getenv("STRATA_COPY_PRIO"), false);
+    // ARCHI_COPY_PRIO=1: the copy stream at high priority (upstream 728097fb6, opt-in)
+    static const bool copy_prio = vd::env_flag(archi::env::get("ARCHI_COPY_PRIO"), false);
     copy_ = gpu_stream_create(copy_prio);
     if (copy_ == nullptr) {
         err = "verify: copy stream create failed";
@@ -547,9 +548,9 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
         return false;
     }
     {   // the mixer's side branches (upstream 2e4ddf6e) where they pay on this device: measured once (the RTX 4070
-        // +0.7%; the B70 lost 4%, its graphs' forks and joins cost more than the overlap gave).  STRATA_DF_BRANCH=0|1
+        // +0.7%; the B70 lost 4%, its graphs' forks and joins cost more than the overlap gave).  ARCHI_DF_BRANCH=0|1
         // fixes the choice.
-        const char* v = std::getenv("STRATA_DF_BRANCH");
+        const char* v = archi::env::get("ARCHI_DF_BRANCH");
         for (int i = 0; i < 2; ++i)
             if (!df_side_[i]) df_side_[i] = gpu_stream_create();
         if (!df_side_[0] || !df_side_[1]) df_branch_ = false;
@@ -567,29 +568,29 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
         }
         // the PCIe share's fetch on a side branch of the window graph, beside the VRAM hits (post()): the fetch waits
         // on the link, the hits on the GPU, so side by side the hits' time hides under the fetch.  Where the graph's
-        // branches pay (df_branch_) unless STRATA_FETCH_BRANCH=0|1 fixes it.
+        // branches pay (df_branch_) unless ARCHI_FETCH_BRANCH=0|1 fixes it.
         if (!fetch_side_) fetch_side_ = gpu_stream_create();
-        fetch_branch_ = fetch_side_ != nullptr && vd::env_flag(std::getenv("STRATA_FETCH_BRANCH"), df_branch_);
+        fetch_branch_ = fetch_side_ != nullptr && vd::env_flag(archi::env::get("ARCHI_FETCH_BRANCH"), df_branch_);
     }
     if (!gpu_event_create(&commit_done_)) {
         err = "verify: event create failed";
         return false;
     }
     {
-        const char* v = std::getenv("STRATA_VERIFY_SEGMENTED");
+        const char* v = archi::env::get("ARCHI_VERIFY_SEGMENTED");
         segmented_ = v != nullptr ? vd::env_flag(v, false) : !k_doorbell_visible(cs_);
         if (segmented_)
             std::fprintf(stderr, "architec verify: the GPU's running kernels do not see the host's writes: each window "
                                  "runs as segments the host launches (slower)\n");
     }
-    // E-6: a layer whose routed experts are all resident is planned on the device (STRATA_VERIFY_DEVICE_PLAN=1: on;
+    // E-6: a layer whose routed experts are all resident is planned on the device (ARCHI_VERIFY_DEVICE_PLAN=1: on;
     // exact, but neutral on RIBPC 1-2 GPUs: off by default)
     // (not with set_always_publish: the device table may lag the host's while windows are in flight)
-    device_plan_ = !always_publish_ && vd::env_flag(std::getenv("STRATA_VERIFY_DEVICE_PLAN"), false);
+    device_plan_ = !always_publish_ && vd::env_flag(archi::env::get("ARCHI_VERIFY_DEVICE_PLAN"), false);
     res_graph_ = !always_publish_ && hits.h_res != nullptr && hits.d_res != nullptr &&
-                 vd::env_flag(std::getenv("STRATA_VERIFY_RESIDENT_GRAPH"), true);
-    {   // STRATA_ROUTE_FUSE=2: the counter of the one-work-group-a-token launch, allocated here (never inside a recording)
-        const char* rf = std::getenv("STRATA_ROUTE_FUSE");
+                 vd::env_flag(archi::env::get("ARCHI_VERIFY_RESIDENT_GRAPH"), true);
+    {   // ARCHI_ROUTE_FUSE=2: the counter of the one-work-group-a-token launch, allocated here (never inside a recording)
+        const char* rf = archi::env::get("ARCHI_ROUTE_FUSE");
         if (rf != nullptr && std::strtol(rf, nullptr, 10) == 2 &&
             !(gpu_alloc_device((void**) &rfuse_ctr_, 64) && gpu_memset(rfuse_ctr_, 0, 64)))
             rfuse_ctr_ = nullptr;   // falls back to the one-launch v1
@@ -756,7 +757,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     const int G = (split_ && T >= 2 && !batch_rec_) ? 2 : 1;   // a batch window is one group
-    // STRATA_DF_BRANCH: mixer work that reads only the layer's input on a side branch of the graph.  fork(i): side i
+    // ARCHI_DF_BRANCH: mixer work that reads only the layer's input on a side branch of the graph.  fork(i): side i
     // after everything on cs so far; join(i): cs after everything on side i - a branch never races with what came
     // before its fork or after its join.  Not in a split or batch window, nor under the profiler (its stamps are on cs).
     const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_;
@@ -764,7 +765,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
     auto join = [&](int i) { return gpu_stream_join(cs, df_side_[i]); };
     // see Verifier::commit; not in a pipelined window (always_publish_), which a misprediction rolls back
     const bool self_commit = T == 1 && !batch_rec_ && !always_publish_ && one_token_self_commit();
-    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool dec_batch = [] { const char* v = archi::env::get("ARCHI_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     bool gate_later_[2] = {false, false};   // the group's shared rows still to be scaled by the combine (pre -> post)
@@ -854,9 +855,9 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
             if (dec_batch) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             // The key and value projections depend only on each row's n-gram embedding: the group's rows go through
             // the multi-row forms of the same kernels, the weights read once, each row's arithmetic the single-row
-            // call's (upstream d92c9feb).  The history-dependent rest stays row by row.  STRATA_PLE_BATCH=0: row by row.
+            // call's (upstream d92c9feb).  The history-dependent rest stays row by row.  ARCHI_PLE_BATCH=0: row by row.
             static const bool ple_batch = [] {
-                const char* v = std::getenv("STRATA_PLE_BATCH");
+                const char* v = archi::env::get("ARCHI_PLE_BATCH");
                 return v == nullptr || std::strtol(v, nullptr, 10) != 0;
             }();
             PleWeights pw = ss.ple.w;
@@ -880,10 +881,10 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
             }
             // with the batched projections and the native post-ops, the rows' post-ops in one pass that also writes
             // the commit's history snapshots: native_ple_postops_batch's arithmetic is the rows' calls with the history
-            // advanced after each (upstream 2e4ddf6e's STRATA_DF_PLE).  Scratch: the group's expert rows (parts_,
-            // hit_out_, combined by now) and lo_ (the next read rewrites it).  STRATA_DF_PLE=0: row by row.
+            // advanced after each (upstream 2e4ddf6e's ARCHI_DF_PLE).  Scratch: the group's expert rows (parts_,
+            // hit_out_, combined by now) and lo_ (the next read rewrites it).  ARCHI_DF_PLE=0: row by row.
             static const bool df_ple = [] {
-                const char* e = std::getenv("STRATA_DF_PLE");
+                const char* e = archi::env::get("ARCHI_DF_PLE");
                 return e == nullptr || std::strtol(e, nullptr, 10) != 0;
             }();
             const bool ple_pass = df_ple && batched && dec_batch && !batch_rec_ && ple_native_postops_enabled();
@@ -927,7 +928,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
                 a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
                 a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
-                if (wd[half]->hc_q8 != nullptr && wu[half]->hc_q8 != nullptr) {   // STRATA_HC_Q8
+                if (wd[half]->hc_q8 != nullptr && wu[half]->hc_q8 != nullptr) {   // ARCHI_HC_Q8
                     a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
                     // the first half's mixed as q8_1 too, for the GDN / QSA projections (no quantize launch)
                     if (half == 0 && fused_gr_q8_fuse()) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
@@ -939,7 +940,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         gr_read_group(0, pending, inj2_, inj_);
-        // the read wrote mixed's q8_1 into xq_ itself (STRATA_HC_Q8's 32-column up)
+        // the read wrote mixed's q8_1 into xq_ itself (ARCHI_HC_Q8's 32-column up)
         const bool mixed_q8 = wd[0]->hc_q8 != nullptr && wu[0]->hc_q8 != nullptr && fused_gr_q8_fuse();
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
@@ -972,7 +973,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                     native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                 df_side_[1]);
                 }
-                // M9-1 D2 (STRATA_M9_GDN_QKV_Z_PAIR=1, not with the side branch): the qkv and z projections over the same q8_1 activations in one
+                // M9-1 D2 (ARCHI_M9_GDN_QKV_Z_PAIR=1, not with the side branch): the qkv and z projections over the same q8_1 activations in one
                 // launch (every output the two calls' bits); false = nothing launched, the two calls run as before
                 const bool z_paired = !br && m9_gdn_qkv_z_pair() &&
                                       native_mmvq_pair2(wqkv->native_type, wqkv->native_data, (int) C, wg->native_type, wg->native_data, (int) ZV,
@@ -1007,9 +1008,9 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                     stamp(l, 5, grp);
                 }
                 // the output norm also writes ssm_out's q8_1 input (the same bytes, a launch fewer; upstream
-                // 22abb92d, 0a22c467 for the batch's rows).  STRATA_QFUSE=0: a quantize launch of its own.
+                // 22abb92d, 0a22c467 for the batch's rows).  ARCHI_QFUSE=0: a quantize launch of its own.
                 static const bool qfuse = [] {
-                    const char* e = std::getenv("STRATA_QFUSE");
+                    const char* e = archi::env::get("ARCHI_QFUSE");
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
@@ -1061,11 +1062,11 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 };
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
-                // window's rows each - row-wise identical arithmetic (STRATA_DEC_BATCH=0: token by token)
+                // window's rows each - row-wise identical arithmetic (ARCHI_DEC_BATCH=0: token by token)
                 // a Q4_0 K/V takes the batched rows too: they rotate the query as the per-token path does (upstream
-                // 2e4ddf6e's STRATA_DF_QB_Q4; =0: Q4_0 token by token)
+                // 2e4ddf6e's ARCHI_DF_QB_Q4; =0: Q4_0 token by token)
                 static const bool qb_q4 = [] {
-                    const char* e = std::getenv("STRATA_DF_QB_Q4");
+                    const char* e = archi::env::get("ARCHI_DF_QB_Q4");
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
@@ -1108,7 +1109,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 stamp(l, 7, grp);
                 // K and V in one launch where the pair's layout applies (each row's bits unchanged; the GDN layers' qkv
                 // and gate are of different types in the packs, so they stay two launches)
-                // Phase 14 D6 (STRATA_M14_MMVQ_PAIR): a K/V pair of different types goes through pair2 (every output the two
+                // Phase 14 D6 (ARCHI_M14_MMVQ_PAIR): a K/V pair of different types goes through pair2 (every output the two
                 // calls' bits; false = nothing launched)
                 const bool kv_paired = wk->native_type == wv->native_type
                     ? native_mmvq_pair(wk->native_type, wk->native_data, wv->native_data, xq_, kcur_ + tb * NKV * HD,
@@ -1239,10 +1240,10 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                     }
                 } else {
                 if (qbr && !join(1)) { err = std::string("verify branch: ") + gpu_last_error(); return false; }
-                // the window's rows read each block's key once (upstream 5b6c9398's STRATA_QSA_ROWS; the same bits).
-                // STRATA_QSA_ROWS=0: a sub-group per row and block, as before
+                // the window's rows read each block's key once (upstream 5b6c9398's ARCHI_QSA_ROWS; the same bits).
+                // ARCHI_QSA_ROWS=0: a sub-group per row and block, as before
                 static const bool qsa_rows = [] {
-                    const char* v = std::getenv("STRATA_QSA_ROWS");
+                    const char* v = archi::env::get("ARCHI_QSA_ROWS");
                     return v == nullptr || std::strtol(v, nullptr, 10) != 0;
                 }();
                 const float* q_win = qidx_ + (ptrdiff_t) tb * IQ * ID;
@@ -1288,23 +1289,23 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         gr_read_group(1, true, inj_, inj2_);
         stamp(l, 32, grp);   // hc-read1's down+up done, before the router (profile split of "hc-read1+router")
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
-        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
+        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (ARCHI_DEC_BATCH=0: old)
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-        // STRATA_LFUSE_GATE=0: the shared expert's scalar gate in a launch of its own, and its sigmoid scale too
+        // ARCHI_LFUSE_GATE=0: the shared expert's scalar gate in a launch of its own, and its sigmoid scale too
         static const bool lfuse_gate = [] {
-            const char* e = std::getenv("STRATA_LFUSE_GATE");
+            const char* e = archi::env::get("ARCHI_LFUSE_GATE");
             return e == nullptr || std::strtol(e, nullptr, 10) != 0;
         }();
         bool g_ready = false;   // the shared expert's raw gates came with the router's launch
         bool qdedup = false;    // the experts' q8_1 image of the input was made before the shared expert
-        // STRATA_ROUTE_PRIOR=lambda (upstream 2de9ae06, opt-in, changes the output): the top-10 picked again with a
+        // ARCHI_ROUTE_PRIOR=lambda (upstream 2de9ae06, opt-in, changes the output): the top-10 picked again with a
         // logit bonus for the resident experts; the weights stay the router's (router.cpp)
-        static const float route_prior = [] { const char* v = std::getenv("STRATA_ROUTE_PRIOR"); return v ? (float) std::strtod(v, nullptr) : 0.0f; }();
+        static const float route_prior = [] { const char* v = archi::env::get("ARCHI_ROUTE_PRIOR"); return v ? (float) std::strtod(v, nullptr) : 0.0f; }();
         // the top-10 and the doorbell in one launch where nothing changes the routing between them (48 nodes fewer a
-        // window; the plan's kernel runs after the doorbell, which the host does not read).  STRATA_ROUTER_PUBLISH=0: apart
-        static const bool router_publish = [] { const char* v = std::getenv("STRATA_ROUTER_PUBLISH"); return v == nullptr || *v != '0'; }();
-        // STRATA_ROUTE_FUSE=1: with ROUTE_PRIOR the first top-10, route_prior_top10 and the doorbell as one launch (default off)
-        static const int route_fuse_v = [] { const char* v = std::getenv("STRATA_ROUTE_FUSE"); return v != nullptr ? (int) std::strtol(v, nullptr, 10) : 0; }();
+        // window; the plan's kernel runs after the doorbell, which the host does not read).  ARCHI_ROUTER_PUBLISH=0: apart
+        static const bool router_publish = [] { const char* v = archi::env::get("ARCHI_ROUTER_PUBLISH"); return v == nullptr || *v != '0'; }();
+        // ARCHI_ROUTE_FUSE=1: with ROUTE_PRIOR the first top-10, route_prior_top10 and the doorbell as one launch (default off)
+        static const int route_fuse_v = [] { const char* v = archi::env::get("ARCHI_ROUTE_FUSE"); return v != nullptr ? (int) std::strtol(v, nullptr, 10) : 0; }();
         static const bool route_fuse = route_fuse_v != 0;   // 2: one work-group a token (v2), else v1's single work-group
         bool published = false, route_fused = false;
         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
@@ -1336,9 +1337,9 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                                                 m_x_ + tb * N, m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
                     published = true;
                 } else {
-                    // STRATA_ROUTE_TOP10_SKIP (M2-1: default 1; "0" = off): this first top-10 is overwritten in full by route_prior_top10 just
+                    // ARCHI_ROUTE_TOP10_SKIP (M2-1: default 1; "0" = off): this first top-10 is overwritten in full by route_prior_top10 just
                     // below (same guard: !route_fused && route_prior > 0 && NE == 512 && K == 10 && d_res), so it is not run
-                    static const bool top10_skip = [] { const char* v = std::getenv("STRATA_ROUTE_TOP10_SKIP"); return v == nullptr || v[0] == 0 || v[0] != '0'; }();
+                    static const bool top10_skip = [] { const char* v = archi::env::get("ARCHI_ROUTE_TOP10_SKIP"); return v == nullptr || v[0] == 0 || v[0] != '0'; }();
                     if (!(top10_skip && route_prior > 0.0f && hits_.d_res != nullptr))
                         native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
                 }
@@ -1356,7 +1357,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
             } catch (const std::exception& e) { err = "verify route-prior: " + std::string(e.what()); return false; }
         }
         if (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
-            // STRATA_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)
+            // ARCHI_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)
             try {
                 native_route_resident(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n,
                                       route_resident_cfg().margin, route_resident_cfg().lo, route_resident_cfg().hi,
@@ -1389,9 +1390,9 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
             nsw.q8_1 = xq_;
             // the experts' q8_1 image of the input first: the shared expert's gate and up read it instead of quantizing
             // the same rows again (the same bytes), and the BF16 copy only for a gate that reads it (upstream
-            // be7889ed).  STRATA_VERIFY_QDEDUP=0: as before.
+            // be7889ed).  ARCHI_VERIFY_QDEDUP=0: as before.
             static const bool qdedup_on = [] {
-                const char* e = std::getenv("STRATA_VERIFY_QDEDUP");
+                const char* e = archi::env::get("ARCHI_VERIFY_QDEDUP");
                 return e == nullptr || std::strtol(e, nullptr, 10) != 0;
             }();
             qdedup = qdedup_on && kcpu_expert_layout().native;
@@ -1510,7 +1511,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         // the combine's form (pure queries, hoisted above the CPU rows' copy for M9-1 D3: the same values as where they were)
         const bool multi_combine = dec_batch && n > 1 && native_moe_combine_enabled();
         const bool fold_hits = multi_combine && native_moe_fuse_hits();   // the hit rows added inside the combine
-        // M9-1 D3 (STRATA_M9_SKIP_HIT_PARTS=1): with the combine folding the hits and the wait+row copy as one launch, the hit rows' parts are
+        // M9-1 D3 (ARCHI_M9_SKIP_HIT_PARTS=1): with the combine folding the hits and the wait+row copy as one launch, the hit rows' parts are
         // neither written (no zeros) by the copy nor read by the combine (it takes them from the hit table alone)
         const bool skip_hit_parts = m9_skip_hit_parts() && fold_hits && !recording_res_ && !device_plan_ && !segmented_ && dec_batch &&
                                     (m6_wait_fuse_env() & 2) != 0;
@@ -1610,7 +1611,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
-        // STRATA_HC_Q8=1: the final mixer's Q8_0 projections are read in this form only
+        // ARCHI_HC_Q8=1: the final mixer's Q8_0 projections are read in this form only
         const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr;
         const bool mix_multi = (head_mix_multi_enabled() || mix_q8) && head_ != nullptr && head_->loaded() &&
                                fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
@@ -1733,7 +1734,7 @@ inline bool capture_impl(Bind& vwb, int T, std::string& err, bool nopcie) {
     gpu_Graph*& slot = nopcie ? exec_nopcie_[T] : exec_[T];
     if (segmented_) segs_[T].push_back(last);
     else slot = last;
-    if (std::getenv("STRATA_VERIFY_NODES") != nullptr)   // what the window graph holds (SYCL names no kernels)
+    if (archi::env::get("ARCHI_VERIFY_NODES") != nullptr)   // what the window graph holds (SYCL names no kernels)
         std::fprintf(stderr, "architec verify: the %d-token window graph has %zu nodes%s\n", T,
                      gpu_graph_nodes(segmented_ ? segs_[T].back() : slot), nopcie ? " (no PCIe path)" : "");
     const bool synced = gpu_stream_sync(cs_);
@@ -1833,12 +1834,12 @@ inline bool capture_commit(Bind& vwb, std::string& err) {
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
-        // STRATA_COMMIT_BATCH (default on; =0 keeps the per-layer loop, upstream 6f3e3810): every GDN layer's conv
+        // ARCHI_COMMIT_BATCH (default on; =0 keeps the per-layer loop, upstream 6f3e3810): every GDN layer's conv
         // history and state in two launches, and every QSA layer's tail restore and indexer append in one, instead of
         // two or three per layer.  The same arithmetic per layer, bitwise.  The commit runs between a window and the
         // draft round.
         static const bool commit_batch = [] {
-            const char* e = std::getenv("STRATA_COMMIT_BATCH");
+            const char* e = archi::env::get("ARCHI_COMMIT_BATCH");
             return e == nullptr || std::strtol(e, nullptr, 10) != 0;
         }();
         bool gdn_batched = false, qsa_batched = false;
@@ -2112,7 +2113,7 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
     const bool se = gpu_stream_sync(cs_);
     if (!se) { err = std::string("verify: ") + gpu_last_error(); return false; }
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
-    // Phase 14 D6 (STRATA_M14_HOOKS): a window whose copy stream never got a DMA (the all-resident / --pcie-frac 0 case) has
+    // Phase 14 D6 (ARCHI_M14_HOOKS): a window whose copy stream never got a DMA (the all-resident / --pcie-frac 0 case) has
     // nothing to wait for there; the sync stays whenever fetch_dma queued anything since the last one
     if (!m14_hooks() || m14_copy_take((const void*) copy_))
         gpu_stream_sync(copy_);   // no host function of this window may raise flag B in the next one
@@ -2143,7 +2144,7 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(T, nullptr);
-    if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
+    if (static const bool dbg = archi::env::get("ARCHI_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
         static bool reported = false;
         if (!reported) {
             std::vector<float> h((size_t) T * (size_t) n_vocab_);

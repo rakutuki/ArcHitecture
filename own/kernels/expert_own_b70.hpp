@@ -6,13 +6,14 @@
 // between a routed-expert layout and own/'s expert kernels (expert_q81.hpp, expert_down_b70.hpp, prefill_dequant.hpp).
 // Header only; the layout type is a template parameter (any struct with gu_type, d_type, up_type, n_embd, n_ff, gu_row,
 // d_row, up_off, down_off, had_block), so no engine header is needed.
-//   STRATA_EXPERT_OWN       unset or empty = 1 (own/ where it has the format); "0" = off
-//   STRATA_EXPERT_OWN_DOWN  unset or empty = 1 (B70 down kernel); "0" = the engine's down launch
-//   STRATA_EXPERT_OWN_DOWN_VAR  the down kernel's variant (read at each call; unset or invalid = 0)
-//   STRATA_PF_DQ_OWN_VAR    the prefill dequantizer's variant (read once; out of range -> 0)
+//   ARCHI_EXPERT_OWN       unset or empty = 1 (own/ where it has the format); "0" = off
+//   ARCHI_EXPERT_OWN_DOWN  unset or empty = 1 (B70 down kernel); "0" = the engine's down launch
+//   ARCHI_EXPERT_OWN_DOWN_VAR  the down kernel's variant (read at each call; unset or invalid = 0)
+//   ARCHI_PF_DQ_OWN_VAR    the prefill dequantizer's variant (read once; out of range -> 0)
 #pragma once
 
 #include "kernels/expert_down_b70.hpp"
+#include "runtime/env_b70.hpp"
 #include "kernels/expert_q81.hpp"
 #include "kernels/prefill_dequant.hpp"
 
@@ -26,7 +27,7 @@ namespace own::expert_glue {
 
 /// the mode in `name`: unset or empty = 1, else its integer value
 inline int env_mode_default1(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v != nullptr && v[0] != 0 ? (int) std::strtol(v, nullptr, 10) : 1;
 }
 
@@ -51,20 +52,20 @@ int own_parts(const Layout& L) {
     return (archi_own::expert_gate_up_has(L.gu_type, s) ? 1 : 0) | (archi_own::expert_down_b70_has(L.d_type, s) ? 2 : 0);
 }
 
-/// the B70 down kernel's variant: v >= 0 as given, v == -1 the override `ovr` (>= 0) else STRATA_EXPERT_OWN_DOWN_VAR
+/// the B70 down kernel's variant: v >= 0 as given, v == -1 the override `ovr` (>= 0) else ARCHI_EXPERT_OWN_DOWN_VAR
 inline int down_variant(int v, int ovr) {
     if (v < 0) v = ovr;
     if (v < 0) {
-        const char* e = std::getenv("STRATA_EXPERT_OWN_DOWN_VAR");
+        const char* e = archi::env::get("ARCHI_EXPERT_OWN_DOWN_VAR");
         v = e != nullptr && e[0] != 0 ? std::atoi(e) : 0;
     }
     return v >= 0 && v < archi_own::exd_b70::kVariants ? v : 0;
 }
 
-/// STRATA_PF_DQ_OWN_VAR, read once
+/// ARCHI_PF_DQ_OWN_VAR, read once
 inline int pf_variant() {
     static const int v = [] {
-        const char* s = std::getenv("STRATA_PF_DQ_OWN_VAR");
+        const char* s = archi::env::get("ARCHI_PF_DQ_OWN_VAR");
         const int k = s ? std::atoi(s) : 0;
         return (k >= 0 && k < own::pf::kVariants) ? k : 0;
     }();

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include "runtime/env_b70.hpp"
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -60,15 +61,18 @@ inline bool lang_guard_kill_switched_str(const char* env_val) {
 }
 
 inline bool lang_guard_kill_switched() {
-    return lang_guard_kill_switched_str(std::getenv("ARCHI_LANG_GUARD"));
+    return lang_guard_kill_switched_str(archi::env::get("ARCHI_LANG_GUARD"));
 }
 
-inline bool cvec_kill_switched_str(const char* strata_env, const char* archi_env) {
-    return detail::is_zero_or_false(strata_env) || detail::is_zero_or_false(archi_env);
+// Either value disabling the control vector kills it (signature kept for tests: legacy value, canonical value).
+inline bool cvec_kill_switched_str(const char* legacy_env, const char* archi_env) {
+    return detail::is_zero_or_false(legacy_env) || detail::is_zero_or_false(archi_env);
 }
 
+// archi::env::get resolves ARCHI_CVEC_ENABLE first and falls back to legacy STRATA_CVEC_ENABLE only when it is unset,
+// so ARCHI_CVEC_ENABLE=1 overrides STRATA_CVEC_ENABLE=0.
 inline bool cvec_kill_switched() {
-    return cvec_kill_switched_str(std::getenv("STRATA_CVEC_ENABLE"), std::getenv("ARCHI_CVEC_ENABLE"));
+    return cvec_kill_switched_str(nullptr, archi::env::get("ARCHI_CVEC_ENABLE"));
 }
 
 // Host-side 4-byte scalar update before launching a captured GPU graph (in-order queue, no h.depends_on).

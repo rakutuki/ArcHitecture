@@ -1,6 +1,6 @@
 // Origin: own (ArcHitecture)
 // SPDX-License-Identifier: MIT
-// Pure Win32 API GUI Launcher v1.1.1 (C++20, zero external dependencies, zero external DLLs).
+// Pure Win32 API GUI Launcher v1.2.0 (C++20, zero external dependencies, zero external DLLs).
 // Features:
 //   - Clean 3-tab Owner-Draw layout (Main / Advanced / Environment & Build) with seamless Dark/Light theme
 //   - Strict running-state input locking (all non-runtime-mutable settings disabled while server/build runs)
@@ -1325,7 +1325,7 @@ private:
 
     void flush_engine_log_tail() {
         for (const auto& ln : tailer_.poll()) {
-            // Normalize legacy "strata:" prefix to "architec:" for display without modifying engine binary
+            // Display-only: older rollback engine binaries still emit a legacy "strata:" log prefix; show it as "architec:"
             append_log_ui(L"[engine] " + format_engine_log_line_w(ln));
         }
     }
@@ -1409,8 +1409,8 @@ private:
 
         std::map<std::wstring, std::wstring> env_ov;
         env_ov[L"ZES_ENABLE_SYSMAN"] = L"1";
-        env_ov[L"STRATA_SKIP_DEVICE_TUNE"] = L"1";
-        env_ov[L"STRATA_ARENA_NO_REGISTER"] = L"1";
+        env_ov[L"ARCHI_SKIP_DEVICE_TUNE"] = L"1";
+        env_ov[L"ARCHI_ARENA_NO_REGISTER"] = L"1";
         apply_memory_profile_env(env_ov, prefs_.memory_profile, ram_now);
         if (!env_.serve_pythonpath.empty()) {
             std::wstring cur_pp = get_env_wide(L"PYTHONPATH");

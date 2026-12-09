@@ -34,8 +34,8 @@
 #include <cstdint>
 #include <limits>
 
-#ifndef STRATA_DEVICE_NOT_INTEL
-#define STRATA_DEVICE_NOT_INTEL 0
+#ifndef ARCHI_DEVICE_NOT_INTEL
+#define ARCHI_DEVICE_NOT_INTEL 0
 #endif
 
 namespace own::qsa_pf {
@@ -122,7 +122,7 @@ struct PfK {
     }
 
     void operator()(sycl::nd_item<2> it) const {
-#if defined(STRATA_DEVICE_NOT_INTEL) && STRATA_DEVICE_NOT_INTEL
+#if defined(ARCHI_DEVICE_NOT_INTEL) && ARCHI_DEVICE_NOT_INTEL
         (void) it;
 #else
         const auto grp = it.get_group();

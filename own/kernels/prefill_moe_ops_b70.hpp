@@ -232,7 +232,7 @@ inline void gdn_gates_b70(sycl::queue& q, const float* ab, const float* dt, cons
 }
 
 // The 4-tap causal conv + SiLU over the chunk (hist [C][3] in, the chunk's last three inputs out), then the L2 norm of
-// the q and k heads of every token.  `serial` (STRATA_GDN_CONV_SERIAL) and `fused` (STRATA_GDN_CONVL2) are the engine's
+// the q and k heads of every token.  `serial` (ARCHI_GDN_CONV_SERIAL) and `fused` (ARCHI_GDN_CONVL2) are the engine's
 // switches; all four paths are the engine's arithmetic.
 template <int HK, int HV>
 inline void gdn_conv_b70(sycl::queue& q, float* hist, const float* qkv, const float* w, float* h, int64_t T, float eps,

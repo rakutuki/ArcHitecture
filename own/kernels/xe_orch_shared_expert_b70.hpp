@@ -15,6 +15,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <climits>
 #include <cstdint>
@@ -75,15 +76,15 @@ inline bool shared_expert_multi(sycl::queue& q, int n_tok, const float* x, const
         Api::native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         xq = nw.q8_1;
     }
-    // gate and up in one launch where the layout allows (upstream b08cf3e1; STRATA_LFUSE_PAIR=0: two)
+    // gate and up in one launch where the layout allows (upstream b08cf3e1; ARCHI_LFUSE_PAIR=0: two)
     static const bool pair_on = [] {
-        const char* v = std::getenv("STRATA_LFUSE_PAIR");
+        const char* v = archi::env::get("ARCHI_LFUSE_PAIR");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    // ArcHitecture M14 D3 (STRATA_M14_MMVQ_PAIR, default ON unless "0"): gate and up of DIFFERENT types (the heterogeneous layers) in one
+    // ArcHitecture M14 D3 (ARCHI_M14_MMVQ_PAIR, default ON unless "0"): gate and up of DIFFERENT types (the heterogeneous layers) in one
     // launch as well, through native_mmvq_pair2 (own::mmvq_b70 fuses the mixes); every output the two calls' bits; false = the two calls
     static const bool m14_pair = [] {
-        const char* v = std::getenv("STRATA_M14_MMVQ_PAIR");
+        const char* v = archi::env::get("ARCHI_M14_MMVQ_PAIR");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     bool paired = false;
@@ -98,9 +99,9 @@ inline bool shared_expert_multi(sycl::queue& q, int n_tok, const float* x, const
         Api::native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         Api::native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
-    // the SwiGLU and its q8_1 image in one launch (upstream be7889ed); STRATA_VERIFY_QDEDUP=0: two
+    // the SwiGLU and its q8_1 image in one launch (upstream be7889ed); ARCHI_VERIFY_QDEDUP=0: two
     static const bool fused_q8 = [] {
-        const char* v = std::getenv("STRATA_VERIFY_QDEDUP");
+        const char* v = archi::env::get("ARCHI_VERIFY_QDEDUP");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     if (fused_q8) {
@@ -110,7 +111,7 @@ inline bool shared_expert_multi(sycl::queue& q, int n_tok, const float* x, const
         Api::native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
     Api::native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
-    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool batch = [] { const char* v = archi::env::get("ARCHI_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     const bool nat = native_bf16();
     if (nat && g_ready) {
         // the router's launch computed the raw gates

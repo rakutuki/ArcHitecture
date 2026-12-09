@@ -9,6 +9,7 @@
 #pragma once
 
 #include "b70_startup_policy.hpp"
+#include "runtime/env_b70.hpp"
 #include "ctrl_glue_m20_b70.hpp"
 #include "generate_m17_b70.hpp"
 #include "verify_m19_b70.hpp"
@@ -38,10 +39,10 @@ struct OwnerOpsT : Base {
 
 // `fn()` returns `parser(getenv(name))`, parsed once.
 #define ARCHI_ENV_CACHED(ret, fn, parser, name) \
-    ret fn() { static const ret v = parser(std::getenv(name)); return v; }
+    ret fn() { static const ret v = parser(archi::env::get(name)); return v; }
 // Same, returning a const reference to the cached value.
 #define ARCHI_ENV_CACHED_REF(ret, fn, parser, name) \
-    const ret& fn() { static const auto v = parser(std::getenv(name)); return v; }
+    const ret& fn() { static const auto v = parser(archi::env::get(name)); return v; }
 
 // Member-definition macros of the window-driver Ops (vwo::Ops): type alias, constant, forwarder, ns-forwarder.
 #define ARCHI_VWO_T(n, e) using t_##n = e;

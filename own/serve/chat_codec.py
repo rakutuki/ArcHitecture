@@ -65,8 +65,8 @@ class ByteTokenizer:
         return "".join(out)
 
 
-class _StrataTok:
-    """Thin adapter over tools/strata_tokenizer.Tokenizer (API probed defensively)."""
+class _LegacyTok:
+    """Thin adapter over the optional external tokenizer module `Tokenizer` (API probed defensively)."""
     is_fallback = False
 
     def __init__(self, tok):
@@ -94,8 +94,11 @@ class _StrataTok:
         return self.tok.decode(list(ids))
 
 
+_StrataTok = _LegacyTok  # hidden compat alias
+
+
 def load_tokenizer(tokenizer_dir, search_roots=()):
-    """strata_tokenizer when vocab.json + module are available, else ByteTokenizer."""
+    """Optional legacy tokenizer module when vocab.json + module are available, else ByteTokenizer."""
     try:
         tp = Path(tokenizer_dir) if tokenizer_dir else None
         if tp and (tp / "vocab.json").exists():
@@ -115,7 +118,7 @@ def load_tokenizer(tokenizer_dir, search_roots=()):
                         import strata_tokenizer as st
                         break
             if st is not None:
-                return _StrataTok(st.Tokenizer.from_dir(str(tp)))
+                return _LegacyTok(st.Tokenizer.from_dir(str(tp)))
     except Exception:
         pass
     print("[own-serve] WARNING: fell back to ByteTokenizer (tokenizer_dir=%r); token ids will NOT match the engine vocabulary"
@@ -590,9 +593,10 @@ class PromptTokenCache:
         return ids, False
 
 
-# ---- Opt-in shared-prefix / teacher-forcing (`strata_prefix` -> engine `pin=N`) ----------------------
+# ---- Opt-in shared-prefix / teacher-forcing (`architec_prefix` -> engine `pin=N`) ----------------------
 
-STRATA_PREFIX_LITERAL_TAGS = ("<think>", "</think>", IM_START, IM_END, EOT)
+ARCHITEC_PREFIX_LITERAL_TAGS = ("<think>", "</think>", IM_START, IM_END, EOT)
+STRATA_PREFIX_LITERAL_TAGS = ARCHITEC_PREFIX_LITERAL_TAGS  # hidden compat alias
 
 
 def _unique_marker(base, haystack):
@@ -639,7 +643,7 @@ def _mark_message_literals(messages, tools):
     _collect_strings(messages, chunks)
     _collect_strings(tools, chunks)
     joined = "\n".join(chunks)
-    present = [t for t in STRATA_PREFIX_LITERAL_TAGS if t in joined]
+    present = [t for t in ARCHITEC_PREFIX_LITERAL_TAGS if t in joined]
     if not present:
         return messages, tools, {}
     tags = {}
@@ -703,16 +707,16 @@ def encode_with_plain_spans(tok, text, plain_spans):
     return out
 
 
-def validate_strata_prefix(spec):
-    """Validate opt-in `strata_prefix` request field; raise ValueError (-> HTTP 400) on malformed schema."""
+def validate_architec_prefix(spec):
+    """Validate opt-in `architec_prefix` request field; raise ValueError (-> HTTP 400) on malformed schema."""
     keys = ("messages", "message", "chars", "tokens")
     if (not isinstance(spec, dict) or not spec or any(k not in keys for k in spec) or
             set(spec) not in ({"messages"}, {"tokens"}, {"message", "chars"})):
-        raise ValueError('strata_prefix: {"messages": K} (the first K messages), {"message": I, "chars": N} '
+        raise ValueError('architec_prefix: {"messages": K} (the first K messages), {"message": I, "chars": N} '
                          '(the first N characters of message I) or {"tokens": N}')
     for k, v in spec.items():
         if not isinstance(v, int) or isinstance(v, bool) or v < (0 if k == "message" else 1):
-            raise ValueError(f"strata_prefix.{k}: a whole number ({'0' if k == 'message' else '1'} or more)")
+            raise ValueError(f"architec_prefix.{k}: a whole number ({'0' if k == 'message' else '1'} or more)")
 
 
 def render_and_encode_with_literal_protection(tmpl, tok, messages, tools, add_generation_prompt, enable_thinking, cut_marker=None):
@@ -729,11 +733,11 @@ def render_and_encode_with_literal_protection(tmpl, tok, messages, tools, add_ge
     return prompt, ids
 
 
-def resolve_strata_prefix(spec, messages, tools, enable_thinking, ids, tmpl, tok, has_images=False):
-    """Resolve validated `strata_prefix` to `{"tokens": N}` for engine `pin=N`, or `{}` when unusable (logged, never refused)."""
-    validate_strata_prefix(spec)
+def resolve_architec_prefix(spec, messages, tools, enable_thinking, ids, tmpl, tok, has_images=False):
+    """Resolve validated `architec_prefix` to `{"tokens": N}` for engine `pin=N`, or `{}` when unusable (logged, never refused)."""
+    validate_architec_prefix(spec)
     if has_images:
-        print("[architec] strata_prefix ignored: the request has images", flush=True)
+        print("[architec] architec_prefix ignored: the request has images", flush=True)
         return {}
     what = ",".join(f"{k}={v}" for k, v in spec.items())
 
@@ -750,7 +754,7 @@ def resolve_strata_prefix(spec, messages, tools, enable_thinking, ids, tmpl, tok
     elif "messages" in spec:
         k = spec["messages"]
         if k >= len(messages):
-            print(f"[architec] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and "
+            print(f"[architec] architec_prefix.messages={k} ignored: the request has {len(messages)} message(s) and "
                   "the prefix must leave at least the last one", flush=True)
             return {}
         _, head = render_and_encode_with_literal_protection(tmpl, tok, messages[:k], tools, False, enable_thinking)
@@ -759,7 +763,7 @@ def resolve_strata_prefix(spec, messages, tools, enable_thinking, ids, tmpl, tok
         i, chars = spec["message"], spec["chars"]
         text = messages[i].get("content") if 0 <= i < len(messages) else None
         if not isinstance(text, str) or chars > len(text):
-            print(f"[architec] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
+            print(f"[architec] architec_prefix ignored: message {i} has no text of {chars} characters", flush=True)
             return {}
         chunks = []
         _collect_strings(messages[:i + 1], chunks)
@@ -769,7 +773,12 @@ def resolve_strata_prefix(spec, messages, tools, enable_thinking, ids, tmpl, tok
         n = lcp(head, ids)
 
     if n < 1 or n >= len(ids) - 1:
-        print(f"[architec] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
+        print(f"[architec] architec_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
               f"(common start {n})", flush=True)
         return {}
     return {"tokens": n}
+
+
+# Hidden backward-compat aliases (pre-1.2.0 names).
+validate_strata_prefix = validate_architec_prefix
+resolve_strata_prefix = resolve_architec_prefix

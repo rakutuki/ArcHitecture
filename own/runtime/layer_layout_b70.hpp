@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -30,11 +31,11 @@ inline uint64_t align_up16(uint64_t n) {
     return (n + 15) & ~15ull;
 }
 
-/// ArcHitecture M8-1: STRATA_M8_QSA_POOLED_BF16 (M8-2: default ON, =0 turns it off) keeps a BF16 mirror of every QSA layer's pooled indexer keys
+/// ArcHitecture M8-1: ARCHI_M8_QSA_POOLED_BF16 (M8-2: default ON, =0 turns it off) keeps a BF16 mirror of every QSA layer's pooled indexer keys
 /// (+ pooled_rows * idx_dim * 2 bytes a layer).  Read once; the plan's size and the carve must agree, so both ask here.
 inline bool m8_pooled_bf16_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_M8_QSA_POOLED_BF16");
+        const char* v = archi::env::get("ARCHI_M8_QSA_POOLED_BF16");
         return v == nullptr || v[0] == '\0' || v[0] != '0';
     }();
     return on;

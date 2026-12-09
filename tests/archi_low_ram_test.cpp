@@ -61,6 +61,40 @@ int main() {
     g_env["STRATA_ARENA_OS_HEADROOM_GIB"] = "abc";
     p = resolve_low_ram_profile(probe(32, 64), fake_env);
     CHECK(approx(p.pin_budget_gib, 0.0) && approx(p.os_headroom_gib, 6.5));
+    // v1.2.0: canonical ARCHI_ARENA_* alone
+    g_env.clear();
+    g_env["ARCHI_ARENA_PIN_BUDGET_GIB"] = "1.0";
+    g_env["ARCHI_ARENA_OS_HEADROOM_GIB"] = "7";
+    g_env["ARCHI_ARENA_TRIM_WS"] = "0";
+    p = resolve_low_ram_profile(probe(32, 64), fake_env);
+    CHECK(p.low_ram && approx(p.pin_budget_gib, 1.0) && approx(p.os_headroom_gib, 7.0) && p.trim_mode == 0);
+    // legacy STRATA_ARENA_* fallback when the canonical name is unset
+    g_env.clear();
+    g_env["STRATA_ARENA_PIN_BUDGET_GIB"] = "0.75";
+    g_env["STRATA_ARENA_OS_HEADROOM_GIB"] = "8";
+    g_env["STRATA_ARENA_TRIM_WS"] = "1";
+    p = resolve_low_ram_profile(probe(64, 96), fake_env);
+    CHECK(!p.low_ram && approx(p.pin_budget_gib, 0.75) && approx(p.os_headroom_gib, 8.0) && p.trim_mode == 1);
+    // legacy STRATA_LOW_RAM_PROFILE fallback
+    g_env.clear();
+    g_env["STRATA_LOW_RAM_PROFILE"] = "1";
+    p = resolve_low_ram_profile(probe(64, 96), fake_env);
+    CHECK(p.low_ram);
+    // precedence: ARCHI_* wins over STRATA_* (even when explicit 0 / "")
+    g_env.clear();
+    g_env["ARCHI_ARENA_PIN_BUDGET_GIB"] = "0.5";
+    g_env["STRATA_ARENA_PIN_BUDGET_GIB"] = "1.0";
+    g_env["ARCHI_ARENA_OS_HEADROOM_GIB"] = "9";
+    g_env["STRATA_ARENA_OS_HEADROOM_GIB"] = "7";
+    g_env["ARCHI_ARENA_TRIM_WS"] = "0";
+    g_env["STRATA_ARENA_TRIM_WS"] = "1";
+    p = resolve_low_ram_profile(probe(32, 64), fake_env);
+    CHECK(approx(p.pin_budget_gib, 0.5) && approx(p.os_headroom_gib, 9.0) && p.trim_mode == 0);
+    g_env.clear();
+    g_env["ARCHI_LOW_RAM_PROFILE"] = "0";
+    g_env["STRATA_LOW_RAM_PROFILE"] = "1";
+    p = resolve_low_ram_profile(probe(64, 96), fake_env);
+    CHECK(!p.low_ram);
     // commit limit warning
     g_env.clear();
     p = resolve_low_ram_profile(probe(32, 40), fake_env);

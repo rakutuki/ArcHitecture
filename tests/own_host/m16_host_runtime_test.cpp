@@ -851,9 +851,10 @@ void test_pinned_arena_driver() {
         CHECK(st.free_host_calls == 4, "host_usm teardown frees all 3 layer blocks");
     }
 
-    // init_private normal path + exception rollback + teardown (and Win32 STRATA_ARENA_NO_REGISTER)
+    // init_private normal path + exception rollback + teardown (and Win32 ARCHI_ARENA_NO_REGISTER / legacy STRATA_*)
     {
-        ScopedEnv env_noreg("STRATA_ARENA_NO_REGISTER", nullptr);
+        ScopedEnv env_noreg("ARCHI_ARENA_NO_REGISTER", nullptr);
+        ScopedEnv env_noreg_legacy("STRATA_ARENA_NO_REGISTER", nullptr);
         LocalArena la;
         CHECK(!pad::init_private(la.view(), 0, {}, ops, err), "init_private rejects 0 bytes");
 
@@ -874,14 +875,34 @@ void test_pinned_arena_driver() {
     }
 #if defined(_WIN32)
     {
+        ScopedEnv env_noreg("ARCHI_ARENA_NO_REGISTER", "1");
+        LocalArena la;
+        st.lock_calls = 0;
+        CHECK(pad::init_private(la.view(), 128 << 10, {}, ops, err), "ARCHI_ARENA_NO_REGISTER=1 succeeds on Win32");
+        CHECK(st.lock_calls == 1 && la.registered_bytes == 0 && la.note.find("ARCHI_ARENA_NO_REGISTER") != std::string::npos,
+              "ARCHI_ARENA_NO_REGISTER skips registration and locks resident");
+        pad::teardown(la.view(), ops);
+        CHECK(la.base == nullptr, "ARCHI_ARENA_NO_REGISTER teardown unmaps");
+    }
+    {   // hidden legacy spelling still works (note text names the canonical variable)
+        ScopedEnv env_canon("ARCHI_ARENA_NO_REGISTER", nullptr);
         ScopedEnv env_noreg("STRATA_ARENA_NO_REGISTER", "1");
         LocalArena la;
         st.lock_calls = 0;
-        CHECK(pad::init_private(la.view(), 128 << 10, {}, ops, err), "STRATA_ARENA_NO_REGISTER=1 succeeds on Win32");
-        CHECK(st.lock_calls == 1 && la.registered_bytes == 0 && la.note.find("STRATA_ARENA_NO_REGISTER") != std::string::npos,
-              "STRATA_ARENA_NO_REGISTER skips registration and locks resident");
+        CHECK(pad::init_private(la.view(), 128 << 10, {}, ops, err), "legacy STRATA_ARENA_NO_REGISTER=1 succeeds on Win32");
+        CHECK(st.lock_calls == 1 && la.registered_bytes == 0 && la.note.find("ARCHI_ARENA_NO_REGISTER") != std::string::npos,
+              "legacy STRATA_ARENA_NO_REGISTER skips registration");
         pad::teardown(la.view(), ops);
-        CHECK(la.base == nullptr, "STRATA_ARENA_NO_REGISTER teardown unmaps");
+    }
+    {   // ARCHI_ARENA_NO_REGISTER=0 wins over STRATA_ARENA_NO_REGISTER=1: registration stays on
+        ScopedEnv env_canon("ARCHI_ARENA_NO_REGISTER", "0");
+        ScopedEnv env_noreg("STRATA_ARENA_NO_REGISTER", "1");
+        LocalArena la;
+        st.lock_calls = 0;
+        CHECK(pad::init_private(la.view(), 128 << 10, {64 << 10, 128 << 10}, ops, err), "ARCHI=0 overrides STRATA=1: init_private succeeds");
+        CHECK(la.registered_bytes == (128 << 10) && la.note.find("registration skipped") == std::string::npos,
+              "ARCHI_ARENA_NO_REGISTER=0 overrides STRATA_ARENA_NO_REGISTER=1");
+        pad::teardown(la.view(), ops);
     }
 #endif
 }

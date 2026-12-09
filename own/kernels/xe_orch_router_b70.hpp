@@ -1,7 +1,7 @@
 // Origin: own (ArcHitecture)
 // SPDX-License-Identifier: MIT
 // own/kernels/xe_orch_router_b70.hpp - ArcHitecture Phase 18 Batch 2C: the orchestration of src/kernels/xe/router.cpp (argument checks, the
-// STRATA_ROUTER_OWN mode, the 16 / 32-lane choice, launch) in pure MIT.  Includes only what that translation unit always had, so
+// ARCHI_ROUTER_OWN mode, the 16 / 32-lane choice, launch) in pure MIT.  Includes only what that translation unit always had, so
 // the SPIR-V of the TU does not change.  The functions take the queue the shim looked up and whether the caller gave a stream.
 #pragma once
 
@@ -35,7 +35,7 @@ inline bool overlap(const void* a, std::size_t an, const void* b, std::size_t bn
 }
 }  // namespace router_detail
 
-/// STRATA_ROUTER_OWN=N (unset or empty = 1; 0 = the engine's).  N's last digit picks the router GEMV's layout (own/kernels/router_gemv_bf16.hpp),
+/// ARCHI_ROUTER_OWN=N (unset or empty = 1; 0 = the engine's).  N's last digit picks the router GEMV's layout (own/kernels/router_gemv_bf16.hpp),
 /// its tens digit the top-10's sub-group (0: 32 lanes; 1: 16 lanes, the same bits), a hundreds digit of 1 keeps the engine's route-prior.
 inline int router_own_mode() {
     const int o = router_detail::mode_override();
@@ -90,7 +90,7 @@ inline void top10_multi(sycl::queue& q, bool has_stream, const float* logits, st
     else archi_own::router_top10<32>(q, logits, ids, weights, n_tok);
 }
 
-/// STRATA_ROUTE_PRIOR=lambda: cache-conditioned routing (an expert already in VRAM gets a `lambda` bonus on its logit for the selection).
+/// ARCHI_ROUTE_PRIOR=lambda: cache-conditioned routing (an expert already in VRAM gets a `lambda` bonus on its logit for the selection).
 inline void route_prior(sycl::queue& q, bool has_stream, const float* logits, const std::int32_t* res_layer, float lambda,
                         std::int32_t* ids, float* weights, int n_tok) {
     if (!has_stream || res_layer == nullptr) throw std::invalid_argument("route-prior requires a stream and the residency row");
@@ -98,7 +98,7 @@ inline void route_prior(sycl::queue& q, bool has_stream, const float* logits, co
     else archi_own::router_prior_top10<32>(q, logits, res_layer, lambda, ids, weights, n_tok);
 }
 
-/// STRATA_ROUTE_FUSE=1: route_prior and the doorbell in one launch.
+/// ARCHI_ROUTE_FUSE=1: route_prior and the doorbell in one launch.
 inline void prior_publish(sycl::queue& q, bool has_stream, const float* logits, const std::int32_t* res_layer, float lambda,
                           std::int32_t* ids, float* weights, int n_tok, const float* x, std::int64_t n_x, float* x_out,
                           std::int32_t* ids_out, float* weights_out, std::uint32_t* d_seq) {
@@ -113,7 +113,7 @@ inline void prior_publish(sycl::queue& q, bool has_stream, const float* logits, 
     else archi_own::router_prior_top10_publish<32>(q, a, wg);
 }
 
-/// STRATA_ROUTE_FUSE=2: one launch, one work-group a token, the last one to finish bumps the host's seq.
+/// ARCHI_ROUTE_FUSE=2: one launch, one work-group a token, the last one to finish bumps the host's seq.
 inline void prior_publish2(sycl::queue& q, bool has_stream, const float* logits, const std::int32_t* res_layer, float lambda,
                            std::int32_t* ids, float* weights, int n_tok, const float* x, std::int64_t n_x, float* x_out,
                            std::int32_t* ids_out, float* weights_out, std::uint32_t* d_seq, std::uint32_t* d_ctr) {
@@ -127,7 +127,7 @@ inline void prior_publish2(sycl::queue& q, bool has_stream, const float* logits,
     else archi_own::router_prior_top10_publish2<32>(q, a);
 }
 
-/// STRATA_ROUTE_RESIDENT (experimental, opt-in): residency-biased routing for 512 x 10; stats = 4 x uint64 on the device.
+/// ARCHI_ROUTE_RESIDENT (experimental, opt-in): residency-biased routing for 512 x 10; stats = 4 x uint64 on the device.
 inline void route_resident(sycl::queue& q, bool has_stream, const float* logits, std::int32_t* ids, float* weights,
                            const std::int32_t* res_layer, int n_tok, float margin, int rank_lo, int rank_hi,
                            unsigned long long* stats) {

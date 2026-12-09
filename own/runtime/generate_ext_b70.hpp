@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -43,19 +44,19 @@ inline std::string vram_free_note(MemInfoFn&& mem_info) {
     return buf;
 }
 
-// Lent slots are refilled with queued copies and one wait; STRATA_REFILL_BLOCKING=1 waits on each.
+// Lent slots are refilled with queued copies and one wait; ARCHI_REFILL_BLOCKING=1 waits on each.
 inline bool refill_blocking() {
-    static const bool v = std::getenv("STRATA_REFILL_BLOCKING") != nullptr;
+    static const bool v = archi::env::get("ARCHI_REFILL_BLOCKING") != nullptr;
     return v;
 }
 
-// --pipeline-windows: STRATA_PIPELINE_* test/tuning variables are read only with STRATA_PIPELINE_DEBUG=1.
+// --pipeline-windows: ARCHI_PIPELINE_* test/tuning variables are read only with ARCHI_PIPELINE_DEBUG=1.
 inline const char* pipe_dbg_env(const char* name) {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_PIPELINE_DEBUG");
+        const char* v = archi::env::get("ARCHI_PIPELINE_DEBUG");
         return v != nullptr && v[0] != 0 && v[0] != '0';
     }();
-    return on ? std::getenv(name) : nullptr;
+    return on ? archi::env::get(name) : nullptr;
 }
 
 // A blob for an asynchronous/queued copy: source pointer directly, or a copy into `tmp` for transient sources.
@@ -266,12 +267,12 @@ inline archi_own::cli_bench_diag_b70::HwBenchOps make_hw_bench_ops() {
     return o;
 }
 
-// Seed adaptive tier usage counts from prompt routing unless STRATA_USAGE_SEED=0.
+// Seed adaptive tier usage counts from prompt routing unless ARCHI_USAGE_SEED=0.
 template <class PrefillStats>
 inline void seed_usage_from_prompt(std::vector<float>& usage, const PrefillStats& ps,
                                    std::vector<int64_t>& seen, int64_t n_expert, int64_t period, double decay) {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_USAGE_SEED");
+        const char* v = archi::env::get("ARCHI_USAGE_SEED");
         return v == nullptr || *v != '0';
     }();
     archi_own::adapt_tier_b70::seed_usage_from_prompt(on, usage, ps.routed, ps.routed_k, seen, n_expert, period, decay);

@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -53,37 +54,37 @@ inline void cpu_relax() {
 // ---- 1. env switches, timing, the stage profile -----------------------------------------------------------------
 
 inline bool env_nonzero(const char* name) {   // set and a nonzero number
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v != nullptr && std::strtol(v, nullptr, 10) != 0;
 }
 inline bool env_not_zero(const char* name) {   // unset, or a nonzero number
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v == nullptr || std::strtol(v, nullptr, 10) != 0;
 }
 inline bool env_flag_or(const char* name, bool dflt) {   // a number when set, else `dflt`
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v != nullptr ? std::strtol(v, nullptr, 10) != 0 : dflt;
 }
 inline bool env_first_is(const char* name, char c) {   // set and starting with `c`
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v != nullptr && v[0] == c;
 }
 inline bool env_set_not_zero(const char* name) {   // set, nonempty, not starting with 0
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v != nullptr && *v != '\0' && *v != '0';
 }
 
-/// Phase 14 D1 (STRATA_M14_MTP_OPT, cached, default on unless "0"): the MTP draft's structural trims (the shared expert
+/// Phase 14 D1 (ARCHI_M14_MTP_OPT, cached, default on unless "0"): the MTP draft's structural trims (the shared expert
 /// on one queue, no stream_idle probe after each launch, the final sync skipped where nothing can still be in flight).
 inline bool m14_mtp_opt() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_M14_MTP_OPT");
+        const char* v = archi::env::get("ARCHI_M14_MTP_OPT");
         return v == nullptr || std::strcmp(v, "0") != 0;
     }();
     return on;
 }
 
-/// P3-1 (STRATA_DRAFT_STEP_TIMING=1): the host time of the draft call, split.  Summed over rounds, reported every 64.
+/// P3-1 (ARCHI_DRAFT_STEP_TIMING=1): the host time of the draft call, split.  Summed over rounds, reported every 64.
 struct DraftStepStats {
     long long rounds = 0, steps = 0;
     double stage = 0, round = 0, step = 0, sync = 0, total = 0, round_max = 0, step_max = 0;
@@ -107,7 +108,7 @@ inline void finish_round_stats(DraftStepStats& s, Clock::time_point sync_start, 
     s = DraftStepStats{};
 }
 
-/// P3-2 (STRATA_DRAFT_PROFILE=1): device-clock stamps on the drafter's stream inside the round and step graphs.
+/// P3-2 (ARCHI_DRAFT_PROFILE=1): device-clock stamps on the drafter's stream inside the round and step graphs.
 /// `kDpN` slots a graph (round at 0, step j at (1 + j) * kDpN); read back at the end of draft().
 inline constexpr int kDpN = 16, kDpSec = 15, kDpGraphs = 10;
 inline constexpr const char* kDpNames[kDpSec] = {"-", "copy-in", "front", "q", "attn", "o-proj", "mlp-hc", "router",
@@ -271,7 +272,7 @@ inline std::vector<int32_t> build_inverse_map(const std::vector<int32_t>& subset
     return inv;
 }
 
-/// STRATA_MTP_TOP2: the index of the runner-up of `logits[0, nv)`, -1 when there is none.
+/// ARCHI_MTP_TOP2: the index of the runner-up of `logits[0, nv)`, -1 when there is none.
 inline int64_t runner_up(const float* logits, int64_t nv) {
     int64_t b1 = -1, b2 = -1;
     for (int64_t i = 0; i < nv; ++i) {

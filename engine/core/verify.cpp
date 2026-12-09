@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "archi/core/verify.hpp"
+#include "runtime/env_b70.hpp"
 
 #include "archi/core/native_head.hpp"
 #include "archi/core/on_device.hpp"
@@ -53,12 +54,12 @@ namespace {
 constexpr float EPS = 1e-6f;
 using Clock = v19::Clock;
 double ms_since(Clock::time_point t) { return v19::ms_since(t); }
-const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
-ARCHI_ENV_CACHED(bool, skip_empty_pcie_env, vp::parse_skip_empty_pcie_env, "STRATA_VERIFY_SKIP_EMPTY_PCIE")
-ARCHI_ENV_CACHED(int, m6_wait_fuse_env, vp::parse_m6_wait_fuse_env, "STRATA_M6_WAIT_FUSE")
-ARCHI_ENV_CACHED(bool, one_token_self_commit, vp::parse_one_token_self_commit_env, "STRATA_ONE_TOKEN_COMMIT")
-ARCHI_ENV_CACHED(bool, head_mix_multi_enabled, vp::parse_head_mix_multi_env, "STRATA_HEAD_MIX_MULTI")
-ARCHI_ENV_CACHED(bool, no_batch_kv, vp::parse_no_batch_kv_env, "STRATA_NO_BATCH_KV_STEP")
+const bool g_dbg = archi::env::get("ARCHI_VERIFY_DEBUG") != nullptr;
+ARCHI_ENV_CACHED(bool, skip_empty_pcie_env, vp::parse_skip_empty_pcie_env, "ARCHI_VERIFY_SKIP_EMPTY_PCIE")
+ARCHI_ENV_CACHED(int, m6_wait_fuse_env, vp::parse_m6_wait_fuse_env, "ARCHI_M6_WAIT_FUSE")
+ARCHI_ENV_CACHED(bool, one_token_self_commit, vp::parse_one_token_self_commit_env, "ARCHI_ONE_TOKEN_COMMIT")
+ARCHI_ENV_CACHED(bool, head_mix_multi_enabled, vp::parse_head_mix_multi_env, "ARCHI_HEAD_MIX_MULTI")
+ARCHI_ENV_CACHED(bool, no_batch_kv, vp::parse_no_batch_kv_env, "ARCHI_NO_BATCH_KV_STEP")
 
 struct GpuApi {
     ARCHI_FWD_EACH(, archi::gpu, alloc_device, alloc_host, device_pointer, free, copy, graph_launch,
@@ -130,7 +131,7 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) { 
 std::atomic<const Verifier*> g_diag_verifier{nullptr};
 void diag_active_verifier(std::FILE* f) { v20::cg::with_ptr(g_diag_verifier.load(), [f](const Verifier* v) { v->diag(f); }); }
 
-ARCHI_ENV_CACHED_REF(vp::NanInjectConfig, nan_inject_cfg, vp::parse_nan_inject_list, "STRATA_NAN_INJECT")
+ARCHI_ENV_CACHED_REF(vp::NanInjectConfig, nan_inject_cfg, vp::parse_nan_inject_list, "ARCHI_NAN_INJECT")
 std::atomic<long long> g_nf_windows{0};
 bool g_commit_async = false;
 
@@ -430,7 +431,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
     return vl::sample_rows_run(S, n_vocab_, last_rows_, last_pos_b_, head_logits_, m_out_, cs_, err, Ops{this});
 }
 
-bool Verifier::nan_guard_on() { static const bool on = vp::parse_nan_guard_env(std::getenv("STRATA_NAN_GUARD")); return on; }
+bool Verifier::nan_guard_on() { static const bool on = vp::parse_nan_guard_env(archi::env::get("ARCHI_NAN_GUARD")); return on; }
 
 void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     v19::run_note_nonfinite(h_nf_, T, archi::kernels::kVerifyMaxT, archi::kernels::kNonfiniteBlocks,
@@ -448,7 +449,7 @@ bool Verifier::copy_logits(int t, float* host) const {
 }
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out, std::string& err) {
-    static const int topk = vp::parse_logpos_topk_env(std::getenv("STRATA_LOGPOS_TOPK"));
+    static const int topk = vp::parse_logpos_topk_env(archi::env::get("ARCHI_LOGPOS_TOPK"));
     struct Ops : VerOps {
         using VerOps::VerOps;
         bool has_next() const { return s->next_ != nullptr; }
@@ -463,7 +464,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
 }
 
 void Verifier::set_commit_async(bool on) {
-    g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr;
+    g_commit_async = on && archi::env::get("ARCHI_COMMIT_SYNC") == nullptr;
     vl::phase14_hooks().enable_async_commit = on;
 }
 
@@ -479,7 +480,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         void advance_ple_prev(int32_t* pp, const int32_t* lt, int nk) const { vp::advance_ple_prev(pp, lt, nk); }
         bool next_commit(int nk, std::string& e) const { return s->next_->commit(nk, e); }
     };
-    const bool ok = vl::commit_window(ctx, n_keep, v19::resolve_commit_async_flag(g_commit_async, std::getenv("STRATA_COMMIT_SYNC") != nullptr), err, Ops{this});
+    const bool ok = vl::commit_window(ctx, n_keep, v19::resolve_commit_async_flag(g_commit_async, archi::env::get("ARCHI_COMMIT_SYNC") != nullptr), err, Ops{this});
     commit_pending_ = ctx.commit_pending;
     ms_commit = ctx.ms_commit;
     return ok;

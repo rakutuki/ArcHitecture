@@ -4,7 +4,7 @@
 //
 // Independent of strata/ (no strata, sycl or ggml header).  Two parts:
 //   * CPUID probes (AVX-512 / AVX2 / AVX-VNNI / hybrid gather / brand string), one function each; the env knobs
-//     (STRATA_FORCE_AVX2, STRATA_NO_AVXVNNI, STRATA_IQ256_GATHER) are read where the engine read them.
+//     (ARCHI_FORCE_AVX2, ARCHI_NO_AVXVNNI, ARCHI_IQ256_GATHER) are read where the engine read them.
 //   * load_native_layout: native_experts.txt (v2-v5, xs1-xs2) + hadamard.txt -> a layout.  The layout and the
 //     per-layer format are template parameters (`Layout`: native, n_layers, n_expert, fmt, offset, bytes,
 //     gguf_off, gguf_file, version, max_blob, total; `Fmt`: bytes, n_embd, n_ff, gu_type, d_type, had_*,
@@ -13,6 +13,7 @@
 #pragma once
 
 #include "../runtime/ops_fwd_b70.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -79,11 +80,11 @@ inline const char* missing_text(const Avx512Bits& b, char* buf, size_t cap) {
     return buf;
 }
 
-/// The CPU and the OS run the AVX-512 kernels (F, BW, VL, VNNI, VBMI; the OS saves the state).  STRATA_FORCE_AVX2=1 / ARCHI_FORCE_AVX2=1: no.
+/// The CPU and the OS run the AVX-512 kernels (F, BW, VL, VNNI, VBMI; the OS saves the state).  ARCHI_FORCE_AVX2=1 / ARCHI_FORCE_AVX2=1: no.
 inline bool avx512_ok() {
     static const bool ok = [] {
-        if (const char* f = std::getenv("STRATA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
-        if (const char* f = std::getenv("ARCHI_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+        if (const char* f = archi::env::get("ARCHI_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+        if (const char* f = archi::env::get("ARCHI_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
         unsigned r[4] = {0, 0, 0, 0};
         cpuid_regs(0, 0, r);
         if (r[0] < 7) return false;
@@ -115,12 +116,12 @@ inline bool avx2_ok() {
 }
 
 /// AVX-VNNI (CPUID 7.1 EAX bit 4) on top of AVX2.  `build_has` is whether the build compiled those kernels.
-/// STRATA_NO_AVXVNNI=1 answers no.
+/// ARCHI_NO_AVXVNNI=1 answers no.
 inline bool avxvnni_ok(bool build_has) {
     if (!build_has) return false;
     static const bool ok = [] {
-        if (const char* e = std::getenv("STRATA_NO_AVXVNNI"); e != nullptr && e[0] == '1') return false;
-        if (const char* e = std::getenv("ARCHI_NO_AVXVNNI"); e != nullptr && e[0] == '1') return false;
+        if (const char* e = archi::env::get("ARCHI_NO_AVXVNNI"); e != nullptr && e[0] == '1') return false;
+        if (const char* e = archi::env::get("ARCHI_NO_AVXVNNI"); e != nullptr && e[0] == '1') return false;
         if (!avx2_ok()) return false;
         unsigned r[4] = {0, 0, 0, 0};
         cpuid_regs(0, 0, r);
@@ -133,10 +134,10 @@ inline bool avxvnni_ok(bool build_has) {
     return ok;
 }
 
-/// STRATA_IQ256_GATHER: -1 unset or empty, else 1 for a non-zero number and 0 for zero.
+/// ARCHI_IQ256_GATHER: -1 unset or empty, else 1 for a non-zero number and 0 for zero.
 inline int iq256_gather_setting() {
     static const int s = [] {
-        const char* v = std::getenv("STRATA_IQ256_GATHER");
+        const char* v = archi::env::get("ARCHI_IQ256_GATHER");
         if (v == nullptr || v[0] == '\0') return -1;
         return std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
     }();
@@ -212,7 +213,7 @@ inline bool split_shards(std::vector<std::string>& files) {
 }
 
 /// Reads `<pack_dir>/native_experts.txt` when it exists (else the canonical layout: `canon_blob` bytes, every
-/// layer alike).  `native_enabled`: the engine has the native kernels (STRATA_NATIVE_EXPERTS); without them a
+/// layer alike).  `native_enabled`: the engine has the native kernels (ARCHI_NATIVE_EXPERTS); without them a
 /// native pack is refused.  `Ops` (all static):
 ///   bool native_fmt(int gate_type, int down_type, int64_t H, int64_t FF, Fmt& out, std::string& err)
 ///   bool hadamard_install(bool have, const std::string& path, int64_t n_layers, std::string& err)
@@ -234,7 +235,7 @@ inline bool load_native_layout(const std::string& pack_dir, int64_t n_layers, in
         return true;
     }
     if (!native_enabled) {
-        err = "this pack has native (IQ) experts but the engine was built without STRATA_NATIVE_EXPERTS";
+        err = "this pack has native (IQ) experts but the engine was built without ARCHI_NATIVE_EXPERTS";
         return false;
     }
     L.native = true;
@@ -246,20 +247,23 @@ inline bool load_native_layout(const std::string& pack_dir, int64_t n_layers, in
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') {
             if (!line.empty() && line[0] == '#') {
-                // The version: upstream Strata's "# strata native experts vN" (v2-v4 known) or XeStrata's own
-                // "# xestrata native experts xsN" (xs1), numbered apart so neither is taken for the other.  A
-                // version this engine does not know may mean columns it would misread, so it is refused.
-                static const char up_tag[] = "# strata native experts v", xs_tag[] = "# xestrata native experts xs";
-                const bool up = line.compare(0, sizeof up_tag - 1, up_tag) == 0;
+                // The version: the canonical "# architec native experts vN" (v2-v5, same semantics as the legacy
+                // "# strata native experts vN") or the legacy "# xestrata native experts xsN" (xs1-xs2), numbered
+                // apart so neither is taken for the other.  A version this engine does not know may mean columns it
+                // would misread, so it is refused.
+                static const char arch_tag[] = "# architec native experts v", up_tag[] = "# strata native experts v",
+                                  xs_tag[] = "# xestrata native experts xs";
+                const bool arch = line.compare(0, sizeof arch_tag - 1, arch_tag) == 0;
+                const bool up = arch || line.compare(0, sizeof up_tag - 1, up_tag) == 0;
                 const bool xs = line.compare(0, sizeof xs_tag - 1, xs_tag) == 0;
                 if (up || xs) {
-                    const char* num = line.c_str() + (up ? sizeof up_tag : sizeof xs_tag) - 1;
+                    const char* num = line.c_str() + (arch ? sizeof arch_tag : up ? sizeof up_tag : sizeof xs_tag) - 1;
                     const int v = (int) std::strtol(num, nullptr, 10);
                     // xs2: xs1's lines with Hadamard-folded experts (hadamard.txt), what upstream's v5 says
                     L.version = up ? v : v >= 2 ? 5 : 4;
                     if (v > (up ? 5 : 2)) {
                         err = std::string("native_experts.txt is ") + (up ? "v" : "xs") + std::to_string(v) +
-                              "; this engine reads upstream's v2-v5 and XeStrata's xs1-xs2 (repack with this "
+                              "; this engine reads architec/strata v2-v5 and legacy xestrata xs1-xs2 (repack with this "
                               "checkout's tools/iq_pack.py)";
                         return false;
                     }

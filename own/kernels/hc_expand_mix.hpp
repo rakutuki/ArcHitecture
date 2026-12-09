@@ -43,6 +43,7 @@
 #pragma once
 
 #include "kernels/hc_mix_silu.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <sycl/sycl.hpp>
 #if defined(HCX_GRF256) && HCX_GRF256
@@ -92,10 +93,10 @@ struct hcx_kernel_name;
 template <int M, int SG, int GRF, int REGK = 0>
 struct HcxMixKernelTag;   // one kernel name per shape (REGK 1: M14 P3, the accumulators read from registers)
 
-// M14 P3: STRATA_M14_HC_READ_OPT (default on; "0" = AD-436's slotG kernel)
+// M14 P3: ARCHI_M14_HC_READ_OPT (default on; "0" = AD-436's slotG kernel)
 inline bool hcx_regk_on() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_M14_HC_READ_OPT");
+        const char* v = archi::env::get("ARCHI_M14_HC_READ_OPT");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;

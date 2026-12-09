@@ -3,7 +3,7 @@
 """Runtime Control Vector manager (Phase 27 / R2: 41-layer HC orthogonal projection, default OFF).
 
 Provides 3-layer control priority:
-  1) Environment Kill-Switch (STRATA_CVEC_ENABLE=0 / ARCHI_CVEC_ENABLE=0)
+  1) Environment Kill-Switch (ARCHI_CVEC_ENABLE=0)
   2) Per-request API override (experimental_speed_projection / cvec_scale / control_vector)
   3) CLI / JSON default config (strictly OFF by default)
 
@@ -15,15 +15,12 @@ import os
 import sys
 import threading
 
+from .env_util import is_env_disabled
+
 
 def is_kill_switched(env=None) -> bool:
-    """Layer-1 kill-switch: STRATA_CVEC_ENABLE=0|false|off|no or ARCHI_CVEC_ENABLE=0|..."""
-    src = os.environ if env is None else env
-    for key in ("STRATA_CVEC_ENABLE", "ARCHI_CVEC_ENABLE"):
-        v = src.get(key)
-        if v is not None and str(v).strip().lower() in ("0", "false", "off", "no"):
-            return True
-    return False
+    """Layer-1 kill-switch: ARCHI_CVEC_ENABLE=0|false|off|no (ARCHI_* wins over the hidden legacy fallback)."""
+    return is_env_disabled("ARCHI_CVEC_ENABLE", env)
 
 
 def _parse_bool_flag(val, name: str) -> bool:
@@ -179,7 +176,7 @@ class ControlVectorConfig:
 def control_vector_args(cfg: dict, args: list[str], env=None, cli_overrides=None) -> list[str]:
     """Expand `control_vector` config/CLI hooks into engine flags without overriding explicit args.
 
-    Respects Layer-1 Kill-Switch (STRATA_CVEC_ENABLE=0 / ARCHI_CVEC_ENABLE=0): when active,
+    Respects Layer-1 Kill-Switch (ARCHI_CVEC_ENABLE=0): when active,
     returns `args` unchanged and never appends `--control-vector*` flags.
     """
     merged_env = dict(os.environ)

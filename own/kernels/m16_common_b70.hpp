@@ -8,6 +8,7 @@
 #pragma once
 
 #include <atomic>
+#include "runtime/env_b70.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -15,21 +16,12 @@
 namespace own::m16 {
 
 inline bool read_env_default_on(const char* name) {
-#if defined(_WIN32)
-    char* buf = nullptr;
-    std::size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return true;
-    const bool on = !(buf[0] == '0' && buf[1] == '\0');
-    std::free(buf);
-    return on;
-#else
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return !(v != nullptr && v[0] == '0' && v[1] == '\0');
-#endif
 }
 
 inline bool master_own_on() {
-    static const bool on = read_env_default_on("STRATA_M16_OWN");
+    static const bool on = read_env_default_on("ARCHI_M16_OWN");
     return on;
 }
 
@@ -49,15 +41,15 @@ struct TrackSwitch {
 };
 
 // Track K1: verify_kernels / elementwise / fused_gr / native_ple_postops
-inline bool k1_own_on() { return TrackSwitch<1>::enabled("STRATA_M16_K1_OWN"); }
+inline bool k1_own_on() { return TrackSwitch<1>::enabled("ARCHI_M16_K1_OWN"); }
 inline void set_k1_override(int mode) { TrackSwitch<1>::set_override(mode); }
 
 // Track K2: qsa_prompt_attn / qsa_decode_attn / qsa_select
-inline bool k2_own_on() { return TrackSwitch<2>::enabled("STRATA_M16_K2_OWN"); }
+inline bool k2_own_on() { return TrackSwitch<2>::enabled("ARCHI_M16_K2_OWN"); }
 inline void set_k2_override(int mode) { TrackSwitch<2>::set_override(mode); }
 
 // Track K3: rope / native_qsa / kv_q4 / kv_q8 / bf16_gemv / iq_mmq_probe
-inline bool k3_own_on() { return TrackSwitch<3>::enabled("STRATA_M16_K3_OWN"); }
+inline bool k3_own_on() { return TrackSwitch<3>::enabled("ARCHI_M16_K3_OWN"); }
 inline void set_k3_override(int mode) { TrackSwitch<3>::set_override(mode); }
 
 }  // namespace own::m16

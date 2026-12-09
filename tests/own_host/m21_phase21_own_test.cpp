@@ -302,8 +302,10 @@ static void test_expert_glue_helpers() {
     CHECK(eg::env_mode_default1(kVar) == 1);
 
     // down_variant
-    const char* kDv = "STRATA_EXPERT_OWN_DOWN_VAR";
+    const char* kDv = "ARCHI_EXPERT_OWN_DOWN_VAR";
+    const char* kDvLegacy = "STRATA_EXPERT_OWN_DOWN_VAR";
     set_env(kDv, nullptr);
+    set_env(kDvLegacy, nullptr);
     const int kv = archi_own::exd_b70::kVariants;
     CHECK(kv >= 2);
     for (int v = 0; v < kv; ++v) check(eg::down_variant(v, -1) == v, "explicit variant kept");
@@ -325,6 +327,13 @@ static void test_expert_glue_helpers() {
     set_env(kDv, "");
     CHECK(eg::down_variant(-1, -1) == 0);
     set_env(kDv, nullptr);
+    // v1.2.0: hidden legacy STRATA_* fallback, and ARCHI_* precedence
+    set_env(kDvLegacy, "1");
+    CHECK(eg::down_variant(-1, -1) == 1);            // legacy used when canonical unset
+    set_env(kDv, "0");
+    CHECK(eg::down_variant(-1, -1) == 0);            // ARCHI_*=0 beats STRATA_*=1
+    set_env(kDv, nullptr);
+    set_env(kDvLegacy, nullptr);
 
     // shape_of / own_parts
     FakeLay L;

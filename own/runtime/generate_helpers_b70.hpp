@@ -13,6 +13,7 @@
 #pragma once
 
 #include "runtime/adapt_tier_b70.hpp"
+#include "runtime/env_b70.hpp"
 #include "runtime/kv_grow_b70.hpp"
 #include "runtime/watchdog_b70.hpp"
 
@@ -51,14 +52,14 @@ namespace archi_own::generate_helpers_b70 {
 // With a layer split, `host_res` holds slot numbers of WHICHEVER cache owns the layer, so the copy back reads the
 // owning card's cache on that card's stream: `locate(layer)` names them (upstream fe9c10ca: reading a later stage's
 // slot number out of the first card's cache put another expert's bytes in RAM, and the answers turned to garbage).
-// Upstream #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tier leaves an expert a helper GPU holds out of the
+// Upstream #731 (opt-in, ARCHI_DISJOINT_ADAPT=1): the adaptive tier leaves an expert a helper GPU holds out of the
 // primary's promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache
 // (RemoteExperts::holds), so an expert the helper's tier swaps in or out later is followed.
 // `D`: the dispatch (remote_count, remote[i]->holds(layer, expert)).
 template <class D>
 bool helper_holds(const D& d, int64_t layer, int32_t expert) {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_DISJOINT_ADAPT");
+        const char* v = archi::env::get("ARCHI_DISJOINT_ADAPT");
         return v != nullptr && std::strtol(v, nullptr, 10) != 0;
     }();
     if (!on) return false;
@@ -282,7 +283,7 @@ bool load_control_vectors(const Opts& o, const Geo& g, std::string& summary, uin
     return true;
 }
 
-/// The prompt path's share for a helper GPU: rows of a chunk's experts it computes, from STRATA_PREFILL_HELPER_ROWS or
+/// The prompt path's share for a helper GPU: rows of a chunk's experts it computes, from ARCHI_PREFILL_HELPER_ROWS or
 /// from the two links' speeds (`links`: each GPU's last PCIe reading).  `Ops` (static): `native_layers(n)` (false when
 /// the layout is not a native one), `blob_bytes(layer)`, `current_device()`, `kH` (the hidden width of the rows).
 template <class Ops, class Prefill, class Helper>
@@ -291,7 +292,7 @@ void attach_prompt_helper(Prefill& sp, Helper& helper, const char* who, const st
     if (!Ops::native_layers(n_layers)) return;
     int64_t rows = -1;
     double l0 = 0, lh = 0;
-    if (const char* v = std::getenv("STRATA_PREFILL_HELPER_ROWS")) rows = std::strtoll(v, nullptr, 10);
+    if (const char* v = archi::env::get("ARCHI_PREFILL_HELPER_ROWS")) rows = std::strtoll(v, nullptr, 10);
     if (rows < 0) {
         auto link = [&](int dev) {
             const auto it = links.find(dev);
@@ -307,7 +308,7 @@ void attach_prompt_helper(Prefill& sp, Helper& helper, const char* who, const st
     if (rows <= 0) {
         if (l0 <= 0.0 || lh <= 0.0)
             std::fprintf(stderr, "architec %s: the helper GPU takes no share of the prompt's experts%s\n", who,
-                         std::getenv("STRATA_PREFILL_HELPER_ROWS") ? " (STRATA_PREFILL_HELPER_ROWS)" : ": a link was not read");
+                         archi::env::get("ARCHI_PREFILL_HELPER_ROWS") ? " (ARCHI_PREFILL_HELPER_ROWS)" : ": a link was not read");
         return;
     }
     std::string err;
@@ -472,7 +473,7 @@ bool pcie_move_if_pays(Dispatch& d, bool overlap, const Stats& ps, const std::ve
     return kvb::pcie_move_if_pays_policy(&own_t, overlap, !ps.routed.empty() && ps.routed_k > 0, ops);
 }
 
-/// Whether the prompt path gets the CPU pool for its share (STRATA_PREFILL_CPU_SHARE, auto by default).  An explicit
+/// Whether the prompt path gets the CPU pool for its share (ARCHI_PREFILL_CPU_SHARE, auto by default).  An explicit
 /// setting is the user's: the pool is given (0 turns the share off in the prompt path), with a warning when host memory
 /// is short.  The default is not armed when the expert cache holds every expert (upstream eaaa237e, #1595: nothing
 /// streams, so nothing to take) or when the host lacks the memory for it (upstream 04dbe561: chats failed on a machine
@@ -544,13 +545,13 @@ void stall_report(std::FILE* f, uint64_t layers_during, const std::atomic<int64_
     wd::emit_stall_report(f, ops);
 }
 
-/// STRATA_TRACE=1: the VRAM left at a step of the startup (finds what fills the card after the cache is sized).
+/// ARCHI_TRACE=1: the VRAM left at a step of the startup (finds what fills the card after the cache is sized).
 /// `Ops` (static): device_sync(), last_error(), mem_info(&free, &total).
 template <class Ops>
 void mem_mark(const char* where) {
-    static const char* const env = std::getenv("STRATA_TRACE");
+    static const char* const env = archi::env::get("ARCHI_TRACE");
     if (env == nullptr) return;
-    // STRATA_TRACE=2 (upstream #2013): also wait for the device here and name the first step after which it reports
+    // ARCHI_TRACE=2 (upstream #2013): also wait for the device here and name the first step after which it reports
     // an error, so a failure that surfaces in a later, unrelated call is pinned to the step that ran the faulting work.
     // Only a diagnostic: it adds a synchronisation per mark.
     if (env[0] == '2') {
@@ -604,7 +605,7 @@ void route_stop_signals() {
     if (pthread_sigmask(SIG_BLOCK, &set, nullptr) != 0) return;
     // The GPUs' queues are drained first, for at most 5 s: on the B70 (xe driver) a copy-engine job still queued when
     // the process ended read memory the exit had unmapped (an engine memory fault, and a reset).  Of 7 engines ended
-    // as everyday use's bench ends them (the server's process group at once) 4 faulted, with STRATA_COPY_ENGINE=0 as
+    // as everyday use's bench ends them (the server's process group at once) 4 faulted, with ARCHI_COPY_ENGINE=0 as
     // well (the runtime's own copies), and none once drained, 2026-10-15.
     std::thread([set] {
         int sig = 0;

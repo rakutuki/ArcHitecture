@@ -10,6 +10,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -37,10 +38,10 @@ inline bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     return ap < bp + bn && bp < ap + an;
 }
 
-/// STRATA_FUSE_HITS (default on): the combine reads the hit table.
+/// ARCHI_FUSE_HITS (default on): the combine reads the hit table.
 inline bool fuse_hits() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_FUSE_HITS");
+        const char* v = archi::env::get("ARCHI_FUSE_HITS");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     return on;

@@ -16,6 +16,7 @@
 #pragma once
 
 #include "host_arena_pager.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -249,7 +250,7 @@ inline bool resident_pin_fits(uint64_t copy, uint64_t in_place, uint64_t headroo
                          "%.2f GiB still read from the model's files and the %.0f GiB headroom"
                        : "the %.2f GiB RAM copy stays pageable (#11): of %.2f GiB available, %.2f GiB stays beside it, "
                          "less than the %.2f GiB still read from the model's files and the %.0f GiB headroom (memory "
-                         "page-locked there faulted the GPU's copies when the files paged; STRATA_RESIDENT_PIN=1 locks it "
+                         "page-locked there faulted the GPU's copies when the files paged; ARCHI_RESIDENT_PIN=1 locks it "
                          "anyway)",
                   (double) copy / gib, (double) available / gib, (double) left / gib, (double) in_place / gib,
                   (double) headroom / gib);
@@ -278,7 +279,7 @@ inline std::string page_cache_hint(const std::string& meminfo_text) {
                   "; %.1f GiB of the RAM is file cache (earlier runs' model files, which Linux gives back on demand - "
                   "'free' showing little is normal). If the start still fails, free it with: "
                   "sync; echo 1 | sudo tee /proc/sys/vm/drop_caches   (or start the server with "
-                  "STRATA_DROP_CACHE_ON_EXIT=1 so it releases its model files when it stops)",
+                  "ARCHI_DROP_CACHE_ON_EXIT=1 so it releases its model files when it stops)",
                   (double) cache / 1073741824.0);
     return msg;
 }
@@ -469,10 +470,10 @@ struct SplitRefineState {
 };
 
 /// Checks the decode's own pool calls against the start-up CPU times and rescales them (three updates at most,
-/// up to 8x an update).  STRATA_PCIE_SPLIT_REFINE=0 keeps the start-up times.
+/// up to 8x an update).  ARCHI_PCIE_SPLIT_REFINE=0 keeps the start-up times.
 inline void refine_split(SplitRefineState& r, PcieSplitTimes& t, bool both, int experts, double ms) {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_PCIE_SPLIT_REFINE");
+        const char* v = archi::env::get("ARCHI_PCIE_SPLIT_REFINE");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     if (!on || r.updates >= 3) return;
@@ -1324,7 +1325,7 @@ struct HostMemOps {
     void (*stall_hook)(void* ctx) = nullptr;                                   ///< before an abort on corrupt residency
 };
 
-/// STRATA_EXCHANGE_ROTATE's ownership table (the engine's ExchangeStorage) behind function pointers.
+/// ARCHI_EXCHANGE_ROTATE's ownership table (the engine's ExchangeStorage) behind function pointers.
 struct RotationOps {
     void* ctx = nullptr;
     bool (*active)(void* ctx) = nullptr;
@@ -1457,7 +1458,7 @@ public:
     int64_t ram_adapts() const { return ram_adapts_; }
 
     /// Host room for `n` evicted blobs (page-locked when possible).  Idempotent for the same or a smaller `n`.
-    /// `rotate_requested`: STRATA_EXCHANGE_ROTATE=1 (the owner reads the environment).
+    /// `rotate_requested`: ARCHI_EXCHANGE_ROTATE=1 (the owner reads the environment).
     bool reserve_exchanges(int64_t n, std::string& err, int64_t bounce, bool rotate_requested) {
         err.clear();
         if (n <= xstage_cap_) return true;
@@ -1601,7 +1602,7 @@ public:
         return n;
     }
 
-    /// STRATA_RAM_ADAPT: the copy gives `out`'s place to `in`, read from the file (`read`).  Both are experts of
+    /// ARCHI_RAM_ADAPT: the copy gives `out`'s place to `in`, read from the file (`read`).  Both are experts of
     /// `layer`; `out` is held by the copy and `in` is not; no exchange is staged; nothing may be reading `out`.
     /// A failed read leaves the copy as it was.  Not with the rotation (false, nothing changes).
     bool replace_resident(int64_t layer, int64_t in, int64_t out, ReadFn read, void* read_ctx) {

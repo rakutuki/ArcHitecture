@@ -178,7 +178,7 @@ inline const char* rope_scaling_invalid(const RopeScaling& s) {
     return nullptr;
 }
 
-/// Opt-in (STRATA_ROPE_TABLE=1, upstream e9f6bb9 / ab1c209): the rotation angles of a 64-wide rotary slice from the
+/// Opt-in (ARCHI_ROPE_TABLE=1, upstream e9f6bb9 / ab1c209): the rotation angles of a 64-wide rotary slice from the
 /// session's float64 table (build_rope_table, [max_pos][32] cos and sin in VRAM, the rope scaling inside).  Without it
 /// the kernels compute pos * pow(...) in float32 (about 0.002 rad off at 32K) as they always did.
 struct RopeTab {

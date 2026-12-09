@@ -257,7 +257,7 @@ std::vector<Src> make_sources(const Saved& s) {
 
 void test_startup_policy() {
     const std::string dev = "Intel(R) Arc(TM) Pro B70 Graphics";
-    set_env("STRATA_OWN_STARTUP_POLICY", nullptr);
+    set_env("ARCHI_OWN_STARTUP_POLICY", nullptr);
     CHECK(b70::enabled());
     CHECK(b70::is_arc_pro_b70(dev));
     CHECK(b70::is_arc_pro_b70("INTEL B70"));
@@ -296,16 +296,16 @@ void test_startup_policy() {
     CHECK(b70::graph_branch_policy(dev, false).has_value() && !*b70::graph_branch_policy(dev, false));
     CHECK(!b70::graph_branch_policy(dev, true).has_value());
     // the whole policy off
-    set_env("STRATA_OWN_STARTUP_POLICY", "0");
+    set_env("ARCHI_OWN_STARTUP_POLICY", "0");
     CHECK(!b70::enabled());
     CHECK(!b70::mmq_int8_rows_below_policy(dev, 18, 20, 2560, 640, false).has_value());
     CHECK(!b70::hc_q8_policy(dev, false, false).has_value());
     CHECK(!b70::fetch_blobs_wg_policy(dev, false).has_value());
     CHECK(!b70::graph_branch_policy(dev, false).has_value());
-    set_env("STRATA_OWN_STARTUP_POLICY", "1");
+    set_env("ARCHI_OWN_STARTUP_POLICY", "1");
     CHECK(b70::enabled());
     CHECK(b70::mmq_int8_rows_below_policy(dev, 18, 20, 2560, 640, false).has_value());
-    set_env("STRATA_OWN_STARTUP_POLICY", nullptr);
+    set_env("ARCHI_OWN_STARTUP_POLICY", nullptr);
 }
 
 // ---- B1. conversation_file_b70 -----------------------------------------------------------------------------------------
@@ -2195,17 +2195,17 @@ void test_cli() {
         CHECK(!cli::parse_i64_list("7,,8x", v, e));
     }
     CHECK(cli::kMaxPoolTasks == 4096);
-    set_env("STRATA_SPEC_COUPLED", nullptr);
+    set_env("ARCHI_SPEC_COUPLED", nullptr);
     CHECK(!cli::coupled_draft_env_default());
-    set_env("STRATA_SPEC_COUPLED", "1");
+    set_env("ARCHI_SPEC_COUPLED", "1");
     CHECK(cli::coupled_draft_env_default());
     {
         cli::Options o;   // the environment sets the start value of --coupled-draft
         CHECK(parse({"strata"}, o).status == Status::ok);
     }
-    set_env("STRATA_SPEC_COUPLED", "0");
+    set_env("ARCHI_SPEC_COUPLED", "0");
     CHECK(!cli::coupled_draft_env_default());
-    set_env("STRATA_SPEC_COUPLED", nullptr);
+    set_env("ARCHI_SPEC_COUPLED", nullptr);
 }
 
 }  // namespace

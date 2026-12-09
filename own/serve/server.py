@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -19,7 +20,8 @@ if __package__ in (None, ""):                       # allow `python own/serve/se
 from . import chat_codec as cc
 from . import control_vector as cv
 from . import lang_guard as lg
-from .engine_ipc import EngineDied, EngineStarting, StrataEngine
+from .engine_ipc import EngineDied, EngineStarting, ArchitecEngine
+from .env_util import get_env_layered
 from .vision_ipc import ResidentVision, VisionUnavailableError
 from .winjob import KeepAwake, WinJob
 
@@ -177,7 +179,30 @@ def _pct(vals, q):
     return v[min(len(v) - 1, int(round(q * (len(v) - 1))))]
 
 
+_LEGACY_MODEL_PREFIX, _CANON_MODEL_PREFIX = "xe-strata-", "architec-"
+
+
+def canonical_model_aliases(model_name):
+    """Silent backward-compat ids accepted for `model_name` (never advertised): architec-X <-> xe-strata-X."""
+    n = str(model_name or "")
+    if n.startswith(_CANON_MODEL_PREFIX):
+        return [_LEGACY_MODEL_PREFIX + n[len(_CANON_MODEL_PREFIX):]]
+    if n.startswith(_LEGACY_MODEL_PREFIX):
+        return [_CANON_MODEL_PREFIX + n[len(_LEGACY_MODEL_PREFIX):]]
+    return []
+
+
+def matches_model_id(requested, served):
+    return requested == served or requested in canonical_model_aliases(served)
+
+
 class Service:
+    def model_card(self):
+        return {"id": self.model_name, "object": "model", "owned_by": "architecture"}
+
+    def matches_model_id(self, requested):
+        return matches_model_id(requested, self.model_name)
+
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
                  reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None):
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
@@ -270,9 +295,11 @@ class Service:
             messages, images = cc.extract_messages_and_images(req)
             tools = cc.resolve_tool_choice(req.get("tools") or None, req.get("tool_choice"))
             kw = req.get("chat_template_kwargs") or {}
-            raw_prefix = req.get("strata_prefix")
+            raw_prefix = req.get("architec_prefix")
+            if raw_prefix is None:
+                raw_prefix = req.get("strata_prefix")  # hidden legacy field
             if raw_prefix is not None:
-                cc.validate_strata_prefix(raw_prefix)
+                cc.validate_architec_prefix(raw_prefix)
             tt = time.time()
             if raw_prefix is None:
                 prompt = self.tmpl.render(messages, tools, True, kw.get("enable_thinking"))
@@ -297,7 +324,7 @@ class Service:
                 ids = cc.expand_image_tokens(ids, self.tok, [])
             resolved_prefix = None
             if raw_prefix is not None:
-                resolved_prefix = cc.resolve_strata_prefix(
+                resolved_prefix = cc.resolve_architec_prefix(
                     raw_prefix, messages, tools, kw.get("enable_thinking"), ids, self.tmpl, self.tok,
                     has_images=bool(images),
                 )
@@ -307,10 +334,13 @@ class Service:
                 raise ValueError("prompt (%d tokens) exceeds context %d" % (len(ids), ctx))
             max_new = max(1, min(int(want), ctx - len(ids)) if ctx else int(want))
             sampling = {k: req.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
-                                                "frequency_penalty", "presence_penalty", "seed", "strata_checkpoint",
-                                                "logit_bias")}
+                                                "frequency_penalty", "presence_penalty", "seed", "logit_bias")}
+            ckpt = req.get("architec_checkpoint")
+            if ckpt is None:
+                ckpt = req.get("strata_checkpoint")  # hidden legacy field
+            sampling["architec_checkpoint"] = ckpt
             if resolved_prefix:
-                sampling["strata_prefix"] = resolved_prefix
+                sampling["architec_prefix"] = resolved_prefix
             lg_plan = self.lang_guard.resolve_request(req, messages, thinking, internal_keepwarm=internal_keepwarm)
             cvec_plan = self.cvec.resolve_request(
                 req, getattr(self.engine, "info", None), internal_keepwarm=internal_keepwarm
@@ -466,7 +496,7 @@ class Service:
     # ---- keepwarm -----------------------------------------------------
     def _keepwarm(self):
         req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "temperature": 0,
-               "strata_checkpoint": False}
+               "architec_checkpoint": False}
         while not self.stop_ev.wait(min(1.0, max(0.05, self.keepwarm_s / 4))):
             if not self.loaded() or self.fifo.busy() or time.time() - self.last_request_at < self.keepwarm_s:
                 continue
@@ -524,7 +554,13 @@ class Handler(BaseHTTPRequestHandler):
             ok = s.loaded()
             self._json(200, {"loaded": ok, "status": "ok" if ok else "loading"})
         elif p in ("/v1/models", "/models"):
-            self._json(200, {"object": "list", "data": [{"id": s.model_name, "object": "model", "owned_by": "architecture"}]})
+            self._json(200, {"object": "list", "data": [s.model_card()]})
+        elif p.startswith(("/v1/models/", "/models/")):
+            mid = urllib.parse.unquote(p.split("/models/", 1)[1])
+            if s.matches_model_id(mid):
+                self._json(200, s.model_card())
+            else:
+                self._json(404, {"error": {"message": "model not found: %s" % mid}})
         elif p == "/metrics":
             self._json(200, s.metrics())
         else:
@@ -648,8 +684,8 @@ class OwnServer(ThreadingHTTPServer):
         self.svc = svc
 
 
-def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None, lang_guard_mode=None, cvec_cli=None):
-    """engine_kind: "strata" and "architec" (rebrand alias) start the same StrataEngine; "mock" starts no child."""
+def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, lang_guard_mode=None, cvec_cli=None):
+    """engine_kind: "architec" (default; "strata" is a silently accepted legacy alias) starts ArchitecEngine; "mock" starts no child."""
     tdir = tokenizer or cfg.get("tokenizer")
     root = Path(__file__).resolve().parents[2]
     cwd = Path(cfg.get("cwd") or ".")
@@ -680,8 +716,8 @@ def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None, lang
     v = cfg.get("vision")
     if isinstance(v, dict) and v.get("exe") and "--vision" not in args:
         args.append("--vision")
-    eng = StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=cfg.get("env"),
-                       ready_timeout_s=float(cfg.get("ready_timeout_s", 900)), winjob=job)
+    eng = ArchitecEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=cfg.get("env"),
+                         ready_timeout_s=float(cfg.get("ready_timeout_s", 900)), winjob=job)
     vis = None
     try:
         if isinstance(v, dict) and v.get("exe"):
@@ -689,7 +725,7 @@ def build_service(cfg, engine_kind="strata", tokenizer=None, keepwarm=None, lang
                 if isinstance(p, (list, tuple)):
                     return [str(x) for x in p]
                 return str(Path(p) if os.path.isabs(str(p)) else (cwd / str(p)).resolve())
-            sync_vis = bool(cfg.get("vision_sync_startup")) or os.environ.get("STRATA_VISION_SYNC_STARTUP") == "1"
+            sync_vis = bool(cfg.get("vision_sync_startup")) or get_env_layered("ARCHI_VISION_SYNC_STARTUP", os.environ, cfg.get("env")) == "1"
             vis = ResidentVision(_vp(v["exe"]), _vp(v["mmproj"]), _vp(v["model"]), v.get("gpu"), v.get("gpu_pci"),
                                  v.get("threads"), v.get("max_tokens"), v.get("min_tokens"), env=cfg.get("env"),
                                  log=cfg.get("log"), winjob=job, async_ready=not sync_vis,
@@ -747,7 +783,8 @@ def _start_shutdown_event_watcher(srv):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="own minimal OpenAI-compatible serve layer")
-    ap.add_argument("--engine", choices=["architec", "strata", "mock"], default="strata")
+    ap.add_argument("--engine", choices=["architec", "strata", "mock"], default="architec",
+                    help="architec (default) or mock; 'strata' is accepted silently for compatibility")
     ap.add_argument("--config")
     ap.add_argument("--port", type=int)
     ap.add_argument("--host")

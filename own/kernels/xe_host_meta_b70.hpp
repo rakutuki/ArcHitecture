@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstddef>
+#include "runtime/env_b70.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -20,17 +21,17 @@ namespace own::xe_host_meta {
 // ---- env helpers (the three spellings the bridges used) -------------------------------------------------------------
 // unset or empty -> def, else atoi
 inline int env_int_or(const char* name, int def) {
-    const char* e = std::getenv(name);
+    const char* e = archi::env::get(name);
     return e != nullptr && e[0] != 0 ? std::atoi(e) : def;
 }
 // strtol != 0 (unset -> false)
 inline bool env_nonzero(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v != nullptr && std::strtol(v, nullptr, 10) != 0;
 }
 // unset or empty -> true, else first char != '0'
 inline bool env_default_on(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v == nullptr || v[0] == '\0' || v[0] != '0';
 }
 
@@ -132,17 +133,17 @@ inline std::size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
            (((std::size_t) cap * (std::size_t) (n_ff / 32) * kQ81Bytes + 255) & ~(std::size_t) 255);
 }
 
-// STRATA_EXP_MODE: unset/<0 or 8 = mode 8 allowed (upstream's modes 1-7 are gfx906's and not here)
+// ARCHI_EXP_MODE: unset/<0 or 8 = mode 8 allowed (upstream's modes 1-7 are gfx906's and not here)
 inline bool exp_mode8_env() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_EXP_MODE");
+        const char* v = archi::env::get("ARCHI_EXP_MODE");
         return v != nullptr ? (int) std::strtol(v, nullptr, 10) : -1;
     }();
     return env < 0 || env == 8;
 }
 inline bool grouped_v1_env() {
     static const bool v1 = [] {
-        const char* v = std::getenv("STRATA_GROUPED_V1");
+        const char* v = archi::env::get("ARCHI_GROUPED_V1");
         return v != nullptr && v[0] == '1';
     }();
     return v1;
@@ -208,23 +209,23 @@ inline std::size_t iq_mmq_act_bytes(int64_t rows, int64_t cols) { return (std::s
 inline bool int8_xmx_dim_ok(std::size_t size, std::size_t max_size, std::size_t want) {
     return size == want || (size == 0 && max_size >= want);
 }
-// STRATA_NO_XMX=1 -> shape 0 (the strtol != 0 spelling)
-inline bool no_xmx_env() { return env_nonzero("STRATA_NO_XMX"); }
+// ARCHI_NO_XMX=1 -> shape 0 (the strtol != 0 spelling)
+inline bool no_xmx_env() { return env_nonzero("ARCHI_NO_XMX"); }
 inline bool force_probe_kernel_env() {
-    const char* fp = std::getenv("STRATA_FORCE_PROBE_KERNEL");
+    const char* fp = archi::env::get("ARCHI_FORCE_PROBE_KERNEL");
     return fp != nullptr && fp[0] == '1' && fp[1] == '\0';
 }
 
-// STRATA_IQ_MMQ_OWN / _OWN_VAR with the prof override (mode >= 0 takes precedence), read at each call
+// ARCHI_IQ_MMQ_OWN / _OWN_VAR with the prof override (mode >= 0 takes precedence), read at each call
 struct MmqOverride {
     int mode = -1, var = 0;
     bool own_env() const {
         if (mode >= 0) return mode != 0;
-        return env_int_or("STRATA_IQ_MMQ_OWN", 1) != 0;
+        return env_int_or("ARCHI_IQ_MMQ_OWN", 1) != 0;
     }
     int own_var(int n_variants) const {
         int v = var;
-        if (mode < 0) v = env_int_or("STRATA_IQ_MMQ_OWN_VAR", 0);
+        if (mode < 0) v = env_int_or("ARCHI_IQ_MMQ_OWN_VAR", 0);
         return v < 0 ? 0 : v > n_variants - 1 ? n_variants - 1 : v;
     }
 };
@@ -293,30 +294,30 @@ inline std::size_t mmvq_weight_bytes(int t, int n_in, int n_out) {
     return row_bytes * std::size_t(n_out);
 }
 
-// STRATA_MMVQ_OWN / _OWN_VAR with native_mmvq_prof_override (>= 0 takes precedence), read at each call
+// ARCHI_MMVQ_OWN / _OWN_VAR with native_mmvq_prof_override (>= 0 takes precedence), read at each call
 struct MmvqOverride {
     int own = -1, var = -1;
     bool own_on() const {
         if (own >= 0) return own != 0;
-        return env_int_or("STRATA_MMVQ_OWN", 1) != 0;
+        return env_int_or("ARCHI_MMVQ_OWN", 1) != 0;
     }
     int own_var(int n_variants) const {
         int v = var;
-        if (v < 0) v = env_int_or("STRATA_MMVQ_OWN_VAR", 0);
+        if (v < 0) v = env_int_or("ARCHI_MMVQ_OWN_VAR", 0);
         return v >= 0 && v < n_variants ? v : 0;
     }
 };
 
 // ---- matrix_report.cpp ----------------------------------------------------------------------------------------------
 inline bool no_bf16_mma_env() {
-    static const bool v = env_nonzero("STRATA_NO_BF16_MMA");
+    static const bool v = env_nonzero("ARCHI_NO_BF16_MMA");
     return v;
 }
 inline bool no_int8_mma_env() {
-    static const bool v = env_nonzero("STRATA_NO_INT8_MMA");
+    static const bool v = env_nonzero("ARCHI_NO_INT8_MMA");
     return v;
 }
-// a combination with a bf16 / int8 operand is hidden when its STRATA_NO_* switch is set
+// a combination with a bf16 / int8 operand is hidden when its ARCHI_NO_* switch is set
 inline bool matrix_combination_hidden(bool has_bf16, bool has_int8) {
     return (has_bf16 && no_bf16_mma_env()) || (has_int8 && no_int8_mma_env());
 }

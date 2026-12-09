@@ -9,15 +9,16 @@
 // default).
 //
 //   * Options          the option struct, field for field and default for default the one generate.cpp had.  Its layout
-//                      does not depend on any build macro (STRATA_BUILD_PLAIN_MODELS, STRATA_MULTI_GPU, ...).
+//                      does not depend on any build macro (ARCHI_BUILD_PLAIN_MODELS, ARCHI_MULTI_GPU, ...).
 //   * print_usage      the help text, byte for byte (default stream: stderr, where usage() always wrote it).
 //   * scan_early_args  the --version / --gpu / --hw-bench / --kernel-bench scan that must run before any GPU is touched;
-//                      the caller performs the actions (print the version, set STRATA_GPU_PCI, run the bench).
+//                      the caller performs the actions (print the version, set ARCHI_GPU_PCI, run the bench).
 //   * parse_cli_args   the option loop: same options, same order of evaluation, last one wins, same messages, same exit
 //                      codes (0 for --help, 2 for every error); returns a ParseResult instead of exiting.
 #pragma once
 
 #include "runtime/serve_protocol_b70.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,18 +41,9 @@ namespace archi_own::cli {
 /// strata::kernels::cpu::ExpertPool::kMaxTasks (pool.hpp): the largest --pool-tasks
 inline constexpr int kMaxPoolTasks = 4096;
 
-/// strata::core::coupled_draft_env()'s start value: STRATA_SPEC_COUPLED set, non-empty and not "0"
+/// strata::core::coupled_draft_env()'s start value: ARCHI_SPEC_COUPLED set, non-empty and not "0"
 inline bool coupled_draft_env_default() {
-#if defined(_MSC_VER)
-    char* e = nullptr;
-    size_t n = 0;
-    const bool on = _dupenv_s(&e, &n, "STRATA_SPEC_COUPLED") == 0 && e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
-    std::free(e);
-    return on;
-#else
-    const char* e = std::getenv("STRATA_SPEC_COUPLED");
-    return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
-#endif
+    return archi::env::is_on("ARCHI_SPEC_COUPLED");
 }
 
 struct Options {
@@ -119,7 +111,7 @@ struct Options {
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
-    int kv_grow = -1;                  ///< the elastic K/V (--kv-grow 1, --no-kv-grow 0, STRATA_KV_GROW; -1: by the device)
+    int kv_grow = -1;                  ///< the elastic K/V (--kv-grow 1, --no-kv-grow 0, ARCHI_KV_GROW; -1: by the device)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -150,8 +142,8 @@ struct Options {
     bool graph_only = false;
     bool gpu_only_full = false;   ///< R0.3: pre + post + head, the true per-token GPU floor
     int pool_workers = 0;         ///< R2.2: 0 = "all physical cores minus the host's"; >0 overrides
-    std::string pool_cores;       ///< --pool-cores / STRATA_POOL_CORES (experimental): the workers' logical processors
-    /// --aux-cpus off|auto|LIST (STRATA_AUX_CPUS): where the non-pool, non-host threads run (strata/platform/aux_cpus.hpp)
+    std::string pool_cores;       ///< --pool-cores / ARCHI_POOL_CORES (experimental): the workers' logical processors
+    /// --aux-cpus off|auto|LIST (ARCHI_AUX_CPUS): where the non-pool, non-host threads run (strata/platform/aux_cpus.hpp)
     std::string aux_cpus;
     int pool_tasks = 0;           ///< Batched CPU expert tasks per phase; 0 keeps the existing policy
     /// R2.2's first half, as an A/B arm.  **ON by default**, because the measurement that justifies it is the
@@ -166,7 +158,7 @@ struct Options {
     /// the RAM tier page-locked and mapped, so the prompt path copies its experts by DMA (--resident-experts and
     /// --resident-budget-gib, as upstream: pageable, the RTX 4070 read UD-Q4_K_XL's 32K prompt with every expert
     /// staged by the CPU), when the RAM beside it holds what is still read from the files (#11);
-    /// STRATA_RESIDENT_PIN=0 keeps it pageable, 1 locks it whatever the RAM
+    /// ARCHI_RESIDENT_PIN=0 keeps it pageable, 1 locks it whatever the RAM
     bool resident_pin = false;
     std::string shared_expert_arena;
     bool coupled_draft = coupled_draft_env_default();
@@ -343,7 +335,7 @@ struct Options {
     /// (drop_superseded) after writing the same bytes once more, so on a long single conversation every turn pays a
     /// whole-snapshot copy for nothing.  0 = park every turn, as before.
     int64_t conversation_cache_park_gain = 0;
-    /// --memory-limit-mib N / STRATA_MEMORY_LIMIT_MIB: the total RAM this engine's container or cgroup may use, for a
+    /// --memory-limit-mib N / ARCHI_MEMORY_LIMIT_MIB: the total RAM this engine's container or cgroup may use, for a
     /// container that cannot see its real limit (0 or unset = none; the flag wins over the variable)
     int64_t memory_limit_mib = -1;
     /// --serve SAVE: disk space a session file must leave free where it is written (MiB; 0 = no check)
@@ -420,7 +412,7 @@ inline void print_usage(std::FILE* out = stderr) {
                  "  --kv fp16|int8       KV storage (plan v0.3 P7): int8 codes + fp16 scale per 64 values, half the\n"
                  "                       VRAM; default fp16 until gate G-C accepts int8\n"
                  "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
-                 "                       slightly lower precision (see Strata's bench/results/2026-09-27-kv-q4)\n"
+                 "                       slightly lower precision\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
@@ -428,7 +420,7 @@ inline void print_usage(std::FILE* out = stderr) {
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
-                 "                       --expert-profile; STRATA_KV_GROW=1/0 also). --no-kv-grow: the whole\n"
+                 "                       --expert-profile; ARCHI_KV_GROW=1/0 also). --no-kv-grow: the whole\n"
                  "                       --max-context allocated at start. Default: on where the device maps virtual\n"
                  "                       memory in pages of 2 MiB or more and the setup allows it\n"
                  "  --stream-token       enqueue token work on the session stream (experimental)\n"
@@ -478,7 +470,7 @@ inline void print_usage(std::FILE* out = stderr) {
                  "  --no-capture         run the layers directly instead of replaying graphs\n"
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
-                 "  --vision             --serve takes images too (GENI requests; embeddings from strata-vision)\n"
+                 "  --vision             --serve takes images too (GENI requests; embeddings from architec-vision)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default 0 = off)\n"
@@ -486,7 +478,7 @@ inline void print_usage(std::FILE* out = stderr) {
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
                  "                       --memory-limit-mib) when parking, saving or restoring a session (default 2560)\n"
                  "  --memory-limit-mib N  --serve: the total RAM (MiB) this engine's container or cgroup may use, when\n"
-                 "                       the container cannot see its real limit (also STRATA_MEMORY_LIMIT_MIB; the flag\n"
+                 "                       the container cannot see its real limit (also ARCHI_MEMORY_LIMIT_MIB; the flag\n"
                  "                       wins; 0 = none). Parking and session save/restore keep their floor under it\n"
                  "  --conversation-cache-min-tokens N  --serve: park only conversations of at least N tokens, so\n"
                  "                       short side requests do not take the slots a long one needs (default 0 = park any)\n"
@@ -590,14 +582,14 @@ inline void print_usage(std::FILE* out = stderr) {
                  "  --expert-cache-remote-placement stripe|layer  distribute expert ranks or whole\n"
                  "                       layers across CUDA1..3 (default: stripe)\n"
                  "  --batch-mtp / --no-batch-mtp  --batch with --mtp: each slot also verifies one MTP proposal a\n"
-                 "                       window (default on where it applies; STRATA_BATCH_MTP=1/0 too); ~50 MiB a\n"
+                 "                       window (default on where it applies; ARCHI_BATCH_MTP=1/0 too); ~50 MiB a\n"
                  "                       slot; on a layer split the slot drafters sit on the last GPU (not with\n"
                  "                       --batch-groups)\n"
                  "  --batch N, --slots N --serve: up to N conversations decoded together, one token each per batch\n"
                  "                       window (2..8; a count that cannot run is a warning and fewer slots or none)\n"
                  "  --layer-split K[,K2..]|auto  --serve: the next GPU runs layers from K on (docs/MULTIGPU.md);\n"
                  "                       auto chooses K from what this PC measures, before loading\n"
-                 "  --gpu ADDR           the GPU by PCI address (domain:bus:device.function), as STRATA_GPU_PCI\n"
+                 "  --gpu ADDR           the GPU by PCI address (domain:bus:device.function), as ARCHI_GPU_PCI\n"
                  "  --split-device D[,D2..]  the GPU for each split point, by engine number or PCI address\n"
                  "  --split-order auto|as-given  auto (default): --layer-split auto also chooses which of the later\n"
                  "                       GPUs runs which stage; as-given keeps the order of --split-device\n"
@@ -627,7 +619,7 @@ inline void print_usage(std::FILE* out = stderr) {
                  "                       except the one the host loop spins on.  A sweep is how the pool's\n"
                  "                       deviation from `cpu_s2` is attributed.\n"
                  "  --pool-cores LIST    (experimental) Pin the CPU expert workers to exactly these logical processors,\n"
-                 "                       in this order (0,2,4,6 or 2-14:2; also STRATA_POOL_CORES).  The worker count is\n"
+                 "                       in this order (0,2,4,6 or 2-14:2; also ARCHI_POOL_CORES).  The worker count is\n"
                  "                       the list's length unless --pool-workers says otherwise.  Default: one worker\n"
                  "                       per physical core.\n"
                  "  --aux-cpus SET       Where the threads that are neither pool workers nor the host thread run (the\n"
@@ -636,7 +628,7 @@ inline void print_usage(std::FILE* out = stderr) {
                  "                       core, then physical cores with no worker; never a CPU that shares a core with a\n"
                  "                       worker; nothing is done when none is spare) or a CPU list such as 24,26 (Linux; the\n"
                  "                       host's and the workers' CPUs are dropped from it).  Moves threads only, never a\n"
-                 "                       result.  STRATA_AUX_CPUS sets it too; a request's strata_tune aux_cpus=0|1 beats it.\n"
+                 "                       result.  ARCHI_AUX_CPUS sets it too.\n"
                  "  --pool-tasks N       Batched CPU expert tasks per GU/Down phase (0..4096). Default 0 =\n"
                  "                       3 per participating thread; positive counts are capped by row count.\n"
                  "  --mmap-experts       the low-RAM mode: the experts from the files through the OS page cache\n"

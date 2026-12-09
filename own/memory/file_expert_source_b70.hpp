@@ -13,6 +13,7 @@
 // expert_source.cpp body; nothing here changes what is computed or read.
 
 #include "expert_source_b70.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -212,7 +213,7 @@ struct IoStats {
     }
 };
 
-/// The decode gate (STRATA_IO_PF_GATE): whether the decode's read-ahead and pread demand reads run.
+/// The decode gate (ARCHI_IO_PF_GATE): whether the decode's read-ahead and pread demand reads run.
 struct DecodeGate {
     bool on = false;
     double lo = 0.55, hi = 0.65, ewma = -1.0, ratio = -1.0;
@@ -234,7 +235,7 @@ struct DecodeGate {
         useful = 1.0;
         useless = false;
     }
-    /// On with io prefetch; the STRATA_IO_PF_GATE* environment values (null: unset) adjust it.
+    /// On with io prefetch; the ARCHI_IO_PF_GATE* environment values (null: unset) adjust it.
     void configure(const char* gate, const char* gate_lo, const char* gate_hi, const char* gate_useful) {
         on = true;
         if (gate != nullptr && gate[0] != '\0') on = std::strtol(gate, nullptr, 10) != 0;
@@ -939,7 +940,7 @@ inline bool pin_complement_run(Env& env, const PinArgs& a, std::string& err) {
                 for (size_t i = 0; i < offsets.size(); ++i)
                     if (offsets[i] != kNo) blobs.emplace_back(offsets[i], layer_blob_bytes[i / (size_t) n_expert]);
                 std::sort(blobs.begin(), blobs.end());
-                const char* parts_env = std::getenv("STRATA_PIN_PARTS");   // 0: one allocation or none (A/B)
+                const char* parts_env = archi::env::get("ARCHI_PIN_PARTS");   // 0: one allocation or none (A/B)
                 const int max_parts = parts_env != nullptr ? (int) std::strtol(parts_env, nullptr, 10) : 32;
                 for (int parts = 2; parts <= max_parts && chunks.empty(); ++parts) {
                     std::vector<Chunk> got;

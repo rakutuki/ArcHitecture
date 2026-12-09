@@ -326,13 +326,13 @@ void test_loader() {
 
 void test_startup_policy() {
     namespace sp = archi_own::b70_startup;
-    set_env("STRATA_OWN_STARTUP_POLICY", nullptr);
+    set_env("ARCHI_OWN_STARTUP_POLICY", nullptr);
     CHECK(sp::enabled());
-    set_env("STRATA_OWN_STARTUP_POLICY", "1");
+    set_env("ARCHI_OWN_STARTUP_POLICY", "1");
     CHECK(sp::enabled());
-    set_env("STRATA_OWN_STARTUP_POLICY", "0");
+    set_env("ARCHI_OWN_STARTUP_POLICY", "0");
     CHECK(!sp::enabled());
-    set_env("STRATA_OWN_STARTUP_POLICY", nullptr);
+    set_env("ARCHI_OWN_STARTUP_POLICY", nullptr);
 
     CHECK(sp::is_arc_pro_b70("Intel(R) Arc(TM) Pro B70 Graphics"));
     CHECK(sp::is_arc_pro_b70("INTEL ARC PRO b70"));
@@ -346,8 +346,8 @@ void test_startup_policy() {
     auto hc = sp::hc_q8_policy(b70, false, false);
     CHECK(hc && hc->use_q8 && hc->fuse_q8_1);
     CHECK(!sp::hc_q8_policy(rtx, false, false));
-    CHECK(!sp::hc_q8_policy(b70, true, false));    // STRATA_HC_Q8 set: the operator's
-    CHECK(!sp::hc_q8_policy(b70, false, true));    // STRATA_HC_Q8_FUSE set
+    CHECK(!sp::hc_q8_policy(b70, true, false));    // ARCHI_HC_Q8 set: the operator's
+    CHECK(!sp::hc_q8_policy(b70, false, true));    // ARCHI_HC_Q8_FUSE set
     CHECK(sp::fetch_blobs_wg_policy(b70, false) && *sp::fetch_blobs_wg_policy(b70, false) == 18);
     CHECK(!sp::fetch_blobs_wg_policy(b70, true));
     CHECK(!sp::fetch_blobs_wg_policy(rtx, false));
@@ -362,15 +362,15 @@ void test_startup_policy() {
     CHECK(!sp::mmq_int8_rows_below_policy(b70, 21, 23, 2560, 512, false));      // other n_ff
     CHECK(!sp::mmq_int8_rows_below_policy(b70, 10, 23, 2560, 640, false));      // Q2_K gate/up
     CHECK(!sp::mmq_int8_rows_below_policy(b70, 21, 12, 2560, 640, false));      // Q4_K down
-    CHECK(!sp::mmq_int8_rows_below_policy(b70, 21, 23, 2560, 640, true));       // STRATA_PREFILL_MMQ set
+    CHECK(!sp::mmq_int8_rows_below_policy(b70, 21, 23, 2560, 640, true));       // ARCHI_PREFILL_MMQ set
     CHECK(!sp::mmq_int8_rows_below_policy(rtx, 21, 23, 2560, 640, false));
-    // STRATA_OWN_STARTUP_POLICY=0 turns every one off
-    set_env("STRATA_OWN_STARTUP_POLICY", "0");
+    // ARCHI_OWN_STARTUP_POLICY=0 turns every one off
+    set_env("ARCHI_OWN_STARTUP_POLICY", "0");
     CHECK(!sp::hc_q8_policy(b70, false, false));
     CHECK(!sp::fetch_blobs_wg_policy(b70, false));
     CHECK(!sp::graph_branch_policy(b70, false));
     CHECK(!sp::mmq_int8_rows_below_policy(b70, 21, 23, 2560, 640, false));
-    set_env("STRATA_OWN_STARTUP_POLICY", nullptr);
+    set_env("ARCHI_OWN_STARTUP_POLICY", nullptr);
 }
 
 // ---- 3. expert_profile_io -------------------------------------------------------------------------------------------
@@ -497,7 +497,7 @@ void test_conversation_memory() {
     CHECK(cm::parse_limit_mib("", mib, err) && mib == 0);
     CHECK(cm::parse_limit_mib("0", mib, err) && mib == 0);
     CHECK(cm::parse_limit_mib("65536", mib, err) && mib == 65536);
-    CHECK(!cm::parse_limit_mib("-1", mib, err) && err.find("STRATA_MEMORY_LIMIT_MIB") != std::string::npos);
+    CHECK(!cm::parse_limit_mib("-1", mib, err) && err.find("ARCHI_MEMORY_LIMIT_MIB") != std::string::npos);
     CHECK(!cm::parse_limit_mib("12x", mib, err));
     CHECK(!cm::parse_limit_mib("abc", mib, err));
     CHECK(!cm::parse_limit_mib(" 5", mib, err));

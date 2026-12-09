@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -474,12 +475,12 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         }
         thits.d_res = d_res;
         thits.n_expert = g.n_expert;
-        // a file-backed arena (STRATA_ARENA_MMAP): the experts a GPU holds are handed back first
-        // (STRATA_ARENA_RELEASE=0 keeps them): the fill read the whole arena, and left mapped and referenced it crowds
+        // a file-backed arena (ARCHI_ARENA_MMAP): the experts a GPU holds are handed back first
+        // (ARCHI_ARENA_RELEASE=0 keeps them): the fill read the whole arena, and left mapped and referenced it crowds
         // every other allocation into swap.  The ones no GPU holds are those the CPU pool and the prompt path will
         // read: start reading them now instead of faulting them in 4 KB at a time mid-request
         {
-            static const bool keep = std::getenv("STRATA_ARENA_RELEASE") && std::getenv("STRATA_ARENA_RELEASE")[0] == '0';
+            static const bool keep = archi::env::get("ARCHI_ARENA_RELEASE") && archi::env::get("ARCHI_ARENA_RELEASE")[0] == '0';
             uint64_t released = 0;
             if (!keep)
                 for (size_t i = 0; i < host_res.size(); ++i)
@@ -507,8 +508,8 @@ inline int run_generate_tail(Vars&& tail_vars_) {
                 if (pr.first >= 0 && pr.first < g.n_layers && pr.second >= 0 && pr.second < g.n_expert) take(pr.first, pr.second);
             for (int64_t l = 0; l < g.n_layers; ++l)   // a partial profile: the rest, in layer order
                 for (int64_t e = 0; e < g.n_expert; ++e) take(l, e);
-            const char* pg = std::getenv("STRATA_ARENA_PIN_BUDGET_GIB");
-            const char* hg = std::getenv("STRATA_ARENA_OS_HEADROOM_GIB");
+            const char* pg = archi::env::get("ARCHI_ARENA_PIN_BUDGET_GIB");
+            const char* hg = archi::env::get("ARCHI_ARENA_OS_HEADROOM_GIB");
             // Phase 31b: low-RAM (<= 40 GiB) auto profile; the standard profile keeps 12/12 exactly (AD-456)
             const archi_own::LowRamProfile mem_prof = archi_own::announce_low_ram_profile();
             archi_own::host_arena_trim_mode().store(mem_prof.trim_mode, std::memory_order_relaxed);
@@ -518,8 +519,8 @@ inline int run_generate_tail(Vars&& tail_vars_) {
             uint64_t locked = 0;
             std::string summary;
             // M7-4 (A4): in --serve the pin runs on a background thread (paused while a request runs, see the busy hooks);
-            // STRATA_OWN_HOST_PIN_ASYNC=0 pins synchronously as before.  A single-shot run always pins synchronously.
-            const bool async_pin = o.serve && [] { const char* v = std::getenv("STRATA_OWN_HOST_PIN_ASYNC"); return !(v != nullptr && v[0] == '0'); }();
+            // ARCHI_OWN_HOST_PIN_ASYNC=0 pins synchronously as before.  A single-shot run always pins synchronously.
+            const bool async_pin = o.serve && [] { const char* v = archi::env::get("ARCHI_OWN_HOST_PIN_ASYNC"); return !(v != nullptr && v[0] == '0'); }();
             arena_src.apply_host_pin_budget(ranked_non_vram, (uint64_t) (std::max(0.0, budget_gib) * 1073741824.0),
                                             (uint64_t) (std::max(0.0, headroom_gib) * 1073741824.0), locked, summary, async_pin);
             std::fprintf(stderr, "architec generate: own host pin (post-prefill, %s): %s\n", async_pin ? "async" : "sync", summary.c_str());
@@ -631,13 +632,13 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     // --prefill auto: the slots a chunk of c tokens borrows, 0 when it does not fit.  At 8192-token chunks nearly
     // every expert streams anyway, so a lent slot costs little: 90% when the copies are DMA from pinned RAM (Q2_0
     // 8192 + a 384-slot ring: 1283 tok/s), 85% when host copies are the limit (lending more only streams more
-    // through them).  STRATA_PREFILL_LEND_PCT overrides (tuning).  A chunk that does not fit with the streamed ring
+    // through them).  ARCHI_PREFILL_LEND_PCT overrides (tuning).  A chunk that does not fit with the streamed ring
     // of the pinned-share rule takes a 96-slot ring instead (upstream #583): fewer chunks stream far fewer experts,
-    // and the bigger ring does not buy that back - on the B70 at STRATA_VRAM_LIMIT_MIB=8192, IQ3_S, interleaved:
+    // and the bigger ring does not buy that back - on the B70 at ARCHI_VRAM_LIMIT_MIB=8192, IQ3_S, interleaved:
     // 8K prompt 6144/default ring 532-817 tok/s, 8192/96 717-1161 (6 pairs); 32K 4096/default 565-617, 8192/96
-    // 1046-1293 (3 pairs); 4K 405-653, 283-712 (3 pairs).  STRATA_PREFILL_RING still wins.
+    // 1046-1293 (3 pairs); 4K 405-653, 283-712 (3 pairs).  ARCHI_PREFILL_RING still wins.
     auto lend_pct = [] {
-        const char* v = std::getenv("STRATA_PREFILL_LEND_PCT");
+        const char* v = archi::env::get("ARCHI_PREFILL_LEND_PCT");
         return v ? (int64_t) std::strtol(v, nullptr, 10)
                  : (int64_t) (Ops::prefill_Prefill_pinned_share() >= 0.9 ? 90 : 85);
     };
@@ -648,9 +649,9 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     // 0 = none fits.
     // #2090 (upstream 1a55fc37, 987548ce): a chunk above 8192 lends the prompt path about twice the slots of 8192, each
     // read from the RAM side during the read; with the experts read from the files the auto chunk stays at 8192 when
-    // the RAM available does not cover the extra loan.  STRATA_BIG_CHUNK=1 takes the bigger chunks anyway.
+    // the RAM available does not cover the extra loan.  ARCHI_BIG_CHUNK=1 takes the bigger chunks anyway.
     auto big_chunk_fits = [&](int64_t c) {
-        static const bool force = [] { const char* v = std::getenv("STRATA_BIG_CHUNK"); return v && v[0] == '1'; }();
+        static const bool force = [] { const char* v = archi::env::get("ARCHI_BIG_CHUNK"); return v && v[0] == '1'; }();
         if (force || srcp != &src) return true;
         core_detail_HostMemory hm;
         if (!Ops::core_detail_host_available_memory(hm) || hm.available == 0) return true;
@@ -670,7 +671,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         if (r.fits) return true;
         std::fprintf(stderr, "architec generate: prompt chunks of %lld tokens not taken: they would hold %llu MiB more "
                              "in RAM during a prompt, and %llu MiB is available for %llu MiB of resident experts plus "
-                             "that (#2090; STRATA_BIG_CHUNK=1 takes them anyway)\n", (long long) c,
+                             "that (#2090; ARCHI_BIG_CHUNK=1 takes them anyway)\n", (long long) c,
                      (unsigned long long) (r.extra >> 20), (unsigned long long) (hm.available >> 20),
                      (unsigned long long) (r.pin >> 20));
         return false;
@@ -706,7 +707,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     auto auto_slots = [&](int64_t c) -> int64_t { return archi_own::batch_sched_b70::auto_slots(lend_ops, lend_pct(), c); };
     auto plan_lend = [&](int64_t& chunk) -> int64_t {
         static const int64_t auto_max = [] {
-            const char* v = std::getenv("STRATA_PREFILL_AUTO_MAX");
+            const char* v = archi::env::get("ARCHI_PREFILL_AUTO_MAX");
             return v ? (int64_t) std::strtoll(v, nullptr, 10) : (int64_t) 32768;
         }();
         archi_own::batch_sched_b70::PlanLendConfig lend_cfg;
@@ -723,7 +724,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     // their windows, never between a prompt's chunks; not with --batch-groups (the pipelined slot groups; upstream
     // 495dc436).  The pipelined decode loop (--pipeline-windows 2) has windows in flight at
     // every tick: there the steps that overwrite something a window may still read wait for those windows (see
-    // adapt_tick); STRATA_PIPELINE_ADAPT_ASYNC=0 keeps the blocking tier beside it instead (upstream 13eee452).
+    // adapt_tick); ARCHI_PIPELINE_ADAPT_ASYNC=0 keeps the blocking tier beside it instead (upstream 13eee452).
     auto adapt_async_off = [&](const char* why) {
         if (o.adapt_async > 0)
             std::fprintf(stderr, "architec generate: --adapt-async 1 is off (%s): the blocking adaptive tier\n", why);
@@ -731,7 +732,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     };
     if (o.adapt_async) {
         static const bool pl_async = [] {
-            const char* v = std::getenv("STRATA_PIPELINE_ADAPT_ASYNC");
+            const char* v = archi::env::get("ARCHI_PIPELINE_ADAPT_ASYNC");
             return v == nullptr || (int) std::strtol(v, nullptr, 10) != 0;
         }();
         const char* why = !o.serve ? "it needs --serve"
@@ -741,7 +742,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
                         : multi_gpu && srcp == &arena_src ? "not with a layer split in the arena mode"
                         : o.pipeline_windows >= 2 && srcp == &arena_src ? "not with --pipeline-windows 2 in the arena mode"
                         : o.batch > 0 && o.batch_groups > 1 ? "not with --batch-groups (the pipelined slot groups)"
-                        : o.pipeline_windows >= 2 && !pl_async ? "not with --pipeline-windows 2 (STRATA_PIPELINE_ADAPT_ASYNC=0)"
+                        : o.pipeline_windows >= 2 && !pl_async ? "not with --pipeline-windows 2 (ARCHI_PIPELINE_ADAPT_ASYNC=0)"
                         : o.pipeline_windows >= 2 && split_devs.size() > 1
                             ? "not with --pipeline-windows 2 on three or more stages"
                         : nullptr;
@@ -786,9 +787,9 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         std::vector<std::pair<int32_t, int32_t>> other_gpus;
         for (const auto& st : stages)
             other_gpus.insert(other_gpus.end(), st->profile.begin(), st->profile.begin() + st->held);
-        // STRATA_RESIDENT_PIN=0: never page-locked, 1: always; else as the RAM allows (#11)
+        // ARCHI_RESIDENT_PIN=0: never page-locked, 1: always; else as the RAM allows (#11)
         using Pin = core_FileExpertSource_Pin;
-        const char* pin_env = std::getenv("STRATA_RESIDENT_PIN");
+        const char* pin_env = archi::env::get("ARCHI_RESIDENT_PIN");
         const Pin pin = !o.resident_pin || (pin_env != nullptr && std::strcmp(pin_env, "0") == 0) ? Pin::off
                         : pin_env != nullptr && std::strcmp(pin_env, "1") == 0 ? Pin::on
                                                                                : Pin::automatic;
@@ -805,7 +806,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
             }
             // --adapt-async: twice the exchange buffers of a round (a_cap below) - the second half bounces the copies in
             // whose source is not page-locked (an asynchronous copy instead of the driver's staged, synchronous one);
-            // STRATA_EXCHANGE_ROTATE keeps that half apart, in the largest block size (upstream fa1d1d1e)
+            // ARCHI_EXCHANGE_ROTATE keeps that half apart, in the largest block size (upstream fa1d1d1e)
             const int64_t a_round = std::min<int64_t>(o.adapt_swaps, 96);
             if (o.adapt_async && !src.reserve_exchanges(2 * a_round, err, a_round)) adapt_async_off(err.c_str());
             // pageable buffers would make every copy of a round synchronous (the driver stages them): that is the blocking

@@ -258,7 +258,7 @@ inline bool kv_layout(const KvLayerDesc& st, const KvGeomDesc& g, int64_t upto, 
     // Include the moving spare row, not only completed blocks: the checkpoint restore reconstructs that row when
     // rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / g.idx_block + 1 : 0;
-    // Format 3 identifies snapshot K8V4 only.  Rotated INT8 K/V (STRATA_KV_ROT=1) is another format (+16): its bytes
+    // Format 3 identifies snapshot K8V4 only.  Rotated INT8 K/V (ARCHI_KV_ROT=1) is another format (+16): its bytes
     // mean nothing to a state that does not rotate, so an image never restores across the two.  (Q4_0 is always
     // rotated: nothing to tell apart.)
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid ? 16 : 0;

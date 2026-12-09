@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cmath>
+#include "runtime/env_b70.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -87,7 +88,7 @@ inline void fill_table() {
 }
 
 inline int env_isa_cap() {
-    const char* e = std::getenv("STRATA_TQ_ISA");
+    const char* e = archi::env::get("ARCHI_TQ_ISA");
     if (e == nullptr || *e == 0) return 2;
     const std::string v(e);
     if (v == "scalar") return 0;
@@ -125,7 +126,7 @@ inline bool isa_ok(Isa isa, const Probe& p) {
 #endif
 }
 
-/// The best ISA this CPU runs (capped by STRATA_TQ_ISA).
+/// The best ISA this CPU runs (capped by ARCHI_TQ_ISA).
 inline Isa best_isa(const Probe& p) {
     static const Isa isa = [&p] {
         const int cap = detail::env_isa_cap();
@@ -136,10 +137,10 @@ inline Isa best_isa(const Probe& p) {
     return isa;
 }
 
-/// STRATA_NO_TQ_KERNELS=1 absent.  Every CPU runs the kernels (the scalar one on baseline x86-64).
+/// ARCHI_NO_TQ_KERNELS=1 absent.  Every CPU runs the kernels (the scalar one on baseline x86-64).
 inline bool kernels_enabled() {
     static const bool on = [] {
-        if (const char* e = std::getenv("STRATA_NO_TQ_KERNELS"); e != nullptr && std::atoi(e) != 0) return false;
+        if (const char* e = archi::env::get("ARCHI_NO_TQ_KERNELS"); e != nullptr && std::atoi(e) != 0) return false;
         return true;
     }();
     return on;

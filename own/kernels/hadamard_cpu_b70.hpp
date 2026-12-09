@@ -51,9 +51,12 @@ inline bool parse(const std::string& path, int64_t n_layers, Spec& h, std::strin
     while (std::getline(in, line)) {
         if (line.empty()) continue;
         if (line[0] == '#') {
-            static const char tag[] = "# strata hadamard v";
-            if (line.compare(0, sizeof tag - 1, tag) == 0) {
-                if (std::atoi(line.c_str() + sizeof tag - 1) != 1) {
+            // canonical "# architec hadamard v1" (v1.2.0) or the legacy "# strata hadamard v1"
+            static const char tag[] = "# architec hadamard v", legacy_tag[] = "# strata hadamard v";
+            const bool canon = line.compare(0, sizeof tag - 1, tag) == 0;
+            const bool legacy = !canon && line.compare(0, sizeof legacy_tag - 1, legacy_tag) == 0;
+            if (canon || legacy) {
+                if (std::atoi(line.c_str() + (canon ? sizeof tag : sizeof legacy_tag) - 1) != 1) {
                     err = path + ": an unknown hadamard.txt version (this engine reads v1)";
                     return false;
                 }

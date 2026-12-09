@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -33,9 +34,9 @@
 #include <utility>
 #include <vector>
 #if defined(_MSC_VER)
-#include <intrin.h>   // __cpuidex (STRATA_POOL_UMWAIT)
+#include <intrin.h>   // __cpuidex (ARCHI_POOL_UMWAIT)
 #else
-#include <cpuid.h>    // __cpuid_count (STRATA_POOL_UMWAIT)
+#include <cpuid.h>    // __cpuid_count (ARCHI_POOL_UMWAIT)
 #endif
 
 #if defined(_WIN32)
@@ -158,9 +159,9 @@ inline uint32_t begin_batch(std::atomic<uint32_t>& done, std::atomic<uint32_t>& 
     return e;
 }
 
-// STRATA_POOL_UMWAIT=<TSC cycles> (opt-in): a parked worker waits with UMONITOR/UMWAIT on the epoch's cache line
+// ARCHI_POOL_UMWAIT=<TSC cycles> (opt-in): a parked worker waits with UMONITOR/UMWAIT on the epoch's cache line
 // instead of spinning on _mm_pause.  0, unset, or a CPU without WAITPKG (CPUID.7.0:ECX bit 5): the spin, unchanged.
-// STRATA_POOL_UMWAIT_C02=1: the deeper C0.2 state; STRATA_POOL_UMWAIT_ESC=<cycles>: C0.1 first, C0.2 after.
+// ARCHI_POOL_UMWAIT_C02=1: the deeper C0.2 state; ARCHI_POOL_UMWAIT_ESC=<cycles>: C0.1 first, C0.2 after.
 inline bool cpu_waitpkg() {
     unsigned r[4] = {0, 0, 0, 0};
 #if defined(_MSC_VER)
@@ -178,24 +179,24 @@ inline bool cpu_waitpkg() {
 }
 inline uint64_t umwait_cycles() {
     static const uint64_t c = [] {
-        const char* e = std::getenv("STRATA_POOL_UMWAIT");
+        const char* e = archi::env::get("ARCHI_POOL_UMWAIT");
         if (e == nullptr || std::strtoll(e, nullptr, 10) <= 0) return (uint64_t) 0;
         if (!cpu_waitpkg()) {
-            std::fprintf(stderr, "architec: STRATA_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
+            std::fprintf(stderr, "architec: ARCHI_POOL_UMWAIT: this CPU has no WAITPKG, the workers spin\n");
             return (uint64_t) 0;
         }
-        std::fprintf(stderr, "architec: STRATA_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", std::strtoll(e, nullptr, 10));
+        std::fprintf(stderr, "architec: ARCHI_POOL_UMWAIT: parked workers wait with UMWAIT (%lld cycles)\n", std::strtoll(e, nullptr, 10));
         return (uint64_t) std::strtoll(e, nullptr, 10);
     }();
     return c;
 }
 inline unsigned umwait_state() {   // 1 = C0.1 (light), 0 = C0.2
-    static const unsigned s = [] { const char* e = std::getenv("STRATA_POOL_UMWAIT_C02"); return e && *e == '1' ? 0u : 1u; }();
+    static const unsigned s = [] { const char* e = archi::env::get("ARCHI_POOL_UMWAIT_C02"); return e && *e == '1' ? 0u : 1u; }();
     return s;
 }
 inline uint64_t umwait_escalate() {   // a park that has lasted this long is a GPU phase, where a slower wake costs little
     static const uint64_t c = [] {
-        const char* e = std::getenv("STRATA_POOL_UMWAIT_ESC");
+        const char* e = archi::env::get("ARCHI_POOL_UMWAIT_ESC");
         return e ? (uint64_t) (std::max)(0LL, std::strtoll(e, nullptr, 10)) : (uint64_t) 0;
     }();
     return c;

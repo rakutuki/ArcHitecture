@@ -134,7 +134,7 @@ inline sycl::event router_top10_generic_b70(sycl::queue& q, bool has_fp64, const
                     : detail::router_top10_t<float>(q, logits, n_tokens, n_expert, k, ids, weights, threads, nw);
 }
 
-// STRATA_ROUTE_RESIDENT: after the top-10, for the ranks lo..hi a non-resident expert is replaced by the best resident expert
+// ARCHI_ROUTE_RESIDENT: after the top-10, for the ranks lo..hi a non-resident expert is replaced by the best resident expert
 // not already picked when its logit is within `margin` of the replaced one; the weights are then the softmax of the selected
 // logits.  A sub-group a token, lane j scanning experts j, j + 32, ...: a strictly greater logit wins, the smaller expert index
 // breaks a tie, the ranks in order.  stats (device, 4 x uint64, may be null): [0] tail entries seen, [1] swaps, [2] non-resident

@@ -70,7 +70,7 @@ inline void bf16_gemv_fp32_mmvf_multi(sycl::queue& q, const float* x, std::int64
     ::own::bf16_gemv_b70::bf16_gemv_fp32_mmvf_multi_b70(q, x, ldx, w, y, ldy, n_in, n_out, n_tok);
 }
 
-/// The rows and one extra row in one launch.  `router_mode` is STRATA_ROUTER_OWN (xe_orch_router_b70.hpp's router_own_mode()); with
+/// The rows and one extra row in one launch.  `router_mode` is ARCHI_ROUTER_OWN (xe_orch_router_b70.hpp's router_own_mode()); with
 /// it set the router GEMV (own/kernels/router_gemv_bf16.hpp, the same order of sums) takes the launch.  False, launching nothing,
 /// when own/ refused the pointers or the shape: the caller then runs the two products one by one.
 inline bool bf16_gemv_fp32_mmvf_multi_aux(sycl::queue& q, int router_mode, const float* x, std::int64_t ldx, const std::uint16_t* w, float* y,

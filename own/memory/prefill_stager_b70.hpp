@@ -9,6 +9,7 @@
 #pragma once
 
 #include "pinned_copy_hook.hpp"
+#include "runtime/env_b70.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -45,7 +46,7 @@ inline constexpr bool kHaveAvx512 = false;
 
 namespace isa_detail {
 inline bool env_is_one(const char* name) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     return v != nullptr && v[0] == '1';
 }
 // CPU + OS run AVX-512F: OSXSAVE (1.0:ECX[27]), XCR0 & 0xE6 == 0xE6, AVX512F (7.0:EBX[16]).
@@ -76,10 +77,10 @@ inline bool cpu_avx512f_raw() {
 }
 }  // namespace isa_detail
 
-/// The CPU and the OS run AVX-512F.  STRATA_FORCE_AVX2=1 / ARCHI_FORCE_AVX2=1 answer false (read on every call, so a
-/// test can flip them; the CPUID part is cached).
+/// The CPU and the OS run AVX-512F.  ARCHI_FORCE_AVX2=1 (legacy STRATA_FORCE_AVX2=1 as fallback) answers false (read on
+/// every call, so a test can flip it; the CPUID part is cached).
 inline bool runtime_avx512f_ok() {
-    if (isa_detail::env_is_one("STRATA_FORCE_AVX2") || isa_detail::env_is_one("ARCHI_FORCE_AVX2")) return false;
+    if (isa_detail::env_is_one("ARCHI_FORCE_AVX2")) return false;
     static const bool hw = isa_detail::cpu_avx512f_raw();
     return hw;
 }
@@ -183,7 +184,7 @@ inline int stager_k_ring_b70(int default_k_ring, bool files) { return files ? de
 // in a fixed array it owns (RAII), so no event is allocated per chunk.
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// Pinned host allocation.  `force_pageable`: every pinned allocation is refused (STRATA_TEST_PAGEABLE).
+/// Pinned host allocation.  `force_pageable`: every pinned allocation is refused (ARCHI_TEST_PAGEABLE).
 struct HostAllocOps {
     void* ctx = nullptr;
     bool (*alloc_host)(void* ctx, void** out, size_t bytes) = nullptr;
@@ -293,13 +294,13 @@ private:
     bool live_ = false;
 };
 
-/// STRATA_HANDOFF_PIPE: rows [r0, r0 + nr) of piece i of a T-row chunk in P pieces (both sides of a hand-off).
+/// ARCHI_HANDOFF_PIPE: rows [r0, r0 + nr) of piece i of a T-row chunk in P pieces (both sides of a hand-off).
 inline void handoff_piece_b70(int64_t T, int P, int i, int64_t& r0, int64_t& nr) {
     const int64_t per = (T + P - 1) / P;
     r0 = std::min<int64_t>(T, (int64_t) i * per);
     nr = std::min<int64_t>(T, r0 + per) - r0;
 }
-/// STRATA_HANDOFF_PIPE=P: 2..pieces_max -> P, anything else (0 / 1) -> 0 (the one copy).  `env` null: `dflt`.
+/// ARCHI_HANDOFF_PIPE=P: 2..pieces_max -> P, anything else (0 / 1) -> 0 (the one copy).  `env` null: `dflt`.
 inline int handoff_pipe_pieces_b70(const char* env, int dflt, int pieces_max) {
     const int p = env ? (int) std::strtol(env, nullptr, 10) : dflt;
     return p >= 2 ? std::min(p, pieces_max) : 0;
@@ -322,7 +323,7 @@ public:
         // runs  as a worker thread's whole life, inside the engine's per-thread scope (CPU affinity, GPU)
         void (*thread_run)(void* ctx, void (*body)(void*), void* arg) = nullptr;
         void* thread_ctx = nullptr;
-        bool sleep_wait = true;                            // STRATA_STAGER_SLEEP
+        bool sleep_wait = true;                            // ARCHI_STAGER_SLEEP
     };
     int kRing = 16;
     std::atomic<bool> failed{false};

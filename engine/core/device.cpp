@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "archi/core/on_device.hpp"
+#include "runtime/env_b70.hpp"
 #include "archi/core/runtime.hpp"
 #include "archi/core/stall_hook.hpp"
 #include "runtime/sycl_device_backend_b70.hpp"
@@ -152,12 +153,12 @@ void Runtime::free(void* pointer) noexcept {
 }
 
 uint64_t vram_limit_bytes() {
-    static const uint64_t v = devrt::parse_env_mib(std::getenv("STRATA_VRAM_LIMIT_MIB"));
+    static const uint64_t v = devrt::parse_env_mib(archi::env::get("ARCHI_VRAM_LIMIT_MIB"));
     return v;
 }
 
 uint64_t max_alloc_limit_bytes() {
-    static const uint64_t v = devrt::parse_env_mib(std::getenv("STRATA_MAX_ALLOC_MIB"));
+    static const uint64_t v = devrt::parse_env_mib(archi::env::get("ARCHI_MAX_ALLOC_MIB"));
     return v;
 }
 

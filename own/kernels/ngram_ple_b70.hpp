@@ -346,7 +346,8 @@ public:
             return false;
         }
         // The table's type is looked up in the format list (ple_formats()): IQ4_NL, Q5_0, or the FP8 table as shipped: I8 bytes
-        // marked strata.ple.format = f8_e4m3 with strata.ple.scale (tools/ple_fp8_pack.py)
+        // marked architec.ple.format = f8_e4m3 with architec.ple.scale (tools/ple_fp8_pack.py); the legacy
+        // strata.ple.* keys are read when the canonical ones are absent
         const PleFormatInfo* f = ple_format_for_type(t->type_name());
         if (f == nullptr) {
             err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not " + ple_format_list();
@@ -354,10 +355,12 @@ public:
             return false;
         }
         if (f->needs_scale) {
-            const auto* fm = file_->get("strata.ple.format");
-            const auto* sc = file_->get("strata.ple.scale");
+            const auto* fm = file_->get("architec.ple.format");
+            if (fm == nullptr) fm = file_->get("strata.ple.format");
+            const auto* sc = file_->get("architec.ple.scale");
+            if (sc == nullptr) sc = file_->get("strata.ple.scale");
             if (fm == nullptr || fm->s != "f8_e4m3" || sc == nullptr || !(sc->num() > 0.0)) {
-                err = "per_layer_token_embd.weight is I8 without strata.ple.format = f8_e4m3 and a positive strata.ple.scale";
+                err = "per_layer_token_embd.weight is I8 without architec.ple.format = f8_e4m3 and a positive architec.ple.scale";
                 close();
                 return false;
             }

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "b70_startup_policy.hpp"
+#include "runtime/env_b70.hpp"
 #include "device_runtime_b70.hpp"
 
 #include <algorithm>
@@ -151,7 +152,7 @@ struct KernelPreloadOps {
             return false;
         }
     }
-    bool trace_enabled() const { return std::getenv("STRATA_TRACE") != nullptr; }
+    bool trace_enabled() const { return archi::env::get("ARCHI_TRACE") != nullptr; }
     void emit_trace(const std::string& line) const { std::fputs(line.c_str(), stderr); }
 };
 
@@ -388,7 +389,7 @@ inline CompilerWorkaroundState detect_intel_compiler_workaround() {
     static const CompilerWorkaroundState done = [] {
         CompilerWorkaroundState w;
 #if !defined(_WIN32)
-        if (std::getenv("IGC_EnableGEPSimplification") != nullptr || !detect_xe_gpu_from_xe2()) return w;
+        if (archi::env::get("IGC_EnableGEPSimplification") != nullptr || !detect_xe_gpu_from_xe2()) return w;
         void* lib = dlopen("libigc.so.2", RTLD_LAZY | RTLD_LOCAL);
         if (lib == nullptr) return w;
         devrt::IgcVersionCheck check;
@@ -408,7 +409,7 @@ inline CompilerWorkaroundState detect_intel_compiler_workaround() {
 }
 
 inline void enable_sycl_code_cache_env() {
-    if (!devrt::should_enable_sycl_cache(std::getenv("SYCL_CACHE_PERSISTENT"))) return;
+    if (!devrt::should_enable_sycl_cache(archi::env::get("SYCL_CACHE_PERSISTENT"))) return;
 #if defined(_WIN32)
     _putenv_s("SYCL_CACHE_PERSISTENT", "1");
 #else
@@ -427,7 +428,7 @@ inline void finalize_igc_workaround_warning(const CompilerWorkaroundState& w,
 }
 
 inline void apply_host_uma_limit(uint64_t& free_bytes) {
-    static const uint64_t headroom = devrt::parse_uma_headroom_bytes(std::getenv("STRATA_UMA_HEADROOM_GIB"));
+    static const uint64_t headroom = devrt::parse_uma_headroom_bytes(archi::env::get("ARCHI_UMA_HEADROOM_GIB"));
 #if defined(_WIN32)
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
@@ -470,7 +471,7 @@ inline std::string evaluate_device_unusable(const DeviceT& d,
         !why.empty()) {
         return why;
     }
-    const bool force_probe = devrt::env_flag_is_one(std::getenv("STRATA_FORCE_PROBE_KERNEL"));
+    const bool force_probe = devrt::env_flag_is_one(archi::env::get("ARCHI_FORCE_PROBE_KERNEL"));
     const bool skip_probe = skip_non_target_probe || archi_own::b70_startup::skip_probe_kernel_policy(
         ops.name(d),
         ops.is_level_zero(d),
@@ -501,10 +502,10 @@ inline std::vector<DeviceT> discover_and_select_devices(Ops&& ops) {
     const auto all_gpus = ops.list_gpus();
     const double get_dev_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enum0).count();
-    const char* pci_env = std::getenv("STRATA_GPU_PCI");
+    const char* pci_env = archi::env::get("ARCHI_GPU_PCI");
     const bool pci_filter_set = (pci_env != nullptr && *pci_env != '\0');
-    const bool force_probe = devrt::env_flag_is_one(std::getenv("STRATA_FORCE_PROBE_KERNEL"));
-    const char* env_skip_nt = std::getenv("STRATA_SKIP_NON_TARGET_PROBE");
+    const bool force_probe = devrt::env_flag_is_one(archi::env::get("ARCHI_FORCE_PROBE_KERNEL"));
+    const char* env_skip_nt = archi::env::get("ARCHI_SKIP_NON_TARGET_PROBE");
     std::string dev_detail;
     for (const auto& d : all_gpus) {
         if (!ops.is_engine_backend(d)) continue;
@@ -568,7 +569,7 @@ inline bool measure_marks_with_subchrono(int ordinal, MeasureFn&& measure_fn) {
 
 template <class NameFn, class WarmupFn, class BenchFn>
 inline bool resolve_event_mark_mode(NameFn&& device_name, WarmupFn&& warmup_barrier, BenchFn&& run_bench) {
-    if (const auto env_choice = devrt::parse_event_mark_env(std::getenv("STRATA_EVENT_MARK"))) return *env_choice;
+    if (const auto env_choice = devrt::parse_event_mark_env(archi::env::get("ARCHI_EVENT_MARK"))) return *env_choice;
     try {
         const auto dec = archi_own::b70_startup::event_mark_policy(device_name(), false);
         if (dec.has_value()) {

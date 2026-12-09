@@ -20,20 +20,21 @@
 //   gr_silu, gr_mix_r, gr_write, gr_broadcast         gr_silu_b70, gr_mix_r_b70, gr_write_b70, gr_broadcast_b70
 //   gr_write_norm_rs, gr_write_cvec_norm_rs           gr_write_norm_rs_b70, gr_write_cvec_norm_rs_b70
 //
-// Kernel names: PrefillElemB70_*.  Switch: STRATA_M12_PREFILL_ELEM_OWN (default 1 = own/, 0 = the legacy kernels), read at
+// Kernel names: PrefillElemB70_*.  Switch: ARCHI_M12_PREFILL_ELEM_OWN (default 1 = own/, 0 = the legacy kernels), read at
 // every call (a getenv is ~10 ns) so a parity program can change it in one process; a build with
-// STRATA_KEEP_LEGACY_FALLBACK=0 has no legacy kernels and prefill_elem_own_on() is always true.
+// ARCHI_KEEP_LEGACY_FALLBACK=0 has no legacy kernels and prefill_elem_own_on() is always true.
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 
-#ifndef STRATA_KEEP_LEGACY_FALLBACK
-#define STRATA_KEEP_LEGACY_FALLBACK 1
+#ifndef ARCHI_KEEP_LEGACY_FALLBACK
+#define ARCHI_KEEP_LEGACY_FALLBACK 1
 #endif
 
 namespace own::kernels::prefill_elem {
@@ -45,10 +46,10 @@ constexpr int kLR = 320;           // hc_lr
 constexpr int kWarp = 32;
 constexpr int kWg = 256;
 
-// STRATA_M12_PREFILL_ELEM_OWN: unset, empty or any value but 0 = own/'s kernels, "0" = the legacy kernels (a KEEP build only)
+// ARCHI_M12_PREFILL_ELEM_OWN: unset, empty or any value but 0 = own/'s kernels, "0" = the legacy kernels (a KEEP build only)
 inline bool prefill_elem_own_on() {
-#if STRATA_KEEP_LEGACY_FALLBACK
-    const char* v = std::getenv("STRATA_M12_PREFILL_ELEM_OWN");
+#if ARCHI_KEEP_LEGACY_FALLBACK
+    const char* v = archi::env::get("ARCHI_M12_PREFILL_ELEM_OWN");
     return !(v != nullptr && v[0] == '0');
 #else
     return true;
@@ -86,10 +87,10 @@ class PrefillElemB70_GrWriteCvecNormRs;
 class PrefillElemB70_GrWrite;
 class PrefillElemB70_GrBroadcast;
 
-// STRATA_KV_WIDE_HOST (default on): the host copy and the staging pool are written four bytes a lane.
+// ARCHI_KV_WIDE_HOST (default on): the host copy and the staging pool are written four bytes a lane.
 inline bool wide_host_env() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_KV_WIDE_HOST");
+        const char* v = archi::env::get("ARCHI_KV_WIDE_HOST");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     return on;
@@ -204,7 +205,7 @@ inline sycl::event blob_dequant_b70(sycl::queue& q, const uint8_t* blob, uint16_
 // K and V of T consecutive cells (K, V: [T, 2, 256]; positions pos0 .. pos0 + T - 1) into the paged pools: FP16
 // (k_pool / v_pool) or INT8 codes + an FP16 scale per 64 (k_q ..., sb = f16(amax / 127), q = clamp(rint(x / f32(sb)), +-127)).
 // One work-group of 64 a (token, kv head, 64-value group).  The pool page is written only when its table entry is >= 0; the
-// host copy and the staging pool (identity layout, row_id from the position) whenever given.  wide_mode: -1 = STRATA_KV_WIDE_HOST
+// host copy and the staging pool (identity layout, row_id from the position) whenever given.  wide_mode: -1 = ARCHI_KV_WIDE_HOST
 // (default on), else 0 / 1: the host / staging stores four bytes a lane, 64 contiguous bytes a group.
 // page_size must be > 0 (a position is mapped through page_table[pos / page_size]).
 inline sycl::event kv_append_b70(sycl::queue& q, const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table,

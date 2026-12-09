@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -18,24 +19,24 @@ using own::xe_host_meta::env_int_or;
 using own::xe_host_meta::env_nonzero;
 
 // ---- verify_kernels.cpp ---------------------------------------------------------------------------------------------
-// STRATA_DBG_GDN=1 (exactly a leading '1'): the n_keep bounds check kernel runs first
+// ARCHI_DBG_GDN=1 (exactly a leading '1'): the n_keep bounds check kernel runs first
 inline bool gdn_dbg_env() {
-    const char* e = std::getenv("STRATA_DBG_GDN");
+    const char* e = archi::env::get("ARCHI_DBG_GDN");
     return e && e[0] == '1';
 }
-// STRATA_GDN_COMMIT_SPLIT=0: the commit runs the window's form (unset = on)
+// ARCHI_GDN_COMMIT_SPLIT=0: the commit runs the window's form (unset = on)
 inline bool gdn_commit_split_env() {
-    const char* v = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+    const char* v = archi::env::get("ARCHI_GDN_COMMIT_SPLIT");
     return v == nullptr || std::strtol(v, nullptr, 10) != 0;
 }
 // gdn_commit_layers batches only the state-only per-layer commit: COMMIT_SPLIT=0 or DBG_GDN keep the per-layer loop
 inline bool gdn_commit_per_layer_env() {
-    const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+    const char* cs = archi::env::get("ARCHI_GDN_COMMIT_SPLIT");
     return (cs != nullptr && std::strtol(cs, nullptr, 10) == 0) || gdn_dbg_env();
 }
-// STRATA_FETCH_GROUPS > 0 pins the fetch grid; else 0 (the device default applies)
+// ARCHI_FETCH_GROUPS > 0 pins the fetch grid; else 0 (the device default applies)
 inline int fetch_groups_fixed_env() {
-    const char* v = std::getenv("STRATA_FETCH_GROUPS");
+    const char* v = archi::env::get("ARCHI_FETCH_GROUPS");
     const long f = v == nullptr ? 0 : std::strtol(v, nullptr, 10);
     return f > 0 ? (int) f : 0;
 }
@@ -45,9 +46,9 @@ inline int fetch_groups_default(unsigned max_compute_units) { return std::max(16
 constexpr std::size_t kTopPartPerRow = 32;
 inline std::size_t top_scratch_part_elems(std::size_t rows) { return rows * kTopPartPerRow; }
 inline std::size_t top_scratch_count_elems(std::size_t rows) { return rows; }
-// STRATA_TOP_PROB_SPLIT=0: one work-group a row (unset = on)
+// ARCHI_TOP_PROB_SPLIT=0: one work-group a row (unset = on)
 inline bool top_prob_split_env() {
-    const char* v = std::getenv("STRATA_TOP_PROB_SPLIT");
+    const char* v = archi::env::get("ARCHI_TOP_PROB_SPLIT");
     return v == nullptr || std::strtol(v, nullptr, 10) != 0;
 }
 // the split is for the main model's head (248,320 tokens), not for a draft head's subset (40,525)
@@ -57,11 +58,11 @@ inline bool top_prob_split_applies(bool split, int n_rows, int n_vocab, int max_
 }
 
 // ---- fused_gr.cpp ---------------------------------------------------------------------------------------------------
-// STRATA_GR_UP_OWN / STRATA_HC_DOWN_OWN: env_int_or(name, 1) (unset or empty = 1, "0" = off); the cpp keeps the test-hook override
-// STRATA_M52_OWN=0 or STRATA_DEQUANT_DENSE_OWN=0 turns the own/ dense Q8_0 -> BF16 dequantizer off
+// ARCHI_GR_UP_OWN / ARCHI_HC_DOWN_OWN: env_int_or(name, 1) (unset or empty = 1, "0" = off); the cpp keeps the test-hook override
+// ARCHI_M52_OWN=0 or ARCHI_DEQUANT_DENSE_OWN=0 turns the own/ dense Q8_0 -> BF16 dequantizer off
 inline bool dequant_dense_own_env() {
-    const char* m = std::getenv("STRATA_M52_OWN");
-    const char* e = std::getenv("STRATA_DEQUANT_DENSE_OWN");
+    const char* m = archi::env::get("ARCHI_M52_OWN");
+    const char* e = archi::env::get("ARCHI_DEQUANT_DENSE_OWN");
     return !(m != nullptr && m[0] == '0') && !(e != nullptr && e[0] == '0');
 }
 inline bool fused_gr_geometry_ok(int64_t n_embd, int64_t hc, int64_t hc_lr, int64_t N, int64_t HC, int64_t LR) {

@@ -199,6 +199,13 @@ static void test_hadamard_parse_ok() {
     // no signs line at all is legal (identity signs); a layer line may be absent (role 0)
     hb::HadamardSpecB70 g;
     CHECK(parse_text("# strata hadamard v1\nblock 2\n", 1, g, err) && g.signs.empty() && g.roles[0] == 0 && !g.gu(0));
+    // v1.2.0: canonical "# architec hadamard v1" is read the same; an unknown version is refused in both spellings
+    hb::HadamardSpecB70 a;
+    CHECK(parse_text("# architec hadamard v1\nblock 2\n", 1, a, err) && a.block == 2 && a.signs.empty() && a.roles[0] == 0);
+    hb::HadamardSpecB70 a2;
+    CHECK(parse_text("# architec hadamard v1 test\nblock 4\nlayer 0 1 1 1\n", 1, a2, err) && a2.block == 4 && a2.gu(0) && a2.down(0));
+    hb::HadamardSpecB70 a3;
+    CHECK(!parse_text("# architec hadamard v2\nblock 4\n", 1, a3, err) && has(err, "unknown hadamard.txt version"));
     // a default spec has no folded experts
     hb::HadamardSpecB70 none;
     CHECK(!none.any() && !none.gu(0) && !none.down(0));
@@ -334,6 +341,35 @@ static void test_layout_versions() {
     CHECK(!load_layout(new_pack("v5_nohad", std::string("# strata native experts v5\n") + body), 1, 1, L, err) && has(err, "hadamard.txt is missing"));
     CHECK(!load_layout(new_pack("v3_had", std::string("# strata native experts v3\n") + body, "# strata hadamard v1\nblock 4\n"), 1, 1, L, err) &&
           has(err, "the pack is inconsistent"));
+    // v1.2.0: the canonical "# architec native experts vN" header reads exactly like the legacy "# strata" one
+    CHECK(load_layout(new_pack("a_v2", std::string("# architec native experts v2\n") + body), 1, 1, L, err) && L.version == 2);
+    CHECK(load_layout(new_pack("a_v3", std::string("# architec native experts v3 (n_expert 1)\n") + body), 1, 1, L, err) && L.version == 3);
+    CHECK(load_layout(new_pack("a_v4", std::string("# architec native experts v4\n") + body), 1, 1, L, err) && L.version == 4);
+    CHECK(!load_layout(new_pack("a_v6", std::string("# architec native experts v6\n") + body), 1, 1, L, err) && has(err, "v6"));
+    CHECK(!load_layout(new_pack("a_v5_nohad", std::string("# architec native experts v5\n") + body), 1, 1, L, err) &&
+          has(err, "hadamard.txt is missing"));
+    CHECK(!load_layout(new_pack("a_v3_had", std::string("# architec native experts v3\n") + body, "# architec hadamard v1\nblock 4\n"), 1, 1, L, err) &&
+          has(err, "the pack is inconsistent"));
+    // v5 / xs1 / xs2 with a hadamard.txt in either spelling, in every header combination
+    {
+        const std::string row2 = "0 1 1 0 200\n1 1 1 800 200\n";
+        const std::string had_body = "block 4\nsigns 8 1 -1 1 1 -1 -1 1 1\nsigns 4 -1 -1 1 1\nlayer 0 1 1 1\nlayer 1 0 0 1\n";
+        const char* heads[] = {"# architec native experts v5\n", "# strata native experts v5\n", "# xestrata native experts xs2\n"};
+        const char* hads[] = {"# architec hadamard v1\n", "# strata hadamard v1\n"};
+        int n = 0;
+        for (const char* h : heads)
+            for (const char* hd : hads) {
+                FakeLayout M;
+                std::string e2;
+                const std::string pack_name = "had_combo" + std::to_string(n++);
+                const std::string had_text = std::string(hd) + had_body;
+                CHECK(load_layout(new_pack(pack_name.c_str(), std::string(h) + row2, had_text.c_str()), 2, 4, M, e2));
+                CHECK(M.version == 5 && g_had.block == 4);
+            }
+        FakeLayout X;
+        std::string e3;
+        CHECK(load_layout(new_pack("a_xs1", std::string("# xestrata native experts xs1\n") + body), 1, 1, X, e3) && X.version == 4);
+    }
 }
 
 static void test_layout_errors() {
@@ -346,7 +382,7 @@ static void test_layout_errors() {
     CHECK(!load_layout(new_pack("e_blob", "0 1 2 0 301\n"), 1, 1, L, err) && has(err, "blob is 301 B but its formats make 300"));
     CHECK(!load_layout(new_pack("e_gap", "0 1 2 0 300\n1 2 2 999 400\n"), 2, 1, L, err) && has(err, "layer 1 is missing or not contiguous"));
     CHECK(!load_layout(new_pack("e_missing", "0 1 2 0 300\n"), 2, 1, L, err) && has(err, "layer 1 is missing or not contiguous"));
-    CHECK(!load_layout(new_pack("e_nonative", "0 1 2 0 300\n"), 1, 1, L, err, false) && has(err, "without STRATA_NATIVE_EXPERTS"));
+    CHECK(!load_layout(new_pack("e_nonative", "0 1 2 0 300\n"), 1, 1, L, err, false) && has(err, "without ARCHI_NATIVE_EXPERTS"));
     // a failed load leaves the output as it was
     FakeLayout keep;
     keep.total = 77;

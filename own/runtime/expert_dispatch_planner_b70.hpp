@@ -783,7 +783,7 @@ inline void build_dispatch_multi_plan(const DispatchMultiInput& in,
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = out.distinct[(size_t) q];
             const int32_t e = in.ids[i0];
-            if (skip_d[(size_t) q]) {   // STRATA_ROUTE_TAIL_SKIP: neither copied nor computed
+            if (skip_d[(size_t) q]) {   // ARCHI_ROUTE_TAIL_SKIP: neither copied nor computed
                 for (int64_t i = i0; i < n; ++i) {
                     if (out.first_of[(size_t) i] == i0) out.kind[(size_t) i] = -2;
                 }
@@ -793,7 +793,7 @@ inline void build_dispatch_multi_plan(const DispatchMultiInput& in,
             unsigned long long ptr = 0;
             if (e >= 0 && e < in.n_expert) {
                 int32_t slot = in.host_res[(size_t) in.layer * (size_t) in.n_expert + (size_t) e];
-                if (slot < 0) slot = standin;   // STRATA_FREE_MISSES
+                if (slot < 0) slot = standin;   // ARCHI_FREE_MISSES
                 if (slot >= 0) {
                     kd = 0;
                     ptr = (unsigned long long) (in.cache_base + (in.cache_slot_off
@@ -1188,7 +1188,7 @@ inline void pool_dispatch_multi(D& d, const float* x_f, const int32_t* ids, int6
     const auto c0 = std::chrono::steady_clock::now();
     pt("begin");
     typename Ops::DecodeScope decode_scope;   // the file tier's decode gate: this thread reads for the decode
-    // zero-copy (upstream 149, STRATA_COLD_OVERLAP=4): unset, on where the source's Linux file-tier defaults apply
+    // zero-copy (upstream 149, ARCHI_COLD_OVERLAP=4): unset, on where the source's Linux file-tier defaults apply
     const int cold_env = ops.cold_env();
     d.cold_mode = cold_env >= 0 ? cold_env : (d.src->linux_file_defaults() ? 4 : 0);
     d.src->begin_layer(d.layers, ids, n_tok * k);
@@ -1211,8 +1211,8 @@ inline void pool_dispatch_multi(D& d, const float* x_f, const int32_t* ids, int6
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
-    // the verify window's copy_rows_from_mapped zeroes the rows the GPU computed itself (STRATA_DEC_BATCH, the
-    // default); STRATA_VERIFY_DEVICE_PLAN's copy_or_zero_from_mapped copies every row, so there the host still zeroes
+    // the verify window's copy_rows_from_mapped zeroes the rows the GPU computed itself (ARCHI_DEC_BATCH, the
+    // default); ARCHI_VERIFY_DEVICE_PLAN's copy_or_zero_from_mapped copies every row, so there the host still zeroes
     // them.  A layer with no row for the CPU quantizes no activation and fetches nothing (upstream a36be1db)
     const bool gpu_zeroes_hits =
         d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && ops.dec_batch() && !ops.device_plan();
@@ -1250,7 +1250,7 @@ inline void pool_dispatch_multi(D& d, const float* x_f, const int32_t* ids, int6
                 d.fail_expert = e;
                 return;
             }
-            if (kind[i] == -2) {            // STRATA_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
+            if (kind[i] == -2) {            // ARCHI_ROUTE_TAIL_SKIP: a skipped tail expert contributes zero
                 std::memset(row, 0, (size_t) ops.H() * sizeof(float));
                 ++d.tail_skipped;
                 continue;

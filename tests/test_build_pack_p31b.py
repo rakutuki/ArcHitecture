@@ -99,8 +99,8 @@ def parse_hadamard_cpp(path, n_layers):
         if not line:
             continue
         if line[0] == "#":
-            if line.startswith("# strata hadamard v"):
-                assert int(re.match(r"\d+", line[len("# strata hadamard v"):]).group()) == 1
+            if line.startswith("# architec hadamard v"):
+                assert int(re.match(r"\d+", line[len("# architec hadamard v"):]).group()) == 1
                 versioned = True
             continue
         t = line.split()
@@ -171,14 +171,14 @@ def test_gyro_m_pack_hadamard_v5(tmp_path):
     assert summ["experts_bytes"] == N_LAYERS * N_EXP * per_expert == os.path.getsize(out / "experts.bin")
     assert summ["native_experts_version"] == 5 and summ["hadamard_written"] is True
     ne = open(out / "native_experts.txt", encoding="utf-8").read().split("\n")
-    assert ne[0].startswith("# strata native experts v5: ") and "(n_expert 2, total %d)" % summ["experts_bytes"] in ne[0]
+    assert ne[0].startswith("# architec native experts v5: ") and "(n_expert 2, total %d)" % summ["experts_bytes"] in ne[0]
     cols = ne[1].split()
     assert cols[:5] == ["0", "144", "144", "0", str(per_expert)]
     assert ne[2].split()[3] == str(per_expert * N_EXP)
     hl = open(out / "hadamard.txt", encoding="utf-8", newline="").read()
     assert "\r" not in hl and hl.endswith("\n")
     lines = hl.split("\n")
-    assert lines[0] == ("# strata hadamard v1: prism.hadamard (normalized-sylvester-walsh-hadamard, "
+    assert lines[0] == ("# architec hadamard v1: prism.hadamard (normalized-sylvester-walsh-hadamard, "
                         "input-last-dimension, sign_mode explicit)")
     assert lines[1] == "block 128"
     assert lines[2].startswith("signs 640 ") and lines[3].startswith("signs 2560 ")
@@ -286,7 +286,7 @@ def test_tq_family_expert_pack_without_hadamard_is_v4(tmp_path, tid):
     assert summ["native_experts_version"] == 4 and summ["hadamard_written"] is False
     assert not (out / "hadamard.txt").exists()
     first = open(out / "native_experts.txt", encoding="utf-8").read().split("\n")
-    assert first[0].startswith("# strata native experts v4: ")
+    assert first[0].startswith("# architec native experts v4: ")
     assert first[1].split()[:3] == ["0", str(tid), str(tid)]
 
 
@@ -318,4 +318,4 @@ def test_v4_backward_compat_two_shard_iq3s(tmp_path):
     assert summ["native_experts_version"] == 4 and summ["hadamard_written"] is False
     assert not (out / "hadamard.txt").exists()
     ne = open(out / "native_experts.txt", encoding="utf-8").read().split("\n")
-    assert ne[0].startswith("# strata native experts v4: ") and len(ne[1].split()) == 8
+    assert ne[0].startswith("# architec native experts v4: ") and len(ne[1].split()) == 8

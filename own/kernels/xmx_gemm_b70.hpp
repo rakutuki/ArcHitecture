@@ -30,6 +30,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "runtime/env_b70.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
@@ -39,12 +40,12 @@
 #include <stdexcept>
 #include <type_traits>
 
-#ifndef STRATA_DEVICE_NOT_INTEL
-#define STRATA_DEVICE_NOT_INTEL 0
+#ifndef ARCHI_DEVICE_NOT_INTEL
+#define ARCHI_DEVICE_NOT_INTEL 0
 #endif
 
 // the sub-group size gemm_rows asks for (the compilers for other GPUs take 32 only; such a kernel is never launched)
-#if STRATA_DEVICE_NOT_INTEL
+#if ARCHI_DEVICE_NOT_INTEL
 #define OWN_XMX_ROWS_SG 32
 #else
 #define OWN_XMX_ROWS_SG 16
@@ -54,20 +55,20 @@ namespace own::xmx_gemm_b70 {
 
 constexpr int kVariants = 3;
 
-// M14 Track P switches (read once): STRATA_M14_HC_READ_OPT = 0 restores AD-436's EARLY-less 128x512 tile and one-sub-group
+// M14 Track P switches (read once): ARCHI_M14_HC_READ_OPT = 0 restores AD-436's EARLY-less 128x512 tile and one-sub-group
 // rows_small work-groups.
 inline bool m14_hc_read_opt() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_M14_HC_READ_OPT");
+        const char* v = archi::env::get("ARCHI_M14_HC_READ_OPT");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;
 }
-// STRATA_M14_EARLY_128X512 = 0 keeps the 128x512 tile (N <= 384) without EARLY while STRATA_M14_HC_READ_OPT stays on (m43c: EARLY may
-// hurt the 256-GRF codegen of this tile); default on when STRATA_M14_HC_READ_OPT is on.  0-ULP either way (EARLY skips unstored columns).
+// ARCHI_M14_EARLY_128X512 = 0 keeps the 128x512 tile (N <= 384) without EARLY while ARCHI_M14_HC_READ_OPT stays on (m43c: EARLY may
+// hurt the 256-GRF codegen of this tile); default on when ARCHI_M14_HC_READ_OPT is on.  0-ULP either way (EARLY skips unstored columns).
 inline bool m14_early_128x512() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_M14_EARLY_128X512");
+        const char* v = archi::env::get("ARCHI_M14_EARLY_128X512");
         return m14_hc_read_opt() && !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;
@@ -90,7 +91,7 @@ inline auto global(const E* p) {
         const_cast<E*>(p));
 }
 
-#if !defined(STRATA_DEVICE_NOT_INTEL) || !STRATA_DEVICE_NOT_INTEL
+#if !defined(ARCHI_DEVICE_NOT_INTEL) || !ARCHI_DEVICE_NOT_INTEL
 // A tile of X (gx: its global pointer): the bounds-checked load where the tile may cross the last row
 template<bool CM, typename GP, typename JM>
 inline void load_a(sycl::sub_group sg, JM& a, const GP& gx, int64_t K, int64_t T, int64_t row, int64_t k) {
@@ -198,7 +199,7 @@ struct GemmB70 {
     float* Y;
     int64_t T, N, K, ldy, nM, nN;
     void operator()(sycl::nd_item<1> it) const {
-#if STRATA_DEVICE_NOT_INTEL
+#if ARCHI_DEVICE_NOT_INTEL
         (void) it;
 #else
         const auto sg = it.get_sub_group();
@@ -223,7 +224,7 @@ struct GroupedB70 {
     const int32_t* bounds;
     int64_t w_stride, tiles_m, nN, N, K;
     void operator()(sycl::nd_item<1> it) const {
-#if STRATA_DEVICE_NOT_INTEL
+#if ARCHI_DEVICE_NOT_INTEL
         (void) it;
 #else
         const auto sg = it.get_sub_group();
@@ -366,7 +367,7 @@ struct RowsB70 {
     }
 };
 
-// M11-2 P3 (default ON; STRATA_M11_ROWS_FAST=0 restores AD-432): RowsB70 with RM rows of X per sub-group and compile-time
+// M11-2 P3 (default ON; ARCHI_M11_ROWS_FAST=0 restores AD-432): RowsB70 with RM rows of X per sub-group and compile-time
 // NN >= N outputs (N <= 16, VEC case).  W is loaded once per RM rows; each (row, output) keeps RowsB70's exact K order,
 // sycl::fma and XOR butterfly (8, 4, 2, 1): 0-ULP bit-identical to RowsB70.
 template<bool HALF, bool ACC, int RM, int NN, int SGW = 1>   // SGW: sub-groups a work-group (M14: 8)
@@ -424,7 +425,7 @@ struct RowsSmallNB70 {
 template<bool HALF, bool ACC, int RM, int NN>
 inline sycl::event rows_small_t(sycl::queue& q, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
                                 int64_t K, int64_t ldy) {
-    // M14 P3 (STRATA_M14_HC_READ_OPT, default on): 8 sub-groups (128 work-items) a work-group, each the same RM rows in the
+    // M14 P3 (ARCHI_M14_HC_READ_OPT, default on): 8 sub-groups (128 work-items) a work-group, each the same RM rows in the
     // same K order as the one-sub-group group of AD-436: 0-ULP, more resident sub-groups to hide the load latency
     if (m14_hc_read_opt()) {
         constexpr int SGW = 8;
@@ -444,7 +445,7 @@ inline bool rows_fast_on() {
     const int f = rows_fast_force();
     if (f >= 0) return f != 0;
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_M11_ROWS_FAST");
+        const char* v = archi::env::get("ARCHI_M11_ROWS_FAST");
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;

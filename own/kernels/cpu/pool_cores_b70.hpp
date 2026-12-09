@@ -40,7 +40,7 @@ inline std::string format_cpu_list(const std::vector<int>& v) {
     return s;
 }
 
-/// `--pool-cores` / STRATA_POOL_CORES: "0,2,4,6" or "2-14:2" (first-last, optional :step) or a mix, in the order given.
+/// `--pool-cores` / ARCHI_POOL_CORES: "0,2,4,6" or "2-14:2" (first-last, optional :step) or a mix, in the order given.
 /// False with a plain `err` for anything else (empty items, letters, a reversed range, a step of 0); `out` is then empty.
 /// A number that is listed twice is kept once (the second is dropped).
 inline bool parse_pool_cores(const std::string& text, std::vector<int>& out, std::string& err) {

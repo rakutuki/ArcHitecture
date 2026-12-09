@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include "runtime/env_b70.hpp"
 #include <chrono>
 #include <climits>
 #include <cstddef>
@@ -64,7 +65,7 @@ struct StagerHostBase : EventSlotPool<EventT, 256, EvOps> {
 
 inline bool aux_stager_keep_affinity() {
     static const bool keep = [] {
-        const char* v = std::getenv("STRATA_AUX_STAGER");
+        const char* v = archi::env::get("ARCHI_AUX_STAGER");
         return v != nullptr && std::strtol(v, nullptr, 10) == 0;
     }();
     return keep;
@@ -217,7 +218,7 @@ inline std::string format_experts_path(const Plan& p, const char* mmq_path_str) 
 
 inline bool handoff_pipe_worker_enabled(int pieces) {
     static const bool v = [] {
-        const char* e = std::getenv("STRATA_HANDOFF_PIPE_WORKER");
+        const char* e = archi::env::get("ARCHI_HANDOFF_PIPE_WORKER");
         return !e || std::strtol(e, nullptr, 10) != 0;
     }();
     return pieces > 0 && v;
@@ -272,19 +273,19 @@ inline void set_moe_own_override(int mode) { moe_own_override_slot() = mode; }
 inline bool moe_own_on(int bit = 31) {
     const int ovr = moe_own_override_slot();
     if (ovr >= 0) return ovr != 0;
-    const char* v = std::getenv("STRATA_PREFILL_MOE_OWN");
+    const char* v = archi::env::get("ARCHI_PREFILL_MOE_OWN");
     if (v != nullptr && v[0] != 0 && std::atoi(v) == 0) return false;
-    const char* m = std::getenv("STRATA_PREFILL_MOE_MASK");
+    const char* m = archi::env::get("ARCHI_PREFILL_MOE_MASK");
     const int mask = (m != nullptr && m[0] != 0) ? std::atoi(m) : 31;
     return (mask & bit) != 0;
 }
 
 inline bool prep_own_on(int bit) {
-    const char* m52 = std::getenv("STRATA_M52_OWN");
+    const char* m52 = archi::env::get("ARCHI_M52_OWN");
     if (m52 != nullptr && m52[0] == '0') return false;
-    const char* v = std::getenv("STRATA_PREFILL_PREP_OWN");
+    const char* v = archi::env::get("ARCHI_PREFILL_PREP_OWN");
     if (v != nullptr && v[0] != 0 && std::atoi(v) == 0) return false;
-    const char* m = std::getenv("STRATA_PREFILL_PREP_MASK");
+    const char* m = archi::env::get("ARCHI_PREFILL_PREP_MASK");
     const int mask = (m != nullptr && m[0] != 0) ? std::atoi(m) : 31;
     return (mask & bit) != 0;
 }
@@ -297,7 +298,7 @@ inline void set_gdn_own_force(int mode) { gdn_own_force_slot().store(mode); }
 
 inline int own_mode() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_PREFILL_GDN_OWN");
+        const char* v = archi::env::get("ARCHI_PREFILL_GDN_OWN");
         if (v == nullptr || v[0] == 0) return 2;
         const long m = std::strtol(v, nullptr, 10);
         return m <= 0 ? 0 : m == 2 ? 2 : 1;
@@ -313,13 +314,13 @@ inline void gdn_path_line(const char* path, const char* why) {
 }
 
 inline bool gdn_conv_serial() {
-    static const bool serial = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;
+    static const bool serial = archi::env::get("ARCHI_GDN_CONV_SERIAL") != nullptr;
     return serial;
 }
 
 inline bool gdn_conv_own_fused() {
     static const bool fused = [] {
-        const char* v = std::getenv("STRATA_GDN_CONVL2");
+        const char* v = archi::env::get("ARCHI_GDN_CONVL2");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
     return fused;
@@ -327,13 +328,13 @@ inline bool gdn_conv_own_fused() {
 
 template <class EuSimdOkFn, class BuildableFn>
 inline bool gdn_lane_ok(bool keep_legacy_fallback, EuSimdOkFn&& eu_simd_ge16, BuildableFn&& buildable) {
-    const char* v = std::getenv("STRATA_GDN_REC_LANE");
+    const char* v = archi::env::get("ARCHI_GDN_REC_LANE");
     if (v != nullptr && v[0] == '0') return false;
     if (!eu_simd_ge16()) return false;
     if (buildable()) return true;
     if (!keep_legacy_fallback) {
         std::fprintf(stderr, "architec: the GPU does not build the DeltaNet recurrence with the large register file: the prompt "
-                             "path has no work-group kernel (STRATA_KEEP_LEGACY_FALLBACK=0)\n");
+                             "path has no work-group kernel (ARCHI_KEEP_LEGACY_FALLBACK=0)\n");
     }
     return false;
 }
@@ -371,7 +372,7 @@ inline int gdn_recurrence_dispatch(bool lane_ok, bool has_y16, bool has_y, Ops&&
             return -3;
         }
     } else if constexpr (KeepLegacy) {
-        gdn_path_line("engine", gdn_own_force_slot().load() == 0 ? "forced off" : "STRATA_PREFILL_GDN_OWN=0");
+        gdn_path_line("engine", gdn_own_force_slot().load() == 0 ? "forced off" : "ARCHI_PREFILL_GDN_OWN=0");
     }
     if constexpr (KeepLegacy) {
         ops.legacy_rec();

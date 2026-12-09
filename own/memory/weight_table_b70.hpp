@@ -20,10 +20,10 @@
 //      on.  Before the buffers are freed, and before load() returns - on BOTH the normal and every error path (an
 //      RAII guard) - both events are waited on and the stream and the device are synchronised, so every byte (the
 //      BF16 hc weights NativeDense quantizes next, in particular) is visible when the caller continues.
-//      STRATA_OWN_WEIGHT_ASYNC=0 selects the old synchronous copy; a missing async / event op does so on its own.
+//      ARCHI_OWN_WEIGHT_ASYNC=0 selects the old synchronous copy; a missing async / event op does so on its own.
 //
 // M7-6 (A3) - parallel read + convert (Windows).  With the async ops, >= 32 MiB of resident source and
-//      STRATA_OWN_WEIGHT_PARALLEL != 0, the load first tries a pipeline: the rows are cut into 4 MiB chunk jobs (same
+//      ARCHI_OWN_WEIGHT_PARALLEL != 0, the load first tries a pipeline: the rows are cut into 4 MiB chunk jobs (same
 //      element-boundary rules, same conversions, same destination bytes as the sequential loop), 4 worker threads
 //      (an independent read handle per worker and file) read + convert chunk k into ring slot k % 8, and the calling
 //      thread alone submits the copies and the events in chunk order (4 in flight) and recycles a slot after its event
@@ -38,17 +38,18 @@
 //      borrowed_slab / borrowed_events - the parallel ring uses a caller-owned pinned slab (needs
 //      par_slab_bytes(chunk) = 8 slots * 3 * chunk + 4096 bytes) and >= 8 events instead of its own alloc_host /
 //      event_create; they are never freed / destroyed here.  Too small: the ring allocates its own, as before.
-//      STRATA_OWN_WEIGHT_WORKERS (1..16, default 8) and STRATA_OWN_WEIGHT_CHUNK_MIB (1..16, default 4) tune the pipeline.
+//      ARCHI_OWN_WEIGHT_WORKERS (1..16, default 8) and ARCHI_OWN_WEIGHT_CHUNK_MIB (1..16, default 4) tune the pipeline.
 //
 // M7-8 (A2) - (a) the Windows reads are cached positional reads (FILE_ATTRIBUTE_NORMAL, an OVERLAPPED offset on a
-//      synchronous handle, no SetFilePointerEx, no SEQUENTIAL_SCAN); STRATA_OWN_WEIGHT_POSREAD=0 restores the M7-7 reads.
+//      synchronous handle, no SetFilePointerEx, no SEQUENTIAL_SCAN); ARCHI_OWN_WEIGHT_POSREAD=0 restores the M7-7 reads.
 //      (b) when EVERY chunk is Conv::Copy (hc_wt's BF16 pack) the ring needs no conversion buffer: run_parallel_copy_only
 //      uses 24 slots of 1 x chunk (96 MiB at 4 MiB, the same slab as the 8 x 3 x chunk ring), 12 workers, 10 copies in
 //      flight, lock-free tickets (no mutex / condvar).  Same bytes to the same destinations.
-//      STRATA_OWN_WEIGHT_COPY_FAST=0 selects run_parallel again.
+//      ARCHI_OWN_WEIGHT_COPY_FAST=0 selects run_parallel again.
 #pragma once
 
 #include <algorithm>
+#include "runtime/env_b70.hpp"
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -506,9 +507,9 @@ inline bool build_segments(const IndexRow& r, Seg segs[3], int& n_segs, std::str
     return !bad;
 }
 
-/// STRATA_OWN_WEIGHT_PARALLEL unset or anything but "0": on (given the async ops and >= 32 MiB).
+/// ARCHI_OWN_WEIGHT_PARALLEL unset or anything but "0": on (given the async ops and >= 32 MiB).
 inline bool parallel_wanted() {
-    const char* v = std::getenv("STRATA_OWN_WEIGHT_PARALLEL");
+    const char* v = archi::env::get("ARCHI_OWN_WEIGHT_PARALLEL");
     return !(v != nullptr && v[0] == '0');
 }
 
@@ -522,30 +523,30 @@ inline constexpr int kCopyWorkers = 12;
 inline constexpr uint64_t kParChunkMaxMib = 16;
 
 inline long par_env_number(const char* name, long lo, long hi, long dflt) {
-    const char* v = std::getenv(name);
+    const char* v = archi::env::get(name);
     if (v == nullptr || *v == 0) return dflt;
     char* end = nullptr;
     const long long n = std::strtoll(v, &end, 10);
     if (end == v || n < lo) return dflt;
     return (long) std::min<long long>(n, hi);
 }
-/// STRATA_OWN_WEIGHT_WORKERS: 1..16, default kParWorkers.
-inline int par_workers() { return (int) par_env_number("STRATA_OWN_WEIGHT_WORKERS", 1, 16, kParWorkers); }
+/// ARCHI_OWN_WEIGHT_WORKERS: 1..16, default kParWorkers.
+inline int par_workers() { return (int) par_env_number("ARCHI_OWN_WEIGHT_WORKERS", 1, 16, kParWorkers); }
 /// The copy-only ring's workers: the same variable, default kCopyWorkers.
-inline int par_copy_workers() { return (int) par_env_number("STRATA_OWN_WEIGHT_WORKERS", 1, 16, kCopyWorkers); }
-/// STRATA_OWN_WEIGHT_COPY_FAST != 0 (default on): the all-Copy job list takes run_parallel_copy_only.
+inline int par_copy_workers() { return (int) par_env_number("ARCHI_OWN_WEIGHT_WORKERS", 1, 16, kCopyWorkers); }
+/// ARCHI_OWN_WEIGHT_COPY_FAST != 0 (default on): the all-Copy job list takes run_parallel_copy_only.
 inline bool copy_fast_wanted() {
-    const char* v = std::getenv("STRATA_OWN_WEIGHT_COPY_FAST");
+    const char* v = archi::env::get("ARCHI_OWN_WEIGHT_COPY_FAST");
     return !(v != nullptr && v[0] == '0');
 }
-/// STRATA_OWN_WEIGHT_POSREAD != 0 (default on): positional ReadFile on NORMAL handles.
+/// ARCHI_OWN_WEIGHT_POSREAD != 0 (default on): positional ReadFile on NORMAL handles.
 inline bool posread_wanted() {
-    const char* v = std::getenv("STRATA_OWN_WEIGHT_POSREAD");
+    const char* v = archi::env::get("ARCHI_OWN_WEIGHT_POSREAD");
     return !(v != nullptr && v[0] == '0');
 }
-/// STRATA_OWN_WEIGHT_CHUNK_MIB: 1..16 MiB of SOURCE per parallel chunk, default 4 (a multiple of 4096: element-safe).
+/// ARCHI_OWN_WEIGHT_CHUNK_MIB: 1..16 MiB of SOURCE per parallel chunk, default 4 (a multiple of 4096: element-safe).
 inline uint64_t par_chunk_bytes() {
-    return (uint64_t) par_env_number("STRATA_OWN_WEIGHT_CHUNK_MIB", 1, (long) kParChunkMaxMib, (long) (kParChunk >> 20)) << 20;
+    return (uint64_t) par_env_number("ARCHI_OWN_WEIGHT_CHUNK_MIB", 1, (long) kParChunkMaxMib, (long) (kParChunk >> 20)) << 20;
 }
 /// Pinned bytes a borrowed slab must hold for the parallel ring with `chunk` source bytes per slot.
 inline size_t par_slab_bytes(uint64_t chunk) { return (size_t) kParSlots * 3 * (size_t) chunk + (size_t) kStageAlign; }
@@ -681,7 +682,7 @@ inline bool utf8_to_wide(const std::string& s, std::wstring& out) {
 /// One worker's read handles, one per pack file, opened on first use and closed on every exit path.
 struct ReadHandles {
     HANDLE h[4] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
-    bool legacy = false;   ///< STRATA_OWN_WEIGHT_POSREAD=0: the M7-7 flags
+    bool legacy = false;   ///< ARCHI_OWN_WEIGHT_POSREAD=0: the M7-7 flags
     ReadHandles() = default;
     explicit ReadHandles(bool legacy_io) : legacy(legacy_io) {}
     ReadHandles(const ReadHandles&) = delete;
@@ -1210,7 +1211,7 @@ inline bool try_parallel_load(const std::string& pack_dir, void* arena_base, uin
 }
 
 inline bool async_wanted(const WeightMemOps& o) {
-    const char* v = std::getenv("STRATA_OWN_WEIGHT_ASYNC");
+    const char* v = archi::env::get("ARCHI_OWN_WEIGHT_ASYNC");
     if (v != nullptr && v[0] == '0') return false;
     return o.copy_h2d_async != nullptr && o.event_create != nullptr && o.event_destroy != nullptr &&
            o.event_record != nullptr && o.event_sync != nullptr && o.stream_sync != nullptr;

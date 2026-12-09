@@ -5,7 +5,7 @@
 // own/kernels/qsa_select_ext_b70.hpp - ArcHitecture Phase 16 (Track K2): the QSA select kernels of src/kernels/xe/qsa_select.cpp that
 // qsa_select_b70.hpp does not cover, moved verbatim from the engine (0-ULP against m16_legacy):
 //   launch_topk_ref_b70          the reference radix top-k (256 work-items a query, one shared histogram per digit)
-//   launch_scores_rows4_b70      STRATA_QSA_ROWS=1: <= 4 queries in one launch, the four heads reduce-scattered
+//   launch_scores_rows4_b70      ARCHI_QSA_ROWS=1: <= 4 queries in one launch, the four heads reduce-scattered
 //   launch_scores_generic_b70    qsa_block_scores for nq > 16 (or with the own/ decode scorer off): one sub-group a block
 //   launch_scores_rows_generic_b70  qsa_block_scores_rows for nq > 16: one launch over the max_blocks grid, the rows in a loop
 // Header only (SYCL 2020).  Every launch takes the queue, enqueues without waiting and returns the event.
