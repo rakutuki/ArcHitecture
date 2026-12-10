@@ -44,6 +44,7 @@
 #include "runtime_control_b70.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
 #include "serve_protocol_b70.hpp"
+#include "mtp_adaptive_q4.hpp"
 #include "serve_request_driver_b70.hpp"
 #include "serve_session_io_b70.hpp"
 #include "../../runtime/watchdog_b70.hpp"
@@ -383,6 +384,59 @@ inline int run_serve_mode(B& b) {
             m_ctx_mask = static_cast<uint32_t*>(mp);
             ctx_mask_words = words;
             std::memset(h_ctx_mask, 0, words * sizeof(uint32_t));
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            return true;
+        };
+        // Wave 4a (MTP x Language Guard): the bitset of JA-ending token ids (the same ids as BiasMeta::ends_ja_ids), host-mapped USM so
+        // the draft graphs decide "the token before this draft ends in Japanese" on the device (~30.3 KiB at n_vocab 248K; 0 B VRAM,
+        // 0 B while unused).  Rebuilt only when the id list changed (its data pointer, size, first / last id).
+        uint32_t* h_ends_ja_mask = nullptr;
+        uint32_t* m_ends_ja_mask = nullptr;
+        size_t ends_ja_mask_words = 0;
+        const int32_t* ends_ja_key_ptr = nullptr;
+        size_t ends_ja_key_n = (size_t) -1;
+        int32_t ends_ja_key_first = -1, ends_ja_key_last = -1;
+        struct EndsJaMaskGuard {
+            uint32_t*& hp;
+            int dev;
+            ~EndsJaMaskGuard() {
+                if (hp != nullptr) {
+                    const typename O::OnDeviceT on_c(dev);
+                    O::gpu_free(hp);
+                    hp = nullptr;
+                }
+            }
+        } ends_ja_mask_guard{h_ends_ja_mask, hist_dev};
+        auto ensure_ends_ja_mask = [&](const std::vector<int32_t>& ids, int64_t vocab, std::string& rerr) -> bool {
+            const size_t words = (size_t) ((vocab + 31) / 32);
+            if (words == 0) { rerr = "ends_ja mask: empty vocabulary"; return false; }
+            bool fresh = false;
+            if (h_ends_ja_mask == nullptr || m_ends_ja_mask == nullptr || ends_ja_mask_words < words) {
+                const typename O::OnDeviceT on_c(hist_dev);
+                void* hp = nullptr;
+                void* mp = nullptr;
+                if (!O::gpu_alloc_host(&hp, words * sizeof(uint32_t)) || !O::gpu_device_pointer(&mp, hp)) {
+                    if (hp != nullptr) O::gpu_free(hp);
+                    rerr = "ends_ja mask: mapped allocation failed";
+                    return false;
+                }
+                if (h_ends_ja_mask != nullptr) O::gpu_free(h_ends_ja_mask);
+                h_ends_ja_mask = static_cast<uint32_t*>(hp);
+                m_ends_ja_mask = static_cast<uint32_t*>(mp);
+                ends_ja_mask_words = words;
+                fresh = true;
+            }
+            const int32_t first = ids.empty() ? -1 : ids.front(), last = ids.empty() ? -1 : ids.back();
+            if (!fresh && ends_ja_key_ptr == ids.data() && ends_ja_key_n == ids.size() && ends_ja_key_first == first &&
+                ends_ja_key_last == last)
+                return true;
+            std::memset(h_ends_ja_mask, 0, ends_ja_mask_words * sizeof(uint32_t));
+            for (const int32_t id : ids)
+                if (id >= 0 && (int64_t) id < vocab) h_ends_ja_mask[(size_t) id >> 5] |= 1u << (id & 31);
+            ends_ja_key_ptr = ids.data();
+            ends_ja_key_n = ids.size();
+            ends_ja_key_first = first;
+            ends_ja_key_last = last;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             return true;
         };
@@ -948,7 +1002,9 @@ inline int run_serve_mode(B& b) {
                 in.embedding = o.embd_gguf;
                 in.ple = o.ple_gguf;
                 in.pack = o.pack;
-                in.mtp = o.mtp.empty() ? std::string() : o.mtp + "/dense.bin";
+                // Wave 4a: an embedded blk.40 lives in a GGUF already listed (or the --mtp GGUF itself); a directory has dense.bin
+                in.mtp = o.mtp.empty() ? std::string()
+                         : archi_own::mtp_adaptive_q4::is_gguf_path(o.mtp) ? o.mtp : o.mtp + "/dense.bin";
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<typename O::SessionModelFileT> files = O::session_model_inputs(in);
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
@@ -958,7 +1014,7 @@ inline int run_serve_mode(B& b) {
                         files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});
                     if (srcp == nullptr) files.push_back({"pack experts.bin", o.pack + "/experts.bin", true});
                 }
-                if (!o.mtp.empty()) {
+                if (!o.mtp.empty() && !archi_own::mtp_adaptive_q4::is_gguf_path(o.mtp)) {
                     for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
                     files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
                 }
@@ -1859,6 +1915,7 @@ inline int run_serve_mode(B& b) {
             info.experts_ram = experts_ram;
             info.igc_workaround = igc_workaround.c_str();
             info.engine = O::engine_version();
+            info.mtp = o.mtp.empty() ? "off" : (mtp.embedded_gguf() ? "embedded" : "external");
             std::fputs(archi_own::serve_proto::format_info(info).c_str(), stdout);
         }
         // issue #29: a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on
@@ -2844,7 +2901,9 @@ inline int run_serve_mode(B& b) {
                     decltype(h_ctx_mask)& h_ctx_mask;
                     decltype(m_ctx_mask)& m_ctx_mask;
                     decltype(ensure_ctx_mask)& ensure_ctx_mask;
-                } bind_ServeReqBind{cmd, line, o, g, K, n_vocab, ss, main_cs, d_mrope, mrope_host, mrope_identity, xcache, srcp, src, pool, profile, host_res, logits, fill_tmp, err, stages, multi_gpu, n_stages, use_mtp, mtp, slot_mtp, ver, ver_b, sp, prefill_helper_src, req_imgs, row_ptr, remote_experts, drive, split_drive, split_drive_b, win_pool_fn, win_pool_user, stage_ver, stage_ver_p, pipe, PV, PSD, pl_mtp_ev, pl_mtp_live, pl_nf, pl_snaps, pl_snap_ok, pl_snap_overlap, pl_prepare, pl_drain, pl_stream, live, live_imgs, live_ok, checks, cvec_cached, cvec_scale_cached, tail_ckpt_len, nan_flush, check_clock, conversations, conv_stages, disk, park_current, checkpoint_at, nonfinite_hit, snapshot_validate, kvg, kvg_ensure, kvg_trim, lend_slots, lend_slots_of, lend_bytes, lend_bytes_of, lend_first, lend_first_now, st_lend_first, res_upload, sync_no_pcie, pcie_num_of, bs, batch_mtp, batch_on, batch_step, copy_to_slot, copy_from_slot, admit_slot, admit_max_new, pump, in_prompt_read, in_queue, stop_req, adapt_ctl, adapt_auto, adapt_period, adapt_swaps_n, adapt_quiesce, adapt_tick, apply_pending, a_arena, a_batch, a_gap, a_inline, a_pl_settle, a_wait, ajob, pcie_move_decided, routed_seen, routing, sr_cost, nf_hit, nf_prompt_windows, d_hist, hist_dev, hist_stage, img_rows, imgs_below, finish_staged, part_at, part_mu, part_next, pp_reached, pp_t0, pp_tail_saved, pp_total, helper_blobs_before, helper_bytes_before, kImagePad, kPenaltyWindowCap, sfx, S, S_mtp, adapt, adapt_sync_n, cur, main_stream, pcie_split_ptr, pending, pending_age, policy, pp_from, pp_next_check, rounds, short_read_off_once, split_same, st_lend_first_now, tr, trace, wset, bias_registry, h_rt_ctl, m_rt_ctl, ensure_rt_ctl, h_ctx_mask, m_ctx_mask, ensure_ctx_mask};
+                    decltype(m_ends_ja_mask)& m_ends_ja_mask;
+                    decltype(ensure_ends_ja_mask)& ensure_ends_ja_mask;
+                } bind_ServeReqBind{cmd, line, o, g, K, n_vocab, ss, main_cs, d_mrope, mrope_host, mrope_identity, xcache, srcp, src, pool, profile, host_res, logits, fill_tmp, err, stages, multi_gpu, n_stages, use_mtp, mtp, slot_mtp, ver, ver_b, sp, prefill_helper_src, req_imgs, row_ptr, remote_experts, drive, split_drive, split_drive_b, win_pool_fn, win_pool_user, stage_ver, stage_ver_p, pipe, PV, PSD, pl_mtp_ev, pl_mtp_live, pl_nf, pl_snaps, pl_snap_ok, pl_snap_overlap, pl_prepare, pl_drain, pl_stream, live, live_imgs, live_ok, checks, cvec_cached, cvec_scale_cached, tail_ckpt_len, nan_flush, check_clock, conversations, conv_stages, disk, park_current, checkpoint_at, nonfinite_hit, snapshot_validate, kvg, kvg_ensure, kvg_trim, lend_slots, lend_slots_of, lend_bytes, lend_bytes_of, lend_first, lend_first_now, st_lend_first, res_upload, sync_no_pcie, pcie_num_of, bs, batch_mtp, batch_on, batch_step, copy_to_slot, copy_from_slot, admit_slot, admit_max_new, pump, in_prompt_read, in_queue, stop_req, adapt_ctl, adapt_auto, adapt_period, adapt_swaps_n, adapt_quiesce, adapt_tick, apply_pending, a_arena, a_batch, a_gap, a_inline, a_pl_settle, a_wait, ajob, pcie_move_decided, routed_seen, routing, sr_cost, nf_hit, nf_prompt_windows, d_hist, hist_dev, hist_stage, img_rows, imgs_below, finish_staged, part_at, part_mu, part_next, pp_reached, pp_t0, pp_tail_saved, pp_total, helper_blobs_before, helper_bytes_before, kImagePad, kPenaltyWindowCap, sfx, S, S_mtp, adapt, adapt_sync_n, cur, main_stream, pcie_split_ptr, pending, pending_age, policy, pp_from, pp_next_check, rounds, short_read_off_once, split_same, st_lend_first_now, tr, trace, wset, bias_registry, h_rt_ctl, m_rt_ctl, ensure_rt_ctl, h_ctx_mask, m_ctx_mask, ensure_ctx_mask, m_ends_ja_mask, ensure_ends_ja_mask};
                 if (archi_own::serve_request_driver_b70::handle_gen_request<O>(bind_ServeReqBind) != 0) return 1;
             }
         }

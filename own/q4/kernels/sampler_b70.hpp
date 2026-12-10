@@ -520,9 +520,14 @@ inline void coupled_draft_stage(sycl::queue& q, const Params* mapped_params, con
     });
 }
 
-inline void coupled_draft_sample(sycl::queue& q, bool has_fp64, float* logits, int nv, const int32_t* sub_to_id,
-                                 const int32_t* id_to_sub, int id_vocab, const Params* params, int32_t* ring, int cap,
-                                 int j, const int32_t* step_rec, void* scratch, int32_t* out_id, float* out_prob) {
+// Wave 4a (MTP x Language Guard): `ends_ja_mask` (a host-mapped USM bitset of the JA-ending ids) + `prev_tok_dev[*prev_row_idx_dev
+// or 0]` make the "this row follows a JA-ending token" decision at run time (the token before draft step j is only known on the
+// device).  With either of them null the static ctx_prev_ja_mask path (ctx_bias_for_row) runs, as before.
+inline void coupled_draft_sample_ctx(sycl::queue& q, bool has_fp64, float* logits, int nv, const int32_t* sub_to_id,
+                                     const int32_t* id_to_sub, int id_vocab, const Params* params, int32_t* ring, int cap,
+                                     int j, const int32_t* step_rec, void* scratch, const uint32_t* ends_ja_mask,
+                                     const int32_t* prev_tok_dev, const int32_t* prev_row_idx_dev, int32_t* out_id,
+                                     float* out_prob) {
     const int nb = (nv + kSplitBl - 1) / kSplitBl;
     const int k = sycl::min(nv, kKMax);
     auto* lv = static_cast<float*>(scratch);
@@ -547,7 +552,20 @@ inline void coupled_draft_sample(sycl::queue& q, bool has_fp64, float* logits, i
             if (fid >= 0 && fid < id_vocab) raw += params->logit_bias[fid] * bs;
         }
         // Wave 4a MTP sync: draft step j is window row j; mask is indexed by the full-vocab id.
-        if (fid >= 0 && fid < id_vocab) raw += ctx_bias_for_row(*params, j, fid);
+        if (fid >= 0 && fid < id_vocab) {
+            if (ends_ja_mask != nullptr && prev_tok_dev != nullptr) {
+                const float cbs = (params->ctx_bias_mask != nullptr) ? params->ctx_bias_scale : 0.0f;
+                if (cbs != 0.0f) {
+                    const int pidx = prev_row_idx_dev != nullptr ? *prev_row_idx_dev : 0;
+                    const int prev = prev_tok_dev[pidx];
+                    const bool prev_is_ja =
+                        prev >= 0 && prev < id_vocab && ((ends_ja_mask[prev >> 5] >> (prev & 31)) & 1u) != 0u;
+                    if (prev_is_ja && ((params->ctx_bias_mask[fid >> 5] >> (fid & 31)) & 1u)) raw += cbs;
+                }
+            } else {
+                raw += ctx_bias_for_row(*params, j, fid);
+            }
+        }
         logits[i] = apply_penalties(raw, counts[i], *params);
     });
     Params unpenalized;
@@ -559,6 +577,13 @@ inline void coupled_draft_sample(sycl::queue& q, bool has_fp64, float* logits, i
         split_stage2<float>(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j,
                             out_prob);
     }
+}
+
+inline void coupled_draft_sample(sycl::queue& q, bool has_fp64, float* logits, int nv, const int32_t* sub_to_id,
+                                 const int32_t* id_to_sub, int id_vocab, const Params* params, int32_t* ring, int cap,
+                                 int j, const int32_t* step_rec, void* scratch, int32_t* out_id, float* out_prob) {
+    coupled_draft_sample_ctx(q, has_fp64, logits, nv, sub_to_id, id_to_sub, id_vocab, params, ring, cap, j, step_rec, scratch,
+                             nullptr, nullptr, nullptr, out_id, out_prob);
 }
 
 // Phase 14 D1: greedy argmax, the argmax token's softmax probability and the sub-vocabulary map in ONE launch (a work-group a
@@ -627,6 +652,64 @@ inline sycl::event sample_greedy_prob_map_biased_b70(sycl::queue& q, const float
                     const int fid = sub_to_id ? sub_to_id[v] : v;
                     x += logit_bias[fid] * bs;
                 }
+                return x;
+            };
+            float wv;
+            int wi;
+            block_argmax<THREADS>(it, n_vocab, &sv[0], &si[0], [&](int v, float& s) { s = score(v); return true; }, wv, wi);
+            if (tid == 0) pick[0] = wi < n_vocab ? wi : 0;
+            sycl::group_barrier(it.get_group());
+            const int best = pick[0];
+            const float m = score(best);
+            float s = 0.0f;
+            for (int i = tid; i < n_vocab; i += THREADS) s += sycl::exp(score(i) - m);
+            for (int off = 16; off > 0; off >>= 1) s += sycl::permute_group_by_xor(sg, s, off);
+            if ((tid & 31) == 0) part[tid >> 5] = s;
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int w = 0; w < THREADS / kWarp; ++w) tot += part[w];
+                probs_out[t] = 1.0f / tot;
+                ids_out[t] = sub_to_id ? sub_to_id[best] : best;
+            }
+        });
+    });
+}
+
+// Wave 4a (MTP x Language Guard): the biased greedy draft sampler plus the context bias.  *bias_scale_ptr / *ctx_bias_scale_ptr are
+// read from mapped USM at run time (graph-capture invariant).  The ctx bias `*ctx_bias_scale_ptr` is added to the ids of
+// ctx_bias_mask when the token before this row (prev_tok_dev[*prev_row_idx_dev or 0]) is JA-ending (ends_ja_mask).  The argmax,
+// the softmax probability and the id map are those of sample_greedy_prob_map_biased_b70.
+template <int THREADS>
+inline sycl::event sample_greedy_prob_map_biased_ctx_b70(
+    sycl::queue& q, const float* logits, int n_rows, int n_vocab, const int32_t* sub_to_id, const float* logit_bias,
+    const float* bias_scale_ptr, const uint32_t* ctx_bias_mask, const float* ctx_bias_scale_ptr, const uint32_t* ends_ja_mask,
+    const int32_t* prev_tok_dev, const int32_t* prev_row_idx_dev, int id_vocab, int32_t* ids_out, float* probs_out) {
+    static_assert(THREADS % kWarp == 0 && THREADS / kWarp <= kWarp, "work-group of 1..32 sub-groups");
+    return q.submit([&](sycl::handler& hd) {
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(THREADS / kWarp), hd);
+        sycl::local_accessor<int, 1> si(sycl::range<1>(THREADS / kWarp), hd);
+        sycl::local_accessor<float, 1> part(sycl::range<1>(THREADS / kWarp), hd);
+        sycl::local_accessor<int, 1> pick(sycl::range<1>(1), hd);
+        hd.parallel_for(sycl::nd_range<1>((size_t) n_rows * THREADS, THREADS),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int t = (int) it.get_group(0), tid = (int) it.get_local_id(0);
+            const float* l = logits + (size_t) t * n_vocab;
+            const float bs = (logit_bias != nullptr && bias_scale_ptr != nullptr) ? *bias_scale_ptr : 0.0f;
+            const float cbs = (ctx_bias_mask != nullptr && ctx_bias_scale_ptr != nullptr && ends_ja_mask != nullptr &&
+                               prev_tok_dev != nullptr) ? *ctx_bias_scale_ptr : 0.0f;
+            bool prev_is_ja = false;
+            if (cbs != 0.0f) {
+                const int pidx = prev_row_idx_dev != nullptr ? *prev_row_idx_dev : 0;
+                const int prev = prev_tok_dev[pidx];
+                if (prev >= 0 && prev < id_vocab) prev_is_ja = ((ends_ja_mask[prev >> 5] >> (prev & 31)) & 1u) != 0u;
+            }
+            auto score = [&](int v) -> float {
+                float x = l[v];
+                const int fid = sub_to_id ? sub_to_id[v] : v;
+                if (bs != 0.0f && fid >= 0 && fid < id_vocab) x += logit_bias[fid] * bs;
+                if (prev_is_ja && fid >= 0 && fid < id_vocab && ((ctx_bias_mask[fid >> 5] >> (fid & 31)) & 1u)) x += cbs;
                 return x;
             };
             float wv;

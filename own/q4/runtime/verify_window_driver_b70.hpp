@@ -31,12 +31,26 @@
 #include <immintrin.h>
 
 #include "b70_startup_policy.hpp"
+#include "state_slot_key_q4.hpp"   // Wave 4a: (layer, pass_slot) keys for the per-layer GDN / QSA state offsets
 #include "../../runtime/verify_driver_b70.hpp"
 #include "../../runtime/verify_planner_b70.hpp"
 
 namespace archi_own::verify_window_driver_b70 {
 namespace vp = archi_own::verify_planner_b70;
 namespace vd = archi_own::verify_driver_b70;
+namespace ss4 = archi_own::state_slot_q4;
+
+/// Wave 4a, looped-pass readiness: the GDN recurrent state, the verify snapshots and the QSA idx_tail save / restore are addressed by
+/// a (layer, pass_slot) key.  The window runs one pass, pass_slot = 0 always, so a slot index is the plain per-kind ordinal (the loops
+/// below counted the same) and there is no extra VRAM.  The layout is the Q4 body's (every 4th layer QSA); `layout_matches` checks it
+/// against the engine's own `is_qsa_layer`, and a model that differs keeps the counting loops.
+template <class IsQsa>
+inline bool slot_layout_matches(int64_t n_layers, IsQsa&& is_qsa) {
+    const ss4::LayerSlotLayout sl = ss4::LayerSlotLayout::q4_default((int32_t) n_layers, 1);
+    for (int64_t l = 0; l < n_layers; ++l)
+        if (sl.is_qsa_layer((int32_t) l) != is_qsa(l)) return false;
+    return true;
+}
 
 // Origin: own (ArcHitecture) - M9-1: opt-in switches of this file (default off: unset, empty or "0" = off), each read once per process.
 // With all of them unset the verify window is the AD-431 (archi/m8-1) path, bit for bit.
@@ -823,10 +837,19 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
     // per-layer state indices (GDN and QSA layers are numbered separately)
     std::vector<int64_t> gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1);
     {
-        int64_t qi = 0, gi = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
-            else gdn_idx[(size_t) l] = gi++;
+        const ss4::LayerSlotLayout slots = ss4::LayerSlotLayout::q4_default((int32_t) g.n_layers, 1);
+        if (slot_layout_matches(g.n_layers, [&](int64_t l) { return (bool) is_qsa_layer(g, l); })) {
+            for (int64_t l = 0; l < g.n_layers; ++l) {   // pass_slot = 0: the slot index is the ordinal
+                const ss4::StateSlotKey key{(int32_t) l, 0};
+                if (slots.is_qsa_layer(key.layer)) qsa_idx[(size_t) l] = slots.qsa_slot_index(key);
+                else gdn_idx[(size_t) l] = slots.gdn_slot_index(key);
+            }
+        } else {
+            int64_t qi = 0, gi = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
+                else gdn_idx[(size_t) l] = gi++;
+            }
         }
     }
 
@@ -1835,7 +1858,14 @@ inline bool capture_commit(Bind& vwb, std::string& err) {
     try {
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        {   // the first state ordinals of this stage: the layers before it, by (layer, pass_slot = 0) key
+            const ss4::LayerSlotLayout slots = ss4::LayerSlotLayout::q4_default((int32_t) g.n_layers, 1);
+            const bool slot_ok = slot_layout_matches(g.n_layers, [&](int64_t l) { return (bool) is_qsa_layer(g, l); });
+            for (int64_t l = 0; l < lb_; ++l) {
+                const ss4::StateSlotKey key{(int32_t) l, 0};
+                ((slot_ok ? slots.is_qsa_layer(key.layer) : (bool) is_qsa_layer(g, l)) ? qsa_index : gdn_index) += 1;
+            }
+        }
         // ARCHI_COMMIT_BATCH (default on; =0 keeps the per-layer loop, upstream 6f3e3810): every GDN layer's conv
         // history and state in two launches, and every QSA layer's tail restore and indexer append in one, instead of
         // two or three per layer.  The same arithmetic per layer, bitwise.  The commit runs between a window and the

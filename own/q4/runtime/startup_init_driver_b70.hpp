@@ -52,6 +52,9 @@
 #include "serve_protocol_b70.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
 #include "cli_options_b70.hpp"
+#include "mtp_adaptive_q4.hpp"
+#include "q4_vram_budget.hpp"
+#include "../weights/mtp_gguf_q4.hpp"
 #include "../../runtime/adapt_tier_b70.hpp"
 #include "../../runtime/batch_scheduler_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
@@ -489,6 +492,34 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
     }
+    // Wave 4a (Package B): where the MTP draft layer comes from.  After --native fixed native_head_gguf (the body GGUF) and the
+    // --suffix-draft / --lookup-chain block above (they only raise o.spec, so `o.spec >= 2` still means "--spec was given"), and
+    // before the file prewarmer, the VRAM plan and mtp.load() read o.mtp.  auto / embedded: probe blk.40 of the body GGUF;
+    // off / ARCHI_MTP_DISABLE: o.mtp is cleared; a .gguf path or a directory is kept as given.
+    bool mtp_auto_detected = false;
+    {
+        namespace ma = archi_own::mtp_adaptive_q4;
+        const std::string mtp_mode = ma::detail::lower(o.mtp);
+        const bool mtp_killed = ma::mtp_kill_switched();
+        const bool need_probe = !mtp_killed && o.spec >= 2 && !o.native_head_gguf.empty() &&
+                                (mtp_mode.empty() || mtp_mode == "auto" || mtp_mode == "embedded");
+        const bool has_emb = need_probe && archi_own::mtp_gguf_q4::has_embedded_mtp_gguf(o.native_head_gguf);
+        const auto res = ma::resolve_mtp_source(o.mtp, o.spec, o.native_head_gguf, mtp_killed, has_emb);
+        if (res.kind == ma::MtpSourceKind::Off) {
+            if (mtp_mode == "embedded" && !mtp_killed && o.spec >= 2) {
+                std::fprintf(stderr, "architec generate: %s\n", res.note.c_str());
+                return 2;
+            }
+            if (!o.mtp.empty() || mtp_killed) std::fprintf(stderr, "architec generate: MTP is off (%s)\n", res.note.c_str());
+            o.mtp.clear();
+        } else {
+            o.mtp = res.path;
+            mtp_auto_detected = res.auto_detected;
+            if (res.kind == ma::MtpSourceKind::EmbeddedGguf)
+                std::fprintf(stderr, "architec generate: embedded MTP (blk.40 Q5_K) selected from %s%s\n", res.path.c_str(),
+                             res.auto_detected ? " (auto)" : "");
+        }
+    }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "architec generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
         return 2;
@@ -751,7 +782,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     {
         std::vector<archi_own::startup_prewarm_b70::PrewarmRange> pr;
         if (!o.pack.empty()) pr.push_back({o.pack + "/dense.bin", 0, 0});
-        if (!o.mtp.empty()) {
+        if (!o.mtp.empty() && !archi_own::mtp_adaptive_q4::is_gguf_path(o.mtp)) {   // an embedded blk.40 is read from the body GGUF
             pr.push_back({o.mtp + "/dense.bin", 0, 0});
             pr.push_back({o.mtp + "/experts.bin", 0, 0});
         }
@@ -1053,7 +1084,10 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         // the drafter on the last stage, not loaded yet: its files (the layer as it loads) and at most a head's bytes
         // for the draft head it binds
         int64_t drafter_bytes = 0;
-        if (!o.mtp.empty()) {
+        if (!o.mtp.empty() && archi_own::mtp_adaptive_q4::is_gguf_path(o.mtp)) {
+            // Wave 4a: the embedded blk.40 (Q5_K): weights + the layer's K/V window + the draft logits and buffers
+            drafter_bytes = (int64_t) archi_own::q4_vram::estimate_mtp_vram_bytes(o.mtp_window, o.kv == "int8" || o.kv == "k8v4", o.spec);
+        } else if (!o.mtp.empty()) {
             std::error_code ec;
             for (const char* f : {"dense.bin", "experts.bin"}) {
                 const auto b = std::filesystem::file_size(std::filesystem::path(o.mtp) / f, ec);
@@ -2147,9 +2181,36 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         mtp.set_staging_view(sview.slab, sview.slab_bytes, pool_ev_u64.empty() ? nullptr : pool_ev_u64.data(),
                              pool_ev_u64.size());
+        // Wave 4a: continuous VRAM budget control.  The drafter is housed only when the budget covers it AND leaves the Expert Cache
+        // its minimum; otherwise this run goes without MTP (no crash, one warning).  A budget of 0 is the whole free VRAM.
+        const int64_t pre_budget_mib = archi_own::q4_vram::resolve_vram_budget_mib_env(o.vram_budget_mib);
+        if (!o.mtp.empty() && archi_own::mtp_adaptive_q4::is_gguf_path(o.mtp)) {
+            size_t cur_free_b = 0, cur_total_b = 0;
+            O::gpu_mem_info(&cur_free_b, &cur_total_b);
+            const uint64_t mtp_est = archi_own::q4_vram::estimate_mtp_vram_bytes(o.mtp_window, o.kv == "int8" || o.kv == "k8v4", mtp_t);
+            const auto adm = archi_own::q4_vram::plan_mtp_admission(pre_budget_mib, (uint64_t) start_free_b, (uint64_t) cur_free_b, mtp_est);
+            if (!adm.admit) {
+                std::fprintf(stderr, "architec generate: WARNING: MTP is off for this run: %s (the drafter needs about %llu MiB, the cache "
+                                     "budget would keep %llu MiB)\n", adm.reason, (unsigned long long) (adm.mtp_est_bytes >> 20),
+                             (unsigned long long) (adm.remaining_cache_bytes >> 20));
+                o.mtp.clear();
+            }
+        }
         const bool mtp_failed = !o.mtp.empty() && !startup_paused([&] { return mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, mtp_t, err, o.mtp_window); });
         mtp.set_staging_view(nullptr, 0, nullptr, 0);
-        if (mtp_failed) { std::fprintf(stderr, "architec generate: %s%s\n", err.c_str(), O::vram_free_note().c_str()); return 1; }
+        if (mtp_failed) {
+            if (mtp_auto_detected || pre_budget_mib > 0) {
+                // an auto-selected drafter (or one under a VRAM budget) is an optimization: run without it
+                std::fprintf(stderr, "architec generate: WARNING: the MTP drafter did not load (%s)%s; continuing without MTP\n", err.c_str(),
+                             O::vram_free_note().c_str());
+                err.clear();
+                o.mtp.clear();
+                batch_mtp = false;
+            } else {
+                std::fprintf(stderr, "architec generate: %s%s\n", err.c_str(), O::vram_free_note().c_str());
+                return 1;
+            }
+        }
     }
     startup_chrono.mark("mtp_load");
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so

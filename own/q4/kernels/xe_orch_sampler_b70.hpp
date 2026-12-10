@@ -130,6 +130,21 @@ inline void sample_greedy_prob_map_biased(sycl::queue& q, void* st, const float*
                         : os::sample_greedy_prob_map_biased_b70<256>(q, logits, n_rows, n_vocab, sub_to_id, logit_bias, bias_scale_ptr, ids_out, probs_out));
 }
 
+inline void sample_greedy_prob_map_biased_ctx(sycl::queue& q, void* st, const float* logits, int n_rows, int n_vocab,
+                                              const int32_t* sub_to_id, const float* logit_bias, const float* bias_scale_ptr,
+                                              const uint32_t* ctx_bias_mask, const float* ctx_bias_scale_ptr,
+                                              const uint32_t* ends_ja_mask, const int32_t* prev_tok_dev,
+                                              const int32_t* prev_row_idx_dev, int id_vocab, int32_t* ids_out, float* probs_out) {
+    if (n_rows <= 0 || n_vocab <= 0) return;
+    const int wg = ::own::xe_dev::work_group_upto_1024(q);
+#define OWN_CTX_ARGS q, logits, n_rows, n_vocab, sub_to_id, logit_bias, bias_scale_ptr, ctx_bias_mask, ctx_bias_scale_ptr, \
+                     ends_ja_mask, prev_tok_dev, prev_row_idx_dev, id_vocab, ids_out, probs_out
+    sh::finish_if_sync(st, wg == 1024  ? os::sample_greedy_prob_map_biased_ctx_b70<1024>(OWN_CTX_ARGS)
+                           : wg == 512 ? os::sample_greedy_prob_map_biased_ctx_b70<512>(OWN_CTX_ARGS)
+                                       : os::sample_greedy_prob_map_biased_ctx_b70<256>(OWN_CTX_ARGS));
+#undef OWN_CTX_ARGS
+}
+
 inline size_t coupled_draft_scratch_bytes(int nv) { return os::coupled_draft_scratch_bytes(nv); }
 
 template <class P>
@@ -144,6 +159,16 @@ inline void coupled_draft_sample(sycl::queue& q, float* logits, int nv, const in
                                  int32_t* out_id, float* out_prob) {
     os::coupled_draft_sample(q, ::own::xe_dev::has_fp64(q), logits, nv, sub_to_id, id_to_sub, id_vocab,
                              reinterpret_cast<const os::Params*>(params), ring, cap, j, step_rec, scratch, out_id, out_prob);
+}
+
+template <class P>
+inline void coupled_draft_sample_ctx(sycl::queue& q, float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                                     const P* params, int32_t* ring, int cap, int j, const int32_t* step_rec, void* scratch,
+                                     const uint32_t* ends_ja_mask, const int32_t* prev_tok_dev, const int32_t* prev_row_idx_dev,
+                                     int32_t* out_id, float* out_prob) {
+    os::coupled_draft_sample_ctx(q, ::own::xe_dev::has_fp64(q), logits, nv, sub_to_id, id_to_sub, id_vocab,
+                                 reinterpret_cast<const os::Params*>(params), ring, cap, j, step_rec, scratch,
+                                 ends_ja_mask, prev_tok_dev, prev_row_idx_dev, out_id, out_prob);
 }
 
 }  // namespace own::xe_orch::sampler

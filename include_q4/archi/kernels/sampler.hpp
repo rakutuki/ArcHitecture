@@ -53,4 +53,19 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
                           void* scratch, int32_t* out_id, float* out_prob, void* stream);
 
 
+// Wave 4a (MTP x Language Guard): the draft samplers with a run-time "previous token is JA-ending" decision.
+// `ends_ja_mask`: host-mapped USM bitset [ceil(id_vocab/32)] of JA-ending ids; `prev_tok_dev[*prev_row_idx_dev]` (index 0 when
+// prev_row_idx_dev is null) is the token before the drafted one.  `*ctx_bias_scale_ptr` is read at run time.
+void sample_greedy_prob_map_biased_ctx(const float* logits, int n_rows, int n_vocab, const int32_t* sub_to_id,
+                                       const float* logit_bias, const float* bias_scale_ptr, const uint32_t* ctx_bias_mask,
+                                       const float* ctx_bias_scale_ptr, const uint32_t* ends_ja_mask, const int32_t* prev_tok_dev,
+                                       const int32_t* prev_row_idx_dev, int id_vocab, int32_t* ids_out, float* probs_out,
+                                       void* stream);
+
+void coupled_draft_sample_ctx(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                              const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec, void* scratch,
+                              const uint32_t* ends_ja_mask, const int32_t* prev_tok_dev, const int32_t* prev_row_idx_dev,
+                              int32_t* out_id, float* out_prob, void* stream);
+
+
 }

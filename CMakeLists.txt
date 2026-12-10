@@ -648,7 +648,7 @@ if(ARCHI_BUILD_Q4)
     engine/kernels/xe/s_gemv.cpp
     engine/kernels/xe/s2_gemv.cpp
     engine/kernels/xe/shared_expert.cpp
-    engine/kernels/xe/sampler.cpp
+    engine_q4/kernels/xe/sampler.cpp
     engine/kernels/xe/native_gdn.cpp
     engine/kernels/xe/native_moe.cpp
     engine/kernels/xe/fused_gdn.cpp
@@ -686,7 +686,7 @@ if(ARCHI_BUILD_Q4)
     engine_q4/core/native_dense.cpp
     engine/core/verify.cpp
     engine/core/pcie_split.cpp
-    engine/core/mtp.cpp
+    engine_q4/core/mtp.cpp
     engine/core/conv_snapshot.cpp
     engine/core/conv_state.cpp
     engine/core/conv_memory.cpp
@@ -733,5 +733,17 @@ if(ARCHI_BUILD_Q4)
     target_compile_options(archi_q4_lang_guard_test PRIVATE -fno-fast-math -ffp-contract=off)
     add_test(NAME archi_q4_lang_guard_test COMMAND archi_q4_lang_guard_test)
     set_tests_properties(archi_q4_lang_guard_test PROPERTIES TIMEOUT 120)
+  endif()
+
+  # Wave 4a (Package C): embedded-MTP unit tests (synthetic GGUF, state slot key, VRAM admission, adaptive chain) always run;
+  # the ctx-bias draft sampler GPU parity section self-skips when no GPU is present.
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_q4_mtp_test.cpp")
+    add_executable(archi_q4_mtp_test tests/archi_q4_mtp_test.cpp)
+    target_include_directories(archi_q4_mtp_test BEFORE PRIVATE ${_archi_q4_inc_before})
+    target_include_directories(archi_q4_mtp_test PRIVATE ${_archi_q4_inc_base})
+    target_link_libraries(archi_q4_mtp_test PRIVATE archi_q4_kernels_xe archi_q4_core archi_warnings Threads::Threads)
+    target_compile_options(archi_q4_mtp_test PRIVATE -fno-fast-math -ffp-contract=off)
+    add_test(NAME archi_q4_mtp_test COMMAND archi_q4_mtp_test)
+    set_tests_properties(archi_q4_mtp_test PROPERTIES TIMEOUT 180)
   endif()
 endif()

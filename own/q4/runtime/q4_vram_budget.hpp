@@ -118,4 +118,49 @@ inline VramBudgetResult plan_vram_budget(int64_t cli_budget_mib, const char* env
     return apply_vram_budget(start_free_b, current_free_b, resolve_vram_budget_mib(cli_budget_mib, env_val));
 }
 
+// ---- Wave 4a (Package A): MTP admission against the VRAM budget (appended; nothing above is changed) ----
+
+/// After the MTP drafter is housed, the Expert Cache must still keep at least this much (1.5 GiB).
+inline constexpr uint64_t kDefaultMtpMinCacheBytes = 1536ull << 20;
+
+struct MtpAdmissionResult {
+    bool admit = false;
+    uint64_t mtp_est_bytes = 0;
+    uint64_t remaining_cache_bytes = 0;
+    const char* reason = "ok";
+};
+
+/// Estimate of the embedded blk.40 MTP drafter's VRAM: weights (default 606 MiB = dense 51 + experts 528 + align/head 27)
+/// + the one-layer QSA KV cache (n_head_kv 2 x head_dim 256: F16 2048 B/cell, INT8 1056 B/cell; a window <= 0 counts as
+/// 65536 cells) + workspace / head logits (max_t x 248320 x 4 B + 24 MiB).
+inline uint64_t estimate_mtp_vram_bytes(int64_t kv_window_cells, bool kv_int8, int max_t = 5,
+                                        uint64_t weights_bytes = 606ull << 20) {
+    const uint64_t cells = kv_window_cells > 0 ? (uint64_t) kv_window_cells : 65536ull;
+    const uint64_t kv = cells * (kv_int8 ? 1056ull : 2048ull);
+    const uint64_t t = max_t > 0 ? (uint64_t) max_t : 0ull;
+    const uint64_t work = t * 248320ull * 4ull + (24ull << 20);
+    return weights_bytes + kv + work;
+}
+
+/// Admit the MTP drafter only when the cache budget covers it AND leaves `min_cache_bytes` for the Expert Cache; otherwise
+/// the caller falls back to no-MTP (OOM guard).
+inline MtpAdmissionResult plan_mtp_admission(int64_t budget_mib, uint64_t start_free_b, uint64_t current_free_b,
+                                             uint64_t mtp_est_bytes,
+                                             uint64_t min_cache_bytes = kDefaultMtpMinCacheBytes) {
+    MtpAdmissionResult r;
+    r.mtp_est_bytes = mtp_est_bytes;
+    const VramBudgetResult br = apply_vram_budget(start_free_b, current_free_b, budget_mib);
+    const uint64_t avail = cache_budget_bytes(br);
+    if (avail < mtp_est_bytes + min_cache_bytes) {
+        r.admit = false;
+        r.remaining_cache_bytes = avail > mtp_est_bytes ? avail - mtp_est_bytes : 0;
+        r.reason = "insufficient_vram_budget_for_mtp";
+        return r;
+    }
+    r.admit = true;
+    r.remaining_cache_bytes = avail - mtp_est_bytes;
+    r.reason = "ok";
+    return r;
+}
+
 }  // namespace archi_own::q4_vram

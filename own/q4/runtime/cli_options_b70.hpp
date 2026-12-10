@@ -272,6 +272,8 @@ struct Options {
     /// Per verify window: a line with its size, a hash of its final residual rows and its argmaxes.
     std::string window_hashes;
     /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_rt.py); drafts come from it.
+    /// Wave 4a: `auto` (the default when --spec >= 2: use the body GGUF's own blk.40 when it has one), `embedded` (the same, an error
+    /// when it has none), `off`, a `.gguf` file (its blk.40), or a runtime directory.  ARCHI_MTP_DISABLE=1 switches MTP off.
     std::string mtp;
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
@@ -513,6 +515,8 @@ inline void print_usage(std::FILE* out = stderr) {
                  "                       of the batched prompt path (0 = off; default: by what the two cost here)\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
                  "                       when it pays (default 3; 0 = MTP only)\n"
+                 "  --mtp auto|embedded|off|<gguf-or-dir>  the MTP draft layer: the body GGUF's own blk.40 (auto / embedded),\n"
+                 "                       none (off), another GGUF's blk.40, or a runtime directory (default: auto with --spec >= 2)\n"
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
                  "  --spec N             the MTP drafter's verify window: how many tokens it proposes per check (setup\n"
                  "                       writes 4; --suffix-draft lets it grow by 2, up to 8, where a repeat is likely)\n"

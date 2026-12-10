@@ -13,10 +13,13 @@
 
 #include "../../runtime/layer_driver_b70.hpp"
 #include "../../runtime/layer_layout_b70.hpp"
+#include "../../runtime/env_b70.hpp"
+#include "archi/kernels/shared_expert.hpp"   // Wave 4a D1-3: shared_expert_native_bf16() (the layer table `O` does not forward it)
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <string>
 
@@ -333,7 +336,16 @@ inline bool moe_shared(const typename O::WeightTable& tables, const typename O::
         return false;
     }
 
-    O::k_f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
+    // Wave 4a D1-3 (ARCHI_Q4_D1_SHARED_F32, default on; "0" = off): with all three shared-expert projections native and the shared
+    // expert's native-bf16 mode on, shared_expert() reads x only as `x_f32` (the projections' q8_1 and the f32 scalar gate); its
+    // `x_bf16` is touched by scalar_gate alone, in the non-native branch.  So the f32 -> bf16 copy of the layer's input is dead work.
+    static const bool d1_shared_f32 = [] {
+        const char* v = archi::env::get("ARCHI_Q4_D1_SHARED_F32");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    const bool shared_x_f32_only = d1_shared_f32 && w_sgate->native_data && w_sup->native_data && w_sdown->native_data &&
+                                   archi::kernels::shared_expert_native_bf16();
+    if (!shared_x_f32_only) O::k_f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
     if (!w_sgate->native_data || !w_sup->native_data) {
         O::k_quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
         O::k_quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);

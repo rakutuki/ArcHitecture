@@ -38,6 +38,7 @@
 #include "../../runtime/adapt_tier_b70.hpp"
 #include "../../runtime/batch_scheduler_b70.hpp"
 #include "cli_options_b70.hpp"
+#include "mtp_adaptive_q4.hpp"
 #include "../../runtime/cli_runner_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
 #include "lang_guard_b70.hpp"
@@ -212,6 +213,8 @@ inline int handle_gen_request(BindT& b) {
     auto& h_ctx_mask = b.h_ctx_mask; (void) h_ctx_mask;
     auto& m_ctx_mask = b.m_ctx_mask; (void) m_ctx_mask;
     auto& ensure_ctx_mask = b.ensure_ctx_mask; (void) ensure_ctx_mask;
+    auto& m_ends_ja_mask = b.m_ends_ja_mask; (void) m_ends_ja_mask;               // Wave 4a: JA-ending ids bitset (host-mapped USM)
+    auto& ensure_ends_ja_mask = b.ensure_ends_ja_mask; (void) ensure_ends_ja_mask;
 
             const bool geni = cmd.kind == archi_own::serve_proto::CommandKind::GenI;
             if (!geni && cmd.kind != archi_own::serve_proto::CommandKind::Gen) {
@@ -1314,6 +1317,12 @@ inline int handle_gen_request(BindT& b) {
                     }
                     std::memcpy(h_ctx_mask, ctx_words.data(), ctx_words.size() * sizeof(uint32_t));
                     std::atomic_thread_fence(std::memory_order_seq_cst);
+                    // Wave 4a MTP x Language Guard: the drafter reads the JA-ending ids as a bitset to decide, on the device, whether
+                    // the token before a draft ends in Japanese (the verifier's per-window ctx_prev_ja_mask cannot know the drafts)
+                    if (use_mtp && !ensure_ends_ja_mask(bias_registry.meta().ends_ja_ids, (int64_t) n_vocab, err)) {
+                        std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
+                        return 1;
+                    }
                 }
                 lg_tracker.reset(bias_registry.meta(), archi_own::lang_guard::parse_bias_phase(spec.bias_phase),
                                  spec.bias_code_exempt != 0, spec.bias_relax_run, &req_bias, req_has_ctx_bias, req_ctx_pen);
@@ -1353,6 +1362,11 @@ inline int handle_gen_request(BindT& b) {
                 } else {
                     mtp.set_draft_bias(nullptr, nullptr, nullptr);
                 }
+                // Wave 4a: the context bias in the draft graphs (the mask, its scale as the host / the graphs read it, the JA-ending bitset)
+                if (req_has_ctx_bias && m_ends_ja_mask != nullptr && stage_ver(n_stages - 1).device() == mtp.device())
+                    mtp.set_draft_ctx_bias(m_ctx_mask, &h_rt_ctl->ctx_bias_scale, &m_rt_ctl->ctx_bias_scale, m_ends_ja_mask);
+                else
+                    mtp.set_draft_ctx_bias(nullptr, nullptr, nullptr, nullptr);
             }
             {   // aux_cpus=0|1: where the non-pool, non-host threads run for this request (-1 = the start-up --aux-cpus); moves
                 // threads only.  An enabled placement is swept at every request: it catches threads created since.
@@ -2199,8 +2213,17 @@ inline int handle_gen_request(BindT& b) {
                 pcie_move_decided = O::call_pcie_move_if_pays(drive.d, ver.fetch_branch(), sp.stats(), host_res, o.spec);
             O::call_seed_usage_from_prompt(drive.d.usage, sp.stats(), routed_seen, g.n_expert, 4 * (int64_t) o.adapt_every, o.adapt_decay);
             // the window rule, as the chain drafts: another draft after n when the rule would keep it (--spec-window)
+            // Wave 4a, method D-2: the adaptive chain length (K = 2..4 from an EMA of the accepted / offered ratio), cooperating with the
+            // window policy: a draft is made only when BOTH the policy's rule and the controller want one, so the controller only ever
+            // ends a chain earlier (low acceptance, or a draft the head is unsure of); it never forces a longer one.  Only with the
+            // automatic window (--spec-window auto); ARCHI_Q4_ADAPTIVE_MTP=0 turns it off.
+            archi_own::mtp_adaptive_q4::AdaptiveDraftController adaptive_ctl;
+            const char* adaptive_env = archi::env::get("ARCHI_Q4_ADAPTIVE_MTP");
+            const bool adaptive_on = use_mtp && !req_minp_rule && !(adaptive_env != nullptr && std::strcmp(adaptive_env, "0") == 0);
             const typename O::MtpMore draft_more = [&](int n, const float* pr) {
-                return req_minp_rule ? pr[n - 1] >= (float) req_spec_min_p : policy.mtp_extend(pr, n, S_mtp);
+                if (req_minp_rule) return pr[n - 1] >= (float) req_spec_min_p;
+                const bool policy_ok = policy.mtp_extend(pr, n, S_mtp);
+                return adaptive_on ? (policy_ok && adaptive_ctl.should_extend(n, pr, S_mtp - 1)) : policy_ok;
             };
             policy.set_scale_all(req_minp_rule);
             while (!pl_ran && !cancelled && produced_n < max_new) {
@@ -2382,6 +2405,7 @@ inline int handle_gen_request(BindT& b) {
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window) {
                     policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // this round's drafts, before the next are made
+                    if (adaptive_on && T_mtp > 1) adaptive_ctl.observe(T_mtp - 1, std::min(a, T_mtp - 1));
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
                 }
                 if (O::mtp_top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {

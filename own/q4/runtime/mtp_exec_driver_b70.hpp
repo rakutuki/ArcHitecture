@@ -27,6 +27,9 @@
 #include "../../runtime/mtp_planner_b70.hpp"
 #include "../memory/native_dense_loader_q4.hpp"
 #include "../memory/native_weights_driver_q4.hpp"
+#include "../weights/mtp_gguf_q4.hpp"        // Wave 4a: the body GGUF's own blk.40 (Q5_K) as the draft layer
+#include "mtp_adaptive_q4.hpp"               // Wave 4a: --mtp source resolution (is_gguf_path), D-2 adaptive chain
+#include "state_slot_key_q4.hpp"             // Wave 4a: (layer, pass_slot) key, for the later looped pass
 
 #include <algorithm>
 #include <atomic>
@@ -48,9 +51,20 @@ namespace md = archi_own::mtp_driver_b70;   // the host orchestration of the dra
 namespace dl = archi_own::dense_loader_b70;
 namespace mp = archi_own::mtp_planner_b70;
 namespace nw = archi_own::native_weights_b70;
+namespace mg = archi_own::mtp_gguf_q4;
+namespace ma = archi_own::mtp_adaptive_q4;
+namespace ss4 = archi_own::state_slot_q4;
 
 inline constexpr float EPS = 1e-6f;
 inline constexpr int GGML_Q8_0 = 8;
+inline constexpr int GGML_Q5_K = 13;
+
+// Wave 4a, looped-pass readiness: the draft layer's recurrent / K/V state is addressed by a (layer, pass_slot) key.  The draft
+// layer is one attention layer (blk.<n_layers>), run once per call, so pass_slot is always kPassSlot = 0 and there is exactly
+// one slot: no extra VRAM, no change of any offset (a later looped pass would give it n_pass_slots > 1).
+inline constexpr int32_t kPassSlot = 0;
+constexpr ss4::StateSlotKey mtp_state_key(int32_t n_layers) { return ss4::StateSlotKey{n_layers, kPassSlot}; }
+static_assert(mtp_state_key(40).pass_slot == 0 && mtp_state_key(40) == ss4::StateSlotKey{40, 0});
 using Clock = md::Clock;
 using Bump = md::Bump;
 inline constexpr int kDpN = md::kDpN;
@@ -204,6 +218,19 @@ struct Self {
     float*& dummy_inj;
     int64_t& cap;
     int64_t& attn_scratch_floats;
+    // Wave 4a (Package B): embedded blk.40 + MTP x Language Guard
+    bool& embedded_gguf;
+    bool& native_experts;
+    typename Ops::NativeExpertLayout& native_layout;
+    uint8_t*& nat_xq;
+    void*& nat_scratch;
+    const uint32_t*& ctx_mask_dev;
+    const uint32_t*& ctx_mask_captured;
+    const float*& h_ctx_scale;
+    const float*& m_ctx_scale;
+    const uint32_t*& ends_ja_mask_dev;
+    const uint32_t*& ends_ja_captured;
+    bool& ctx_row_is_step0;
 };
 
 /// What a slot drafter borrows from the main one (--batch-mtp): plain values, the main drafter being const.
@@ -221,6 +248,9 @@ struct Shared {
     int32_t* dvocab;
     const std::vector<int32_t>* dvocab_host;
     int64_t n_dvocab;
+    bool embedded_gguf = false;
+    bool native_experts = false;
+    typename Ops::NativeExpertLayout native_layout{};
 };
 
 // ---- 1. env switches, the stage profile, mapped staging, the parallel-load helpers ----
@@ -392,14 +422,22 @@ const uint16_t* tensor_bf16(const Tensors& tensors, const uint8_t* dense, const 
     const auto* t = md::find_tensor(tensors, name, "bf16");
     return t ? (const uint16_t*) (dense + t->off) : nullptr;
 }
+// The dense quantized matrices are Q8_0 (the external dense.bin) or Q5_K (the body GGUF's blk.40): both go to native_mmvq /
+// the prefill GEMM under the type this returns, so the whole record_forward reads either unchanged.
+template <class Tensors>
+const typename Tensors::value_type* find_quant(const Tensors& tensors, const char* name) {
+    const auto* t = md::find_tensor(tensors, name, "q8_0");
+    return t ? t : md::find_tensor(tensors, name, "q5_k");
+}
 template <class Ops, class Tensors>
 int tensor_q8_type(const Tensors& tensors, const char* name) {
+    if (md::find_tensor(tensors, name, "q5_k") != nullptr) return GGML_Q5_K;
     const auto* t = md::find_tensor(tensors, name, "q8_0");
     return t && t->q8_rows ? (int) Ops::kNativeQ8Rows : GGML_Q8_0;
 }
 template <class Tensors>
 const void* tensor_q8(const Tensors& tensors, const uint8_t* dense, const char* name) {
-    const auto* t = md::find_tensor(tensors, name, "q8_0");
+    const auto* t = find_quant(tensors, name);
     return t ? dense + t->off : nullptr;
 }
 template <class Ops, class Tensors> const float* f32(Self<Ops, Tensors>& self, const char* name) { return tensor_f32(self.tensors, self.dense, name); }
@@ -408,6 +446,125 @@ template <class Ops, class Tensors> int q8_type(Self<Ops, Tensors>& self, const 
 template <class Ops, class Tensors> const void* q8(Self<Ops, Tensors>& self, const char* name) { return tensor_q8(self.tensors, self.dense, name); }
 template <class Ops, class Tensors> int64_t first_needed(Self<Ops, Tensors>& self) {
     return (self.window > 0 && self.prompt_len > 0) ? self.prompt_len - self.window - 64 : 0;
+}
+
+// ---- Wave 4a: the draft layer from the body GGUF's own blk.40 ----
+
+/// The upload of the 256 experts in the native [gate|up|down] layout: a ring of pinned slots (an expert blob each), the copy
+/// of one overlapping the host fill of the next; without pinned memory or events, the synchronous copy.
+template <class Ops>
+bool upload_embedded_experts(const std::string& gguf, const mg::EmbeddedMtpPlan& plan, uint8_t* experts_dev, std::string& err) {
+    constexpr int kSlots = 8;
+    using Event = typename Ops::Event;
+    const uint64_t blob = plan.experts.blob_bytes;
+    void* slot[kSlots] = {};
+    Event* ev[kSlots] = {};
+    bool pinned = true;
+    for (int i = 0; i < kSlots && pinned; ++i)
+        pinned = Ops::alloc_host(&slot[i], (size_t) blob) && Ops::event_create(&ev[i]);
+    bool recorded[kSlots] = {};
+    auto cleanup = [&] {
+        Ops::stream_sync(nullptr);   // every copy is read out of a slot: drained before the pinned memory goes
+        for (int i = 0; i < kSlots; ++i) {
+            if (ev[i]) Ops::event_destroy(ev[i]);
+            if (slot[i]) Ops::free(slot[i]);
+            ev[i] = nullptr;
+            slot[i] = nullptr;
+        }
+    };
+    bool failed = false;
+    std::string why;
+    const bool read_ok = mg::stream_embedded_mtp_experts(
+        gguf, plan,
+        [&](int64_t idx, const uint8_t* b, size_t n) {
+            uint8_t* dst = experts_dev + (size_t) idx * (size_t) blob;
+            if (!pinned) {
+                if (!Ops::copy(dst, b, n)) { failed = true; return false; }
+                return true;
+            }
+            const int k = (int) (idx % kSlots);
+            if (recorded[k] && !Ops::event_sync(ev[k])) { failed = true; return false; }
+            std::memcpy(slot[k], b, n);
+            if (!Ops::copy_async(dst, slot[k], n, nullptr) || !Ops::event_record(ev[k], nullptr)) { failed = true; return false; }
+            recorded[k] = true;
+            return true;
+        },
+        why);
+    cleanup();
+    if (!read_ok || failed) {
+        err = "mtp: embedded experts upload failed: " + (why.empty() ? std::string(Ops::last_error()) : why);
+        return false;
+    }
+    return true;
+}
+
+/// load()'s embedded branch (shared == nullptr): probe blk.<L>, upload the dense part and the experts, build the native expert
+/// layout.  Fills tensors, dense, experts, native_layout, embedded_gguf, native_experts and vram; the figures for the log go out.
+template <class Ops, class Tensors>
+bool load_embedded_gguf(Self<Ops, Tensors>& self, const std::string& gguf, const typename Ops::ModelGeometry& g,
+                        double& dense_mib, double& experts_mib, double& moved_mib, std::string& err) {
+    mg::EmbeddedMtpPlan plan;
+    std::string perr;
+    if (!mg::probe_embedded_mtp_gguf(gguf, &plan, &perr)) { err = "mtp: " + perr; return false; }
+    const auto& x = plan.experts;
+    if (x.n_expert != (int64_t) g.n_expert || x.n_embd != (int64_t) g.n_embd || x.n_ff != (int64_t) g.n_ff) {
+        err = "mtp: the embedded experts [" + std::to_string(x.n_expert) + " x " + std::to_string(x.n_embd) + " x " +
+              std::to_string(x.n_ff) + "] do not match the model geometry";
+        return false;
+    }
+    if (!Ops::native_expert_supported(x.gu_type, x.d_type, x.n_embd, x.n_ff, x.gu_type)) {
+        err = "mtp: the embedded experts' types (" + std::to_string(x.gu_type) + " / " + std::to_string(x.d_type) +
+              ") are not supported by the native expert kernels";
+        return false;
+    }
+    // the layout the kernels read, from the engine's own factory (gu_row, d_row, up_row, up_off, down_off, bytes); its blob must be
+    // the one stream_embedded_mtp_experts writes.  No Hadamard fold: the blk.40 experts are stored plain (had_block 0).
+    typename Ops::NativeExpertLayout L = Ops::native_expert_layout(x.gu_type, x.d_type, x.n_embd, x.n_ff, x.gu_type);
+    if ((uint64_t) L.bytes != x.blob_bytes || (uint64_t) L.up_off != x.up_off || (uint64_t) L.down_off != x.down_off || L.had_block != 0) {
+        err = "mtp: the native expert layout (" + std::to_string((unsigned long long) L.bytes) + " B) disagrees with the GGUF blob (" +
+              std::to_string((unsigned long long) x.blob_bytes) + " B)";
+        return false;
+    }
+    for (const auto& d : plan.tensors) {
+        typename Tensors::value_type t;
+        t.name = d.name; t.kind = d.kind; t.rows = d.rows; t.cols = d.cols; t.off = d.off; t.bytes = d.bytes;
+        if constexpr (requires { t.ggml_type; }) t.ggml_type = d.ggml_type;
+        self.tensors.push_back(std::move(t));
+    }
+    std::vector<uint8_t> dense_host;
+    const bool eh_swap = md::env_nonzero("ARCHI_MTP_EH_SWAP");
+    if (!mg::load_embedded_mtp_dense_host(gguf, plan, dense_host, eh_swap, err)) { err = "mtp: " + err; return false; }
+    if (!Ops::alloc_device((void**) &self.dense, plan.dense_bytes)) { err = "mtp: dense weights allocation failed"; return false; }
+    if (!Ops::copy(self.dense, dense_host.data(), (size_t) plan.dense_bytes)) { err = "mtp: dense weights upload failed"; return false; }
+    bool has_q8 = false;
+    for (const auto& t : self.tensors) has_q8 = has_q8 || t.kind == "q8_0";
+    if (has_q8) {   // a Q8_0 blk.40: the projections go into the rows layout, as dense.bin's do (Q5_K stays as stored)
+        void* const cs0 = Ops::compute_ptr();
+        md::rewrite_rows_tensors(
+            self.tensors, [](int cols) { return Ops::native_q8_0_rows_ok(cols); },
+            [&](const auto& t) { Ops::native_q8_0_to_rows(self.dense + t.off, (int) t.cols, (int) t.rows, cs0); });
+        Ops::compute_finish();
+    }
+    if (!Ops::alloc_device((void**) &self.experts, (size_t) x.total_bytes)) { err = "mtp: the 256 embedded experts do not fit in VRAM"; return false; }
+    if (!upload_embedded_experts<Ops>(gguf, plan, self.experts, err)) return false;
+    Ops::stream_sync(nullptr);
+    self.native_layout = L;
+    self.embedded_gguf = true;
+    self.native_experts = true;
+    self.vram += plan.dense_bytes + x.total_bytes;
+    dense_mib = (double) plan.dense_bytes / 1048576.0;
+    experts_mib = (double) x.total_bytes / 1048576.0;
+    moved_mib = dense_mib + experts_mib;
+    return true;
+}
+
+/// The path of the draft head's token subset: ARCHI_MTP_DRAFT_VOCAB when set, else <dir>/draft_vocab.bin; none (empty) for an
+/// embedded-GGUF drafter, which shares the main model's whole head.
+inline std::string draft_vocab_path(const std::string& rt_dir) {
+    const char* e = archi::env::get("ARCHI_MTP_DRAFT_VOCAB");
+    if (e != nullptr && *e != '\0') return e;
+    if (ma::is_gguf_path(rt_dir)) return std::string();
+    return rt_dir + "/draft_vocab.bin";
 }
 
 // ---- load: the files, the VRAM, the K/V state, the buffers ----
@@ -432,12 +589,19 @@ bool load(Self<Ops, Tensors>& self, const std::string& rt_dir, const typename Op
         self.tensors = *shared->tensors;
         self.owns_weights = false;
         self.owns_draft_head = false;
+        self.embedded_gguf = shared->embedded_gguf;
+        self.native_experts = shared->native_experts;
+        self.native_layout = shared->native_layout;
     }
+    double log_dense_mib = 0, log_experts_mib = (double) g.n_expert * Ops::kBlob / 1048576.0, log_moved_mib = 0;
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole "drafter files" cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
     const auto t_files = std::chrono::steady_clock::now();
     // ---- the index and the dense weights
-    if (shared == nullptr) {
+    if (shared == nullptr && ma::is_gguf_path(rt_dir)) {
+        // Wave 4a: the body GGUF's blk.40 (Q5_K), no dense.txt / dense.bin / experts.bin
+        if (!load_embedded_gguf(self, rt_dir, g, log_dense_mib, log_experts_mib, log_moved_mib, err)) return false;
+    } else if (shared == nullptr) {
         std::vector<archi_own::mtp_planner_b70::MtpTensorDesc> parsed;
         if (!archi_own::mtp_planner_b70::parse_dense_txt(rt_dir + "/dense.txt", parsed, err)) return false;
         for (const auto& d : parsed) {
@@ -516,7 +680,10 @@ bool load(Self<Ops, Tensors>& self, const std::string& rt_dir, const typename Op
         }
         self.vram += dense_bytes;
         self.vram += bytes;
+        log_dense_mib = (double) self.tensors.back().off / 1048576.0;
+        log_moved_mib = (double) g.n_expert * Ops::kBlob / 1048576.0 + log_dense_mib;
     }
+    if (shared != nullptr && !self.tensors.empty()) log_dense_mib = (double) self.tensors.back().off / 1048576.0;
     for (const char* n : md::kRequiredQ8) if (!q8(self, n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
 
     // ---- the layer's own K/V (dense attention: no indexer state is read)
@@ -608,6 +775,10 @@ bool load(Self<Ops, Tensors>& self, const std::string& rt_dir, const typename Op
         self.out_ids = b.take<int32_t>(T + 4);
         self.probs = b.take<float>(T + 4);
         self.dummy_inj = b.take<float>(HC);
+        if (self.native_experts) {   // Wave 4a: the native expert kernels' q8_1 input image and scratch
+            self.nat_xq = b.take<uint8_t>(T * (N / 32) * 36);
+            self.nat_scratch = b.take<uint8_t>(Ops::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff));
+        }
     };
     Bump count;
     carve(count);
@@ -634,13 +805,16 @@ bool load(Self<Ops, Tensors>& self, const std::string& rt_dir, const typename Op
     if (shared != nullptr)
         std::fprintf(stderr, "architec mtp: shared draft weights, %.0f MiB of private state and buffers\n",
                      (double) self.vram / 1048576.0);
+    else if (self.embedded_gguf)
+        std::fprintf(stderr, "architec mtp: embedded draft layer (blk.40, Q5_K native) loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), "
+                             "read in %.2f s (%.0f MiB/s)\n",
+                     (double) self.vram / 1048576.0, log_experts_mib, log_dense_mib, files_s,
+                     files_s > 0 ? log_moved_mib / files_s : 0.0);
     else
         std::fprintf(stderr, "architec mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in "
                              "%.2f s (%.0f MiB/s)\n",
-                     (double) self.vram / 1048576.0, (double) g.n_expert * Ops::kBlob / 1048576.0,
-                     (double) self.tensors.back().off / 1048576.0, files_s,
-                     files_s > 0 ? ((double) g.n_expert * Ops::kBlob + (double) self.tensors.back().off) /
-                                       1048576.0 / files_s : 0.0);
+                     (double) self.vram / 1048576.0, log_experts_mib, log_dense_mib, files_s,
+                     files_s > 0 ? log_moved_mib / files_s : 0.0);
     return true;
 }
 
@@ -665,7 +839,8 @@ uint64_t bind_bytes(const std::string& rt_dir, int max_t, bool has_head_logits, 
                     bool has_cparams, uint64_t head_row_bytes, int64_t n_vocab) {
     uint64_t bytes = has_head_logits ? 0 : (uint64_t) max_t * (uint64_t) n_vocab * sizeof(float);
     if (!has_dhead && owns_draft_head && !full_head_env()) {
-        bytes += md::draft_vocab_bytes(rt_dir + "/draft_vocab.bin", head_row_bytes);
+        const std::string dv = draft_vocab_path(rt_dir);   // none for an embedded-GGUF drafter: it shares the main head as is
+        if (!dv.empty()) bytes += md::draft_vocab_bytes(dv, head_row_bytes);
     }
     // coupled draft sampling (ARCHI_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
     // the split scratch (64 lists of 64 entries at most) and the parameters
@@ -756,7 +931,8 @@ bool bind(Self<Ops, Tensors>& self, const typename Ops::WeightTable& wt, const t
     // the draft head's token subset, when tools/draft_vocab.py wrote one
     if (self.dhead == nullptr && shared == nullptr && !full_head_env()) {
         std::vector<uint8_t> raw;
-        if (read_file<Ops>(self.rt_dir + "/draft_vocab.bin", raw) && md::draft_vocab_rows(raw.size()) > 0) {
+        const std::string dv_path = draft_vocab_path(self.rt_dir);
+        if (!dv_path.empty() && read_file<Ops>(dv_path, raw) && md::draft_vocab_rows(raw.size()) > 0) {
             self.n_dvocab = md::draft_vocab_rows(raw.size());
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             if (!Ops::alloc_device((void**) &self.dvocab, raw.size()) ||
@@ -986,11 +1162,22 @@ bool record_forward(Self<Ops, Tensors>& self, int T, int step_row0, typename Ops
             else Ops::router_top10(self.logits + t * g.n_expert, 1, (int) g.n_expert, (int) K, self.ids + t * K, self.w + t * K, cs);
         }
         dp_stamp<Ops>(7, cs);   // the router (with the branch off, the shared expert too)
+        if (self.native_experts) {
+            // Wave 4a: the embedded blk.40's Q5_K experts, in the native [gate|up|down] blobs.  The same group table (hit_dst =
+            // the entry t*K+k, hit_slot = its token) the S2 kernel takes goes to native_expert_grouped as ent_dst / ent_tok, as the
+            // verify window's call does; the activations are the experts' canonical q8_1 (one scale a 256 where whole).
+            Ops::moe_group_resident(self.ids, (int) (T * K), (int) K, self.experts, (int64_t) self.native_layout.bytes, self.grp_ptr,
+                               self.grp_start, self.grp_counts, self.hit_dst, self.hit_slot, cs);
+            Ops::quantize_q8_1_rows(self.mixed, (int64_t) T, (int64_t) N, self.nat_xq, cs);
+            Ops::native_expert_grouped(self.native_layout, self.grp_ptr, self.grp_start, self.grp_counts, self.hit_dst, self.hit_slot,
+                                  (int64_t) (T * K), (int64_t) (T * K), self.nat_xq, self.nat_scratch, self.parts, cs);
+        } else {
         Ops::moe_group_resident(self.ids, (int) (T * K), (int) K, self.experts, (int64_t) Ops::kBlob, self.grp_ptr,
                            self.grp_start, self.grp_counts, self.hit_dst, self.hit_slot, cs);
         Ops::quantize_q8_0_scaled(self.mixed, self.hit_xq, self.hit_xs, (int64_t) T * N, cs);
         Ops::moe_grouped_s2(self.grp_ptr, self.grp_start, self.grp_counts, self.hit_dst, self.hit_slot, (int64_t) T * K, (int64_t) T * K, self.hit_xq,
                        self.hit_xs, self.hit_scratch, self.parts, cs);
+        }
         dp_stamp<Ops>(8, cs);   // before the join
         if (branch && !Ops::stream_join(cs, self.side)) {
             err = std::string("mtp: the shared expert's branch: ") + Ops::last_error();
@@ -1033,16 +1220,24 @@ bool record_forward(Self<Ops, Tensors>& self, int T, int step_row0, typename Ops
         if (self.coupled_rec) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
-            Ops::coupled_draft_sample(self.head_logits, (int) nv, sub ? self.dvocab : nullptr, sub ? self.dinv : nullptr, (int) self.n_vocab,
-                                 self.cparams, self.cring, Ops::kCoupledHistCap, self.coupled_j, step, self.cscratch, self.out_ids, self.probs, cs);
+            // Wave 4a MTP x Language Guard: the token before this draft is tok[row[0]] (the round graph) or tok[0] (a chain step), and
+            // "ends in Japanese" is looked up on the device (ends_ja_mask_dev; null: the static per-row mask of the parameters)
+            const int32_t* prev_row = self.ctx_row_is_step0 ? self.row : nullptr;
+            Ops::coupled_draft_sample_ctx(self.head_logits, (int) nv, sub ? self.dvocab : nullptr, sub ? self.dinv : nullptr, (int) self.n_vocab,
+                                 self.cparams, self.cring, Ops::kCoupledHistCap, self.coupled_j, step, self.cscratch,
+                                 self.ends_ja_mask_dev, self.tok, prev_row, self.out_ids, self.probs, cs);
             dp_stamp<Ops>(12, cs);
             dp_stamp<Ops>(13, cs);
             return true;
         }
-        if (self.bias_rec && self.bias_dev != nullptr && self.m_bias_scale != nullptr) {
-            // Phase 26 (R3): biased greedy draft graph reading mapped 4 B bias_scale at run time
-            Ops::sample_greedy_prob_map_biased(self.head_logits, T, (int) nv, sub ? self.dvocab : nullptr,
-                                               self.bias_dev, self.m_bias_scale, self.out_ids, self.probs, cs);
+        if (self.bias_rec && (self.bias_dev != nullptr || self.ctx_mask_dev != nullptr)) {
+            // Phase 26 (R3): biased greedy draft graph reading mapped 4 B bias_scale at run time; Wave 4a: plus the context bias
+            // (its own mapped scale), added when the token before the draft ends in Japanese
+            const int32_t* prev_row = self.ctx_row_is_step0 ? self.row : nullptr;
+            Ops::sample_greedy_prob_map_biased_ctx(self.head_logits, T, (int) nv, sub ? self.dvocab : nullptr,
+                                                   self.bias_dev, self.m_bias_scale, self.ctx_mask_dev, self.m_ctx_scale,
+                                                   self.ends_ja_mask_dev, self.tok, prev_row, (int) self.n_vocab, self.out_ids,
+                                                   self.probs, cs);
             dp_stamp<Ops>(12, cs);
             dp_stamp<Ops>(13, cs);
             return true;
@@ -1106,6 +1301,54 @@ bool capture_prefill_dev(Self<Ops, Tensors>& self, int T, std::string& err) {
     return wt_scope.done(finish_capture<Ops>(self.cs, ok, self.prefill_dev_exec[T], "prefill (device inputs)", err));
 }
 
+// ---- Wave 4a: the graphs bake the context-bias pointers (the mask, the JA-ending bitset), so a change recaptures them ----
+
+/// After a biased or coupled graph was captured: the pointers it was captured with.
+template <class Ops, class Tensors>
+void note_ctx_captured(Self<Ops, Tensors>& self) {
+    self.ctx_mask_captured = self.ctx_mask_dev;
+    self.ends_ja_captured = self.ends_ja_mask_dev;
+}
+
+/// Destroy the biased graphs (and the coupled ones, which read the JA-ending bitset too) captured with other pointers than the
+/// current ones; the next draft() recaptures.  Nothing exists to destroy: no work, no stream sync.
+template <class Ops, class Tensors>
+void drop_stale_ctx_graphs(Self<Ops, Tensors>& self) {
+    const bool ends_stale = self.ends_ja_mask_dev != self.ends_ja_captured;
+    const bool b_stale = ends_stale || self.bias_dev != self.bias_dev_captured || self.ctx_mask_dev != self.ctx_mask_captured;
+    auto any = [](auto& arr) { for (auto* e : arr) if (e) return true; return false; };
+    const bool have_b = any(self.round_exec_b) || any(self.step_exec_b), have_c = any(self.round_exec_c) || any(self.step_exec_c);
+    if (!((b_stale && have_b) || (ends_stale && have_c))) return;
+    if (self.cs) Ops::stream_sync(self.cs);
+    if (b_stale) {
+        for (auto& e : self.round_exec_b) { if (e) { Ops::graph_destroy(e); e = nullptr; } }
+        for (auto& e : self.step_exec_b)  { if (e) { Ops::graph_destroy(e); e = nullptr; } }
+    }
+    if (ends_stale) {
+        for (auto& e : self.round_exec_c) { if (e) { Ops::graph_destroy(e); e = nullptr; } }
+        for (auto& e : self.step_exec_c)  { if (e) { Ops::graph_destroy(e); e = nullptr; } }
+    }
+    self.bias_dev_captured = self.bias_dev;
+    self.ctx_mask_captured = self.ctx_mask_dev;
+    self.ends_ja_captured = self.ends_ja_mask_dev;
+}
+
+/// MtpDrafter::set_draft_ctx_bias.  `h_scale` is what the host reads, `m_scale` what the graphs read (mapped); all null: off.
+template <class Ops, class Tensors>
+void set_draft_ctx_bias(Self<Ops, Tensors>& self, const uint32_t* d_ctx_mask, const float* h_scale, const float* m_scale,
+                        const uint32_t* d_ends_ja_mask) {
+    self.ctx_mask_dev = d_ctx_mask;
+    self.h_ctx_scale = h_scale;
+    self.m_ctx_scale = m_scale;
+    self.ends_ja_mask_dev = d_ends_ja_mask;
+    drop_stale_ctx_graphs(self);
+    if (self.coupled_active && self.h_cparams != nullptr) {
+        const float cbs = (d_ctx_mask != nullptr && h_scale != nullptr) ? *h_scale : 0.0f;
+        self.h_cparams->ctx_bias_mask = (cbs != 0.0f) ? d_ctx_mask : nullptr;
+        self.h_cparams->ctx_bias_scale = cbs;
+    }
+}
+
 template <class Ops, class Tensors>
 bool capture_round(Self<Ops, Tensors>& self, int T, bool coupled, std::string& err, bool biased = false) {
     const bool use_b = !coupled && biased;
@@ -1142,7 +1385,9 @@ bool capture_round(Self<Ops, Tensors>& self, int T, bool coupled, std::string& e
         self.coupled_rec = coupled;
         self.bias_rec = use_b;
         self.coupled_j = 0;
+        self.ctx_row_is_step0 = true;   // the round's draft follows tok[row[0]] (the accepted row)
         ok = record_forward(self, 1, ra, self.cs, err, /*rest_only=*/true);
+        self.ctx_row_is_step0 = false;
         self.coupled_rec = false;
         self.bias_rec = false;
     }
@@ -1152,6 +1397,7 @@ bool capture_round(Self<Ops, Tensors>& self, int T, bool coupled, std::string& e
     g_dp_base = -1;
     const bool done = finish_capture<Ops>(self.cs, ok, exec, coupled ? "round (coupled)" : (use_b ? "round (biased)" : "round"), err);
     if (done && use_b) self.bias_dev_captured = self.bias_dev;
+    if (done && (use_b || coupled)) note_ctx_captured(self);
     return wt_scope.done(done);
 }
 
@@ -1175,6 +1421,7 @@ bool capture_step(Self<Ops, Tensors>& self, int j, bool coupled, std::string& er
     self.coupled_rec = coupled;
     self.bias_rec = use_b;
     self.coupled_j = j;
+    self.ctx_row_is_step0 = false;   // a chain step's draft follows tok[0] (the previous step's token, left by mtp_select)
     bool ok = record_forward(self, 1, row, self.cs, err);
     self.coupled_rec = false;
     self.bias_rec = false;
@@ -1184,6 +1431,7 @@ bool capture_step(Self<Ops, Tensors>& self, int j, bool coupled, std::string& er
     g_dp_base = -1;
     const bool done = finish_capture<Ops>(self.cs, ok, exec, coupled ? "step (coupled)" : (use_b ? "step (biased)" : "step"), err);
     if (done && use_b) self.bias_dev_captured = self.bias_dev;
+    if (done && (use_b || coupled)) note_ctx_captured(self);
     return wt_scope.done(done);
 }
 
@@ -1349,11 +1597,18 @@ bool draft(Self<Ops, Tensors>& self, int T, const int32_t* tokens, int64_t p, in
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = self.coupled_active;   // coupled draft sampling for this request: its own graphs
     const float cur_bs = (self.bias_dev != nullptr) ? (self.h_bias_scale != nullptr ? *self.h_bias_scale : 1.0f) : 0.0f;
+    // Wave 4a MTP x Language Guard: the context bias (0 = off) as the host sees it now
+    const float cur_cbs = (self.ctx_mask_dev != nullptr && self.h_ctx_scale != nullptr) ? *self.h_ctx_scale : 0.0f;
     if (cp && self.h_cparams != nullptr) {
         self.h_cparams->logit_bias = (cur_bs != 0.0f) ? self.bias_dev : nullptr;
         self.h_cparams->bias_scale = cur_bs;
+        self.h_cparams->ctx_bias_mask = (cur_cbs != 0.0f) ? self.ctx_mask_dev : nullptr;
+        self.h_cparams->ctx_bias_scale = cur_cbs;
     }
-    const bool use_b = !cp && self.bias_dev != nullptr && self.m_bias_scale != nullptr && cur_bs != 0.0f;
+    const bool use_b = !cp && ((self.bias_dev != nullptr && self.m_bias_scale != nullptr && cur_bs != 0.0f) ||
+                               (self.ctx_mask_dev != nullptr && self.m_ctx_scale != nullptr && self.ends_ja_mask_dev != nullptr &&
+                                cur_cbs != 0.0f));
+    drop_stale_ctx_graphs(self);   // graphs captured with other bias / mask pointers are recaptured below
     if (!capture_round(self, T, cp, err, use_b)) return false;
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
@@ -1417,8 +1672,10 @@ bool draft(Self<Ops, Tensors>& self, int T, const int32_t* tokens, int64_t p, in
     // Phase 14 D1: the last graph's final kernel is mtp_select (h_out last) on the in-order m.cs; skip the closing sync only
     // when no other kernel follows it or runs beside it: no side branch, no force_token (reads mapped h_force the next
     // draft rewrites), no coupled graph (mapped params), no stage profile (host copy after the sync)
+    // Wave 4a D1-1: a biased graph (bias scale read from mapped memory inside the graph) closes like the plain one: its last kernel
+    // is still mtp_select, in order on m.cs
     run.skip_final_sync = md::m14_mtp_opt() && !(mtp_shared_branch_on() && self.side != nullptr) && !self.force_on && !cp &&
-                          !use_b && !draft_profile_env<Ops>();
+                          !draft_profile_env<Ops>();
     int n = 0;
     if (!md::run_draft_chain(ops, run, more, g_dss, t0, err, n)) return false;
     if (n_drafts) *n_drafts = n;
