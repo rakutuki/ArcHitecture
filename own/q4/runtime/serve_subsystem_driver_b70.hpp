@@ -2438,8 +2438,8 @@ inline int run_serve_mode(B& b) {
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                     int n_got = 0;
                     slot_mtp[(size_t) b]->set_max_drafts(k_next);
-                    if (!O::gpu_copy(slot_mtp_rows[(size_t) b], ver.final_R_all() + (size_t) first[a] * stride,
-                                     (size_t) span[a] * stride * sizeof(float)) ||
+                    if (!O::gpu_copy_async(slot_mtp_rows[(size_t) b], ver.final_R_all() + (size_t) first[a] * stride,
+                                           (size_t) span[a] * stride * sizeof(float), slot_mtp[(size_t) b]->stream()) ||
                         !slot_mtp[(size_t) b]->draft(span[a], outb + first[a], pos[first[a]], keep[(size_t) b] - 1,
                                                      sl.draft.data(), err, nullptr, {}, &n_got)) {
                         // Wave 5a (P0-3): never kill the serve process or peer slots on an MTP draft failure;

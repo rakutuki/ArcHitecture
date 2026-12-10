@@ -76,7 +76,7 @@
 
 // Wave 3b (Q4): the engine identifies itself in `architec --version` (the first token of the line stays `architec`).
 #ifndef ARCHI_Q4_VERSION
-#define ARCHI_Q4_VERSION "architec-q4-1.3.0"
+#define ARCHI_Q4_VERSION "architec-q4-1.4.0"
 #endif
 
 namespace archi_own::startup_init_driver_b70 {

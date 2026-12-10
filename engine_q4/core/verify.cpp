@@ -236,6 +236,7 @@ Verifier::~Verifier() {
         ev_done_, ev_commit_, commit_done_, arena_b_, h_commitb_, logit_bias_device_, prof_pin_, arena_,
         hosts, sizeof(hosts) / sizeof(hosts[0])};
     ve::release_verifier_resources(b, GpuCommonOps{});   // syncs and destroys the streams first
+    exec_bm_is_res_.clear();
     free_slot_guard_state();
 }
 
@@ -524,7 +525,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     }
     return true;
 }
-bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) { VW_BIND(vwb); return archi_own::verify_window_driver_b70::capture_batch<vwo::Ops>(vwb, rows, S, hbase, err); }
+bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) { VW_BIND(vwb); return archi_own::verify_window_driver_b70::capture_batch<vwo::Ops>(vwb, rows, S, hbase, err, &exec_bm_is_res_); }
 bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) { VW_BIND(vwb); return archi_own::verify_window_driver_b70::capture_commit_batch<vwo::Ops>(vwb, rows, S, hbase, err); }
 bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
     int rows[8] = {};
@@ -579,7 +580,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
 }
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
-    VW_BIND(vwb); return archi_own::verify_window_driver_b70::run_slot_rows<vwo::Ops>(vwb, rows, S, tokens, pos, pool, user, out, err);
+    VW_BIND(vwb); return archi_own::verify_window_driver_b70::run_slot_rows<vwo::Ops>(vwb, rows, S, tokens, pos, pool, user, out, err, &exec_bm_is_res_);
 }
 bool Verifier::commit_slots(std::string& err) {
     std::vector<int> keep(slots_.size(), 0);
@@ -604,7 +605,7 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     return ok;
 }
 
-bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) { VW_BIND(vwb); return archi_own::verify_window_driver_b70::batch_launch<vwo::Ops>(vwb, base, S, tokens, pos, err); }
+bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) { VW_BIND(vwb); return archi_own::verify_window_driver_b70::batch_launch<vwo::Ops>(vwb, base, S, tokens, pos, err, &exec_bm_is_res_); }
 int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) { VW_BIND(vwb); return archi_own::verify_window_driver_b70::batch_poll<vwo::Ops>(vwb, pool, user, err); }
 
 // Wave 3c: a row is resampled when its slot is stochastic OR has a live bias / context bias / penalty; anything else keeps the

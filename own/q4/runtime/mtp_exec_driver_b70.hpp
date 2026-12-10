@@ -1513,12 +1513,20 @@ bool warmup_cold_jit(Self<Ops, Tensors>& self, std::string& err) {
         err = e.empty() ? "mtp warmup: eager forward failed" : e;
         return false;
     }
-    // 2. Pre-capture the common prefill graphs (T=1 and T=max_t) sequentially while the GPU is idle.
-    for (int T : {1, self.max_t}) {
-        if (T < 1 || T >= (int) std::size(self.prefill_dev_exec) || self.prefill_dev_exec[T]) continue;
-        std::string cap_err;
-        if (!capture_prefill_dev(self, T, cap_err)) {
-            std::fprintf(stderr, "architec mtp: warmup prefill_dev capture T=%d deferred (%s)\n", T, cap_err.c_str());
+    // 2. Optional pre-capture of common prefill graphs (opt-in via ARCHI_Q4_MTP_WARMUP_CAPTURE=1).
+    // Step 1 already JIT-compiled all MTP SYCL kernels outside graph finalization and stopped preload_kernels();
+    // deferring prefill_dev_exec capture avoids ~171 MiB startup graph VRAM overhead and ~1.5 s boot latency.
+    static const bool precapture = [] {
+        const char* e = archi::env::get("ARCHI_Q4_MTP_WARMUP_CAPTURE");
+        return e != nullptr && std::strtol(e, nullptr, 10) != 0;
+    }();
+    if (precapture) {
+        for (int T : {1, self.max_t}) {
+            if (T < 1 || T >= (int) std::size(self.prefill_dev_exec) || self.prefill_dev_exec[T]) continue;
+            std::string cap_err;
+            if (!capture_prefill_dev(self, T, cap_err)) {
+                std::fprintf(stderr, "architec mtp: warmup prefill_dev capture T=%d deferred (%s)\n", T, cap_err.c_str());
+            }
         }
     }
     return true;

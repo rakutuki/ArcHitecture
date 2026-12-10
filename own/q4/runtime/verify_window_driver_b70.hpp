@@ -2249,27 +2249,52 @@ inline bool init_slots(Bind& vwb, const std::vector<typename O::t_SessionState*>
     return true;
 }
 
+// Wave 5a: zero-doorbell all-resident batch graph (ARCHI_Q4_BATCH_RES_GRAPH=0 disables; default ON)
+inline bool batch_res_graph_on() {
+    static const bool on = [] {
+        const char* e = archi::env::get("ARCHI_Q4_BATCH_RES_GRAPH");
+        return e == nullptr || std::strtol(e, nullptr, 10) != 0;
+    }();
+    return on;
+}
+
 // ---- Verifier::capture_batch
 template <class O, class Bind>
-inline bool capture_batch(Bind& vwb, const int* rows, int S, int hbase, std::string& err) {
+inline bool capture_batch(Bind& vwb, const int* rows, int S, int hbase, std::string& err,
+                          std::map<std::vector<int>, bool>* exec_bm_is_res = nullptr) {
     VWD_USE_OPS(O);
     auto& batch_rec_ = vwb.batch_rec_;
     auto& brow_ = vwb.brow_;
     auto& cs_ = vwb.cs_;
     auto& exec_bm_ = vwb.exec_bm_;
+    auto& recording_res_ = vwb.recording_res_;
+    auto& res_graph_ = vwb.res_graph_;
     auto& row_base_ = vwb.row_base_;
+    auto& all_resident = vwb.all_resident;
     auto& batch_key = vwb.batch_key;
     auto& record_window = vwb.record_window;
     using gpu_Graph = typename O::t_gpu_Graph;
     static constexpr auto gpu_abandon_capture = O::f_gpu_abandon_capture;
     static constexpr auto gpu_begin_capture = O::f_gpu_begin_capture;
     static constexpr auto gpu_end_capture = O::f_gpu_end_capture;
+    static constexpr auto gpu_graph_destroy = O::f_gpu_graph_destroy;
     static constexpr auto gpu_last_error = O::f_gpu_last_error;
     static constexpr auto gpu_stream_sync = O::f_gpu_stream_sync;
-    gpu_Graph*& ex = exec_bm_[batch_key(rows, S, hbase)];
-    if (ex != nullptr) return true;
+    const auto key = batch_key(rows, S, hbase);
+    const bool want_res = (exec_bm_is_res != nullptr) && res_graph_ && all_resident() && batch_res_graph_on();
+    gpu_Graph*& ex = exec_bm_[key];
+    if (ex != nullptr) {
+        if (exec_bm_is_res == nullptr) return true;
+        auto it = exec_bm_is_res->find(key);
+        if (it != exec_bm_is_res->end() && it->second == want_res) return true;
+        // Residency changed since capture: safely rebuild the batch graph for the current mode.
+        (void) gpu_stream_sync(cs_);
+        gpu_graph_destroy(ex);
+        ex = nullptr;
+    }
     if (!gpu_begin_capture(cs_)) { err = "verify: begin batch capture failed"; return false; }
     batch_rec_ = true;
+    recording_res_ = want_res;
     row_base_ = hbase;
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
@@ -2279,6 +2304,7 @@ inline bool capture_batch(Bind& vwb, const int* rows, int S, int hbase, std::str
     } catch (const std::exception& e) {
         rerr = std::string("verify: batch capture: ") + e.what();
     }
+    recording_res_ = false;
     batch_rec_ = false;
     row_base_ = 0;
     if (!ok) {
@@ -2290,9 +2316,11 @@ inline bool capture_batch(Bind& vwb, const int* rows, int S, int hbase, std::str
         err = std::string("verify: end batch capture: ") + gpu_last_error();
         return false;
     }
+    if (exec_bm_is_res != nullptr) (*exec_bm_is_res)[key] = want_res;
     const bool synced = gpu_stream_sync(cs_);
-    std::fprintf(stderr, "architec verify: captured the batch window over slots %s (sync %s)\n",
+    std::fprintf(stderr, "architec verify: captured the batch window over slots %s%s (sync %s)\n",
                  vd::format_row_list(rows, S).c_str(),
+                 want_res ? " [all-resident, zero-doorbell]" : "",
                  synced ? "ok" : gpu_last_error());
     return true;
 }
@@ -2402,7 +2430,8 @@ inline bool capture_commit_batch(Bind& vwb, const int* rows, int S, int hbase, s
 
 // ---- Verifier::run_slot_rows
 template <class O, class Bind>
-inline bool run_slot_rows(Bind& vwb, const int* rows, int S, const int32_t* tokens, const int64_t* pos, typename O::t_PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+inline bool run_slot_rows(Bind& vwb, const int* rows, int S, const int32_t* tokens, const int64_t* pos, typename O::t_PoolMultiFn pool, void* user, int32_t* out, std::string& err,
+                          const std::map<std::vector<int>, bool>* exec_bm_is_res = nullptr) {
     VWD_USE_OPS(O);
     auto& copy_ = vwb.copy_;
     auto& cs_ = vwb.cs_;
@@ -2440,7 +2469,13 @@ inline bool run_slot_rows(Bind& vwb, const int* rows, int S, const int32_t* toke
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    if (!gpu_graph_launch(exec_bm_[batch_key(rows, S, 0)], cs_)) {
+    const auto key = batch_key(rows, S, 0);
+    bool res = false;
+    if (exec_bm_is_res != nullptr) {
+        auto it = exec_bm_is_res->find(key);
+        if (it != exec_bm_is_res->end()) res = it->second;
+    }
+    if (!gpu_graph_launch(exec_bm_[key], cs_)) {
         err = std::string("verify: batch launch: ") + gpu_last_error();
         return false;
     }
@@ -2449,7 +2484,7 @@ inline bool run_slot_rows(Bind& vwb, const int* rows, int S, const int32_t* toke
     WaitTarget wtgt;
     wtgt.stream = cs_;
     const vd::WaitOps wops = wait_ops(wtgt);
-    for (int64_t k = 0; k < le_ - lb_; ++k) {
+    for (int64_t k = 0; !res && k < le_ - lb_; ++k) {
         const int64_t l = lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
@@ -2466,7 +2501,8 @@ inline bool run_slot_rows(Bind& vwb, const int* rows, int S, const int32_t* toke
         ms_pool += ms_since(b);
     }
     if (!gpu_stream_sync(cs_)) { err = std::string("verify batch: ") + gpu_last_error(); return false; }
-    gpu_stream_sync(copy_);   // no host function of this window may raise flag B in the next one
+    if (!res || !m14_hooks() || m14_copy_take((const void*) copy_))
+        gpu_stream_sync(copy_);   // no host function of this window may raise flag B in the next one
     ++windows;
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the rows go on to the next stage, as in run()
         if (next_ == nullptr) return true;
@@ -2483,7 +2519,8 @@ inline bool run_slot_rows(Bind& vwb, const int* rows, int S, const int32_t* toke
 
 // ---- Verifier::batch_launch
 template <class O, class Bind>
-inline bool batch_launch(Bind& vwb, int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
+inline bool batch_launch(Bind& vwb, int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err,
+                         const std::map<std::vector<int>, bool>* exec_bm_is_res = nullptr) {
     VWD_USE_OPS(O);
     auto& b_k_ = vwb.b_k_;
     auto& b_last_ = vwb.b_last_;
@@ -2507,9 +2544,15 @@ inline bool batch_launch(Bind& vwb, int base, int S, const int32_t* tokens, cons
     int rows[8] = {};
     vd::fill_slot_rows(rows, S, base);
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+    const auto key = batch_key(rows, S, base);
+    bool res = false;
+    if (exec_bm_is_res != nullptr) {
+        auto it = exec_bm_is_res->find(key);
+        if (it != exec_bm_is_res->end()) res = it->second;
+    }
     // the commit right behind the window: every row of a batch window is kept
-    if (!gpu_graph_launch(exec_bm_[batch_key(rows, S, base)], cs_) ||
-        !gpu_graph_launch(commit_bm_[batch_key(rows, S, base)], cs_)) {
+    if (!gpu_graph_launch(exec_bm_[key], cs_) ||
+        !gpu_graph_launch(commit_bm_[key], cs_)) {
         err = std::string("verify: batch launch: ") + gpu_last_error();
         return false;
     }
@@ -2517,7 +2560,7 @@ inline bool batch_launch(Bind& vwb, int base, int S, const int32_t* tokens, cons
     if (ple_stage()) vd::advance_slot_ple_prev(slots_, rows, S, tokens);   // the host's side of the commit (the hash's last two tokens)
     b_running_ = true;
     b_k_ = 0;
-    b_steps_ = le_ - lb_;
+    b_steps_ = res ? 0 : (le_ - lb_);
     b_last_ = Clock::now();
     return true;
 }

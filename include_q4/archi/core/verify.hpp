@@ -332,6 +332,7 @@ private:
     bool last_batch_ = false;
 
     std::map<std::vector<int>, archi::gpu::Graph*> exec_bm_, commit_bm_;
+    std::map<std::vector<int>, bool> exec_bm_is_res_;   ///< Wave 5a: true when exec_bm_[key] was captured zero-doorbell (all-resident)
     std::map<std::vector<int>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;
