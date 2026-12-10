@@ -9,6 +9,7 @@
 #include "runtime/env_b70.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstring>
 #include <new>
@@ -198,7 +199,7 @@ struct Ops {
     ARCHI_FE_EACH(ARCHI_VWO_FS, ex_, archi::core, lm_head, moe_route, moe_finish)
     ARCHI_FE_EACH(ARCHI_VWO_FS, ex_, archi::kernels, sample_greedy_nonfinite, logits_nonfinite_rows)
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, bf16_gemv_fp32_mmvf, bf16_gemv_fp32_mmvf_multi, bf16_gemv_fp32_mmvf_multi_aux, broadcast_streams, copy_from_mapped, copy_i32_from_mapped)
-    ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, copy_i32_from_mapped_unless, copy_indexed, copy_or_zero_from_mapped, copy_rows_from_mapped, cvec, cvec_apply)
+    ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, copy_i32_from_mapped_unless, copy_indexed, copy_or_zero_from_mapped, copy_rows_from_mapped, cvec, cvec_apply, cvec_apply_rows)
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, doorbell_publish, embedding_gather_dev, f32_to_bf16_bulk, fetch_blobs, fused_gr_q8_fuse, fused_gr_read_multi)
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, fwht256_inplace_cuda, gdn_ab_multi, gdn_commit_layers, gdn_conv_commit, gdn_conv_l2_multi, gdn_step_norm_multi)
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, gpu_stamp, gr_write, gr_write_multi, hadamard_rows, kv_append_q4_step, kv_append_q4_steps)
@@ -241,12 +242,13 @@ Verifier::~Verifier() {
 // ---- Wave 3c: per-slot Language Guard / penalty state ----
 
 void Verifier::free_slot_guard_state() {
-    if (slot_rt_ctl_h_.empty() && slot_logit_bias_dev_.empty() && slot_recent_dev_.empty()) return;
+    if (slot_rt_ctl_h_.empty() && slot_logit_bias_dev_.empty() && slot_recent_dev_.empty() && h_batch_cvec_scale_ == nullptr) return;
     const OnDevice on_device(device_);
     for (float*& p : slot_logit_bias_dev_) if (p != nullptr) { archi::gpu::free(p); p = nullptr; }
     for (int32_t*& p : slot_recent_dev_) if (p != nullptr) { archi::gpu::free(p); p = nullptr; }
     for (uint32_t*& p : slot_ctx_mask_h_) if (p != nullptr) { archi::gpu::free(p); p = nullptr; }
     for (auto*& p : slot_rt_ctl_h_) if (p != nullptr) { archi::gpu::free(p); p = nullptr; }
+    if (h_batch_cvec_scale_ != nullptr) { archi::gpu::free(h_batch_cvec_scale_); h_batch_cvec_scale_ = nullptr; m_batch_cvec_scale_ = nullptr; }
     slot_logit_bias_dev_.clear();
     slot_recent_dev_.clear();
     slot_recent_n_.clear();
@@ -256,6 +258,7 @@ void Verifier::free_slot_guard_state() {
     slot_rt_ctl_m_.clear();
     slot_has_bias_.clear();
     slot_has_ctx_bias_.clear();
+    slot_cvec_scale_.clear();
 }
 
 bool Verifier::alloc_slot_guard_state() {
@@ -271,6 +274,7 @@ bool Verifier::alloc_slot_guard_state() {
     slot_rt_ctl_m_.assign(n, nullptr);
     slot_has_bias_.assign(n, false);
     slot_has_ctx_bias_.assign(n, false);
+    slot_cvec_scale_.assign(n, 0.0f);
     // the 64-byte control block of every slot is allocated up front (its address is bound into the slot's drafter graphs
     // and must not move); the bias vector, mask and recent-token buffers wait for the first request that needs them
     for (size_t i = 0; i < n; ++i) {
@@ -283,6 +287,21 @@ bool Verifier::alloc_slot_guard_state() {
         }
         slot_rt_ctl_h_[i] = new (hp) archi_own::rt_ctl::RuntimeControlState{};
         slot_rt_ctl_m_[i] = static_cast<archi_own::rt_ctl::RuntimeControlState*>(mp);
+    }
+    // Wave 3c + R2: allocate the fixed-address per-row cvec scale table (host-mapped USM, 0 B dedicated VRAM)
+    // ONLY when a control vector is loaded, before any batch graph is captured.
+    if (archi::kernels::cvec().loaded() && max_t_ > 0) {
+        void* hp = nullptr;
+        void* mp = nullptr;
+        const size_t bytes = static_cast<size_t>(max_t_) * sizeof(float);
+        if (!archi::gpu::alloc_host(&hp, bytes) || !archi::gpu::device_pointer(&mp, hp)) {
+            if (hp != nullptr) archi::gpu::free(hp);
+            free_slot_guard_state();
+            return false;
+        }
+        h_batch_cvec_scale_ = static_cast<float*>(hp);
+        m_batch_cvec_scale_ = static_cast<float*>(mp);
+        for (int t = 0; t < max_t_; ++t) h_batch_cvec_scale_[t] = 0.0f;
     }
     return true;
 }
@@ -342,6 +361,14 @@ void Verifier::set_slot_rt_scales(int slot, float bias_scale, float ctx_bias_sca
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
+void Verifier::set_slot_cvec_scale(int slot, float scale) {
+    if (!in_slots(slot)) return;
+    const size_t s = static_cast<size_t>(slot);
+    const float clean = std::isfinite(scale) ? scale : 0.0f;
+    slot_cvec_scale_[s] = clean;
+    archi_own::rt_ctl::set_cvec_scale(slot_rt_ctl_h_[s], clean, archi::kernels::cvec().mode == 1);
+}
+
 void Verifier::clear_slot_lang_guard(int slot) {
     if (!in_slots(slot)) return;
     const size_t s = static_cast<size_t>(slot);
@@ -351,7 +378,7 @@ void Verifier::clear_slot_lang_guard(int slot) {
     archi_own::rt_ctl::RuntimeControlState* h = slot_rt_ctl_h_[s];
     h->bias_scale = 0.0f;
     h->ctx_bias_scale = 0.0f;
-    h->flags = 0u;
+    h->flags &= ~(archi_own::rt_ctl::kFlagBiasActive | archi_own::rt_ctl::kFlagCtxBiasActive);
     ++h->generation;
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
@@ -404,7 +431,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 }
 const float* Verifier::final_R(int t) const { return R_ + static_cast<size_t>(t) * static_cast<size_t>(g_->hc * g_->n_embd); }
 bool Verifier::record_window(int T, archi::gpu::Stream cs, std::string& err) {
-    VW_BIND(vwb); return archi_own::verify_window_driver_b70::record_window<vwo::Ops>(vwb, T, cs, err);
+    VW_BIND(vwb); return archi_own::verify_window_driver_b70::record_window<vwo::Ops>(vwb, T, cs, err, m_batch_cvec_scale_);
 }
 
 std::string Verifier::profile_report() {
@@ -514,6 +541,13 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     val.n_slots = static_cast<int>(slots_.size());
     val.slot_max_cells_fn = [](int slot, void* c) -> int64_t { return static_cast<const Verifier*>(c)->slots_[static_cast<size_t>(slot)]->max_cells; };
     val.ctx = this;
+    if (h_batch_cvec_scale_ != nullptr) {
+        for (int t = 0; t < S && t < max_t_; ++t) {
+            h_batch_cvec_scale_[t] = in_slots(rows[t]) ? slot_cvec_scale_[static_cast<size_t>(rows[t])] : 0.0f;
+        }
+        for (int t = S; t < max_t_; ++t) h_batch_cvec_scale_[t] = 0.0f;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     const QsaShapes s = shapes_of(*g_);
     StageCtx sc{&s, ss_, this};
     return v19::run_stage_batch(

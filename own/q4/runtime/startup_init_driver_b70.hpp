@@ -580,7 +580,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             return 2;
         }
     }
-    if (!std::isfinite(o.temperature) || o.temperature < 0 || !std::isfinite(o.top_p) ||
+    if (!std::isfinite(o.temperature) || o.temperature < 0 || !std::isfinite(o.top_p) || !std::isfinite(o.top_nsigma) ||
         o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.expert_cache < -1 ||
         o.pool_workers < 0 || std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
                                            [](int slots) { return slots < 0; }) ||

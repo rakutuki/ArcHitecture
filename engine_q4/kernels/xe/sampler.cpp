@@ -19,7 +19,8 @@ static_assert(sizeof(OP) == sizeof(SamplerParams) && offsetof(OP, top_k) == offs
               offsetof(OP, bias_scale) == offsetof(SamplerParams, bias_scale) &&
               offsetof(OP, ctx_bias_mask) == offsetof(SamplerParams, ctx_bias_mask) &&
               offsetof(OP, ctx_bias_scale) == offsetof(SamplerParams, ctx_bias_scale) &&
-              offsetof(OP, ctx_prev_ja_mask) == offsetof(SamplerParams, ctx_prev_ja_mask),
+              offsetof(OP, ctx_prev_ja_mask) == offsetof(SamplerParams, ctx_prev_ja_mask) &&
+              offsetof(OP, top_nsigma) == offsetof(SamplerParams, top_nsigma),
               "sampler_b70::Params layout drifted from SamplerParams");
 namespace { sycl::queue& Q(void* s) { return core::Runtime::get().stream(s); } }
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len, const SamplerParams& p_in, int* out, void* stream) {

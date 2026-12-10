@@ -169,6 +169,7 @@ inline int run_generate_tail(Vars&& tail_vars_) {
     sp.seed = o.seed;
     sp.top_k = o.top_k;
     sp.top_p = o.top_p;
+    sp.top_nsigma = o.top_nsigma > 0.0f ? o.top_nsigma : -1.0f;
     sp.temperature = o.temperature;
     // what this run actually samples with (the speculative loop below gets the same parameters); serve samples
     // per request instead

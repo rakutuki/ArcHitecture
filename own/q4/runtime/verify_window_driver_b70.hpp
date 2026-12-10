@@ -164,6 +164,7 @@ inline double now_ms() { return std::chrono::duration<double, std::milli>(std::c
     [[maybe_unused]] static constexpr auto copy_rows_from_mapped = O::f_kn_copy_rows_from_mapped; \
     [[maybe_unused]] static constexpr auto cvec = O::f_kn_cvec; \
     [[maybe_unused]] static constexpr auto cvec_apply = O::f_kn_cvec_apply; \
+    [[maybe_unused]] static constexpr auto cvec_apply_rows = O::f_kn_cvec_apply_rows; \
     [[maybe_unused]] static constexpr auto doorbell_publish = O::f_kn_doorbell_publish; \
     [[maybe_unused]] static constexpr auto embedding_gather_dev = O::f_kn_embedding_gather_dev; \
     [[maybe_unused]] static constexpr auto f32_to_bf16_bulk = O::f_kn_f32_to_bf16_bulk; \
@@ -626,7 +627,7 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
 
 // ---- Verifier::record_window
 template <class O, class Bind>
-inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::string& err) {
+inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::string& err, const float* batch_cvec_scales = nullptr) {
     VWD_USE_OPS(O);
     auto& R_ = vwb.R_;
     auto& always_publish_ = vwb.always_publish_;
@@ -1594,9 +1595,13 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         if (l == g.n_layers - 1) {
             if (dec_batch) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-            if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            if (cvec().covers(l)) {
+                if (batch_rec_ && batch_cvec_scales != nullptr) cvec_apply_rows(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, batch_cvec_scales + tb, cs);
+                else cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            }
         } else if (cvec().covers(l)) {
-            cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
+            if (batch_rec_ && batch_cvec_scales != nullptr) cvec_apply_rows(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, batch_cvec_scales + tb, cs);
+            else cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
         return true;
     };

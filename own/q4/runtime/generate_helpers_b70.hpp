@@ -17,6 +17,7 @@
 #include "../../runtime/adapt_tier_b70.hpp"
 #include "../../runtime/env_b70.hpp"
 #include "../../runtime/kv_grow_b70.hpp"
+#include "../../weights/gguf_reader_b70.hpp"
 #include "../../runtime/watchdog_b70.hpp"
 
 #include <algorithm>
@@ -259,12 +260,68 @@ struct GpuStageT {
 // `Opts`: cvec_files (path, scale), cvec_mode, cvec_first, cvec_last, cvec_single; `Geo`: n_layers, n_embd, hc.
 // `Ops` (static): `file_ops()` -> kv_grow_b70::ControlVecFileOps, `upload(res, mode, n_embd, hc, err)`, and
 // `IdentityBuilder` (constructed from a seed; i64(name, v), bytes(name, p, n), digest()).
+// Q4 pre-load safety guard (keeps shared own/runtime/kv_grow_b70.hpp untouched for architec.exe):
+// 1. Rejects out-of-range / inverted layer ranges cleanly before clamping produces "41..39".
+// 2. Inspects GGUF direction.<l> tensors for strict decimal layer suffix and exact 1D [n_embd] shape.
+inline bool validate_control_vector_inputs_q4(const std::vector<archi_own::kv_grow_b70::ControlVecSpec>& specs,
+                                              int64_t n_layers, int64_t n_embd, int cvec_first, int cvec_last,
+                                              std::string& err) {
+    if (n_layers <= 1 || n_embd <= 0) {
+        err = "control vector: invalid model geometry";
+        return false;
+    }
+    if (cvec_first >= n_layers) {
+        err = "control vector layer range start (" + std::to_string(cvec_first) +
+              ") exceeds model layers (1.." + std::to_string(n_layers - 1) + ")";
+        return false;
+    }
+    if (cvec_first >= 0 && cvec_last >= 0 && cvec_last < cvec_first) {
+        err = "control vector layer range is inverted (" + std::to_string(cvec_first) +
+              ".." + std::to_string(cvec_last) + ")";
+        return false;
+    }
+    for (const auto& sp : specs) {
+        try {
+            archi::weights::GgufFile f(sp.path);
+            for (const auto& t : f.tensors()) {
+                if (t.name.rfind("direction.", 0) != 0) continue;
+                const std::string suffix = t.name.substr(10);
+                if (suffix.empty()) {
+                    err = sp.path + ": invalid control vector tensor name '" + t.name + "' (empty layer index)";
+                    return false;
+                }
+                for (char ch : suffix) {
+                    if (ch < '0' || ch > '9') {
+                        err = sp.path + ": invalid control vector tensor name '" + t.name + "' (non-numeric layer suffix)";
+                        return false;
+                    }
+                }
+                if (t.shape.size() != 1 || t.shape[0] != static_cast<uint64_t>(n_embd)) {
+                    std::string got = std::to_string(t.shape.size()) + "D [";
+                    for (size_t di = 0; di < t.shape.size(); ++di) {
+                        if (di > 0) got += ", ";
+                        got += std::to_string(t.shape[di]);
+                    }
+                    got += "]";
+                    err = sp.path + ": " + t.name + " must be 1D [" + std::to_string(n_embd) + "], got " + got;
+                    return false;
+                }
+            }
+        } catch (const std::exception& ex) {
+            err = sp.path + ": " + ex.what();
+            return false;
+        }
+    }
+    return true;
+}
+
 template <class Ops, class Opts, class Geo>
 bool load_control_vectors(const Opts& o, const Geo& g, std::string& summary, uint64_t& digest, std::string& err) {
     namespace kvb = archi_own::kv_grow_b70;
     std::vector<kvb::ControlVecSpec> specs;
     specs.reserve(o.cvec_files.size());
     for (const auto& [path, scale] : o.cvec_files) specs.push_back({path, scale});
+    if (!validate_control_vector_inputs_q4(specs, g.n_layers, g.n_embd, o.cvec_first, o.cvec_last, err)) return false;
     const kvb::ControlVecFileOps ops = Ops::file_ops();
     kvb::ControlVecHostResult res;
     if (!kvb::load_control_vectors_host(specs, g.n_layers, g.n_embd, o.cvec_mode, o.cvec_first, o.cvec_last,

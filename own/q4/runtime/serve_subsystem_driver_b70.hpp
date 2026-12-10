@@ -2115,6 +2115,7 @@ inline int run_serve_mode(B& b) {
             std::vector<int32_t> ids;
             bool cached = false;           ///< idle, and its session still holds `ids`
             bool cvec = true;              ///< the control vector setting `ids` were read with
+            float cvec_scale = 1.0f;       ///< continuous R2 scale this slot was admitted / read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
@@ -2342,6 +2343,7 @@ inline int run_serve_mode(B& b) {
             // Wave 3c: a slot's guard and drafter bindings end with it (no state leaks into the request that takes the slot next)
             auto release_slot_guard = [&](int b) {
                 stage_ver(n_stages - 1).clear_slot_lang_guard(b);
+                for (int st = 0; st < n_stages; ++st) stage_ver(st).set_slot_cvec_scale(b, 0.0f);
                 BSlot& rs = bs[(size_t) b];
                 rs.lg_phase.reset_inactive();
                 rs.has_bias = rs.has_guard_bias = rs.has_ctx_bias = false;

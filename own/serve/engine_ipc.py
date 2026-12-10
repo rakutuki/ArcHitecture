@@ -100,6 +100,9 @@ def sampling_keys(s):
     mp = s.get("min_p")
     if mp is not None and 0 < mp <= 1:
         k.append("min_p=%g" % mp)
+    tns = s.get("top_nsigma")
+    if tns is not None and float(tns) > 0.0:   # off (None / <= 0): nothing is added, the line is byte-identical
+        k.append("top_nsigma=%g" % float(tns))
     pen = False
     for src, key, neutral in (("repetition_penalty", "penalty_repeat", 1.0), ("frequency_penalty", "penalty_freq", 0.0),
                               ("presence_penalty", "penalty_present", 0.0)):

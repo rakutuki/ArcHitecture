@@ -5,6 +5,7 @@ import argparse
 import collections
 import hmac
 import json
+import math
 import os
 import struct
 import sys
@@ -224,6 +225,52 @@ def resolve_api_key(cli=None, cfg=None, env=None):
     return None
 
 
+def parse_top_nsigma(v, name="top_nsigma"):
+    """Validate a Top-n-sigma value: a finite number (bool / NaN / Inf / non-numeric -> ValueError). Returns float or None."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        raise ValueError('"%s" must be a number, not a boolean' % name)
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise ValueError('"%s" must be a finite number, not %r' % (name, v))
+    if not math.isfinite(f):
+        raise ValueError('"%s" must be finite, not %r' % (name, v))
+    return f
+
+
+def resolve_default_top_nsigma(cli=None, cfg=None, env=None):
+    """CLI --top-nsigma > config "top_nsigma" > env ARCHI_TOP_NSIGMA > ARCH_TOP_NSIGMA > -1.0 (off). <= 0 means off."""
+    cfg = cfg or {}
+    senv = os.environ if env is None else env
+    cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    cands = [("--top-nsigma", cli), ('"top_nsigma"', cfg.get("top_nsigma"))]
+    for key in ("ARCHI_TOP_NSIGMA", "ARCH_TOP_NSIGMA"):
+        ev = senv.get(key)
+        if ev is None or str(ev).strip() == "":
+            ev = cfg_env.get(key)
+        cands.append((key, ev if ev is None or str(ev).strip() != "" else None))
+    for name, v in cands:
+        f = parse_top_nsigma(v, name)
+        if f is not None:
+            return f if f > 0.0 else -1.0
+    return -1.0
+
+
+def resolve_request_top_nsigma(req, default=-1.0):
+    """Request top-level top_nsigma > extra_body.top_nsigma > the server default. Returns a float (<= 0: off)."""
+    v = req.get("top_nsigma")
+    if v is None:
+        eb = req.get("extra_body")
+        if isinstance(eb, dict):
+            v = eb.get("top_nsigma")
+    f = parse_top_nsigma(v)
+    if f is None:
+        return default
+    return f if f > 0.0 else -1.0
+
+
 class Service:
     def model_card(self):
         return {"id": self.model_name, "object": "model", "owned_by": "architecture"}
@@ -232,7 +279,8 @@ class Service:
         return matches_model_id(requested, self.model_name)
 
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0):
+        self.top_nsigma_default = top_nsigma_default if top_nsigma_default and top_nsigma_default > 0.0 else -1.0
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
         self.reasoning_budget_tokens = int(reasoning_budget_tokens or 0)
@@ -357,6 +405,7 @@ class Service:
         info = getattr(self.engine, "info", None)
         rc = self.lang_guard.metrics(info)
         rc["control_vector"] = self.cvec.metrics(info)
+        rc["top_nsigma_default"] = self.top_nsigma_default
         return rc
 
     def _latency_summary(self):
@@ -446,6 +495,9 @@ class Service:
             max_new = max(1, min(int(want), ctx - len(ids)) if ctx else int(want))
             sampling = {k: req.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
                                                 "frequency_penalty", "presence_penalty", "seed", "logit_bias")}
+            tns = resolve_request_top_nsigma(req, self.top_nsigma_default)   # ValueError -> HTTP 400
+            if tns > 0.0:
+                sampling["top_nsigma"] = tns    # absent when off: the GEN / BGEN line stays byte-identical
             ckpt = req.get("architec_checkpoint")
             if ckpt is None:
                 ckpt = req.get("strata_checkpoint")  # hidden legacy field
@@ -976,6 +1028,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     cv_cli = cvec_cli if cvec_cli is not None else cfg.get("_cli_cvec")
     cvec_cfg = cv.ControlVectorConfig.from_dict(cfg.get("control_vector"), cli_overrides=cv_cli)
     api_key = resolve_api_key(api_key, cfg)
+    tns_default = resolve_default_top_nsigma(cfg.get("_cli_top_nsigma"), cfg)
     rbt = cfg.get("reasoning_budget_tokens")
     if isinstance(rbt, float) and rbt.is_integer():
         rbt = int(rbt)
@@ -987,7 +1040,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
         return Service(MockEngine(tok), tok, tmpl, name, MockVision(), kw,
                        int(cfg.get("default_max_tokens", 4096)), rbt, ka,
                        lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg,
-                       conversation_save_dir=conv_dir, api_key=api_key)
+                       conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default)
     job = WinJob()
     args = conversation_save_args(cfg, list(cfg.get("args", [])))
     args = learned_profile_args(cfg, args)
@@ -1020,7 +1073,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
         print(f"[architec] thinking budget: {rbt} tokens (reasoning_budget_tokens)", flush=True)
     svc = Service(eng, tok, tmpl, name, vis, kw, int(cfg.get("default_max_tokens", 4096)), rbt, ka,
                   lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg,
-                  conversation_save_dir=conv_dir, api_key=api_key)
+                  conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default)
     svc.winjob = job
     return svc
 
@@ -1080,8 +1133,12 @@ def main(argv=None):
     ap.add_argument("--cvec-dir", default=None)
     ap.add_argument("--cvec-layers", default=None)
     ap.add_argument("--api-key", default=None, help="require this key (Bearer / X-API-Key); default: ARCHI_API_KEY or off")
+    ap.add_argument("--top-nsigma", type=float, default=None,
+                    help="default Top-n-sigma for requests that do not set top_nsigma (<= 0: off); default: config / ARCHI_TOP_NSIGMA / off")
     a = ap.parse_args(argv)
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}
+    if a.top_nsigma is not None:
+        cfg = dict(cfg, _cli_top_nsigma=a.top_nsigma)
     if a.lang_guard is not None:
         cfg = dict(cfg)
         cfg["_cli_lang_guard"] = a.lang_guard

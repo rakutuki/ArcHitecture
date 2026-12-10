@@ -231,6 +231,7 @@ inline int handle_gen_request(BindT& b) {
             archi_own::serve_proto::SamplingSpec spec;
             spec.pcie_frac = o.pcie_frac;
             spec.spec_min_p = o.spec_min_p;
+            spec.top_nsigma = o.top_nsigma;   // the start-up default; a request's top_nsigma=F key overrides it
             spec.minp_rule = o.spec_window == "min-p";   // the window rule: a request's spec_min_p is the floor
             // GENI takes the same keys (#75: image requests were always greedy); its embedding file path is the first
             // token without an =.  Unknown keys are skipped: the ids start at the first token without '='.
@@ -541,6 +542,9 @@ inline int handle_gen_request(BindT& b) {
                 slot_source = sc.source;
                 slot_tokens = sc.tokens;
                 slot_ck = sc.checkpoint;
+                if (slot_source >= 0 && cvec_loaded && std::fabs(bs[(size_t) slot_source].cvec_scale - want_cvec_scale) > 1e-6f) {
+                    slot_source = -1; slot_tokens = 0; slot_ck = nullptr;
+                }
             }
             // #2228: a checkpoint or the live state whose TOKENS this prompt starts with, deeper than what is reused, but
             // whose pictures differ (a picture encoded again with other bits by an older server, which sends no keys, no
@@ -1224,6 +1228,7 @@ inline int handle_gen_request(BindT& b) {
                             sl.partial = true;
                             sl.partial_from0 = read_from == 0 || resumed_from0;
                             sl.cvec = cvec_cached;
+                            sl.cvec_scale = cvec_scale_cached;
                             for (const typename O::ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                                 if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
                                         [](int32_t xa, int64_t yb) { return (int64_t) xa == yb; }))
@@ -1277,6 +1282,7 @@ inline int handle_gen_request(BindT& b) {
             req_sp.seed = req_seed ? req_seed
                                    : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
             req_sp.min_p = std::clamp(req_min_p, 0.0f, 1.0f);
+            req_sp.top_nsigma = (std::isfinite(spec.top_nsigma) && spec.top_nsigma > 0.0f) ? spec.top_nsigma : -1.0f;   // solo + batch slots (slot_sp = req_sp)
             req_sp.penalty_last_n = std::max(req_penalty_last_n, 0);
             req_sp.penalty_repeat = req_penalty_repeat;
             req_sp.penalty_freq = req_penalty_freq;
@@ -2786,6 +2792,9 @@ inline int handle_gen_request(BindT& b) {
                     sl.max_new = admit_max_new;
                     sl.t0 = Clock::now();
                     sl.ids = live;
+                    sl.cvec = want_cvec;
+                    sl.cvec_scale = want_cvec_scale;
+                    for (int st = 0; st < n_stages; ++st) stage_ver(st).set_slot_cvec_scale(admit_slot, cvec_loaded ? want_cvec_scale : 0.0f);
                     // Wave 3c: this request's Language Guard / penalty state moves into the slot (its guard bias and scales in the
                     // last stage's verifier, the phase machine in the slot).  The tracker has already seen the first token x.
                     auto& gv = stage_ver(n_stages - 1);

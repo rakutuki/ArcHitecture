@@ -31,6 +31,7 @@ struct SamplerParams {
     const uint32_t* ctx_bias_mask = nullptr;
     float           ctx_bias_scale = 0.0f;
     uint32_t        ctx_prev_ja_mask = 0u;
+    float           top_nsigma = -1.0f;   // Top-n-sigma cut on the raw-logit std (<= 0: off, bit-identical to the old path)
 };
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,

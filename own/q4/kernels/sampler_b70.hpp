@@ -6,6 +6,7 @@
 #include <sycl/sycl.hpp>
 #include "runtime/env_b70.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -50,6 +51,7 @@ struct Params {
     const uint32_t* ctx_bias_mask = nullptr;   // Wave 3b-2: host-mapped USM bitset [ceil(n_vocab/32)] of context-penalized ids
     float           ctx_bias_scale = 0.0f;     // penalty added to masked ids (0.0f = off)
     uint32_t        ctx_prev_ja_mask = 0u;     // bit r set: window row r follows a JA-ending token
+    float           top_nsigma = -1.0f;        // Top-n-sigma: keep logits >= max' - n * sigma_raw (<= 0: off)
 };
 
 // Row-conditional context bias (soft TOK_BARE_LOWER_ASCII penalty).  Added BEFORE penalties / top-k / top-p / temperature.
@@ -207,8 +209,16 @@ inline void block_argmax(const sycl::nd_item<1>& it, int n_vocab, float* sv, int
 
 template <typename D>
 inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, const Params& pp, int t,
-                          float* probability = nullptr, const int32_t* sub_to_id = nullptr) {
+                          float* probability = nullptr, const int32_t* sub_to_id = nullptr, float raw_std = 0.0f) {
     const float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
+    // Top-n-sigma (before Top-P / Min-P / temperature): M' = the top logit AFTER the Language Guard / ctx bias / penalties,
+    // sigma_raw = the std of the raw logits (before them).  Shrinking k keeps min_keep from reviving a cut token.
+    if (pp.top_nsigma > 0.0f && raw_std > 0.0f && sycl::isfinite(sel_logit[0])) {
+        const float nsig_thresh = sel_logit[0] - pp.top_nsigma * raw_std;
+        int new_k = 1;
+        while (new_k < k && sel_logit[new_k] >= nsig_thresh) ++new_k;
+        k = new_k;
+    }
     int n_keep = k;
     float mx = sel_logit[0];
     for (int i = 1; i < k; ++i) mx = sycl::fmax(mx, sel_logit[i]);
@@ -301,9 +311,134 @@ inline void group_argmax_local(const sycl::nd_item<2>& it, const float* val, con
     }
 }
 
+// ---- Top-n-sigma (spec §7): sigma of the RAW logits ------------------------------------------------------------------
+// Pure CPU references (also the tests' oracle).  Population std (divide by the finite count) of the finite logits, two-pass
+// (mean first, then the squared deviations) in double; -inf / +inf / NaN entries are skipped.  Fewer than two finite
+// values: 0 (the cut then does nothing).
+inline float compute_raw_logit_std_cpu(const float* logits, int n_vocab) {
+    double sum = 0.0;
+    long long valid = 0;
+    for (int i = 0; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (std::isfinite(v)) { sum += (double) v; ++valid; }
+    }
+    if (valid <= 1) return 0.0f;
+    const double mean = sum / (double) valid;
+    double var = 0.0;
+    for (int i = 0; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (std::isfinite(v)) { const double d = (double) v - mean; var += d * d; }
+    }
+    return (float) std::sqrt(var / (double) valid);
+}
+
+// New k after the n-sigma cut of a descending list: the leading logits >= sorted[0] - top_nsigma * raw_std (at least 1).  The
+// same float arithmetic as pick_from_list.  top_nsigma <= 0, raw_std <= 0 or a non-finite top logit: k unchanged.
+inline int apply_top_nsigma_cutoff_sorted_cpu(const float* sorted_logits, int k, float top_nsigma, float raw_std) {
+    if (k <= 0) return k;
+    if (top_nsigma > 0.0f && raw_std > 0.0f && std::isfinite(sorted_logits[0])) {
+        const float thresh = sorted_logits[0] - top_nsigma * raw_std;
+        int new_k = 1;
+        while (new_k < k && sorted_logits[new_k] >= thresh) ++new_k;
+        return new_k;
+    }
+    return k;
+}
+
+// One work-group per row, `WG` (<= 1024, a multiple of 32) work-items.  D: the accumulation type (double where the device
+// has FP64, else float; either way two passes, the second after the mean is subtracted).  `guard` != nullptr: the guarded
+// (graph-captured) form - the kernel reads guard->top_nsigma at run time and writes 0 when it is <= 0.
+template <typename D>
+inline sycl::event raw_std_launch_b70(sycl::queue& q, const float* logits, int n_tokens, int n_vocab, float* d_raw_std,
+                                      const Params* guard) {
+    const size_t m = q.get_device().get_info<sycl::info::device::max_work_group_size>();
+    const int wg = m >= 1024 ? 1024 : m >= 512 ? 512 : 256;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<D, 1> s_acc(sycl::range<1>(kWarp), h);
+        sycl::local_accessor<int, 1> s_cnt(sycl::range<1>(kWarp), h);
+        sycl::local_accessor<D, 1> s_mean(sycl::range<1>(1), h);
+        sycl::local_accessor<int, 1> s_valid(sycl::range<1>(1), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * wg, (size_t) wg),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+#pragma clang fp reciprocal(off)
+            const sycl::sub_group sg = it.get_sub_group();
+            const int t = (int) it.get_group(0), tid = (int) it.get_local_id(0);
+            const int nthr = (int) it.get_local_range(0);
+            const int nw = nthr / kWarp;
+            const int warp = tid >> 5, lane = tid & 31;
+            if (guard != nullptr && !(guard->top_nsigma > 0.0f)) {
+                if (tid == 0) d_raw_std[t] = 0.0f;
+                return;
+            }
+            const float* l = logits + (size_t) t * n_vocab;
+            // pass 1: finite sum and count
+            D sum = 0;
+            int cnt = 0;
+            for (int i = tid; i < n_vocab; i += nthr) {
+                const float v = l[i];
+                if (sycl::isfinite(v)) { sum += (D) v; ++cnt; }
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                sum += sycl::permute_group_by_xor(sg, sum, off);
+                cnt += sycl::permute_group_by_xor(sg, cnt, off);
+            }
+            if (lane == 0) { s_acc[warp] = sum; s_cnt[warp] = cnt; }
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                D tot = 0;
+                int n = 0;
+                for (int w = 0; w < nw; ++w) { tot += s_acc[w]; n += s_cnt[w]; }
+                s_valid[0] = n;
+                s_mean[0] = n > 1 ? tot / (D) n : (D) 0;
+            }
+            sycl::group_barrier(it.get_group());
+            const int valid = s_valid[0];
+            if (valid <= 1) {
+                if (tid == 0) d_raw_std[t] = 0.0f;
+                return;
+            }
+            const D mean = s_mean[0];
+            // pass 2: squared deviations from the mean
+            D var_sum = 0;
+            for (int i = tid; i < n_vocab; i += nthr) {
+                const float v = l[i];
+                if (sycl::isfinite(v)) { const D d = (D) v - mean; var_sum += d * d; }
+            }
+            for (int off = 16; off > 0; off >>= 1) var_sum += sycl::permute_group_by_xor(sg, var_sum, off);
+            sycl::group_barrier(it.get_group());   // s_acc is reused
+            if (lane == 0) s_acc[warp] = var_sum;
+            sycl::group_barrier(it.get_group());
+            if (tid == 0) {
+                D tot = 0;
+                for (int w = 0; w < nw; ++w) tot += s_acc[w];
+                d_raw_std[t] = (float) sycl::sqrt(tot / (D) valid);
+            }
+        });
+    });
+}
+
+inline sycl::event compute_raw_std_b70(sycl::queue& q, bool has_fp64, const float* logits, int n_tokens, int n_vocab,
+                                       float* d_raw_std) {
+    return has_fp64 ? raw_std_launch_b70<double>(q, logits, n_tokens, n_vocab, d_raw_std, nullptr)
+                    : raw_std_launch_b70<float>(q, logits, n_tokens, n_vocab, d_raw_std, nullptr);
+}
+inline sycl::event compute_raw_std_b70(sycl::queue& q, const float* logits, int n_tokens, int n_vocab, float* d_raw_std) {
+    return compute_raw_std_b70(q, q.get_device().has(sycl::aspect::fp64), logits, n_tokens, n_vocab, d_raw_std);
+}
+inline sycl::event compute_raw_std_guarded_b70(sycl::queue& q, bool has_fp64, const float* logits, int n_vocab,
+                                               const Params* params, float* d_raw_std) {
+    return has_fp64 ? raw_std_launch_b70<double>(q, logits, 1, n_vocab, d_raw_std, params)
+                    : raw_std_launch_b70<float>(q, logits, 1, n_vocab, d_raw_std, params);
+}
+inline sycl::event compute_raw_std_guarded_b70(sycl::queue& q, const float* logits, int n_vocab, const Params* params,
+                                               float* d_raw_std) {
+    return compute_raw_std_guarded_b70(q, q.get_device().has(sycl::aspect::fp64), logits, n_vocab, params, d_raw_std);
+}
+
 template <int THREADS, typename D>
 inline sycl::event sample_launch(sycl::queue& q, const float* logits, int n_tokens, int n_vocab, const int* history,
-                                 int history_len, Params pp, bool greedy, size_t words, int* out) {
+                                 int history_len, Params pp, bool greedy, size_t words, int* out,
+                                 const float* d_raw_std = nullptr) {
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<unsigned, 1> bits(sycl::range<1>(words), h);
         sycl::local_accessor<float, 1> sv(sycl::range<1>(THREADS / kWarp), h);
@@ -351,7 +486,8 @@ inline sycl::event sample_launch(sycl::queue& q, const float* logits, int n_toke
                 sycl::group_barrier(it.get_group());
             }
 
-            const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], k, pp, t);
+            const float rstd = d_raw_std ? d_raw_std[t] : 0.0f;
+            const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], k, pp, t, nullptr, nullptr, rstd);
             if (tid == 0) out[t] = pick;
         });
     });
@@ -359,19 +495,19 @@ inline sycl::event sample_launch(sycl::queue& q, const float* logits, int n_toke
 
 inline sycl::event sample_launch_dispatch(sycl::queue& q, int wg, bool has_fp64, const float* logits, int n_tokens,
                                           int n_vocab, const int* history, int history_len, Params pp, bool greedy,
-                                          size_t words, int* out) {
+                                          size_t words, int* out, const float* d_raw_std = nullptr) {
     if (has_fp64) {
         if (wg == 1024)
-            return sample_launch<1024, double>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
+            return sample_launch<1024, double>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out, d_raw_std);
         if (wg == 512)
-            return sample_launch<512, double>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
-        return sample_launch<256, double>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
+            return sample_launch<512, double>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out, d_raw_std);
+        return sample_launch<256, double>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out, d_raw_std);
     }
     if (wg == 1024)
-        return sample_launch<1024, float>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
+        return sample_launch<1024, float>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out, d_raw_std);
     if (wg == 512)
-        return sample_launch<512, float>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
-    return sample_launch<256, float>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out);
+        return sample_launch<512, float>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out, d_raw_std);
+    return sample_launch<256, float>(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out, d_raw_std);
 }
 
 inline sycl::event split_stage1(sycl::queue& q, const float* logits, int n_tokens, int n_vocab, const int* history,
@@ -444,7 +580,7 @@ template <typename D>
 inline sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, Params pp, int k, int nb, const float* lv,
                                 const int* li, int* out, const Params* device_params = nullptr,
                                 const int32_t* step_rec = nullptr, const int32_t* sub_to_id = nullptr,
-                                int32_t* ring_out = nullptr, float* probability = nullptr) {
+                                int32_t* ring_out = nullptr, float* probability = nullptr, const float* d_raw_std = nullptr) {
     const int m = nb * k;
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> cv(sycl::range<1>((size_t) m), h);
@@ -480,7 +616,8 @@ inline sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, Param
             keep = sycl::min(keep, n_vocab);
             if (step_rec) chain.counter = coupled_draft_counter(step_rec[0]);
             float prob = 0;
-            const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], keep, chain, t, &prob, sub_to_id);
+            const float rstd = d_raw_std ? d_raw_std[t] : 0.0f;
+            const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], keep, chain, t, &prob, sub_to_id, rstd);
             if (tid == 0) {
                 const int id = sub_to_id ? sub_to_id[pick] : pick;
                 out[t] = id;
@@ -493,20 +630,22 @@ inline sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, Param
 
 inline sycl::event split_sample(sycl::queue& q, bool has_fp64, const float* logits, int n_tokens, int n_vocab,
                                 const int* history, int history_len, Params pp, int k, int nb, void* scratch,
-                                int* out) {
+                                int* out, const float* d_raw_std = nullptr) {
     const size_t lists = (size_t) n_tokens * nb * k;
     auto* lv = static_cast<float*>(scratch);
     auto* li = reinterpret_cast<int*>(lv + lists);
     split_stage1(q, logits, n_tokens, n_vocab, history, history_len, pp, k, nb, lv, li);
-    return has_fp64 ? split_stage2<double>(q, n_tokens, n_vocab, pp, k, nb, lv, li, out)
-                    : split_stage2<float>(q, n_tokens, n_vocab, pp, k, nb, lv, li, out);
+    return has_fp64 ? split_stage2<double>(q, n_tokens, n_vocab, pp, k, nb, lv, li, out, nullptr, nullptr, nullptr, nullptr,
+                                           nullptr, d_raw_std)
+                    : split_stage2<float>(q, n_tokens, n_vocab, pp, k, nb, lv, li, out, nullptr, nullptr, nullptr, nullptr,
+                                          nullptr, d_raw_std);
 }
 
 inline size_t coupled_draft_scratch_bytes(int nv) {
     if (nv <= 0) return 0;
     const size_t nb = ((size_t) nv + kSplitBl - 1) / kSplitBl;
     if (nb * kKMax > kSplitMax) return 0;
-    return nb * kKMax * 8 + (size_t) nv * sizeof(int32_t);
+    return nb * kKMax * 8 + (size_t) nv * sizeof(int32_t) + sizeof(float);   // + d_raw_std (Top-n-sigma)
 }
 
 inline void coupled_draft_stage(sycl::queue& q, const Params* mapped_params, const int32_t* mapped_hist,
@@ -533,6 +672,7 @@ inline void coupled_draft_sample_ctx(sycl::queue& q, bool has_fp64, float* logit
     auto* lv = static_cast<float*>(scratch);
     auto* li = reinterpret_cast<int32_t*>(lv + (size_t) nb * kKMax);
     auto* counts = li + (size_t) nb * kKMax;
+    auto* d_raw_std = reinterpret_cast<float*>(counts + nv);   // the scratch tail (coupled_draft_scratch_bytes: + sizeof(float))
     q.memset(counts, 0, (size_t) nv * sizeof(int32_t));
     q.parallel_for(sycl::range<1>((size_t) cap), [=](sycl::id<1> i) {
         const int h = coupled_hist_len(params->penalty_last_n, cap);
@@ -544,6 +684,9 @@ inline void coupled_draft_sample_ctx(sycl::queue& q, bool has_fp64, float* logit
             sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
                              sycl::access::address_space::global_space>(counts[sub]).fetch_add(1);
     });
+    // Top-n-sigma: sigma of the RAW logits, read before the in-place bias / penalty write below.  The device-side guard on
+    // params->top_nsigma (<= 0 writes 0) keeps the captured graph the same for ON and OFF.
+    compute_raw_std_guarded_b70(q, has_fp64, logits, nv, params, d_raw_std);
     q.parallel_for(sycl::range<1>((size_t) nv), [=](sycl::id<1> i) {
         float raw = logits[i];
         const float bs = params->bias_scale;
@@ -572,10 +715,10 @@ inline void coupled_draft_sample_ctx(sycl::queue& q, bool has_fp64, float* logit
     split_stage1(q, logits, 1, nv, nullptr, 0, unpenalized, k, nb, lv, li);
     if (has_fp64) {
         split_stage2<double>(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j,
-                             out_prob);
+                             out_prob, d_raw_std);
     } else {
         split_stage2<float>(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j,
-                            out_prob);
+                            out_prob, d_raw_std);
     }
 }
 

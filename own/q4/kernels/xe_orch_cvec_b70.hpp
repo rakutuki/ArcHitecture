@@ -75,6 +75,16 @@ inline void apply(Ops& ops, float* R, int64_t layer, int64_t T, int64_t r_ld, co
                                              (int) g_state.meta.n_embd, (int) g_state.meta.hc));
 }
 
+template <class Ops>
+inline void apply_rows(Ops& ops, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
+                       int64_t inj_ld, bool write, const float* row_scales, void* stream) {
+    if (!g_state.loaded() || T < 1) return;
+    const auto t = own_cv::tables(g_state, ops);
+    if (t.dir == nullptr) throw std::runtime_error("cvec_apply_rows: the control vector is not on this device (cvec_replicate)");
+    sh::finish_if_sync(stream, own_cv::apply(ops.stream(stream), R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, t, g_state.meta.mode,
+                                             (int) g_state.meta.n_embd, (int) g_state.meta.hc, row_scales));
+}
+
 /// Phase 20 (Track 2 round 2): upload, then (when it succeeded) fill the engine's public view `view`; false with `err` set when the upload failed.
 template <class Ops, class V>
 inline bool upload(Ops& ops, V& view, const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,

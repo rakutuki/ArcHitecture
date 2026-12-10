@@ -96,16 +96,29 @@ inline void sample_tokens(sycl::queue& q, void* st, const float* logits, int n_t
     int k = (pp.top_k > 0 && pp.top_k < os::kKMax) ? pp.top_k : os::kKMax;
     if (k > n_vocab) k = n_vocab;
     const int nb = (n_vocab + os::kSplitBl - 1) / os::kSplitBl;
+    // Top-n-sigma (greedy never gets here with it: nothing below changes for greedy or top_nsigma <= 0).  The row sigmas live in
+    // the tail of the split scratch (no extra resident allocation).
+    const bool use_nsigma = !greedy && pp.top_nsigma > 0.0f;
+    const size_t nsigma_bytes = use_nsigma ? (size_t) n_tokens * sizeof(float) : 0;
     if (!greedy && !old_sampler && nb * k <= os::kSplitMax) {
         const size_t lists = (size_t) n_tokens * nb * k;
-        if (void* scratch = split_scratch(q, lists * 8)) {
+        if (void* scratch = split_scratch(q, lists * 8 + nsigma_bytes)) {
+            float* d_raw_std = use_nsigma ? reinterpret_cast<float*>(static_cast<char*>(scratch) + lists * 8) : nullptr;
+            if (use_nsigma) os::compute_raw_std_b70(q, ::own::xe_dev::has_fp64(q), logits, n_tokens, n_vocab, d_raw_std);
             sh::finish_if_sync(st, os::split_sample(q, ::own::xe_dev::has_fp64(q), logits, n_tokens, n_vocab, history, history_len,
-                                                    pp, k, nb, scratch, out));
+                                                    pp, k, nb, scratch, out, d_raw_std));
             return;
         }
     }
+    float* d_raw_std = nullptr;
+    if (use_nsigma) {
+        void* scratch = split_scratch(q, nsigma_bytes);
+        if (scratch == nullptr) throw sh::DeviceError("sample_tokens: top_nsigma scratch allocation failed");
+        d_raw_std = static_cast<float*>(scratch);
+        os::compute_raw_std_b70(q, ::own::xe_dev::has_fp64(q), logits, n_tokens, n_vocab, d_raw_std);
+    }
     sh::finish_if_sync(st, os::sample_launch_dispatch(q, ::own::xe_dev::work_group_upto_1024(q), ::own::xe_dev::has_fp64(q), logits,
-                                                      n_tokens, n_vocab, history, history_len, pp, greedy, words, out));
+                                                      n_tokens, n_vocab, history, history_len, pp, greedy, words, out, d_raw_std));
 }
 
 inline void sample_greedy_prob_map(sycl::queue& q, void* st, const float* logits, int n_rows, int n_vocab, const int32_t* sub_to_id,

@@ -66,10 +66,11 @@ inline float sigmoidf_(float x) {
 }
 
 /// Fast path for B70 target geometry (n == 2048, 16-byte aligned buffers/strides):
-/// 1 sub-group (32 lanes) per (token, stream), 20 float4/lane, zero SLM, zero group_barrier.
+/// 1 sub-group (32 lanes) per (token, stream), 16 float4/lane, zero SLM, zero group_barrier.
+/// When `row_scales != nullptr` (Wave 3c batch isolation), row `tok` uses `row_scales[tok]` instead of `*t.req_scale`.
 inline sycl::event apply_2048_sg32(sycl::queue& q, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo,
                                    int64_t bo_ld, const float* inj, int64_t inj_ld, bool write, const Tables& t,
-                                   int mode, int hc) {
+                                   int mode, int hc, const float* row_scales = nullptr) {
     constexpr int kN = 2048;
     constexpr int kVec = kN / (4 * kWarp);   // 16 float4 per lane
     static_assert(kN == 2048 && kVec == 16, "Qwen4-35B-A3B geometry");
@@ -87,7 +88,7 @@ inline sycl::event apply_2048_sg32(sycl::queue& q, float* R, int64_t layer, int6
             const int c = (int) (row % hc);
             const int lane = (int) it.get_local_id(0);
             const float sv = s_l[layer];
-            const float rs_mul = (req_scale != nullptr) ? *req_scale : 1.0f;
+            const float rs_mul = (row_scales != nullptr) ? row_scales[tok] : ((req_scale != nullptr) ? *req_scale : 1.0f);
             const bool steer = (*on != 0) && (sv != 0.0f) && (rs_mul != 0.0f);
             if (!steer && !wr) return;
 
@@ -150,14 +151,15 @@ inline sycl::event apply_2048_sg32(sycl::queue& q, float* R, int64_t layer, int6
 
 /// Layer `layer`'s vector on T tokens' residual stacks (`R + t * r_ld`, hc streams of n).  `t` is the calling device's tables.
 inline sycl::event apply(sycl::queue& q, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld,
-                         const float* inj, int64_t inj_ld, bool write, const Tables& t, int mode, int n, int hc) {
+                         const float* inj, int64_t inj_ld, bool write, const Tables& t, int mode, int n, int hc,
+                         const float* row_scales = nullptr) {
     const bool aligned_2048 =
         (n == 2048) && ((r_ld & 3) == 0) &&
         ((reinterpret_cast<uintptr_t>(R) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(t.dir) & 15u) == 0u) &&
         (!write || (((bo_ld & 3) == 0) && ((reinterpret_cast<uintptr_t>(bo) & 15u) == 0u)));
     if (aligned_2048) {
-        return apply_2048_sg32(q, R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, t, mode, hc);
+        return apply_2048_sg32(q, R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, t, mode, hc, row_scales);
     }
     const float* dir = t.dir;
     const float* s_l = t.s;
@@ -175,7 +177,7 @@ inline sycl::event apply(sycl::queue& q, float* R, int64_t layer, int64_t T, int
             const int tid = (int) it.get_local_id(1);
             float* r = R + t * r_ld + (int64_t) c * n;
             const float sv = s_l[layer];
-            const float rs_mul = (req_scale != nullptr) ? *req_scale : 1.0f;
+            const float rs_mul = (row_scales != nullptr) ? row_scales[t] : ((req_scale != nullptr) ? *req_scale : 1.0f);
             const bool steer = (*on != 0) && (sv != 0.0f) && (rs_mul != 0.0f);   // uniform over the group
             if (!steer && !wr) return;
             const float* v = dir + layer * n;

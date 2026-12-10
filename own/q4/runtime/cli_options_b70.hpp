@@ -26,6 +26,7 @@
 #include <array>
 #include <charconv>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -69,6 +70,7 @@ struct Options {
     uint64_t seed = 0;
     int top_k = 20;
     float top_p = 0.95f;
+    float top_nsigma = -1.0f;         ///< --top-nsigma N / ARCHI_TOP_NSIGMA: Top-n-sigma cut (<= 0: off)
     float temperature = 1.0f;
     std::string dump_logits;          // one line of logits per generated position
     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
@@ -471,6 +473,8 @@ inline void print_usage(std::FILE* out = stderr) {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
+                 "  --top-nsigma N       Top-n-sigma: keep logits >= max - N * sigma(raw logits); <= 0 = off (default -1;\n"
+                 "                       env ARCHI_TOP_NSIGMA)\n"
                  "  --dump-logits PATH   write one line of raw logits per position (a native pack: from the\n"
                  "                       last prompt token on; its prompt is read batched)\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
@@ -760,6 +764,16 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
         res.print_usage_on_error = with_usage;
         return res;
     };
+    // Top-n-sigma: ARCHI_TOP_NSIGMA (compat ARCH_TOP_NSIGMA) seeds the default; --top-nsigma overrides it below.
+    {
+        const char* tn = archi::env::get("ARCHI_TOP_NSIGMA");
+        if (tn == nullptr || *tn == '\0') tn = archi::env::get("ARCH_TOP_NSIGMA");
+        if (tn != nullptr && *tn != '\0') {
+            char* end = nullptr;
+            const float v = std::strtof(tn, &end);
+            if (end != tn && std::isfinite(v)) o.top_nsigma = v;
+        }
+    }
     bool batch_cli_set = false;   // --batch / --slots given: ARCHI_BATCH does not override it
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -810,6 +824,7 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
         else if (a == "--seed") { o.seed = (uint64_t) std::strtoll(next("--seed"), nullptr, 10); o.greedy = false; }
         else if (a == "--top-k") o.top_k = (int) std::strtol(next("--top-k"), nullptr, 10);
         else if (a == "--top-p") o.top_p = (float) std::strtod(next("--top-p"), nullptr);
+        else if (a == "--top-nsigma") o.top_nsigma = (float) std::strtod(next("--top-nsigma"), nullptr);
         else if (a == "--temperature") o.temperature = (float) std::strtod(next("--temperature"), nullptr);
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
         else if (a == "--logits-stride") {

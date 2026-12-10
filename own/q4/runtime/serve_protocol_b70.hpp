@@ -70,6 +70,7 @@ struct SamplingSpec {
     float top_p = 1.0f;
     int top_k = 20;                       // the sampled path REQUIRES top_k in 1..64
     float min_p = 0.0f;
+    float top_nsigma = -1.0f;             // Top-n-sigma (<= 0: off); the caller seeds it from the start-up option
     float penalty_repeat = 1.0f;
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
@@ -137,6 +138,7 @@ inline bool parse_sampling_kv(std::string_view key, std::string_view val, Sampli
     else if (key == "top_p") spec.top_p = detail::to_float(v);
     else if (key == "top_k") spec.top_k = (int) detail::to_long(v);
     else if (key == "min_p") spec.min_p = detail::to_float(v);
+    else if (key == "top_nsigma") spec.top_nsigma = detail::to_float(v);
     else if (key == "penalty_last_n") spec.penalty_last_n = (int) detail::to_long(v);
     else if (key == "logprobs") spec.logprobs = (int) std::clamp(detail::to_long(v), -1L, 20L);
     else if (key == "penalty_repeat") spec.penalty_repeat = detail::to_float(v);
@@ -379,6 +381,7 @@ struct InfoFields {
     const char* engine = "";
     const char* mtp = "off";   ///< Wave 4a: the MTP draft layer's source: embedded (the body GGUF's blk.40) | external | off
     int batch_mtp = 0;         ///< Wave 3c: 1 when each batch slot also verifies its own drafter's proposals
+    int top_nsigma = 1;        ///< Top-n-sigma sampling is supported (a request's top_nsigma=F key)
 };
 
 inline std::string format_info(const InfoFields& f) {
@@ -387,13 +390,13 @@ inline std::string format_info(const InfoFields& f) {
                        "spec_min_p=%.2f spec_window=%s conversation_cache_mib=%lld conversation_cache_slots=%d "
                        "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld tail_role_token=%lld "
                        "vram_elastic=%d batch_slots=%d batch_groups=%d slot_cache=%d rt_ctl=%d bias_def=%d bias_ctx=%d cvec_loaded=%d "
-                       "experts_ram=%s igc_workaround=%s engine=%s mtp=%s batch_mtp=%d\n",
+                       "experts_ram=%s igc_workaround=%s engine=%s mtp=%s batch_mtp=%d top_nsigma=%d\n",
                        f.context, f.kv, f.kv_resident, f.expert_slots, f.expert_cache_mib, f.spec, f.mtp_max, f.lookup,
                        f.vram_free_mib, f.cvec, f.arena_mib, f.pool_workers, f.pcie_frac, f.spec_min_p, f.spec_window,
                        f.conversation_cache_mib, f.conversation_cache_slots, f.conversation_cache_min_free_mib,
                        f.conversation_cache_min_tokens, f.tail_role_token, f.vram_elastic, f.batch_slots, f.batch_groups,
                        f.slot_cache, f.rt_ctl, f.bias_def, f.bias_ctx, f.cvec_loaded, f.experts_ram, f.igc_workaround, f.engine, f.mtp,
-                       f.batch_mtp);
+                       f.batch_mtp, f.top_nsigma);
 }
 
 /// "VRAM reserve_mib=... prompt_chunk=...\n", the answer to a VRAM command.
