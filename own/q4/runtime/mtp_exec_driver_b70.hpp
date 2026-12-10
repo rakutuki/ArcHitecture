@@ -1475,6 +1475,55 @@ bool prepare_prefill(Self<Ops, Tensors>& self, std::string& err) {
     return true;
 }
 
+/// Wave 5a (P0-3): Warm up all MTP SYCL kernels eagerly BEFORE any graph finalization, and pause the background
+/// kernel-preload thread so IGC / Level Zero module builds never contend with `graph.finalize()` on cold JIT
+/// (`SYCL_CACHE_PERSISTENT=0`).  Restores the drafter KV state to clean zeros afterwards.
+template <class Ops, class Tensors>
+bool warmup_cold_jit(Self<Ops, Tensors>& self, std::string& err) {
+    static const bool enabled = md::env_not_zero("ARCHI_Q4_MTP_COLD_JIT_WARMUP");
+    if (!enabled || self.g == nullptr || self.cs == nullptr) return true;
+    const typename Ops::OnDevice on_device(self.device);
+    // Stop background kernel preload so it cannot race with IGC during MTP compilation / graph finalization.
+    Ops::stop_preload();
+    const int64_t NHp = self.g->n_head;
+    const int64_t HCN = self.g->hc * self.g->n_embd;
+    const int64_t need = md::prefill_record_ints(1, NHp);
+    std::vector<int32_t> rec((size_t) need, 0);
+    const int32_t dummy_tok = 0;
+    md::build_prefill_records(rec.data(), 1, NHp, 0, &dummy_tok);
+    const bool ok_stage =
+        Ops::copy_async(self.tok, rec.data(), sizeof(int32_t), self.cs) &&
+        Ops::copy_async(self.step, rec.data() + 1, 4 * sizeof(int32_t), self.cs) &&
+        Ops::copy_async(self.pos, rec.data() + 5, (size_t) NHp * sizeof(int32_t), self.cs) &&
+        Ops::memset(self.Rin, 0, (size_t) HCN * sizeof(float));
+    if (!ok_stage) {
+        err = "mtp warmup: staging zero inputs failed";
+        return false;
+    }
+    // 1. Eager front pass (attention + KV append) and eager rest pass (MoE + shared + head + greedy sample) so
+    // every MTP kernel bundle is JIT-compiled outside SYCL Graph finalization.
+    std::string e;
+    bool ok = record_forward(self, 1, -1, self.cs, e);
+    if (ok) ok = record_forward(self, 1, 0, self.cs, e, /*rest_only=*/true);
+    (void) Ops::stream_sync(self.cs);
+    // Reset KV cache written at cell 0 by the dummy warmup so prompt state is bit-identical to cold start.
+    Ops::qsa_state_zero(self.st, *self.g, self.cs);
+    (void) Ops::stream_sync(self.cs);
+    if (!ok) {
+        err = e.empty() ? "mtp warmup: eager forward failed" : e;
+        return false;
+    }
+    // 2. Pre-capture the common prefill graphs (T=1 and T=max_t) sequentially while the GPU is idle.
+    for (int T : {1, self.max_t}) {
+        if (T < 1 || T >= (int) std::size(self.prefill_dev_exec) || self.prefill_dev_exec[T]) continue;
+        std::string cap_err;
+        if (!capture_prefill_dev(self, T, cap_err)) {
+            std::fprintf(stderr, "architec mtp: warmup prefill_dev capture T=%d deferred (%s)\n", T, cap_err.c_str());
+        }
+    }
+    return true;
+}
+
 template <class Ops, class Tensors>
 bool prefill(Self<Ops, Tensors>& self, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
              std::string& err, bool sync) {
@@ -1532,23 +1581,40 @@ bool prefill(Self<Ops, Tensors>& self, const float* R_rows, const int32_t* next_
             err = "mtp prefill: the input records upload failed";
             return false;
         }
+        static const bool eager_fallback_on = md::env_not_zero("ARCHI_Q4_MTP_EAGER_FALLBACK");
         struct Drv {
             Self<Ops, Tensors>& m;
             const float* R_rows;
             int64_t HCN, NHp, n;
-            bool capture_dev(int T, std::string& e) { return capture_prefill_dev(m, T, e); }
+            bool allow_eager;
+            bool eager_warned = false;
+            std::string eager_err;
+            bool capture_dev(int T, std::string& e) {
+                if (capture_prefill_dev(m, T, e)) return true;
+                if (!allow_eager) return false;
+                if (!eager_warned) {
+                    eager_warned = true;
+                    std::fprintf(stderr, "architec mtp: prefill capture T=%d failed (%s); falling back to eager execution\n",
+                                 T, e.c_str());
+                }
+                e.clear();
+                return true;   // launch_dev runs eager record_forward when prefill_dev_exec[T] is null
+            }
             bool launch_dev(int64_t c, int T) {
                 const int32_t* d_tk = m.pf_dev;
                 const int32_t* d_stp = d_tk + n;
                 const int32_t* d_ps = d_stp + 4 * n;
-                return Ops::copy_async(m.tok, d_tk + c, (size_t) T * 4, m.cs) &&
-                       Ops::copy_async(m.step, d_stp + c * 4, (size_t) T * 16, m.cs) &&
-                       Ops::copy_async(m.pos, d_ps + c * NHp, (size_t) (T * NHp) * 4, m.cs) &&
-                       Ops::copy_async(m.Rin, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), m.cs) &&
-                       Ops::graph_launch(m.prefill_dev_exec[T], m.cs);
+                if (!(Ops::copy_async(m.tok, d_tk + c, (size_t) T * 4, m.cs) &&
+                      Ops::copy_async(m.step, d_stp + c * 4, (size_t) T * 16, m.cs) &&
+                      Ops::copy_async(m.pos, d_ps + c * NHp, (size_t) (T * NHp) * 4, m.cs) &&
+                      Ops::copy_async(m.Rin, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), m.cs)))
+                    return false;
+                if (m.prefill_dev_exec[T] != nullptr)
+                    return Ops::graph_launch(m.prefill_dev_exec[T], m.cs);
+                return record_forward(m, T, -1, m.cs, eager_err);
             }
-            const char* last_error() { return Ops::last_error(); }
-        } ops{self, R_rows, HCN, NHp, n};
+            const char* last_error() { return !eager_err.empty() ? eager_err.c_str() : Ops::last_error(); }
+        } ops{self, R_rows, HCN, NHp, n, eager_fallback_on};
         if (!md::prefill_groups_dev(ops, n, cell0, self.max_t, skip_below, err)) return false;
         // !sync: the caller orders on stream(); the records are staged
         if (sync && !Ops::stream_sync(self.cs)) {

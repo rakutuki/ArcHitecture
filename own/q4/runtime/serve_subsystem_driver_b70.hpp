@@ -698,6 +698,15 @@ inline int run_serve_mode(B& b) {
         if (batch_mtp)
             std::fprintf(stderr, "architec serve: --batch-mtp: %d slots, each verifying one MTP proposal a window\n",
                          o.batch);
+        // Wave 5a (P0-3): warm up MTP kernels eagerly at startup before READY so cold-JIT IGC builds never collide
+        // with SYCL Graph finalization during the first concurrent batch request.
+        if (use_mtp) {
+            std::string warm_err;
+            if (!mtp.warmup_cold_jit(warm_err)) {
+                std::fprintf(stderr, "architec serve: WARNING: MTP cold-JIT warmup incomplete (%s); continuing with non-fatal fallback\n",
+                             warm_err.c_str());
+            }
+        }
         if (o.batch > 0) {   // the verifier gets the slot sessions; one that cannot take them runs without slots
             std::vector<typename O::SessionStateT*> ptrs;
             ptrs.reserve(bslot_ss.size());
@@ -1354,7 +1363,14 @@ inline int run_serve_mode(B& b) {
                     }
                 }
             }
-            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            if (!e.empty()) return false;
+            if (use_mtp && !batched) {
+                std::string mtp_err;
+                if (!mtp.prefill(R_rows, nxt.data(), T, p0, mtp_err)) {
+                    std::fprintf(stderr, "architec serve: WARNING: batched MTP prefill failed (%s); continuing prompt read without fatal error\n",
+                                 mtp_err.c_str());
+                }
+            }
             // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
             const int64_t done = p0 + T;
             pp_reached = done;
@@ -2106,6 +2122,7 @@ inline int run_serve_mode(B& b) {
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
             std::array<int32_t, O::kVerifyMaxT> draft{};   ///< --batch-mtp: the slot's next proposal
             bool draft_ready = false;
+            bool mtp_degraded = false;     ///< Wave 5a (P0-3): non-MTP fallback active for this slot's current request
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
             Clock::time_point t0;
@@ -2349,6 +2366,9 @@ inline int run_serve_mode(B& b) {
                 rs.has_bias = rs.has_guard_bias = rs.has_ctx_bias = false;
                 rs.ctx_bias_pen = 0.0f;
                 rs.pen_last_n = 0;
+                rs.mtp_degraded = false;
+                rs.draft_ready = false;
+                rs.draft_count = 0;
                 rs.guard_bias.clear();
                 if (batch_mtp) {
                     slot_mtp[(size_t) b]->set_draft_bias(nullptr, nullptr, nullptr);
@@ -2407,6 +2427,11 @@ inline int run_serve_mode(B& b) {
                     const int b = active[a];
                     BSlot& sl = bs[(size_t) b];
                     if (!sl.active) continue;
+                    if (sl.mtp_degraded) {
+                        sl.draft_count = 0;
+                        sl.draft_ready = false;
+                        continue;
+                    }
                     // the slot's next proposals from the rows it just kept: the last stage's final rows (final_R_all follows the
                     // chain), on the drafter's GPU
                     const typename O::OnDeviceT on_slot_mtp(slot_mtp[(size_t) b]->device());
@@ -2417,9 +2442,15 @@ inline int run_serve_mode(B& b) {
                                      (size_t) span[a] * stride * sizeof(float)) ||
                         !slot_mtp[(size_t) b]->draft(span[a], outb + first[a], pos[first[a]], keep[(size_t) b] - 1,
                                                      sl.draft.data(), err, nullptr, {}, &n_got)) {
-                        std::fputs(archi_own::serve_proto::format_err("batch MTP slot " + std::to_string(b) + ": " + err).c_str(),
-                                   stdout);
-                        return false;
+                        // Wave 5a (P0-3): never kill the serve process or peer slots on an MTP draft failure;
+                        // degrade this slot cleanly to non-MTP for the rest of its request.
+                        std::fprintf(stderr, "architec batch: WARNING: MTP draft for slot %d failed (%s); degrading slot to non-MTP\n",
+                                     b, err.c_str());
+                        err.clear();
+                        sl.draft_count = 0;
+                        sl.draft_ready = false;
+                        sl.mtp_degraded = true;
+                        continue;
                     }
                     sl.draft_count = std::max(1, std::min(n_got, k_next));
                     sl.draft_ready = true;

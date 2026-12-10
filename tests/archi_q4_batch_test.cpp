@@ -269,11 +269,23 @@ void test_select_rows() {
         const Sel s = select(bs, true, 3, true, cur);
         CHECK(s.r.S == 3 && s.span[0] == 3);
     }
-    {   // a live slot without a draft is an error, not a silent skip
+    {   // a live slot without a draft (draft_count > 0) is still an error, not a silent skip
         auto bs = make_slots(4, {0, 1}, 2);
         bs[1].draft_ready = false;
         const Sel s = select(bs, true, 5, true, cur);
         CHECK(!s.r.ok);
+    }
+    {   // Wave 5a (P0-3): explicit per-slot non-MTP degradation (draft_count == 0 && !draft_ready) keeps slot alive
+        // at span=1 while peer slots keep full MTP drafting
+        auto bs = make_slots(4, {0, 1, 2}, 2);
+        bs[1].draft_ready = false;
+        bs[1].draft_count = 0;
+        size_t c_deg = 0;
+        const Sel s = select(bs, true, 5, true, c_deg);
+        CHECK(s.r.ok && s.r.A == 3 && s.r.S == 5);
+        CHECK(s.active[0] == 0 && s.span[0] == 2);
+        CHECK(s.active[1] == 1 && s.span[1] == 1);
+        CHECK(s.active[2] == 2 && s.span[2] == 2);
     }
     {   // nothing active
         const auto bs = make_slots(4, {}, 2);

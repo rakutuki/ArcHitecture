@@ -1002,3 +1002,76 @@ def test_package_requires_q4_engine_and_rejects_gguf(tmp_path, monkeypatch, caps
     monkeypatch.setattr(sys, "argv", ["package_release.py", "--repo", str(repo), "--out-dir", str(out), "--src-only", "--version", "v1.3.0"])
     assert pr.main() == 1
     assert "gguf file in archive" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- Wave 5a (P1-1): .safetensors / .gguf_file triple gate
+@pytest.mark.parametrize("fname,expected_err", [
+    ("loop_sidecar.safetensors", "safetensors file in archive"),
+    ("engram-Q8_0.gguf_file", "gguf file in archive"),
+])
+def test_safetensors_and_gguf_file_triple_gate(tmp_path, monkeypatch, capsys, fname, expected_err):
+    # Gate 1: .gitignore blocks both patterns
+    gi = (Path(ROOT) / ".gitignore").read_text(encoding="utf-8")
+    assert "*.safetensors" in gi and "*.gguf_file" in gi
+
+    # Gate 2: audit_zero_deps treats both as binary and fails G19
+    repo = _fake_repo(tmp_path)
+    weight = repo / fname
+    weight.write_bytes(b"WEIGHT_BYTES_NO_NULL")
+    assert azd.is_binary(weight)
+    res = azd.audit(repo, None, [], skip_git_history=True)
+    g19 = res["gates"]["G19_excluded_files_absent"]
+    assert g19["status"] == "fail"
+    assert any(f["file"] == fname and f["kind"] == "excluded_file" for f in g19["findings"])
+
+    # Gate 3: package_release refuses to ship either extension in archives
+    out = tmp_path / "dist"
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--repo", str(repo), "--out-dir", str(out), "--src-only", "--version", "v1.4.0"])
+    assert pr.main() == 1
+    assert expected_err in capsys.readouterr().out
+
+    # Clean tree passes with safetensors_count=0 in manifest and verify output
+    weight.unlink()
+    out_clean = tmp_path / "dist_clean"
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--repo", str(repo), "--out-dir", str(out_clean), "--src-only", "--version", "v1.4.0"])
+    assert pr.main() == 0
+    out_txt = capsys.readouterr().out
+    assert "safetensors_count=0" in out_txt
+    manifest = json.loads((out_clean / pr.MANIFEST).read_text(encoding="utf-8"))
+    assert manifest["dll_count"] == 0 and manifest["gguf_count"] == 0 and manifest["safetensors_count"] == 0
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--out-dir", str(out_clean), "--verify"])
+    assert pr.main() == 0
+    assert "safetensors_count=0" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- Wave 5a: Intel Arc B / Arc Pro B virtual GPU presets
+@pytest.mark.parametrize("alias,canon,budget,batch", [
+    ("b570", "b570-10gb", 9728, "0"),
+    ("12gb", "b580-12gb", 11520, "0"),
+    ("pro-b50", "pro-b50-16gb", 15360, "0"),
+    ("pro-b60-24gb", "pro-b60-24gb", 23552, "0"),
+    ("b65", "pro-b65-32gb", None, "auto"),
+    ("pro-b70-32gb", "pro-b70-32gb", None, "auto"),
+])
+def test_arc_b_gpu_presets_and_vram_auto(tmp_path, capsys, alias, canon, budget, batch):
+    assert pm.normalize_gpu_preset(alias) == canon
+    # VRAM-aware auto selection preserves legacy 1-arg behavior while choosing qwen4-35b-a3b on <28 GiB VRAM
+    assert pm.resolve_auto_model(64.0, vram_gib=10) == "qwen4-35b-a3b"
+    assert pm.resolve_auto_model(64.0, vram_gib=24) == "qwen4-35b-a3b"
+    assert pm.resolve_auto_model(64.0, vram_gib=32) == "ud-iq4-xs"
+    assert pm.resolve_auto_model(32.0, vram_gib=32) == "gyro-m"
+    assert pm.resolve_auto_model(64.0) == "ud-iq4-xs"
+
+    cfg = pm.make_config(str(tmp_path), True, "qwen4-35b-a3b", gpu_preset=alias)
+    assert _arg(cfg, "--ple-io") == "direct"
+    assert _arg(cfg, "--mtp") == "auto"
+    assert _arg(cfg, "--batch") == batch
+    assert _arg(cfg, "--spec") == "5"
+    if budget is not None:
+        assert _arg(cfg, "--vram-budget-mib") == str(budget)
+    else:
+        assert "--vram-budget-mib" not in cfg["args"]
+
+    assert pm.main(["--list-gpu-presets"]) == 0
+    out = capsys.readouterr().out
+    assert "b570-10gb" in out and "pro-b70-32gb" in out

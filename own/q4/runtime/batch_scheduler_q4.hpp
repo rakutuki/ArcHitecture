@@ -73,14 +73,24 @@ MultiRowSelect select_rows_q4(const std::vector<Slot>& bs, bool batch_mtp, int m
         ++r.S;
         int k_use = 0;
         if (batch_mtp) {
-            if (!sl.draft_ready) { r.ok = false; return r; }
-            k_use = std::min(std::max(1, (int) sl.draft_count), k_budget);
-            k_use = std::min(k_use, verify_max_t - r.S);   // S already counts the slot's row 0
-            for (int j = 0; j < k_use; ++j) {
-                rows[r.S] = b;
-                tok[r.S] = sl.draft[(size_t) j];
-                pos[r.S] = sl.p + 1 + j;
-                ++r.S;
+            if (!sl.draft_ready) {
+                if (sl.draft_count == 0) {
+                    // Wave 5a (P0-3): explicit per-slot non-MTP degradation (draft_count == 0 && !draft_ready).
+                    // Continue this slot as a 1-row plain decode without killing or blocking peer slots.
+                    k_use = 0;
+                } else {
+                    r.ok = false;
+                    return r;
+                }
+            } else {
+                k_use = std::min(std::max(1, (int) sl.draft_count), k_budget);
+                k_use = std::min(k_use, verify_max_t - r.S);   // S already counts the slot's row 0
+                for (int j = 0; j < k_use; ++j) {
+                    rows[r.S] = b;
+                    tok[r.S] = sl.draft[(size_t) j];
+                    pos[r.S] = sl.p + 1 + j;
+                    ++r.S;
+                }
             }
         }
         span[a] = 1 + k_use;

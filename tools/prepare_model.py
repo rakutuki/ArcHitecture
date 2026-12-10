@@ -144,6 +144,96 @@ MODEL_ALIASES = {
     "auto": "auto",
 }
 AUTO_RAM_THRESHOLD_GIB = 40.0
+AUTO_VRAM_Q4_THRESHOLD_GIB = 28.0
+
+# Wave 5a: Intel Arc B / Arc Pro B full lineup virtual presets (10 / 12 / 16 / 24 / 32 GB)
+GPU_PRESETS = {
+    "b570-10gb": {
+        "title": "Intel Arc B570 (10 GB VRAM)",
+        "vram_gib": 10,
+        "vram_budget_mib": 9728,
+        "q4_max_context": 65536,
+        "q4_batch": "0",
+        "q4_mtp": "auto",
+        "q4_ple_io": "direct",
+        "recommended_model": "qwen4-35b-a3b",
+    },
+    "b580-12gb": {
+        "title": "Intel Arc B580 (12 GB VRAM)",
+        "vram_gib": 12,
+        "vram_budget_mib": 11520,
+        "q4_max_context": 65536,
+        "q4_batch": "0",
+        "q4_mtp": "auto",
+        "q4_ple_io": "direct",
+        "recommended_model": "qwen4-35b-a3b",
+    },
+    "pro-b50-16gb": {
+        "title": "Intel Arc Pro B50 (16 GB VRAM)",
+        "vram_gib": 16,
+        "vram_budget_mib": 15360,
+        "q4_max_context": 65536,
+        "q4_batch": "0",
+        "q4_mtp": "auto",
+        "q4_ple_io": "direct",
+        "recommended_model": "qwen4-35b-a3b",
+    },
+    "pro-b60-24gb": {
+        "title": "Intel Arc Pro B60 (24 GB VRAM)",
+        "vram_gib": 24,
+        "vram_budget_mib": 23552,
+        "q4_max_context": 65536,
+        "q4_batch": "0",
+        "q4_mtp": "auto",
+        "q4_ple_io": "direct",
+        "recommended_model": "qwen4-35b-a3b",
+    },
+    "pro-b65-32gb": {
+        "title": "Intel Arc Pro B65 (32 GB VRAM, virtual-compatible)",
+        "vram_gib": 32,
+        "vram_budget_mib": None,
+        "q4_max_context": 65536,
+        "q4_batch": "auto",
+        "q4_mtp": "auto",
+        "q4_ple_io": "direct",
+        "recommended_model": "ud-iq4-xs",
+    },
+    "pro-b70-32gb": {
+        "title": "Intel Arc Pro B70 (32 GB VRAM, verified reference)",
+        "vram_gib": 32,
+        "vram_budget_mib": None,
+        "q4_max_context": 65536,
+        "q4_batch": "auto",
+        "q4_mtp": "auto",
+        "q4_ple_io": "direct",
+        "recommended_model": "ud-iq4-xs",
+    },
+}
+
+GPU_PRESET_ALIASES = {
+    "b570-10gb": "b570-10gb", "b570": "b570-10gb", "10gb": "b570-10gb",
+    "b580-12gb": "b580-12gb", "b580": "b580-12gb", "12gb": "b580-12gb",
+    "pro-b50-16gb": "pro-b50-16gb", "pro-b50": "pro-b50-16gb", "b50": "pro-b50-16gb", "16gb": "pro-b50-16gb",
+    "pro-b60-24gb": "pro-b60-24gb", "pro-b60": "pro-b60-24gb", "b60": "pro-b60-24gb", "24gb": "pro-b60-24gb",
+    "pro-b65-32gb": "pro-b65-32gb", "pro-b65": "pro-b65-32gb", "b65": "pro-b65-32gb",
+    "pro-b70-32gb": "pro-b70-32gb", "pro-b70": "pro-b70-32gb", "b70": "pro-b70-32gb", "32gb": "pro-b70-32gb",
+}
+
+
+def normalize_gpu_preset(name):
+    """Canonical Intel Arc B / Arc Pro B GPU preset id, or raise ValueError."""
+    key = str(name).strip().lower()
+    if key not in GPU_PRESET_ALIASES:
+        raise ValueError("unknown gpu preset %r (choose from: %s)" % (name, ", ".join(GPU_PRESETS)))
+    return GPU_PRESET_ALIASES[key]
+
+
+def list_gpu_presets(out=print):
+    out("%-14s %-6s %-10s %-8s %-6s %s" % ("preset", "VRAM", "budget", "Q4 batch", "Q4 MTP", "description"))
+    for pid, g in GPU_PRESETS.items():
+        bstr = ("%d MiB" % g["vram_budget_mib"]) if g["vram_budget_mib"] else "unlimited"
+        out("%-14s %-6s %-10s %-8s %-6s %s" % (
+            pid, "%d GB" % g["vram_gib"], bstr, g["q4_batch"], g["q4_mtp"], g["title"]))
 
 
 def normalize_model_id(name):
@@ -181,8 +271,10 @@ def detect_total_ram_gib():
     return None
 
 
-def resolve_auto_model(ram_gib=None):
-    """'auto' choice: <= 40 GiB RAM -> gyro-m; otherwise (or unknown) -> ud-iq4-xs."""
+def resolve_auto_model(ram_gib=None, vram_gib=None):
+    """'auto' choice: VRAM < 28 GiB (10..24 GB Arc B/Pro B) -> qwen4-35b-a3b; <= 40 GiB RAM -> gyro-m; else -> ud-iq4-xs."""
+    if vram_gib is not None and vram_gib < AUTO_VRAM_Q4_THRESHOLD_GIB:
+        return "qwen4-35b-a3b"
     if ram_gib is not None and ram_gib <= AUTO_RAM_THRESHOLD_GIB:
         return "gyro-m"
     return "ud-iq4-xs"
@@ -192,10 +284,10 @@ def _spec(model):
     return MODEL_CATALOG[normalize_model_id_strict(model)]
 
 
-def normalize_model_id_strict(model):
+def normalize_model_id_strict(model, vram_gib=None):
     m = normalize_model_id(model)
     if m == "auto":
-        m = resolve_auto_model(detect_total_ram_gib())
+        m = resolve_auto_model(detect_total_ram_gib(), vram_gib=vram_gib)
     return m
 
 
@@ -370,10 +462,19 @@ def find_q4_engine(root):
     return "build/architec-q4.exe"
 
 
-def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None):
+def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None):
     rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
-    spec = _spec(model)
-    p = paths(root, model)
+    gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
+    mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None))
+    spec = MODEL_CATALOG[mid]
+    p = paths(root, mid)
+    eff_budget = vram_budget_mib if vram_budget_mib else (gp["vram_budget_mib"] if gp else None)
+    max_ctx = spec["max_context"]
+    extra = list(spec["extra_args"])
+    if gp and spec["engine_family"] == "qwen4-35b-a3b":
+        max_ctx = gp["q4_max_context"]
+        extra += ["--ple-io", gp["q4_ple_io"], "--mtp", gp["q4_mtp"], "--batch", gp["q4_batch"]]
+    spec_val = "5" if (gp and spec["engine_family"] == "qwen4-35b-a3b" and gp["q4_mtp"] != "off") else "4"
     cfg = {
         "exe": find_q4_engine(root) if spec["engine_family"] == "qwen4-35b-a3b" else find_engine(root),
         "cwd": ".",
@@ -395,10 +496,10 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None):
             "--expert-cache", "auto",
             "--pcie-frac", "0.00",
             "--prefill", "auto",
-            "--spec", "4",
-            "--max-context", str(spec["max_context"]),
+            "--spec", spec_val,
+            "--max-context", str(max_ctx),
             "--kv", "int8",
-        ] + list(spec["extra_args"]) + (["--vram-budget-mib", str(int(vram_budget_mib))] if vram_budget_mib else []),
+        ] + extra + (["--vram-budget-mib", str(int(eff_budget))] if eff_budget else []),
         "env": {
             "ZES_ENABLE_SYSMAN": "1",
             "ARCHI_SKIP_DEVICE_TUNE": "1",
@@ -428,11 +529,13 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None):
     return cfg
 
 
-def write_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None):
-    p = paths(root, model)
+def write_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None):
+    gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
+    mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None))
+    p = paths(root, mid)
     os.makedirs(os.path.dirname(p["config"]), exist_ok=True)
     with open(p["config"], "w", encoding="utf-8", newline="\n") as f:
-        json.dump(make_config(root, vision, model, vram_budget_mib), f, indent=2)
+        json.dump(make_config(root, vision, mid, vram_budget_mib, gpu_preset=gpu_preset), f, indent=2)
         f.write("\n")
     return p["config"]
 
@@ -445,12 +548,22 @@ def _model_arg(value):
         raise argparse.ArgumentTypeError(str(e))
 
 
+def _gpu_preset_arg(value):
+    try:
+        return normalize_gpu_preset(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=os.path.dirname(HERE))
     ap.add_argument("--model", type=_model_arg, default=DEFAULT_MODEL,
                     help="auto, ud-iq4-xs, iq3-s (default), gyro-m or qwen4-35b-a3b (aliases accepted)")
+    ap.add_argument("--gpu-preset", type=_gpu_preset_arg, default=None,
+                    help="Intel Arc B / Arc Pro B preset: b570-10gb, b580-12gb, pro-b50-16gb, pro-b60-24gb, pro-b65-32gb, pro-b70-32gb")
     ap.add_argument("--list-models", action="store_true", help="print the model catalog and exit")
+    ap.add_argument("--list-gpu-presets", action="store_true", help="print Intel Arc B / Arc Pro B GPU presets and exit")
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--skip-download", action="store_true")
     ap.add_argument("--no-vision", action="store_true")
@@ -462,15 +575,19 @@ def main(argv=None):
     if a.list_models:
         list_models()
         return 0
+    if a.list_gpu_presets:
+        list_gpu_presets()
+        return 0
     root = os.path.abspath(a.root)
     vision = not a.no_vision
-    model = normalize_model_id_strict(a.model)
+    gp_vram = GPU_PRESETS[a.gpu_preset]["vram_gib"] if a.gpu_preset else None
+    model = normalize_model_id_strict(a.model, vram_gib=gp_vram)
     spec = MODEL_CATALOG[model]
     if a.model == "auto":
         print("auto -> %s" % model)
 
     if a.write_config_only:
-        print("wrote", write_config(root, vision, model, a.vram_budget_mib))
+        print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset))
         return 0
 
     p, items, missing = status(root, vision, model)
@@ -516,7 +633,7 @@ def main(argv=None):
     build_pack.write_initial_expert_profile(p["profile"], n_layers=spec["n_layers"], n_expert=spec["n_expert"])
     if vision:
         print("converting mmproj ...", build_pack.convert_mmproj_to_q8_0(p["mmproj_bf16"], p["mmproj_q8"]))
-    print("wrote", write_config(root, vision, model, a.vram_budget_mib))
+    print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset))
     return 0
 
 

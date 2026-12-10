@@ -225,4 +225,52 @@ inline uint64_t estimate_slot_mtp_vram_bytes(int64_t kv_window_cells, bool kv_in
     return kv_bytes + logits_bytes + (48ull << 20);
 }
 
+// ---- Wave 5a: Intel Arc B / Arc Pro B full lineup virtual presets (10 / 12 / 16 / 24 / 32 GB x 32 / 64 GB RAM) ----
+
+enum class ArcBGpuBand {
+    B570_10GB = 0,       ///< 10 GB (Intel Arc B570)
+    B580_12GB = 1,       ///< 12 GB (Intel Arc B580)
+    ProB50_16GB = 2,     ///< 16 GB (Intel Arc Pro B50)
+    ProB60_24GB = 3,     ///< 24 GB (Intel Arc Pro B60)
+    ProB65_B70_32GB = 4, ///< 32 GB (Intel Arc Pro B65 / B70)
+};
+
+struct ArcBSafePreset {
+    ArcBGpuBand band = ArcBGpuBand::ProB65_B70_32GB;
+    const char* band_id = "pro-b70-32gb";
+    int64_t recommended_vram_budget_mib = 0;   ///< 0 = unlimited (32 GB class)
+    int64_t recommended_max_context = 65536;   ///< safe context default for this VRAM x RAM band
+    int recommended_batch_slots = 0;           ///< 0 = single-slot serial; >0 = auto upper bound
+    bool recommend_mtp = true;                 ///< embedded blk.40 MTP (682 MiB) fits all >= 10 GB cards
+    bool require_ple_direct = true;            ///< --ple-io direct keeps PLE RAM WS ~1.5 GiB
+    const char* recommended_model = "qwen4-35b-a3b";
+};
+
+inline ArcBGpuBand classify_arc_b_band(int64_t total_vram_mib) {
+    if (total_vram_mib > 0 && total_vram_mib <= 10752) return ArcBGpuBand::B570_10GB;
+    if (total_vram_mib > 0 && total_vram_mib <= 13312) return ArcBGpuBand::B580_12GB;
+    if (total_vram_mib > 0 && total_vram_mib <= 18432) return ArcBGpuBand::ProB50_16GB;
+    if (total_vram_mib > 0 && total_vram_mib <= 26624) return ArcBGpuBand::ProB60_24GB;
+    return ArcBGpuBand::ProB65_B70_32GB;
+}
+
+/// Safe default preset across Intel Arc B / Arc Pro B (10..32 GB VRAM) x host RAM (32 / 64 GB).
+inline ArcBSafePreset recommend_arc_b_preset(int64_t total_vram_mib, int64_t total_ram_gib) {
+    const bool low_ram = (total_ram_gib > 0 && total_ram_gib <= 40);
+    switch (classify_arc_b_band(total_vram_mib)) {
+        case ArcBGpuBand::B570_10GB:
+            return {ArcBGpuBand::B570_10GB, "b570-10gb", 9728, 65536, 0, true, true, "qwen4-35b-a3b"};
+        case ArcBGpuBand::B580_12GB:
+            return {ArcBGpuBand::B580_12GB, "b580-12gb", 11520, 65536, 0, true, true, "qwen4-35b-a3b"};
+        case ArcBGpuBand::ProB50_16GB:
+            return {ArcBGpuBand::ProB50_16GB, "pro-b50-16gb", 15360, 65536, 0, true, true, "qwen4-35b-a3b"};
+        case ArcBGpuBand::ProB60_24GB:
+            return {ArcBGpuBand::ProB60_24GB, "pro-b60-24gb", 23552, 65536, 0, true, true, "qwen4-35b-a3b"};
+        case ArcBGpuBand::ProB65_B70_32GB:
+        default:
+            return {ArcBGpuBand::ProB65_B70_32GB, "pro-b70-32gb", 0, low_ram ? 131072 : 262144,
+                    kDefaultAutoMaxBatch, true, low_ram, low_ram ? "gyro-m" : "ud-iq4-xs"};
+    }
+}
+
 }  // namespace archi_own::q4_vram

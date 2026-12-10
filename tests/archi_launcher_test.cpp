@@ -1641,6 +1641,25 @@ void test_v130_qwen4_pack_and_cvec_gguf_validation() {
 
 }  // namespace
 
+void test_v140_arc_b_gpu_presets() {
+    using namespace archi::launcher;
+    const auto presets = get_arc_b_gpu_presets();
+    CHECK(presets.size() == 6);
+    CHECK(presets[0].id == "b570-10gb" && presets[0].recommended_vram_budget_mib == 9728);
+    CHECK(presets[1].id == "b580-12gb" && presets[1].recommended_vram_budget_mib == 11520);
+    CHECK(presets[2].id == "pro-b50-16gb" && presets[2].recommended_vram_budget_mib == 15360);
+    CHECK(presets[3].id == "pro-b60-24gb" && presets[3].recommended_vram_budget_mib == 23552);
+    CHECK(recommend_arc_b_preset(10.0, 32.0).recommended_model == "qwen4-35b-a3b");
+    CHECK(recommend_arc_b_preset(16.0, 64.0).recommended_model == "qwen4-35b-a3b");
+    CHECK(recommend_arc_b_preset(32.0, 64.0).recommended_model == "ud-iq4-xs");
+    CHECK(recommend_arc_b_preset(32.0, 32.0).recommended_model == "gyro-m");
+    // Backward-compatible 2-arg call + new 3-arg VRAM-aware call
+    CHECK(resolve_onboarding_model_id("auto", 64.0) == "ud-iq4-xs");
+    CHECK(resolve_onboarding_model_id("auto", 32.0) == "gyro-m");
+    CHECK(resolve_onboarding_model_id("auto", 64.0, 12.0) == "qwen4-35b-a3b");
+    CHECK(resolve_onboarding_model_id("auto", 64.0, 32.0) == "ud-iq4-xs");
+}
+
 int main() {
     test_json_roundtrip_and_unknown_preservation();
     test_cli_generation_and_quoting();
@@ -1660,6 +1679,7 @@ int main() {
     test_c2_onboarding_catalog_and_disk();
     test_c2_prepare_model_command_and_progress();
     test_v130_qwen4_pack_and_cvec_gguf_validation();
+    test_v140_arc_b_gpu_presets();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

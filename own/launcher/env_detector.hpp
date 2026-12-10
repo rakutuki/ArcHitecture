@@ -768,10 +768,49 @@ inline bool is_known_onboarding_model_id(std::string_view id) {
     return false;
 }
 
-// "auto": <= 40 GiB RAM -> gyro-m, otherwise (or unknown, <= 0) -> ud-iq4-xs. Unknown ids -> "".
-inline std::string resolve_onboarding_model_id(const std::string& id, double host_ram_gib) {
-    if (id == "auto") return (host_ram_gib > 0.0 && host_ram_gib <= 40.0) ? "gyro-m" : "ud-iq4-xs";
+// "auto": VRAM in (0, 28) GiB -> qwen4-35b-a3b; <= 40 GiB RAM -> gyro-m; otherwise (or unknown) -> ud-iq4-xs.
+inline std::string resolve_onboarding_model_id(const std::string& id, double host_ram_gib, double host_vram_gib = 0.0) {
+    if (id == "auto") {
+        if (host_vram_gib > 0.0 && host_vram_gib < 28.0) return "qwen4-35b-a3b";
+        return (host_ram_gib > 0.0 && host_ram_gib <= 40.0) ? "gyro-m" : "ud-iq4-xs";
+    }
     return is_known_onboarding_model_id(id) ? id : std::string();
+}
+
+// Wave 5a: Intel Arc B / Arc Pro B full lineup virtual presets (10 / 12 / 16 / 24 / 32 GB VRAM)
+struct GpuVramBandPreset {
+    std::string id;
+    std::string label;
+    int vram_gib = 32;
+    int recommended_vram_budget_mib = 0;  // 0 = unlimited
+    int recommended_max_context = 65536;
+    int recommended_batch = 0;            // 0 = 1-slot serial; >0 = auto upper bound
+    bool recommend_mtp = true;
+    std::string recommended_model = "qwen4-35b-a3b";
+};
+
+inline std::vector<GpuVramBandPreset> get_arc_b_gpu_presets() {
+    return {
+        {"b570-10gb", "Intel Arc B570 (10 GB VRAM)", 10, 9728, 65536, 0, true, "qwen4-35b-a3b"},
+        {"b580-12gb", "Intel Arc B580 (12 GB VRAM)", 12, 11520, 65536, 0, true, "qwen4-35b-a3b"},
+        {"pro-b50-16gb", "Intel Arc Pro B50 (16 GB VRAM)", 16, 15360, 65536, 0, true, "qwen4-35b-a3b"},
+        {"pro-b60-24gb", "Intel Arc Pro B60 (24 GB VRAM)", 24, 23552, 65536, 0, true, "qwen4-35b-a3b"},
+        {"pro-b65-32gb", "Intel Arc Pro B65 (32 GB VRAM)", 32, 0, 262144, 4, true, "ud-iq4-xs"},
+        {"pro-b70-32gb", "Intel Arc Pro B70 (32 GB VRAM)", 32, 0, 262144, 4, true, "ud-iq4-xs"},
+    };
+}
+
+inline GpuVramBandPreset recommend_arc_b_preset(double vram_gib, double host_ram_gib) {
+    if (vram_gib > 0.0 && vram_gib <= 10.5) return get_arc_b_gpu_presets()[0];
+    if (vram_gib > 0.0 && vram_gib <= 13.0) return get_arc_b_gpu_presets()[1];
+    if (vram_gib > 0.0 && vram_gib <= 18.0) return get_arc_b_gpu_presets()[2];
+    if (vram_gib > 0.0 && vram_gib <= 26.0) return get_arc_b_gpu_presets()[3];
+    GpuVramBandPreset p = get_arc_b_gpu_presets()[5];
+    if (host_ram_gib > 0.0 && host_ram_gib <= 40.0) {
+        p.recommended_model = "gyro-m";
+        p.recommended_max_context = 131072;
+    }
+    return p;
 }
 
 struct DiskSpaceCheck {

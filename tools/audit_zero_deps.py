@@ -23,7 +23,8 @@ import urllib.parse
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "dist", ".venv", "venv", "data", "models"}
 BINARY_EXT = {
     ".exe", ".dll", ".lib", ".a", ".o", ".obj", ".so", ".bin", ".png", ".jpg",
-    ".jpeg", ".gif", ".ico", ".pdf", ".pyc", ".gguf", ".bundle", ".zip", ".gz",
+    ".jpeg", ".gif", ".ico", ".pdf", ".pyc", ".gguf", ".gguf_file", ".safetensors",
+    ".bundle", ".zip", ".gz",
 }
 
 LGPL_RE = re.compile(r"\b(" + "L" + "GPL|" + "GP" + r"L-[0-9]|Lesser General" + " Public|" + "COPYING" + r"\.LESSER)\b", re.I)
@@ -211,7 +212,10 @@ _BAT_ORIGIN = re.compile(r"^\s*@?\s*(?:rem|::)\s*.*Origin:", re.I)
 
 EXCLUDED_DIR_NAMES = {".agents", ".claude", "sources", "swap-test"}
 EXCLUDED_FILE_NAMES = {"gemini.md", "claude.md", "agents.md"}
-EXCLUDED_FILE_GLOBS = ("HANDOVER-*", "REPORT-*", "PLAN-*", "*.log", "*.tsv", "*.bundle")
+EXCLUDED_FILE_GLOBS = (
+    "HANDOVER-*", "REPORT-*", "PLAN-*", "*.log", "*.tsv", "*.bundle",
+    "*.gguf", "*.gguf_file", "*.safetensors",
+)
 SAFE_EMAIL_SUFFIXES = ("@users.noreply.github.com", "noreply@github.com", "noreply@anthropic.com")
 
 REQUIRED_PUBLIC_FILES = (

@@ -874,6 +874,7 @@ inline int handle_gen_request(BindT& b) {
             if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
             if (use_mtp) mtp.set_prompt_len(n);
+            bool req_mtp_active = use_mtp;   // Wave 5a (P0-3): per-request non-MTP degradation flag on capture/draft failure
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             conversations.limit_reuse(read_from);
             pp_total = n;
@@ -1008,10 +1009,18 @@ inline int handle_gen_request(BindT& b) {
                             if (nonfinite_hit(v, "prompt")) return fail("non-finite logits (#879)");
                             const Win& w = wins[f1];
                             for (int t = 0; t < w.T; ++t) nx[(size_t) t] = (int32_t) cur[(size_t) (w.q + t + 1)];
-                            if (!mtp.prefill(v.final_R(0), nx.data(), w.T, w.q, e, false)) return fail(e);
-                            if (!O::gpu_event_record(pl_mtp_ev[f1 & 1], mtp.stream()))
-                                return fail("pipeline: event record failed");
-                            pl_mtp_live[f1 & 1] = true;
+                            if (req_mtp_active) {
+                                std::string mtp_err;
+                                if (!mtp.prefill(v.final_R(0), nx.data(), w.T, w.q, mtp_err, false)) {
+                                    std::fprintf(stderr, "architec serve: WARNING: pipeline MTP prefill failed (%s); degrading request to non-MTP\n",
+                                                 mtp_err.c_str());
+                                    req_mtp_active = false;
+                                } else {
+                                    if (!O::gpu_event_record(pl_mtp_ev[f1 & 1], mtp.stream()))
+                                        return fail("pipeline: event record failed");
+                                    pl_mtp_live[f1 & 1] = true;
+                                }
+                            }
                             pp_reached = w.q + w.T;   // #471
                             ++f1;
                         } else if (!e.empty()) return fail(e);
@@ -1072,8 +1081,16 @@ inline int handle_gen_request(BindT& b) {
                     }();
                     if (logpos != nullptr && !ver.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
                         return false;
-                    if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)))
+                    if (!ver.commit(T, e))
                         return false;
+                    if (req_mtp_active) {
+                        std::string mtp_err;
+                        if (!mtp.prefill(ver.final_R_all(), nxt.data(), T, q, mtp_err)) {
+                            std::fprintf(stderr, "architec serve: WARNING: MTP prefill failed (%s); degrading request to non-MTP\n",
+                                         mtp_err.c_str());
+                            req_mtp_active = false;
+                        }
+                    }
                     q += T;
                     pp_reached = q;   // #471
                 }
@@ -2218,9 +2235,9 @@ inline int handle_gen_request(BindT& b) {
             };
             policy.set_scale_all(req_minp_rule);
             while (!pl_ran && !cancelled && produced_n < max_new) {
-                int T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
-                if (use_mtp && !req_minp_rule) T = policy.mtp_window(dprob.data(), S_mtp);
-                else if (use_mtp && req_spec_min_p > 0.0) {
+                int T = req_mtp_active ? S_mtp : 1;   // no --mtp (or degraded): one token a round unless a lookup draft fires
+                if (req_mtp_active && !req_minp_rule) T = policy.mtp_window(dprob.data(), S_mtp);
+                else if (req_mtp_active && req_spec_min_p > 0.0) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                 }
@@ -2233,7 +2250,7 @@ inline int handle_gen_request(BindT& b) {
                 if (o.suffix_draft > 0 && !first_window) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
-                    if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
+                    if (k > 0 && (!req_mtp_active || sbuf[0] == drafts[0])) {
                         const typename O::DraftPickT pk = policy.choose(T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; sfx_k = k; }
                     }
@@ -2278,7 +2295,7 @@ inline int handle_gen_request(BindT& b) {
                     // fewer or more drafts verifies the same tokens: the accepted drafts are those the verify rows
                     // agree with, and the rows' values do not depend on the rows after them.
                     const int cap = std::min(wlim, (int) std::min<int64_t>(S, o.max_context - p));
-                    const int mtp_rows = use_mtp ? n_drafts_made + 1 : 1;
+                    const int mtp_rows = req_mtp_active ? n_drafts_made + 1 : 1;
                     if (from_sfx) {
                         T = wset.fit(T, std::min(cap, sfx_k + 1));
                     } else if (chain_n > 0) {
@@ -2498,9 +2515,9 @@ inline int handle_gen_request(BindT& b) {
                 }
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
-                if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
+                if (req_mtp_active && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
-                const bool drafted = !use_mtp || eos || produced_n >= max_new ||
+                const bool drafted = !req_mtp_active || eos || produced_n >= max_new ||
                                      mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more, &n_drafts_made);
                 {
                     const Clock::time_point tw3 = Clock::now();
@@ -2518,8 +2535,12 @@ inline int handle_gen_request(BindT& b) {
                     return 1;
                 }
                 if (!drafted) {
-                    std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
-                    return 1;
+                    // Wave 5a (P0-3): degrade solo decode cleanly to non-MTP instead of killing the engine process.
+                    std::fprintf(stderr, "architec serve: WARNING: MTP draft failed (%s); degrading request to non-MTP\n",
+                                 err.c_str());
+                    err.clear();
+                    req_mtp_active = false;
+                    n_drafts_made = 0;
                 }
                 // ArcHitecture P2-1 (AD-025): ARCHI_SERVE_SKIP_CAPTURE=1 keeps a round that captured its window's
                 // graph out of the cost table (as the CLI loop does); =2 also the next timed round of that size.
@@ -2836,6 +2857,9 @@ inline int handle_gen_request(BindT& b) {
                     } else {
                         gv.set_slot_recent(admit_slot, nullptr, 0, err);
                     }
+                    sl.mtp_degraded = false;
+                    sl.draft_count = 0;
+                    sl.draft_ready = false;
                     if (batch_mtp) {   // the slot's first proposal, from the prompt's last row
                         // the slot's drafter reads the slot's OWN bias vector, context mask and scales (not the solo path's)
                         auto& dm = *slot_mtp[(size_t) admit_slot];
@@ -2850,14 +2874,28 @@ inline int handle_gen_request(BindT& b) {
                                                   gv.slot_ctx_scale_mapped(admit_slot), m_ends_ja_mask);
                         else
                             dm.set_draft_ctx_bias(nullptr, nullptr, nullptr, nullptr);
-                        dm.set_max_drafts(1);   // the first proposal is one token; batch_step sets the budget for the windows after
-                        if (!dm.draft_first(1, ver.final_R_all(), sl.x, sl.p - 1, sl.draft.data(), err)) {
-                            std::fprintf(stderr, "architec batch: MTP admission for slot %d failed: %s\n", admit_slot,
-                                         err.c_str());
-                            return 1;
+                        if (!req_mtp_active) {
+                            std::fprintf(stderr, "architec batch: WARNING: MTP prefill degraded for slot %d; admitting slot in non-MTP mode\n",
+                                         admit_slot);
+                            sl.draft_count = 0;
+                            sl.draft_ready = false;
+                            sl.mtp_degraded = true;
+                        } else {
+                            dm.set_max_drafts(1);   // the first proposal is one token; batch_step sets the budget for the windows after
+                            if (!dm.draft_first(1, ver.final_R_all(), sl.x, sl.p - 1, sl.draft.data(), err)) {
+                                // Wave 5a (P0-3): never kill the serve process or peer slots on admission draft failure;
+                                // fall back this slot cleanly to non-MTP.
+                                std::fprintf(stderr, "architec batch: WARNING: MTP admission for slot %d failed (%s); degrading slot to non-MTP\n",
+                                             admit_slot, err.c_str());
+                                err.clear();
+                                sl.draft_count = 0;
+                                sl.draft_ready = false;
+                                sl.mtp_degraded = true;
+                            } else {
+                                sl.draft_count = 1;
+                                sl.draft_ready = true;
+                            }
                         }
-                        sl.draft_count = 1;
-                        sl.draft_ready = true;
                     }
                     sl.cvec = cvec_cached;
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached

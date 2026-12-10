@@ -28,6 +28,8 @@
 #include "weights/gguf_split_q4.hpp"
 #include "memory/native_dense_loader_q4.hpp"
 #include "runtime/q4_vram_budget.hpp"
+#include "runtime/q4_segment_bounds_q4.hpp"
+#include "weights/q4_loader_policy_q4.hpp"
 
 namespace {
 
@@ -392,6 +394,43 @@ void test_gguf_split_q4_resolve() {
     fs::remove_all(dir, ec);
 }
 
+void test_wave5a_segments_loader_and_arc_b_presets() {
+    namespace q4s = archi_own::q4_segments;
+    namespace q4l = archi::q4_loader;
+    namespace qv = archi_own::q4_vram;
+    // Segment layout for Wave 5b 4-subgraph Looped execution
+    CHECK(q4s::kDefaultQ4Segments.valid());
+    CHECK(q4s::kDefaultQ4Segments.prelude.contains(0) && q4s::kDefaultQ4Segments.prelude.contains(11) &&
+          !q4s::kDefaultQ4Segments.prelude.contains(12));
+    CHECK(q4s::kDefaultQ4Segments.core.contains(12) && q4s::kDefaultQ4Segments.core.contains(27));
+    CHECK(q4s::kDefaultQ4Segments.coda.contains(28) && q4s::kDefaultQ4Segments.coda.contains(39));
+    CHECK(q4s::valid_layer_window(40, 0, 40) && q4s::valid_layer_window(40, 12, 28) && !q4s::valid_layer_window(40, 28, 12));
+
+    // Unified Q4 GGUF / PLE loader policy
+    CHECK(q4l::is_standalone_ple_arch("strata-ple") && q4l::is_standalone_ple_arch("architec-ple") &&
+          !q4l::is_standalone_ple_arch("qwen4exp"));
+    CHECK(q4l::is_embedded_mtp_tensor("blk.40.attn_q.weight") && !q4l::is_embedded_mtp_tensor("blk.39.attn_q.weight"));
+    CHECK(q4l::is_body_layer(0) && q4l::is_body_layer(39) && !q4l::is_body_layer(40));
+    CHECK(q4l::allows_standalone_ple_waiver(true, true, true) && !q4l::allows_standalone_ple_waiver(false, true, true));
+
+    // Intel Arc B / Arc Pro B virtual preset matrix (10 / 12 / 16 / 24 / 32 GB x 32 / 64 GB RAM)
+    const auto p10 = qv::recommend_arc_b_preset(10240, 32);
+    CHECK(p10.band == qv::ArcBGpuBand::B570_10GB && p10.recommended_vram_budget_mib == 9728 &&
+          p10.recommended_batch_slots == 0 && p10.recommend_mtp && std::string(p10.recommended_model) == "qwen4-35b-a3b");
+    const auto p12 = qv::recommend_arc_b_preset(12288, 32);
+    CHECK(p12.band == qv::ArcBGpuBand::B580_12GB && p12.recommended_vram_budget_mib == 11520);
+    const auto p16 = qv::recommend_arc_b_preset(16384, 32);
+    CHECK(p16.band == qv::ArcBGpuBand::ProB50_16GB && p16.recommended_vram_budget_mib == 15360);
+    const auto p24 = qv::recommend_arc_b_preset(24576, 64);
+    CHECK(p24.band == qv::ArcBGpuBand::ProB60_24GB && p24.recommended_vram_budget_mib == 23552);
+    const auto p32_64 = qv::recommend_arc_b_preset(32558, 64);
+    CHECK(p32_64.band == qv::ArcBGpuBand::ProB65_B70_32GB && p32_64.recommended_vram_budget_mib == 0 &&
+          p32_64.recommended_batch_slots == 4 && std::string(p32_64.recommended_model) == "ud-iq4-xs");
+    const auto p32_32 = qv::recommend_arc_b_preset(32558, 32);
+    CHECK(p32_32.band == qv::ArcBGpuBand::ProB65_B70_32GB && p32_32.recommended_max_context == 131072 &&
+          std::string(p32_32.recommended_model) == "gyro-m");
+}
+
 }  // namespace
 
 int main() {
@@ -401,6 +440,7 @@ int main() {
     test_gguf_guard_and_dense_loader_q4();
     test_vram_budget_control();
     test_model_layout_q4_check_all();
+    test_wave5a_segments_loader_and_arc_b_presets();
     std::printf("archi_q4_core_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

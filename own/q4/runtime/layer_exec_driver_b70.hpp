@@ -478,8 +478,20 @@ inline bool qsa_layer(const typename O::WeightTable& tables, const typename O::M
         return false;
     }
     const int64_t cap = O::k_qsa_selection_width(O::k_kTopkMaxCells, s);
+    // Wave 5a D1-2 (ARCHI_Q4_D1_NORM_ROPE, default on; "0" = off): fuse Q/K RMSNorm + NeoX RoPE (and Q split copy from q_full)
+    // via existing native_qsa_rms_norm_rope kernel (zero new SPIR-V / ContractionOff).
+    static const bool d1_norm_rope = [] {
+        const char* env_v = archi::env::get("ARCHI_Q4_D1_NORM_ROPE");
+        return env_v == nullptr || std::strcmp(env_v, "0") != 0;
+    }();
     const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, int cols) {
         try {
+            if (d1_norm_rope && O::k_native_qsa_enabled() && O::k_native_rope_enabled() &&
+                O::k_native_norm_rope_usable(cols, (int) s.n_rot)) {
+                O::k_native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) s.n_rot,
+                                              RMS_EPS, O::k_rope_scaling(), st.pos_dev, stream);
+                return true;
+            }
             if (O::k_native_qsa_enabled()) O::k_native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, RMS_EPS, stream);
             else O::k_rms_norm_weighted(data, (const float*) norm->data, rows, cols, RMS_EPS, stream);
             if (O::k_native_rope_enabled()) O::k_native_rope_apply(data, data, rows, cols, (int) s.n_rot, O::k_rope_scaling(), st.pos_dev, stream);
@@ -612,12 +624,24 @@ inline bool qsa_layer(const typename O::WeightTable& tables, const typename O::M
 
     if (!gemv_quantized<O>(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,
                         v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
-    if (!O::gpu_copy2d_async(b.qcur, (size_t) g.head_dim * 4, b.q_full, (size_t) g.head_dim * 2 * 4,
-                                   (size_t) g.head_dim * 4, (size_t) g.n_head, stream)) {
-        err = "qsa_layer: the q/gate split failed";
-        return false;
+    if (d1_norm_rope && O::k_native_qsa_enabled() && O::k_native_rope_enabled() &&
+        O::k_native_norm_rope_usable((int) g.head_dim, (int) s.n_rot)) {
+        try {
+            O::k_native_qsa_rms_norm_rope(b.q_full, (int) (2 * g.head_dim), (const float*) w_qn->data, b.qcur,
+                                          (int) g.n_head, (int) g.head_dim, (int) s.n_rot, RMS_EPS,
+                                          O::k_rope_scaling(), st.pos_dev, stream);
+        } catch (const std::exception& error) {
+            err = v.name("qsa_q_split_norm_rope") + ": " + error.what();
+            return false;
+        }
+    } else {
+        if (!O::gpu_copy2d_async(b.qcur, (size_t) g.head_dim * 4, b.q_full, (size_t) g.head_dim * 2 * 4,
+                                       (size_t) g.head_dim * 4, (size_t) g.n_head, stream)) {
+            err = "qsa_layer: the q/gate split failed";
+            return false;
+        }
+        if (!normalize_rotate(b.qcur, w_qn, (int) g.n_head, (int) g.head_dim)) return false;
     }
-    if (!normalize_rotate(b.qcur, w_qn, (int) g.n_head, (int) g.head_dim)) return false;
 
     project_bf16<O>(x, b.x_bf16, (const uint16_t*) w_idxq->data, b.q_idx, g.n_embd,
                  g.idx_q_heads * g.idx_key_dim, false, stream);

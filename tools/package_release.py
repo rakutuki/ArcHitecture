@@ -181,6 +181,8 @@ def collect_bundle(repo: pathlib.Path, build_dir: pathlib.Path) -> tuple[dict[st
         raise ReleaseError("dll found among bundle entries")
     if any(n.lower().endswith((".gguf", ".gguf_file")) for n in entries):
         raise ReleaseError("gguf weight file found among bundle entries")
+    if any(n.lower().endswith(".safetensors") for n in entries):
+        raise ReleaseError("safetensors weight file found among bundle entries")
 
     sums = "".join(f"{sha256_bytes(entries[n])}  {n}\n" for n in sorted(entries))
     entries[INNER_SUMS] = sums.encode("utf-8")
@@ -239,8 +241,11 @@ def verify(out_dir: pathlib.Path) -> list[str]:
                 errors.append(f"corrupt member {bad} in {z.name}")
             names = [i.filename for i in zf.infolist()]
             for n in names:
-                if n.lower().endswith((".gguf", ".gguf_file")):
+                low = n.lower()
+                if low.endswith((".gguf", ".gguf_file")):
                     errors.append(f"gguf file in archive {z.name}: {n}")
+                if low.endswith(".safetensors"):
+                    errors.append(f"safetensors file in archive {z.name}: {n}")
             if "-win-x64-" not in z.name:
                 continue
             for n in names:
@@ -286,7 +291,7 @@ def main() -> int:
                 for e in errs:
                     print(f"FAIL: {e}")
                 return 1
-            print(f"VERIFY OK: {out_dir.name} (checksums match, dll_count=0, gguf_count=0)")
+            print(f"VERIFY OK: {out_dir.name} (checksums match, dll_count=0, gguf_count=0, safetensors_count=0)")
             return 0
 
         if not re.fullmatch(r"[A-Za-z0-9._-]+", args.version):
@@ -316,6 +321,8 @@ def main() -> int:
             "binaries": extra.get("binaries", {}),
             "pe_imports": extra.get("pe_imports", {}),
             "dll_count": 0,
+            "gguf_count": 0,
+            "safetensors_count": 0,
         }
         (out_dir / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
         write_top_sums(out_dir, [a.name for a in archives] + [MANIFEST])
@@ -326,7 +333,7 @@ def main() -> int:
             for e in errs:
                 print(f"FAIL: {e}")
             return 1
-        print("PACKAGE OK (self-verify passed, dll_count=0, gguf_count=0)")
+        print("PACKAGE OK (self-verify passed, dll_count=0, gguf_count=0, safetensors_count=0)")
         return 0
     except ReleaseError as e:
         print(f"ERROR: {e}")

@@ -16,4 +16,6 @@ dist/
 bin/
 config/architec.json
 *.gguf
+*.gguf_file
+*.safetensors
 *.bin

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../../weights/gguf_reader_b70.hpp"
+#include "q4_loader_policy_q4.hpp"
 
 namespace archi::q4_weights {
 
@@ -26,7 +27,7 @@ inline bool is_standalone_ple_gguf(const std::string& ple_path) {
     try {
         archi::weights::GgufFile pg(ple_path);
         if (const archi::weights::MetaValue* v = pg.get("general.architecture");
-            v && (v->s == "strata-ple" || v->s == "architec-ple"))
+            v && archi::q4_loader::is_standalone_ple_arch(v->s))
             return true;
         return pg.tensors().size() == 1 && pg.find("per_layer_token_embd.weight") != nullptr;
     } catch (const std::exception&) {

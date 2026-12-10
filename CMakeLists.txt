@@ -611,7 +611,7 @@ if(ARCHI_BUILD_Q4)
   if(ARCHI_HAVE_AVXVNNI_INTRINSICS)
     target_compile_definitions(archi_q4_kernels_cpu PRIVATE ARCHI_HAVE_AVXVNNI=1)
   endif()
-  target_link_libraries(archi_q4_kernels_cpu PUBLIC Threads::Threads)
+  target_link_libraries(archi_q4_kernels_cpu PUBLIC archi_warnings Threads::Threads)
   target_compile_definitions(archi_q4_kernels_cpu PUBLIC ARCHI_NATIVE_EXPERTS=1)
 
   add_library(archi_q4_core STATIC
@@ -678,11 +678,11 @@ if(ARCHI_BUILD_Q4)
   target_compile_options(archi_q4_kernels_xe PRIVATE -fno-fast-math -ffp-contract=off)
 
   add_library(archi_q4_engine STATIC
-    engine/core/layer.cpp
-    engine/core/session.cpp
+    engine_q4/core/layer_q4.cpp
+    engine_q4/core/session_q4.cpp
     engine/core/expert_source.cpp
     engine/core/expert_cache.cpp
-    engine/core/native_head.cpp
+    engine_q4/core/native_head_q4.cpp
     engine_q4/core/native_dense.cpp
     engine_q4/core/verify.cpp
     engine/core/pcie_split.cpp

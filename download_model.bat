@@ -29,16 +29,18 @@ if not "%~1"=="" (
 "%PY%" tools\prepare_model.py --list-models
 echo.
 echo Select a model:
-echo   [1] ud-iq4-xs (64 GB recommended, highest quality)
-echo   [2] iq3-s     (64 GB, fast)
-echo   [3] gyro-m    (32 GB RAM / ArcHitecture-L)
+echo   [1] ud-iq4-xs     (64 GB RAM / 32 GB VRAM, highest quality)
+echo   [2] iq3-s         (64 GB RAM / 32 GB VRAM, fast)
+echo   [3] gyro-m        (32 GB RAM / 32 GB VRAM, ArcHitecture-L)
+echo   [4] qwen4-35b-a3b (32 GB RAM / 10+ GB VRAM, ArcHitecture-F)
 echo   [A] auto [default]
 set "MODEL_CHOICE=auto"
 set "ANSWER="
-set /p "ANSWER=Choice [1/2/3/A, Enter = auto]: "
+set /p "ANSWER=Choice [1/2/3/4/A, Enter = auto]: "
 if "%ANSWER%"=="1" set "MODEL_CHOICE=ud-iq4-xs"
 if "%ANSWER%"=="2" set "MODEL_CHOICE=iq3-s"
 if "%ANSWER%"=="3" set "MODEL_CHOICE=gyro-m"
+if "%ANSWER%"=="4" set "MODEL_CHOICE=qwen4-35b-a3b"
 echo [download_model] model: %MODEL_CHOICE%
 "%PY%" tools\prepare_model.py --model %MODEL_CHOICE%
 

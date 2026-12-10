@@ -77,6 +77,7 @@ struct Ops {
     static void* compute_ptr() { return &Runtime::get().compute(); }
     static void compute_wait() { Runtime::get().compute().wait(); }
     static void compute_finish() { Runtime::get().finish(Runtime::get().compute()); }
+    static void stop_preload() { Runtime::get().stop_preload(); }
     ARCHI_FWD_EACH(, archi::platform, advise_willneed)
     ARCHI_FWD_EACH(, archi::gpu, abandon_capture, alloc_device, alloc_host, begin_capture, copy, copy2d_async, copy_async,
         device_pointer, device_sync, end_capture, event_create, event_destroy)
@@ -187,6 +188,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) { MTP_SELF(
 void MtpDrafter::kv_restore(int64_t upto) { MTP_SELF(self); mx::kv_restore(self, upto); }
 bool MtpDrafter::idle(std::string& err) { MTP_SELF(self); return mx::idle(self, err); }
 bool MtpDrafter::prepare_prefill(std::string& err) { MTP_SELF(self); return mx::prepare_prefill(self, err); }
+bool MtpDrafter::warmup_cold_jit(std::string& err) { MTP_SELF(self); return mx::warmup_cold_jit(self, err); }
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err, bool sync) { MTP_SELF(self); return mx::prefill(self, R_rows, next_tokens, n, cell0, err, sync); }
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err, float* probs, const More& more, int* n_drafts) { MTP_SELF(self); return mx::draft(self, T, tokens, p, a, drafts, err, probs, more, n_drafts); }
 bool MtpDrafter::stage_source_R(int T, std::string& err) { MTP_SELF(self); return mx::stage_source_R(self, T, err); }

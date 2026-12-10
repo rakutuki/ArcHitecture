@@ -67,6 +67,8 @@ public:
                  bool sync = true);
 
     bool prepare_prefill(std::string& err);
+    /// Wave 5a (P0-3): warm up MTP kernels eagerly before graph finalization to avoid cold-JIT IGC contention.
+    bool warmup_cold_jit(std::string& err);
     archi::gpu::Stream stream() const { return cs_; }
 
     using More = std::function<bool(int n, const float* probs)>;
