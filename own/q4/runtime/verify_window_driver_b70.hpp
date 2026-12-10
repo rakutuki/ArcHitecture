@@ -1538,12 +1538,18 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         const bool multi_combine = dec_batch && n > 1 && native_moe_combine_enabled();
         const bool fold_hits = multi_combine && native_moe_fuse_hits();   // the hit rows added inside the combine
         // M9-1 D3 (ARCHI_M9_SKIP_HIT_PARTS=1): with the combine folding the hits and the wait+row copy as one launch, the hit rows' parts are
-        // neither written (no zeros) by the copy nor read by the combine (it takes them from the hit table alone)
-        const bool skip_hit_parts = m9_skip_hit_parts() && fold_hits && !recording_res_ && !device_plan_ && !segmented_ && dec_batch &&
-                                    (m6_wait_fuse_env() & 2) != 0;
+        // neither written (no zeros) by the copy nor read by the combine (it takes them from the hit table alone).
+        // Wave 5a (Opt A-3): on the all-resident graph (recording_res_), every routed expert is a VRAM hit (zero CPU/PCIe rows),
+        // so when fold_hits && m9_skip_hit_parts() is active we can skip the 40x per-layer parts_ zero-fill launch AND skip reading
+        // parts_ inside combine_multi_hits (0-ULP equivalent, saves ~40 MB/window of wasted VRAM R/W bandwidth).
+        const bool skip_res_parts = recording_res_ && fold_hits && m9_skip_hit_parts();
+        const bool skip_hit_parts = skip_res_parts ||
+                                    (m9_skip_hit_parts() && fold_hits && !recording_res_ && !device_plan_ && !segmented_ && dec_batch &&
+                                     (m6_wait_fuse_env() & 2) != 0);
         if (recording_res_) {   // no PCIe share and no CPU share: the CPU's rows are zeros
-            copy_or_zero_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
-                                     skip_ + grp, ring, cs);
+            if (!skip_res_parts)
+                copy_or_zero_from_mapped(parts_ + (size_t) tb * K * N, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
+                                         skip_ + grp, ring, cs);
         } else {
             if (fb) {
                 if (!gpu_stream_join(cs, fetch_side_)) { err = std::string("verify fetch branch: ") + gpu_last_error(); return false; }
@@ -2054,7 +2060,16 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
         err = "verify: the window runs past the context";
         return false;
     }
-    const bool res = res_graph_ && all_resident();
+    // Wave 5a: when PLE (--ple-io direct) is active on solo decode, the standard graph overlaps PLE NVMe reads behind GPU work
+    // (ple_late=true), which outperformed the resident graph on B70 by ~2.2% (AD-406 floor).  Preserve ple_late on solo while
+    // keeping zero-doorbell all-resident graphs active on multi-slot batch windows (where ple_late is not used).
+    // Opt-in override: ARCHI_Q4_SOLO_RES_GRAPH_WITH_PLE=1.
+    static const bool solo_res_with_ple = [] {
+        const char* e = archi::env::get("ARCHI_Q4_SOLO_RES_GRAPH_WITH_PLE");
+        return e != nullptr && std::strtol(e, nullptr, 10) != 0;
+    }();
+    const bool solo_ple_overlap = ss.ple.ready() && ple_stage() && lb_ == 0 && !solo_res_with_ple;
+    const bool res = res_graph_ && all_resident() && !solo_ple_overlap;
     const bool use_nopcie = !res && !segmented_ && no_pcie_ && skip_empty_pcie_env();   // M6-W1
     captured_last_ = res ? exec_res_[T] == nullptr : use_nopcie ? exec_nopcie_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty();
     if (!(res ? capture_res(T, err) : use_nopcie ? capture_nopcie(T, err) : capture(T, err)) || !capture_commit(err)) return false;
