@@ -684,7 +684,7 @@ if(ARCHI_BUILD_Q4)
     engine/core/expert_cache.cpp
     engine/core/native_head.cpp
     engine_q4/core/native_dense.cpp
-    engine/core/verify.cpp
+    engine_q4/core/verify.cpp
     engine/core/pcie_split.cpp
     engine_q4/core/mtp.cpp
     engine/core/conv_snapshot.cpp
@@ -745,5 +745,16 @@ if(ARCHI_BUILD_Q4)
     target_compile_options(archi_q4_mtp_test PRIVATE -fno-fast-math -ffp-contract=off)
     add_test(NAME archi_q4_mtp_test COMMAND archi_q4_mtp_test)
     set_tests_properties(archi_q4_mtp_test PROPERTIES TIMEOUT 180)
+  endif()
+
+  # Wave 3c (Track A): batch admission / dynamic multi-draft scheduler / per-slot Language Guard isolation.  CPU only (header
+  # only logic + the Language Guard phase tracker), no GPU and no engine library: fast on the 258V and on the Desktop alike.
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_q4_batch_test.cpp")
+    add_executable(archi_q4_batch_test tests/archi_q4_batch_test.cpp)
+    target_include_directories(archi_q4_batch_test BEFORE PRIVATE ${_archi_q4_inc_before})
+    target_include_directories(archi_q4_batch_test PRIVATE ${_archi_q4_inc_base})
+    target_link_libraries(archi_q4_batch_test PRIVATE archi_warnings Threads::Threads)
+    add_test(NAME archi_q4_batch_test COMMAND archi_q4_batch_test)
+    set_tests_properties(archi_q4_batch_test PROPERTIES TIMEOUT 60)
   endif()
 endif()

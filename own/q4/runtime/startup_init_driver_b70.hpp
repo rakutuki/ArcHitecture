@@ -2136,13 +2136,14 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             bin.set = o.batch_groups_set;
             bin.auto_given = o.batch_groups_auto;
             bin.given = o.batch_groups;
-            bin.batch = o.batch;
+            bin.batch = o.batch_auto ? archi_own::q4_vram::kDefaultAutoMaxBatch : o.batch;   // Wave 3c: auto is resolved later
             bin.later_stages = (int) stages.size();
             bin.batch_mtp = true;
             bin.mtp_serial = batch_mtp_serial();
             return O::program_batch_groups_resolve(bin);
         };
-        const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() ? "it needs --mtp"
+        // Wave 3c: --batch auto has o.batch == 0 here; its slot count is resolved (plan_batch_admission) before the slot sessions
+        const char* why = (o.batch < 2 && !o.batch_auto) ? "it needs --batch 2 or more" : o.mtp.empty() ? "it needs --mtp"
                         : o.spec < 2 ? "it needs --spec T (T >= 2)"
                         : split_same ? "it needs each stage of a layer split on its own GPU"
                         : !stages.empty() && groups_given().groups > 1
@@ -2170,6 +2171,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         if (o.spec < 2) {
             std::fprintf(stderr, "architec generate: --mtp is ignored without --spec T (T >= 2)\n");
             o.mtp.clear();
+            batch_mtp = false;
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm stream (opt-in), before any capture
@@ -2194,6 +2196,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                                      "budget would keep %llu MiB)\n", adm.reason, (unsigned long long) (adm.mtp_est_bytes >> 20),
                              (unsigned long long) (adm.remaining_cache_bytes >> 20));
                 o.mtp.clear();
+                batch_mtp = false;   // Wave 3c: no drafter, so no per-slot drafters either (was a latent Wave 4a gap)
             }
         }
         const bool mtp_failed = !o.mtp.empty() && !startup_paused([&] { return mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, mtp_t, err, o.mtp_window); });
@@ -2244,6 +2247,52 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     if (!O::gpu_alloc_device(&d_logits, (size_t) n_vocab * 4)) {
         std::fprintf(stderr, "architec generate: the logits buffer failed%s\n", O::vram_free_note().c_str());
         return 1;
+    }
+    // Wave 3c: --batch auto / --batch N against the VRAM budget, BEFORE any slot session is carved.  Every expert stays
+    // resident: only the VRAM left beside the full Expert Cache, the batch graphs / WDDM reserve and the safety reserve pays
+    // for slots, so a 10 / 12 / 16 GB card falls back to one slot without giving up a single cache slot.
+    if (o.batch_auto && !o.serve) {
+        std::fprintf(stderr, "architec generate: --batch is off: it needs --serve\n");
+        o.batch_auto = false;
+    }
+    if (o.serve && (o.batch_auto || o.batch >= 2)) {
+        size_t cur_free_b = 0, cur_total_b = 0;
+        O::gpu_mem_info(&cur_free_b, &cur_total_b);
+        const int64_t batch_budget_mib = archi_own::q4_vram::resolve_vram_budget_mib_env(o.vram_budget_mib);
+        // all experts of the pack (experts.bin), else the canonical 2 MiB blob a layer and expert
+        uint64_t total_expert_bytes = (uint64_t) g.n_layers * (uint64_t) g.n_expert * (2048ull * 1024ull);
+        {
+            const auto& elay = O::kernels_cpu_expert_layout();
+            if (elay.total > 0 && elay.n_layers == g.n_layers) {
+                total_expert_bytes = elay.total;
+            } else if (elay.native && elay.n_layers == g.n_layers && (int64_t) elay.bytes.size() >= g.n_layers) {
+                total_expert_bytes = 0;
+                for (int64_t l = 0; l < g.n_layers; ++l) total_expert_bytes += elay.blob_bytes(l) * (uint64_t) g.n_expert;
+            }
+        }
+        const bool kv_int8 = o.kv == "int8" || o.kv == "k8v4";
+        const uint64_t slot_session_bytes = O::core_session_bytes(g, o.max_context, K, 0, hi0);
+        const uint64_t slot_mtp_bytes = archi_own::q4_vram::estimate_slot_mtp_vram_bytes(o.mtp_window, kv_int8, o.spec);
+        const uint64_t mtp_bind_bytes = !o.mtp.empty() ? mtp.bind_bytes((uint64_t) native_head.row_bytes(), n_vocab) : 0ull;
+        const auto plan = archi_own::q4_vram::plan_batch_admission(
+            batch_budget_mib, (uint64_t) start_free_b, (uint64_t) cur_free_b, total_expert_bytes, slot_session_bytes,
+            slot_mtp_bytes, mtp_bind_bytes, o.batch, o.batch_auto, batch_mtp, O::kernels_kVerifyMaxT);
+        if (plan.admitted_slots >= 2) {
+            std::fprintf(stderr, "architec generate: --batch %s: admitted %d slots (max fit %d; %llu MiB surplus beside the full "
+                                 "Expert Cache, %llu MiB a slot%s; %s)\n",
+                         o.batch_auto ? "auto" : std::to_string(o.batch).c_str(), plan.admitted_slots, plan.max_fit_slots,
+                         (unsigned long long) (plan.surplus_bytes >> 20), (unsigned long long) (plan.per_slot_bytes >> 20),
+                         batch_mtp ? ", with its drafter" : "", plan.reason);
+            o.batch = plan.admitted_slots;
+        } else {
+            std::fprintf(stderr, "architec generate: WARNING: --batch is off (%s): falling back to 1-slot mode (%llu MiB surplus "
+                                 "beside the full Expert Cache, %llu MiB needed a slot)\n",
+                         plan.reason, (unsigned long long) (plan.surplus_bytes >> 20),
+                         (unsigned long long) (plan.per_slot_bytes >> 20));
+            o.batch = 0;
+            batch_mtp = false;
+        }
+        o.batch_auto = false;
     }
     std::vector<std::unique_ptr<core_SessionState>> bslot_ss;
     std::vector<void*> bslot_buf;
@@ -2351,6 +2400,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             bslot_buf.clear();
         }
         o.batch = (int) bslot_ss.size();
+        if (o.batch < 2) batch_mtp = false;   // Wave 3c: no slots, no slot drafters (batch_mtp and o.batch stay consistent)
         // --batch-groups (upstream 1bf6344c, ca001df5, cb6c549c, b5d52031): a number, or auto - the most groups, at
         // most one per GPU of the layer split, that divide the slots, so every card is busy (upstream, 4 x R9700, 8
         // clients: 90 tok/s in one group, 136 in 2, 166 in 4); auto is the default for a layer split with 2 or more
@@ -2422,7 +2472,9 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                 drop_slots(b, "their drafters", true);
                 break;
             }
-            d->set_max_drafts(1);   // a slot verifies one proposal a window
+            // Wave 3c: up to spec-1 proposals a window; batch_step lowers it with the number of active slots
+            // (batch_sched_q4::plan_slot_draft_budget) before each draft
+            d->set_max_drafts(std::max(1, o.spec - 1));
             slot_mtp.push_back(std::move(d));
         }
     }

@@ -258,6 +258,8 @@ class Service:
         self.last_request_at = time.time()
         self.stop_ev = threading.Event()
         self.mu = threading.Lock()
+        self._lg_reg_lock = threading.Lock()
+        self._batch_live = {}                        # per-request live progress in multi-slot mode (guarded by self.mu)
         if self.keepwarm_s > 0:
             threading.Thread(target=self._keepwarm, daemon=True).start()
 
@@ -271,6 +273,48 @@ class Service:
             raise ValueError(f"reasoning_budget_tokens={v!r}: expected an integer (0: no budget)")
         return v if v > 0 else None
 
+    def _lg_register(self):
+        """lang_guard.ensure_registered under a lock; lock-free fast path once registered for this engine process."""
+        lgm, eng = self.lang_guard, self.engine
+        if getattr(lgm, "_registered", False) and getattr(lgm, "_registered_proc_key", None) == (
+                id(eng), id(getattr(eng, "proc", None))):
+            return True
+        with self._lg_reg_lock:
+            return lgm.ensure_registered(eng)
+
+    def batch_info(self):
+        """Multi-slot dispatcher status (all zero/False for single-slot engines)."""
+        try:
+            bs = int(getattr(self.engine, "batch_slots", 0) or 0)
+        except (TypeError, ValueError):
+            bs = 0
+        fn = getattr(self.engine, "batch_stats", None)
+        st = fn() if (bs >= 2 and callable(fn)) else {}
+        return {"batch_slots": bs, "batch_enabled": bs >= 2, "active_slots": int(st.get("active_slots", 0) or 0),
+                "waiting_slots": int(st.get("waiting_slots", 0) or 0)}
+
+    def _use_batch(self, req):
+        try:
+            bs = int(getattr(self.engine, "batch_slots", 0) or 0)
+        except (TypeError, ValueError):
+            bs = 0
+        return bs >= 2 and callable(getattr(self.engine, "generate_batch", None)) and not req.get("logprobs")
+
+    def _batch_live_update(self, rid, generated=None, tg=None):
+        """Record per-request progress and refresh the aggregate live view. Caller holds self.mu."""
+        if rid is None:
+            return
+        if generated is None:
+            self._batch_live.pop(rid, None)
+        else:
+            self._batch_live[rid] = (generated, tg)
+        if self._batch_live:
+            now = time.time()
+            self.live.update(state="generating", generated=sum(g for g, _ in self._batch_live.values()),
+                             tok_s=sum(g / max(1e-6, now - t) for g, t in self._batch_live.values() if t))
+        else:
+            self.live.update(state="idle", generated=0)
+
     # ---- status -------------------------------------------------------
     def loaded(self):
         return bool(self.engine and self.engine.ready.is_set() and self.engine.alive() and self.engine_failure is None)
@@ -280,10 +324,15 @@ class Service:
 
     def metrics(self):
         with self.mu:
-            live = dict(self.live, queued=self.fifo.waiting, prefill_tok_s_mean=self.engine.prefill_tok_s_mean)
+            bi = self.batch_info()
+            live = dict(self.live, queued=self.fifo.waiting, prefill_tok_s_mean=self.engine.prefill_tok_s_mean,
+                        batch_slots=bi["batch_slots"], active_slots=bi["active_slots"],
+                        waiting_slots=bi["waiting_slots"])
+            if live["state"] == "idle" and bi["active_slots"] > 0:
+                live["state"] = "busy"
             if not self.loaded() and live["state"] == "idle":
                 live["state"] = "unloaded"
-            return {"engine": {"model": self.model_name, "max_context": self.reported_ctx(),
+            return {**bi, "engine": {"model": self.model_name, "max_context": self.reported_ctx(),
                                "images": self.vision is not None, **self.engine.info},
                     "live": live, "requests": list(reversed(self.history)),
                     "totals": dict(self.totals, since=self.since), "time": time.time(),
@@ -331,6 +380,7 @@ class Service:
         if ka is not None:
             ka.acquire()
         held, emb_file, encoded = False, None, []
+        use_batch, brid, seg_it = False, None, None
         rec = {"time": t0, "finish": "error", "prompt_tokens": 0, "reused": 0, "output_tokens": 0, "reused_tokens": 0,
                "ttft_ms": None, "tokenize_ms": None, "vision_ms": 0.0, "prompt_cache_hit": False}
         try:
@@ -411,14 +461,23 @@ class Service:
                 req, getattr(self.engine, "info", None), internal_keepwarm=internal_keepwarm
             )
             parser = cc.IncrementalOutputParser(thinking, tools)
-            self.fifo.acquire()
-            held = True
-            if lg_plan is not None and self.lang_guard.ensure_registered(self.engine):
+            use_batch = self._use_batch(req)
+            if use_batch:
+                brid = object()                       # no FifoLock: slots run in parallel inside the engine
+            else:
+                self.fifo.acquire()
+                held = True
+            if lg_plan is not None and self._lg_register():
                 sampling.update(lg_plan)
             if cvec_plan is not None:
                 sampling.update(cvec_plan)
             with self.mu:
-                self.live.update(state="reading", prompt_read=0, prompt_total=len(ids), generated=0, tok_s=0.0)
+                if use_batch:
+                    if not self._batch_live:
+                        self.live.update(state="reading", prompt_read=0, prompt_total=len(ids), generated=0, tok_s=0.0)
+                    self._batch_live[brid] = (0, None)
+                else:
+                    self.live.update(state="reading", prompt_read=0, prompt_total=len(ids), generated=0, tok_s=0.0)
             yield ("start",)
             out, n_calls, tg = [], 0, None
             dec, sf, stopped = cc.IncrementalTokenDecoder(self.tok), cc.StopSequenceFilter(stops), False
@@ -449,13 +508,20 @@ class Service:
                 seg_cancel = threading.Event()
                 seg_out, seg_wrap = [], False
                 rem_new = max_new - len(out)
-                for item in self.engine.generate(prompt_cur, rem_new, sampling, seg_cancel, embeddings=cur_emb):
+                seg_stats = {}
+                if use_batch:
+                    seg_it = self.engine.generate_batch(prompt_cur, rem_new, sampling, seg_cancel, embeddings=cur_emb,
+                                                        stats_out=seg_stats)
+                else:
+                    seg_it = self.engine.generate(prompt_cur, rem_new, sampling, seg_cancel, embeddings=cur_emb)
+                for item in seg_it:
                     if cancel_ev.is_set():
                         seg_cancel.set()
                     if item is None:
-                        with self.mu:
-                            self.live.update(prompt_read=self.engine.progress,
-                                             prompt_total=self.engine.progress_total or len(prompt_cur))
+                        if not use_batch:
+                            with self.mu:
+                                self.live.update(prompt_read=self.engine.progress,
+                                                 prompt_total=self.engine.progress_total or len(prompt_cur))
                         yield ("tick",)
                         continue
                     if seg_wrap or stopped or cancel_ev.is_set():
@@ -469,8 +535,11 @@ class Service:
                     out.append(item)
                     delta = dec.push(item)
                     with self.mu:
-                        self.live.update(state="generating", generated=len(out),
-                                         tok_s=len(out) / max(1e-6, time.time() - tg))
+                        if use_batch:
+                            self._batch_live_update(brid, len(out), tg)
+                        else:
+                            self.live.update(state="generating", generated=len(out),
+                                             tok_s=len(out) / max(1e-6, time.time() - tg))
                     if delta:
                         for ev in route(parser.feed(delta)):
                             n_calls += ev[0] == "tool_call"
@@ -488,7 +557,7 @@ class Service:
                     for ev in route(parser.feed(tail)):
                         n_calls += ev[0] == "tool_call"
                         yield ev
-                segments.append(dict(self.engine.last or {}))
+                segments.append(dict(seg_stats) if use_batch else dict(self.engine.last or {}))
                 eng_fin = str(segments[-1].get("finish", "stop"))
                 if stopped or not seg_wrap or cancel_ev.is_set() or parser.state != "reasoning":
                     break
@@ -523,7 +592,8 @@ class Service:
                    "reused": reused, "reused_tokens": reused, "output_tokens": gen,
                    "ttft_ms": ((tg - t0) * 1000.0) if tg else None, "tokenize_ms": rec["tokenize_ms"],
                    "vision_ms": rec["vision_ms"], "prompt_cache_hit": rec["prompt_cache_hit"],
-                   "prompt_total": self.engine.progress_total or len(ids), "prompt_read": self.engine.progress,
+                   "prompt_total": len(ids) if use_batch else (self.engine.progress_total or len(ids)),
+                   "prompt_read": len(ids) if use_batch else self.engine.progress,
                    "engine_generated": sum(int(s.get("generated") or 0) for s in segments),
                    "prompt_ms": pms, "decode_ms": dms, "decode_tok_s": (gen / (dms / 1000.0)) if dms > 0 else 0.0,
                    "hit_rate": (hits / lookups) if lookups else 0.0,
@@ -537,6 +607,8 @@ class Service:
             self.engine_failure = str(e)
             raise
         finally:
+            if use_batch and seg_it is not None:
+                seg_it.close()                        # consumer abort: BSTOP + drain BDONE before the slot is reused
             if emb_file and Path(str(emb_file)).name.startswith("comb-"):
                 try:
                     os.unlink(str(emb_file))
@@ -552,7 +624,10 @@ class Service:
                     for k in ("prompt_tokens", "reused", "output_tokens", "prompt_ms", "decode_ms", "drafts_offered",
                               "drafts_accepted"):
                         t[k] += rec.get(k, 0)
-                self.live.update(state="idle", generated=0)
+                if use_batch:
+                    self._batch_live_update(brid)
+                else:
+                    self.live.update(state="idle", generated=0)
                 self.last_request_at = time.time()
             if held:
                 self.fifo.release()
@@ -565,6 +640,9 @@ class Service:
                "architec_checkpoint": False}
         while not self.stop_ev.wait(min(1.0, max(0.05, self.keepwarm_s / 4))):
             if not self.loaded() or self.fifo.busy() or time.time() - self.last_request_at < self.keepwarm_s:
+                continue
+            bi = self.batch_info()
+            if bi["active_slots"] > 0 or bi["waiting_slots"] > 0:
                 continue
             t1 = time.time()
             try:
@@ -646,7 +724,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p in ("/health", "/api/health"):
             ok = s.loaded()
-            self._json(200, {"loaded": ok, "status": "ok" if ok else "loading"})
+            h = {"loaded": ok, "status": "ok" if ok else "loading"}
+            bi = s.batch_info()
+            if bi["batch_enabled"]:                   # legacy single-slot /health stays byte-identical
+                h.update(batch_slots=bi["batch_slots"], active_slots=bi["active_slots"])
+            self._json(200, h)
         elif p in ("/v1/models", "/models"):
             self._json(200, {"object": "list", "data": [s.model_card()]})
         elif p.startswith(("/v1/models/", "/models/")):

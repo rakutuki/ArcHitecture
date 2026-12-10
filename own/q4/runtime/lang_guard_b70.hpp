@@ -558,6 +558,10 @@ public:
         }
     }
 
+    /// Wave 3c: a batch slot keeps a copy of the tracker beyond the request that made it; its auto-relax then reads the slot's
+    /// own copy of the bias vector (the request's is gone).  The state machine itself is untouched.
+    void rebind_bias(const std::vector<float>* active_bias) { bias_ = active_bias; }
+
     bool active_request() const { return active_req_; }
     bool in_think() const { return in_think_; }
     bool in_code_block() const { return in_code_block_; }

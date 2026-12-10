@@ -1,6 +1,8 @@
 # Origin: own (ArcHitecture)
 # SPDX-License-Identifier: MIT
-"""ArchitecEngine: line-protocol IPC to a resident `architec --serve` child (INFO/READY/GEN/GENI/PP/T/DONE/STOP)."""
+"""ArchitecEngine: line-protocol IPC to a resident `architec --serve` child (INFO/READY/GEN/GENI/PP/T/DONE/STOP;
+multi-slot: BGEN/BGENI/BADM/BT/BDONE/BSTOP/YIELDED when INFO reports batch_slots >= 2)."""
+import collections
 import json
 import os
 import queue
@@ -16,6 +18,62 @@ class EngineDied(RuntimeError):
 
 class EngineStarting(RuntimeError):
     pass
+
+
+class SlotPool:
+    """Thread-safe pool of slots 0..n-1 with a strict FIFO wait queue."""
+
+    def __init__(self, n_slots):
+        self.n = max(0, int(n_slots))
+        self._cv = threading.Condition()
+        self._busy = set()
+        self._waiters = collections.deque()          # tickets (objects), arrival order
+
+    def _free_slot(self):
+        for i in range(self.n):
+            if i not in self._busy:
+                return i
+        return -1
+
+    def acquire(self, cancel_ev=None):
+        """Lowest free slot, or -1 if `cancel_ev` was set while waiting."""
+        with self._cv:
+            if not self._waiters:
+                s = self._free_slot()
+                if s >= 0:
+                    self._busy.add(s)
+                    return s
+            ticket = object()
+            self._waiters.append(ticket)
+            try:
+                while True:
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        self._waiters.remove(ticket)
+                        self._cv.notify_all()
+                        return -1
+                    if self._waiters[0] is ticket:
+                        s = self._free_slot()
+                        if s >= 0:
+                            self._waiters.popleft()
+                            self._busy.add(s)
+                            self._cv.notify_all()
+                            return s
+                    self._cv.wait(0.1)
+            except BaseException:
+                if ticket in self._waiters:
+                    self._waiters.remove(ticket)
+                    self._cv.notify_all()
+                raise
+
+    def release(self, slot):
+        with self._cv:
+            self._busy.discard(slot)
+            self._cv.notify_all()
+
+    def stats(self):
+        with self._cv:
+            return {"batch_slots": self.n, "active_slots": len(self._busy), "waiting_slots": len(self._waiters),
+                    "busy_slots": sorted(self._busy)}
 
 
 def _num(v):
@@ -125,7 +183,36 @@ class ArchitecEngine:
         self.ready = threading.Event()
         self.error = None
         self._q = queue.Queue()
+        self._write_lock = threading.Lock()
+        self._batch_lock = threading.Lock()
+        self._slot_pool = None
+        self._slot_queues = {}
         self._start()
+
+    @property
+    def batch_slots(self):
+        try:
+            n = int(self.info.get("batch_slots", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+        return n if n >= 2 else 0
+
+    def _ensure_batch_init(self):
+        """Create the SlotPool + per-slot queues once INFO reports batch_slots >= 2. Returns True if batch is active."""
+        n = self.batch_slots
+        if n < 2:
+            return False
+        with self._batch_lock:
+            if self._slot_pool is None:
+                self._slot_queues = {i: queue.Queue() for i in range(n)}
+                self._slot_pool = SlotPool(n)
+        return True
+
+    def batch_stats(self):
+        pool = self._slot_pool
+        if pool is None:
+            return {"batch_slots": 0, "active_slots": 0, "waiting_slots": 0, "busy_slots": []}
+        return pool.stats()
 
     def _start(self):
         try:
@@ -141,6 +228,8 @@ class ArchitecEngine:
                     pass
         self.max_context, self.error = 0, None
         self.ready.clear()
+        self.info.pop("batch_slots", None)
+        self._slot_pool, self._slot_queues = None, {}
         self._q = queue.Queue()
         logf = None
         if self.log_path:
@@ -159,14 +248,33 @@ class ArchitecEngine:
         threading.Thread(target=self._reader, args=(self.proc, self._q), daemon=True).start()
         threading.Thread(target=self._wait_ready, args=(self.proc, self._q), daemon=True).start()
 
-    @staticmethod
-    def _reader(proc, q):
+    def _reader(self, proc, q):
+        """stdout demultiplexer: BT/BDONE/YIELDED -> per-slot queues (batch mode); everything else -> q."""
         try:
             for line in proc.stdout:
-                q.put(line.rstrip("\r\n"))
+                line = line.rstrip("\r\n")
+                sq = self._slot_queues
+                if sq and line.startswith(("BT ", "BDONE ", "YIELDED ")):
+                    t = line.split()
+                    try:
+                        dq = sq.get(int(t[1]))
+                        if dq is None:
+                            continue
+                        if t[0] == "BT":
+                            dq.put(("BT", int(t[2])))
+                        elif t[0] == "BDONE":
+                            dq.put(("BDONE", int(t[2]), t[3], float(t[4])))
+                        else:
+                            dq.put(("YIELDED", int(t[2])))
+                    except (ValueError, IndexError):
+                        pass
+                    continue
+                q.put(line)
         except Exception:
             pass
         q.put(None)
+        for dq in list(self._slot_queues.values()):
+            dq.put(None)
 
     def _wait_ready(self, proc, q):
         deadline = time.time() + self.ready_timeout_s
@@ -192,6 +300,7 @@ class ArchitecEngine:
                         self.info[k] = _num(v)
                 if "engine" in self.info:
                     self.info["version"] = str(self.info["engine"])
+                self._ensure_batch_init()
             elif tok[0] == "READY":
                 self.max_context = int(tok[1]) if len(tok) > 1 and tok[1].isdigit() else self.known_ctx
                 self.can_stop = "stop" in tok[2:]
@@ -222,8 +331,9 @@ class ArchitecEngine:
 
     def _send(self, line):
         try:
-            self.proc.stdin.write(line)
-            self.proc.stdin.flush()
+            with self._write_lock:
+                self.proc.stdin.write(line)
+                self.proc.stdin.flush()
         except Exception as e:
             raise EngineDied("engine stdin closed: %s" % e)
 
@@ -337,6 +447,189 @@ class ArchitecEngine:
                     return
                 elif c == "ERR":
                     raise ValueError(" ".join(t[1:]) or "engine error")
+
+    @staticmethod
+    def _parse_done(f, reused_default=0):
+        def g(i, d=0):
+            return _num(f[i]) if len(f) > i else d
+        return {"generated": g(0), "prompt_tokens": g(1), "prompt_ms": g(2), "decode_ms": g(3),
+                "finish": f[4] if len(f) > 4 else "stop", "drafts_accepted": g(5), "drafts_offered": g(6),
+                "reused": g(7, reused_default), "hits": g(8), "lookups": g(9)}
+
+    def _abort_admission(self, timeout_s=30.0):
+        """Caller holds self.lock: cancel an in-flight BGEN admission and drain until BADM/ERR/EOF."""
+        try:
+            self._send("STOP\n")
+        except EngineDied:
+            return
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            try:
+                line = self._q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if line is None:
+                return
+            t = line.split()
+            if t and t[0] in ("BADM", "ERR"):
+                return
+
+    def generate_batch(self, ids, max_new, sampling, cancel_ev, embeddings=None, stats_out=None):
+        """Multi-slot variant of generate(): yields token ids (int) / None (tick). Concurrent callers each own a slot;
+        only the admission (BGEN -> BADM) is serialized. Per-request stats go to `stats_out` (and `self.last`)."""
+        if not self.ready.is_set():
+            raise EngineDied(self.error) if self.error else EngineStarting("engine is starting")
+        if not self._ensure_batch_init():
+            raise EngineDied("engine does not support batch mode")
+        slot = self._slot_pool.acquire(cancel_ev)
+        if slot < 0:
+            if stats_out is not None:
+                stats_out.clear()
+                stats_out.update({"generated": 0, "finish": "cancelled"})
+            return
+        sq = self._slot_queues[slot]
+        st = {"generated": 0, "prompt_tokens": len(ids), "prompt_ms": 0, "decode_ms": 0, "finish": "stop",
+              "drafts_accepted": 0, "drafts_offered": 0, "reused": 0, "hits": 0, "lookups": 0}
+        n_yield = 0
+        try:
+            while True:
+                try:
+                    sq.get_nowait()
+                except queue.Empty:
+                    break
+            keys = sampling_keys(sampling or {})
+            idstr = ",".join(str(i) for i in ids)
+            continued, admitted = False, False
+            first_tokens = []
+            with self.lock:
+                while True:
+                    try:
+                        self._q.get_nowait()
+                    except queue.Empty:
+                        break
+                try:
+                    if embeddings:
+                        self._send("BGENI %d %d%s %s %s\n" % (slot, max_new, keys, embeddings, idstr))
+                    else:
+                        self._send("BGEN %d %d%s %s\n" % (slot, max_new, keys, idstr))
+                    local_reused, stopped, last_tick = 0, False, time.time()
+                    while True:
+                        if cancel_ev is not None and cancel_ev.is_set() and not stopped:
+                            stopped = True
+                            self._send("STOP\n")
+                        try:
+                            line = self._q.get(timeout=0.5)
+                        except queue.Empty:
+                            if time.time() - last_tick >= 10.0:
+                                last_tick = time.time()
+                                yield None
+                            continue
+                        if line is None:
+                            admitted = True
+                            self.error = "engine exited (rc=%s)" % self.proc.poll()
+                            raise EngineDied(self.error)
+                        t = line.split()
+                        if not t:
+                            continue
+                        c = t[0]
+                        if c == "T" and len(t) > 1:
+                            if not stopped:
+                                n_yield += 1
+                                # Buffer first token(s) until BADM so self.lock is released before yielding
+                                # to the caller (prevents holding the admission lock across consumer pauses).
+                                first_tokens.append(int(t[1]))
+                        elif c == "PP" and len(t) >= 3:
+                            self.progress, self.progress_total = int(t[1]), int(t[2])
+                            if len(t) > 3:
+                                self.progress_ms = float(t[3])
+                            if len(t) > 4:
+                                self.prefill_tok_s_mean = float(t[4])
+                            if time.time() - last_tick >= 10.0:
+                                last_tick = time.time()
+                                yield None
+                        elif c == "RESUME" and len(t) > 1:
+                            local_reused = int(t[1])
+                            self.reused = local_reused
+                        elif c == "DONE":
+                            st.update(self._parse_done(t[1:], local_reused))
+                        elif c == "BADM":
+                            if len(t) > 1 and t[1] != str(slot):
+                                continue                      # not ours (cannot happen under the admission lock)
+                            admitted = True
+                            continued = len(t) > 2 and t[2] == "1"
+                            break
+                        elif c == "ERR":
+                            admitted = True
+                            raise ValueError(" ".join(t[1:]) or "engine error")
+                finally:
+                    if not admitted:
+                        self._abort_admission()
+            if st["finish"] == "nonfinite":
+                raise ValueError("engine produced non-finite logits")
+            if not continued:
+                for tid in first_tokens:
+                    yield tid
+                st["generated"] = st["generated"] or n_yield
+            else:
+                bstopped, bdone, last_tick = False, False, time.time()
+                try:
+                    for tid in first_tokens:
+                        if cancel_ev is not None and cancel_ev.is_set() and not bstopped:
+                            bstopped = True
+                            self._send("BSTOP %d\n" % slot)
+                            break
+                        yield tid
+                    while True:
+                        if cancel_ev is not None and cancel_ev.is_set() and not bstopped:
+                            bstopped = True
+                            self._send("BSTOP %d\n" % slot)
+                        try:
+                            item = sq.get(timeout=0.5)
+                        except queue.Empty:
+                            if self.proc.poll() is not None:
+                                bdone = True
+                                raise EngineDied(self.error or "engine exited (rc=%s)" % self.proc.poll())
+                            if time.time() - last_tick >= 10.0:
+                                last_tick = time.time()
+                                yield None
+                            continue
+                        if item is None:
+                            bdone = True
+                            self.error = "engine exited (rc=%s)" % self.proc.poll()
+                            raise EngineDied(self.error)
+                        last_tick = time.time()
+                        if item[0] == "BT":
+                            if not bstopped:
+                                yield item[1]
+                        elif item[0] == "BDONE":
+                            bdone = True
+                            st.update(generated=item[1], decode_ms=item[3], finish=item[2])
+                            if item[2] == "nonfinite":
+                                raise ValueError("engine produced non-finite logits")
+                            break
+                finally:
+                    if not bdone:      # consumer aborted: stop + drain so the slot is clean before reuse
+                        try:
+                            if not bstopped:
+                                self._send("BSTOP %d\n" % slot)
+                            deadline = time.time() + 30.0
+                            while time.time() < deadline:
+                                try:
+                                    item = sq.get(timeout=0.5)
+                                except queue.Empty:
+                                    if self.proc.poll() is not None:
+                                        break
+                                    continue
+                                if item is None or item[0] == "BDONE":
+                                    break
+                        except EngineDied:
+                            pass
+        finally:
+            if stats_out is not None:
+                stats_out.clear()
+                stats_out.update(st)
+            self.last = dict(st)
+            self._slot_pool.release(slot)
 
     def close(self):
         if self.proc is None:

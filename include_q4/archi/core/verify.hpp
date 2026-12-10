@@ -7,6 +7,7 @@
 #include <cstdio>
 
 #include "runtime/verify_helpers_b70.hpp"
+#include "runtime/runtime_control_b70.hpp"   // Wave 3c: RuntimeControlState (per-slot Language Guard scales)
 #include "archi/core/expert_source.hpp"
 #include "archi/core/layer.hpp"
 #include "archi/core/session.hpp"
@@ -238,6 +239,35 @@ public:
         archi::runtime::verify_forward_next(next_, [&](auto& n) { n.set_slot_sampling(slot, sp); });
     }
 
+    // ---- Wave 3c (Track A): per-slot Language Guard / penalties for --batch windows (Q4 overlay) ----
+    // A window row of slot b is resampled (sample_rows) with b's own bias vector, context mask, scales and recent-token
+    // history; a row that needs none of them keeps the graph's greedy argmax (no extra kernel).  Nothing here is shared
+    // between slots, so one slot's guard can never leak into another's rows.
+
+    /// The ends-in-Japanese id bitset (host-readable, n_vocab bits; shared and read-only): row t's "previous token ends in
+    /// Japanese" decision for the context bias is read from it with last_tokens_[t].  null: no context bias.
+    void set_ends_ja_host_mask(const uint32_t* h_mask) { ends_ja_mask_h_ = h_mask; }
+    /// Arms slot's guard: `host_bias` (n_vocab floats, when has_bias) is uploaded to the slot's own device vector (allocated
+    /// on first use); `host_ctx_words` (ctx_word_count words, when has_ctx_bias) is copied to the slot's own host-mapped mask.
+    /// The scales are what sample_rows applies until set_slot_rt_scales changes them.
+    bool set_slot_lang_guard(int slot, const float* host_bias, bool has_bias, const uint32_t* host_ctx_words,
+                             size_t ctx_word_count, bool has_ctx_bias, float bias_scale, float ctx_bias_scale,
+                             std::string& err);
+    /// The current scales of slot's guard (written through host-mapped memory: the slot's drafter graphs see them too).
+    void set_slot_rt_scales(int slot, float bias_scale, float ctx_bias_scale);
+    /// Disarms slot's guard (flags and scales zero; the buffers stay for the next request).
+    void clear_slot_lang_guard(int slot);
+    /// Slot's last tokens (oldest first, at most 256 kept) for its repetition / frequency / presence penalties; count 0 clears.
+    bool set_slot_recent(int slot, const int32_t* recent_ids, int count, std::string& err);
+
+    /// What slot's own drafter binds (MtpDrafter::set_draft_bias / set_draft_ctx_bias); null where the slot has none.
+    const float* slot_logit_bias_dev(int slot) const { return in_slots(slot) && slot_has_bias_[(size_t) slot] ? slot_logit_bias_dev_[(size_t) slot] : nullptr; }
+    const float* slot_bias_scale_host(int slot) const { return in_slots(slot) && slot_rt_ctl_h_[(size_t) slot] ? &slot_rt_ctl_h_[(size_t) slot]->bias_scale : nullptr; }
+    const float* slot_bias_scale_mapped(int slot) const { return in_slots(slot) && slot_rt_ctl_m_[(size_t) slot] ? &slot_rt_ctl_m_[(size_t) slot]->bias_scale : nullptr; }
+    const uint32_t* slot_ctx_mask_mapped(int slot) const { return in_slots(slot) && slot_has_ctx_bias_[(size_t) slot] ? slot_ctx_mask_m_[(size_t) slot] : nullptr; }
+    const float* slot_ctx_scale_host(int slot) const { return in_slots(slot) && slot_rt_ctl_h_[(size_t) slot] ? &slot_rt_ctl_h_[(size_t) slot]->ctx_bias_scale : nullptr; }
+    const float* slot_ctx_scale_mapped(int slot) const { return in_slots(slot) && slot_rt_ctl_m_[(size_t) slot] ? &slot_rt_ctl_m_[(size_t) slot]->ctx_bias_scale : nullptr; }
+
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return n_vocab_; }
 
@@ -324,6 +354,21 @@ private:
     bool capture_batch(const int* rows, int S, int hbase, std::string& err);
     bool capture_commit_batch(const int* rows, int S, int hbase, std::string& err);
     bool sample_rows(int S, std::string& err);
+
+    // Wave 3c: the per-slot guard state (sized to slots_ by init_slots, released by ~Verifier / the next init_slots)
+    bool in_slots(int slot) const { return slot >= 0 && (size_t) slot < slot_rt_ctl_h_.size(); }
+    bool alloc_slot_guard_state();
+    void free_slot_guard_state();
+    std::vector<float*> slot_logit_bias_dev_;     ///< device, n_vocab floats, allocated on a request's first bias
+    std::vector<bool> slot_has_bias_;
+    std::vector<bool> slot_has_ctx_bias_;
+    std::vector<archi_own::rt_ctl::RuntimeControlState*> slot_rt_ctl_h_, slot_rt_ctl_m_;   ///< 64 B host-mapped USM each
+    std::vector<uint32_t*> slot_ctx_mask_h_, slot_ctx_mask_m_;                              ///< ceil(n_vocab / 32) words, host-mapped USM
+    std::vector<int32_t*> slot_recent_dev_;       ///< device, kSlotRecentCap ints, allocated when penalties are first used
+    std::vector<int> slot_recent_n_;
+    const uint32_t* ends_ja_mask_h_ = nullptr;
+    static constexpr int kSlotRecentCap = 256;
+
     bool res_graph_ = false;
     bool recording_res_ = false;
     archi::gpu::Graph* exec_res_[9] = {};

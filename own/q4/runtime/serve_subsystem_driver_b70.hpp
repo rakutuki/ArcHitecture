@@ -38,6 +38,7 @@
 
 #include "../../runtime/adapt_tier_b70.hpp"
 #include "../../runtime/batch_scheduler_b70.hpp"
+#include "batch_scheduler_q4.hpp"   // Wave 3c: dynamic multi-draft windows (select_rows_q4, decide_keep_multi)
 #include "cli_options_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
 #include "lang_guard_b70.hpp"
@@ -560,7 +561,7 @@ inline int run_serve_mode(B& b) {
                     vs.n_slots = gs.cache.slots();
                     // --batch-mtp: every stage runs the first one's windows of two rows a slot (up to kVerifyMaxT rows,
                     // the hand-off's size) and bounds its captured batch layouts like it (upstream 48f2c47d)
-                    if (batch_mtp) gs.ver.set_batch_graph_limit(64);
+                    if (o.batch > 0) gs.ver.set_batch_graph_limit(64);   // Wave 3c: plain batch and batch_mtp alike (LRU bound)
                     if (adapt_device_table_lags()) gs.ver.set_always_publish(true);
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr,
                                        batch_mtp ? O::kVerifyMaxT : std::max(o.spec, o.batch), err);
@@ -661,7 +662,7 @@ inline int run_serve_mode(B& b) {
             for (int st = 0; st + 1 < n_stages; ++st)
                 stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
-        if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp: slot rotation makes many layouts (LRU)
+        if (o.batch > 0) ver.set_batch_graph_limit(64);   // --batch (Wave 3c: plain and --batch-mtp): slot rotation / multi-draft spans make many layouts (LRU)
         if (adapt_device_table_lags()) ver.set_always_publish(true);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
                       batch_mtp ? O::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
@@ -1906,6 +1907,7 @@ inline int run_serve_mode(B& b) {
             info.tail_role_token = o.tail_role_token;
             info.vram_elastic = xcache.segmented() ? 1 : 0;
             info.batch_slots = o.batch;
+            info.batch_mtp = (batch_mtp && o.batch >= 2) ? 1 : 0;
             info.batch_groups = o.batch > 0 ? o.batch_groups : 1;
             info.slot_cache = o.batch > 0 && o.prompt_cache > 0 ? 1 : 0;
             info.rt_ctl = 1;
@@ -2124,8 +2126,20 @@ inline int run_serve_mode(B& b) {
             // #879: it was running when non-finite logits dropped the cached state; its state may have started from
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
+            // Wave 3c: the slot's OWN Language Guard / penalty state and dynamic draft length (set at BGEN admission, cleared
+            // when the slot ends).  Nothing here is shared between slots.
+            bool has_bias = false;         ///< a bias vector (manual logit_bias and / or the guard's) is armed for it
+            bool has_guard_bias = false;   ///< ... and it is the guard's: its scale follows lg_phase
+            bool has_ctx_bias = false;     ///< the context-dependent penalty is armed
+            float ctx_bias_pen = 0.0f;
+            archi_own::lang_guard::LangGuardPhaseTracker lg_phase;   ///< advanced with every token the slot emits
+            std::vector<float> guard_bias; ///< the vector lg_phase's auto-relax reads (outlives the request that made it)
+            int pen_last_n = 0;            ///< the request's penalty window (0: no penalties)
+            int32_t draft_count = 0;       ///< proposals in `draft` (--batch-mtp, 1..spec-1)
+            int64_t drafts_accepted = 0, drafts_offered = 0;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        size_t batch_next_slot = 0;   // Wave 3c: select_rows_q4's round-robin cursor
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0, bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_windows = 0, bt_rows = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
@@ -2222,10 +2236,12 @@ inline int run_serve_mode(B& b) {
             int64_t pos[O::kVerifyMaxT] = {};
             // --batch-mtp: each slot takes two rows (its token and its proposal), the slots rotating when more are
             // active than a window holds
-            int first[O::kVerifyMaxT] = {}, active[O::kVerifyMaxT] = {};
-            // (the slots of the window and the --batch-mtp rotation: own/runtime/batch_scheduler_b70.hpp)
-            const archi_own::batch_sched_b70::RowSelect rsel = batch_picker.select(
-                bs, batch_mtp, O::kVerifyMaxT, rows, tok, pos, first, active);
+            int first[O::kVerifyMaxT] = {}, active[O::kVerifyMaxT] = {}, span[O::kVerifyMaxT] = {};
+            // Wave 3c: a slot takes 1 + k rows (its token and k proposals, k from the number of active slots) and the slots
+            // rotate when more are active than a window holds: own/q4/runtime/batch_scheduler_q4.hpp
+            static const bool allow_multi = archi_own::batch_sched_q4::multi_draft_enabled();
+            const archi_own::batch_sched_q4::MultiRowSelect rsel = archi_own::batch_sched_q4::select_rows_q4(
+                bs, batch_mtp, o.spec, O::kVerifyMaxT, allow_multi, batch_next_slot, rows, tok, pos, first, span, active);
             if (!rsel.ok) {
                 std::fputs(archi_own::serve_proto::format_err("batch MTP: a live slot has no draft").c_str(), stdout);
                 return false;
@@ -2255,6 +2271,23 @@ inline int run_serve_mode(B& b) {
                 bt_a_rounds0 = adapt_ctl.rounds();
                 bt_a_swapped0 = adapt_ctl.swapped();
             }
+            // Wave 3c: the penalty history of a slot with repetition / frequency / presence penalties: its last tokens, the one
+            // this window feeds (sl.x) included.  (Rows after a slot's first see this same history, not the proposals before
+            // them: a proposal the target does not pick is dropped anyway.)
+            for (int a = 0; a < A; ++a) {
+                const BSlot& psl = bs[(size_t) active[a]];
+                if (psl.pen_last_n <= 0) continue;
+                int32_t rec[256];
+                const size_t want = (size_t) std::min(psl.pen_last_n, 256);
+                const size_t from_ids = std::min(want > 0 ? want - 1 : (size_t) 0, psl.ids.size());
+                size_t nr = 0;
+                for (size_t i = psl.ids.size() - from_ids; i < psl.ids.size(); ++i) rec[nr++] = psl.ids[i];
+                rec[nr++] = psl.x;
+                if (!stage_ver(n_stages - 1).set_slot_recent(active[a], rec, (int) nr, err)) {
+                    std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
+                    return false;
+                }
+            }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 std::fputs(archi_own::serve_proto::format_err(drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str()).c_str(),
@@ -2279,14 +2312,14 @@ inline int run_serve_mode(B& b) {
                     O::name_this_thread("architec-adapt");
                     adapt_run.ok = adapt();
                 });
-            // --batch-mtp: a proposal is kept when the target picked it and there is room to emit both tokens
+            // Wave 3c: each slot keeps the longest prefix of its rows the target confirmed (1..span): row j's pick is kept while it
+            // equals the proposal fed to row j + 1 (batch_sched_q4::decide_keep_multi; EOS / max_new / context / stop bounded)
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
-                const int b = active[a], i = first[a];
+                const int b = active[a];
                 const BSlot& sl = bs[(size_t) b];
-                const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
-                keep[(size_t) b] = archi_own::batch_sched_b70::decide_keep(
-                    batch_mtp, outb[i], batch_mtp ? tok[i + 1] : 0, eos, sl.stop, sl.produced, sl.max_new, sl.p, o.max_context);
+                keep[(size_t) b] = archi_own::batch_sched_q4::decide_keep_multi(
+                    batch_mtp, outb, tok, first[a], span[a], o.eos_ids, sl.stop, sl.produced, sl.max_new, sl.p, o.max_context);
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
                 std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
@@ -2300,12 +2333,31 @@ inline int run_serve_mode(B& b) {
             for (int a = 0; a < A; ++a) {
                 bt_rows += keep[(size_t) active[a]];
                 bt_accepted += keep[(size_t) active[a]] - 1;
+                if (batch_mtp) {
+                    BSlot& osl = bs[(size_t) active[a]];
+                    osl.drafts_offered += span[a] - 1;
+                    osl.drafts_accepted += keep[(size_t) active[a]] - 1;
+                }
             }
+            // Wave 3c: a slot's guard and drafter bindings end with it (no state leaks into the request that takes the slot next)
+            auto release_slot_guard = [&](int b) {
+                stage_ver(n_stages - 1).clear_slot_lang_guard(b);
+                BSlot& rs = bs[(size_t) b];
+                rs.lg_phase.reset_inactive();
+                rs.has_bias = rs.has_guard_bias = rs.has_ctx_bias = false;
+                rs.ctx_bias_pen = 0.0f;
+                rs.pen_last_n = 0;
+                rs.guard_bias.clear();
+                if (batch_mtp) {
+                    slot_mtp[(size_t) b]->set_draft_bias(nullptr, nullptr, nullptr);
+                    slot_mtp[(size_t) b]->set_draft_ctx_bias(nullptr, nullptr, nullptr, nullptr);
+                }
+            };
             for (int a = 0; a < A; ++a) {
                 const int b = active[a];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
-                for (int r = first[a]; r < first[a] + (batch_mtp ? 2 : 1); ++r) nf = nf || ver.nonfinite_in(r);
+                for (int r = first[a]; r < first[a] + span[a]; ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
                     std::fprintf(stderr, "architec batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
@@ -2315,6 +2367,7 @@ inline int run_serve_mode(B& b) {
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
+                    release_slot_guard(b);
                     nan_flush = true;
                     continue;
                 }
@@ -2323,6 +2376,7 @@ inline int run_serve_mode(B& b) {
                     sl.ids.push_back(tok[first[a] + j]);   // the window fed it: the slot's session holds it now
                     std::fputs(archi_own::serve_proto::format_bt(b, (int) y).c_str(), stdout);
                     ++sl.produced;
+                    if (sl.has_guard_bias || sl.has_ctx_bias) sl.lg_phase.on_token(y);   // this slot's own phase machine
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = archi_own::batch_sched_b70::finish_reason(eos, sl.stop, sl.produced, sl.max_new, sl.p, o.max_context);
                     if (fin != nullptr) {
@@ -2330,23 +2384,42 @@ inline int run_serve_mode(B& b) {
                         std::fputs(archi_own::serve_proto::format_bdone(b, (long long) sl.produced, fin, ms).c_str(), stdout);
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;   // its session holds sl.ids
+                        release_slot_guard(b);
                         break;
                     }
                     sl.x = y;
                     sl.p += 1;
                 }
-                if (batch_mtp && sl.active) {   // the slot's next proposal from the rows it just kept
-                    // the last stage's final rows (final_R_all follows the chain): on the drafter's GPU
+                if (sl.active && (sl.has_guard_bias || sl.has_ctx_bias)) {   // the scales of the slot's next window (verifier and drafter)
+                    const float nbs = sl.has_bias ? (sl.has_guard_bias ? sl.lg_phase.active_scale() : 1.0f) : 0.0f;
+                    const float ncs = sl.has_ctx_bias ? sl.lg_phase.active_ctx_scale() : 0.0f;
+                    stage_ver(n_stages - 1).set_slot_rt_scales(b, nbs, ncs);
+                }
+            }
+            if (batch_mtp) {
+                // the slots still running after this window decide how many proposals each offers in the next one
+                int n_rem_active = 0;
+                for (const BSlot& rs : bs) n_rem_active += rs.active ? 1 : 0;
+                const int k_next = archi_own::batch_sched_q4::plan_slot_draft_budget(n_rem_active, o.spec, O::kVerifyMaxT, allow_multi);
+                for (int a = 0; a < A; ++a) {
+                    const int b = active[a];
+                    BSlot& sl = bs[(size_t) b];
+                    if (!sl.active) continue;
+                    // the slot's next proposals from the rows it just kept: the last stage's final rows (final_R_all follows the
+                    // chain), on the drafter's GPU
                     const typename O::OnDeviceT on_slot_mtp(slot_mtp[(size_t) b]->device());
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                    int n_got = 0;
+                    slot_mtp[(size_t) b]->set_max_drafts(k_next);
                     if (!O::gpu_copy(slot_mtp_rows[(size_t) b], ver.final_R_all() + (size_t) first[a] * stride,
-                                           2 * stride * sizeof(float)) ||
-                        !slot_mtp[(size_t) b]->draft(2, outb + first[a], pos[first[a]], keep[(size_t) b] - 1,
-                                                     sl.draft.data(), err)) {
+                                     (size_t) span[a] * stride * sizeof(float)) ||
+                        !slot_mtp[(size_t) b]->draft(span[a], outb + first[a], pos[first[a]], keep[(size_t) b] - 1,
+                                                     sl.draft.data(), err, nullptr, {}, &n_got)) {
                         std::fputs(archi_own::serve_proto::format_err("batch MTP slot " + std::to_string(b) + ": " + err).c_str(),
                                    stdout);
                         return false;
                     }
+                    sl.draft_count = std::max(1, std::min(n_got, k_next));
                     sl.draft_ready = true;
                 }
             }

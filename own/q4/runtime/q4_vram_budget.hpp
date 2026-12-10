@@ -21,6 +21,9 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+
+#include "runtime/env_b70.hpp"
 
 namespace archi_own::q4_vram {
 
@@ -161,6 +164,65 @@ inline MtpAdmissionResult plan_mtp_admission(int64_t budget_mib, uint64_t start_
     r.remaining_cache_bytes = avail - mtp_est_bytes;
     r.reason = "ok";
     return r;
+}
+
+// ---- Wave 3c (Track A): continuous VRAM budget batch admission (appended; nothing above is changed) ----
+
+/// `--batch auto` never admits more than this many slots (2^4 - 1 = 15 graph layouts, 2 rows x 4 slots = kVerifyMaxT 8).
+inline constexpr int kDefaultAutoMaxBatch = 4;
+/// Headroom kept for the SYCL batch graphs and the WDDM (1.25 GiB) once every expert is resident.
+inline constexpr uint64_t kBatchGraphAndWddmReserveBytes = 1280ull << 20;
+/// Per-slot Language Guard reserve (the lazy 970 KiB bias vector, rounded up).
+inline constexpr uint64_t kSlotLangGuardReserveBytes = 4ull << 20;
+/// Conservative per-slot `slot_mtp` estimate (32K INT8 KV + arena + logits + queues).
+inline constexpr uint64_t kDefaultSlotMtpBytes = 112ull << 20;
+
+/// ARCHI_BATCH_DISABLE set to anything but "" / "0" forces the single-slot path.
+inline bool batch_kill_switched() {
+    const char* v = archi::env::get("ARCHI_BATCH_DISABLE");
+    return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+}
+
+struct BatchAdmissionPlan {
+    int admitted_slots = 0;        ///< 0 = 1-slot serial mode; >= 2 = parallel slots
+    int max_fit_slots = 0;
+    uint64_t surplus_bytes = 0;
+    uint64_t per_slot_bytes = 0;
+    const char* reason = "ok";
+};
+
+/// Decide how many batch slots fit WITHOUT taking a single Expert Cache slot: every expert must stay resident, the
+/// batch graphs + WDDM reserve and the safety reserve must still fit, and only the surplus pays for slots.
+inline BatchAdmissionPlan plan_batch_admission(int64_t budget_mib, uint64_t start_free_bytes, uint64_t current_free_bytes,
+                                               uint64_t total_expert_bytes, uint64_t slot_session_bytes,
+                                               uint64_t slot_mtp_bytes, uint64_t mtp_bind_bytes, int requested_batch,
+                                               bool batch_auto, bool want_batch_mtp, int verify_max_t = 8,
+                                               int max_auto_slots = kDefaultAutoMaxBatch) {
+    BatchAdmissionPlan r;
+    if (batch_kill_switched()) { r.reason = "kill_switch"; return r; }
+    if (!batch_auto && requested_batch < 2) { r.reason = "disabled"; return r; }
+    const uint64_t effective_free =
+        apply_vram_budget(start_free_bytes, current_free_bytes, budget_mib).effective_free_bytes;
+    const uint64_t safety = safety_reserve_bytes(budget_mib);
+    const uint64_t need_full = total_expert_bytes + safety + kBatchGraphAndWddmReserveBytes + mtp_bind_bytes;
+    r.surplus_bytes = effective_free > need_full ? effective_free - need_full : 0;
+    r.per_slot_bytes = slot_session_bytes + (want_batch_mtp ? slot_mtp_bytes : 0) + kSlotLangGuardReserveBytes;
+    r.max_fit_slots = r.per_slot_bytes > 0 && verify_max_t > 0
+                          ? (int) std::min<uint64_t>((uint64_t) verify_max_t, r.surplus_bytes / r.per_slot_bytes)
+                          : 0;
+    if (r.max_fit_slots < 2) { r.reason = "insufficient_vram_for_full_experts_and_batch"; return r; }
+    const int target = batch_auto ? std::min(max_auto_slots, verify_max_t) : std::min(requested_batch, verify_max_t);
+    r.admitted_slots = std::min(target, r.max_fit_slots);
+    r.reason = (r.admitted_slots < target && !batch_auto) ? "clamped_by_vram_budget" : "ok";
+    return r;
+}
+
+/// A batch slot's own drafter VRAM (a 32K window unless given): KV + head logits + arena / queues / staging.
+inline uint64_t estimate_slot_mtp_vram_bytes(int64_t kv_window_cells, bool kv_int8, int max_t = 5) {
+    const uint64_t cells = kv_window_cells > 0 ? (uint64_t) kv_window_cells : 32768ull;
+    const uint64_t kv_bytes = cells * (kv_int8 ? 1056ull : 2048ull);
+    const uint64_t logits_bytes = (uint64_t) (max_t > 0 ? max_t : 0) * 248320ull * 4ull;
+    return kv_bytes + logits_bytes + (48ull << 20);
 }
 
 }  // namespace archi_own::q4_vram

@@ -378,6 +378,7 @@ struct InfoFields {
     const char* igc_workaround = "";
     const char* engine = "";
     const char* mtp = "off";   ///< Wave 4a: the MTP draft layer's source: embedded (the body GGUF's blk.40) | external | off
+    int batch_mtp = 0;         ///< Wave 3c: 1 when each batch slot also verifies its own drafter's proposals
 };
 
 inline std::string format_info(const InfoFields& f) {
@@ -386,12 +387,13 @@ inline std::string format_info(const InfoFields& f) {
                        "spec_min_p=%.2f spec_window=%s conversation_cache_mib=%lld conversation_cache_slots=%d "
                        "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld tail_role_token=%lld "
                        "vram_elastic=%d batch_slots=%d batch_groups=%d slot_cache=%d rt_ctl=%d bias_def=%d bias_ctx=%d cvec_loaded=%d "
-                       "experts_ram=%s igc_workaround=%s engine=%s mtp=%s\n",
+                       "experts_ram=%s igc_workaround=%s engine=%s mtp=%s batch_mtp=%d\n",
                        f.context, f.kv, f.kv_resident, f.expert_slots, f.expert_cache_mib, f.spec, f.mtp_max, f.lookup,
                        f.vram_free_mib, f.cvec, f.arena_mib, f.pool_workers, f.pcie_frac, f.spec_min_p, f.spec_window,
                        f.conversation_cache_mib, f.conversation_cache_slots, f.conversation_cache_min_free_mib,
                        f.conversation_cache_min_tokens, f.tail_role_token, f.vram_elastic, f.batch_slots, f.batch_groups,
-                       f.slot_cache, f.rt_ctl, f.bias_def, f.bias_ctx, f.cvec_loaded, f.experts_ram, f.igc_workaround, f.engine, f.mtp);
+                       f.slot_cache, f.rt_ctl, f.bias_def, f.bias_ctx, f.cvec_loaded, f.experts_ram, f.igc_workaround, f.engine, f.mtp,
+                       f.batch_mtp);
 }
 
 /// "VRAM reserve_mib=... prompt_chunk=...\n", the answer to a VRAM command.

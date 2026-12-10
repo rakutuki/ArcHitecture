@@ -252,6 +252,9 @@ struct Options {
     /// #465).  A request sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual
     /// path, then continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
     int batch = 0;
+    /// Wave 3c: --batch auto (--slots auto, ARCHI_BATCH=auto): the startup decides the slot count from the VRAM the
+    /// full Expert Cache leaves over (q4_vram::plan_batch_admission, at most kDefaultAutoMaxBatch); `batch` is 0 until then.
+    bool batch_auto = false;
     /// With a layer split: the --batch slots in this many groups pipelined through the stages (stage k runs one group
     /// while stage k+1 runs another; upstream PR #559).  1 = every slot in one window, stage after stage.
     int batch_groups = 1;
@@ -598,8 +601,11 @@ inline void print_usage(std::FILE* out = stderr) {
                  "                       window (default on where it applies; ARCHI_BATCH_MTP=1/0 too); ~50 MiB a\n"
                  "                       slot; on a layer split the slot drafters sit on the last GPU (not with\n"
                  "                       --batch-groups)\n"
-                 "  --batch N, --slots N --serve: up to N conversations decoded together, one token each per batch\n"
-                 "                       window (2..8; a count that cannot run is a warning and fewer slots or none)\n"
+                 "  --batch 0|auto|N, --slots 0|auto|N  --serve: up to N conversations decoded together, one token\n"
+                 "                       each per batch window (2..8; 0 = off; auto = as many as fit beside the FULL\n"
+                 "                       Expert Cache, at most 4; a count that cannot run is a warning and fewer slots\n"
+                 "                       or none).  Environment: ARCHI_BATCH (when the flag is absent), and\n"
+                 "                       ARCHI_BATCH_DISABLE=1 forces 0 (kill switch)\n"
                  "  --layer-split K[,K2..]|auto  --serve: the next GPU runs layers from K on (docs/MULTIGPU.md);\n"
                  "                       auto chooses K from what this PC measures, before loading\n"
                  "  --gpu ADDR           the GPU by PCI address (domain:bus:device.function), as ARCHI_GPU_PCI\n"
@@ -754,6 +760,7 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
         res.print_usage_on_error = with_usage;
         return res;
     };
+    bool batch_cli_set = false;   // --batch / --slots given: ARCHI_BATCH does not override it
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         bool missing = false;
@@ -909,7 +916,12 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
         }
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = (int) std::strtol(next("--spec"), nullptr, 10);
-        else if (a == "--batch" || a == "--slots") o.batch = (int) std::strtol(next(a.c_str()), nullptr, 10);
+        else if (a == "--batch" || a == "--slots") {
+            const char* bv = next(a.c_str());
+            batch_cli_set = true;
+            if (std::strcmp(bv, "auto") == 0) { o.batch_auto = true; o.batch = 0; }
+            else { o.batch_auto = false; o.batch = (int) std::strtol(bv, nullptr, 10); }
+        }
         else if (a == "--batch-groups") {
             const char* bgv = next(a.c_str());
             if (missing) return missing_error();
@@ -1094,6 +1106,24 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             return fail("unknown argument: " + a, true);
         }
         if (missing) return missing_error();   // the value of the option just handled was absent
+    }
+    // Wave 3c: ARCHI_BATCH (0 | auto | N >= 2) when the flag was not given; ARCHI_BATCH_DISABLE=1 beats both.
+    if (!batch_cli_set) {
+        if (const char* ev = archi::env::get("ARCHI_BATCH"); ev != nullptr && *ev != '\0') {
+            if (std::strcmp(ev, "auto") == 0) { o.batch_auto = true; o.batch = 0; }
+            else {
+                char* ee = nullptr;
+                const long n = std::strtol(ev, &ee, 10);
+                if (ee != ev && *ee == '\0') {
+                    if (n == 0) { o.batch_auto = false; o.batch = 0; }
+                    else if (n >= 2) { o.batch_auto = false; o.batch = (int) n; }
+                }
+            }
+        }
+    }
+    if (const char* kv = archi::env::get("ARCHI_BATCH_DISABLE"); kv != nullptr && *kv != '\0' && std::strcmp(kv, "0") != 0) {
+        o.batch = 0;
+        o.batch_auto = false;
     }
     return res;
 }

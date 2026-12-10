@@ -272,24 +272,15 @@ inline int handle_gen_request(BindT& b) {
             std::vector<float> req_bias;
             std::vector<float> manual_bias;
             std::string bias_error;
-            if (req_bias_present && (o.batch > 0 ||
-                !O::parse_logit_bias(req_bias_text, (int) n_vocab, manual_bias, bias_error))) {
-                std::fputs(archi_own::serve_proto::format_err(
-                               std::string("logit_bias: ") +
-                               (o.batch > 0 ? "continuous batching is not supported" : bias_error)).c_str(),
-                           stdout);
+            // Wave 3c: logit_bias / bias_groups / bias_ctx_pen also work in --batch mode (per-slot state in the Verifier)
+            if (req_bias_present && !O::parse_logit_bias(req_bias_text, (int) n_vocab, manual_bias, bias_error)) {
+                std::fputs(archi_own::serve_proto::format_err(std::string("logit_bias: ") + bias_error).c_str(), stdout);
                 std::fflush(stdout);
                 return 0;
             }
             bool req_has_guard_bias = false;
             const bool lg_kill = archi_own::rt_ctl::lang_guard_kill_switched();
             if (!lg_kill && !spec.bias_groups.empty()) {
-                if (o.batch > 0) {
-                    std::fputs(archi_own::serve_proto::format_err(
-                                   "bias_groups: continuous batching is not supported").c_str(), stdout);
-                    std::fflush(stdout);
-                    return 0;
-                }
                 if (!bias_registry.compose_request_bias(spec.bias_groups, spec.bias_allow, manual_bias,
                                                         n_vocab, req_bias, req_has_guard_bias, bias_error)) {
                     std::fputs(archi_own::serve_proto::format_err(bias_error).c_str(), stdout);
@@ -304,12 +295,6 @@ inline int handle_gen_request(BindT& b) {
             float req_ctx_pen = 0.0f;
             std::vector<uint32_t> ctx_words;
             if (!lg_kill && !spec.bias_ctx_pen.empty()) {
-                if (o.batch > 0) {
-                    std::fputs(archi_own::serve_proto::format_err(
-                                   "bias_ctx_pen: continuous batching is not supported").c_str(), stdout);
-                    std::fflush(stdout);
-                    return 0;
-                }
                 if (!bias_registry.compose_request_ctx_mask(spec.bias_ctx_pen, spec.bias_allow, n_vocab, ctx_words,
                                                             req_ctx_pen, req_has_ctx_bias, bias_error)) {
                     std::fputs(archi_own::serve_proto::format_err(bias_error).c_str(), stdout);
@@ -2783,7 +2768,15 @@ inline int handle_gen_request(BindT& b) {
                     cont = false;
                 }
                 if (cont) {
-                    ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
+                    // the request's own sampling, row by row.  Wave 3c: without the request-wide guard pointers (they belong to the
+                    // solo path); sample_rows arms the slot's OWN bias / context mask / scales / history per row
+                    typename O::SamplerParamsT slot_sp = req_sp;
+                    slot_sp.logit_bias = nullptr;
+                    slot_sp.bias_scale = 1.0f;
+                    slot_sp.ctx_bias_mask = nullptr;
+                    slot_sp.ctx_bias_scale = 0.0f;
+                    slot_sp.ctx_prev_ja_mask = 0u;
+                    ver.set_slot_sampling(admit_slot, slot_sp);
                     BSlot& sl = bs[(size_t) admit_slot];
                     sl = BSlot{};
                     sl.active = true;
@@ -2793,13 +2786,68 @@ inline int handle_gen_request(BindT& b) {
                     sl.max_new = admit_max_new;
                     sl.t0 = Clock::now();
                     sl.ids = live;
+                    // Wave 3c: this request's Language Guard / penalty state moves into the slot (its guard bias and scales in the
+                    // last stage's verifier, the phase machine in the slot).  The tracker has already seen the first token x.
+                    auto& gv = stage_ver(n_stages - 1);
+                    sl.has_bias = !req_bias.empty();
+                    sl.has_guard_bias = req_has_guard_bias && sl.has_bias;
+                    sl.has_ctx_bias = req_has_ctx_bias && !ctx_words.empty();
+                    sl.ctx_bias_pen = req_ctx_pen;
+                    sl.guard_bias = req_bias;
+                    sl.lg_phase = lg_tracker;
+                    sl.lg_phase.rebind_bias(sl.has_bias ? &sl.guard_bias : nullptr);
+                    if (sl.has_ctx_bias) {   // the JA-ending ids bitset, host-readable: row t's "previous token ends in Japanese"
+                        if (!ensure_ends_ja_mask(bias_registry.meta().ends_ja_ids, (int64_t) n_vocab, err)) {
+                            std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
+                            return 1;
+                        }
+                        gv.set_ends_ja_host_mask(m_ends_ja_mask);   // host USM: the mapped pointer is the host pointer
+                    }
+                    const float cur_bias_scale = sl.has_bias ? (sl.has_guard_bias ? sl.lg_phase.active_scale() : 1.0f) : 0.0f;
+                    const float cur_ctx_scale = sl.has_ctx_bias ? sl.lg_phase.active_ctx_scale() : 0.0f;
+                    if (!gv.set_slot_lang_guard(admit_slot, req_bias.empty() ? nullptr : req_bias.data(), !req_bias.empty(),
+                                                ctx_words.empty() ? nullptr : ctx_words.data(), ctx_words.size(),
+                                                sl.has_ctx_bias, cur_bias_scale, cur_ctx_scale, err)) {
+                        std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
+                        return 1;
+                    }
+                    const bool req_pen = req_sp.penalty_last_n > 0 &&
+                                         (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f || req_sp.penalty_present != 0.0f);
+                    sl.pen_last_n = req_pen ? req_sp.penalty_last_n : 0;
+                    if (req_pen) {   // its history: the tail of what the session holds, then the token the next window feeds
+                        std::vector<int32_t> rec;
+                        const size_t want = (size_t) std::min(req_sp.penalty_last_n, 256);
+                        const size_t from_ids = std::min(want > 0 ? want - 1 : (size_t) 0, live.size());
+                        rec.assign(live.end() - (std::ptrdiff_t) from_ids, live.end());
+                        rec.push_back(sl.x);
+                        if (!gv.set_slot_recent(admit_slot, rec.data(), (int) rec.size(), err)) {
+                            std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
+                            return 1;
+                        }
+                    } else {
+                        gv.set_slot_recent(admit_slot, nullptr, 0, err);
+                    }
                     if (batch_mtp) {   // the slot's first proposal, from the prompt's last row
-                        if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x, sl.p - 1,
-                                                                        sl.draft.data(), err)) {
+                        // the slot's drafter reads the slot's OWN bias vector, context mask and scales (not the solo path's)
+                        auto& dm = *slot_mtp[(size_t) admit_slot];
+                        const bool same_dev = gv.device() == dm.device();
+                        const float* d_bias_ptr = gv.slot_logit_bias_dev(admit_slot);
+                        if (sl.has_bias && d_bias_ptr != nullptr && same_dev)
+                            dm.set_draft_bias(d_bias_ptr, gv.slot_bias_scale_host(admit_slot), gv.slot_bias_scale_mapped(admit_slot));
+                        else
+                            dm.set_draft_bias(nullptr, nullptr, nullptr);
+                        if (sl.has_ctx_bias && m_ends_ja_mask != nullptr && same_dev)
+                            dm.set_draft_ctx_bias(gv.slot_ctx_mask_mapped(admit_slot), gv.slot_ctx_scale_host(admit_slot),
+                                                  gv.slot_ctx_scale_mapped(admit_slot), m_ends_ja_mask);
+                        else
+                            dm.set_draft_ctx_bias(nullptr, nullptr, nullptr, nullptr);
+                        dm.set_max_drafts(1);   // the first proposal is one token; batch_step sets the budget for the windows after
+                        if (!dm.draft_first(1, ver.final_R_all(), sl.x, sl.p - 1, sl.draft.data(), err)) {
                             std::fprintf(stderr, "architec batch: MTP admission for slot %d failed: %s\n", admit_slot,
                                          err.c_str());
                             return 1;
                         }
+                        sl.draft_count = 1;
                         sl.draft_ready = true;
                     }
                     sl.cvec = cvec_cached;
