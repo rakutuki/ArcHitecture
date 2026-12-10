@@ -663,7 +663,18 @@ inline int run_serve_mode(B& b) {
                 stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
         if (o.batch > 0) ver.set_batch_graph_limit(64);   // --batch (Wave 3c: plain and --batch-mtp): slot rotation / multi-draft spans make many layouts (LRU)
-        if (adapt_device_table_lags()) ver.set_always_publish(true);
+        // Wave 5a: when every expert of the model is already VRAM-resident at startup (e.g. Qwen4-35B-A3B 10,240/10,240 on 32 GB),
+        // the adaptive tier never evicts or swaps experts, so d_res never lags host_res.  Skipping always_publish enables the
+        // zero-doorbell all-resident verify graph for both solo and batch windows (0-ULP equivalent, 0 B extra VRAM).
+        // Non-all-resident configs (e.g. 10 GB B570) and ARCHI_Q4_ALL_RES_NO_PUBLISH=0 keep always_publish unchanged.
+        const bool all_experts_res_init =
+            !host_res.empty() && std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+        const bool q4_all_res_no_publish = [] {
+            const char* e = archi::env::get("ARCHI_Q4_ALL_RES_NO_PUBLISH");
+            return e == nullptr || std::strtol(e, nullptr, 10) != 0;
+        }();
+        if (adapt_device_table_lags() && !(all_experts_res_init && q4_all_res_no_publish))
+            ver.set_always_publish(true);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
                       batch_mtp ? O::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
             (use_mtp &&
