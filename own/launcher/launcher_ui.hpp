@@ -1312,10 +1312,14 @@ private:
             if (fn.find(L"qwen4") != std::wstring::npos) has_q4_pack = true;
         }
         std::error_code ec;
-        const fs::path q4dir = root_dir_ / L"data" / L"models" / L"qwen4_35b_a3b_ud_iq4_xs";
+        // canonical: UD-Q4_K_XL shard 1 + the standalone engram-Q8_0 PLE table; the retired UD-IQ4_XS pair is still recognised
+        const fs::path q4dir = root_dir_ / L"data" / L"models" / L"qwen4_35b_a3b_ud_q4_k_xl";
+        const fs::path q4dir_old = root_dir_ / L"data" / L"models" / L"qwen4_35b_a3b_ud_iq4_xs";
         const bool has_q4_gguf =
-            fs::is_regular_file(q4dir / L"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", ec) &&
-            fs::is_regular_file(q4dir / L"Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", ec);
+            (fs::is_regular_file(q4dir / L"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", ec) &&
+             fs::is_regular_file(q4dir / L"Qwen4-35B-A3B-engram-Q8_0.gguf_file", ec)) ||
+            (fs::is_regular_file(q4dir_old / L"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", ec) &&
+             fs::is_regular_file(q4dir_old / L"Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", ec));
         auto mk = [](bool b) -> const wchar_t* { return b ? L"導入済み" : L"未導入"; };
         std::wstring t = L"\r\n\r\n[モデル4枠]\r\n";
         t += std::wstring(L"  UD-IQ4_XS      : ") + mk(has_ud) + L"\r\n";
@@ -1323,7 +1327,7 @@ private:
         t += std::wstring(L"  Gyro-M-TQ2_0   : ") + mk(has_gyro) + L"\r\n";
         t += L"  Qwen4-35B-A3B  : " +
              std::wstring(has_q4_pack ? L"導入済み" : (has_q4_gguf ? L"GGUF 事前DL済み (専用エンジン architec-q4.exe 待ち)" : L"未導入")) +
-             L"  [ArcHitecture-F / プレビュー枠]";
+             L"  [ArcHitecture-F]";
         if (!(has_ud && has_iq3 && has_gyro && (has_q4_pack || has_q4_gguf)))
             t += L"\r\n  未導入のモデルは下の [モデル選択導入] または download_model.bat --model <ud-iq4-xs|iq3-s|gyro-m|qwen4-35b-a3b|auto> で取得できます。";
         return t;

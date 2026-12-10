@@ -10,10 +10,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "archi/artifact/gguf_reader.hpp"
 #include "archi/core/layout.hpp"
 #include "archi/kernels/cpu/expert.hpp"
 #include "archi/kernels/ngram.hpp"
@@ -21,6 +25,7 @@
 #include "archi/plan/plan.hpp"
 #include "weights/model_layout_q4.hpp"
 #include "weights/gguf_reader_q4.hpp"
+#include "weights/gguf_split_q4.hpp"
 #include "memory/native_dense_loader_q4.hpp"
 #include "runtime/q4_vram_budget.hpp"
 
@@ -257,9 +262,140 @@ void test_model_layout_q4_check_all() {
     if (!err.empty()) std::fprintf(stderr, "model_layout_q4 err: %s\n", err.c_str());
 }
 
+// ---- Wave 3b-3 Step 1-b: gguf_split_q4.hpp (resolve_q4_native_shards) on minimal GGUF v3 files in a temp directory
+void put_u32(std::string& b, uint32_t v) { b.append(reinterpret_cast<const char*>(&v), 4); }
+void put_u64(std::string& b, uint64_t v) { b.append(reinterpret_cast<const char*>(&v), 8); }
+void put_str(std::string& b, const std::string& s) { put_u64(b, s.size()); b += s; }
+
+// A valid GGUF v3 file: optional architecture / block_count / nextn metadata, one F32[1] tensor per name, 64 data bytes.
+void write_min_gguf(const std::filesystem::path& p, const std::string& arch, int block_count, int nextn,
+                    const std::vector<std::string>& tensors, uint32_t split_count = 0, uint32_t split_no = 0) {
+    std::string kv;
+    uint64_t n_kv = 0;
+    auto kv_str = [&](const char* k, const std::string& v) { put_str(kv, k); put_u32(kv, 8); put_str(kv, v); ++n_kv; };
+    auto kv_u32 = [&](const char* k, uint32_t v) { put_str(kv, k); put_u32(kv, 4); put_u32(kv, v); ++n_kv; };
+    if (!arch.empty()) kv_str("general.architecture", arch);
+    if (block_count > 0) kv_u32("qwen4exp.block_count", static_cast<uint32_t>(block_count));
+    if (nextn > 0) kv_u32("qwen4exp.nextn_predict_layers", static_cast<uint32_t>(nextn));
+    if (split_count > 0) {
+        kv_u32("split.count", split_count);
+        kv_u32("split.no", split_no);
+    }
+    std::string h;
+    put_u32(h, 0x46554747u);
+    put_u32(h, 3);
+    put_u64(h, tensors.size());
+    put_u64(h, n_kv);
+    h += kv;
+    for (const auto& t : tensors) {
+        put_str(h, t);
+        put_u32(h, 1);   // n_dims
+        put_u64(h, 1);   // shape[0]
+        put_u32(h, 0);   // F32
+        put_u64(h, 0);   // offset
+    }
+    h.resize((h.size() + 31) / 32 * 32 + 64, '\0');   // alignment 32, then a data section
+    std::ofstream(p, std::ios::binary).write(h.data(), static_cast<std::streamsize>(h.size()));
+}
+
+// A whole Q4 body in one file: block_count 41 / nextn 1, blk.0..39 experts (minus `omit`), the MTP blk.40, the globals.
+void write_q4_body_shard(const std::filesystem::path& p, const std::string& omit) {
+    std::vector<std::string> t = {"token_embd.weight", "output_hc_norm.weight", "output.weight"};
+    for (int l = 0; l < 40; ++l)
+        for (const char* s : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+            const std::string n = "blk." + std::to_string(l) + "." + s;
+            if (n != omit) t.push_back(n);
+        }
+    t.push_back("blk.40.ffn_down_exps.weight");
+    write_min_gguf(p, "qwen4exp", 41, 1, t, 2, 0);
+}
+
+void test_gguf_split_q4_resolve() {
+    namespace fs = std::filesystem;
+    namespace qw = archi::q4_weights;
+    const fs::path dir = fs::temp_directory_path() / ("archi_q4_split_test_" + std::to_string(std::time(nullptr)));
+    fs::create_directories(dir);
+    auto P = [&](const char* n) { return (dir / n).string(); };
+
+    const std::string ple1 = P("ple1.gguf"), ple2 = P("ple2.gguf");
+    write_min_gguf(ple1, "", 0, 0, {"per_layer_token_embd.weight"});
+    write_min_gguf(ple2, "", 0, 0, {"per_layer_token_embd.weight", "token_embd.weight"});
+
+    std::vector<std::string> shards;
+    bool standalone = false, skipped = true;
+    int body = 0;
+    std::string err;
+
+    // 1) intact 2-shard model: both shards, nothing skipped (PLE argument irrelevant)
+    write_min_gguf(dir / "foo-00001-of-00002.gguf", "qwen4exp", 41, 1, {"token_embd.weight"});
+    write_min_gguf(dir / "foo-00002-of-00002.gguf", "", 0, 0, {"per_layer_token_embd.weight"});
+    CHECK(qw::resolve_q4_native_shards(P("foo-00001-of-00002.gguf"), "", false, shards, standalone, skipped, body, err));
+    CHECK(shards.size() == 2 && !skipped);
+
+    // 2) shard 2 missing + standalone PLE + complete shard 1: waived
+    write_q4_body_shard(dir / "bar-00001-of-00002.gguf", "");
+    const std::string bar = P("bar-00001-of-00002.gguf");
+    shards.clear(); skipped = false; body = 0; err.clear();
+    CHECK(qw::resolve_q4_native_shards(bar, ple1, false, shards, standalone, skipped, body, err));
+    CHECK(shards.size() == 1 && shards[0] == bar);
+    CHECK(skipped && standalone && body == 40);
+
+    // 3) same, --ple-gguf empty: the missing-shard error stays
+    shards.clear(); err.clear();
+    CHECK(!qw::resolve_q4_native_shards(bar, "", false, shards, standalone, skipped, body, err));
+    CHECK(!skipped && !err.empty() && err.find("missing model shard") != std::string::npos);
+
+    // 4) same, --no-ple: refused
+    err.clear();
+    CHECK(!qw::resolve_q4_native_shards(bar, ple1, true, shards, standalone, skipped, body, err));
+    CHECK(!skipped && !err.empty());
+
+    // 5) standalone PLE, but blk.39.ffn_down_exps.weight is missing: refused (and the reason names it)
+    write_q4_body_shard(dir / "baz-00001-of-00002.gguf", "blk.39.ffn_down_exps.weight");
+    err.clear();
+    CHECK(!qw::resolve_q4_native_shards(P("baz-00001-of-00002.gguf"), ple1, false, shards, standalone, skipped, body, err));
+    CHECK(!skipped && !err.empty());
+    std::string reason;
+    CHECK(!qw::has_complete_q4_body_layers(P("baz-00001-of-00002.gguf"), &body, &reason));
+    CHECK(reason == "missing blk.39.ffn_down_exps.weight");
+
+    // 6) the PLE file holds two tensors: not standalone, refused
+    err.clear();
+    CHECK(!qw::resolve_q4_native_shards(bar, ple2, false, shards, standalone, skipped, body, err));
+    CHECK(!standalone && !skipped && !err.empty());
+
+    // 7) archi::GgufModel::open() rejects missing shard 2 unless explicitly authorized for that exact path
+    archi::allow_standalone_body_shard("");
+    bool threw_unauth = false;
+    try {
+        (void) archi::GgufModel::open(bar);
+    } catch (const std::exception&) {
+        threw_unauth = true;
+    }
+    CHECK(threw_unauth);
+    archi::allow_standalone_body_shard(bar);
+    {
+        const archi::GgufModel m = archi::GgufModel::open(bar);
+        size_t at = 99;
+        CHECK(m.size() == 1 && m.find("token_embd.weight", &at) != nullptr && at == 0);
+    }
+    bool threw_other = false;
+    try {
+        (void) archi::GgufModel::open(P("baz-00001-of-00002.gguf"));
+    } catch (const std::exception&) {
+        threw_other = true;
+    }
+    CHECK(threw_other);
+    archi::allow_standalone_body_shard("");
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 }  // namespace
 
 int main() {
+    test_gguf_split_q4_resolve();
     test_geometry_contracts();
     test_ple_128d_and_hash();
     test_gguf_guard_and_dense_loader_q4();

@@ -756,8 +756,8 @@ inline std::vector<ModelOnboardingSpec> get_model_onboarding_catalog() {
         {"ud-iq4-xs", "UD-IQ4_XS (最高品質 / 64GB RAM / 約87.2 GiB)", 64, 32, 88.1, 150.5, false},
         {"iq3-s", "GSQ-RCO-IQ3_S (高速標準 / 64GB RAM / 約77.9 GiB)", 64, 32, 78.7, 157.0, false},
         {"gyro-m", "Gyro-M TQ2_0 (32GB ArcHitecture-L / 約85.6 GiB)", 32, 32, 86.5, 120.9, false},
-        {"qwen4-35b-a3b", "Qwen4-35B-A3B UD-IQ4_XS (ArcHitecture-F 予定枠 / 32GB+10GB VRAM / 約30.7 GiB)", 32, 10,
-         30.7, 52.1, true},
+        {"qwen4-35b-a3b", "Qwen4-35B-A3B UD-Q4_K_XL + engram-Q8_0 (ArcHitecture-F / 32GB+10GB VRAM / 約44.1 GiB)", 32, 10,
+         44.1, 67.1, false},
     };
 }
 

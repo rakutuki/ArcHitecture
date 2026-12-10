@@ -934,11 +934,17 @@ inline int run_serve_mode(B& b) {
                 // what the loaders actually resolved: the CLI inputs, the pack's files and - from the expert source
                 // itself - every file its experts were read from (native_experts.txt can name GGUFs per layer/role)
                 typename O::SessionInputsT in;
-                if (!o.native_preset.empty()) in.native_shards = O::gguf_split_paths(o.native_preset);
+                // startup (Wave 3b-3 Step 1-b) may have waived a missing shard 2 for a standalone PLE + complete
+                // shard 1; the same single-file fallback applies here, where startup has already validated the shards
+                auto split_or_self = [](const std::string& p) {
+                    try { return O::gguf_split_paths(p); }
+                    catch (const std::exception&) { return std::vector<std::string>{p}; }
+                };
+                if (!o.native_preset.empty()) in.native_shards = split_or_self(o.native_preset);
                 in.native_dense = o.native_dense_gguf;
                 if (!o.native_head_gguf.empty())
                     in.native_head = o.native_head_gguf == o.native_preset ? in.native_shards
-                                                                           : O::gguf_split_paths(o.native_head_gguf);
+                                                                           : split_or_self(o.native_head_gguf);
                 in.embedding = o.embd_gguf;
                 in.ple = o.ple_gguf;
                 in.pack = o.pack;

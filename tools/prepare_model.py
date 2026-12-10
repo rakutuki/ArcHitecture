@@ -102,22 +102,24 @@ MODEL_CATALOG = {
         "engine_family": "qwen3.8-flash-next",
     },
     "qwen4-35b-a3b": {
-        "title": "Qwen4-35B-A3B UD-IQ4_XS (ArcHitecture-F, 32 GB RAM / 10 GB VRAM)",
+        "title": "Qwen4-35B-A3B UD-Q4_K_XL + engram-Q8_0 (ArcHitecture-F, 32 GB RAM / 10 GB VRAM)",
         "repo": "unsloth/Qwen4-35B-A3B-GGUF",
         "shards": [
-            ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20516282464),
-            ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", 11520258240),
+            ("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24719106144),
+            ("engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", 21760487616),
         ],
         "native": 0, "ple": 1,
-        "models_subdir": "qwen4_35b_a3b_ud_iq4_xs",
-        "pack": "qwen4_35b_a3b_ud_iq4_xs",
+        # only the model shard feeds build_pack: the engram file is the standalone PLE table (shard 2 of UD-Q4_K_XL is not used)
+        "pack_shards": [0],
+        "models_subdir": "qwen4_35b_a3b_ud_q4_k_xl",
+        "pack": "qwen4_35b_a3b_ud_q4_k_xl",
         "profile": "expert-profile-qwen4-35b-a3b.bin",
         "profile_save": "expert_profile_qwen4_35b_a3b_learned.bin",
         "conversation_save": "conversations-qwen4-35b-a3b",
         "model_name": "architec-qwen4-35b-a3b",
         "max_context": 65536,
         "extra_args": ["--conversation-cache-mib", "512"],
-        "pack_estimate": 21 * GIB,
+        "pack_estimate": 23 * GIB,
         "ram_gib": 32,
         "vram_gib": 10,
         "note": "ArcHitecture-F",
@@ -138,6 +140,7 @@ MODEL_ALIASES = {
     "gyro-m": "gyro-m", "gyro_m": "gyro-m", "gyro-m-tq2-0": "gyro-m", "gyro_m_tq2_0": "gyro-m",
     "qwen4-35b-a3b": "qwen4-35b-a3b", "qwen4_35b_a3b": "qwen4-35b-a3b", "qwen4": "qwen4-35b-a3b",
     "archi-f": "qwen4-35b-a3b", "flash": "qwen4-35b-a3b",
+    "ud-q4-k-xl": "qwen4-35b-a3b", "ud_q4_k_xl": "qwen4-35b-a3b", "qwen4-q4kxl": "qwen4-35b-a3b",
     "auto": "auto",
 }
 AUTO_RAM_THRESHOLD_GIB = 40.0
@@ -507,7 +510,8 @@ def main(argv=None):
     sys.path.insert(0, HERE)
     import build_pack
     print("building pack ...")
-    print(build_pack.build_pack(p["shards"][0], out_dir=p["pack"], shards=p["shards"]))
+    pack_shards = [p["shards"][i] for i in spec["pack_shards"]] if spec.get("pack_shards") else p["shards"]
+    print(build_pack.build_pack(pack_shards[0], out_dir=p["pack"], shards=pack_shards))
     os.makedirs(os.path.dirname(p["profile"]), exist_ok=True)
     build_pack.write_initial_expert_profile(p["profile"], n_layers=spec["n_layers"], n_expert=spec["n_expert"])
     if vision:

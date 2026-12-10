@@ -1388,11 +1388,13 @@ void test_c2_onboarding_catalog_and_disk() {
         CHECK(cat[4].label.find("Qwen4-35B-A3B") == 0 && cat[4].label.find("ArcHitecture-F") != std::string::npos);
         CHECK(cat[1].ram_gib == 64 && cat[3].ram_gib == 32 && cat[4].ram_gib == 32 && cat[4].vram_gib == 10);
         for (size_t i = 0; i < cat.size(); ++i) {
-            CHECK(cat[i].preview_only == (i == 4));
+            CHECK(!cat[i].preview_only);
             if (i > 0) CHECK(cat[i].download_gib > 0.0 && cat[i].total_need_gib > cat[i].download_gib);
         }
-        // Qwen4: shards 20516282464 + 11520258240 + mmproj 902822144 bytes ~= 30.7 GiB
-        CHECK(std::fabs(cat[4].download_gib - 30.7) < 0.1);
+        // Qwen4: UD-Q4_K_XL shard 1 24719106144 + engram-Q8_0 21760487616 + mmproj 902822144 bytes ~= 44.1 GiB
+        CHECK(std::fabs(cat[4].download_gib - 44.1) < 0.1);
+        CHECK(std::fabs(cat[4].total_need_gib - 67.1) < 0.1);
+        CHECK(cat[4].label.find("UD-Q4_K_XL + engram-Q8_0") != std::string::npos);
     }
     for (const auto& sp : cat) CHECK(is_known_onboarding_model_id(sp.id));
     CHECK(!is_known_onboarding_model_id("bogus"));

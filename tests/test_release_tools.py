@@ -802,7 +802,8 @@ def test_build_pack_accepts_shard_lists(tmp_path, shards):
 Q4 = "qwen4-35b-a3b"
 
 
-@pytest.mark.parametrize("name", ["qwen4-35b-a3b", "qwen4_35b_a3b", "qwen4", "archi-f", "flash", "QWEN4", " Flash "])
+@pytest.mark.parametrize("name", ["qwen4-35b-a3b", "qwen4_35b_a3b", "qwen4", "archi-f", "flash", "QWEN4", " Flash ",
+                                  "ud-q4-k-xl", "ud_q4_k_xl", "qwen4-q4kxl", "UD-Q4-K-XL"])
 def test_qwen4_aliases(name):
     assert pm.normalize_model_id(name) == Q4
 
@@ -810,12 +811,14 @@ def test_qwen4_aliases(name):
 def test_qwen4_catalog_entry():
     m = pm.MODEL_CATALOG[Q4]
     assert m["repo"] == "unsloth/Qwen4-35B-A3B-GGUF"
-    assert [s for _, s in m["shards"]] == [20516282464, 11520258240]
+    assert [s for _, s in m["shards"]] == [24719106144, 21760487616]
     assert [r for r, _ in m["shards"]] == [
-        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-        "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"]
+        "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"]
+    assert m["pack_shards"] == [0] and m["models_subdir"] == m["pack"] == "qwen4_35b_a3b_ud_q4_k_xl"
+    assert "UD-Q4_K_XL" in m["title"] and "engram-Q8_0" in m["title"]
     assert m["native"] == 0 and m["ple"] == 1 and m["max_context"] == 65536
-    assert m["ram_gib"] == 32 and m["vram_gib"] == 10 and m["pack_estimate"] == 21 * pm.GIB
+    assert m["ram_gib"] == 32 and m["vram_gib"] == 10 and m["pack_estimate"] == 23 * pm.GIB
     assert m["extra_args"] == ["--conversation-cache-mib", "512"]
     assert m["engine_family"] == "qwen4-35b-a3b" and not m.get("download_only_preview")
     assert (m["n_layers"], m["n_expert"]) == (40, 256)
@@ -838,12 +841,12 @@ def test_auto_contract_unchanged_with_4th_model():
 def test_qwen4_paths_own_mmproj_no_collision(tmp_path):
     r = str(tmp_path)
     q = pm.paths(r, Q4)
-    mdir = os.path.join(r, "data", "models", "qwen4_35b_a3b_ud_iq4_xs")
+    mdir = os.path.join(r, "data", "models", "qwen4_35b_a3b_ud_q4_k_xl")
     assert q["models"] == mdir and q["shards"] == [q["shard1"], q["shard2"]]
-    assert os.path.basename(q["shard1"]) == "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+    assert os.path.basename(q["shard1"]) == "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
     assert q["mmproj_bf16"] == os.path.join(mdir, "mmproj-BF16.gguf")
     assert q["mmproj_q8"] == os.path.join(mdir, "mmproj-Qwen4-35B-A3B-Q8_0.gguf")
-    assert q["pack"].endswith(os.path.join("packs", "qwen4_35b_a3b_ud_iq4_xs"))
+    assert q["pack"].endswith(os.path.join("packs", "qwen4_35b_a3b_ud_q4_k_xl"))
     assert q["profile"].endswith("expert-profile-qwen4-35b-a3b.bin")
     shared = pm.paths(r, "iq3-s")
     for m in ALL_MODELS:
@@ -855,12 +858,12 @@ def test_qwen4_paths_own_mmproj_no_collision(tmp_path):
 def test_qwen4_status_and_space(tmp_path):
     r = str(tmp_path)
     p, items, missing = pm.status(r, True, Q4)
-    assert [(k, s) for k, _, s in items] == [("shard1", 20516282464), ("shard2", 11520258240),
+    assert [(k, s) for k, _, s in items] == [("shard1", 24719106144), ("shard2", 21760487616),
                                               ("mmproj_bf16", 902822144)]
     assert len(missing) == 3
     free, dl, need = pm.space_report(r, missing, True, Q4)
-    assert dl == 20516282464 + 11520258240 + 902822144
-    assert need == dl + 21 * pm.GIB + 902822144 // 2 and free > 0
+    assert dl == 24719106144 + 21760487616 + 902822144
+    assert need == dl + 23 * pm.GIB + 902822144 // 2 and free > 0
     assert len(pm.status(r, False, Q4)[1]) == 2
 
 
@@ -868,15 +871,15 @@ def test_qwen4_make_config(tmp_path):
     r = str(tmp_path)
     cfg = pm.make_config(r, True, Q4)
     assert cfg["model_name"] == "architec-qwen4-35b-a3b" and _arg(cfg, "--max-context") == "65536"
-    assert _arg(cfg, "--pack") == "data/packs/qwen4_35b_a3b_ud_iq4_xs"
-    assert _arg(cfg, "--native").endswith("qwen4_35b_a3b_ud_iq4_xs/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
-    assert _arg(cfg, "--ple-gguf").endswith("00002-of-00002.gguf")
+    assert _arg(cfg, "--pack") == "data/packs/qwen4_35b_a3b_ud_q4_k_xl"
+    assert _arg(cfg, "--native").endswith("qwen4_35b_a3b_ud_q4_k_xl/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+    assert _arg(cfg, "--ple-gguf").endswith("qwen4_35b_a3b_ud_q4_k_xl/Qwen4-35B-A3B-engram-Q8_0.gguf_file")
     assert _arg(cfg, "--expert-profile") == "data/expert-profile-qwen4-35b-a3b.bin"
     assert _arg(cfg, "--conversation-cache-mib") == "512"
     assert cfg["expert_profile_save"] == "data/expert_profile_qwen4_35b_a3b_learned.bin"
     assert cfg["conversation_save"] == "data/conversations-qwen4-35b-a3b"
     assert cfg["exe"] == "build/architec-q4.exe"
-    assert cfg["vision"]["mmproj"] == "data/models/qwen4_35b_a3b_ud_iq4_xs/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+    assert cfg["vision"]["mmproj"] == "data/models/qwen4_35b_a3b_ud_q4_k_xl/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
     assert cfg["vision"]["model"] == _arg(cfg, "--native")
     assert pm.make_config(r, False, Q4).get("vision") is None
     assert str(tmp_path) not in json.dumps(cfg)
@@ -917,7 +920,7 @@ def test_qwen4_full_onboarding_main(tmp_path, monkeypatch, capsys):
                         lambda path, n_layers=48, n_expert=512: calls.setdefault("profile", (n_layers, n_expert)))
     monkeypatch.setattr(build_pack, "convert_mmproj_to_q8_0", lambda s_, d_: calls.setdefault("mmproj", (s_, d_)) and {})
     assert pm.main(["--root", str(tmp_path), "--skip-download", "--model", Q4]) == 0
-    assert calls["profile"] == (40, 256) and len(calls["pack"]["shards"]) == 2
+    assert calls["profile"] == (40, 256) and len(calls["pack"]["shards"]) == 1 and calls["pack"]["shards"][0].endswith("UD-Q4_K_XL-00001-of-00002.gguf")
     assert calls["mmproj"][1].endswith("mmproj-Qwen4-35B-A3B-Q8_0.gguf")
     assert (tmp_path / "config" / "architec.json").is_file()
     assert "Wave 3b" not in capsys.readouterr().out
@@ -936,11 +939,11 @@ def test_qwen4_download_job_list(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(build_pack, "convert_mmproj_to_q8_0", lambda *a, **k: {})
     assert pm.main(["--root", str(tmp_path), "--model", Q4]) == 0
     assert [u for u, _, _ in jobs] == [
-        "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-        "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+        "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file",
         "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-BF16.gguf"]
-    assert [s for _, _, s in jobs] == [20516282464, 11520258240, 902822144]
-    assert jobs[2][1].endswith(os.path.join("qwen4_35b_a3b_ud_iq4_xs", "mmproj-BF16.gguf"))
+    assert [s for _, _, s in jobs] == [24719106144, 21760487616, 902822144]
+    assert jobs[2][1].endswith(os.path.join("qwen4_35b_a3b_ud_q4_k_xl", "mmproj-BF16.gguf"))
     assert "Wave 3b" not in capsys.readouterr().out
 
 

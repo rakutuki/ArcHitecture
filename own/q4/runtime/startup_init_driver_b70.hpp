@@ -69,6 +69,7 @@
 #include "../../memory/expert_cache_loader_b70.hpp"
 #include "xcache_init_driver_b70.hpp"
 #include "../kernels/ngram_ple_q4.hpp"
+#include "../weights/gguf_split_q4.hpp"
 
 // Wave 3b (Q4): the engine identifies itself in `architec --version` (the first token of the line stays `architec`).
 #ifndef ARCHI_Q4_VERSION
@@ -430,12 +431,26 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     if (!o.native_preset.empty()) {
         // every shard of --native's model, once: a missing shard is an error that names it (upstream 02cfe36; the
         // shards used to be skipped silently when one could not be opened)
+        // Wave 3b-3 Step 1-b: a missing shard 2 is waived only for an explicit standalone PLE + a complete shard 1
+        // (archi::q4_weights::resolve_q4_native_shards); every other case keeps the strict error above.
         std::vector<std::string> native_shards;
-        try {
-            native_shards = O::gguf_split_paths(o.native_preset);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "architec generate: %s\n", e.what());
-            return 2;
+        bool ple_is_standalone = false, skipped_missing_split = false;
+        int q4_body_layers = 0;
+        {
+            std::string resolve_err;
+            if (!archi::q4_weights::resolve_q4_native_shards(o.native_preset, o.ple_gguf, o.no_ple, native_shards,
+                                                              ple_is_standalone, skipped_missing_split, q4_body_layers,
+                                                              resolve_err)) {
+                std::fprintf(stderr, "architec generate: %s\n", resolve_err.c_str());
+                return 2;
+            }
+            if (skipped_missing_split) {
+                archi::allow_standalone_body_shard(o.native_preset);
+                std::fprintf(stderr,
+                             "architec generate: standalone PLE specified (%s) and all %d body layers complete in %s; "
+                             "skipping missing split shard\n",
+                             o.ple_gguf.c_str(), q4_body_layers, o.native_preset.c_str());
+            }
         }
         // --ple-gguf defaults to the shard that holds the PLE table (shard 2 of the ISTA files and of UD-Q4_K_XL)
         if (!o.no_ple && o.ple_gguf.empty()) {
@@ -464,17 +479,9 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             o.native_dense_gguf = native_shards;
             // a PLE-only table (tools/ple_fp8_pack.py: architecture strata-ple, or a standalone GGUF holding only
             // per_layer_token_embd.weight) holds no dense projections and must not be appended to native_dense_gguf
-            bool ple_only = false;
-            try {
-                GgufFile pg(o.ple_gguf);
-                if (const MetaValue* v = pg.get("general.architecture"); v && v->s == "strata-ple") {
-                    ple_only = true;
-                } else if (pg.tensors().size() == 1 && pg.find("per_layer_token_embd.weight") != nullptr) {
-                    ple_only = true;
-                }
-            } catch (const std::exception&) {
-                ple_only = false;   // an unreadable table fails with its own message when it loads
-            }
+            // (an unreadable table is not PLE-only: it fails with its own message when it loads)
+            // ple_is_standalone was judged on the --ple-gguf given at resolve time; an auto-picked table is judged here
+            const bool ple_only = ple_is_standalone || archi::q4_weights::is_standalone_ple_gguf(o.ple_gguf);
             if (!ple_only &&
                 std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.ple_gguf) == o.native_dense_gguf.end())
                 o.native_dense_gguf.push_back(o.ple_gguf);

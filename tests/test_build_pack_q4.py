@@ -462,7 +462,7 @@ def test_qwen4_config(tmp_path):
     a = cfg["args"]
     assert a[a.index("--max-context") + 1] == "65536" and "--vram-budget-mib" not in a
     assert a[a.index("--expert-profile") + 1] == "data/expert-profile-qwen4-35b-a3b.bin"
-    assert a[a.index("--pack") + 1] == "data/packs/qwen4_35b_a3b_ud_iq4_xs"
+    assert a[a.index("--pack") + 1] == "data/packs/qwen4_35b_a3b_ud_q4_k_xl"
     assert cfg["vision"]["mmproj"].endswith("mmproj-Qwen4-35B-A3B-Q8_0.gguf")
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin" / "architec-q4.exe").write_bytes(b"")
