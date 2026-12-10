@@ -178,4 +178,8 @@ MTP adds only `+682 MiB` VRAM (`7,737 MiB` free on B70, all `10,240` experts res
 - A build needs Intel oneAPI 2026 (`icx`); there is no fallback compiler.
 - Intel Arc GPUs on WDDM can page idle VRAM out after ~60 s; keep `keepwarm` enabled.
 - When exposing `:8080` beyond `127.0.0.1`, always set `ARCHI_API_KEY` and place the server behind a trusted network boundary.
-- On Arc Pro B70 (32 GB) with `architec-q4.exe` MTP ON and cold JIT (`SYCL_CACHE_PERSISTENT=0`), use `--batch 2` for concurrent requests (`5,803 MiB` free VRAM, verified 2-way concurrent PASS); 4-slot `--batch auto` (`183.89 tok/s` aggregate) runs cleanly with MTP OFF or pre-warmed cache.
+- **v1.4.0 Q4 Context Accommodation & Cold-JIT Hardening (Arc Pro B70 32 GB, `UD-Q4_K_XL + engram-Q8_0`)**:
+  - **128K context (`--max-context 131072`)**: all 10,240 experts resident (`6,692 MiB` free serial, `161.9 tok/s`; `--batch auto` admits **3 concurrent slots** with `1,161 MiB` free).
+  - **252K context (`--max-context 262144`)**: all 10,240 experts resident (`4,938 MiB` free serial, `160.9 tok/s`; `--batch auto` safely falls back to serial `0` batch slots with 0 OOM).
+  - **Cold JIT (`SYCL_CACHE_PERSISTENT=0`) + MTP ON + `--batch auto` (4 slots)**: resolved in `v1.4.0` via startup eager MTP JIT warmup (`ARCHI_Q4_MTP_COLD_JIT_WARMUP`) and per-slot non-MTP graceful degradation (verified **8/8 HTTP 200 PASS**, 0 crashes).
+  - **Intel Arc B / Arc Pro B VRAM-band presets**: run `python tools\prepare_model.py --list-gpu-presets` or `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb}`.

@@ -9,7 +9,7 @@
 ![Bundled DLLs: 0](https://img.shields.io/badge/bundled%20DLLs-0-brightgreen)
 ![Hardware: Arc Pro B70/B65 + Arc B570/B580 (F) + x86-64-v3/Zen 5](https://img.shields.io/badge/hardware-Intel%20Arc%20Xe2%20%2B%20x86--64--v3%2FZen%205-blue)
 
-**ArcHitecture-core v1.3.0** is a standalone, self-contained LLM inference engine suite (dual-layer licensed: `LGPL-3.0-or-later` and `MIT`) for **Windows 11 24H2 + Intel Arc Xe2 GPUs** on **x86-64-v3 CPUs** (with automatic runtime dispatch for **AMD Zen 5 AVX-512 / VNNI / VBMI**, AVX-VNNI, and AVX2). It provides:
+**ArcHitecture-core v1.4.0** is a standalone, self-contained LLM inference engine suite (dual-layer licensed: `LGPL-3.0-or-later` and `MIT`) for **Windows 11 24H2 + Intel Arc Xe2 GPUs** on **x86-64-v3 CPUs** (with automatic runtime dispatch for **AMD Zen 5 AVX-512 / VNNI / VBMI**, AVX-VNNI, and AVX2). It provides:
 
 - **Mainline & `ArcHitecture-H`** (`architec.exe`): `Qwen3.8-Flash-Next` (`UD-IQ4_XS` / `IQ3_S`) on **64 GB RAM + Intel Arc Pro B70 / B65 (32 GB)** at **252K context**.
 - **`ArcHitecture-L`** (`architec.exe`): `Gyro-M` (`TQ2_T` + Hadamard) on **32 GB RAM** (page file >= 32 GB) + B70 / B65 (32 GB) at **128K default context**.
@@ -20,8 +20,8 @@ All engines share an OpenAI-compatible `:8080` API (SSE streaming, Tool Calling,
 ## Highlights
 
 - **Self-contained.** `LGPL-3.0-or-later` (with GPLv3 Section 7 additional permission) for the engines (`architec.exe`, `architec-q4.exe`); `MIT` for standalone self-authored components (`architec-vision`, `architec-launcher`, `own/serve/`, `tools/`, `ACZ1` codec, CPU traits). 0 external library links, 0 `FetchContent`, 0 `third_party/`, 0 bundled external DLLs, 0 bundled `.gguf` weights.
-- **`architec.exe` (`architec-core-1.3.0`)**: ~28.52 MiB, offline clean build in ~91.8 s (`generic-x86_64-v3` default; 0-line kernel change vs `v1.2.0`, byte-identical SPIR-V `13,315,068 B`, `ContractionOff 13/275`).
-- **`architec-q4.exe` (`architec-q4-1.3.0`)**: ~28.79 MiB, dedicated `Qwen4-35B-A3B` engine with continuous VRAM budget (`--vram-budget-mib`), embedded `blk.40 Q5_K` MTP (`+50.29%` overall, `+78.5%` code, `+84.7%` 8K long-context), `--batch auto` 4-slot parallelism (`183.89 tok/s`, `2.33x`), Qwen4 Language Guard (`0/300` effective Japanese contamination), Top-$n\sigma$ sampling (recommended `1.2` for high-temp thinking), and per-slot isolated Control Vector (`4..36`).
+- **`architec.exe` (`architec-core-1.4.0`)**: ~28.52 MiB, offline clean build in ~89.9 s (`generic-x86_64-v3` default; 0-line `engine/` change vs `v1.3.0`, byte-identical SPIR-V `13,315,068 B`, `ContractionOff 13/275`).
+- **`architec-q4.exe` (`architec-q4-1.4.0`)**: ~28.86 MiB, dedicated `Qwen4-35B-A3B` engine with isolated `engine_q4/` core, `x86-64-v3` Q4 CPU kernels, `D1-2` norm+RoPE fusion, zero-doorbell all-resident batch graphs (`200.55 tok/s` steady 4-way peak), Stage 2d cold-JIT 4-way zero-crash defense, Intel Arc B / Arc Pro B (10–32 GB) VRAM-band presets, 64K/128K/252K context accommodation, embedded `blk.40 Q5_K` MTP, Qwen4 Language Guard (`0/300`), Top-$n\sigma$ sampling, and per-slot isolated Control Vector (`4..36`).
 - **`architec-vision.exe` (`architec-vision-core-1.3.0`)**: ~298.0 KiB, pure-CPU with 3-ISA runtime dispatch (`avx512` / `avxvnni` / `avx2`) and 0 resident VRAM (supports both Qwen3.8 and Qwen4 Vision `mmproj`).
 - **`architec-launcher.exe` (`architec-launcher-1.3.0`)**: ~0.87 MiB, pure C++20 + Win32 GUI launcher (0 external DLLs, 0 GPU DLLs, live metrics bar, URL copy, conversation management, 4-model onboarding with progress bar, pre-launch Control Vector GGUF dimension & layer validation, compatible with `.bat` scripts).
 - **Verified model packs (4 models)**: `UD-IQ4_XS` (64 GB Qwen3.8), `IQ3_S` (64 GB Qwen3.8), `Gyro-M` (32 GB Qwen3.8 `ArcHitecture-L`), and `Qwen4-35B-A3B` (`UD-Q4_K_XL` + `engram-Q8_0`, 10–32 GB VRAM `ArcHitecture-F`).
@@ -87,12 +87,12 @@ start.bat
 
 Measured on Windows 11 24H2, AMD Zen 5 (16C/32T), Intel Arc Pro B70 32 GB, 64 GB DDR5-5600, Intel oneAPI 2026 `icx` + Ninja (`generic-x86_64-v3` single binary).
 
-**Binaries (v1.3.0; release-build verified)**
+**Binaries (v1.4.0; release-build verified)**
 
 | Item | `architec.exe` | `architec-q4.exe` | `architec-vision.exe` | `architec-launcher.exe` |
 |---|---|---|---|---|
-| Version | `architec-core-1.3.0` | `architec-q4-1.3.0` | `architec-vision-core-1.3.0` | `architec-launcher-1.3.0` |
-| Size | ~28.52 MiB | ~28.79 MiB | ~298.0 KiB | ~0.87 MiB |
+| Version | `architec-core-1.4.0` | `architec-q4-1.4.0` | `architec-vision-core-1.3.0` | `architec-launcher-1.3.0` |
+| Size | ~28.52 MiB | ~28.86 MiB | ~298.0 KiB | ~0.87 MiB |
 | Highlights | 92 SPIR-V images (`13,315,068 B`, `ContractionOff 13/275`), 0 bundled DLLs | 92 SPIR-V images (`ContractionOff 13/275`), MTP + 4-slot parallel + Top-$n\sigma$, 0 bundled DLLs | Pure CPU, 3-ISA dispatch, 0 GPU DLLs, 0 resident VRAM | Pure C++20 + Win32, 0 external/GPU DLLs |
 
 **Text inference summary**
@@ -138,4 +138,4 @@ It re-structures them for Windows 11 24H2 + Intel Arc Xe2 GPUs and replaces most
 
 詳細版は [README.ja.md](README.ja.md) を参照してください。
 
-**プロジェクト概要**: ArcHitecture-core `v1.3.0` は、Windows 11 24H2 ＋ Intel Arc Xe2 GPU（Arc Pro B70 / B65 32 GB、および `ArcHitecture-F` では 10〜12 GB 級 Arc B570 / B580 模擬対応）向けに構築された自己完結型の LLM 推論エンジンスイートです（二層ライセンス: `LGPL-3.0-or-later` と `MIT`）。既存の `Qwen3.8-Flash-Next` 本線（`architec.exe`・252K・64 GB / 32 GB `ArcHitecture-L`）を無改変維持しつつ、専用派生エンジン **`architec-q4.exe`（`ArcHitecture-F`：`Qwen4-35B-A3B`）** を新設し、10 GB VRAM 省環境（**92.3〜100.5 tok/s**）・内蔵 MTP（**+50.3%, 140.6 tok/s**）・B70 4 並列（**183.9 tok/s, 2.33x**）・Qwen4 Language Guard（実質異言語混入 **0/300**）・Top-$n\sigma$（高温思考推奨 `1.2`）・Control Vector 並列完全分離・厳格 `json_schema`・`ARCHI_API_KEY`・`/v1/tokenize`・純 Win32 GUI ランチャー（4 モデル導入＆会話管理）を一体提供します。
+**プロジェクト概要**: ArcHitecture-core `v1.4.0` は、Windows 11 24H2 ＋ Intel Arc Xe2 GPU（Arc Pro B70 / B65 32 GB、および `ArcHitecture-F` では 10〜12 GB 級 Arc B570 / B580 模擬対応）向けに構築された自己完結型の LLM 推論エンジンスイートです（二層ライセンス: `LGPL-3.0-or-later` と `MIT`）。既存の `Qwen3.8-Flash-Next` 本線（`architec.exe`・252K・64 GB / 32 GB `ArcHitecture-L`）を無改変維持しつつ、専用派生エンジン **`architec-q4.exe`（`ArcHitecture-F`：`Qwen4-35B-A3B`）** を新設し、10 GB VRAM 省環境（**92.3〜100.5 tok/s**）・内蔵 MTP（**+50.3%, 140.6 tok/s**）・B70 4 並列（**183.9 tok/s, 2.33x**）・Qwen4 Language Guard（実質異言語混入 **0/300**）・Top-$n\sigma$（高温思考推奨 `1.2`）・Control Vector 並列完全分離・厳格 `json_schema`・`ARCHI_API_KEY`・`/v1/tokenize`・純 Win32 GUI ランチャー（4 モデル導入＆会話管理）を一体提供します。

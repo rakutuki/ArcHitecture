@@ -3,6 +3,34 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.4.0] - 2026-12-11
+
+`ArcHitecture-F` (`architec-q4.exe`) architectural isolation, pre-Looped hot-path optimization, Stage 2d cold-JIT 4-way stability hardening, triple `.safetensors`/`.gguf_file` release safety gate, and Intel Arc B / Arc Pro B full VRAM-band preset release.
+
+The `Qwen3.8-Flash-Next` mainline (`engine/`, `include/`, `own/{kernels,runtime,weights,memory}/`, `archi_kernels_cpu`) remains **0-line modified**, preserving byte-identical SPIR-V images on `architec.exe` (`92 images / 13,315,068 B / 2,453 entries / ContractionOff 13/275`).
+
+### Added
+- **Selective clean isolation of `engine_q4/` & `own/q4/` governance**:
+  - Decoupled `engine_q4/core/{layer_q4,session_q4,native_head_q4}.cpp` from shared mainline orchestration while keeping numeric GPU/CPU kernels shared; added `own/q4/runtime/q4_segment_bounds_q4.hpp` (`Prelude [0,12)` / `Core [12,28)` / `Coda [28,40)`) and unified loader policy `own/q4/weights/q4_loader_policy_q4.hpp`.
+  - Documented full 112-file classification and anti-shadowing rules in `docs/Q4_ISOLATION_INVENTORY.md`.
+- **Q4 CPU ISA alignment (`archi_q4_kernels_cpu`)**:
+  - Linked `archi_warnings` (`-march=x86-64-v3`) exclusively to `archi_q4_kernels_cpu` (leaving mainline `archi_kernels_cpu` untouched), eliminating SSE2 baseline fallback on 5 generic CPU TUs (`pool.cpp`, `expert_layout.cpp`, `hadamard.cpp`, `native_expert.cpp`, `tq_cpu.cpp`) with 0 AVX-512 instructions in generic objects (`audit_avx512_isa.py` PASS).
+- **Pre-Looped Q4 hot-path optimizations (0-ULP equivalent, `ContractionOff 13/275` delta=0)**:
+  - Enabled `D1-2` (`ARCHI_Q4_D1_NORM_ROPE`, default ON) fusing K norm+RoPE and Q split+norm+RoPE in `layer_q4.cpp` / `layer_exec_driver_b70.hpp`.
+  - Added zero-doorbell all-resident batch graph (`ARCHI_Q4_BATCH_RES_GRAPH`, default ON) with `skip_res_parts` (eliminating 40x per-layer `parts_` zero-fill launches and ~40 MB/window redundant VRAM R/W) while preserving solo `--ple-io direct` async NVMe overlap (`ple_late`), plus async per-slot MTP emit copy (`gpu_copy_async`).
+  - Measured on Arc Pro B70 32 GB (4-arm AB/BA vs `v1.3.0`, `UD-Q4_K_XL + engram-Q8_0`, 64K): Solo MTP ON **+0.62%** mean (AD-406 floor **-0.04%**), 4-way `--batch auto` **+0.17%** mean (AD-406 floor **-0.58%**, steady Round 2 peak **200.55 tok/s** / **210.5 rows/s**, host doorbell wait cut from `20.90 ms` -> `0.55 ms`), MTP OFF **5/5 exact 0-ULP match**.
+- **Stage 2d cold-JIT (`SYCL_CACHE_PERSISTENT=0`) + MTP ON + 4-way `--batch auto` two-layer defense**:
+  - Added startup eager MTP JIT warmup (`MtpDrafter::warmup_cold_jit()`, `ARCHI_Q4_MTP_COLD_JIT_WARMUP`, default ON) stopping background `preload_kernels()` during MTP compilation and eager non-graph fallback (`ARCHI_Q4_MTP_EAGER_FALLBACK`, default ON).
+  - Removed fatal `return 1` / process-exit paths on MTP draft/prefill/admission errors in `serve_request_driver_b70.hpp` / `serve_subsystem_driver_b70.hpp`, degrading only the affected slot cleanly to non-MTP (`BSlot::mtp_degraded`, zero peer-slot impact). Verified **8/8 HTTP 200 PASS** under cold JIT + MTP ON + 4-slot `--batch auto`.
+- **Triple mechanical `.safetensors` / `.gguf_file` release safety gate**:
+  - Blocked `*.safetensors` and `*.gguf_file` across `.gitignore`, `tools/audit_zero_deps.py` (`BINARY_EXT` + `G19_excluded_files_absent`), and `tools/package_release.py` (`safetensors_count=0`, `gguf_count=0`), backed by regression tests in `tests/test_release_tools.py`.
+- **Intel Arc B / Arc Pro B full VRAM-band virtual presets & Q4 128K/252K accommodation**:
+  - Added 10/12/16/24/32 GB VRAM x 32/64 GB RAM safe presets (`b570-10gb`, `b580-12gb`, `pro-b50-16gb`, `pro-b60-24gb`, `pro-b65-32gb`, `pro-b70-32gb`) across `own/q4/runtime/q4_vram_budget.hpp`, `tools/prepare_model.py` (`--gpu-preset`, `--list-gpu-presets`, VRAM-aware `--model auto`), `download_model.bat`, and GUI `own/launcher/env_detector.hpp`.
+  - Measured Q4 128K (`6,692 MiB` free serial / `1,161 MiB` free with `--batch auto` 3 slots, `161.9 tok/s`) and 252K (`4,938 MiB` free serial, `160.9 tok/s`; `--batch auto` safe 0-slot serial fallback, 0 OOM) on Arc Pro B70 32 GB.
+
+### Changed
+- Bumped `ARCHI_CORE_VERSION` to `architec-core-1.4.0` and Q4 engine version to `architec-q4-1.4.0` (maintaining 0-line changes to `engine/`, so `architec-vision.exe` and `architec-launcher.exe` retain their `1.3.0` embedded version strings while launcher headers include the new Arc B preset helpers).
+
 ## [1.3.0] - 2026-12-10
 
 Major milestone release unifying all post-`v1.2.0` work: 4-model automatic onboarding, strict `response_format` (`json_object`/`json_schema`), `ARCHI_API_KEY` authentication, `/v1/tokenize`, `/v1/conversations`, GUI launcher metrics/conversation/validation upgrades, and the full **ArcHitecture-F** `Qwen4-35B-A3B` dedicated engine stack with embedded MTP, limited multi-slot parallelism, Language Guard, Top-$n\sigma$ sampling, and per-slot Control Vector isolation.

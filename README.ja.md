@@ -11,7 +11,7 @@
 
 ## 概要
 
-**ArcHitecture-core v1.3.0** は、**Windows 11 24H2 ＋ Intel Arc Xe2 GPU** および **汎用 x86-64-v3 CPU**（実行時に **AMD Zen 5 AVX-512 / VNNI / VBMI**・AVX-VNNI・AVX2 を自動選択）を対象にした自己完結型の LLM 推論エンジンスイートです（二層ライセンス: `LGPL-3.0-or-later` と `MIT`）。
+**ArcHitecture-core v1.4.0** は、**Windows 11 24H2 ＋ Intel Arc Xe2 GPU** および **汎用 x86-64-v3 CPU**（実行時に **AMD Zen 5 AVX-512 / VNNI / VBMI**・AVX-VNNI・AVX2 を自動選択）を対象にした自己完結型の LLM 推論エンジンスイートです（二層ライセンス: `LGPL-3.0-or-later` と `MIT`）。
 
 - **本線 ＆ `ArcHitecture-H`**（`architec.exe`）：**64 GB RAM ＋ Intel Arc Pro B70 / B65（32 GB）** で `Qwen3.8-Flash-Next`（`UD-IQ4_XS` / `IQ3_S`）を **252K コンテキスト** で高速稼働。
 - **`ArcHitecture-L`**（`architec.exe`）：**32 GB RAM**（ページファイル 32 GB 以上）＋ B70 / B65（32 GB）で `Gyro-M`（`TQ2_T`＋Hadamard）を **既定 128K** で稼働。
@@ -22,8 +22,8 @@
 ## 主な特徴（Highlights）
 
 - **完全自己完結。** エンジン全体（`architec.exe`, `architec-q4.exe`）は `LGPL-3.0-or-later`（GPLv3 Section 7 追加許諾つき）、独立自作コンポーネント（`architec-vision`、`architec-launcher`、`own/serve/`、`tools/`、`ACZ1` コーデック、CPU traits 等）は `MIT` です。外部ライブラリリンク 0、`FetchContent` 0、`third_party/` 0、同梱 DLL 0、同梱 `.gguf` 0。
-- **`architec.exe`（`architec-core-1.3.0`）**: 約 28.52 MiB、オフラインクリーンビルド約 91.8 s（既定 `generic-x86_64-v3`；`v1.2.0` から GPU カーネル 0 行改変・SPIR-V `13,315,068 B` 1 バイト一致・`ContractionOff 13/275`）。
-- **`architec-q4.exe`（`architec-q4-1.3.0`）**: 約 28.79 MiB、`Qwen4-35B-A3B` 専用派生エンジン。連続 VRAM 予算制御（`--vram-budget-mib`）、内蔵 `blk.40 Q5_K` MTP（全体 **+50.29%**・コード **+78.5%**・長文 8K **+84.7%**）、`--batch auto` 4 並列（**183.89 tok/s, 2.33x**）、Qwen4 Language Guard（実質異言語混入 **0/300**）、Top-$n\sigma$ sampling（高温思考推奨 `1.2`）、並列スロット完全分離 Control Vector（推奨 `4..36`）。
+- **`architec.exe`（`architec-core-1.4.0`）**: 約 28.52 MiB、オフラインクリーンビルド約 89.9 s（既定 `generic-x86_64-v3`；`engine/` 0 行改変・SPIR-V `13,315,068 B` 1 バイト一致・`ContractionOff 13/275`）。
+- **`architec-q4.exe`（`architec-q4-1.4.0`）**: 約 28.86 MiB、`Qwen4-35B-A3B` 専用派生エンジン。`engine_q4/` 選択的クリーン分離・Q4 汎用 CPU 5 TU の `x86-64-v3` 化・`D1-2` 融合・全常駐ゼロドアベル並列グラフ（定常 4 並列ピーク **200.55 tok/s**）・冷 JIT 4 並列無停止フォールバック・Arc B / Pro B 全製品（10–32 GB）プリセット・128K/252K 収容・内蔵 MTP・Language Guard・Top-$n\sigma$・並列分離 Control Vector を一体提供。
 - **`architec-vision.exe`（`architec-vision-core-1.3.0`）**: 約 298.0 KiB の純 CPU 実装（3 ISA 自動選択、常駐 VRAM 0、Qwen3.8 / Qwen4 両 `mmproj` 対応）。
 - **`architec-launcher.exe`（`architec-launcher-1.3.0`）**: 約 0.87 MiB の純 C++20＋Win32 GUI ランチャー（外部 DLL 0・GPU DLL 0、ライブメトリクス・URL コピー・会話スナップショット管理・4 モデル選択導入＆進捗バー・起動前 Control Vector GGUF 次元/層範囲検証、`.bat` 起動と完全両立）。
 - **検証済み 4 モデル**: `UD-IQ4_XS`（64 GB Qwen3.8）、`IQ3_S`（64 GB Qwen3.8）、`Gyro-M`（32 GB Qwen3.8 `ArcHitecture-L`）、`Qwen4-35B-A3B`（`UD-Q4_K_XL`＋`engram-Q8_0`, 10〜32 GB VRAM `ArcHitecture-F`）。
@@ -90,12 +90,12 @@ start.bat
 
 測定環境: Windows 11 24H2、AMD Zen 5（16C/32T）、Intel Arc Pro B70 32 GB、64 GB DDR5-5600、Intel oneAPI 2026 `icx` ＋ Ninja（`generic-x86_64-v3` 単一バイナリ）。
 
-**バイナリ（v1.3.0；リリースビルド検証済み）**
+**バイナリ（v1.4.0；リリースビルド検証済み）**
 
 | 項目 | `architec.exe` | `architec-q4.exe` | `architec-vision.exe` | `architec-launcher.exe` |
 |---|---|---|---|---|
-| バージョン | `architec-core-1.3.0` | `architec-q4-1.3.0` | `architec-vision-core-1.3.0` | `architec-launcher-1.3.0` |
-| サイズ | 約 28.52 MiB | 約 28.79 MiB | 約 298.0 KiB | 約 0.87 MiB |
+| バージョン | `architec-core-1.4.0` | `architec-q4-1.4.0` | `architec-vision-core-1.3.0` | `architec-launcher-1.3.0` |
+| サイズ | 約 28.52 MiB | 約 28.86 MiB | 約 298.0 KiB | 約 0.87 MiB |
 | 特徴 | SPIR-V 92 個（`13,315,068 B`, `ContractionOff 13/275`）、同梱 DLL 0 | SPIR-V 92 個（`ContractionOff 13/275`）、MTP＋4 並列＋Top-$n\sigma$、同梱 DLL 0 | 純 CPU・3 ISA 自動選択・GPU DLL 0・常駐 VRAM 0 | 純 C++20＋Win32・外部/GPU DLL 0 |
 
 **テキスト推論サマリー**
