@@ -1,4 +1,5 @@
 # Origin: own (ArcHitecture)
+# SPDX-License-Identifier: MIT
 """ArchitecEngine: line-protocol IPC to a resident `architec --serve` child (INFO/READY/GEN/GENI/PP/T/DONE/STOP)."""
 import json
 import os
@@ -80,8 +81,12 @@ def sampling_keys(s):
     elif isinstance(lb, str) and lb.strip():
         k.append("logit_bias=%s" % lb.strip())
     bg = s.get("bias_groups")
-    if bg:
-        k.append("bias_groups=%s" % bg)
+    bcp = s.get("bias_ctx_pen")
+    if bg or bcp:
+        if bg:
+            k.append("bias_groups=%s" % bg)
+        if bcp:
+            k.append("bias_ctx_pen=%s" % bcp)
         ba = s.get("bias_allow")
         if ba:
             k.append("bias_allow=%s" % ba)
@@ -256,11 +261,16 @@ class ArchitecEngine:
     def define_bias_group(self, name, penalty, id_ranges):
         return self._control_cmd("BIAS_DEF %s %g %s" % (name, float(penalty), id_ranges or "-"))
 
-    def define_bias_meta(self, think_end=-1, fence="-", bt1="-", bt2="-"):
-        return self._control_cmd(
-            "BIAS_META think_end=%d fence=%s bt1=%s bt2=%s"
-            % (int(think_end), fence or "-", bt1 or "-", bt2 or "-")
-        )
+    def define_bias_meta(self, think_end=-1, fence="-", bt1="-", bt2="-", think_start=None, ends_ja=None):
+        cmd = "BIAS_META think_end=%d fence=%s bt1=%s bt2=%s" % (int(think_end), fence or "-", bt1 or "-", bt2 or "-")
+        if think_start is not None:
+            cmd += " think_start=%d" % int(think_start)
+        if ends_ja is not None:
+            cmd += " ends_ja=%s" % (ends_ja or "-")
+        return self._control_cmd(cmd)
+
+    def define_bias_ctx(self, penalty, ranges):
+        return self._control_cmd("BIAS_CTX %g %s" % (float(penalty), ranges or "-"))
 
     def clear_bias_groups(self):
         return self._control_cmd("BIAS_CLEAR")

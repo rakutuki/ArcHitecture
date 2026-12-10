@@ -722,4 +722,16 @@ if(ARCHI_BUILD_Q4)
     add_test(NAME archi_q4_core_test COMMAND archi_q4_core_test)
     set_tests_properties(archi_q4_core_test PROPERTIES TIMEOUT 60)
   endif()
+
+  # Wave 3b-2: CPU unit tests always run; the sampler ctx-bias GPU parity section self-skips when no GPU is present
+  # (same contract as archi_lang_guard_test, so it passes on a non-AVX512 / no-B70 host and on the B70 Desktop alike).
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_q4_lang_guard_test.cpp")
+    add_executable(archi_q4_lang_guard_test tests/archi_q4_lang_guard_test.cpp)
+    target_include_directories(archi_q4_lang_guard_test BEFORE PRIVATE ${_archi_q4_inc_before})
+    target_include_directories(archi_q4_lang_guard_test PRIVATE ${_archi_q4_inc_base})
+    target_link_libraries(archi_q4_lang_guard_test PRIVATE archi_q4_kernels_xe archi_q4_core archi_warnings Threads::Threads)
+    target_compile_options(archi_q4_lang_guard_test PRIVATE -fno-fast-math -ffp-contract=off)
+    add_test(NAME archi_q4_lang_guard_test COMMAND archi_q4_lang_guard_test)
+    set_tests_properties(archi_q4_lang_guard_test PROPERTIES TIMEOUT 120)
+  endif()
 endif()

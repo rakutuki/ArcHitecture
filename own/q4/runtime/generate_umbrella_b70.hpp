@@ -11,7 +11,7 @@
 
 // ---- own group 1 (drivers + memory helpers) ----
 #include "../../runtime/conversation_memory_win.hpp"
-#include "../../runtime/serve_protocol_b70.hpp"
+#include "serve_protocol_b70.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
 #include "serve_session_io_b70.hpp"
 #include "serve_request_driver_b70.hpp"

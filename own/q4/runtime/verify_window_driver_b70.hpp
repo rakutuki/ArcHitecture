@@ -2134,7 +2134,8 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
         return next_->run(T, tokens, pos0, pool, out, err);
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    const bool bias_on = sampling_.logit_bias != nullptr && sampling_.bias_scale != 0.0f;
+    const bool ctx_on = sampling_.ctx_bias_mask != nullptr && sampling_.ctx_bias_scale != 0.0f && sampling_.ctx_prev_ja_mask != 0u;
+    const bool bias_on = (sampling_.logit_bias != nullptr && sampling_.bias_scale != 0.0f) || ctx_on;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || bias_on)) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
@@ -2803,7 +2804,8 @@ inline bool pl_finish(Bind& vwb, int32_t* out, std::string& err) {
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    const bool bias_on = sampling_.logit_bias != nullptr && sampling_.bias_scale != 0.0f;
+    const bool ctx_on = sampling_.ctx_bias_mask != nullptr && sampling_.ctx_bias_scale != 0.0f && sampling_.ctx_prev_ja_mask != 0u;
+    const bool bias_on = (sampling_.logit_bias != nullptr && sampling_.bias_scale != 0.0f) || ctx_on;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || bias_on)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;

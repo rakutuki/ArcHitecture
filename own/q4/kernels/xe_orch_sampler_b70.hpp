@@ -14,7 +14,7 @@
 #include "../../kernels/xe_device_helpers_b70.hpp"
 #include "../../kernels/m52_m53_flags_b70.hpp"
 #include "head_embed_ple_b70.hpp"
-#include "../../kernels/sampler_b70.hpp"
+#include "sampler_b70.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -82,6 +82,9 @@ inline void sample_tokens(sycl::queue& q, void* st, const float* logits, int n_t
         gp.penalty_present = p.penalty_present;
         gp.logit_bias = p.logit_bias;
         gp.bias_scale = p.bias_scale;
+        gp.ctx_bias_mask = p.ctx_bias_mask;
+        gp.ctx_bias_scale = p.ctx_bias_scale;
+        gp.ctx_prev_ja_mask = p.ctx_prev_ja_mask;
         const bool hist = history != nullptr && history_len > 0 && p.penalty_last_n > 0;
         sh::finish_if_sync(st, ::own::head_embed_ple_b70::sample_greedy_b70(q, logits, n_tokens, n_vocab, hist ? history : nullptr,
                                                                              hist ? history_len : 0, gp, out));

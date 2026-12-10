@@ -1,4 +1,5 @@
 # Origin: own (ArcHitecture)
+# SPDX-License-Identifier: MIT
 """Minimal OpenAI-compatible :8080 server: /v1/chat/completions (SSE, tools, vision), /metrics, /health, keepwarm."""
 import argparse
 import collections
@@ -22,6 +23,7 @@ from . import chat_codec as cc
 from . import control_vector as cv
 from . import conversations as conv
 from . import lang_guard as lg
+from . import radical_fold as rf
 from . import structured_output as so
 from .engine_ipc import EngineDied, EngineStarting, ArchitecEngine
 from .env_util import get_env_layered
@@ -116,9 +118,11 @@ class FifoLock:
 class MockEngine:
     """--engine mock: no child process; answers 'OK'."""
 
-    def __init__(self, tok, ctx=8192):
+    def __init__(self, tok, ctx=8192, bias_ctx=False):
         self.tok, self.max_context, self.known_ctx, self.can_stop = tok, ctx, ctx, True
         self.info = {"version": "mock", "expert_slots": 0, "spec_window": "mock", "rt_ctl": 1, "bias_def": 1}
+        if bias_ctx:
+            self.info["bias_ctx"] = 1
         self.ready, self.error = threading.Event(), None
         self.ready.set()
         self.progress = self.progress_total = self.reused = 0
@@ -127,6 +131,7 @@ class MockEngine:
         self.last_sampling = {}
         self.bias_defs = {}
         self.bias_meta = {}
+        self.bias_ctx = None
 
     def alive(self):
         return True
@@ -135,13 +140,22 @@ class MockEngine:
         self.bias_defs[name] = (float(penalty), id_ranges)
         return "OK bias_def %s 0" % name
 
-    def define_bias_meta(self, think_end=-1, fence="-", bt1="-", bt2="-"):
+    def define_bias_meta(self, think_end=-1, fence="-", bt1="-", bt2="-", think_start=None, ends_ja=None):
         self.bias_meta = {"think_end": int(think_end), "fence": fence, "bt1": bt1, "bt2": bt2}
+        if think_start is not None:
+            self.bias_meta["think_start"] = int(think_start)
+        if ends_ja is not None:
+            self.bias_meta["ends_ja"] = ends_ja
         return "OK bias_meta"
+
+    def define_bias_ctx(self, penalty, ranges):
+        self.bias_ctx = (float(penalty), ranges)
+        return "OK bias_ctx"
 
     def clear_bias_groups(self):
         self.bias_defs.clear()
         self.bias_meta.clear()
+        self.bias_ctx = None
         return "OK bias_clear"
 
     def generate(self, ids, max_new, sampling, cancel_ev, embeddings=None):
@@ -227,7 +241,7 @@ class Service:
         self.ptc = cc.PromptTokenCache(self.tok, maxsize=32)
         self.lang_guard = lg.LangGuardManager(tok, lang_guard_cfg, engine_env=engine_env, cvec_cfg=cvec_cfg)
         self.cvec = cv.ControlVectorManager(cvec_cfg, engine_env=engine_env)
-        if self.lang_guard.cfg.enabled and not self.lang_guard.kill_switched():
+        if self.lang_guard.effective_mode() != "off":
             self.lang_guard.warmup(engine)
         self.fifo, self.engine_failure = FifoLock(), None
         self.history = collections.deque(maxlen=32)
@@ -325,12 +339,21 @@ class Service:
             stops = cc.parse_stop(req.get("stop"))
             rf_spec = so.parse_response_format(req.get("response_format"))
             messages, images = cc.extract_messages_and_images(req)
+            messages, _folded = rf.fold_messages_radicals(messages, env=self.lang_guard._merged_env())
+            if _folded:
+                self.lang_guard.note_radicals_folded(_folded)
             if rf_spec is not None:
                 messages = so.apply_response_format_messages(messages, rf_spec)
                 if not _is_structured_retry:
                     self.record_structured("requests")
             tools = cc.resolve_tool_choice(req.get("tools") or None, req.get("tool_choice"))
             kw = req.get("chat_template_kwargs") or {}
+            r_effort = req.get("reasoning_effort")
+            if r_effort is None:
+                r_effort = kw.get("reasoning_effort")
+            r_preserve = kw.get("preserve_thinking")
+            if r_preserve is None:
+                r_preserve = req.get("preserve_thinking")
             raw_prefix = req.get("architec_prefix")
             if raw_prefix is None:
                 raw_prefix = req.get("strata_prefix")  # hidden legacy field
@@ -338,12 +361,14 @@ class Service:
                 cc.validate_architec_prefix(raw_prefix)
             tt = time.time()
             if raw_prefix is None:
-                prompt = self.tmpl.render(messages, tools, True, kw.get("enable_thinking"))
+                prompt = self.tmpl.render(messages, tools, True, kw.get("enable_thinking"),
+                                           reasoning_effort=r_effort, preserve_thinking=r_preserve)
                 thinking = prompt.rstrip().endswith("<think>")
                 ids, rec["prompt_cache_hit"] = self.ptc.encode(prompt)
             else:
                 prompt, ids = cc.render_and_encode_with_literal_protection(
-                    self.tmpl, self.tok, messages, tools, True, kw.get("enable_thinking")
+                    self.tmpl, self.tok, messages, tools, True, kw.get("enable_thinking"),
+                    reasoning_effort=r_effort, preserve_thinking=r_preserve,
                 )
                 thinking = prompt.rstrip().endswith("<think>")
                 rec["prompt_cache_hit"] = False
@@ -362,7 +387,7 @@ class Service:
             if raw_prefix is not None:
                 resolved_prefix = cc.resolve_architec_prefix(
                     raw_prefix, messages, tools, kw.get("enable_thinking"), ids, self.tmpl, self.tok,
-                    has_images=bool(images),
+                    has_images=bool(images), reasoning_effort=r_effort, preserve_thinking=r_preserve,
                 )
             ctx = self.reported_ctx()
             want = req.get("max_completion_tokens") or req.get("max_tokens") or self.default_max
@@ -377,7 +402,11 @@ class Service:
             sampling["architec_checkpoint"] = ckpt
             if resolved_prefix:
                 sampling["architec_prefix"] = resolved_prefix
-            lg_plan = self.lang_guard.resolve_request(req, messages, thinking, internal_keepwarm=internal_keepwarm)
+            lg_plan = self.lang_guard.resolve_request(
+                req, messages, thinking, internal_keepwarm=internal_keepwarm, prompt_ids=ids,
+                structured_json=bool(rf_spec),
+                engine_supports_ctx=bool((getattr(self.engine, "info", None) or {}).get("bias_ctx")),
+            )
             cvec_plan = self.cvec.resolve_request(
                 req, getattr(self.engine, "info", None), internal_keepwarm=internal_keepwarm
             )
@@ -673,7 +702,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": {"message": "messages must be a non-empty list of objects"}})
             try:
                 text = s.tmpl.render(msgs, req.get("tools") or None, flags["add_generation_prompt"],
-                                     flags["enable_thinking"])
+                                     flags["enable_thinking"], reasoning_effort=req.get("reasoning_effort"))
             except Exception as e:
                 return self._json(400, {"error": {"message": "cannot render messages: %s" % e}})
         else:
@@ -845,7 +874,7 @@ class OwnServer(ThreadingHTTPServer):
         self.svc = svc
 
 
-def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, lang_guard_mode=None, cvec_cli=None, api_key=None):
+def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, lang_guard_mode=None, cvec_cli=None, api_key=None, lang_guard_think=None):
     """engine_kind: "architec" (default; "strata" is a silently accepted legacy alias) starts ArchitecEngine; "mock" starts no child."""
     tdir = tokenizer or cfg.get("tokenizer")
     root = Path(__file__).resolve().parents[2]
@@ -860,7 +889,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     kw = 25.0 if kw is True else (float(kw) if kw else 0.0)
     name = cfg.get("model_name") or "default"
     lg_cli = lang_guard_mode if lang_guard_mode is not None else cfg.get("_cli_lang_guard")
-    lg_cfg = lg.LangGuardConfig.from_dict(cfg.get("lang_guard"), cli_mode=lg_cli)
+    lg_think = lang_guard_think if lang_guard_think is not None else cfg.get("_cli_lang_guard_think")
+    lg_cfg = lg.LangGuardConfig.from_dict(cfg.get("lang_guard"), cli_mode=lg_cli, cli_think=lg_think)
     cv_cli = cvec_cli if cvec_cli is not None else cfg.get("_cli_cvec")
     cvec_cfg = cv.ControlVectorConfig.from_dict(cfg.get("control_vector"), cli_overrides=cv_cli)
     api_key = resolve_api_key(api_key, cfg)
@@ -958,7 +988,9 @@ def main(argv=None):
     ap.add_argument("--host")
     ap.add_argument("--tokenizer")
     ap.add_argument("--keepwarm-s", type=float)
-    ap.add_argument("--lang-guard", choices=["off", "auto", "ja"], default=None)
+    ap.add_argument("--lang-guard", choices=["off", "auto", "ja", "ja-soft", "ja-hard"], default=None)
+    ap.add_argument("--lang-guard-think", action="store_true", default=None,
+                    help="also apply the language guard inside <think> (default: exempt thinking)")
     ap.add_argument("--cvec-path", default=None)
     ap.add_argument("--cvec-enabled", choices=["off", "on"], default=None)
     ap.add_argument("--cvec-scale", type=float, default=None)
@@ -971,6 +1003,9 @@ def main(argv=None):
     if a.lang_guard is not None:
         cfg = dict(cfg)
         cfg["_cli_lang_guard"] = a.lang_guard
+    if a.lang_guard_think:
+        cfg = dict(cfg)
+        cfg["_cli_lang_guard_think"] = True
     cvec_cli = {
         k: v
         for k, v in (

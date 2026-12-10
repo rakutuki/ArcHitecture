@@ -19,7 +19,7 @@
 //                      codes (0 for --help, 2 for every error); returns a ParseResult instead of exiting.
 #pragma once
 
-#include "../../runtime/serve_protocol_b70.hpp"
+#include "serve_protocol_b70.hpp"
 #include "../../runtime/env_b70.hpp"
 
 #include <algorithm>

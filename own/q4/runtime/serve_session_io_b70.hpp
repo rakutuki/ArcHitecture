@@ -39,7 +39,7 @@
 #include "../../runtime/cli_runner_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
-#include "../../runtime/serve_protocol_b70.hpp"
+#include "serve_protocol_b70.hpp"
 
 namespace archi_own::serve_session_io_b70 {
 

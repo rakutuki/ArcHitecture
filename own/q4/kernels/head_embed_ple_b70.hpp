@@ -82,6 +82,9 @@ struct GreedyParams {
     float penalty_present = 0.0f;
     const float* logit_bias = nullptr; // device array [n_vocab], added before the penalties
     float bias_scale = 1.0f;           // runtime scalar multiplier (0.0f disables bias without realloc)
+    const uint32_t* ctx_bias_mask = nullptr;   // Wave 3b-2: bitset [ceil(n_vocab/32)] of context-penalized ids
+    float           ctx_bias_scale = 0.0f;     // 0.0f = off
+    uint32_t        ctx_prev_ja_mask = 0u;     // bit r: row r follows a JA-ending token
 };
 
 namespace detail {
@@ -188,8 +191,11 @@ inline sycl::event greedy_launch(sycl::queue& q, const float* logits, int n_toke
             unsigned nf = 0;
             // the engine's score(v): the logit plus the bias, the penalties; a candidate wins only with a strictly larger
             // value (NaN never), each lane scanning its indices in increasing order
+            const bool ctx_row = p.ctx_bias_mask != nullptr && p.ctx_bias_scale != 0.0f && t >= 0 && t < 32 &&
+                                 ((p.ctx_prev_ja_mask >> t) & 1u) != 0u;
             auto take = [&](int v, float raw) {
                 float x = (p.logit_bias && p.bias_scale != 0.0f) ? raw + p.logit_bias[v] * p.bias_scale : raw;
+                if (ctx_row && ((p.ctx_bias_mask[v >> 5] >> (v & 31)) & 1u)) x += p.ctx_bias_scale;
                 int cnt = 0;
                 if (use_bits && (b[v >> 5] & (1u << (v & 31)))) cnt = history_count(hrow, hlen, v);
                 const float s = apply_penalties(x, cnt, p);

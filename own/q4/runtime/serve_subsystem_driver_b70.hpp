@@ -40,10 +40,10 @@
 #include "../../runtime/batch_scheduler_b70.hpp"
 #include "cli_options_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
-#include "../../runtime/lang_guard_b70.hpp"
-#include "../../runtime/runtime_control_b70.hpp"
+#include "lang_guard_b70.hpp"
+#include "runtime_control_b70.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
-#include "../../runtime/serve_protocol_b70.hpp"
+#include "serve_protocol_b70.hpp"
 #include "serve_request_driver_b70.hpp"
 #include "serve_session_io_b70.hpp"
 #include "../../runtime/watchdog_b70.hpp"
@@ -349,6 +349,40 @@ inline int run_serve_mode(B& b) {
             h_rt_ctl = static_cast<archi_own::rt_ctl::RuntimeControlState*>(hp);
             m_rt_ctl = static_cast<archi_own::rt_ctl::RuntimeControlState*>(mp);
             *h_rt_ctl = archi_own::rt_ctl::RuntimeControlState{};
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            return true;
+        };
+        // Wave 3b-2: lazy host-mapped USM bitmask of context-penalized ids (~30.3 KiB at n_vocab 248K; 0 B VRAM, 0 B while unused)
+        uint32_t* h_ctx_mask = nullptr;
+        uint32_t* m_ctx_mask = nullptr;
+        size_t ctx_mask_words = 0;
+        struct CtxMaskGuard {
+            uint32_t*& hp;
+            int dev;
+            ~CtxMaskGuard() {
+                if (hp != nullptr) {
+                    const typename O::OnDeviceT on_c(dev);
+                    O::gpu_free(hp);
+                    hp = nullptr;
+                }
+            }
+        } ctx_mask_guard{h_ctx_mask, hist_dev};
+        auto ensure_ctx_mask = [&](size_t words, std::string& rerr) -> bool {
+            if (words == 0) { rerr = "bias_ctx: empty mask"; return false; }
+            if (h_ctx_mask != nullptr && m_ctx_mask != nullptr && ctx_mask_words >= words) return true;
+            const typename O::OnDeviceT on_c(hist_dev);
+            void* hp = nullptr;
+            void* mp = nullptr;
+            if (!O::gpu_alloc_host(&hp, words * sizeof(uint32_t)) || !O::gpu_device_pointer(&mp, hp)) {
+                if (hp != nullptr) O::gpu_free(hp);
+                rerr = "bias_ctx: mapped mask allocation failed";
+                return false;
+            }
+            if (h_ctx_mask != nullptr) O::gpu_free(h_ctx_mask);   // grown (n_vocab never changes in practice)
+            h_ctx_mask = static_cast<uint32_t*>(hp);
+            m_ctx_mask = static_cast<uint32_t*>(mp);
+            ctx_mask_words = words;
+            std::memset(h_ctx_mask, 0, words * sizeof(uint32_t));
             std::atomic_thread_fence(std::memory_order_seq_cst);
             return true;
         };
@@ -1814,6 +1848,7 @@ inline int run_serve_mode(B& b) {
             info.slot_cache = o.batch > 0 && o.prompt_cache > 0 ? 1 : 0;
             info.rt_ctl = 1;
             info.bias_def = 1;
+            info.bias_ctx = 1;
             info.cvec_loaded = O::cvec().loaded() ? 1 : 0;
             info.experts_ram = experts_ram;
             info.igc_workaround = igc_workaround.c_str();
@@ -2592,6 +2627,17 @@ inline int run_serve_mode(B& b) {
                 std::fflush(stdout);
                 continue;
             }
+            if (cmd.kind == archi_own::serve_proto::CommandKind::BiasCtx) {
+                std::string berr;
+                size_t cnt = 0;
+                if (bias_registry.define_ctx_mask(cmd.text, n_vocab, cnt, berr)) {
+                    std::fprintf(stdout, "OK bias_ctx %zu\n", cnt);
+                } else {
+                    std::fputs(archi_own::serve_proto::format_err(berr).c_str(), stdout);
+                }
+                std::fflush(stdout);
+                continue;
+            }
             if (cmd.kind == archi_own::serve_proto::CommandKind::BiasClear) {
                 bias_registry.clear();
                 std::fputs("OK bias_clear\n", stdout);
@@ -2789,7 +2835,10 @@ inline int run_serve_mode(B& b) {
                     decltype(h_rt_ctl)& h_rt_ctl;
                     decltype(m_rt_ctl)& m_rt_ctl;
                     decltype(ensure_rt_ctl)& ensure_rt_ctl;
-                } bind_ServeReqBind{cmd, line, o, g, K, n_vocab, ss, main_cs, d_mrope, mrope_host, mrope_identity, xcache, srcp, src, pool, profile, host_res, logits, fill_tmp, err, stages, multi_gpu, n_stages, use_mtp, mtp, slot_mtp, ver, ver_b, sp, prefill_helper_src, req_imgs, row_ptr, remote_experts, drive, split_drive, split_drive_b, win_pool_fn, win_pool_user, stage_ver, stage_ver_p, pipe, PV, PSD, pl_mtp_ev, pl_mtp_live, pl_nf, pl_snaps, pl_snap_ok, pl_snap_overlap, pl_prepare, pl_drain, pl_stream, live, live_imgs, live_ok, checks, cvec_cached, cvec_scale_cached, tail_ckpt_len, nan_flush, check_clock, conversations, conv_stages, disk, park_current, checkpoint_at, nonfinite_hit, snapshot_validate, kvg, kvg_ensure, kvg_trim, lend_slots, lend_slots_of, lend_bytes, lend_bytes_of, lend_first, lend_first_now, st_lend_first, res_upload, sync_no_pcie, pcie_num_of, bs, batch_mtp, batch_on, batch_step, copy_to_slot, copy_from_slot, admit_slot, admit_max_new, pump, in_prompt_read, in_queue, stop_req, adapt_ctl, adapt_auto, adapt_period, adapt_swaps_n, adapt_quiesce, adapt_tick, apply_pending, a_arena, a_batch, a_gap, a_inline, a_pl_settle, a_wait, ajob, pcie_move_decided, routed_seen, routing, sr_cost, nf_hit, nf_prompt_windows, d_hist, hist_dev, hist_stage, img_rows, imgs_below, finish_staged, part_at, part_mu, part_next, pp_reached, pp_t0, pp_tail_saved, pp_total, helper_blobs_before, helper_bytes_before, kImagePad, kPenaltyWindowCap, sfx, S, S_mtp, adapt, adapt_sync_n, cur, main_stream, pcie_split_ptr, pending, pending_age, policy, pp_from, pp_next_check, rounds, short_read_off_once, split_same, st_lend_first_now, tr, trace, wset, bias_registry, h_rt_ctl, m_rt_ctl, ensure_rt_ctl};
+                    decltype(h_ctx_mask)& h_ctx_mask;
+                    decltype(m_ctx_mask)& m_ctx_mask;
+                    decltype(ensure_ctx_mask)& ensure_ctx_mask;
+                } bind_ServeReqBind{cmd, line, o, g, K, n_vocab, ss, main_cs, d_mrope, mrope_host, mrope_identity, xcache, srcp, src, pool, profile, host_res, logits, fill_tmp, err, stages, multi_gpu, n_stages, use_mtp, mtp, slot_mtp, ver, ver_b, sp, prefill_helper_src, req_imgs, row_ptr, remote_experts, drive, split_drive, split_drive_b, win_pool_fn, win_pool_user, stage_ver, stage_ver_p, pipe, PV, PSD, pl_mtp_ev, pl_mtp_live, pl_nf, pl_snaps, pl_snap_ok, pl_snap_overlap, pl_prepare, pl_drain, pl_stream, live, live_imgs, live_ok, checks, cvec_cached, cvec_scale_cached, tail_ckpt_len, nan_flush, check_clock, conversations, conv_stages, disk, park_current, checkpoint_at, nonfinite_hit, snapshot_validate, kvg, kvg_ensure, kvg_trim, lend_slots, lend_slots_of, lend_bytes, lend_bytes_of, lend_first, lend_first_now, st_lend_first, res_upload, sync_no_pcie, pcie_num_of, bs, batch_mtp, batch_on, batch_step, copy_to_slot, copy_from_slot, admit_slot, admit_max_new, pump, in_prompt_read, in_queue, stop_req, adapt_ctl, adapt_auto, adapt_period, adapt_swaps_n, adapt_quiesce, adapt_tick, apply_pending, a_arena, a_batch, a_gap, a_inline, a_pl_settle, a_wait, ajob, pcie_move_decided, routed_seen, routing, sr_cost, nf_hit, nf_prompt_windows, d_hist, hist_dev, hist_stage, img_rows, imgs_below, finish_staged, part_at, part_mu, part_next, pp_reached, pp_t0, pp_tail_saved, pp_total, helper_blobs_before, helper_bytes_before, kImagePad, kPenaltyWindowCap, sfx, S, S_mtp, adapt, adapt_sync_n, cur, main_stream, pcie_split_ptr, pending, pending_age, policy, pp_from, pp_next_check, rounds, short_read_off_once, split_same, st_lend_first_now, tr, trace, wset, bias_registry, h_rt_ctl, m_rt_ctl, ensure_rt_ctl, h_ctx_mask, m_ctx_mask, ensure_ctx_mask};
                 if (archi_own::serve_request_driver_b70::handle_gen_request<O>(bind_ServeReqBind) != 0) return 1;
             }
         }

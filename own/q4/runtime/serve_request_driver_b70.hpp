@@ -40,10 +40,10 @@
 #include "cli_options_b70.hpp"
 #include "../../runtime/cli_runner_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
-#include "../../runtime/lang_guard_b70.hpp"
-#include "../../runtime/runtime_control_b70.hpp"
+#include "lang_guard_b70.hpp"
+#include "runtime_control_b70.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
-#include "../../runtime/serve_protocol_b70.hpp"
+#include "serve_protocol_b70.hpp"
 
 namespace archi_own::serve_request_driver_b70 {
 
@@ -209,6 +209,9 @@ inline int handle_gen_request(BindT& b) {
     auto& h_rt_ctl = b.h_rt_ctl; (void) h_rt_ctl;
     auto& m_rt_ctl = b.m_rt_ctl; (void) m_rt_ctl;
     auto& ensure_rt_ctl = b.ensure_rt_ctl; (void) ensure_rt_ctl;
+    auto& h_ctx_mask = b.h_ctx_mask; (void) h_ctx_mask;
+    auto& m_ctx_mask = b.m_ctx_mask; (void) m_ctx_mask;
+    auto& ensure_ctx_mask = b.ensure_ctx_mask; (void) ensure_ctx_mask;
 
             const bool geni = cmd.kind == archi_own::serve_proto::CommandKind::GenI;
             if (!geni && cmd.kind != archi_own::serve_proto::CommandKind::Gen) {
@@ -292,6 +295,24 @@ inline int handle_gen_request(BindT& b) {
                 }
             } else {
                 req_bias = std::move(manual_bias);
+            }
+            // Wave 3b-2: context-dependent soft penalty (prev token ends in JA -> TOK_BARE_LOWER_ASCII ids)
+            bool req_has_ctx_bias = false;
+            float req_ctx_pen = 0.0f;
+            std::vector<uint32_t> ctx_words;
+            if (!lg_kill && !spec.bias_ctx_pen.empty()) {
+                if (o.batch > 0) {
+                    std::fputs(archi_own::serve_proto::format_err(
+                                   "bias_ctx_pen: continuous batching is not supported").c_str(), stdout);
+                    std::fflush(stdout);
+                    return 0;
+                }
+                if (!bias_registry.compose_request_ctx_mask(spec.bias_ctx_pen, spec.bias_allow, n_vocab, ctx_words,
+                                                            req_ctx_pen, req_has_ctx_bias, bias_error)) {
+                    std::fputs(archi_own::serve_proto::format_err(bias_error).c_str(), stdout);
+                    std::fflush(stdout);
+                    return 0;
+                }
             }
             const std::string& emb_path = hdr.emb_path;
             std::vector<int64_t> ids;
@@ -1278,20 +1299,50 @@ inline int handle_gen_request(BindT& b) {
                 return 1;
             }
             archi_own::lang_guard::LangGuardPhaseTracker lg_tracker;
-            if (req_has_guard_bias) {
+            req_sp.ctx_bias_mask = nullptr;
+            req_sp.ctx_bias_scale = 0.0f;
+            req_sp.ctx_prev_ja_mask = 0u;
+            if (req_has_guard_bias || req_has_ctx_bias) {
                 if (!ensure_rt_ctl(err)) {
                     std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
                     return 1;
                 }
+                if (req_has_ctx_bias) {
+                    if (!ensure_ctx_mask(ctx_words.size(), err)) {
+                        std::fputs(archi_own::serve_proto::format_err(err).c_str(), stdout);
+                        return 1;
+                    }
+                    std::memcpy(h_ctx_mask, ctx_words.data(), ctx_words.size() * sizeof(uint32_t));
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                }
                 lg_tracker.reset(bias_registry.meta(), archi_own::lang_guard::parse_bias_phase(spec.bias_phase),
-                                 spec.bias_code_exempt != 0, spec.bias_relax_run, &req_bias);
-                const float init_sc = lg_tracker.active_scale();
+                                 spec.bias_code_exempt != 0, spec.bias_relax_run, &req_bias, req_has_ctx_bias, req_ctx_pen);
+                const float init_sc = req_has_guard_bias ? lg_tracker.active_scale() : 0.0f;
                 archi_own::rt_ctl::set_bias_scale(h_rt_ctl, init_sc);
-                req_sp.bias_scale = init_sc;
+                req_sp.bias_scale = req_has_guard_bias ? init_sc : 1.0f;
+                if (req_has_ctx_bias) {
+                    req_sp.ctx_bias_mask = m_ctx_mask;
+                    req_sp.ctx_bias_scale = lg_tracker.active_ctx_scale();
+                    req_sp.ctx_prev_ja_mask = 0u;
+                    archi_own::rt_ctl::set_ctx_bias_scale(h_rt_ctl, req_sp.ctx_bias_scale);
+                }
             } else {
                 lg_tracker.reset_inactive();
                 req_sp.bias_scale = 1.0f;
             }
+            // Re-derives the ctx penalty for a window about to be verified and pushes it to both verifiers only on change.
+            auto ctx_sync = [&](const int32_t* win_tokens, int T) {
+                if (!req_has_ctx_bias) return;
+                const float csc = lg_tracker.active_ctx_scale();
+                const uint32_t pmask = (csc != 0.0f) ? lg_tracker.compute_prev_ja_mask(win_tokens, T) : 0u;
+                if (csc != req_sp.ctx_bias_scale || pmask != req_sp.ctx_prev_ja_mask) {
+                    req_sp.ctx_bias_scale = csc;
+                    req_sp.ctx_prev_ja_mask = pmask;
+                    ver.set_ctx_bias(m_ctx_mask, csc, pmask);
+                    if (pipe) ver_b.set_ctx_bias(m_ctx_mask, csc, pmask);
+                    archi_own::rt_ctl::set_ctx_bias_scale(h_rt_ctl, csc);
+                }
+            };
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) {
@@ -1973,6 +2024,7 @@ inline int handle_gen_request(BindT& b) {
                     if (A.finished && !A.s1) {
                         if (chain_kind == 1 && !B.ready) ++pl_late;   // stage 0 idles until the chain has B
                         if (ajob) a_gap(1);   // --adapt-async: stage 1 is idle until this launch
+                        ctx_sync(A.tok, A.T);
                         if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
                         A.s1 = true;
                         pl_tr("L1", A.seq, A.T);
@@ -2001,17 +2053,26 @@ inline int handle_gen_request(BindT& b) {
                         std::fputs(archi_own::serve_proto::format_token((int) outp[(size_t) i]).c_str(), stdout);
                         O::progress_beat();
                         ++produced_n;
-                        if (req_has_guard_bias) lg_tracker.on_token(outp[(size_t) i]);
+                        if (req_has_guard_bias || req_has_ctx_bias) lg_tracker.on_token(outp[(size_t) i]);
                         if (sfx_on) sfx.append(outp[(size_t) i]);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
-                    if (req_has_guard_bias) {
+                    if (req_has_guard_bias || req_has_ctx_bias) {
                         const float next_sc = lg_tracker.active_scale();
-                        if (next_sc != req_sp.bias_scale) {
+                        if (req_has_guard_bias && next_sc != req_sp.bias_scale) {
                             req_sp.bias_scale = next_sc;
                             ver.set_bias_scale(next_sc);
                             if (pipe) ver_b.set_bias_scale(next_sc);
                             archi_own::rt_ctl::set_bias_scale(h_rt_ctl, next_sc);
+                        }
+                        if (req_has_ctx_bias) {   // ctx scale follows the same phase machine; the row mask is refreshed at the next launch
+                            const float next_csc = lg_tracker.active_ctx_scale();
+                            if (next_csc != req_sp.ctx_bias_scale) {
+                                req_sp.ctx_bias_scale = next_csc;
+                                ver.set_ctx_bias_scale(next_csc);
+                                if (pipe) ver_b.set_ctx_bias_scale(next_csc);
+                                archi_own::rt_ctl::set_ctx_bias_scale(h_rt_ctl, next_csc);
+                            }
                         }
                     }
                     std::fflush(stdout);
@@ -2295,6 +2356,7 @@ inline int handle_gen_request(BindT& b) {
                 tr("window", p, T);
                 const Clock::time_point tw0 = Clock::now();
                 dt_pre += std::chrono::duration<double, std::milli>(tw0 - round0).count();
+                ctx_sync(window.data(), T);
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     std::fputs(archi_own::serve_proto::format_err(
                                    drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str()).c_str(), stdout);
@@ -2395,19 +2457,28 @@ inline int handle_gen_request(BindT& b) {
                     }
                     O::progress_beat();
                     ++produced_n;
-                    if (req_has_guard_bias) lg_tracker.on_token(outv[(size_t) i]);
+                    if (req_has_guard_bias || req_has_ctx_bias) lg_tracker.on_token(outv[(size_t) i]);
                     if (sfx_on) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) O::call_extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 std::fflush(stdout);
-                if (req_has_guard_bias) {
+                if (req_has_guard_bias || req_has_ctx_bias) {
                     const float next_sc = lg_tracker.active_scale();
-                    if (next_sc != req_sp.bias_scale) {
+                    if (req_has_guard_bias && next_sc != req_sp.bias_scale) {
                         req_sp.bias_scale = next_sc;
                         ver.set_bias_scale(next_sc);
                         if (pipe) ver_b.set_bias_scale(next_sc);
                         archi_own::rt_ctl::set_bias_scale(h_rt_ctl, next_sc);
+                    }
+                    if (req_has_ctx_bias) {   // ctx scale follows the same phase machine; the row mask is refreshed at the next launch
+                        const float next_csc = lg_tracker.active_ctx_scale();
+                        if (next_csc != req_sp.ctx_bias_scale) {
+                            req_sp.ctx_bias_scale = next_csc;
+                            ver.set_ctx_bias_scale(next_csc);
+                            if (pipe) ver_b.set_ctx_bias_scale(next_csc);
+                            archi_own::rt_ctl::set_ctx_bias_scale(h_rt_ctl, next_csc);
+                        }
                     }
                 }
                 ++rounds;

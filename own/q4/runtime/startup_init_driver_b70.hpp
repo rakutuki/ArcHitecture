@@ -48,8 +48,8 @@
 #include <vector>
 
 #include "../../runtime/conversation_memory_win.hpp"
-#include "../../runtime/runtime_control_b70.hpp"
-#include "../../runtime/serve_protocol_b70.hpp"
+#include "runtime_control_b70.hpp"
+#include "serve_protocol_b70.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
 #include "cli_options_b70.hpp"
 #include "../../runtime/adapt_tier_b70.hpp"

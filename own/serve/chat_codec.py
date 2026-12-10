@@ -1,4 +1,5 @@
 # Origin: own (ArcHitecture)
+# SPDX-License-Identifier: MIT
 """chat_codec: tokenizer abstraction, chat-template rendering, OpenAI request shaping, incremental output parser."""
 import json
 import os
@@ -165,9 +166,30 @@ def parse_stop(stop, limit=8):
     return [x for x in stop if x][:limit]
 
 
+def _make_generation_extension():
+    """Jinja extension for `{% generation %}...{% endgeneration %}` (HF training-mask tag): emits the body unchanged."""
+    from jinja2 import nodes
+    from jinja2.ext import Extension
+
+    class _GenerationBlockExtension(Extension):
+        tags = {"generation"}
+
+        def parse(self, parser):
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+            return nodes.CallBlock(self.call_method("_passthrough"), [], [], body).set_lineno(lineno)
+
+        def _passthrough(self, caller):
+            return caller()
+
+    return _GenerationBlockExtension
+
+
 class ChatTemplateWrapper:
     def __init__(self, tokenizer_dir=None):
         self.env = self.template = None
+        self._supports_effort_off = False
+        self._src_has_reasoning_effort = False
         src = None
         if tokenizer_dir:
             d = Path(tokenizer_dir)
@@ -180,26 +202,45 @@ class ChatTemplateWrapper:
             except Exception:
                 src = None
         if src:
+            self._src_has_reasoning_effort = "reasoning_effort" in src
+            self._supports_effort_off = "'off'" in src or '"off"' in src
             try:
                 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
                 def raise_exception(msg):
                     raise ValueError(msg)
-                self.env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                                         extensions=["jinja2.ext.loopcontrols"])
+                self.env = ImmutableSandboxedEnvironment(
+                    trim_blocks=True, lstrip_blocks=True,
+                    extensions=["jinja2.ext.loopcontrols", _make_generation_extension()])
                 self.env.filters["tojson"] = lambda v, **k: json.dumps(v, ensure_ascii=False)
                 self.env.globals.update(raise_exception=raise_exception,
                                         strftime_now=lambda fmt: time.strftime(fmt))
                 self.template = self.env.from_string(src)
-            except Exception:
+            except Exception as e:
                 self.template = None
+                sys.stderr.write("[chat_codec] warning: chat template failed to compile (%s: %s); "
+                                 "falling back to built-in ChatML\n" % (type(e).__name__, e))
 
     def render(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None, **kw):
         tools = normalize_tools(tools)
         if self.template is not None:
+            effort = kw.pop("reasoning_effort", None)
+            preserve = kw.pop("preserve_thinking", None)
+            if effort is not None and not (isinstance(effort, str) and effort.strip()):
+                effort = None
+            if effort == "off" and not self._supports_effort_off:
+                # templates without an 'off' level (e.g. Qwen3.8) only know enable_thinking
+                enable_thinking = False
+                effort = None
+            elif effort is not None and not self._src_has_reasoning_effort:
+                effort = None
             ctx = dict(messages=messages, tools=tools or None, add_generation_prompt=add_generation_prompt, **kw)
             if enable_thinking is not None:
                 ctx["enable_thinking"] = enable_thinking
+            if effort is not None:
+                ctx["reasoning_effort"] = effort
+            if preserve is not None:
+                ctx["preserve_thinking"] = preserve
             return self.template.render(**ctx)
         return self._chatml(messages, tools, add_generation_prompt, bool(enable_thinking))
 
@@ -309,6 +350,7 @@ class IncrementalOutputParser:
     def __init__(self, thinking=False, declared_tools=None):
         self.state = "reasoning" if thinking else "content"
         self.buf, self.body, self.lead = "", "", False
+        self._emitted_content = False  # a stray leading </think> is only dropped before any answer text
         self.schemas = {}
         for t in declared_tools or []:
             fn = t.get("function", t) if isinstance(t, dict) else {}
@@ -333,6 +375,8 @@ class IncrementalOutputParser:
                 return
             self.lead = False
         if text:
+            if kind == "content" and text.strip():
+                self._emitted_content = True
             ev.append((kind, text))
 
     def _drain(self, final):
@@ -350,7 +394,12 @@ class IncrementalOutputParser:
                 ev += self._tool_events(self.body)
                 self.body, self.state = "", "content"
                 continue
-            tags = ["</think>", "<think>"] if self.state == "reasoning" else ["<think>", "<tool_call>"]
+            if self.state == "reasoning":
+                tags = ["</think>", "<think>"]
+            elif self._emitted_content:
+                tags = ["<think>", "<tool_call>"]
+            else:
+                tags = ["<think>", "<tool_call>", "</think>"]
             pos = [(self.buf.find(t), t) for t in tags if self.buf.find(t) >= 0]
             if not pos:
                 keep = 0 if final else _holdback(self.buf, tags)
@@ -358,6 +407,14 @@ class IncrementalOutputParser:
                 self.buf = self.buf[len(self.buf) - keep:]
                 return ev
             i, tag = min(pos)
+            if tag == "</think>" and self.state == "content":
+                if self.buf[:i].strip():
+                    # a </think> after real answer text is literal output: keep it
+                    self._emit("content", self.buf[:i + len(tag)], ev)
+                else:
+                    self.lead = True  # stray bare </think> from a non-thinking template: drop it
+                self.buf = self.buf[i + len(tag):]
+                continue
             self._emit(self.state, self.buf[:i], ev)
             self.buf = self.buf[i + len(tag):]
             if tag == "</think>":
@@ -719,11 +776,13 @@ def validate_architec_prefix(spec):
             raise ValueError(f"architec_prefix.{k}: a whole number ({'0' if k == 'message' else '1'} or more)")
 
 
-def render_and_encode_with_literal_protection(tmpl, tok, messages, tools, add_generation_prompt, enable_thinking, cut_marker=None):
+def render_and_encode_with_literal_protection(tmpl, tok, messages, tools, add_generation_prompt, enable_thinking, cut_marker=None,
+                                              reasoning_effort=None, preserve_thinking=None):
     """Render prompt with literal protection for user-supplied control/think tags, optionally cut at `cut_marker`,
     and return `(prompt_text, token_ids)`."""
     marked_msgs, marked_tools, tags = _mark_message_literals(messages, tools)
-    prompt = tmpl.render(marked_msgs, marked_tools, add_generation_prompt, enable_thinking)
+    prompt = tmpl.render(marked_msgs, marked_tools, add_generation_prompt, enable_thinking,
+                         reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking)
     if cut_marker is not None:
         cut = prompt.find(cut_marker)
         if cut >= 0:
@@ -733,7 +792,8 @@ def render_and_encode_with_literal_protection(tmpl, tok, messages, tools, add_ge
     return prompt, ids
 
 
-def resolve_architec_prefix(spec, messages, tools, enable_thinking, ids, tmpl, tok, has_images=False):
+def resolve_architec_prefix(spec, messages, tools, enable_thinking, ids, tmpl, tok, has_images=False,
+                            reasoning_effort=None, preserve_thinking=None):
     """Resolve validated `architec_prefix` to `{"tokens": N}` for engine `pin=N`, or `{}` when unusable (logged, never refused)."""
     validate_architec_prefix(spec)
     if has_images:
@@ -757,7 +817,8 @@ def resolve_architec_prefix(spec, messages, tools, enable_thinking, ids, tmpl, t
             print(f"[architec] architec_prefix.messages={k} ignored: the request has {len(messages)} message(s) and "
                   "the prefix must leave at least the last one", flush=True)
             return {}
-        _, head = render_and_encode_with_literal_protection(tmpl, tok, messages[:k], tools, False, enable_thinking)
+        _, head = render_and_encode_with_literal_protection(tmpl, tok, messages[:k], tools, False, enable_thinking,
+                                                    reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking)
         n = lcp(head, ids)
     else:
         i, chars = spec["message"], spec["chars"]
@@ -769,7 +830,8 @@ def resolve_architec_prefix(spec, messages, tools, enable_thinking, ids, tmpl, t
         _collect_strings(messages[:i + 1], chunks)
         marker = _unique_marker("\u0001archi-prefix-end\u0001", "\n".join(chunks))
         cut_msgs = messages[:i] + [{**messages[i], "content": text[:chars] + marker}]
-        _, head = render_and_encode_with_literal_protection(tmpl, tok, cut_msgs, tools, False, enable_thinking, cut_marker=marker)
+        _, head = render_and_encode_with_literal_protection(tmpl, tok, cut_msgs, tools, False, enable_thinking, cut_marker=marker,
+                                                    reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking)
         n = lcp(head, ids)
 
     if n < 1 or n >= len(ids) - 1:
