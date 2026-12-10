@@ -3,25 +3,38 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
-## [1.3.0] - 2026-12-09
+## [1.3.0] - 2026-12-10
 
-Feature release: 3-model onboarding (`BL-06`), structured outputs and conversation management in `own/serve/`, and a richer GUI launcher. No SPIR-V kernel changes; existing configs, packs, and clients keep working.
+Major milestone release unifying all post-`v1.2.0` work: 4-model automatic onboarding, strict `response_format` (`json_object`/`json_schema`), `ARCHI_API_KEY` authentication, `/v1/tokenize`, `/v1/conversations`, GUI launcher metrics/conversation/validation upgrades, and the full **ArcHitecture-F** `Qwen4-35B-A3B` dedicated engine stack with embedded MTP, limited multi-slot parallelism, Language Guard, Top-$n\sigma$ sampling, and per-slot Control Vector isolation.
+
+The existing `architec.exe` (`Qwen3.8-Flash-Next`) C++/SYCL GPU kernels remain 0-line modified with byte-identical SPIR-V images (`13,315,068 B`, `ContractionOff 13/275`, 32K/252K 0-ULP preserved).
 
 ### Added
-- **3-model onboarding in `download_model.bat` / `tools/prepare_model.py`**: `--model {auto,ud-iq4-xs,iq3-s,gyro-m}` (aliases such as `ud_iq4_xs`, `ud4xs`, `gsq-rco-iq3-s`, `gyro_m_tq2_0` accepted; default stays `iq3-s` for backward compatibility) and `--list-models` (RAM, context, shard count, download size, and the `auto` recommendation for this host). `auto` picks `gyro-m` at <= 40 GiB RAM, otherwise `ud-iq4-xs`.
-  - `ud-iq4-xs`: 4 shards from `unsloth/Qwen3.8-Flash-Next-GGUF` into `data/models/ud_iq4_xs/`, pack `data/packs/ud_iq4_xs`, `--max-context 262144`.
-  - `iq3-s`: unchanged layout (`data/models/`, `data/packs/iq3_s`).
-  - `gyro-m`: single GGUF from `agentionai/Qwen3.8-Flash-Next-Gyro-GGUF` into `data/models/gyro_m_tq2_0/`, pack `data/packs/gyro_m_tq2_0`, `--max-context 131072`, `--conversation-cache-mib 512`.
-  - The Vision `mmproj` is shared in `data/models/`, so it is downloaded and converted once for all models. `download_model.bat` without arguments shows the catalog and an interactive prompt (Enter = `auto`); with arguments it forwards them unchanged.
-- **OpenAI `response_format`** (`json_object` / `json_schema`) support in `own/serve/`.
-- **Conversation snapshot management** in `own/serve/`: `GET /v1/conversations` (inspection) and `DELETE /v1/conversations/<id>` (safe deletion); `/metrics` now reports `conversations`, `structured_outputs`, and `uptime_s`.
-- **GUI launcher**: expanded live metrics bar (served model ID, live tok/s / TTFT, Vision readiness, conversation cache summary), a one-click API URL copy button, and 3-model onboarding status in the Environment tab.
+- **ArcHitecture-F: Dedicated `Qwen4-35B-A3B` engine (`architec-q4.exe`, `architec-q4-1.3.0`, CMake option `ARCHI_BUILD_Q4=ON`)**:
+  - Isolated overlay architecture (`include_q4/`, `own/q4/`, `engine_q4/`) targeting `Qwen4-35B-A3B` (`UD-Q4_K_XL` + standalone `engram-Q8_0`, 40 body layers, 256 experts, 128-d dynamic PLE, `--ple-io direct`, 64K default context, `--kv int8`, dedicated `mmproj-Qwen4-35B-A3B-Q8_0.gguf`).
+  - **Continuous VRAM budget control (`--vram-budget-mib` / `ARCHI_VRAM_BUDGET_MIB`)**: scales down to **32 GB RAM + 10 GB VRAM** (Intel Arc B570 10 GB simulated, 64K context: **92.31 tok/s** decode floor without MTP, **100.51 tok/s** with MTP, 8.46 GiB VRAM used, 0 OOM) and 12 GB VRAM (B580 simulated).
+  - **Embedded `blk.40` `Q5_K` Multi-Token Prediction (MTP, `M-A x D-2`)**: reads `blk.40` directly from the model GGUF (`+682 MiB` VRAM, no separate MTP GGUF needed) with EMA-adaptive draft chains (`K=2..4`), Suffix Drafter cooperation, SYCL Graph capture, and automatic low-VRAM safe fallback (`plan_mtp_admission`; Kill-Switch `ARCHI_MTP_DISABLE=1`). Measured **+50.29%** overall decode speedup (`93.53 -> 140.57 tok/s`: code **+78.52%**, 8K long-context **+84.65%**, English **+37.61%**, Japanese **+20.11%**; 58.50% acceptance; 0-ULP identical when OFF).
+  - **Limited multi-slot parallelism (`--batch auto|N|0`, Kill-Switch `ARCHI_BATCH_DISABLE=1`)**: VRAM-budgeted slot admission (`plan_batch_admission`), dynamic multi-draft scheduler (`batch_scheduler_q4`), full per-slot Language Guard / MTP / sampling isolation, and backward-compatible `own/serve/` multi-slot dispatcher. On Intel Arc Pro B70 32 GB, `--batch auto` activates **4 concurrent slots** with all 10,240 experts resident (`3.77 GiB` VRAM headroom), reaching **183.89 tok/s (2.33x)** aggregate throughput with 0 cross-slot leaks and automatic 1-slot fallback on 10 GB VRAM.
+  - **Qwen4 Language Guard (Layer 0 + Layer 1 + MTP GPU sync)**: 328-character Unicode radical folding (`own/serve/radical_fold.py`), Jinja `{% generation %}` reasoning separation fix, and 30.3 KiB host-mapped USM context-aware `TOK_BARE_LOWER_ASCII` soft bias (`+0 MiB` VRAM). Reduces 300-prompt Japanese cross-lingual contamination from **50.33% -> 1.33%** (effective cross-lingual contamination **0/300**, `</think>` leakage **0/1,200**, multilingual release **27/27**).
+  - **Top-$n\sigma$ sampling (`--top-nsigma` / `ARCHI_TOP_NSIGMA` / API `top_nsigma`, default `-1.0` OFF)**: 2-pass raw-logit population std kernel (`compute_raw_std_b70`, `+0 B` resident VRAM, MTP & multi-slot synchronized, 0-ULP when OFF). At recommended `top_nsigma=1.2` with `--lang-guard auto` under high-temperature thinking (`T=1.0`), achieves **0/25 (0.00%)** contamination, **+1.88%** speed, **+1.05 pt** MTP acceptance, and preserved creative diversity (`distinct-2 = 0.6739`).
+  - **Control Vector (R2) Q4 multi-slot isolation & safety guards**: per-row host-mapped USM batch scale (`cvec_apply_rows`, `+0 B` dedicated VRAM) eliminating cross-slot interference under `--batch auto` (`off_exact 3/3`, `on_exact 3/3`, `cross_leak 0` for both `project` and `add`), plus strict 1D `[2048]` / 40-layer validation (recommended Q4 range `4..36`).
+- **4-model automatic onboarding (`tools/prepare_model.py`, `download_model.bat`, `setup.bat`)**:
+  - Supports `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}` and `--list-models`; `qwen4-35b-a3b` fetches `UD-Q4_K_XL` shard 1 + standalone `engram-Q8_0` + Qwen4 `mmproj` (`Q8_0` conversion) with missing-shard-2 exemption when standalone PLE is explicit.
+- **OpenAI API & Serve hardening (`own/serve/`)**:
+  - Strict `response_format` (`json_object` / `json_schema` validation and automatic retry in `own/serve/structured_output.py`).
+  - Optional API key authentication (`--api-key` / `config["api_key"]` / `ARCHI_API_KEY`, Bearer & `X-API-Key`).
+  - `POST /v1/tokenize` (`/tokenize`) endpoint.
+  - Safe conversation snapshot inspection & deletion (`GET /v1/conversations`, `DELETE /v1/conversations/<id>`, physical directory paths hidden from API responses) and expanded `/metrics` (`conversations`, `structured_outputs`, `uptime_s`, `batch_slots`, `active_slots`).
+- **Pure Win32 GUI Launcher (`architec-launcher.exe`, `architec-launcher-1.3.0`)**:
+  - Live metrics bar, one-click API URL clipboard copy (zero extra DLLs), conversation snapshot list/delete UI, 4-model onboarding & progress bar, `ModelPackKind::Qwen4_35B` recognition with automatic `architec-q4.exe` / `4..36` layer sync, and pre-launch GGUF header Control Vector dimension (`2048` vs `2560`) & layer-bound validation.
 
 ### Changed
-- Bumped version references to `1.3.0`.
+- Bumped all binary version strings to `1.3.0`: `architec-core-1.3.0`, `architec-q4-1.3.0`, `architec-vision-core-1.3.0`, and `architec-launcher-1.3.0`.
+- Extended `tools/package_release.py` to bundle and PE-audit `architec-q4.exe` and explicitly assert `dll_count=0, gguf_count=0` across all release archives.
+- Updated `README.md`, `README.ja.md`, `docs/BUILD.md`, and `docs/USAGE_AND_BENCHMARKS.md` with complete `v1.3.0` / `ArcHitecture-F` documentation and verified benchmarks.
 
 ### Tests
-- Added `tests/test_release_tools.py` coverage for model-id normalization, `auto` resolution, per-model `paths` / `status` / `space_report` / `make_config`, `--list-models`, `--write-config-only --model ...`, and 1/2/4-shard `build_pack`.
+- Expanded CTest suite to 42 self-contained C++/GPU tests (adding `archi_q4_core_test`, `archi_q4_lang_guard_test`, `archi_q4_mtp_test`, `archi_q4_batch_test`, `archi_q4_top_nsigma_test`, `archi_q4_cvec_test`, plus Q4 pack & Control Vector GGUF validation in `archi_launcher_test`) and 339+ Python tests (`pytest`).
 
 ## [1.2.0] - 2026-12-09
 

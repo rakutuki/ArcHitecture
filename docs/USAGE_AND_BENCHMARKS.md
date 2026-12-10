@@ -3,53 +3,36 @@
 
 ## Target models
 
-ArcHitecture-core supports three verified model packs for Qwen3.8-Flash-Next:
+ArcHitecture-core `v1.3.0` supports four verified model packs across two engines (`architec.exe` for Qwen3.8-Flash-Next and `architec-q4.exe` for Qwen4-35B-A3B):
 
-| Pack | Recommended RAM / Context | Source / Structure | Notes |
-|---|---|---|---|
-| **`UD-IQ4_XS`** | 64 GB / 252K | 4-shard GGUF (~87.24 GiB) + embedded 51B Engram `IQ4_NL` | Highest quality (-21% to -37% PPL vs `IQ3_S`), `experts.bin` 56.24 GiB, 9,330 VRAM slots |
-| **`IQ3_S`** (`download_model.bat` default) | 64 GB / 252K | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (2 shards: ~54.8 GB + ~28.8 GB) | Fast & compact, 11,513-11,520 VRAM slots |
-| **`Gyro-M`** (`ArcHitecture-L`) | **32 GB** / **128K default** | Single GGUF (`TQ2_T` + Hadamard + embedded 51B Engram `Q8_0`, 85.65 GiB) | Requires Windows page file >= 32 GB, `experts.bin` 29.88 GiB, 18,966 VRAM slots |
+| Pack (`--model`) | Engine | Recommended RAM / VRAM / Context | Source / Structure | Notes |
+|---|---|---|---|---|
+| **`UD-IQ4_XS`** (`ud-iq4-xs`) | `architec.exe` | 64 GB / 32 GB / 252K | `unsloth/Qwen3.8-Flash-Next-GGUF` (4 shards ~87.2 GiB + embedded 51B Engram `IQ4_NL`) | Highest-quality Qwen3.8 (-21% to -37% PPL vs `IQ3_S`), `9,330` VRAM slots |
+| **`IQ3_S`** (`iq3-s`, CLI default) | `architec.exe` | 64 GB / 32 GB / 252K | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` (2 shards ~77.9 GiB) | Fast & compact Qwen3.8, `11,513-11,520` VRAM slots |
+| **`Gyro-M`** (`gyro-m`, `ArcHitecture-L`) | `architec.exe` | **32 GB** / 32 GB / **128K** | `agentionai/Qwen3.8-Flash-Next-Gyro-GGUF` (1 GGUF `TQ2_T` + Hadamard + 51B Engram `Q8_0`, 85.6 GiB) | Requires Windows page file >= 32 GB, `18,966` VRAM slots |
+| **`Qwen4-35B-A3B`** (`qwen4-35b-a3b`, `ArcHitecture-F`) | `architec-q4.exe` | **32 GB / 10–32 GB** / **64K** | `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL` shard 1 `23.02 GiB` + standalone `engram-Q8_0` `20.27 GiB`, `--ple-io direct`) | Runs on 10 GB VRAM (B570 simulated) up to B70 32 GB with MTP (+50.3%) & `--batch auto` 4-slot parallelism (2.33x) |
 
-Vision uses `mmproj-Qwen3.8-Flash-Next-BF16.gguf` (~907.5 MB), automatically converted to `Q8_0` for CPU Vision (`architec-vision.exe`). Make sure the disk has enough free space for the downloaded shards plus the generated pack before you start.
+Vision uses `mmproj-Qwen3.8-Flash-Next-BF16.gguf` (shared by the 3 Qwen3.8 models) or `mmproj-BF16.gguf` (`mmproj-Qwen4-35B-A3B-Q8_0.gguf`, per-model folder for Qwen4), automatically converted to `Q8_0` for CPU Vision (`architec-vision.exe`).
 
 ## Get the model
 
 ```bat
-download_model.bat                      :: shows the model catalog, asks which model (Enter = auto)
-download_model.bat --model gyro-m       :: scripted: arguments go straight to tools\prepare_model.py
+download_model.bat                          :: interactive catalog (Enter = auto)
+download_model.bat --model qwen4-35b-a3b    :: ArcHitecture-F (UD-Q4_K_XL + engram-Q8_0 + mmproj)
+download_model.bat --model gyro-m           :: ArcHitecture-L (32 GB RAM)
 python tools\prepare_model.py --list-models
 ```
 
-`tools\prepare_model.py --model {auto,ud-iq4-xs,iq3-s,gyro-m}` (default `iq3-s`, so existing scripts behave as before) supports all three packs. `--list-models` prints RAM, context, shard count, download size, and the `auto` recommendation for the host (`<= 40 GiB` RAM -> `gyro-m`, otherwise `ud-iq4-xs`).
-
-| `--model` | Source | Files | Pack / profile | Context | Notes |
-|---|---|---|---|---|---|
-| `ud-iq4-xs` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 4 shards in `data\models\ud_iq4_xs\` (`--native` = shard 1, `--ple-gguf` = shard 4) | `data\packs\ud_iq4_xs`, `data\expert-profile-ud-iq4-xs.bin` | 262144 | 64 GB RAM, highest quality |
-| `iq3-s` | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` | 2 shards in `data\models\` | `data\packs\iq3_s`, `data\expert-profile.bin` | 262144 | 64 GB RAM, fast & compact |
-| `gyro-m` | `agentionai/Qwen3.8-Flash-Next-Gyro-GGUF` | 1 GGUF in `data\models\gyro_m_tq2_0\` (`--native` = `--ple-gguf`) | `data\packs\gyro_m_tq2_0`, `data\expert-profile-gyro-m.bin` | 131072 | 32 GB RAM (`ArcHitecture-L`), `--conversation-cache-mib 512` |
-
-The Vision `mmproj` (`data\models\mmproj-Qwen3.8-Flash-Next-BF16.gguf`, converted to `...-Q8_0.gguf`) is shared by all models and downloaded only once. Each model has its own `model_name` (`architec-ud-iq4-xs` / `architec-iq3-s` / `architec-gyro-m`), learned-profile file, and `conversation_save` folder.
-
-The script runs with `.venv\Scripts\python.exe` (or the system `python` if there is no `.venv`) and:
-
-1. downloads the model shards and the `mmproj` file (resumable);
-2. generates the model pack in `data\packs\<pack>\` with `tools\build_pack.py` (1, 2, or 4 shards);
-3. converts `mmproj` from BF16 to `Q8_0` for `architec-vision.exe`;
-4. generates the initial expert profile;
-5. writes `config\architec.json` (rerun with `--write-config-only --model <id>` to switch models without downloading).
-
-Extra arguments are passed through to `prepare_model.py` (`download_model.bat --help` lists them).
+`tools\prepare_model.py --model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}` downloads the required shards (resumable), builds the pack with `tools\build_pack.py`, converts `mmproj` to `Q8_0`, writes the initial expert profile, and generates `config\architec.json` (pass `--write-config-only --model <id>` to switch configs without re-downloading, or `--vram-budget-mib N` to cap Q4 VRAM usage).
 
 ## Start the server (GUI launcher or `.bat`)
 
 ### Option A: Pure Win32 GUI Launcher (`architec-launcher.exe`)
 
-Run `bin\architec-launcher.exe` (or `build\architec-launcher.exe` after a local build). It provides:
-- environment diagnostics (oneAPI / CMake / Ninja / Python `.venv` / RAM & commit-limit check);
-- in-app build (`generic-x86_64-v3` or `zen5-b70-native`) if binaries are not yet built;
-- standard pack selection (`UD-IQ4_XS（unsloth）` / `GSQ-RCO-IQ3_S（ISTA-DASLab）` / `Gyro-M-TQ2_0（agentionai）` auto-sync, excluding `abl` variants from UI choices), memory profile (`Auto` / `Standard 64 GB` / `ArcHitecture-L 32 GB`), Bind IP/Port, context length, optional Language Guard / Runtime Control Vector toggles (both default OFF), and live log viewer with automatic `keepwarm` filtering;
-- graceful shutdown via Win32 Named Event + Job Object (0 orphan processes) and full compatibility with `start.bat` / `START-HERE*.bat`.
+Run `bin\architec-launcher.exe` (or `build\architec-launcher.exe`). It provides:
+- environment, RAM/commit-limit, and 4-model onboarding diagnostics with in-app download progress;
+- in-app CMake/Ninja/oneAPI build (`architec`, `architec-q4`, `architec-vision`, `architec-launcher`);
+- pack selection (`UD-IQ4_XS`, `GSQ-RCO-IQ3_S`, `Gyro-M-TQ2_0`, `Qwen4-35B-A3B UD-Q4_K_XL`, excluding `abl` variants) with automatic engine/layer sync, live metrics bar, one-click API URL copy, conversation snapshot list/delete UI, optional Language Guard / Control Vector controls (with pre-launch GGUF dimension `2048` vs `2560` & layer-bound checks), and graceful Named Event + Job Object shutdown.
 
 ### Option B: CLI / Batch (`start.bat`)
 
@@ -57,163 +40,142 @@ Run `bin\architec-launcher.exe` (or `build\architec-launcher.exe` after a local 
 start.bat
 ```
 
-`start.bat` creates `.venv` and installs `requirements.txt` on first run, loads oneAPI `setvars.bat` if present, sets `ZES_ENABLE_SYSMAN=1`, and runs:
+`start.bat` sets `ZES_ENABLE_SYSMAN=1`, activates oneAPI if present, and runs:
 
 ```bat
 python own\serve\server.py --engine architec --config config\architec.json --port 8080
 ```
 
-It stops with a hint if `config\architec.json` (run `download_model.bat`) or `bin\architec.exe` / `build\architec.exe` (run `build.bat`) is missing. Endpoints: `/v1/chat/completions`, `/v1/models`, `/health`, `/metrics`, `/v1/conversations`.
+Endpoints: `/v1/chat/completions`, `/v1/models`, `/v1/conversations`, `/v1/tokenize` (`/tokenize`), `/health`, `/metrics`.
 
-### v1.3.0 additions
+### v1.3.0 API & Serve features
 
-- **Structured outputs**: `POST /v1/chat/completions` accepts the OpenAI `response_format` field (`{"type": "json_object"}` or `{"type": "json_schema", "json_schema": {...}}`).
-- **Conversation snapshots**: `GET /v1/conversations` lists/inspects saved snapshots; `DELETE /v1/conversations/<id>` deletes one safely. `/metrics` additionally reports `conversations`, `structured_outputs`, and `uptime_s`.
-- **GUI launcher**: the live metrics bar now shows the served model ID, live tok/s / TTFT, Vision readiness, and a conversation cache summary; a button copies the API URL (`http://127.0.0.1:8080/v1`) in one click; the Environment tab shows the 3-model onboarding status.
+- **Strict structured outputs (`response_format`)**: `POST /v1/chat/completions` accepts `{"type": "json_object"}` and `{"type": "json_schema", "json_schema": {...}}` with schema validation and automatic retry (`own/serve/structured_output.py`).
+- **Optional API key protection**: set `ARCHI_API_KEY`, `--api-key`, or `config["api_key"]` to require `Authorization: Bearer <key>` or `X-API-Key: <key>` on API endpoints.
+- **Token counting**: `POST /v1/tokenize` (alias `/tokenize`) returns token count and token IDs.
+- **Conversation snapshots**: `GET /v1/conversations` (physical directory paths hidden) and `DELETE /v1/conversations/<id>`. `/metrics` reports `conversations`, `structured_outputs`, `uptime_s`, `batch_slots`, and `active_slots`.
 
 ## API examples
 
-Chat completion:
+Chat completion (SSE streaming via `"stream": true`, Tool Calling via `"tools"`, Vision via `image_url` `data:` URLs):
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
-  "model": "Qwen3.8-Flash-Next-IQ3_S",
+  "model": "architec-qwen4-35b-a3b",
   "messages": [{"role": "user", "content": "Hello"}],
   "max_tokens": 128
 }'
 ```
 
-Streaming (SSE): add `"stream": true`; tokens arrive as `data:` events.
-
-Tool Calling:
+High-temperature thinking on Qwen4 with Top-$n\sigma$ (`1.2` recommended with `--lang-guard auto`):
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
-  "model": "Qwen3.8-Flash-Next-IQ3_S",
-  "messages": [{"role": "user", "content": "Weather in Tokyo?"}],
-  "tools": [{"type": "function", "function": {"name": "get_weather",
-    "description": "Get current weather",
-    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}],
-  "tool_choice": "auto"
+  "model": "architec-qwen4-35b-a3b",
+  "messages": [{"role": "user", "content": "量子もつれを簡潔に説明してください。"}],
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "top_nsigma": 1.2,
+  "reasoning_effort": "low",
+  "max_tokens": 512
 }'
 ```
-
-The reply carries `tool_calls` in the assistant message.
-
-Vision (OpenAI `image_url` content part; `data:` URLs work):
-
-```bash
-curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
-  "model": "Qwen3.8-Flash-Next-IQ3_S",
-  "messages": [{"role": "user", "content": [
-    {"type": "text", "text": "Describe this image."},
-    {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64>"}}]}]
-}'
-```
-
-Vision needs the `vision` block in the config and `bin\architec-vision.exe`.
 
 ## Optional runtime controls (default OFF)
 
-Both controls are **OFF by default** (0-ULP identical output, +0 B resident VRAM, and 0 overhead when OFF) and report their state under `/metrics` -> `runtime_control`:
+All controls are **OFF by default** (0-ULP identical output, +0 B resident VRAM, 0 overhead when OFF) and report their state under `/metrics` -> `runtime_control`:
 
-- **Language Guard**: Dynamically suppresses stray non-JIS CJK/Hangul tokens during Japanese generation while preserving JIS X 0213:2004, code blocks, quotes, and automatically releasing on multilingual prompts. Controllable via GUI, CLI/config, or per-request API fields; hard-disabled via `ARCHI_LANG_GUARD=0`.
-- **Runtime Control Vector**: Applies 41-layer orthogonal projection with continuous per-request scale (`cvec_scale` / `control_vector`). No `.gguf` control vectors are bundled — supply your own local `.gguf` via CLI/config/GUI; hard-disabled via `ARCHI_CVEC_ENABLE=0`.
-
-## Configuration: `config/architec.example.json`
-
-`download_model.bat` generates `config\architec.json` from this shape (the generated file is git-ignored). All paths are relative to the repository root.
-
-| Key | Meaning |
-|---|---|
-| `exe` | Engine executable (`bin/architec.exe`, or `build/architec.exe` after a local build) |
-| `cwd` | Working directory for the engine; relative paths resolve from here |
-| `tokenizer` | Tokenizer/chat-template directory |
-| `model_name` | Name returned by `/v1/models` |
-| `host`, `port` | Listen address (default `127.0.0.1:8080`); `--port` overrides |
-| `keepwarm` | `true` = request ping about every 25 s so the GPU does not idle out |
-| `prevent_sleep` | Keep Windows awake while serving |
-| `default_max_tokens` | Used when a request has no `max_tokens` |
-| `reasoning_budget_tokens` | Thinking budget; 0 = unlimited |
-| `ready_timeout_s` | Engine startup timeout |
-| `log` | Engine log file |
-| `args` | Engine CLI flags (written by `prepare_model.py`) |
-| `env` | Environment variables for the engine and vision runner |
-| `vision` | `exe`, `mmproj`, `model`, `threads`, `cache_max` of the pure-CPU vision runner |
-| `expert_profile_save`, `expert_profile_save_every` | Save the learned expert profile |
-| `conversation_save`, `conversation_save_compress` | Save conversations with the `ACZ1` codec |
-
-JSON has no comments, so keys starting with `_comment` are ignored notes.
+- **Language Guard** (`--lang-guard off|auto|ja`, Kill-Switch `ARCHI_LANG_GUARD=0`): protects JIS X 0213:2004, code blocks, quotes, and releases automatically on multilingual prompts. On `architec-q4.exe`, adds Layer 0 328-char radical folding, Jinja reasoning separation, and 30.3 KiB GPU context-aware bare-ASCII soft bias (`+0 MiB` VRAM, synchronized with MTP & multi-slot parallelism).
+- **Top-$n\sigma$ sampling (`architec-q4.exe`)** (`--top-nsigma <n>` / `ARCHI_TOP_NSIGMA` / API `top_nsigma`, default `-1.0` OFF): truncates candidates below $M' - n\sigma_{\text{raw}}$ before Top-P/Min-P using raw-logit population std (`+0 B` resident VRAM, MTP & multi-slot synchronized). Recommended value for high-temperature thinking (`T=1.0`) with `--lang-guard auto` is **`1.2`**.
+- **Runtime Control Vector (R2)** (`--cvec-enabled on|off`, Kill-Switch `ARCHI_CVEC_ENABLE=0`): orthogonal projection (`project`) or additive steering (`add`) with continuous per-request scale (`cvec_scale`). Bring your own `.gguf` (0 `.gguf` bundled): 1D `[2560]` / layers `4..44` for Qwen3.8 (`architec.exe`); 1D `[2048]` / recommended layers **`4..36`** for Qwen4-35B-A3B (`architec-q4.exe`), with full per-slot isolation under `--batch auto`.
 
 ## Environment variables
 
 | Variable | Effect |
 |---|---|
 | `ZES_ENABLE_SYSMAN` | Set to `1` by `start.bat` (Level Zero system management) |
-| `ARCHI_VISION_TIMEOUT_S` | Vision encode timeout in seconds (default 60) |
-| `ARCHI_PROMPT_CACHE_VERIFY` | `1` verifies the prompt cache |
-| `ARCHI_VISION_SYNC_STARTUP` | `1` loads the vision runner synchronously at startup |
-| `ONEAPI_ROOT` | Location of oneAPI used by `build.bat` and `start.bat` |
+| `ARCHI_API_KEY` | Optional API key enabling Bearer / `X-API-Key` auth on `:8080` |
 | `ARCHI_LANG_GUARD` | `0` hard-disables Language Guard (Kill-Switch) |
+| `ARCHI_TOP_NSIGMA` | Default Top-$n\sigma$ threshold on `architec-q4.exe` (default `-1.0` OFF; `1.2` recommended for high-temp thinking) |
 | `ARCHI_CVEC_ENABLE` | `0` hard-disables Runtime Control Vector loading and execution (Kill-Switch) |
-| `ARCHI_FORCE_AVX2` | `1` forces pure AVX2 CPU paths (disables AVX-512 / AVX-VNNI dispatch for testing) |
+| `ARCHI_VRAM_BUDGET_MIB` | Continuous VRAM cap in MiB for `architec-q4.exe` (e.g. `9728` for 10 GB B570) |
+| `ARCHI_MTP_DISABLE` | `1` hard-disables embedded `blk.40` MTP on `architec-q4.exe` |
+| `ARCHI_BATCH_DISABLE` | `1` hard-disables multi-slot batching on `architec-q4.exe` (forces 1-slot) |
+| `ARCHI_FORCE_AVX2` | `1` forces pure AVX2 CPU paths (disables AVX-512 / AVX-VNNI dispatch) |
 | `ARCHI_FORCE_GENERIC_GPU` | `1` forces generic dynamic-probe GPU startup path (Arc Pro B65 compatibility mode) |
-| `ARCHI_LOW_RAM_PROFILE` | `1` forces `low-ram-32g` (`pin_budget=0.0 GiB`, `os_headroom=6.5 GiB`, `trim_ws=true`); `0` forces `standard` (unset = auto on `<= 40 GiB` physical RAM) |
-| `ARCHI_ARENA_PIN_BUDGET_GIB` | Overrides host arena pin budget in GiB (e.g. `1.0` to pin 1 GiB on low-RAM) |
-| `ARCHI_ARENA_OS_HEADROOM_GIB` | Overrides OS headroom target in GiB |
-| `ARCHI_ARENA_TRIM_WS` | `1` enables working-set trimming before async pin; `0` disables |
+| `ARCHI_LOW_RAM_PROFILE` | `1` forces `low-ram-32g`; `0` forces `standard` (unset = auto on `<= 40 GiB` physical RAM) |
+| `ARCHI_ARENA_PIN_BUDGET_GIB` / `OS_HEADROOM_GIB` / `TRIM_WS` | Fine-tune host arena memory behavior |
+| `ARCHI_VISION_TIMEOUT_S` / `SYNC_STARTUP` | Vision runner timeout (default 60 s) / synchronous startup |
 
-Environment variable names from earlier releases remain silently supported for backward compatibility; `ARCHI_*` always takes precedence.
+## Verified Benchmarks
 
-## Reproducing the benchmarks
+Reference platform: Windows 11 24H2, AMD Zen 5 16C/32T, Intel Arc Pro B70 32 GB, 64 GB DDR5-5600, Intel oneAPI 2026 (`generic-x86_64-v3`).
 
-Reference platform: Windows 11 24H2, AMD Zen 5 16C/32T, Intel Arc Pro B70 32 GB, 64 GB DDR5-5600, Intel oneAPI 2026 (`generic-x86_64-v3` default preset).
-
-1. Build with `build.bat --test` (expect 36/36 CTest passing on x86-64-v3 and ~28.50 MiB `architec.exe`, ~297.0 KiB `architec-vision.exe`, ~0.769 MiB `architec-launcher.exe`).
-2. Run `download_model.bat`, then `start.bat` (or launch `architec-launcher.exe`); warm startup should be about 4.2-4.7 s.
-3. Send a 32K-token and a 252K-token prompt with `spec=4`, `kv=int8`, and read the timings: cold prefill and decode throughput.
-4. Close other GPU and memory-heavy applications first; the reference runs keep about 1,030-1,101 MiB of VRAM free and peak at about 36.0-37.0 GiB Private RAM.
-
-Reference results (measured, `generic-x86_64-v3` single binary):
+### 1. Qwen3.8-Flash-Next (`architec.exe`, 64 GB RAM, `spec=4`, `kv=int8`)
 
 | Metric | `UD-IQ4_XS` (32K / 252K) | `IQ3_S` (32K / 252K) |
 |---|---|---|
 | Cold prefill | 13.77 s / 86.48 s | 12.85 s / 83.19 s |
-| Decode | 81.8 tok/s / 76.8 tok/s (live guard ~85-95 tok/s) | 82.3 tok/s / 77-80 tok/s (live guard ~103 tok/s) |
+| Decode (floor / E2E) | 81.8 tok/s / 76.8 tok/s | 82.3 tok/s / 77–80 tok/s |
 | Own-kernel GPU share (`R_all`) | 97.0% / 98.3% | 97.0% / 98.4% |
 
-Vision runner: startup 48.74 ms; idle Private RAM 7.3 MiB; 295.2 MiB after 5 images; encode 200.4 ms (256x256) and 875.5 ms (640x480).
+Vision runner: startup 48.74 ms, idle Private RAM 7.3 MiB, encode 200.4 ms (256x256) / 875.5 ms (640x480).
 
-Decode speed varies with the speculative acceptance rate, so repeat the run several times and compare medians.
+### 2. ArcHitecture-L (`Gyro-M` 128K, 32 GB RAM balloon simulation + VRAM floor matrix)
 
-## ArcHitecture-L (32 GB RAM Low-DRAM Profile)
+| Virtual VRAM / RAM | Expert Slots | Used VRAM | 83K / 123K Decode Floor | Note |
+|---|---|---|---|---|
+| 32 GB B70 / 32 GB RAM (`pin0-c512`) | `18,966` | ~30.8 GiB (980 MiB free) | **74.01 tok/s** (83K, 90.5% of 64 GB) | Official `ArcHitecture-L` default (`smoke 5/5`) |
+| 24 GB (B60 sim) / 32 GB RAM | `12,500` | `23.41 GiB` | **68.36 tok/s** | Practical |
+| 16 GB (B50 sim) / 32 GB RAM | `5,900` | `15.39 GiB` | **64.45 tok/s** | Recommended VRAM floor for `Gyro-M` |
+| 12 GB (B580 sim) / 32 GB RAM | `2,600` | `11.37 GiB` | 54.22 tok/s | Conditional (64K recommended) |
+| 10 GB (B570 sim) / 32 GB RAM | `1,000` | `9.43 GiB` | 43.58 tok/s | Use **`ArcHitecture-F` (`Qwen4-35B-A3B`)** instead |
 
-`ArcHitecture-L` runs the same `generic-x86_64-v3` binary on **32 GB RAM** hosts with an Intel Arc Pro B70 / B65 (32 GB) GPU.
+### 3. ArcHitecture-F (`Qwen4-35B-A3B` `UD-Q4_K_XL` + `engram-Q8_0`, `architec-q4.exe`, `--ple-io direct`, 64K, `--kv int8`)
 
-### Prerequisites & recommended pack
+**MTP speedup (AB/BA 4-boot, B70 32 GB, `--spec 4 --mtp off` vs `--spec 5 --mtp auto --suffix-draft 3 --lookup-chain 2`)**
 
-- **Windows page file**: Configure **>= 32 GB** (total commit limit `>= 56 GiB`). If commit limit is below 56 GiB, both `architec.exe` and `architec-launcher.exe` emit a pagefile warning.
-- **Model pack (`Gyro-M`)**: Single GGUF (`Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf`, 85.65 GiB, APR Trellis `TQ2_T (144)` + Hadamard rotation + 51B Engram `Q8_0`). Build the pack with `tools/build_pack.py` (supports `TQ2_T` + `prism.hadamard` -> `native_experts.txt` v5 + `hadamard.txt`, generating `experts.bin` 29.88 GiB and `dense.bin` 1.38 GiB).
-- **Default settings**: When physical RAM `<= 40 GiB`, `architec.exe` activates `memory profile=low-ram-32g` (`pin_budget_gib=0.0`, `os_headroom_gib=6.5`, `trim_ws=true`), and `architec-launcher.exe` defaults to **`--max-context 131072` (128K)** and `--conversation-cache-mib 512`.
+| Category | MTP OFF | MTP ON (`blk.40 Q5_K`) | Speedup | Acceptance |
+|---|---:|---:|---:|---:|
+| **Overall (24 runs)** | `93.53 tok/s` | **`140.57 tok/s`** | **`+50.29%`** | `58.50%` |
+| Code | `93.04 tok/s` | **`166.09 tok/s`** | **`+78.52%`** | `74.33%` |
+| Long context (8K) | `98.46 tok/s` | **`181.82 tok/s`** | **`+84.65%`** | `74.31%` |
+| English | `92.63 tok/s` | `127.47 tok/s` | `+37.61%` | `52.62%` |
+| Japanese | `92.10 tok/s` | `110.62 tok/s` | `+20.11%` | `46.23%` |
 
-### Measured 32 GB balloon-simulated benchmarks (Gyro-M)
+MTP adds only `+682 MiB` VRAM (`7,737 MiB` free on B70, all `10,240` experts resident) and is 0-ULP identical when OFF.
 
-Measured on Windows 11 24H2 with a 29.58 GiB `VirtualLock`-pinned memory balloon simulating a 32 GB physical RAM ceiling (`lock_failures=0`), Intel Arc Pro B70 32 GB, `spec=4`, `kv=int8`, single-shot PDH WDDM shared GPU telemetry:
+**Multi-slot parallelism (`--batch auto`, B70 32 GB, 4 slots admitted, `3,856 MiB` free VRAM)**
 
-| Arm / Context | Config (`pin` / `conv-cache`) | Verdict | Emergency Release | Min Avail RAM | Virtual 32G Commit | WDDM Shared Peak | Expert Slots / Min VRAM | 4K Decode Floor | Long Decode Floor | Long TTFT Floor |
-|---|---|---|---|---|---|---|---|---|---|---|
-| **`128k-pin0-c512`** (v1.1.0 default) | `0.0 GiB` / `512 MiB` | **PASS** | `False` | **`2.623 GiB`** | `40.714 GiB` | **`2.118 GiB`** | `18,966` / `980 MiB` | **`80.36 tok/s`** | **`74.01 tok/s`** (83K, **90.5%**) | `40.97 s` |
-| `128k-auto-c512` | `1.0 GiB` / `512 MiB` | **PASS** | `False` | `2.001 GiB` | `40.590 GiB` | `1.997 GiB` | `18,966` / `980 MiB` | `79.07 tok/s` | `70.57 tok/s` (83K, 86.3%) | `41.56 s` |
-| `128k-auto-c1024` | `1.0 GiB` / `1024 MiB` | **PASS** | `False` | `2.104 GiB` | `40.632 GiB` | `2.120 GiB` | `18,966` / `980 MiB` | `75.91 tok/s` | `68.72 tok/s` (83K, 84.0%) | `41.91 s` |
-| `252k-auto-c512` (experimental) | `1.0 GiB` / `512 MiB` | **LIMIT** | `True` (at 125.2 s) | `1.290 GiB` | `40.380 GiB` | n/a | `17,308` / `391 MiB` | `72.71 tok/s` | `69.97-71.63 tok/s` (227K x2) | `83.77-84.99 s` |
+| Concurrency | Aggregate Throughput | Scaling | Per-Slot Mean |
+|---|---:|---:|---:|
+| `C=1` | `79.06 tok/s` | `1.00x` | `85.39 tok/s` |
+| `C=2` | `114.93 tok/s` | `1.45x` | `61.38 tok/s` |
+| `C=3` | `171.50 tok/s` | `2.17x` | `62.19 tok/s` |
+| **`C=4`** | **`183.89 tok/s`** | **`2.33x`** | `50.69 tok/s` |
 
-All three 128K arms passed `smoke 5/5` in `5.45-5.70 s` with 0 crashes and 0 legacy-prefixed engine log lines. Because `pin=0.0 GiB` achieved both the highest physical RAM headroom (`2.623 GiB`) and highest 83K decode throughput (`74.01 tok/s`, 90.5% of 64 GB baseline), `v1.1.0` sets `pin_budget_gib=0.0` as the `low-ram-32g` default. On 252K, single 227K-token turns succeeded (100% cache hit rate, RAM gate streamed 4.1 GiB conversation snapshots to disk), but physical RAM fell to `1.290 GiB` with `6.52M` page faults under `pin=1.0`; **128K is therefore the official default on 32 GB RAM, and 64 GB RAM is recommended for sustained 252K sessions**.
+20-request mixed stress + cancellation: `161.78 tok/s`, 0 errors, 0 MiB VRAM leak; 4-way mixed JA/EN/Code/JSON/Tool: 0 cross-slot leaks; 4-way JA 20 prompts: `0/20` contamination.
+
+**Low-VRAM scaling (32 GB RAM balloon + `--vram-budget-mib`, 64K context)**
+
+| Simulated GPU | Mode | VRAM Used | Expert Slots | Decode Throughput | Status |
+|---|---|---:|---:|---:|---|
+| **10 GB (B570 sim)** | MTP OFF | `9.25 GiB` | `2,652` | **92.31 tok/s** | PASS (`smoke 5/5`, 0 OOM) |
+| **10 GB (B570 sim)** | MTP ON (`--batch auto` -> 1 slot) | **`8.46 GiB`** | `2,457` | **100.51 tok/s** (MTP 64.2%) | PASS (`smoke 5/5`, 0 OOM) |
+| **12 GB (B580 sim)** | MTP OFF | `11.25 GiB` | `4,677` | **90.35–92.24 tok/s** | PASS (`smoke 5/5`, 0 OOM) |
+| **5 GB (extreme test)** | Auto MTP OFF fallback | `4.05 GiB` | `451` | Safe fallback | PASS (0 OOM) |
+
+**Language Guard, Top-$n\sigma$, and Control Vector (R2) on Q4**
+
+- **Language Guard (`--lang-guard auto`, 300 JA prompts)**: contamination `50.33% -> 1.33%` (effective cross-lingual `0/300`), `</think>` leakage `0/1,200`, multilingual release `27/27`, `+0 MiB` VRAM.
+- **Top-$n\sigma$ (`T=1.0` thinking, 30 prompts, MTP ON)**: `auto + top_nsigma=1.2` achieves **`0/25 (0.00%)`** contamination, **`+1.88%`** speed (`110.83 -> 112.91 tok/s`), **`+1.05 pt`** MTP acceptance (`45.22% -> 46.27%`), and preserved creative diversity (`distinct-2 = 0.6739` vs `0.6740`).
+- **Control Vector (`4..36` recommended, 1D `[2048]`, `--batch auto` 4-slot)**: both `project` and `add` verified with `off_exact 3/3`, `on_exact 3/3`, `cross_leak 0`, `+0 MiB` VRAM, MTP ~60% / 141 tok/s; 2560-d or out-of-range (`41..44`) inputs cleanly rejected (`rc=2`).
 
 ## Known limitations
 
-- Target hardware: x86-64-v3 CPU + Intel Arc Pro B70 / B65 (32 GB) on Windows 11 24H2 (B65 is compatible by design; community hardware reports welcome). Other GPUs and operating systems are not supported.
-- 32 GB RAM (`ArcHitecture-L`) requires a Windows page file >= 32 GB and recommends `Gyro-M` at 128K context; sustained 252K context requires 64 GB RAM.
-- Verified model packs: Qwen3.8-Flash-Next `UD-IQ4_XS`, `IQ3_S`, and `Gyro-M` (`TQ2_T` + Hadamard).
-- A build needs Intel oneAPI 2026; there is no fallback compiler.
-- The Arc Pro B70 can move VRAM contents to system memory after about a minute idle; keep `keepwarm` on.
-- The server is a local, single-user service: bind to `127.0.0.1` and do not expose it to a network without your own authentication layer.
+- Target hardware: x86-64-v3 CPU + Intel Arc Xe2 GPUs (Arc Pro B70 / B65 32 GB; `ArcHitecture-F` also targets 10–12 GB Arc B570 / B580) on Windows 11 24H2. Other GPU vendors and operating systems are not supported.
+- 32 GB RAM (`ArcHitecture-L` `Gyro-M`) requires a Windows page file >= 32 GB and defaults to 128K context; sustained 252K context requires 64 GB RAM.
+- A build needs Intel oneAPI 2026 (`icx`); there is no fallback compiler.
+- Intel Arc GPUs on WDDM can page idle VRAM out after ~60 s; keep `keepwarm` enabled.
+- When exposing `:8080` beyond `127.0.0.1`, always set `ARCHI_API_KEY` and place the server behind a trusted network boundary.
+- On Arc Pro B70 (32 GB) with `architec-q4.exe` MTP ON and cold JIT (`SYCL_CACHE_PERSISTENT=0`), use `--batch 2` for concurrent requests (`5,803 MiB` free VRAM, verified 2-way concurrent PASS); 4-slot `--batch auto` (`183.89 tok/s` aggregate) runs cleanly with MTP OFF or pre-warmed cache.

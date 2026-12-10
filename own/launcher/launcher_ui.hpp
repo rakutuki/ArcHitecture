@@ -1305,6 +1305,7 @@ private:
                 case ModelPackKind::UDIQ4XS: has_ud = true; break;
                 case ModelPackKind::GSQRCOIQ3S: has_iq3 = true; break;
                 case ModelPackKind::GyroMTQ20: has_gyro = true; break;
+                case ModelPackKind::Qwen4_35B: has_q4_pack = true; break;
                 default: break;
             }
             std::wstring fn = pk.filename().wstring();
@@ -1326,7 +1327,7 @@ private:
         t += std::wstring(L"  GSQ-RCO-IQ3_S  : ") + mk(has_iq3) + L"\r\n";
         t += std::wstring(L"  Gyro-M-TQ2_0   : ") + mk(has_gyro) + L"\r\n";
         t += L"  Qwen4-35B-A3B  : " +
-             std::wstring(has_q4_pack ? L"導入済み" : (has_q4_gguf ? L"GGUF 事前DL済み (専用エンジン architec-q4.exe 待ち)" : L"未導入")) +
+             std::wstring(has_q4_pack ? L"導入済み" : (has_q4_gguf ? L"GGUF 取得済み (未パック変換)" : L"未導入")) +
              L"  [ArcHitecture-F]";
         if (!(has_ud && has_iq3 && has_gyro && (has_q4_pack || has_q4_gguf)))
             t += L"\r\n  未導入のモデルは下の [モデル選択導入] または download_model.bat --model <ud-iq4-xs|iq3-s|gyro-m|qwen4-35b-a3b|auto> で取得できます。";
@@ -1562,6 +1563,11 @@ private:
         verr = validate_launcher_config(eff_cfg, false);
         if (!verr.empty()) {
             ::MessageBoxW(hwnd_, utf8_to_wide(verr).c_str(), L"設定エラー", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (eff_cfg.cvec_enabled && !validate_cvec_gguf_for_pack(eff_cfg, root_dir_, &verr)) {
+            ::MessageBoxW(hwnd_, utf8_to_wide(verr).c_str(), L"Control Vector GGUF 検証エラー", MB_OK | MB_ICONWARNING);
+            switch_tab(1);
             return;
         }
 
@@ -1899,8 +1905,7 @@ private:
             std::wstring msg = L"次のモデルを導入します。\r\n\r\nモデル: " + utf8_to_wide(spec->id) +
                                L"\r\n目安ダウンロード量: " + nb + L"\r\n保存先: " + dest.wstring();
             if (spec->preview_only) {
-                msg += L"\r\n\r\n※ ArcHitecture-F 事前ダウンロード枠です。専用エンジン (architec-q4.exe) は未公開のため、"
-                       L"GGUF とビジョン重みの取得・検証のみ行います（パック変換は行いません）。";
+                msg += L"\r\n\r\n※ 事前ダウンロード専用枠です。GGUF とビジョン重みの取得・検証のみ行います（パック変換は行いません）。";
             }
             msg += L"\r\n\r\n中断しても .part が残り、次回再開できます。開始しますか？";
             if (::MessageBoxW(hwnd_, msg.c_str(), L"モデル導入の確認", MB_YESNO | MB_ICONQUESTION) != IDYES) return;

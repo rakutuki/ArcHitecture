@@ -503,8 +503,8 @@ def main(argv=None):
             return 2
 
     if spec.get("download_only_preview"):
-        print("Wave 3b (architec-q4.exe) 準備待ちのため GGUF 事前ダウンロードのみ完了 "
-              "(pack conversion skipped: the dedicated %s engine is not released yet)" % spec["engine_family"])
+        print("GGUF pre-download complete "
+              "(pack conversion skipped for preview-only %s entry)" % spec["engine_family"])
         return 0
 
     sys.path.insert(0, HERE)

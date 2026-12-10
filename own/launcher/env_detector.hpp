@@ -729,7 +729,7 @@ inline std::wstring build_offline_compile_cmdline(
 
     script += cmake_cmd + L" --build " + quote_win_arg(bdir.wstring());
     if (preset == BuildPreset::GenericX86_64V3Release || preset == BuildPreset::Zen5B70Release) {
-        script += L" --target architec architec-vision architec-launcher";
+        script += L" --target architec architec-q4 architec-vision architec-launcher";
     } else if (preset == BuildPreset::CpuOnlyTools) {
         script += L" --target architec-vision architec-launcher";
     }

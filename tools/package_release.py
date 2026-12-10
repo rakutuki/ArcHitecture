@@ -28,12 +28,12 @@ import zipfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import audit_zero_deps as azd  # noqa: E402
 
-FIXED_DATE = (2026, 12, 6, 0, 0, 0)
+FIXED_DATE = (2026, 12, 10, 0, 0, 0)
 REQUIRED_BINARIES = (
-    "architec.exe", "architec-vision.exe", "architec-launcher.exe", "architec-device.exe",
+    "architec.exe", "architec-q4.exe", "architec-vision.exe", "architec-launcher.exe", "architec-device.exe",
     "architec-gguf.exe", "architec-dequant.exe", "architec-plan.exe",
 )
-PE_CHECKED = ("architec.exe", "architec-vision.exe", "architec-launcher.exe", "architec-device.exe")
+PE_CHECKED = ("architec.exe", "architec-q4.exe", "architec-vision.exe", "architec-launcher.exe", "architec-device.exe")
 BUNDLE_FILES = (
     "own/weights/b70_pack_converter.py", "own/weights/__init__.py",
     "tools/build_pack.py", "tools/prepare_model.py", "tools/audit_zero_deps.py", "tools/package_release.py",
@@ -179,6 +179,8 @@ def collect_bundle(repo: pathlib.Path, build_dir: pathlib.Path) -> tuple[dict[st
 
     if any(n.lower().endswith(".dll") for n in entries):
         raise ReleaseError("dll found among bundle entries")
+    if any(n.lower().endswith((".gguf", ".gguf_file")) for n in entries):
+        raise ReleaseError("gguf weight file found among bundle entries")
 
     sums = "".join(f"{sha256_bytes(entries[n])}  {n}\n" for n in sorted(entries))
     entries[INNER_SUMS] = sums.encode("utf-8")
@@ -235,9 +237,12 @@ def verify(out_dir: pathlib.Path) -> list[str]:
             bad = zf.testzip()
             if bad:
                 errors.append(f"corrupt member {bad} in {z.name}")
+            names = [i.filename for i in zf.infolist()]
+            for n in names:
+                if n.lower().endswith((".gguf", ".gguf_file")):
+                    errors.append(f"gguf file in archive {z.name}: {n}")
             if "-win-x64-" not in z.name:
                 continue
-            names = [i.filename for i in zf.infolist()]
             for n in names:
                 if n.lower().endswith(".dll"):
                     errors.append(f"dll in bundle {z.name}: {n}")
@@ -281,7 +286,7 @@ def main() -> int:
                 for e in errs:
                     print(f"FAIL: {e}")
                 return 1
-            print(f"VERIFY OK: {out_dir.name} (checksums match, dll_count=0)")
+            print(f"VERIFY OK: {out_dir.name} (checksums match, dll_count=0, gguf_count=0)")
             return 0
 
         if not re.fullmatch(r"[A-Za-z0-9._-]+", args.version):
@@ -321,7 +326,7 @@ def main() -> int:
             for e in errs:
                 print(f"FAIL: {e}")
             return 1
-        print("PACKAGE OK (self-verify passed, dll_count=0)")
+        print("PACKAGE OK (self-verify passed, dll_count=0, gguf_count=0)")
         return 0
     except ReleaseError as e:
         print(f"ERROR: {e}")

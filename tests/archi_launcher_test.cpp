@@ -292,7 +292,7 @@ void test_env_detection_and_build_cmdline() {
     CHECK(bcmd.find(L"setvars.bat") != std::wstring::npos);
     CHECK(bcmd.find(L"-G Ninja") != std::wstring::npos);
     CHECK(bcmd.find(L"-DCMAKE_CXX_COMPILER=icx") != std::wstring::npos);
-    CHECK(bcmd.find(L"--target architec architec-vision architec-launcher") != std::wstring::npos);
+    CHECK(bcmd.find(L"--target architec architec-q4 architec-vision architec-launcher") != std::wstring::npos);
 
     // After build completes: binaries exist -> ready_to_launch becomes true
     fs::create_directories(tmp / L"build", ec);
@@ -796,7 +796,7 @@ void test_h_presets_and_cpu_isa() {
     CHECK(g_rel.find(L"-DARCHI_CPU_TARGET=generic-x86_64-v3") != std::wstring::npos);
     CHECK(g_rel.find(L"zen5-b70-native") == std::wstring::npos);
     CHECK(g_rel.find(L"-DARCHI_BUILD_TESTS=OFF") != std::wstring::npos);
-    CHECK(g_rel.find(L"--target architec architec-vision architec-launcher") != std::wstring::npos);
+    CHECK(g_rel.find(L"--target architec architec-q4 architec-vision architec-launcher") != std::wstring::npos);
     const std::wstring g_tst = build_offline_compile_cmdline(st, BuildPreset::GenericX86_64V3WithTests);
     CHECK(g_tst.find(L"-DARCHI_CPU_TARGET=generic-x86_64-v3") != std::wstring::npos);
     CHECK(g_tst.find(L"-DARCHI_BUILD_TESTS=ON") != std::wstring::npos);
@@ -1489,6 +1489,156 @@ void test_c2_prepare_model_command_and_progress() {
     CHECK(parse_model_download_progress("50% done") == -1);
 }
 
+void write_synth_cvec_gguf(const fs::path& out_path,
+                           const std::string& arch,
+                           const std::vector<std::tuple<std::string, std::vector<uint64_t>>>& tensors) {
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    auto wr_u32 = [&](uint32_t v) {
+        uint8_t b[4] = {uint8_t(v & 0xff), uint8_t((v >> 8) & 0xff), uint8_t((v >> 16) & 0xff), uint8_t((v >> 24) & 0xff)};
+        ofs.write(reinterpret_cast<const char*>(b), 4);
+    };
+    auto wr_u64 = [&](uint64_t v) {
+        uint8_t b[8];
+        for (int i = 0; i < 8; ++i) b[i] = uint8_t((v >> (i * 8)) & 0xff);
+        ofs.write(reinterpret_cast<const char*>(b), 8);
+    };
+    auto wr_str = [&](const std::string& s) {
+        wr_u64(s.size());
+        ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+    ofs.write("GGUF", 4);
+    wr_u32(3);  // version 3
+    wr_u64(tensors.size());
+    wr_u64(arch.empty() ? 0 : 1);
+    if (!arch.empty()) {
+        wr_str("general.architecture");
+        wr_u32(8);  // STRING
+        wr_str(arch);
+    }
+    uint64_t off = 0;
+    for (const auto& [name, dims] : tensors) {
+        wr_str(name);
+        wr_u32(static_cast<uint32_t>(dims.size()));
+        for (uint64_t d : dims) wr_u64(d);
+        wr_u32(0);  // F32
+        wr_u64(off);
+        off += 32;
+    }
+}
+
+void test_v130_qwen4_pack_and_cvec_gguf_validation() {
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path() / L"archi_launcher_test_v130_q4";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_q4_k_xl", ec);
+    fs::create_directories(tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_iq4_xs", ec);
+    fs::create_directories(tmp / L"models" / L"packs" / L"ud_iq4_xs", ec);
+    fs::create_directories(tmp / L"bin", ec);
+    for (const auto& d : {L"qwen4_35b_a3b_ud_q4_k_xl", L"qwen4_35b_a3b_ud_iq4_xs", L"ud_iq4_xs"}) {
+        std::ofstream(tmp / L"models" / L"packs" / d / L"dense.bin") << "d";
+        std::ofstream(tmp / L"models" / L"packs" / d / L"experts.bin") << "e";
+    }
+    std::ofstream(tmp / L"bin" / L"architec.exe") << "x";
+    std::ofstream(tmp / L"bin" / L"architec-q4.exe") << "q";
+
+    // Qwen4 packs (including legacy ud_iq4_xs naming) must classify as Qwen4_35B, NOT UDIQ4XS
+    const auto mi_q4 = classify_model_pack(tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_q4_k_xl");
+    CHECK(mi_q4.kind == ModelPackKind::Qwen4_35B);
+    CHECK(mi_q4.is_canonical_dir);
+    CHECK(mi_q4.display_name.find("Qwen4-35B-A3B") != std::string::npos);
+
+    const auto mi_q4_old = classify_model_pack(tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_iq4_xs");
+    CHECK(mi_q4_old.kind == ModelPackKind::Qwen4_35B);
+
+    const auto mi_q38 = classify_model_pack(tmp / L"models" / L"packs" / L"ud_iq4_xs");
+    CHECK(mi_q38.kind == ModelPackKind::UDIQ4XS);
+
+    CHECK(infer_model_name_for_pack(tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_q4_k_xl", "", "") == "architec-qwen4-35b-a3b");
+    CHECK(is_auto_managed_model_name("architec-qwen4-35b-a3b"));
+    CHECK(is_auto_managed_model_name("qwen4-35b-a3b"));
+
+    // Companion sync: switching to Q4 adjusts exe -> architec-q4.exe and default cvec layers -> 4..36
+    LauncherConfig cfg;
+    cfg.exe = "bin/architec.exe";
+    cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_q4_k_xl").wstring());
+    cfg.model_name = "architec-ud-iq4-xs";
+    cfg.cvec_layer_start = 4;
+    cfg.cvec_layer_end = 44;
+    std::vector<std::string> notes;
+    CHECK(sync_pack_companions(cfg, tmp, &notes, tmp / L"models"));
+    CHECK(cfg.model_name == "architec-qwen4-35b-a3b");
+    CHECK(cfg.cvec_layer_end == 36);
+    CHECK(to_lower_ascii(cfg.exe).find("architec-q4.exe") != std::string::npos);
+
+    // Switching back to Qwen3.8 restores architec.exe
+    cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"ud_iq4_xs").wstring());
+    CHECK(sync_pack_companions(cfg, tmp, &notes, tmp / L"models"));
+    CHECK(cfg.model_name == "architec-ud-iq4-xs");
+    CHECK(to_lower_ascii(cfg.exe).find("architec.exe") != std::string::npos);
+    CHECK(to_lower_ascii(cfg.exe).find("architec-q4.exe") == std::string::npos);
+
+    // Verified preset for Q4: ineligible (prevents accidental 2560-d default), recommended layers 4..36
+    LauncherConfig q4_cfg;
+    q4_cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_q4_k_xl").wstring());
+    const auto q4_preset = detect_verified_cvec_preset(q4_cfg, tmp, tmp / L"models");
+    CHECK(!q4_preset.eligible && q4_preset.layer_start == 4 && q4_preset.layer_end == 36);
+
+    // Synthetic Control Vector GGUF header validation (cleaned up below)
+    const fs::path cv_2048 = tmp / L"cv_2048.gguf";
+    const fs::path cv_2560 = tmp / L"cv_2560.gguf";
+    const fs::path cv_2d = tmp / L"cv_2d.gguf";
+    const fs::path cv_badname = tmp / L"cv_badname.gguf";
+    const fs::path cv_wrongarch = tmp / L"cv_wrongarch.gguf";
+    write_synth_cvec_gguf(cv_2048, "controlvector", {{"direction.4", {2048}}, {"direction.36", {2048}}});
+    write_synth_cvec_gguf(cv_2560, "controlvector", {{"direction.4", {2560}}, {"direction.44", {2560}}});
+    write_synth_cvec_gguf(cv_2d, "controlvector", {{"direction.4", {2, 1024}}});
+    write_synth_cvec_gguf(cv_badname, "controlvector", {{"direction.abc", {2048}}});
+    write_synth_cvec_gguf(cv_wrongarch, "qwen3", {{"direction.4", {2048}}});
+
+    const auto r2048 = inspect_cvec_gguf_header(cv_2048);
+    CHECK(r2048.ok && r2048.dim == 2048 && r2048.n_directions == 2 && r2048.min_layer == 4 && r2048.max_layer == 36);
+    CHECK(!inspect_cvec_gguf_header(cv_2d).ok);
+    CHECK(!inspect_cvec_gguf_header(cv_badname).ok);
+    CHECK(!inspect_cvec_gguf_header(cv_wrongarch).ok);
+
+    // Q4 + 2048 + 4..36 -> PASS
+    std::string err;
+    q4_cfg.cvec_enabled = true;
+    q4_cfg.cvec_path = wide_to_utf8(cv_2048.wstring());
+    q4_cfg.cvec_layer_start = 4;
+    q4_cfg.cvec_layer_end = 36;
+    CHECK(validate_cvec_gguf_for_pack(q4_cfg, tmp, &err));
+
+    // Q4 + 2560 -> REJECT (dimension mismatch)
+    q4_cfg.cvec_path = wide_to_utf8(cv_2560.wstring());
+    err.clear();
+    CHECK(!validate_cvec_gguf_for_pack(q4_cfg, tmp, &err));
+    CHECK(err.find("2048") != std::string::npos && err.find("2560") != std::string::npos);
+
+    // Q4 + 2048 + 41..44 -> REJECT (layer start >= 40)
+    q4_cfg.cvec_path = wide_to_utf8(cv_2048.wstring());
+    q4_cfg.cvec_layer_start = 41;
+    q4_cfg.cvec_layer_end = 44;
+    err.clear();
+    CHECK(!validate_cvec_gguf_for_pack(q4_cfg, tmp, &err));
+    CHECK(err.find("41") != std::string::npos && err.find("39") != std::string::npos);
+
+    // Qwen3.8 + 2560 + 4..44 -> PASS; Qwen3.8 + 2048 -> REJECT
+    LauncherConfig q38_cfg;
+    q38_cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"ud_iq4_xs").wstring());
+    q38_cfg.cvec_enabled = true;
+    q38_cfg.cvec_path = wide_to_utf8(cv_2560.wstring());
+    q38_cfg.cvec_layer_start = 4;
+    q38_cfg.cvec_layer_end = 44;
+    CHECK(validate_cvec_gguf_for_pack(q38_cfg, tmp, &err));
+    q38_cfg.cvec_path = wide_to_utf8(cv_2048.wstring());
+    err.clear();
+    CHECK(!validate_cvec_gguf_for_pack(q38_cfg, tmp, &err));
+    CHECK(err.find("2560") != std::string::npos && err.find("2048") != std::string::npos);
+
+    fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1509,6 +1659,7 @@ int main() {
     test_c2_conversation_id_and_json();
     test_c2_onboarding_catalog_and_disk();
     test_c2_prepare_model_command_and_progress();
+    test_v130_qwen4_pack_and_cvec_gguf_validation();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

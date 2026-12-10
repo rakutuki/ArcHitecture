@@ -991,3 +991,14 @@ def test_download_progress_lines(tmp_path, monkeypatch, tty):
     pcts = [int(rx.match(l).group(1)) for l in prog]
     assert pcts == sorted(pcts) and pcts[-1] == 100
     assert lines[-1] == "[DL 100%] done: y.gguf"
+
+
+def test_package_requires_q4_engine_and_rejects_gguf(tmp_path, monkeypatch, capsys):
+    assert "architec-q4.exe" in pr.REQUIRED_BINARIES
+    assert "architec-q4.exe" in pr.PE_CHECKED
+    repo = _fake_repo(tmp_path)
+    (repo / "stray.gguf").write_bytes(b"GGUF")
+    out = tmp_path / "dist"
+    monkeypatch.setattr(sys, "argv", ["package_release.py", "--repo", str(repo), "--out-dir", str(out), "--src-only", "--version", "v1.3.0"])
+    assert pr.main() == 1
+    assert "gguf file in archive" in capsys.readouterr().out

@@ -811,7 +811,17 @@ inline GyroMPackInfo detect_gyro_m_pack(const fs::path& pdir) {
     return info;
 }
 
-enum class ModelPackKind { Unknown, UDIQ4XS, GSQRCOIQ3S, GyroMTQ20 };
+enum class ModelPackKind { Unknown, UDIQ4XS, GSQRCOIQ3S, GyroMTQ20, Qwen4_35B };
+
+inline bool name_is_qwen4_35b(std::string_view text) {
+    const std::string low = to_lower_ascii(text);
+    return low.find("qwen4") != std::string::npos ||
+           low.find("q4_35b") != std::string::npos ||
+           low.find("q4-35b") != std::string::npos ||
+           low.find("ud-q4_k_xl") != std::string::npos ||
+           low.find("ud_q4_k_xl") != std::string::npos ||
+           low.find("ud-q4-k-xl") != std::string::npos;
+}
 
 struct ModelPackInfo {
     fs::path path;
@@ -845,6 +855,13 @@ inline ModelPackInfo classify_model_pack(const fs::path& pdir, std::string_view 
         info.canonical_dir_name = "gyro_m_tq2_0";
         info.is_canonical_dir = (low_folder == "gyro_m_tq2_0" || low_folder == "gyro_m");
         info.display_name = "Gyro-M-TQ2_0（agentionai）";
+        return info;
+    }
+    if (name_is_qwen4_35b(combined)) {
+        info.kind = ModelPackKind::Qwen4_35B;
+        info.canonical_dir_name = "qwen4_35b_a3b_ud_q4_k_xl";
+        info.is_canonical_dir = (low_folder == "qwen4_35b_a3b_ud_q4_k_xl" || low_folder == "ud_q4_k_xl");
+        info.display_name = "Qwen4-35B-A3B UD-Q4_K_XL（unsloth）";
         return info;
     }
     if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("ud-iq4-xs") || has("iq4_xs") || has("iq4-xs")) {
@@ -945,7 +962,8 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
                 case ModelPackKind::UDIQ4XS: return 0;
                 case ModelPackKind::GSQRCOIQ3S: return 1;
                 case ModelPackKind::GyroMTQ20: return 2;
-                default: return 3;
+                case ModelPackKind::Qwen4_35B: return 3;
+                default: return 4;
             }
         };
         const int ka = kind_rank(ia.kind), kb = kind_rank(ib.kind);
@@ -1105,6 +1123,14 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
         out.eligible = false;
         return out;
     }
+    if (info.kind == ModelPackKind::Qwen4_35B) {
+        out.kind = VerifiedModelKind::None;
+        out.model_label = info.display_name;
+        out.eligible = false;
+        out.layer_start = 4;
+        out.layer_end = 36;
+        return out;
+    }
     if (info.kind == ModelPackKind::UDIQ4XS) {
         out.kind = VerifiedModelKind::VerifiedUDIQ4XSNormal;
         out.model_label = info.display_name;
@@ -1160,16 +1186,279 @@ inline bool resolve_effective_cvec_config(const LauncherConfig& cfg,
     return true;
 }
 
+// Expected Control Vector geometry per recognized model family.
+struct ModelCvecExpectation {
+    uint64_t expected_dim = 0;  // 0 = unknown model (skip dimension match)
+    int n_layers = 0;           // 0 = unknown model (skip layer upper bound)
+    int default_start = 4;
+    int default_end = 44;
+};
+
+inline ModelCvecExpectation expected_cvec_for_pack(ModelPackKind kind) {
+    switch (kind) {
+        case ModelPackKind::Qwen4_35B:
+            return {2048, 40, 4, 36};
+        case ModelPackKind::UDIQ4XS:
+        case ModelPackKind::GSQRCOIQ3S:
+        case ModelPackKind::GyroMTQ20:
+            return {2560, 48, 4, 44};
+        default:
+            return {0, 0, 4, 44};
+    }
+}
+
+struct CvecGgufInspectResult {
+    bool ok = false;
+    std::string error;
+    std::string architecture;
+    int n_directions = 0;
+    int min_layer = -1;
+    int max_layer = -1;
+    uint64_t dim = 0;
+};
+
+// Lightweight, zero-dependency GGUF v2/v3 header validator for Control Vector files.
+// Verifies magic, general.architecture (when present), strict decimal direction.<l> names,
+// and strict 1D tensor shape [dim] before launching the engine.
+inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
+    CvecGgufInspectResult res;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        res.error = "Control Vector ファイルを開けません: " + wide_to_utf8(path.wstring());
+        return res;
+    }
+    auto rd_bytes = [&](void* dst, size_t n) -> bool {
+        return static_cast<bool>(ifs.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(n)));
+    };
+    auto rd_u32 = [&](uint32_t& out) -> bool {
+        uint8_t b[4];
+        if (!rd_bytes(b, 4)) return false;
+        out = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+              (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+        return true;
+    };
+    auto rd_u64 = [&](uint64_t& out) -> bool {
+        uint8_t b[8];
+        if (!rd_bytes(b, 8)) return false;
+        out = 0;
+        for (int i = 0; i < 8; ++i) out |= (static_cast<uint64_t>(b[i]) << (i * 8));
+        return true;
+    };
+    auto rd_str = [&](std::string& out) -> bool {
+        uint64_t len = 0;
+        if (!rd_u64(len) || len > (64ull * 1024ull * 1024ull)) return false;
+        out.resize(static_cast<size_t>(len));
+        return len == 0 || rd_bytes(out.data(), static_cast<size_t>(len));
+    };
+    auto skip_bytes = [&](uint64_t n) -> bool {
+        if (n == 0) return true;
+        ifs.seekg(static_cast<std::streamoff>(n), std::ios::cur);
+        return static_cast<bool>(ifs);
+    };
+    auto skip_val = [&](auto&& self, uint32_t vtype, int depth) -> bool {
+        if (depth > 4) return false;
+        switch (vtype) {
+            case 0: case 1: case 7: return skip_bytes(1);
+            case 2: case 3: return skip_bytes(2);
+            case 4: case 5: case 6: return skip_bytes(4);
+            case 10: case 11: case 12: return skip_bytes(8);
+            case 8: {
+                uint64_t len = 0;
+                return rd_u64(len) && len <= (64ull * 1024ull * 1024ull) && skip_bytes(len);
+            }
+            case 9: {
+                uint32_t et = 0;
+                uint64_t cnt = 0;
+                if (!rd_u32(et) || !rd_u64(cnt) || cnt > 1000000ull) return false;
+                for (uint64_t i = 0; i < cnt; ++i) {
+                    if (!self(self, et, depth + 1)) return false;
+                }
+                return true;
+            }
+            default: return false;
+        }
+    };
+
+    char magic[4] = {};
+    uint32_t version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!rd_bytes(magic, 4) || std::string_view(magic, 4) != "GGUF") {
+        res.error = "Control Vector ファイルが有効な GGUF 形式ではありません";
+        return res;
+    }
+    if (!rd_u32(version) || (version != 2 && version != 3)) {
+        res.error = "未対応の GGUF バージョンです (v" + std::to_string(version) + ")";
+        return res;
+    }
+    if (!rd_u64(n_tensors) || !rd_u64(n_kv) || n_tensors > 16384ull || n_kv > 16384ull) {
+        res.error = "Control Vector GGUF ヘッダのカウント値が不正です";
+        return res;
+    }
+
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        std::string key;
+        uint32_t vtype = 0;
+        if (!rd_str(key) || !rd_u32(vtype)) {
+            res.error = "Control Vector GGUF のメタデータ読取に失敗しました";
+            return res;
+        }
+        if (key == "general.architecture" && vtype == 8) {
+            if (!rd_str(res.architecture)) {
+                res.error = "general.architecture の読取に失敗しました";
+                return res;
+            }
+        } else {
+            if (!skip_val(skip_val, vtype, 0)) {
+                res.error = "Control Vector GGUF のメタデータ値スキップに失敗しました (" + key + ")";
+                return res;
+            }
+        }
+    }
+
+    if (!res.architecture.empty() && to_lower_ascii(res.architecture) != "controlvector") {
+        res.error = "Control Vector 用 GGUF ではありません (general.architecture=" + res.architecture + ")";
+        return res;
+    }
+
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+        std::string name;
+        uint32_t n_dims = 0;
+        if (!rd_str(name) || !rd_u32(n_dims) || n_dims == 0 || n_dims > 4) {
+            res.error = "Control Vector GGUF のテンソル定義が不正です";
+            return res;
+        }
+        uint64_t ne[4] = {0, 0, 0, 0};
+        for (uint32_t d = 0; d < n_dims; ++d) {
+            if (!rd_u64(ne[d])) {
+                res.error = "Control Vector GGUF のテンソル形状読取に失敗しました";
+                return res;
+            }
+        }
+        uint32_t gtype = 0;
+        uint64_t offset = 0;
+        if (!rd_u32(gtype) || !rd_u64(offset)) {
+            res.error = "Control Vector GGUF のテンソル末尾読取に失敗しました";
+            return res;
+        }
+        static constexpr std::string_view kPrefix = "direction.";
+        if (name.compare(0, kPrefix.size(), kPrefix) == 0) {
+            const std::string_view suf(name.data() + kPrefix.size(), name.size() - kPrefix.size());
+            if (suf.empty()) {
+                res.error = "不正なテンソル名です: " + name;
+                return res;
+            }
+            int layer = 0;
+            for (char ch : suf) {
+                if (ch < '0' || ch > '9') {
+                    res.error = "direction.<layer> の層番号が 10 進整数ではありません: " + name;
+                    return res;
+                }
+                layer = layer * 10 + (ch - '0');
+                if (layer > 10000) {
+                    res.error = "direction.<layer> の層番号が範囲外です: " + name;
+                    return res;
+                }
+            }
+            if (n_dims != 1 || ne[0] == 0) {
+                res.error = name + " は厳密な 1D ベクトルである必要があります (got " + std::to_string(n_dims) + "D)";
+                return res;
+            }
+            if (res.dim == 0) {
+                res.dim = ne[0];
+            } else if (res.dim != ne[0]) {
+                res.error = "direction テンソル間で次元が不統一です (" + std::to_string(res.dim) +
+                            " vs " + std::to_string(ne[0]) + " in " + name + ")";
+                return res;
+            }
+            if (res.n_directions == 0 || layer < res.min_layer) res.min_layer = layer;
+            if (res.n_directions == 0 || layer > res.max_layer) res.max_layer = layer;
+            ++res.n_directions;
+        }
+    }
+
+    if (res.n_directions == 0) {
+        res.error = "Control Vector GGUF に direction.<layer> テンソルが含まれていません";
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+// Validate Control Vector GGUF dimension & layer bounds against the active model pack before launch.
+inline bool validate_cvec_gguf_for_pack(const LauncherConfig& cfg,
+                                        const fs::path& root,
+                                        std::string* err_out = nullptr) {
+    if (!cfg.cvec_enabled || cfg.cvec_path.empty()) return true;
+
+    fs::path pdir;
+    if (!cfg.pack_dir.empty()) {
+        pdir = fs::path(utf8_to_wide(cfg.pack_dir));
+        if (!pdir.is_absolute()) {
+            fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+            if (!base.is_absolute()) base = root / base;
+            pdir = (base / pdir).lexically_normal();
+        }
+    }
+    const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
+    ModelCvecExpectation exp = expected_cvec_for_pack(pinfo.kind);
+    if (exp.expected_dim == 0 && name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)) {
+        exp = expected_cvec_for_pack(ModelPackKind::Qwen4_35B);
+    }
+
+    if (cfg.cvec_layer_start < 1 || cfg.cvec_layer_end < cfg.cvec_layer_start) {
+        if (err_out) {
+            *err_out = "Control Vector の適用層範囲が不正です (" +
+                       std::to_string(cfg.cvec_layer_start) + ".." + std::to_string(cfg.cvec_layer_end) + ")";
+        }
+        return false;
+    }
+    if (exp.n_layers > 0 && cfg.cvec_layer_start >= exp.n_layers) {
+        if (err_out) {
+            *err_out = "Control Vector の開始層 (" + std::to_string(cfg.cvec_layer_start) +
+                       ") が対象モデルの層範囲 (1.." + std::to_string(exp.n_layers - 1) +
+                       ", 推奨 " + std::to_string(exp.default_start) + ".." + std::to_string(exp.default_end) +
+                       ") を超えています";
+        }
+        return false;
+    }
+
+    fs::path cvp(utf8_to_wide(cfg.cvec_path));
+    if (!cvp.is_absolute()) {
+        fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+        if (!base.is_absolute()) base = root / base;
+        cvp = (base / cvp).lexically_normal();
+    }
+    std::error_code ec;
+    if (!fs::is_regular_file(cvp, ec)) {
+        if (err_out) *err_out = "Control Vector ファイルが見つかりません: " + cfg.cvec_path;
+        return false;
+    }
+    const CvecGgufInspectResult insp = inspect_cvec_gguf_header(cvp);
+    if (!insp.ok) {
+        if (err_out) *err_out = insp.error;
+        return false;
+    }
+    if (exp.expected_dim > 0 && insp.dim != exp.expected_dim) {
+        if (err_out) {
+            *err_out = "Control Vector の埋め込み次元がモデルと一致しません (モデル期待値: 1D [" +
+                       std::to_string(exp.expected_dim) + "], GGUF 実測: 1D [" +
+                       std::to_string(insp.dim) + "])";
+        }
+        return false;
+    }
+    return true;
+}
+
 // True if model_name is empty or one of the launcher's own auto-generated names (safe to overwrite).
 inline bool is_auto_managed_model_name(std::string_view name) {
     if (name.empty()) return true;
     const std::string low = to_lower_ascii(std::string(name));
     // "xe-strata-" is the pre-1.2.0 auto name: still recognized so old configs upgrade to "architec-*" on pack switch.
-    for (const char* pre : {"architec-", "xe-strata-", "qwen3.8-flash-next"}) {
+    for (const char* pre : {"architec-", "xe-strata-", "qwen3.8-flash-next", "qwen4-35b-a3b"}) {
         if (low.rfind(pre, 0) == 0) return true;
     }
     return low == "ud-iq4-xs" || low == "iq3-s" || low == "iq3-s43" || low == "gsq-rco-iq3-s" ||
-           low == "gyro-m" || low == "gyro-m-tq2-0" || low == "default";
+           low == "gyro-m" || low == "gyro-m-tq2-0" || low == "qwen4" || low == "qwen4-35b-a3b" || low == "default";
 }
 
 // Locate the single Gyro-M .gguf (the only .gguf in its model directory) under candidate model roots.
@@ -1237,6 +1526,7 @@ inline std::string infer_model_name_for_pack(const fs::path& pdir,
         wide_to_utf8(fs::path(utf8_to_wide(native_gguf)).filename().wstring()) + " " + shard0_name);
     auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
     if (name_is_gyro_m(combined)) return "architec-gyro-m";
+    if (name_is_qwen4_35b(combined)) return "architec-qwen4-35b-a3b";
     if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("ud-iq4-xs") || has("iq4_xs") || has("iq4-xs")) {
         if (name_is_abliterated(combined)) return "architec-ud-iq4-xs-abl";
         return "architec-ud-iq4-xs";
@@ -1372,6 +1662,36 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             cfg.expert_cache = "auto";
             changed = true;
             if (notes_out) notes_out->push_back("--expert-cache -> auto");
+        }
+        if (inferred == "architec-qwen4-35b-a3b") {
+            if (cfg.cvec_layer_end > 39) {
+                cfg.cvec_layer_end = 36;
+                changed = true;
+                if (notes_out) notes_out->push_back("cvec_layers -> 4..36 (Qwen4 40L)");
+            }
+            if (!cfg.exe.empty()) {
+                fs::path exep(utf8_to_wide(cfg.exe));
+                if (to_lower_ascii(wide_to_utf8(exep.filename().wstring())) == "architec.exe") {
+                    fs::path sib = exep.parent_path() / L"architec-q4.exe";
+                    fs::path probe = sib.is_absolute() ? sib : (root / sib);
+                    if (fs::is_regular_file(probe, ec)) {
+                        cfg.exe = wide_to_utf8(sib.wstring());
+                        changed = true;
+                        if (notes_out) notes_out->push_back("exe -> " + cfg.exe);
+                    }
+                }
+            }
+        } else if (!inferred.empty() && !cfg.exe.empty()) {
+            fs::path exep(utf8_to_wide(cfg.exe));
+            if (to_lower_ascii(wide_to_utf8(exep.filename().wstring())) == "architec-q4.exe") {
+                fs::path sib = exep.parent_path() / L"architec.exe";
+                fs::path probe = sib.is_absolute() ? sib : (root / sib);
+                if (fs::is_regular_file(probe, ec)) {
+                    cfg.exe = wide_to_utf8(sib.wstring());
+                    changed = true;
+                    if (notes_out) notes_out->push_back("exe -> " + cfg.exe);
+                }
+            }
         }
     }
     return changed;
