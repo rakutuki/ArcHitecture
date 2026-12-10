@@ -402,7 +402,9 @@ def audit(repo: pathlib.Path, sources_dir: pathlib.Path | None, binaries: list[p
         r = subprocess.run(["git", "-C", str(repo), "rev-list", "--count", "--all"], capture_output=True, text=True)
         if r.returncode == 0 and r.stdout.strip().isdigit():
             git_commits = int(r.stdout.strip())
-            if git_commits > 30:
+            # Original upstream fork had 2,000+ commits; 500 catches any accidental fork import while
+            # allowing normal multi-wave development history on ArcHitecture-core.
+            if git_commits > 500:
                 g10.append({"kind": "too_many_commits_possible_fork", "count": git_commits})
         # Plan A: mentions of XeStrata in commit messages are fine; only fork authors (%an) are flagged.
         r2 = subprocess.run(["git", "-C", str(repo), "log", "--format=%an", "--all"], capture_output=True, text=True)
