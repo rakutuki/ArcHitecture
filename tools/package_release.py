@@ -46,6 +46,7 @@ BUNDLE_FILES = (
     "docs/CLI.md", "docs/CLI.ja.md",
     "docs/BUILD.md", "docs/BUILD.ja.md",
     "docs/BENCHMARKS.md", "docs/BENCHMARKS.ja.md",
+    "docs/ARCHITECTURE.md", "docs/ARCHITECTURE.ja.md",
     "docs/USAGE_AND_BENCHMARKS.md",
 )
 SRC_EXCLUDE_DIRS = set(azd.SKIP_DIRS) | {"dist", ".venv", "venv", "data", "models"}
