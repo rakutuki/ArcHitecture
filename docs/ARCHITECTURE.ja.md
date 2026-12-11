@@ -44,6 +44,14 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 - **`commit_p1` 1×KV/GDN キャッシュ**: Pass 1（`pass=0`）のアンカー状態のみを確定させることで、文脈長に対する KV/GDN メモリ成長を **1.00×（32K→128K/252K の追加 KV 増加 `0 MiB`）** に抑え、B70 32 GB 上で 128K 時 `6,698 MiB`・252K 時 `4,944 MiB` の空き VRAM を確保します。
 - **動的 `Auto` Gear と MTP 並列検証窓の等価統合**: L27 の 4 ストリーム HC シンドローム閾値（`tau_p1=2.536153`, `tau_p2=2.607781`）に基づく 5 静的 SYCL サブグラフにより、平易なトークンは早期終了しつつ難問の思考ステップに計算量を集中させます（単発 **102.22 tok/s**・4 並列 **138.59 tok/s**・`high` 推論正答率 **50.0%** / 完答正答率 **92.3%**）。アンカー GDN/QSA 復元により MTP 並列検証窓（`W=1..8`）でも 1 トークン逐次デコードと数学的等価性を保ちます。
 
+### 2.5 `ArcHitecture-Small`（Core Ultra 200V / 32 GB UMA 向け 3 層ゼロコピー 1× 経路）
+`architec-q4.exe` が `ext_oneapi_is_integrated_gpu` により統合 GPU を自動検出すると（`own/q4/runtime/q4_uma_policy_q4.hpp`、Kill-Switch `ARCHI_UMA_DISABLE=1`、離散 GPU では 100% 非活性）、32 GB LPDDR5X UMA 機（Intel Core Ultra 7 258V / Arc 140V 16 GB）向けの 3 層ゼロページキャッシュ階層を有効化します：
+- **Windows WDDM 実効レジデンシ予算制御と自動ポリシー**: Windows WDDM の合計 GPU USM 天井（`total_phys/2 + 1024 MiB`、オーバーライド `ARCHI_UMA_WDDM_CAP_MIB`）と OS 空き物理 RAM `>= 3.0 GiB` の双方を厳守し、SYCL Graph 窓最小化（`--spec 4 --suffix-draft 0 --lookup-chain 0`）、CPU スレッド上限（`--pool-workers 3` による GPU 帯域餓死防止）、および `--pcie-frac 1.00` を自動適用します。
+- **L1（`usm_host` Direct I/O 1× スラブ）**: 2 GiB 分割・4 KiB アラインの `usm_host` スラブ（`engine_q4/core/expert_cache_q4.cpp`）へ 4 スレッド `FILE_FLAG_NO_BUFFERING` で `experts.bin` を直接ロードし（`own/q4/memory/q4_uma_direct_loader.hpp`, `2,980–3,006 MB/s`, OS ファイルキャッシュ二重保持 0 B）、ゼロコピースラブ有効時は `trim_ws` を抑止して Standby 退避を防ぎます。
+- **L2（WDDM 枠外・有界 Victim/LRU RAM キャッシュ）**: WDDM GPU 上限を消費しない通常プロセス RAM 内に最大 `2,048 MiB`（OS 空き `>= 3.5 GiB` 維持で動的縮小、`ARCHI_UMA_L2_MIB` 調整可）の Victim/LRU キャッシュを保持し、L1 退避エキスパートを即座に保護します。
+- **L3（`OVERLAPPED` NVMe Direct I/O ＋ `MapViewOfFile` ゼロ化ラッパー）**: 一括事前引数検証および `CancelIoEx`＋`GetOverlappedResult` 完全ドレインを備えた `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` 並列読込と `UmaDirectPrefillSource` / `UmaDirectDecodeSource` により、本線 `engine/` に 1 行も触れず推論中 WorkingSet 膨張を **`0.00 GiB`** に抑えます。
+- **頻度校正 `draft_vocab`（`tools/make_draft_vocab.py` ＋ `--draft-vocab PATH|off`）**: 純 Python 標準ライブラリで GGUF の GPT-2 バイトレベル BPE を逆変換し、特殊トークン・バイト断片・日本語かな/句読点（`5,684/5,684`）・JIS CP932 単漢字（`3,773/3,773`）を 100% 保護した 32K サブセット（`52.5 MiB`, `7.58×` 圧縮）を生成します。GPU `gather_rows` 実行前にホスト側で `O(N)` の範囲・重複検証を行い、無効時は 0-ULP・追加 VRAM 0 B を維持します。
+
 ## 3. 任意のランタイム制御（OFF 時オーバーヘッド 0）
 
 すべてのランタイム制御は **既定 OFF** であり、無効時は **0-ULP 完全一致** および **追加常駐 VRAM `0 B`** を保証します：
@@ -59,7 +67,7 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 - `include_q4/`, `own/q4/`, `engine_q4/`: `Qwen4-35B-A3B`（`architec-q4.exe`）専用オーバーレイ（ソースツリー内の `docs/Q4_ISOLATION_INVENTORY.md` 参照）。
 - `assets/`: 100% 自作 MIT のベクターアイコンマスター（`icon_master.svg`, `favicon.svg`）。
 - `docs/`: 日英ユーザーガイド、CLI リファレンス、ビルド手順、実測ベンチマーク、技術詳細ドキュメント。
-- `tests/`: 自己完結型 C++/SYCL（CTest `43` 件）および Python（`pytest` `355` 件以上）テストスイート。
-- `tools/`: 20 ゲート準拠・ISA 監査（`audit_zero_deps.py`, `audit_avx512_isa.py`）、モデル変換・導入（`build_pack.py`, `prepare_model.py`）、決定論 `.ico` 生成（`generate_launcher_icon.py`）、再現可能リリース梱包（`package_release.py`）。
+- `tests/`: 自己完結型 C++/SYCL（CTest `44` 件）および Python（`pytest` `135` 件以上）テストスイート。
+- `tools/`: 20 ゲート準拠・ISA 監査（`audit_zero_deps.py`, `audit_avx512_isa.py`）、モデル変換・導入（`build_pack.py`, `prepare_model.py`）、頻度校正 `draft_vocab` 生成（`make_draft_vocab.py`）、決定論 `.ico` 生成（`generate_launcher_icon.py`）、再現可能リリース梱包（`package_release.py`）。
 
 関連ドキュメント：[README.ja.md](../README.ja.md) | [GUI 説明書](GUI.ja.md) | [CLI 説明書・コマンドリスト](CLI.ja.md) | [ビルド手順](BUILD.ja.md) | [ベンチマーク結果](BENCHMARKS.ja.md)

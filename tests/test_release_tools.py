@@ -420,9 +420,28 @@ def test_package_rejects_dummy_dll_in_build_dir(tmp_path, monkeypatch, capsys):
 
 # ---------------------------------------------------------------- Plan A (dual license) additions
 def test_bundle_files_include_lgpl_distribution_files():
-    for f in ("COPYING", "COPYING.LESSER", "NOTICE"):
+    for f in ("COPYING", "COPYING.LESSER", "NOTICE",
+              "tools/make_draft_vocab.py", "docs/ARCHITECTURE.md", "docs/ARCHITECTURE.ja.md"):
         assert f in pr.BUNDLE_FILES
     assert pr.RELEASE_LICENSE == "LGPL-3.0-or-later AND MIT"
+
+
+def test_binary_bundle_zip_includes_make_draft_vocab_and_architecture_docs(tmp_path, monkeypatch):
+    import zipfile as _zf
+    repo_root = Path(__file__).resolve().parents[1]
+    build = tmp_path / "build"
+    build.mkdir()
+    for exe in pr.REQUIRED_BINARIES:
+        (build / exe).write_bytes(b"MZ" + b"\x00" * 64)
+    (build / "BUILD.json").write_text('{"version":"v1.6.0-test"}\n', encoding="utf-8")
+    monkeypatch.setattr(pr.azd, "parse_pe_imports", lambda _p: ["KERNEL32.dll"])
+    entries, _meta = pr.collect_bundle(repo_root, build)
+    bundle_zip = tmp_path / f"ArcHitecture-core-v1.6.0-test-{pr.DEFAULT_TARGET_ARCH}.zip"
+    pr.write_zip(bundle_zip, entries, exec_prefixes=("bin/",))
+    with _zf.ZipFile(bundle_zip, "r") as zf:
+        names = set(zf.namelist())
+    for rel in ("tools/make_draft_vocab.py", "docs/ARCHITECTURE.md", "docs/ARCHITECTURE.ja.md"):
+        assert rel in names, f"missing {rel} in binary bundle"
 
 
 def test_allowed_public_handle_does_not_whitelist_local_paths(tmp_path):
@@ -826,7 +845,9 @@ def test_qwen4_catalog_entry():
         "unsloth/Qwen4-35B-A3B-GGUF", "mmproj-BF16.gguf", 902822144, "mmproj-Qwen4-35B-A3B-Q8_0.gguf")
     for k, v in pm.MODEL_CATALOG.items():
         assert "vram_gib" in v and "engine_family" in v
-        if k != Q4:
+        if k in (Q4, "qwen4-35b-a3b-iq4-xs"):
+            assert v["engine_family"] == "qwen4-35b-a3b" and not v.get("download_only_preview")
+        else:
             assert v["engine_family"] == "qwen3.8-flash-next" and not v.get("download_only_preview")
             assert "mmproj_rel" not in v  # keep the shared MMPROJ_REL / MMPROJ_Q8_NAME
 
@@ -1077,14 +1098,30 @@ def test_arc_b_gpu_presets_and_vram_auto(tmp_path, capsys, alias, canon, budget,
     assert "b570-10gb" in out and "pro-b70-32gb" in out and "arc-140v-uma-32gb" in out
 
 
-def test_wave6_uma_preset_and_draft_vocab_tool(tmp_path):
-    # Wave 6 Stage S1-3: Core Ultra 200V / Arc 140V 32GB UMA preset
+def test_wave6_uma_preset_and_draft_vocab_tool(tmp_path, monkeypatch):
+    # Wave 6 Stage S1-3 + P1-2: Core Ultra 200V / Arc 140V 32GB UMA preset & qwen4-35b-a3b-iq4-xs catalog
     for al in ("arc-140v-uma-32gb", "arc-140v", "140v", "258v", "small"):
         assert pm.normalize_gpu_preset(al) == "arc-140v-uma-32gb"
+    for mal in ("qwen4-35b-a3b-iq4-xs", "qwen4_35b_a3b_iq4_xs", "qwen4-iq4-xs", "qwen4-small", "archi-small"):
+        assert pm.normalize_model_id(mal) == "qwen4-35b-a3b-iq4-xs"
+    sp = pm.MODEL_CATALOG["qwen4-35b-a3b-iq4-xs"]
+    assert sp["shards"] == [
+        ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20516282464),
+        ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", 11520258240),
+    ]
+    assert sp["pack_shards"] == [0] and sp["native"] == 0 and sp["ple"] == 1
+    assert sp["max_context"] == 32768 and sp["engine_family"] == "qwen4-35b-a3b"
+    assert pm.GPU_PRESETS["arc-140v-uma-32gb"]["recommended_model"] == "qwen4-35b-a3b-iq4-xs"
+    assert pm.normalize_model_id_strict(None, gpu_preset="arc-140v-uma-32gb") == "qwen4-35b-a3b-iq4-xs"
+    assert pm.normalize_model_id_strict("auto", gpu_preset="arc-140v-uma-32gb") == "qwen4-35b-a3b-iq4-xs"
+    assert pm.normalize_model_id_strict("qwen4-35b-a3b", gpu_preset="arc-140v-uma-32gb") == "qwen4-35b-a3b"
+
     dv_file = tmp_path / "data" / "draft_vocab_ja_32768.bin"
     dv_file.parent.mkdir(parents=True, exist_ok=True)
     dv_file.write_bytes(b"\x00" * 16)
     cfg = pm.make_config(str(tmp_path), True, "auto", gpu_preset="arc-140v-uma-32gb", draft_vocab=str(dv_file))
+    assert cfg["model_name"] == "architec-qwen4-35b-a3b-small"
+    assert _arg(cfg, "--pack") == "data/packs/qwen4_35b_a3b_ud_iq4_xs"
     assert _arg(cfg, "--ple-io") == "direct"
     assert _arg(cfg, "--mtp") == "auto"
     assert _arg(cfg, "--batch") == "0"
@@ -1093,6 +1130,14 @@ def test_wave6_uma_preset_and_draft_vocab_tool(tmp_path):
     assert _arg(cfg, "--max-context") == "32768"
     assert "--vram-budget-mib" not in cfg["args"]
     assert _arg(cfg, "--draft-vocab") == "data/draft_vocab_ja_32768.bin"
+
+    # CLI --gpu-preset without --model selects preset's recommended_model; explicit --model wins
+    assert pm.main(["--root", str(tmp_path), "--gpu-preset", "arc-140v-uma-32gb", "--write-config-only"]) == 0
+    cfg_p = json.loads((tmp_path / "config" / "architec.json").read_text(encoding="utf-8"))
+    assert cfg_p["model_name"] == "architec-qwen4-35b-a3b-small"
+    assert pm.main(["--root", str(tmp_path), "--gpu-preset", "arc-140v-uma-32gb", "--model", "qwen4-35b-a3b", "--write-config-only"]) == 0
+    cfg_exp = json.loads((tmp_path / "config" / "architec.json").read_text(encoding="utf-8"))
+    assert cfg_exp["model_name"] == "architec-qwen4-35b-a3b"
 
     # Synthetic GGUF test for tools/make_draft_vocab.py (stdlib only, JA kana/JIS protection)
     import importlib.util, struct as _st
@@ -1131,6 +1176,34 @@ def test_wave6_uma_preset_and_draft_vocab_tool(tmp_path):
     # Special token (12), JA kana (4,5,6,7), and JIS single kanji (8,9,10) must all be preserved
     for must_id in (4, 5, 6, 7, 8, 9, 10, 12):
         assert must_id in ids
+
+    # P1-2: Full UMA prepare auto-generates data/draft_vocab_ja_32768.bin and wires --draft-vocab (unless --draft-vocab off)
+    uma_root = tmp_path / "uma_full"
+    dv_calls = []
+    monkeypatch.setattr(pm, "download", lambda *a, **k: None)
+    monkeypatch.setattr(pm, "space_report", lambda *a, **k: (10 ** 15, 0, 0))
+    import build_pack
+    monkeypatch.setattr(build_pack, "build_pack", lambda *a, **k: {})
+    monkeypatch.setattr(build_pack, "write_initial_expert_profile", lambda *a, **k: 0)
+    monkeypatch.setattr(build_pack, "convert_mmproj_to_q8_0", lambda *a, **k: {})
+    import make_draft_vocab as mdv_mod
+    def fake_mdv_main(argv=None):
+        dv_calls.append(list(argv or []))
+        out_idx = argv.index("--out") + 1
+        Path(argv[out_idx]).parent.mkdir(parents=True, exist_ok=True)
+        Path(argv[out_idx]).write_bytes(b"\x00" * 16)
+        return 0
+    monkeypatch.setattr(mdv_mod, "main", fake_mdv_main)
+    assert pm.main(["--root", str(uma_root), "--gpu-preset", "arc-140v-uma-32gb", "--no-vision"]) == 0
+    assert len(dv_calls) == 1 and "--size" in dv_calls[0] and "32768" in dv_calls[0]
+    cfg_auto = json.loads((uma_root / "config" / "architec.json").read_text(encoding="utf-8"))
+    assert _arg(cfg_auto, "--draft-vocab") == "data/draft_vocab_ja_32768.bin"
+
+    dv_calls.clear()
+    assert pm.main(["--root", str(uma_root), "--gpu-preset", "arc-140v-uma-32gb", "--no-vision", "--draft-vocab", "off"]) == 0
+    assert dv_calls == []
+    cfg_off = json.loads((uma_root / "config" / "architec.json").read_text(encoding="utf-8"))
+    assert _arg(cfg_off, "--draft-vocab") == "off"
 
 
 # ---------------------------------------------------------------- Wave 5b: Adaptive Looped sidecar (--loop-adapter)

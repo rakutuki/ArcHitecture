@@ -1379,14 +1379,16 @@ void test_c2_conversation_id_and_json() {
 // ---------------------------------------------------------------- Wave 2-C2: model onboarding
 void test_c2_onboarding_catalog_and_disk() {
     const auto cat = get_model_onboarding_catalog();
-    CHECK(cat.size() == 5);
-    if (cat.size() == 5) {
+    CHECK(cat.size() == 6);
+    if (cat.size() == 6) {
         CHECK(cat[0].id == "auto" && cat[1].id == "ud-iq4-xs" && cat[2].id == "iq3-s");
-        CHECK(cat[3].id == "gyro-m" && cat[4].id == "qwen4-35b-a3b");
+        CHECK(cat[3].id == "gyro-m" && cat[4].id == "qwen4-35b-a3b" && cat[5].id == "qwen4-35b-a3b-iq4-xs");
         CHECK(cat[0].label == "自動推奨 (auto)");
         CHECK(cat[1].label.find("UD-IQ4_XS") == 0 && cat[1].label.find("87.2 GiB") != std::string::npos);
         CHECK(cat[4].label.find("Qwen4-35B-A3B") == 0 && cat[4].label.find("ArcHitecture-F") != std::string::npos);
+        CHECK(cat[5].label.find("Qwen4-35B-A3B") == 0 && cat[5].label.find("ArcHitecture-Small") != std::string::npos);
         CHECK(cat[1].ram_gib == 64 && cat[3].ram_gib == 32 && cat[4].ram_gib == 32 && cat[4].vram_gib == 10);
+        CHECK(cat[5].ram_gib == 32 && cat[5].vram_gib == 16);
         for (size_t i = 0; i < cat.size(); ++i) {
             CHECK(!cat[i].preview_only);
             if (i > 0) CHECK(cat[i].download_gib > 0.0 && cat[i].total_need_gib > cat[i].download_gib);
@@ -1395,6 +1397,9 @@ void test_c2_onboarding_catalog_and_disk() {
         CHECK(std::fabs(cat[4].download_gib - 44.1) < 0.1);
         CHECK(std::fabs(cat[4].total_need_gib - 67.1) < 0.1);
         CHECK(cat[4].label.find("UD-Q4_K_XL + engram-Q8_0") != std::string::npos);
+        // Qwen4-Small: UD-IQ4_XS shard1 20516282464 + shard2 11520258240 + mmproj 902822144 bytes ~= 30.7 GiB
+        CHECK(std::fabs(cat[5].download_gib - 30.7) < 0.1);
+        CHECK(std::fabs(cat[5].total_need_gib - 49.1) < 0.1);
     }
     for (const auto& sp : cat) CHECK(is_known_onboarding_model_id(sp.id));
     CHECK(!is_known_onboarding_model_id("bogus"));
@@ -1650,7 +1655,7 @@ void test_v140_arc_b_gpu_presets() {
     CHECK(presets[2].id == "pro-b50-16gb" && presets[2].recommended_vram_budget_mib == 15360);
     CHECK(presets[3].id == "pro-b60-24gb" && presets[3].recommended_vram_budget_mib == 23552);
     CHECK(presets[6].id == "arc-140v-uma-32gb" && presets[6].recommended_max_context == 32768 &&
-          presets[6].recommended_vram_budget_mib == 0 && presets[6].recommended_model == "qwen4-35b-a3b");
+          presets[6].recommended_vram_budget_mib == 0 && presets[6].recommended_model == "qwen4-35b-a3b-iq4-xs");
     CHECK(recommend_arc_b_preset(10.0, 32.0).recommended_model == "qwen4-35b-a3b");
     CHECK(recommend_arc_b_preset(16.0, 64.0).recommended_model == "qwen4-35b-a3b");
     CHECK(recommend_arc_b_preset(32.0, 64.0).recommended_model == "ud-iq4-xs");
@@ -1661,7 +1666,13 @@ void test_v140_arc_b_gpu_presets() {
     CHECK(!is_igpu_uma_adapter_name("Intel(R) Arc(TM) Pro B70 Graphics"));
     CHECK(!is_igpu_uma_adapter_name("Intel(R) Arc(TM) B580 Graphics"));
     const auto uma_rec = recommend_arc_b_preset(16.0, 32.0, /*is_igpu_uma=*/true);
-    CHECK(uma_rec.id == "arc-140v-uma-32gb" && uma_rec.recommended_max_context == 32768);
+    CHECK(uma_rec.id == "arc-140v-uma-32gb" && uma_rec.recommended_max_context == 32768 &&
+          uma_rec.recommended_model == "qwen4-35b-a3b-iq4-xs");
+    EnvironmentStatus dummy_env;
+    dummy_env.python_exe = fs::path(L"python");
+    const std::string small_cmd = build_prepare_model_command(dummy_env, fs::path(L"C:\\archi"), "qwen4-35b-a3b-iq4-xs", false, true);
+    CHECK(small_cmd.find("--model qwen4-35b-a3b-iq4-xs") != std::string::npos &&
+          small_cmd.find("--loop-adapter") != std::string::npos);
     // Backward-compatible 2-arg call + new 3-arg VRAM-aware call
     CHECK(resolve_onboarding_model_id("auto", 64.0) == "ud-iq4-xs");
     CHECK(resolve_onboarding_model_id("auto", 32.0) == "gyro-m");

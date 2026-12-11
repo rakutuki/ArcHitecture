@@ -141,4 +141,32 @@ MTP の VRAM 増分はわずか **`+682 MiB`**（B70 空き `7,737 MiB`・全 `1
   - **`Batch4` R2**：**`+3.43%`**（`138.59 tok/s`）
   - `T=1` パリティ：**0-ULP 完全一致**、`ContractionOff 13/275`（増 0）、32K→128K `commit_p1` KV 増分：**`0 MiB`**。
 
+---
+
+## 6. `ArcHitecture-Small`（Core Ultra 7 258V / 32 GB UMA / Arc 140V 16 GB, v1.6.0）
+
+**Intel Core Ultra 7 258V**（8C/8T Lunar Lake, AVX2+AVX-VNNI, 物理 RAM 31.52 GiB LPDDR5X-8533 UMA, Intel Arc 140V 16 GB iGPU, Driver `32.0.101.9150`, Windows 11 24H2）上で **`Qwen4-35B-A3B UD-IQ4_XS` ＋ 同梱 `engram-IQ4_NL`**（`--max-context 32768`, ゼロフラグ 3 層 UMA ポリシー）を直接実測した結果です：
+
+### 6.1 PL2 バースト枠 vs PL1 17W 定常枠 スループット ＆ メモリ安定性
+
+| 動作領域 / モード | 起動時間 | 空き RAM（`avail_phys`） | 推論中 WS 膨張 | 実測速度 | 備考 |
+|---|---:|---:|---:|---|---|
+| **PL2 バースト（`A1_full` 冷間起動）** | `7.4–10.2 s` | `3.78–3.87 GiB` | `0.00 GiB` | **ピーク `31.2 tok/s`**（純 decode / wall **`30.64 tok/s`**） | ゼロフラグ 3 層 UMA（L1 `usm_host` `7,599` 枠＋L2 非 WDDM `2 GiB`） |
+| **PL2 5 連連続（E2E 初回）** | `8.67 s` | `3.08–3.12 GiB` | `0.00 GiB` | **純 decode `28.2–31.6 tok/s`**（wall `26.07–28.71`） | 実効 L1 ヒット率 **99.3%**、`draft_vocab 32K` ＋ Vision 常駐 |
+| **PL1 17W 定常 5 連（E2E 2 回目）** | `8.17 s` | `3.33–3.38 GiB` | `0.00 GiB` | **wall `18.93 -> 20.35 tok/s`**（熱ダレ 0%） | 直後の 6,400 tok 連続生成も完走（`word4=98.95%`, `line4=100.00%`, `win32=99.84%`, `min_avail=3.17 GiB`） |
+| **MTP OFF 対照：UMA ON vs `ARCHI_UMA_DISABLE=1`** | `8.64 s` vs `10.75 s` | **`4.06–4.17 GiB`** vs `4.21->1.32 GiB` | `0.00 GiB` | **`16.43` vs `12.48 tok/s`（`+31.7%`）** | MTP 無効でも 3 層 Direct I/O＋L2 の高速化・省メモリを実証 |
+| **64K コンテキスト（`UD-IQ4_XS` + `IQ4_NL`）** | `8.14 s` | `3.87–3.94 GiB` | `0.00 GiB` | `17.37–19.47 tok/s`（r2 PL1） | WS `19.13 GiB` 固定 |
+| **`UD-Q4_K_XL`（19.9 GiB, 16K）** | `9.20 s` | `3.68–3.78 GiB` | `0.00 GiB` | `16.21–19.41 tok/s`（r2 PL1） | 完全安定（v1.6.0 以前はメモリ枯渇） |
+
+### 6.2 頻度校正 `draft_vocab`（258V PL1 17W 定常 ABBA）
+
+| 語彙サブセット | ドラフト Head 容量 | `code_py r2` (wall) | `ja_exp r2` (wall / 受理率) | `algo_cpp r2` (wall) | r2 平均 (wall) |
+|---|---:|---:|---:|---:|---:|
+| フル `248,320`（`A2_full`） | `397.9 MiB`（`1.00×`） | `21.17 tok/s` | `17.24 tok/s`（`61.5%`） | `18.07 tok/s` | `18.83 tok/s` |
+| **`32,768`（`B1_32k`, UMA 推奨）** | **`52.5 MiB`（`7.58×`）** | **`22.26 tok/s`（`+5.1%`）** | **`18.61 tok/s`（`+7.9%`, `64.6%`）** | **`18.94 tok/s`（`+4.8%`）** | **`19.94 tok/s`（`+5.9%`）** |
+| `16,384`（`C1_16k`） | `26.2 MiB`（`15.16×`） | `19.22 tok/s` | **`22.22 tok/s`（`+28.9%`, `73.7%`）** | `18.01 tok/s` | `19.82 tok/s`（`+5.3%`） |
+
+- **258V フル E2E（全 PASS）**：API 契約（`/health`, `/v1/models`, `/metrics`）、日本語純度（`--lang-guard auto --top-nsigma 1.2`, 非 JIS/ハングル/`U+FFFD` 0 件）、厳格 `json_schema`、実画像 Vision（`architec-vision.exe`, `7.51 s`）、5 連サーマル安定、6,400 トークン崩壊防止（`word4=98.95%`, `line4=100.00%`, `win32=99.84%`, `min_avail=3.17 GiB`）。
+- **Desktop Arc Pro B70 非退行**：dGPU UMA 非活性（`0`）、MTP OFF **3/3 0-ULP 完全一致**（`prod == new == --draft-vocab off`）、Solo `127.73 -> 125.54 tok/s`（`VRAM 空き +1 MiB`）、Batch4 R2 `208.45 -> 207.60 tok/s`（`-0.41%`, `zero_doorbell=True`）、および `architec.exe`・`architec-q4.exe` 双方の SPIR-V 1 バイト完全一致を確認。
+
 関連ドキュメント：[GUI 説明書](GUI.ja.md) | [CLI 説明書・コマンドリスト](CLI.ja.md) | [ビルド手順](BUILD.ja.md)

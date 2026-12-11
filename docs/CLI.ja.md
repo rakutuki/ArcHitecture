@@ -70,14 +70,15 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | **Vision** | `--vision` | `--serve` モードでマルチモーダル埋め込み入力を有効化 |
 | **計測・診断** | `--stats`, `--stage-timing`, `--hw-bench`, `--kernel-bench`, `--no-capture` | 性能計測・プロファイリング用フラグ |
 
-### 3.2 `architec-q4.exe` 専用オプション（`ArcHitecture-F` / `F-loop`）
+### 3.2 `architec-q4.exe` 専用オプション（`ArcHitecture-F` / `F-loop` / `Small`）
 
 | フラグ | 既定値 / 選択肢 | 説明 |
 |---|---|---|
-| `--ple-io <direct\|mmap>` | `direct` | 20B 単独 `engram-Q8_0.gguf_file` に対する非バッファ SSD 直接読込（常駐 WS 約 `1.5 GiB` に抑制） |
+| `--ple-io <direct\|mmap>` | `direct` | 単独または同梱 Engram PLE テーブルに対する非バッファ SSD 直接読込（常駐 WS を最小化） |
 | `--vram-budget-mib <M>` | *(自動)* | 連続 VRAM 上限（MiB）。例：10 GB Arc B570 向け `9728`、12 GB Arc B580 向け `11776` |
 | `--batch <auto\|0\|1..8>` | `auto` | マルチスロット並列実行（`0` は 1 スロット逐次強制、`auto` は B70 32 GB で 64K 時 4 並列・128K 時 3 並列を自動承認し 10 GB では自動で 1 スロットへ安全縮退） |
 | `--batch-mtp` / `--no-batch-mtp` | 有効 | マルチスロット並列時の内蔵 MTP 有効／無効切替 |
+| `--draft-vocab <path\|off>` | *(dGPU 既定 off / UMA は `32K` 推奨)* | 頻度校正 MTP ドラフト語彙サブセット（`tools/make_draft_vocab.py` で生成；GPU ロード前にホスト側で全 ID 範囲・重複検証、`off`/`none`/`0` で 0-ULP フル語彙維持） |
 | `--top-nsigma <val>` | `-1.0`（OFF） | 生ロジット標準偏差に基づく Top-$n\sigma$ 切り捨て（高温 `T=1.0` 思考＋`--lang-guard auto` 時は `1.2` 推奨） |
 | `--loop-adapter <path>` | *(なし)* | `loop_sidecar.safetensors`（`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`）を指定し `ArcHitecture-F-loop` を有効化 |
 | `--loop-mode <off\|auto\|fixed>` | `auto`（`--loop-adapter` 未指定時は実効 `off`） | Adaptive Looped 動作モード（`auto` = 適応 1〜3 パス `Auto` Gear / `fixed` = `--loop-passes` 固定） |
@@ -109,12 +110,15 @@ python tools\prepare_model.py --list-models
 python tools\prepare_model.py --list-gpu-presets
 python tools\prepare_model.py --model qwen4-35b-a3b --gpu-preset pro-b70-32gb
 python tools\prepare_model.py --model qwen4-35b-a3b --loop-adapter
+python tools\prepare_model.py --gpu-preset arc-140v-uma-32gb
+python tools\make_draft_vocab.py --gguf data\models\qwen4_35b_a3b_ud_iq4_xs\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out data\draft_vocab_ja_32768.bin --size 32768
 python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 ```
 
 | スクリプト | 主なフラグ | 用途 |
 |---|---|---|
-| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb}`, `--loop-adapter`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | モデルシャード取得（レジューム対応）・エキスパートパック変換・`mmproj` の `Q8_0` 変換・任意 `F-loop` アダプタ取得・`config\architec.json` 生成 |
+| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}`（エイリアス：`arc-140v`, `140v`, `258v`, `core-ultra-200v`, `uma-32gb`, `small`）, `--draft-vocab <path\|off>`, `--loop-adapter`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | モデルシャード取得（レジューム対応）・エキスパートパック変換・`mmproj` の `Q8_0` 変換・UMA プリセット時の `data/draft_vocab_ja_32768.bin` 自動生成・任意 `F-loop` アダプタ取得・`config\architec.json` 生成 |
+| `tools/make_draft_vocab.py` | `--gguf <path>`, `--out <bin>`, `--size <N>`（既定 `32768`）, `--profile {ja-code-en,ja-heavy,en-code}`, `--corpus <files...>`, `--stats-json <path>` | 純 Python 標準ライブラリで GGUF v2/v3 から特殊トークン・バイト・日本語かな・JIS CP932 単漢字を 100% 保護した頻度校正 `draft_vocab` を生成 |
 | `tools/build_pack.py` | `--layers <N>`, `--experts <N>` | GGUF の MoE エキスパート重みを `experts.bin` 形式へ変換 |
 | `tools/audit_zero_deps.py` | `--repo <dir>`, `--binary <exe>...`, `--json-out <file>`, `--archive-mode` | 20 ゲートゼロ外部依存・ライセンス・由来タグ・PII・PE Imports 監査 |
 | `tools/audit_avx512_isa.py` | `--build-dir <dir>` | 汎用 `x86-64-v3` オブジェクト群への AVX-512 命令混入 `0 件` 検証 |
@@ -172,6 +176,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `ARCHI_CVEC_ENABLE=0` | Runtime Control Vector の読込・実行を強制無効化する Kill-Switch |
 | `ARCHI_VRAM_BUDGET_MIB=<M>` | `architec-q4.exe` の連続 VRAM 上限（MiB） |
 | `ARCHI_MTP_DISABLE=1` | `architec-q4.exe` の内蔵 `blk.40` MTP を強制無効化 |
+| `ARCHI_MTP_DRAFT_VOCAB=<path\|off>` | `--draft-vocab` の環境変数指定（`off`/`none`/`0` で無効化；明示指定時の不正パスはエラー停止） |
+| `ARCHI_UMA_DISABLE=1` | `ArcHitecture-Small` の iGPU UMA 自動ポリシーを強制無効化する Kill-Switch（従来 dGPU 経路へ復帰） |
+| `ARCHI_UMA_WDDM_CAP_MIB=<M>` / `ARCHI_UMA_L2_MIB=<M>` | Windows WDDM GPU レジデンシ上限（`0` で解除）／WDDM 枠外 L2 Victim/LRU キャッシュ容量（既定最大 `2048 MiB`）の上書き |
 | `ARCHI_BATCH_DISABLE=1` | マルチスロット並列を強制無効化（単一スロット化） |
 | `ARCHITEC_DISABLE_LOOP=1` | Adaptive Looped（`F-loop`）実行を強制無効化する Kill-Switch |
 | `ARCHITEC_DISABLE_LOOP_FUSION=1` | Step 5b-Opt 融合 `rms_blend` エピローグを無効化（診断用） |

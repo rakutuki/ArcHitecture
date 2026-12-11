@@ -816,6 +816,8 @@ inline std::vector<ModelOnboardingSpec> get_model_onboarding_catalog() {
         {"gyro-m", "Gyro-M TQ2_0 (32GB ArcHitecture-L / 約85.6 GiB)", 32, 32, 86.5, 120.9, false},
         {"qwen4-35b-a3b", "Qwen4-35B-A3B UD-Q4_K_XL + engram-Q8_0 (ArcHitecture-F / 32GB+10GB VRAM / 約44.1 GiB)", 32, 10,
          44.1, 67.1, false},
+        {"qwen4-35b-a3b-iq4-xs", "Qwen4-35B-A3B UD-IQ4_XS (ArcHitecture-Small / 32GB UMA / 約30.7 GiB)", 32, 16,
+         30.7, 49.1, false},
     };
 }
 
@@ -856,7 +858,7 @@ inline std::vector<GpuVramBandPreset> get_arc_b_gpu_presets() {
         {"pro-b65-32gb", "Intel Arc Pro B65 (32 GB VRAM)", 32, 0, 262144, 4, true, "ud-iq4-xs"},
         {"pro-b70-32gb", "Intel Arc Pro B70 (32 GB VRAM)", 32, 0, 262144, 4, true, "ud-iq4-xs"},
         {"arc-140v-uma-32gb", "Intel Arc 140V (Core Ultra 200V / 32 GB UMA, ArcHitecture-Small)", 16, 0, 32768, 0, true,
-         "qwen4-35b-a3b"},
+         "qwen4-35b-a3b-iq4-xs"},
     };
 }
 
@@ -949,7 +951,7 @@ inline std::string build_prepare_model_command(const EnvironmentStatus& env, con
     std::vector<std::wstring> argv = {py, (root / L"tools" / L"prepare_model.py").wstring(), L"--root", root.wstring(),
                                       L"--model", utf8_to_wide(model_id)};
     if (no_vision) argv.push_back(L"--no-vision");
-    if (with_loop_adapter && model_id == "qwen4-35b-a3b") argv.push_back(L"--loop-adapter");
+    if (with_loop_adapter && (model_id == "qwen4-35b-a3b" || model_id == "qwen4-35b-a3b-iq4-xs")) argv.push_back(L"--loop-adapter");
     return wide_to_utf8(join_win_cmdline(argv));
 }
 

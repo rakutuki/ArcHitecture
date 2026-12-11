@@ -70,14 +70,15 @@ Both binaries share the core CLI contract; `architec-q4.exe` adds Qwen4-specific
 | **Vision** | `--vision` | Enable multimodal embedding input channel in `--serve` mode |
 | **Diagnostics** | `--stats`, `--stage-timing`, `--hw-bench`, `--kernel-bench`, `--no-capture` | Performance / profiling diagnostics |
 
-### 3.2 `architec-q4.exe` Exclusive Flags (`ArcHitecture-F` & `ArcHitecture-F-loop`)
+### 3.2 `architec-q4.exe` Exclusive Flags (`ArcHitecture-F`, `ArcHitecture-F-loop` & `ArcHitecture-Small`)
 
 | Flag | Default / Values | Description |
 |---|---|---|
-| `--ple-io <direct\|mmap>` | `direct` | Direct unbuffered SSD I/O for 20B standalone `engram-Q8_0.gguf_file` (keeps working set ~1.5 GiB) |
+| `--ple-io <direct\|mmap>` | `direct` | Direct unbuffered SSD I/O for standalone or embedded Engram PLE tables (keeps working set compact) |
 | `--vram-budget-mib <M>` | *(auto)* | Hard VRAM cap in MiB (e.g. `9728` for 10 GB Arc B570, `11776` for 12 GB Arc B580) |
 | `--batch <auto\|0\|1..8>` | `auto` | Multi-slot parallel inference (`0` forces 1-slot serial; `auto` admits up to 4 slots @ 64K / 3 slots @ 128K on B70 32 GB and safely falls back to 1 slot on 10 GB) |
 | `--batch-mtp` / `--no-batch-mtp` | enabled | Enable/disable speculative MTP inside multi-slot batch execution |
+| `--draft-vocab <path\|off>` | *(off on dGPU; `32K` recommended on UMA)* | Optional frequency-calibrated MTP draft vocabulary subset (built by `tools/make_draft_vocab.py`; host-validated before GPU load; `off`/`none`/`0` forces full vocab with 0-ULP parity) |
 | `--top-nsigma <val>` | `-1.0` (OFF) | Top-$n\sigma$ truncation using raw-logit std (`1.2` recommended for `T=1.0` thinking with `--lang-guard auto`) |
 | `--loop-adapter <path>` | *(none)* | Path to `loop_sidecar.safetensors` (`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`) to enable `ArcHitecture-F-loop` |
 | `--loop-mode <off\|auto\|fixed>` | `auto` *(effective `off` without `--loop-adapter`)* | Adaptive Looped execution mode (`auto` = 1–3 pass adaptive `Auto` Gear; `fixed` = fixed `--loop-passes`) |
@@ -109,12 +110,15 @@ python tools\prepare_model.py --list-models
 python tools\prepare_model.py --list-gpu-presets
 python tools\prepare_model.py --model qwen4-35b-a3b --gpu-preset pro-b70-32gb
 python tools\prepare_model.py --model qwen4-35b-a3b --loop-adapter
+python tools\prepare_model.py --gpu-preset arc-140v-uma-32gb
+python tools\make_draft_vocab.py --gguf data\models\qwen4_35b_a3b_ud_iq4_xs\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out data\draft_vocab_ja_32768.bin --size 32768
 python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 ```
 
 | Script | Key Flags | Purpose |
 |---|---|---|
-| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb}`, `--loop-adapter`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | Download shards (resumable), pack experts, convert `mmproj` to `Q8_0`, optionally fetch the `F-loop` adapter, and write `config\architec.json` |
+| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}` (aliases: `arc-140v`, `140v`, `258v`, `core-ultra-200v`, `uma-32gb`, `small`), `--draft-vocab <path\|off>`, `--loop-adapter`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | Download shards (resumable), pack experts, convert `mmproj` to `Q8_0`, auto-build `data/draft_vocab_ja_32768.bin` on UMA presets, optionally fetch the `F-loop` adapter, and write `config\architec.json` |
+| `tools/make_draft_vocab.py` | `--gguf <path>`, `--out <bin>`, `--size <N>` (default `32768`), `--profile {ja-code-en,ja-heavy,en-code}`, `--corpus <files...>`, `--stats-json <path>` | Pure-stdlib GGUF v2/v3 frequency-calibrated `draft_vocab` generator protecting 100% special tokens, byte fragments, Japanese kana, and JIS CP932 single kanji |
 | `tools/build_pack.py` | `--layers <N>`, `--experts <N>` | Convert GGUF MoE expert tensors into `experts.bin` pack format |
 | `tools/audit_zero_deps.py` | `--repo <dir>`, `--binary <exe>...`, `--json-out <file>`, `--archive-mode` | Run all 20 zero-external-dependency, license, origin-tag, PII, and PE-import gates |
 | `tools/audit_avx512_isa.py` | `--build-dir <dir>` | Verify 0 AVX-512 instructions leak into generic `x86-64-v3` object files |
@@ -172,6 +176,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `ARCHI_CVEC_ENABLE=0` | Hard Kill-Switch disabling Runtime Control Vector loading and execution |
 | `ARCHI_VRAM_BUDGET_MIB=<M>` | Continuous VRAM cap in MiB for `architec-q4.exe` |
 | `ARCHI_MTP_DISABLE=1` | Hard-disables embedded `blk.40` MTP on `architec-q4.exe` |
+| `ARCHI_MTP_DRAFT_VOCAB=<path\|off>` | Environment override for `--draft-vocab` (`off`/`none`/`0` disables; explicit invalid path errors safely) |
+| `ARCHI_UMA_DISABLE=1` | Hard Kill-Switch disabling `ArcHitecture-Small` iGPU UMA policy (reverts to standard dGPU path) |
+| `ARCHI_UMA_WDDM_CAP_MIB=<M>` / `ARCHI_UMA_L2_MIB=<M>` | Override Windows WDDM GPU residency cap (`0` disables) / non-WDDM L2 Victim/LRU RAM cache size (default up to `2048 MiB`) |
 | `ARCHI_BATCH_DISABLE=1` | Hard-disables multi-slot parallelism (forces 1-slot serial mode) |
 | `ARCHITEC_DISABLE_LOOP=1` | Hard Kill-Switch disabling Adaptive Looped (`F-loop`) execution |
 | `ARCHITEC_DISABLE_LOOP_FUSION=1` | Disables Step 5b-Opt fused `rms_blend` epilogue (diagnostic fallback) |

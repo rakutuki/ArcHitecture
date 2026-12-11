@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Download a public model, build the ArcHitecture pack and write config/architec.json.
 
-Standard library only. Four models are supported (--list-models): ud-iq4-xs, iq3-s (default), gyro-m and
-qwen4-35b-a3b (ArcHitecture-F: full onboarding, runs on the dedicated architec-q4.exe).
+Standard library only. Five models are supported (--list-models): ud-iq4-xs, iq3-s (default), gyro-m,
+qwen4-35b-a3b (ArcHitecture-F) and qwen4-35b-a3b-iq4-xs (ArcHitecture-Small, 32 GB UMA).
 Layout under --root (default: the repository root), iq3-s shown (other models use per-model subfolders):
   data/models/<shard1>.gguf, <shard2>.gguf, mmproj-...-BF16.gguf, mmproj-...-Q8_0.gguf (mmproj is shared)
   data/packs/iq3_s/            (tools/build_pack.py output)
@@ -138,6 +138,40 @@ MODEL_CATALOG = {
             ("loop_sidecar.json", 763),
         ],
     },
+    "qwen4-35b-a3b-iq4-xs": {
+        "title": "Qwen4-35B-A3B UD-IQ4_XS + embedded engram-IQ4_NL (ArcHitecture-Small, 32 GB UMA)",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "shards": [
+            ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20516282464),
+            ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", 11520258240),
+        ],
+        "native": 0, "ple": 1,
+        # shard 1 holds body weights (blk.0..blk.39 + embedded blk.40 MTP); shard 2 holds the embedded engram-IQ4_NL PLE table
+        "pack_shards": [0],
+        "models_subdir": "qwen4_35b_a3b_ud_iq4_xs",
+        "pack": "qwen4_35b_a3b_ud_iq4_xs",
+        "profile": "expert-profile-qwen4-35b-a3b.bin",
+        "profile_save": "expert_profile_qwen4_35b_a3b_iq4_xs_learned.bin",
+        "conversation_save": "conversations-qwen4-35b-a3b-iq4-xs",
+        "model_name": "architec-qwen4-35b-a3b-small",
+        "max_context": 32768,
+        "extra_args": ["--conversation-cache-mib", "512"],
+        "pack_estimate": 18 * GIB,
+        "ram_gib": 32,
+        "vram_gib": 16,
+        "note": "ArcHitecture-Small",
+        "n_layers": 40, "n_expert": 256,
+        "engine_family": "qwen4-35b-a3b",
+        "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "mmproj_rel": "mmproj-BF16.gguf",
+        "mmproj_size": 902822144,
+        "mmproj_q8_name": "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+        "loop_adapter_repo": "rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B",
+        "loop_adapter_files": [
+            ("loop_sidecar.safetensors", 24908232),
+            ("loop_sidecar.json", 763),
+        ],
+    },
 }
 
 MODEL_ALIASES = {
@@ -147,6 +181,11 @@ MODEL_ALIASES = {
     "qwen4-35b-a3b": "qwen4-35b-a3b", "qwen4_35b_a3b": "qwen4-35b-a3b", "qwen4": "qwen4-35b-a3b",
     "archi-f": "qwen4-35b-a3b", "flash": "qwen4-35b-a3b",
     "ud-q4-k-xl": "qwen4-35b-a3b", "ud_q4_k_xl": "qwen4-35b-a3b", "qwen4-q4kxl": "qwen4-35b-a3b",
+    "qwen4-35b-a3b-iq4-xs": "qwen4-35b-a3b-iq4-xs",
+    "qwen4_35b_a3b_iq4_xs": "qwen4-35b-a3b-iq4-xs",
+    "qwen4-iq4-xs": "qwen4-35b-a3b-iq4-xs",
+    "qwen4-small": "qwen4-35b-a3b-iq4-xs",
+    "archi-small": "qwen4-35b-a3b-iq4-xs",
     "auto": "auto",
 }
 AUTO_RAM_THRESHOLD_GIB = 40.0
@@ -225,7 +264,7 @@ GPU_PRESETS = {
         "q4_pcie_frac": "1.00",
         "q4_spec": "4",
         "uma_igpu": True,
-        "recommended_model": "qwen4-35b-a3b",
+        "recommended_model": "qwen4-35b-a3b-iq4-xs",
     },
 }
 
@@ -293,8 +332,14 @@ def detect_total_ram_gib():
     return None
 
 
-def resolve_auto_model(ram_gib=None, vram_gib=None):
-    """'auto' choice: VRAM < 28 GiB (10..24 GB Arc B/Pro B) -> qwen4-35b-a3b; <= 40 GiB RAM -> gyro-m; else -> ud-iq4-xs."""
+def resolve_auto_model(ram_gib=None, vram_gib=None, gpu_preset=None):
+    """'auto' choice: uma_igpu preset -> its recommended_model; VRAM < 28 GiB -> qwen4-35b-a3b; <= 40 GiB RAM -> gyro-m; else -> ud-iq4-xs."""
+    if gpu_preset:
+        gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)]
+        if gp.get("uma_igpu"):
+            return gp["recommended_model"]
+        if vram_gib is None:
+            vram_gib = gp["vram_gib"]
     if vram_gib is not None and vram_gib < AUTO_VRAM_Q4_THRESHOLD_GIB:
         return "qwen4-35b-a3b"
     if ram_gib is not None and ram_gib <= AUTO_RAM_THRESHOLD_GIB:
@@ -306,10 +351,14 @@ def _spec(model):
     return MODEL_CATALOG[normalize_model_id_strict(model)]
 
 
-def normalize_model_id_strict(model, vram_gib=None):
+def normalize_model_id_strict(model, vram_gib=None, gpu_preset=None):
+    if model is None:
+        if gpu_preset:
+            return GPU_PRESETS[normalize_gpu_preset(gpu_preset)]["recommended_model"]
+        model = DEFAULT_MODEL
     m = normalize_model_id(model)
     if m == "auto":
-        m = resolve_auto_model(detect_total_ram_gib(), vram_gib=vram_gib)
+        m = resolve_auto_model(detect_total_ram_gib(), vram_gib=vram_gib, gpu_preset=gpu_preset)
     return m
 
 
@@ -507,7 +556,7 @@ def find_q4_engine(root):
 def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False, draft_vocab=None):
     rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
     gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
-    mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None))
+    mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None), gpu_preset=gpu_preset)
     spec = MODEL_CATALOG[mid]
     p = paths(root, mid)
     eff_budget = vram_budget_mib if vram_budget_mib else (gp["vram_budget_mib"] if gp else None)
@@ -582,7 +631,7 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
 
 def write_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False, draft_vocab=None):
     gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
-    mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None))
+    mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None), gpu_preset=gpu_preset)
     p = paths(root, mid)
     os.makedirs(os.path.dirname(p["config"]), exist_ok=True)
     with open(p["config"], "w", encoding="utf-8", newline="\n") as f:
@@ -610,8 +659,8 @@ def _gpu_preset_arg(value):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=os.path.dirname(HERE))
-    ap.add_argument("--model", type=_model_arg, default=DEFAULT_MODEL,
-                    help="auto, ud-iq4-xs, iq3-s (default), gyro-m or qwen4-35b-a3b (aliases accepted)")
+    ap.add_argument("--model", type=_model_arg, default=None,
+                    help="auto, ud-iq4-xs, iq3-s (default when no --gpu-preset), gyro-m, qwen4-35b-a3b or qwen4-35b-a3b-iq4-xs (aliases accepted)")
     ap.add_argument("--gpu-preset", type=_gpu_preset_arg, default=None,
                     help="Intel Arc B / Arc Pro B / Core Ultra 200V UMA preset: b570-10gb, b580-12gb, pro-b50-16gb, pro-b60-24gb, pro-b65-32gb, pro-b70-32gb, arc-140v-uma-32gb")
     ap.add_argument("--draft-vocab", default=None,
@@ -637,11 +686,12 @@ def main(argv=None):
         return 0
     root = os.path.abspath(a.root)
     vision = not a.no_vision
-    gp_vram = GPU_PRESETS[a.gpu_preset]["vram_gib"] if a.gpu_preset else None
-    model = normalize_model_id_strict(a.model, vram_gib=gp_vram)
+    gp = GPU_PRESETS[a.gpu_preset] if a.gpu_preset else None
+    gp_vram = gp["vram_gib"] if gp else None
+    model = normalize_model_id_strict(a.model, vram_gib=gp_vram, gpu_preset=a.gpu_preset)
     spec = MODEL_CATALOG[model]
-    if a.model == "auto":
-        print("auto -> %s" % model)
+    if a.model == "auto" or (a.model is None and gp is not None):
+        print("%s -> %s" % ("auto" if a.model == "auto" else ("preset %s" % a.gpu_preset), model))
     loop = bool(a.loop_adapter)
     if loop and "loop_adapter_repo" not in spec:
         print("note: --loop-adapter is only available for qwen4-35b-a3b; ignored for %s" % model)
@@ -698,7 +748,27 @@ def main(argv=None):
     build_pack.write_initial_expert_profile(p["profile"], n_layers=spec["n_layers"], n_expert=spec["n_expert"])
     if vision:
         print("converting mmproj ...", build_pack.convert_mmproj_to_q8_0(p["mmproj_bf16"], p["mmproj_q8"]))
-    print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset, loop_adapter=loop, draft_vocab=a.draft_vocab))
+    eff_draft_vocab = a.draft_vocab
+    if (
+        gp is not None
+        and gp.get("uma_igpu")
+        and spec["engine_family"] == "qwen4-35b-a3b"
+        and (eff_draft_vocab is None or str(eff_draft_vocab).strip().lower() not in ("off", "none", "0"))
+    ):
+        if eff_draft_vocab is None:
+            dv_dest = os.path.join(root, "data", "draft_vocab_ja_32768.bin")
+            import make_draft_vocab
+            print("generating UMA 32K draft_vocab ...")
+            rc_dv = make_draft_vocab.main([
+                "--gguf", p["native_shard"],
+                "--out", dv_dest,
+                "--size", "32768",
+                "--profile", "ja-code-en",
+            ])
+            if rc_dv != 0:
+                raise RuntimeError("make_draft_vocab failed (rc=%d)" % rc_dv)
+            eff_draft_vocab = dv_dest
+    print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset, loop_adapter=loop, draft_vocab=eff_draft_vocab))
     return 0
 
 

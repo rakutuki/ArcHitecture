@@ -141,4 +141,32 @@ MTP overhead is only **`+682 MiB` VRAM** (`7,737 MiB` free on B70, all `10,240` 
   - **`Batch4` R2**: **`+3.43%`** (`138.59 tok/s`)
   - `T=1` parity: **0-ULP exact match**; `ContractionOff 13/275` (`+0`); 32K→128K `commit_p1` extra KV growth: **`0 MiB`**.
 
+---
+
+## 6. `ArcHitecture-Small` (Core Ultra 7 258V / 32 GB UMA / Arc 140V 16 GB, v1.6.0)
+
+Measured directly on **Intel Core Ultra 7 258V** (8C/8T Lunar Lake, AVX2+AVX-VNNI, 31.52 GiB LPDDR5X-8533 UMA, Intel Arc 140V 16 GB iGPU, Driver `32.0.101.9150`, Windows 11 24H2) with **`Qwen4-35B-A3B UD-IQ4_XS` + embedded `engram-IQ4_NL`** (`--max-context 32768`, zero-flag 3-tier UMA policy):
+
+### 6.1 PL2 Burst vs PL1 17W Sustained Throughput & Memory Stability
+
+| Regime / Mode | Boot | `avail_phys` | WS Bloat | Measured Speed | Notes |
+|---|---:|---:|---:|---|---|
+| **PL2 burst (`A1_full`, cold start)** | `7.4–10.2 s` | `3.78–3.87 GiB` | `0.00 GiB` | **Peak `31.2 tok/s`** pure decode (**`30.64 tok/s`** wall) | Zero-flag 3-tier UMA (`7,599` L1 `usm_host` slots + `2 GiB` non-WDDM L2) |
+| **PL2 5-run consecutive (E2E run 1)** | `8.67 s` | `3.08–3.12 GiB` | `0.00 GiB` | **Pure decode `28.2–31.6 tok/s`** (`26.07–28.71` wall) | Effective L1 hit rate **99.3%**; `draft_vocab 32K` + Vision resident |
+| **PL1 17W sustained 5-run (E2E run 2)** | `8.17 s` | `3.33–3.38 GiB` | `0.00 GiB` | **Wall `18.93 -> 20.35 tok/s`** (0% thermal drop) | Followed immediately by 6,400-token run (`word4=98.95%`, `line4=100.00%`, `win32=99.84%`, `min_avail=3.17 GiB`) |
+| **MTP OFF: UMA ON vs `ARCHI_UMA_DISABLE=1`** | `8.64 s` vs `10.75 s` | **`4.06–4.17 GiB`** vs `4.21->1.32 GiB` | `0.00 GiB` | **`16.43` vs `12.48 tok/s` (`+31.7%`)** | Proves 3-tier Direct I/O + L2 gain independent of MTP |
+| **64K context (`UD-IQ4_XS` + `IQ4_NL`)** | `8.14 s` | `3.87–3.94 GiB` | `0.00 GiB` | `17.37–19.47 tok/s` (r2 PL1) | Flat `19.13 GiB` WS |
+| **`UD-Q4_K_XL` (19.9 GiB, 16K ctx)** | `9.20 s` | `3.68–3.78 GiB` | `0.00 GiB` | `16.21–19.41 tok/s` (r2 PL1) | Fully stable (vs OS memory exhaustion before v1.6.0) |
+
+### 6.2 Frequency-Calibrated `draft_vocab` on 258V (PL1 17W Sustained, ABBA)
+
+| Vocab Subset | Draft Head Size | `code_py r2` (wall) | `ja_exp r2` (wall / accept) | `algo_cpp r2` (wall) | r2 Mean (wall) |
+|---|---:|---:|---:|---:|---:|
+| Full `248,320` (`A2_full`) | `397.9 MiB` (`1.00×`) | `21.17 tok/s` | `17.24 tok/s` (`61.5%`) | `18.07 tok/s` | `18.83 tok/s` |
+| **`32,768` (`B1_32k`, recommended UMA)** | **`52.5 MiB` (`7.58×`)** | **`22.26 tok/s` (`+5.1%`)** | **`18.61 tok/s` (`+7.9%`, `64.6%`)** | **`18.94 tok/s` (`+4.8%`)** | **`19.94 tok/s` (`+5.9%`)** |
+| `16,384` (`C1_16k`) | `26.2 MiB` (`15.16×`) | `19.22 tok/s` | **`22.22 tok/s` (`+28.9%`, `73.7%`)** | `18.01 tok/s` | `19.82 tok/s` (`+5.3%`) |
+
+- **258V Full E2E (`ALL_PASS`)**: API contract (`/health`, `/v1/models`, `/metrics`), Japanese purity (`--lang-guard auto --top-nsigma 1.2`, `0` non-JIS/Hangul/`U+FFFD`), strict `json_schema`, real-image Vision (`architec-vision.exe`, `7.51 s`), 5-run thermal stability, and 6,400-token anti-collapse (`word4=98.95%`, `line4=100.00%`, `win32=99.84%`, `min_avail=3.17 GiB`).
+- **Desktop Arc Pro B70 Non-Regression**: dGPU UMA inactive (`0`), MTP OFF **3/3 0-ULP exact match** (`prod == new == --draft-vocab off`), Solo `127.73 -> 125.54 tok/s` (`VRAM free +1 MiB`), Batch4 R2 `208.45 -> 207.60 tok/s` (`-0.41%`, `zero_doorbell=True`), and byte-identical SPIR-V on both `architec.exe` and `architec-q4.exe`.
+
 See also: [GUI Guide](GUI.md) | [CLI Guide](CLI.md) | [Build Guide](BUILD.md)

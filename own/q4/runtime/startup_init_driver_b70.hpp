@@ -78,7 +78,7 @@
 
 // Wave 3b (Q4): the engine identifies itself in `architec --version` (the first token of the line stays `architec`).
 #ifndef ARCHI_Q4_VERSION
-#define ARCHI_Q4_VERSION "architec-q4-1.5.0"
+#define ARCHI_Q4_VERSION "architec-q4-1.6.0"
 #endif
 
 namespace archi_own::startup_init_driver_b70 {
@@ -1735,7 +1735,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
             if (rc.cache_mode == q4l::LoopCacheMode::Isolated)
                 std::fprintf(stderr, "architec loop: warning: --loop-cache-mode isolated is a diagnostic form this build does not run; the loop keeps the pass-0 state (commit_p1, 1x cache)\n");
             if (rc.prefill_mode == q4l::LoopPrefillMode::Same)
-                std::fprintf(stderr, "architec loop: note: the prompt prefill runs one pass (its cache is the pass-0 anchor commit_p1 keeps anyway); decode and verify windows loop\n");
+                std::fprintf(stderr, "architec loop: note: prompt prefill runs looped per chunk and commit_p1 preserves the pass-0 anchor KV/GDN state (1x cache)\n");
         } else if (!o.loop_adapter.empty()) {
             std::fprintf(stderr, "architec loop: --loop-adapter %s is not used (%s): the stock path runs, 0 B allocated\n", o.loop_adapter.c_str(),
                          q4l::LoopConfig::loop_disabled() ? "ARCHITEC_DISABLE_LOOP=1" : lcfg.effective_passes() <= 1 ? "one pass" : "--loop-mode off");

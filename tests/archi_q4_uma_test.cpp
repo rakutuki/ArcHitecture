@@ -10,6 +10,7 @@
 #include "runtime/q4_uma_policy_q4.hpp"
 #include "memory/q4_uma_direct_loader.hpp"
 #include "runtime/b70_startup_policy.hpp"
+#include "runtime/q4_draft_vocab_util.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -295,6 +297,56 @@ void test_direct_io_loader_and_cold_reader() {
         chk(reader.read_at(65536, 16384, l2buf.data()), "L2 victim hit");
         chk(reader.l2_hits() == 2 && std::memcmp(l2buf.data(), golden.data() + 65536, 16384) == 0,
             "L2 victim hit bit-exact");
+
+        // P1-3A: Mixed valid + out-of-bounds / nullptr read_batch must fail cleanly BEFORE issuing any OVERLAPPED I/O
+        const uint64_t bad_offs[3] = {0, 32768, total_sz - 16};
+        const size_t bad_szs[3] = {16384, 16384, 4096};  // item[2] exceeds file_size
+        uint8_t* bad_dsts[3] = {bdst0, bdst1, bdst3};
+        chk(!reader.read_batch(bad_offs, bad_szs, bad_dsts, 3),
+            "read_batch rejects mixed valid+OOB batch safely before async I/O");
+        uint8_t* null_dsts[2] = {bdst0, nullptr};
+        const uint64_t ok_offs2[2] = {0, 32768};
+        const size_t ok_szs2[2] = {16384, 16384};
+        chk(!reader.read_batch(ok_offs2, ok_szs2, null_dsts, 2),
+            "read_batch rejects nullptr dst safely before async I/O");
+        // Verify reader stays completely healthy after rejected batches
+        std::memset(bdst0, 0x55, 16384);
+        std::memset(bdst1, 0x55, 16384);
+        uint8_t* ok_dsts2[2] = {bdst0, bdst1};
+        chk(reader.read_batch(ok_offs2, ok_szs2, ok_dsts2, 2),
+            "read_batch stays healthy after rejected invalid batches");
+        chk(std::memcmp(bdst0, golden.data(), 16384) == 0 &&
+            std::memcmp(bdst1, golden.data() + 32768, 16384) == 0,
+            "post-reject read_batch bit-exact");
+
+        // P1-3A: Concurrent L2 access (put_victim / read_at / stats getters) must be race-free
+        {
+            std::atomic<int> race_err{0};
+            std::vector<std::thread> ths;
+            for (int t = 0; t < 4; ++t) {
+                ths.emplace_back([&, t]() {
+                    std::vector<uint8_t> tbuf(16384, 0);
+                    for (int iter = 0; iter < 30; ++iter) {
+                        const uint64_t off = (uint64_t) (((t + iter) % 4) * 16384);
+                        if ((iter & 1) == 0) {
+                            reader.put_victim(off, 16384, golden.data() + off);
+                        } else {
+                            if (!reader.read_at(off, 16384, tbuf.data()) ||
+                                std::memcmp(tbuf.data(), golden.data() + off, 16384) != 0) {
+                                race_err.fetch_add(1);
+                            }
+                        }
+                        if (reader.l2_used_bytes() > reader.l2_capacity_bytes()) {
+                            race_err.fetch_add(1);
+                        }
+                        (void) reader.l2_hits();
+                        (void) reader.l2_misses();
+                    }
+                });
+            }
+            for (auto& th : ths) th.join();
+            chk(race_err.load() == 0, "concurrent L2 read_at/put_victim/getters race-free and bit-exact");
+        }
         reader.close();
         ::VirtualFree(slab, 0, MEM_RELEASE);
     }
@@ -302,6 +354,56 @@ void test_direct_io_loader_and_cold_reader() {
 
     std::error_code ec;
     std::filesystem::remove(tmp, ec);
+}
+
+void test_draft_vocab_validation_and_resolution() {
+    namespace me = archi_own::mtp_exec_b70;
+    auto pack_ids = [](const std::vector<int32_t>& ids) {
+        std::vector<uint8_t> raw(ids.size() * sizeof(int32_t));
+        if (!ids.empty()) std::memcpy(raw.data(), ids.data(), raw.size());
+        return raw;
+    };
+
+    std::vector<int32_t> out;
+    std::string err;
+
+    // Valid subset
+    chk(me::validate_draft_vocab_raw(pack_ids({0, 5, 99}), 100, out, err) && out.size() == 3 && out[2] == 99,
+        "draft_vocab accepts valid in-range unique IDs");
+    // Empty file
+    chk(!me::validate_draft_vocab_raw({}, 100, out, err) && !err.empty(),
+        "draft_vocab rejects empty buffer");
+    // Non-multiple of 4 bytes
+    chk(!me::validate_draft_vocab_raw({1, 2, 3, 4, 5}, 100, out, err),
+        "draft_vocab rejects non-multiple-of-4 byte length");
+    // Count > n_vocab
+    chk(!me::validate_draft_vocab_raw(pack_ids({0, 1, 2, 3}), 3, out, err),
+        "draft_vocab rejects count > n_vocab");
+    // Negative token ID
+    chk(!me::validate_draft_vocab_raw(pack_ids({0, -1, 2}), 100, out, err),
+        "draft_vocab rejects negative token ID");
+    // Token ID >= n_vocab (prevents GPU gather_rows OOB read)
+    chk(!me::validate_draft_vocab_raw(pack_ids({0, 100}), 100, out, err),
+        "draft_vocab rejects token ID >= n_vocab");
+    // Duplicate token ID
+    chk(!me::validate_draft_vocab_raw(pack_ids({1, 7, 1}), 100, out, err),
+        "draft_vocab rejects duplicate token ID");
+
+    // Path resolution: explicit CLI override vs off vs implicit
+    const std::string saved_cli = me::cli_draft_vocab_override();
+    bool exp = false;
+    me::cli_draft_vocab_override() = "custom_dv.bin";
+    chk(me::resolve_draft_vocab_path("model.gguf", exp) == "custom_dv.bin" && exp,
+        "resolve_draft_vocab_path marks explicit CLI path as explicit");
+    me::cli_draft_vocab_override() = "off";
+    chk(me::resolve_draft_vocab_path("rt_dir", exp).empty() && !exp,
+        "resolve_draft_vocab_path disables on CLI 'off'");
+    me::cli_draft_vocab_override().clear();
+    chk(me::resolve_draft_vocab_path("rt_dir", exp) == "rt_dir/draft_vocab.bin" && !exp,
+        "resolve_draft_vocab_path marks default rt_dir path as implicit");
+    chk(me::resolve_draft_vocab_path("model.gguf", exp).empty() && !exp,
+        "resolve_draft_vocab_path returns empty for GGUF without explicit override");
+    me::cli_draft_vocab_override() = saved_cli;
 }
 
 void test_wddm_residency_cap() {
@@ -337,6 +439,7 @@ int main() {
     test_igpu_uma_preset_and_cli_override();
     test_uma_budget_clamping();
     test_direct_io_loader_and_cold_reader();
+    test_draft_vocab_validation_and_resolution();
     test_wddm_residency_cap();
     std::printf("archi_q4_uma_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

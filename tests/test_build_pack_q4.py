@@ -452,7 +452,9 @@ def test_catalog_n_layers_n_expert():
     assert (pm.MODEL_CATALOG[Q4]["n_layers"], pm.MODEL_CATALOG[Q4]["n_expert"]) == (40, 256)
     assert not pm.MODEL_CATALOG[Q4].get("download_only_preview")
     for k, v in pm.MODEL_CATALOG.items():
-        if k != Q4:
+        if k in (Q4, "qwen4-35b-a3b-iq4-xs"):
+            assert (v["n_layers"], v["n_expert"]) == (40, 256)
+        else:
             assert (v["n_layers"], v["n_expert"]) == (48, 512)
 
 

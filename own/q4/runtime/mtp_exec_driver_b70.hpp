@@ -29,6 +29,7 @@
 #include "../memory/native_weights_driver_q4.hpp"
 #include "../weights/mtp_gguf_q4.hpp"        // Wave 4a: the body GGUF's own blk.40 (Q5_K) as the draft layer
 #include "mtp_adaptive_q4.hpp"               // Wave 4a: --mtp source resolution (is_gguf_path), D-2 adaptive chain
+#include "q4_draft_vocab_util.hpp"           // Wave 6 Stage S1: --draft-vocab path resolution + host O(N) validation
 #include "state_slot_key_q4.hpp"             // Wave 4a: (layer, pass_slot) key, for the later looped pass
 
 #include <algorithm>
@@ -558,30 +559,7 @@ bool load_embedded_gguf(Self<Ops, Tensors>& self, const std::string& gguf, const
     return true;
 }
 
-/// Process-wide CLI override for `--draft-vocab PATH|off` (set once at startup before mtp.bind()).
-inline std::string& cli_draft_vocab_override() {
-    static std::string v;
-    return v;
-}
-
-/// The path of the draft head's token subset: `--draft-vocab` CLI when set (`off`/`none`/`0` disables),
-/// else ARCHI_MTP_DRAFT_VOCAB when set, else <dir>/draft_vocab.bin; none (empty) for an embedded-GGUF drafter.
-inline std::string draft_vocab_path(const std::string& rt_dir) {
-    const std::string& cli_v = cli_draft_vocab_override();
-    if (!cli_v.empty()) {
-        const std::string low = ma::detail::lower(cli_v);
-        if (low == "off" || low == "none" || low == "0") return std::string();
-        return cli_v;
-    }
-    const char* e = archi::env::get("ARCHI_MTP_DRAFT_VOCAB");
-    if (e != nullptr && *e != '\0') {
-        const std::string low = ma::detail::lower(e);
-        if (low == "off" || low == "none" || low == "0") return std::string();
-        return e;
-    }
-    if (ma::is_gguf_path(rt_dir)) return std::string();
-    return rt_dir + "/draft_vocab.bin";
-}
+// (draft_vocab path resolution & host-side O(N) validation live in q4_draft_vocab_util.hpp)
 
 // ---- load: the files, the VRAM, the K/V state, the buffers ----
 template <class Ops, class Tensors>
@@ -944,27 +922,41 @@ bool bind(Self<Ops, Tensors>& self, const typename Ops::WeightTable& wt, const t
         self.n_dvocab = shared->n_dvocab;
         self.owns_draft_head = false;
     }
-    // the draft head's token subset, when tools/draft_vocab.py wrote one
+    // the draft head's token subset, when tools/make_draft_vocab.py wrote one
     if (self.dhead == nullptr && shared == nullptr && !full_head_env()) {
         std::vector<uint8_t> raw;
-        const std::string dv_path = draft_vocab_path(self.rt_dir);
-        if (!dv_path.empty() && read_file<Ops>(dv_path, raw) && md::draft_vocab_rows(raw.size()) > 0) {
-            self.n_dvocab = md::draft_vocab_rows(raw.size());
-            const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
-            if (!Ops::alloc_device((void**) &self.dvocab, raw.size()) ||
-                !Ops::alloc_device((void**) &self.dhead, (size_t) (self.n_dvocab * row_bytes))) {
-                err = "mtp: the draft head does not fit";
-                draft_head_hint<Ops>(self.n_dvocab, row_bytes);
-                return false;
+        bool explicit_dv = false;
+        const std::string dv_path = resolve_draft_vocab_path(self.rt_dir, explicit_dv);
+        if (!dv_path.empty()) {
+            const bool read_ok = read_file<Ops>(dv_path, raw);
+            if (!read_ok) {
+                if (explicit_dv) {
+                    err = "mtp: failed to read --draft-vocab file: " + dv_path;
+                    return false;
+                }
+            } else {
+                std::vector<int32_t> validated_ids;
+                std::string dv_err;
+                if (!validate_draft_vocab_raw(raw, self.n_vocab, validated_ids, dv_err)) {
+                    err = dv_err + " (" + dv_path + ")";
+                    return false;
+                }
+                self.n_dvocab = (int64_t) validated_ids.size();
+                const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
+                if (!Ops::alloc_device((void**) &self.dvocab, raw.size()) ||
+                    !Ops::alloc_device((void**) &self.dhead, (size_t) (self.n_dvocab * row_bytes))) {
+                    err = "mtp: the draft head does not fit";
+                    draft_head_hint<Ops>(self.n_dvocab, row_bytes);
+                    return false;
+                }
+                Ops::copy(self.dvocab, validated_ids.data(), raw.size());
+                self.dvocab_host = std::move(validated_ids);
+                Ops::gather_rows((const uint8_t*) head->weights(), row_bytes, self.dvocab, self.n_dvocab, self.dhead, nullptr);
+                Ops::device_sync();
+                self.vram += (uint64_t) (self.n_dvocab * row_bytes) + raw.size();
+                std::fprintf(stderr, "architec mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) self.n_dvocab,
+                             (double) (self.n_dvocab * row_bytes) / 1048576.0);
             }
-            Ops::copy(self.dvocab, raw.data(), raw.size());
-            self.dvocab_host.resize((size_t) self.n_dvocab);
-            std::memcpy(self.dvocab_host.data(), raw.data(), raw.size());
-            Ops::gather_rows((const uint8_t*) head->weights(), row_bytes, self.dvocab, self.n_dvocab, self.dhead, nullptr);
-            Ops::device_sync();
-            self.vram += (uint64_t) (self.n_dvocab * row_bytes) + raw.size();
-            std::fprintf(stderr, "architec mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) self.n_dvocab,
-                         (double) (self.n_dvocab * row_bytes) / 1048576.0);
         }
     }
     if (Ops::coupled_draft_env() && self.cparams == nullptr && !setup_coupled(self, err)) return false;

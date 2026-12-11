@@ -175,7 +175,7 @@ MTP adds only `+682 MiB` VRAM (`7,737 MiB` free on B70, all `10,240` experts res
 
 ## Known limitations
 
-- Target hardware: x86-64-v3 CPU + Intel Arc Xe2 GPUs (Arc Pro B70 / B65 32 GB; `ArcHitecture-F` also targets 10–12 GB Arc B570 / B580) on Windows 11 24H2. Other GPU vendors and operating systems are not supported.
+- Target hardware: x86-64-v3 CPU + Intel Arc Xe2 GPUs (Arc Pro B70 / B65 32 GB; `ArcHitecture-F` also targets 10–12 GB Arc B570 / B580; `ArcHitecture-Small` targets Intel Core Ultra 200V / Arc 140V 32 GB UMA) on Windows 11 24H2. Other GPU vendors and operating systems are not supported.
 - 32 GB RAM (`ArcHitecture-L` `Gyro-M`) requires a Windows page file >= 32 GB and defaults to 128K context; sustained 252K context requires 64 GB RAM.
 - A build needs Intel oneAPI 2026 (`icx`); there is no fallback compiler.
 - Intel Arc GPUs on WDDM can page idle VRAM out after ~60 s; keep `keepwarm` enabled.
@@ -191,3 +191,10 @@ MTP adds only `+682 MiB` VRAM (`7,737 MiB` free on B70, all `10,240` experts res
     - **`H` (`Qwen3.8 UD-IQ4_XS`, 252K, recommended default)**: Japanese 300Q + `T=1.0` 30Q effective leakage **`0/330 (0.00%)`**, Tool Calling **`8/8 (100%)`**, structured outputs **`6/6`**, Vision **`6/6`**, `smoke 5/5 (6.18 s)`, best reasoning **`58.33%` (`14/24`, `low`)**, 6,000-tok long output `word4=0.9475 / loop=0`.
     - **`F` (`Qwen4-35B-A3B`, `--loop-mode off`, fastest / parallel leader)**: 64K 4-way **`209.20 tok/s` (`7.07x` vs `H`)**, 128K 3-way **`211.22 tok/s` (`2.63x`)**, 128K/252K solo **`103.80 / 106.79 tok/s`** (`6,701 / 4,947 MiB` VRAM free, `10,240` slots resident), Wall-Clock **`-48.5%`** vs `H`, 6,000-tok `176.50 tok/s` (`word4=0.9633 / loop=0`), Vision `6/6`, structured `6/6`, Tool `7/8`.
     - **`F-loop` (`Qwen4-35B-A3B`, `Auto` Gear, deep-thinking option)**: top `high`-effort reasoning **`50.00%` (`12/24`, `+8.33 pt` vs `F`; `12/13 = 92.3%` on completed answers)**, `commit_p1` 1x KV cache (`6,698 MiB` free @ 128K / `4,944 MiB` @ 252K, `0 MiB` KV growth), 64K 4-way **`138.09 tok/s` (`4.67x`)**, 128K 3-way **`139.98 tok/s` (`1.74x`)**, 6,000-tok `112.68 tok/s` (`word4=0.9548 / loop=0`), `smoke 5/5 (2.20 s)`, Vision `6/6`, structured `6/6`, Tool `7/8`.
+- **v1.6.0 `ArcHitecture-Small` (Intel Core Ultra 7 258V / 32 GB UMA / Arc 140V 16 GB, `qwen4-35b-a3b-iq4-xs`, 32K ctx)**:
+  - **Setup**: `python tools\prepare_model.py --gpu-preset arc-140v-uma-32gb` (auto-selects `qwen4-35b-a3b-iq4-xs` and generates `data/draft_vocab_ja_32768.bin`). Kill-Switch: `ARCHI_UMA_DISABLE=1`.
+  - **Verified 258V Real-Hardware Measurements** (zero-flag 3-tier UMA zero-copy 1x, boot **`7.4–8.7 s`**, WS bloat **`0.00 GiB`**, `avail_phys` **`3.17–4.17 GiB`** flat):
+    - **PL2 burst window**: peak **`31.2 tok/s`** pure decode (**`30.64 tok/s`** wall); 5-run consecutive pure decode **`28.2–31.6 tok/s`** (**`26.07–28.71 tok/s`** wall, effective L1 cache hit rate `99.3%`).
+    - **PL1 17W sustained window**: 5-run consecutive **`18.93 -> 20.35 tok/s`** wall (0% thermal drop); `draft_vocab 32K` (`52.5 MiB`, `7.58x`) r2 average **`19.94 tok/s` (+5.9% vs `18.83` full vocab; Japanese `+7.9%`, acceptance `+3.1 pt`; `16K` Japanese `+28.9%`)**.
+    - **MTP OFF comparison**: UMA ON **`16.43 tok/s`** (`avail 4.06–4.17 GiB`) vs `ARCHI_UMA_DISABLE=1` **`12.48 tok/s` (+31.7%, `avail` drained `4.21 -> 1.32 GiB`)**.
+    - **Full E2E**: API contract, JA purity (`0` non-JIS/Hangul/`U+FFFD`), strict `json_schema`, real-image Vision (`7.51 s`), and 6,400-token sustained generation (`word4=98.95%`, `line4=100.00%`, `win32=99.84%`, `min_avail=3.17 GiB`) all PASS; Desktop B70 dGPU non-regression 0-ULP & `architec.exe` / `architec-q4.exe` SPIR-V byte-identical.

@@ -36,7 +36,7 @@ REQUIRED_BINARIES = (
 PE_CHECKED = ("architec.exe", "architec-q4.exe", "architec-vision.exe", "architec-launcher.exe", "architec-device.exe")
 BUNDLE_FILES = (
     "own/weights/b70_pack_converter.py", "own/weights/__init__.py",
-    "tools/build_pack.py", "tools/prepare_model.py", "tools/audit_zero_deps.py", "tools/package_release.py",
+    "tools/build_pack.py", "tools/prepare_model.py", "tools/make_draft_vocab.py", "tools/audit_zero_deps.py", "tools/package_release.py",
     "tools/generate_launcher_icon.py",
     "assets/icon_master.svg", "assets/favicon.svg",
     "config/architec.example.json", "setup.bat", "download_model.bat", "start.bat", "requirements.txt",

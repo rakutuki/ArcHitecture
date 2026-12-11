@@ -64,10 +64,11 @@
 ### 2.4 `環境・ビルド` タブ
 
 1. **環境診断・解決パス一覧**：
-   - `architec.exe` / `architec-q4.exe` / `architec-vision.exe` / `.venv` / 設定ファイルパス・物理 RAM・コミット上限・管理者権限の状態を一覧表示します。
+   - `architec.exe` / `architec-q4.exe` / `architec-vision.exe` / `.venv` / 設定ファイルパス・物理 RAM・コミット上限・CPU ISA・ディスプレイアダプタ／iGPU UMA 自動検出（`user32.lib` の `EnumDisplayDevicesW` のみ使用、**GPU DLL 依存 0 件**）・管理者権限の状態を一覧表示します。
+   - Core Ultra 200V（Intel Arc 140V / 130V）等の統合 GPU 環境では、`arc-140v-uma-32gb`（`ArcHitecture-Small`：`qwen4-35b-a3b-iq4-xs` / 32K）推奨プリセットを自動表示します。
    - **`↻ 環境再スキャン`** で再検出、必要に応じて **`🛡 管理者で再起動`** を実行できます。
 2. **モデル選択導入（`tools/prepare_model.py` 連携）**：
-   - 4 モデル（`ud-iq4-xs` / `iq3-s` / `gyro-m` / `qwen4-35b-a3b`）から選択し、**`⬇ モデル導入開始`** で進捗バー付きダウンロード・パック変換・`mmproj` 変換・設定生成を一括実行します。
+   - 5 モデル（`ud-iq4-xs` / `iq3-s` / `gyro-m` / `qwen4-35b-a3b` / `qwen4-35b-a3b-iq4-xs`）から選択し、**`⬇ モデル導入開始`** で進捗バー付きダウンロード・パック変換・`mmproj` 変換・設定生成を一括実行します。
    - **`導入を中断`** で安全に中断でき、再実行時はダウンロードを再開（レジューム）できます。
 3. **ツールチェーン診断・オフラインビルド**：
    - Intel oneAPI `icx`・`cmake`・`ninja` の検出状態を表示します。

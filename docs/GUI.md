@@ -67,10 +67,11 @@ The launcher window is organized into four tabs plus a persistent top status / l
 ### 2.4 `Environment & Build` Tab (`環境・ビルド`)
 
 1. **Environment Diagnostics (`環境診断`)**:
-   - Shows resolved paths for `architec.exe`, `architec-q4.exe`, `architec-vision.exe`, Python `.venv`, active config, physical RAM, commit limit, and administrator privilege status.
+   - Shows resolved paths for `architec.exe`, `architec-q4.exe`, `architec-vision.exe`, Python `.venv`, active config, physical RAM, commit limit, CPU ISA, display adapter / iGPU UMA detection (`EnumDisplayDevicesW` via `user32.lib` only, **0 GPU DLL dependencies**), and administrator privilege status.
+   - On Core Ultra 200V / Intel Arc 140V / 130V UMA systems, automatically highlights the `arc-140v-uma-32gb` (`ArcHitecture-Small`) preset recommending `qwen4-35b-a3b-iq4-xs` (`32K` context).
    - **`Rescan` (`↻`)** refreshes detection; **`Restart as Admin` (`🛡`)** elevates if needed.
-2. **Guided 4-Model Onboarding (`モデル選択導入`)**:
-   - Select any of the four supported models (`ud-iq4-xs`, `iq3-s`, `gyro-m`, `qwen4-35b-a3b`) and click **`Start Model Setup`** to run `tools/prepare_model.py` with a live progress bar.
+2. **Guided 5-Model Onboarding (`モデル選択導入`)**:
+   - Select any of the five supported models (`ud-iq4-xs`, `iq3-s`, `gyro-m`, `qwen4-35b-a3b`, `qwen4-35b-a3b-iq4-xs`) and click **`Start Model Setup`** to run `tools/prepare_model.py` with a live progress bar.
    - Click **`Cancel`** to safely interrupt a download or conversion (downloads are resumable).
 3. **Offline Build (`ツールチェーン診断・オフラインビルド`)**:
    - Verifies Intel oneAPI `icx`, `cmake`, and `ninja`.

@@ -368,15 +368,28 @@ public:
         l2_misses_ = 0;
     }
 
-    size_t l2_capacity_bytes() const { return l2_cap_bytes_; }
-    size_t l2_used_bytes() const { return l2_used_bytes_; }
-    uint64_t l2_hits() const { return l2_hits_; }
-    uint64_t l2_misses() const { return l2_misses_; }
+    size_t l2_capacity_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return l2_cap_bytes_;
+    }
+    size_t l2_used_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return l2_used_bytes_;
+    }
+    uint64_t l2_hits() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return l2_hits_;
+    }
+    uint64_t l2_misses() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return l2_misses_;
+    }
 
     /// Insert an evicted L1 GPU slab expert into L2 Victim cache (avoids NVMe round-trip if re-routed).
     void put_victim(uint64_t file_offset, size_t bytes, const uint8_t* src) const {
-        if (l2_cap_bytes_ == 0 || bytes == 0 || bytes > l2_cap_bytes_ || src == nullptr) return;
+        if (bytes == 0 || src == nullptr) return;
         std::lock_guard<std::mutex> lk(mu_);
+        if (l2_cap_bytes_ == 0 || bytes > l2_cap_bytes_) return;
         l2_put_locked(file_offset, bytes, src);
     }
 
@@ -440,12 +453,18 @@ public:
             return true;
         }
         std::lock_guard<std::mutex> lk(mu_);
+        // Validate every batch element BEFORE issuing any asynchronous OVERLAPPED ReadFile so no early
+        // return can ever abandon in-flight kernel I/O pointing at stack-allocated OVERLAPPED structs.
+        for (int i = 0; i < n; ++i) {
+            if (bytes_arr[i] == 0) continue;
+            if (dsts[i] == nullptr || file_offsets[i] > file_size_ || bytes_arr[i] > file_size_ - file_offsets[i]) {
+                return false;
+            }
+        }
         constexpr int kMaxOv = 32;
         if (n > kMaxOv) {
             for (int i = 0; i < n; ++i) {
                 if (bytes_arr[i] == 0) continue;
-                if (dsts[i] == nullptr || file_offsets[i] > file_size_ || bytes_arr[i] > file_size_ - file_offsets[i])
-                    return false;
                 if (l2_cap_bytes_ > 0 && l2_get_locked(file_offsets[i], bytes_arr[i], dsts[i])) {
                     ++l2_hits_;
                     continue;
@@ -485,8 +504,6 @@ public:
         int n_loaded = 0;
         for (int i = 0; i < n; ++i) {
             if (bytes_arr[i] == 0) continue;
-            if (dsts[i] == nullptr || file_offsets[i] > file_size_ || bytes_arr[i] > file_size_ - file_offsets[i])
-                return false;
             if (l2_cap_bytes_ > 0 && l2_get_locked(file_offsets[i], bytes_arr[i], dsts[i])) {
                 ++l2_hits_;
                 continue;
@@ -520,14 +537,17 @@ public:
                 fallback_idx[n_fb++] = i;
             }
         }
-        bool all_ok = true;
+        // Drain every in-flight OVERLAPPED request before leaving scope (cancel + synchronous drain on WAIT_FAILED).
         if (n_wait > 0) {
             const DWORD wr = ::WaitForMultipleObjects((DWORD) n_wait, wait_hs, TRUE, INFINITE);
-            if (wr == WAIT_FAILED) all_ok = false;
+            if (wr == WAIT_FAILED) {
+                ::CancelIoEx(h_ov_, nullptr);
+            }
             for (int w = 0; w < n_wait; ++w) {
                 const int i = wait_idx[w];
                 DWORD got = 0;
-                if (!::GetOverlappedResult(h_ov_, &ovs[i], &got, TRUE) || (size_t) got < bytes_arr[i]) {
+                const BOOL ok = ::GetOverlappedResult(h_ov_, &ovs[i], &got, TRUE);
+                if (!ok || (size_t) got < bytes_arr[i]) {
                     fallback_idx[n_fb++] = i;
                 }
             }
@@ -542,7 +562,7 @@ public:
             if (!detail::read_unbuffered_span(h_, a_off, a_len, need, bounce_.ptr)) return false;
             std::memcpy(dsts[i], bounce_.ptr + head, bytes_arr[i]);
         }
-        if (all_ok && l2_cap_bytes_ > 0) {
+        if (l2_cap_bytes_ > 0) {
             for (int k = 0; k < n_loaded; ++k) {
                 const int i = loaded_idx[k];
                 if (bytes_arr[i] <= l2_cap_bytes_) {
@@ -550,7 +570,7 @@ public:
                 }
             }
         }
-        return all_ok;
+        return true;
 #endif
     }
 

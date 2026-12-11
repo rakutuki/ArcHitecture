@@ -3,6 +3,34 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.6.0] - 2026-12-12
+
+`ArcHitecture-Small` (Core Ultra 200V / 32 GB Unified Memory Architecture / Intel Arc 140V 16 GB iGPU) native 3-tier UMA zero-copy 1x path, frequency-calibrated `draft_vocab` (`tools/make_draft_vocab.py` + `--draft-vocab`), `qwen4-35b-a3b-iq4-xs` & `arc-140v-uma-32gb` onboarding presets, and zero-GPU-DLL iGPU UMA GUI auto-detection.
+
+The `Qwen3.8-Flash-Next` mainline (`engine/`, `include/`, `own/{kernels,runtime,weights,memory}/`, `archi_kernels_cpu`) remains **0-line modified**, preserving byte-identical SPIR-V images on both `architec.exe` (`92 images / 13,315,068 B / 2,453 entries / ContractionOff 13/275`) and `architec-q4.exe` (`96 images / 13,413,756 B / 2,477 entries / ContractionOff 13/275`).
+
+### Added
+- **`ArcHitecture-Small`: 3-tier UMA zero-copy 1x memory hierarchy in `architec-q4.exe` (`own/q4/` & `engine_q4/`)**:
+  - Automatic integrated GPU detection via `ext_oneapi_is_integrated_gpu` (`own/q4/runtime/q4_uma_policy_q4.hpp`; completely inactive on discrete GPUs, Kill-Switch `ARCHI_UMA_DISABLE=1`).
+  - Empirical Windows WDDM residency budget control (`plan_uma_cache_budget`: `total_phys/2 + 1024 MiB` ceiling + real-time OS `avail_phys >= 3.0 GiB` reserve, override `ARCHI_UMA_WDDM_CAP_MIB`), SYCL Graph window minimization (`--spec 4 --suffix-draft 0 --lookup-chain 0`), CPU worker cap (`--pool-workers 3` to prevent GPU starvation), and `--pcie-frac 1.00` default.
+  - **L1/L2/L3 zero-page-cache pipeline (`own/q4/memory/q4_uma_direct_loader.hpp`, `engine_q4/core/expert_cache_q4.cpp`)**:
+    - **L1**: 4-thread `FILE_FLAG_NO_BUFFERING` direct 1x loader into 2 GiB-chunked 4 KiB-aligned `usm_host` slabs (`2,980–3,006 MB/s`, 0 OS page-cache duplication, `trim_ws` disabled on zero-copy slabs).
+    - **L2**: bounded in-process non-WDDM Victim/LRU RAM cache inside `DirectColdReader` (up to `2,048 MiB`, dynamically capped to keep `avail_phys >= 3.5 GiB`, override `ARCHI_UMA_L2_MIB`).
+    - **L3**: Windows `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` NVMe queue-depth parallel reader with upfront full-batch validation, `CancelIoEx` + synchronous drain safety, and mutex-protected L2 access, wrapped via `UmaDirectPrefillSource` / `UmaDirectDecodeSource` for **0.00 GiB** WorkingSet bloat during inference.
+  - Verified on Intel Core Ultra 7 258V (32 GB LPDDR5X-8533 UMA, Arc 140V 16 GB, `UD-IQ4_XS` 32K, zero-flag): startup **`7.4–8.7 s`**, `avail_phys` **`3.17–4.17 GiB`** flat, PL2 burst peak **`31.2 tok/s`** (`30.64` wall) / 5-run consecutive pure decode **`28.2–31.6 tok/s`** (`26.07–28.71` wall), PL1 17W sustained **`18.93 -> 20.35 tok/s`** (5-run wall, 0% thermal drop), MTP OFF UMA vs Kill **`16.43` vs `12.48 tok/s (+31.7%)`**, and full E2E PASS (API, JA purity `0` contamination, strict `json_schema`, real-image Vision, 6,400-token `word4=98.95% / line4=100% / win32=99.84%`).
+- **Frequency-calibrated `draft_vocab` (`tools/make_draft_vocab.py` & `--draft-vocab PATH|off`)**:
+  - Pure-stdlib GGUF v2/v3 GPT-2 byte-level BPE subset generator protecting 100% of special tokens (`276/276`), byte fragments (`944/944`), Japanese kana/punctuation (`5,684/5,684`), and JIS CP932 single kanji (`3,773/3,773`), bundled in the binary release ZIP.
+  - Host-side `O(N)` bounds & duplicate validation before GPU `gather_rows` (strict error on invalid/missing explicit `--draft-vocab` or `ARCHI_MTP_DRAFT_VOCAB`; 0-ULP and 0 B overhead when OFF/omitted).
+  - Measured on 258V PL1 17W sustained (`UD-IQ4_XS` 32K): `32K` (`52.5 MiB`, `7.58x` compression) delivers **+5.9%** overall r2 wall speedup (**+7.9%** Japanese, acceptance `+3.1 pt`; `16K` Japanese **+28.9%**); discrete Arc Pro B70 keeps full vocab default (`off`).
+- **Model catalog, presets & GUI iGPU UMA detection**:
+  - Added `"qwen4-35b-a3b-iq4-xs"` (`UD-IQ4_XS` shard 1 + embedded `engram-IQ4_NL` shard 2, aliases `qwen4-iq4-xs` / `qwen4-small` / `archi-small`) and `"arc-140v-uma-32gb"` preset (aliases `arc-140v` / `140v` / `258v` / `core-ultra-200v` / `uma-32gb` / `small`) to `tools/prepare_model.py` (auto-selecting preset `recommended_model` and auto-generating `data/draft_vocab_ja_32768.bin` during full UMA setup), `download_model.bat`, and `own/launcher/env_detector.hpp`.
+  - Added pure-Win32 `EnumDisplayDevicesW` (`user32.lib` only, 0 GPU DLL links) iGPU UMA adapter detection and preset recommendation to `architec-launcher.exe`.
+- **Self-contained CTest expanded to 44/44**: added `archi_q4_uma_test` (dGPU invariance, kill-switch, WDDM budget cap, Direct I/O + `OVERLAPPED` batch validation, concurrent L2 cache, and `draft_vocab` host validation).
+
+### Changed
+- Bumped `ARCHI_CORE_VERSION` to `architec-core-1.6.0` and Q4 engine version to `architec-q4-1.6.0` (`engine/` remains 0-line modified; `architec-vision.exe` and `architec-launcher.exe` retain their `1.3.0` embedded version strings).
+- Updated the `F-loop` `--loop-prefill same` startup note in `own/q4/runtime/startup_init_driver_b70.hpp` to accurately describe chunked looped prefill with `commit_p1` pass-0 anchor preservation.
+
 ## [1.5.0] - 2026-12-11
 
 `ArcHitecture-F-loop` (Adaptive Looped `Qwen4-35B-A3B` on `architec-q4.exe`), post-Looped vectorized Xe2 bridge fusion, GUI/onboarding `--loop-adapter` integration, and full 7-axis symmetric benchmark (`H` vs `F` vs `F-loop`) release.

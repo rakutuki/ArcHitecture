@@ -44,6 +44,14 @@ When an optional `loop_sidecar.safetensors` adapter (`rapid-mlx/Adaptive-Looped-
 - **`commit_p1` 1× KV/GDN cache**: Commits the Pass-1 (`pass=0`) anchor state so KV/GDN memory growth remains **1.00× (`0 MiB` extra KV growth from 32K to 128K/252K)**, leaving `6,698 MiB` free VRAM at 128K and `4,944 MiB` free at 252K on B70 32 GB.
 - **Dynamic `Auto` Gear & MTP window equivalence**: Uses 5 static SYCL subgraphs driven by the L27 4-stream hyper-connection syndrome (`tau_p1=2.536153`, `tau_p2=2.607781`) to exit early on easy tokens while looping up to 3 passes on hard reasoning steps (**102.22 tok/s** solo, **138.59 tok/s** 4-way, **50.0%** `high`-effort reasoning accuracy / **92.3%** on completed items), with anchor GDN/QSA rollback keeping parallel MTP verification windows (`W=1..8`) mathematically equivalent to 1-token sequential decode.
 
+### 2.5 `ArcHitecture-Small` (3-Tier UMA Zero-Copy 1× Path for Core Ultra 200V / 32 GB UMA)
+When `architec-q4.exe` detects an integrated GPU via `ext_oneapi_is_integrated_gpu` (`own/q4/runtime/q4_uma_policy_q4.hpp`, Kill-Switch `ARCHI_UMA_DISABLE=1`; 100% inactive on discrete GPUs), it activates a 3-tier zero-page-cache memory hierarchy tailored for 32 GB LPDDR5X UMA hosts (Intel Core Ultra 7 258V / Arc 140V 16 GB):
+- **Empirical WDDM residency budget & automatic policy**: Caps GPU-resident `usm_host` allocation safely below the Windows WDDM combined USM ceiling (`total_phys/2 + 1024 MiB`, override `ARCHI_UMA_WDDM_CAP_MIB`) while preserving real-time OS `avail_phys >= 3.0 GiB`. Minimizes SYCL Graph windows (`--spec 4 --suffix-draft 0 --lookup-chain 0`), caps CPU workers (`--pool-workers 3`) to prevent GPU bandwidth starvation, and defaults to `--pcie-frac 1.00`.
+- **L1 (`usm_host` Direct I/O 1× slab)**: Allocates 2 GiB-chunked 4 KiB-aligned `usm_host` slabs (`engine_q4/core/expert_cache_q4.cpp`) and loads `experts.bin` directly with 4-thread `FILE_FLAG_NO_BUFFERING` (`own/q4/memory/q4_uma_direct_loader.hpp`, `2,980–3,006 MB/s`, 0 OS file-cache duplication), disabling `trim_ws` on zero-copy slabs so Windows does not evict resident slabs to Standby.
+- **L2 (bounded non-WDDM Victim/LRU RAM cache)**: Holds up to `2,048 MiB` of evicted L1 victims and recent cold misses inside ordinary process RAM (outside the WDDM GPU residency limit, dynamically shrunk to maintain `avail_phys >= 3.5 GiB`, override `ARCHI_UMA_L2_MIB`).
+- **L3 (`OVERLAPPED` NVMe Direct I/O + zero-`MapViewOfFile` wrappers)**: Issues queue-depth parallel `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` reads with upfront batch validation and guaranteed `CancelIoEx` + `GetOverlappedResult` draining, wrapped via `UmaDirectPrefillSource` / `UmaDirectDecodeSource` so WorkingSet growth during inference stays at **`0.00 GiB`** without touching mainline `engine/`.
+- **Frequency-calibrated `draft_vocab` (`tools/make_draft_vocab.py` + `--draft-vocab PATH|off`)**: Pure-stdlib GGUF GPT-2 byte-level BPE subset generator protecting 100% of special tokens, byte fragments, Japanese kana/punctuation (`5,684/5,684`), and JIS CP932 single kanji (`3,773/3,773`), shrinking the MTP draft head from `397.9 MiB` (`248K`) to `52.5 MiB` (`32K`, `7.58×`) with host-side `O(N)` bounds & duplicate validation before GPU `gather_rows` (0-ULP and 0 B overhead when OFF).
+
 ## 3. Optional Runtime Controls (Zero Overhead When OFF)
 
 All optional runtime controls default to **OFF**, preserving exact **0-ULP** output parity and **0 B** extra resident VRAM when disabled:
@@ -59,7 +67,7 @@ All optional runtime controls default to **OFF**, preserving exact **0-ULP** out
 - `include_q4/`, `own/q4/`, `engine_q4/`: Isolated `Qwen4-35B-A3B` (`architec-q4.exe`) overlay (see `docs/Q4_ISOLATION_INVENTORY.md` in the source tree).
 - `assets/`: Original MIT vector icon masters (`icon_master.svg`, `favicon.svg`).
 - `docs/`: Bilingual user, CLI, build, benchmark, and architecture guides.
-- `tests/`: Self-contained C++/SYCL (`43` CTest targets) and Python (`355+` `pytest`) test suites.
-- `tools/`: Zero-dependency compliance & ISA auditors (`audit_zero_deps.py`, `audit_avx512_isa.py`), model pack builders (`build_pack.py`, `prepare_model.py`), deterministic `.ico` generator (`generate_launcher_icon.py`), and reproducible packager (`package_release.py`).
+- `tests/`: Self-contained C++/SYCL (`44` CTest targets) and Python (`135+` `pytest`) test suites.
+- `tools/`: Zero-dependency compliance & ISA auditors (`audit_zero_deps.py`, `audit_avx512_isa.py`), model pack builders (`build_pack.py`, `prepare_model.py`), frequency-calibrated `draft_vocab` builder (`make_draft_vocab.py`), deterministic `.ico` generator (`generate_launcher_icon.py`), and reproducible packager (`package_release.py`).
 
 See also: [README](../README.md) | [GUI Guide](GUI.md) | [CLI Guide](CLI.md) | [Build Guide](BUILD.md) | [Benchmarks](BENCHMARKS.md)
