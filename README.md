@@ -18,7 +18,7 @@
 ## Key Features
 
 - **Guided Windows GUI & CLI**: Double-click `architec-launcher.exe` to check your hardware, download verified models with a progress bar, manage conversations, and start or stop the server—or run everything via `.bat` scripts.
-- **Scales from Integrated 32 GB UMA Laptops to 32 GB Discrete Arc Pro GPUs**: Runs 252K long-context `Qwen3.8-Flash-Next` on 32 GB Arc Pro GPUs, high-speed `Qwen4-35B-A3B` across 10–32 GB discrete Arc B / Pro B GPUs, and **`ArcHitecture-Small`** natively on **Intel Core Ultra 200V (Arc 140V 32 GB UMA)** laptops with zero-copy Direct I/O.
+- **Scales from Integrated 32 GB UMA Laptops to 32 GB Discrete Arc Pro GPUs**: Runs 252K long-context `Qwen3.8-Flash-Next` on 32 GB Arc Pro GPUs, high-speed `Qwen4-35B-A3B` across 10–32 GB discrete Arc B / Pro B GPUs, and **`ArcHitecture-S`** natively on **Intel Core Ultra 200V (Arc 140V 32 GB UMA)** laptops with zero-copy Direct I/O.
 - **Drop-In OpenAI-Compatible Server**: Works out of the box with coding agents, chat clients, and OpenAI SDKs (SSE streaming, Tool Calling, Vision image input with 0 VRAM overhead, `/v1/tokenize`, `/v1/conversations`, optional `ARCHI_API_KEY`).
 - **100% Self-Contained & Portable**: Zero external library dependencies, zero bundled `.dll` or model weight files, and a single `x86-64-v3` binary suite that automatically uses AVX-512 (AMD Zen 5), AVX-VNNI, or AVX2 at run time.
 
@@ -28,11 +28,11 @@ Select the profile that matches your PC and workload (all models can be download
 
 | Profile | Model (`--model`) | Recommended PC (RAM / VRAM) | Best For & Reference Speed (Arc Pro B70) |
 |---|---|---|---|
-| **`ArcHitecture-H`** *(Default)* | `Qwen3.8-Flash-Next` (`ud-iq4-xs` / `iq3-s`) | **64 GB RAM** / 32 GB VRAM | Best Japanese accuracy, reliable Tool Calling, and **252K** long context (**77–82 tok/s**) |
+| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next` (`ud-iq4-xs` / `iq3-s`) | **64 GB RAM** / 32 GB VRAM | Best Japanese accuracy, reliable Tool Calling, and **252K** long context (**77–82 tok/s**) |
+| **`ArcHitecture-L`** | `Qwen3.8 Gyro-M` (`gyro-m`) | **32 GB RAM** (page file ≥ 32 GB) / 32 GB VRAM | Running Qwen3.8 **128K** context on 32 GB RAM PCs (**74 tok/s**) |
 | **`ArcHitecture-F`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b`) | **32 GB+ RAM** / **10–32 GB VRAM** | Fastest single & parallel throughput (**141 tok/s** solo, **209 tok/s** 4-way; **~101 tok/s** on 10 GB sim) |
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` + Loop Adapter | **32 GB+ RAM** / **10–32 GB VRAM** | Deeper multi-pass reasoning for hard math & algorithms (**102 tok/s** solo, 1× KV memory) |
-| **`ArcHitecture-Small`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b-iq4-xs`) | **32 GB UMA** (Core Ultra 200V / Arc 140V) | Zero-copy 3-tier UMA laptop inference (**31.2 tok/s** PL2 peak, **19–20 tok/s** PL1 17W sustained, 32K ctx) |
-| **`ArcHitecture-L`** | `Qwen3.8 Gyro-M` (`gyro-m`) | **32 GB RAM** (page file ≥ 32 GB) / 32 GB VRAM | Running Qwen3.8 **128K** context on 32 GB RAM PCs (**74 tok/s**) |
+| **`ArcHitecture-S`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b-iq4-xs`) | **32 GB UMA** (Core Ultra 200V / Arc 140V) | Zero-copy 3-tier UMA laptop inference (**31.2 tok/s** PL2 peak, **19–20 tok/s** PL1 17W sustained, 32K ctx) |
 
 ## Quick Start (Windows)
 
@@ -65,9 +65,9 @@ Once running, connect any OpenAI-compatible client to **`http://127.0.0.1:8080/v
 | Component | Requirement |
 |---|---|
 | **OS** | Windows 11 24H2 (x64) |
-| **GPU** | Intel Arc Xe2 GPU: **Arc Pro B70 / B65 (32 GB)** for all profiles; **10–24 GB Arc B-Series** (`ArcHitecture-F`); **Core Ultra 200V / Arc 140V 32 GB UMA** (`ArcHitecture-Small`) |
+| **GPU** | Intel Arc Xe2 GPU: **Arc Pro B70 / B65 (32 GB)** for all profiles; **10–24 GB Arc B-Series** (`ArcHitecture-F`); **Core Ultra 200V / Arc 140V 32 GB UMA** (`ArcHitecture-S`) |
 | **CPU** | Any `x86-64-v3` CPU (`AVX2 + FMA + F16C`); AMD Zen 5 `AVX-512` and `AVX-VNNI` are dispatched automatically |
-| **RAM** | **64 GB** recommended for 252K `ArcHitecture-H`; **32 GB** supported via `ArcHitecture-F` (64K), `ArcHitecture-Small` (32 GB UMA, 32K), and `ArcHitecture-L` (128K, Windows page file ≥ 32 GB) |
+| **RAM** | **64 GB** recommended for 252K `ArcHitecture-H`; **32 GB** supported via `ArcHitecture-F` (64K), `ArcHitecture-S` (32 GB UMA, 32K), and `ArcHitecture-L` (128K, Windows page file ≥ 32 GB) |
 | **Python / Build** | Python 3.11+ (Intel oneAPI 2026 `icx`, CMake 3.24+, and Ninja are required only when building from source) |
 
 ## Documentation

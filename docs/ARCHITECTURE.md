@@ -4,7 +4,7 @@
 
 **English** | [日本語](ARCHITECTURE.ja.md)
 
-This document describes the internal architecture, binary composition, hardware scaling mechanisms, runtime controls, and repository structure of **ArcHitecture-core v1.5.0**. For everyday setup and usage, start from the top-level [README](../README.md).
+This document describes the internal architecture, binary composition, hardware scaling mechanisms, runtime controls, and repository structure of **ArcHitecture-core v1.6.0**. For everyday setup and usage, start from the top-level [README](../README.md).
 
 ## 1. Engine Suite & Binary Composition
 
@@ -12,14 +12,14 @@ ArcHitecture-core is built completely offline with **0 external library links**,
 
 | Binary | Embedded Version | Approx. Size | License | Role & Technical Summary |
 |---|---|---:|---|---|
-| `architec.exe` | `architec-core-1.5.0` | ~28.52 MiB | `LGPL-3.0-or-later` (+ GPLv3 Sec. 7) | Mainline `Qwen3.8-Flash-Next` engine (`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`). 92 SPIR-V device images (`13,315,068 B`, `ContractionOff 13/275`), offline clean build in ~89.9 s. |
-| `architec-q4.exe` | `architec-q4-1.5.0` | ~29.14 MiB | `LGPL-3.0-or-later` (+ GPLv3 Sec. 7) | Dedicated `Qwen4-35B-A3B` engine (`ArcHitecture-F` & `F-loop`). Isolated `engine_q4/` overlay (`96` SPIR-V images, `ContractionOff 13/275`), embedded MTP, 4-slot batching, Adaptive Looped Core. |
+| `architec.exe` | `architec-core-1.6.0` | ~28.52 MiB | `LGPL-3.0-or-later` (+ GPLv3 Sec. 7) | Mainline `Qwen3.8-Flash-Next` engine (`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`). 92 SPIR-V device images (`13,315,068 B`, `ContractionOff 13/275`), offline clean build in ~89.9 s. |
+| `architec-q4.exe` | `architec-q4-1.6.0` | ~29.33 MiB | `LGPL-3.0-or-later` (+ GPLv3 Sec. 7) | Dedicated `Qwen4-35B-A3B` engine (`ArcHitecture-F`, `F-loop` & `S`). Isolated `engine_q4/` overlay (`96` SPIR-V images, `ContractionOff 13/275`), embedded MTP, 4-slot batching, Adaptive Looped Core, 3-tier UMA. |
 | `architec-vision.exe` | `architec-vision-core-1.3.0` | ~298.0 KiB | `MIT` | Pure-CPU multimodal Vision encoder with 3-ISA runtime dispatch (`avx512` / `avxvnni` / `avx2`), 0 GPU DLLs, and 0 resident VRAM (supports both Qwen3.8 and Qwen4 `mmproj`). |
-| `architec-launcher.exe` | `architec-launcher-1.3.0` | ~0.92 MiB | `MIT` | Pure C++20 + Win32 native GUI launcher with embedded multi-size icon (`16/32/48/256 px`), live telemetry, 4-model onboarding, conversation manager, and pre-launch GGUF/adapter checks. |
+| `architec-launcher.exe` | `architec-launcher-1.3.0` | ~0.92 MiB | `MIT` | Pure C++20 + Win32 native GUI launcher with embedded multi-size icon (`16/32/48/256 px`), live telemetry, 5-model onboarding, conversation manager, and pre-launch GGUF/adapter checks. |
 | `architec-device.exe`, `architec-gguf.exe`, `architec-dequant.exe`, `architec-plan.exe` | — | ~74–871 KiB | `LGPL-3.0+` / `MIT` | Standalone CLI utilities for SYCL/CPU capability probing, offline GGUF inspection, dequantization self-tests, and VRAM placement planning. |
 
 ### Host CPU Portability (`generic-x86_64-v3`)
-The default build (`generic-x86_64-v3`) compiles generic translation units strictly for `x86-64-v3` (`AVX2 + FMA + F16C`) while isolating AVX-512 kernels into five dedicated translation units (`expert.cpp`, `iq_avx512.cpp`, `tq_avx512.cpp`, `pinned_copy_avx512.cpp`, `vision_kernels_avx512.cpp`). At run time, CPUID/XCR0 probing automatically selects **AMD Zen 5 AVX-512 / VNNI / VBMI**, **AVX-VNNI**, or **AVX2**, verified mechanically via `tools/audit_avx512_isa.py` (`0` AVX-512 instructions in generic objects) and `43/43` CTest suites.
+The default build (`generic-x86_64-v3`) compiles generic translation units strictly for `x86-64-v3` (`AVX2 + FMA + F16C`) while isolating AVX-512 kernels into five dedicated translation units (`expert.cpp`, `iq_avx512.cpp`, `tq_avx512.cpp`, `pinned_copy_avx512.cpp`, `vision_kernels_avx512.cpp`). At run time, CPUID/XCR0 probing automatically selects **AMD Zen 5 AVX-512 / VNNI / VBMI**, **AVX-VNNI**, or **AVX2**, verified mechanically via `tools/audit_avx512_isa.py` (`0` AVX-512 instructions in generic objects) and `44/44` CTest suites.
 
 ## 2. Profile & Engine Internals
 
@@ -44,7 +44,7 @@ When an optional `loop_sidecar.safetensors` adapter (`rapid-mlx/Adaptive-Looped-
 - **`commit_p1` 1× KV/GDN cache**: Commits the Pass-1 (`pass=0`) anchor state so KV/GDN memory growth remains **1.00× (`0 MiB` extra KV growth from 32K to 128K/252K)**, leaving `6,698 MiB` free VRAM at 128K and `4,944 MiB` free at 252K on B70 32 GB.
 - **Dynamic `Auto` Gear & MTP window equivalence**: Uses 5 static SYCL subgraphs driven by the L27 4-stream hyper-connection syndrome (`tau_p1=2.536153`, `tau_p2=2.607781`) to exit early on easy tokens while looping up to 3 passes on hard reasoning steps (**102.22 tok/s** solo, **138.59 tok/s** 4-way, **50.0%** `high`-effort reasoning accuracy / **92.3%** on completed items), with anchor GDN/QSA rollback keeping parallel MTP verification windows (`W=1..8`) mathematically equivalent to 1-token sequential decode.
 
-### 2.5 `ArcHitecture-Small` (3-Tier UMA Zero-Copy 1× Path for Core Ultra 200V / 32 GB UMA)
+### 2.5 `ArcHitecture-S` (`ArcHitecture-Small`: 3-Tier UMA Zero-Copy 1× Path for Core Ultra 200V / 32 GB UMA)
 When `architec-q4.exe` detects an integrated GPU via `ext_oneapi_is_integrated_gpu` (`own/q4/runtime/q4_uma_policy_q4.hpp`, Kill-Switch `ARCHI_UMA_DISABLE=1`; 100% inactive on discrete GPUs), it activates a 3-tier zero-page-cache memory hierarchy tailored for 32 GB LPDDR5X UMA hosts (Intel Core Ultra 7 258V / Arc 140V 16 GB):
 - **Empirical WDDM residency budget & automatic policy**: Caps GPU-resident `usm_host` allocation safely below the Windows WDDM combined USM ceiling (`total_phys/2 + 1024 MiB`, override `ARCHI_UMA_WDDM_CAP_MIB`) while preserving real-time OS `avail_phys >= 3.0 GiB`. Minimizes SYCL Graph windows (`--spec 4 --suffix-draft 0 --lookup-chain 0`), caps CPU workers (`--pool-workers 3`) to prevent GPU bandwidth starvation, and defaults to `--pcie-frac 1.00`.
 - **L1 (`usm_host` Direct I/O 1× slab)**: Allocates 2 GiB-chunked 4 KiB-aligned `usm_host` slabs (`engine_q4/core/expert_cache_q4.cpp`) and loads `experts.bin` directly with 4-thread `FILE_FLAG_NO_BUFFERING` (`own/q4/memory/q4_uma_direct_loader.hpp`, `2,980–3,006 MB/s`, 0 OS file-cache duplication), disabling `trim_ws` on zero-copy slabs so Windows does not evict resident slabs to Standby.

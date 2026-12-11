@@ -18,7 +18,7 @@
 ## 主な特徴
 
 - **迷わず使える Windows GUI ＆ バッチ操作**: `architec-launcher.exe` を開くだけで、環境診断・モデルの自動ダウンロード（進捗バー付き）・サーバーの起動／停止・会話履歴の管理が 1 画面で行えます（`.bat` スクリプトによる CLI 運用にも対応）。
-- **32 GB 統合メモリノート PC から 32 GB dGPU まで幅広く対応**: 32 GB VRAM 機（Arc Pro B70 / B65）での **252K 超長文推論**、10〜32 GB 離散 GPU 向け高速並列の `ArcHitecture-F` に加え、**Intel Core Ultra 200V（Arc 140V 32 GB UMA）** 向け 3 層ゼロコピー **`ArcHitecture-Small`** を標準統合しています。
+- **32 GB 統合メモリノート PC から 32 GB dGPU まで幅広く対応**: 32 GB VRAM 機（Arc Pro B70 / B65）での **252K 超長文推論**、10〜32 GB 離散 GPU 向け高速並列の `ArcHitecture-F` に加え、**Intel Core Ultra 200V（Arc 140V 32 GB UMA）** 向け 3 層ゼロコピー **`ArcHitecture-S`** を標準統合しています。
 - **そのまま繋がる OpenAI 互換 `:8080` API**: 各種コーディングエージェント、チャット UI、OpenAI SDK からそのまま接続可能（SSE ストリーミング、Tool Calling、追加 VRAM ゼロの純 CPU Vision、`/v1/tokenize`、`/v1/conversations`、任意の `ARCHI_API_KEY` 認証）。
 - **完全自己完結・ポータブル設計**: 外部ライブラリ依存 0・同梱 `.dll` 0・モデル重み同梱 0。汎用 `x86-64-v3` CPU で動作し、実行時に AMD Zen 5 `AVX-512`・`AVX-VNNI`・`AVX2` を自動選択します。
 
@@ -28,11 +28,11 @@
 
 | プロファイル | 対応モデル（`--model`） | 推奨 PC 環境（RAM / VRAM） | 向いている用途・参考速度（Arc Pro B70 実測） |
 |---|---|---|---|
-| **`ArcHitecture-H`** *（推奨既定）* | `Qwen3.8-Flash-Next`（`ud-iq4-xs` / `iq3-s`） | **64 GB RAM** / 32 GB VRAM | 日本語の自然さ・Tool Calling 精度重視・**252K** 長文運用（**77〜82 tok/s**） |
+| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next`（`ud-iq4-xs` / `iq3-s`） | **64 GB RAM** / 32 GB VRAM | 日本語の自然さ・Tool Calling 精度重視・**252K** 長文運用（**77〜82 tok/s**） |
+| **`ArcHitecture-L`** | `Qwen3.8 Gyro-M`（`gyro-m`） | **32 GB RAM**（ページファイル 32 GB 以上）/ 32 GB VRAM | 32 GB RAM 環境で Qwen3.8 を **128K** コンテキスト運用（**74 tok/s**） |
 | **`ArcHitecture-F`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b`） | **32 GB+ RAM** / **10〜32 GB VRAM** | 最高速度・並列処理（単発 **141 tok/s**・4 並列 **209 tok/s**；10 GB 模擬 **約 101 tok/s**） |
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` ＋ Loop アダプタ | **32 GB+ RAM** / **10–32 GB VRAM** | 数学・アルゴリズム等の難問に対する深思考モード（単発 **102 tok/s**・1×KV 省メモリ） |
-| **`ArcHitecture-Small`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b-iq4-xs`） | **32 GB 統合メモリ**（Core Ultra 200V / Arc 140V） | ノート PC 向け 3 層 UMA ゼロコピー推論（PL2 ピーク **31.2 tok/s**・PL1 17W 定常 **19〜20 tok/s**・32K） |
-| **`ArcHitecture-L`** | `Qwen3.8 Gyro-M`（`gyro-m`） | **32 GB RAM**（ページファイル 32 GB 以上）/ 32 GB VRAM | 32 GB RAM 環境で Qwen3.8 を **128K** コンテキスト運用（**74 tok/s**） |
+| **`ArcHitecture-S`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b-iq4-xs`） | **32 GB 統合メモリ**（Core Ultra 200V / Arc 140V） | ノート PC 向け 3 層 UMA ゼロコピー推論（PL2 ピーク **31.2 tok/s**・PL1 17W 定常 **19〜20 tok/s**・32K） |
 
 ## クイックスタート（Windows）
 
@@ -65,9 +65,9 @@ start.bat
 | 項目 | 要件 |
 |---|---|
 | **OS** | Windows 11 24H2（x64） |
-| **GPU** | Intel Arc Xe2 GPU：全プロファイル対応は **Arc Pro B70 / B65（32 GB）**、`ArcHitecture-F` は **10〜24 GB Arc B シリーズ**、`ArcHitecture-Small` は **Core Ultra 200V / Arc 140V（32 GB UMA）** に対応 |
+| **GPU** | Intel Arc Xe2 GPU：全プロファイル対応は **Arc Pro B70 / B65（32 GB）**、`ArcHitecture-F` は **10〜24 GB Arc B シリーズ**、`ArcHitecture-S` は **Core Ultra 200V / Arc 140V（32 GB UMA）** に対応 |
 | **CPU** | 汎用 `x86-64-v3` CPU（`AVX2 + FMA + F16C`；AMD Zen 5 `AVX-512` や `AVX-VNNI` は実行時に自動適用） |
-| **RAM** | **64 GB 推奨**（252K `ArcHitecture-H`）；**32 GB 対応**（`ArcHitecture-F` 64K、`ArcHitecture-Small` 32 GB UMA / 32K、およびページファイル 32 GB 以上での `ArcHitecture-L` 128K） |
+| **RAM** | **64 GB 推奨**（252K `ArcHitecture-H`）；**32 GB 対応**（`ArcHitecture-F` 64K、`ArcHitecture-S` 32 GB UMA / 32K、およびページファイル 32 GB 以上での `ArcHitecture-L` 128K） |
 | **Python / ビルド** | Python 3.11 以上（Intel oneAPI 2026 `icx`・CMake 3.24+・Ninja はソースからビルドする場合のみ必要） |
 
 ## ドキュメント一覧

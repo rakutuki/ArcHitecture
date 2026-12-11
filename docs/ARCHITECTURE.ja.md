@@ -4,7 +4,7 @@
 
 [English](ARCHITECTURE.md) | **日本語**
 
-本ドキュメントでは、**ArcHitecture-core v1.5.0** の内部アーキテクチャ、実行バイナリ構成、省メモリ／省 VRAM スケーリング機構、ランタイム制御、およびリポジトリ構造を解説します。基本的な使い方や導入手順はトップページの [README.ja.md](../README.ja.md) を参照してください。
+本ドキュメントでは、**ArcHitecture-core v1.6.0** の内部アーキテクチャ、実行バイナリ構成、省メモリ／省 VRAM スケーリング機構、ランタイム制御、およびリポジトリ構造を解説します。基本的な使い方や導入手順はトップページの [README.ja.md](../README.ja.md) を参照してください。
 
 ## 1. エンジンスイートとバイナリ構成
 
@@ -12,14 +12,14 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 
 | バイナリ | 埋め込みバージョン | サイズ目安 | ライセンス | 役割と技術仕様 |
 |---|---|---:|---|---|
-| `architec.exe` | `architec-core-1.5.0` | 約 28.52 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 本線 `Qwen3.8-Flash-Next` エンジン（`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`）。SPIR-V 92 個（`13,315,068 B`, `ContractionOff 13/275`）、クリーンビルド約 89.9 秒。 |
-| `architec-q4.exe` | `architec-q4-1.5.0` | 約 29.14 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 専用 `Qwen4-35B-A3B` エンジン（`ArcHitecture-F` / `F-loop`）。`engine_q4/` 分離構成（SPIR-V 96 個、`ContractionOff 13/275`）、内蔵 MTP・4 並列・Adaptive Looped 対応。 |
+| `architec.exe` | `architec-core-1.6.0` | 約 28.52 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 本線 `Qwen3.8-Flash-Next` エンジン（`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`）。SPIR-V 92 個（`13,315,068 B`, `ContractionOff 13/275`）、クリーンビルド約 89.9 秒。 |
+| `architec-q4.exe` | `architec-q4-1.6.0` | 約 29.33 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 専用 `Qwen4-35B-A3B` エンジン（`ArcHitecture-F` / `F-loop` / `S`）。`engine_q4/` 分離構成（SPIR-V 96 個、`ContractionOff 13/275`）、内蔵 MTP・4 並列・Adaptive Looped・3 層 UMA 対応。 |
 | `architec-vision.exe` | `architec-vision-core-1.3.0` | 約 298.0 KiB | `MIT` | 純 CPU マルチモーダル Vision エンコーダ。3 ISA 自動選択（`avx512` / `avxvnni` / `avx2`）、GPU DLL 0、常駐 VRAM 0（Qwen3.8 / Qwen4 両 `mmproj` 対応）。 |
-| `architec-launcher.exe` | `architec-launcher-1.3.0` | 約 0.92 MiB | `MIT` | 純 C++20＋Win32 ネイティブ GUI ランチャー。マルチサイズアイコン（`16/32/48/256 px`）内蔵、ライブメトリクス、4 モデル導入、会話管理、起動前 GGUF/アダプタ検証。 |
+| `architec-launcher.exe` | `architec-launcher-1.3.0` | 約 0.92 MiB | `MIT` | 純 C++20＋Win32 ネイティブ GUI ランチャー。マルチサイズアイコン（`16/32/48/256 px`）内蔵、ライブメトリクス、5 モデル導入、会話管理、起動前 GGUF/アダプタ検証。 |
 | `architec-device.exe`, `architec-gguf.exe`, `architec-dequant.exe`, `architec-plan.exe` | — | 約 74〜871 KiB | `LGPL-3.0+` / `MIT` | SYCL/CPU 機能診断、オフライン GGUF ヘッダ検査、逆量子化単体検証、VRAM 配置計画試算用の独立 CLI ツール群。 |
 
 ### ホスト CPU ポータビリティ（`generic-x86_64-v3`）
-既定ビルド（`generic-x86_64-v3`）は汎用翻訳単位を `x86-64-v3`（`AVX2 + FMA + F16C`）でコンパイルし、AVX-512 命令を専用 5 TU（`expert.cpp`, `iq_avx512.cpp`, `tq_avx512.cpp`, `pinned_copy_avx512.cpp`, `vision_kernels_avx512.cpp`）のみへ完全隔離しています。実行時の CPUID/XCR0 判定により **AMD Zen 5 AVX-512 / VNNI / VBMI**・**AVX-VNNI**・**純 AVX2** を自動選択し、`tools/audit_avx512_isa.py`（汎用オブジェクトへの AVX-512 混入 `0 件`）と `43/43` CTest で機械検証しています。
+既定ビルド（`generic-x86_64-v3`）は汎用翻訳単位を `x86-64-v3`（`AVX2 + FMA + F16C`）でコンパイルし、AVX-512 命令を専用 5 TU（`expert.cpp`, `iq_avx512.cpp`, `tq_avx512.cpp`, `pinned_copy_avx512.cpp`, `vision_kernels_avx512.cpp`）のみへ完全隔離しています。実行時の CPUID/XCR0 判定により **AMD Zen 5 AVX-512 / VNNI / VBMI**・**AVX-VNNI**・**純 AVX2** を自動選択し、`tools/audit_avx512_isa.py`（汎用オブジェクトへの AVX-512 混入 `0 件`）と `44/44` CTest で機械検証しています。
 
 ## 2. 各プロファイル・エンジンの内部機構
 
@@ -44,7 +44,7 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 - **`commit_p1` 1×KV/GDN キャッシュ**: Pass 1（`pass=0`）のアンカー状態のみを確定させることで、文脈長に対する KV/GDN メモリ成長を **1.00×（32K→128K/252K の追加 KV 増加 `0 MiB`）** に抑え、B70 32 GB 上で 128K 時 `6,698 MiB`・252K 時 `4,944 MiB` の空き VRAM を確保します。
 - **動的 `Auto` Gear と MTP 並列検証窓の等価統合**: L27 の 4 ストリーム HC シンドローム閾値（`tau_p1=2.536153`, `tau_p2=2.607781`）に基づく 5 静的 SYCL サブグラフにより、平易なトークンは早期終了しつつ難問の思考ステップに計算量を集中させます（単発 **102.22 tok/s**・4 並列 **138.59 tok/s**・`high` 推論正答率 **50.0%** / 完答正答率 **92.3%**）。アンカー GDN/QSA 復元により MTP 並列検証窓（`W=1..8`）でも 1 トークン逐次デコードと数学的等価性を保ちます。
 
-### 2.5 `ArcHitecture-Small`（Core Ultra 200V / 32 GB UMA 向け 3 層ゼロコピー 1× 経路）
+### 2.5 `ArcHitecture-S`（`ArcHitecture-Small`：Core Ultra 200V / 32 GB UMA 向け 3 層ゼロコピー 1× 経路）
 `architec-q4.exe` が `ext_oneapi_is_integrated_gpu` により統合 GPU を自動検出すると（`own/q4/runtime/q4_uma_policy_q4.hpp`、Kill-Switch `ARCHI_UMA_DISABLE=1`、離散 GPU では 100% 非活性）、32 GB LPDDR5X UMA 機（Intel Core Ultra 7 258V / Arc 140V 16 GB）向けの 3 層ゼロページキャッシュ階層を有効化します：
 - **Windows WDDM 実効レジデンシ予算制御と自動ポリシー**: Windows WDDM の合計 GPU USM 天井（`total_phys/2 + 1024 MiB`、オーバーライド `ARCHI_UMA_WDDM_CAP_MIB`）と OS 空き物理 RAM `>= 3.0 GiB` の双方を厳守し、SYCL Graph 窓最小化（`--spec 4 --suffix-draft 0 --lookup-chain 0`）、CPU スレッド上限（`--pool-workers 3` による GPU 帯域餓死防止）、および `--pcie-frac 1.00` を自動適用します。
 - **L1（`usm_host` Direct I/O 1× スラブ）**: 2 GiB 分割・4 KiB アラインの `usm_host` スラブ（`engine_q4/core/expert_cache_q4.cpp`）へ 4 スレッド `FILE_FLAG_NO_BUFFERING` で `experts.bin` を直接ロードし（`own/q4/memory/q4_uma_direct_loader.hpp`, `2,980–3,006 MB/s`, OS ファイルキャッシュ二重保持 0 B）、ゼロコピースラブ有効時は `trim_ws` を抑止して Standby 退避を防ぎます。
