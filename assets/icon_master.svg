@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Origin: own (ArcHitecture) -->
+<!-- SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ArcHitecture Application Icon (Arc Pro B70 Indigo Shadow Edition)">
+  <defs>
+    <!-- Matte-Black Workstation Tile (Arc Pro B70 Shroud Inspired) -->
+    <linearGradient id="tileGrad" x1="12" y1="12" x2="244" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E232C"/>
+      <stop offset="50%" stop-color="#12151C"/>
+      <stop offset="100%" stop-color="#090B10"/>
+    </linearGradient>
+
+    <!-- Machined Dark Metal Rim -->
+    <linearGradient id="rimGrad" x1="12" y1="12" x2="244" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#64748B" stop-opacity="0.55"/>
+      <stop offset="55%" stop-color="#1E293B" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#3B1D8C" stop-opacity="0.30"/>
+    </linearGradient>
+
+    <!-- Subtle Ambient Core Glow -->
+    <radialGradient id="ambientGlow" cx="128" cy="128" r="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00D4FF" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#0068B5" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#090B10" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Back Orbital Ring Gradient (Anodized Cobalt to Deep Indigo) -->
+    <linearGradient id="ringBackGrad" x1="72" y1="68" x2="188" y2="184" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="55%" stop-color="#005A9E"/>
+      <stop offset="100%" stop-color="#3B1D8C"/>
+    </linearGradient>
+
+    <!-- Front Orbital Ring Gradient (Cobalt Catchlight -> Pro Blue -> Indigo-Purple Shadow) -->
+    <linearGradient id="ringFrontGrad" x1="68" y1="74" x2="192" y2="192" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="32%" stop-color="#0078D4"/>
+      <stop offset="68%" stop-color="#005A9E"/>
+      <stop offset="86%" stop-color="#3B1D8C"/>
+      <stop offset="100%" stop-color="#5B21B6"/>
+    </linearGradient>
+
+    <!-- Upper-Left Wedge Gradient (Anodized Intel Pro Cobalt Blue) -->
+    <linearGradient id="wedgeTopGrad" x1="82" y1="128" x2="192" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#005A9E"/>
+      <stop offset="48%" stop-color="#0078D4"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+
+    <!-- Lower-Right Wedge Gradient (Pro Blue with Subtle Indigo Shadow) -->
+    <linearGradient id="wedgeBotGrad" x1="198" y1="64" x2="130" y2="174" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="45%" stop-color="#0068B5"/>
+      <stop offset="82%" stop-color="#2E2A8A"/>
+      <stop offset="100%" stop-color="#4C1D95"/>
+    </linearGradient>
+
+    <!-- Lower-Right Tail Fin (Indigo-Shadow Accent) -->
+    <linearGradient id="tailBotGrad" x1="92" y1="168" x2="64" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B1D8C"/>
+      <stop offset="100%" stop-color="#5B21B6"/>
+    </linearGradient>
+
+    <!-- Electric Cyan Energy Core Slash -->
+    <linearGradient id="slashGrad" x1="50" y1="206" x2="206" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#00C7FD" stop-opacity="0.85"/>
+      <stop offset="35%" stop-color="#67E8F9"/>
+      <stop offset="50%" stop-color="#FFFFFF"/>
+      <stop offset="68%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#00E5FF" stop-opacity="0.90"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Layer 1: Matte-Black Rounded-Square Tile -->
+  <rect x="12" y="12" width="232" height="232" rx="48" ry="48" fill="url(#tileGrad)"/>
+  <rect x="13.5" y="13.5" width="229" height="229" rx="46.5" ry="46.5" fill="none" stroke="url(#rimGrad)" stroke-width="2.5"/>
+
+  <!-- Layer 2: Ambient Compute Glow -->
+  <circle cx="128" cy="128" r="78" fill="url(#ambientGlow)"/>
+
+  <!-- Layer 3: Back Half of Tilted Orbital Arc Ring (Passes Behind Central Wedge) -->
+  <g transform="rotate(45 128 128)">
+    <path
+      d="M 40,128 A 88,44 0 0,1 216,128 L 201,128 A 73,33 0 0,0 55,128 Z"
+      fill="url(#ringBackGrad)"
+      fill-opacity="0.88"/>
+  </g>
+
+  <!-- Layer 4: Central Split Architectural Wedge (Upper-Left & Lower-Right) -->
+  <!-- Upper-Left Main Wedge -->
+  <polygon points="192,58 94,96 82,126 102,142 118,116 156,90" fill="url(#wedgeTopGrad)"/>
+  <polygon points="192,58 94,96 104,104 166,78" fill="#BAE6FD" fill-opacity="0.28"/>
+  <polygon points="94,96 82,126 102,142 108,132 95,121 104,104" fill="#0C4A6E" fill-opacity="0.42"/>
+
+  <!-- Lower-Right Main Wedge (Mirrored Across Diagonal, Indigo-Shadowed Lower Bevel) -->
+  <polygon points="198,64 160,162 130,174 114,154 140,138 166,100" fill="url(#wedgeBotGrad)"/>
+  <polygon points="198,64 166,100 156,112 184,78" fill="#7DD3FC" fill-opacity="0.25"/>
+  <polygon points="160,162 130,174 114,154 124,148 135,161 152,152" fill="#3B1D8C" fill-opacity="0.62"/>
+
+  <!-- Lower-Left Tail Fins Flanking the Slash -->
+  <polygon points="74,150 54,192 88,164" fill="#0068B5"/>
+  <polygon points="106,182 64,202 92,168" fill="url(#tailBotGrad)"/>
+
+  <!-- Layer 5: Front Half of Tilted Orbital Arc Ring (Cobalt -> Deep Indigo-Purple Shadow) -->
+  <g transform="rotate(45 128 128)">
+    <path
+      d="M 40,128 A 88,44 0 0,0 216,128 L 199,128 A 71,30 0 0,1 57,128 Z"
+      fill="url(#ringFrontGrad)"/>
+    <!-- Crisp Upper-Left Specular Rim on Front Arc -->
+    <path
+      d="M 42,128 A 86,42 0 0,0 112,169 L 114,164 A 79,36 0 0,1 48,128 Z"
+      fill="#7DD3FC"
+      fill-opacity="0.32"/>
+    <!-- Subtle Indigo-Violet Metallic Edge on Lower-Right Arc -->
+    <path
+      d="M 156,166 A 86,42 0 0,0 214,128 L 204,128 A 76,34 0 0,1 152,161 Z"
+      fill="#7C3AED"
+      fill-opacity="0.38"/>
+  </g>
+
+  <!-- Layer 6: Diagonal Electric Cyan Energy Core Slash -->
+  <polygon points="50,206 123,123 206,50 133,133" fill="#00D4FF" fill-opacity="0.36"/>
+  <polygon points="54,202 125,125 202,54 131,131" fill="url(#slashGrad)"/>
+  <polygon points="68,188 126.5,126.5 188,68 129.5,129.5" fill="#FFFFFF" fill-opacity="0.92"/>
+</svg>

@@ -1,6 +1,8 @@
 <!-- Origin: own (ArcHitecture) -->
 # Usage and Benchmarks
 
+> **Dedicated Guides (English / 日本語)**: [GUI Guide](GUI.md) ([日本語](GUI.ja.md)) · [CLI Guide](CLI.md) ([日本語](CLI.ja.md)) · [Build Guide](BUILD.md) ([日本語](BUILD.ja.md)) · [Benchmarks](BENCHMARKS.md) ([日本語](BENCHMARKS.ja.md))
+
 ## Target models
 
 ArcHitecture-core `v1.3.0` supports four verified model packs across two engines (`architec.exe` for Qwen3.8-Flash-Next and `architec-q4.exe` for Qwen4-35B-A3B):

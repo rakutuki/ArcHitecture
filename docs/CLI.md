@@ -1,0 +1,184 @@
+<!-- Origin: own (ArcHitecture) -->
+<!-- SPDX-License-Identifier: MIT -->
+# ArcHitecture-core — CLI Guide & Command Reference
+
+**English** | [日本語](CLI.ja.md)
+
+This document lists all CLI entry points, batch scripts, server options, engine flags (`architec.exe`, `architec-q4.exe`, `architec-vision.exe`, `architec-launcher.exe`), utility tools, HTTP API endpoints, and environment variables in **ArcHitecture-core v1.5.0**.
+
+---
+
+## 1. Root Batch Scripts (Windows)
+
+Run from the repository or extracted binary bundle root:
+
+| Command | Description & Flags |
+|---|---|
+| `setup.bat` | One-stop setup wizard (environment check, `.venv` creation, offline build if `bin\architec.exe` is absent, model setup). Flags: `--check-only`, `--skip-build`, `--skip-model`, `--yes` |
+| `build.bat` | Offline build with Intel oneAPI `icx` + Ninja + CMake. Flags: `--preset generic-x86_64-v3` (default) \| `--preset zen5-b70-native`, `--test`, `--no-test` |
+| `download_model.bat` | Guided model downloader / pack builder (wrapper around `tools\prepare_model.py`). Without arguments: prints catalog and prompts (Enter = `auto`). With arguments: passes flags directly to `tools\prepare_model.py` (e.g. `download_model.bat --model qwen4-35b-a3b`) |
+| `start.bat` | Activates `.venv` & oneAPI, sets `ZES_ENABLE_SYSMAN=1`, and launches `own\serve\server.py --engine architec --config config\architec.json --port 8080` |
+
+---
+
+## 2. OpenAI-Compatible API Server (`own/serve/server.py`)
+
+```bat
+python own\serve\server.py --engine architec --config config\architec.json --port 8080
+```
+
+| Flag | Default / Values | Description |
+|---|---|---|
+| `--engine` | `architec` | Backend identifier (`architec` works for both `architec.exe` and `architec-q4.exe` via `config["exe"]`) |
+| `--config <path>` | — | Path to server JSON config (e.g. `config\architec.json`) |
+| `--host <ip>` | `127.0.0.1` | Bind IP address (`0.0.0.0` requires setting `ARCHI_API_KEY` on non-private networks) |
+| `--port <port>` | `8080` | TCP listening port |
+| `--api-key <key>` | *(off)* | Require `Authorization: Bearer <key>` or `X-API-Key: <key>` (or set `ARCHI_API_KEY`) |
+| `--tokenizer <dir>` | *(from config)* | Tokenizer directory override |
+| `--vision <path>` | *(from config)* | Enable/override Vision runner config |
+| `--keepwarm-s <sec>` | `25` | Idle keepwarm interval in seconds (prevents Windows WDDM ~60 s VRAM eviction) |
+| `--lang-guard` | `off` \| `auto` \| `ja` | Dynamic Japanese Language Guard mode (default `off`; `auto` recommended for Japanese) |
+| `--lang-guard-think` | *(flag)* | Also apply Language Guard inside `<think>` blocks |
+| `--top-nsigma <val>` | `-1.0` (OFF) | Default Top-$n\sigma$ sampling threshold on `architec-q4.exe` (`1.2` recommended for `T=1.0` thinking) |
+| `--cvec-enabled` | `off` \| `on` | Enable Runtime Control Vector steering (default `off`) |
+| `--cvec-path <gguf>` | — | Path to user-supplied Control Vector `.gguf` |
+| `--cvec-scale <f>` | `1.0` | Default Control Vector steering scale |
+| `--cvec-mode` | `project` \| `add` | Orthogonal projection (`project`, recommended) or additive (`add`) |
+| `--cvec-dir` | `per-layer` \| `shared` | Per-layer direction (`per-layer`, recommended) or shared |
+| `--cvec-layers <a-b>` | `4-44` / `4-36` | Layer range (`4-44` for Qwen3.8, `4-36` for Qwen4-35B-A3B) |
+| `--conversation-save <dir>` | *(from config)* | Directory for persisted conversation KV snapshots (`ACZ1` compressed when `--conversation-save-compress` is set) |
+| `--expert-profile <file>` / `--expert-profile-save <file>` | *(from config)* | Load/save learned MoE expert routing profile (`--expert-profile-save-every N`) |
+
+---
+
+## 3. Core Inference Engines (`architec.exe` & `architec-q4.exe`)
+
+Both binaries share the core CLI contract; `architec-q4.exe` adds Qwen4-specific VRAM budgeting, `--ple-io`, multi-slot batching, Top-$n\sigma$, and Adaptive Looped (`F-loop`) options.
+
+### 3.1 Common Flags (`architec.exe` & `architec-q4.exe`)
+
+| Category | Flag | Description |
+|---|---|---|
+| **Info / Mode** | `--version`, `--help`, `--serve` | Print version / help, or run in JSON-line IPC serve mode (used by `server.py`) |
+| **Model Files** | `--pack <dir>`, `--native <gguf>`, `--ple-gguf <gguf>`, `--mtp <dir\|auto\|off>` | Expert pack directory, native GGUF shard 1, PLE/Engram GGUF, and MTP draft head (`auto` uses embedded `blk.40 Q5_K` on `architec-q4.exe`) |
+| **Context & KV** | `--max-context <N>`, `--kv <int8\|q4\|bf16>`, `--kv-grow`, `--no-kv-grow` | Max context length (e.g. `65536`, `131072`, `262144`) and KV cache quantization |
+| **VRAM & Cache** | `--expert-cache <auto\|N>`, `--expert-profile <file>`, `--expert-profile-save <file>`, `--pcie-frac <f>`, `--prefill <auto\|...>` | Resident expert slot count (`auto` probes free VRAM), learned routing profile, PCIe split, and prefill strategy |
+| **Speculation** | `--spec <N>`, `--spec-min-p <f>`, `--suffix-draft <N>`, `--lookup-chain <N>`, `--mtp-hnorm <pooled\|...>` | Speculative decoding window (`4` for Qwen3.8, `5` for Qwen4) and suffix/lookup drafting |
+| **Sampling** | `--temperature <f>`, `--top-p <f>`, `--top-k <N>`, `--greedy`, `--seed <N>`, `--max-new <N>` | Sampling controls for direct CLI inference (`--tokens` / `--tokens-file`) |
+| **Conversation Cache** | `--conversation-cache-mib <M>`, `--conversation-cache-min-free-mib <M>`, `--conversation-save <dir>`, `--conversation-save-compress`, `--prompt-cache-tail`, `--prompt-cache-spread` | In-RAM & disk (`ACZ1`) conversation KV checkpointing |
+| **Control Vector** | `--control-vector <gguf>`, `--control-vector-scaled <gguf:scale>`, `--control-vector-layer-range <a-b>`, `--cvec-mode <project\|add>`, `--cvec-dir <per-layer\|shared>` | Runtime Control Vector injection (0 B VRAM when omitted) |
+| **Vision** | `--vision` | Enable multimodal embedding input channel in `--serve` mode |
+| **Diagnostics** | `--stats`, `--stage-timing`, `--hw-bench`, `--kernel-bench`, `--no-capture` | Performance / profiling diagnostics |
+
+### 3.2 `architec-q4.exe` Exclusive Flags (`ArcHitecture-F` & `ArcHitecture-F-loop`)
+
+| Flag | Default / Values | Description |
+|---|---|---|
+| `--ple-io <direct\|mmap>` | `direct` | Direct unbuffered SSD I/O for 20B standalone `engram-Q8_0.gguf_file` (keeps working set ~1.5 GiB) |
+| `--vram-budget-mib <M>` | *(auto)* | Hard VRAM cap in MiB (e.g. `9728` for 10 GB Arc B570, `11776` for 12 GB Arc B580) |
+| `--batch <auto\|1..8>` | `auto` | Multi-slot parallel inference (auto-admits up to 4 slots @ 64K / 3 slots @ 128K on B70 32 GB; safely falls back to 1 slot on 10 GB) |
+| `--batch-mtp` / `--no-batch-mtp` | enabled | Enable/disable speculative MTP inside multi-slot batch execution |
+| `--top-nsigma <val>` | `-1.0` (OFF) | Top-$n\sigma$ truncation using raw-logit std (`1.2` recommended for `T=1.0` thinking with `--lang-guard auto`) |
+| `--loop-adapter <path>` | *(none)* | Path to `loop_sidecar.safetensors` (`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`) to enable `ArcHitecture-F-loop` |
+| `--loop-mode <off\|fixed\|auto>` | `off` | Adaptive Looped execution mode (`auto` = 1–3 pass adaptive `Auto` Gear; `fixed` = fixed `--loop-passes`) |
+| `--loop-passes <1\|2\|3>` | `3` | Maximum (in `auto`) or fixed recurrence depth |
+| `--loop-cache-mode <commit_p1>` | `commit_p1` | 1x KV cache policy (commits Pass 1 KV state; 0 MiB extra KV growth at 128K/252K) |
+| `--loop-prefill <t1\|full>` | `t1` | Prefill pass depth policy |
+| `--loop-tau-p1 <f>`, `--loop-tau-p2 <f>` | *(spec defaults)* | `Auto` Gear early-exit syndrome thresholds for Pass 1 / Pass 2 |
+| `--loopcd-omega <f>`, `--loopcd-ref <mode>` | `0.0` (OFF) | Optional `LoopCD-Hidden` contrastive decoding weight |
+
+---
+
+## 4. Vision Runner & Standalone Utilities
+
+| Executable | Key Flags | Purpose |
+|---|---|---|
+| `architec-vision.exe` | `--version`, `--selftest`, `--mmproj <gguf>`, `--model <gguf>`, `--max-tokens <N>`, `--threads <N>`, `--gpu` (optional) | Pure-CPU multimodal image encoder (3-ISA auto dispatch: `avx512`/`avxvnni`/`avx2`, 0 resident VRAM) |
+| `architec-launcher.exe` | `--version`, `--selftest`, `--check-env`, `--headless-build`, `--headless-run`, `--gui-smoke-ms <ms>` | Pure Win32 GUI launcher (see [GUI Guide](GUI.md)) |
+| `architec-device.exe` | `--json`, `--cpu`, `--selftest` | Probe SYCL/Level Zero GPUs, Xe2 capabilities, and CPU ISA features |
+| `architec-gguf.exe` | `<file.gguf>` | Inspect GGUF metadata and tensor layouts offline |
+| `architec-dequant.exe` | *(self-test)* | Run standalone CPU dequantization kernel verification |
+| `architec-plan.exe` | `--vram`, `--max-context`, `--dense`, `--embd`, `--state`, `--pool`, `--workspace`, `--help` | Compute VRAM/expert-slot placement plans offline |
+
+---
+
+## 5. Python Management & Audit Tools (`tools/`)
+
+```bat
+python tools\prepare_model.py --list-models
+python tools\prepare_model.py --list-gpu-presets
+python tools\prepare_model.py --model qwen4-35b-a3b --gpu-preset pro-b70-32gb
+python tools\prepare_model.py --model qwen4-35b-a3b --loop-adapter
+python tools\prepare_model.py --write-config-only --model ud-iq4-xs
+```
+
+| Script | Key Flags | Purpose |
+|---|---|---|
+| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb}`, `--loop-adapter`, `--loop-mode`, `--vram-budget-mib`, `--max-context`, `--batch`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only` | Download shards (resumable), pack experts, convert `mmproj` to `Q8_0`, optionally fetch the `F-loop` adapter, and write `config\architec.json` |
+| `tools/build_pack.py` | `--layers <N>`, `--experts <N>` | Convert GGUF MoE expert tensors into `experts.bin` pack format |
+| `tools/audit_zero_deps.py` | `--repo <dir>`, `--binary <exe>...`, `--json-out <file>`, `--archive-mode` | Run all 20 zero-external-dependency, license, origin-tag, PII, and PE-import gates |
+| `tools/audit_avx512_isa.py` | `--build-dir <dir>` | Verify 0 AVX-512 instructions leak into generic `x86-64-v3` object files |
+| `tools/package_release.py` | `--build-dir <dir>`, `--out-dir <dir>`, `--version <ver>`, `--target-arch <arch>`, `--verify` | Build and verify deterministic source + binary ZIPs (`dll=0, gguf=0, safetensors=0`) |
+| `tools/generate_launcher_icon.py` | `--out <ico>`, `--check`, `--dump-png-dir <dir>` | Deterministically generate/verify the 4-size (`16/32/48/256 px`) Win32 `.ico` using stdlib only |
+
+---
+
+## 6. HTTP API Endpoints (`:8080`)
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /health` | Readiness check (`{"loaded": true, "status": "ok"}`) |
+| `GET /metrics` | Engine version, `expert_slots`, `vram_free_mib`, `batch_slots`, `active_slots`, `uptime_s`, `vision`, `runtime_control`, `conversations`, `structured_outputs`, `engine_failure` |
+| `GET /v1/models` / `GET /v1/models/<id>` | OpenAI-compatible model listing & lookup (supports canonical `architec-*` and legacy `xe-strata-*` aliases) |
+| `POST /v1/chat/completions` | Chat completions: `stream: true` (SSE), `tools` (Tool Calling), `image_url` (`data:` Vision), `response_format` (`json_object` & strict `json_schema`), `top_nsigma`, `reasoning_effort`, `cvec_scale` |
+| `POST /v1/tokenize` (alias `/tokenize`) | Tokenize input text and return `{count, tokens}` |
+| `GET /v1/conversations` | List saved conversation snapshots (physical disk paths hidden) |
+| `DELETE /v1/conversations/<id>` | Delete a saved conversation snapshot by ID |
+
+Example (`POST /v1/chat/completions` with strict `json_schema`):
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "architec-ud-iq4-xs",
+  "messages": [{"role": "user", "content": "Return the answer for 2+2."}],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "math_answer",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "temperature": 0.0,
+  "max_tokens": 48
+}'
+```
+
+---
+
+## 7. Key Environment Variables & Kill-Switches
+
+| Variable | Effect |
+|---|---|
+| `ZES_ENABLE_SYSMAN=1` | Enables Level Zero Sysman VRAM telemetry (required on Intel Arc) |
+| `ARCHI_API_KEY=<secret>` | Enables Bearer / `X-API-Key` authentication on `:8080` |
+| `ARCHI_LANG_GUARD=0` | Hard Kill-Switch disabling Language Guard |
+| `ARCHI_TOP_NSIGMA=<f>` | Default Top-$n\sigma$ threshold on `architec-q4.exe` (`-1.0` OFF; `1.2` recommended for `T=1.0`) |
+| `ARCHI_CVEC_ENABLE=0` | Hard Kill-Switch disabling Runtime Control Vector loading and execution |
+| `ARCHI_VRAM_BUDGET_MIB=<M>` | Continuous VRAM cap in MiB for `architec-q4.exe` |
+| `ARCHI_MTP_DISABLE=1` | Hard-disables embedded `blk.40` MTP on `architec-q4.exe` |
+| `ARCHI_BATCH_DISABLE=1` | Hard-disables multi-slot parallelism (forces 1-slot serial mode) |
+| `ARCHITEC_DISABLE_LOOP=1` | Hard Kill-Switch disabling Adaptive Looped (`F-loop`) execution |
+| `ARCHITEC_DISABLE_LOOP_FUSION=1` | Disables Step 5b-Opt fused `rms_blend` epilogue (diagnostic fallback) |
+| `ARCHITEC_DISABLE_LOOP_ADAPTIVE=1` | Disables `Auto` Gear dynamic pass selection |
+| `ARCHI_FORCE_AVX2=1` / `ARCHI_NO_AVXVNNI=1` | Force pure AVX2 CPU kernels / disable AVX-VNNI |
+| `ARCHI_FORCE_GENERIC_GPU=1` | Force generic dynamic-probe GPU path (Arc Pro B65 compatibility mode) |
+| `ARCHI_LOW_RAM_PROFILE=1\|0` | Force `low-ram-32g` (`1`) or `standard` (`0`); unset = auto on `<= 40 GiB` RAM |
+| `ARCHI_VISION_TIMEOUT_S=<sec>` | Vision runner request timeout (default `60` s) |
+
+See also: [GUI Guide](GUI.md) | [Build Guide](BUILD.md) | [Benchmarks](BENCHMARKS.md)

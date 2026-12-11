@@ -395,7 +395,7 @@ endif()
 
 # Pure-MIT Win32 GUI Launcher: zero SYCL/GPU, zero external DLLs (static CRT + Windows system DLLs only).
 if(WIN32 AND ARCHI_BUILD_LAUNCHER)
-  add_executable(architec-launcher WIN32 engine/app/launcher_main.cpp)
+  add_executable(architec-launcher WIN32 engine/app/launcher_main.cpp own/launcher/architec_launcher.rc)
   target_include_directories(architec-launcher PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/own)
   target_compile_definitions(architec-launcher PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(architec-launcher PRIVATE -Wall -Wextra -Os /GR-)

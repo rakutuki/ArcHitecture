@@ -274,6 +274,12 @@ public:
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = &LauncherWindow::wnd_proc_thunk;
         wc.hInstance = hInst;
+        wc.hIcon = static_cast<HICON>(::LoadImageW(
+            hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+            ::GetSystemMetrics(SM_CXICON), ::GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+        wc.hIconSm = static_cast<HICON>(::LoadImageW(
+            hInst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+            ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
         wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = nullptr;
         wc.lpszClassName = L"ArcHitectureLauncherWndV12";

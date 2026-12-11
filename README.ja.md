@@ -1,5 +1,9 @@
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later AND MIT -->
+<p align="left">
+  <img src="assets/icon_master.svg" alt="ArcHitecture icon" width="76" height="76" align="left" hspace="14" />
+</p>
+
 # ArcHitecture-core
 
 [English](README.md) | **日本語**
@@ -120,9 +124,15 @@ start.bat
 
 ## ドキュメント一覧
 
-- [English README](README.md)
-- [ビルドガイド（英語）](docs/BUILD.md)
-- [利用・ベンチマークガイド（英語）](docs/USAGE_AND_BENCHMARKS.md)
+| トピック | 日本語 | English |
+|---|---|---|
+| 概要 | [README.ja.md](README.ja.md) | [README.md](README.md) |
+| GUI ランチャー説明書 | [GUI 説明書](docs/GUI.ja.md) | [GUI Guide](docs/GUI.md) |
+| CLI 説明書・コマンドリスト | [CLI 説明書・コマンドリスト](docs/CLI.ja.md) | [CLI Guide](docs/CLI.md) |
+| ビルド手順 | [ビルド手順](docs/BUILD.ja.md) | [Build Guide](docs/BUILD.md) |
+| 実測ベンチマーク結果 | [ベンチマーク結果](docs/BENCHMARKS.ja.md) | [Benchmarks](docs/BENCHMARKS.md) |
+| クイック利用サマリー | — | [Usage and benchmarks](docs/USAGE_AND_BENCHMARKS.md) |
+
 - [変更履歴](CHANGELOG.md)
 - [NOTICE](NOTICE)
 - [LGPL-3.0](COPYING.LESSER)

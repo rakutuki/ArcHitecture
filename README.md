@@ -1,5 +1,9 @@
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later AND MIT -->
+<p align="left">
+  <img src="assets/icon_master.svg" alt="ArcHitecture icon" width="76" height="76" align="left" hspace="14" />
+</p>
+
 # ArcHitecture-core
 
 **English** | [日本語](README.ja.md)
@@ -125,9 +129,15 @@ It re-structures them for Windows 11 24H2 + Intel Arc Xe2 GPUs and replaces most
 
 ## Documentation
 
-- [日本語 README](README.ja.md)
-- [Build guide](docs/BUILD.md)
-- [Usage and benchmarks](docs/USAGE_AND_BENCHMARKS.md)
+| Topic | English | 日本語 |
+|---|---|---|
+| Overview | [README.md](README.md) | [README.ja.md](README.ja.md) |
+| GUI Launcher Manual | [GUI Guide](docs/GUI.md) | [GUI 説明書](docs/GUI.ja.md) |
+| CLI Guide & Command Reference | [CLI Guide](docs/CLI.md) | [CLI 説明書・コマンドリスト](docs/CLI.ja.md) |
+| Build Guide | [Build Guide](docs/BUILD.md) | [ビルド手順](docs/BUILD.ja.md) |
+| Verified Benchmarks | [Benchmarks](docs/BENCHMARKS.md) | [ベンチマーク結果](docs/BENCHMARKS.ja.md) |
+| Quick Usage Summary | [Usage and benchmarks](docs/USAGE_AND_BENCHMARKS.md) | — |
+
 - [Changelog](CHANGELOG.md)
 - [Notice](NOTICE)
 - [LGPL-3.0](COPYING.LESSER)

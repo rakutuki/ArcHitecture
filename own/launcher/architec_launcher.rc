@@ -1,0 +1,7 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Win32 application icon resource for architec-launcher.exe (Arc Pro B70 Indigo Shadow v2).
+
+#define IDI_APP_ICON 101
+
+IDI_APP_ICON ICON "architec_launcher.ico"

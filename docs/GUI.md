@@ -1,0 +1,112 @@
+<!-- Origin: own (ArcHitecture) -->
+<!-- SPDX-License-Identifier: MIT -->
+# ArcHitecture Launcher — GUI User Guide
+
+**English** | [日本語](GUI.ja.md)
+
+`architec-launcher.exe` is a standalone, pure C++20 + Win32 GUI launcher for **ArcHitecture-core** (`MIT` license, 0 external DLLs, 0 GPU DLLs, ~0.9 MiB). It coexists cleanly with `.bat` scripts (`setup.bat`, `build.bat`, `download_model.bat`, `start.bat`) and manages environment checks, offline builds, 4-model downloads, server lifecycle, runtime controls, live logs, and saved conversations from one native Windows window.
+
+---
+
+## 1. Launching the GUI
+
+- **Prebuilt binary ZIP**: double-click `bin\architec-launcher.exe` (or run from repository root).
+- **From source build**: double-click `build\architec-launcher.exe` after running `build.bat`.
+- **Theme toggle**: click the top-right **Light / Dark** toggle button (`☀` / `☾`); Windows dark titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`) follows automatically.
+- **Configuration locking**: while the server is running, building, or downloading a model, settings controls are locked automatically to prevent inconsistent state. Stop the active task to edit settings.
+
+---
+
+## 2. Tab-by-Tab Guide
+
+The launcher window is organized into four tabs plus a persistent top status / live metrics bar.
+
+### 2.1 Top Status Bar & Primary Controls
+
+- **Status indicator**: displays `Stopped`, `Starting`, `Running` (with live VRAM free, expert slots, uptime, and engine version polled from `/health` and `/metrics`), `Building`, or `Downloading`.
+- **`Start Server` (`▶`)**: validates settings (port availability, model files, Control Vector GGUF dimension/layers, Adaptive Loop adapter if enabled), writes the active launch config, and starts `own/serve/server.py` + the selected engine (`architec.exe` or `architec-q4.exe`) inside a Windows Job Object.
+- **`Stop` (`■`)**: performs graceful shutdown via Named Event (`ARCHI_SHUTDOWN_EVENT`) so learned expert profiles and conversation caches flush cleanly, then cleans up the Job Object.
+- **`Copy API URL`**: copies `http://<bind-ip>:<port>/v1` directly to the Windows clipboard for OpenAI-compatible clients.
+
+### 2.2 `Main` Tab (`メイン`)
+
+1. **Basic Settings (`基本設定`)**:
+   - **Model (`モデル`)**: choose among detected verified model packs (`UD-IQ4_XS`, `GSQ-RCO-IQ3_S`, `Gyro-M-TQ2_0`, `Qwen4-35B-A3B UD-Q4_K_XL`). Selecting a model automatically synchronizes the matching engine (`architec.exe` vs `architec-q4.exe`), Vision `mmproj`, default context length, and Control Vector layer range (`4..44` for Qwen3.8 vs `4..36` for Qwen4-35B-A3B).
+   - **Bind IP / Port (`Bind IP` / `ポート`)**: default `127.0.0.1` and `8080`. If you bind `0.0.0.0`, configure `ARCHI_API_KEY` before exposing the port beyond localhost.
+   - **Context Length (`コンテキスト長`)**: selectable presets (`65536`, `131072`, `262144`, etc. depending on model and memory profile).
+   - **Memory Profile (`メモリ構成`)**:
+     - `Auto` (default): activates `ArcHitecture-L` (`low-ram-32g`, 128K default) when physical RAM `<= 40 GiB`, or `Standard (64 GB)` otherwise.
+     - `Standard (64 GB)`: full 252K context for Qwen3.8 models.
+     - `ArcHitecture-L (32 GB)`: low-DRAM profile for 32 GB RAM hosts (displays a warning if Windows page file is `< 32 GB`).
+2. **Quick Runtime Controls (`ランタイム制御`)**:
+   - **Japanese Language Guard (`日本語出力ガード`)**: quick ON/OFF toggle (default OFF; 0-ULP / 0 overhead when OFF). Mode details (`auto` recommended vs `ja`) are configured in the `Advanced` tab.
+3. **Real-Time Log (`リアルタイムログ`)**:
+   - Streams `server.py` and engine output in real time.
+   - **Exclude `keepwarm` logs**: filters periodic 25 s keepwarm probes and shows the suppressed line count.
+   - **Auto-scroll / Save Log / Clear**: export diagnostic logs to a `.txt` file at any time.
+
+### 2.3 `Advanced` Tab (`詳細設定`)
+
+1. **Model Directory & Config Profile (`モデル格納フォルダ・設定プロファイル管理`)**:
+   - Change the default model root directory, browse for a single pack directory, open an existing `.json` config, save user settings, or `Save As...` to manage multiple named profiles.
+2. **Japanese Language Guard Details (`日本語出力ガード詳細`)**:
+   - `auto` (recommended): suppresses non-Japanese cross-lingual leakage on Japanese prompts while automatically releasing on non-Japanese / multilingual prompts (`27/27` verified).
+   - `ja`: always enforces Japanese suppression.
+3. **Control Vector Steering (`Control Vector ステアリング`, default OFF)**:
+   - Bring-your-own `.gguf` (0 `.gguf` files are bundled with ArcHitecture-core).
+   - **Simple mode**: automatically picks a verified default vector placed in `models\control_vectors\` if present.
+   - **Custom GGUF mode**: browse any `.gguf` file and configure `scale`, mode (`project` orthogonal projection recommended, or `add`), and direction (`per-layer` recommended, or `shared`).
+   - **Pre-launch GGUF header validation**: checks vector dimension (`2560` for Qwen3.8, `2048` for Qwen4-35B-A3B) and layer bounds (`1..47` vs `1..39`) before starting the engine, preventing startup crashes.
+4. **Adaptive Looped Core (`Adaptive Looped`, Qwen4 only, default OFF)**:
+   - Enable when using `Qwen4-35B-A3B` (`architec-q4.exe`) with an optional `loop_sidecar.safetensors` adapter (`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`).
+   - Select the adapter path and loop mode:
+     - `auto` (recommended): adaptive 1–3 pass `Auto` Gear with `commit_p1` 1x KV cache reuse.
+     - `fixed (T=3)` / `fixed (T=2)`: fixed recurrence depth.
+   - Pre-launch check verifies the adapter file exists and matches Qwen4 before launching.
+
+### 2.4 `Environment & Build` Tab (`環境・ビルド`)
+
+1. **Environment Diagnostics (`環境診断`)**:
+   - Shows resolved paths for `architec.exe`, `architec-q4.exe`, `architec-vision.exe`, Python `.venv`, active config, physical RAM, commit limit, and administrator privilege status.
+   - **`Rescan` (`↻`)** refreshes detection; **`Restart as Admin` (`🛡`)** elevates if needed.
+2. **Guided 4-Model Onboarding (`モデル選択導入`)**:
+   - Select any of the four supported models (`ud-iq4-xs`, `iq3-s`, `gyro-m`, `qwen4-35b-a3b`) and click **`Start Model Setup`** to run `tools/prepare_model.py` with a live progress bar.
+   - Click **`Cancel`** to safely interrupt a download or conversion (downloads are resumable).
+3. **Offline Build (`ツールチェーン診断・オフラインビルド`)**:
+   - Verifies Intel oneAPI `icx`, `cmake`, and `ninja`.
+   - Select preset (`generic-x86_64-v3` default, or `zen5-b70-native`), optionally check **`Auto-start server after build`**, and click **`Run Offline Build` (`⚙`)**.
+
+### 2.5 `Conversations` Tab (`会話`)
+
+- Queries `GET /v1/conversations` on the running server (physical disk paths remain hidden).
+- Click **`Refresh` (`↻`)** to list saved conversation snapshots (ID, size, timestamp) and **`Delete Selected`** (with confirmation prompt) to call `DELETE /v1/conversations/<id>`.
+
+---
+
+## 3. Launcher Command-Line Flags (Automation & Diagnostics)
+
+`architec-launcher.exe` also supports headless CLI flags for scripting and self-tests:
+
+| Flag | Description |
+|---|---|
+| `--version` | Print launcher version (`architec-launcher-1.3.0`) and exit |
+| `--selftest` | Run built-in launcher unit/config self-check and exit (`0` = PASS) |
+| `--check-env` | Print environment & path diagnostics in console/JSON and exit |
+| `--root <dir>` | Override repository / deployment root directory |
+| `--config <path>` | Load a specific JSON config file on startup |
+| `--headless-build --preset <name> [--build-dir <dir>]` | Run offline build headlessly without opening GUI |
+| `--headless-run [--ready-timeout-s N] [--hold-ms N]` | Start server headlessly, wait for `/health`, optionally hold and exit cleanly |
+| `--gui-smoke-ms <ms>` | Launch GUI window, auto-close after `<ms>` ms (UI smoke test) |
+| `--pack`, `--engine`, `--host`, `--port`, `--max-context`, `--memory-profile` | Override launch parameters from CLI |
+| `--lang-guard`, `--cvec-on`, `--cvec-simple`, `--cvec-path`, `--cvec-scale` | Override runtime controls from CLI |
+
+---
+
+## 4. Troubleshooting
+
+- **Port already in use**: the launcher checks TCP port availability before starting and displays a warning if another process occupies `:8080`. Change the port or stop the other server.
+- **32 GB RAM warning (`Page file < 32 GB`)**: when running `ArcHitecture-L` (`Gyro-M`), raise the Windows page file to at least `32 GB` (commit limit `>= 56 GiB`) or switch to `ArcHitecture-F` (`Qwen4-35B-A3B`).
+- **Control Vector rejected**: verify the GGUF vector dimension matches the selected model (`2560` for Qwen3.8, `2048` for Qwen4) and layer range is within `1..47` (Qwen3.8) or `1..39` (Qwen4).
+- **Toolchain missing in `Environment & Build`**: install Intel oneAPI Base Toolkit 2026 (`icx`), CMake 3.24+, and Ninja, or use the prebuilt binary ZIP (no build required).
+
+See also: [CLI Guide](CLI.md) | [Build Guide](BUILD.md) | [Benchmarks](BENCHMARKS.md)
