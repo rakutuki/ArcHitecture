@@ -357,15 +357,104 @@ def build_ico(sizes: tuple[int, ...] = (16, 32, 48, 256)) -> tuple[bytes, dict[i
     return header + bytes(entries) + bytes(payload), pngs
 
 
-def main() -> int:
+def _parse_png_rgba_scanlines(png_bytes: bytes, expected_size: int) -> bytes:
+    """Validate PNG signature, chunk CRCs, IHDR/IEND and return decompressed RGBA scanlines."""
+    if len(png_bytes) < 8 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("invalid PNG signature")
+    pos = 8
+    seen_ihdr = False
+    seen_iend = False
+    idat_parts: list[bytes] = []
+    while pos < len(png_bytes):
+        if seen_iend:
+            raise ValueError("trailing bytes after IEND")
+        if pos + 12 > len(png_bytes):
+            raise ValueError("truncated PNG chunk header")
+        length = struct.unpack_from(">I", png_bytes, pos)[0]
+        tag = png_bytes[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + length
+        if data_end + 4 > len(png_bytes):
+            raise ValueError(f"truncated PNG chunk {tag!r}")
+        data = png_bytes[data_start:data_end]
+        crc_actual = struct.unpack_from(">I", png_bytes, data_end)[0]
+        crc_expect = zlib.crc32(tag + data) & 0xFFFFFFFF
+        if crc_actual != crc_expect:
+            raise ValueError(f"CRC mismatch in PNG chunk {tag!r}")
+        if not seen_ihdr:
+            if tag != b"IHDR" or length != 13:
+                raise ValueError("first PNG chunk must be 13-byte IHDR")
+            pw, ph, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", data)
+            if (pw, ph, bit_depth, color_type, comp, filt, interlace) != (expected_size, expected_size, 8, 6, 0, 0, 0):
+                raise ValueError(
+                    f"unexpected IHDR {(pw, ph, bit_depth, color_type, comp, filt, interlace)} for {expected_size}x{expected_size}"
+                )
+            seen_ihdr = True
+        elif tag == b"IDAT":
+            idat_parts.append(data)
+        elif tag == b"IEND":
+            if length != 0:
+                raise ValueError("non-empty IEND chunk")
+            seen_iend = True
+        pos = data_end + 4
+    if not seen_ihdr or not seen_iend or not idat_parts:
+        raise ValueError("incomplete PNG (missing IHDR, IDAT, or IEND)")
+    raw = zlib.decompress(b"".join(idat_parts))
+    expected_raw_len = (expected_size * 4 + 1) * expected_size
+    if len(raw) != expected_raw_len:
+        raise ValueError(f"unexpected scanline length {len(raw)} != {expected_raw_len}")
+    return raw
+
+
+def verify_ico_bytes(
+    cur: bytes,
+    expected_ico: bytes,
+    expected_pngs: dict[int, bytes],
+    sizes: tuple[int, ...] = (16, 32, 48, 256),
+) -> tuple[bool, str]:
+    """Verify ICO matches deterministic output (exact bytes, or zlib-independent pixel-exact PNG frames)."""
+    if cur == expected_ico:
+        return True, "exact"
+    header_end = 6 + 16 * len(sizes)
+    if len(cur) < header_end:
+        return False, f"truncated ICO ({len(cur)} B < {header_end} B)"
+    reserved, ico_type, count = struct.unpack_from("<HHH", cur, 0)
+    if (reserved, ico_type, count) != (0, 1, len(sizes)):
+        return False, f"invalid ICO header reserved={reserved} type={ico_type} count={count}"
+    spans: list[tuple[int, int, int]] = []
+    for i, s in enumerate(sizes):
+        w, h, colors, res_e, planes, bpp, size_bytes, offset = struct.unpack_from("<BBBBHHII", cur, 6 + 16 * i)
+        exp_dim = 0 if s >= 256 else s
+        if (w, h, colors, res_e, planes, bpp) != (exp_dim, exp_dim, 0, 0, 1, 32):
+            return False, f"directory entry {i} ({s}x{s}) header mismatch: {(w, h, colors, res_e, planes, bpp)}"
+        if size_bytes == 0 or offset < header_end or offset + size_bytes > len(cur):
+            return False, f"directory entry {i} ({s}x{s}) out of bounds: offset={offset} size={size_bytes}"
+        spans.append((offset, offset + size_bytes, s))
+    sorted_spans = sorted(spans)
+    for (a0, a1, s0), (b0, b1, s1) in zip(sorted_spans, sorted_spans[1:]):
+        if a1 > b0:
+            return False, f"overlapping ICO payloads between {s0}x{s0} and {s1}x{s1}"
+    for offset, end, s in spans:
+        try:
+            actual_raw = _parse_png_rgba_scanlines(cur[offset:end], s)
+            expect_raw = _parse_png_rgba_scanlines(expected_pngs[s], s)
+        except (ValueError, zlib.error) as exc:
+            return False, f"frame {s}x{s} invalid PNG: {exc}"
+        if actual_raw != expect_raw:
+            return False, f"frame {s}x{s} RGBA scanlines differ from deterministic render"
+    return True, "pixels-exact"
+
+
+def main(argv: list[str] | None = None) -> int:
     repo = pathlib.Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description="Generate Win32 multi-size .ico for architec-launcher.exe")
     ap.add_argument("--out", default=str(repo / "own/launcher/architec_launcher.ico"))
     ap.add_argument("--check", action="store_true", help="Verify existing .ico matches deterministic output")
     ap.add_argument("--dump-png-dir", default="", help="Optional directory to write rendered PNG previews")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
-    ico_bytes, pngs = build_ico((16, 32, 48, 256))
+    sizes = (16, 32, 48, 256)
+    ico_bytes, pngs = build_ico(sizes)
     sha = hashlib.sha256(ico_bytes).hexdigest()
 
     if args.dump_png_dir:
@@ -380,10 +469,12 @@ def main() -> int:
             print(f"FAIL: {out_p} missing")
             return 1
         cur = out_p.read_bytes()
-        if cur != ico_bytes:
-            print(f"FAIL: {out_p} differs (actual={hashlib.sha256(cur).hexdigest()[:12]} expected={sha[:12]})")
+        ok, mode = verify_ico_bytes(cur, ico_bytes, pngs, sizes)
+        cur_sha = hashlib.sha256(cur).hexdigest()
+        if not ok:
+            print(f"FAIL: {out_p} check failed ({mode}; actual={cur_sha[:12]} expected={sha[:12]})")
             return 1
-        print(f"ICON CHECK OK: {out_p.name} ({len(ico_bytes)} B, sha256={sha[:12]})")
+        print(f"ICON CHECK OK: {out_p.name} ({len(cur)} B, sha256={cur_sha[:12]}, match={mode})")
         return 0
 
     out_p.parent.mkdir(parents=True, exist_ok=True)

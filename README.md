@@ -27,7 +27,7 @@ All engines share an OpenAI-compatible `:8080` API (SSE streaming, Tool Calling,
 - **`architec.exe` (`architec-core-1.5.0`)**: ~28.52 MiB, offline clean build in ~89.9 s (`generic-x86_64-v3` default; 0-line `engine/` change vs `v1.3.0`/`v1.4.0`, byte-identical SPIR-V `13,315,068 B`, `ContractionOff 13/275`).
 - **`architec-q4.exe` (`architec-q4-1.5.0`)**: ~29.14 MiB, dedicated `Qwen4-35B-A3B` engine with isolated `engine_q4/` core, `x86-64-v3` Q4 CPU kernels, `D1-2` norm+RoPE fusion, zero-doorbell all-resident batch graphs (**209.2 tok/s** 64K 4-way / **211.2 tok/s** 128K 3-way), **Adaptive Looped Core (`F-loop`, `commit_p1` 1x KV cache, vectorized `Auto` Gear 102.2 tok/s / 4-way 138.6 tok/s, 0 B extra VRAM & 0-ULP when OFF)**, Stage 2d cold-JIT 4-way zero-crash defense, Intel Arc B / Arc Pro B (10–32 GB) VRAM-band presets, 64K/128K/252K context accommodation, embedded `blk.40 Q5_K` MTP, Qwen4 Language Guard, Top-$n\sigma$ sampling, and per-slot isolated Control Vector (`4..36`).
 - **`architec-vision.exe` (`architec-vision-core-1.3.0`)**: ~298.0 KiB, pure-CPU with 3-ISA runtime dispatch (`avx512` / `avxvnni` / `avx2`) and 0 resident VRAM (supports both Qwen3.8 and Qwen4 Vision `mmproj`).
-- **`architec-launcher.exe` (`architec-launcher-1.3.0`)**: ~0.87 MiB, pure C++20 + Win32 GUI launcher (0 external DLLs, 0 GPU DLLs, live metrics bar, URL copy, conversation management, 4-model onboarding with progress bar, pre-launch Control Vector GGUF dimension & layer validation, compatible with `.bat` scripts).
+- **`architec-launcher.exe` (`architec-launcher-1.3.0`)**: ~0.92 MiB, pure C++20 + Win32 GUI launcher (0 external DLLs, 0 GPU DLLs, native multi-size icon, live metrics bar, URL copy, conversation management, 4-model onboarding with progress bar, pre-launch Control Vector GGUF dimension & layer validation, compatible with `.bat` scripts).
 - **Verified model packs (4 models)**: `UD-IQ4_XS` (64 GB Qwen3.8), `IQ3_S` (64 GB Qwen3.8), `Gyro-M` (32 GB Qwen3.8 `ArcHitecture-L`), and `Qwen4-35B-A3B` (`UD-Q4_K_XL` + `engram-Q8_0`, 10–32 GB VRAM `ArcHitecture-F`).
 - **Optional runtime controls (default OFF, 0-ULP / 0 overhead when OFF)**: dynamic **Language Guard** (`ARCHI_LANG_GUARD=0` Kill-Switch), **Top-$n\sigma$ sampling** (`ARCHI_TOP_NSIGMA`, Q4), and **Runtime Control Vector** (`ARCHI_CVEC_ENABLE=0` Kill-Switch, bring-your-own GGUF, multi-slot isolated on Q4).
 - **Self-contained tests**: 43/43 CTest pass on non-AVX-512 x86-64-v3 (both AVX-VNNI and forced AVX2, 0 illegal instructions) plus full Desktop Zen 5 / B70 GPU parity & 353+ Python test suites.
@@ -43,7 +43,7 @@ download_model.bat
 start.bat
 ```
 
-`download_model.bat` without arguments lists the four supported models and asks which one to prepare (Enter = `auto`: `gyro-m` at <= 40 GiB RAM, otherwise `ud-iq4-xs`). For scripted use pass the flags straight through: `download_model.bat --model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}` (default `iq3-s`) or `python tools\prepare_model.py --list-models`. See [docs/USAGE_AND_BENCHMARKS.md](docs/USAGE_AND_BENCHMARKS.md).
+`download_model.bat` without arguments runs interactively, listing the four supported models and prompting which one to prepare (**Enter = `auto`**: `gyro-m` at <= 40 GiB RAM, otherwise `ud-iq4-xs`). When arguments are passed directly, `download_model.bat` forwards them straight to `tools\prepare_model.py` (whose own `--model` default when omitted is `iq3-s`): e.g. `download_model.bat --model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}` or `python tools\prepare_model.py --list-models`. See [docs/USAGE_AND_BENCHMARKS.md](docs/USAGE_AND_BENCHMARKS.md).
 
 With a prebuilt binary ZIP (containing `bin\architec.exe`, `bin\architec-q4.exe`, `bin\architec-vision.exe`, and `bin\architec-launcher.exe`), the build is skipped automatically:
 
@@ -96,7 +96,7 @@ Measured on Windows 11 24H2, AMD Zen 5 (16C/32T), Intel Arc Pro B70 32 GB, 64 GB
 | Item | `architec.exe` | `architec-q4.exe` | `architec-vision.exe` | `architec-launcher.exe` |
 |---|---|---|---|---|
 | Version | `architec-core-1.5.0` | `architec-q4-1.5.0` | `architec-vision-core-1.3.0` | `architec-launcher-1.3.0` |
-| Size | ~28.52 MiB | ~29.14 MiB | ~298.0 KiB | ~0.87 MiB |
+| Size | ~28.52 MiB | ~29.14 MiB | ~298.0 KiB | ~0.92 MiB |
 | Highlights | 92 SPIR-V images (`13,315,068 B`, `ContractionOff 13/275`), 0 bundled DLLs | SPIR-V (`ContractionOff 13/275`), MTP + 4-slot parallel + Top-$n\sigma$ + Adaptive Looped (`F-loop`), 0 bundled DLLs | Pure CPU, 3-ISA dispatch, 0 GPU DLLs, 0 resident VRAM | Pure C++20 + Win32, 0 external/GPU DLLs, F-loop UI |
 
 **Text inference summary**

@@ -5,7 +5,7 @@
 
 ## Target models
 
-ArcHitecture-core `v1.3.0` supports four verified model packs across two engines (`architec.exe` for Qwen3.8-Flash-Next and `architec-q4.exe` for Qwen4-35B-A3B):
+ArcHitecture-core `v1.5.0` supports four verified model packs across two engines (`architec.exe` for Qwen3.8-Flash-Next and `architec-q4.exe` for Qwen4-35B-A3B, including optional Adaptive Looped `F-loop` via `--loop-adapter`):
 
 | Pack (`--model`) | Engine | Recommended RAM / VRAM / Context | Source / Structure | Notes |
 |---|---|---|---|---|
@@ -50,7 +50,7 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 
 Endpoints: `/v1/chat/completions`, `/v1/models`, `/v1/conversations`, `/v1/tokenize` (`/tokenize`), `/health`, `/metrics`.
 
-### v1.3.0 API & Serve features
+### v1.3.0+ API & Serve features
 
 - **Strict structured outputs (`response_format`)**: `POST /v1/chat/completions` accepts `{"type": "json_object"}` and `{"type": "json_schema", "json_schema": {...}}` with schema validation and automatic retry (`own/serve/structured_output.py`).
 - **Optional API key protection**: set `ARCHI_API_KEY`, `--api-key`, or `config["api_key"]` to require `Authorization: Bearer <key>` or `X-API-Key: <key>` on API endpoints.

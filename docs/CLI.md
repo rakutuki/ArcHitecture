@@ -66,7 +66,7 @@ Both binaries share the core CLI contract; `architec-q4.exe` adds Qwen4-specific
 | **Speculation** | `--spec <N>`, `--spec-min-p <f>`, `--suffix-draft <N>`, `--lookup-chain <N>`, `--mtp-hnorm <pooled\|...>` | Speculative decoding window (`4` for Qwen3.8, `5` for Qwen4) and suffix/lookup drafting |
 | **Sampling** | `--temperature <f>`, `--top-p <f>`, `--top-k <N>`, `--greedy`, `--seed <N>`, `--max-new <N>` | Sampling controls for direct CLI inference (`--tokens` / `--tokens-file`) |
 | **Conversation Cache** | `--conversation-cache-mib <M>`, `--conversation-cache-min-free-mib <M>`, `--conversation-save <dir>`, `--conversation-save-compress`, `--prompt-cache-tail`, `--prompt-cache-spread` | In-RAM & disk (`ACZ1`) conversation KV checkpointing |
-| **Control Vector** | `--control-vector <gguf>`, `--control-vector-scaled <gguf:scale>`, `--control-vector-layer-range <a-b>`, `--cvec-mode <project\|add>`, `--cvec-dir <per-layer\|shared>` | Runtime Control Vector injection (0 B VRAM when omitted) |
+| **Control Vector** | `--control-vector <gguf>`, `--control-vector-scaled <gguf:scale>`, `--control-vector-layer-range <A> <B>`, `--cvec-mode <project\|add>`, `--cvec-dir <per-layer\|shared\|single:L>` | Runtime Control Vector injection (0 B VRAM when omitted). Unlike `server.py`'s `--cvec-layers <a-b>`, the engine binary expects two space-separated integer tokens (e.g. `--control-vector-layer-range 4 36`) |
 | **Vision** | `--vision` | Enable multimodal embedding input channel in `--serve` mode |
 | **Diagnostics** | `--stats`, `--stage-timing`, `--hw-bench`, `--kernel-bench`, `--no-capture` | Performance / profiling diagnostics |
 
@@ -76,16 +76,16 @@ Both binaries share the core CLI contract; `architec-q4.exe` adds Qwen4-specific
 |---|---|---|
 | `--ple-io <direct\|mmap>` | `direct` | Direct unbuffered SSD I/O for 20B standalone `engram-Q8_0.gguf_file` (keeps working set ~1.5 GiB) |
 | `--vram-budget-mib <M>` | *(auto)* | Hard VRAM cap in MiB (e.g. `9728` for 10 GB Arc B570, `11776` for 12 GB Arc B580) |
-| `--batch <auto\|1..8>` | `auto` | Multi-slot parallel inference (auto-admits up to 4 slots @ 64K / 3 slots @ 128K on B70 32 GB; safely falls back to 1 slot on 10 GB) |
+| `--batch <auto\|0\|1..8>` | `auto` | Multi-slot parallel inference (`0` forces 1-slot serial; `auto` admits up to 4 slots @ 64K / 3 slots @ 128K on B70 32 GB and safely falls back to 1 slot on 10 GB) |
 | `--batch-mtp` / `--no-batch-mtp` | enabled | Enable/disable speculative MTP inside multi-slot batch execution |
 | `--top-nsigma <val>` | `-1.0` (OFF) | Top-$n\sigma$ truncation using raw-logit std (`1.2` recommended for `T=1.0` thinking with `--lang-guard auto`) |
 | `--loop-adapter <path>` | *(none)* | Path to `loop_sidecar.safetensors` (`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`) to enable `ArcHitecture-F-loop` |
-| `--loop-mode <off\|fixed\|auto>` | `off` | Adaptive Looped execution mode (`auto` = 1–3 pass adaptive `Auto` Gear; `fixed` = fixed `--loop-passes`) |
+| `--loop-mode <off\|auto\|fixed>` | `auto` *(effective `off` without `--loop-adapter`)* | Adaptive Looped execution mode (`auto` = 1–3 pass adaptive `Auto` Gear; `fixed` = fixed `--loop-passes`) |
 | `--loop-passes <1\|2\|3>` | `3` | Maximum (in `auto`) or fixed recurrence depth |
-| `--loop-cache-mode <commit_p1>` | `commit_p1` | 1x KV cache policy (commits Pass 1 KV state; 0 MiB extra KV growth at 128K/252K) |
-| `--loop-prefill <t1\|full>` | `t1` | Prefill pass depth policy |
-| `--loop-tau-p1 <f>`, `--loop-tau-p2 <f>` | *(spec defaults)* | `Auto` Gear early-exit syndrome thresholds for Pass 1 / Pass 2 |
-| `--loopcd-omega <f>`, `--loopcd-ref <mode>` | `0.0` (OFF) | Optional `LoopCD-Hidden` contrastive decoding weight |
+| `--loop-cache-mode <commit_p1\|isolated>` | `commit_p1` | 1x KV cache policy (`commit_p1` commits Pass 1 KV state for 0 MiB extra KV growth at 128K/252K; `isolated` keeps diagnostic per-pass isolation) |
+| `--loop-prefill <same\|off>` | `same` | Prefill pass depth policy (`same` applies the configured loop depth during prefill; `off` disables looping during prefill) |
+| `--loop-tau-p1 <f>`, `--loop-tau-p2 <f>` | `2.536153` / `2.607781` (`[0, 4]`) | `Auto` Gear early-exit syndrome thresholds for Pass 1 / Pass 2 |
+| `--loopcd-omega <f>`, `--loopcd-ref <first\|prev>` | `0.0` (OFF) / `first` | Optional `LoopCD-Hidden` contrastive decoding weight and reference pass |
 
 ---
 
@@ -114,7 +114,7 @@ python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 
 | Script | Key Flags | Purpose |
 |---|---|---|
-| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb}`, `--loop-adapter`, `--loop-mode`, `--vram-budget-mib`, `--max-context`, `--batch`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only` | Download shards (resumable), pack experts, convert `mmproj` to `Q8_0`, optionally fetch the `F-loop` adapter, and write `config\architec.json` |
+| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb}`, `--loop-adapter`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | Download shards (resumable), pack experts, convert `mmproj` to `Q8_0`, optionally fetch the `F-loop` adapter, and write `config\architec.json` |
 | `tools/build_pack.py` | `--layers <N>`, `--experts <N>` | Convert GGUF MoE expert tensors into `experts.bin` pack format |
 | `tools/audit_zero_deps.py` | `--repo <dir>`, `--binary <exe>...`, `--json-out <file>`, `--archive-mode` | Run all 20 zero-external-dependency, license, origin-tag, PII, and PE-import gates |
 | `tools/audit_avx512_isa.py` | `--build-dir <dir>` | Verify 0 AVX-512 instructions leak into generic `x86-64-v3` object files |

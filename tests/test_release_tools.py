@@ -1176,3 +1176,69 @@ def test_loop_adapter_cli_download_jobs_and_non_qwen4_ignored(tmp_path, monkeypa
     assert not any("loop_sidecar" in u for u, _, _ in jobs)
     cfg = json.loads((tmp_path / "config" / "architec.json").read_text())
     assert "--loop-adapter" not in cfg["args"]
+
+
+# ---------------------------------------------------------------- v1.5.0 RC3: Win32 launcher icon check (zlib-independent)
+def _repack_ico_with_pngs(pngs_by_size, sizes=(16, 32, 48, 256)):
+    header = struct.pack("<HHH", 0, 1, len(sizes))
+    offset = 6 + 16 * len(sizes)
+    entries = bytearray()
+    payload = bytearray()
+    for s in sizes:
+        data = pngs_by_size[s]
+        dim = 0 if s >= 256 else s
+        entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset)
+        payload += data
+        offset += len(data)
+    return header + bytes(entries) + bytes(payload)
+
+
+def _encode_png_from_raw(size, raw_scanlines, level):
+    import zlib
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw_scanlines, level=level)) + chunk(b"IEND", b"")
+
+
+def test_launcher_icon_check_passes_and_is_zlib_independent(tmp_path, capsys):
+    import generate_launcher_icon as gli  # noqa: E402
+    ico_path = Path(ROOT) / "own" / "launcher" / "architec_launcher.ico"
+    assert ico_path.is_file()
+    assert gli.main(["--check", "--out", str(ico_path)]) == 0
+    assert "ICON CHECK OK" in capsys.readouterr().out
+
+    # Re-compress the exact same RGBA scanlines at zlib level=1 -> different bytes, identical pixels -> must PASS
+    sizes = (16, 32, 48, 256)
+    ico_bytes, pngs = gli.build_ico(sizes)
+    recomp = {s: _encode_png_from_raw(s, gli._parse_png_rgba_scanlines(pngs[s], s), level=1) for s in sizes}
+    alt_ico = _repack_ico_with_pngs(recomp, sizes)
+    assert alt_ico != ico_bytes
+    alt_path = tmp_path / "alt_zlib.ico"
+    alt_path.write_bytes(alt_ico)
+    assert gli.main(["--check", "--out", str(alt_path)]) == 0
+    out = capsys.readouterr().out
+    assert "ICON CHECK OK" in out and "pixels-exact" in out
+
+
+def test_launcher_icon_check_detects_pixel_tampering(tmp_path, capsys):
+    import generate_launcher_icon as gli  # noqa: E402
+    sizes = (16, 32, 48, 256)
+    _, pngs = gli.build_ico(sizes)
+    tampered = dict(pngs)
+    raw16 = bytearray(gli._parse_png_rgba_scanlines(pngs[16], 16))
+    raw16[1] ^= 0x01  # flip 1 bit in pixel (0, 0) red channel
+    tampered[16] = _encode_png_from_raw(16, bytes(raw16), level=9)
+    bad_path = tmp_path / "tampered_pixel.ico"
+    bad_path.write_bytes(_repack_ico_with_pngs(tampered, sizes))
+    assert gli.main(["--check", "--out", str(bad_path)]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL" in out and "16x16" in out
+
+    # Also detect corrupted CRC in PNG payload
+    crc_bad = bytearray(_repack_ico_with_pngs(pngs, sizes))
+    crc_bad[-1] ^= 0xFF
+    crc_path = tmp_path / "tampered_crc.ico"
+    crc_path.write_bytes(bytes(crc_bad))
+    assert gli.main(["--check", "--out", str(crc_path)]) == 1
+    assert "FAIL" in capsys.readouterr().out

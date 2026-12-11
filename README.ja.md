@@ -29,7 +29,7 @@
 - **`architec.exe`（`architec-core-1.5.0`）**: 約 28.52 MiB、オフラインクリーンビルド約 89.9 s（既定 `generic-x86_64-v3`；`engine/` 0 行改変・SPIR-V `13,315,068 B` 1 バイト一致・`ContractionOff 13/275`）。
 - **`architec-q4.exe`（`architec-q4-1.5.0`）**: 約 29.14 MiB、`Qwen4-35B-A3B` 専用派生エンジン。`engine_q4/` 選択的クリーン分離・Q4 汎用 CPU 5 TU の `x86-64-v3` 化・`D1-2` 融合・全常駐ゼロドアベル並列グラフ（64K 4 並列 **209.2 tok/s**／128K 3 並列 **211.2 tok/s**）・**Adaptive Looped Core（`F-loop`：`commit_p1` 1×KV キャッシュ・最適化 `Auto` Gear 102.2 tok/s / 4 並列 138.6 tok/s・OFF 時追加 VRAM 0 B＆0-ULP 一致）**・冷 JIT 4 並列無停止フォールバック・Arc B / Pro B 全製品（10–32 GB）プリセット・128K/252K 収容・内蔵 MTP・Language Guard・Top-$n\sigma$・並列分離 Control Vector を一体提供。
 - **`architec-vision.exe`（`architec-vision-core-1.3.0`）**: 約 298.0 KiB の純 CPU 実装（3 ISA 自動選択、常駐 VRAM 0、Qwen3.8 / Qwen4 両 `mmproj` 対応）。
-- **`architec-launcher.exe`（`architec-launcher-1.3.0`）**: 約 0.87 MiB の純 C++20＋Win32 GUI ランチャー（外部 DLL 0・GPU DLL 0、ライブメトリクス・URL コピー・会話スナップショット管理・4 モデル選択導入＆進捗バー・起動前 Control Vector GGUF 次元/層範囲検証、`.bat` 起動と完全両立）。
+- **`architec-launcher.exe`（`architec-launcher-1.3.0`）**: 約 0.92 MiB の純 C++20＋Win32 GUI ランチャー（外部 DLL 0・GPU DLL 0、自作マルチサイズアイコン内蔵、ライブメトリクス・URL コピー・会話スナップショット管理・4 モデル選択導入＆進捗バー・起動前 Control Vector GGUF 次元/層範囲検証、`.bat` 起動と完全両立）。
 - **検証済み 4 モデル**: `UD-IQ4_XS`（64 GB Qwen3.8）、`IQ3_S`（64 GB Qwen3.8）、`Gyro-M`（32 GB Qwen3.8 `ArcHitecture-L`）、`Qwen4-35B-A3B`（`UD-Q4_K_XL`＋`engram-Q8_0`, 10〜32 GB VRAM `ArcHitecture-F`）。
 - **自己完結テスト**: 非 AVX-512 x86-64-v3 実機で CTest 43/43 PASS（既定 AVX-VNNI・強制純 AVX2 とも不正命令 0 件）＋ Desktop Zen 5 / B70 GPU フルスイート＆Python 353+ テスト全通過。
 
@@ -99,7 +99,7 @@ start.bat
 | 項目 | `architec.exe` | `architec-q4.exe` | `architec-vision.exe` | `architec-launcher.exe` |
 |---|---|---|---|---|
 | バージョン | `architec-core-1.5.0` | `architec-q4-1.5.0` | `architec-vision-core-1.3.0` | `architec-launcher-1.3.0` |
-| サイズ | 約 28.52 MiB | 約 29.14 MiB | 約 298.0 KiB | 約 0.87 MiB |
+| サイズ | 約 28.52 MiB | 約 29.14 MiB | 約 298.0 KiB | 約 0.92 MiB |
 | 特徴 | SPIR-V 92 個（`13,315,068 B`, `ContractionOff 13/275`）、同梱 DLL 0 | SPIR-V（`ContractionOff 13/275`）、MTP＋4 並列＋Top-$n\sigma$＋Adaptive Looped (`F-loop`)、同梱 DLL 0 | 純 CPU・3 ISA 自動選択・GPU DLL 0・常駐 VRAM 0 | 純 C++20＋Win32・外部/GPU DLL 0・F-loop 設定対応 |
 
 **テキスト推論サマリー**

@@ -66,7 +66,7 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | **投機デコード** | `--spec <N>`, `--spec-min-p <f>`, `--suffix-draft <N>`, `--lookup-chain <N>`, `--mtp-hnorm <pooled\|...>` | 投機窓サイズ（Qwen3.8: `4`, Qwen4: `5`）および Suffix / Lookup ドラフト設定 |
 | **サンプリング** | `--temperature <f>`, `--top-p <f>`, `--top-k <N>`, `--greedy`, `--seed <N>`, `--max-new <N>` | CLI 直接推論（`--tokens` / `--tokens-file`）時のサンプリング制御 |
 | **会話キャッシュ** | `--conversation-cache-mib <M>`, `--conversation-cache-min-free-mib <M>`, `--conversation-save <dir>`, `--conversation-save-compress`, `--prompt-cache-tail`, `--prompt-cache-spread` | RAM 内およびディスク（`ACZ1` 圧縮）会話 KV チェックポイント制御 |
-| **Control Vector** | `--control-vector <gguf>`, `--control-vector-scaled <gguf:scale>`, `--control-vector-layer-range <a-b>`, `--cvec-mode <project\|add>`, `--cvec-dir <per-layer\|shared>` | ランタイム Control Vector 注入（未指定時は追加 VRAM `0 B`） |
+| **Control Vector** | `--control-vector <gguf>`, `--control-vector-scaled <gguf:scale>`, `--control-vector-layer-range <A> <B>`, `--cvec-mode <project\|add>`, `--cvec-dir <per-layer\|shared\|single:L>` | ランタイム Control Vector 注入（未指定時は追加 VRAM `0 B`）。`server.py` の `--cvec-layers <a-b>` と異なり、エンジン本体は空白区切りの 2 整数トークン（例：`--control-vector-layer-range 4 36`）を受け取る |
 | **Vision** | `--vision` | `--serve` モードでマルチモーダル埋め込み入力を有効化 |
 | **計測・診断** | `--stats`, `--stage-timing`, `--hw-bench`, `--kernel-bench`, `--no-capture` | 性能計測・プロファイリング用フラグ |
 
@@ -76,16 +76,16 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 |---|---|---|
 | `--ple-io <direct\|mmap>` | `direct` | 20B 単独 `engram-Q8_0.gguf_file` に対する非バッファ SSD 直接読込（常駐 WS 約 `1.5 GiB` に抑制） |
 | `--vram-budget-mib <M>` | *(自動)* | 連続 VRAM 上限（MiB）。例：10 GB Arc B570 向け `9728`、12 GB Arc B580 向け `11776` |
-| `--batch <auto\|1..8>` | `auto` | マルチスロット並列実行（B70 32 GB で 64K 時 4 並列・128K 時 3 並列を自動承認、10 GB では自動で 1 スロットへ安全縮退） |
+| `--batch <auto\|0\|1..8>` | `auto` | マルチスロット並列実行（`0` は 1 スロット逐次強制、`auto` は B70 32 GB で 64K 時 4 並列・128K 時 3 並列を自動承認し 10 GB では自動で 1 スロットへ安全縮退） |
 | `--batch-mtp` / `--no-batch-mtp` | 有効 | マルチスロット並列時の内蔵 MTP 有効／無効切替 |
 | `--top-nsigma <val>` | `-1.0`（OFF） | 生ロジット標準偏差に基づく Top-$n\sigma$ 切り捨て（高温 `T=1.0` 思考＋`--lang-guard auto` 時は `1.2` 推奨） |
 | `--loop-adapter <path>` | *(なし)* | `loop_sidecar.safetensors`（`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`）を指定し `ArcHitecture-F-loop` を有効化 |
-| `--loop-mode <off\|fixed\|auto>` | `off` | Adaptive Looped 動作モード（`auto` = 適応 1〜3 パス `Auto` Gear / `fixed` = `--loop-passes` 固定） |
+| `--loop-mode <off\|auto\|fixed>` | `auto`（`--loop-adapter` 未指定時は実効 `off`） | Adaptive Looped 動作モード（`auto` = 適応 1〜3 パス `Auto` Gear / `fixed` = `--loop-passes` 固定） |
 | `--loop-passes <1\|2\|3>` | `3` | `auto` 時の最大パス数、または `fixed` 時の固定循環深度 |
-| `--loop-cache-mode <commit_p1>` | `commit_p1` | 1×KV キャッシュ方針（Pass 1 の KV のみコミットし、128K/252K でも KV 追加増加 `0 MiB` を維持） |
-| `--loop-prefill <t1\|full>` | `t1` | Prefill 時のループ深度方針 |
-| `--loop-tau-p1 <f>`, `--loop-tau-p2 <f>` | *(仕様既定)* | `Auto` Gear の Pass 1 / Pass 2 早期終了シンドローム閾値 |
-| `--loopcd-omega <f>`, `--loopcd-ref <mode>` | `0.0`（OFF） | 任意の `LoopCD-Hidden` コントラスト重み |
+| `--loop-cache-mode <commit_p1\|isolated>` | `commit_p1` | 1×KV キャッシュ方針（`commit_p1` は Pass 1 の KV のみコミットし 128K/252K でも KV 追加増加 `0 MiB` を維持、`isolated` は診断用パス分離） |
+| `--loop-prefill <same\|off>` | `same` | Prefill 時のループ深度方針（`same` は設定済みループ深度を適用、`off` は Prefill 時ループ無効） |
+| `--loop-tau-p1 <f>`, `--loop-tau-p2 <f>` | `2.536153` / `2.607781`（範囲 `[0, 4]`） | `Auto` Gear の Pass 1 / Pass 2 早期終了シンドローム閾値 |
+| `--loopcd-omega <f>`, `--loopcd-ref <first\|prev>` | `0.0`（OFF） / `first` | 任意の `LoopCD-Hidden` コントラスト重みと基準パス |
 
 ---
 
@@ -114,7 +114,7 @@ python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 
 | スクリプト | 主なフラグ | 用途 |
 |---|---|---|
-| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb}`, `--loop-adapter`, `--loop-mode`, `--vram-budget-mib`, `--max-context`, `--batch`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only` | モデルシャード取得（レジューム対応）・エキスパートパック変換・`mmproj` の `Q8_0` 変換・任意 `F-loop` アダプタ取得・`config\architec.json` 生成 |
+| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb}`, `--loop-adapter`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | モデルシャード取得（レジューム対応）・エキスパートパック変換・`mmproj` の `Q8_0` 変換・任意 `F-loop` アダプタ取得・`config\architec.json` 生成 |
 | `tools/build_pack.py` | `--layers <N>`, `--experts <N>` | GGUF の MoE エキスパート重みを `experts.bin` 形式へ変換 |
 | `tools/audit_zero_deps.py` | `--repo <dir>`, `--binary <exe>...`, `--json-out <file>`, `--archive-mode` | 20 ゲートゼロ外部依存・ライセンス・由来タグ・PII・PE Imports 監査 |
 | `tools/audit_avx512_isa.py` | `--build-dir <dir>` | 汎用 `x86-64-v3` オブジェクト群への AVX-512 命令混入 `0 件` 検証 |
