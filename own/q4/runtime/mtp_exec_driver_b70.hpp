@@ -558,11 +558,27 @@ bool load_embedded_gguf(Self<Ops, Tensors>& self, const std::string& gguf, const
     return true;
 }
 
-/// The path of the draft head's token subset: ARCHI_MTP_DRAFT_VOCAB when set, else <dir>/draft_vocab.bin; none (empty) for an
-/// embedded-GGUF drafter, which shares the main model's whole head.
+/// Process-wide CLI override for `--draft-vocab PATH|off` (set once at startup before mtp.bind()).
+inline std::string& cli_draft_vocab_override() {
+    static std::string v;
+    return v;
+}
+
+/// The path of the draft head's token subset: `--draft-vocab` CLI when set (`off`/`none`/`0` disables),
+/// else ARCHI_MTP_DRAFT_VOCAB when set, else <dir>/draft_vocab.bin; none (empty) for an embedded-GGUF drafter.
 inline std::string draft_vocab_path(const std::string& rt_dir) {
+    const std::string& cli_v = cli_draft_vocab_override();
+    if (!cli_v.empty()) {
+        const std::string low = ma::detail::lower(cli_v);
+        if (low == "off" || low == "none" || low == "0") return std::string();
+        return cli_v;
+    }
     const char* e = archi::env::get("ARCHI_MTP_DRAFT_VOCAB");
-    if (e != nullptr && *e != '\0') return e;
+    if (e != nullptr && *e != '\0') {
+        const std::string low = ma::detail::lower(e);
+        if (low == "off" || low == "none" || low == "0") return std::string();
+        return e;
+    }
     if (ma::is_gguf_path(rt_dir)) return std::string();
     return rt_dir + "/draft_vocab.bin";
 }

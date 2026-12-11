@@ -1,0 +1,343 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+//
+// tests/archi_q4_uma_test.cpp - Wave 6 Stage S1 unit tests for q4_uma_policy_q4.hpp and q4_uma_direct_loader.hpp.
+// Pure MIT C++20, zero SYCL dependency: verifies discrete-GPU invariance, kill-switch, real-time OS RAM budget
+// clamping, window minimization, CPU worker cap, and FILE_FLAG_NO_BUFFERING direct I/O parity (including unaligned
+// offsets and non-4KiB EOF).
+
+#include "runtime/q4_uma_policy_q4.hpp"
+#include "memory/q4_uma_direct_loader.hpp"
+#include "runtime/b70_startup_policy.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void chk(bool cond, const char* msg) {
+    if (cond) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+    }
+}
+
+void test_dgpu_invariance_and_kill_switch() {
+    namespace u = archi_own::q4_uma;
+    // Discrete GPU (e.g. Arc Pro B70): uma_active must ALWAYS be false when ARCHI_UMA_FORCE is unset.
+    chk(!u::uma_active(false, nullptr, nullptr), "dGPU default uma_active == false");
+    chk(!u::uma_active(false, "0", "0"), "dGPU explicit 0 uma_active == false");
+    chk(u::uma_active(false, nullptr, "1"), "dGPU ARCHI_UMA_FORCE=1 activates UMA");
+    chk(!u::uma_active(false, "1", "1"), "ARCHI_UMA_DISABLE=1 overrides ARCHI_UMA_FORCE=1");
+
+    // Integrated GPU (e.g. Arc 140V): active by default, kill-switch disables completely.
+    chk(u::uma_active(true, nullptr, nullptr), "iGPU default uma_active == true");
+    chk(u::uma_active(true, "0", nullptr), "iGPU ARCHI_UMA_DISABLE=0 keeps UMA active");
+    chk(!u::uma_active(true, "1", nullptr), "iGPU ARCHI_UMA_DISABLE=1 disables UMA");
+    chk(!u::uma_active(true, "true", nullptr), "iGPU ARCHI_UMA_DISABLE=true disables UMA");
+
+    // Discrete GPU preset must leave every field 100% untouched.
+    u::UmaPresetInput in;
+    in.device_is_integrated = false;
+    in.pool_workers = 0;
+    in.pcie_frac = -1.0;
+    in.spec = 7;
+    in.spec_raw = 5;
+    in.suffix_draft = 3;
+    in.lookup_chain = 2;
+    in.vram_reserve_mib = 700;
+    const auto d = u::resolve_uma_preset(in, nullptr, nullptr, nullptr, nullptr, nullptr);
+    chk(!d.active, "dGPU preset active == false");
+    chk(d.pool_workers == 0, "dGPU pool_workers untouched");
+    chk(d.pcie_frac < 0.0, "dGPU pcie_frac untouched");
+    chk(d.spec == 7 && d.suffix_draft == 3 && d.lookup_chain == 2, "dGPU spec/suffix/chain untouched");
+    chk(!d.use_direct_io_loader && !d.suppress_os_cache_prewarm, "dGPU loader/prewarm untouched");
+    chk(d.vram_reserve_mib == 700, "dGPU vram_reserve_mib untouched");
+
+    // Segmented & solo_res_with_ple on dGPU must match legacy behavior.
+    chk(!u::resolve_uma_segmented_default(false, nullptr, true, nullptr, nullptr), "dGPU doorbell visible -> segmented=false");
+    chk(u::resolve_uma_segmented_default(false, nullptr, false, nullptr, nullptr), "dGPU doorbell hidden -> segmented=true");
+    chk(!u::prefer_solo_res_graph_with_ple(false, nullptr, nullptr, nullptr), "dGPU solo_res_with_ple default false");
+    chk(u::prefer_solo_res_graph_with_ple(false, "1", nullptr, nullptr), "dGPU solo_res_with_ple env=1 true");
+
+    // Profile name check
+    chk(std::strcmp(archi_own::b70_startup::gpu_profile_name("Intel(R) Arc(TM) Pro B70 Graphics", false), "b70-fast") == 0,
+        "B70 profile stays b70-fast");
+    chk(std::strcmp(archi_own::b70_startup::gpu_profile_name("Intel(R) Arc(TM) 140V GPU (16GB)", true), "igpu-uma") == 0,
+        "Arc 140V UMA profile is igpu-uma");
+    chk(std::strcmp(archi_own::b70_startup::gpu_profile_name("Intel(R) Arc(TM) 140V GPU (16GB)", false), "generic-probe") == 0,
+        "Arc 140V with UMA off falls back to generic-probe");
+}
+
+void test_igpu_uma_preset_and_cli_override() {
+    namespace u = archi_own::q4_uma;
+    // Case 1: iGPU default (unexpanded CLI defaults, --spec 5 expanded to 7 by default suffix_draft=3)
+    u::UmaPresetInput in;
+    in.device_is_integrated = true;
+    in.pool_workers = 0;
+    in.pool_workers_given = false;
+    in.pcie_frac = -1.0;
+    in.pcie_given = false;
+    in.spec = 7;
+    in.spec_raw = 4;
+    in.spec_given = true;
+    in.suffix_draft = 3;
+    in.suffix_draft_given = false;
+    in.lookup_chain = 0;
+    in.lookup_chain_given = false;
+    in.mtp_max_t = 4;
+    in.vram_reserve_mib = 700;
+    in.vram_reserve_given = false;
+
+    const auto d = u::resolve_uma_preset(in, nullptr, nullptr, nullptr, nullptr, nullptr);
+    chk(d.active, "iGPU preset active");
+    chk(d.pool_workers == 3 && d.pool_workers_adjusted, "iGPU pool_workers capped to 3 (4T)");
+    chk(std::fabs(d.pcie_frac - 1.00) < 1e-9 && d.pcie_frac_adjusted, "iGPU pcie_frac defaults to 1.00");
+    chk(d.suffix_draft == 0 && d.lookup_chain == 0 && d.spec == 4 && d.mtp_max_t == 0 && d.windows_minimized,
+        "iGPU minimizes implicit suffix_draft expansion back to spec=4");
+    chk(d.vram_reserve_mib == 512 && d.vram_reserve_adjusted, "iGPU default vram_reserve lowered to 512");
+    chk(d.use_direct_io_loader && d.suppress_os_cache_prewarm, "iGPU enables Direct I/O and suppresses OS prewarm");
+    chk(d.prefer_segmented_on_doorbell && d.prefer_solo_res_graph, "iGPU prefers segmented doorbell + solo res graph");
+    chk(d.os_safety_reserve_mib == 3072, "iGPU OS safety reserve default 3072 MiB");
+
+    // Case 2: Explicit CLI overrides MUST win over UMA defaults
+    u::UmaPresetInput in2 = in;
+    in2.pool_workers = 2;
+    in2.pool_workers_given = true;
+    in2.pcie_frac = 0.50;
+    in2.pcie_given = true;
+    in2.suffix_draft = 3;
+    in2.suffix_draft_given = true;
+    in2.spec = 6;
+    in2.spec_raw = 4;
+    in2.vram_reserve_mib = 900;
+    in2.vram_reserve_given = true;
+    const auto d2 = u::resolve_uma_preset(in2, nullptr, nullptr, "4096", nullptr, nullptr);
+    chk(d2.active, "iGPU preset active with CLI overrides");
+    chk(d2.pool_workers == 2 && !d2.pool_workers_adjusted, "explicit --pool-workers respected");
+    chk(std::fabs(d2.pcie_frac - 0.50) < 1e-9 && !d2.pcie_frac_adjusted, "explicit --pcie-frac respected");
+    chk(d2.suffix_draft == 3 && d2.spec == 6, "explicit --suffix-draft respected");
+    chk(d2.vram_reserve_mib == 900 && !d2.vram_reserve_adjusted, "explicit --vram-reserve-mib respected");
+    chk(d2.os_safety_reserve_mib == 4096, "ARCHI_UMA_RESERVE_MIB=4096 respected");
+
+    // Case 3: Kill-switch restores legacy defaults on iGPU
+    const auto d3 = u::resolve_uma_preset(in, "1", nullptr, nullptr, nullptr, nullptr);
+    chk(!d3.active && d3.pool_workers == 0 && d3.pcie_frac < 0.0 && d3.spec == 7 && d3.suffix_draft == 3,
+        "ARCHI_UMA_DISABLE=1 completely reverts iGPU preset");
+
+    // Segmented & solo_res_with_ple on iGPU
+    chk(u::resolve_uma_segmented_default(true, nullptr, true, nullptr, nullptr), "iGPU segmented default true");
+    chk(!u::resolve_uma_segmented_default(true, "0", true, nullptr, nullptr), "iGPU explicit SEGMENTED=0 wins");
+    chk(!u::resolve_uma_segmented_default(true, nullptr, true, "1", nullptr), "iGPU kill-switch reverts segmented");
+    chk(u::prefer_solo_res_graph_with_ple(true, nullptr, nullptr, nullptr), "iGPU solo_res_with_ple default true");
+    chk(!u::prefer_solo_res_graph_with_ple(true, "0", nullptr, nullptr), "iGPU explicit SOLO_RES=0 wins");
+    chk(!u::prefer_solo_res_graph_with_ple(true, nullptr, "1", nullptr), "iGPU kill-switch reverts solo_res_with_ple");
+}
+
+void test_uma_budget_clamping() {
+    namespace u = archi_own::q4_uma;
+    constexpr uint64_t GiB = 1024ull << 20;
+    constexpr uint64_t MiB = 1ull << 20;
+
+    // SYCL reports 19 GiB free (22.08 - 3.08 fixed), but OS avail_phys is only 15 GiB.
+    // With OS reserve 3 GiB + graph reserve 1 GiB (4 GiB total), phys_cache_cap = 11 GiB.
+    // With vram_reserve = 512 MiB, effective_free = 11 GiB + 512 MiB = 11.5 GiB < 19 GiB -> clamped!
+    const auto b1 = u::plan_uma_cache_budget(
+        22 * GiB, 19 * GiB, 15 * GiB, true,
+        /*explicit_budget_mib=*/0, 512 * MiB,
+        /*os_reserve_mib=*/3072, /*graph_reserve_mib=*/1024);
+    chk(b1.uma_clamped, "UMA budget clamps SYCL over-report against real-time OS avail_phys");
+    chk(b1.phys_cache_cap_bytes == 11 * GiB, "phys_cache_cap == 15 - 3 - 1 = 11 GiB");
+    chk(b1.effective_free_bytes == 11 * GiB + 512 * MiB, "effective_free adds back vram_reserve to avoid double deduction");
+
+    // Explicit --vram-budget-mib 10240 (10 GiB) tighter than OS avail_phys (15 GiB): explicit budget wins
+    // Fixed used = 22 - 19 = 3 GiB -> explicit remain = 10 - 3 = 7 GiB < 11.5 GiB -> not uma_clamped
+    const auto b2 = u::plan_uma_cache_budget(
+        22 * GiB, 19 * GiB, 15 * GiB, true,
+        /*explicit_budget_mib=*/10240, 512 * MiB,
+        /*os_reserve_mib=*/3072, /*graph_reserve_mib=*/1024);
+    chk(!b2.uma_clamped, "tighter explicit --vram-budget-mib is not overridden by looser OS avail");
+    chk(b2.effective_free_bytes == 7 * GiB, "explicit budget remain == 7 GiB");
+
+    // Low OS avail_phys (3.5 GiB < 3 + 1 GiB): phys_cache_cap floors safely at 0 (no underflow)
+    const auto b3 = u::plan_uma_cache_budget(
+        22 * GiB, 19 * GiB, 3584 * MiB, true,
+        0, 512 * MiB, 3072, 1024);
+    chk(b3.uma_clamped && b3.phys_cache_cap_bytes == 0, "no unsigned underflow when avail_phys < reserve+graph");
+    chk(b3.effective_free_bytes == 512 * MiB, "effective_free leaves 0 for cache when avail_phys < reserve+graph");
+
+    // Stage S1-2: usm_host zero-copy slab bypasses legacy 50% WDDM sycl_free clamp (11.4 GiB) when OS avail_phys (21 GiB)
+    // and device max_alloc (22.08 GiB) allow full 16.25 GiB residency with 3.0 GiB OS reserve + 1.0 GiB graph reserve.
+    const auto b4 = u::plan_uma_cache_budget(
+        15 * GiB, 11 * GiB, 21 * GiB, true,
+        0, 512 * MiB, 3072, 1024,
+        /*use_usm_host_slab=*/true, /*device_max_alloc_b=*/22 * GiB);
+    chk(b4.phys_cache_cap_bytes == 17 * GiB, "usm_host slab unlocks 17 GiB (> 16.25 GiB full UD-IQ4_XS) past 50% sycl_free");
+    chk(b4.effective_free_bytes == 17 * GiB + 512 * MiB, "usm_host slab effective_free == 17.5 GiB");
+    chk(u::uma_zerocopy_slab_enabled(true, nullptr, nullptr, nullptr), "iGPU zero-copy slab default ON");
+    chk(!u::uma_zerocopy_slab_enabled(false, nullptr, nullptr, nullptr), "dGPU zero-copy slab always OFF");
+    chk(!u::uma_zerocopy_slab_enabled(true, "0", nullptr, nullptr), "ARCHI_UMA_ZEROCOPY_SLAB=0 disables slab");
+    chk(!u::uma_zerocopy_slab_enabled(true, nullptr, "1", nullptr), "ARCHI_UMA_DISABLE=1 disables slab");
+    chk(u::uma_direct_cold_enabled(true, nullptr, nullptr, nullptr), "iGPU direct cold reader default ON");
+    chk(!u::uma_direct_cold_enabled(false, nullptr, nullptr, nullptr), "dGPU direct cold reader always OFF");
+    chk(!u::uma_direct_cold_enabled(true, "0", nullptr, nullptr), "ARCHI_UMA_DIRECT_COLD=0 disables cold reader");
+
+    // OS query sanity on Windows
+#ifdef _WIN32
+    const auto osm = u::query_os_memory();
+    chk(osm.valid && osm.total_phys_bytes > 0 && osm.avail_phys_bytes <= osm.total_phys_bytes,
+        "Windows GlobalMemoryStatusEx snapshot valid");
+#endif
+}
+
+void test_direct_io_loader_and_cold_reader() {
+    namespace uio = archi_own::q4_uma_io;
+    // Create a temporary binary file with non-4KiB-aligned total length (300,007 bytes)
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "archi_q4_uma_direct_test.bin";
+    const size_t total_sz = 300007;
+    std::vector<uint8_t> golden(total_sz);
+    for (size_t i = 0; i < total_sz; ++i) {
+        golden[i] = (uint8_t) ((i * 131u + (i >> 8) * 17u + 0x5Au) & 0xFFu);
+    }
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(golden.data()), (std::streamsize) golden.size());
+        chk(ofs.good(), "wrote temporary test binary file");
+    }
+
+#ifdef _WIN32
+    // Allocate 4 KiB-aligned destination slab via VirtualAlloc
+    const size_t slab_cap = 512 * 1024;
+    uint8_t* slab = static_cast<uint8_t*>(::VirtualAlloc(nullptr, slab_cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    chk(slab != nullptr, "VirtualAlloc destination slab");
+    if (slab != nullptr) {
+        std::memset(slab, 0xCC, slab_cap);
+        // Mix of:
+        //   0: sector-aligned offset 0, sector-aligned len 16384, sector-aligned dst (true 0-copy!)
+        //   1: unaligned offset 17777, unaligned len 31111, unaligned dst (bounce)
+        //   2: sector-aligned offset 65536, sector-aligned len 32768, sector-aligned dst (true 0-copy!)
+        //   3: EOF tail spanning last non-4KiB bytes (offset 250000, len 50007)
+        std::vector<uio::DirectSlabItem> items = {
+            {0, 16384, slab + 0},
+            {17777, 31111, slab + 20003},
+            {65536, 32768, slab + 65536},
+            {250000, total_sz - 250000, slab + 131072 + 19},
+        };
+        uio::DirectSlabStats st;
+        std::string err;
+        const bool ok = uio::load_direct_to_host_slab(tmp.string(), items, /*workers=*/4, st, err);
+        chk(ok, "load_direct_to_host_slab succeeded");
+        if (!ok) std::fprintf(stderr, "  err: %s\n", err.c_str());
+        chk(st.items_loaded == 4, "all 4 items loaded");
+        chk(st.direct_zero_copy_items == 2, "2 sector-aligned items used direct zero-copy");
+        chk(st.bounce_items == 2, "2 unaligned/EOF items used bounce safely");
+        for (size_t i = 0; i < items.size(); ++i) {
+            const bool eq = std::memcmp(items[i].dst_ptr, golden.data() + items[i].file_offset, items[i].bytes) == 0;
+            chk(eq, "direct slab item bit-exact match");
+        }
+
+        // DirectColdReader verification
+        uio::DirectColdReader reader;
+        std::string rerr;
+        chk(reader.open(tmp.string(), rerr), "DirectColdReader open succeeded");
+        chk(reader.is_open() && reader.file_size() == total_sz, "DirectColdReader file_size matches");
+
+        std::vector<uint8_t> buf(60000, 0xEE);
+        chk(reader.read_at(12345, 45678, buf.data()), "DirectColdReader mid-file unaligned read");
+        chk(std::memcmp(buf.data(), golden.data() + 12345, 45678) == 0, "DirectColdReader mid-file bit-exact");
+
+        const size_t tail_len = total_sz - 290000;
+        chk(reader.read_at(290000, tail_len, buf.data()), "DirectColdReader EOF tail read");
+        chk(std::memcmp(buf.data(), golden.data() + 290000, tail_len) == 0, "DirectColdReader EOF bit-exact");
+
+        // Out-of-bounds read must fail cleanly
+        chk(!reader.read_at(total_sz - 10, 20, buf.data()), "DirectColdReader rejects out-of-bounds");
+
+        // Wave 6 Stage S1-2: OVERLAPPED parallel read_batch verification (aligned + unaligned + EOF mix)
+        uint8_t* bdst0 = slab + 262144;
+        uint8_t* bdst1 = slab + 262144 + 16384;
+        uint8_t* bdst2 = slab + 262144 + 65536 + 7;  // intentionally unaligned dst
+        uint8_t* bdst3 = slab + 262144 + 131072;
+        std::memset(bdst0, 0xAA, 196608);
+        const uint64_t boffs[4] = {0, 32768, 12345, 290000};
+        const size_t bszs[4] = {16384, 32768, 19999, tail_len};
+        uint8_t* bdsts[4] = {bdst0, bdst1, bdst2, bdst3};
+        chk(reader.read_batch(boffs, bszs, bdsts, 4), "DirectColdReader read_batch(4) succeeded");
+        for (int bi = 0; bi < 4; ++bi) {
+            chk(std::memcmp(bdsts[bi], golden.data() + boffs[bi], bszs[bi]) == 0,
+                "DirectColdReader read_batch item bit-exact");
+        }
+
+        // Wave 6 Stage S1-2: bounded non-WDDM L2 LRU/Victim RAM cache verification
+        reader.enable_l2_cache(48000);   // holds at most ~2x 16KiB items (strict cap)
+        std::vector<uint8_t> l2buf(16384, 0);
+        chk(reader.read_at(0, 16384, l2buf.data()), "L2 cold miss 1");
+        chk(reader.l2_misses() == 1 && reader.l2_hits() == 0, "L2 miss recorded");
+        chk(reader.read_at(0, 16384, l2buf.data()), "L2 warm hit 1");
+        chk(reader.l2_hits() == 1 && std::memcmp(l2buf.data(), golden.data(), 16384) == 0, "L2 hit bit-exact");
+        // Put victim and evict past capacity: l2_used_bytes must never exceed 48000
+        reader.put_victim(32768, 16384, golden.data() + 32768);
+        reader.put_victim(65536, 16384, golden.data() + 65536);
+        chk(reader.l2_used_bytes() <= 48000, "L2 strictly obeys capacity ceiling");
+        chk(reader.read_at(65536, 16384, l2buf.data()), "L2 victim hit");
+        chk(reader.l2_hits() == 2 && std::memcmp(l2buf.data(), golden.data() + 65536, 16384) == 0,
+            "L2 victim hit bit-exact");
+        reader.close();
+        ::VirtualFree(slab, 0, MEM_RELEASE);
+    }
+#endif
+
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+}
+
+void test_wddm_residency_cap() {
+    namespace u = archi_own::q4_uma;
+    constexpr uint64_t GiB = 1024ull << 20;
+    // 258V 32 GiB host: total_phys=31.52 GiB -> wddm_total = 15.76 + 1.0 = 16.76 GiB.
+    // With 4.3 GiB fixed GPU allocations + 0.5 GiB post-cache headroom -> wddm_cache_cap ~= 11.96 GiB.
+    const uint64_t start_free = 16600ull << 20;
+    const uint64_t cur_free = 12300ull << 20;   // fixed_used = 4300 MiB
+    const uint64_t total_32g = 32276ull << 20;  // 31.52 GiB
+    const auto r32 = u::plan_uma_cache_budget(start_free, cur_free, 18400ull << 20, true, 0,
+                                              512ull << 20, 3072, 1152, true, 22610ull << 20, total_32g, nullptr);
+    chk(r32.wddm_cache_cap_bytes > 11 * GiB && r32.wddm_cache_cap_bytes < 13 * GiB,
+        "32GB WDDM residency cap bounds cache safely around 12 GiB");
+    chk(r32.phys_cache_cap_bytes <= r32.wddm_cache_cap_bytes, "32GB cache cap respects WDDM ceiling");
+
+    // 64 GiB UMA host: total_phys=64 GiB -> wddm_total = 33 GiB -> fits full 16.25 GiB all-resident slab!
+    const auto r64 = u::plan_uma_cache_budget(32000ull << 20, 27700ull << 20, 40000ull << 20, true, 0,
+                                              512ull << 20, 3072, 1152, true, 48000ull << 20, 65536ull << 20, nullptr);
+    chk(r64.phys_cache_cap_bytes > 20 * GiB, "64GB UMA host allows full 16.25 GiB all-resident zero-doorbell slab");
+
+    // Explicit ARCHI_UMA_WDDM_CAP_MIB=0 disables the WDDM cap
+    const auto r_off = u::plan_uma_cache_budget(start_free, cur_free, 18400ull << 20, true, 0,
+                                                512ull << 20, 3072, 1152, true, 22610ull << 20, total_32g, "0");
+    chk(r_off.wddm_cache_cap_bytes == 0 && r_off.phys_cache_cap_bytes > 13 * GiB,
+        "ARCHI_UMA_WDDM_CAP_MIB=0 disables WDDM residency cap");
+}
+
+}  // namespace
+
+int main() {
+    test_dgpu_invariance_and_kill_switch();
+    test_igpu_uma_preset_and_cli_override();
+    test_uma_budget_clamping();
+    test_direct_io_loader_and_cold_reader();
+    test_wddm_residency_cap();
+    std::printf("archi_q4_uma_test: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

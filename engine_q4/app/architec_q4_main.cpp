@@ -390,6 +390,7 @@ struct InitTailCommonOps : GpuCommonOps {
     using Clock = ::Clock; using DumpFile = ::DumpFile;
     static constexpr auto core_kNotResident = archi::core::kNotResident;
     ARCHI_FWD(core_detail_host_available_memory, archi::core::detail::host_available_memory)
+    ARCHI_FWD(core_device_info, archi::core::device_info)
     ARCHI_FWD(core_session_zero, archi::core::session_zero)
     ARCHI_FWD(kernels_cpu_expert_layout, archi::kernels::cpu::expert_layout)
     ARCHI_FWD(mem_mark, ::mem_mark)
@@ -427,7 +428,7 @@ struct InitOps : InitTailCommonOps {
     ARCHI_FWD_EACH(aux_cpus_, archi::aux_cpus, configure, parse_spec, set_topology)
     ARCHI_FWD_EACH(core_, archi::core, arena_copy_devices, conversation_checkpoint_staged_bytes, conversation_disk_can_compress, current_device)
     ARCHI_FWD(core_detail_resident_pin_fits, archi::core::detail::resident_pin_fits)
-    ARCHI_FWD_EACH(core_, archi::core, device_info, doorbell_init, geometry_from_spec, layer_set_fast_attn, layer_set_fast_select, layer_set_fused_gdn)
+    ARCHI_FWD_EACH(core_, archi::core, doorbell_init, geometry_from_spec, layer_set_fast_attn, layer_set_fast_select, layer_set_fused_gdn)
     ARCHI_FWD_EACH(core_, archi::core, layer_set_fused_gr, layer_set_native_bf16, layer_set_native_flash_attn_short, layer_set_publish_kernel, layer_set_shared_early, memory_source_name)
     ARCHI_FWD_EACH(core_, archi::core, ple_run_scratch_bytes, progress_at, qsa_kv_host_bytes, qsa_set_kv_elastic, qsa_set_kv_hybrid, qsa_set_kv_int8)
     ARCHI_FWD_EACH(core_, archi::core, qsa_set_kv_int8_rotate, qsa_set_kv_q4, qsa_set_kv_resident, read_expert_profile, sample_host_memory, session_bytes)

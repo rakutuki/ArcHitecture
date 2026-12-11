@@ -214,6 +214,19 @@ GPU_PRESETS = {
         "q4_ple_io": "direct",
         "recommended_model": "ud-iq4-xs",
     },
+    "arc-140v-uma-32gb": {
+        "title": "Intel Arc 140V (Core Ultra 200V / 32 GB UMA, ArcHitecture-Small)",
+        "vram_gib": 16,
+        "vram_budget_mib": None,
+        "q4_max_context": 32768,
+        "q4_batch": "0",
+        "q4_mtp": "auto",
+        "q4_ple_io": "direct",
+        "q4_pcie_frac": "1.00",
+        "q4_spec": "4",
+        "uma_igpu": True,
+        "recommended_model": "qwen4-35b-a3b",
+    },
 }
 
 GPU_PRESET_ALIASES = {
@@ -223,6 +236,9 @@ GPU_PRESET_ALIASES = {
     "pro-b60-24gb": "pro-b60-24gb", "pro-b60": "pro-b60-24gb", "b60": "pro-b60-24gb", "24gb": "pro-b60-24gb",
     "pro-b65-32gb": "pro-b65-32gb", "pro-b65": "pro-b65-32gb", "b65": "pro-b65-32gb",
     "pro-b70-32gb": "pro-b70-32gb", "pro-b70": "pro-b70-32gb", "b70": "pro-b70-32gb", "32gb": "pro-b70-32gb",
+    "arc-140v-uma-32gb": "arc-140v-uma-32gb", "arc-140v": "arc-140v-uma-32gb", "140v": "arc-140v-uma-32gb",
+    "258v": "arc-140v-uma-32gb", "core-ultra-200v": "arc-140v-uma-32gb", "uma-32gb": "arc-140v-uma-32gb",
+    "small": "arc-140v-uma-32gb",
 }
 
 
@@ -488,7 +504,7 @@ def find_q4_engine(root):
     return "build/architec-q4.exe"
 
 
-def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False):
+def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False, draft_vocab=None):
     rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
     gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
     mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None))
@@ -502,7 +518,14 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
         extra += ["--ple-io", gp["q4_ple_io"], "--mtp", gp["q4_mtp"], "--batch", gp["q4_batch"]]
     if loop_adapter and "loop_adapter" in p:
         extra += ["--loop-adapter", rel(p["loop_adapter"]), "--loop-mode", "auto"]
-    spec_val = "5" if (gp and spec["engine_family"] == "qwen4-35b-a3b" and gp["q4_mtp"] != "off") else "4"
+    if draft_vocab and spec["engine_family"] == "qwen4-35b-a3b":
+        dv_arg = draft_vocab if str(draft_vocab).lower() in ("off", "none", "0") else rel(os.path.abspath(draft_vocab))
+        extra += ["--draft-vocab", dv_arg]
+    pcie_val = gp.get("q4_pcie_frac", "0.00") if (gp and spec["engine_family"] == "qwen4-35b-a3b") else "0.00"
+    if gp and spec["engine_family"] == "qwen4-35b-a3b" and "q4_spec" in gp:
+        spec_val = str(gp["q4_spec"])
+    else:
+        spec_val = "5" if (gp and spec["engine_family"] == "qwen4-35b-a3b" and gp["q4_mtp"] != "off") else "4"
     cfg = {
         "exe": find_q4_engine(root) if spec["engine_family"] == "qwen4-35b-a3b" else find_engine(root),
         "cwd": ".",
@@ -522,7 +545,7 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
             "--ple-gguf", rel(p["ple_shard"]),
             "--expert-profile", rel(p["profile"]),
             "--expert-cache", "auto",
-            "--pcie-frac", "0.00",
+            "--pcie-frac", pcie_val,
             "--prefill", "auto",
             "--spec", spec_val,
             "--max-context", str(max_ctx),
@@ -557,14 +580,14 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
     return cfg
 
 
-def write_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False):
+def write_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False, draft_vocab=None):
     gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
     mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None))
     p = paths(root, mid)
     os.makedirs(os.path.dirname(p["config"]), exist_ok=True)
     with open(p["config"], "w", encoding="utf-8", newline="\n") as f:
         json.dump(make_config(root, vision, mid, vram_budget_mib, gpu_preset=gpu_preset,
-                             loop_adapter=loop_adapter), f, indent=2)
+                             loop_adapter=loop_adapter, draft_vocab=draft_vocab), f, indent=2)
         f.write("\n")
     return p["config"]
 
@@ -590,7 +613,9 @@ def main(argv=None):
     ap.add_argument("--model", type=_model_arg, default=DEFAULT_MODEL,
                     help="auto, ud-iq4-xs, iq3-s (default), gyro-m or qwen4-35b-a3b (aliases accepted)")
     ap.add_argument("--gpu-preset", type=_gpu_preset_arg, default=None,
-                    help="Intel Arc B / Arc Pro B preset: b570-10gb, b580-12gb, pro-b50-16gb, pro-b60-24gb, pro-b65-32gb, pro-b70-32gb")
+                    help="Intel Arc B / Arc Pro B / Core Ultra 200V UMA preset: b570-10gb, b580-12gb, pro-b50-16gb, pro-b60-24gb, pro-b65-32gb, pro-b70-32gb, arc-140v-uma-32gb")
+    ap.add_argument("--draft-vocab", default=None,
+                    help="qwen4-35b-a3b only: optional frequency-calibrated draft_vocab.bin path (from tools/make_draft_vocab.py)")
     ap.add_argument("--list-models", action="store_true", help="print the model catalog and exit")
     ap.add_argument("--list-gpu-presets", action="store_true", help="print Intel Arc B / Arc Pro B GPU presets and exit")
     ap.add_argument("--check-only", action="store_true")
@@ -624,7 +649,7 @@ def main(argv=None):
 
     if a.write_config_only:
         print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset,
-                                      loop_adapter=loop))
+                                      loop_adapter=loop, draft_vocab=a.draft_vocab))
         return 0
 
     p, items, missing = status(root, vision, model, loop_adapter=loop)
@@ -673,7 +698,7 @@ def main(argv=None):
     build_pack.write_initial_expert_profile(p["profile"], n_layers=spec["n_layers"], n_expert=spec["n_expert"])
     if vision:
         print("converting mmproj ...", build_pack.convert_mmproj_to_q8_0(p["mmproj_bf16"], p["mmproj_q8"]))
-    print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset, loop_adapter=loop))
+    print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset, loop_adapter=loop, draft_vocab=a.draft_vocab))
     return 0
 
 

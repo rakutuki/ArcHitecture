@@ -197,5 +197,6 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
 int MtpDrafter::chain_outputs_ready(std::string& err) { MTP_SELF(self); return mx::chain_outputs_ready(self, err); }
 int MtpDrafter::chain_poll(std::string& err) { MTP_SELF(self); return mx::chain_poll(self, err); }
 bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err, float* probs, const More& more, int* n_drafts) { MTP_SELF(self); return mx::draft_first(self, T, R_row, token, cell, drafts, err, probs, more, n_drafts); }
+void MtpDrafter::set_draft_vocab_override(const std::string& path) { mx::cli_draft_vocab_override() = path; }
 
 }

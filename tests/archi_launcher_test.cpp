@@ -1644,15 +1644,24 @@ void test_v130_qwen4_pack_and_cvec_gguf_validation() {
 void test_v140_arc_b_gpu_presets() {
     using namespace archi::launcher;
     const auto presets = get_arc_b_gpu_presets();
-    CHECK(presets.size() == 6);
+    CHECK(presets.size() == 7);
     CHECK(presets[0].id == "b570-10gb" && presets[0].recommended_vram_budget_mib == 9728);
     CHECK(presets[1].id == "b580-12gb" && presets[1].recommended_vram_budget_mib == 11520);
     CHECK(presets[2].id == "pro-b50-16gb" && presets[2].recommended_vram_budget_mib == 15360);
     CHECK(presets[3].id == "pro-b60-24gb" && presets[3].recommended_vram_budget_mib == 23552);
+    CHECK(presets[6].id == "arc-140v-uma-32gb" && presets[6].recommended_max_context == 32768 &&
+          presets[6].recommended_vram_budget_mib == 0 && presets[6].recommended_model == "qwen4-35b-a3b");
     CHECK(recommend_arc_b_preset(10.0, 32.0).recommended_model == "qwen4-35b-a3b");
     CHECK(recommend_arc_b_preset(16.0, 64.0).recommended_model == "qwen4-35b-a3b");
     CHECK(recommend_arc_b_preset(32.0, 64.0).recommended_model == "ud-iq4-xs");
     CHECK(recommend_arc_b_preset(32.0, 32.0).recommended_model == "gyro-m");
+    // Wave 6 Stage S1-3: Core Ultra 200V / Arc 140V iGPU UMA detection & preset recommendation
+    CHECK(is_igpu_uma_adapter_name("Intel(R) Arc(TM) 140V GPU (16GB)"));
+    CHECK(is_igpu_uma_adapter_name("Intel(R) Arc(TM) 130V GPU (8GB)"));
+    CHECK(!is_igpu_uma_adapter_name("Intel(R) Arc(TM) Pro B70 Graphics"));
+    CHECK(!is_igpu_uma_adapter_name("Intel(R) Arc(TM) B580 Graphics"));
+    const auto uma_rec = recommend_arc_b_preset(16.0, 32.0, /*is_igpu_uma=*/true);
+    CHECK(uma_rec.id == "arc-140v-uma-32gb" && uma_rec.recommended_max_context == 32768);
     // Backward-compatible 2-arg call + new 3-arg VRAM-aware call
     CHECK(resolve_onboarding_model_id("auto", 64.0) == "ud-iq4-xs");
     CHECK(resolve_onboarding_model_id("auto", 32.0) == "gyro-m");

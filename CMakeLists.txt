@@ -691,7 +691,7 @@ if(ARCHI_BUILD_Q4)
     engine_q4/core/layer_q4.cpp
     engine_q4/core/session_q4.cpp
     engine/core/expert_source.cpp
-    engine/core/expert_cache.cpp
+    engine_q4/core/expert_cache_q4.cpp
     engine_q4/core/native_head_q4.cpp
     engine_q4/core/native_dense.cpp
     engine_q4/core/verify.cpp
@@ -801,5 +801,15 @@ if(ARCHI_BUILD_Q4)
     target_compile_options(archi_q4_loop_test PRIVATE -fno-fast-math -ffp-contract=off)
     add_test(NAME archi_q4_loop_test COMMAND archi_q4_loop_test)
     set_tests_properties(archi_q4_loop_test PROPERTIES TIMEOUT 180)
+  endif()
+
+  # Wave 6 Stage S1: pure MIT unit tests for iGPU UMA auto-policy, real-time OS RAM budget, and Direct I/O 1x loader.
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_q4_uma_test.cpp")
+    add_executable(archi_q4_uma_test tests/archi_q4_uma_test.cpp)
+    target_include_directories(archi_q4_uma_test BEFORE PRIVATE ${_archi_q4_inc_before})
+    target_include_directories(archi_q4_uma_test PRIVATE ${_archi_q4_inc_base})
+    target_link_libraries(archi_q4_uma_test PRIVATE archi_warnings Threads::Threads)
+    add_test(NAME archi_q4_uma_test COMMAND archi_q4_uma_test)
+    set_tests_properties(archi_q4_uma_test PROPERTIES TIMEOUT 60)
   endif()
 endif()

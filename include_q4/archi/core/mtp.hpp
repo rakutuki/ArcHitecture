@@ -48,6 +48,7 @@ public:
     int max_t() const { return max_t_; }
 
     void set_hnorm_per_stream(bool on) { hnorm_stream_ = on; }
+    static void set_draft_vocab_override(const std::string& path);
     bool hnorm_per_stream() const { return hnorm_stream_; }
 
     static bool top2_env();

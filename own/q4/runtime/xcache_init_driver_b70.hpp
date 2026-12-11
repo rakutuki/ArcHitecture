@@ -66,7 +66,9 @@
 #include "../../runtime/cli_runner_b70.hpp"
 #include "../../memory/expert_cache_planner.hpp"
 #include "../../memory/expert_cache_loader_b70.hpp"
+#include "../memory/q4_uma_direct_loader.hpp"
 #include "q4_vram_budget.hpp"
+#include "q4_uma_policy_q4.hpp"
 
 
 namespace archi_own::xcache_init_driver_b70 {
@@ -378,18 +380,52 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     // reading below goes through `clamp_free_to_budget`, which hands them min(free, budget - fixed footprint).  The fixed
     // footprint is what the process took since it started (start_free_b - the reading): dense weights, KV, state, workspace.
     const int64_t budget_mib = archi_own::q4_vram::resolve_vram_budget_mib(o.vram_budget_mib, archi::env::get("ARCHI_VRAM_BUDGET_MIB"));
+    const bool uma_mode = !multi_gpu && archi_own::q4_uma::uma_active(O::core_device_info(0).integrated);
+    const bool uma_zc_slab = uma_mode && archi_own::q4_uma::uma_zerocopy_slab_enabled(O::core_device_info(0).integrated);
+    const uint64_t uma_dev_max_alloc = uma_zc_slab ? O::core_device_info(0).total_bytes : 0;
+    const int64_t uma_reserve_mib = archi_own::q4_uma::resolve_uma_reserve_mib();
+    const int64_t uma_graph_res_mib = archi_own::q4_uma::estimate_uma_graph_reserve_mib(o.spec);
     archi_own::q4_vram::VramBudgetResult vb_last{};
+    archi_own::q4_uma::UmaBudgetResult uma_vb_last{};
     auto log_vram_budget = [&](const archi_own::q4_vram::VramBudgetResult& vb) {
         std::fprintf(stderr, "architec generate: vram_budget_mib=%lld fixed_used_mib=%llu effective_free_mib=%llu clamped=%d\n",
                      (long long) vb.budget_mib, (unsigned long long) (vb.fixed_used_bytes >> 20),
                      (unsigned long long) (vb.effective_free_bytes >> 20), vb.clamped ? 1 : 0);
     };
     auto clamp_free_to_budget = [&](size_t fb, bool log) -> size_t {
-        if (budget_mib <= 0) return fb;
-        const auto vb = archi_own::q4_vram::apply_vram_budget((uint64_t) start_free_b, (uint64_t) fb, budget_mib);
-        vb_last = vb;
-        if (log) log_vram_budget(vb);
-        return (size_t) vb.effective_free_bytes;
+        size_t eff = fb;
+        if (budget_mib > 0) {
+            const auto vb = archi_own::q4_vram::apply_vram_budget((uint64_t) start_free_b, (uint64_t) fb, budget_mib);
+            vb_last = vb;
+            if (log) log_vram_budget(vb);
+            eff = (size_t) vb.effective_free_bytes;
+        }
+        if (uma_mode) {
+            const auto osm = archi_own::q4_uma::query_os_memory();
+            const uint64_t vram_res_b = ((uint64_t) std::max(0, o.vram_reserve_mib) << 20);
+            const auto ub = archi_own::q4_uma::plan_uma_cache_budget(
+                (uint64_t) start_free_b, (uint64_t) fb, osm.avail_phys_bytes, osm.valid,
+                budget_mib, vram_res_b, uma_reserve_mib, uma_graph_res_mib,
+                uma_zc_slab, uma_dev_max_alloc, osm.total_phys_bytes);
+            uma_vb_last = ub;
+            eff = (size_t) ub.effective_free_bytes;
+            if (log) {
+                std::fprintf(stderr,
+                             "architec: uma_budget: zc_slab=%d sycl_free=%lluMiB dev_max=%lluMiB avail_phys=%lluMiB "
+                             "os_reserve=%lldMiB graph_res=%lldMiB wddm_cap=%lluMiB phys_cache_cap=%lluMiB "
+                             "effective_free=%lluMiB uma_clamped=%d\n",
+                             uma_zc_slab ? 1 : 0,
+                             (unsigned long long) (ub.sycl_free_bytes >> 20),
+                             (unsigned long long) (uma_dev_max_alloc >> 20),
+                             (unsigned long long) (ub.avail_phys_bytes >> 20),
+                             (long long) uma_reserve_mib, (long long) uma_graph_res_mib,
+                             (unsigned long long) (ub.wddm_cache_cap_bytes >> 20),
+                             (unsigned long long) (ub.phys_cache_cap_bytes >> 20),
+                             (unsigned long long) (ub.effective_free_bytes >> 20),
+                             ub.uma_clamped ? 1 : 0);
+            }
+        }
+        return eff;
     };
     // The low-VRAM band (a budget of 10-12 GB: B570 / B580 / Pro B50 class): unless --vram-reserve-mib says otherwise the
     // reserve is the safe 512 MiB of the small-card path (the default 700 would eat ~100 of the ~2,500-3,400 slots a 10 GB
@@ -580,7 +616,9 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         bool planned = false;
         if (plan_own) {
             const char* hv = archi::env::get("ARCHI_VRAM_MIN_HEADROOM_MIB");
-            const long long headroom_mib = hv != nullptr ? std::max(0LL, std::atoll(hv)) : 640LL;   // M8-2: 1024 -> 640
+            // Wave 6 UMA: OS safety reserve (3 GiB) + graph reserve are already deducted in clamp_free_to_budget(),
+            // so keep min_headroom lean (0 MiB unless explicitly overridden) to avoid double-deducting ~640 MiB.
+            const long long headroom_mib = hv != nullptr ? std::max(0LL, std::atoll(hv)) : (uma_mode ? 0LL : 640LL);   // M8-2: 1024 -> 640
             archi_own::PlannerInput pin;
             pin.free_vram_bytes = (uint64_t) free_b;
             pin.vram_reserve_bytes = ((uint64_t) std::max(0, o.vram_reserve_mib) << 20) + (uint64_t) std::max<int64_t>(0, (int64_t) pipe_first);
@@ -731,7 +769,9 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         int failed = 0;
         // the xe driver gives VRAM only with as much RAM free beside it, and the file cache does not count as free
         // there: the OS is made to give it back first (PlainModel's open_experts)
-        if (core_Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
+        // Wave 6 Stage S1-2: skip platform_make_free_ram on UMA zero-copy usm_host slab — Direct I/O bypasses the OS
+        // file cache, and transiently touching cache_bytes + 2 GiB on 32 GiB UMA starves the iGPU / triggers WDDM TDR.
+        if (!uma_zc_slab && core_Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
             O::platform_make_free_ram((uint64_t) cache_bytes() + (2ull << 30));
         for (int attempt = 0;; ++attempt) {
             bool ok = false;
@@ -745,9 +785,18 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                     return !(v != nullptr && v[0] == '0');
                 }();
                 const size_t want_slots_sz = sized_slots.empty() ? (size_t) std::max(0, o.expert_cache) : sized_slots.size();
-                const bool can_skip_zero = skip_zero_env && !auto_cache && !profile.empty() && profile.size() >= want_slots_sz &&
-                                           srcp != nullptr;
+                const bool can_skip_zero = skip_zero_env && (!auto_cache || uma_zc_slab) && !profile.empty() &&
+                                           profile.size() >= want_slots_sz && srcp != nullptr;
                 xcache.set_skip_initial_zero(can_skip_zero);
+                // Wave 6 Stage S1-2: WDDM Level Zero rejects or device-loses a single 13-16 GiB malloc_host slab,
+                // whereas 1-2 GiB pieces pass up to 21+ GiB combined with 100% GPU direct-read parity.
+                if (uma_zc_slab) {
+                    const char* pm = archi::env::get("ARCHI_UMA_PIECE_MIB");
+                    const int64_t piece_mib = (pm != nullptr && pm[0] != '\0')
+                                                  ? std::clamp<int64_t>(std::strtoll(pm, nullptr, 10), 256, 8192)
+                                                  : 2048LL;
+                    xcache.set_max_piece((uint64_t) piece_mib << 20);
+                }
                 ok = sized_slots.empty()
                     ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) O::kernels_cpu_expert_layout().max_blob, err)
                     : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
@@ -760,7 +809,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                 // figure asks once at the size that can fit, or stops at once when nothing can.
                 int64_t from = cache_bytes() / 4 * 3;
                 size_t fb = 0, tb = 0;
-                if (O::gpu_mem_info(&fb, &tb))   // the reserve's floor: the loop's own check has the exact one
+                if (!uma_zc_slab && O::gpu_mem_info(&fb, &tb))   // the reserve's floor: the loop's own check has the exact one
                     from = std::min<int64_t>(from, (int64_t) fb - (((int64_t) o.vram_reserve_mib << 20) + (64ll << 20)));
                 if (auto_cache && failed < 8 && shrink_to(from)) {
                     ++failed;
@@ -771,7 +820,7 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                 std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
-            if (!auto_cache || attempt - failed >= 6) break;
+            if (uma_zc_slab || !auto_cache || attempt - failed >= 6) break;
             xcache.zero_arena();   // in pieces, a memset from slot 0 would walk off the first piece
             O::gpu_device_sync();
             size_t free_b = 0, total_b = 0;
@@ -861,7 +910,56 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         // ARCHI_OWN_CACHE_LOADER=0 keeps the blocking loop.
         std::string own_loader_tag;
         bool own_loader_done = false;
-        if (srcp == &arena_src && want > 0 && [] { const char* v = archi::env::get("ARCHI_OWN_CACHE_LOADER"); return !(v != nullptr && v[0] == '0'); }()) {
+        // Wave 6 Stage S1-2 (UMA zero-copy usm_host slab): read experts.bin straight into the host-USM expert cache
+        // slab via FILE_FLAG_NO_BUFFERING (0 H2D DMA copies, 0 staging memory, 0 OS file-cache duplication).
+        if (uma_zc_slab && srcp == &arena_src && want > 0 && !arena_src.arena_file_path().empty() &&
+            archi::env::get("ARCHI_OWN_CACHE_LOADER_IO") == nullptr) {
+            const auto& lay0 = O::kernels_cpu_expert_layout();
+            const auto& active_pairs = (!admit_pairs.empty() && (int64_t) admit_pairs.size() >= want) ? admit_pairs : profile;
+            std::vector<archi_own::q4_uma_io::DirectSlabItem> ditems;
+            ditems.reserve((size_t) want);
+            bool all_ok = true;
+            for (int64_t i = 0; i < want; ++i) {
+                const int32_t slot = xcache.admit(active_pairs[(size_t) i].first, active_pairs[(size_t) i].second);
+                if (slot == O::core_kNotResident) break;
+                uint8_t* dst = xcache.device_slot(slot);
+                if (dst == nullptr) { all_ok = false; break; }
+                archi_own::q4_uma_io::DirectSlabItem di;
+                di.file_offset = lay0.blob_offset(active_pairs[(size_t) i].first, active_pairs[(size_t) i].second);
+                di.bytes = (size_t) lay0.blob_bytes(active_pairs[(size_t) i].first);
+                di.dst_ptr = dst;
+                ditems.push_back(di);
+            }
+            archi_own::q4_uma_io::DirectSlabStats dsts;
+            std::string derr;
+            if (all_ok && archi_own::q4_uma_io::load_direct_to_host_slab(arena_src.arena_file_path(), ditems, 4, dsts, derr)) {
+                xcache.add_fills((int64_t) ditems.size());
+                prefilled = (int64_t) ditems.size();
+                fill_bytes = dsts.bytes_loaded;
+                own_loader_done = true;
+                char tag[192];
+                std::snprintf(tag, sizeof tag, " [uma-direct-slab w=%d zc=%zu bn=%zu h2d=0 io=direct_1x]",
+                              dsts.workers, dsts.direct_zero_copy_items, dsts.bounce_items);
+                own_loader_tag = tag;
+            } else {
+                std::fprintf(stderr, "architec: uma-direct-slab fallback (%s); falling back to blocking fill\n",
+                             derr.c_str());
+                for (int64_t i = 0; i < (int64_t) ditems.size(); ++i) {
+                    const auto& pr = active_pairs[(size_t) i];
+                    const int32_t sl = xcache.slot_of(pr.first, pr.second);
+                    const uint8_t* b = O::blob_to_copy(srcp, pr.first, pr.second, fill_tmp);
+                    if (b == nullptr || !xcache.fill_slot_blocking(sl, b, err, (int64_t) ditems[(size_t) i].bytes)) {
+                        std::fprintf(stderr, "architec generate: the profile fill failed at pair %lld: %s\n",
+                                     (long long) i, err.c_str());
+                        return 1;
+                    }
+                    fill_bytes += ditems[(size_t) i].bytes;
+                    ++prefilled;
+                }
+                own_loader_done = true;
+            }
+        }
+        if (!own_loader_done && srcp == &arena_src && want > 0 && [] { const char* v = archi::env::get("ARCHI_OWN_CACHE_LOADER"); return !(v != nullptr && v[0] == '0'); }()) {
             namespace cl = archi_own::cache_loader_b70;
             const auto& lay0 = O::kernels_cpu_expert_layout();
             std::vector<cl::LoadItem> items;
@@ -884,6 +982,16 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             }
             cl::LoaderConfig lcfg;
             lcfg.file_path = arena_src.arena_file_path();   // M7-4 (A3): empty unless the own pager maps the file -> mmap path
+            // Wave 6 Stage S1 (UMA): default to FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED IOCP 1x loader so
+            // experts.bin never enters OS file cache / WorkingSet (eliminates 10-13 GiB double residency).
+            // Explicit ARCHI_OWN_CACHE_LOADER_IO env always overrides inside apply_env(cfg).
+            if (uma_mode && !lcfg.file_path.empty() && archi::env::get("ARCHI_OWN_CACHE_LOADER_IO") == nullptr) {
+                lcfg.io_mode = cl::IoMode::Overlapped;
+                lcfg.use_direct_io = true;
+                lcfg.overlapped_qd = 16;
+                lcfg.overlapped_slots = 32;
+                lcfg.overlapped_inflight = 8;
+            }
             lcfg.prewarmed_upto_offset = startup_prewarmed_upto;   // M7-6 (A1): the pre-warm asked for these already
             lcfg.borrowed_slab = sview.slab;   // M7-7: the startup pool's pinned slab + events (never freed / destroyed there)
             lcfg.borrowed_slab_bytes = sview.slab_bytes;
@@ -1009,11 +1117,25 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
-        if (prefilled > 0 && !xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
-                                O::blob_to_copy(srcp, profile[0].first, profile[0].second, fill_tmp), err,
-                                (int64_t) O::kernels_cpu_expert_layout().blob_bytes(profile[0].first))) {
-            std::fprintf(stderr, "architec generate: %s\n", err.c_str());
-            return 1;
+        if (prefilled > 0) {
+            const auto& lay_v = O::kernels_cpu_expert_layout();
+            const int64_t v_bytes = (int64_t) lay_v.blob_bytes(profile[0].first);
+            const uint8_t* v_ref = nullptr;
+            if (uma_zc_slab && srcp == &arena_src && !arena_src.arena_file_path().empty()) {
+                // Verify via DirectColdReader so MapViewOfFile is never faulted even for slot 0
+                archi_own::q4_uma_io::DirectColdReader vr;
+                std::string verr;
+                fill_tmp.resize((size_t) v_bytes);
+                if (vr.open(arena_src.arena_file_path(), verr) &&
+                    vr.read_at(lay_v.blob_offset(profile[0].first, profile[0].second), (size_t) v_bytes, fill_tmp.data())) {
+                    v_ref = fill_tmp.data();
+                }
+            }
+            if (v_ref == nullptr) v_ref = O::blob_to_copy(srcp, profile[0].first, profile[0].second, fill_tmp);
+            if (!xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second), v_ref, err, v_bytes)) {
+                std::fprintf(stderr, "architec generate: %s\n", err.c_str());
+                return 1;
+            }
         }
         O::mem_mark("the profile fill");
         startup_chrono.mark("xcache_prefill");

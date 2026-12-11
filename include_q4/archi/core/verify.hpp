@@ -13,6 +13,7 @@
 #include "archi/core/session.hpp"
 #include "archi/kernels/sampler.hpp"
 #include "archi/kernels/loop_bridge_q4.hpp"
+#include "memory/q4_uma_direct_loader.hpp"
 
 #include "archi/core/gpu.hpp"
 
@@ -354,6 +355,11 @@ public:
     void set_split(bool on) { split_ = on; }
 
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+    /// Wave 6 Stage S1-2: on partial UMA residency, read cold experts directly into a host-USM staging slab via
+    /// FILE_FLAG_NO_BUFFERING (zero OS page-cache / WorkingSet bloat, zero copy-queue DMA). No-op on discrete GPUs.
+    void set_uma_cold_source(const std::string& file_path, const uint8_t* arena_base, uint64_t arena_bytes);
+    bool uma_cold_reader_active() const { return uma_host_staging_ != nullptr && uma_cold_reader_.is_open(); }
+    archi_own::q4_uma_io::DirectColdReader& uma_cold_reader() { return uma_cold_reader_; }
 
     bool fetch_branch() const { return fetch_branch_; }
 
@@ -550,6 +556,10 @@ private:
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;
     uint8_t* staging_ = nullptr;
+    uint8_t* uma_host_staging_ = nullptr;
+    archi_own::q4_uma_io::DirectColdReader uma_cold_reader_;
+    const uint8_t* uma_arena_base_ = nullptr;
+    uint64_t uma_arena_bytes_ = 0;
     static constexpr int64_t kStagingBlobs = 16;
     static constexpr int64_t kPcieGroupRows = 4;
     uint8_t* hit_xq_ = nullptr;

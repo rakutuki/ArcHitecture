@@ -45,6 +45,7 @@
 #include "runtime_control_b70.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
 #include "serve_protocol_b70.hpp"
+#include "../memory/q4_uma_direct_loader.hpp"
 
 namespace archi_own::serve_request_driver_b70 {
 
@@ -70,6 +71,8 @@ inline int handle_gen_request(BindT& b) {
     auto& xcache = b.xcache; (void) xcache;
     auto& srcp = b.srcp; (void) srcp;
     auto& src = b.src; (void) src;
+    auto& uma_slab_io = b.uma_slab_io; (void) uma_slab_io;
+    auto& uma_arena_path = b.uma_arena_path; (void) uma_arena_path;
     auto& pool = b.pool; (void) pool;
     auto& profile = b.profile; (void) profile;
     auto& host_res = b.host_res; (void) host_res;
@@ -1119,6 +1122,41 @@ inline int handle_gen_request(BindT& b) {
                 for (int st = -1; st < (int) stages.size(); ++st) {
                     typename O::ExpertCacheT& c = st < 0 ? xcache : stages[(size_t) st]->cache;
                     const typename O::OnDeviceT on(st < 0 ? -1 : stages[(size_t) st]->dev);
+                    if (st < 0 && !multi_gpu && uma_slab_io.is_open() && !uma_arena_path.empty()) {
+                        // Wave 6 Stage S1-2: direct 1x unbuffered refill straight into host-USM slab (0 WS bloat, 0 DMA).
+                        const auto& lay_u = O::expert_layout();
+                        std::vector<archi_own::q4_uma_io::DirectSlabItem> ditems;
+                        ditems.reserve(lent_now.size());
+                        for (const auto& [i, slot] : lent_now) {
+                            if (stage_at(i) != st) continue;
+                            const int64_t l = i / g.n_expert, eidx = i % g.n_expert;
+                            ditems.push_back({lay_u.blob_offset(l, eidx), (size_t) lay_u.blob_bytes(l), c.device_slot(slot)});
+                        }
+                        if (!ditems.empty()) {
+                            bool ok_u = false;
+                            if (ditems.size() >= 8) {
+                                archi_own::q4_uma_io::DirectSlabStats dsts;
+                                ok_u = archi_own::q4_uma_io::load_direct_to_host_slab(uma_arena_path, ditems, 4, dsts, e);
+                            } else {
+                                std::vector<uint64_t> offs(ditems.size());
+                                std::vector<size_t> szs(ditems.size());
+                                std::vector<uint8_t*> dsts(ditems.size());
+                                for (size_t k = 0; k < ditems.size(); ++k) {
+                                    offs[k] = ditems[k].file_offset;
+                                    szs[k] = ditems[k].bytes;
+                                    dsts[k] = ditems[k].dst_ptr;
+                                }
+                                ok_u = uma_slab_io.read_batch(offs.data(), szs.data(), dsts.data(), (int) ditems.size());
+                                if (!ok_u) e = "UMA direct refill failed";
+                            }
+                            if (!ok_u) return false;
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            for (const auto& [i, slot] : lent_now) {
+                                if (stage_at(i) == st) host_res[(size_t) i] = slot;
+                            }
+                        }
+                        continue;
+                    }
                     bool any = false;
                     for (const auto& [i, slot] : lent_now) {   // D-4: queued, one wait (ARCHI_REFILL_BLOCKING=1: each)
                         if (stage_at(i) != st) continue;

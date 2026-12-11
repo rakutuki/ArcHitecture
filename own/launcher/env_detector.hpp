@@ -192,6 +192,10 @@ struct EnvironmentStatus {
     // (5) Host CPU class (CPUID/XCR0): "AVX-512" | "AVX2+AVX-VNNI" | "AVX2 (x86-64-v3)" | "pre-AVX2"
     std::string cpu_isa;
 
+    // (5b) Wave 6 Stage S1-3: display adapter / iGPU UMA detection (pure Win32 user32, zero GPU DLL dependency)
+    std::string gpu_adapter_name;
+    bool is_igpu_uma = false;
+
     // (6) v1.4.0 RAM / commit-limit snapshot (GlobalMemoryStatusEx)
     RamStatus ram;
 
@@ -223,6 +227,39 @@ inline RamStatus query_ram_status() {
     }
 #endif
     return r;
+}
+
+/// Pure classifier for Core Ultra 200V / Intel Arc 140V / 130V integrated UMA GPU adapter names.
+inline bool is_igpu_uma_adapter_name(std::string_view name) {
+    const std::string low = to_lower_ascii(name);
+    if (low.empty()) return false;
+    return low.find("140v") != std::string::npos ||
+           low.find("130v") != std::string::npos ||
+           low.find("lunar lake") != std::string::npos ||
+           (low.find("intel") != std::string::npos && low.find("arc") != std::string::npos &&
+            low.find("graphics") != std::string::npos && low.find("pro") == std::string::npos &&
+            low.find("b5") == std::string::npos && low.find("b6") == std::string::npos &&
+            low.find("b7") == std::string::npos);
+}
+
+/// Detect primary display adapter string via pure Win32 EnumDisplayDevicesW (user32.lib only; zero GPU DLL link).
+inline std::string detect_display_adapter_name() {
+#ifdef _WIN32
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    std::string first_name;
+    for (DWORD i = 0; ::EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
+        if (dd.DeviceString[0] == L'\0') continue;
+        const std::string s = wide_to_utf8(dd.DeviceString);
+        if (first_name.empty()) first_name = s;
+        if (is_igpu_uma_adapter_name(s) || to_lower_ascii(s).find("arc") != std::string::npos) {
+            return s;
+        }
+    }
+    return first_name;
+#else
+    return {};
+#endif
 }
 
 inline std::wstring get_env_wide(const wchar_t* name) {
@@ -556,6 +593,8 @@ inline EnvironmentStatus detect_environment(
     std::error_code ec;
     st.root_dir = root_dir.lexically_normal();
     st.cpu_isa = detect_cpu_isa();
+    st.gpu_adapter_name = detect_display_adapter_name();
+    st.is_igpu_uma = is_igpu_uma_adapter_name(st.gpu_adapter_name);
     st.ram = query_ram_status();
 
     // Source tree detection (root itself, or sibling ArcHitecture-core if running inside prod dir)
@@ -816,10 +855,13 @@ inline std::vector<GpuVramBandPreset> get_arc_b_gpu_presets() {
         {"pro-b60-24gb", "Intel Arc Pro B60 (24 GB VRAM)", 24, 23552, 65536, 0, true, "qwen4-35b-a3b"},
         {"pro-b65-32gb", "Intel Arc Pro B65 (32 GB VRAM)", 32, 0, 262144, 4, true, "ud-iq4-xs"},
         {"pro-b70-32gb", "Intel Arc Pro B70 (32 GB VRAM)", 32, 0, 262144, 4, true, "ud-iq4-xs"},
+        {"arc-140v-uma-32gb", "Intel Arc 140V (Core Ultra 200V / 32 GB UMA, ArcHitecture-Small)", 16, 0, 32768, 0, true,
+         "qwen4-35b-a3b"},
     };
 }
 
-inline GpuVramBandPreset recommend_arc_b_preset(double vram_gib, double host_ram_gib) {
+inline GpuVramBandPreset recommend_arc_b_preset(double vram_gib, double host_ram_gib, bool is_igpu_uma = false) {
+    if (is_igpu_uma) return get_arc_b_gpu_presets()[6];
     if (vram_gib > 0.0 && vram_gib <= 10.5) return get_arc_b_gpu_presets()[0];
     if (vram_gib > 0.0 && vram_gib <= 13.0) return get_arc_b_gpu_presets()[1];
     if (vram_gib > 0.0 && vram_gib <= 18.0) return get_arc_b_gpu_presets()[2];

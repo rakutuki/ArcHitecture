@@ -1074,7 +1074,63 @@ def test_arc_b_gpu_presets_and_vram_auto(tmp_path, capsys, alias, canon, budget,
 
     assert pm.main(["--list-gpu-presets"]) == 0
     out = capsys.readouterr().out
-    assert "b570-10gb" in out and "pro-b70-32gb" in out
+    assert "b570-10gb" in out and "pro-b70-32gb" in out and "arc-140v-uma-32gb" in out
+
+
+def test_wave6_uma_preset_and_draft_vocab_tool(tmp_path):
+    # Wave 6 Stage S1-3: Core Ultra 200V / Arc 140V 32GB UMA preset
+    for al in ("arc-140v-uma-32gb", "arc-140v", "140v", "258v", "small"):
+        assert pm.normalize_gpu_preset(al) == "arc-140v-uma-32gb"
+    dv_file = tmp_path / "data" / "draft_vocab_ja_32768.bin"
+    dv_file.parent.mkdir(parents=True, exist_ok=True)
+    dv_file.write_bytes(b"\x00" * 16)
+    cfg = pm.make_config(str(tmp_path), True, "auto", gpu_preset="arc-140v-uma-32gb", draft_vocab=str(dv_file))
+    assert _arg(cfg, "--ple-io") == "direct"
+    assert _arg(cfg, "--mtp") == "auto"
+    assert _arg(cfg, "--batch") == "0"
+    assert _arg(cfg, "--spec") == "4"
+    assert _arg(cfg, "--pcie-frac") == "1.00"
+    assert _arg(cfg, "--max-context") == "32768"
+    assert "--vram-budget-mib" not in cfg["args"]
+    assert _arg(cfg, "--draft-vocab") == "data/draft_vocab_ja_32768.bin"
+
+    # Synthetic GGUF test for tools/make_draft_vocab.py (stdlib only, JA kana/JIS protection)
+    import importlib.util, struct as _st
+    mdv_path = Path(__file__).resolve().parents[1] / "tools" / "make_draft_vocab.py"
+    spec = importlib.util.spec_from_file_location("make_draft_vocab", mdv_path)
+    mdv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mdv)
+
+    toks = ["!", "a", "def", "class", "あ", "い", "カ", "。", "日", "本", "語", "高速", "<|im_end|>"] + [
+        f"tok{i}" for i in range(40)
+    ]
+    ttypes = [1] * len(toks)
+    ttypes[12] = 3  # special token
+    gguf_p = tmp_path / "synth.gguf"
+    with gguf_p.open("wb") as f:
+        f.write(b"GGUF")
+        f.write(_st.pack("<IQQ", 3, 0, 2))
+        # KV 1: tokenizer.ggml.tokens (array of strings)
+        k1 = b"tokenizer.ggml.tokens"
+        f.write(_st.pack("<Q", len(k1)) + k1 + _st.pack("<IIQ", 9, 8, len(toks)))
+        for t in toks:
+            tb = t.encode("utf-8")
+            f.write(_st.pack("<Q", len(tb)) + tb)
+        # KV 2: tokenizer.ggml.token_type (array of int32)
+        k2 = b"tokenizer.ggml.token_type"
+        f.write(_st.pack("<Q", len(k2)) + k2 + _st.pack("<IIQ", 9, 5, len(ttypes)))
+        f.write(_st.pack(f"<{len(ttypes)}i", *ttypes))
+
+    out_bin = tmp_path / "dv.bin"
+    stats_json = tmp_path / "dv.json"
+    assert mdv.main(["--gguf", str(gguf_p), "--out", str(out_bin), "--size", "20", "--stats-json", str(stats_json)]) == 0
+    raw = out_bin.read_bytes()
+    assert len(raw) == 20 * 4
+    ids = list(_st.unpack("<20i", raw))
+    assert ids == sorted(set(ids))
+    # Special token (12), JA kana (4,5,6,7), and JIS single kanji (8,9,10) must all be preserved
+    for must_id in (4, 5, 6, 7, 8, 9, 10, 12):
+        assert must_id in ids
 
 
 # ---------------------------------------------------------------- Wave 5b: Adaptive Looped sidecar (--loop-adapter)

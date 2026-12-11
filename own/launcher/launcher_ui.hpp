@@ -1458,6 +1458,12 @@ private:
         detail += L"Ninja       : " + (env_.has_ninja ? env_.ninja_exe.wstring() : L"未検出") + L"\r\n";
         detail += L"VS Tools    : " + (env_.has_vs_build_tools ? env_.vs_install_dir.wstring() : L"未検出") + L"\r\n";
         detail += L"CPU ISA     : " + utf8_to_wide(env_.cpu_isa.empty() ? std::string("unknown") : env_.cpu_isa);
+        if (!env_.gpu_adapter_name.empty()) {
+            detail += L"\r\nGPU Adapter : " + utf8_to_wide(env_.gpu_adapter_name);
+            if (env_.is_igpu_uma) {
+                detail += L" [iGPU UMA 検出 -> ArcHitecture-Small (32GB UMA, Qwen4-35B-A3B UD-IQ4_XS 推奨)]";
+            }
+        }
         {
             const RamDiagnosis rd = classify_ram(env_.ram);
             detail += L"\r\nRAM         : " + utf8_to_wide(rd.summary_ja);

@@ -170,8 +170,11 @@ inline int run_cli_exec(B& b) {
                     }
                 O::gpu_copy(d_res, host_res.data(), host_res.size() * sizeof(int32_t));
                 borrow = xcache.device_slot(first);
-                borrow_bytes = xcache.slot_offsets() ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[first])
-                                                     : (uint64_t) k * (uint64_t) blob;
+                borrow_bytes = xcache.last_piece_first() > 0
+                                   ? (uint64_t) (xcache.bytes() - xcache.bytes_of(first))
+                                   : xcache.slot_offsets()
+                                         ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[first])
+                                         : (uint64_t) k * (uint64_t) blob;
                 std::fprintf(stderr, "architec generate: prompt path borrows %lld cache slots (%.2f GiB)\n", (long long) k,
                              (double) borrow_bytes / 1073741824.0);
             }
@@ -532,6 +535,24 @@ inline int run_cli_exec(B& b) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        struct UmaDirectDecodeSource final : public O::ExpertSourceT {
+            typename O::ExpertSourceT& base;
+            explicit UmaDirectDecodeSource(typename O::ExpertSourceT& b) : base(b) {}
+            const uint8_t* blob(int64_t l, int64_t e) override { return base.blob(l, e); }
+            bool pinned(int64_t, int64_t) const override { return true; }
+            bool pcie_layer(int64_t) const override { return true; }
+            void prefetch(int64_t, int64_t) override {}
+            void prefetch(int64_t, const int64_t*, int64_t) override {}
+            int64_t prefetch_begin(int64_t, const int64_t*, int64_t) override { return 0; }
+        };
+        std::unique_ptr<UmaDirectDecodeSource> uma_decode_src;
+        if (!o.mmap_experts && srcp != nullptr && srcp->blob(0, 0) != nullptr) {
+            ver.set_uma_cold_source(o.pack + "/experts.bin", srcp->blob(0, 0), O::expert_layout().total);
+            if (ver.uma_cold_reader_active()) {
+                uma_decode_src = std::make_unique<UmaDirectDecodeSource>(*srcp);
+                drive.d.src = uma_decode_src.get();
+            }
+        }
         drive.d.plan = ver.plan_sink();
         drive.d.pcie_num = (int) std::lround(o.pcie_frac * 256.0);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;

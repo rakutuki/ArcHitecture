@@ -29,6 +29,7 @@
 #include "../../runtime/cli_bench_diag_b70.hpp"
 #include "cli_exec_driver_b70.hpp"
 #include "../../runtime/kv_grow_b70.hpp"
+#include "q4_uma_policy_q4.hpp"
 #include "serve_subsystem_driver_b70.hpp"
 
 namespace archi_own::generate_tail_driver_b70 {
@@ -515,9 +516,17 @@ inline int run_generate_tail(Vars&& tail_vars_) {
             const char* hg = archi::env::get("ARCHI_ARENA_OS_HEADROOM_GIB");
             // Phase 31b: low-RAM (<= 40 GiB) auto profile; the standard profile keeps 12/12 exactly (AD-456)
             const archi_own::LowRamProfile mem_prof = archi_own::announce_low_ram_profile();
-            archi_own::host_arena_trim_mode().store(mem_prof.trim_mode, std::memory_order_relaxed);
+            const bool uma_tail = archi_own::q4_uma::uma_active(Ops::core_device_info(0).integrated);
+            const bool uma_zc = archi_own::q4_uma::uma_zerocopy_slab_enabled(Ops::core_device_info(0).integrated);
+            // Wave 6 Stage S1-2: on UMA zero-copy host-USM slab, do NOT call SetProcessWorkingSetSizeEx(-1, -1)
+            // because it evicts the host-USM expert slab into Standby (inflating avail_phys falsely and causing
+            // soft page faults during inference). Keep trim_ws only when UMA zero-copy slab is disabled.
+            archi_own::host_arena_trim_mode().store(uma_zc ? false : (uma_tail ? true : mem_prof.trim_mode),
+                                                    std::memory_order_relaxed);
             (void) pg; (void) hg;
-            const double budget_gib = mem_prof.pin_budget_gib;
+            // Wave 6 Stage S1 (UMA): never pin non-VRAM experts into host RAM (would duplicate physical memory with iGPU)
+            // unless explicitly requested via ARCHI_ARENA_PIN_BUDGET_GIB.
+            const double budget_gib = (uma_tail && (pg == nullptr || pg[0] == '\0')) ? 0.0 : mem_prof.pin_budget_gib;
             const double headroom_gib = mem_prof.os_headroom_gib;
             uint64_t locked = 0;
             std::string summary;
@@ -620,10 +629,24 @@ inline int run_generate_tail(Vars&& tail_vars_) {
         const core_OnDevice on(dev);   // the streamed ring is sized from that GPU's memory
         const uint64_t need = Ops::prefill_Prefill_bytes_needed(g, s, chunk);
         const int64_t blob = (int64_t) Ops::kernels_cpu_expert_layout().max_blob;
+        // Wave 6 Stage S1-2: multi-piece UMA slab stores relative virtual address deltas in slot_offsets(), so
+        // prefill borrowing must stay strictly inside the contiguous last piece [last_piece_first(), slots()).
+        if (c.last_piece_first() > 0) {
+            const int64_t lp = c.last_piece_first();
+            const int64_t ns = c.slots();
+            const int64_t tot = c.bytes();
+            if (tot - c.bytes_of(lp) < (int64_t) need) return ns + 1;   // does not fit in the last contiguous piece
+            int64_t first = ns;
+            while (first > lp && (uint64_t) (tot - c.bytes_of(first)) < need) --first;
+            return ns - first;
+        }
         // (sized slots: take slots from the end until they hold `need`: own/runtime/batch_scheduler_b70.hpp)
         return archi_own::batch_sched_b70::lend_slots_for(need, blob, c.slots(), c.bytes(), c.slot_offsets());
     };
     auto lend_bytes_of = [&](const core_ExpertCache& c, int32_t first) -> uint64_t {
+        if (c.last_piece_first() > 0) {
+            return first >= c.last_piece_first() && first <= c.slots() ? (uint64_t) (c.bytes() - c.bytes_of(first)) : 0ull;
+        }
         return archi_own::batch_sched_b70::lend_bytes_for(first, (int64_t) Ops::kernels_cpu_expert_layout().max_blob,
                                                           c.slots(), c.bytes(), c.slot_offsets());
     };

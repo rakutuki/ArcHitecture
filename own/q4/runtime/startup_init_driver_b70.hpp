@@ -55,6 +55,7 @@
 #include "cli_options_b70.hpp"
 #include "mtp_adaptive_q4.hpp"
 #include "q4_vram_budget.hpp"
+#include "q4_uma_policy_q4.hpp"
 #include "../weights/mtp_gguf_q4.hpp"
 #include "../../runtime/adapt_tier_b70.hpp"
 #include "../../runtime/batch_scheduler_b70.hpp"
@@ -237,7 +238,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                                  "(--conversation-cache-mib); not saving conversations\n");
         o.conversation_save.clear();
     }
-    const bool pcie_given = o.pcie_frac >= 0.0;
+    bool pcie_given = o.pcie_frac >= 0.0;
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
     bool split_auto = false, split_same = false;
@@ -809,8 +810,11 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // M7-6 (A5): on the B70 the kernel preload starts after the expert cache is allocated (xcache_alloc), not beside the
     // weight loads: its Level Zero module builds took the runtime's lock from the dense / cache allocations.
     // ARCHI_OWN_DEFER_PRELOAD=0 starts it here as before, =1 forces the deferral.
-    const bool defer_preload = archi_own::b70_startup::defer_preload_policy(O::core_device_info(0).name,
-                                                                            archi::env::get("ARCHI_OWN_DEFER_PRELOAD"));
+    const bool defer_preload =
+        archi_own::b70_startup::defer_preload_policy(O::core_device_info(0).name,
+                                                     archi::env::get("ARCHI_OWN_DEFER_PRELOAD")) ||
+        (archi::env::get("ARCHI_OWN_DEFER_PRELOAD") == nullptr &&
+         archi_own::q4_uma::uma_active(O::core_device_info(0).integrated));
     bool preload_started = false;
     auto start_preload = [&]() {
         if (preload_started) return;
@@ -866,6 +870,44 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     {
         // the GPU this run drives and the paths it takes (chosen from what it reports, never from its name)
         const core_DeviceInfo gi = O::core_device_info(0);
+        // Wave 6 Stage S1: iGPU UMA auto-detection preset (zero effect on discrete GPUs; kill-switch ARCHI_UMA_DISABLE=1).
+        if (!multi_gpu && archi_own::q4_uma::uma_active(gi.integrated)) {
+            archi_own::q4_uma::UmaPresetInput uin;
+            uin.device_is_integrated = gi.integrated;
+            uin.pool_workers = o.pool_workers;
+            uin.pool_workers_given = o.pool_workers_given;
+            uin.pcie_frac = o.pcie_frac;
+            uin.pcie_given = pcie_given;
+            uin.spec = o.spec;
+            uin.spec_raw = o.spec_raw;
+            uin.spec_given = o.spec_given;
+            uin.suffix_draft = o.suffix_draft;
+            uin.suffix_draft_given = o.suffix_draft_given;
+            uin.lookup_chain = o.lookup_chain;
+            uin.lookup_chain_given = o.lookup_chain_given;
+            uin.mtp_max_t = o.mtp_max_t;
+            uin.mtp_enabled = !o.mtp.empty();
+            uin.vram_reserve_given = o.vram_reserve_given;
+            uin.vram_reserve_mib = o.vram_reserve_mib;
+            const auto ud = archi_own::q4_uma::resolve_uma_preset(uin);
+            if (ud.active) {
+                o.pool_workers = ud.pool_workers;
+                o.pcie_frac = ud.pcie_frac;
+                if (ud.pcie_frac_adjusted) pcie_given = true;
+                o.spec = ud.spec;
+                o.suffix_draft = ud.suffix_draft;
+                o.lookup_chain = ud.lookup_chain;
+                o.mtp_max_t = ud.mtp_max_t;
+                o.vram_reserve_mib = ud.vram_reserve_mib;
+                const auto osm = archi_own::q4_uma::query_os_memory();
+                std::fprintf(stderr,
+                             "architec: uma_policy: active=1 device=%s avail_phys=%.2fGiB reserve=%lldMiB "
+                             "graph_res=%lldMiB pool_workers=%d pcie_frac=%.2f spec=%d suffix=%d chain=%d direct_io=1\n",
+                             gi.name.c_str(), osm.valid ? (double) osm.avail_phys_bytes / 1073741824.0 : 0.0,
+                             (long long) ud.os_safety_reserve_mib, (long long) ud.graph_reserve_mib,
+                             o.pool_workers, o.pcie_frac, o.spec, o.suffix_draft, o.lookup_chain);
+            }
+        }
         // the experts' products beside the dense ones: a user read "DP4a" alone and took it that RDNA3's WMMA ran
         // nowhere, while the experts' int8 products took it
         std::fprintf(stderr, "architec generate: GPU %s, %u compute units, %.1f GiB, prompt matrix products on %s; the "
@@ -1383,10 +1425,11 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         return 1;
     }
     O::mem_mark("the GPU context and the weight arena");
-    {   // ArcHitecture-H: one diagnostic line naming the start-up policy profile (b70-fast / b65-compat / generic-probe)
+    {   // ArcHitecture-H: one diagnostic line naming the start-up policy profile (b70-fast / b65-compat / igpu-uma / generic-probe)
         const std::string gpu_name_diag = O::gpu_device_name(0);
+        const bool uma_diag = archi_own::q4_uma::uma_active(O::core_device_info(0).integrated);
         std::fprintf(stderr, "architec: startup policy: device=%s profile=%s cpu_isa=%s\n", gpu_name_diag.c_str(),
-                     archi_own::b70_startup::gpu_profile_name(gpu_name_diag),
+                     archi_own::b70_startup::gpu_profile_name(gpu_name_diag, uma_diag),
                      O::kernels_cpu_cpu_avx512_ok() ? "avx512" : "avx2");
     }
     gpu_sub.mark("wt_arena_alloc");   // M7-9 (A1): gpu_init's last sub-phase, then the detail line
@@ -1436,7 +1479,8 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
 #if defined(_WIN32)
     {
         const char* sv_early_env = archi::env::get("ARCHI_OWN_SV_EARLY");
-        const bool sv_early = (sv_early_env != nullptr && sv_early_env[0] == '1');
+        const bool sv_early = (sv_early_env != nullptr && sv_early_env[0] == '1') &&
+                              !archi_own::q4_uma::uma_active(O::core_device_info(0).integrated);
         const char* op_env = archi::env::get("ARCHI_ARENA_OWN_PAGER");
         const bool own_pager_on = (op_env == nullptr || op_env[0] != '0');
         if (sv_early && !o.mmap_experts && !multi_gpu && o.shared_expert_arena.empty() && own_pager_on &&
@@ -2208,6 +2252,9 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm stream (opt-in), before any capture
+        if (!o.draft_vocab.empty()) {
+            core_MtpDrafter::set_draft_vocab_override(o.draft_vocab);
+        }
         // with a layer split across GPUs the drafter reads the last stage's residual: it lives on that device
         const core_OnDevice on_mtp(last_st ? last_st->dev : -1);
         // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and

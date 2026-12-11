@@ -43,6 +43,8 @@
 #include "../../runtime/conv_checkpoint_b70.hpp"
 #include "lang_guard_b70.hpp"
 #include "runtime_control_b70.hpp"
+#include "../memory/q4_uma_direct_loader.hpp"
+#include "q4_uma_policy_q4.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
 #include "serve_protocol_b70.hpp"
 #include "mtp_adaptive_q4.hpp"
@@ -208,6 +210,27 @@ inline int run_serve_mode(B& b) {
             std::fprintf(stderr, "architec serve: the prompt path reads the experts a helper cache holds from that "
                                  "cache (ARCHI_PREFILL_HELPER_SOURCE)\n");
         }
+        // Wave 6 Stage S1-2: on UMA zero-copy slab, route uncached prefill experts through FILE_FLAG_NO_BUFFERING
+        // (thread-local lock-free direct I/O) instead of MapViewOfFile, eliminating 4+ GiB OS page-cache WS bloat.
+        struct UmaDirectPrefillSource final : public O::ExpertSourceT {
+            std::string path;
+            const decltype(O::expert_layout())& lay;
+            UmaDirectPrefillSource(std::string p, const decltype(O::expert_layout())& l) : path(std::move(p)), lay(l) {}
+            const uint8_t* blob(int64_t, int64_t) override { return nullptr; }
+            bool pinned(int64_t, int64_t) const override { return false; }
+            bool transient(int64_t, int64_t) const override { return true; }
+            bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override {
+                return archi_own::q4_uma_io::DirectColdReader::read_at_tls(
+                    path, lay.blob_offset(layer, expert), (size_t) lay.blob_bytes(layer), dst);
+            }
+        };
+        std::unique_ptr<UmaDirectPrefillSource> uma_prefill_src;
+        if (prefill_src == &arena_src && !multi_gpu && stages.empty() && !arena_src.arena_file_path().empty() &&
+            archi_own::q4_uma::uma_direct_cold_enabled(O::device_info(0).integrated)) {
+            uma_prefill_src = std::make_unique<UmaDirectPrefillSource>(arena_src.arena_file_path(), O::expert_layout());
+            prefill_src = uma_prefill_src.get();
+            std::fprintf(stderr, "architec serve: uma_policy: direct unbuffered prefill source ON (0 MapViewOfFile WS bloat)\n");
+        }
         typename O::PrefillT sp;
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
@@ -240,9 +263,11 @@ inline int run_serve_mode(B& b) {
                 lend_first = (int32_t) (xcache.slots() - k);
                 lend_first_now = lend_first;
                 borrow = xcache.device_slot(lend_first);
-                borrow_bytes = xcache.slot_offsets()
-                                   ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[lend_first])
-                                   : (uint64_t) k * (uint64_t) O::expert_layout().max_blob;
+                borrow_bytes = xcache.last_piece_first() > 0
+                                   ? (uint64_t) (xcache.bytes() - xcache.bytes_of(lend_first))
+                                   : xcache.slot_offsets()
+                                         ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[lend_first])
+                                         : (uint64_t) k * (uint64_t) O::expert_layout().max_blob;
                 for (const auto& st : stages) {
                     if (alone <= chunk) break;
                     const int64_t kb = lend_slots_of(st->cache, st->ss, st->dev, alone);
@@ -764,6 +789,45 @@ inline int run_serve_mode(B& b) {
         // issue #31's thread dumps show the host stuck in that cudaMemcpyAsync on a driver lock for good.  The copy
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        // Wave 6 Stage S1-2: on UMA partial residency, wrap `drive.d.src` so ExpertDispatch routes cold misses to
+        // GPU via Verifier::fetch_dma -> DirectColdReader (pcie_mode=0) without requiring pinned() or device_alias()
+        // and without prefetching/faulting MapViewOfFile pages into the OS Working Set.
+        struct UmaDirectDecodeSource final : public O::ExpertSourceT {
+            typename O::ExpertSourceT& base;
+            explicit UmaDirectDecodeSource(typename O::ExpertSourceT& b) : base(b) {}
+            const uint8_t* blob(int64_t l, int64_t e) override { return base.blob(l, e); }
+            bool pinned(int64_t, int64_t) const override { return true; }
+            bool pcie_layer(int64_t) const override { return true; }
+            void prefetch(int64_t, int64_t) override {}
+            void prefetch(int64_t, const int64_t*, int64_t) override {}
+            int64_t prefetch_begin(int64_t, const int64_t*, int64_t) override { return 0; }
+        };
+        std::unique_ptr<UmaDirectDecodeSource> uma_decode_src;
+        if (n_stages == 1 && srcp == &arena_src && !arena_src.arena_file_path().empty()) {
+            ver.set_uma_cold_source(arena_src.arena_file_path(), arena_src.blob_at(0, 0), arena_src.arena_mapped_bytes());
+            if (ver.uma_cold_reader_active()) {
+                uma_decode_src = std::make_unique<UmaDirectDecodeSource>(*srcp);
+                drive.d.src = uma_decode_src.get();
+                std::fprintf(stderr, "architec serve: uma_policy: direct cold decode dispatch ON (GPU-only cold fetch, 0 MapViewOfFile WS bloat)\n");
+            }
+        }
+        // Wave 6 Stage S1-2: direct 1x unbuffered slab writer for UMA zero-copy host-USM cache (adapt / refill / regrow).
+        // Shares Verifier's bounded non-WDDM L2 LRU/Victim RAM cache when available, avoiding MapViewOfFile WS bloat.
+        archi_own::q4_uma_io::DirectColdReader uma_slab_io_owned;
+        std::string uma_arena_path;
+        if (n_stages == 1 && srcp == &arena_src && !arena_src.arena_file_path().empty() &&
+            archi_own::q4_uma::uma_zerocopy_slab_enabled(O::device_info(0).integrated)) {
+            if (ver.uma_cold_reader_active()) {
+                uma_arena_path = arena_src.arena_file_path();
+            } else {
+                std::string uio_err;
+                if (uma_slab_io_owned.open(arena_src.arena_file_path(), uio_err)) {
+                    uma_arena_path = arena_src.arena_file_path();
+                }
+            }
+        }
+        archi_own::q4_uma_io::DirectColdReader& uma_slab_io =
+            ver.uma_cold_reader_active() ? ver.uma_cold_reader() : uma_slab_io_owned;
         // --pipeline-windows 2: stage 0's GDN state before a speculative commit, restored when the guess was wrong.
         // Window W reads the state its snapshot must hold and no window writes it (only commits do), so it is copied
         // on a side stream while W runs, into the buffer of W's parity, and only W's speculative commit waits for it
@@ -1555,28 +1619,61 @@ inline int run_serve_mode(B& b) {
                 return SwapHome{gs ? &gs->cache : &xcache, gs ? gs->adapt_stream : adapt_stream, gs ? gs->dev : -1};
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, swap_home)) return false;
-            for (const Swap& s : swaps) {
-                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
-                const int32_t slot = host_res[out];
-                // a transient source's blob (the GGUF read in place) is copied into fill_tmp: that swap is synchronous
-                const bool tb = srcp->transient(s.layer, s.in);
-                const uint8_t* b = blob_to_copy(srcp, s.layer, s.in, fill_tmp);
-                const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
-                GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
-                const typename O::OnDeviceT on(gs ? gs->dev : -1);
-                uint8_t* sdst = gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot);
-                const size_t sn = (size_t) O::expert_layout().blob_bytes(s.layer);
-                ++adapt_swaps_n;
-                if (tb) ++adapt_sync_n;
-                if (slot < 0 || b == nullptr ||
-                    !(tb ? O::gpu_copy(sdst, b, sn)
-                         : O::gpu_copy_async(sdst, b, sn, gs ? gs->adapt_stream : adapt_stream)))
-                    return false;
-                if (gs) gs->adapt_live = true;
-                else main_live = true;
-                host_res[out] = O::kNotResident;   // evicted now: the CPU computes it meanwhile
-                srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
-                pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+            if (!multi_gpu && uma_slab_io.is_open() && !swaps.empty()) {
+                // Wave 6 Stage S1-2: exclusive L1 (usm_host) <-> L2 (bounded non-WDDM Victim/LRU RAM) <-> L3 (NVMe Direct I/O).
+                // Preserve evicted L1 blobs in L2 Victim cache before overwriting slots, then load incoming blobs from L2/NVMe.
+                const auto& lay_u = O::expert_layout();
+                const size_t ns = swaps.size();
+                std::vector<uint64_t> u_offs(ns);
+                std::vector<size_t> u_szs(ns);
+                std::vector<uint8_t*> u_dsts(ns);
+                for (size_t si = 0; si < ns; ++si) {
+                    const Swap& s = swaps[si];
+                    const size_t out = (size_t) s.layer * g.n_expert + s.out;
+                    const int32_t slot = host_res[out];
+                    if (slot < 0) return false;
+                    uint8_t* sdst = xcache.device_slot(slot);
+                    const size_t nb = (size_t) lay_u.blob_bytes(s.layer);
+                    // Save outgoing expert into L2 Victim cache (0 NVMe I/O if re-routed later)
+                    uma_slab_io.put_victim(lay_u.blob_offset(s.layer, s.out), nb, sdst);
+                    u_offs[si] = lay_u.blob_offset(s.layer, s.in);
+                    u_szs[si] = nb;
+                    u_dsts[si] = sdst;
+                }
+                if (!uma_slab_io.read_batch(u_offs.data(), u_szs.data(), u_dsts.data(), (int) ns)) return false;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                for (const Swap& s : swaps) {
+                    const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
+                    const int32_t slot = host_res[out];
+                    ++adapt_swaps_n;
+                    host_res[out] = O::kNotResident;
+                    pending.emplace_back((int32_t) in, slot);
+                }
+                main_live = true;
+            } else {
+                for (const Swap& s : swaps) {
+                    const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
+                    const int32_t slot = host_res[out];
+                    // a transient source's blob (the GGUF read in place) is copied into fill_tmp: that swap is synchronous
+                    const bool tb = srcp->transient(s.layer, s.in);
+                    const uint8_t* b = blob_to_copy(srcp, s.layer, s.in, fill_tmp);
+                    const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
+                    GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
+                    const typename O::OnDeviceT on(gs ? gs->dev : -1);
+                    uint8_t* sdst = gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot);
+                    const size_t sn = (size_t) O::expert_layout().blob_bytes(s.layer);
+                    ++adapt_swaps_n;
+                    if (tb) ++adapt_sync_n;
+                    if (slot < 0 || b == nullptr ||
+                        !(tb ? O::gpu_copy(sdst, b, sn)
+                             : O::gpu_copy_async(sdst, b, sn, gs ? gs->adapt_stream : adapt_stream)))
+                        return false;
+                    if (gs) gs->adapt_live = true;
+                    else main_live = true;
+                    host_res[out] = O::kNotResident;   // evicted now: the CPU computes it meanwhile
+                    srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
+                    pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
+                }
             }
             if (!swaps.empty()) O::gpu_event_record(adapt_ev, adapt_stream);
             (void) main_live;
@@ -2101,15 +2198,21 @@ inline int run_serve_mode(B& b) {
                 std::string ferr;
                 struct RegrowCtx {
                     decltype(srcp)& srcp; decltype(fill_tmp)& fill_tmp; typename O::ExpertCacheT& xcache;
-                    std::string& ferr; int64_t n_expert;
-                } regrow_ctx{srcp, fill_tmp, xcache, ferr, g.n_expert};
+                    std::string& ferr; int64_t n_expert; archi_own::q4_uma_io::DirectColdReader* uma_io;
+                } regrow_ctx{srcp, fill_tmp, xcache, ferr, g.n_expert, uma_slab_io.is_open() ? &uma_slab_io : nullptr};
                 bs70::RegrowOps regrow;
                 regrow.ctx = &regrow_ctx;
                 regrow.fill = [](void* c, int64_t layer, int64_t pick, int32_t slot) -> bool {
                     auto& x = *static_cast<RegrowCtx*>(c);
-                    const uint8_t* b = blob_to_copy(x.srcp, layer, pick % x.n_expert, x.fill_tmp);
-                    return b != nullptr && x.xcache.fill_slot_queued(slot, b, x.ferr,
-                               (int64_t) O::expert_layout().blob_bytes(layer));
+                    const int64_t eidx = pick % x.n_expert;
+                    const size_t nb = (size_t) O::expert_layout().blob_bytes(layer);
+                    if (x.uma_io != nullptr && x.uma_io->is_open()) {
+                        uint8_t* dst = x.xcache.device_slot(slot);
+                        if (dst != nullptr && x.uma_io->read_at(O::expert_layout().blob_offset(layer, eidx), nb, dst))
+                            return true;
+                    }
+                    const uint8_t* b = blob_to_copy(x.srcp, layer, eidx, x.fill_tmp);
+                    return b != nullptr && x.xcache.fill_slot_queued(slot, b, x.ferr, (int64_t) nb);
                 };
                 if (!bs70::plan_regrow(regrow, host_res, drive.d.usage, g.n_expert, live, vram_evicted)) {
                     e = "VRAM: refilling the cache failed: " + ferr;
@@ -3025,7 +3128,9 @@ inline int run_serve_mode(B& b) {
                     decltype(ensure_ctx_mask)& ensure_ctx_mask;
                     decltype(m_ends_ja_mask)& m_ends_ja_mask;
                     decltype(ensure_ends_ja_mask)& ensure_ends_ja_mask;
-                } bind_ServeReqBind{cmd, line, o, g, K, n_vocab, ss, main_cs, d_mrope, mrope_host, mrope_identity, xcache, srcp, src, pool, profile, host_res, logits, fill_tmp, err, stages, multi_gpu, n_stages, use_mtp, mtp, slot_mtp, ver, ver_b, sp, prefill_helper_src, req_imgs, row_ptr, remote_experts, drive, split_drive, split_drive_b, win_pool_fn, win_pool_user, stage_ver, stage_ver_p, pipe, PV, PSD, pl_mtp_ev, pl_mtp_live, pl_nf, pl_snaps, pl_snap_ok, pl_snap_overlap, pl_prepare, pl_drain, pl_stream, live, live_imgs, live_ok, checks, cvec_cached, cvec_scale_cached, tail_ckpt_len, nan_flush, check_clock, conversations, conv_stages, disk, park_current, checkpoint_at, nonfinite_hit, snapshot_validate, kvg, kvg_ensure, kvg_trim, lend_slots, lend_slots_of, lend_bytes, lend_bytes_of, lend_first, lend_first_now, st_lend_first, res_upload, sync_no_pcie, pcie_num_of, bs, batch_mtp, batch_on, batch_step, copy_to_slot, copy_from_slot, admit_slot, admit_max_new, pump, in_prompt_read, in_queue, stop_req, adapt_ctl, adapt_auto, adapt_period, adapt_swaps_n, adapt_quiesce, adapt_tick, apply_pending, a_arena, a_batch, a_gap, a_inline, a_pl_settle, a_wait, ajob, pcie_move_decided, routed_seen, routing, sr_cost, nf_hit, nf_prompt_windows, d_hist, hist_dev, hist_stage, img_rows, imgs_below, finish_staged, part_at, part_mu, part_next, pp_reached, pp_t0, pp_tail_saved, pp_total, helper_blobs_before, helper_bytes_before, kImagePad, kPenaltyWindowCap, sfx, S, S_mtp, adapt, adapt_sync_n, cur, main_stream, pcie_split_ptr, pending, pending_age, policy, pp_from, pp_next_check, rounds, short_read_off_once, split_same, st_lend_first_now, tr, trace, wset, bias_registry, h_rt_ctl, m_rt_ctl, ensure_rt_ctl, h_ctx_mask, m_ctx_mask, ensure_ctx_mask, m_ends_ja_mask, ensure_ends_ja_mask};
+                    decltype(uma_slab_io)& uma_slab_io;
+                    decltype(uma_arena_path)& uma_arena_path;
+                } bind_ServeReqBind{cmd, line, o, g, K, n_vocab, ss, main_cs, d_mrope, mrope_host, mrope_identity, xcache, srcp, src, pool, profile, host_res, logits, fill_tmp, err, stages, multi_gpu, n_stages, use_mtp, mtp, slot_mtp, ver, ver_b, sp, prefill_helper_src, req_imgs, row_ptr, remote_experts, drive, split_drive, split_drive_b, win_pool_fn, win_pool_user, stage_ver, stage_ver_p, pipe, PV, PSD, pl_mtp_ev, pl_mtp_live, pl_nf, pl_snaps, pl_snap_ok, pl_snap_overlap, pl_prepare, pl_drain, pl_stream, live, live_imgs, live_ok, checks, cvec_cached, cvec_scale_cached, tail_ckpt_len, nan_flush, check_clock, conversations, conv_stages, disk, park_current, checkpoint_at, nonfinite_hit, snapshot_validate, kvg, kvg_ensure, kvg_trim, lend_slots, lend_slots_of, lend_bytes, lend_bytes_of, lend_first, lend_first_now, st_lend_first, res_upload, sync_no_pcie, pcie_num_of, bs, batch_mtp, batch_on, batch_step, copy_to_slot, copy_from_slot, admit_slot, admit_max_new, pump, in_prompt_read, in_queue, stop_req, adapt_ctl, adapt_auto, adapt_period, adapt_swaps_n, adapt_quiesce, adapt_tick, apply_pending, a_arena, a_batch, a_gap, a_inline, a_pl_settle, a_wait, ajob, pcie_move_decided, routed_seen, routing, sr_cost, nf_hit, nf_prompt_windows, d_hist, hist_dev, hist_stage, img_rows, imgs_below, finish_staged, part_at, part_mu, part_next, pp_reached, pp_t0, pp_tail_saved, pp_total, helper_blobs_before, helper_bytes_before, kImagePad, kPenaltyWindowCap, sfx, S, S_mtp, adapt, adapt_sync_n, cur, main_stream, pcie_split_ptr, pending, pending_age, policy, pp_from, pp_next_check, rounds, short_read_off_once, split_same, st_lend_first_now, tr, trace, wset, bias_registry, h_rt_ctl, m_rt_ctl, ensure_rt_ctl, h_ctx_mask, m_ctx_mask, ensure_ctx_mask, m_ends_ja_mask, ensure_ends_ja_mask, uma_slab_io, uma_arena_path};
                 if (archi_own::serve_request_driver_b70::handle_gen_request<O>(bind_ServeReqBind) != 0) return 1;
             }
         }

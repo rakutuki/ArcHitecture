@@ -16,6 +16,7 @@
 
 #include "archi/core/native_head.hpp"
 #include "archi/core/on_device.hpp"
+#include "archi/core/runtime.hpp"
 #include "runtime/verify_m20_b70.hpp"
 #include "archi/kernels/iq_kernels.hpp"
 #include "archi/kernels/cpu/expert_layout.hpp"
@@ -189,6 +190,7 @@ struct Ops {
     ARCHI_FE_EACH(ARCHI_VWO_FS, c_, archi::core, ms_since, skip_empty_pcie_env, m6_wait_fuse_env, route_resident_cfg, one_token_self_commit, head_mix_multi_enabled)
     ARCHI_FE_EACH(ARCHI_VWO_FS, c_, archi::core, no_batch_kv, mapped, shapes_of, verify_geometry, wait_ops, to_state)
     ARCHI_FE_EACH(ARCHI_VWO_FS, c_, archi::core, stage_ops, need, native_of, current_device, is_qsa_layer, native_embed)
+    static bool f_c_device_is_integrated(int dev) { return archi::core::device_info(dev).integrated; }
     ARCHI_FE_EACH(ARCHI_VWO_FS, c_, archi::core, qsa_attn_pools, qsa_kv_resolve)
     ARCHI_VWO_F(c_rope_scaling, archi::kernels::rope_scaling)
     ARCHI_VWO_T(NativeEmbed, archi::core::NativeEmbed)
@@ -241,6 +243,12 @@ Verifier::~Verifier() {
         ev_done_, ev_commit_, commit_done_, arena_b_, h_commitb_, logit_bias_device_, prof_pin_, arena_,
         hosts, sizeof(hosts) / sizeof(hosts[0])};
     ve::release_verifier_resources(b, GpuCommonOps{});   // syncs and destroys the streams first
+    if (uma_host_staging_ != nullptr) {
+        const OnDevice on_device(device_);
+        archi::gpu::free(uma_host_staging_);
+        uma_host_staging_ = nullptr;
+    }
+    uma_cold_reader_.close();
     loop_free();   // Wave 5b: the loop sub-graphs and buffers (nothing while the loop was off)
     exec_bm_is_res_.clear();
     free_slot_guard_state();
@@ -508,8 +516,79 @@ void Verifier::set_plan_slot(int grp) {
 
 void Verifier::raise_flag(uint32_t* flag, uint32_t value) { vd::raise_flag(flag, value); }
 
+void Verifier::set_uma_cold_source(const std::string& file_path, const uint8_t* arena_base, uint64_t arena_bytes) {
+    if (file_path.empty() || arena_base == nullptr || arena_bytes == 0) return;
+    if (!archi_own::q4_uma::uma_direct_cold_enabled(archi::core::device_info(device_).integrated)) return;
+    if (all_resident()) return;   // all experts already resident in zero-copy slab; cold reader unnecessary
+    std::string cerr;
+    if (!uma_cold_reader_.open(file_path, cerr)) {
+        std::fprintf(stderr, "architec verify: uma_cold_reader unavailable (%s); using default arena\n", cerr.c_str());
+        return;
+    }
+    const size_t sb = (size_t) kStagingBlobs * (size_t) archi::kernels::cpu::expert_layout().max_blob;
+    const OnDevice on_device(device_);
+    void* hp = archi::gpu::alloc_host(sb);
+    if (hp == nullptr) {
+        uma_cold_reader_.close();
+        return;
+    }
+    std::memset(hp, 0, sb);
+    if (uma_host_staging_ != nullptr) archi::gpu::free(uma_host_staging_);
+    uma_host_staging_ = static_cast<uint8_t*>(hp);
+    staging_ = uma_host_staging_;
+    sink_.staging = reinterpret_cast<unsigned long long>(uma_host_staging_);
+    sink_.pcie_mode = 0;   // Wave 6 Stage S1-2: route cold misses through Verifier::fetch_dma -> DirectColdReader into usm_host staging
+    uma_arena_base_ = arena_base;
+    uma_arena_bytes_ = arena_bytes;
+    // Wave 6 Stage S1-2: size bounded non-WDDM L2 LRU/Victim RAM cache dynamically while keeping >= 3.5 GiB OS
+    // physical RAM free (capped at 2048 MiB default; override with ARCHI_UMA_L2_MIB=0..4096).
+    size_t l2_mib = 0;
+    if (const char* l2e = archi::env::get("ARCHI_UMA_L2_MIB"); l2e != nullptr && l2e[0] != '\0') {
+        const long long v = std::strtoll(l2e, nullptr, 10);
+        l2_mib = v > 0 ? (size_t) std::min<long long>(v, 8192) : 0;
+    } else {
+        const auto osm = archi_own::q4_uma::query_os_memory();
+        constexpr uint64_t kFloorBytes = 3584ull << 20;   // keep >= 3.5 GiB physical RAM untouched for OS + graphs
+        if (osm.valid && osm.avail_phys_bytes > kFloorBytes) {
+            const uint64_t avail_above = (osm.avail_phys_bytes - kFloorBytes) >> 20;
+            l2_mib = (size_t) std::min<uint64_t>(avail_above, 2048ull);
+        }
+    }
+    if (l2_mib > 0) uma_cold_reader_.enable_l2_cache(l2_mib << 20);
+    std::fprintf(stderr, "architec verify: uma_policy: direct cold reader ON (%.1f MiB usm_host staging, L2=%zu MiB non-WDDM LRU/Victim, 0 OS cache, 0 DMA)\n",
+                 (double) sb / 1048576.0, l2_mib);
+}
+
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
     auto* v = static_cast<Verifier*>(ctx);
+    // Wave 6 Stage S1-2: on UMA partial residency, read cold experts directly from NVMe via FILE_FLAG_NO_BUFFERING
+    // into host-USM staging without touching MapViewOfFile (0 WorkingSet bloat) and without copy-queue DMA.
+    if (v->uma_host_staging_ != nullptr && v->uma_cold_reader_.is_open() && v->uma_arena_base_ != nullptr) {
+        const uint32_t want = v->cur_layer_ + 1;
+        if (n <= 0) { Verifier::raise_flag(v->h_flagB_, want); return; }
+        uint8_t* const dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(v->sink_.staging));
+        const uintptr_t base = reinterpret_cast<uintptr_t>(v->uma_arena_base_);
+        bool all_direct = (n <= 32);
+        uint64_t offs[32]{};
+        size_t szs[32]{};
+        uint8_t* dsts[32]{};
+        for (int i = 0; all_direct && i < n; ++i) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(src[i]);
+            if (p < base || (uint64_t) (p - base) > v->uma_arena_bytes_ ||
+                (uint64_t) bytes > v->uma_arena_bytes_ - (uint64_t) (p - base)) {
+                all_direct = false;
+                break;
+            }
+            offs[i] = (uint64_t) (p - base);
+            szs[i] = bytes;
+            dsts[i] = dst + (size_t) i * bytes;
+        }
+        if (all_direct && v->uma_cold_reader_.read_batch(offs, szs, dsts, n)) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            Verifier::raise_flag(v->h_flagB_, want);
+            return;
+        }
+    }
     struct Ops {
         void raise_flag(uint32_t* f, uint32_t val) const { Verifier::raise_flag(f, val); }
         void m14_copy_mark(const void* s) const { archi_own::verify_window_driver_b70::m14_copy_mark(s); }

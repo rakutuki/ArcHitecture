@@ -72,12 +72,17 @@ inline bool is_arc_pro_b70(std::string_view device_name) {
     return detail::contains_ci(device_name, "intel") && detail::contains_ci(device_name, "b70");
 }
 
-/// "b70-fast" | "b65-compat" | "generic-probe" | "generic-probe-forced" (diagnostic log only).
-inline const char* gpu_profile_name(std::string_view device_name) {
+/// "b70-fast" | "b65-compat" | "igpu-uma" | "generic-probe" | "generic-probe-forced" (diagnostic log only).
+inline const char* gpu_profile_name(std::string_view device_name, bool is_integrated_uma) {
     if (force_generic_gpu()) return "generic-probe-forced";
     if (is_arc_pro_b70(device_name)) return "b70-fast";
     if (is_arc_pro_b65(device_name)) return "b65-compat";
+    if (is_integrated_uma) return "igpu-uma";
     return "generic-probe";
+}
+
+inline const char* gpu_profile_name(std::string_view device_name) {
+    return gpu_profile_name(device_name, false);
 }
 
 /// ggml type ids of the shapes the 362 was measured on (gguf_reader.hpp).

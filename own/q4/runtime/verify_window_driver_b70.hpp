@@ -32,6 +32,7 @@
 #include <immintrin.h>
 
 #include "b70_startup_policy.hpp"
+#include "q4_uma_policy_q4.hpp"
 #include "state_slot_key_q4.hpp"   // Wave 4a: (layer, pass_slot) keys for the per-layer GDN / QSA state offsets
 #include "../../runtime/verify_driver_b70.hpp"
 #include "../../runtime/verify_planner_b70.hpp"
@@ -673,10 +674,17 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
     }
     {
         const char* v = archi::env::get("ARCHI_VERIFY_SEGMENTED");
-        segmented_ = v != nullptr ? vd::env_flag(v, false) : !k_doorbell_visible(cs_);
-        if (segmented_)
-            std::fprintf(stderr, "architec verify: the GPU's running kernels do not see the host's writes: each window "
-                                 "runs as segments the host launches (slower)\n");
+        const bool is_igpu = O::f_c_device_is_integrated(device_);
+        segmented_ = archi_own::q4_uma::resolve_uma_segmented_default(is_igpu, v, k_doorbell_visible(cs_));
+        if (segmented_) {
+            if (v == nullptr && archi_own::q4_uma::uma_active(is_igpu)) {
+                std::fprintf(stderr, "architec verify: uma_policy: segmented=1 (default on iGPU doorbell path; "
+                                     "all-resident zero-doorbell single graph used when every expert fits)\n");
+            } else {
+                std::fprintf(stderr, "architec verify: the GPU's running kernels do not see the host's writes: each window "
+                                     "runs as segments the host launches (slower)\n");
+            }
+        }
     }
     // E-6: a layer whose routed experts are all resident is planned on the device (ARCHI_VERIFY_DEVICE_PLAN=1: on;
     // exact, but neutral on RIBPC 1-2 GPUs: off by default)
@@ -2548,11 +2556,10 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
     // Wave 5a: when PLE (--ple-io direct) is active on solo decode, the standard graph overlaps PLE NVMe reads behind GPU work
     // (ple_late=true), which outperformed the resident graph on B70 by ~2.2% (AD-406 floor).  Preserve ple_late on solo while
     // keeping zero-doorbell all-resident graphs active on multi-slot batch windows (where ple_late is not used).
-    // Opt-in override: ARCHI_Q4_SOLO_RES_GRAPH_WITH_PLE=1.
-    static const bool solo_res_with_ple = [] {
-        const char* e = archi::env::get("ARCHI_Q4_SOLO_RES_GRAPH_WITH_PLE");
-        return e != nullptr && std::strtol(e, nullptr, 10) != 0;
-    }();
+    // Wave 6 (UMA): on integrated GPUs, zero-doorbell all-resident single graph beats 40x segmented host syncs by ~2x
+    // while NVMe --ple-io direct takes only 0.07-0.36 ms, so prefer solo_res_with_ple on UMA unless explicitly overridden.
+    const bool solo_res_with_ple = archi_own::q4_uma::prefer_solo_res_graph_with_ple(
+        O::f_c_device_is_integrated(device_), archi::env::get("ARCHI_Q4_SOLO_RES_GRAPH_WITH_PLE"));
     const bool solo_ple_overlap = ss.ple.ready() && ple_stage() && lb_ == 0 && !solo_res_with_ple;
     const bool res = res_graph_ && all_resident() && !solo_ple_overlap;
     const bool use_nopcie = !res && !segmented_ && no_pcie_ && skip_empty_pcie_env();   // M6-W1
@@ -2663,9 +2670,15 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
         progress_tick();
         vd::release_layer(sink_.counts, sink_.start, sink_.start2, h_flagA_, h_flagB_, h_flag_, want);
         if (segmented_) {   // the PCIe share's copies too, then the next segment
-            if (!gpu_stream_sync(copy_) || *(volatile uint32_t*) h_flagB_ < want) {
-                err = "verify: the PCIe share of layer " + std::to_string(l) + " did not land";
-                return false;
+            // Wave 6 Stage S1-2: when DirectColdReader raised h_flagB_ directly in host-USM without queueing
+            // any copy-stream DMA, skip the redundant per-layer gpu_stream_sync(copy_) (saves 40 syncs/window).
+            if (*(volatile uint32_t*) h_flagB_ < want) {
+                if (!gpu_stream_sync(copy_) || *(volatile uint32_t*) h_flagB_ < want) {
+                    err = "verify: the PCIe share of layer " + std::to_string(l) + " did not land";
+                    return false;
+                }
+            } else {
+                std::atomic_thread_fence(std::memory_order_acquire);
             }
             if (!gpu_graph_launch(segs_[T][(size_t) k + 1], cs_)) {
                 err = std::string("verify: launch segment: ") + gpu_last_error();
