@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: MIT
 """Zero-dependency Win32 multi-size .ico generator for ArcHitecture Launcher.
 
-Renders the official ArcHitecture v2 icon design (Arc Pro B70 Indigo Shadow
-Edition) purely with the Python 3 standard library (`math`, `struct`, `zlib`)
-using 4x4 supersampled anti-aliasing (SSAA) into a deterministic 32-bit RGBA
+Renders the official ArcHitecture v3 icon design (Arc Pro B70 Indigo Shadow -
+Inner Slash Edition) purely with the Python 3 standard library (`math`, `struct`,
+`zlib`) using 4x4 supersampled anti-aliasing (SSAA) into a deterministic 32-bit RGBA
 PNG-in-ICO container with four sizes:
   - 16x16  (compact favicon geometry for title bar / task manager)
   - 32x32  (compact geometry tuned for Windows 11 taskbar)
@@ -115,7 +115,7 @@ def _in_poly(x: float, y: float, pts: list[tuple[float, float]]) -> bool:
     return inside
 
 
-# --- Full 256x256 Master Palette & Geometry (v2/icon_master.svg) ---
+# --- Full 256x256 Master Palette & Geometry (v3/icon_master.svg) ---
 _M_TILE_STOPS = [(0.0, _hex_rgba("#1E232C")), (0.5, _hex_rgba("#12151C")), (1.0, _hex_rgba("#090B10"))]
 _M_RIM_STOPS = [(0.0, _hex_rgba("#64748B", 0.55)), (0.55, _hex_rgba("#1E293B", 0.45)), (1.0, _hex_rgba("#3B1D8C", 0.30))]
 _M_GLOW_STOPS = [(0.0, _hex_rgba("#00D4FF", 0.18)), (0.55, _hex_rgba("#0068B5", 0.08)), (1.0, _hex_rgba("#090B10", 0.0))]
@@ -136,11 +136,11 @@ _M_WEDGE_BOT_STOPS = [
 ]
 _M_TAIL_BOT_STOPS = [(0.0, _hex_rgba("#3B1D8C")), (1.0, _hex_rgba("#5B21B6"))]
 _M_SLASH_STOPS = [
-    (0.00, _hex_rgba("#00C7FD", 0.85)),
+    (0.00, _hex_rgba("#00C7FD", 0.88)),
     (0.35, _hex_rgba("#67E8F9", 1.00)),
     (0.50, _hex_rgba("#FFFFFF", 1.00)),
     (0.68, _hex_rgba("#38BDF8", 1.00)),
-    (1.00, _hex_rgba("#00E5FF", 0.90)),
+    (1.00, _hex_rgba("#00E5FF", 0.92)),
 ]
 
 _M_POLY_WEDGE_TOP = [(192.0, 58.0), (94.0, 96.0), (82.0, 126.0), (102.0, 142.0), (118.0, 116.0), (156.0, 90.0)]
@@ -162,11 +162,13 @@ _C_WEDGE_BOT_SH = _hex_rgba("#3B1D8C", 0.62)
 _C_TAIL_TOP = _hex_rgba("#0068B5", 1.0)
 _C_FRONT_SPEC = _hex_rgba("#7DD3FC", 0.32)
 _C_FRONT_VIO = _hex_rgba("#7C3AED", 0.38)
+_C_RING_OCCLUDE = _hex_rgba("#090B10", 0.55)
+_C_RING_CYAN_BOUNCE = _hex_rgba("#67E8F9", 0.45)
 _C_SLASH_AURA = _hex_rgba("#00D4FF", 0.36)
 _C_SLASH_CORE = _hex_rgba("#FFFFFF", 0.92)
 
 
-def _sample_master(x: float, y: float, rim_half_w: float) -> tuple[float, float, float, float]:
+def _sample_master(x: float, y: float, rim_half_w: float, occ_half_w: float) -> tuple[float, float, float, float]:
     # Layer 1: Matte-Black Rounded-Square Tile
     if _sd_rounded_rect(x, y, 12.0, 12.0, 232.0, 232.0, 48.0) > 0.0:
         return (0.0, 0.0, 0.0, 0.0)
@@ -212,18 +214,7 @@ def _sample_master(x: float, y: float, rim_half_w: float) -> tuple[float, float,
     if _in_poly(x, y, _M_POLY_TAIL_BOT):
         col = _over(col, _lin_grad(x, y, 92.0, 168.0, 64.0, 202.0, _M_TAIL_BOT_STOPS))
 
-    # Layer 5: Front Half of Tilted Orbital Arc Ring (v >= 0)
-    if v >= 0.0:
-        if (u / 88.0) ** 2 + (v / 44.0) ** 2 <= 1.0 and (u / 71.0) ** 2 + (v / 30.0) ** 2 >= 1.0:
-            col = _over(col, _lerp_stops((u + 88.0) / 176.0, _M_RING_FRONT_STOPS))
-            # Upper-left specular catchlight on front arc
-            if u <= -16.0 and (u / 86.0) ** 2 + (v / 42.0) ** 2 <= 1.0 and (u / 79.0) ** 2 + (v / 36.0) ** 2 >= 1.0:
-                col = _over(col, _C_FRONT_SPEC)
-            # Lower-right subtle indigo-violet edge reflection
-            if u >= 24.0 and (u / 86.0) ** 2 + (v / 42.0) ** 2 <= 1.0 and (u / 76.0) ** 2 + (v / 34.0) ** 2 >= 1.0:
-                col = _over(col, _C_FRONT_VIO)
-
-    # Layer 6: Diagonal Electric Cyan Energy Core Slash
+    # Layer 5: Diagonal Electric Cyan Energy Core Slash (Passes Inside / Behind Front Orbital Ring)
     if _in_poly(x, y, _M_POLY_SLASH_AURA):
         col = _over(col, _C_SLASH_AURA)
     if _in_poly(x, y, _M_POLY_SLASH_MAIN):
@@ -231,10 +222,35 @@ def _sample_master(x: float, y: float, rim_half_w: float) -> tuple[float, float,
     if _in_poly(x, y, _M_POLY_SLASH_CORE):
         col = _over(col, _C_SLASH_CORE)
 
+    # Layer 6: Front Half of Tilted Orbital Arc Ring (v >= 0, Cleanly Overlaps in Front of Slash)
+    in_front_ring = (
+        v >= 0.0
+        and (u / 88.0) ** 2 + (v / 44.0) ** 2 <= 1.0
+        and (u / 71.0) ** 2 + (v / 30.0) ** 2 >= 1.0
+    )
+    if not in_front_ring and v >= -occ_half_w:
+        a_out = 88.0 + occ_half_w
+        b_out = 44.0 + occ_half_w
+        a_in = 71.0 - occ_half_w
+        b_in = 30.0 - occ_half_w
+        if (u / a_out) ** 2 + (v / b_out) ** 2 <= 1.0 and (u / a_in) ** 2 + (v / b_in) ** 2 >= 1.0:
+            col = _over(col, _C_RING_OCCLUDE)
+    if in_front_ring:
+        col = _over(col, _lerp_stops((u + 88.0) / 176.0, _M_RING_FRONT_STOPS))
+        # Upper-left specular catchlight on front arc
+        if u <= -16.0 and (u / 86.0) ** 2 + (v / 42.0) ** 2 <= 1.0 and (u / 79.0) ** 2 + (v / 36.0) ** 2 >= 1.0:
+            col = _over(col, _C_FRONT_SPEC)
+        # Subtle cyan rim-light bounce where inner slash passes behind front ring
+        if -14.0 <= u <= 14.0 and (u / 74.0) ** 2 + (v / 33.0) ** 2 <= 1.0:
+            col = _over(col, _C_RING_CYAN_BOUNCE)
+        # Lower-right subtle indigo-violet edge reflection
+        if u >= 24.0 and (u / 86.0) ** 2 + (v / 42.0) ** 2 <= 1.0 and (u / 76.0) ** 2 + (v / 34.0) ** 2 >= 1.0:
+            col = _over(col, _C_FRONT_VIO)
+
     return col
 
 
-# --- Compact 64x64 Geometry (v2/favicon.svg for 16x16 & 32x32) ---
+# --- Compact 64x64 Geometry (v3/favicon.svg for 16x16 & 32x32) ---
 _F_BG_STOPS = [(0.0, _hex_rgba("#1E232C")), (1.0, _hex_rgba("#090B10"))]
 _F_RIM_COL = _hex_rgba("#475569", 0.45)
 _F_RING_BACK_COL = _hex_rgba("#005A9E", 0.88)
@@ -279,14 +295,14 @@ def _sample_compact(x: float, y: float) -> tuple[float, float, float, float]:
     if _in_poly(x, y, _F_POLY_WEDGE_BOT):
         col = _over(col, _lin_grad(x, y, 52.0, 14.0, 30.0, 46.0, _F_WEDGE_BOT_STOPS))
 
-    # Front Orbital Arc
+    # High-Contrast Diagonal Electric Cyan Core Slash (Passes Behind Front Arc)
+    if _in_poly(x, y, _F_POLY_SLASH):
+        col = _over(col, _lin_grad(x, y, 10.0, 54.0, 54.0, 10.0, _F_SLASH_STOPS))
+
+    # Front Orbital Arc (Cleanly Overlaps Slash)
     if v >= 0.0:
         if (u / 24.0) ** 2 + (v / 12.5) ** 2 <= 1.0 and (u / 18.0) ** 2 + (v / 7.5) ** 2 >= 1.0:
             col = _over(col, _lerp_stops((u + 24.0) / 48.0, _F_RING_FRONT_STOPS))
-
-    # High-Contrast Diagonal Electric Cyan Core Slash
-    if _in_poly(x, y, _F_POLY_SLASH):
-        col = _over(col, _lin_grad(x, y, 10.0, 54.0, 54.0, 10.0, _F_SLASH_STOPS))
 
     return col
 
@@ -313,8 +329,9 @@ def render_png(size: int, ssaa: int = 4) -> bytes:
     compact = size <= 32
     domain = 64.0 if compact else 256.0
     scale = domain / float(size)
-    # Keep minimum 1.0px rim stroke on 48x48
+    # Keep minimum 1.0px rim stroke and >= 1.0px occlusion stroke on 48x48
     rim_half_w = max(1.25, 0.5 * scale)
+    occ_half_w = max(1.75, 0.5 * scale)
     offsets = [(k + 0.5) / ssaa for k in range(ssaa)]
     inv_n = 1.0 / float(ssaa * ssaa)
     out = bytearray(size * size * 4)
@@ -326,7 +343,7 @@ def render_png(size: int, ssaa: int = 4) -> bytes:
                 sy = (py + oy) * scale
                 for ox in offsets:
                     sx = (px + ox) * scale
-                    r, g, b, a = _sample_compact(sx, sy) if compact else _sample_master(sx, sy, rim_half_w)
+                    r, g, b, a = _sample_compact(sx, sy) if compact else _sample_master(sx, sy, rim_half_w, occ_half_w)
                     ar += r * a
                     ag += g * a
                     ab += b * a

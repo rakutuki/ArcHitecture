@@ -28,6 +28,7 @@ The `Qwen3.8-Flash-Next` mainline (`engine/`, `include/`, `own/{kernels,runtime,
 - **Self-contained CTest expanded to 44/44**: added `archi_q4_uma_test` (dGPU invariance, kill-switch, WDDM budget cap, Direct I/O + `OVERLAPPED` batch validation, concurrent L2 cache, and `draft_vocab` host validation).
 
 ### Changed
+- Updated the official MIT application icon to **v3 (Inner Slash Edition)** across `assets/{icon_master,favicon}.svg`, `tools/generate_launcher_icon.py`, and the embedded Win32 multi-size `own/launcher/architec_launcher.ico` (`16/32/48/256 px` RGBA PNG-in-ICO, front orbital arc cleanly overlapping the diagonal cyan slash with occlusion edge and cyan bounce rim).
 - Bumped `ARCHI_CORE_VERSION` to `architec-core-1.6.0` and Q4 engine version to `architec-q4-1.6.0` (`engine/` remains 0-line modified; `architec-vision.exe` and `architec-launcher.exe` retain their `1.3.0` embedded version strings).
 - Updated the `F-loop` `--loop-prefill same` startup note in `own/q4/runtime/startup_init_driver_b70.hpp` to accurately describe chunked looped prefill with `commit_p1` pass-0 anchor preservation.
 

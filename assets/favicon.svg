@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: MIT -->
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ArcHitecture Favicon (Arc Pro B70 Indigo Shadow Edition)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ArcHitecture Favicon (Arc Pro B70 Indigo Shadow - Inner Slash Edition)">
   <defs>
     <linearGradient id="bg" x1="2" y1="2" x2="62" y2="62" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#1E232C"/>
@@ -41,11 +41,11 @@
   <polygon points="50,12 22,22 18,32 25,36 30,28 40,22" fill="url(#wedgeTop)"/>
   <polygon points="52,14 42,42 32,46 28,39 36,34 42,24" fill="url(#wedgeBot)"/>
 
-  <!-- Front Orbital Arc (Cobalt -> Indigo Shadow) -->
+  <!-- High-Contrast Diagonal Electric Cyan Core Slash (Passes Behind Front Arc) -->
+  <polygon points="10,54 29.5,29.5 54,10 34.5,34.5" fill="url(#slash)"/>
+
+  <!-- Front Orbital Arc (Cobalt -> Indigo Shadow, Cleanly Overlaps Slash) -->
   <g transform="rotate(45 32 32)">
     <path d="M 8,32 A 24,12.5 0 0,0 56,32 L 50,32 A 18,7.5 0 0,1 14,32 Z" fill="url(#ring)"/>
   </g>
-
-  <!-- High-Contrast Diagonal Electric Cyan Core Slash -->
-  <polygon points="10,54 29.5,29.5 54,10 34.5,34.5" fill="url(#slash)"/>
 </svg>
