@@ -48,6 +48,7 @@
 #include "archi/core/wintrace.hpp"
 #include "archi/kernels/shared_expert.hpp"
 #include "archi/kernels/verify_kernels.hpp"
+#include "archi/kernels/loop_bridge_q4.hpp"
 
 namespace vp = archi_own::verify_planner_b70;
 namespace vd = archi_own::verify_driver_b70;
@@ -213,6 +214,10 @@ struct Ops {
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, quantize_q8_0_scaled, quantize_q8_1_rows, rebase_ptrs, resident_plan, rms_norm_weighted, rope_neox_apply)
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, route_prior_top10, sample_tokens, shared_expert_multi, shared_expert_native_bf16, wait_and_copy_i32_from_mapped, wait_and_copy_i32_from_mapped_unless)
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, wait_and_copy_rows_from_mapped, wait_flag_ge, wait_flag_ge_or)
+    // Wave 5b P2/P4: the Adaptive Looped Core's bridge kernels, the QSA indexer snapshot and the process-wide loop registry
+    ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, loop_entry_q4, loop_mixer_q4, loop_hc_syndrome_l27_q4, loop_select_adapt_rows_q4, loop_cd_hidden_q4, loop_gdn_conv_l2_anchor_q4)
+    ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, loop_gdn_step_norm_anchor_q4, loop_qsa_idx_snap_q4, loop_qsa_idx_restore_q4, loop_runtime_active, loop_runtime_config, loop_runtime_weights)
+    ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, loop_runtime_record_stats, loop_bridge_scratch_alloc, loop_bridge_scratch_free)
 };
 #undef ARCHI_VWO_T
 #undef ARCHI_VWO_C
@@ -236,8 +241,29 @@ Verifier::~Verifier() {
         ev_done_, ev_commit_, commit_done_, arena_b_, h_commitb_, logit_bias_device_, prof_pin_, arena_,
         hosts, sizeof(hosts) / sizeof(hosts[0])};
     ve::release_verifier_resources(b, GpuCommonOps{});   // syncs and destroys the streams first
+    loop_free();   // Wave 5b: the loop sub-graphs and buffers (nothing while the loop was off)
     exec_bm_is_res_.clear();
     free_slot_guard_state();
+}
+
+void Verifier::loop_free() {
+    LoopState& L = loop_;
+    if (!L.on && L.arena == nullptr && L.h_syn1 == nullptr) return;
+    const OnDevice on_device(device_);
+    for (auto& ph : L.g)
+        for (auto& sg : ph)
+            for (auto*& e : sg)
+                if (e != nullptr) { archi::gpu::graph_destroy(e); e = nullptr; }
+    for (auto& m : L.bm) {
+        for (auto& kv : m) if (kv.second != nullptr) archi::gpu::graph_destroy(kv.second);
+        m.clear();
+    }
+    L.bm_res.clear();
+    archi::kernels::loop_bridge_scratch_free(L.sc);
+    if (L.h_syn1 != nullptr) archi::gpu::free(L.h_syn1);
+    if (L.h_syn2 != nullptr) archi::gpu::free(L.h_syn2);
+    if (L.arena != nullptr) archi::gpu::free(L.arena);
+    L = LoopState{};
 }
 
 // ---- Wave 3c: per-slot Language Guard / penalty state ----

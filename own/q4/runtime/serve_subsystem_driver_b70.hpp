@@ -1941,6 +1941,11 @@ inline int run_serve_mode(B& b) {
             info.bias_def = 1;
             info.bias_ctx = 1;
             info.cvec_loaded = O::cvec().loaded() ? 1 : 0;
+            if (O::kernels_loop_runtime_active()) {   // Wave 5b: only while the loop is on, so the stock INFO line stays byte-identical when it is off
+                const auto& lrc = O::kernels_loop_runtime_config();
+                info.loop_mode = archi_own::q4_loop::loop_mode_name(lrc.effective_mode());
+                info.loop_passes = lrc.effective_passes();
+            }
             info.experts_ram = experts_ram;
             info.igc_workaround = igc_workaround.c_str();
             info.engine = O::engine_version();

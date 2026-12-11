@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include "../../runtime/env_b70.hpp"
+#include "../weights/loop_sidecar_q4.hpp"
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -1662,6 +1663,38 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                 std::fprintf(stderr, "architec generate: control vector: %s\n", ce.c_str());
                 return 2;
             }
+        }
+    }
+    // Wave 5b: the Adaptive Looped Core (--loop-adapter).  Off (no adapter, --loop-mode off, --loop-passes 1, ARCHITEC_DISABLE_LOOP=1): nothing is
+    // allocated (0 B) and every verify window takes the stock path.  On: the pre-folded sidecar is uploaded here, once, before any graph is
+    // recorded; the verifier then allocates its fixed-size snapshot buffers (init_verifier).
+    {
+        namespace q4l = archi_own::q4_loop;
+        q4l::LoopConfig lcfg;
+        std::string le;
+        if (!q4l::make_loop_config(o.loop_adapter, o.loop_mode, o.loop_passes, o.loop_tau_p1, o.loop_tau_p2, o.loop_cache_mode, o.loop_prefill,
+                                   o.loopcd_omega, o.loopcd_ref, lcfg, le)) {
+            std::fprintf(stderr, "architec loop: %s\n", le.c_str());
+            return 2;
+        }
+        if (!o.loop_adapter.empty() && lcfg.is_active()) {
+            std::string lerr;
+            if (!O::kernels_loop_runtime_init(lcfg, lerr)) {
+                std::fprintf(stderr, "architec loop: cannot load %s: %s\n", o.loop_adapter.c_str(), lerr.c_str());
+                return 2;
+            }
+            const q4l::LoopConfig& rc = O::kernels_loop_runtime_config();
+            std::fprintf(stderr, "architec loop: loaded %s (mode=%s passes=%d cache=%s prefill=%s tau_p1=%.6f tau_p2=%.6f cd_omega=%.3f vram=%.2f MiB)\n",
+                         o.loop_adapter.c_str(), q4l::loop_mode_name(rc.effective_mode()), rc.effective_passes(), q4l::loop_cache_mode_name(rc.cache_mode),
+                         q4l::loop_prefill_mode_name(rc.prefill_mode), rc.tau_p1, rc.tau_p2, rc.cd_omega,
+                         (double) O::kernels_loop_runtime_weights().arena_bytes / 1048576.0);
+            if (rc.cache_mode == q4l::LoopCacheMode::Isolated)
+                std::fprintf(stderr, "architec loop: warning: --loop-cache-mode isolated is a diagnostic form this build does not run; the loop keeps the pass-0 state (commit_p1, 1x cache)\n");
+            if (rc.prefill_mode == q4l::LoopPrefillMode::Same)
+                std::fprintf(stderr, "architec loop: note: the prompt prefill runs one pass (its cache is the pass-0 anchor commit_p1 keeps anyway); decode and verify windows loop\n");
+        } else if (!o.loop_adapter.empty()) {
+            std::fprintf(stderr, "architec loop: --loop-adapter %s is not used (%s): the stock path runs, 0 B allocated\n", o.loop_adapter.c_str(),
+                         q4l::LoopConfig::loop_disabled() ? "ARCHITEC_DISABLE_LOOP=1" : lcfg.effective_passes() <= 1 ? "one pass" : "--loop-mode off");
         }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {

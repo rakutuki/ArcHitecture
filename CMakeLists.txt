@@ -677,6 +677,16 @@ if(ARCHI_BUILD_Q4)
   endif()
   target_compile_options(archi_q4_kernels_xe PRIVATE -fno-fast-math -ffp-contract=off)
 
+  # Wave 5b P1: Adaptive Looped bridge kernels, a TU of their own with -fno-fast-math ONLY (the contraction mode stays at the
+  # default), so the SPIR-V ContractionOff count of architec-q4.exe stays unchanged.  No AVX-512 / host ISA code in this TU.
+  add_library(archi_q4_loop_xe STATIC
+    engine_q4/kernels/xe/loop_bridge_q4.cpp
+  )
+  target_include_directories(archi_q4_loop_xe BEFORE PUBLIC ${_archi_q4_inc_before})
+  target_include_directories(archi_q4_loop_xe PUBLIC ${_archi_q4_inc_base})
+  target_link_libraries(archi_q4_loop_xe PUBLIC archi_q4_core)
+  target_compile_options(archi_q4_loop_xe PRIVATE -fno-fast-math)
+
   add_library(archi_q4_engine STATIC
     engine_q4/core/layer_q4.cpp
     engine_q4/core/session_q4.cpp
@@ -696,7 +706,7 @@ if(ARCHI_BUILD_Q4)
   )
   target_include_directories(archi_q4_engine BEFORE PUBLIC ${_archi_q4_inc_before})
   target_include_directories(archi_q4_engine PUBLIC ${_archi_q4_inc_base})
-  target_link_libraries(archi_q4_engine PUBLIC archi_q4_core archi_q4_kernels_xe archi_q4_kernels_cpu)
+  target_link_libraries(archi_q4_engine PUBLIC archi_q4_core archi_q4_kernels_xe archi_q4_kernels_cpu archi_q4_loop_xe)
 
   add_library(archi_q4_prefill STATIC
     engine/prefill/gemm.cpp
@@ -779,5 +789,17 @@ if(ARCHI_BUILD_Q4)
     target_link_libraries(archi_q4_batch_test PRIVATE archi_warnings Threads::Threads)
     add_test(NAME archi_q4_batch_test COMMAND archi_q4_batch_test)
     set_tests_properties(archi_q4_batch_test PROPERTIES TIMEOUT 60)
+  endif()
+
+  # Wave 5b P1: Adaptive Looped sidecar (config, kill-switches, json / safetensors loader, pre-fold) CPU tests always run; the
+  # bridge-kernel and MTP-window anchor-GDN GPU parity sections self-skip only when no GPU is present.
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_q4_loop_test.cpp")
+    add_executable(archi_q4_loop_test tests/archi_q4_loop_test.cpp)
+    target_include_directories(archi_q4_loop_test BEFORE PRIVATE ${_archi_q4_inc_before})
+    target_include_directories(archi_q4_loop_test PRIVATE ${_archi_q4_inc_base})
+    target_link_libraries(archi_q4_loop_test PRIVATE archi_q4_loop_xe archi_q4_kernels_xe archi_q4_core archi_warnings Threads::Threads)
+    target_compile_options(archi_q4_loop_test PRIVATE -fno-fast-math -ffp-contract=off)
+    add_test(NAME archi_q4_loop_test COMMAND archi_q4_loop_test)
+    set_tests_properties(archi_q4_loop_test PROPERTIES TIMEOUT 180)
   endif()
 endif()

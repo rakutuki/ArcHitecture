@@ -12,6 +12,7 @@
 #include "archi/core/layer.hpp"
 #include "archi/core/session.hpp"
 #include "archi/kernels/sampler.hpp"
+#include "archi/kernels/loop_bridge_q4.hpp"
 
 #include "archi/core/gpu.hpp"
 
@@ -100,10 +101,70 @@ private:
     void* user_ = nullptr;
 };
 
+/// Wave 5b P2/P4: everything the Adaptive Looped Core adds to a Verifier.  Default state = off: no pointer set, 0 B allocated, and
+/// record_window / the run drivers take their stock paths (0-ULP).  Filled by init_verifier only for a full-model single-GPU stage while
+/// archi::kernels::loop_runtime_active().  A plain struct behind Verifier::loop() so the window driver (which only sees the VW_BIND
+/// fields of the mainline binder) reaches it through `vwb.self`.
+struct LoopState {
+    static constexpr int kSegs = 6;               ///< 0 = the whole window as one graph (Fixed), 1..5 = the Auto sub-graphs
+    static constexpr int kPhases = 3;             ///< graph variants: 0 = standard (doorbells), 1 = all-resident, 2 = no PCIe
+    static constexpr int kCoreBegin = 12, kCoreEnd = 28;   ///< Core segment of Qwen4 (Prelude 0..11, Coda 28..39)
+    static constexpr int kMixers = 4;             ///< QSA layers 15, 19, 23, 27
+    static constexpr int kSpans = 8;              ///< slot runs of a window
+    static constexpr int kWinBlocks = 3;          ///< idx rows a window can touch (kLoopMaxSnapBlocks)
+    static constexpr int kTokBlocks = 2;          ///< idx rows one token can touch (its block and the spare)
+    enum Seg { kWhole = 0, kP0 = 1, kP1 = 2, kP2 = 3, kCodaFast = 4, kCodaCommit = 5 };
+
+    bool on = false;
+    bool auto_mode = false;                       ///< Auto gear (4 sub-graphs, host decisions); else Fixed (one static graph)
+    int passes = 1;                               ///< Fixed: the exact pass count; Auto: the most passes
+    float tau1 = 0.0f, tau2 = 0.0f, cd_omega = 0.0f;
+    bool cd_prev = false, cd_rms_match = true, cd_per_stream = true;
+    int rec_seg = 0;                              ///< the Seg record_window is recording right now
+
+    void* arena = nullptr;                        ///< the one device arena of all the buffers below
+    uint64_t arena_bytes = 0;
+    float *S_prelude = nullptr, *S_0 = nullptr, *S_prev = nullptr, *S_penult = nullptr, *out_adapt = nullptr;   ///< [max_t][8192]
+    float* pre_snap_gdn = nullptr;                ///< [12 Core GDN layers][gdn_floats]: the state before the token (W == 1 self-commit only)
+    float *p1_snap_k = nullptr, *p1_snap_v = nullptr;   ///< [4 Core QSA][max_t][NKV*HD]: the pass-0 anchor cells
+    float *qkv_loop = nullptr, *h_loop = nullptr, *gate_loop = nullptr, *beta_loop = nullptr, *idx_raw_loop = nullptr;
+    float *idx_win_tail = nullptr, *idx_win_pooled = nullptr, *idx_tok_tail = nullptr, *idx_tok_pooled = nullptr;
+    int32_t *idx_win_bpos = nullptr, *idx_tok_bpos = nullptr;
+    uint16_t *idx_win_pooled_bf16 = nullptr, *idx_tok_pooled_bf16 = nullptr;
+    float *syn1_dev = nullptr, *syn2_dev = nullptr;
+    float *h_syn1 = nullptr, *m_syn1 = nullptr, *h_syn2 = nullptr, *m_syn2 = nullptr;   ///< host-mapped 4 * max_t bytes each
+    archi::kernels::LoopBridgeScratch sc;
+    int64_t core_gdn0 = 0, n_core_gdn = 0, core_qsa0 = 0;   ///< Core GDN ordinals (9..20) and the first Core QSA ordinal (3)
+    uint64_t gdn_floats = 0;
+
+    archi::gpu::Graph* g[kPhases][kSegs][9] = {};          ///< Auto sub-graphs (seg 1..5); the Fixed graph is exec_ / exec_res_ / exec_nopcie_
+    std::map<std::vector<int>, archi::gpu::Graph*> bm[kSegs];   ///< batch sub-graphs, same key as exec_bm_ (seg 1..5)
+    std::map<std::vector<int>, bool> bm_res;      ///< true when bm[..][key] was recorded all-resident (zero-doorbell)
+    std::vector<int> lay[kSegs];                  ///< layers_of(seg), filled once at allocation: the host's doorbell instances per segment
+
+    /// The layers a segment runs, instance by instance, in graph order (the host's ring k = index + 1 per group).
+    std::vector<int> layers_of(int seg, int n_layers) const {
+        std::vector<int> v;
+        auto add = [&](int a, int b) { for (int l = a; l < b; ++l) v.push_back(l); };
+        if (seg == kWhole) {
+            add(0, kCoreEnd);
+            for (int p = 1; p < passes; ++p) add(kCoreBegin, kCoreEnd);
+            add(kCoreEnd, n_layers);
+        } else if (seg == kP0) add(0, kCoreEnd);
+        else if (seg == kP1 || seg == kP2) add(kCoreBegin, kCoreEnd);
+        else add(kCoreEnd, n_layers);
+        return v;
+    }
+};
+
 class Verifier {
 public:
     Verifier() = default;
     ~Verifier();
+    LoopState& loop() { return loop_; }
+    const LoopState& loop() const { return loop_; }
+    bool loop_on() const { return loop_.on; }
+    void loop_free();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
 
@@ -304,6 +365,7 @@ public:
     void set_no_pcie(bool v) { no_pcie_ = v; }
 
 private:
+    LoopState loop_;
     bool capture(int T, std::string& err);
 
     bool capture_nopcie(int T, std::string& err);

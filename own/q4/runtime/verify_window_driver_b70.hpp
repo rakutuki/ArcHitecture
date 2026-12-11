@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -34,6 +35,7 @@
 #include "state_slot_key_q4.hpp"   // Wave 4a: (layer, pass_slot) keys for the per-layer GDN / QSA state offsets
 #include "../../runtime/verify_driver_b70.hpp"
 #include "../../runtime/verify_planner_b70.hpp"
+#include "../weights/loop_sidecar_q4.hpp"   // Wave 5b: LoopMode / LoopCdRef (pure C++, no sycl)
 
 namespace archi_own::verify_window_driver_b70 {
 namespace vp = archi_own::verify_planner_b70;
@@ -240,6 +242,81 @@ inline double now_ms() { return std::chrono::duration<double, std::milli>(std::c
     [[maybe_unused]] static constexpr auto wait_flag_ge_or = O::f_kn_wait_flag_ge_or; \
     (void) 0
 #define VWD_DBG(...) do { if (O::g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
+// ---- Wave 5b P2/P4: the Adaptive Looped Core's buffers (allocated only by a full-model single-GPU stage while the loop is on)
+// Everything below is one device arena plus two host-mapped syndrome words; the disabled path never reaches it (0 B).
+template <class O, class LS, class GEO, class SS>
+inline bool loop_alloc(LS& L, const GEO& g, SS& ss, int max_t, std::string& err) {
+    namespace q4l = archi_own::q4_loop;
+    static constexpr auto gpu_alloc_device = O::f_gpu_alloc_device;
+    static constexpr auto gpu_memset = O::f_gpu_memset;
+    static constexpr auto mapped = O::f_c_mapped;
+    static constexpr auto is_qsa_layer = O::f_c_is_qsa_layer;
+    static constexpr auto shapes_of = O::f_c_shapes_of;
+    const auto& cfg = O::f_kn_loop_runtime_config();
+    const auto& W = O::f_kn_loop_runtime_weights();
+    if (!W.loaded() || max_t < 1) { err = "verify loop: no sidecar weights loaded"; return false; }
+    // the loop is built for Qwen4's 40 = 10 x (3 GDN + QSA) topology with the Core at 12..27: refuse any other geometry up front
+    if (g.n_layers != 40 || g.hc != 4 || g.n_embd != 2048 || LS::kCoreEnd > g.n_layers) { err = "verify loop: the model is not the 40-layer hc4 Qwen4 the loop sidecar targets"; return false; }
+    int n_gdn = 0, n_qsa = 0;
+    for (int l = LS::kCoreBegin; l < LS::kCoreEnd; ++l) (is_qsa_layer(g, l) ? n_qsa : n_gdn)++;
+    if (n_qsa != LS::kMixers || n_gdn != 12) { err = "verify loop: the Core segment is not 12 GDN + 4 QSA layers"; return false; }
+    for (int m = 0; m < W.n_mixers; ++m) {
+        const int ml = W.mixer_layers[m];
+        if (ml < LS::kCoreBegin || ml >= LS::kCoreEnd || !is_qsa_layer(g, ml)) { err = "verify loop: a mixer layer is not a Core QSA layer"; return false; }
+    }
+    const auto sh = shapes_of(g);
+    if (g.idx_key_dim != 128 || sh.idx_block < 2 || (sh.idx_block - 1) * g.idx_key_dim > 3 * 128) { err = "verify loop: unexpected indexer geometry"; return false; }
+    const uint64_t MT = (uint64_t) max_t, C = (uint64_t) g.ssm_conv_channels, HV = (uint64_t) g.ssm_v_heads, ID = (uint64_t) g.idx_key_dim;
+    const uint64_t KVW = (uint64_t) g.n_head_kv * (uint64_t) g.head_dim;
+    const uint64_t TS = (uint64_t) (sh.idx_block - 1) * ID;
+    L.gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size + (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    int64_t gi0 = -1, qi0 = -1, gi = 0, qi = 0;
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (is_qsa_layer(g, l)) { if (l >= LS::kCoreBegin && qi0 < 0) qi0 = qi; ++qi; }
+        else { if (l >= LS::kCoreBegin && gi0 < 0) gi0 = gi; ++gi; }
+    }
+    L.core_gdn0 = gi0; L.n_core_gdn = n_gdn; L.core_qsa0 = qi0;
+    const bool snap = O::f_c_one_token_self_commit();   // the W == 1 self-commit path advances the state in place: its pre-token copy
+    uint64_t total = 0;
+    auto sz = [&](uint64_t bytes) { const uint64_t a = (bytes + 255) & ~uint64_t(255); const uint64_t o = total; total += a; return o; };
+    const uint64_t row = MT * 8192 * 4;
+    const uint64_t o_sp = sz(row), o_s0 = sz(row), o_sv = sz(row), o_pn = sz(row), o_oa = sz(row);
+    const uint64_t o_pre = snap ? sz((uint64_t) n_gdn * L.gdn_floats * 4) : 0;
+    const uint64_t o_k = sz((uint64_t) LS::kMixers * MT * KVW * 4), o_v = sz((uint64_t) LS::kMixers * MT * KVW * 4);
+    const uint64_t o_qkv = sz(MT * C * 4), o_h = sz(MT * C * 4), o_gt = sz(MT * HV * 4), o_bt = sz(MT * HV * 4), o_ir = sz(MT * ID * 4);
+    const uint64_t nw = (uint64_t) LS::kMixers * LS::kSpans;
+    const uint64_t o_wt = sz(nw * TS * 4), o_wb = sz(nw * 4), o_wp = sz(nw * LS::kWinBlocks * ID * 4), o_wh = sz(nw * LS::kWinBlocks * ID * 2);
+    const uint64_t o_tt = sz(TS * 4), o_tb = sz(4), o_tp = sz((uint64_t) LS::kTokBlocks * ID * 4), o_th = sz((uint64_t) LS::kTokBlocks * ID * 2);
+    const uint64_t o_s1 = sz(MT * 4), o_s2 = sz(MT * 4);
+    void* arena = nullptr;
+    if (!gpu_alloc_device(&arena, (size_t) total)) { err = "verify loop: the device buffers (" + std::to_string(total >> 20) + " MiB) do not fit"; return false; }
+    gpu_memset(arena, 0, (size_t) total);
+    auto* b = static_cast<uint8_t*>(arena);
+    L.arena = arena; L.arena_bytes = total;
+    L.S_prelude = (float*) (b + o_sp); L.S_0 = (float*) (b + o_s0); L.S_prev = (float*) (b + o_sv); L.S_penult = (float*) (b + o_pn); L.out_adapt = (float*) (b + o_oa);
+    L.pre_snap_gdn = snap ? (float*) (b + o_pre) : nullptr;
+    L.p1_snap_k = (float*) (b + o_k); L.p1_snap_v = (float*) (b + o_v);
+    L.qkv_loop = (float*) (b + o_qkv); L.h_loop = (float*) (b + o_h); L.gate_loop = (float*) (b + o_gt); L.beta_loop = (float*) (b + o_bt); L.idx_raw_loop = (float*) (b + o_ir);
+    L.idx_win_tail = (float*) (b + o_wt); L.idx_win_bpos = (int32_t*) (b + o_wb); L.idx_win_pooled = (float*) (b + o_wp); L.idx_win_pooled_bf16 = (uint16_t*) (b + o_wh);
+    L.idx_tok_tail = (float*) (b + o_tt); L.idx_tok_bpos = (int32_t*) (b + o_tb); L.idx_tok_pooled = (float*) (b + o_tp); L.idx_tok_pooled_bf16 = (uint16_t*) (b + o_th);
+    L.syn1_dev = (float*) (b + o_s1); L.syn2_dev = (float*) (b + o_s2);
+    if (!mapped((size_t) MT * 4, (void**) &L.h_syn1, (void**) &L.m_syn1) || !mapped((size_t) MT * 4, (void**) &L.h_syn2, (void**) &L.m_syn2)) {
+        err = "verify loop: the syndrome staging allocation failed";
+        return false;
+    }
+    std::string serr;
+    if (!O::f_kn_loop_bridge_scratch_alloc((int) MT, std::max(W.entry_rank, W.mixer_rank), L.sc, serr)) { err = "verify loop: " + serr; return false; }
+    L.auto_mode = cfg.effective_mode() == q4l::LoopMode::Auto;
+    L.passes = cfg.effective_passes();
+    L.tau1 = cfg.tau_p1; L.tau2 = cfg.tau_p2; L.cd_omega = cfg.cd_omega;
+    L.cd_prev = cfg.cd_ref == q4l::LoopCdRef::Prev; L.cd_rms_match = cfg.cd_rms_match; L.cd_per_stream = cfg.cd_per_stream;
+    for (int sg = 0; sg < LS::kSegs; ++sg) L.lay[sg] = L.layers_of(sg, (int) g.n_layers);
+    L.on = true;
+    std::fprintf(stderr, "architec verify loop: %s, up to %d passes, %.2f MiB of loop buffers + %.2f MiB bridge scratch%s\n", L.auto_mode ? "auto" : "fixed",
+                 L.passes, (double) total / 1048576.0, (double) L.sc.arena_bytes / 1048576.0, snap ? "" : " (no one-token self-commit: no pre-token GDN copy)");
+    return true;
+}
+
 // ---- Verifier::init
 template <class O, class Bind>
 inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const typename O::t_ModelGeometry& g, typename O::t_SessionState& ss, const typename O::t_VerifyHits& hits, const typename O::t_NativeHead* head, int max_t, std::string& err) {
@@ -620,6 +697,16 @@ inline bool init_verifier(Bind& vwb, const typename O::t_WeightTable& wt, const 
         }
         if (!ok2) { device_plan_ = false; res_graph_ = false; }
     }
+    {   // Wave 5b: the Adaptive Looped Core's buffers: only a full-model single-GPU stage, never the segmented / pipelined forms (0 B otherwise)
+        auto& L = vwb.self->loop();
+        L = {};
+        if (O::f_kn_loop_runtime_active() && lb_ == 0 && le_ == g.n_layers && !segmented_ && !always_publish_) {
+            if (!loop_alloc<O>(L, g, ss, max_t, err)) return false;
+        } else if (O::f_kn_loop_runtime_active()) {
+            std::fprintf(stderr, "architec verify loop: this verifier (stage %lld..%lld%s%s) runs the stock path\n", (long long) lb_, (long long) le_,
+                         segmented_ ? ", segmented" : "", always_publish_ ? ", pipelined" : "");
+        }
+    }
     std::fprintf(stderr, "architec verify: window up to %d tokens, %.1f MiB of device buffers\n", max_t,
                  (double) lay.arena_bytes / 1048576.0);
     return true;
@@ -767,13 +854,33 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
     const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, MT = max_t_;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    // ---- Wave 5b: the Adaptive Looped Core (Core L12..27 run several times).  While L.on is false none of this is reached: the window is
+    // recorded exactly as before (same nodes, same rings).  `loop_pass` is the Core pass pre() is recording (0 = the anchor pass whose
+    // state is what the caches keep, Spec 4.1); `pend_ovr` >= 0 overrides the first layer's pending-write flag after a flush / bridge.
+    auto& L = vwb.self->loop();
+    const bool loop_on = L.on;
+    const int loop_seg = loop_on ? L.rec_seg : 0;
+    const bool seg_first = !loop_on || loop_seg == L.kWhole || loop_seg == L.kP0;
+    const bool seg_head = !loop_on || loop_seg == L.kWhole || loop_seg == L.kCodaFast || loop_seg == L.kCodaCommit;
+    int loop_pass = 0;
+    int pend_ovr = -1;
+    uint32_t n_done[2] = {0, 0};   // post()s recorded per group: a layer that runs again rings again (ring = instance number, = the old (l - lb) * G + grp + 1 off the loop)
+    static constexpr auto lp_entry = O::f_kn_loop_entry_q4;
+    static constexpr auto lp_mixer = O::f_kn_loop_mixer_q4;
+    static constexpr auto lp_syndrome = O::f_kn_loop_hc_syndrome_l27_q4;
+    static constexpr auto lp_select = O::f_kn_loop_select_adapt_rows_q4;
+    static constexpr auto lp_cd = O::f_kn_loop_cd_hidden_q4;
+    static constexpr auto lp_conv = O::f_kn_loop_gdn_conv_l2_anchor_q4;
+    static constexpr auto lp_step = O::f_kn_loop_gdn_step_norm_anchor_q4;
+    static constexpr auto lp_idx_snap = O::f_kn_loop_qsa_idx_snap_q4;
+    static constexpr auto lp_idx_restore = O::f_kn_loop_qsa_idx_restore_q4;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
-    const int G = (split_ && T >= 2 && !batch_rec_) ? 2 : 1;   // a batch window is one group
+    const int G = (split_ && T >= 2 && !batch_rec_ && !loop_on) ? 2 : 1;   // a batch window is one group; the loop runs one group (its bridges act on all rows)
     // ARCHI_DF_BRANCH: mixer work that reads only the layer's input on a side branch of the graph.  fork(i): side i
     // after everything on cs so far; join(i): cs after everything on side i - a branch never races with what came
     // before its fork or after its join.  Not in a split or batch window, nor under the profiler (its stamps are on cs).
@@ -782,6 +889,8 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
     auto join = [&](int i) { return gpu_stream_join(cs, df_side_[i]); };
     // see Verifier::commit; not in a pipelined window (always_publish_), which a misprediction rolls back
     const bool self_commit = T == 1 && !batch_rec_ && !always_publish_ && one_token_self_commit();
+    // the one-token self-commit advances the state in place during pass 0: the extra passes run from the pre-token copy taken before the Core
+    const bool snap_gdn = loop_on && self_commit && L.pre_snap_gdn != nullptr;
     static const bool dec_batch = [] { const char* v = archi::env::get("ARCHI_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
@@ -792,9 +901,11 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
 
     // ---- the window's inputs, from mapped staging
+    if (seg_first) {   // the later sub-graphs of an Auto window read the device copies the first one made
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, cs);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
+    }
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
@@ -803,13 +914,15 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
     // the reads no longer hold the window's launch back (0.35 ms a window on the RTX 4070).  Not where the host
     // raises no flag for layer 0 before layer 1: the resident graph, a batch window, a stage that starts after layer 0.
     const bool ple_late = ple_on && !recording_res_ && !batch_rec_ && lb_ == 0;
-    if (ple_on && !ple_late) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+    if (seg_first && ple_on && !ple_late) copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
 
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
     // residual, pending write and inject (see set_stage)
     const int64_t HB = handoff_floats(g);
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows (batch_launch)
-    if (lb_ > 0) {
+    if (!seg_first) {
+        // an Auto sub-graph after the first: R_ and the staging are already in place
+    } else if (lb_ > 0) {
         for (int t = 0; t < T; ++t) {
             const float* hin = hand_in_ + (size_t) (hrow0 + t) * HB;
             copy_from_mapped(Rt(t), hin, HC * N, cs);
@@ -871,6 +984,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
         bool pending = l > 0 && !cvec().covers(l - 1);
+        if (pend_ovr >= 0) pending = pend_ovr != 0;   // Wave 5b: after a flush / bridge R_ is materialized
         if (l == 1 && ple_on) {
             if (ple_late && grp == 0) {
                 wait_flag_ge(m_flag_, 1, cs);
@@ -985,10 +1099,25 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 const int64_t gi = gdn_idx[(size_t) l];
                 float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                float* qkv = qkv_L_ + (size_t) gi * MT * C;
-                float* hb = h_L_ + (size_t) gi * MT * C;
-                float* gate = gate_L_ + (size_t) gi * MT * HV;
-                float* beta = beta_L_ + (size_t) gi * MT * HV;
+                // Wave 5b: an extra Core pass (lp) computes its projections into the loop scratch and never touches the anchor rows the
+                // commit reads (qkv_L_ / h_L_ / gate_L_ / beta_L_) nor, off the self-commit path, the state
+                const bool lp = loop_on && loop_pass >= 1 && l >= L.kCoreBegin && l < L.kCoreEnd;
+                float* qkv = lp ? L.qkv_loop : qkv_L_ + (size_t) gi * MT * C;
+                float* hb = lp ? L.h_loop : h_L_ + (size_t) gi * MT * C;
+                float* gate = lp ? L.gate_loop : gate_L_ + (size_t) gi * MT * HV;
+                float* beta = lp ? L.beta_loop : beta_L_ + (size_t) gi * MT * HV;
+                // the anchor state a pass reads: the live state, or the pre-token copy when pass 0 already advanced it in place
+                auto lp_state = [&](SessionState& sx) -> const float* {
+                    return snap_gdn ? (const float*) (L.pre_snap_gdn + (size_t) (gi - L.core_gdn0) * L.gdn_floats)
+                                    : (const float*) (sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats);
+                };
+                auto lp_spans = [&](auto&& fn) {   // a slot's rows are contiguous; outside a batch the window is one span
+                    for (int t = tb; t < te;) {
+                        const int first = t;
+                        if (batch_rec_) { while (t < te && brow_[t] == brow_[first]) ++t; } else t = te;
+                        fn(first, t - first);
+                    }
+                };
                 if (!mixed_q8) native_quantize_q8_1(xm, xq_, (int) N, n, cs);
                 if (br) {   // a/b and z beside q/k/v and the conv: they read only this layer's input (xm, xq_)
                     if (!fork(0)) { err = std::string("verify branch: ") + gpu_last_error(); return false; }
@@ -1007,7 +1136,13 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 if (!z_paired)
                 native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 stamp(l, 2, grp);
-                if (batch_rec_) {   // each slot's rows from its own conv history (--batch-mtp: a slot's rows are contiguous)
+                if (lp) {   // the extra pass's conv: three history taps + the pass-0 rows before the token, this pass's own tap
+                    lp_spans([&](int first, int cnt) {
+                        const float* cx = lp_state(slot_ss(first)) + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        lp_conv(cx, qkv_L_ + (size_t) gi * MT * C + (size_t) first * C, qkv + (size_t) first * C, (const float*) wc->data,
+                                hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, cnt, cs);
+                    });
+                } else if (batch_rec_) {   // each slot's rows from its own conv history (--batch-mtp: a slot's rows are contiguous)
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -1040,7 +1175,14 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                if (batch_rec_) {   // each slot's recurrence over its own rows, from its own state
+                if (lp) {   // the extra pass's recurrence over the anchor state (read only: the pass-0 rows advance a register copy)
+                    lp_spans([&](int first, int cnt) {
+                        lp_step(lp_state(slot_ss(first)), h_L_ + (size_t) gi * MT * C + (size_t) first * C, gate_L_ + (size_t) gi * MT * HV + (size_t) first * HV,
+                                beta_L_ + (size_t) gi * MT * HV + (size_t) first * HV, hb + (size_t) first * C, gate + (size_t) first * HV,
+                                beta + (size_t) first * HV, z_ + (size_t) first * ZV, (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
+                                (int) HK, (int) HV, (int) C, cnt, qfuse ? (uint8_t*) (xq_ + (size_t) (first - tb) * (ZV / 32) * 36) : nullptr, cs);
+                    });
+                } else if (batch_rec_) {   // each slot's recurrence over its own rows, from its own state
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -1086,7 +1228,11 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
                     norm_rope_on(data, norm, rows, cols, pos, cs);
                 };
-                float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
+                // Wave 5b: a Core QSA layer's extra pass (lp) works token by token against the pass-0 anchor cache; pass 0 saves what it needs
+                const bool core_q = loop_on && qi >= L.core_qsa0 && qi < L.core_qsa0 + L.kMixers && l >= L.kCoreBegin && l < L.kCoreEnd;
+                const int core_qi = (int) (qi - L.core_qsa0);
+                const bool lp = core_q && loop_pass >= 1;
+                float* idx_raw = lp ? L.idx_raw_loop : idx_raw_L_ + (size_t) qi * MT * ID;
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
                 // window's rows each - row-wise identical arithmetic (ARCHI_DEC_BATCH=0: token by token)
                 // a Q4_0 K/V takes the batched rows too: they rotate the query as the per-token path does (upstream
@@ -1156,6 +1302,22 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
                 stamp(l, 8, grp);
+                if (core_q && !lp) {   // pass 0: the anchor K / V rows of the window and each slot's pre-window indexer rows, before they are appended
+                    copy_from_mapped(L.p1_snap_k + ((size_t) core_qi * MT + tb) * NKV * HD, kcur_ + tb * NKV * HD, (int64_t) n * NKV * HD, cs);
+                    copy_from_mapped(L.p1_snap_v + ((size_t) core_qi * MT + tb) * NKV * HD, vcur_ + tb * NKV * HD, (int64_t) n * NKV * HD, cs);
+                    int span = 0;
+                    for (int t = tb; t < te; ++span) {
+                        const int first = t;
+                        if (batch_rec_) { while (t < te && brow_[t] == brow_[first]) ++t; } else t = te;
+                        const QsaState& sw = slot_ss(first).qsa_states[qi];
+                        const size_t wi = (size_t) core_qi * L.kSpans + (size_t) span;
+                        lp_idx_snap(sw.idx_tail, sw.idx_block_pos, sw.idx_pooled, sw.idx_pooled_bf16, step_ + (size_t) first * kStepCount + kStepPos,
+                                    L.kWinBlocks, (int) ID, (int) s.idx_block, (int) (sw.max_cells / s.idx_block + 1), L.idx_win_tail + wi * TS,
+                                    L.idx_win_bpos + wi, L.idx_win_pooled + wi * L.kWinBlocks * ID, L.idx_win_pooled_bf16 + wi * L.kWinBlocks * ID, cs);
+                    }
+                }
+                if (lp) {   // the extra pass never rewrites the anchor snapshots the commit restores from
+                } else
                 if (batch_rec_) {   // every slot's indexer tail before its first row, restored by its commit
                     for (int t = tb; t < te; ++t)
                         if (t == tb || brow_[t] != brow_[t - 1])
@@ -1164,6 +1326,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 } else
                 if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
                 // the window's cells in one launch per pool (a batch's rows each have their own K/V: one per row)
+                if (!lp) {   // an extra pass appends nothing here: its cells go in token by token below
                 const bool kv_steps = dec_batch && !no_batch_kv() && !batch_rec_;
                 if (kv_steps) {
                     const int32_t* step_b = step_ + (ptrdiff_t) tb * kStepCount;
@@ -1221,6 +1384,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                                               (const float*) wikn->data, EPS, ib, s, sx.max_cells,
                                               rope_scaling(), cs);
                 }
+                }
                 stamp(l, 9, grp);
                 if (!qbr)
                 native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
@@ -1250,7 +1414,56 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 }
                 }
                 stamp(l, 10, grp);
-                if (batch_rec_) {   // each row selects and attends over its own slot's K/V
+                if (lp) {
+                    // ---- extra pass, token t at a time (Spec 4.3): every position before t holds the anchor, position t this pass's cell, so the
+                    // attention is the sequential decode's.  The indexer starts from the pre-window state and re-advances with the anchor rows.
+                    if (qbr && (!join(1) || !join(0))) { err = std::string("verify branch: ") + gpu_last_error(); return false; }
+                    auto kv_put = [&](const QsaState& sq, const int32_t* step_t, const float* kp, const float* vp) {
+                        if (sq.kv_hybrid) {   // K8V4: the used pool for both halves (layer.cpp)
+                            const KvHostPools hk = kv_hybrid_k_half(sq.host), hv = kv_hybrid_v_half(sq.host);
+                            const bool mirror = sq.host.present();
+                            kv_append_q8_step(sq.k_q, sq.k_q, sq.k_scale, sq.k_scale, sq.page_table, step_t, kp, kp, s, cs, mirror ? &hk : nullptr);
+                            kv_append_q4_step(sq.v_q4, sq.v_q4, sq.page_table, step_t, vp, vp, s, cs, mirror ? &hv : nullptr);
+                        } else if (sq.kv_q4)
+                            kv_append_q4_step(sq.k_q4, sq.v_q4, sq.page_table, step_t, kp, vp, s, cs, &sq.host);
+                        else if (sq.kv_int8)
+                            kv_append_q8_step(sq.k_q, sq.v_q, sq.k_scale, sq.v_scale, sq.page_table, step_t, kp, vp, s, cs, &sq.host);
+                        else
+                            kv_append_step(sq.k_pool, sq.v_pool, sq.page_table, step_t, kp, vp, s, cs, &sq.host);
+                    };
+                    int span = 0;
+                    for (int t = tb; t < te; ++span) {
+                        const int first = t;
+                        if (batch_rec_) { while (t < te && brow_[t] == brow_[first]) ++t; } else t = te;
+                        const QsaState& sx = slot_ss(first).qsa_states[qi];
+                        const int rows_max = (int) (sx.max_cells / s.idx_block + 1);
+                        const size_t wi = (size_t) core_qi * L.kSpans + (size_t) span;
+                        lp_idx_restore(sx.idx_tail, sx.idx_block_pos, sx.idx_pooled, sx.idx_pooled_bf16, step_ + (size_t) first * kStepCount + kStepPos,
+                                       L.kWinBlocks, (int) ID, (int) s.idx_block, rows_max, L.idx_win_tail + wi * TS, L.idx_win_bpos + wi,
+                                       L.idx_win_pooled + wi * L.kWinBlocks * ID, L.idx_win_pooled_bf16 + wi * L.kWinBlocks * ID, cs);
+                        const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos, sx.idx_pooled_bf16};
+                        for (int tk = first; tk < t; ++tk) {
+                            const int32_t* step_t = step_ + (size_t) tk * kStepCount;
+                            lp_idx_snap(sx.idx_tail, sx.idx_block_pos, sx.idx_pooled, sx.idx_pooled_bf16, step_t + kStepPos, L.kTokBlocks, (int) ID,
+                                        (int) s.idx_block, rows_max, L.idx_tok_tail, L.idx_tok_bpos, L.idx_tok_pooled, L.idx_tok_pooled_bf16, cs);
+                            kv_put(sx, step_t, kcur_ + (size_t) tk * NKV * HD, vcur_ + (size_t) tk * NKV * HD);
+                            native_qsa_indexer_append(L.idx_raw_loop + (size_t) tk * ID, step_t + kStepPos, 0, (const float*) wikn->data, EPS, ib, s,
+                                                      sx.max_cells, rope_scaling(), cs);
+                            qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + (size_t) tk * IQ * ID, step_t, 1, max_blocks_, s,
+                                             scores_ + (size_t) tk * max_blocks_, cs, -1, sx.idx_pooled_bf16);
+                            qsa_block_topk(scores_ + (size_t) tk * max_blocks_, step_t, 1, max_blocks_, cap_, s, sel_ + (size_t) tk * cap_, cs);
+                            qsa_kv_resolve(sx, *g_, sel_ + (size_t) tk * cap_, step_t, 1, cap_, cs);
+                            const QsaAttnPools px = qsa_attn_pools(sx);
+                            qsa_decode_attn_batch(qcur_ + (size_t) tk * NH * HD, px, sel_ + (size_t) tk * cap_, step_t, cap_, s,
+                                                  attn_scratch_ + (size_t) tk * attn_scratch_floats_, attn_ + tk * NH * HD, 1, cs);
+                            lp_idx_restore(sx.idx_tail, sx.idx_block_pos, sx.idx_pooled, sx.idx_pooled_bf16, step_t + kStepPos, L.kTokBlocks, (int) ID,
+                                           (int) s.idx_block, rows_max, L.idx_tok_tail, L.idx_tok_bpos, L.idx_tok_pooled, L.idx_tok_pooled_bf16, cs);
+                            kv_put(sx, step_t, L.p1_snap_k + ((size_t) core_qi * MT + tk) * NKV * HD, L.p1_snap_v + ((size_t) core_qi * MT + tk) * NKV * HD);
+                            native_qsa_indexer_append(idx_raw_L_ + ((size_t) qi * MT + tk) * ID, step_t + kStepPos, 0, (const float*) wikn->data, EPS, ib, s,
+                                                      sx.max_cells, rope_scaling(), cs);
+                        }
+                    }
+                } else if (batch_rec_) {   // each row selects and attends over its own slot's K/V
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
                         const int32_t* step_t = step_ + (size_t) t * kStepCount;
@@ -1394,7 +1607,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
-                          (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                          (uint32_t) (grp + 1 + G * (int) n_done[grp]), cs);
         if (!recording_res_ && !published)   // the resident graph asks the host nothing
             doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                              m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
@@ -1461,7 +1674,8 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
     // ---------------------------------------------------------------- post(l, group): experts, combine
     auto post = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
-        const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
+        const uint32_t ring = (uint32_t) (grp + 1 + G * (int) n_done[grp]);   // = (l - lb_) * G + grp + 1 off the loop
+        ++n_done[grp];
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
         int32_t* pl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
         if (recording_res_) {
@@ -1624,6 +1838,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         if (!gpu_begin_capture(cs)) { err = "verify: begin capture failed"; return false; }
         return true;
     };
+    if (!loop_on) {
     for (int grp = 0; grp < G; ++grp)
         if (!pre(lb_, grp)) return false;
     for (int64_t l = lb_; l < le_; ++l)
@@ -1631,6 +1846,98 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
             if (!cut() || !post(l, grp)) return false;
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
         }
+    } else {
+        // ================= Wave 5b: Prelude (1x) | Core (L12..27, `passes` x) | Coda (1x), Spec 2 / 4 =================
+        const auto& LW = O::f_kn_loop_runtime_weights();
+        const int64_t row_f = (int64_t) T * HC * N;   // the window's residual rows, T * 8192 floats
+        const int core_b = L.kCoreBegin, core_e = L.kCoreEnd;
+        // the deferred hyper-connection write of layer l_done, materialized into R_ (a control vector's post() already did it in place)
+        auto flush_hc = [&](int64_t l_done) {
+            if (cvec().covers(l_done)) return;
+            if (dec_batch) gr_write_multi(Rt(0), bo_, inj2_, gs, Rt(0), T, cs);
+            else for (int t = 0; t < T; ++t) gr_write(Rt(t), bo_ + (size_t) t * N, inj2_ + (size_t) t * HC, gs, Rt(t), cs);
+        };
+        auto run_span = [&](int64_t l0, int64_t l1, int pass, int pend) -> bool {
+            loop_pass = pass;
+            pend_ovr = pend;
+            if (!pre(l0, 0)) return false;
+            pend_ovr = -1;
+            for (int64_t l = l0; l < l1; ++l) {
+                if (!post(l, 0)) return false;
+                if (l + 1 < l1 && !pre(l + 1, 0)) return false;
+            }
+            return true;
+        };
+        auto copy_rows = [&](float* dst, const float* src) { copy_from_mapped(dst, src, row_f, cs); };
+        // extra Core pass p >= 1: the entry blends S_prelude with the previous pass's exit, the mixers fold it in again before L15 / 19 / 23 / 27.
+        // loop_mixer_q4 may run in place (out == R_ == x): x is read only by the work-item that writes the same element, after the row reductions.
+        auto core_extra_pass = [&](int p) -> bool {
+            lp_entry(L.S_prelude, L.S_prev, LW, p - 1, R_, L.sc, T, cs);
+            int s0 = core_b;
+            for (int l = core_b; l < core_e; ++l) {
+                const int ms = LW.find_mixer(l);
+                if (ms < 0) continue;
+                if (l > s0) {
+                    if (!run_span(s0, l, p, 0)) return false;
+                    flush_hc(l - 1);
+                }
+                lp_mixer(R_, L.S_prev, LW, ms, p - 1, R_, L.sc, T, cs);
+                s0 = l;
+            }
+            if (!run_span(s0, core_e, p, 0)) return false;
+            flush_hc(core_e - 1);
+            return true;
+        };
+        const int seg = loop_seg;
+        if (seg == L.kWhole || seg == L.kP0) {
+            if (!run_span(0, core_b, 0, -1)) return false;
+            flush_hc(core_b - 1);
+            copy_rows(L.S_prelude, R_);
+            if (snap_gdn)   // the 12 Core GDN states (and conv histories), one contiguous copy, before pass 0 advances them
+                copy_from_mapped(L.pre_snap_gdn, ss.gdn_state + (size_t) (L.core_gdn0 - ss.gdn_ord0) * L.gdn_floats, (int64_t) L.n_core_gdn * (int64_t) L.gdn_floats, cs);
+            if (!run_span(core_b, core_e, 0, 0)) return false;
+            flush_hc(core_e - 1);
+            copy_rows(L.S_0, R_);
+            copy_rows(L.S_prev, R_);
+            if (seg == L.kP0) {
+                copy_rows(L.out_adapt, R_);
+                if (L.cd_prev && L.cd_omega != 0.0f) copy_rows(L.S_penult, R_);
+                lp_syndrome(L.S_0, L.syn1_dev, T, cs);
+                copy_from_mapped(L.m_syn1, L.syn1_dev, T, cs);
+                return true;
+            }
+            for (int p = 1; p < L.passes; ++p) {
+                if (!core_extra_pass(p)) return false;
+                copy_rows(L.S_penult, L.S_prev);
+                copy_rows(L.S_prev, R_);
+            }
+            if (L.cd_omega != 0.0f) lp_cd(R_, L.cd_prev ? L.S_penult : L.S_0, L.cd_omega, L.cd_rms_match, L.cd_per_stream, T, cs);
+            if (!run_span(core_e, g.n_layers, 0, 0)) return false;
+        } else if (seg == L.kP1 || seg == L.kP2) {
+            const int p = seg == L.kP1 ? 1 : 2;
+            if (!core_extra_pass(p)) return false;
+            if (p == 1) {
+                lp_syndrome(R_, L.syn2_dev, T, cs);
+                // at the most two passes every row that did not exit at 1 takes this exit (tau2 = +inf); else the calibrated tau2
+                const float tau2 = L.passes <= 2 ? std::numeric_limits<float>::infinity() : L.tau2;
+                lp_select(L.out_adapt, R_, L.syn1_dev, L.syn2_dev, L.tau1, tau2, 1, T, cs);
+                copy_rows(L.S_penult, L.S_prev);   // the exit before the pass-1 exit: S_0
+                copy_rows(L.S_prev, R_);
+                copy_from_mapped(L.m_syn2, L.syn2_dev, T, cs);
+            } else {
+                lp_select(L.out_adapt, R_, L.syn1_dev, L.syn2_dev, L.tau1, L.tau2, 2, T, cs);
+                if (L.cd_prev && L.cd_omega != 0.0f) lp_select(L.S_penult, L.S_prev, L.syn1_dev, L.syn2_dev, L.tau1, L.tau2, 2, T, cs);   // the rows of pass 2: their penultimate exit is pass 1's
+                copy_rows(L.S_prev, R_);
+            }
+            return true;
+        } else {   // the Coda sub-graphs
+            if (seg == L.kCodaCommit) {
+                copy_rows(R_, L.out_adapt);
+                if (L.cd_omega != 0.0f) lp_cd(R_, L.cd_prev ? L.S_penult : L.S_0, L.cd_omega, L.cd_rms_match, L.cd_per_stream, T, cs);
+            }
+            if (!run_span(core_e, g.n_layers, 0, 0)) return false;   // coda fast: R_ still holds S_0 (nothing ran after pass 0)
+        }
+    }
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         for (int t = 0; t < T; ++t) {
             float* hout = hand_out_ + (size_t) (hrow0 + t) * HB;
@@ -1641,6 +1948,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         return true;
     }
 
+    if (!seg_head) return true;   // Wave 5b: an Auto Core sub-graph ends at the Core exit
     // ---- the head, T columns, and the argmax of each
     stamp(g.n_layers, 0, 0);
     {
@@ -1821,6 +2129,182 @@ inline bool capture_res(Bind& vwb, int T, std::string& err) {
     std::fprintf(stderr, "architec verify: captured the %d-token window with every expert resident (sync %s)\n", T,
                  synced ? "ok" : gpu_last_error());
     return wt_scope.done(true);
+}
+
+// ---- Wave 5b P4: the Adaptive Looped Core's Auto gear.  A window is four static sub-graphs (P0 = Prelude + Core pass 0 + syndrome, P1 / P2 =
+// one extra Core pass each, then the Coda in a "fast" form that skips the extra passes or a "commit" form that takes out_adapt) separated only by
+// the 4 * rows byte syndrome reads; T = 1 rows never run P1 / P2.  Each sub-graph is recorded by record_window with LoopState::rec_seg set.
+template <class O, class Bind>
+inline bool loop_capture_seg(Bind& vwb, int T, int seg, int variant, std::string& err) {
+    VWD_USE_OPS(O);
+    auto& cs_ = vwb.cs_;
+    auto& recording_res_ = vwb.recording_res_;
+    auto& recording_nopcie_ = vwb.recording_nopcie_;
+    auto& record_window = vwb.record_window;
+    auto& L = vwb.self->loop();
+    static constexpr auto gpu_abandon_capture = O::f_gpu_abandon_capture;
+    static constexpr auto gpu_begin_capture = O::f_gpu_begin_capture;
+    static constexpr auto gpu_end_capture = O::f_gpu_end_capture;
+    static constexpr auto gpu_last_error = O::f_gpu_last_error;
+    static constexpr auto gpu_stream_sync = O::f_gpu_stream_sync;
+    if (L.g[variant][seg][T] != nullptr) return true;
+    if (!gpu_begin_capture(cs_)) { err = "verify loop: begin capture failed"; return false; }
+    std::string rerr;
+    bool ok = false;
+    recording_res_ = variant == 1;
+    recording_nopcie_ = variant == 2;
+    L.rec_seg = seg;
+    try { ok = record_window(T, cs_, rerr); } catch (const std::exception& e) { rerr = std::string("verify loop: capture: ") + e.what(); }
+    L.rec_seg = 0;
+    recording_res_ = false;
+    recording_nopcie_ = false;
+    if (!ok) { gpu_abandon_capture(cs_); err = rerr; return false; }
+    if (!gpu_end_capture(cs_, &L.g[variant][seg][T])) { err = std::string("verify loop: end capture: ") + gpu_last_error(); return false; }
+    const bool synced = gpu_stream_sync(cs_);
+    std::fprintf(stderr, "architec verify loop: captured sub-graph %d of the %d-token window%s (sync %s)\n", seg, T,
+                 variant == 1 ? " [all-resident]" : variant == 2 ? " [no PCIe]" : "", synced ? "ok" : gpu_last_error());
+    return true;
+}
+
+/// The batch window's sub-graphs of one row layout, recorded once per layout (and again when the all-resident state changed).
+template <class O, class Bind>
+inline bool loop_ensure_batch_segs(Bind& vwb, const int* rows, int S, int hbase, bool want_res, std::string& err) {
+    VWD_USE_OPS(O);
+    auto& batch_rec_ = vwb.batch_rec_;
+    auto& brow_ = vwb.brow_;
+    auto& cs_ = vwb.cs_;
+    auto& recording_res_ = vwb.recording_res_;
+    auto& row_base_ = vwb.row_base_;
+    auto& batch_key = vwb.batch_key;
+    auto& record_window = vwb.record_window;
+    auto& L = vwb.self->loop();
+    static constexpr auto gpu_abandon_capture = O::f_gpu_abandon_capture;
+    static constexpr auto gpu_begin_capture = O::f_gpu_begin_capture;
+    static constexpr auto gpu_end_capture = O::f_gpu_end_capture;
+    static constexpr auto gpu_graph_destroy = O::f_gpu_graph_destroy;
+    static constexpr auto gpu_last_error = O::f_gpu_last_error;
+    static constexpr auto gpu_stream_sync = O::f_gpu_stream_sync;
+    const auto key = batch_key(rows, S, hbase);
+    auto it = L.bm_res.find(key);
+    if (it != L.bm_res.end() && it->second == want_res && L.bm[L.kP0].count(key) != 0 && L.bm[L.kP0][key] != nullptr) return true;
+    (void) gpu_stream_sync(cs_);
+    for (int sg = L.kP0; sg <= L.kCodaCommit; ++sg) {   // a stale form (residency changed): rebuild
+        auto f = L.bm[sg].find(key);
+        if (f != L.bm[sg].end() && f->second != nullptr) { gpu_graph_destroy(f->second); f->second = nullptr; }
+    }
+    for (int sg = L.kP0; sg <= L.kCodaCommit; ++sg) {
+        if (!gpu_begin_capture(cs_)) { err = "verify loop: begin batch capture failed"; return false; }
+        batch_rec_ = true;
+        recording_res_ = want_res;
+        row_base_ = hbase;
+        for (int t = 0; t < S; ++t) brow_[t] = rows[t];
+        L.rec_seg = sg;
+        std::string rerr;
+        bool ok = false;
+        try { ok = record_window(S, cs_, rerr); } catch (const std::exception& e) { rerr = std::string("verify loop: batch capture: ") + e.what(); }
+        L.rec_seg = 0;
+        recording_res_ = false;
+        batch_rec_ = false;
+        row_base_ = 0;
+        if (!ok) { gpu_abandon_capture(cs_); err = rerr; return false; }
+        if (!gpu_end_capture(cs_, &L.bm[sg][key])) { err = std::string("verify loop: end batch capture: ") + gpu_last_error(); return false; }
+    }
+    L.bm_res[key] = want_res;
+    const bool synced = gpu_stream_sync(cs_);
+    std::fprintf(stderr, "architec verify loop: captured the batch sub-graphs over slots %s%s (sync %s)\n", vd::format_row_list(rows, S).c_str(),
+                 want_res ? " [all-resident, zero-doorbell]" : "", synced ? "ok" : gpu_last_error());
+    return true;
+}
+
+/// Runs one Auto window on its captured sub-graphs (solo: graph(seg) = L.g[variant][seg][rows]; batch: L.bm[seg][key]).  The host's only
+/// decisions are the syndrome words: P0 -> (all rows exit) coda-fast | P1 -> (all rows done by pass 2, or the pass cap) coda-commit |
+/// P2 -> coda-commit.  Without the all-resident graph each sub-graph's layers are served through the doorbells as in the stock loop
+/// (its rings count from 1: the doorbells are reset between sub-graphs, after the stream drained).  `after_first` runs right after the
+/// P0 launch (the PLE rows' late read).  final_sync = false leaves the Coda running (the batch's commit graph is queued behind it).
+template <class O, class Bind, class GetGraph, class AfterFirst>
+inline bool loop_auto_exec(Bind& vwb, int rows, bool res, bool final_sync, GetGraph&& graph, AfterFirst&& after_first,
+                           typename O::t_PoolMultiFn pool, void* user, std::string& err) {
+    VWD_USE_OPS(O);
+    auto& copy_ = vwb.copy_;
+    auto& cs_ = vwb.cs_;
+    auto& cur_layer_ = vwb.cur_layer_;
+    auto& h_flagA_ = vwb.h_flagA_;
+    auto& h_flagB_ = vwb.h_flagB_;
+    auto& h_flag_ = vwb.h_flag_;
+    auto& h_ids_ = vwb.h_ids_;
+    auto& h_seq_ = vwb.h_seq_;
+    auto& h_x_ = vwb.h_x_;
+    auto& h_ymiss_ = vwb.h_ymiss_;
+    auto& ms_pool = vwb.ms_pool;
+    auto& ms_wait = vwb.ms_wait;
+    auto& sink_ = vwb.sink_;
+    auto& ss_ = vwb.ss_;
+    auto& set_plan_slot = vwb.set_plan_slot;
+    auto& L = vwb.self->loop();
+    static constexpr auto gpu_graph_launch = O::f_gpu_graph_launch;
+    static constexpr auto gpu_last_error = O::f_gpu_last_error;
+    static constexpr auto gpu_stream_idle = O::f_gpu_stream_idle;
+    static constexpr auto gpu_stream_sync = O::f_gpu_stream_sync;
+    volatile uint32_t* const seq = h_seq_;
+    WaitTarget wtgt;
+    wtgt.stream = cs_;
+    const vd::WaitOps wops = wait_ops(wtgt);
+    auto launch = [&](int seg) -> bool {
+        if (!res) vd::reset_doorbells(h_seq_, h_flag_, h_flagA_, h_flagB_);   // the GPU is idle here: every sub-graph's rings count from 1
+        if (!gpu_graph_launch(graph(seg), cs_)) { err = std::string("verify loop: launch: ") + gpu_last_error(); return false; }
+        (void) gpu_stream_idle(cs_);
+        return true;
+    };
+    // serve the sub-graph's doorbells (none for the all-resident form), then drain the stream
+    auto finish = [&](int seg, bool sync) -> bool {
+        if (!res) {
+            const std::vector<int>& lay = L.lay[seg];
+            for (size_t k = 0; k < lay.size(); ++k) {
+                const int64_t l = lay[k];
+                const uint32_t want = (uint32_t) (k + 1);
+                const Clock::time_point a = Clock::now();
+                progress_at("verify loop: waiting for the GPU to reach layer", l);
+                if (!vd::spin_wait_layer(seq, want, l, "verify", a, wops, err)) return false;
+                const Clock::time_point b = Clock::now();
+                cur_layer_ = want - 1;
+                set_plan_slot(0);
+                if (pool != nullptr) pool(user, h_x_, h_ids_, rows, ss_->k, h_ymiss_, l);
+                progress_tick();
+                vd::release_layer(sink_.counts, sink_.start, sink_.start2, h_flagA_, h_flagB_, h_flag_, want);
+                ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
+                ms_pool += ms_since(b);
+            }
+            sync = true;
+        }
+        if (sync) {
+            if (!gpu_stream_sync(cs_)) { err = std::string("verify loop: ") + gpu_last_error(); return false; }
+            if (!res && (!m14_hooks() || m14_copy_take((const void*) copy_))) gpu_stream_sync(copy_);   // no host function may raise flag B in the next sub-graph
+        }
+        return true;
+    };
+    auto syn_of = [&](const float* h, int t) { return ((const volatile float*) h)[t]; };
+    if (!launch(L.kP0)) return false;
+    if (!after_first()) return false;
+    if (!finish(L.kP0, true)) return false;
+    int n1 = 0;
+    for (int t = 0; t < rows; ++t) n1 += syn_of(L.h_syn1, t) <= L.tau1 ? 1 : 0;
+    if (n1 == rows) {   // every row exits after one pass: the Coda straight from S_0 (R_ is still S_0, the state already the anchor)
+        if (!launch(L.kCodaFast) || !finish(L.kCodaFast, final_sync)) return false;
+        O::f_kn_loop_runtime_record_stats(rows, 0, 0);
+        return true;
+    }
+    if (!launch(L.kP1) || !finish(L.kP1, true)) return false;
+    int n2 = 0;   // rows that exit after two passes
+    for (int t = 0; t < rows; ++t) n2 += (!(syn_of(L.h_syn1, t) <= L.tau1) && syn_of(L.h_syn2, t) <= L.tau2) ? 1 : 0;
+    if (L.passes <= 2 || n1 + n2 == rows) {
+        if (!launch(L.kCodaCommit) || !finish(L.kCodaCommit, final_sync)) return false;
+        O::f_kn_loop_runtime_record_stats(n1, rows - n1, 0);   // at the cap every row that did not exit at 1 took the pass-1 exit
+        return true;
+    }
+    if (!launch(L.kP2) || !finish(L.kP2, false)) return false;
+    if (!launch(L.kCodaCommit) || !finish(L.kCodaCommit, final_sync)) return false;
+    O::f_kn_loop_runtime_record_stats(n1, n2, rows - n1 - n2);
+    return true;
 }
 
 // ---- Verifier::capture_commit
@@ -2071,8 +2555,18 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
     const bool solo_ple_overlap = ss.ple.ready() && ple_stage() && lb_ == 0 && !solo_res_with_ple;
     const bool res = res_graph_ && all_resident() && !solo_ple_overlap;
     const bool use_nopcie = !res && !segmented_ && no_pcie_ && skip_empty_pcie_env();   // M6-W1
-    captured_last_ = res ? exec_res_[T] == nullptr : use_nopcie ? exec_nopcie_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty();
-    if (!(res ? capture_res(T, err) : use_nopcie ? capture_nopcie(T, err) : capture(T, err)) || !capture_commit(err)) return false;
+    auto& L = vwb.self->loop();
+    const bool auto_run = L.on && L.auto_mode;   // Wave 5b: the Adaptive Looped Core's sub-graphs (its Fixed form is the stock graph slot, recorded as the whole loop)
+    const int lvar = res ? 1 : use_nopcie ? 2 : 0;
+    captured_last_ = auto_run ? L.g[lvar][L.kP0][T] == nullptr
+                              : res ? exec_res_[T] == nullptr : use_nopcie ? exec_nopcie_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty();
+    bool cap_ok = true;
+    if (auto_run) {
+        for (int sg = L.kP0; sg <= L.kCodaCommit && cap_ok; ++sg) cap_ok = loop_capture_seg<O>(vwb, T, sg, lvar, err);
+    } else {
+        cap_ok = res ? capture_res(T, err) : use_nopcie ? capture_nopcie(T, err) : capture(T, err);
+    }
+    if (!cap_ok || !capture_commit(err)) return false;
     if (use_nopcie) {
         static bool said = false;
         if (!said) { said = true; std::fprintf(stderr, "architec verify: M6 skip-empty-pcie ON (pcie_num=0)\n"); }
@@ -2103,6 +2597,23 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     ms_host += ms_since(t0);
     VWD_DBG("staged; launching\n");
+    const int G = groups_[T] > 0 ? groups_[T] : 1;
+    if (auto_run) {
+        auto after_first = [&]() -> bool {
+            if (!ple_late) return true;   // the PLE rows' late read, while the GPU runs layer 0 (as below)
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                vd::abort_window(sink_.counts, sink_.start, sink_.start2, h_flagA_, h_flagB_, h_flag_);
+                gpu_stream_sync(cs_);
+                gpu_stream_sync(copy_);
+                return false;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            ms_host += ms_since(tp);
+            return true;
+        };
+        if (!loop_auto_exec<O>(vwb, T, res, true, [&](int sg) { return L.g[lvar][sg][T]; }, after_first, pool, user, err)) return false;
+    } else {
     const bool le = gpu_graph_launch(res ? exec_res_[T] : segmented_ ? segs_[T][0] : use_nopcie ? exec_nopcie_[T] : exec_[T], cs_);
     if (!le) { err = std::string("verify: launch: ") + gpu_last_error(); return false; }
     (void) gpu_stream_idle(cs_);
@@ -2123,10 +2634,12 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
         std::atomic_thread_fence(std::memory_order_seq_cst);
         ms_host += ms_since(tp);
     }
-    const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
-    for (int64_t k = 0; !res && k < (le_ - lb_) * G; ++k) {   // the resident graph rings nothing
-        const int64_t l = lb_ + k / G;
+    // Wave 5b: with the Fixed loop on, the window's doorbell instances are the loop's layer sequence (Prelude, Core x passes, Coda)
+    const std::vector<int>& lay_whole = L.lay[L.kWhole];
+    const int64_t n_inst = L.on ? (int64_t) lay_whole.size() : (le_ - lb_);
+    for (int64_t k = 0; !res && k < n_inst * G; ++k) {   // the resident graph rings nothing
+        const int64_t l = L.on ? (int64_t) lay_whole[(size_t) (k / G)] : lb_ + k / G;
         const int grp = (int) (k % G);
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
@@ -2161,6 +2674,8 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
+    }
+    if (L.on && !L.auto_mode) O::f_kn_loop_runtime_record_stats(0, L.passes == 2 ? T : 0, L.passes == 3 ? T : 0);   // Fixed: every row ran `passes` passes
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     const bool se = gpu_stream_sync(cs_);
     if (!se) { err = std::string("verify: ") + gpu_last_error(); return false; }
@@ -2490,6 +3005,16 @@ inline bool run_slot_rows(Bind& vwb, const int* rows, int S, const int32_t* toke
         auto it = exec_bm_is_res->find(key);
         if (it != exec_bm_is_res->end()) res = it->second;
     }
+    auto& L = vwb.self->loop();
+    if (L.on && L.auto_mode) {   // Wave 5b: the Adaptive Looped Core's sub-graphs over this row layout
+        auto& res_graph_ = vwb.res_graph_;
+        auto& all_resident = vwb.all_resident;
+        const bool want_res = res_graph_ && all_resident() && batch_res_graph_on();
+        if (!loop_ensure_batch_segs<O>(vwb, rows, S, 0, want_res, err)) return false;
+        auto& bmap = L.bm;
+        if (!loop_auto_exec<O>(vwb, S, want_res, true, [&](int sg) { return bmap[sg][key]; }, [] { return true; }, pool, user, err)) return false;
+        res = want_res;
+    } else {
     if (!gpu_graph_launch(exec_bm_[key], cs_)) {
         err = std::string("verify: batch launch: ") + gpu_last_error();
         return false;
@@ -2499,8 +3024,9 @@ inline bool run_slot_rows(Bind& vwb, const int* rows, int S, const int32_t* toke
     WaitTarget wtgt;
     wtgt.stream = cs_;
     const vd::WaitOps wops = wait_ops(wtgt);
-    for (int64_t k = 0; !res && k < le_ - lb_; ++k) {
-        const int64_t l = lb_ + k;
+    const int64_t n_inst = L.on ? (int64_t) L.lay[L.kWhole].size() : (le_ - lb_);
+    for (int64_t k = 0; !res && k < n_inst; ++k) {
+        const int64_t l = L.on ? (int64_t) L.lay[L.kWhole][(size_t) k] : lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
         progress_at("verify batch: waiting for the GPU to reach layer", l);
@@ -2514,6 +3040,8 @@ inline bool run_slot_rows(Bind& vwb, const int* rows, int S, const int32_t* toke
         vd::release_layer(sink_.counts, sink_.start, sink_.start2, h_flagA_, h_flagB_, h_flag_, want);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
+    }
+    if (L.on) O::f_kn_loop_runtime_record_stats(0, L.passes == 2 ? S : 0, L.passes == 3 ? S : 0);
     }
     if (!gpu_stream_sync(cs_)) { err = std::string("verify batch: ") + gpu_last_error(); return false; }
     if (!res || !m14_hooks() || m14_copy_take((const void*) copy_))
@@ -2565,17 +3093,34 @@ inline bool batch_launch(Bind& vwb, int base, int S, const int32_t* tokens, cons
         auto it = exec_bm_is_res->find(key);
         if (it != exec_bm_is_res->end()) res = it->second;
     }
+    // Wave 5b: the Auto gear decides between sub-graphs on the host (the syndrome words), so it runs inside the launch when the window needs no
+    // doorbells; a window that does (some experts not resident) runs the Fixed whole-loop graph at the pass cap instead (batch_poll serves its rings)
+    auto& L = vwb.self->loop();
+    if (L.on && L.auto_mode && res) {
+        auto& bmap = L.bm;
+        if (!loop_ensure_batch_segs<O>(vwb, rows, S, base, true, err)) return false;
+        if (!loop_auto_exec<O>(vwb, S, true, false, [&](int sg) { return bmap[sg][key]; }, [] { return true; }, nullptr, nullptr, err)) return false;
+        if (!gpu_graph_launch(commit_bm_[key], cs_)) { err = std::string("verify: batch launch: ") + gpu_last_error(); return false; }
+        (void) gpu_stream_idle(cs_);
+        if (ple_stage()) vd::advance_slot_ple_prev(slots_, rows, S, tokens);
+        b_running_ = true;
+        b_k_ = 0;
+        b_steps_ = 0;
+        b_last_ = Clock::now();
+        return true;
+    }
     // the commit right behind the window: every row of a batch window is kept
     if (!gpu_graph_launch(exec_bm_[key], cs_) ||
         !gpu_graph_launch(commit_bm_[key], cs_)) {
         err = std::string("verify: batch launch: ") + gpu_last_error();
         return false;
     }
+    if (L.on) O::f_kn_loop_runtime_record_stats(0, L.passes == 2 ? S : 0, L.passes == 3 ? S : 0);
     (void) gpu_stream_idle(cs_);
     if (ple_stage()) vd::advance_slot_ple_prev(slots_, rows, S, tokens);   // the host's side of the commit (the hash's last two tokens)
     b_running_ = true;
     b_k_ = 0;
-    b_steps_ = res ? 0 : (le_ - lb_);
+    b_steps_ = res ? 0 : (L.on ? (int64_t) L.lay[L.kWhole].size() : (le_ - lb_));
     b_last_ = Clock::now();
     return true;
 }
@@ -2619,6 +3164,7 @@ inline int batch_poll(Bind& vwb, typename O::t_PoolMultiFn pool, void* user, std
     static constexpr auto gpu_last_error = O::f_gpu_last_error;
     static constexpr auto gpu_stream_status = O::f_gpu_stream_status;
     if (!b_running_) return 1;
+    auto& L = vwb.self->loop();
     const OnDevice on_device(device_);
     volatile uint32_t* const seq = h_seq_;
     WaitTarget wtgt;
@@ -2628,14 +3174,15 @@ inline int batch_poll(Bind& vwb, typename O::t_PoolMultiFn pool, void* user, std
     while (b_k_ < b_steps_) {
         const uint32_t want = (uint32_t) (b_k_ + 1);
         if (*seq < want) {
-            const int r = vd::poll_layer_batch(seq, want, lb_ + b_k_, Clock::now(), b_last_, wops, err);
+            const int64_t lyr = L.on ? (int64_t) L.lay[L.kWhole][(size_t) b_k_] : lb_ + b_k_;
+            const int r = vd::poll_layer_batch(seq, want, lyr, Clock::now(), b_last_, wops, err);
             if (r < 0) b_running_ = false;
             return r;
         }
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
         set_plan_slot(0);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + b_k_);
+        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, L.on ? (int64_t) L.lay[L.kWhole][(size_t) b_k_] : lb_ + b_k_);
         progress_tick();
         vd::release_layer(sink_.counts, sink_.start, sink_.start2, h_flagA_, h_flagB_, h_flag_, want);
         ms_pool += ms_since(b);
@@ -2700,6 +3247,10 @@ inline bool pl_stage(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, cons
 template <class O, class Bind>
 inline bool pl_launch(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     VWD_USE_OPS(O);
+    if (vwb.self->loop().on) {   // Wave 5b: a pipelined window cannot hold the loop (its windows are chained on the device with no host decision point)
+        err = "verify: pipelined windows (--pipeline-windows) are not available while the adaptive loop is on";
+        return false;
+    }
     auto& commit_exec_ = vwb.commit_exec_;
     auto& commit_live_ = vwb.commit_live_;
     auto& cs_ = vwb.cs_;

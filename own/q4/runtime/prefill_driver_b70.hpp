@@ -32,6 +32,7 @@
 #include "../../memory/prefill_stager_b70.hpp"
 #include "b70_startup_policy.hpp"
 #include "prefill_planner_b70.hpp"
+#include "archi/kernels/loop_bridge_q4.hpp"   // Wave 5b Job B: Adaptive Looped bridge kernels + runtime registry (Q4 build only)
 
 namespace archi_own::prefill_driver_b70 {
 namespace psb = archi_own::prefill_stager_b70;
@@ -121,6 +122,16 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                          (long long) g.n_layers, (long long) g.n_expert);
     }
     const bool kva_run = kva_why_not == nullptr;
+    // ---- Wave 5b Job B (Spec v2.1 4.2): Adaptive Looped Core during prefill (commit_p1).  Inactive (loop not configured,
+    // --loop-prefill off, a layer split, KVA, other shapes) = the stock path below, 0 B of extra VRAM, no extra branch taken.
+    const bool loop_prefill_active = [&] {
+        if (!archi::kernels::loop_runtime_active()) return false;
+        const auto& lc = archi::kernels::loop_runtime_config();
+        return lc.prefill_mode == archi_own::q4_loop::LoopPrefillMode::Same && LB == 0 && LE == (int64_t) g.n_layers &&
+               !kva_run && g.n_layers == 40 && archi::kernels::loop_runtime_weights().loaded();
+    }();
+    // a looped chunk is at most 512 rows so the fixed loop scratch stays bounded whatever the context length
+    const int64_t chunk_step = loop_prefill_active ? std::min<int64_t>(m.T, 512) : m.T;
     const ppl::KvaPlan kvp = ppl::kva_plan_make(kva_run, kva.split, kva_suffix, (int) kva.only, (int64_t) g.n_layers, n);
     const int64_t kva_split = kvp.split;
     int64_t kva_positions = 0, kva_chunks = 0;   // what actually took the approximate path (diagnostics)
@@ -162,8 +173,8 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / (((uint64_t) 3 * O::k_NG_HC_DIM + (uint64_t) O::N + 4) * 4 + (uint64_t) O::N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(m.T, n - c0);
+    auto ple_gather = [&m, &ss, tokens, n, prev0, chunk_step](int64_t c0, int buf, std::string& e) -> bool {
+        const int64_t T = std::min(chunk_step, n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -262,7 +273,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
         }
         if (x_stager_done.st) { x_stager_done.st->finish(); x_stager_done.st = nullptr; }
     };
-    if (O::cross_chunk_on() && issuer_on && m.ring > O::STAGE && m.src != nullptr && ppl::cross_chunk_qualifies(n, m.T, O::STREAM_ALL_MIN)) {
+    if (!loop_prefill_active && O::cross_chunk_on() && issuer_on && m.ring > O::STAGE && m.src != nullptr && ppl::cross_chunk_qualifies(n, m.T, O::STREAM_ALL_MIN)) {
         if (!ppl::build_cross_stream(seq_ops, n, m.T, O::STREAM_ALL_MIN, LB, LE, (int64_t) g.n_layers, (int32_t) m.g->n_expert,
                                      [&](int64_t c0x, int64_t Tc) { return kvp.chunk_approx(pos0 + c0x, Tc); },
                                      [&](bool approx, int64_t l) { return kvp.skips_layer(approx, l, O::core_is_qsa_layer(g, l)); }, xs)) {
@@ -276,10 +287,80 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
             x_issuer.start(&xs.seq, (size_t) m.ring, IssueCtx::ops_of(&x_ctx));
         }
     }
-    for (int64_t c0 = 0; c0 < n; c0 += m.T) {
+    // layer -> ordinal among the GDN / QSA layers (a table, so a layer re-run by the loop never miscounts)
+    std::vector<int64_t> gdn_idx_of((size_t) g.n_layers, 0), qsa_idx_of((size_t) g.n_layers, 0);
+    {
+        int64_t gi = 0, qi = 0;
+        for (int64_t l = 0; l < (int64_t) g.n_layers; ++l) {
+            gdn_idx_of[(size_t) l] = gi;
+            qsa_idx_of[(size_t) l] = qi;
+            (O::core_is_qsa_layer(g, l) ? qi : gi) += 1;
+        }
+    }
+    // ---- the loop's fixed scratch: allocated once per run, only when the loop runs in prefill, freed on every exit
+    constexpr int kLoopCoreLo = 12, kLoopCoreHi = 28, kLoopCoreGdn = 12, kLoopCoreQsa = 4;
+    struct LoopPrefillScratch {
+        struct Snap { float* gdn = nullptr; float* idx_tail = nullptr; int32_t* idx_bpos = nullptr; float* idx_pooled = nullptr; uint16_t* idx_pooled_bf16 = nullptr; };
+        std::vector<void*> owned;
+        archi::kernels::LoopBridgeScratch sc;
+        float *S_prelude = nullptr, *S_0 = nullptr, *S_prev = nullptr, *S_penult = nullptr, *out_adapt = nullptr;
+        float *p1_Kc = nullptr, *p1_Vc = nullptr, *syn1_dev = nullptr, *syn2_dev = nullptr;
+        Snap pre, p1;
+        std::vector<float> h_syn1, h_syn2;
+        gpu_Stream cs = nullptr;
+        bool live = false;
+        bool alloc(void** out, size_t bytes) {   // (a local class cannot have a member template: the typed wrapper is loop_take)
+            if (!O::gpu_alloc_device(out, bytes)) return false;
+            owned.push_back(*out);
+            return true;
+        }
+        ~LoopPrefillScratch() {
+            if (!live) return;
+            O::gpu_stream_sync(cs);   // nothing queued may still read what is freed
+            archi::kernels::loop_bridge_scratch_free(sc);
+            for (void* ptr : owned) O::gpu_free(ptr);
+        }
+    } loop_ps;
+    int64_t loop_max_T = 0, loop_max_blk = 0, loop_kv_dim = 0, loop_tail_floats = 0;
+    auto loop_take = [&loop_ps](auto*& out, size_t bytes) -> bool {
+        void* ptr = nullptr;
+        if (!loop_ps.alloc(&ptr, bytes)) return false;
+        out = static_cast<std::remove_reference_t<decltype(out)>>(ptr);
+        return true;
+    };
+    if (loop_prefill_active) {
+        loop_ps.cs = m.cs;
+        loop_ps.live = true;
+        loop_max_T = std::min<int64_t>(n, chunk_step);
+        loop_kv_dim = (int64_t) g.n_head_kv * (int64_t) g.head_dim;
+        loop_max_blk = (loop_max_T + s.idx_block - 1) / s.idx_block + 2;
+        loop_tail_floats = (s.idx_block - 1) * s.idx_dim;
+        const auto& lw0 = archi::kernels::loop_runtime_weights();
+        const size_t D4 = (size_t) O::D * sizeof(float);
+        const size_t rows4 = (size_t) loop_max_T * D4;
+        const size_t gdn4 = (size_t) kLoopCoreGdn * gdn_floats * sizeof(float);
+        const size_t kv4 = (size_t) kLoopCoreQsa * (size_t) loop_max_T * (size_t) loop_kv_dim * sizeof(float);
+        const size_t pool4 = (size_t) kLoopCoreQsa * (size_t) loop_max_blk * (size_t) s.idx_dim;
+        bool ok = archi::kernels::loop_bridge_scratch_alloc((int) loop_max_T, std::max(std::max(lw0.entry_rank, lw0.mixer_rank), 1), loop_ps.sc, err);
+        ok = ok && loop_take(loop_ps.S_prelude, rows4) && loop_take(loop_ps.S_0, rows4) && loop_take(loop_ps.S_prev, rows4) &&
+             loop_take(loop_ps.S_penult, rows4) && loop_take(loop_ps.out_adapt, rows4) &&
+             loop_take(loop_ps.p1_Kc, kv4) && loop_take(loop_ps.p1_Vc, kv4) &&
+             loop_take(loop_ps.syn1_dev, (size_t) loop_max_T * 4) && loop_take(loop_ps.syn2_dev, (size_t) loop_max_T * 4);
+        for (auto* sn : {&loop_ps.pre, &loop_ps.p1})
+            ok = ok && loop_take(sn->gdn, gdn4) && loop_take(sn->idx_tail, (size_t) kLoopCoreQsa * (size_t) loop_tail_floats * 4) &&
+                 loop_take(sn->idx_bpos, (size_t) kLoopCoreQsa * 4) && loop_take(sn->idx_pooled, pool4 * 4) &&
+                 loop_take(sn->idx_pooled_bf16, pool4 * 2);
+        if (!ok) {
+            if (err.empty()) err = "prefill loop: the fixed loop scratch does not fit in VRAM";
+            return false;
+        }
+        loop_ps.h_syn1.assign((size_t) loop_max_T, 0.0f);
+        loop_ps.h_syn2.assign((size_t) loop_max_T, 0.0f);
+    }
+    for (int64_t c0 = 0; c0 < n; c0 += chunk_step) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         if (archi::env::get("ARCHI_TRACE")) { std::fprintf(stderr, "architec trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
-        const int64_t T = std::min(m.T, n - c0), p0 = pos0 + c0;
+        const int64_t T = std::min(chunk_step, n - c0), p0 = pos0 + c0;
         // ARCHI_KVA: this chunk is approximated in the layers at and after the split when its last position is
         // before the suffix frontier (v1 keeps the frontier on a chunk boundary: no layer ever splits one chunk
         // into two regimes)
@@ -411,9 +492,9 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
             // the pageable fallback (no pinned RAM): waited for, as a pageable source can be read out of order
             // (upstream #1996)
             if (!m.ple_pageable[ple_buf].empty()) O::gpu_stream_sync(m.cs);
-            if (c0 + m.T < n) {
+            if (c0 + chunk_step < n) {
                 O::gpu_event_sync(m.ple_copied[ple_buf ^ 1]);   // the other buffer's upload (a chunk ago) is done
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + m.T, b = ple_buf ^ 1] {
+                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + chunk_step, b = ple_buf ^ 1] {
                     O::aux_pin_current_thread();
                     return ple_gather(c1, b, ple_next_err);
                 });
@@ -430,8 +511,6 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
             return false;
         }
 
-        int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < LB; ++l) (O::core_is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         // step 3: this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
@@ -439,11 +518,12 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
         // ARCHI_KVA: a layer that will not run its MoE half must not queue expert transfers either (its seq
         // range stays empty; the consumer releases it with the layer's state-only break)
         auto kva_skips_layer = [&](int64_t l) { return kvp.skips_layer(kva_approx, l, O::core_is_qsa_layer(g, l)); };
-        const bool stream_all = m.ring > O::STAGE && T >= O::STREAM_ALL_MIN && m.src != nullptr;
+        // a looped prefill re-walks layers 12..27, which the expert ring prefetcher (one monotonic walk) cannot follow: it takes the staged walk
+        const bool stream_all = !loop_prefill_active && m.ring > O::STAGE && T >= O::STREAM_ALL_MIN && m.src != nullptr;
         // ArcHitecture M5-3b: a chunk that is not stream_all (the short tail) takes the staged walk: the run's issuer is done first
         if (xc_on && !stream_all) xc_finish();
         const bool xc_chunk = xc_on && stream_all;   // this chunk's stream is a slice of the run's (global indices)
-        const size_t xc_ci = (size_t) (c0 / m.T);
+        const size_t xc_ci = (size_t) (c0 / chunk_step);
         ppl::ChunkStream seq_cs;
         const std::vector<StreamEntry>& seq = xc_chunk ? xs.seq : seq_cs.seq;
         const std::vector<size_t>& seq_start = xc_chunk ? xs.start[xc_ci] : seq_cs.start;
@@ -496,7 +576,8 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
         };
         host_setup_ms += O::ms_since(tsetup);
         bool normed = false;   // F-2: the previous half's write already normed R for this half (rs, xn16)
-        for (int64_t l = LB; l < LE; ++l) {
+        auto run_layer = [&](int64_t l, int loop_pass) -> bool {
+            int64_t qsa_index = qsa_idx_of[(size_t) l], gdn_index = gdn_idx_of[(size_t) l];
             O::core_progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             O::core_progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
             const core_LayerView v(*m.wt, l);
@@ -712,9 +793,18 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
                         pt.mark(O::kPfQsa, cs);
                     }
+                    // Wave 5b Job B: the pass-0 anchor cells of the loop's core QSA layers, as they are appended (after RoPE / FWHT)
+                    const bool loop_kv_save = loop_prefill_active && loop_pass == 0 && l >= kLoopCoreLo && l < kLoopCoreHi;
+                    auto loop_save_kv = [&]() {
+                        const int64_t cq = qsa_index - qsa_idx_of[(size_t) kLoopCoreLo];
+                        const size_t off = (size_t) cq * (size_t) loop_max_T * (size_t) loop_kv_dim;
+                        O::gpu_copy_async(loop_ps.p1_Kc + off, m.Kc, (size_t) T * (size_t) loop_kv_dim * 4, m.cs);
+                        O::gpu_copy_async(loop_ps.p1_Vc + off, m.Vc, (size_t) T * (size_t) loop_kv_dim * 4, m.cs);
+                    };
                     if (st.kv_hybrid) {   // K8V4: O::K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
                         O::k_fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
+                        if (loop_kv_save) loop_save_kv();
                         const k_KvHostPools hk = O::k_kv_hybrid_k_half(st.host),
                                                            hv = O::k_kv_hybrid_v_half(st.host),
                                                            sk = O::k_kv_hybrid_k_half(m.stage),
@@ -730,6 +820,7 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                             O::k_fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
                             O::k_fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         }
+                        if (loop_kv_save) loop_save_kv();
                         if (st.kv_q4)
                             O::k_kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                                           &st.host, staged ? &m.stage : nullptr);
@@ -1929,6 +2020,136 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                         O::k_cvec_apply(m.R, l, T, O::D, nullptr, 0, nullptr, 0, false, m.cs);
                 }
             }
+            return true;
+        };
+        if (!loop_prefill_active) {
+            for (int64_t l = LB; l < LE; ++l)
+                if (!run_layer(l, 0)) return false;
+        } else {
+            // ================= Wave 5b Job B: prelude L0..11 | Core L12..27 x passes | coda L28..39, commit_p1 =================
+            const auto& lcfg = archi::kernels::loop_runtime_config();
+            const auto& dw = archi::kernels::loop_runtime_weights();
+            const bool is_auto = lcfg.effective_mode() == archi_own::q4_loop::LoopMode::Auto;
+            const int eff_passes = std::min(lcfg.effective_passes(), dw.n_extra_passes + 1);
+            const float tau1 = lcfg.tau_p1, tau2 = lcfg.tau_p2;
+            LoopPrefillScratch& L = loop_ps;
+            const size_t row_bytes = (size_t) T * (size_t) O::D * sizeof(float);
+            const int64_t core_qsa0 = qsa_idx_of[(size_t) kLoopCoreLo];
+            float* const core_gdn = ss.gdn_state + (size_t) (gdn_idx_of[(size_t) kLoopCoreLo] - ss.gdn_ord0) * gdn_floats;
+            bool cp_ok = true;
+            auto cp = [&](void* dst, const void* src, size_t bytes) { cp_ok = O::gpu_copy_async(dst, src, bytes, m.cs) && cp_ok; };
+            // the 12 core GDN layers are contiguous in gdn_state; the 4 core QSA layers' indexer state of this chunk's blocks
+            auto snap_state = [&](typename LoopPrefillScratch::Snap& sn, bool save) {
+                const size_t gb = (size_t) kLoopCoreGdn * gdn_floats * sizeof(float);
+                if (save) cp(sn.gdn, core_gdn, gb); else cp(core_gdn, sn.gdn, gb);
+                const int64_t b0 = p0 / s.idx_block;
+                for (int q = 0; q < kLoopCoreQsa; ++q) {
+                    const core_QsaState& st = ss.qsa_states[core_qsa0 + q];
+                    const int64_t nb = std::max<int64_t>(0, std::min<int64_t>({loop_max_blk, (p0 + T - 1) / s.idx_block - b0 + 1, st.idx_pooled_rows - b0}));
+                    float* tailp = sn.idx_tail + (size_t) q * (size_t) loop_tail_floats;
+                    int32_t* bposp = sn.idx_bpos + q;
+                    float* poolp = sn.idx_pooled + (size_t) q * (size_t) loop_max_blk * (size_t) s.idx_dim;
+                    uint16_t* poolb = sn.idx_pooled_bf16 + (size_t) q * (size_t) loop_max_blk * (size_t) s.idx_dim;
+                    float* live_pool = st.idx_pooled + (size_t) b0 * (size_t) s.idx_dim;
+                    uint16_t* live_poolb = st.idx_pooled_bf16 ? st.idx_pooled_bf16 + (size_t) b0 * (size_t) s.idx_dim : nullptr;
+                    const size_t tb = (size_t) loop_tail_floats * 4, pb = (size_t) nb * (size_t) s.idx_dim;
+                    if (save) {
+                        cp(tailp, st.idx_tail, tb);
+                        cp(bposp, st.idx_block_pos, 4);
+                        if (nb > 0) cp(poolp, live_pool, pb * 4);
+                        if (nb > 0 && live_poolb) cp(poolb, live_poolb, pb * 2);
+                    } else {
+                        cp(st.idx_tail, tailp, tb);
+                        cp(st.idx_block_pos, bposp, 4);
+                        if (nb > 0) cp(live_pool, poolp, pb * 4);
+                        if (nb > 0 && live_poolb) cp(live_poolb, poolb, pb * 2);
+                    }
+                }
+            };
+            // the pass-0 anchor KV cells back into the pools: the same append dispatch as pass 0 (the cells are already rotated)
+            auto restore_kv = [&](int q) {
+                const core_QsaState& st = ss.qsa_states[core_qsa0 + q];
+                float* kc = L.p1_Kc + (size_t) q * (size_t) loop_max_T * (size_t) loop_kv_dim;
+                float* vc = L.p1_Vc + (size_t) q * (size_t) loop_max_T * (size_t) loop_kv_dim;
+                // (the staging pool is rebuilt from the host copy at the next chunk's layer start: only the host copy and the VRAM pools are written)
+                if (st.kv_hybrid) {
+                    const k_KvHostPools hk = O::k_kv_hybrid_k_half(st.host), hv = O::k_kv_hybrid_v_half(st.host);
+                    const bool mirror = st.host.present();
+                    O::kv_append(kc, kc, T, p0, st.page_table, s.page_size, nullptr, nullptr, st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs,
+                                 mirror ? &hk : nullptr, nullptr);
+                    O::k_kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, vc, vc, s, m.cs, mirror ? &hv : nullptr, nullptr);
+                } else if (st.kv_q4) {
+                    O::k_kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, kc, vc, s, m.cs, &st.host, nullptr);
+                } else {
+                    O::kv_append(kc, vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool,
+                                 st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host, nullptr);
+                }
+            };
+            // ---- prelude L0..11
+            for (int64_t l = 0; l < kLoopCoreLo; ++l)
+                if (!run_layer(l, 0)) return false;
+            cp(L.S_prelude, m.R, row_bytes);
+            snap_state(L.pre, true);   // pre_snap: the state every pass starts from
+            // ---- core pass 0 (the anchor: its KV cells were saved as they were appended)
+            for (int64_t l = kLoopCoreLo; l < kLoopCoreHi; ++l)
+                if (!run_layer(l, 0)) return false;
+            cp(L.S_0, m.R, row_bytes);
+            cp(L.S_prev, m.R, row_bytes);
+            cp(L.out_adapt, m.R, row_bytes);
+            bool run_extra = eff_passes > 1;
+            if (run_extra && is_auto) {
+                archi::kernels::loop_hc_syndrome_l27_q4(L.S_0, L.syn1_dev, (int) T, m.cs);
+                cp(L.h_syn1.data(), L.syn1_dev, (size_t) T * 4);
+                if (!O::gpu_stream_sync(m.cs) || !cp_ok) { err = std::string("prefill loop: ") + O::gpu_last_error(); return false; }
+                bool all_done = true;
+                for (int64_t t = 0; t < T; ++t) all_done = all_done && (L.h_syn1[(size_t) t] <= tau1);
+                run_extra = !all_done;   // every row exits at pass 1: coda_in = S_0 and the pass-0 cache is already committed
+            }
+            if (run_extra) {
+                snap_state(L.p1, true);   // p1_snap: the committed (pass-0) state after the chunk
+                for (int p = 1; p < eff_passes; ++p) {
+                    snap_state(L.pre, false);
+                    archi::kernels::loop_entry_q4(L.S_prelude, L.S_prev, dw, p - 1, m.R, L.sc, (int) T, m.cs);
+                    normed = false;
+                    for (int64_t l = kLoopCoreLo; l < kLoopCoreHi; ++l) {
+                        const int mslot = dw.find_mixer((int) l);
+                        if (mslot >= 0) {
+                            archi::kernels::loop_mixer_q4(m.R, L.S_prev, dw, mslot, p - 1, m.R, L.sc, (int) T, m.cs);
+                            normed = false;
+                        }
+                        if (!run_layer(l, p)) return false;
+                    }
+                    if (lcfg.cd_omega != 0.0f && lcfg.cd_ref == archi_own::q4_loop::LoopCdRef::Prev) cp(L.S_penult, L.S_prev, row_bytes);
+                    cp(L.S_prev, m.R, row_bytes);
+                    if (is_auto) {
+                        if (p == 1) {
+                            archi::kernels::loop_hc_syndrome_l27_q4(m.R, L.syn2_dev, (int) T, m.cs);
+                            archi::kernels::loop_select_adapt_rows_q4(L.out_adapt, m.R, L.syn1_dev, L.syn2_dev, tau1, tau2, 1, (int) T, m.cs);
+                            cp(L.h_syn2.data(), L.syn2_dev, (size_t) T * 4);
+                            if (!O::gpu_stream_sync(m.cs) || !cp_ok) { err = std::string("prefill loop: ") + O::gpu_last_error(); return false; }
+                            bool all_done = true;
+                            for (int64_t t = 0; t < T; ++t)
+                                all_done = all_done && ((L.h_syn1[(size_t) t] <= tau1) || (L.h_syn2[(size_t) t] <= tau2));
+                            if (all_done) break;
+                        } else if (p == 2) {
+                            archi::kernels::loop_select_adapt_rows_q4(L.out_adapt, m.R, L.syn1_dev, L.syn2_dev, tau1, tau2, 2, (int) T, m.cs);
+                        }
+                    }
+                }
+                // commit_p1: the cache of every token is its pass-0 anchor
+                snap_state(L.p1, false);
+                for (int q = 0; q < kLoopCoreQsa; ++q) restore_kv(q);
+                cp(m.R, is_auto ? L.out_adapt : L.S_prev, row_bytes);
+                if (lcfg.cd_omega != 0.0f)
+                    archi::kernels::loop_cd_hidden_q4(m.R, lcfg.cd_ref == archi_own::q4_loop::LoopCdRef::First ? L.S_0 : L.S_penult, lcfg.cd_omega,
+                                                      lcfg.cd_rms_match, lcfg.cd_per_stream, (int) T, m.cs);
+                normed = false;
+            }
+            if (!cp_ok) { err = std::string("prefill loop: a device copy failed: ") + O::gpu_last_error(); return false; }
+            // ---- coda L28..39
+            normed = false;
+            for (int64_t l = kLoopCoreHi; l < (int64_t) g.n_layers; ++l)
+                if (!run_layer(l, 0)) return false;
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
         if (c_issuer.running()) {

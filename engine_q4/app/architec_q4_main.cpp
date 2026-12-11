@@ -355,6 +355,7 @@ struct GenDriverOps : GpuCommonOps {
     ARCHI_FWD_EACH(, archi::core, tail_skip_rank, write_expert_profile, parse_logit_bias)
     ARCHI_FWD_EACH(gpu_, archi::gpu, device_pointer, event_query, stream_wait_event, kernels_read_host, kernels_read_registered, pin_reserve_release)
     ARCHI_FWD_EACH(, archi::kernels, cvec, cvec_set_enabled, cvec_set_scale, cvec_bind_scale_ptr, kv_q4_bytes_per_head, kv_stream_counters, penalty_rows, qsa_real_shapes, sample_tokens)
+    ARCHI_FWD_EACH(kernels_, archi::kernels, loop_runtime_active, loop_runtime_config)   // Wave 5b: INFO reports the loop mode
     ARCHI_FWD(cpu_share_setting, archi::prefill::cpu_share_setting)
     ARCHI_FWD(expert_layout, archi::kernels::cpu::expert_layout)
     ARCHI_FWD(logits_selected, archi::program::logits_selection::selected)
@@ -439,6 +440,7 @@ struct InitOps : InitTailCommonOps {
     ARCHI_FWD_EACH(kernels_, archi::kernels, cvec_replicate, gr_set_fp32_activations, gr_set_native_mmvf, moe_hit_grouped_scratch_bytes, mrope_table_set, native_expert_supported)
     ARCHI_FWD_EACH(kernels_, archi::kernels, native_gdn_set_enabled, native_moe_combine_set_enabled, native_qsa_indexer_set_enabled, native_qsa_set_enabled, native_rope_set_enabled, native_router_set_enabled)
     ARCHI_FWD_EACH(kernels_, archi::kernels, ple_artifact_consts, ple_set_native_bf16, ple_set_native_postops, rope_scaling_invalid, rope_scaling_set, shared_expert_set_native_bf16)
+    ARCHI_FWD_EACH(kernels_, archi::kernels, loop_runtime_init, loop_runtime_active, loop_runtime_config, loop_runtime_weights)   // Wave 5b: the Adaptive Looped Core registry
     ARCHI_FWD_EACH(platform_, archi::platform, make_free_ram, under_wsl)
     ARCHI_FWD_EACH(prefill_, archi::prefill, experts_path, set_cpu_share)
     ARCHI_FWD_EACH(program_batch_groups_, archi::program::batch_groups, resolve, serial_what)

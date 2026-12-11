@@ -1,6 +1,6 @@
 // Origin: own (ArcHitecture)
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
 //
 // own/q4/runtime/serve_protocol_b70.hpp (Q4 overlay: + BIAS_CTX, bias_ctx_pen, INFO bias_ctx) - ArcHitecture M7-1 (B5): the `--serve` line protocol's request parsing and the
 // server's fixed-format reply lines.  Header only, C++20, no engine types.
@@ -382,10 +382,12 @@ struct InfoFields {
     const char* mtp = "off";   ///< Wave 4a: the MTP draft layer's source: embedded (the body GGUF's blk.40) | external | off
     int batch_mtp = 0;         ///< Wave 3c: 1 when each batch slot also verifies its own drafter's proposals
     int top_nsigma = 1;        ///< Top-n-sigma sampling is supported (a request's top_nsigma=F key)
+    const char* loop_mode = "off";   ///< Wave 5b: the effective Adaptive Looped Core mode (off | auto | fixed)
+    int loop_passes = 1;             ///< Wave 5b: the effective most passes of the Core (1 while the loop is off)
 };
 
 inline std::string format_info(const InfoFields& f) {
-    return detail::fmt("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
+    std::string base = detail::fmt("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld spec=%d "
                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                        "spec_min_p=%.2f spec_window=%s conversation_cache_mib=%lld conversation_cache_slots=%d "
                        "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld tail_role_token=%lld "
@@ -397,6 +399,12 @@ inline std::string format_info(const InfoFields& f) {
                        f.conversation_cache_min_tokens, f.tail_role_token, f.vram_elastic, f.batch_slots, f.batch_groups,
                        f.slot_cache, f.rt_ctl, f.bias_def, f.bias_ctx, f.cvec_loaded, f.experts_ram, f.igc_workaround, f.engine, f.mtp,
                        f.batch_mtp, f.top_nsigma);
+    // Wave 5b: appended only while the loop is on, so the line stays byte-identical to stock when it is off.
+    if (f.loop_mode != nullptr && std::strcmp(f.loop_mode, "off") != 0) {
+        base.pop_back();   // the '\n'
+        base += detail::fmt(" loop_mode=%s loop_passes=%d\n", f.loop_mode, f.loop_passes);
+    }
+    return base;
 }
 
 /// "VRAM reserve_mib=... prompt_chunk=...\n", the answer to a VRAM command.

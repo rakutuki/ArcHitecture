@@ -2780,6 +2780,16 @@ inline int handle_gen_request(BindT& b) {
             done_fields.offloaded = req_offload;
             std::fputs(archi_own::serve_proto::format_done_line(done_fields).c_str(), stdout);
             std::fflush(stdout);
+            if (archi::kernels::loop_runtime_active()) {
+                const auto ls = archi::kernels::loop_runtime_stats();
+                std::fprintf(stderr,
+                             "architec loop_stats: tokens=%llu p1=%llu p2=%llu p3=%llu mean_passes=%.4f windows=%llu\n",
+                             (unsigned long long) ls.tokens, (unsigned long long) ls.p1,
+                             (unsigned long long) ls.p2, (unsigned long long) ls.p3,
+                             ls.tokens > 0 ? (double) ls.passes_sum / (double) ls.tokens : 0.0,
+                             (unsigned long long) ls.windows);
+                std::fflush(stderr);
+            }
             if (!finish_staged()) {
                 std::fputs(archi_own::serve_proto::format_err("saving a conversation checkpoint failed").c_str(), stdout);
                 return 1;

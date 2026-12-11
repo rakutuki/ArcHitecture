@@ -1,4 +1,5 @@
 // Origin: own (ArcHitecture)
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-License-Identifier: MIT
 // Q4 derivative of own/runtime/cli_options_b70.hpp for Qwen4-35B-A3B (n_embd 2048, hc 4, hc_lr 256, 256 experts / top-8, 40 layers = 30 GDN + 10 QSA,
 // 16 query heads / 2 KV heads x 256, GDN 16/32 x 128).  Only the includes, the geometry and the Q4 wiring differ; see own/q4/tools/derive_b3.py.
@@ -21,6 +22,7 @@
 
 #include "serve_protocol_b70.hpp"
 #include "../../runtime/env_b70.hpp"
+#include "../weights/loop_sidecar_q4.hpp"
 
 #include <algorithm>
 #include <array>
@@ -402,6 +404,17 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// Wave 5b: Adaptive Looped execution of the Core segment (L12..27).  Disabled (0 B, 0-ULP stock path) while
+    /// loop_adapter is empty; see own/q4/weights/loop_sidecar_q4.hpp for the semantics and the kill-switches.
+    std::string loop_adapter;               ///< --loop-adapter PATH (loop_sidecar.safetensors or its directory)
+    std::string loop_mode = "auto";         ///< --loop-mode off|auto|fixed (effective off while loop_adapter is empty)
+    int loop_passes = 3;                    ///< --loop-passes 1|2|3
+    float loop_tau_p1 = 2.536153f;          ///< --loop-tau-p1
+    float loop_tau_p2 = 2.607781f;          ///< --loop-tau-p2
+    std::string loop_cache_mode = "commit_p1";   ///< --loop-cache-mode commit_p1|isolated
+    std::string loop_prefill = "same";      ///< --loop-prefill same|off
+    float loopcd_omega = 0.0f;              ///< --loopcd-omega (0 = LoopCD-Hidden disabled)
+    std::string loopcd_ref = "first";       ///< --loopcd-ref first|prev
 };
 
 inline void print_usage(std::FILE* out = stderr) {
@@ -543,6 +556,19 @@ inline void print_usage(std::FILE* out = stderr) {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|shared|single:L  per-layer directions (default), shared first layer, or layer L\n"
+                 "  --loop-adapter PATH  Adaptive Looped Core (L12..27): loop_sidecar.safetensors or its directory\n"
+                 "                       (sibling loop_sidecar.json is read; default: disabled, 0 B, stock path)\n"
+                 "  --loop-mode off|auto|fixed  off = T=1 bypass, auto = adaptive early exit (default once an adapter\n"
+                 "                       is given), fixed = always --loop-passes\n"
+                 "  --loop-passes N      the most passes, 1..3 (default 3)\n"
+                 "  --loop-tau-p1 F      auto: pass-1 early-exit threshold (default 2.536153)\n"
+                 "  --loop-tau-p2 F      auto: pass-2 early-exit threshold (default 2.607781)\n"
+                 "  --loop-cache-mode commit_p1|isolated  commit_p1 (default) keeps the pass-0 state: 1x cache\n"
+                 "  --loop-prefill same|off  loop during the prompt prefill too (same, default) or not (off)\n"
+                 "  --loopcd-omega F     LoopCD-Hidden weight at the Core exit (default 0 = off)\n"
+                 "  --loopcd-ref first|prev  LoopCD reference pass (default first)\n"
+                 "                       env: ARCHITEC_DISABLE_LOOP=1, ARCHITEC_DISABLE_LOOP_FUSION=1,\n"
+                 "                       ARCHITEC_DISABLE_LOOP_ADAPTIVE=1\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -1073,6 +1099,58 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             else if (d == "shared") o.cvec_single = -2;
             else if (d.rfind("single:", 0) == 0) o.cvec_single = (int) std::strtol(d.c_str() + 7, nullptr, 10);
             else return fail("--cvec-dir: per-layer, shared, or single:L, got '" + d + "'");
+        }
+        else if (a == "--loop-adapter") {
+            o.loop_adapter = next("--loop-adapter");
+            if (missing) return missing_error();
+            if (o.loop_adapter.empty()) return fail("--loop-adapter: a path is required");
+        }
+        else if (a == "--loop-mode") {
+            const std::string m = next("--loop-mode");
+            if (missing) return missing_error();
+            archi_own::q4_loop::LoopMode lm;
+            if (!archi_own::q4_loop::parse_loop_mode(m, lm)) return fail("--loop-mode: off, auto or fixed, got '" + m + "'");
+            o.loop_mode = m;
+        }
+        else if (a == "--loop-passes") {
+            const char* v = next("--loop-passes");
+            if (missing) return missing_error();
+            char* end = nullptr;
+            const long n = std::strtol(v, &end, 10);
+            if (end == v || *end != '\0' || n < 1 || n > 3) return fail(std::string("--loop-passes: 1, 2 or 3, got '") + v + "'");
+            o.loop_passes = (int) n;
+        }
+        else if (a == "--loop-tau-p1" || a == "--loop-tau-p2" || a == "--loopcd-omega") {
+            const char* v = next(a == "--loop-tau-p1" ? "--loop-tau-p1" : a == "--loop-tau-p2" ? "--loop-tau-p2" : "--loopcd-omega");
+            if (missing) return missing_error();
+            char* end = nullptr;
+            const float f = std::strtof(v, &end);
+            if (end == v || *end != '\0' || !std::isfinite(f)) return fail(a + ": a finite number, got '" + v + "'");
+            if (a != "--loopcd-omega" && (f < 0.0f || f > 4.0f)) return fail(a + ": a threshold in [0, 4], got '" + v + "'");
+            if (a == "--loop-tau-p1") o.loop_tau_p1 = f;
+            else if (a == "--loop-tau-p2") o.loop_tau_p2 = f;
+            else o.loopcd_omega = f;
+        }
+        else if (a == "--loop-cache-mode") {
+            const std::string m = next("--loop-cache-mode");
+            if (missing) return missing_error();
+            archi_own::q4_loop::LoopCacheMode cm;
+            if (!archi_own::q4_loop::parse_loop_cache_mode(m, cm)) return fail("--loop-cache-mode: commit_p1 or isolated, got '" + m + "'");
+            o.loop_cache_mode = m;
+        }
+        else if (a == "--loop-prefill") {
+            const std::string m = next("--loop-prefill");
+            if (missing) return missing_error();
+            archi_own::q4_loop::LoopPrefillMode pm;
+            if (!archi_own::q4_loop::parse_loop_prefill_mode(m, pm)) return fail("--loop-prefill: same or off, got '" + m + "'");
+            o.loop_prefill = m;
+        }
+        else if (a == "--loopcd-ref") {
+            const std::string m = next("--loopcd-ref");
+            if (missing) return missing_error();
+            archi_own::q4_loop::LoopCdRef rf;
+            if (!archi_own::q4_loop::parse_loop_cd_ref(m, rf)) return fail("--loopcd-ref: first or prev, got '" + m + "'");
+            o.loopcd_ref = m;
         }
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
