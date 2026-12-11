@@ -111,7 +111,7 @@ struct LoopState {
     static constexpr int kCoreBegin = 12, kCoreEnd = 28;   ///< Core segment of Qwen4 (Prelude 0..11, Coda 28..39)
     static constexpr int kMixers = 4;             ///< QSA layers 15, 19, 23, 27
     static constexpr int kSpans = 8;              ///< slot runs of a window
-    static constexpr int kWinBlocks = 3;          ///< idx rows a window can touch (kLoopMaxSnapBlocks)
+    static constexpr int kWinBlocks = 4;          ///< idx rows a window can touch (kLoopMaxSnapBlocks)
     static constexpr int kTokBlocks = 2;          ///< idx rows one token can touch (its block and the spare)
     enum Seg { kWhole = 0, kP0 = 1, kP1 = 2, kP2 = 3, kCodaFast = 4, kCodaCommit = 5 };
 

@@ -104,6 +104,10 @@ enum ControlId : int {
     IDC_EDT_CV_SCALE    = 1212,
     IDC_CMB_CV_MODE     = 1213,
     IDC_CMB_CV_DIR      = 1214,
+    IDC_CHK_LOOP_EN     = 1215,
+    IDC_CMB_LOOP_MODE   = 1216,
+    IDC_EDT_LOOP_ADAPTER = 1217,
+    IDC_BTN_BROWSE_LOOP = 1218,
 
     // Tab 3: Environment & Build
     IDC_EDT_ENV_DETAIL  = 1301,
@@ -404,6 +408,10 @@ private:
     HWND lbl_cv_dir_ = nullptr;
     HWND cmb_cv_dir_ = nullptr;
     HWND lbl_cv_desc_ = nullptr;
+    HWND chk_loop_en_ = nullptr;
+    HWND cmb_loop_mode_ = nullptr;
+    HWND edt_loop_adapter_ = nullptr;
+    HWND btn_loop_browse_ = nullptr;
 
     // Tab 3: Environment & Build
     HWND lbl_env_summary_ = nullptr;
@@ -777,6 +785,15 @@ private:
         lbl_cv_desc_       = make_card_label(L"通常版モデル（UD-IQ4_XS / GSQ-RCO-IQ3_S）でシンプル設定が有効です。Control Vector により通常版のまま挙動調整できます。その他はカスタムGGUFを指定してください。",
                                              &tab_adv_ctrls_);
 
+        chk_loop_en_       = make_check(L"Adaptive Loop (Qwen4)", IDC_CHK_LOOP_EN, &tab_adv_ctrls_);
+        cmb_loop_mode_     = make_combo(CBS_DROPDOWNLIST, IDC_CMB_LOOP_MODE, &tab_adv_ctrls_);
+        ::SendMessageW(cmb_loop_mode_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"auto"));
+        ::SendMessageW(cmb_loop_mode_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"fixed (T=3)"));
+        ::SendMessageW(cmb_loop_mode_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"fixed (T=2)"));
+        ::SendMessageW(cmb_loop_mode_, CB_SETCURSEL, 0, 0);
+        edt_loop_adapter_  = make_edit(L"", 0, IDC_EDT_LOOP_ADAPTER, &tab_adv_ctrls_);
+        btn_loop_browse_   = make_owner_btn(L"参照...", IDC_BTN_BROWSE_LOOP, &tab_adv_ctrls_);
+
         // ========= Tab 3: Environment & Build =========
         lbl_env_summary_ = make_card_label(L"環境診断: 確認中...", &tab_env_ctrls_, font_bold_);
         edt_env_detail_  = make_edit(L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
@@ -911,7 +928,10 @@ private:
             move(edt_log_, ix, cy, iw, std::max(dp(90), y + log_card_h - cy - dp(10)));
         } else if (active_tab_ == 1) {
             // === Tab 2: Advanced ===
-            const int c1_h = card_hdr + row_h * 3 + gap * 2 + dp(16);
+            // Compact vertical rhythm (gap2 / cgap) keeps all 4 cards inside the dp(640) minimum window height.
+            const int gap2 = dp(4);
+            const int cgap = dp(6);
+            const int c1_h = card_hdr + row_h * 3 + gap2 * 2 + dp(10);
             sections_.push_back({{pad, y, pad + cw, y + c1_h}, L"モデル格納フォルダ・設定プロファイル管理"});
             int cy = y + card_hdr + dp(4);
             move(lbl_models_root_, ix, cy + dp(3), dp(164), row_h);
@@ -919,40 +939,40 @@ private:
             move(btn_models_dir_,  ix + iw - dp(242), cy, dp(116), row_h);
             move(btn_browse_pack_, ix + iw - dp(120), cy, dp(120), row_h);
 
-            cy += row_h + gap;
+            cy += row_h + gap2;
             move(lbl_profile_,   ix, cy + dp(3), dp(124), row_h);
             move(cmb_profile_,   ix + dp(128), cy, iw - dp(476), dp(200));
             move(btn_open_cfg_,  ix + iw - dp(342), cy, dp(104), row_h);
             move(btn_save_user_, ix + iw - dp(232), cy, dp(130), row_h);
             move(btn_save_as_,   ix + iw - dp(96),  cy, dp(96),  row_h);
 
-            cy += row_h + gap;
+            cy += row_h + gap2;
             move(lbl_save_note_, ix, cy + dp(2), iw, row_h);
-            y += c1_h + dp(10);
+            y += c1_h + cgap;
 
             // Card 2: Language Guard details
-            const int c2_h = card_hdr + row_h * 2 + gap + dp(14);
+            const int c2_h = card_hdr + row_h * 2 + gap2 + dp(10);
             sections_.push_back({{pad, y, pad + cw, y + c2_h}, L"日本語出力ガード詳細"});
             cy = y + card_hdr + dp(4);
             move(lbl_lg_mode_, ix, cy + dp(3), dp(188), row_h);
             move(cmb_lg_mode_, ix + dp(192), cy, dp(310), dp(140));
-            cy += row_h + gap;
+            cy += row_h + gap2;
             move(lbl_lg_desc_, ix, cy + dp(2), iw, row_h);
-            y += c2_h + dp(10);
+            y += c2_h + cgap;
 
             // Card 3: Control Vector ON/OFF & details (all in Advanced tab)
-            const int c3_h = card_hdr + row_h * 5 + gap * 4 + dp(18);
+            const int c3_h = card_hdr + row_h * 5 + gap2 * 4 + dp(10);
             sections_.push_back({{pad, y, pad + cw, y + c3_h}, L"Control Vector ステアリング（既定 OFF）"});
             cy = y + card_hdr + dp(4);
             move(chk_cv_en_, ix, cy, dp(288), row_h);
             move(lbl_cv_model_info_, ix + dp(296), cy + dp(3), iw - dp(296), row_h);
-            cy += row_h + gap;
+            cy += row_h + gap2;
             move(chk_cv_preset_, ix, cy, iw, row_h);
-            cy += row_h + gap;
+            cy += row_h + gap2;
             move(lbl_cv_path_, ix, cy + dp(3), dp(110), row_h);
             move(edt_cv_path_, ix + dp(114), cy, iw - dp(194), row_h);
             move(btn_cv_browse_, ix + iw - dp(74), cy, dp(74), row_h);
-            cy += row_h + gap;
+            cy += row_h + gap2;
             int x = ix;
             move(lbl_cv_scale_, x, cy + dp(3), dp(112), row_h); x += dp(116);
             move(edt_cv_scale_, x, cy, dp(76), row_h); x += dp(88);
@@ -960,8 +980,18 @@ private:
             move(cmb_cv_mode_,  x, cy, dp(184), dp(140)); x += dp(196);
             move(lbl_cv_dir_,   x, cy + dp(3), dp(54), row_h); x += dp(58);
             move(cmb_cv_dir_,   x, cy, std::max(dp(140), ix + iw - x), dp(140));
-            cy += row_h + gap;
+            cy += row_h + gap2;
             move(lbl_cv_desc_, ix, cy + dp(2), iw, row_h);
+            y += c3_h + cgap;
+
+            // Card 4: Adaptive Looped (Qwen4) - single compact row
+            const int c4_h = card_hdr + row_h + dp(10);
+            sections_.push_back({{pad, y, pad + cw, y + c4_h}, L"Adaptive Looped（Qwen4 専用・既定 OFF）"});
+            cy = y + card_hdr + dp(4);
+            move(chk_loop_en_, ix, cy, dp(196), row_h);
+            move(cmb_loop_mode_, ix + dp(204), cy, dp(132), dp(140));
+            move(edt_loop_adapter_, ix + dp(344), cy, iw - dp(344) - dp(80), row_h);
+            move(btn_loop_browse_, ix + iw - dp(74), cy, dp(74), row_h);
         } else if (active_tab_ == 3) {
             // === Tab 4: Conversations ===
             const int c_h = std::max(dp(260), H - y - pad);
@@ -1116,6 +1146,12 @@ private:
         ::SendMessageW(cmb_cv_mode_, CB_SETCURSEL, cfg_.cvec_mode == "add" ? 1 : 0, 0);
         ::SendMessageW(cmb_cv_dir_, CB_SETCURSEL, cfg_.cvec_dir == "shared" ? 1 : 0, 0);
 
+        ::SendMessageW(chk_loop_en_, BM_SETCHECK,
+                       (!cfg_.loop_adapter.empty() && normalize_loop_mode(cfg_.loop_mode) != "off") ? BST_CHECKED : BST_UNCHECKED, 0);
+        ::SendMessageW(cmb_loop_mode_, CB_SETCURSEL,
+                       normalize_loop_mode(cfg_.loop_mode) == "fixed" ? (cfg_.loop_passes == 2 ? 2 : 1) : 0, 0);
+        set_ctrl_text(edt_loop_adapter_, utf8_to_wide(cfg_.loop_adapter));
+
         update_cvec_preset_display();
         update_option_enable_state();
     }
@@ -1126,6 +1162,15 @@ private:
         try { cfg_.max_context = std::stoi(wide_to_utf8(get_ctrl_text(cmb_ctx_))); } catch (...) {}
         // keepwarm_s is intentionally hidden from UI and kept safely at internal value (default 25s)
         if (cfg_.keepwarm_s <= 0.0 || cfg_.keepwarm_s > 45.0) cfg_.keepwarm_s = 25.0;
+
+        // Adaptive Loop: read before the pack sync so sync_pack_companions can force it off for non-Qwen4 packs.
+        cfg_.loop_adapter = wide_to_utf8(get_ctrl_text(edt_loop_adapter_));
+        {
+            const bool loop_on = (::SendMessageW(chk_loop_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            const int lm = static_cast<int>(::SendMessageW(cmb_loop_mode_, CB_GETCURSEL, 0, 0));
+            cfg_.loop_mode = !loop_on ? "off" : (lm >= 1 ? "fixed" : "auto");
+            cfg_.loop_passes = (lm == 2) ? 2 : 3;
+        }
 
         int pidx = static_cast<int>(::SendMessageW(cmb_pack_, CB_GETCURSEL, 0, 0));
         if (pidx >= 0 && static_cast<size_t>(pidx) < packs_.size()) {
@@ -1269,6 +1314,21 @@ private:
         ::EnableWindow(cmb_cv_mode_, custom_enabled);
         ::EnableWindow(cmb_cv_dir_, custom_enabled);
 
+        // Adaptive Looped: Qwen4 packs only; non-Qwen4 forces it off so architec.exe never receives --loop-adapter.
+        {
+            const bool qwen4 = classify_model_pack(fs::path(utf8_to_wide(cfg_.pack_dir)), cfg_.native_gguf).kind ==
+                               ModelPackKind::Qwen4_35B;
+            if (!qwen4) {
+                cfg_.loop_mode = "off";
+                ::SendMessageW(chk_loop_en_, BM_SETCHECK, BST_UNCHECKED, 0);
+            }
+            const bool loop_on = (::SendMessageW(chk_loop_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ::EnableWindow(chk_loop_en_, idle && qwen4);
+            ::EnableWindow(cmb_loop_mode_, idle && qwen4 && loop_on);
+            ::EnableWindow(edt_loop_adapter_, idle && qwen4 && loop_on);
+            ::EnableWindow(btn_loop_browse_, idle && qwen4 && loop_on);
+        }
+
         // Build tab controls
         ::EnableWindow(cmb_preset_, idle);
         ::EnableWindow(chk_auto_start_, idle);
@@ -1371,7 +1431,8 @@ private:
         set_ctrl_text(lbl_env_summary_,
                       L"Engine=" + eng_tag + L" | Vision=" + (env_.has_vision_exe ? L"OK" : L"未検出") +
                           L" | .venv=" + (env_.has_venv_python ? L"OK" : L"未検出") +
-                          L" | Serve=" + srv_tag + L" | Pack=" + pack_tag + L" | GGUF=" + gguf_tag);
+                          L" | Serve=" + srv_tag + L" | Pack=" + pack_tag + L" | GGUF=" + gguf_tag +
+                          L" | Loop=" + (env_.has_loop_adapter ? L"OK" : L"-"));
 
         std::wstring detail;
         detail += L"Engine      : " + (env_.has_engine_exe ? env_.engine_exe.wstring() : L"未検出 (" + utf8_to_wide(cfg_.exe) + L")") + L"\r\n";
@@ -1383,6 +1444,7 @@ private:
         detail += L"Model Pack  : " + (env_.has_model_pack ? env_.model_pack_path.wstring() : L"未検出 (" + utf8_to_wide(cfg_.pack_dir) + L")") + L"\r\n";
         detail += L"Native GGUF : " + (env_.has_native_gguf ? env_.native_gguf_path.wstring() : (cfg_.native_gguf.empty() ? L"-" : L"未検出")) + L"\r\n";
         detail += L"Model Class : " + utf8_to_wide(cvec_preset_.model_label) + L"\r\n";
+        detail += L"Loop Adapter: " + (env_.has_loop_adapter ? utf8_to_wide(env_.loop_adapter_path) : std::wstring(L"未配置 (任意)")) + L"\r\n";
         detail += L"Default CVec: " + (cvec_preset_.has_default_gguf ? cvec_preset_.default_gguf_path.wstring() : L"未配置 / 対象外") + L"\r\n";
         detail += L"Active Cfg  : " + (cfg_.config_path.empty() ? L"(未保存)" : utf8_to_wide(cfg_.config_path)) + L"\r\n";
         detail += L"oneAPI      : " + (env_.has_oneapi_setvars ? env_.oneapi_setvars.wstring() : L"未検出") + L"\r\n";
@@ -1571,6 +1633,12 @@ private:
             return;
         }
 
+        if (!validate_loop_adapter_for_pack(eff_cfg, verr, root_dir_)) {
+            ::MessageBoxW(hwnd_, utf8_to_wide(verr).c_str(), L"Adaptive Loop 設定確認", MB_OK | MB_ICONWARNING);
+            switch_tab(1);
+            return;
+        }
+
         // Guard against duplicate server already listening on target port
         HealthSnapshot existing = poll_server_health(eff_cfg.host, eff_cfg.port, 400);
         if (existing.reachable) {
@@ -1654,7 +1722,10 @@ private:
                       L" | ステアリング=" + (eff_cfg.cvec_enabled
                                                 ? (L"ON (" + fs::path(utf8_to_wide(eff_cfg.cvec_path)).filename().wstring() +
                                                    L", scale=" + utf8_to_wide(format_double_compact(eff_cfg.cvec_scale)) + L")")
-                                                : L"OFF"));
+                                                : L"OFF") +
+                      L" | Loop=" + ((!eff_cfg.loop_adapter.empty() && normalize_loop_mode(eff_cfg.loop_mode) != "off")
+                                         ? utf8_to_wide(normalize_loop_mode(eff_cfg.loop_mode))
+                                         : std::wstring(L"OFF")));
         ::SetTimer(hwnd_, TIMER_TAIL_LOG, 350, nullptr);
         start_health_poller(eff_cfg.host, eff_cfg.port);
         update_option_enable_state();
@@ -2360,6 +2431,22 @@ private:
                     case IDC_BTN_SAVE_AS:   on_save_config(true); break;
                     case IDC_BTN_BROWSE_CV:
                         on_browse_file(edt_cv_path_, L"GGUF Control Vector (*.gguf)\0*.gguf\0All Files (*.*)\0*.*\0");
+                        break;
+                    case IDC_BTN_BROWSE_LOOP:
+                        on_browse_file(edt_loop_adapter_, L"Loop sidecar (*.safetensors)\0*.safetensors\0All Files (*.*)\0*.*\0");
+                        sync_config_from_ui(false);
+                        break;
+                    case IDC_CHK_LOOP_EN:
+                        sync_config_from_ui(false);
+                        if (cfg_.loop_adapter.empty() && env_.has_loop_adapter &&
+                            ::SendMessageW(chk_loop_en_, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                            set_ctrl_text(edt_loop_adapter_, utf8_to_wide(env_.loop_adapter_path));
+                            sync_config_from_ui(false);
+                        }
+                        update_option_enable_state();
+                        break;
+                    case IDC_CMB_LOOP_MODE:
+                        if (code == CBN_SELCHANGE) sync_config_from_ui(false);
                         break;
                     case IDC_CMB_LG_MODE:
                         if (code == CBN_SELCHANGE) {

@@ -1660,6 +1660,137 @@ void test_v140_arc_b_gpu_presets() {
     CHECK(resolve_onboarding_model_id("auto", 64.0, 32.0) == "ud-iq4-xs");
 }
 
+void test_wave5b_loop_adapter() {
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path() / L"archi_launcher_test_w5b_loop";
+    fs::remove_all(tmp, ec);
+    const fs::path q4 = tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_q4_k_xl";
+    const fs::path q38 = tmp / L"models" / L"packs" / L"ud_iq4_xs";
+    fs::create_directories(q4, ec);
+    fs::create_directories(q38, ec);
+    for (const auto& d : {q4, q38}) {
+        std::ofstream(d / L"dense.bin") << "d";
+        std::ofstream(d / L"experts.bin") << "e";
+    }
+    const fs::path sidecar_dir = tmp / L"loop";
+    fs::create_directories(sidecar_dir, ec);
+    const fs::path sidecar = sidecar_dir / L"loop_sidecar.safetensors";
+    const std::string side_u8 = wide_to_utf8(sidecar.wstring());
+
+    // --- JSON round-trip: absent flags leave a legacy config untouched; adapter alone defaults to auto
+    LauncherConfig legacy;
+    CHECK(load_config_from_json_string(R"({"args": ["--pack", "p", "--kv", "int8"]})", legacy));
+    CHECK(legacy.loop_adapter.empty() && legacy.loop_mode == "off" && legacy.loop_passes == 3);
+    JsonValue lj = apply_config_to_json(legacy);
+    CHECK(get_arg_flag(*lj.find("args"), "--loop-adapter").empty());
+    CHECK(get_arg_flag(*lj.find("args"), "--loop-mode").empty());
+
+    LauncherConfig a;
+    CHECK(load_config_from_json_string(R"({"args": ["--pack", "p", "--loop-adapter", "x/loop_sidecar.safetensors"]})", a));
+    CHECK(a.loop_adapter == "x/loop_sidecar.safetensors" && a.loop_mode == "auto" && a.loop_passes == 3);
+    LauncherConfig b;
+    CHECK(load_config_from_json_string(
+        R"({"args": ["--loop-adapter", "y", "--loop-mode", "FIXED", "--loop-passes", "2", "--kv", "int8"]})", b));
+    CHECK(b.loop_mode == "fixed" && b.loop_passes == 2);
+    CHECK(normalize_loop_mode("bogus") == "off" && normalize_loop_mode("Auto") == "auto");
+
+    JsonValue bj = apply_config_to_json(b);
+    const JsonValue& bargs = *bj.find("args");
+    CHECK(get_arg_flag(bargs, "--loop-adapter") == "y");
+    CHECK(get_arg_flag(bargs, "--loop-mode") == "fixed");
+    CHECK(get_arg_flag(bargs, "--loop-passes") == "2");
+    CHECK(get_arg_flag(bargs, "--kv") == "int8");  // unrelated flags preserved
+    // passes back to 3 -> flag removed (engine default)
+    b.loop_passes = 3;
+    CHECK(get_arg_flag(*apply_config_to_json(b).find("args"), "--loop-passes").empty());
+    // mode off / adapter cleared -> every loop flag removed
+    b.loop_mode = "off";
+    JsonValue off_json = apply_config_to_json(b);
+    CHECK(get_arg_flag(*off_json.find("args"), "--loop-adapter").empty());
+    CHECK(get_arg_flag(*off_json.find("args"), "--loop-mode").empty());
+    b.loop_mode = "auto";
+    b.loop_adapter.clear();
+    CHECK(get_arg_flag(*apply_config_to_json(b).find("args"), "--loop-mode").empty());
+    // remove_arg_flag edge cases
+    JsonValue arr = JsonValue::make_array();
+    arr.aval.push_back(JsonValue::make_string("--a"));
+    arr.aval.push_back(JsonValue::make_string("1"));
+    arr.aval.push_back(JsonValue::make_string("--b"));
+    remove_arg_flag(arr, "--b");  // trailing flag without value
+    CHECK(arr.aval.size() == 2);
+    remove_arg_flag(arr, "--missing");
+    remove_arg_flag(arr, "--a");
+    CHECK(arr.aval.empty());
+
+    // --- validate_loop_adapter_for_pack
+    LauncherConfig v;
+    v.pack_dir = wide_to_utf8(q4.wstring());
+    v.loop_adapter = side_u8;
+    v.loop_mode = "off";
+    std::string err;
+    CHECK(validate_loop_adapter_for_pack(v, err));  // disabled always passes
+    v.loop_mode = "auto";
+    CHECK(!validate_loop_adapter_for_pack(v, err) && err.find("not found") != std::string::npos);  // missing file
+    {
+        std::ofstream(sidecar, std::ios::binary) << "x";
+        CHECK(validate_loop_adapter_for_pack(v, err));  // file
+        v.loop_adapter = wide_to_utf8(sidecar_dir.wstring());
+        CHECK(validate_loop_adapter_for_pack(v, err));  // directory containing loop_sidecar.safetensors
+        v.pack_dir = wide_to_utf8(q38.wstring());
+        err.clear();
+        CHECK(!validate_loop_adapter_for_pack(v, err) && err.find("Qwen4") != std::string::npos);  // non-Qwen4
+    }
+
+    // --- sync_pack_companions: leaving Qwen4 turns the loop off; Qwen4 keeps it
+    LauncherConfig s;
+    s.cwd = wide_to_utf8(tmp.wstring());
+    s.pack_dir = wide_to_utf8(q4.wstring());
+    s.loop_adapter = side_u8;
+    s.loop_mode = "auto";
+    std::vector<std::string> notes;
+    sync_pack_companions(s, tmp, &notes);
+    CHECK(s.loop_mode == "auto");
+    s.pack_dir = wide_to_utf8(q38.wstring());
+    notes.clear();
+    CHECK(sync_pack_companions(s, tmp, &notes));
+    CHECK(s.loop_mode == "off");
+    CHECK(get_arg_flag(*apply_config_to_json(s).find("args"), "--loop-adapter").empty());
+
+    // --- env probing + prepare_model command
+    {
+        const fs::path envroot = tmp / L"envroot";
+        fs::create_directories(envroot / L"data" / L"models" / L"qwen4_35b_a3b_ud_q4_k_xl", ec);
+        EnvironmentStatus e0 = detect_environment(envroot, nullptr, false);
+        CHECK(!e0.has_loop_adapter && e0.loop_adapter_path.empty());
+        std::ofstream(envroot / L"data" / L"models" / L"qwen4_35b_a3b_ud_q4_k_xl" / L"loop_sidecar.safetensors") << "x";
+        EnvironmentStatus e1 = detect_environment(envroot, nullptr, false);
+        CHECK(e1.has_loop_adapter && e1.loop_adapter_path.find("loop_sidecar.safetensors") != std::string::npos);
+    }
+    {
+        EnvironmentStatus env;
+        env.python_exe = fs::path(L"C:\\Python 3\\python.exe");
+        const std::string base = build_prepare_model_command(env, tmp, "qwen4-35b-a3b");
+        CHECK(base.find("--loop-adapter") == std::string::npos);
+        const std::string withl = build_prepare_model_command(env, tmp, "qwen4-35b-a3b", false, true);
+        CHECK(withl == base + " --loop-adapter");
+        CHECK(build_prepare_model_command(env, tmp, "gyro-m", false, true).find("--loop-adapter") == std::string::npos);
+    }
+
+    // --- metrics: parse + live summary
+    HealthSnapshot hs;
+    CHECK(parse_metrics_json(R"({"engine": {"expert_slots": 8, "loop_mode": "auto", "loop_passes": 3}})", hs));
+    CHECK(hs.loop_mode == "auto" && hs.loop_passes == 3);
+    CHECK(format_live_metrics_summary(hs, "p").find(" | Loop: auto(3P)") != std::string::npos);
+    HealthSnapshot hs_off;
+    CHECK(parse_metrics_json(R"({"engine": {"expert_slots": 8, "loop_mode": "off", "loop_passes": 0}})", hs_off));
+    CHECK(format_live_metrics_summary(hs_off, "p").find("Loop:") == std::string::npos);
+    HealthSnapshot hs_none;
+    CHECK(parse_metrics_json(R"({"engine": {"expert_slots": 8}})", hs_none));
+    CHECK(hs_none.loop_mode.empty() && format_live_metrics_summary(hs_none, "p").find("Loop:") == std::string::npos);
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     test_json_roundtrip_and_unknown_preservation();
     test_cli_generation_and_quoting();
@@ -1680,6 +1811,7 @@ int main() {
     test_c2_prepare_model_command_and_progress();
     test_v130_qwen4_pack_and_cvec_gguf_validation();
     test_v140_arc_b_gpu_presets();
+    test_wave5b_loop_adapter();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

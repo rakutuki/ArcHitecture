@@ -131,6 +131,12 @@ MODEL_CATALOG = {
         "mmproj_rel": "mmproj-BF16.gguf",
         "mmproj_size": 902822144,
         "mmproj_q8_name": "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+        # optional Adaptive Looped sidecar (24 MB, Apache-2.0); stored next to the model shards, off unless --loop-adapter
+        "loop_adapter_repo": "rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B",
+        "loop_adapter_files": [
+            ("loop_sidecar.safetensors", 24908232),
+            ("loop_sidecar.json", 763),
+        ],
     },
 }
 
@@ -339,6 +345,9 @@ def paths(root, model=DEFAULT_MODEL):
     }
     for i, sp in enumerate(shards, 1):
         p["shard%d" % i] = sp
+    if "loop_adapter_repo" in spec:
+        p["loop_adapter"] = os.path.join(m, "loop_sidecar.safetensors")
+        p["loop_adapter_json"] = os.path.join(m, "loop_sidecar.json")
     return p
 
 
@@ -416,22 +425,39 @@ def _present(path, size):
     return os.path.isfile(path) and os.path.getsize(path) == size
 
 
-def status(root, vision=True, model=DEFAULT_MODEL):
+def _loop_items(spec, p):
+    """[(key, path, size)] of the optional Adaptive Looped sidecar files ([] when the model has none)."""
+    if "loop_adapter_files" not in spec:
+        return []
+    out = []
+    for name, size in spec["loop_adapter_files"]:
+        key = "loop_adapter" if name.endswith(".safetensors") else "loop_adapter_json"
+        out.append((key, p[key], size))
+    return out
+
+
+def status(root, vision=True, model=DEFAULT_MODEL, *, loop_adapter=False):
     spec = _spec(model)
     p = paths(root, model)
     items = [("shard%d" % i, p["shards"][i - 1], size) for i, (_, size) in enumerate(spec["shards"], 1)]
     if vision:
         items.append(("mmproj_bf16", p["mmproj_bf16"], mmproj_info(spec)[2]))
+    if loop_adapter:
+        items += _loop_items(spec, p)
     missing = [(k, path, size) for k, path, size in items if not _present(path, size)]
     return p, items, missing
 
 
-def space_report(root, missing, vision=True, model=DEFAULT_MODEL):
+def space_report(root, missing, vision=True, model=DEFAULT_MODEL, *, loop_adapter=False):
     """(free_bytes, download_bytes, total_needed_bytes) for the missing downloads plus the pack expansion."""
     probe = root
     while not os.path.isdir(probe) and os.path.dirname(probe) != probe:
         probe = os.path.dirname(probe)
     free = shutil.disk_usage(probe).free
+    if loop_adapter:  # make sure the sidecar files are counted even if `missing` came from status(loop_adapter=False)
+        known = {path for _, path, _ in missing}
+        missing = list(missing) + [(k, path, size) for k, path, size in _loop_items(_spec(model), paths(root, model))
+                                   if path not in known and not _present(path, size)]
     dl = sum(s for _, path, s in missing) - sum(
         os.path.getsize(path + ".part") for _, path, s in missing if os.path.isfile(path + ".part"))
     pack = _spec(model)["pack_estimate"]  # experts.bin ~ the expert tensors of the shards (upper bound)
@@ -462,7 +488,7 @@ def find_q4_engine(root):
     return "build/architec-q4.exe"
 
 
-def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None):
+def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False):
     rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
     gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
     mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None))
@@ -474,6 +500,8 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
     if gp and spec["engine_family"] == "qwen4-35b-a3b":
         max_ctx = gp["q4_max_context"]
         extra += ["--ple-io", gp["q4_ple_io"], "--mtp", gp["q4_mtp"], "--batch", gp["q4_batch"]]
+    if loop_adapter and "loop_adapter" in p:
+        extra += ["--loop-adapter", rel(p["loop_adapter"]), "--loop-mode", "auto"]
     spec_val = "5" if (gp and spec["engine_family"] == "qwen4-35b-a3b" and gp["q4_mtp"] != "off") else "4"
     cfg = {
         "exe": find_q4_engine(root) if spec["engine_family"] == "qwen4-35b-a3b" else find_engine(root),
@@ -529,13 +557,14 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
     return cfg
 
 
-def write_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None):
+def write_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False):
     gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
     mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None))
     p = paths(root, mid)
     os.makedirs(os.path.dirname(p["config"]), exist_ok=True)
     with open(p["config"], "w", encoding="utf-8", newline="\n") as f:
-        json.dump(make_config(root, vision, mid, vram_budget_mib, gpu_preset=gpu_preset), f, indent=2)
+        json.dump(make_config(root, vision, mid, vram_budget_mib, gpu_preset=gpu_preset,
+                             loop_adapter=loop_adapter), f, indent=2)
         f.write("\n")
     return p["config"]
 
@@ -570,6 +599,9 @@ def main(argv=None):
     ap.add_argument("--write-config-only", action="store_true")
     ap.add_argument("--vram-budget-mib", type=int, default=None, metavar="N",
                     help="append --vram-budget-mib N to the engine args of the generated config")
+    ap.add_argument("--loop-adapter", action="store_true",
+                    help="qwen4-35b-a3b only: also fetch the Adaptive Looped sidecar (24 MB, Apache-2.0) "
+                         "and enable it (--loop-adapter/--loop-mode auto) in the generated config")
     ap.add_argument("--hf-token", default=os.environ.get("HF_TOKEN"))
     a = ap.parse_args(argv)
     if a.list_models:
@@ -585,13 +617,18 @@ def main(argv=None):
     spec = MODEL_CATALOG[model]
     if a.model == "auto":
         print("auto -> %s" % model)
+    loop = bool(a.loop_adapter)
+    if loop and "loop_adapter_repo" not in spec:
+        print("note: --loop-adapter is only available for qwen4-35b-a3b; ignored for %s" % model)
+        loop = False
 
     if a.write_config_only:
-        print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset))
+        print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset,
+                                      loop_adapter=loop))
         return 0
 
-    p, items, missing = status(root, vision, model)
-    free, dl, need = space_report(root, missing, vision, model)
+    p, items, missing = status(root, vision, model, loop_adapter=loop)
+    free, dl, need = space_report(root, missing, vision, model, loop_adapter=loop)
     print("root: %s" % root)
     print("model: %s (%s)" % (model, spec["title"]))
     for k, path, size in items:
@@ -611,10 +648,13 @@ def main(argv=None):
         if vision:
             mm_repo, mm_rel, mm_size, _, _ = mmproj_info(spec)
             jobs.append((mm_repo, mm_rel, p["mmproj_bf16"], mm_size))
+        if loop:
+            for (name, size), (_, dest, _) in zip(spec["loop_adapter_files"], _loop_items(spec, p)):
+                jobs.append((spec["loop_adapter_repo"], name, dest, size))
         for repo, rel, dest, size in jobs:
             download("https://huggingface.co/%s/resolve/main/%s" % (repo, rel), dest, size, a.hf_token)
     else:
-        _, _, missing = status(root, vision, model)
+        _, _, missing = status(root, vision, model, loop_adapter=loop)
         if missing:
             print("ERROR: missing: %s" % ", ".join(k for k, _, _ in missing), file=sys.stderr)
             return 2
@@ -633,7 +673,7 @@ def main(argv=None):
     build_pack.write_initial_expert_profile(p["profile"], n_layers=spec["n_layers"], n_expert=spec["n_expert"])
     if vision:
         print("converting mmproj ...", build_pack.convert_mmproj_to_q8_0(p["mmproj_bf16"], p["mmproj_q8"]))
-    print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset))
+    print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset, loop_adapter=loop))
     return 0
 
 

@@ -118,7 +118,7 @@ void loop_gdn_step_norm_anchor_q4(const float* state_in, const float* h_anchor, 
 /// QSA indexer snapshot (Spec 4.3): live -> snap for the rows from b0 = (*step_pos_ptr) / idx_block, n_blocks of them (<= kMaxSnapBlocks
 /// for an n_tok <= 8 window of idx_block 4), plus idx_tail ((idx_block-1)*idx_dim floats) and idx_block_pos[0].  The BF16 mirror is
 /// copied when both bf16 pointers are non-null.  step_pos_ptr is DEVICE memory (read when the kernel runs): graph-capturable.
-constexpr int kLoopMaxSnapBlocks = 3;
+constexpr int kLoopMaxSnapBlocks = 4;
 void loop_qsa_idx_snap_q4(const float* idx_tail, const int32_t* idx_block_pos, const float* idx_pooled, const uint16_t* idx_pooled_bf16,
                           const int32_t* step_pos_ptr, int n_blocks, int idx_dim, int idx_block, int max_pooled_rows, float* snap_tail,
                           int32_t* snap_bpos, float* snap_pooled, uint16_t* snap_pooled_bf16, void* stream);

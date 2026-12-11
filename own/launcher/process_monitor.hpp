@@ -59,6 +59,9 @@ struct HealthSnapshot {
     bool conv_enabled = false;
     int64_t conv_count = 0;
     double conv_total_mib = 0.0;
+    // Adaptive Looped (Qwen4); empty / 0 when the engine does not report it
+    std::string loop_mode;
+    int64_t loop_passes = 0;
 };
 
 inline bool parse_health_json(std::string_view body, bool& loaded_out, std::string& status_out) {
@@ -78,6 +81,8 @@ inline bool parse_metrics_json(std::string_view body, HealthSnapshot& snap) {
         if (auto* v = eng->find("vram_free_mib")) snap.vram_free_mib = v->as_int(-1);
         if (auto* v = eng->find("model"); v && v->is_string()) snap.model_name = v->sval;
         if (auto* v = eng->find("max_context")) snap.max_context = v->as_int(0);
+        if (auto* v = eng->find("loop_mode"); v && v->is_string()) snap.loop_mode = v->sval;
+        if (auto* v = eng->find("loop_passes")) snap.loop_passes = v->as_int(0);
     }
     {
         const JsonValue* lat = j.find("latency_summary");
@@ -140,6 +145,9 @@ inline std::string format_live_metrics_summary(const HealthSnapshot& s, const st
     if (s.cvec_enabled) o += "ON(" + num(s.cvec_scale, 2) + ")";
     else o += "OFF";
     if (s.conv_enabled) o += " | 会話: " + std::to_string(s.conv_count) + "件 (" + num(s.conv_total_mib, 1) + "MiB)";
+    if (!s.loop_mode.empty() && s.loop_mode != "off") {
+        o += " | Loop: " + s.loop_mode + "(" + std::to_string(s.loop_passes) + "P)";
+    }
     return o;
 }
 

@@ -173,6 +173,10 @@ struct EnvironmentStatus {
     bool has_config_file = false;
     fs::path config_file;
 
+    // (3b) Adaptive Looped sidecar (Qwen4 only, optional)
+    bool has_loop_adapter = false;
+    std::string loop_adapter_path;
+
     // (4) Build toolchain
     bool has_source_tree = false;
     bool has_oneapi_setvars = false;
@@ -682,6 +686,21 @@ inline EnvironmentStatus detect_environment(
         }
     }
 
+    // (3b) Adaptive Looped sidecar: canonical Qwen4 pack dir, then sibling models/loop_adapter
+    {
+        const std::vector<fs::path> loop_cands = {
+            st.root_dir / L"data" / L"models" / L"qwen4_35b_a3b_ud_q4_k_xl" / L"loop_sidecar.safetensors",
+            st.root_dir / L"models" / L"loop_adapter" / L"loop_sidecar.safetensors",
+        };
+        for (const auto& lc : loop_cands) {
+            if (fs::is_regular_file(lc, ec)) {
+                st.has_loop_adapter = true;
+                st.loop_adapter_path = wide_to_utf8(lc.lexically_normal().wstring());
+                break;
+            }
+        }
+    }
+
     // (4) Build toolchain
     if (probe_system_toolchain) {
         st.oneapi_setvars = detect_oneapi_setvars();
@@ -874,7 +893,8 @@ inline bool query_free_disk_gib(const fs::path& dir, double& free_gib_out) {
 // "<python>" "<root>/tools/prepare_model.py" --root "<root>" --model <id> [--no-vision]  (UTF-8, safely quoted).
 // python: <root>\.venv\Scripts\python.exe -> env.python_exe -> "python". Unknown model ids yield "".
 inline std::string build_prepare_model_command(const EnvironmentStatus& env, const fs::path& root,
-                                               const std::string& model_id, bool no_vision = false) {
+                                               const std::string& model_id, bool no_vision = false,
+                                               bool with_loop_adapter = false) {
     if (!is_known_onboarding_model_id(model_id)) return {};
     std::error_code ec;
     std::wstring py = L"python";
@@ -887,6 +907,7 @@ inline std::string build_prepare_model_command(const EnvironmentStatus& env, con
     std::vector<std::wstring> argv = {py, (root / L"tools" / L"prepare_model.py").wstring(), L"--root", root.wstring(),
                                       L"--model", utf8_to_wide(model_id)};
     if (no_vision) argv.push_back(L"--no-vision");
+    if (with_loop_adapter && model_id == "qwen4-35b-a3b") argv.push_back(L"--loop-adapter");
     return wide_to_utf8(join_win_cmdline(argv));
 }
 

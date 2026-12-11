@@ -1075,3 +1075,104 @@ def test_arc_b_gpu_presets_and_vram_auto(tmp_path, capsys, alias, canon, budget,
     assert pm.main(["--list-gpu-presets"]) == 0
     out = capsys.readouterr().out
     assert "b570-10gb" in out and "pro-b70-32gb" in out
+
+
+# ---------------------------------------------------------------- Wave 5b: Adaptive Looped sidecar (--loop-adapter)
+LOOP_SIZES = [24908232, 763]
+
+
+def test_loop_adapter_paths_only_for_qwen4(tmp_path):
+    r = str(tmp_path)
+    p = pm.paths(r, Q4)
+    assert p["loop_adapter"] == os.path.join(p["models"], "loop_sidecar.safetensors")
+    assert p["loop_adapter_json"] == os.path.join(p["models"], "loop_sidecar.json")
+    for m in ALL_MODELS:
+        if m != Q4:
+            assert "loop_adapter" not in pm.paths(r, m)
+    spec = pm.MODEL_CATALOG[Q4]
+    assert spec["loop_adapter_repo"] == "rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B"
+    assert [s for _, s in spec["loop_adapter_files"]] == LOOP_SIZES
+
+
+def test_loop_adapter_status_and_space(tmp_path):
+    r = str(tmp_path)
+    _, items0, missing0 = pm.status(r, True, Q4)
+    _, items1, missing1 = pm.status(r, True, Q4, loop_adapter=True)
+    assert len(items0) == 3 and len(items1) == 5  # default stays 3 items
+    assert [(k, s) for k, _, s in items1[3:]] == [("loop_adapter", LOOP_SIZES[0]), ("loop_adapter_json", LOOP_SIZES[1])]
+    _, dl0, need0 = pm.space_report(r, missing0, True, Q4)
+    _, dl1, need1 = pm.space_report(r, missing1, True, Q4, loop_adapter=True)
+    assert dl1 - dl0 == sum(LOOP_SIZES) and need1 - need0 == sum(LOOP_SIZES)
+    # sidecar counted even if `missing` was computed without it; present files are not counted twice
+    assert pm.space_report(r, missing0, True, Q4, loop_adapter=True)[1] == dl1
+    assert not any("safetensors" in n for n in os.listdir(r))
+
+
+def test_loop_adapter_status_present_in_tmp(tmp_path):
+    r = str(tmp_path)
+    p = pm.paths(r, Q4)
+    os.makedirs(p["models"])
+    for key, size in (("loop_adapter", LOOP_SIZES[0]), ("loop_adapter_json", LOOP_SIZES[1])):
+        with open(p[key], "wb") as f:  # sparse-ish: truncate to the exact expected size
+            f.truncate(size)
+    _, _, missing = pm.status(r, False, Q4, loop_adapter=True)
+    assert [k for k, _, _ in missing] == ["shard1", "shard2"]
+
+
+def test_loop_adapter_make_config(tmp_path):
+    r = str(tmp_path)
+    off = pm.make_config(r, True, Q4)
+    assert "--loop-adapter" not in off["args"] and "--loop-mode" not in off["args"]
+    on = pm.make_config(r, True, Q4, loop_adapter=True)
+    assert _arg(on, "--loop-adapter") == "data/models/qwen4_35b_a3b_ud_q4_k_xl/loop_sidecar.safetensors"
+    assert _arg(on, "--loop-mode") == "auto"
+    assert str(tmp_path) not in json.dumps(on)
+    # non-Qwen4 models never emit the flags, even if requested
+    assert "--loop-adapter" not in pm.make_config(r, True, "gyro-m", loop_adapter=True)["args"]
+    path = pm.write_config(r, True, Q4, loop_adapter=True)
+    assert "--loop-adapter" in json.loads(Path(path).read_text())["args"]
+
+
+def test_loop_adapter_cli_skip_download_flow(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pm, "_present", lambda path, size: True)
+    import build_pack
+    monkeypatch.setattr(build_pack, "build_pack", lambda *a, **k: {})
+    monkeypatch.setattr(build_pack, "write_initial_expert_profile", lambda *a, **k: 0)
+    monkeypatch.setattr(build_pack, "convert_mmproj_to_q8_0", lambda *a, **k: {})
+    assert pm.main(["--root", str(tmp_path), "--skip-download", "--model", Q4, "--loop-adapter"]) == 0
+    out = capsys.readouterr().out
+    assert "loop_adapter" in out
+    cfg = json.loads((tmp_path / "config" / "architec.json").read_text())
+    assert _arg(cfg, "--loop-mode") == "auto"
+    # without the flag the config stays loop-free
+    assert pm.main(["--root", str(tmp_path), "--skip-download", "--model", Q4]) == 0
+    cfg = json.loads((tmp_path / "config" / "architec.json").read_text())
+    assert "--loop-adapter" not in cfg["args"]
+    # missing sidecar with --skip-download is an error only when requested
+    monkeypatch.setattr(pm, "_present", lambda path, size: "loop_sidecar" not in path)
+    assert pm.main(["--root", str(tmp_path), "--skip-download", "--model", Q4]) == 0
+    assert pm.main(["--root", str(tmp_path), "--skip-download", "--model", Q4, "--loop-adapter"]) == 2
+    assert not list(tmp_path.rglob("*.safetensors"))
+
+
+def test_loop_adapter_cli_download_jobs_and_non_qwen4_ignored(tmp_path, monkeypatch, capsys):
+    jobs = []
+    monkeypatch.setattr(pm, "download", lambda url, dest, size, token=None, log=print: jobs.append((url, dest, size)))
+    monkeypatch.setattr(pm, "space_report", lambda *a, **k: (10 ** 15, 1, 2))
+    import build_pack
+    monkeypatch.setattr(build_pack, "build_pack", lambda *a, **k: {})
+    monkeypatch.setattr(build_pack, "write_initial_expert_profile", lambda *a, **k: 0)
+    monkeypatch.setattr(build_pack, "convert_mmproj_to_q8_0", lambda *a, **k: {})
+    assert pm.main(["--root", str(tmp_path), "--model", Q4, "--loop-adapter"]) == 0
+    assert [u for u, _, _ in jobs[3:]] == [
+        "https://huggingface.co/rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B/resolve/main/loop_sidecar.safetensors",
+        "https://huggingface.co/rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B/resolve/main/loop_sidecar.json"]
+    assert [s for _, _, s in jobs[3:]] == LOOP_SIZES
+    # non-Qwen4: note + ignored, no sidecar job and no flags in the config
+    jobs.clear()
+    capsys.readouterr()
+    assert pm.main(["--root", str(tmp_path), "--model", "gyro-m", "--loop-adapter"]) == 0
+    assert "only available for qwen4-35b-a3b" in capsys.readouterr().out
+    assert not any("loop_sidecar" in u for u, _, _ in jobs)
+    cfg = json.loads((tmp_path / "config" / "architec.json").read_text())
+    assert "--loop-adapter" not in cfg["args"]

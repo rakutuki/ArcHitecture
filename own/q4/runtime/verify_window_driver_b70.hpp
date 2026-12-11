@@ -287,7 +287,8 @@ inline bool loop_alloc(LS& L, const GEO& g, SS& ss, int max_t, std::string& err)
     const uint64_t nw = (uint64_t) LS::kMixers * LS::kSpans;
     const uint64_t o_wt = sz(nw * TS * 4), o_wb = sz(nw * 4), o_wp = sz(nw * LS::kWinBlocks * ID * 4), o_wh = sz(nw * LS::kWinBlocks * ID * 2);
     const uint64_t o_tt = sz(TS * 4), o_tb = sz(4), o_tp = sz((uint64_t) LS::kTokBlocks * ID * 4), o_th = sz((uint64_t) LS::kTokBlocks * ID * 2);
-    const uint64_t o_s1 = sz(MT * 4), o_s2 = sz(MT * 4);
+    const uint64_t syn_n = (MT + 3) & ~uint64_t(3);
+    const uint64_t o_s1 = sz(syn_n * 4), o_s2 = sz(syn_n * 4);
     void* arena = nullptr;
     if (!gpu_alloc_device(&arena, (size_t) total)) { err = "verify loop: the device buffers (" + std::to_string(total >> 20) + " MiB) do not fit"; return false; }
     gpu_memset(arena, 0, (size_t) total);
@@ -300,7 +301,7 @@ inline bool loop_alloc(LS& L, const GEO& g, SS& ss, int max_t, std::string& err)
     L.idx_win_tail = (float*) (b + o_wt); L.idx_win_bpos = (int32_t*) (b + o_wb); L.idx_win_pooled = (float*) (b + o_wp); L.idx_win_pooled_bf16 = (uint16_t*) (b + o_wh);
     L.idx_tok_tail = (float*) (b + o_tt); L.idx_tok_bpos = (int32_t*) (b + o_tb); L.idx_tok_pooled = (float*) (b + o_tp); L.idx_tok_pooled_bf16 = (uint16_t*) (b + o_th);
     L.syn1_dev = (float*) (b + o_s1); L.syn2_dev = (float*) (b + o_s2);
-    if (!mapped((size_t) MT * 4, (void**) &L.h_syn1, (void**) &L.m_syn1) || !mapped((size_t) MT * 4, (void**) &L.h_syn2, (void**) &L.m_syn2)) {
+    if (!mapped((size_t) syn_n * 4, (void**) &L.h_syn1, (void**) &L.m_syn1) || !mapped((size_t) syn_n * 4, (void**) &L.h_syn2, (void**) &L.m_syn2)) {
         err = "verify loop: the syndrome staging allocation failed";
         return false;
     }
@@ -1903,7 +1904,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 copy_rows(L.out_adapt, R_);
                 if (L.cd_prev && L.cd_omega != 0.0f) copy_rows(L.S_penult, R_);
                 lp_syndrome(L.S_0, L.syn1_dev, T, cs);
-                copy_from_mapped(L.m_syn1, L.syn1_dev, T, cs);
+                copy_from_mapped(L.m_syn1, L.syn1_dev, (T + 3) & ~3, cs);
                 return true;
             }
             for (int p = 1; p < L.passes; ++p) {
@@ -1923,7 +1924,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 lp_select(L.out_adapt, R_, L.syn1_dev, L.syn2_dev, L.tau1, tau2, 1, T, cs);
                 copy_rows(L.S_penult, L.S_prev);   // the exit before the pass-1 exit: S_0
                 copy_rows(L.S_prev, R_);
-                copy_from_mapped(L.m_syn2, L.syn2_dev, T, cs);
+                copy_from_mapped(L.m_syn2, L.syn2_dev, (T + 3) & ~3, cs);
             } else {
                 lp_select(L.out_adapt, R_, L.syn1_dev, L.syn2_dev, L.tau1, L.tau2, 2, T, cs);
                 if (L.cd_prev && L.cd_omega != 0.0f) lp_select(L.S_penult, L.S_prev, L.syn1_dev, L.syn2_dev, L.tau1, L.tau2, 2, T, cs);   // the rows of pass 2: their penultimate exit is pass 1's

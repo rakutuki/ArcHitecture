@@ -58,6 +58,11 @@ struct LauncherConfig {
     int cvec_layer_end = 44;
     double cvec_scale = 1.0;
 
+    // Adaptive Looped sidecar (Qwen4 only; empty adapter or mode "off" = disabled, no flags emitted)
+    std::string loop_adapter;              // path to loop_sidecar.safetensors or its directory
+    std::string loop_mode = "off";         // "off" | "auto" | "fixed"
+    int loop_passes = 3;                   // 1..3
+
     // Original parsed JSON document so unknown keys (env, vision, args, etc.) are preserved intact
     JsonValue raw_json = JsonValue::make_object();
 };
@@ -84,6 +89,26 @@ inline void set_arg_flag(JsonValue& args_arr, std::string_view flag, const std::
     }
     args_arr.aval.push_back(JsonValue::make_string(std::string(flag)));
     args_arr.aval.push_back(JsonValue::make_string(value));
+}
+
+// Helper: remove a "--flag value" pair from an args array (no-op if absent).
+inline void remove_arg_flag(JsonValue& args_arr, const std::string& flag) {
+    if (!args_arr.is_array()) return;
+    auto& v = args_arr.aval;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i].is_string() && v[i].sval == flag) {
+            const size_t n = (i + 1 < v.size()) ? 2 : 1;
+            v.erase(v.begin() + static_cast<std::ptrdiff_t>(i), v.begin() + static_cast<std::ptrdiff_t>(i + n));
+            return;
+        }
+    }
+}
+
+inline std::string normalize_loop_mode(const std::string& raw) {
+    const std::string low = to_lower_ascii(raw);
+    if (low == "auto") return "auto";
+    if (low == "fixed") return "fixed";
+    return "off";
 }
 
 inline std::string normalize_lang_guard_mode(std::string_view mode, bool enabled) {
@@ -128,12 +153,28 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     cfg.native_gguf.clear();
     cfg.ple_gguf.clear();
     cfg.expert_cache.clear();
+    cfg.loop_adapter.clear();
+    cfg.loop_mode = "off";
+    cfg.loop_passes = 3;
     if (auto* args = doc.find("args"); args && args->is_array()) {
         std::string pack = get_arg_flag(*args, "--pack");
         if (!pack.empty()) cfg.pack_dir = pack;
         cfg.native_gguf = get_arg_flag(*args, "--native");
         cfg.ple_gguf = get_arg_flag(*args, "--ple-gguf");
         cfg.expert_cache = get_arg_flag(*args, "--expert-cache");
+        cfg.loop_adapter = get_arg_flag(*args, "--loop-adapter");
+        if (!cfg.loop_adapter.empty()) {
+            const std::string lm = get_arg_flag(*args, "--loop-mode");
+            cfg.loop_mode = lm.empty() ? "auto" : normalize_loop_mode(lm);
+            const std::string lp = get_arg_flag(*args, "--loop-passes");
+            if (!lp.empty()) {
+                try {
+                    int parsed = std::stoi(lp);
+                    if (parsed >= 1 && parsed <= 3) cfg.loop_passes = parsed;
+                } catch (...) {
+                }
+            }
+        }
         std::string ctx = get_arg_flag(*args, "--max-context");
         if (!ctx.empty()) {
             try {
@@ -227,6 +268,20 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     }
     if (cfg.max_context > 0) {
         set_arg_flag(*args, "--max-context", std::to_string(cfg.max_context));
+    }
+    if (!cfg.loop_adapter.empty() && normalize_loop_mode(cfg.loop_mode) != "off") {
+        set_arg_flag(*args, "--loop-adapter", cfg.loop_adapter);
+        set_arg_flag(*args, "--loop-mode", normalize_loop_mode(cfg.loop_mode));
+        const int lp = (cfg.loop_passes >= 1 && cfg.loop_passes <= 3) ? cfg.loop_passes : 3;
+        if (lp != 3) {
+            set_arg_flag(*args, "--loop-passes", std::to_string(lp));
+        } else {
+            remove_arg_flag(*args, "--loop-passes");
+        }
+    } else {
+        remove_arg_flag(*args, "--loop-adapter");
+        remove_arg_flag(*args, "--loop-mode");
+        remove_arg_flag(*args, "--loop-passes");
     }
 
     // Preserve existing vision fields if present
@@ -1517,6 +1572,31 @@ inline fs::path find_gyro_m_single_gguf(const fs::path& pack_dir,
     return {};
 }
 
+// Validate the Adaptive Looped sidecar selection. Disabled config always passes.
+// Relative paths resolve against cfg.cwd (then `root` if given).
+inline bool validate_loop_adapter_for_pack(const LauncherConfig& cfg, std::string& err,
+                                           const fs::path& root = {}) {
+    if (cfg.loop_adapter.empty() || normalize_loop_mode(cfg.loop_mode) == "off") return true;
+    if (classify_model_pack(fs::path(utf8_to_wide(cfg.pack_dir)), cfg.native_gguf).kind !=
+        ModelPackKind::Qwen4_35B) {
+        err = "Adaptive Loop is only supported for Qwen4-35B-A3B packs";
+        return false;
+    }
+    fs::path ap(utf8_to_wide(cfg.loop_adapter));
+    if (!ap.is_absolute()) {
+        fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+        if (!base.is_absolute() && !root.empty()) base = root / base;
+        ap = (base / ap).lexically_normal();
+    }
+    std::error_code ec;
+    if (fs::is_directory(ap, ec)) ap /= L"loop_sidecar.safetensors";
+    if (!fs::is_regular_file(ap, ec)) {
+        err = "loop adapter not found: " + wide_to_utf8(ap.wstring());
+        return false;
+    }
+    return true;
+}
+
 // Infer served model name from pack identity. Empty string = leave unchanged.
 inline std::string infer_model_name_for_pack(const fs::path& pdir,
                                              const std::string& native_gguf,
@@ -1643,6 +1723,13 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                 if (notes_out) notes_out->push_back("vision.model -> " + gg_u8);
             }
         }
+    }
+
+    if (classify_model_pack(pdir, cfg.native_gguf).kind != ModelPackKind::Qwen4_35B &&
+        normalize_loop_mode(cfg.loop_mode) != "off") {
+        cfg.loop_mode = "off";
+        changed = true;
+        if (notes_out) notes_out->push_back("loop_mode -> off (non-Qwen4 pack)");
     }
 
     {
