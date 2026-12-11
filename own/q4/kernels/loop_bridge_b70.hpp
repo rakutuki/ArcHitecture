@@ -123,7 +123,7 @@ inline sycl::event lowrank_mid(sycl::queue& q, const float* xa, const float* xb,
     });
 }
 
-/// delta[t][j] = sum_r mid[t][r] * B[j][r], B BF16 [8192][rank].  One sub-group a (t, j).
+/// delta[t][j] = sum_r mid[t][r] * B[j][r], B BF16 [8192][rank].  One sub-group a (t, j), coalesced across r.
 inline sycl::event lowrank_delta(sycl::queue& q, const float* mid, const uint16_t* B, float* delta, int rank, int T) {
     const size_t n_out = (size_t) T * kStream;
     return q.submit([&](sycl::handler& hd) {
@@ -135,7 +135,18 @@ inline sycl::event lowrank_delta(sycl::queue& q, const float* mid, const uint16_
             const uint16_t* brow = B + (size_t) j * rank;
             const float* m = mid + (size_t) t * rank;
             float acc = 0.0f;
-            for (int r = lane; r < rank; r += 16) acc = sycl::fma(m[r], detail::bf16_at(brow, (size_t) r), acc);
+            if ((rank & 1) == 0 && (reinterpret_cast<uintptr_t>(brow) & 3u) == 0u) {
+                const uint32_t* brow2 = reinterpret_cast<const uint32_t*>(brow);
+                const int half = rank >> 1;
+                for (int r2 = lane; r2 < half; r2 += 16) {
+                    const uint32_t u = brow2[r2];
+                    const int r = r2 << 1;
+                    acc = sycl::fma(m[r], detail::bf16_lo(u), acc);
+                    acc = sycl::fma(m[r + 1], detail::bf16_hi(u), acc);
+                }
+            } else {
+                for (int r = lane; r < rank; r += 16) acc = sycl::fma(m[r], detail::bf16_at(brow, (size_t) r), acc);
+            }
             acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
             if (lane == 0) delta[o] = acc;
         });
@@ -214,30 +225,28 @@ inline sycl::event blend_mixer(sycl::queue& q, const float* x, const float* delt
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// fused epilogues: delta = mid @ B (kept in registers) + the RMS matches + the blend, a work-group a (token, stream) row
+// Step 5b-Opt fused RMS-match + blend epilogues: B matmul runs in full-Xe-core coalesced `lowrank_delta`, then one
+// single-pass kernel keeps delta/ns/anchor (or delta/x) in registers to compute RMS scales and emit `out` directly.
 // ---------------------------------------------------------------------------------------------------------------------
 
-inline sycl::event entry_epilogue_fused(sycl::queue& q, const float* mid, const uint16_t* B, int rank, const float* ns, const float* anchor,
-                                        const float* gs, const float* gm, float* out, int T, bool delta_rms_match, bool mul_ref_rms) {
+inline sycl::event entry_rms_blend_fused(sycl::queue& q, const float* delta, const float* ns, const float* anchor,
+                                         const float* gs, const float* gm, float* out, int T, bool delta_rms_match,
+                                         bool mul_ref_rms) {
     return q.submit([&](sycl::handler& hd) {
-        sycl::local_accessor<float, 1> smid(sycl::range<1>((size_t) rank), hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) T * kHc * kWg, (size_t) kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            const int row = (int) it.get_group(0), t = row / kHc, a = row % kHc, lid = (int) it.get_local_id(0);
-            for (int r = lid; r < rank; r += kWg) smid[r] = mid[(size_t) t * rank + r];
-            sycl::group_barrier(it.get_group());
+            const int row = (int) it.get_group(0), a = row % kHc, lid = (int) it.get_local_id(0);
             const size_t base = (size_t) row * kHidden;
-            float dv[kPerThread];
+            float dv[kPerThread], nv[kPerThread], av[kPerThread];
             float ssd = 0.0f, ssn = 0.0f, ssa = 0.0f;
+#pragma unroll
             for (int m = 0; m < kPerThread; ++m) {
                 const int i = lid + kWg * m;
-                const uint16_t* brow = B + (size_t) (a * kHidden + i) * rank;
-                float acc = 0.0f;
-                for (int r = 0; r < rank; ++r) acc = sycl::fma(smid[r], detail::bf16_at(brow, (size_t) r), acc);
-                dv[m] = acc;
-                const float n = ns[base + i], an = anchor[base + i];
-                ssd = sycl::fma(acc, acc, ssd);
-                ssn = sycl::fma(n, n, ssn);
-                ssa = sycl::fma(an, an, ssa);
+                dv[m] = delta[base + i];
+                nv[m] = ns[base + i];
+                av[m] = anchor[base + i];
+                ssd = sycl::fma(dv[m], dv[m], ssd);
+                ssn = sycl::fma(nv[m], nv[m], ssn);
+                ssa = sycl::fma(av[m], av[m], ssa);
             }
             ssd = sycl::reduce_over_group(it.get_group(), ssd, sycl::plus<float>());
             ssn = sycl::reduce_over_group(it.get_group(), ssn, sycl::plus<float>());
@@ -245,44 +254,39 @@ inline sycl::event entry_epilogue_fused(sycl::queue& q, const float* mid, const 
             const float ref_rms = sycl::sqrt(ssa / (float) kHidden + kRmsEps);
             const float s_scale = mul_ref_rms ? ref_rms : ref_rms / sycl::sqrt(ssn / (float) kHidden + kRmsEps);
             const float d_scale = delta_rms_match ? ref_rms / sycl::sqrt(ssd / (float) kHidden + kRmsEps) : 1.0f;
+#pragma unroll
             for (int m = 0; m < kPerThread; ++m) {
                 const int i = lid + kWg * m, j = a * kHidden + i;
-                const float an = anchor[base + i];
-                const float s_hat = ns[base + i] * s_scale;
-                out[base + i] = an + gs[j] * (s_hat - an) + gm[j] * (dv[m] * d_scale);
+                const float s_hat = nv[m] * s_scale;
+                out[base + i] = av[m] + gs[j] * (s_hat - av[m]) + gm[j] * (dv[m] * d_scale);
             }
         });
     });
 }
 
-inline sycl::event mixer_epilogue_fused(sycl::queue& q, const float* mid, const uint16_t* B, int rank, const float* x, const float* g,
-                                        const float* dk, float* out, int T, bool delta_rms_match) {
+inline sycl::event mixer_rms_blend_fused(sycl::queue& q, const float* delta, const float* x, const float* g,
+                                         const float* dk, float* out, int T, bool delta_rms_match) {
     return q.submit([&](sycl::handler& hd) {
-        sycl::local_accessor<float, 1> smid(sycl::range<1>((size_t) rank), hd);
         hd.parallel_for(sycl::nd_range<1>((size_t) T * kHc * kWg, (size_t) kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            const int row = (int) it.get_group(0), t = row / kHc, a = row % kHc, lid = (int) it.get_local_id(0);
-            for (int r = lid; r < rank; r += kWg) smid[r] = mid[(size_t) t * rank + r];
-            sycl::group_barrier(it.get_group());
+            const int row = (int) it.get_group(0), a = row % kHc, lid = (int) it.get_local_id(0);
             const size_t base = (size_t) row * kHidden;
-            float dv[kPerThread];
+            float dv[kPerThread], xv[kPerThread];
             float ssd = 0.0f, ssx = 0.0f;
+#pragma unroll
             for (int m = 0; m < kPerThread; ++m) {
                 const int i = lid + kWg * m;
-                const uint16_t* brow = B + (size_t) (a * kHidden + i) * rank;
-                float acc = 0.0f;
-                for (int r = 0; r < rank; ++r) acc = sycl::fma(smid[r], detail::bf16_at(brow, (size_t) r), acc);
-                dv[m] = acc;
-                const float xv = x[base + i];
-                ssd = sycl::fma(acc, acc, ssd);
-                ssx = sycl::fma(xv, xv, ssx);
+                dv[m] = delta[base + i];
+                xv[m] = x[base + i];
+                ssd = sycl::fma(dv[m], dv[m], ssd);
+                ssx = sycl::fma(xv[m], xv[m], ssx);
             }
             ssd = sycl::reduce_over_group(it.get_group(), ssd, sycl::plus<float>());
             ssx = sycl::reduce_over_group(it.get_group(), ssx, sycl::plus<float>());
             const float d_scale = delta_rms_match ? sycl::sqrt(ssx / (float) kHidden + kRmsEps) / sycl::sqrt(ssd / (float) kHidden + kRmsEps) : 1.0f;
+#pragma unroll
             for (int m = 0; m < kPerThread; ++m) {
                 const int i = lid + kWg * m, j = a * kHidden + i;
-                const float xv = x[base + i];
-                out[base + i] = xv + dk[j] * xv + g[j] * (dv[m] * d_scale);
+                out[base + i] = xv[m] + dk[j] * xv[m] + g[j] * (dv[m] * d_scale);
             }
         });
     });
@@ -298,11 +302,11 @@ inline void entry(sycl::queue& q, bool fused, const float* anchor, const float* 
     grouped_norm(q, s_prev, norm_s, ns, T);
     grouped_norm(q, anchor, norm_a, na, T);
     lowrank_mid(q, ns, na, kStream, A, mid, rank, T);
+    lowrank_delta(q, mid, B, delta, rank, T);
     if (fused) {
-        entry_epilogue_fused(q, mid, B, rank, ns, anchor, gs, gm, out, T, delta_rms_match, mul_ref_rms);
+        entry_rms_blend_fused(q, delta, ns, anchor, gs, gm, out, T, delta_rms_match, mul_ref_rms);
         return;
     }
-    lowrank_delta(q, mid, B, delta, rank, T);
     if (delta_rms_match) rms_match_rows(q, delta, anchor, delta, T);
     if (mul_ref_rms) mul_ref_rms_rows(q, ns, anchor, ns, T);   // ns now holds s_hat
     else rms_match_rows(q, ns, anchor, ns, T);
@@ -313,11 +317,11 @@ inline void mixer(sycl::queue& q, bool fused, const float* x, const float* m_pre
                   int rank, const float* g, const float* dk, bool delta_rms_match, float* u, float* mid, float* delta, float* out, int T) {
     grouped_norm(q, m_prev, norm, u, T);
     lowrank_mid(q, u, nullptr, kStream, A, mid, rank, T);
+    lowrank_delta(q, mid, B, delta, rank, T);
     if (fused) {
-        mixer_epilogue_fused(q, mid, B, rank, x, g, dk, out, T, delta_rms_match);
+        mixer_rms_blend_fused(q, delta, x, g, dk, out, T, delta_rms_match);
         return;
     }
-    lowrank_delta(q, mid, B, delta, rank, T);
     if (delta_rms_match) rms_match_rows(q, delta, x, delta, T);
     blend_mixer(q, x, delta, g, dk, out, T);
 }
