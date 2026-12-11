@@ -92,7 +92,7 @@ struct GpuCommonOps {
     ARCHI_FWD_EACH(gpu_, archi::gpu, alloc_device, alloc_host, copy, copy_async, device_name, device_sync)
     ARCHI_FWD_EACH(gpu_, archi::gpu, event_create, event_destroy, event_record, event_sync, free, last_error)
     ARCHI_FWD_EACH(gpu_, archi::gpu, mem_info, memset, stream_create, stream_destroy, stream_sync)
-    static const char* engine_version() { return "architec-q4-1.4.0"; }
+    static const char* engine_version() { return "architec-q4-1.5.0"; }
 };
 
 namespace {

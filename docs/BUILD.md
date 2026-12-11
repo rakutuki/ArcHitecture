@@ -52,8 +52,8 @@ cmake --build build --parallel
 ```
 
 Outputs include:
-- `architec.exe` (`architec-core-1.4.0`, ~28.52 MiB): `Qwen3.8-Flash-Next` (`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`)
-- `architec-q4.exe` (`architec-q4-1.4.0`, ~28.86 MiB): `Qwen4-35B-A3B` (`ArcHitecture-F`, built when `ARCHI_BUILD_Q4=ON`)
+- `architec.exe` (`architec-core-1.5.0`, ~28.52 MiB): `Qwen3.8-Flash-Next` (`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`)
+- `architec-q4.exe` (`architec-q4-1.5.0`, ~29.14 MiB): `Qwen4-35B-A3B` (`ArcHitecture-F` / `F-loop`, built when `ARCHI_BUILD_Q4=ON`)
 - `architec-vision.exe` (`architec-vision-core-1.3.0`, ~298.0 KiB): pure-CPU Vision runner (0 GPU DLLs, 0 resident VRAM)
 - `architec-launcher.exe` (`architec-launcher-1.3.0`, ~0.87 MiB): pure C++20 + Win32 GUI launcher (0 external/GPU DLLs)
 
@@ -66,7 +66,7 @@ ctest --test-dir build --output-on-failure
 python -m pytest
 ```
 
-The self-contained CTest suite has 42 tests covering `architec`, `architec-q4`, `architec-vision`, and `architec-launcher` (including `archi_zero_deps_test`, `archi_q4_core_test`, `archi_q4_lang_guard_test`, `archi_q4_mtp_test`, `archi_q4_batch_test`, `archi_q4_top_nsigma_test`, `archi_q4_cvec_test`, and `archi_launcher_test`). On a non-GPU x86-64-v3 host, GPU parity subsections self-skip cleanly while CPU/protocol/oracle checks run in full.
+The self-contained CTest suite has 43 tests covering `architec`, `architec-q4`, `architec-vision`, and `architec-launcher` (including `archi_zero_deps_test`, `archi_q4_core_test`, `archi_q4_lang_guard_test`, `archi_q4_mtp_test`, `archi_q4_batch_test`, `archi_q4_top_nsigma_test`, `archi_q4_cvec_test`, `archi_q4_loop_test`, and `archi_launcher_test`). On a non-GPU x86-64-v3 host, GPU parity subsections self-skip cleanly while CPU/protocol/oracle checks run in full.
 
 ## Audit
 
@@ -82,7 +82,7 @@ python tools\audit_avx512_isa.py --build-dir build
 The packaging tool `tools\package_release.py` creates deterministic, checksummed release archives (`ArcHitecture-core-<ver>-src.zip` and `ArcHitecture-core-<ver>-win-x64-b70-b65-x86_64_v3.zip`, bundling `architec.exe`, `architec-q4.exe`, `architec-vision.exe`, `architec-launcher.exe`, CLI utilities, `own/serve/`, `tools/`, docs, and license notices) with `dll_count=0` and `gguf_count=0`:
 
 ```bat
-python tools\package_release.py --build-dir build --out-dir dist --version v1.4.0
+python tools\package_release.py --build-dir build --out-dir dist --version v1.5.0
 python tools\package_release.py --out-dir dist --verify
 ```
 

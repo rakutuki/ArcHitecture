@@ -11,23 +11,23 @@
 
 ## 概要
 
-**ArcHitecture-core v1.4.0** は、**Windows 11 24H2 ＋ Intel Arc Xe2 GPU** および **汎用 x86-64-v3 CPU**（実行時に **AMD Zen 5 AVX-512 / VNNI / VBMI**・AVX-VNNI・AVX2 を自動選択）を対象にした自己完結型の LLM 推論エンジンスイートです（二層ライセンス: `LGPL-3.0-or-later` と `MIT`）。
+**ArcHitecture-core v1.5.0** は、**Windows 11 24H2 ＋ Intel Arc Xe2 GPU** および **汎用 x86-64-v3 CPU**（実行時に **AMD Zen 5 AVX-512 / VNNI / VBMI**・AVX-VNNI・AVX2 を自動選択）を対象にした自己完結型の LLM 推論エンジンスイートです（二層ライセンス: `LGPL-3.0-or-later` と `MIT`）。
 
-- **本線 ＆ `ArcHitecture-H`**（`architec.exe`）：**64 GB RAM ＋ Intel Arc Pro B70 / B65（32 GB）** で `Qwen3.8-Flash-Next`（`UD-IQ4_XS` / `IQ3_S`）を **252K コンテキスト** で高速稼働。
+- **本線 ＆ `ArcHitecture-H`**（`architec.exe`）：**64 GB RAM ＋ Intel Arc Pro B70 / B65（32 GB）** で `Qwen3.8-Flash-Next`（`UD-IQ4_XS` / `IQ3_S`）を **252K コンテキスト** で高速稼働（日本語純度 `0/330`・Tool/JSON/Vision `100%` の推奨既定）。
 - **`ArcHitecture-L`**（`architec.exe`）：**32 GB RAM**（ページファイル 32 GB 以上）＋ B70 / B65（32 GB）で `Gyro-M`（`TQ2_T`＋Hadamard）を **既定 128K** で稼働。
-- **`ArcHitecture-F`**（`architec-q4.exe`、`v1.3.0` 新設）：専用派生エンジンにより **`Qwen4-35B-A3B`**（`UD-Q4_K_XL`＋単独 `engram-Q8_0`）を **32 GB RAM ＋ 10 GB VRAM**（Intel Arc B570 模擬：**92.3〜100.5 tok/s**）の省環境から、**Intel Arc Pro B70 32 GB** での **内蔵 `blk.40` MTP（+50.3%, 140.6 tok/s）**・**`--batch auto` 4 並列（183.9 tok/s, 2.33x）** まで 1 バイナリで自動スケール。
+- **`ArcHitecture-F` ＆ `F-loop`**（`architec-q4.exe`）：専用派生エンジンにより **`Qwen4-35B-A3B`**（`UD-Q4_K_XL`＋単独 `engram-Q8_0`）を **32 GB RAM ＋ 10 GB VRAM**（Intel Arc B570 模擬：**92.3〜100.5 tok/s**）の省環境から、**Intel Arc Pro B70 32 GB** での **内蔵 `blk.40` MTP（+50.3%, 140.6 tok/s）**・**`--batch auto` 64K 4 並列（209.2 tok/s）／128K 3 並列（211.2 tok/s）**・任意の **Adaptive Looped Core（`--loop-adapter`, `commit_p1` 1×KV キャッシュ, `Auto` Gear）** まで 1 バイナリで自動スケール。
 
 すべてのエンジンで OpenAI 互換 `:8080` API（SSE ストリーミング、Tool Calling、Vision、厳格 `json_schema` 構造化出力、`/v1/conversations`、`/v1/tokenize`、任意 `ARCHI_API_KEY` 認証）と純 Win32 GUI ランチャー（`architec-launcher.exe`）を共有します。
 
 ## 主な特徴（Highlights）
 
 - **完全自己完結。** エンジン全体（`architec.exe`, `architec-q4.exe`）は `LGPL-3.0-or-later`（GPLv3 Section 7 追加許諾つき）、独立自作コンポーネント（`architec-vision`、`architec-launcher`、`own/serve/`、`tools/`、`ACZ1` コーデック、CPU traits 等）は `MIT` です。外部ライブラリリンク 0、`FetchContent` 0、`third_party/` 0、同梱 DLL 0、同梱 `.gguf` 0。
-- **`architec.exe`（`architec-core-1.4.0`）**: 約 28.52 MiB、オフラインクリーンビルド約 89.9 s（既定 `generic-x86_64-v3`；`engine/` 0 行改変・SPIR-V `13,315,068 B` 1 バイト一致・`ContractionOff 13/275`）。
-- **`architec-q4.exe`（`architec-q4-1.4.0`）**: 約 28.86 MiB、`Qwen4-35B-A3B` 専用派生エンジン。`engine_q4/` 選択的クリーン分離・Q4 汎用 CPU 5 TU の `x86-64-v3` 化・`D1-2` 融合・全常駐ゼロドアベル並列グラフ（定常 4 並列ピーク **200.55 tok/s**）・冷 JIT 4 並列無停止フォールバック・Arc B / Pro B 全製品（10–32 GB）プリセット・128K/252K 収容・内蔵 MTP・Language Guard・Top-$n\sigma$・並列分離 Control Vector を一体提供。
+- **`architec.exe`（`architec-core-1.5.0`）**: 約 28.52 MiB、オフラインクリーンビルド約 89.9 s（既定 `generic-x86_64-v3`；`engine/` 0 行改変・SPIR-V `13,315,068 B` 1 バイト一致・`ContractionOff 13/275`）。
+- **`architec-q4.exe`（`architec-q4-1.5.0`）**: 約 29.14 MiB、`Qwen4-35B-A3B` 専用派生エンジン。`engine_q4/` 選択的クリーン分離・Q4 汎用 CPU 5 TU の `x86-64-v3` 化・`D1-2` 融合・全常駐ゼロドアベル並列グラフ（64K 4 並列 **209.2 tok/s**／128K 3 並列 **211.2 tok/s**）・**Adaptive Looped Core（`F-loop`：`commit_p1` 1×KV キャッシュ・最適化 `Auto` Gear 102.2 tok/s / 4 並列 138.6 tok/s・OFF 時追加 VRAM 0 B＆0-ULP 一致）**・冷 JIT 4 並列無停止フォールバック・Arc B / Pro B 全製品（10–32 GB）プリセット・128K/252K 収容・内蔵 MTP・Language Guard・Top-$n\sigma$・並列分離 Control Vector を一体提供。
 - **`architec-vision.exe`（`architec-vision-core-1.3.0`）**: 約 298.0 KiB の純 CPU 実装（3 ISA 自動選択、常駐 VRAM 0、Qwen3.8 / Qwen4 両 `mmproj` 対応）。
 - **`architec-launcher.exe`（`architec-launcher-1.3.0`）**: 約 0.87 MiB の純 C++20＋Win32 GUI ランチャー（外部 DLL 0・GPU DLL 0、ライブメトリクス・URL コピー・会話スナップショット管理・4 モデル選択導入＆進捗バー・起動前 Control Vector GGUF 次元/層範囲検証、`.bat` 起動と完全両立）。
 - **検証済み 4 モデル**: `UD-IQ4_XS`（64 GB Qwen3.8）、`IQ3_S`（64 GB Qwen3.8）、`Gyro-M`（32 GB Qwen3.8 `ArcHitecture-L`）、`Qwen4-35B-A3B`（`UD-Q4_K_XL`＋`engram-Q8_0`, 10〜32 GB VRAM `ArcHitecture-F`）。
-- **自己完結テスト**: 非 AVX-512 x86-64-v3 実機で CTest 42/42 PASS（既定 AVX-VNNI・強制純 AVX2 とも不正命令 0 件）＋ Desktop Zen 5 / B70 GPU フルスイート＆Python 339+ テスト全通過。
+- **自己完結テスト**: 非 AVX-512 x86-64-v3 実機で CTest 43/43 PASS（既定 AVX-VNNI・強制純 AVX2 とも不正命令 0 件）＋ Desktop Zen 5 / B70 GPU フルスイート＆Python 353+ テスト全通過。
 
 ## クイックスタート（Windows）
 
@@ -90,13 +90,13 @@ start.bat
 
 測定環境: Windows 11 24H2、AMD Zen 5（16C/32T）、Intel Arc Pro B70 32 GB、64 GB DDR5-5600、Intel oneAPI 2026 `icx` ＋ Ninja（`generic-x86_64-v3` 単一バイナリ）。
 
-**バイナリ（v1.4.0；リリースビルド検証済み）**
+**バイナリ（v1.5.0；リリースビルド検証済み）**
 
 | 項目 | `architec.exe` | `architec-q4.exe` | `architec-vision.exe` | `architec-launcher.exe` |
 |---|---|---|---|---|
-| バージョン | `architec-core-1.4.0` | `architec-q4-1.4.0` | `architec-vision-core-1.3.0` | `architec-launcher-1.3.0` |
-| サイズ | 約 28.52 MiB | 約 28.86 MiB | 約 298.0 KiB | 約 0.87 MiB |
-| 特徴 | SPIR-V 92 個（`13,315,068 B`, `ContractionOff 13/275`）、同梱 DLL 0 | SPIR-V 92 個（`ContractionOff 13/275`）、MTP＋4 並列＋Top-$n\sigma$、同梱 DLL 0 | 純 CPU・3 ISA 自動選択・GPU DLL 0・常駐 VRAM 0 | 純 C++20＋Win32・外部/GPU DLL 0 |
+| バージョン | `architec-core-1.5.0` | `architec-q4-1.5.0` | `architec-vision-core-1.3.0` | `architec-launcher-1.3.0` |
+| サイズ | 約 28.52 MiB | 約 29.14 MiB | 約 298.0 KiB | 約 0.87 MiB |
+| 特徴 | SPIR-V 92 個（`13,315,068 B`, `ContractionOff 13/275`）、同梱 DLL 0 | SPIR-V（`ContractionOff 13/275`）、MTP＋4 並列＋Top-$n\sigma$＋Adaptive Looped (`F-loop`)、同梱 DLL 0 | 純 CPU・3 ISA 自動選択・GPU DLL 0・常駐 VRAM 0 | 純 C++20＋Win32・外部/GPU DLL 0・F-loop 設定対応 |
 
 **テキスト推論サマリー**
 
@@ -106,7 +106,8 @@ start.bat
 | `Qwen3.8 IQ3_S` (`architec.exe`) | 64 GB + B70 32 GB (`spec=4`) | 32K / 252K | **82.3 / 77〜80 tok/s**（Prefill 12.85 / 83.19 s） | 空き ~1,030 MiB（`11,513` 枠） |
 | `Qwen3.8 Gyro-M` (`architec.exe`) | 32 GB + B70（`ArcHitecture-L`） | 128K (83K) | **74.01 tok/s**（4K: 80.36 tok/s） | 空き 980 MiB（`18,966` 枠） |
 | `Qwen4-35B-A3B UD-Q4_K_XL` (`architec-q4.exe`) | 64 GB + B70 32 GB（MTP ON, 1 並列） | 64K | **140.57 tok/s**（+50.3%、コード 166.1 / 8K 181.8） | 空き 7,737 MiB（`10,240` 枠） |
-| `Qwen4-35B-A3B UD-Q4_K_XL` (`architec-q4.exe`) | 64 GB + B70 32 GB（`--batch auto`, C=4） | 64K | **183.89 tok/s** 合計（**2.33x**） | 空き 3,856 MiB（`10,240` 枠） |
+| `Qwen4-35B-A3B UD-Q4_K_XL` (`architec-q4.exe`, `F`) | 64 GB + B70 32 GB（`--batch auto`, 64K×4 / 128K×3） | 64K / 128K | **209.2 / 211.2 tok/s** 合計（128K 単発 **103.8**） | 空き 6,701 MiB @ 128K（`10,240` 枠） |
+| `Qwen4-35B-A3B` Adaptive Looped (`architec-q4.exe`, `F-loop`) | 64 GB + B70 32 GB（`Auto`, MTP ON, 単発 / 4 並列） | 64K / 128K / 252K | **102.2 / 71.2 / 78.3 tok/s**（64K×4 **138.1 tok/s**） | 空き 6,698 MiB @ 128K / 4,944 MiB @ 252K（`1×` KV） |
 | `Qwen4-35B-A3B UD-Q4_K_XL` (`architec-q4.exe`) | 32 GB + **10 GB B570 模擬**（MTP ON） | 64K | **100.51 tok/s**（MTP OFF: 92.31 tok/s） | 実消費 8.46 GiB（`2,457` 枠） |
 
 ## ライセンス・由来と謝辞

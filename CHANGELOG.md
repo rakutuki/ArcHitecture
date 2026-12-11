@@ -3,6 +3,28 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.5.0] - 2026-12-11
+
+`ArcHitecture-F-loop` (Adaptive Looped `Qwen4-35B-A3B` on `architec-q4.exe`), post-Looped vectorized Xe2 bridge fusion, GUI/onboarding `--loop-adapter` integration, and full 7-axis symmetric benchmark (`H` vs `F` vs `F-loop`) release.
+
+The `Qwen3.8-Flash-Next` mainline (`engine/`, `include/`, `own/{kernels,runtime,weights,memory}/`, `archi_kernels_cpu`) remains **0-line modified**, preserving byte-identical SPIR-V images on `architec.exe` (`92 images / 13,315,068 B / 2,453 entries / ContractionOff 13/275`).
+
+### Added
+- **Adaptive Looped Qwen4 (`ArcHitecture-F-loop`) in `architec-q4.exe`**:
+  - Pure C++20 SafeTensors/JSON loader (`--loop-adapter`, `--loop-mode off|auto|fixed`, `--loop-passes 1|2|3`, `--loopcd-omega`, 3-channel Kill-Switches `ARCHITEC_DISABLE_LOOP` / `ARCHITEC_DISABLE_LOOP_FUSION` / `ARCHITEC_DISABLE_LOOP_ADAPTIVE`) with load-time pre-folded 4-stream entry & cross-pass mixers; 0 B extra VRAM and exact 0-ULP parity when OFF or `T=1`.
+  - **`commit_p1` 1x KV/GDN cache**: fixed `pre_snap` / `p1_snap` anchor buffers keep context-dependent KV/GDN memory growth at **0 MiB (1.00x)** up to 128K/252K (`6,698 MiB` free at 128K, `4,944 MiB` free at 252K, all `10,240` experts resident on B70 32 GB) with 0 SYCL graph fallback warnings and `ContractionOff 13/275` delta=0.
+  - **Zero-parameter `Auto` Gear (5 static SYCL subgraphs) + MTP anchor verification window (`W=1..8`)**: dynamic early exit via L27 4-stream HC syndrome (`p1 ~50%`, mean passes ~1.73–2.03), mathematically equivalent MTP parallel verification windows (`top1=3/3`, `0-ULP=2/3`), optional `LoopCD-Hidden` (`--loopcd-omega`), and full coexistence with `--batch auto` (4 slots), Language Guard, Top-$n\sigma$, Control Vector, and Vision (`smoke 5/5`, real-image Vision `6/6`).
+  - **Post-Looped Xe2 optimization (`archi_q4_loop_xe`)**: coalesced `uint32` BF16-pair `lowrank_delta` + single-pass fused `entry`/`mixer` RMS-blend epilogues delivering 4-arm AB/BA speedups of **+4.81%** (`Auto`: `97.53 -> 102.22 tok/s`, floor **+3.46%**), **+3.81%** (`Fixed T=3`: `75.65 -> 78.53 tok/s`), and **+3.43%** (`Batch4 R2`: `134.00 -> 138.59 tok/s`).
+  - **6,000-token long-output anti-collapse verified**: `T=2` (`word4=94.51%`, `line4=99.44%`, `win32=97.12%`), `T=3` (`word4=91.32%`, `line4=98.56%`, `win32=96.69%`), and `Auto` (`word4=95.48%`, `line4=100.0%`, `win32=96.55%`, `112.68 tok/s`, 0 infinite loops).
+  - **GUI launcher & onboarding support**: added `--loop-adapter` / `--loop-mode` / `--loop-passes` configuration in `architec-launcher.exe` (663 assertions) and optional `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B` download in `tools/prepare_model.py` (`--loop-adapter`; real `.safetensors` files remain strictly excluded from repo and release ZIPs, `safetensors_count=0`).
+  - **Self-contained CTest expanded to 43/43**: added `archi_q4_loop_test` (1,852 GPU parity assertions; 1,911 real-sidecar parity checks at `1.19e-7` worst rel diff).
+- **Full 7-axis symmetric comparison (`H` vs `F` vs `F-loop`, Arc Pro B70 32 GB)**:
+  - Measured across speed/parallelism, 24-question reasoning/code/math (`low` & `high`), 300-prompt Japanese + `T=1.0` thinking + 27-prompt foreign + 10-prompt knowledge, 32K–252K long-context, agent contract (smoke 5/5, Vision 6/6, Tool 8Q, structured 6Q), 6,000-tok long output, and memory/stability (`0` crashes, `0` 5xx, `0` graph warnings across all 3 models).
+  - Confirmed complementary roles: **`H`** remains the default recommendation for maximum Japanese purity (`0/330` effective leakage), Tool Calling (`8/8`), and overall reliability; **`F`** leads raw speed, 128K/252K throughput (`103.8 / 106.8 tok/s`), and parallelism (`209.2 tok/s` at 64K 4-way = `7.07x` vs `H`); **`F-loop`** achieves top `high`-effort reasoning accuracy (`50.0%`, `+8.33 pt` over `F`; `12/13 = 92.3%` on completed responses) with `138.1 tok/s` 4-way parallelism (`4.67x` vs `H`).
+
+### Changed
+- Bumped `ARCHI_CORE_VERSION` to `architec-core-1.5.0` and Q4 engine version to `architec-q4-1.5.0` (`engine/` remains 0-line modified; `architec-vision.exe` and `architec-launcher.exe` retain their `1.3.0` embedded version strings).
+
 ## [1.4.0] - 2026-12-11
 
 `ArcHitecture-F` (`architec-q4.exe`) architectural isolation, pre-Looped hot-path optimization, Stage 2d cold-JIT 4-way stability hardening, triple `.safetensors`/`.gguf_file` release safety gate, and Intel Arc B / Arc Pro B full VRAM-band preset release.
