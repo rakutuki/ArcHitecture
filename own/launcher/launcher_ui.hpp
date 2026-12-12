@@ -736,10 +736,9 @@ private:
         ::SendMessageW(cmb_mem_, CB_SETCURSEL, 0, 0);
         lbl_mem_diag_ = make_card_label(L"RAM: 確認中...", &tab_main_ctrls_);
 
-        // Runtime control on Main tab (Language Guard toggle only; Control Vector lives in Advanced tab)
+        // Runtime control on Main tab (Language Guard toggle only; Control Vector & Ephemeral live in Advanced tab)
         chk_lg_en_    = make_check(L"日本語出力ガード（他言語混入を抑制）", IDC_CHK_LG_EN, &tab_main_ctrls_);
         lbl_lg_badge_ = make_card_label(L"モード: auto", &tab_main_ctrls_);
-        chk_ephemeral_ = make_check(L"機密エフェメラル（SSD痕跡0B・終了時ゼロクリア）", IDC_CHK_EPHEMERAL, &tab_main_ctrls_);
 
         // Log viewer
         chk_filter_kw_  = make_check(L"定期チェック(keepwarm)ログを除外", IDC_CHK_FILTER_KW, &tab_main_ctrls_);
@@ -803,6 +802,7 @@ private:
         ::SendMessageW(cmb_loop_mode_, CB_SETCURSEL, 0, 0);
         edt_loop_adapter_  = make_edit(L"", 0, IDC_EDT_LOOP_ADAPTER, &tab_adv_ctrls_);
         btn_loop_browse_   = make_owner_btn(L"参照...", IDC_BTN_BROWSE_LOOP, &tab_adv_ctrls_);
+        chk_ephemeral_     = make_check(L"機密エフェメラル（SSD痕跡0B・終了時ゼロクリア）", IDC_CHK_EPHEMERAL, &tab_adv_ctrls_);
 
         // ========= Tab 3: Environment & Build =========
         lbl_env_summary_ = make_card_label(L"環境診断: 確認中...", &tab_env_ctrls_, font_bold_);
@@ -917,13 +917,12 @@ private:
             move(lbl_mem_diag_, ix + dp(328), cy + dp(3), std::max(dp(100), iw - dp(328)), row_h);
             y += c1_h + dp(10);
 
-            // Card 2: Runtime toggle (Language Guard only; Control Vector ON/OFF lives in Advanced tab)
+            // Card 2: Runtime toggle (Language Guard only; Control Vector & Ephemeral live in Advanced tab)
             const int c2_h = card_hdr + row_h + dp(14);
             sections_.push_back({{pad, y, pad + cw, y + c2_h}, L"ランタイム制御（既定 OFF・詳細設定タブで調整可能）"});
             cy = y + card_hdr + dp(4);
             move(chk_lg_en_, ix, cy, dp(286), row_h);
-            move(lbl_lg_badge_, ix + dp(292), cy + dp(4), dp(112), row_h);
-            move(chk_ephemeral_, ix + dp(410), cy, std::max(dp(220), iw - dp(410)), row_h);
+            move(lbl_lg_badge_, ix + dp(292), cy + dp(4), std::max(dp(140), iw - dp(292)), row_h);
             y += c2_h + dp(10);
 
             // Card 3: Real-time Log Viewer (fills remaining height)
@@ -939,12 +938,13 @@ private:
             move(edt_log_, ix, cy, iw, std::max(dp(90), y + log_card_h - cy - dp(10)));
         } else if (active_tab_ == 1) {
             // === Tab 2: Advanced ===
-            // Compact vertical rhythm (gap2 / cgap) keeps all 4 cards inside the dp(640) minimum window height.
+            // Compact vertical rhythm (card_hdr2 / gap2 / cgap) keeps all 4 cards inside the dp(640) minimum window height.
+            const int card_hdr2 = dp(24);
             const int gap2 = dp(4);
-            const int cgap = dp(6);
-            const int c1_h = card_hdr + row_h * 3 + gap2 * 2 + dp(10);
+            const int cgap = dp(5);
+            const int c1_h = card_hdr2 + row_h * 3 + gap2 * 2 + dp(8);
             sections_.push_back({{pad, y, pad + cw, y + c1_h}, L"モデル格納フォルダ・設定プロファイル管理"});
-            int cy = y + card_hdr + dp(4);
+            int cy = y + card_hdr2 + dp(2);
             move(lbl_models_root_, ix, cy + dp(3), dp(164), row_h);
             move(edt_models_root_, ix + dp(168), cy, iw - dp(416), row_h);
             move(btn_models_dir_,  ix + iw - dp(242), cy, dp(116), row_h);
@@ -962,9 +962,9 @@ private:
             y += c1_h + cgap;
 
             // Card 2: Language Guard details
-            const int c2_h = card_hdr + row_h * 2 + gap2 + dp(10);
+            const int c2_h = card_hdr2 + row_h * 2 + gap2 + dp(8);
             sections_.push_back({{pad, y, pad + cw, y + c2_h}, L"日本語出力ガード詳細"});
-            cy = y + card_hdr + dp(4);
+            cy = y + card_hdr2 + dp(2);
             move(lbl_lg_mode_, ix, cy + dp(3), dp(188), row_h);
             move(cmb_lg_mode_, ix + dp(192), cy, dp(310), dp(140));
             cy += row_h + gap2;
@@ -972,9 +972,9 @@ private:
             y += c2_h + cgap;
 
             // Card 3: Control Vector ON/OFF & details (all in Advanced tab)
-            const int c3_h = card_hdr + row_h * 5 + gap2 * 4 + dp(10);
+            const int c3_h = card_hdr2 + row_h * 5 + gap2 * 4 + dp(8);
             sections_.push_back({{pad, y, pad + cw, y + c3_h}, L"Control Vector ステアリング（既定 OFF）"});
-            cy = y + card_hdr + dp(4);
+            cy = y + card_hdr2 + dp(2);
             move(chk_cv_en_, ix, cy, dp(288), row_h);
             move(lbl_cv_model_info_, ix + dp(296), cy + dp(3), iw - dp(296), row_h);
             cy += row_h + gap2;
@@ -995,14 +995,16 @@ private:
             move(lbl_cv_desc_, ix, cy + dp(2), iw, row_h);
             y += c3_h + cgap;
 
-            // Card 4: Adaptive Looped (Qwen4) - single compact row
-            const int c4_h = card_hdr + row_h + dp(10);
-            sections_.push_back({{pad, y, pad + cw, y + c4_h}, L"Adaptive Looped（Qwen4 専用・既定 OFF）"});
-            cy = y + card_hdr + dp(4);
+            // Card 4: Adaptive Looped (Qwen4) & Confidential Ephemeral mode - 2 compact rows
+            const int c4_h = card_hdr2 + row_h * 2 + gap2 + dp(8);
+            sections_.push_back({{pad, y, pad + cw, y + c4_h}, L"実行オプション（Adaptive Looped / 機密エフェメラル・既定 OFF）"});
+            cy = y + card_hdr2 + dp(2);
             move(chk_loop_en_, ix, cy, dp(196), row_h);
             move(cmb_loop_mode_, ix + dp(204), cy, dp(132), dp(140));
             move(edt_loop_adapter_, ix + dp(344), cy, iw - dp(344) - dp(80), row_h);
             move(btn_loop_browse_, ix + iw - dp(74), cy, dp(74), row_h);
+            cy += row_h + gap2;
+            move(chk_ephemeral_, ix, cy, iw, row_h);
         } else if (active_tab_ == 3) {
             // === Tab 4: Conversations ===
             const int c_h = std::max(dp(260), H - y - pad);
