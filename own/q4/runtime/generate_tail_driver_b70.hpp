@@ -29,6 +29,7 @@
 #include "../../runtime/cli_bench_diag_b70.hpp"
 #include "cli_exec_driver_b70.hpp"
 #include "../../runtime/kv_grow_b70.hpp"
+#include "q4_ephemeral_q4.hpp"
 #include "q4_uma_policy_q4.hpp"
 #include "serve_subsystem_driver_b70.hpp"
 
@@ -756,7 +757,12 @@ inline int run_generate_tail(Vars&& tail_vars_) {
             std::fprintf(stderr, "architec generate: --adapt-async 1 is off (%s): the blocking adaptive tier\n", why);
         o.adapt_async = 0;
     };
-    // Wave 7 Step W7-3: auto-enable non-blocking UMA direct L1 `usm_host` hot-swap in speculative serving (`--mtp` ON)
+    if (o.ephemeral || archi_own::q4_ephemeral::parse_ephemeral_env()) {
+        archi_own::q4_ephemeral::apply_ephemeral_lockdown(o);
+        std::fprintf(stderr, "architec: ephemeral confidential mode active (--ephemeral): disk persistence disabled (0 B), "
+                             "volatile session buffers zero-cleared on exit\n");
+    }
+    // Auto-enable non-blocking UMA direct L1 `usm_host` hot-swap in speculative serving (`--mtp` ON)
     // when `--adapt-async` was not forced off; MTP-OFF reference mode keeps position-indexed `adapt_period` unless `--adapt-async 1` is explicit.
     if (o.adapt_async < 0 && o.serve && !o.mtp.empty() && o.adapt_every > 0 && o.adapt_swaps > 0 && !multi_gpu &&
         srcp == &arena_src && !arena_src.arena_file_path().empty() && o.pipeline_windows < 2 &&

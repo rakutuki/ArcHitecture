@@ -859,6 +859,8 @@ inline std::vector<GpuVramBandPreset> get_arc_b_gpu_presets() {
         {"pro-b70-32gb", "Intel Arc Pro B70 (32 GB VRAM)", 32, 0, 262144, 4, true, "ud-iq4-xs"},
         {"arc-140v-uma-32gb", "Intel Arc 140V (Core Ultra 200V / 32 GB UMA, ArcHitecture-Small)", 16, 0, 32768, 0, true,
          "qwen4-35b-a3b-iq4-xs"},
+        {"arc-140v-uma-32gb-64k", "Intel Arc 140V (Core Ultra 200V / 32 GB UMA, 64K Long-Context)", 16, 0, 65536, 0, true,
+         "qwen4-35b-a3b-iq4-xs"},
     };
 }
 

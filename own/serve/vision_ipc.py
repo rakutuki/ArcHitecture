@@ -30,6 +30,29 @@ def work_dir():
     return Path(tempfile.mkdtemp(prefix="vis-"))
 
 
+def _scrub_unlink(path):
+    """Overwrite file bytes with zeros before unlinking (confidential cleanup)."""
+    p = Path(path)
+    try:
+        if p.is_file():
+            sz = p.stat().st_size
+            if sz > 0:
+                z = b"\x00" * min(sz, 65536)
+                with open(p, "r+b") as f:
+                    rem = sz
+                    while rem > 0:
+                        n = min(rem, len(z))
+                        f.write(z[:n])
+                        rem -= n
+                    f.flush()
+    except OSError:
+        pass
+    try:
+        p.unlink()
+    except OSError:
+        pass
+
+
 def load_bytes(source):
     """data: URL / file:// URL / local path -> image bytes (PNG/JPEG/BMP/GIF; others converted via PIL if present)."""
     if source.startswith("data:"):
@@ -67,8 +90,12 @@ class VisionUnavailableError(RuntimeError):
 class ResidentVision:
     def __init__(self, exe, mmproj, model, gpu=None, gpu_pci=None, threads=None, max_tokens=None, min_tokens=None,
                  extra_args=(), env=None, log=None, winjob=None, ready_timeout_s=600.0, cache_max=64,
-                 async_ready=False, defer_until=None, encode_timeout=None):
-        self.dir = work_dir()
+                 async_ready=False, defer_until=None, encode_timeout=None, ephemeral=False):
+        self.ephemeral = bool(ephemeral)
+        if self.ephemeral:
+            cache_max = 0
+            log = None
+        self.dir = None if (self.ephemeral and bool(async_ready)) else work_dir()
         if encode_timeout is None:
             encode_timeout = os.environ.get("ARCHI_VISION_TIMEOUT_S") or 60.0
         try:
@@ -113,11 +140,17 @@ class ResidentVision:
         self._await_ready(ready_timeout_s)
         self._ready_ev.set()
 
+    def _ensure_dir(self):
+        if self.dir is None:
+            self.dir = work_dir()
+        return self.dir
+
     def _launch(self):
+        wdir = self._ensure_dir()
         logf = open(self._log, "a", encoding="utf-8", errors="replace") if self._log else None
         try:
             cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if (os.name == "nt" and os.environ.get("ARCHI_NO_WINDOW") == "1") else 0
-            self.proc = subprocess.Popen(self._cmd, cwd=str(self.dir), env=self._proc_env, stdin=subprocess.PIPE,
+            self.proc = subprocess.Popen(self._cmd, cwd=str(wdir), env=self._proc_env, stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=logf if logf else subprocess.DEVNULL,
                                          text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=cflags)
         finally:
@@ -250,7 +283,8 @@ class ResidentVision:
             if not self.alive():
                 raise VisionUnavailableError(self.dead or "vision encoder is not running")
             self.cache_misses += 1
-            img, sve = self.dir / (key + ".img"), self.dir / (key + ".sve")
+            wdir = self._ensure_dir()
+            img, sve = wdir / (key + ".img"), wdir / (key + ".sve")
             try:
                 img.write_bytes(raw)
                 self.proc.stdin.write("ENC %s %s\n" % (img.name, sve.name))
@@ -263,10 +297,13 @@ class ResidentVision:
                         self.timeouts += 1
                         self._needs_restart = True
                         self._kill_child()
-                        try:
-                            sve.unlink()
-                        except OSError:
-                            pass
+                        if self.ephemeral:
+                            _scrub_unlink(sve)
+                        else:
+                            try:
+                                sve.unlink()
+                            except OSError:
+                                pass
                         raise VisionUnavailableError("vision encode timed out")
                     if line is None:
                         self.dead = "vision exited"
@@ -278,10 +315,13 @@ class ResidentVision:
                     if t and t[0] == "ERR":
                         raise ValueError("vision: " + " ".join(t[1:]))
             finally:
-                try:
-                    img.unlink()
-                except OSError:
-                    pass
+                if self.ephemeral:
+                    _scrub_unlink(img)
+                else:
+                    try:
+                        img.unlink()
+                    except OSError:
+                        pass
             self.cache[key] = (sve, n)
             keep_names = {Path(k).name for k in keep}
             for k in list(self.cache):
@@ -290,10 +330,13 @@ class ResidentVision:
                 if (self.cache[k][0].name not in keep_names and k != key
                         and not self._inuse.get(self.cache[k][0].name)):
                     p, _ = self.cache.pop(k)
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
+                    if self.ephemeral:
+                        _scrub_unlink(p)
+                    else:
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
             return sve, n
 
     def encode_all(self, sources):
@@ -319,12 +362,22 @@ class ResidentVision:
                     self._inuse[n] = c
                 else:
                     self._inuse.pop(n, None)
+                    if self.ephemeral or self.cache_max <= 0:
+                        for k in [ck for ck, (cp, _) in self.cache.items() if cp.name == n]:
+                            cp, _ = self.cache.pop(k)
+                            if self.ephemeral:
+                                _scrub_unlink(cp)
+                            else:
+                                try:
+                                    cp.unlink()
+                                except OSError:
+                                    pass
 
     def combine_embeddings(self, encoded):
         """One image -> its cached .sve; several -> a concatenated temp .sve (caller deletes it in `finally`)."""
         if len(encoded) == 1:
             return encoded[0][0]
-        out = self.dir / ("comb-%s.sve" % uuid.uuid4().hex[:12])
+        out = self._ensure_dir() / ("comb-%s.sve" % uuid.uuid4().hex[:12])
         with open(out, "wb") as f:
             for p, _ in encoded:
                 f.write(Path(p).read_bytes())
@@ -354,7 +407,14 @@ class ResidentVision:
                     f.close()
                 except Exception:
                     pass
-        shutil.rmtree(self.dir, ignore_errors=True)
+        if self.dir is not None:
+            if self.ephemeral and self.dir.exists():
+                try:
+                    for child in list(self.dir.iterdir()):
+                        _scrub_unlink(child)
+                except OSError:
+                    pass
+            shutil.rmtree(self.dir, ignore_errors=True)
         t = self._bg_thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(2.0)

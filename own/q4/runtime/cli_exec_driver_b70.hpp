@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include "../../runtime/env_b70.hpp"
+#include "q4_ephemeral_q4.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1212,6 +1213,14 @@ inline int run_cli_exec(B& b) {
 
     if (dump != nullptr) std::printf("%-24s %s\n", "logits dumped", o.dump_logits.c_str());
 
+    if (o.ephemeral) {
+        O::session_zero(ss, g, nullptr, main_cs);
+        O::gpu_stream_sync(main_cs);
+        archi_own::q4_ephemeral::secure_zero_vector(o.tokens);
+        archi_own::q4_ephemeral::secure_zero_vector(logits);
+        archi_own::q4_ephemeral::secure_zero_vector(fill_tmp);
+        archi_own::q4_ephemeral::secure_zero_vector(drive.d.usage);
+    }
     O::session_graphs_free(gr);
     O::doorbell_free(db);
     O::gpu_free(d_next);

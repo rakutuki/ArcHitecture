@@ -1488,7 +1488,7 @@ def test_wave66_cvec_preset_onboarding_and_import(tmp_path, monkeypatch, capsys)
 
 
 def test_calibrated_expert_profile_from_routing(tmp_path, capsys):
-    """Wave 7 Step W7-3: `build_pack.py profile --from-routing` builds a valid layer-asymmetric STRP v1 profile."""
+    """`build_pack.py profile --from-routing` builds a valid layer-asymmetric STRP v1 profile."""
     n_layers, n_expert = 3, 6
     # Layer 0 is sharp (concentrated on experts 4, 2); Layer 1 is broad (experts 5, 3, 1, 0 all heavily routed);
     # Layer 2 has moderate routing on experts 2, 1.
@@ -1548,3 +1548,38 @@ def test_calibrated_expert_profile_from_routing(tmp_path, capsys):
     bad_tr.write_bytes(struct.pack("<2i", 99, 2) + b"\x00" * 16)
     with pytest.raises(ValueError, match="invalid routing record"):
         bp.write_calibrated_expert_profile(str(tmp_path / "bad2.bin"), [str(bad_tr)], n_layers=3, n_expert=6)
+
+
+def test_prepare_model_uma_64k_preset_and_ephemeral_mode(tmp_path):
+    """`arc-140v-uma-32gb-64k` 64K UMA preset and `--ephemeral` confidential zero-disk config generation."""
+    assert pm.normalize_gpu_preset("arc-140v-uma-32gb-64k") == "arc-140v-uma-32gb-64k"
+    assert pm.normalize_gpu_preset("258v-64k") == "arc-140v-uma-32gb-64k"
+    assert pm.normalize_gpu_preset("uma-64k") == "arc-140v-uma-32gb-64k"
+
+    cfg_64k = pm.make_config(str(tmp_path), vision=True, model=None, gpu_preset="arc-140v-uma-32gb-64k")
+    args_64k = cfg_64k["args"]
+    assert args_64k[args_64k.index("--max-context") + 1] == "65536"
+    assert args_64k[args_64k.index("--kv") + 1] == "int8"
+    assert args_64k[args_64k.index("--pcie-frac") + 1] == "1.00"
+    assert args_64k[args_64k.index("--spec") + 1] == "4"
+    assert args_64k[args_64k.index("--ple-io") + 1] == "direct"
+    assert args_64k[args_64k.index("--mtp") + 1] == "auto"
+    assert "--ephemeral" not in args_64k
+
+    rc = pm.main([
+        "--root", str(tmp_path),
+        "--gpu-preset", "arc-140v-uma-32gb",
+        "--max-context", "65536",
+        "--ephemeral",
+        "--write-config-only",
+    ])
+    assert rc == 0
+    written = json.loads((tmp_path / "config" / "architec.json").read_text(encoding="utf-8"))
+    assert written["ephemeral"] is True
+    assert written["log"] is None
+    assert written["conversation_save"] == ""
+    assert written["expert_profile_save"] == ""
+    assert written["vision"]["cache_max"] == 0
+    w_args = written["args"]
+    assert w_args[w_args.index("--max-context") + 1] == "65536"
+    assert "--ephemeral" in w_args

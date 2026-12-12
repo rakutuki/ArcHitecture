@@ -13,7 +13,7 @@
 ![Bundled DLLs: 0](https://img.shields.io/badge/bundled%20DLLs-0-brightgreen)
 ![Hardware: Intel Arc Xe2 + x86-64-v3/Zen 5](https://img.shields.io/badge/hardware-Intel%20Arc%20Xe2%20%2B%20x86--64--v3%2FZen%205-blue)
 
-**ArcHitecture-core** (`v1.6.0`) is a self-contained local LLM inference engine and native Windows GUI launcher built for **Windows 11 + Intel Arc Xe2 GPUs** (both discrete Arc B / Arc Pro B GPUs and Core Ultra 200V integrated UMA GPUs). It runs completely standalone with zero external libraries or bundled DLLs, serving an OpenAI-compatible local API (`http://127.0.0.1:8080/v1`) with streaming, Tool Calling, multimodal Vision, and strict `json_schema` structured outputs.
+**ArcHitecture-core** (`v1.8.0`) is a self-contained local LLM inference engine and native Windows GUI launcher built for **Windows 11 + Intel Arc Xe2 GPUs** (both discrete Arc B / Arc Pro B GPUs and Core Ultra 200V integrated UMA GPUs). It runs completely standalone with zero external libraries or bundled DLLs, serving an OpenAI-compatible local API (`http://127.0.0.1:8080/v1`) with streaming, Tool Calling, multimodal Vision, and strict `json_schema` structured outputs.
 
 ## Key Features
 
@@ -32,7 +32,7 @@ Select the profile that matches your PC and workload (all models can be download
 | **`ArcHitecture-L`** | `Qwen3.8 Gyro-M` (`gyro-m`) | **32 GB RAM** (page file ≥ 32 GB) / 32 GB VRAM | Running Qwen3.8 **128K** context on 32 GB RAM PCs (**74 tok/s**) |
 | **`ArcHitecture-F`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b`) | **32 GB+ RAM** / **10–32 GB VRAM** | Fastest single & parallel throughput (**141 tok/s** solo, **209 tok/s** 4-way; **~101 tok/s** on 10 GB sim) |
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` + Loop Adapter | **32 GB+ RAM** / **10–32 GB VRAM** | Deeper multi-pass reasoning for hard math & algorithms (**102 tok/s** solo, 1× KV memory) |
-| **`ArcHitecture-S`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b-iq4-xs`) | **32 GB UMA** (Core Ultra 200V / Arc 140V) | Zero-copy 3-tier UMA laptop inference (**31.2 tok/s** PL2 peak, **19–20 tok/s** PL1 17W sustained, 32K ctx) |
+| **`ArcHitecture-S`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b-iq4-xs`) | **32 GB UMA** (Core Ultra 200V / Arc 140V) | Zero-copy 3-tier UMA laptop inference (**31.2 tok/s** PL2 peak, **21.6 tok/s** PL1 17W sustained, **32K / 64K** ctx, `--ephemeral` 0 B disk mode) |
 
 ## Quick Start (Windows)
 
@@ -67,7 +67,7 @@ Once running, connect any OpenAI-compatible client to **`http://127.0.0.1:8080/v
 | **OS** | Windows 11 24H2 (x64) |
 | **GPU** | Intel Arc Xe2 GPU: **Arc Pro B70 / B65 (32 GB)** for all profiles; **10–24 GB Arc B-Series** (`ArcHitecture-F`); **Core Ultra 200V / Arc 140V 32 GB UMA** (`ArcHitecture-S`) |
 | **CPU** | Any `x86-64-v3` CPU (`AVX2 + FMA + F16C`); AMD Zen 5 `AVX-512` and `AVX-VNNI` are dispatched automatically |
-| **RAM** | **64 GB** recommended for 252K `ArcHitecture-H`; **32 GB** supported via `ArcHitecture-F` (64K), `ArcHitecture-S` (32 GB UMA, 32K), and `ArcHitecture-L` (128K, Windows page file ≥ 32 GB) |
+| **RAM** | **64 GB** recommended for 252K `ArcHitecture-H`; **32 GB** supported via `ArcHitecture-F` (64K), `ArcHitecture-S` (32 GB UMA, 32K / 64K), and `ArcHitecture-L` (128K, Windows page file ≥ 32 GB) |
 | **Python / Build** | Python 3.11+ (Intel oneAPI 2026 `icx`, CMake 3.24+, and Ninja are required only when building from source) |
 
 ## Documentation

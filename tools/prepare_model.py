@@ -265,6 +265,21 @@ GPU_PRESETS = {
         "vram_gib": 16,
         "vram_budget_mib": None,
         "q4_max_context": 32768,
+        "q4_max_supported_context": 65536,
+        "q4_batch": "0",
+        "q4_mtp": "auto",
+        "q4_ple_io": "direct",
+        "q4_pcie_frac": "1.00",
+        "q4_spec": "4",
+        "uma_igpu": True,
+        "recommended_model": "qwen4-35b-a3b-iq4-xs",
+    },
+    "arc-140v-uma-32gb-64k": {
+        "title": "Intel Arc 140V (Core Ultra 200V / 32 GB UMA, 64K Long-Context)",
+        "vram_gib": 16,
+        "vram_budget_mib": None,
+        "q4_max_context": 65536,
+        "q4_max_supported_context": 65536,
         "q4_batch": "0",
         "q4_mtp": "auto",
         "q4_ple_io": "direct",
@@ -285,6 +300,10 @@ GPU_PRESET_ALIASES = {
     "arc-140v-uma-32gb": "arc-140v-uma-32gb", "arc-140v": "arc-140v-uma-32gb", "140v": "arc-140v-uma-32gb",
     "258v": "arc-140v-uma-32gb", "core-ultra-200v": "arc-140v-uma-32gb", "uma-32gb": "arc-140v-uma-32gb",
     "small": "arc-140v-uma-32gb",
+    "arc-140v-uma-32gb-64k": "arc-140v-uma-32gb-64k", "arc-140v-64k": "arc-140v-uma-32gb-64k",
+    "140v-64k": "arc-140v-uma-32gb-64k", "258v-64k": "arc-140v-uma-32gb-64k",
+    "core-ultra-200v-64k": "arc-140v-uma-32gb-64k", "uma-32gb-64k": "arc-140v-uma-32gb-64k",
+    "small-64k": "arc-140v-uma-32gb-64k", "uma-64k": "arc-140v-uma-32gb-64k",
 }
 
 
@@ -785,7 +804,7 @@ def find_q4_engine(root):
     return "build/architec-q4.exe"
 
 
-def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False, draft_vocab=None):
+def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False, draft_vocab=None, max_context=None, ephemeral=False):
     rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
     gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
     mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None), gpu_preset=gpu_preset)
@@ -797,6 +816,12 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
     if gp and spec["engine_family"] == "qwen4-35b-a3b":
         max_ctx = gp["q4_max_context"]
         extra += ["--ple-io", gp["q4_ple_io"], "--mtp", gp["q4_mtp"], "--batch", gp["q4_batch"]]
+    if max_context is not None:
+        if int(max_context) < 1024:
+            raise ValueError("--max-context must be >= 1024, got %r" % (max_context,))
+        max_ctx = int(max_context)
+    if ephemeral and spec["engine_family"] == "qwen4-35b-a3b":
+        extra += ["--ephemeral"]
     if loop_adapter and "loop_adapter" in p:
         extra += ["--loop-adapter", rel(p["loop_adapter"]), "--loop-mode", "auto"]
     if draft_vocab and spec["engine_family"] == "qwen4-35b-a3b":
@@ -858,6 +883,11 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
             "default_scale": 1.0,
         },
     }
+    if ephemeral:
+        cfg["ephemeral"] = True
+        cfg["log"] = None
+        cfg["expert_profile_save"] = ""
+        cfg["conversation_save"] = ""
     if vision:
         cfg["vision"] = {
             "exe": find_vision_engine(root),
@@ -866,19 +896,20 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
             "gpu": False,
             "max_tokens": 1024,
             "threads": 8,
-            "cache_max": 64,
+            "cache_max": 0 if ephemeral else 64,
         }
     return cfg
 
 
-def write_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False, draft_vocab=None):
+def write_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False, draft_vocab=None, max_context=None, ephemeral=False):
     gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
     mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None), gpu_preset=gpu_preset)
     p = paths(root, mid)
     os.makedirs(os.path.dirname(p["config"]), exist_ok=True)
     with open(p["config"], "w", encoding="utf-8", newline="\n") as f:
         json.dump(make_config(root, vision, mid, vram_budget_mib, gpu_preset=gpu_preset,
-                             loop_adapter=loop_adapter, draft_vocab=draft_vocab), f, indent=2)
+                             loop_adapter=loop_adapter, draft_vocab=draft_vocab,
+                             max_context=max_context, ephemeral=ephemeral), f, indent=2)
         f.write("\n")
     return p["config"]
 
@@ -904,7 +935,7 @@ def main(argv=None):
     ap.add_argument("--model", type=_model_arg, default=None,
                     help="auto, ud-iq4-xs, iq3-s (default when no --gpu-preset), gyro-m, qwen4-35b-a3b or qwen4-35b-a3b-iq4-xs (aliases accepted)")
     ap.add_argument("--gpu-preset", type=_gpu_preset_arg, default=None,
-                    help="Intel Arc B / Arc Pro B / Core Ultra 200V UMA preset: b570-10gb, b580-12gb, pro-b50-16gb, pro-b60-24gb, pro-b65-32gb, pro-b70-32gb, arc-140v-uma-32gb")
+                    help="Intel Arc B / Arc Pro B / Core Ultra 200V UMA preset: b570-10gb, b580-12gb, pro-b50-16gb, pro-b60-24gb, pro-b65-32gb, pro-b70-32gb, arc-140v-uma-32gb, arc-140v-uma-32gb-64k")
     ap.add_argument("--draft-vocab", default=None,
                     help="qwen4-35b-a3b only: optional frequency-calibrated draft_vocab.bin path (from tools/make_draft_vocab.py)")
     ap.add_argument("--list-models", action="store_true", help="print the model catalog and exit")
@@ -915,6 +946,10 @@ def main(argv=None):
     ap.add_argument("--write-config-only", action="store_true")
     ap.add_argument("--vram-budget-mib", type=int, default=None, metavar="N",
                     help="append --vram-budget-mib N to the engine args of the generated config")
+    ap.add_argument("--max-context", type=int, default=None, metavar="TOKENS",
+                    help="override --max-context in the generated config (e.g. 65536 for 64K on 32 GB UMA)")
+    ap.add_argument("--ephemeral", action="store_true",
+                    help="enable confidential zero-disk mode (0 B logs/conversations/learned profile on disk + exit zero-clear)")
     ap.add_argument("--loop-adapter", action="store_true",
                     help="qwen4-35b-a3b only: also fetch the Adaptive Looped sidecar (24 MB, Apache-2.0) "
                          "and enable it (--loop-adapter/--loop-mode auto) in the generated config")
@@ -952,7 +987,8 @@ def main(argv=None):
     if a.write_config_only:
         os.makedirs(cvec_dir(root), exist_ok=True)
         print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset,
-                                      loop_adapter=loop, draft_vocab=a.draft_vocab))
+                                      loop_adapter=loop, draft_vocab=a.draft_vocab,
+                                      max_context=a.max_context, ephemeral=bool(a.ephemeral)))
         return 0
 
     p, items, missing = status(root, vision, model, loop_adapter=loop)
@@ -1027,7 +1063,9 @@ def main(argv=None):
                 raise RuntimeError("make_draft_vocab failed (rc=%d)" % rc_dv)
             eff_draft_vocab = dv_dest
     os.makedirs(cvec_dir(root), exist_ok=True)
-    print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset, loop_adapter=loop, draft_vocab=eff_draft_vocab))
+    print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset,
+                                  loop_adapter=loop, draft_vocab=eff_draft_vocab,
+                                  max_context=a.max_context, ephemeral=bool(a.ephemeral)))
     return 0
 
 

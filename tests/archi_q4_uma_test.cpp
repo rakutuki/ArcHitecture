@@ -8,6 +8,8 @@
 // offsets and non-4KiB EOF).
 
 #include "runtime/q4_uma_policy_q4.hpp"
+#include "runtime/q4_ephemeral_q4.hpp"
+#include "runtime/cli_options_b70.hpp"
 #include "memory/q4_uma_direct_loader.hpp"
 #include "runtime/b70_startup_policy.hpp"
 #include "runtime/q4_draft_vocab_util.hpp"
@@ -365,7 +367,7 @@ void test_direct_io_loader_and_cold_reader() {
             chk(race_err.load() == 0, "concurrent L2 read_at/put_victim/getters race-free and bit-exact");
         }
 
-        // Wave 7 Step W7-3: try_put_victim + read_for_async_hotswap (L2 hit & lock-free TLS Direct I/O cold miss)
+        // try_put_victim + read_for_async_hotswap (L2 hit & lock-free TLS Direct I/O cold miss)
         {
             chk(!reader.try_put_victim(0, 0, golden.data()) && !reader.try_put_victim(0, 16384, nullptr),
                 "try_put_victim rejects zero-byte and nullptr inputs");
@@ -512,6 +514,50 @@ void test_w7_3_l1_hotswap_policy() {
         "resolve_uma_hotswap_decay preserves 4-window EMA half-life across 2-window ticks");
 }
 
+void test_w7_4_ephemeral_confidential_mode() {
+    namespace ep = archi_own::q4_ephemeral;
+    namespace cli = archi_own::cli;
+
+    chk(!ep::parse_ephemeral_env(nullptr) && !ep::parse_ephemeral_env("") &&
+        !ep::parse_ephemeral_env("0") && !ep::parse_ephemeral_env("off"),
+        "ARCHI_EPHEMERAL defaults to OFF and treats 0/off as disabled");
+    chk(ep::parse_ephemeral_env("1") && ep::parse_ephemeral_env("true"),
+        "ARCHI_EPHEMERAL recognizes 1/true");
+
+    cli::Options o;
+    bool have_tok = false, have_ls = false;
+    const char* argv_ephem[] = {
+        "architec-q4", "--serve",
+        "--conversation-save", "data/conv", "--conversation-save-compress",
+        "--expert-profile-save", "data/learned.bin",
+        "--dump-routing", "route.bin", "--dump-logits", "logits.bin",
+        "--ephemeral",
+        "--dump-layers", "layers.bin", "--window-hashes", "wh.txt"
+    };
+    const auto pr = cli::parse_cli_args((int)(sizeof(argv_ephem) / sizeof(argv_ephem[0])), argv_ephem, o, have_tok, have_ls);
+    chk(pr.status == archi_own::cli::ParseResult::Status::ok && o.ephemeral && ep::runtime_ephemeral_active(),
+        "--ephemeral parses cleanly and latches runtime_ephemeral_active()");
+    chk(o.conversation_save.empty() && o.conversation_save_checkpoints == 0 && !o.conversation_save_compress &&
+        o.expert_profile_save.empty() && o.dump_routing.empty() && o.dump_logits.empty() &&
+        o.dump_layers.empty() && o.window_hashes.empty(),
+        "--ephemeral scrubs every disk save and diagnostic dump option to empty");
+
+    cli::Options o2;
+    const char* argv_no[] = {"architec-q4", "--ephemeral", "--no-ephemeral", "--conversation-save", "data/conv"};
+    const auto pr2 = cli::parse_cli_args(5, argv_no, o2, have_tok, have_ls);
+    chk(pr2.status == archi_own::cli::ParseResult::Status::ok && !o2.ephemeral && !ep::runtime_ephemeral_active() && o2.conversation_save == "data/conv",
+        "--no-ephemeral restores normal persistence options");
+
+    std::vector<int32_t> secret_toks = {101, 202, 303, 404};
+    const int32_t* raw_ptr = secret_toks.data();
+    ep::secure_zero_vector(secret_toks);
+    chk(secret_toks.empty() && raw_ptr[0] == 0 && raw_ptr[1] == 0 && raw_ptr[2] == 0 && raw_ptr[3] == 0,
+        "secure_zero_vector zeroes underlying volatile token buffer before clear()");
+    std::string secret_str = "CONFIDENTIAL_PROMPT_PAYLOAD";
+    ep::secure_zero_string(secret_str);
+    chk(secret_str.empty(), "secure_zero_string wipes and empties string");
+}
+
 }  // namespace
 
 int main() {
@@ -522,6 +568,7 @@ int main() {
     test_draft_vocab_validation_and_resolution();
     test_wddm_residency_cap();
     test_w7_3_l1_hotswap_policy();
+    test_w7_4_ephemeral_confidential_mode();
     std::printf("archi_q4_uma_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

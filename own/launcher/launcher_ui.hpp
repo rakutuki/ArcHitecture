@@ -76,6 +76,7 @@ enum ControlId : int {
     IDC_BTN_START       = 1101,
     IDC_BTN_STOP        = 1102,
     IDC_BTN_COPY_URL    = 1115,
+    IDC_CHK_EPHEMERAL   = 1116,
     IDC_CMB_PACK        = 1103,
     IDC_EDT_HOST        = 1104,
     IDC_EDT_PORT        = 1105,
@@ -380,6 +381,8 @@ private:
     HWND lbl_mem_diag_ = nullptr;
     HWND chk_lg_en_ = nullptr;
     HWND lbl_lg_badge_ = nullptr;
+    HWND chk_ephemeral_ = nullptr;
+    bool active_run_ephemeral_ = false;
     HWND chk_filter_kw_ = nullptr;
     HWND lbl_kw_count_ = nullptr;
     HWND chk_autoscroll_ = nullptr;
@@ -736,6 +739,7 @@ private:
         // Runtime control on Main tab (Language Guard toggle only; Control Vector lives in Advanced tab)
         chk_lg_en_    = make_check(L"日本語出力ガード（他言語混入を抑制）", IDC_CHK_LG_EN, &tab_main_ctrls_);
         lbl_lg_badge_ = make_card_label(L"モード: auto", &tab_main_ctrls_);
+        chk_ephemeral_ = make_check(L"機密エフェメラル（SSD痕跡0B・終了時ゼロクリア）", IDC_CHK_EPHEMERAL, &tab_main_ctrls_);
 
         // Log viewer
         chk_filter_kw_  = make_check(L"定期チェック(keepwarm)ログを除外", IDC_CHK_FILTER_KW, &tab_main_ctrls_);
@@ -917,8 +921,9 @@ private:
             const int c2_h = card_hdr + row_h + dp(14);
             sections_.push_back({{pad, y, pad + cw, y + c2_h}, L"ランタイム制御（既定 OFF・詳細設定タブで調整可能）"});
             cy = y + card_hdr + dp(4);
-            move(chk_lg_en_, ix, cy, dp(290), row_h);
-            move(lbl_lg_badge_, ix + dp(298), cy + dp(4), iw - dp(298), row_h);
+            move(chk_lg_en_, ix, cy, dp(286), row_h);
+            move(lbl_lg_badge_, ix + dp(292), cy + dp(4), dp(112), row_h);
+            move(chk_ephemeral_, ix + dp(410), cy, std::max(dp(220), iw - dp(410)), row_h);
             y += c2_h + dp(10);
 
             // Card 3: Real-time Log Viewer (fills remaining height)
@@ -1143,6 +1148,7 @@ private:
         update_mem_diag();
 
         ::SendMessageW(chk_lg_en_, BM_SETCHECK, cfg_.lang_guard_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        ::SendMessageW(chk_ephemeral_, BM_SETCHECK, cfg_.ephemeral ? BST_CHECKED : BST_UNCHECKED, 0);
         ::SendMessageW(cmb_lg_mode_, CB_SETCURSEL, (cfg_.lang_guard_mode == "ja") ? 1 : 0, 0);
 
         ::SendMessageW(chk_cv_en_, BM_SETCHECK, cfg_.cvec_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1194,6 +1200,7 @@ private:
             }
         }
 
+        cfg_.ephemeral = (::SendMessageW(chk_ephemeral_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         cfg_.lang_guard_enabled = (::SendMessageW(chk_lg_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         int lg_idx = static_cast<int>(::SendMessageW(cmb_lg_mode_, CB_GETCURSEL, 0, 0));
         cfg_.lang_guard_mode = cfg_.lang_guard_enabled ? ((lg_idx == 1) ? "ja" : "auto") : "off";
@@ -1302,6 +1309,7 @@ private:
         ::EnableWindow(cmb_ctx_, idle);
         ::EnableWindow(cmb_mem_, idle);
         ::EnableWindow(chk_lg_en_, idle);
+        ::EnableWindow(chk_ephemeral_, idle);
         ::EnableWindow(chk_cv_en_, idle);
 
         // Advanced tab controls
@@ -1684,12 +1692,15 @@ private:
             return;
         }
 
-        // Write live active config to logs/launcher-active-config.json (never mutates protected prod JSONs)
         fs::path runtime_cfg = root_dir_ / L"logs" / L"launcher-active-config.json";
-        std::string serr;
-        if (!save_config_file(runtime_cfg, eff_cfg, &serr)) {
-            ::MessageBoxW(hwnd_, utf8_to_wide(serr).c_str(), L"実行設定書込失敗", MB_OK | MB_ICONERROR);
-            return;
+        if (eff_cfg.ephemeral && !cfg_.config_path.empty() && fs::exists(fs::path(utf8_to_wide(cfg_.config_path)))) {
+            runtime_cfg = fs::path(utf8_to_wide(cfg_.config_path));
+        } else {
+            std::string serr;
+            if (!save_config_file(runtime_cfg, eff_cfg, &serr)) {
+                ::MessageBoxW(hwnd_, utf8_to_wide(serr).c_str(), L"実行設定書込失敗", MB_OK | MB_ICONERROR);
+                return;
+            }
         }
 
         ensure_setvars_env_captured();
@@ -1703,6 +1714,7 @@ private:
         env_ov[L"ARCHI_SKIP_DEVICE_TUNE"] = L"1";
         env_ov[L"ARCHI_ARENA_NO_REGISTER"] = L"1";
         apply_memory_profile_env(env_ov, prefs_.memory_profile, ram_now);
+        if (eff_cfg.ephemeral) env_ov[L"ARCHI_EPHEMERAL"] = L"1";
         if (!env_.serve_pythonpath.empty()) {
             std::wstring cur_pp = get_env_wide(L"PYTHONPATH");
             env_ov[L"PYTHONPATH"] = cur_pp.empty()
@@ -1716,7 +1728,7 @@ private:
             }
         }
 
-        if (!eff_cfg.log_path.empty()) {
+        if (!eff_cfg.ephemeral && !eff_cfg.log_path.empty()) {
             fs::path lp = resolve_rel_path(root_dir_, eff_cfg.log_path);
             tailer_.attach(lp);
         }
@@ -1736,6 +1748,7 @@ private:
         }
 
         mode_ = RunMode::ServerRunning;
+        active_run_ephemeral_ = eff_cfg.ephemeral;
         std::wstring pack_short =
             utf8_to_wide(format_pack_display_label(fs::path(utf8_to_wide(eff_cfg.pack_dir)), eff_cfg.native_gguf));
         set_ctrl_text(lbl_status_, L"状態: 起動中... (" + pack_short + L" / PID=" + std::to_wstring(proc_.pid()) + L")");
@@ -2376,6 +2389,10 @@ private:
                 } else if (prev == RunMode::ModelSetup) {
                     on_model_setup_exited(rc);
                 } else if (prev == RunMode::ServerRunning) {
+                    if (active_run_ephemeral_) {
+                        set_ctrl_text(edt_log_, L"");
+                        active_run_ephemeral_ = false;
+                    }
                     set_ctrl_text(lbl_status_, L"状態: 終了 (rc=" + std::to_wstring(rc) + L")");
                     append_log_ui(L"[launcher] サーバープロセス終了 (rc=" + std::to_wstring(rc) + L")");
                 }

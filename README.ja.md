@@ -13,7 +13,7 @@
 ![Bundled DLLs: 0](https://img.shields.io/badge/bundled%20DLLs-0-brightgreen)
 ![Hardware: Intel Arc Xe2 + x86-64-v3/Zen 5](https://img.shields.io/badge/hardware-Intel%20Arc%20Xe2%20%2B%20x86--64--v3%2FZen%205-blue)
 
-**ArcHitecture-core**（`v1.6.0`）は、**Windows 11 ＋ Intel Arc Xe2 GPU**（デスクトップ向け Arc B / Arc Pro B および Core Ultra 200V 統合メモリ iGPU）向けに設計された自己完結型のローカル LLM 推論エンジン＆ネイティブ GUI ランチャーです。外部ライブラリや同梱 DLL を一切必要とせず単体で動作し、ストリーミング・Tool Calling・画像認識（Vision）・厳格な `json_schema` 構造化出力に対応した OpenAI 互換ローカル API（`http://127.0.0.1:8080/v1`）を提供します。
+**ArcHitecture-core**（`v1.8.0`）は、**Windows 11 ＋ Intel Arc Xe2 GPU**（デスクトップ向け Arc B / Arc Pro B および Core Ultra 200V 統合メモリ iGPU）向けに設計された自己完結型のローカル LLM 推論エンジン＆ネイティブ GUI ランチャーです。外部ライブラリや同梱 DLL を一切必要とせず単体で動作し、ストリーミング・Tool Calling・画像認識（Vision）・厳格な `json_schema` 構造化出力に対応した OpenAI 互換ローカル API（`http://127.0.0.1:8080/v1`）を提供します。
 
 ## 主な特徴
 
@@ -32,7 +32,7 @@
 | **`ArcHitecture-L`** | `Qwen3.8 Gyro-M`（`gyro-m`） | **32 GB RAM**（ページファイル 32 GB 以上）/ 32 GB VRAM | 32 GB RAM 環境で Qwen3.8 を **128K** コンテキスト運用（**74 tok/s**） |
 | **`ArcHitecture-F`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b`） | **32 GB+ RAM** / **10〜32 GB VRAM** | 最高速度・並列処理（単発 **141 tok/s**・4 並列 **209 tok/s**；10 GB 模擬 **約 101 tok/s**） |
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` ＋ Loop アダプタ | **32 GB+ RAM** / **10–32 GB VRAM** | 数学・アルゴリズム等の難問に対する深思考モード（単発 **102 tok/s**・1×KV 省メモリ） |
-| **`ArcHitecture-S`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b-iq4-xs`） | **32 GB 統合メモリ**（Core Ultra 200V / Arc 140V） | ノート PC 向け 3 層 UMA ゼロコピー推論（PL2 ピーク **31.2 tok/s**・PL1 17W 定常 **19〜20 tok/s**・32K） |
+| **`ArcHitecture-S`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b-iq4-xs`） | **32 GB 統合メモリ**（Core Ultra 200V / Arc 140V） | ノート PC 向け 3 層 UMA ゼロコピー推論（PL2 ピーク **31.2 tok/s**・PL1 17W 定常 **21.6 tok/s**・**32K / 64K**・`--ephemeral` 機密モード） |
 
 ## クイックスタート（Windows）
 
@@ -67,7 +67,7 @@ start.bat
 | **OS** | Windows 11 24H2（x64） |
 | **GPU** | Intel Arc Xe2 GPU：全プロファイル対応は **Arc Pro B70 / B65（32 GB）**、`ArcHitecture-F` は **10〜24 GB Arc B シリーズ**、`ArcHitecture-S` は **Core Ultra 200V / Arc 140V（32 GB UMA）** に対応 |
 | **CPU** | 汎用 `x86-64-v3` CPU（`AVX2 + FMA + F16C`；AMD Zen 5 `AVX-512` や `AVX-VNNI` は実行時に自動適用） |
-| **RAM** | **64 GB 推奨**（252K `ArcHitecture-H`）；**32 GB 対応**（`ArcHitecture-F` 64K、`ArcHitecture-S` 32 GB UMA / 32K、およびページファイル 32 GB 以上での `ArcHitecture-L` 128K） |
+| **RAM** | **64 GB 推奨**（252K `ArcHitecture-H`）；**32 GB 対応**（`ArcHitecture-F` 64K、`ArcHitecture-S` 32 GB UMA / 32K・64K、およびページファイル 32 GB 以上での `ArcHitecture-L` 128K） |
 | **Python / ビルド** | Python 3.11 以上（Intel oneAPI 2026 `icx`・CMake 3.24+・Ninja はソースからビルドする場合のみ必要） |
 
 ## ドキュメント一覧

@@ -1295,5 +1295,190 @@ class TestArchitecPrefix(unittest.TestCase):
             rig.cleanup()
 
 
+FAKE_EPHEMERAL_ENGINE = r'''
+import os, queue, sys, threading
+if "--ephemeral" not in sys.argv:
+    sys.stderr.write("missing --ephemeral\n")
+    sys.exit(2)
+if os.environ.get("ARCHI_EPHEMERAL") != "1":
+    sys.stderr.write("missing ARCHI_EPHEMERAL=1\n")
+    sys.exit(3)
+for forbidden in ("--conversation-save", "--expert-profile-save", "--routing-out", "--trace-jsonl"):
+    if forbidden in sys.argv:
+        sys.stderr.write("forbidden flag: " + forbidden + "\n")
+        sys.exit(4)
+ctx = 8192
+if "--max-context" in sys.argv:
+    i = sys.argv.index("--max-context")
+    if i + 1 < len(sys.argv):
+        ctx = int(sys.argv[i + 1])
+q = queue.Queue()
+def rd():
+    for line in sys.stdin:
+        if line.strip() != "STOP":
+            q.put(line)
+    q.put(None)
+threading.Thread(target=rd, daemon=True).start()
+print("INFO engine=architec-q4-1.8.0 expert_slots=16 spec_window=min-p", flush=True)
+print("READY %d stop" % ctx, flush=True)
+while True:
+    line = q.get()
+    if line is None:
+        break
+    t = line.split()
+    if not t:
+        continue
+    if t[0] == "QUIT":
+        break
+    if t[0] not in ("GEN", "GENI"):
+        continue
+    ids = [int(i) for i in t[-1].split(",")]
+    out = b"EPHEMERAL_OK"
+    print("RESUME 0", flush=True)
+    print("PP 0 %d 1 100" % len(ids), flush=True)
+    print("PP %d %d 2 100" % (len(ids), len(ids)), flush=True)
+    for b in out:
+        print("T", b, flush=True)
+    print("DONE %d %d 2 4 stop 2 3 0" % (len(out), len(ids)), flush=True)
+'''
+
+
+class TestEphemeralConfidentialMode(unittest.TestCase):
+    def test_helpers_and_arg_scrubbing(self):
+        from own.serve.server import resolve_ephemeral, scrub_ephemeral_engine_args, set_or_replace_arg
+        self.assertFalse(resolve_ephemeral(None, {}, {}))
+        self.assertTrue(resolve_ephemeral(True, {"ephemeral": False}, {"ARCHI_EPHEMERAL": "0"}))
+        self.assertFalse(resolve_ephemeral(False, {"ephemeral": True}, {"ARCHI_EPHEMERAL": "1"}))
+        self.assertTrue(resolve_ephemeral(None, {"ephemeral": True}, {}))
+        self.assertTrue(resolve_ephemeral(None, {}, {"ARCHI_EPHEMERAL": "1"}))
+        self.assertTrue(resolve_ephemeral(None, {"args": ["--pack", "x", "--ephemeral"]}, {}))
+        self.assertFalse(resolve_ephemeral(None, {"args": ["--ephemeral", "--no-ephemeral"]}, {}))
+
+        scrubbed = scrub_ephemeral_engine_args([
+            "--pack", "p",
+            "--conversation-save", "data/conv",
+            "--conversation-save-compress",
+            "--conversation-save-mib=512",
+            "--expert-profile", "data/profile.bin",
+            "--expert-profile-save", "data/learned.bin",
+            "--expert-profile-save-every", "600",
+            "--routing-out", "trace.bin",
+            "--trace-jsonl", "trace.jsonl",
+            "--no-ephemeral",
+        ])
+        self.assertEqual(scrubbed, ["--pack", "p", "--expert-profile", "data/profile.bin", "--ephemeral"])
+        self.assertEqual(
+            set_or_replace_arg(["--pack", "p", "--max-context", "32768", "--kv", "int8"], "--max-context", "65536"),
+            ["--pack", "p", "--max-context", "65536", "--kv", "int8"],
+        )
+
+    def test_zero_byte_disk_footprint_e2e(self):
+        from own.serve.server import build_service
+        bin_dir = Path(tempfile.mkdtemp(prefix="owneph-bin-"))
+        work_dir = Path(tempfile.mkdtemp(prefix="owneph-work-"))
+        try:
+            eng_py = bin_dir / "fake_eph_engine.py"
+            vis_py = bin_dir / "fake_eph_vision.py"
+            eng_py.write_text(FAKE_EPHEMERAL_ENGINE, encoding="utf-8")
+            vis_py.write_text(FAKE_VISION, encoding="utf-8")
+            mmproj_dummy = bin_dir / "mmproj.gguf"
+            model_dummy = bin_dir / "model.gguf"
+            mmproj_dummy.write_bytes(b"GGUF")
+            model_dummy.write_bytes(b"GGUF")
+
+            def snapshot(root: Path):
+                snap = {}
+                for p in sorted(root.rglob("*")):
+                    rel = p.relative_to(root).as_posix()
+                    snap[rel] = ("dir", 0) if p.is_dir() else ("file", p.stat().st_size)
+                return snap
+
+            before = snapshot(work_dir)
+            self.assertEqual(before, {})
+
+            cfg = {
+                "exe": [sys.executable, "-I", str(eng_py)],
+                "cwd": str(work_dir),
+                "tokenizer": "__missing_byte_fallback__",
+                "model_name": "architec-qwen4-35b-a3b-iq4-xs",
+                "keepwarm": 0,
+                "log": str(work_dir / "data" / "logs" / "architec.log"),
+                "conversation_save": str(work_dir / "data" / "conversations"),
+                "conversation_save_compress": True,
+                "expert_profile_save": str(work_dir / "data" / "expert_profile_learned.bin"),
+                "expert_profile_save_every": 60,
+                "args": ["--max-context", "32768", "--kv", "int8"],
+                "env": {
+                    "ARCHI_CONVERSATION_SAVE": str(work_dir / "data" / "env_conv"),
+                    "ARCHI_ROUTING_OUT": str(work_dir / "data" / "routing.bin"),
+                },
+                "vision": {
+                    "exe": [sys.executable, "-I", str(vis_py)],
+                    "mmproj": str(mmproj_dummy),
+                    "model": str(model_dummy),
+                    "cache_max": 64,
+                },
+            }
+
+            svc = build_service(cfg, engine_kind="architec", ephemeral=True, max_context=65536)
+            srv = OwnServer(("127.0.0.1", 0), svc)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base = "http://127.0.0.1:%d" % srv.server_address[1]
+            try:
+                for _ in range(80):
+                    h = http_json(base + "/health")
+                    if h.get("loaded"):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(h.get("loaded"))
+                self.assertIs(h.get("ephemeral"), True)
+
+                tok_res = http_json(base + "/v1/tokenize", {"text": "confidential check"})
+                self.assertEqual(tok_res["max_context"], 65536)
+
+                convs = http_json(base + "/v1/conversations")
+                self.assertFalse(convs["enabled"])
+                self.assertEqual(convs["items"], [])
+
+                r1 = http_json(base + "/v1/chat/completions", {
+                    "model": "architec-qwen4-35b-a3b-iq4-xs",
+                    "messages": [{"role": "user", "content": "CONFIDENTIAL-PAYLOAD-7788"}],
+                    "max_tokens": 16,
+                    "temperature": 0,
+                    "architec_session_id": "secret-session-01",
+                })
+                self.assertEqual(r1["choices"][0]["message"]["content"], "EPHEMERAL_OK")
+
+                r2 = http_json(base + "/v1/chat/completions", {
+                    "model": "architec-qwen4-35b-a3b-iq4-xs",
+                    "messages": [
+                        {"role": "user", "content": "CONFIDENTIAL-PAYLOAD-7788"},
+                        {"role": "assistant", "content": "EPHEMERAL_OK"},
+                        {"role": "user", "content": "SECOND-SECRET-TURN"},
+                    ],
+                    "max_tokens": 16,
+                    "temperature": 0,
+                    "architec_session_id": "secret-session-01",
+                })
+                self.assertEqual(r2["choices"][0]["message"]["content"], "EPHEMERAL_OK")
+                self.assertEqual(snapshot(work_dir), {})
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                svc.close()
+
+            after = snapshot(work_dir)
+            self.assertEqual(after, {})
+            self.assertEqual(len(svc.history), 0)
+            self.assertEqual(len(svc.ptc.entries), 0)
+            self.assertEqual(svc.totals["requests"], 0)
+            if svc.vision is not None:
+                self.assertIsNone(svc.vision.dir)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            shutil.rmtree(bin_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

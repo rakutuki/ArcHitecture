@@ -22,6 +22,7 @@
 
 #include "serve_protocol_b70.hpp"
 #include "../../runtime/env_b70.hpp"
+#include "q4_ephemeral_q4.hpp"
 #include "../weights/loop_sidecar_q4.hpp"
 
 #include <algorithm>
@@ -348,6 +349,7 @@ struct Options {
     int64_t conversation_save_mib = 16384;
     int64_t conversation_save_hours = 48;
     bool conversation_save_compress = false;   // the floating-point parts through the built-in ACZ1 codec (byte shuffle + LZ4, in parallel)
+    bool ephemeral = false;                    ///< --ephemeral / ARCHI_EPHEMERAL=1: 0 B disk writes + volatile zero-clear on exit
     /// --serve: park only after the conversation has advanced this many tokens past the copy it would supersede.
     /// A conversation that moved a few hundred tokens writes a full snapshot again, and the turn after that drops it
     /// (drop_superseded) after writing the same bytes once more, so on a long single conversation every turn pays a
@@ -816,7 +818,8 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             if (end != tn && std::isfinite(v)) o.top_nsigma = v;
         }
     }
-    bool batch_cli_set = false;   // --batch / --slots given: ARCHI_BATCH does not override it
+    bool batch_cli_set = false;
+    bool ephemeral_cli_set = false;   // --batch / --slots given: ARCHI_BATCH does not override it
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         bool missing = false;
@@ -1231,6 +1234,8 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
         else if (a == "--no-publish-kernel") o.no_publish_kernel = true;
         else if (a == "--no-fused-gdn") o.no_fused_gdn = true;
         else if (a == "--no-fast-select") o.no_fast_select = true;
+        else if (a == "--ephemeral") { o.ephemeral = true; ephemeral_cli_set = true; }
+        else if (a == "--no-ephemeral") { o.ephemeral = false; ephemeral_cli_set = true; }
         else {
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.
@@ -1258,6 +1263,14 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
     if (const char* kv = archi::env::get("ARCHI_BATCH_DISABLE"); kv != nullptr && *kv != '\0' && std::strcmp(kv, "0") != 0) {
         o.batch = 0;
         o.batch_auto = false;
+    }
+    if (!ephemeral_cli_set && archi_own::q4_ephemeral::parse_ephemeral_env()) {
+        o.ephemeral = true;
+    }
+    if (o.ephemeral) {
+        archi_own::q4_ephemeral::apply_ephemeral_lockdown(o);
+    } else {
+        archi_own::q4_ephemeral::set_runtime_ephemeral_active(false);
     }
     return res;
 }

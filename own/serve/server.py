@@ -28,7 +28,7 @@ from . import radical_fold as rf
 from . import structured_output as so
 from .engine_ipc import EngineDied, EngineStarting, ArchitecEngine
 from .env_util import get_env_layered
-from .vision_ipc import ResidentVision, VisionUnavailableError
+from .vision_ipc import ResidentVision, VisionUnavailableError, _scrub_unlink
 from .winjob import KeepAwake, WinJob
 
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
@@ -88,6 +88,104 @@ def learned_profile_args(cfg: dict, args: list[str]) -> list[str]:
         if learned is not None and learned == base:
             args[i] = save
     return args
+
+
+_EPHEMERAL_VALUE_FLAGS = (
+    "--conversation-save",
+    "--conversation-save-checkpoints",
+    "--conversation-save-mib",
+    "--conversation-save-hours",
+    "--expert-profile-save",
+    "--expert-profile-save-every",
+    "--routing-out",
+    "--trace-jsonl",
+)
+_EPHEMERAL_STANDALONE_FLAGS = ("--conversation-save-compress", "--no-ephemeral")
+
+
+def set_or_replace_arg(args: list[str], flag: str, value: str) -> list[str]:
+    """Replace `[flag, old]` (or `flag=old`) in `args`, or append `[flag, value]` when absent."""
+    out, replaced, i = [], False, 0
+    eq_prefix = flag + "="
+    while i < len(args):
+        tok = str(args[i])
+        if tok == flag:
+            if not replaced:
+                out.extend([flag, str(value)])
+                replaced = True
+            i += 2 if i + 1 < len(args) else 1
+            continue
+        if tok.startswith(eq_prefix):
+            if not replaced:
+                out.extend([flag, str(value)])
+                replaced = True
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced:
+        out.extend([flag, str(value)])
+    return out
+
+
+def _parse_bool_token(v, name="ephemeral"):
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int):
+        return bool(v)
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if not s:
+            return None
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+    raise ValueError(f'"{name}" must be a boolean, not {v!r}')
+
+
+def resolve_ephemeral(cli=None, cfg=None, env=None) -> bool:
+    """CLI --ephemeral/--no-ephemeral > config \"ephemeral\" > ARCHI_EPHEMERAL > engine args --ephemeral > False."""
+    cfg = cfg or {}
+    b_cli = _parse_bool_token(cli, "--ephemeral")
+    if b_cli is not None:
+        return b_cli
+    b_cfg = _parse_bool_token(cfg.get("ephemeral"), "ephemeral")
+    if b_cfg is not None:
+        return b_cfg
+    senv = os.environ if env is None else env
+    cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else None
+    b_env = _parse_bool_token(get_env_layered("ARCHI_EPHEMERAL", senv, cfg_env), "ARCHI_EPHEMERAL")
+    if b_env is not None:
+        return b_env
+    arg_state = None
+    for tok in (cfg.get("args") or ()):
+        if tok == "--ephemeral":
+            arg_state = True
+        elif tok == "--no-ephemeral":
+            arg_state = False
+    return bool(arg_state)
+
+
+def scrub_ephemeral_engine_args(args: list[str]) -> list[str]:
+    """Strip all disk-persistence flags from engine CLI args and ensure `--ephemeral` is present."""
+    out, i = [], 0
+    val_eq = tuple(f + "=" for f in _EPHEMERAL_VALUE_FLAGS)
+    while i < len(args):
+        tok = str(args[i])
+        if tok in _EPHEMERAL_VALUE_FLAGS:
+            i += 2 if i + 1 < len(args) else 1
+            continue
+        if tok.startswith(val_eq) or tok in _EPHEMERAL_STANDALONE_FLAGS:
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if "--ephemeral" not in out:
+        out.append("--ephemeral")
+    return out
 
 
 class FifoLock:
@@ -279,7 +377,8 @@ class Service:
         return matches_model_id(requested, self.model_name)
 
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False):
+        self.ephemeral = bool(ephemeral)
         self.top_nsigma_default = top_nsigma_default if top_nsigma_default and top_nsigma_default > 0.0 else -1.0
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
@@ -296,7 +395,7 @@ class Service:
         self.keepwarm_stats = dict(count=0, last_ok_ts=None, last_ms=None, failures=0)
         self.since = time.time()
         self.started_at = time.time()
-        self.conversation_save_dir = conversation_save_dir
+        self.conversation_save_dir = None if self.ephemeral else conversation_save_dir
         self.api_key = api_key if isinstance(api_key, str) and api_key.strip() else None
         self._stat_lock = threading.Lock()
         self.structured_stats = {"requests": 0, "valid_json": 0, "invalid_json": 0, "retries": 0, "schema_invalid": 0}
@@ -662,10 +761,13 @@ class Service:
             if use_batch and seg_it is not None:
                 seg_it.close()                        # consumer abort: BSTOP + drain BDONE before the slot is reused
             if emb_file and Path(str(emb_file)).name.startswith("comb-"):
-                try:
-                    os.unlink(str(emb_file))
-                except OSError:
-                    pass
+                if self.ephemeral:
+                    _scrub_unlink(emb_file)
+                else:
+                    try:
+                        os.unlink(str(emb_file))
+                    except OSError:
+                        pass
             if encoded and hasattr(self.vision, "release"):
                 self.vision.release(encoded)
             with self.mu:
@@ -715,10 +817,21 @@ class Service:
             except Exception:
                 pass
         for c in (self.engine, self.vision):
+            if c is None:
+                continue
             try:
                 c.close() if hasattr(c, "close") else c.shutdown()
             except Exception:
                 pass
+        if self.ephemeral:
+            with self.ptc.mu:
+                self.ptc.entries.clear()
+            with self.mu:
+                self.history.clear()
+                self._batch_live.clear()
+                self.live.update(state="idle", prompt_read=0, prompt_total=0, generated=0, tok_s=0.0)
+                for k in list(self.totals):
+                    self.totals[k] = 0.0 if isinstance(self.totals[k], float) else 0
 
 
 def _tool_json(i, c):
@@ -766,6 +879,12 @@ class Handler(BaseHTTPRequestHandler):
             ok = hmac.compare_digest(c.encode("utf-8"), want) or ok
         if ok:
             return True
+        try:
+            cl = int(self.headers.get("Content-Length") or 0)
+            if 0 < cl <= 65536:
+                self.rfile.read(cl)
+        except Exception:
+            pass
         self._json(401, {"error": {"message": "Invalid or missing API key", "type": "authentication_error",
                                    "code": "invalid_api_key"}}, {"WWW-Authenticate": "Bearer"})
         return False
@@ -780,6 +899,8 @@ class Handler(BaseHTTPRequestHandler):
             bi = s.batch_info()
             if bi["batch_enabled"]:                   # legacy single-slot /health stays byte-identical
                 h.update(batch_slots=bi["batch_slots"], active_slots=bi["active_slots"])
+            if s.ephemeral:
+                h["ephemeral"] = True
             self._json(200, h)
         elif p in ("/v1/models", "/models"):
             self._json(200, {"object": "list", "data": [s.model_card()]})
@@ -1008,14 +1129,20 @@ class OwnServer(ThreadingHTTPServer):
         self.svc = svc
 
 
-def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, lang_guard_mode=None, cvec_cli=None, api_key=None, lang_guard_think=None):
+def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, lang_guard_mode=None, cvec_cli=None, api_key=None, lang_guard_think=None, ephemeral=None, max_context=None):
     """engine_kind: "architec" (default; "strata" is a silently accepted legacy alias) starts ArchitecEngine; "mock" starts no child."""
+    eph = resolve_ephemeral(ephemeral if ephemeral is not None else cfg.get("_cli_ephemeral"), cfg)
+    mctx = max_context if max_context is not None else cfg.get("_cli_max_context")
+    if mctx is not None:
+        if isinstance(mctx, bool) or int(mctx) < 1024:
+            raise ValueError(f"--max-context must be an integer >= 1024, not {mctx!r}")
+        mctx = int(mctx)
     tdir = tokenizer or cfg.get("tokenizer")
     root = Path(__file__).resolve().parents[2]
     cwd = Path(cfg.get("cwd") or ".")
     cs = cfg.get("conversation_save")
     conv_dir = None
-    if isinstance(cs, str) and cs.strip():
+    if not eph and isinstance(cs, str) and cs.strip():
         conv_dir = str(Path(cs) if os.path.isabs(cs) else (cwd / cs))
     tok = cc.load_tokenizer(tdir, search_roots=[root, cwd, Path.cwd()])
     tmpl = cc.ChatTemplateWrapper(tdir)
@@ -1035,20 +1162,35 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     if rbt is not None and (isinstance(rbt, bool) or not isinstance(rbt, int) or rbt < 0):
         raise ValueError(f'"reasoning_budget_tokens" must be an integer >= 0, not {rbt!r}')
     rbt = int(rbt or 0)
+    eff_env = dict(cfg.get("env") or {}) if isinstance(cfg.get("env"), dict) else ({} if eph else cfg.get("env"))
+    if eph and isinstance(eff_env, dict):
+        eff_env["ARCHI_EPHEMERAL"] = "1"
+        eff_env.pop("ARCHI_CONVERSATION_SAVE", None)
+        eff_env.pop("ARCHI_ROUTING_OUT", None)
     ka = KeepAwake.create(cfg.get("prevent_sleep") is True)
     if engine_kind == "mock":
-        return Service(MockEngine(tok), tok, tmpl, name, MockVision(), kw,
+        mock_ctx = mctx if mctx is not None else 8192
+        return Service(MockEngine(tok, ctx=mock_ctx), tok, tmpl, name, MockVision(), kw,
                        int(cfg.get("default_max_tokens", 4096)), rbt, ka,
-                       lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg,
-                       conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default)
+                       lang_guard_cfg=lg_cfg, engine_env=eff_env, cvec_cfg=cvec_cfg,
+                       conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
+                       ephemeral=eph)
     job = WinJob()
-    args = conversation_save_args(cfg, list(cfg.get("args", [])))
-    args = learned_profile_args(cfg, args)
-    args = cv.control_vector_args(cfg, args, env=cfg.get("env"), cli_overrides=cv_cli, repo_root=root, resolved_cvec=cvec_cfg)
+    raw_args = list(cfg.get("args", []))
+    if mctx is not None:
+        raw_args = set_or_replace_arg(raw_args, "--max-context", str(mctx))
+    if eph:
+        args = cv.control_vector_args(cfg, raw_args, env=eff_env, cli_overrides=cv_cli, repo_root=root, resolved_cvec=cvec_cfg)
+        args = scrub_ephemeral_engine_args(args)
+    else:
+        args = conversation_save_args(cfg, raw_args)
+        args = learned_profile_args(cfg, args)
+        args = cv.control_vector_args(cfg, args, env=eff_env, cli_overrides=cv_cli, repo_root=root, resolved_cvec=cvec_cfg)
     v = cfg.get("vision")
     if isinstance(v, dict) and v.get("exe") and "--vision" not in args:
         args.append("--vision")
-    eng = ArchitecEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=cfg.get("env"),
+    eff_log = None if eph else cfg.get("log")
+    eng = ArchitecEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=eff_log, env=eff_env,
                          ready_timeout_s=float(cfg.get("ready_timeout_s", 900)), winjob=job)
     vis = None
     try:
@@ -1057,12 +1199,15 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
                 if isinstance(p, (list, tuple)):
                     return [str(x) for x in p]
                 return str(Path(p) if os.path.isabs(str(p)) else (cwd / str(p)).resolve())
-            sync_vis = bool(cfg.get("vision_sync_startup")) or get_env_layered("ARCHI_VISION_SYNC_STARTUP", os.environ, cfg.get("env")) == "1"
+            sync_vis = bool(cfg.get("vision_sync_startup")) or get_env_layered("ARCHI_VISION_SYNC_STARTUP", os.environ, eff_env) == "1"
+            vis_defer = None if sync_vis else (threading.Event() if eph else eng.ready)
+            vis_cache_max = 0 if eph else int(v.get("cache_max", 64))
             vis = ResidentVision(_vp(v["exe"]), _vp(v["mmproj"]), _vp(v["model"]), v.get("gpu"), v.get("gpu_pci"),
-                                 v.get("threads"), v.get("max_tokens"), v.get("min_tokens"), env=cfg.get("env"),
-                                 log=cfg.get("log"), winjob=job, async_ready=not sync_vis,
-                                 defer_until=(None if sync_vis else eng.ready),
-                                 cache_max=int(v.get("cache_max", 64)), encode_timeout=v.get("encode_timeout_s"))
+                                 v.get("threads"), v.get("max_tokens"), v.get("min_tokens"), env=eff_env,
+                                 log=eff_log, winjob=job, async_ready=not sync_vis,
+                                 defer_until=vis_defer,
+                                 cache_max=vis_cache_max, encode_timeout=v.get("encode_timeout_s"),
+                                 ephemeral=eph)
     except Exception:
         if ka is not None:
             ka.close()
@@ -1072,8 +1217,9 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     if rbt > 0:
         print(f"[architec] thinking budget: {rbt} tokens (reasoning_budget_tokens)", flush=True)
     svc = Service(eng, tok, tmpl, name, vis, kw, int(cfg.get("default_max_tokens", 4096)), rbt, ka,
-                  lang_guard_cfg=lg_cfg, engine_env=cfg.get("env"), cvec_cfg=cvec_cfg,
-                  conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default)
+                  lang_guard_cfg=lg_cfg, engine_env=eff_env, cvec_cfg=cvec_cfg,
+                  conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
+                  ephemeral=eph)
     svc.winjob = job
     return svc
 
@@ -1137,10 +1283,20 @@ def main(argv=None):
     ap.add_argument("--api-key", default=None, help="require this key (Bearer / X-API-Key); default: ARCHI_API_KEY or off")
     ap.add_argument("--top-nsigma", type=float, default=None,
                     help="default Top-n-sigma for requests that do not set top_nsigma (<= 0: off); default: config / ARCHI_TOP_NSIGMA / off")
+    ap.add_argument("--max-context", type=int, default=None,
+                    help="override engine --max-context tokens (e.g. 65536 for 64K)")
+    ap.add_argument("--ephemeral", dest="ephemeral", action="store_true", default=None,
+                    help="confidential zero-disk mode: 0 B logs/conversations/learned profile on disk + exit zero-clear")
+    ap.add_argument("--no-ephemeral", dest="ephemeral", action="store_false",
+                    help="disable ephemeral mode when enabled in config or ARCHI_EPHEMERAL")
     a = ap.parse_args(argv)
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}
     if a.top_nsigma is not None:
         cfg = dict(cfg, _cli_top_nsigma=a.top_nsigma)
+    if a.ephemeral is not None:
+        cfg = dict(cfg, _cli_ephemeral=a.ephemeral)
+    if a.max_context is not None:
+        cfg = dict(cfg, _cli_max_context=a.max_context)
     if a.lang_guard is not None:
         cfg = dict(cfg)
         cfg["_cli_lang_guard"] = a.lang_guard

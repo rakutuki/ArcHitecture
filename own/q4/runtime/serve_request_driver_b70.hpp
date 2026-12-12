@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include "../../runtime/env_b70.hpp"
+#include "q4_ephemeral_q4.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1074,7 +1075,8 @@ inline int handle_gen_request(BindT& b) {
                     // is committed and nxt[t] is the prompt's own next token), appended to <path>; the last column
                     // is that of ARCHI_LOGPOS_EXTRA (default 248046, <|im_end|>), so the end-of-turn mass a chat
                     // model puts on raw text can be taken out (upstream 06b82fe)
-                    static std::FILE* logpos = [] {
+                    static std::FILE* logpos = []() -> std::FILE* {
+                        if (archi_own::q4_ephemeral::runtime_ephemeral_active()) return nullptr;
                         const char* p = archi::env::get("ARCHI_LOGPOS");
                         return p != nullptr ? std::fopen(p, "ab") : nullptr;
                     }();
@@ -2221,7 +2223,7 @@ inline int handle_gen_request(BindT& b) {
                 // unfenced (the INVARIANT at pl_drain: a checkpoint, a park, the serial loop and the next request find
                 // nothing pipelined in flight) at the next tick, the next request's drain
                 a_pl_settle();
-                if (pl_trace_path != nullptr && !pl_trace.empty()) {
+                if (pl_trace_path != nullptr && !pl_trace.empty() && !archi_own::q4_ephemeral::runtime_ephemeral_active()) {
                     if (std::FILE* f = std::fopen(pl_trace_path, "a")) {
                         std::fprintf(f, "# request p0=%lld\n", (long long) (n - 1));
                         std::fwrite(pl_trace.data(), 1, pl_trace.size(), f);
@@ -2460,7 +2462,7 @@ inline int handle_gen_request(BindT& b) {
                 if (first_window) {
                     static const char* fl = archi::env::get("ARCHI_DUMP_FIRST_LOGITS");
                     static int fl_n = 0;
-                    if (fl != nullptr) {
+                    if (fl != nullptr && !archi_own::q4_ephemeral::runtime_ephemeral_active()) {
                         std::vector<float> row((size_t) ver.vocab());
                         const std::string path = std::string(fl) + "." + std::to_string(fl_n++);
                         std::FILE* f = ver.copy_logits(0, row.data()) ? std::fopen(path.c_str(), "wb") : nullptr;

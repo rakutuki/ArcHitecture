@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include "../../runtime/env_b70.hpp"
+#include "q4_ephemeral_q4.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -954,7 +955,8 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     // ARCHI_QSA_DUMP=<file>: append every QSA layer's selected cells for the prompt's last
                     // ARCHI_QSA_DUMP_LAST (4096) positions - records of int32 {qsa layer, pos0, T, cap} + T*cap cells,
                     // for tools/qsa_locality.py (how local the sparse attention's reads are: the KV-streaming question)
-                    if (static const char* dump = archi::env::get("ARCHI_QSA_DUMP"); dump != nullptr) {
+                    if (static const char* dump = archi::env::get("ARCHI_QSA_DUMP");
+                        dump != nullptr && !archi_own::q4_ephemeral::runtime_ephemeral_active()) {
                         static const long long last = archi::env::get("ARCHI_QSA_DUMP_LAST")
                                                           ? std::strtoll(archi::env::get("ARCHI_QSA_DUMP_LAST"), nullptr, 10) : 4096;
                         if (p0 + T > pos0 + n - last) {
@@ -2240,7 +2242,8 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
             hand_buf ^= 1;
             continue;   // the last stage reports the chunk (on_chunk)
         }
-        if (const char* dump = archi::env::get("ARCHI_PREFILL_DUMP_R")) {   // debug: the final residuals, every 64th
+        if (const char* dump = archi::env::get("ARCHI_PREFILL_DUMP_R");
+            dump != nullptr && !archi_own::q4_ephemeral::runtime_ephemeral_active()) {   // debug: the final residuals, every 64th
             O::gpu_stream_sync(m.cs);                                  // position (A/B quality of this path)
             if (std::FILE* f = std::fopen(dump, c0 == 0 ? "wb" : "ab")) {
                 std::vector<float> row((size_t) O::D);
@@ -2253,7 +2256,8 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                 std::fclose(f);
             }
         }
-        if (const char* dump = archi::env::get("ARCHI_PREFILL_DUMP_R_ALL")) {
+        if (const char* dump = archi::env::get("ARCHI_PREFILL_DUMP_R_ALL");
+            dump != nullptr && !archi_own::q4_ephemeral::runtime_ephemeral_active()) {
             // draft-layer distillation data (opt-in, upstream 48d10a49): every position's final multi-stream residual
             // as BF16 (round-to-nearest-even), rows in position order, appended across chunks and requests:
             // [n][hc*n_embd]

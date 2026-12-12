@@ -1659,7 +1659,9 @@ void test_v130_qwen4_pack_and_cvec_gguf_validation() {
 void test_v140_arc_b_gpu_presets() {
     using namespace archi::launcher;
     const auto presets = get_arc_b_gpu_presets();
-    CHECK(presets.size() == 7);
+    CHECK(presets.size() == 8);
+    CHECK(presets[7].id == "arc-140v-uma-32gb-64k" && presets[7].recommended_max_context == 65536 &&
+          presets[7].recommended_model == "qwen4-35b-a3b-iq4-xs");
     CHECK(presets[0].id == "b570-10gb" && presets[0].recommended_vram_budget_mib == 9728);
     CHECK(presets[1].id == "b580-12gb" && presets[1].recommended_vram_budget_mib == 11520);
     CHECK(presets[2].id == "pro-b50-16gb" && presets[2].recommended_vram_budget_mib == 15360);
@@ -1678,6 +1680,12 @@ void test_v140_arc_b_gpu_presets() {
     const auto uma_rec = recommend_arc_b_preset(16.0, 32.0, /*is_igpu_uma=*/true);
     CHECK(uma_rec.id == "arc-140v-uma-32gb" && uma_rec.recommended_max_context == 32768 &&
           uma_rec.recommended_model == "qwen4-35b-a3b-iq4-xs");
+    LauncherConfig ep_cfg;
+    CHECK(load_config_from_json_string("{\"exe\":\"build/architec-q4.exe\",\"ephemeral\":true,\"args\":[\"--max-context\",\"65536\"]}", ep_cfg));
+    CHECK(ep_cfg.ephemeral && ep_cfg.max_context == 65536);
+    const auto ep_argv = build_server_argv(L"python", L"own/serve/server.py", L"config/architec.json", ep_cfg);
+    const std::wstring ep_cmd = join_win_cmdline(ep_argv);
+    CHECK(ep_cmd.find(L"--ephemeral") != std::wstring::npos && ep_cmd.find(L"--max-context 65536") != std::wstring::npos);
     EnvironmentStatus dummy_env;
     dummy_env.python_exe = fs::path(L"python");
     const std::string small_cmd = build_prepare_model_command(dummy_env, fs::path(L"C:\\archi"), "qwen4-35b-a3b-iq4-xs", false, true);

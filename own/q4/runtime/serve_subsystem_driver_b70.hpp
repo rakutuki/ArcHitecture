@@ -44,6 +44,7 @@
 #include "lang_guard_b70.hpp"
 #include "runtime_control_b70.hpp"
 #include "../memory/q4_uma_direct_loader.hpp"
+#include "q4_ephemeral_q4.hpp"
 #include "q4_uma_policy_q4.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
 #include "serve_protocol_b70.hpp"
@@ -1779,7 +1780,7 @@ inline int run_serve_mode(B& b) {
         int64_t adapt_period =
             !drive.d.usage.empty() && !ajob && o.batch <= 0 && o.pipeline_windows < 2 ? 4 * (int64_t) o.adapt_every : 0;
         bool adapt_auto = adapt_period > 0 && !o.adapt_every_given;   // auto_adapt_period, once for the server
-        // Wave 7 Step W7-3: keep device-side 40-layer accepted-token routing active for `uma_direct_hotswap` (`ajob`)
+        // Keep device-side 40-layer accepted-token routing active for `uma_direct_hotswap` (`ajob`)
         // so 100%-L1-hit layers (which ring no host doorbell) still credit their hot resident experts and exclude rejected drafts.
         const bool record_window_routing = (adapt_period > 0) || (ajob != nullptr && uma_direct_hotswap);
         drive.d.usage_by_window = record_window_routing;
@@ -1844,7 +1845,7 @@ inline int run_serve_mode(B& b) {
         adapt_ops.source_blob = [](void* c, const ASwap& w) -> const uint8_t* {   // step 2: where `in` is copied from
             auto& x = *static_cast<AdaptCtx*>(c);
             if (x.uma_direct) {
-                // Wave 7 Step W7-3: `w.out` was already evicted from `host_res`/`d_res` in AState::CopyBack between
+                // `w.out` was already evicted from `host_res`/`d_res` in AState::CopyBack between
                 // Verify windows, so no active or future Verify window reads `w.slot`. Stash `w.out` in L2 Victim RAM
                 // (non-blocking try_lock), then load `w.in` from L2 RAM or thread-local unbuffered NVMe straight into
                 // `usm_host` `w.slot` (0 MapViewOfFile fault / 0 WS bloat / 0 GPU DMA queue contention).
@@ -3191,7 +3192,7 @@ inline int run_serve_mode(B& b) {
             }
         }
         // --conversation-save: the parked conversations, then the live one (the newest file)
-        if (disk.enabled()) {
+        if (!o.ephemeral && disk.enabled()) {
             for (const auto& image : conversations.entries()) save_one(image, "exit");
             if (live_ok && !live.empty()) {
                 (void) conversations.take_reuse();   // its RAM goes before the live session's capture
@@ -3221,7 +3222,21 @@ inline int run_serve_mode(B& b) {
                 }
             }
         }
-        save_profile("exit");   // #477: QUIT, or the server closed stdin
+        if (!o.ephemeral) {
+            save_profile("exit");   // #477: QUIT, or the server closed stdin
+        } else {
+            conversations.clear();
+            O::session_zero(ss, g, nullptr, main_cs);
+            for (auto& sl : bslot_ss) {
+                if (sl) O::session_zero(*sl, g, nullptr, main_cs);
+            }
+            archi_own::q4_ephemeral::secure_zero_vector(live);
+            archi_own::q4_ephemeral::secure_zero_vector(logits);
+            archi_own::q4_ephemeral::secure_zero_vector(fill_tmp);
+            archi_own::q4_ephemeral::secure_zero_vector(drive.d.usage);
+            archi_own::q4_ephemeral::secure_zero_vector(heat);
+            archi_own::q4_ephemeral::secure_zero_string(line);
+        }
         // the GPUs' queues drained before main's locals free their memory, as on SIGTERM (route_stop_signals): a
         // copy still queued then read or wrote memory the exit had freed (an engine memory fault on the B70's copy
         // engine, c540ee63d)

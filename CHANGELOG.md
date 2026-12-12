@@ -3,6 +3,32 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.8.0] - 2026-12-13
+
+`ArcHitecture-S` (Core Ultra 200V / 32 GB Unified Memory Architecture / Intel Arc 140V 16 GB iGPU) zero-stall direct L1 `usm_host` async hot-swap, routing-calibrated layer-asymmetric `STRP` v1 expert profile builder (`tools/build_pack.py profile --from-routing`), 64K long-context UMA preset (`arc-140v-uma-32gb-64k`), and confidential zero-disk `--ephemeral` execution mode (`0 B` SSD persistence + exit volatile buffer zero-clear).
+
+The `Qwen3.8-Flash-Next` mainline (`engine/`, `include/`, `own/{kernels,runtime,weights,memory}/`, `archi_kernels_cpu`) remains **0-line modified**, preserving byte-identical SPIR-V images on both `architec.exe` (`92 images / 13,315,068 B / 2,453 entries / ContractionOff 13/275`) and `architec-q4.exe` (`96 images / 13,413,756 B / 2,477 entries / ContractionOff 13/275`).
+
+### Added
+- **Zero-stall direct L1 `usm_host` async hot-swap (`own/q4/` & `engine_q4/`)**:
+  - Background worker promotes cold routed experts directly into L1 zero-copy `usm_host` slots between decode bursts via `DirectColdReader::read_for_async_hotswap` (`L2` volatile ring hit -> lock-free TLS `FILE_FLAG_NO_BUFFERING` SSD pread fallback), preserving evicted L1 residents in the L2 ring (`try_put_victim`) without synchronous decode stalls (default ON on integrated UMA GPUs with `--mtp`; Kill-Switch `ARCHI_UMA_L1_HOTSWAP=0`).
+  - Lifts sustained 17 W PL1 throughput on Core Ultra 7 258V (`32 GB` LPDDR5X-8533 UMA) to **21.55 tok/s** end-to-end wall (**+8.3%**) and **24.33 tok/s** engine decode (**+6.6%**, Python coding **28.25 tok/s**, cold first-turn decode **+10.7%**) while maintaining `>= 3.0 GiB` free physical RAM and `0-ULP` deterministic parity.
+- **Routing-calibrated `STRP` v1 expert profile builder (`tools/build_pack.py profile --from-routing`)**:
+  - Pure-stdlib subcommand aggregates binary `--routing-out` traces into a layer-asymmetric `STRP` v1 initial expert profile with a configurable per-layer floor (`--min-per-layer`, default `176`).
+- **64K long-context UMA preset & `--max-context` override (`tools/prepare_model.py`, `own/serve/server.py`, `own/launcher/`)**:
+  - Added `arc-140v-uma-32gb-64k` (`--max-context 65536 --kv int8`, aliases `258v-64k` / `uma-64k`) across `prepare_model.py`, `own/serve/server.py`, and the native Win32 GUI launcher while keeping `32K` (`32768`) as the default `arc-140v-uma-32gb` preset.
+- **Confidential zero-disk `--ephemeral` mode (`own/q4/runtime/q4_ephemeral_q4.hpp`, `own/serve/`, `own/launcher/`)**:
+  - Added `--ephemeral` / `--no-ephemeral` (`ARCHI_EPHEMERAL=1`) across `architec-q4.exe`, `own/serve/server.py`, `tools/prepare_model.py`, and `architec-launcher.exe`.
+  - Guarantees **0 B** written to disk for server/engine logs, `.arcv` conversation checkpoints, learned expert profiles, routing/trace dumps, or launcher active-config files, defers `architec-vision` temp directories until an image is actually encoded (zero-overwriting temporary buffers before unlinking), and scrubs volatile KV, prompt, token, logit, and session buffers via `SecureZeroMemory` on exit.
+
+## [1.7.0] - 2026-12-12
+
+Dimension-aware (`2560d` vs `2048d`) Control Vector GGUF auto-discovery, header validation, and unified `--cvec-preset auto` onboarding across all five model profiles (`ArcHitecture-H`, `ArcHitecture-L`, `ArcHitecture-F`, `ArcHitecture-F-loop`, `ArcHitecture-S`).
+
+### Added
+- **Unified 2560d / 2048d Control Vector preset discovery & import (`own/serve/control_vector.py`, `tools/prepare_model.py`, `own/launcher/`)**:
+  - Pure-stdlib GGUF tensor header inspection validates hidden dimension and layer coverage (`2560d L4..44` for `Qwen3.8-Flash-Next` / `Gyro-M`; `2048d L4..36` for `Qwen4-35B-A3B`) before launch or import (`--cvec-from`, `--cvec-preset auto|off`), preventing cross-architecture mismatch while keeping Control Vectors disabled (`enabled: false`) by default.
+
 ## [1.6.0] - 2026-12-12
 
 `ArcHitecture-Small` (Core Ultra 200V / 32 GB Unified Memory Architecture / Intel Arc 140V 16 GB iGPU) native 3-tier UMA zero-copy 1x path, frequency-calibrated `draft_vocab` (`tools/make_draft_vocab.py` + `--draft-vocab`), `qwen4-35b-a3b-iq4-xs` & `arc-140v-uma-32gb` onboarding presets, and zero-GPU-DLL iGPU UMA GUI auto-detection.

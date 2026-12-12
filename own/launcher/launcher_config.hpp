@@ -44,6 +44,9 @@ struct LauncherConfig {
     double keepwarm_s = 25.0;
     std::string log_path = "data/logs/architec.log";
 
+    // Confidential Ephemeral Mode (strictly OFF by default: 0 B disk writes + exit zero-clear)
+    bool ephemeral = false;
+
     // R3 Language Guard (strictly OFF by default)
     bool lang_guard_enabled = false;
     std::string lang_guard_mode = "off";  // "off" | "auto" | "ja"
@@ -89,6 +92,22 @@ inline void set_arg_flag(JsonValue& args_arr, std::string_view flag, const std::
     }
     args_arr.aval.push_back(JsonValue::make_string(std::string(flag)));
     args_arr.aval.push_back(JsonValue::make_string(value));
+}
+
+// Helper: check / add / remove a standalone boolean CLI switch (e.g. "--ephemeral") in an args array.
+inline bool has_arg_switch(const JsonValue& args_arr, std::string_view sw) {
+    if (!args_arr.is_array()) return false;
+    for (const auto& item : args_arr.aval) {
+        if (item.is_string() && item.sval == sw) return true;
+    }
+    return false;
+}
+
+inline void set_arg_switch(JsonValue& args_arr, std::string_view sw, bool enabled) {
+    if (!args_arr.is_array()) args_arr = JsonValue::make_array();
+    auto& v = args_arr.aval;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const JsonValue& x) { return x.is_string() && x.sval == sw; }), v.end());
+    if (enabled) v.push_back(JsonValue::make_string(std::string(sw)));
 }
 
 // Helper: remove a "--flag value" pair from an args array (no-op if absent).
@@ -150,6 +169,10 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
         else if (v->is_number()) cfg.keepwarm_s = v->as_double(25.0);
     }
 
+    cfg.ephemeral = false;
+    if (auto* ep = doc.find("ephemeral"); ep && ep->is_bool()) {
+        cfg.ephemeral = ep->as_bool(false);
+    }
     cfg.native_gguf.clear();
     cfg.ple_gguf.clear();
     cfg.expert_cache.clear();
@@ -175,6 +198,7 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
                 }
             }
         }
+        if (has_arg_switch(*args, "--ephemeral")) cfg.ephemeral = true;
         std::string ctx = get_arg_flag(*args, "--max-context");
         if (!ctx.empty()) {
             try {
@@ -272,6 +296,10 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     }
     if (cfg.max_context > 0) {
         set_arg_flag(*args, "--max-context", std::to_string(cfg.max_context));
+    }
+    set_arg_switch(*args, "--ephemeral", cfg.ephemeral);
+    if (cfg.ephemeral || doc.find("ephemeral") != nullptr) {
+        doc.set("ephemeral", JsonValue::make_bool(cfg.ephemeral));
     }
     if (!cfg.loop_adapter.empty() && normalize_loop_mode(cfg.loop_mode) != "off") {
         set_arg_flag(*args, "--loop-adapter", cfg.loop_adapter);
@@ -462,6 +490,13 @@ inline std::vector<std::wstring> build_server_argv(
     } else if (cfg.cvec_enabled && cfg.cvec_use_preset) {
         argv.push_back(L"--cvec-preset");
         argv.push_back(L"auto");
+    }
+    if (cfg.ephemeral) {
+        argv.push_back(L"--ephemeral");
+        if (cfg.max_context > 0) {
+            argv.push_back(L"--max-context");
+            argv.push_back(std::to_wstring(cfg.max_context));
+        }
     }
     return argv;
 }
