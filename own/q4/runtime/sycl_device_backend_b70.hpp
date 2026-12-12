@@ -8,6 +8,7 @@
 #include "../../runtime/device_host_b70.hpp"
 #include "../../runtime/device_runtime_b70.hpp"
 #include "device_runtime_ext_b70.hpp"
+#include "q4_selective_spirv_q4.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -184,13 +185,70 @@ inline sycl::queue* create_stream(std::mutex& streams_mutex, std::list<sycl::que
 
 inline void preload_kernels(std::thread& preload, std::atomic<bool>& preload_stop,
                             const sycl::context& context, const sycl::device& device) {
-    devext::launch_kernel_preload(
-        preload, preload_stop,
-        [] { return sycl::get_kernel_ids(); },
-        [&context, &device](const sycl::kernel_id& id) {
-            (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(context, {device}, {id});
-            return true;
-        });
+    namespace qsel = archi_own::q4_selective_spirv;
+    const bool sel_on = qsel::selective_spirv_enabled();
+    const qsel::SelectiveSpirvConfig cfg = qsel::active_config();
+    if (!sel_on || !cfg.configured) {
+        std::fprintf(stderr, "architec: selective_spirv: active=0 reason=%s\n",
+                     !sel_on ? "kill-switch" : "unconfigured");
+        devext::launch_kernel_preload(
+            preload, preload_stop,
+            [] { return sycl::get_kernel_ids(); },
+            [&context, &device](const sycl::kernel_id& id) {
+                (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(context, {device}, {id});
+                return true;
+            });
+        return;
+    }
+    if (preload.joinable()) return;
+    std::vector<sycl::kernel_id> all_ids = sycl::get_kernel_ids();
+    std::vector<sycl::kernel_id> selected;
+    selected.reserve(all_ids.size());
+    for (const auto& id : all_ids) {
+        const char* nm = id.get_name();
+        if (nm == nullptr || qsel::should_preload_kernel(nm, cfg)) selected.push_back(id);
+    }
+    const size_t n_all = all_ids.size(), n_sel = selected.size(), n_skip = n_all - n_sel;
+    const std::string qtypes_str = qsel::format_qtypes_summary(cfg);
+    std::fprintf(stderr,
+                 "architec: selective_spirv: active=1 selected=%zu/%zu skipped=%zu loop=%d cvec=%d had=%d qtypes=[%s]\n",
+                 n_sel, n_all, n_skip, cfg.loop_active ? 1 : 0, cfg.cvec_active ? 1 : 0,
+                 cfg.hadamard_active ? 1 : 0, qtypes_str.c_str());
+
+    preload = std::thread([&preload_stop, context, device, ids = std::move(selected), n_skip]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        int built = 0, not_for_gpu = 0;
+        bool stopped = false;
+        constexpr size_t kChunk = 64;
+        std::vector<sycl::kernel_id> chunk;
+        chunk.reserve(kChunk);
+        for (size_t base = 0; base < ids.size(); base += kChunk) {
+            if (preload_stop.load(std::memory_order_relaxed)) { stopped = true; break; }
+            const size_t end = std::min(ids.size(), base + kChunk);
+            chunk.assign(ids.begin() + static_cast<std::ptrdiff_t>(base),
+                         ids.begin() + static_cast<std::ptrdiff_t>(end));
+            try {
+                (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(context, {device}, chunk);
+                built += static_cast<int>(chunk.size());
+            } catch (const std::exception&) {
+                for (const auto& id : chunk) {
+                    if (preload_stop.load(std::memory_order_relaxed)) { stopped = true; break; }
+                    try {
+                        (void) sycl::get_kernel_bundle<sycl::bundle_state::executable>(context, {device}, {id});
+                        ++built;
+                    } catch (const std::exception&) {
+                        ++not_for_gpu;
+                    }
+                }
+            }
+        }
+        if (!stopped && archi::env::get("ARCHI_TRACE") != nullptr) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr,
+                         "architec trace: %d kernels built ahead in %.1f ms (%zu skipped by selective_spirv, %d not for this GPU)\n",
+                         built, ms, n_skip, not_for_gpu);
+        }
+    });
 }
 
 template <class RuntimeT>

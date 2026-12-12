@@ -56,6 +56,7 @@
 #include "mtp_adaptive_q4.hpp"
 #include "q4_vram_budget.hpp"
 #include "q4_uma_policy_q4.hpp"
+#include "q4_selective_spirv_q4.hpp"
 #include "../weights/mtp_gguf_q4.hpp"
 #include "../../runtime/adapt_tier_b70.hpp"
 #include "../../runtime/batch_scheduler_b70.hpp"
@@ -815,6 +816,48 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                                                      archi::env::get("ARCHI_OWN_DEFER_PRELOAD")) ||
         (archi::env::get("ARCHI_OWN_DEFER_PRELOAD") == nullptr &&
          archi_own::q4_uma::uma_active(O::core_device_info(0).integrated));
+    auto build_selective_spirv_cfg = [&](bool loop_on, bool cvec_on) {
+        archi_own::q4_selective_spirv::SelectiveSpirvConfig scfg;
+        scfg.configured = true;
+        scfg.native_pack = native_pack;
+        scfg.loop_active = loop_on;
+        scfg.cvec_active = cvec_on;
+        scfg.kv_q4 = (o.kv == "q4_0" || o.kv == "k8v4");
+        scfg.kv_int8 = (o.kv == "int8" || o.kv == "k8v4");
+        const char* kv_rot_v = archi::env::get("ARCHI_KV_ROT");
+        scfg.hadamard_active = scfg.kv_q4 || (kv_rot_v != nullptr && kv_rot_v[0] == '1');
+        scfg.uma_xe2_lnl = archi_own::b70_startup::is_arc_xe2_lnl_igpu(O::core_device_info(0).name);
+        const auto& elay = O::kernels_cpu_expert_layout();
+        if (elay.native) {
+            for (const auto& f : elay.fmt) scfg.record_expert_fmt(f.gu_type, f.d_type, f.up_type, f.had_block);
+        }
+        auto scan_gguf_path = [&](const std::string& gpath) {
+            if (gpath.empty()) return;
+            try {
+                const GgufFile gf(gpath);
+                for (const auto& ti : gf.tensors()) {
+                    const int nd = static_cast<int>(ti.shape.size());
+                    const int64_t ne0 = nd > 0 ? static_cast<int64_t>(ti.shape[0]) : 0;
+                    scfg.record_gguf_tensor(ti.name, ti.type, ne0, nd);
+                }
+            } catch (...) {}
+        };
+        for (const auto& sp : o.native_dense_gguf) scan_gguf_path(sp);
+        if (!o.native_head_gguf.empty() &&
+            std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.native_head_gguf) == o.native_dense_gguf.end()) {
+            scan_gguf_path(o.native_head_gguf);
+        }
+        if (!o.mtp.empty() && archi_own::mtp_adaptive_q4::is_gguf_path(o.mtp) &&
+            std::find(o.native_dense_gguf.begin(), o.native_dense_gguf.end(), o.mtp) == o.native_dense_gguf.end()) {
+            scan_gguf_path(o.mtp);
+        }
+        return scfg;
+    };
+    {
+        const bool early_loop = !o.loop_adapter.empty() && o.loop_mode != "off" && o.loop_passes != 1;
+        const bool early_cvec = !o.cvec_files.empty() && !archi_own::rt_ctl::cvec_kill_switched();
+        archi_own::q4_selective_spirv::set_active_config(build_selective_spirv_cfg(early_loop, early_cvec));
+    }
     bool preload_started = false;
     auto start_preload = [&]() {
         if (preload_started) return;
@@ -2570,6 +2613,15 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                      remote_dev[r], free_gib);
     }
 
+    if (!preload_started) {
+        const bool final_loop = O::kernels_loop_runtime_config().is_active();
+        const bool final_cvec = (cvec_summary != "0");
+        auto scfg = build_selective_spirv_cfg(final_loop, final_cvec);
+        if (native_head.loaded() && native_head.type() >= 0) scfg.add_type_code(native_head.type());
+        if (native_embed.type() >= 0) scfg.add_type_code(native_embed.type());
+        if (native_dense.hc_q8_chosen()) scfg.use_q8_0_rows = true;
+        archi_own::q4_selective_spirv::set_active_config(scfg);
+    }
     return archi_own::xcache_init_driver_b70::run_xcache_init<O>(std::tie(startup_chrono, o, pcie_given, split_at, split_devs, split_same, multi_gpu, remote_dev, kPipeWindowMib, kPipeSnapMib, kWindowMib, kv_rot, rope_cfg, err, startup_prefetcher, native_pack, meta_prescan, start_free_b, defer_preload, start_preload, blas_bytes, native_embed, skip, arena, startup_pool, sview, pool_ev_u64, arena_src, same_view_pf, xcache_preloader, arena_early_opened, same_view_started, wt, native_dense, d_mrope, mrope_host, g, K, cvec_summary, cvec_digest, sbuf, ss, main_stream, main_cs, ckpt_staging, ckpt_stream, half_stride, half_dump_file, half_dump, half_stage, db, ple_table, d_parts, stages, last_st, batch_mtp, mtp, slot_mtp, draft_geometry, n_vocab, native_head, logits, d_logits, bslot_ss, batch_asked, drop_slots), tail_);
 }
 

@@ -21,6 +21,7 @@
 
 #include <cctype>
 #include "../../runtime/env_b70.hpp"
+#include "q4_selective_spirv_q4.hpp"
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -72,6 +73,12 @@ inline bool is_arc_pro_b70(std::string_view device_name) {
     return detail::contains_ci(device_name, "intel") && detail::contains_ci(device_name, "b70");
 }
 
+inline bool is_arc_xe2_lnl_igpu(std::string_view device_name) {
+    if (force_generic_gpu() || !archi_own::q4_selective_spirv::selective_spirv_enabled()) return false;
+    return detail::contains_ci(device_name, "intel") && detail::contains_ci(device_name, "arc") &&
+           (detail::contains_ci(device_name, "140v") || detail::contains_ci(device_name, "130v"));
+}
+
 /// "b70-fast" | "b65-compat" | "igpu-uma" | "generic-probe" | "generic-probe-forced" (diagnostic log only).
 inline const char* gpu_profile_name(std::string_view device_name, bool is_integrated_uma) {
     if (force_generic_gpu()) return "generic-probe-forced";
@@ -102,8 +109,10 @@ struct HcQ8Decision {
 /// ARCHI_HC_Q8_FUSE and the choice ARCHI_HC_Q8 fixes are the operator's: either set -> nullopt.
 inline std::optional<HcQ8Decision> hc_q8_policy(std::string_view device_name, bool env_hc_q8_set,
                                                 bool env_hc_q8_fuse_set) {
-    if (!enabled() || !is_arc_pro_b70(device_name) || env_hc_q8_set || env_hc_q8_fuse_set) return std::nullopt;
-    return HcQ8Decision{true, true};
+    if (!enabled() || env_hc_q8_set || env_hc_q8_fuse_set) return std::nullopt;
+    if (is_arc_pro_b70(device_name)) return HcQ8Decision{true, true};
+    if (is_arc_xe2_lnl_igpu(device_name)) return HcQ8Decision{true, false};
+    return std::nullopt;
 }
 
 /// The PCIe share's fetch work-groups (fetch_blobs_tune), 0 -> the timing runs.  ARCHI_FETCH_GROUPS set -> nullopt.
@@ -115,8 +124,9 @@ inline std::optional<int> fetch_blobs_wg_policy(std::string_view device_name, bo
 /// Whether the mixer's side branches pay (graph_branch_pays): not on the B70 (223.5 us in a row, 243.8 branched).
 /// ARCHI_DF_BRANCH / ARCHI_FETCH_BRANCH set -> nullopt.
 inline std::optional<bool> graph_branch_policy(std::string_view device_name, bool env_df_branch_set) {
-    if (!enabled() || !is_arc_pro_b70(device_name) || env_df_branch_set) return std::nullopt;
-    return false;
+    if (!enabled() || env_df_branch_set) return std::nullopt;
+    if (is_arc_pro_b70(device_name) || is_arc_xe2_lnl_igpu(device_name)) return false;
+    return std::nullopt;
 }
 
 /// The rows an expert from which FP16 beats the int8 products (int8_rows_below): 362 for the qwen4exp shape (n_embd 2560,
@@ -128,10 +138,14 @@ inline std::optional<bool> graph_branch_policy(std::string_view device_name, boo
 /// set -> nullopt.
 inline std::optional<int64_t> mmq_int8_rows_below_policy(std::string_view device_name, int gu_type, int d_type,
                                                          int64_t n_embd, int64_t n_ff, bool has_env_override) {
-    if (!enabled() || !is_arc_pro_b70(device_name) || has_env_override) return std::nullopt;
-    // Q4 (Qwen4-35B-A3B): n_embd 2048, n_ff 512.  The 362 threshold / the type-pair table below were measured on the
-    // 2560 x 640 shape and are inherited unchanged until the Q4 shape is measured on the B70.
-    if (n_embd != 2048 || n_ff != 512) return std::nullopt;
+    if (!enabled() || has_env_override || n_embd != 2048 || n_ff != 512) return std::nullopt;
+    if (is_arc_xe2_lnl_igpu(device_name)) {
+        if ((gu_type == 23 && d_type == 12) ||
+            ((gu_type == 12 || gu_type == 13) && (d_type == 13 || d_type == 14))) {
+            return 362;
+        }
+    }
+    if (!is_arc_pro_b70(device_name)) return std::nullopt;
     struct Pair { int gu, d; };
     static constexpr Pair kMeasured[] = {
         {kGgmlIq3Xxs, kGgmlIq4Nl}, {kGgmlIq3Xxs, kGgmlIq3Xxs}, {kGgmlIq3Xxs, kGgmlQ2_0},
@@ -146,7 +160,8 @@ inline std::optional<int64_t> mmq_int8_rows_below_policy(std::string_view device
 /// Whether the event marks are barriers, without the 64 x 6 round benchmark (Runtime::measure_marks).  On the B70 the
 /// barrier won every logged start.  ARCHI_EVENT_MARK set (env_override_set) -> nullopt: the operator's choice wins.
 inline std::optional<bool> event_mark_policy(const std::string& device_name, bool env_override_set) {
-    if (!enabled() || env_override_set || !is_arc_pro_b70(device_name)) return std::nullopt;
+    if (!enabled() || env_override_set || (!is_arc_pro_b70(device_name) && !is_arc_xe2_lnl_igpu(device_name)))
+        return std::nullopt;
     return std::optional<bool>(true);
 }
 
@@ -202,7 +217,7 @@ inline bool skip_non_target_probe_policy(bool integrated_gpu, bool pci_filter_se
 /// Kill-switches: ARCHI_OWN_STARTUP_POLICY=0 or ARCHI_FORCE_PROBE_KERNEL=1.
 inline bool skip_xmx_probe_policy(std::string_view device_name, bool is_level_zero, bool force_probe) {
     if (!enabled() || force_probe || !is_level_zero) return false;
-    return is_arc_pro_b70(device_name);
+    return is_arc_pro_b70(device_name) || is_arc_xe2_lnl_igpu(device_name);
 }
 
 /// ARCHI_STARTUP_SUBCHRONO unset or anything but "0": the sub-phase detail lines are written.

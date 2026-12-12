@@ -30,6 +30,8 @@
 #include "runtime/q4_vram_budget.hpp"
 #include "runtime/q4_segment_bounds_q4.hpp"
 #include "weights/q4_loader_policy_q4.hpp"
+#include "runtime/q4_selective_spirv_q4.hpp"
+#include "runtime/b70_startup_policy.hpp"
 
 namespace {
 
@@ -431,6 +433,82 @@ void test_wave5a_segments_loader_and_arc_b_presets() {
           std::string(p32_32.recommended_model) == "gyro-m");
 }
 
+
+void test_wave65_step_d_selective_spirv() {
+    namespace qsel = archi_own::q4_selective_spirv;
+    namespace b70s = archi_own::b70_startup;
+
+    CHECK(qsel::selective_spirv_enabled(nullptr));
+    CHECK(qsel::selective_spirv_enabled(""));
+    CHECK(qsel::selective_spirv_enabled("1"));
+    CHECK(!qsel::selective_spirv_enabled("0"));
+    CHECK(!qsel::selective_spirv_enabled("off"));
+    CHECK(!qsel::selective_spirv_enabled("FALSE"));
+
+    qsel::SelectiveSpirvConfig iq4;
+    iq4.configured = true;
+    iq4.native_pack = true;
+    iq4.kv_int8 = true;
+    iq4.uma_xe2_lnl = true;
+    iq4.record_gguf_tensor("blk.0.attn_norm.weight", 0, 2048, 1);
+    iq4.record_gguf_tensor("blk.0.attn_qkv_gate.weight", 8, 2048, 2);
+    iq4.record_gguf_tensor("blk.0.ssm_out.weight", 14, 2048, 2);
+    iq4.record_gguf_tensor("output.weight", 13, 2048, 2);
+    iq4.record_gguf_tensor("per_layer_token_embd.weight", 20, 5120, 2);
+    iq4.record_expert_fmt(23, 12, -1, 0);
+
+    CHECK(iq4.use_q8_0_rows && !iq4.use_mmvq_extra_q8_0);
+    CHECK(iq4.use_q6k_rows && !iq4.use_mmvq_extra_q6k);
+    CHECK(!iq4.has_matrix_iq4_nl);
+
+    CHECK(qsel::should_preload_kernel("_ZTSZZN3own8mmvq_b7021launch_kernel_pair_dcINS0_5FmtQ6ENS0_6FmtQ5KELi5ELi1ELi2EEEv", iq4));
+    CHECK(qsel::should_preload_kernel("_ZTSZZN3own8mmvq_b7021launch_kernel_pair_dcINS0_6FmtQ4KENS0_8FmtIQ4XSELi4ELi1ELi2EEEv", iq4));
+    CHECK(qsel::should_preload_kernel("_ZTSN3own10iq_mmq_b706detail13GroupedKernelILi23ELi32ELi256ELb1ELb1ELb1EEE", iq4));
+    CHECK(qsel::should_preload_kernel("_ZTSN3own10iq_mmq_b706detail13GroupedKernelILi12ELi32ELi256ELb1ELb1ELb1EEE", iq4));
+    CHECK(qsel::should_preload_kernel("_ZTSN3own10iq_mmq_b706detail13GroupedKernelILi1481834497ELi64ELi256EEE", iq4));
+    CHECK(qsel::should_preload_kernel("_ZTSN3own10iq_mmq_b706detail13GroupedKernelILi1481834498ELi64ELi256EEE", iq4));
+    CHECK(qsel::should_preload_kernel("_ZTSZN3own21iq_expert_default_b7016launch_native_guILi23ELi16EEEN4sycl3_V15eventE", iq4));
+    CHECK(qsel::should_preload_kernel("_ZTSZN3own21iq_expert_default_b7018launch_native_downILi12ELi8EEEN4sycl3_V15eventE", iq4));
+    CHECK(qsel::should_preload_kernel("_ZTSZN3own13kv_gather_b7021kv_gather_q8_step_b70ERN4sycl3_V15queueE", iq4));
+    CHECK(qsel::should_preload_kernel("_ZTSZZN3own12qsa_core_b7015qsa_attend_stepERN4sycl3_V15queueE", iq4));
+    CHECK(qsel::should_preload_kernel("_ZTSZN3own17dequant_dense_b706detail14dequant_kernelILi1481834497EfEE", iq4));
+
+    CHECK(!qsel::should_preload_kernel("_ZTSZN3own14mmvq_extra_b706detail10launch_rowINS1_9Q3KTraitsELi6ELi8EEE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSZZN3own14mmvq_extra_b706detail13launch_kernelINS1_9Q2KTraitsELi3ELi4ELi1EEE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSZZN3own14mmvq_extra_b706detail13launch_kernelINS1_9Q6KTraitsELi3ELi4ELi1EEE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSZN3own14mmvq_extra_b706detail10launch_rowINS1_11SmallTraitsINS1_10IQ4NLBlockELi4EEELi2ELi8EEE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSN3own10iq_mmq_b706detail13GroupedKernelILi18ELi32ELi256ELb1ELb1ELb1EEE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSZN3own11iq_mmvq_b7013launch_mmvq_nILi145ELi1EEEN4sycl3_V15eventE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSN3own2pf6detail8KernelG0INS1_5IQ4XSENS1_3Q20ELi0ELi0EEE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSZZN9archi_own3exq14gate_up_launchILi23EEEN4sycl3_V15eventE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSZZN3own12hadamard_b7020launch_hadamard_rowsIN4sycl3_V16detail9half_impl4halfEEE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSZZN3own15loop_bridge_b7012gdn_out_normILb1EEEN4sycl3_V15eventE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSZZN3own8cvec_b7015apply_2048_sg32ERN4sycl3_V15queueE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSZZN3own10s_gemv_b706detail15launch_q8_splitILi4ELb0EEEN4sycl3_V15eventE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSZN3own13kv_gather_b7021kv_gather_q4_step_b70ERN4sycl3_V15queueE", iq4));
+    CHECK(!qsel::should_preload_kernel("_ZTSN3own16iq_mmq_probe_b7016IntelLayoutCheckILi1ELb1ELi16EEE", iq4));
+
+    qsel::SelectiveSpirvConfig floop = iq4;
+    floop.loop_active = true;
+    floop.cvec_active = true;
+    floop.kv_q4 = true;
+    floop.hadamard_active = true;
+    floop.record_gguf_tensor("custom_odd.weight", 14, 128, 2);
+    CHECK(qsel::should_preload_kernel("_ZTSZZN3own15loop_bridge_b7012gdn_out_normILb1EEEN4sycl3_V15eventE", floop));
+    CHECK(qsel::should_preload_kernel("_ZTSZZN3own8cvec_b7015apply_2048_sg32ERN4sycl3_V15queueE", floop));
+    CHECK(qsel::should_preload_kernel("_ZTSZN3own13kv_gather_b7021kv_gather_q4_step_b70ERN4sycl3_V15queueE", floop));
+    CHECK(qsel::should_preload_kernel("_ZTSZZN3own12hadamard_b7020launch_hadamard_rowsIN4sycl3_V16detail9half_impl4halfEEE", floop));
+    CHECK(qsel::should_preload_kernel("_ZTSZZN3own14mmvq_extra_b706detail13launch_kernelINS1_9Q6KTraitsELi3ELi4ELi1EEE", floop));
+
+    CHECK(b70s::is_arc_xe2_lnl_igpu("Intel(R) Arc(TM) 140V GPU (16GB)"));
+    CHECK(!b70s::is_arc_xe2_lnl_igpu("Intel(R) Arc(TM) Pro B70 Graphics"));
+    CHECK(b70s::mmq_int8_rows_below_policy("Intel(R) Arc(TM) 140V GPU (16GB)", 23, 12, 2048, 512, false) == 362);
+    const auto hc_lnl = b70s::hc_q8_policy("Intel(R) Arc(TM) 140V GPU (16GB)", false, false);
+    CHECK(hc_lnl.has_value() && hc_lnl->use_q8 && !hc_lnl->fuse_q8_1);
+    const auto hc_b70 = b70s::hc_q8_policy("Intel(R) Arc(TM) Pro B70 Graphics", false, false);
+    CHECK(hc_b70.has_value() && hc_b70->use_q8 && hc_b70->fuse_q8_1);
+}
+
 }  // namespace
 
 int main() {
@@ -441,6 +519,7 @@ int main() {
     test_vram_budget_control();
     test_model_layout_q4_check_all();
     test_wave5a_segments_loader_and_arc_b_presets();
+    test_wave65_step_d_selective_spirv();
     std::printf("archi_q4_core_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
