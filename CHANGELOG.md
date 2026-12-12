@@ -21,6 +21,9 @@ The `Qwen3.8-Flash-Next` mainline (`engine/`, `include/`, `own/{kernels,runtime,
   - Added `--ephemeral` / `--no-ephemeral` (`ARCHI_EPHEMERAL=1`) across `architec-q4.exe`, `own/serve/server.py`, `tools/prepare_model.py`, and `architec-launcher.exe`.
   - Guarantees **0 B** written to disk for server/engine logs, `.arcv` conversation checkpoints, learned expert profiles, routing/trace dumps, or launcher active-config files, defers `architec-vision` temp directories until an image is actually encoded (zero-overwriting temporary buffers before unlinking), and scrubs volatile KV, prompt, token, logit, and session buffers via `SecureZeroMemory` on exit.
 
+### Changed
+- Bumped `ARCHI_CORE_VERSION` to `architec-core-1.8.0` and Q4 engine version to `architec-q4-1.8.0` (`engine/` remains 0-line modified; `architec-vision.exe` and `architec-launcher.exe` retain their `1.3.0` embedded version strings).
+
 ## [1.7.0] - 2026-12-12
 
 Dimension-aware (`2560d` vs `2048d`) Control Vector GGUF auto-discovery, header validation, and unified `--cvec-preset auto` onboarding across all five model profiles (`ArcHitecture-H`, `ArcHitecture-L`, `ArcHitecture-F`, `ArcHitecture-F-loop`, `ArcHitecture-S`).
