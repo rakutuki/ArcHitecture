@@ -1,21 +1,31 @@
 # Origin: own (ArcHitecture)
 # SPDX-License-Identifier: MIT
-"""Runtime Control Vector manager (Phase 27 / R2: 41-layer HC orthogonal projection, default OFF).
+"""Runtime Control Vector manager (Phase 27 / R2 & Wave 6.6: 5-profile preset auto-discovery, default OFF).
 
 Provides 3-layer control priority:
   1) Environment Kill-Switch (ARCHI_CVEC_ENABLE=0)
   2) Per-request API override (experimental_speed_projection / cvec_scale / control_vector)
-  3) CLI / JSON default config (strictly OFF by default)
+  3) CLI / JSON default config (strictly OFF by default; preset="auto" resolves 2560d/2048d GGUF locally)
 
 Zero external dependencies (Python standard library only). No real control-vector GGUF files
 are bundled with the repository or release artifacts.
 """
+import json
 import math
 import os
+import struct
 import sys
 import threading
+from pathlib import Path
 
 from .env_util import is_env_disabled
+
+MAX_CVEC_GGUF_BYTES = 128 * 1024 * 1024
+
+CVEC_FAMILIES = {
+    "qwen38-2560d": {"dim": 2560, "n_layers": 48, "layers": (4, 44)},
+    "qwen4-2048d": {"dim": 2048, "n_layers": 40, "layers": (4, 36)},
+}
 
 
 def is_kill_switched(env=None) -> bool:
@@ -71,6 +81,22 @@ def _parse_dir(val) -> str:
     raise ValueError(f'control_vector.dir must be "per-layer", "shared", or "single:L", not {val!r}')
 
 
+def _parse_preset(val, use_preset=None) -> str:
+    if val is not None:
+        if isinstance(val, bool):
+            return "auto" if val else "off"
+        if isinstance(val, str):
+            s = val.strip().lower()
+            if s in ("auto", "on", "true", "1", "yes"):
+                return "auto"
+            if s in ("off", "none", "manual", "false", "0", "no"):
+                return "off"
+        raise ValueError(f'control_vector.preset must be "auto" or "off", not {val!r}')
+    if use_preset is not None:
+        return "auto" if _parse_bool_flag(use_preset, "control_vector.use_preset") else "off"
+    return "auto"
+
+
 def _parse_layers(val) -> tuple[int, int]:
     if val is None or val == [] or val == "":
         return (4, 44)
@@ -112,6 +138,258 @@ def _parse_info_summary(summary) -> tuple[str | None, list[int]]:
     return mode, layers
 
 
+def inspect_cvec_gguf_header(path) -> dict:
+    """Zero-dependency GGUF v2/v3 header validator for Control Vector files.
+
+    Verifies magic, general.architecture (when present == 'controlvector'), strict decimal
+    direction.<layer> names, and strict uniform 1D tensor shape [dim].
+    """
+    res = {
+        "ok": False,
+        "error": "",
+        "architecture": "",
+        "n_directions": 0,
+        "min_layer": -1,
+        "max_layer": -1,
+        "dim": 0,
+    }
+    try:
+        p = Path(path)
+        if not p.is_file():
+            res["error"] = f"control vector file not found: {path}"
+            return res
+        sz = p.stat().st_size
+        if sz <= 0 or sz >= MAX_CVEC_GGUF_BYTES:
+            res["error"] = f"control vector file size out of range: {sz}"
+            return res
+        with p.open("rb") as f:
+            def rd_exact(n: int) -> bytes:
+                b = f.read(n)
+                if len(b) != n:
+                    raise EOFError("unexpected EOF in GGUF header")
+                return b
+
+            def rd_u32() -> int:
+                return struct.unpack("<I", rd_exact(4))[0]
+
+            def rd_u64() -> int:
+                return struct.unpack("<Q", rd_exact(8))[0]
+
+            def rd_str() -> str:
+                ln = rd_u64()
+                if ln > 64 * 1024 * 1024:
+                    raise ValueError("GGUF string too large")
+                return rd_exact(ln).decode("utf-8", errors="strict") if ln else ""
+
+            def skip_val(vtype: int, depth: int = 0) -> None:
+                if depth > 4:
+                    raise ValueError("GGUF array nesting too deep")
+                if vtype in (0, 1, 7):
+                    f.seek(1, os.SEEK_CUR)
+                elif vtype in (2, 3):
+                    f.seek(2, os.SEEK_CUR)
+                elif vtype in (4, 5, 6):
+                    f.seek(4, os.SEEK_CUR)
+                elif vtype in (10, 11, 12):
+                    f.seek(8, os.SEEK_CUR)
+                elif vtype == 8:
+                    ln = rd_u64()
+                    if ln > 64 * 1024 * 1024:
+                        raise ValueError("GGUF string value too large")
+                    f.seek(ln, os.SEEK_CUR)
+                elif vtype == 9:
+                    et = rd_u32()
+                    cnt = rd_u64()
+                    if cnt > 1_000_000:
+                        raise ValueError("GGUF array too large")
+                    for _ in range(cnt):
+                        skip_val(et, depth + 1)
+                else:
+                    raise ValueError(f"unsupported GGUF metadata type {vtype}")
+
+            if rd_exact(4) != b"GGUF":
+                res["error"] = "not a valid GGUF file (bad magic)"
+                return res
+            ver = rd_u32()
+            if ver not in (2, 3):
+                res["error"] = f"unsupported GGUF version v{ver}"
+                return res
+            n_tensors = rd_u64()
+            n_kv = rd_u64()
+            if n_tensors > 16384 or n_kv > 16384:
+                res["error"] = "GGUF header tensor/kv count exceeds control vector bounds"
+                return res
+
+            for _ in range(n_kv):
+                key = rd_str()
+                vtype = rd_u32()
+                if key == "general.architecture" and vtype == 8:
+                    res["architecture"] = rd_str()
+                else:
+                    skip_val(vtype, 0)
+
+            arch = res["architecture"]
+            if arch and arch.lower() != "controlvector":
+                res["error"] = f"not a controlvector GGUF (general.architecture={arch})"
+                return res
+
+            for _ in range(n_tensors):
+                name = rd_str()
+                n_dims = rd_u32()
+                if n_dims == 0 or n_dims > 4:
+                    res["error"] = f"invalid tensor rank {n_dims} for {name}"
+                    return res
+                ne = [rd_u64() for _ in range(n_dims)]
+                _gtype = rd_u32()
+                _offset = rd_u64()
+                if name.startswith("direction."):
+                    suf = name[len("direction."):]
+                    if not suf or not suf.isascii() or not suf.isdigit():
+                        res["error"] = f"direction.<layer> suffix must be decimal integer: {name}"
+                        return res
+                    layer = int(suf)
+                    if layer > 10000:
+                        res["error"] = f"direction.<layer> index out of range: {name}"
+                        return res
+                    if n_dims != 1 or ne[0] == 0:
+                        res["error"] = f"{name} must be a 1D vector (got {n_dims}D)"
+                        return res
+                    if res["dim"] == 0:
+                        res["dim"] = int(ne[0])
+                    elif res["dim"] != int(ne[0]):
+                        res["error"] = f"inconsistent direction dimension ({res['dim']} vs {ne[0]} in {name})"
+                        return res
+                    if res["n_directions"] == 0 or layer < res["min_layer"]:
+                        res["min_layer"] = layer
+                    if res["n_directions"] == 0 or layer > res["max_layer"]:
+                        res["max_layer"] = layer
+                    res["n_directions"] += 1
+
+            if res["n_directions"] == 0:
+                res["error"] = "GGUF contains no direction.<layer> tensors"
+                return res
+            res["ok"] = True
+            return res
+    except Exception as exc:
+        res["error"] = str(exc)
+        return res
+
+
+def _get_arg_flag(args: list[str], flag: str) -> str:
+    for i in range(len(args) - 1):
+        if args[i] == flag:
+            return str(args[i + 1])
+    return ""
+
+
+def _name_is_abliterated(low: str) -> bool:
+    for tok in ("abliterated", "_abl", "-abl"):
+        if tok in low:
+            return True
+    return False
+
+
+def infer_cvec_family_from_cfg(cfg: dict, args: list[str] | None = None) -> tuple[str | None, bool]:
+    """Classify active pack/config into ('qwen38-2560d' | 'qwen4-2048d' | None, is_abliterated)."""
+    eff_args = list(args) if args is not None else list(cfg.get("args") or [])
+    cwd = Path(cfg.get("cwd") or ".")
+    pack_raw = _get_arg_flag(eff_args, "--pack")
+    native_raw = _get_arg_flag(eff_args, "--native")
+    exe_name = Path(str(cfg.get("exe") or "")).name.lower()
+    model_name = str(cfg.get("model_name") or "").lower()
+
+    pack_path = (Path(pack_raw) if os.path.isabs(pack_raw) else (cwd / pack_raw)) if pack_raw else None
+    pack_folder = Path(pack_raw).name.lower() if pack_raw else ""
+    native_name = Path(native_raw).name.lower() if native_raw else ""
+    shard0_name = ""
+    has_gyro_marker = False
+    if pack_path is not None:
+        src_json = pack_path / "experts.bin.src.json"
+        if src_json.is_file():
+            try:
+                doc = json.loads(src_json.read_text(encoding="utf-8", errors="replace"))
+                shards = doc.get("shards")
+                if isinstance(shards, list) and shards and isinstance(shards[0], dict):
+                    shard0_name = str(shards[0].get("name") or "").lower()
+            except Exception:
+                pass
+        if (pack_path / "hadamard.txt").is_file() and (pack_path / "native_experts.txt").is_file():
+            has_gyro_marker = True
+
+    combined = f"{pack_folder} {native_name} {shard0_name} {model_name} {exe_name}"
+    if _name_is_abliterated(combined):
+        return None, True
+
+    if any(t in combined for t in ("qwen4", "35b-a3b", "35b_a3b", "ud-q4_k_xl", "ud_q4_k_xl", "architec-q4")):
+        return "qwen4-2048d", False
+
+    if has_gyro_marker or any(t in combined for t in ("gyro-m", "gyro_m", "tq2_0")):
+        return "qwen38-2560d", False
+
+    if any(t in combined for t in ("ud-iq4_xs", "ud_iq4_xs", "ud-iq4-xs", "iq4_xs", "iq4-xs")):
+        return "qwen38-2560d", False
+
+    is_xxs = ("iq3_xxs" in combined) or ("iq3-xxs" in combined)
+    if not is_xxs and any(t in combined for t in ("gsq_rco_iq3_s", "gsq-rco-iq3_s", "gsq-rco-iq3-s", "iq3_s", "iq3-s", "qwen3.8")):
+        return "qwen38-2560d", False
+
+    return None, False
+
+
+def find_local_default_cvec_gguf(
+    pack_dir: Path | None,
+    cwd: Path,
+    repo_root: Path | None = None,
+    *,
+    expected_dim: int = 0,
+    n_layers: int = 0,
+    default_layers: tuple[int, int] = (4, 44),
+) -> str:
+    """Scan convention directories for a header-validated Control Vector .gguf matching expected_dim & layer bounds."""
+    def _matches(p: Path) -> bool:
+        if not p.is_file() or p.suffix.lower() != ".gguf":
+            return False
+        insp = inspect_cvec_gguf_header(p)
+        if not insp["ok"]:
+            return False
+        if expected_dim > 0 and insp["dim"] != expected_dim:
+            return False
+        if n_layers > 0:
+            if insp["min_layer"] >= n_layers:
+                return False
+            if insp["max_layer"] < default_layers[0] or insp["min_layer"] > default_layers[1]:
+                return False
+        return True
+
+    if pack_dir is not None:
+        direct = pack_dir / "control_vector.gguf"
+        if _matches(direct):
+            return str(direct.resolve())
+
+    scan_dirs: list[Path] = []
+    for base in [cwd] + ([repo_root] if repo_root is not None else []):
+        scan_dirs.append(base / "models" / "control_vectors")
+        scan_dirs.append(base / "models" / "abliteration")
+    if pack_dir is not None and pack_dir.parent != pack_dir and pack_dir.parent.parent != pack_dir.parent:
+        data_root = pack_dir.parent.parent
+        scan_dirs.append(data_root / "control_vectors")
+        scan_dirs.append(data_root / "abliteration")
+    for base in [cwd] + ([repo_root] if repo_root is not None else []):
+        scan_dirs.append(base / "data" / "control_vectors")
+        scan_dirs.append(base / "data" / "abliteration")
+
+    seen: set[str] = set()
+    for d in scan_dirs:
+        key = os.path.normcase(os.path.abspath(str(d)))
+        if key in seen or not d.is_dir():
+            continue
+        seen.add(key)
+        cands = sorted((e for e in d.iterdir() if _matches(e)), key=lambda x: x.name)
+        if cands:
+            return str(cands[0].resolve())
+    return ""
+
+
 class ControlVectorConfig:
     """Validated configuration for Runtime Control Vector (strictly OFF by default)."""
 
@@ -124,6 +402,8 @@ class ControlVectorConfig:
         layers: tuple[int, int] = (4, 44),
         default_scale: float = 1.0,
         explicit_enabled: bool = False,
+        preset: str = "auto",
+        explicit_layers: bool = False,
     ):
         self.enabled = bool(enabled)
         self.path = str(path or "").strip()
@@ -132,6 +412,8 @@ class ControlVectorConfig:
         self.layers = _parse_layers(layers)
         self.default_scale = _parse_finite_float(default_scale, "control_vector.default_scale")
         self.explicit_enabled = bool(explicit_enabled)
+        self.preset = _parse_preset(preset)
+        self.explicit_layers = bool(explicit_layers)
 
     @classmethod
     def from_dict(cls, raw, cli_overrides=None):
@@ -142,12 +424,14 @@ class ControlVectorConfig:
         ov = cli_overrides if isinstance(cli_overrides, dict) else {}
 
         explicit_enabled = ("enabled" in raw) or (ov.get("enabled") is not None)
+        explicit_layers = ("layers" in raw and raw.get("layers") not in (None, "", [])) or (ov.get("layers") is not None)
         enabled = _parse_bool_flag(raw.get("enabled", False), "control_vector.enabled")
         path = str(raw.get("path", "") or "").strip()
         mode = raw.get("mode", "project")
         dir_mode = raw.get("dir", "per-layer")
         layers = raw.get("layers", [4, 44])
         default_scale = raw.get("default_scale", 1.0)
+        preset = _parse_preset(raw.get("preset"), raw.get("use_preset"))
 
         if ov.get("path") is not None:
             path = str(ov["path"]).strip()
@@ -161,6 +445,8 @@ class ControlVectorConfig:
             layers = ov["layers"]
         if ov.get("default_scale") is not None:
             default_scale = ov["default_scale"]
+        if ov.get("preset") is not None:
+            preset = _parse_preset(ov["preset"])
 
         return cls(
             enabled=enabled,
@@ -170,10 +456,71 @@ class ControlVectorConfig:
             layers=layers,
             default_scale=default_scale,
             explicit_enabled=explicit_enabled,
+            preset=preset,
+            explicit_layers=explicit_layers,
         )
 
 
-def control_vector_args(cfg: dict, args: list[str], env=None, cli_overrides=None) -> list[str]:
+def resolve_cvec_config(
+    cfg: dict,
+    args: list[str] | None = None,
+    env=None,
+    cli_overrides=None,
+    repo_root: Path | None = None,
+) -> ControlVectorConfig:
+    """Resolve ControlVectorConfig, auto-discovering local 2560d/2048d preset GGUF when enabled with preset='auto' and empty path."""
+    cvec_cfg = ControlVectorConfig.from_dict(cfg.get("control_vector"), cli_overrides=cli_overrides)
+    merged_env = dict(os.environ)
+    if isinstance(cfg.get("env"), dict):
+        merged_env.update({str(k): str(v) for k, v in cfg["env"].items()})
+    if isinstance(env, dict):
+        merged_env.update({str(k): str(v) for k, v in env.items()})
+    if is_kill_switched(merged_env):
+        return cvec_cfg
+
+    eff_args = list(args) if args is not None else list(cfg.get("args") or [])
+    if "--control-vector" in eff_args or "--control-vector-scaled" in eff_args:
+        return cvec_cfg
+
+    if cvec_cfg.enabled and not cvec_cfg.path and cvec_cfg.preset == "auto":
+        fam_id, is_abl = infer_cvec_family_from_cfg(cfg, eff_args)
+        if is_abl:
+            raise ValueError("Control Vector preset (auto) is disabled for abliterated model packs; specify --cvec-path explicitly")
+        if fam_id is None:
+            raise ValueError("Control Vector preset (auto) requires a verified model pack (2560d H/L or 2048d F/F-loop/S); specify --cvec-path explicitly")
+        fam = CVEC_FAMILIES[fam_id]
+        cwd = Path(cfg.get("cwd") or ".")
+        pack_raw = _get_arg_flag(eff_args, "--pack")
+        pack_dir = (Path(pack_raw) if os.path.isabs(pack_raw) else (cwd / pack_raw)) if pack_raw else None
+        ov = cli_overrides if isinstance(cli_overrides, dict) else {}
+        cli_has_layers = ov.get("layers") is not None
+        if not cli_has_layers and (not cvec_cfg.explicit_layers or cvec_cfg.layers[1] >= fam["n_layers"]):
+            cvec_cfg.layers = fam["layers"]
+        found = find_local_default_cvec_gguf(
+            pack_dir,
+            cwd,
+            repo_root,
+            expected_dim=fam["dim"],
+            n_layers=fam["n_layers"],
+            default_layers=fam["layers"],
+        )
+        if not found:
+            raise ValueError(
+                f"Control Vector preset (auto) could not find a matching {fam['dim']}d "
+                f"[L{fam['layers'][0]}..{fam['layers'][1]}] .gguf in models/control_vectors/ (or specify --cvec-path)"
+            )
+        cvec_cfg.path = found
+    return cvec_cfg
+
+
+def control_vector_args(
+    cfg: dict,
+    args: list[str],
+    env=None,
+    cli_overrides=None,
+    repo_root: Path | None = None,
+    resolved_cvec: ControlVectorConfig | None = None,
+) -> list[str]:
     """Expand `control_vector` config/CLI hooks into engine flags without overriding explicit args.
 
     Respects Layer-1 Kill-Switch (ARCHI_CVEC_ENABLE=0): when active,
@@ -187,7 +534,9 @@ def control_vector_args(cfg: dict, args: list[str], env=None, cli_overrides=None
     if is_kill_switched(merged_env):
         return list(args)
 
-    cvec_cfg = ControlVectorConfig.from_dict(cfg.get("control_vector"), cli_overrides=cli_overrides)
+    cvec_cfg = resolved_cvec if isinstance(resolved_cvec, ControlVectorConfig) else resolve_cvec_config(
+        cfg, args=args, env=env, cli_overrides=cli_overrides, repo_root=repo_root
+    )
     if not cvec_cfg.path:
         return list(args)
     if "--control-vector" in args or "--control-vector-scaled" in args:
@@ -349,6 +698,7 @@ class ControlVectorManager:
             "enabled": bool(default_on and not ks),
             "loaded": loaded,
             "kill_switch": ks,
+            "preset": self.cfg.preset,
             "mode": mode,
             "dir": self.cfg.dir,
             "layers": layers,

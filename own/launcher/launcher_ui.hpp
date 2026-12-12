@@ -1244,6 +1244,11 @@ private:
         set_ctrl_text(lbl_lg_badge_, L"適用モード: " + lg_m);
 
         std::wstring mlabel = utf8_to_wide(cvec_preset_.model_label);
+        if (cvec_preset_.expected_dim > 0) {
+            mlabel += L" [" + std::to_wstring(cvec_preset_.expected_dim) + L"d, L" +
+                      std::to_wstring(cvec_preset_.layer_start) + L".." +
+                      std::to_wstring(cvec_preset_.layer_end) + L"]";
+        }
         if (cvec_preset_.eligible) {
             if (cfg_.cvec_use_preset) {
                 if (cvec_preset_.has_default_gguf) {
@@ -1363,40 +1368,47 @@ private:
                          : L"[launcher] ERROR: クリップボードへのコピーに失敗しました");
     }
 
-    // Compact status of the 4 model slots (3 verified packs + ArcHitecture-F preview GGUF pre-download).
+    // Compact status of the 5 model slots (H x2, L, F/F-loop, S).
     std::wstring format_model_onboarding() const {
-        bool has_ud = false, has_iq3 = false, has_gyro = false, has_q4_pack = false;
+        bool has_ud = false, has_iq3 = false, has_gyro = false, has_q4_f_pack = false, has_q4_s_pack = false;
         for (const auto& pk : packs_) {
-            switch (classify_model_pack(pk).kind) {
+            const ModelPackInfo mi = classify_model_pack(pk);
+            switch (mi.kind) {
                 case ModelPackKind::UDIQ4XS: has_ud = true; break;
                 case ModelPackKind::GSQRCOIQ3S: has_iq3 = true; break;
                 case ModelPackKind::GyroMTQ20: has_gyro = true; break;
-                case ModelPackKind::Qwen4_35B: has_q4_pack = true; break;
+                case ModelPackKind::Qwen4_35B:
+                    if (mi.canonical_dir_name == "qwen4_35b_a3b_ud_iq4_xs") {
+                        has_q4_s_pack = true;
+                    } else {
+                        has_q4_f_pack = true;
+                    }
+                    break;
                 default: break;
             }
-            std::wstring fn = pk.filename().wstring();
-            std::transform(fn.begin(), fn.end(), fn.begin(), [](wchar_t c) { return static_cast<wchar_t>(::towlower(c)); });
-            if (fn.find(L"qwen4") != std::wstring::npos) has_q4_pack = true;
         }
         std::error_code ec;
-        // canonical: UD-Q4_K_XL shard 1 + the standalone engram-Q8_0 PLE table; the retired UD-IQ4_XS pair is still recognised
-        const fs::path q4dir = root_dir_ / L"data" / L"models" / L"qwen4_35b_a3b_ud_q4_k_xl";
-        const fs::path q4dir_old = root_dir_ / L"data" / L"models" / L"qwen4_35b_a3b_ud_iq4_xs";
-        const bool has_q4_gguf =
-            (fs::is_regular_file(q4dir / L"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", ec) &&
-             fs::is_regular_file(q4dir / L"Qwen4-35B-A3B-engram-Q8_0.gguf_file", ec)) ||
-            (fs::is_regular_file(q4dir_old / L"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", ec) &&
-             fs::is_regular_file(q4dir_old / L"Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", ec));
+        const fs::path q4dir_f = root_dir_ / L"data" / L"models" / L"qwen4_35b_a3b_ud_q4_k_xl";
+        const fs::path q4dir_s = root_dir_ / L"data" / L"models" / L"qwen4_35b_a3b_ud_iq4_xs";
+        const bool has_q4_f_gguf =
+            fs::is_regular_file(q4dir_f / L"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", ec) &&
+            fs::is_regular_file(q4dir_f / L"Qwen4-35B-A3B-engram-Q8_0.gguf_file", ec);
+        const bool has_q4_s_gguf =
+            fs::is_regular_file(q4dir_s / L"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", ec) &&
+            fs::is_regular_file(q4dir_s / L"Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", ec);
         auto mk = [](bool b) -> const wchar_t* { return b ? L"導入済み" : L"未導入"; };
-        std::wstring t = L"\r\n\r\n[モデル4枠]\r\n";
-        t += std::wstring(L"  UD-IQ4_XS      : ") + mk(has_ud) + L"\r\n";
-        t += std::wstring(L"  GSQ-RCO-IQ3_S  : ") + mk(has_iq3) + L"\r\n";
-        t += std::wstring(L"  Gyro-M-TQ2_0   : ") + mk(has_gyro) + L"\r\n";
-        t += L"  Qwen4-35B-A3B  : " +
-             std::wstring(has_q4_pack ? L"導入済み" : (has_q4_gguf ? L"GGUF 取得済み (未パック変換)" : L"未導入")) +
-             L"  [ArcHitecture-F]";
-        if (!(has_ud && has_iq3 && has_gyro && (has_q4_pack || has_q4_gguf)))
-            t += L"\r\n  未導入のモデルは下の [モデル選択導入] または download_model.bat --model <ud-iq4-xs|iq3-s|gyro-m|qwen4-35b-a3b|auto> で取得できます。";
+        std::wstring t = L"\r\n\r\n[モデル5枠]\r\n";
+        t += std::wstring(L"  UD-IQ4_XS        : ") + mk(has_ud) + L"  [ArcHitecture-H]\r\n";
+        t += std::wstring(L"  GSQ-RCO-IQ3_S    : ") + mk(has_iq3) + L"  [ArcHitecture-H]\r\n";
+        t += std::wstring(L"  Gyro-M-TQ2_0     : ") + mk(has_gyro) + L"  [ArcHitecture-L]\r\n";
+        t += L"  Qwen4-35B-A3B(F) : " +
+             std::wstring(has_q4_f_pack ? L"導入済み" : (has_q4_f_gguf ? L"GGUF 取得済み (未パック変換)" : L"未導入")) +
+             L"  [ArcHitecture-F / F-loop]\r\n";
+        t += L"  Qwen4-35B-A3B(S) : " +
+             std::wstring(has_q4_s_pack ? L"導入済み" : (has_q4_s_gguf ? L"GGUF 取得済み (未パック変換)" : L"未導入")) +
+             L"  [ArcHitecture-S]";
+        if (!(has_ud && has_iq3 && has_gyro && (has_q4_f_pack || has_q4_f_gguf) && (has_q4_s_pack || has_q4_s_gguf)))
+            t += L"\r\n  未導入のモデルは下の [モデル選択導入] または download_model.bat --model <ud-iq4-xs|iq3-s|gyro-m|qwen4-35b-a3b|qwen4-35b-a3b-iq4-xs|auto> で取得できます。";
         return t;
     }
 

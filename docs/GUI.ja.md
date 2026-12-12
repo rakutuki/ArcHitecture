@@ -4,7 +4,7 @@
 
 [English](GUI.md) | **日本語**
 
-`architec-launcher.exe` は、**ArcHitecture-core** 専用の純 C++20 ＋ Win32 製 GUI ランチャーです（`MIT` ライセンス・外部 DLL 0・GPU DLL 0・約 0.9 MiB）。バッチスクリプト（`setup.bat`, `build.bat`, `download_model.bat`, `start.bat`）と完全共存でき、環境診断・オフラインビルド・4 モデル選択導入・サーバー起動/安全停止・ランタイム制御・リアルタイムログ・保存済み会話管理を 1 つのネイティブ画面から操作できます。
+`architec-launcher.exe` は、**ArcHitecture-core** 専用の純 C++20 ＋ Win32 製 GUI ランチャーです（`MIT` ライセンス・外部 DLL 0・GPU DLL 0・約 0.9 MiB）。バッチスクリプト（`setup.bat`, `build.bat`, `download_model.bat`, `start.bat`）と完全共存でき、環境診断・オフラインビルド・5 モデル選択導入・サーバー起動/安全停止・ランタイム制御・リアルタイムログ・保存済み会話管理を 1 つのネイティブ画面から操作できます。
 
 ---
 
@@ -31,7 +31,7 @@
 ### 2.2 `メイン` タブ
 
 1. **基本設定**：
-   - **モデル**：検出された検証済み 4 モデル（`UD-IQ4_XS` / `GSQ-RCO-IQ3_S` / `Gyro-M-TQ2_0` / `Qwen4-35B-A3B UD-Q4_K_XL`）から選択します。切替時に該当エンジン（`architec.exe` / `architec-q4.exe`）・Vision `mmproj`・既定コンテキスト長・Control Vector 推奨層範囲（Qwen3.8 `4..44` / Qwen4 `4..36`）が自動連動します。
+   - **モデル**：検出された検証済み 5 モデル（`UD-IQ4_XS` / `GSQ-RCO-IQ3_S` / `Gyro-M-TQ2_0` / `Qwen4-35B-A3B UD-Q4_K_XL` / `Qwen4-35B-A3B UD-IQ4_XS`）から選択します。切替時に該当エンジン（`architec.exe` / `architec-q4.exe`）・Vision `mmproj`・既定コンテキスト長・Control Vector 推奨層範囲（Qwen3.8 `4..44` / Qwen4 `4..36`）が自動連動します。
    - **Bind IP / ポート**：既定は `127.0.0.1` / `8080`。LAN 外部へ公開（`0.0.0.0`）する場合は必ず `ARCHI_API_KEY` を設定してください。
    - **コンテキスト長**：モデル・メモリ構成に応じたコンテキスト上限（`65536` / `131072` / `262144` 等）を選択します。
    - **メモリ構成**：
@@ -54,7 +54,7 @@
    - `ja（常時抑制）`：常時日本語ガードを適用します。
 3. **Control Vector ステアリング（既定 OFF）**：
    - モデル重み・ベクトルは同梱していないため、利用者用意の `.gguf` を使用します。
-   - **シンプル設定**：`models\control_vectors\` に既定ベクトルが配置されていれば自動検出して適用します。
+   - **シンプル設定（全 5 プロファイル対応）**：`models\control_vectors\` 内の GGUF ヘッダを自動検査し、`ArcHitecture-H` / `ArcHitecture-L` では `2560d`（`4..44` 層）、`ArcHitecture-F` / `ArcHitecture-F-loop` / `ArcHitecture-S` では `2048d`（`4..36` 層）の既定ベクトルを手動ファイル指定なしで自動選択します（`2560d` と `2048d` の `.gguf` 同居可）。
    - **カスタム GGUF 指定**：任意の `.gguf` を参照し、適用強度（`scale`）・適用方式（`project` 直交射影推奨 / `add` 加算）・層方向（`per-layer` 層別推奨 / `shared` 全層共通）を設定します。
    - **起動前 GGUF ヘッダ検証**：選択中モデルと次元数（Qwen3.8: `2560` / Qwen4: `2048`）および層範囲（`1..47` / `1..39`）を起動前に自動検証し、不一致による異常終了を防ぎます。
 4. **Adaptive Looped（Qwen4 専用・既定 OFF）**：

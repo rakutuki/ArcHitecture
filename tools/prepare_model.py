@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import shutil
+import struct
 import sys
 import time
 import urllib.error
@@ -60,6 +61,7 @@ MODEL_CATALOG = {
         "note": "highest quality",
         "n_layers": 48, "n_expert": 512,
         "engine_family": "qwen3.8-flash-next",
+        "cvec_family": "qwen38-2560d", "cvec_dim": 2560, "cvec_layers": [4, 44],
     },
     "iq3-s": {
         "title": "Qwen3.8-Flash-Next GSQ-RCO IQ3_S (fast & compact, default)",
@@ -80,6 +82,7 @@ MODEL_CATALOG = {
         "note": "fast & compact",
         "n_layers": 48, "n_expert": 512,
         "engine_family": "qwen3.8-flash-next",
+        "cvec_family": "qwen38-2560d", "cvec_dim": 2560, "cvec_layers": [4, 44],
     },
     "gyro-m": {
         "title": "Qwen3.8-Flash-Next Gyro-M TQ2_0 (ArcHitecture-L, 32 GB)",
@@ -100,6 +103,7 @@ MODEL_CATALOG = {
         "note": "32 GB RAM",
         "n_layers": 48, "n_expert": 512,
         "engine_family": "qwen3.8-flash-next",
+        "cvec_family": "qwen38-2560d", "cvec_dim": 2560, "cvec_layers": [4, 44],
     },
     "qwen4-35b-a3b": {
         "title": "Qwen4-35B-A3B UD-Q4_K_XL + engram-Q8_0 (ArcHitecture-F, 32 GB RAM / 10 GB VRAM)",
@@ -126,6 +130,7 @@ MODEL_CATALOG = {
         # body layers blk.0..blk.39 (block_count 41 - nextn_predict_layers 1; the MTP layer blk.40 is not packed)
         "n_layers": 40, "n_expert": 256,
         "engine_family": "qwen4-35b-a3b",
+        "cvec_family": "qwen4-2048d", "cvec_dim": 2048, "cvec_layers": [4, 36],
         # model-specific vision weights, stored inside the model's own folder (never collides with the shared mmproj)
         "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
         "mmproj_rel": "mmproj-BF16.gguf",
@@ -162,6 +167,7 @@ MODEL_CATALOG = {
         "note": "ArcHitecture-Small",
         "n_layers": 40, "n_expert": 256,
         "engine_family": "qwen4-35b-a3b",
+        "cvec_family": "qwen4-2048d", "cvec_dim": 2048, "cvec_layers": [4, 36],
         "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
         "mmproj_rel": "mmproj-BF16.gguf",
         "mmproj_size": 902822144,
@@ -186,6 +192,7 @@ MODEL_ALIASES = {
     "qwen4-iq4-xs": "qwen4-35b-a3b-iq4-xs",
     "qwen4-small": "qwen4-35b-a3b-iq4-xs",
     "archi-small": "qwen4-35b-a3b-iq4-xs",
+    "archi-s": "qwen4-35b-a3b-iq4-xs",
     "auto": "auto",
 }
 AUTO_RAM_THRESHOLD_GIB = 40.0
@@ -530,6 +537,231 @@ def space_report(root, missing, vision=True, model=DEFAULT_MODEL, *, loop_adapte
     return free, max(dl, 0), max(dl, 0) + pack + q8
 
 
+MAX_CVEC_GGUF_BYTES = 128 * 1024 * 1024
+
+
+def cvec_dir(root):
+    return os.path.join(root, "models", "control_vectors")
+
+
+def inspect_cvec_gguf_header(path):
+    """Zero-dependency GGUF v2/v3 header validator for Control Vector files (stdlib only)."""
+    res = {"ok": False, "error": "", "architecture": "", "n_directions": 0, "min_layer": -1, "max_layer": -1, "dim": 0}
+    try:
+        if not os.path.isfile(path):
+            res["error"] = "control vector file not found: %s" % path
+            return res
+        sz = os.path.getsize(path)
+        if sz <= 0 or sz >= MAX_CVEC_GGUF_BYTES:
+            res["error"] = "control vector file size out of range (%d bytes)" % sz
+            return res
+        with open(path, "rb") as f:
+            def rd_exact(n):
+                b = f.read(n)
+                if len(b) != n:
+                    raise EOFError("unexpected EOF in GGUF header")
+                return b
+
+            def rd_u32():
+                return struct.unpack("<I", rd_exact(4))[0]
+
+            def rd_u64():
+                return struct.unpack("<Q", rd_exact(8))[0]
+
+            def rd_str():
+                ln = rd_u64()
+                if ln > 64 * 1024 * 1024:
+                    raise ValueError("GGUF string too large")
+                return rd_exact(ln).decode("utf-8", errors="strict") if ln else ""
+
+            def skip_val(vt, depth=0):
+                if depth > 4:
+                    raise ValueError("GGUF array nesting too deep")
+                if vt in (0, 1, 7):
+                    f.seek(1, os.SEEK_CUR)
+                elif vt in (2, 3):
+                    f.seek(2, os.SEEK_CUR)
+                elif vt in (4, 5, 6):
+                    f.seek(4, os.SEEK_CUR)
+                elif vt in (10, 11, 12):
+                    f.seek(8, os.SEEK_CUR)
+                elif vt == 8:
+                    ln = rd_u64()
+                    if ln > 64 * 1024 * 1024:
+                        raise ValueError("GGUF string value too large")
+                    f.seek(ln, os.SEEK_CUR)
+                elif vt == 9:
+                    et, cnt = rd_u32(), rd_u64()
+                    if cnt > 1000000:
+                        raise ValueError("GGUF array too large")
+                    for _ in range(cnt):
+                        skip_val(et, depth + 1)
+                else:
+                    raise ValueError("unsupported GGUF metadata type %d" % vt)
+
+            if rd_exact(4) != b"GGUF":
+                res["error"] = "not a valid GGUF file (bad magic)"
+                return res
+            ver = rd_u32()
+            if ver not in (2, 3):
+                res["error"] = "unsupported GGUF version v%d" % ver
+                return res
+            n_tensors, n_kv = rd_u64(), rd_u64()
+            if n_tensors > 16384 or n_kv > 16384:
+                res["error"] = "GGUF header counts exceed control vector bounds"
+                return res
+            for _ in range(n_kv):
+                k, vt = rd_str(), rd_u32()
+                if k == "general.architecture" and vt == 8:
+                    res["architecture"] = rd_str()
+                else:
+                    skip_val(vt, 0)
+            if res["architecture"] and res["architecture"].lower() != "controlvector":
+                res["error"] = "not a controlvector GGUF (general.architecture=%s)" % res["architecture"]
+                return res
+            for _ in range(n_tensors):
+                name, n_dims = rd_str(), rd_u32()
+                if n_dims == 0 or n_dims > 4:
+                    res["error"] = "invalid tensor rank %d for %s" % (n_dims, name)
+                    return res
+                ne = [rd_u64() for _ in range(n_dims)]
+                rd_u32()
+                rd_u64()
+                if name.startswith("direction."):
+                    suf = name[len("direction."):]
+                    if not suf or not suf.isascii() or not suf.isdigit():
+                        res["error"] = "direction.<layer> suffix must be decimal integer: %s" % name
+                        return res
+                    layer = int(suf)
+                    if layer > 10000:
+                        res["error"] = "direction.<layer> index out of range: %s" % name
+                        return res
+                    if n_dims != 1 or ne[0] == 0:
+                        res["error"] = "%s must be a 1D vector (got %dD)" % (name, n_dims)
+                        return res
+                    if res["dim"] == 0:
+                        res["dim"] = int(ne[0])
+                    elif res["dim"] != int(ne[0]):
+                        res["error"] = "inconsistent direction dim (%d vs %d in %s)" % (res["dim"], ne[0], name)
+                        return res
+                    if res["n_directions"] == 0 or layer < res["min_layer"]:
+                        res["min_layer"] = layer
+                    if res["n_directions"] == 0 or layer > res["max_layer"]:
+                        res["max_layer"] = layer
+                    res["n_directions"] += 1
+            if res["n_directions"] == 0:
+                res["error"] = "GGUF contains no direction.<layer> tensors"
+                return res
+            res["ok"] = True
+            return res
+    except Exception as e:
+        res["error"] = str(e)
+        return res
+
+
+def find_matching_cvec(root, model=DEFAULT_MODEL):
+    """Find a local Control Vector .gguf matching the model's cvec_dim and cvec_layers, or '' if none."""
+    spec = _spec(model)
+    p = paths(root, model)
+    exp_dim = spec["cvec_dim"]
+    n_layers = spec["n_layers"]
+    lo, hi = spec["cvec_layers"]
+
+    def _ok(cand):
+        if not os.path.isfile(cand) or not cand.lower().endswith(".gguf"):
+            return False
+        insp = inspect_cvec_gguf_header(cand)
+        if not insp["ok"] or insp["dim"] != exp_dim:
+            return False
+        if insp["min_layer"] >= n_layers or insp["max_layer"] < lo or insp["min_layer"] > hi:
+            return False
+        return True
+
+    direct = os.path.join(p["pack"], "control_vector.gguf")
+    if _ok(direct):
+        return direct
+    for d in (
+        os.path.join(root, "models", "control_vectors"),
+        os.path.join(root, "models", "abliteration"),
+        os.path.join(root, "data", "control_vectors"),
+        os.path.join(root, "data", "abliteration"),
+        os.path.join(root, "data", "models", "control_vectors"),
+    ):
+        if not os.path.isdir(d):
+            continue
+        matches = sorted(os.path.join(d, fn) for fn in os.listdir(d) if _ok(os.path.join(d, fn)))
+        if matches:
+            return matches[0]
+    return ""
+
+
+def import_cvec_for_model(root, model, source, token=None, log=print):
+    """Validate (2560d vs 2048d & layer bounds) and import a Control Vector .gguf from local path or https:// URL."""
+    spec = _spec(model)
+    src = str(source or "").strip()
+    if not src:
+        raise ValueError("--cvec-from requires a non-empty local .gguf path or https:// URL")
+    dest_dir = cvec_dir(root)
+    os.makedirs(dest_dir, exist_ok=True)
+
+    is_https = src.lower().startswith("https://")
+    if "://" in src and not is_https:
+        raise ValueError("--cvec-from only accepts local file paths or https:// URLs (got %r)" % src)
+
+    raw_base = os.path.basename(src.split("?", 1)[0].rstrip("/")) or ("%s.gguf" % spec["cvec_family"])
+    if not raw_base.lower().endswith(".gguf"):
+        raw_base += ".gguf"
+    dest = os.path.join(dest_dir, raw_base)
+    part = dest + ".part"
+    try:
+        if is_https:
+            req = urllib.request.Request(src)
+            if token:
+                req.add_header("Authorization", "Bearer " + token)
+            total = 0
+            with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total >= MAX_CVEC_GGUF_BYTES:
+                        raise ValueError("control vector download exceeds 128 MiB limit")
+                    out.write(chunk)
+        else:
+            if not os.path.isfile(src):
+                raise ValueError("control vector file not found: %s" % src)
+            if os.path.getsize(src) >= MAX_CVEC_GGUF_BYTES:
+                raise ValueError("control vector file exceeds 128 MiB limit: %s" % src)
+            shutil.copyfile(src, part)
+
+        insp = inspect_cvec_gguf_header(part)
+        if not insp["ok"]:
+            raise ValueError("invalid control vector GGUF: %s" % insp["error"])
+        if insp["dim"] != spec["cvec_dim"]:
+            raise ValueError(
+                "control vector dimension mismatch for %s: expected 1D [%d], got 1D [%d]"
+                % (normalize_model_id_strict(model), spec["cvec_dim"], insp["dim"])
+            )
+        lo, hi = spec["cvec_layers"]
+        if insp["min_layer"] >= spec["n_layers"] or insp["max_layer"] < lo or insp["min_layer"] > hi:
+            raise ValueError(
+                "control vector layer range [%d..%d] does not overlap %s preset [%d..%d]"
+                % (insp["min_layer"], insp["max_layer"], normalize_model_id_strict(model), lo, hi)
+            )
+        os.replace(part, dest)
+        log("imported control vector: %s (%dd, %d directions, L%d..%d)" % (
+            os.path.basename(dest), insp["dim"], insp["n_directions"], insp["min_layer"], insp["max_layer"]))
+        return dest
+    except Exception:
+        if os.path.isfile(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        raise
+
+
 # ---------------------------------------------------------------- config
 def find_engine(root):
     for rel in ("bin/architec.exe", "build/architec.exe"):
@@ -615,6 +847,16 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
         "expert_profile_save_every": 600,
         "conversation_save": "data/" + spec["conversation_save"],
         "conversation_save_compress": True,
+        "control_vector": {
+            "enabled": False,
+            "preset": "auto",
+            "use_preset": True,
+            "path": "",
+            "mode": "project",
+            "dir": "per-layer",
+            "layers": list(spec["cvec_layers"]),
+            "default_scale": 1.0,
+        },
     }
     if vision:
         cfg["vision"] = {
@@ -676,6 +918,9 @@ def main(argv=None):
     ap.add_argument("--loop-adapter", action="store_true",
                     help="qwen4-35b-a3b only: also fetch the Adaptive Looped sidecar (24 MB, Apache-2.0) "
                          "and enable it (--loop-adapter/--loop-mode auto) in the generated config")
+    ap.add_argument("--cvec-from", default=None, metavar="PATH_OR_HTTPS_URL",
+                    help="optional local .gguf path or https:// URL to header-validate (2560d vs 2048d) "
+                         "and import into models/control_vectors/")
     ap.add_argument("--hf-token", default=os.environ.get("HF_TOKEN"))
     a = ap.parse_args(argv)
     if a.list_models:
@@ -697,7 +942,15 @@ def main(argv=None):
         print("note: --loop-adapter is only available for qwen4-35b-a3b; ignored for %s" % model)
         loop = False
 
+    if a.cvec_from and not a.check_only:
+        try:
+            import_cvec_for_model(root, model, a.cvec_from, token=a.hf_token)
+        except ValueError as e:
+            print("ERROR: %s" % e, file=sys.stderr)
+            return 2
+
     if a.write_config_only:
+        os.makedirs(cvec_dir(root), exist_ok=True)
         print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset,
                                       loop_adapter=loop, draft_vocab=a.draft_vocab))
         return 0
@@ -709,6 +962,11 @@ def main(argv=None):
     for k, path, size in items:
         print("  %-12s %s" % (k, "OK" if _present(path, size) else "MISSING (%.1f GiB)" % (size / GIB)))
     print("  pack         %s" % ("OK" if os.path.isfile(os.path.join(p["pack"], "index.txt")) else "not built"))
+    cv_found = find_matching_cvec(root, model)
+    cv_lo, cv_hi = spec["cvec_layers"]
+    print("  cvec_preset  %s" % (
+        ("OK (%s, %dd L%d..%d)" % (os.path.basename(cv_found), spec["cvec_dim"], cv_lo, cv_hi))
+        if cv_found else ("optional (%dd L%d..%d in models/control_vectors/)" % (spec["cvec_dim"], cv_lo, cv_hi))))
     print("free %.1f GiB; download %.1f GiB; download + pack ~ %.1f GiB" % (free / GIB, dl / GIB, need / GIB))
     if a.check_only:
         return 0 if not missing else 1
@@ -768,6 +1026,7 @@ def main(argv=None):
             if rc_dv != 0:
                 raise RuntimeError("make_draft_vocab failed (rc=%d)" % rc_dv)
             eff_draft_vocab = dv_dest
+    os.makedirs(cvec_dir(root), exist_ok=True)
     print("wrote", write_config(root, vision, model, a.vram_budget_mib, gpu_preset=a.gpu_preset, loop_adapter=loop, draft_vocab=eff_draft_vocab))
     return 0
 

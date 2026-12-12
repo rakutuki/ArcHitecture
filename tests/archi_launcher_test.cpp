@@ -41,6 +41,10 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
+void write_synth_cvec_gguf(const fs::path& out_path,
+                           const std::string& arch,
+                           const std::vector<std::tuple<std::string, std::vector<uint64_t>>>& tensors);
+
 void test_json_roundtrip_and_unknown_preservation() {
     const std::string src = "\xEF\xBB\xBF"
         R"({
@@ -530,7 +534,7 @@ void test_v12_prefs_protected_profiles_and_verified_cvec_preset() {
 
     // Local convention Control Vector .gguf (tiny synthetic file, cleaned up below)
     fs::path cv_file = data / L"abliteration" / L"default-refusal-v2.gguf";
-    std::ofstream(cv_file) << "GGUF_SYNTH";
+    write_synth_cvec_gguf(cv_file, "controlvector", {{"direction.4", {2560}}, {"direction.44", {2560}}});
 
     // (a) IQ3_S normal -> eligible + auto-discovered default GGUF + one-click resolve succeeds without cvec_path
     LauncherConfig c_norm;
@@ -1001,9 +1005,10 @@ void test_v14_gyro_m_single_gguf_sync() {
     CHECK(!sync_pack_companions(cfg, tmp));
     CHECK(cfg.model_name == "my-alias");
 
-    // Gyro-M is never eligible for the simple Control Vector preset (--cvec-simple stays rc=2 upstream)
+    // Wave 6.6: Gyro-M is eligible for the 2560d [4..44] simple preset; still fails closed when no GGUF is placed
     const VerifiedCvecPreset pr = detect_verified_cvec_preset(cfg, tmp);
-    CHECK(!pr.eligible && pr.kind == VerifiedModelKind::None);
+    CHECK(pr.eligible && pr.kind == VerifiedModelKind::VerifiedGyroMNormal && !pr.has_default_gguf);
+    CHECK(pr.expected_dim == 2560 && pr.layer_start == 4 && pr.layer_end == 44);
     LauncherConfig eff;
     LauncherConfig simple = cfg;
     simple.cvec_enabled = true;
@@ -1554,11 +1559,14 @@ void test_v130_qwen4_pack_and_cvec_gguf_validation() {
 
     const auto mi_q4_old = classify_model_pack(tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_iq4_xs");
     CHECK(mi_q4_old.kind == ModelPackKind::Qwen4_35B);
+    CHECK(mi_q4_old.is_canonical_dir && mi_q4_old.canonical_dir_name == "qwen4_35b_a3b_ud_iq4_xs");
+    CHECK(mi_q4_old.display_name.find("UD-IQ4_XS") != std::string::npos);
 
     const auto mi_q38 = classify_model_pack(tmp / L"models" / L"packs" / L"ud_iq4_xs");
     CHECK(mi_q38.kind == ModelPackKind::UDIQ4XS);
 
     CHECK(infer_model_name_for_pack(tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_q4_k_xl", "", "") == "architec-qwen4-35b-a3b");
+    CHECK(infer_model_name_for_pack(tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_iq4_xs", "", "") == "architec-qwen4-35b-a3b-small");
     CHECK(is_auto_managed_model_name("architec-qwen4-35b-a3b"));
     CHECK(is_auto_managed_model_name("qwen4-35b-a3b"));
 
@@ -1575,18 +1583,20 @@ void test_v130_qwen4_pack_and_cvec_gguf_validation() {
     CHECK(cfg.cvec_layer_end == 36);
     CHECK(to_lower_ascii(cfg.exe).find("architec-q4.exe") != std::string::npos);
 
-    // Switching back to Qwen3.8 restores architec.exe
+    // Switching back to Qwen3.8 restores architec.exe and default 4..44 layers
     cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"ud_iq4_xs").wstring());
     CHECK(sync_pack_companions(cfg, tmp, &notes, tmp / L"models"));
     CHECK(cfg.model_name == "architec-ud-iq4-xs");
+    CHECK(cfg.cvec_layer_end == 44);
     CHECK(to_lower_ascii(cfg.exe).find("architec.exe") != std::string::npos);
     CHECK(to_lower_ascii(cfg.exe).find("architec-q4.exe") == std::string::npos);
 
-    // Verified preset for Q4: ineligible (prevents accidental 2560-d default), recommended layers 4..36
+    // Wave 6.6: Verified preset for Q4 is eligible with strict 2048d [4..36] matching (has_default_gguf=false until 2048d GGUF placed)
     LauncherConfig q4_cfg;
     q4_cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_q4_k_xl").wstring());
     const auto q4_preset = detect_verified_cvec_preset(q4_cfg, tmp, tmp / L"models");
-    CHECK(!q4_preset.eligible && q4_preset.layer_start == 4 && q4_preset.layer_end == 36);
+    CHECK(q4_preset.eligible && q4_preset.kind == VerifiedModelKind::VerifiedQwen4_35BNormal);
+    CHECK(q4_preset.expected_dim == 2048 && q4_preset.layer_start == 4 && q4_preset.layer_end == 36 && !q4_preset.has_default_gguf);
 
     // Synthetic Control Vector GGUF header validation (cleaned up below)
     const fs::path cv_2048 = tmp / L"cv_2048.gguf";
@@ -1811,6 +1821,120 @@ void test_wave5b_loop_adapter() {
     fs::remove_all(tmp, ec);
 }
 
+void test_wave66_all_5_profiles_cvec_preset_coexistence() {
+    using namespace archi::launcher;
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_test_w66_cvec5";
+    fs::remove_all(tmp, ec);
+
+    const fs::path models = tmp / L"models";
+    const fs::path packs = models / L"packs";
+    const fs::path cvecs = models / L"control_vectors";
+    fs::create_directories(cvecs, ec);
+
+    auto make_pack = [&](const std::wstring& dir_name, bool gyro = false) -> fs::path {
+        fs::path d = packs / dir_name;
+        fs::create_directories(d, ec);
+        std::ofstream(d / L"dense.bin") << "d";
+        std::ofstream(d / L"experts.bin") << "e";
+        if (gyro) {
+            std::ofstream(d / L"native_experts.txt") << "native_experts v5\n";
+            std::ofstream(d / L"hadamard.txt") << "hadamard\n";
+        }
+        return d;
+    };
+
+    const fs::path p_h_ud  = make_pack(L"ud_iq4_xs");
+    const fs::path p_h_iq3 = make_pack(L"gsq_rco_iq3_s");
+    const fs::path p_l_gyr = make_pack(L"gyro_m_tq2_0", true);
+    const fs::path p_f_q4  = make_pack(L"qwen4_35b_a3b_ud_q4_k_xl");
+    const fs::path p_s_q4  = make_pack(L"qwen4_35b_a3b_ud_iq4_xs");
+
+    // 1) Discovery and unique combo labels across all 5 standard packs (ordered H -> L -> F -> S)
+    LauncherConfig base_cfg;
+    base_cfg.cwd = wide_to_utf8(tmp.wstring());
+    const auto disc = discover_model_packs(base_cfg, tmp, models);
+    CHECK(disc.size() == 5);
+    if (disc.size() == 5) {
+        CHECK(disc[0].filename() == L"ud_iq4_xs");
+        CHECK(disc[1].filename() == L"gsq_rco_iq3_s");
+        CHECK(disc[2].filename() == L"gyro_m_tq2_0");
+        CHECK(disc[3].filename() == L"qwen4_35b_a3b_ud_q4_k_xl");
+        CHECK(disc[4].filename() == L"qwen4_35b_a3b_ud_iq4_xs");
+        const auto labels = build_pack_combo_labels(disc);
+        CHECK(labels[3] == "Qwen4-35B-A3B UD-Q4_K_XL（unsloth）");
+        CHECK(labels[4] == "Qwen4-35B-A3B UD-IQ4_XS（unsloth）");
+    }
+
+    // 2) Place ONLY a 2560d GGUF + an invalid 00_corrupt.gguf first: 2048d packs MUST NOT match 2560d!
+    write_synth_cvec_gguf(cvecs / L"a_cvec_2560.gguf", "controlvector",
+                          {{"direction.4", {2560}}, {"direction.44", {2560}}});
+    std::ofstream(cvecs / L"00_corrupt.gguf") << "NOT_A_VALID_GGUF";
+    {
+        LauncherConfig q4_only2560;
+        q4_only2560.pack_dir = wide_to_utf8(p_s_q4.wstring());
+        const auto pr_miss = detect_verified_cvec_preset(q4_only2560, tmp, models);
+        CHECK(pr_miss.eligible && !pr_miss.has_default_gguf);
+    }
+
+    // 3) Add z_cvec_2048.gguf (sorts alphabetically AFTER a_cvec_2560.gguf): both families coexist cleanly
+    write_synth_cvec_gguf(cvecs / L"z_cvec_2048.gguf", "controlvector",
+                          {{"direction.4", {2048}}, {"direction.36", {2048}}});
+
+    struct Case5 {
+        fs::path pack;
+        VerifiedModelKind exp_kind;
+        uint64_t exp_dim;
+        int exp_end;
+        std::wstring exp_file;
+        bool with_loop;
+    };
+    const std::vector<Case5> cases = {
+        {p_h_ud,  VerifiedModelKind::VerifiedUDIQ4XSNormal,   2560, 44, L"a_cvec_2560.gguf", false},
+        {p_h_iq3, VerifiedModelKind::VerifiedIQ3SNormal,      2560, 44, L"a_cvec_2560.gguf", false},
+        {p_l_gyr, VerifiedModelKind::VerifiedGyroMNormal,     2560, 44, L"a_cvec_2560.gguf", false},
+        {p_f_q4,  VerifiedModelKind::VerifiedQwen4_35BNormal, 2048, 36, L"z_cvec_2048.gguf", false},
+        {p_f_q4,  VerifiedModelKind::VerifiedQwen4_35BNormal, 2048, 36, L"z_cvec_2048.gguf", true},   // ArcHitecture-F-loop
+        {p_s_q4,  VerifiedModelKind::VerifiedQwen4_35BNormal, 2048, 36, L"z_cvec_2048.gguf", false},  // ArcHitecture-S
+    };
+    for (const auto& cs : cases) {
+        LauncherConfig c;
+        c.cwd = wide_to_utf8(tmp.wstring());
+        c.pack_dir = wide_to_utf8(cs.pack.wstring());
+        c.cvec_enabled = true;
+        c.cvec_use_preset = true;
+        c.cvec_path.clear();
+        if (cs.with_loop) {
+            c.loop_adapter = "loop_sidecar.safetensors";
+            c.loop_mode = "auto";
+        }
+        const auto pr = detect_verified_cvec_preset(c, tmp, models);
+        CHECK(pr.eligible && pr.kind == cs.exp_kind && pr.has_default_gguf);
+        CHECK(pr.expected_dim == cs.exp_dim && pr.layer_start == 4 && pr.layer_end == cs.exp_end);
+        CHECK(pr.default_gguf_path.filename() == cs.exp_file);
+
+        LauncherConfig eff;
+        std::string err;
+        CHECK(resolve_effective_cvec_config(c, pr, eff, &err));
+        CHECK(eff.cvec_layer_start == 4 && eff.cvec_layer_end == cs.exp_end);
+        CHECK(eff.cvec_mode == "project" && eff.cvec_dir == "per-layer" && std::fabs(eff.cvec_scale - 1.0) < 1e-9);
+        CHECK(validate_cvec_gguf_for_pack(eff, tmp, &err));
+    }
+
+    // 4) JSON "preset": "auto" / "off" round-trip & CLI --cvec-preset auto emission
+    LauncherConfig jcfg;
+    CHECK(load_config_from_json_string(R"({"control_vector":{"enabled":false,"preset":"off"}})", jcfg));
+    CHECK(!jcfg.cvec_enabled && !jcfg.cvec_use_preset);
+    CHECK(load_config_from_json_string(R"({"control_vector":{"enabled":true,"preset":"auto"}})", jcfg));
+    CHECK(jcfg.cvec_enabled && jcfg.cvec_use_preset && jcfg.cvec_path.empty());
+    JsonValue jout = apply_config_to_json(jcfg);
+    CHECK(jout.find("control_vector")->find("preset")->as_string() == "auto");
+    const std::wstring cmd = join_win_cmdline(build_server_argv(L"python.exe", L"server.py", L"cfg.json", jcfg));
+    CHECK(cmd.find(L"--cvec-enabled on") != std::wstring::npos && cmd.find(L"--cvec-preset auto") != std::wstring::npos);
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     test_json_roundtrip_and_unknown_preservation();
     test_cli_generation_and_quoting();
@@ -1832,6 +1956,7 @@ int main() {
     test_v130_qwen4_pack_and_cvec_gguf_validation();
     test_v140_arc_b_gpu_presets();
     test_wave5b_loop_adapter();
+    test_wave66_all_5_profiles_cvec_preset_coexistence();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

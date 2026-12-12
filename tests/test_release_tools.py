@@ -1383,3 +1383,105 @@ def test_launcher_icon_check_detects_pixel_tampering(tmp_path, capsys):
     crc_path.write_bytes(bytes(crc_bad))
     assert gli.main(["--check", "--out", str(crc_path)]) == 1
     assert "FAIL" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- Wave 6.6: 5-profile Control Vector preset & --cvec-from
+def _synth_cvec_bytes(arch, tensors):
+    out = bytearray(b"GGUF")
+    out += struct.pack("<IQQ", 3, len(tensors), 1 if arch else 0)
+    if arch:
+        out += _s("general.architecture") + struct.pack("<I", 8) + _s(arch)
+    off = 0
+    for name, dims in tensors:
+        out += _s(name) + struct.pack("<I", len(dims))
+        for d in dims:
+            out += struct.pack("<Q", d)
+        out += struct.pack("<IQ", 0, off)
+        off += 32
+    return bytes(out)
+
+
+def test_wave66_cvec_preset_onboarding_and_import(tmp_path, monkeypatch, capsys):
+    assert pm.normalize_model_id("archi-s") == "qwen4-35b-a3b-iq4-xs"
+
+    exp_meta = {
+        "ud-iq4-xs": ("qwen38-2560d", 2560, [4, 44]),
+        "iq3-s": ("qwen38-2560d", 2560, [4, 44]),
+        "gyro-m": ("qwen38-2560d", 2560, [4, 44]),
+        "qwen4-35b-a3b": ("qwen4-2048d", 2048, [4, 36]),
+        "qwen4-35b-a3b-iq4-xs": ("qwen4-2048d", 2048, [4, 36]),
+    }
+    assert set(pm.MODEL_CATALOG) == set(exp_meta)
+    for mid, (fam, dim, layers) in exp_meta.items():
+        sp = pm.MODEL_CATALOG[mid]
+        assert (sp["cvec_family"], sp["cvec_dim"], sp["cvec_layers"]) == (fam, dim, layers)
+        cfg = pm.make_config(str(tmp_path), True, mid, loop_adapter=(mid == "qwen4-35b-a3b"))
+        cv_blk = cfg["control_vector"]
+        assert cv_blk == {
+            "enabled": False,
+            "preset": "auto",
+            "use_preset": True,
+            "path": "",
+            "mode": "project",
+            "dir": "per-layer",
+            "layers": layers,
+            "default_scale": 1.0,
+        }
+        assert str(tmp_path) not in json.dumps(cfg)
+
+    src_dir = tmp_path / "ext_src"
+    src_dir.mkdir()
+    f2560 = src_dir / "a_cvec_2560.gguf"
+    f2048 = src_dir / "z_cvec_2048.gguf"
+    fbad = src_dir / "bad_2d.gguf"
+    f2560.write_bytes(_synth_cvec_bytes("controlvector", [("direction.4", [2560]), ("direction.44", [2560])]))
+    f2048.write_bytes(_synth_cvec_bytes("controlvector", [("direction.4", [2048]), ("direction.36", [2048])]))
+    fbad.write_bytes(_synth_cvec_bytes("controlvector", [("direction.4", [2, 1024])]))
+
+    app_root = tmp_path / "app"
+    # Wrong dimension (2560d imported for 2048d archi-s) -> rc=2 and 0 .gguf left in models/control_vectors
+    assert pm.main(["--root", str(app_root), "--model", "archi-s", "--cvec-from", str(f2560), "--write-config-only"]) == 2
+    assert not list((app_root / "models" / "control_vectors").glob("*.gguf*"))
+    capsys.readouterr()
+
+    # Non-1D tensor & non-https URL rejected cleanly
+    assert pm.main(["--root", str(app_root), "--model", "archi-s", "--cvec-from", str(fbad), "--write-config-only"]) == 2
+    assert pm.main(["--root", str(app_root), "--model", "archi-s", "--cvec-from", "http://example.invalid/c.gguf", "--write-config-only"]) == 2
+    capsys.readouterr()
+
+    # Valid local 2560d import for gyro-m + valid https:// 2048d import for archi-s coexist side-by-side
+    assert pm.main(["--root", str(app_root), "--model", "gyro-m", "--cvec-from", str(f2560), "--write-config-only"]) == 0
+    blob2048 = f2048.read_bytes()
+
+    class _HttpsResp:
+        def __init__(self, data):
+            self._buf = data
+            self._pos = 0
+
+        def read(self, n):
+            b = self._buf[self._pos : self._pos + n]
+            self._pos += len(b)
+            return b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(pm.urllib.request, "urlopen", lambda req, timeout=0: _HttpsResp(blob2048))
+    assert pm.main([
+        "--root", str(app_root), "--model", "archi-s",
+        "--cvec-from", "https://example.invalid/z_cvec_2048.gguf",
+        "--write-config-only",
+    ]) == 0
+    capsys.readouterr()
+
+    for mid, (_, _, _) in exp_meta.items():
+        matched = pm.find_matching_cvec(str(app_root), mid)
+        exp_name = "a_cvec_2560.gguf" if mid in ("ud-iq4-xs", "iq3-s", "gyro-m") else "z_cvec_2048.gguf"
+        assert os.path.basename(matched) == exp_name
+
+    assert pm.main(["--root", str(app_root), "--model", "archi-s", "--check-only"]) == 1
+    chk_out = capsys.readouterr().out
+    assert "cvec_preset  OK (z_cvec_2048.gguf, 2048d L4..36)" in chk_out

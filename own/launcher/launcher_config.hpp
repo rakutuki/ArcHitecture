@@ -214,7 +214,11 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     cfg.cvec_scale = 1.0;
     if (auto* cv = doc.find("control_vector"); cv && cv->is_object()) {
         if (auto* v = cv->find("enabled")) cfg.cvec_enabled = v->as_bool(false);
-        if (auto* v = cv->find("use_preset")) cfg.cvec_use_preset = v->as_bool(true);
+        if (auto* v = cv->find("preset"); v && v->is_string()) {
+            const std::string pr = to_lower_ascii(v->as_string("auto"));
+            cfg.cvec_use_preset = (pr != "off" && pr != "none" && pr != "manual" && pr != "false" && pr != "0");
+        }
+        if (auto* v = cv->find("use_preset")) cfg.cvec_use_preset = v->as_bool(cfg.cvec_use_preset);
         if (auto* v = cv->find("path")) cfg.cvec_path = v->as_string("");
         if (auto* v = cv->find("mode")) cfg.cvec_mode = normalize_cvec_mode(v->as_string("project"));
         if (auto* v = cv->find("dir")) cfg.cvec_dir = normalize_cvec_dir(v->as_string("per-layer"));
@@ -306,6 +310,7 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     // R2 Control Vector
     JsonValue& cv = doc.ensure_object("control_vector");
     cv.set("enabled", JsonValue::make_bool(cfg.cvec_enabled));
+    cv.set("preset", JsonValue::make_string(cfg.cvec_use_preset ? "auto" : "off"));
     cv.set("use_preset", JsonValue::make_bool(cfg.cvec_use_preset));
     cv.set("path", JsonValue::make_string(cfg.cvec_path));
     cv.set("mode", JsonValue::make_string(normalize_cvec_mode(cfg.cvec_mode)));
@@ -454,6 +459,9 @@ inline std::vector<std::wstring> build_server_argv(
         argv.push_back(utf8_to_wide(normalize_cvec_dir(cfg.cvec_dir)));
         argv.push_back(L"--cvec-layers");
         argv.push_back(std::to_wstring(cfg.cvec_layer_start) + L"," + std::to_wstring(cfg.cvec_layer_end));
+    } else if (cfg.cvec_enabled && cfg.cvec_use_preset) {
+        argv.push_back(L"--cvec-preset");
+        argv.push_back(L"auto");
     }
     return argv;
 }
@@ -914,9 +922,15 @@ inline ModelPackInfo classify_model_pack(const fs::path& pdir, std::string_view 
     }
     if (name_is_qwen4_35b(combined)) {
         info.kind = ModelPackKind::Qwen4_35B;
-        info.canonical_dir_name = "qwen4_35b_a3b_ud_q4_k_xl";
-        info.is_canonical_dir = (low_folder == "qwen4_35b_a3b_ud_q4_k_xl" || low_folder == "ud_q4_k_xl");
-        info.display_name = "Qwen4-35B-A3B UD-Q4_K_XL（unsloth）";
+        if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("ud-iq4-xs") || has("iq4_xs") || has("iq4-xs")) {
+            info.canonical_dir_name = "qwen4_35b_a3b_ud_iq4_xs";
+            info.is_canonical_dir = (low_folder == "qwen4_35b_a3b_ud_iq4_xs");
+            info.display_name = "Qwen4-35B-A3B UD-IQ4_XS（unsloth）";
+        } else {
+            info.canonical_dir_name = "qwen4_35b_a3b_ud_q4_k_xl";
+            info.is_canonical_dir = (low_folder == "qwen4_35b_a3b_ud_q4_k_xl" || low_folder == "ud_q4_k_xl");
+            info.display_name = "Qwen4-35B-A3B UD-Q4_K_XL（unsloth）";
+        }
         return info;
     }
     if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("ud-iq4-xs") || has("iq4_xs") || has("iq4-xs")) {
@@ -1030,6 +1044,10 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
             if (la == "gyro_m_tq2_0") return true;
             if (lb == "gyro_m_tq2_0") return false;
         }
+        if (ia.kind == ModelPackKind::Qwen4_35B && ia.canonical_dir_name != ib.canonical_dir_name) {
+            if (ia.canonical_dir_name == "qwen4_35b_a3b_ud_q4_k_xl") return true;
+            if (ib.canonical_dir_name == "qwen4_35b_a3b_ud_q4_k_xl") return false;
+        }
         return la < lb;
     });
     return out;
@@ -1077,168 +1095,6 @@ inline fs::path find_shard_gguf(const std::string& shard_name,
         }
     }
     return {};
-}
-
-// Verified model classification for simple Control Vector preset eligibility.
-// Zero real .gguf files are bundled in the repo; default vectors are auto-discovered locally
-// only for verified standard (non-abliterated) models (IQ3_S normal & future UD-IQ4_XS normal).
-enum class VerifiedModelKind {
-    None,
-    VerifiedIQ3SNormal,
-    VerifiedUDIQ4XSNormal,
-    AlreadyAbliterated,
-};
-
-struct VerifiedCvecPreset {
-    VerifiedModelKind kind = VerifiedModelKind::None;
-    std::string model_label = "未検証モデル";
-    bool eligible = false;          // true only for VerifiedIQ3SNormal / VerifiedUDIQ4XSNormal
-    bool has_default_gguf = false;
-    fs::path default_gguf_path;
-    std::string mode = "project";
-    std::string dir = "per-layer";
-    int layer_start = 4;
-    int layer_end = 44;
-    double scale = 1.0;
-};
-
-// Scan convention directories for a locally placed Control Vector .gguf (< 128 MiB guard to prevent
-// ever matching multi-GB model weight shards).
-inline fs::path find_local_default_cvec_gguf(const fs::path& pack_dir,
-                                             const fs::path& root,
-                                             const fs::path& models_root = {}) {
-    std::error_code ec;
-    constexpr uintmax_t kMaxCvecBytes = 128ull * 1024ull * 1024ull;
-    auto is_small_gguf = [&](const fs::path& p) -> bool {
-        if (!fs::is_regular_file(p, ec)) return false;
-        auto ext = p.extension().wstring();
-        for (auto& c : ext) c = static_cast<wchar_t>(::towlower(c));
-        if (ext != L".gguf") return false;
-        uintmax_t sz = fs::file_size(p, ec);
-        return (!ec && sz > 0 && sz < kMaxCvecBytes);
-    };
-
-    if (!pack_dir.empty()) {
-        fs::path direct = pack_dir / L"control_vector.gguf";
-        if (is_small_gguf(direct)) return direct.lexically_normal();
-    }
-
-    std::vector<fs::path> scan_dirs;
-    const fs::path mroot = models_root.empty() ? (root / L"models") : models_root;
-    scan_dirs.push_back(mroot / L"control_vectors");
-    scan_dirs.push_back(mroot / L"abliteration");
-    scan_dirs.push_back(root / L"models" / L"control_vectors");
-    if (!pack_dir.empty() && pack_dir.has_parent_path() && pack_dir.parent_path().has_parent_path()) {
-        fs::path data_root = pack_dir.parent_path().parent_path();
-        scan_dirs.push_back(data_root / L"control_vectors");
-        scan_dirs.push_back(data_root / L"abliteration");
-    }
-    scan_dirs.push_back(root / L"data" / L"control_vectors");
-
-    for (const auto& d : scan_dirs) {
-        if (!fs::is_directory(d, ec)) continue;
-        std::vector<fs::path> matches;
-        for (const auto& e : fs::directory_iterator(d, ec)) {
-            if (is_small_gguf(e.path())) matches.push_back(e.path().lexically_normal());
-        }
-        if (!matches.empty()) {
-            std::sort(matches.begin(), matches.end());
-            return matches.front();
-        }
-    }
-    return {};
-}
-
-// Classify active model pack to decide whether simple (one-click preset) Control Vector mode is available.
-inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
-                                                      const fs::path& root,
-                                                      const fs::path& models_root = {}) {
-    VerifiedCvecPreset out;
-    fs::path pdir;
-    if (!cfg.pack_dir.empty()) {
-        pdir = fs::path(utf8_to_wide(cfg.pack_dir));
-        if (!pdir.is_absolute()) {
-            fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
-            if (!base.is_absolute()) base = root / base;
-            pdir = (base / pdir).lexically_normal();
-        }
-    }
-
-    const ModelPackInfo info = classify_model_pack(pdir, cfg.native_gguf);
-
-    if (info.is_abliterated) {
-        out.kind = VerifiedModelKind::AlreadyAbliterated;
-        out.model_label = info.display_name + "（abl設定・対象外）";
-        out.eligible = false;
-        return out;
-    }
-    if (info.kind == ModelPackKind::GyroMTQ20) {
-        out.kind = VerifiedModelKind::None;
-        out.model_label = info.display_name;
-        out.eligible = false;
-        return out;
-    }
-    if (info.kind == ModelPackKind::Qwen4_35B) {
-        out.kind = VerifiedModelKind::None;
-        out.model_label = info.display_name;
-        out.eligible = false;
-        out.layer_start = 4;
-        out.layer_end = 36;
-        return out;
-    }
-    if (info.kind == ModelPackKind::UDIQ4XS) {
-        out.kind = VerifiedModelKind::VerifiedUDIQ4XSNormal;
-        out.model_label = info.display_name;
-        out.eligible = true;
-    } else if (info.kind == ModelPackKind::GSQRCOIQ3S) {
-        out.kind = VerifiedModelKind::VerifiedIQ3SNormal;
-        out.model_label = info.display_name;
-        out.eligible = true;
-    } else {
-        out.kind = VerifiedModelKind::None;
-        out.model_label = "未検証モデル";
-        out.eligible = false;
-        return out;
-    }
-
-    out.default_gguf_path = find_local_default_cvec_gguf(pdir, root, models_root);
-    out.has_default_gguf = !out.default_gguf_path.empty();
-    return out;
-}
-
-// Resolve effective launch config taking verified-model simple preset into account.
-inline bool resolve_effective_cvec_config(const LauncherConfig& cfg,
-                                          const VerifiedCvecPreset& preset,
-                                          LauncherConfig& effective_out,
-                                          std::string* err_out = nullptr) {
-    effective_out = cfg;
-    if (!cfg.cvec_enabled) {
-        effective_out.cvec_enabled = false;
-        return true;
-    }
-    if (cfg.cvec_use_preset && preset.eligible) {
-        if (!preset.has_default_gguf) {
-            if (err_out) {
-                *err_out = "対応モデル (" + preset.model_label +
-                           ") の既定 Control Vector (.gguf) が見つかりません。models\\control_vectors\\ へ配置するか、詳細設定で GGUF を指定してください。";
-            }
-            return false;
-        }
-        effective_out.cvec_path = wide_to_utf8(preset.default_gguf_path.wstring());
-        effective_out.cvec_mode = preset.mode;
-        effective_out.cvec_dir = preset.dir;
-        effective_out.cvec_layer_start = preset.layer_start;
-        effective_out.cvec_layer_end = preset.layer_end;
-        effective_out.cvec_scale = preset.scale;
-        return true;
-    }
-    if (cfg.cvec_path.empty()) {
-        if (err_out) {
-            *err_out = "Control Vector を有効にするには、詳細設定タブで .gguf ファイルを指定してください。";
-        }
-        return false;
-    }
-    return true;
 }
 
 // Expected Control Vector geometry per recognized model family.
@@ -1439,6 +1295,184 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
     return res;
 }
 
+// Verified model classification for simple Control Vector preset eligibility (Wave 6.6: all 5 profiles).
+// Zero real .gguf files are bundled in the repo; default vectors are auto-discovered locally
+// for all 5 verified standard (non-abliterated) profiles (2560d: H/L; 2048d: F/F-loop/S).
+enum class VerifiedModelKind {
+    None,
+    VerifiedIQ3SNormal,
+    VerifiedUDIQ4XSNormal,
+    VerifiedGyroMNormal,
+    VerifiedQwen4_35BNormal,
+    AlreadyAbliterated,
+};
+
+struct VerifiedCvecPreset {
+    VerifiedModelKind kind = VerifiedModelKind::None;
+    std::string model_label = "未検証モデル";
+    bool eligible = false;          // true for all 5 verified standard profiles (H/L/F/F-loop/S)
+    bool has_default_gguf = false;
+    fs::path default_gguf_path;
+    uint64_t expected_dim = 0;
+    std::string mode = "project";
+    std::string dir = "per-layer";
+    int layer_start = 4;
+    int layer_end = 44;
+    double scale = 1.0;
+};
+
+// Scan convention directories for a locally placed Control Vector .gguf (< 128 MiB guard to prevent
+// ever matching multi-GB model weight shards) matching the model family's embedding dimension & layer range.
+inline fs::path find_local_default_cvec_gguf(const fs::path& pack_dir,
+                                             const fs::path& root,
+                                             const fs::path& models_root = {},
+                                             ModelCvecExpectation exp = {}) {
+    std::error_code ec;
+    constexpr uintmax_t kMaxCvecBytes = 128ull * 1024ull * 1024ull;
+    auto is_matching_cvec_gguf = [&](const fs::path& p) -> bool {
+        if (!fs::is_regular_file(p, ec)) return false;
+        auto ext = p.extension().wstring();
+        for (auto& c : ext) c = static_cast<wchar_t>(::towlower(c));
+        if (ext != L".gguf") return false;
+        uintmax_t sz = fs::file_size(p, ec);
+        if (ec || sz == 0 || sz >= kMaxCvecBytes) return false;
+        const CvecGgufInspectResult insp = inspect_cvec_gguf_header(p);
+        if (!insp.ok) return false;
+        if (exp.expected_dim > 0 && insp.dim != exp.expected_dim) return false;
+        if (exp.n_layers > 0) {
+            if (insp.min_layer >= exp.n_layers) return false;
+            if (insp.max_layer < exp.default_start || insp.min_layer > exp.default_end) return false;
+        }
+        return true;
+    };
+
+    if (!pack_dir.empty()) {
+        fs::path direct = pack_dir / L"control_vector.gguf";
+        if (is_matching_cvec_gguf(direct)) return direct.lexically_normal();
+    }
+
+    std::vector<fs::path> scan_dirs;
+    const fs::path mroot = models_root.empty() ? (root / L"models") : models_root;
+    scan_dirs.push_back(mroot / L"control_vectors");
+    scan_dirs.push_back(mroot / L"abliteration");
+    scan_dirs.push_back(root / L"models" / L"control_vectors");
+    if (!pack_dir.empty() && pack_dir.has_parent_path() && pack_dir.parent_path().has_parent_path()) {
+        fs::path data_root = pack_dir.parent_path().parent_path();
+        scan_dirs.push_back(data_root / L"control_vectors");
+        scan_dirs.push_back(data_root / L"abliteration");
+    }
+    scan_dirs.push_back(root / L"data" / L"control_vectors");
+
+    for (const auto& d : scan_dirs) {
+        if (!fs::is_directory(d, ec)) continue;
+        std::vector<fs::path> matches;
+        for (const auto& e : fs::directory_iterator(d, ec)) {
+            if (is_matching_cvec_gguf(e.path())) matches.push_back(e.path().lexically_normal());
+        }
+        if (!matches.empty()) {
+            std::sort(matches.begin(), matches.end());
+            return matches.front();
+        }
+    }
+    return {};
+}
+
+// Classify active model pack to decide whether simple (one-click preset) Control Vector mode is available.
+inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
+                                                      const fs::path& root,
+                                                      const fs::path& models_root = {}) {
+    VerifiedCvecPreset out;
+    fs::path pdir;
+    if (!cfg.pack_dir.empty()) {
+        pdir = fs::path(utf8_to_wide(cfg.pack_dir));
+        if (!pdir.is_absolute()) {
+            fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+            if (!base.is_absolute()) base = root / base;
+            pdir = (base / pdir).lexically_normal();
+        }
+    }
+
+    const ModelPackInfo info = classify_model_pack(pdir, cfg.native_gguf);
+
+    if (info.is_abliterated) {
+        out.kind = VerifiedModelKind::AlreadyAbliterated;
+        out.model_label = info.display_name + "（abl設定・対象外）";
+        out.eligible = false;
+        return out;
+    }
+    const ModelCvecExpectation exp = expected_cvec_for_pack(info.kind);
+    out.expected_dim = exp.expected_dim;
+    out.layer_start = exp.default_start;
+    out.layer_end = exp.default_end;
+
+    if (info.kind == ModelPackKind::UDIQ4XS) {
+        out.kind = VerifiedModelKind::VerifiedUDIQ4XSNormal;
+        out.model_label = info.display_name;
+        out.eligible = true;
+    } else if (info.kind == ModelPackKind::GSQRCOIQ3S) {
+        out.kind = VerifiedModelKind::VerifiedIQ3SNormal;
+        out.model_label = info.display_name;
+        out.eligible = true;
+    } else if (info.kind == ModelPackKind::GyroMTQ20) {
+        out.kind = VerifiedModelKind::VerifiedGyroMNormal;
+        out.model_label = info.display_name;
+        out.eligible = true;
+    } else if (info.kind == ModelPackKind::Qwen4_35B) {
+        out.kind = VerifiedModelKind::VerifiedQwen4_35BNormal;
+        out.model_label = info.display_name;
+        out.eligible = true;
+    } else {
+        out.kind = VerifiedModelKind::None;
+        out.model_label = "未検証モデル";
+        out.eligible = false;
+        return out;
+    }
+
+    out.default_gguf_path = find_local_default_cvec_gguf(pdir, root, models_root, exp);
+    out.has_default_gguf = !out.default_gguf_path.empty();
+    return out;
+}
+
+// Resolve effective launch config taking verified-model simple preset into account.
+inline bool resolve_effective_cvec_config(const LauncherConfig& cfg,
+                                          const VerifiedCvecPreset& preset,
+                                          LauncherConfig& effective_out,
+                                          std::string* err_out = nullptr) {
+    effective_out = cfg;
+    if (!cfg.cvec_enabled) {
+        effective_out.cvec_enabled = false;
+        return true;
+    }
+    if (cfg.cvec_use_preset && preset.eligible) {
+        if (!preset.has_default_gguf) {
+            if (err_out) {
+                const std::string dim_note = preset.expected_dim > 0
+                                                 ? (" [" + std::to_string(preset.expected_dim) + "d, L" +
+                                                    std::to_string(preset.layer_start) + ".." +
+                                                    std::to_string(preset.layer_end) + "]")
+                                                 : std::string{};
+                *err_out = "対応モデル (" + preset.model_label + dim_note +
+                           ") の既定 Control Vector (.gguf) が見つかりません。models\\control_vectors\\ へ配置するか、詳細設定で GGUF を指定してください。";
+            }
+            return false;
+        }
+        effective_out.cvec_path = wide_to_utf8(preset.default_gguf_path.wstring());
+        effective_out.cvec_mode = preset.mode;
+        effective_out.cvec_dir = preset.dir;
+        effective_out.cvec_layer_start = preset.layer_start;
+        effective_out.cvec_layer_end = preset.layer_end;
+        effective_out.cvec_scale = preset.scale;
+        return true;
+    }
+    if (cfg.cvec_path.empty()) {
+        if (err_out) {
+            *err_out = "Control Vector を有効にするには、詳細設定タブで .gguf ファイルを指定してください。";
+        }
+        return false;
+    }
+    return true;
+}
+
 // Validate Control Vector GGUF dimension & layer bounds against the active model pack before launch.
 inline bool validate_cvec_gguf_for_pack(const LauncherConfig& cfg,
                                         const fs::path& root,
@@ -1606,7 +1640,12 @@ inline std::string infer_model_name_for_pack(const fs::path& pdir,
         wide_to_utf8(fs::path(utf8_to_wide(native_gguf)).filename().wstring()) + " " + shard0_name);
     auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
     if (name_is_gyro_m(combined)) return "architec-gyro-m";
-    if (name_is_qwen4_35b(combined)) return "architec-qwen4-35b-a3b";
+    if (name_is_qwen4_35b(combined)) {
+        if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("ud-iq4-xs") || has("iq4_xs") || has("iq4-xs")) {
+            return "architec-qwen4-35b-a3b-small";
+        }
+        return "architec-qwen4-35b-a3b";
+    }
     if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("ud-iq4-xs") || has("iq4_xs") || has("iq4-xs")) {
         if (name_is_abliterated(combined)) return "architec-ud-iq4-xs-abl";
         return "architec-ud-iq4-xs";
@@ -1750,7 +1789,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             changed = true;
             if (notes_out) notes_out->push_back("--expert-cache -> auto");
         }
-        if (inferred == "architec-qwen4-35b-a3b") {
+        if (inferred.rfind("architec-qwen4-35b-a3b", 0) == 0) {
             if (cfg.cvec_layer_end > 39) {
                 cfg.cvec_layer_end = 36;
                 changed = true;
@@ -1768,15 +1807,22 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                     }
                 }
             }
-        } else if (!inferred.empty() && !cfg.exe.empty()) {
-            fs::path exep(utf8_to_wide(cfg.exe));
-            if (to_lower_ascii(wide_to_utf8(exep.filename().wstring())) == "architec-q4.exe") {
-                fs::path sib = exep.parent_path() / L"architec.exe";
-                fs::path probe = sib.is_absolute() ? sib : (root / sib);
-                if (fs::is_regular_file(probe, ec)) {
-                    cfg.exe = wide_to_utf8(sib.wstring());
-                    changed = true;
-                    if (notes_out) notes_out->push_back("exe -> " + cfg.exe);
+        } else if (!inferred.empty()) {
+            if (cfg.cvec_layer_start == 4 && cfg.cvec_layer_end == 36) {
+                cfg.cvec_layer_end = 44;
+                changed = true;
+                if (notes_out) notes_out->push_back("cvec_layers -> 4..44 (Qwen3.8 48L)");
+            }
+            if (!cfg.exe.empty()) {
+                fs::path exep(utf8_to_wide(cfg.exe));
+                if (to_lower_ascii(wide_to_utf8(exep.filename().wstring())) == "architec-q4.exe") {
+                    fs::path sib = exep.parent_path() / L"architec.exe";
+                    fs::path probe = sib.is_absolute() ? sib : (root / sib);
+                    if (fs::is_regular_file(probe, ec)) {
+                        cfg.exe = wide_to_utf8(sib.wstring());
+                        changed = true;
+                        if (notes_out) notes_out->push_back("exe -> " + cfg.exe);
+                    }
                 }
             }
         }

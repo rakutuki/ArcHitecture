@@ -244,5 +244,123 @@ class TestIpcAndServerCoexistence(unittest.TestCase):
             svc.close()
 
 
+
+def _write_synth_cvec_gguf(path: Path, arch: str, tensors: list[tuple[str, list[int]]]):
+    import struct as _st
+    with path.open("wb") as f:
+        f.write(b"GGUF")
+        f.write(_st.pack("<IQQ", 3, len(tensors), 1 if arch else 0))
+        if arch:
+            kb = b"general.architecture"
+            vb = arch.encode("utf-8")
+            f.write(_st.pack("<Q", len(kb)) + kb + _st.pack("<IQ", 8, len(vb)) + vb)
+        off = 0
+        for name, dims in tensors:
+            nb = name.encode("utf-8")
+            f.write(_st.pack("<Q", len(nb)) + nb + _st.pack("<I", len(dims)))
+            for d in dims:
+                f.write(_st.pack("<Q", d))
+            f.write(_st.pack("<IQ", 0, off))
+            off += 32
+
+
+class TestWave66PresetAutoDiscovery(unittest.TestCase):
+    def test_header_inspector_and_5_profile_coexistence(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cvecs = root / "models" / "control_vectors"
+            cvecs.mkdir(parents=True, exist_ok=True)
+
+            bad_corrupt = cvecs / "00_corrupt.gguf"
+            bad_corrupt.write_bytes(b"NOT_GGUF_BYTES")
+            bad_2d = root / "bad_2d.gguf"
+            _write_synth_cvec_gguf(bad_2d, "controlvector", [("direction.4", [2, 1024])])
+            bad_arch = root / "bad_arch.gguf"
+            _write_synth_cvec_gguf(bad_arch, "qwen3", [("direction.4", [2048])])
+
+            self.assertFalse(cv.inspect_cvec_gguf_header(bad_corrupt)["ok"])
+            self.assertFalse(cv.inspect_cvec_gguf_header(bad_2d)["ok"])
+            self.assertFalse(cv.inspect_cvec_gguf_header(bad_arch)["ok"])
+
+            cv2560 = cvecs / "a_cvec_2560.gguf"
+            _write_synth_cvec_gguf(cv2560, "controlvector", [("direction.4", [2560]), ("direction.44", [2560])])
+            r2560 = cv.inspect_cvec_gguf_header(cv2560)
+            self.assertTrue(r2560["ok"] and r2560["dim"] == 2560 and r2560["min_layer"] == 4 and r2560["max_layer"] == 44)
+
+            # With only 2560d present, Qwen4 (2048d) preset=auto + enabled=True must fail closed
+            q4_pack = root / "data" / "packs" / "qwen4_35b_a3b_ud_iq4_xs"
+            q4_pack.mkdir(parents=True, exist_ok=True)
+            q4_cfg = {
+                "cwd": str(root),
+                "exe": "build/architec-q4.exe",
+                "model_name": "architec-qwen4-35b-a3b-small",
+                "args": ["--pack", "data/packs/qwen4_35b_a3b_ud_iq4_xs"],
+                "control_vector": {"enabled": False, "preset": "auto", "path": ""},
+            }
+            # Default OFF -> 0 flags emitted
+            self.assertEqual(cv.control_vector_args(q4_cfg, list(q4_cfg["args"]), env={}), q4_cfg["args"])
+            with self.assertRaises(ValueError):
+                cv.control_vector_args(q4_cfg, list(q4_cfg["args"]), env={}, cli_overrides={"enabled": "on"})
+
+            # Add z_cvec_2048.gguf side-by-side (alphabetically AFTER a_cvec_2560.gguf)
+            cv2048 = cvecs / "z_cvec_2048.gguf"
+            _write_synth_cvec_gguf(cv2048, "controlvector", [("direction.4", [2048]), ("direction.36", [2048])])
+
+            profiles = [
+                ("ud_iq4_xs", "build/architec.exe", "architec-ud-iq4-xs", [], "a_cvec_2560.gguf", ["4", "44"]),
+                ("gsq_rco_iq3_s", "build/architec.exe", "architec-iq3-s", [], "a_cvec_2560.gguf", ["4", "44"]),
+                ("gyro_m_tq2_0", "build/architec.exe", "architec-gyro-m", [], "a_cvec_2560.gguf", ["4", "44"]),
+                ("qwen4_35b_a3b_ud_q4_k_xl", "build/architec-q4.exe", "architec-qwen4-35b-a3b", [], "z_cvec_2048.gguf", ["4", "36"]),
+                ("qwen4_35b_a3b_ud_q4_k_xl", "build/architec-q4.exe", "architec-qwen4-35b-a3b",
+                 ["--loop-adapter", "data/models/qwen4_35b_a3b_ud_q4_k_xl/loop_sidecar.safetensors", "--loop-mode", "auto"],
+                 "z_cvec_2048.gguf", ["4", "36"]),
+                ("qwen4_35b_a3b_ud_iq4_xs", "build/architec-q4.exe", "architec-qwen4-35b-a3b-small", [], "z_cvec_2048.gguf", ["4", "36"]),
+            ]
+            for pack_sub, exe, mname, extra_args, exp_fname, exp_layers in profiles:
+                pdir = root / "data" / "packs" / pack_sub
+                pdir.mkdir(parents=True, exist_ok=True)
+                base_args = ["--pack", f"data/packs/{pack_sub}"] + extra_args
+                pcfg = {
+                    "cwd": str(root),
+                    "exe": exe,
+                    "model_name": mname,
+                    "args": base_args,
+                    "control_vector": {"enabled": False, "preset": "auto", "path": ""},
+                }
+                # OFF -> untouched
+                self.assertEqual(cv.control_vector_args(pcfg, base_args, env={}), base_args)
+                # ON via CLI --cvec-enabled on --cvec-preset auto -> auto-discovers matching GGUF & layers
+                rcfg = cv.resolve_cvec_config(
+                    pcfg, base_args, env={}, cli_overrides={"enabled": "on", "preset": "auto"}
+                )
+                self.assertTrue(rcfg.enabled)
+                self.assertTrue(rcfg.path.endswith(exp_fname), f"{mname} resolved {rcfg.path}")
+                out_args = cv.control_vector_args(pcfg, base_args, env={}, resolved_cvec=rcfg)
+                s_idx = out_args.index("--control-vector-scaled")
+                self.assertTrue(out_args[s_idx + 1].endswith(f"{exp_fname}:1.0"))
+                l_idx = out_args.index("--control-vector-layer-range")
+                self.assertEqual(out_args[l_idx + 1 : l_idx + 3], exp_layers)
+
+                # Kill-Switch overrides preset=auto cleanly
+                self.assertEqual(
+                    cv.control_vector_args(
+                        pcfg, base_args, env={"ARCHI_CVEC_ENABLE": "0"}, cli_overrides={"enabled": "on", "preset": "auto"}
+                    ),
+                    base_args,
+                )
+
+            # Abliterated & unknown packs reject preset=auto
+            abl_cfg = {
+                "cwd": str(root),
+                "exe": "build/architec.exe",
+                "model_name": "architec-iq3-s",
+                "args": ["--pack", "data/packs/iq3_s_abl"],
+                "control_vector": {"enabled": True, "preset": "auto", "path": ""},
+            }
+            with self.assertRaises(ValueError):
+                cv.resolve_cvec_config(abl_cfg, abl_cfg["args"], env={})
+
+
 if __name__ == "__main__":
     unittest.main()

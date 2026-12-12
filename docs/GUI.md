@@ -4,7 +4,7 @@
 
 **English** | [日本語](GUI.ja.md)
 
-`architec-launcher.exe` is a standalone, pure C++20 + Win32 GUI launcher for **ArcHitecture-core** (`MIT` license, 0 external DLLs, 0 GPU DLLs, ~0.9 MiB). It coexists cleanly with `.bat` scripts (`setup.bat`, `build.bat`, `download_model.bat`, `start.bat`) and manages environment checks, offline builds, 4-model downloads, server lifecycle, runtime controls, live logs, and saved conversations from one native Windows window.
+`architec-launcher.exe` is a standalone, pure C++20 + Win32 GUI launcher for **ArcHitecture-core** (`MIT` license, 0 external DLLs, 0 GPU DLLs, ~0.9 MiB). It coexists cleanly with `.bat` scripts (`setup.bat`, `build.bat`, `download_model.bat`, `start.bat`) and manages environment checks, offline builds, 5-model downloads, server lifecycle, runtime controls, live logs, and saved conversations from one native Windows window.
 
 ---
 
@@ -31,7 +31,7 @@ The launcher window is organized into four tabs plus a persistent top status / l
 ### 2.2 `Main` Tab (`メイン`)
 
 1. **Basic Settings (`基本設定`)**:
-   - **Model (`モデル`)**: choose among detected verified model packs (`UD-IQ4_XS`, `GSQ-RCO-IQ3_S`, `Gyro-M-TQ2_0`, `Qwen4-35B-A3B UD-Q4_K_XL`). Selecting a model automatically synchronizes the matching engine (`architec.exe` vs `architec-q4.exe`), Vision `mmproj`, default context length, and Control Vector layer range (`4..44` for Qwen3.8 vs `4..36` for Qwen4-35B-A3B).
+   - **Model (`モデル`)**: choose among all five detected verified model packs (`UD-IQ4_XS`, `GSQ-RCO-IQ3_S`, `Gyro-M-TQ2_0`, `Qwen4-35B-A3B UD-Q4_K_XL`, `Qwen4-35B-A3B UD-IQ4_XS`). Selecting a model automatically synchronizes the matching engine (`architec.exe` vs `architec-q4.exe`), Vision `mmproj`, default context length, and Control Vector preset geometry (`2560d` / `4..44` for `ArcHitecture-H` & `ArcHitecture-L` vs `2048d` / `4..36` for `ArcHitecture-F`, `ArcHitecture-F-loop`, & `ArcHitecture-S`).
    - **Bind IP / Port (`Bind IP` / `ポート`)**: default `127.0.0.1` and `8080`. If you bind `0.0.0.0`, configure `ARCHI_API_KEY` before exposing the port beyond localhost.
    - **Context Length (`コンテキスト長`)**: selectable presets (`65536`, `131072`, `262144`, etc. depending on model and memory profile).
    - **Memory Profile (`メモリ構成`)**:
@@ -54,7 +54,7 @@ The launcher window is organized into four tabs plus a persistent top status / l
    - `ja`: always enforces Japanese suppression.
 3. **Control Vector Steering (`Control Vector ステアリング`, default OFF)**:
    - Bring-your-own `.gguf` (0 `.gguf` files are bundled with ArcHitecture-core).
-   - **Simple mode**: automatically picks a verified default vector placed in `models\control_vectors\` if present.
+   - **Simple mode (all 5 profiles)**: automatically inspects GGUF headers in `models\control_vectors\` and selects a matching `2560d` (`4..44`) vector for `ArcHitecture-H` / `ArcHitecture-L` or `2048d` (`4..36`) vector for `ArcHitecture-F` / `ArcHitecture-F-loop` / `ArcHitecture-S` without manual file selection (`2560d` and `2048d` `.gguf` files can coexist side-by-side).
    - **Custom GGUF mode**: browse any `.gguf` file and configure `scale`, mode (`project` orthogonal projection recommended, or `add`), and direction (`per-layer` recommended, or `shared`).
    - **Pre-launch GGUF header validation**: checks vector dimension (`2560` for Qwen3.8, `2048` for Qwen4-35B-A3B) and layer bounds (`1..47` vs `1..39`) before starting the engine, preventing startup crashes.
 4. **Adaptive Looped Core (`Adaptive Looped`, Qwen4 only, default OFF)**:

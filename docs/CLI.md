@@ -41,6 +41,7 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `--lang-guard-think` | *(flag)* | Also apply Language Guard inside `<think>` blocks |
 | `--top-nsigma <val>` | `-1.0` (OFF) | Default Top-$n\sigma$ sampling threshold on `architec-q4.exe` (`1.2` recommended for `T=1.0` thinking) |
 | `--cvec-enabled` | `off` \| `on` | Enable Runtime Control Vector steering (default `off`) |
+| `--cvec-preset` | `auto` \| `off` | Auto-discover a matching `2560d` (`4..44`) or `2048d` (`4..36`) `.gguf` in `models\control_vectors\` when enabled without `--cvec-path` (default `auto`) |
 | `--cvec-path <gguf>` | — | Path to user-supplied Control Vector `.gguf` |
 | `--cvec-scale <f>` | `1.0` | Default Control Vector steering scale |
 | `--cvec-mode` | `project` \| `add` | Orthogonal projection (`project`, recommended) or additive (`add`) |
@@ -117,7 +118,7 @@ python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 
 | Script | Key Flags | Purpose |
 |---|---|---|
-| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}` (aliases: `arc-140v`, `140v`, `258v`, `core-ultra-200v`, `uma-32gb`, `small`), `--draft-vocab <path\|off>`, `--loop-adapter`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | Download shards (resumable), pack experts, convert `mmproj` to `Q8_0`, auto-build `data/draft_vocab_ja_32768.bin` on UMA presets, optionally fetch the `F-loop` adapter, and write `config\architec.json` |
+| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}` (aliases: `arc-140v`, `140v`, `258v`, `core-ultra-200v`, `uma-32gb`, `small`), `--draft-vocab <path\|off>`, `--loop-adapter`, `--cvec-from <path_or_https_url>`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | Download shards (resumable), pack experts, convert `mmproj` to `Q8_0`, auto-build `data/draft_vocab_ja_32768.bin` on UMA presets, optionally fetch the `F-loop` adapter, and write `config\architec.json` |
 | `tools/make_draft_vocab.py` | `--gguf <path>`, `--out <bin>`, `--size <N>` (default `32768`), `--profile {ja-code-en,ja-heavy,en-code}`, `--corpus <files...>`, `--stats-json <path>` | Pure-stdlib GGUF v2/v3 frequency-calibrated `draft_vocab` generator protecting 100% special tokens, byte fragments, Japanese kana, and JIS CP932 single kanji |
 | `tools/build_pack.py` | `--layers <N>`, `--experts <N>` | Convert GGUF MoE expert tensors into `experts.bin` pack format |
 | `tools/audit_zero_deps.py` | `--repo <dir>`, `--binary <exe>...`, `--json-out <file>`, `--archive-mode` | Run all 20 zero-external-dependency, license, origin-tag, PII, and PE-import gates |

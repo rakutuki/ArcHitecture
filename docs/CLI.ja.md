@@ -41,6 +41,7 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `--lang-guard-think` | *(フラグ)* | `<think>` ブロック内にも Language Guard を適用 |
 | `--top-nsigma <val>` | `-1.0`（OFF） | `architec-q4.exe` の既定 Top-$n\sigma$ 閾値（高温 `T=1.0` 思考時は `1.2` 推奨） |
 | `--cvec-enabled` | `off` \| `on` | Runtime Control Vector の有効化（既定 `off`） |
+| `--cvec-preset` | `auto` \| `off` | `--cvec-path` 未指定で有効化時に `models\control_vectors\` から一致する `2560d`（`4..44`）/ `2048d`（`4..36`）`.gguf` を自動選択（既定 `auto`） |
 | `--cvec-path <gguf>` | — | 利用者用意の Control Vector `.gguf` パス |
 | `--cvec-scale <f>` | `1.0` | 既定の適用強度（リクエストごとに `cvec_scale` で連続上書き可） |
 | `--cvec-mode` | `project` \| `add` | 直交射影（`project` 推奨）または加算（`add`） |
@@ -117,7 +118,7 @@ python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 
 | スクリプト | 主なフラグ | 用途 |
 |---|---|---|
-| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}`（エイリアス：`arc-140v`, `140v`, `258v`, `core-ultra-200v`, `uma-32gb`, `small`）, `--draft-vocab <path\|off>`, `--loop-adapter`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | モデルシャード取得（レジューム対応）・エキスパートパック変換・`mmproj` の `Q8_0` 変換・UMA プリセット時の `data/draft_vocab_ja_32768.bin` 自動生成・任意 `F-loop` アダプタ取得・`config\architec.json` 生成 |
+| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}`（エイリアス：`arc-140v`, `140v`, `258v`, `core-ultra-200v`, `uma-32gb`, `small`）, `--draft-vocab <path\|off>`, `--loop-adapter`, `--cvec-from <path_or_https_url>`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | モデルシャード取得（レジューム対応）・エキスパートパック変換・`mmproj` の `Q8_0` 変換・UMA プリセット時の `data/draft_vocab_ja_32768.bin` 自動生成・任意 `F-loop` アダプタ取得・`config\architec.json` 生成 |
 | `tools/make_draft_vocab.py` | `--gguf <path>`, `--out <bin>`, `--size <N>`（既定 `32768`）, `--profile {ja-code-en,ja-heavy,en-code}`, `--corpus <files...>`, `--stats-json <path>` | 純 Python 標準ライブラリで GGUF v2/v3 から特殊トークン・バイト・日本語かな・JIS CP932 単漢字を 100% 保護した頻度校正 `draft_vocab` を生成 |
 | `tools/build_pack.py` | `--layers <N>`, `--experts <N>` | GGUF の MoE エキスパート重みを `experts.bin` 形式へ変換 |
 | `tools/audit_zero_deps.py` | `--repo <dir>`, `--binary <exe>...`, `--json-out <file>`, `--archive-mode` | 20 ゲートゼロ外部依存・ライセンス・由来タグ・PII・PE Imports 監査 |

@@ -1026,7 +1026,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     lg_think = lang_guard_think if lang_guard_think is not None else cfg.get("_cli_lang_guard_think")
     lg_cfg = lg.LangGuardConfig.from_dict(cfg.get("lang_guard"), cli_mode=lg_cli, cli_think=lg_think)
     cv_cli = cvec_cli if cvec_cli is not None else cfg.get("_cli_cvec")
-    cvec_cfg = cv.ControlVectorConfig.from_dict(cfg.get("control_vector"), cli_overrides=cv_cli)
+    cvec_cfg = cv.resolve_cvec_config(cfg, list(cfg.get("args", [])), env=cfg.get("env"), cli_overrides=cv_cli, repo_root=root)
     api_key = resolve_api_key(api_key, cfg)
     tns_default = resolve_default_top_nsigma(cfg.get("_cli_top_nsigma"), cfg)
     rbt = cfg.get("reasoning_budget_tokens")
@@ -1044,7 +1044,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     job = WinJob()
     args = conversation_save_args(cfg, list(cfg.get("args", [])))
     args = learned_profile_args(cfg, args)
-    args = cv.control_vector_args(cfg, args, env=cfg.get("env"), cli_overrides=cv_cli)
+    args = cv.control_vector_args(cfg, args, env=cfg.get("env"), cli_overrides=cv_cli, repo_root=root, resolved_cvec=cvec_cfg)
     v = cfg.get("vision")
     if isinstance(v, dict) and v.get("exe") and "--vision" not in args:
         args.append("--vision")
@@ -1127,6 +1127,8 @@ def main(argv=None):
     ap.add_argument("--lang-guard-think", action="store_true", default=None,
                     help="also apply the language guard inside <think> (default: exempt thinking)")
     ap.add_argument("--cvec-path", default=None)
+    ap.add_argument("--cvec-preset", choices=["auto", "off"], default=None,
+                    help="auto-discover matching 2560d/2048d Control Vector GGUF when enabled without --cvec-path")
     ap.add_argument("--cvec-enabled", choices=["off", "on"], default=None)
     ap.add_argument("--cvec-scale", type=float, default=None)
     ap.add_argument("--cvec-mode", choices=["project", "add"], default=None)
@@ -1149,6 +1151,7 @@ def main(argv=None):
         k: v
         for k, v in (
             ("path", a.cvec_path),
+            ("preset", a.cvec_preset),
             ("enabled", a.cvec_enabled),
             ("default_scale", a.cvec_scale),
             ("mode", a.cvec_mode),
