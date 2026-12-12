@@ -63,6 +63,11 @@ inline constexpr const char* kUmaWddmCapMibEnv = "ARCHI_UMA_WDDM_CAP_MIB";
 
 /// Default OS physical RAM safety reserve kept free on UMA devices (3.0 GiB = 3072 MiB).
 inline constexpr int64_t kDefaultUmaSafetyReserveMiB = 3072;
+/// Extra physical RAM reserve when `--vision` is enabled on UMA (`architec-vision.exe` + `mmproj-Q8_0` sidecar ~950 MiB).
+inline constexpr int64_t kDefaultUmaVisionSidecarReserveMiB = 1024;
+/// Extra L2 auto-sizing floor when `--vision` is enabled on UMA (covers lazy `architec-vision.exe` + post-init graph capture).
+inline constexpr uint64_t kDefaultUmaL2BaseFloorMiB = 3584;
+inline constexpr uint64_t kDefaultUmaL2VisionExtraFloorMiB = 1408;
 /// Default max verify window width on UMA when MTP is active (avoids 7-window 5.57 GiB SYCL Graph bloat).
 inline constexpr int kDefaultUmaMaxSpec = 4;
 /// Default CPU pool worker threads on UMA (3 workers + 1 host = 4T P-core cap; prevents 8T GPU starvation).
@@ -320,12 +325,14 @@ inline UmaBudgetResult plan_uma_cache_budget(uint64_t start_free_b, uint64_t syc
                                              int64_t os_reserve_mib, int64_t graph_reserve_mib,
                                              bool use_usm_host_slab = false, uint64_t device_max_alloc_b = 0,
                                              uint64_t total_phys_bytes = 0,
-                                             const char* wddm_cap_env = archi::env::get(kUmaWddmCapMibEnv)) {
+                                             const char* wddm_cap_env = archi::env::get(kUmaWddmCapMibEnv),
+                                             int64_t vision_reserve_mib = 0) {
     UmaBudgetResult r;
     r.sycl_free_bytes = sycl_cur_free_b;
     r.avail_phys_bytes = cur_avail_phys_b;
     r.os_reserve_bytes = (uint64_t) std::max<int64_t>(0, os_reserve_mib) << 20;
     r.graph_reserve_bytes = (uint64_t) std::max<int64_t>(0, graph_reserve_mib) << 20;
+    const uint64_t vision_res_bytes = (uint64_t) std::max<int64_t>(0, vision_reserve_mib) << 20;
 
     // When allocating the expert cache in `usm_host` on UMA (Stage S1-2), bypass the legacy 50% WDDM `apply_uma_limit`
     // cap embedded in `sycl_cur_free_b` and bound instead by `device_max_alloc_b` (22.08 GiB on Arc 140V), real-time
@@ -350,8 +357,8 @@ inline UmaBudgetResult plan_uma_cache_budget(uint64_t start_free_b, uint64_t syc
         return r;
     }
 
-    // Physical RAM available for the expert cache right now, leaving os_reserve + graph_reserve untouched.
-    const uint64_t keep_phys = r.os_reserve_bytes + r.graph_reserve_bytes;
+    // Physical RAM available for the expert cache right now, leaving os_reserve + graph_reserve (+ vision sidecar) untouched.
+    const uint64_t keep_phys = r.os_reserve_bytes + r.graph_reserve_bytes + vision_res_bytes;
     r.phys_cache_cap_bytes = cur_avail_phys_b > keep_phys ? cur_avail_phys_b - keep_phys : 0;
     if (use_usm_host_slab && device_max_alloc_b > 0) {
         r.phys_cache_cap_bytes = std::min(r.phys_cache_cap_bytes, device_max_alloc_b);
@@ -413,6 +420,22 @@ inline bool prefer_solo_res_graph_with_ple(bool device_is_integrated, const char
         return std::strtol(solo_res_env, nullptr, 10) != 0;
     }
     return uma_active(device_is_integrated, disable_env, force_env);
+}
+
+/// Compute bounded non-WDDM L2 LRU/Victim host RAM cache size in MiB on UMA partial residency.
+/// Keeps >= 3.5 GiB untouched by default, and >= 4.875 GiB (+1408 MiB) when `--vision` is active so that
+/// post-init 4-window SYCL Graph capture + lazy `architec-vision.exe` (~960 MiB) never push OS `avail_phys` below 3.0 GiB.
+inline size_t plan_uma_l2_cache_mib(uint64_t avail_phys_bytes, bool avail_valid, bool vision_enabled = false,
+                                    const char* l2_env = archi::env::get("ARCHI_UMA_L2_MIB")) {
+    if (l2_env != nullptr && l2_env[0] != '\0') {
+        const long long v = std::strtoll(l2_env, nullptr, 10);
+        return v > 0 ? (size_t) std::min<long long>(v, 8192) : 0;
+    }
+    const uint64_t floor_mib = kDefaultUmaL2BaseFloorMiB + (vision_enabled ? kDefaultUmaL2VisionExtraFloorMiB : 0ull);
+    const uint64_t floor_bytes = floor_mib << 20;
+    if (!avail_valid || avail_phys_bytes <= floor_bytes) return 0;
+    const uint64_t avail_above = (avail_phys_bytes - floor_bytes) >> 20;
+    return (size_t) std::min<uint64_t>(avail_above, 2048ull);
 }
 
 }  // namespace archi_own::q4_uma

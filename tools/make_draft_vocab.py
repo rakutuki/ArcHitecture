@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import struct
 import sys
 from collections import Counter
@@ -152,39 +153,107 @@ def _is_cjk(c: str) -> bool:
     return 0x4E00 <= o <= 0x9FFF
 
 
-def _collect_corpus_counts(
-    corpus_paths: Sequence[Path],
-    decoded_by_id: Dict[int, str],
-) -> Counter:
-    """Count substring occurrences of decoded tokens inside optional calibration corpus files."""
-    counts: Counter = Counter()
-    if not corpus_paths:
-        return counts
-    # Index tokens by length (1..12 chars) for fast greedy scan without needing a full BPE runtime
+_CODE_JSON_EXACT: frozenset = frozenset({
+    "  ", "    ", "      ", "        ", "            ", "                ",
+    "\n  ", "\n    ", "\n        ", "\n            ", "\n\n", "\r\n",
+    "```", "```\n", "```python", "```cpp", "```c++", "```json", "```bash", "```sh",
+    "def", " def", "return", " return", "self", " self", "import", " import",
+    "from", " from", "class", " class", "None", " None", "True", " True", "False", " False",
+    "async", " async", "await", " await", "lambda", " lambda", "yield", " yield",
+    "const", " const", "auto", " auto", "std", " std", "std::", "::", "->",
+    "nullptr", " nullptr", "template", " template", "typename", " typename",
+    "struct", " struct", "inline", " inline", "constexpr", " constexpr", "noexcept", " noexcept",
+    "override", " override", "public", "private", "protected", "namespace", " namespace",
+    "size_t", " size_t", "int32_t", " int32_t", "int64_t", " int64_t",
+    "uint8_t", " uint8_t", "uint16_t", " uint16_t", "uint32_t", " uint32_t", "uint64_t", " uint64_t",
+    "static_cast", "reinterpret_cast", "atomic", " atomic", "memory_order",
+    "_acquire", "_release", "_relaxed", "_seq_cst", "#include", "#pragma",
+    '{"', '":', '": ', '": "', '",', '"}', "[]", "{}", "()", ");", "};",
+    " ==", " !=", " <=", " >=", " &&", " ||", " +=", " -=", " //", "/*", "*/",
+})
+
+# Mandarin-only colloquial/grammar characters and bigrams that appear in CP932 JIS tables
+# but form Simplified/Mandarin Chinese words rather than Japanese jukugo (pure ASCII \uXXXX escapes).
+_MANDARIN_GRAMMAR_CHARS: frozenset = frozenset(
+    "\u7684\u4e86\u6ca1\u4ec0\u8fd9\u90a3\u4eec\u4e2a\u628a\u88ab\u8ba9\u7ed9\u7740\u8fc7"
+    "\u5f88\u8fd8\u90fd\u5c31\u5417\u5462\u5427\u554a\u5440\u54e6\u54c8\u4e48\u513f\u5b83"
+)
+_MANDARIN_COMMON_WORDS: frozenset = frozenset({
+    "\u516c\u53f8", "\u53ef\u4ee5", "\u5de5\u4f5c", "\u4fe1\u606f", "\u6709\u9650",
+    "\u6709\u9650\u516c\u53f8", "\u9700\u8981", "\u662f\u4e00", "\u6240\u4ee5", "\u56e0\u4e3a",
+    "\u5982\u679c", "\u4f46\u662f", "\u6216\u8005", "\u4ee5\u53ca", "\u76ee\u524d",
+    "\u5df2\u7ecf", "\u901a\u8fc7", "\u8fdb\u884c", "\u6210\u4e3a", "\u6211\u4eec",
+    "\u4ed6\u4eec", "\u4f60\u4eec", "\u8fd9\u4e2a", "\u90a3\u4e2a", "\u4ec0\u4e48",
+})
+
+
+def _is_jis_level1_all(s: str) -> bool:
+    """True when every kanji in `s` belongs to JIS X 0208 Level 1 (CP932 0x889F..0x9872, 2,965 everyday JA kanji)."""
+    try:
+        b = s.encode("cp932")
+    except UnicodeEncodeError:
+        return False
+    i = 0
+    while i < len(b):
+        lead = b[i]
+        if lead < 0x80:
+            i += 1
+            continue
+        if i + 1 >= len(b):
+            return False
+        code = (lead << 8) | b[i + 1]
+        if not (0x889F <= code <= 0x9872):
+            return False
+        i += 2
+    return True
+
+
+def _structural_code_json_bonus(s: str) -> int:
+    """Targeted exact-token domain prior for indentation, Markdown fences, C++20/Python keywords, and JSON syntax."""
+    if not s:
+        return 0
+    if s in _CODE_JSON_EXACT:
+        return 6
+    if len(s) <= 16 and s.strip(" \t\n") == "" and len(s) >= 2:
+        return 5
+    return 0
+
+
+def _read_calib_jsonl_texts(jsonl_paths: Sequence[Path]) -> Tuple[List[str], Counter]:
+    """Read calibration texts and/or explicit token_ids from `--calib-jsonl` files (stdlib only)."""
+    texts: List[str] = []
+    id_counts: Counter = Counter()
+    for jp in jsonl_paths:
+        if not jp.is_file():
+            raise FileNotFoundError(f"calibration JSONL not found: {jp}")
+        for raw_ln in jp.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            obj = json.loads(ln)
+            w = int(obj.get("weight", 1))
+            if "token_ids" in obj and isinstance(obj["token_ids"], list):
+                for tid in obj["token_ids"]:
+                    id_counts[int(tid)] += w
+            for key in ("text", "content", "output", "body"):
+                val = obj.get(key)
+                if isinstance(val, str) and val:
+                    texts.append((val + "\n") * max(1, min(w, 10)))
+    return texts, id_counts
+
+
+def _scan_texts_greedy(texts: Iterable[str], decoded_by_id: Dict[int, str], counts: Counter) -> None:
     by_len: Dict[int, Dict[str, int]] = {}
     for tid, s in decoded_by_id.items():
         n = len(s)
-        if 1 <= n <= 12:
+        if 1 <= n <= 16:
             d = by_len.setdefault(n, {})
             if s not in d:
                 d[s] = tid
     max_len = max(by_len.keys(), default=0)
     if max_len == 0:
-        return counts
-
-    files: List[Path] = []
-    for p in corpus_paths:
-        if p.is_dir():
-            for ext in ("*.md", "*.txt", "*.py", "*.cpp", "*.hpp", "*.json"):
-                files.extend(sorted(p.rglob(ext)))
-        elif p.is_file():
-            files.append(p)
-
-    for fp in files[:200]:
-        try:
-            text = fp.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+        return
+    for text in texts:
         text = text[:200_000]
         i = 0
         L = len(text)
@@ -202,6 +271,38 @@ def _collect_corpus_counts(
                         break
             if not matched:
                 i += 1
+
+
+def _collect_corpus_counts(
+    corpus_paths: Sequence[Path],
+    decoded_by_id: Dict[int, str],
+    calib_jsonl_paths: Sequence[Path] = (),
+) -> Counter:
+    """Count substring occurrences of decoded tokens inside optional calibration corpus files."""
+    counts: Counter = Counter()
+    if calib_jsonl_paths:
+        j_texts, j_ids = _read_calib_jsonl_texts(calib_jsonl_paths)
+        counts.update(j_ids)
+        if j_texts:
+            _scan_texts_greedy(j_texts, decoded_by_id, counts)
+    if not corpus_paths:
+        return counts
+
+    files: List[Path] = []
+    for p in corpus_paths:
+        if p.is_dir():
+            for ext in ("*.md", "*.txt", "*.py", "*.cpp", "*.hpp", "*.json"):
+                files.extend(sorted(p.rglob(ext)))
+        elif p.is_file():
+            files.append(p)
+
+    file_texts: List[str] = []
+    for fp in files[:200]:
+        try:
+            file_texts.append(fp.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            continue
+    _scan_texts_greedy(file_texts, decoded_by_id, counts)
     return counts
 
 
@@ -212,6 +313,7 @@ def select_draft_vocab(
     target_size: int = 32768,
     profile: str = "ja-code-en",
     corpus_paths: Sequence[Path] = (),
+    calib_jsonl_paths: Sequence[Path] = (),
 ) -> Tuple[List[int], Dict[str, object]]:
     """Select `target_size` token IDs balancing Japanese, code, and English MTP acceptance."""
     n_vocab = len(tokens)
@@ -251,13 +353,29 @@ def select_draft_vocab(
         else:
             other_toks.append(tid)
 
-    corpus_counts = _collect_corpus_counts(corpus_paths, decoded_map)
+    corpus_counts = _collect_corpus_counts(corpus_paths, decoded_map, calib_jsonl_paths=calib_jsonl_paths)
+    use_calib_scoring = bool(corpus_counts) or bool(calib_jsonl_paths)
 
-    def rank_pool(pool: List[int]) -> List[int]:
-        if not corpus_counts:
+    def rank_pool(pool: List[int], structural_boost: bool = False, ja_compound_filter: bool = False) -> List[int]:
+        if not use_calib_scoring and not structural_boost and not ja_compound_filter:
             return pool  # Already in BPE merge-frequency ascending ID order
-        # Boost tokens observed in the calibration corpus, breaking ties by BPE ID order
-        return sorted(pool, key=lambda tid: (-corpus_counts.get(tid, 0), tid))
+        def score_key(tid: int) -> Tuple[float, int]:
+            s = decoded_map.get(tid, "")
+            # Continuous, strictly monotonic BPE merge-frequency base score across all tokens
+            # so top-10K English/code BPE words are never evicted by high-ID rare tokens.
+            bpe_base = 10000.0 / (1.0 + (tid / 2500.0))
+            c = corpus_counts.get(tid, 0)
+            c_boost = 450.0 * math.log1p(c) if c > 0 else 0.0
+            b = _structural_code_json_bonus(s) if structural_boost else 0
+            s_boost = 400.0 * b
+            cn_pen = 0.0
+            if ja_compound_filter:
+                if s in _MANDARIN_COMMON_WORDS or any(ch in _MANDARIN_GRAMMAR_CHARS for ch in s):
+                    cn_pen -= 6000.0
+                if not _is_jis_level1_all(s):
+                    cn_pen -= 2500.0
+            return (-(bpe_base + c_boost + s_boost + cn_pen), tid)
+        return sorted(pool, key=score_key)
 
     selected: List[int] = []
     seen = set()
@@ -303,10 +421,12 @@ def select_draft_vocab(
         n_kana = take(rank_pool(ja_kana))
         n_jis1 = take(rank_pool(cjk_jis_single))
         rem2 = max(0, target_size - len(selected))
-        # Give ~78% of remaining budget to ASCII/code/English BPE and ~22% to JIS multi-kanji compounds
-        jis2_quota = int(rem2 * 0.22)
-        n_jis2 = take(rank_pool(cjk_jis_multi), jis2_quota)
-        n_ascii = take(rank_pool(ascii_toks), max(0, target_size - len(selected)))
+        # At <=24K total budget (where all 5,684 JA kana + 3,773 JIS single kanji are already 100% pinned),
+        # allocate 8% of remaining slots to Mandarin-filtered Japanese 2-kanji compounds and 92% to ASCII/code/EN BPE.
+        jis2_ratio = 0.14 if (use_calib_scoring and target_size <= 24576) else 0.22
+        jis2_quota = max(1, int(rem2 * jis2_ratio)) if rem2 > 0 else 0
+        n_jis2 = take(rank_pool(cjk_jis_multi, ja_compound_filter=use_calib_scoring), jis2_quota)
+        n_ascii = take(rank_pool(ascii_toks, structural_boost=use_calib_scoring), max(0, target_size - len(selected)))
 
     # Top up if any pool was smaller than expected
     n_extra = 0
@@ -365,12 +485,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=(),
         help="Optional calibration text files or directories to boost observed token frequencies",
     )
+    ap.add_argument(
+        "--calib-jsonl",
+        nargs="*",
+        default=(),
+        help="Optional JSONL calibration files ({'text': ...} or {'token_ids': [...]}) for domain-balanced 20K selection",
+    )
     ap.add_argument("--stats-json", default="", help="Optional path to write JSON coverage statistics")
     args = ap.parse_args(argv)
 
     gguf_path = Path(args.gguf)
     out_path = Path(args.out)
     corpus_paths = [Path(c) for c in args.corpus]
+    calib_jsonl_paths = [Path(c) for c in args.calib_jsonl]
 
     tokens, ttypes, byte_level = read_gguf_vocab(gguf_path)
     ids, stats = select_draft_vocab(
@@ -380,6 +507,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         target_size=args.size,
         profile=args.profile,
         corpus_paths=corpus_paths,
+        calib_jsonl_paths=calib_jsonl_paths,
     )
     write_draft_vocab(out_path, ids)
     stats["out_path"] = str(out_path)

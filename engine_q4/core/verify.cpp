@@ -516,7 +516,7 @@ void Verifier::set_plan_slot(int grp) {
 
 void Verifier::raise_flag(uint32_t* flag, uint32_t value) { vd::raise_flag(flag, value); }
 
-void Verifier::set_uma_cold_source(const std::string& file_path, const uint8_t* arena_base, uint64_t arena_bytes) {
+void Verifier::set_uma_cold_source(const std::string& file_path, const uint8_t* arena_base, uint64_t arena_bytes, bool vision_enabled) {
     if (file_path.empty() || arena_base == nullptr || arena_bytes == 0) return;
     if (!archi_own::q4_uma::uma_direct_cold_enabled(archi::core::device_info(device_).integrated)) return;
     if (all_resident()) return;   // all experts already resident in zero-copy slab; cold reader unnecessary
@@ -540,23 +540,13 @@ void Verifier::set_uma_cold_source(const std::string& file_path, const uint8_t* 
     sink_.pcie_mode = 0;   // Wave 6 Stage S1-2: route cold misses through Verifier::fetch_dma -> DirectColdReader into usm_host staging
     uma_arena_base_ = arena_base;
     uma_arena_bytes_ = arena_bytes;
-    // Wave 6 Stage S1-2: size bounded non-WDDM L2 LRU/Victim RAM cache dynamically while keeping >= 3.5 GiB OS
-    // physical RAM free (capped at 2048 MiB default; override with ARCHI_UMA_L2_MIB=0..4096).
-    size_t l2_mib = 0;
-    if (const char* l2e = archi::env::get("ARCHI_UMA_L2_MIB"); l2e != nullptr && l2e[0] != '\0') {
-        const long long v = std::strtoll(l2e, nullptr, 10);
-        l2_mib = v > 0 ? (size_t) std::min<long long>(v, 8192) : 0;
-    } else {
-        const auto osm = archi_own::q4_uma::query_os_memory();
-        constexpr uint64_t kFloorBytes = 3584ull << 20;   // keep >= 3.5 GiB physical RAM untouched for OS + graphs
-        if (osm.valid && osm.avail_phys_bytes > kFloorBytes) {
-            const uint64_t avail_above = (osm.avail_phys_bytes - kFloorBytes) >> 20;
-            l2_mib = (size_t) std::min<uint64_t>(avail_above, 2048ull);
-        }
-    }
+    // Wave 6 Stage S1-2 / Wave 6.5: size bounded non-WDDM L2 LRU/Victim RAM cache dynamically while keeping >= 3.5 GiB
+    // OS physical RAM free (or >= 4.875 GiB when --vision is enabled so lazy architec-vision.exe never dips below 3.0 GiB).
+    const auto osm = archi_own::q4_uma::query_os_memory();
+    const size_t l2_mib = archi_own::q4_uma::plan_uma_l2_cache_mib(osm.avail_phys_bytes, osm.valid, vision_enabled);
     if (l2_mib > 0) uma_cold_reader_.enable_l2_cache(l2_mib << 20);
-    std::fprintf(stderr, "architec verify: uma_policy: direct cold reader ON (%.1f MiB usm_host staging, L2=%zu MiB non-WDDM LRU/Victim, 0 OS cache, 0 DMA)\n",
-                 (double) sb / 1048576.0, l2_mib);
+    std::fprintf(stderr, "architec verify: uma_policy: direct cold reader ON (%.1f MiB usm_host staging, L2=%zu MiB non-WDDM LRU/Victim, vision=%d, 0 OS cache, 0 DMA)\n",
+                 (double) sb / 1048576.0, l2_mib, vision_enabled ? 1 : 0);
 }
 
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {

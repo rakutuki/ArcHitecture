@@ -197,6 +197,23 @@ void test_uma_budget_clamping() {
     chk(!u::uma_direct_cold_enabled(false, nullptr, nullptr, nullptr), "dGPU direct cold reader always OFF");
     chk(!u::uma_direct_cold_enabled(true, "0", nullptr, nullptr), "ARCHI_UMA_DIRECT_COLD=0 disables cold reader");
 
+    // Wave 6.5: --vision sidecar reserve in L1 & L2 budget keeps OS avail_phys >= 3.0 GiB when architec-vision.exe spawns
+    const auto bv = u::plan_uma_cache_budget(
+        17 * GiB, 13 * GiB, 15 * GiB, true,
+        0, 512 * MiB, 3072, 1024,
+        /*use_usm_host_slab=*/true, /*device_max_alloc_b=*/22 * GiB,
+        /*total_phys_bytes=*/0, /*wddm_cap_env=*/nullptr,
+        /*vision_reserve_mib=*/u::kDefaultUmaVisionSidecarReserveMiB);
+    chk(bv.phys_cache_cap_bytes == 10 * GiB, "vision reserve subtracts 1 GiB from phys_cache_cap when OS RAM binds");
+    chk(u::plan_uma_l2_cache_mib(6062 * MiB, true, /*vision_enabled=*/false, "") == 2048,
+        "L2 cache caps at 2048 MiB when vision is disabled (6062 - 3584 = 2478 -> 2048)");
+    chk(u::plan_uma_l2_cache_mib(6062 * MiB, true, /*vision_enabled=*/true, "") == 1070,
+        "L2 cache reserves +1408 MiB when --vision is enabled (6062 - 4992 = 1070 MiB -> keeps >= 3.0 GiB after vision)");
+    chk(u::plan_uma_l2_cache_mib(4500 * MiB, true, /*vision_enabled=*/true, "") == 0,
+        "L2 cache floors at 0 MiB when OS avail_phys <= 4992 MiB with --vision");
+    chk(u::plan_uma_l2_cache_mib(4500 * MiB, true, /*vision_enabled=*/true, "512") == 512,
+        "explicit ARCHI_UMA_L2_MIB=512 overrides automatic vision floor");
+
     // OS query sanity on Windows
 #ifdef _WIN32
     const auto osm = u::query_os_memory();

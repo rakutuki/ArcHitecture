@@ -1177,6 +1177,18 @@ def test_wave6_uma_preset_and_draft_vocab_tool(tmp_path, monkeypatch):
     for must_id in (4, 5, 6, 7, 8, 9, 10, 12):
         assert must_id in ids
 
+    # Wave 6.5 Step B: --calib-jsonl boosts calibrated code/JA tokens while preserving pinned tokens
+    calib_p = tmp_path / "calib.jsonl"
+    calib_p.write_text('{"text": "def class \u691c\u8a3c tok37 tok37 tok37"}\n', encoding="utf-8")
+    out_bin_c = tmp_path / "dv_calib.bin"
+    assert mdv.main([
+        "--gguf", str(gguf_p), "--out", str(out_bin_c), "--size", "16",
+        "--calib-jsonl", str(calib_p),
+    ]) == 0
+    ids_c = list(_st.unpack("<16i", out_bin_c.read_bytes()))
+    for must_id in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 + 37):
+        assert must_id in ids_c
+
     # P1-2: Full UMA prepare auto-generates data/draft_vocab_ja_32768.bin and wires --draft-vocab (unless --draft-vocab off)
     uma_root = tmp_path / "uma_full"
     dv_calls = []

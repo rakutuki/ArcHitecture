@@ -403,22 +403,24 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
         if (uma_mode) {
             const auto osm = archi_own::q4_uma::query_os_memory();
             const uint64_t vram_res_b = ((uint64_t) std::max(0, o.vram_reserve_mib) << 20);
+            const int64_t uma_vis_res_mib = o.vision ? archi_own::q4_uma::kDefaultUmaVisionSidecarReserveMiB : 0;
             const auto ub = archi_own::q4_uma::plan_uma_cache_budget(
                 (uint64_t) start_free_b, (uint64_t) fb, osm.avail_phys_bytes, osm.valid,
                 budget_mib, vram_res_b, uma_reserve_mib, uma_graph_res_mib,
-                uma_zc_slab, uma_dev_max_alloc, osm.total_phys_bytes);
+                uma_zc_slab, uma_dev_max_alloc, osm.total_phys_bytes,
+                archi::env::get(archi_own::q4_uma::kUmaWddmCapMibEnv), uma_vis_res_mib);
             uma_vb_last = ub;
             eff = (size_t) ub.effective_free_bytes;
             if (log) {
                 std::fprintf(stderr,
                              "architec: uma_budget: zc_slab=%d sycl_free=%lluMiB dev_max=%lluMiB avail_phys=%lluMiB "
-                             "os_reserve=%lldMiB graph_res=%lldMiB wddm_cap=%lluMiB phys_cache_cap=%lluMiB "
+                             "os_reserve=%lldMiB graph_res=%lldMiB vision_res=%lldMiB wddm_cap=%lluMiB phys_cache_cap=%lluMiB "
                              "effective_free=%lluMiB uma_clamped=%d\n",
                              uma_zc_slab ? 1 : 0,
                              (unsigned long long) (ub.sycl_free_bytes >> 20),
                              (unsigned long long) (uma_dev_max_alloc >> 20),
                              (unsigned long long) (ub.avail_phys_bytes >> 20),
-                             (long long) uma_reserve_mib, (long long) uma_graph_res_mib,
+                             (long long) uma_reserve_mib, (long long) uma_graph_res_mib, (long long) uma_vis_res_mib,
                              (unsigned long long) (ub.wddm_cache_cap_bytes >> 20),
                              (unsigned long long) (ub.phys_cache_cap_bytes >> 20),
                              (unsigned long long) (ub.effective_free_bytes >> 20),

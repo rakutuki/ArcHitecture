@@ -804,7 +804,7 @@ inline int run_serve_mode(B& b) {
         };
         std::unique_ptr<UmaDirectDecodeSource> uma_decode_src;
         if (n_stages == 1 && srcp == &arena_src && !arena_src.arena_file_path().empty()) {
-            ver.set_uma_cold_source(arena_src.arena_file_path(), arena_src.blob_at(0, 0), arena_src.arena_mapped_bytes());
+            ver.set_uma_cold_source(arena_src.arena_file_path(), arena_src.blob_at(0, 0), arena_src.arena_mapped_bytes(), o.vision);
             if (ver.uma_cold_reader_active()) {
                 uma_decode_src = std::make_unique<UmaDirectDecodeSource>(*srcp);
                 drive.d.src = uma_decode_src.get();

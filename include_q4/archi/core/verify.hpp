@@ -357,7 +357,7 @@ public:
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
     /// Wave 6 Stage S1-2: on partial UMA residency, read cold experts directly into a host-USM staging slab via
     /// FILE_FLAG_NO_BUFFERING (zero OS page-cache / WorkingSet bloat, zero copy-queue DMA). No-op on discrete GPUs.
-    void set_uma_cold_source(const std::string& file_path, const uint8_t* arena_base, uint64_t arena_bytes);
+    void set_uma_cold_source(const std::string& file_path, const uint8_t* arena_base, uint64_t arena_bytes, bool vision_enabled = false);
     bool uma_cold_reader_active() const { return uma_host_staging_ != nullptr && uma_cold_reader_.is_open(); }
     archi_own::q4_uma_io::DirectColdReader& uma_cold_reader() { return uma_cold_reader_; }
 
