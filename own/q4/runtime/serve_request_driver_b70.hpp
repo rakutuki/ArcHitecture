@@ -2488,7 +2488,7 @@ inline int handle_gen_request(BindT& b) {
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
-                if (adapt_period > 0)
+                if (adapt_period > 0 || (ajob != nullptr && drive.d.usage_by_window))
                     for (int st = 0; st < n_stages; ++st) stage_ver(st).add_routing(drive.d.usage.data(), g.n_expert, a + 1);
                 if (adapt_auto && produced_n >= archi_own::adapt_tier_b70::kAdaptDecideAt) {
                     adapt_auto = false;

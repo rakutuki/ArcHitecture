@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -60,6 +61,10 @@ inline constexpr const char* kUmaGraphReserveMibEnv = "ARCHI_UMA_GRAPH_RESERVE_M
 inline constexpr const char* kUmaZeroCopySlabEnv = "ARCHI_UMA_ZEROCOPY_SLAB";
 inline constexpr const char* kUmaDirectColdEnv = "ARCHI_UMA_DIRECT_COLD";
 inline constexpr const char* kUmaWddmCapMibEnv = "ARCHI_UMA_WDDM_CAP_MIB";
+inline constexpr const char* kUmaL1HotswapEnv = "ARCHI_UMA_L1_HOTSWAP";
+inline constexpr const char* kUmaHotswapCapEnv = "ARCHI_UMA_HOTSWAP_CAP";
+inline constexpr const char* kUmaHotswapEveryEnv = "ARCHI_UMA_HOTSWAP_EVERY";
+inline constexpr const char* kUmaHotswapMinGainEnv = "ARCHI_UMA_HOTSWAP_MIN_GAIN";
 
 /// Default OS physical RAM safety reserve kept free on UMA devices (3.0 GiB = 3072 MiB).
 inline constexpr int64_t kDefaultUmaSafetyReserveMiB = 3072;
@@ -436,6 +441,67 @@ inline size_t plan_uma_l2_cache_mib(uint64_t avail_phys_bytes, bool avail_valid,
     if (!avail_valid || avail_phys_bytes <= floor_bytes) return 0;
     const uint64_t avail_above = (avail_phys_bytes - floor_bytes) >> 20;
     return (size_t) std::min<uint64_t>(avail_above, 2048ull);
+}
+
+/// Default max swaps per asynchronous L1 hot-swap round on UMA (24 blobs <= 39.9 MiB: ~1 ms from L2 / ~10 ms from NVMe,
+/// finishing well inside a single 50-80 ms Verify window for 0.00 ms join stall and deterministic window boundaries).
+inline constexpr int64_t kDefaultUmaHotswapCap = 24;
+/// Default Verify-window interval between asynchronous L1 hot-swap ticks on UMA (4 windows = ~10 tokens, matching
+/// `--adapt-every 4` statistical horizon so transient 2-token noise never evicts warm L1 experts or steals 17W PL1 power).
+inline constexpr int kDefaultUmaHotswapEvery = 4;
+/// Default minimum decayed routing count advantage required to hot-swap an expert on UMA (`2.5f` filters 1-2 token bursts).
+inline constexpr float kDefaultUmaHotswapMinGain = 2.5f;
+
+/// True when zero-stall asynchronous L1 `usm_host` hot-swap via `DirectColdReader` (L2 RAM + Direct I/O) is enabled
+/// on UMA devices (default ON when UMA zero-copy slab is active; `ARCHI_UMA_L1_HOTSWAP=0` restores blocking adapt).
+/// Strictly FALSE on discrete GPUs (B70 / B580 / B570) unless `ARCHI_UMA_FORCE=1`.
+inline bool uma_l1_hotswap_enabled(bool device_is_integrated,
+                                   const char* hotswap_env = archi::env::get(kUmaL1HotswapEnv),
+                                   const char* slab_env = archi::env::get(kUmaZeroCopySlabEnv),
+                                   const char* disable_env = archi::env::get(kUmaDisableEnv),
+                                   const char* force_env = archi::env::get(kUmaForceEnv)) {
+    if (!uma_zerocopy_slab_enabled(device_is_integrated, slab_env, disable_env, force_env)) return false;
+    if (hotswap_env != nullptr && hotswap_env[0] != '\0') return std::strcmp(hotswap_env, "0") != 0;
+    return true;
+}
+
+/// Resolve max swaps per asynchronous L1 hot-swap round on UMA (clamped to `[1, cli_swaps]`).
+inline int64_t resolve_uma_hotswap_cap(int64_t cli_swaps,
+                                       const char* env_val = archi::env::get(kUmaHotswapCapEnv)) {
+    const int64_t hi = std::max<int64_t>(1, cli_swaps);
+    const int64_t v = archi_own::q4_vram::detail::parse_nonneg(env_val);
+    if (v >= 1) return std::min<int64_t>(v, hi);
+    return std::min<int64_t>(kDefaultUmaHotswapCap, hi);
+}
+
+/// Resolve Verify-window cadence for asynchronous L1 hot-swap on UMA (`[1, 64]`, default 2 when `--adapt-every` omitted).
+inline int resolve_uma_hotswap_every(int cli_every, bool cli_every_given,
+                                     const char* env_val = archi::env::get(kUmaHotswapEveryEnv)) {
+    const int64_t v = archi_own::q4_vram::detail::parse_nonneg(env_val);
+    if (v >= 1) return (int) std::clamp<int64_t>(v, 1, 64);
+    if (cli_every_given) return std::max(1, cli_every);
+    return kDefaultUmaHotswapEvery;
+}
+
+/// Preserve the per-token EMA routing half-life when `eff_every` differs from `base_every` (`cli_decay` is calibrated
+/// per `base_every` windows, e.g. `0.7` per 4 windows -> `0.7^(2/4) = 0.8367` per 2 windows), preventing L1 thrashing.
+inline float resolve_uma_hotswap_decay(float cli_decay, int base_every, int eff_every) {
+    if (!(cli_decay > 0.0f && cli_decay < 1.0f)) return cli_decay;
+    const int b = std::max(1, base_every);
+    const int e = std::max(1, eff_every);
+    if (b == e) return cli_decay;
+    return std::pow(cli_decay, (float) e / (float) b);
+}
+
+/// Resolve minimum decayed routing gain for UMA async L1 hot-swap (honors `ARCHI_UMA_HOTSWAP_MIN_GAIN` or higher CLI gain).
+inline float resolve_uma_hotswap_min_gain(float cli_min_gain,
+                                          const char* env_val = archi::env::get(kUmaHotswapMinGainEnv)) {
+    if (env_val != nullptr && env_val[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env_val, &end);
+        if (end != env_val && v >= 0.1f && v <= 64.0f) return v;
+    }
+    return std::max(cli_min_gain, kDefaultUmaHotswapMinGain);
 }
 
 }  // namespace archi_own::q4_uma

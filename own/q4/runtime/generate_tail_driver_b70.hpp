@@ -756,6 +756,14 @@ inline int run_generate_tail(Vars&& tail_vars_) {
             std::fprintf(stderr, "architec generate: --adapt-async 1 is off (%s): the blocking adaptive tier\n", why);
         o.adapt_async = 0;
     };
+    // Wave 7 Step W7-3: auto-enable non-blocking UMA direct L1 `usm_host` hot-swap in speculative serving (`--mtp` ON)
+    // when `--adapt-async` was not forced off; MTP-OFF reference mode keeps position-indexed `adapt_period` unless `--adapt-async 1` is explicit.
+    if (o.adapt_async < 0 && o.serve && !o.mtp.empty() && o.adapt_every > 0 && o.adapt_swaps > 0 && !multi_gpu &&
+        srcp == &arena_src && !arena_src.arena_file_path().empty() && o.pipeline_windows < 2 &&
+        !(o.batch > 0 && o.batch_groups > 1) &&
+        archi_own::q4_uma::uma_l1_hotswap_enabled(Ops::core_device_info(0).integrated)) {
+        o.adapt_async = 1;
+    }
     if (o.adapt_async) {
         static const bool pl_async = [] {
             const char* v = archi::env::get("ARCHI_PIPELINE_ADAPT_ASYNC");

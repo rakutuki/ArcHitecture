@@ -393,6 +393,39 @@ public:
         l2_put_locked(file_offset, bytes, src);
     }
 
+    /// Non-blocking L2 Victim cache insertion for the background async L1 hot-swap thread: skips immediately if the
+    /// critical-path Verifier currently holds `mu_`, avoiding any lock contention during an active Verify window.
+    bool try_put_victim(uint64_t file_offset, size_t bytes, const uint8_t* src) const {
+        if (bytes == 0 || src == nullptr) return false;
+        std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+        if (!lk.owns_lock()) return false;
+        if (l2_cap_bytes_ == 0 || bytes > l2_cap_bytes_) return false;
+        l2_put_locked(file_offset, bytes, src);
+        return true;
+    }
+
+    /// Read an expert blob directly into a target `usm_host` L1 slot on the background async hot-swap thread:
+    ///   1. Fast RAM-only L2 lookup (~15-20 us) under `mu_` (never holds `mu_` across disk I/O).
+    ///   2. On L2 miss, lock-free thread-local `FILE_FLAG_NO_BUFFERING` NVMe read (`read_at_tls`, 0 OS page cache / 0 WS bloat).
+    bool read_for_async_hotswap(const std::string& file_path, uint64_t file_offset, size_t bytes, uint8_t* dst) const {
+        if (bytes == 0) return true;
+        if (dst == nullptr || file_offset > file_size_ || bytes > file_size_ - file_offset) return false;
+#ifndef _WIN32
+        (void) file_path;
+        return false;
+#else
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (l2_cap_bytes_ > 0 && l2_get_locked(file_offset, bytes, dst)) {
+                ++l2_hits_;
+                return true;
+            }
+            if (l2_cap_bytes_ > 0) ++l2_misses_;
+        }
+        return read_at_tls(file_path, file_offset, bytes, dst);
+#endif
+    }
+
     bool is_open() const {
 #ifdef _WIN32
         return h_ != nullptr;

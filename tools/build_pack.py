@@ -5,7 +5,7 @@
 Pure standard library (numpy is used for fast F32/Q8_0 -> BF16/F16/Q8_0 conversion when installed).
 
   build_pack.py pack   SHARD1 [SHARD2 ...] OUT_DIR  dense.bin, index.txt, experts.bin, native_experts.txt, tokenizer/
-  build_pack.py profile OUT_FILE [--layers N] [--experts N]
+  build_pack.py profile OUT_FILE [--layers N] [--experts N] [--from-routing TRACE.bin ...] [--min-per-layer K]
   build_pack.py mmproj SRC_GGUF DST_GGUF            BF16 mmproj -> Q8_0 (2D linear weights) / F32 (the rest)
 
 Formats written (see own/memory/weight_table_b70.hpp, own/weights/expert_layout_b70.hpp,
@@ -18,6 +18,7 @@ own/runtime/expert_profile_io.hpp):
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import struct
@@ -803,23 +804,134 @@ def build_pack(shard1, shard2=None, out_dir=None, *, shards=None, **_unused):
 
 
 # ---------------------------------------------------------------- expert profile
-def write_initial_expert_profile(path, n_layers=48, n_expert=512):
-    """STRP v1 profile ranking every (layer, expert), layers round-robin so every layer gets top slots evenly."""
+def _write_strp_v1(path, n_layers, n_expert, ordered_pairs):
+    """Write an STRP v1 expert profile given an exhaustive rank-ordered list of (layer, expert) pairs."""
     n = n_layers * n_expert
+    if len(ordered_pairs) != n:
+        raise ValueError("ordered_pairs length %d != %d" % (len(ordered_pairs), n))
     pairs = bytearray()
-    ranks = [0] * n  # ranks[l * n_expert + e] = rank r of (layer l, expert e)
-    r = 0
-    for e in range(n_expert):
-        for l in range(n_layers):
-            pairs += struct.pack("<2H", l, e)
-            ranks[l * n_expert + e] = r
-            r += 1
-    with open(path, "wb") as f:
+    ranks = [-1] * n
+    for r, (l, e) in enumerate(ordered_pairs):
+        if not (0 <= l < n_layers and 0 <= e < n_expert):
+            raise ValueError("pair (%d, %d) out of range for %dx%d" % (l, e, n_layers, n_expert))
+        idx = l * n_expert + e
+        if ranks[idx] != -1:
+            raise ValueError("duplicate pair (%d, %d) in ordered_pairs" % (l, e))
+        pairs += struct.pack("<2H", l, e)
+        ranks[idx] = r
+    tmp_path = str(path) + ".tmp"
+    with open(tmp_path, "wb") as f:
         f.write(b"STRP")
         f.write(struct.pack("<5I", 1, n_layers, n_expert, n, n))
         f.write(bytes(pairs))
         f.write(struct.pack("<%di" % n, *ranks))
+    os.replace(tmp_path, path)
     return n
+
+
+def write_initial_expert_profile(path, n_layers=48, n_expert=512):
+    """STRP v1 profile ranking every (layer, expert), layers round-robin so every layer gets top slots evenly."""
+    ordered = [(l, e) for e in range(n_expert) for l in range(n_layers)]
+    return _write_strp_v1(path, n_layers, n_expert, ordered)
+
+
+def parse_routing_traces(trace_paths, n_layers=40, n_expert=256):
+    """Aggregate `--dump-routing` binary trace files (<2i layer,k | <ki ids | <kf weights) into counts & weight sums."""
+    if n_layers <= 0 or n_expert <= 0:
+        raise ValueError("n_layers and n_expert must be positive")
+    n = n_layers * n_expert
+    counts = [0] * n
+    weight_sums = [0.0] * n
+    records = 0
+    lookups = 0
+    for tp in trace_paths:
+        with open(tp, "rb") as f:
+            raw = f.read()
+        off = 0
+        limit = len(raw)
+        while off + 8 <= limit:
+            layer, k = struct.unpack_from("<2i", raw, off)
+            if k <= 0 or k > 64 or not (0 <= layer < n_layers):
+                raise ValueError("invalid routing record at byte %d in %s (layer=%d, k=%d)" % (off, tp, layer, k))
+            step_bytes = 8 + k * 8
+            if off + step_bytes > limit:
+                raise ValueError("truncated routing record at byte %d in %s" % (off, tp))
+            ids = struct.unpack_from("<%di" % k, raw, off + 8)
+            ws = struct.unpack_from("<%df" % k, raw, off + 8 + k * 4)
+            off += step_bytes
+            records += 1
+            base = layer * n_expert
+            for j in range(k):
+                eid = ids[j]
+                if not (0 <= eid < n_expert):
+                    raise ValueError("expert id %d out of range [0, %d) in %s" % (eid, n_expert, tp))
+                idx = base + eid
+                counts[idx] += 1
+                wv = ws[j]
+                if math.isfinite(wv) and wv > 0.0:
+                    weight_sums[idx] += wv
+                lookups += 1
+    if lookups == 0:
+        raise ValueError("no routing lookups found in trace_paths")
+    return {"counts": counts, "weight_sums": weight_sums, "records": records, "lookups": lookups}
+
+
+def write_calibrated_expert_profile(path, trace_paths, n_layers=40, n_expert=256, min_per_layer=176):
+    """Build a layer-asymmetric STRP v1 profile from `--dump-routing` traces with a per-layer minimum floor.
+
+    1. Ranks 0 .. n_layers*floor_k - 1 interleave each layer's top `floor_k` experts round-robin so small L1 budgets
+       never starve any layer.
+    2. Remaining observed experts (`count > 0`) are ranked globally across all layers by descending empirical routing
+       frequency `(-count, -weight_sum, within_layer_rank, layer, expert)` so high-entropy layers receive extra L1 slots
+       where marginal hit rate gain is largest.
+    3. Unobserved tail experts (`count == 0`) fall back to round-robin `(within_layer_rank, layer, expert)`.
+    """
+    agg = parse_routing_traces(trace_paths, n_layers=n_layers, n_expert=n_expert)
+    counts = agg["counts"]
+    weight_sums = agg["weight_sums"]
+    floor_k = max(0, min(int(min_per_layer), n_expert))
+
+    layer_sorted = []
+    for l in range(n_layers):
+        base = l * n_expert
+        exps = list(range(n_expert))
+        exps.sort(key=lambda e: (-counts[base + e], -weight_sums[base + e], e))
+        layer_sorted.append(exps)
+
+    ordered = []
+    for j in range(floor_k):
+        for l in range(n_layers):
+            ordered.append((l, layer_sorted[l][j]))
+
+    observed_rest = []
+    unobserved_rest = []
+    for l in range(n_layers):
+        base = l * n_expert
+        for j in range(floor_k, n_expert):
+            e = layer_sorted[l][j]
+            c = counts[base + e]
+            if c > 0:
+                observed_rest.append((-c, -weight_sums[base + e], j, l, e))
+            else:
+                unobserved_rest.append((j, l, e))
+    observed_rest.sort()
+    unobserved_rest.sort()
+    for _, _, _, l, e in observed_rest:
+        ordered.append((l, e))
+    for _, l, e in unobserved_rest:
+        ordered.append((l, e))
+
+    n = _write_strp_v1(path, n_layers, n_expert, ordered)
+    observed_total = sum(1 for c in counts if c > 0)
+    return {
+        "ranked": n,
+        "n_layers": n_layers,
+        "n_expert": n_expert,
+        "min_per_layer": floor_k,
+        "records": agg["records"],
+        "lookups": agg["lookups"],
+        "observed_experts": observed_total,
+    }
 
 
 # ---------------------------------------------------------------- mmproj BF16 -> Q8_0
@@ -943,6 +1055,10 @@ def main(argv=None):
     p.add_argument("path")
     p.add_argument("--layers", type=int, default=48)
     p.add_argument("--experts", type=int, default=512)
+    p.add_argument("--from-routing", nargs="+", default=None, metavar="TRACE",
+                   help="One or more --dump-routing binary trace files for layer-asymmetric frequency calibration")
+    p.add_argument("--min-per-layer", type=int, default=176,
+                   help="Minimum top experts per layer placed in the round-robin prefix before global frequency ranking")
     p = sub.add_parser("mmproj")
     p.add_argument("src")
     p.add_argument("dst")
@@ -952,7 +1068,12 @@ def main(argv=None):
             ap.error("pack requires at least one GGUF shard and an output directory")
         print(json.dumps(build_pack(a.paths[:-1], out_dir=a.paths[-1])))
     elif a.cmd == "profile":
-        print("ranked", write_initial_expert_profile(a.path, a.layers, a.experts))
+        if a.from_routing:
+            print(json.dumps(write_calibrated_expert_profile(
+                a.path, a.from_routing, n_layers=a.layers, n_expert=a.experts, min_per_layer=a.min_per_layer
+            )))
+        else:
+            print("ranked", write_initial_expert_profile(a.path, a.layers, a.experts))
     else:
         print(json.dumps(convert_mmproj_to_q8_0(a.src, a.dst)))
     return 0

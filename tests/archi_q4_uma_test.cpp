@@ -364,6 +364,30 @@ void test_direct_io_loader_and_cold_reader() {
             for (auto& th : ths) th.join();
             chk(race_err.load() == 0, "concurrent L2 read_at/put_victim/getters race-free and bit-exact");
         }
+
+        // Wave 7 Step W7-3: try_put_victim + read_for_async_hotswap (L2 hit & lock-free TLS Direct I/O cold miss)
+        {
+            chk(!reader.try_put_victim(0, 0, golden.data()) && !reader.try_put_victim(0, 16384, nullptr),
+                "try_put_victim rejects zero-byte and nullptr inputs");
+            chk(reader.try_put_victim(98304, 16384, golden.data() + 98304),
+                "try_put_victim stashes evicted L1 slot in L2 Victim RAM");
+            std::vector<uint8_t> hs_buf(16384, 0xCC);
+            const uint64_t h0 = reader.l2_hits();
+            chk(reader.read_for_async_hotswap(tmp.string(), 98304, 16384, hs_buf.data()),
+                "read_for_async_hotswap L2 Victim RAM hit succeeded");
+            chk(reader.l2_hits() == h0 + 1 && std::memcmp(hs_buf.data(), golden.data() + 98304, 16384) == 0,
+                "read_for_async_hotswap L2 hit bit-exact");
+
+            // Uncached offset (147456) must take the lock-free read_at_tls Direct I/O NVMe path without touching WS
+            std::memset(hs_buf.data(), 0x33, hs_buf.size());
+            const uint64_t m0 = reader.l2_misses();
+            chk(reader.read_for_async_hotswap(tmp.string(), 147456, 16384, hs_buf.data()),
+                "read_for_async_hotswap TLS Direct I/O cold miss succeeded");
+            chk(reader.l2_misses() == m0 + 1 && std::memcmp(hs_buf.data(), golden.data() + 147456, 16384) == 0,
+                "read_for_async_hotswap TLS Direct I/O cold miss bit-exact");
+            chk(!reader.read_for_async_hotswap(tmp.string(), total_sz - 100, 1024, hs_buf.data()),
+                "read_for_async_hotswap rejects out-of-bounds offset cleanly");
+        }
         reader.close();
         ::VirtualFree(slab, 0, MEM_RELEASE);
     }
@@ -449,6 +473,45 @@ void test_wddm_residency_cap() {
         "ARCHI_UMA_WDDM_CAP_MIB=0 disables WDDM residency cap");
 }
 
+void test_w7_3_l1_hotswap_policy() {
+    namespace u = archi_own::q4_uma;
+    // Discrete GPU (B70 / B580 / B570) must NEVER enable UMA L1 hot-swap unless ARCHI_UMA_FORCE=1
+    chk(!u::uma_l1_hotswap_enabled(/*integrated=*/false, nullptr, nullptr, nullptr, nullptr),
+        "dGPU keeps uma_l1_hotswap_enabled=false by default");
+    chk(!u::uma_l1_hotswap_enabled(/*integrated=*/false, "1", nullptr, nullptr, nullptr),
+        "dGPU keeps uma_l1_hotswap_enabled=false even if ARCHI_UMA_L1_HOTSWAP=1 without ARCHI_UMA_FORCE=1");
+    // Integrated UMA iGPU (Arc 140V) enables L1 hot-swap by default, and respects all kill-switches
+    chk(u::uma_l1_hotswap_enabled(/*integrated=*/true, nullptr, nullptr, nullptr, nullptr),
+        "UMA iGPU enables uma_l1_hotswap_enabled=true by default");
+    chk(!u::uma_l1_hotswap_enabled(/*integrated=*/true, "0", nullptr, nullptr, nullptr),
+        "ARCHI_UMA_L1_HOTSWAP=0 kill-switch disables L1 hot-swap");
+    chk(!u::uma_l1_hotswap_enabled(/*integrated=*/true, nullptr, "0", nullptr, nullptr),
+        "ARCHI_UMA_ZEROCOPY_SLAB=0 disables L1 hot-swap");
+    chk(!u::uma_l1_hotswap_enabled(/*integrated=*/true, nullptr, nullptr, "1", nullptr),
+        "ARCHI_UMA_DISABLE=1 disables L1 hot-swap");
+
+    // Cap, cadence, and EMA decay half-life preservation
+    chk(u::resolve_uma_hotswap_cap(96, nullptr) == 24 && u::kDefaultUmaHotswapCap == 24,
+        "resolve_uma_hotswap_cap defaults to kDefaultUmaHotswapCap (24)");
+    chk(u::resolve_uma_hotswap_cap(8, nullptr) == 8,
+        "resolve_uma_hotswap_cap clamps to cli_swaps ceiling");
+    chk(u::resolve_uma_hotswap_cap(96, "32") == 32,
+        "resolve_uma_hotswap_cap honors ARCHI_UMA_HOTSWAP_CAP");
+    chk(u::resolve_uma_hotswap_every(4, /*given=*/false, nullptr) == 4,
+        "resolve_uma_hotswap_every defaults to every=4 windows when --adapt-every was omitted");
+    chk(u::resolve_uma_hotswap_min_gain(1.5f, nullptr) == 2.5f &&
+        u::resolve_uma_hotswap_min_gain(3.0f, nullptr) == 3.0f &&
+        u::resolve_uma_hotswap_min_gain(1.5f, "1.8") == 1.8f,
+        "resolve_uma_hotswap_min_gain enforces 2.5f floor and honors CLI/env overrides");
+    chk(u::resolve_uma_hotswap_every(4, /*given=*/true, nullptr) == 4,
+        "resolve_uma_hotswap_every honors explicit --adapt-every CLI flag");
+    chk(u::resolve_uma_hotswap_every(4, /*given=*/true, "3") == 3,
+        "resolve_uma_hotswap_every honors ARCHI_UMA_HOTSWAP_EVERY override");
+    const float d2 = u::resolve_uma_hotswap_decay(0.7f, 4, 2);
+    chk(std::abs(d2 * d2 - 0.7f) < 1e-5f && u::resolve_uma_hotswap_decay(0.7f, 4, 4) == 0.7f,
+        "resolve_uma_hotswap_decay preserves 4-window EMA half-life across 2-window ticks");
+}
+
 }  // namespace
 
 int main() {
@@ -458,6 +521,7 @@ int main() {
     test_direct_io_loader_and_cold_reader();
     test_draft_vocab_validation_and_resolution();
     test_wddm_residency_cap();
+    test_w7_3_l1_hotswap_policy();
     std::printf("archi_q4_uma_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

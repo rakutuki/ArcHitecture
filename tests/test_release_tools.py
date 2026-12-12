@@ -1485,3 +1485,66 @@ def test_wave66_cvec_preset_onboarding_and_import(tmp_path, monkeypatch, capsys)
     assert pm.main(["--root", str(app_root), "--model", "archi-s", "--check-only"]) == 1
     chk_out = capsys.readouterr().out
     assert "cvec_preset  OK (z_cvec_2048.gguf, 2048d L4..36)" in chk_out
+
+
+def test_calibrated_expert_profile_from_routing(tmp_path, capsys):
+    """Wave 7 Step W7-3: `build_pack.py profile --from-routing` builds a valid layer-asymmetric STRP v1 profile."""
+    n_layers, n_expert = 3, 6
+    # Layer 0 is sharp (concentrated on experts 4, 2); Layer 1 is broad (experts 5, 3, 1, 0 all heavily routed);
+    # Layer 2 has moderate routing on experts 2, 1.
+    def _rec(layer, ids, weights):
+        k = len(ids)
+        return struct.pack("<2i", layer, k) + struct.pack("<%di" % k, *ids) + struct.pack("<%df" % k, *weights)
+
+    tr1 = tmp_path / "trace1.bin"
+    tr2 = tmp_path / "trace2.bin"
+    b1 = bytearray()
+    for _ in range(10):
+        b1 += _rec(0, [4, 2], [0.8, 0.2])
+        b1 += _rec(1, [5, 3], [0.6, 0.4])
+        b1 += _rec(1, [1, 0], [0.55, 0.45])
+        b1 += _rec(2, [2, 1], [0.7, 0.3])
+    tr1.write_bytes(bytes(b1))
+    tr2.write_bytes(_rec(1, [4, 2], [0.5, 0.5]) * 4)
+
+    out_p = tmp_path / "calib_strp.bin"
+    rc = bp.main([
+        "profile", str(out_p),
+        "--layers", str(n_layers),
+        "--experts", str(n_expert),
+        "--from-routing", str(tr1), str(tr2),
+        "--min-per-layer", "2",
+    ])
+    assert rc == 0
+    meta = json.loads(capsys.readouterr().out)
+    assert meta["ranked"] == n_layers * n_expert == 18
+    assert meta["min_per_layer"] == 2
+    assert meta["observed_experts"] == 10
+
+    raw = out_p.read_bytes()
+    assert raw[:4] == b"STRP"
+    assert struct.unpack_from("<5I", raw, 4) == (1, n_layers, n_expert, 18, 18)
+    pairs = [struct.unpack_from("<2H", raw, 24 + 4 * i) for i in range(18)]
+    ranks = struct.unpack_from("<18i", raw, 24 + 18 * 4)
+    assert len(set(pairs)) == 18
+    for r_idx, (l, e) in enumerate(pairs):
+        assert ranks[l * n_expert + e] == r_idx
+
+    # First 3*2 = 6 slots satisfy the per-layer floor (each layer gets its own top-2 hottest experts round-robin;
+    # in Layer 1, counts tie at 10 for {5,1,0,3} and weight_sum orders them 5(6.0) > 1(5.5) > 0(4.5) > 3(4.0)).
+    assert pairs[:6] == [(0, 4), (1, 5), (2, 2), (0, 2), (1, 1), (2, 1)]
+    # Next 4 slots allocate asymmetrically to broad Layer 1's remaining observed experts (0, 3, 2, 4) before unobserved tail!
+    assert pairs[6:10] == [(1, 0), (1, 3), (1, 2), (1, 4)]
+    # Thus at a 10-slot budget, Layer 1 receives 6 slots while sharp Layers 0 and 2 receive 2 slots each.
+    top10_per_layer = [sum(1 for l, _ in pairs[:10] if l == lid) for lid in range(n_layers)]
+    assert top10_per_layer == [2, 6, 2]
+
+    # Empty or corrupted trace is rejected cleanly instead of silently writing an uncalibrated file.
+    empty_tr = tmp_path / "empty.bin"
+    empty_tr.write_bytes(b"")
+    with pytest.raises(ValueError, match="no routing lookups"):
+        bp.write_calibrated_expert_profile(str(tmp_path / "bad.bin"), [str(empty_tr)], n_layers=3, n_expert=6)
+    bad_tr = tmp_path / "bad.bin"
+    bad_tr.write_bytes(struct.pack("<2i", 99, 2) + b"\x00" * 16)
+    with pytest.raises(ValueError, match="invalid routing record"):
+        bp.write_calibrated_expert_profile(str(tmp_path / "bad2.bin"), [str(bad_tr)], n_layers=3, n_expert=6)

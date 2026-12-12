@@ -1747,8 +1747,15 @@ inline int run_serve_mode(B& b) {
         // synchronous and the commit reads no expert slot), so a slot whose expert was marked non-resident may be
         // overwritten at once; anything that gives a slot away (a K/V growth, the VRAM command) calls adapt_quiesce.
         const bool a_arena = srcp == &arena_src;
+        const bool uma_direct_hotswap =
+            a_arena && !multi_gpu && uma_slab_io.is_open() && !uma_arena_path.empty() && o.pipeline_windows < 2 &&
+            archi_own::q4_uma::uma_l1_hotswap_enabled(O::device_info(0).integrated);
         // as the blocking tier's exchange buffers; the arena has none, so its rounds are as large as the blocking tier's
-        const int64_t a_cap = a_arena ? o.adapt_swaps : std::min<int64_t>(o.adapt_swaps, 96);
+        const int64_t a_cap = uma_direct_hotswap ? archi_own::q4_uma::resolve_uma_hotswap_cap(o.adapt_swaps)
+                            : a_arena ? o.adapt_swaps : std::min<int64_t>(o.adapt_swaps, 96);
+        const int a_every_eff = uma_direct_hotswap
+                              ? archi_own::q4_uma::resolve_uma_hotswap_every(o.adapt_every, o.adapt_every_given)
+                              : o.adapt_every;
         const auto a_env = [](const char* name, int def) {
             const char* v = archi::env::get(name);
             return v != nullptr && *v != 0 ? (int) std::strtol(v, nullptr, 10) : def;
@@ -1762,8 +1769,9 @@ inline int run_serve_mode(B& b) {
             for (auto& st : stages) ahomes.push_back({&st->cache, st->adapt_stream, st->adapt_ev, st->dev});
             ajob = std::make_unique<JobThread>();
             std::fprintf(stderr, "architec serve: adaptive tier asynchronous (--adapt-async 1): up to %lld swaps per round, "
-                                 "a round every %d windows%s\n", (long long) a_cap, o.adapt_every,
-                         a_arena ? " (arena: copy-in only)" : "");
+                                 "a round every %d windows%s\n", (long long) a_cap, a_every_eff,
+                         uma_direct_hotswap ? " (uma-direct-hotswap: L2+DirectIO -> usm_host, deterministic, 0 WS bloat)"
+                                            : a_arena ? " (arena: copy-in only)" : "");
         }
         // the adaptive tier at fixed positions of the text, as the generate loop's (window-invariant output, #152):
         // the serial loop of one request; the batch slots, the pipelined windows and --adapt-async keep the per-window
@@ -1771,8 +1779,11 @@ inline int run_serve_mode(B& b) {
         int64_t adapt_period =
             !drive.d.usage.empty() && !ajob && o.batch <= 0 && o.pipeline_windows < 2 ? 4 * (int64_t) o.adapt_every : 0;
         bool adapt_auto = adapt_period > 0 && !o.adapt_every_given;   // auto_adapt_period, once for the server
-        drive.d.usage_by_window = adapt_period > 0;
-        for (int st = 0; st < n_stages; ++st) stage_ver(st).set_route_record(adapt_period > 0);
+        // Wave 7 Step W7-3: keep device-side 40-layer accepted-token routing active for `uma_direct_hotswap` (`ajob`)
+        // so 100%-L1-hit layers (which ring no host doorbell) still credit their hot resident experts and exclude rejected drafts.
+        const bool record_window_routing = (adapt_period > 0) || (ajob != nullptr && uma_direct_hotswap);
+        drive.d.usage_by_window = record_window_routing;
+        for (int st = 0; st < n_stages; ++st) stage_ver(st).set_route_record(record_window_routing);
         // the pipelined loop's side (see above): whether stage `st` has no window in flight; per home, the copies back
         // and in to queue at its next gap, the RAM fence still to pass and the gaps seen
         // the engine's side of the controller: every hook is a captureless function taking this block as `ctx`
@@ -1781,12 +1792,15 @@ inline int run_serve_mode(B& b) {
             typename O::ExpertSourceT* srcp;
             std::vector<AHome>& ahomes;
             std::unique_ptr<JobThread>& ajob;
-            bool arena, multi_gpu;
+            bool arena, multi_gpu, uma_direct;
             int64_t cap;
             decltype(stage_of)& stage_of_fn;
             decltype(res_upload)& res_upload_fn;
+            archi_own::q4_uma_io::DirectColdReader* uma_io;
+            const std::string* uma_path;
             archi_own::adapt_tier_b70::AdaptTierController* ctl = nullptr;
-        } adapt_ctx{src, srcp, ahomes, ajob, a_arena, multi_gpu, a_cap, stage_of, res_upload};
+        } adapt_ctx{src, srcp, ahomes, ajob, a_arena, multi_gpu, uma_direct_hotswap, a_cap, stage_of, res_upload,
+                    &uma_slab_io, &uma_arena_path};
         archi_own::adapt_tier_b70::AdaptTierOps adapt_ops;
         adapt_ops.ctx = &adapt_ctx;
         adapt_ops.usage = &drive.d.usage;
@@ -1818,12 +1832,35 @@ inline int run_serve_mode(B& b) {
             return true;
         };
         adapt_ops.mark_home = [](void* c, int hi) -> bool {   // an event after the copies just queued on the home's stream
-            AHome& h = static_cast<AdaptCtx*>(c)->ahomes[(size_t) hi];
+            auto& x = *static_cast<AdaptCtx*>(c);
+            if (x.uma_direct) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                return true;
+            }
+            AHome& h = x.ahomes[(size_t) hi];
             const typename O::OnDeviceT on(h.dev);
             return O::gpu_event_record(h.ev, h.stream);
         };
         adapt_ops.source_blob = [](void* c, const ASwap& w) -> const uint8_t* {   // step 2: where `in` is copied from
             auto& x = *static_cast<AdaptCtx*>(c);
+            if (x.uma_direct) {
+                // Wave 7 Step W7-3: `w.out` was already evicted from `host_res`/`d_res` in AState::CopyBack between
+                // Verify windows, so no active or future Verify window reads `w.slot`. Stash `w.out` in L2 Victim RAM
+                // (non-blocking try_lock), then load `w.in` from L2 RAM or thread-local unbuffered NVMe straight into
+                // `usm_host` `w.slot` (0 MapViewOfFile fault / 0 WS bloat / 0 GPU DMA queue contention).
+                uint8_t* dst = x.ahomes[(size_t) w.home].cache->device_slot(w.slot);
+                if (dst == nullptr) return nullptr;
+                const auto& lay_u = O::expert_layout();
+                const size_t nb = (size_t) lay_u.blob_bytes(w.layer);
+                (void) x.uma_io->try_put_victim(lay_u.blob_offset(w.layer, w.out), nb, dst);
+                if (!x.uma_io->read_for_async_hotswap(*x.uma_path, lay_u.blob_offset(w.layer, w.in), nb, dst)) {
+                    std::fprintf(stderr,
+                                 "architec serve: uma_l1_hotswap: direct read of layer %d expert %d into slot %d failed\n",
+                                 (int) w.layer, (int) w.in, (int) w.slot);
+                    return nullptr;
+                }
+                return dst;
+            }
             if (x.arena) {   // the arena's blob, pinned or not (a pageable one blocks the job thread, not the host)
                 const uint8_t* b = static_cast<typename O::ArenaExpertSourceT*>(x.srcp)->blob_at(w.layer, w.in);   // (blob() counts reads_: not from this thread)
                 if (b == nullptr)
@@ -1843,7 +1880,14 @@ inline int run_serve_mode(B& b) {
             return bb;
         };
         adapt_ops.copy_in = [](void* c, const ASwap& w, const uint8_t* b) -> bool {   // step 2: one copy in (H2D)
-            AHome& h = static_cast<AdaptCtx*>(c)->ahomes[(size_t) w.home];
+            auto& x = *static_cast<AdaptCtx*>(c);
+            if (x.uma_direct) {
+                (void) w;
+                (void) b;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                return true;
+            }
+            AHome& h = x.ahomes[(size_t) w.home];
             const typename O::OnDeviceT on(h.dev);
             if (!O::gpu_copy_async(h.cache->device_slot(w.slot), b,
                                          (size_t) O::expert_layout().blob_bytes(w.layer), h.stream)) {
@@ -1854,7 +1898,9 @@ inline int run_serve_mode(B& b) {
             return true;
         };
         adapt_ops.home_event = [](void* c, int hi, bool wait) -> int {
-            AHome& h = static_cast<AdaptCtx*>(c)->ahomes[(size_t) hi];
+            auto& x = *static_cast<AdaptCtx*>(c);
+            if (x.uma_direct) return 1;
+            AHome& h = x.ahomes[(size_t) hi];
             const typename O::OnDeviceT on(h.dev);
             if (wait) return O::gpu_event_sync(h.ev) ? 1 : -1;
             return O::gpu_event_query(h.ev) ? 1 : 0;
@@ -1862,8 +1908,16 @@ inline int run_serve_mode(B& b) {
         adapt_ops.stage_exchange = [](void* c, const ASwap& w) -> bool {
             return static_cast<AdaptCtx*>(c)->src.stage_exchange(w.layer, w.in, w.out, w.j);
         };
-        adapt_ops.prefetch = [](void* c, int32_t layer, int32_t e) { static_cast<AdaptCtx*>(c)->srcp->prefetch(layer, e); };
-        adapt_ops.release = [](void* c, int32_t layer, int32_t e) { static_cast<AdaptCtx*>(c)->srcp->release(layer, e); };
+        adapt_ops.prefetch = [](void* c, int32_t layer, int32_t e) {
+            auto& x = *static_cast<AdaptCtx*>(c);
+            if (x.uma_direct) return;   // never fault MapViewOfFile pages on UMA zero-copy slab
+            x.srcp->prefetch(layer, e);
+        };
+        adapt_ops.release = [](void* c, int32_t layer, int32_t e) {
+            auto& x = *static_cast<AdaptCtx*>(c);
+            if (x.uma_direct) return;
+            x.srcp->release(layer, e);
+        };
         adapt_ops.res_upload = [](void* c) { static_cast<AdaptCtx*>(c)->res_upload_fn(); };
         adapt_ops.commit_copies = [](void* c) { static_cast<AdaptCtx*>(c)->src.commit_copies(); };
         adapt_ops.exchange_rotation = [](void* c) -> bool { return static_cast<AdaptCtx*>(c)->src.exchange_rotation(); };
@@ -1874,9 +1928,11 @@ inline int run_serve_mode(B& b) {
             archi_own::adapt_tier_b70::AdaptTierConfig acfg;
             acfg.n_layers = g.n_layers;
             acfg.n_expert = g.n_expert;
-            acfg.min_gain = o.adapt_min_gain;
-            acfg.decay = o.adapt_decay;
-            acfg.every = (int64_t) o.adapt_every;
+            acfg.min_gain = uma_direct_hotswap ? archi_own::q4_uma::resolve_uma_hotswap_min_gain(o.adapt_min_gain) : o.adapt_min_gain;
+            acfg.decay = uma_direct_hotswap
+                       ? archi_own::q4_uma::resolve_uma_hotswap_decay(o.adapt_decay, o.adapt_every, a_every_eff)
+                       : o.adapt_decay;
+            acfg.every = (int64_t) a_every_eff;
             acfg.cap = a_cap;
             acfg.arena = a_arena;
             acfg.inline_pick = a_inline;
