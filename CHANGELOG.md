@@ -3,6 +3,21 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.8.1] - 2026-12-13
+
+Patch release fixing `Qwen4-35B-A3B` startup from the native Win32 GUI launcher (`architec-launcher.exe`) on multi-version installations where `Qwen3.8-Flash-Next` learned expert profiles or legacy versioned configs coexist.
+
+All inference engines and vision binaries (`architec.exe`, `architec-q4.exe`, `architec-vision.exe`) remain **0-line modified** and **1-byte identical** to `v1.8.0` (both embedded SYCL SPIR-V bundles unchanged).
+
+### Fixed
+- **GUI launcher `Qwen4-35B-A3B` companion synchronization (`own/launcher/launcher_config.hpp`, `own/launcher/json_lite.hpp`)**:
+  - Automatically synchronizes `--expert-profile` (with `STRP` v1 header dimension validation `40x256` vs `48x512`, removing mismatched profiles when absent), `expert_profile_save`, `conversation_save`, `--mtp` (`auto` for `Qwen4`, `models/mtp/rt` when switching back to `Qwen3.8`), and `vision.mmproj` (`mmproj-*qwen4*Q8_0*.gguf` <-> `mmproj-*qwen3.8*Q8_0*.gguf`) whenever the user switches model packs in `architec-launcher.exe`.
+  - Prevents cross-architecture `48x512` vs `40x256` expert-profile load failures that previously left the server process running without loading the `Qwen4` engine.
+- **Active `START-HERE` config and `own-serve-*` auto-detection priority (`own/launcher/launcher_config.hpp`, `own/launcher/env_detector.hpp`)**:
+  - Prioritizes the config JSON and `own-serve-*` directory referenced by the highest-numbered `START-HERE<N>.bat` (and falls back to `server.py` capability scoring before version sorting), preventing older historical folders from overriding newer installations.
+- **Unit tests (`tests/archi_launcher_test.cpp`)**:
+  - Expanded `archi_launcher_test` to **776 assertions** covering bidirectional `Qwen3.8 <-> Qwen4` companion synchronization, `STRP` v1 dimension mismatch handling, and active `START-HERE` config/`own-serve` selection.
+
 ## [1.8.0] - 2026-12-13
 
 `ArcHitecture-S` (Core Ultra 200V / 32 GB Unified Memory Architecture / Intel Arc 140V 16 GB iGPU) zero-stall direct L1 `usm_host` async hot-swap, routing-calibrated layer-asymmetric `STRP` v1 expert profile builder (`tools/build_pack.py profile --from-routing`), 64K long-context UMA preset (`arc-140v-uma-32gb-64k`), and confidential zero-disk `--ephemeral` execution mode (`0 B` SSD persistence + exit volatile buffer zero-clear).
