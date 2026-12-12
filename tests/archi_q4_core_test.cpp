@@ -32,6 +32,8 @@
 #include "weights/q4_loader_policy_q4.hpp"
 #include "runtime/q4_selective_spirv_q4.hpp"
 #include "runtime/b70_startup_policy.hpp"
+#include "runtime/mtp_adaptive_q4.hpp"
+#include "runtime/cli_options_b70.hpp"
 
 namespace {
 
@@ -509,6 +511,77 @@ void test_wave65_step_d_selective_spirv() {
     CHECK(hc_b70.has_value() && hc_b70->use_q8 && hc_b70->fuse_q8_1);
 }
 
+void test_wave65_step_c_evict_adaptive_window() {
+    namespace ma = archi_own::mtp_adaptive_q4;
+
+    // 1. CLI & Kill-Switch precedence + B70 / MTP-OFF isolation
+    std::string canon;
+    CHECK(ma::parse_mtp_adaptive_window_cli("auto", canon) && canon == "auto");
+    CHECK(ma::parse_mtp_adaptive_window_cli("ON", canon) && canon == "on");
+    CHECK(ma::parse_mtp_adaptive_window_cli("off", canon) && canon == "off");
+    CHECK(!ma::parse_mtp_adaptive_window_cli("bogus", canon));
+
+    CHECK(ma::resolve_mtp_adaptive_window_active("auto", nullptr, /*uma=*/true, /*mtp=*/true, /*minp=*/false));
+    CHECK(!ma::resolve_mtp_adaptive_window_active("auto", nullptr, /*uma=*/false, /*mtp=*/true, /*minp=*/false));
+    CHECK(!ma::resolve_mtp_adaptive_window_active("auto", nullptr, /*uma=*/true, /*mtp=*/false, /*minp=*/false));
+    CHECK(!ma::resolve_mtp_adaptive_window_active("auto", nullptr, /*uma=*/true, /*mtp=*/true, /*minp=*/true));
+
+    CHECK(!ma::resolve_mtp_adaptive_window_active("auto", "0", /*uma=*/true, /*mtp=*/true, /*minp=*/false));
+    CHECK(!ma::resolve_mtp_adaptive_window_active("on", "0", /*uma=*/true, /*mtp=*/true, /*minp=*/false));
+    CHECK(!ma::resolve_mtp_adaptive_window_active("off", nullptr, /*uma=*/true, /*mtp=*/true, /*minp=*/false));
+    CHECK(ma::resolve_mtp_adaptive_window_active("on", nullptr, /*uma=*/false, /*mtp=*/true, /*minp=*/false));
+
+    {
+        archi_own::cli::Options opts;
+        const char* argv_ok[] = {"architec", "--mtp-adaptive-window", "off"};
+        bool have_tok = false, have_stride = false;
+        const auto pr = archi_own::cli::parse_cli_args(3, argv_ok, opts, have_tok, have_stride);
+        CHECK(pr.status == archi_own::cli::ParseResult::Status::ok && opts.mtp_adaptive_window == "off");
+
+        const char* argv_bad[] = {"architec", "--mtp-adaptive-window", "invalid_mode"};
+        const auto pr_bad = archi_own::cli::parse_cli_args(3, argv_bad, opts, have_tok, have_stride);
+        CHECK(pr_bad.status == archi_own::cli::ParseResult::Status::error && pr_bad.exit_code != 0);
+    }
+
+    // 2. EVICT cumulative survival early stop & post-draft MoE Verify window trim (`W in {2, 3, 4}`)
+    ma::EvictAdaptiveWindowController ctl;
+
+    const float p_hi[3] = {0.92f, 0.88f, 0.85f};
+    CHECK(ctl.should_extend_draft(1, p_hi, 3));
+    CHECK(ctl.should_extend_draft(2, p_hi, 3));
+    CHECK(!ctl.should_extend_draft(3, p_hi, 3));
+    CHECK(ctl.select_verify_window(3, p_hi, 4) == 4);
+
+    const float p_mid[3] = {0.65f, 0.62f, 0.0f};
+    CHECK(ctl.should_extend_draft(1, p_mid, 3));
+    CHECK(!ctl.should_extend_draft(2, p_mid, 3));
+    CHECK(ctl.select_verify_window(2, p_mid, 4) == 3);
+
+    const float p_w2[3] = {0.34f, 0.0f, 0.0f};
+    CHECK(!ctl.should_extend_draft(1, p_w2, 3));
+    CHECK(ctl.select_verify_window(1, p_w2, 4) == 2);
+
+    const float p_tail_drop[3] = {0.85f, 0.80f, 0.25f};
+    CHECK(ctl.should_extend_draft(2, p_tail_drop, 3));
+    CHECK(ctl.select_verify_window(3, p_tail_drop, 4) == 3);
+    CHECK(ctl.trimmed_count() >= 1);
+
+    const float p_low[1] = {0.08f};
+    CHECK(ctl.select_verify_window(1, p_low, 4) == 1);
+
+    // 3. Unique active MoE expert counter & online probability calibration
+    const int32_t routed[16] = {10, 20, 30, 40, 10, 20, 50, 60, 10, 30, 70, 80, -1, 20, 40, 90};
+    CHECK(ma::count_unique_routed_experts(routed, 2, 8) == 9);
+
+    const double g0 = ctl.calib_gamma();
+    for (int i = 0; i < 15; ++i) {
+        const float overconf[2] = {0.95f, 0.95f};
+        ctl.observe_round(overconf, 3, /*accepted=*/0, /*unique_experts_sample=*/22, 8);
+    }
+    CHECK(ctl.calib_gamma() < g0);
+    CHECK(ctl.moe_scatter_ema() > 1.0);
+}
+
 }  // namespace
 
 int main() {
@@ -520,6 +593,7 @@ int main() {
     test_model_layout_q4_check_all();
     test_wave5a_segments_loader_and_arc_b_presets();
     test_wave65_step_d_selective_spirv();
+    test_wave65_step_c_evict_adaptive_window();
     std::printf("archi_q4_core_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -1760,6 +1760,10 @@ bool draft(Self<Ops, Tensors>& self, int T, const int32_t* tokens, int64_t p, in
                           !draft_profile_env<Ops>();
     int n = 0;
     if (!md::run_draft_chain(ops, run, more, g_dss, t0, err, n)) return false;
+    if (n >= 0 && n < 8) {
+        static std::atomic<int64_t> s_evict_k_hist[8]{};
+        s_evict_k_hist[n].fetch_add(1, std::memory_order_relaxed);
+    }
     if (n_drafts) *n_drafts = n;
     self.ms_draft += ms_since(t0);
     ++self.rounds;

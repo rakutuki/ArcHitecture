@@ -2266,15 +2266,38 @@ inline int handle_gen_request(BindT& b) {
             archi_own::mtp_adaptive_q4::AdaptiveDraftController adaptive_ctl;
             const char* adaptive_env = archi::env::get("ARCHI_Q4_ADAPTIVE_MTP");
             const bool adaptive_on = use_mtp && !req_minp_rule && !(adaptive_env != nullptr && std::strcmp(adaptive_env, "0") == 0);
+            const bool is_uma_igpu = archi_own::mtp_adaptive_q4::is_process_uma_igpu() || (!multi_gpu && uma_slab_io.is_open());
+            const bool evict_adaptive_on = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_active(
+                o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu, use_mtp, req_minp_rule);
+            if (use_mtp) {
+                static bool s_logged_evict = false;
+                if (!s_logged_evict) {
+                    s_logged_evict = true;
+                    const auto em = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_mode(
+                        o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"));
+                    const char* mstr = em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::On ? "on"
+                                     : em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::Off ? "off" : "auto";
+                    std::fprintf(stderr, "architec serve: mtp_adaptive_window: active=%d mode=%s uma=%d\n",
+                                 evict_adaptive_on ? 1 : 0, mstr, is_uma_igpu ? 1 : 0);
+                }
+            }
+            archi_own::mtp_adaptive_q4::EvictWindowConfig evict_cfg;
+            archi_own::mtp_adaptive_q4::apply_evict_tau_env(archi::env::get("ARCHI_MTP_EVICT_TAU"), evict_cfg);
+            archi_own::mtp_adaptive_q4::EvictAdaptiveWindowController evict_ctl(evict_cfg);
             const typename O::MtpMore draft_more = [&](int n, const float* pr) {
                 if (req_minp_rule) return pr[n - 1] >= (float) req_spec_min_p;
                 const bool policy_ok = policy.mtp_extend(pr, n, S_mtp);
+                if (evict_adaptive_on) return policy_ok && evict_ctl.should_extend_draft(n, pr, S_mtp - 1);
                 return adaptive_on ? (policy_ok && adaptive_ctl.should_extend(n, pr, S_mtp - 1)) : policy_ok;
             };
             policy.set_scale_all(req_minp_rule);
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 int T = req_mtp_active ? S_mtp : 1;   // no --mtp (or degraded): one token a round unless a lookup draft fires
-                if (req_mtp_active && !req_minp_rule) T = policy.mtp_window(dprob.data(), S_mtp);
+                if (req_mtp_active && !req_minp_rule) {
+                    const int pol_t = policy.mtp_window(dprob.data(), S_mtp);
+                    T = evict_adaptive_on ? std::min(pol_t, evict_ctl.select_verify_window(n_drafts_made, dprob.data(), S_mtp))
+                                          : pol_t;
+                }
                 else if (req_mtp_active && req_spec_min_p > 0.0) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
@@ -2309,7 +2332,8 @@ inline int handle_gen_request(BindT& b) {
                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
                     }
                 }
-                if (adapt_period > 0 && O::call_adapt_cuts_windows()) {   // the window ends at the adaptive tier's next position
+                const bool uma_gpu_only_cold = evict_adaptive_on && req_mtp_active && !multi_gpu && uma_slab_io.is_open();
+                if (adapt_period > 0 && !uma_gpu_only_cold && O::call_adapt_cuts_windows()) {   // the window ends at the adaptive tier's next position
                     const int lim = (int) std::min<int64_t>(S, (p / adapt_period + 1) * adapt_period - p);
                     T = std::min(T, lim);
                     wlim = std::min(wlim, lim);
@@ -2451,6 +2475,9 @@ inline int handle_gen_request(BindT& b) {
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window) {
                     policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // this round's drafts, before the next are made
+                    if (evict_adaptive_on && T_mtp > 1)
+                        evict_ctl.observe_round(dprob.data(), T_mtp, std::min(a, T_mtp - 1),
+                                                archi_own::mtp_adaptive_q4::last_verify_unique_experts(), (int) K);
                     if (adaptive_on && T_mtp > 1) adaptive_ctl.observe(T_mtp - 1, std::min(a, T_mtp - 1));
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
                 }
@@ -2589,12 +2616,13 @@ inline int handle_gen_request(BindT& b) {
                 }();
                 static std::array<int, O::kDraftMaxT + 1> skip_next_{};
                 bool skip_obs = false;
-                if (kSkipCapture >= 1 && timed_round && !eos) {
+                if ((kSkipCapture >= 1 || evict_adaptive_on) && timed_round && !eos) {
                     const int tk = std::clamp(T, 1, O::kDraftMaxT);
-                    if (ver.captured_last()) {
+                    const bool mtp_cap_now = evict_adaptive_on && (O::wt_mtp_caps().load(std::memory_order_relaxed) != wt_mcaps0);
+                    if (ver.captured_last() || mtp_cap_now) {
                         skip_obs = true;
                         if (kSkipCapture >= 2) skip_next_[(size_t) tk] = 1;
-                    } else if (skip_next_[(size_t) tk]) {
+                    } else if (kSkipCapture >= 1 && skip_next_[(size_t) tk]) {
                         skip_obs = true;
                         skip_next_[(size_t) tk] = 0;
                     }
@@ -2602,14 +2630,14 @@ inline int handle_gen_request(BindT& b) {
                 }
                 // P6-2: the round as the cost table sees it (round0 .. the draft and the join), read just before observe
                 const bool wt_on = O::wt_on();
-                const double wt_round = wt_on ? std::chrono::duration<double, std::milli>(Clock::now() - round0).count() : 0.0;
+                const double full_round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+                const double wt_round = wt_on ? full_round_ms : 0.0;
+                const double obs_ms = evict_adaptive_on ? (wt_pre + wt_ver + wt_commit + wt_draft) : full_round_ms;
                 if (skip_obs) {
                 } else if (timed_round && !eos && chain_n == 0)
-                    policy.observe(from_sfx, T, a, sfx_match,
-                                   std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                    policy.observe(from_sfx, T, a, sfx_match, obs_ms);
                 else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
-                    policy.observe_chain(T_mtp, chain_n, a, cm,
-                                         std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                    policy.observe_chain(T_mtp, chain_n, a, cm, obs_ms);
                 if (wt_on) {   // P6-2: one line per window; off = the branch above is the only cost
                     static long long wt_n = 0;
                     ++wt_n;

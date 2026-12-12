@@ -33,6 +33,7 @@
 
 #include "b70_startup_policy.hpp"
 #include "q4_uma_policy_q4.hpp"
+#include "mtp_adaptive_q4.hpp"   // Wave 6.5 Step C: unique active MoE expert telemetry for EVICT
 #include "state_slot_key_q4.hpp"   // Wave 4a: (layer, pass_slot) keys for the per-layer GDN / QSA state offsets
 #include "../../runtime/verify_driver_b70.hpp"
 #include "../../runtime/verify_planner_b70.hpp"
@@ -2693,6 +2694,10 @@ inline bool run_verify(Bind& vwb, int T, const int32_t* tokens, int64_t pos0, ty
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     const bool se = gpu_stream_sync(cs_);
     if (!se) { err = std::string("verify: ") + gpu_last_error(); return false; }
+    if (!res && T >= 2 && h_ids_ != nullptr && ss.k > 0) {
+        archi_own::mtp_adaptive_q4::set_last_verify_unique_experts(
+            archi_own::mtp_adaptive_q4::count_unique_routed_experts(h_ids_, T, (int) ss.k));
+    }
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     // Phase 14 D6 (ARCHI_M14_HOOKS): a window whose copy stream never got a DMA (the all-resident / --pcie-frac 0 case) has
     // nothing to wait for there; the sync stays whenever fetch_dma queued anything since the last one

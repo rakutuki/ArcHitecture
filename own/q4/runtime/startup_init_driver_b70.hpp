@@ -913,7 +913,8 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     {
         // the GPU this run drives and the paths it takes (chosen from what it reports, never from its name)
         const core_DeviceInfo gi = O::core_device_info(0);
-        // Wave 6 Stage S1: iGPU UMA auto-detection preset (zero effect on discrete GPUs; kill-switch ARCHI_UMA_DISABLE=1).
+        // Wave 6 Stage S1 / Wave 6.5 Step C: record iGPU UMA status (false on discrete GPUs; kill-switch ARCHI_UMA_DISABLE=1).
+        archi_own::mtp_adaptive_q4::set_process_uma_igpu(!multi_gpu && archi_own::q4_uma::uma_active(gi.integrated));
         if (!multi_gpu && archi_own::q4_uma::uma_active(gi.integrated)) {
             archi_own::q4_uma::UmaPresetInput uin;
             uin.device_is_integrated = gi.integrated;

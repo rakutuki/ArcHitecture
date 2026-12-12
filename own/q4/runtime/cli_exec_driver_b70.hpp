@@ -37,6 +37,7 @@
 #include "../../runtime/adapt_tier_b70.hpp"
 #include "../../runtime/batch_scheduler_b70.hpp"
 #include "cli_options_b70.hpp"
+#include "mtp_adaptive_q4.hpp"
 #include "../../runtime/cli_runner_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
@@ -682,12 +683,21 @@ inline int run_cli_exec(B& b) {
         typename O::DraftPolicyT policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         // the window rule, as the chain drafts: another draft after n when the rule would keep it (--spec-window)
         const bool minp_rule = o.spec_window == "min-p";
+        const bool is_uma_igpu_cli = archi_own::mtp_adaptive_q4::is_process_uma_igpu() || ver.uma_cold_reader_active();
+        const bool evict_adaptive_on = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_active(
+            o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu_cli, use_mtp, minp_rule);
+        archi_own::mtp_adaptive_q4::EvictWindowConfig evict_cfg;
+        archi_own::mtp_adaptive_q4::apply_evict_tau_env(archi::env::get("ARCHI_MTP_EVICT_TAU"), evict_cfg);
+        archi_own::mtp_adaptive_q4::EvictAdaptiveWindowController evict_ctl(evict_cfg);
+        int n_drafts_made = 0;
         policy.set_scale_all(minp_rule);
         const typename O::MtpMore draft_more = [&](int n, const float* pr) {
-            return minp_rule ? pr[n - 1] >= (float) o.spec_min_p : policy.mtp_extend(pr, n, S_mtp);
+            if (minp_rule) return pr[n - 1] >= (float) o.spec_min_p;
+            const bool policy_ok = policy.mtp_extend(pr, n, S_mtp);
+            return evict_adaptive_on ? (policy_ok && evict_ctl.should_extend_draft(n, pr, S_mtp - 1)) : policy_ok;
         };
         if (use_mtp && !first_window &&
-            !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), draft_more)) {
+            !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), draft_more, &n_drafts_made)) {
             std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
@@ -762,7 +772,11 @@ inline int run_cli_exec(B& b) {
             const Clock::time_point t0 = Clock::now();
             O::progress_at("spec loop: choosing the window", (int64_t) produced.size());
             int T = S_mtp;
-            if (use_mtp && !minp_rule) T = policy.mtp_window(dprob.data(), S_mtp);
+            if (use_mtp && !minp_rule) {
+                const int pol_t = policy.mtp_window(dprob.data(), S_mtp);
+                T = evict_adaptive_on ? std::min(pol_t, evict_ctl.select_verify_window(n_drafts_made, dprob.data(), S_mtp))
+                                      : pol_t;
+            }
             else if (use_mtp && o.spec_min_p > 0.0) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
@@ -782,7 +796,8 @@ inline int run_cli_exec(B& b) {
             // its end the window takes only the rows that fit (the admission checked the prompt and max_new, which a
             // full window can overrun)
             int room = (int) std::min<int64_t>(o.spec, o.max_context - p);
-            if (adapt_period > 0 && O::call_adapt_cuts_windows())
+            const bool uma_gpu_only_cold = evict_adaptive_on && use_mtp && ver.uma_cold_reader_active();
+            if (adapt_period > 0 && !uma_gpu_only_cold && O::call_adapt_cuts_windows())
                 room = (int) std::min<int64_t>(room, (p / adapt_period + 1) * adapt_period - p);
             T = std::min(T, room);
             // A window size whose graph is not captured yet takes VRAM to capture.  Where too little is free (the
@@ -862,7 +877,12 @@ inline int run_cli_exec(B& b) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
-            if (!from_sfx && !first_window) policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // before the next drafts
+            if (!from_sfx && !first_window) {
+                policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // before the next drafts
+                if (evict_adaptive_on && T_mtp > 1)
+                    evict_ctl.observe_round(dprob.data(), T_mtp, std::min(a, T_mtp - 1),
+                                            archi_own::mtp_adaptive_q4::last_verify_unique_experts(), (int) ss.k);
+            }
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
@@ -927,7 +947,7 @@ inline int run_cli_exec(B& b) {
                 break;
             }
             const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new ||
-                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more);
+                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more, &n_drafts_made);
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
