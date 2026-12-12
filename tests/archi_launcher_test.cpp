@@ -1943,6 +1943,145 @@ void test_wave66_all_5_profiles_cvec_preset_coexistence() {
     fs::remove_all(tmp, ec);
 }
 
+void test_v181_qwen4_companion_sync_and_active_bat_priority() {
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_test_v181";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / L"config", ec);
+    fs::create_directories(tmp / L"data", ec);
+    fs::create_directories(tmp / L"engine-v180-e59b44ba", ec);
+    fs::create_directories(tmp / L"own-serve-v180" / L"own" / L"serve", ec);
+    fs::create_directories(tmp / L"own-serve-v200" / L"own" / L"serve", ec);
+    fs::create_directories(tmp / L"models" / L"vision", ec);
+    fs::create_directories(tmp / L"models" / L"mtp" / L"rt", ec);
+    fs::create_directories(tmp / L"models" / L"packs" / L"ud_iq4_xs" / L"tokenizer", ec);
+    fs::create_directories(tmp / L"models" / L"packs" / L"qwen4_35b_a3b" / L"tokenizer", ec);
+    fs::create_directories(tmp / L"models" / L"gguf" / L"ud_iq4_xs", ec);
+    fs::create_directories(tmp / L"models" / L"gguf" / L"qwen4_35b_a3b", ec);
+
+    auto write_strp = [](const fs::path& p, uint32_t nl, uint32_t ne) {
+        std::ofstream ofs(p, std::ios::binary);
+        const char magic[4] = {'S', 'T', 'R', 'P'};
+        ofs.write(magic, 4);
+        uint32_t vals[4] = {1u, nl, ne, nl * ne};
+        ofs.write(reinterpret_cast<const char*>(vals), sizeof(vals));
+    };
+
+    // 1) Active START-HERE35.bat beats legacy temporary v200 config & own-serve-v200
+    std::ofstream(tmp / L"config" / L"prod-architec-v200.json") << "{}";
+    std::ofstream(tmp / L"config" / L"prod-architec-v180.json") << "{}";
+    std::ofstream(tmp / L"own-serve-v200" / L"own" / L"serve" / L"server.py") << "# legacy\n";
+    std::ofstream(tmp / L"own-serve-v180" / L"own" / L"serve" / L"server.py") << "# --ephemeral --cvec-preset\n";
+    std::ofstream(tmp / L"START-HERE30.bat")
+        << "\"%PROD%own-serve-v200\\own\\serve\\server.py\" --config \"%PROD%config\\prod-architec-v200.json\"\n";
+    std::ofstream(tmp / L"START-HERE35.bat")
+        << "\"%PROD%own-serve-v180\\own\\serve\\server.py\" --config \"%PROD%config\\prod-architec-v180.json\"\n";
+
+    const auto bt = detect_latest_start_bat_targets(tmp);
+    CHECK(bt.config_filename == "prod-architec-v180.json");
+    CHECK(bt.serve_dir_name == "own-serve-v180");
+
+    const auto profs = discover_config_profiles(tmp);
+    CHECK(profs.size() == 2 && profs[0].filename() == L"prod-architec-v180.json");
+
+    fs::path srv_py, py_path;
+    CHECK(detect_serve_script(tmp, srv_py, py_path));
+    CHECK(py_path.filename() == L"own-serve-v180");
+
+    // Without START-HERE*.bat, feature capability (--ephemeral + --cvec-preset) still picks own-serve-v180 over legacy own-serve-v200
+    fs::remove(tmp / L"START-HERE30.bat", ec);
+    fs::remove(tmp / L"START-HERE35.bat", ec);
+    CHECK(detect_serve_script(tmp, srv_py, py_path));
+    CHECK(py_path.filename() == L"own-serve-v180");
+
+    // 2) STRP header inspection & Qwen3.8 -> Qwen4 -> Qwen3.8 companion sync
+    write_strp(tmp / L"data" / L"expert-profile-ud-iq4-xs-learned.bin", 48, 512);
+    write_strp(tmp / L"data" / L"expert-profile-qwen4-35b-a3b.bin", 40, 256);
+    uint32_t nl = 0, ne = 0;
+    CHECK(inspect_expert_profile_dims(tmp / L"data" / L"expert-profile-ud-iq4-xs-learned.bin", nl, ne) && nl == 48 && ne == 512);
+    CHECK(inspect_expert_profile_dims(tmp / L"data" / L"expert-profile-qwen4-35b-a3b.bin", nl, ne) && nl == 40 && ne == 256);
+
+    std::ofstream(tmp / L"engine-v180-e59b44ba" / L"architec.exe") << "MZ";
+    std::ofstream(tmp / L"engine-v180-e59b44ba" / L"architec-q4.exe") << "MZ";
+    std::ofstream(tmp / L"models" / L"vision" / L"mmproj-Qwen3.8-Flash-Next-Q8_0.gguf") << "GGUF";
+    std::ofstream(tmp / L"models" / L"vision" / L"mmproj-Qwen4-35B-A3B-Q8_0.gguf") << "GGUF";
+    std::ofstream(tmp / L"models" / L"gguf" / L"qwen4_35b_a3b" / L"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf") << "GGUF";
+    std::ofstream(tmp / L"models" / L"gguf" / L"qwen4_35b_a3b" / L"Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf") << "GGUF";
+    std::ofstream(tmp / L"models" / L"gguf" / L"ud_iq4_xs" / L"Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf") << "GGUF";
+    std::ofstream(tmp / L"models" / L"gguf" / L"ud_iq4_xs" / L"Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf") << "GGUF";
+    std::ofstream(tmp / L"models" / L"packs" / L"qwen4_35b_a3b" / L"dense.bin") << "x";
+    std::ofstream(tmp / L"models" / L"packs" / L"qwen4_35b_a3b" / L"experts.bin") << "x";
+    std::ofstream(tmp / L"models" / L"packs" / L"qwen4_35b_a3b" / L"experts.bin.src.json")
+        << R"({"n_layers":40,"n_expert":256,"shards":[{"name":"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"},{"name":"Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"}]})";
+    std::ofstream(tmp / L"models" / L"packs" / L"ud_iq4_xs" / L"dense.bin") << "x";
+    std::ofstream(tmp / L"models" / L"packs" / L"ud_iq4_xs" / L"experts.bin") << "x";
+    std::ofstream(tmp / L"models" / L"packs" / L"ud_iq4_xs" / L"experts.bin.src.json")
+        << R"({"n_layers":48,"n_expert":512,"shards":[{"name":"Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf"},{"name":"Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf"}]})";
+
+    const std::string q3_json = std::string(R"({
+      "exe": ")") + wide_to_utf8((tmp / L"engine-v180-e59b44ba" / L"architec.exe").wstring()) + R"(",
+      "cwd": ")" + wide_to_utf8(tmp.wstring()) + R"(",
+      "model_name": "architec-ud-iq4-xs",
+      "args": [
+        "--pack", ")" + wide_to_utf8((tmp / L"models" / L"packs" / L"ud_iq4_xs").wstring()) + R"(",
+        "--expert-profile", ")" + wide_to_utf8((tmp / L"data" / L"expert-profile-ud-iq4-xs-learned.bin").wstring()) + R"(",
+        "--mtp", ")" + wide_to_utf8((tmp / L"models" / L"mtp" / L"rt").wstring()) + R"("
+      ],
+      "expert_profile_save": ")" + wide_to_utf8((tmp / L"data" / L"expert-profile-ud-iq4-xs-learned.bin").wstring()) + R"(",
+      "conversation_save": ")" + wide_to_utf8((tmp / L"data" / L"conv-sessions-ud-iq4-xs").wstring()) + R"(",
+      "vision": {
+        "mmproj": ")" + wide_to_utf8((tmp / L"models" / L"vision" / L"mmproj-Qwen3.8-Flash-Next-Q8_0.gguf").wstring()) + R"(",
+        "model": ")" + wide_to_utf8((tmp / L"models" / L"gguf" / L"ud_iq4_xs" / L"Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf").wstring()) + R"("
+      }
+    })";
+    auto esc_bs = [](std::string s) {
+        std::string r;
+        for (char c : s) { if (c == '\\') r += "\\\\"; else r += c; }
+        return r;
+    };
+    LauncherConfig cfg;
+    CHECK(load_config_from_json_string(esc_bs(q3_json), cfg));
+
+    // Switch pack to Qwen4
+    cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"qwen4_35b_a3b").wstring());
+    std::vector<std::string> notes;
+    CHECK(sync_pack_companions(cfg, tmp, &notes, tmp / L"models"));
+    CHECK(to_lower_ascii(cfg.exe).find("architec-q4.exe") != std::string::npos);
+    CHECK(to_lower_ascii(cfg.expert_profile).find("expert-profile-qwen4-35b-a3b.bin") != std::string::npos);
+    CHECK(to_lower_ascii(cfg.expert_profile_save).find("expert-profile-qwen4-35b-a3b-learned.bin") != std::string::npos);
+    CHECK(to_lower_ascii(cfg.conversation_save).find("conv-sessions-qwen4-35b-a3b") != std::string::npos);
+    CHECK(cfg.mtp_spec == "auto");
+    CHECK(to_lower_ascii(cfg.vision_mmproj).find("mmproj-qwen4-35b-a3b-q8_0.gguf") != std::string::npos);
+
+    JsonValue out_q4 = apply_config_to_json(cfg);
+    CHECK(get_arg_flag(*out_q4.find("args"), "--expert-profile") == cfg.expert_profile);
+    CHECK(get_arg_flag(*out_q4.find("args"), "--mtp") == "auto");
+    CHECK(out_q4.find("expert_profile_save")->as_string() == cfg.expert_profile_save);
+    CHECK(out_q4.find("conversation_save")->as_string() == cfg.conversation_save);
+    CHECK(out_q4.find("vision")->find("mmproj")->as_string() == cfg.vision_mmproj);
+
+    // If no Qwen4 expert profile exists on disk, --expert-profile is cleanly removed (never leaves 48x512)
+    fs::remove(tmp / L"data" / L"expert-profile-qwen4-35b-a3b.bin", ec);
+    cfg.expert_profile = wide_to_utf8((tmp / L"data" / L"expert-profile-ud-iq4-xs-learned.bin").wstring());
+    CHECK(sync_pack_companions(cfg, tmp, &notes, tmp / L"models"));
+    CHECK(cfg.expert_profile.empty() && cfg.expert_profile_cleared);
+    JsonValue out_q4_noep = apply_config_to_json(cfg);
+    CHECK(get_arg_flag(*out_q4_noep.find("args"), "--expert-profile").empty());
+
+    // Switch back to Qwen3.8 UD-IQ4_XS
+    cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"ud_iq4_xs").wstring());
+    cfg.expert_profile = wide_to_utf8((tmp / L"data" / L"expert-profile-qwen4-35b-a3b.bin").wstring());
+    CHECK(sync_pack_companions(cfg, tmp, &notes, tmp / L"models"));
+    CHECK(to_lower_ascii(cfg.exe).find("architec.exe") != std::string::npos);
+    CHECK(to_lower_ascii(cfg.expert_profile).find("expert-profile-ud-iq4-xs-learned.bin") != std::string::npos);
+    CHECK(to_lower_ascii(cfg.expert_profile_save).find("expert-profile-ud-iq4-xs-learned.bin") != std::string::npos);
+    CHECK(to_lower_ascii(cfg.conversation_save).find("conv-sessions-ud-iq4-xs") != std::string::npos);
+    CHECK(to_lower_ascii(cfg.mtp_spec).find("mtp") != std::string::npos);
+    CHECK(to_lower_ascii(cfg.vision_mmproj).find("mmproj-qwen3.8-flash-next-q8_0.gguf") != std::string::npos);
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     test_json_roundtrip_and_unknown_preservation();
     test_cli_generation_and_quoting();
@@ -1965,6 +2104,7 @@ int main() {
     test_v140_arc_b_gpu_presets();
     test_wave5b_loop_adapter();
     test_wave66_all_5_profiles_cvec_preset_coexistence();
+    test_v181_qwen4_companion_sync_and_active_bat_priority();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

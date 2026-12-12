@@ -550,7 +550,29 @@ inline bool detect_serve_script(const fs::path& root, fs::path& server_py_out, f
         }
     }
     if (!side_dirs.empty()) {
-        // Natural numeric sort on suffix so own-serve-m27 beats own-serve-m26 and own-serve-m5
+        // 1a) If latest START-HERE<N>.bat in root explicitly references an own-serve-* dir, prefer it first.
+        const auto bat_targets = detect_latest_start_bat_targets(root);
+        if (!bat_targets.serve_dir_name.empty()) {
+            const std::string want_low = to_lower_ascii(bat_targets.serve_dir_name);
+            for (const auto& d : side_dirs) {
+                if (to_lower_ascii(wide_to_utf8(d.filename().wstring())) == want_low) {
+                    pythonpath_out = d.lexically_normal();
+                    server_py_out = (pythonpath_out / L"own" / L"serve" / L"server.py").lexically_normal();
+                    return true;
+                }
+            }
+        }
+        // 1b) Otherwise rank by server.py feature capability (--ephemeral +2, --cvec-preset +1), then numeric suffix desc.
+        auto feature_score = [](const fs::path& d) -> int {
+            fs::path sp = d / L"own" / L"serve" / L"server.py";
+            std::ifstream ifs(sp, std::ios::binary);
+            if (!ifs) return 0;
+            std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            int sc = 0;
+            if (body.find("--ephemeral") != std::string::npos) sc += 2;
+            if (body.find("--cvec-preset") != std::string::npos) sc += 1;
+            return sc;
+        };
         auto extract_num = [](const fs::path& p) -> int {
             std::wstring n = p.filename().wstring();
             int val = 0;
@@ -566,6 +588,8 @@ inline bool detect_serve_script(const fs::path& root, fs::path& server_py_out, f
             return val;
         };
         std::sort(side_dirs.begin(), side_dirs.end(), [&](const fs::path& a, const fs::path& b) {
+            int sa = feature_score(a), sb = feature_score(b);
+            if (sa != sb) return sa > sb;
             int na = extract_num(a), nb = extract_num(b);
             if (na != nb) return na > nb;
             return a.filename().wstring() > b.filename().wstring();

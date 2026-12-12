@@ -119,6 +119,17 @@ struct JsonValue {
         return oval.back().second;
     }
 
+    bool erase(std::string_view key) {
+        if (type != Type::Object) return false;
+        for (auto it = oval.begin(); it != oval.end(); ++it) {
+            if (it->first == key) {
+                oval.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
+
     JsonValue& ensure_object(std::string_view key) {
         if (auto* p = find_mut(key)) {
             if (p->is_object()) return *p;

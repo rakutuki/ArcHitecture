@@ -39,7 +39,14 @@ struct LauncherConfig {
     std::string native_gguf;
     std::string ple_gguf;
     std::string expert_cache;
+    std::string expert_profile;
+    std::string expert_profile_save;
+    std::string conversation_save;
+    std::string mtp_spec;
     std::string vision_model;
+    std::string vision_mmproj;
+    bool expert_profile_cleared = false;
+    bool expert_profile_save_cleared = false;
     int max_context = 262144;
     double keepwarm_s = 25.0;
     std::string log_path = "data/logs/architec.log";
@@ -176,15 +183,25 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     cfg.native_gguf.clear();
     cfg.ple_gguf.clear();
     cfg.expert_cache.clear();
+    cfg.expert_profile.clear();
+    cfg.expert_profile_save.clear();
+    cfg.conversation_save.clear();
+    cfg.mtp_spec.clear();
+    cfg.expert_profile_cleared = false;
+    cfg.expert_profile_save_cleared = false;
     cfg.loop_adapter.clear();
     cfg.loop_mode = "off";
     cfg.loop_passes = 3;
+    if (auto* v = doc.find("expert_profile_save")) cfg.expert_profile_save = v->as_string("");
+    if (auto* v = doc.find("conversation_save")) cfg.conversation_save = v->as_string("");
     if (auto* args = doc.find("args"); args && args->is_array()) {
         std::string pack = get_arg_flag(*args, "--pack");
         if (!pack.empty()) cfg.pack_dir = pack;
         cfg.native_gguf = get_arg_flag(*args, "--native");
         cfg.ple_gguf = get_arg_flag(*args, "--ple-gguf");
         cfg.expert_cache = get_arg_flag(*args, "--expert-cache");
+        cfg.expert_profile = get_arg_flag(*args, "--expert-profile");
+        cfg.mtp_spec = get_arg_flag(*args, "--mtp");
         cfg.loop_adapter = get_arg_flag(*args, "--loop-adapter");
         if (!cfg.loop_adapter.empty()) {
             const std::string lm = get_arg_flag(*args, "--loop-mode");
@@ -210,9 +227,11 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     }
 
     cfg.vision_model.clear();
+    cfg.vision_mmproj.clear();
     if (auto* vis = doc.find("vision"); vis && vis->is_object()) {
         if (auto* ve = vis->find("exe")) cfg.vision_exe = ve->as_string(cfg.vision_exe);
         if (auto* vm = vis->find("model")) cfg.vision_model = vm->as_string("");
+        if (auto* vmm = vis->find("mmproj")) cfg.vision_mmproj = vmm->as_string("");
     }
 
     // R3 Language Guard (default OFF)
@@ -294,6 +313,22 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     if (!cfg.expert_cache.empty()) {
         set_arg_flag(*args, "--expert-cache", cfg.expert_cache);
     }
+    if (!cfg.expert_profile.empty()) {
+        set_arg_flag(*args, "--expert-profile", cfg.expert_profile);
+    } else if (cfg.expert_profile_cleared) {
+        remove_arg_flag(*args, "--expert-profile");
+    }
+    if (!cfg.mtp_spec.empty()) {
+        set_arg_flag(*args, "--mtp", cfg.mtp_spec);
+    }
+    if (!cfg.expert_profile_save.empty()) {
+        doc.set("expert_profile_save", JsonValue::make_string(cfg.expert_profile_save));
+    } else if (cfg.expert_profile_save_cleared) {
+        doc.erase("expert_profile_save");
+    }
+    if (!cfg.conversation_save.empty()) {
+        doc.set("conversation_save", JsonValue::make_string(cfg.conversation_save));
+    }
     if (cfg.max_context > 0) {
         set_arg_flag(*args, "--max-context", std::to_string(cfg.max_context));
     }
@@ -320,6 +355,7 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     if (auto* vis = doc.find_mut("vision"); vis && vis->is_object()) {
         if (!cfg.vision_exe.empty()) vis->set("exe", JsonValue::make_string(cfg.vision_exe));
         if (!cfg.vision_model.empty()) vis->set("model", JsonValue::make_string(cfg.vision_model));
+        if (!cfg.vision_mmproj.empty()) vis->set("mmproj", JsonValue::make_string(cfg.vision_mmproj));
     }
 
     // R3 Language Guard (preserve penalty / exemption keys if already present)
@@ -696,6 +732,102 @@ inline fs::path default_user_config_path(const fs::path& root) {
     return (root / L"config" / L"architec-user.json").lexically_normal();
 }
 
+struct StartBatTargets {
+    std::string config_filename;  // e.g. "prod-architec-v180.json"
+    std::string serve_dir_name;   // e.g. "own-serve-v180"
+};
+
+// Inspect the highest-numbered START-HERE<N>.bat under root (when present) so the GUI launcher
+// prioritizes the exact active production config and own-serve-* directory over legacy temporary tags.
+inline StartBatTargets detect_latest_start_bat_targets(const fs::path& root) {
+    StartBatTargets out;
+    std::error_code ec;
+    if (!fs::is_directory(root, ec)) return out;
+    long long best_num = -1;
+    fs::path best_bat;
+    for (const auto& entry : fs::directory_iterator(root, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string low = to_lower_ascii(wide_to_utf8(entry.path().filename().wstring()));
+        if (low.rfind("start-here", 0) != 0 || low.size() < 15 || low.substr(low.size() - 4) != ".bat") continue;
+        const std::string mid = low.substr(10, low.size() - 14);
+        if (mid.empty()) continue;
+        bool all_digits = true;
+        long long num = 0;
+        for (char c : mid) {
+            if (c < '0' || c > '9') { all_digits = false; break; }
+            num = num * 10 + (c - '0');
+            if (num > 1000000000LL) num = 1000000000LL;
+        }
+        if (all_digits && num > best_num) {
+            best_num = num;
+            best_bat = entry.path();
+        }
+    }
+    if (best_bat.empty()) return out;
+    std::ifstream ifs(best_bat, std::ios::binary);
+    if (!ifs) return out;
+    const std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::string low = to_lower_ascii(body);
+
+    // Extract config\<name>.json referenced after --config (fallback: first config\prod-architec-*.json)
+    auto extract_cfg = [&](size_t from) -> std::string {
+        const size_t cpos = low.find("config\\", from);
+        if (cpos == std::string::npos) return {};
+        const size_t nstart = cpos + 7;
+        const size_t jpos = low.find(".json", nstart);
+        if (jpos == std::string::npos || jpos - nstart > 128) return {};
+        const std::string cand = body.substr(nstart, (jpos + 5) - nstart);
+        if (cand.find_first_of("\\/\"' \t\r\n") != std::string::npos) return {};
+        return cand;
+    };
+    const size_t flag_pos = low.find("--config");
+    if (flag_pos != std::string::npos) out.config_filename = extract_cfg(flag_pos);
+    if (out.config_filename.empty()) out.config_filename = extract_cfg(0);
+
+    // Extract own-serve-<tag> referenced before \own\serve\server.py
+    const size_t spos = low.find("own-serve-");
+    if (spos != std::string::npos) {
+        size_t end = spos;
+        while (end < body.size()) {
+            const char ch = body[end];
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                ch == '-' || ch == '_' || ch == '.') {
+                ++end;
+            } else {
+                break;
+            }
+        }
+        if (end > spos + 10) out.serve_dir_name = body.substr(spos, end - spos);
+    }
+    return out;
+}
+
+// Inspect a STRP v1 expert profile header (magic="STRP", version=1, n_layers, n_expert).
+inline bool inspect_expert_profile_dims(const fs::path& path, uint32_t& n_layers_out, uint32_t& n_expert_out) {
+    n_layers_out = 0;
+    n_expert_out = 0;
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return false;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    unsigned char hdr[16] = {};
+    if (!ifs.read(reinterpret_cast<char*>(hdr), 16)) return false;
+    if (hdr[0] != 'S' || hdr[1] != 'T' || hdr[2] != 'R' || hdr[3] != 'P') return false;
+    auto u32 = [&](size_t off) -> uint32_t {
+        return static_cast<uint32_t>(hdr[off]) |
+               (static_cast<uint32_t>(hdr[off + 1]) << 8) |
+               (static_cast<uint32_t>(hdr[off + 2]) << 16) |
+               (static_cast<uint32_t>(hdr[off + 3]) << 24);
+    };
+    const uint32_t ver = u32(4);
+    const uint32_t nl = u32(8);
+    const uint32_t ne = u32(12);
+    if (ver == 0 || ver > 16 || nl == 0 || nl > 1024 || ne == 0 || ne > 65536) return false;
+    n_layers_out = nl;
+    n_expert_out = ne;
+    return true;
+}
+
 // Enumerate candidate JSON config profiles under root/config/.
 inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
     std::vector<fs::path> out;
@@ -714,7 +846,11 @@ inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
             out.push_back(entry.path());
         }
     }
-    std::sort(out.begin(), out.end(), [](const fs::path& a, const fs::path& b) {
+    const std::wstring active_bat_cfg_low = [&]() -> std::wstring {
+        const auto bt = detect_latest_start_bat_targets(root);
+        return utf8_to_wide(to_lower_ascii(bt.config_filename));
+    }();
+    std::sort(out.begin(), out.end(), [&](const fs::path& a, const fs::path& b) {
         static const std::wstring kM = L"prod-architec-m";
         static const std::wstring kV = L"prod-architec-v";
         auto lower = [](const fs::path& p) {
@@ -798,29 +934,30 @@ inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
         };
         auto rank = [&](const std::wstring& n) -> int {
             if (n == L"architec-user.json") return 0;
+            if (!active_bat_cfg_low.empty() && n == active_bat_cfg_low) return 1;
             const VKey vk = parse_v(n);
             if (vk.valid) {
                 // v1.1.1+ (e.g. prod-architec-v111.json) ranks above m33..m69; legacy v110 stays below m33a.
-                return vk.ge_111() ? 1 : 3;
+                return vk.ge_111() ? 2 : 4;
             }
             const long long num = mnum(n);
-            if (num >= 33 && num <= 69) return 2;
-            if (num >= 10 && num <= 32) return 4;
-            if (num >= 0) return 5;
-            if (n.compare(0, 14, L"prod-architec-") == 0) return 5;
-            if (n == L"prod-architec.json") return 6;
-            if (n == L"architec.json") return 7;
-            if (n == L"architec.example.json") return 9;
-            return 8;
+            if (num >= 33 && num <= 69) return 3;
+            if (num >= 10 && num <= 32) return 5;
+            if (num >= 0) return 6;
+            if (n.compare(0, 14, L"prod-architec-") == 0) return 6;
+            if (n == L"prod-architec.json") return 7;
+            if (n == L"architec.json") return 8;
+            if (n == L"architec.example.json") return 10;
+            return 9;
         };
         const std::wstring la = lower(a), lb = lower(b);
         const int ra = rank(la), rb = rank(lb);
         if (ra != rb) return ra < rb;
-        if (ra == 1 || ra == 3) {
+        if (ra == 2 || ra == 4) {
             const VKey va = parse_v(la), vb = parse_v(lb);
             if (!(va == vb)) return va > vb;
         }
-        if (ra == 2 || ra == 4) {
+        if (ra == 3 || ra == 5) {
             const long long na = mnum(la), nb = mnum(lb);
             if (na != nb) return na > nb;
         }
@@ -1824,7 +1961,70 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             changed = true;
             if (notes_out) notes_out->push_back("--expert-cache -> auto");
         }
-        if (inferred.rfind("architec-qwen4-35b-a3b", 0) == 0) {
+        const bool is_q4_pack =
+            (classify_model_pack(pdir, cfg.native_gguf).kind == ModelPackKind::Qwen4_35B) ||
+            (inferred.rfind("architec-qwen4-35b-a3b", 0) == 0);
+        const fs::path base_dir = [&]() {
+            if (cfg.cwd.empty()) return root;
+            fs::path b(utf8_to_wide(cfg.cwd));
+            return b.is_absolute() ? b : (root / b);
+        }();
+        auto resolve_cfg_path = [&](const std::string& p_u8) -> fs::path {
+            if (p_u8.empty()) return {};
+            fs::path fp(utf8_to_wide(p_u8));
+            return fp.is_absolute() ? fp : (base_dir / fp).lexically_normal();
+        };
+        auto find_mmproj = [&](bool want_q4) -> fs::path {
+            std::vector<fs::path> vdirs;
+            if (!cfg.vision_mmproj.empty()) {
+                fs::path cur = resolve_cfg_path(cfg.vision_mmproj);
+                if (cur.has_parent_path()) vdirs.push_back(cur.parent_path());
+            }
+            if (!models_root.empty()) vdirs.push_back(models_root / L"vision");
+            vdirs.push_back(base_dir / L"models" / L"vision");
+            vdirs.push_back(root / L"models" / L"vision");
+            fs::path fallback;
+            for (const auto& vd : vdirs) {
+                if (!fs::is_directory(vd, ec)) continue;
+                for (const auto& e : fs::directory_iterator(vd, ec)) {
+                    if (!e.is_regular_file(ec)) continue;
+                    const std::string fn = to_lower_ascii(wide_to_utf8(e.path().filename().wstring()));
+                    if (fn.rfind("mmproj", 0) != 0 || fn.size() < 6 || fn.substr(fn.size() - 5) != ".gguf") continue;
+                    const bool has_q4 = (fn.find("qwen4") != std::string::npos);
+                    if (want_q4 != has_q4) continue;
+                    if (fn.find("q8_0") != std::string::npos) return e.path().lexically_normal();
+                    if (fallback.empty()) fallback = e.path().lexically_normal();
+                }
+            }
+            return fallback;
+        };
+        auto find_expert_profile = [&](uint32_t want_layers, uint32_t want_experts,
+                                       const std::vector<std::wstring>& names) -> fs::path {
+            std::vector<fs::path> ddirs;
+            if (!cfg.expert_profile.empty()) {
+                fs::path cur = resolve_cfg_path(cfg.expert_profile);
+                if (cur.has_parent_path()) ddirs.push_back(cur.parent_path());
+            }
+            if (!cfg.expert_profile_save.empty()) {
+                fs::path cur = resolve_cfg_path(cfg.expert_profile_save);
+                if (cur.has_parent_path()) ddirs.push_back(cur.parent_path());
+            }
+            ddirs.push_back(base_dir / L"data");
+            ddirs.push_back(root / L"data");
+            for (const auto& dd : ddirs) {
+                if (!fs::is_directory(dd, ec)) continue;
+                for (const auto& nm : names) {
+                    fs::path cand = (dd / nm).lexically_normal();
+                    uint32_t nl = 0, ne = 0;
+                    if (inspect_expert_profile_dims(cand, nl, ne) && nl == want_layers && ne == want_experts) {
+                        return cand;
+                    }
+                }
+            }
+            return {};
+        };
+
+        if (is_q4_pack) {
             if (cfg.cvec_layer_end > 39) {
                 cfg.cvec_layer_end = 36;
                 changed = true;
@@ -1840,6 +2040,75 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                         changed = true;
                         if (notes_out) notes_out->push_back("exe -> " + cfg.exe);
                     }
+                }
+            }
+            // Synchronize --expert-profile (40x256) so Qwen3.8 (48x512) profiles never crash architec-q4.exe
+            if (!cfg.expert_profile.empty()) {
+                const fs::path cur_ep = resolve_cfg_path(cfg.expert_profile);
+                uint32_t nl = 0, ne = 0;
+                const bool has_hdr = inspect_expert_profile_dims(cur_ep, nl, ne);
+                const std::string ep_low = to_lower_ascii(cfg.expert_profile);
+                const bool ep_mismatch = has_hdr ? (nl != 40 || ne != 256)
+                                                 : (ep_low.find("qwen4") == std::string::npos);
+                if (ep_mismatch) {
+                    fs::path q4_ep = find_expert_profile(40, 256, {
+                        L"expert-profile-qwen4-35b-a3b-learned.bin",
+                        L"expert-profile-qwen4-35b-a3b.bin",
+                        L"expert-profile-qwen4-35b-a3b-w7-calibrated.bin",
+                    });
+                    if (!q4_ep.empty()) {
+                        cfg.expert_profile = wide_to_utf8(q4_ep.wstring());
+                        cfg.expert_profile_cleared = false;
+                        changed = true;
+                        if (notes_out) notes_out->push_back("--expert-profile -> " + cfg.expert_profile);
+                    } else {
+                        cfg.expert_profile.clear();
+                        cfg.expert_profile_cleared = true;
+                        changed = true;
+                        if (notes_out) notes_out->push_back("--expert-profile -> (cleared for Qwen4)");
+                    }
+                }
+            }
+            // Isolate expert_profile_save (server.py prefers existing expert_profile_save over --expert-profile!)
+            if (!cfg.expert_profile_save.empty()) {
+                const fs::path cur_eps = resolve_cfg_path(cfg.expert_profile_save);
+                uint32_t nl = 0, ne = 0;
+                const bool has_hdr = inspect_expert_profile_dims(cur_eps, nl, ne);
+                const std::string eps_low = to_lower_ascii(cfg.expert_profile_save);
+                const bool eps_mismatch = has_hdr ? (nl != 40 || ne != 256)
+                                                  : (eps_low.find("qwen4") == std::string::npos);
+                if (eps_mismatch) {
+                    fs::path parent = cur_eps.has_parent_path() ? cur_eps.parent_path() : (base_dir / L"data");
+                    cfg.expert_profile_save = wide_to_utf8((parent / L"expert-profile-qwen4-35b-a3b-learned.bin").lexically_normal().wstring());
+                    cfg.expert_profile_save_cleared = false;
+                    changed = true;
+                    if (notes_out) notes_out->push_back("expert_profile_save -> " + cfg.expert_profile_save);
+                }
+            }
+            // Isolate conversation_save for Qwen4
+            if (!cfg.conversation_save.empty() && to_lower_ascii(cfg.conversation_save).find("qwen4") == std::string::npos) {
+                fs::path cur_cs = resolve_cfg_path(cfg.conversation_save);
+                fs::path parent = cur_cs.has_parent_path() ? cur_cs.parent_path() : (base_dir / L"data");
+                cfg.conversation_save = wide_to_utf8((parent / L"conv-sessions-qwen4-35b-a3b").lexically_normal().wstring());
+                changed = true;
+                if (notes_out) notes_out->push_back("conversation_save -> " + cfg.conversation_save);
+            }
+            // Qwen4 uses embedded blk.40 MTP (--mtp auto), not Qwen3.8 external models/mtp/rt directory
+            if (!cfg.mtp_spec.empty()) {
+                const std::string ml = to_lower_ascii(cfg.mtp_spec);
+                if (ml != "auto" && ml != "off" && ml != "none" && ml != "0") {
+                    cfg.mtp_spec = "auto";
+                    changed = true;
+                    if (notes_out) notes_out->push_back("--mtp -> auto (Qwen4 embedded MTP)");
+                }
+            }
+            // Synchronize vision.mmproj to Qwen4 2048d mmproj when available
+            if (!cfg.vision_mmproj.empty() && to_lower_ascii(cfg.vision_mmproj).find("qwen4") == std::string::npos) {
+                fs::path q4_mm = find_mmproj(true);
+                if (!q4_mm.empty()) {
+                    cfg.vision_mmproj = wide_to_utf8(q4_mm.wstring());
+                    changed = true;
+                    if (notes_out) notes_out->push_back("vision.mmproj -> " + cfg.vision_mmproj);
                 }
             }
         } else if (!inferred.empty()) {
@@ -1858,6 +2127,69 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                         changed = true;
                         if (notes_out) notes_out->push_back("exe -> " + cfg.exe);
                     }
+                }
+            }
+            // Restore Qwen3.8 (48x512) companion fields when switching back from a Qwen4 config
+            const bool is_ud4 = (inferred.rfind("architec-ud-iq4-xs", 0) == 0);
+            if (!cfg.expert_profile.empty()) {
+                const fs::path cur_ep = resolve_cfg_path(cfg.expert_profile);
+                uint32_t nl = 0, ne = 0;
+                const bool has_hdr = inspect_expert_profile_dims(cur_ep, nl, ne);
+                const bool ep_mismatch = has_hdr ? (nl != 48 || ne != 512)
+                                                 : (to_lower_ascii(cfg.expert_profile).find("qwen4") != std::string::npos);
+                if (ep_mismatch) {
+                    fs::path q3_ep = find_expert_profile(48, 512, is_ud4
+                        ? std::vector<std::wstring>{L"expert-profile-ud-iq4-xs-learned.bin", L"expert-profile.bin"}
+                        : std::vector<std::wstring>{L"expert-profile.bin", L"expert-profile-ud-iq4-xs-learned.bin"});
+                    if (!q3_ep.empty()) {
+                        cfg.expert_profile = wide_to_utf8(q3_ep.wstring());
+                        cfg.expert_profile_cleared = false;
+                        changed = true;
+                        if (notes_out) notes_out->push_back("--expert-profile -> " + cfg.expert_profile);
+                    } else {
+                        cfg.expert_profile.clear();
+                        cfg.expert_profile_cleared = true;
+                        changed = true;
+                        if (notes_out) notes_out->push_back("--expert-profile -> (cleared for Qwen3.8)");
+                    }
+                }
+            }
+            if (!cfg.expert_profile_save.empty() && to_lower_ascii(cfg.expert_profile_save).find("qwen4") != std::string::npos) {
+                fs::path cur_eps = resolve_cfg_path(cfg.expert_profile_save);
+                fs::path parent = cur_eps.has_parent_path() ? cur_eps.parent_path() : (base_dir / L"data");
+                const std::wstring fn = is_ud4 ? L"expert-profile-ud-iq4-xs-learned.bin" : L"expert-profile-learned.bin";
+                cfg.expert_profile_save = wide_to_utf8((parent / fn).lexically_normal().wstring());
+                cfg.expert_profile_save_cleared = false;
+                changed = true;
+                if (notes_out) notes_out->push_back("expert_profile_save -> " + cfg.expert_profile_save);
+            }
+            if (!cfg.conversation_save.empty() && to_lower_ascii(cfg.conversation_save).find("qwen4") != std::string::npos) {
+                fs::path cur_cs = resolve_cfg_path(cfg.conversation_save);
+                fs::path parent = cur_cs.has_parent_path() ? cur_cs.parent_path() : (base_dir / L"data");
+                const std::wstring dn = is_ud4 ? L"conv-sessions-ud-iq4-xs" : L"conv-sessions";
+                cfg.conversation_save = wide_to_utf8((parent / dn).lexically_normal().wstring());
+                changed = true;
+                if (notes_out) notes_out->push_back("conversation_save -> " + cfg.conversation_save);
+            }
+            if (to_lower_ascii(cfg.mtp_spec) == "auto") {
+                for (const fs::path& cand : {
+                         models_root.empty() ? fs::path() : (models_root / L"mtp" / L"rt"),
+                         base_dir / L"models" / L"mtp" / L"rt",
+                         root / L"models" / L"mtp" / L"rt"}) {
+                    if (!cand.empty() && fs::is_directory(cand, ec)) {
+                        cfg.mtp_spec = wide_to_utf8(cand.lexically_normal().wstring());
+                        changed = true;
+                        if (notes_out) notes_out->push_back("--mtp -> " + cfg.mtp_spec);
+                        break;
+                    }
+                }
+            }
+            if (!cfg.vision_mmproj.empty() && to_lower_ascii(cfg.vision_mmproj).find("qwen4") != std::string::npos) {
+                fs::path q3_mm = find_mmproj(false);
+                if (!q3_mm.empty()) {
+                    cfg.vision_mmproj = wide_to_utf8(q3_mm.wstring());
+                    changed = true;
+                    if (notes_out) notes_out->push_back("vision.mmproj -> " + cfg.vision_mmproj);
                 }
             }
         }
