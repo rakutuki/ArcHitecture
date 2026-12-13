@@ -50,6 +50,7 @@
 #include "runtime/serve_protocol_b70.hpp"
 #include "runtime/serve_loop_b70.hpp"
 #include "runtime/cli_options_b70.hpp"
+#include "runtime/cvec_tap_b70.hpp"
 #include "runtime/adapt_tier_b70.hpp"
 #include "runtime/batch_scheduler_b70.hpp"
 #include "runtime/conv_checkpoint_b70.hpp"
@@ -366,6 +367,14 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         o.prefill_chunk = 2048;
+    }
+    const bool cvec_tap_mode = !o.cvec_tap_in.empty() || !o.cvec_tap_out.empty();
+    if (cvec_tap_mode) {
+        std::string tap_err;
+        if (!archi_own::cvec_tap_b70::apply_tap_mode_options(o, have_tokens, tap_err)) {
+            std::fprintf(stderr, "%s\n", tap_err.c_str());
+            return 2;
+        }
     }
     if (!have_tokens && o.serve) {   // plan v0.3 P8: requests bring their own tokens
         o.tokens = {248045};

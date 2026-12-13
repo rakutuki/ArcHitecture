@@ -389,6 +389,9 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// Wave 9 Stage W9-1b: self-calibrated control-vector prefill residual tap batch mode (ACVI in -> ACVT out).
+    std::string cvec_tap_in;               ///< --cvec-tap-in PATH (ACVI tokenized prompt batch)
+    std::string cvec_tap_out;              ///< --cvec-tap-out PATH (ACVT layer residual + probe output)
 };
 
 inline void print_usage(std::FILE* out = stderr) {
@@ -526,6 +529,8 @@ inline void print_usage(std::FILE* out = stderr) {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|shared|single:L  per-layer directions (default), shared first layer, or layer L\n"
+                 "  --cvec-tap-in PATH   Wave 9: ACVI tokenized prompt batch for self-calibrated control-vector tapping\n"
+                 "  --cvec-tap-out PATH  Wave 9: ACVT output file (last-token residuals per layer + greedy probes)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -918,7 +923,7 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
         else if (a == "--spec-corrupt") o.spec_corrupt = (int) std::strtol(next("--spec-corrupt"), nullptr, 10);
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
-        else if (a == "--mtp") o.mtp = next("--mtp");
+        else if (a == "--mtp") { o.mtp = next("--mtp"); if (o.mtp == "off" || o.mtp == "none") o.mtp.clear(); }
         else if (a == "--mtp-window") o.mtp_window = std::strtoll(next("--mtp-window"), nullptr, 10);
         else if (a == "--pcie-frac") o.pcie_frac = std::strtod(next("--pcie-frac"), nullptr);
         else if (a == "--adapt-every") {
@@ -1033,6 +1038,8 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             else if (d.rfind("single:", 0) == 0) o.cvec_single = (int) std::strtol(d.c_str() + 7, nullptr, 10);
             else return fail("--cvec-dir: per-layer, shared, or single:L, got '" + d + "'");
         }
+        else if (a == "--cvec-tap-in") { o.cvec_tap_in = next("--cvec-tap-in"); if (missing) return missing_error(); }
+        else if (a == "--cvec-tap-out") { o.cvec_tap_out = next("--cvec-tap-out"); if (missing) return missing_error(); }
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             const char* v = next("--eos-ids");
