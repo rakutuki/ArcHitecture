@@ -90,7 +90,7 @@ struct SamplingSpec {
     std::string bias_groups;              // Phase 26 (R3): "ja_zh[:pen],ja_ko,..."
     std::string bias_ctx_pen;             // Wave 3b-2: context penalty "default" | <float> | "off" (empty: off)
     std::string bias_allow;               // Phase 26 (R3): conversation whitelist id ranges
-    std::string bias_phase;               // Phase 26 (R3): "always" | "after_think"
+    std::string bias_phase;               // Phase 26 (R3): "always" | "after_think" | "think_lite"
     int bias_code_exempt = 1;             // Phase 26 (R3): 0|1 exempt ``` code blocks
     int bias_relax_run = 3;               // Phase 26 (R3): consecutive hit auto-relax (0 = off)
     float cvec_scale = 1.0f;              // Phase 27 (R2): reserved continuous control-vector scale
@@ -375,7 +375,7 @@ struct InfoFields {
     int conversation_cache_slots = 0;
     long long conversation_cache_min_free_mib = 0, conversation_cache_min_tokens = 0, tail_role_token = 0;
     int vram_elastic = 0, batch_slots = 0, batch_groups = 0, slot_cache = 0;
-    int rt_ctl = 1, bias_def = 1, bias_ctx = 1, cvec_loaded = 0;
+    int rt_ctl = 1, bias_def = 1, bias_ctx = 1, bias_think_lite = 1, cvec_loaded = 0;
     const char* experts_ram = "";
     const char* igc_workaround = "";
     const char* engine = "";
@@ -391,13 +391,13 @@ inline std::string format_info(const InfoFields& f) {
                        "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                        "spec_min_p=%.2f spec_window=%s conversation_cache_mib=%lld conversation_cache_slots=%d "
                        "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld tail_role_token=%lld "
-                       "vram_elastic=%d batch_slots=%d batch_groups=%d slot_cache=%d rt_ctl=%d bias_def=%d bias_ctx=%d cvec_loaded=%d "
+                       "vram_elastic=%d batch_slots=%d batch_groups=%d slot_cache=%d rt_ctl=%d bias_def=%d bias_ctx=%d bias_think_lite=%d cvec_loaded=%d "
                        "experts_ram=%s igc_workaround=%s engine=%s mtp=%s batch_mtp=%d top_nsigma=%d\n",
                        f.context, f.kv, f.kv_resident, f.expert_slots, f.expert_cache_mib, f.spec, f.mtp_max, f.lookup,
                        f.vram_free_mib, f.cvec, f.arena_mib, f.pool_workers, f.pcie_frac, f.spec_min_p, f.spec_window,
                        f.conversation_cache_mib, f.conversation_cache_slots, f.conversation_cache_min_free_mib,
                        f.conversation_cache_min_tokens, f.tail_role_token, f.vram_elastic, f.batch_slots, f.batch_groups,
-                       f.slot_cache, f.rt_ctl, f.bias_def, f.bias_ctx, f.cvec_loaded, f.experts_ram, f.igc_workaround, f.engine, f.mtp,
+                       f.slot_cache, f.rt_ctl, f.bias_def, f.bias_ctx, f.bias_think_lite, f.cvec_loaded, f.experts_ram, f.igc_workaround, f.engine, f.mtp,
                        f.batch_mtp, f.top_nsigma);
     // Wave 5b: appended only while the loop is on, so the line stays byte-identical to stock when it is off.
     if (f.loop_mode != nullptr && std::strcmp(f.loop_mode, "off") != 0) {

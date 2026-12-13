@@ -25,6 +25,7 @@ namespace archi_own::lang_guard {
 enum class BiasPhase : uint8_t {
     Always     = 0,
     AfterThink = 1,
+    ThinkLite  = 2,  // AQ-1c: inside <think> the lexical bias runs at half strength (ctx bias stays off); full after </think>
 };
 
 struct BiasGroup {
@@ -161,6 +162,7 @@ inline bool parse_id_ranges(std::string_view spec, int64_t n_vocab, std::vector<
 inline BiasPhase parse_bias_phase(std::string_view s) {
     s = detail::trim(s);
     if (s == "after_think") return BiasPhase::AfterThink;
+    if (s == "think_lite") return BiasPhase::ThinkLite;
     return BiasPhase::Always;
 }
 
@@ -484,7 +486,8 @@ public:
         meta_ = &meta;
         bias_ = active_bias;
         phase_ = phase;
-        in_think_ = active_req_ && (phase == BiasPhase::AfterThink) && (meta.think_end_id >= 0);
+        in_think_ = active_req_ && (phase == BiasPhase::AfterThink || phase == BiasPhase::ThinkLite) &&
+                    (meta.think_end_id >= 0);
         in_code_block_ = false;
         code_exempt_ = code_exempt;
         backtick_run_ = 0;
@@ -498,7 +501,7 @@ public:
 
         if (!in_think_ && meta_->think_start_id >= 0 && tok == meta_->think_start_id) {
             // <think> re-entry: suspended until the next </think> (only for requests that began in AfterThink mode).
-            if (phase_ == BiasPhase::AfterThink && meta_->think_end_id >= 0) {
+            if ((phase_ == BiasPhase::AfterThink || phase_ == BiasPhase::ThinkLite) && meta_->think_end_id >= 0) {
                 in_think_ = true;
                 backtick_run_ = 0;
                 guard_hit_run_ = 0;
@@ -569,7 +572,9 @@ public:
     int guard_hit_run() const { return guard_hit_run_; }
 
     float active_scale() const {
-        return (active_req_ && !in_think_ && !in_code_block_ && !auto_relaxed_) ? 1.0f : 0.0f;
+        if (!active_req_ || in_code_block_ || auto_relaxed_) return 0.0f;
+        if (in_think_) return (phase_ == BiasPhase::ThinkLite) ? 0.5f : 0.0f;
+        return 1.0f;
     }
 
     bool ctx_active() const {

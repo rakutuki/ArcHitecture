@@ -1583,3 +1583,13 @@ def test_prepare_model_uma_64k_preset_and_ephemeral_mode(tmp_path):
     w_args = written["args"]
     assert w_args[w_args.index("--max-context") + 1] == "65536"
     assert "--ephemeral" in w_args
+
+def test_make_config_qwen4_lang_guard_and_top_nsigma_defaults(tmp_path):
+    r = str(tmp_path)
+    for m in (Q4, "qwen4-35b-a3b-iq4-xs"):
+        cfg = pm.make_config(r, True, m)
+        assert cfg["lang_guard"] == {"enabled": True, "mode": "auto", "relax_consecutive_hits": 0}, m
+        assert cfg["top_nsigma"] == 1.2, m
+    for m in ("ud-iq4-xs", "iq3-s", "gyro-m"):
+        cfg = pm.make_config(r, True, m)
+        assert "lang_guard" not in cfg and "top_nsigma" not in cfg, m

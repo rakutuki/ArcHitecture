@@ -3,6 +3,32 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.9.0] - 2026-12-13
+
+Japanese **Language Guard v2** for `Qwen4-35B-A3B` profiles (`ArcHitecture-F`, `ArcHitecture-F-loop`, `ArcHitecture-S`), targeting camouflaged cross-lingual leakage (JIS-internal Chinese variants, Chinese-only lexicon and onomatopoeia, space-prefixed English function words, Hangul UTF-8 fragments, topical-mention false guard releases, and `<think>` cross-lingual drift) with zero model weight edits and zero extra resident GPU VRAM.
+
+The `Qwen3.8-Flash-Next` mainline (`engine/`, `include/`, `own/{kernels,runtime,weights,memory}/`, `archi_kernels_cpu`) and Q4 GPU kernels (`own/q4/kernels/`) remain **0-line modified**, preserving byte-identical embedded SPIR-V images on both `architec.exe` (`92 images / 13,315,068 B / 2,453 entries / ContractionOff 13/275`) and `architec-q4.exe` (`96 images / 13,413,756 B / 2,477 entries / ContractionOff 13/275`).
+
+### Added
+- **Language Guard v2 vocabulary lexicon (`own/serve/qwenese_lexicon.py`, `own/serve/lang_guard.py`)**:
+  - Pure-stdlib static classification tables verified for zero false positives against modern Japanese corpora and common shared Japanese-Chinese vocabulary: JIS-internal Chinese variants (`ja_zh_variant`, including JIS X 0213 level-4 simplified variant `肤`), Chinese-only lexicon and onomatopoeia (`ja_zh_lex`), Hangul-exclusive UTF-8 leading 2-byte fragments (`0xEA 0xB0..0xED 0x9E`), kana+ASCII chimeras (`ja_chimera`), and space-prefixed English function words after Japanese text (`ctx_bias_mask`).
+  - Retains the `-5.0` soft-penalty design in `auto` mode so linguistic explanations and classical quotes remain natural (strict suppression remains available via `ja-hard`), with independent Kill-Switch `ARCHI_LANG_GUARD_V2_LEX=0`.
+- **Think-Lite Guard inside `<think>` (`own/q4/runtime/lang_guard_b70.hpp`, `own/q4/runtime/serve_protocol_b70.hpp`, `own/serve/lang_guard.py`)**:
+  - Adds `BiasPhase::ThinkLite` (`INFO bias_think_lite=1`): applies half-strength (`0.5x`) static foreign penalties inside `<think>` blocks while keeping `ctx_bias` (`0.0f` for English, math, and code) completely free, transitioning to full `1.0x` after `</think>` to prevent Chinese reasoning drift from leaking into Japanese answers (Kill-Switch `ARCHI_LANG_GUARD_THINK_LITE=0`).
+
+### Changed
+- **Qwen4 out-of-the-box defaults & strict output-intent detection (`tools/prepare_model.py`, `own/serve/lang_guard.py`, `own/serve/server.py`, `own/launcher/launcher_config.hpp`)**:
+  - `prepare_model.py` now emits `"lang_guard": {"enabled": true, "mode": "auto", "relax_consecutive_hits": 0}` and `"top_nsigma": 1.2` by default for `Qwen4-35B-A3B` profiles (`ArcHitecture-H` / `L` defaults remain unchanged).
+  - GUI launcher synchronizes `top_nsigma=1.2` and `relax_consecutive_hits=0` when Language Guard is enabled on `Qwen4` profiles.
+  - Tightened `detect_output_intent()` so mentioning foreign languages as a topic in Japanese prompts no longer triggers full guard release (`0/30` false releases), while explicit translation and foreign-language output requests still auto-release (`27/27`).
+  - Changed default `relax_consecutive_hits` from `3` to `0` so mid-answer quotes do not permanently disable the guard for the remainder of a response.
+  - `ARCHI_TOP_NSIGMA<=0` now acts as a Kill-Switch overriding config `"top_nsigma"` when CLI `--top-nsigma` is not explicitly passed.
+- Bumped `ARCHI_CORE_VERSION` to `architec-core-1.9.0` and Q4 engine version to `architec-q4-1.9.0` (`architec-vision.exe` and `architec-launcher.exe` retain their `1.3.0` embedded version strings).
+
+### Fixed
+- **Built-in ChatML fallback for Qwen4 when `jinja2` is absent (`own/serve/chat_codec.py`)**:
+  - Detects Qwen4 chat templates even without `jinja2` and emits `<think></think>` (merging `Reasoning effort is set to <effort>.` with any leading `system` message and tool specs into a single `system` block) for non-thinking requests, eliminating English thinking leaks on minimal Python environments while keeping Qwen3.8 and `tokenizer_dir=None` fallback output byte-identical.
+
 ## [1.8.1] - 2026-12-13
 
 Patch release fixing `Qwen4-35B-A3B` startup from the native Win32 GUI launcher (`architec-launcher.exe`) on multi-version installations where `Qwen3.8-Flash-Next` learned expert profiles or legacy versioned configs coexist.

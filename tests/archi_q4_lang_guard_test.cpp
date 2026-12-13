@@ -263,6 +263,40 @@ void test_tracker_ctx() {
     zero.reset_inactive();
     CHECK(!zero.active_request() && zero.active_ctx_scale() == 0.0f);
 
+    // AQ-1c: ThinkLite - half-strength lexical bias inside <think>, ctx bias off, full after </think>
+    CHECK(lg::parse_bias_phase("think_lite") == lg::BiasPhase::ThinkLite);
+    CHECK(lg::parse_bias_phase(" think_lite ") == lg::BiasPhase::ThinkLite);
+    CHECK(lg::parse_bias_phase("after_think") == lg::BiasPhase::AfterThink);
+    CHECK(lg::parse_bias_phase("bogus") == lg::BiasPhase::Always);
+    {
+        lg::LangGuardPhaseTracker tl;
+        tl.reset(meta, lg::BiasPhase::ThinkLite, true, 0, &bias, true, -3.0f);
+        CHECK(tl.in_think() && tl.active_scale() == 0.5f && !tl.ctx_active() && tl.active_ctx_scale() == 0.0f);
+        tl.on_token(100);   // inside <think>: unchanged
+        CHECK(tl.in_think() && tl.active_scale() == 0.5f && tl.active_ctx_scale() == 0.0f);
+        tl.on_token(3);     // </think>
+        CHECK(!tl.in_think() && tl.active_scale() == 1.0f && tl.ctx_active() && tl.active_ctx_scale() == -3.0f);
+        tl.on_token(2);     // <think> re-entry
+        CHECK(tl.in_think() && tl.active_scale() == 0.5f && !tl.ctx_active() && tl.active_ctx_scale() == 0.0f);
+        tl.on_token(3);
+        CHECK(!tl.in_think() && tl.active_scale() == 1.0f);
+        tl.on_token(50);    // code fence opens
+        CHECK(tl.in_code_block() && tl.active_scale() == 0.0f && tl.active_ctx_scale() == 0.0f);
+        tl.on_token(50);
+        CHECK(!tl.in_code_block() && tl.active_scale() == 1.0f);
+
+        // guard-bias-only request (no ctx) behaves the same for the lexical scale
+        lg::LangGuardPhaseTracker tl2;
+        tl2.reset(meta, lg::BiasPhase::ThinkLite, true, 0, &bias);
+        CHECK(tl2.in_think() && tl2.active_scale() == 0.5f && !tl2.ctx_active());
+        // no think_end_id in the vocabulary: ThinkLite degrades to full-strength from the start
+        lg::BiasMeta nometa = meta;
+        nometa.think_end_id = -1;
+        lg::LangGuardPhaseTracker tl3;
+        tl3.reset(nometa, lg::BiasPhase::ThinkLite, true, 0, &bias);
+        CHECK(!tl3.in_think() && tl3.active_scale() == 1.0f);
+    }
+
     // prev-JA mask over MTP-style windows
     lg::LangGuardPhaseTracker m;
     m.reset(meta, lg::BiasPhase::Always, true, 3, nullptr, true, -3.0f);
@@ -305,9 +339,9 @@ void test_protocol_q4() {
         sp::InfoFields f;
         f.context = 262144; f.kv = "int8"; f.cvec = "none"; f.spec_window = "auto";
         f.experts_ram = "arena"; f.igc_workaround = "none"; f.engine = "architec-q4-test";
-        CHECK(f.bias_ctx == 1);
+        CHECK(f.bias_ctx == 1 && f.bias_think_lite == 1);
         const std::string info = sp::format_info(f);
-        CHECK(info.find(" rt_ctl=1 bias_def=1 bias_ctx=1 cvec_loaded=0 ") != std::string::npos);
+        CHECK(info.find(" rt_ctl=1 bias_def=1 bias_ctx=1 bias_think_lite=1 cvec_loaded=0 ") != std::string::npos);
         f.bias_ctx = 0;
         CHECK(sp::format_info(f).find(" bias_def=1 bias_ctx=0 ") != std::string::npos);
     }

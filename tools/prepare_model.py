@@ -883,6 +883,13 @@ def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gp
             "default_scale": 1.0,
         },
     }
+    if spec["engine_family"] == "qwen4-35b-a3b":
+        cfg["lang_guard"] = {
+            "enabled": True,
+            "mode": "auto",
+            "relax_consecutive_hits": 0,
+        }
+        cfg["top_nsigma"] = 1.2
     if ephemeral:
         cfg["ephemeral"] = True
         cfg["log"] = None

@@ -214,6 +214,17 @@ class TestCodec(unittest.TestCase):
     def test_template_and_sampling(self):
         t = cc.ChatTemplateWrapper(None).render([{"role": "user", "content": "hi"}], None, True, True)
         self.assertTrue(t.endswith("assistant\n<think>\n"))
+        # Regression: Qwen4 effort_header + leading system message merges into a single system block (with and without tools).
+        msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "hi"}]
+        out_no_tools = cc.ChatTemplateWrapper._chatml(msgs, None, True, False, empty_think="<think></think>", effort_header="off")
+        self.assertEqual(out_no_tools.count(cc.IM_START + "system\n"), 1)
+        self.assertTrue(out_no_tools.startswith(cc.IM_START + "system\nReasoning effort is set to off.\n\nYou are helpful." + cc.IM_END + "\n"))
+        self.assertTrue(out_no_tools.endswith(cc.IM_START + "assistant\n<think></think>"))
+        tools = [{"type": "function", "function": {"name": "ping", "description": "d", "parameters": {"type": "object"}}}]
+        out_tools = cc.ChatTemplateWrapper._chatml(msgs, tools, True, False, empty_think="<think></think>", effort_header="off")
+        self.assertEqual(out_tools.count(cc.IM_START + "system\n"), 1)
+        self.assertTrue(out_tools.startswith(cc.IM_START + "system\nReasoning effort is set to off.\n\nYou are helpful.\n\n# Tools\n"))
+        self.assertTrue(out_tools.endswith(cc.IM_START + "assistant\n<think></think>"))
         self.assertEqual(sampling_keys({"temperature": 0.7, "top_k": 0, "repetition_penalty": 1.1, "seed": 5,
                                         "architec_checkpoint": False}),
                          " temperature=0.7 top_k=64 penalty_repeat=1.1 penalty_last_n=64 seed=5 ckpt=0")
@@ -1319,7 +1330,7 @@ def rd():
             q.put(line)
     q.put(None)
 threading.Thread(target=rd, daemon=True).start()
-print("INFO engine=architec-q4-1.8.0 expert_slots=16 spec_window=min-p", flush=True)
+print("INFO engine=architec-q4-1.9.0 expert_slots=16 spec_window=min-p", flush=True)
 print("READY %d stop" % ctx, flush=True)
 while True:
     line = q.get()

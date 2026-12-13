@@ -14,6 +14,7 @@ import re
 import sys
 import threading
 
+from . import qwenese_lexicon as qlex
 from .env_util import is_env_disabled
 
 DEFAULT_ZH_FUNC_WORDS = (
@@ -26,6 +27,9 @@ GROUP_HANGUL = "ja_ko"
 GROUP_ZH_FUNC = "ja_zh_func"
 GROUP_OTHER = "ja_other"
 GROUP_FFFD = "ja_fffd"
+GROUP_ZH_VARIANT = "ja_zh_variant"
+GROUP_ZH_LEX = "ja_zh_lex"
+GROUP_CHIMERA = "ja_chimera"
 
 MAX_ALLOW_IDS = 4096
 
@@ -41,6 +45,9 @@ HARD_PENALTIES = {
     "penalty_broken_fffd": -100.0,
     "penalty_zh_func": -6.0,
     "penalty_bare_lower_ascii": -4.5,
+    "penalty_zh_variant": -20.0,
+    "penalty_zh_lex": -8.0,
+    "penalty_chimera": -20.0,
 }
 
 # ---- output-intent detection (auto mode) -------------------------------------------------------
@@ -49,11 +56,21 @@ _L_KO = r"韓国語|朝鮮語|ハングル|한국어|한글|조선말"
 _L_OT = r"ロシア語|キリル(?:文字|語)?|ギリシャ語|アラビア語|タイ語|ヒンディー語|ヘブライ語"
 _L_ALL = "(?:%s|%s|%s)" % (_L_ZH, _L_KO, _L_OT)
 _LANG_SEP = r"(?:\s*(?:と|や|、|,|・|及び|および|か|または|もしくは)\s*)"
-_OUT_VERB = (r"(?:訳|翻訳|書い|書け|書き|答え|回答|返答|出力|説明|話し|言っ|挨拶|表現|変換|直し|作成|まとめ|作文|記述|使っ)")
+_PAR = r"(?:[（(][^）)\n]{0,24}[）)])?"
+_LANGS = r"(?P<langs>%s(?:%s%s)*)%s" % (_L_ALL, _LANG_SEP, _L_ALL, _PAR)
+_TAIL_NG = r"(?!ながら|てい|てあ|られ|れ|た)"
+# Only unambiguous output / translation intent releases the guard; topical mentions (":の表現", ":を使って",
+# ":で書かれた", ...) never do.
 _INTENT_RE = re.compile(
-    r"(?P<langs>%s(?:%s%s)*)(?:で|に|へ|の|を)?%s" % (_L_ALL, _LANG_SEP, _L_ALL, _OUT_VERB))
-_DE_RE = re.compile(r"(?P<langs>%s(?:%s%s)*)で(?!は|の|ある|す)" % (_L_ALL, _LANG_SEP, _L_ALL))
-_JA_ANSWER_RE = re.compile(r"日本語で(?:答え|回答|説明|解説|要約)")
+    _LANGS + r"(?:で(?:答え|回答|返答|出力|記述|書い|書け|話し|挨拶|訳|翻訳|作文)" + _TAIL_NG
+    + r"|(?:に|へ)(?:翻訳|訳|変換|直し)"
+    + r"|を(?:話し|言っ)て(?:み|くだ|くれ))")
+_DE_RE = re.compile(
+    _LANGS + r"で(?!は|の|ある|す|書かれ|表現され|使われ|言われ|呼ばれ|記され|綴られ|書い(?:た|てあ)"
+    r"|話し(?:ながら|てい)|表現し|説明され|説明し(?:にく|てい)|まとめ(?:られ|た))")
+_JA_ANSWER_RE = re.compile(
+    r"日本語で(?:答え|回答|説明|解説|要約|まとめ|書い|書き|述べ|紹介|整理|論じ|教え|わかりやすく|簡潔に|やさしく|丁寧)"
+    r"|日本語話者向けに")
 _ZH_EN_RE = re.compile(
     r"in\s+chinese|to\s+chinese|into\s+chinese|translate.*chinese|answer\s+in\s+chinese|reply\s+in\s+chinese",
     re.IGNORECASE)
@@ -63,13 +80,18 @@ _KO_EN_RE = re.compile(
 _OT_EN_RE = re.compile(
     r"(?:in|to|into)\s+(?:russian|greek|arabic|thai|hindi|hebrew)|translate.*(?:russian|greek|arabic|thai|hindi|hebrew)",
     re.IGNORECASE)
-_GENERIC_ORIG_RE = re.compile(r"原文で|原語で|現地語で")
+_GENERIC_ORIG_RE = re.compile(r"原文で|原語で|現地語で|原文(?:（[^）]{0,12}）)?のまま")
 _MULTI_RE = re.compile(r"多言語で")
 _L_LATIN = r"英語|フランス語|ドイツ語|スペイン語|イタリア語|ポルトガル語"
 _EN_RELEASE_RE = re.compile(
-    r"(?:%s)(?:で(?:答え|回答|返答|書い|書け|書き|訳|翻訳|説明|出力|まとめ|表現|作成|作文|挨拶|話し)|に(?:訳|翻訳|変換|直し)|を(?:話し|使っ))" % _L_LATIN
+    r"(?:%s)(?:で(?:(?!書か|れ)[^。！？\n、]){0,12}?(?:答え|回答|返答|書い|書け|訳|翻訳|出力|作成|作文|挨拶|話し)"
+    r"(?!ながら|られ|れ|てい|てあ|た)"
+    r"|に(?:訳|翻訳|変換|直し)|を話し(?=て(?:み|くだ|くれ)))" % _L_LATIN
     + r"|in\s+english|to\s+english|into\s+english|answer\s+in\s+english|reply\s+in\s+english|translate.*english",
     re.IGNORECASE)
+_TRANSLATE_TARGET_RE = re.compile(
+    r"(?:%s|%s)(?:に|へ)(?:翻訳|訳|変換|直し)|translate.*(?:to|into)\s+(?:chinese|korean|english|russian|greek|arabic|thai|hindi|hebrew)"
+    % (_L_ALL, _L_LATIN), re.IGNORECASE)
 _ZH_LANG_RE = re.compile(_L_ZH)
 _KO_LANG_RE = re.compile(_L_KO)
 _OT_LANG_RE = re.compile(_L_OT)
@@ -97,6 +119,26 @@ def env_default_mode(env=None):
     return v if v in _ENV_DEFAULT_MODES else None
 
 
+def is_v2_lex_disabled(env=None) -> bool:
+    """Kill-switch for the v2 vocabulary lexicon: ARCHI_LANG_GUARD_V2_LEX / ARCH_LANG_GUARD_V2_LEX = 0|false|off|no."""
+    src = os.environ if env is None else env
+    for key in ("ARCHI_LANG_GUARD_V2_LEX", "ARCH_LANG_GUARD_V2_LEX"):
+        v = src.get(key)
+        if v is not None:
+            return str(v).strip().lower() in _DISABLE_TOKENS
+    return False
+
+
+def is_think_lite_disabled(env=None) -> bool:
+    """Kill-switch for Think-Lite (half-strength guard inside <think>): ARCHI_LANG_GUARD_THINK_LITE / ARCH_LANG_GUARD_THINK_LITE = 0|false|off|no."""
+    src = os.environ if env is None else env
+    for key in ("ARCHI_LANG_GUARD_THINK_LITE", "ARCH_LANG_GUARD_THINK_LITE"):
+        v = src.get(key)
+        if v is not None:
+            return str(v).strip().lower() in _DISABLE_TOKENS
+    return False
+
+
 def is_debug_enabled(env=None) -> bool:
     src = os.environ if env is None else env
     for key in ("ARCHI_LANG_GUARD_DEBUG", "ARCH_LANG_GUARD_DEBUG"):
@@ -113,15 +155,13 @@ def detect_output_intent(text: str) -> dict:
     res = {"english": False, "zh": False, "ko": False, "other": False}
     if not text:
         return res
+    ja_answer = bool(_JA_ANSWER_RE.search(text))
+    if ja_answer and not _TRANSLATE_TARGET_RE.search(text):
+        return res   # "日本語で説明して" without an explicit translation target: topical mentions only
     if _EN_RELEASE_RE.search(text):
         res["english"] = True
-    for m in _INTENT_RE.finditer(text):
-        langs = m.group("langs")
-        res["zh"] |= bool(_ZH_LANG_RE.search(langs))
-        res["ko"] |= bool(_KO_LANG_RE.search(langs))
-        res["other"] |= bool(_OT_LANG_RE.search(langs))
-    if not _JA_ANSWER_RE.search(text):
-        for m in _DE_RE.finditer(text):
+    for rx in ((_INTENT_RE,) if ja_answer else (_INTENT_RE, _DE_RE)):
+        for m in rx.finditer(text):
             langs = m.group("langs")
             res["zh"] |= bool(_ZH_LANG_RE.search(langs))
             res["ko"] |= bool(_KO_LANG_RE.search(langs))
@@ -284,6 +324,13 @@ class VocabClassification:
         ends_ja_ids=(),
         char_to_other_tokens=None,
         other_token_chars=None,
+        zh_variant_ids=(),
+        zh_lex_ids=(),
+        hangul_fragment_ids=(),
+        chimera_ids=(),
+        space_en_func_ids=(),
+        ctx_bias_ids=None,
+        v2_lex_enabled: bool = False,
     ):
         self.non_jis_ids = sorted(set(non_jis_ids))
         self.hangul_ids = sorted(set(hangul_ids))
@@ -314,6 +361,24 @@ class VocabClassification:
         self.broken_fffd_ranges = compress_id_ranges(self.broken_fffd_ids)
         self.bare_lower_ascii_ranges = compress_id_ranges(self.bare_lower_ascii_ids)
         self.ends_ja_ranges = compress_id_ranges(self.ends_ja_ids)
+        self.zh_variant_ids = sorted(set(zh_variant_ids))
+        self.zh_lex_ids = sorted(set(zh_lex_ids))
+        self.hangul_fragment_ids = sorted(set(hangul_fragment_ids))
+        self.chimera_ids = sorted(set(chimera_ids))
+        self.space_en_func_ids = sorted(set(space_en_func_ids))
+        if ctx_bias_ids is None:
+            ctx_bias_ids = set(self.bare_lower_ascii_ids) | set(self.space_en_func_ids)
+        self.ctx_bias_ids = sorted(set(ctx_bias_ids))
+        self.v2_lex_enabled = bool(v2_lex_enabled)
+        self.zh_variant_ranges = compress_id_ranges(self.zh_variant_ids)
+        self.zh_lex_ranges = compress_id_ranges(self.zh_lex_ids)
+        self.chimera_ranges = compress_id_ranges(self.chimera_ids)
+        self.space_en_func_ranges = compress_id_ranges(self.space_en_func_ids)
+        self.ctx_bias_ranges = compress_id_ranges(self.ctx_bias_ids)
+        self._zh_variant_set = frozenset(self.zh_variant_ids)
+        self._zh_lex_set = frozenset(self.zh_lex_ids)
+        self._chimera_set = frozenset(self.chimera_ids)
+        self._space_en_set = frozenset(self.space_en_func_ids)
         self._bare_set = frozenset(self.bare_lower_ascii_ids)
         self._non_jis_set = frozenset(self.non_jis_ids)
         self._hangul_set = frozenset(self.hangul_ids)
@@ -332,6 +397,11 @@ class VocabClassification:
             "broken_fffd": len(self.broken_fffd_ids),
             "bare_lower_ascii": len(self.bare_lower_ascii_ids),
             "ends_ja": len(self.ends_ja_ids),
+            "zh_variant": len(self.zh_variant_ids),
+            "zh_lex": len(self.zh_lex_ids),
+            "hangul_fragments": len(self.hangul_fragment_ids),
+            "chimera": len(self.chimera_ids),
+            "space_en_func": len(self.space_en_func_ids),
         }
 
     @staticmethod
@@ -366,7 +436,7 @@ class VocabClassification:
         return res[:limit] if len(res) > limit else res
 
 
-def classify_tokenizer(tok, zh_func_words=DEFAULT_ZH_FUNC_WORDS) -> VocabClassification:
+def classify_tokenizer(tok, zh_func_words=DEFAULT_ZH_FUNC_WORDS, v2_lex: bool = True) -> VocabClassification:
     """Classify tokenizer vocabulary once using standard library codecs only."""
     raw_tok = _unwrap_tokenizer(tok)
     id_to_token = getattr(raw_tok, "id_to_token", None)
@@ -417,6 +487,11 @@ def classify_tokenizer(tok, zh_func_words=DEFAULT_ZH_FUNC_WORDS) -> VocabClassif
     ends_ja_ids = []
     char_to_other_tokens = {}
     other_token_chars = {}
+    zh_variant_ids = []
+    zh_lex_ids = []
+    hangul_fragment_ids = []
+    chimera_ids = []
+    space_en_func_ids = []
 
     for tid, tok_str in id_to_token.items():
         tid = int(tid)
@@ -428,7 +503,10 @@ def classify_tokenizer(tok, zh_func_words=DEFAULT_ZH_FUNC_WORDS) -> VocabClassif
         try:
             text = raw_bytes.decode("utf-8", errors="strict")
         except UnicodeDecodeError:
-            # Incomplete multi-byte UTF-8 fragment: MUST stay protected.
+            # Incomplete multi-byte UTF-8 fragment: stays protected unless it can only start a Hangul syllable.
+            if v2_lex and qlex.is_hangul_utf8_fragment(raw_bytes):
+                hangul_ids.append(tid)
+                hangul_fragment_ids.append(tid)
             continue
         if not text:
             continue
@@ -478,6 +556,17 @@ def classify_tokenizer(tok, zh_func_words=DEFAULT_ZH_FUNC_WORDS) -> VocabClassif
             if stripped in zh_func_set:
                 zh_func_ids.append(tid)
 
+        if (v2_lex and not zh_chars and not ko_chars and not other_chars
+                and "\ufffd" not in text):
+            if qlex.is_space_en_func_token(text):
+                space_en_func_ids.append(tid)
+            if qlex.is_kana_ascii_chimera(text):
+                chimera_ids.append(tid)
+            if qlex.is_ja_zh_variant_token(text):
+                zh_variant_ids.append(tid)
+            elif text.strip() not in zh_func_set and qlex.is_ja_zh_lex_token(text):
+                zh_lex_ids.append(tid)
+
     return VocabClassification(
         non_jis_ids=non_jis_ids,
         hangul_ids=hangul_ids,
@@ -497,6 +586,13 @@ def classify_tokenizer(tok, zh_func_words=DEFAULT_ZH_FUNC_WORDS) -> VocabClassif
         ends_ja_ids=ends_ja_ids,
         char_to_other_tokens=char_to_other_tokens,
         other_token_chars=other_token_chars,
+        zh_variant_ids=zh_variant_ids,
+        zh_lex_ids=zh_lex_ids,
+        hangul_fragment_ids=hangul_fragment_ids,
+        chimera_ids=chimera_ids,
+        space_en_func_ids=space_en_func_ids,
+        ctx_bias_ids=set(bare_lower_ascii_ids) | set(space_en_func_ids),
+        v2_lex_enabled=bool(v2_lex),
     )
 
 
@@ -541,13 +637,16 @@ class LangGuardConfig:
         exempt_thinking: bool = True,
         exempt_code_block: bool = True,
         whitelist_conversation_chars: bool = True,
-        relax_consecutive_hits: int = 3,
+        relax_consecutive_hits: int = 0,
         zh_func_words=DEFAULT_ZH_FUNC_WORDS,
         penalty_other_foreign: float = -4.5,
         penalty_broken_fffd: float = -10.0,
         penalty_bare_lower_ascii: float = -3.0,
         mode_explicit: bool = False,
         think_guard=None,
+        penalty_zh_variant: float = -4.5,
+        penalty_zh_lex: float = -3.5,
+        penalty_chimera: float = -4.5,
     ):
         self.enabled = bool(enabled)
         self.mode = _parse_mode_str(mode) if self.enabled else "off"
@@ -560,6 +659,9 @@ class LangGuardConfig:
         self.penalty_other_foreign = float(penalty_other_foreign)
         self.penalty_broken_fffd = float(penalty_broken_fffd)
         self.penalty_bare_lower_ascii = float(penalty_bare_lower_ascii)
+        self.penalty_zh_variant = float(penalty_zh_variant)
+        self.penalty_zh_lex = float(penalty_zh_lex)
+        self.penalty_chimera = float(penalty_chimera)
         self.exempt_thinking = bool(exempt_thinking)
         self.exempt_code_block = bool(exempt_code_block)
         self.whitelist_conversation_chars = bool(whitelist_conversation_chars)
@@ -595,13 +697,16 @@ class LangGuardConfig:
             exempt_thinking=bool(raw.get("exempt_thinking", True)),
             exempt_code_block=bool(raw.get("exempt_code_block", True)),
             whitelist_conversation_chars=bool(raw.get("whitelist_conversation_chars", True)),
-            relax_consecutive_hits=int(raw.get("relax_consecutive_hits", 3)),
+            relax_consecutive_hits=int(raw.get("relax_consecutive_hits", 0)),
             zh_func_words=raw.get("zh_func_words", DEFAULT_ZH_FUNC_WORDS),
             penalty_other_foreign=float(raw.get("penalty_other_foreign", -4.5)),
             penalty_broken_fffd=float(raw.get("penalty_broken_fffd", -10.0)),
             penalty_bare_lower_ascii=float(raw.get("penalty_bare_lower_ascii", -3.0)),
             mode_explicit=explicit,
             think_guard=think,
+            penalty_zh_variant=float(raw.get("penalty_zh_variant", -4.5)),
+            penalty_zh_lex=float(raw.get("penalty_zh_lex", -3.5)),
+            penalty_chimera=float(raw.get("penalty_chimera", -4.5)),
         )
 
 
@@ -627,6 +732,7 @@ class LangGuardManager:
         self._cvec_cfg = dict(cvec_cfg) if isinstance(cvec_cfg, dict) else {}
         self._mu = threading.Lock()
         self._cls = None
+        self._cls_v2_lex = None
         self._registered_proc_key = None
         self._registered = False
         self._stats = {
@@ -675,10 +781,18 @@ class LangGuardManager:
             with self._mu:
                 self._stats["radicals_folded"] += int(n)
 
-    def _ensure_classified(self) -> VocabClassification:
+    def v2_lex_disabled(self, env=None) -> bool:
+        return is_v2_lex_disabled(self._merged_env(env))
+
+    def think_lite_disabled(self, env=None) -> bool:
+        return is_think_lite_disabled(self._merged_env(env))
+
+    def _ensure_classified(self, env=None) -> VocabClassification:
+        v2 = not self.v2_lex_disabled(env)
         with self._mu:
-            if self._cls is None:
-                self._cls = classify_tokenizer(self._tok, self.cfg.zh_func_words)
+            if self._cls is None or self._cls_v2_lex != v2:
+                self._cls = classify_tokenizer(self._tok, self.cfg.zh_func_words, v2_lex=v2)
+                self._cls_v2_lex = v2
             return self._cls
 
     def warmup(self, engine=None) -> None:
@@ -711,6 +825,12 @@ class LangGuardManager:
         engine.define_bias_group(GROUP_ZH_FUNC, c.penalty_zh_func, cls.zh_func_ranges)
         engine.define_bias_group(GROUP_OTHER, c.penalty_other_foreign, cls.other_foreign_ranges)
         engine.define_bias_group(GROUP_FFFD, c.penalty_broken_fffd, cls.broken_fffd_ranges)
+        for gname, pen, ids, rng in (
+                (GROUP_ZH_VARIANT, c.penalty_zh_variant, cls.zh_variant_ids, cls.zh_variant_ranges),
+                (GROUP_ZH_LEX, c.penalty_zh_lex, cls.zh_lex_ids, cls.zh_lex_ranges),
+                (GROUP_CHIMERA, c.penalty_chimera, cls.chimera_ids, cls.chimera_ranges)):
+            if ids:
+                engine.define_bias_group(gname, pen, rng)
         if info.get("bias_ctx") and hasattr(engine, "define_bias_ctx"):
             engine.define_bias_meta(
                 think_end=cls.think_end_id,
@@ -720,7 +840,7 @@ class LangGuardManager:
                 think_start=cls.think_start_id,
                 ends_ja=cls.ends_ja_ranges,
             )
-            engine.define_bias_ctx(c.penalty_bare_lower_ascii, cls.bare_lower_ascii_ranges)
+            engine.define_bias_ctx(c.penalty_bare_lower_ascii, cls.ctx_bias_ranges)
         else:
             engine.define_bias_meta(
                 think_end=cls.think_end_id,
@@ -734,7 +854,8 @@ class LangGuardManager:
         return True
 
     def resolve_request(self, req, messages, thinking: bool, internal_keepwarm: bool = False, env=None,
-                        prompt_ids=None, structured_json: bool = False, engine_supports_ctx: bool = False):
+                        prompt_ids=None, structured_json: bool = False, engine_supports_ctx: bool = False,
+                        engine_supports_think_lite: bool = False):
         """Return dict of GEN bias_* keys for this request, or None when inactive/bypassed."""
         if internal_keepwarm or self.kill_switched(env):
             return None
@@ -742,6 +863,7 @@ class LangGuardManager:
         raw_ov, has_ov = _extract_req_override(req)
         mode = self.effective_mode(env)
         exempt_thinking = self.cfg.exempt_thinking
+        exempt_thinking_explicit = False
         if self.cfg.think_guard:
             exempt_thinking = False
         exempt_code_block = self.cfg.exempt_code_block
@@ -754,6 +876,9 @@ class LangGuardManager:
             "penalty_other_foreign": self.cfg.penalty_other_foreign,
             "penalty_broken_fffd": self.cfg.penalty_broken_fffd,
             "penalty_bare_lower_ascii": self.cfg.penalty_bare_lower_ascii,
+            "penalty_zh_variant": self.cfg.penalty_zh_variant,
+            "penalty_zh_lex": self.cfg.penalty_zh_lex,
+            "penalty_chimera": self.cfg.penalty_chimera,
         }
 
         pen_ov = {}
@@ -767,6 +892,7 @@ class LangGuardManager:
                     mode = "auto"
                 if "exempt_thinking" in raw_ov:
                     exempt_thinking = bool(raw_ov["exempt_thinking"])
+                    exempt_thinking_explicit = True
                 if "exempt_code_block" in raw_ov:
                     exempt_code_block = bool(raw_ov["exempt_code_block"])
                 if "whitelist_conversation_chars" in raw_ov:
@@ -825,7 +951,7 @@ class LangGuardManager:
                     if release_other:
                         self._stats["requests_auto_released_other"] += 1
 
-        cls = self._ensure_classified()
+        cls = self._ensure_classified(env)
 
         def _fmt_grp(name: str, key: str, default_pen: float) -> str:
             pen = pens[key]
@@ -843,10 +969,16 @@ class LangGuardManager:
             groups.append(_fmt_grp(GROUP_HANGUL, "penalty_hangul", self.cfg.penalty_hangul))
         if include_zh and cls.zh_func_ids:
             groups.append(_fmt_grp(GROUP_ZH_FUNC, "penalty_zh_func", self.cfg.penalty_zh_func))
+        if include_zh and cls.zh_variant_ids:
+            groups.append(_fmt_grp(GROUP_ZH_VARIANT, "penalty_zh_variant", self.cfg.penalty_zh_variant))
+        if include_zh and cls.zh_lex_ids:
+            groups.append(_fmt_grp(GROUP_ZH_LEX, "penalty_zh_lex", self.cfg.penalty_zh_lex))
         if include_other and cls.other_foreign_ids:
             groups.append(_fmt_grp(GROUP_OTHER, "penalty_other_foreign", self.cfg.penalty_other_foreign))
         if cls.broken_fffd_ids:
             groups.append(_fmt_grp(GROUP_FFFD, "penalty_broken_fffd", self.cfg.penalty_broken_fffd))
+        if cls.chimera_ids:
+            groups.append(_fmt_grp(GROUP_CHIMERA, "penalty_chimera", self.cfg.penalty_chimera))
 
         pen_bare = pens["penalty_bare_lower_ascii"]
         use_ctx = bool(engine_supports_ctx and not structured_json and pen_bare != 0.0)
@@ -880,8 +1012,14 @@ class LangGuardManager:
                 pen_sets.append(cls._hangul_set)
             if include_other:
                 pen_sets.append(cls._other_set)
+            if include_zh:
+                pen_sets.append(cls._zh_variant_set)
+                pen_sets.append(cls._zh_lex_set)
+            if cls.chimera_ids:
+                pen_sets.append(cls._chimera_set)
             if use_ctx:
                 pen_sets.append(cls._bare_set)
+                pen_sets.append(cls._space_en_set)
             if pen_sets:
                 seen = set()
                 for t in prompt_ids:
@@ -901,8 +1039,16 @@ class LangGuardManager:
         with self._mu:
             self._stats["requests_guarded"] += 1
 
+        if not (thinking and exempt_thinking):
+            bias_phase = "always"
+        elif exempt_thinking_explicit:
+            bias_phase = "after_think"
+        elif engine_supports_think_lite and not self.think_lite_disabled(env):
+            bias_phase = "think_lite"
+        else:
+            bias_phase = "after_think"
         plan = {
-            "bias_phase": "after_think" if (thinking and exempt_thinking) else "always",
+            "bias_phase": bias_phase,
             "bias_code_exempt": bool(exempt_code_block),
             "bias_relax_run": int(relax_run),
         }
@@ -932,6 +1078,7 @@ class LangGuardManager:
             }
             counts_ext = self._cls.counts_ext() if self._cls is not None else {
                 "other_foreign": 0, "broken_fffd": 0, "bare_lower_ascii": 0, "ends_ja": 0,
+                "zh_variant": 0, "zh_lex": 0, "hangul_fragments": 0, "chimera": 0, "space_en_func": 0,
             }
             reg = bool(self._registered)
             st = dict(self._stats)
@@ -941,6 +1088,8 @@ class LangGuardManager:
                 "kill_switch": ks,
                 "mode": "off" if ks else mode,
                 "registered": reg,
+                "v2_lex_enabled": not self.v2_lex_disabled(env),
+                "think_lite_enabled": not self.think_lite_disabled(env),
                 "vocab_counts": counts,
                 "vocab_counts_ext": counts_ext,
                 "requests_guarded": st["requests_guarded"],

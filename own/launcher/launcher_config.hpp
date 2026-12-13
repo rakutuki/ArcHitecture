@@ -23,6 +23,9 @@ namespace archi::launcher {
 
 namespace fs = std::filesystem;
 
+// Defined below (model-pack classification); needed by apply_config_to_json() for the Qwen4 top_nsigma default.
+inline bool name_is_qwen4_35b(std::string_view text);
+
 struct LauncherConfig {
     // Active config file path (UTF-8)
     std::string config_path;
@@ -57,6 +60,10 @@ struct LauncherConfig {
     // R3 Language Guard (strictly OFF by default)
     bool lang_guard_enabled = false;
     std::string lang_guard_mode = "off";  // "off" | "auto" | "ja"
+
+    // Top-n-sigma sampling default (<= 0: off). has_top_nsigma tracks an explicit "top_nsigma" in the JSON config.
+    double top_nsigma = -1.0;
+    bool has_top_nsigma = false;
 
     // R2 Control Vector (strictly OFF by default, no bundled .gguf)
     bool cvec_enabled = false;
@@ -246,6 +253,17 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
         }
     }
 
+    // Top-n-sigma (explicit value only; the Qwen4 recommendation is applied in apply_config_to_json)
+    cfg.top_nsigma = -1.0;
+    cfg.has_top_nsigma = false;
+    if (auto* tn = doc.find("top_nsigma"); tn && tn->is_number()) {
+        const double v = tn->as_double(-1.0);
+        if (std::isfinite(v)) {
+            cfg.top_nsigma = v;
+            cfg.has_top_nsigma = true;
+        }
+    }
+
     // R2 Control Vector (default OFF)
     cfg.cvec_enabled = false;
     cfg.cvec_use_preset = true;
@@ -369,7 +387,15 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     if (!lg.find("exempt_thinking")) lg.set("exempt_thinking", JsonValue::make_bool(true));
     if (!lg.find("exempt_code_block")) lg.set("exempt_code_block", JsonValue::make_bool(true));
     if (!lg.find("whitelist_conversation_chars")) lg.set("whitelist_conversation_chars", JsonValue::make_bool(true));
-    if (!lg.find("relax_consecutive_hits")) lg.set("relax_consecutive_hits", JsonValue::make_int(3));
+    if (!lg.find("relax_consecutive_hits")) lg.set("relax_consecutive_hits", JsonValue::make_int(0));
+
+    // Top-n-sigma: explicit value is written back as-is; Qwen4 + Language Guard ON gets the recommended 1.2 (never overrides JSON).
+    if (cfg.has_top_nsigma) {
+        doc.set("top_nsigma", JsonValue::make_double(cfg.top_nsigma));
+    } else if (lg_mode != "off" && !doc.find("top_nsigma") &&
+               name_is_qwen4_35b(cfg.exe + " " + cfg.model_name + " " + cfg.pack_dir)) {
+        doc.set("top_nsigma", JsonValue::make_double(1.2));
+    }
 
     // R2 Control Vector
     JsonValue& cv = doc.ensure_object("control_vector");

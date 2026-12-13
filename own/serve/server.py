@@ -217,11 +217,13 @@ class FifoLock:
 class MockEngine:
     """--engine mock: no child process; answers 'OK'."""
 
-    def __init__(self, tok, ctx=8192, bias_ctx=False):
+    def __init__(self, tok, ctx=8192, bias_ctx=False, bias_think_lite=False):
         self.tok, self.max_context, self.known_ctx, self.can_stop = tok, ctx, ctx, True
         self.info = {"version": "mock", "expert_slots": 0, "spec_window": "mock", "rt_ctl": 1, "bias_def": 1}
         if bias_ctx:
             self.info["bias_ctx"] = 1
+        if bias_think_lite:
+            self.info["bias_think_lite"] = 1
         self.ready, self.error = threading.Event(), None
         self.ready.set()
         self.progress = self.progress_total = self.reused = 0
@@ -339,7 +341,8 @@ def parse_top_nsigma(v, name="top_nsigma"):
 
 
 def resolve_default_top_nsigma(cli=None, cfg=None, env=None):
-    """CLI --top-nsigma > config "top_nsigma" > env ARCHI_TOP_NSIGMA > ARCH_TOP_NSIGMA > -1.0 (off). <= 0 means off."""
+    """CLI --top-nsigma > config "top_nsigma" > env ARCHI_TOP_NSIGMA > ARCH_TOP_NSIGMA > -1.0 (off). <= 0 means off.
+    Exception (Kill-Switch): with no CLI value, an env value <= 0 overrides config "top_nsigma" and returns -1.0."""
     cfg = cfg or {}
     senv = os.environ if env is None else env
     cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
@@ -349,6 +352,14 @@ def resolve_default_top_nsigma(cli=None, cfg=None, env=None):
         if ev is None or str(ev).strip() == "":
             ev = cfg_env.get(key)
         cands.append((key, ev if ev is None or str(ev).strip() != "" else None))
+    if cli is None:
+        # Kill-Switch: an explicit env value <= 0 (e.g. ARCHI_TOP_NSIGMA=-1 / 0) beats config "top_nsigma" (Qwen4 default 1.2).
+        for name, v in cands[2:]:
+            f = parse_top_nsigma(v, name)
+            if f is not None:
+                if f <= 0.0:
+                    return -1.0
+                break
     for name, v in cands:
         f = parse_top_nsigma(v, name)
         if f is not None:
@@ -607,6 +618,7 @@ class Service:
                 req, messages, thinking, internal_keepwarm=internal_keepwarm, prompt_ids=ids,
                 structured_json=bool(rf_spec),
                 engine_supports_ctx=bool((getattr(self.engine, "info", None) or {}).get("bias_ctx")),
+                engine_supports_think_lite=bool((getattr(self.engine, "info", None) or {}).get("bias_think_lite")),
             )
             cvec_plan = self.cvec.resolve_request(
                 req, getattr(self.engine, "info", None), internal_keepwarm=internal_keepwarm

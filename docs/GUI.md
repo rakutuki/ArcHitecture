@@ -39,7 +39,7 @@ The launcher window is organized into four tabs plus a persistent top status / l
      - `Standard (64 GB)`: full 252K context for Qwen3.8 models.
      - `ArcHitecture-L (32 GB)`: low-DRAM profile for 32 GB RAM hosts (displays a warning if Windows page file is `< 32 GB`).
 2. **Quick Runtime Controls (`ランタイム制御`)**:
-   - **Japanese Language Guard (`日本語出力ガード`)**: quick ON/OFF toggle (default OFF; 0-ULP / 0 overhead when OFF). Mode details (`auto` recommended vs `ja`) are configured in the `Advanced` tab.
+   - **Japanese Language Guard (`日本語出力ガード`)**: quick ON/OFF toggle (default OFF on Qwen3.8; `prepare_model.py` enables `auto` + `top_nsigma=1.2` on Qwen4, and toggling ON for Qwen4 in the GUI automatically synchronizes `top_nsigma=1.2` and `relax_consecutive_hits=0`; 0-ULP / 0 overhead when OFF). Mode details (`auto` recommended vs `ja` / `ja-hard`) are configured in the `Advanced` tab.
 3. **Real-Time Log (`リアルタイムログ`)**:
    - Streams `server.py` and engine output in real time.
    - **Exclude `keepwarm` logs**: filters periodic 25 s keepwarm probes and shows the suppressed line count.
@@ -50,8 +50,9 @@ The launcher window is organized into four tabs plus a persistent top status / l
 1. **Model Directory & Config Profile (`モデル格納フォルダ・設定プロファイル管理`)**:
    - Change the default model root directory, browse for a single pack directory, open an existing `.json` config, save user settings, or `Save As...` to manage multiple named profiles.
 2. **Japanese Language Guard Details (`日本語出力ガード詳細`)**:
-   - `auto` (recommended): suppresses non-Japanese cross-lingual leakage on Japanese prompts while automatically releasing on non-Japanese / multilingual prompts (`27/27` verified).
-   - `ja`: always enforces Japanese suppression.
+   - `auto` (recommended): Language Guard v2 soft-penalty mode (`-5.0`) that suppresses camouflaged cross-lingual leakage on Japanese prompts (including Think-Lite `0.5x` inside `<think>` and `0/30` false releases on topical mentions) while automatically releasing on explicit foreign-language / translation requests (`27/27` verified) and preserving linguistic examples.
+   - `ja` / `ja-hard`: always enforces Japanese suppression (`ja-hard` applies strict `-100.0` non-JIS / Hangul / foreign-script penalties).
+   - **Confidential Ephemeral Mode (`--ephemeral`)**: optional zero-disk mode (`0 B` written for logs, checkpoints, and profiles, with volatile memory scrubbed on exit).
 3. **Control Vector Steering (`Control Vector ステアリング`, default OFF)**:
    - Bring-your-own `.gguf` (0 `.gguf` files are bundled with ArcHitecture-core).
    - **Simple mode (all 5 profiles)**: automatically inspects GGUF headers in `models\control_vectors\` and selects a matching `2560d` (`4..44`) vector for `ArcHitecture-H` / `ArcHitecture-L` or `2048d` (`4..36`) vector for `ArcHitecture-F` / `ArcHitecture-F-loop` / `ArcHitecture-S` without manual file selection (`2560d` and `2048d` `.gguf` files can coexist side-by-side).

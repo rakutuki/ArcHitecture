@@ -4,7 +4,7 @@
 
 [English](CLI.md) | **日本語**
 
-本ドキュメントは **ArcHitecture-core v1.5.0** の全 CLI エントリポイント、バッチスクリプト、API サーバー引数、推論エンジンオプション（`architec.exe`・`architec-q4.exe`・`architec-vision.exe`・`architec-launcher.exe`）、補助ツール、HTTP API エンドポイント、および環境変数／Kill-Switch の一覧です。
+本ドキュメントは **ArcHitecture-core v1.9.0** の全 CLI エントリポイント、バッチスクリプト、API サーバー引数、推論エンジンオプション（`architec.exe`・`architec-q4.exe`・`architec-vision.exe`・`architec-launcher.exe`）、補助ツール、HTTP API エンドポイント、および環境変数／Kill-Switch の一覧です。
 
 ---
 
@@ -37,9 +37,10 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `--tokenizer <dir>` | *(設定ファイル値)* | トークナイザディレクトリを上書き指定 |
 | `--vision <path>` | *(設定ファイル値)* | Vision ランナー設定を上書き指定 |
 | `--keepwarm-s <sec>` | `25` | アイドル時 keepwarm 間隔（秒）。Windows WDDM の約 60 秒 VRAM 退避を防止 |
-| `--lang-guard` | `off` \| `auto` \| `ja` | 動的日本語 Language Guard モード（既定 `off`、日本語運用は `auto` 推奨） |
-| `--lang-guard-think` | *(フラグ)* | `<think>` ブロック内にも Language Guard を適用 |
-| `--top-nsigma <val>` | `-1.0`（OFF） | `architec-q4.exe` の既定 Top-$n\sigma$ 閾値（高温 `T=1.0` 思考時は `1.2` 推奨） |
+| `--lang-guard` | `off` \| `auto` \| `ja` \| `ja-soft` \| `ja-hard` | 動的日本語 Language Guard v2 モード（Qwen3.8 は既定 `off`、Qwen4 は `prepare_model.py` で `auto`・`relax_consecutive_hits=0`・Think-Lite 既定有効；厳格遮断時は `ja-hard` を使用） |
+| `--lang-guard-think` | *(フラグ)* | `<think>` ブロック内にもフル強度の Language Guard を適用（Qwen4 `auto` 既定では `<think>` 内は Think-Lite `0.5x` 静的異言語減算＋英数コード無制限） |
+| `--top-nsigma <val>` | `-1.0`（OFF） | `architec-q4.exe` の既定 Top-$n\sigma$ 閾値（Qwen4 は `prepare_model.py` で既定 `1.2`；`ARCHI_TOP_NSIGMA=-1` で設定上書き無効化可） |
+| `--ephemeral` / `--no-ephemeral` | *(無効)* | ゼロディスク機密モード（ログ・会話・プロファイル等のディスク書込 `0 B`＋終了時 `SecureZeroMemory` 消去） |
 | `--cvec-enabled` | `off` \| `on` | Runtime Control Vector の有効化（既定 `off`） |
 | `--cvec-preset` | `auto` \| `off` | `--cvec-path` 未指定で有効化時に `models\control_vectors\` から一致する `2560d`（`4..44`）/ `2048d`（`4..36`）`.gguf` を自動選択（既定 `auto`） |
 | `--cvec-path <gguf>` | — | 利用者用意の Control Vector `.gguf` パス |
@@ -173,7 +174,10 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `ZES_ENABLE_SYSMAN=1` | Intel Arc の Level Zero Sysman VRAM 計測を有効化（必須） |
 | `ARCHI_API_KEY=<secret>` | `:8080` API の Bearer / `X-API-Key` 認証を有効化 |
 | `ARCHI_LANG_GUARD=0` | Language Guard を強制無効化する Kill-Switch |
-| `ARCHI_TOP_NSIGMA=<f>` | `architec-q4.exe` の既定 Top-$n\sigma$ 閾値（`-1.0` OFF / 高温思考時 `1.2` 推奨） |
+| `ARCHI_LANG_GUARD_V2_LEX=0` | Language Guard v2 拡張語彙分類（`ja_zh_variant` / `ja_zh_lex` / ハングル UTF-8 断片 / `space_en_func`）を無効化する Kill-Switch |
+| `ARCHI_LANG_GUARD_THINK_LITE=0` | `<think>` 内 Think-Lite（`0.5x`）ガードを無効化する Kill-Switch |
+| `ARCHI_TOP_NSIGMA=<f>` | `architec-q4.exe` の既定 Top-$n\sigma$ 閾値（`<= 0` で設定値を上書き無効化する Kill-Switch；Qwen4 既定 `1.2`） |
+| `ARCHI_EPHEMERAL=1` | ゼロディスク機密 `--ephemeral` モードを有効化 |
 | `ARCHI_CVEC_ENABLE=0` | Runtime Control Vector の読込・実行を強制無効化する Kill-Switch |
 | `ARCHI_VRAM_BUDGET_MIB=<M>` | `architec-q4.exe` の連続 VRAM 上限（MiB） |
 | `ARCHI_MTP_DISABLE=1` | `architec-q4.exe` の内蔵 `blk.40` MTP を強制無効化 |
@@ -182,7 +186,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `ARCHI_UMA_WDDM_CAP_MIB=<M>` / `ARCHI_UMA_L2_MIB=<M>` | Windows WDDM GPU レジデンシ上限（`0` で解除）／WDDM 枠外 L2 Victim/LRU キャッシュ容量（既定最大 `2048 MiB`）の上書き |
 | `ARCHI_BATCH_DISABLE=1` | マルチスロット並列を強制無効化（単一スロット化） |
 | `ARCHITEC_DISABLE_LOOP=1` | Adaptive Looped（`F-loop`）実行を強制無効化する Kill-Switch |
-| `ARCHITEC_DISABLE_LOOP_FUSION=1` | Step 5b-Opt 融合 `rms_blend` エピローグを無効化（診断用） |
+| `ARCHITEC_DISABLE_LOOP_FUSION=1` | 融合 `rms_blend` エピローグを無効化（診断用） |
 | `ARCHITEC_DISABLE_LOOP_ADAPTIVE=1` | `Auto` Gear 動的パス選択を無効化 |
 | `ARCHI_FORCE_AVX2=1` / `ARCHI_NO_AVXVNNI=1` | 純 AVX2 経路を強制／AVX-VNNI を無効化 |
 | `ARCHI_FORCE_GENERIC_GPU=1` | 汎用動的プローブ GPU 経路を強制（Arc Pro B65 互換モード） |

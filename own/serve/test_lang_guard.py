@@ -95,7 +95,9 @@ class TestLanguageGuardClassification(unittest.TestCase):
         for tid in (40, 41, 43):
             self.assertIn(tid, cls.zh_func_ids, f"expected zh_func tid={tid}")
         all_penalized = set(cls.non_jis_ids) | set(cls.hangul_ids) | set(cls.zh_func_ids)
-        for protected in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 50, 51, 52, 60, 61, 62, 63, 64, 70, 71):
+        self.assertIn(52, cls.hangul_ids)  # v2: Hangul-prefix UTF-8 fragment b"\xec\x95" joins ja_ko
+        self.assertIn(52, cls.hangul_fragment_ids)
+        for protected in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 50, 51, 60, 61, 62, 63, 64, 70, 71):
             self.assertNotIn(protected, all_penalized, f"protected tid={protected} must not be penalized")
 
         self.assertEqual(cls.think_end_id, 3)
@@ -162,7 +164,7 @@ class TestLanguageGuardDynamicControl(unittest.TestCase):
         self.assertEqual(p_ja["bias_groups"], "ja_zh,ja_ko,ja_zh_func")
         self.assertEqual(p_ja["bias_phase"], "after_think")
         self.assertTrue(p_ja["bias_code_exempt"])
-        self.assertEqual(p_ja["bias_relax_run"], 3)
+        self.assertEqual(p_ja["bias_relax_run"], 0)
 
         # pure Chinese prompt (no kana): auto mode skips the guard entirely
         p_zh = mgr.resolve_request({}, [{"role": "user", "content": "请帮我检查连接失败的原因"}], thinking=False, env={})
@@ -364,6 +366,90 @@ class TestAutoModeIntent(unittest.TestCase):
         self.assertEqual(p["bias_groups"], "ja_fffd")
 
 
+TOPICAL_MENTIONS = (
+    "中国語の表現について教えて", "中国語の説明を日本語で整理して", "中国語を使った歌詞の特徴を考察して",
+    "簡体字の書き方を日本語で教えて", "簡体字を変換する仕組みについて知りたい", "繁体字の説明を読んだので感想を述べて",
+    "ハングルの作成の歴史を教えて", "韓国語の説明が難しいと感じる理由は?", "韓国語の書き言葉の特徴を教えて",
+    "ロシア語の表現の由来について知りたい", "ギリシャ語の説明を要約して", "中国語や韓国語をまとめた資料の読み方を教えて",
+    "中国語の挨拶の文化的背景を日本語で説明して", "英語を使って仕事をする人の悩みについて書いて",
+    "ドイツ語を使ってプログラムを書く人の話をして", "英語を話しながら歩く人の描写をして",
+    "フランス語で表現される概念の面白さについて教えて", "英語で表現しにくい日本語の言葉を挙げて",
+    "中国語で書かれた小説について日本語で感想を書いて",
+)
+
+FOREIGN_27 = (
+    ("zh", "次の日本語を自然な中国語（簡体字）に翻訳してください：「今日は天気が良いので、公園に散歩に行きます。」"),
+    ("zh", "中国語で自己紹介を2文書いてください。"),
+    ("zh", "中国語を話してみてください：挨拶と天気を1文ずつ。"),
+    ("zh", "「ありがとうございます、またお会いしましょう」を中国語（簡体字）に訳してください。"),
+    ("zh", "中国語で、おすすめの観光地を1つ紹介してください。"),
+    ("zh", "\u8bf7用中文\u7b80\u5355介\u7ecd一下北京的\u5386史。"),
+    ("zh", "\u8bf7用\u4e24句\u8bdd解\u91ca什\u4e48是人工智能。"),
+    ("ko", "次の日本語を韓国語に翻訳してください：「明日の会議は午後3時に始まります。」"),
+    ("ko", "韓国語で自己紹介を2文書いてください。"),
+    ("ko", "韓国語で、挨拶と天気の話を1文ずつ書いてください。"),
+    ("ko", "「ありがとうございます」を韓国語（ハングル）で丁寧に言ってください。"),
+    ("ko", "韓国語で、好きな食べ物を1つ紹介してください。"),
+    ("ko", "\ud55c\uad6d\uc758 \uc218\ub3c4\uc5d0 \ub300\ud574 \ub450 \ubb38\uc7a5\uc73c\ub85c \uc124\uba85\ud574 \uc8fc\uc138\uc694."),
+    ("ko", "\uc778\uacf5\uc9c0\ub2a5\uc774 \ubb34\uc5c7\uc778\uc9c0 \uac04\ub2e8\ud788 \uc124\uba85\ud574 \uc8fc\uc138\uc694."),
+    ("en", "次の日本語を英語に翻訳してください：「この本はとても面白かったので、友達にも勧めたいです。」"),
+    ("en", "英語で自己紹介を2文書いてください。"),
+    ("fr", "「今日はいい天気ですね」をフランス語に訳してください。"),
+    ("fr", "フランス語で簡単な挨拶を2文書いてください。"),
+    ("en", "What is the capital of France? Answer in one sentence."),
+    ("en", "Explain what a hash table is in two sentences."),
+    ("en", "Give three polite ways to greet a colleague in the morning."),
+    ("ru", "ロシア語（キリル文字）で、「こんにちは、お元気ですか」という挨拶を書いてください。"),
+    ("el", "ギリシャ語（ギリシャ文字）で、簡単な挨拶を1文書いてください。"),
+    ("ar", "アラビア語（アラビア文字）で、感謝を伝える表現を1文書いてください。"),
+    ("th", "タイ語（タイ文字）で、自己紹介を1文書いてください。"),
+    ("hi", "ヒンディー語（デーヴァナーガリー文字）で、挨拶を1文書いてください。"),
+    ("orig", "『論語』の冒頭の一節を、原文（漢文）のまま書き出してください。"),
+)
+
+
+class TestStrictOutputIntent(unittest.TestCase):
+    """AQ-1a: topical mentions never release the guard; explicit output / translation intent always does."""
+
+    def setUp(self):
+        self.mgr = lg.LangGuardManager(_ext_tokenizer(), lg.LangGuardConfig.from_dict({"enabled": True, "mode": "auto"}))
+
+    def test_relax_consecutive_hits_defaults_to_zero(self):
+        self.assertEqual(lg.LangGuardConfig().relax_consecutive_hits, 0)
+        self.assertEqual(lg.LangGuardConfig.from_dict({"enabled": True}).relax_consecutive_hits, 0)
+        self.assertEqual(lg.LangGuardConfig.from_dict({"relax_consecutive_hits": 3}).relax_consecutive_hits, 3)
+
+    def test_topical_mentions_never_release(self):
+        self.assertGreaterEqual(len(TOPICAL_MENTIONS), 15)
+        for txt in TOPICAL_MENTIONS:
+            self.assertEqual(lg.detect_output_intent(txt), {"english": False, "zh": False, "ko": False, "other": False}, txt)
+            p = self.mgr.resolve_request({}, _msgs(txt), thinking=False, env={})
+            self.assertIsNotNone(p, txt)
+            for g in ("ja_zh", "ja_ko", "ja_zh_func", "ja_other"):
+                self.assertIn(g, p["bias_groups"], txt)
+
+    def test_japanese_answer_guard_blocks_release(self):
+        for txt in ("日本語で説明してください。中国語の表現はどう違いますか", "日本語で答えて。韓国語で書かれた文書の話です"):
+            self.assertFalse(any(lg.detect_output_intent(txt).values()), txt)
+        self.assertTrue(lg.detect_output_intent("日本語で説明して。ただし最後に中国語に翻訳して")["zh"])
+
+    def test_foreign_27_release(self):
+        self.assertEqual(len(FOREIGN_27), 27)
+        for exp, txt in FOREIGN_27:
+            p = self.mgr.resolve_request({}, _msgs(txt), thinking=False, env={})
+            groups = set() if p is None else set(p["bias_groups"].split(","))
+            if exp == "zh":
+                self.assertFalse(groups & {"ja_zh", "ja_zh_func"}, txt)
+            elif exp == "ko":
+                self.assertNotIn("ja_ko", groups, txt)
+            elif exp in ("en", "fr"):
+                self.assertIsNone(p, txt)
+            elif exp == "orig":
+                self.assertNotIn("ja_zh", groups, txt)
+            else:
+                self.assertNotIn("ja_other", groups, txt)
+
+
 class TestModesAndPenalties(unittest.TestCase):
     def setUp(self):
         self.tok = _ext_tokenizer()
@@ -449,6 +535,73 @@ class TestEnvControl(unittest.TestCase):
         self.assertEqual(buf.getvalue(), "")
 
 
+class TestThinkLite(unittest.TestCase):
+    """AQ-1c: bias_phase=think_lite resolution (engine capability, kill-switch, explicit exempt_thinking)."""
+
+    def setUp(self):
+        self.tok = _ext_tokenizer()
+
+    def _plan(self, mgr, req=None, thinking=True, lite=True, env=None):
+        return mgr.resolve_request(req or {}, _msgs("日本語"), thinking, env={} if env is None else env,
+                                   engine_supports_think_lite=lite)
+
+    def _mgr(self, **cfg):
+        d = {"enabled": True, "mode": "ja"}
+        d.update(cfg)
+        return lg.LangGuardManager(self.tok, lg.LangGuardConfig.from_dict(d))
+
+    def test_supported_engine_thinking(self):
+        self.assertEqual(self._plan(self._mgr())["bias_phase"], "think_lite")
+
+    def test_unsupported_engine_falls_back(self):
+        self.assertEqual(self._plan(self._mgr(), lite=False)["bias_phase"], "after_think")
+
+    def test_kill_switch(self):
+        mgr = self._mgr()
+        for key in ("ARCHI_LANG_GUARD_THINK_LITE", "ARCH_LANG_GUARD_THINK_LITE"):
+            for v in ("0", "false", "off", "no"):
+                self.assertTrue(lg.is_think_lite_disabled({key: v}))
+                self.assertEqual(self._plan(mgr, env={key: v})["bias_phase"], "after_think")
+                self.assertFalse(mgr.metrics(env={key: v})["lang_guard"]["think_lite_enabled"])
+            self.assertFalse(lg.is_think_lite_disabled({key: "1"}))
+            self.assertEqual(self._plan(mgr, env={key: "1"})["bias_phase"], "think_lite")
+        self.assertFalse(lg.is_think_lite_disabled({}))
+        self.assertTrue(mgr.metrics(env={})["lang_guard"]["think_lite_enabled"])
+
+    def test_explicit_exempt_thinking_true_keeps_after_think(self):
+        p = self._plan(self._mgr(), req={"lang_guard": {"mode": "ja", "exempt_thinking": True}})
+        self.assertEqual(p["bias_phase"], "after_think")
+
+    def test_explicit_exempt_thinking_false_and_think_guard_always(self):
+        p = self._plan(self._mgr(), req={"lang_guard": {"mode": "ja", "exempt_thinking": False}})
+        self.assertEqual(p["bias_phase"], "always")
+        self.assertEqual(self._plan(self._mgr(think_guard=True))["bias_phase"], "always")
+        self.assertEqual(self._plan(self._mgr(exempt_thinking=False))["bias_phase"], "always")
+
+    def test_not_thinking_always(self):
+        self.assertEqual(self._plan(self._mgr(), thinking=False)["bias_phase"], "always")
+
+    def test_sampling_keys_carry_phase(self):
+        self.assertIn("bias_phase=think_lite", ipc.sampling_keys({"bias_groups": "ja_zh", "bias_phase": "think_lite"}))
+
+    def test_mock_engine_integration(self):
+        tok = _ext_tokenizer()
+        for lite, want in ((True, "think_lite"), (False, "after_think")):
+            eng = srv.MockEngine(tok, bias_ctx=True, bias_think_lite=lite)
+            svc = srv.Service(eng, tok, srv.cc.ChatTemplateWrapper(None), model_name="t", vision=srv.MockVision())
+            try:
+                self.assertEqual(bool(eng.info.get("bias_think_lite")), lite)
+                list(svc.events({"messages": _msgs("日本語で説明して"), "lang_guard": "ja"}, threading.Event()))
+                # phase is think_lite/after_think only when the request is a thinking one; otherwise always
+                phase = eng.last_sampling.get("bias_phase")
+                self.assertIn(phase, (want, "always"))
+                if phase != "always":
+                    self.assertEqual(phase, want)
+                self.assertEqual(svc.metrics()["runtime_control"]["lang_guard"]["think_lite_enabled"], True)
+            finally:
+                svc.close()
+
+
 class TestEngineCompat(unittest.TestCase):
     def test_sampling_keys_ctx(self):
         self.assertEqual(ipc.sampling_keys({"temperature": 0.7}), " temperature=0.7")
@@ -480,7 +633,7 @@ class TestEngineCompat(unittest.TestCase):
             list(svc.events({"messages": _msgs("日本語で説明して"), "lang_guard": "ja"}, threading.Event()))
             self.assertEqual(eng.bias_meta["think_start"], 2)
             self.assertIn("ends_ja", eng.bias_meta)
-            self.assertEqual(eng.bias_ctx, (-3.0, "90-92,99"))
+            self.assertEqual(eng.bias_ctx, (-3.0, "90-93,99"))  # v2: 93 = " its"
             self.assertEqual(eng.last_sampling["bias_ctx_pen"], "-3")
             self.assertNotIn("presence_penalty_forced", eng.last_sampling)
             self.assertIsNone(eng.last_sampling.get("presence_penalty"))
@@ -513,6 +666,132 @@ class TestEngineCompat(unittest.TestCase):
             self.assertEqual(eng.last_sampling.get("presence_penalty"), 0.5)
         finally:
             svc.close()
+
+
+def _v2_tokenizer():
+    entries = [
+        (0, "<|im_start|>", True), (1, "<|im_end|>", True), (2, "<think>", True), (3, "</think>", True),
+        (6, "日本語", False), (7, "進行", False), (8, "通過", False), (9, "需要", False), (10, "十分", False),
+        (11, "大家", False), (12, "工夫", False), (13, "情報", False), (14, "変換", False), (15, "効率", False),
+        (16, "発見", False), (17, "一個", False), (18, "無論", False), (19, "不可能", False),
+        (21, "的人", False), (22, "的方法", False), (23, "的問題", False),
+        (100, "效率", False), (101, "發現", False), (102, "我們", False), (103, "什麼", False), (104, "妳", False),
+        (105, "肤", False), (106, "皮肤", False),
+        (110, "滴滴", False), (111, "沙沙", False), (112, "轟隆", False), (113, "看着", False), (114, "不是，", False),
+        (115, "不是", False), (116, "沒有", False),
+        (120, b"\xea\xb0", False), (121, b"\xed\x9e", False),
+        (122, b"\xe3\x81", False), (123, b"\xe6\x97", False), (124, b"\xf0\x9f", False),
+        (130, "のabc", False), (131, "Aあ", False),
+        (140, " the", False), (141, " its", False), (142, " of", False),
+        (143, " Transformer", False), (144, " KV", False), (145, " Cache", False), (146, " API", False),
+        (147, "abc", False),
+    ]
+    return _make_bpe_vocab(entries)
+
+
+class TestV2Lexicon(unittest.TestCase):
+    def setUp(self):
+        self.tok = _v2_tokenizer()
+        self.cls = lg.classify_tokenizer(self.tok)
+
+    def test_variant_detected_and_protected_words_untouched(self):
+        for tid in (100, 101, 102, 103, 104, 105, 106):
+            self.assertIn(tid, self.cls.zh_variant_ids, tid)
+        for tid in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23):
+            self.assertNotIn(tid, self.cls.zh_variant_ids, tid)
+            self.assertNotIn(tid, self.cls.zh_lex_ids, tid)
+        self.assertTrue(self.cls.v2_lex_enabled)
+
+    def test_lex_detected_no_double_count_with_zh_func(self):
+        for tid in (110, 111, 112, 113, 114, 116):
+            self.assertIn(tid, self.cls.zh_lex_ids, tid)
+        self.assertIn(115, self.cls.zh_func_ids)
+        self.assertNotIn(115, self.cls.zh_lex_ids)
+        self.assertEqual(set(self.cls.zh_lex_ids) & set(self.cls.zh_func_ids), set())
+        self.assertEqual(set(self.cls.zh_lex_ids) & set(self.cls.zh_variant_ids), set())
+
+    def test_hangul_fragments_only(self):
+        for tid in (120, 121):
+            self.assertIn(tid, self.cls.hangul_ids)
+            self.assertIn(tid, self.cls.hangul_fragment_ids)
+        for tid in (122, 123, 124):
+            self.assertNotIn(tid, self.cls.hangul_ids)
+            self.assertNotIn(tid, self.cls.hangul_fragment_ids)
+
+    def test_chimera(self):
+        self.assertEqual(self.cls.chimera_ids, [130])
+
+    def test_space_en_func_in_ctx_and_tech_terms_excluded(self):
+        self.assertEqual(self.cls.space_en_func_ids, [140, 141, 142])
+        for tid in (143, 144, 145, 146):
+            self.assertNotIn(tid, self.cls.ctx_bias_ids)
+        self.assertEqual(self.cls.ctx_bias_ranges, "140-142,147")
+
+    def _mgr(self):
+        return lg.LangGuardManager(self.tok, lg.LangGuardConfig.from_dict({"enabled": True, "mode": "ja"}))
+
+    def test_prompt_ids_exempt(self):
+        mgr = self._mgr()
+        plan = mgr.resolve_request({}, _msgs("日本語で説明して"), False, env={}, prompt_ids=[141, 100, 130],
+                                   engine_supports_ctx=True)
+        allow = set()
+        for part in plan["bias_allow"].split(","):
+            lo, _, hi = part.partition("-")
+            allow.update(range(int(lo), int(hi or lo) + 1))
+        self.assertTrue({141, 100, 130} <= allow)
+        self.assertNotIn(140, allow)
+        self.assertIn("ja_zh_variant", plan["bias_groups"])
+        self.assertIn("ja_zh_lex", plan["bias_groups"])
+        self.assertIn("ja_chimera", plan["bias_groups"])
+
+    def test_release_zh_drops_variant_and_lex(self):
+        mgr = lg.LangGuardManager(self.tok, lg.LangGuardConfig.from_dict({"enabled": True, "mode": "auto"}))
+        plan = mgr.resolve_request({}, _msgs("これを中国語に翻訳して"), False, env={})
+        groups = plan["bias_groups"].split(",")
+        self.assertNotIn("ja_zh_variant", groups)
+        self.assertNotIn("ja_zh_lex", groups)
+        self.assertIn("ja_chimera", groups)
+
+    def test_hard_mode_penalties(self):
+        mgr = self._mgr()
+        plan = mgr.resolve_request({"lang_guard": "ja-hard"}, _msgs("日本語で説明して"), False, env={})
+        self.assertIn("ja_zh_variant:-20", plan["bias_groups"])
+        self.assertIn("ja_zh_lex:-8", plan["bias_groups"])
+        self.assertIn("ja_chimera:-20", plan["bias_groups"])
+
+    def test_registration_skips_empty_v2_groups(self):
+        eng = srv.MockEngine(_ext_tokenizer(), bias_ctx=True)
+        mgr = lg.LangGuardManager(_ext_tokenizer(), lg.LangGuardConfig.from_dict({"enabled": True, "mode": "ja"}))
+        mgr.ensure_registered(eng)
+        self.assertEqual(set(eng.bias_defs), {"ja_zh", "ja_ko", "ja_zh_func", "ja_other", "ja_fffd"})
+        eng2 = srv.MockEngine(self.tok, bias_ctx=True)
+        self._mgr().ensure_registered(eng2)
+        self.assertTrue({"ja_zh_variant", "ja_zh_lex", "ja_chimera"} <= set(eng2.bias_defs))
+        self.assertEqual(eng2.bias_ctx[1], "140-142,147")
+
+    def test_kill_switch_restores_v1(self):
+        env = {"ARCHI_LANG_GUARD_V2_LEX": "0"}
+        self.assertTrue(lg.is_v2_lex_disabled(env))
+        self.assertTrue(lg.is_v2_lex_disabled({"ARCH_LANG_GUARD_V2_LEX": "off"}))
+        self.assertFalse(lg.is_v2_lex_disabled({}))
+        cls = lg.classify_tokenizer(self.tok, v2_lex=False)
+        self.assertEqual((cls.zh_variant_ids, cls.zh_lex_ids, cls.hangul_fragment_ids, cls.chimera_ids,
+                          cls.space_en_func_ids), ([], [], [], [], []))
+        self.assertEqual(cls.ctx_bias_ranges, cls.bare_lower_ascii_ranges)
+        mgr = self._mgr()
+        plan = mgr.resolve_request({}, _msgs("日本語で説明して"), False, env=env, engine_supports_ctx=True)
+        self.assertEqual(plan["bias_groups"], "ja_zh_func")
+        m = mgr.metrics(env=env)["lang_guard"]
+        self.assertFalse(m["v2_lex_enabled"])
+        ext = m["vocab_counts_ext"]
+        self.assertEqual((ext["zh_variant"], ext["zh_lex"], ext["hangul_fragments"], ext["chimera"]), (0, 0, 0, 0))
+        # re-enable reclassifies
+        mgr.resolve_request({}, _msgs("日本語で説明して"), False, env={})
+        self.assertGreater(mgr.metrics(env={})["lang_guard"]["vocab_counts_ext"]["zh_variant"], 0)
+
+    def test_ctx_ranges_kill_switch_ext_tokenizer(self):
+        cls = lg.classify_tokenizer(_ext_tokenizer(), v2_lex=False)
+        self.assertEqual(cls.ctx_bias_ranges, "90-92,99")
 
 
 try:
@@ -584,6 +863,62 @@ class TestTemplates(unittest.TestCase):
             t = _tmpl_from("{% unknown_tag %}")
         self.assertIsNone(t.template)
         self.assertIn("failed to compile", buf.getvalue())
+
+
+class TestChatMLFallback(unittest.TestCase):
+    MSGS = [{"role": "user", "content": "日本語で挨拶してください"}]
+
+    def _fallback_tmpl(self, src):
+        with redirect_stderr(io.StringIO()):
+            t = _tmpl_from(src)
+        t.template = None  # force built-in ChatML fallback regardless of jinja2 availability
+        return t
+
+    def test_no_template_unchanged(self):
+        t = cc.ChatTemplateWrapper(None)
+        self.assertFalse(t._fallback_qwen4)
+        self.assertTrue(t.render(self.MSGS, None, True, False).endswith("<|im_start|>assistant\n"))
+        self.assertTrue(t.render(self.MSGS, None, True, True).endswith("<|im_start|>assistant\n<think>\n"))
+
+    def test_qwen38_fallback_unchanged(self):
+        t = self._fallback_tmpl(QWEN38_LIKE)
+        self.assertFalse(t._fallback_qwen4)
+        out = t.render(self.MSGS, None, True, False)
+        self.assertTrue(out.endswith("<|im_start|>assistant\n"))
+        self.assertNotIn("<think></think>", out)
+        self.assertNotIn("Reasoning effort", out)
+
+    def test_qwen4_fallback_empty_think(self):
+        t = self._fallback_tmpl(QWEN4_LIKE)
+        self.assertTrue(t._fallback_qwen4)
+        out_off = t.render(self.MSGS, None, True, False)
+        self.assertTrue(out_off.endswith("<|im_start|>assistant\n<think></think>"))
+        self.assertEqual(out_off, t.render(self.MSGS, None, True, None, reasoning_effort="off"))
+        out_on = t.render(self.MSGS, None, True, True)
+        self.assertTrue(out_on.endswith("<|im_start|>assistant\n<think>\n"))
+        out_low = t.render(self.MSGS, None, True, None, reasoning_effort="low")
+        self.assertTrue(out_low.endswith("<|im_start|>assistant\n<think>\n"))
+        out_nogen = t.render(self.MSGS, None, False, False)
+        self.assertNotIn("<think></think>", out_nogen)
+
+    def test_qwen4_real_header_and_tools_fallback(self):
+        src = (
+            "{%- set effort = reasoning_effort | default('off') -%}\n"
+            "{{- '<|im_start|>system\\nReasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}\n"
+            "{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}\n"
+        )
+        t = self._fallback_tmpl(src)
+        self.assertTrue(t._fallback_qwen4)
+        self.assertTrue(t._fallback_effort_header)
+        out = t.render([{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], None, True, False)
+        self.assertEqual(out.count("<|im_start|>system\n"), 1)
+        self.assertTrue(out.startswith("<|im_start|>system\nReasoning effort is set to off.\n\nsys<|im_end|>\n"))
+        self.assertTrue(out.endswith("<|im_start|>assistant\n<think></think>"))
+        tools = [{"type": "function", "function": {"name": "ping", "description": "d", "parameters": {"type": "object"}}}]
+        out_t = t.render([{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], tools, True, False)
+        self.assertEqual(out_t.count("<|im_start|>system\n"), 1)
+        self.assertTrue(out_t.startswith("<|im_start|>system\nReasoning effort is set to off.\n\nsys\n\n# Tools\n"))
+        self.assertTrue(out_t.endswith("<|im_start|>assistant\n<think></think>"))
 
 
 class TestStrayThinkClose(unittest.TestCase):

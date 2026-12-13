@@ -4,7 +4,7 @@
 
 **English** | [日本語](CLI.ja.md)
 
-This document lists all CLI entry points, batch scripts, server options, engine flags (`architec.exe`, `architec-q4.exe`, `architec-vision.exe`, `architec-launcher.exe`), utility tools, HTTP API endpoints, and environment variables in **ArcHitecture-core v1.5.0**.
+This document lists all CLI entry points, batch scripts, server options, engine flags (`architec.exe`, `architec-q4.exe`, `architec-vision.exe`, `architec-launcher.exe`), utility tools, HTTP API endpoints, and environment variables in **ArcHitecture-core v1.9.0**.
 
 ---
 
@@ -37,9 +37,10 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `--tokenizer <dir>` | *(from config)* | Tokenizer directory override |
 | `--vision <path>` | *(from config)* | Enable/override Vision runner config |
 | `--keepwarm-s <sec>` | `25` | Idle keepwarm interval in seconds (prevents Windows WDDM ~60 s VRAM eviction) |
-| `--lang-guard` | `off` \| `auto` \| `ja` | Dynamic Japanese Language Guard mode (default `off`; `auto` recommended for Japanese) |
-| `--lang-guard-think` | *(flag)* | Also apply Language Guard inside `<think>` blocks |
-| `--top-nsigma <val>` | `-1.0` (OFF) | Default Top-$n\sigma$ sampling threshold on `architec-q4.exe` (`1.2` recommended for `T=1.0` thinking) |
+| `--lang-guard` | `off` \| `auto` \| `ja` \| `ja-soft` \| `ja-hard` | Dynamic Japanese Language Guard v2 mode (default `off` on Qwen3.8; `prepare_model.py` enables `auto` with `relax_consecutive_hits=0` and Think-Lite Guard on Qwen4; use `ja-hard` for strict suppression) |
+| `--lang-guard-think` | *(flag)* | Apply full-strength Language Guard inside `<think>` blocks (default on Qwen4 `auto` uses Think-Lite `0.5x` static foreign bias with `ctx_bias` free) |
+| `--top-nsigma <val>` | `-1.0` (OFF) | Default Top-$n\sigma$ sampling threshold on `architec-q4.exe` (`prepare_model.py` sets `1.2` by default on Qwen4; `ARCHI_TOP_NSIGMA=-1` overrides config) |
+| `--ephemeral` / `--no-ephemeral` | *(off)* | Zero-disk confidential mode (`0 B` logs/checkpoints/profiles on disk + `SecureZeroMemory` scrub on exit) |
 | `--cvec-enabled` | `off` \| `on` | Enable Runtime Control Vector steering (default `off`) |
 | `--cvec-preset` | `auto` \| `off` | Auto-discover a matching `2560d` (`4..44`) or `2048d` (`4..36`) `.gguf` in `models\control_vectors\` when enabled without `--cvec-path` (default `auto`) |
 | `--cvec-path <gguf>` | — | Path to user-supplied Control Vector `.gguf` |
@@ -173,7 +174,10 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `ZES_ENABLE_SYSMAN=1` | Enables Level Zero Sysman VRAM telemetry (required on Intel Arc) |
 | `ARCHI_API_KEY=<secret>` | Enables Bearer / `X-API-Key` authentication on `:8080` |
 | `ARCHI_LANG_GUARD=0` | Hard Kill-Switch disabling Language Guard |
-| `ARCHI_TOP_NSIGMA=<f>` | Default Top-$n\sigma$ threshold on `architec-q4.exe` (`-1.0` OFF; `1.2` recommended for `T=1.0`) |
+| `ARCHI_LANG_GUARD_V2_LEX=0` | Kill-Switch disabling Language Guard v2 extended vocabulary lexicon (`ja_zh_variant`, `ja_zh_lex`, Hangul UTF-8 fragments, `space_en_func`) |
+| `ARCHI_LANG_GUARD_THINK_LITE=0` | Kill-Switch disabling `<think>` Think-Lite (`0.5x`) Guard |
+| `ARCHI_TOP_NSIGMA=<f>` | Default Top-$n\sigma$ threshold on `architec-q4.exe` (`<= 0` acts as Kill-Switch overriding config; `1.2` default on Qwen4) |
+| `ARCHI_EPHEMERAL=1` | Enables confidential zero-disk `--ephemeral` mode |
 | `ARCHI_CVEC_ENABLE=0` | Hard Kill-Switch disabling Runtime Control Vector loading and execution |
 | `ARCHI_VRAM_BUDGET_MIB=<M>` | Continuous VRAM cap in MiB for `architec-q4.exe` |
 | `ARCHI_MTP_DISABLE=1` | Hard-disables embedded `blk.40` MTP on `architec-q4.exe` |
@@ -182,7 +186,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `ARCHI_UMA_WDDM_CAP_MIB=<M>` / `ARCHI_UMA_L2_MIB=<M>` | Override Windows WDDM GPU residency cap (`0` disables) / non-WDDM L2 Victim/LRU RAM cache size (default up to `2048 MiB`) |
 | `ARCHI_BATCH_DISABLE=1` | Hard-disables multi-slot parallelism (forces 1-slot serial mode) |
 | `ARCHITEC_DISABLE_LOOP=1` | Hard Kill-Switch disabling Adaptive Looped (`F-loop`) execution |
-| `ARCHITEC_DISABLE_LOOP_FUSION=1` | Disables Step 5b-Opt fused `rms_blend` epilogue (diagnostic fallback) |
+| `ARCHITEC_DISABLE_LOOP_FUSION=1` | Disables fused `rms_blend` epilogue (diagnostic fallback) |
 | `ARCHITEC_DISABLE_LOOP_ADAPTIVE=1` | Disables `Auto` Gear dynamic pass selection |
 | `ARCHI_FORCE_AVX2=1` / `ARCHI_NO_AVXVNNI=1` | Force pure AVX2 CPU kernels / disable AVX-VNNI |
 | `ARCHI_FORCE_GENERIC_GPU=1` | Force generic dynamic-probe GPU path (Arc Pro B65 compatibility mode) |

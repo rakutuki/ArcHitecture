@@ -2094,6 +2094,7 @@ inline int run_serve_mode(B& b) {
             info.rt_ctl = 1;
             info.bias_def = 1;
             info.bias_ctx = 1;
+            info.bias_think_lite = 1;
             info.cvec_loaded = O::cvec().loaded() ? 1 : 0;
             if (O::kernels_loop_runtime_active()) {   // Wave 5b: only while the loop is on, so the stock INFO line stays byte-identical when it is off
                 const auto& lrc = O::kernels_loop_runtime_config();

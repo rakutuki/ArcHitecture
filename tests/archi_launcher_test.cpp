@@ -2082,6 +2082,48 @@ void test_v181_qwen4_companion_sync_and_active_bat_priority() {
     fs::remove_all(tmp, ec);
 }
 
+void test_aq1a_top_nsigma_and_relax_default() {
+    std::string err;
+    // Qwen4 + Language Guard ON, no explicit top_nsigma -> recommended 1.2 and relax_consecutive_hits = 0
+    {
+        LauncherConfig cfg;
+        CHECK(load_config_from_json_string(R"({"exe": "build/architec-q4.exe", "model_name": "architec-qwen4-35b-a3b",
+          "args": ["--pack", "data/packs/qwen4_35b_a3b_ud_q4_k_xl"],
+          "lang_guard": {"enabled": true, "mode": "auto"}})", cfg, &err));
+        CHECK(!cfg.has_top_nsigma);
+        JsonValue out = apply_config_to_json(cfg);
+        CHECK(out.find("lang_guard")->find("relax_consecutive_hits")->as_int() == 0);
+        CHECK(out.find("top_nsigma") != nullptr);
+        CHECK(std::fabs(out.find("top_nsigma")->as_double(-9.0) - 1.2) < 1e-9);
+    }
+    // Explicit JSON value (incl. a kill value) is preserved verbatim
+    {
+        LauncherConfig cfg;
+        CHECK(load_config_from_json_string(R"({"model_name": "architec-qwen4-35b-a3b", "top_nsigma": -1,
+          "lang_guard": {"enabled": true, "mode": "auto"}})", cfg, &err));
+        CHECK(cfg.has_top_nsigma && std::fabs(cfg.top_nsigma + 1.0) < 1e-9);
+        JsonValue out = apply_config_to_json(cfg);
+        CHECK(std::fabs(out.find("top_nsigma")->as_double(-9.0) + 1.0) < 1e-9);
+    }
+    // Qwen4 with Language Guard OFF: no top_nsigma injected
+    {
+        LauncherConfig cfg;
+        CHECK(load_config_from_json_string(R"({"model_name": "architec-qwen4-35b-a3b",
+          "lang_guard": {"enabled": false, "mode": "off"}})", cfg, &err));
+        JsonValue out = apply_config_to_json(cfg);
+        CHECK(out.find("top_nsigma") == nullptr);
+    }
+    // Non-Qwen4 (H / L packs): no interference even with Language Guard ON
+    {
+        LauncherConfig cfg;
+        CHECK(load_config_from_json_string(R"({"exe": "build/architec.exe", "model_name": "Qwen3.8-Flash-Next-IQ3_S",
+          "args": ["--pack", "data/packs/iq3_s"], "lang_guard": {"enabled": true, "mode": "auto"}})", cfg, &err));
+        JsonValue out = apply_config_to_json(cfg);
+        CHECK(out.find("top_nsigma") == nullptr);
+        CHECK(out.find("lang_guard")->find("relax_consecutive_hits")->as_int() == 0);
+    }
+}
+
 int main() {
     test_json_roundtrip_and_unknown_preservation();
     test_cli_generation_and_quoting();
@@ -2105,6 +2147,7 @@ int main() {
     test_wave5b_loop_adapter();
     test_wave66_all_5_profiles_cvec_preset_coexistence();
     test_v181_qwen4_companion_sync_and_active_bat_priority();
+    test_aq1a_top_nsigma_and_relax_default();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

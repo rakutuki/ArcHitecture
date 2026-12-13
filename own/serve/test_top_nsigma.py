@@ -57,6 +57,27 @@ class TestTopNSigmaResolution(unittest.TestCase):
             # Explicit <= 0 from CLI disables even if config/env set positive
             self.assertEqual(srv.resolve_default_top_nsigma(-1.0, {"top_nsigma": 1.1}), -1.0)
 
+    def test_env_kill_switch_overrides_config(self):
+        cfg = {"top_nsigma": 1.2}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ARCHI_TOP_NSIGMA", None)
+            os.environ.pop("ARCH_TOP_NSIGMA", None)
+            self.assertAlmostEqual(srv.resolve_default_top_nsigma(None, cfg), 1.2)
+            for kill_key in ("ARCHI_TOP_NSIGMA", "ARCH_TOP_NSIGMA"):
+                for kill_val in ("-1", "0", "-1.0"):
+                    os.environ.pop("ARCHI_TOP_NSIGMA", None)
+                    os.environ.pop("ARCH_TOP_NSIGMA", None)
+                    os.environ[kill_key] = kill_val
+                    self.assertEqual(srv.resolve_default_top_nsigma(None, cfg), -1.0, (kill_key, kill_val))
+                    # an explicit CLI value still wins over the env kill switch
+                    self.assertAlmostEqual(srv.resolve_default_top_nsigma(1.0, cfg), 1.0)
+            os.environ.pop("ARCH_TOP_NSIGMA", None)
+            os.environ["ARCHI_TOP_NSIGMA"] = "1.4"   # positive env does not override config
+            self.assertAlmostEqual(srv.resolve_default_top_nsigma(None, cfg), 1.2)
+        # env passed through the config "env" block (process env empty)
+        self.assertEqual(srv.resolve_default_top_nsigma(None, {"top_nsigma": 1.2, "env": {"ARCHI_TOP_NSIGMA": "-1"}}, env={}), -1.0)
+        self.assertEqual(srv.resolve_default_top_nsigma(None, {"top_nsigma": 1.2}, env={"ARCH_TOP_NSIGMA": "0"}), -1.0)
+
     def test_request_priority_top_level_vs_extra_body_vs_default(self):
         self.assertEqual(srv.resolve_request_top_nsigma({}, -1.0), -1.0)
         self.assertAlmostEqual(srv.resolve_request_top_nsigma({}, 1.0), 1.0)

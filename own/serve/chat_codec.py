@@ -190,6 +190,9 @@ class ChatTemplateWrapper:
         self.env = self.template = None
         self._supports_effort_off = False
         self._src_has_reasoning_effort = False
+        self._fallback_qwen4 = False
+        self._fallback_empty_think = ""
+        self._fallback_effort_header = False
         src = None
         if tokenizer_dir:
             d = Path(tokenizer_dir)
@@ -204,6 +207,10 @@ class ChatTemplateWrapper:
         if src:
             self._src_has_reasoning_effort = "reasoning_effort" in src
             self._supports_effort_off = "'off'" in src or '"off"' in src
+            if (self._src_has_reasoning_effort and self._supports_effort_off) or ("<think></think>" in src):
+                self._fallback_qwen4 = True
+                self._fallback_empty_think = "<think></think>"
+                self._fallback_effort_header = "Reasoning effort is set to " in src
             try:
                 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -242,12 +249,38 @@ class ChatTemplateWrapper:
             if preserve is not None:
                 ctx["preserve_thinking"] = preserve
             return self.template.render(**ctx)
+        if self._fallback_qwen4:
+            effort = kw.get("reasoning_effort")
+            if not (isinstance(effort, str) and effort.strip()):
+                effort = None
+            if enable_thinking is False or effort == "off":
+                thinking, effort_eff = False, "off"
+            else:
+                thinking = True
+                effort_eff = effort or "high"
+            return self._chatml(
+                messages, tools, add_generation_prompt, thinking,
+                empty_think=self._fallback_empty_think,
+                effort_header=(effort_eff if self._fallback_effort_header else None),
+            )
         return self._chatml(messages, tools, add_generation_prompt, bool(enable_thinking))
 
     @staticmethod
-    def _chatml(messages, tools, gen, thinking):
+    def _chatml(messages, tools, gen, thinking, empty_think="", effort_header=None):
         out = []
-        if tools:
+        if effort_header is not None:
+            hdr = "Reasoning effort is set to %s." % effort_header
+            sysmsg = ""
+            if messages and messages[0]["role"] == "system":
+                sysmsg, messages = messages[0].get("content") or "", messages[1:]
+            body = (hdr + "\n\n" + sysmsg) if sysmsg else hdr
+            if tools:
+                spec = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
+                out.append("%ssystem\n%s\n\n# Tools\n<tools>\n%s\n</tools>\nCall a tool with <tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call>%s\n"
+                           % (IM_START, body, spec, IM_END))
+            else:
+                out.append("%ssystem\n%s%s\n" % (IM_START, body, IM_END))
+        elif tools:
             spec = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
             sysmsg = ""
             if messages and messages[0]["role"] == "system":
@@ -265,7 +298,7 @@ class ChatTemplateWrapper:
                     {"name": fn.get("name"), "arguments": fn.get("arguments")}, ensure_ascii=False)
             out.append("%s%s\n%s%s\n" % (IM_START, role, content, IM_END))
         if gen:
-            out.append(IM_START + "assistant\n" + ("<think>\n" if thinking else ""))
+            out.append(IM_START + "assistant\n" + ("<think>\n" if thinking else empty_think))
         return "".join(out)
 
 
