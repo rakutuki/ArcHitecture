@@ -417,6 +417,9 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// Wave 9 Stage W9-1a: self-calibrated control-vector prefill residual tap batch mode (ACVI in -> ACVT out).
+    std::string cvec_tap_in;               ///< --cvec-tap-in PATH (ACVI tokenized prompt batch)
+    std::string cvec_tap_out;              ///< --cvec-tap-out PATH (ACVT layer residual + probe output)
     /// Wave 5b: Adaptive Looped execution of the Core segment (L12..27).  Disabled (0 B, 0-ULP stock path) while
     /// loop_adapter is empty; see own/q4/weights/loop_sidecar_q4.hpp for the semantics and the kill-switches.
     std::string loop_adapter;               ///< --loop-adapter PATH (loop_sidecar.safetensors or its directory)
@@ -574,6 +577,8 @@ inline void print_usage(std::FILE* out = stderr) {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|shared|single:L  per-layer directions (default), shared first layer, or layer L\n"
+                 "  --cvec-tap-in FILE   Wave 9: batch residual tap mode input (ACVI tokenized prompts; requires --cvec-tap-out)\n"
+                 "  --cvec-tap-out FILE  Wave 9: batch residual tap mode output (ACVT per-layer last-token residuals + probe)\n"
                  "  --loop-adapter PATH  Adaptive Looped Core (L12..27): loop_sidecar.safetensors or its directory\n"
                  "                       (sibling loop_sidecar.json is read; default: disabled, 0 B, stock path)\n"
                  "  --loop-mode off|auto|fixed  off = T=1 bypass, auto = adaptive early exit (default once an adapter\n"
@@ -1108,6 +1113,8 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             else if (v == "off" || v == "0" || v == "false" || v == "no" || v == "none") o.mtp_adaptive_window = "off";
             else return fail("architec generate: --mtp-adaptive-window takes auto, on, or off");
         }
+        else if (a == "--cvec-tap-in") o.cvec_tap_in = next("--cvec-tap-in");
+        else if (a == "--cvec-tap-out") o.cvec_tap_out = next("--cvec-tap-out");
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the last colon separates the scale from the path

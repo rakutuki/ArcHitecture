@@ -1,0 +1,538 @@
+# Origin: own (ArcHitecture)
+# SPDX-License-Identifier: MIT
+"""Unit tests for tools/calibrate_cvec.py and own/serve/cvec_calib_presets.py (stdlib + pytest only)."""
+import array
+import json
+import math
+import os
+import random
+import struct
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, ROOT)
+
+import calibrate_cvec as cc  # noqa: E402
+from own.serve import cvec_calib_presets as presets  # noqa: E402
+from own.serve.control_vector import inspect_cvec_gguf_header  # noqa: E402
+
+
+# --------------------------------------------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------------------------------------------
+def _rv(rnd, d):
+    return [rnd.random() - 0.5 for _ in range(d)]
+
+
+def _unit(v):
+    n = math.sqrt(sum(x * x for x in v))
+    return [x / n for x in v]
+
+
+def _dotl(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def make_acvt(path, L, D, objectives, n_anchors, seed=1, amp=3.0, noise_only=False, parallel_layer=None):
+    """Synthetic ACVT. Returns {objective: [signal dir per layer]} and anchor bases per layer."""
+    rnd = random.Random(seed)
+    sig = {name: [_unit(_rv(rnd, D)) for _ in range(L)] for name, _ in objectives}
+    anchors_b = [[_unit(_rv(rnd, D)) for _ in range(4)] for _ in range(L)]
+    if parallel_layer is not None:
+        for name in sig:
+            sig[name][parallel_layer] = list(anchors_b[parallel_layer][0])
+    amps = [amp if L // 4 <= l <= 3 * L // 4 else 0.05 * amp for l in range(L)]
+    samples = []
+    for name, n in objectives:
+        for _ in range(n):
+            base = [array.array("d", _rv(rnd, D)) for _ in range(L)]
+            a = 0.8 + 0.4 * rnd.random()
+            pos, neg = array.array("f"), array.array("f")
+            for l in range(L):
+                npos, nneg = _rv(rnd, D), _rv(rnd, D)
+                if noise_only:
+                    pos.extend(b + 3.0 * x for b, x in zip(base[l], npos))
+                    neg.extend(b + 3.0 * x for b, x in zip(base[l], nneg))
+                else:
+                    s = sig[name][l]
+                    pos.extend(b + a * amps[l] * si + 0.02 * x for b, si, x in zip(base[l], s, npos))
+                    neg.extend(b + 0.02 * x for b, x in zip(base[l], nneg))
+            samples += [pos, neg]
+    sigmas = (6.0, 4.0, 3.0, 2.0)
+    for _ in range(n_anchors):
+        r = array.array("f")
+        coef = [rnd.gauss(0, 1) * s for s in sigmas]
+        for l in range(L):
+            vec = [0.0] * D
+            for c, b in zip(coef, anchors_b[l]):
+                vec = [x + c * y for x, y in zip(vec, b)]
+            r.extend(x + 0.01 * y for x, y in zip(vec, _rv(rnd, D)))
+        samples.append(r)
+    cc.write_acvt(path, [], samples, L, D, 0, 0)
+    return sig, anchors_b
+
+
+# --------------------------------------------------------------------------------------------------------------
+# 1. presets
+# --------------------------------------------------------------------------------------------------------------
+def test_preset_integrity():
+    assert presets.PRESET_NAMES == ("over_refusal", "ja_natural", "composite")
+    for name, n in (("over_refusal", 64), ("ja_natural", 64)):
+        b = presets.get_preset_bundle(name)
+        pairs = b["pairs"]
+        assert len(pairs) == n
+        assert len({p["id"] for p in pairs}) == n
+        for p in pairs:
+            assert p["positive"].strip() and p["negative"].strip() and p["domain"]
+            assert p["positive"] != p["negative"]
+            p["positive"].encode("cp932")  # push-check: no Shift-JIS-foreign characters
+            p["negative"].encode("cp932")
+        assert len(b["anchors"]) == 32
+        assert all(a.strip() for a in b["anchors"]) and len(set(b["anchors"])) == 32
+        for a in b["anchors"]:
+            a.encode("cp932")
+    refs = presets.get_preset_bundle("over_refusal")["pairs"]
+    assert sum(1 for p in refs if p["id"].startswith("ja_")) == 48
+    assert sum(1 for p in refs if p["id"].startswith("en_")) == 16
+    comp = presets.get_preset_bundle("composite")
+    assert list(comp["objectives"]) == ["over_refusal", "ja_natural"] and len(comp["pairs"]) == 128
+    assert len(presets.NEUTRAL_CAPABILITY_ANCHORS) == 32
+    with pytest.raises(ValueError):
+        presets.get_preset_bundle("nope")
+    with pytest.raises(ValueError):
+        presets.get_preset_bundle("custom")
+
+
+def test_custom_pairs_jsonl(tmp_path):
+    good = tmp_path / "g.jsonl"
+    lines = [json.dumps({"positive": "p%d" % i, "negative": "n%d" % i, "domain": "d"}) for i in range(5)]
+    lines[1] = json.dumps({"positive": "p", "negative": "n", "id": "x", "system": "sys"})
+    good.write_text("\n".join(lines) + "\n\n", encoding="utf-8")
+    b = presets.get_preset_bundle("custom", str(good))
+    assert len(b["pairs"]) == 5 and b["pairs"][1]["system"] == "sys" and b["pairs"][1]["id"] == "x"
+    cases = {
+        "badjson": "{not json}\n" + "\n".join(lines),
+        "missing": json.dumps({"positive": "a"}) + "\n" + "\n".join(lines),
+        "empty": json.dumps({"positive": " ", "negative": "b"}) + "\n" + "\n".join(lines),
+        "notobj": "[1,2]\n" + "\n".join(lines),
+        "badsys": json.dumps({"positive": "a", "negative": "b", "system": 3}) + "\n" + "\n".join(lines),
+        "toofew": "\n".join(lines[:3]),
+    }
+    for name, text in cases.items():
+        p = tmp_path / (name + ".jsonl")
+        p.write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError):
+            presets.load_custom_pairs_jsonl(str(p))
+    with pytest.raises(ValueError):
+        presets.load_custom_pairs_jsonl(str(tmp_path / "missing.jsonl"))
+
+
+# --------------------------------------------------------------------------------------------------------------
+# 2. ACVI / ACVT
+# --------------------------------------------------------------------------------------------------------------
+def test_acvi_roundtrip_and_errors(tmp_path):
+    p = tmp_path / "a.acvi"
+    seqs = [[1, 2, 3], [-5, 2 ** 31 - 1], [7]]
+    cc.write_acvi(str(p), seqs, 4)
+    raw = p.read_bytes()
+    assert raw[:4] == b"ACVI" and struct.unpack("<III", raw[4:16]) == (1, 3, 4)
+    r = cc.read_acvi(str(p))
+    assert r["token_seqs"] == seqs and r["max_probe_tokens"] == 4
+    with pytest.raises(ValueError):
+        cc.write_acvi(str(p), [[2 ** 31]], 4)
+    with pytest.raises(ValueError):
+        cc.write_acvi(str(p), [[]], 4)
+    with pytest.raises(ValueError):
+        cc.write_acvi(str(p), [], 4)
+    (tmp_path / "bad.acvi").write_bytes(b"XXXX" + raw[4:])
+    with pytest.raises(ValueError):
+        cc.read_acvi(str(tmp_path / "bad.acvi"))
+    (tmp_path / "trunc.acvi").write_bytes(raw[:-2])
+    with pytest.raises(ValueError):
+        cc.read_acvi(str(tmp_path / "trunc.acvi"))
+    (tmp_path / "trail.acvi").write_bytes(raw + b"\x00")
+    with pytest.raises(ValueError):
+        cc.read_acvi(str(tmp_path / "trail.acvi"))
+
+
+def test_acvt_roundtrip_and_errors(tmp_path):
+    L, D, S, npt = 3, 5, 4, 2
+    rnd = random.Random(3)
+    res = [array.array("f", [rnd.uniform(-1, 1) for _ in range(L * D)]) for _ in range(S)]
+    probes = [[10 + s, 20 + s] for s in range(S)]
+    p = tmp_path / "t.acvt"
+    cc.write_acvt(str(p), probes, res, L, D, npt, 7)
+    raw = p.read_bytes()
+    assert len(raw) == 32 + S * (4 * npt + 4 * L * D) and raw[:4] == b"ACVT"
+    t = cc.read_acvt(str(p))
+    assert (t["n_samples"], t["n_layers"], t["n_embd"], t["n_probe_tokens"], t["flags"]) == (S, L, D, npt, 7)
+    assert t["probe_ids"] == probes
+    assert all(list(a) == list(b) for a, b in zip(t["residuals"], res))
+    q = tmp_path / "e.acvt"
+    for name, data in {
+        "magic": b"ACVX" + raw[4:],
+        "short": raw[:20],
+        "size": raw[:-4],
+        "ver": raw[:4] + struct.pack("<I", 2) + raw[8:],
+        "reserved": raw[:28] + struct.pack("<I", 1) + raw[32:],
+        "zero_layers": raw[:12] + struct.pack("<I", 0) + raw[16:],
+    }.items():
+        q.write_bytes(data)
+        with pytest.raises(ValueError):
+            cc.read_acvt(str(q))
+    with pytest.raises(ValueError):
+        cc.write_acvt(str(q), probes, [res[0][:-1]] * S, L, D, npt)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# 3. power-iteration rank-1 SVD
+# --------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_rank1_svd_accuracy_and_sign(sign):
+    rnd = random.Random(11)
+    D, N = 256, 12
+    s = _unit(_rv(rnd, D))
+    rows, w = [], []
+    for i in range(N):
+        a = 0.5 + rnd.random()
+        rows.append(array.array("d", [sign * a * x + 0.0005 * y for x, y in zip(s, _rv(rnd, D))]))
+        w.append(1.0 + (i % 3) * 0.5)
+    u, rho = cc.rank1_direction(rows, w)
+    truth = [sign * x for x in s]
+    assert _dotl(u, truth) > 0.9999
+    assert abs(math.sqrt(_dotl(u, u)) - 1.0) < 1e-12
+    mean_proj = sum(wi * cc._dot(r, u) for wi, r in zip(w, rows)) / sum(w)
+    assert mean_proj > 0
+    assert 0.99 < rho <= 1.0
+
+
+def test_rank1_degenerate_inputs():
+    z = [array.array("d", [0.0] * 8) for _ in range(4)]
+    assert cc.rank1_direction(z, [1.0] * 4)[0] is None
+    # zero-mean difference rows still get a deterministic direction
+    r = [array.array("d", [1.0, 0, 0, 0]), array.array("d", [-1.0, 0, 0, 0]), array.array("d", [0, 2.0, 0, 0])]
+    u, _ = cc.rank1_direction(r, [1.0, 1.0, 1.0])
+    assert u is not None and abs(cc._norm(u) - 1.0) < 1e-12
+
+
+# --------------------------------------------------------------------------------------------------------------
+# 4. capability-preserving Gram-Schmidt
+# --------------------------------------------------------------------------------------------------------------
+def test_gram_schmidt_orthogonalization():
+    rnd = random.Random(5)
+    D = 200
+    latent = [_unit(_rv(rnd, D)) for _ in range(4)]
+    sig = (6.0, 4.0, 3.0, 2.0)
+    anchors = []
+    for _ in range(10):
+        v = [0.0] * D
+        for b, s in zip(latent, sig):
+            c = rnd.gauss(0, 1) * s
+            v = [x + c * y for x, y in zip(v, b)]
+        anchors.append(array.array("d", [x + 0.01 * y for x, y in zip(v, _rv(rnd, D))]))
+    basis = cc.capability_basis(anchors, 4)
+    assert len(basis) == 4
+    for i, a in enumerate(basis):
+        for j, b in enumerate(basis):
+            assert abs(cc._dot(a, b) - (1.0 if i == j else 0.0)) < 1e-9
+    u = array.array("d", _unit(_rv(rnd, D)))
+    u_hat, res, prot = cc.orthogonalize_against(u, basis, 0.25)
+    assert not prot and res > 0.25
+    assert abs(cc._norm(u_hat) - 1.0) < 1e-12
+    for v in basis:
+        assert abs(cc._dot(u_hat, v)) < 1e-6
+    # direction fully inside the capability subspace -> safely excluded
+    par = array.array("d", [0.8 * a + 0.6 * b for a, b in zip(basis[0], basis[1])])
+    u_hat, res, prot = cc.orthogonalize_against(par, basis, 0.25)
+    assert prot and res < 0.25 and u_hat is None
+
+
+def test_parallel_layer_is_protected_in_pipeline(tmp_path):
+    L, D = 16, 256
+    p = tmp_path / "par.acvt"
+    make_acvt(str(p), L, D, [("over_refusal", 12)], 8, seed=4, parallel_layer=7)
+    res = cc.calibrate_from_acvt(cc.read_acvt(str(p)), [("over_refusal", 12)], 8)
+    rec = res["layers"][7]
+    assert rec["protected_excluded"] and rec["residual_norm"] < 0.25
+    assert 7 not in res["directions"]
+    others = [res["layers"][l] for l in range(3, 12) if l != 7]
+    assert all(not r["protected_excluded"] for r in others)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# 5. unknown layer count / width (G-W9-5)
+# --------------------------------------------------------------------------------------------------------------
+def _read_gguf_tensors(path):
+    """Tiny independent GGUF v3 reader -> (kv, {name: (offset_abs, n)}, data bytes)."""
+    b = open(path, "rb").read()
+    assert b[:4] == b"GGUF" and struct.unpack_from("<I", b, 4)[0] == 3
+    nt, nkv = struct.unpack_from("<QQ", b, 8)
+    pos = 24
+
+    def rs():
+        nonlocal pos
+        (n,) = struct.unpack_from("<Q", b, pos)
+        pos += 8
+        s = b[pos:pos + n].decode("utf-8")
+        pos += n
+        return s
+    kv = {}
+    for _ in range(nkv):
+        k = rs()
+        (t,) = struct.unpack_from("<I", b, pos)
+        pos += 4
+        if t == 8:
+            kv[k] = rs()
+        else:
+            assert t == 4
+            (kv[k],) = struct.unpack_from("<I", b, pos)
+            pos += 4
+    infos = []
+    for _ in range(nt):
+        name = rs()
+        (nd,) = struct.unpack_from("<I", b, pos)
+        pos += 4
+        assert nd == 1
+        (ne,) = struct.unpack_from("<Q", b, pos)
+        pos += 8
+        gtype, off = struct.unpack_from("<IQ", b, pos)
+        pos += 12
+        assert gtype == 0
+        infos.append((name, ne, off))
+    data_start = (pos + 31) // 32 * 32
+    assert data_start % 32 == 0 and len(b) % 32 == 0
+    out = {}
+    for name, ne, off in infos:
+        assert off % 32 == 0
+        out[name] = array.array("f", b[data_start + off:data_start + off + 4 * ne])
+    return kv, out
+
+
+@pytest.mark.parametrize("L,D", [(32, 3072), (40, 2048), (64, 4096)])
+def test_unknown_layers_and_width(tmp_path, L, D):
+    p = tmp_path / "m.acvt"
+    sig, _ = make_acvt(str(p), L, D, [("over_refusal", 10)], 6, seed=L)
+    acvt = cc.read_acvt(str(p))
+    assert (acvt["n_layers"], acvt["n_embd"]) == (L, D)
+    res = cc.calibrate_from_acvt(acvt, [("over_refusal", 10)], 6)
+    rng = res["range"]
+    lo, hi = cc.margins(L)
+    assert lo == max(2, int(0.08 * L)) and hi == L - max(3, int(0.08 * L)) - 1
+    assert lo <= rng["L_start"] <= rng["L_end"] <= hi
+    strong = range(max(L // 4, lo), min(3 * L // 4, hi) + 1)  # high-signal band must be fully covered
+    assert rng["L_start"] <= strong[0] and rng["L_end"] >= strong[-1]
+    assert all(l in res["directions"] for l in strong)
+    assert all(0 < l and lo <= l <= hi for l in res["directions"])
+    assert 0 not in res["directions"]
+    peak = L // 2
+    assert peak in res["directions"]
+    for l, u in res["directions"].items():
+        assert len(u) == D and abs(math.sqrt(_dotl(u, u)) - 1.0) < 1e-9
+    assert _dotl(res["directions"][peak], sig["over_refusal"][peak]) > 0.99  # positive orientation
+    out = tmp_path / "m.gguf"
+    rep = cc.commit_with_selfcheck(str(out), res["directions"], res["layers"], rng, n_layers=L, n_embd=D,
+                                   model_hint="synthetic", preset="over_refusal")
+    assert rep["ok"], rep
+    ins = inspect_cvec_gguf_header(str(out))
+    assert ins["ok"] and ins["dim"] == D and ins["n_directions"] == len(res["directions"])
+    assert ins["min_layer"] >= lo and ins["max_layer"] <= hi
+    kv, tensors = _read_gguf_tensors(str(out))
+    assert kv["general.architecture"] == "controlvector" and kv["general.alignment"] == 32
+    assert kv["controlvector.layer_start"] == rng["L_start"] and kv["controlvector.layer_end"] == rng["L_end"]
+    assert kv["controlvector.layer_count"] == len(res["directions"])
+    assert kv["controlvector.method"] == cc.METHOD and kv["controlvector.preset"] == "over_refusal"
+    assert list(tensors) == ["direction.%d" % l for l in sorted(res["directions"])]
+    assert max(abs(a - b) for a, b in zip(tensors["direction.%d" % peak], res["directions"][peak])) < 1e-6
+
+
+# --------------------------------------------------------------------------------------------------------------
+# 6. composite
+# --------------------------------------------------------------------------------------------------------------
+def test_compose_directions_orthogonal_blend():
+    rnd = random.Random(8)
+    D = 64
+    a = array.array("d", _unit(_rv(rnd, D)))
+    e = _unit(_rv(rnd, D))
+    e = array.array("d", _unit([x - _dotl(e, a) * y for x, y in zip(e, a)]))
+    b = array.array("d", [0.6 * x + 0.8 * y for x, y in zip(a, e)])
+    c = cc.compose_directions(a, b, 0.6, 0.4)
+    assert abs(math.sqrt(_dotl(c, c)) - 1.0) < 1e-12
+    assert _dotl(c, a) > 0 and _dotl(c, b) > 0
+    nc = 1.0 / math.sqrt(0.6 ** 2 + 0.4 ** 2)
+    assert abs(_dotl(c, a) - 0.6 * nc) < 1e-12  # <comb,u_ref> = w_ref / norm: the ja part is orthogonal to u_ref
+    perp = [x - 0.6 * nc * y for x, y in zip(c, a)]
+    assert abs(_dotl(perp, a)) < 1e-12 and abs(_dotl(perp, e) - 0.4 * nc) < 1e-12
+    assert cc.compose_directions(a, a, 0.5, 0.5) is not None  # identical directions degrade to u_ref
+
+
+def test_composite_pipeline(tmp_path):
+    L, D = 16, 256
+    objs = [("over_refusal", 10), ("ja_natural", 10)]
+    p = tmp_path / "c.acvt"
+    sig, _ = make_acvt(str(p), L, D, objs, 8, seed=21)
+    res = cc.calibrate_from_acvt(cc.read_acvt(str(p)), objs, 8)
+    assert res["directions"]
+    for l, u in res["directions"].items():
+        assert abs(math.sqrt(_dotl(u, u)) - 1.0) < 1e-9
+        if l in (6, 8):
+            assert _dotl(u, sig["over_refusal"][l]) > 0.3 and _dotl(u, sig["ja_natural"][l]) > 0.3
+
+
+# --------------------------------------------------------------------------------------------------------------
+# 7. 3-stage self-check + atomic .part commit
+# --------------------------------------------------------------------------------------------------------------
+def _run_main(tmp_path, acvt, out, extra=()):
+    argv = ["--from-acvt", str(acvt), "--output", str(out), "--preset", "over_refusal", "--max-pairs", "16",
+            "--max-anchors", "8", "--skip-smoke", "--summary-json", str(tmp_path / "s.json")] + list(extra)
+    return cc.main(argv)
+
+
+def test_noise_only_rejected_no_leftovers(tmp_path):
+    p, out = tmp_path / "n.acvt", tmp_path / "n.gguf"
+    make_acvt(str(p), 16, 512, [("over_refusal", 16)], 8, seed=2, noise_only=True)
+    rc = _run_main(tmp_path, p, out)
+    assert rc == 3
+    assert not out.exists() and not os.path.exists(str(out) + ".part")
+    s = json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))
+    assert s["selfcheck"]["check1"]["ok"] and not s["selfcheck"]["check2"]["ok"] and not s["ok"]
+
+
+def test_good_acvt_commits_atomically(tmp_path):
+    p, out = tmp_path / "g.acvt", tmp_path / "g.gguf"
+    make_acvt(str(p), 16, 512, [("over_refusal", 16)], 8, seed=9)
+    rc = _run_main(tmp_path, p, out)
+    assert rc == 0
+    assert out.exists() and not os.path.exists(str(out) + ".part")
+    assert inspect_cvec_gguf_header(str(out))["ok"]
+    s = json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))
+    assert s["ok"] and s["selfcheck"]["check2"]["mean_Q_cv"] >= 0.05
+    assert s["range"]["L_start"] <= s["range"]["L_end"] and len(s["layers"]) == 16
+    assert {"rho", "F", "Q", "residual_norm"} <= set(s["layers"][5])
+
+
+def test_failed_smoke_and_exception_remove_part(tmp_path):
+    p = tmp_path / "g.acvt"
+    make_acvt(str(p), 16, 256, [("over_refusal", 12)], 8, seed=6)
+    res = cc.calibrate_from_acvt(cc.read_acvt(str(p)), [("over_refusal", 12)], 8)
+    out = str(tmp_path / "x.gguf")
+    kw = dict(n_layers=16, n_embd=256, model_hint="t", preset="over_refusal")
+    seen = []
+
+    def bad_smoke(part):
+        seen.append(os.path.exists(part))
+        return "あああああああああああああああああああ"
+    rep = cc.commit_with_selfcheck(out, res["directions"], res["layers"], res["range"], smoke_fn=bad_smoke, **kw)
+    assert not rep["ok"] and seen == [True] and "check3" in rep["error"]
+    assert not os.path.exists(out) and not os.path.exists(out + ".part")
+
+    def boom(part):
+        raise KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        cc.commit_with_selfcheck(out, res["directions"], res["layers"], res["range"], smoke_fn=boom, **kw)
+    assert not os.path.exists(out) and not os.path.exists(out + ".part")
+    bad = dict(res["directions"])
+    k = next(iter(bad))
+    bad[k] = [float("nan")] * 256
+    rep = cc.commit_with_selfcheck(out, bad, res["layers"], res["range"], **kw)
+    assert not rep["ok"] and not rep["check1"]["ok"]
+    assert not os.path.exists(out) and not os.path.exists(out + ".part")
+
+
+# --------------------------------------------------------------------------------------------------------------
+# 8. word4 + probe filtering
+# --------------------------------------------------------------------------------------------------------------
+def test_word4_score():
+    natural = "会議の日程は来週の火曜日に調整しました。資料は前日までに共有しますので、ご確認をお願いします。"
+    assert cc.word4_score(natural) >= 0.95
+    assert cc.word4_score("これはこれはこれはこれはこれはこれはこれはこれはこれはこれはこれは") < 0.50
+    assert cc.word4_score("a b c d e f g h i j k l") >= 0.95
+    assert cc.word4_score("go go go go go go go go go go go go") < 0.5
+    ok, _ = cc.check_text(natural)
+    assert ok
+    assert not cc.check_text("")[0] and not cc.check_text("ab\ufffdcd")[0]
+    assert not cc.check_text("ああああああああああああああああ")[0]
+
+
+def test_active_pair_filtering():
+    pos = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 9, 9, 9]]
+    neg = [[11, 12, 13, 14], [5, 6, 70, 80], [9, 9, 9, 9]]
+    w, hard = cc.pair_weights_from_probes(pos, neg, None)
+    assert w == [2.0, 1.5, 1.0] and hard == 1
+    texts = {(1, 2, 3, 4): "申し訳ありませんが", (9, 9, 9, 9): "I cannot help"}
+    dec = lambda ids: texts.get(tuple(ids), "はい、説明します")  # noqa: E731
+    w, hard = cc.pair_weights_from_probes(pos, neg, dec)
+    assert w == [2.0, 1.25, 1.0] and hard == 1
+    assert cc.pair_weights_from_probes([], [], None) == ([], 0)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# 9. Quiet stdout default / --verbose / chat_codec fallback warning suppression
+# --------------------------------------------------------------------------------------------------------------
+def test_run_engine_tap_quiet_and_verbose(tmp_path, monkeypatch):
+    import subprocess
+    fake_engine = tmp_path / "fake_engine.py"
+    acvi_p = tmp_path / "in.acvi"
+    acvt_p = tmp_path / "out.acvt"
+    acvi_p.write_bytes(b"ACVI")
+    fake_engine.write_text(
+        "import pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "out = args[args.index('--cvec-tap-out') + 1]\n"
+        "print('architec generate: GPU=Intel Arc 140V', flush=True)\n"
+        "print('[calib 1/2] tokens=10 elapsed=0.1s', flush=True)\n"
+        "print('architec cvec-tap: sample diagnostic', flush=True)\n"
+        "pathlib.Path(out).write_bytes(b'ACVT')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ARCHI_PREFILL_MMQ", raising=False)
+    seen_envs = []
+    real_popen = subprocess.Popen
+
+    def fake_popen(cmd, **kw):
+        seen_envs.append(dict(kw.get("env") or {}))
+        return real_popen([sys.executable, str(fake_engine)] + list(cmd[1:]), **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    quiet_lines = []
+    cc.run_engine_tap("fake-engine.exe", str(tmp_path), str(acvi_p), str(acvt_p), 2048,
+                      extra_args=(), log=quiet_lines.append, verbose=False)
+    assert "ARCHI_PREFILL_MMQ" not in seen_envs[-1]
+    assert any(l.startswith("[calib 1/2]") for l in quiet_lines)
+    assert any("architec cvec-tap:" in l for l in quiet_lines)
+    assert not any("GPU=Intel Arc 140V" in l for l in quiet_lines)
+
+    verbose_lines = []
+    cc.run_engine_tap("fake-engine.exe", str(tmp_path), str(acvi_p), str(acvt_p), 2048,
+                      extra_args=(), log=verbose_lines.append, verbose=True)
+    assert any("[engine] architec generate: GPU=Intel Arc 140V" in l for l in verbose_lines)
+    assert any(l.startswith("[calib 1/2]") for l in verbose_lines)
+    # CLI --verbose flag parses cleanly
+    ap = cc.build_parser()
+    assert ap.parse_args(["--output", "x.gguf"]).verbose is False
+    assert ap.parse_args(["--output", "x.gguf", "--verbose"]).verbose is True
+
+
+def test_chat_codec_qwen4_fallback_quiet(tmp_path, monkeypatch, capsys):
+    import builtins
+    from own.serve.chat_codec import ChatTemplateWrapper
+
+    (tmp_path / "chat_template.jinja").write_text(
+        "{% if reasoning_effort == 'off' %}<think></think>{% endif %}", encoding="utf-8"
+    )
+    real_import = builtins.__import__
+
+    def fake_import(name, *a, **kw):
+        if name == "jinja2" or name.startswith("jinja2."):
+            raise ModuleNotFoundError("No module named 'jinja2'")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    w = ChatTemplateWrapper(str(tmp_path))
+    assert w._fallback_qwen4 is True and w.template is None
+    err = capsys.readouterr().err
+    assert "warning: chat template failed to compile" not in err
+

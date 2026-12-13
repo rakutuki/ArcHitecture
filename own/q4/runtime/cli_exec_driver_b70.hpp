@@ -38,6 +38,7 @@
 #include "../../runtime/adapt_tier_b70.hpp"
 #include "../../runtime/batch_scheduler_b70.hpp"
 #include "cli_options_b70.hpp"
+#include "cvec_tap_q4.hpp"
 #include "mtp_adaptive_q4.hpp"
 #include "../../runtime/cli_runner_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
@@ -128,6 +129,11 @@ inline int run_cli_exec(B& b) {
     auto& sp = b.sp; (void) sp;
     auto& tgraph = b.tgraph; (void) tgraph;
     auto& thits = b.thits; (void) thits;
+
+    // Wave 9 Stage W9-1a: self-calibrated Control Vector residual tap batch mode (--cvec-tap-in / --cvec-tap-out)
+    if (!o.cvec_tap_in.empty()) {
+        return archi_own::cvec_tap_q4::run_cvec_tap_batch<O>(b);
+    }
 
     // ---- plan v0.3 P5: the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop
     // then starts at the last prompt position, whose prediction is the first generated token.

@@ -225,8 +225,9 @@ class ChatTemplateWrapper:
                 self.template = self.env.from_string(src)
             except Exception as e:
                 self.template = None
-                sys.stderr.write("[chat_codec] warning: chat template failed to compile (%s: %s); "
-                                 "falling back to built-in ChatML\n" % (type(e).__name__, e))
+                if not (self._fallback_qwen4 and isinstance(e, ModuleNotFoundError)):
+                    sys.stderr.write("[chat_codec] warning: chat template failed to compile (%s: %s); "
+                                     "falling back to built-in ChatML\n" % (type(e).__name__, e))
 
     def render(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None, **kw):
         tools = normalize_tools(tools)

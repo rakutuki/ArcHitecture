@@ -13,6 +13,7 @@
 #include <algorithm>
 #include "../../runtime/env_b70.hpp"
 #include "q4_ephemeral_q4.hpp"
+#include "cvec_tap_q4.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1157,7 +1158,8 @@ inline bool run(Bind& b, const int64_t* tokens, int64_t n, int64_t pos0, std::st
                     int64_t routed = 0;   // the experts this layer routes to: a chunk's layer takes MMQ by their mean rows
                     for (int32_t e = 0; e < m.g->n_expert; ++e) routed += m.cnt[(size_t) e] > 0;
                     const int64_t below = O::u_mmq_plan().int8_below;
-                    const bool use_mmq = O::u_mmq_plan().any && O::u_mmq_plan().layer[(size_t) l] &&
+                    const bool use_mmq = !archi_own::cvec_tap_q4::tap_mode_active() &&
+                                         O::u_mmq_plan().any && O::u_mmq_plan().layer[(size_t) l] &&
                                          (below == INT64_MAX || T * O::K < below * std::max<int64_t>(routed, 1));
                     // set_helper: the experts the helper GPU computes this layer, the ones it holds that this GPU
                     // would stream and at most max_rows tokens O::route to (their rows last, after the CPU's)
@@ -2021,6 +2023,15 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                     if (steered)   // --control-vector-scaled
                         O::k_cvec_apply(m.R, l, T, O::D, nullptr, 0, nullptr, 0, false, m.cs);
                 }
+                // Wave 9 Stage W9-1a: zero-cost prefill residual tap (SPIR-V 0 B change; inactive in normal inference)
+                if (half == 1 && archi_own::cvec_tap_q4::tap_active() && c0 + T == n) {
+                    if (float* tap_dst = archi_own::cvec_tap_q4::tap_layer_dst(l, (size_t) O::D)) {
+                        if (!O::gpu_copy_async(tap_dst, m.R + (size_t) (T - 1) * O::D, (size_t) O::D * sizeof(float), m.cs)) {
+                            err = std::string("prefill cvec-tap: D2H copy failed: ") + O::gpu_last_error();
+                            return false;
+                        }
+                    }
+                }
             }
             return true;
         };
@@ -2559,7 +2570,9 @@ inline int mmq_env() {
     const char* env = archi::env::get("ARCHI_PREFILL_MMQ");
     return env == nullptr || env[0] == '\0' ? -1 : (int) std::strtol(env, nullptr, 10);
 }
-template <class O> inline bool mmq_wanted() { return O::mmq_chosen() && mmq_env() != 0; }
+template <class O> inline bool mmq_wanted() {
+    return !archi_own::cvec_tap_q4::tap_mode_active() && O::mmq_chosen() && mmq_env() != 0;
+}
 // ArcHitecture P29-2 (ARCHI_PREFILL_HC_FUSED etc.): the hc read's up product and mix in one kernel.  The conditions that
 // do not change between half-layers; `why` says what is missing (empty: on)
 inline bool hcf_env_flag(const char* name, bool dflt) {
