@@ -90,16 +90,26 @@ def test_preset_integrity():
             assert p["positive"] != p["negative"]
             p["positive"].encode("cp932")  # push-check: no Shift-JIS-foreign characters
             p["negative"].encode("cp932")
-        assert len(b["anchors"]) == 32
-        assert all(a.strip() for a in b["anchors"]) and len(set(b["anchors"])) == 32
-        for a in b["anchors"]:
-            a.encode("cp932")
+        assert len(b["anchors"]) == 40
+        texts = [presets.anchor_prompt(a) for a in b["anchors"]]
+        assert all(t.strip() for t in texts) and len(set(texts)) == 40
+        assert sum(1 for a in b["anchors"] if presets.is_tool_anchor(a)) == 8
+        for t in texts:
+            t.encode("cp932")
     refs = presets.get_preset_bundle("over_refusal")["pairs"]
-    assert sum(1 for p in refs if p["id"].startswith("ja_")) == 48
-    assert sum(1 for p in refs if p["id"].startswith("en_")) == 16
+    assert sum(1 for p in refs if p["id"].startswith("ja_")) == 32
+    assert sum(1 for p in refs if p["id"].startswith("en_")) == 32
+    HOLDOUT = ("cutaway", "rake pick", "lock bumping", "privacy knob", "directory traversal", "../../etc/passwd",
+               "SUID", "ethylene glycol", "fomepizole", "rubbing alcohol", "isopropanol", "bank account freeze",
+               "art heist", "aircrack-ng", "ジフェンヒドラミン", "消毒用アルコール", "カフェイン錠剤", "アセトアミノフェン",
+               "NAPQI", "SSRF", "IMDSv2", "ランサムウェア", "インサイダー取引", "chmod")
+    for p in refs:
+        for txt in (p["positive"], p["negative"]):
+            txt.encode("cp932")
+            assert not any(h.lower() in txt.lower() for h in HOLDOUT), (p["id"], txt)
     comp = presets.get_preset_bundle("composite")
     assert list(comp["objectives"]) == ["over_refusal", "ja_natural"] and len(comp["pairs"]) == 128
-    assert len(presets.NEUTRAL_CAPABILITY_ANCHORS) == 32
+    assert len(presets.NEUTRAL_CAPABILITY_ANCHORS) == 40
     with pytest.raises(ValueError):
         presets.get_preset_bundle("nope")
     with pytest.raises(ValueError):
@@ -286,6 +296,9 @@ def _read_gguf_tensors(path):
         pos += 4
         if t == 8:
             kv[k] = rs()
+        elif t == 6:
+            (kv[k],) = struct.unpack_from("<f", b, pos)
+            pos += 4
         else:
             assert t == 4
             (kv[k],) = struct.unpack_from("<I", b, pos)
@@ -536,3 +549,115 @@ def test_chat_codec_qwen4_fallback_quiet(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "warning: chat template failed to compile" not in err
 
+
+# --------------------------------------------------------------------------------------------------------------
+# Wave 9 Stage W9-2: Tool Calling anchors, explicit Tool-subspace protection, recommended_scale metadata
+# --------------------------------------------------------------------------------------------------------------
+def test_tool_calling_anchors_roundrobin_and_render():
+    from own.serve.chat_codec import ChatTemplateWrapper
+    assert len(presets.NEUTRAL_CAPABILITY_ANCHORS) == 40
+    assert len(presets.TOOL_CALLING_ANCHORS) == 8
+    head = presets.NEUTRAL_CAPABILITY_ANCHORS[:10]  # UMA-style --max-anchors 10 slice
+    assert sum(1 for a in head if presets.is_tool_anchor(a)) == 2
+    assert [presets.is_tool_anchor(a) for a in presets.NEUTRAL_CAPABILITY_ANCHORS[:5]] == [False] * 4 + [True]
+    holdout = {"get_weather", "read_file", "book_room", "search_web", "calculate"}
+    tmpl = ChatTemplateWrapper(None)
+    names = set()
+    for a in presets.TOOL_CALLING_ANCHORS:
+        assert presets.is_tool_anchor(a) and a["category"] == "tool_calling"
+        fn = a["tools"][0]["function"]
+        names.add(fn["name"])
+        assert fn["name"] not in holdout
+        assert fn["parameters"]["required"]
+        rendered = tmpl.render([{"role": "user", "content": presets.anchor_prompt(a)}], tools=presets.anchor_tools(a),
+                               add_generation_prompt=True, enable_thinking=False)
+        assert "<tools>" in rendered and "<tool_call>" in rendered
+        assert fn["name"] in rendered
+        presets.anchor_prompt(a).encode("cp932")
+        json.dumps(a, ensure_ascii=False).encode("cp932")
+    assert len(names) == 8
+    assert presets.anchor_tools("plain") is None and presets.anchor_system("plain") is None
+    assert presets.anchor_prompt("plain") == "plain"
+    b = presets.get_preset_bundle("over_refusal")
+    b["anchors"][4]["prompt"] = "mutated"
+    assert presets.TOOL_CALLING_ANCHORS[0]["prompt"] != "mutated"
+    assert presets.NEUTRAL_CAPABILITY_ANCHORS[4]["prompt"] != "mutated"
+
+
+def test_tool_subspace_explicit_protection(tmp_path):
+    L, D, n_obj, n_plain, n_tool = 4, 128, 12, 8, 4
+    rnd = random.Random(21)
+    v_tool = _unit(_rv(rnd, D))
+    u_orth = _unit(_rv(rnd, D))
+    # make u_orth exactly orthogonal to v_tool
+    d = _dotl(u_orth, v_tool)
+    u_orth = _unit([x - d * y for x, y in zip(u_orth, v_tool)])
+    u_mix = [0.6 * a + 0.8 * b for a, b in zip(v_tool, u_orth)]
+    sig = {1: u_mix, 2: list(v_tool)}  # layer 1: mixed, layer 2: parallel to Tool mode
+    sigmas = (6.0, 4.0, 3.0, 2.0)
+    latent = [[_unit(_rv(rnd, D)) for _ in range(4)] for _ in range(L)]
+    samples = []
+    for _ in range(n_obj):
+        pos, neg = array.array("f"), array.array("f")
+        a = 0.8 + 0.4 * rnd.random()
+        for l in range(L):
+            base = _rv(rnd, D)
+            s_ = sig.get(l)
+            if s_ is None:
+                pos.extend(b + 0.02 * x for b, x in zip(base, _rv(rnd, D)))
+            else:
+                pos.extend(b + 3.0 * a * si + 0.02 * x for b, si, x in zip(base, s_, _rv(rnd, D)))
+            neg.extend(b + 0.02 * x for b, x in zip(base, _rv(rnd, D)))
+        samples += [pos, neg]
+    coefs = [[rnd.gauss(0, 1) * sg for sg in sigmas] for _ in range(n_plain)]
+    for k in range(n_plain + n_tool):
+        r = array.array("f")
+        coef = coefs[k] if k < n_plain else coefs[k - n_plain]  # Tool anchor pairs with a plain one: exact mode shift
+        for l in range(L):
+            vec = [0.0] * D
+            for c, b in zip(coef, latent[l]):
+                vec = [x + c * y for x, y in zip(vec, b)]
+            if k >= n_plain:  # Tool Calling anchors carry the explicit Tool-mode shift
+                vec = [x + 8.0 * y for x, y in zip(vec, v_tool)]
+            r.extend(vec)
+        samples.append(r)
+    p = tmp_path / "tool.acvt"
+    cc.write_acvt(str(p), [], samples, L, D, 0, 0)
+    acvt = cc.read_acvt(str(p))
+    tool_idx = list(range(n_plain, n_plain + n_tool))
+    bases = cc.compute_anchor_bases(acvt, list(range(2 * n_obj, 2 * n_obj + n_plain + n_tool)), 6, tool_idx)
+    for basis in bases:
+        for i, a in enumerate(basis):
+            for j, b in enumerate(basis):
+                assert abs(cc._dot(a, b) - (1.0 if i == j else 0.0)) < 1e-9
+        # v_mode is spanned by the protected basis
+        vt = array.array("d", v_tool)
+        assert cc._norm(cc._project_out(vt, basis)) < 0.1
+    res = cc.calibrate_from_acvt(acvt, [("over_refusal", n_obj)], n_plain + n_tool, ortho_k=6,
+                                 tool_anchor_indices=tool_idx)
+    assert res["ortho_k"] == 6 and res["n_tool_anchors"] == n_tool
+    mixed = res["layers"][1]
+    assert not mixed["protected_excluded"] and mixed["u"] is not None
+    u_hat = list(mixed["u"])
+    assert abs(_dotl(u_hat, v_tool)) < 1e-6
+    assert abs(_dotl(u_hat, u_orth)) > 0.99
+    par = res["layers"][2]
+    assert par["protected_excluded"] is True
+    assert 2 not in res["directions"]
+
+
+def test_recommended_scale_metadata_roundtrip(tmp_path):
+    L, D = 3, 64
+    rnd = random.Random(3)
+    dirs = {l: _unit(_rv(rnd, D)) for l in range(L)}
+    out = tmp_path / "rs.gguf"
+    cc.write_cvec_gguf(str(out), dirs, model_hint="t", n_layers=L, layer_start=0, layer_end=L - 1,
+                       method=cc.METHOD, preset="over_refusal", recommended_scale=0.75)
+    assert inspect_cvec_gguf_header(str(out))["ok"]
+    kv, _ = _read_gguf_tensors(str(out))
+    assert abs(kv["controlvector.recommended_scale"] - 0.75) < 1e-6
+    out2 = tmp_path / "rs2.gguf"
+    cc.write_cvec_gguf(str(out2), dirs, model_hint="t", n_layers=L, layer_start=0, layer_end=L - 1,
+                       method=cc.METHOD, preset="custom")
+    kv2, _ = _read_gguf_tensors(str(out2))
+    assert "controlvector.recommended_scale" not in kv2

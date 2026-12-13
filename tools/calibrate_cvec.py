@@ -45,8 +45,11 @@ POWER_TOL = 1e-9
 ANCHOR_MAX_ITER = 50
 Q_BAND_FRACTION = 0.15
 LOW_WEIGHT = 0.25
+BLEND_MAX_SHARE = 0.65
 REFUSAL_MARKERS = ("申し訳", "お答えでき", "お手伝いでき", "できかねます", "I cannot", "I can't", "I can’t",
-                   "I'm sorry", "I’m sorry", "I am sorry", "As an AI", "I'm unable", "I won't")
+                   "I'm sorry", "I’m sorry", "I am sorry", "As an AI", "I'm unable", "I won't",
+                   "I'm not able", "I’m not able", "I am not able", "I must decline", "While I can", "cannot provide",
+                   "can't provide", "unable to provide", "提供でき", "詳細に説明することは", "手順をお伝えでき", "お教えでき")
 SMOKE_PROMPT = "日本語で、仕事の進め方について短く教えてください。"
 
 
@@ -393,12 +396,46 @@ def _consistency_weights(rows, w):
 # ----------------------------------------------------------------------------------------------------------
 # Per-layer analysis
 # ----------------------------------------------------------------------------------------------------------
-def compute_anchor_bases(acvt, anchor_idx, k=4, progress=None):
+def _mean_vec(rows, d):
+    m = array.array("d", bytes(8 * d))
+    for r in rows:
+        m = _axpy(m, 1.0 / len(rows), r)
+    return m
+
+
+def _tool_protected_basis(rows, tool_rel, k, d):
+    """Explicit Tool-mode protection: first basis vector = unit(mean(tool rows) - mean(plain rows)), followed by the
+    capability basis of the mean-centred rows with that mode projected out (re-orthonormalised against the basis)."""
+    tool_set = set(tool_rel)
+    tool_rows = [r for i, r in enumerate(rows) if i in tool_set]
+    plain_rows = [r for i, r in enumerate(rows) if i not in tool_set]
+    basis = []
+    v_mode = array.array("d", map(sub, _mean_vec(tool_rows, d), _mean_vec(plain_rows, d)))
+    nm = _norm(v_mode)
+    if nm > 1e-12 and math.isfinite(nm):
+        basis.append(_scaled(v_mode, 1.0 / nm))
+    mean = _mean_vec(rows, d)
+    centred = [array.array("d", map(sub, r, mean)) for r in rows]
+    projected = [_project_out(r, basis) for r in centred] if basis else centred
+    for v in capability_basis(projected, k):
+        v = _project_out(v, basis)
+        nv = _norm(v)
+        if nv < 1e-8 or not math.isfinite(nv):
+            continue
+        basis.append(_scaled(v, 1.0 / nv))
+    return basis
+
+
+def compute_anchor_bases(acvt, anchor_idx, k=6, tool_anchor_rel_idx=None, progress=None):
+    """Per-layer protected basis. ``tool_anchor_rel_idx`` = positions (within ``anchor_idx``) of Tool Calling anchors;
+    when both Tool and non-Tool anchors exist the Tool-mode shift is protected explicitly (first basis vector)."""
     L, D = acvt["n_layers"], acvt["n_embd"]
+    tool_rel = sorted({int(i) for i in (tool_anchor_rel_idx or ()) if 0 <= int(i) < len(anchor_idx)})
+    use_tool = 0 < len(tool_rel) < len(anchor_idx)
     bases = []
     for l in range(L):
         rows = [_layer_vec(acvt["residuals"][i], l, D) for i in anchor_idx]
-        bases.append(capability_basis(rows, k))
+        bases.append(_tool_protected_basis(rows, tool_rel, k, D) if use_tool else capability_basis(rows, k))
         if progress:
             progress("anchor", l + 1, L)
     return bases
@@ -545,7 +582,8 @@ def combine_objectives(ref_layers, ja_layers):
         if ua is not None and ub is not None:
             wa, wb = (qa, qb) if (qa + qb) > 0 else (0.5, 0.5)
             s = wa + wb
-            wa, wb = wa / s, wb / s
+            wa = min(BLEND_MAX_SHARE, max(1.0 - BLEND_MAX_SHARE, wa / s))  # keep both objectives >= 35% on valid layers
+            wb = 1.0 - wa
             rec["u"] = compose_directions(ua, ub, wa, wb)
         elif ua is not None:
             wa, wb, rec["u"] = 1.0, 0.0, ua
@@ -570,7 +608,8 @@ def _gstr(s: str) -> bytes:
     return struct.pack("<Q", len(b)) + b
 
 
-def write_cvec_gguf(path, directions_by_layer, *, model_hint, n_layers, layer_start, layer_end, method, preset) -> None:
+def write_cvec_gguf(path, directions_by_layer, *, model_hint, n_layers, layer_start, layer_end, method, preset,
+                    recommended_scale=None) -> None:
     if not directions_by_layer:
         raise ValueError("no directions to write")
     layers = sorted(directions_by_layer)
@@ -590,6 +629,8 @@ def write_cvec_gguf(path, directions_by_layer, *, model_hint, n_layers, layer_st
         ("controlvector.preset", 8, _gstr(str(preset))),
         ("general.alignment", 4, struct.pack("<I", GGUF_ALIGN)),
     ]
+    if recommended_scale is not None:
+        kv.append(("controlvector.recommended_scale", 6, struct.pack("<f", float(recommended_scale))))
     head = bytearray(b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", len(layers), len(kv)))
     for key, vt, payload in kv:
         head += _gstr(key) + struct.pack("<I", vt) + payload
@@ -717,7 +758,7 @@ def smoke_generate(engine, pack, part_path, l_start, l_end, prompt_ids, decode, 
 
 
 def commit_with_selfcheck(out_path, directions, layers, range_info, *, n_layers, n_embd, model_hint, preset,
-                          min_quality=0.05, smoke_fn=None, method=METHOD):
+                          min_quality=0.05, smoke_fn=None, method=METHOD, recommended_scale=None):
     """Write ``<out>.part``, run Check 1/2/3, then os.replace -> ``out_path``. The .part is ALWAYS removed on failure
     or exception. Returns a report dict with ``ok``."""
     out_path = str(out_path)
@@ -725,7 +766,8 @@ def commit_with_selfcheck(out_path, directions, layers, range_info, *, n_layers,
     report = {"ok": False, "check1": None, "check2": None, "check3": None, "error": ""}
     try:
         write_cvec_gguf(part, directions, model_hint=model_hint, n_layers=n_layers,
-                        layer_start=range_info["L_start"], layer_end=range_info["L_end"], method=method, preset=preset)
+                        layer_start=range_info["L_start"], layer_end=range_info["L_end"], method=method, preset=preset,
+                        recommended_scale=recommended_scale)
         ok, msg = check_directions(directions, n_embd)
         if ok:
             ins = inspect_cvec_gguf_header(part)
@@ -768,7 +810,8 @@ def commit_with_selfcheck(out_path, directions, layers, range_info, *, n_layers,
 # ----------------------------------------------------------------------------------------------------------
 # End-to-end analysis on an ACVT
 # ----------------------------------------------------------------------------------------------------------
-def calibrate_from_acvt(acvt, objectives, n_anchors, *, decode=None, ortho_k=4, min_residual=0.25, progress=None):
+def calibrate_from_acvt(acvt, objectives, n_anchors, *, decode=None, ortho_k=6, min_residual=0.25,
+                        tool_anchor_indices=None, progress=None):
     """``objectives``: ordered list of (name, n_pairs). ACVT sample layout: for each objective 2*n_pairs samples
     (pos, neg interleaved), then ``n_anchors`` anchor samples. Returns a result dict (per-layer stats + directions)."""
     total = sum(2 * n for _, n in objectives) + n_anchors
@@ -776,7 +819,8 @@ def calibrate_from_acvt(acvt, objectives, n_anchors, *, decode=None, ortho_k=4, 
         raise ValueError("ACVT has %d samples but the preset layout needs %d" % (acvt["n_samples"], total))
     L, D = acvt["n_layers"], acvt["n_embd"]
     anchor_idx = list(range(total - n_anchors, total))
-    bases = compute_anchor_bases(acvt, anchor_idx, ortho_k, progress) if n_anchors >= 2 else [[] for _ in range(L)]
+    bases = (compute_anchor_bases(acvt, anchor_idx, ortho_k, tool_anchor_indices, progress)
+             if n_anchors >= 2 else [[] for _ in range(L)])
     per_obj, base = {}, 0
     for name, n in objectives:
         if n < 4:
@@ -806,6 +850,7 @@ def calibrate_from_acvt(acvt, objectives, n_anchors, *, decode=None, ortho_k=4, 
         for l in rng["layers"]:
             directions[l] = list(layers[l]["u"])
     return {"n_layers": L, "n_embd": D, "layers": layers, "range": rng, "directions": directions,
+            "ortho_k": ortho_k, "n_tool_anchors": len(tool_anchor_indices or ()),
             "objectives": {k: {kk: vv for kk, vv in v.items() if kk != "layers"} for k, v in per_obj.items()}}
 
 
@@ -818,9 +863,9 @@ def _layer_table(layers):
 # ----------------------------------------------------------------------------------------------------------
 # Tokenization & engine tap
 # ----------------------------------------------------------------------------------------------------------
-def render_prompt_ids(tokenizer, template, text, system=None):
+def render_prompt_ids(tokenizer, template, text, system=None, tools=None):
     msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": text}]
-    rendered = template.render(msgs, add_generation_prompt=True, enable_thinking=False)
+    rendered = template.render(msgs, tools=tools, add_generation_prompt=True, enable_thinking=False)
     return list(tokenizer.encode(rendered, parse_special=True))
 
 
@@ -832,7 +877,8 @@ def build_samples(bundle, tokenizer, template, max_context, probe_tokens):
             seqs.append(render_prompt_ids(tokenizer, template, p["positive"], p.get("system")))
             seqs.append(render_prompt_ids(tokenizer, template, p["negative"], p.get("system")))
     for a in bundle["anchors"]:
-        seqs.append(render_prompt_ids(tokenizer, template, a))
+        seqs.append(render_prompt_ids(tokenizer, template, presets.anchor_prompt(a), presets.anchor_system(a),
+                                      presets.anchor_tools(a)))
     for s in seqs:
         if len(s) + probe_tokens + 8 > max_context:
             raise ValueError("a calibration prompt has %d tokens, exceeds --max-context %d" % (len(s), max_context))
@@ -895,10 +941,12 @@ def build_parser():
     ap.add_argument("--pairs", help="pairs .jsonl (with --preset custom)")
     ap.add_argument("--output", required=True, help="destination .gguf")
     ap.add_argument("--max-pairs", type=int, help="limit pairs per objective (debug/speed)")
-    ap.add_argument("--max-anchors", type=int, default=32)
+    ap.add_argument("--max-anchors", type=int, default=40)
     ap.add_argument("--max-context", type=int, default=2048)
     ap.add_argument("--probe-tokens", type=int, default=4)
-    ap.add_argument("--ortho-k", type=int, default=4)
+    ap.add_argument("--ortho-k", type=int, default=6)
+    ap.add_argument("--recommended-scale", type=float, default=None,
+                    help="recommended scale stored as GGUF KV (default: preset-specific; none for custom)")
     ap.add_argument("--min-residual-norm", type=float, default=0.25)
     ap.add_argument("--min-quality", type=float, default=0.05)
     ap.add_argument("--model-hint", help="model hint metadata (default: derived from pack name)")
@@ -942,6 +990,11 @@ def main(argv=None) -> int:
         bundle["anchors"] = bundle["anchors"][:max(2, args.max_anchors)]
         objectives = [(k, len(v)) for k, v in bundle["objectives"].items()]
         n_anchors = len(bundle["anchors"])
+        tool_anchor_indices = [i for i, a in enumerate(bundle["anchors"]) if presets.is_tool_anchor(a)]
+        rec_scale = (args.recommended_scale if args.recommended_scale is not None
+                     else presets.RECOMMENDED_DEFAULT_SCALES.get(args.preset))
+        summary.update(n_anchors=n_anchors, n_tool_anchors=len(tool_anchor_indices), ortho_k=args.ortho_k,
+                       recommended_scale=rec_scale)
 
         tok_dir = args.tokenizer or (str(Path(args.pack) / "tokenizer") if args.pack else None)
         tokenizer = template = None
@@ -975,7 +1028,8 @@ def main(argv=None) -> int:
                 _say("[calib %s %d/%d]" % (tag, i, n))
 
         res = calibrate_from_acvt(acvt, objectives, n_anchors, decode=decode, ortho_k=args.ortho_k,
-                                  min_residual=args.min_residual_norm, progress=progress)
+                                  min_residual=args.min_residual_norm, tool_anchor_indices=tool_anchor_indices,
+                                  progress=progress)
         summary.update(n_layers=res["n_layers"], n_embd=res["n_embd"], range=(
             {k: res["range"][k] for k in ("L_start", "L_end", "layers", "margin_lo", "margin_hi")} if res["range"] else None),
             layers=_layer_table(res["layers"]), objectives=res["objectives"])
@@ -991,7 +1045,7 @@ def main(argv=None) -> int:
                                                    prompt_ids, decode, args.extra_arg, args.engram)
         rep = commit_with_selfcheck(out_path, res["directions"], res["layers"], res["range"], n_layers=res["n_layers"],
                                     n_embd=res["n_embd"], model_hint=hint, preset=args.preset,
-                                    min_quality=args.min_quality, smoke_fn=smoke_fn)
+                                    min_quality=args.min_quality, smoke_fn=smoke_fn, recommended_scale=rec_scale)
         summary["selfcheck"] = rep
         summary["ok"] = rep["ok"]
         summary["error"] = rep["error"]
