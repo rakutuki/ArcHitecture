@@ -109,6 +109,10 @@ enum ControlId : int {
     IDC_CMB_LOOP_MODE   = 1216,
     IDC_EDT_LOOP_ADAPTER = 1217,
     IDC_BTN_BROWSE_LOOP = 1218,
+    IDC_CMB_CV_CALIB_PRESET = 1219,
+    IDC_BTN_CV_CALIB        = 1220,
+    IDC_PRG_CV_CALIB        = 1221,
+    IDC_LBL_CV_CALIB_STATUS = 1222,
 
     // Tab 3: Environment & Build
     IDC_EDT_ENV_DETAIL  = 1301,
@@ -129,7 +133,7 @@ enum ControlId : int {
     IDC_LST_CONV         = 1403,
 };
 
-enum class RunMode { Idle, ServerRunning, Building, ModelSetup };
+enum class RunMode { Idle, ServerRunning, Building, ModelSetup, CvecCalibrate };
 
 // State shared with detached worker threads (never touches LauncherWindow: safe after window destruction).
 struct ConvShared {
@@ -333,6 +337,12 @@ private:
     int model_last_logged_bucket_ = -1;
     std::string model_running_id_;
 
+    // Self-calibrated Control Vector (RunMode::CvecCalibrate) state
+    bool cvec_cancel_requested_ = false;
+    bool cvec_auto_start_after_ = false;
+    std::string cvec_calib_preset_running_;
+    fs::path cvec_calib_out_path_;
+
     LauncherPrefs prefs_;
     LauncherConfig cfg_;
     VerifiedCvecPreset cvec_preset_;
@@ -416,7 +426,11 @@ private:
     HWND cmb_cv_mode_ = nullptr;
     HWND lbl_cv_dir_ = nullptr;
     HWND cmb_cv_dir_ = nullptr;
-    HWND lbl_cv_desc_ = nullptr;
+    HWND lbl_cv_calib_ = nullptr;
+    HWND cmb_cv_calib_preset_ = nullptr;
+    HWND btn_cv_calib_ = nullptr;
+    HWND prg_cv_calib_ = nullptr;
+    HWND lbl_cv_calib_status_ = nullptr;
     HWND chk_loop_en_ = nullptr;
     HWND cmb_loop_mode_ = nullptr;
     HWND edt_loop_adapter_ = nullptr;
@@ -597,8 +611,10 @@ private:
             return;
         }
 
-        const bool is_accent = (h == btn_start_ || h == btn_build_ || h == btn_model_setup_);
-        const bool is_danger = (h == btn_stop_ || h == btn_conv_delete_ || h == btn_model_cancel_);
+        const bool is_accent = (h == btn_start_ || h == btn_build_ || h == btn_model_setup_ ||
+                                (h == btn_cv_calib_ && mode_ != RunMode::CvecCalibrate));
+        const bool is_danger = (h == btn_stop_ || h == btn_conv_delete_ || h == btn_model_cancel_ ||
+                                (h == btn_cv_calib_ && mode_ == RunMode::CvecCalibrate));
 
         COLORREF bg = theme_.btn_bg;
         COLORREF fg = theme_.text;
@@ -791,8 +807,21 @@ private:
         cmb_cv_dir_        = make_combo(CBS_DROPDOWNLIST, IDC_CMB_CV_DIR, &tab_adv_ctrls_);
         ::SendMessageW(cmb_cv_dir_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"per-layer（層別・推奨）"));
         ::SendMessageW(cmb_cv_dir_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"shared（全層共通）"));
-        lbl_cv_desc_       = make_card_label(L"通常版モデル（UD-IQ4_XS / GSQ-RCO-IQ3_S）でシンプル設定が有効です。Control Vector により通常版のまま挙動調整できます。その他はカスタムGGUFを指定してください。",
-                                             &tab_adv_ctrls_);
+        lbl_cv_calib_        = make_card_label(L"自己校正:", &tab_adv_ctrls_);
+        cmb_cv_calib_preset_ = make_combo(CBS_DROPDOWNLIST, IDC_CMB_CV_CALIB_PRESET, &tab_adv_ctrls_);
+        ::SendMessageW(cmb_cv_calib_preset_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"標準（過剰拒否抑制）"));
+        ::SendMessageW(cmb_cv_calib_preset_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"日本語自然度"));
+        ::SendMessageW(cmb_cv_calib_preset_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"複合"));
+        ::SendMessageW(cmb_cv_calib_preset_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"カスタム (.jsonl)..."));
+        ::SendMessageW(cmb_cv_calib_preset_, CB_SETCURSEL, 0, 0);
+        btn_cv_calib_        = make_owner_btn(L"⚙ 現在のモデルから自動生成", IDC_BTN_CV_CALIB, &tab_adv_ctrls_);
+        prg_cv_calib_        = make_ctrl(PROGRESS_CLASSW, L"", PBS_SMOOTH, IDC_PRG_CV_CALIB, 0, font_ui_, &tab_adv_ctrls_);
+        ::SendMessageW(prg_cv_calib_, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+        lbl_cv_calib_status_ = make_ctrl(L"STATIC",
+                                         L"オフライン自己校正（外部モデル不要・既存教師 GGUF は無断上書きしません）",
+                                         SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
+                                         IDC_LBL_CV_CALIB_STATUS, 0, font_ui_, &tab_adv_ctrls_);
+        card_statics_.push_back(lbl_cv_calib_status_);
 
         chk_loop_en_       = make_check(L"Adaptive Loop (Qwen4)", IDC_CHK_LOOP_EN, &tab_adv_ctrls_);
         cmb_loop_mode_     = make_combo(CBS_DROPDOWNLIST, IDC_CMB_LOOP_MODE, &tab_adv_ctrls_);
@@ -938,73 +967,80 @@ private:
             move(edt_log_, ix, cy, iw, std::max(dp(90), y + log_card_h - cy - dp(10)));
         } else if (active_tab_ == 1) {
             // === Tab 2: Advanced ===
-            // Compact vertical rhythm (card_hdr2 / gap2 / cgap) keeps all 4 cards inside the dp(640) minimum window height.
-            const int card_hdr2 = dp(24);
+            // Compact vertical rhythm (row_h2 / card_hdr2 / gap2 / cgap) keeps all 4 cards inside dp(640) min height.
+            const int row_h2 = dp(24);
+            const int card_hdr2 = dp(22);
             const int gap2 = dp(4);
             const int cgap = dp(5);
-            const int c1_h = card_hdr2 + row_h * 3 + gap2 * 2 + dp(8);
+            const int c1_h = card_hdr2 + row_h2 * 3 + gap2 * 2 + dp(6);
             sections_.push_back({{pad, y, pad + cw, y + c1_h}, L"モデル格納フォルダ・設定プロファイル管理"});
             int cy = y + card_hdr2 + dp(2);
-            move(lbl_models_root_, ix, cy + dp(3), dp(164), row_h);
-            move(edt_models_root_, ix + dp(168), cy, iw - dp(416), row_h);
-            move(btn_models_dir_,  ix + iw - dp(242), cy, dp(116), row_h);
-            move(btn_browse_pack_, ix + iw - dp(120), cy, dp(120), row_h);
+            move(lbl_models_root_, ix, cy + dp(2), dp(164), row_h2);
+            move(edt_models_root_, ix + dp(168), cy, iw - dp(416), row_h2);
+            move(btn_models_dir_,  ix + iw - dp(242), cy, dp(116), row_h2);
+            move(btn_browse_pack_, ix + iw - dp(120), cy, dp(120), row_h2);
 
-            cy += row_h + gap2;
-            move(lbl_profile_,   ix, cy + dp(3), dp(124), row_h);
+            cy += row_h2 + gap2;
+            move(lbl_profile_,   ix, cy + dp(2), dp(124), row_h2);
             move(cmb_profile_,   ix + dp(128), cy, iw - dp(476), dp(200));
-            move(btn_open_cfg_,  ix + iw - dp(342), cy, dp(104), row_h);
-            move(btn_save_user_, ix + iw - dp(232), cy, dp(130), row_h);
-            move(btn_save_as_,   ix + iw - dp(96),  cy, dp(96),  row_h);
+            move(btn_open_cfg_,  ix + iw - dp(342), cy, dp(104), row_h2);
+            move(btn_save_user_, ix + iw - dp(232), cy, dp(130), row_h2);
+            move(btn_save_as_,   ix + iw - dp(96),  cy, dp(96),  row_h2);
 
-            cy += row_h + gap2;
-            move(lbl_save_note_, ix, cy + dp(2), iw, row_h);
+            cy += row_h2 + gap2;
+            move(lbl_save_note_, ix, cy + dp(2), iw, row_h2);
             y += c1_h + cgap;
 
             // Card 2: Language Guard details
-            const int c2_h = card_hdr2 + row_h * 2 + gap2 + dp(8);
+            const int c2_h = card_hdr2 + row_h2 * 2 + gap2 + dp(6);
             sections_.push_back({{pad, y, pad + cw, y + c2_h}, L"日本語出力ガード詳細"});
             cy = y + card_hdr2 + dp(2);
-            move(lbl_lg_mode_, ix, cy + dp(3), dp(188), row_h);
+            move(lbl_lg_mode_, ix, cy + dp(2), dp(188), row_h2);
             move(cmb_lg_mode_, ix + dp(192), cy, dp(310), dp(140));
-            cy += row_h + gap2;
-            move(lbl_lg_desc_, ix, cy + dp(2), iw, row_h);
+            cy += row_h2 + gap2;
+            move(lbl_lg_desc_, ix, cy + dp(2), iw, row_h2);
             y += c2_h + cgap;
 
-            // Card 3: Control Vector ON/OFF & details (all in Advanced tab)
-            const int c3_h = card_hdr2 + row_h * 5 + gap2 * 4 + dp(8);
+            // Card 3: Control Vector ON/OFF, details & one-click self-calibration panel
+            const int c3_h = card_hdr2 + row_h2 * 6 + gap2 * 5 + dp(6);
             sections_.push_back({{pad, y, pad + cw, y + c3_h}, L"Control Vector ステアリング（既定 OFF）"});
             cy = y + card_hdr2 + dp(2);
-            move(chk_cv_en_, ix, cy, dp(288), row_h);
-            move(lbl_cv_model_info_, ix + dp(296), cy + dp(3), iw - dp(296), row_h);
-            cy += row_h + gap2;
-            move(chk_cv_preset_, ix, cy, iw, row_h);
-            cy += row_h + gap2;
-            move(lbl_cv_path_, ix, cy + dp(3), dp(110), row_h);
-            move(edt_cv_path_, ix + dp(114), cy, iw - dp(194), row_h);
-            move(btn_cv_browse_, ix + iw - dp(74), cy, dp(74), row_h);
-            cy += row_h + gap2;
+            move(chk_cv_en_, ix, cy, dp(288), row_h2);
+            move(lbl_cv_model_info_, ix + dp(296), cy + dp(2), iw - dp(296), row_h2);
+            cy += row_h2 + gap2;
+            move(chk_cv_preset_, ix, cy, iw, row_h2);
+            cy += row_h2 + gap2;
+            move(lbl_cv_path_, ix, cy + dp(2), dp(110), row_h2);
+            move(edt_cv_path_, ix + dp(114), cy, iw - dp(194), row_h2);
+            move(btn_cv_browse_, ix + iw - dp(74), cy, dp(74), row_h2);
+            cy += row_h2 + gap2;
             int x = ix;
-            move(lbl_cv_scale_, x, cy + dp(3), dp(112), row_h); x += dp(116);
-            move(edt_cv_scale_, x, cy, dp(76), row_h); x += dp(88);
-            move(lbl_cv_mode_,  x, cy + dp(3), dp(68), row_h); x += dp(72);
+            move(lbl_cv_scale_, x, cy + dp(2), dp(112), row_h2); x += dp(116);
+            move(edt_cv_scale_, x, cy, dp(76), row_h2); x += dp(88);
+            move(lbl_cv_mode_,  x, cy + dp(2), dp(68), row_h2); x += dp(72);
             move(cmb_cv_mode_,  x, cy, dp(184), dp(140)); x += dp(196);
-            move(lbl_cv_dir_,   x, cy + dp(3), dp(54), row_h); x += dp(58);
+            move(lbl_cv_dir_,   x, cy + dp(2), dp(54), row_h2); x += dp(58);
             move(cmb_cv_dir_,   x, cy, std::max(dp(140), ix + iw - x), dp(140));
-            cy += row_h + gap2;
-            move(lbl_cv_desc_, ix, cy + dp(2), iw, row_h);
+            cy += row_h2 + gap2;
+            move(lbl_cv_calib_, ix, cy + dp(2), dp(72), row_h2);
+            move(cmb_cv_calib_preset_, ix + dp(76), cy, std::max(dp(200), iw - dp(76) - dp(248)), dp(180));
+            move(btn_cv_calib_, ix + iw - dp(240), cy, dp(240), row_h2);
+            cy += row_h2 + gap2;
+            const int prg_w = std::min(dp(240), iw / 3);
+            move(prg_cv_calib_, ix, cy + dp(3), prg_w, dp(16));
+            move(lbl_cv_calib_status_, ix + prg_w + dp(10), cy + dp(2), std::max(dp(160), iw - prg_w - dp(10)), row_h2);
             y += c3_h + cgap;
 
             // Card 4: Adaptive Looped (Qwen4) & Confidential Ephemeral mode - 2 compact rows
-            const int c4_h = card_hdr2 + row_h * 2 + gap2 + dp(8);
+            const int c4_h = card_hdr2 + row_h2 * 2 + gap2 + dp(6);
             sections_.push_back({{pad, y, pad + cw, y + c4_h}, L"実行オプション（Adaptive Looped / 機密エフェメラル・既定 OFF）"});
             cy = y + card_hdr2 + dp(2);
-            move(chk_loop_en_, ix, cy, dp(196), row_h);
+            move(chk_loop_en_, ix, cy, dp(196), row_h2);
             move(cmb_loop_mode_, ix + dp(204), cy, dp(132), dp(140));
-            move(edt_loop_adapter_, ix + dp(344), cy, iw - dp(344) - dp(80), row_h);
-            move(btn_loop_browse_, ix + iw - dp(74), cy, dp(74), row_h);
-            cy += row_h + gap2;
-            move(chk_ephemeral_, ix, cy, iw, row_h);
+            move(edt_loop_adapter_, ix + dp(344), cy, iw - dp(344) - dp(80), row_h2);
+            move(btn_loop_browse_, ix + iw - dp(74), cy, dp(74), row_h2);
+            cy += row_h2 + gap2;
+            move(chk_ephemeral_, ix, cy, iw, row_h2);
         } else if (active_tab_ == 3) {
             // === Tab 4: Conversations ===
             const int c_h = std::max(dp(260), H - y - pad);
@@ -1210,7 +1246,13 @@ private:
         cfg_.cvec_enabled = (::SendMessageW(chk_cv_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         cfg_.cvec_use_preset = (::SendMessageW(chk_cv_preset_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         cfg_.cvec_path = wide_to_utf8(get_ctrl_text(edt_cv_path_));
-        try { cfg_.cvec_scale = std::stod(wide_to_utf8(get_ctrl_text(edt_cv_scale_))); } catch (...) {}
+        try {
+            double sc = std::stod(wide_to_utf8(get_ctrl_text(edt_cv_scale_)));
+            if (std::isfinite(sc) && std::fabs(sc - cfg_.cvec_scale) > 1e-9) {
+                cfg_.cvec_scale = sc;
+                cfg_.cvec_scale_explicit = true;
+            }
+        } catch (...) {}
         int cm = static_cast<int>(::SendMessageW(cmb_cv_mode_, CB_GETCURSEL, 0, 0));
         cfg_.cvec_mode = (cm == 1) ? "add" : "project";
         int cd = static_cast<int>(::SendMessageW(cmb_cv_dir_, CB_GETCURSEL, 0, 0));
@@ -1261,12 +1303,15 @@ private:
         if (cvec_preset_.eligible) {
             if (cfg_.cvec_use_preset) {
                 if (cvec_preset_.has_default_gguf) {
+                    std::wstring scale_note = cvec_preset_.has_recommended_scale
+                                                  ? (L" (推奨scale=" + utf8_to_wide(format_double_compact(cvec_preset_.scale)) + L")")
+                                                  : L"";
                     set_ctrl_text(lbl_cv_model_info_,
                                   L"判定: " + mlabel + L" | 既定ベクトル検出済み: " +
-                                      cvec_preset_.default_gguf_path.filename().wstring());
+                                      cvec_preset_.default_gguf_path.filename().wstring() + scale_note);
                 } else {
                     set_ctrl_text(lbl_cv_model_info_,
-                                  L"判定: " + mlabel + L" | 既定ベクトル未配置（models\\control_vectors\\ へ配置またはカスタム指定）");
+                                  L"判定: " + mlabel + L" | 未配置（下の自動生成ボタンまたは起動時に自動作成可）");
                 }
             } else {
                 set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L" | 詳細カスタムモード");
@@ -1274,7 +1319,7 @@ private:
         } else if (cvec_preset_.kind == VerifiedModelKind::AlreadyAbliterated) {
             set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（通常版モデルの選択を推奨・カスタムGGUFのみ可）");
         } else {
-            set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（シンプル設定対象外・カスタムGGUF指定必須）");
+            set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（シンプル設定対象外・カスタムGGUFまたは自動生成を利用）");
         }
     }
 
@@ -1298,6 +1343,8 @@ private:
             set_ctrl_text(lbl_lock_hint_, L"ビルド実行中 — 設定ロック中");
         } else if (mode_ == RunMode::ModelSetup) {
             set_ctrl_text(lbl_lock_hint_, L"モデル導入中 — 設定ロック中（[環境・ビルド] タブで中断できます）");
+        } else if (mode_ == RunMode::CvecCalibrate) {
+            set_ctrl_text(lbl_lock_hint_, L"Control Vector 自動生成中 — 設定ロック中（[詳細設定] タブで中断できます）");
         } else {
             set_ctrl_text(lbl_lock_hint_, env_.ready_to_launch()
                                               ? L"起動準備完了（停止中）"
@@ -1334,6 +1381,12 @@ private:
         ::EnableWindow(edt_cv_scale_, custom_enabled);
         ::EnableWindow(cmb_cv_mode_, custom_enabled);
         ::EnableWindow(cmb_cv_dir_, custom_enabled);
+
+        // Self-calibrated Control Vector generation panel (usable whenever Idle + model pack present, or active for cancel)
+        const bool is_calibrating = (mode_ == RunMode::CvecCalibrate);
+        ::EnableWindow(cmb_cv_calib_preset_, idle);
+        set_ctrl_text(btn_cv_calib_, is_calibrating ? L"■ 生成を中断" : L"⚙ 現在のモデルから自動生成");
+        ::EnableWindow(btn_cv_calib_, is_calibrating || (idle && env_.has_model_pack && env_.has_engine_exe));
 
         // Adaptive Looped: Qwen4 packs only; non-Qwen4 forces it off so architec.exe never receives --loop-adapter.
         {
@@ -1563,6 +1616,19 @@ private:
             }
         }
 
+        if (mode_ == RunMode::CvecCalibrate) {
+            const std::string u8 = wide_to_utf8(line);
+            int pct = -1;
+            std::string stage;
+            if (parse_cvec_calib_progress(u8, pct, &stage) && pct >= 0) {
+                ::SendMessageW(prg_cv_calib_, PBM_SETPOS, static_cast<WPARAM>(pct), 0);
+                std::wstring shown = line;
+                if (shown.rfind(L"[cvec] ", 0) == 0) shown.erase(0, 7);
+                set_ctrl_text(lbl_cv_calib_status_, L"生成中 (" + std::to_wstring(pct) + L"%): " + shown);
+                set_ctrl_text(lbl_status_, L"状態: Control Vector 自動生成中 (" + std::to_wstring(pct) + L"%)");
+            }
+        }
+
         if (!visible || !edt_log_) return;
         std::wstring chunk = line + L"\r\n";
         int len = ::GetWindowTextLengthW(edt_log_);
@@ -1644,6 +1710,30 @@ private:
         LauncherConfig eff_cfg;
         std::string verr;
         if (!resolve_effective_cvec_config(cfg_, cvec_preset_, eff_cfg, &verr)) {
+            const bool missing_cvec =
+                cfg_.cvec_enabled &&
+                ((cfg_.cvec_use_preset && cvec_preset_.eligible && !cvec_preset_.has_default_gguf) ||
+                 (!cfg_.cvec_use_preset && cfg_.cvec_path.empty()));
+            if (missing_cvec) {
+                std::wstring dim_note;
+                if (cvec_preset_.expected_dim > 0) {
+                    dim_note = L" [" + std::to_wstring(cvec_preset_.expected_dim) + L"d, L" +
+                               std::to_wstring(cvec_preset_.layer_start) + L".." +
+                               std::to_wstring(cvec_preset_.layer_end) + L"]";
+                }
+                std::wstring prompt =
+                    L"対応モデル用の Control Vector (.gguf) が未配置です。現在のモデルから自動生成しますか？（オフライン・外部モデル不要）\r\n\r\n"
+                    L"対象モデル: " + utf8_to_wide(cvec_preset_.model_label) + dim_note +
+                    L"\r\n完了後、推奨スケール・有効層範囲を自動反映してサーバーを起動します。";
+                if (::MessageBoxW(hwnd_, prompt.c_str(), L"Control Vector 自動生成の確認",
+                                  MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                    switch_tab(1);
+                    start_cvec_calibration("over_refusal", {}, true);
+                    return;
+                }
+                switch_tab(1);
+                return;
+            }
             ::MessageBoxW(hwnd_, utf8_to_wide(verr).c_str(), L"Control Vector 設定確認", MB_OK | MB_ICONWARNING);
             switch_tab(1);
             return;
@@ -1804,12 +1894,20 @@ private:
 
     void stop_current() {
         if (mode_ == RunMode::Idle) return;
+        const RunMode prev = mode_;
         append_log_ui(L"[launcher] 停止要求を送信中 (グレースフル終了 → Job Object 保証)...");
         ::KillTimer(hwnd_, TIMER_TAIL_LOG);
         stop_health_poller();
         proc_.stop(8000);
         flush_engine_log_tail();
         tailer_.detach();
+        if (prev == RunMode::CvecCalibrate) {
+            cleanup_cvec_part_file(cvec_calib_out_path_);
+            cvec_cancel_requested_ = false;
+            cvec_auto_start_after_ = false;
+            ::SendMessageW(prg_cv_calib_, PBM_SETPOS, 0, 0);
+            set_ctrl_text(lbl_cv_calib_status_, L"生成を中断しました（一時ファイル削除済み）");
+        }
         mode_ = RunMode::Idle;
         set_ctrl_text(lbl_status_, L"状態: 停止中");
         set_ctrl_text(lbl_metrics_, L"API: 停止中 | モデル: - | slots: - | VRAM: - | 日本語ガード: OFF | ステアリング: OFF");
@@ -2089,6 +2187,248 @@ private:
         refresh_packs();
     }
 
+    // ---------------------------------------------------------------- Self-calibrated Control Vector (Advanced tab)
+    void on_cvec_calib_button() {
+        if (mode_ == RunMode::CvecCalibrate) {
+            cancel_cvec_calibration();
+            return;
+        }
+        if (mode_ != RunMode::Idle) return;
+        const int idx = static_cast<int>(::SendMessageW(cmb_cv_calib_preset_, CB_GETCURSEL, 0, 0));
+        std::string preset_id = "over_refusal";
+        fs::path custom_pairs;
+        if (idx == 1) preset_id = "ja_natural";
+        else if (idx == 2) preset_id = "composite";
+        else if (idx == 3) {
+            preset_id = "custom";
+            wchar_t buf[MAX_PATH * 2]{};
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd_;
+            ofn.lpstrFilter = L"Contrast Pairs JSONL (*.jsonl)\0*.jsonl\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFile = buf;
+            ofn.nMaxFile = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if (!::GetOpenFileNameW(&ofn)) return;
+            custom_pairs = fs::path(buf);
+        }
+        start_cvec_calibration(preset_id, custom_pairs, false);
+    }
+
+    void start_cvec_calibration(const std::string& preset_raw,
+                                const fs::path& custom_pairs_jsonl,
+                                bool auto_start_server) {
+        if (mode_ != RunMode::Idle) {
+            ::MessageBoxW(hwnd_,
+                          L"別の処理（サーバー稼働・ビルド・モデル導入など）が実行中のため、Control Vector 生成を開始できません。",
+                          L"実行中ロック", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        sync_config_from_ui(true);
+        refresh_environment(false, false);
+
+        // Guard against duplicate GPU usage when an external server already listens on target port
+        HealthSnapshot existing = poll_server_health(cfg_.host, cfg_.port, 400);
+        if (existing.reachable) {
+            std::wstring msg = L"ポート :" + std::to_wstring(cfg_.port) +
+                               L" で既に別のサーバーが稼働中のため、Control Vector 自動生成を開始できません。\r\n"
+                               L"既存サーバーを停止してから再実行してください。";
+            append_log_ui(L"[cvec] ERROR: ポート :" + std::to_wstring(cfg_.port) + L" 使用中のため自動生成を拒否しました。");
+            ::MessageBoxW(hwnd_, msg.c_str(), L"サーバー稼働中 — 生成不可", MB_OK | MB_ICONWARNING);
+            return;
+        }
+
+        const std::string preset_id = normalize_cvec_calib_preset(preset_raw);
+        std::error_code ec;
+        const fs::path script = root_dir_ / L"tools" / L"calibrate_cvec.py";
+        if (!fs::is_regular_file(script, ec)) {
+            ::MessageBoxW(hwnd_, (L"tools\\calibrate_cvec.py が見つかりません。\r\n" + script.wstring()).c_str(),
+                          L"生成ツール未検出", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        const fs::path venv_py = root_dir_ / L".venv" / L"Scripts" / L"python.exe";
+        fs::path py_exe = fs::is_regular_file(venv_py, ec) ? venv_py : env_.python_exe;
+        if (py_exe.empty()) {
+            ::MessageBoxW(hwnd_, L"Python が見つかりません。.venv を作成するか Python 3 を PATH に追加してください。",
+                          L"Python 未検出", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (!env_.has_model_pack) {
+            ::MessageBoxW(hwnd_, L"モデルパックが未検出です。先にモデルを選択・導入してください。",
+                          L"モデル未検出", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        const fs::path eng_exe = resolve_engine_exe_for_pack(env_.engine_exe, cfg_, root_dir_);
+        if (eng_exe.empty() || !fs::is_regular_file(eng_exe, ec)) {
+            ::MessageBoxW(hwnd_, (L"対応する推論エンジンバイナリが見つかりません:\r\n" + eng_exe.wstring()).c_str(),
+                          L"エンジン未検出", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (preset_id == "custom" && (custom_pairs_jsonl.empty() || !fs::is_regular_file(custom_pairs_jsonl, ec))) {
+            ::MessageBoxW(hwnd_, L"カスタム対照ペアファイル (.jsonl) が見つかりません。",
+                          L"カスタムペア未検出", MB_OK | MB_ICONWARNING);
+            return;
+        }
+
+        const fs::path mroot = resolve_models_root(prefs_, root_dir_);
+        const fs::path out_gguf = build_cvec_selfcalib_output_path(mroot, root_dir_, cfg_, preset_id);
+        fs::create_directories(out_gguf.parent_path(), ec);
+        cleanup_cvec_part_file(out_gguf);
+
+        CvecCalibParams params;
+        params.python_exe = py_exe;
+        params.script_path = script;
+        params.engine_exe = eng_exe;
+        params.root_dir = root_dir_;
+        params.cfg = cfg_;
+        params.preset = preset_id;
+        params.custom_pairs_jsonl = custom_pairs_jsonl;
+        params.output_gguf = out_gguf;
+        params.is_igpu_uma = env_.is_igpu_uma;
+
+        const std::vector<std::wstring> argv = build_cvec_calibrate_argv(params);
+        const std::wstring cmdline = join_win_cmdline(argv);
+
+        ensure_setvars_env_captured();
+        std::map<std::wstring, std::wstring> env_ov;
+        env_ov[L"ZES_ENABLE_SYSMAN"] = L"1";
+        env_ov[L"SYCL_CACHE_PERSISTENT"] = L"0";
+        if (env_.is_igpu_uma) env_ov[L"ARCHI_UMA_L2_MIB"] = L"0";
+        env_ov[L"PYTHONUNBUFFERED"] = L"1";
+        env_ov[L"PYTHONUTF8"] = L"1";
+        env_ov[L"PYTHONIOENCODING"] = L"utf-8";
+        if (!env_.serve_pythonpath.empty()) {
+            std::wstring cur_pp = get_env_wide(L"PYTHONPATH");
+            env_ov[L"PYTHONPATH"] = cur_pp.empty()
+                                        ? env_.serve_pythonpath.wstring()
+                                        : (env_.serve_pythonpath.wstring() + L";" + cur_pp);
+        } else {
+            std::wstring cur_pp = get_env_wide(L"PYTHONPATH");
+            env_ov[L"PYTHONPATH"] = cur_pp.empty()
+                                        ? root_dir_.wstring()
+                                        : (root_dir_.wstring() + L";" + cur_pp);
+        }
+        std::vector<std::wstring> extra_paths;
+        if (cached_setvars_env_.empty()) {
+            for (const auto& b : collect_oneapi_runtime_bins(env_.oneapi_root)) {
+                extra_paths.push_back(b.wstring());
+            }
+        }
+
+        std::string err;
+        const auto* base_env_ptr = cached_setvars_env_.empty() ? nullptr : &cached_setvars_env_;
+        if (!proc_.start(
+                cmdline, root_dir_.wstring(), env_ov, extra_paths,
+                [this](const std::wstring& ln) { enqueue_log_from_worker(L"[cvec] " + ln); },
+                [this](DWORD rc) {
+                    if (hwnd_) ::PostMessageW(hwnd_, WM_APP_PROC_EXITED, static_cast<WPARAM>(rc), 0);
+                },
+                &err, base_env_ptr)) {
+            cleanup_cvec_part_file(out_gguf);
+            append_log_ui(L"[cvec] ERROR: 自己校正プロセス起動失敗: " + utf8_to_wide(err));
+            ::MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"起動失敗", MB_OK | MB_ICONERROR);
+            return;
+        }
+
+        mode_ = RunMode::CvecCalibrate;
+        cvec_cancel_requested_ = false;
+        cvec_auto_start_after_ = auto_start_server;
+        cvec_calib_preset_running_ = preset_id;
+        cvec_calib_out_path_ = out_gguf;
+        ::SendMessageW(prg_cv_calib_, PBM_SETPOS, 0, 0);
+        set_ctrl_text(lbl_cv_calib_status_,
+                      L"生成中 (0%): preset=" + utf8_to_wide(preset_id) +
+                          (env_.is_igpu_uma ? L" [UMA省メモリ]" : L" [フル品質]"));
+        set_ctrl_text(lbl_status_, L"状態: Control Vector 自動生成中 (preset=" + utf8_to_wide(preset_id) + L")");
+        append_log_ui(L"[cvec] 自己校正 Control Vector 生成開始: preset=" + utf8_to_wide(preset_id) +
+                      L" | engine=" + eng_exe.filename().wstring() +
+                      L" | out=" + out_gguf.wstring());
+        update_option_enable_state();
+    }
+
+    void cancel_cvec_calibration() {
+        if (mode_ != RunMode::CvecCalibrate) return;
+        if (::MessageBoxW(hwnd_,
+                          L"Control Vector の自動生成を中断しますか？\r\n未完了の一時ファイル (.part) は完全に削除されます。",
+                          L"生成の中断", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+        if (mode_ != RunMode::CvecCalibrate) return;
+        cvec_cancel_requested_ = true;
+        cvec_auto_start_after_ = false;
+        append_log_ui(L"[cvec] 中断要求を送信中 (Job Object 配下プロセス終了＋.part 削除)...");
+        proc_.stop(3000);
+        cleanup_cvec_part_file(cvec_calib_out_path_);
+    }
+
+    void on_cvec_calib_exited(DWORD rc) {
+        cleanup_cvec_part_file(cvec_calib_out_path_);
+        const bool was_cancelled = cvec_cancel_requested_;
+        const bool auto_start = cvec_auto_start_after_;
+        cvec_cancel_requested_ = false;
+        cvec_auto_start_after_ = false;
+
+        if (was_cancelled) {
+            ::SendMessageW(prg_cv_calib_, PBM_SETPOS, 0, 0);
+            set_ctrl_text(lbl_status_, L"状態: Control Vector 生成を中断しました");
+            set_ctrl_text(lbl_cv_calib_status_, L"生成を中断しました（一時ファイル削除済み）");
+            append_log_ui(L"[cvec] 生成を中断しました (rc=" + std::to_wstring(rc) + L", .part 削除済み)");
+            refresh_environment(false, false);
+            return;
+        }
+
+        if (rc != 0) {
+            ::SendMessageW(prg_cv_calib_, PBM_SETPOS, 0, 0);
+            set_ctrl_text(lbl_status_, L"状態: Control Vector 生成失敗 (rc=" + std::to_wstring(rc) + L")");
+            set_ctrl_text(lbl_cv_calib_status_, L"生成失敗 (rc=" + std::to_wstring(rc) + L") — ログタブを確認してください");
+            append_log_ui(L"[cvec] ERROR: Control Vector 自動生成に失敗しました (rc=" + std::to_wstring(rc) + L")");
+            refresh_environment(false, false);
+            return;
+        }
+
+        ::SendMessageW(prg_cv_calib_, PBM_SETPOS, 100, 0);
+        const CvecGgufInspectResult insp = inspect_cvec_gguf_header(cvec_calib_out_path_);
+        if (!insp.ok) {
+            set_ctrl_text(lbl_status_, L"状態: Control Vector 検証失敗");
+            set_ctrl_text(lbl_cv_calib_status_, L"生成 GGUF の検証に失敗しました");
+            append_log_ui(L"[cvec] ERROR: 生成 GGUF ヘッダ検証失敗: " + utf8_to_wide(insp.error));
+            refresh_environment(false, false);
+            return;
+        }
+
+        cfg_.cvec_enabled = true;
+        cfg_.cvec_path = wide_to_utf8(cvec_calib_out_path_.wstring());
+        cfg_.cvec_scale_explicit = false;
+        cfg_.cvec_layers_explicit = false;
+        sync_cvec_metadata_to_config(cfg_, cvec_calib_out_path_, 0, false);
+
+        const fs::path mroot = resolve_models_root(prefs_, root_dir_);
+        const VerifiedCvecPreset after_preset = detect_verified_cvec_preset(cfg_, root_dir_, mroot);
+        // If another GGUF (e.g. an existing teacher vector) sorts ahead in models/control_vectors/,
+        // bind the newly generated file explicitly without touching or overwriting the existing teacher.
+        const bool default_is_generated =
+            after_preset.eligible && after_preset.has_default_gguf &&
+            _wcsicmp(after_preset.default_gguf_path.lexically_normal().wstring().c_str(),
+                     cvec_calib_out_path_.lexically_normal().wstring().c_str()) == 0;
+        cfg_.cvec_use_preset = default_is_generated;
+
+        sync_ui_from_config();
+        refresh_environment(false, true);
+
+        const std::wstring summary =
+            L"生成完了: " + cvec_calib_out_path_.filename().wstring() +
+            L" (scale=" + utf8_to_wide(format_double_compact(cfg_.cvec_scale)) +
+            L", L" + std::to_wstring(cfg_.cvec_layer_start) + L".." + std::to_wstring(cfg_.cvec_layer_end) + L")";
+        set_ctrl_text(lbl_status_, L"状態: Control Vector 生成完了 (OK)");
+        set_ctrl_text(lbl_cv_calib_status_, summary);
+        append_log_ui(L"[cvec] " + summary);
+
+        if (auto_start) {
+            switch_tab(0);
+            start_server();
+        }
+    }
+
     void relaunch_as_admin() {
         if (mode_ != RunMode::Idle) stop_current();
         wchar_t exe[MAX_PATH * 4]{};
@@ -2117,6 +2457,17 @@ private:
         if (ok && target_edit) {
             set_ctrl_text(target_edit, buf);
             sync_config_from_ui(false);
+            if (target_edit == edt_cv_path_) {
+                if (sync_cvec_metadata_to_config(cfg_, fs::path(buf), 0, false)) {
+                    cfg_.cvec_scale_explicit = false;
+                    cfg_.cvec_layers_explicit = false;
+                    set_ctrl_text(edt_cv_scale_, utf8_to_wide(format_double_compact(cfg_.cvec_scale)));
+                    append_log_ui(L"[cvec] GGUF 推奨設定を自動反映: scale=" +
+                                  utf8_to_wide(format_double_compact(cfg_.cvec_scale)) +
+                                  L", layers=" + std::to_wstring(cfg_.cvec_layer_start) +
+                                  L".." + std::to_wstring(cfg_.cvec_layer_end));
+                }
+            }
             update_cvec_preset_display();
         }
     }
@@ -2296,7 +2647,7 @@ private:
                 }
                 if (ctrl == lbl_lock_hint_) {
                     ::SetTextColor(hdc, mode_ != RunMode::Idle ? theme_.warn_text : theme_.muted);
-                } else if (ctrl == lbl_save_note_ || ctrl == lbl_lg_desc_ || ctrl == lbl_cv_desc_ ||
+                } else if (ctrl == lbl_save_note_ || ctrl == lbl_lg_desc_ || ctrl == lbl_cv_calib_status_ ||
                            ctrl == lbl_metrics_ || ctrl == lbl_kw_count_ || ctrl == lbl_model_status_) {
                     ::SetTextColor(hdc, theme_.muted);
                 } else {
@@ -2390,6 +2741,8 @@ private:
                     }
                 } else if (prev == RunMode::ModelSetup) {
                     on_model_setup_exited(rc);
+                } else if (prev == RunMode::CvecCalibrate) {
+                    on_cvec_calib_exited(rc);
                 } else if (prev == RunMode::ServerRunning) {
                     if (active_run_ephemeral_) {
                         set_ctrl_text(edt_log_, L"");
@@ -2474,6 +2827,9 @@ private:
                     case IDC_BTN_SAVE_AS:   on_save_config(true); break;
                     case IDC_BTN_BROWSE_CV:
                         on_browse_file(edt_cv_path_, L"GGUF Control Vector (*.gguf)\0*.gguf\0All Files (*.*)\0*.*\0");
+                        break;
+                    case IDC_BTN_CV_CALIB:
+                        on_cvec_calib_button();
                         break;
                     case IDC_BTN_BROWSE_LOOP:
                         on_browse_file(edt_loop_adapter_, L"Loop sidecar (*.safetensors)\0*.safetensors\0All Files (*.*)\0*.*\0");

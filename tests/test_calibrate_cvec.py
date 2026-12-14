@@ -661,3 +661,47 @@ def test_recommended_scale_metadata_roundtrip(tmp_path):
                        method=cc.METHOD, preset="custom")
     kv2, _ = _read_gguf_tensors(str(out2))
     assert "controlvector.recommended_scale" not in kv2
+    insp1 = inspect_cvec_gguf_header(str(out))
+    assert insp1["ok"] and abs(insp1["recommended_scale"] - 0.75) < 1e-6
+    assert insp1["layer_start"] == 0 and insp1["layer_end"] == L - 1 and insp1["preset"] == "over_refusal"
+    insp2 = inspect_cvec_gguf_header(str(out2))
+    assert insp2["ok"] and insp2["recommended_scale"] is None and insp2["preset"] == "custom"
+
+
+def test_engine_error_line_excludes_normal_chunked_expert_cache():
+    assert not cc._is_engine_error_line(
+        "architec: expert cache: 18500 MiB contiguous block was refused; 9755 slots (17559 MiB) taken in pieces instead"
+    )
+    assert cc._is_engine_error_line("architec cvec-tap: bad ACVI header")
+    assert cc._is_engine_error_line("ERROR: connection refused on port 8080")
+    assert cc._is_engine_error_line("FATAL: out of memory")
+
+
+def test_run_engine_tap_chunked_bit_identical(tmp_path, monkeypatch):
+    seqs = [[10 + i, 20 + i, 30 + i] for i in range(10)]
+    L, D = 4, 8
+
+    def fake_tap(engine, pack, acvi, acvt, max_context, extra_args=(), engram=None,
+                 timeout=3600, log=None, verbose=False):
+        inp = cc.read_acvi(acvi)
+        n = inp["n_samples"]
+        probes = [[s[0]] for s in inp["token_seqs"]]
+        resids = [[float(s[0] * 100 + l * D + d) for l in range(L) for d in range(D)] for s in inp["token_seqs"]]
+        for i in range(1, n + 1):
+            if log:
+                log("[calib %d/%d] ok" % (i, n))
+        cc.write_acvt(acvt, probes, resids, L, D, 1, 0)
+
+    monkeypatch.setattr(cc, "run_engine_tap", fake_tap)
+    logs_full, logs_chunk = [], []
+    keep_full = tmp_path / "full.acvt"
+    keep_chunk = tmp_path / "chunk.acvt"
+    td1, td2 = tmp_path / "t1", tmp_path / "t2"
+    td1.mkdir(); td2.mkdir()
+    r1 = cc.run_engine_tap_chunked("eng", "pk", seqs, 1, str(keep_full), 2048, log=logs_full.append, chunk_size=0, tmp_dir=str(td1))
+    r2 = cc.run_engine_tap_chunked("eng", "pk", seqs, 1, str(keep_chunk), 2048, log=logs_chunk.append, chunk_size=4, tmp_dir=str(td2))
+    assert keep_full.read_bytes() == keep_chunk.read_bytes()
+    assert r1["probe_ids"] == r2["probe_ids"]
+    assert [list(x) for x in r1["residuals"]] == [list(x) for x in r2["residuals"]]
+    assert any("[calib 10/10] ok" in ln for ln in logs_chunk)
+    assert any("[calib 5/10] ok" in ln for ln in logs_chunk)

@@ -2124,6 +2124,254 @@ void test_aq1a_top_nsigma_and_relax_default() {
     }
 }
 
+void write_synth_selfcalib_gguf(const fs::path& out_path,
+                                uint64_t dim,
+                                int layer_start,
+                                int layer_end,
+                                float recommended_scale,
+                                const std::string& preset) {
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    auto wr_u32 = [&](uint32_t v) {
+        uint8_t b[4] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8),
+                        static_cast<uint8_t>(v >> 16), static_cast<uint8_t>(v >> 24)};
+        ofs.write(reinterpret_cast<const char*>(b), 4);
+    };
+    auto wr_f32 = [&](float f) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, 4);
+        wr_u32(bits);
+    };
+    auto wr_u64 = [&](uint64_t v) {
+        uint8_t b[8];
+        for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>(v >> (i * 8));
+        ofs.write(reinterpret_cast<const char*>(b), 8);
+    };
+    auto wr_str = [&](const std::string& s) {
+        wr_u64(s.size());
+        if (!s.empty()) ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+    const uint64_t n_tensors = static_cast<uint64_t>(layer_end - layer_start + 1);
+    const uint64_t n_kv = 6;
+    ofs.write("GGUF", 4);
+    wr_u32(3);
+    wr_u64(n_tensors);
+    wr_u64(n_kv);
+
+    wr_str("general.architecture"); wr_u32(8); wr_str("controlvector");
+    wr_str("controlvector.method"); wr_u32(8); wr_str("self-calibrated-svd-v1");
+    wr_str("controlvector.preset"); wr_u32(8); wr_str(preset);
+    wr_str("controlvector.layer_start"); wr_u32(4); wr_u32(static_cast<uint32_t>(layer_start));
+    wr_str("controlvector.layer_end"); wr_u32(4); wr_u32(static_cast<uint32_t>(layer_end));
+    wr_str("controlvector.recommended_scale"); wr_u32(6); wr_f32(recommended_scale);
+
+    uint64_t off = 0;
+    for (int l = layer_start; l <= layer_end; ++l) {
+        wr_str("direction." + std::to_string(l));
+        wr_u32(1);
+        wr_u64(dim);
+        wr_u32(0);
+        wr_u64(off);
+        off += 32;
+    }
+}
+
+void test_wave9_selfcalib_cvec_metadata_and_argv() {
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path() / L"archi_launcher_test_w9_3";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / L"models" / L"control_vectors", ec);
+    fs::create_directories(tmp / L"bin", ec);
+    fs::create_directories(tmp / L"models" / L"packs" / L"ud_iq4_xs" / L"tokenizer", ec);
+    fs::create_directories(tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_iq4_xs" / L"tokenizer", ec);
+    fs::create_directories(tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_q4_k_xl" / L"tokenizer", ec);
+    fs::create_directories(tmp / L"models" / L"packs" / L"gyro_m_tq2_0" / L"tokenizer", ec);
+    fs::create_directories(tmp / L"models" / L"packs" / L"gsq_rco_iq3_s" / L"tokenizer", ec);
+    { std::ofstream(tmp / L"bin" / L"architec.exe", std::ios::binary) << "MZ"; }
+    { std::ofstream(tmp / L"bin" / L"architec-q4.exe", std::ios::binary) << "MZ"; }
+
+    // 1) Self-calibrated GGUF header metadata (recommended_scale, layer_start/end, preset, method)
+    const fs::path sc2048 = tmp / L"models" / L"control_vectors" / L"qwen4-2048d-selfcalib-composite.gguf";
+    write_synth_selfcalib_gguf(sc2048, 2048, 12, 36, 0.50f, "composite");
+    {
+        const CvecGgufInspectResult insp = inspect_cvec_gguf_header(sc2048);
+        CHECK(insp.ok);
+        CHECK(insp.dim == 2048);
+        CHECK(insp.has_recommended_scale);
+        CHECK(std::fabs(insp.recommended_scale - 0.50) < 1e-5);
+        CHECK(insp.meta_layer_start == 12 && insp.meta_layer_end == 36);
+        CHECK(insp.preset == "composite");
+        CHECK(insp.method == "self-calibrated-svd-v1");
+    }
+
+    // Auto-discovery picks up recommended_scale=0.50 and L12..36
+    {
+        LauncherConfig cfg;
+        cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_iq4_xs").wstring());
+        cfg.cvec_enabled = true;
+        cfg.cvec_use_preset = true;
+        const VerifiedCvecPreset pr = detect_verified_cvec_preset(cfg, tmp, tmp / L"models");
+        CHECK(pr.eligible && pr.has_default_gguf && pr.has_recommended_scale);
+        CHECK(std::fabs(pr.scale - 0.50) < 1e-5);
+        CHECK(pr.layer_start == 12 && pr.layer_end == 36);
+        LauncherConfig eff;
+        std::string err;
+        CHECK(resolve_effective_cvec_config(cfg, pr, eff, &err));
+        CHECK(std::fabs(eff.cvec_scale - 0.50) < 1e-5);
+        CHECK(eff.cvec_layer_start == 12 && eff.cvec_layer_end == 36);
+    }
+
+    // Explicit custom path without explicit scale/layers adopts GGUF metadata, while explicit override wins
+    {
+        LauncherConfig cfg;
+        cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_iq4_xs").wstring());
+        cfg.cvec_enabled = true;
+        cfg.cvec_use_preset = false;
+        cfg.cvec_path = wide_to_utf8(sc2048.wstring());
+        cfg.cvec_scale_explicit = false;
+        cfg.cvec_layers_explicit = false;
+        LauncherConfig eff;
+        VerifiedCvecPreset pr;
+        CHECK(resolve_effective_cvec_config(cfg, pr, eff));
+        CHECK(std::fabs(eff.cvec_scale - 0.50) < 1e-5);
+        CHECK(eff.cvec_layer_start == 12 && eff.cvec_layer_end == 36);
+
+        cfg.cvec_scale = 0.85;
+        cfg.cvec_scale_explicit = true;
+        cfg.cvec_layer_start = 8;
+        cfg.cvec_layer_end = 30;
+        cfg.cvec_layers_explicit = true;
+        LauncherConfig eff2;
+        CHECK(resolve_effective_cvec_config(cfg, pr, eff2));
+        CHECK(std::fabs(eff2.cvec_scale - 0.85) < 1e-5);
+        CHECK(eff2.cvec_layer_start == 8 && eff2.cvec_layer_end == 30);
+    }
+
+    // 2) Legacy teacher 2560d GGUF without metadata stays 100% backward compatible (scale=1.0, L4..44)
+    const fs::path teacher2560 = tmp / L"models" / L"control_vectors" / L"Huihui-teacher-2560d.gguf";
+    write_synth_cvec_gguf(teacher2560, "controlvector", {{"direction.1", {2560}}, {"direction.47", {2560}}});
+    {
+        const CvecGgufInspectResult insp = inspect_cvec_gguf_header(teacher2560);
+        CHECK(insp.ok && !insp.has_recommended_scale);
+        LauncherConfig cfg;
+        cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"ud_iq4_xs").wstring());
+        cfg.cvec_enabled = true;
+        cfg.cvec_use_preset = true;
+        const VerifiedCvecPreset pr = detect_verified_cvec_preset(cfg, tmp, tmp / L"models");
+        CHECK(pr.eligible && pr.has_default_gguf && !pr.has_recommended_scale);
+        CHECK(std::fabs(pr.scale - 1.0) < 1e-6);
+        CHECK(pr.layer_start == 4 && pr.layer_end == 44);
+    }
+
+    // 3) Non-clobbering selfcalib output paths coexist with existing teacher GGUFs
+    {
+        LauncherConfig c_q38;
+        c_q38.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"ud_iq4_xs").wstring());
+        const fs::path out_q38 = build_cvec_selfcalib_output_path(tmp / L"models", tmp, c_q38, "over_refusal");
+        CHECK(out_q38.filename() == L"qwen38-2560d-selfcalib-over_refusal.gguf");
+        CHECK(out_q38 != teacher2560);
+
+        LauncherConfig c_q4;
+        c_q4.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_iq4_xs").wstring());
+        const fs::path out_q4 = build_cvec_selfcalib_output_path(tmp / L"models", tmp, c_q4, "ja_natural");
+        CHECK(out_q4.filename() == L"qwen4-2048d-selfcalib-ja_natural.gguf");
+    }
+
+    // 4) Engine auto-resolution across all 5 profiles + UMA vs dGPU argv contract
+    struct ProfCase { const wchar_t* pack; const wchar_t* want_exe; bool is_q4; };
+    const ProfCase cases[] = {
+        {L"ud_iq4_xs", L"architec.exe", false},
+        {L"gsq_rco_iq3_s", L"architec.exe", false},
+        {L"gyro_m_tq2_0", L"architec.exe", false},
+        {L"qwen4_35b_a3b_ud_q4_k_xl", L"architec-q4.exe", true},
+        {L"qwen4_35b_a3b_ud_iq4_xs", L"architec-q4.exe", true},
+    };
+    for (const auto& tc : cases) {
+        LauncherConfig cfg;
+        cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / tc.pack).wstring());
+        cfg.tokenizer_dir = wide_to_utf8((tmp / L"models" / L"packs" / tc.pack / L"tokenizer").wstring());
+        // Pass opposite detected engine intentionally to verify profile-aware sibling resolution
+        const fs::path opp = tmp / L"bin" / (tc.is_q4 ? L"architec.exe" : L"architec-q4.exe");
+        const fs::path resolved = resolve_engine_exe_for_pack(opp, cfg, tmp);
+        CHECK(resolved.filename() == tc.want_exe);
+    }
+
+    // UMA single-objective (--max-pairs 16, --max-anchors 10, --probe-tokens 1, --expert-cache 1500)
+    {
+        CvecCalibParams p;
+        p.python_exe = L"C:\\py\\python.exe";
+        p.script_path = tmp / L"tools" / L"calibrate_cvec.py";
+        p.engine_exe = tmp / L"bin" / L"architec.exe";
+        p.root_dir = tmp;
+        p.cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"qwen4_35b_a3b_ud_iq4_xs").wstring());
+        p.preset = "over_refusal";
+        p.output_gguf = sc2048;
+        p.is_igpu_uma = true;
+        const std::wstring cmd = join_win_cmdline(build_cvec_calibrate_argv(p));
+        CHECK(cmd.find(L"architec-q4.exe") != std::wstring::npos);
+        CHECK(cmd.find(L"--probe-tokens 1") != std::wstring::npos);
+        CHECK(cmd.find(L"--max-pairs 16") != std::wstring::npos);
+        CHECK(cmd.find(L"--max-anchors 10") != std::wstring::npos);
+        CHECK(cmd.find(L"--tap-chunk-tokens 740") != std::wstring::npos);
+        CHECK(cmd.find(L"--smoke-max-new 16") != std::wstring::npos);
+        CHECK(cmd.find(L"--extra-arg=--expert-cache") != std::wstring::npos);
+        CHECK(cmd.find(L"--extra-arg=1500") != std::wstring::npos);
+        CHECK(cmd.find(L"--extra-arg=--ple-io") != std::wstring::npos);
+
+        // UMA ja_natural & composite keep total token budget balanced for 3 chunks (<= 90 s & >= 3.0 GiB)
+        p.preset = "ja_natural";
+        const std::wstring cmd_ja = join_win_cmdline(build_cvec_calibrate_argv(p));
+        CHECK(cmd_ja.find(L"--preset ja_natural") != std::wstring::npos);
+        CHECK(cmd_ja.find(L"--max-pairs 14") != std::wstring::npos);
+
+        p.preset = "composite";
+        const std::wstring cmd_comp = join_win_cmdline(build_cvec_calibrate_argv(p));
+        CHECK(cmd_comp.find(L"--preset composite") != std::wstring::npos);
+        CHECK(cmd_comp.find(L"--max-pairs 7") != std::wstring::npos);
+
+        // dGPU full budget (no --max-pairs, --max-anchors 40, --probe-tokens 4, --expert-cache auto)
+        p.is_igpu_uma = false;
+        p.preset = "over_refusal";
+        p.cfg.pack_dir = wide_to_utf8((tmp / L"models" / L"packs" / L"ud_iq4_xs").wstring());
+        const std::wstring cmd_dgpu = join_win_cmdline(build_cvec_calibrate_argv(p));
+        CHECK(cmd_dgpu.find(L"architec.exe") != std::wstring::npos);
+        CHECK(cmd_dgpu.find(L"--probe-tokens 4") != std::wstring::npos);
+        CHECK(cmd_dgpu.find(L"--max-anchors 40") != std::wstring::npos);
+        CHECK(cmd_dgpu.find(L"--max-pairs") == std::wstring::npos);
+        CHECK(cmd_dgpu.find(L"--extra-arg=auto") != std::wstring::npos);
+
+        // Custom JSONL pairs
+        p.preset = "custom";
+        p.custom_pairs_jsonl = tmp / L"my_pairs.jsonl";
+        const std::wstring cmd_cust = join_win_cmdline(build_cvec_calibrate_argv(p));
+        CHECK(cmd_cust.find(L"--preset custom") != std::wstring::npos);
+        CHECK(cmd_cust.find(L"--pairs") != std::wstring::npos);
+    }
+
+    // 5) Progress parser & .part cleanup
+    {
+        int pct = -1;
+        std::string st;
+        CHECK(parse_cvec_calib_progress("[calib 0/42] engine tap start (42 samples)", pct, &st) && pct == 0 && st == "tap");
+        CHECK(parse_cvec_calib_progress("[cvec] [calib 21/42] sample", pct, &st) && pct == 37 && st == "tap");
+        CHECK(parse_cvec_calib_progress("[calib 42/42] engine tap done", pct, &st) && pct == 75 && st == "tap");
+        CHECK(parse_cvec_calib_progress("[calib over_refusal 20/40]", pct, &st) && pct == 83 && st == "over_refusal");
+        CHECK(parse_cvec_calib_progress("[calib] self-check running", pct, &st) && pct == 94 && st == "selfcheck");
+        CHECK(parse_cvec_calib_progress("[calib] done: wrote foo.gguf", pct, &st) && pct == 100 && st == "done");
+        CHECK(parse_cvec_calib_progress("[calib done] OK range=12..36 layers=25", pct, &st) && pct == 100 && st == "done");
+        CHECK(!parse_cvec_calib_progress("[engine] random diagnostic line", pct, &st));
+
+        const fs::path dummy_out = tmp / L"partial.gguf";
+        const fs::path dummy_part(dummy_out.wstring() + L".part");
+        { std::ofstream(dummy_part, std::ios::binary) << "partial"; }
+        CHECK(fs::exists(dummy_part, ec));
+        CHECK(cleanup_cvec_part_file(dummy_out));
+        CHECK(!fs::exists(dummy_part, ec));
+        CHECK(!cleanup_cvec_part_file(dummy_out));
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     test_json_roundtrip_and_unknown_preservation();
     test_cli_generation_and_quoting();
@@ -2148,6 +2396,7 @@ int main() {
     test_wave66_all_5_profiles_cvec_preset_coexistence();
     test_v181_qwen4_companion_sync_and_active_bat_priority();
     test_aq1a_top_nsigma_and_relax_default();
+    test_wave9_selfcalib_cvec_metadata_and_argv();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

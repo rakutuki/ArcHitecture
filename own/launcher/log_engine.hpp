@@ -339,6 +339,77 @@ inline bool parse_build_progress(std::string_view utf8_line, int& cur_out, int& 
     return true;
 }
 
+// Parse tools/calibrate_cvec.py progress lines:
+//   "[calib 12/42] ..."               -> tap phase (0..75%)
+//   "[calib anchor 8/40]" / "[calib over_refusal 16/40]" -> analysis phase (75..92%)
+//   "[calib] self-check ..."          -> 94%
+//   "[calib] done: ..."               -> 100%
+inline bool parse_cvec_calib_progress(std::string_view utf8_line,
+                                      int& pct_out,
+                                      std::string* stage_out = nullptr) {
+    size_t pos = utf8_line.find("[calib");
+    if (pos == std::string_view::npos) return false;
+    std::string_view rest = utf8_line.substr(pos + 6);
+    if (rest.empty()) return false;
+    if (rest[0] == ']') {
+        const std::string low = to_lower_ascii(rest.substr(1));
+        if (low.find("done:") != std::string::npos || low.find("committed") != std::string::npos) {
+            pct_out = 100;
+            if (stage_out) *stage_out = "done";
+            return true;
+        }
+        if (low.find("self-check") != std::string::npos || low.find("smoke") != std::string::npos) {
+            pct_out = 94;
+            if (stage_out) *stage_out = "selfcheck";
+            return true;
+        }
+        return false;
+    }
+    if (rest[0] != ' ') return false;
+    size_t i = 1;
+    while (i < rest.size() && rest[i] == ' ') ++i;
+    size_t rb = rest.find(']', i);
+    if (rb == std::string_view::npos || rb <= i) return false;
+    std::string_view body = rest.substr(i, rb - i);
+    while (!body.empty() && body.back() == ' ') body.remove_suffix(1);
+    if (to_lower_ascii(body) == "done") {
+        pct_out = 100;
+        if (stage_out) *stage_out = "done";
+        return true;
+    }
+
+    std::string stage = "tap";
+    std::string_view frac = body;
+    size_t sp = body.rfind(' ');
+    if (sp != std::string_view::npos) {
+        stage = std::string(body.substr(0, sp));
+        frac = body.substr(sp + 1);
+    }
+    size_t sl = frac.find('/');
+    if (sl == std::string_view::npos || sl == 0 || sl + 1 >= frac.size()) return false;
+    auto parse_nonneg = [](std::string_view s, int& out) -> bool {
+        if (s.empty() || s.size() > 7) return false;
+        int v = 0;
+        for (char c : s) {
+            if (c < '0' || c > '9') return false;
+            v = v * 10 + (c - '0');
+        }
+        out = v;
+        return true;
+    };
+    int cur = 0, tot = 0;
+    if (!parse_nonneg(frac.substr(0, sl), cur) || !parse_nonneg(frac.substr(sl + 1), tot) || tot <= 0 || cur > tot) {
+        return false;
+    }
+    if (stage == "tap") {
+        pct_out = std::clamp(static_cast<int>((cur * 75LL) / tot), 0, 75);
+    } else {
+        pct_out = std::clamp(75 + static_cast<int>((cur * 17LL) / tot), 75, 92);
+    }
+    if (stage_out) *stage_out = stage;
+    return true;
+}
+
 struct LogEntry {
     std::wstring text;
     bool keepwarm = false;

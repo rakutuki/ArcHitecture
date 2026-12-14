@@ -362,5 +362,143 @@ class TestWave66PresetAutoDiscovery(unittest.TestCase):
                 cv.resolve_cvec_config(abl_cfg, abl_cfg["args"], env={})
 
 
+def _write_selfcalib_cvec_gguf(
+    path: Path,
+    dim: int,
+    layers: list[int],
+    *,
+    recommended_scale: float | None = None,
+    preset: str = "over_refusal",
+    layer_start: int | None = None,
+    layer_end: int | None = None,
+):
+    import struct as _st
+    kv = [
+        ("general.architecture", 8, b"controlvector"),
+        ("controlvector.method", 8, b"self-calibrated-svd-v1"),
+        ("controlvector.preset", 8, preset.encode("utf-8")),
+    ]
+    if layer_start is not None:
+        kv.append(("controlvector.layer_start", 4, _st.pack("<I", layer_start)))
+    if layer_end is not None:
+        kv.append(("controlvector.layer_end", 4, _st.pack("<I", layer_end)))
+    if recommended_scale is not None:
+        kv.append(("controlvector.recommended_scale", 6, _st.pack("<f", float(recommended_scale))))
+
+    with path.open("wb") as f:
+        f.write(b"GGUF")
+        f.write(_st.pack("<IQQ", 3, len(layers), len(kv)))
+        for k, vt, payload in kv:
+            kb = k.encode("utf-8")
+            f.write(_st.pack("<Q", len(kb)) + kb + _st.pack("<I", vt))
+            if vt == 8:
+                f.write(_st.pack("<Q", len(payload)) + payload)
+            else:
+                f.write(payload)
+        off = 0
+        for l in layers:
+            nb = f"direction.{l}".encode("utf-8")
+            f.write(_st.pack("<Q", len(nb)) + nb + _st.pack("<IQ", 1, dim) + _st.pack("<IQ", 0, off))
+            off += 32
+
+
+class TestWave9SelfCalibMetadataAutoSync(unittest.TestCase):
+    def test_recommended_scale_and_layers_auto_sync_vs_teacher_backward_compat(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cvecs = root / "models" / "control_vectors"
+            cvecs.mkdir(parents=True, exist_ok=True)
+            q4_pack = root / "data" / "packs" / "qwen4_35b_a3b_ud_iq4_xs"
+            q4_pack.mkdir(parents=True, exist_ok=True)
+            q38_pack = root / "data" / "packs" / "ud_iq4_xs"
+            q38_pack.mkdir(parents=True, exist_ok=True)
+
+            # 1) Self-calibrated 2048d composite GGUF (scale=0.50, layers 12..36)
+            sc2048 = cvecs / "qwen4-2048d-selfcalib-composite.gguf"
+            _write_selfcalib_cvec_gguf(
+                sc2048, 2048, list(range(12, 37)),
+                recommended_scale=0.50, preset="composite", layer_start=12, layer_end=36,
+            )
+            insp = cv.inspect_cvec_gguf_header(sc2048)
+            self.assertTrue(insp["ok"])
+            self.assertAlmostEqual(insp["recommended_scale"], 0.50, places=5)
+            self.assertEqual(insp["layer_start"], 12)
+            self.assertEqual(insp["layer_end"], 36)
+            self.assertEqual(insp["preset"], "composite")
+            self.assertEqual(insp["method"], "self-calibrated-svd-v1")
+
+            # Auto-discovery adopts recommended_scale=0.50 and layers=(12, 36)
+            q4_cfg = {
+                "cwd": str(root),
+                "exe": "build/architec-q4.exe",
+                "model_name": "architec-qwen4-35b-a3b-small",
+                "args": ["--pack", "data/packs/qwen4_35b_a3b_ud_iq4_xs"],
+                "control_vector": {"enabled": True, "preset": "auto", "path": ""},
+            }
+            rcfg = cv.resolve_cvec_config(q4_cfg, q4_cfg["args"], env={})
+            self.assertAlmostEqual(rcfg.default_scale, 0.50, places=5)
+            self.assertEqual(rcfg.layers, (12, 36))
+            args_out = cv.control_vector_args(q4_cfg, q4_cfg["args"], env={}, resolved_cvec=rcfg)
+            li = args_out.index("--control-vector-layer-range")
+            self.assertEqual(args_out[li + 1 : li + 3], ["12", "36"])
+
+            # Explicit CLI override wins over GGUF metadata
+            rcfg_cli = cv.resolve_cvec_config(
+                q4_cfg, q4_cfg["args"], env={},
+                cli_overrides={"default_scale": 0.90, "layers": "8,30"},
+            )
+            self.assertAlmostEqual(rcfg_cli.default_scale, 0.90, places=5)
+            self.assertEqual(rcfg_cli.layers, (8, 30))
+
+            # Explicit path without default_scale/layers adopts GGUF metadata
+            for preset_name, exp_scale, lo, hi in [
+                ("over_refusal", 0.75, 11, 44),
+                ("ja_natural", 0.45, 7, 35),
+                ("composite", 0.50, 10, 36),
+            ]:
+                p = root / f"test_{preset_name}.gguf"
+                _write_selfcalib_cvec_gguf(
+                    p, 2560, list(range(lo, hi + 1)),
+                    recommended_scale=exp_scale, preset=preset_name, layer_start=lo, layer_end=hi,
+                )
+                cfg_p = {
+                    "cwd": str(root),
+                    "exe": "build/architec.exe",
+                    "args": ["--pack", "data/packs/ud_iq4_xs"],
+                    "control_vector": {"enabled": True, "path": str(p)},
+                }
+                r_p = cv.resolve_cvec_config(cfg_p, cfg_p["args"], env={})
+                self.assertAlmostEqual(r_p.default_scale, exp_scale, places=5)
+                self.assertEqual(r_p.layers, (lo, hi))
+
+                # Explicit JSON default_scale and layers win
+                cfg_exp = {
+                    "cwd": str(root),
+                    "exe": "build/architec.exe",
+                    "args": ["--pack", "data/packs/ud_iq4_xs"],
+                    "control_vector": {"enabled": True, "path": str(p), "default_scale": 0.85, "layers": [6, 40]},
+                }
+                r_exp = cv.resolve_cvec_config(cfg_exp, cfg_exp["args"], env={})
+                self.assertAlmostEqual(r_exp.default_scale, 0.85, places=5)
+                self.assertEqual(r_exp.layers, (6, 40))
+
+            # 2) Legacy teacher 2560d GGUF (no recommended_scale metadata) preserves scale=1.0 & [4, 44]
+            teacher2560 = cvecs / "teacher-2560d.gguf"
+            _write_synth_cvec_gguf(teacher2560, "controlvector", [("direction.1", [2560]), ("direction.47", [2560])])
+            t_insp = cv.inspect_cvec_gguf_header(teacher2560)
+            self.assertTrue(t_insp["ok"] and t_insp["recommended_scale"] is None)
+            q38_cfg = {
+                "cwd": str(root),
+                "exe": "build/architec.exe",
+                "model_name": "architec-ud-iq4-xs",
+                "args": ["--pack", "data/packs/ud_iq4_xs"],
+                "control_vector": {"enabled": True, "preset": "auto", "path": ""},
+            }
+            r_t = cv.resolve_cvec_config(q38_cfg, q38_cfg["args"], env={})
+            self.assertAlmostEqual(r_t.default_scale, 1.0, places=6)
+            self.assertEqual(r_t.layers, (4, 44))
+
+
 if __name__ == "__main__":
     unittest.main()

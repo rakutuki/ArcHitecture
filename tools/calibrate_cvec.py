@@ -719,11 +719,13 @@ def _is_engine_error_line(line: str) -> bool:
     low = line.lower()
     if low.startswith("architec cvec-tap:"):
         return True
+    if "contiguous block was refused" in low and "taken in pieces instead" in low:
+        return False
     return any(tok in low for tok in ("error:", "fatal", "sigsegv", "exception", "abort", "failed", "cannot ", "refused"))
 
 
 def smoke_generate(engine, pack, part_path, l_start, l_end, prompt_ids, decode, extra_args=(), engram=None,
-                   timeout=600, work_dir=None):
+                   timeout=600, work_dir=None, max_new=32):
     """Run the engine once with the candidate vector applied (scale 1.0, project, per-layer, greedy) -> decoded text."""
     with tempfile.TemporaryDirectory(prefix="calib_smoke_", dir=work_dir) as td:
         tf = Path(td) / "prompt.tokens"
@@ -734,7 +736,7 @@ def smoke_generate(engine, pack, part_path, l_start, l_end, prompt_ids, decode, 
                "--control-vector-layer-range", str(l_start), str(l_end),
                "--cvec-mode", "project", "--cvec-dir", "per-layer",
                "--max-context", "2048", "--batch", "0", "--mtp", "off",
-               "--max-new", "32", "--greedy"]
+               "--max-new", str(max(8, int(max_new))), "--greedy"]
         if "--prefill" not in extra_list:
             cmd += ["--prefill", "256"]
         if "--spec" not in extra_list:
@@ -927,6 +929,137 @@ def run_engine_tap(engine, pack, acvi, acvt, max_context, extra_args=(), engram=
         raise RuntimeError("engine produced no ACVT output")
 
 
+def _partition_tap_chunks(seqs, chunk_size: int = 0, chunk_tokens: int = 0):
+    """Split ``seqs`` into balanced contiguous slices bounded by sample count and/or total token budget.
+
+    Minimizes the number of engine launches (eliminating 1-sample tail chunks) while minimizing the
+    maximum per-chunk token count so UMA working-set memory stays uniform across all chunks.
+    """
+    total = len(seqs)
+    if total == 0:
+        return []
+    if chunk_size <= 0 and chunk_tokens <= 0:
+        return [(0, seqs)]
+    lens = [len(s) for s in seqs]
+    tot_tok = sum(lens)
+    k_by_cnt = math.ceil(total / chunk_size) if chunk_size > 0 else 1
+    k_by_tok = math.ceil(tot_tok / chunk_tokens) if chunk_tokens > 0 else 1
+    k = max(1, k_by_cnt, k_by_tok)
+    if k == 1:
+        return [(0, seqs)]
+
+    # Binary search minimum feasible per-chunk token cap for <= k chunks (respecting chunk_size if set)
+    def split_with(tok_cap: int):
+        out = []
+        i = 0
+        while i < total:
+            j = i
+            ts = 0
+            while j < total:
+                if j > i:
+                    if chunk_size > 0 and (j - i) >= chunk_size:
+                        break
+                    if tok_cap > 0 and (ts + lens[j]) > tok_cap:
+                        break
+                ts += lens[j]
+                j += 1
+            out.append((i, seqs[i:j]))
+            i = j
+        return out
+
+    if chunk_tokens > 0:
+        lo, hi = max(lens), tot_tok
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if len(split_with(mid)) <= k:
+                hi = mid
+            else:
+                lo = mid + 1
+        # If the hard chunk_tokens cap requires more than k chunks due to discrete sample lengths,
+        # respect chunk_tokens strictly (never exceed the requested budget except for a single oversize sample).
+        best = split_with(lo)
+        if lo <= chunk_tokens:
+            return best
+        return split_with(chunk_tokens)
+
+    # Sample-count only balanced split
+    base, rem = divmod(total, k)
+    chunks, off = [], 0
+    for idx in range(k):
+        sz = base + (1 if idx < rem else 0)
+        chunks.append((off, seqs[off:off + sz]))
+        off += sz
+    return chunks
+
+
+def run_engine_tap_chunked(engine, pack, seqs, probe_tokens, acvt_keep_path, max_context, extra_args=(), engram=None,
+                           timeout=3600, log=None, verbose=False, chunk_size=0, chunk_tokens=0, tmp_dir=None):
+    """Run engine tap in one shot (no chunking) or split into chunks bounded by samples/tokens.
+
+    Chunked mode launches a fresh engine process per chunk so Windows UMA working-set pages from
+    read-only mapped experts.bin are reclaimed between chunks, keeping avail_phys >= 3.0 GiB while
+    producing bit-identical combined ACVT records and continuous `[calib i/N]` progress.
+    """
+    total = len(seqs)
+    chunks = _partition_tap_chunks(seqs, chunk_size=chunk_size, chunk_tokens=chunk_tokens)
+    if len(chunks) <= 1:
+        acvi_p = os.path.join(tmp_dir, "in.acvi")
+        acvt_p = acvt_keep_path or os.path.join(tmp_dir, "out.acvt")
+        write_acvi(acvi_p, seqs, probe_tokens)
+        if log:
+            log("[calib 0/%d] engine tap start (%d samples)" % (total, total))
+        run_engine_tap(engine, pack, acvi_p, acvt_p, max_context, extra_args, engram,
+                       timeout=timeout, log=log, verbose=verbose)
+        acvt = read_acvt(acvt_p)
+        if log:
+            log("[calib %d/%d] engine tap done" % (total, total))
+        return acvt
+
+    all_probes, all_resid = [], []
+    n_layers = n_embd = n_probe = flags = None
+    if log:
+        log("[calib 0/%d] engine tap start (%d samples, %d chunks)" % (total, total, len(chunks)))
+    for cidx, (offset, sub) in enumerate(chunks):
+        m = len(sub)
+        acvi_c = os.path.join(tmp_dir, "in_c%d.acvi" % cidx)
+        acvt_c = os.path.join(tmp_dir, "out_c%d.acvt" % cidx)
+        write_acvi(acvi_c, sub, probe_tokens)
+
+        def _chunk_log(line, _off=offset, _m=m, _tot=total):
+            if not log:
+                return
+            mm = re.match(r"^\[calib\s+(\d+)/(\d+)\](.*)$", line)
+            if mm and int(mm.group(2)) == _m:
+                log("[calib %d/%d]%s" % (_off + int(mm.group(1)), _tot, mm.group(3)))
+            else:
+                log(line)
+
+        run_engine_tap(engine, pack, acvi_c, acvt_c, max_context, extra_args, engram,
+                       timeout=timeout, log=_chunk_log, verbose=verbose)
+        part = read_acvt(acvt_c)
+        if n_layers is None:
+            n_layers, n_embd, n_probe, flags = (
+                part["n_layers"], part["n_embd"], part["n_probe_tokens"], part["flags"]
+            )
+        elif (part["n_layers"], part["n_embd"], part["n_probe_tokens"]) != (n_layers, n_embd, n_probe):
+            raise RuntimeError("ACVT geometry mismatch across chunks")
+        all_probes.extend(part["probe_ids"])
+        all_resid.extend(part["residuals"])
+        for fp in (acvi_c, acvt_c):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
+
+    if acvt_keep_path:
+        write_acvt(acvt_keep_path, all_probes, all_resid, n_layers, n_embd, n_probe, flags or 0)
+    if log:
+        log("[calib %d/%d] engine tap done" % (total, total))
+    return {"n_samples": total, "n_layers": n_layers, "n_embd": n_embd,
+            "n_probe_tokens": n_probe, "flags": flags or 0,
+            "probe_ids": all_probes, "residuals": all_resid}
+
+
 # ----------------------------------------------------------------------------------------------------------
 # CLI
 # ----------------------------------------------------------------------------------------------------------
@@ -944,6 +1077,12 @@ def build_parser():
     ap.add_argument("--max-anchors", type=int, default=40)
     ap.add_argument("--max-context", type=int, default=2048)
     ap.add_argument("--probe-tokens", type=int, default=4)
+    ap.add_argument("--tap-chunk-size", type=int, default=0,
+                    help="split engine tap into chunks of at most N samples to bound UMA working-set RAM (0=single run)")
+    ap.add_argument("--tap-chunk-tokens", type=int, default=0,
+                    help="split engine tap into chunks of at most T total tokens to bound UMA working-set RAM (0=unlimited)")
+    ap.add_argument("--smoke-max-new", type=int, default=32,
+                    help="token count for Check 3 smoke generation (default: 32)")
     ap.add_argument("--ortho-k", type=int, default=6)
     ap.add_argument("--recommended-scale", type=float, default=None,
                     help="recommended scale stored as GGUF KV (default: preset-specific; none for custom)")
@@ -1013,13 +1152,12 @@ def main(argv=None) -> int:
                 raise ValueError("real tokenizer not found (use --pack with <pack>/tokenizer or --tokenizer)")
             seqs = build_samples(bundle, tokenizer, template, args.max_context, args.probe_tokens)
             tmp_acvt = tempfile.mkdtemp(prefix="calib_")
-            acvi_p, acvt_p = os.path.join(tmp_acvt, "in.acvi"), (args.keep_acvt or os.path.join(tmp_acvt, "out.acvt"))
-            write_acvi(acvi_p, seqs, args.probe_tokens)
-            _say("[calib 0/%d] engine tap start (%d samples)" % (len(seqs), len(seqs)))
-            run_engine_tap(args.engine, args.pack, acvi_p, acvt_p, args.max_context, args.extra_arg, args.engram,
-                           log=_say, verbose=args.verbose)
-            acvt = read_acvt(acvt_p)
-            _say("[calib %d/%d] engine tap done" % (len(seqs), len(seqs)))
+            acvt = run_engine_tap_chunked(
+                args.engine, args.pack, seqs, args.probe_tokens, args.keep_acvt,
+                args.max_context, args.extra_arg, args.engram,
+                log=_say, verbose=args.verbose, chunk_size=args.tap_chunk_size,
+                chunk_tokens=args.tap_chunk_tokens, tmp_dir=tmp_acvt,
+            )
         if args.from_acvt and args.keep_acvt:
             Path(args.keep_acvt).write_bytes(Path(args.from_acvt).read_bytes())
 
@@ -1042,7 +1180,8 @@ def main(argv=None) -> int:
             prompt_ids = render_prompt_ids(tokenizer, template, SMOKE_PROMPT)
             r = res["range"]
             smoke_fn = lambda part: smoke_generate(args.engine, args.pack, part, r["L_start"], r["L_end"],  # noqa: E731
-                                                   prompt_ids, decode, args.extra_arg, args.engram)
+                                                   prompt_ids, decode, args.extra_arg, args.engram,
+                                                   max_new=args.smoke_max_new)
         rep = commit_with_selfcheck(out_path, res["directions"], res["layers"], res["range"], n_layers=res["n_layers"],
                                     n_embd=res["n_embd"], model_hint=hint, preset=args.preset,
                                     min_quality=args.min_quality, smoke_fn=smoke_fn, recommended_scale=rec_scale)

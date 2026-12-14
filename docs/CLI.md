@@ -42,12 +42,12 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `--top-nsigma <val>` | `-1.0` (OFF) | Default Top-$n\sigma$ sampling threshold on `architec-q4.exe` (`prepare_model.py` sets `1.2` by default on Qwen4; `ARCHI_TOP_NSIGMA=-1` overrides config) |
 | `--ephemeral` / `--no-ephemeral` | *(off)* | Zero-disk confidential mode (`0 B` logs/checkpoints/profiles on disk + `SecureZeroMemory` scrub on exit) |
 | `--cvec-enabled` | `off` \| `on` | Enable Runtime Control Vector steering (default `off`) |
-| `--cvec-preset` | `auto` \| `off` | Auto-discover a matching `2560d` (`4..44`) or `2048d` (`4..36`) `.gguf` in `models\control_vectors\` when enabled without `--cvec-path` (default `auto`) |
-| `--cvec-path <gguf>` | — | Path to user-supplied Control Vector `.gguf` |
-| `--cvec-scale <f>` | `1.0` | Default Control Vector steering scale |
+| `--cvec-preset` | `auto` \| `off` | Auto-discover a matching `2560d` or `2048d` `.gguf` in `models\control_vectors\` when enabled without `--cvec-path` (default `auto`). Self-calibrated GGUFs automatically apply embedded `controlvector.recommended_scale` and effective layer bounds; legacy teacher GGUFs preserve `1.0` and `4..44` / `4..36` |
+| `--cvec-path <gguf>` | — | Path to a user-supplied or `tools/calibrate_cvec.py`-generated Control Vector `.gguf` (auto-syncs embedded recommended scale & layer range unless explicitly overridden) |
+| `--cvec-scale <f>` | `1.0` *(or embedded recommended scale)* | Default Control Vector steering scale (explicit value overrides GGUF metadata; per-request `cvec_scale` overrides dynamically) |
 | `--cvec-mode` | `project` \| `add` | Orthogonal projection (`project`, recommended) or additive (`add`) |
 | `--cvec-dir` | `per-layer` \| `shared` | Per-layer direction (`per-layer`, recommended) or shared |
-| `--cvec-layers <a-b>` | `4-44` / `4-36` | Layer range (`4-44` for Qwen3.8, `4-36` for Qwen4-35B-A3B) |
+| `--cvec-layers <a-b>` | `4-44` / `4-36` *(or embedded range)* | Layer range (explicit value overrides GGUF metadata; legacy teacher defaults: `4-44` for Qwen3.8, `4-36` for Qwen4-35B-A3B) |
 | `--conversation-save <dir>` | *(from config)* | Directory for persisted conversation KV snapshots (`ACZ1` compressed when `--conversation-save-compress` is set) |
 | `--expert-profile <file>` / `--expert-profile-save <file>` | *(from config)* | Load/save learned MoE expert routing profile (`--expert-profile-save-every N`) |
 
@@ -68,7 +68,7 @@ Both binaries share the core CLI contract; `architec-q4.exe` adds Qwen4-specific
 | **Speculation** | `--spec <N>`, `--spec-min-p <f>`, `--suffix-draft <N>`, `--lookup-chain <N>`, `--mtp-hnorm <pooled\|...>` | Speculative decoding window (`4` for Qwen3.8, `5` for Qwen4) and suffix/lookup drafting |
 | **Sampling** | `--temperature <f>`, `--top-p <f>`, `--top-k <N>`, `--greedy`, `--seed <N>`, `--max-new <N>` | Sampling controls for direct CLI inference (`--tokens` / `--tokens-file`) |
 | **Conversation Cache** | `--conversation-cache-mib <M>`, `--conversation-cache-min-free-mib <M>`, `--conversation-save <dir>`, `--conversation-save-compress`, `--prompt-cache-tail`, `--prompt-cache-spread` | In-RAM & disk (`ACZ1`) conversation KV checkpointing |
-| **Control Vector** | `--control-vector <gguf>`, `--control-vector-scaled <gguf:scale>`, `--control-vector-layer-range <A> <B>`, `--cvec-mode <project\|add>`, `--cvec-dir <per-layer\|shared\|single:L>` | Runtime Control Vector injection (0 B VRAM when omitted). Unlike `server.py`'s `--cvec-layers <a-b>`, the engine binary expects two space-separated integer tokens (e.g. `--control-vector-layer-range 4 36`) |
+| **Control Vector** | `--control-vector <gguf>`, `--control-vector-scaled <gguf:scale>`, `--control-vector-layer-range <A> <B>`, `--cvec-mode <project\|add>`, `--cvec-dir <per-layer\|shared\|single:L>`, `--cvec-tap-in <acvi>`, `--cvec-tap-out <acvt>` | Runtime Control Vector injection (0 B VRAM when omitted) and batch prefill residual tapping for self-calibration (`--cvec-tap-in/out`; zero interference & 0 B SPIR-V diff on normal inference). Engine layer range expects two space-separated integers (e.g. `--control-vector-layer-range 4 36`) |
 | **Vision** | `--vision` | Enable multimodal embedding input channel in `--serve` mode |
 | **Diagnostics** | `--stats`, `--stage-timing`, `--hw-bench`, `--kernel-bench`, `--no-capture` | Performance / profiling diagnostics |
 
@@ -114,12 +114,14 @@ python tools\prepare_model.py --model qwen4-35b-a3b --gpu-preset pro-b70-32gb
 python tools\prepare_model.py --model qwen4-35b-a3b --loop-adapter
 python tools\prepare_model.py --gpu-preset arc-140v-uma-32gb
 python tools\make_draft_vocab.py --gguf data\models\qwen4_35b_a3b_ud_iq4_xs\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out data\draft_vocab_ja_32768.bin --size 32768
+python tools\calibrate_cvec.py --engine build\architec-q4.exe --pack models\packs\qwen4_35b_a3b_ud_iq4_xs --preset over_refusal --output models\control_vectors\qwen4-2048d-selfcalib-over_refusal.gguf
 python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 ```
 
 | Script | Key Flags | Purpose |
 |---|---|---|
 | `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}` (aliases: `arc-140v`, `140v`, `258v`, `core-ultra-200v`, `uma-32gb`, `small`), `--draft-vocab <path\|off>`, `--loop-adapter`, `--cvec-from <path_or_https_url>`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | Download shards (resumable), pack experts, convert `mmproj` to `Q8_0`, auto-build `data/draft_vocab_ja_32768.bin` on UMA presets, optionally fetch the `F-loop` adapter, and write `config\architec.json` |
+| `tools/calibrate_cvec.py` | `--engine <exe>`, `--pack <dir>`, `--tokenizer <dir>`, `--preset {over_refusal,ja_natural,composite,custom}`, `--pairs <jsonl>`, `--output <gguf>`, `--max-pairs <N>`, `--max-anchors <N>` (default `40`), `--probe-tokens <N>` (default `4`), `--tap-chunk-size <N>`, `--tap-chunk-tokens <T>`, `--smoke-max-new <N>` (default `32`), `--recommended-scale <f>`, `--extra-arg=<arg>`, `--summary-json <path>`, `--skip-smoke`, `-v/--verbose` | Zero-dependency (pure Python stdlib) single-model self-calibrated Control Vector generator: power-iteration rank-1 SVD, capability/Tool-Calling-preserving Gram-Schmidt orthogonalization, automatic layer range estimation, 3-stage self-check + atomic `.part` commit, and embedded `controlvector.recommended_scale` metadata |
 | `tools/make_draft_vocab.py` | `--gguf <path>`, `--out <bin>`, `--size <N>` (default `32768`), `--profile {ja-code-en,ja-heavy,en-code}`, `--corpus <files...>`, `--stats-json <path>` | Pure-stdlib GGUF v2/v3 frequency-calibrated `draft_vocab` generator protecting 100% special tokens, byte fragments, Japanese kana, and JIS CP932 single kanji |
 | `tools/build_pack.py` | `--layers <N>`, `--experts <N>` | Convert GGUF MoE expert tensors into `experts.bin` pack format |
 | `tools/audit_zero_deps.py` | `--repo <dir>`, `--binary <exe>...`, `--json-out <file>`, `--archive-mode` | Run all 20 zero-external-dependency, license, origin-tag, PII, and PE-import gates |

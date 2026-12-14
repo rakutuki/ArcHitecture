@@ -74,6 +74,8 @@ struct LauncherConfig {
     int cvec_layer_start = 4;
     int cvec_layer_end = 44;
     double cvec_scale = 1.0;
+    bool cvec_scale_explicit = false;
+    bool cvec_layers_explicit = false;
 
     // Adaptive Looped sidecar (Qwen4 only; empty adapter or mode "off" = disabled, no flags emitted)
     std::string loop_adapter;              // path to loop_sidecar.safetensors or its directory
@@ -273,6 +275,8 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     cfg.cvec_layer_start = 4;
     cfg.cvec_layer_end = 44;
     cfg.cvec_scale = 1.0;
+    cfg.cvec_scale_explicit = false;
+    cfg.cvec_layers_explicit = false;
     if (auto* cv = doc.find("control_vector"); cv && cv->is_object()) {
         if (auto* v = cv->find("enabled")) cfg.cvec_enabled = v->as_bool(false);
         if (auto* v = cv->find("preset"); v && v->is_string()) {
@@ -285,7 +289,10 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
         if (auto* v = cv->find("dir")) cfg.cvec_dir = normalize_cvec_dir(v->as_string("per-layer"));
         if (auto* v = cv->find("default_scale"); v && v->is_number()) {
             double sc = v->as_double(1.0);
-            if (std::isfinite(sc)) cfg.cvec_scale = sc;
+            if (std::isfinite(sc)) {
+                cfg.cvec_scale = sc;
+                cfg.cvec_scale_explicit = true;
+            }
         }
         if (auto* lv = cv->find("layers"); lv && lv->is_array() && lv->aval.size() == 2) {
             int lo = static_cast<int>(lv->aval[0].as_int(4));
@@ -293,6 +300,7 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
             if (lo >= 1 && hi >= lo) {
                 cfg.cvec_layer_start = lo;
                 cfg.cvec_layer_end = hi;
+                cfg.cvec_layers_explicit = true;
             }
         }
     }
@@ -1324,11 +1332,18 @@ struct CvecGgufInspectResult {
     int min_layer = -1;
     int max_layer = -1;
     uint64_t dim = 0;
+    bool has_recommended_scale = false;
+    double recommended_scale = 1.0;
+    int meta_layer_start = -1;
+    int meta_layer_end = -1;
+    std::string preset;
+    std::string method;
 };
 
 // Lightweight, zero-dependency GGUF v2/v3 header validator for Control Vector files.
 // Verifies magic, general.architecture (when present), strict decimal direction.<l> names,
-// and strict 1D tensor shape [dim] before launching the engine.
+// strict 1D tensor shape [dim], and optional Wave 9 self-calibration metadata
+// (controlvector.recommended_scale, layer_start/end, preset, method) before launching the engine.
 inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
     CvecGgufInspectResult res;
     std::ifstream ifs(path, std::ios::binary);
@@ -1352,6 +1367,52 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
         out = 0;
         for (int i = 0; i < 8; ++i) out |= (static_cast<uint64_t>(b[i]) << (i * 8));
         return true;
+    };
+    auto rd_f32 = [&](double& out) -> bool {
+        uint32_t bits = 0;
+        if (!rd_u32(bits)) return false;
+        float fv = 0.0f;
+        std::memcpy(&fv, &bits, sizeof(fv));
+        out = static_cast<double>(fv);
+        return true;
+    };
+    auto rd_f64 = [&](double& out) -> bool {
+        uint64_t bits = 0;
+        if (!rd_u64(bits)) return false;
+        double dv = 0.0;
+        std::memcpy(&dv, &bits, sizeof(dv));
+        out = dv;
+        return true;
+    };
+    auto rd_int_meta = [&](uint32_t vtype, int& out) -> bool {
+        if (vtype == 4) {
+            uint32_t v = 0;
+            if (!rd_u32(v)) return false;
+            if (v > 10000u) return true;
+            out = static_cast<int>(v);
+            return true;
+        }
+        if (vtype == 5) {
+            uint32_t u = 0;
+            if (!rd_u32(u)) return false;
+            int32_t v = static_cast<int32_t>(u);
+            if (v >= 0 && v <= 10000) out = static_cast<int>(v);
+            return true;
+        }
+        if (vtype == 10) {
+            uint64_t v = 0;
+            if (!rd_u64(v)) return false;
+            if (v <= 10000ull) out = static_cast<int>(v);
+            return true;
+        }
+        if (vtype == 11) {
+            uint64_t u = 0;
+            if (!rd_u64(u)) return false;
+            int64_t v = static_cast<int64_t>(u);
+            if (v >= 0 && v <= 10000) out = static_cast<int>(v);
+            return true;
+        }
+        return false;
     };
     auto rd_str = [&](std::string& out) -> bool {
         uint64_t len = 0;
@@ -1414,6 +1475,39 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
         if (key == "general.architecture" && vtype == 8) {
             if (!rd_str(res.architecture)) {
                 res.error = "general.architecture の読取に失敗しました";
+                return res;
+            }
+        } else if (key == "controlvector.recommended_scale" && (vtype == 6 || vtype == 12)) {
+            double sc = 0.0;
+            bool ok_sc = (vtype == 6) ? rd_f32(sc) : rd_f64(sc);
+            if (!ok_sc) {
+                res.error = "controlvector.recommended_scale の読取に失敗しました";
+                return res;
+            }
+            if (std::isfinite(sc) && sc >= -10.0 && sc <= 10.0) {
+                res.has_recommended_scale = true;
+                res.recommended_scale = std::round(sc * 1000000.0) / 1000000.0;
+            }
+        } else if (key == "controlvector.layer_start" &&
+                   (vtype == 4 || vtype == 5 || vtype == 10 || vtype == 11)) {
+            if (!rd_int_meta(vtype, res.meta_layer_start)) {
+                res.error = "controlvector.layer_start の読取に失敗しました";
+                return res;
+            }
+        } else if (key == "controlvector.layer_end" &&
+                   (vtype == 4 || vtype == 5 || vtype == 10 || vtype == 11)) {
+            if (!rd_int_meta(vtype, res.meta_layer_end)) {
+                res.error = "controlvector.layer_end の読取に失敗しました";
+                return res;
+            }
+        } else if (key == "controlvector.preset" && vtype == 8) {
+            if (!rd_str(res.preset)) {
+                res.error = "controlvector.preset の読取に失敗しました";
+                return res;
+            }
+        } else if (key == "controlvector.method" && vtype == 8) {
+            if (!rd_str(res.method)) {
+                res.error = "controlvector.method の読取に失敗しました";
                 return res;
             }
         } else {
@@ -1517,6 +1611,8 @@ struct VerifiedCvecPreset {
     int layer_start = 4;
     int layer_end = 44;
     double scale = 1.0;
+    bool has_recommended_scale = false;
+    std::string preset_name;
 };
 
 // Scan convention directories for a locally placed Control Vector .gguf (< 128 MiB guard to prevent
@@ -1628,7 +1724,49 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
 
     out.default_gguf_path = find_local_default_cvec_gguf(pdir, root, models_root, exp);
     out.has_default_gguf = !out.default_gguf_path.empty();
+    if (out.has_default_gguf) {
+        const CvecGgufInspectResult insp = inspect_cvec_gguf_header(out.default_gguf_path);
+        if (insp.ok && insp.has_recommended_scale) {
+            out.has_recommended_scale = true;
+            out.scale = insp.recommended_scale;
+            out.preset_name = insp.preset;
+            int lo = (insp.meta_layer_start >= 1) ? insp.meta_layer_start : std::max(1, insp.min_layer);
+            int hi = (insp.meta_layer_end >= lo) ? insp.meta_layer_end : insp.max_layer;
+            if (exp.n_layers > 0 && hi >= exp.n_layers) hi = exp.n_layers - 1;
+            if (lo >= 1 && hi >= lo) {
+                out.layer_start = lo;
+                out.layer_end = hi;
+            }
+        }
+    }
     return out;
+}
+
+// Sync embedded self-calibrated GGUF metadata (recommended_scale & [layer_start, layer_end])
+// into LauncherConfig. Returns true when self-calibrated metadata was applied.
+// Legacy teacher GGUF files without recommended_scale leave cfg untouched (100% backward compatible).
+inline bool sync_cvec_metadata_to_config(LauncherConfig& cfg,
+                                         const fs::path& gguf_path,
+                                         int max_layer_bound = 0,
+                                         bool respect_explicit = false) {
+    const CvecGgufInspectResult insp = inspect_cvec_gguf_header(gguf_path);
+    if (!insp.ok || !insp.has_recommended_scale) return false;
+    bool changed = false;
+    if (!respect_explicit || !cfg.cvec_scale_explicit) {
+        cfg.cvec_scale = insp.recommended_scale;
+        changed = true;
+    }
+    if (!respect_explicit || !cfg.cvec_layers_explicit) {
+        int lo = (insp.meta_layer_start >= 1) ? insp.meta_layer_start : std::max(1, insp.min_layer);
+        int hi = (insp.meta_layer_end >= lo) ? insp.meta_layer_end : insp.max_layer;
+        if (max_layer_bound > 0 && hi > max_layer_bound) hi = max_layer_bound;
+        if (lo >= 1 && hi >= lo) {
+            cfg.cvec_layer_start = lo;
+            cfg.cvec_layer_end = hi;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 // Resolve effective launch config taking verified-model simple preset into account.
@@ -1668,7 +1806,263 @@ inline bool resolve_effective_cvec_config(const LauncherConfig& cfg,
         }
         return false;
     }
+    {
+        fs::path cvp(utf8_to_wide(cfg.cvec_path));
+        std::error_code ec;
+        if (fs::is_regular_file(cvp, ec)) {
+            sync_cvec_metadata_to_config(effective_out, cvp, 0, true);
+        }
+    }
     return true;
+}
+
+// ---- Wave 9 Stage W9-3: Single-model self-calibrated Control Vector helpers ----
+
+inline std::string sanitize_cvec_filename_token(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else if (c == '.' || c == ' ') {
+            out.push_back('-');
+        }
+    }
+    while (!out.empty() && (out.front() == '-' || out.front() == '_')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == '-' || out.back() == '_')) out.pop_back();
+    return out.empty() ? std::string("model") : out;
+}
+
+inline std::string normalize_cvec_calib_preset(std::string_view raw) {
+    const std::string low = to_lower_ascii(raw);
+    if (low == "ja_natural" || low == "composite" || low == "custom") return low;
+    return "over_refusal";
+}
+
+// Build a non-clobbering self-calibrated .gguf output path under <models_root>/control_vectors/.
+// Uses "<family>-selfcalib-<preset>.gguf" so existing teacher .gguf files are never overwritten.
+inline fs::path build_cvec_selfcalib_output_path(const fs::path& models_root,
+                                                 const fs::path& root,
+                                                 const LauncherConfig& cfg,
+                                                 std::string_view preset_raw) {
+    const fs::path mroot = models_root.empty() ? (root / L"models") : models_root;
+    const fs::path cv_dir = mroot / L"control_vectors";
+    fs::path pdir;
+    if (!cfg.pack_dir.empty()) {
+        pdir = fs::path(utf8_to_wide(cfg.pack_dir));
+        if (!pdir.is_absolute()) {
+            fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+            if (!base.is_absolute()) base = root / base;
+            pdir = (base / pdir).lexically_normal();
+        }
+    }
+    const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
+    std::string family;
+    if (pinfo.kind == ModelPackKind::Qwen4_35B || name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)) {
+        family = "qwen4-2048d";
+    } else if (pinfo.kind == ModelPackKind::UDIQ4XS || pinfo.kind == ModelPackKind::GSQRCOIQ3S ||
+               pinfo.kind == ModelPackKind::GyroMTQ20) {
+        family = "qwen38-2560d";
+    } else {
+        family = sanitize_cvec_filename_token(pinfo.folder_name.empty() ? cfg.model_name : pinfo.folder_name);
+    }
+    const std::string preset = normalize_cvec_calib_preset(preset_raw);
+    return (cv_dir / utf8_to_wide(family + "-selfcalib-" + preset + ".gguf")).lexically_normal();
+}
+
+// Resolve matching engine executable for all 5 profiles:
+//   H/L (UD-IQ4_XS / GSQ-RCO-IQ3_S / Gyro-M-TQ2_0) -> architec.exe (2560d)
+//   F/F-loop/S (Qwen4-35B-A3B)                      -> architec-q4.exe (2048d)
+inline fs::path resolve_engine_exe_for_pack(const fs::path& detected_engine_exe,
+                                            const LauncherConfig& cfg,
+                                            const fs::path& root) {
+    fs::path pdir;
+    if (!cfg.pack_dir.empty()) {
+        pdir = fs::path(utf8_to_wide(cfg.pack_dir));
+        if (!pdir.is_absolute()) {
+            fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+            if (!base.is_absolute()) base = root / base;
+            pdir = (base / pdir).lexically_normal();
+        }
+    }
+    const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
+    const bool want_q4 = (pinfo.kind == ModelPackKind::Qwen4_35B) ||
+                         (pinfo.kind == ModelPackKind::Unknown && name_is_qwen4_35b(cfg.exe + " " + cfg.model_name));
+    const std::wstring want_name = want_q4 ? L"architec-q4.exe" : L"architec.exe";
+
+    std::error_code ec;
+    std::vector<fs::path> search_dirs;
+    if (!detected_engine_exe.empty()) {
+        if (detected_engine_exe.has_parent_path()) search_dirs.push_back(detected_engine_exe.parent_path());
+    }
+    if (!cfg.exe.empty()) {
+        fs::path ce(utf8_to_wide(cfg.exe));
+        if (!ce.is_absolute()) ce = (root / ce).lexically_normal();
+        if (ce.has_parent_path()) search_dirs.push_back(ce.parent_path());
+    }
+    search_dirs.push_back(root / L"bin");
+    search_dirs.push_back(root / L"build");
+    for (const auto& d : search_dirs) {
+        if (d.empty()) continue;
+        fs::path cand = (d / want_name).lexically_normal();
+        if (fs::is_regular_file(cand, ec)) return cand;
+    }
+    if (!detected_engine_exe.empty()) {
+        const std::string det_low = to_lower_ascii(wide_to_utf8(detected_engine_exe.filename().wstring()));
+        if ((want_q4 && det_low == "architec-q4.exe") || (!want_q4 && det_low == "architec.exe")) {
+            return detected_engine_exe;
+        }
+        // Even if the sibling binary isn't on disk yet (unit tests), return the canonical sibling path
+        // when the detected filename is the opposite engine.
+        if (det_low == "architec.exe" || det_low == "architec-q4.exe") {
+            return (detected_engine_exe.parent_path() / want_name).lexically_normal();
+        }
+        return detected_engine_exe;
+    }
+    return {};
+}
+
+struct CvecCalibParams {
+    fs::path python_exe;
+    fs::path script_path;
+    fs::path engine_exe;
+    fs::path root_dir;
+    LauncherConfig cfg;
+    std::string preset = "over_refusal";   // over_refusal | ja_natural | composite | custom
+    fs::path custom_pairs_jsonl;           // required when preset == "custom"
+    fs::path output_gguf;
+    bool is_igpu_uma = false;
+    int uma_single_max_pairs = 16;         // over_refusal/custom: 16 pairs + 10 anchors = 42 samples (~2010 tok, 3 chunks)
+    int uma_ja_max_pairs = 14;             // ja_natural (longer prompts): 14 pairs + 10 anchors = 38 samples (~2170 tok, 3 chunks)
+    int uma_composite_max_pairs = 7;       // composite (2 objectives): 7x2 pairs + 10 anchors = 38 samples (~2060 tok, 3 chunks)
+    int uma_max_anchors = 10;              // keeps 2 Tool Calling anchors via round-robin
+    int uma_expert_cache = 1500;
+    int uma_tap_chunk_tokens = 740;        // balanced 3-chunk split keeps avail_phys >= 3.0 GiB & <= 90 s on 258V UMA
+    int uma_smoke_max_new = 16;
+    int dgpu_max_anchors = 40;
+    int max_context = 2048;
+};
+
+// Build argv for tools/calibrate_cvec.py (Wave 9 Stage W9-3).
+// Automatically selects UMA vs dGPU sample budget, resolves all 5 profile companions, and uses
+// `--extra-arg=<val>` form so hyphen-prefixed engine flags parse cleanly in argparse.
+inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams& p) {
+    const std::string preset = normalize_cvec_calib_preset(p.preset);
+    const fs::path base = [&]() {
+        if (p.cfg.cwd.empty()) return p.root_dir;
+        fs::path b(utf8_to_wide(p.cfg.cwd));
+        return b.is_absolute() ? b : (p.root_dir / b);
+    }();
+    auto res_path = [&](const std::string& raw) -> fs::path {
+        if (raw.empty()) return {};
+        fs::path fp(utf8_to_wide(raw));
+        return fp.is_absolute() ? fp.lexically_normal() : (base / fp).lexically_normal();
+    };
+
+    const fs::path pack_dir = res_path(p.cfg.pack_dir);
+    const fs::path tok_dir = res_path(p.cfg.tokenizer_dir);
+    const fs::path native_p = res_path(p.cfg.native_gguf);
+    const fs::path ple_p = res_path(p.cfg.ple_gguf);
+    const fs::path prof_p = res_path(p.cfg.expert_profile);
+    const fs::path eng_exe = resolve_engine_exe_for_pack(p.engine_exe, p.cfg, p.root_dir);
+    const ModelPackInfo pinfo = classify_model_pack(pack_dir, p.cfg.native_gguf);
+    const bool is_q4 = (pinfo.kind == ModelPackKind::Qwen4_35B) ||
+                       (pinfo.kind == ModelPackKind::Unknown && name_is_qwen4_35b(p.cfg.exe + " " + p.cfg.model_name));
+
+    std::vector<std::wstring> argv;
+    argv.push_back(p.python_exe.wstring());
+    argv.push_back(L"-X");
+    argv.push_back(L"utf8");
+    argv.push_back(L"-u");
+    argv.push_back(p.script_path.wstring());
+    argv.push_back(L"--engine");
+    argv.push_back(eng_exe.wstring());
+    argv.push_back(L"--pack");
+    argv.push_back(pack_dir.wstring());
+    if (!tok_dir.empty()) {
+        argv.push_back(L"--tokenizer");
+        argv.push_back(tok_dir.wstring());
+    }
+    argv.push_back(L"--preset");
+    argv.push_back(utf8_to_wide(preset));
+    if (preset == "custom" && !p.custom_pairs_jsonl.empty()) {
+        argv.push_back(L"--pairs");
+        argv.push_back(p.custom_pairs_jsonl.wstring());
+    }
+    argv.push_back(L"--output");
+    argv.push_back(p.output_gguf.wstring());
+    argv.push_back(L"--max-context");
+    argv.push_back(std::to_wstring(p.max_context > 0 ? p.max_context : 2048));
+
+    if (p.is_igpu_uma) {
+        int mp = p.uma_single_max_pairs;
+        if (preset == "composite") mp = p.uma_composite_max_pairs;
+        else if (preset == "ja_natural") mp = p.uma_ja_max_pairs;
+        mp = std::max(4, mp);
+        argv.push_back(L"--probe-tokens");
+        argv.push_back(L"1");
+        argv.push_back(L"--max-pairs");
+        argv.push_back(std::to_wstring(mp));
+        argv.push_back(L"--max-anchors");
+        argv.push_back(std::to_wstring(std::max(2, p.uma_max_anchors)));
+        if (p.uma_tap_chunk_tokens > 0) {
+            argv.push_back(L"--tap-chunk-tokens");
+            argv.push_back(std::to_wstring(p.uma_tap_chunk_tokens));
+        }
+        if (p.uma_smoke_max_new > 0) {
+            argv.push_back(L"--smoke-max-new");
+            argv.push_back(std::to_wstring(p.uma_smoke_max_new));
+        }
+        argv.push_back(L"--extra-arg=--expert-cache");
+        argv.push_back(L"--extra-arg=" + std::to_wstring(std::max(256, p.uma_expert_cache)));
+        argv.push_back(L"--extra-arg=--pcie-frac");
+        argv.push_back(L"--extra-arg=1.00");
+        if (is_q4) {
+            argv.push_back(L"--extra-arg=--kv");
+            argv.push_back(L"--extra-arg=int8");
+        }
+    } else {
+        argv.push_back(L"--probe-tokens");
+        argv.push_back(L"4");
+        argv.push_back(L"--max-anchors");
+        argv.push_back(std::to_wstring(std::max(2, p.dgpu_max_anchors)));
+        argv.push_back(L"--extra-arg=--expert-cache");
+        argv.push_back(L"--extra-arg=auto");
+        argv.push_back(L"--extra-arg=--pcie-frac");
+        argv.push_back(L"--extra-arg=0.00");
+    }
+
+    if (!native_p.empty()) {
+        argv.push_back(L"--extra-arg=--native");
+        argv.push_back(L"--extra-arg=" + native_p.wstring());
+    }
+    if (!ple_p.empty()) {
+        argv.push_back(L"--extra-arg=--ple-gguf");
+        argv.push_back(L"--extra-arg=" + ple_p.wstring());
+    }
+    if (is_q4) {
+        argv.push_back(L"--extra-arg=--ple-io");
+        argv.push_back(L"--extra-arg=direct");
+    }
+    std::error_code ec;
+    if (!prof_p.empty() && fs::is_regular_file(prof_p, ec)) {
+        argv.push_back(L"--extra-arg=--expert-profile");
+        argv.push_back(L"--extra-arg=" + prof_p.wstring());
+    }
+    return argv;
+}
+
+// Delete "<output>.gguf.part" left behind by an interrupted or failed calibration run.
+inline bool cleanup_cvec_part_file(const fs::path& output_gguf) {
+    if (output_gguf.empty()) return false;
+    const fs::path part(output_gguf.wstring() + L".part");
+    std::error_code ec;
+    if (fs::exists(part, ec)) {
+        return fs::remove(part, ec);
+    }
+    return false;
 }
 
 // Validate Control Vector GGUF dimension & layer bounds against the active model pack before launch.

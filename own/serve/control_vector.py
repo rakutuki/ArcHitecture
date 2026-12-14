@@ -142,7 +142,8 @@ def inspect_cvec_gguf_header(path) -> dict:
     """Zero-dependency GGUF v2/v3 header validator for Control Vector files.
 
     Verifies magic, general.architecture (when present == 'controlvector'), strict decimal
-    direction.<layer> names, and strict uniform 1D tensor shape [dim].
+    direction.<layer> names, strict uniform 1D tensor shape [dim], and optional self-calibration
+    metadata (controlvector.recommended_scale, layer_start, layer_end, preset, method).
     """
     res = {
         "ok": False,
@@ -152,6 +153,11 @@ def inspect_cvec_gguf_header(path) -> dict:
         "min_layer": -1,
         "max_layer": -1,
         "dim": 0,
+        "recommended_scale": None,
+        "layer_start": None,
+        "layer_end": None,
+        "preset": "",
+        "method": "",
     }
     try:
         p = Path(path)
@@ -172,14 +178,37 @@ def inspect_cvec_gguf_header(path) -> dict:
             def rd_u32() -> int:
                 return struct.unpack("<I", rd_exact(4))[0]
 
+            def rd_i32() -> int:
+                return struct.unpack("<i", rd_exact(4))[0]
+
+            def rd_f32() -> float:
+                return struct.unpack("<f", rd_exact(4))[0]
+
             def rd_u64() -> int:
                 return struct.unpack("<Q", rd_exact(8))[0]
+
+            def rd_i64() -> int:
+                return struct.unpack("<q", rd_exact(8))[0]
+
+            def rd_f64() -> float:
+                return struct.unpack("<d", rd_exact(8))[0]
 
             def rd_str() -> str:
                 ln = rd_u64()
                 if ln > 64 * 1024 * 1024:
                     raise ValueError("GGUF string too large")
                 return rd_exact(ln).decode("utf-8", errors="strict") if ln else ""
+
+            def rd_int_val(vtype: int):
+                if vtype == 4:
+                    return rd_u32()
+                if vtype == 5:
+                    return rd_i32()
+                if vtype == 10:
+                    return rd_u64()
+                if vtype == 11:
+                    return rd_i64()
+                return None
 
             def skip_val(vtype: int, depth: int = 0) -> None:
                 if depth > 4:
@@ -225,6 +254,22 @@ def inspect_cvec_gguf_header(path) -> dict:
                 vtype = rd_u32()
                 if key == "general.architecture" and vtype == 8:
                     res["architecture"] = rd_str()
+                elif key == "controlvector.recommended_scale" and vtype in (6, 12):
+                    val = rd_f32() if vtype == 6 else rd_f64()
+                    if math.isfinite(val) and -10.0 <= val <= 10.0:
+                        res["recommended_scale"] = round(float(val), 6)
+                elif key == "controlvector.layer_start" and vtype in (4, 5, 10, 11):
+                    iv = rd_int_val(vtype)
+                    if iv is not None and 0 <= iv <= 10000:
+                        res["layer_start"] = int(iv)
+                elif key == "controlvector.layer_end" and vtype in (4, 5, 10, 11):
+                    iv = rd_int_val(vtype)
+                    if iv is not None and 0 <= iv <= 10000:
+                        res["layer_end"] = int(iv)
+                elif key == "controlvector.preset" and vtype == 8:
+                    res["preset"] = rd_str()
+                elif key == "controlvector.method" and vtype == 8:
+                    res["method"] = rd_str()
                 else:
                     skip_val(vtype, 0)
 
@@ -404,6 +449,7 @@ class ControlVectorConfig:
         explicit_enabled: bool = False,
         preset: str = "auto",
         explicit_layers: bool = False,
+        explicit_scale: bool = False,
     ):
         self.enabled = bool(enabled)
         self.path = str(path or "").strip()
@@ -414,6 +460,7 @@ class ControlVectorConfig:
         self.explicit_enabled = bool(explicit_enabled)
         self.preset = _parse_preset(preset)
         self.explicit_layers = bool(explicit_layers)
+        self.explicit_scale = bool(explicit_scale)
 
     @classmethod
     def from_dict(cls, raw, cli_overrides=None):
@@ -425,6 +472,7 @@ class ControlVectorConfig:
 
         explicit_enabled = ("enabled" in raw) or (ov.get("enabled") is not None)
         explicit_layers = ("layers" in raw and raw.get("layers") not in (None, "", [])) or (ov.get("layers") is not None)
+        explicit_scale = ("default_scale" in raw and raw.get("default_scale") is not None) or (ov.get("default_scale") is not None)
         enabled = _parse_bool_flag(raw.get("enabled", False), "control_vector.enabled")
         path = str(raw.get("path", "") or "").strip()
         mode = raw.get("mode", "project")
@@ -458,7 +506,40 @@ class ControlVectorConfig:
             explicit_enabled=explicit_enabled,
             preset=preset,
             explicit_layers=explicit_layers,
+            explicit_scale=explicit_scale,
         )
+
+
+def _apply_selfcalib_gguf_metadata(
+    cvec_cfg: ControlVectorConfig,
+    gguf_path: Path,
+    *,
+    max_layer_bound: int = 0,
+    allow_override_layers: bool = False,
+) -> None:
+    """Apply embedded recommended_scale and effective layer range from self-calibrated GGUF metadata.
+
+    Only activates when `controlvector.recommended_scale` is present in the GGUF header, leaving
+    legacy teacher 2560d/2048d GGUF files 100% backward-compatible (scale=1.0, [4, 44]/[4, 36]).
+    Explicit user `default_scale` / `layers` overrides always take precedence.
+    """
+    if not gguf_path.is_file():
+        return
+    insp = inspect_cvec_gguf_header(gguf_path)
+    if not insp["ok"] or insp["recommended_scale"] is None:
+        return
+    if not cvec_cfg.explicit_scale:
+        cvec_cfg.default_scale = float(insp["recommended_scale"])
+    if not cvec_cfg.explicit_layers or allow_override_layers:
+        lo = insp["layer_start"] if insp["layer_start"] is not None else insp["min_layer"]
+        hi = insp["layer_end"] if insp["layer_end"] is not None else insp["max_layer"]
+        if lo is not None and hi is not None:
+            lo = max(1, int(lo))
+            hi = int(hi)
+            if max_layer_bound > 0:
+                hi = min(hi, max_layer_bound)
+            if 1 <= lo <= hi:
+                cvec_cfg.layers = (lo, hi)
 
 
 def resolve_cvec_config(
@@ -482,6 +563,12 @@ def resolve_cvec_config(
     if "--control-vector" in eff_args or "--control-vector-scaled" in eff_args:
         return cvec_cfg
 
+    cwd = Path(cfg.get("cwd") or ".")
+    ov = cli_overrides if isinstance(cli_overrides, dict) else {}
+    cli_has_layers = ov.get("layers") is not None
+    fam_bound = 0
+    layers_auto_replaced = False
+
     if cvec_cfg.enabled and not cvec_cfg.path and cvec_cfg.preset == "auto":
         fam_id, is_abl = infer_cvec_family_from_cfg(cfg, eff_args)
         if is_abl:
@@ -489,13 +576,12 @@ def resolve_cvec_config(
         if fam_id is None:
             raise ValueError("Control Vector preset (auto) requires a verified model pack (2560d H/L or 2048d F/F-loop/S); specify --cvec-path explicitly")
         fam = CVEC_FAMILIES[fam_id]
-        cwd = Path(cfg.get("cwd") or ".")
+        fam_bound = fam["n_layers"] - 1
         pack_raw = _get_arg_flag(eff_args, "--pack")
         pack_dir = (Path(pack_raw) if os.path.isabs(pack_raw) else (cwd / pack_raw)) if pack_raw else None
-        ov = cli_overrides if isinstance(cli_overrides, dict) else {}
-        cli_has_layers = ov.get("layers") is not None
         if not cli_has_layers and (not cvec_cfg.explicit_layers or cvec_cfg.layers[1] >= fam["n_layers"]):
             cvec_cfg.layers = fam["layers"]
+            layers_auto_replaced = True
         found = find_local_default_cvec_gguf(
             pack_dir,
             cwd,
@@ -510,6 +596,15 @@ def resolve_cvec_config(
                 f"[L{fam['layers'][0]}..{fam['layers'][1]}] .gguf in models/control_vectors/ (or specify --cvec-path)"
             )
         cvec_cfg.path = found
+
+    if cvec_cfg.path:
+        gguf_path = Path(cvec_cfg.path) if os.path.isabs(cvec_cfg.path) else (cwd / cvec_cfg.path)
+        _apply_selfcalib_gguf_metadata(
+            cvec_cfg,
+            gguf_path,
+            max_layer_bound=fam_bound,
+            allow_override_layers=(layers_auto_replaced and not cli_has_layers),
+        )
     return cvec_cfg
 
 

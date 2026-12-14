@@ -13,7 +13,7 @@
 - **Prebuilt binary ZIP**: double-click `bin\architec-launcher.exe` (or run from repository root).
 - **From source build**: double-click `build\architec-launcher.exe` after running `build.bat`.
 - **Theme toggle**: click the top-right **Light / Dark** toggle button (`☀` / `☾`); Windows dark titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`) follows automatically.
-- **Configuration locking**: while the server is running, building, or downloading a model, settings controls are locked automatically to prevent inconsistent state. Stop the active task to edit settings.
+- **Configuration locking**: while the server is running, building, downloading a model, or running self-calibrated Control Vector generation, settings controls are locked automatically to prevent inconsistent state. Stop or cancel the active task to edit settings.
 
 ---
 
@@ -23,7 +23,7 @@ The launcher window is organized into four tabs plus a persistent top status / l
 
 ### 2.1 Top Status Bar & Primary Controls
 
-- **Status indicator**: displays `Stopped`, `Starting`, `Running` (with live VRAM free, expert slots, uptime, and engine version polled from `/health` and `/metrics`), `Building`, or `Downloading`.
+- **Status indicator**: displays `Stopped`, `Starting`, `Running` (with live VRAM free, expert slots, uptime, and engine version polled from `/health` and `/metrics`), `Building`, `Downloading`, or `Calibrating Control Vector`.
 - **`Start Server` (`▶`)**: validates settings (port availability, model files, Control Vector GGUF dimension/layers, Adaptive Loop adapter if enabled), writes the active launch config, and starts `own/serve/server.py` + the selected engine (`architec.exe` or `architec-q4.exe`) inside a Windows Job Object.
 - **`Stop` (`■`)**: performs graceful shutdown via Named Event (`ARCHI_SHUTDOWN_EVENT`) so learned expert profiles and conversation caches flush cleanly, then cleans up the Job Object.
 - **`Copy API URL`**: copies `http://<bind-ip>:<port>/v1` directly to the Windows clipboard for OpenAI-compatible clients.
@@ -53,11 +53,13 @@ The launcher window is organized into four tabs plus a persistent top status / l
    - `auto` (recommended): Language Guard v2 soft-penalty mode (`-5.0`) that suppresses camouflaged cross-lingual leakage on Japanese prompts (including Think-Lite `0.5x` inside `<think>` and `0/30` false releases on topical mentions) while automatically releasing on explicit foreign-language / translation requests (`27/27` verified) and preserving linguistic examples.
    - `ja` / `ja-hard`: always enforces Japanese suppression (`ja-hard` applies strict `-100.0` non-JIS / Hangul / foreign-script penalties).
    - **Confidential Ephemeral Mode (`--ephemeral`)**: optional zero-disk mode (`0 B` written for logs, checkpoints, and profiles, with volatile memory scrubbed on exit).
-3. **Control Vector Steering (`Control Vector ステアリング`, default OFF)**:
-   - Bring-your-own `.gguf` (0 `.gguf` files are bundled with ArcHitecture-core).
-   - **Simple mode (all 5 profiles)**: automatically inspects GGUF headers in `models\control_vectors\` and selects a matching `2560d` (`4..44`) vector for `ArcHitecture-H` / `ArcHitecture-L` or `2048d` (`4..36`) vector for `ArcHitecture-F` / `ArcHitecture-F-loop` / `ArcHitecture-S` without manual file selection (`2560d` and `2048d` `.gguf` files can coexist side-by-side).
-   - **Custom GGUF mode**: browse any `.gguf` file and configure `scale`, mode (`project` orthogonal projection recommended, or `add`), and direction (`per-layer` recommended, or `shared`).
-   - **Pre-launch GGUF header validation**: checks vector dimension (`2560` for Qwen3.8, `2048` for Qwen4-35B-A3B) and layer bounds (`1..47` vs `1..39`) before starting the engine, preventing startup crashes.
+3. **Control Vector Steering (`Control Vector ステアリング`, default OFF, offline self-calibration)**:
+   - Zero `.gguf` files are bundled with ArcHitecture-core; use either a bring-your-own `.gguf` or **built-in one-click single-model self-calibration** (100% offline, zero external derivative models or extra Python packages).
+   - **Smart prompt when missing (Flow 1)**: if Control Vector is enabled and no matching `.gguf` exists when you click **`Start Server`**, a confirmation dialog offers to generate one offline from the current model, automatically bind its recommended scale and layer range, and proceed straight to server startup.
+   - **Advanced tab generation panel (Flow 2)**: choose a preset (`Standard (over-refusal suppression)` [`scale=0.75`], `Japanese naturalness` [`0.45`], `Composite` [`0.50`], or `Custom (.jsonl)...`) and click **`⚙ Generate from Current Model`** (switches to **`■ Cancel Generation`** while running) with live progress bar and `[calib ...]` log streaming. Generated vectors are written to `models\control_vectors\<family>-selfcalib-<preset>.gguf` so existing teacher `.gguf` files are never overwritten and remain selectable side-by-side.
+   - **UMA / dGPU auto-tuning & safety locks**: on detected iGPU UMA hosts (Core Ultra 200V / Intel Arc 140V, etc.), the launcher automatically applies the bounded-memory profile (`--probe-tokens 1 --max-anchors 10 --expert-cache 1500 --tap-chunk-tokens 740 --smoke-max-new 16`, with `16` / `14` / `7` pairs for `over_refusal` / `ja_natural` / `composite`) to finish within `<= 90 s` while keeping `avail_phys >= 3.00 GiB`; discrete GPUs (Arc Pro B70, etc.) run full `64 pairs + 40 anchors`. Calibration refuses to start while a server is running or the target port is occupied, and cancellation/failure terminates the entire Job Object process tree and deletes any leftover `.part` file immediately.
+   - **Simple mode & automatic GGUF metadata sync (all 5 profiles)**: inspects GGUF headers in `models\control_vectors\` and auto-selects matching `2560d` (`ArcHitecture-H` / `L`) or `2048d` (`ArcHitecture-F` / `F-loop` / `S`) vectors (`2560d` and `2048d` coexist cleanly). Self-calibrated GGUFs automatically supply their embedded `controlvector.recommended_scale` and effective layer range, while legacy teacher GGUFs without those keys preserve `scale=1.0` and `4..44` / `4..36` with 100% backward compatibility.
+   - **Custom GGUF mode & pre-launch validation**: browsing a custom `.gguf` auto-syncs any embedded recommended scale/layers while allowing manual overrides (`scale`, `project`/`add`, `per-layer`/`shared`). Pre-launch header validation checks vector dimension (`2560` / `2048`) and layer bounds (`1..47` / `1..39`).
 4. **Adaptive Looped Core (`Adaptive Looped`, Qwen4 only, default OFF)**:
    - Enable when using `Qwen4-35B-A3B` (`architec-q4.exe`) with an optional `loop_sidecar.safetensors` adapter (`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`).
    - Select the adapter path and loop mode:
