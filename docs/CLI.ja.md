@@ -4,7 +4,7 @@
 
 [English](CLI.md) | **日本語**
 
-本ドキュメントは **ArcHitecture-core v1.10.0** の全 CLI エントリポイント、バッチスクリプト、API サーバー引数、推論エンジンオプション（`architec.exe`・`architec-q4.exe`・`architec-vision.exe`・`architec-launcher.exe`）、補助ツール、HTTP API エンドポイント、および環境変数／Kill-Switch の一覧です。
+本ドキュメントは **ArcHitecture-core v1.11.0** の全 CLI エントリポイント、バッチスクリプト、API サーバー引数、推論エンジンオプション（`architec.exe`・`architec-q4.exe`・`architec-vision.exe`・`architec-launcher.exe`）、補助ツール、HTTP API エンドポイント、および環境変数／Kill-Switch の一覧です。
 
 ---
 
@@ -42,9 +42,10 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `--top-nsigma <val>` | `-1.0`（OFF） | `architec-q4.exe` の既定 Top-$n\sigma$ 閾値（Qwen4 は `prepare_model.py` で既定 `1.2`；`ARCHI_TOP_NSIGMA=-1` で設定上書き無効化可） |
 | `--ephemeral` / `--no-ephemeral` | *(無効)* | ゼロディスク機密モード（ログ・会話・プロファイル等のディスク書込 `0 B`＋終了時 `SecureZeroMemory` 消去） |
 | `--cvec-enabled` | `off` \| `on` | Runtime Control Vector の有効化（既定 `off`） |
-| `--cvec-preset` | `auto` \| `off` | `--cvec-path` 未指定で有効化時に `models\control_vectors\` から一致する `2560d` / `2048d` `.gguf` を自動選択（既定 `auto`）。自己校正 GGUF に `controlvector.recommended_scale` や有効層メタデータがある場合は自動採用し、既存教師 GGUF は `1.0`・`4..44` / `4..36` を維持 |
+| `--cvec-preset` | `auto` \| `off` | `--cvec-path` 未指定で有効化時に `models\control_vectors\` から一致する `2560d` / `2048d` `.gguf` を自動選択（既定 `auto`）。自己校正 GGUF に `controlvector.recommended_scale`・`recommended_scale2` / `scale2_ratio`（Rank-2）や有効層メタデータがある場合は自動採用し、既存教師 GGUF は `1.0`・`4..44` / `4..36` を維持 |
 | `--cvec-path <gguf>` | — | 利用者用意または `tools/calibrate_cvec.py` 生成の Control Vector `.gguf` パス（未上書き時は埋め込み推奨スケール・層範囲を自動連動） |
-| `--cvec-scale <f>` | `1.0` *(自己校正 GGUF 時は埋め込み推奨値)* | 既定の適用強度（明示指定時は GGUF メタデータより優先；リクエストごとに `cvec_scale` で連続上書き可） |
+| `--cvec-scale <f>` | `1.0` *(自己校正 GGUF 時は埋め込み推奨値)* | 既定の適用強度（明示指定時は GGUF メタデータより優先；リクエストごとに `cvec_scale` で連続上書き可）。Rank-2 GGUF の第 2 軸は `--cvec-scale2` 未指定時に連動（`scale2 = scale * scale2_ratio`） |
+| `--cvec-scale2 <f>` | 連動（`scale * scale2_ratio`） | Rank-2 第 2 軸の独立スケール（明示指定時も二重スケールにならない；リクエストごとに `cvec_scale2` / `control_vector.scale2` で連続上書き可） |
 | `--cvec-mode` | `project` \| `add` | 直交射影（`project` 推奨）または加算（`add`） |
 | `--cvec-dir` | `per-layer` \| `shared` | 層別方向（`per-layer` 推奨）または全層共通（`shared`） |
 | `--cvec-layers <a-b>` | `4-44` / `4-36` *(自己校正 GGUF 時は埋め込み層範囲)* | 適用層範囲（明示指定時は GGUF メタデータより優先；既存教師 GGUF は Qwen3.8 `4-44` / Qwen4 `4-36`） |
@@ -68,7 +69,7 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | **投機デコード** | `--spec <N>`, `--spec-min-p <f>`, `--suffix-draft <N>`, `--lookup-chain <N>`, `--mtp-hnorm <pooled\|...>` | 投機窓サイズ（Qwen3.8: `4`, Qwen4: `5`）および Suffix / Lookup ドラフト設定 |
 | **サンプリング** | `--temperature <f>`, `--top-p <f>`, `--top-k <N>`, `--greedy`, `--seed <N>`, `--max-new <N>` | CLI 直接推論（`--tokens` / `--tokens-file`）時のサンプリング制御 |
 | **会話キャッシュ** | `--conversation-cache-mib <M>`, `--conversation-cache-min-free-mib <M>`, `--conversation-save <dir>`, `--conversation-save-compress`, `--prompt-cache-tail`, `--prompt-cache-spread` | RAM 内およびディスク（`ACZ1` 圧縮）会話 KV チェックポイント制御 |
-| **Control Vector** | `--control-vector <gguf>`, `--control-vector-scaled <gguf:scale>`, `--control-vector-layer-range <A> <B>`, `--cvec-mode <project\|add>`, `--cvec-dir <per-layer\|shared\|single:L>`, `--cvec-tap-in <acvi>`, `--cvec-tap-out <acvt>` | ランタイム Control Vector 注入（未指定時は追加 VRAM `0 B`）および自己校正用バッチ残差タップ（`--cvec-tap-in/out`；通常推論時は完全非干渉・SPIR-V 変更 `0 B`）。エンジン本体の層範囲は空白区切り 2 整数（例：`--control-vector-layer-range 4 36`） |
+| **Control Vector** | `--control-vector <gguf>`, `--control-vector-scaled <gguf:scale>`, `--control-vector-layer-range <A> <B>`, `--cvec-scale2 <f32>`, `--cvec-mode <project\|add>`, `--cvec-dir <per-layer\|shared\|single:L>`, `--cvec-tap-in <acvi>`, `--cvec-tap-out <acvt>` | ランタイム Control Vector 注入（未指定時は追加 VRAM `0 B`；`--cvec-scale2` は Rank-2 第 2 軸スケールで、既定は `project` 時 `scale * scale2_ratio`・`add` 時 `0`）および自己校正用バッチ残差タップ（`--cvec-tap-in/out`；通常推論時は完全非干渉・SPIR-V 変更 `0 B`）。エンジン本体の層範囲は空白区切り 2 整数（例：`--control-vector-layer-range 4 36`） |
 | **Vision** | `--vision` | `--serve` モードでマルチモーダル埋め込み入力を有効化 |
 | **計測・診断** | `--stats`, `--stage-timing`, `--hw-bench`, `--kernel-bench`, `--no-capture` | 性能計測・プロファイリング用フラグ |
 
@@ -121,7 +122,7 @@ python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 | スクリプト | 主なフラグ | 用途 |
 |---|---|---|
 | `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}`（エイリアス：`arc-140v`, `140v`, `258v`, `core-ultra-200v`, `uma-32gb`, `small`）, `--draft-vocab <path\|off>`, `--loop-adapter`, `--cvec-from <path_or_https_url>`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | モデルシャード取得（レジューム対応）・エキスパートパック変換・`mmproj` の `Q8_0` 変換・UMA プリセット時の `data/draft_vocab_ja_32768.bin` 自動生成・任意 `F-loop` アダプタ取得・`config\architec.json` 生成 |
-| `tools/calibrate_cvec.py` | `--engine <exe>`, `--pack <dir>`, `--tokenizer <dir>`, `--preset {over_refusal,ja_natural,composite,custom}`, `--pairs <jsonl>`, `--output <gguf>`, `--max-pairs <N>`, `--max-anchors <N>`（既定 `40`）, `--probe-tokens <N>`（既定 `4`）, `--tap-chunk-size <N>`, `--tap-chunk-tokens <T>`, `--smoke-max-new <N>`（既定 `32`）, `--recommended-scale <f>`, `--extra-arg=<arg>`, `--summary-json <path>`, `--skip-smoke`, `-v/--verbose` | 外部派生モデル・外部パッケージ依存ゼロ（純標準ライブラリ）の単一モデル自己校正 Control Vector 生成（冪乗法 SVD・Tool Calling 含む中立能力 Gram-Schmidt 保護・有効層自動推定・3 段階セルフチェック後 `.part` アトミック確定・`controlvector.recommended_scale` 埋め込み） |
+| `tools/calibrate_cvec.py` | `--engine <exe>`, `--pack <dir>`, `--tokenizer <dir>`, `--preset {over_refusal,ja_natural,composite,custom}`, `--pairs <jsonl>`, `--output <gguf>`, `--max-pairs <N>`, `--max-anchors <N>`（既定 `40`）, `--probe-tokens <N>`（既定 `4`）, `--tap-chunk-size <N>`, `--tap-chunk-tokens <T>`, `--smoke-max-new <N>`（既定 `32`）, `--rank {auto,1,2}`（既定 `auto`）, `--layer-window {auto,legacy,S:E}`（既定 `auto`）, `--think-prefix {auto,none,<text>}`（既定 `auto`）, `--recommended-scale <f>`, `--recommended-scale2 <f>`, `--scale2-ratio <f>`, `--extra-arg=<arg>`, `--summary-json <path>`, `--skip-smoke`, `-v/--verbose` | 外部派生モデル・外部パッケージ依存ゼロ（純標準ライブラリ）の単一モデル自己校正 Control Vector 生成。Dual-Mode（Direct ＋ Thinking）Rank-2 校正（モード別無害平均引き・因果中盤層窓 `[round(0.20 N), round(0.825 N)]`・分割 SNR / 革新性ガードによる Rank-1 への安全縮退；内蔵推奨 `scale` / `scale2`：`over_refusal`・`composite` は `1.25 / 1.0625`（比 `0.85`）、`ja_natural` は `0.45 / 0.0`）に対応（冪乗法 SVD・Tool Calling 含む中立能力 Gram-Schmidt 保護・有効層自動推定・3 段階セルフチェック後 `.part` アトミック確定・`controlvector.recommended_scale` 埋め込み） |
 | `tools/make_draft_vocab.py` | `--gguf <path>`, `--out <bin>`, `--size <N>`（既定 `32768`）, `--profile {ja-code-en,ja-heavy,en-code}`, `--corpus <files...>`, `--stats-json <path>` | 純 Python 標準ライブラリで GGUF v2/v3 から特殊トークン・バイト・日本語かな・JIS CP932 単漢字を 100% 保護した頻度校正 `draft_vocab` を生成 |
 | `tools/build_pack.py` | `--layers <N>`, `--experts <N>` | GGUF の MoE エキスパート重みを `experts.bin` 形式へ変換 |
 | `tools/audit_zero_deps.py` | `--repo <dir>`, `--binary <exe>...`, `--json-out <file>`, `--archive-mode` | 20 ゲートゼロ外部依存・ライセンス・由来タグ・PII・PE Imports 監査 |
@@ -138,7 +139,9 @@ python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 | `GET /health` | 稼働準備状態確認（`{"loaded": true, "status": "ok"}`） |
 | `GET /metrics` | エンジンバージョン・`expert_slots`・`vram_free_mib`・`batch_slots`・`active_slots`・`uptime_s`・`vision`・`runtime_control`・`conversations`・`structured_outputs`・`engine_failure` |
 | `GET /v1/models` / `GET /v1/models/<id>` | OpenAI 互換モデル一覧・個別参照（正規 `architec-*` および旧 `xe-strata-*` エイリアス両対応） |
-| `POST /v1/chat/completions` | チャット推論：`stream: true`（SSE）・`tools`（Tool Calling）・`image_url`（`data:` Vision）・`response_format`（`json_object` / 厳格 `json_schema`）・`top_nsigma`・`reasoning_effort`・`cvec_scale` |
+| `GET /v1/internal/cvec` | Control Vector 状態（ランク・実効スケール・層範囲・埋め込みメタデータ）の取得 |
+| `POST /v1/internal/cvec` | 再起動なしで実行時 Control Vector 状態（`scale`・`scale2`）を更新。`scale` のみで `scale2` を省略すると第 2 軸は連動モードに戻る |
+| `POST /v1/chat/completions` | チャット推論：`stream: true`（SSE）・`tools`（Tool Calling）・`image_url`（`data:` Vision）・`response_format`（`json_object` / 厳格 `json_schema`）・`top_nsigma`・`reasoning_effort`・`cvec_scale`・`cvec_scale2`（または `control_vector.scale2`） |
 | `POST /v1/tokenize`（別名 `/tokenize`） | テキストのトークン数およびトークン ID 列を返却 |
 | `GET /v1/conversations` | 保存済み会話スナップショット一覧取得（物理パス非露出） |
 | `DELETE /v1/conversations/<id>` | 指定 ID の保存済み会話スナップショットを削除 |

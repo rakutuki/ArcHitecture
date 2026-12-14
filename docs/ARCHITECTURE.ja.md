@@ -58,7 +58,7 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 
 - **日本語 Language Guard（`--lang-guard auto|ja`、Kill-Switch `ARCHI_LANG_GUARD=0`）**: JIS X 0213:2004 文字集合・コードブロック・引用符を保護しつつ、外国語プロンプトでは自動解除します（27/27 検証済み）。`architec-q4.exe` では Layer 0 の 328 字部首正規化（`own/serve/radical_fold.py`）・Jinja 思考分離・30.3 KiB USM 文脈連動ソフト減算（追加 VRAM `0 MiB`）を組み合わせ、日本語 300 問の混入率を `50.33%` から `1.67%`（ベースライン純異言語 `0/300`）へ低減します。
 - **Top-$n\sigma$ サンプリング（`--top-nsigma <n>` / `ARCHI_TOP_NSIGMA`、Q4 専用）**: 生ロジット母標準偏差カーネル（追加 VRAM `0 B`、MTP・マルチスロット同期）により $M' - n\sigma_{\text{raw}}$ 未満の裾候補を切り捨てます。高温思考（`T=1.0`）時は `1.2` を推奨します。
-- **Runtime Control Vector（`--cvec-enabled on|off`、Kill-Switch `ARCHI_CVEC_ENABLE=0`）**: 利用者用意の `.gguf` ベクトル（Qwen3.8: `[2560]` / 推奨 `4..44` 層、Qwen4: `[2048]` / 推奨 `4..36` 層）を用い、直交射影（`project`）または加算（`add`）でリクエスト別 `cvec_scale` を連続制御します（`--batch auto` 時はスロット間で完全分離）。
+- **Runtime Control Vector（`--cvec-enabled on|off`、Kill-Switch `ARCHI_CVEC_ENABLE=0`）**: 利用者用意の `.gguf` ベクトル（Qwen3.8: `[2560]` / 推奨 `4..44` 層、Qwen4: `[2048]` / 推奨 `4..36` 層）を用い、直交射影（`project`）または加算（`add`）でリクエスト別 `cvec_scale` を連続制御します（`--batch auto` 時はスロット間で完全分離）。単一ベースモデルから Dual-Mode（Direct / Thinking）Rank-2 自己校正 GGUF（`direction.<L>` ＋ 任意 `direction2.<L>`、因果中盤層限定・モード別無害平均引き・Gram-Schmidt 能力保護）を生成できます。Rank-2 は単一パス融合 SYCL 直交射影 `h' = h - s1(h·u1)u1 - s2(h·u2)u2` で実行され、スケールはホストマップ USM の固定アドレスに置かれるため動的変更でも SYCL Command Graph の再録画は `0` 回、Rank-1 GGUF とは `0-ULP` の後方互換です。
 
 ## 4. リポジトリディレクトリ構成
 

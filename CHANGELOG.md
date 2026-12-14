@@ -3,6 +3,26 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.11.0] - 2026-12-15
+
+**Single-Model Dual-Mode Rank-2 Self-Calibrated Control Vectors with Single-Pass Fused Xe2 SYCL Orthogonal Projection** across all 5 profiles (`ArcHitecture-H` / `L` 2560d and `ArcHitecture-F` / `F-loop` / `S` 2048d). A Control Vector can now be calibrated offline from the currently selected base model in both Direct and Thinking modes, steered along two orthonormal axes in one fused GPU pass, and rescaled at runtime without any graph recapture.
+
+### Added
+- **Rank-2 Control Vector GGUF schema v2 & single-pass fused Xe2 SYCL orthogonal projection (`own/kernels/cvec_b70.hpp`, `own/kernels/prefill_elem_b70.hpp`, `own/q4/kernels/*`, `own/runtime/kv_grow_b70.hpp`)**:
+  - Optional `direction2.<L>` second orthonormal basis tensor with load-time FP64 re-orthogonalization, extended metadata (`controlvector.rank`, `recommended_scale2`, `scale2_ratio`, `basis_type`), and 100% backward compatibility (`0-ULP`) for existing Rank-1 GGUF files.
+  - Single-pass fused dual dot-product SYCL kernels on both `architec.exe` (2560d) and `architec-q4.exe` (2048d), with host-mapped USM `RuntimeControlState::cvec_scale2` binding so dynamic scale updates trigger zero SYCL Command Graph recaptures.
+  - New `--cvec-scale2 <f32>` engine/server CLI flag and `--serve` protocol `cvec_scale2` key with per-slot isolation.
+- **Single-model Dual-Mode Rank-2 self-calibration pipeline (`tools/calibrate_cvec.py`, `own/serve/cvec_calib_presets.py`)**:
+  - Automatic Dual-Mode residual tapping (Direct Mode + Thinking Mode) for reasoning-capable models, with per-mode FP64 benign-mean centering, per-mode Gram-Schmidt capability / Tool Calling / Japanese subspace protection, causal middle-layer windowing (`--layer-window auto`, e.g. `L8..L33` on a 40-layer model and `L10..L40` on a 48-layer model), split-half SNR and innovation degeneracy guards with graceful Rank-1 fallback.
+  - New options `--rank auto|1|2`, `--layer-window auto|S:E`, `--think-prefix`, `--recommended-scale2`, `--scale2-ratio`; empirically calibrated asymmetric defaults (`over_refusal` / `composite`: `scale=1.25, scale2=1.0625, scale2_ratio=0.85`; `ja_natural`: `scale=0.45, scale2=0.0`).
+
+### Changed
+- **Serve API & Win32 GUI transparent Rank-2 integration (`own/serve/control_vector.py`, `own/serve/server.py`, `own/launcher/*`)**:
+  - `inspect_cvec_gguf_header()` validates `direction2.<L>` and reads Rank-2 metadata; `GET` / `POST /v1/internal/cvec` and per-request overrides (`control_vector.scale2` / `cvec_scale2`) support linked (`scale2 = scale * scale2_ratio`) and independent second-axis control without double scaling.
+  - The Win32 GUI keeps the single-input scale UX while displaying live linked values (`Rank-2 Dual-Mode (L8..33, s1=1.25 / s2=1.06)`), tracks two-phase calibration progress (`Phase 1/2: Direct Mode Tap...` -> `Phase 2/2: Thinking Mode Tap...` -> `Calibrating Rank-2 Subspace...`), and tunes UMA budgets (`over_refusal=12`, `ja_natural=12`, `composite=6` pairs + `10` anchors, `--expert-cache 1024`, `--tap-chunk-tokens 560`) for 32 GB integrated laptops.
+- **Documentation**: synchronized bilingual `README.{md,ja.md}`, `docs/CLI.{md,ja.md}`, `docs/GUI.{md,ja.md}`, and `docs/ARCHITECTURE.{md,ja.md}` for Rank-2 Control Vectors.
+- Bumped `ARCHI_CORE_VERSION` to `architec-core-1.11.0` and Q4 engine version to `architec-q4-1.11.0`.
+
 ## [1.10.0] - 2026-12-14
 
 **Self-Calibrated Control Vectors (Offline, Single-Model, Zero External Weights) & One-Click Win32 GUI Integration** across all 5 profiles (`ArcHitecture-H` / `L` 2560d and `ArcHitecture-F` / `F-loop` / `S` 2048d). Users can now calibrate model-native Control Vector `.gguf` files directly from the currently selected local model without downloading any external derivative teacher model, with automatic GGUF metadata synchronization (`recommended_scale` and effective layer range) and Tool Calling subspace protection.

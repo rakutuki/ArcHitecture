@@ -1330,7 +1330,7 @@ def rd():
             q.put(line)
     q.put(None)
 threading.Thread(target=rd, daemon=True).start()
-print("INFO engine=architec-q4-1.10.0 expert_slots=16 spec_window=min-p", flush=True)
+print("INFO engine=architec-q4-1.11.0 expert_slots=16 spec_window=min-p", flush=True)
 print("READY %d stop" % ctx, flush=True)
 while True:
     line = q.get()
