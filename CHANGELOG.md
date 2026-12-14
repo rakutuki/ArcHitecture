@@ -3,6 +3,30 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.10.0] - 2026-12-14
+
+**Self-Calibrated Control Vectors (Offline, Single-Model, Zero External Weights) & One-Click Win32 GUI Integration** across all 5 profiles (`ArcHitecture-H` / `L` 2560d and `ArcHitecture-F` / `F-loop` / `S` 2048d). Users can now calibrate model-native Control Vector `.gguf` files directly from the currently selected local model without downloading any external derivative teacher model, with automatic GGUF metadata synchronization (`recommended_scale` and effective layer range) and Tool Calling subspace protection.
+
+Mainline `engine/`, `include/`, `own/kernels/`, `own/weights/`, `own/memory/`, and `own/q4/kernels/` remain **0-line modified**, preserving byte-identical embedded SYCL SPIR-V images on both `architec.exe` (`92 images / 13,315,068 B / 2,453 entries / ContractionOff 13/275`) and `architec-q4.exe` (`96 images / 13,413,756 B / 2,477 entries / ContractionOff 13/275`).
+
+### Added
+- **Engine-native prefill residual tap (`own/runtime/cvec_tap_b70.hpp`, `own/q4/runtime/cvec_tap_q4.hpp`)**:
+  - Adds offline `--cvec-tap-in <jsonl>` and `--cvec-tap-out <acvt>` options to both `architec.exe` (2560d) and `architec-q4.exe` (2048d), capturing per-layer residual activations at prefill completion (`ACVT` binary format) with automatic FP16 prefill lock during tap mode and zero runtime overhead when inactive (`tap_active() == false`).
+- **Stdlib-only self-calibration CLI & preset suite (`tools/calibrate_cvec.py`, `own/serve/cvec_calib_presets.py`)**:
+  - Pure Python stdlib PCA/SVD direction extraction with **Anchor + Tool Calling JSON subspace Gram-Schmidt orthogonalization**, automatic SNR/CV layer-range selection, 3-stage post-generation self-check (finite/unit-norm check, CV quality gate, and live short-generation sanity smoke), atomic `.part` write, and embedded GGUF metadata (`controlvector.recommended_scale`, `controlvector.layer_start`, `controlvector.layer_end`, `controlvector.preset`, `controlvector.method`).
+  - Ships 3 built-in presets (`over_refusal` / recommended scale `0.75`, `ja_natural` / `0.45`, `composite` / `0.50`) plus `custom` (`.jsonl` contrastive pairs), plus balanced token-budget chunking (`--tap-chunk-tokens`, `--tap-chunk-size`, `--smoke-max-new`) so integrated 32 GB UMA laptops finish within `<= 90 s` while preserving `>= 3.00 GiB` available RAM.
+- **Win32 GUI one-click Control Vector calibration (`own/launcher/launcher_config.hpp`, `own/launcher/launcher_ui.hpp`, `own/launcher/log_engine.hpp`)**:
+  - Adds `RunMode::CvecCalibrate` with automatic 5-profile engine/pack/tokenizer resolution and iGPU UMA vs discrete GPU parameter tuning.
+  - **Flow 1 (Smart prompt when missing)**: Enabling Control Vector without a matching `.gguf` prompts to auto-generate offline from the current model, binds recommended scale/layers, and starts the server; existing teacher `.gguf` files are never overwritten (`models\control_vectors\<family>-selfcalib-<preset>.gguf` coexistence).
+  - **Flow 2 (Advanced tab panel)**: Preset combo box (`over_refusal`, `ja_natural`, `composite`, `custom .jsonl`), generate/cancel toggle button, real-time `[calib ...]` progress bar and status log, duplicate-launch refusal while server or port is busy, and Job Object process-tree teardown with `.part` cleanup on cancel or failure.
+
+### Changed
+- **Automatic GGUF metadata sync (`own/serve/control_vector.py`, `own/launcher/launcher_config.hpp`)**:
+  - `inspect_cvec_gguf_header()` and `resolve_cvec_config()` automatically adopt `controlvector.recommended_scale` and `[layer_start, layer_end]` from self-calibrated GGUFs unless explicitly overridden via CLI/JSON; existing teacher GGUFs without these keys retain `scale=1.0` and `[4, 44]`/`[4, 36]` for 100% backward compatibility.
+- **Documentation & tests (`docs/GUI.{md,ja.md}`, `docs/CLI.{md,ja.md}`, `README.{md,ja.md}`, `tests/archi_launcher_test.cpp`, `own/serve/test_control_vector.py`, `tests/test_calibrate_cvec.py`)**:
+  - Synchronized bilingual GUI/CLI documentation for self-calibrated Control Vectors and expanded `archi_launcher_test` to **852 assertions** (`46/46` CTest default + forced AVX2).
+- Bumped `ARCHI_CORE_VERSION` to `architec-core-1.10.0` and Q4 engine version to `architec-q4-1.10.0` (`architec-vision.exe` and `architec-launcher.exe` retain their `1.3.0` embedded version strings).
+
 ## [1.9.0] - 2026-12-13
 
 Japanese **Language Guard v2** for `Qwen4-35B-A3B` profiles (`ArcHitecture-F`, `ArcHitecture-F-loop`, `ArcHitecture-S`), targeting camouflaged cross-lingual leakage (JIS-internal Chinese variants, Chinese-only lexicon and onomatopoeia, space-prefixed English function words, Hangul UTF-8 fragments, topical-mention false guard releases, and `<think>` cross-lingual drift) with zero model weight edits and zero extra resident GPU VRAM.

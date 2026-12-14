@@ -4,7 +4,7 @@
 
 **English** | [日本語](CLI.ja.md)
 
-This document lists all CLI entry points, batch scripts, server options, engine flags (`architec.exe`, `architec-q4.exe`, `architec-vision.exe`, `architec-launcher.exe`), utility tools, HTTP API endpoints, and environment variables in **ArcHitecture-core v1.9.0**.
+This document lists all CLI entry points, batch scripts, server options, engine flags (`architec.exe`, `architec-q4.exe`, `architec-vision.exe`, `architec-launcher.exe`), utility tools, HTTP API endpoints, and environment variables in **ArcHitecture-core v1.10.0**.
 
 ---
 
