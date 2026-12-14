@@ -93,6 +93,8 @@ struct SamplingSpec {
     int bias_relax_run = 3;               // Phase 26 (R3): consecutive hit auto-relax (0 = off)
     float cvec_scale = 1.0f;              // Phase 27 (R2): reserved continuous control-vector scale
     bool cvec_scale_set = false;
+    float cvec_scale2 = 1.0f;             // optional multiplier for the Rank-2 second axis (linked to cvec_scale when absent)
+    bool cvec_scale2_set = false;
     std::vector<uint64_t> img_keys;       // GENI: each picture's key, in prompt order (hex); empty on any bad entry
 };
 
@@ -128,6 +130,7 @@ inline bool parse_sampling_kv(std::string_view key, std::string_view val, Sampli
     else if (key == "bias_code_exempt") spec.bias_code_exempt = detail::to_long(v) != 0 ? 1 : 0;
     else if (key == "bias_relax_run") spec.bias_relax_run = std::max(0, (int) detail::to_long(v));
     else if (key == "cvec_scale") { spec.cvec_scale = detail::to_float(v); spec.cvec_scale_set = true; }
+    else if (key == "cvec_scale2") { spec.cvec_scale2 = detail::to_float(v); spec.cvec_scale2_set = true; }
     else if (key == "cvec") spec.cvec = (int) detail::to_long(v);
     else if (key == "ckpt") spec.ckpt = detail::to_long(v) != 0;
     else if (key == "pin") spec.pin = std::max<long long>(0, detail::to_ll(v));

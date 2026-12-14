@@ -924,6 +924,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, {"error": {"message": "model not found: %s" % mid}})
         elif p == "/metrics":
             self._json(200, s.metrics())
+        elif p == "/v1/internal/cvec":
+            self._json(200, s.cvec.status(getattr(s.engine, "info", None)))
         elif p in ("/v1/conversations", "/conversations"):
             self._json(200, conv.list_conversations(s.conversation_save_dir))
         else:
@@ -987,6 +989,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self._check_auth(path):
             return
         is_tok = path in ("/v1/tokenize", "/tokenize")
+        if path == "/v1/internal/cvec":
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8"))
+                return self._json(200, self.svc.cvec.update_runtime(body, getattr(self.svc.engine, "info", None)))
+            except ValueError as e:
+                return self._json(400, {"error": {"message": str(e)}})
         if not is_tok and path not in ("/v1/chat/completions", "/chat/completions"):
             return self._json(404, {"error": {"message": "not found"}})
         try:
@@ -1289,6 +1297,8 @@ def main(argv=None):
                     help="auto-discover matching 2560d/2048d Control Vector GGUF when enabled without --cvec-path")
     ap.add_argument("--cvec-enabled", choices=["off", "on"], default=None)
     ap.add_argument("--cvec-scale", type=float, default=None)
+    ap.add_argument("--cvec-scale2", type=float, default=None,
+                    help="independent second-axis scale for a rank-2 control vector (default: linked to --cvec-scale)")
     ap.add_argument("--cvec-mode", choices=["project", "add"], default=None)
     ap.add_argument("--cvec-dir", default=None)
     ap.add_argument("--cvec-layers", default=None)
@@ -1322,6 +1332,7 @@ def main(argv=None):
             ("preset", a.cvec_preset),
             ("enabled", a.cvec_enabled),
             ("default_scale", a.cvec_scale),
+            ("default_scale2", a.cvec_scale2),
             ("mode", a.cvec_mode),
             ("dir", a.cvec_dir),
             ("layers", a.cvec_layers),

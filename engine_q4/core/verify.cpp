@@ -397,11 +397,16 @@ void Verifier::set_slot_rt_scales(int slot, float bias_scale, float ctx_bias_sca
 }
 
 void Verifier::set_slot_cvec_scale(int slot, float scale) {
+    set_slot_cvec_scales(slot, scale, scale);
+}
+
+void Verifier::set_slot_cvec_scales(int slot, float scale1, float scale2) {
     if (!in_slots(slot)) return;
     const size_t s = static_cast<size_t>(slot);
-    const float clean = std::isfinite(scale) ? scale : 0.0f;
-    slot_cvec_scale_[s] = clean;
-    archi_own::rt_ctl::set_cvec_scale(slot_rt_ctl_h_[s], clean, archi::kernels::cvec().mode == 1);
+    const float clean1 = std::isfinite(scale1) ? scale1 : 0.0f;
+    const float clean2 = std::isfinite(scale2) ? scale2 : 0.0f;
+    slot_cvec_scale_[s] = clean1;
+    archi_own::rt_ctl::set_cvec_scales(slot_rt_ctl_h_[s], clean1, clean2, archi::kernels::cvec().mode == 1);
 }
 
 void Verifier::clear_slot_lang_guard(int slot) {

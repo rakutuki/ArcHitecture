@@ -342,6 +342,16 @@ private:
     bool cvec_auto_start_after_ = false;
     std::string cvec_calib_preset_running_;
     fs::path cvec_calib_out_path_;
+    int cvec_calib_phase_ = 0;      // 0 = single mode / unknown, 1 = Direct Mode tap, 2 = Thinking Mode tap
+    int cvec_calib_last_pct_ = 0;   // keeps the progress bar monotonic
+
+    // Rank-2 live status (single scale input; the second scale is derived from the GGUF ratio)
+    std::wstring cvec_info_base_;
+    int ui_programmatic_depth_ = 0;
+    fs::path cvec_insp_path_;
+    fs::file_time_type cvec_insp_mtime_{};
+    bool cvec_insp_valid_ = false;
+    CvecGgufInspectResult cvec_insp_cache_;
 
     LauncherPrefs prefs_;
     LauncherConfig cfg_;
@@ -1192,7 +1202,9 @@ private:
         ::SendMessageW(chk_cv_en_, BM_SETCHECK, cfg_.cvec_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
         ::SendMessageW(chk_cv_preset_, BM_SETCHECK, cfg_.cvec_use_preset ? BST_CHECKED : BST_UNCHECKED, 0);
         set_ctrl_text(edt_cv_path_, utf8_to_wide(cfg_.cvec_path));
+        ++ui_programmatic_depth_;
         set_ctrl_text(edt_cv_scale_, utf8_to_wide(format_double_compact(cfg_.cvec_scale)));
+        --ui_programmatic_depth_;
         ::SendMessageW(cmb_cv_mode_, CB_SETCURSEL, cfg_.cvec_mode == "add" ? 1 : 0, 0);
         ::SendMessageW(cmb_cv_dir_, CB_SETCURSEL, cfg_.cvec_dir == "shared" ? 1 : 0, 0);
 
@@ -1294,6 +1306,7 @@ private:
         std::wstring lg_m = (lg_idx == 1) ? L"ja（常時抑制）" : L"auto（日本語時のみ自動抑制）";
         set_ctrl_text(lbl_lg_badge_, L"適用モード: " + lg_m);
 
+        auto set_info = [this](const std::wstring& t) { cvec_info_base_ = t; };
         std::wstring mlabel = utf8_to_wide(cvec_preset_.model_label);
         if (cvec_preset_.expected_dim > 0) {
             mlabel += L" [" + std::to_wstring(cvec_preset_.expected_dim) + L"d, L" +
@@ -1306,21 +1319,65 @@ private:
                     std::wstring scale_note = cvec_preset_.has_recommended_scale
                                                   ? (L" (推奨scale=" + utf8_to_wide(format_double_compact(cvec_preset_.scale)) + L")")
                                                   : L"";
-                    set_ctrl_text(lbl_cv_model_info_,
-                                  L"判定: " + mlabel + L" | 既定ベクトル検出済み: " +
-                                      cvec_preset_.default_gguf_path.filename().wstring() + scale_note);
+                    set_info(L"判定: " + mlabel + L" | 既定ベクトル検出済み: " +
+                             cvec_preset_.default_gguf_path.filename().wstring() + scale_note);
                 } else {
-                    set_ctrl_text(lbl_cv_model_info_,
-                                  L"判定: " + mlabel + L" | 未配置（下の自動生成ボタンまたは起動時に自動作成可）");
+                    set_info(L"判定: " + mlabel + L" | 未配置（下の自動生成ボタンまたは起動時に自動作成可）");
                 }
             } else {
-                set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L" | 詳細カスタムモード");
+                set_info(L"判定: " + mlabel + L" | 詳細カスタムモード");
             }
         } else if (cvec_preset_.kind == VerifiedModelKind::AlreadyAbliterated) {
-            set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（通常版モデルの選択を推奨・カスタムGGUFのみ可）");
+            set_info(L"判定: " + mlabel + L"（通常版モデルの選択を推奨・カスタムGGUFのみ可）");
         } else {
-            set_ctrl_text(lbl_cv_model_info_, L"判定: " + mlabel + L"（シンプル設定対象外・カスタムGGUFまたは自動生成を利用）");
+            set_info(L"判定: " + mlabel + L"（シンプル設定対象外・カスタムGGUFまたは自動生成を利用）");
         }
+        apply_cvec_info_label();
+    }
+
+    // Cached header inspection for the custom GGUF path (keyed by path + mtime).
+    const CvecGgufInspectResult* cached_cvec_inspect(const fs::path& p) {
+        std::error_code ec;
+        if (p.empty() || !fs::is_regular_file(p, ec)) {
+            cvec_insp_valid_ = false;
+            return nullptr;
+        }
+        const auto mt = fs::last_write_time(p, ec);
+        if (!cvec_insp_valid_ || cvec_insp_path_ != p || (!ec && cvec_insp_mtime_ != mt)) {
+            cvec_insp_cache_ = inspect_cvec_gguf_header(p);
+            cvec_insp_path_ = p;
+            cvec_insp_mtime_ = ec ? fs::file_time_type{} : mt;
+            cvec_insp_valid_ = true;
+        }
+        return cvec_insp_cache_.ok ? &cvec_insp_cache_ : nullptr;
+    }
+
+    // Composes the model-info label: base text + Rank-2 linked-scale status (when applicable).
+    void apply_cvec_info_label() {
+        if (!lbl_cv_model_info_) return;
+        std::string r2;
+        if (cfg_.cvec_use_preset && cvec_preset_.eligible && cvec_preset_.has_default_gguf) {
+            if (cvec_preset_.rank >= 2) {
+                r2 = format_cvec_rank2_status(cvec_preset_.scale, cvec_preset_.layer_start,
+                                              cvec_preset_.layer_end, cvec_preset_.rank,
+                                              cvec_preset_.scale2_ratio);
+            }
+        } else if (!cfg_.cvec_path.empty()) {
+            const CvecGgufInspectResult* insp = cached_cvec_inspect(fs::path(utf8_to_wide(cfg_.cvec_path)));
+            if (insp && insp->rank >= 2) {
+                double cur = cfg_.cvec_scale;
+                try {
+                    const double v = std::stod(wide_to_utf8(get_ctrl_text(edt_cv_scale_)));
+                    if (std::isfinite(v)) cur = v;
+                } catch (...) {}
+                const int lo = (insp->meta_layer_start >= 1) ? insp->meta_layer_start : std::max(1, insp->min_layer);
+                const int hi = (insp->meta_layer_end >= lo) ? insp->meta_layer_end : insp->max_layer;
+                r2 = format_cvec_rank2_status(cur, lo, hi, insp->rank, insp->scale2_ratio);
+            }
+        }
+        std::wstring text = cvec_info_base_;
+        if (!r2.empty()) text += L" | " + utf8_to_wide(r2);
+        set_ctrl_text(lbl_cv_model_info_, text);
     }
 
     void update_option_enable_state() {
@@ -1620,12 +1677,14 @@ private:
             const std::string u8 = wide_to_utf8(line);
             int pct = -1;
             std::string stage;
-            if (parse_cvec_calib_progress(u8, pct, &stage) && pct >= 0) {
+            std::string label;
+            if (parse_cvec_calib_progress_dual(u8, cvec_calib_phase_, pct, &stage, &label) && pct >= 0) {
+                pct = std::max(cvec_calib_last_pct_, pct);
+                cvec_calib_last_pct_ = pct;
                 ::SendMessageW(prg_cv_calib_, PBM_SETPOS, static_cast<WPARAM>(pct), 0);
-                std::wstring shown = line;
-                if (shown.rfind(L"[cvec] ", 0) == 0) shown.erase(0, 7);
+                std::wstring shown = utf8_to_wide(label);
                 set_ctrl_text(lbl_cv_calib_status_, L"生成中 (" + std::to_wstring(pct) + L"%): " + shown);
-                set_ctrl_text(lbl_status_, L"状態: Control Vector 自動生成中 (" + std::to_wstring(pct) + L"%)");
+                set_ctrl_text(lbl_status_, L"状態: Control Vector 自動生成中 (" + std::to_wstring(pct) + L"%) " + shown);
             }
         }
 
@@ -2335,6 +2394,8 @@ private:
         cvec_auto_start_after_ = auto_start_server;
         cvec_calib_preset_running_ = preset_id;
         cvec_calib_out_path_ = out_gguf;
+        cvec_calib_phase_ = 0;
+        cvec_calib_last_pct_ = 0;
         ::SendMessageW(prg_cv_calib_, PBM_SETPOS, 0, 0);
         set_ctrl_text(lbl_cv_calib_status_,
                       L"生成中 (0%): preset=" + utf8_to_wide(preset_id) +
@@ -2418,7 +2479,11 @@ private:
         const std::wstring summary =
             L"生成完了: " + cvec_calib_out_path_.filename().wstring() +
             L" (scale=" + utf8_to_wide(format_double_compact(cfg_.cvec_scale)) +
-            L", L" + std::to_wstring(cfg_.cvec_layer_start) + L".." + std::to_wstring(cfg_.cvec_layer_end) + L")";
+            L", L" + std::to_wstring(cfg_.cvec_layer_start) + L".." + std::to_wstring(cfg_.cvec_layer_end) + L")" +
+            (insp.rank >= 2
+                 ? L" | " + utf8_to_wide(format_cvec_rank2_status(cfg_.cvec_scale, cfg_.cvec_layer_start,
+                                                                 cfg_.cvec_layer_end, insp.rank, insp.scale2_ratio))
+                 : std::wstring());
         set_ctrl_text(lbl_status_, L"状態: Control Vector 生成完了 (OK)");
         set_ctrl_text(lbl_cv_calib_status_, summary);
         append_log_ui(L"[cvec] " + summary);
@@ -2461,7 +2526,9 @@ private:
                 if (sync_cvec_metadata_to_config(cfg_, fs::path(buf), 0, false)) {
                     cfg_.cvec_scale_explicit = false;
                     cfg_.cvec_layers_explicit = false;
+                    ++ui_programmatic_depth_;
                     set_ctrl_text(edt_cv_scale_, utf8_to_wide(format_double_compact(cfg_.cvec_scale)));
+                    --ui_programmatic_depth_;
                     append_log_ui(L"[cvec] GGUF 推奨設定を自動反映: scale=" +
                                   utf8_to_wide(format_double_compact(cfg_.cvec_scale)) +
                                   L", layers=" + std::to_wstring(cfg_.cvec_layer_start) +
@@ -2866,6 +2933,11 @@ private:
                         sync_config_from_ui(false);
                         update_cvec_preset_display();
                         update_option_enable_state();
+                        break;
+                    case IDC_EDT_CV_SCALE:
+                        if (code == EN_CHANGE && ui_programmatic_depth_ == 0 && lbl_cv_model_info_) {
+                            apply_cvec_info_label();
+                        }
                         break;
                     case IDC_CHK_FILTER_KW: rerender_log_view(); break;
                     case IDC_BTN_SAVE_LOG:  on_save_log(); break;

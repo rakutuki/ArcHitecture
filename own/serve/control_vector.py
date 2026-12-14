@@ -138,6 +138,32 @@ def _parse_info_summary(summary) -> tuple[str | None, list[int]]:
     return mode, layers
 
 
+def _parse_info_rank(summary) -> int:
+    """Return 2 when the engine INFO `cvec=` summary carries the `:r2` token, else 1."""
+    if not isinstance(summary, str):
+        return 1
+    parts = summary.strip().split(":")
+    return 2 if any(p.strip().lower() == "r2" for p in parts[1:]) else 1
+
+
+def _parse_info_summary_full(summary) -> tuple[str | None, list[int], int]:
+    """Parse engine INFO `cvec=project:8-33:single12:r2` into (mode, [lo, hi], rank)."""
+    mode, layers = _parse_info_summary(summary)
+    return mode, layers, _parse_info_rank(summary)
+
+
+def compute_device_scale2_multiplier(effective_scale2: float, device_base_scale2: float) -> float:
+    """Multiplier to send as the per-request `cvec_scale2` so the device second axis equals `effective_scale2`.
+
+    The device-side second-axis scale already carries `device_base_scale2` (the GGUF scale2 ratio in
+    project mode); the request multiplier must therefore divide it out to avoid double scaling.
+    """
+    base = float(device_base_scale2)
+    if abs(base) <= 1e-12:
+        return 0.0
+    return float(effective_scale2) / base
+
+
 def inspect_cvec_gguf_header(path) -> dict:
     """Zero-dependency GGUF v2/v3 header validator for Control Vector files.
 
@@ -158,6 +184,12 @@ def inspect_cvec_gguf_header(path) -> dict:
         "layer_end": None,
         "preset": "",
         "method": "",
+        "n_directions2": 0,
+        "rank": 1,
+        "meta_rank": 1,
+        "recommended_scale2": None,
+        "scale2_ratio": None,
+        "basis_type": "",
     }
     try:
         p = Path(path)
@@ -270,6 +302,16 @@ def inspect_cvec_gguf_header(path) -> dict:
                     res["preset"] = rd_str()
                 elif key == "controlvector.method" and vtype == 8:
                     res["method"] = rd_str()
+                elif key == "controlvector.rank" and vtype in (4, 5, 10, 11):
+                    iv = rd_int_val(vtype)
+                    if iv is not None and 1 <= iv <= 2:
+                        res["meta_rank"] = int(iv)
+                elif key in ("controlvector.recommended_scale2", "controlvector.scale2_ratio") and vtype in (6, 12):
+                    val = rd_f32() if vtype == 6 else rd_f64()
+                    if math.isfinite(val) and -10.0 <= val <= 10.0:
+                        res["recommended_scale2" if key.endswith("scale2") else "scale2_ratio"] = round(float(val), 6)
+                elif key == "controlvector.basis_type" and vtype == 8:
+                    res["basis_type"] = rd_str()
                 else:
                     skip_val(vtype, 0)
 
@@ -287,14 +329,15 @@ def inspect_cvec_gguf_header(path) -> dict:
                 ne = [rd_u64() for _ in range(n_dims)]
                 _gtype = rd_u32()
                 _offset = rd_u64()
-                if name.startswith("direction."):
-                    suf = name[len("direction."):]
+                is_dir2 = name.startswith("direction2.")
+                if name.startswith("direction.") or is_dir2:
+                    suf = name[len("direction2." if is_dir2 else "direction."):]
                     if not suf or not suf.isascii() or not suf.isdigit():
-                        res["error"] = f"direction.<layer> suffix must be decimal integer: {name}"
+                        res["error"] = f"direction{'2' if is_dir2 else ''}.<layer> suffix must be decimal integer: {name}"
                         return res
                     layer = int(suf)
                     if layer > 10000:
-                        res["error"] = f"direction.<layer> index out of range: {name}"
+                        res["error"] = f"direction{'2' if is_dir2 else ''}.<layer> index out of range: {name}"
                         return res
                     if n_dims != 1 or ne[0] == 0:
                         res["error"] = f"{name} must be a 1D vector (got {n_dims}D)"
@@ -304,6 +347,9 @@ def inspect_cvec_gguf_header(path) -> dict:
                     elif res["dim"] != int(ne[0]):
                         res["error"] = f"inconsistent direction dimension ({res['dim']} vs {ne[0]} in {name})"
                         return res
+                    if is_dir2:
+                        res["n_directions2"] += 1
+                        continue
                     if res["n_directions"] == 0 or layer < res["min_layer"]:
                         res["min_layer"] = layer
                     if res["n_directions"] == 0 or layer > res["max_layer"]:
@@ -313,6 +359,15 @@ def inspect_cvec_gguf_header(path) -> dict:
             if res["n_directions"] == 0:
                 res["error"] = "GGUF contains no direction.<layer> tensors"
                 return res
+            if res["n_directions2"] > 0:
+                res["rank"] = 2
+            if (
+                res["scale2_ratio"] is None
+                and res["recommended_scale2"] is not None
+                and res["recommended_scale"] is not None
+                and abs(res["recommended_scale"]) > 1e-12
+            ):
+                res["scale2_ratio"] = round(res["recommended_scale2"] / res["recommended_scale"], 6)
             res["ok"] = True
             return res
     except Exception as exc:
@@ -450,6 +505,13 @@ class ControlVectorConfig:
         preset: str = "auto",
         explicit_layers: bool = False,
         explicit_scale: bool = False,
+        default_scale2: float | None = None,
+        explicit_scale2: bool = False,
+        rank: int = 1,
+        scale2_ratio: float = 1.0,
+        basis_type: str = "",
+        recommended_scale2: float | None = None,
+        device_base_scale2: float = 1.0,
     ):
         self.enabled = bool(enabled)
         self.path = str(path or "").strip()
@@ -461,6 +523,13 @@ class ControlVectorConfig:
         self.preset = _parse_preset(preset)
         self.explicit_layers = bool(explicit_layers)
         self.explicit_scale = bool(explicit_scale)
+        self.default_scale2 = None if default_scale2 is None else _parse_finite_float(default_scale2, "control_vector.default_scale2")
+        self.explicit_scale2 = bool(explicit_scale2)
+        self.rank = int(rank)
+        self.scale2_ratio = float(scale2_ratio)
+        self.basis_type = str(basis_type or "")
+        self.recommended_scale2 = None if recommended_scale2 is None else float(recommended_scale2)
+        self.device_base_scale2 = float(device_base_scale2)
 
     @classmethod
     def from_dict(cls, raw, cli_overrides=None):
@@ -473,6 +542,8 @@ class ControlVectorConfig:
         explicit_enabled = ("enabled" in raw) or (ov.get("enabled") is not None)
         explicit_layers = ("layers" in raw and raw.get("layers") not in (None, "", [])) or (ov.get("layers") is not None)
         explicit_scale = ("default_scale" in raw and raw.get("default_scale") is not None) or (ov.get("default_scale") is not None)
+        raw_s2 = raw.get("default_scale2", raw.get("scale2"))
+        explicit_scale2 = (raw_s2 is not None) or (ov.get("default_scale2") is not None)
         enabled = _parse_bool_flag(raw.get("enabled", False), "control_vector.enabled")
         path = str(raw.get("path", "") or "").strip()
         mode = raw.get("mode", "project")
@@ -495,6 +566,9 @@ class ControlVectorConfig:
             default_scale = ov["default_scale"]
         if ov.get("preset") is not None:
             preset = _parse_preset(ov["preset"])
+        default_scale2 = raw_s2
+        if ov.get("default_scale2") is not None:
+            default_scale2 = ov["default_scale2"]
 
         return cls(
             enabled=enabled,
@@ -507,6 +581,8 @@ class ControlVectorConfig:
             preset=preset,
             explicit_layers=explicit_layers,
             explicit_scale=explicit_scale,
+            default_scale2=default_scale2,
+            explicit_scale2=explicit_scale2,
         )
 
 
@@ -526,7 +602,26 @@ def _apply_selfcalib_gguf_metadata(
     if not gguf_path.is_file():
         return
     insp = inspect_cvec_gguf_header(gguf_path)
-    if not insp["ok"] or insp["recommended_scale"] is None:
+    if not insp["ok"]:
+        return
+    cvec_cfg.rank = int(insp["rank"])
+    cvec_cfg.basis_type = str(insp["basis_type"] or "")
+    cvec_cfg.recommended_scale2 = insp["recommended_scale2"]
+    if insp["scale2_ratio"] is not None:
+        ratio = float(insp["scale2_ratio"])
+    elif insp["recommended_scale2"] is not None and insp["recommended_scale"] not in (None, 0.0):
+        ratio = float(insp["recommended_scale2"]) / float(insp["recommended_scale"])
+    else:
+        ratio = 1.0
+    cvec_cfg.scale2_ratio = ratio
+    if cvec_cfg.mode == "project":
+        # the engine uploads the per-layer second-axis scale as norm * scale2_ratio at load time
+        cvec_cfg.device_base_scale2 = ratio
+    elif cvec_cfg.rank == 2 and cvec_cfg.explicit_scale2 and cvec_cfg.default_scale2 not in (None, 0.0):
+        cvec_cfg.device_base_scale2 = 1.0
+    else:
+        cvec_cfg.device_base_scale2 = 0.0
+    if insp["recommended_scale"] is None:
         return
     if not cvec_cfg.explicit_scale:
         cvec_cfg.default_scale = float(insp["recommended_scale"])
@@ -648,16 +743,26 @@ def control_vector_args(
         out.extend(["--cvec-mode", cvec_cfg.mode])
     if "--cvec-dir" not in out:
         out.extend(["--cvec-dir", cvec_cfg.dir])
+    # Project mode: the engine derives the second-axis device scale from the GGUF ratio, so no explicit
+    # --cvec-scale2 is passed (request multipliers then never double-scale).
+    if (
+        cvec_cfg.mode == "add"
+        and cvec_cfg.rank == 2
+        and cvec_cfg.explicit_scale2
+        and cvec_cfg.default_scale2 not in (None, 0.0)
+        and "--cvec-scale2" not in out
+    ):
+        out.extend(["--cvec-scale2", "1.0"])
     return out
 
 
 def _extract_req_cvec(req):
     """Extract per-request R2 fields from top-level or extra_body.
 
-    Returns (has_override, enabled_opt, scale_opt).
+    Returns (has_override, enabled_opt, scale_opt, scale2_opt).
     """
     if not isinstance(req, dict):
-        return False, None, None
+        return False, None, None, None
     eb = req.get("extra_body") if isinstance(req.get("extra_body"), dict) else {}
 
     def _get(key):
@@ -670,6 +775,7 @@ def _extract_req_cvec(req):
     has_ov = False
     enabled_opt = None
     scale_opt = None
+    scale2_opt = None
 
     cv_val, cv_has = _get("control_vector")
     if cv_has:
@@ -681,6 +787,10 @@ def _extract_req_cvec(req):
                 scale_opt = _parse_finite_float(cv_val["scale"], "control_vector.scale")
             elif "cvec_scale" in cv_val and cv_val["cvec_scale"] is not None:
                 scale_opt = _parse_finite_float(cv_val["cvec_scale"], "control_vector.cvec_scale")
+            if "scale2" in cv_val and cv_val["scale2"] is not None:
+                scale2_opt = _parse_finite_float(cv_val["scale2"], "control_vector.scale2")
+            elif "cvec_scale2" in cv_val and cv_val["cvec_scale2"] is not None:
+                scale2_opt = _parse_finite_float(cv_val["cvec_scale2"], "control_vector.cvec_scale2")
         else:
             enabled_opt = _parse_bool_flag(cv_val, "control_vector")
 
@@ -694,7 +804,12 @@ def _extract_req_cvec(req):
         has_ov = True
         scale_opt = _parse_finite_float(sc_val, "cvec_scale")
 
-    return has_ov, enabled_opt, scale_opt
+    sc2_val, sc2_has = _get("cvec_scale2")
+    if sc2_has:
+        has_ov = True
+        scale2_opt = _parse_finite_float(sc2_val, "cvec_scale2")
+
+    return has_ov, enabled_opt, scale_opt, scale2_opt
 
 
 class ControlVectorManager:
@@ -704,6 +819,10 @@ class ControlVectorManager:
         self.cfg = cfg if isinstance(cfg, ControlVectorConfig) else ControlVectorConfig.from_dict(cfg)
         self._engine_env = dict(engine_env) if isinstance(engine_env, dict) else {}
         self._mu = threading.Lock()
+        self._rt_override_active = False
+        self._rt_enabled = None
+        self._rt_scale = None
+        self._rt_scale2 = None
         self._stats = {
             "requests_steered": 0,
             "requests_overridden": 0,
@@ -722,11 +841,52 @@ class ControlVectorManager:
     def kill_switched(self, env=None) -> bool:
         return is_kill_switched(self._merged_env(env))
 
-    def resolve_request(self, req, engine_info=None, internal_keepwarm: bool = False, env=None):
-        """Return dict of GEN keys (`cvec`, `cvec_scale`), or None when engine has no cvec loaded.
+    # ---- runtime (dynamic) state -------------------------------------------------------------
+    def _rt_snapshot(self):
+        with self._mu:
+            return self._rt_override_active, self._rt_enabled, self._rt_scale, self._rt_scale2
 
+    def _default_on(self) -> bool:
+        return self.cfg.enabled or (not self.cfg.path and not self.cfg.explicit_enabled)
+
+    def _effective(self, source):
+        """Resolve (enabled, scale1, scale2_or_None) from a (enabled_opt, scale_opt, scale2_opt) source.
+
+        scale2 None means "linked": the second axis follows scale1 (times the device base).
+        """
+        enabled_opt, scale_opt, scale2_opt = source
+        if enabled_opt is False:
+            return False, 0.0, None
+        if scale_opt is not None:
+            s1 = scale_opt
+        elif enabled_opt is True:
+            s1 = self.cfg.default_scale if self.cfg.default_scale != 0.0 else 1.0
+        else:
+            s1 = self.cfg.default_scale if self.cfg.enabled else 0.0
+        s2 = scale2_opt if scale2_opt is not None else self.cfg.default_scale2
+        return True, float(s1), (None if s2 is None else float(s2))
+
+    def _is_rank2(self, info) -> bool:
+        return _parse_info_rank(info.get("cvec")) == 2 or self.cfg.rank == 2
+
+    def _plan(self, s1: float, s2, rank2: bool):
+        """Return (mul2_or_None, device_s2). mul2 None -> linked (cvec_scale2 omitted from the GEN line)."""
+        base = self.cfg.device_base_scale2
+        if s2 is None or not rank2 or abs(base) <= 1e-12:
+            return None, float(s1) * base
+        mul2 = compute_device_scale2_multiplier(s2, base)
+        if abs(mul2 - s1) > 1e-6 or (s1 == 0.0 and s2 != 0.0):
+            return mul2, float(s2)
+        return None, float(s1) * base
+
+    def resolve_request(self, req, engine_info=None, internal_keepwarm: bool = False, env=None):
+        """Return dict of GEN keys (`cvec`, `cvec_scale`, optionally `cvec_scale2`), or None when engine has no cvec loaded.
+
+        Priority: kill-switch > per-request override > /v1/internal/cvec runtime setting > startup config.
         When cvec is NOT loaded (default production config) or kill-switched, returns None so the
         GEN IPC line remains byte-identical to baseline and never raises HTTP 400 on client opt-in.
+        The second axis is only emitted when it is set independently of the first (linked requests keep
+        the legacy two-key line).
         """
         info = engine_info if isinstance(engine_info, dict) else {}
         loaded = bool(info.get("cvec_loaded", 0))
@@ -737,10 +897,14 @@ class ControlVectorManager:
                 return {"cvec": 0, "cvec_scale": 0.0}
             return None
 
-        has_ov, enabled_opt, scale_opt = _extract_req_cvec(req)
+        has_ov, enabled_opt, scale_opt, scale2_opt = _extract_req_cvec(req)
 
         if ks or not loaded:
-            wants_on = (enabled_opt is True) or (scale_opt is not None and scale_opt != 0.0)
+            wants_on = (
+                (enabled_opt is True)
+                or (scale_opt is not None and scale_opt != 0.0)
+                or (scale2_opt is not None and scale2_opt != 0.0)
+            )
             if wants_on:
                 with self._mu:
                     self._stats["requests_ignored_unloaded"] += 1
@@ -752,31 +916,93 @@ class ControlVectorManager:
                 )
             return None
 
+        rt_active, rt_enabled, rt_scale, rt_scale2 = self._rt_snapshot()
         if has_ov:
             with self._mu:
                 self._stats["requests_overridden"] += 1
-
-        # Determine effective scale under 3-layer priority (Kill-Switch > API > CLI/JSON default)
-        if has_ov:
-            if enabled_opt is False:
-                eff_scale = 0.0
-            elif scale_opt is not None:
-                eff_scale = scale_opt
-            elif enabled_opt is True:
-                eff_scale = self.cfg.default_scale if self.cfg.default_scale != 0.0 else 1.0
-            else:
-                eff_scale = self.cfg.default_scale if self.cfg.enabled else 0.0
+            on, eff_s1, eff_s2 = self._effective((enabled_opt, scale_opt, scale2_opt))
+        elif rt_active:
+            on, eff_s1, eff_s2 = self._effective((rt_enabled, rt_scale, rt_scale2))
+            if rt_enabled is None and rt_scale is None and rt_scale2 is None:
+                on, eff_s1, eff_s2 = False, 0.0, None
+            elif rt_enabled is None and rt_scale is None:
+                eff_s1 = (self.cfg.default_scale if self.cfg.default_scale != 0.0 else 1.0) if self._default_on() else 0.0
         else:
             # No API override: follow config/CLI default (default OFF unless enabled=True or
             # manual CLI --control-vector* was supplied without an explicit control_vector.enabled).
-            default_on = self.cfg.enabled or (not self.cfg.path and not self.cfg.explicit_enabled)
-            eff_scale = (self.cfg.default_scale if self.cfg.default_scale != 0.0 else 1.0) if default_on else 0.0
+            default_on = self._default_on()
+            eff_s1 = (self.cfg.default_scale if self.cfg.default_scale != 0.0 else 1.0) if default_on else 0.0
+            eff_s2 = self.cfg.default_scale2 if (default_on and self.cfg.default_scale2 is not None) else None
+            on = default_on
+        if not on:
+            return {"cvec": 0, "cvec_scale": 0.0}
 
-        if eff_scale != 0.0:
+        mul2, _dev_s2 = self._plan(eff_s1, eff_s2, self._is_rank2(info))
+        if mul2 is None:
+            if eff_s1 != 0.0:
+                with self._mu:
+                    self._stats["requests_steered"] += 1
+                return {"cvec": 1, "cvec_scale": float(eff_s1)}
+            return {"cvec": 0, "cvec_scale": 0.0}
+        if eff_s1 == 0.0 and mul2 == 0.0:
+            return {"cvec": 0, "cvec_scale": 0.0}
+        with self._mu:
+            self._stats["requests_steered"] += 1
+        return {"cvec": 1, "cvec_scale": float(eff_s1), "cvec_scale2": float(mul2)}
+
+    def update_runtime(self, payload, engine_info=None, env=None) -> dict:
+        """Apply a `POST /v1/internal/cvec` body to the runtime override state and return the new status.
+
+        Accepted keys: reset, enabled, scale|cvec_scale, scale2|cvec_scale2 (number, null or "auto" = linked).
+        A body that sets `scale` without `scale2` returns the second axis to linked mode.
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("cvec update body must be a JSON object")
+        if payload.get("reset"):
             with self._mu:
-                self._stats["requests_steered"] += 1
-            return {"cvec": 1, "cvec_scale": float(eff_scale)}
-        return {"cvec": 0, "cvec_scale": 0.0}
+                self._rt_override_active = False
+                self._rt_enabled = None
+                self._rt_scale = None
+                self._rt_scale2 = None
+            return self.status(engine_info, env)
+
+        def _first(*keys):
+            for k in keys:
+                if k in payload:
+                    return payload[k], True
+            return None, False
+
+        en_v, en_has = _first("enabled")
+        sc_v, sc_has = _first("scale", "cvec_scale")
+        s2_v, s2_has = _first("scale2", "cvec_scale2")
+        if not (en_has or sc_has or s2_has):
+            raise ValueError('cvec update needs at least one of "reset", "enabled", "scale", "scale2"')
+        new_en = new_sc = new_s2 = None
+        if en_has and en_v is not None:
+            new_en = _parse_bool_flag(en_v, "enabled")
+        if sc_has and sc_v is not None:
+            new_sc = _parse_finite_float(sc_v, "scale")
+        if s2_has and s2_v is not None and not (isinstance(s2_v, str) and s2_v.strip().lower() == "auto"):
+            new_s2 = _parse_finite_float(s2_v, "scale2")
+        with self._mu:
+            if en_has:
+                self._rt_enabled = new_en
+            if sc_has:
+                self._rt_scale = new_sc
+                if not s2_has:
+                    self._rt_scale2 = None
+            if s2_has:
+                self._rt_scale2 = new_s2
+            self._rt_override_active = True
+        return self.status(engine_info, env)
+
+    def status(self, engine_info=None, env=None) -> dict:
+        """`GET /v1/internal/cvec`: metrics plus the current effective scales."""
+        out = self.metrics(engine_info, env)
+        out["override_active"] = out["runtime_override"]["active"]
+        out["scale"] = out["effective_scale"]
+        out["scale2"] = out["effective_scale2"]
+        return out
 
     def metrics(self, engine_info=None, env=None) -> dict:
         """Build the `/metrics` `runtime_control.control_vector` object."""
@@ -784,6 +1010,24 @@ class ControlVectorManager:
         ks = self.kill_switched(env)
         loaded = bool(info.get("cvec_loaded", 0)) and not ks
         info_mode, info_layers = _parse_info_summary(info.get("cvec"))
+        rank2 = self._is_rank2(info)
+        rt_active, rt_enabled, rt_scale, rt_scale2 = self._rt_snapshot()
+        if rt_active:
+            on, eff_s1, eff_s2 = self._effective((rt_enabled, rt_scale, rt_scale2))
+            if rt_enabled is None and rt_scale is None and rt_scale2 is None:
+                on, eff_s1, eff_s2 = False, 0.0, None
+            elif rt_enabled is None and rt_scale is None:
+                eff_s1 = (self.cfg.default_scale if self.cfg.default_scale != 0.0 else 1.0) if self._default_on() else 0.0
+        else:
+            on = self._default_on()
+            eff_s1 = (self.cfg.default_scale if self.cfg.default_scale != 0.0 else 1.0) if on else 0.0
+            eff_s2 = self.cfg.default_scale2 if on else None
+        if not (loaded and on) or ks:
+            eff_s1, eff_s2_val = 0.0, (0.0 if rank2 else None)
+        elif rank2:
+            eff_s2_val = float(eff_s2) if eff_s2 is not None else float(eff_s1) * self.cfg.device_base_scale2
+        else:
+            eff_s2_val = None
         mode = info_mode or self.cfg.mode
         layers = info_layers if info_layers else (list(self.cfg.layers) if (loaded or self.cfg.path) else [])
         default_on = loaded and (self.cfg.enabled or (not self.cfg.path and not self.cfg.explicit_enabled))
@@ -799,6 +1043,18 @@ class ControlVectorManager:
             "layers": layers,
             "default_scale": float(self.cfg.default_scale if (loaded or self.cfg.path or self.cfg.enabled) else 0.0),
             "summary": str(info.get("cvec") or "0") if loaded else "0",
+            "rank": 2 if rank2 else 1,
+            "scale2_ratio": float(self.cfg.scale2_ratio),
+            "default_scale2": self.cfg.default_scale2,
+            "effective_scale": float(eff_s1),
+            "effective_scale2": eff_s2_val,
+            "basis_type": self.cfg.basis_type,
+            "runtime_override": {
+                "active": bool(rt_active),
+                "enabled": rt_enabled,
+                "scale": rt_scale,
+                "scale2": rt_scale2,
+            },
             "requests_steered": st["requests_steered"],
             "requests_overridden": st["requests_overridden"],
             "requests_ignored_unloaded": st["requests_ignored_unloaded"],

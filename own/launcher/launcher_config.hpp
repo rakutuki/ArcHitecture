@@ -1338,12 +1338,22 @@ struct CvecGgufInspectResult {
     int meta_layer_end = -1;
     std::string preset;
     std::string method;
+    // Rank-2 (dual-mode) extension. Rank-1 files keep the defaults below.
+    int n_directions2 = 0;
+    int rank = 1;
+    int meta_rank = 1;
+    bool has_recommended_scale2 = false;
+    double recommended_scale2 = 0.0;
+    bool has_scale2_ratio = false;
+    double scale2_ratio = 1.0;
+    std::string basis_type;
 };
 
 // Lightweight, zero-dependency GGUF v2/v3 header validator for Control Vector files.
-// Verifies magic, general.architecture (when present), strict decimal direction.<l> names,
-// strict 1D tensor shape [dim], and optional Wave 9 self-calibration metadata
-// (controlvector.recommended_scale, layer_start/end, preset, method) before launching the engine.
+// Verifies magic, general.architecture (when present), strict decimal direction.<l> and
+// direction2.<l> names, strict 1D tensor shape [dim], and optional self-calibration metadata
+// (controlvector.recommended_scale, layer_start/end, preset, method, rank, recommended_scale2,
+// scale2_ratio, basis_type) before launching the engine.
 inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
     CvecGgufInspectResult res;
     std::ifstream ifs(path, std::ios::binary);
@@ -1500,6 +1510,41 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                 res.error = "controlvector.layer_end の読取に失敗しました";
                 return res;
             }
+        } else if (key == "controlvector.rank" &&
+                   (vtype == 4 || vtype == 5 || vtype == 10 || vtype == 11)) {
+            int rv = 0;
+            if (!rd_int_meta(vtype, rv)) {
+                res.error = "controlvector.rank の読取に失敗しました";
+                return res;
+            }
+            if (rv == 1 || rv == 2) res.meta_rank = rv;
+        } else if (key == "controlvector.recommended_scale2" && (vtype == 6 || vtype == 12)) {
+            double sc = 0.0;
+            bool ok_sc = (vtype == 6) ? rd_f32(sc) : rd_f64(sc);
+            if (!ok_sc) {
+                res.error = "controlvector.recommended_scale2 の読取に失敗しました";
+                return res;
+            }
+            if (std::isfinite(sc) && sc >= -10.0 && sc <= 10.0) {
+                res.has_recommended_scale2 = true;
+                res.recommended_scale2 = std::round(sc * 1000000.0) / 1000000.0;
+            }
+        } else if (key == "controlvector.scale2_ratio" && (vtype == 6 || vtype == 12)) {
+            double r = 0.0;
+            bool ok_r = (vtype == 6) ? rd_f32(r) : rd_f64(r);
+            if (!ok_r) {
+                res.error = "controlvector.scale2_ratio の読取に失敗しました";
+                return res;
+            }
+            if (std::isfinite(r) && r >= -10.0 && r <= 10.0) {
+                res.has_scale2_ratio = true;
+                res.scale2_ratio = std::round(r * 1000000.0) / 1000000.0;
+            }
+        } else if (key == "controlvector.basis_type" && vtype == 8) {
+            if (!rd_str(res.basis_type)) {
+                res.error = "controlvector.basis_type の読取に失敗しました";
+                return res;
+            }
         } else if (key == "controlvector.preset" && vtype == 8) {
             if (!rd_str(res.preset)) {
                 res.error = "controlvector.preset の読取に失敗しました";
@@ -1544,21 +1589,26 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
             return res;
         }
         static constexpr std::string_view kPrefix = "direction.";
-        if (name.compare(0, kPrefix.size(), kPrefix) == 0) {
-            const std::string_view suf(name.data() + kPrefix.size(), name.size() - kPrefix.size());
+        static constexpr std::string_view kPrefix2 = "direction2.";
+        const bool is_d1 = name.compare(0, kPrefix.size(), kPrefix) == 0;
+        const bool is_d2 = !is_d1 && name.compare(0, kPrefix2.size(), kPrefix2) == 0;
+        if (is_d1 || is_d2) {
+            const size_t plen = is_d1 ? kPrefix.size() : kPrefix2.size();
+            const std::string_view suf(name.data() + plen, name.size() - plen);
             if (suf.empty()) {
                 res.error = "不正なテンソル名です: " + name;
                 return res;
             }
+            const char* lbl = is_d1 ? "direction" : "direction2";
             int layer = 0;
             for (char ch : suf) {
                 if (ch < '0' || ch > '9') {
-                    res.error = "direction.<layer> の層番号が 10 進整数ではありません: " + name;
+                    res.error = std::string(lbl) + ".<layer> の層番号が 10 進整数ではありません: " + name;
                     return res;
                 }
                 layer = layer * 10 + (ch - '0');
                 if (layer > 10000) {
-                    res.error = "direction.<layer> の層番号が範囲外です: " + name;
+                    res.error = std::string(lbl) + ".<layer> の層番号が範囲外です: " + name;
                     return res;
                 }
             }
@@ -1573,9 +1623,13 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                             " vs " + std::to_string(ne[0]) + " in " + name + ")";
                 return res;
             }
-            if (res.n_directions == 0 || layer < res.min_layer) res.min_layer = layer;
-            if (res.n_directions == 0 || layer > res.max_layer) res.max_layer = layer;
-            ++res.n_directions;
+            if (is_d1) {
+                if (res.n_directions == 0 || layer < res.min_layer) res.min_layer = layer;
+                if (res.n_directions == 0 || layer > res.max_layer) res.max_layer = layer;
+                ++res.n_directions;
+            } else {
+                ++res.n_directions2;
+            }
         }
     }
 
@@ -1583,8 +1637,39 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
         res.error = "Control Vector GGUF に direction.<layer> テンソルが含まれていません";
         return res;
     }
+    res.rank = (res.n_directions2 > 0) ? 2 : 1;
+    if (!res.has_scale2_ratio && res.has_recommended_scale && res.has_recommended_scale2 &&
+        std::fabs(res.recommended_scale) > 1e-12) {
+        res.scale2_ratio = std::round((res.recommended_scale2 / res.recommended_scale) * 1000000.0) / 1000000.0;
+        res.has_scale2_ratio = true;
+    }
     res.ok = true;
     return res;
+}
+
+// Linked second-direction scale: scale2 = scale1 * ratio (Rank-2 only; 0 otherwise).
+inline double compute_cvec_linked_scale2(double scale1, int rank, double scale2_ratio) {
+    if (rank < 2 || !std::isfinite(scale1) || !std::isfinite(scale2_ratio)) return 0.0;
+    double v = scale1 * scale2_ratio;
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7fffffffffffffffULL) == 0ULL) {
+        bits = 0ULL;
+        std::memcpy(&v, &bits, sizeof(v));
+    }
+    return v;
+}
+
+// "Rank-2 Dual-Mode (L8..33, s1=1.25 / s2=1.06)" for Rank-2 vectors, empty string for Rank-1.
+inline std::string format_cvec_rank2_status(double scale1, int layer_start, int layer_end,
+                                            int rank, double scale2_ratio) {
+    if (rank < 2) return std::string();
+    const double s1 = (std::isfinite(scale1) && std::fabs(scale1) > 0.0) ? scale1 : 0.0;
+    const double s2 = compute_cvec_linked_scale2(s1, rank, scale2_ratio);
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "Rank-2 Dual-Mode (L%d..%d, s1=%.2f / s2=%.2f)",
+                  layer_start, layer_end, s1, s2);
+    return std::string(buf);
 }
 
 // Verified model classification for simple Control Vector preset eligibility (Wave 6.6: all 5 profiles).
@@ -1613,6 +1698,12 @@ struct VerifiedCvecPreset {
     double scale = 1.0;
     bool has_recommended_scale = false;
     std::string preset_name;
+    int rank = 1;
+    bool has_recommended_scale2 = false;
+    double recommended_scale2 = 0.0;
+    bool has_scale2_ratio = false;
+    double scale2_ratio = 1.0;
+    std::string basis_type;
 };
 
 // Scan convention directories for a locally placed Control Vector .gguf (< 128 MiB guard to prevent
@@ -1726,6 +1817,14 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
     out.has_default_gguf = !out.default_gguf_path.empty();
     if (out.has_default_gguf) {
         const CvecGgufInspectResult insp = inspect_cvec_gguf_header(out.default_gguf_path);
+        if (insp.ok) {
+            out.rank = insp.rank;
+            out.has_recommended_scale2 = insp.has_recommended_scale2;
+            out.recommended_scale2 = insp.recommended_scale2;
+            out.has_scale2_ratio = insp.has_scale2_ratio;
+            out.scale2_ratio = insp.scale2_ratio;
+            out.basis_type = insp.basis_type;
+        }
         if (insp.ok && insp.has_recommended_scale) {
             out.has_recommended_scale = true;
             out.scale = insp.recommended_scale;
@@ -1934,12 +2033,12 @@ struct CvecCalibParams {
     fs::path custom_pairs_jsonl;           // required when preset == "custom"
     fs::path output_gguf;
     bool is_igpu_uma = false;
-    int uma_single_max_pairs = 16;         // over_refusal/custom: 16 pairs + 10 anchors = 42 samples (~2010 tok, 3 chunks)
-    int uma_ja_max_pairs = 14;             // ja_natural (longer prompts): 14 pairs + 10 anchors = 38 samples (~2170 tok, 3 chunks)
-    int uma_composite_max_pairs = 7;       // composite (2 objectives): 7x2 pairs + 10 anchors = 38 samples (~2060 tok, 3 chunks)
+    int uma_single_max_pairs = 12;         // over_refusal/custom: 12 pairs + 10 anchors = 34 samples (balanced even split, <= 180 s)
+    int uma_ja_max_pairs = 12;             // ja_natural (longer prompts): 12 pairs + 10 anchors = 34 samples, two-phase run stays within 180 s
+    int uma_composite_max_pairs = 6;       // composite (2 objectives): 6x2 pairs + 10 anchors = 34 samples, even split across languages
     int uma_max_anchors = 10;              // keeps 2 Tool Calling anchors via round-robin
-    int uma_expert_cache = 1500;
-    int uma_tap_chunk_tokens = 740;        // balanced 3-chunk split keeps avail_phys >= 3.0 GiB & <= 90 s on 258V UMA
+    int uma_expert_cache = 1024;
+    int uma_tap_chunk_tokens = 560;        // balanced 4-chunk split keeps avail_phys >= 3.0 GiB & <= 180 s per two-phase preset on 258V UMA
     int uma_smoke_max_new = 16;
     int dgpu_max_anchors = 40;
     int max_context = 2048;

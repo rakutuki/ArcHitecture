@@ -339,28 +339,62 @@ inline bool parse_build_progress(std::string_view utf8_line, int& cur_out, int& 
     return true;
 }
 
-// Parse tools/calibrate_cvec.py progress lines:
-//   "[calib 12/42] ..."               -> tap phase (0..75%)
-//   "[calib anchor 8/40]" / "[calib over_refusal 16/40]" -> analysis phase (75..92%)
-//   "[calib] self-check ..."          -> 94%
-//   "[calib] done: ..."               -> 100%
-inline bool parse_cvec_calib_progress(std::string_view utf8_line,
-                                      int& pct_out,
-                                      std::string* stage_out = nullptr) {
+namespace calib_detail {
+
+enum class Kind { None, Tap, Analysis, Phase1, Phase2, Rank2, SelfCheck, Done };
+
+struct Parsed {
+    Kind kind = Kind::None;
+    std::string stage;
+    int cur = 0;
+    int tot = 0;
+};
+
+inline bool parse_nonneg(std::string_view s, int& out) {
+    if (s.empty() || s.size() > 7) return false;
+    int v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    out = v;
+    return true;
+}
+
+// Classifies one "[calib ...]" line. Returns false when the line is not a calibration progress line.
+inline bool classify(std::string_view utf8_line, Parsed& out) {
+    out = Parsed{};
     size_t pos = utf8_line.find("[calib");
     if (pos == std::string_view::npos) return false;
     std::string_view rest = utf8_line.substr(pos + 6);
     if (rest.empty()) return false;
+    const std::string low_all = to_lower_ascii(rest);
+    if (low_all.find("phase 1/2") != std::string::npos) {
+        out.kind = Kind::Phase1;
+        out.stage = "phase1_direct";
+        return true;
+    }
+    if (low_all.find("phase 2/2") != std::string::npos) {
+        out.kind = Kind::Phase2;
+        out.stage = "phase2_thinking";
+        return true;
+    }
     if (rest[0] == ']') {
         const std::string low = to_lower_ascii(rest.substr(1));
         if (low.find("done:") != std::string::npos || low.find("committed") != std::string::npos) {
-            pct_out = 100;
-            if (stage_out) *stage_out = "done";
+            out.kind = Kind::Done;
+            out.stage = "done";
+            return true;
+        }
+        if (low.find("calibrating rank-2") != std::string::npos ||
+            low.find("rank-2 subspace") != std::string::npos) {
+            out.kind = Kind::Rank2;
+            out.stage = "rank2_subspace";
             return true;
         }
         if (low.find("self-check") != std::string::npos || low.find("smoke") != std::string::npos) {
-            pct_out = 94;
-            if (stage_out) *stage_out = "selfcheck";
+            out.kind = Kind::SelfCheck;
+            out.stage = "selfcheck";
             return true;
         }
         return false;
@@ -373,11 +407,10 @@ inline bool parse_cvec_calib_progress(std::string_view utf8_line,
     std::string_view body = rest.substr(i, rb - i);
     while (!body.empty() && body.back() == ' ') body.remove_suffix(1);
     if (to_lower_ascii(body) == "done") {
-        pct_out = 100;
-        if (stage_out) *stage_out = "done";
+        out.kind = Kind::Done;
+        out.stage = "done";
         return true;
     }
-
     std::string stage = "tap";
     std::string_view frac = body;
     size_t sp = body.rfind(' ');
@@ -387,26 +420,108 @@ inline bool parse_cvec_calib_progress(std::string_view utf8_line,
     }
     size_t sl = frac.find('/');
     if (sl == std::string_view::npos || sl == 0 || sl + 1 >= frac.size()) return false;
-    auto parse_nonneg = [](std::string_view s, int& out) -> bool {
-        if (s.empty() || s.size() > 7) return false;
-        int v = 0;
-        for (char c : s) {
-            if (c < '0' || c > '9') return false;
-            v = v * 10 + (c - '0');
-        }
-        out = v;
-        return true;
-    };
     int cur = 0, tot = 0;
     if (!parse_nonneg(frac.substr(0, sl), cur) || !parse_nonneg(frac.substr(sl + 1), tot) || tot <= 0 || cur > tot) {
         return false;
     }
-    if (stage == "tap") {
-        pct_out = std::clamp(static_cast<int>((cur * 75LL) / tot), 0, 75);
-    } else {
-        pct_out = std::clamp(75 + static_cast<int>((cur * 17LL) / tot), 75, 92);
+    out.kind = (stage == "tap") ? Kind::Tap : Kind::Analysis;
+    out.stage = stage;
+    out.cur = cur;
+    out.tot = tot;
+    return true;
+}
+
+}  // namespace calib_detail
+
+// Parse tools/calibrate_cvec.py progress lines (single-phase mapping):
+//   "[calib 12/42] ..."               -> tap phase (0..75%)
+//   "[calib anchor 8/40]" / "[calib over_refusal 16/40]" -> analysis phase (75..92%)
+//   "[calib phase 1/2] ..."           -> 2%   (stage "phase1_direct")
+//   "[calib phase 2/2] ..."           -> 40%  (stage "phase2_thinking")
+//   "[calib] Calibrating Rank-2 Subspace..." -> 78% (stage "rank2_subspace")
+//   "[calib] self-check ..."          -> 94%
+//   "[calib] done: ..." / "[calib done] OK ..." -> 100%
+inline bool parse_cvec_calib_progress(std::string_view utf8_line,
+                                      int& pct_out,
+                                      std::string* stage_out = nullptr) {
+    using namespace calib_detail;
+    Parsed ps;
+    if (!classify(utf8_line, ps)) return false;
+    switch (ps.kind) {
+        case Kind::Phase1: pct_out = 2; break;
+        case Kind::Phase2: pct_out = 40; break;
+        case Kind::Rank2: pct_out = 78; break;
+        case Kind::SelfCheck: pct_out = 94; break;
+        case Kind::Done: pct_out = 100; break;
+        case Kind::Tap:
+            pct_out = std::clamp(static_cast<int>((ps.cur * 75LL) / ps.tot), 0, 75);
+            break;
+        case Kind::Analysis:
+            pct_out = std::clamp(75 + static_cast<int>((ps.cur * 17LL) / ps.tot), 75, 92);
+            break;
+        default: return false;
     }
-    if (stage_out) *stage_out = stage;
+    if (stage_out) *stage_out = ps.stage;
+    return true;
+}
+
+// Phase-aware variant for the two-phase (Direct Mode / Thinking Mode) calibration run.
+// phase_io: 0 = unknown / single mode, 1 = Direct Mode tap, 2 = Thinking Mode tap (in/out).
+// label_out receives a short human-readable status string.
+inline bool parse_cvec_calib_progress_dual(std::string_view utf8_line,
+                                           int& phase_io,
+                                           int& pct_out,
+                                           std::string* stage_out = nullptr,
+                                           std::string* label_out = nullptr) {
+    using namespace calib_detail;
+    Parsed ps;
+    if (!classify(utf8_line, ps)) return false;
+    int pct = 0;
+    std::string label;
+    switch (ps.kind) {
+        case Kind::Phase1:
+            phase_io = 1;
+            pct = 2;
+            label = "Phase 1/2: Direct Mode Tap...";
+            break;
+        case Kind::Phase2:
+            phase_io = 2;
+            pct = 40;
+            label = "Phase 2/2: Thinking Mode Tap...";
+            break;
+        case Kind::Tap:
+            if (phase_io == 1) {
+                pct = 2 + static_cast<int>((ps.cur * 36LL) / ps.tot);
+                label = "Phase 1/2: Direct Mode Tap...";
+            } else if (phase_io == 2) {
+                pct = 40 + static_cast<int>((ps.cur * 36LL) / ps.tot);
+                label = "Phase 2/2: Thinking Mode Tap...";
+            } else {
+                pct = static_cast<int>((ps.cur * 75LL) / ps.tot);
+                label = "Tap...";
+            }
+            break;
+        case Kind::Rank2:
+            pct = 78;
+            label = "Calibrating Rank-2 Subspace...";
+            break;
+        case Kind::Analysis:
+            pct = 78 + static_cast<int>((ps.cur * 14LL) / ps.tot);
+            label = (phase_io > 0) ? "Calibrating Rank-2 Subspace..." : "Calibrating...";
+            break;
+        case Kind::SelfCheck:
+            pct = 94;
+            label = "Self-check...";
+            break;
+        case Kind::Done:
+            pct = 100;
+            label = "Done";
+            break;
+        default: return false;
+    }
+    pct_out = std::clamp(pct, 0, 100);
+    if (stage_out) *stage_out = ps.stage;
+    if (label_out) *label_out = std::move(label);
     return true;
 }
 

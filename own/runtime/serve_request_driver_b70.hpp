@@ -111,6 +111,7 @@ inline int handle_gen_request(BindT& b) {
     auto& checks = b.checks; (void) checks;
     auto& cvec_cached = b.cvec_cached; (void) cvec_cached;
     auto& cvec_scale_cached = b.cvec_scale_cached; (void) cvec_scale_cached;
+    auto& cvec_scale2_cached = b.cvec_scale2_cached; (void) cvec_scale2_cached;
     auto& tail_ckpt_len = b.tail_ckpt_len; (void) tail_ckpt_len;
     auto& nan_flush = b.nan_flush; (void) nan_flush;
     auto& check_clock = b.check_clock; (void) check_clock;
@@ -444,11 +445,21 @@ inline int handle_gen_request(BindT& b) {
                     req_cvec_scale = (req_cvec != 0) ? 1.0f : 0.0f;
                 }
             }
-            const bool want_cvec = cvec_loaded ? (req_cvec_scale != 0.0f) : true;
+            // Rank-2 second axis: absent means linked to the first axis (identical to set_cvec_scale).
+            float req_cvec_scale2 = 0.0f;
+            if (cvec_loaded && !cvec_kill) {
+                if (req_cvec == 0) req_cvec_scale2 = 0.0f;
+                else if (spec.cvec_scale2_set) req_cvec_scale2 = std::isfinite(spec.cvec_scale2) ? spec.cvec_scale2 : 0.0f;
+                else req_cvec_scale2 = req_cvec_scale;
+            }
+            const bool want_cvec = cvec_loaded ? (req_cvec_scale != 0.0f || req_cvec_scale2 != 0.0f) : true;
             const float want_cvec_scale = cvec_loaded ? req_cvec_scale : 1.0f;
+            const float want_cvec_scale2 = cvec_loaded ? req_cvec_scale2 : 1.0f;
             const bool cvec_exact_match = (want_cvec == cvec_cached) &&
-                (!cvec_loaded || std::fabs(want_cvec_scale - cvec_scale_cached) <= 1e-6f);
-            const bool cvec_std_scale = !cvec_loaded || !want_cvec || std::fabs(want_cvec_scale - 1.0f) <= 1e-6f;
+                (!cvec_loaded || (std::fabs(want_cvec_scale - cvec_scale_cached) <= 1e-6f &&
+                                  std::fabs(want_cvec_scale2 - cvec_scale2_cached) <= 1e-6f));
+            const bool cvec_std_scale = !cvec_loaded || !want_cvec ||
+                (std::fabs(want_cvec_scale - 1.0f) <= 1e-6f && std::fabs(want_cvec_scale2 - 1.0f) <= 1e-6f);
             // the last request's final commit may still run on the verifier's queue (set_commit_async): everything
             // below reads, restores or zeroes the session from other queues and the host
             if (!ver.wait_commit(err)) {
@@ -723,6 +734,7 @@ inline int handle_gen_request(BindT& b) {
                     if ((int64_t) c.ids.size() == parked.tokens) { live = c.ids; live_imgs = c.imgs; }
                 cvec_cached = donor->cvec;
                 cvec_scale_cached = donor->cvec ? 1.0f : 0.0f;
+                cvec_scale2_cached = donor->cvec ? 1.0f : 0.0f;
                 resume = parked.tokens;
                 from_live = false;
                 conversations.count_borrow();
@@ -762,6 +774,7 @@ inline int handle_gen_request(BindT& b) {
                 checks = std::move(incoming->checkpoints);
                 cvec_cached = incoming->cvec;
                 cvec_scale_cached = incoming->cvec ? 1.0f : 0.0f;
+                cvec_scale2_cached = incoming->cvec ? 1.0f : 0.0f;
                 resume = in_tokens;
                 from_live = in_live;
                 // (a layer split captures in full: its K/V is copied from several devices)
@@ -774,17 +787,20 @@ inline int handle_gen_request(BindT& b) {
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
             }
-            if (want_cvec != cvec_cached || (cvec_loaded && std::fabs(want_cvec_scale - cvec_scale_cached) > 1e-6f)) {
+            if (want_cvec != cvec_cached || (cvec_loaded && (std::fabs(want_cvec_scale - cvec_scale_cached) > 1e-6f ||
+                                                              std::fabs(want_cvec_scale2 - cvec_scale2_cached) > 1e-6f))) {
                 live_ok = false;
                 checks.clear();
                 cvec_cached = want_cvec;
                 cvec_scale_cached = want_cvec_scale;
+                cvec_scale2_cached = want_cvec_scale2;
             }
             if (cvec_loaded) {
                 if (h_rt_ctl != nullptr) {
-                    archi_own::rt_ctl::set_cvec_scale(h_rt_ctl, want_cvec_scale, O::cvec().mode == 1);
+                    archi_own::rt_ctl::set_cvec_scales(h_rt_ctl, want_cvec_scale, want_cvec_scale2, O::cvec().mode == 1);
                 }
                 O::cvec_set_scale(want_cvec_scale);
+                O::cvec_set_scale2(want_cvec_scale2);
             }
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new

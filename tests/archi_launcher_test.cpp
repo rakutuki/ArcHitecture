@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -2295,7 +2296,7 @@ void test_wave9_selfcalib_cvec_metadata_and_argv() {
         CHECK(resolved.filename() == tc.want_exe);
     }
 
-    // UMA single-objective (--max-pairs 16, --max-anchors 10, --probe-tokens 1, --expert-cache 1500)
+    // UMA single-objective (--max-pairs 12, --max-anchors 10, --probe-tokens 1, --expert-cache 1024)
     {
         CvecCalibParams p;
         p.python_exe = L"C:\\py\\python.exe";
@@ -2309,24 +2310,30 @@ void test_wave9_selfcalib_cvec_metadata_and_argv() {
         const std::wstring cmd = join_win_cmdline(build_cvec_calibrate_argv(p));
         CHECK(cmd.find(L"architec-q4.exe") != std::wstring::npos);
         CHECK(cmd.find(L"--probe-tokens 1") != std::wstring::npos);
-        CHECK(cmd.find(L"--max-pairs 16") != std::wstring::npos);
+        CHECK(cmd.find(L"--max-pairs 12") != std::wstring::npos);
         CHECK(cmd.find(L"--max-anchors 10") != std::wstring::npos);
-        CHECK(cmd.find(L"--tap-chunk-tokens 740") != std::wstring::npos);
+        CHECK(cmd.find(L"--tap-chunk-tokens 560") != std::wstring::npos);
         CHECK(cmd.find(L"--smoke-max-new 16") != std::wstring::npos);
         CHECK(cmd.find(L"--extra-arg=--expert-cache") != std::wstring::npos);
-        CHECK(cmd.find(L"--extra-arg=1500") != std::wstring::npos);
+        CHECK(cmd.find(L"--extra-arg=1024") != std::wstring::npos);
         CHECK(cmd.find(L"--extra-arg=--ple-io") != std::wstring::npos);
 
         // UMA ja_natural & composite keep total token budget balanced for 3 chunks (<= 90 s & >= 3.0 GiB)
         p.preset = "ja_natural";
         const std::wstring cmd_ja = join_win_cmdline(build_cvec_calibrate_argv(p));
         CHECK(cmd_ja.find(L"--preset ja_natural") != std::wstring::npos);
-        CHECK(cmd_ja.find(L"--max-pairs 14") != std::wstring::npos);
+        CHECK(cmd_ja.find(L"--max-pairs 12") != std::wstring::npos);
+        CHECK(cmd_ja.find(L"--max-anchors 10") != std::wstring::npos);
+        CHECK(cmd_ja.find(L"--tap-chunk-tokens 560") != std::wstring::npos);
+        CHECK(cmd_ja.find(L"--probe-tokens 1") != std::wstring::npos);
 
         p.preset = "composite";
         const std::wstring cmd_comp = join_win_cmdline(build_cvec_calibrate_argv(p));
         CHECK(cmd_comp.find(L"--preset composite") != std::wstring::npos);
-        CHECK(cmd_comp.find(L"--max-pairs 7") != std::wstring::npos);
+        CHECK(cmd_comp.find(L"--max-pairs 6") != std::wstring::npos);
+        CHECK(cmd_comp.find(L"--max-anchors 10") != std::wstring::npos);
+        CHECK(cmd_comp.find(L"--tap-chunk-tokens 560") != std::wstring::npos);
+        CHECK(cmd_comp.find(L"--probe-tokens 1") != std::wstring::npos);
 
         // dGPU full budget (no --max-pairs, --max-anchors 40, --probe-tokens 4, --expert-cache auto)
         p.is_igpu_uma = false;
@@ -2372,6 +2379,166 @@ void test_wave9_selfcalib_cvec_metadata_and_argv() {
     fs::remove_all(tmp, ec);
 }
 
+void write_synth_rank2_gguf(const fs::path& out_path,
+                            const std::vector<std::tuple<std::string, std::vector<uint64_t>>>& tensors,
+                            bool with_meta,
+                            bool with_ratio) {
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    auto wr_u32 = [&](uint32_t v) {
+        uint8_t b[4] = {uint8_t(v & 0xff), uint8_t((v >> 8) & 0xff), uint8_t((v >> 16) & 0xff), uint8_t((v >> 24) & 0xff)};
+        ofs.write(reinterpret_cast<const char*>(b), 4);
+    };
+    auto wr_u64 = [&](uint64_t v) {
+        uint8_t b[8];
+        for (int i = 0; i < 8; ++i) b[i] = uint8_t((v >> (i * 8)) & 0xff);
+        ofs.write(reinterpret_cast<const char*>(b), 8);
+    };
+    auto wr_f32 = [&](float f) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        wr_u32(bits);
+    };
+    auto wr_str = [&](const std::string& t) {
+        wr_u64(t.size());
+        if (!t.empty()) ofs.write(t.data(), static_cast<std::streamsize>(t.size()));
+    };
+    uint64_t n_kv = 1;
+    if (with_meta) n_kv += 6 + (with_ratio ? 1 : 0);
+    ofs.write("GGUF", 4);
+    wr_u32(3);
+    wr_u64(tensors.size());
+    wr_u64(n_kv);
+    wr_str("general.architecture"); wr_u32(8); wr_str("controlvector");
+    if (with_meta) {
+        wr_str("controlvector.layer_start"); wr_u32(4); wr_u32(8);
+        wr_str("controlvector.layer_end"); wr_u32(4); wr_u32(33);
+        wr_str("controlvector.rank"); wr_u32(4); wr_u32(2);
+        wr_str("controlvector.recommended_scale"); wr_u32(6); wr_f32(1.25f);
+        wr_str("controlvector.recommended_scale2"); wr_u32(6); wr_f32(1.0625f);
+        if (with_ratio) { wr_str("controlvector.scale2_ratio"); wr_u32(6); wr_f32(0.85f); }
+        wr_str("controlvector.basis_type"); wr_u32(8); wr_str("dual_mode_gs");
+    }
+    uint64_t off = 0;
+    for (const auto& [name, dims] : tensors) {
+        wr_str(name);
+        wr_u32(static_cast<uint32_t>(dims.size()));
+        for (uint64_t d : dims) wr_u64(d);
+        wr_u32(0);
+        wr_u64(off);
+        off += 32;
+    }
+}
+
+void test_rank2_dual_mode_cvec_inspect_helpers_and_progress() {
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path() / L"archi_launcher_test_rank2";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // 1) Rank-2 GGUF header
+    {
+        std::vector<std::tuple<std::string, std::vector<uint64_t>>> t;
+        for (int l = 8; l <= 10; ++l) t.push_back({"direction." + std::to_string(l), {2048}});
+        for (int l = 8; l <= 10; ++l) t.push_back({"direction2." + std::to_string(l), {2048}});
+        const fs::path r2 = tmp / L"r2.gguf";
+        write_synth_rank2_gguf(r2, t, true, true);
+        const auto ins = inspect_cvec_gguf_header(r2);
+        CHECK(ins.ok);
+        CHECK(ins.rank == 2 && ins.meta_rank == 2);
+        CHECK(ins.n_directions == 3 && ins.n_directions2 == 3);
+        CHECK(ins.min_layer == 8 && ins.max_layer == 10 && ins.dim == 2048);
+        CHECK(ins.has_recommended_scale && std::fabs(ins.recommended_scale - 1.25) < 1e-9);
+        CHECK(ins.has_recommended_scale2 && std::fabs(ins.recommended_scale2 - 1.0625) < 1e-9);
+        CHECK(ins.has_scale2_ratio && std::fabs(ins.scale2_ratio - 0.85) < 1e-6);
+        CHECK(ins.basis_type == "dual_mode_gs");
+
+        // ratio auto-filled from recommended_scale2 / recommended_scale when absent
+        const fs::path r2b = tmp / L"r2_noratio.gguf";
+        write_synth_rank2_gguf(r2b, t, true, false);
+        const auto insb = inspect_cvec_gguf_header(r2b);
+        CHECK(insb.ok && insb.has_scale2_ratio && std::fabs(insb.scale2_ratio - 0.85) < 1e-6);
+
+        // direction2 dim mismatch / bad layer name / non-1D are rejected
+        auto bad = t;
+        bad.push_back({"direction2.11", {1024}});
+        write_synth_rank2_gguf(tmp / L"bad_dim.gguf", bad, false, false);
+        CHECK(!inspect_cvec_gguf_header(tmp / L"bad_dim.gguf").ok);
+        auto bad2 = t;
+        bad2.push_back({"direction2.x1", {2048}});
+        write_synth_rank2_gguf(tmp / L"bad_name.gguf", bad2, false, false);
+        CHECK(!inspect_cvec_gguf_header(tmp / L"bad_name.gguf").ok);
+        auto bad3 = t;
+        bad3.push_back({"direction2.12", {2, 1024}});
+        write_synth_rank2_gguf(tmp / L"bad_2d.gguf", bad3, false, false);
+        CHECK(!inspect_cvec_gguf_header(tmp / L"bad_2d.gguf").ok);
+
+        // Rank-1 backward compatibility
+        const fs::path r1 = tmp / L"r1.gguf";
+        write_synth_rank2_gguf(r1, {{"direction.4", {2560}}, {"direction.44", {2560}}}, false, false);
+        const auto ins1 = inspect_cvec_gguf_header(r1);
+        CHECK(ins1.ok && ins1.rank == 1 && ins1.n_directions2 == 0 && ins1.meta_rank == 1);
+        CHECK(!ins1.has_recommended_scale2 && !ins1.has_scale2_ratio && ins1.basis_type.empty());
+    }
+
+    // 2) Linked scale and status text
+    {
+        CHECK(std::fabs(compute_cvec_linked_scale2(1.25, 2, 0.85) - 1.0625) < 1e-9);
+        CHECK(std::fabs(compute_cvec_linked_scale2(0.75, 2, 0.85) - 0.6375) < 1e-9);
+        CHECK(compute_cvec_linked_scale2(1.25, 1, 0.85) == 0.0);
+        CHECK(compute_cvec_linked_scale2(std::nan(""), 2, 0.85) == 0.0);
+        CHECK(!std::signbit(compute_cvec_linked_scale2(-0.0, 2, 0.85)));
+        CHECK(format_cvec_rank2_status(1.25, 8, 33, 2, 0.85) == "Rank-2 Dual-Mode (L8..33, s1=1.25 / s2=1.06)");
+        CHECK(format_cvec_rank2_status(0.75, 8, 33, 2, 0.85) == "Rank-2 Dual-Mode (L8..33, s1=0.75 / s2=0.64)");
+        CHECK(format_cvec_rank2_status(1.25, 8, 33, 1, 0.85).empty());
+    }
+
+    // 3) Two-phase progress
+    {
+        int pct = -1;
+        std::string st;
+        CHECK(parse_cvec_calib_progress("[calib phase 1/2] Direct Mode Tap...", pct, &st) && pct == 2 && st == "phase1_direct");
+        CHECK(parse_cvec_calib_progress("[calib phase 2/2] Thinking Mode Tap...", pct, &st) && pct == 40 && st == "phase2_thinking");
+        CHECK(parse_cvec_calib_progress("[calib] Calibrating Rank-2 Subspace...", pct, &st) && pct == 78 && st == "rank2_subspace");
+        CHECK(parse_cvec_calib_progress("[calib done] OK range=8..33 layers=26 rank=2", pct, &st) && pct == 100 && st == "done");
+
+        int phase = 0;
+        int last = -1;
+        std::string label;
+        bool monotonic = true;
+        auto feed = [&](const std::string& line, int want_pct, const char* want_label) {
+            int pc = -1;
+            const bool ok = parse_cvec_calib_progress_dual(line, phase, pc, &st, &label);
+            if (!ok || pc < last) monotonic = false;
+            last = pc;
+            CHECK(ok && pc == want_pct);
+            CHECK(label == want_label);
+        };
+        feed("[calib phase 1/2] Direct Mode Tap...", 2, "Phase 1/2: Direct Mode Tap...");
+        CHECK(phase == 1);
+        feed("[calib 0/42] start", 2, "Phase 1/2: Direct Mode Tap...");
+        feed("[calib 21/42] sample", 2 + (21 * 36) / 42, "Phase 1/2: Direct Mode Tap...");
+        feed("[calib 42/42] done", 38, "Phase 1/2: Direct Mode Tap...");
+        feed("[calib phase 2/2] Thinking Mode Tap...", 40, "Phase 2/2: Thinking Mode Tap...");
+        CHECK(phase == 2);
+        feed("[calib 0/42] start", 40, "Phase 2/2: Thinking Mode Tap...");
+        feed("[calib 42/42] done", 76, "Phase 2/2: Thinking Mode Tap...");
+        feed("[calib] Calibrating Rank-2 Subspace...", 78, "Calibrating Rank-2 Subspace...");
+        feed("[calib anchor-off 16/40]", 78 + (16 * 14) / 40, "Calibrating Rank-2 Subspace...");
+        feed("[calib anchor-on 40/40]", 92, "Calibrating Rank-2 Subspace...");
+        feed("[calib] self-check running", 94, "Self-check...");
+        feed("[calib done] OK range=8..33 layers=26 rank=2", 100, "Done");
+        CHECK(monotonic);
+
+        // Single-mode (phase 0) keeps legacy tap scaling
+        int ph0 = 0, pc = -1;
+        CHECK(parse_cvec_calib_progress_dual("[calib 21/42] x", ph0, pc, &st, &label) && pc == 37 && label == "Tap..." && ph0 == 0);
+        CHECK(parse_cvec_calib_progress_dual("[calib over_refusal 20/40]", ph0, pc, &st, &label) && label == "Calibrating..." && pc >= 78 && pc <= 92);
+        CHECK(!parse_cvec_calib_progress_dual("[engine] noise", ph0, pc, &st, &label));
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     test_json_roundtrip_and_unknown_preservation();
     test_cli_generation_and_quoting();
@@ -2397,6 +2564,7 @@ int main() {
     test_v181_qwen4_companion_sync_and_active_bat_priority();
     test_aq1a_top_nsigma_and_relax_default();
     test_wave9_selfcalib_cvec_metadata_and_argv();
+    test_rank2_dual_mode_cvec_inspect_helpers_and_progress();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

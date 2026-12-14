@@ -319,6 +319,8 @@ public:
     void set_slot_rt_scales(int slot, float bias_scale, float ctx_bias_scale);
     /// Wave 3c + R2: per-slot Control Vector scale (written to host-mapped USM; isolated across parallel batch slots).
     void set_slot_cvec_scale(int slot, float scale);
+    /// Rank-2: per-slot first/second axis scales (the single-scale overload forwards (scale, scale)).
+    void set_slot_cvec_scales(int slot, float scale1, float scale2);
     /// Disarms slot's guard (flags and scales zero; the buffers stay for the next request).
     void clear_slot_lang_guard(int slot);
     /// Slot's last tokens (oldest first, at most 256 kept) for its repetition / frequency / presence penalties; count 0 clears.

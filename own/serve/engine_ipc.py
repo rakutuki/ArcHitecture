@@ -166,6 +166,9 @@ def sampling_keys(s):
     cvs = s.get("cvec_scale")
     if cvs is not None:
         k.append("cvec_scale=%g" % float(cvs))
+    cvs2 = s.get("cvec_scale2")
+    if cvs2 is not None:
+        k.append("cvec_scale2=%g" % float(cvs2))
     return (" " + " ".join(k)) if k else ""
 
 
