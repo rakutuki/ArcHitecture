@@ -1897,7 +1897,7 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                     const char* e = archi::env::get("ARCHI_CVEC_FUSE");
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
-                const bool steered = half == 1 && O::k_cvec().covers(l);
+                const bool steered = half == 1 && !archi_own::cvec_tap_b70::tap_mode_active() && O::k_cvec().covers(l);
                 const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) && (!steered || cvec_fuse);
                 const core_WeightRef* wnn = nullptr;
                 if (fuse) {

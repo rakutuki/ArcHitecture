@@ -239,6 +239,12 @@ inline bool apply_tap_mode_options(Opts& o, bool& have_tokens, std::string& err,
         err = "architec generate: --cvec-tap-in/--cvec-tap-out cannot be combined with --control-vector";
         return false;
     }
+    if constexpr (requires { o.cvec_scale2_set; }) {
+        if (o.cvec_scale2_set) {
+            err = "architec generate: --cvec-tap-in/--cvec-tap-out cannot be combined with --cvec-scale2";
+            return false;
+        }
+    }
     if (!have_tokens) {
         o.tokens = {248045};
         o.max_new = 1;

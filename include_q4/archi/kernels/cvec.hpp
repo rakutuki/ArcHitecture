@@ -17,9 +17,13 @@ struct Cvec {
     const float* s = nullptr;
     const int* on = nullptr;
     const float* req_scale = nullptr;
+    const float* dir2 = nullptr;
+    const float* s2 = nullptr;
+    const float* req_scale2 = nullptr;
     int mode = 0;
     int first = 0, last = -1;
     int64_t n_embd = 0, hc = 0;
+    int rank = 1;
     bool loaded() const { return dir != nullptr; }
 
     bool covers(int64_t l) const { return loaded() && l >= first && l <= last && l < (int64_t) steered.size() && steered[(size_t) l]; }
@@ -33,11 +37,17 @@ struct CvecTables {
     const float* s = nullptr;
     const int* on = nullptr;
     const float* req_scale = nullptr;
+    const float* dir2 = nullptr;
+    const float* s2 = nullptr;
+    const float* req_scale2 = nullptr;
 };
 CvecTables cvec_tables();
 
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
                  int64_t n_embd, int64_t hc, std::string& err);
+bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s,
+                 const std::vector<float>& dir2, const std::vector<float>& s2,
+                 int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err);
 
 bool cvec_replicate(std::string& err);
 
@@ -45,7 +55,10 @@ void cvec_set_enabled(bool on);
 bool cvec_enabled();
 void cvec_set_scale(float scale);
 float cvec_scale();
+void cvec_set_scale2(float scale2);
+float cvec_scale2();
 void cvec_bind_scale_ptr(float* dev_scale_ptr);
+void cvec_bind_scale2_ptr(float* dev_scale2_ptr);
 
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream);

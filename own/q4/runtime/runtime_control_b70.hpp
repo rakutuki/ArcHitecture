@@ -29,7 +29,8 @@ struct alignas(64) RuntimeControlState {
     uint32_t flags        = 0u;    // kFlag* bitmask
     uint32_t generation   = 0u;    // monotonic update counter
     float    ctx_bias_scale = 0.0f;  // Wave 3b-2: context-dependent penalty (e.g. -3.0f / -4.5f), 0.0f when inactive
-    float    reserved[11]   = {};    // reserved for future runtime control extensions
+    float    cvec_scale2    = 0.0f;  // Wave 10: Rank-2 2nd-axis continuous scale (host-mapped USM)
+    float    reserved[10]   = {};    // reserved for future runtime control extensions
 };
 
 static_assert(sizeof(RuntimeControlState) == 64, "RuntimeControlState must be 64 bytes");
@@ -102,8 +103,21 @@ inline void set_ctx_bias_scale(RuntimeControlState* st, float scale) {
 inline void set_cvec_scale(RuntimeControlState* st, float scale, bool mode_add = false) {
     if (st == nullptr) return;
     st->cvec_scale = scale;
+    st->cvec_scale2 = scale;
     if (scale != 0.0f) st->flags |= kFlagCvecActive;
     else               st->flags &= ~kFlagCvecActive;
+    if (mode_add) st->flags |= kFlagCvecModeAdd;
+    else          st->flags &= ~kFlagCvecModeAdd;
+    ++st->generation;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+inline void set_cvec_scales(RuntimeControlState* st, float scale1, float scale2, bool mode_add = false) {
+    if (st == nullptr) return;
+    st->cvec_scale = scale1;
+    st->cvec_scale2 = scale2;
+    if (scale1 != 0.0f || scale2 != 0.0f) st->flags |= kFlagCvecActive;
+    else                                   st->flags &= ~kFlagCvecActive;
     if (mode_add) st->flags |= kFlagCvecModeAdd;
     else          st->flags &= ~kFlagCvecModeAdd;
     ++st->generation;

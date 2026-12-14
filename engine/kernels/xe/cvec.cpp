@@ -22,17 +22,26 @@ struct XeOps {
 Cvec g_cvec;
 }
 const Cvec& cvec() { return g_cvec; }
-CvecTables cvec_tables() { XeOps ops; const auto t = ox::tables(ops); return CvecTables{t.dir, t.s, t.on, t.req_scale}; }
+CvecTables cvec_tables() { XeOps ops; const auto t = ox::tables(ops); return CvecTables{t.dir, t.s, t.on, t.req_scale, t.dir2, t.s2, t.req_scale2}; }
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
     XeOps ops;
     return ox::upload(ops, g_cvec, dir, s, mode, first, last, n_embd, hc, err);
+}
+bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s,
+                 const std::vector<float>& dir2, const std::vector<float>& s2,
+                 int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
+    XeOps ops;
+    return ox::upload(ops, g_cvec, dir, s, dir2, s2, mode, first, last, n_embd, hc, err);
 }
 bool cvec_replicate(std::string& err) { XeOps ops; return ox::replicate(ops, err); }
 void cvec_set_enabled(bool on) { XeOps ops; ox::set_enabled(ops, on); }
 bool cvec_enabled() { return ox::enabled(); }
 void cvec_set_scale(float scale) { XeOps ops; ox::set_scale(ops, scale); }
 float cvec_scale() { return ox::scale(); }
+void cvec_set_scale2(float scale2) { XeOps ops; ox::set_scale2(ops, scale2); }
+float cvec_scale2() { return ox::scale2(); }
 void cvec_bind_scale_ptr(float* dev_scale_ptr) { XeOps ops; ox::bind_scale_ptr(ops, dev_scale_ptr); ox::fill_view(g_cvec); }
+void cvec_bind_scale2_ptr(float* dev_scale2_ptr) { XeOps ops; ox::bind_scale2_ptr(ops, dev_scale2_ptr); ox::fill_view(g_cvec); }
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj, int64_t inj_ld, bool write, void* stream) {
     XeOps ops;
     ox::apply(ops, R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, stream);

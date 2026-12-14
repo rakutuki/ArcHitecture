@@ -476,6 +476,9 @@ inline int run_serve_mode(B& b) {
             const typename O::OnDeviceT on_c(hist_dev);
             archi_own::rt_ctl::set_cvec_scale(h_rt_ctl, 1.0f, O::cvec().mode == 1);
             O::cvec_bind_scale_ptr(&m_rt_ctl->cvec_scale);
+            if constexpr (requires { O::cvec_bind_scale2_ptr(&m_rt_ctl->cvec_scale2); }) {
+                O::cvec_bind_scale2_ptr(&m_rt_ctl->cvec_scale2);
+            }
         }
         typename O::VerifierT ver;
         typename O::VerifyHitsT vh;

@@ -202,6 +202,12 @@ inline archi_own::kv_grow_b70::ControlVecFileOps make_control_vec_file_ops() {
         *out = m->s;
         return true;
     };
+    ops.get_meta_num = [](void* h, const char* key, double* out, void*) -> bool {
+        const auto* m = static_cast<GgufFile*>(h)->get(key);
+        if (m == nullptr || !m->is_num()) return false;
+        *out = m->num();
+        return true;
+    };
     ops.tensor_count = [](void* h, void*) -> int64_t {
         return static_cast<int64_t>(static_cast<GgufFile*>(h)->tensors().size());
     };

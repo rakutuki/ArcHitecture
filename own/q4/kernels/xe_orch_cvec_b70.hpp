@@ -35,6 +35,13 @@ inline bool upload(Ops& ops, const std::vector<float>& dir, const std::vector<fl
 }
 
 template <class Ops>
+inline bool upload(Ops& ops, const std::vector<float>& dir, const std::vector<float>& s,
+                   const std::vector<float>& dir2, const std::vector<float>& s2,
+                   int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
+    return own_cv::upload(g_state, ops, dir, s, dir2, s2, mode, first, last, n_embd, hc, err);
+}
+
+template <class Ops>
 inline bool replicate(Ops& ops, std::string& err) { return own_cv::replicate(g_state, ops, err); }
 
 template <class Ops>
@@ -44,10 +51,18 @@ template <class Ops>
 inline void set_scale(Ops& ops, float scale) { own_cv::set_scale(g_state, ops, scale); }
 
 template <class Ops>
+inline void set_scale2(Ops& ops, float scale2) { own_cv::set_scale2(g_state, ops, scale2); }
+
+template <class Ops>
 inline void bind_scale_ptr(Ops& ops, float* dev_scale_ptr) { own_cv::bind_scale_ptr(g_state, ops, dev_scale_ptr); }
+
+template <class Ops>
+inline void bind_scale2_ptr(Ops& ops, float* dev_scale2_ptr) { own_cv::bind_scale2_ptr(g_state, ops, dev_scale2_ptr); }
 
 inline bool enabled() { return g_state.enabled(); }
 inline float scale() { return g_state.scale(); }
+inline float scale2() { return g_state.scale2(); }
+inline int rank() { return g_state.rank(); }
 
 /// The public view (the engine's Cvec) of the state: the uploading device's pointers and the loader's meta.
 template <class V>
@@ -57,6 +72,10 @@ inline void fill_view(V& v) {
     v.s = m.home.s;
     v.on = m.home.on;
     v.req_scale = m.home.req_scale;
+    if constexpr (requires { v.dir2; }) v.dir2 = m.home.dir2;
+    if constexpr (requires { v.s2; }) v.s2 = m.home.s2;
+    if constexpr (requires { v.req_scale2; }) v.req_scale2 = m.home.req_scale2;
+    if constexpr (requires { v.rank; }) v.rank = m.rank;
     v.mode = m.mode;
     v.first = m.first;
     v.last = m.last;
@@ -90,6 +109,15 @@ template <class Ops, class V>
 inline bool upload(Ops& ops, V& view, const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
                    int64_t n_embd, int64_t hc, std::string& err) {
     if (!upload(ops, dir, s, mode, first, last, n_embd, hc, err)) return false;
+    fill_view(view);
+    return true;
+}
+
+template <class Ops, class V>
+inline bool upload(Ops& ops, V& view, const std::vector<float>& dir, const std::vector<float>& s,
+                   const std::vector<float>& dir2, const std::vector<float>& s2,
+                   int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
+    if (!upload(ops, dir, s, dir2, s2, mode, first, last, n_embd, hc, err)) return false;
     fill_view(view);
     return true;
 }

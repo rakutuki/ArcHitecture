@@ -417,6 +417,8 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    float cvec_scale2 = 0.0f;              ///< Wave 10: --cvec-scale2 <f32> (Rank-2 2nd axis scale override)
+    bool cvec_scale2_set = false;          ///< true when --cvec-scale2 was explicitly passed on CLI
     /// Wave 9 Stage W9-1a: self-calibrated control-vector prefill residual tap batch mode (ACVI in -> ACVT out).
     std::string cvec_tap_in;               ///< --cvec-tap-in PATH (ACVI tokenized prompt batch)
     std::string cvec_tap_out;              ///< --cvec-tap-out PATH (ACVT layer residual + probe output)
@@ -577,6 +579,7 @@ inline void print_usage(std::FILE* out = stderr) {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|shared|single:L  per-layer directions (default), shared first layer, or layer L\n"
+                 "  --cvec-scale2 S      Wave 10: Rank-2 2nd-axis scale (default: scale * scale2_ratio for project, 0 for add)\n"
                  "  --cvec-tap-in FILE   Wave 9: batch residual tap mode input (ACVI tokenized prompts; requires --cvec-tap-out)\n"
                  "  --cvec-tap-out FILE  Wave 9: batch residual tap mode output (ACVT per-layer last-token residuals + probe)\n"
                  "  --loop-adapter PATH  Adaptive Looped Core (L12..27): loop_sidecar.safetensors or its directory\n"
@@ -1150,6 +1153,16 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             else if (d == "shared") o.cvec_single = -2;
             else if (d.rfind("single:", 0) == 0) o.cvec_single = (int) std::strtol(d.c_str() + 7, nullptr, 10);
             else return fail("--cvec-dir: per-layer, shared, or single:L, got '" + d + "'");
+        }
+        else if (a == "--cvec-scale2") {
+            const std::string s = next("--cvec-scale2");
+            if (missing) return missing_error();
+            char* end = nullptr;
+            const float v = std::strtof(s.c_str(), &end);
+            if (end == s.c_str() || *end != '\0' || !std::isfinite(v))
+                return fail("--cvec-scale2: finite float expected, got '" + s + "'");
+            o.cvec_scale2 = v;
+            o.cvec_scale2_set = true;
         }
         else if (a == "--loop-adapter") {
             o.loop_adapter = next("--loop-adapter");

@@ -56,6 +56,10 @@ struct Tables {
     float* s = nullptr;
     int* on = nullptr;
     float* req_scale = nullptr;   // Phase 27 (R2): per-request continuous scale (device or host-mapped USM)
+    // Wave 10: optional Rank-2 second orthonormal basis (nullptr => Rank-1 fast path, 0-ULP identical to v1.10.0)
+    float* dir2 = nullptr;
+    float* s2 = nullptr;
+    float* req_scale2 = nullptr;
 };
 
 // the fused hyper-connection read's gate (fused_gr), so a write done here is bitwise the one it would have folded
@@ -145,14 +149,235 @@ inline sycl::event apply_2560_sg32(sycl::queue& q, float* R, int64_t layer, int6
     });
 }
 
+/// Wave 10: single-pass fused Rank-2 fast path for B70 target geometry (n == 2560, 16-byte aligned).
+/// Accumulates dot1 = h . v1 and dot2 = h . v2 in registers within one kernel launch (0 extra launches, 0 SLM).
+inline sycl::event apply_2560_sg32_rank2(sycl::queue& q, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo,
+                                         int64_t bo_ld, const float* inj, int64_t inj_ld, bool write, const Tables& t,
+                                         int mode, int hc) {
+    constexpr int kN = 2560;
+    constexpr int kVec = kN / (4 * kWarp);   // 20 float4 per lane
+    const float* dir1 = t.dir + layer * kN;
+    const float* dir2 = t.dir2 + layer * kN;
+    const float* s1_l = t.s;
+    const float* s2_l = t.s2;
+    const int* on = t.on;
+    const float* req_scale = t.req_scale;
+    const float* req_scale2 = t.req_scale2;
+    const int wr = write ? 1 : 0;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>((size_t) (T * hc) * kWarp, kWarp),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t row = (int64_t) it.get_group(0);
+            const int64_t tok = row / hc;
+            const int c = (int) (row % hc);
+            const int lane = (int) it.get_local_id(0);
+            const float sv1 = s1_l[layer];
+            const float sv2 = s2_l[layer];
+            const float rs_mul1 = (req_scale != nullptr) ? *req_scale : 1.0f;
+            const float rs_mul2 = (req_scale2 != nullptr) ? *req_scale2 : rs_mul1;
+            const bool steer1 = (*on != 0) && (sv1 != 0.0f) && (rs_mul1 != 0.0f);
+            const bool steer2 = (*on != 0) && (sv2 != 0.0f) && (rs_mul2 != 0.0f);
+            if (!steer1 && !steer2 && !wr) return;
+
+            auto* r4 = reinterpret_cast<sycl::float4*>(R + tok * r_ld + (int64_t) c * kN);
+            const auto* v1_4 = reinterpret_cast<const sycl::float4*>(dir1);
+            const auto* v2_4 = reinterpret_cast<const sycl::float4*>(dir2);
+            const auto* b4 = wr ? reinterpret_cast<const sycl::float4*>(bo + tok * bo_ld) : nullptr;
+            const float w = wr ? 2.0f * sigmoidf_(inj[tok * inj_ld + c] / (float) hc) : 0.0f;
+
+            sycl::float4 x[kVec];
+            float dot1 = 0.0f;
+            float dot2 = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < kVec; ++k) {
+                const int idx = lane + k * kWarp;
+                sycl::float4 xv = r4[idx];
+                if (wr) {
+                    const sycl::float4 bv = b4[idx];
+                    xv.x() = sycl::fma(bv.x(), w, xv.x());
+                    xv.y() = sycl::fma(bv.y(), w, xv.y());
+                    xv.z() = sycl::fma(bv.z(), w, xv.z());
+                    xv.w() = sycl::fma(bv.w(), w, xv.w());
+                }
+                x[k] = xv;
+                if (mode == 0) {
+                    if (steer1) {
+                        const sycl::float4 u1 = v1_4[idx];
+                        dot1 = sycl::fma(xv.x(), u1.x(), dot1);
+                        dot1 = sycl::fma(xv.y(), u1.y(), dot1);
+                        dot1 = sycl::fma(xv.z(), u1.z(), dot1);
+                        dot1 = sycl::fma(xv.w(), u1.w(), dot1);
+                    }
+                    if (steer2) {
+                        const sycl::float4 u2 = v2_4[idx];
+                        dot2 = sycl::fma(xv.x(), u2.x(), dot2);
+                        dot2 = sycl::fma(xv.y(), u2.y(), dot2);
+                        dot2 = sycl::fma(xv.z(), u2.z(), dot2);
+                        dot2 = sycl::fma(xv.w(), u2.w(), dot2);
+                    }
+                }
+            }
+            if (mode == 0) {
+                if (steer1) {
+                    for (int o = 16; o > 0; o >>= 1) dot1 += sycl::permute_group_by_xor(sg, dot1, o);
+                    dot1 *= (sv1 * rs_mul1);
+                }
+                if (steer2) {
+                    for (int o = 16; o > 0; o >>= 1) dot2 += sycl::permute_group_by_xor(sg, dot2, o);
+                    dot2 *= (sv2 * rs_mul2);
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < kVec; ++k) {
+                const int idx = lane + k * kWarp;
+                sycl::float4 xv = x[k];
+                if (steer1) {
+                    const sycl::float4 u1 = v1_4[idx];
+                    if (mode == 0) {
+                        xv.x() = sycl::fma(-dot1, u1.x(), xv.x());
+                        xv.y() = sycl::fma(-dot1, u1.y(), xv.y());
+                        xv.z() = sycl::fma(-dot1, u1.z(), xv.z());
+                        xv.w() = sycl::fma(-dot1, u1.w(), xv.w());
+                    } else if (rs_mul1 == 1.0f) {
+                        xv.x() += u1.x(); xv.y() += u1.y(); xv.z() += u1.z(); xv.w() += u1.w();
+                    } else {
+                        xv.x() = sycl::fma(rs_mul1, u1.x(), xv.x());
+                        xv.y() = sycl::fma(rs_mul1, u1.y(), xv.y());
+                        xv.z() = sycl::fma(rs_mul1, u1.z(), xv.z());
+                        xv.w() = sycl::fma(rs_mul1, u1.w(), xv.w());
+                    }
+                }
+                if (steer2) {
+                    const sycl::float4 u2 = v2_4[idx];
+                    if (mode == 0) {
+                        xv.x() = sycl::fma(-dot2, u2.x(), xv.x());
+                        xv.y() = sycl::fma(-dot2, u2.y(), xv.y());
+                        xv.z() = sycl::fma(-dot2, u2.z(), xv.z());
+                        xv.w() = sycl::fma(-dot2, u2.w(), xv.w());
+                    } else if (rs_mul2 == 1.0f) {
+                        xv.x() += u2.x(); xv.y() += u2.y(); xv.z() += u2.z(); xv.w() += u2.w();
+                    } else {
+                        xv.x() = sycl::fma(rs_mul2, u2.x(), xv.x());
+                        xv.y() = sycl::fma(rs_mul2, u2.y(), xv.y());
+                        xv.z() = sycl::fma(rs_mul2, u2.z(), xv.z());
+                        xv.w() = sycl::fma(rs_mul2, u2.w(), xv.w());
+                    }
+                }
+                r4[idx] = xv;
+            }
+        });
+    });
+}
+
+/// Wave 10: single-pass fused Rank-2 generic path (arbitrary n <= 4096, 2 barriers shared by dot1 and dot2).
+inline sycl::event apply_rank2(sycl::queue& q, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld,
+                               const float* inj, int64_t inj_ld, bool write, const Tables& t, int mode, int n, int hc) {
+    const float* dir1 = t.dir;
+    const float* dir2 = t.dir2;
+    const float* s1_l = t.s;
+    const float* s2_l = t.s2;
+    const int* on = t.on;
+    const float* req_scale = t.req_scale;
+    const float* req_scale2 = t.req_scale2;
+    const int wr = write ? 1 : 0;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> part(sycl::range<1>(2 * (kThreads / kWarp)), h);
+        h.parallel_for(sycl::nd_range<2>({(size_t) T, (size_t) hc * kThreads}, {1, kThreads}),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int c = (int) it.get_group(1);
+            const int64_t tok = (int64_t) it.get_group(0);
+            const int tid = (int) it.get_local_id(1);
+            float* r = R + tok * r_ld + (int64_t) c * n;
+            const float sv1 = s1_l[layer];
+            const float sv2 = s2_l[layer];
+            const float rs_mul1 = (req_scale != nullptr) ? *req_scale : 1.0f;
+            const float rs_mul2 = (req_scale2 != nullptr) ? *req_scale2 : rs_mul1;
+            const bool steer1 = (*on != 0) && (sv1 != 0.0f) && (rs_mul1 != 0.0f);
+            const bool steer2 = (*on != 0) && (sv2 != 0.0f) && (rs_mul2 != 0.0f);
+            if (!steer1 && !steer2 && !wr) return;
+            const float* v1 = dir1 + layer * n;
+            const float* v2 = dir2 + layer * n;
+            const float w = wr ? 2.0f * sigmoidf_(inj[tok * inj_ld + c] / (float) hc) : 0.0f;
+            const float* b = wr ? bo + tok * bo_ld : nullptr;
+            float x[kMaxK];
+            float dot1 = 0.0f;
+            float dot2 = 0.0f;
+            for (int k = 0; k < kMaxK; ++k) {
+                const int d = tid + k * kThreads;
+                if (d < n) {
+                    float xv = r[d];
+                    if (wr) xv = sycl::fma(b[d], w, xv);
+                    x[k] = xv;
+                    if (mode == 0) {
+                        if (steer1) dot1 = sycl::fma(xv, v1[d], dot1);
+                        if (steer2) dot2 = sycl::fma(xv, v2[d], dot2);
+                    }
+                }
+            }
+            if (mode == 0 && (steer1 || steer2)) {
+                constexpr int kWarps = kThreads / kWarp;
+                if (steer1) {
+                    for (int o = 16; o > 0; o >>= 1) dot1 += sycl::permute_group_by_xor(sg, dot1, o);
+                    if ((tid & 31) == 0) part[tid >> 5] = dot1;
+                }
+                if (steer2) {
+                    for (int o = 16; o > 0; o >>= 1) dot2 += sycl::permute_group_by_xor(sg, dot2, o);
+                    if ((tid & 31) == 0) part[kWarps + (tid >> 5)] = dot2;
+                }
+                sycl::group_barrier(it.get_group());
+                if (tid < 32) {
+                    if (steer1) {
+                        float p1 = tid < kWarps ? part[tid] : 0.0f;
+                        for (int o = 16; o > 0; o >>= 1) p1 += sycl::permute_group_by_xor(sg, p1, o);
+                        if (tid == 0) part[0] = p1;
+                    }
+                    if (steer2) {
+                        float p2 = tid < kWarps ? part[kWarps + tid] : 0.0f;
+                        for (int o = 16; o > 0; o >>= 1) p2 += sycl::permute_group_by_xor(sg, p2, o);
+                        if (tid == 0) part[kWarps] = p2;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (steer1) dot1 = part[0] * (sv1 * rs_mul1);
+                if (steer2) dot2 = part[kWarps] * (sv2 * rs_mul2);
+            }
+            for (int k = 0; k < kMaxK; ++k) {
+                const int d = tid + k * kThreads;
+                if (d < n) {
+                    float xv = x[k];
+                    if (steer1) {
+                        xv = mode == 0 ? sycl::fma(-dot1, v1[d], xv)
+                                       : (rs_mul1 == 1.0f ? (xv + v1[d]) : sycl::fma(rs_mul1, v1[d], xv));
+                    }
+                    if (steer2) {
+                        xv = mode == 0 ? sycl::fma(-dot2, v2[d], xv)
+                                       : (rs_mul2 == 1.0f ? (xv + v2[d]) : sycl::fma(rs_mul2, v2[d], xv));
+                    }
+                    r[d] = xv;
+                }
+            }
+        });
+    });
+}
+
 /// Layer `layer`'s vector on T tokens' residual stacks (`R + t * r_ld`, hc streams of n).  `t` is the calling device's tables.
 inline sycl::event apply(sycl::queue& q, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld,
                          const float* inj, int64_t inj_ld, bool write, const Tables& t, int mode, int n, int hc) {
+    const bool rank2 = (t.dir2 != nullptr && t.s2 != nullptr);
     const bool aligned_2560 =
         (n == 2560) && ((r_ld & 3) == 0) &&
         ((reinterpret_cast<uintptr_t>(R) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(t.dir) & 15u) == 0u) &&
+        (!rank2 || ((reinterpret_cast<uintptr_t>(t.dir2) & 15u) == 0u)) &&
         (!write || (((bo_ld & 3) == 0) && ((reinterpret_cast<uintptr_t>(bo) & 15u) == 0u)));
+    if (rank2) {
+        if (aligned_2560) {
+            return apply_2560_sg32_rank2(q, R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, t, mode, hc);
+        }
+        return apply_rank2(q, R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, t, mode, n, hc);
+    }
     if (aligned_2560) {
         return apply_2560_sg32(q, R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, t, mode, hc);
     }
@@ -221,22 +446,29 @@ struct Meta {
     int mode = 0;                 // 0 = project, 1 = add
     int first = 0, last = -1;     // the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
-    std::vector<bool> steered;    // host copy of s_l != 0
+    int rank = 1;                 // Wave 10: 1 or 2
+    std::vector<bool> steered;    // host copy of (s_l != 0 || s2_l != 0)
     Tables home;                  // the tables of the device that uploaded
 };
 
 class State {
 public:
     bool loaded() const { return meta.home.dir != nullptr; }
-    bool enabled() const { return loaded() && on_host && scale_host != 0.0f; }
+    bool enabled() const { return loaded() && on_host && (scale_host != 0.0f || (rank() == 2 && scale2_host != 0.0f)); }
     float scale() const { return loaded() && on_host ? scale_host : 0.0f; }
+    float scale2() const { return loaded() && on_host ? scale2_host : 0.0f; }
+    int rank() const { return loaded() ? meta.rank : 0; }
 
     Meta meta;
     bool on_host = false;
     float scale_host = 1.0f;
+    float scale2_host = 1.0f;
     std::array<Tables, kMaxDevices> devs{};
     std::array<float*, kMaxDevices> owned_req_scale{};
+    std::array<float*, kMaxDevices> owned_req_scale2{};
+    std::array<bool, kMaxDevices> ext_scale2_explicit{};
     std::vector<float> dir_host, s_host;
+    std::vector<float> dir2_host, s2_host;
 };
 
 namespace detail {
@@ -252,7 +484,10 @@ inline void free_tables(State& st, Ops& ops) {
     for (int d = 0; d < kMaxDevices; ++d) {
         Tables& t = st.devs[(size_t) d];
         float*& owned_sc = st.owned_req_scale[(size_t) d];
-        if (t.dir == nullptr && t.s == nullptr && t.on == nullptr && owned_sc == nullptr) {
+        float*& owned_sc2 = st.owned_req_scale2[(size_t) d];
+        st.ext_scale2_explicit[(size_t) d] = false;
+        if (t.dir == nullptr && t.s == nullptr && t.on == nullptr && owned_sc == nullptr &&
+            t.dir2 == nullptr && t.s2 == nullptr && owned_sc2 == nullptr) {
             t = Tables{};
             continue;
         }
@@ -260,7 +495,11 @@ inline void free_tables(State& st, Ops& ops) {
         ops.free(d, t.s);
         ops.free(d, t.on);
         ops.free(d, owned_sc);
+        ops.free(d, t.dir2);
+        ops.free(d, t.s2);
+        ops.free(d, owned_sc2);
         owned_sc = nullptr;
+        owned_sc2 = nullptr;
         t = Tables{};
     }
 }
@@ -273,25 +512,44 @@ inline bool upload_here(State& st, Ops& ops, std::string& err) {
     auto& q = ops.queue(d);
     const int flag = st.on_host ? 1 : 0;
     const float sc = st.scale_host;
+    const float sc2 = st.scale2_host;
+    const bool has_r2 = !st.dir2_host.empty() && !st.s2_host.empty();
     t.dir = sycl::malloc_device<float>(st.dir_host.size(), q.get_device(), q.get_context());
     t.s = sycl::malloc_device<float>(st.s_host.size(), q.get_device(), q.get_context());
     t.on = sycl::malloc_device<int>(1, q.get_device(), q.get_context());
     t.req_scale = sycl::malloc_device<float>(1, q.get_device(), q.get_context());
-    if (!t.dir || !t.s || !t.on || !t.req_scale) {
+    if (has_r2) {
+        t.dir2 = sycl::malloc_device<float>(st.dir2_host.size(), q.get_device(), q.get_context());
+        t.s2 = sycl::malloc_device<float>(st.s2_host.size(), q.get_device(), q.get_context());
+        t.req_scale2 = sycl::malloc_device<float>(1, q.get_device(), q.get_context());
+    }
+    if (!t.dir || !t.s || !t.on || !t.req_scale || (has_r2 && (!t.dir2 || !t.s2 || !t.req_scale2))) {
         err = "control vector: device allocation failed";
         ops.free(d, t.dir);
         ops.free(d, t.s);
         ops.free(d, t.on);
         ops.free(d, t.req_scale);
+        ops.free(d, t.dir2);
+        ops.free(d, t.s2);
+        ops.free(d, t.req_scale2);
         t = Tables{};
         st.owned_req_scale[(size_t) d] = nullptr;
+        st.owned_req_scale2[(size_t) d] = nullptr;
+        st.ext_scale2_explicit[(size_t) d] = false;
         return false;
     }
     st.owned_req_scale[(size_t) d] = t.req_scale;
+    st.owned_req_scale2[(size_t) d] = t.req_scale2;
+    st.ext_scale2_explicit[(size_t) d] = false;
     q.memcpy(t.dir, st.dir_host.data(), st.dir_host.size() * sizeof(float));
     q.memcpy(t.s, st.s_host.data(), st.s_host.size() * sizeof(float));
     q.memcpy(t.on, &flag, sizeof(int));
     q.memcpy(t.req_scale, &sc, sizeof(float));
+    if (has_r2) {
+        q.memcpy(t.dir2, st.dir2_host.data(), st.dir2_host.size() * sizeof(float));
+        q.memcpy(t.s2, st.s2_host.data(), st.s2_host.size() * sizeof(float));
+        q.memcpy(t.req_scale2, &sc2, sizeof(float));
+    }
     ops.finish_queue(d, q);
     return true;
 }
@@ -307,17 +565,26 @@ inline Tables tables(State& st, Ops& ops) {
     return t;
 }
 
-/// Upload a vector built by the loader (`dir` n_layers * n_embd, `s` n_layers).  Starts ON.
+/// Upload a Rank-1 or Rank-2 vector built by the loader (`dir` n_layers * n_embd, `s` n_layers, optional `dir2`/`s2`). Starts ON.
 template <class Ops>
-inline bool upload(State& st, Ops& ops, const std::vector<float>& dir, const std::vector<float>& s, int mode, int first,
-                   int last, int64_t n_embd, int64_t hc, std::string& err) {
+inline bool upload(State& st, Ops& ops, const std::vector<float>& dir, const std::vector<float>& s,
+                   const std::vector<float>& dir2, const std::vector<float>& s2,
+                   int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
     if (n_embd < 1 || n_embd > (int64_t) kThreads * kMaxK) { err = "control vector: unsupported n_embd"; return false; }
     if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
+    const bool has_r2 = !dir2.empty() || !s2.empty();
+    if (has_r2 && (s2.size() != s.size() || dir2.size() != dir.size())) {
+        err = "control vector: bad rank-2 table sizes";
+        return false;
+    }
     detail::free_tables(st, ops);   // a new vector replaces the old one (free drains the queues first)
     st.dir_host = dir;
     st.s_host = s;
+    st.dir2_host = has_r2 ? dir2 : std::vector<float>{};
+    st.s2_host = has_r2 ? s2 : std::vector<float>{};
     st.on_host = true;
     st.scale_host = 1.0f;
+    st.scale2_host = 1.0f;
     if (!detail::upload_here(st, ops, err)) return false;
     const Tables& t = detail::here(st, ops.current_device());
     st.meta.home = t;
@@ -326,9 +593,18 @@ inline bool upload(State& st, Ops& ops, const std::vector<float>& dir, const std
     st.meta.last = last;
     st.meta.n_embd = n_embd;
     st.meta.hc = hc;
+    st.meta.rank = has_r2 ? 2 : 1;
     st.meta.steered.assign(s.size(), false);
-    for (size_t l = 0; l < s.size(); ++l) st.meta.steered[l] = s[l] != 0.0f;
+    for (size_t l = 0; l < s.size(); ++l) st.meta.steered[l] = (s[l] != 0.0f) || (has_r2 && s2[l] != 0.0f);
     return true;
+}
+
+/// Backward-compatible Rank-1 upload overload (`dir2 == nullptr` fast path).
+template <class Ops>
+inline bool upload(State& st, Ops& ops, const std::vector<float>& dir, const std::vector<float>& s, int mode, int first,
+                   int last, int64_t n_embd, int64_t hc, std::string& err) {
+    static const std::vector<float> kEmpty;
+    return upload(st, ops, dir, s, kEmpty, kEmpty, mode, first, last, n_embd, hc, err);
 }
 
 /// A layer split: put the loaded vector's tables on the CURRENT device too.
@@ -339,6 +615,7 @@ inline bool replicate(State& st, Ops& ops, std::string& err) {
 
 /// Bind an external device-visible 4-byte scale pointer (e.g. host-mapped RuntimeControlState::cvec_scale)
 /// for the current device BEFORE SYCL graph capture. Passing nullptr restores the owned device buffer.
+/// When Rank-2 is active and bind_scale2_ptr has not been explicitly bound, req_scale2 follows req_scale.
 template <class Ops>
 inline void bind_scale_ptr(State& st, Ops& ops, float* dev_scale_ptr) {
     if (!st.loaded()) return;
@@ -346,7 +623,34 @@ inline void bind_scale_ptr(State& st, Ops& ops, float* dev_scale_ptr) {
     Tables& t = detail::here(st, d);
     if (t.dir == nullptr) return;
     t.req_scale = (dev_scale_ptr != nullptr) ? dev_scale_ptr : st.owned_req_scale[(size_t) d];
-    if (st.meta.home.dir == t.dir) st.meta.home.req_scale = t.req_scale;
+    if (dev_scale_ptr == nullptr) {
+        st.ext_scale2_explicit[(size_t) d] = false;
+        t.req_scale2 = st.owned_req_scale2[(size_t) d];
+    } else if (t.dir2 != nullptr && !st.ext_scale2_explicit[(size_t) d]) {
+        t.req_scale2 = dev_scale_ptr;
+    }
+    if (st.meta.home.dir == t.dir) {
+        st.meta.home.req_scale = t.req_scale;
+        st.meta.home.req_scale2 = t.req_scale2;
+    }
+}
+
+/// Wave 10: bind an independent external 4-byte scale2 pointer (e.g. RuntimeControlState::cvec_scale2)
+/// BEFORE SYCL graph capture. Passing nullptr restores the owned device buffer (or follows req_scale).
+template <class Ops>
+inline void bind_scale2_ptr(State& st, Ops& ops, float* dev_scale2_ptr) {
+    if (!st.loaded()) return;
+    const int d = ops.current_device();
+    Tables& t = detail::here(st, d);
+    if (t.dir == nullptr) return;
+    if (dev_scale2_ptr != nullptr) {
+        t.req_scale2 = dev_scale2_ptr;
+        st.ext_scale2_explicit[(size_t) d] = true;
+    } else {
+        st.ext_scale2_explicit[(size_t) d] = false;
+        t.req_scale2 = st.owned_req_scale2[(size_t) d];
+    }
+    if (st.meta.home.dir == t.dir) st.meta.home.req_scale2 = t.req_scale2;
 }
 
 /// The per-request switch, on every device that holds the vector.
@@ -362,7 +666,7 @@ inline void set_enabled(State& st, Ops& ops, bool on) {
     st.on_host = on;
 }
 
-/// Phase 27 (R2): continuous per-request scale update. Devices bound to host-mapped RuntimeControlState::cvec_scale
+/// Phase 27 (R2) + Wave 10: continuous per-request scale update. Devices bound to host-mapped RuntimeControlState
 /// need zero GPU synchronization or memcpy (their `on` stays 1 and `rs_mul == 0.0f` disables steering).
 template <class Ops>
 inline void set_scale(State& st, Ops& ops, float scale) {
@@ -377,15 +681,44 @@ inline void set_scale(State& st, Ops& ops, float scale) {
         const int v = want_on ? 1 : 0;
         const bool need_on = (want_on != st.on_host);
         const bool need_sc = (scale != st.scale_host);
-        if (!need_on && !need_sc) continue;
+        const bool need_sc2 = (t.req_scale2 != nullptr && t.req_scale2 == st.owned_req_scale2[(size_t) d] && scale != st.scale2_host);
+        if (!need_on && !need_sc && !need_sc2) continue;
         ops.finish(d);
         if (need_on && t.on != nullptr)
             ops.wait(d, ops.queue(d).memcpy(t.on, &v, sizeof(int)), "cvec_set_scale_on");
         if (need_sc && t.req_scale != nullptr)
             ops.wait(d, ops.queue(d).memcpy(t.req_scale, &scale, sizeof(float)), "cvec_set_scale");
+        if (need_sc2)
+            ops.wait(d, ops.queue(d).memcpy(t.req_scale2, &scale, sizeof(float)), "cvec_set_scale2");
     }
     st.on_host = want_on;
     st.scale_host = scale;
+    st.scale2_host = scale;
+}
+
+/// Wave 10: independent 2nd-axis scale update (no-op on GPU when bound to host-mapped RuntimeControlState::cvec_scale2).
+template <class Ops>
+inline void set_scale2(State& st, Ops& ops, float scale2) {
+    if (!st.loaded()) return;
+    if (!std::isfinite(scale2)) scale2 = 0.0f;
+    const bool want_on = (st.scale_host != 0.0f || scale2 != 0.0f);
+    for (int d = 0; d < kMaxDevices; ++d) {
+        Tables& t = st.devs[(size_t) d];
+        if (t.dir == nullptr) continue;
+        const bool ext_bound2 = (t.req_scale2 != nullptr && t.req_scale2 != st.owned_req_scale2[(size_t) d]);
+        if (ext_bound2) continue;
+        const int v = want_on ? 1 : 0;
+        const bool need_on = (want_on != st.on_host);
+        const bool need_sc2 = (t.req_scale2 != nullptr && scale2 != st.scale2_host);
+        if (!need_on && !need_sc2) continue;
+        ops.finish(d);
+        if (need_on && t.on != nullptr)
+            ops.wait(d, ops.queue(d).memcpy(t.on, &v, sizeof(int)), "cvec_set_scale2_on");
+        if (need_sc2)
+            ops.wait(d, ops.queue(d).memcpy(t.req_scale2, &scale2, sizeof(float)), "cvec_set_scale2");
+    }
+    st.on_host = want_on;
+    st.scale2_host = scale2;
 }
 
 }  // namespace own::cvec_b70

@@ -13,7 +13,11 @@
 #include "archi/core/runtime.hpp"
 #include "archi/kernels/cvec.hpp"
 #include "kernels/cvec_b70.hpp"
+#include "kernels/prefill_elem_b70.hpp"
+#include "runtime/cli_options_b70.hpp"
+#include "runtime/cvec_tap_q4.hpp"
 #include "runtime/generate_helpers_b70.hpp"
+#include "runtime/runtime_control_b70.hpp"
 #include "weights/gguf_reader_b70.hpp"
 
 #include <cmath>
@@ -65,14 +69,29 @@ void append_str(std::vector<uint8_t>& b, const std::string& s) {
     b.insert(b.end(), s.begin(), s.end());
 }
 
+void append_f32(std::vector<uint8_t>& b, float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    append_u32(b, u);
+}
+
+struct GgufKvSpec {
+    std::string key;
+    uint32_t type = 8;   // 4 = UINT32, 6 = FLOAT32, 8 = STRING
+    uint32_t u32 = 0;
+    float f32 = 0.0f;
+    std::string str;
+};
+
 bool write_synthetic_cvec_gguf(const std::filesystem::path& path, const std::vector<GgufTensorSpec>& tensors,
-                               const std::string& arch = "controlvector", const std::string& hint = "qwen4exp") {
+                               const std::string& arch = "controlvector", const std::string& hint = "qwen4exp",
+                               const std::vector<GgufKvSpec>& extra_kvs = {}) {
     std::vector<uint8_t> buf;
     // GGUF v3 header
     buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
     append_u32(buf, 3u);
     append_u64(buf, static_cast<uint64_t>(tensors.size()));
-    append_u64(buf, 2u);   // general.architecture + controlvector.model_hint
+    append_u64(buf, 2u + static_cast<uint64_t>(extra_kvs.size()));
     // KV 1: general.architecture (string type = 8)
     append_str(buf, "general.architecture");
     append_u32(buf, 8u);
@@ -81,6 +100,13 @@ bool write_synthetic_cvec_gguf(const std::filesystem::path& path, const std::vec
     append_str(buf, "controlvector.model_hint");
     append_u32(buf, 8u);
     append_str(buf, hint);
+    for (const auto& kv : extra_kvs) {
+        append_str(buf, kv.key);
+        append_u32(buf, kv.type);
+        if (kv.type == 4u) append_u32(buf, kv.u32);
+        else if (kv.type == 6u) append_f32(buf, kv.f32);
+        else append_str(buf, kv.str);
+    }
     // Tensor headers (32-byte aligned offsets)
     uint64_t cur_off = 0;
     std::vector<uint64_t> offsets;
@@ -119,6 +145,12 @@ archi_own::kv_grow_b70::ControlVecFileOps make_test_file_ops() {
         const auto* m = static_cast<archi::weights::GgufFile*>(h)->get(key);
         if (m == nullptr) return false;
         *out = m->s;
+        return true;
+    };
+    ops.get_meta_num = [](void* h, const char* key, double* out, void*) -> bool {
+        const auto* m = static_cast<archi::weights::GgufFile*>(h)->get(key);
+        if (m == nullptr || !m->is_num()) return false;
+        *out = m->num();
         return true;
     };
     ops.tensor_count = [](void* h, void*) -> int64_t {
@@ -217,6 +249,90 @@ void test_cpu_guards_and_load() {
     err.clear();
     CHECK(!archi_own::generate_helpers_b70::validate_control_vector_inputs_q4({{g_badname.path.string(), 1.0f}}, kL, kN, 4, 36, err));
     CHECK(err.find("non-numeric") != std::string::npos);
+
+    // 6. Wave 10: Rank-2 GGUF v2 (L8..33, direction.{L} + direction2.{L} + 7 KVs) real GgufFile load & guards
+    TempFileGuard g_r2{tmp_dir / ("archi_q4_cvec_r2_" + tag + ".gguf")};
+    {
+        std::vector<GgufTensorSpec> ts;
+        for (int l = 8; l <= 33; ++l) {
+            std::vector<float> v1((size_t) kN), v2((size_t) kN);
+            double n1 = 0.0;
+            for (int i = 0; i < kN; ++i) {
+                v1[(size_t) i] = std::sin(0.011f * (float) (l * 17 + i));
+                n1 += (double) v1[(size_t) i] * (double) v1[(size_t) i];
+            }
+            n1 = std::sqrt(n1);
+            for (int i = 0; i < kN; ++i) v1[(size_t) i] = (float) (v1[(size_t) i] / n1);
+            for (int i = 0; i < kN; ++i) {
+                // Intentionally skewed by 0.35 * v1 so loader must re-orthogonalize in float64
+                v2[(size_t) i] = std::cos(0.019f * (float) (l * 23 + i)) + 0.35f * v1[(size_t) i];
+            }
+            ts.push_back({"direction." + std::to_string(l), {(uint64_t) kN}, 0u, std::move(v1)});
+            ts.push_back({"direction2." + std::to_string(l), {(uint64_t) kN}, 0u, std::move(v2)});
+        }
+        const std::vector<GgufKvSpec> kvs = {
+            {"controlvector.rank", 4u, 2u, 0.0f, ""},
+            {"controlvector.layer_start", 4u, 8u, 0.0f, ""},
+            {"controlvector.layer_end", 4u, 33u, 0.0f, ""},
+            {"controlvector.recommended_scale", 6u, 0u, 1.75f, ""},
+            {"controlvector.recommended_scale2", 6u, 0u, 1.50f, ""},
+            {"controlvector.scale2_ratio", 6u, 0u, 1.50f / 1.75f, ""},
+            {"controlvector.basis_type", 8u, 0u, 0.0f, "dual_mode_svd"},
+        };
+        CHECK(write_synthetic_cvec_gguf(g_r2.path, ts, "controlvector", "qwen4", kvs));
+    }
+    {
+        const std::vector<archi_own::kv_grow_b70::ControlVecSpec> r2_specs{{g_r2.path.string(), 1.75f}};
+        CHECK(archi_own::generate_helpers_b70::validate_control_vector_inputs_q4(r2_specs, kL, kN, -1, -1, err));
+        auto ops = make_test_file_ops();
+        archi_own::kv_grow_b70::ControlVecHostResult res;
+        CHECK(archi_own::kv_grow_b70::load_control_vectors_host(r2_specs, kL, kN, 0, -1, -1, -1, ops, res, err));
+        CHECK(res.rank == 2 && res.first == 8 && res.last == 33 && res.steered == 26 && res.steered_rank2 == 26);
+        CHECK(res.meta_rank == 2 && res.meta_layer_start == 8 && res.meta_layer_end == 33);
+        CHECK(res.basis_type == "dual_mode_svd");
+        CHECK(std::fabs(res.scales[8] - 1.75f) < 1e-5f && std::fabs(res.scales2[8] - 1.50f) < 1e-5f);
+        // Non-target layers L0..7, L34..39 must be inactive
+        for (int l = 0; l <= 7; ++l) CHECK(res.active[(size_t) l] == 0 && res.active2[(size_t) l] == 0);
+        for (int l = 34; l <= 39; ++l) CHECK(res.active[(size_t) l] == 0 && res.active2[(size_t) l] == 0);
+        // Verify float64 orthogonality across L8..33
+        for (int l = 8; l <= 33; ++l) {
+            double dot12 = 0.0, n2 = 0.0;
+            for (int i = 0; i < kN; ++i) {
+                dot12 += (double) res.dir[(size_t) (l * kN + i)] * (double) res.dir2[(size_t) (l * kN + i)];
+                n2 += (double) res.dir2[(size_t) (l * kN + i)] * (double) res.dir2[(size_t) (l * kN + i)];
+            }
+            CHECK(std::fabs(dot12) < 1e-6);
+            CHECK(std::fabs(std::sqrt(n2) - 1.0) < 1e-6);
+        }
+        // mode=add without --cvec-scale2 falls back to Rank-1
+        CHECK(archi_own::kv_grow_b70::load_control_vectors_host(r2_specs, kL, kN, 1, -1, -1, -1, ops, res, err, false, 0.0f));
+        CHECK(res.rank == 1 && res.dir2.empty());
+    }
+
+    // 7. direction2 bad shape / non-numeric suffix rejection & --cvec-tap-out exclusion
+    TempFileGuard g_bad_d2{tmp_dir / ("archi_q4_cvec_badd2_" + tag + ".gguf")};
+    {
+        std::vector<GgufTensorSpec> ts;
+        ts.push_back({"direction.8", {(uint64_t) kN}, 0u, std::vector<float>((size_t) kN, 0.1f)});
+        ts.push_back({"direction2.xyz", {(uint64_t) kN}, 0u, std::vector<float>((size_t) kN, 0.1f)});
+        CHECK(write_synthetic_cvec_gguf(g_bad_d2.path, ts));
+    }
+    err.clear();
+    CHECK(!archi_own::generate_helpers_b70::validate_control_vector_inputs_q4({{g_bad_d2.path.string(), 1.0f}}, kL, kN, 8, 33, err));
+    CHECK(err.find("non-numeric") != std::string::npos);
+    {
+        archi_own::cli::Options o;
+        o.cvec_tap_in = "in.acvi";
+        o.cvec_tap_out = "out.acvt";
+        o.cvec_files = {{g_r2.path.string(), 1.75f}};
+        bool ht = false;
+        std::string tap_err;
+        CHECK(!archi_own::cvec_tap_q4::apply_tap_mode_options(o, ht, tap_err));
+        o.cvec_files.clear();
+        o.cvec_scale2_set = true;
+        o.cvec_scale2 = 1.50f;
+        CHECK(!archi_own::cvec_tap_q4::apply_tap_mode_options(o, ht, tap_err));
+    }
 }
 
 void test_gpu_batch_row_isolation() {
@@ -329,11 +445,237 @@ void test_gpu_batch_row_isolation() {
     archi::gpu::free(dR);
 }
 
+void test_gpu_q4_rank2_and_graph() {
+    if (archi::core::Runtime::count() <= 0) {
+        std::printf("INFO: no GPU available, skipping Q4 cvec Rank-2 GPU section\n");
+        return;
+    }
+    namespace rc = archi_own::rt_ctl;
+    constexpr int64_t kL = 40;
+    constexpr int64_t kN = 2048;
+    constexpr int64_t kHC = 4;
+    constexpr int64_t kT = 4;
+    constexpr int kFirst = 8;
+    constexpr int kLast = 33;
+    constexpr int kLayer = 18;
+
+    std::vector<float> u1((size_t) (kL * kN), 0.0f);
+    std::vector<float> u2((size_t) (kL * kN), 0.0f);
+    std::vector<float> s1((size_t) kL, 0.0f);
+    std::vector<float> s2((size_t) kL, 0.0f);
+    for (int l = kFirst; l <= kLast; ++l) {
+        std::vector<double> a((size_t) kN), b((size_t) kN);
+        double na = 0.0;
+        for (int i = 0; i < kN; ++i) {
+            a[(size_t) i] = std::sin(0.013 * (double) (l * 31 + i + 1));
+            na += a[(size_t) i] * a[(size_t) i];
+        }
+        na = std::sqrt(na);
+        for (int i = 0; i < kN; ++i) a[(size_t) i] /= na;
+        double dot = 0.0;
+        for (int i = 0; i < kN; ++i) {
+            b[(size_t) i] = std::cos(0.021 * (double) (l * 47 + i + 3));
+            dot += a[(size_t) i] * b[(size_t) i];
+        }
+        double nb = 0.0;
+        for (int i = 0; i < kN; ++i) {
+            b[(size_t) i] -= dot * a[(size_t) i];
+            nb += b[(size_t) i] * b[(size_t) i];
+        }
+        nb = std::sqrt(nb);
+        for (int i = 0; i < kN; ++i) {
+            u1[(size_t) (l * kN + i)] = (float) a[(size_t) i];
+            u2[(size_t) (l * kN + i)] = (float) (b[(size_t) i] / nb);
+        }
+        s1[(size_t) l] = 1.75f;
+        s2[(size_t) l] = 1.50f;
+    }
+
+    const size_t nR = (size_t) (kT * kHC * kN);
+    std::vector<float> hR0(nR);
+    for (size_t i = 0; i < nR; ++i) hR0[i] = std::sin(0.005f * (float) (i + 7)) * 1.25f;
+
+    float* dR = nullptr;
+    void *hp_rt = nullptr, *mp_rt = nullptr, *hp_rs = nullptr, *mp_rs = nullptr;
+    CHECK(archi::gpu::alloc_device(&dR, nR * sizeof(float)));
+    CHECK(archi::gpu::alloc_host(&hp_rt, sizeof(rc::RuntimeControlState)));
+    CHECK(archi::gpu::device_pointer(&mp_rt, hp_rt));
+    CHECK(archi::gpu::alloc_host(&hp_rs, (size_t) kT * sizeof(float)));
+    CHECK(archi::gpu::device_pointer(&mp_rs, hp_rs));
+    auto* h_rt = static_cast<rc::RuntimeControlState*>(hp_rt);
+    auto* m_rt = static_cast<rc::RuntimeControlState*>(mp_rt);
+    auto* h_rs = static_cast<float*>(hp_rs);
+    auto* m_rs = static_cast<float*>(mp_rs);
+    *h_rt = rc::RuntimeControlState{};
+
+    archi::gpu::Stream st = archi::gpu::stream_create();
+    CHECK(st != nullptr);
+
+    // 1. Rank-1 regression: dir2 == nullptr fast path & 0-ULP when scale == 0
+    {
+        std::string err;
+        CHECK(archi::kernels::cvec_upload(u1, s1, 0, kFirst, kLast, kN, kHC, err));
+        CHECK(archi::kernels::cvec().rank == 1 && archi::kernels::cvec().dir2 == nullptr);
+        rc::set_cvec_scale(h_rt, 0.0f, false);
+        archi::kernels::cvec_bind_scale_ptr(&m_rt->cvec_scale);
+        CHECK(archi::gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+        archi::kernels::cvec_apply(dR, kLayer, kT, kHC * kN, nullptr, 0, nullptr, 0, false, st);
+        CHECK(archi::gpu::stream_sync(st));
+        std::vector<float> got(nR);
+        CHECK(archi::gpu::copy(got.data(), dR, nR * sizeof(float)));
+        CHECK(std::memcmp(got.data(), hR0.data(), nR * sizeof(float)) == 0);
+    }
+
+    // 2. Rank-2 upload + Graph Capture 0 re-record + FP64 oracle + orthogonal complement + commutativity
+    std::vector<float> out_12(nR);
+    {
+        std::string err;
+        CHECK(archi::kernels::cvec_upload(u1, s1, u2, s2, 0, kFirst, kLast, kN, kHC, err));
+        CHECK(archi::kernels::cvec().rank == 2 && archi::kernels::cvec().dir2 != nullptr);
+        rc::set_cvec_scales(h_rt, 1.0f, 1.0f, false);
+        archi::kernels::cvec_bind_scale_ptr(&m_rt->cvec_scale);
+        archi::kernels::cvec_bind_scale2_ptr(&m_rt->cvec_scale2);
+
+        archi::gpu::Graph* gr = nullptr;
+        CHECK(archi::gpu::begin_capture(st));
+        archi::kernels::cvec_apply(dR, kLayer, kT, kHC * kN, nullptr, 0, nullptr, 0, false, st);
+        CHECK(archi::gpu::end_capture(st, &gr) && gr != nullptr);
+
+        // Toggle (0,0) -> (1,1) -> (1,0) -> (0,1) -> (0,0) with ZERO graph rebuilds
+        const std::pair<float, float> cases[] = {{0.0f, 0.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, 0.0f}};
+        double worst_rel = 0.0;
+        for (const auto& [m1, m2] : cases) {
+            CHECK(archi::gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+            rc::set_cvec_scales(h_rt, m1, m2, false);
+            CHECK(archi::gpu::graph_launch(gr, st));
+            CHECK(archi::gpu::stream_sync(st));
+            std::vector<float> got(nR);
+            CHECK(archi::gpu::copy(got.data(), dR, nR * sizeof(float)));
+            if (m1 == 0.0f && m2 == 0.0f) {
+                CHECK(std::memcmp(got.data(), hR0.data(), nR * sizeof(float)) == 0);
+            } else {
+                if (m1 == 1.0f && m2 == 1.0f) out_12 = got;
+                for (int64_t t = 0; t < kT; ++t) {
+                    for (int64_t c = 0; c < kHC; ++c) {
+                        double d1 = 0.0, d2 = 0.0;
+                        for (int64_t i = 0; i < kN; ++i) {
+                            const size_t idx = (size_t) ((t * kHC + c) * kN + i);
+                            d1 += (double) hR0[idx] * u1[(size_t) (kLayer * kN + i)];
+                            d2 += (double) hR0[idx] * u2[(size_t) (kLayer * kN + i)];
+                        }
+                        for (int64_t i = 0; i < kN; ++i) {
+                            const size_t idx = (size_t) ((t * kHC + c) * kN + i);
+                            const double ref = (double) hR0[idx] - (d1 * 1.75 * m1) * u1[(size_t) (kLayer * kN + i)]
+                                                                 - (d2 * 1.50 * m2) * u2[(size_t) (kLayer * kN + i)];
+                            worst_rel = std::max(worst_rel, std::fabs((double) got[idx] - ref) / std::max(std::fabs(ref), 1.0));
+                        }
+                    }
+                }
+            }
+        }
+        CHECK(worst_rel <= 1e-5);
+        archi::gpu::graph_destroy(gr);
+
+        // Non-target layers L0..7 and L34..39 strict 0-ULP
+        rc::set_cvec_scales(h_rt, 1.0f, 1.0f, false);
+        for (int l : {0, 1, 7, 34, 35, 39}) {
+            CHECK(!archi::kernels::cvec().covers(l));
+            CHECK(archi::gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+            archi::kernels::cvec_apply(dR, l, kT, kHC * kN, nullptr, 0, nullptr, 0, false, st);
+            CHECK(archi::gpu::stream_sync(st));
+            std::vector<float> got(nR);
+            CHECK(archi::gpu::copy(got.data(), dR, nR * sizeof(float)));
+            CHECK(std::memcmp(got.data(), hR0.data(), nR * sizeof(float)) == 0);
+        }
+
+        // Orthogonal complement (2046 dims) zero distortion
+        std::vector<float> hPerp(nR);
+        for (int64_t t = 0; t < kT; ++t) {
+            for (int64_t c = 0; c < kHC; ++c) {
+                double d1 = 0.0, d2 = 0.0;
+                for (int64_t i = 0; i < kN; ++i) {
+                    const size_t idx = (size_t) ((t * kHC + c) * kN + i);
+                    d1 += (double) hR0[idx] * u1[(size_t) (kLayer * kN + i)];
+                    d2 += (double) hR0[idx] * u2[(size_t) (kLayer * kN + i)];
+                }
+                for (int64_t i = 0; i < kN; ++i) {
+                    const size_t idx = (size_t) ((t * kHC + c) * kN + i);
+                    hPerp[idx] = (float) ((double) hR0[idx] - d1 * u1[(size_t) (kLayer * kN + i)]
+                                                            - d2 * u2[(size_t) (kLayer * kN + i)]);
+                }
+            }
+        }
+        CHECK(archi::gpu::copy(dR, hPerp.data(), nR * sizeof(float)));
+        archi::kernels::cvec_apply(dR, kLayer, kT, kHC * kN, nullptr, 0, nullptr, 0, false, st);
+        CHECK(archi::gpu::stream_sync(st));
+        std::vector<float> got_perp(nR);
+        CHECK(archi::gpu::copy(got_perp.data(), dR, nR * sizeof(float)));
+        double max_perp_err = 0.0;
+        for (size_t i = 0; i < nR; ++i) max_perp_err = std::max(max_perp_err, std::fabs((double) got_perp[i] - (double) hPerp[i]));
+        CHECK(max_perp_err < 1e-5);
+
+        // Batch4 cvec_apply_rows Rank-2 isolation: {0, 1, 0.5, 0}
+        const float rscales[kT] = {0.0f, 1.0f, 0.5f, 0.0f};
+        for (int t = 0; t < kT; ++t) h_rs[t] = rscales[t];
+        CHECK(archi::gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+        archi::kernels::cvec_apply_rows(dR, kLayer, kT, kHC * kN, nullptr, 0, nullptr, 0, false, m_rs, st);
+        CHECK(archi::gpu::stream_sync(st));
+        std::vector<float> got_rows(nR);
+        CHECK(archi::gpu::copy(got_rows.data(), dR, nR * sizeof(float)));
+        double worst_row = 0.0;
+        for (int64_t t = 0; t < kT; ++t) {
+            if (rscales[t] == 0.0f) {
+                CHECK(std::memcmp(&got_rows[(size_t) (t * kHC * kN)], &hR0[(size_t) (t * kHC * kN)], (size_t) (kHC * kN) * sizeof(float)) == 0);
+                continue;
+            }
+            for (int64_t c = 0; c < kHC; ++c) {
+                double d1 = 0.0, d2 = 0.0;
+                for (int64_t i = 0; i < kN; ++i) {
+                    const size_t idx = (size_t) ((t * kHC + c) * kN + i);
+                    d1 += (double) hR0[idx] * u1[(size_t) (kLayer * kN + i)];
+                    d2 += (double) hR0[idx] * u2[(size_t) (kLayer * kN + i)];
+                }
+                for (int64_t i = 0; i < kN; ++i) {
+                    const size_t idx = (size_t) ((t * kHC + c) * kN + i);
+                    const double ref = (double) hR0[idx] - (d1 * 1.75 * rscales[t]) * u1[(size_t) (kLayer * kN + i)]
+                                                         - (d2 * 1.50 * rscales[t]) * u2[(size_t) (kLayer * kN + i)];
+                    worst_row = std::max(worst_row, std::fabs((double) got_rows[idx] - ref) / std::max(std::fabs(ref), 1.0));
+                }
+            }
+        }
+        CHECK(worst_row <= 1e-5);
+    }
+
+    // 3. Commutativity: swapped (u2, s2, u1, s1) matches out_12
+    {
+        std::string err;
+        CHECK(archi::kernels::cvec_upload(u2, s2, u1, s1, 0, kFirst, kLast, kN, kHC, err));
+        rc::set_cvec_scales(h_rt, 1.0f, 1.0f, false);
+        archi::kernels::cvec_bind_scale_ptr(&m_rt->cvec_scale);
+        archi::kernels::cvec_bind_scale2_ptr(&m_rt->cvec_scale2);
+        CHECK(archi::gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+        archi::kernels::cvec_apply(dR, kLayer, kT, kHC * kN, nullptr, 0, nullptr, 0, false, st);
+        CHECK(archi::gpu::stream_sync(st));
+        std::vector<float> out_21(nR);
+        CHECK(archi::gpu::copy(out_21.data(), dR, nR * sizeof(float)));
+        double max_comm = 0.0;
+        for (size_t i = 0; i < nR; ++i) max_comm = std::max(max_comm, std::fabs((double) out_12[i] - (double) out_21[i]));
+        CHECK(max_comm < 1e-5);
+    }
+
+    archi::kernels::cvec_bind_scale_ptr(nullptr);
+    archi::gpu::stream_destroy(st);
+    archi::gpu::free(hp_rs);
+    archi::gpu::free(hp_rt);
+    archi::gpu::free(dR);
+}
+
 }  // namespace
 
 int main() {
     test_cpu_guards_and_load();
     test_gpu_batch_row_isolation();
+    test_gpu_q4_rank2_and_graph();
     std::printf("archi_q4_cvec_test: %d/%d PASS\n", g_cases - g_fail, g_cases);
     return g_fail == 0 ? 0 : 1;
 }

@@ -84,6 +84,8 @@ struct ControlVecFileOps {
     int64_t (*tensor_count)(void* file, void* ctx) = nullptr;
     bool (*get_tensor)(void* file, int64_t index, ControlVecTensorInfo* out, std::string* err, void* ctx) = nullptr;
     void* ctx = nullptr;
+    // Wave 10: optional numeric metadata reader (UINT32/FLOAT32/etc.); nullptr keeps legacy v1 contract.
+    bool (*get_meta_num)(void* file, const char* key, double* out, void* ctx) = nullptr;
 };
 
 struct ControlVecHostResult {
@@ -96,6 +98,20 @@ struct ControlVecHostResult {
     int single = -1;
     int steered = 0;
     std::string summary;
+    // Wave 10: optional Rank-2 second orthonormal basis (empty when rank == 1 or all layers degenerate)
+    std::vector<float> dir2;                  // L * N flattened table (empty if rank == 1)
+    std::vector<float> scales2;               // L per-layer 2nd-axis scales (empty if rank == 1)
+    std::vector<std::vector<float>> layers2;  // L per-layer 2nd-axis vectors
+    std::vector<uint8_t> active2;             // L flags (1 if 2nd axis steered on layer l)
+    int rank = 1;                             // effective rank uploaded (1 or 2)
+    int steered_rank2 = 0;                    // number of layers with active 2nd basis
+    int meta_rank = 1;                        // KV controlvector.rank (default 1)
+    int meta_layer_start = -1;                // KV controlvector.layer_start (-1 if absent)
+    int meta_layer_end = -1;                  // KV controlvector.layer_end (-1 if absent)
+    float recommended_scale = 0.0f;           // KV controlvector.recommended_scale (0 if absent)
+    float recommended_scale2 = 0.0f;          // KV controlvector.recommended_scale2 (0 if absent)
+    float scale2_ratio = 1.0f;                // KV controlvector.scale2_ratio (or rec2/rec1, default 1.0f)
+    std::string basis_type;                   // KV controlvector.basis_type (optional)
 };
 
 inline bool parse_control_vector_spec(std::string_view spec, ControlVecSpec& out, std::string& err) {
@@ -155,7 +171,8 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                                       int64_t n_layers, int64_t n_embd,
                                       int cvec_mode, int cvec_first, int cvec_last, int cvec_single,
                                       const ControlVecFileOps& ops,
-                                      ControlVecHostResult& out, std::string& err) {
+                                      ControlVecHostResult& out, std::string& err,
+                                      bool has_cvec_scale2 = false, float cvec_scale2 = 0.0f) {
     out = ControlVecHostResult{};
     if (ops.open_file == nullptr || ops.close_file == nullptr || ops.get_meta_string == nullptr ||
         ops.tensor_count == nullptr || ops.get_tensor == nullptr) {
@@ -166,6 +183,19 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
     const int64_t N = n_embd;
     std::vector<float> data(static_cast<size_t>(L * N), 0.0f);
     std::vector<bool> have(static_cast<size_t>(L), false);
+    std::vector<double> data2(static_cast<size_t>(L * N), 0.0);
+    std::vector<bool> have2(static_cast<size_t>(L), false);
+
+    int meta_rank = 1;
+    int meta_layer_start = -1;
+    int meta_layer_end = -1;
+    bool have_rec_scale = false;
+    float rec_scale = 0.0f;
+    bool have_rec_scale2 = false;
+    float rec_scale2 = 0.0f;
+    bool have_scale2_ratio = false;
+    float scale2_ratio = 1.0f;
+    std::string basis_type;
 
     struct FileGuard {
         void* handle = nullptr;
@@ -197,6 +227,37 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                 std::fprintf(stderr, "architec generate: %s was made for '%s', not qwen4exp\n",
                              path.c_str(), hint.c_str());
             }
+            std::string bt;
+            if (ops.get_meta_string(fg.handle, "controlvector.basis_type", &bt, ops.ctx) && !bt.empty()) {
+                basis_type = bt;
+            }
+            if (ops.get_meta_num != nullptr) {
+                double mv = 0.0;
+                if (ops.get_meta_num(fg.handle, "controlvector.rank", &mv, ops.ctx) && std::isfinite(mv)) {
+                    const int r = static_cast<int>(std::llround(mv));
+                    if (r >= 2) meta_rank = 2;
+                }
+                if (ops.get_meta_num(fg.handle, "controlvector.layer_start", &mv, ops.ctx) && std::isfinite(mv)) {
+                    const int ls = static_cast<int>(std::llround(mv));
+                    if (ls >= 0) meta_layer_start = (meta_layer_start < 0) ? ls : std::min(meta_layer_start, ls);
+                }
+                if (ops.get_meta_num(fg.handle, "controlvector.layer_end", &mv, ops.ctx) && std::isfinite(mv)) {
+                    const int le = static_cast<int>(std::llround(mv));
+                    if (le >= 0) meta_layer_end = (meta_layer_end < 0) ? le : std::max(meta_layer_end, le);
+                }
+                if (ops.get_meta_num(fg.handle, "controlvector.recommended_scale", &mv, ops.ctx) && std::isfinite(mv)) {
+                    rec_scale = static_cast<float>(mv);
+                    have_rec_scale = true;
+                }
+                if (ops.get_meta_num(fg.handle, "controlvector.recommended_scale2", &mv, ops.ctx) && std::isfinite(mv)) {
+                    rec_scale2 = static_cast<float>(mv);
+                    have_rec_scale2 = true;
+                }
+                if (ops.get_meta_num(fg.handle, "controlvector.scale2_ratio", &mv, ops.ctx) && std::isfinite(mv)) {
+                    scale2_ratio = static_cast<float>(mv);
+                    have_scale2_ratio = true;
+                }
+            }
             int found = 0;
             const int64_t n_tensors = ops.tensor_count(fg.handle, ops.ctx);
             for (int64_t ti = 0; ti < n_tensors; ++ti) {
@@ -207,8 +268,13 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                     return false;
                 }
                 const std::string tname = t.name != nullptr ? t.name : "";
-                if (tname.rfind("direction.", 0) != 0) continue;
-                const long l = std::strtol(tname.c_str() + 10, nullptr, 10);
+                const bool is_dir1 = (tname.rfind("direction.", 0) == 0);
+                const bool is_dir2 = (!is_dir1 && tname.rfind("direction2.", 0) == 0);
+                if (!is_dir1 && !is_dir2) continue;
+                const char* num_str = tname.c_str() + (is_dir1 ? 10 : 11);
+                char* num_end = nullptr;
+                const long l = std::strtol(num_str, &num_end, 10);
+                if (num_end == num_str || *num_end != '\0') continue;
                 if (l < 1 || l >= L) continue;  // layer 0 has no vector; past the model is ignored, as in llama.cpp
                 const bool supported_type =
                     (t.type == 0) ||
@@ -222,40 +288,76 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                     err = path + ": " + tname + " has null tensor data";
                     return false;
                 }
-                std::vector<float> tmp(static_cast<size_t>(N));
-                bool all_finite = std::isfinite(scale);
-                if (t.type == 0) {
-                    const float* src = static_cast<const float*>(raw_ptr);
-                    for (int64_t j = 0; j < N; ++j) {
-                        const float v = src[j];
-                        if (!std::isfinite(v)) { all_finite = false; break; }
-                        tmp[static_cast<size_t>(j)] = scale * v;
+                if (is_dir1) {
+                    std::vector<float> tmp(static_cast<size_t>(N));
+                    bool all_finite = std::isfinite(scale);
+                    if (t.type == 0) {
+                        const float* src = static_cast<const float*>(raw_ptr);
+                        for (int64_t j = 0; j < N; ++j) {
+                            const float v = src[j];
+                            if (!std::isfinite(v)) { all_finite = false; break; }
+                            tmp[static_cast<size_t>(j)] = scale * v;
+                        }
+                    } else if (t.type == 1) {
+                        const uint16_t* src = static_cast<const uint16_t*>(raw_ptr);
+                        for (int64_t j = 0; j < N; ++j) {
+                            const float v = detail::cvec_f16_to_f32(src[j]);
+                            if (!std::isfinite(v)) { all_finite = false; break; }
+                            tmp[static_cast<size_t>(j)] = scale * v;
+                        }
+                    } else {
+                        const uint16_t* src = static_cast<const uint16_t*>(raw_ptr);
+                        for (int64_t j = 0; j < N; ++j) {
+                            const float v = detail::cvec_bf16_to_f32(src[j]);
+                            if (!std::isfinite(v)) { all_finite = false; break; }
+                            tmp[static_cast<size_t>(j)] = scale * v;
+                        }
                     }
-                } else if (t.type == 1) {
-                    const uint16_t* src = static_cast<const uint16_t*>(raw_ptr);
-                    for (int64_t j = 0; j < N; ++j) {
-                        const float v = detail::cvec_f16_to_f32(src[j]);
-                        if (!std::isfinite(v)) { all_finite = false; break; }
-                        tmp[static_cast<size_t>(j)] = scale * v;
+                    if (!all_finite) {
+                        std::fprintf(stderr, "architec generate: control vector warning: skipping non-finite layer %ld in %s\n",
+                                     l, path.c_str());
+                        continue;
                     }
+                    for (int64_t j = 0; j < N; ++j) {
+                        data[static_cast<size_t>(l * N + j)] += tmp[static_cast<size_t>(j)];
+                    }
+                    have[static_cast<size_t>(l)] = true;
+                    ++found;
                 } else {
-                    const uint16_t* src = static_cast<const uint16_t*>(raw_ptr);
-                    for (int64_t j = 0; j < N; ++j) {
-                        const float v = detail::cvec_bf16_to_f32(src[j]);
-                        if (!std::isfinite(v)) { all_finite = false; break; }
-                        tmp[static_cast<size_t>(j)] = scale * v;
+                    std::vector<double> tmp2(static_cast<size_t>(N));
+                    bool all_finite = true;
+                    if (t.type == 0) {
+                        const float* src = static_cast<const float*>(raw_ptr);
+                        for (int64_t j = 0; j < N; ++j) {
+                            const double v = static_cast<double>(src[j]);
+                            if (!std::isfinite(v)) { all_finite = false; break; }
+                            tmp2[static_cast<size_t>(j)] = v;
+                        }
+                    } else if (t.type == 1) {
+                        const uint16_t* src = static_cast<const uint16_t*>(raw_ptr);
+                        for (int64_t j = 0; j < N; ++j) {
+                            const double v = static_cast<double>(detail::cvec_f16_to_f32(src[j]));
+                            if (!std::isfinite(v)) { all_finite = false; break; }
+                            tmp2[static_cast<size_t>(j)] = v;
+                        }
+                    } else {
+                        const uint16_t* src = static_cast<const uint16_t*>(raw_ptr);
+                        for (int64_t j = 0; j < N; ++j) {
+                            const double v = static_cast<double>(detail::cvec_bf16_to_f32(src[j]));
+                            if (!std::isfinite(v)) { all_finite = false; break; }
+                            tmp2[static_cast<size_t>(j)] = v;
+                        }
                     }
+                    if (!all_finite) {
+                        std::fprintf(stderr, "architec generate: control vector warning: skipping non-finite direction2 layer %ld in %s\n",
+                                     l, path.c_str());
+                        continue;
+                    }
+                    for (int64_t j = 0; j < N; ++j) {
+                        data2[static_cast<size_t>(l * N + j)] += tmp2[static_cast<size_t>(j)];
+                    }
+                    have2[static_cast<size_t>(l)] = true;
                 }
-                if (!all_finite) {
-                    std::fprintf(stderr, "architec generate: control vector warning: skipping non-finite layer %ld in %s\n",
-                                 l, path.c_str());
-                    continue;
-                }
-                for (int64_t j = 0; j < N; ++j) {
-                    data[static_cast<size_t>(l * N + j)] += tmp[static_cast<size_t>(j)];
-                }
-                have[static_cast<size_t>(l)] = true;
-                ++found;
             }
             if (found == 0) {
                 err = path + ": no direction.<layer> tensors";
@@ -267,8 +369,25 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
         }
     }
 
-    const int first = cvec_first <= 0 ? 1 : cvec_first;
-    const int last = (cvec_last <= 0 || cvec_last >= L) ? static_cast<int>(L) - 1 : cvec_last;
+    if (!have_scale2_ratio) {
+        if (have_rec_scale && have_rec_scale2 && std::fabs(rec_scale) > 1e-12f) {
+            const double r = static_cast<double>(rec_scale2) / static_cast<double>(rec_scale);
+            scale2_ratio = std::isfinite(r) ? static_cast<float>(r) : 1.0f;
+        } else {
+            scale2_ratio = 1.0f;
+        }
+    }
+
+    int first = cvec_first <= 0 ? 1 : cvec_first;
+    int last = (cvec_last <= 0 || cvec_last >= L) ? static_cast<int>(L) - 1 : cvec_last;
+    if (cvec_first <= 0 && cvec_last <= 0 && meta_layer_start >= 0 && meta_layer_end >= meta_layer_start) {
+        const int mf = std::max(1, meta_layer_start);
+        const int ml = std::min(static_cast<int>(L) - 1, meta_layer_end);
+        if (mf <= ml) {
+            first = mf;
+            last = ml;
+        }
+    }
     int single = cvec_mode == 0 ? cvec_single : -1;
     if (cvec_single == -2) {
         // --cvec-dir shared: pick the first available direction layer (preferring [first..last])
@@ -295,8 +414,17 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
     std::vector<float> s(static_cast<size_t>(L), 0.0f);
     std::vector<std::vector<float>> layers(static_cast<size_t>(L));
     std::vector<uint8_t> active(static_cast<size_t>(L), 0);
+
+    std::vector<float> dir2(static_cast<size_t>(L * N), 0.0f);
+    std::vector<float> s2(static_cast<size_t>(L), 0.0f);
+    std::vector<std::vector<float>> layers2(static_cast<size_t>(L));
+    std::vector<uint8_t> active2(static_cast<size_t>(L), 0);
+
     int steered = 0;
-    constexpr double kMinNorm = 1e-12;
+    int steered_rank2 = 0;
+    constexpr double kMinNorm = 1e-6;
+    std::vector<double> u1_f64(static_cast<size_t>(N));
+    std::vector<double> u2_f64(static_cast<size_t>(N));
 
     for (int64_t l = first; l <= last; ++l) {
         const int64_t src = single >= 0 ? single : l;
@@ -315,6 +443,9 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                          static_cast<long long>(l), nrm);
             continue;
         }
+        for (int64_t j = 0; j < N; ++j) {
+            u1_f64[static_cast<size_t>(j)] = static_cast<double>(d[j]) / nrm;
+        }
         if (cvec_mode == 0) {
             s[static_cast<size_t>(l)] = static_cast<float>(nrm);
             for (int64_t j = 0; j < N; ++j) {
@@ -329,6 +460,67 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
             dir.begin() + static_cast<std::ptrdiff_t>((l + 1) * N));
         active[static_cast<size_t>(l)] = 1;
         ++steered;
+
+        // Wave 10: optional Rank-2 second basis validation, float64 re-orthogonalization & re-normalization.
+        if (have2[static_cast<size_t>(src)]) {
+            const double* d2 = data2.data() + static_cast<size_t>(src * N);
+            double nrm2_raw2 = 0.0;
+            bool fin2 = true;
+            for (int64_t j = 0; j < N; ++j) {
+                const double v = d2[j];
+                if (!std::isfinite(v)) { fin2 = false; break; }
+                nrm2_raw2 += v * v;
+            }
+            const double nrm2_raw = fin2 ? std::sqrt(nrm2_raw2) : 0.0;
+            if (fin2 && std::isfinite(nrm2_raw) && nrm2_raw >= kMinNorm) {
+                // Normalize raw u2 first so orthogonality check is scale-invariant, then u2 <- u2 - (u1 . u2) u1.
+                double proj = 0.0;
+                for (int64_t j = 0; j < N; ++j) {
+                    const double v = d2[j] / nrm2_raw;
+                    u2_f64[static_cast<size_t>(j)] = v;
+                    proj += u1_f64[static_cast<size_t>(j)] * v;
+                }
+                double orth_nrm2 = 0.0;
+                for (int64_t j = 0; j < N; ++j) {
+                    const double o = u2_f64[static_cast<size_t>(j)] - proj * u1_f64[static_cast<size_t>(j)];
+                    u2_f64[static_cast<size_t>(j)] = o;
+                    orth_nrm2 += o * o;
+                }
+                const double orth_nrm = std::sqrt(orth_nrm2);
+                if (std::isfinite(orth_nrm) && orth_nrm >= kMinNorm) {
+                    for (int64_t j = 0; j < N; ++j) {
+                        u2_f64[static_cast<size_t>(j)] /= orth_nrm;
+                    }
+                    float eff_s2 = 0.0f;
+                    if (has_cvec_scale2) {
+                        eff_s2 = std::isfinite(cvec_scale2) ? cvec_scale2 : 0.0f;
+                    } else if (cvec_mode == 0) {
+                        eff_s2 = static_cast<float>(nrm * static_cast<double>(scale2_ratio));
+                    } else {
+                        eff_s2 = 0.0f;  // mode=add defaults s2=0 unless --cvec-scale2 is explicitly specified
+                    }
+                    if (std::isfinite(eff_s2) && eff_s2 != 0.0f) {
+                        if (cvec_mode == 0) {
+                            s2[static_cast<size_t>(l)] = eff_s2;
+                            for (int64_t j = 0; j < N; ++j) {
+                                dir2[static_cast<size_t>(l * N + j)] = static_cast<float>(u2_f64[static_cast<size_t>(j)]);
+                            }
+                        } else {
+                            s2[static_cast<size_t>(l)] = 1.0f;
+                            for (int64_t j = 0; j < N; ++j) {
+                                dir2[static_cast<size_t>(l * N + j)] =
+                                    static_cast<float>(u2_f64[static_cast<size_t>(j)] * static_cast<double>(eff_s2));
+                            }
+                        }
+                        layers2[static_cast<size_t>(l)].assign(
+                            dir2.begin() + static_cast<std::ptrdiff_t>(l * N),
+                            dir2.begin() + static_cast<std::ptrdiff_t>((l + 1) * N));
+                        active2[static_cast<size_t>(l)] = 1;
+                        ++steered_rank2;
+                    }
+                }
+            }
+        }
     }
 
     if (steered == 0) {
@@ -344,15 +536,48 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
     out.last = last;
     out.single = single;
     out.steered = steered;
+    out.meta_rank = meta_rank;
+    out.meta_layer_start = meta_layer_start;
+    out.meta_layer_end = meta_layer_end;
+    out.recommended_scale = have_rec_scale ? rec_scale : 0.0f;
+    out.recommended_scale2 = have_rec_scale2 ? rec_scale2 : 0.0f;
+    out.scale2_ratio = scale2_ratio;
+    out.basis_type = std::move(basis_type);
+    out.steered_rank2 = steered_rank2;
+
+    if (steered_rank2 > 0) {
+        out.rank = 2;
+        out.dir2 = std::move(dir2);
+        out.scales2 = std::move(s2);
+        out.layers2 = std::move(layers2);
+        out.active2 = std::move(active2);
+    } else {
+        out.rank = 1;
+        out.dir2.clear();
+        out.scales2.clear();
+        out.layers2.clear();
+        out.active2.clear();
+    }
+
     out.summary = std::string(cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" +
-                  std::to_string(last) + (single >= 0 ? ":single" + std::to_string(single) : "");
+                  std::to_string(last) + (single >= 0 ? ":single" + std::to_string(single) : "") +
+                  (out.rank == 2 ? ":r2" : "");
 
     const float log_scale = cvec_files.empty() ? 1.0f : cvec_files.front().scale;
-    // compatible with llama.cpp / Strata control-vector startup log
-    std::fprintf(stderr, "architec generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered), scale = %.3f\n",
-                 cvec_mode == 0 ? "project" : "add",
-                 cvec_single == -2 ? "shared" : (single >= 0 ? "single" : "per-layer"),
-                 first, last, steered, log_scale);
+    if (out.rank == 2) {
+        const float log_scale2 = has_cvec_scale2 ? cvec_scale2 : (cvec_mode == 0 ? log_scale * scale2_ratio : 0.0f);
+        std::fprintf(stderr,
+                     "architec generate: control vector mode = %s, rank = 2 (%d layers r2), dir = %s, layers %d..%d (%d steered), scale = %.3f, scale2 = %.3f\n",
+                     cvec_mode == 0 ? "project" : "add", steered_rank2,
+                     cvec_single == -2 ? "shared" : (single >= 0 ? "single" : "per-layer"),
+                     first, last, steered, log_scale, log_scale2);
+    } else {
+        // compatible with llama.cpp / Strata control-vector startup log
+        std::fprintf(stderr, "architec generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered), scale = %.3f\n",
+                     cvec_mode == 0 ? "project" : "add",
+                     cvec_single == -2 ? "shared" : (single >= 0 ? "single" : "per-layer"),
+                     first, last, steered, log_scale);
+    }
     return true;
 }
 

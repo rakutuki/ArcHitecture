@@ -284,8 +284,10 @@ inline bool validate_control_vector_inputs_q4(const std::vector<archi_own::kv_gr
         try {
             archi::weights::GgufFile f(sp.path);
             for (const auto& t : f.tensors()) {
-                if (t.name.rfind("direction.", 0) != 0) continue;
-                const std::string suffix = t.name.substr(10);
+                const bool is_d1 = (t.name.rfind("direction.", 0) == 0);
+                const bool is_d2 = (!is_d1 && t.name.rfind("direction2.", 0) == 0);
+                if (!is_d1 && !is_d2) continue;
+                const std::string suffix = t.name.substr(is_d1 ? 10 : 11);
                 if (suffix.empty()) {
                     err = sp.path + ": invalid control vector tensor name '" + t.name + "' (empty layer index)";
                     return false;
@@ -324,8 +326,14 @@ bool load_control_vectors(const Opts& o, const Geo& g, std::string& summary, uin
     if (!validate_control_vector_inputs_q4(specs, g.n_layers, g.n_embd, o.cvec_first, o.cvec_last, err)) return false;
     const kvb::ControlVecFileOps ops = Ops::file_ops();
     kvb::ControlVecHostResult res;
+    bool has_sc2 = false;
+    float sc2 = 0.0f;
+    if constexpr (requires { o.cvec_scale2_set; o.cvec_scale2; }) {
+        has_sc2 = o.cvec_scale2_set;
+        sc2 = o.cvec_scale2;
+    }
     if (!kvb::load_control_vectors_host(specs, g.n_layers, g.n_embd, o.cvec_mode, o.cvec_first, o.cvec_last,
-                                        o.cvec_single, ops, res, err)) return false;
+                                        o.cvec_single, ops, res, err, has_sc2, sc2)) return false;
     if (!Ops::upload(res, o.cvec_mode, g.n_embd, g.hc, err)) return false;
     {
         typename Ops::IdentityBuilder b(0x43564543ull);   // "CVEC"
@@ -335,6 +343,11 @@ bool load_control_vectors(const Opts& o, const Geo& g, std::string& summary, uin
         b.i64("single", res.single);
         b.bytes("dir", res.dir.data(), res.dir.size() * sizeof(float));
         b.bytes("scale", res.scales.data(), res.scales.size() * sizeof(float));
+        if (res.rank == 2 && !res.dir2.empty() && !res.scales2.empty()) {
+            b.i64("rank", 2);
+            b.bytes("dir2", res.dir2.data(), res.dir2.size() * sizeof(float));
+            b.bytes("scale2", res.scales2.data(), res.scales2.size() * sizeof(float));
+        }
         digest = b.digest();
         if (digest == 0) digest = 1;   // 0 means "none loaded"
     }

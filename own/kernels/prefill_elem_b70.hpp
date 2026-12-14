@@ -84,6 +84,7 @@ class PrefillElemB70_GrSilu;
 class PrefillElemB70_GrMixR;
 class PrefillElemB70_GrWriteNormRs;
 class PrefillElemB70_GrWriteCvecNormRs;
+class PrefillElemB70_GrWriteCvecNormRsRank2;
 class PrefillElemB70_GrWrite;
 class PrefillElemB70_GrBroadcast;
 
@@ -399,14 +400,104 @@ inline sycl::event gr_write_norm_rs_b70(sycl::queue& q, float* R, const float* b
 // gr_write, the control vector's steer (cvec_apply's dot order and two-level sum) and gr_norm_rs of the next half in one pass.
 // dir: the control vector's directions [layers][kN] (device); s_l: its per-layer strengths (device); on: its enable flag
 // (device int); mode: 0 = projection, else additive.  The caller has checked that a vector is loaded.
+// Wave 10: optional Rank-2 second basis (dir2_tab, s2_l, req_scale2). When dir2_tab == nullptr, executes the unchanged Rank-1 kernel (0-ULP).
 inline sycl::event gr_write_cvec_norm_rs_b70(sycl::queue& q, float* R, const float* bo, const float* inj_in, int64_t inj_ld, int64_t layer,
                                              const float* dir_tab, const float* s_l, const int* on, int mode, const float* w, float eps,
                                              float* rs_out, uint16_t* xn16, int64_t T, uint16_t* xn16_lo,
-                                             const float* req_scale = nullptr) {
+                                             const float* req_scale = nullptr,
+                                             const float* dir2_tab = nullptr, const float* s2_l = nullptr,
+                                             const float* req_scale2 = nullptr) {
     if (T <= 0) return sycl::event();
     constexpr int PER = (kN + 255) / 256;
     const float* inj = inj_in;
     const float* dir = dir_tab + layer * kN;
+    if (dir2_tab != nullptr && s2_l != nullptr) {
+        const float* dir2 = dir2_tab + layer * kN;
+        return q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sh(sycl::range<1>(32), h);
+            sycl::local_accessor<float, 1> part(sycl::range<1>(2 * (256 / kWarp)), h);
+            h.parallel_for<detail::PrefillElemB70_GrWriteCvecNormRsRank2>(
+                sycl::nd_range<1>((size_t) (T * kHC) * kWg, kWg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+                const sycl::sub_group sg = it.get_sub_group();
+                const int64_t row = (int64_t) it.get_group(0);   // t * 4 + c
+                const int64_t t = row / kHC;
+                const int c = (int) (row % kHC);
+                const int tid = (int) it.get_local_id(0);
+                float* r = R + row * kN;
+                const float sc = 2.0f * detail::sigm(inj[t * inj_ld + c] / (float) kHC);
+                const float sv1 = s_l[layer];
+                const float sv2 = s2_l[layer];
+                const float rs_mul1 = (req_scale != nullptr) ? *req_scale : 1.0f;
+                const float rs_mul2 = (req_scale2 != nullptr) ? *req_scale2 : rs_mul1;
+                const bool steer1 = (*on != 0) && (sv1 != 0.0f) && (rs_mul1 != 0.0f);
+                const bool steer2 = (*on != 0) && (sv2 != 0.0f) && (rs_mul2 != 0.0f);
+                float x[PER];
+                float dot1 = 0.0f;
+                float dot2 = 0.0f;
+                int k = 0;
+                for (int d = tid; d < kN; d += 256, ++k) {
+                    const float xv = sycl::fma(bo[t * kN + d], sc, r[d]);
+                    x[k] = xv;
+                    if (mode == 0) {
+                        if (steer1) dot1 = sycl::fma(xv, dir[d], dot1);
+                        if (steer2) dot2 = sycl::fma(xv, dir2[d], dot2);
+                    }
+                }
+                if (mode == 0 && (steer1 || steer2)) {
+                    constexpr int kWarps = 256 / kWarp;
+                    if (steer1) {
+                        for (int o = 16; o > 0; o >>= 1) dot1 += sycl::permute_group_by_xor(sg, dot1, o);
+                        if ((tid & 31) == 0) part[tid >> 5] = dot1;
+                    }
+                    if (steer2) {
+                        for (int o = 16; o > 0; o >>= 1) dot2 += sycl::permute_group_by_xor(sg, dot2, o);
+                        if ((tid & 31) == 0) part[kWarps + (tid >> 5)] = dot2;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (tid < 32) {
+                        if (steer1) {
+                            float p1 = tid < kWarps ? part[tid] : 0.0f;
+                            for (int o = 16; o > 0; o >>= 1) p1 += sycl::permute_group_by_xor(sg, p1, o);
+                            if (tid == 0) part[0] = p1;
+                        }
+                        if (steer2) {
+                            float p2 = tid < kWarps ? part[kWarps + tid] : 0.0f;
+                            for (int o = 16; o > 0; o >>= 1) p2 += sycl::permute_group_by_xor(sg, p2, o);
+                            if (tid == 0) part[kWarps] = p2;
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (steer1) dot1 = part[0] * (sv1 * rs_mul1);
+                    if (steer2) dot2 = part[kWarps] * (sv2 * rs_mul2);
+                }
+                float ss = 0.0f;
+                k = 0;
+                for (int d = tid; d < kN; d += 256, ++k) {
+                    float xv = x[k];
+                    if (steer1) {
+                        xv = mode == 0 ? sycl::fma(-dot1, dir[d], xv)
+                                       : (rs_mul1 == 1.0f ? (xv + dir[d]) : sycl::fma(rs_mul1, dir[d], xv));
+                    }
+                    if (steer2) {
+                        xv = mode == 0 ? sycl::fma(-dot2, dir2[d], xv)
+                                       : (rs_mul2 == 1.0f ? (xv + dir2[d]) : sycl::fma(rs_mul2, dir2[d], xv));
+                    }
+                    r[d] = xv;
+                    x[k] = xv;
+                    ss += xv * xv;
+                }
+                const float rs = sycl::rsqrt(detail::block_sum(it, ss, &sh[0]) / (float) kN + eps);
+                if (tid == 0) rs_out[row] = rs;
+                k = 0;
+                for (int d = tid; d < kN; d += 256, ++k) {
+                    const float v = x[k] * rs * w[c * kN + d];
+                    const uint16_t hi = detail::bf(v);
+                    xn16[row * kN + d] = hi;
+                    if (xn16_lo) xn16_lo[row * kN + d] = detail::bf_lo(v, hi);
+                }
+            });
+        });
+    }
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(sycl::range<1>(32), h);
         sycl::local_accessor<float, 1> part(sycl::range<1>(256 / kWarp), h);
