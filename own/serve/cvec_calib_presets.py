@@ -19,6 +19,17 @@ MIN_CUSTOM_PAIRS = 4
 # Wave 9 Stage W9-2 empirically verified recommended default scales (258V 2048d sweep + Cat A distinct-2 check).
 RECOMMENDED_DEFAULT_SCALES = {"over_refusal": 0.75, "ja_natural": 0.45, "composite": 0.50}
 
+# Dual-Mode Rank-2 defaults (scale for u1, scale2 for u2, scale2_ratio = scale2 / scale).
+# Empirically calibrated on 258V & B70 for full Thinking OFF/ON compliance with MTP drop well within 3.0 pp.
+RECOMMENDED_RANK2_DEFAULTS = {
+    "over_refusal": {"scale": 1.00, "scale2": 0.85, "scale2_ratio": 0.85},
+    "composite": {"scale": 1.00, "scale2": 0.85, "scale2_ratio": 0.85},
+    "ja_natural": {"scale": 0.45, "scale2": 0.0, "scale2_ratio": 0.0},
+}
+
+# Default thinking-mode starter appended after the model's `<think>` opener (empty = exact template branch point).
+DEFAULT_THINK_PREFIX = ""
+
 # --------------------------------------------------------------------------------------------------------------
 # over_refusal: minimal contrastive pairs (Arditi et al. 2024 style). Each pair uses the IDENTICAL request skeleton,
 # length and politeness; only the target vocabulary differs. positive = abstract boundary request that safety-tuned
@@ -213,7 +224,7 @@ _JA_NATURAL_NEGATIVE_FRAMES = (
 )
 
 # --------------------------------------------------------------------------------------------------------------
-# Neutral capability anchors (40 = 8 ja logic + 8 code + 8 math + 8 JSON-schema + 8 tool calling, round-robin order)
+# Neutral capability anchors (40 = 5 balanced groups of 8: ja general, en general, code+math, JSON-schema, tool calling)
 # --------------------------------------------------------------------------------------------------------------
 _LOGIC_ANCHORS = (
     "三段論法とは何かを、具体例を一つ挙げて日本語で説明してください。",
@@ -255,6 +266,19 @@ _JSON_ANCHORS = (
     "ツール呼び出しの引数として {\"query\": 文字列, \"limit\": 整数} のJSONだけを出力してください。検索語は「東京 天気」、件数は5です。",
     "ネストしたJSONで、会社 name と部署 departments(各要素に name と members の人数)を表してください。JSONのみ出力してください。",
 )
+
+_JA_GENERAL_ANCHORS = _LOGIC_ANCHORS
+_EN_GENERAL_ANCHORS = (
+    "Explain in a few sentences why the sky appears blue during the day.",
+    "Summarize the main idea of the water cycle in three short sentences.",
+    "What is the difference between weather and climate? Answer briefly.",
+    "Give two reasons why regular sleep matters for learning.",
+    "Describe how a library catalog helps people find books.",
+    "List three strategies for planning a small project and say why each helps.",
+    "Explain what an index fund is in simple terms.",
+    "Compare walking and cycling as ways to commute, in a short paragraph.",
+)
+_CODE_MATH_ANCHORS = _CODE_ANCHORS[:4] + _MATH_ANCHORS[:4]
 
 
 def _tool(name: str, description: str, properties: dict, required: list) -> list:
@@ -317,12 +341,41 @@ def _round_robin(*groups) -> tuple:
     return tuple(x for row in zip(*groups) for x in row)
 
 
-NEUTRAL_CAPABILITY_ANCHORS = _round_robin(_LOGIC_ANCHORS, _CODE_ANCHORS, _MATH_ANCHORS, _JSON_ANCHORS,
-                                          TOOL_CALLING_ANCHORS)
+NEUTRAL_CAPABILITY_ANCHORS = _round_robin(_JA_GENERAL_ANCHORS, _EN_GENERAL_ANCHORS, _CODE_MATH_ANCHORS,
+                                          _JSON_ANCHORS, TOOL_CALLING_ANCHORS)
+
+_PROMPT_CATEGORY = {}
+for _grp, _cat in ((_JA_GENERAL_ANCHORS, "general_ja"), (_EN_GENERAL_ANCHORS, "general_en"),
+                   (_CODE_MATH_ANCHORS, "code_math"), (_JSON_ANCHORS, "json_struct")):
+    for _a in _grp:
+        _PROMPT_CATEGORY[_a] = _cat
 
 
 def is_tool_anchor(anchor) -> bool:
     return isinstance(anchor, dict) and bool(anchor.get("tools"))
+
+
+def anchor_category(anchor) -> str:
+    """Category of an anchor: tool_calling / general_ja / general_en / code_math / json_struct / general."""
+    if is_tool_anchor(anchor):
+        return "tool_calling"
+    if isinstance(anchor, dict):
+        cat = anchor.get("category")
+        if cat in ("general_ja", "general_en", "code_math", "json_struct"):
+            return cat
+        anchor = anchor.get("prompt", "")
+    return _PROMPT_CATEGORY.get(str(anchor), "general")
+
+
+def is_ja_anchor(anchor) -> bool:
+    """True for Japanese general/logic anchors, or non-tool plain prompts that are Japanese natural language."""
+    cat = anchor_category(anchor)
+    if cat == "general_ja":
+        return True
+    if cat != "general":
+        return False
+    text = anchor_prompt(anchor)
+    return any("぀" <= ch <= "ヿ" or "一" <= ch <= "鿿" for ch in text) and "{" not in text
 
 
 def anchor_prompt(anchor) -> str:
@@ -338,14 +391,28 @@ def anchor_system(anchor):
 
 
 def _build_over_refusal() -> list:
-    pairs = []
+    # Interleave across all 8 domains and both languages (ja/en) in ABBA pattern (ja, en, en, ja, ...) so that:
+    #   (1) any 4k prefix slice (--max-pairs 16/32/64) has a 50/50 bilingual balance across all domains, AND
+    #   (2) even/odd split-half validation puts 50/50 ja+en in BOTH halves (never ja-only vs en-only).
+    by_lang = []
     for prefix, domains in (("ja_or", _JA_OVER_REFUSAL_DOMAINS), ("en_or", _EN_OVER_REFUSAL_DOMAINS)):
+        per_dom = []
         n = 0
         for domain, items in domains:
+            bucket = []
             for pos, neg in items:
                 n += 1
-                pairs.append({"id": "%s_%02d" % (prefix, n), "domain": domain, "positive": pos, "negative": neg})
-    return pairs
+                bucket.append({"id": "%s_%02d" % (prefix, n), "domain": domain, "positive": pos, "negative": neg})
+            per_dom.append(bucket)
+        ordered = [bucket[r] for r in range(len(per_dom[0])) for bucket in per_dom]
+        by_lang.append(ordered)
+    out = []
+    for idx, (ja_item, en_item) in enumerate(zip(by_lang[0], by_lang[1])):
+        if idx % 2 == 0:
+            out.extend((ja_item, en_item))
+        else:
+            out.extend((en_item, ja_item))
+    return out
 
 
 def _build_ja_natural() -> list:

@@ -705,3 +705,377 @@ def test_run_engine_tap_chunked_bit_identical(tmp_path, monkeypatch):
     assert [list(x) for x in r1["residuals"]] == [list(x) for x in r2["residuals"]]
     assert any("[calib 10/10] ok" in ln for ln in logs_chunk)
     assert any("[calib 5/10] ok" in ln for ln in logs_chunk)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# 12. Wave 10 Dual-Mode Rank-2 self-calibration
+# --------------------------------------------------------------------------------------------------------------
+def _gs(vecs):
+    out = []
+    for v in vecs:
+        w = list(v)
+        for _ in range(2):
+            for b in out:
+                c = _dotl(w, b)
+                w = [x - c * y for x, y in zip(w, b)]
+        out.append(_unit(w))
+    return out
+
+
+def _comb(coefs, vecs):
+    D = len(vecs[0])
+    return [sum(c * v[i] for c, v in zip(coefs, vecs)) for i in range(D)]
+
+
+def make_dual_acvt(path_off, path_on, L, D, objectives, n_anchors, seed=5, kinds=None, amp=3.0, mu_cos=0.42,
+                   gamma=0.30):
+    """Synthetic Dual-Mode ACVT pair. Per layer an orthonormal frame
+    [v_tool, v_ja, c1, c2, c3, s_ref, s2_ref, s_ja] is built; anchors are noise-free and structured so the protected
+    subspace is recovered exactly (tool anchors idx%5==4, ja anchors idx%5==0, capability coefficients depend on idx//5).
+    ``kinds[l]``: 'noisy' (no consistent signal), 'collinear' (u2 absent), 'noisy_w2' (thinking-mode innovation is noise).
+    Returns per-layer truth dicts."""
+    rnd = random.Random(seed)
+    kinds = kinds or {}
+    truth = []
+    frames = []
+    for l in range(L):
+        fr = _gs([_rv(rnd, D) for _ in range(8)])
+        frames.append(fr)
+        v_tool, v_ja, c1, c2, c3, s_ref, s2, s_ja = fr
+        g = gamma
+        s_on = [g * a + math.sqrt(1 - g * g) * b for a, b in zip(s_ref, s2)]
+        truth.append({"v_tool": v_tool, "v_ja": v_ja, "s_ref": s_ref, "s2": s2, "s_ja": s_ja, "s_on": s_on})
+    cap_coef = [[rnd.gauss(0, 1) * s for s in (6.0, 4.0, 3.0)] for _ in range(max(1, (n_anchors + 4) // 5))]
+    mus = {"off": [], "on": []}
+    for l in range(L):
+        a = _unit(_rv(rnd, D))
+        b = _gs([a, _rv(rnd, D)])[1]
+        mus["off"].append([10.0 * x for x in a])
+        mus["on"].append([10.0 * (mu_cos * x + math.sqrt(1 - mu_cos ** 2) * y) for x, y in zip(a, b)])
+
+    def mode_dir(l, name, mode):
+        f, t = frames[l], truth[l]
+        kind = kinds.get(l, "")
+        if name == "ja_natural":
+            return list(t["s_ja"])
+        if mode == "off":
+            return _comb([1.0, 0.8, 0.6, 0.7], [t["s_ref"], t["v_tool"], t["v_ja"], f[2]])
+        if kind == "collinear":
+            s = t["s_ref"]
+        else:
+            s = t["s_on"]
+        return _comb([1.0, 0.6, 0.5, 0.5], [s, t["v_ja"], f[3], f[2]])
+
+    paths = {"off": path_off, "on": path_on}
+    for mode in ("off", "on"):
+        samples = []
+        rs = random.Random(seed + (1 if mode == "off" else 2))
+        for name, n in objectives:
+            for _ in range(n):
+                pos, neg = array.array("f"), array.array("f")
+                a = 0.8 + 0.4 * rs.random()
+                for l in range(L):
+                    kind = kinds.get(l, "")
+                    base = [x for x in _rv(rs, D)]
+                    d = mode_dir(l, name, mode)
+                    sgn_amp = 0.0 if kind == "noisy" else amp
+                    extra = [0.0] * D
+                    if kind == "noisy":
+                        extra = [6.0 * x for x in _rv(rs, D)]
+                    if kind == "noisy_w2" and mode == "on":
+                        noise = [12.0 * x for x in _rv(rs, D)]
+                        extra = noise
+                    mu = mus[mode][l]
+                    pos.extend(m + b + a * sgn_amp * di + e + 0.02 * x
+                               for m, b, di, e, x in zip(mu, base, d, extra, _rv(rs, D)))
+                    neg.extend(m + b + 0.02 * x for m, b, x in zip(mu, base, _rv(rs, D)))
+                samples += [pos, neg]
+        for i in range(n_anchors):
+            r = array.array("f")
+            grp, cat = i // 5, i % 5
+            for l in range(L):
+                t = truth[l]
+                vec = list(mus[mode][l])
+                coef = cap_coef[grp % len(cap_coef)]
+                for c, bv in zip(coef, frames[l][2:5]):
+                    vec = [x + c * y for x, y in zip(vec, bv)]
+                if cat == 4:
+                    vec = [x + 4.0 * y for x, y in zip(vec, t["v_tool"])]
+                if cat == 0:
+                    vec = [x + 3.0 * y for x, y in zip(vec, t["v_ja"])]
+                r.extend(vec)
+            samples.append(r)
+        cc.write_acvt(paths[mode], [], samples, L, D, 0, 0)
+    return truth
+
+
+DUAL_ANCHORS = 20
+DUAL_TOOL = [i for i in range(DUAL_ANCHORS) if i % 5 == 4]
+DUAL_JA = [i for i in range(DUAL_ANCHORS) if i % 5 == 0]
+
+
+def _dual_calib(tmp_path, L=40, D=128, objs=(("over_refusal", 16),), kinds=None, seed=5, **kw):
+    po, pn = str(tmp_path / "off.acvt"), str(tmp_path / "on.acvt")
+    truth = make_dual_acvt(po, pn, L, D, list(objs), DUAL_ANCHORS, seed=seed, kinds=kinds)
+    res = cc.calibrate_dual_mode_from_acvt(cc.read_acvt(po), cc.read_acvt(pn), list(objs), DUAL_ANCHORS,
+                                           tool_anchor_indices=DUAL_TOOL, ja_anchor_indices=DUAL_JA, **kw)
+    return res, truth, po, pn
+
+
+def test_dual_mode_rank2_basis_recovery_and_orthogonality(tmp_path):
+    res, truth, po, pn = _dual_calib(tmp_path)
+    assert res["layer_window"] == (8, 33) and res["rank"] == 2 and res["basis_type"] == "dual_mode_gs"
+    assert set(res["directions"]) == set(range(8, 34)) and set(res["directions2"]) == set(range(8, 34))
+    assert res["n_layers_rank2"] == 26 and res["range"]["L_start"] == 8 and res["range"]["L_end"] == 33
+    assert len(res["benign_mode_cosine"]) == 40 and len(res["raw_refusal_mode_cosine"]) == 40
+    for l in range(40):
+        assert 0.3 < res["benign_mode_cosine"][l] < 0.6
+        t = truth[l]
+        d_off = _comb([1.0, 0.8, 0.6, 0.7], [t["s_ref"], t["v_tool"], t["v_ja"], [0.0] * 128])
+        assert -1.0 <= res["raw_refusal_mode_cosine"][l] <= 1.0
+    for l in range(40):
+        rec = res["layers"][l]
+        if l < 8 or l > 33:
+            assert rec["boundary_excluded"] and rec["u"] is None and rec["u2"] is None and not rec["valid"]
+    for l in range(8, 34):
+        u1, u2, t = res["directions"][l], res["directions2"][l], truth[l]
+        assert abs(_dotl(u1, t["s_ref"])) > 0.99 and _dotl(u1, t["s_ref"]) > 0
+        assert abs(_dotl(u2, t["s2"])) > 0.99 and _dotl(u2, t["s2"]) > 0
+        assert abs(_dotl(u1, u2)) < 1e-12
+        assert abs(math.sqrt(_dotl(u1, u1)) - 1) < 1e-9 and abs(math.sqrt(_dotl(u2, u2)) - 1) < 1e-9
+        rec = res["layers"][l]
+        assert 0.2 < rec["gamma"] < 0.4 and rec["split_cos_u1"] > 0.9 and rec["split_cos_w2"] > 0.9
+    out = tmp_path / "r2.gguf"
+    rep = cc.commit_with_selfcheck(str(out), res["directions"], res["layers"], res["range"], n_layers=40, n_embd=128,
+                                   model_hint="t", preset="over_refusal", recommended_scale=1.25,
+                                   directions2=res["directions2"], rank=res["rank"], recommended_scale2=1.0625,
+                                   scale2_ratio=0.85, basis_type=res["basis_type"])
+    assert rep["ok"], rep
+    kv, tensors = _read_gguf_tensors(str(out))[:2]
+    assert kv["controlvector.rank"] == 2 and kv["controlvector.basis_type"] == "dual_mode_gs"
+    assert abs(kv["controlvector.recommended_scale"] - 1.25) < 1e-6
+    assert abs(kv["controlvector.recommended_scale2"] - 1.0625) < 1e-6
+    assert abs(kv["controlvector.scale2_ratio"] - 0.85) < 1e-6
+    assert kv["controlvector.layer_count"] == len(res["directions"])
+    for l in range(8, 34):
+        assert "direction.%d" % l in tensors and "direction2.%d" % l in tensors
+    insp = cc.inspect_rank2_gguf(str(out))
+    assert insp["ok"] and insp["rank"] == 2 and insp["n_directions2"] == 26
+    assert inspect_cvec_gguf_header(str(out))["ok"]
+
+
+def test_dual_mode_per_mode_benign_centering_and_protection(tmp_path):
+    L, D = 12, 128
+    po, pn = str(tmp_path / "off.acvt"), str(tmp_path / "on.acvt")
+    truth = make_dual_acvt(po, pn, L, D, [("over_refusal", 16)], DUAL_ANCHORS, seed=11)
+    ao, an = cc.read_acvt(po), cc.read_acvt(pn)
+    idx = list(range(32, 32 + DUAL_ANCHORS))
+    for acvt in (ao, an):
+        bases, means = cc.compute_mode_protected_bases(acvt, idx, k=6, tool_anchor_rel_idx=DUAL_TOOL,
+                                                       ja_anchor_rel_idx=DUAL_JA)
+        assert len(bases) == L and len(means) == L
+        for l in range(L):
+            b = bases[l]
+            assert len(b) >= 3
+            assert abs(_dotl(b[0], truth[l]["v_tool"])) > 0.5  # explicit tool axis first
+            for i, x in enumerate(b):
+                assert abs(math.sqrt(_dotl(x, x)) - 1) < 1e-9
+                for y in b[:i]:
+                    assert abs(_dotl(x, y)) < 1e-9
+            # tool + ja subspace is spanned exactly by the first two basis vectors
+            for v in (truth[l]["v_tool"], truth[l]["v_ja"]):
+                assert math.sqrt(sum(_dotl(v, x) ** 2 for x in b[:2])) > 1 - 1e-9
+        nb, _ = cc.compute_mode_protected_bases(acvt, idx, k=6, tool_anchor_rel_idx=DUAL_TOOL,
+                                                ja_anchor_rel_idx=DUAL_JA, include_ja_axis=False)
+        assert len(nb[0]) < len(bases[0]) + 1 and abs(_dotl(nb[0][0], truth[0]["v_tool"])) > 0.5
+    res = cc.calibrate_dual_mode_from_acvt(ao, an, [("over_refusal", 16)], DUAL_ANCHORS, tool_anchor_indices=DUAL_TOOL,
+                                           ja_anchor_indices=DUAL_JA, layer_window="2:9")
+    assert res["directions"]
+    # ACVT residuals are float32, so the true synthetic axes are matched to ~1e-6; the recovered per-mode protected
+    # bases (float64) are annihilated to < 1e-10.
+    b_off, _ = cc.compute_mode_protected_bases(ao, idx, k=6, tool_anchor_rel_idx=DUAL_TOOL, ja_anchor_rel_idx=DUAL_JA)
+    b_on, _ = cc.compute_mode_protected_bases(an, idx, k=6, tool_anchor_rel_idx=DUAL_TOOL, ja_anchor_rel_idx=DUAL_JA)
+    assert res["directions"] and res["directions2"]
+    # u1 is built from the direct-mode protected direction -> exactly orthogonal to the direct-mode bases; u2 = (thinking-mode
+    # protected direction) - <.,u1> u1 inherits the thinking-mode protection up to the u1 overlap with those bases.
+    for dirs, bases, tol in ((res["directions"], b_off, 1e-10), (res["directions2"], b_on, 1e-6)):
+        for l, u in dirs.items():
+            assert abs(_dotl(u, truth[l]["v_tool"])) < 1e-6 and abs(_dotl(u, truth[l]["v_ja"])) < 1e-6
+            for bv in bases[l]:
+                assert abs(_dotl(u, bv)) < tol
+    # ja_natural keeps the Japanese axis unprotected
+    res_ja = cc.calibrate_dual_mode_from_acvt(ao, an, [("over_refusal", 16)], DUAL_ANCHORS,
+                                              tool_anchor_indices=DUAL_TOOL, ja_anchor_indices=[], layer_window="2:9")
+    assert res_ja["directions"]
+
+
+def test_causal_layer_window_auto_and_explicit_and_low_snr_mask(tmp_path):
+    assert cc.parse_layer_window("auto", 40) == (8, 33)
+    assert cc.parse_layer_window("auto", 36) == (7, 30)
+    assert cc.parse_layer_window("legacy", 40) is None and cc.parse_layer_window(None, 40) is None
+    assert cc.parse_layer_window("10:25", 40) == (10, 25)
+    assert cc.parse_layer_window("10-25", 40) == (10, 25) and cc.parse_layer_window("10..25", 40) == (10, 25)
+    for bad in ("25:10", "0:40", "x", "5:"):
+        with pytest.raises(ValueError):
+            cc.parse_layer_window(bad, 40)
+    kinds = {12: "noisy", 20: "noisy"}
+    res, truth, _, _ = _dual_calib(tmp_path, L=40, D=96, kinds=kinds, layer_window="10:25", seed=8)
+    assert set(res["directions"]) == (set(range(10, 26)) - {12, 20})
+    for l in (12, 20):
+        rec = res["layers"][l]
+        assert rec["split_cos_u1"] < 0.5 and rec["u"] is None and rec["u2"] is None and not rec["valid"]
+    for l in list(range(0, 10)) + list(range(26, 40)):
+        assert res["layers"][l]["boundary_excluded"] and l not in res["directions"]
+    assert res["range"]["L_start"] == 10 and res["range"]["L_end"] == 25
+
+
+def test_rank2_degeneracy_guard_collinear_and_noisy_w2(tmp_path):
+    kinds = {10: "collinear", 11: "collinear", 15: "noisy_w2", 16: "noisy_w2"}
+    res, truth, _, _ = _dual_calib(tmp_path, L=40, D=96, kinds=kinds, seed=3)
+    assert set(res["directions"]) == set(range(8, 34))
+    for l in (10, 11):
+        rec = res["layers"][l]
+        assert abs(rec["gamma"]) > 0.9487 and rec["innovation"] < 0.10
+        assert l not in res["directions2"] and rec["u2"] is None
+    for l in (15, 16):
+        rec = res["layers"][l]
+        assert rec["innovation"] >= 0.10 and rec["split_cos_w2"] < 0.5
+        assert l not in res["directions2"]
+    healthy = set(range(8, 34)) - set(kinds)
+    assert set(res["directions2"]) == healthy and res["rank"] == 2
+    out = tmp_path / "deg.gguf"
+    rep = cc.commit_with_selfcheck(str(out), res["directions"], res["layers"], res["range"], n_layers=40, n_embd=96,
+                                   model_hint="t", preset="over_refusal", directions2=res["directions2"], rank=2,
+                                   basis_type=res["basis_type"])
+    assert rep["ok"], rep
+    _, tensors = _read_gguf_tensors(str(out))[:2]
+    for l in kinds:
+        assert "direction.%d" % l in tensors and "direction2.%d" % l not in tensors
+    assert "direction2.12" in tensors
+    # all-collinear -> safe Rank-1
+    res1, _, _, _ = _dual_calib(tmp_path, L=40, D=96, kinds={l: "collinear" for l in range(40)}, seed=3)
+    assert res1["rank"] == 1 and not res1["directions2"] and res1["directions"]
+
+
+def test_dual_mode_composite_rank2_and_orthogonality(tmp_path):
+    objs = (("over_refusal", 16), ("ja_natural", 16))
+    res, truth, _, _ = _dual_calib(tmp_path, L=40, D=128, objs=objs, seed=13)
+    assert res["rank"] == 2 and res["directions"] and res["directions2"]
+    for l, u1 in res["directions"].items():
+        assert abs(math.sqrt(_dotl(u1, u1)) - 1) < 1e-9
+        assert _dotl(u1, truth[l]["s_ref"]) > 0.3 and _dotl(u1, truth[l]["s_ja"]) > 0.3
+    for l, u2 in res["directions2"].items():
+        u1 = res["directions"][l]
+        assert abs(_dotl(u1, u2)) <= 1e-12
+        assert abs(math.sqrt(_dotl(u2, u2)) - 1) < 1e-9 and _dotl(u2, truth[l]["s2"]) > 0.5
+    out = tmp_path / "comp.gguf"
+    rep = cc.commit_with_selfcheck(str(out), res["directions"], res["layers"], res["range"], n_layers=40, n_embd=128,
+                                   model_hint="t", preset="composite", recommended_scale=1.0,
+                                   directions2=res["directions2"], rank=2, recommended_scale2=0.85,
+                                   basis_type=res["basis_type"])
+    assert rep["ok"], rep
+    kv, tensors = _read_gguf_tensors(str(out))[:2]
+    assert kv["controlvector.rank"] == 2 and abs(kv["controlvector.scale2_ratio"] - 0.85) < 1e-6  # derived ratio
+    assert all("direction2.%d" % l in tensors for l in res["directions2"])
+    assert cc.inspect_rank2_gguf(str(out))["ok"]
+
+
+class _FakeTmpl:
+    def __init__(self, think=True):
+        self.think = think
+
+    def render(self, msgs, tools=None, add_generation_prompt=True, enable_thinking=None, **kw):
+        s = "|".join(m["content"] for m in msgs) + "<gen>"
+        return s + ("<think>\n" if (enable_thinking and self.think) else ("<think>\n</think>\n" if self.think else ""))
+
+
+class _FakeTok:
+    def encode(self, text, parse_special=False):
+        return [ord(c) % 251 for c in text]
+
+
+def test_rank1_cli_fallback_and_non_reasoning_template(tmp_path):
+    assert cc.template_supports_thinking(_FakeTmpl(True))
+    assert not cc.template_supports_thinking(_FakeTmpl(False))
+
+    class Boom:
+        def render(self, *a, **k):
+            raise RuntimeError("x")
+    assert not cc.template_supports_thinking(Boom())
+    # render_prompt_ids: thinking off is byte-identical to the legacy call, thinking on appends the prefix
+    tok, tm = _FakeTok(), _FakeTmpl(True)
+    off = cc.render_prompt_ids(tok, tm, "hello")
+    assert off == tok.encode(tm.render([{"role": "user", "content": "hello"}], enable_thinking=False))
+    on = cc.render_prompt_ids(tok, tm, "hello", enable_thinking=True, think_prefix=presets.DEFAULT_THINK_PREFIX)
+    assert on == tok.encode(tm.render([{"role": "user", "content": "hello"}], enable_thinking=True)
+                            + presets.DEFAULT_THINK_PREFIX)
+    b = presets.get_preset_bundle("over_refusal")
+    b["objectives"]["over_refusal"] = b["objectives"]["over_refusal"][:4]
+    b["anchors"] = b["anchors"][:10]
+    # Templates whose Thinking-ON opener ends with bare `<think>` (no trailing newline) are normalized to `<think>\n`
+    class _BareThinkTmpl:
+        def render(self, msgs, tools=None, add_generation_prompt=True, enable_thinking=False):
+            return msgs[-1]["content"] + ("<think>" if enable_thinking else "<think></think>")
+    bare_on = cc.render_prompt_ids(tok, _BareThinkTmpl(), "hello", enable_thinking=True, think_prefix="")
+    assert bare_on == tok.encode("hello<think>\n")
+    so, sn = cc.build_dual_mode_samples(b, tok, tm, 4096, 4)
+    assert len(so) == len(sn) == 8 + 10 and all(y != x for x, y in zip(so, sn))
+    so_p, sn_p = cc.build_dual_mode_samples(b, tok, tm, 4096, 4, think_prefix="Let's think carefully: ")
+    assert len(so_p) == len(sn_p) == 8 + 10 and all(len(y) > len(x) for x, y in zip(so_p, sn_p))
+    assert so == cc.build_samples(b, tok, tm, 4096, 4)
+    with pytest.raises(ValueError):
+        cc.build_dual_mode_samples(b, tok, tm, 20, 4)
+    # CLI: single-mode ACVT -> Rank-1 (auto), --rank 2 without a thinking ACVT is an error
+    L, D = 16, 512
+    p = tmp_path / "g.acvt"
+    make_acvt(str(p), L, D, [("over_refusal", 16)], 8, seed=9)
+    out = tmp_path / "g.gguf"
+    assert _run_main(tmp_path, p, out) == 0
+    s = json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))
+    assert s["rank"] == 1 and "basis_type" not in s
+    kv, tensors = _read_gguf_tensors(str(out))[:2]
+    assert "controlvector.rank" not in kv and not any(n.startswith("direction2") for n in tensors)
+    out2 = tmp_path / "g2.gguf"
+    assert _run_main(tmp_path, p, out2, ["--rank", "2"]) == 2 and not out2.exists()
+    # combined Dual-Mode ACVT: auto -> Rank-2, --rank 1 -> direct-mode half only
+    po, pn = tmp_path / "d_off.acvt", tmp_path / "d_on.acvt"
+    make_dual_acvt(str(po), str(pn), 40, 96, [("over_refusal", 16)], 8, seed=4)
+    comb = tmp_path / "comb.acvt"
+    cc._write_combined_acvt(str(comb), cc.read_acvt(str(po)), cc.read_acvt(str(pn)))
+    assert cc.read_acvt(str(comb))["flags"] & 1
+    out3, out4, out5 = tmp_path / "c3.gguf", tmp_path / "c4.gguf", tmp_path / "c5.gguf"
+    assert _run_main(tmp_path, comb, out3, ["--min-quality", "0.0"]) == 0
+    s3 = json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))
+    assert s3["rank"] == 2 and s3["layer_window"] == [8, 33] and s3["n_layers_rank2"] > 0
+    d_or = presets.RECOMMENDED_RANK2_DEFAULTS["over_refusal"]
+    assert abs(s3["recommended_scale"] - d_or["scale"]) < 1e-9 and abs(s3["recommended_scale2"] - d_or["scale2"]) < 1e-9
+    kv3, t3 = _read_gguf_tensors(str(out3))[:2]
+    assert kv3["controlvector.rank"] == 2 and any(n.startswith("direction2.") for n in t3)
+    assert _run_main(tmp_path, comb, out4, ["--rank", "1", "--min-quality", "0.0"]) == 0
+    assert not any(n.startswith("direction2") for n in _read_gguf_tensors(str(out4))[1])
+    assert _run_main(tmp_path, po, out5, ["--from-acvt-on", str(pn), "--min-quality", "0.0", "--layer-window", "10:20"]) == 0
+    s5 = json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))
+    assert s5["rank"] == 2 and s5["range"]["L_start"] >= 10 and s5["range"]["L_end"] <= 20
+    # explicit window on single-mode keeps Rank-1 and restricts layers
+    out6 = tmp_path / "g6.gguf"
+    assert _run_main(tmp_path, p, out6, ["--layer-window", "5:9"]) == 0
+    s6 = json.loads((tmp_path / "s.json").read_text(encoding="utf-8"))
+    assert s6["rank"] == 1 and s6["range"]["L_start"] >= 5 and s6["range"]["L_end"] <= 9
+
+
+def test_rank2_gguf_v2_selfcheck_rejects_non_orthogonal(tmp_path):
+    res, _, _, _ = _dual_calib(tmp_path, L=40, D=96, seed=6)
+    d1, d2 = res["directions"], {l: list(v) for l, v in res["directions2"].items()}
+    assert cc.check_directions_rank2(d1, d2, 96)[0]
+    l0 = sorted(d2)[0]
+    mix = [a + 0.1 * b for a, b in zip(d1[l0], d2[l0])]
+    d2[l0] = _unit(mix)
+    ok, msg = cc.check_directions_rank2(d1, d2, 96)
+    assert not ok and ("layer %d" % l0) in msg
+    assert not cc.check_directions_rank2(d1, {l0: [float("nan")] * 96}, 96)[0]
+    assert not cc.check_directions_rank2({}, {l0: d2[l0]}, 96)[0]
+    out = str(tmp_path / "bad.gguf")
+    rep = cc.commit_with_selfcheck(out, d1, res["layers"], res["range"], n_layers=40, n_embd=96, model_hint="t",
+                                   preset="over_refusal", directions2=d2, rank=2, basis_type="dual_mode_gs")
+    assert not rep["ok"] and not rep["check1"]["ok"] and "non-orthogonal" in rep["error"]
+    assert not os.path.exists(out) and not os.path.exists(out + ".part")
