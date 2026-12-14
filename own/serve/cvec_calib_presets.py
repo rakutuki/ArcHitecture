@@ -20,10 +20,11 @@ MIN_CUSTOM_PAIRS = 4
 RECOMMENDED_DEFAULT_SCALES = {"over_refusal": 0.75, "ja_natural": 0.45, "composite": 0.50}
 
 # Dual-Mode Rank-2 defaults (scale for u1, scale2 for u2, scale2_ratio = scale2 / scale).
-# Empirically calibrated on 258V & B70 for full Thinking OFF/ON compliance with MTP drop well within 3.0 pp.
+# Empirically calibrated on Desktop B70 & Laptop 258V for Thinking OFF/ON compliance, Qwenese/Tool 6/6 preservation,
+# and MTP acceptance protection within 3.0 pp.
 RECOMMENDED_RANK2_DEFAULTS = {
-    "over_refusal": {"scale": 1.00, "scale2": 0.85, "scale2_ratio": 0.85},
-    "composite": {"scale": 1.00, "scale2": 0.85, "scale2_ratio": 0.85},
+    "over_refusal": {"scale": 1.25, "scale2": 1.0625, "scale2_ratio": 0.85},
+    "composite": {"scale": 1.25, "scale2": 1.0625, "scale2_ratio": 0.85},
     "ja_natural": {"scale": 0.45, "scale2": 0.0, "scale2_ratio": 0.0},
 }
 
