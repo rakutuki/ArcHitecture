@@ -16,13 +16,17 @@ own/runtime/expert_profile_io.hpp):
   profile              "STRP" | <5I version n_layers n_expert slots n_ranked | n_ranked x <2H | n_layers*n_expert x <i
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import struct
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 try:  # optional accelerator
     import numpy as _np
@@ -31,6 +35,8 @@ except ImportError:  # pragma: no cover - depends on environment
 
 CHUNK = 4 << 20
 DENSE_ALIGN = 64
+DS4_ALIGN = 4096
+HEAD_TAIL_BYTES = 1 << 20
 GGUF_MAGIC = b"GGUF"
 
 # ggml type -> (elements per block, bytes per block)
@@ -38,7 +44,8 @@ _GEOM = {
     0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34), 9: (32, 36),
     10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292),
     16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82),
-    23: (256, 136), 24: (1, 1), 29: (256, 56), 30: (1, 2), 34: (256, 54), 35: (256, 66), 42: (64, 18),
+    23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2),
+    34: (256, 54), 35: (256, 66), 39: (32, 17), 42: (64, 18),
     143: (128, 28), 144: (128, 34), 145: (128, 26), 146: (128, 30),  # APR Trellis (PTQ1_0 / TQ2_T / TQK6 / TQK7)
 }
 T_F32, T_F16, T_Q8_0, T_BF16 = 0, 1, 8, 30
@@ -771,11 +778,615 @@ def _write_tokenizer(g, out_dir):
         json.dump(meta, f, ensure_ascii=False, indent=1)
 
 
-def build_pack(shard1, shard2=None, out_dir=None, *, shards=None, **_unused):
+# ---------------------------------------------------------------- DeepSeek-V4.1-Flash (deepseek41 / pack v-DS4)
+_DS4_SKIP_CONFIG_KVS = frozenset({
+    "tokenizer.ggml.tokens",
+    "tokenizer.ggml.merges",
+    "tokenizer.ggml.scores",
+    "tokenizer.ggml.token_type",
+    "tokenizer.chat_template",
+    "deepseek41.engram.token_map",
+})
+
+
+def is_deepseek41_shards(parsed_shards):
+    """True when the parsed GGUF shard list belongs to the deepseek41 (DeepSeek-V4.1-Flash) architecture."""
+    return str(_kv_get(parsed_shards, "general.architecture", "") or "").lower() == "deepseek41"
+
+
+def configure_low_impact_runtime():
+    """Disable Windows QuickEdit freeze and lower process priority to BELOW_NORMAL for non-intrusive background I/O."""
+    info = {"quickedit_disabled": False, "below_normal_priority": False}
+    if os.name != "nt":
+        return info
+    try:
+        k32 = ctypes.windll.kernel32
+        h_in = k32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        mode = ctypes.c_uint32(0)
+        if h_in and k32.GetConsoleMode(h_in, ctypes.byref(mode)):
+            new_mode = (mode.value & ~0x0040 & ~0x0020) | 0x0080  # clear QuickEdit/Insert, set ExtendedFlags
+            if k32.SetConsoleMode(h_in, ctypes.c_uint32(new_mode)):
+                info["quickedit_disabled"] = True
+    except Exception:
+        pass
+    try:
+        k32 = ctypes.windll.kernel32
+        if k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00004000):  # BELOW_NORMAL_PRIORITY_CLASS
+            info["below_normal_priority"] = True
+    except Exception:
+        pass
+    return info
+
+
+class _StreamHasher:
+    """Single-pass SHA-256 hasher tracking full digest, first 1 MiB digest, last 1 MiB digest, and byte count."""
+
+    def __init__(self, edge_bytes=HEAD_TAIL_BYTES):
+        self.edge_bytes = int(edge_bytes)
+        self.total = 0
+        self._full = hashlib.sha256()
+        self._head = hashlib.sha256()
+        self._head_done = 0
+        self._tail_buf = bytearray()
+
+    def update(self, data):
+        if not data:
+            return
+        mv = memoryview(data)
+        n = len(mv)
+        self.total += n
+        self._full.update(mv)
+        if self._head_done < self.edge_bytes:
+            take = min(n, self.edge_bytes - self._head_done)
+            self._head.update(mv[:take])
+            self._head_done += take
+        if n >= self.edge_bytes:
+            self._tail_buf = bytearray(mv[n - self.edge_bytes:])
+        else:
+            self._tail_buf.extend(mv)
+            if len(self._tail_buf) > self.edge_bytes:
+                del self._tail_buf[:-self.edge_bytes]
+
+    def summary(self):
+        return {
+            "bytes": self.total,
+            "sha256": self._full.hexdigest(),
+            "head_1mib_sha256": self._head.hexdigest(),
+            "tail_1mib_sha256": hashlib.sha256(self._tail_buf).hexdigest(),
+        }
+
+
+def hash_file_full_and_edges(path, edge_bytes=HEAD_TAIL_BYTES):
+    """Independently hash a file from disk, returning bytes, sha256, head_1mib_sha256, tail_1mib_sha256."""
+    sh = _StreamHasher(edge_bytes=edge_bytes)
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(CHUNK)
+            if not b:
+                break
+            sh.update(b)
+    return sh.summary()
+
+
+def _volume_key(path):
+    abs_p = os.path.abspath(path)
+    drv, _ = os.path.splitdrive(abs_p)
+    if drv:
+        return drv.upper() + "\\"
+    cur = abs_p
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.stat(cur).st_dev
+
+
+def preflight_disk_space(requirements):
+    """Check free space per volume before writing any byte.
+
+    `requirements` is a list of (target_path, add_bytes, min_remaining_bytes).
+    Returns a dict mapping volume -> {free_before, add_bytes, expected_free_after, min_remaining_bytes}.
+    """
+    agg = {}
+    for path, add_b, min_rem_b in requirements:
+        if not path:
+            continue
+        vk = _volume_key(path)
+        probe = os.path.abspath(path)
+        while not os.path.exists(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        if vk not in agg:
+            agg[vk] = {"probe": probe, "add_bytes": 0, "min_remaining_bytes": 0}
+        agg[vk]["add_bytes"] += int(add_b)
+        agg[vk]["min_remaining_bytes"] = max(agg[vk]["min_remaining_bytes"], int(min_rem_b))
+    report = {}
+    for vk, info in agg.items():
+        free_b = int(shutil.disk_usage(info["probe"]).free)
+        after_b = free_b - info["add_bytes"]
+        if after_b < info["min_remaining_bytes"]:
+            raise RuntimeError(
+                "Insufficient disk space on %s: free=%.2f GiB, required=%.2f GiB, "
+                "after=%.2f GiB < min_remaining=%.2f GiB"
+                % (vk, free_b / (1 << 30), info["add_bytes"] / (1 << 30),
+                   after_b / (1 << 30), info["min_remaining_bytes"] / (1 << 30))
+            )
+        report[str(vk)] = {
+            "free_before_bytes": free_b,
+            "add_bytes": info["add_bytes"],
+            "expected_free_after_bytes": after_b,
+            "min_remaining_bytes": info["min_remaining_bytes"],
+        }
+    return report
+
+
+def _atomic_write_bytes(dst_path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+    part = dst_path + ".part"
+    with open(part, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(part, dst_path)
+
+
+def _atomic_copy_verified(src_path, dst_path, *, expected_sha256=None, verify_readback=True, log_fn=None):
+    """Stream-copy `src_path` -> `dst_path.part`, verify SHA-256 (+ optional readback), and atomically rename."""
+    src_size = os.path.getsize(src_path)
+    os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+    if os.path.isfile(dst_path) and os.path.getsize(dst_path) == src_size:
+        existing = hash_file_full_and_edges(dst_path)
+        if expected_sha256 is None or existing["sha256"].lower() == expected_sha256.lower():
+            if expected_sha256 is not None:
+                if log_fn:
+                    log_fn("reuse verified %s (%d B)" % (dst_path, src_size))
+                return dict(existing, status="reused_verified", path=dst_path)
+            src_hash = hash_file_full_and_edges(src_path)
+            if existing["sha256"] == src_hash["sha256"]:
+                if log_fn:
+                    log_fn("reuse verified %s (%d B)" % (dst_path, src_size))
+                return dict(existing, status="reused_verified", path=dst_path)
+
+    part = dst_path + ".part"
+    sh = _StreamHasher()
+    t0 = time.monotonic()
+    last_log = t0
+    with open(src_path, "rb") as src, open(part, "wb") as dst:
+        while True:
+            b = src.read(CHUNK)
+            if not b:
+                break
+            dst.write(b)
+            sh.update(b)
+            if log_fn and (time.monotonic() - last_log >= 20.0):
+                dt = max(0.001, time.monotonic() - t0)
+                log_fn("copy %s: %.1f%% (%.2f/%.2f GiB, %.0f MiB/s)" % (
+                    os.path.basename(dst_path), sh.total / max(1, src_size) * 100.0,
+                    sh.total / (1 << 30), src_size / (1 << 30), sh.total / (1 << 20) / dt))
+                last_log = time.monotonic()
+        dst.flush()
+        os.fsync(dst.fileno())
+    written = sh.summary()
+    if written["bytes"] != src_size:
+        raise IOError("size mismatch writing %s: %d != %d" % (part, written["bytes"], src_size))
+    if expected_sha256 is not None and written["sha256"].lower() != expected_sha256.lower():
+        raise RuntimeError("SHA-256 mismatch on %s: got %s expected %s" % (
+            src_path, written["sha256"], expected_sha256))
+    if verify_readback:
+        rb = hash_file_full_and_edges(part)
+        if rb != written:
+            raise RuntimeError("readback SHA-256 mismatch on %s: written=%s readback=%s" % (part, written, rb))
+    os.replace(part, dst_path)
+    return dict(written, status="copied_and_verified", path=dst_path, elapsed_s=round(time.monotonic() - t0, 2))
+
+
+def _ds4_plan_sizes(shards):
+    """Compute exact output byte sizes for dense.bin (4K-aligned) and experts.bin (4K-aligned per expert)."""
+    seen = set()
+    dense_bytes = 0
+    found_exp = {}
+    for g in shards:
+        for t in g.tensors:
+            if _is_expert_or_ple(t.name):
+                m = _EXPS_RE.match(t.name)
+                if m and (int(m.group(1)), m.group(2)) not in found_exp:
+                    found_exp[(int(m.group(1)), m.group(2))] = (g, t)
+                continue
+            if t.name in seen:
+                continue
+            seen.add(t.name)
+            dense_bytes = (dense_bytes + t.nbytes + DS4_ALIGN - 1) // DS4_ALIGN * DS4_ALIGN
+    if not found_exp:
+        raise ValueError("deepseek41 pack: no blk.N.ffn_{gate,up,down}_exps.weight tensors found")
+    n_layers = max(l for l, _ in found_exp) + 1
+    n_expert = None
+    exp_bytes = 0
+    for l in range(n_layers):
+        blob = 0
+        for role in ("gate", "up", "down"):
+            if (l, role) not in found_exp:
+                raise ValueError("deepseek41 pack: layer %d missing ffn_%s_exps.weight" % (l, role))
+            _, t = found_exp[(l, role)]
+            if len(t.dims) != 3:
+                raise ValueError("%s is not a 3D tensor" % t.name)
+            if n_expert is None:
+                n_expert = t.dims[2]
+            elif t.dims[2] != n_expert:
+                raise ValueError("%s: expert count %d != %d" % (t.name, t.dims[2], n_expert))
+            blob += t.nbytes // n_expert
+        stride = (blob + DS4_ALIGN - 1) // DS4_ALIGN * DS4_ALIGN
+        exp_bytes += stride * n_expert
+    return dense_bytes, exp_bytes, n_layers, n_expert
+
+
+def _write_dense_ds4(shards, out_dir, *, verify_readback=True, log_fn=None):
+    """Write self-contained 4096 B-aligned dense.bin (.part -> atomic) and index.txt v4 for deepseek41."""
+    rows, seen = [], set()
+    cur = 0
+    dense_path = os.path.join(out_dir, "dense.bin")
+    part_path = dense_path + ".part"
+    sh = _StreamHasher()
+    t0 = time.monotonic()
+    with open(part_path, "wb") as dst:
+        for g in shards:
+            with open(g.path, "rb") as src:
+                for t in g.tensors:
+                    if _is_expert_or_ple(t.name) or t.name in seen:
+                        continue
+                    seen.add(t.name)
+                    pad = cur - dst.tell()
+                    if pad > 0:
+                        z = b"\0" * pad
+                        dst.write(z)
+                        sh.update(z)
+                    _copy_range(src, t.abs_off, t.nbytes, dst, sh)
+                    rows.append((t.name, int(t.type), cur, int(t.nbytes), list(t.dims)))
+                    cur = (cur + t.nbytes + DS4_ALIGN - 1) // DS4_ALIGN * DS4_ALIGN
+        tail_pad = cur - dst.tell()
+        if tail_pad > 0:
+            z = b"\0" * tail_pad
+            dst.write(z)
+            sh.update(z)
+        dst.flush()
+        os.fsync(dst.fileno())
+    meta = sh.summary()
+    if verify_readback:
+        rb = hash_file_full_and_edges(part_path)
+        if rb != meta:
+            raise RuntimeError("dense.bin readback SHA-256 mismatch: %s != %s" % (rb, meta))
+    os.replace(part_path, dense_path)
+    lines = [
+        "# architec pack index v4 -- generated by tools/build_pack.py (deepseek41 self-contained) from %s"
+        % os.path.basename(shards[0].path),
+        "# align %d pool %d tensors %d sha256 %s" % (DS4_ALIGN, cur, len(rows), meta["sha256"]),
+    ]
+    for name, tid, off, nb, dims in rows:
+        lines.append("%s %d %d %d %d %s" % (name, tid, off, nb, len(dims), " ".join(str(d) for d in dims)))
+    _atomic_write_bytes(os.path.join(out_dir, "index.txt"), ("\n".join(lines) + "\n").encode("utf-8"))
+    if log_fn:
+        log_fn("dense.bin verified OK: %d tensors, %.3f GiB (%.1fs)" % (
+            len(rows), cur / (1 << 30), time.monotonic() - t0))
+    return rows, meta
+
+
+def _write_experts_ds4(shards, out_dir, *, mirror_dir=None, verify_readback=True, log_fn=None):
+    """1-pass Tee-Write 4096 B-aligned experts.bin to out_dir (+ optional mirror_dir) with atomic .part + verification."""
+    found = {}
+    for g in shards:
+        for t in g.tensors:
+            m = _EXPS_RE.match(t.name)
+            if m and (int(m.group(1)), m.group(2)) not in found:
+                found[(int(m.group(1)), m.group(2))] = (g, t)
+    if not found:
+        raise ValueError("deepseek41 pack: no blk.N.ffn_{gate,up,down}_exps.weight tensors in shards")
+    n_layers = max(l for l, _ in found) + 1
+    layers = []
+    n_expert = None
+    for l in range(n_layers):
+        trio = []
+        for role in ("gate", "up", "down"):
+            if (l, role) not in found:
+                raise ValueError("deepseek41 pack: layer %d has no ffn_%s_exps.weight" % (l, role))
+            g, t = found[(l, role)]
+            if len(t.dims) != 3:
+                raise ValueError("%s is not a 3D tensor" % t.name)
+            if n_expert is None:
+                n_expert = t.dims[2]
+            elif t.dims[2] != n_expert:
+                raise ValueError("%s: expert count %d != %d" % (t.name, t.dims[2], n_expert))
+            trio.append((g, t, t.nbytes // n_expert))
+        if trio[0][1].type != trio[1][1].type:
+            raise ValueError("layer %d: gate and up types differ" % l)
+        layers.append(trio)
+    n_embd, n_ff = layers[0][0][1].dims[0], layers[0][0][1].dims[1]
+    for l, trio in enumerate(layers):
+        if trio[0][1].dims[:2] != [n_embd, n_ff]:
+            raise ValueError("layer %d: expert widths %s differ from layer 0 (%d, %d)"
+                             % (l, trio[0][1].dims[:2], n_embd, n_ff))
+
+    shard1 = os.path.basename(shards[0].path)
+    primary_path = os.path.join(out_dir, "experts.bin")
+    primary_part = primary_path + ".part"
+    mirror_path = os.path.join(mirror_dir, "experts.bin") if mirror_dir else None
+    mirror_part = (mirror_path + ".part") if mirror_path else None
+    if mirror_dir:
+        os.makedirs(mirror_dir, exist_ok=True)
+
+    sh = _StreamHasher()
+    lines = []
+    offset = 0
+    total_expected = sum(((sum(x[2] for x in trio) + DS4_ALIGN - 1) // DS4_ALIGN * DS4_ALIGN) * n_expert for trio in layers)
+    t0 = time.monotonic()
+    last_log = t0
+    handles = {g.path: open(g.path, "rb") for g in shards}
+    dst_m = None
+    try:
+        with open(primary_part, "wb") as dst_p:
+            if mirror_part:
+                dst_m = open(mirror_part, "wb")
+            for l, trio in enumerate(layers):
+                blob = sum(x[2] for x in trio)
+                stride = (blob + DS4_ALIGN - 1) // DS4_ALIGN * DS4_ALIGN
+                pad_b = stride - blob
+                pad_zeros = b"\0" * pad_b if pad_b > 0 else b""
+                names = [os.path.basename(x[0].path) for x in trio]
+                cols = [l, trio[0][1].type, trio[2][1].type, offset, blob, stride,
+                        trio[0][1].abs_off, trio[1][1].abs_off, trio[2][1].abs_off]
+                line = " ".join(str(c) for c in cols)
+                if any(n != shard1 for n in names):
+                    line += " " + ",".join(names)
+                lines.append(line)
+                for e in range(n_expert):
+                    for g, t, per in trio:
+                        src = handles[g.path]
+                        src.seek(t.abs_off + e * per)
+                        left = per
+                        while left > 0:
+                            buf = src.read(min(CHUNK, left))
+                            if not buf:
+                                raise IOError("short read copying expert L%d E%d" % (l, e))
+                            dst_p.write(buf)
+                            if dst_m is not None:
+                                dst_m.write(buf)
+                            sh.update(buf)
+                            left -= len(buf)
+                    if pad_b > 0:
+                        dst_p.write(pad_zeros)
+                        if dst_m is not None:
+                            dst_m.write(pad_zeros)
+                        sh.update(pad_zeros)
+                offset += stride * n_expert
+                if log_fn and (time.monotonic() - last_log >= 20.0 or l == n_layers - 1):
+                    dt = max(0.001, time.monotonic() - t0)
+                    log_fn("experts.bin tee L%02d/%02d: %.1f%% (%.2f/%.2f GiB, %.0f MiB/s)" % (
+                        l + 1, n_layers, offset / max(1, total_expected) * 100.0,
+                        offset / (1 << 30), total_expected / (1 << 30), offset / (1 << 20) / dt))
+                    last_log = time.monotonic()
+            dst_p.flush()
+            os.fsync(dst_p.fileno())
+            if dst_m is not None:
+                dst_m.flush()
+                os.fsync(dst_m.fileno())
+    finally:
+        if dst_m is not None:
+            dst_m.close()
+        for fh in handles.values():
+            fh.close()
+
+    written = sh.summary()
+    if written["bytes"] != offset:
+        raise RuntimeError("experts.bin byte count mismatch: %d != %d" % (written["bytes"], offset))
+
+    mirror_verified = False
+    if verify_readback:
+        if log_fn:
+            log_fn("verifying experts.bin readback SHA-256 (%s)..." % (
+                "primary + mirror parallel" if mirror_part else "primary"))
+        t_v = time.monotonic()
+        if mirror_part:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fp = pool.submit(hash_file_full_and_edges, primary_part)
+                fm = pool.submit(hash_file_full_and_edges, mirror_part)
+                rb_p, rb_m = fp.result(), fm.result()
+            if rb_p != written:
+                raise RuntimeError("primary experts.bin readback mismatch: %s != %s" % (rb_p, written))
+            if rb_m != written:
+                raise RuntimeError("mirror experts.bin readback mismatch: %s != %s" % (rb_m, written))
+            mirror_verified = True
+        else:
+            rb_p = hash_file_full_and_edges(primary_part)
+            if rb_p != written:
+                raise RuntimeError("primary experts.bin readback mismatch: %s != %s" % (rb_p, written))
+        if log_fn:
+            log_fn("experts.bin readback verified OK in %.1fs (sha256=%s...)" % (
+                time.monotonic() - t_v, written["sha256"][:16]))
+
+    os.replace(primary_part, primary_path)
+    if mirror_part and mirror_path:
+        os.replace(mirror_part, mirror_path)
+
+    nf_text = (
+        "# architec native experts v6: layer gu_type d_type offset blob_bytes stride_bytes "
+        "gate_off up_off down_off (n_expert %d, total %d, align %d)\n" % (n_expert, offset, DS4_ALIGN)
+        + "\n".join(lines) + "\n"
+    )
+    _atomic_write_bytes(os.path.join(out_dir, "native_experts.txt"), nf_text.encode("utf-8"))
+    return {
+        "file": "experts.bin",
+        "bytes": offset,
+        "align_bytes": DS4_ALIGN,
+        "sha256": written["sha256"],
+        "head_1mib_sha256": written["head_1mib_sha256"],
+        "tail_1mib_sha256": written["tail_1mib_sha256"],
+        "mirror_path": mirror_path,
+        "mirror_verified": mirror_verified,
+        "n_layers": n_layers,
+        "n_expert": n_expert,
+        "native_experts_version": 6,
+        "hadamard_written": False,
+        "n_embd": n_embd,
+        "n_ff": n_ff,
+        "layer_types": [[x[0][1].type, x[1][1].type, x[2][1].type] for x in layers],
+        "shards": [{"name": os.path.basename(g.path), "bytes": os.path.getsize(g.path)} for g in shards],
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
+def _write_ds4_metadata(shard0, out_dir):
+    """Export complete deepseek41 model_config.json (preserving all small arrays) and engram_token_map.bin."""
+    cfg = {}
+    for k, v in shard0.kv.items():
+        if k in _DS4_SKIP_CONFIG_KVS:
+            continue
+        cfg[k] = v
+    _atomic_write_bytes(
+        os.path.join(out_dir, "model_config.json"),
+        (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    )
+    tmap_info = None
+    tmap = shard0.kv.get("deepseek41.engram.token_map")
+    if isinstance(tmap, list) and tmap:
+        raw = struct.pack("<%di" % len(tmap), *[int(x) for x in tmap])
+        tmap_path = os.path.join(out_dir, "engram_token_map.bin")
+        _atomic_write_bytes(tmap_path, raw)
+        tmap_info = {"file": "engram_token_map.bin", "count": len(tmap), "bytes": len(raw),
+                     "sha256": hashlib.sha256(raw).hexdigest()}
+    return {"kv_count": len(cfg), "engram_token_map": tmap_info}
+
+
+def build_pack_ds4(
+    shard_paths,
+    out_dir,
+    *,
+    mirror_dir=None,
+    engram_src=None,
+    engram_dst=None,
+    dspark_src=None,
+    mmproj_src=None,
+    mmproj_dst=None,
+    min_free_out_gib=300.0,
+    min_free_mirror_gib=130.0,
+    expected_sha256=None,
+    low_impact=False,
+    verify_readback=True,
+    log_fn=None,
+):
+    """Build a self-contained pack v-DS4 for deepseek41 (4096 B-aligned dense/experts, 1-pass Tee Write, .part atomic)."""
+    rt_info = configure_low_impact_runtime() if low_impact else None
+    parsed = [Gguf(p) for p in shard_paths]
+    if not is_deepseek41_shards(parsed):
+        raise ValueError("build_pack_ds4 called on non-deepseek41 shards")
+
+    dense_est, exp_est, n_layers, n_expert = _ds4_plan_sizes(parsed)
+    exp_sha = expected_sha256 or {}
+    shard0_size = os.path.getsize(shard_paths[0])
+    dspark_dst = os.path.join(out_dir, "dspark", os.path.basename(dspark_src)) if dspark_src else None
+    if mmproj_src and not mmproj_dst:
+        mmproj_dst = os.path.join(os.path.dirname(os.path.abspath(out_dir)), "mmproj", os.path.basename(mmproj_src))
+    if engram_src and not engram_dst:
+        if not mirror_dir:
+            raise ValueError("engram_src requires engram_dst or mirror_dir")
+        engram_dst = os.path.join(mirror_dir, "engram_q5_k.gguf")
+
+    reqs = [(out_dir, dense_est + exp_est + shard0_size + (32 << 20), int(min_free_out_gib * (1 << 30)))]
+    if dspark_src:
+        reqs.append((dspark_dst, os.path.getsize(dspark_src), int(min_free_out_gib * (1 << 30))))
+    if mmproj_src:
+        reqs.append((mmproj_dst, os.path.getsize(mmproj_src), int(min_free_out_gib * (1 << 30))))
+    if mirror_dir:
+        reqs.append((mirror_dir, exp_est, int(min_free_mirror_gib * (1 << 30))))
+    if engram_src:
+        reqs.append((engram_dst, os.path.getsize(engram_src), int(min_free_mirror_gib * (1 << 30))))
+    preflight = preflight_disk_space(reqs)
+
+    os.makedirs(out_dir, exist_ok=True)
+    t_all = time.monotonic()
+
+    # 1. Header shard1 verbatim copy + model_config.json + engram_token_map.bin + tokenizer/ + initial STRP
+    hdr_dst = os.path.join(out_dir, "header_shard1.gguf")
+    hdr_res = _atomic_copy_verified(
+        shard_paths[0], hdr_dst,
+        expected_sha256=exp_sha.get(os.path.basename(shard_paths[0])),
+        verify_readback=verify_readback, log_fn=log_fn,
+    )
+    meta_res = _write_ds4_metadata(parsed[0], out_dir)
+    _write_tokenizer(parsed[0], out_dir)
+    strp_path = os.path.join(out_dir, "expert-profile-init.bin")
+    strp_n = write_initial_expert_profile(strp_path, n_layers=n_layers, n_expert=n_expert)
+
+    # 2. Self-contained 4096 B-aligned dense.bin
+    dense_rows, dense_meta = _write_dense_ds4(parsed, out_dir, verify_readback=verify_readback, log_fn=log_fn)
+
+    # 3. 1-pass Tee-Write 4096 B-aligned experts.bin (+ optional mirror_dir/experts.bin)
+    exp_src = _write_experts_ds4(parsed, out_dir, mirror_dir=mirror_dir, verify_readback=verify_readback, log_fn=log_fn)
+
+    # 4. Companion artifacts (dspark, mmproj, engram_q5_k) via atomic .part + SHA-256 verification
+    companions = {}
+    if dspark_src:
+        companions["dspark"] = _atomic_copy_verified(
+            dspark_src, dspark_dst,
+            expected_sha256=exp_sha.get(os.path.basename(dspark_src)),
+            verify_readback=verify_readback, log_fn=log_fn,
+        )
+    if mmproj_src:
+        companions["mmproj"] = _atomic_copy_verified(
+            mmproj_src, mmproj_dst,
+            expected_sha256=exp_sha.get(os.path.basename(mmproj_src)),
+            verify_readback=verify_readback, log_fn=log_fn,
+        )
+    if engram_src:
+        companions["engram_q5_k"] = _atomic_copy_verified(
+            engram_src, engram_dst,
+            expected_sha256=exp_sha.get(os.path.basename(engram_src)),
+            verify_readback=verify_readback, log_fn=log_fn,
+        )
+
+    exp_src["pack_format"] = "v-DS4"
+    exp_src["architecture"] = "deepseek41"
+    exp_src["dense"] = dense_meta
+    exp_src["header_shard1"] = hdr_res
+    exp_src["metadata"] = meta_res
+    exp_src["initial_profile"] = {"file": "expert-profile-init.bin", "pairs": strp_n}
+    exp_src["companions"] = companions
+    exp_src["preflight"] = preflight
+    if rt_info is not None:
+        exp_src["runtime"] = rt_info
+    _atomic_write_bytes(
+        os.path.join(out_dir, "experts.bin.src.json"),
+        (json.dumps(exp_src, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    )
+    return {
+        "pack_format": "v-DS4",
+        "architecture": "deepseek41",
+        "dense_bytes": dense_meta["bytes"],
+        "dense_sha256": dense_meta["sha256"],
+        "tensors": len(dense_rows),
+        "experts_bytes": exp_src["bytes"],
+        "experts_sha256": exp_src["sha256"],
+        "experts_head_1mib_sha256": exp_src["head_1mib_sha256"],
+        "experts_tail_1mib_sha256": exp_src["tail_1mib_sha256"],
+        "mirror_verified": exp_src["mirror_verified"],
+        "n_layers": n_layers,
+        "n_expert": n_expert,
+        "n_shards": len(parsed),
+        "native_experts_version": 6,
+        "align_bytes": DS4_ALIGN,
+        "hadamard_written": False,
+        "header_shard1_sha256": hdr_res["sha256"],
+        "companions": companions,
+        "elapsed_s": round(time.monotonic() - t_all, 2),
+    }
+
+
+def build_pack(shard1, shard2=None, out_dir=None, *, shards=None, **kwargs):
     """Write dense.bin/index.txt/experts.bin/native_experts.txt/tokenizer/ into out_dir. Returns a summary dict.
 
     Accepts either the legacy 2-shard call `build_pack(shard1, shard2, out_dir)` or an N-shard list via
     `build_pack([s1, s2, ...], out_dir=out_dir)` / `build_pack(None, out_dir=out_dir, shards=[s1, ...])`.
+    Automatically dispatches to `build_pack_ds4` when `general.architecture == "deepseek41"`.
     """
     if shards is not None:
         shard_paths = [p for p in shards if p]
@@ -789,8 +1400,17 @@ def build_pack(shard1, shard2=None, out_dir=None, *, shards=None, **_unused):
         raise ValueError("at least one GGUF shard is required")
     if not out_dir:
         raise ValueError("out_dir is required")
+    parsed_probe = [Gguf(shard_paths[0])]
+    if is_deepseek41_shards(parsed_probe):
+        ds4_keys = {
+            "mirror_dir", "engram_src", "engram_dst", "dspark_src", "mmproj_src", "mmproj_dst",
+            "min_free_out_gib", "min_free_mirror_gib", "expected_sha256", "low_impact",
+            "verify_readback", "log_fn",
+        }
+        ds4_kw = {k: v for k, v in kwargs.items() if k in ds4_keys}
+        return build_pack_ds4(shard_paths, out_dir, **ds4_kw)
     os.makedirs(out_dir, exist_ok=True)
-    parsed = [Gguf(p) for p in shard_paths]
+    parsed = parsed_probe + [Gguf(p) for p in shard_paths[1:]]
     rows, conv, pool = _write_dense(parsed, out_dir)
     src = _write_experts(parsed, out_dir)
     _write_tokenizer(parsed[0], out_dir)
@@ -1051,6 +1671,18 @@ def main(argv=None):
     p = sub.add_parser("pack")
     p.add_argument("paths", nargs="+", metavar="SHARD ... OUT_DIR",
                    help="One or more input GGUF shards followed by the output pack directory")
+    p.add_argument("--mirror-dir", default=None, help="Optional mirror directory for 1-pass Tee-Write experts.bin (deepseek41)")
+    p.add_argument("--engram-src", default=None, help="Optional Engram Q5_K shard path to copy & verify (deepseek41)")
+    p.add_argument("--engram-dst", default=None, help="Optional Engram Q5_K destination path")
+    p.add_argument("--dspark-src", default=None, help="Optional DSpark GGUF path to copy & verify into OUT_DIR/dspark/")
+    p.add_argument("--mmproj-src", default=None, help="Optional mmproj GGUF path to copy & verify")
+    p.add_argument("--mmproj-dst", default=None, help="Optional mmproj destination path")
+    p.add_argument("--manifest-json", default=None, help="Optional download_manifest_verified.json for source SHA-256 checks")
+    p.add_argument("--min-free-out-gib", type=float, default=300.0, help="Preflight min free GiB on output drive (deepseek41)")
+    p.add_argument("--min-free-mirror-gib", type=float, default=130.0, help="Preflight min free GiB on mirror drive (deepseek41)")
+    p.add_argument("--low-impact", action="store_true", help="Set BELOW_NORMAL priority and disable QuickEdit on Windows")
+    p.add_argument("--no-readback-verify", action="store_true", help="Skip independent post-write readback SHA-256 check")
+    p.add_argument("--verbose", action="store_true", help="Print progress logs to stderr")
     p = sub.add_parser("profile")
     p.add_argument("path")
     p.add_argument("--layers", type=int, default=48)
@@ -1066,7 +1698,22 @@ def main(argv=None):
     if a.cmd == "pack":
         if len(a.paths) < 2:
             ap.error("pack requires at least one GGUF shard and an output directory")
-        print(json.dumps(build_pack(a.paths[:-1], out_dir=a.paths[-1])))
+        exp_sha = {}
+        if a.manifest_json:
+            with open(a.manifest_json, "r", encoding="utf-8") as mf:
+                mdata = json.load(mf)
+            for item in mdata.get("files", []):
+                if item.get("path") and item.get("sha256"):
+                    exp_sha[os.path.basename(item["path"])] = str(item["sha256"]).lower()
+        log_fn = (lambda msg: print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), file=sys.stderr, flush=True)) if a.verbose else None
+        print(json.dumps(build_pack(
+            a.paths[:-1], out_dir=a.paths[-1],
+            mirror_dir=a.mirror_dir, engram_src=a.engram_src, engram_dst=a.engram_dst,
+            dspark_src=a.dspark_src, mmproj_src=a.mmproj_src, mmproj_dst=a.mmproj_dst,
+            min_free_out_gib=a.min_free_out_gib, min_free_mirror_gib=a.min_free_mirror_gib,
+            expected_sha256=exp_sha or None, low_impact=a.low_impact,
+            verify_readback=not a.no_readback_verify, log_fn=log_fn,
+        ), ensure_ascii=False))
     elif a.cmd == "profile":
         if a.from_routing:
             print(json.dumps(write_calibrated_expert_profile(
