@@ -612,6 +612,9 @@ public:
     uint64_t arena_mapped_bytes() const;
 
     void set_host_pin_paused(bool paused);
+    /// Phase E1-B: bytes VirtualLock-ed by the own pager (atomic read) and Stage 1 cold-side release.
+    uint64_t host_pin_locked_bytes() const;
+    uint64_t yield_cold_host_pin_bytes(uint64_t target_bytes);
 
 private:
     void* arena_ = nullptr;

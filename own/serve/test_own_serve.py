@@ -18,7 +18,8 @@ from own.serve import chat_codec as cc
 from own.serve.engine_ipc import ArchitecEngine, StrataEngine, sampling_keys
 from own.serve.server import OwnServer, Service, conversation_save_args, learned_profile_args
 from own.serve.vision_ipc import ResidentVision, VisionUnavailableError
-from own.serve.winjob import ES_CONTINUOUS, ES_SYSTEM_REQUIRED, KeepAwake, WinJob
+from own.serve.winjob import (ENABLE_EXTENDED_FLAGS, ENABLE_QUICK_EDIT_MODE, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+                              KeepAwake, WinJob, disable_console_quick_edit)
 
 ROOT = Path(__file__).resolve().parents[2]
 TINY_PNG = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
@@ -1489,6 +1490,52 @@ class TestEphemeralConfidentialMode(unittest.TestCase):
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
             shutil.rmtree(bin_dir, ignore_errors=True)
+
+
+class _MockK32:
+    def __init__(self, mode=0x0040 | 0x0001, get_ok=1, handle=7, raise_on=None):
+        self.mode, self.get_ok, self.handle, self.raise_on = mode, get_ok, handle, raise_on
+        self.set_calls = []
+
+    def GetStdHandle(self, n):
+        if self.raise_on == "handle":
+            raise OSError("boom")
+        return self.handle
+
+    def GetConsoleMode(self, h, ref):
+        if not self.get_ok:
+            return 0
+        ref._obj.value = self.mode
+        return 1
+
+    def SetConsoleMode(self, h, mode):
+        self.set_calls.append(mode)
+        return 1
+
+
+class TestDisableQuickEdit(unittest.TestCase):
+    def test_clears_quick_edit_and_sets_extended(self):
+        k = _MockK32(mode=0x0040 | 0x0001 | 0x0004)
+        self.assertTrue(disable_console_quick_edit(k))
+        self.assertEqual(len(k.set_calls), 1)
+        m = k.set_calls[0]
+        self.assertEqual(m & ENABLE_QUICK_EDIT_MODE, 0)
+        self.assertEqual(m & ENABLE_EXTENDED_FLAGS, ENABLE_EXTENDED_FLAGS)
+        self.assertEqual(m & 0x0005, 0x0005)   # other bits kept
+
+    def test_non_console_is_safe_false(self):
+        k = _MockK32(get_ok=0)
+        self.assertFalse(disable_console_quick_edit(k))
+        self.assertEqual(k.set_calls, [])
+
+    def test_exception_is_safe_false(self):
+        self.assertFalse(disable_console_quick_edit(_MockK32(raise_on="handle")))
+
+    def test_no_handle_is_false(self):
+        self.assertFalse(disable_console_quick_edit(_MockK32(handle=0)))
+
+    def test_default_never_raises(self):
+        self.assertIn(disable_console_quick_edit(), (True, False))
 
 
 if __name__ == "__main__":

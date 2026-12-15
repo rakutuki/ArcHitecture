@@ -428,6 +428,8 @@ bool ArenaExpertSource::apply_host_pin_budget(const std::vector<std::pair<int32_
 const std::string& ArenaExpertSource::arena_file_path() const { return ext::pager_arena_file_path<es::ArenaPagerBridge>(own_pager_); }
 uint64_t ArenaExpertSource::arena_mapped_bytes() const { return ext::pager_mapped_bytes<es::ArenaPagerBridge>(own_pager_); }
 void ArenaExpertSource::set_host_pin_paused(bool paused) { ext::pager_set_host_pin_paused<es::ArenaPagerBridge>(own_pager_, paused); }
+uint64_t ArenaExpertSource::host_pin_locked_bytes() const { return ext::pager_total_locked_bytes<es::ArenaPagerBridge>(own_pager_); }
+uint64_t ArenaExpertSource::yield_cold_host_pin_bytes(uint64_t target_bytes) { return ext::pager_yield_cold_locked_bytes<es::ArenaPagerBridge>(own_pager_, target_bytes); }
 bool ArenaExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const { return ext::pager_advise_pairs<es::ArenaPagerBridge>(own_pager_, pairs, n); }
 
 }

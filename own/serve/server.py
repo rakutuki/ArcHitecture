@@ -29,7 +29,7 @@ from . import structured_output as so
 from .engine_ipc import EngineDied, EngineStarting, ArchitecEngine
 from .env_util import get_env_layered
 from .vision_ipc import ResidentVision, VisionUnavailableError, _scrub_unlink
-from .winjob import KeepAwake, WinJob
+from .winjob import KeepAwake, WinJob, disable_console_quick_edit
 
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 
@@ -1281,6 +1281,7 @@ def _start_shutdown_event_watcher(srv):
 
 
 def main(argv=None):
+    disable_console_quick_edit()   # Phase E1-B: a click into the console must not freeze the engine
     ap = argparse.ArgumentParser(description="own minimal OpenAI-compatible serve layer")
     ap.add_argument("--engine", choices=["architec", "strata", "mock"], default="architec",
                     help="architec (default) or mock; 'strata' is accepted silently for compatibility")

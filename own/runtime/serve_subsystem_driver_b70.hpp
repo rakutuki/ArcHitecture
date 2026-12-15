@@ -40,6 +40,7 @@
 #include "runtime/conv_checkpoint_b70.hpp"
 #include "runtime/lang_guard_b70.hpp"
 #include "runtime/runtime_control_b70.hpp"
+#include "runtime/eviction_guard_b70.hpp"
 #include "runtime/serve_loop_b70.hpp"
 #include "runtime/serve_protocol_b70.hpp"
 #include "runtime/serve_request_driver_b70.hpp"
@@ -1885,6 +1886,14 @@ inline int run_serve_mode(B& b) {
         startup_chrono.emit_stderr(); startup_prefetcher.release_async();   // M7-4 (A1): the start-up phases, one stderr line (never stdout)
         std::fputs(archi_own::serve_proto::format_ready(o.max_context).c_str(), stdout);   // "stop": this engine honours STOP
         std::fflush(stdout);
+        // Phase E1-B / E2-B: after READY the model is resident; keep it warm and arm the eviction breaker.
+        // RAII: disarmed and its 64 B touch block freed on every way out of this function (QUIT, error returns).
+        archi_own::eviction_guard_b70::ServeEvictionGuard<O, typename O::ArenaExpertSourceT> evict_guard(
+            arena_src, O::device_info(0).integrated);
+        struct BusyCtx {
+            typename O::ArenaExpertSourceT* arena;
+            decltype(evict_guard)* evict;
+        } busy_ctx{&arena_src, &evict_guard};
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
@@ -2546,19 +2555,21 @@ inline int run_serve_mode(B& b) {
             if (step == archi_own::serve_loop_b70::LoopStep::Fail) return 1;
             // the watchdog watches a request from here until this iteration ends, whichever way it ends
             const archi_own::serve_loop_b70::BusyScope::Hooks busy_hooks{
-                [](void*) {
+                [](void* c) {
                     O::progress().allow_until_ms.store(0);
                     O::progress().busy.store(true);
                     O::progress_at("request");
+                    static_cast<BusyCtx*>(c)->evict->request_begin();   // Phase E1-B
                 },
-                [](void*) {
+                [](void* c) {
                     O::progress().busy.store(false);
                     O::progress().allow_until_ms.store(0);
                     O::progress_at("idle");
+                    static_cast<BusyCtx*>(c)->evict->request_end();   // Phase E1-B
                 },
-                &arena_src,
+                &busy_ctx,
                 // M7-4 (A4): no background pin reads while a request runs (cold prefill, decode); it resumes when idle
-                [](void* c, bool busy) { static_cast<typename O::ArenaExpertSourceT*>(c)->set_host_pin_paused(busy); },
+                [](void* c, bool busy) { static_cast<BusyCtx*>(c)->arena->set_host_pin_paused(busy); },
             };
             archi_own::serve_loop_b70::BusyScope busy_scope(busy_hooks);
             stop_req.store(false);   // a STOP that arrived between requests is stale

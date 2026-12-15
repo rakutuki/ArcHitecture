@@ -743,6 +743,16 @@ inline void pager_set_host_pin_paused(void* own_pager, bool paused) {
 }
 
 template <typename PagerT>
+inline uint64_t pager_total_locked_bytes(const void* own_pager) {
+    return own_pager != nullptr ? static_cast<const PagerT*>(own_pager)->total_locked_bytes() : 0;
+}
+
+template <typename PagerT>
+inline uint64_t pager_yield_cold_locked_bytes(void* own_pager, uint64_t target_bytes) {
+    return own_pager != nullptr ? static_cast<PagerT*>(own_pager)->yield_cold_locked_bytes(target_bytes) : 0;
+}
+
+template <typename PagerT>
 inline bool pager_advise_pairs(const void* own_pager, const std::pair<int32_t, int32_t>* pairs, int64_t n) {
     return own_pager != nullptr && static_cast<const PagerT*>(own_pager)->advise_pairs(pairs, n);
 }

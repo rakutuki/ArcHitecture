@@ -8,6 +8,31 @@ JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 JobObjectExtendedLimitInformation = 9
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_TERMINATE = 0x0001
+ENABLE_QUICK_EDIT_MODE = 0x0040
+ENABLE_EXTENDED_FLAGS = 0x0080
+STD_INPUT_HANDLE = -10
+
+
+def disable_console_quick_edit(k32=None) -> bool:
+    """Turns QuickEdit off on the console input (a click into the window would freeze stdout and the engine).
+    Safe no-op (False) off Windows, without a console (pipe/file) or on any error.  `k32` is injectable for tests."""
+    try:
+        if k32 is None:
+            if os.name != "nt":
+                return False
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        import ctypes
+        h = k32.GetStdHandle(STD_INPUT_HANDLE)
+        if not h or h == ctypes.c_void_p(-1).value:
+            return False
+        mode = ctypes.c_uint32(0)
+        if not k32.GetConsoleMode(h, ctypes.byref(mode)):
+            return False
+        new_mode = (mode.value & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS
+        return bool(k32.SetConsoleMode(h, new_mode))
+    except Exception:
+        return False
 
 
 class WinJob:

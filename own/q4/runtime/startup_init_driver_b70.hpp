@@ -61,6 +61,7 @@
 #include "../weights/mtp_gguf_q4.hpp"
 #include "../../runtime/adapt_tier_b70.hpp"
 #include "../../runtime/batch_scheduler_b70.hpp"
+#include "../../runtime/eviction_guard_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
 #include "b70_startup_policy.hpp"
 #include "../../memory/startup_prefetch_b70.hpp"
@@ -136,6 +137,7 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     archi_own::b70_startup::StartupChrono startup_chrono;   // M7-4 (A1): per-phase start-up timing (stderr only)
     archi_own::b70_startup::StartupSubChrono gpu_sub;       // M7-9 (A1): gpu_init's sub-phases (one detail line)
+    archi_own::eviction_guard_b70::disable_console_quick_edit();   // Phase E1-B: a click must not freeze stdout
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::set_terminate(O::report_and_end);   // issue #10: an exception that leaves the engine is reported, not lost
     O::install_fatal_signals();               // issue #12: and a crash says what it was and where

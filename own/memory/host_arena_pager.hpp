@@ -176,7 +176,11 @@ public:
                 const uint64_t n = std::min(kChunk, r.second - o);
                 const uint8_t* p = base_ + r.first + o;
                 if (!lock_pages(p, n)) { stats.truncated_by_os = true; goto done; }
-                locks_.emplace_back(p, n);
+                {
+                    std::lock_guard<std::mutex> lk(pin_mu_);
+                    locks_.emplace_back(p, n);
+                }
+                total_locked_bytes_.fetch_add(n, std::memory_order_acq_rel);
                 stats.locked_bytes += n;
                 ++stats.ranges_locked;
             }
@@ -264,8 +268,43 @@ public:
 
     void unlock_all() {
         stop_async_pin();   // before locks_ is touched
-        for (const auto& l : locks_) unlock_pages(l.first, l.second);
-        locks_.clear();
+        std::vector<std::pair<const uint8_t*, uint64_t>> taken;
+        {
+            std::lock_guard<std::mutex> lk(pin_mu_);
+            taken.swap(locks_);
+            total_locked_bytes_.store(0, std::memory_order_release);
+        }
+        for (const auto& l : taken) unlock_pages(l.first, l.second);
+    }
+
+    /// Phase E1-B: bytes currently VirtualLock-ed by this pager (pure atomic read, safe from any thread).
+    uint64_t total_locked_bytes() const noexcept { return total_locked_bytes_.load(std::memory_order_acquire); }
+
+    /// Phase E1-B Stage 1: releases locks from the cold end (last locked = lowest rank) until >= target_bytes are freed.
+    /// Never joins the pin thread: it only raises stop_ (no new locks) and edits locks_ under pin_mu_.
+    /// Returns the bytes actually unlocked.
+    uint64_t yield_cold_locked_bytes(uint64_t target_bytes) {
+        if (target_bytes == 0 || base_ == nullptr) return 0;
+        {
+            std::lock_guard<std::mutex> lk(pin_mu_);
+            if (!pin_done_.load(std::memory_order_acquire)) stop_.store(true, std::memory_order_release);
+        }
+        pin_cv_.notify_all();
+        uint64_t freed = 0;
+        while (freed < target_bytes) {
+            std::pair<const uint8_t*, uint64_t> l{nullptr, 0};
+            {
+                std::lock_guard<std::mutex> lk(pin_mu_);
+                if (locks_.empty()) break;
+                l = locks_.back();
+                locks_.pop_back();
+                total_locked_bytes_.fetch_sub(std::min<uint64_t>(l.second, total_locked_bytes_.load(std::memory_order_relaxed)),
+                                              std::memory_order_acq_rel);
+            }
+            unlock_pages(l.first, l.second);
+            freed += l.second;
+        }
+        return freed;
     }
 
     void close() {
@@ -419,6 +458,7 @@ private:
                         std::lock_guard<std::mutex> lk(pin_mu_);
                         locks_.emplace_back(p, r.second);
                     }
+                    total_locked_bytes_.fetch_add(r.second, std::memory_order_acq_rel);
                     async_locked_bytes_.fetch_add(r.second, std::memory_order_acq_rel);
                     async_ranges_locked_.fetch_add(1, std::memory_order_acq_rel);
                 }
@@ -522,6 +562,7 @@ private:
     std::atomic<uint64_t> async_requested_bytes_{0};
     std::atomic<uint64_t> async_locked_bytes_{0};
     std::atomic<uint64_t> async_ranges_locked_{0};
+    std::atomic<uint64_t> total_locked_bytes_{0};   // Phase E1-B: all currently locked bytes (sync + async)
 };
 
 }  // namespace archi_own

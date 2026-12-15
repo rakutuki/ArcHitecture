@@ -805,6 +805,9 @@ public:
     bool host_pin_done() const { return pager_.is_pin_done(); }
     uint64_t host_pin_async_locked_bytes() const { return pager_.async_locked_bytes(); }
     void stop_host_pin() { pager_.stop_async_pin(); }
+    /// Phase E1-B: locked bytes (pure atomic read) and Stage 1 cold-side yield.
+    uint64_t total_locked_bytes() const noexcept { return pager_.total_locked_bytes(); }
+    uint64_t yield_cold_locked_bytes(uint64_t target_bytes) { return pager_.yield_cold_locked_bytes(target_bytes); }
 
     /// The blob of (layer, expert) inside the view, or nullptr (not open, outside the geometry, outside the file).
     const uint8_t* blob_at(int64_t layer, int64_t expert) const {
