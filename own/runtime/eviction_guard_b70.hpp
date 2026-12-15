@@ -260,10 +260,48 @@ public:
         mark_gpu_activity();
     }
     void mark_request_end() {
-        st_->in_request.store(false);
         mark_gpu_activity();
         sync_expected_proc_ws();
+        st_->in_request.store(false);
     }
+
+    /// P2: covers the full lifetime of --batch decoding (including inter-window gaps where progress.busy dips).
+    /// false -> true waits for any in-flight 64 B touch; true -> false re-bases expected_proc_ws before clearing busy.
+    void notify_batch_work_state(bool active) {
+        if (active) {
+            if (!st_->batch_active.exchange(true)) {
+                { std::lock_guard<std::mutex> lk(gpu_touch_mu_); }
+                mark_gpu_activity();
+            }
+        } else {
+            if (st_->batch_active.load()) {
+                mark_gpu_activity();
+                sync_expected_proc_ws();
+                st_->batch_active.store(false);
+            }
+        }
+    }
+
+    /// P2: protects out-of-BusyScope GPU/memory ops (drain_for_request, adapt_drain, VRAM command) against touch_loop.
+    void begin_aux_gpu_op() {
+        st_->aux_gpu_inflight.fetch_add(1);
+        { std::lock_guard<std::mutex> lk(gpu_touch_mu_); }
+        mark_gpu_activity();
+    }
+    void end_aux_gpu_op() {
+        mark_gpu_activity();
+        sync_expected_proc_ws();
+        if (st_->aux_gpu_inflight.load() > 0) st_->aux_gpu_inflight.fetch_sub(1);
+    }
+    class ScopedAuxGpuOp {
+    public:
+        explicit ScopedAuxGpuOp(EvictionGuard& g) : g_(g) { g_.begin_aux_gpu_op(); }
+        ~ScopedAuxGpuOp() { g_.end_aux_gpu_op(); }
+        ScopedAuxGpuOp(const ScopedAuxGpuOp&) = delete;
+        ScopedAuxGpuOp& operator=(const ScopedAuxGpuOp&) = delete;
+    private:
+        EvictionGuard& g_;
+    };
 
     void begin_host_alloc() { st_->host_alloc_inflight.fetch_add(1); }
     void end_host_alloc() {
@@ -316,8 +354,10 @@ public:
         const uint64_t effective_expected_ws = st_->expected_proc_ws.load() + pin_delta;
         const uint64_t ref_avail = st_->ref_avail_phys.load();
 
-        // 1-B: early forced eviction (our working set jumps and the free RAM falls with it)
-        if (st_->host_alloc_inflight.load() == 0 && m.proc_ws >= effective_expected_ws + cfg_.ws_spike_bytes &&
+        // 1-B: early forced eviction (idle only: GPU-active requests / --batch / aux ops may legitimately page in
+        // unpinned MapViewOfFile regions or park conversations; their new working set is synced on completion)
+        if (!is_busy_now() && st_->host_alloc_inflight.load() == 0 &&
+            m.proc_ws >= effective_expected_ws + cfg_.ws_spike_bytes &&
             m.avail_phys + cfg_.avail_drop_confirm_bytes <= ref_avail) {
             const uint32_t streak = st_->ws_spike_streak.fetch_add(1) + 1;
             if (m.proc_ws >= effective_expected_ws + cfg_.ws_spike_instant_bytes || streak >= cfg_.ws_spike_consecutive)
@@ -360,13 +400,19 @@ public:
     uint32_t ws_spike_streak() const { return st_->ws_spike_streak.load(); }
     uint32_t commit_streak() const { return st_->commit_streak.load(); }
     bool armed() const { return st_->armed.load(); }
+    bool batch_active() const { return st_->batch_active.load(); }
+    uint32_t aux_gpu_inflight() const { return st_->aux_gpu_inflight.load(); }
+    bool is_busy_now() const {
+        return st_->in_request.load() || st_->batch_active.load() || st_->aux_gpu_inflight.load() > 0 ||
+               (ops_.engine_busy != nullptr && ops_.engine_busy(ops_.ctx));
+    }
     const EvictionGuardConfig& config() const { return cfg_; }
 
 private:
     // Everything the breaker reads or writes lives here, in one VirtualLock-ed page (Windows).
     struct LockedState {
-        std::atomic<bool> armed{false}, stop{false}, in_request{false}, touch_failed{false};
-        std::atomic<uint32_t> host_alloc_inflight{0}, ws_spike_streak{0}, commit_streak{0};
+        std::atomic<bool> armed{false}, stop{false}, in_request{false}, batch_active{false}, touch_failed{false};
+        std::atomic<uint32_t> host_alloc_inflight{0}, aux_gpu_inflight{0}, ws_spike_streak{0}, commit_streak{0};
         std::atomic<int> fired{0};
         std::atomic<uint64_t> last_gpu_done_ms{0}, last_touch_attempt_ms{0}, last_stage1_ms{0}, last_beats{0};
         std::atomic<uint64_t> expected_proc_ws{0}, ref_avail_phys{0}, ref_pin_bytes{0};
@@ -377,10 +423,6 @@ private:
         std::unique_lock<std::mutex> lk(stop_mu_);
         stop_cv_.wait_for(lk, std::chrono::milliseconds(ms), [this] { return st_->stop.load(); });
         return !st_->stop.load();
-    }
-
-    bool is_busy_now() const {
-        return st_->in_request.load() || (ops_.engine_busy != nullptr && ops_.engine_busy(ops_.ctx));
     }
 
     void touch_loop() {
@@ -463,6 +505,21 @@ public:
 
     void request_begin() { if (guard_) guard_->mark_request_begin(); }
     void request_end() { if (guard_) guard_->mark_request_end(); }
+    void notify_batch_work_state(bool active) { if (guard_) guard_->notify_batch_work_state(active); }
+    void mark_gpu_activity() { if (guard_) guard_->mark_gpu_activity(); }
+    class ScopedAuxGpuOp {
+    public:
+        explicit ScopedAuxGpuOp(ServeEvictionGuard* s) : g_(s != nullptr ? s->guard_.get() : nullptr) {
+            if (g_ != nullptr) g_->begin_aux_gpu_op();
+        }
+        ~ScopedAuxGpuOp() {
+            if (g_ != nullptr) g_->end_aux_gpu_op();
+        }
+        ScopedAuxGpuOp(const ScopedAuxGpuOp&) = delete;
+        ScopedAuxGpuOp& operator=(const ScopedAuxGpuOp&) = delete;
+    private:
+        EvictionGuard* g_;
+    };
     bool active() const { return guard_ != nullptr; }
 
 private:

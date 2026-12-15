@@ -2491,24 +2491,29 @@ inline int run_serve_mode(B& b) {
             typename O::ConversationDiskT& disk;
             Clock::time_point& disk_expired_at;
             decltype(vram_command)& vram_command_fn;
+            decltype(evict_guard)* evict;
         } loop_ctx{batch_on, piped, pipe_inflight, pump, batch_step, pipe_threads, pipe_drain, bs, adapt_tick,
                    admit_slot, admit_max_new, o, heat, profile_saved_at, save_profile, disk, disk_expired_at,
-                   vram_command};
+                   vram_command, &evict_guard};
         archi_own::serve_loop_b70::ServeLoopOps loop_ops;
         loop_ops.ctx = &loop_ctx;
         loop_ops.work_pending = [](void* c) -> bool {
             auto& x = *static_cast<ServeLoopCtx*>(c);
-            return x.batch_on_fn() || (x.piped && x.pipe_inflight_fn());
+            const bool pending = x.batch_on_fn() || (x.piped && x.pipe_inflight_fn());
+            x.evict->notify_batch_work_state(pending);   // P2: hold busy across inter-window gaps & re-base on finish
+            return pending;
         };
         loop_ops.pump = [](void* c) -> bool {
             auto& x = *static_cast<ServeLoopCtx*>(c);
             if (!(x.piped ? x.pump_fn(true) : x.batch_step_fn())) return false;
+            x.evict->mark_gpu_activity();
             // the stages' threads poll; spinning here slowed them 3x (it starved the runtime's threads)
             if (x.pipe_threads) std::this_thread::sleep_for(std::chrono::microseconds(20));
             return true;
         };
         loop_ops.drain_for_request = [](void* c) -> bool {
             auto& x = *static_cast<ServeLoopCtx*>(c);
+            typename decltype(evict_guard)::ScopedAuxGpuOp aux(x.evict);
             return !x.piped || x.pipe_drain_fn();
         };
         loop_ops.bstop = [](void* c, int b) {
@@ -2516,7 +2521,9 @@ inline int run_serve_mode(B& b) {
             if (b >= 0 && b < (int) x.bs.size()) x.bs[(size_t) b].stop = true;
         };
         loop_ops.adapt_drain = [](void* c) -> bool {
-            return static_cast<ServeLoopCtx*>(c)->adapt_tick_fn(true);
+            auto& x = *static_cast<ServeLoopCtx*>(c);
+            typename decltype(evict_guard)::ScopedAuxGpuOp aux(x.evict);
+            return x.adapt_tick_fn(true);
         };
         loop_ops.admit_reset = [](void* c) { static_cast<ServeLoopCtx*>(c)->admit_slot = -1; };
         loop_ops.slot_free = [](void* c, long b) -> bool {
@@ -2527,6 +2534,7 @@ inline int run_serve_mode(B& b) {
             auto& x = *static_cast<ServeLoopCtx*>(c);
             x.admit_slot = b;
             x.admit_max_new = mn;
+            x.evict->notify_batch_work_state(true);   // P2: no gap between BGEN BusyScope exit and loop_ops.pump
         };
         loop_ops.batch_option = [](void* c) -> int { return static_cast<ServeLoopCtx*>(c)->o.batch; };
         loop_ops.maintenance = [](void* c, bool quit) {
@@ -2544,7 +2552,9 @@ inline int run_serve_mode(B& b) {
         };
         loop_ops.batch_decoding = [](void* c) -> bool { return static_cast<ServeLoopCtx*>(c)->batch_on_fn(); };
         loop_ops.vram = [](void* c, const std::string& l, std::string& verr) {
-            static_cast<ServeLoopCtx*>(c)->vram_command_fn(l, verr);
+            auto& x = *static_cast<ServeLoopCtx*>(c);
+            typename decltype(evict_guard)::ScopedAuxGpuOp aux(x.evict);
+            x.vram_command_fn(l, verr);
         };
         archi_own::serve_loop_b70::ServeLoopDriver loop_driver(in_queue, loop_ops);
         for (;;) {

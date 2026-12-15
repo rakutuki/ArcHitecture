@@ -291,13 +291,14 @@ static int child_deadman(const char* out_path) {
     c.deadman_ms = 250;
     GuardOsOps o;   // real now_ms and real TerminateProcess; healthy fake memory so the box's real load cannot interfere
     o.sample_mem = [](void*) { MemSnapshot m; m.proc_ws = 1 * GiB; m.avail_phys = 16 * GiB; m.avail_pagefile = 32 * GiB; m.ok = true; return m; };
-    EvictionGuard g(c, o);
-    g.arm();
     const uint64_t armed_at = (uint64_t) GetTickCount64();
     {
         std::ofstream out(out_path, std::ios::trunc);
         out << armed_at << "\n";
+        out.flush();
     }
+    EvictionGuard g(c, o);
+    g.arm();
     Sleep(10000);   // never reached: the breaker kills this process
     return 0;
 }
@@ -385,6 +386,141 @@ static void test10_pager_yield() {
     std::filesystem::remove(path, ec);
 }
 
+static void test11_busy_ws_growth_and_active_guards() {
+    std::puts("[11] P1: busy MapViewOfFile/ParkStage ws growth does not trip 1-B; Stage 1 / 2 / 1-A remain active");
+    {
+        // Unpinned page-in (+3 GiB ws, -3 GiB avail) during a busy request must NOT trip 1-B,
+        // while Stage 1 yield and condition 2 still fire during the same busy request.
+        Fake f;
+        f.avail.store(10 * GiB);
+        f.yield_ret = 4 * GiB;
+        EvictionGuard g(EvictionGuardConfig{}, make_ops(f, true));
+        g.arm(false);
+        g.mark_request_begin();
+        CHECK(g.is_busy_now());
+        f.now += 1000;
+        f.ws += 3 * GiB;
+        f.avail.fetch_sub(3 * GiB);
+        for (int i = 0; i < 5; ++i) {
+            f.now += 100;
+            f.beats.fetch_add(1);
+            CHECK(g.evaluate_once() == TriggerReason::None);
+        }
+        CHECK(g.ws_spike_streak() == 0);
+
+        // Stage 1 soft yield still fires while busy if avail_phys drops below 2.5 GiB
+        f.now += 3000;
+        f.avail.store(2000 * MiB);
+        CHECK(g.evaluate_once() == TriggerReason::None);
+        CHECK(g.stage1_yield_count() == 1);
+        CHECK(g.stage1_freed_bytes() == 4 * GiB);
+
+        // Condition 2 still fires while busy if Stage 1 has nothing left and avail < 768 MiB for 300 ms
+        f.yield_ret = 0;
+        f.now += 3000;
+        f.avail.store(600 * MiB);
+        CHECK(g.evaluate_once() == TriggerReason::None);
+        f.now += 100; CHECK(g.evaluate_once() == TriggerReason::None);
+        f.now += 100; CHECK(g.evaluate_once() == TriggerReason::SystemCommitExhausted);
+
+        // Recover memory, end request -> re-bases to the +3 GiB working set; subsequent idle +2 GiB eviction trips 1-B
+        f.avail.store(7 * GiB);
+        g.mark_request_end();
+        CHECK(!g.is_busy_now());
+        CHECK(g.expected_proc_ws() == f.ws.load());
+        f.now += 100;
+        CHECK(g.evaluate_once() == TriggerReason::None);
+        f.ws += 2 * GiB;
+        f.avail.fetch_sub(1 * GiB);
+        CHECK(g.evaluate_once() == TriggerReason::EarlyEvictionWsSpike);
+    }
+    {
+        // Condition 1-A (55.0 s dead-man) still fires during a busy request if progress_beats stops advancing
+        Fake f;
+        EvictionGuard g(EvictionGuardConfig{}, make_ops(f));
+        g.arm(false);
+        g.mark_request_begin();
+        f.now += 30000;
+        f.beats.fetch_add(1);   // GPU made progress at 30 s
+        CHECK(g.evaluate_once() == TriggerReason::None);
+        f.now += 54900;         // 54.9 s without beats
+        CHECK(g.evaluate_once() == TriggerReason::None);
+        f.now += 100;           // 55.0 s without beats -> DeadmanTimeout
+        CHECK(g.evaluate_once() == TriggerReason::DeadmanTimeout);
+    }
+}
+
+static void test12_batch_and_aux_gpu_sync() {
+    std::puts("[12] P2: --batch inter-window busy hold, re-base on finish, and zero touch during batch/aux GPU ops");
+    {
+        // Deterministic state machine check: BGEN admit -> BusyScope -> exit -> batch decode (+2.5 GiB ws) -> finish
+        Fake f;
+        EvictionGuard g(EvictionGuardConfig{}, make_ops(f));
+        g.arm(false);
+        g.notify_batch_work_state(true);   // loop_ops.admit
+        CHECK(g.batch_active());
+        CHECK(g.is_busy_now());
+        g.mark_request_begin();            // BGEN BusyScope enter
+        g.mark_request_end();              // BGEN BusyScope leave -> batch_active must stay true (no idle gap)
+        CHECK(g.batch_active());
+        CHECK(g.is_busy_now());
+        f.now += 5000;
+        f.ws += 2560 * MiB;
+        f.avail.fetch_sub(2560 * MiB);
+        for (int i = 0; i < 5; ++i) {
+            f.now += 100;
+            g.mark_gpu_activity();
+            CHECK(g.evaluate_once() == TriggerReason::None);
+        }
+        CHECK(g.ws_spike_streak() == 0);
+        // All batch slots finish -> re-bases expected_proc_ws and clears batch_active
+        g.notify_batch_work_state(false);
+        CHECK(!g.batch_active());
+        CHECK(!g.is_busy_now());
+        CHECK(g.expected_proc_ws() == f.ws.load());
+        // Idle eviction right after batch finish is caught immediately
+        f.ws += 2 * GiB;
+        f.avail.fetch_sub(1 * GiB);
+        CHECK(g.evaluate_once() == TriggerReason::EarlyEvictionWsSpike);
+    }
+    {
+        // Real touch thread must emit 0 gpu_touch calls while batch_active or ScopedAuxGpuOp is held,
+        // and resume touching once idle.
+        Fake f;
+        EvictionGuardConfig c;
+        c.touch_interval_ms = 60;
+        c.touch_retry_ms = 60;
+        c.deadman_ms = 0;   // keep alive while testing touch suppression
+        GuardOsOps o = make_ops(f);
+        o.now_ms = [](void*) { return steady_ms(); };
+        o.gpu_touch = [](void* ctx) {
+            static_cast<Fake*>(ctx)->touches.fetch_add(1);
+            return true;
+        };
+        EvictionGuard g(c, o);
+        g.notify_batch_work_state(true);
+        g.arm(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(220));
+        CHECK(f.touches.load() == 0);   // suppressed while batch_active
+
+        {
+            EvictionGuard::ScopedAuxGpuOp aux(g);
+            g.notify_batch_work_state(false);   // batch ended, aux still holds busy
+            CHECK(g.aux_gpu_inflight() == 1);
+            CHECK(g.is_busy_now());
+            std::this_thread::sleep_for(std::chrono::milliseconds(220));
+            CHECK(f.touches.load() == 0);   // still suppressed during ScopedAuxGpuOp
+        }
+        CHECK(g.aux_gpu_inflight() == 0);
+        CHECK(!g.is_busy_now());
+        // Once truly idle, autonomous touch fires
+        const uint64_t t0 = steady_ms();
+        while (f.touches.load() == 0 && steady_ms() - t0 < 600) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(f.touches.load() >= 1);
+        g.disarm_and_stop();
+    }
+}
+
 int main(int argc, char** argv) {
 #if defined(_WIN32)
     if (argc >= 3 && std::strcmp(argv[1], "--child-deadman") == 0) return child_deadman(argv[2]);
@@ -401,7 +537,9 @@ int main(int argc, char** argv) {
     test8_touch_independence();
     test9_real_terminate();
     test10_pager_yield();
+    test11_busy_ws_growth_and_active_guards();
+    test12_batch_and_aux_gpu_sync();
     if (g_fail != 0) { std::printf("archi_eviction_guard_test: %d FAILED\n", g_fail); return 1; }
-    std::puts("archi_eviction_guard_test: all 10 tests passed");
+    std::puts("archi_eviction_guard_test: all 12 tests passed");
     return 0;
 }
