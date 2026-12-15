@@ -47,7 +47,6 @@ BUNDLE_FILES = (
     "docs/BUILD.md", "docs/BUILD.ja.md",
     "docs/BENCHMARKS.md", "docs/BENCHMARKS.ja.md",
     "docs/ARCHITECTURE.md", "docs/ARCHITECTURE.ja.md",
-    "docs/USAGE_AND_BENCHMARKS.md",
 )
 SRC_EXCLUDE_DIRS = set(azd.SKIP_DIRS) | {"dist", ".venv", "venv", "data", "models"}
 REQUIRED_BUNDLE_LICENSE_FILES = ("COPYING", "COPYING.LESSER", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")

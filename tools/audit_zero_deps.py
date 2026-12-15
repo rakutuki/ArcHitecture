@@ -221,7 +221,8 @@ SAFE_EMAIL_SUFFIXES = ("@users.noreply.github.com", "noreply@github.com", "norep
 REQUIRED_PUBLIC_FILES = (
     "README.md", "CHANGELOG.md", "COPYING", "COPYING.LESSER", "LICENSE", "own/LICENSE", "NOTICE",
     "THIRD_PARTY_NOTICES.md",
-    "docs/BUILD.md", "docs/USAGE_AND_BENCHMARKS.md", "config/architec.example.json",
+    "docs/BUILD.md", "docs/CLI.md", "docs/CLI.ja.md", "docs/BENCHMARKS.md", "docs/BENCHMARKS.ja.md",
+    "config/architec.example.json",
     "requirements.txt", "setup.bat", "build.bat", "download_model.bat", "start.bat",
     "tools/package_release.py", "tools/build_pack.py", "tools/prepare_model.py",
     "own/serve/bpe_tokenizer.py",

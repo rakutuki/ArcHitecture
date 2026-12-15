@@ -6,7 +6,6 @@
 
 本ドキュメントは **ArcHitecture-core v1.11.0** の全 CLI エントリポイント、バッチスクリプト、API サーバー引数、推論エンジンオプション（`architec.exe`・`architec-q4.exe`・`architec-vision.exe`・`architec-launcher.exe`）、補助ツール、HTTP API エンドポイント、および環境変数／Kill-Switch の一覧です。
 
----
 
 ## 1. ルート・バッチスクリプト（Windows）
 
@@ -19,7 +18,6 @@
 | `download_model.bat` | 対話型モデルダウンローダ＆パック変換（`tools\prepare_model.py` ラッパー）。引数なしで 4 モデル一覧を表示（Enter = `auto`）。引数指定時はそのまま転送（例：`download_model.bat --model qwen4-35b-a3b`） |
 | `start.bat` | `.venv` と oneAPI を有効化し、`ZES_ENABLE_SYSMAN=1` を設定して `own\serve\server.py --engine architec --config config\architec.json --port 8080` を起動 |
 
----
 
 ## 2. OpenAI 互換 API サーバー（`own/serve/server.py`）
 
@@ -52,7 +50,6 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `--conversation-save <dir>` | *(設定ファイル値)* | 会話 KV スナップショット保存先（`--conversation-save-compress` で `ACZ1` 圧縮） |
 | `--expert-profile <file>` / `--expert-profile-save <file>` | *(設定ファイル値)* | 学習済み MoE エキスパートプロファイルの読込／自動保存（`--expert-profile-save-every N`） |
 
----
 
 ## 3. 推論エンジン本体（`architec.exe` ＆ `architec-q4.exe`）
 
@@ -91,7 +88,6 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `--loop-tau-p1 <f>`, `--loop-tau-p2 <f>` | `2.536153` / `2.607781`（範囲 `[0, 4]`） | `Auto` Gear の Pass 1 / Pass 2 早期終了シンドローム閾値 |
 | `--loopcd-omega <f>`, `--loopcd-ref <first\|prev>` | `0.0`（OFF） / `first` | 任意の `LoopCD-Hidden` コントラスト重みと基準パス |
 
----
 
 ## 4. Vision ランナー ＆ 補助 CLI バイナリ
 
@@ -104,7 +100,6 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `architec-dequant.exe` | *(セルフテスト)* | 独立 CPU 逆量子化カーネルの単体検証 |
 | `architec-plan.exe` | `--vram`, `--max-context`, `--dense`, `--embd`, `--state`, `--pool`, `--workspace`, `--help` | VRAM・エキスパート枠配置計画のオフライン試算 |
 
----
 
 ## 5. Python 管理・監査・梱包ツール（`tools/`）
 
@@ -130,7 +125,8 @@ python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 | `tools/package_release.py` | `--build-dir <dir>`, `--out-dir <dir>`, `--version <ver>`, `--target-arch <arch>`, `--verify` | 決定論的ソース＆バイナリ配布 ZIP 生成および改ざん／同梱ゼロ検証（`dll=0, gguf=0, safetensors=0`） |
 | `tools/generate_launcher_icon.py` | `--out <ico>`, `--check`, `--dump-png-dir <dir>` | 標準ライブラリのみで 4 サイズ（`16/32/48/256 px`）Win32 `.ico` を決定論生成・照合 |
 
----
+> **注意（`ArcHitecture-H` 自己校正時の空き物理 RAM）**: `tools/calibrate_cvec.py` で `Qwen3.8-Flash-Next`（`2560d`）のフル自己校正を実行する際、64 GB RAM 環境でも一時的に空き物理 RAM が `1 GiB` 未満（実測 `0.26〜0.85 GiB`）まで低下するため、実行前に他の大容量アプリケーションを閉じてください。
+
 
 ## 6. HTTP API エンドポイント（`:8080`）
 
@@ -170,7 +166,6 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 }'
 ```
 
----
 
 ## 7. 主な環境変数 ＆ Kill-Switch
 
@@ -187,7 +182,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `ARCHI_VRAM_BUDGET_MIB=<M>` | `architec-q4.exe` の連続 VRAM 上限（MiB） |
 | `ARCHI_MTP_DISABLE=1` | `architec-q4.exe` の内蔵 `blk.40` MTP を強制無効化 |
 | `ARCHI_MTP_DRAFT_VOCAB=<path\|off>` | `--draft-vocab` の環境変数指定（`off`/`none`/`0` で無効化；明示指定時の不正パスはエラー停止） |
-| `ARCHI_UMA_DISABLE=1` | `ArcHitecture-Small` の iGPU UMA 自動ポリシーを強制無効化する Kill-Switch（従来 dGPU 経路へ復帰） |
+| `ARCHI_UMA_DISABLE=1` | `ArcHitecture-S` の iGPU UMA 自動ポリシーを強制無効化する Kill-Switch（従来 dGPU 経路へ復帰） |
 | `ARCHI_UMA_WDDM_CAP_MIB=<M>` / `ARCHI_UMA_L2_MIB=<M>` | Windows WDDM GPU レジデンシ上限（`0` で解除）／WDDM 枠外 L2 Victim/LRU キャッシュ容量（既定最大 `2048 MiB`）の上書き |
 | `ARCHI_BATCH_DISABLE=1` | マルチスロット並列を強制無効化（単一スロット化） |
 | `ARCHITEC_DISABLE_LOOP=1` | Adaptive Looped（`F-loop`）実行を強制無効化する Kill-Switch |

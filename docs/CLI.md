@@ -6,7 +6,6 @@
 
 This document lists all CLI entry points, batch scripts, server options, engine flags (`architec.exe`, `architec-q4.exe`, `architec-vision.exe`, `architec-launcher.exe`), utility tools, HTTP API endpoints, and environment variables in **ArcHitecture-core v1.11.0**.
 
----
 
 ## 1. Root Batch Scripts (Windows)
 
@@ -19,7 +18,6 @@ Run from the repository or extracted binary bundle root:
 | `download_model.bat` | Guided model downloader / pack builder (wrapper around `tools\prepare_model.py`). Without arguments: prints catalog and prompts (Enter = `auto`). With arguments: passes flags directly to `tools\prepare_model.py` (e.g. `download_model.bat --model qwen4-35b-a3b`) |
 | `start.bat` | Activates `.venv` & oneAPI, sets `ZES_ENABLE_SYSMAN=1`, and launches `own\serve\server.py --engine architec --config config\architec.json --port 8080` |
 
----
 
 ## 2. OpenAI-Compatible API Server (`own/serve/server.py`)
 
@@ -52,7 +50,6 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `--conversation-save <dir>` | *(from config)* | Directory for persisted conversation KV snapshots (`ACZ1` compressed when `--conversation-save-compress` is set) |
 | `--expert-profile <file>` / `--expert-profile-save <file>` | *(from config)* | Load/save learned MoE expert routing profile (`--expert-profile-save-every N`) |
 
----
 
 ## 3. Core Inference Engines (`architec.exe` & `architec-q4.exe`)
 
@@ -73,7 +70,7 @@ Both binaries share the core CLI contract; `architec-q4.exe` adds Qwen4-specific
 | **Vision** | `--vision` | Enable multimodal embedding input channel in `--serve` mode |
 | **Diagnostics** | `--stats`, `--stage-timing`, `--hw-bench`, `--kernel-bench`, `--no-capture` | Performance / profiling diagnostics |
 
-### 3.2 `architec-q4.exe` Exclusive Flags (`ArcHitecture-F`, `ArcHitecture-F-loop` & `ArcHitecture-Small`)
+### 3.2 `architec-q4.exe` Exclusive Flags (`ArcHitecture-F`, `ArcHitecture-F-loop` & `ArcHitecture-S`)
 
 | Flag | Default / Values | Description |
 |---|---|---|
@@ -91,7 +88,6 @@ Both binaries share the core CLI contract; `architec-q4.exe` adds Qwen4-specific
 | `--loop-tau-p1 <f>`, `--loop-tau-p2 <f>` | `2.536153` / `2.607781` (`[0, 4]`) | `Auto` Gear early-exit syndrome thresholds for Pass 1 / Pass 2 |
 | `--loopcd-omega <f>`, `--loopcd-ref <first\|prev>` | `0.0` (OFF) / `first` | Optional `LoopCD-Hidden` contrastive decoding weight and reference pass |
 
----
 
 ## 4. Vision Runner & Standalone Utilities
 
@@ -104,7 +100,6 @@ Both binaries share the core CLI contract; `architec-q4.exe` adds Qwen4-specific
 | `architec-dequant.exe` | *(self-test)* | Run standalone CPU dequantization kernel verification |
 | `architec-plan.exe` | `--vram`, `--max-context`, `--dense`, `--embd`, `--state`, `--pool`, `--workspace`, `--help` | Compute VRAM/expert-slot placement plans offline |
 
----
 
 ## 5. Python Management & Audit Tools (`tools/`)
 
@@ -130,7 +125,8 @@ python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 | `tools/package_release.py` | `--build-dir <dir>`, `--out-dir <dir>`, `--version <ver>`, `--target-arch <arch>`, `--verify` | Build and verify deterministic source + binary ZIPs (`dll=0, gguf=0, safetensors=0`) |
 | `tools/generate_launcher_icon.py` | `--out <ico>`, `--check`, `--dump-png-dir <dir>` | Deterministically generate/verify the 4-size (`16/32/48/256 px`) Win32 `.ico` using stdlib only |
 
----
+> **Note (`ArcHitecture-H` self-calibration RAM headroom)**: Full self-calibration of `Qwen3.8-Flash-Next` (`2560d`) via `tools/calibrate_cvec.py` can temporarily reduce free physical RAM below `1 GiB` (`0.26–0.85 GiB` measured) even on 64 GB RAM systems; close other memory-intensive applications before running it.
+
 
 ## 6. HTTP API Endpoints (`:8080`)
 
@@ -170,7 +166,6 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 }'
 ```
 
----
 
 ## 7. Key Environment Variables & Kill-Switches
 
@@ -187,7 +182,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `ARCHI_VRAM_BUDGET_MIB=<M>` | Continuous VRAM cap in MiB for `architec-q4.exe` |
 | `ARCHI_MTP_DISABLE=1` | Hard-disables embedded `blk.40` MTP on `architec-q4.exe` |
 | `ARCHI_MTP_DRAFT_VOCAB=<path\|off>` | Environment override for `--draft-vocab` (`off`/`none`/`0` disables; explicit invalid path errors safely) |
-| `ARCHI_UMA_DISABLE=1` | Hard Kill-Switch disabling `ArcHitecture-Small` iGPU UMA policy (reverts to standard dGPU path) |
+| `ARCHI_UMA_DISABLE=1` | Hard Kill-Switch disabling `ArcHitecture-S` iGPU UMA policy (reverts to standard dGPU path) |
 | `ARCHI_UMA_WDDM_CAP_MIB=<M>` / `ARCHI_UMA_L2_MIB=<M>` | Override Windows WDDM GPU residency cap (`0` disables) / non-WDDM L2 Victim/LRU RAM cache size (default up to `2048 MiB`) |
 | `ARCHI_BATCH_DISABLE=1` | Hard-disables multi-slot parallelism (forces 1-slot serial mode) |
 | `ARCHITEC_DISABLE_LOOP=1` | Hard Kill-Switch disabling Adaptive Looped (`F-loop`) execution |

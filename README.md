@@ -26,13 +26,13 @@
 
 Select the profile that matches your PC and workload (all models can be downloaded from the GUI launcher or `download_model.bat`; see [Verified Benchmarks](docs/BENCHMARKS.md) for full numbers):
 
-| Profile | Model (`--model`) | Recommended PC (RAM / VRAM) | Best For & Reference Speed (Arc Pro B70) |
+| Profile | Model (`--model`) | Recommended PC (RAM / VRAM) | Best For, Reference Speed & Warm Boot |
 |---|---|---|---|
-| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next` (`ud-iq4-xs` / `iq3-s`) | **64 GB RAM** / 32 GB VRAM | Best Japanese accuracy, reliable Tool Calling, and **252K** long context (**77–82 tok/s**) |
-| **`ArcHitecture-L`** | `Qwen3.8 Gyro-M` (`gyro-m`) | **32 GB RAM** (page file ≥ 32 GB) / 32 GB VRAM | Running Qwen3.8 **128K** context on 32 GB RAM PCs (**74 tok/s**) |
-| **`ArcHitecture-F`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b`) | **32 GB+ RAM** / **10–32 GB VRAM** | Fastest single & parallel throughput (**141 tok/s** solo, **209 tok/s** 4-way; **~101 tok/s** on 10 GB sim) |
-| **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` + Loop Adapter | **32 GB+ RAM** / **10–32 GB VRAM** | Deeper multi-pass reasoning for hard math & algorithms (**102 tok/s** solo, 1× KV memory) |
-| **`ArcHitecture-S`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b-iq4-xs`) | **32 GB UMA** (Core Ultra 200V / Arc 140V) | Zero-copy 3-tier UMA laptop inference (**31.2 tok/s** PL2 peak, **21.6 tok/s** PL1 17W sustained, **32K / 64K** ctx, `--ephemeral` 0 B disk mode) |
+| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next` (`ud-iq4-xs` / `iq3-s`) | **64 GB RAM** / 32 GB VRAM | Best Japanese accuracy, reliable Tool Calling, and **252K** long context (**77–82 tok/s**, Warm API Ready **4.4 s**) |
+| **`ArcHitecture-L`** | `Qwen3.8 Gyro-M` (`gyro-m`) | **32 GB RAM** (page file ≥ 32 GB) / 32 GB VRAM | Running Qwen3.8 **128K** context on 32 GB RAM PCs (**74 tok/s**, Warm API Ready **5.6 s**) |
+| **`ArcHitecture-F`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b`) | **32 GB+ RAM** / **10–32 GB VRAM** | Fastest single & parallel throughput (**141 tok/s** solo, **209 tok/s** 4-way; **101 tok/s** on 10 GB sim, Warm API Ready **3.8 s**) |
+| **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` + Loop Adapter | **32 GB+ RAM** / **10–32 GB VRAM** | Deeper multi-pass reasoning for hard math & algorithms (**103 tok/s** solo, 1× KV memory, Warm API Ready **3.8 s**) |
+| **`ArcHitecture-S`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b-iq4-xs`) | **32 GB UMA** (Core Ultra 200V / Arc 140V) | Zero-copy 3-tier UMA laptop inference (**31.2 tok/s** PL2 peak, **21.6 tok/s** PL1 17W sustained, Warm API Ready **7.7 s**, **32K / 64K** ctx, `--ephemeral` 0 B disk mode) |
 
 ## Quick Start (Windows)
 
@@ -80,7 +80,6 @@ Once running, connect any OpenAI-compatible client to **`http://127.0.0.1:8080/v
 | Build Guide | [Build Guide](docs/BUILD.md) | [ビルド手順](docs/BUILD.ja.md) |
 | Verified Benchmarks | [Benchmarks](docs/BENCHMARKS.md) | [ベンチマーク結果](docs/BENCHMARKS.ja.md) |
 | Architecture & Technical Details | [Architecture](docs/ARCHITECTURE.md) | [アーキテクチャ・技術詳細](docs/ARCHITECTURE.ja.md) |
-| Quick Usage Summary | [Usage and benchmarks](docs/USAGE_AND_BENCHMARKS.md) | — |
 
 ## License & Acknowledgments
 
