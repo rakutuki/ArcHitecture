@@ -839,3 +839,35 @@ if(ARCHI_BUILD_Q4)
     set_tests_properties(archi_q4_cvec_tap_test PROPERTIES TIMEOUT 60)
   endif()
 endif()
+
+# ---- Dedicated DeepSeek-V4.1-Flash Engine & I/O Layer (Phase DS-1+) ---------
+# Zero-modification isolation: engine/, engine_q4/, include/, include_q4/, own/runtime/eviction_guard_b70.hpp
+# remain completely untouched. All DS4 code lives under include_ds4/, own/ds4/, engine_ds4/, tests/.
+option(ARCHI_BUILD_DS4 "Build DeepSeek-V4.1-Flash (engine_ds4) benchmarks and tests" ON)
+if(ARCHI_BUILD_DS4)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine_ds4/app/architec_ds4_io_bench.cpp")
+    add_executable(architec-ds4-io-bench engine_ds4/app/architec_ds4_io_bench.cpp)
+    archi_utf8_manifest(architec-ds4-io-bench)
+    target_include_directories(architec-ds4-io-bench PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_ds4
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(architec-ds4-io-bench PRIVATE archi_sycl archi_warnings Threads::Threads)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_ds4_io_test.cpp")
+    add_executable(archi_ds4_io_test tests/archi_ds4_io_test.cpp)
+    target_include_directories(archi_ds4_io_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_ds4
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(archi_ds4_io_test PRIVATE archi_warnings Threads::Threads)
+    add_test(NAME archi_ds4_io_test COMMAND archi_ds4_io_test)
+    set_tests_properties(archi_ds4_io_test PROPERTIES TIMEOUT 120)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND TARGET architec-ds4-io-bench)
+    add_test(NAME architec_ds4_io_bench_selftest COMMAND architec-ds4-io-bench --selftest)
+    set_tests_properties(architec_ds4_io_bench_selftest PROPERTIES TIMEOUT 60)
+  endif()
+endif()
