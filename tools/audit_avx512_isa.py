@@ -42,6 +42,7 @@ ALLOWED_AVX512_OBJS = (
     "tq_avx512.cpp.obj",
     "pinned_copy_avx512.cpp.obj",
     "vision_kernels_avx512.cpp.obj",
+    "ds4_iq1s_avx512.cpp.obj",
 )
 
 SKIP_PATH_PARTS = ("CMakeScratch", "CompilerId", "CMakeTmp")

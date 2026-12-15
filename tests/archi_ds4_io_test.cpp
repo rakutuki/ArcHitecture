@@ -416,17 +416,44 @@ static void test4_and_5_engram_reader() {
     CHECK(er.open(gguf_path.string(), cfg, err));
     CHECK(er.cache_capacity_rows() > 0 && er.cache_capacity_rows() < 1000);
 
-    // [4] Compute 48 row IDs and verify exact formula + EOS cut propagation
-    const int32_t prev3[3] = {10, 1, 20};  // EOS at t-2 cuts t-2 and t-3 -> both become pad=2
-    uint32_t rows48[48]{};
-    er.compute_row_ids_one(30, prev3, rows48);
-    const int64_t c0 = tmap[30], c1 = tmap[20], c2 = 2, c3 = 2;
-    const uint64_t exp_l0_n2 = ((uint64_t) c0 * 11ull) ^ ((uint64_t) c1 * 23ull);
-    const uint64_t exp_l0_n4 = exp_l0_n2 ^ ((uint64_t) c2 * 37ull) ^ ((uint64_t) c3 * 53ull);
-    const uint64_t exp_l1_n2 = ((uint64_t) c0 * 71ull) ^ ((uint64_t) c1 * 89ull);
-    CHECK(rows48[0] == (uint32_t) (0 + exp_l0_n2 % 79));
-    CHECK(rows48[16] == (uint32_t) (16 * 80 + exp_l0_n4 % 79));
-    CHECK(rows48[24] == (uint32_t) (24 * 80 + exp_l1_n2 % 79));
+    // [4] Compute 48 row IDs and verify P0-2 exact formula:
+    //   (a) EOS at t-2 does NOT cut lookback (uses compressed tmap[1] and tmap[10]).
+    //   (b) Sequence start (raw < 0) and DEAD/image tokens DO cut lookback and pad with tmap[pad_token_id] (tmap[2]).
+    {
+        const int32_t prev3_eos[3] = {10, 1, 20};  // EOS at t-2 must NOT cut lookback (P0-2)
+        uint32_t rows48[48]{};
+        er.compute_row_ids_one(30, prev3_eos, rows48);
+        const int64_t c0 = tmap[30], c1 = tmap[20], c2 = tmap[1], c3 = tmap[10];
+        const uint64_t exp_l0_n2 = ((uint64_t) c0 * 11ull) ^ ((uint64_t) c1 * 23ull);
+        const uint64_t exp_l0_n4 = exp_l0_n2 ^ ((uint64_t) c2 * 37ull) ^ ((uint64_t) c3 * 53ull);
+        const uint64_t exp_l1_n2 = ((uint64_t) c0 * 71ull) ^ ((uint64_t) c1 * 89ull);
+        CHECK(rows48[0] == (uint32_t) (0 + exp_l0_n2 % 79));
+        CHECK(rows48[16] == (uint32_t) (16 * 80 + exp_l0_n4 % 79));
+        CHECK(rows48[24] == (uint32_t) (24 * 80 + exp_l1_n2 % 79));
+    }
+    {
+        const int32_t prev3_dead[3] = {10, 15, 20};
+        const uint8_t dead_mask[3] = {0, 1, 0};  // t-2 is DEAD (image token) -> cuts t-2 and t-3 to tmap[2]
+        uint32_t rows48[48]{};
+        er.compute_row_ids_one(30, prev3_dead, rows48, false, dead_mask);
+        const int64_t comp_pad = tmap[2];
+        CHECK(comp_pad != 2);  // ensure compressed pad differs from raw 2
+        const int64_t c0 = tmap[30], c1 = tmap[20], c2 = comp_pad, c3 = comp_pad;
+        const uint64_t exp_l0_n2 = ((uint64_t) c0 * 11ull) ^ ((uint64_t) c1 * 23ull);
+        const uint64_t exp_l0_n4 = exp_l0_n2 ^ ((uint64_t) c2 * 37ull) ^ ((uint64_t) c3 * 53ull);
+        CHECK(rows48[0] == (uint32_t) (0 + exp_l0_n2 % 79));
+        CHECK(rows48[16] == (uint32_t) (16 * 80 + exp_l0_n4 % 79));
+    }
+    {
+        const int32_t prev3_start[3] = {-1, -1, 20};  // sequence start at t-2 -> cuts t-2 and t-3 to tmap[2]
+        uint32_t rows48[48]{};
+        er.compute_row_ids_one(30, prev3_start, rows48);
+        const int64_t comp_pad = tmap[2];
+        const int64_t c0 = tmap[30], c1 = tmap[20], c2 = comp_pad, c3 = comp_pad;
+        const uint64_t exp_l0_n4 = ((uint64_t) c0 * 11ull) ^ ((uint64_t) c1 * 23ull) ^
+                                   ((uint64_t) c2 * 37ull) ^ ((uint64_t) c3 * 53ull);
+        CHECK(rows48[16] == (uint32_t) (16 * 80 + exp_l0_n4 % 79));
+    }
 
     // [5a] Verify LBA-ascending sort and same-4K-sector coalescing
     // Rows 1, 5, 10, 2 (unordered!) all fall inside the first 4096 B sector (192 + 10*176 + 176 = 2128 < 4096)

@@ -225,6 +225,7 @@ inline void free_aligned_slab(void* ptr) noexcept {
 
 struct ProcessMemMetrics {
     uint64_t working_set_bytes = 0;
+    uint64_t peak_working_set_bytes = 0;
     uint64_t private_bytes = 0;       // PagefileUsage (private commit)
     uint64_t avail_phys_bytes = 0;
     uint64_t avail_pagefile_bytes = 0;
@@ -242,6 +243,7 @@ inline ProcessMemMetrics sample_process_mem() noexcept {
     if (K32GetProcessMemoryInfo(::GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)) &&
         ::GlobalMemoryStatusEx(&ms)) {
         m.working_set_bytes = (uint64_t) pmc.WorkingSetSize;
+        m.peak_working_set_bytes = (uint64_t) pmc.PeakWorkingSetSize;
         m.private_bytes = (uint64_t) pmc.PrivateUsage;
         m.avail_phys_bytes = (uint64_t) ms.ullAvailPhys;
         m.avail_pagefile_bytes = (uint64_t) ms.ullAvailPageFile;
@@ -263,6 +265,7 @@ inline void* alloc_aligned_slab(size_t bytes) noexcept {
 inline void free_aligned_slab(void* ptr) noexcept { std::free(ptr); }
 struct ProcessMemMetrics {
     uint64_t working_set_bytes = 0;
+    uint64_t peak_working_set_bytes = 0;
     uint64_t private_bytes = 0;
     uint64_t avail_phys_bytes = 0;
     uint64_t avail_pagefile_bytes = 0;
@@ -443,6 +446,17 @@ inline bool extract_i64(const std::string& json, const std::string& key, int64_t
     const long long v = std::strtoll(json.c_str() + pos, &end, 10);
     if (end == json.c_str() + pos) return false;
     out = (int64_t) v;
+    return true;
+}
+
+inline bool extract_f64(const std::string& json, const std::string& key, double& out, bool top_level_only = true) {
+    size_t pos = find_key_value_pos(json, key, top_level_only);
+    if (pos == std::string::npos || pos >= json.size()) return false;
+    if (json[pos] != '-' && json[pos] != '+' && json[pos] != '.' && !std::isdigit((unsigned char) json[pos])) return false;
+    char* end = nullptr;
+    const double v = std::strtod(json.c_str() + pos, &end);
+    if (end == json.c_str() + pos) return false;
+    out = v;
     return true;
 }
 

@@ -397,24 +397,42 @@ public:
     size_t cache_allocated_bytes() const noexcept { return cache_.allocated_bytes(); }
     const Ds4EngramConfig& config() const noexcept { return cfg_; }
 
-    /// Map a raw token ID through engram_token_map.bin -> compressed token ID (pad_token_id on out-of-range/negative).
+    /// Compressed representation of pad_token_id (P0-2: token_map[pad_token_id], falling back to raw pad_token_id only
+    /// when token_map is empty or out of bounds).
+    int32_t compressed_pad_token_id() const noexcept {
+        if (!cfg_.token_map.empty() && cfg_.pad_token_id >= 0 &&
+            (size_t) cfg_.pad_token_id < cfg_.token_map.size()) {
+            return cfg_.token_map[(size_t) cfg_.pad_token_id];
+        }
+        return cfg_.pad_token_id;
+    }
+
+    /// Map a raw token ID through engram_token_map.bin -> compressed token ID (compressed_pad_token_id on negative/OOB).
     int32_t compress_token(int32_t raw_tok) const noexcept {
-        if (raw_tok < 0) return cfg_.pad_token_id;
+        if (raw_tok < 0) return compressed_pad_token_id();
         if (cfg_.token_map.empty()) return raw_tok;
-        if ((size_t) raw_tok >= cfg_.token_map.size()) return cfg_.pad_token_id;
+        if ((size_t) raw_tok >= cfg_.token_map.size()) return compressed_pad_token_id();
         return cfg_.token_map[(size_t) raw_tok];
     }
 
     /// Compute 48 Engram row IDs for one token (L01: out48[0..23], L14: out48[24..47]) from 2/3/4-gram context.
-    /// `prev3` holds up to 3 predecessors OLDEST FIRST: [t-3, t-2, t-1] (negative = missing).
-    void compute_row_ids_one(int32_t token, const int32_t prev3[3], uint32_t out48[48]) const noexcept {
+    /// `prev3` holds up to 3 predecessors OLDEST FIRST: [t-3, t-2, t-1] (negative = sequence start).
+    /// P0-2 ground truth:
+    ///   (1) Padding value is `compress_token(cfg_.pad_token_id)` (NOT raw pad_token_id).
+    ///   (2) Lookback cuts ONLY at sequence start (`raw_p < 0`) or DEAD/image tokens (`prev3_dead[3-s] != 0`),
+    ///       NEVER at `eos_token_id`.
+    void compute_row_ids_one(int32_t token, const int32_t prev3[3], uint32_t out48[48],
+                             bool token_is_dead = false, const uint8_t prev3_dead[3] = nullptr) const noexcept {
+        const int64_t comp_pad = (int64_t) compressed_pad_token_id();
         int64_t ctx[4];
-        ctx[0] = (int64_t) compress_token(token);
-        bool cut = false;
+        ctx[0] = token_is_dead ? comp_pad : (int64_t) compress_token(token);
+        bool cut = token_is_dead;
         for (int s = 1; s < 4; ++s) {
-            const int32_t raw_p = cut ? -1 : prev3[3 - s];  // s=1 -> prev3[2] (t-1), s=2 -> prev3[1], s=3 -> prev3[0]
-            cut = cut || raw_p < 0 || raw_p == cfg_.eos_token_id;
-            ctx[s] = (int64_t) (cut ? cfg_.pad_token_id : compress_token(raw_p));
+            const int idx_prev = 3 - s;  // s=1 -> prev3[2] (t-1), s=2 -> prev3[1], s=3 -> prev3[0]
+            const int32_t raw_p = cut ? -1 : prev3[idx_prev];
+            const bool p_dead = (prev3_dead != nullptr) && (prev3_dead[idx_prev] != 0);
+            cut = cut || raw_p < 0 || p_dead;
+            ctx[s] = cut ? comp_pad : (int64_t) compress_token(raw_p);
         }
         for (uint32_t layer_slot = 0; layer_slot < kDs4EngramLayers; ++layer_slot) {
             const uint64_t* mult = cfg_.layer_multipliers.data() + layer_slot * kDs4EngramMaxNgram;
@@ -434,15 +452,23 @@ public:
 
     /// Compute 48 row IDs/token for a sequence of `n_tokens` tokens (using `hist3` = 3 tokens before `tokens[0]`).
     void compute_row_ids_batch(const int32_t* tokens, size_t n_tokens, const int32_t hist3[3],
-                               uint32_t* out_rows_48xN) const noexcept {
+                               uint32_t* out_rows_48xN, const uint8_t* is_dead = nullptr,
+                               const uint8_t hist3_dead[3] = nullptr) const noexcept {
         for (size_t i = 0; i < n_tokens; ++i) {
             int32_t p3[3];
+            uint8_t d3[3];
             for (int k = 0; k < 3; ++k) {
                 const int64_t pos = (int64_t) i - (3 - k);
-                if (pos < 0) p3[k] = hist3 != nullptr ? hist3[3 + pos] : -1;
-                else p3[k] = tokens[(size_t) pos];
+                if (pos < 0) {
+                    p3[k] = hist3 != nullptr ? hist3[3 + pos] : -1;
+                    d3[k] = hist3_dead != nullptr ? hist3_dead[3 + pos] : 0u;
+                } else {
+                    p3[k] = tokens[(size_t) pos];
+                    d3[k] = is_dead != nullptr ? is_dead[(size_t) pos] : 0u;
+                }
             }
-            compute_row_ids_one(tokens[i], p3, out_rows_48xN + i * kDs4EngramHeads);
+            const bool cur_dead = (is_dead != nullptr) && (is_dead[i] != 0);
+            compute_row_ids_one(tokens[i], p3, out_rows_48xN + i * kDs4EngramHeads, cur_dead, d3);
         }
     }
 

@@ -1,0 +1,287 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+//
+// own/ds4/kernels/mhc_sinkhorn_b70.hpp - Xe2 SYCL Single-Pass mHC (4-stream Hyper-Connections) with
+// 20-iteration Sinkhorn-Knopp doubly-stochastic normalization, 1-sublayer lagged pre_mix, and hc_post
+// (dim=0 in-stream contraction: H_new[i] = post[i]*sub + sum_j comb[j][i]*H_old[j]).
+//
+// Strict SPIR-V ContractionOff==0 discipline:
+//   * NEVER use `#pragma clang fp contract(off)`.
+//   * Use `#pragma clang fp reciprocal(off)` ONLY where exact division (RMSNorm eps=1e-20 / Sinkhorn) is needed.
+//   * In-order SYCL queue only (`h.depends_on` never used).
+#pragma once
+
+#include <sycl/sycl.hpp>
+#include <cstdint>
+
+namespace archi_own::ds4_sycl {
+
+namespace detail_mhc {
+
+inline float sigmoid_dev(float x) noexcept {
+    if (x >= 0.0f) {
+        const float z = sycl::exp(-x);
+        return 1.0f / (1.0f + z);
+    }
+    const float z = sycl::exp(x);
+    return z / (1.0f + z);
+}
+
+struct MhcCollapseKernel {
+    const float* H;         // [T, HC, D]
+    const float* pre_prev;  // [T, HC]
+    float* out;             // [T, D]
+    uint32_t T;
+    uint32_t HC;
+    uint32_t D;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t idx = (uint32_t) it.get_global_id(0);
+        const uint32_t total = T * D;
+        if (idx >= total) return;
+        const uint32_t t = idx / D;
+        const uint32_t d = idx % D;
+        const float* pt = pre_prev + (size_t) t * HC;
+        const float* ht = H + (size_t) t * HC * D + d;
+        float acc = 0.0f;
+        for (uint32_t c = 0; c < HC; ++c) {
+            acc += pt[c] * ht[(size_t) c * D];
+        }
+        out[idx] = acc;
+    }
+};
+
+/// Computes unweighted RMSNorm over 20,480d (eps=1e-20f), projects against hc_*_fn [24, 20480], and runs
+/// 20-iteration Sinkhorn-Knopp in pure FP32. One work-group (256 threads = 16 SIMD16 subgroups) per token.
+struct MhcComputeMixKernel {
+    const float* H;         // [T, D_hc]
+    const float* fn_w;      // [24, D_hc]
+    const float* base24;    // [24]
+    const float* scale3;    // [3]
+    float* out_pre;         // [T, 4]
+    float* out_post;        // [T, 4]
+    float* out_comb;        // [T, 16]  (row-major comb[in_stream=j][out_stream=i])
+    uint32_t T;
+    uint32_t D_hc;
+    float rms_eps;
+    float hc_eps;
+    uint32_t sinkhorn_iters;
+    sycl::local_accessor<float, 1> smem;  // [256]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= T) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+        const float* hx = H + (size_t) t * D_hc;
+
+        // Step 1: exact sum of squares over D_hc (20,480)
+        float ss = 0.0f;
+        for (uint32_t i = lid; i < D_hc; i += lsz) {
+            const float v = hx[i];
+            ss += v * v;
+        }
+        auto sg = it.get_sub_group();
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        if (sg.get_local_linear_id() == 0u) smem[sg.get_group_linear_id()] = ss;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float tot = 0.0f;
+            const uint32_t nsg = lsz / 16u;
+            for (uint32_t s = 0; s < nsg; ++s) tot += smem[s];
+            smem[0] = 1.0f / sycl::sqrt(tot / (float) D_hc + rms_eps);
+        }
+        sycl::group_barrier(it.get_group());
+        const float inv_rms = smem[0];
+
+        // Step 2: 24-row dot product (16 threads per row for 24 rows -> loop 24 rows across 16 subgroups)
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t nsg = lsz / 16u;
+        for (uint32_t r = sg_id; r < 24u; r += nsg) {
+            const float* wr = fn_w + (size_t) r * D_hc;
+            float acc = 0.0f;
+            for (uint32_t i = lane; i < D_hc; i += 16u) {
+                acc += hx[i] * wr[i];
+            }
+            acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0u) smem[32u + r] = acc * inv_rms;
+        }
+        sycl::group_barrier(it.get_group());
+
+        // Step 3: Lane 0 runs exact 4x4 20-iter Sinkhorn-Knopp in registers (zero bank conflicts, < 0.5 us)
+        if (lid == 0u) {
+            const float s0 = scale3[0], s1 = scale3[1], s2 = scale3[2];
+            float* dst_pre = out_pre + (size_t) t * 4u;
+            float* dst_post = out_post + (size_t) t * 4u;
+            float* dst_comb = out_comb + (size_t) t * 16u;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                dst_pre[c] = sigmoid_dev(smem[32u + c] * s0 + base24[c]) + hc_eps;
+                dst_post[c] = 2.0f * sigmoid_dev(smem[32u + 4u + c] * s1 + base24[4u + c]);
+            }
+            float C[4][4];
+            for (uint32_t i = 0; i < 4u; ++i) {
+                float mx = -1e30f;
+                float raw[4];
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    const float v = smem[32u + 8u + i * 4u + j] * s2 + base24[8u + i * 4u + j];
+                    raw[j] = v;
+                    if (v > mx) mx = v;
+                }
+                float rs = 0.0f;
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    C[i][j] = sycl::exp(raw[j] - mx);
+                    rs += C[i][j];
+                }
+                const float inv_rs = 1.0f / rs;
+                for (uint32_t j = 0; j < 4u; ++j) C[i][j] = C[i][j] * inv_rs + hc_eps;
+            }
+            // Column normalize after iter 0 row_softmax
+            for (uint32_t j = 0; j < 4u; ++j) {
+                float cs = hc_eps;
+                for (uint32_t i = 0; i < 4u; ++i) cs += C[i][j];
+                const float inv_cs = 1.0f / cs;
+                for (uint32_t i = 0; i < 4u; ++i) C[i][j] *= inv_cs;
+            }
+            for (uint32_t it_s = 1u; it_s < sinkhorn_iters; ++it_s) {
+                for (uint32_t i = 0; i < 4u; ++i) {
+                    float rs = hc_eps;
+                    for (uint32_t j = 0; j < 4u; ++j) rs += C[i][j];
+                    const float inv_rs = 1.0f / rs;
+                    for (uint32_t j = 0; j < 4u; ++j) C[i][j] *= inv_rs;
+                }
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    float cs = hc_eps;
+                    for (uint32_t i = 0; i < 4u; ++i) cs += C[i][j];
+                    const float inv_cs = 1.0f / cs;
+                    for (uint32_t i = 0; i < 4u; ++i) C[i][j] *= inv_cs;
+                }
+            }
+            for (uint32_t i = 0; i < 4u; ++i) {
+                for (uint32_t j = 0; j < 4u; ++j) dst_comb[i * 4u + j] = C[i][j];
+            }
+        }
+    }
+};
+
+/// In-place hc_post residual update: H_new[i, d] = post[i] * sub[d] + sum_j comb[j * 4 + i] * H_old[j, d].
+struct MhcUpdateResidualKernel {
+    float* H;             // [T, 4, D]
+    const float* sub;     // [T, D]
+    const float* post;    // [T, 4]
+    const float* comb;    // [T, 16]
+    uint32_t T;
+    uint32_t D;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t idx = (uint32_t) it.get_global_id(0);
+        if (idx >= T * D) return;
+        const uint32_t t = idx / D;
+        const uint32_t d = idx % D;
+        float* ht = H + (size_t) t * 4u * D + d;
+        const float o0 = ht[0u * D];
+        const float o1 = ht[1u * D];
+        const float o2 = ht[2u * D];
+        const float o3 = ht[3u * D];
+        const float sd = sub[idx];
+        const float* pt = post + (size_t) t * 4u;
+        const float* cb = comb + (size_t) t * 16u;
+        // Official model.py L967 dim=2 contraction: comb[in=j][out=i] -> cb[j * 4 + i]
+        ht[0u * D] = pt[0] * sd + cb[0] * o0 + cb[4] * o1 + cb[8] * o2 + cb[12] * o3;
+        ht[1u * D] = pt[1] * sd + cb[1] * o0 + cb[5] * o1 + cb[9] * o2 + cb[13] * o3;
+        ht[2u * D] = pt[2] * sd + cb[2] * o0 + cb[6] * o1 + cb[10] * o2 + cb[14] * o3;
+        ht[3u * D] = pt[3] * sd + cb[3] * o0 + cb[7] * o1 + cb[11] * o2 + cb[15] * o3;
+    }
+};
+
+struct RmsNormKernel {
+    const float* x;     // [T, D]
+    const float* w;     // [D]
+    float* y;           // [T, D]
+    uint32_t T;
+    uint32_t D;
+    float eps;
+    sycl::local_accessor<float, 1> smem;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= T) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);
+        const float* xt = x + (size_t) t * D;
+        float* yt = y + (size_t) t * D;
+
+        float ss = 0.0f;
+        for (uint32_t i = lid; i < D; i += lsz) {
+            const float v = xt[i];
+            ss += v * v;
+        }
+        auto sg = it.get_sub_group();
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        if (sg.get_local_linear_id() == 0u) smem[sg.get_group_linear_id()] = ss;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float tot = 0.0f;
+            const uint32_t nsg = lsz / 16u;
+            for (uint32_t s = 0; s < nsg; ++s) tot += smem[s];
+            smem[0] = 1.0f / sycl::sqrt(tot / (float) D + eps);
+        }
+        sycl::group_barrier(it.get_group());
+        const float inv = smem[0];
+        for (uint32_t i = lid; i < D; i += lsz) {
+            yt[i] = xt[i] * inv * w[i];
+        }
+    }
+};
+
+}  // namespace detail_mhc
+
+inline void launch_mhc_collapse(sycl::queue& q, const float* H, const float* pre_prev, float* out,
+                                uint32_t T, uint32_t HC, uint32_t D) {
+    const uint32_t total = T * D;
+    const size_t wg = 256;
+    const size_t gs = ((size_t) total + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg), detail_mhc::MhcCollapseKernel{H, pre_prev, out, T, HC, D});
+    });
+}
+
+inline void launch_mhc_compute_mix(sycl::queue& q, const float* H, const float* fn_w, const float* base24,
+                                   const float* scale3, float* out_pre, float* out_post, float* out_comb,
+                                   uint32_t T, uint32_t D_hc, float rms_eps = 1e-20f, float hc_eps = 1e-6f,
+                                   uint32_t sinkhorn_iters = 20u) {
+    const size_t wg = 256;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(64, h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
+                       detail_mhc::MhcComputeMixKernel{H, fn_w, base24, scale3, out_pre, out_post, out_comb,
+                                                       T, D_hc, rms_eps, hc_eps, sinkhorn_iters, smem});
+    });
+}
+
+inline void launch_mhc_update_residual(sycl::queue& q, float* H, const float* sub, const float* post,
+                                       const float* comb, uint32_t T, uint32_t D) {
+    const uint32_t total = T * D;
+    const size_t wg = 256;
+    const size_t gs = ((size_t) total + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg), detail_mhc::MhcUpdateResidualKernel{H, sub, post, comb, T, D});
+    });
+}
+
+inline void launch_rms_norm_f32(sycl::queue& q, const float* x, const float* w, float* y,
+                                uint32_t T, uint32_t D, float eps = 1e-20f) {
+    const size_t wg = 256;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(16, h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
+                       detail_mhc::RmsNormKernel{x, w, y, T, D, eps, smem});
+    });
+}
+
+}  // namespace archi_own::ds4_sycl

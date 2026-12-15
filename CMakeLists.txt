@@ -845,6 +845,16 @@ endif()
 # remain completely untouched. All DS4 code lives under include_ds4/, own/ds4/, engine_ds4/, tests/.
 option(ARCHI_BUILD_DS4 "Build DeepSeek-V4.1-Flash (engine_ds4) benchmarks and tests" ON)
 if(ARCHI_BUILD_DS4)
+  # Dedicated AVX-512 TU for IQ1_S expert rows (strictly isolated; allow-listed in tools/audit_avx512_isa.py).
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/own/ds4/kernels/cpu/ds4_iq1s_avx512.cpp")
+    add_library(archi_ds4_iq1s_avx512 STATIC own/ds4/kernels/cpu/ds4_iq1s_avx512.cpp)
+    target_include_directories(archi_ds4_iq1s_avx512 PUBLIC
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_ds4
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_compile_options(archi_ds4_iq1s_avx512 PRIVATE -Wall -Wextra ${ARCHI_AVX512_FLAGS})
+  endif()
+
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine_ds4/app/architec_ds4_io_bench.cpp")
     add_executable(architec-ds4-io-bench engine_ds4/app/architec_ds4_io_bench.cpp)
     archi_utf8_manifest(architec-ds4-io-bench)
@@ -853,6 +863,28 @@ if(ARCHI_BUILD_DS4)
       ${CMAKE_CURRENT_SOURCE_DIR}/own
     )
     target_link_libraries(architec-ds4-io-bench PRIVATE archi_sycl archi_warnings Threads::Threads)
+  endif()
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine_ds4/app/architec_ds4_oracle.cpp")
+    add_executable(architec-ds4-oracle engine_ds4/app/architec_ds4_oracle.cpp)
+    archi_utf8_manifest(architec-ds4-oracle)
+    target_include_directories(architec-ds4-oracle PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_ds4
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(architec-ds4-oracle PRIVATE archi_ds4_iq1s_avx512 archi_warnings Threads::Threads)
+  endif()
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine_ds4/app/architec_ds4_main.cpp")
+    add_executable(architec-ds4 engine_ds4/app/architec_ds4_main.cpp)
+    archi_utf8_manifest(architec-ds4)
+    target_include_directories(architec-ds4 PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_ds4
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    # Strict ContractionOff == 0 discipline: rely on archi_sycl (-foffload-fp32-prec-div/sqrt) + #pragma clang fp reciprocal(off).
+    # Never pass /fp:precise or -ffp-contract=off here (icx emits SPIR-V OpExecutionMode ContractionOff for those).
+    target_link_libraries(architec-ds4 PRIVATE archi_sycl archi_ds4_iq1s_avx512 archi_warnings Threads::Threads)
   endif()
 
   if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_ds4_io_test.cpp")
@@ -866,8 +898,29 @@ if(ARCHI_BUILD_DS4)
     set_tests_properties(archi_ds4_io_test PROPERTIES TIMEOUT 120)
   endif()
 
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_ds4_math_test.cpp")
+    add_executable(archi_ds4_math_test tests/archi_ds4_math_test.cpp)
+    target_include_directories(archi_ds4_math_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_ds4
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(archi_ds4_math_test PRIVATE archi_ds4_iq1s_avx512 archi_warnings Threads::Threads)
+    add_test(NAME archi_ds4_math_test COMMAND archi_ds4_math_test)
+    set_tests_properties(archi_ds4_math_test PROPERTIES TIMEOUT 120)
+  endif()
+
   if(ARCHI_BUILD_TESTS AND TARGET architec-ds4-io-bench)
     add_test(NAME architec_ds4_io_bench_selftest COMMAND architec-ds4-io-bench --selftest)
     set_tests_properties(architec_ds4_io_bench_selftest PROPERTIES TIMEOUT 60)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND TARGET architec-ds4-oracle)
+    add_test(NAME architec_ds4_oracle_selftest COMMAND architec-ds4-oracle --selftest)
+    set_tests_properties(architec_ds4_oracle_selftest PROPERTIES TIMEOUT 60)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND TARGET architec-ds4)
+    add_test(NAME architec_ds4_selftest COMMAND architec-ds4 --selftest)
+    set_tests_properties(architec_ds4_selftest PROPERTIES TIMEOUT 120)
   endif()
 endif()
