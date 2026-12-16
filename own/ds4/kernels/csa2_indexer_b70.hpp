@@ -261,7 +261,8 @@ struct RadixTopKGpuKernel {
     int32_t compress_ratio;
     uint32_t block_size;
     uint32_t fixed_n;
-    sycl::local_accessor<uint32_t, 1> hist;  // [2048] (8 KB)
+    int32_t sort_asc;                        // 1 = sort output IDs ascending via in-SLM Bitonic sort (K <= 2048, power of 2)
+    sycl::local_accessor<uint32_t, 1> hist;  // [2048] (8 KB; reused as Bitonic sort buffer after Emit!)
     sycl::local_accessor<uint32_t, 1> meta;  // [16]: [0]=b1,[1]=rem1,[2]=b2,[3]=rem2,[4]=thresh,[5]=gt_cnt,[6]=eq_rem,[7]=valid_cnt,[8]=write_pos
 
     [[sycl::reqd_sub_group_size(16)]]
@@ -457,6 +458,41 @@ struct RadixTopKGpuKernel {
                 }
             }
         }
+        sycl::group_barrier(grp);
+
+        // ---- Optional in-SLM Bitonic sort ascending (reuses hist[2048] = 8 KB, 0 extra SLM) ----
+        // Guarantees deterministic ascending block/entry ID order across Coarse -> Fine/Reindex tie-breaks
+        // (matching CPU partial_sort even under massive ReLU 0.0f ties) and contiguous memory access!
+        if (sort_asc != 0 && K > 1u && K <= 2048u) {
+            uint32_t P = 1u;
+            while (P < K) P <<= 1u;
+            for (uint32_t i = lid; i < P; i += lsz) {
+                const int32_t v = (i < K) ? dst[i] : -1;
+                hist[i] = (v >= 0) ? (uint32_t) v : 0x7FFFFFFFu;
+            }
+            sycl::group_barrier(grp);
+            const uint32_t half_P = P >> 1u;
+            for (uint32_t size = 2u; size <= P; size <<= 1u) {
+                for (uint32_t stride = size >> 1u; stride > 0u; stride >>= 1u) {
+                    for (uint32_t pair = lid; pair < half_P; pair += lsz) {
+                        const uint32_t pos = ((pair / stride) * (stride << 1u)) + (pair % stride);
+                        const uint32_t partner = pos + stride;
+                        const bool ascending = ((pos & size) == 0u);
+                        const uint32_t a = hist[pos];
+                        const uint32_t b = hist[partner];
+                        if ((a > b) == ascending) {
+                            hist[pos] = b;
+                            hist[partner] = a;
+                        }
+                    }
+                    sycl::group_barrier(grp);
+                }
+            }
+            for (uint32_t i = lid; i < K; i += lsz) {
+                const uint32_t v = hist[i];
+                dst[i] = (v == 0x7FFFFFFFu) ? -1 : (int32_t) v;
+            }
+        }
     }
 };
 
@@ -527,11 +563,12 @@ inline void launch_indexer_gather_block_scores(sycl::queue& q, const float* entr
 
 /// GPU-resident O(N) Radix Top-K.
 ///   * count_mode: 0 = fixed_n; 1 = (pos+1)/ratio; 2 = ceil(((pos+1)/ratio)/block_size).
+///   * sort_asc: if true (and K <= 2048), sorts emitted IDs in ascending order via in-SLM Bitonic sort.
 inline void launch_radix_topk_gpu(sycl::queue& q, const float* scores, const int32_t* in_ids,
                                   int32_t* out_ids, int32_t* out_counts,
                                   uint32_t T, uint32_t in_stride, uint32_t K,
                                   int32_t pos0, int32_t count_mode, int32_t compress_ratio,
-                                  uint32_t block_size, uint32_t fixed_n) {
+                                  uint32_t block_size, uint32_t fixed_n, bool sort_asc = false) {
     if (T == 0u || K == 0u) return;
     const size_t wg = 256;
     q.submit([&](sycl::handler& h) {
@@ -540,7 +577,8 @@ inline void launch_radix_topk_gpu(sycl::queue& q, const float* scores, const int
         h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
                        detail_csa2_idx::RadixTopKGpuKernel{scores, in_ids, out_ids, out_counts,
                                                            T, in_stride, K, pos0, count_mode,
-                                                           compress_ratio, block_size, fixed_n, hist, meta});
+                                                           compress_ratio, block_size, fixed_n,
+                                                           sort_asc ? 1 : 0, hist, meta});
     });
 }
 

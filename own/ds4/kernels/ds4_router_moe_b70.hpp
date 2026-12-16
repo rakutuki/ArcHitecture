@@ -21,6 +21,7 @@
 
 #include "kernels/iq_dequant_b70.hpp"
 #include "kernels/xmx_gemm_b70.hpp"
+#include "mxfp4_b70.hpp"
 
 namespace archi_own::ds4_sycl {
 
@@ -184,13 +185,27 @@ struct F32ToScaledF16Kernel {
         if (lid == 0u) {
             float mx = 0.0f;
             for (uint32_t s = 0; s < lsz / 16u; ++s) mx = sycl::fmax(mx, smem[s]);
-            // Keep scale = 1.0f if already safely inside FP16 sweet spot [1e-2, 4096], else scale to target 64.0f.
-            const float sc = (mx > 4096.0f || (mx > 0.0f && mx < 1e-2f)) ? (mx / 64.0f) : 1.0f;
-            smem[0] = sc;
+            // Exact power-of-two dynamic scaling to FP16 sweet spot [256, 512):
+            //   * Zero mantissa rounding error in both scale (x * inv) and unscale (y * sc)!
+            //   * Preserves full 10-bit FP16 mantissa across ~22 bits of dynamic range (down to mx * 2^-22),
+            //     eliminating subnormal precision loss on small-amplitude rows without overflowing FP16 (max 65504).
+            float sc = 1.0f;
+            float inv = 1.0f;
+            if (mx > 0.0f) {
+                const uint32_t mx_u = sycl::bit_cast<uint32_t>(mx);
+                int32_t exp_mx = (int32_t) ((mx_u >> 23) & 0xFFu) - 127;
+                if (exp_mx < -126) exp_mx = -126;
+                int32_t shift = exp_mx - 8;  // maps mx into [256.0, 512.0)
+                if (shift < -120) shift = -120;
+                if (shift > 120) shift = 120;
+                sc = sycl::bit_cast<float>((uint32_t) (shift + 127) << 23);
+                inv = sycl::bit_cast<float>((uint32_t) (127 - shift) << 23);
+            }
+            smem[0] = inv;
             row_scales[t] = sc;
         }
         sycl::group_barrier(it.get_group());
-        const float inv = (smem[0] > 0.0f) ? (1.0f / smem[0]) : 0.0f;
+        const float inv = smem[0];
         for (uint32_t k = lid; k < K; k += lsz) {
             dr[k] = sycl::half(sr[k] * inv);
         }
@@ -652,11 +667,12 @@ inline void launch_ds4_matmul(sycl::queue& q, const uint8_t* W, size_t row_bytes
     if (T == 0u || N == 0u || K == 0u) return;
 
     const bool is_dense = (ggml_type == 0 || ggml_type == 1 || ggml_type == 30);
+    const bool is_mxfp4 = (ggml_type == archi_own::ds4_mxfp4::kGgmlTypeMxfp4);
     const bool xmx_elig = allow_xmx && !accumulate && (xmx_scratch != nullptr) &&
                           (T >= 16u) && (N >= 16u) && ((N % 16u) == 0u) && ((K % 32u) == 0u) &&
                           (x_stride == K) && ((y_stride % 16u) == 0u) &&
                           (T <= xmx_scratch->max_T) && ((size_t) T * K <= xmx_scratch->max_x_elems) &&
-                          (is_dense || ((K % 256u) == 0u));
+                          (is_dense || is_mxfp4 || ((K % 256u) == 0u));
 
     if (xmx_elig) {
         // Convert X[T, K] -> row-scaled FP16 once.
@@ -682,6 +698,8 @@ inline void launch_ds4_matmul(sycl::queue& q, const uint8_t* W, size_t row_bytes
                     h.parallel_for(sycl::range<1>(n_elems),
                                    detail_ds4_moe::FlatToF16Kernel{w_sub, xmx_scratch->w_f16, n_elems, ggml_type});
                 });
+            } else if (is_mxfp4) {
+                archi_own::ds4_mxfp4::launch_mxfp4_dequant_f16(q, w_sub, xmx_scratch->w_f16, n_elems);
             } else {
                 own::iq_dequant_b70::launch_dequant_flat<sycl::half>(q, ggml_type, w_sub, (int64_t) n_elems,
                                                                      xmx_scratch->w_f16);
@@ -702,6 +720,11 @@ inline void launch_ds4_matmul(sycl::queue& q, const uint8_t* W, size_t row_bytes
                                detail_ds4_moe::RescaleRowsKernel{Y, xmx_scratch->row_scales, T, N, y_stride});
             });
         }
+        return;
+    }
+
+    if (is_mxfp4) {
+        archi_own::ds4_mxfp4::launch_mxfp4_gemv(q, W, row_bytes, X, Y, T, N, K, x_stride, y_stride, accumulate);
         return;
     }
 

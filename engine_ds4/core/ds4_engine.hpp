@@ -46,6 +46,7 @@
 #include "ds4/kernels/csa2_indexer_b70.hpp"
 #include "ds4/kernels/csa2_kv_fp4_b70.hpp"
 #include "ds4/kernels/ds4_router_moe_b70.hpp"
+#include "ds4/kernels/dspark_draft_b70.hpp"
 #include "ds4/kernels/engram_ds4_b70.hpp"
 #include "ds4/kernels/fp4_e2m1_common_b70.hpp"
 #include "ds4/kernels/mhc_sinkhorn_b70.hpp"
@@ -56,6 +57,7 @@
 #include "ds4/oracle/ds4_gold_format.hpp"
 #include "ds4/oracle/ds4_math_core.hpp"
 #include "runtime/eviction_guard_b70.hpp"
+#include "runtime/expert_profile_io.hpp"
 
 namespace archi_ds4 {
 
@@ -216,13 +218,20 @@ struct Ds4EngineConfig {
     std::string pack_dir;
     std::string mirror_experts_path;
     std::string engram_gguf_path;
+    std::string expert_profile_path;  // Optional STRP v1 learned profile override (empty = pack_dir/expert-profile-init.bin)
+    std::string dspark_gguf_path;     // Optional DSpark (dflash) GGUF path (empty = DSpark disabled)
     int32_t l1_slots = -1;            // -1 = auto from VRAM free margin, 0 = none, >0 = explicit
     double l2_budget_gb = 32.0;       // Host DDR5 VirtualLock slab budget in GiB
+    double vram_reserve_gb = 2.5;     // Discrete GPU VRAM safety reserve in GiB (keeps >= 1 GiB WDDM headroom on B70)
+    uint64_t engram_lru_mb = 1024u;   // Host RAM LRU cache budget for Engram Q5_K rows (MiB)
     uint32_t max_ctx = 32768u;        // Maximum KV cache context tokens
     uint32_t prefill_chunk = 1024u;   // Max chunk tokens for XMX batch prefill
+    uint32_t dspark_draft_max = 4u;   // Draft tokens per DSpark round (4 -> verify window W=5; max block_size=5 -> W=6)
+    float dspark_p_min = 0.0f;        // DSpark confidence head early-truncation threshold (0 = disabled)
     int cpu_threads = 0;              // 0 = auto (hardware_concurrency / 2, capped at 16)
-    bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode
+    bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
     bool enable_xmx_prefill = true;   // Use row-scaled FP16 XMX joint_matrix for T >= 16 prefill GEMMs
+    bool enable_ced_prune = true;     // Prune L21..39 on prompt prefix tokens outside trailing SWA-128 window (lossless!)
     bool disable_global_kv = false;   // Ablation switch (SWA-128 only)
     bool verbose = true;
 };
@@ -266,6 +275,9 @@ struct Ds4ParitySummary {
 struct Ds4BenchDecodeResult {
     uint32_t prompt_tokens = 0;
     uint32_t decode_steps = 0;
+    bool dspark_enabled = false;
+    uint32_t dspark_draft_max = 0;
+    float dspark_p_min = 0.0f;
     double prefill_ms = 0.0;
     double prefill_tok_s = 0.0;
     double decode_ms = 0.0;
@@ -274,6 +286,17 @@ struct Ds4BenchDecodeResult {
     uint64_t l1_hits = 0;
     uint64_t l2_hits = 0;
     uint64_t l3_hits = 0;
+    uint64_t dspark_rounds = 0;
+    uint64_t dspark_drafted = 0;
+    uint64_t dspark_accepted = 0;
+    double dspark_accept_rate = 0.0;
+    double dspark_mean_tok_per_round = 1.0;
+    double dspark_draft_ms = 0.0;
+    double dspark_verify_ms = 0.0;
+    double dspark_inject_ms = 0.0;
+    double dspark_vram_gib = 0.0;
+    double l1_vram_gib = 0.0;
+    double l2_ram_gib = 0.0;
     double ws_start_gib = 0.0;
     double ws_end_gib = 0.0;
     double ws_bloat_gib = 0.0;
@@ -313,8 +336,8 @@ public:
             return false;
         }
 
-        // 2. Parse pack metadata & model_config.json.
-        if (!Ds4ArenaSource::parse_pack_metadata(cfg_.pack_dir, meta_, err)) return false;
+        // 2. Parse pack metadata & model_config.json (honoring optional STRP v1 learned profile override).
+        if (!Ds4ArenaSource::parse_pack_metadata(cfg_.pack_dir, meta_, err, cfg_.expert_profile_path)) return false;
         parse_hparams(cfg_.pack_dir);
 
         // 3. Load dense.bin tensors (token_embd -> host RAM, all others -> B70 VRAM).
@@ -323,13 +346,30 @@ public:
             return false;
         }
 
+        // 3b. Open optional DSpark (dflash) 3-layer MXFP4 drafter BEFORE computing L1 VRAM budget!
+        if (!cfg_.dspark_gguf_path.empty()) {
+            const DevTensor* out_w = find_dense("output.weight");
+            if (!out_w) {
+                err = "Ds4Engine: missing output.weight required by DSpark drafter";
+                close();
+                return false;
+            }
+            const size_t out_rb = own::cpu::traits::row_size(out_w->ggml_type, (int64_t) hp_.d_model);
+            if (!dspark_.open(q_.get(), cfg_.dspark_gguf_path,
+                              token_embd_host_.data(), token_embd_type_, token_embd_row_bytes_,
+                              out_w->ptr, out_w->ggml_type, out_rb, hp_.vocab_size, err)) {
+                close();
+                return false;
+            }
+        }
+
         // 4. Allocate KV caches (4 CSA2 sources + 40 SWA rings) and device scratch buffers.
         if (!alloc_kv_and_scratch(err)) {
             close();
             return false;
         }
 
-        // 5. Decide L1 VRAM slot count within safe VRAM headroom (>= 3.5 GiB reserved on B70).
+        // 5. Decide L1 VRAM slot count within safe VRAM headroom (accounting for dense + scratch + DSpark + reserve).
         uint32_t l1_n = compute_safe_l1_slots();
 
         // 6. Open 3-tier Ds4ArenaSource (L1 rank reservation + L2 VirtualLock DDR5 slabs + L3 Dual-NVMe).
@@ -339,7 +379,7 @@ public:
         acfg.l2_slab_bytes = 128ull << 20;
         acfg.l2_load_workers = 4;
         acfg.try_virtual_lock = true;
-        if (!arena_.open(cfg_.pack_dir, cfg_.mirror_experts_path, acfg, err)) {
+        if (!arena_.open(cfg_.pack_dir, cfg_.mirror_experts_path, acfg, err, cfg_.expert_profile_path)) {
             close();
             return false;
         }
@@ -355,7 +395,7 @@ public:
         // 8. Open 48-head Engram Q5_K reader (P0-2 fixed) if provided.
         if (!cfg_.engram_gguf_path.empty()) {
             Ds4EngramConfig ecfg{};
-            ecfg.lru_cache_max_bytes = 256ull << 20;
+            ecfg.lru_cache_max_bytes = (std::max<uint64_t>)(64ull, cfg_.engram_lru_mb) << 20;
             const std::string mc = (std::filesystem::path(cfg_.pack_dir) / "model_config.json").string();
             const std::string tm = (std::filesystem::path(cfg_.pack_dir) / "engram_token_map.bin").string();
             if (!Ds4EngramReader::load_metadata_from_pack(mc, tm, ecfg, err)) {
@@ -370,7 +410,8 @@ public:
             has_engram_ = true;
         }
 
-        // 9. Arm unmodified AD-492 ServeEvictionGuard<SyclDs4Ops, Ds4ArenaSource> & persistent CPU pool.
+        // 9. Arm unmodified AD-492 ServeEvictionGuard<SyclDs4Ops, Ds4ArenaSource>, persistent CPU pool & STRP counters.
+        router_counts_.assign((size_t) meta_.n_layers * meta_.n_expert, 0ull);
         cpu_pool_.start(cfg_.cpu_threads);
         SyclDs4Ops::active_queue() = q_.get();
         SyclDs4Ops::progress().beats.store(0);
@@ -380,13 +421,16 @@ public:
         if (cfg_.verbose) {
             const auto st = arena_.stats();
             std::fprintf(stderr,
-                         "[ds4-engine] READY: dense_vram=%.2f GiB, L1=%u (%.2f GiB), L2=%u (%.2f GiB), L3=%u, "
-                         "guard=%d, mirror=%d\n",
+                         "[ds4-engine] READY: dense=%.2f GiB, scratch=%.2f GiB, dspark=%.2f GiB, "
+                         "L1=%u (%.2f GiB), L2=%u (%.2f GiB), L3=%u, guard=%d, mirror=%d, profile=%s\n",
                          (double) dense_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
+                         (double) scratch_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
+                         (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0),
                          st.l1_experts, (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                          st.l2_experts, (double) st.l2_committed_bytes / (1024.0 * 1024.0 * 1024.0),
                          st.l3_experts, eviction_guard_->active() ? 1 : 0,
-                         arena_.l3_reader().integrity_report().mirror_healthy ? 1 : 0);
+                         arena_.l3_reader().integrity_report().mirror_healthy ? 1 : 0,
+                         cfg_.expert_profile_path.empty() ? "init" : cfg_.expert_profile_path.c_str());
         }
 
         open_ = true;
@@ -403,6 +447,7 @@ public:
 
         if (q_) {
             try { q_->wait(); } catch (...) {}
+            dspark_.close();
             free_device_resources();
         }
         arena_.close();
@@ -411,6 +456,7 @@ public:
         token_embd_host_.clear();
         dense_dev_.clear();
         l1_dev_ptrs_.clear();
+        router_counts_.clear();
         q_.reset();
     }
 
@@ -420,18 +466,108 @@ public:
     uint64_t dense_vram_bytes() const noexcept { return dense_vram_bytes_; }
     uint64_t l1_vram_bytes() const noexcept { return l1_vram_bytes_; }
     uint64_t scratch_vram_bytes() const noexcept { return scratch_vram_bytes_; }
+    bool has_dspark() const noexcept { return dspark_.is_open(); }
+    uint64_t dspark_vram_bytes() const noexcept { return dspark_.vram_bytes(); }
 
     void set_xmx_prefill(bool on) noexcept { cfg_.enable_xmx_prefill = on; }
     bool xmx_prefill() const noexcept { return cfg_.enable_xmx_prefill; }
+    void set_ced_prune(bool on) noexcept { cfg_.enable_ced_prune = on; }
+    bool ced_prune() const noexcept { return cfg_.enable_ced_prune; }
 
     void reset_kv_state() {
         cur_seq_pos_ = 0;
+        last_dspark_feat_pos0_ = 0;
+        last_dspark_feat_count_ = 0;
         token_history_.clear();
         dead_history_.clear();
         for (auto& kv : kv_caches_) {
             kv.n_entries = 0;
             kv.has_staged = false;
         }
+        dspark_.reset();
+    }
+
+    void reset_router_counts() {
+        std::fill(router_counts_.begin(), router_counts_.end(), 0ull);
+    }
+
+    /// Save empirical expert activation frequencies accumulated during inference as a `STRP v1` learned profile.
+    bool save_learned_profile(const std::string& out_path, std::string& err) const {
+        if (!open_) { err = "Ds4Engine: not open"; return false; }
+        const size_t total = (size_t) meta_.n_layers * meta_.n_expert;
+        std::vector<double> heat(total, 0.0);
+        uint64_t sum_cnt = 0;
+        for (size_t i = 0; i < total && i < router_counts_.size(); ++i) {
+            heat[i] = (double) router_counts_[i];
+            sum_cnt += router_counts_[i];
+        }
+        // Rank purely by empirical activation frequency (`resident` empty -> avoids pinning cold init experts in L1).
+        const auto ranked = archi_own::expert_profile::rank_learned(
+            (int64_t) meta_.n_layers, (int64_t) meta_.n_expert, {}, heat, meta_.ranked);
+        if (!archi_own::expert_profile::write(out_path, (int64_t) meta_.n_layers, (int64_t) meta_.n_expert,
+                                              ranked, err)) {
+            return false;
+        }
+        if (cfg_.verbose) {
+            uint64_t active_exp = 0;
+            for (uint64_t c : router_counts_) if (c > 0) ++active_exp;
+            std::fprintf(stderr, "[ds4-engine] Saved learned STRP v1 profile -> %s (samples=%llu, active=%llu/%zu)\n",
+                         out_path.c_str(), (unsigned long long) sum_cnt, (unsigned long long) active_exp, total);
+        }
+        return true;
+    }
+
+    /// Run multi-sequence calibration (full 40 layers, CED prune OFF) and emit a learned STRP v1 profile.
+    bool run_profile_calibration(const std::vector<std::vector<int32_t>>& seqs, uint32_t decode_steps_each,
+                                 const std::string& save_path, std::string& err) {
+        if (!open_) { err = "Ds4Engine: not open"; return false; }
+        reset_router_counts();
+        eviction_guard_->request_begin();
+        SyclDs4Ops::progress().busy.store(true);
+        const uint32_t chunk_max = (std::max)(1u, cfg_.prefill_chunk);
+        const std::vector<int32_t> single_eval{0};
+        for (const auto& seq : seqs) {
+            if (seq.empty()) continue;
+            reset_kv_state();
+            const size_t T = seq.size();
+            std::vector<float> last_logits;
+            for (size_t pos0 = 0; pos0 < T; pos0 += chunk_max) {
+                const uint32_t tc = (uint32_t) (std::min<size_t>)(chunk_max, T - pos0);
+                std::vector<int32_t> ev;
+                if (pos0 + tc == T && decode_steps_each > 0u) ev.push_back((int32_t) (tc - 1u));
+                if (!forward_chunk(seq.data() + pos0, nullptr, tc, (int32_t) pos0,
+                                   /*skip_ced_decoder=*/false, /*swa_min_pos_dec=*/0,
+                                   ev, last_logits, nullptr, err)) {
+                    SyclDs4Ops::progress().busy.store(false);
+                    eviction_guard_->request_end();
+                    return false;
+                }
+            }
+            if (decode_steps_each > 0u && !last_logits.empty()) {
+                auto argmax_tok = [&](const std::vector<float>& lg) -> int32_t {
+                    int32_t best = 0;
+                    float bv = lg[0];
+                    for (uint32_t v = 1; v < hp_.vocab_size; ++v) {
+                        if (lg[v] > bv) { bv = lg[v]; best = (int32_t) v; }
+                    }
+                    return best;
+                };
+                int32_t next_tok = argmax_tok(last_logits);
+                for (uint32_t s = 1; s < decode_steps_each; ++s) {
+                    if (!forward_chunk(&next_tok, nullptr, 1u, (int32_t) (T + s - 1u),
+                                       false, 0, single_eval, last_logits, nullptr, err)) {
+                        SyclDs4Ops::progress().busy.store(false);
+                        eviction_guard_->request_end();
+                        return false;
+                    }
+                    next_tok = argmax_tok(last_logits);
+                }
+            }
+        }
+        q_->wait();
+        SyclDs4Ops::progress().busy.store(false);
+        eviction_guard_->request_end();
+        return save_learned_profile(save_path, err);
     }
 
     /// Run full prompt parity verification against a `.ds4gold` golden file (Mode 1 or Mode 2).
@@ -509,7 +645,7 @@ public:
             std::vector<float> chunk_eval_logits;
             if (!forward_chunk(gold.tokens.data() + pos0,
                                (gold.is_dead.size() == T) ? (gold.is_dead.data() + pos0) : nullptr,
-                               tc, (int32_t) pos0, /*prune_ced_last_tok=*/false,
+                               tc, (int32_t) pos0, /*skip_ced_decoder=*/false, /*swa_min_pos_dec=*/0,
                                eval_local_pos, chunk_eval_logits, &hooks, err)) {
                 SyclDs4Ops::progress().busy.store(false);
                 eviction_guard_->request_end();
@@ -600,7 +736,7 @@ public:
                     }
                 }
                 std::vector<float> lg;
-                if (!forward_chunk(tokens.data() + pos0, nullptr, tc, (int32_t) pos0, false, eval_local, lg, nullptr, err)) {
+                if (!forward_chunk(tokens.data() + pos0, nullptr, tc, (int32_t) pos0, false, 0, eval_local, lg, nullptr, err)) {
                     SyclDs4Ops::progress().busy.store(false);
                     eviction_guard_->request_end();
                     return false;
@@ -620,7 +756,7 @@ public:
                 const uint32_t tc = (uint32_t) (std::min<size_t>)(chunk_max, split - pos0);
                 std::vector<int32_t> empty_eval;
                 std::vector<float> lg;
-                if (!forward_chunk(tokens.data() + pos0, nullptr, tc, (int32_t) pos0, false, empty_eval, lg, nullptr, err)) {
+                if (!forward_chunk(tokens.data() + pos0, nullptr, tc, (int32_t) pos0, false, 0, empty_eval, lg, nullptr, err)) {
                     SyclDs4Ops::progress().busy.store(false);
                     eviction_guard_->request_end();
                     return false;
@@ -634,7 +770,7 @@ public:
         for (uint32_t i = 0; i < tail_n; ++i) {
             const size_t pos = split + i;
             std::vector<float> dec_lg;
-            if (!forward_chunk(tokens.data() + pos, nullptr, 1u, (int32_t) pos, false, single_eval, dec_lg, nullptr, err)) {
+            if (!forward_chunk(tokens.data() + pos, nullptr, 1u, (int32_t) pos, false, 0, single_eval, dec_lg, nullptr, err)) {
                 SyclDs4Ops::progress().busy.store(false);
                 eviction_guard_->request_end();
                 return false;
@@ -668,14 +804,21 @@ public:
         return true;
     }
 
-    /// Strict DSpark-OFF Decode benchmark (1024-tok XMX Prefill + N sequential greedy decode tokens + WS/swap check).
+    /// Decode benchmark supporting both DSpark OFF (exact sequential tc=1) and DSpark ON (lossless speculative window).
     bool run_bench_decode(const std::vector<int32_t>& prompt_tokens, uint32_t decode_steps,
-                          Ds4BenchDecodeResult& out, std::string& err) {
+                          Ds4BenchDecodeResult& out, std::string& err, bool use_dspark = false) {
         if (!open_) { err = "Ds4Engine: not open"; return false; }
         reset_kv_state();
         out = Ds4BenchDecodeResult{};
         out.prompt_tokens = (uint32_t) prompt_tokens.size();
         out.decode_steps = decode_steps;
+        const bool active_dspark = use_dspark && dspark_.is_open() && (cfg_.dspark_draft_max > 0u);
+        out.dspark_enabled = active_dspark;
+        out.dspark_draft_max = active_dspark ? (std::min)(cfg_.dspark_draft_max, dspark_.hparams().block_size) : 0u;
+        out.dspark_p_min = active_dspark ? cfg_.dspark_p_min : 0.0f;
+        out.dspark_vram_gib = (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
+        out.l1_vram_gib = (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0);
+        out.l2_ram_gib = (double) arena_.stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
         l1_hits_ = l2_hits_ = l3_hits_ = 0;
 
         eviction_guard_->request_begin();
@@ -686,27 +829,18 @@ public:
         const auto t_p0 = std::chrono::steady_clock::now();
 
         const size_t T = prompt_tokens.size();
-        const uint32_t chunk_max = (std::max)(1u, cfg_.prefill_chunk);
         std::vector<float> last_logits;
-        for (size_t pos0 = 0; pos0 < T; pos0 += chunk_max) {
-            const uint32_t tc = (uint32_t) (std::min<size_t>)(chunk_max, T - pos0);
-            const bool is_last_chunk = (pos0 + tc == T);
-            std::vector<int32_t> eval_local;
-            if (is_last_chunk) eval_local.push_back((int32_t) (tc - 1u));
-            // Note: CED L21..39 pruning is safe on the last chunk when only the final token's logits are requested!
-            if (!forward_chunk(prompt_tokens.data() + pos0, nullptr, tc, (int32_t) pos0,
-                               /*prune_ced_last_tok=*/false, eval_local, last_logits, nullptr, err)) {
-                SyclDs4Ops::progress().busy.store(false);
-                eviction_guard_->request_end();
-                return false;
-            }
+        if (!prefill_prompt_for_decode(prompt_tokens, last_logits, active_dspark, err)) {
+            SyclDs4Ops::progress().busy.store(false);
+            eviction_guard_->request_end();
+            return false;
         }
         q_->wait();
         const auto t_p1 = std::chrono::steady_clock::now();
         out.prefill_ms = std::chrono::duration<double, std::milli>(t_p1 - t_p0).count();
         out.prefill_tok_s = (out.prefill_ms > 0.0) ? ((double) T * 1000.0 / out.prefill_ms) : 0.0;
 
-        auto argmax_tok = [&](const std::vector<float>& lg) -> int32_t {
+        auto argmax_ptr = [&](const float* lg) -> int32_t {
             int32_t best = 0;
             float bv = lg[0];
             for (uint32_t v = 1; v < hp_.vocab_size; ++v) {
@@ -715,23 +849,115 @@ public:
             return best;
         };
 
-        int32_t next_tok = argmax_tok(last_logits);
+        int32_t next_tok = argmax_ptr(last_logits.data());
         out.generated_tokens.push_back(next_tok);
 
         // Reset hit counters to measure pure Decode distribution.
         l1_hits_ = l2_hits_ = l3_hits_ = 0;
         const auto pm_d0 = sample_process_mem();
         const auto t_d0 = std::chrono::steady_clock::now();
-        const std::vector<int32_t> single_eval{0};
-        for (uint32_t s = 1; s < decode_steps; ++s) {
-            const int32_t pos = (int32_t) (T + s - 1u);
-            if (!forward_chunk(&next_tok, nullptr, 1u, pos, false, single_eval, last_logits, nullptr, err)) {
-                SyclDs4Ops::progress().busy.store(false);
-                eviction_guard_->request_end();
-                return false;
+
+        if (!active_dspark) {
+            const std::vector<int32_t> single_eval{0};
+            for (uint32_t s = 1; s < decode_steps; ++s) {
+                const int32_t pos = (int32_t) (T + s - 1u);
+                if (!forward_chunk(&next_tok, nullptr, 1u, pos, false, 0, single_eval, last_logits, nullptr, err)) {
+                    SyclDs4Ops::progress().busy.store(false);
+                    eviction_guard_->request_end();
+                    return false;
+                }
+                next_tok = argmax_ptr(last_logits.data());
+                out.generated_tokens.push_back(next_tok);
+                ++out.dspark_rounds;
             }
-            next_tok = argmax_tok(last_logits);
-            out.generated_tokens.push_back(next_tok);
+        } else {
+            int32_t anchor_tok = next_tok;
+            std::vector<int32_t> draft_toks;
+            std::vector<float> draft_confs;
+            std::vector<int32_t> win_toks;
+            std::vector<int32_t> eval_local;
+            std::vector<float> win_logits;
+
+            while (out.generated_tokens.size() < decode_steps) {
+                const uint32_t rem = decode_steps - (uint32_t) out.generated_tokens.size();
+                const int32_t pos0 = cur_seq_pos_;
+                const uint32_t n_draft_req = (rem > 1u)
+                                                 ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
+                                                 : 0u;
+                draft_toks.clear();
+                draft_confs.clear();
+                if (n_draft_req > 0u) {
+                    const auto td0 = std::chrono::steady_clock::now();
+                    if (!dspark_.draft_block(anchor_tok, pos0, n_draft_req, cfg_.dspark_p_min,
+                                             draft_toks, draft_confs, err)) {
+                        SyclDs4Ops::progress().busy.store(false);
+                        eviction_guard_->request_end();
+                        return false;
+                    }
+                    out.dspark_draft_ms += std::chrono::duration<double, std::milli>(
+                                               std::chrono::steady_clock::now() - td0)
+                                               .count();
+                }
+
+                const uint32_t m = (uint32_t) draft_toks.size();
+                const uint32_t W = 1u + m;
+                win_toks.resize(W);
+                eval_local.resize(W);
+                win_toks[0] = anchor_tok;
+                eval_local[0] = 0;
+                for (uint32_t j = 0; j < m; ++j) {
+                    win_toks[1u + j] = draft_toks[j];
+                    eval_local[1u + j] = (int32_t) (1u + j);
+                }
+
+                const auto tv0 = std::chrono::steady_clock::now();
+                if (!forward_chunk(win_toks.data(), nullptr, W, pos0, false, 0, eval_local, win_logits, nullptr, err)) {
+                    SyclDs4Ops::progress().busy.store(false);
+                    eviction_guard_->request_end();
+                    return false;
+                }
+                out.dspark_verify_ms += std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - tv0)
+                                            .count();
+
+                // Exact lossless Greedy verification over the draft window.
+                uint32_t n_accept = 0u;
+                int32_t bonus_tok = -1;
+                for (uint32_t j = 0; j < m; ++j) {
+                    const int32_t tgt = argmax_ptr(win_logits.data() + (size_t) j * hp_.vocab_size);
+                    if (tgt == draft_toks[j]) {
+                        ++n_accept;
+                        if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(tgt);
+                    } else {
+                        bonus_tok = tgt;
+                        if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(bonus_tok);
+                        break;
+                    }
+                }
+                if (n_accept == m) {
+                    bonus_tok = argmax_ptr(win_logits.data() + (size_t) m * hp_.vocab_size);
+                    if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(bonus_tok);
+                }
+
+                // Exact state rollback (including ratio==2 L02/L08/L14 odd-token staging!) & DSpark context inject.
+                const uint32_t n_keep = 1u + n_accept;
+                commit_verified_prefix(pos0, n_keep);
+
+                const auto ti0 = std::chrono::steady_clock::now();
+                if (!dspark_.inject_context(dev_dspark_feats_, pos0, n_keep, err)) {
+                    SyclDs4Ops::progress().busy.store(false);
+                    eviction_guard_->request_end();
+                    return false;
+                }
+                out.dspark_inject_ms += std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - ti0)
+                                            .count();
+
+                ++out.dspark_rounds;
+                out.dspark_drafted += m;
+                out.dspark_accepted += n_accept;
+                anchor_tok = bonus_tok;
+            }
         }
         q_->wait();
         const auto t_d1 = std::chrono::steady_clock::now();
@@ -747,6 +973,8 @@ public:
         out.l1_hits = l1_hits_;
         out.l2_hits = l2_hits_;
         out.l3_hits = l3_hits_;
+        out.dspark_accept_rate = (out.dspark_drafted > 0u) ? ((double) out.dspark_accepted / (double) out.dspark_drafted) : 0.0;
+        out.dspark_mean_tok_per_round = (out.dspark_rounds > 0u) ? ((double) timed_steps / (double) out.dspark_rounds) : 1.0;
         out.ws_start_gib = (double) pm_d0.working_set_bytes / (1024.0 * 1024.0 * 1024.0);
         out.ws_end_gib = (double) pm_d1.working_set_bytes / (1024.0 * 1024.0 * 1024.0);
         out.ws_bloat_gib = (pm_d1.working_set_bytes > pm_d0.working_set_bytes)
@@ -755,6 +983,68 @@ public:
         out.pagefile_delta_mib = (pm_d1.private_bytes > pm_d0.private_bytes)
                                      ? ((double) (pm_d1.private_bytes - pm_d0.private_bytes) / (1024.0 * 1024.0))
                                      : 0.0;
+        return true;
+    }
+
+    /// Verify 100.0% exact greedy token-ID equivalence between DSpark OFF and DSpark ON on the same prompt.
+    bool run_verify_dspark_lossless(const std::vector<int32_t>& prompt_tokens, uint32_t decode_steps,
+                                    Ds4BenchDecodeResult& off_res, Ds4BenchDecodeResult& on_res,
+                                    int32_t& first_mismatch_idx, std::string& err) {
+        first_mismatch_idx = -1;
+        if (!dspark_.is_open()) {
+            err = "Ds4Engine: DSpark drafter is not loaded (pass --dspark-gguf)";
+            return false;
+        }
+        if (!run_bench_decode(prompt_tokens, decode_steps, off_res, err, /*use_dspark=*/false)) return false;
+        if (!run_bench_decode(prompt_tokens, decode_steps, on_res, err, /*use_dspark=*/true)) return false;
+        const size_t n = (std::min)(off_res.generated_tokens.size(), on_res.generated_tokens.size());
+        for (size_t i = 0; i < n; ++i) {
+            if (off_res.generated_tokens[i] != on_res.generated_tokens[i]) {
+                first_mismatch_idx = (int32_t) i;
+                break;
+            }
+        }
+        if (first_mismatch_idx < 0 && off_res.generated_tokens.size() != on_res.generated_tokens.size()) {
+            first_mismatch_idx = (int32_t) n;
+        }
+        return true;
+    }
+
+    /// Standalone long-context chunk Prefill benchmark (measures TTFT & tok/s with CED L21..39 pruning).
+    bool run_bench_prefill(const std::vector<int32_t>& prompt_tokens, double& out_prefill_ms,
+                           double& out_prefill_tok_s, uint64_t& out_l1, uint64_t& out_l2, uint64_t& out_l3,
+                           int32_t& out_first_tok, std::string& err) {
+        if (!open_) { err = "Ds4Engine: not open"; return false; }
+        reset_kv_state();
+        l1_hits_ = l2_hits_ = l3_hits_ = 0;
+        eviction_guard_->request_begin();
+        SyclDs4Ops::progress().busy.store(true);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<float> last_logits;
+        if (!prefill_prompt_for_decode(prompt_tokens, last_logits, false, err)) {
+            SyclDs4Ops::progress().busy.store(false);
+            eviction_guard_->request_end();
+            return false;
+        }
+        q_->wait();
+        const auto t1 = std::chrono::steady_clock::now();
+        SyclDs4Ops::progress().busy.store(false);
+        eviction_guard_->request_end();
+
+        out_prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out_prefill_tok_s = (out_prefill_ms > 0.0) ? ((double) prompt_tokens.size() * 1000.0 / out_prefill_ms) : 0.0;
+        out_l1 = l1_hits_;
+        out_l2 = l2_hits_;
+        out_l3 = l3_hits_;
+        int32_t best = 0;
+        if (!last_logits.empty()) {
+            float bv = last_logits[0];
+            for (uint32_t v = 1; v < hp_.vocab_size; ++v) {
+                if (last_logits[v] > bv) { bv = last_logits[v]; best = (int32_t) v; }
+            }
+        }
+        out_first_tok = best;
         return true;
     }
 
@@ -1047,15 +1337,27 @@ private:
         dev_exp_tok_wts_ = alloc_f(C);
         dev_logits_out_ = alloc_f((size_t) kMicroT * hp_.vocab_size);
 
-        // L3/L2 GPU staging slots (6 concurrent experts for Decode / Prefill staging)
+        // L3/L2 GPU staging slots (8 slots) + 2-bank x 8 double-buffered L3 host slabs (16 slabs)
         max_expert_stride_ = 4096u;
         for (const auto& lm : meta_.layers) max_expert_stride_ = (std::max)(max_expert_stride_, lm.stride_bytes);
-        dev_exp_stage_ = sycl::malloc_device<uint8_t>((size_t) hp_.expert_used * max_expert_stride_, *q_);
-        scratch_vram_bytes_ += (uint64_t) hp_.expert_used * max_expert_stride_;
-        l3_host_slabs_.resize(hp_.expert_used, nullptr);
-        for (uint32_t k = 0; k < hp_.expert_used; ++k) {
+        dev_exp_stage_ = sycl::malloc_device<uint8_t>((size_t) kL3BankSlots * max_expert_stride_, *q_);
+        scratch_vram_bytes_ += (uint64_t) kL3BankSlots * max_expert_stride_;
+        l3_host_slabs_.resize(2u * kL3BankSlots, nullptr);
+        for (uint32_t k = 0; k < 2u * kL3BankSlots; ++k) {
             l3_host_slabs_[k] = static_cast<uint8_t*>(alloc_aligned_slab(max_expert_stride_));
             if (!l3_host_slabs_[k]) { err = "VirtualAlloc failed for L3 host staging slab"; return false; }
+        }
+
+        // Speculative verify-window odd-token rollback buffers for ratio==2 KV source layers (L02/L08/L14).
+        dev_win_ckv_ = alloc_f(kv_caches_.size() * kMaxWinRollback * hp_.d_kv);
+        dev_win_cgate_ = alloc_f(kv_caches_.size() * kMaxWinRollback * hp_.d_kv);
+
+        // Optional DSpark target-layer feature capture buffer (trailing <= 128 tokens x n_target_layers x D).
+        if (dspark_.is_open()) {
+            dspark_feat_slots_ = (uint32_t) dspark_.hparams().target_layers.size();
+            dspark_feat_cap_ = (std::max<uint32_t>)(dspark_.hparams().swa_window, 128u);
+            dev_dspark_feats_ = alloc_f((size_t) dspark_feat_cap_ * dspark_feat_slots_ * D);
+            if (!dev_dspark_feats_) { err = "VRAM OOM for DSpark feature capture buffer"; return false; }
         }
 
         // XMX FP16 scratch (w_f16: 16384 * 5120 * 2 B = 160 MiB; x_f16: C * 8192 * 2 B = 16 MiB)
@@ -1067,7 +1369,8 @@ private:
         }
         scratch_vram_bytes_ += (xmx_w_elems + xmx_x_elems) * sizeof(sycl::half) + (size_t) C * sizeof(float);
 
-        if (!dev_H_ || !dev_q_micro_ || !dev_o_micro_ || !dev_idx_scores_ || !dev_exp_stage_ || !dev_logits_out_) {
+        if (!dev_H_ || !dev_q_micro_ || !dev_o_micro_ || !dev_idx_scores_ || !dev_exp_stage_ || !dev_logits_out_ ||
+            !dev_win_ckv_ || !dev_win_cgate_) {
             err = "VRAM OOM allocating DS4 device scratch buffers";
             return false;
         }
@@ -1078,9 +1381,11 @@ private:
         if (cfg_.l1_slots >= 0) {
             return (uint32_t) (std::min<size_t>)((size_t) cfg_.l1_slots, meta_.ranked.size());
         }
-        // Keep >= 4.0 GiB VRAM reserve for driver / display / fragmentation safety on B70 (32 GiB).
-        const uint64_t reserve = is_integrated_gpu_ ? (8ull << 30) : (4ull << 30);
-        const uint64_t used = dense_vram_bytes_ + scratch_vram_bytes_ + reserve;
+        // Keep safe VRAM reserve for WDDM / display / fragmentation headroom (accounts for DSpark VRAM when loaded).
+        const uint64_t reserve = is_integrated_gpu_
+                                     ? (8ull << 30)
+                                     : (uint64_t) ((std::max)(0.5, cfg_.vram_reserve_gb) * 1024.0 * 1024.0 * 1024.0);
+        const uint64_t used = dense_vram_bytes_ + scratch_vram_bytes_ + dspark_.vram_bytes() + reserve;
         if (device_global_mem_ <= used) return 0u;
         uint64_t budget = device_global_mem_ - used;
         uint32_t cnt = 0;
@@ -1228,9 +1533,75 @@ private:
         freep(dev_exp_tok_wts_);
         freep(dev_logits_out_);
         freep(dev_exp_stage_);
+        freep(dev_win_ckv_);
+        freep(dev_win_cgate_);
+        freep(dev_dspark_feats_);
+        dspark_feat_cap_ = 0;
+        dspark_feat_slots_ = 0;
         dense_vram_bytes_ = 0;
         l1_vram_bytes_ = 0;
         scratch_vram_bytes_ = 0;
+    }
+
+    /// Exact rollback after speculative verify window `W`: commits only the first `n_keep` (1 <= n_keep <= W)
+    /// tokens, restoring cur_seq_pos_, history, CSA2 KV entry counts, and ratio==2 odd-token staging buffers!
+    void commit_verified_prefix(int32_t pos0, uint32_t n_keep) {
+        const int32_t new_pos = pos0 + (int32_t) n_keep;
+        cur_seq_pos_ = new_pos;
+        if (token_history_.size() > (size_t) new_pos) token_history_.resize((size_t) new_pos);
+        if (dead_history_.size() > (size_t) new_pos) dead_history_.resize((size_t) new_pos);
+
+        for (size_t slot = 0; slot < kv_caches_.size(); ++slot) {
+            Csa2SourceKvCache& kv = kv_caches_[slot];
+            const uint32_t r = (uint32_t) kv.ratio;
+            kv.n_entries = (uint32_t) new_pos / r;
+            if (r == 2u) {
+                const bool want_staged = ((new_pos & 1) != 0);
+                kv.has_staged = want_staged;
+                if (want_staged && n_keep >= 1u && n_keep <= kMaxWinRollback) {
+                    const uint32_t last_idx = n_keep - 1u;
+                    const size_t off = (slot * kMaxWinRollback + (size_t) last_idx) * hp_.d_kv;
+                    q_->memcpy(kv.stage_ckv, dev_win_ckv_ + off, hp_.d_kv * sizeof(float));
+                    q_->memcpy(kv.stage_cgate, dev_win_cgate_ + off, hp_.d_kv * sizeof(float));
+                }
+            }
+        }
+    }
+
+    /// Chunked prompt Prefill for Decode/Prefill benchmarking with optional official CED L21..39 tail-128 pruning
+    /// (aligned chunk boundary at `T - swa_window` -> zero overlapping device memcpy!) and optional DSpark context inject.
+    bool prefill_prompt_for_decode(const std::vector<int32_t>& prompt_tokens, std::vector<float>& last_logits,
+                                   bool inject_dspark, std::string& err) {
+        const size_t T = prompt_tokens.size();
+        const uint32_t chunk_max = (std::max)(1u, cfg_.prefill_chunk);
+        const bool do_prune = cfg_.enable_ced_prune && (T > (size_t) hp_.swa_window);
+        const size_t keep_start = do_prune ? (T - (size_t) hp_.swa_window) : 0u;
+        const size_t dspark_min_pos = (T > (size_t) hp_.swa_window) ? (T - (size_t) hp_.swa_window) : 0u;
+
+        size_t pos0 = 0u;
+        while (pos0 < T) {
+            const bool in_pruned_prefix = do_prune && (pos0 < keep_start);
+            const size_t seg_end = in_pruned_prefix ? keep_start : T;
+            const uint32_t tc = (uint32_t) (std::min<size_t>)(chunk_max, seg_end - pos0);
+            const bool is_last_chunk = (pos0 + tc == T);
+            std::vector<int32_t> eval_local;
+            if (is_last_chunk) eval_local.push_back((int32_t) (tc - 1u));
+            const int32_t swa_min_dec = do_prune ? (int32_t) keep_start : 0;
+
+            if (!forward_chunk(prompt_tokens.data() + pos0, nullptr, tc, (int32_t) pos0,
+                               /*skip_ced_decoder=*/in_pruned_prefix, swa_min_dec,
+                               eval_local, last_logits, nullptr, err)) {
+                return false;
+            }
+            if (inject_dspark && dspark_.is_open() && !in_pruned_prefix && last_dspark_feat_count_ > 0u &&
+                (pos0 + tc > dspark_min_pos)) {
+                if (!dspark_.inject_context(dev_dspark_feats_, last_dspark_feat_pos0_, last_dspark_feat_count_, err)) {
+                    return false;
+                }
+            }
+            pos0 += tc;
+        }
+        return true;
     }
 
     /// Helper: dense matmul `Y[T, N] = X[T, K] @ W^T` from VRAM-resident `DevTensor`.
@@ -1252,14 +1623,16 @@ private:
         return slot;
     }
 
-    /// Unified causal chunk forward pass for BOTH Prefill (tc <= 1024) and Decode (tc == 1).
+    /// Unified causal chunk forward pass for Prefill (tc <= 1024), Decode (tc == 1), and DSpark verify window (tc <= 6).
     bool forward_chunk(const int32_t* tokens, const uint8_t* is_dead_in, uint32_t tc, int32_t pos0,
-                       bool prune_ced_last_tok, const std::vector<int32_t>& eval_local_pos,
+                       bool skip_ced_decoder, int32_t swa_min_pos_dec, const std::vector<int32_t>& eval_local_pos,
                        std::vector<float>& eval_logits_out, ChunkHooks* hooks, std::string& err) {
         const uint32_t D = hp_.d_model;
         const uint32_t HC = hp_.hc_count;
         const uint32_t D_hc = HC * D;
         constexpr uint32_t kMicroT = 64u;
+        last_dspark_feat_pos0_ = pos0;
+        last_dspark_feat_count_ = 0u;
 
         // Append tokens to history (needed by Engram N-gram lookback across chunks/decode steps!).
         if ((int32_t) token_history_.size() != pos0) {
@@ -1271,11 +1644,13 @@ private:
         else dead_history_.insert(dead_history_.end(), tc, 0u);
 
         // Precompute 48-head Engram row IDs for this chunk at window start (uses history for lookback!).
+        // For Decode / DSpark verify window (tc <= 6), prefetch BOTH L01 & L14 Engram rows once at window head
+        // under the X: temporal separation gate so L00..L39 MoE L3 reads experience zero Engram contention!
         std::vector<uint32_t> chunk_engram_rows;
+        std::vector<uint8_t> win_eng_raw;
+        bool win_eng_prefetched = false;
         if (has_engram_) {
             const size_t total_t = token_history_.size();
-            std::vector<uint32_t> all_rows(total_t * kDs4EngramHeads);
-            // Only need lookback up to max_ngram-1 (2) before pos0 -> slice window [win0 .. total_t).
             const size_t win0 = (pos0 >= 4) ? (size_t) (pos0 - 4) : 0u;
             const size_t win_n = total_t - win0;
             std::vector<uint32_t> win_rows(win_n * kDs4EngramHeads);
@@ -1285,6 +1660,19 @@ private:
             const size_t skip = (size_t) pos0 - win0;
             std::memcpy(chunk_engram_rows.data(), win_rows.data() + skip * kDs4EngramHeads,
                         (size_t) tc * kDs4EngramHeads * sizeof(uint32_t));
+            if (tc <= 6u) {
+                const uint32_t rb_eng = engram_reader_.config().row_bytes;
+                win_eng_raw.resize(chunk_engram_rows.size() * rb_eng);
+                arena_.l3_reader().set_engram_gate_active(true);
+                const bool ok_eng = engram_reader_.fetch_rows_sync(chunk_engram_rows.data(),
+                                                                   chunk_engram_rows.size(), win_eng_raw.data());
+                arena_.l3_reader().set_engram_gate_active(false);
+                if (!ok_eng) {
+                    err = "Ds4Engine: window-head Engram batch fetch failed";
+                    return false;
+                }
+                win_eng_prefetched = true;
+            }
         }
 
         // Embed chunk tokens on host -> upload replicated 4-stream H [tc, 4, D] + pre_prev = [1, 0, 0, 0].
@@ -1324,22 +1712,13 @@ private:
             const float* inv_freq = (ratio == 0) ? dev_inv_freq_r0_ : dev_inv_freq_comp_;
             const int kv_slot = kv_slot_for((int32_t) L);
 
-            // Optional P0-9 CED L21..39 pruning (ONLY when explicitly enabled for prompt last-token generation, NEVER for KL parity!).
-            if (prune_ced_last_tok && L == (uint32_t) (hp_.cand_source_layer + 1) && cur_tc > 1u) {
-                const uint32_t last_i = cur_tc - 1u;
-                q_->memcpy(dev_H_, dev_H_ + (size_t) last_i * D_hc, D_hc * sizeof(float));
-                q_->memcpy(dev_pre_prev_, dev_pre_prev_ + (size_t) last_i * HC, HC * sizeof(float));
-                q_->memcpy(dev_is_dead_, dev_is_dead_ + last_i, 1u);
-                if (cand_active_l20) {
-                    q_->memcpy(dev_cand_blocks_l20_, dev_cand_blocks_l20_ + (size_t) last_i * hp_.cand_top_k_blocks,
-                               hp_.cand_top_k_blocks * sizeof(int32_t));
-                    q_->memcpy(dev_cand_cnt_l20_, dev_cand_cnt_l20_ + last_i, sizeof(int32_t));
-                }
-                q_->memcpy(dev_active_idx_, dev_active_idx_ + (size_t) last_i * hp_.idx_top_k,
-                           hp_.idx_top_k * sizeof(int32_t));
-                q_->memcpy(dev_active_cnt_, dev_active_cnt_ + last_i, sizeof(int32_t));
-                cur_pos0 += (int32_t) last_i;
-                cur_tc = 1u;
+            // Official CED L21..39 prefix pruning (matches llama.cpp deepseek41.cpp prune_layer_id = 20):
+            // Once all Global KV source layers (L02, L08, L14, L20) and Engram layers (L01, L14) have completed,
+            // prompt prefix chunks strictly earlier than (T - swa_window) skip Decoder layers L21..39 completely!
+            if (skip_ced_decoder && L == (uint32_t) (hp_.cand_source_layer + 1)) {
+                eval_logits_out.clear();
+                cur_seq_pos_ = pos0 + (int32_t) tc;
+                return true;
             }
 
             // ---- (A) Engram injection at L01 & L14 start (P0-6) with window-head X: temporal separation gate ----
@@ -1350,39 +1729,73 @@ private:
                 const DevTensor* eng_gate = find_dense(pfx + "engram_gate.weight");
                 if (!eng_gate) { err = "missing engram_gate.weight"; return false; }
 
-                // Activate window-head temporal separation gate on DualNvmeExpertReader while fetching from X: Engram!
-                arena_.l3_reader().set_engram_gate_active(true);
-                std::vector<uint32_t> m_rows;
-                std::vector<uint8_t> m_raw;
-                for (uint32_t t0 = 0; t0 < cur_tc; t0 += kMicroT) {
-                    const uint32_t mc = (std::min)(kMicroT, cur_tc - t0);
-                    m_rows.resize((size_t) mc * n_h);
-                    for (uint32_t i = 0; i < mc; ++i) {
-                        const uint32_t* src = chunk_engram_rows.data() +
-                                              (size_t) (t0 + i) * kDs4EngramHeads + (size_t) ple_slot * n_h;
-                        std::memcpy(m_rows.data() + (size_t) i * n_h, src, n_h * sizeof(uint32_t));
+                if (win_eng_prefetched) {
+                    // Already fetched at window head (tc <= 6): pack this layer's 24 heads directly to GPU!
+                    std::vector<uint8_t> m_raw((size_t) cur_tc * n_h * rb_eng);
+                    for (uint32_t i = 0; i < cur_tc; ++i) {
+                        const uint8_t* src = win_eng_raw.data() +
+                                             ((size_t) i * kDs4EngramHeads + (size_t) ple_slot * n_h) * rb_eng;
+                        std::memcpy(m_raw.data() + (size_t) i * n_h * rb_eng, src, (size_t) n_h * rb_eng);
                     }
-                    m_raw.resize((size_t) mc * n_h * rb_eng);
-                    if (!engram_reader_.fetch_rows_sync(m_rows.data(), m_rows.size(), m_raw.data())) {
-                        arena_.l3_reader().set_engram_gate_active(false);
-                        err = "Ds4Engine: Engram fetch failed at L" + std::to_string(L);
+                    q_->memcpy(dev_eng_raw_, m_raw.data(), m_raw.size()).wait();
+                    launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, cur_tc * n_h);
+                    if (!dense_mm(pfx + "engram_kv.weight", dev_eng_f32_, dev_eng_kv_, cur_tc, (HC + 1u) * D, ple_in,
+                                  ple_in, (HC + 1u) * D, false, /*allow_xmx=*/false, err)) {
                         return false;
                     }
-                    q_->memcpy(dev_eng_raw_, m_raw.data(), m_raw.size()).wait();  // prevent next micro-chunk overwrite during DMA
-                    launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, mc * n_h);
-                    if (!dense_mm(pfx + "engram_kv.weight", dev_eng_f32_, dev_eng_kv_, mc, (HC + 1u) * D, ple_in,
-                                  ple_in, (HC + 1u) * D, false, /*allow_xmx=*/true, err)) {
-                        arena_.l3_reader().set_engram_gate_active(false);
-                        return false;
-                    }
-                    launch_engram_gate_apply(*q_, dev_H_ + (size_t) t0 * D_hc, dev_eng_kv_,
+                    launch_engram_gate_apply(*q_, dev_H_, dev_eng_kv_,
                                              reinterpret_cast<const float*>(eng_gate->ptr),
-                                             dev_is_dead_ + t0, mc, HC, D, hp_.rms_eps);
+                                             dev_is_dead_, cur_tc, HC, D, hp_.rms_eps);
+                } else {
+                    // Prefill micro-chunk path: activate X: temporal separation gate while fetching from X: Engram.
+                    arena_.l3_reader().set_engram_gate_active(true);
+                    std::vector<uint32_t> m_rows;
+                    std::vector<uint8_t> m_raw;
+                    for (uint32_t t0 = 0; t0 < cur_tc; t0 += kMicroT) {
+                        const uint32_t mc = (std::min)(kMicroT, cur_tc - t0);
+                        m_rows.resize((size_t) mc * n_h);
+                        for (uint32_t i = 0; i < mc; ++i) {
+                            const uint32_t* src = chunk_engram_rows.data() +
+                                                  (size_t) (t0 + i) * kDs4EngramHeads + (size_t) ple_slot * n_h;
+                            std::memcpy(m_rows.data() + (size_t) i * n_h, src, n_h * sizeof(uint32_t));
+                        }
+                        m_raw.resize((size_t) mc * n_h * rb_eng);
+                        if (!engram_reader_.fetch_rows_sync(m_rows.data(), m_rows.size(), m_raw.data())) {
+                            arena_.l3_reader().set_engram_gate_active(false);
+                            err = "Ds4Engine: Engram fetch failed at L" + std::to_string(L);
+                            return false;
+                        }
+                        q_->memcpy(dev_eng_raw_, m_raw.data(), m_raw.size()).wait();
+                        launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, mc * n_h);
+                        if (!dense_mm(pfx + "engram_kv.weight", dev_eng_f32_, dev_eng_kv_, mc, (HC + 1u) * D, ple_in,
+                                      ple_in, (HC + 1u) * D, false, /*allow_xmx=*/false, err)) {
+                            arena_.l3_reader().set_engram_gate_active(false);
+                            return false;
+                        }
+                        launch_engram_gate_apply(*q_, dev_H_ + (size_t) t0 * D_hc, dev_eng_kv_,
+                                                 reinterpret_cast<const float*>(eng_gate->ptr),
+                                                 dev_is_dead_ + t0, mc, HC, D, hp_.rms_eps);
+                    }
+                    arena_.l3_reader().set_engram_gate_active(false);
                 }
-                arena_.l3_reader().set_engram_gate_active(false);
             }
 
             // ---- (B) Attention sub-layer: lagged collapse + hc_attn_mix ----
+            // Device-side DSpark target-layer 4-stream mean capture (zero host sync!)
+            if (dspark_.is_open() && dev_dspark_feats_ != nullptr) {
+                const auto& tlayers = dspark_.hparams().target_layers;
+                for (uint32_t s_idx = 0; s_idx < (uint32_t) tlayers.size(); ++s_idx) {
+                    if (L == tlayers[s_idx]) {
+                        const uint32_t n_cap = (std::min)(cur_tc, dspark_feat_cap_);
+                        const uint32_t t_off = cur_tc - n_cap;
+                        launch_hc_stream_mean_slot(*q_, dev_H_ + (size_t) t_off * D_hc, dev_dspark_feats_,
+                                                   n_cap, HC, D, dspark_feat_slots_, s_idx);
+                        last_dspark_feat_pos0_ = cur_pos0 + (int32_t) t_off;
+                        last_dspark_feat_count_ = n_cap;
+                        break;
+                    }
+                }
+            }
             // Record L37..39 stream-mean DSpark tap if hooks active.
             if (hooks && hooks->got_dspark && hooks->tap_pos_to_idx && L >= 37u && L <= 39u) {
                 const uint32_t slot3 = L - 37u;
@@ -1454,6 +1867,12 @@ private:
                 if (ratio == 2) {
                     if (!dense_mm(pfx + "attn_compressor_gate.weight", dev_h_norm_, dev_cgate_, cur_tc, hp_.d_kv, D,
                                   D, hp_.d_kv, false, /*allow_xmx=*/false, err)) return false;
+                    // Save uncompressed window vectors for exact odd-token rollback during speculative verify!
+                    if (cur_tc <= kMaxWinRollback && dev_win_ckv_ != nullptr && dev_win_cgate_ != nullptr) {
+                        const size_t dst_off = (size_t) kv_slot * kMaxWinRollback * hp_.d_kv;
+                        q_->memcpy(dev_win_ckv_ + dst_off, dev_ckv_, (size_t) cur_tc * hp_.d_kv * sizeof(float));
+                        q_->memcpy(dev_win_cgate_ + dst_off, dev_cgate_, (size_t) cur_tc * hp_.d_kv * sizeof(float));
+                    }
                     const uint32_t n_avail = (kv.has_staged ? 1u : 0u) + cur_tc;
                     n_new = n_avail / 2u;
                     const bool new_staged = (n_avail & 1u) != 0u;
@@ -1558,10 +1977,13 @@ private:
                                                      kv, dev_idx_scores_, mc, hp_.idx_head_count, max_n_vis, m_pos0, ratio);
                             launch_indexer_block_max(*q_, dev_idx_scores_, dev_idx_blk_scores_, mc, max_n_vis,
                                                      max_n_blks, hp_.cand_block_size, m_pos0, ratio);
+                            // Step DS3-0: sort Coarse cand_blocks ascending in SLM so Fine/Reindex tie-breaks
+                            // (especially ReLU 0.0f ties) deterministically match CPU partial_sort ascending ID order!
                             launch_radix_topk_gpu(*q_, dev_idx_blk_scores_, nullptr,
                                                   dev_cand_blocks_l20_ + (size_t) t0 * hp_.cand_top_k_blocks,
                                                   dev_cand_cnt_l20_ + t0, mc, max_n_blks, hp_.cand_top_k_blocks,
-                                                  m_pos0, /*count_mode=*/2, ratio, hp_.cand_block_size, 0u);
+                                                  m_pos0, /*count_mode=*/2, ratio, hp_.cand_block_size, 0u,
+                                                  /*sort_asc=*/true);
                             launch_indexer_gather_block_scores(*q_, dev_idx_scores_,
                                                                dev_cand_blocks_l20_ + (size_t) t0 * hp_.cand_top_k_blocks,
                                                                dev_idx_cand_scores_, dev_idx_cand_ids_,
@@ -1571,7 +1993,8 @@ private:
                             launch_radix_topk_gpu(*q_, dev_idx_cand_scores_, dev_idx_cand_ids_,
                                                   dev_active_idx_ + (size_t) t0 * hp_.idx_top_k,
                                                   dev_active_cnt_ + t0, mc, max_cands, hp_.idx_top_k,
-                                                  m_pos0, /*count_mode=*/0, ratio, hp_.cand_block_size, max_cands);
+                                                  m_pos0, /*count_mode=*/0, ratio, hp_.cand_block_size, max_cands,
+                                                  /*sort_asc=*/true);
                         } else if (use_cand) {
                             launch_indexer_score_candidates(*q_, dev_iq_, dev_iw_ + (size_t) t0 * hp_.idx_head_count,
                                                             kv, dev_cand_blocks_l20_ + (size_t) t0 * hp_.cand_top_k_blocks,
@@ -1582,21 +2005,24 @@ private:
                             launch_radix_topk_gpu(*q_, dev_idx_cand_scores_, dev_idx_cand_ids_,
                                                   dev_active_idx_ + (size_t) t0 * hp_.idx_top_k,
                                                   dev_active_cnt_ + t0, mc, max_cands, hp_.idx_top_k,
-                                                  m_pos0, /*count_mode=*/0, ratio, hp_.cand_block_size, max_cands);
+                                                  m_pos0, /*count_mode=*/0, ratio, hp_.cand_block_size, max_cands,
+                                                  /*sort_asc=*/true);
                         } else {
                             if (max_n_vis <= hp_.idx_top_k) {
                                 // Fast path: all visible entries fit without scoring!
                                 launch_radix_topk_gpu(*q_, dev_idx_scores_, nullptr,
                                                       dev_active_idx_ + (size_t) t0 * hp_.idx_top_k,
                                                       dev_active_cnt_ + t0, mc, max_n_vis, hp_.idx_top_k,
-                                                      m_pos0, /*count_mode=*/1, ratio, hp_.cand_block_size, 0u);
+                                                      m_pos0, /*count_mode=*/1, ratio, hp_.cand_block_size, 0u,
+                                                      /*sort_asc=*/false);
                             } else {
                                 launch_indexer_score_all(*q_, dev_iq_, dev_iw_ + (size_t) t0 * hp_.idx_head_count,
                                                          kv, dev_idx_scores_, mc, hp_.idx_head_count, max_n_vis, m_pos0, ratio);
                                 launch_radix_topk_gpu(*q_, dev_idx_scores_, nullptr,
                                                       dev_active_idx_ + (size_t) t0 * hp_.idx_top_k,
                                                       dev_active_cnt_ + t0, mc, max_n_vis, hp_.idx_top_k,
-                                                      m_pos0, /*count_mode=*/1, ratio, hp_.cand_block_size, 0u);
+                                                      m_pos0, /*count_mode=*/1, ratio, hp_.cand_block_size, 0u,
+                                                      /*sort_asc=*/true);
                             }
                         }
                     }
@@ -1656,13 +2082,15 @@ private:
                     launch_tail_rope(*q_, dev_q_micro_, inv_freq, mc, hp_.n_head, hp_.d_kv, hp_.rope_dim,
                                      m_pos0, 1, /*inverse=*/false);
 
+                    const int32_t layer_swa_min = ((int32_t) L > hp_.cand_source_layer) ? swa_min_pos_dec : 0;
                     launch_csa2_gqa_attn_derope(*q_, dev_q_micro_, swa_rings_[L],
                                                 dev_swa_chunk_ + (size_t) t0 * hp_.d_kv, gkv,
                                                 use_global ? (dev_active_idx_ + (size_t) t0 * hp_.idx_top_k) : nullptr,
                                                 use_global ? (dev_active_cnt_ + t0) : nullptr,
                                                 reinterpret_cast<const float*>(w_sinks->ptr), inv_freq,
                                                 dev_o_micro_, mc, hp_.n_head, hp_.swa_window, hp_.idx_top_k,
-                                                hp_.rope_dim, m_pos0, use_global);
+                                                hp_.rope_dim, m_pos0, use_global, /*block_uniform=*/false,
+                                                layer_swa_min);
 
                     // P0-9: 8-Group block-diagonal Output LoRA (`attn_output_a` -> `attn_output_b`)
                     for (uint32_t g = 0; g < hp_.output_group_count; ++g) {
@@ -1735,16 +2163,24 @@ private:
                                                  hp_.expert_used, hp_.expert_weights_scale);
             }
 
-            // Pull router IDs & weights to host (plus h_norm for tc==1 pcie_split BEFORE L1 launch -> true GPU/CPU overlap!).
+            // Pull router IDs & weights to host (plus h_norm for tc<=8 pcie_split BEFORE L1 launch -> true GPU/CPU overlap!).
             std::vector<int32_t> h_rids((size_t) cur_tc * hp_.expert_used);
             std::vector<float> h_rwts((size_t) cur_tc * hp_.expert_used);
             q_->memcpy(h_rids.data(), dev_router_ids_, h_rids.size() * sizeof(int32_t));
             q_->memcpy(h_rwts.data(), dev_router_wts_, h_rwts.size() * sizeof(float));
-            if (cur_tc == 1u && cfg_.enable_pcie_split) {
-                h_decode_x_.resize(D);
-                q_->memcpy(h_decode_x_.data(), dev_h_norm_, D * sizeof(float));
+            if (cur_tc <= 6u && cfg_.enable_pcie_split) {
+                h_decode_x_.resize((size_t) cur_tc * D);
+                q_->memcpy(h_decode_x_.data(), dev_h_norm_, (size_t) cur_tc * D * sizeof(float));
             }
             q_->wait();
+
+            // Accumulate empirical expert routing frequencies for learned STRP v1 profile generation.
+            if (!router_counts_.empty()) {
+                const size_t lbase = (size_t) L * meta_.n_expert;
+                for (int32_t eid : h_rids) {
+                    if (eid >= 0 && (uint32_t) eid < meta_.n_expert) ++router_counts_[lbase + (size_t) eid];
+                }
+            }
 
             if (hooks && hooks->gold && hooks->router_match && !hooks->pin_discrete) {
                 const size_t T_all = hooks->gold->tokens.size();
@@ -1811,7 +2247,7 @@ private:
 
             std::vector<int32_t> local_idx(n_ev);
             for (size_t i = 0; i < n_ev; ++i) {
-                local_idx[i] = prune_ced_last_tok ? 0 : eval_local_pos[i];
+                local_idx[i] = eval_local_pos[i];
             }
             for (size_t e0 = 0; e0 < n_ev; e0 += kMicroT) {
                 const uint32_t mc = (uint32_t) (std::min<size_t>)(kMicroT, n_ev - e0);
@@ -1842,135 +2278,271 @@ private:
         const size_t up_off = (size_t) d_ff * gu_rb;
         const size_t down_off = 2u * up_off;
 
-        // ---- Fast path: Decode (tc == 1) with L1 GPU + L2 Zen 5 AVX-512 pcie_split + L3 Dual-NVMe overlap! ----
-        if (tc == 1u) {
-            struct SlotTask { int32_t e; float w; uint8_t* l1_ptr; };
-            std::vector<SlotTask> l1_tasks;
-            std::vector<std::pair<int32_t, float>> l2_tasks;
-            std::vector<std::pair<int32_t, float>> l3_tasks;
+        // ---- Fast path: Decode (tc == 1) & DSpark verify window (tc <= 6, max anchor + 5 drafts) ----
+        // Unlocks ALL 40 layers mixed-type Zen 5 AVX-512 pcie_split for L2 (zero PCIe copy, zero per-expert q_->wait()
+        // stall!) overlapped concurrently with L1 VRAM execution and deduplicated LBA-sorted Dual-NVMe L3 batch reads!
+        if (tc <= 6u) {
+            struct SmallExpGroup {
+                int32_t e = 0;
+                uint8_t* l1_ptr = nullptr;
+                int32_t tids[8]{};
+                float twts[8]{};
+                uint32_t nt = 0;
+            };
+            // Deduplicate active experts in ascending expert (= LBA) order across all `tc` tokens in the window.
+            std::vector<SmallExpGroup> l1_groups;
+            std::vector<SmallExpGroup> l2_groups;
+            std::vector<SmallExpGroup> l3_groups;
+            l1_groups.reserve(tc * hp_.expert_used);
+            l2_groups.reserve(tc * hp_.expert_used);
+            l3_groups.reserve(tc * hp_.expert_used);
 
-            for (uint32_t k = 0; k < hp_.expert_used; ++k) {
-                const int32_t e = h_rids[k];
-                const float w = h_rwts[k];
-                uint8_t* l1p = (!l1_dev_ptrs_.empty()) ? l1_dev_ptrs_[(size_t) L * meta_.n_expert + (size_t) e] : nullptr;
-                if (l1p != nullptr) {
-                    l1_tasks.push_back({e, w, l1p});
-                    ++l1_hits_;
-                } else if (arena_.locate_tier((int32_t) L, e) == ExpertTier::L2) {
-                    l2_tasks.push_back({e, w});
-                    ++l2_hits_;
-                } else {
-                    l3_tasks.push_back({e, w});
-                    ++l3_hits_;
+            // Compact map from expert id -> (tier, index) without 384-vector heap allocs.
+            int16_t exp_bucket[512];  // supports up to 512 experts
+            int16_t exp_slot[512];
+            const uint32_t n_exp_cap = (hp_.n_expert <= 512u) ? hp_.n_expert : 512u;
+            std::memset(exp_bucket, -1, n_exp_cap * sizeof(int16_t));
+
+            for (uint32_t t = 0; t < tc; ++t) {
+                for (uint32_t k = 0; k < hp_.expert_used; ++k) {
+                    const int32_t e = h_rids[(size_t) t * hp_.expert_used + k];
+                    const float w = h_rwts[(size_t) t * hp_.expert_used + k];
+                    if (e < 0 || (uint32_t) e >= n_exp_cap) continue;
+                    int16_t bkt = exp_bucket[e];
+                    if (bkt < 0) {
+                        uint8_t* l1p = (!l1_dev_ptrs_.empty()) ? l1_dev_ptrs_[(size_t) L * meta_.n_expert + (size_t) e] : nullptr;
+                        if (l1p != nullptr) {
+                            bkt = 0;
+                            exp_bucket[e] = 0;
+                            exp_slot[e] = (int16_t) l1_groups.size();
+                            SmallExpGroup g{};
+                            g.e = e;
+                            g.l1_ptr = l1p;
+                            l1_groups.push_back(g);
+                        } else if (arena_.locate_tier((int32_t) L, e) == ExpertTier::L2) {
+                            bkt = 1;
+                            exp_bucket[e] = 1;
+                            exp_slot[e] = (int16_t) l2_groups.size();
+                            SmallExpGroup g{};
+                            g.e = e;
+                            l2_groups.push_back(g);
+                        } else {
+                            bkt = 2;
+                            exp_bucket[e] = 2;
+                            exp_slot[e] = (int16_t) l3_groups.size();
+                            SmallExpGroup g{};
+                            g.e = e;
+                            l3_groups.push_back(g);
+                        }
+                    }
+                    SmallExpGroup& grp = (bkt == 0) ? l1_groups[(size_t) exp_slot[e]]
+                                       : (bkt == 1) ? l2_groups[(size_t) exp_slot[e]]
+                                                    : l3_groups[(size_t) exp_slot[e]];
+                    if (grp.nt < 8u) {
+                        grp.tids[grp.nt] = (int32_t) t;
+                        grp.twts[grp.nt] = w;
+                        ++grp.nt;
+                    }
+                    if (bkt == 0) ++l1_hits_;
+                    else if (bkt == 1) ++l2_hits_;
+                    else ++l3_hits_;
                 }
             }
+            // Sort ALL tiers in ascending expert ID (= ascending LBA) order:
+            //   * guarantees identical accumulation order between tc==1 (DSpark OFF) and tc<=6 (DSpark ON) -> 0-ULP!
+            //   * guarantees ascending LBA NVMe streaming for L3!
+            auto by_exp_asc = [](const SmallExpGroup& a, const SmallExpGroup& b) { return a.e < b.e; };
+            if (l1_groups.size() > 1u) std::sort(l1_groups.begin(), l1_groups.end(), by_exp_asc);
+            if (l2_groups.size() > 1u) std::sort(l2_groups.begin(), l2_groups.end(), by_exp_asc);
+            if (l3_groups.size() > 1u) std::sort(l3_groups.begin(), l3_groups.end(), by_exp_asc);
 
-            // 1. Launch L1 VRAM experts asynchronously on GPU queue (non-blocking!).
-            for (const auto& t : l1_tasks) {
-                const uint8_t* wg = t.l1_ptr;
-                const uint8_t* wu = wg + up_off;
-                const uint8_t* wd = wg + down_off;
-                launch_ds4_matmul(*q_, wg, gu_rb, lm.gu_type, dev_h_norm_, dev_exp_gate_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
-                launch_ds4_matmul(*q_, wu, gu_rb, lm.gu_type, dev_h_norm_, dev_exp_up_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
-                launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, d_ff, hp_.swiglu_clamp);
-                launch_ds4_matmul(*q_, wd, d_rb, lm.d_type, dev_exp_gate_, dev_exp_out_, 1u, D, d_ff, d_ff, D, false, nullptr, false);
-                launch_add_inplace(*q_, dev_sub_out_, dev_exp_out_, D, t.w);
+            auto run_gpu_small_group = [&](const uint8_t* dev_blob, const SmallExpGroup& g) {
+                const uint8_t* wg = dev_blob;
+                const uint8_t* wu = dev_blob + up_off;
+                const uint8_t* wd = dev_blob + down_off;
+                if (g.nt == 1u) {
+                    const uint32_t tid = (uint32_t) g.tids[0];
+                    const float* xin = dev_h_norm_ + (size_t) tid * D;
+                    launch_ds4_matmul(*q_, wg, gu_rb, lm.gu_type, xin, dev_exp_gate_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
+                    launch_ds4_matmul(*q_, wu, gu_rb, lm.gu_type, xin, dev_exp_up_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
+                    launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, d_ff, hp_.swiglu_clamp);
+                    launch_ds4_matmul(*q_, wd, d_rb, lm.d_type, dev_exp_gate_, dev_exp_out_, 1u, D, d_ff, d_ff, D, false, nullptr, false);
+                    launch_add_inplace(*q_, dev_sub_out_ + (size_t) tid * D, dev_exp_out_, D, g.twts[0]);
+                } else {
+                    q_->memcpy(dev_exp_tok_ids_, g.tids, g.nt * sizeof(int32_t));
+                    q_->memcpy(dev_exp_tok_wts_, g.twts, g.nt * sizeof(float));
+                    launch_gather_rows(*q_, dev_h_norm_, dev_exp_tok_ids_, dev_exp_x_, g.nt, D);
+                    launch_ds4_matmul(*q_, wg, gu_rb, lm.gu_type, dev_exp_x_, dev_exp_gate_, g.nt, d_ff, D, D, d_ff, false, nullptr, false);
+                    launch_ds4_matmul(*q_, wu, gu_rb, lm.gu_type, dev_exp_x_, dev_exp_up_, g.nt, d_ff, D, D, d_ff, false, nullptr, false);
+                    launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) g.nt * d_ff, hp_.swiglu_clamp);
+                    launch_ds4_matmul(*q_, wd, d_rb, lm.d_type, dev_exp_gate_, dev_exp_out_, g.nt, D, d_ff, d_ff, D, false, nullptr, false);
+                    launch_scatter_add_weighted(*q_, dev_exp_out_, dev_exp_tok_ids_, dev_exp_tok_wts_, dev_sub_out_, g.nt, D);
+                }
+            };
+
+            // 1. Launch all L1 VRAM experts asynchronously on GPU queue (non-blocking!).
+            for (const auto& g : l1_groups) {
+                run_gpu_small_group(g.l1_ptr, g);
             }
 
-            // 2. Simultaneously while GPU computes L1 experts, fetch L3 experts from Dual-NVMe (C: + X: parallel IOCP)!
+            // 2. Simultaneously while GPU computes L1 experts, submit Bank-0 L3 Dual-NVMe batch (high-QD C:+X:).
+            const size_t bank_cap = (size_t) kL3BankSlots;
+            const size_t first_l3_nb = (std::min)(l3_groups.size(), bank_cap);
+            uint64_t l3_ticket = 0;
             std::vector<ReadReq> l3_reqs;
-            if (!l3_tasks.empty()) {
-                l3_reqs.reserve(l3_tasks.size());
-                for (size_t i = 0; i < l3_tasks.size(); ++i) {
+            auto build_l3_reqs = [&](size_t start_idx, size_t count, size_t slab_base) {
+                l3_reqs.clear();
+                l3_reqs.reserve(count);
+                for (size_t i = 0; i < count; ++i) {
+                    const int32_t eid = l3_groups[start_idx + i].e;
                     ReadReq rq{};
-                    rq.file_offset = meta_.expert_offset((int32_t) L, l3_tasks[i].first);
+                    rq.file_offset = meta_.expert_offset((int32_t) L, eid);
                     rq.stride_bytes = lm.stride_bytes;
                     rq.blob_bytes = lm.blob_bytes;
-                    rq.dst = l3_host_slabs_[i];
+                    rq.dst = l3_host_slabs_[slab_base + i];
                     rq.layer = (int32_t) L;
-                    rq.expert = l3_tasks[i].first;
+                    rq.expert = eid;
                     l3_reqs.push_back(rq);
                 }
-            }
-            if (!l3_reqs.empty()) {
-                if (!arena_.l3_reader().read_batch_async(l3_reqs.data(), l3_reqs.size())) {
-                    err = "Ds4Engine: L3 DualNvme read failed at L" + std::to_string(L);
+            };
+            if (first_l3_nb > 0u) {
+                build_l3_reqs(0u, first_l3_nb, 0u);
+                l3_ticket = arena_.l3_reader().submit_prefetch(l3_reqs.data(), l3_reqs.size());
+                if (l3_ticket == 0u) {
+                    err = "Ds4Engine: L3 DualNvme submit_prefetch failed at L" + std::to_string(L);
                     return false;
                 }
             }
 
-            // 3. Hybrid dispatch:
-            //    * Pure IQ1_S L2 experts run on Zen 5 AVX-512 pcie_split in parallel with GPU (when enabled).
-            //    * Non-IQ1_S L2 experts and ALL L3 experts stream over PCIe to B70 448 GB/s GPU staging (5x+ faster
-            //      than scalar CPU dequant and 0 act-quant drift vs Prefill!).
-            auto run_gpu_staged_slot = [&](size_t slot_idx, const uint8_t* host_blob, float w) {
-                uint8_t* dst = dev_exp_stage_ + slot_idx * max_expert_stride_;
-                q_->memcpy(dst, host_blob, lm.blob_bytes);
-                launch_ds4_matmul(*q_, dst, gu_rb, lm.gu_type, dev_h_norm_, dev_exp_gate_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
-                launch_ds4_matmul(*q_, dst + up_off, gu_rb, lm.gu_type, dev_h_norm_, dev_exp_up_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
-                launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, d_ff, hp_.swiglu_clamp);
-                launch_ds4_matmul(*q_, dst + down_off, d_rb, lm.d_type, dev_exp_gate_, dev_exp_out_, 1u, D, d_ff, d_ff, D, false, nullptr, false);
-                launch_add_inplace(*q_, dev_sub_out_, dev_exp_out_, D, w);
-            };
+            // 3. Simultaneously while GPU runs L1 AND NVMe streams L3, run ALL L2 experts on Zen 5 AVX-512 pcie_split!
+            //    Independent gu_type & d_type dispatch covers ALL 40 layers (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q2_K)!
+            const bool use_cpu_l2 = cfg_.enable_pcie_split && !l2_groups.empty() &&
+                                    archi_own::ds4_cpu::ds4_cpu_expert_type_supported(lm.gu_type) &&
+                                    archi_own::ds4_cpu::ds4_cpu_expert_type_supported(lm.d_type);
+            std::vector<float> cpu_acc;
+            std::vector<SmallExpGroup> l2_fallback_gpu;
+            if (use_cpu_l2) {
+                // Quantize all `tc` token activations to Q8_K once!
+                const size_t x_blk = D / 256u;
+                const size_t g_blk = d_ff / 256u;
+                std::vector<own::iq_ggml::block_q8_K> x_q8k((size_t) tc * x_blk);
+                for (uint32_t t = 0; t < tc; ++t) {
+                    own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K,
+                                                 h_decode_x_.data() + (size_t) t * D,
+                                                 x_q8k.data() + (size_t) t * x_blk, (int64_t) D);
+                }
+                cpu_acc.assign((size_t) tc * D, 0.0f);
+                std::vector<float> g_buf(8u * d_ff);
+                std::vector<float> o_buf(8u * D);
+                std::vector<own::iq_ggml::block_q8_K> g_q8k(8u * g_blk);
 
-            const bool use_cpu_iq1s = cfg_.enable_pcie_split && !l2_tasks.empty() &&
-                                      (lm.gu_type == own::cpu::traits::ty::IQ1_S) &&
-                                      (lm.d_type == own::cpu::traits::ty::IQ1_S);
-
-            // Launch L3 experts on GPU staging immediately (non-blocking while CPU handles IQ1_S L2 if any).
-            for (size_t i = 0; i < l3_tasks.size(); ++i) {
-                run_gpu_staged_slot(i, l3_host_slabs_[i], l3_tasks[i].second);
+                for (const auto& grp : l2_groups) {
+                    auto view = arena_.acquire_l2_view((int32_t) L, grp.e);
+                    if (!view) {
+                        l2_fallback_gpu.push_back(grp);
+                        continue;
+                    }
+                    const uint8_t* blob = view.data();
+                    const int nt = (int) grp.nt;
+                    const own::iq_ggml::block_q8_K* a0[8];
+                    float* gp[8];
+                    for (int i = 0; i < nt; ++i) {
+                        a0[i] = x_q8k.data() + (size_t) grp.tids[i] * x_blk;
+                        gp[i] = g_buf.data() + (size_t) i * d_ff;
+                    }
+                    cpu_pool_.parallel_for_range((int) d_ff, [&](int r0, int r1) {
+                        archi_own::ds4_cpu::ds4_mixed_gu_rows(lm.gu_type, blob, blob + up_off, gu_rb, (int) D,
+                                                              a0, nt, gp, r0, r1, hp_.swiglu_clamp);
+                    });
+                    const own::iq_ggml::block_q8_K* a1[8];
+                    float* op[8];
+                    for (int i = 0; i < nt; ++i) {
+                        own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K, gp[i],
+                                                     g_q8k.data() + (size_t) i * g_blk, (int64_t) d_ff);
+                        a1[i] = g_q8k.data() + (size_t) i * g_blk;
+                        op[i] = o_buf.data() + (size_t) i * D;
+                    }
+                    cpu_pool_.parallel_for_range((int) D, [&](int r0, int r1) {
+                        archi_own::ds4_cpu::ds4_mixed_dot_rows(lm.d_type, blob + down_off, d_rb, (int) d_ff,
+                                                               a1, nt, op, r0, r1);
+                    });
+                    for (int i = 0; i < nt; ++i) {
+                        const float wt = grp.twts[i];
+                        float* dst_row = cpu_acc.data() + (size_t) grp.tids[i] * D;
+                        const float* src_row = op[i];
+                        for (uint32_t d = 0; d < D; ++d) dst_row[d] += wt * src_row[d];
+                    }
+                }
+            } else if (!l2_groups.empty()) {
+                l2_fallback_gpu = l2_groups;
             }
 
-            if (use_cpu_iq1s) {
-                const float* h_x = h_decode_x_.data();
-                std::vector<own::iq_ggml::block_q8_K> x_q8k(D / 256u);
-                own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K, h_x, x_q8k.data(), (int64_t) D);
-                std::vector<float> cpu_acc(D, 0.0f);
-                std::vector<float> g(d_ff), o(D);
-                std::vector<own::iq_ggml::block_q8_K> g_q8k(d_ff / 256u);
-                for (const auto& t : l2_tasks) {
-                    auto view = arena_.acquire_l2_view((int32_t) L, t.first);
-                    const uint8_t* blob = view ? view.data() : nullptr;
-                    if (!blob) {
-                        if (!arena_.read_expert_host((int32_t) L, t.first, l3_host_slabs_[0])) {
-                            err = "Ds4Engine: L2->L3 fallback failed"; return false;
-                        }
-                        blob = l3_host_slabs_[0];
+            // 4. True 2-bank x 8 double-buffered L3 streaming: overlap opposite-bank Dual-NVMe prefetch with GPU compute!
+            if (first_l3_nb > 0u) {
+                size_t done = 0u;
+                size_t cur_nb = first_l3_nb;
+                size_t cur_bank = 0u;
+                uint64_t cur_ticket = l3_ticket;
+                while (done < l3_groups.size()) {
+                    if (!arena_.l3_reader().await_prefetch(cur_ticket)) {
+                        err = "Ds4Engine: L3 DualNvme await_prefetch failed at L" + std::to_string(L);
+                        return false;
                     }
-                    const own::iq_ggml::block_q8_K* a0[1] = {x_q8k.data()};
-                    float* g0[1] = {g.data()};
-                    cpu_pool_.parallel_for_range((int) d_ff, [&](int r0, int r1) {
-                        archi_own::ds4_cpu::ds4_iq1s_gu_rows(blob, blob + up_off, gu_rb, (int) D, a0, 1, g0,
-                                                             r0, r1, hp_.swiglu_clamp);
-                    });
-                    own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K, g.data(), g_q8k.data(), (int64_t) d_ff);
-                    const own::iq_ggml::block_q8_K* a1[1] = {g_q8k.data()};
-                    float* o1[1] = {o.data()};
-                    cpu_pool_.parallel_for_range((int) D, [&](int r0, int r1) {
-                        archi_own::ds4_cpu::ds4_iq1s_dot_rows(blob + down_off, d_rb, (int) d_ff, a1, 1, o1, r0, r1);
-                    });
-                    for (uint32_t d = 0; d < D; ++d) cpu_acc[d] += t.second * o[d];
-                }
-                q_->memcpy(dev_exp_out_, cpu_acc.data(), D * sizeof(float)).wait();  // ensure cpu_acc stays alive until DMA completes
-                launch_add_inplace(*q_, dev_sub_out_, dev_exp_out_, D, 1.0f);
-            } else {
-                for (size_t i = 0; i < l2_tasks.size(); ++i) {
-                    const size_t slot = (l3_tasks.size() + i) % hp_.expert_used;
-                    if (auto view = arena_.acquire_l2_view((int32_t) L, l2_tasks[i].first)) {
-                        run_gpu_staged_slot(slot, view.data(), l2_tasks[i].second);
-                        q_->wait();  // ensure memcpy from L2View finishes before view release
-                    } else {
-                        if (!arena_.read_expert_host((int32_t) L, l2_tasks[i].first, l3_host_slabs_[0])) {
-                            err = "Ds4Engine: L2->L3 fallback failed"; return false;
+                    const size_t next_done = done + cur_nb;
+                    const size_t next_bank = 1u - cur_bank;
+                    size_t next_nb = 0u;
+                    uint64_t next_ticket = 0u;
+                    if (next_done < l3_groups.size()) {
+                        next_nb = (std::min)(l3_groups.size() - next_done, bank_cap);
+                        build_l3_reqs(next_done, next_nb, next_bank * bank_cap);
+                        next_ticket = arena_.l3_reader().submit_prefetch(l3_reqs.data(), l3_reqs.size());
+                        if (next_ticket == 0u) {
+                            err = "Ds4Engine: L3 DualNvme double-buffer submit_prefetch failed at L" + std::to_string(L);
+                            return false;
                         }
-                        run_gpu_staged_slot(slot, l3_host_slabs_[0], l2_tasks[i].second);
+                    }
+                    for (size_t i = 0; i < cur_nb; ++i) {
+                        uint8_t* dst = dev_exp_stage_ + i * max_expert_stride_;
+                        q_->memcpy(dst, l3_host_slabs_[cur_bank * bank_cap + i], lm.blob_bytes);
+                        run_gpu_small_group(dst, l3_groups[done + i]);
+                    }
+                    if (next_nb > 0u) {
+                        q_->wait();  // drain GPU stage slots before opposite bank overwrites dev_exp_stage_
+                    }
+                    done = next_done;
+                    cur_nb = next_nb;
+                    cur_bank = next_bank;
+                    cur_ticket = next_ticket;
+                }
+            }
+
+            // 5. Merge Zen 5 CPU L2 accumulation (single tiny D*tc*4 B transfer!) or run GPU fallback for non-CPU L2.
+            if (!cpu_acc.empty()) {
+                q_->memcpy(dev_exp_out_, cpu_acc.data(), (size_t) tc * D * sizeof(float));
+                launch_add_inplace(*q_, dev_sub_out_, dev_exp_out_, (size_t) tc * D, 1.0f);
+            }
+            if (!l2_fallback_gpu.empty()) {
+                for (size_t i = 0; i < l2_fallback_gpu.size(); ++i) {
+                    const size_t slot = i % bank_cap;
+                    uint8_t* dst = dev_exp_stage_ + slot * max_expert_stride_;
+                    if (auto view = arena_.acquire_l2_view((int32_t) L, l2_fallback_gpu[i].e)) {
+                        q_->memcpy(dst, view.data(), lm.blob_bytes);
+                        run_gpu_small_group(dst, l2_fallback_gpu[i]);
+                        q_->wait();
+                    } else {
+                        if (!arena_.read_expert_host((int32_t) L, l2_fallback_gpu[i].e, l3_host_slabs_[0])) {
+                            err = "Ds4Engine: L2->L3 fallback failed";
+                            return false;
+                        }
+                        q_->memcpy(dst, l3_host_slabs_[0], lm.blob_bytes);
+                        run_gpu_small_group(dst, l2_fallback_gpu[i]);
                         q_->wait();
                     }
                 }
             }
-            if (!l3_tasks.empty()) {
-                q_->wait();  // ensure L3 staging memcpy completes before next layer reuses l3_host_slabs_
+            // Single end-of-layer barrier when host stack buffers (cpu_acc / l3_host_slabs_ / group tids) were DMA'd.
+            if (!cpu_acc.empty() || !l3_groups.empty() || tc > 1u) {
+                q_->wait();
             }
             return true;
         }
@@ -2005,58 +2577,120 @@ private:
             launch_scatter_add_weighted(*q_, dev_exp_out_, dev_exp_tok_ids_, dev_exp_tok_wts_, dev_sub_out_, nt, D);
         };
 
-        // 1. Run all L1 & L2 experts first (zero NVMe wait), collect L3 cold experts for batched Dual-NVMe I/O!
-        std::vector<uint32_t> l3_exps;
+        // 1. Partition active experts into L1 / L2 / L3 upfront so Bank-0 L3 prefetch overlaps L1 & L2 compute!
+        std::vector<uint32_t> l1_exps, l2_exps, l3_exps;
+        l1_exps.reserve(hp_.n_expert);
+        l2_exps.reserve(hp_.n_expert);
+        l3_exps.reserve(hp_.n_expert);
         for (uint32_t e = 0; e < hp_.n_expert; ++e) {
             if (exp_tids[e].empty()) continue;
             uint8_t* l1p = (!l1_dev_ptrs_.empty()) ? l1_dev_ptrs_[(size_t) L * meta_.n_expert + e] : nullptr;
-            if (l1p != nullptr) {
-                l1_hits_ += exp_tids[e].size();
-                run_gpu_expert_batch(l1p, exp_tids[e], exp_twts[e]);
-            } else if (auto view = arena_.acquire_l2_view((int32_t) L, (int32_t) e)) {
-                l2_hits_ += exp_tids[e].size();
-                q_->memcpy(dev_exp_stage_, view.data(), lm.blob_bytes);
-                run_gpu_expert_batch(dev_exp_stage_, exp_tids[e], exp_twts[e]);
-                q_->wait();  // ensure memcpy from L2View finishes before releasing view!
-            } else {
-                l3_exps.push_back(e);
-            }
+            if (l1p != nullptr) l1_exps.push_back(e);
+            else if (arena_.locate_tier((int32_t) L, (int32_t) e) == ExpertTier::L2) l2_exps.push_back(e);
+            else l3_exps.push_back(e);
         }
 
-        // 2. Stream L3 experts in batches of `l3_host_slabs_.size()` (6) in ascending LBA order via Dual-NVMe!
-        const size_t bsz = l3_host_slabs_.size();
+        // Start Bank-0 L3 Dual-NVMe prefetch immediately before launching L1/L2 GPU compute!
+        const size_t bank_cap = (size_t) kL3BankSlots;
         std::vector<ReadReq> reqs;
-        reqs.reserve(bsz);
-        for (size_t i = 0; i < l3_exps.size(); i += bsz) {
-            const size_t nb = (std::min)(bsz, l3_exps.size() - i);
+        auto build_pre_reqs = [&](size_t start_idx, size_t count, size_t slab_base) {
             reqs.clear();
-            for (size_t k = 0; k < nb; ++k) {
-                const uint32_t e = l3_exps[i + k];
+            reqs.reserve(count);
+            for (size_t k = 0; k < count; ++k) {
+                const uint32_t e = l3_exps[start_idx + k];
                 ReadReq rq{};
                 rq.file_offset = meta_.expert_offset((int32_t) L, (int32_t) e);
                 rq.stride_bytes = lm.stride_bytes;
                 rq.blob_bytes = lm.blob_bytes;
-                rq.dst = l3_host_slabs_[k];
+                rq.dst = l3_host_slabs_[slab_base + k];
                 rq.layer = (int32_t) L;
                 rq.expert = (int32_t) e;
                 reqs.push_back(rq);
             }
-            if (!arena_.l3_reader().read_batch_async(reqs.data(), reqs.size())) {
-                err = "Ds4Engine: L3 DualNvme batch read failed at L" + std::to_string(L);
+        };
+        const size_t first_nb = (std::min)(l3_exps.size(), bank_cap);
+        uint64_t cur_ticket = 0u;
+        if (first_nb > 0u) {
+            build_pre_reqs(0u, first_nb, 0u);
+            cur_ticket = arena_.l3_reader().submit_prefetch(reqs.data(), reqs.size());
+            if (cur_ticket == 0u) {
+                err = "Ds4Engine: Prefill L3 submit_prefetch failed at L" + std::to_string(L);
                 return false;
             }
-            for (size_t k = 0; k < nb; ++k) {
-                const uint32_t e = l3_exps[i + k];
-                l3_hits_ += exp_tids[e].size();
-                uint8_t* dst_stage = dev_exp_stage_ + k * max_expert_stride_;
-                q_->memcpy(dst_stage, l3_host_slabs_[k], lm.blob_bytes);
-                run_gpu_expert_batch(dst_stage, exp_tids[e], exp_twts[e]);
+        }
+
+        // Run L1 VRAM experts (async) and L2 DDR5 experts while Bank-0 L3 streams in background!
+        for (uint32_t e : l1_exps) {
+            l1_hits_ += exp_tids[e].size();
+            run_gpu_expert_batch(l1_dev_ptrs_[(size_t) L * meta_.n_expert + e], exp_tids[e], exp_twts[e]);
+        }
+        std::vector<uint32_t> l2_demoted;
+        for (uint32_t e : l2_exps) {
+            if (auto view = arena_.acquire_l2_view((int32_t) L, (int32_t) e)) {
+                l2_hits_ += exp_tids[e].size();
+                q_->memcpy(dev_exp_stage_, view.data(), lm.blob_bytes);
+                run_gpu_expert_batch(dev_exp_stage_, exp_tids[e], exp_twts[e]);
+                q_->wait();  // ensure memcpy from L2View finishes before releasing view
+            } else {
+                l2_demoted.push_back(e);
             }
-            q_->wait();
+        }
+        if (!l2_demoted.empty()) {
+            l3_exps.insert(l3_exps.end(), l2_demoted.begin(), l2_demoted.end());
+        }
+
+        // 2. True 2-bank x 8 double-buffered L3 streaming in ascending LBA order via Dual-NVMe!
+        if (first_nb > 0u || !l2_demoted.empty()) {
+            size_t done = 0u;
+            size_t cur_nb = first_nb;
+            size_t cur_bank = 0u;
+            if (cur_nb == 0u) {
+                cur_nb = (std::min)(l3_exps.size(), bank_cap);
+                build_pre_reqs(0u, cur_nb, 0u);
+                cur_ticket = arena_.l3_reader().submit_prefetch(reqs.data(), reqs.size());
+                if (cur_ticket == 0u) {
+                    err = "Ds4Engine: Prefill L3 demoted submit_prefetch failed at L" + std::to_string(L);
+                    return false;
+                }
+            }
+            while (done < l3_exps.size()) {
+                if (!arena_.l3_reader().await_prefetch(cur_ticket)) {
+                    err = "Ds4Engine: Prefill L3 await_prefetch failed at L" + std::to_string(L);
+                    return false;
+                }
+                const size_t next_done = done + cur_nb;
+                const size_t next_bank = 1u - cur_bank;
+                size_t next_nb = 0u;
+                uint64_t next_ticket = 0u;
+                if (next_done < l3_exps.size()) {
+                    next_nb = (std::min)(l3_exps.size() - next_done, bank_cap);
+                    build_pre_reqs(next_done, next_nb, next_bank * bank_cap);
+                    next_ticket = arena_.l3_reader().submit_prefetch(reqs.data(), reqs.size());
+                    if (next_ticket == 0u) {
+                        err = "Ds4Engine: Prefill L3 double-buffer submit_prefetch failed at L" + std::to_string(L);
+                        return false;
+                    }
+                }
+                for (size_t k = 0; k < cur_nb; ++k) {
+                    const uint32_t e = l3_exps[done + k];
+                    l3_hits_ += exp_tids[e].size();
+                    uint8_t* dst_stage = dev_exp_stage_ + k * max_expert_stride_;
+                    q_->memcpy(dst_stage, l3_host_slabs_[cur_bank * bank_cap + k], lm.blob_bytes);
+                    run_gpu_expert_batch(dst_stage, exp_tids[e], exp_twts[e]);
+                }
+                q_->wait();  // ensure dev_exp_stage_ and cur_bank host slabs finish before reuse
+                done = next_done;
+                cur_nb = next_nb;
+                cur_bank = next_bank;
+                cur_ticket = next_ticket;
+            }
         }
         q_->wait();  // ensure exp_tids / exp_twts stay alive until all L1/L2/L3 batches finish DMA
         return true;
     }
+
+    static constexpr uint32_t kL3BankSlots = 8u;
+    static constexpr uint32_t kMaxWinRollback = 8u;
 
     Ds4EngineConfig cfg_{};
     Ds4PackMetadata meta_{};
@@ -2069,6 +2703,7 @@ private:
     Ds4ArenaSource arena_;
     Ds4EngramReader engram_reader_;
     bool has_engram_ = false;
+    archi_own::ds4_dspark::DsparkSyclDrafter dspark_;
     std::unique_ptr<Ds4ServeEvictionGuard<SyclDs4Ops>> eviction_guard_;
 
     std::vector<uint8_t> token_embd_host_;
@@ -2138,9 +2773,17 @@ private:
     float* dev_exp_tok_wts_ = nullptr;
     float* dev_logits_out_ = nullptr;
     uint8_t* dev_exp_stage_ = nullptr;
+    float* dev_win_ckv_ = nullptr;
+    float* dev_win_cgate_ = nullptr;
+    float* dev_dspark_feats_ = nullptr;
+    uint32_t dspark_feat_cap_ = 0;
+    uint32_t dspark_feat_slots_ = 0;
+    int32_t last_dspark_feat_pos0_ = 0;
+    uint32_t last_dspark_feat_count_ = 0;
 
     Ds4CpuPool cpu_pool_;
     std::vector<float> h_decode_x_;
+    std::vector<uint64_t> router_counts_;
     int32_t cur_seq_pos_ = 0;
     std::vector<int32_t> token_history_;
     std::vector<uint8_t> dead_history_;

@@ -909,6 +909,17 @@ if(ARCHI_BUILD_DS4)
     set_tests_properties(archi_ds4_math_test PROPERTIES TIMEOUT 120)
   endif()
 
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_mxfp4_test.cpp")
+    add_executable(archi_mxfp4_test tests/archi_mxfp4_test.cpp)
+    target_include_directories(archi_mxfp4_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_ds4
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(archi_mxfp4_test PRIVATE archi_sycl archi_warnings Threads::Threads)
+    add_test(NAME archi_mxfp4_test COMMAND archi_mxfp4_test)
+    set_tests_properties(archi_mxfp4_test PROPERTIES TIMEOUT 120)
+  endif()
+
   if(ARCHI_BUILD_TESTS AND TARGET architec-ds4-io-bench)
     add_test(NAME architec_ds4_io_bench_selftest COMMAND architec-ds4-io-bench --selftest)
     set_tests_properties(architec_ds4_io_bench_selftest PROPERTIES TIMEOUT 60)

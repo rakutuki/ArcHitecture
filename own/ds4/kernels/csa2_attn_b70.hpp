@@ -89,6 +89,8 @@ struct Csa2GqaAttnDeRopeKernel {
     uint32_t rope_dim;            // 64
     int32_t pos0;
     int32_t use_global_kv;        // 0 or 1
+    int32_t block_uniform;        // 0 = causal SWA; 1 = DSpark non-causal block_uniform (past [pos0-swa..pos0-1] + full [pos0..pos0+T-1])
+    int32_t swa_min_pos;          // Floor position for SWA visibility (non-zero when CED L21..39 prefix pruning skipped earlier tokens)
     float scale;                  // 1 / sqrt(512)
     sycl::local_accessor<float, 1> kv_smem;  // [TILE_KV * 512] = 8 * 512 = 4096 floats (16 KB)
 
@@ -133,8 +135,18 @@ struct Csa2GqaAttnDeRopeKernel {
         float l = (valid_h && attn_sinks != nullptr) ? 1.0f : 0.0f;
 
         const int32_t pos = pos0 + (int32_t) t;
-        const int32_t swa_start = (pos + 1 > (int32_t) swa_window) ? (pos + 1 - (int32_t) swa_window) : 0;
-        const int32_t swa_end = pos + 1;
+        int32_t swa_start = 0;
+        int32_t swa_end = 0;
+        if (block_uniform != 0) {
+            // DSpark (dspark.cpp:42, 766): every query in the block sees the anchor's past SWA window
+            // [max(0, pos0 - swa_window), pos0) plus every token in the current block [pos0, pos0 + T).
+            swa_start = (pos0 > (int32_t) swa_window) ? (pos0 - (int32_t) swa_window) : 0;
+            swa_end = pos0 + (int32_t) T;
+        } else {
+            swa_start = (pos + 1 > (int32_t) swa_window) ? (pos + 1 - (int32_t) swa_window) : 0;
+            if (swa_start < swa_min_pos) swa_start = swa_min_pos;
+            swa_end = pos + 1;
+        }
         const int32_t swa_len = swa_end - swa_start;
 
         // ---- Phase 1: SWA-128 window (tiled 8 vectors at a time into 16 KB SLM) ----
@@ -315,7 +327,8 @@ inline void launch_csa2_gqa_attn_derope(sycl::queue& q, const float* q_all, cons
                                         const int32_t* selected_ids, const int32_t* selected_cnt,
                                         const float* attn_sinks, const float* inv_freq, float* out_all,
                                         uint32_t T, uint32_t n_head, uint32_t swa_window, uint32_t sel_stride,
-                                        uint32_t rope_dim, int32_t pos0, bool use_global_kv) {
+                                        uint32_t rope_dim, int32_t pos0, bool use_global_kv,
+                                        bool block_uniform = false, int32_t swa_min_pos = 0) {
     if (T == 0u) return;
     const uint32_t n_hb = (n_head + 15u) / 16u;
     const float scale = 1.0f / std::sqrt(512.0f);
@@ -328,7 +341,8 @@ inline void launch_csa2_gqa_attn_derope(sycl::queue& q, const float* q_all, cons
                            (global_kv != nullptr) ? global_kv->fp4_kv_scale : nullptr,
                            selected_ids, selected_cnt, attn_sinks, inv_freq, out_all,
                            T, n_head, swa_window, swa_ring.cap, sel_stride, rope_dim, pos0,
-                           (use_global_kv && global_kv != nullptr) ? 1 : 0, scale, kv_smem});
+                           (use_global_kv && global_kv != nullptr) ? 1 : 0,
+                           block_uniform ? 1 : 0, swa_min_pos, scale, kv_smem});
     });
 }
 

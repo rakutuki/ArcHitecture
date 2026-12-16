@@ -1,0 +1,1129 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+//
+// own/ds4/kernels/dspark_draft_b70.hpp - Phase DS-3 (Gate DS3-0 / Step DS3-3):
+//   Pure-MIT self-contained GGUF v3 loader + Xe2 SYCL 3-layer DSpark (`dflash` / BACKBONE_DSV41) drafter.
+//
+// Verified line-by-line against official MIT ggml-org/llama.cpp (`src/models/dspark.cpp` & `dflash.cpp` & `speculative.cpp`):
+//   1. Context KV injection (`inject_context`):
+//        * Input: concatenated target_layers=[37,38,39] 4-stream mean hidden states `[n_tok, 3*D]` (`15360d`).
+//        * `inp_g = RMSNorm(fc.weight @ feats, enc.output_norm.weight, eps=1e-20)`
+//        * For each stage il in 0..n_layer-1:
+//            kv = tail_rope_plain(RMSNorm(wkv @ inp_g, attn_kv_a_norm, eps=1e-20), pos, base=10000)
+//            store kv into DSpark stage `il`'s SWA ring at `pos % ring_cap`.
+//   2. Parallel block draft (`draft_block`, `block_size=5`, `sample_from_anchor=true`):
+//        * Block tokens `[anchor_tok, mask_token_id, ..., mask_token_id]` (len `n_block <= 5`) at positions `[pos0..pos0+n_block-1]`.
+//        * Shared target `token_embd` -> replicate 4 streams -> 3 stages of Single-Pass mHC (L00 copy-0, 20-iter Sinkhorn,
+//          lagged `pre_prev`, L02 FFN `ffn_mix.pre` terminal collapse) + non-causal `block_uniform` SWA-128 Attention
+//          (every block query attends to injected past `[max(0, pos0-128)..pos0-1]` + full current block `[pos0..pos0+n_block-1]`)
+//          + tail-64d De-RoPE + 8-Group Output LoRA + 128-Expert/Top-3 `MXFP4` MoE (`sqrt(softplus)`) + `Q8_0` Shared Expert.
+//        * Note: block KV is NEVER committed into `swa_rings_` (only verified target tokens via `inject_context` commit).
+//        * `conf_inp` = UN-NORMED terminal collapsed hidden state (`dspark.cpp:876-877`).
+//        * `base_logits = shared_output_weight @ RMSNorm(conf_inp, output_norm, eps=1e-20)`.
+//   3. Sequential Markov + Confidence head (`i = 0..n_block-1`, `prev = anchor_tok`):
+//        * `w1_prev = markov_w1[prev]` (`256d`, BF16 -> F32)
+//        * `conf_i  = sigmoid(dot(conf_proj[5376], [conf_inp[i]; w1_prev]))`
+//        * `logits_i = base_logits[i] + markov_w2 @ w1_prev` -> GPU-resident fused Argmax -> `draft_i` -> `prev = draft_i`.
+//        * Host truncates at first `i` where `p_min > 0 && conf_i < p_min` (`speculative.cpp:1644`).
+//
+// Zero `#pragma clang fp contract(off)`, zero `h.depends_on(ev)` (in-order queue), zero external deps.
+#pragma once
+
+#include <sycl/sycl.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "kernels/cpu/gguf_cpu_traits_b70.hpp"
+#include "mxfp4_b70.hpp"
+#include "mhc_sinkhorn_b70.hpp"
+#include "csa2_kv_fp4_b70.hpp"
+#include "csa2_attn_b70.hpp"
+#include "ds4_router_moe_b70.hpp"
+#include "../oracle/ds4_math_core.hpp"
+
+namespace archi_own::ds4_dspark {
+
+struct DsparkHyperParams {
+    uint32_t n_layers = 3u;
+    uint32_t block_size = 5u;
+    uint32_t d_model = 5120u;
+    uint32_t hc_count = 4u;
+    uint32_t n_head = 64u;
+    uint32_t d_kv = 512u;
+    uint32_t q_lora_rank = 1280u;
+    uint32_t o_group_count = 8u;
+    uint32_t o_lora_rank = 1024u;
+    uint32_t swa_window = 128u;
+    uint32_t d_ff = 2304u;
+    uint32_t n_expert = 128u;
+    uint32_t expert_used = 3u;
+    uint32_t rope_dim = 64u;
+    uint32_t markov_rank = 256u;
+    int32_t mask_token_id = 128799;
+    float rope_freq_base = 10000.0f;
+    float rms_eps = 1e-20f;
+    float hc_eps = 1e-6f;
+    uint32_t sinkhorn_iters = 20u;
+    float expert_weights_scale = 1.5f;
+    float swiglu_clamp = 10.0f;
+    bool sample_from_anchor = true;
+    bool has_confidence_head = true;
+    std::vector<uint32_t> target_layers = {37u, 38u, 39u};
+};
+
+struct DsparkTensorMeta {
+    std::string name;
+    std::vector<uint64_t> dims;
+    int32_t ggml_type = 0;
+    uint64_t offset = 0;
+    uint64_t abs_off = 0;
+    uint64_t nbytes = 0;
+};
+
+struct DsparkGgufMeta {
+    DsparkHyperParams hp{};
+    uint64_t data_start = 0;
+    uint64_t alignment = 32;
+    std::vector<DsparkTensorMeta> tensors;
+};
+
+inline uint64_t dspark_row_bytes(int32_t ggml_type, uint64_t k) noexcept {
+    if (ggml_type == archi_own::ds4_mxfp4::kGgmlTypeMxfp4) {
+        return archi_own::ds4_mxfp4::mxfp4_row_bytes((size_t) k);
+    }
+    return (uint64_t) own::cpu::traits::row_size(ggml_type, (int64_t) k);
+}
+
+inline uint64_t dspark_tensor_nbytes(int32_t ggml_type, const std::vector<uint64_t>& dims) noexcept {
+    if (dims.empty()) return 0;
+    uint64_t rows = 1;
+    for (size_t i = 1; i < dims.size(); ++i) rows *= dims[i];
+    return rows * dspark_row_bytes(ggml_type, dims[0]);
+}
+
+namespace detail_gguf {
+
+template <typename T>
+inline bool read_pod(std::ifstream& f, T& v) {
+    return (bool) f.read(reinterpret_cast<char*>(&v), sizeof(T));
+}
+
+inline bool read_str(std::ifstream& f, std::string& out) {
+    uint64_t len = 0;
+    if (!read_pod(f, len) || len > (64ull << 20)) return false;
+    out.resize((size_t) len);
+    if (len > 0 && !f.read(out.data(), (std::streamsize) len)) return false;
+    return true;
+}
+
+inline bool skip_val(std::ifstream& f, uint32_t vtype) {
+    switch (vtype) {
+        case 0: case 1: case 7: f.seekg(1, std::ios::cur); return (bool) f;
+        case 2: case 3:         f.seekg(2, std::ios::cur); return (bool) f;
+        case 4: case 5: case 6: f.seekg(4, std::ios::cur); return (bool) f;
+        case 10: case 11: case 12: f.seekg(8, std::ios::cur); return (bool) f;
+        case 8: { std::string s; return read_str(f, s); }
+        case 9: {
+            uint32_t elem_t = 0;
+            uint64_t count = 0;
+            if (!read_pod(f, elem_t) || !read_pod(f, count)) return false;
+            if (elem_t == 8 || elem_t == 9) {
+                for (uint64_t i = 0; i < count; ++i) {
+                    if (!skip_val(f, elem_t)) return false;
+                }
+                return true;
+            }
+            size_t esz = 0;
+            if (elem_t == 0 || elem_t == 1 || elem_t == 7) esz = 1;
+            else if (elem_t == 2 || elem_t == 3) esz = 2;
+            else if (elem_t == 4 || elem_t == 5 || elem_t == 6) esz = 4;
+            else if (elem_t == 10 || elem_t == 11 || elem_t == 12) esz = 8;
+            else return false;
+            f.seekg((std::streamoff) (count * esz), std::ios::cur);
+            return (bool) f;
+        }
+        default: return false;
+    }
+}
+
+inline bool read_int_val(std::ifstream& f, uint32_t vtype, int64_t& out) {
+    switch (vtype) {
+        case 0: { uint8_t v;  if (!read_pod(f, v)) return false; out = v; return true; }
+        case 1: { int8_t v;   if (!read_pod(f, v)) return false; out = v; return true; }
+        case 2: { uint16_t v; if (!read_pod(f, v)) return false; out = v; return true; }
+        case 3: { int16_t v;  if (!read_pod(f, v)) return false; out = v; return true; }
+        case 4: { uint32_t v; if (!read_pod(f, v)) return false; out = v; return true; }
+        case 5: { int32_t v;  if (!read_pod(f, v)) return false; out = v; return true; }
+        case 7: { uint8_t v;  if (!read_pod(f, v)) return false; out = v ? 1 : 0; return true; }
+        case 10: { uint64_t v; if (!read_pod(f, v)) return false; out = (int64_t) v; return true; }
+        case 11: { int64_t v;  if (!read_pod(f, v)) return false; out = v; return true; }
+        default: return false;
+    }
+}
+
+inline bool read_flt_val(std::ifstream& f, uint32_t vtype, double& out) {
+    if (vtype == 6) { float v; if (!read_pod(f, v)) return false; out = v; return true; }
+    if (vtype == 12) { double v; if (!read_pod(f, v)) return false; out = v; return true; }
+    int64_t iv = 0;
+    if (read_int_val(f, vtype, iv)) { out = (double) iv; return true; }
+    return false;
+}
+
+}  // namespace detail_gguf
+
+/// Parse a DSpark (`general.architecture == "dflash"`) GGUF v3 header with zero external dependencies.
+inline bool parse_dspark_gguf(const std::string& path, DsparkGgufMeta& out, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "Dspark: cannot open GGUF: " + path; return false; }
+
+    uint32_t magic = 0, version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!detail_gguf::read_pod(f, magic) || !detail_gguf::read_pod(f, version) ||
+        !detail_gguf::read_pod(f, n_tensors) || !detail_gguf::read_pod(f, n_kv)) {
+        err = "Dspark: truncated GGUF header";
+        return false;
+    }
+    if (magic != 0x46554747u || version < 2u || version > 3u) {
+        err = "Dspark: invalid GGUF magic/version";
+        return false;
+    }
+
+    out = DsparkGgufMeta{};
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        std::string key;
+        uint32_t vtype = 0;
+        if (!detail_gguf::read_str(f, key) || !detail_gguf::read_pod(f, vtype)) {
+            err = "Dspark: truncated GGUF KV entry";
+            return false;
+        }
+        int64_t iv = 0;
+        double dv = 0.0;
+        if (key == "general.alignment" && detail_gguf::read_int_val(f, vtype, iv)) {
+            if (iv > 0) out.alignment = (uint64_t) iv;
+        } else if (key == "dflash.block_count" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.n_layers = (uint32_t) iv;
+        } else if (key == "dflash.block_size" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.block_size = (uint32_t) iv;
+        } else if (key == "dflash.embedding_length" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.d_model = (uint32_t) iv;
+        } else if (key == "dflash.hyper_connection.count" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.hc_count = (uint32_t) iv;
+        } else if (key == "dflash.hyper_connection.sinkhorn_iterations" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.sinkhorn_iters = (uint32_t) iv;
+        } else if (key == "dflash.hyper_connection.epsilon" && detail_gguf::read_flt_val(f, vtype, dv)) {
+            out.hp.hc_eps = (float) dv;
+        } else if (key == "dflash.attention.head_count" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.n_head = (uint32_t) iv;
+        } else if (key == "dflash.attention.key_length" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.d_kv = (uint32_t) iv;
+        } else if (key == "dflash.attention.q_lora_rank" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.q_lora_rank = (uint32_t) iv;
+        } else if (key == "dflash.attention.output_group_count" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.o_group_count = (uint32_t) iv;
+        } else if (key == "dflash.attention.output_lora_rank" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.o_lora_rank = (uint32_t) iv;
+        } else if (key == "dflash.attention.sliding_window" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.swa_window = (uint32_t) iv;
+        } else if (key == "dflash.attention.layer_norm_rms_epsilon" && detail_gguf::read_flt_val(f, vtype, dv)) {
+            out.hp.rms_eps = (float) dv;
+        } else if (key == "dflash.expert_count" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.n_expert = (uint32_t) iv;
+        } else if (key == "dflash.expert_used_count" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.expert_used = (uint32_t) iv;
+        } else if (key == "dflash.expert_feed_forward_length" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.d_ff = (uint32_t) iv;
+        } else if (key == "dflash.expert_weights_scale" && detail_gguf::read_flt_val(f, vtype, dv)) {
+            out.hp.expert_weights_scale = (float) dv;
+        } else if (key == "dflash.rope.dimension_count" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.rope_dim = (uint32_t) iv;
+        } else if (key == "dflash.rope.freq_base" && detail_gguf::read_flt_val(f, vtype, dv)) {
+            out.hp.rope_freq_base = (float) dv;
+        } else if (key == "dflash.sample_from_anchor" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.sample_from_anchor = (iv != 0);
+        } else if (key == "dflash.has_confidence_head" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.has_confidence_head = (iv != 0);
+        } else if (key == "tokenizer.ggml.mask_token_id" && detail_gguf::read_int_val(f, vtype, iv)) {
+            out.hp.mask_token_id = (int32_t) iv;
+        } else if (key == "dflash.target_layers" && vtype == 9u) {
+            uint32_t et = 0;
+            uint64_t cnt = 0;
+            if (!detail_gguf::read_pod(f, et) || !detail_gguf::read_pod(f, cnt)) return false;
+            out.hp.target_layers.clear();
+            for (uint64_t k = 0; k < cnt; ++k) {
+                int64_t lv = 0;
+                if (!detail_gguf::read_int_val(f, et, lv)) return false;
+                out.hp.target_layers.push_back((uint32_t) lv);
+            }
+        } else if (key == "dflash.swiglu_clamp_exp" && vtype == 9u) {
+            uint32_t et = 0;
+            uint64_t cnt = 0;
+            if (!detail_gguf::read_pod(f, et) || !detail_gguf::read_pod(f, cnt)) return false;
+            for (uint64_t k = 0; k < cnt; ++k) {
+                double cv = 10.0;
+                if (!detail_gguf::read_flt_val(f, et, cv)) return false;
+                if (k == 0) out.hp.swiglu_clamp = (float) cv;
+            }
+        } else {
+            if (!detail_gguf::skip_val(f, vtype)) {
+                err = "Dspark: failed skipping KV key " + key;
+                return false;
+            }
+        }
+    }
+
+    out.tensors.reserve((size_t) n_tensors);
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+        DsparkTensorMeta tm{};
+        uint32_t n_dims = 0;
+        uint32_t tid = 0;
+        if (!detail_gguf::read_str(f, tm.name) || !detail_gguf::read_pod(f, n_dims) || n_dims > 4u) {
+            err = "Dspark: invalid tensor header";
+            return false;
+        }
+        tm.dims.resize(n_dims);
+        for (uint32_t d = 0; d < n_dims; ++d) {
+            if (!detail_gguf::read_pod(f, tm.dims[d])) { err = "Dspark: truncated dims"; return false; }
+        }
+        if (!detail_gguf::read_pod(f, tid) || !detail_gguf::read_pod(f, tm.offset)) {
+            err = "Dspark: truncated tensor type/offset";
+            return false;
+        }
+        tm.ggml_type = (int32_t) tid;
+        tm.nbytes = dspark_tensor_nbytes(tm.ggml_type, tm.dims);
+        if (tm.name == "markov_w1.weight" && !tm.dims.empty()) {
+            out.hp.markov_rank = (uint32_t) tm.dims[0];
+        }
+        out.tensors.push_back(std::move(tm));
+    }
+
+    const uint64_t pos = (uint64_t) f.tellg();
+    const uint64_t al = (out.alignment > 0) ? out.alignment : 32ull;
+    out.data_start = ((pos + al - 1ull) / al) * al;
+    for (auto& tm : out.tensors) {
+        tm.abs_off = out.data_start + tm.offset;
+    }
+    return true;
+}
+
+namespace detail_dspark_sycl {
+
+/// Extract `markov_w1[prev_tok]` (BF16 or F32) into `out_w1 [R]` AND compute `conf = sigmoid(dot(conf_proj, [conf_inp_i; w1]))`.
+struct DsparkMarkovStepPrepKernel {
+    const void* markov_w1;      // [vocab, R] in BF16(30) or F32(0)
+    const float* conf_inp_i;    // [D] (un-normed collapsed hidden state at slot i)
+    const float* conf_proj;     // [D + R] (F32, nullable if no confidence head)
+    const int32_t* prev_tok_ptr;// [1] device pointer holding previous token ID
+    float* out_w1;              // [R]
+    float* out_conf_slot;       // [1] output confidence for slot i
+    uint32_t D;
+    uint32_t R;
+    uint32_t vocab;
+    int32_t w1_type;            // 30 = BF16, 0 = F32
+    sycl::local_accessor<float, 1> smem;  // [16]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+        int32_t tok = prev_tok_ptr[0];
+        if (tok < 0 || (uint32_t) tok >= vocab) tok = 0;
+
+        // 1. Decode markov_w1[tok] into out_w1[0..R-1]
+        for (uint32_t r = lid; r < R; r += lsz) {
+            float v = 0.0f;
+            if (w1_type == 30) {
+                const uint16_t b = reinterpret_cast<const uint16_t*>(markov_w1)[(size_t) tok * R + r];
+                v = sycl::bit_cast<float>((uint32_t) b << 16);
+            } else {
+                v = reinterpret_cast<const float*>(markov_w1)[(size_t) tok * R + r];
+            }
+            out_w1[r] = v;
+        }
+        sycl::group_barrier(it.get_group());
+
+        // 2. Confidence head: sigmoid(dot(conf_proj, [conf_inp_i; out_w1]))
+        if (conf_proj == nullptr) {
+            if (lid == 0u) out_conf_slot[0] = 1.0f;
+            return;
+        }
+        float part = 0.0f;
+        for (uint32_t d = lid; d < D; d += lsz) {
+            part = sycl::fma(conf_inp_i[d], conf_proj[d], part);
+        }
+        for (uint32_t r = lid; r < R; r += lsz) {
+            part = sycl::fma(out_w1[r], conf_proj[D + r], part);
+        }
+        auto sg = it.get_sub_group();
+        part = sycl::reduce_over_group(sg, part, sycl::plus<float>());
+        if (sg.get_local_linear_id() == 0u) smem[sg.get_group_linear_id()] = part;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float tot = 0.0f;
+            for (uint32_t s = 0; s < lsz / 16u; ++s) tot += smem[s];
+            out_conf_slot[0] = 1.0f / (1.0f + sycl::exp(-tot));
+        }
+    }
+};
+
+/// Fused Markov bias + base_logits addition + block-wise Argmax (Stage 1: vocab -> n_groups partials).
+/// Optionally writes full biased logits into `debug_logits` when non-null (for Gate DS3-0 exact math verification).
+struct DsparkMarkovBiasArgmaxStage1Kernel {
+    const void* markov_w2;      // [vocab, R] in BF16(30) or F32(0)
+    const float* w1_prev;       // [R]
+    const float* base_logits_i; // [vocab]
+    float* debug_logits_i;      // nullable [vocab]
+    float* part_vals;           // [n_groups]
+    int32_t* part_ids;          // [n_groups]
+    uint32_t vocab;
+    uint32_t R;
+    int32_t w2_type;            // 30 = BF16, 0 = F32
+    sycl::local_accessor<float, 1> sm_v;    // [16]
+    sycl::local_accessor<int32_t, 1> sm_id; // [16]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();      // 0..15
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();     // 0..15
+        const uint32_t gid = (uint32_t) it.get_group(0);
+        const uint32_t n_groups = (uint32_t) it.get_group_range(0);
+        const uint32_t total_sgs = n_groups * 16u;
+        const uint32_t global_sg = gid * 16u + sg_id;
+
+        float best_v = -1e38f;
+        int32_t best_id = 0;
+
+        for (uint32_t v = global_sg; v < vocab; v += total_sgs) {
+            float acc = 0.0f;
+            if (w2_type == 30) {
+                const uint16_t* row = reinterpret_cast<const uint16_t*>(markov_w2) + (size_t) v * R;
+                for (uint32_t r = lane; r < R; r += 16u) {
+                    const float w = sycl::bit_cast<float>((uint32_t) row[r] << 16);
+                    acc = sycl::fma(w, w1_prev[r], acc);
+                }
+            } else {
+                const float* row = reinterpret_cast<const float*>(markov_w2) + (size_t) v * R;
+                for (uint32_t r = lane; r < R; r += 16u) {
+                    acc = sycl::fma(row[r], w1_prev[r], acc);
+                }
+            }
+            const float bias = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0u) {
+                const float logit = base_logits_i[v] + bias;
+                if (debug_logits_i != nullptr) debug_logits_i[v] = logit;
+                if (logit > best_v || (logit == best_v && (int32_t) v < best_id)) {
+                    best_v = logit;
+                    best_id = (int32_t) v;
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            sm_v[sg_id] = best_v;
+            sm_id[sg_id] = best_id;
+        }
+        sycl::group_barrier(it.get_group());
+        if (sg_id == 0u && lane == 0u) {
+            float gv = -1e38f;
+            int32_t gid_best = 0;
+            for (uint32_t s = 0; s < 16u; ++s) {
+                if (sm_v[s] > gv || (sm_v[s] == gv && sm_id[s] < gid_best)) {
+                    gv = sm_v[s];
+                    gid_best = sm_id[s];
+                }
+            }
+            part_vals[gid] = gv;
+            part_ids[gid] = gid_best;
+        }
+    }
+};
+
+/// Stage 2 Argmax reduction (single WG over `n_groups` partials -> writes `out_tok_slot` AND updates `prev_tok_ptr`).
+struct DsparkMarkovArgmaxStage2Kernel {
+    const float* part_vals;
+    const int32_t* part_ids;
+    int32_t* out_tok_slot;
+    int32_t* prev_tok_ptr;
+    uint32_t n_groups;
+
+    void operator()(sycl::nd_item<1> it) const {
+        if (it.get_local_id(0) != 0u) return;
+        float best_v = -1e38f;
+        int32_t best_id = 0;
+        for (uint32_t i = 0; i < n_groups; ++i) {
+            const float v = part_vals[i];
+            const int32_t id = part_ids[i];
+            if (v > best_v || (v == best_v && id < best_id)) {
+                best_v = v;
+                best_id = id;
+            }
+        }
+        out_tok_slot[0] = best_id;
+        prev_tok_ptr[0] = best_id;
+    }
+};
+
+}  // namespace detail_dspark_sycl
+
+/// Xe2 SYCL 3-layer DSpark (`dflash` / BACKBONE_DSV41) drafter.
+class DsparkSyclDrafter {
+public:
+    struct DevTensor {
+        uint8_t* ptr = nullptr;
+        int32_t ggml_type = 0;
+        uint64_t nbytes = 0;
+        std::vector<uint64_t> dims;
+    };
+
+    ~DsparkSyclDrafter() { close(); }
+
+    bool open(sycl::queue* q, const std::string& gguf_path,
+              const uint8_t* shared_tok_embd_host, int32_t tok_embd_type, size_t tok_embd_row_bytes,
+              const uint8_t* shared_output_dev, int32_t output_type, size_t output_row_bytes,
+              uint32_t vocab_size, std::string& err) {
+        close();
+        q_ = q;
+        tok_embd_host_ = shared_tok_embd_host;
+        tok_embd_type_ = tok_embd_type;
+        tok_embd_row_bytes_ = tok_embd_row_bytes;
+        output_dev_ = shared_output_dev;
+        output_type_ = output_type;
+        output_row_bytes_ = output_row_bytes;
+        vocab_size_ = vocab_size;
+
+        if (!parse_dspark_gguf(gguf_path, meta_, err)) return false;
+        hp_ = meta_.hp;
+
+        if (!load_weights_vram(gguf_path, err)) { close(); return false; }
+        if (!alloc_scratch(err)) { close(); return false; }
+        open_ = true;
+        return true;
+    }
+
+    void close() {
+        if (q_) {
+            q_->wait();
+            auto fr = [&](auto*& p) { if (p) { sycl::free(p, *q_); p = nullptr; } };
+            for (auto& r : swa_rings_) r.free(*q_);
+            swa_rings_.clear();
+            for (uint8_t* s : weight_slabs_) sycl::free(s, *q_);
+            weight_slabs_.clear();
+            tensors_.clear();
+            fr(dev_inv_freq_);
+            fr(dev_inj_g_);
+            fr(dev_inj_kv_);
+            fr(dev_H_);
+            fr(dev_pre_prev_);
+            fr(dev_mix_pre_);
+            fr(dev_mix_post_);
+            fr(dev_mix_comb_);
+            fr(dev_x_in_);
+            fr(dev_h_norm_);
+            fr(dev_sub_out_);
+            fr(dev_qa_norm_);
+            fr(dev_swa_chunk_);
+            fr(dev_q_buf_);
+            fr(dev_o_buf_);
+            fr(dev_oa_buf_);
+            fr(dev_grp_in_);
+            fr(dev_grp_out_);
+            fr(dev_router_logits_);
+            fr(dev_router_ids_);
+            fr(dev_router_wts_);
+            fr(dev_exp_x_);
+            fr(dev_exp_gate_);
+            fr(dev_exp_up_);
+            fr(dev_exp_out_);
+            fr(dev_exp_tok_ids_);
+            fr(dev_exp_tok_wts_);
+            fr(dev_conf_inp_);
+            fr(dev_base_logits_);
+            fr(dev_w1_prev_);
+            fr(dev_prev_tok_);
+            fr(dev_draft_toks_);
+            fr(dev_confs_);
+            fr(dev_arg_vals_);
+            fr(dev_arg_ids_);
+            fr(dev_debug_logits_);
+        }
+        vram_bytes_ = 0;
+        open_ = false;
+        q_ = nullptr;
+    }
+
+    bool is_open() const noexcept { return open_; }
+    const DsparkHyperParams& hparams() const noexcept { return hp_; }
+    uint64_t vram_bytes() const noexcept { return vram_bytes_; }
+
+    void reset() {
+        if (!open_) return;
+        for (auto& r : swa_rings_) {
+            q_->memset(r.data, 0, (size_t) r.cap * hp_.d_kv * sizeof(float));
+        }
+        q_->wait();
+    }
+
+    /// Inject verified target features `dev_feats [n_tok, n_target_layers * D]` at positions `[pos0 .. pos0 + n_tok - 1]`.
+    bool inject_context(const float* dev_feats, int32_t pos0, uint32_t n_tok, std::string& err) {
+        using namespace archi_own::ds4_sycl;
+        if (!open_ || n_tok == 0u) return true;
+        const uint32_t D = hp_.d_model;
+        const uint32_t enc_in = (uint32_t) hp_.target_layers.size() * D;
+        const DevTensor* fc = find_t("fc.weight");
+        const DevTensor* enc_norm = find_t("enc.output_norm.weight");
+        if (!fc || !enc_norm) { err = "Dspark: missing fc.weight or enc.output_norm.weight"; return false; }
+
+        // Only the last `swa_window` positions can ever be visible to future draft blocks; chunk by `inj_cap_`.
+        uint32_t start = 0u;
+        if (n_tok > hp_.swa_window) start = n_tok - hp_.swa_window;
+
+        for (uint32_t off = start; off < n_tok; off += inj_cap_) {
+            const uint32_t nc = (std::min)(inj_cap_, n_tok - off);
+            const int32_t p0 = pos0 + (int32_t) off;
+            const float* src = dev_feats + (size_t) off * enc_in;
+            const size_t fc_rb = (size_t) dspark_row_bytes(fc->ggml_type, enc_in);
+            launch_ds4_matmul(*q_, fc->ptr, fc_rb, fc->ggml_type, src, dev_inj_g_, nc, D, enc_in,
+                              enc_in, D, false, nullptr, false);
+            launch_rms_norm_rows(*q_, dev_inj_g_, reinterpret_cast<const float*>(enc_norm->ptr),
+                                 dev_inj_g_, nc, D, hp_.rms_eps);
+            for (uint32_t il = 0; il < hp_.n_layers; ++il) {
+                const std::string pfx = "blk." + std::to_string(il) + ".";
+                const DevTensor* wkv = find_t(pfx + "attn_kv.weight");
+                const DevTensor* kvn = find_t(pfx + "attn_kv_a_norm.weight");
+                if (!wkv || !kvn) { err = "Dspark: missing wkv/kv_norm at L" + std::to_string(il); return false; }
+                const size_t kv_rb = (size_t) dspark_row_bytes(wkv->ggml_type, D);
+                launch_ds4_matmul(*q_, wkv->ptr, kv_rb, wkv->ggml_type, dev_inj_g_, dev_inj_kv_,
+                                  nc, hp_.d_kv, D, D, hp_.d_kv, false, nullptr, false);
+                launch_rms_norm_rows(*q_, dev_inj_kv_, reinterpret_cast<const float*>(kvn->ptr),
+                                     dev_inj_kv_, nc, hp_.d_kv, hp_.rms_eps);
+                launch_tail_rope(*q_, dev_inj_kv_, dev_inv_freq_, nc, 1u, hp_.d_kv, hp_.rope_dim, p0, 1, false);
+                launch_swa_ring_commit(*q_, dev_inj_kv_, swa_rings_[il], nc, p0);
+            }
+        }
+        return true;
+    }
+
+    /// Generate up to `n_block` (<= block_size = 5) draft tokens from `anchor_tok` at position `pos0`.
+    /// Truncates at first slot where `p_min > 0.0f && conf < p_min`.
+    bool draft_block(int32_t anchor_tok, int32_t pos0, uint32_t n_block, float p_min,
+                     std::vector<int32_t>& out_draft_toks, std::vector<float>& out_confs,
+                     std::string& err, std::vector<float>* debug_logits_out = nullptr) {
+        using namespace archi_own::ds4_sycl;
+        out_draft_toks.clear();
+        out_confs.clear();
+        if (!open_ || n_block == 0u) return true;
+        if (n_block > hp_.block_size) n_block = hp_.block_size;
+
+        const uint32_t D = hp_.d_model;
+        const uint32_t HC = hp_.hc_count;
+        const uint32_t D_hc = D * HC;
+        const uint32_t d_ff = hp_.d_ff;
+
+        // 1. Embed block tokens [anchor_tok, mask_token_id, ..., mask_token_id] -> 4-stream H + copy-0 pre_prev.
+        {
+            std::vector<float> h_host((size_t) n_block * D_hc);
+            std::vector<float> row_f32(D);
+            std::vector<float> pre_host((size_t) n_block * HC, 0.0f);
+            for (uint32_t i = 0; i < n_block; ++i) {
+                const int32_t tok = (i == 0u) ? anchor_tok : hp_.mask_token_id;
+                if (tok < 0 || (uint32_t) tok >= vocab_size_) { err = "Dspark: token out of range"; return false; }
+                own::cpu::traits::to_float(tok_embd_type_,
+                                           tok_embd_host_ + (size_t) tok * tok_embd_row_bytes_,
+                                           row_f32.data(), (int64_t) D);
+                for (uint32_t c = 0; c < HC; ++c) {
+                    std::memcpy(h_host.data() + (size_t) i * D_hc + (size_t) c * D, row_f32.data(), D * sizeof(float));
+                }
+                pre_host[(size_t) i * HC + 0u] = 1.0f;
+            }
+            q_->memcpy(dev_H_, h_host.data(), h_host.size() * sizeof(float));
+            q_->memcpy(dev_pre_prev_, pre_host.data(), pre_host.size() * sizeof(float));
+            q_->memcpy(dev_prev_tok_, &anchor_tok, sizeof(int32_t));
+            q_->wait();  // ensure host buffers stay alive until DMA completes
+        }
+
+        // 2. Run 3 Single-Pass mHC DSV4.1 layers (non-causal block_uniform SWA + 128-Exp/Top-3 MXFP4 MoE).
+        auto run_t_mm = [&](const std::string& name, const float* X, float* Y, uint32_t T,
+                            uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) -> bool {
+            const DevTensor* dt = find_t(name);
+            if (!dt) { err = "Dspark: missing tensor " + name; return false; }
+            const size_t rb = (size_t) dspark_row_bytes(dt->ggml_type, K);
+            launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, xs, ys, acc, nullptr, false);
+            return true;
+        };
+
+        for (uint32_t il = 0; il < hp_.n_layers; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+
+            // (A) Attention sub-layer: lagged collapse + mHC mix + norm
+            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, n_block, HC, D);
+            {
+                const DevTensor* fn = find_t(pfx + "hc_attn_fn.weight");
+                const DevTensor* bs = find_t(pfx + "hc_attn_base.weight");
+                const DevTensor* sc = find_t(pfx + "hc_attn_scale.weight");
+                const DevTensor* an = find_t(pfx + "attn_norm.weight");
+                if (!fn || !bs || !sc || !an) { err = "Dspark: missing attn mHC/norm"; return false; }
+                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
+                                       reinterpret_cast<const float*>(bs->ptr),
+                                       reinterpret_cast<const float*>(sc->ptr),
+                                       dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
+                                       n_block, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
+                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(an->ptr),
+                                     dev_h_norm_, n_block, D, hp_.rms_eps);
+            }
+
+            // Q_a -> Q_a_norm -> Q_b -> tail RoPE (base=10000)
+            {
+                const DevTensor* qan = find_t(pfx + "attn_q_a_norm.weight");
+                if (!qan) { err = "Dspark: missing attn_q_a_norm"; return false; }
+                if (!run_t_mm(pfx + "attn_q_a.weight", dev_h_norm_, dev_qa_norm_, n_block,
+                              hp_.q_lora_rank, D, D, hp_.q_lora_rank, false)) return false;
+                launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(qan->ptr),
+                                     dev_qa_norm_, n_block, hp_.q_lora_rank, hp_.rms_eps);
+                if (!run_t_mm(pfx + "attn_q_b.weight", dev_qa_norm_, dev_q_buf_, n_block,
+                              hp_.n_head * hp_.d_kv, hp_.q_lora_rank, hp_.q_lora_rank, hp_.n_head * hp_.d_kv, false))
+                    return false;
+                launch_tail_rope(*q_, dev_q_buf_, dev_inv_freq_, n_block, hp_.n_head, hp_.d_kv, hp_.rope_dim,
+                                 pos0, 1, false);
+            }
+
+            // Block KV -> kv_norm -> tail RoPE (NOT committed to swa_rings_!)
+            {
+                const DevTensor* kvn = find_t(pfx + "attn_kv_a_norm.weight");
+                if (!kvn) { err = "Dspark: missing attn_kv_a_norm"; return false; }
+                if (!run_t_mm(pfx + "attn_kv.weight", dev_h_norm_, dev_swa_chunk_, n_block,
+                              hp_.d_kv, D, D, hp_.d_kv, false)) return false;
+                launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(kvn->ptr),
+                                     dev_swa_chunk_, n_block, hp_.d_kv, hp_.rms_eps);
+                launch_tail_rope(*q_, dev_swa_chunk_, dev_inv_freq_, n_block, 1u, hp_.d_kv, hp_.rope_dim,
+                                 pos0, 1, false);
+            }
+
+            // Non-causal block_uniform Attention + Fused Tail-64d De-RoPE
+            {
+                const DevTensor* sinks = find_t(pfx + "attn_sinks.weight");
+                const float* sp = sinks ? reinterpret_cast<const float*>(sinks->ptr) : nullptr;
+                launch_csa2_gqa_attn_derope(*q_, dev_q_buf_, swa_rings_[il], dev_swa_chunk_,
+                                            nullptr, nullptr, nullptr, sp, dev_inv_freq_, dev_o_buf_,
+                                            n_block, hp_.n_head, hp_.swa_window, 0u, hp_.rope_dim,
+                                            pos0, /*use_global_kv=*/false, /*block_uniform=*/true);
+            }
+
+            // 8-Group Output LoRA (wo_a -> wo_b)
+            {
+                const DevTensor* woa = find_t(pfx + "attn_output_a.weight");
+                if (!woa) { err = "Dspark: missing attn_output_a"; return false; }
+                const uint32_t g_in = (hp_.n_head / hp_.o_group_count) * hp_.d_kv;
+                const uint32_t g_out = hp_.o_lora_rank;
+                const uint32_t oa_dim = hp_.o_group_count * g_out;
+                const size_t woa_rb = (size_t) dspark_row_bytes(woa->ggml_type, g_in);
+                const size_t woa_grp_bytes = (size_t) g_out * woa_rb;
+                for (uint32_t g = 0; g < hp_.o_group_count; ++g) {
+                    launch_pack_strided(*q_, dev_o_buf_, dev_grp_in_, n_block, g_in, hp_.n_head * hp_.d_kv, g * g_in);
+                    launch_ds4_matmul(*q_, woa->ptr + (size_t) g * woa_grp_bytes, woa_rb, woa->ggml_type,
+                                      dev_grp_in_, dev_grp_out_, n_block, g_out, g_in, g_in, g_out, false, nullptr, false);
+                    launch_unpack_strided(*q_, dev_grp_out_, dev_oa_buf_, n_block, g_out, oa_dim, g * g_out);
+                }
+                if (!run_t_mm(pfx + "attn_output_b.weight", dev_oa_buf_, dev_sub_out_, n_block,
+                              D, oa_dim, oa_dim, D, false)) return false;
+            }
+
+            launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, n_block, D);
+            q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) n_block * HC * sizeof(float));
+
+            // (B) FFN sub-layer: mHC collapse + mix + norm
+            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, n_block, HC, D);
+            {
+                const DevTensor* fn = find_t(pfx + "hc_ffn_fn.weight");
+                const DevTensor* bs = find_t(pfx + "hc_ffn_base.weight");
+                const DevTensor* sc = find_t(pfx + "hc_ffn_scale.weight");
+                const DevTensor* fnw = find_t(pfx + "ffn_norm.weight");
+                if (!fn || !bs || !sc || !fnw) { err = "Dspark: missing ffn mHC/norm"; return false; }
+                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
+                                       reinterpret_cast<const float*>(bs->ptr),
+                                       reinterpret_cast<const float*>(sc->ptr),
+                                       dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
+                                       n_block, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
+                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(fnw->ptr),
+                                     dev_h_norm_, n_block, D, hp_.rms_eps);
+            }
+
+            // Shared Expert (Q8_0) -> dev_sub_out_
+            if (!run_t_mm(pfx + "ffn_gate_shexp.weight", dev_h_norm_, dev_exp_gate_, n_block, d_ff, D, D, d_ff, false) ||
+                !run_t_mm(pfx + "ffn_up_shexp.weight", dev_h_norm_, dev_exp_up_, n_block, d_ff, D, D, d_ff, false))
+                return false;
+            launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) n_block * d_ff, hp_.swiglu_clamp);
+            if (!run_t_mm(pfx + "ffn_down_shexp.weight", dev_exp_gate_, dev_sub_out_, n_block, D, d_ff, d_ff, D, false))
+                return false;
+
+            // Router (sqrt(softplus) Top-3 / 128) + MXFP4 Routed Experts (all VRAM-resident!)
+            {
+                const DevTensor* bias = find_t(pfx + "exp_probs_b.bias");
+                const DevTensor* g_exps = find_t(pfx + "ffn_gate_exps.weight");
+                const DevTensor* u_exps = find_t(pfx + "ffn_up_exps.weight");
+                const DevTensor* d_exps = find_t(pfx + "ffn_down_exps.weight");
+                if (!bias || !g_exps || !u_exps || !d_exps) { err = "Dspark: missing MoE weights"; return false; }
+                if (!run_t_mm(pfx + "ffn_gate_inp.weight", dev_h_norm_, dev_router_logits_, n_block,
+                              hp_.n_expert, D, D, hp_.n_expert, false)) return false;
+                launch_router_sqrt_softplus_topk(*q_, dev_router_logits_, reinterpret_cast<const float*>(bias->ptr),
+                                                 nullptr, dev_router_ids_, dev_router_wts_,
+                                                 n_block, hp_.n_expert, hp_.expert_used, hp_.expert_weights_scale);
+
+                std::vector<int32_t> h_rids((size_t) n_block * hp_.expert_used);
+                std::vector<float> h_rwts((size_t) n_block * hp_.expert_used);
+                q_->memcpy(h_rids.data(), dev_router_ids_, h_rids.size() * sizeof(int32_t));
+                q_->memcpy(h_rwts.data(), dev_router_wts_, h_rwts.size() * sizeof(float));
+                q_->wait();
+
+                // Deduplicate active experts across the block (typically 4..9 unique experts out of 128).
+                struct Grp { int32_t e = 0; int32_t tids[8]{}; float twts[8]{}; uint32_t nt = 0; };
+                std::vector<Grp> grps;
+                grps.reserve(n_block * hp_.expert_used);
+                for (uint32_t i = 0; i < n_block; ++i) {
+                    for (uint32_t k = 0; k < hp_.expert_used; ++k) {
+                        const int32_t e = h_rids[(size_t) i * hp_.expert_used + k];
+                        const float w = h_rwts[(size_t) i * hp_.expert_used + k];
+                        size_t found = grps.size();
+                        for (size_t gi = 0; gi < grps.size(); ++gi) {
+                            if (grps[gi].e == e) { found = gi; break; }
+                        }
+                        if (found == grps.size()) {
+                            Grp g{}; g.e = e; grps.push_back(g);
+                        }
+                        if (grps[found].nt < 8u) {
+                            grps[found].tids[grps[found].nt] = (int32_t) i;
+                            grps[found].twts[grps[found].nt] = w;
+                            ++grps[found].nt;
+                        }
+                    }
+                }
+
+                const size_t g_rb = (size_t) dspark_row_bytes(g_exps->ggml_type, D);
+                const size_t u_rb = (size_t) dspark_row_bytes(u_exps->ggml_type, D);
+                const size_t d_rb = (size_t) dspark_row_bytes(d_exps->ggml_type, d_ff);
+                const size_t g_eb = (size_t) d_ff * g_rb;
+                const size_t u_eb = (size_t) d_ff * u_rb;
+                const size_t d_eb = (size_t) D * d_rb;
+
+                for (const auto& grp : grps) {
+                    const uint8_t* wg = g_exps->ptr + (size_t) grp.e * g_eb;
+                    const uint8_t* wu = u_exps->ptr + (size_t) grp.e * u_eb;
+                    const uint8_t* wd = d_exps->ptr + (size_t) grp.e * d_eb;
+                    if (grp.nt == 1u) {
+                        const uint32_t tid = (uint32_t) grp.tids[0];
+                        const float* xin = dev_h_norm_ + (size_t) tid * D;
+                        launch_ds4_matmul(*q_, wg, g_rb, g_exps->ggml_type, xin, dev_exp_gate_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
+                        launch_ds4_matmul(*q_, wu, u_rb, u_exps->ggml_type, xin, dev_exp_up_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
+                        launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, d_ff, hp_.swiglu_clamp);
+                        launch_ds4_matmul(*q_, wd, d_rb, d_exps->ggml_type, dev_exp_gate_, dev_exp_out_, 1u, D, d_ff, d_ff, D, false, nullptr, false);
+                        launch_add_inplace(*q_, dev_sub_out_ + (size_t) tid * D, dev_exp_out_, D, grp.twts[0]);
+                    } else {
+                        q_->memcpy(dev_exp_tok_ids_, grp.tids, grp.nt * sizeof(int32_t));
+                        q_->memcpy(dev_exp_tok_wts_, grp.twts, grp.nt * sizeof(float));
+                        launch_gather_rows(*q_, dev_h_norm_, dev_exp_tok_ids_, dev_exp_x_, grp.nt, D);
+                        launch_ds4_matmul(*q_, wg, g_rb, g_exps->ggml_type, dev_exp_x_, dev_exp_gate_, grp.nt, d_ff, D, D, d_ff, false, nullptr, false);
+                        launch_ds4_matmul(*q_, wu, u_rb, u_exps->ggml_type, dev_exp_x_, dev_exp_up_, grp.nt, d_ff, D, D, d_ff, false, nullptr, false);
+                        launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) grp.nt * d_ff, hp_.swiglu_clamp);
+                        launch_ds4_matmul(*q_, wd, d_rb, d_exps->ggml_type, dev_exp_gate_, dev_exp_out_, grp.nt, D, d_ff, d_ff, D, false, nullptr, false);
+                        launch_scatter_add_weighted(*q_, dev_exp_out_, dev_exp_tok_ids_, dev_exp_tok_wts_, dev_sub_out_, grp.nt, D);
+                    }
+                }
+                if (n_block > 1u) q_->wait();  // ensure grp stack arrays outlive DMA
+            }
+
+            launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, n_block, D);
+            q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) n_block * HC * sizeof(float));
+        }
+
+        // 3. Terminal Collapse with last FFN pre_prev (NO hc_head!).
+        //    `dev_conf_inp_` = UN-NORMED collapsed hidden state (`dspark.cpp:876-877`).
+        launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_conf_inp_, n_block, HC, D);
+        {
+            const DevTensor* onw = find_t("output_norm.weight");
+            if (!onw) { err = "Dspark: missing output_norm.weight"; return false; }
+            launch_rms_norm_rows(*q_, dev_conf_inp_, reinterpret_cast<const float*>(onw->ptr),
+                                 dev_x_in_, n_block, D, hp_.rms_eps);
+            // Shared target LM head (`output.weight`) -> base_logits [n_block, vocab_size_]
+            launch_ds4_matmul(*q_, output_dev_, output_row_bytes_, output_type_, dev_x_in_, dev_base_logits_,
+                              n_block, vocab_size_, D, D, vocab_size_, false, nullptr, false);
+        }
+
+        // 4. Sequential Markov + Confidence chain on GPU (single D2H sync at end: 40 B total!).
+        {
+            const DevTensor* mw1 = find_t("markov_w1.weight");
+            const DevTensor* mw2 = find_t("markov_w2.weight");
+            const DevTensor* cp = find_t("conf_proj.weight");
+            if (!mw1 || !mw2) { err = "Dspark: missing markov_w1/w2"; return false; }
+            const float* cp_ptr = (hp_.has_confidence_head && cp) ? reinterpret_cast<const float*>(cp->ptr) : nullptr;
+            const uint32_t R = hp_.markov_rank;
+            const uint32_t i_beg = hp_.sample_from_anchor ? 0u : 1u;
+
+            if (debug_logits_out != nullptr && dev_debug_logits_ == nullptr) {
+                dev_debug_logits_ = sycl::malloc_device<float>((size_t) hp_.block_size * vocab_size_, *q_);
+            }
+
+            const uint32_t n_groups = (std::min<uint32_t>)(kArgmaxGroups, (vocab_size_ + 15u) / 16u);
+            for (uint32_t i = i_beg; i < n_block; ++i) {
+                q_->submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> smem(16, h);
+                    h.parallel_for(sycl::nd_range<1>(256, 256),
+                                   detail_dspark_sycl::DsparkMarkovStepPrepKernel{
+                                       mw1->ptr, dev_conf_inp_ + (size_t) i * D, cp_ptr,
+                                       dev_prev_tok_, dev_w1_prev_, dev_confs_ + i,
+                                       D, R, vocab_size_, mw1->ggml_type, smem});
+                });
+                float* dbg_i = (debug_logits_out != nullptr && dev_debug_logits_ != nullptr)
+                                   ? (dev_debug_logits_ + (size_t) i * vocab_size_)
+                                   : nullptr;
+                q_->submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> sm_v(16, h);
+                    sycl::local_accessor<int32_t, 1> sm_id(16, h);
+                    h.parallel_for(sycl::nd_range<1>((size_t) n_groups * 256u, 256),
+                                   detail_dspark_sycl::DsparkMarkovBiasArgmaxStage1Kernel{
+                                       mw2->ptr, dev_w1_prev_, dev_base_logits_ + (size_t) i * vocab_size_,
+                                       dbg_i, dev_arg_vals_, dev_arg_ids_, vocab_size_, R, mw2->ggml_type,
+                                       sm_v, sm_id});
+                });
+                q_->submit([&](sycl::handler& h) {
+                    h.parallel_for(sycl::nd_range<1>(16, 16),
+                                   detail_dspark_sycl::DsparkMarkovArgmaxStage2Kernel{
+                                       dev_arg_vals_, dev_arg_ids_, dev_draft_toks_ + i, dev_prev_tok_, n_groups});
+                });
+            }
+
+            std::vector<int32_t> h_toks(n_block, 0);
+            std::vector<float> h_confs(n_block, 1.0f);
+            q_->memcpy(h_toks.data(), dev_draft_toks_, n_block * sizeof(int32_t));
+            q_->memcpy(h_confs.data(), dev_confs_, n_block * sizeof(float));
+            if (debug_logits_out != nullptr && dev_debug_logits_ != nullptr) {
+                debug_logits_out->resize((size_t) n_block * vocab_size_);
+                q_->memcpy(debug_logits_out->data(), dev_debug_logits_, (size_t) n_block * vocab_size_ * sizeof(float));
+            }
+            q_->wait();
+
+            for (uint32_t i = i_beg; i < n_block; ++i) {
+                if (p_min > 0.0f && h_confs[i] < p_min) break;
+                out_draft_toks.push_back(h_toks[i]);
+                out_confs.push_back(h_confs[i]);
+            }
+        }
+        return true;
+    }
+
+private:
+    static constexpr uint32_t kArgmaxGroups = 256u;
+
+    const DevTensor* find_t(const std::string& name) const noexcept {
+        auto it = tensors_.find(name);
+        return (it != tensors_.end()) ? &it->second : nullptr;
+    }
+
+    static bool is_f32_small_param(const std::string& name) {
+        return name.find("norm.weight") != std::string::npos ||
+               name.find("hc_attn_") != std::string::npos ||
+               name.find("hc_ffn_") != std::string::npos ||
+               name.find("attn_sinks.weight") != std::string::npos ||
+               name.find("exp_probs_b") != std::string::npos ||
+               name.find("conf_proj.weight") != std::string::npos;
+    }
+
+    bool load_weights_vram(const std::string& gguf_path, std::string& err) {
+        std::ifstream f(gguf_path, std::ios::binary);
+        if (!f) { err = "Dspark: cannot reopen GGUF " + gguf_path; return false; }
+
+        constexpr uint64_t kSlabCap = 256ull << 20;
+        uint8_t* cur_slab = nullptr;
+        uint64_t cur_off = 0, cur_cap = 0;
+
+        auto alloc_in_pool = [&](uint64_t nb) -> uint8_t* {
+            const uint64_t need = ((nb + 255ull) / 256ull) * 256ull;
+            if (!cur_slab || cur_off + need > cur_cap) {
+                const uint64_t sz = (std::max)(kSlabCap, need);
+                cur_slab = sycl::malloc_device<uint8_t>(sz, *q_);
+                if (!cur_slab) return nullptr;
+                weight_slabs_.push_back(cur_slab);
+                vram_bytes_ += sz;
+                cur_off = 0;
+                cur_cap = sz;
+            }
+            uint8_t* p = cur_slab + cur_off;
+            cur_off += need;
+            return p;
+        };
+
+        std::vector<uint8_t> hbuf;
+        std::vector<float> f32buf;
+        for (const auto& t : meta_.tensors) {
+            f.seekg((std::streamoff) t.abs_off, std::ios::beg);
+            hbuf.resize((size_t) t.nbytes);
+            if (t.nbytes > 0 && !f.read(reinterpret_cast<char*>(hbuf.data()), (std::streamsize) t.nbytes)) {
+                err = "Dspark: failed reading tensor " + t.name;
+                return false;
+            }
+            DevTensor dt{};
+            dt.dims = t.dims;
+            if (is_f32_small_param(t.name) && t.ggml_type != 0 && t.ggml_type != archi_own::ds4_mxfp4::kGgmlTypeMxfp4) {
+                uint64_t nel = 1;
+                for (uint64_t d : t.dims) nel *= d;
+                f32buf.resize((size_t) nel);
+                own::cpu::traits::to_float(t.ggml_type, hbuf.data(), f32buf.data(), (int64_t) nel);
+                dt.ggml_type = 0;
+                dt.nbytes = nel * sizeof(float);
+                dt.ptr = alloc_in_pool(dt.nbytes);
+                if (!dt.ptr) { err = "Dspark: VRAM OOM loading " + t.name; return false; }
+                q_->memcpy(dt.ptr, f32buf.data(), (size_t) dt.nbytes).wait();
+            } else {
+                dt.ggml_type = t.ggml_type;
+                dt.nbytes = t.nbytes;
+                dt.ptr = alloc_in_pool(dt.nbytes);
+                if (!dt.ptr) { err = "Dspark: VRAM OOM loading " + t.name; return false; }
+                if (dt.nbytes > 0) q_->memcpy(dt.ptr, hbuf.data(), (size_t) dt.nbytes).wait();
+            }
+            tensors_[t.name] = std::move(dt);
+        }
+        return true;
+    }
+
+    bool alloc_scratch(std::string& err) {
+        using namespace archi_own::ds4_sycl;
+        const uint32_t D = hp_.d_model;
+        const uint32_t HC = hp_.hc_count;
+        const uint32_t B = (std::max)(8u, hp_.block_size);
+        inj_cap_ = 32u;
+
+        // RoPE inv_freq table (plain base=10000, no YaRN)
+        std::vector<double> r0_d;
+        archi_own::ds4_math::rope_build_inv_freq(hp_.rope_dim, hp_.rope_freq_base, false, 1.0f, 0.0f, 32.0f, 1.0f, r0_d);
+        std::vector<float> r0_f(r0_d.begin(), r0_d.end());
+        dev_inv_freq_ = sycl::malloc_device<float>(r0_f.size(), *q_);
+        if (!dev_inv_freq_) { err = "Dspark: VRAM OOM inv_freq"; return false; }
+        q_->memcpy(dev_inv_freq_, r0_f.data(), r0_f.size() * sizeof(float)).wait();
+        vram_bytes_ += r0_f.size() * sizeof(float);
+
+        // 3-layer SWA rings (cap = 256 >= swa_window + block_size)
+        const uint32_t ring_cap = (std::max<uint32_t>)(256u, hp_.swa_window + 32u);
+        swa_rings_.resize(hp_.n_layers);
+        for (uint32_t il = 0; il < hp_.n_layers; ++il) {
+            if (!swa_rings_[il].alloc(*q_, ring_cap)) { err = "Dspark: VRAM OOM SWA ring"; return false; }
+            q_->memset(swa_rings_[il].data, 0, (size_t) ring_cap * hp_.d_kv * sizeof(float));
+            vram_bytes_ += (uint64_t) ring_cap * hp_.d_kv * sizeof(float);
+        }
+
+        auto alloc_f = [&](size_t n) -> float* {
+            float* p = sycl::malloc_device<float>(n, *q_);
+            if (p) vram_bytes_ += n * sizeof(float);
+            return p;
+        };
+        auto alloc_i = [&](size_t n) -> int32_t* {
+            int32_t* p = sycl::malloc_device<int32_t>(n, *q_);
+            if (p) vram_bytes_ += n * sizeof(int32_t);
+            return p;
+        };
+
+        dev_inj_g_ = alloc_f((size_t) inj_cap_ * D);
+        dev_inj_kv_ = alloc_f((size_t) inj_cap_ * hp_.d_kv);
+        dev_H_ = alloc_f((size_t) B * HC * D);
+        dev_pre_prev_ = alloc_f((size_t) B * HC);
+        dev_mix_pre_ = alloc_f((size_t) B * HC);
+        dev_mix_post_ = alloc_f((size_t) B * HC);
+        dev_mix_comb_ = alloc_f((size_t) B * HC * HC);
+        dev_x_in_ = alloc_f((size_t) B * D);
+        dev_h_norm_ = alloc_f((size_t) B * D);
+        dev_sub_out_ = alloc_f((size_t) B * D);
+        dev_qa_norm_ = alloc_f((size_t) B * hp_.q_lora_rank);
+        dev_swa_chunk_ = alloc_f((size_t) B * hp_.d_kv);
+        dev_q_buf_ = alloc_f((size_t) B * hp_.n_head * hp_.d_kv);
+        dev_o_buf_ = alloc_f((size_t) B * hp_.n_head * hp_.d_kv);
+        dev_oa_buf_ = alloc_f((size_t) B * hp_.o_group_count * hp_.o_lora_rank);
+        dev_grp_in_ = alloc_f((size_t) B * (hp_.n_head / hp_.o_group_count) * hp_.d_kv);
+        dev_grp_out_ = alloc_f((size_t) B * hp_.o_lora_rank);
+        dev_router_logits_ = alloc_f((size_t) B * hp_.n_expert);
+        dev_router_ids_ = alloc_i((size_t) B * hp_.expert_used);
+        dev_router_wts_ = alloc_f((size_t) B * hp_.expert_used);
+        dev_exp_x_ = alloc_f((size_t) B * D);
+        dev_exp_gate_ = alloc_f((size_t) B * hp_.d_ff);
+        dev_exp_up_ = alloc_f((size_t) B * hp_.d_ff);
+        dev_exp_out_ = alloc_f((size_t) B * D);
+        dev_exp_tok_ids_ = alloc_i(B);
+        dev_exp_tok_wts_ = alloc_f(B);
+        dev_conf_inp_ = alloc_f((size_t) B * D);
+        dev_base_logits_ = alloc_f((size_t) B * vocab_size_);
+        dev_w1_prev_ = alloc_f(hp_.markov_rank);
+        dev_prev_tok_ = alloc_i(1);
+        dev_draft_toks_ = alloc_i(B);
+        dev_confs_ = alloc_f(B);
+        dev_arg_vals_ = alloc_f(kArgmaxGroups);
+        dev_arg_ids_ = alloc_i(kArgmaxGroups);
+        q_->wait();
+
+        if (!dev_inj_g_ || !dev_H_ || !dev_q_buf_ || !dev_base_logits_ || !dev_arg_ids_) {
+            err = "Dspark: VRAM OOM allocating scratch buffers";
+            return false;
+        }
+        return true;
+    }
+
+    sycl::queue* q_ = nullptr;
+    DsparkGgufMeta meta_{};
+    DsparkHyperParams hp_{};
+    const uint8_t* tok_embd_host_ = nullptr;
+    int32_t tok_embd_type_ = 0;
+    size_t tok_embd_row_bytes_ = 0;
+    const uint8_t* output_dev_ = nullptr;
+    int32_t output_type_ = 0;
+    size_t output_row_bytes_ = 0;
+    uint32_t vocab_size_ = 0;
+    uint32_t inj_cap_ = 32u;
+
+    std::unordered_map<std::string, DevTensor> tensors_;
+    std::vector<uint8_t*> weight_slabs_;
+    std::vector<archi_own::ds4_sycl::SwaRingBuffer> swa_rings_;
+    uint64_t vram_bytes_ = 0;
+    bool open_ = false;
+
+    float* dev_inv_freq_ = nullptr;
+    float* dev_inj_g_ = nullptr;
+    float* dev_inj_kv_ = nullptr;
+    float* dev_H_ = nullptr;
+    float* dev_pre_prev_ = nullptr;
+    float* dev_mix_pre_ = nullptr;
+    float* dev_mix_post_ = nullptr;
+    float* dev_mix_comb_ = nullptr;
+    float* dev_x_in_ = nullptr;
+    float* dev_h_norm_ = nullptr;
+    float* dev_sub_out_ = nullptr;
+    float* dev_qa_norm_ = nullptr;
+    float* dev_swa_chunk_ = nullptr;
+    float* dev_q_buf_ = nullptr;
+    float* dev_o_buf_ = nullptr;
+    float* dev_oa_buf_ = nullptr;
+    float* dev_grp_in_ = nullptr;
+    float* dev_grp_out_ = nullptr;
+    float* dev_router_logits_ = nullptr;
+    int32_t* dev_router_ids_ = nullptr;
+    float* dev_router_wts_ = nullptr;
+    float* dev_exp_x_ = nullptr;
+    float* dev_exp_gate_ = nullptr;
+    float* dev_exp_up_ = nullptr;
+    float* dev_exp_out_ = nullptr;
+    int32_t* dev_exp_tok_ids_ = nullptr;
+    float* dev_exp_tok_wts_ = nullptr;
+    float* dev_conf_inp_ = nullptr;
+    float* dev_base_logits_ = nullptr;
+    float* dev_w1_prev_ = nullptr;
+    int32_t* dev_prev_tok_ = nullptr;
+    int32_t* dev_draft_toks_ = nullptr;
+    float* dev_confs_ = nullptr;
+    float* dev_arg_vals_ = nullptr;
+    int32_t* dev_arg_ids_ = nullptr;
+    float* dev_debug_logits_ = nullptr;
+};
+
+}  // namespace archi_own::ds4_dspark

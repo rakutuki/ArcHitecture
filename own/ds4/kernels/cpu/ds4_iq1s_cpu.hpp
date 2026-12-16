@@ -26,6 +26,7 @@
 #endif
 
 #include "../../../kernels/cpu/cpu_common_b70.hpp"
+#include "../../../kernels/cpu/gguf_cpu_traits_b70.hpp"
 #include "../../../runtime/env_b70.hpp"
 
 namespace archi_own::ds4_cpu {
@@ -171,6 +172,29 @@ void ds4_iq1s_gu_rows_avx512(const uint8_t* gate_w, const uint8_t* up_w, size_t 
                              const own::iq_ggml::block_q8_K* const* acts, int n_tok, float* const* out_ff,
                              int r0, int r1, float swiglu_lim) noexcept;
 
+/// Dedicated AVX-512 TU entry points for IQ2_XXS(16)/IQ2_XS(17)/IQ3_XXS(18)/IQ3_S(21)/IQ2_S(22) with DS4 asymmetric SwiGLU.
+void ds4_iq512_dot_rows_avx512(int ggml_type, const uint8_t* w, size_t row_bytes, int n_cols,
+                               const own::iq_ggml::block_q8_K* const* acts, int n_tok, float* const* out,
+                               int r0, int r1) noexcept;
+
+void ds4_iq512_gu_rows_avx512(int ggml_type, const uint8_t* gate_w, const uint8_t* up_w, size_t row_bytes, int n_cols,
+                              const own::iq_ggml::block_q8_K* const* acts, int n_tok, float* const* out_ff,
+                              int r0, int r1, float swiglu_lim) noexcept;
+
+/// True for every DS4 Routed Expert quantization type supported by independent CPU Q8_K dispatch
+/// (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K — covers all 40 layers of UD-IQ2_XXS!).
+constexpr bool ds4_cpu_expert_type_supported(int ggml_type) noexcept {
+    using namespace own::cpu::traits::ty;
+    return ggml_type == IQ1_S || ggml_type == IQ2_XXS || ggml_type == IQ2_XS ||
+           ggml_type == IQ2_S || ggml_type == IQ3_XXS || ggml_type == IQ3_S || ggml_type == Q2_K;
+}
+
+constexpr bool ds4_iq512_type_supported(int ggml_type) noexcept {
+    using namespace own::cpu::traits::ty;
+    return ggml_type == IQ2_XXS || ggml_type == IQ2_XS || ggml_type == IQ3_XXS ||
+           ggml_type == IQ3_S || ggml_type == IQ2_S;
+}
+
 /// Runtime-dispatched IQ1_S single-row dot product (0-ULP identical across AVX-512 and AVX2).
 inline float ds4_iq1s_dot_q8k(const uint8_t* row, int nblocks, const own::iq_ggml::block_q8_K* y) noexcept {
     if (cpu_has_avx512_ds4()) {
@@ -209,6 +233,52 @@ inline void ds4_iq1s_gu_rows(const uint8_t* gate_w, const uint8_t* up_w, size_t 
             const float g = ds4_iq1s_dot_q8k_avx2(grow, nb, acts[t]);
             const float u = ds4_iq1s_dot_q8k_avx2(urow, nb, acts[t]);
             out_ff[t][r] = ds4_swiglu_asym(g, u, swiglu_lim);
+        }
+    }
+}
+
+/// Independent per-part (gate/up) mixed-type CPU expert row dispatch with P0-4 asymmetric SwiGLU clamp.
+inline void ds4_mixed_gu_rows(int gu_type, const uint8_t* gate_w, const uint8_t* up_w, size_t row_bytes, int n_cols,
+                              const own::iq_ggml::block_q8_K* const* acts, int n_tok, float* const* out_ff,
+                              int r0, int r1, float swiglu_lim = 10.0f) noexcept {
+    if (gu_type == own::cpu::traits::ty::IQ1_S) {
+        ds4_iq1s_gu_rows(gate_w, up_w, row_bytes, n_cols, acts, n_tok, out_ff, r0, r1, swiglu_lim);
+        return;
+    }
+    if (cpu_has_avx512_ds4() && ds4_iq512_type_supported(gu_type)) {
+        ds4_iq512_gu_rows_avx512(gu_type, gate_w, up_w, row_bytes, n_cols, acts, n_tok, out_ff, r0, r1, swiglu_lim);
+        return;
+    }
+    const auto dot = own::cpu::traits::dot_fn(gu_type);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* grow = gate_w + (size_t) r * row_bytes;
+        const uint8_t* urow = up_w + (size_t) r * row_bytes;
+        for (int t = 0; t < n_tok; ++t) {
+            float g = 0.0f, u = 0.0f;
+            dot(n_cols, &g, 0, grow, 0, acts[t], 0, 1);
+            dot(n_cols, &u, 0, urow, 0, acts[t], 0, 1);
+            out_ff[t][r] = ds4_swiglu_asym(g, u, swiglu_lim);
+        }
+    }
+}
+
+/// Independent per-part (down) mixed-type CPU expert row dispatch.
+inline void ds4_mixed_dot_rows(int d_type, const uint8_t* w, size_t row_bytes, int n_cols,
+                               const own::iq_ggml::block_q8_K* const* acts, int n_tok, float* const* out,
+                               int r0, int r1) noexcept {
+    if (d_type == own::cpu::traits::ty::IQ1_S) {
+        ds4_iq1s_dot_rows(w, row_bytes, n_cols, acts, n_tok, out, r0, r1);
+        return;
+    }
+    if (cpu_has_avx512_ds4() && ds4_iq512_type_supported(d_type)) {
+        ds4_iq512_dot_rows_avx512(d_type, w, row_bytes, n_cols, acts, n_tok, out, r0, r1);
+        return;
+    }
+    const auto dot = own::cpu::traits::dot_fn(d_type);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * row_bytes;
+        for (int t = 0; t < n_tok; ++t) {
+            dot(n_cols, &out[t][r], 0, row, 0, acts[t], 0, 1);
         }
     }
 }

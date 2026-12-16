@@ -284,4 +284,41 @@ inline void launch_rms_norm_f32(sycl::queue& q, const float* x, const float* w, 
     });
 }
 
+namespace detail_mhc {
+/// Compute 4-stream mean of `H [T, HC, D]` and write into slot `slot3` of `dst [T, n_slots, D]` (for DSpark L37..39).
+struct HcStreamMeanSlotKernel {
+    const float* H;
+    float* dst;
+    uint32_t T;
+    uint32_t HC;
+    uint32_t D;
+    uint32_t n_slots;
+    uint32_t slot_idx;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t idx = (uint32_t) it.get_global_id(0);
+        if (idx >= T * D) return;
+        const uint32_t t = idx / D;
+        const uint32_t d = idx % D;
+        const float* ht = H + (size_t) t * HC * D + d;
+        float acc = 0.0f;
+        for (uint32_t c = 0; c < HC; ++c) acc += ht[(size_t) c * D];
+        dst[((size_t) t * n_slots + slot_idx) * D + d] = acc * (1.0f / (float) HC);
+    }
+};
+}  // namespace detail_mhc
+
+inline void launch_hc_stream_mean_slot(sycl::queue& q, const float* H, float* dst,
+                                       uint32_t T, uint32_t HC, uint32_t D,
+                                       uint32_t n_slots, uint32_t slot_idx) {
+    if (T == 0u || D == 0u) return;
+    const uint32_t total = T * D;
+    const size_t wg = 256;
+    const size_t gs = ((size_t) total + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg),
+                       detail_mhc::HcStreamMeanSlotKernel{H, dst, T, HC, D, n_slots, slot_idx});
+    });
+}
+
 }  // namespace archi_own::ds4_sycl

@@ -336,3 +336,207 @@ def test_ds4_sycl_e2e_parity_mode1_mode2_and_prefill_vs_decode():
         pvd = json.loads(pvd_json.read_text(encoding="utf-8"))
         assert pvd["mean_kl16"] <= 5e-4, f"Prefill vs Decode mean_kl16 too high: {pvd}"
         assert pvd["top1_match_rate"] >= 0.999, f"Prefill vs Decode top1 mismatch: {pvd}"
+
+
+def _build_synthetic_dspark_gguf(gguf_path: pathlib.Path) -> None:
+    """Build a synthetic 3-layer MXFP4+BF16+F32 DSpark GGUF matching _build_synthetic_pack (D=256, vocab=128)."""
+    import test_ds4_dspark_math as dm
+
+    rng = random.Random(20261217)
+
+    def rvec(n: int, scale: float = 0.08, bias: float = 0.0) -> list[float]:
+        return [bias + rng.gauss(0.0, scale) for _ in range(n)]
+
+    def rmat(rows: int, cols: int, scale: float = 0.08) -> list[list[float]]:
+        return [rvec(cols, scale) for _ in range(rows)]
+
+    def flat2(m: list[list[float]]) -> list[float]:
+        return [v for r in m for v in r]
+
+    n_layers = 3
+    block_size = 5
+    D = 256
+    HC = 4
+    n_head = 16
+    d_kv = 512
+    q_lora = 256
+    o_groups = 8
+    o_lora = 128
+    g_in = (n_head // o_groups) * d_kv
+    d_ff = 256
+    n_expert = 8
+    expert_used = 3
+    markov_rank = 32
+    vocab = 128
+    mask_token_id = 127
+
+    kvs = [
+        ("general.architecture", 8, struct.pack("<Q", 6) + b"dflash"),
+        ("dflash.backbone", 8, struct.pack("<Q", 10) + b"deepseek41"),
+        ("dflash.block_count", 4, struct.pack("<I", n_layers)),
+        ("dflash.block_size", 4, struct.pack("<I", block_size)),
+        ("dflash.embedding_length", 4, struct.pack("<I", D)),
+        ("dflash.hyper_connection.count", 4, struct.pack("<I", HC)),
+        ("dflash.attention.head_count", 4, struct.pack("<I", n_head)),
+        ("dflash.attention.key_length", 4, struct.pack("<I", d_kv)),
+        ("dflash.attention.q_lora_rank", 4, struct.pack("<I", q_lora)),
+        ("dflash.attention.output_group_count", 4, struct.pack("<I", o_groups)),
+        ("dflash.attention.output_lora_rank", 4, struct.pack("<I", o_lora)),
+        ("dflash.attention.sliding_window", 4, struct.pack("<I", 4)),
+        ("dflash.rope.dimension_count", 4, struct.pack("<I", 64)),
+        ("dflash.rope.freq_base", 6, struct.pack("<f", 10000.0)),
+        ("dflash.expert_feed_forward_length", 4, struct.pack("<I", d_ff)),
+        ("dflash.expert_count", 4, struct.pack("<I", n_expert)),
+        ("dflash.expert_used_count", 4, struct.pack("<I", expert_used)),
+        ("dflash.expert_weights_scale", 6, struct.pack("<f", 1.5)),
+        ("tokenizer.ggml.mask_token_id", 4, struct.pack("<I", mask_token_id)),
+        ("dflash.sample_from_anchor", 7, struct.pack("<B", 1)),
+        ("dflash.markov_head", 7, struct.pack("<B", 1)),
+        ("dflash.markov_rank", 4, struct.pack("<I", markov_rank)),
+        ("dflash.has_confidence_head", 7, struct.pack("<B", 1)),
+        ("dflash.target_layers", 9, struct.pack("<IQ3I", 4, 3, 3, 4, 5)),
+    ]
+
+    mw1_raw, _ = dm.to_bf16_rows(rmat(vocab, markov_rank, 0.2))
+    mw2_raw, _ = dm.to_bf16_rows(rmat(vocab, markov_rank, 0.2))
+    tensors = [
+        ("fc.weight", [3 * D, D], 0, _pack_f32(flat2(rmat(D, 3 * D, 0.05)))),
+        ("enc.output_norm.weight", [D], 0, _pack_f32([1.0] * D)),
+        ("output_norm.weight", [D], 0, _pack_f32([1.0] * D)),
+        ("markov_w1.weight", [markov_rank, vocab], 30, mw1_raw),
+        ("markov_w2.weight", [markov_rank, vocab], 30, mw2_raw),
+        ("conf_proj.weight", [D + markov_rank, 1], 0, _pack_f32(rvec(D + markov_rank, 0.05))),
+    ]
+
+    for il in range(n_layers):
+        p = f"blk.{il}."
+        g_raw = bytearray()
+        u_raw = bytearray()
+        d_raw = bytearray()
+        for _ in range(n_expert):
+            gr, _ = dm.quantize_mxfp4_rows(rmat(d_ff, D, 0.06))
+            ur, _ = dm.quantize_mxfp4_rows(rmat(d_ff, D, 0.06))
+            dr, _ = dm.quantize_mxfp4_rows(rmat(D, d_ff, 0.06))
+            g_raw += gr
+            u_raw += ur
+            d_raw += dr
+        tensors.extend([
+            (p + "attn_norm.weight", [D], 0, _pack_f32([1.0] * D)),
+            (p + "attn_sinks.weight", [n_head], 0, _pack_f32([0.0] * n_head)),
+            (p + "attn_q_a.weight", [D, q_lora], 0, _pack_f32(flat2(rmat(q_lora, D, 0.06)))),
+            (p + "attn_q_a_norm.weight", [q_lora], 0, _pack_f32([1.0] * q_lora)),
+            (p + "attn_q_b.weight", [q_lora, n_head * d_kv], 0, _pack_f32(flat2(rmat(n_head * d_kv, q_lora, 0.04)))),
+            (p + "attn_kv.weight", [D, d_kv], 0, _pack_f32(flat2(rmat(d_kv, D, 0.06)))),
+            (p + "attn_kv_a_norm.weight", [d_kv], 0, _pack_f32([1.0] * d_kv)),
+            (p + "attn_output_a.weight", [g_in, o_groups * o_lora], 0, _pack_f32(flat2(rmat(o_groups * o_lora, g_in, 0.03)))),
+            (p + "attn_output_b.weight", [o_groups * o_lora, D], 0, _pack_f32(flat2(rmat(D, o_groups * o_lora, 0.03)))),
+            (p + "hc_attn_fn.weight", [HC * D, 24], 0, _pack_f32(flat2(rmat(24, HC * D, 0.02)))),
+            (p + "hc_attn_base.weight", [24], 0, _pack_f32([0.0] * 24)),
+            (p + "hc_attn_scale.weight", [3], 0, _pack_f32([0.2, 0.2, 0.2])),
+            (p + "hc_ffn_fn.weight", [HC * D, 24], 0, _pack_f32(flat2(rmat(24, HC * D, 0.02)))),
+            (p + "hc_ffn_base.weight", [24], 0, _pack_f32([0.0] * 24)),
+            (p + "hc_ffn_scale.weight", [3], 0, _pack_f32([0.2, 0.2, 0.2])),
+            (p + "ffn_norm.weight", [D], 0, _pack_f32([1.0] * D)),
+            (p + "ffn_gate_inp.weight", [D, n_expert], 0, _pack_f32(flat2(rmat(n_expert, D, 0.08)))),
+            (p + "exp_probs_b.bias", [n_expert], 0, _pack_f32([0.0] * n_expert)),
+            (p + "ffn_gate_shexp.weight", [D, d_ff], 0, _pack_f32(flat2(rmat(d_ff, D, 0.05)))),
+            (p + "ffn_up_shexp.weight", [D, d_ff], 0, _pack_f32(flat2(rmat(d_ff, D, 0.05)))),
+            (p + "ffn_down_shexp.weight", [d_ff, D], 0, _pack_f32(flat2(rmat(D, d_ff, 0.05)))),
+            (p + "ffn_gate_exps.weight", [D, d_ff, n_expert], 39, bytes(g_raw)),
+            (p + "ffn_up_exps.weight", [D, d_ff, n_expert], 39, bytes(u_raw)),
+            (p + "ffn_down_exps.weight", [d_ff, D, n_expert], 39, bytes(d_raw)),
+        ])
+
+    dm.write_gguf_v3(gguf_path, kvs, tensors)
+
+
+def test_ds4_ds3_dspark_lossless_strp_and_ced_prune():
+    """Phase DS-3 E2E: STRP v1 calibration round-trip, DSpark OFF vs ON 100% lossless greedy match
+    across odd & even prompt lengths (exercising ratio==2 odd-token rollback!), and CED L21..39 tail pruning."""
+    sycl_bin = _find_bin("architec-ds4")
+    if sycl_bin is None:
+        pytest.skip("architec-ds4 binary not built")
+
+    env = _run_env()
+    with tempfile.TemporaryDirectory(prefix="ds4_ds3_e2e_") as td:
+        td_p = pathlib.Path(td)
+        pack_dir = td_p / "pack"
+        pack_dir.mkdir()
+        mirror = td_p / "mirror_experts.bin"
+        tokens = _build_synthetic_pack(pack_dir, mirror)
+        dspark_gguf = td_p / "dspark_synth.gguf"
+        _build_synthetic_dspark_gguf(dspark_gguf)
+
+        tok_odd = td_p / "tok_odd17.txt"
+        tok_even = td_p / "tok_even18.txt"
+        tok_full = td_p / "tok_full75.txt"
+        tok_short = td_p / "tok_short4.txt"
+        tok_odd.write_text(" ".join(str(t) for t in tokens[:17]) + "\n", encoding="utf-8")
+        tok_even.write_text(" ".join(str(t) for t in tokens[:18]) + "\n", encoding="utf-8")
+        tok_full.write_text(" ".join(str(t) for t in tokens) + "\n", encoding="utf-8")
+        tok_short.write_text(" ".join(str(t) for t in tokens[:4]) + "\n", encoding="utf-8")
+
+        # 1. STRP v1 calibration & save round-trip
+        learned_strp = td_p / "expert-profile-learned.bin"
+        r_tr = subprocess.run(
+            [str(sycl_bin), "--pack-dir", str(pack_dir), "--mirror-experts", str(mirror),
+             "--l1-slots", "20", "--l2-gb", "0.01", "--prefill-chunk", "16",
+             "--train-profile", f"{tok_odd},{tok_even}", "--decode-steps", "4",
+             "--expert-profile-save", str(learned_strp)],
+            capture_output=True, text=True, env=env, timeout=180,
+        )
+        assert r_tr.returncode == 0, f"train-profile failed:\n{r_tr.stdout}\n{r_tr.stderr}"
+        assert learned_strp.is_file() and learned_strp.read_bytes()[:4] == b"STRP"
+
+        # 2a. Odd start length (T=17 -> has_staged=true at prompt end!) with draft_max=4 (W<=5) + learned STRP
+        ver_odd = td_p / "ver_odd.json"
+        r_odd = subprocess.run(
+            [str(sycl_bin), "--pack-dir", str(pack_dir), "--mirror-experts", str(mirror),
+             "--expert-profile", str(learned_strp), "--dspark-gguf", str(dspark_gguf),
+             "--dspark-draft-max", "4", "--l1-slots", "20", "--l2-gb", "0.01", "--prefill-chunk", "16",
+             "--pcie-split", "1", "--verify-dspark-lossless", str(tok_odd), "--decode-steps", "20",
+             "--out-json", str(ver_odd)],
+            capture_output=True, text=True, env=env, timeout=180,
+        )
+        assert r_odd.returncode == 0, f"odd lossless verify failed:\n{r_odd.stdout}\n{r_odd.stderr}"
+        jo = json.loads(ver_odd.read_text(encoding="utf-8"))
+        assert jo["exact_match"] is True and jo["first_mismatch"] == -1, f"odd mismatch: {jo}"
+        assert len(jo["off"]["generated_tokens"]) == 20 and jo["off"]["generated_tokens"] == jo["on"]["generated_tokens"]
+        assert jo["on"]["dspark_drafted"] > 0
+
+        # 2b. Even start length (T=18 -> has_staged=false at prompt end!) with draft_max=5 (W<=6)
+        ver_even = td_p / "ver_even.json"
+        r_even = subprocess.run(
+            [str(sycl_bin), "--pack-dir", str(pack_dir), "--mirror-experts", str(mirror),
+             "--expert-profile", str(learned_strp), "--dspark-gguf", str(dspark_gguf),
+             "--dspark-draft-max", "5", "--l1-slots", "20", "--l2-gb", "0.01", "--prefill-chunk", "16",
+             "--pcie-split", "1", "--verify-dspark-lossless", str(tok_even), "--decode-steps", "20",
+             "--out-json", str(ver_even)],
+            capture_output=True, text=True, env=env, timeout=180,
+        )
+        assert r_even.returncode == 0, f"even lossless verify failed:\n{r_even.stdout}\n{r_even.stderr}"
+        je = json.loads(ver_even.read_text(encoding="utf-8"))
+        assert je["exact_match"] is True and je["first_mismatch"] == -1, f"even mismatch: {je}"
+        assert len(je["off"]["generated_tokens"]) == 20 and je["off"]["generated_tokens"] == je["on"]["generated_tokens"]
+
+        # 3. CED L21..39 tail pruning: short prompt (T=4 <= swa=4) exact match + long prompt (T=75) pruned prefill
+        pf_short_on = td_p / "pf_s_on.json"
+        pf_short_off = td_p / "pf_s_off.json"
+        pf_long = td_p / "pf_long.json"
+        for tok_p, extra, out_p in [
+            (tok_short, ["--ced-prune", "1"], pf_short_on),
+            (tok_short, ["--no-ced-prune"], pf_short_off),
+            (tok_full, ["--ced-prune", "1"], pf_long),
+        ]:
+            rp = subprocess.run(
+                [str(sycl_bin), "--pack-dir", str(pack_dir), "--mirror-experts", str(mirror),
+                 "--expert-profile", str(learned_strp), "--l1-slots", "20", "--l2-gb", "0.01",
+                 "--prefill-chunk", "16", "--bench-prefill", str(tok_p), "--out-json", str(out_p)] + extra,
+                capture_output=True, text=True, env=env, timeout=180,
+            )
+            assert rp.returncode == 0, f"bench-prefill failed:\n{rp.stdout}\n{rp.stderr}"
+        js_on = json.loads(pf_short_on.read_text(encoding="utf-8"))
+        js_off = json.loads(pf_short_off.read_text(encoding="utf-8"))
+        jl = json.loads(pf_long.read_text(encoding="utf-8"))
+        assert js_on["first_tok"] == js_off["first_tok"]
+        assert jl["ced_prune"] is True and jl["prefill_tok_s"] > 0.0

@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
 //
-// engine_ds4/app/architec_ds4_main.cpp - Phase DS-2 CLI executable `architec-ds4.exe` for DeepSeek-V4.1-Flash-1214.
+// engine_ds4/app/architec_ds4_main.cpp - Phase DS-3 Xe2 SYCL CLI `architec-ds4.exe` for DeepSeek-V4.1-Flash-1214.
 //
 // Supported verification & benchmark modes:
-//   * --selftest                          : Quick SYCL kernel smoke test (FP4, mHC, Radix Top-K, CSA2 Attn, SwiGLU)
+//   * --selftest                          : Quick SYCL kernel smoke test (FP4, mHC, Radix Top-K, Coarse sort_asc)
 //   * --parity-check <.ds4gold>           : Mode 2 free-running G-DS2 KL parity & 8-Tap comparison against Oracle
 //   * --parity-pin-discrete               : Mode 1 discrete-pinned parity (pins Router Top-6 & Indexer Top-K)
 //   * --check-prefill-vs-decode <tok.txt> : Prefill vs sequential 1-token Decode parity over last N tokens (default 32)
-//   * --bench-decode <tok.txt>            : Strict DSpark-OFF Decode tok/s + 1024-tok XMX Prefill + WS/swap check
+//   * --train-profile <t1,t2,...>         : Multi-sequence calibration to emit learned STRP v1 (--expert-profile-save)
+//   * --verify-dspark-lossless <tok.txt>  : Verify 100.0% greedy token-ID match between DSpark OFF and DSpark ON
+//   * --bench-decode <tok.txt>            : Decode tok/s (DSpark OFF or ON) + Prefill + L1/L2/L3 + WS/swap check
+//   * --bench-prefill <tok.txt>           : Long-context chunk Prefill TTFT / tok/s (CED L21..39 tail pruning)
 //   * --out-json <path>                   : Machine-readable JSON report
 #include <cstdio>
 #include <cstdlib>
@@ -122,6 +125,45 @@ int run_sycl_selftest() {
             std::fprintf(stderr, "[ds4-selftest] [PASS] GPU 3-pass Radix Top-K (4096 -> 512) exact tie-break match\n");
         }
 
+        // 2b. Step DS3-0: Coarse Radix Top-K (2500 -> 2048) with in-SLM Bitonic sort_asc=true under heavy 0.0f ties
+        {
+            const uint32_t N = 2500u, K = 2048u;
+            std::vector<float> scores(N, 0.0f);
+            for (uint32_t i = 0; i < N; ++i) {
+                // Create ~70% exact 0.0f ties (matching ReLU sparsity) + positive scores + latest block Pin
+                if ((i % 3u) == 0u) scores[i] = (float) ((i * 37u) % 101u) * 0.01f;
+            }
+            scores[N - 1u] += 1e30f;  // P0-1 latest block Pin
+            std::vector<int32_t> ord(N);
+            for (uint32_t i = 0; i < N; ++i) ord[i] = (int32_t) i;
+            std::partial_sort(ord.begin(), ord.begin() + K, ord.end(), [&](int32_t a, int32_t b) {
+                if (scores[a] != scores[b]) return scores[a] > scores[b];
+                return a < b;
+            });
+            std::vector<int32_t> ref_ids(ord.begin(), ord.begin() + K);
+            std::sort(ref_ids.begin(), ref_ids.end());
+
+            float* d_sc = sycl::malloc_device<float>(N, q);
+            int32_t* d_ids = sycl::malloc_device<int32_t>(K, q);
+            int32_t* d_cnt = sycl::malloc_device<int32_t>(1, q);
+            q.memcpy(d_sc, scores.data(), N * sizeof(float));
+            launch_radix_topk_gpu(q, d_sc, nullptr, d_ids, d_cnt, 1u, N, K, 0, /*count_mode=*/0, 1, 8u, N,
+                                  /*sort_asc=*/true);
+            std::vector<int32_t> got_ids(K);
+            int32_t got_cnt = 0;
+            q.memcpy(got_ids.data(), d_ids, K * sizeof(int32_t));
+            q.memcpy(&got_cnt, d_cnt, sizeof(int32_t));
+            q.wait();
+            sycl::free(d_sc, q);
+            sycl::free(d_ids, q);
+            sycl::free(d_cnt, q);
+            if (got_cnt != (int32_t) K || got_ids != ref_ids) {
+                std::fprintf(stderr, "FAIL: Coarse RadixTopK sort_asc=true mismatch (cnt=%d)\n", got_cnt);
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Coarse Radix Top-K (2500 -> 2048, sort_asc=true) exact ascending match\n");
+        }
+
         // 3. Single-Pass mHC 20-iter Sinkhorn + comb[j][i] residual update SYCL vs CPU
         {
             const uint32_t HC = 4u, D = 64u, n = HC * D;
@@ -215,6 +257,50 @@ void write_parity_json(const std::string& path, const archi_ds4::Ds4ParitySummar
     f << "  ]\n}\n";
 }
 
+void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br,
+                      const archi_ds4::Ds4Engine& eng, const std::string& label = "") {
+    const auto st = eng.arena().stats();
+    f << "{\n";
+    if (!label.empty()) f << "  \"probe\": \"" << label << "\",\n";
+    f << "  \"device\": \"" << eng.device_name() << "\",\n"
+      << "  \"prompt_tokens\": " << br.prompt_tokens << ",\n"
+      << "  \"decode_steps\": " << br.decode_steps << ",\n"
+      << "  \"dspark_enabled\": " << (br.dspark_enabled ? "true" : "false") << ",\n"
+      << "  \"dspark_draft_max\": " << br.dspark_draft_max << ",\n"
+      << "  \"dspark_p_min\": " << br.dspark_p_min << ",\n"
+      << "  \"prefill_ms\": " << br.prefill_ms << ",\n"
+      << "  \"prefill_tok_s\": " << br.prefill_tok_s << ",\n"
+      << "  \"decode_ms\": " << br.decode_ms << ",\n"
+      << "  \"decode_tok_s\": " << br.decode_tok_s << ",\n"
+      << "  \"decode_ms_per_tok\": " << br.decode_ms_per_tok << ",\n"
+      << "  \"l1_experts\": " << st.l1_experts << ",\n"
+      << "  \"l2_experts\": " << st.l2_experts << ",\n"
+      << "  \"l3_experts\": " << st.l3_experts << ",\n"
+      << "  \"l1_hits\": " << br.l1_hits << ",\n"
+      << "  \"l2_hits\": " << br.l2_hits << ",\n"
+      << "  \"l3_hits\": " << br.l3_hits << ",\n"
+      << "  \"dspark_rounds\": " << br.dspark_rounds << ",\n"
+      << "  \"dspark_drafted\": " << br.dspark_drafted << ",\n"
+      << "  \"dspark_accepted\": " << br.dspark_accepted << ",\n"
+      << "  \"dspark_accept_rate\": " << br.dspark_accept_rate << ",\n"
+      << "  \"dspark_mean_tok_per_round\": " << br.dspark_mean_tok_per_round << ",\n"
+      << "  \"dspark_draft_ms\": " << br.dspark_draft_ms << ",\n"
+      << "  \"dspark_verify_ms\": " << br.dspark_verify_ms << ",\n"
+      << "  \"dspark_inject_ms\": " << br.dspark_inject_ms << ",\n"
+      << "  \"dspark_vram_gib\": " << br.dspark_vram_gib << ",\n"
+      << "  \"l1_vram_gib\": " << br.l1_vram_gib << ",\n"
+      << "  \"l2_ram_gib\": " << br.l2_ram_gib << ",\n"
+      << "  \"ws_start_gib\": " << br.ws_start_gib << ",\n"
+      << "  \"ws_end_gib\": " << br.ws_end_gib << ",\n"
+      << "  \"ws_bloat_gib\": " << br.ws_bloat_gib << ",\n"
+      << "  \"pagefile_delta_mib\": " << br.pagefile_delta_mib << ",\n"
+      << "  \"generated_tokens\": [";
+    for (size_t i = 0; i < br.generated_tokens.size(); ++i) {
+        f << br.generated_tokens[i] << (i + 1 < br.generated_tokens.size() ? ", " : "");
+    }
+    f << "]\n}\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -227,7 +313,13 @@ int main(int argc, char** argv) {
     std::string prefill_vs_dec_path;
     uint32_t prefill_vs_dec_tail = 32u;
     std::string bench_tok_path;
+    std::string bench_prefill_path;
+    std::string verify_dspark_path;
+    std::string train_profile_csv;
+    std::string expert_profile_save;
+    bool force_no_dspark = false;
     uint32_t bench_steps = 32u;
+    uint32_t idle_eviction_sec = 0u;
     std::string suite_gold_dir;
     std::string suite_out_dir;
     std::string out_json;
@@ -242,25 +334,41 @@ int main(int argc, char** argv) {
         else if (a == "--pack-dir") cfg.pack_dir = need("--pack-dir");
         else if (a == "--mirror-experts") cfg.mirror_experts_path = need("--mirror-experts");
         else if (a == "--engram-gguf") cfg.engram_gguf_path = need("--engram-gguf");
+        else if (a == "--expert-profile") cfg.expert_profile_path = need("--expert-profile");
+        else if (a == "--expert-profile-save") expert_profile_save = need("--expert-profile-save");
+        else if (a == "--dspark-gguf") cfg.dspark_gguf_path = need("--dspark-gguf");
+        else if (a == "--dspark-draft-max") cfg.dspark_draft_max = (uint32_t) std::atoi(need("--dspark-draft-max").c_str());
+        else if (a == "--dspark-p-min") cfg.dspark_p_min = (float) std::atof(need("--dspark-p-min").c_str());
+        else if (a == "--no-dspark") force_no_dspark = true;
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need("--l1-slots").c_str());
         else if (a == "--l2-gb") cfg.l2_budget_gb = std::atof(need("--l2-gb").c_str());
+        else if (a == "--vram-reserve-gb") cfg.vram_reserve_gb = std::atof(need("--vram-reserve-gb").c_str());
+        else if (a == "--engram-lru-mb") cfg.engram_lru_mb = (uint64_t) std::strtoull(need("--engram-lru-mb").c_str(), nullptr, 10);
         else if (a == "--max-ctx") cfg.max_ctx = (uint32_t) std::atoi(need("--max-ctx").c_str());
         else if (a == "--prefill-chunk") cfg.prefill_chunk = (uint32_t) std::atoi(need("--prefill-chunk").c_str());
         else if (a == "--threads") cfg.cpu_threads = std::atoi(need("--threads").c_str());
         else if (a == "--pcie-split") cfg.enable_pcie_split = (std::atoi(need("--pcie-split").c_str()) != 0);
+        else if (a == "--no-pcie-split") cfg.enable_pcie_split = false;
         else if (a == "--xmx-prefill") cfg.enable_xmx_prefill = (std::atoi(need("--xmx-prefill").c_str()) != 0);
+        else if (a == "--no-xmx-prefill") cfg.enable_xmx_prefill = false;
+        else if (a == "--no-ced-prune") cfg.enable_ced_prune = false;
+        else if (a == "--ced-prune") cfg.enable_ced_prune = (std::atoi(need("--ced-prune").c_str()) != 0);
         else if (a == "--disable-global-kv") cfg.disable_global_kv = true;
         else if (a == "--parity-check") parity_gold_path = need("--parity-check");
         else if (a == "--parity-pin-discrete") pin_discrete = true;
         else if (a == "--check-prefill-vs-decode") prefill_vs_dec_path = need("--check-prefill-vs-decode");
         else if (a == "--tail-tokens") prefill_vs_dec_tail = (uint32_t) std::atoi(need("--tail-tokens").c_str());
         else if (a == "--bench-decode") bench_tok_path = need("--bench-decode");
+        else if (a == "--bench-prefill") bench_prefill_path = need("--bench-prefill");
+        else if (a == "--verify-dspark-lossless") verify_dspark_path = need("--verify-dspark-lossless");
+        else if (a == "--train-profile") train_profile_csv = need("--train-profile");
         else if (a == "--decode-steps") bench_steps = (uint32_t) std::atoi(need("--decode-steps").c_str());
+        else if (a == "--idle-eviction-sec") idle_eviction_sec = (uint32_t) std::atoi(need("--idle-eviction-sec").c_str());
         else if (a == "--run-ds2-suite") suite_gold_dir = need("--run-ds2-suite");
         else if (a == "--suite-out-dir") suite_out_dir = need("--suite-out-dir");
         else if (a == "--out-json") out_json = need("--out-json");
         else if (a == "--version") {
-            std::printf("architec-ds4-0.2.0 (Phase DS-2 CED40+CSA2)\n");
+            std::printf("architec-ds4-0.3.0 (Phase DS-3 MXFP4+DSpark+STRP)\n");
             return 0;
         } else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
@@ -464,46 +572,163 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (!train_profile_csv.empty()) {
+        if (expert_profile_save.empty()) {
+            std::fprintf(stderr, "[architec-ds4] ERROR: --train-profile requires --expert-profile-save <path>\n");
+            return 2;
+        }
+        std::vector<std::vector<int32_t>> seqs;
+        std::stringstream ss(train_profile_csv);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (item.empty()) continue;
+            std::vector<int32_t> toks;
+            if (!load_int_list(item, toks, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR train-profile load: %s\n", err.c_str());
+                return 1;
+            }
+            seqs.push_back(std::move(toks));
+        }
+        if (seqs.empty()) {
+            std::fprintf(stderr, "[architec-ds4] ERROR: no calibration sequences provided\n");
+            return 2;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!eng.run_profile_calibration(seqs, bench_steps, expert_profile_save, err)) {
+            std::fprintf(stderr, "[architec-ds4] ERROR train_profile: %s\n", err.c_str());
+            return 1;
+        }
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("[TRAIN-PROFILE] seqs=%zu decode_each=%u elapsed=%.2fs saved=%s\n",
+                    seqs.size(), bench_steps, dt, expert_profile_save.c_str());
+        return 0;
+    }
+
+    if (!verify_dspark_path.empty()) {
+        std::vector<int32_t> toks;
+        if (!load_int_list(verify_dspark_path, toks, err)) {
+            std::fprintf(stderr, "[architec-ds4] ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        archi_ds4::Ds4BenchDecodeResult off_r, on_r;
+        int32_t first_mis = -1;
+        if (!eng.run_verify_dspark_lossless(toks, bench_steps, off_r, on_r, first_mis, err)) {
+            std::fprintf(stderr, "[architec-ds4] ERROR verify_dspark_lossless: %s\n", err.c_str());
+            return 1;
+        }
+        const bool exact = (first_mis < 0);
+        const double speedup = (off_r.decode_tok_s > 0.0) ? (on_r.decode_tok_s / off_r.decode_tok_s) : 0.0;
+        std::printf("[VERIFY-DSPARK-LOSSLESS] prompt=%u steps=%u exact=%s first_mismatch=%d "
+                    "OFF=%.2f tok/s ON=%.2f tok/s (%.2fx) accept=%.3f mean_tok_round=%.2f "
+                    "draft=%.1fms verify=%.1fms inject=%.1fms\n",
+                    off_r.prompt_tokens, bench_steps, exact ? "PASS" : "FAIL", first_mis,
+                    off_r.decode_tok_s, on_r.decode_tok_s, speedup,
+                    on_r.dspark_accept_rate, on_r.dspark_mean_tok_per_round,
+                    on_r.dspark_draft_ms, on_r.dspark_verify_ms, on_r.dspark_inject_ms);
+        if (!out_json.empty()) {
+            std::ofstream f(out_json);
+            f << "{\n"
+              << "  \"exact_match\": " << (exact ? "true" : "false") << ",\n"
+              << "  \"first_mismatch\": " << first_mis << ",\n"
+              << "  \"speedup\": " << speedup << ",\n"
+              << "  \"off\": ";
+            write_bench_json(f, off_r, eng);
+            f << ",\n  \"on\": ";
+            write_bench_json(f, on_r, eng);
+            f << "}\n";
+        }
+        if (!expert_profile_save.empty()) {
+            if (!eng.save_learned_profile(expert_profile_save, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR save_profile: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        return exact ? 0 : 1;
+    }
+
+    if (!bench_prefill_path.empty()) {
+        std::vector<int32_t> toks;
+        if (!load_int_list(bench_prefill_path, toks, err)) {
+            std::fprintf(stderr, "[architec-ds4] ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        double p_ms = 0.0, p_ts = 0.0;
+        uint64_t l1h = 0, l2h = 0, l3h = 0;
+        int32_t first_tok = -1;
+        if (!eng.run_bench_prefill(toks, p_ms, p_ts, l1h, l2h, l3h, first_tok, err)) {
+            std::fprintf(stderr, "[architec-ds4] ERROR bench_prefill: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("[BENCH-PREFILL] prompt=%zu ced_prune=%d prefill=%.1fms (%.1f tok/s) "
+                    "hits(L1=%llu,L2=%llu,L3=%llu) first_tok=%d\n",
+                    toks.size(), eng.ced_prune() ? 1 : 0, p_ms, p_ts,
+                    (unsigned long long) l1h, (unsigned long long) l2h, (unsigned long long) l3h, first_tok);
+        if (!out_json.empty()) {
+            std::ofstream f(out_json);
+            f << "{\n"
+              << "  \"device\": \"" << eng.device_name() << "\",\n"
+              << "  \"prompt_tokens\": " << toks.size() << ",\n"
+              << "  \"ced_prune\": " << (eng.ced_prune() ? "true" : "false") << ",\n"
+              << "  \"prefill_ms\": " << p_ms << ",\n"
+              << "  \"prefill_tok_s\": " << p_ts << ",\n"
+              << "  \"l1_hits\": " << l1h << ",\n"
+              << "  \"l2_hits\": " << l2h << ",\n"
+              << "  \"l3_hits\": " << l3h << ",\n"
+              << "  \"first_tok\": " << first_tok << "\n}\n";
+        }
+        return 0;
+    }
+
     if (!bench_tok_path.empty()) {
         std::vector<int32_t> toks;
         if (!load_int_list(bench_tok_path, toks, err)) {
             std::fprintf(stderr, "[architec-ds4] ERROR: %s\n", err.c_str());
             return 1;
         }
+        const bool use_dspark = eng.has_dspark() && !force_no_dspark;
         archi_ds4::Ds4BenchDecodeResult br;
-        if (!eng.run_bench_decode(toks, bench_steps, br, err)) {
+        if (!eng.run_bench_decode(toks, bench_steps, br, err, use_dspark)) {
             std::fprintf(stderr, "[architec-ds4] ERROR bench_decode: %s\n", err.c_str());
             return 1;
         }
-        std::printf("[BENCH-DECODE] prompt=%u prefill=%.1fms (%.1f tok/s) decode=%u steps=%.1fms (%.2f tok/s, %.2f ms/tok) "
-                    "hits(L1=%llu,L2=%llu,L3=%llu) WS=%.2f->%.2f GiB (bloat=%.3f GiB, priv_delta=%.1f MiB)\n",
+        std::printf("[BENCH-DECODE %s] prompt=%u prefill=%.1fms (%.1f tok/s) decode=%u steps=%.1fms "
+                    "(%.2f tok/s, %.2f ms/tok) hits(L1=%llu,L2=%llu,L3=%llu) "
+                    "dspark(rounds=%llu,acc=%llu/%llu=%.3f,mean_tok=%.2f,draft=%.1fms,ver=%.1fms,inj=%.1fms) "
+                    "WS=%.2f->%.2f GiB (bloat=%.3f GiB, priv_delta=%.1f MiB)\n",
+                    br.dspark_enabled ? "DSPARK-ON" : "DSPARK-OFF",
                     br.prompt_tokens, br.prefill_ms, br.prefill_tok_s, br.decode_steps, br.decode_ms,
                     br.decode_tok_s, br.decode_ms_per_tok,
                     (unsigned long long) br.l1_hits, (unsigned long long) br.l2_hits, (unsigned long long) br.l3_hits,
+                    (unsigned long long) br.dspark_rounds, (unsigned long long) br.dspark_accepted,
+                    (unsigned long long) br.dspark_drafted, br.dspark_accept_rate, br.dspark_mean_tok_per_round,
+                    br.dspark_draft_ms, br.dspark_verify_ms, br.dspark_inject_ms,
                     br.ws_start_gib, br.ws_end_gib, br.ws_bloat_gib, br.pagefile_delta_mib);
         if (!out_json.empty()) {
             std::ofstream f(out_json);
-            f << "{\n"
-              << "  \"device\": \"" << eng.device_name() << "\",\n"
-              << "  \"prompt_tokens\": " << br.prompt_tokens << ",\n"
-              << "  \"decode_steps\": " << br.decode_steps << ",\n"
-              << "  \"prefill_ms\": " << br.prefill_ms << ",\n"
-              << "  \"prefill_tok_s\": " << br.prefill_tok_s << ",\n"
-              << "  \"decode_ms\": " << br.decode_ms << ",\n"
-              << "  \"decode_tok_s\": " << br.decode_tok_s << ",\n"
-              << "  \"decode_ms_per_tok\": " << br.decode_ms_per_tok << ",\n"
-              << "  \"l1_hits\": " << br.l1_hits << ",\n"
-              << "  \"l2_hits\": " << br.l2_hits << ",\n"
-              << "  \"l3_hits\": " << br.l3_hits << ",\n"
-              << "  \"ws_start_gib\": " << br.ws_start_gib << ",\n"
-              << "  \"ws_end_gib\": " << br.ws_end_gib << ",\n"
-              << "  \"ws_bloat_gib\": " << br.ws_bloat_gib << ",\n"
-              << "  \"pagefile_delta_mib\": " << br.pagefile_delta_mib << ",\n"
-              << "  \"generated_tokens\": [";
-            for (size_t i = 0; i < br.generated_tokens.size(); ++i) {
-                f << br.generated_tokens[i] << (i + 1 < br.generated_tokens.size() ? ", " : "");
+            write_bench_json(f, br, eng);
+        }
+        if (!expert_profile_save.empty()) {
+            if (!eng.save_learned_profile(expert_profile_save, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR save_profile: %s\n", err.c_str());
+                return 1;
             }
-            f << "]\n}\n";
+        }
+        if (idle_eviction_sec > 0u) {
+            const auto st0 = eng.arena().stats();
+            const auto pm0 = archi_own::ds4_io::sample_process_mem();
+            std::fprintf(stderr, "[IDLE-CHECK] Sleeping %u s (eviction guard keep-warm active)...\n", idle_eviction_sec);
+            std::this_thread::sleep_for(std::chrono::seconds(idle_eviction_sec));
+            const auto st1 = eng.arena().stats();
+            const auto pm1 = archi_own::ds4_io::sample_process_mem();
+            std::printf("[IDLE-CHECK] slept=%us l2_yielded=%llu->%llu B l2_live_slabs=%u->%u "
+                        "WS=%.2f->%.2f GiB priv=%.2f->%.2f GiB\n",
+                        idle_eviction_sec,
+                        (unsigned long long) st0.l2_yielded_bytes, (unsigned long long) st1.l2_yielded_bytes,
+                        st0.l2_slabs_live, st1.l2_slabs_live,
+                        (double) pm0.working_set_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (double) pm1.working_set_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (double) pm0.private_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (double) pm1.private_bytes / (1024.0 * 1024.0 * 1024.0));
         }
         return 0;
     }

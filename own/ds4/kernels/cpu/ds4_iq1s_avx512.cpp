@@ -8,6 +8,7 @@
 // -> guaranteed 0-ULP parity on Zen 5 vs AVX2.
 
 #include "ds4_iq1s_cpu.hpp"
+#include "kernels/cpu/iq_avx512_b70.hpp"
 
 #include <immintrin.h>
 
@@ -155,14 +156,71 @@ void ds4_iq1s_dot_rows_avx512(const uint8_t* w, size_t row_bytes, int n_cols, co
 void ds4_iq1s_gu_rows_avx512(const uint8_t* gate_w, const uint8_t* up_w, size_t row_bytes, int n_cols,
                              const own::iq_ggml::block_q8_K* const* acts, int n_tok, float* const* out_ff,
                              int r0, int r1, float swiglu_lim) noexcept {
-    const int nb = n_cols / 256;
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t* grow = gate_w + (size_t) r * row_bytes;
-        const uint8_t* urow = up_w + (size_t) r * row_bytes;
-        for (int t = 0; t < n_tok; ++t) {
-            const float g = ds4_iq1s_dot_q8k_avx512(grow, nb, acts[t]);
-            const float u = ds4_iq1s_dot_q8k_avx512(urow, nb, acts[t]);
-            out_ff[t][r] = ds4_swiglu_asym(g, u, swiglu_lim);
+    // Process in 64-row tiles so gate & up decode each 64-elem weight chunk ONCE across up to 8 tokens!
+    constexpr int kTile = 64;
+    float g_buf[8][kTile];
+    float u_buf[8][kTile];
+    for (int rb = r0; rb < r1; rb += kTile) {
+        const int rc = (r1 - rb < kTile) ? (r1 - rb) : kTile;
+        const uint8_t* g_sub = gate_w + (size_t) rb * row_bytes;
+        const uint8_t* u_sub = up_w + (size_t) rb * row_bytes;
+        int t0 = 0;
+        while (t0 < n_tok) {
+            const int nt = (n_tok - t0 < 8) ? (n_tok - t0) : 8;
+            float* gp[8];
+            float* up[8];
+            for (int t = 0; t < nt; ++t) {
+                gp[t] = g_buf[t];
+                up[t] = u_buf[t];
+            }
+            ds4_iq1s_dot_rows_avx512(g_sub, row_bytes, n_cols, acts + t0, nt, gp, 0, rc);
+            ds4_iq1s_dot_rows_avx512(u_sub, row_bytes, n_cols, acts + t0, nt, up, 0, rc);
+            for (int t = 0; t < nt; ++t) {
+                for (int i = 0; i < rc; ++i) {
+                    out_ff[t0 + t][rb + i] = ds4_swiglu_asym(g_buf[t][i], u_buf[t][i], swiglu_lim);
+                }
+            }
+            t0 += nt;
+        }
+    }
+}
+
+void ds4_iq512_dot_rows_avx512(int ggml_type, const uint8_t* w, size_t row_bytes, int n_cols,
+                               const own::iq_ggml::block_q8_K* const* acts, int n_tok, float* const* out,
+                               int r0, int r1) noexcept {
+    own::cpu::iq512_rows(ggml_type, w, row_bytes, n_cols, reinterpret_cast<const void* const*>(acts), n_tok, out, r0, r1);
+}
+
+void ds4_iq512_gu_rows_avx512(int ggml_type, const uint8_t* gate_w, const uint8_t* up_w, size_t row_bytes, int n_cols,
+                              const own::iq_ggml::block_q8_K* const* acts, int n_tok, float* const* out_ff,
+                              int r0, int r1, float swiglu_lim) noexcept {
+    // Use own::cpu::iq512_rows (pure dot) + ds4_swiglu_asym so P0-4 asymmetric SwiGLU clamp is strictly preserved!
+    constexpr int kTile = 64;
+    float g_buf[8][kTile];
+    float u_buf[8][kTile];
+    for (int rb = r0; rb < r1; rb += kTile) {
+        const int rc = (r1 - rb < kTile) ? (r1 - rb) : kTile;
+        const uint8_t* g_sub = gate_w + (size_t) rb * row_bytes;
+        const uint8_t* u_sub = up_w + (size_t) rb * row_bytes;
+        int t0 = 0;
+        while (t0 < n_tok) {
+            const int nt = (n_tok - t0 < 8) ? (n_tok - t0) : 8;
+            float* gp[8];
+            float* up[8];
+            for (int t = 0; t < nt; ++t) {
+                gp[t] = g_buf[t];
+                up[t] = u_buf[t];
+            }
+            own::cpu::iq512_rows(ggml_type, g_sub, row_bytes, n_cols,
+                                 reinterpret_cast<const void* const*>(acts + t0), nt, gp, 0, rc);
+            own::cpu::iq512_rows(ggml_type, u_sub, row_bytes, n_cols,
+                                 reinterpret_cast<const void* const*>(acts + t0), nt, up, 0, rc);
+            for (int t = 0; t < nt; ++t) {
+                for (int i = 0; i < rc; ++i) {
+                    out_ff[t0 + t][rb + i] = ds4_swiglu_asym(g_buf[t][i], u_buf[t][i], swiglu_lim);
+                }
+            }
+            t0 += nt;
         }
     }
 }
