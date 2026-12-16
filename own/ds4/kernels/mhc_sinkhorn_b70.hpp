@@ -306,7 +306,230 @@ struct HcStreamMeanSlotKernel {
         dst[((size_t) t * n_slots + slot_idx) * D + d] = acc * (1.0f / (float) HC);
     }
 };
+
+/// Fused hc_post residual update + lagged pre_prev <- mix_pre copy (eliminates per-sublayer D2D memcpy).
+struct MhcUpdateResidualAndPreKernel {
+    float* H;             // [T, 4, D]
+    const float* sub;     // [T, D]
+    const float* post;    // [T, 4]
+    const float* comb;    // [T, 16]
+    const float* mix_pre; // [T, 4]
+    float* pre_prev;      // [T, 4]
+    uint32_t T;
+    uint32_t D;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t idx = (uint32_t) it.get_global_id(0);
+        if (idx >= T * D) return;
+        const uint32_t t = idx / D;
+        const uint32_t d = idx % D;
+        if (d < 4u) {
+            pre_prev[(size_t) t * 4u + d] = mix_pre[(size_t) t * 4u + d];
+        }
+        float* ht = H + (size_t) t * 4u * D + d;
+        const float o0 = ht[0u * D];
+        const float o1 = ht[1u * D];
+        const float o2 = ht[2u * D];
+        const float o3 = ht[3u * D];
+        const float sd = sub[idx];
+        const float* pt = post + (size_t) t * 4u;
+        const float* cb = comb + (size_t) t * 16u;
+        ht[0u * D] = pt[0] * sd + cb[0] * o0 + cb[4] * o1 + cb[8] * o2 + cb[12] * o3;
+        ht[1u * D] = pt[1] * sd + cb[1] * o0 + cb[5] * o1 + cb[9] * o2 + cb[13] * o3;
+        ht[2u * D] = pt[2] * sd + cb[2] * o0 + cb[6] * o1 + cb[10] * o2 + cb[14] * o3;
+        ht[3u * D] = pt[3] * sd + cb[3] * o0 + cb[7] * o1 + cb[11] * o2 + cb[15] * o3;
+    }
+};
+
+/// Fused 2-in-1 mHC collapse + RMSNorm (for sub-layer entry without prior residual fusion).
+/// One work-group (256 WI = 16 SIMD16 subgroups) per token -> exact 0-ULP T=1 vs T<=6 determinism.
+struct MhcCollapseRmsNormKernel {
+    const float* H;         // [T, 4, D]
+    const float* pre_prev;  // [T, 4]
+    const float* norm_w;    // [D]
+    float* h_norm_out;      // [T, D]
+    float* x_fallback;      // [T, D] (only touched if D > 8192)
+    uint32_t T;
+    uint32_t D;
+    float rms_eps;
+    sycl::local_accessor<float, 1> smem;  // [16]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= T) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+        const float* ht = H + (size_t) t * 4u * D;
+        const float* pr = pre_prev + (size_t) t * 4u;
+        const float pr0 = pr[0], pr1 = pr[1], pr2 = pr[2], pr3 = pr[3];
+        float* yt = h_norm_out + (size_t) t * D;
+
+        float x_reg[32];
+        const bool use_reg = (D <= 32u * 256u);
+        float* xf = x_fallback ? (x_fallback + (size_t) t * D) : nullptr;
+
+        float ss = 0.0f;
+        uint32_t k_idx = 0u;
+        for (uint32_t d = lid; d < D; d += lsz, ++k_idx) {
+            const float xv = pr0 * ht[0u * D + d] + pr1 * ht[1u * D + d] +
+                             pr2 * ht[2u * D + d] + pr3 * ht[3u * D + d];
+            if (use_reg) x_reg[k_idx] = xv;
+            else if (xf) xf[d] = xv;
+            ss = sycl::fma(xv, xv, ss);
+        }
+        auto sg = it.get_sub_group();
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        if (sg.get_local_linear_id() == 0u) smem[sg.get_group_linear_id()] = ss;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float tot = 0.0f;
+            for (uint32_t s = 0; s < lsz / 16u; ++s) tot += smem[s];
+            smem[0] = 1.0f / sycl::sqrt(tot / (float) D + rms_eps);
+        }
+        sycl::group_barrier(it.get_group());
+        const float inv = smem[0];
+        k_idx = 0u;
+        for (uint32_t d = lid; d < D; d += lsz, ++k_idx) {
+            const float xv = use_reg ? x_reg[k_idx] : (xf ? xf[d] : 0.0f);
+            yt[d] = xv * inv * norm_w[d];
+        }
+    }
+};
+
+/// Fused 4-in-1 mHC sub-layer boundary kernel:
+///   1) H_new[t, i, d] = post[t, i]*sub[t, d] + sum_j comb[t, j*4 + i]*H_old[t, j, d]
+///   2) pre_prev[t, 0..3] = mix_pre[t, 0..3] (eliminates D2D memcpy)
+///   3) x[t, d] = sum_i mix_pre[t, i] * H_new[t, i, d] (kept in registers for D <= 8192!)
+///   4) h_norm_out[t, d] = x[t, d] * rsqrt(mean(x^2) + rms_eps) * norm_w[d]
+/// One work-group (256 WI = 16 SIMD16 subgroups) per token -> exact 0-ULP T=1 vs T<=6 determinism.
+struct MhcUpdateCollapseRmsNormKernel {
+    float* H;               // [T, 4, D]
+    const float* sub;       // [T, D]
+    const float* post;      // [T, 4]
+    const float* comb;      // [T, 16]
+    const float* mix_pre;   // [T, 4]
+    float* pre_prev;        // [T, 4]
+    const float* norm_w;    // [D]
+    float* h_norm_out;      // [T, D]
+    float* x_fallback;      // [T, D] (only touched if D > 8192)
+    uint32_t T;
+    uint32_t D;
+    float rms_eps;
+    sycl::local_accessor<float, 1> smem;  // [16]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= T) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+
+        const float* pt = post + (size_t) t * 4u;
+        const float* cb = comb + (size_t) t * 16u;
+        const float* pr = mix_pre + (size_t) t * 4u;
+        if (lid < 4u && pre_prev != nullptr) {
+            pre_prev[(size_t) t * 4u + lid] = pr[lid];
+        }
+
+        const float po0 = pt[0], po1 = pt[1], po2 = pt[2], po3 = pt[3];
+        const float pr0 = pr[0], pr1 = pr[1], pr2 = pr[2], pr3 = pr[3];
+        const float c00 = cb[0],  c10 = cb[4],  c20 = cb[8],  c30 = cb[12];
+        const float c01 = cb[1],  c11 = cb[5],  c21 = cb[9],  c31 = cb[13];
+        const float c02 = cb[2],  c12 = cb[6],  c22 = cb[10], c32 = cb[14];
+        const float c03 = cb[3],  c13 = cb[7],  c23 = cb[11], c33 = cb[15];
+
+        float* ht = H + (size_t) t * 4u * D;
+        const float* st = sub + (size_t) t * D;
+        float* yt = h_norm_out + (size_t) t * D;
+
+        float x_reg[32];
+        const bool use_reg = (D <= 32u * 256u);
+        float* xf = x_fallback ? (x_fallback + (size_t) t * D) : nullptr;
+
+        float ss = 0.0f;
+        uint32_t k_idx = 0u;
+        for (uint32_t d = lid; d < D; d += lsz, ++k_idx) {
+            const float o0 = ht[0u * D + d];
+            const float o1 = ht[1u * D + d];
+            const float o2 = ht[2u * D + d];
+            const float o3 = ht[3u * D + d];
+            const float sd = st[d];
+            const float n0 = po0 * sd + c00 * o0 + c10 * o1 + c20 * o2 + c30 * o3;
+            const float n1 = po1 * sd + c01 * o0 + c11 * o1 + c21 * o2 + c31 * o3;
+            const float n2 = po2 * sd + c02 * o0 + c12 * o1 + c22 * o2 + c32 * o3;
+            const float n3 = po3 * sd + c03 * o0 + c13 * o1 + c23 * o2 + c33 * o3;
+            ht[0u * D + d] = n0;
+            ht[1u * D + d] = n1;
+            ht[2u * D + d] = n2;
+            ht[3u * D + d] = n3;
+            const float xv = pr0 * n0 + pr1 * n1 + pr2 * n2 + pr3 * n3;
+            if (use_reg) x_reg[k_idx] = xv;
+            else if (xf) xf[d] = xv;
+            ss = sycl::fma(xv, xv, ss);
+        }
+        auto sg = it.get_sub_group();
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        if (sg.get_local_linear_id() == 0u) smem[sg.get_group_linear_id()] = ss;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float tot = 0.0f;
+            for (uint32_t s = 0; s < lsz / 16u; ++s) tot += smem[s];
+            smem[0] = 1.0f / sycl::sqrt(tot / (float) D + rms_eps);
+        }
+        sycl::group_barrier(it.get_group());
+        const float inv = smem[0];
+        k_idx = 0u;
+        for (uint32_t d = lid; d < D; d += lsz, ++k_idx) {
+            const float xv = use_reg ? x_reg[k_idx] : (xf ? xf[d] : 0.0f);
+            yt[d] = xv * inv * norm_w[d];
+        }
+    }
+};
 }  // namespace detail_mhc
+
+inline void launch_mhc_update_residual_and_pre(sycl::queue& q, float* H, const float* sub, const float* post,
+                                               const float* comb, const float* mix_pre, float* pre_prev,
+                                               uint32_t T, uint32_t D) {
+    if (T == 0u || D == 0u) return;
+    const uint32_t total = T * D;
+    const size_t wg = 256;
+    const size_t gs = ((size_t) total + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg),
+                       detail_mhc::MhcUpdateResidualAndPreKernel{H, sub, post, comb, mix_pre, pre_prev, T, D});
+    });
+}
+
+inline void launch_mhc_collapse_rms_norm(sycl::queue& q, const float* H, const float* pre_prev, const float* norm_w,
+                                         float* h_norm_out, float* x_fallback, uint32_t T, uint32_t D,
+                                         float rms_eps = 1e-20f) {
+    if (T == 0u || D == 0u) return;
+    const size_t wg = 256;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(16, h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
+                       detail_mhc::MhcCollapseRmsNormKernel{H, pre_prev, norm_w, h_norm_out, x_fallback,
+                                                            T, D, rms_eps, smem});
+    });
+}
+
+inline void launch_mhc_update_collapse_rms_norm(sycl::queue& q, float* H, const float* sub, const float* post,
+                                                const float* comb, const float* mix_pre, float* pre_prev,
+                                                const float* norm_w, float* h_norm_out, float* x_fallback,
+                                                uint32_t T, uint32_t D, float rms_eps = 1e-20f) {
+    if (T == 0u || D == 0u) return;
+    const size_t wg = 256;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(16, h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
+                       detail_mhc::MhcUpdateCollapseRmsNormKernel{H, sub, post, comb, mix_pre, pre_prev,
+                                                                  norm_w, h_norm_out, x_fallback,
+                                                                  T, D, rms_eps, smem});
+    });
+}
 
 inline void launch_hc_stream_mean_slot(sycl::queue& q, const float* H, float* dst,
                                        uint32_t T, uint32_t HC, uint32_t D,

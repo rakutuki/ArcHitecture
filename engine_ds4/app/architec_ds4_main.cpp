@@ -374,6 +374,303 @@ int run_sycl_selftest() {
             std::fprintf(stderr, "[ds4-selftest] [PASS] Ds4CpuPool 16-thread x 5000 partial/full dispatches\n");
         }
 
+        // Test 7: Phase DS-3.6 4-in-1 mHC boundary fusion (update + pre_prev + collapse + rms_norm) parity & T=1 vs T=5 0-ULP
+        {
+            const uint32_t T = 5u, HC = 4u, D = 5120u;
+            std::vector<float> H0((size_t) T * HC * D), sub((size_t) T * D);
+            std::vector<float> post((size_t) T * HC), comb((size_t) T * HC * HC), mpre((size_t) T * HC), nw(D);
+            for (size_t i = 0; i < H0.size(); ++i) H0[i] = std::sin((float) i * 0.017f) * 0.6f;
+            for (size_t i = 0; i < sub.size(); ++i) sub[i] = std::cos((float) i * 0.023f) * 0.4f;
+            for (size_t i = 0; i < post.size(); ++i) post[i] = 0.5f + 0.1f * (float) (i % 4u);
+            for (size_t i = 0; i < comb.size(); ++i) comb[i] = 0.25f + 0.01f * (float) (i % 7u);
+            for (size_t i = 0; i < mpre.size(); ++i) mpre[i] = 0.2f + 0.05f * (float) (i % 4u);
+            for (uint32_t d = 0; d < D; ++d) nw[d] = 0.8f + 0.3f * std::sin((float) d * 0.03f);
+
+            float* d_H_sep = sycl::malloc_device<float>(H0.size(), q);
+            float* d_H_fus = sycl::malloc_device<float>(H0.size(), q);
+            float* d_H_one = sycl::malloc_device<float>(HC * D, q);
+            float* d_sub = sycl::malloc_device<float>(sub.size(), q);
+            float* d_post = sycl::malloc_device<float>(post.size(), q);
+            float* d_comb = sycl::malloc_device<float>(comb.size(), q);
+            float* d_mpre = sycl::malloc_device<float>(mpre.size(), q);
+            float* d_pp_sep = sycl::malloc_device<float>(mpre.size(), q);
+            float* d_pp_fus = sycl::malloc_device<float>(mpre.size(), q);
+            float* d_pp_one = sycl::malloc_device<float>(HC, q);
+            float* d_nw = sycl::malloc_device<float>(D, q);
+            float* d_xin = sycl::malloc_device<float>(sub.size(), q);
+            float* d_y_sep = sycl::malloc_device<float>(sub.size(), q);
+            float* d_y_fus = sycl::malloc_device<float>(sub.size(), q);
+            float* d_y_one = sycl::malloc_device<float>(D, q);
+
+            q.memcpy(d_H_sep, H0.data(), H0.size() * sizeof(float));
+            q.memcpy(d_H_fus, H0.data(), H0.size() * sizeof(float));
+            q.memcpy(d_H_one, H0.data() + 2u * HC * D, HC * D * sizeof(float));
+            q.memcpy(d_sub, sub.data(), sub.size() * sizeof(float));
+            q.memcpy(d_post, post.data(), post.size() * sizeof(float));
+            q.memcpy(d_comb, comb.data(), comb.size() * sizeof(float));
+            q.memcpy(d_mpre, mpre.data(), mpre.size() * sizeof(float));
+            q.memcpy(d_nw, nw.data(), D * sizeof(float));
+
+            // Separate reference path (4 commands)
+            launch_mhc_update_residual(q, d_H_sep, d_sub, d_post, d_comb, T, D);
+            q.memcpy(d_pp_sep, d_mpre, mpre.size() * sizeof(float));
+            launch_mhc_collapse(q, d_H_sep, d_pp_sep, d_xin, T, HC, D);
+            launch_rms_norm_rows(q, d_xin, d_nw, d_y_sep, T, D, 1e-20f);
+
+            // Fused 4-in-1 path (1 kernel, T=5)
+            launch_mhc_update_collapse_rms_norm(q, d_H_fus, d_sub, d_post, d_comb, d_mpre, d_pp_fus, d_nw, d_y_fus, d_xin, T, D, 1e-20f);
+
+            // Fused 4-in-1 path (T=1 for token 2 alone)
+            launch_mhc_update_collapse_rms_norm(q, d_H_one, d_sub + 2u * D, d_post + 2u * HC, d_comb + 2u * HC * HC,
+                                                d_mpre + 2u * HC, d_pp_one, d_nw, d_y_one, d_xin, 1u, D, 1e-20f);
+
+            std::vector<float> h_sep(H0.size()), h_fus(H0.size()), y_sep(sub.size()), y_fus(sub.size()), y_one(D);
+            std::vector<float> pp_sep(mpre.size()), pp_fus(mpre.size());
+            q.memcpy(h_sep.data(), d_H_sep, H0.size() * sizeof(float));
+            q.memcpy(h_fus.data(), d_H_fus, H0.size() * sizeof(float));
+            q.memcpy(y_sep.data(), d_y_sep, sub.size() * sizeof(float));
+            q.memcpy(y_fus.data(), d_y_fus, sub.size() * sizeof(float));
+            q.memcpy(y_one.data(), d_y_one, D * sizeof(float));
+            q.memcpy(pp_sep.data(), d_pp_sep, mpre.size() * sizeof(float));
+            q.memcpy(pp_fus.data(), d_pp_fus, mpre.size() * sizeof(float));
+            q.wait();
+
+            const auto mh = archi_own::ds4_gold::compare_f32_vectors(h_sep.data(), h_fus.data(), H0.size());
+            const auto my = archi_own::ds4_gold::compare_f32_vectors(y_sep.data(), y_fus.data(), sub.size());
+            const bool pp_ok = (std::memcmp(pp_sep.data(), pp_fus.data(), mpre.size() * sizeof(float)) == 0);
+            const bool zero_ulp_t1_t5 = (std::memcmp(y_fus.data() + 2u * D, y_one.data(), D * sizeof(float)) == 0);
+
+            sycl::free(d_H_sep, q); sycl::free(d_H_fus, q); sycl::free(d_H_one, q);
+            sycl::free(d_sub, q); sycl::free(d_post, q); sycl::free(d_comb, q); sycl::free(d_mpre, q);
+            sycl::free(d_pp_sep, q); sycl::free(d_pp_fus, q); sycl::free(d_pp_one, q);
+            sycl::free(d_nw, q); sycl::free(d_xin, q); sycl::free(d_y_sep, q); sycl::free(d_y_fus, q); sycl::free(d_y_one, q);
+
+            if (mh.max_abs > 1e-6 || my.max_abs > 1e-5 || !pp_ok || !zero_ulp_t1_t5) {
+                std::fprintf(stderr, "FAIL: MhcUpdateCollapseRmsNorm H=%.2e Y=%.2e pp=%d 0ulp=%d\n",
+                             mh.max_abs, my.max_abs, pp_ok ? 1 : 0, zero_ulp_t1_t5 ? 1 : 0);
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Fused 4-in-1 mHC boundary (max_abs=%.2e, T=1 vs T=5 0-ULP BIT-EXACT)\n",
+                         my.max_abs);
+        }
+
+        // Test 8: Phase DS-3.6 Fused Shared Expert Gate+Up+AsymSwiGLU (Q8_0 & Q5_K) parity & T=1 vs T=5 0-ULP
+        {
+            const uint32_t N = 128u, K = 512u, T = 5u;
+            std::vector<float> x_h((size_t) T * K);
+            for (size_t i = 0; i < x_h.size(); ++i) x_h[i] = std::sin((float) i * 0.11f) * 0.5f;
+            float* d_x = sycl::malloc_device<float>(x_h.size(), q);
+            float* d_g = sycl::malloc_device<float>((size_t) T * N, q);
+            float* d_u = sycl::malloc_device<float>((size_t) T * N, q);
+            float* d_fus = sycl::malloc_device<float>((size_t) T * N, q);
+            float* d_one = sycl::malloc_device<float>(N, q);
+            q.memcpy(d_x, x_h.data(), x_h.size() * sizeof(float));
+
+            for (int32_t ty : {8, 13}) {  // Q8_0 (30 layers) and Q5_K (10 layers)
+                const size_t rb = own::cpu::traits::row_size(ty, (int64_t) K);
+                std::vector<uint8_t> wg((size_t) N * rb), wu((size_t) N * rb);
+                for (size_t i = 0; i < wg.size(); ++i) {
+                    wg[i] = (uint8_t) ((i * 41u + 7u) & 0xFFu);
+                    wu[i] = (uint8_t) ((i * 67u + 13u) & 0xFFu);
+                }
+                if (ty == 8) {
+                    for (size_t off = 0; off < wg.size(); off += 34u) {
+                        wg[off] = 0x00u; wg[off + 1] = 0x2Cu;
+                        wu[off] = 0x00u; wu[off + 1] = 0x2Cu;
+                    }
+                } else {
+                    for (size_t off = 0; off < wg.size(); off += 176u) {
+                        wg[off] = 0x00u; wg[off + 1] = 0x2Cu; wg[off + 2] = 0x00u; wg[off + 3] = 0x28u;
+                        wu[off] = 0x00u; wu[off + 1] = 0x2Cu; wu[off + 2] = 0x00u; wu[off + 3] = 0x28u;
+                    }
+                }
+                uint8_t* d_wg = sycl::malloc_device<uint8_t>(wg.size(), q);
+                uint8_t* d_wu = sycl::malloc_device<uint8_t>(wu.size(), q);
+                q.memcpy(d_wg, wg.data(), wg.size());
+                q.memcpy(d_wu, wu.data(), wu.size());
+
+                // Separate 3-kernel reference
+                launch_ds4_matmul(q, d_wg, rb, ty, d_x, d_g, T, N, K, K, N, false, nullptr, false);
+                launch_ds4_matmul(q, d_wu, rb, ty, d_x, d_u, T, N, K, K, N, false, nullptr, false);
+                launch_swiglu_asym(q, d_g, d_u, d_g, (size_t) T * N, 10.0f);
+
+                // Fused 1-kernel T=5 and T=1 (token 3)
+                if (!launch_fused_gate_up_swiglu(q, d_wg, d_wu, rb, ty, d_x, d_fus, T, N, K, K, N, 10.0f) ||
+                    !launch_fused_gate_up_swiglu(q, d_wg, d_wu, rb, ty, d_x + 3u * K, d_one, 1u, N, K, K, N, 10.0f)) {
+                    std::fprintf(stderr, "FAIL: launch_fused_gate_up_swiglu returned false for ty=%d\n", ty);
+                    return 1;
+                }
+                std::vector<float> y_sep((size_t) T * N), y_fus((size_t) T * N), y_one(N);
+                q.memcpy(y_sep.data(), d_g, y_sep.size() * sizeof(float));
+                q.memcpy(y_fus.data(), d_fus, y_fus.size() * sizeof(float));
+                q.memcpy(y_one.data(), d_one, N * sizeof(float));
+                q.wait();
+                sycl::free(d_wg, q);
+                sycl::free(d_wu, q);
+
+                const auto ms = archi_own::ds4_gold::compare_f32_vectors(y_sep.data(), y_fus.data(), y_sep.size());
+                const bool zero_ulp = (std::memcmp(y_fus.data() + 3u * N, y_one.data(), N * sizeof(float)) == 0);
+                if (ms.rel_l2 > 1e-6 || !zero_ulp) {
+                    std::fprintf(stderr, "FAIL: FusedGateUpSwiglu ty=%d rel_l2=%.3e 0ulp=%d\n", ty, ms.rel_l2, zero_ulp ? 1 : 0);
+                    return 1;
+                }
+            }
+            sycl::free(d_x, q); sycl::free(d_g, q); sycl::free(d_u, q); sycl::free(d_fus, q); sycl::free(d_one, q);
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Fused Shared Expert Gate+Up+SwiGLU (Q8_0 & Q5_K, T=1 vs T=5 0-ULP BIT-EXACT)\n");
+        }
+
+        // Test 9: Phase DS-3.6 4096B-aligned Pinned Host USM + Win32 FILE_FLAG_NO_BUFFERING Direct I/O -> GPU DMA
+        {
+#if defined(_WIN32)
+            constexpr size_t kSz = 65536u;
+            uint8_t* h_pin = static_cast<uint8_t*>(sycl::aligned_alloc_host(4096u, kSz, q));
+            if (!h_pin || ((reinterpret_cast<uintptr_t>(h_pin) & 4095u) != 0u)) {
+                std::fprintf(stderr, "FAIL: sycl::aligned_alloc_host(4096) alignment violation\n");
+                return 1;
+            }
+            std::vector<uint8_t> pattern(kSz);
+            for (size_t i = 0; i < kSz; ++i) pattern[i] = (uint8_t) ((i * 131u + 17u) & 0xFFu);
+            const auto tmp_path = std::filesystem::temp_directory_path() /
+                                  ("archi_ds36_dio_" + std::to_string(::GetCurrentProcessId()) + ".bin");
+            {
+                std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(pattern.data()), (std::streamsize) kSz);
+            }
+            const std::wstring wp = tmp_path.wstring();
+            HANDLE hf = ::CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+            if (hf == INVALID_HANDLE_VALUE) {
+                std::error_code ec; std::filesystem::remove(tmp_path, ec);
+                sycl::free(h_pin, q);
+                std::fprintf(stderr, "FAIL: CreateFileW NO_BUFFERING|OVERLAPPED failed (%lu)\n", ::GetLastError());
+                return 1;
+            }
+            OVERLAPPED ov{};
+            ov.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            DWORD got_b = 0;
+            BOOL rok = ::ReadFile(hf, h_pin, (DWORD) kSz, &got_b, &ov);
+            if (!rok && ::GetLastError() == ERROR_IO_PENDING) {
+                rok = ::GetOverlappedResult(hf, &ov, &got_b, TRUE);
+            }
+            ::CloseHandle(ov.hEvent);
+            ::CloseHandle(hf);
+            { std::error_code ec; std::filesystem::remove(tmp_path, ec); }
+            if (!rok || got_b != (DWORD) kSz) {
+                sycl::free(h_pin, q);
+                std::fprintf(stderr, "FAIL: Direct I/O ReadFile into Pinned USM failed (got=%lu)\n", got_b);
+                return 1;
+            }
+            uint8_t* d_buf = sycl::malloc_device<uint8_t>(kSz, q);
+            std::vector<uint8_t> roundtrip(kSz, 0u);
+            q.memcpy(d_buf, h_pin, kSz);
+            q.memcpy(roundtrip.data(), d_buf, kSz).wait();
+            const bool exact = (std::memcmp(pattern.data(), roundtrip.data(), kSz) == 0);
+            sycl::free(d_buf, q);
+            sycl::free(h_pin, q);
+            if (!exact) {
+                std::fprintf(stderr, "FAIL: 4K Pinned USM Direct I/O -> GPU DMA byte mismatch\n");
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] 4096B-aligned Pinned USM Direct I/O (NO_BUFFERING|OVERLAPPED) -> GPU DMA 0-bit match\n");
+#endif
+        }
+
+        // Test 10: Phase DS-3.6 Hybrid L2 (L2_GPU + L2_CPU) deterministic reduction nt=1 vs nt=5 0-ULP bit-exactness
+        {
+            const uint32_t D = 256u, d_ff = 256u, tc_win = 5u;
+            const int32_t ty = 22;  // IQ2_S
+            const size_t rb = own::cpu::traits::row_size(ty, (int64_t) D);
+            const size_t up_off = (size_t) d_ff * rb;
+            const size_t down_off = 2u * up_off;
+            const size_t blob_bytes = down_off + (size_t) D * rb;
+            std::vector<uint8_t> b_gpu(blob_bytes), b_cpu(blob_bytes);
+            for (size_t i = 0; i < blob_bytes; ++i) {
+                b_gpu[i] = (uint8_t) ((i * 29u + 5u) & 0xFFu);
+                b_cpu[i] = (uint8_t) ((i * 47u + 19u) & 0xFFu);
+            }
+            for (size_t off = 0; off < blob_bytes; off += 82u) {
+                b_gpu[off] = 0x00u; b_gpu[off + 1] = 0x2Cu;
+                b_cpu[off] = 0x00u; b_cpu[off + 1] = 0x2Cu;
+            }
+            std::vector<float> x_h((size_t) tc_win * D);
+            for (size_t i = 0; i < x_h.size(); ++i) x_h[i] = std::sin((float) i * 0.09f) * 0.3f;
+
+            // Compute L2_GPU (BatchedExpert) + L2_CPU (AVX-512/AVX2 Q8_K) for both tc=5 and tc=1 (token 2)
+            uint8_t* d_bg = sycl::malloc_device<uint8_t>(blob_bytes, q);
+            float* d_x = sycl::malloc_device<float>(x_h.size(), q);
+            float* d_act = sycl::malloc_device<float>(8u * d_ff, q);
+            float* d_out = sycl::malloc_device<float>(8u * D, q);
+            float* d_sub_win = sycl::malloc_device<float>(tc_win * D, q);
+            float* d_sub_one = sycl::malloc_device<float>(D, q);
+            float* d_cpu_tmp = sycl::malloc_device<float>(tc_win * D, q);
+            Ds4ExpertTaskDesc* d_td = sycl::malloc_device<Ds4ExpertTaskDesc>(1, q);
+            q.memcpy(d_bg, b_gpu.data(), blob_bytes);
+            q.memcpy(d_x, x_h.data(), x_h.size() * sizeof(float));
+            q.memset(d_sub_win, 0, tc_win * D * sizeof(float));
+            q.memset(d_sub_one, 0, D * sizeof(float));
+
+            Ds4ExpertTaskDesc td_w{};
+            td_w.blob = d_bg; td_w.nt = 5; td_w.out_slot_base = 0;
+            for (int c = 0; c < 5; ++c) { td_w.tids[c] = c; td_w.twts[c] = 0.2f + 0.1f * c; }
+            q.memcpy(d_td, &td_w, sizeof(td_w));
+            launch_batched_experts_f32(q, d_td, 1u, 5u, tc_win, d_x, d_act, d_out, d_sub_win,
+                                       D, d_ff, ty, rb, up_off, ty, rb, down_off, 10.0f);
+
+            Ds4ExpertTaskDesc td_o{};
+            td_o.blob = d_bg; td_o.nt = 1; td_o.out_slot_base = 0; td_o.tids[0] = 0; td_o.twts[0] = 0.4f;
+            q.memcpy(d_td, &td_o, sizeof(td_o));
+            launch_batched_experts_f32(q, d_td, 1u, 1u, 1u, d_x + 2u * D, d_act, d_out, d_sub_one,
+                                       D, d_ff, ty, rb, up_off, ty, rb, down_off, 10.0f);
+
+            // L2_CPU expert for tc=5 vs tc=1
+            const size_t x_blk = D / 256u;
+            std::vector<own::iq_ggml::block_q8_K> xq(tc_win * x_blk), gq(tc_win * x_blk);
+            for (uint32_t t = 0; t < tc_win; ++t) {
+                own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K, x_h.data() + t * D, xq.data() + t * x_blk, D);
+            }
+            std::vector<float> g_win(tc_win * d_ff), o_win(tc_win * D), g_one(d_ff), o_one(D);
+            const own::iq_ggml::block_q8_K* a0w[5]; float* gpw[5]; const own::iq_ggml::block_q8_K* a1w[5]; float* opw[5];
+            for (int c = 0; c < 5; ++c) {
+                a0w[c] = xq.data() + c * x_blk; gpw[c] = g_win.data() + c * d_ff;
+                a1w[c] = gq.data() + c * x_blk; opw[c] = o_win.data() + c * D;
+            }
+            archi_own::ds4_cpu::ds4_mixed_gu_rows(ty, b_cpu.data(), b_cpu.data() + up_off, rb, D, a0w, 5, gpw, 0, d_ff, 10.0f);
+            for (int c = 0; c < 5; ++c) own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K, gpw[c], gq.data() + c * x_blk, d_ff);
+            archi_own::ds4_cpu::ds4_mixed_dot_rows(ty, b_cpu.data() + down_off, rb, d_ff, a1w, 5, opw, 0, D);
+            std::vector<float> acc_win(tc_win * D, 0.0f);
+            for (int c = 0; c < 5; ++c) {
+                const float wt = 0.3f + 0.05f * c;
+                for (uint32_t d = 0; d < D; ++d) acc_win[c * D + d] += wt * opw[c][d];
+            }
+
+            const own::iq_ggml::block_q8_K* a0o[1] = {xq.data() + 2 * x_blk};
+            float* gpo[1] = {g_one.data()};
+            own::iq_ggml::block_q8_K gqo[1];
+            const own::iq_ggml::block_q8_K* a1o[1] = {gqo};
+            float* opo[1] = {o_one.data()};
+            archi_own::ds4_cpu::ds4_mixed_gu_rows(ty, b_cpu.data(), b_cpu.data() + up_off, rb, D, a0o, 1, gpo, 0, d_ff, 10.0f);
+            own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K, g_one.data(), gqo, d_ff);
+            archi_own::ds4_cpu::ds4_mixed_dot_rows(ty, b_cpu.data() + down_off, rb, d_ff, a1o, 1, opo, 0, D);
+            std::vector<float> acc_one(D, 0.0f);
+            for (uint32_t d = 0; d < D; ++d) acc_one[d] += 0.4f * o_one[d];
+
+            q.memcpy(d_cpu_tmp, acc_win.data(), acc_win.size() * sizeof(float));
+            launch_add_inplace(q, d_sub_win, d_cpu_tmp, tc_win * D, 1.0f);
+            q.memcpy(d_cpu_tmp, acc_one.data(), D * sizeof(float));
+            launch_add_inplace(q, d_sub_one, d_cpu_tmp, D, 1.0f);
+            std::vector<float> fin_win(tc_win * D), fin_one(D);
+            q.memcpy(fin_win.data(), d_sub_win, fin_win.size() * sizeof(float));
+            q.memcpy(fin_one.data(), d_sub_one, D * sizeof(float)).wait();
+            const bool hyb_exact = (std::memcmp(fin_win.data() + 2u * D, fin_one.data(), D * sizeof(float)) == 0);
+            sycl::free(d_bg, q); sycl::free(d_x, q); sycl::free(d_act, q); sycl::free(d_out, q);
+            sycl::free(d_sub_win, q); sycl::free(d_sub_one, q); sycl::free(d_cpu_tmp, q); sycl::free(d_td, q);
+            if (!hyb_exact) {
+                std::fprintf(stderr, "FAIL: Hybrid L2 (L2_GPU + L2_CPU) tc=1 vs tc=5 NOT 0-ULP!\n");
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Hybrid L2 (L2_GPU + L2_CPU) tc=1 vs tc=5 0-ULP BIT-EXACT\n");
+        }
+
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
@@ -464,6 +761,7 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"prof_engram_ms\": " << br.prof_engram_ms << ",\n"
       << "  \"prof_gpu_layer_ms\": " << br.prof_gpu_layer_ms << ",\n"
       << "  \"prof_l1_submit_ms\": " << br.prof_l1_submit_ms << ",\n"
+      << "  \"prof_l2_gpu_ms\": " << br.prof_l2_gpu_ms << ",\n"
       << "  \"prof_l2_cpu_ms\": " << br.prof_l2_cpu_ms << ",\n"
       << "  \"prof_l3_nvme_wait_ms\": " << br.prof_l3_nvme_wait_ms << ",\n"
       << "  \"prof_l3_submit_ms\": " << br.prof_l3_submit_ms << ",\n"
@@ -534,6 +832,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") cfg.cpu_threads = std::atoi(need("--threads").c_str());
         else if (a == "--pcie-split") cfg.enable_pcie_split = (std::atoi(need("--pcie-split").c_str()) != 0);
         else if (a == "--no-pcie-split") cfg.enable_pcie_split = false;
+        else if (a == "--l2-gpu-ratio") cfg.l2_gpu_split_ratio = std::atof(need("--l2-gpu-ratio").c_str());
         else if (a == "--xmx-prefill") cfg.enable_xmx_prefill = (std::atoi(need("--xmx-prefill").c_str()) != 0);
         else if (a == "--no-xmx-prefill") cfg.enable_xmx_prefill = false;
         else if (a == "--no-ced-prune") cfg.enable_ced_prune = false;
@@ -553,7 +852,7 @@ int main(int argc, char** argv) {
         else if (a == "--suite-out-dir") suite_out_dir = need("--suite-out-dir");
         else if (a == "--out-json") out_json = need("--out-json");
         else if (a == "--version") {
-            std::printf("architec-ds4-0.3.5 (Phase DS-3.5 BatchedMoE+SpecGEMV+L2-ROMap)\n");
+            std::printf("architec-ds4-0.3.6 (Phase DS-3.6 PinnedL3+HybridL2+FusedMHC/ShExp+AsyncEngram)\n");
             return 0;
         } else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
@@ -900,7 +1199,7 @@ int main(int argc, char** argv) {
             std::printf("[BENCH-DECODE %s] prompt=%u prefill=%.1fms (%.1f tok/s) decode=%u steps=%.1fms "
                         "(%.2f tok/s, %.2f ms/tok) hits(L1=%llu,L2=%llu,L3=%llu) "
                         "dspark(rounds=%llu,acc=%llu/%llu=%.3f,mean_tok=%.2f,draft=%.1fms,ver=%.1fms,inj=%.1fms) "
-                        "prof_ms/rnd(eng=%.1f,gpu_lay=%.1f,l1sub=%.1f,l2cpu=%.1f,l3nvme=%.1f,l3sub=%.1f,lm=%.1f) "
+                        "prof_ms/rnd(eng=%.1f,gpu_lay=%.1f,l1sub=%.1f,l2gpu=%.1f,l2cpu=%.1f,l3nvme=%.1f,l3sub=%.1f,lm=%.1f) "
                         "WS=%.2f->%.2f GiB (bloat=%.3f GiB, priv_delta=%.1f MiB)\n",
                         br.dspark_enabled ? "DSPARK-ON" : "DSPARK-OFF",
                         br.prompt_tokens, br.prefill_ms, br.prefill_tok_s, br.decode_steps, br.decode_ms,
@@ -910,8 +1209,8 @@ int main(int argc, char** argv) {
                         (unsigned long long) br.dspark_drafted, br.dspark_accept_rate, br.dspark_mean_tok_per_round,
                         br.dspark_draft_ms, br.dspark_verify_ms, br.dspark_inject_ms,
                         br.prof_engram_ms / rnds, br.prof_gpu_layer_ms / rnds, br.prof_l1_submit_ms / rnds,
-                        br.prof_l2_cpu_ms / rnds, br.prof_l3_nvme_wait_ms / rnds, br.prof_l3_submit_ms / rnds,
-                        br.prof_lm_head_ms / rnds,
+                        br.prof_l2_gpu_ms / rnds, br.prof_l2_cpu_ms / rnds, br.prof_l3_nvme_wait_ms / rnds,
+                        br.prof_l3_submit_ms / rnds, br.prof_lm_head_ms / rnds,
                         br.ws_start_gib, br.ws_end_gib, br.ws_bloat_gib, br.pagefile_delta_mib);
             std::fflush(stdout);
             if (pi < outs.size()) {

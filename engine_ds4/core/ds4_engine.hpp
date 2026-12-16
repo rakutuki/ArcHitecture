@@ -255,6 +255,7 @@ struct Ds4EngineConfig {
     float dspark_p_min = 0.35f;       // DSpark confidence head early-truncation threshold (default 0.35; CLI overridable)
     int cpu_threads = 0;              // 0 = auto (hardware_concurrency / 2, capped at 16)
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
+    double l2_gpu_split_ratio = 0.45; // Phase DS-3.6: deterministic top-ranked L2 fraction offloaded to B70 GPU (0-ULP lossless!)
     bool enable_xmx_prefill = true;   // Use row-scaled FP16 XMX joint_matrix for T >= 16 prefill GEMMs
     bool enable_ced_prune = true;     // Prune L21..39 on prompt prefix tokens outside trailing SWA-128 window (lossless!)
     bool disable_global_kv = false;   // Ablation switch (SWA-128 only)
@@ -330,6 +331,7 @@ struct Ds4BenchDecodeResult {
     double prof_engram_ms = 0.0;
     double prof_gpu_layer_ms = 0.0;
     double prof_l1_submit_ms = 0.0;
+    double prof_l2_gpu_ms = 0.0;
     double prof_l2_cpu_ms = 0.0;
     double prof_l3_nvme_wait_ms = 0.0;
     double prof_l3_submit_ms = 0.0;
@@ -416,6 +418,7 @@ public:
             close();
             return false;
         }
+        build_l2_gpu_partition();
 
         // 7. Direct-load L1 hot experts into B70 VRAM slot pool.
         if (l1_n > 0u) {
@@ -455,13 +458,16 @@ public:
             const auto st = arena_.stats();
             std::fprintf(stderr,
                          "[ds4-engine] READY: dense=%.2f GiB, scratch=%.2f GiB, dspark=%.2f GiB, "
-                         "L1=%u (%.2f GiB), L2=%u (%.2f GiB), L3=%u, guard=%d, mirror=%d, profile=%s\n",
+                         "L1=%u (%.2f GiB), L2=%u (%.2f GiB; gpu=%u/cpu=%u), L3=%u (pinned4k=%zu), "
+                         "guard=%d, mirror=%d, profile=%s\n",
                          (double) dense_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                          (double) scratch_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                          (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0),
                          st.l1_experts, (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                          st.l2_experts, (double) st.l2_committed_bytes / (1024.0 * 1024.0 * 1024.0),
-                         st.l3_experts, eviction_guard_->active() ? 1 : 0,
+                         l2_gpu_assigned_count_, l2_cpu_assigned_count_,
+                         st.l3_experts, l3_host_slabs_.size(),
+                         eviction_guard_->active() ? 1 : 0,
                          arena_.l3_reader().integrity_report().mirror_healthy ? 1 : 0,
                          cfg_.expert_profile_path.empty() ? "init" : cfg_.expert_profile_path.c_str());
         }
@@ -480,12 +486,16 @@ public:
 
         if (q_) {
             try { q_->wait(); } catch (...) {}
+        }
+        // Drain all Dual-NVMe OVERLAPPED I/O BEFORE sycl::free of 4K-aligned Pinned USM slabs!
+        arena_.close();
+        if (q_) {
             dspark_.close();
             free_device_resources();
         }
-        arena_.close();
-        for (uint8_t* p : l3_host_slabs_) free_aligned_slab(p);
-        l3_host_slabs_.clear();
+        l2_gpu_mask_.clear();
+        l2_gpu_assigned_count_ = 0;
+        l2_cpu_assigned_count_ = 0;
         token_embd_host_.clear();
         dense_dev_.clear();
         l1_dev_ptrs_.clear();
@@ -887,7 +897,7 @@ public:
 
         // Reset hit counters & zero-overhead phase profiler to measure pure Decode distribution.
         l1_hits_ = l2_hits_ = l3_hits_ = 0;
-        prof_engram_ms_ = prof_gpu_layer_ms_ = prof_l1_submit_ms_ = 0.0;
+        prof_engram_ms_ = prof_gpu_layer_ms_ = prof_l1_submit_ms_ = prof_l2_gpu_ms_ = 0.0;
         prof_l2_cpu_ms_ = prof_l3_nvme_wait_ms_ = prof_l3_submit_ms_ = prof_lm_head_ms_ = 0.0;
         struct ProfScope {
             bool& flag;
@@ -1026,6 +1036,7 @@ public:
         out.prof_engram_ms = prof_engram_ms_;
         out.prof_gpu_layer_ms = prof_gpu_layer_ms_;
         out.prof_l1_submit_ms = prof_l1_submit_ms_;
+        out.prof_l2_gpu_ms = prof_l2_gpu_ms_;
         out.prof_l2_cpu_ms = prof_l2_cpu_ms_;
         out.prof_l3_nvme_wait_ms = prof_l3_nvme_wait_ms_;
         out.prof_l3_submit_ms = prof_l3_submit_ms_;
@@ -1402,20 +1413,60 @@ private:
         h_pin_pre_ = sycl::malloc_host<float>((size_t) C * HC, *q_);
         h_pin_is_dead_ = sycl::malloc_host<uint8_t>(C, *q_);
         h_pin_eng_raw_ = sycl::malloc_host<uint8_t>(2u * (size_t) kMicroT * hp_.ple_heads_per_layer * 176u, *q_);
+
+        // Phase DS-3.6: Single-transaction contiguous D2H slab for Decode/Verify (rids + rwts + h_norm -> 1 D2H/layer!)
+        d2h_off_rwts_ = align_up_sz(8u * (size_t) hp_.expert_used * sizeof(int32_t), 64u);
+        d2h_off_hnorm_ = align_up_sz(d2h_off_rwts_ + 8u * (size_t) hp_.expert_used * sizeof(float), 64u);
+        d2h_slab_bytes_ = d2h_off_hnorm_ + 8u * (size_t) D * sizeof(float);
+        dev_d2h_slab_ = sycl::malloc_device<uint8_t>(d2h_slab_bytes_, *q_);
+        scratch_vram_bytes_ += d2h_slab_bytes_;
+        h_pin_d2h_slab_ = sycl::malloc_host<uint8_t>(d2h_slab_bytes_, *q_);
+        if (dev_d2h_slab_) {
+            dev_d2h_rids_ = reinterpret_cast<int32_t*>(dev_d2h_slab_);
+            dev_d2h_rwts_ = reinterpret_cast<float*>(dev_d2h_slab_ + d2h_off_rwts_);
+            dev_d2h_hnorm_ = reinterpret_cast<float*>(dev_d2h_slab_ + d2h_off_hnorm_);
+        }
+        if (h_pin_d2h_slab_) {
+            h_pin_d2h_rids_ = reinterpret_cast<int32_t*>(h_pin_d2h_slab_);
+            h_pin_d2h_rwts_ = reinterpret_cast<float*>(h_pin_d2h_slab_ + d2h_off_rwts_);
+            h_pin_d2h_hnorm_ = reinterpret_cast<float*>(h_pin_d2h_slab_ + d2h_off_hnorm_);
+        }
+
         task_ring_cursor_ = 0u;
         cpu_acc_cursor_ = 0u;
         eng_ring_cursor_ = 0u;
         l3_bank_cursor_ = 0u;
+        l2_pin_cursor_ = 0u;
 
-        // L3/L2 GPU staging slots (8 slots) + 4-bank x 8 ring-buffered L3 host slabs (32 slabs)
+        // L3/L2 GPU staging slots (8 slots) + 4-bank x 8 4096B-aligned Pinned Host USM L3 slabs (zero bounce DMA!)
+        // + 3-bank x 8 4096B-aligned Pinned Host USM L2-GPU staging slabs for hybrid B70/Zen5 & Prefill L2 offload.
         max_expert_stride_ = 4096u;
         for (const auto& lm : meta_.layers) max_expert_stride_ = (std::max)(max_expert_stride_, lm.stride_bytes);
         dev_exp_stage_ = sycl::malloc_device<uint8_t>((size_t) kL3BankSlots * max_expert_stride_, *q_);
         scratch_vram_bytes_ += (uint64_t) kL3BankSlots * max_expert_stride_;
         l3_host_slabs_.resize((size_t) kL3HostBanks * kL3BankSlots, nullptr);
         for (uint32_t k = 0; k < kL3HostBanks * kL3BankSlots; ++k) {
-            l3_host_slabs_[k] = static_cast<uint8_t*>(alloc_aligned_slab(max_expert_stride_));
-            if (!l3_host_slabs_[k]) { err = "VirtualAlloc failed for L3 host staging slab"; return false; }
+            l3_host_slabs_[k] = static_cast<uint8_t*>(sycl::aligned_alloc_host(4096u, max_expert_stride_, *q_));
+            if (!l3_host_slabs_[k]) {
+                err = "sycl::aligned_alloc_host(4096) failed for L3 Pinned USM slab";
+                return false;
+            }
+            if ((reinterpret_cast<uintptr_t>(l3_host_slabs_[k]) & 4095u) != 0u) {
+                err = "L3 Pinned USM slab violates 4096 B Direct I/O alignment contract";
+                return false;
+            }
+        }
+        l2_pin_slabs_.resize((size_t) kL2PinBanks * kL3BankSlots, nullptr);
+        for (uint32_t k = 0; k < kL2PinBanks * kL3BankSlots; ++k) {
+            l2_pin_slabs_[k] = static_cast<uint8_t*>(sycl::aligned_alloc_host(4096u, max_expert_stride_, *q_));
+            if (!l2_pin_slabs_[k]) {
+                err = "sycl::aligned_alloc_host(4096) failed for L2-GPU Pinned USM slab";
+                return false;
+            }
+            if ((reinterpret_cast<uintptr_t>(l2_pin_slabs_[k]) & 4095u) != 0u) {
+                err = "L2-GPU Pinned USM slab violates 4096 B alignment contract";
+                return false;
+            }
         }
 
         // Speculative verify-window odd-token rollback buffers for ratio==2 KV source layers (L02/L08/L14).
@@ -1443,7 +1494,7 @@ private:
             !dev_win_ckv_ || !dev_win_cgate_ || !dev_batched_act_ || !dev_batched_out_ || !dev_task_ring_ ||
             !h_pin_task_ring_ || !h_pin_rids_ || !h_pin_rwts_ || !h_pin_decode_x_ || !h_pin_cpu_acc_ ||
             !h_pin_pre_tids_ || !h_pin_pre_twts_ || !h_pin_pre_x_ || !h_pin_H_ || !h_pin_pre_ || !h_pin_is_dead_ ||
-            !h_pin_eng_raw_) {
+            !h_pin_eng_raw_ || !dev_d2h_slab_ || !h_pin_d2h_slab_) {
             err = "VRAM/Pinned-USM OOM allocating DS4 scratch buffers";
             return false;
         }
@@ -1624,10 +1675,27 @@ private:
         freep(h_pin_pre_);
         freep(h_pin_is_dead_);
         freep(h_pin_eng_raw_);
+        freep(dev_d2h_slab_);
+        freep(h_pin_d2h_slab_);
+        dev_d2h_rids_ = nullptr;
+        dev_d2h_rwts_ = nullptr;
+        dev_d2h_hnorm_ = nullptr;
+        h_pin_d2h_rids_ = nullptr;
+        h_pin_d2h_rwts_ = nullptr;
+        h_pin_d2h_hnorm_ = nullptr;
+        for (uint8_t* p : l3_host_slabs_) {
+            if (p) sycl::free(p, *q_);
+        }
+        l3_host_slabs_.clear();
+        for (uint8_t* p : l2_pin_slabs_) {
+            if (p) sycl::free(p, *q_);
+        }
+        l2_pin_slabs_.clear();
         for (auto& ev : task_ring_ev_) ev = sycl::event{};
         for (auto& ev : cpu_acc_ev_) ev = sycl::event{};
         for (auto& ev : eng_dma_ev_) ev = sycl::event{};
         for (auto& ev : l3_bank_dma_ev_) ev = sycl::event{};
+        for (auto& ev : l2_pin_dma_ev_) ev = sycl::event{};
         embed_dma_ev_ = sycl::event{};
         pre_meta_ev_ = sycl::event{};
         pre_cpu_ev_ = sycl::event{};
@@ -1738,12 +1806,28 @@ private:
         if (is_dead_in != nullptr) dead_history_.insert(dead_history_.end(), is_dead_in, is_dead_in + tc);
         else dead_history_.insert(dead_history_.end(), tc, 0u);
 
-        // Precompute 48-head Engram row IDs for this chunk at window start (uses history for lookback!).
-        // For Decode / DSpark verify window (tc <= 6), prefetch BOTH L01 & L14 Engram rows once at window head
-        // under the X: temporal separation gate so L00..L39 MoE L3 reads experience zero Engram contention!
+        // Phase DS-3.6: Asynchronous window-head Engram prefetch (L01 overlaps L00; L14 overlaps L02..L13!)
+        // RAII guard ensures any in-flight Engram ticket is safely collected and X: gate cleared on early return.
+        struct EngramAsyncGuard {
+            Ds4EngramReader& reader;
+            DualNvmeExpertReader& l3;
+            uint64_t ticket_l01 = 0u;
+            uint64_t ticket_l14 = 0u;
+            uint64_t ticket_pre = 0u;
+            bool gate_active = false;
+            ~EngramAsyncGuard() {
+                if (ticket_l01 != 0u) { (void) reader.collect_rows(ticket_l01); ticket_l01 = 0u; }
+                if (ticket_l14 != 0u) { (void) reader.collect_rows(ticket_l14); ticket_l14 = 0u; }
+                if (ticket_pre != 0u) { (void) reader.collect_rows(ticket_pre); ticket_pre = 0u; }
+                if (gate_active) { l3.set_engram_gate_active(false); gate_active = false; }
+            }
+        } eng_guard{engram_reader_, arena_.l3_reader()};
+
         std::vector<uint32_t> chunk_engram_rows;
-        std::vector<uint8_t> win_eng_raw;
-        bool win_eng_prefetched = false;
+        std::vector<uint32_t> eng_rows_l01;
+        std::vector<uint32_t> eng_rows_l14;
+        const size_t eng_slot_stride = (size_t) kMicroT * hp_.ple_heads_per_layer * 176u;
+        bool win_eng_async_active = false;
         const auto t_eng0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (has_engram_) {
             const size_t total_t = token_history_.size();
@@ -1756,18 +1840,29 @@ private:
             const size_t skip = (size_t) pos0 - win0;
             std::memcpy(chunk_engram_rows.data(), win_rows.data() + skip * kDs4EngramHeads,
                         (size_t) tc * kDs4EngramHeads * sizeof(uint32_t));
-            if (tc <= 6u) {
-                const uint32_t rb_eng = engram_reader_.config().row_bytes;
-                win_eng_raw.resize(chunk_engram_rows.size() * rb_eng);
+            if (tc <= 6u && engram_reader_.config().row_bytes <= 176u) {
+                const uint32_t n_h = hp_.ple_heads_per_layer;  // 24
+                eng_rows_l01.resize((size_t) tc * n_h);
+                eng_rows_l14.resize((size_t) tc * n_h);
+                for (uint32_t i = 0; i < tc; ++i) {
+                    std::memcpy(eng_rows_l01.data() + (size_t) i * n_h,
+                                chunk_engram_rows.data() + (size_t) i * kDs4EngramHeads,
+                                n_h * sizeof(uint32_t));
+                    std::memcpy(eng_rows_l14.data() + (size_t) i * n_h,
+                                chunk_engram_rows.data() + (size_t) i * kDs4EngramHeads + n_h,
+                                n_h * sizeof(uint32_t));
+                }
+                // Issue L01 Engram rows asynchronously directly into Pinned USM slot 0 BEFORE L00 starts!
+                eng_dma_ev_[0].wait();
                 arena_.l3_reader().set_engram_gate_active(true);
-                const bool ok_eng = engram_reader_.fetch_rows_sync(chunk_engram_rows.data(),
-                                                                   chunk_engram_rows.size(), win_eng_raw.data());
-                arena_.l3_reader().set_engram_gate_active(false);
-                if (!ok_eng) {
-                    err = "Ds4Engine: window-head Engram batch fetch failed";
+                eng_guard.gate_active = true;
+                eng_guard.ticket_l01 = engram_reader_.issue_rows_async(eng_rows_l01.data(), eng_rows_l01.size(),
+                                                                       h_pin_eng_raw_);
+                if (eng_guard.ticket_l01 == 0u) {
+                    err = "Ds4Engine: window-head L01 async Engram issue failed";
                     return false;
                 }
-                win_eng_prefetched = true;
+                win_eng_async_active = true;
             }
         }
 
@@ -1798,8 +1893,27 @@ private:
 
         // Track whether L20 coarse candidate blocks are active for this chunk.
         bool cand_active_l20 = false;
+        bool attn_norm_prefused = false;
+        bool terminal_norm_prefused = false;
         uint32_t cur_tc = tc;
         int32_t cur_pos0 = pos0;
+
+        const bool eval_is_identity = [&]() {
+            if (eval_local_pos.empty() || eval_local_pos.size() > kMicroT) return false;
+            for (size_t i = 0; i < eval_local_pos.size(); ++i) {
+                if (eval_local_pos[i] != (int32_t) i) return false;
+            }
+            return true;
+        }();
+        auto is_dspark_target_layer = [&](uint32_t layer_id) -> bool {
+            if (hooks && hooks->got_dspark && layer_id >= 37u && layer_id <= 39u) return true;
+            if (dspark_.is_open() && dev_dspark_feats_ != nullptr) {
+                for (uint32_t tl : dspark_.hparams().target_layers) {
+                    if (tl == layer_id) return true;
+                }
+            }
+            return false;
+        };
 
         for (uint32_t L = 0; L < hp_.n_layers; ++L) {
             const auto t_lay0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1829,17 +1943,38 @@ private:
                 const DevTensor* eng_gate = find_dense(pfx + "engram_gate.weight");
                 if (!eng_gate) { err = "missing engram_gate.weight"; return false; }
 
-                if (win_eng_prefetched) {
-                    // Already fetched at window head (tc <= 6): pack into Pinned USM double-buffer (zero q_->wait()!).
-                    const uint32_t eslot = eng_ring_cursor_ & 1u;
-                    ++eng_ring_cursor_;
-                    eng_dma_ev_[eslot].wait();
-                    const size_t eng_slot_stride = (size_t) kMicroT * n_h * 176u;
+                if (win_eng_async_active) {
+                    // Phase DS-3.6: Collect already-in-flight async Engram read directly in Pinned USM (zero memcpy!)
+                    const uint32_t eslot = (ple_slot == 0) ? 0u : 1u;
                     uint8_t* pin_dst = h_pin_eng_raw_ + (size_t) eslot * eng_slot_stride;
-                    for (uint32_t i = 0; i < cur_tc; ++i) {
-                        const uint8_t* src = win_eng_raw.data() +
-                                             ((size_t) i * kDs4EngramHeads + (size_t) ple_slot * n_h) * rb_eng;
-                        std::memcpy(pin_dst + (size_t) i * n_h * rb_eng, src, (size_t) n_h * rb_eng);
+                    const auto t_ew0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    if (ple_slot == 0) {
+                        const bool ok_c = engram_reader_.collect_rows(eng_guard.ticket_l01);
+                        eng_guard.ticket_l01 = 0u;
+                        arena_.l3_reader().set_engram_gate_active(false);
+                        eng_guard.gate_active = false;
+                        if (!ok_c) {
+                            err = "Ds4Engine: async L01 Engram collect failed";
+                            return false;
+                        }
+                        // Immediately launch L14 Engram async prefetch into Pinned USM slot 1 (hidden under L02..L13!)
+                        eng_dma_ev_[1].wait();
+                        eng_guard.ticket_l14 = engram_reader_.issue_rows_async(
+                            eng_rows_l14.data(), eng_rows_l14.size(), h_pin_eng_raw_ + eng_slot_stride);
+                        if (eng_guard.ticket_l14 == 0u) {
+                            err = "Ds4Engine: async L14 Engram issue failed";
+                            return false;
+                        }
+                    } else {
+                        const bool ok_c = engram_reader_.collect_rows(eng_guard.ticket_l14);
+                        eng_guard.ticket_l14 = 0u;
+                        if (!ok_c) {
+                            err = "Ds4Engine: async L14 Engram collect failed";
+                            return false;
+                        }
+                    }
+                    if (prof_active_) {
+                        prof_engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ew0).count();
                     }
                     eng_dma_ev_[eslot] = q_->memcpy(dev_eng_raw_, pin_dst, (size_t) cur_tc * n_h * rb_eng);
                     launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, cur_tc * n_h);
@@ -1851,39 +1986,66 @@ private:
                                              reinterpret_cast<const float*>(eng_gate->ptr),
                                              dev_is_dead_, cur_tc, HC, D, hp_.rms_eps);
                 } else {
-                    // Prefill micro-chunk path: double-buffered Pinned USM H2D overlaps X: Engram fetch with GPU compute!
+                    // Prefill micro-chunk path: true async double-buffered Pinned USM pipeline (next fetch overlaps GPU!)
                     arena_.l3_reader().set_engram_gate_active(true);
+                    eng_guard.gate_active = true;
                     std::vector<uint32_t> m_rows;
-                    const size_t eng_slot_stride = (size_t) kMicroT * n_h * 176u;
-                    for (uint32_t t0 = 0; t0 < cur_tc; t0 += kMicroT) {
-                        const uint32_t mc = (std::min)(kMicroT, cur_tc - t0);
+                    auto fill_m_rows = [&](uint32_t t0, uint32_t mc) {
                         m_rows.resize((size_t) mc * n_h);
                         for (uint32_t i = 0; i < mc; ++i) {
                             const uint32_t* src = chunk_engram_rows.data() +
                                                   (size_t) (t0 + i) * kDs4EngramHeads + (size_t) ple_slot * n_h;
                             std::memcpy(m_rows.data() + (size_t) i * n_h, src, n_h * sizeof(uint32_t));
                         }
-                        const uint32_t eslot = eng_ring_cursor_ & 1u;
-                        ++eng_ring_cursor_;
-                        eng_dma_ev_[eslot].wait();
-                        uint8_t* pin_dst = h_pin_eng_raw_ + (size_t) eslot * eng_slot_stride;
-                        if (!engram_reader_.fetch_rows_sync(m_rows.data(), m_rows.size(), pin_dst)) {
-                            arena_.l3_reader().set_engram_gate_active(false);
+                    };
+                    uint32_t cur_eslot = eng_ring_cursor_ & 1u;
+                    ++eng_ring_cursor_;
+                    const uint32_t first_mc = (std::min)(kMicroT, cur_tc);
+                    fill_m_rows(0u, first_mc);
+                    eng_dma_ev_[cur_eslot].wait();
+                    eng_guard.ticket_pre = engram_reader_.issue_rows_async(
+                        m_rows.data(), m_rows.size(), h_pin_eng_raw_ + (size_t) cur_eslot * eng_slot_stride);
+                    if (eng_guard.ticket_pre == 0u) {
+                        err = "Ds4Engine: Prefill Engram async issue failed at L" + std::to_string(L);
+                        return false;
+                    }
+                    for (uint32_t t0 = 0; t0 < cur_tc; t0 += kMicroT) {
+                        const uint32_t mc = (std::min)(kMicroT, cur_tc - t0);
+                        const bool ok_c = engram_reader_.collect_rows(eng_guard.ticket_pre);
+                        eng_guard.ticket_pre = 0u;
+                        if (!ok_c) {
                             err = "Ds4Engine: Engram fetch failed at L" + std::to_string(L);
                             return false;
                         }
-                        eng_dma_ev_[eslot] = q_->memcpy(dev_eng_raw_, pin_dst, (size_t) mc * n_h * rb_eng);
+                        uint8_t* pin_cur = h_pin_eng_raw_ + (size_t) cur_eslot * eng_slot_stride;
+                        const uint32_t next_t0 = t0 + kMicroT;
+                        uint32_t next_eslot = 0u;
+                        if (next_t0 < cur_tc) {
+                            const uint32_t next_mc = (std::min)(kMicroT, cur_tc - next_t0);
+                            next_eslot = eng_ring_cursor_ & 1u;
+                            ++eng_ring_cursor_;
+                            fill_m_rows(next_t0, next_mc);
+                            eng_dma_ev_[next_eslot].wait();
+                            eng_guard.ticket_pre = engram_reader_.issue_rows_async(
+                                m_rows.data(), m_rows.size(), h_pin_eng_raw_ + (size_t) next_eslot * eng_slot_stride);
+                            if (eng_guard.ticket_pre == 0u) {
+                                err = "Ds4Engine: Prefill Engram next async issue failed at L" + std::to_string(L);
+                                return false;
+                            }
+                        }
+                        eng_dma_ev_[cur_eslot] = q_->memcpy(dev_eng_raw_, pin_cur, (size_t) mc * n_h * rb_eng);
                         launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, mc * n_h);
                         if (!dense_mm(pfx + "engram_kv.weight", dev_eng_f32_, dev_eng_kv_, mc, (HC + 1u) * D, ple_in,
                                       ple_in, (HC + 1u) * D, false, /*allow_xmx=*/false, err)) {
-                            arena_.l3_reader().set_engram_gate_active(false);
                             return false;
                         }
                         launch_engram_gate_apply(*q_, dev_H_ + (size_t) t0 * D_hc, dev_eng_kv_,
                                                  reinterpret_cast<const float*>(eng_gate->ptr),
                                                  dev_is_dead_ + t0, mc, HC, D, hp_.rms_eps);
+                        cur_eslot = next_eslot;
                     }
                     arena_.l3_reader().set_engram_gate_active(false);
+                    eng_guard.gate_active = false;
                 }
             }
 
@@ -1921,20 +2083,29 @@ private:
                 }
             }
 
-            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, cur_tc, HC, D);
             {
                 const DevTensor* fn = find_dense(pfx + "hc_attn_fn.weight");
                 const DevTensor* bs = find_dense(pfx + "hc_attn_base.weight");
                 const DevTensor* sc = find_dense(pfx + "hc_attn_scale.weight");
                 const DevTensor* an = find_dense(pfx + "attn_norm.weight");
                 if (!fn || !bs || !sc || !an) { err = "missing attn mHC/norm tensors"; return false; }
+                if (!attn_norm_prefused) {
+                    if (HC == 4u) {
+                        launch_mhc_collapse_rms_norm(*q_, dev_H_, dev_pre_prev_,
+                                                     reinterpret_cast<const float*>(an->ptr),
+                                                     dev_h_norm_, dev_x_in_, cur_tc, D, hp_.rms_eps);
+                    } else {
+                        launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, cur_tc, HC, D);
+                        launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(an->ptr),
+                                             dev_h_norm_, cur_tc, D, hp_.rms_eps);
+                    }
+                }
+                attn_norm_prefused = false;
                 launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
                                        reinterpret_cast<const float*>(bs->ptr),
                                        reinterpret_cast<const float*>(sc->ptr),
                                        dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
                                        cur_tc, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
-                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(an->ptr),
-                                     dev_h_norm_, cur_tc, D, hp_.rms_eps);
             }
 
             // Q_a -> Q_a_norm
@@ -2223,42 +2394,65 @@ private:
                 }
             }
 
-            // Apply Attention mHC residual and advance lagged pre_prev <- attn_mix.pre (P0-5).
-            launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, cur_tc, D);
-            q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) cur_tc * HC * sizeof(float));
-
-            // ---- (C) FFN sub-layer (Shared Expert + 384-Expert Top-6 MoE) ----
-            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, cur_tc, HC, D);
+            // ---- (C) FFN sub-layer: Phase DS-3.6 4-in-1 mHC boundary fusion + Shared Expert fusion + 1-D2H pack ----
+            const bool use_small_d2h = (cur_tc <= 6u);
+            float* ffn_h_norm = use_small_d2h ? dev_d2h_hnorm_ : dev_h_norm_;
             {
                 const DevTensor* fn = find_dense(pfx + "hc_ffn_fn.weight");
                 const DevTensor* bs = find_dense(pfx + "hc_ffn_base.weight");
                 const DevTensor* sc = find_dense(pfx + "hc_ffn_scale.weight");
                 const DevTensor* fnw = find_dense(pfx + "ffn_norm.weight");
                 if (!fn || !bs || !sc || !fnw) { err = "missing ffn mHC/norm tensors"; return false; }
+                if (HC == 4u) {
+                    // 4-in-1 fused kernel: Attn residual update + pre_prev<-mix_pre + FFN collapse + ffn_norm!
+                    launch_mhc_update_collapse_rms_norm(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_,
+                                                        dev_mix_pre_, dev_pre_prev_,
+                                                        reinterpret_cast<const float*>(fnw->ptr),
+                                                        ffn_h_norm, dev_x_in_, cur_tc, D, hp_.rms_eps);
+                } else {
+                    launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, cur_tc, D);
+                    q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) cur_tc * HC * sizeof(float));
+                    launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, cur_tc, HC, D);
+                    launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(fnw->ptr),
+                                         ffn_h_norm, cur_tc, D, hp_.rms_eps);
+                }
                 launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
                                        reinterpret_cast<const float*>(bs->ptr),
                                        reinterpret_cast<const float*>(sc->ptr),
                                        dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
                                        cur_tc, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
-                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(fnw->ptr),
-                                     dev_h_norm_, cur_tc, D, hp_.rms_eps);
             }
 
-            // (C1) Shared Expert (P0-4 asymmetric SwiGLU) -> writes directly into dev_sub_out_
-            if (!dense_mm(pfx + "ffn_gate_shexp.weight", dev_h_norm_, dev_exp_gate_, cur_tc, hp_.d_ff, D,
-                          D, hp_.d_ff, false, /*allow_xmx=*/true, err) ||
-                !dense_mm(pfx + "ffn_up_shexp.weight", dev_h_norm_, dev_exp_up_, cur_tc, hp_.d_ff, D,
-                          D, hp_.d_ff, false, /*allow_xmx=*/true, err)) return false;
-            launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) cur_tc * hp_.d_ff, hp_.swiglu_clamp);
-            if (!dense_mm(pfx + "ffn_down_shexp.weight", dev_exp_gate_, dev_sub_out_, cur_tc, D, hp_.d_ff,
-                          hp_.d_ff, D, false, /*allow_xmx=*/true, err)) return false;
+            // (C1) Shared Expert (Phase DS-3.6: fused Gate+Up+P0-4 asym SwiGLU for tc<=6 -> 3 launches -> 1!)
+            {
+                const DevTensor* sg = find_dense(pfx + "ffn_gate_shexp.weight");
+                const DevTensor* su = find_dense(pfx + "ffn_up_shexp.weight");
+                if (!sg || !su) { err = "missing shared expert gate/up"; return false; }
+                bool fused_ok = false;
+                if (cur_tc <= 6u && sg->ggml_type == su->ggml_type) {
+                    const size_t rb_sh = own::cpu::traits::row_size(sg->ggml_type, (int64_t) D);
+                    fused_ok = launch_fused_gate_up_swiglu(*q_, sg->ptr, su->ptr, rb_sh, sg->ggml_type,
+                                                           ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
+                                                           D, hp_.d_ff, hp_.swiglu_clamp);
+                }
+                if (!fused_ok) {
+                    if (!dense_mm(pfx + "ffn_gate_shexp.weight", ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
+                                  D, hp_.d_ff, false, /*allow_xmx=*/true, err) ||
+                        !dense_mm(pfx + "ffn_up_shexp.weight", ffn_h_norm, dev_exp_up_, cur_tc, hp_.d_ff, D,
+                                  D, hp_.d_ff, false, /*allow_xmx=*/true, err)) return false;
+                    launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_,
+                                       (size_t) cur_tc * hp_.d_ff, hp_.swiglu_clamp);
+                }
+                if (!dense_mm(pfx + "ffn_down_shexp.weight", dev_exp_gate_, dev_sub_out_, cur_tc, D, hp_.d_ff,
+                              hp_.d_ff, D, false, /*allow_xmx=*/true, err)) return false;
+            }
 
             // (C2) Router (P0-3: pure FP32 GEMV + sqrt(softplus) Top-6 + unbiased weights * 1.5)
             {
                 const DevTensor* b_txt = find_dense(pfx + "exp_probs_b.bias");
                 const DevTensor* b_vl = find_dense(pfx + "exp_probs_b_vl.bias");
                 if (!b_txt || !b_vl) { err = "missing router bias"; return false; }
-                if (!dense_mm(pfx + "ffn_gate_inp.weight", dev_h_norm_, dev_router_logits_, cur_tc, hp_.n_expert, D,
+                if (!dense_mm(pfx + "ffn_gate_inp.weight", ffn_h_norm, dev_router_logits_, cur_tc, hp_.n_expert, D,
                               D, hp_.n_expert, false, /*allow_xmx=*/false, err)) return false;
                 const int16_t* pin_dev = nullptr;
                 if (hooks && hooks->pin_discrete && hooks->gold) {
@@ -2268,21 +2462,34 @@ private:
                     q_->memcpy(dev_pinned_router_, src, (size_t) cur_tc * hp_.expert_used * sizeof(int16_t));
                     pin_dev = dev_pinned_router_;
                 }
-                // Note: text tokens use exp_probs_b; VL/dead tokens (none in text probes) would use exp_probs_b_vl.
+                int32_t* out_rids = use_small_d2h ? dev_d2h_rids_ : dev_router_ids_;
+                float* out_rwts = use_small_d2h ? dev_d2h_rwts_ : dev_router_wts_;
                 launch_router_sqrt_softplus_topk(*q_, dev_router_logits_,
                                                  reinterpret_cast<const float*>(b_txt->ptr), pin_dev,
-                                                 dev_router_ids_, dev_router_wts_, cur_tc, hp_.n_expert,
+                                                 out_rids, out_rwts, cur_tc, hp_.n_expert,
                                                  hp_.expert_used, hp_.expert_weights_scale);
             }
 
-            // Pull router IDs & weights to host Pinned USM (plus h_norm for tc<=6 pcie_split -> single layer sync!).
+            // Phase DS-3.6: Single-transaction D2H for tc<=6 (rids + rwts + h_norm in ONE memcpy: 120 D2H -> 40 D2H!).
             const size_t n_route = (size_t) cur_tc * hp_.expert_used;
-            q_->memcpy(h_pin_rids_, dev_router_ids_, n_route * sizeof(int32_t));
-            q_->memcpy(h_pin_rwts_, dev_router_wts_, n_route * sizeof(float));
-            if (cur_tc <= 6u && cfg_.enable_pcie_split) {
-                q_->memcpy(h_pin_decode_x_, dev_h_norm_, (size_t) cur_tc * D * sizeof(float));
+            const int32_t* h_rids_cur = nullptr;
+            const float* h_rwts_cur = nullptr;
+            const float* h_x_cur = nullptr;
+            if (use_small_d2h) {
+                const size_t xfer_bytes = cfg_.enable_pcie_split
+                                              ? (d2h_off_hnorm_ + (size_t) cur_tc * D * sizeof(float))
+                                              : (d2h_off_rwts_ + n_route * sizeof(float));
+                q_->memcpy(h_pin_d2h_slab_, dev_d2h_slab_, xfer_bytes).wait();
+                h_rids_cur = h_pin_d2h_rids_;
+                h_rwts_cur = h_pin_d2h_rwts_;
+                h_x_cur = h_pin_d2h_hnorm_;
+            } else {
+                q_->memcpy(h_pin_rids_, dev_router_ids_, n_route * sizeof(int32_t));
+                q_->memcpy(h_pin_rwts_, dev_router_wts_, n_route * sizeof(float));
+                q_->wait();
+                h_rids_cur = h_pin_rids_;
+                h_rwts_cur = h_pin_rwts_;
             }
-            q_->wait();
             if (prof_active_) {
                 prof_gpu_layer_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lay0).count();
             }
@@ -2291,7 +2498,7 @@ private:
             if (!router_counts_.empty()) {
                 const size_t lbase = (size_t) L * meta_.n_expert;
                 for (size_t ri = 0; ri < n_route; ++ri) {
-                    const int32_t eid = h_pin_rids_[ri];
+                    const int32_t eid = h_rids_cur[ri];
                     if (eid >= 0 && (uint32_t) eid < meta_.n_expert) ++router_counts_[lbase + (size_t) eid];
                 }
             }
@@ -2302,7 +2509,7 @@ private:
                     const int16_t* refp = hooks->gold->router_top_ids.data() +
                                           ((size_t) L * T_all + (size_t) (cur_pos0 + (int32_t) i)) * hp_.expert_used;
                     for (uint32_t k = 0; k < hp_.expert_used; ++k) {
-                        const int32_t eid = h_pin_rids_[(size_t) i * hp_.expert_used + k];
+                        const int32_t eid = h_rids_cur[(size_t) i * hp_.expert_used + k];
                         bool found = false;
                         for (uint32_t rk = 0; rk < hp_.expert_used; ++rk) {
                             if (refp[rk] == (int16_t) eid) { found = true; break; }
@@ -2313,12 +2520,41 @@ private:
                 }
             }
 
-            // Execute Routed Experts via 3-tier CED (L1 batched GPU / L2 AVX-512 pcie_split / L3 4-bank Dual-NVMe).
-            if (!run_moe_layer_3tier(L, cur_tc, h_pin_rids_, h_pin_rwts_, hooks != nullptr, err)) return false;
+            // Execute Routed Experts via 3-tier CED (L1 batched GPU / L2 hybrid B70+AVX-512 / L3 4K-Pinned Dual-NVMe).
+            if (!run_moe_layer_3tier(L, cur_tc, h_rids_cur, h_rwts_cur, ffn_h_norm, h_x_cur, hooks != nullptr, err)) {
+                return false;
+            }
 
-            // Apply FFN mHC residual and advance lagged pre_prev <- ffn_mix.pre (P0-5).
-            launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, cur_tc, D);
-            q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) cur_tc * HC * sizeof(float));
+            // Phase DS-3.6: Fuse FFN mHC residual + pre_prev update with next layer's Attn collapse+norm (or L39 output_norm)!
+            const bool can_fuse_next_attn =
+                (HC == 4u) && (L + 1u < hp_.n_layers) && (hooks == nullptr) &&
+                !(skip_ced_decoder && L == (uint32_t) hp_.cand_source_layer) &&
+                (hp_.ple_slot_for((int32_t) (L + 1u)) < 0) && !is_dspark_target_layer(L + 1u);
+            const bool can_fuse_terminal =
+                (HC == 4u) && (L + 1u == hp_.n_layers) && (hooks == nullptr) && eval_is_identity;
+            if (can_fuse_next_attn) {
+                const DevTensor* next_an = find_dense("blk." + std::to_string(L + 1u) + ".attn_norm.weight");
+                if (!next_an) { err = "missing next layer attn_norm.weight"; return false; }
+                launch_mhc_update_collapse_rms_norm(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_,
+                                                    dev_mix_pre_, dev_pre_prev_,
+                                                    reinterpret_cast<const float*>(next_an->ptr),
+                                                    dev_h_norm_, dev_x_in_, cur_tc, D, hp_.rms_eps);
+                attn_norm_prefused = true;
+            } else if (can_fuse_terminal) {
+                const DevTensor* onw = find_dense("output_norm.weight");
+                if (!onw) { err = "missing output_norm.weight"; return false; }
+                launch_mhc_update_collapse_rms_norm(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_,
+                                                    dev_mix_pre_, dev_pre_prev_,
+                                                    reinterpret_cast<const float*>(onw->ptr),
+                                                    dev_exp_x_, dev_x_in_, cur_tc, D, hp_.rms_eps);
+                terminal_norm_prefused = true;
+            } else if (HC == 4u) {
+                launch_mhc_update_residual_and_pre(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_,
+                                                   dev_mix_pre_, dev_pre_prev_, cur_tc, D);
+            } else {
+                launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, cur_tc, D);
+                q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) cur_tc * HC * sizeof(float));
+            }
 
             // Capture Golden Taps 0..6 if hooks active
             if (hooks && hooks->got_taps && hooks->tap_pos_to_idx) {
@@ -2343,13 +2579,15 @@ private:
 
         // ---- (D) Terminal Collapse (P0-5: L39 ffn_mix.pre, NO hc_head!) -> output_norm -> output.weight ----
         const auto t_lm0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, cur_tc, HC, D);
-        if (hooks && hooks->got_taps && hooks->tap_pos_to_idx) {
-            for (uint32_t i = 0; i < cur_tc; ++i) {
-                auto it = hooks->tap_pos_to_idx->find(cur_pos0 + (int32_t) i);
-                if (it == hooks->tap_pos_to_idx->end()) continue;
-                q_->memcpy((*hooks->got_taps)[(size_t) kTap7_Final].data() + it->second * D,
-                           dev_x_in_ + (size_t) i * D, D * sizeof(float)).wait();
+        if (!terminal_norm_prefused) {
+            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, cur_tc, HC, D);
+            if (hooks && hooks->got_taps && hooks->tap_pos_to_idx) {
+                for (uint32_t i = 0; i < cur_tc; ++i) {
+                    auto it = hooks->tap_pos_to_idx->find(cur_pos0 + (int32_t) i);
+                    if (it == hooks->tap_pos_to_idx->end()) continue;
+                    q_->memcpy((*hooks->got_taps)[(size_t) kTap7_Final].data() + it->second * D,
+                               dev_x_in_ + (size_t) i * D, D * sizeof(float)).wait();
+                }
             }
         }
 
@@ -2360,16 +2598,12 @@ private:
             const size_t n_ev = eval_local_pos.size();
             eval_logits_out.resize(n_ev * hp_.vocab_size);
 
-            bool is_identity = (n_ev <= kMicroT);
-            if (is_identity) {
-                for (size_t i = 0; i < n_ev; ++i) {
-                    if (eval_local_pos[i] != (int32_t) i) { is_identity = false; break; }
-                }
-            }
-            if (is_identity) {
+            if (eval_is_identity) {
                 const uint32_t mc = (uint32_t) n_ev;
-                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(onw->ptr),
-                                     dev_exp_x_, mc, D, hp_.rms_eps);
+                if (!terminal_norm_prefused) {
+                    launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(onw->ptr),
+                                         dev_exp_x_, mc, D, hp_.rms_eps);
+                }
                 if (!dense_mm("output.weight", dev_exp_x_, dev_logits_out_, mc, hp_.vocab_size, D,
                               D, hp_.vocab_size, false, /*allow_xmx=*/false, err)) return false;
                 q_->memcpy(eval_logits_out.data(), dev_logits_out_,
@@ -2400,9 +2634,55 @@ private:
         return true;
     }
 
-    /// 3-tier CED Routed Expert execution (Phase DS-3.5: layer-batched GPU L1/L3, AVX-512 pcie_split L2, 4-bank L3 ring).
+    /// Build deterministic per-expert L2 GPU/CPU static partition (invariant across tc=1 & tc<=6 -> 0-ULP lossless!).
+    void build_l2_gpu_partition() {
+        const size_t total = (size_t) meta_.n_layers * meta_.n_expert;
+        l2_gpu_mask_.assign(total, 0u);
+        l2_gpu_assigned_count_ = 0u;
+        l2_cpu_assigned_count_ = 0u;
+        std::vector<std::pair<int32_t, int32_t>> l2_ranked;
+        l2_ranked.reserve(total);
+        for (const auto& [l, e] : meta_.ranked) {
+            if (arena_.locate_tier(l, e) == ExpertTier::L2) l2_ranked.emplace_back(l, e);
+        }
+        if (l2_ranked.empty()) return;
+        const bool allow_gpu_split = !is_integrated_gpu_ && cfg_.l2_gpu_split_ratio > 0.0;
+        const double ratio = allow_gpu_split ? (std::min)(1.0, (std::max)(0.0, cfg_.l2_gpu_split_ratio)) : 0.0;
+        // Top-ranked L2 experts have highest hit rate & multi-token reuse (nt >= 2) -> best PCIe amortization on B70!
+        const size_t n_gpu = (size_t) std::llround((double) l2_ranked.size() * ratio);
+        for (size_t i = 0; i < n_gpu && i < l2_ranked.size(); ++i) {
+            const auto [l, e] = l2_ranked[i];
+            l2_gpu_mask_[(size_t) l * meta_.n_expert + (size_t) e] = 1u;
+        }
+        l2_gpu_assigned_count_ = (uint32_t) n_gpu;
+        l2_cpu_assigned_count_ = (uint32_t) (l2_ranked.size() - n_gpu);
+    }
+
+    /// Parallel multi-threaded memcpy from RO-map L2 views into 4K-aligned Pinned USM staging slabs (DDR5 ~50+ GB/s).
+    void parallel_copy_to_pinned(const uint8_t* const* srcs, uint8_t* const* dsts, size_t count, size_t nbytes) {
+        if (count == 0u || nbytes == 0u) return;
+        constexpr size_t kChunk = 65536u;  // 64 KiB parallel copy stripe
+        const size_t chunks_per_item = (nbytes + kChunk - 1u) / kChunk;
+        const size_t total_chunks = count * chunks_per_item;
+        if (total_chunks <= 4u) {
+            for (size_t i = 0; i < count; ++i) std::memcpy(dsts[i], srcs[i], nbytes);
+            return;
+        }
+        cpu_pool_.parallel_for_range((int) total_chunks, [&](int c0, int c1) {
+            for (int c = c0; c < c1; ++c) {
+                const size_t idx = (size_t) c / chunks_per_item;
+                const size_t blk = (size_t) c - idx * chunks_per_item;
+                const size_t off = blk * kChunk;
+                const size_t len = (std::min)(kChunk, nbytes - off);
+                std::memcpy(dsts[idx] + off, srcs[idx] + off, len);
+            }
+        });
+    }
+
+    /// 3-tier CED Routed Expert execution (Phase DS-3.6: 4K-Pinned L3 DMA, Hybrid B70/Zen5 L2, Batched GPU L1/L2/L3).
     bool run_moe_layer_3tier(uint32_t L, uint32_t tc, const int32_t* h_rids,
-                             const float* h_rwts, bool has_hooks, std::string& err) {
+                             const float* h_rwts, const float* dev_x_norm, const float* h_x_norm,
+                             bool has_hooks, std::string& err) {
         const uint32_t D = hp_.d_model;
         const uint32_t d_ff = hp_.d_ff;
         const auto& lm = meta_.layers[L];
@@ -2412,8 +2692,8 @@ private:
         const size_t down_off = 2u * up_off;
 
         // ---- Fast path: Decode (tc == 1) & DSpark verify window (tc <= 6, max anchor + 5 drafts) ----
-        // Layer-batched 3-kernel GPU execution for L1 & L3 (zero per-expert submit storm, zero defensive q_->wait()!),
-        // overlapped with Zen 5 AVX-512 pcie_split L2 and 4-bank ring-buffered Dual-NVMe L3 prefetch.
+        // Strict deterministic reduction order: Shared -> L1 (asc) -> L2_GPU (asc) -> L3 (asc) -> L2_CPU (asc).
+        // Because L2_GPU vs L2_CPU partition depends ONLY on (L, e) (never on tc/nt), tc=1 and tc<=6 are 0-ULP bit-exact!
         if (tc <= 6u) {
             struct SmallExpGroup {
                 int32_t e = 0;
@@ -2422,14 +2702,20 @@ private:
                 float twts[8]{};
                 uint32_t nt = 0;
             };
+            const bool can_cpu_l2 = cfg_.enable_pcie_split && h_x_norm != nullptr &&
+                                    archi_own::ds4_cpu::ds4_cpu_expert_type_supported(lm.gu_type) &&
+                                    archi_own::ds4_cpu::ds4_cpu_expert_type_supported(lm.d_type);
+
             std::vector<SmallExpGroup> l1_groups;
-            std::vector<SmallExpGroup> l2_groups;
+            std::vector<SmallExpGroup> l2_gpu_groups;
+            std::vector<SmallExpGroup> l2_cpu_groups;
             std::vector<SmallExpGroup> l3_groups;
             l1_groups.reserve((size_t) tc * hp_.expert_used);
-            l2_groups.reserve((size_t) tc * hp_.expert_used);
+            l2_gpu_groups.reserve((size_t) tc * hp_.expert_used);
+            l2_cpu_groups.reserve((size_t) tc * hp_.expert_used);
             l3_groups.reserve((size_t) tc * hp_.expert_used);
 
-            int16_t exp_bucket[512];
+            int16_t exp_bucket[512];  // 0=L1, 1=L2_GPU, 2=L2_CPU, 3=L3
             int16_t exp_slot[512];
             const uint32_t n_exp_cap = (hp_.n_expert <= 512u) ? hp_.n_expert : 512u;
             std::memset(exp_bucket, -1, n_exp_cap * sizeof(int16_t));
@@ -2441,7 +2727,8 @@ private:
                     if (e < 0 || (uint32_t) e >= n_exp_cap) continue;
                     int16_t bkt = exp_bucket[e];
                     if (bkt < 0) {
-                        uint8_t* l1p = (!l1_dev_ptrs_.empty()) ? l1_dev_ptrs_[(size_t) L * meta_.n_expert + (size_t) e] : nullptr;
+                        const size_t ge_idx = (size_t) L * meta_.n_expert + (size_t) e;
+                        uint8_t* l1p = (!l1_dev_ptrs_.empty()) ? l1_dev_ptrs_[ge_idx] : nullptr;
                         if (l1p != nullptr) {
                             bkt = 0;
                             exp_bucket[e] = 0;
@@ -2451,15 +2738,26 @@ private:
                             g.l1_ptr = l1p;
                             l1_groups.push_back(g);
                         } else if (arena_.locate_tier((int32_t) L, e) == ExpertTier::L2) {
-                            bkt = 1;
-                            exp_bucket[e] = 1;
-                            exp_slot[e] = (int16_t) l2_groups.size();
-                            SmallExpGroup g{};
-                            g.e = e;
-                            l2_groups.push_back(g);
+                            const bool to_gpu = !can_cpu_l2 ||
+                                                (ge_idx < l2_gpu_mask_.size() && l2_gpu_mask_[ge_idx] != 0u);
+                            if (to_gpu) {
+                                bkt = 1;
+                                exp_bucket[e] = 1;
+                                exp_slot[e] = (int16_t) l2_gpu_groups.size();
+                                SmallExpGroup g{};
+                                g.e = e;
+                                l2_gpu_groups.push_back(g);
+                            } else {
+                                bkt = 2;
+                                exp_bucket[e] = 2;
+                                exp_slot[e] = (int16_t) l2_cpu_groups.size();
+                                SmallExpGroup g{};
+                                g.e = e;
+                                l2_cpu_groups.push_back(g);
+                            }
                         } else {
-                            bkt = 2;
-                            exp_bucket[e] = 2;
+                            bkt = 3;
+                            exp_bucket[e] = 3;
                             exp_slot[e] = (int16_t) l3_groups.size();
                             SmallExpGroup g{};
                             g.e = e;
@@ -2467,7 +2765,8 @@ private:
                         }
                     }
                     SmallExpGroup& grp = (bkt == 0) ? l1_groups[(size_t) exp_slot[e]]
-                                       : (bkt == 1) ? l2_groups[(size_t) exp_slot[e]]
+                                       : (bkt == 1) ? l2_gpu_groups[(size_t) exp_slot[e]]
+                                       : (bkt == 2) ? l2_cpu_groups[(size_t) exp_slot[e]]
                                                     : l3_groups[(size_t) exp_slot[e]];
                     if (grp.nt < 8u) {
                         grp.tids[grp.nt] = (int32_t) t;
@@ -2475,14 +2774,15 @@ private:
                         ++grp.nt;
                     }
                     if (bkt == 0) ++l1_hits_;
-                    else if (bkt == 1) ++l2_hits_;
+                    else if (bkt == 1 || bkt == 2) ++l2_hits_;
                     else ++l3_hits_;
                 }
             }
             // Sort ALL tiers in ascending expert ID (= ascending LBA) order -> strict 0-ULP OFF vs ON determinism!
             auto by_exp_asc = [](const SmallExpGroup& a, const SmallExpGroup& b) { return a.e < b.e; };
             if (l1_groups.size() > 1u) std::sort(l1_groups.begin(), l1_groups.end(), by_exp_asc);
-            if (l2_groups.size() > 1u) std::sort(l2_groups.begin(), l2_groups.end(), by_exp_asc);
+            if (l2_gpu_groups.size() > 1u) std::sort(l2_gpu_groups.begin(), l2_gpu_groups.end(), by_exp_asc);
+            if (l2_cpu_groups.size() > 1u) std::sort(l2_cpu_groups.begin(), l2_cpu_groups.end(), by_exp_asc);
             if (l3_groups.size() > 1u) std::sort(l3_groups.begin(), l3_groups.end(), by_exp_asc);
 
             // Fallback per-expert helper (only used for non-standard types outside DS4's 7 quantized formats).
@@ -2492,7 +2792,7 @@ private:
                 const uint8_t* wd = dev_blob + down_off;
                 if (g.nt == 1u) {
                     const uint32_t tid = (uint32_t) g.tids[0];
-                    const float* xin = dev_h_norm_ + (size_t) tid * D;
+                    const float* xin = dev_x_norm + (size_t) tid * D;
                     launch_ds4_matmul(*q_, wg, gu_rb, lm.gu_type, xin, dev_exp_gate_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
                     launch_ds4_matmul(*q_, wu, gu_rb, lm.gu_type, xin, dev_exp_up_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
                     launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, d_ff, hp_.swiglu_clamp);
@@ -2504,7 +2804,7 @@ private:
                     std::memcpy(h_pin_pre_twts_, g.twts, g.nt * sizeof(float));
                     q_->memcpy(dev_exp_tok_ids_, h_pin_pre_tids_, g.nt * sizeof(int32_t));
                     pre_meta_ev_ = q_->memcpy(dev_exp_tok_wts_, h_pin_pre_twts_, g.nt * sizeof(float));
-                    launch_gather_rows(*q_, dev_h_norm_, dev_exp_tok_ids_, dev_exp_x_, g.nt, D);
+                    launch_gather_rows(*q_, dev_x_norm, dev_exp_tok_ids_, dev_exp_x_, g.nt, D);
                     launch_ds4_matmul(*q_, wg, gu_rb, lm.gu_type, dev_exp_x_, dev_exp_gate_, g.nt, d_ff, D, D, d_ff, false, nullptr, false);
                     launch_ds4_matmul(*q_, wu, gu_rb, lm.gu_type, dev_exp_x_, dev_exp_up_, g.nt, d_ff, D, D, d_ff, false, nullptr, false);
                     launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) g.nt * d_ff, hp_.swiglu_clamp);
@@ -2547,11 +2847,59 @@ private:
                         ++pos;
                     }
                     task_ring_ev_[rslot] = q_->memcpy(d_dst, h_dst, (size_t) n_tasks * sizeof(Ds4ExpertTaskDesc));
-                    launch_batched_experts_f32(*q_, d_dst, n_tasks, max_nt, tc, dev_h_norm_,
+                    launch_batched_experts_f32(*q_, d_dst, n_tasks, max_nt, tc, dev_x_norm,
                                                dev_batched_act_, dev_batched_out_, dev_sub_out_,
                                                D, d_ff, lm.gu_type, gu_rb, up_off, lm.d_type, d_rb, down_off,
                                                hp_.swiglu_clamp);
                 }
+            };
+
+            const size_t bank_cap = (size_t) kL3BankSlots;
+            auto submit_l2_gpu_groups = [&](const std::vector<SmallExpGroup>& grps) -> bool {
+                for (size_t i = 0; i < grps.size(); i += bank_cap) {
+                    const size_t nb = (std::min)(bank_cap, grps.size() - i);
+                    const uint32_t pbank = l2_pin_cursor_ % kL2PinBanks;
+                    ++l2_pin_cursor_;
+                    l2_pin_dma_ev_[pbank].wait();
+                    const size_t pbase = (size_t) pbank * bank_cap;
+
+                    std::vector<Ds4ArenaSource::L2View> views;
+                    views.reserve(nb);
+                    const uint8_t* cp_srcs[kL3BankSlots];
+                    uint8_t* cp_dsts[kL3BankSlots];
+                    size_t n_cp = 0u;
+                    for (size_t k = 0; k < nb; ++k) {
+                        uint8_t* pin_dst = l2_pin_slabs_[pbase + k];
+                        auto view = arena_.acquire_l2_view((int32_t) L, grps[i + k].e);
+                        if (view) {
+                            cp_srcs[n_cp] = view.data();
+                            cp_dsts[n_cp] = pin_dst;
+                            ++n_cp;
+                            views.push_back(std::move(view));
+                        } else {
+                            // Stage-1 yielded L2 slot -> read directly from Dual-NVMe into 4K-aligned Pinned slab!
+                            if (!arena_.read_expert_host((int32_t) L, grps[i + k].e, pin_dst)) {
+                                err = "Ds4Engine: L2-GPU->L3 fallback failed";
+                                return false;
+                            }
+                        }
+                    }
+                    if (n_cp > 0u) {
+                        parallel_copy_to_pinned(cp_srcs, cp_dsts, n_cp, lm.blob_bytes);
+                    }
+                    views.clear();  // RO views released immediately; async PCIe DMA reads from Pinned USM only!
+
+                    const uint8_t* stage_blobs[kL3BankSlots];
+                    sycl::event last_dma{};
+                    for (size_t k = 0; k < nb; ++k) {
+                        uint8_t* dst = dev_exp_stage_ + k * max_expert_stride_;
+                        stage_blobs[k] = dst;
+                        last_dma = q_->memcpy(dst, l2_pin_slabs_[pbase + k], lm.blob_bytes);
+                    }
+                    l2_pin_dma_ev_[pbank] = last_dma;
+                    launch_small_batch(grps.data() + i, stage_blobs, nb);
+                }
+                return true;
             };
 
             // 1. Launch ALL L1 VRAM experts asynchronously in 1 batched 3-kernel submission!
@@ -2572,8 +2920,7 @@ private:
                 prof_l1_submit_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l1s0).count();
             }
 
-            // 2. Simultaneously while GPU computes L1 experts, submit Bank-0 L3 Dual-NVMe batch using 4-bank ring!
-            const size_t bank_cap = (size_t) kL3BankSlots;
+            // 2. Simultaneously while GPU computes L1 experts, submit Bank-0 L3 Dual-NVMe batch into 4K Pinned USM!
             const size_t first_l3_nb = (std::min)(l3_groups.size(), bank_cap);
             uint64_t l3_ticket = 0;
             uint32_t first_bank = 0u;
@@ -2581,7 +2928,7 @@ private:
             auto submit_l3_bank = [&](size_t start_idx, size_t count, uint32_t& out_bank, uint64_t& out_ticket) -> bool {
                 out_bank = l3_bank_cursor_ % kL3HostBanks;
                 ++l3_bank_cursor_;
-                l3_bank_dma_ev_[out_bank].wait();  // ensure prior layer's H2D from this host bank finished
+                l3_bank_dma_ev_[out_bank].wait();  // ensure prior layer's H2D from this Pinned bank finished
                 l3_reqs.clear();
                 l3_reqs.reserve(count);
                 const size_t slab_base = (size_t) out_bank * bank_cap;
@@ -2606,23 +2953,28 @@ private:
                 }
             }
 
-            // 3. Simultaneously while GPU runs L1 AND NVMe streams L3, run ALL L2 experts on Zen 5 AVX-512 pcie_split!
-            // Batched 2-dispatch parallelization across ALL active L2 experts (2 lock-free spin dispatches/layer instead of 2*M!),
-            // with strict ascending expert-ID accumulation for 0-ULP DSpark OFF vs ON determinism!
+            // 3. Submit L2-GPU partition via multi-threaded copy -> Pinned USM -> async PCIe H2D -> Batched GPU!
+            //    Its PCIe H2D DMA + B70 GPU execution runs 100% in parallel with step 4 (L2-CPU Zen 5 AVX-512)!
+            if (!l2_gpu_groups.empty()) {
+                const auto t_l2g0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                if (!submit_l2_gpu_groups(l2_gpu_groups)) return false;
+                if (prof_active_) {
+                    prof_l2_gpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l2g0).count();
+                }
+            }
+
+            // 4. Simultaneously while GPU runs L1 + L2-GPU AND NVMe streams L3, run L2-CPU partition on Zen 5 AVX-512!
             const auto t_l2c0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const bool use_cpu_l2 = cfg_.enable_pcie_split && !l2_groups.empty() &&
-                                    archi_own::ds4_cpu::ds4_cpu_expert_type_supported(lm.gu_type) &&
-                                    archi_own::ds4_cpu::ds4_cpu_expert_type_supported(lm.d_type);
             bool has_cpu_acc = false;
             uint32_t cpu_acc_slot = 0u;
             std::vector<SmallExpGroup> l2_fallback_gpu;
-            if (use_cpu_l2) {
+            if (!l2_cpu_groups.empty()) {
                 const size_t x_blk = D / 256u;
                 const size_t g_blk = d_ff / 256u;
                 if (l2_x_q8k_.size() < (size_t) tc * x_blk) l2_x_q8k_.resize((size_t) tc * x_blk);
                 for (uint32_t t = 0; t < tc; ++t) {
                     own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K,
-                                                 h_pin_decode_x_ + (size_t) t * D,
+                                                 h_x_norm + (size_t) t * D,
                                                  l2_x_q8k_.data() + (size_t) t * x_blk, (int64_t) D);
                 }
                 cpu_acc_slot = cpu_acc_cursor_ % kCpuAccRingSlots;
@@ -2643,10 +2995,10 @@ private:
                 };
                 std::vector<Ds4ArenaSource::L2View> views;
                 std::vector<L2BatchItem> items;
-                views.reserve(l2_groups.size());
-                items.reserve(l2_groups.size());
+                views.reserve(l2_cpu_groups.size());
+                items.reserve(l2_cpu_groups.size());
                 uint32_t total_hits = 0u;
-                for (const auto& grp : l2_groups) {
+                for (const auto& grp : l2_cpu_groups) {
                     auto view = arena_.acquire_l2_view((int32_t) L, grp.e);
                     if (!view) {
                         l2_fallback_gpu.push_back(grp);
@@ -2676,7 +3028,6 @@ private:
                         }
                     }
                     const int n_items = (int) items.size();
-                    // Dispatch 1: Gate + Up + Asymmetric SwiGLU across ALL L2 experts in a single parallel_for!
                     cpu_pool_.parallel_for_range(n_items * (int) d_ff, [&](int flat0, int flat1) {
                         int p = flat0;
                         while (p < flat1) {
@@ -2690,7 +3041,6 @@ private:
                             p += take;
                         }
                     });
-                    // Quantize all Gate*Up outputs to Q8_K (parallel when >= 4 hits, inline otherwise)
                     if (total_hits >= 4u) {
                         cpu_pool_.parallel_for_range((int) total_hits, [&](int h0, int h1) {
                             for (int h = h0; h < h1; ++h) {
@@ -2706,7 +3056,6 @@ private:
                                                          l2_g_q8k_.data() + (size_t) h * g_blk, (int64_t) d_ff);
                         }
                     }
-                    // Dispatch 2: Down projection across ALL L2 experts in a single parallel_for!
                     cpu_pool_.parallel_for_range(n_items * (int) D, [&](int flat0, int flat1) {
                         int p = flat0;
                         while (p < flat1) {
@@ -2730,14 +3079,12 @@ private:
                         }
                     }
                 }
-            } else if (!l2_groups.empty()) {
-                l2_fallback_gpu = l2_groups;
             }
             if (prof_active_) {
                 prof_l2_cpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l2c0).count();
             }
 
-            // 4. 4-bank ring-buffered L3 streaming + batched GPU launch (zero inter-bank & end-of-layer q_->wait()!).
+            // 5. 4-bank ring-buffered 4K-Pinned L3 streaming + batched GPU launch (zero bounce DMA!).
             if (first_l3_nb > 0u) {
                 size_t done = 0u;
                 size_t cur_nb = first_l3_nb;
@@ -2783,44 +3130,14 @@ private:
                 }
             }
 
-            // 5. Async Pinned USM merge of Zen 5 CPU L2 accumulation (zero end-of-layer q_->wait()!).
+            // 6. Async Pinned USM merge of Zen 5 CPU L2 accumulation (strict deterministic tail add!).
             if (has_cpu_acc) {
                 const float* cpu_acc_ptr = h_pin_cpu_acc_ + (size_t) cpu_acc_slot * 8u * D;
                 cpu_acc_ev_[cpu_acc_slot] = q_->memcpy(dev_exp_out_, cpu_acc_ptr, (size_t) tc * D * sizeof(float));
                 launch_add_inplace(*q_, dev_sub_out_, dev_exp_out_, (size_t) tc * D, 1.0f);
             }
             if (!l2_fallback_gpu.empty()) {
-                for (size_t i = 0; i < l2_fallback_gpu.size(); i += bank_cap) {
-                    const size_t nb = (std::min)(bank_cap, l2_fallback_gpu.size() - i);
-                    std::vector<Ds4ArenaSource::L2View> views;
-                    views.reserve(nb);
-                    const uint8_t* stage_blobs[kL3BankSlots];
-                    sycl::event last_dma{};
-                    uint32_t fb_bank = l3_bank_cursor_ % kL3HostBanks;
-                    ++l3_bank_cursor_;
-                    l3_bank_dma_ev_[fb_bank].wait();
-                    bool used_host_slab = false;
-                    for (size_t k = 0; k < nb; ++k) {
-                        uint8_t* dst = dev_exp_stage_ + k * max_expert_stride_;
-                        stage_blobs[k] = dst;
-                        auto view = arena_.acquire_l2_view((int32_t) L, l2_fallback_gpu[i + k].e);
-                        if (view) {
-                            last_dma = q_->memcpy(dst, view.data(), lm.blob_bytes);
-                            views.push_back(std::move(view));
-                        } else {
-                            uint8_t* hs = l3_host_slabs_[(size_t) fb_bank * bank_cap + k];
-                            if (!arena_.read_expert_host((int32_t) L, l2_fallback_gpu[i + k].e, hs)) {
-                                err = "Ds4Engine: L2->L3 fallback failed";
-                                return false;
-                            }
-                            last_dma = q_->memcpy(dst, hs, lm.blob_bytes);
-                            used_host_slab = true;
-                        }
-                    }
-                    if (used_host_slab) l3_bank_dma_ev_[fb_bank] = last_dma;
-                    launch_small_batch(l2_fallback_gpu.data() + i, stage_blobs, nb);
-                    if (!views.empty()) last_dma.wait();  // only wait for H2D DMA before releasing L2Views
-                }
+                if (!submit_l2_gpu_groups(l2_fallback_gpu)) return false;
             }
             return true;
         }
@@ -3007,18 +3324,21 @@ private:
             }
         }
 
-        // Multi-slot double-buffered async PCIe staging for L2 GPU experts (no per-expert q_->wait() stall!).
+        // Phase DS-3.6: 3-bank Pinned USM ring + multi-threaded memcpy for Prefill L2 GPU experts (true async PCIe DMA!).
         if (!l2_gpu_exps.empty()) {
-            std::vector<Ds4ArenaSource::L2View> prev_views;
-            sycl::event prev_dma{};
-            bool has_prev_dma = false;
             for (size_t bi = 0; bi < l2_gpu_exps.size(); bi += bank_cap) {
                 const size_t nb = (std::min)(bank_cap, l2_gpu_exps.size() - bi);
-                std::vector<Ds4ArenaSource::L2View> cur_views;
-                cur_views.reserve(nb);
-                sycl::event last_dma{};
-                bool any_dma = false;
-                uint32_t slot = 0u;
+                const uint32_t pbank = l2_pin_cursor_ % kL2PinBanks;
+                ++l2_pin_cursor_;
+                l2_pin_dma_ev_[pbank].wait();
+                const size_t pbase = (size_t) pbank * bank_cap;
+
+                std::vector<Ds4ArenaSource::L2View> views;
+                views.reserve(nb);
+                const uint8_t* cp_srcs[kL3BankSlots];
+                uint8_t* cp_dsts[kL3BankSlots];
+                uint32_t active_exps[kL3BankSlots];
+                size_t n_ok = 0u;
                 for (size_t k = 0; k < nb; ++k) {
                     const uint32_t e = l2_gpu_exps[bi + k];
                     auto view = arena_.acquire_l2_view((int32_t) L, (int32_t) e);
@@ -3027,27 +3347,23 @@ private:
                         continue;
                     }
                     l2_hits_ += exp_tids[e].size();
-                    uint8_t* dst_stage = dev_exp_stage_ + (size_t) slot * max_expert_stride_;
-                    ++slot;
-                    last_dma = q_->memcpy(dst_stage, view.data(), lm.blob_bytes);
-                    any_dma = true;
-                    run_gpu_expert_batch(dst_stage, e);
-                    cur_views.push_back(std::move(view));
+                    cp_srcs[n_ok] = view.data();
+                    cp_dsts[n_ok] = l2_pin_slabs_[pbase + n_ok];
+                    active_exps[n_ok] = e;
+                    ++n_ok;
+                    views.push_back(std::move(view));
                 }
-                if (has_prev_dma) {
-                    prev_dma.wait();  // drain only previous batch's H2D DMA before releasing its L2Views
-                    prev_views.clear();
-                    has_prev_dma = false;
+                if (n_ok > 0u) {
+                    parallel_copy_to_pinned(cp_srcs, cp_dsts, n_ok, lm.blob_bytes);
+                    views.clear();
+                    sycl::event last_dma{};
+                    for (size_t k = 0; k < n_ok; ++k) {
+                        uint8_t* dst_stage = dev_exp_stage_ + k * max_expert_stride_;
+                        last_dma = q_->memcpy(dst_stage, l2_pin_slabs_[pbase + k], lm.blob_bytes);
+                        run_gpu_expert_batch(dst_stage, active_exps[k]);
+                    }
+                    l2_pin_dma_ev_[pbank] = last_dma;
                 }
-                if (any_dma) {
-                    prev_views = std::move(cur_views);
-                    prev_dma = last_dma;
-                    has_prev_dma = true;
-                }
-            }
-            if (has_prev_dma) {
-                prev_dma.wait();
-                prev_views.clear();
             }
         }
 
@@ -3102,6 +3418,7 @@ private:
 
     static constexpr uint32_t kL3BankSlots = 8u;
     static constexpr uint32_t kL3HostBanks = 4u;
+    static constexpr uint32_t kL2PinBanks = 3u;
     static constexpr uint32_t kMaxWinRollback = 8u;
     static constexpr uint32_t kTaskRingSlots = 64u;
     static constexpr uint32_t kMaxBatchTasks = 48u;
@@ -3131,6 +3448,10 @@ private:
     std::vector<uint8_t*> l1_vram_slabs_;
     std::vector<uint8_t*> l1_dev_ptrs_;
     std::vector<uint8_t*> l3_host_slabs_;
+    std::vector<uint8_t*> l2_pin_slabs_;
+    std::vector<uint8_t> l2_gpu_mask_;
+    uint32_t l2_gpu_assigned_count_ = 0;
+    uint32_t l2_cpu_assigned_count_ = 0;
     uint32_t max_expert_stride_ = 4096u;
 
     uint64_t dense_vram_bytes_ = 0;
@@ -3207,10 +3528,22 @@ private:
     float* h_pin_pre_ = nullptr;
     uint8_t* h_pin_is_dead_ = nullptr;
     uint8_t* h_pin_eng_raw_ = nullptr;
+    uint8_t* dev_d2h_slab_ = nullptr;
+    uint8_t* h_pin_d2h_slab_ = nullptr;
+    int32_t* dev_d2h_rids_ = nullptr;
+    float* dev_d2h_rwts_ = nullptr;
+    float* dev_d2h_hnorm_ = nullptr;
+    int32_t* h_pin_d2h_rids_ = nullptr;
+    float* h_pin_d2h_rwts_ = nullptr;
+    float* h_pin_d2h_hnorm_ = nullptr;
+    size_t d2h_off_rwts_ = 0;
+    size_t d2h_off_hnorm_ = 0;
+    size_t d2h_slab_bytes_ = 0;
     std::array<sycl::event, kTaskRingSlots> task_ring_ev_{};
     std::array<sycl::event, kCpuAccRingSlots> cpu_acc_ev_{};
     std::array<sycl::event, 2> eng_dma_ev_{};
     std::array<sycl::event, kL3HostBanks> l3_bank_dma_ev_{};
+    std::array<sycl::event, kL2PinBanks> l2_pin_dma_ev_{};
     sycl::event embed_dma_ev_{};
     sycl::event pre_meta_ev_{};
     sycl::event pre_cpu_ev_{};
@@ -3218,6 +3551,7 @@ private:
     uint32_t cpu_acc_cursor_ = 0;
     uint32_t eng_ring_cursor_ = 0;
     uint32_t l3_bank_cursor_ = 0;
+    uint32_t l2_pin_cursor_ = 0;
     uint32_t dspark_feat_cap_ = 0;
     uint32_t dspark_feat_slots_ = 0;
     int32_t last_dspark_feat_pos0_ = 0;
@@ -3234,6 +3568,7 @@ private:
     double prof_engram_ms_ = 0.0;
     double prof_gpu_layer_ms_ = 0.0;
     double prof_l1_submit_ms_ = 0.0;
+    double prof_l2_gpu_ms_ = 0.0;
     double prof_l2_cpu_ms_ = 0.0;
     double prof_l3_nvme_wait_ms_ = 0.0;
     double prof_l3_submit_ms_ = 0.0;

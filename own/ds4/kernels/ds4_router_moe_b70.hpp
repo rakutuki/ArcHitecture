@@ -809,6 +809,250 @@ struct GroupedQ6KSplitKKernel {
 };
 
 // =================================================================================================
+// Phase DS-3.6: Fused Shared Expert Gate + Up + Asymmetric SwiGLU Split-K (P=4) Kernels
+// (3 launches -> 1 launch/layer; reads X once from Xe2 L1 cache; strict 0-ULP T=1 vs T<=6!)
+// =================================================================================================
+
+template <int NC>
+struct FusedGateUpSwigluQ80SplitKKernel {
+    const uint8_t* Wg;
+    const uint8_t* Wu;
+    size_t row_bytes;
+    const float* X;
+    float* Y;
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    float clamp_val;
+    sycl::local_accessor<float, 1> sm_red;  // [2 * NC * kSplitP]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        auto sg = it.get_sub_group();
+        const uint32_t r = (uint32_t) it.get_group(0);
+        if (r >= N) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();  // 0..3
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
+        const uint32_t blk_in = lane >> 2;
+        const uint32_t q4 = lane & 3u;
+
+        const auto* blks_g = reinterpret_cast<const own::iq_ggml::block_q8_0*>(Wg + (size_t) r * row_bytes);
+        const auto* blks_u = reinterpret_cast<const own::iq_ggml::block_q8_0*>(Wu + (size_t) r * row_bytes);
+        const uint32_t nb = K / 32u;
+        float g_acc[NC];
+        float u_acc[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            g_acc[c] = 0.0f;
+            u_acc[c] = 0.0f;
+        }
+
+        for (uint32_t b = part * 4u + blk_in; b < nb; b += kSplitP * 4u) {
+            const size_t k0 = (size_t) b * 32u + q4 * 8u;
+            const auto& bg = blks_g[b];
+            q80_dot8_f32<NC>(bg.qs + q4 * 8u, (float) bg.d, X, k0, x_stride, g_acc);
+            const auto& bu = blks_u[b];
+            q80_dot8_f32<NC>(bu.qs + q4 * 8u, (float) bu.d, X, k0, x_stride, u_acc);
+        }
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float gs = sycl::reduce_over_group(sg, g_acc[c], sycl::plus<float>());
+            const float us = sycl::reduce_over_group(sg, u_acc[c], sycl::plus<float>());
+            if (lane == 0u) {
+                sm_red[(size_t) c * 4u + part] = gs;
+                sm_red[(size_t) (NC + c) * 4u + part] = us;
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        if (part == 0u && lane == 0u) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const size_t gi = (size_t) c * 4u;
+                const size_t ui = (size_t) (NC + c) * 4u;
+                float g = sm_red[gi + 0] + sm_red[gi + 1] + sm_red[gi + 2] + sm_red[gi + 3];
+                float u = sm_red[ui + 0] + sm_red[ui + 1] + sm_red[ui + 2] + sm_red[ui + 3];
+                if (g > clamp_val) g = clamp_val;
+                if (u > clamp_val) u = clamp_val;
+                if (u < -clamp_val) u = -clamp_val;
+                Y[(size_t) c * y_stride + r] = (g / (1.0f + sycl::exp(-g))) * u;
+            }
+        }
+    }
+};
+
+template <int TYPE, int NC>
+struct FusedGateUpSwigluQuantSplitKKernel {
+    const uint8_t* Wg;
+    const uint8_t* Wu;
+    size_t row_bytes;
+    const float* X;
+    float* Y;
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    float clamp_val;
+    sycl::local_accessor<float, 1> sm_red;  // [2 * NC * kSplitP]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        auto sg = it.get_sub_group();
+        const uint32_t r = (uint32_t) it.get_group(0);
+        if (r >= N) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();  // 0..3
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
+
+        const uint8_t* wgr = Wg + (size_t) r * row_bytes;
+        const uint8_t* wur = Wu + (size_t) r * row_bytes;
+        const int64_t nsb = (int64_t) (K / 256u);
+        float g_acc[NC];
+        float u_acc[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            g_acc[c] = 0.0f;
+            u_acc[c] = 0.0f;
+        }
+
+        for (int64_t sb = (int64_t) part; sb < nsb; sb += (int64_t) kSplitP) {
+            const size_t base = (size_t) sb * 256u;
+            const DotAccumDirect<NC> g_dot{X, base, x_stride, g_acc};
+            dq_one_ds4<TYPE>(wgr, sb, g_dot, (int) lane);
+            dq_one_ds4<TYPE>(wgr, sb, g_dot, (int) (lane + 16u));
+
+            const DotAccumDirect<NC> u_dot{X, base, x_stride, u_acc};
+            dq_one_ds4<TYPE>(wur, sb, u_dot, (int) lane);
+            dq_one_ds4<TYPE>(wur, sb, u_dot, (int) (lane + 16u));
+        }
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float gs = sycl::reduce_over_group(sg, g_acc[c], sycl::plus<float>());
+            const float us = sycl::reduce_over_group(sg, u_acc[c], sycl::plus<float>());
+            if (lane == 0u) {
+                sm_red[(size_t) c * 4u + part] = gs;
+                sm_red[(size_t) (NC + c) * 4u + part] = us;
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        if (part == 0u && lane == 0u) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const size_t gi = (size_t) c * 4u;
+                const size_t ui = (size_t) (NC + c) * 4u;
+                float g = sm_red[gi + 0] + sm_red[gi + 1] + sm_red[gi + 2] + sm_red[gi + 3];
+                float u = sm_red[ui + 0] + sm_red[ui + 1] + sm_red[ui + 2] + sm_red[ui + 3];
+                if (g > clamp_val) g = clamp_val;
+                if (u > clamp_val) u = clamp_val;
+                if (u < -clamp_val) u = -clamp_val;
+                Y[(size_t) c * y_stride + r] = (g / (1.0f + sycl::exp(-g))) * u;
+            }
+        }
+    }
+};
+
+template <int NC, int DENSE_TY>
+struct FusedGateUpSwigluDenseSplitKKernel {
+    const void* Wg;
+    const void* Wu;
+    const float* X;
+    float* Y;
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    float clamp_val;
+    sycl::local_accessor<float, 1> sm_red;  // [2 * NC * kSplitP]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        auto sg = it.get_sub_group();
+        const uint32_t r = (uint32_t) it.get_group(0);
+        if (r >= N) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();  // 0..3
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
+        const uint32_t lid = part * 16u + lane;
+
+        float g_acc[NC];
+        float u_acc[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            g_acc[c] = 0.0f;
+            u_acc[c] = 0.0f;
+        }
+
+        if constexpr (DENSE_TY == 0) {
+            const float* wgr = reinterpret_cast<const float*>(Wg) + (size_t) r * K;
+            const float* wur = reinterpret_cast<const float*>(Wu) + (size_t) r * K;
+            for (uint32_t k = lid; k < K; k += 64u) {
+                const float wg_v = wgr[k];
+                const float wu_v = wur[k];
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const float xv = X[(size_t) c * x_stride + k];
+                    g_acc[c] = sycl::fma(wg_v, xv, g_acc[c]);
+                    u_acc[c] = sycl::fma(wu_v, xv, u_acc[c]);
+                }
+            }
+        } else if constexpr (DENSE_TY == 1) {
+            const sycl::half* wgr = reinterpret_cast<const sycl::half*>(Wg) + (size_t) r * K;
+            const sycl::half* wur = reinterpret_cast<const sycl::half*>(Wu) + (size_t) r * K;
+            for (uint32_t k = lid; k < K; k += 64u) {
+                const float wg_v = (float) wgr[k];
+                const float wu_v = (float) wur[k];
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const float xv = X[(size_t) c * x_stride + k];
+                    g_acc[c] = sycl::fma(wg_v, xv, g_acc[c]);
+                    u_acc[c] = sycl::fma(wu_v, xv, u_acc[c]);
+                }
+            }
+        } else {
+            const uint16_t* wgr = reinterpret_cast<const uint16_t*>(Wg) + (size_t) r * K;
+            const uint16_t* wur = reinterpret_cast<const uint16_t*>(Wu) + (size_t) r * K;
+            for (uint32_t k = lid; k < K; k += 64u) {
+                const float wg_v = sycl::bit_cast<float>((uint32_t) wgr[k] << 16);
+                const float wu_v = sycl::bit_cast<float>((uint32_t) wur[k] << 16);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const float xv = X[(size_t) c * x_stride + k];
+                    g_acc[c] = sycl::fma(wg_v, xv, g_acc[c]);
+                    u_acc[c] = sycl::fma(wu_v, xv, u_acc[c]);
+                }
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float gs = sycl::reduce_over_group(sg, g_acc[c], sycl::plus<float>());
+            const float us = sycl::reduce_over_group(sg, u_acc[c], sycl::plus<float>());
+            if (lane == 0u) {
+                sm_red[(size_t) c * 4u + part] = gs;
+                sm_red[(size_t) (NC + c) * 4u + part] = us;
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        if (part == 0u && lane == 0u) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const size_t gi = (size_t) c * 4u;
+                const size_t ui = (size_t) (NC + c) * 4u;
+                float g = sm_red[gi + 0] + sm_red[gi + 1] + sm_red[gi + 2] + sm_red[gi + 3];
+                float u = sm_red[ui + 0] + sm_red[ui + 1] + sm_red[ui + 2] + sm_red[ui + 3];
+                if (g > clamp_val) g = clamp_val;
+                if (u > clamp_val) u = clamp_val;
+                if (u < -clamp_val) u = -clamp_val;
+                Y[(size_t) c * y_stride + r] = (g / (1.0f + sycl::exp(-g))) * u;
+            }
+        }
+    }
+};
+
+// =================================================================================================
 // Zero-barrier Split-K (P=4) Layer-Batched Multi-Expert MoE Kernels (strict 0-ULP determinism!)
 // =================================================================================================
 
@@ -1216,6 +1460,76 @@ inline bool dispatch_batched_down(sycl::queue& q, int32_t d_type, const Ds4Exper
     }
 }
 
+template <int TYPE, int NC>
+inline void submit_fused_gu_quant(sycl::queue& q, const uint8_t* Wg, const uint8_t* Wu, size_t row_bytes,
+                                  const float* X, float* Y, uint32_t N, uint32_t K,
+                                  uint32_t x_stride, uint32_t y_stride, float clamp_val) {
+    const size_t wg = 16u * kSplitP;
+    const size_t gs = (size_t) N * wg;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm_red(2u * (size_t) NC * kSplitP, h);
+        h.parallel_for(sycl::nd_range<1>(gs, wg),
+                       FusedGateUpSwigluQuantSplitKKernel<TYPE, NC>{
+                           Wg, Wu, row_bytes, X, Y, N, K, x_stride, y_stride, clamp_val, sm_red});
+    });
+}
+
+template <int NC>
+inline bool launch_fused_gu_n(sycl::queue& q, const uint8_t* Wg, const uint8_t* Wu, size_t row_bytes,
+                              int32_t ggml_type, const float* X, float* Y, uint32_t N, uint32_t K,
+                              uint32_t x_stride, uint32_t y_stride, float clamp_val) {
+    const size_t wg = 16u * kSplitP;
+    const size_t gs = (size_t) N * wg;
+    if (ggml_type == 8 && (K % 32u) == 0u) {
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sm_red(2u * (size_t) NC * kSplitP, h);
+            h.parallel_for(sycl::nd_range<1>(gs, wg),
+                           FusedGateUpSwigluQ80SplitKKernel<NC>{
+                               Wg, Wu, row_bytes, X, Y, N, K, x_stride, y_stride, clamp_val, sm_red});
+        });
+        return true;
+    }
+    if (ggml_type == 0 || ggml_type == 1 || ggml_type == 30) {
+        if (ggml_type == 0) {
+            q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> sm_red(2u * (size_t) NC * kSplitP, h);
+                h.parallel_for(sycl::nd_range<1>(gs, wg),
+                               FusedGateUpSwigluDenseSplitKKernel<NC, 0>{
+                                   Wg, Wu, X, Y, N, K, x_stride, y_stride, clamp_val, sm_red});
+            });
+        } else if (ggml_type == 1) {
+            q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> sm_red(2u * (size_t) NC * kSplitP, h);
+                h.parallel_for(sycl::nd_range<1>(gs, wg),
+                               FusedGateUpSwigluDenseSplitKKernel<NC, 1>{
+                                   Wg, Wu, X, Y, N, K, x_stride, y_stride, clamp_val, sm_red});
+            });
+        } else {
+            q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> sm_red(2u * (size_t) NC * kSplitP, h);
+                h.parallel_for(sycl::nd_range<1>(gs, wg),
+                               FusedGateUpSwigluDenseSplitKKernel<NC, 30>{
+                                   Wg, Wu, X, Y, N, K, x_stride, y_stride, clamp_val, sm_red});
+            });
+        }
+        return true;
+    }
+    if ((K % 256u) == 0u) {
+        switch (ggml_type) {
+            case 13: submit_fused_gu_quant<13, NC>(q, Wg, Wu, row_bytes, X, Y, N, K, x_stride, y_stride, clamp_val); return true;
+            case 14: submit_fused_gu_quant<14, NC>(q, Wg, Wu, row_bytes, X, Y, N, K, x_stride, y_stride, clamp_val); return true;
+            case 22: submit_fused_gu_quant<22, NC>(q, Wg, Wu, row_bytes, X, Y, N, K, x_stride, y_stride, clamp_val); return true;
+            case 16: submit_fused_gu_quant<16, NC>(q, Wg, Wu, row_bytes, X, Y, N, K, x_stride, y_stride, clamp_val); return true;
+            case 18: submit_fused_gu_quant<18, NC>(q, Wg, Wu, row_bytes, X, Y, N, K, x_stride, y_stride, clamp_val); return true;
+            case 19: submit_fused_gu_quant<19, NC>(q, Wg, Wu, row_bytes, X, Y, N, K, x_stride, y_stride, clamp_val); return true;
+            case 17: submit_fused_gu_quant<17, NC>(q, Wg, Wu, row_bytes, X, Y, N, K, x_stride, y_stride, clamp_val); return true;
+            case 10: submit_fused_gu_quant<10, NC>(q, Wg, Wu, row_bytes, X, Y, N, K, x_stride, y_stride, clamp_val); return true;
+            default: break;
+        }
+    }
+    return false;
+}
+
 }  // namespace detail_ds4_moe
 
 /// Scratch device buffers for XMX FP16 prefill GEMM (allocated once per engine).
@@ -1298,6 +1612,22 @@ inline bool launch_grouped_ds4_gemv(sycl::queue& q, const uint8_t* W, size_t row
         case 4: return detail_ds4_moe::launch_grouped_gemv_n<4>(q, W, row_bytes, ggml_type, X, Y, G, N_g, K_g, x_stride, y_stride);
         case 5: return detail_ds4_moe::launch_grouped_gemv_n<5>(q, W, row_bytes, ggml_type, X, Y, G, N_g, K_g, x_stride, y_stride);
         case 6: return detail_ds4_moe::launch_grouped_gemv_n<6>(q, W, row_bytes, ggml_type, X, Y, G, N_g, K_g, x_stride, y_stride);
+        default: return false;
+    }
+}
+
+/// Phase DS-3.6: Fused Shared Expert Gate + Up + P0-4 Asymmetric SwiGLU (3 launches -> 1 launch for T <= 6).
+inline bool launch_fused_gate_up_swiglu(sycl::queue& q, const uint8_t* Wg, const uint8_t* Wu, size_t row_bytes,
+                                        int32_t ggml_type, const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
+                                        uint32_t x_stride, uint32_t y_stride, float clamp_val = 10.0f) {
+    if (T == 0u || T > 6u || N == 0u || K == 0u) return false;
+    switch (T) {
+        case 1: return detail_ds4_moe::launch_fused_gu_n<1>(q, Wg, Wu, row_bytes, ggml_type, X, Y, N, K, x_stride, y_stride, clamp_val);
+        case 2: return detail_ds4_moe::launch_fused_gu_n<2>(q, Wg, Wu, row_bytes, ggml_type, X, Y, N, K, x_stride, y_stride, clamp_val);
+        case 3: return detail_ds4_moe::launch_fused_gu_n<3>(q, Wg, Wu, row_bytes, ggml_type, X, Y, N, K, x_stride, y_stride, clamp_val);
+        case 4: return detail_ds4_moe::launch_fused_gu_n<4>(q, Wg, Wu, row_bytes, ggml_type, X, Y, N, K, x_stride, y_stride, clamp_val);
+        case 5: return detail_ds4_moe::launch_fused_gu_n<5>(q, Wg, Wu, row_bytes, ggml_type, X, Y, N, K, x_stride, y_stride, clamp_val);
+        case 6: return detail_ds4_moe::launch_fused_gu_n<6>(q, Wg, Wu, row_bytes, ggml_type, X, Y, N, K, x_stride, y_stride, clamp_val);
         default: return false;
     }
 }
