@@ -1608,15 +1608,11 @@ def _bf16_to_f32_bytes(raw, n):
     return struct.pack("<%dI" % n, *[v << 16 for v in u])
 
 
-def _mmproj_plan(t, *, is_ds41v=False):
-    """Target type of one mmproj tensor."""
+def _mmproj_plan(t):
+    """Target type of one mmproj tensor: 2D linear weights -> Q8_0, other BF16 -> F32."""
     lname = t.name
     if (len(t.dims) == 2 and t.dims[0] % 32 == 0 and t.type in (T_F32, T_F16, T_BF16)
             and not any(s in lname for s in ("patch_embd", "position_embd", "pos_embd", "token_embd", "image_newline"))):
-        # DeepSeek-ViT (32-layer SwiGLU + 3x3 aligner MLP): keep high-dynamic-range SwiGLU ffn_down and
-        # final projector mm.1/mm.2 in F16 so activations stay FP32 (achieves >= 0.9998 cosine vs BF16).
-        if is_ds41v and (lname.endswith(".ffn_down.weight") or lname in ("mm.1.weight", "mm.2.weight")):
-            return T_F16
         return T_Q8_0
     if t.type == T_BF16:
         return T_F32
@@ -1624,12 +1620,10 @@ def _mmproj_plan(t, *, is_ds41v=False):
 
 
 def convert_mmproj_to_q8_0(src_gguf, dst_gguf):
-    """Rewrite a mmproj GGUF: KVs kept verbatim, 2D linear weights -> Q8_0 (or F16 for ds41v sensitive layers),
-    other BF16 -> F32. Returns a stats dict."""
+    """Rewrite a mmproj GGUF: KVs kept verbatim, 2D linear weights -> Q8_0, other BF16 -> F32. Returns a stats dict."""
     g = Gguf(src_gguf)
     al = g.alignment
-    is_ds41v = str(g.kv.get("clip.projector_type") or "").lower() == "deepseek41v"
-    plan = [(t, _mmproj_plan(t, is_ds41v=is_ds41v)) for t in g.tensors]
+    plan = [(t, _mmproj_plan(t)) for t in g.tensors]
     infos = bytearray()
     off = 0
     new_sizes = []
@@ -1662,10 +1656,6 @@ def convert_mmproj_to_q8_0(src_gguf, dst_gguf):
             elif nt == T_Q8_0:
                 dst.write(_q8_0_quantize(raw, t.n_elems, t.type))
                 stats["q8_0"] += 1
-            elif nt == T_F16:
-                f32_raw = _bf16_to_f32_bytes(raw, t.n_elems) if t.type == T_BF16 else raw
-                dst.write(_f32_to_f16_bytes(f32_raw, t.n_elems))
-                stats["f16"] = stats.get("f16", 0) + 1
             else:  # BF16 -> F32
                 dst.write(_bf16_to_f32_bytes(raw, t.n_elems))
                 stats["f32"] += 1

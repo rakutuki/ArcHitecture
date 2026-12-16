@@ -239,35 +239,170 @@ inline void gelu_erf_inplace(archi::vision::ThreadPool& pool, float* x, int64_t 
     });
 }
 
-// Pure-CPU tiled BF16 linear fallback (used only when loading unquantized BF16 mmproj directly).
-// Q8_0 / F16 / F32 weights dispatch through archi::vision::linear_forward (3-ISA AVX-512 / AVX-VNNI / AVX2).
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+inline float ds4_hsum256(__m256 v) noexcept {
+    __m128 lo = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    return _mm_cvtss_f32(lo);
+}
+#endif
+
+template <int NT>
+inline void ds4_dot_bf16_f32(const uint16_t* w, const float* const* x, int64_t in_dim, float* out) noexcept {
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    __m256 acc[NT];
+    for (int k = 0; k < NT; ++k) acc[k] = _mm256_setzero_ps();
+    int64_t i = 0;
+    for (; i + 8 <= in_dim; i += 8) {
+        const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
+        const __m256 wv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw16), 16));
+        for (int k = 0; k < NT; ++k) {
+            acc[k] = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x[k] + i), acc[k]);
+        }
+    }
+    for (int k = 0; k < NT; ++k) {
+        float s = ds4_hsum256(acc[k]);
+        for (int64_t j = i; j < in_dim; ++j) s += bf16_to_f32(w[j]) * x[k][j];
+        out[k] = s;
+    }
+#else
+    for (int k = 0; k < NT; ++k) {
+        float s = 0.0f;
+        for (int64_t j = 0; j < in_dim; ++j) s += bf16_to_f32(w[j]) * x[k][j];
+        out[k] = s;
+    }
+#endif
+}
+
+// Q8_0 weight (34B / 32 elems: fp16 d + int8 qs[32]) x unquantized FP32 activations.
+// Keeps activations in full FP32 across all 32 ViT layers + 3x3 aligner (eliminates activation outlier quantization loss).
+template <int NT>
+inline void ds4_dot_q8_f32(const uint8_t* wrow, const float* const* x, int64_t n_blocks, float* out) noexcept {
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    __m256 acc[NT];
+    for (int k = 0; k < NT; ++k) acc[k] = _mm256_setzero_ps();
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = wrow + (size_t)b * 34u;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk, 2);
+        const __m256 vd = _mm256_set1_ps(archi::vision::fp16_to_fp32(dh));
+        const uint8_t* qs = blk + 2;
+        const __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 0)))), vd);
+        const __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 8)))), vd);
+        const __m256 w2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 16)))), vd);
+        const __m256 w3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 24)))), vd);
+        const int64_t off = b * 32;
+        for (int k = 0; k < NT; ++k) {
+            const float* xp = x[k] + off;
+            __m256 a = acc[k];
+            a = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp + 0), a);
+            a = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp + 8), a);
+            a = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xp + 16), a);
+            a = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xp + 24), a);
+            acc[k] = a;
+        }
+    }
+    for (int k = 0; k < NT; ++k) out[k] = ds4_hsum256(acc[k]);
+#else
+    float acc[NT];
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = wrow + (size_t)b * 34u;
+        uint16_t dh = 0;
+        std::memcpy(&dh, blk, 2);
+        const float d = archi::vision::fp16_to_fp32(dh);
+        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+        const int64_t off = b * 32;
+        for (int k = 0; k < NT; ++k) {
+            const float* xp = x[k] + off;
+            float s = 0.0f;
+            for (int j = 0; j < 32; ++j) s += (float)qs[j] * xp[j];
+            acc[k] += s * d;
+        }
+    }
+    for (int k = 0; k < NT; ++k) out[k] = acc[k];
+#endif
+}
+
+// Pure-CPU tiled BF16 linear forward (x86-64-v3 AVX2+FMA; used when loading unquantized BF16 mmproj directly).
 inline bool linear_forward_bf16(archi::vision::ThreadPool& pool, const uint16_t* W, int64_t in_dim, int64_t out_dim,
                                 const float* X, int64_t n_tokens, const float* bias, float* Y) {
     if (!W || !X || !Y || in_dim <= 0 || out_dim <= 0 || n_tokens < 0) return false;
     if (n_tokens == 0) return true;
-    constexpr int64_t kTileO = 16;
-    const int64_t n_tiles = (out_dim + kTileO - 1) / kTileO;
-    pool.parallel_for(0, n_tiles, [&](int64_t ti) {
-        const int64_t o0 = ti * kTileO;
-        const int64_t o1 = std::min(out_dim, o0 + kTileO);
-        std::vector<float> wrow((size_t)in_dim);
-        for (int64_t o = o0; o < o1; ++o) {
-            const uint16_t* wsrc = W + o * in_dim;
-            for (int64_t k = 0; k < in_dim; ++k) wrow[(size_t)k] = bf16_to_f32(wsrc[k]);
+    constexpr int64_t TT = 64, OT = 16;
+    const int64_t n_tt = (n_tokens + TT - 1) / TT;
+    const int64_t n_ot = (out_dim + OT - 1) / OT;
+    pool.parallel_for(0, n_tt * n_ot, [&](int64_t task) {
+        const int64_t tt = task / n_ot, ot = task % n_ot;
+        const int64_t t_beg = tt * TT, t_end = std::min(n_tokens, t_beg + TT);
+        const int64_t o_beg = ot * OT, o_end = std::min(out_dim, o_beg + OT);
+        for (int64_t o = o_beg; o < o_end; ++o) {
+            const uint16_t* wrow = W + o * in_dim;
             const float b = bias ? bias[o] : 0.0f;
-            for (int64_t t = 0; t < n_tokens; ++t) {
-                const float* xt = X + t * in_dim;
-                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-                int64_t k = 0;
-                for (; k + 3 < in_dim; k += 4) {
-                    acc0 += xt[k + 0] * wrow[(size_t)(k + 0)];
-                    acc1 += xt[k + 1] * wrow[(size_t)(k + 1)];
-                    acc2 += xt[k + 2] * wrow[(size_t)(k + 2)];
-                    acc3 += xt[k + 3] * wrow[(size_t)(k + 3)];
-                }
-                float acc = (acc0 + acc1) + (acc2 + acc3);
-                for (; k < in_dim; ++k) acc += xt[k] * wrow[(size_t)k];
-                Y[t * out_dim + o] = acc + b;
+            int64_t t = t_beg;
+            for (; t + 8 <= t_end; t += 8) {
+                const float* xs[8];
+                for (int k = 0; k < 8; ++k) xs[k] = X + (t + k) * in_dim;
+                float r[8];
+                ds4_dot_bf16_f32<8>(wrow, xs, in_dim, r);
+                for (int k = 0; k < 8; ++k) Y[(t + k) * out_dim + o] = r[k] + b;
+            }
+            for (; t + 4 <= t_end; t += 4) {
+                const float* xs[4];
+                for (int k = 0; k < 4; ++k) xs[k] = X + (t + k) * in_dim;
+                float r[4];
+                ds4_dot_bf16_f32<4>(wrow, xs, in_dim, r);
+                for (int k = 0; k < 4; ++k) Y[(t + k) * out_dim + o] = r[k] + b;
+            }
+            for (; t < t_end; ++t) {
+                const float* xs[1] = {X + t * in_dim};
+                float r[1];
+                ds4_dot_bf16_f32<1>(wrow, xs, in_dim, r);
+                Y[t * out_dim + o] = r[0] + b;
+            }
+        }
+    });
+    return true;
+}
+
+// Pure-CPU tiled Q8_0-weight x FP32-activation linear forward (x86-64-v3 AVX2+FMA, 0 activation quantization error).
+inline bool linear_forward_q8_f32(archi::vision::ThreadPool& pool, const uint8_t* W, int64_t in_dim, int64_t out_dim,
+                                  const float* X, int64_t n_tokens, const float* bias, float* Y) {
+    if (!W || !X || !Y || in_dim <= 0 || out_dim <= 0 || n_tokens < 0 || (in_dim % 32) != 0) return false;
+    if (n_tokens == 0) return true;
+    const int64_t n_blocks = in_dim / 32;
+    const size_t row_bytes = (size_t)n_blocks * 34u;
+    constexpr int64_t TT = 64, OT = 16;
+    const int64_t n_tt = (n_tokens + TT - 1) / TT;
+    const int64_t n_ot = (out_dim + OT - 1) / OT;
+    pool.parallel_for(0, n_tt * n_ot, [&](int64_t task) {
+        const int64_t tt = task / n_ot, ot = task % n_ot;
+        const int64_t t_beg = tt * TT, t_end = std::min(n_tokens, t_beg + TT);
+        const int64_t o_beg = ot * OT, o_end = std::min(out_dim, o_beg + OT);
+        for (int64_t o = o_beg; o < o_end; ++o) {
+            const uint8_t* wrow = W + (size_t)o * row_bytes;
+            const float b = bias ? bias[o] : 0.0f;
+            int64_t t = t_beg;
+            for (; t + 8 <= t_end; t += 8) {
+                const float* xs[8];
+                for (int k = 0; k < 8; ++k) xs[k] = X + (t + k) * in_dim;
+                float r[8];
+                ds4_dot_q8_f32<8>(wrow, xs, n_blocks, r);
+                for (int k = 0; k < 8; ++k) Y[(t + k) * out_dim + o] = r[k] + b;
+            }
+            for (; t + 4 <= t_end; t += 4) {
+                const float* xs[4];
+                for (int k = 0; k < 4; ++k) xs[k] = X + (t + k) * in_dim;
+                float r[4];
+                ds4_dot_q8_f32<4>(wrow, xs, n_blocks, r);
+                for (int k = 0; k < 4; ++k) Y[(t + k) * out_dim + o] = r[k] + b;
+            }
+            for (; t < t_end; ++t) {
+                const float* xs[1] = {X + t * in_dim};
+                float r[1];
+                ds4_dot_q8_f32<1>(wrow, xs, n_blocks, r);
+                Y[t * out_dim + o] = r[0] + b;
             }
         }
     });
@@ -453,6 +588,9 @@ private:
         if (l.type == 30) {
             return linear_forward_bf16(pool_, reinterpret_cast<const uint16_t*>(l.w),
                                        l.in, l.out, X, n_tokens, l.bias, Y);
+        }
+        if (l.type == 8) {
+            return linear_forward_q8_f32(pool_, l.w, l.in, l.out, X, n_tokens, l.bias, Y);
         }
         return archi::vision::linear_forward(pool_, l.w, l.type, l.in, l.out, X, n_tokens, l.bias, Y);
     }
