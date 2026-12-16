@@ -1538,5 +1538,27 @@ class TestDisableQuickEdit(unittest.TestCase):
         self.assertIn(disable_console_quick_edit(), (True, False))
 
 
+class TestVisionWorkDir(unittest.TestCase):
+    def test_prefers_temp_over_cwd_when_no_spaces(self):
+        from unittest import mock
+        from own.serve import vision_ipc
+        fake_cwd = Path(tempfile.mkdtemp(prefix="owncwd-"))
+        fake_tmp = Path(tempfile.mkdtemp(prefix="owntmp-"))
+        prev_cwd = os.getcwd()
+        created = None
+        try:
+            os.chdir(fake_cwd)
+            with mock.patch.object(vision_ipc.tempfile, "gettempdir", return_value=str(fake_tmp)):
+                created = vision_ipc.work_dir()
+            self.assertEqual(created.parent.resolve(), fake_tmp.resolve())
+            self.assertEqual(list(fake_cwd.glob("vis-*")), [])
+        finally:
+            os.chdir(prev_cwd)
+            if created is not None:
+                shutil.rmtree(created, ignore_errors=True)
+            shutil.rmtree(fake_cwd, ignore_errors=True)
+            shutil.rmtree(fake_tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

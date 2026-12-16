@@ -18,8 +18,12 @@ MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"BM", b"GIF87a", b"GIF89a")
 
 
 def work_dir():
-    """Create a temp dir whose path has no spaces (the vision exe parses a plain line protocol)."""
-    cands = [Path.cwd(), Path(os.environ.get("SystemDrive", "C:") + os.sep), Path(tempfile.gettempdir())]
+    """Create a temp dir whose path has no spaces (the vision exe parses a plain line protocol).
+
+    Prefer %TEMP% first so ephemeral vis-* directories never pollute the server working directory
+    (e.g. an immutable production folder).
+    """
+    cands = [Path(tempfile.gettempdir()), Path.cwd(), Path(os.environ.get("SystemDrive", "C:") + os.sep)]
     for base in cands:
         try:
             if " " in str(base):

@@ -944,7 +944,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
     info.cvec_loaded = 0;
     info.experts_ram = "ro_map";
     info.igc_workaround = "none";
-    info.engine = "architec-ds4-1.0.0";
+    info.engine = "architec-ds4-1.12.0";
     std::fputs(format_info(info).c_str(), stdout);
     std::fputs(format_ready((int64_t) ecfg.max_ctx).c_str(), stdout);
     std::fflush(stdout);
@@ -1184,7 +1184,7 @@ int main(int argc, char** argv) {
         else if (a == "--suite-out-dir") suite_out_dir = need("--suite-out-dir");
         else if (a == "--out-json") out_json = need("--out-json");
         else if (a == "--version") {
-            std::printf("architec-ds4-1.0.0 (Phase DS-4 Serve+VL+DSpark+PinnedL3+HybridL2)\n");
+            std::printf("architec-ds4-1.12.0 (ArcHitecture-X 3-Tier Serve+VL+DSpark)\n");
             return 0;
         } else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());

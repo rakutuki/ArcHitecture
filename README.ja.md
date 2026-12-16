@@ -13,7 +13,7 @@
 ![Bundled DLLs: 0](https://img.shields.io/badge/bundled%20DLLs-0-brightgreen)
 ![Hardware: Intel Arc Xe2 + x86-64-v3/Zen 5](https://img.shields.io/badge/hardware-Intel%20Arc%20Xe2%20%2B%20x86--64--v3%2FZen%205-blue)
 
-**ArcHitecture-core**（`v1.11.0`）は、**Windows 11 ＋ Intel Arc Xe2 GPU**（デスクトップ向け Arc B / Arc Pro B および Core Ultra 200V 統合メモリ iGPU）向けに設計された自己完結型のローカル LLM 推論エンジン＆ネイティブ GUI ランチャーです。外部ライブラリや同梱 DLL を一切必要とせず単体で動作し、ストリーミング・Tool Calling・画像認識（Vision）・厳格な `json_schema` 構造化出力・日本語出力ガード v2・オフラインワンクリックの Dual-Mode Rank-2 自己校正 Control Vector（単一パス融合 SYCL 直交射影）に対応した OpenAI 互換ローカル API（`http://127.0.0.1:8080/v1`）を提供します。
+**ArcHitecture-core**（`v1.12.0`）は、**Windows 11 ＋ Intel Arc Xe2 GPU**（デスクトップ向け Arc B / Arc Pro B および Core Ultra 200V 統合メモリ iGPU）向けに設計された自己完結型のローカル LLM 推論エンジン＆ネイティブ GUI ランチャーです。外部ライブラリや同梱 DLL を一切必要とせず単体で動作し、ストリーミング・Tool Calling（`｜DSML｜` 並列ツール呼び出し含む）・画像認識（Vision）・厳格な `json_schema` 構造化出力・日本語出力ガード v2・オフラインワンクリックの Dual-Mode Rank-2 自己校正 Control Vector・アイドル時 VRAM 退避ガードおよび新フラッグシップ **`ArcHitecture-X`**（748B 3 階層 MoE）に対応した OpenAI 互換ローカル API（`http://127.0.0.1:8080/v1`）を提供します。
 
 ## 主な特徴
 

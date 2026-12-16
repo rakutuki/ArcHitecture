@@ -3,6 +3,28 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.12.0] - 2026-12-17
+
+**Flagship 3-Tier `ArcHitecture-X` Profile (`DeepSeek-V4.1-Flash-1214` 748B MoE on 64 GB RAM + 32 GB Intel Arc Pro B70 + Dual-NVMe)** and **Built-in Idle VRAM Eviction Guard & Console QuickEdit Freeze Prevention** across all discrete Arc Pro engines.
+
+Mainline `engine/`, `engine_q4/`, `include/`, and `include_q4/` remain **0-line modified**, preserving byte-identical embedded SYCL SPIR-V images on both `architec.exe` (`92 images / 13,340,924 B / 2,456 entries / ContractionOff 13/275`) and `architec-q4.exe` (`96 images / 13,440,028 B / 2,480 entries / ContractionOff 13/275`).
+
+### Added
+- **Flagship 3-tier `ArcHitecture-X` engine & pure-CPU Vision (`architec-ds4.exe`, `architec-ds4-vision.exe`, `engine_ds4/`, `own/ds4/`)**:
+  - Dedicated 3-tier memory hierarchy (L1 32 GB VRAM / L2 42.5 GB Hybrid GPU+CPU RAM / L3 Dual-NVMe `FILE_FLAG_NO_BUFFERING` Direct I/O with 4096 B pinned host USM and learned routing profile) for `DeepSeek-V4.1-Flash-1214` (`UD-IQ2_XXS`, 748B MoE).
+  - Full 40-layer `CED-40` + `CSA2` FP4 Global KV + `SWA-128` sliding-window attention + `Engram` sparse memory + lossless `DSpark` speculative drafting (`384/384` exact token parity, up to `8.54 tok/s` decode and `220.4 tok/s` prefill, verified `3/3` three-depth Needle retrieval across `64K`, `128K`, `256K`, and `507,905`-token long contexts and `6,000`-token continuous endurance with `0 B` heap leak and `0` WDDM TDR events).
+  - Native `｜DSML｜` parallel Tool Calling (`own/serve/ds41_codec.py`), multi-image pure-CPU `DeepSeek-ViT` Vision (`architec-ds4-vision.exe`, `0 B` VRAM, runtime AVX-512/AVX2 dispatch), and `--serve` OpenAI-compatible API (`architec-x-deepseek41`).
+- **Built-in B70 idle VRAM eviction guard & Win32 Console QuickEdit freeze protection (`own/runtime/eviction_guard_b70.hpp`, `own/serve/winjob.py`)**:
+  - Automatically clears Windows Console `ENABLE_QUICK_EDIT_MODE` on startup so accidental console selection never freezes stdout or keep-alive loops.
+  - Adds a 25-second idle GPU heartbeat (64 B `gpu_memset`, `0 B` SPIR-V overhead) and a locked Win32 100 ms deadman/pressure breaker with Stage-1 cold L2 release to eliminate idle WDDM VRAM eviction (`0 B` steady eviction over 180 s idle) and prevent host OOM storms while remaining race-free under `--batch 4` parallel decode.
+- **Win32 GUI Launcher & release packaging integration (`own/launcher/*`, `tools/package_release.py`, `tests/archi_ds4_launcher_test.cpp`)**:
+  - Adds `[ArcHitecture-X]` detection and engine/vision auto-resolution (`architec-ds4.exe` / `architec-ds4-vision.exe`), automatic `keepwarm_s = 0` default (relying on the built-in USM heartbeat without waking NVMe), automatic exclusion of Qwen-specific Control Vector / Loop flags, standalone launcher CTest (`111` assertions), and 10-binary zero-DLL release verification.
+
+### Changed
+- **Ephemeral Vision temp directory isolation (`own/serve/vision_ipc.py`)**:
+  - `work_dir()` now prioritizes `%TEMP%` (when path contains no spaces) before `cwd` so transient `vis-*` directories no longer accumulate inside the server launch folder.
+- Bumped `ARCHI_CORE_VERSION` to `architec-core-1.12.0`, Q4 engine version to `architec-q4-1.12.0`, and DS4 engine version to `architec-ds4-1.12.0` (`architec-vision.exe`, `architec-launcher.exe` retain `1.3.0`; `architec-ds4-vision.exe` `1.0.0`).
+
 ## [1.11.0] - 2026-12-15
 
 **Single-Model Dual-Mode Rank-2 Self-Calibrated Control Vectors with Single-Pass Fused Xe2 SYCL Orthogonal Projection** across all 5 profiles (`ArcHitecture-H` / `L` 2560d and `ArcHitecture-F` / `F-loop` / `S` 2048d). A Control Vector can now be calibrated offline from the currently selected base model in both Direct and Thinking modes, steered along two orthonormal axes in one fused GPU pass, and rescaled at runtime without any graph recapture.

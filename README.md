@@ -13,7 +13,7 @@
 ![Bundled DLLs: 0](https://img.shields.io/badge/bundled%20DLLs-0-brightgreen)
 ![Hardware: Intel Arc Xe2 + x86-64-v3/Zen 5](https://img.shields.io/badge/hardware-Intel%20Arc%20Xe2%20%2B%20x86--64--v3%2FZen%205-blue)
 
-**ArcHitecture-core** (`v1.11.0`) is a self-contained local LLM inference engine and native Windows GUI launcher built for **Windows 11 + Intel Arc Xe2 GPUs** (both discrete Arc B / Arc Pro B GPUs and Core Ultra 200V integrated UMA GPUs). It runs completely standalone with zero external libraries or bundled DLLs, serving an OpenAI-compatible local API (`http://127.0.0.1:8080/v1`) with streaming, Tool Calling, multimodal Vision, strict `json_schema` structured outputs, Japanese Language Guard v2, and offline one-click Dual-Mode Rank-2 self-calibrated Control Vectors (single-pass fused SYCL orthogonal projection).
+**ArcHitecture-core** (`v1.12.0`) is a self-contained local LLM inference engine and native Windows GUI launcher built for **Windows 11 + Intel Arc Xe2 GPUs** (both discrete Arc B / Arc Pro B GPUs and Core Ultra 200V integrated UMA GPUs). It runs completely standalone with zero external libraries or bundled DLLs, serving an OpenAI-compatible local API (`http://127.0.0.1:8080/v1`) with streaming, Tool Calling (including `｜DSML｜` parallel tool calls), multimodal Vision, strict `json_schema` structured outputs, Japanese Language Guard v2, offline one-click Dual-Mode Rank-2 self-calibrated Control Vectors, built-in idle VRAM eviction protection, and the flagship **`ArcHitecture-X`** 748B 3-tier MoE profile.
 
 ## Key Features
 
