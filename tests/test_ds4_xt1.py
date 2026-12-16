@@ -105,13 +105,15 @@ def test_mxfp8_streaming_packer_and_sycl_zero_error(tmp_path: Path):
     assert out_bin.stat().st_size == 4096 + (n1 + n14) * 264
 
     # Cross-verify against Xe2 SYCL `architec-ds4.exe --verify-mxfp8-bin` when built
+    import test_ds4_sycl_e2e as sycl_e2e
+
     exe = _find_architec_ds4()
     if exe is None:
         pytest.skip("architec-ds4.exe not built yet")
     gpu_out = tmp_path / "gpu_dequant.f32"
     r = subprocess.run(
         [str(exe), "--verify-mxfp8-bin", str(out_bin), "--verify-mxfp8-out", str(gpu_out)],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, env=sycl_e2e._run_env(), timeout=60,
     )
     assert r.returncode == 0, f"stderr={r.stderr}\nstdout={r.stdout}"
     gpu_raw = gpu_out.read_bytes()
@@ -130,7 +132,7 @@ def test_mxfp8_streaming_packer_and_sycl_zero_error(tmp_path: Path):
 
 
 def _run_serve_session(exe: Path, pack_dir: Path, mirror: Path, extra_args: list[str], commands: list[str], env: dict) -> list[dict]:
-    """Run an interactive `--serve` session and collect parsed per-GEN results."""
+    """Run an interactive `--serve` session over live stdin/stdout pipes and collect parsed per-GEN results."""
     cmd = [
         str(exe),
         "--pack-dir", str(pack_dir),
@@ -143,32 +145,75 @@ def _run_serve_session(exe: Path, pack_dir: Path, mirror: Path, extra_args: list
         "--serve",
         *extra_args,
     ]
-    stdin_payload = "\n".join(commands + ["QUIT"]) + "\n"
-    r = subprocess.run(cmd, input=stdin_payload, capture_output=True, text=True, env=env, timeout=180)
-    assert r.returncode == 0, f"serve rc={r.returncode}\nstderr:\n{r.stderr[-1500:]}\nstdout:\n{r.stdout[-1500:]}"
-
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+        env=env,
+    )
     results = []
-    cur_tokens: list[int] = []
-    cur_reused = 0
-    for line in r.stdout.splitlines():
-        parts = line.strip().split()
-        if not parts:
-            continue
-        if parts[0] == "T" and len(parts) >= 2:
-            cur_tokens.append(int(parts[1]))
-        elif parts[0] == "RESUME" and len(parts) >= 2:
-            cur_reused = int(parts[1])
-        elif parts[0] == "DONE":
-            reused_col = int(parts[8]) if len(parts) > 8 else cur_reused
-            results.append({
-                "tokens": cur_tokens,
-                "reused": reused_col,
-                "resume_line": cur_reused,
-                "prompt": int(parts[2]) if len(parts) > 2 else 0,
-                "generated": int(parts[1]) if len(parts) > 1 else len(cur_tokens),
-            })
-            cur_tokens = []
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                err_txt = proc.stderr.read() if proc.stderr else ""
+                raise AssertionError(f"serve exited before READY\nstderr:\n{err_txt[-1500:]}")
+            if line.startswith("READY"):
+                break
+
+        for c in commands:
+            proc.stdin.write(c + "\n")
+            proc.stdin.flush()
+            if c.strip() == "RESET":
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        raise AssertionError("serve EOF waiting for OK reset")
+                    if line.startswith("OK reset"):
+                        break
+                continue
+
+            cur_tokens: list[int] = []
             cur_reused = 0
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    err_txt = proc.stderr.read() if proc.stderr else ""
+                    raise AssertionError(f"serve EOF during command {c[:40]}\nstderr:\n{err_txt[-1500:]}")
+                parts = line.strip().split()
+                if not parts:
+                    continue
+                if parts[0] == "T" and len(parts) >= 2:
+                    cur_tokens.append(int(parts[1]))
+                elif parts[0] == "RESUME" and len(parts) >= 2:
+                    cur_reused = int(parts[1])
+                elif parts[0] == "DONE":
+                    reused_col = int(parts[8]) if len(parts) > 8 else cur_reused
+                    results.append({
+                        "tokens": cur_tokens,
+                        "reused": reused_col,
+                        "resume_line": cur_reused,
+                        "prompt": int(parts[2]) if len(parts) > 2 else 0,
+                        "generated": int(parts[1]) if len(parts) > 1 else len(cur_tokens),
+                    })
+                    break
+                elif parts[0] == "ERR":
+                    raise AssertionError(f"serve returned ERR: {line.strip()}")
+
+        proc.stdin.write("QUIT\n")
+        proc.stdin.flush()
+        rc = proc.wait(timeout=30)
+        if rc != 0:
+            err_txt = proc.stderr.read() if proc.stderr else ""
+            raise AssertionError(f"serve rc={rc}\nstderr:\n{err_txt[-1500:]}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
     return results
 
 
