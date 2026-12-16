@@ -439,11 +439,29 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"ws_end_gib\": " << br.ws_end_gib << ",\n"
       << "  \"ws_bloat_gib\": " << br.ws_bloat_gib << ",\n"
       << "  \"pagefile_delta_mib\": " << br.pagefile_delta_mib << ",\n"
+      << "  \"prof_engram_ms\": " << br.prof_engram_ms << ",\n"
+      << "  \"prof_gpu_layer_ms\": " << br.prof_gpu_layer_ms << ",\n"
+      << "  \"prof_l1_submit_ms\": " << br.prof_l1_submit_ms << ",\n"
+      << "  \"prof_l2_cpu_ms\": " << br.prof_l2_cpu_ms << ",\n"
+      << "  \"prof_l3_nvme_wait_ms\": " << br.prof_l3_nvme_wait_ms << ",\n"
+      << "  \"prof_l3_submit_ms\": " << br.prof_l3_submit_ms << ",\n"
+      << "  \"prof_lm_head_ms\": " << br.prof_lm_head_ms << ",\n"
       << "  \"generated_tokens\": [";
     for (size_t i = 0; i < br.generated_tokens.size(); ++i) {
         f << br.generated_tokens[i] << (i + 1 < br.generated_tokens.size() ? ", " : "");
     }
     f << "]\n}\n";
+}
+
+std::vector<std::string> split_csv_arg(const std::string& s) {
+    std::vector<std::string> out;
+    if (s.empty()) return out;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) out.push_back(item);
+    }
+    return out;
 }
 
 }  // namespace
@@ -667,31 +685,36 @@ int main(int argc, char** argv) {
     }
 
     if (!parity_gold_path.empty()) {
-        archi_own::ds4_gold::Ds4GoldFile gold;
-        if (!archi_own::ds4_gold::load_ds4gold(parity_gold_path, gold, err)) {
-            std::fprintf(stderr, "[architec-ds4] ERROR load_ds4gold: %s\n", err.c_str());
-            return 1;
+        const auto paths = split_csv_arg(parity_gold_path);
+        const auto outs = split_csv_arg(out_json);
+        for (size_t pi = 0; pi < paths.size(); ++pi) {
+            archi_own::ds4_gold::Ds4GoldFile gold;
+            if (!archi_own::ds4_gold::load_ds4gold(paths[pi], gold, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR load_ds4gold: %s\n", err.c_str());
+                return 1;
+            }
+            archi_ds4::Ds4ParitySummary sum;
+            if (!eng.run_parity_check(gold, pin_discrete, sum, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR parity_check: %s\n", err.c_str());
+                return 1;
+            }
+            std::printf("[PARITY %s %s] T=%u eval=%u mean_kl16=%.6f max_kl16=%.6f top1=%.4f "
+                        "ref_nll=%.4f got_nll=%.4f dNLL=%+.5f ov512_mean=%.4f ov512_min=%.4f router=%.4f "
+                        "time=%.2fs (%.1f tok/s)\n",
+                        sum.probe_id.c_str(), pin_discrete ? "MODE1-PIN" : "MODE2-FREE",
+                        sum.n_tokens, sum.n_eval, sum.mean_kl16, sum.max_kl16, sum.top1_match_rate,
+                        sum.ref_mean_nll, sum.got_mean_nll, sum.delta_nll,
+                        sum.top512_overlap_mean, sum.top512_overlap_min, sum.router_match_rate,
+                        sum.elapsed_s, sum.prefill_tok_s);
+            for (uint32_t i = 0; i < archi_own::ds4_gold::kNumTaps; ++i) {
+                const auto& t = sum.taps[i];
+                if (!t.valid) continue;
+                std::printf("  Tap-%u (L%d): cos=%.7f rel_L2=%.3e max_abs=%.3e\n",
+                            t.tap_id, t.layer, t.metrics.cos_sim, t.metrics.rel_l2, t.metrics.max_abs);
+            }
+            std::fflush(stdout);
+            if (pi < outs.size()) write_parity_json(outs[pi], sum, eng);
         }
-        archi_ds4::Ds4ParitySummary sum;
-        if (!eng.run_parity_check(gold, pin_discrete, sum, err)) {
-            std::fprintf(stderr, "[architec-ds4] ERROR parity_check: %s\n", err.c_str());
-            return 1;
-        }
-        std::printf("[PARITY %s %s] T=%u eval=%u mean_kl16=%.6f max_kl16=%.6f top1=%.4f "
-                    "ref_nll=%.4f got_nll=%.4f dNLL=%+.5f ov512_mean=%.4f ov512_min=%.4f router=%.4f "
-                    "time=%.2fs (%.1f tok/s)\n",
-                    sum.probe_id.c_str(), pin_discrete ? "MODE1-PIN" : "MODE2-FREE",
-                    sum.n_tokens, sum.n_eval, sum.mean_kl16, sum.max_kl16, sum.top1_match_rate,
-                    sum.ref_mean_nll, sum.got_mean_nll, sum.delta_nll,
-                    sum.top512_overlap_mean, sum.top512_overlap_min, sum.router_match_rate,
-                    sum.elapsed_s, sum.prefill_tok_s);
-        for (uint32_t i = 0; i < archi_own::ds4_gold::kNumTaps; ++i) {
-            const auto& t = sum.taps[i];
-            if (!t.valid) continue;
-            std::printf("  Tap-%u (L%d): cos=%.7f rel_L2=%.3e max_abs=%.3e\n",
-                        t.tap_id, t.layer, t.metrics.cos_sim, t.metrics.rel_l2, t.metrics.max_abs);
-        }
-        if (!out_json.empty()) write_parity_json(out_json, sum, eng);
         return 0;
     }
 
@@ -750,37 +773,44 @@ int main(int argc, char** argv) {
     }
 
     if (!verify_dspark_path.empty()) {
-        std::vector<int32_t> toks;
-        if (!load_int_list(verify_dspark_path, toks, err)) {
-            std::fprintf(stderr, "[architec-ds4] ERROR: %s\n", err.c_str());
-            return 1;
-        }
-        archi_ds4::Ds4BenchDecodeResult off_r, on_r;
-        int32_t first_mis = -1;
-        if (!eng.run_verify_dspark_lossless(toks, bench_steps, off_r, on_r, first_mis, err)) {
-            std::fprintf(stderr, "[architec-ds4] ERROR verify_dspark_lossless: %s\n", err.c_str());
-            return 1;
-        }
-        const bool exact = (first_mis < 0);
-        const double speedup = (off_r.decode_tok_s > 0.0) ? (on_r.decode_tok_s / off_r.decode_tok_s) : 0.0;
-        std::printf("[VERIFY-DSPARK-LOSSLESS] prompt=%u steps=%u exact=%s first_mismatch=%d "
-                    "OFF=%.2f tok/s ON=%.2f tok/s (%.2fx) accept=%.3f mean_tok_round=%.2f "
-                    "draft=%.1fms verify=%.1fms inject=%.1fms\n",
-                    off_r.prompt_tokens, bench_steps, exact ? "PASS" : "FAIL", first_mis,
-                    off_r.decode_tok_s, on_r.decode_tok_s, speedup,
-                    on_r.dspark_accept_rate, on_r.dspark_mean_tok_per_round,
-                    on_r.dspark_draft_ms, on_r.dspark_verify_ms, on_r.dspark_inject_ms);
-        if (!out_json.empty()) {
-            std::ofstream f(out_json);
-            f << "{\n"
-              << "  \"exact_match\": " << (exact ? "true" : "false") << ",\n"
-              << "  \"first_mismatch\": " << first_mis << ",\n"
-              << "  \"speedup\": " << speedup << ",\n"
-              << "  \"off\": ";
-            write_bench_json(f, off_r, eng);
-            f << ",\n  \"on\": ";
-            write_bench_json(f, on_r, eng);
-            f << "}\n";
+        const auto paths = split_csv_arg(verify_dspark_path);
+        const auto outs = split_csv_arg(out_json);
+        bool all_exact = true;
+        for (size_t pi = 0; pi < paths.size(); ++pi) {
+            std::vector<int32_t> toks;
+            if (!load_int_list(paths[pi], toks, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            archi_ds4::Ds4BenchDecodeResult off_r, on_r;
+            int32_t first_mis = -1;
+            if (!eng.run_verify_dspark_lossless(toks, bench_steps, off_r, on_r, first_mis, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR verify_dspark_lossless: %s\n", err.c_str());
+                return 1;
+            }
+            const bool exact = (first_mis < 0);
+            if (!exact) all_exact = false;
+            const double speedup = (off_r.decode_tok_s > 0.0) ? (on_r.decode_tok_s / off_r.decode_tok_s) : 0.0;
+            std::printf("[VERIFY-DSPARK-LOSSLESS] prompt=%u steps=%u exact=%s first_mismatch=%d "
+                        "OFF=%.2f tok/s ON=%.2f tok/s (%.2fx) accept=%.3f mean_tok_round=%.2f "
+                        "draft=%.1fms verify=%.1fms inject=%.1fms\n",
+                        off_r.prompt_tokens, bench_steps, exact ? "PASS" : "FAIL", first_mis,
+                        off_r.decode_tok_s, on_r.decode_tok_s, speedup,
+                        on_r.dspark_accept_rate, on_r.dspark_mean_tok_per_round,
+                        on_r.dspark_draft_ms, on_r.dspark_verify_ms, on_r.dspark_inject_ms);
+            std::fflush(stdout);
+            if (pi < outs.size()) {
+                std::ofstream f(outs[pi]);
+                f << "{\n"
+                  << "  \"exact_match\": " << (exact ? "true" : "false") << ",\n"
+                  << "  \"first_mismatch\": " << first_mis << ",\n"
+                  << "  \"speedup\": " << speedup << ",\n"
+                  << "  \"off\": ";
+                write_bench_json(f, off_r, eng);
+                f << ",\n  \"on\": ";
+                write_bench_json(f, on_r, eng);
+                f << "}\n";
+            }
         }
         if (!expert_profile_save.empty()) {
             if (!eng.save_learned_profile(expert_profile_save, err)) {
@@ -788,69 +818,84 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        return exact ? 0 : 1;
+        return all_exact ? 0 : 1;
     }
 
     if (!bench_prefill_path.empty()) {
-        std::vector<int32_t> toks;
-        if (!load_int_list(bench_prefill_path, toks, err)) {
-            std::fprintf(stderr, "[architec-ds4] ERROR: %s\n", err.c_str());
-            return 1;
-        }
-        double p_ms = 0.0, p_ts = 0.0;
-        uint64_t l1h = 0, l2h = 0, l3h = 0;
-        int32_t first_tok = -1;
-        if (!eng.run_bench_prefill(toks, p_ms, p_ts, l1h, l2h, l3h, first_tok, err)) {
-            std::fprintf(stderr, "[architec-ds4] ERROR bench_prefill: %s\n", err.c_str());
-            return 1;
-        }
-        std::printf("[BENCH-PREFILL] prompt=%zu ced_prune=%d prefill=%.1fms (%.1f tok/s) "
-                    "hits(L1=%llu,L2=%llu,L3=%llu) first_tok=%d\n",
-                    toks.size(), eng.ced_prune() ? 1 : 0, p_ms, p_ts,
-                    (unsigned long long) l1h, (unsigned long long) l2h, (unsigned long long) l3h, first_tok);
-        if (!out_json.empty()) {
-            std::ofstream f(out_json);
-            f << "{\n"
-              << "  \"device\": \"" << eng.device_name() << "\",\n"
-              << "  \"prompt_tokens\": " << toks.size() << ",\n"
-              << "  \"ced_prune\": " << (eng.ced_prune() ? "true" : "false") << ",\n"
-              << "  \"prefill_ms\": " << p_ms << ",\n"
-              << "  \"prefill_tok_s\": " << p_ts << ",\n"
-              << "  \"l1_hits\": " << l1h << ",\n"
-              << "  \"l2_hits\": " << l2h << ",\n"
-              << "  \"l3_hits\": " << l3h << ",\n"
-              << "  \"first_tok\": " << first_tok << "\n}\n";
+        const auto paths = split_csv_arg(bench_prefill_path);
+        const auto outs = split_csv_arg(out_json);
+        for (size_t pi = 0; pi < paths.size(); ++pi) {
+            std::vector<int32_t> toks;
+            if (!load_int_list(paths[pi], toks, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            double p_ms = 0.0, p_ts = 0.0;
+            uint64_t l1h = 0, l2h = 0, l3h = 0;
+            int32_t first_tok = -1;
+            if (!eng.run_bench_prefill(toks, p_ms, p_ts, l1h, l2h, l3h, first_tok, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR bench_prefill: %s\n", err.c_str());
+                return 1;
+            }
+            std::printf("[BENCH-PREFILL] prompt=%zu ced_prune=%d prefill=%.1fms (%.1f tok/s) "
+                        "hits(L1=%llu,L2=%llu,L3=%llu) first_tok=%d\n",
+                        toks.size(), eng.ced_prune() ? 1 : 0, p_ms, p_ts,
+                        (unsigned long long) l1h, (unsigned long long) l2h, (unsigned long long) l3h, first_tok);
+            std::fflush(stdout);
+            if (pi < outs.size()) {
+                std::ofstream f(outs[pi]);
+                f << "{\n"
+                  << "  \"device\": \"" << eng.device_name() << "\",\n"
+                  << "  \"prompt_tokens\": " << toks.size() << ",\n"
+                  << "  \"ced_prune\": " << (eng.ced_prune() ? "true" : "false") << ",\n"
+                  << "  \"prefill_ms\": " << p_ms << ",\n"
+                  << "  \"prefill_tok_s\": " << p_ts << ",\n"
+                  << "  \"l1_hits\": " << l1h << ",\n"
+                  << "  \"l2_hits\": " << l2h << ",\n"
+                  << "  \"l3_hits\": " << l3h << ",\n"
+                  << "  \"first_tok\": " << first_tok << "\n}\n";
+            }
         }
         return 0;
     }
 
     if (!bench_tok_path.empty()) {
-        std::vector<int32_t> toks;
-        if (!load_int_list(bench_tok_path, toks, err)) {
-            std::fprintf(stderr, "[architec-ds4] ERROR: %s\n", err.c_str());
-            return 1;
-        }
+        const auto paths = split_csv_arg(bench_tok_path);
+        const auto outs = split_csv_arg(out_json);
         const bool use_dspark = eng.has_dspark() && !force_no_dspark;
-        archi_ds4::Ds4BenchDecodeResult br;
-        if (!eng.run_bench_decode(toks, bench_steps, br, err, use_dspark)) {
-            std::fprintf(stderr, "[architec-ds4] ERROR bench_decode: %s\n", err.c_str());
-            return 1;
-        }
-        std::printf("[BENCH-DECODE %s] prompt=%u prefill=%.1fms (%.1f tok/s) decode=%u steps=%.1fms "
-                    "(%.2f tok/s, %.2f ms/tok) hits(L1=%llu,L2=%llu,L3=%llu) "
-                    "dspark(rounds=%llu,acc=%llu/%llu=%.3f,mean_tok=%.2f,draft=%.1fms,ver=%.1fms,inj=%.1fms) "
-                    "WS=%.2f->%.2f GiB (bloat=%.3f GiB, priv_delta=%.1f MiB)\n",
-                    br.dspark_enabled ? "DSPARK-ON" : "DSPARK-OFF",
-                    br.prompt_tokens, br.prefill_ms, br.prefill_tok_s, br.decode_steps, br.decode_ms,
-                    br.decode_tok_s, br.decode_ms_per_tok,
-                    (unsigned long long) br.l1_hits, (unsigned long long) br.l2_hits, (unsigned long long) br.l3_hits,
-                    (unsigned long long) br.dspark_rounds, (unsigned long long) br.dspark_accepted,
-                    (unsigned long long) br.dspark_drafted, br.dspark_accept_rate, br.dspark_mean_tok_per_round,
-                    br.dspark_draft_ms, br.dspark_verify_ms, br.dspark_inject_ms,
-                    br.ws_start_gib, br.ws_end_gib, br.ws_bloat_gib, br.pagefile_delta_mib);
-        if (!out_json.empty()) {
-            std::ofstream f(out_json);
-            write_bench_json(f, br, eng);
+        for (size_t pi = 0; pi < paths.size(); ++pi) {
+            std::vector<int32_t> toks;
+            if (!load_int_list(paths[pi], toks, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            archi_ds4::Ds4BenchDecodeResult br;
+            if (!eng.run_bench_decode(toks, bench_steps, br, err, use_dspark)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR bench_decode: %s\n", err.c_str());
+                return 1;
+            }
+            const double rnds = (br.dspark_rounds > 0u) ? (double) br.dspark_rounds : 1.0;
+            std::printf("[BENCH-DECODE %s] prompt=%u prefill=%.1fms (%.1f tok/s) decode=%u steps=%.1fms "
+                        "(%.2f tok/s, %.2f ms/tok) hits(L1=%llu,L2=%llu,L3=%llu) "
+                        "dspark(rounds=%llu,acc=%llu/%llu=%.3f,mean_tok=%.2f,draft=%.1fms,ver=%.1fms,inj=%.1fms) "
+                        "prof_ms/rnd(eng=%.1f,gpu_lay=%.1f,l1sub=%.1f,l2cpu=%.1f,l3nvme=%.1f,l3sub=%.1f,lm=%.1f) "
+                        "WS=%.2f->%.2f GiB (bloat=%.3f GiB, priv_delta=%.1f MiB)\n",
+                        br.dspark_enabled ? "DSPARK-ON" : "DSPARK-OFF",
+                        br.prompt_tokens, br.prefill_ms, br.prefill_tok_s, br.decode_steps, br.decode_ms,
+                        br.decode_tok_s, br.decode_ms_per_tok,
+                        (unsigned long long) br.l1_hits, (unsigned long long) br.l2_hits, (unsigned long long) br.l3_hits,
+                        (unsigned long long) br.dspark_rounds, (unsigned long long) br.dspark_accepted,
+                        (unsigned long long) br.dspark_drafted, br.dspark_accept_rate, br.dspark_mean_tok_per_round,
+                        br.dspark_draft_ms, br.dspark_verify_ms, br.dspark_inject_ms,
+                        br.prof_engram_ms / rnds, br.prof_gpu_layer_ms / rnds, br.prof_l1_submit_ms / rnds,
+                        br.prof_l2_cpu_ms / rnds, br.prof_l3_nvme_wait_ms / rnds, br.prof_l3_submit_ms / rnds,
+                        br.prof_lm_head_ms / rnds,
+                        br.ws_start_gib, br.ws_end_gib, br.ws_bloat_gib, br.pagefile_delta_mib);
+            std::fflush(stdout);
+            if (pi < outs.size()) {
+                std::ofstream f(outs[pi]);
+                write_bench_json(f, br, eng);
+            }
         }
         if (!expert_profile_save.empty()) {
             if (!eng.save_learned_profile(expert_profile_save, err)) {

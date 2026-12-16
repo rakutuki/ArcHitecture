@@ -2,19 +2,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
 //
-// own/ds4/kernels/ds4_router_moe_b70.hpp - Phase DS-3.5 Xe2 SYCL kernels for DS4:
-//   * Compile-time type-specialized Xe2 native SIMD16 quantized GEMV kernels (eliminating runtime 24-way dq_dispatch
-//     switch pressure inside inner superblock loops) with work-group SLM activation tiling:
-//       - Dedicated coalesced SIMD16 Q6_K (output.weight [129280,5120] hotspot), Q8_0, Q5_K
-//       - Compile-time specialized SIMD16 IQ2_S, IQ2_XXS, IQ3_XXS, IQ1_S, IQ2_XS, Q2_K (2x16 lanes/SB + SLM X)
+// own/ds4/kernels/ds4_router_moe_b70.hpp - Phase DS-3.5 (Rev 2) Xe2 SYCL kernels for DS4:
+//   * Zero-barrier inner-loop Split-K (P=4 subgroups/row = 64 WI/WG) compile-time type-specialized Xe2 SIMD16 GEMV:
+//       - Eliminates all 40x per-superblock work-group barriers (X <= 20 KiB resides 100% in Xe2 256 KB L1 cache!)
+//       - Coalesced 8-byte (2x u32) 4-block-per-step SIMD16 Q8_0 (100% cache-line efficiency, 4x Split-K parallelism)
+//       - Split-K P=4 SIMD16 Q6_K (`output.weight [129280,5120]` hotspot), Q5_K, Dense F32/F16/BF16
+//       - Compile-time specialized Split-K P=4 SIMD16 IQ2_S, IQ2_XXS, IQ3_XXS, IQ1_S, IQ2_XS, Q2_K
 //       - Prefill path (T >= 16): row-scaled FP16 XMX joint_matrix GEMM via `own::xmx_gemm_b70::launch_gemm`
-//   * Fused 8-Group Output LoRA GEMV (1 kernel instead of 24 pack/matmul/unpack launches per layer for T < 16)
-//   * Layer-batched multi-expert MoE kernels (3 launches per tier/bank instead of 5-8 per expert):
-//       1) BatchedExpertGateUpSwigluKernel<TYPE, MAX_NT>: fused gather + gate + up + P0-4 asym SwiGLU in 1 launch
-//       2) BatchedExpertDownKernel<TYPE, MAX_NT>: batched down projection across all active experts
+//   * Fused 8-Group Output LoRA GEMV (1 Split-K P=4 kernel instead of 24 launches/layer for T <= 6)
+//   * Layer-batched multi-expert MoE kernels (zero inner-loop barrier + Split-K P=4, 3 launches/batch):
+//       1) BatchedExpertGateUpSwigluKernel<TYPE, MAX_NT>: fused gather + gate + up + P0-4 asym SwiGLU
+//       2) BatchedExpertDownKernel<TYPE, MAX_NT>: batched Split-K P=4 down projection
 //       3) BatchedExpertDeterministicReduceKernel: strict ascending expert-ID accumulation (0-ULP OFF vs ON lossless!)
-//   * P0-3: Pure-FP32 sqrt(softplus) MoE Router (bias for Top-6 selection only, unbiased weights * 1.5, Mode 1 pin)
-//   * P0-4: Asymmetric SwiGLU clamp (up in [-10, +10], gate <= +10)
 //   * Zero `#pragma clang fp contract(off)` (ContractionOff == 0) and zero `h.depends_on(ev)` (in-order queue).
 #pragma once
 
@@ -30,7 +29,7 @@
 
 namespace archi_own::ds4_sycl {
 
-/// 64-byte aligned task descriptor for layer-batched multi-expert GPU execution (lives in host Pinned USM ring).
+/// 64-byte aligned task descriptor for layer-batched multi-expert GPU execution (lives in device/pinned USM ring).
 struct alignas(64) Ds4ExpertTaskDesc {
     const uint8_t* blob;     // Device pointer to expert blob (gate || up || down)
     int32_t tids[8];         // Token indices in [0, tc)
@@ -38,8 +37,7 @@ struct alignas(64) Ds4ExpertTaskDesc {
     uint32_t nt;             // Number of active tokens routed to this expert (1..6, max 8)
     uint32_t out_slot_base;  // Starting slot index in dev_batched_act_ / dev_batched_out_
 };
-static_assert(sizeof(Ds4ExpertTaskDesc) == 128 || sizeof(Ds4ExpertTaskDesc) == 64 || (sizeof(Ds4ExpertTaskDesc) % 64 == 0),
-              "Ds4ExpertTaskDesc must be 64-byte aligned");
+static_assert((sizeof(Ds4ExpertTaskDesc) % 64u) == 0u, "Ds4ExpertTaskDesc must be 64-byte aligned");
 
 namespace detail_ds4_moe {
 
@@ -59,7 +57,7 @@ struct RmsNormRowsKernel {
         const uint32_t t = (uint32_t) it.get_group(0);
         if (t >= T) return;
         const uint32_t lid = (uint32_t) it.get_local_id(0);
-        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);
         const float* xt = x + (size_t) t * D;
         float* yt = y + (size_t) t * D;
 
@@ -88,17 +86,16 @@ struct RmsNormRowsKernel {
 };
 
 /// P0-3: Pure-FP32 sqrt(softplus(logits)) MoE Router Top-K selection + unbiased weight normalization.
-/// 1 work-group (256 WI) per token `t`. Supports up to 512 experts (DS4 has 384).
 struct RouterSqrtSoftplusTopKKernel {
-    const float* logits;         // [T, n_expert]
-    const float* bias;           // [n_expert] or nullptr
-    const int16_t* pinned_ids;   // [T, K] or nullptr (Mode 1 discrete pinning)
-    int32_t* out_ids;            // [T, K]
-    float* out_weights;          // [T, K]
+    const float* logits;
+    const float* bias;
+    const int16_t* pinned_ids;
+    int32_t* out_ids;
+    float* out_weights;
     uint32_t T;
-    uint32_t n_expert;           // 384
-    uint32_t K;                  // 6
-    float weights_scale;         // 1.5f
+    uint32_t n_expert;
+    uint32_t K;
+    float weights_scale;
     sycl::local_accessor<float, 1> sm_scores;  // [512]
     sycl::local_accessor<float, 1> sm_biased;  // [512]
 
@@ -126,7 +123,6 @@ struct RouterSqrtSoftplusTopKKernel {
                 const int16_t* p = pinned_ids + (size_t) t * K;
                 for (uint32_t i = 0; i < K; ++i) ids[i] = (int32_t) p[i];
             } else {
-                // Exact Top-K selection over n_expert (384) with deterministic tie-break (lower id wins).
                 for (uint32_t i = 0; i < K; ++i) {
                     float best_v = -1e38f;
                     int32_t best_e = 0;
@@ -173,9 +169,9 @@ struct SwiGluAsymKernel {
 
 /// Convert F32 [T, K] to row-scaled FP16 [T, K] + `row_scales[T]` so FP16 XMX never overflows or underflows.
 struct F32ToScaledF16Kernel {
-    const float* src;      // [T, K]
-    sycl::half* dst;       // [T, K]
-    float* row_scales;     // [T]
+    const float* src;
+    sycl::half* dst;
+    float* row_scales;
     uint32_t T;
     uint32_t K;
     sycl::local_accessor<float, 1> smem;  // [16]
@@ -191,9 +187,7 @@ struct F32ToScaledF16Kernel {
         sycl::half* dr = dst + (size_t) t * K;
 
         float amax = 0.0f;
-        for (uint32_t k = lid; k < K; k += lsz) {
-            amax = sycl::fmax(amax, sycl::fabs(sr[k]));
-        }
+        for (uint32_t k = lid; k < K; k += lsz) amax = sycl::fmax(amax, sycl::fabs(sr[k]));
         auto sg = it.get_sub_group();
         amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
         if (sg.get_local_linear_id() == 0u) smem[sg.get_group_linear_id()] = amax;
@@ -201,13 +195,12 @@ struct F32ToScaledF16Kernel {
         if (lid == 0u) {
             float mx = 0.0f;
             for (uint32_t s = 0; s < lsz / 16u; ++s) mx = sycl::fmax(mx, smem[s]);
-            float sc = 1.0f;
-            float inv = 1.0f;
+            float sc = 1.0f, inv = 1.0f;
             if (mx > 0.0f) {
                 const uint32_t mx_u = sycl::bit_cast<uint32_t>(mx);
                 int32_t exp_mx = (int32_t) ((mx_u >> 23) & 0xFFu) - 127;
                 if (exp_mx < -126) exp_mx = -126;
-                int32_t shift = exp_mx - 8;  // maps mx into [256.0, 512.0)
+                int32_t shift = exp_mx - 8;
                 if (shift < -120) shift = -120;
                 if (shift > 120) shift = 120;
                 sc = sycl::bit_cast<float>((uint32_t) (shift + 127) << 23);
@@ -218,13 +211,10 @@ struct F32ToScaledF16Kernel {
         }
         sycl::group_barrier(it.get_group());
         const float inv = smem[0];
-        for (uint32_t k = lid; k < K; k += lsz) {
-            dr[k] = sycl::half(sr[k] * inv);
-        }
+        for (uint32_t k = lid; k < K; k += lsz) dr[k] = sycl::half(sr[k] * inv);
     }
 };
 
-/// Multiply each row `t` of Y[T, N] by `row_scales[t]`.
 struct RescaleRowsKernel {
     float* Y;
     const float* row_scales;
@@ -241,7 +231,6 @@ struct RescaleRowsKernel {
     }
 };
 
-/// Dequantize F32, F16, or BF16 flat array into FP16.
 struct FlatToF16Kernel {
     const void* src;
     sycl::half* dst;
@@ -251,11 +240,9 @@ struct FlatToF16Kernel {
     void operator()(sycl::id<1> id) const {
         const size_t i = id[0];
         if (i >= count) return;
-        if (ggml_type == 0) {
-            dst[i] = sycl::half(reinterpret_cast<const float*>(src)[i]);
-        } else if (ggml_type == 1) {
-            dst[i] = reinterpret_cast<const sycl::half*>(src)[i];
-        } else if (ggml_type == 30) {
+        if (ggml_type == 0) dst[i] = sycl::half(reinterpret_cast<const float*>(src)[i]);
+        else if (ggml_type == 1) dst[i] = reinterpret_cast<const sycl::half*>(src)[i];
+        else if (ggml_type == 30) {
             const uint16_t b = reinterpret_cast<const uint16_t*>(src)[i];
             dst[i] = sycl::half(sycl::bit_cast<float>((uint32_t) b << 16));
         }
@@ -263,8 +250,10 @@ struct FlatToF16Kernel {
 };
 
 // =================================================================================================
-// Compile-time type-specialized Xe2 native SIMD16 GEMV kernels (SLM activation tiling, zero switch)
+// Zero-barrier inner-loop Split-K (P=4) Compile-Time Specialized Xe2 SIMD16 GEMV Kernels
 // =================================================================================================
+
+constexpr uint32_t kSplitP = 4u;  // 4 SIMD16 subgroups = 64 WI per output row
 
 /// Compile-time single-type superblock dequantizer (covers ALL DS4 quantized types; zero runtime switch!).
 template <int TYPE, typename Out>
@@ -281,45 +270,50 @@ inline void dq_one_ds4(const void* vx, int64_t ibs, const Out& o, int tid) {
     else static_assert(TYPE == 16, "dq_one_ds4: unsupported type");
 }
 
-/// Dot-product collector reading the current 256-element activation superblock from work-group SLM `sm_x[NC * 256]`.
+/// Direct L1-cached activation dot-product collector (zero SLM copy, zero inner-loop barrier!).
 template <int NC>
-struct DotAccumSmem {
-    const float* sm_x;  // [NC, 256] in local memory
-    float* acc;         // [NC] in registers
+struct DotAccumDirect {
+    const float* X;
+    size_t base;
+    uint32_t x_stride;
+    float* acc;
 
     template <int M>
     void put(int off, const float* vals) const {
+        const size_t k0 = base + (size_t) off;
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const float* xc = sm_x + c * 256 + off;
+            const float* xc = X + (size_t) c * x_stride + k0;
             float s = acc[c];
 #pragma unroll
-            for (int j = 0; j < M; ++j) {
-                s = sycl::fma(vals[j], xc[j], s);
-            }
+            for (int j = 0; j < M; ++j) s = sycl::fma(vals[j], xc[j], s);
             acc[c] = s;
         }
     }
 };
 
-/// Dynamic-count (`nt <= MAX_NT`) SLM dot-product collector for batched multi-expert kernels (0-ULP identical to NC=1!).
+/// Direct L1-cached indexed collector for batched multi-expert gate/up (zero Gather, zero inner-loop barrier!).
 template <int MAX_NT>
-struct DotAccumSmemDyn {
-    const float* sm_x;  // [MAX_NT, 256] in local memory
-    float* acc;         // [MAX_NT] in registers
+struct DotAccumIndexed {
+    const float* X;      // dev_h_norm_ [tc, D]
+    const int32_t* tids; // td.tids[0..nt-1]
+    size_t base;
+    uint32_t D;
+    float* acc;
     uint32_t nt;
 
     template <int M>
     void put(int off, const float* vals) const {
+        const size_t k0 = base + (size_t) off;
         if constexpr (MAX_NT == 1) {
-            const float* xc = sm_x + off;
+            const float* xc = X + (size_t) tids[0] * D + k0;
             float s = acc[0];
 #pragma unroll
             for (int j = 0; j < M; ++j) s = sycl::fma(vals[j], xc[j], s);
             acc[0] = s;
         } else {
             for (uint32_t c = 0; c < nt; ++c) {
-                const float* xc = sm_x + c * 256u + (uint32_t) off;
+                const float* xc = X + (size_t) tids[c] * D + k0;
                 float s = acc[c];
 #pragma unroll
                 for (int j = 0; j < M; ++j) s = sycl::fma(vals[j], xc[j], s);
@@ -329,180 +323,135 @@ struct DotAccumSmemDyn {
     }
 };
 
-/// Direct FP32-activation x Dense (F32 / F16 / BF16) weight GEMV for NC tokens (SIMD16 + SLM X tile).
+/// Direct L1-cached contiguous collector for batched multi-expert down (zero inner-loop barrier!).
+template <int MAX_NT>
+struct DotAccumContigDyn {
+    const float* X;      // batched_act + out_slot_base * d_ff
+    size_t base;
+    uint32_t stride;
+    float* acc;
+    uint32_t nt;
+
+    template <int M>
+    void put(int off, const float* vals) const {
+        const size_t k0 = base + (size_t) off;
+        if constexpr (MAX_NT == 1) {
+            const float* xc = X + k0;
+            float s = acc[0];
+#pragma unroll
+            for (int j = 0; j < M; ++j) s = sycl::fma(vals[j], xc[j], s);
+            acc[0] = s;
+        } else {
+            for (uint32_t c = 0; c < nt; ++c) {
+                const float* xc = X + (size_t) c * stride + k0;
+                float s = acc[c];
+#pragma unroll
+                for (int j = 0; j < M; ++j) s = sycl::fma(vals[j], xc[j], s);
+                acc[c] = s;
+            }
+        }
+    }
+};
+
+/// Helper: unpack 8 int8 weights (2x uint32) and FMA with 8 contiguous FP32 activations.
+template <int NC>
+inline void q80_dot8_f32(const int8_t* qp, float d, const float* X, size_t k0, uint32_t x_stride, float (&acc)[NC]) {
+    uint32_t u0, u1;
+    std::memcpy(&u0, qp, 4);
+    std::memcpy(&u1, qp + 4, 4);
+    const float w0 = d * (float) (int8_t) (u0 & 0xFFu);
+    const float w1 = d * (float) (int8_t) ((u0 >> 8) & 0xFFu);
+    const float w2 = d * (float) (int8_t) ((u0 >> 16) & 0xFFu);
+    const float w3 = d * (float) (int8_t) ((u0 >> 24) & 0xFFu);
+    const float w4 = d * (float) (int8_t) (u1 & 0xFFu);
+    const float w5 = d * (float) (int8_t) ((u1 >> 8) & 0xFFu);
+    const float w6 = d * (float) (int8_t) ((u1 >> 16) & 0xFFu);
+    const float w7 = d * (float) (int8_t) ((u1 >> 24) & 0xFFu);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float* xc = X + (size_t) c * x_stride + k0;
+        float s = acc[c];
+        s = sycl::fma(w0, xc[0], s);
+        s = sycl::fma(w1, xc[1], s);
+        s = sycl::fma(w2, xc[2], s);
+        s = sycl::fma(w3, xc[3], s);
+        s = sycl::fma(w4, xc[4], s);
+        s = sycl::fma(w5, xc[5], s);
+        s = sycl::fma(w6, xc[6], s);
+        s = sycl::fma(w7, xc[7], s);
+        acc[c] = s;
+    }
+}
+
+/// Split-K (P=4) Xe2 SIMD16 Dense (F32 / F16 / BF16) GEMV — zero inner-loop barrier!
 template <int NC, int DENSE_TY>
-struct DenseGemvSpecKernel {
-    const void* W;         // [N, K] in F32 (0), F16 (1), or BF16 (30)
-    const float* X;        // [NC, K] with stride `x_stride`
-    float* Y;              // [NC, N] with stride `y_stride`
+struct DenseGemvSplitKKernel {
+    const void* W;
+    const float* X;
+    float* Y;
     uint32_t N;
     uint32_t K;
     uint32_t x_stride;
     uint32_t y_stride;
     int32_t accumulate;
-    sycl::local_accessor<float, 1> sm_x;  // [NC * 256]
+    sycl::local_accessor<float, 1> sm_red;  // [NC * kSplitP]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
         auto sg = it.get_sub_group();
-        const uint32_t lid = (uint32_t) it.get_local_id(0);  // 0..127
+        const uint32_t r = (uint32_t) it.get_group(0);
+        if (r >= N) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();  // 0..3
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
-        const uint32_t r = (uint32_t) it.get_group(0) * 8u + (uint32_t) sg.get_group_linear_id();
-        const bool active = (r < N);
+        const uint32_t lid = part * 16u + lane;                     // 0..63
 
         float acc[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
 
-        float* sx = sm_x.get_multi_ptr<sycl::access::decorated::no>().get();
-
-        for (uint32_t k0 = 0; k0 < K; k0 += 256u) {
-            const uint32_t tile_k = (K - k0 < 256u) ? (K - k0) : 256u;
-            for (int c = 0; c < NC; ++c) {
-                const float* xc = X + (size_t) c * x_stride + k0;
-                for (uint32_t j = lid; j < tile_k; j += 128u) {
-                    sx[c * 256 + j] = xc[j];
-                }
+        if constexpr (DENSE_TY == 0) {
+            const float* wr = reinterpret_cast<const float*>(W) + (size_t) r * K;
+            for (uint32_t k = lid; k < K; k += 64u) {
+                const float wv = wr[k];
+#pragma unroll
+                for (int c = 0; c < NC; ++c) acc[c] = sycl::fma(wv, X[(size_t) c * x_stride + k], acc[c]);
             }
-            sycl::group_barrier(it.get_group());
-
-            if (active) {
-                if constexpr (DENSE_TY == 0) {
-                    const float* wr = reinterpret_cast<const float*>(W) + (size_t) r * K + k0;
-                    for (uint32_t j = lane; j < tile_k; j += 16u) {
-                        const float wv = wr[j];
+        } else if constexpr (DENSE_TY == 1) {
+            const sycl::half* wr = reinterpret_cast<const sycl::half*>(W) + (size_t) r * K;
+            for (uint32_t k = lid; k < K; k += 64u) {
+                const float wv = (float) wr[k];
 #pragma unroll
-                        for (int c = 0; c < NC; ++c) acc[c] = sycl::fma(wv, sx[c * 256 + j], acc[c]);
-                    }
-                } else if constexpr (DENSE_TY == 1) {
-                    const sycl::half* wr = reinterpret_cast<const sycl::half*>(W) + (size_t) r * K + k0;
-                    for (uint32_t j = lane; j < tile_k; j += 16u) {
-                        const float wv = (float) wr[j];
-#pragma unroll
-                        for (int c = 0; c < NC; ++c) acc[c] = sycl::fma(wv, sx[c * 256 + j], acc[c]);
-                    }
-                } else {
-                    const uint16_t* wr = reinterpret_cast<const uint16_t*>(W) + (size_t) r * K + k0;
-                    for (uint32_t j = lane; j < tile_k; j += 16u) {
-                        const float wv = sycl::bit_cast<float>((uint32_t) wr[j] << 16);
-#pragma unroll
-                        for (int c = 0; c < NC; ++c) acc[c] = sycl::fma(wv, sx[c * 256 + j], acc[c]);
-                    }
-                }
+                for (int c = 0; c < NC; ++c) acc[c] = sycl::fma(wv, X[(size_t) c * x_stride + k], acc[c]);
             }
-            sycl::group_barrier(it.get_group());
+        } else {
+            const uint16_t* wr = reinterpret_cast<const uint16_t*>(W) + (size_t) r * K;
+            for (uint32_t k = lid; k < K; k += 64u) {
+                const float wv = sycl::bit_cast<float>((uint32_t) wr[k] << 16);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) acc[c] = sycl::fma(wv, X[(size_t) c * x_stride + k], acc[c]);
+            }
         }
 
-        if (active) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (lane == 0u) sm_red[c * (int) kSplitP + (int) part] = s;
+        }
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
-                if (lane == 0u) {
-                    float& dst = Y[(size_t) c * y_stride + r];
-                    dst = accumulate ? (dst + s) : s;
-                }
+                const float tot = sm_red[c * 4 + 0] + sm_red[c * 4 + 1] + sm_red[c * 4 + 2] + sm_red[c * 4 + 3];
+                float& dst = Y[(size_t) c * y_stride + r];
+                dst = accumulate ? (dst + tot) : tot;
             }
         }
     }
 };
 
-/// Dedicated Xe2 SIMD16 Q6_K GEMV (hotspot: `output.weight [129280, 5120]` + Attention/Engram Q6_K).
-/// Coalesced 16-lane decode (eliminates scalar `put<1>` overhead) + work-group SLM activation tiling (8 rows/WG).
+/// Dedicated Split-K (P=4) Coalesced Xe2 SIMD16 Q8_0 GEMV — 16 lanes = 4 blocks (128 B/step), 0 inner-loop barriers!
 template <int NC>
-struct Q6KGemvF32Kernel {
-    const uint8_t* W;      // [N, row_bytes] in GGML_TYPE_Q6_K (14)
-    size_t row_bytes;
-    const float* X;        // [NC, K]
-    float* Y;              // [NC, N]
-    uint32_t N;
-    uint32_t K;            // multiple of 256
-    uint32_t x_stride;
-    uint32_t y_stride;
-    int32_t accumulate;
-    sycl::local_accessor<float, 1> sm_x;  // [NC * 256]
-
-    [[sycl::reqd_sub_group_size(16)]]
-    void operator()(sycl::nd_item<1> it) const {
-        auto sg = it.get_sub_group();
-        const uint32_t lid = (uint32_t) it.get_local_id(0);         // 0..127
-        const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
-        const uint32_t r = (uint32_t) it.get_group(0) * 8u + (uint32_t) sg.get_group_linear_id();
-        const bool active = (r < N);
-
-        const auto* blks = reinterpret_cast<const own::iq_ggml::block_q6_K*>(W + (size_t) r * row_bytes);
-        const uint32_t nsb = K / 256u;
-        float acc[NC];
-#pragma unroll
-        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
-
-        float* sx = sm_x.get_multi_ptr<sycl::access::decorated::no>().get();
-
-        for (uint32_t sb = 0; sb < nsb; ++sb) {
-            const size_t k_off = (size_t) sb * 256u;
-            for (int c = 0; c < NC; ++c) {
-                const float* xc = X + (size_t) c * x_stride + k_off;
-                sx[c * 256 + lid] = xc[lid];
-                sx[c * 256 + lid + 128u] = xc[lid + 128u];
-            }
-            sycl::group_barrier(it.get_group());
-
-            if (active) {
-                const own::iq_ggml::block_q6_K* x = blks + sb;
-                const float d = (float) x->d;
-#pragma unroll
-                for (int ip = 0; ip < 2; ++ip) {
-                    const uint8_t* ql_base = x->ql + (ptrdiff_t) 64 * ip;
-                    const uint8_t* qh_base = x->qh + (ptrdiff_t) 32 * ip;
-                    const int8_t* sc0 = x->scales + 8 * ip;
-                    // Pass h=0: il = lane (0..15, sc offset 0); Pass h=1: il = lane + 16 (16..31, sc offset 1)
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const int il = (int) lane + 16 * h;
-                        const uint8_t ql0 = ql_base[il];
-                        const uint8_t ql1 = ql_base[il + 32];
-                        const uint8_t qh = qh_base[il];
-                        const int8_t* sc = sc0 + h;
-                        const float d0 = d * (float) sc[0];
-                        const float d2 = d * (float) sc[2];
-                        const float d4 = d * (float) sc[4];
-                        const float d6 = d * (float) sc[6];
-                        const float w0 = d0 * (float) ((int) ((ql0 & 0x0Fu) | (((qh >> 0) & 3u) << 4)) - 32);
-                        const float w1 = d2 * (float) ((int) ((ql1 & 0x0Fu) | (((qh >> 2) & 3u) << 4)) - 32);
-                        const float w2 = d4 * (float) ((int) ((ql0 >> 4)    | (((qh >> 4) & 3u) << 4)) - 32);
-                        const float w3 = d6 * (float) ((int) ((ql1 >> 4)    | (((qh >> 6) & 3u) << 4)) - 32);
-                        const int base = 128 * ip + il;
-#pragma unroll
-                        for (int c = 0; c < NC; ++c) {
-                            const float* xc = sx + c * 256 + base;
-                            float s = acc[c];
-                            s = sycl::fma(w0, xc[0], s);
-                            s = sycl::fma(w1, xc[32], s);
-                            s = sycl::fma(w2, xc[64], s);
-                            s = sycl::fma(w3, xc[96], s);
-                            acc[c] = s;
-                        }
-                    }
-                }
-            }
-            sycl::group_barrier(it.get_group());
-        }
-
-        if (active) {
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                const float tot = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
-                if (lane == 0u) {
-                    float& dst = Y[(size_t) c * y_stride + r];
-                    dst = accumulate ? (dst + tot) : tot;
-                }
-            }
-        }
-    }
-};
-
-/// Dedicated Xe2 SIMD16 Q8_0 GEMV (any K % 32 == 0) with 256-element SLM activation tiling (8 rows/WG).
-template <int NC>
-struct Q80GemvSpecKernel {
+struct Q80GemvSplitKKernel {
     const uint8_t* W;
     size_t row_bytes;
     const float* X;
@@ -512,15 +461,17 @@ struct Q80GemvSpecKernel {
     uint32_t x_stride;
     uint32_t y_stride;
     int32_t accumulate;
-    sycl::local_accessor<float, 1> sm_x;  // [NC * 256]
+    sycl::local_accessor<float, 1> sm_red;  // [NC * kSplitP]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
         auto sg = it.get_sub_group();
-        const uint32_t lid = (uint32_t) it.get_local_id(0);         // 0..127
+        const uint32_t r = (uint32_t) it.get_group(0);
+        if (r >= N) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();  // 0..3
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
-        const uint32_t r = (uint32_t) it.get_group(0) * 8u + (uint32_t) sg.get_group_linear_id();
-        const bool active = (r < N);
+        const uint32_t blk_in = lane >> 2;                          // 0..3 (4 blocks/subgroup step)
+        const uint32_t q4 = lane & 3u;                              // 0..3 (8 bytes/lane)
 
         const auto* blks = reinterpret_cast<const own::iq_ggml::block_q8_0*>(W + (size_t) r * row_bytes);
         const uint32_t nb = K / 32u;
@@ -528,75 +479,129 @@ struct Q80GemvSpecKernel {
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
 
-        float* sx = sm_x.get_multi_ptr<sycl::access::decorated::no>().get();
-
-        for (uint32_t b0 = 0; b0 < nb; b0 += 8u) {
-            const uint32_t b_cnt = (nb - b0 < 8u) ? (nb - b0) : 8u;
-            const uint32_t tile_k = b_cnt * 32u;
-            const size_t k_off = (size_t) b0 * 32u;
-            for (int c = 0; c < NC; ++c) {
-                const float* xc = X + (size_t) c * x_stride + k_off;
-                for (uint32_t j = lid; j < tile_k; j += 128u) {
-                    sx[c * 256 + j] = xc[j];
-                }
-            }
-            sycl::group_barrier(it.get_group());
-
-            if (active) {
-                for (uint32_t bi = 0; bi < b_cnt; ++bi) {
-                    const auto& blk = blks[b0 + bi];
-                    const float d = (float) blk.d;
-                    const float w0 = d * (float) blk.qs[lane];
-                    const float w1 = d * (float) blk.qs[lane + 16u];
-                    const uint32_t ko = bi * 32u + lane;
-#pragma unroll
-                    for (int c = 0; c < NC; ++c) {
-                        const float* xc = sx + c * 256 + ko;
-                        acc[c] = sycl::fma(w0, xc[0], acc[c]);
-                        acc[c] = sycl::fma(w1, xc[16], acc[c]);
-                    }
-                }
-            }
-            sycl::group_barrier(it.get_group());
+        for (uint32_t b = part * 4u + blk_in; b < nb; b += kSplitP * 4u) {
+            const auto& blk = blks[b];
+            q80_dot8_f32<NC>(blk.qs + q4 * 8u, (float) blk.d, X, (size_t) b * 32u + q4 * 8u, x_stride, acc);
         }
 
-        if (active) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (lane == 0u) sm_red[c * (int) kSplitP + (int) part] = s;
+        }
+        sycl::group_barrier(it.get_group());
+        if (part == 0u && lane == 0u) {
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                const float tot = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
-                if (lane == 0u) {
-                    float& dst = Y[(size_t) c * y_stride + r];
-                    dst = accumulate ? (dst + tot) : tot;
-                }
+                const float tot = sm_red[c * 4 + 0] + sm_red[c * 4 + 1] + sm_red[c * 4 + 2] + sm_red[c * 4 + 3];
+                float& dst = Y[(size_t) c * y_stride + r];
+                dst = accumulate ? (dst + tot) : tot;
             }
         }
     }
 };
 
-/// Compile-time specialized Xe2 native SIMD16 Quantized GEMV for 256-element superblock types
-/// (`IQ2_S, IQ2_XXS, IQ3_XXS, IQ1_S, IQ2_XS, Q2_K, Q5_K`).
-/// 1 SIMD16 subgroup = 1 output row (each lane covers tid=lane & tid=lane+16 -> half GRF vs SIMD32!).
-/// 8 rows/WG share the 256-element activation tile in SLM (`sm_x[NC * 256]`).
-template <int TYPE, int NC>
-struct QuantGemvSpecKernel {
-    const uint8_t* W;      // [N, row_bytes]
+/// Dedicated Split-K (P=4) Xe2 SIMD16 Q6_K GEMV (`output.weight [129280,5120]` hotspot) — 0 inner-loop barriers!
+template <int NC>
+struct Q6KGemvSplitKKernel {
+    const uint8_t* W;
     size_t row_bytes;
-    const float* X;        // [NC, K]
-    float* Y;              // [NC, N]
+    const float* X;
+    float* Y;
     uint32_t N;
-    uint32_t K;            // multiple of 256
+    uint32_t K;
     uint32_t x_stride;
     uint32_t y_stride;
     int32_t accumulate;
-    sycl::local_accessor<float, 1> sm_x;  // [NC * 256]
+    sycl::local_accessor<float, 1> sm_red;  // [NC * kSplitP]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
         auto sg = it.get_sub_group();
-        const uint32_t lid = (uint32_t) it.get_local_id(0);         // 0..127
+        const uint32_t r = (uint32_t) it.get_group(0);
+        if (r >= N) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();  // 0..3
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
-        const uint32_t r = (uint32_t) it.get_group(0) * 8u + (uint32_t) sg.get_group_linear_id();
-        const bool active = (r < N);
+
+        const auto* blks = reinterpret_cast<const own::iq_ggml::block_q6_K*>(W + (size_t) r * row_bytes);
+        const uint32_t nsb = K / 256u;
+        float acc[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+        for (uint32_t sb = part; sb < nsb; sb += kSplitP) {
+            const own::iq_ggml::block_q6_K* x = blks + sb;
+            const float d = (float) x->d;
+            const size_t sb_off = (size_t) sb * 256u;
+#pragma unroll
+            for (int ip = 0; ip < 2; ++ip) {
+                const uint8_t* ql_base = x->ql + (ptrdiff_t) 64 * ip;
+                const uint8_t* qh_base = x->qh + (ptrdiff_t) 32 * ip;
+                const int8_t* sc0 = x->scales + 8 * ip;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int il = (int) lane + 16 * h;
+                    const uint8_t ql0 = ql_base[il];
+                    const uint8_t ql1 = ql_base[il + 32];
+                    const uint8_t qh = qh_base[il];
+                    const int8_t* sc = sc0 + h;
+                    const float w0 = d * (float) sc[0] * (float) ((int) ((ql0 & 0x0Fu) | (((qh >> 0) & 3u) << 4)) - 32);
+                    const float w1 = d * (float) sc[2] * (float) ((int) ((ql1 & 0x0Fu) | (((qh >> 2) & 3u) << 4)) - 32);
+                    const float w2 = d * (float) sc[4] * (float) ((int) ((ql0 >> 4)    | (((qh >> 4) & 3u) << 4)) - 32);
+                    const float w3 = d * (float) sc[6] * (float) ((int) ((ql1 >> 4)    | (((qh >> 6) & 3u) << 4)) - 32);
+                    const size_t base = sb_off + (size_t) (128 * ip + il);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const float* xc = X + (size_t) c * x_stride + base;
+                        float s = acc[c];
+                        s = sycl::fma(w0, xc[0], s);
+                        s = sycl::fma(w1, xc[32], s);
+                        s = sycl::fma(w2, xc[64], s);
+                        s = sycl::fma(w3, xc[96], s);
+                        acc[c] = s;
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (lane == 0u) sm_red[c * (int) kSplitP + (int) part] = s;
+        }
+        sycl::group_barrier(it.get_group());
+        if (part == 0u && lane == 0u) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float tot = sm_red[c * 4 + 0] + sm_red[c * 4 + 1] + sm_red[c * 4 + 2] + sm_red[c * 4 + 3];
+                float& dst = Y[(size_t) c * y_stride + r];
+                dst = accumulate ? (dst + tot) : tot;
+            }
+        }
+    }
+};
+
+/// Compile-time specialized Split-K (P=4) Xe2 SIMD16 GEMV for 256-element superblock types — 0 inner-loop barriers!
+template <int TYPE, int NC>
+struct QuantGemvSplitKKernel {
+    const uint8_t* W;
+    size_t row_bytes;
+    const float* X;
+    float* Y;
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    int32_t accumulate;
+    sycl::local_accessor<float, 1> sm_red;  // [NC * kSplitP]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t r = (uint32_t) it.get_group(0);
+        if (r >= N) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();  // 0..3
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
 
         const uint8_t* wr = W + (size_t) r * row_bytes;
         const int64_t nsb = (int64_t) (K / 256u);
@@ -604,58 +609,30 @@ struct QuantGemvSpecKernel {
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
 
-        float* sx = sm_x.get_multi_ptr<sycl::access::decorated::no>().get();
-
-        for (int64_t sb = 0; sb < nsb; ++sb) {
-            const size_t k_off = (size_t) sb * 256u;
-            for (int c = 0; c < NC; ++c) {
-                const float* xc = X + (size_t) c * x_stride + k_off;
-                sx[c * 256 + lid] = xc[lid];
-                sx[c * 256 + lid + 128u] = xc[lid + 128u];
-            }
-            sycl::group_barrier(it.get_group());
-
-            if (active) {
-                const DotAccumSmem<NC> dot_acc{sx, acc};
-                dq_one_ds4<TYPE>(wr, sb, dot_acc, (int) lane);
-                dq_one_ds4<TYPE>(wr, sb, dot_acc, (int) (lane + 16u));
-            }
-            sycl::group_barrier(it.get_group());
+        for (int64_t sb = (int64_t) part; sb < nsb; sb += (int64_t) kSplitP) {
+            const DotAccumDirect<NC> dot_acc{X, (size_t) sb * 256u, x_stride, acc};
+            dq_one_ds4<TYPE>(wr, sb, dot_acc, (int) lane);
+            dq_one_ds4<TYPE>(wr, sb, dot_acc, (int) (lane + 16u));
         }
 
-        if (active) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (lane == 0u) sm_red[c * (int) kSplitP + (int) part] = s;
+        }
+        sycl::group_barrier(it.get_group());
+        if (part == 0u && lane == 0u) {
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                const float tot = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
-                if (lane == 0u) {
-                    float& dst = Y[(size_t) c * y_stride + r];
-                    dst = accumulate ? (dst + tot) : tot;
-                }
+                const float tot = sm_red[c * 4 + 0] + sm_red[c * 4 + 1] + sm_red[c * 4 + 2] + sm_red[c * 4 + 3];
+                float& dst = Y[(size_t) c * y_stride + r];
+                dst = accumulate ? (dst + tot) : tot;
             }
         }
     }
 };
 
-/// Generic fallback GEMV for rare/unspecialized GGML types (never hit on DS4 production tensors).
-template <int NC>
-struct DotAccumGlobal {
-    const float* X;
-    size_t base;
-    uint32_t x_stride;
-    float* acc;
-
-    template <int M>
-    void put(int off, const float* vals) const {
-        const size_t k0 = base + (size_t) off;
-        for (int c = 0; c < NC; ++c) {
-            const float* xc = X + (size_t) c * x_stride + k0;
-            float s = acc[c];
-            for (int j = 0; j < M; ++j) s = sycl::fma(vals[j], xc[j], s);
-            acc[c] = s;
-        }
-    }
-};
-
+/// Generic fallback GEMV for rare/unspecialized GGML types.
 template <int NC>
 struct QuantGemvFallbackKernel {
     const uint8_t* W;
@@ -680,7 +657,7 @@ struct QuantGemvFallbackKernel {
         float acc[NC];
         for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
         for (int64_t sb = 0; sb < nsb; ++sb) {
-            const DotAccumGlobal<NC> dot_acc{X, (size_t) sb * 256u, x_stride, acc};
+            const DotAccumDirect<NC> dot_acc{X, (size_t) sb * 256u, x_stride, acc};
             own::iq_dequant_b70::dq_dispatch(ggml_type, wr, sb, dot_acc, (int) lane);
         }
         for (int c = 0; c < NC; ++c) {
@@ -694,82 +671,11 @@ struct QuantGemvFallbackKernel {
 };
 
 // =================================================================================================
-// Fused 8-Group Block-Diagonal Output LoRA GEMV (24 launches/layer -> 1 launch/layer for T < 16!)
+// Fused 8-Group Block-Diagonal Output LoRA Split-K (P=4) GEMV (24 launches -> 1 launch, 0 loop barriers!)
 // =================================================================================================
 
 template <int NC>
-struct GroupedQ80GemvKernel {
-    const uint8_t* W;       // [G, N_g, row_bytes]
-    size_t row_bytes;
-    const float* X;         // [NC, G * K_g] with stride x_stride
-    float* Y;               // [NC, G * N_g] with stride y_stride
-    uint32_t G;
-    uint32_t N_g;
-    uint32_t K_g;
-    uint32_t x_stride;
-    uint32_t y_stride;
-    sycl::local_accessor<float, 1> sm_x;  // [NC * 256]
-
-    [[sycl::reqd_sub_group_size(16)]]
-    void operator()(sycl::nd_item<2> it) const {
-        auto sg = it.get_sub_group();
-        const uint32_t g = (uint32_t) it.get_group(0);
-        const uint32_t lid = (uint32_t) it.get_local_id(1);
-        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
-        const uint32_t r = (uint32_t) it.get_group(1) * 8u + (uint32_t) sg.get_group_linear_id();
-        const bool active = (g < G && r < N_g);
-
-        const uint8_t* Wg = W + ((size_t) g * N_g + r) * row_bytes;
-        const auto* blks = reinterpret_cast<const own::iq_ggml::block_q8_0*>(Wg);
-        const uint32_t nb = K_g / 32u;
-        float acc[NC];
-#pragma unroll
-        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
-
-        float* sx = sm_x.get_multi_ptr<sycl::access::decorated::no>().get();
-        const size_t x_col0 = (size_t) g * K_g;
-
-        for (uint32_t b0 = 0; b0 < nb; b0 += 8u) {
-            const uint32_t b_cnt = (nb - b0 < 8u) ? (nb - b0) : 8u;
-            const uint32_t tile_k = b_cnt * 32u;
-            const size_t k_off = x_col0 + (size_t) b0 * 32u;
-            for (int c = 0; c < NC; ++c) {
-                const float* xc = X + (size_t) c * x_stride + k_off;
-                for (uint32_t j = lid; j < tile_k; j += 128u) sx[c * 256 + j] = xc[j];
-            }
-            sycl::group_barrier(it.get_group());
-
-            if (active) {
-                for (uint32_t bi = 0; bi < b_cnt; ++bi) {
-                    const auto& blk = blks[b0 + bi];
-                    const float d = (float) blk.d;
-                    const float w0 = d * (float) blk.qs[lane];
-                    const float w1 = d * (float) blk.qs[lane + 16u];
-                    const uint32_t ko = bi * 32u + lane;
-#pragma unroll
-                    for (int c = 0; c < NC; ++c) {
-                        const float* xc = sx + c * 256 + ko;
-                        acc[c] = sycl::fma(w0, xc[0], acc[c]);
-                        acc[c] = sycl::fma(w1, xc[16], acc[c]);
-                    }
-                }
-            }
-            sycl::group_barrier(it.get_group());
-        }
-
-        if (active) {
-            const size_t y_col = (size_t) g * N_g + r;
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                const float tot = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
-                if (lane == 0u) Y[(size_t) c * y_stride + y_col] = tot;
-            }
-        }
-    }
-};
-
-template <int NC>
-struct GroupedQ6KGemvKernel {
+struct GroupedQ80SplitKKernel {
     const uint8_t* W;
     size_t row_bytes;
     const float* X;
@@ -779,97 +685,137 @@ struct GroupedQ6KGemvKernel {
     uint32_t K_g;
     uint32_t x_stride;
     uint32_t y_stride;
-    sycl::local_accessor<float, 1> sm_x;  // [NC * 256]
+    sycl::local_accessor<float, 1> sm_red;  // [NC * kSplitP]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<2> it) const {
         auto sg = it.get_sub_group();
         const uint32_t g = (uint32_t) it.get_group(0);
-        const uint32_t lid = (uint32_t) it.get_local_id(1);
+        const uint32_t r = (uint32_t) it.get_group(1);
+        if (g >= G || r >= N_g) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();
-        const uint32_t r = (uint32_t) it.get_group(1) * 8u + (uint32_t) sg.get_group_linear_id();
-        const bool active = (g < G && r < N_g);
+        const uint32_t blk_in = lane >> 2;
+        const uint32_t q4 = lane & 3u;
 
-        const auto* blks = reinterpret_cast<const own::iq_ggml::block_q6_K*>(W + ((size_t) g * N_g + r) * row_bytes);
-        const uint32_t nsb = K_g / 256u;
+        const auto* blks = reinterpret_cast<const own::iq_ggml::block_q8_0*>(W + ((size_t) g * N_g + r) * row_bytes);
+        const uint32_t nb = K_g / 32u;
+        const size_t x_col0 = (size_t) g * K_g;
         float acc[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
 
-        float* sx = sm_x.get_multi_ptr<sycl::access::decorated::no>().get();
-        const size_t x_col0 = (size_t) g * K_g;
-
-        for (uint32_t sb = 0; sb < nsb; ++sb) {
-            const size_t k_off = x_col0 + (size_t) sb * 256u;
-            for (int c = 0; c < NC; ++c) {
-                const float* xc = X + (size_t) c * x_stride + k_off;
-                sx[c * 256 + lid] = xc[lid];
-                sx[c * 256 + lid + 128u] = xc[lid + 128u];
-            }
-            sycl::group_barrier(it.get_group());
-
-            if (active) {
-                const own::iq_ggml::block_q6_K* x = blks + sb;
-                const float d = (float) x->d;
-#pragma unroll
-                for (int ip = 0; ip < 2; ++ip) {
-                    const uint8_t* ql_base = x->ql + (ptrdiff_t) 64 * ip;
-                    const uint8_t* qh_base = x->qh + (ptrdiff_t) 32 * ip;
-                    const int8_t* sc0 = x->scales + 8 * ip;
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const int il = (int) lane + 16 * h;
-                        const uint8_t ql0 = ql_base[il];
-                        const uint8_t ql1 = ql_base[il + 32];
-                        const uint8_t qh = qh_base[il];
-                        const int8_t* sc = sc0 + h;
-                        const float d0 = d * (float) sc[0];
-                        const float d2 = d * (float) sc[2];
-                        const float d4 = d * (float) sc[4];
-                        const float d6 = d * (float) sc[6];
-                        const float w0 = d0 * (float) ((int) ((ql0 & 0x0Fu) | (((qh >> 0) & 3u) << 4)) - 32);
-                        const float w1 = d2 * (float) ((int) ((ql1 & 0x0Fu) | (((qh >> 2) & 3u) << 4)) - 32);
-                        const float w2 = d4 * (float) ((int) ((ql0 >> 4)    | (((qh >> 4) & 3u) << 4)) - 32);
-                        const float w3 = d6 * (float) ((int) ((ql1 >> 4)    | (((qh >> 6) & 3u) << 4)) - 32);
-                        const int base = 128 * ip + il;
-#pragma unroll
-                        for (int c = 0; c < NC; ++c) {
-                            const float* xc = sx + c * 256 + base;
-                            float s = acc[c];
-                            s = sycl::fma(w0, xc[0], s);
-                            s = sycl::fma(w1, xc[32], s);
-                            s = sycl::fma(w2, xc[64], s);
-                            s = sycl::fma(w3, xc[96], s);
-                            acc[c] = s;
-                        }
-                    }
-                }
-            }
-            sycl::group_barrier(it.get_group());
+        for (uint32_t b = part * 4u + blk_in; b < nb; b += kSplitP * 4u) {
+            const auto& blk = blks[b];
+            q80_dot8_f32<NC>(blk.qs + q4 * 8u, (float) blk.d, X, x_col0 + (size_t) b * 32u + q4 * 8u, x_stride, acc);
         }
 
-        if (active) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (lane == 0u) sm_red[c * (int) kSplitP + (int) part] = s;
+        }
+        sycl::group_barrier(it.get_group());
+        if (part == 0u && lane == 0u) {
             const size_t y_col = (size_t) g * N_g + r;
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                const float tot = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
-                if (lane == 0u) Y[(size_t) c * y_stride + y_col] = tot;
+                Y[(size_t) c * y_stride + y_col] =
+                    sm_red[c * 4 + 0] + sm_red[c * 4 + 1] + sm_red[c * 4 + 2] + sm_red[c * 4 + 3];
+            }
+        }
+    }
+};
+
+template <int NC>
+struct GroupedQ6KSplitKKernel {
+    const uint8_t* W;
+    size_t row_bytes;
+    const float* X;
+    float* Y;
+    uint32_t G;
+    uint32_t N_g;
+    uint32_t K_g;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    sycl::local_accessor<float, 1> sm_red;  // [NC * kSplitP]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<2> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t g = (uint32_t) it.get_group(0);
+        const uint32_t r = (uint32_t) it.get_group(1);
+        if (g >= G || r >= N_g) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+
+        const auto* blks = reinterpret_cast<const own::iq_ggml::block_q6_K*>(W + ((size_t) g * N_g + r) * row_bytes);
+        const uint32_t nsb = K_g / 256u;
+        const size_t x_col0 = (size_t) g * K_g;
+        float acc[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+        for (uint32_t sb = part; sb < nsb; sb += kSplitP) {
+            const own::iq_ggml::block_q6_K* x = blks + sb;
+            const float d = (float) x->d;
+            const size_t sb_off = x_col0 + (size_t) sb * 256u;
+#pragma unroll
+            for (int ip = 0; ip < 2; ++ip) {
+                const uint8_t* ql_base = x->ql + (ptrdiff_t) 64 * ip;
+                const uint8_t* qh_base = x->qh + (ptrdiff_t) 32 * ip;
+                const int8_t* sc0 = x->scales + 8 * ip;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int il = (int) lane + 16 * h;
+                    const uint8_t ql0 = ql_base[il];
+                    const uint8_t ql1 = ql_base[il + 32];
+                    const uint8_t qh = qh_base[il];
+                    const int8_t* sc = sc0 + h;
+                    const float w0 = d * (float) sc[0] * (float) ((int) ((ql0 & 0x0Fu) | (((qh >> 0) & 3u) << 4)) - 32);
+                    const float w1 = d * (float) sc[2] * (float) ((int) ((ql1 & 0x0Fu) | (((qh >> 2) & 3u) << 4)) - 32);
+                    const float w2 = d * (float) sc[4] * (float) ((int) ((ql0 >> 4)    | (((qh >> 4) & 3u) << 4)) - 32);
+                    const float w3 = d * (float) sc[6] * (float) ((int) ((ql1 >> 4)    | (((qh >> 6) & 3u) << 4)) - 32);
+                    const size_t base = sb_off + (size_t) (128 * ip + il);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const float* xc = X + (size_t) c * x_stride + base;
+                        float s = acc[c];
+                        s = sycl::fma(w0, xc[0], s);
+                        s = sycl::fma(w1, xc[32], s);
+                        s = sycl::fma(w2, xc[64], s);
+                        s = sycl::fma(w3, xc[96], s);
+                        acc[c] = s;
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (lane == 0u) sm_red[c * (int) kSplitP + (int) part] = s;
+        }
+        sycl::group_barrier(it.get_group());
+        if (part == 0u && lane == 0u) {
+            const size_t y_col = (size_t) g * N_g + r;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                Y[(size_t) c * y_stride + y_col] =
+                    sm_red[c * 4 + 0] + sm_red[c * 4 + 1] + sm_red[c * 4 + 2] + sm_red[c * 4 + 3];
             }
         }
     }
 };
 
 // =================================================================================================
-// Layer-Batched Multi-Expert MoE Kernels (3 launches/batch, strict ascending expert-ID determinism!)
+// Zero-barrier Split-K (P=4) Layer-Batched Multi-Expert MoE Kernels (strict 0-ULP determinism!)
 // =================================================================================================
 
-/// Kernel 1: Fused Gather + Gate GEMV + Up GEMV + P0-4 Asymmetric SwiGLU across all `n_tasks` experts in one launch!
-///   * 1 WG (128 WI = 8 SIMD16 subgroups) computes 8 rows of BOTH gate and up for expert `tasks[task_idx]`,
-///     sharing a single SLM activation tile `sm_x[MAX_NT * 256]` between gate & up.
-///   * Output is written contiguously to `batched_act[(td.out_slot_base + c) * d_ff + r]`.
+/// Kernel 1: Fused Gather + Gate + Up + P0-4 Asymmetric SwiGLU across all `n_tasks` experts (Split-K P=4, 0 loop barriers!).
 template <int TYPE, int MAX_NT>
 struct BatchedExpertGateUpSwigluKernel {
-    const Ds4ExpertTaskDesc* tasks;  // [n_tasks] in host Pinned USM (or device)
+    const Ds4ExpertTaskDesc* tasks;
     const float* X;                  // dev_h_norm_ [tc, D]
     float* batched_act;              // [total_hits, d_ff]
     uint32_t n_tasks;
@@ -878,18 +824,17 @@ struct BatchedExpertGateUpSwigluKernel {
     size_t gu_rb;
     size_t up_off;
     float clamp_val;
-    sycl::local_accessor<float, 1> sm_x;  // [MAX_NT * 256]
+    sycl::local_accessor<float, 1> sm_red;  // [2 * MAX_NT * kSplitP]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<2> it) const {
 #pragma clang fp reciprocal(off)
         auto sg = it.get_sub_group();
         const uint32_t task_idx = (uint32_t) it.get_group(0);
-        if (task_idx >= n_tasks) return;
-        const uint32_t lid = (uint32_t) it.get_local_id(1);         // 0..127
+        const uint32_t r = (uint32_t) it.get_group(1);
+        if (task_idx >= n_tasks || r >= d_ff) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();  // 0..3
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
-        const uint32_t r = (uint32_t) it.get_group(1) * 8u + (uint32_t) sg.get_group_linear_id();
-        const bool active = (r < d_ff);
 
         const Ds4ExpertTaskDesc td = tasks[task_idx];
         const uint32_t nt = (MAX_NT == 1) ? 1u : td.nt;
@@ -904,113 +849,101 @@ struct BatchedExpertGateUpSwigluKernel {
             u_acc[c] = 0.0f;
         }
 
-        float* sx = sm_x.get_multi_ptr<sycl::access::decorated::no>().get();
         const int64_t nsb = (int64_t) (D / 256u);
+        for (int64_t sb = (int64_t) part; sb < nsb; sb += (int64_t) kSplitP) {
+            const size_t base = (size_t) sb * 256u;
+            const DotAccumIndexed<MAX_NT> g_dot{X, td.tids, base, D, g_acc, nt};
+            dq_one_ds4<TYPE>(wg_row, sb, g_dot, (int) lane);
+            dq_one_ds4<TYPE>(wg_row, sb, g_dot, (int) (lane + 16u));
 
-        for (int64_t sb = 0; sb < nsb; ++sb) {
-            const size_t k_off = (size_t) sb * 256u;
-            for (uint32_t c = 0; c < nt; ++c) {
-                const float* xc = X + (size_t) td.tids[c] * D + k_off;
-                sx[c * 256u + lid] = xc[lid];
-                sx[c * 256u + lid + 128u] = xc[lid + 128u];
-            }
-            sycl::group_barrier(it.get_group());
-
-            if (active) {
-                const DotAccumSmemDyn<MAX_NT> g_dot{sx, g_acc, nt};
-                dq_one_ds4<TYPE>(wg_row, sb, g_dot, (int) lane);
-                dq_one_ds4<TYPE>(wg_row, sb, g_dot, (int) (lane + 16u));
-
-                const DotAccumSmemDyn<MAX_NT> u_dot{sx, u_acc, nt};
-                dq_one_ds4<TYPE>(wu_row, sb, u_dot, (int) lane);
-                dq_one_ds4<TYPE>(wu_row, sb, u_dot, (int) (lane + 16u));
-            }
-            sycl::group_barrier(it.get_group());
+            const DotAccumIndexed<MAX_NT> u_dot{X, td.tids, base, D, u_acc, nt};
+            dq_one_ds4<TYPE>(wu_row, sb, u_dot, (int) lane);
+            dq_one_ds4<TYPE>(wu_row, sb, u_dot, (int) (lane + 16u));
         }
 
-        if (active) {
+        for (uint32_t c = 0; c < nt; ++c) {
+            const float gs = sycl::reduce_over_group(sg, g_acc[c], sycl::plus<float>());
+            const float us = sycl::reduce_over_group(sg, u_acc[c], sycl::plus<float>());
+            if (lane == 0u) {
+                sm_red[(size_t) c * 4u + part] = gs;
+                sm_red[(size_t) (MAX_NT + (int) c) * 4u + part] = us;
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        if (part == 0u && lane == 0u) {
             for (uint32_t c = 0; c < nt; ++c) {
-                float g = sycl::reduce_over_group(sg, g_acc[c], sycl::plus<float>());
-                float u = sycl::reduce_over_group(sg, u_acc[c], sycl::plus<float>());
-                if (lane == 0u) {
-                    if (g > clamp_val) g = clamp_val;
-                    if (u > clamp_val) u = clamp_val;
-                    if (u < -clamp_val) u = -clamp_val;
-                    const float act = (g / (1.0f + sycl::exp(-g))) * u;
-                    batched_act[(size_t) (td.out_slot_base + c) * d_ff + r] = act;
-                }
+                const size_t gi = (size_t) c * 4u;
+                const size_t ui = (size_t) (MAX_NT + (int) c) * 4u;
+                float g = sm_red[gi + 0] + sm_red[gi + 1] + sm_red[gi + 2] + sm_red[gi + 3];
+                float u = sm_red[ui + 0] + sm_red[ui + 1] + sm_red[ui + 2] + sm_red[ui + 3];
+                if (g > clamp_val) g = clamp_val;
+                if (u > clamp_val) u = clamp_val;
+                if (u < -clamp_val) u = -clamp_val;
+                const float act = (g / (1.0f + sycl::exp(-g))) * u;
+                batched_act[(size_t) (td.out_slot_base + c) * d_ff + r] = act;
             }
         }
     }
 };
 
-/// Kernel 2: Batched Down projection across all `n_tasks` experts in one launch!
-///   * Reads `batched_act[(td.out_slot_base + c) * d_ff]` into SLM and writes `batched_out[(td.out_slot_base + c) * D + r]`.
+/// Kernel 2: Batched Split-K (P=4) Down projection across all `n_tasks` experts — 0 inner-loop barriers!
 template <int TYPE, int MAX_NT>
 struct BatchedExpertDownKernel {
-    const Ds4ExpertTaskDesc* tasks;  // [n_tasks]
-    const float* batched_act;        // [total_hits, d_ff]
-    float* batched_out;              // [total_hits, D]
+    const Ds4ExpertTaskDesc* tasks;
+    const float* batched_act;
+    float* batched_out;
     uint32_t n_tasks;
     uint32_t D;
-    uint32_t d_ff;                   // multiple of 256
+    uint32_t d_ff;
     size_t d_rb;
     size_t down_off;
-    sycl::local_accessor<float, 1> sm_x;  // [MAX_NT * 256]
+    sycl::local_accessor<float, 1> sm_red;  // [MAX_NT * kSplitP]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<2> it) const {
         auto sg = it.get_sub_group();
         const uint32_t task_idx = (uint32_t) it.get_group(0);
-        if (task_idx >= n_tasks) return;
-        const uint32_t lid = (uint32_t) it.get_local_id(1);
-        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
-        const uint32_t r = (uint32_t) it.get_group(1) * 8u + (uint32_t) sg.get_group_linear_id();
-        const bool active = (r < D);
+        const uint32_t r = (uint32_t) it.get_group(1);
+        if (task_idx >= n_tasks || r >= D) return;
+        const uint32_t part = (uint32_t) sg.get_group_linear_id();  // 0..3
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
 
         const Ds4ExpertTaskDesc td = tasks[task_idx];
         const uint32_t nt = (MAX_NT == 1) ? 1u : td.nt;
         const uint8_t* wd_row = td.blob + down_off + (size_t) r * d_rb;
+        const float* act_base = batched_act + (size_t) td.out_slot_base * d_ff;
 
         float acc[MAX_NT];
 #pragma unroll
         for (int c = 0; c < MAX_NT; ++c) acc[c] = 0.0f;
 
-        float* sx = sm_x.get_multi_ptr<sycl::access::decorated::no>().get();
         const int64_t nsb = (int64_t) (d_ff / 256u);
-
-        for (int64_t sb = 0; sb < nsb; ++sb) {
-            const size_t k_off = (size_t) sb * 256u;
-            for (uint32_t c = 0; c < nt; ++c) {
-                const float* xc = batched_act + (size_t) (td.out_slot_base + c) * d_ff + k_off;
-                sx[c * 256u + lid] = xc[lid];
-                sx[c * 256u + lid + 128u] = xc[lid + 128u];
-            }
-            sycl::group_barrier(it.get_group());
-
-            if (active) {
-                const DotAccumSmemDyn<MAX_NT> dot_acc{sx, acc, nt};
-                dq_one_ds4<TYPE>(wd_row, sb, dot_acc, (int) lane);
-                dq_one_ds4<TYPE>(wd_row, sb, dot_acc, (int) (lane + 16u));
-            }
-            sycl::group_barrier(it.get_group());
+        for (int64_t sb = (int64_t) part; sb < nsb; sb += (int64_t) kSplitP) {
+            const DotAccumContigDyn<MAX_NT> dot_acc{act_base, (size_t) sb * 256u, d_ff, acc, nt};
+            dq_one_ds4<TYPE>(wd_row, sb, dot_acc, (int) lane);
+            dq_one_ds4<TYPE>(wd_row, sb, dot_acc, (int) (lane + 16u));
         }
 
-        if (active) {
+        for (uint32_t c = 0; c < nt; ++c) {
+            const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (lane == 0u) sm_red[(size_t) c * 4u + part] = s;
+        }
+        sycl::group_barrier(it.get_group());
+        if (part == 0u && lane == 0u) {
             for (uint32_t c = 0; c < nt; ++c) {
-                const float tot = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
-                if (lane == 0u) batched_out[(size_t) (td.out_slot_base + c) * D + r] = tot;
+                const size_t oi = (size_t) c * 4u;
+                batched_out[(size_t) (td.out_slot_base + c) * D + r] =
+                    sm_red[oi + 0] + sm_red[oi + 1] + sm_red[oi + 2] + sm_red[oi + 3];
             }
         }
     }
 };
 
 /// Kernel 3: Strict ascending expert-ID deterministic weighted accumulation into `dst[tc, D]`.
-/// Guarantees 0-ULP bit-identical summation order between DSpark OFF (tc=1) and DSpark ON (tc<=6)!
 struct BatchedExpertDeterministicReduceKernel {
-    const Ds4ExpertTaskDesc* tasks;  // [n_tasks] sorted in ascending expert-ID order
-    const float* batched_out;        // [total_hits, D]
-    float* dst;                      // dev_sub_out_ [tc, D]
+    const Ds4ExpertTaskDesc* tasks;
+    const float* batched_out;
+    float* dst;
     uint32_t n_tasks;
     uint32_t tc;
     uint32_t D;
@@ -1025,7 +958,7 @@ struct BatchedExpertDeterministicReduceKernel {
             for (uint32_t c = 0; c < td.nt; ++c) {
                 if (td.tids[c] == (int32_t) t) {
                     sum += td.twts[c] * batched_out[(size_t) (td.out_slot_base + c) * D + d];
-                    break;  // each token appears at most once per expert
+                    break;
                 }
             }
         }
@@ -1033,12 +966,11 @@ struct BatchedExpertDeterministicReduceKernel {
     }
 };
 
-/// Add weighted rows from expert output `src[nt, D]` into `dst[T, D]` using `tok_ids[nt]` and `tok_weights[nt]`.
 struct ScatterAddWeightedKernel {
-    const float* src;          // [nt, D]
-    const int32_t* tok_ids;    // [nt]
-    const float* tok_weights;  // [nt]
-    float* dst;                // [T, D]
+    const float* src;
+    const int32_t* tok_ids;
+    const float* tok_weights;
+    float* dst;
     uint32_t nt;
     uint32_t D;
 
@@ -1046,13 +978,10 @@ struct ScatterAddWeightedKernel {
         const uint32_t i = (uint32_t) it.get_global_id(0);
         const uint32_t d = (uint32_t) it.get_global_id(1);
         if (i >= nt || d >= D) return;
-        const int32_t tok = tok_ids[i];
-        const float w = tok_weights[i];
-        dst[(size_t) tok * D + d] += w * src[(size_t) i * D + d];
+        dst[(size_t) tok_ids[i] * D + d] += tok_weights[i] * src[(size_t) i * D + d];
     }
 };
 
-/// Gather `nt` rows from `src[T, D]` into contiguous `dst[nt, D]` using `tok_ids[nt]`.
 struct GatherRowsKernel {
     const float* src;
     const int32_t* tok_ids;
@@ -1068,7 +997,6 @@ struct GatherRowsKernel {
     }
 };
 
-/// Simple vector add / scale helpers.
 struct AddInplaceKernel {
     float* dst;
     const float* src;
@@ -1090,7 +1018,6 @@ struct ScaleInplaceKernel {
     }
 };
 
-/// Pack a strided sub-matrix `[T, cols]` from `src[T, src_stride]` starting at column `col_off` into contiguous `dst[T, cols]`.
 struct PackStridedColsKernel {
     const float* src;
     float* dst;
@@ -1105,7 +1032,6 @@ struct PackStridedColsKernel {
     }
 };
 
-/// Unpack contiguous `src[T, cols]` into `dst[T, dst_stride]` starting at column `col_off`.
 struct UnpackStridedColsKernel {
     const float* src;
     float* dst;
@@ -1120,32 +1046,31 @@ struct UnpackStridedColsKernel {
     }
 };
 
-// ---- Launchers for specialized GEMV kernels -----------------------------------------------------
+// ---- Launchers for Split-K P=4 specialized GEMV kernels -----------------------------------------
 
 template <int NC>
 inline void launch_dense_gemv_n(sycl::queue& q, const void* W, int32_t ggml_type, const float* X, float* Y,
                                 uint32_t N, uint32_t K, uint32_t x_stride, uint32_t y_stride, bool acc) {
-    const size_t wg = 128;  // 8 SIMD16 subgroups = 8 rows per WG
-    const size_t n_wg = ((size_t) N + 7u) / 8u;
-    const size_t gs = n_wg * wg;
+    const size_t wg = 16u * kSplitP;  // 64 WI = 4 SIMD16 subgroups per row
+    const size_t gs = (size_t) N * wg;
     const int32_t ai = acc ? 1 : 0;
     if (ggml_type == 0) {
         q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sm_x((size_t) NC * 256u, h);
+            sycl::local_accessor<float, 1> sm_red((size_t) NC * kSplitP, h);
             h.parallel_for(sycl::nd_range<1>(gs, wg),
-                           DenseGemvSpecKernel<NC, 0>{W, X, Y, N, K, x_stride, y_stride, ai, sm_x});
+                           DenseGemvSplitKKernel<NC, 0>{W, X, Y, N, K, x_stride, y_stride, ai, sm_red});
         });
     } else if (ggml_type == 1) {
         q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sm_x((size_t) NC * 256u, h);
+            sycl::local_accessor<float, 1> sm_red((size_t) NC * kSplitP, h);
             h.parallel_for(sycl::nd_range<1>(gs, wg),
-                           DenseGemvSpecKernel<NC, 1>{W, X, Y, N, K, x_stride, y_stride, ai, sm_x});
+                           DenseGemvSplitKKernel<NC, 1>{W, X, Y, N, K, x_stride, y_stride, ai, sm_red});
         });
     } else {
         q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sm_x((size_t) NC * 256u, h);
+            sycl::local_accessor<float, 1> sm_red((size_t) NC * kSplitP, h);
             h.parallel_for(sycl::nd_range<1>(gs, wg),
-                           DenseGemvSpecKernel<NC, 30>{W, X, Y, N, K, x_stride, y_stride, ai, sm_x});
+                           DenseGemvSplitKKernel<NC, 30>{W, X, Y, N, K, x_stride, y_stride, ai, sm_red});
         });
     }
 }
@@ -1153,12 +1078,12 @@ inline void launch_dense_gemv_n(sycl::queue& q, const void* W, int32_t ggml_type
 template <int TYPE, int NC>
 inline void submit_quant_spec(sycl::queue& q, const uint8_t* W, size_t row_bytes, const float* X, float* Y,
                               uint32_t N, uint32_t K, uint32_t x_stride, uint32_t y_stride, int32_t ai) {
-    const size_t wg = 128;  // 8 SIMD16 subgroups = 8 rows per WG
-    const size_t gs = (((size_t) N + 7u) / 8u) * wg;
+    const size_t wg = 16u * kSplitP;
+    const size_t gs = (size_t) N * wg;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> sm_x((size_t) NC * 256u, h);
+        sycl::local_accessor<float, 1> sm_red((size_t) NC * kSplitP, h);
         h.parallel_for(sycl::nd_range<1>(gs, wg),
-                       QuantGemvSpecKernel<TYPE, NC>{W, row_bytes, X, Y, N, K, x_stride, y_stride, ai, sm_x});
+                       QuantGemvSplitKKernel<TYPE, NC>{W, row_bytes, X, Y, N, K, x_stride, y_stride, ai, sm_red});
     });
 }
 
@@ -1167,22 +1092,22 @@ inline void launch_quant_gemv_n(sycl::queue& q, const uint8_t* W, size_t row_byt
                                 const float* X, float* Y, uint32_t N, uint32_t K,
                                 uint32_t x_stride, uint32_t y_stride, bool acc) {
     const int32_t ai = acc ? 1 : 0;
-    const size_t wg = 128;
-    const size_t gs = (((size_t) N + 7u) / 8u) * wg;
+    const size_t wg = 16u * kSplitP;
+    const size_t gs = (size_t) N * wg;
 
     if (ggml_type == 8) {
         q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sm_x((size_t) NC * 256u, h);
+            sycl::local_accessor<float, 1> sm_red((size_t) NC * kSplitP, h);
             h.parallel_for(sycl::nd_range<1>(gs, wg),
-                           Q80GemvSpecKernel<NC>{W, row_bytes, X, Y, N, K, x_stride, y_stride, ai, sm_x});
+                           Q80GemvSplitKKernel<NC>{W, row_bytes, X, Y, N, K, x_stride, y_stride, ai, sm_red});
         });
         return;
     }
     if (ggml_type == 14 && (K % 256u) == 0u) {
         q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sm_x((size_t) NC * 256u, h);
+            sycl::local_accessor<float, 1> sm_red((size_t) NC * kSplitP, h);
             h.parallel_for(sycl::nd_range<1>(gs, wg),
-                           Q6KGemvF32Kernel<NC>{W, row_bytes, X, Y, N, K, x_stride, y_stride, ai, sm_x});
+                           Q6KGemvSplitKKernel<NC>{W, row_bytes, X, Y, N, K, x_stride, y_stride, ai, sm_red});
         });
         return;
     }
@@ -1210,21 +1135,21 @@ template <int NC>
 inline bool launch_grouped_gemv_n(sycl::queue& q, const uint8_t* W, size_t row_bytes, int32_t ggml_type,
                                   const float* X, float* Y, uint32_t G, uint32_t N_g, uint32_t K_g,
                                   uint32_t x_stride, uint32_t y_stride) {
-    const size_t wg = 128;
-    const size_t gs1 = (((size_t) N_g + 7u) / 8u) * wg;
+    const size_t wg = 16u * kSplitP;
+    const size_t gs1 = (size_t) N_g * wg;
     if (ggml_type == 8 && (K_g % 32u) == 0u) {
         q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sm_x((size_t) NC * 256u, h);
+            sycl::local_accessor<float, 1> sm_red((size_t) NC * kSplitP, h);
             h.parallel_for(sycl::nd_range<2>({(size_t) G, gs1}, {1, wg}),
-                           GroupedQ80GemvKernel<NC>{W, row_bytes, X, Y, G, N_g, K_g, x_stride, y_stride, sm_x});
+                           GroupedQ80SplitKKernel<NC>{W, row_bytes, X, Y, G, N_g, K_g, x_stride, y_stride, sm_red});
         });
         return true;
     }
     if (ggml_type == 14 && (K_g % 256u) == 0u) {
         q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> sm_x((size_t) NC * 256u, h);
+            sycl::local_accessor<float, 1> sm_red((size_t) NC * kSplitP, h);
             h.parallel_for(sycl::nd_range<2>({(size_t) G, gs1}, {1, wg}),
-                           GroupedQ6KGemvKernel<NC>{W, row_bytes, X, Y, G, N_g, K_g, x_stride, y_stride, sm_x});
+                           GroupedQ6KSplitKKernel<NC>{W, row_bytes, X, Y, G, N_g, K_g, x_stride, y_stride, sm_red});
         });
         return true;
     }
@@ -1235,13 +1160,13 @@ template <int TYPE, int MAX_NT>
 inline void submit_batched_gu(sycl::queue& q, const Ds4ExpertTaskDesc* tasks, const float* X, float* batched_act,
                               uint32_t n_tasks, uint32_t D, uint32_t d_ff, size_t gu_rb, size_t up_off,
                               float clamp_val) {
-    const size_t wg = 128;
-    const size_t gs1 = (((size_t) d_ff + 7u) / 8u) * wg;
+    const size_t wg = 16u * kSplitP;
+    const size_t gs1 = (size_t) d_ff * wg;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> sm_x((size_t) MAX_NT * 256u, h);
+        sycl::local_accessor<float, 1> sm_red(2u * (size_t) MAX_NT * kSplitP, h);
         h.parallel_for(sycl::nd_range<2>({(size_t) n_tasks, gs1}, {1, wg}),
                        BatchedExpertGateUpSwigluKernel<TYPE, MAX_NT>{
-                           tasks, X, batched_act, n_tasks, D, d_ff, gu_rb, up_off, clamp_val, sm_x});
+                           tasks, X, batched_act, n_tasks, D, d_ff, gu_rb, up_off, clamp_val, sm_red});
     });
 }
 
@@ -1249,13 +1174,13 @@ template <int TYPE, int MAX_NT>
 inline void submit_batched_down(sycl::queue& q, const Ds4ExpertTaskDesc* tasks, const float* batched_act,
                                 float* batched_out, uint32_t n_tasks, uint32_t D, uint32_t d_ff, size_t d_rb,
                                 size_t down_off) {
-    const size_t wg = 128;
-    const size_t gs1 = (((size_t) D + 7u) / 8u) * wg;
+    const size_t wg = 16u * kSplitP;
+    const size_t gs1 = (size_t) D * wg;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> sm_x((size_t) MAX_NT * 256u, h);
+        sycl::local_accessor<float, 1> sm_red((size_t) MAX_NT * kSplitP, h);
         h.parallel_for(sycl::nd_range<2>({(size_t) n_tasks, gs1}, {1, wg}),
                        BatchedExpertDownKernel<TYPE, MAX_NT>{
-                           tasks, batched_act, batched_out, n_tasks, D, d_ff, d_rb, down_off, sm_x});
+                           tasks, batched_act, batched_out, n_tasks, D, d_ff, d_rb, down_off, sm_red});
     });
 }
 
@@ -1331,8 +1256,6 @@ inline bool ds4_batched_expert_types_supported(int32_t gu_type, int32_t d_type, 
     return ok(gu_type) && ok(d_type);
 }
 
-/// Launch 3-kernel layer-batched multi-expert execution (GateUp+SwiGLU -> Down -> Deterministic Ascending Reduce).
-/// `tasks` must reside in device USM or host Pinned USM (`sycl::malloc_host`) and remain valid until GPU completes.
 inline bool launch_batched_experts_f32(sycl::queue& q, const Ds4ExpertTaskDesc* tasks, uint32_t n_tasks,
                                        uint32_t max_nt, uint32_t tc, const float* X_norm, float* batched_act,
                                        float* batched_out, float* sub_out, uint32_t D, uint32_t d_ff,
@@ -1363,7 +1286,6 @@ inline bool launch_batched_experts_f32(sycl::queue& q, const Ds4ExpertTaskDesc* 
     return true;
 }
 
-/// Fused 8-Group Block-Diagonal Output LoRA GEMV for T <= 8 (returns false if caller should use XMX/fallback).
 inline bool launch_grouped_ds4_gemv(sycl::queue& q, const uint8_t* W, size_t row_bytes, int32_t ggml_type,
                                     const float* X, float* Y, uint32_t T, uint32_t G, uint32_t N_g, uint32_t K_g,
                                     uint32_t x_stride, uint32_t y_stride) {
@@ -1472,10 +1394,6 @@ inline void launch_unpack_strided(sycl::queue& q, const float* src, float* dst, 
     });
 }
 
-/// Universal DS4 matrix multiply: Y[T, N] = X[T, K] @ dequant(W[N, K])^T (with optional `accumulate`).
-///   * When `use_xmx` is true and T >= 16, N >= 16, (N % 16 == 0), (K % 32 == 0), and `!accumulate`,
-///     uses row-scaled FP16 XMX joint_matrix GEMM (chunking along N if N*K > scratch capacity).
-///   * Otherwise uses compile-time type-specialized Xe2 SIMD16 FP32-activation GEMV (chunks of up to 6 tokens).
 inline void launch_ds4_matmul(sycl::queue& q, const uint8_t* W, size_t row_bytes, int32_t ggml_type,
                               const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
                               uint32_t x_stride, uint32_t y_stride, bool accumulate,
@@ -1540,7 +1458,6 @@ inline void launch_ds4_matmul(sycl::queue& q, const uint8_t* W, size_t row_bytes
         return;
     }
 
-    // Compile-time type-specialized Xe2 SIMD16 FP32-activation GEMV in chunks of up to 6 tokens.
     for (uint32_t t0 = 0; t0 < T;) {
         const uint32_t rem = T - t0;
         const uint32_t take = (rem >= 6u) ? 6u : rem;
