@@ -221,13 +221,13 @@ struct Ds4EngineConfig {
     std::string expert_profile_path;  // Optional STRP v1 learned profile override (empty = pack_dir/expert-profile-init.bin)
     std::string dspark_gguf_path;     // Optional DSpark (dflash) GGUF path (empty = DSpark disabled)
     int32_t l1_slots = -1;            // -1 = auto from VRAM free margin, 0 = none, >0 = explicit
-    double l2_budget_gb = 32.0;       // Host DDR5 VirtualLock slab budget in GiB
-    double vram_reserve_gb = 2.5;     // Discrete GPU VRAM safety reserve in GiB (keeps >= 1 GiB WDDM headroom on B70)
+    double l2_budget_gb = 32.0;       // Host DDR5 L2 budget in GiB (RO file-mapped: 0 B Private/Pagefile Commit!)
+    double vram_reserve_gb = 1.2;     // Discrete GPU VRAM safety reserve in GiB (keeps >= 1.1 GiB WDDM headroom on B70)
     uint64_t engram_lru_mb = 1024u;   // Host RAM LRU cache budget for Engram Q5_K rows (MiB)
     uint32_t max_ctx = 32768u;        // Maximum KV cache context tokens
     uint32_t prefill_chunk = 1024u;   // Max chunk tokens for XMX batch prefill
     uint32_t dspark_draft_max = 4u;   // Draft tokens per DSpark round (4 -> verify window W=5; max block_size=5 -> W=6)
-    float dspark_p_min = 0.0f;        // DSpark confidence head early-truncation threshold (0 = disabled)
+    float dspark_p_min = 0.35f;       // DSpark confidence head early-truncation threshold (default 0.35; CLI overridable)
     int cpu_threads = 0;              // 0 = auto (hardware_concurrency / 2, capped at 16)
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
     bool enable_xmx_prefill = true;   // Use row-scaled FP16 XMX joint_matrix for T >= 16 prefill GEMMs
@@ -1324,7 +1324,7 @@ private:
         dev_active_idx_ = alloc_i((size_t) C * hp_.idx_top_k);
         dev_active_cnt_ = alloc_i(C);
 
-        // MoE buffers
+        // MoE buffers (sized for both layer-batched Decode/Verify and 1-H2D Prefill)
         dev_router_logits_ = alloc_f((size_t) C * hp_.n_expert);
         dev_router_ids_ = alloc_i((size_t) C * hp_.expert_used);
         dev_router_wts_ = alloc_f((size_t) C * hp_.expert_used);
@@ -1333,17 +1333,40 @@ private:
         dev_exp_gate_ = alloc_f((size_t) C * hp_.d_ff);
         dev_exp_up_ = alloc_f((size_t) C * hp_.d_ff);
         dev_exp_out_ = alloc_f((size_t) C * D);
-        dev_exp_tok_ids_ = alloc_i(C);
-        dev_exp_tok_wts_ = alloc_f(C);
+        dev_exp_tok_ids_ = alloc_i((size_t) C * hp_.expert_used);
+        dev_exp_tok_wts_ = alloc_f((size_t) C * hp_.expert_used);
         dev_logits_out_ = alloc_f((size_t) kMicroT * hp_.vocab_size);
 
-        // L3/L2 GPU staging slots (8 slots) + 2-bank x 8 double-buffered L3 host slabs (16 slabs)
+        // Layer-batched multi-expert buffers (Device + Host Pinned USM ring -> zero per-layer defensive q_->wait()!)
+        dev_batched_act_ = alloc_f((size_t) kMaxBatchHits * hp_.d_ff);
+        dev_batched_out_ = alloc_f((size_t) kMaxBatchHits * D);
+        dev_task_ring_ = sycl::malloc_device<Ds4ExpertTaskDesc>((size_t) kTaskRingSlots * kMaxBatchTasks, *q_);
+        scratch_vram_bytes_ += (uint64_t) kTaskRingSlots * kMaxBatchTasks * sizeof(Ds4ExpertTaskDesc);
+
+        h_pin_task_ring_ = sycl::malloc_host<Ds4ExpertTaskDesc>((size_t) kTaskRingSlots * kMaxBatchTasks, *q_);
+        h_pin_rids_ = sycl::malloc_host<int32_t>((size_t) C * hp_.expert_used, *q_);
+        h_pin_rwts_ = sycl::malloc_host<float>((size_t) C * hp_.expert_used, *q_);
+        h_pin_decode_x_ = sycl::malloc_host<float>(8u * D, *q_);
+        h_pin_cpu_acc_ = sycl::malloc_host<float>((size_t) kCpuAccRingSlots * 8u * D, *q_);
+        h_pin_pre_tids_ = sycl::malloc_host<int32_t>((size_t) C * hp_.expert_used, *q_);
+        h_pin_pre_twts_ = sycl::malloc_host<float>((size_t) C * hp_.expert_used, *q_);
+        h_pin_pre_x_ = sycl::malloc_host<float>((size_t) C * D, *q_);
+        h_pin_H_ = sycl::malloc_host<float>((size_t) C * HC * D, *q_);
+        h_pin_pre_ = sycl::malloc_host<float>((size_t) C * HC, *q_);
+        h_pin_is_dead_ = sycl::malloc_host<uint8_t>(C, *q_);
+        h_pin_eng_raw_ = sycl::malloc_host<uint8_t>(2u * (size_t) kMicroT * hp_.ple_heads_per_layer * 176u, *q_);
+        task_ring_cursor_ = 0u;
+        cpu_acc_cursor_ = 0u;
+        eng_ring_cursor_ = 0u;
+        l3_bank_cursor_ = 0u;
+
+        // L3/L2 GPU staging slots (8 slots) + 4-bank x 8 ring-buffered L3 host slabs (32 slabs)
         max_expert_stride_ = 4096u;
         for (const auto& lm : meta_.layers) max_expert_stride_ = (std::max)(max_expert_stride_, lm.stride_bytes);
         dev_exp_stage_ = sycl::malloc_device<uint8_t>((size_t) kL3BankSlots * max_expert_stride_, *q_);
         scratch_vram_bytes_ += (uint64_t) kL3BankSlots * max_expert_stride_;
-        l3_host_slabs_.resize(2u * kL3BankSlots, nullptr);
-        for (uint32_t k = 0; k < 2u * kL3BankSlots; ++k) {
+        l3_host_slabs_.resize((size_t) kL3HostBanks * kL3BankSlots, nullptr);
+        for (uint32_t k = 0; k < kL3HostBanks * kL3BankSlots; ++k) {
             l3_host_slabs_[k] = static_cast<uint8_t*>(alloc_aligned_slab(max_expert_stride_));
             if (!l3_host_slabs_[k]) { err = "VirtualAlloc failed for L3 host staging slab"; return false; }
         }
@@ -1370,8 +1393,11 @@ private:
         scratch_vram_bytes_ += (xmx_w_elems + xmx_x_elems) * sizeof(sycl::half) + (size_t) C * sizeof(float);
 
         if (!dev_H_ || !dev_q_micro_ || !dev_o_micro_ || !dev_idx_scores_ || !dev_exp_stage_ || !dev_logits_out_ ||
-            !dev_win_ckv_ || !dev_win_cgate_) {
-            err = "VRAM OOM allocating DS4 device scratch buffers";
+            !dev_win_ckv_ || !dev_win_cgate_ || !dev_batched_act_ || !dev_batched_out_ || !dev_task_ring_ ||
+            !h_pin_task_ring_ || !h_pin_rids_ || !h_pin_rwts_ || !h_pin_decode_x_ || !h_pin_cpu_acc_ ||
+            !h_pin_pre_tids_ || !h_pin_pre_twts_ || !h_pin_pre_x_ || !h_pin_H_ || !h_pin_pre_ || !h_pin_is_dead_ ||
+            !h_pin_eng_raw_) {
+            err = "VRAM/Pinned-USM OOM allocating DS4 scratch buffers";
             return false;
         }
         return true;
@@ -1533,9 +1559,31 @@ private:
         freep(dev_exp_tok_wts_);
         freep(dev_logits_out_);
         freep(dev_exp_stage_);
+        freep(dev_batched_act_);
+        freep(dev_batched_out_);
+        freep(dev_task_ring_);
         freep(dev_win_ckv_);
         freep(dev_win_cgate_);
         freep(dev_dspark_feats_);
+        freep(h_pin_task_ring_);
+        freep(h_pin_rids_);
+        freep(h_pin_rwts_);
+        freep(h_pin_decode_x_);
+        freep(h_pin_cpu_acc_);
+        freep(h_pin_pre_tids_);
+        freep(h_pin_pre_twts_);
+        freep(h_pin_pre_x_);
+        freep(h_pin_H_);
+        freep(h_pin_pre_);
+        freep(h_pin_is_dead_);
+        freep(h_pin_eng_raw_);
+        for (auto& ev : task_ring_ev_) ev = sycl::event{};
+        for (auto& ev : cpu_acc_ev_) ev = sycl::event{};
+        for (auto& ev : eng_dma_ev_) ev = sycl::event{};
+        for (auto& ev : l3_bank_dma_ev_) ev = sycl::event{};
+        embed_dma_ev_ = sycl::event{};
+        pre_meta_ev_ = sycl::event{};
+        pre_cpu_ev_ = sycl::event{};
         dspark_feat_cap_ = 0;
         dspark_feat_slots_ = 0;
         dense_vram_bytes_ = 0;
@@ -1675,11 +1723,11 @@ private:
             }
         }
 
-        // Embed chunk tokens on host -> upload replicated 4-stream H [tc, 4, D] + pre_prev = [1, 0, 0, 0].
+        // Embed chunk tokens on host -> upload replicated 4-stream H [tc, 4, D] + pre_prev = [1, 0, 0, 0] via Pinned USM.
         {
-            std::vector<float> h_host((size_t) tc * D_hc);
+            embed_dma_ev_.wait();
             std::vector<float> row_f32(D);
-            std::vector<float> pre_host((size_t) tc * HC, 0.0f);
+            std::memset(h_pin_pre_, 0, (size_t) tc * HC * sizeof(float));
             for (uint32_t t = 0; t < tc; ++t) {
                 const int32_t tok = tokens[t];
                 if (tok < 0 || (uint32_t) tok >= hp_.vocab_size) { err = "token out of range"; return false; }
@@ -1687,14 +1735,14 @@ private:
                                            token_embd_host_.data() + (size_t) tok * token_embd_row_bytes_,
                                            row_f32.data(), (int64_t) D);
                 for (uint32_t c = 0; c < HC; ++c) {
-                    std::memcpy(h_host.data() + (size_t) t * D_hc + (size_t) c * D, row_f32.data(), D * sizeof(float));
+                    std::memcpy(h_pin_H_ + (size_t) t * D_hc + (size_t) c * D, row_f32.data(), D * sizeof(float));
                 }
-                pre_host[(size_t) t * HC + 0u] = 1.0f;
+                h_pin_pre_[(size_t) t * HC + 0u] = 1.0f;
             }
-            q_->memcpy(dev_H_, h_host.data(), h_host.size() * sizeof(float));
-            q_->memcpy(dev_pre_prev_, pre_host.data(), pre_host.size() * sizeof(float));
-            q_->memcpy(dev_is_dead_, dead_history_.data() + pos0, tc);
-            q_->wait();  // ensure host vectors stay alive until DMA completes
+            std::memcpy(h_pin_is_dead_, dead_history_.data() + pos0, tc);
+            q_->memcpy(dev_H_, h_pin_H_, (size_t) tc * D_hc * sizeof(float));
+            q_->memcpy(dev_pre_prev_, h_pin_pre_, (size_t) tc * HC * sizeof(float));
+            embed_dma_ev_ = q_->memcpy(dev_is_dead_, h_pin_is_dead_, tc);
         }
 
         // Track whether L20 coarse candidate blocks are active for this chunk.
@@ -1730,14 +1778,18 @@ private:
                 if (!eng_gate) { err = "missing engram_gate.weight"; return false; }
 
                 if (win_eng_prefetched) {
-                    // Already fetched at window head (tc <= 6): pack this layer's 24 heads directly to GPU!
-                    std::vector<uint8_t> m_raw((size_t) cur_tc * n_h * rb_eng);
+                    // Already fetched at window head (tc <= 6): pack into Pinned USM double-buffer (zero q_->wait()!).
+                    const uint32_t eslot = eng_ring_cursor_ & 1u;
+                    ++eng_ring_cursor_;
+                    eng_dma_ev_[eslot].wait();
+                    const size_t eng_slot_stride = (size_t) kMicroT * n_h * 176u;
+                    uint8_t* pin_dst = h_pin_eng_raw_ + (size_t) eslot * eng_slot_stride;
                     for (uint32_t i = 0; i < cur_tc; ++i) {
                         const uint8_t* src = win_eng_raw.data() +
                                              ((size_t) i * kDs4EngramHeads + (size_t) ple_slot * n_h) * rb_eng;
-                        std::memcpy(m_raw.data() + (size_t) i * n_h * rb_eng, src, (size_t) n_h * rb_eng);
+                        std::memcpy(pin_dst + (size_t) i * n_h * rb_eng, src, (size_t) n_h * rb_eng);
                     }
-                    q_->memcpy(dev_eng_raw_, m_raw.data(), m_raw.size()).wait();
+                    eng_dma_ev_[eslot] = q_->memcpy(dev_eng_raw_, pin_dst, (size_t) cur_tc * n_h * rb_eng);
                     launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, cur_tc * n_h);
                     if (!dense_mm(pfx + "engram_kv.weight", dev_eng_f32_, dev_eng_kv_, cur_tc, (HC + 1u) * D, ple_in,
                                   ple_in, (HC + 1u) * D, false, /*allow_xmx=*/false, err)) {
@@ -1747,10 +1799,10 @@ private:
                                              reinterpret_cast<const float*>(eng_gate->ptr),
                                              dev_is_dead_, cur_tc, HC, D, hp_.rms_eps);
                 } else {
-                    // Prefill micro-chunk path: activate X: temporal separation gate while fetching from X: Engram.
+                    // Prefill micro-chunk path: double-buffered Pinned USM H2D overlaps X: Engram fetch with GPU compute!
                     arena_.l3_reader().set_engram_gate_active(true);
                     std::vector<uint32_t> m_rows;
-                    std::vector<uint8_t> m_raw;
+                    const size_t eng_slot_stride = (size_t) kMicroT * n_h * 176u;
                     for (uint32_t t0 = 0; t0 < cur_tc; t0 += kMicroT) {
                         const uint32_t mc = (std::min)(kMicroT, cur_tc - t0);
                         m_rows.resize((size_t) mc * n_h);
@@ -1759,13 +1811,16 @@ private:
                                                   (size_t) (t0 + i) * kDs4EngramHeads + (size_t) ple_slot * n_h;
                             std::memcpy(m_rows.data() + (size_t) i * n_h, src, n_h * sizeof(uint32_t));
                         }
-                        m_raw.resize((size_t) mc * n_h * rb_eng);
-                        if (!engram_reader_.fetch_rows_sync(m_rows.data(), m_rows.size(), m_raw.data())) {
+                        const uint32_t eslot = eng_ring_cursor_ & 1u;
+                        ++eng_ring_cursor_;
+                        eng_dma_ev_[eslot].wait();
+                        uint8_t* pin_dst = h_pin_eng_raw_ + (size_t) eslot * eng_slot_stride;
+                        if (!engram_reader_.fetch_rows_sync(m_rows.data(), m_rows.size(), pin_dst)) {
                             arena_.l3_reader().set_engram_gate_active(false);
                             err = "Ds4Engine: Engram fetch failed at L" + std::to_string(L);
                             return false;
                         }
-                        q_->memcpy(dev_eng_raw_, m_raw.data(), m_raw.size()).wait();
+                        eng_dma_ev_[eslot] = q_->memcpy(dev_eng_raw_, pin_dst, (size_t) mc * n_h * rb_eng);
                         launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, mc * n_h);
                         if (!dense_mm(pfx + "engram_kv.weight", dev_eng_f32_, dev_eng_kv_, mc, (HC + 1u) * D, ple_in,
                                       ple_in, (HC + 1u) * D, false, /*allow_xmx=*/false, err)) {
@@ -2093,14 +2148,19 @@ private:
                                                 layer_swa_min);
 
                     // P0-9: 8-Group block-diagonal Output LoRA (`attn_output_a` -> `attn_output_b`)
-                    for (uint32_t g = 0; g < hp_.output_group_count; ++g) {
-                        launch_pack_strided(*q_, dev_o_micro_, dev_grp_in_, mc, group_in, q_full, g * group_in);
-                        const uint8_t* wg = w_oa->ptr + (size_t) g * (size_t) hp_.output_lora_rank * rb_oa;
-                        launch_ds4_matmul(*q_, wg, rb_oa, w_oa->ggml_type, dev_grp_in_, dev_grp_out_,
-                                          mc, hp_.output_lora_rank, group_in, group_in, hp_.output_lora_rank,
-                                          false, &xmx_scratch_, cfg_.enable_xmx_prefill);
-                        launch_unpack_strided(*q_, dev_grp_out_, dev_oa_micro_, mc, hp_.output_lora_rank,
-                                              oa_dim, g * hp_.output_lora_rank);
+                    // Fast path for T <= 6: single fused 2D grouped kernel (24 launches -> 1 launch/layer!).
+                    if (!launch_grouped_ds4_gemv(*q_, w_oa->ptr, rb_oa, w_oa->ggml_type,
+                                                 dev_o_micro_, dev_oa_micro_, mc, hp_.output_group_count,
+                                                 hp_.output_lora_rank, group_in, q_full, oa_dim)) {
+                        for (uint32_t g = 0; g < hp_.output_group_count; ++g) {
+                            launch_pack_strided(*q_, dev_o_micro_, dev_grp_in_, mc, group_in, q_full, g * group_in);
+                            const uint8_t* wg = w_oa->ptr + (size_t) g * (size_t) hp_.output_lora_rank * rb_oa;
+                            launch_ds4_matmul(*q_, wg, rb_oa, w_oa->ggml_type, dev_grp_in_, dev_grp_out_,
+                                              mc, hp_.output_lora_rank, group_in, group_in, hp_.output_lora_rank,
+                                              false, &xmx_scratch_, cfg_.enable_xmx_prefill);
+                            launch_unpack_strided(*q_, dev_grp_out_, dev_oa_micro_, mc, hp_.output_lora_rank,
+                                                  oa_dim, g * hp_.output_lora_rank);
+                        }
                     }
                     if (!dense_mm(pfx + "attn_output_b.weight", dev_oa_micro_, dev_sub_out_ + (size_t) t0 * D,
                                   mc, D, oa_dim, oa_dim, D, false, /*allow_xmx=*/true, err)) return false;
@@ -2163,21 +2223,20 @@ private:
                                                  hp_.expert_used, hp_.expert_weights_scale);
             }
 
-            // Pull router IDs & weights to host (plus h_norm for tc<=8 pcie_split BEFORE L1 launch -> true GPU/CPU overlap!).
-            std::vector<int32_t> h_rids((size_t) cur_tc * hp_.expert_used);
-            std::vector<float> h_rwts((size_t) cur_tc * hp_.expert_used);
-            q_->memcpy(h_rids.data(), dev_router_ids_, h_rids.size() * sizeof(int32_t));
-            q_->memcpy(h_rwts.data(), dev_router_wts_, h_rwts.size() * sizeof(float));
+            // Pull router IDs & weights to host Pinned USM (plus h_norm for tc<=6 pcie_split -> single layer sync!).
+            const size_t n_route = (size_t) cur_tc * hp_.expert_used;
+            q_->memcpy(h_pin_rids_, dev_router_ids_, n_route * sizeof(int32_t));
+            q_->memcpy(h_pin_rwts_, dev_router_wts_, n_route * sizeof(float));
             if (cur_tc <= 6u && cfg_.enable_pcie_split) {
-                h_decode_x_.resize((size_t) cur_tc * D);
-                q_->memcpy(h_decode_x_.data(), dev_h_norm_, (size_t) cur_tc * D * sizeof(float));
+                q_->memcpy(h_pin_decode_x_, dev_h_norm_, (size_t) cur_tc * D * sizeof(float));
             }
             q_->wait();
 
             // Accumulate empirical expert routing frequencies for learned STRP v1 profile generation.
             if (!router_counts_.empty()) {
                 const size_t lbase = (size_t) L * meta_.n_expert;
-                for (int32_t eid : h_rids) {
+                for (size_t ri = 0; ri < n_route; ++ri) {
+                    const int32_t eid = h_pin_rids_[ri];
                     if (eid >= 0 && (uint32_t) eid < meta_.n_expert) ++router_counts_[lbase + (size_t) eid];
                 }
             }
@@ -2188,7 +2247,7 @@ private:
                     const int16_t* refp = hooks->gold->router_top_ids.data() +
                                           ((size_t) L * T_all + (size_t) (cur_pos0 + (int32_t) i)) * hp_.expert_used;
                     for (uint32_t k = 0; k < hp_.expert_used; ++k) {
-                        const int32_t eid = h_rids[(size_t) i * hp_.expert_used + k];
+                        const int32_t eid = h_pin_rids_[(size_t) i * hp_.expert_used + k];
                         bool found = false;
                         for (uint32_t rk = 0; rk < hp_.expert_used; ++rk) {
                             if (refp[rk] == (int16_t) eid) { found = true; break; }
@@ -2199,8 +2258,8 @@ private:
                 }
             }
 
-            // Execute Routed Experts via 3-tier CED (L1 VRAM / L2 DDR5 AVX-512 pcie_split / L3 Dual-NVMe).
-            if (!run_moe_layer_3tier(L, cur_tc, h_rids, h_rwts, err)) return false;
+            // Execute Routed Experts via 3-tier CED (L1 batched GPU / L2 AVX-512 pcie_split / L3 4-bank Dual-NVMe).
+            if (!run_moe_layer_3tier(L, cur_tc, h_pin_rids_, h_pin_rwts_, hooks != nullptr, err)) return false;
 
             // Apply FFN mHC residual and advance lagged pre_prev <- ffn_mix.pre (P0-5).
             launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, cur_tc, D);
@@ -2245,21 +2304,36 @@ private:
             const size_t n_ev = eval_local_pos.size();
             eval_logits_out.resize(n_ev * hp_.vocab_size);
 
-            std::vector<int32_t> local_idx(n_ev);
-            for (size_t i = 0; i < n_ev; ++i) {
-                local_idx[i] = eval_local_pos[i];
+            bool is_identity = (n_ev <= kMicroT);
+            if (is_identity) {
+                for (size_t i = 0; i < n_ev; ++i) {
+                    if (eval_local_pos[i] != (int32_t) i) { is_identity = false; break; }
+                }
             }
-            for (size_t e0 = 0; e0 < n_ev; e0 += kMicroT) {
-                const uint32_t mc = (uint32_t) (std::min<size_t>)(kMicroT, n_ev - e0);
-                q_->memcpy(dev_exp_tok_ids_, local_idx.data() + e0, mc * sizeof(int32_t));
-                launch_gather_rows(*q_, dev_x_in_, dev_exp_tok_ids_, dev_exp_x_, mc, D);
-                launch_rms_norm_rows(*q_, dev_exp_x_, reinterpret_cast<const float*>(onw->ptr),
+            if (is_identity) {
+                const uint32_t mc = (uint32_t) n_ev;
+                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(onw->ptr),
                                      dev_exp_x_, mc, D, hp_.rms_eps);
-                // LM head (`output.weight` Q6_K): keep exact FP32 activation GEMV for ultra-clean KL parity!
                 if (!dense_mm("output.weight", dev_exp_x_, dev_logits_out_, mc, hp_.vocab_size, D,
                               D, hp_.vocab_size, false, /*allow_xmx=*/false, err)) return false;
-                q_->memcpy(eval_logits_out.data() + e0 * hp_.vocab_size, dev_logits_out_,
+                q_->memcpy(eval_logits_out.data(), dev_logits_out_,
                            (size_t) mc * hp_.vocab_size * sizeof(float)).wait();
+            } else {
+                std::vector<int32_t> local_idx(n_ev);
+                for (size_t i = 0; i < n_ev; ++i) local_idx[i] = eval_local_pos[i];
+                for (size_t e0 = 0; e0 < n_ev; e0 += kMicroT) {
+                    const uint32_t mc = (uint32_t) (std::min<size_t>)(kMicroT, n_ev - e0);
+                    pre_meta_ev_.wait();
+                    std::memcpy(h_pin_pre_tids_, local_idx.data() + e0, mc * sizeof(int32_t));
+                    pre_meta_ev_ = q_->memcpy(dev_exp_tok_ids_, h_pin_pre_tids_, mc * sizeof(int32_t));
+                    launch_gather_rows(*q_, dev_x_in_, dev_exp_tok_ids_, dev_exp_x_, mc, D);
+                    launch_rms_norm_rows(*q_, dev_exp_x_, reinterpret_cast<const float*>(onw->ptr),
+                                         dev_exp_x_, mc, D, hp_.rms_eps);
+                    if (!dense_mm("output.weight", dev_exp_x_, dev_logits_out_, mc, hp_.vocab_size, D,
+                                  D, hp_.vocab_size, false, /*allow_xmx=*/false, err)) return false;
+                    q_->memcpy(eval_logits_out.data() + e0 * hp_.vocab_size, dev_logits_out_,
+                               (size_t) mc * hp_.vocab_size * sizeof(float)).wait();
+                }
             }
         }
 
@@ -2267,9 +2341,9 @@ private:
         return true;
     }
 
-    /// 3-tier CED Routed Expert execution (L1 VRAM / L2 DDR5 Zen 5 AVX-512 pcie_split / L3 Dual-NVMe).
-    bool run_moe_layer_3tier(uint32_t L, uint32_t tc, const std::vector<int32_t>& h_rids,
-                             const std::vector<float>& h_rwts, std::string& err) {
+    /// 3-tier CED Routed Expert execution (Phase DS-3.5: layer-batched GPU L1/L3, AVX-512 pcie_split L2, 4-bank L3 ring).
+    bool run_moe_layer_3tier(uint32_t L, uint32_t tc, const int32_t* h_rids,
+                             const float* h_rwts, bool has_hooks, std::string& err) {
         const uint32_t D = hp_.d_model;
         const uint32_t d_ff = hp_.d_ff;
         const auto& lm = meta_.layers[L];
@@ -2279,8 +2353,8 @@ private:
         const size_t down_off = 2u * up_off;
 
         // ---- Fast path: Decode (tc == 1) & DSpark verify window (tc <= 6, max anchor + 5 drafts) ----
-        // Unlocks ALL 40 layers mixed-type Zen 5 AVX-512 pcie_split for L2 (zero PCIe copy, zero per-expert q_->wait()
-        // stall!) overlapped concurrently with L1 VRAM execution and deduplicated LBA-sorted Dual-NVMe L3 batch reads!
+        // Layer-batched 3-kernel GPU execution for L1 & L3 (zero per-expert submit storm, zero defensive q_->wait()!),
+        // overlapped with Zen 5 AVX-512 pcie_split L2 and 4-bank ring-buffered Dual-NVMe L3 prefetch.
         if (tc <= 6u) {
             struct SmallExpGroup {
                 int32_t e = 0;
@@ -2289,16 +2363,14 @@ private:
                 float twts[8]{};
                 uint32_t nt = 0;
             };
-            // Deduplicate active experts in ascending expert (= LBA) order across all `tc` tokens in the window.
             std::vector<SmallExpGroup> l1_groups;
             std::vector<SmallExpGroup> l2_groups;
             std::vector<SmallExpGroup> l3_groups;
-            l1_groups.reserve(tc * hp_.expert_used);
-            l2_groups.reserve(tc * hp_.expert_used);
-            l3_groups.reserve(tc * hp_.expert_used);
+            l1_groups.reserve((size_t) tc * hp_.expert_used);
+            l2_groups.reserve((size_t) tc * hp_.expert_used);
+            l3_groups.reserve((size_t) tc * hp_.expert_used);
 
-            // Compact map from expert id -> (tier, index) without 384-vector heap allocs.
-            int16_t exp_bucket[512];  // supports up to 512 experts
+            int16_t exp_bucket[512];
             int16_t exp_slot[512];
             const uint32_t n_exp_cap = (hp_.n_expert <= 512u) ? hp_.n_expert : 512u;
             std::memset(exp_bucket, -1, n_exp_cap * sizeof(int16_t));
@@ -2348,15 +2420,14 @@ private:
                     else ++l3_hits_;
                 }
             }
-            // Sort ALL tiers in ascending expert ID (= ascending LBA) order:
-            //   * guarantees identical accumulation order between tc==1 (DSpark OFF) and tc<=6 (DSpark ON) -> 0-ULP!
-            //   * guarantees ascending LBA NVMe streaming for L3!
+            // Sort ALL tiers in ascending expert ID (= ascending LBA) order -> strict 0-ULP OFF vs ON determinism!
             auto by_exp_asc = [](const SmallExpGroup& a, const SmallExpGroup& b) { return a.e < b.e; };
             if (l1_groups.size() > 1u) std::sort(l1_groups.begin(), l1_groups.end(), by_exp_asc);
             if (l2_groups.size() > 1u) std::sort(l2_groups.begin(), l2_groups.end(), by_exp_asc);
             if (l3_groups.size() > 1u) std::sort(l3_groups.begin(), l3_groups.end(), by_exp_asc);
 
-            auto run_gpu_small_group = [&](const uint8_t* dev_blob, const SmallExpGroup& g) {
+            // Fallback per-expert helper (only used for non-standard types outside DS4's 7 quantized formats).
+            auto run_gpu_small_fallback = [&](const uint8_t* dev_blob, const SmallExpGroup& g) {
                 const uint8_t* wg = dev_blob;
                 const uint8_t* wu = dev_blob + up_off;
                 const uint8_t* wd = dev_blob + down_off;
@@ -2369,8 +2440,11 @@ private:
                     launch_ds4_matmul(*q_, wd, d_rb, lm.d_type, dev_exp_gate_, dev_exp_out_, 1u, D, d_ff, d_ff, D, false, nullptr, false);
                     launch_add_inplace(*q_, dev_sub_out_ + (size_t) tid * D, dev_exp_out_, D, g.twts[0]);
                 } else {
-                    q_->memcpy(dev_exp_tok_ids_, g.tids, g.nt * sizeof(int32_t));
-                    q_->memcpy(dev_exp_tok_wts_, g.twts, g.nt * sizeof(float));
+                    pre_meta_ev_.wait();
+                    std::memcpy(h_pin_pre_tids_, g.tids, g.nt * sizeof(int32_t));
+                    std::memcpy(h_pin_pre_twts_, g.twts, g.nt * sizeof(float));
+                    q_->memcpy(dev_exp_tok_ids_, h_pin_pre_tids_, g.nt * sizeof(int32_t));
+                    pre_meta_ev_ = q_->memcpy(dev_exp_tok_wts_, h_pin_pre_twts_, g.nt * sizeof(float));
                     launch_gather_rows(*q_, dev_h_norm_, dev_exp_tok_ids_, dev_exp_x_, g.nt, D);
                     launch_ds4_matmul(*q_, wg, gu_rb, lm.gu_type, dev_exp_x_, dev_exp_gate_, g.nt, d_ff, D, D, d_ff, false, nullptr, false);
                     launch_ds4_matmul(*q_, wu, gu_rb, lm.gu_type, dev_exp_x_, dev_exp_up_, g.nt, d_ff, D, D, d_ff, false, nullptr, false);
@@ -2380,19 +2454,74 @@ private:
                 }
             };
 
-            // 1. Launch all L1 VRAM experts asynchronously on GPU queue (non-blocking!).
-            for (const auto& g : l1_groups) {
-                run_gpu_small_group(g.l1_ptr, g);
+            const bool can_batch = ds4_batched_expert_types_supported(lm.gu_type, lm.d_type, D, d_ff);
+            auto launch_small_batch = [&](const SmallExpGroup* groups, const uint8_t* const* blobs, size_t n_grp) {
+                if (n_grp == 0u) return;
+                if (!can_batch) {
+                    for (size_t i = 0; i < n_grp; ++i) run_gpu_small_fallback(blobs[i], groups[i]);
+                    return;
+                }
+                size_t pos = 0u;
+                while (pos < n_grp) {
+                    const uint32_t rslot = task_ring_cursor_ % kTaskRingSlots;
+                    ++task_ring_cursor_;
+                    task_ring_ev_[rslot].wait();
+                    Ds4ExpertTaskDesc* h_dst = h_pin_task_ring_ + (size_t) rslot * kMaxBatchTasks;
+                    Ds4ExpertTaskDesc* d_dst = dev_task_ring_ + (size_t) rslot * kMaxBatchTasks;
+                    uint32_t n_tasks = 0u;
+                    uint32_t hit_cursor = 0u;
+                    uint32_t max_nt = 0u;
+                    while (pos < n_grp && n_tasks < kMaxBatchTasks &&
+                           hit_cursor + groups[pos].nt <= kMaxBatchHits) {
+                        const auto& g = groups[pos];
+                        Ds4ExpertTaskDesc& td = h_dst[n_tasks];
+                        td.blob = blobs[pos];
+                        td.nt = g.nt;
+                        td.out_slot_base = hit_cursor;
+                        for (uint32_t c = 0; c < g.nt; ++c) {
+                            td.tids[c] = g.tids[c];
+                            td.twts[c] = g.twts[c];
+                        }
+                        if (g.nt > max_nt) max_nt = g.nt;
+                        hit_cursor += g.nt;
+                        ++n_tasks;
+                        ++pos;
+                    }
+                    task_ring_ev_[rslot] = q_->memcpy(d_dst, h_dst, (size_t) n_tasks * sizeof(Ds4ExpertTaskDesc));
+                    launch_batched_experts_f32(*q_, d_dst, n_tasks, max_nt, tc, dev_h_norm_,
+                                               dev_batched_act_, dev_batched_out_, dev_sub_out_,
+                                               D, d_ff, lm.gu_type, gu_rb, up_off, lm.d_type, d_rb, down_off,
+                                               hp_.swiglu_clamp);
+                }
+            };
+
+            // 1. Launch ALL L1 VRAM experts asynchronously in 1 batched 3-kernel submission!
+            if (!l1_groups.empty()) {
+                const uint8_t* l1_blobs[64];
+                const size_t n1 = l1_groups.size();
+                if (n1 <= 64u) {
+                    for (size_t i = 0; i < n1; ++i) l1_blobs[i] = l1_groups[i].l1_ptr;
+                    launch_small_batch(l1_groups.data(), l1_blobs, n1);
+                } else {
+                    std::vector<const uint8_t*> tmp_b(n1);
+                    for (size_t i = 0; i < n1; ++i) tmp_b[i] = l1_groups[i].l1_ptr;
+                    launch_small_batch(l1_groups.data(), tmp_b.data(), n1);
+                }
             }
 
-            // 2. Simultaneously while GPU computes L1 experts, submit Bank-0 L3 Dual-NVMe batch (high-QD C:+X:).
+            // 2. Simultaneously while GPU computes L1 experts, submit Bank-0 L3 Dual-NVMe batch using 4-bank ring!
             const size_t bank_cap = (size_t) kL3BankSlots;
             const size_t first_l3_nb = (std::min)(l3_groups.size(), bank_cap);
             uint64_t l3_ticket = 0;
+            uint32_t first_bank = 0u;
             std::vector<ReadReq> l3_reqs;
-            auto build_l3_reqs = [&](size_t start_idx, size_t count, size_t slab_base) {
+            auto submit_l3_bank = [&](size_t start_idx, size_t count, uint32_t& out_bank, uint64_t& out_ticket) -> bool {
+                out_bank = l3_bank_cursor_ % kL3HostBanks;
+                ++l3_bank_cursor_;
+                l3_bank_dma_ev_[out_bank].wait();  // ensure prior layer's H2D from this host bank finished
                 l3_reqs.clear();
                 l3_reqs.reserve(count);
+                const size_t slab_base = (size_t) out_bank * bank_cap;
                 for (size_t i = 0; i < count; ++i) {
                     const int32_t eid = l3_groups[start_idx + i].e;
                     ReadReq rq{};
@@ -2404,34 +2533,38 @@ private:
                     rq.expert = eid;
                     l3_reqs.push_back(rq);
                 }
+                out_ticket = arena_.l3_reader().submit_prefetch(l3_reqs.data(), l3_reqs.size());
+                return out_ticket != 0u;
             };
             if (first_l3_nb > 0u) {
-                build_l3_reqs(0u, first_l3_nb, 0u);
-                l3_ticket = arena_.l3_reader().submit_prefetch(l3_reqs.data(), l3_reqs.size());
-                if (l3_ticket == 0u) {
+                if (!submit_l3_bank(0u, first_l3_nb, first_bank, l3_ticket)) {
                     err = "Ds4Engine: L3 DualNvme submit_prefetch failed at L" + std::to_string(L);
                     return false;
                 }
             }
 
             // 3. Simultaneously while GPU runs L1 AND NVMe streams L3, run ALL L2 experts on Zen 5 AVX-512 pcie_split!
-            //    Independent gu_type & d_type dispatch covers ALL 40 layers (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q2_K)!
             const bool use_cpu_l2 = cfg_.enable_pcie_split && !l2_groups.empty() &&
                                     archi_own::ds4_cpu::ds4_cpu_expert_type_supported(lm.gu_type) &&
                                     archi_own::ds4_cpu::ds4_cpu_expert_type_supported(lm.d_type);
-            std::vector<float> cpu_acc;
+            bool has_cpu_acc = false;
+            uint32_t cpu_acc_slot = 0u;
             std::vector<SmallExpGroup> l2_fallback_gpu;
             if (use_cpu_l2) {
-                // Quantize all `tc` token activations to Q8_K once!
                 const size_t x_blk = D / 256u;
                 const size_t g_blk = d_ff / 256u;
                 std::vector<own::iq_ggml::block_q8_K> x_q8k((size_t) tc * x_blk);
                 for (uint32_t t = 0; t < tc; ++t) {
                     own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K,
-                                                 h_decode_x_.data() + (size_t) t * D,
+                                                 h_pin_decode_x_ + (size_t) t * D,
                                                  x_q8k.data() + (size_t) t * x_blk, (int64_t) D);
                 }
-                cpu_acc.assign((size_t) tc * D, 0.0f);
+                cpu_acc_slot = cpu_acc_cursor_ % kCpuAccRingSlots;
+                ++cpu_acc_cursor_;
+                cpu_acc_ev_[cpu_acc_slot].wait();
+                float* cpu_acc_ptr = h_pin_cpu_acc_ + (size_t) cpu_acc_slot * 8u * D;
+                std::memset(cpu_acc_ptr, 0, (size_t) tc * D * sizeof(float));
+
                 std::vector<float> g_buf(8u * d_ff);
                 std::vector<float> o_buf(8u * D);
                 std::vector<own::iq_ggml::block_q8_K> g_q8k(8u * g_blk);
@@ -2442,6 +2575,7 @@ private:
                         l2_fallback_gpu.push_back(grp);
                         continue;
                     }
+                    has_cpu_acc = true;
                     const uint8_t* blob = view.data();
                     const int nt = (int) grp.nt;
                     const own::iq_ggml::block_q8_K* a0[8];
@@ -2468,7 +2602,7 @@ private:
                     });
                     for (int i = 0; i < nt; ++i) {
                         const float wt = grp.twts[i];
-                        float* dst_row = cpu_acc.data() + (size_t) grp.tids[i] * D;
+                        float* dst_row = cpu_acc_ptr + (size_t) grp.tids[i] * D;
                         const float* src_row = op[i];
                         for (uint32_t d = 0; d < D; ++d) dst_row[d] += wt * src_row[d];
                     }
@@ -2477,11 +2611,11 @@ private:
                 l2_fallback_gpu = l2_groups;
             }
 
-            // 4. True 2-bank x 8 double-buffered L3 streaming: overlap opposite-bank Dual-NVMe prefetch with GPU compute!
+            // 4. 4-bank ring-buffered L3 streaming + batched GPU launch (zero inter-bank & end-of-layer q_->wait()!).
             if (first_l3_nb > 0u) {
                 size_t done = 0u;
                 size_t cur_nb = first_l3_nb;
-                size_t cur_bank = 0u;
+                uint32_t cur_bank = first_bank;
                 uint64_t cur_ticket = l3_ticket;
                 while (done < l3_groups.size()) {
                     if (!arena_.l3_reader().await_prefetch(cur_ticket)) {
@@ -2489,26 +2623,25 @@ private:
                         return false;
                     }
                     const size_t next_done = done + cur_nb;
-                    const size_t next_bank = 1u - cur_bank;
                     size_t next_nb = 0u;
+                    uint32_t next_bank = 0u;
                     uint64_t next_ticket = 0u;
                     if (next_done < l3_groups.size()) {
                         next_nb = (std::min)(l3_groups.size() - next_done, bank_cap);
-                        build_l3_reqs(next_done, next_nb, next_bank * bank_cap);
-                        next_ticket = arena_.l3_reader().submit_prefetch(l3_reqs.data(), l3_reqs.size());
-                        if (next_ticket == 0u) {
-                            err = "Ds4Engine: L3 DualNvme double-buffer submit_prefetch failed at L" + std::to_string(L);
+                        if (!submit_l3_bank(next_done, next_nb, next_bank, next_ticket)) {
+                            err = "Ds4Engine: L3 DualNvme ring submit_prefetch failed at L" + std::to_string(L);
                             return false;
                         }
                     }
+                    const uint8_t* stage_blobs[kL3BankSlots];
+                    sycl::event last_dma{};
                     for (size_t i = 0; i < cur_nb; ++i) {
                         uint8_t* dst = dev_exp_stage_ + i * max_expert_stride_;
-                        q_->memcpy(dst, l3_host_slabs_[cur_bank * bank_cap + i], lm.blob_bytes);
-                        run_gpu_small_group(dst, l3_groups[done + i]);
+                        stage_blobs[i] = dst;
+                        last_dma = q_->memcpy(dst, l3_host_slabs_[(size_t) cur_bank * bank_cap + i], lm.blob_bytes);
                     }
-                    if (next_nb > 0u) {
-                        q_->wait();  // drain GPU stage slots before opposite bank overwrites dev_exp_stage_
-                    }
+                    l3_bank_dma_ev_[cur_bank] = last_dma;
+                    launch_small_batch(l3_groups.data() + done, stage_blobs, cur_nb);
                     done = next_done;
                     cur_nb = next_nb;
                     cur_bank = next_bank;
@@ -2516,38 +2649,49 @@ private:
                 }
             }
 
-            // 5. Merge Zen 5 CPU L2 accumulation (single tiny D*tc*4 B transfer!) or run GPU fallback for non-CPU L2.
-            if (!cpu_acc.empty()) {
-                q_->memcpy(dev_exp_out_, cpu_acc.data(), (size_t) tc * D * sizeof(float));
+            // 5. Async Pinned USM merge of Zen 5 CPU L2 accumulation (zero end-of-layer q_->wait()!).
+            if (has_cpu_acc) {
+                const float* cpu_acc_ptr = h_pin_cpu_acc_ + (size_t) cpu_acc_slot * 8u * D;
+                cpu_acc_ev_[cpu_acc_slot] = q_->memcpy(dev_exp_out_, cpu_acc_ptr, (size_t) tc * D * sizeof(float));
                 launch_add_inplace(*q_, dev_sub_out_, dev_exp_out_, (size_t) tc * D, 1.0f);
             }
             if (!l2_fallback_gpu.empty()) {
-                for (size_t i = 0; i < l2_fallback_gpu.size(); ++i) {
-                    const size_t slot = i % bank_cap;
-                    uint8_t* dst = dev_exp_stage_ + slot * max_expert_stride_;
-                    if (auto view = arena_.acquire_l2_view((int32_t) L, l2_fallback_gpu[i].e)) {
-                        q_->memcpy(dst, view.data(), lm.blob_bytes);
-                        run_gpu_small_group(dst, l2_fallback_gpu[i]);
-                        q_->wait();
-                    } else {
-                        if (!arena_.read_expert_host((int32_t) L, l2_fallback_gpu[i].e, l3_host_slabs_[0])) {
-                            err = "Ds4Engine: L2->L3 fallback failed";
-                            return false;
+                for (size_t i = 0; i < l2_fallback_gpu.size(); i += bank_cap) {
+                    const size_t nb = (std::min)(bank_cap, l2_fallback_gpu.size() - i);
+                    std::vector<Ds4ArenaSource::L2View> views;
+                    views.reserve(nb);
+                    const uint8_t* stage_blobs[kL3BankSlots];
+                    sycl::event last_dma{};
+                    uint32_t fb_bank = l3_bank_cursor_ % kL3HostBanks;
+                    ++l3_bank_cursor_;
+                    l3_bank_dma_ev_[fb_bank].wait();
+                    bool used_host_slab = false;
+                    for (size_t k = 0; k < nb; ++k) {
+                        uint8_t* dst = dev_exp_stage_ + k * max_expert_stride_;
+                        stage_blobs[k] = dst;
+                        auto view = arena_.acquire_l2_view((int32_t) L, l2_fallback_gpu[i + k].e);
+                        if (view) {
+                            last_dma = q_->memcpy(dst, view.data(), lm.blob_bytes);
+                            views.push_back(std::move(view));
+                        } else {
+                            uint8_t* hs = l3_host_slabs_[(size_t) fb_bank * bank_cap + k];
+                            if (!arena_.read_expert_host((int32_t) L, l2_fallback_gpu[i + k].e, hs)) {
+                                err = "Ds4Engine: L2->L3 fallback failed";
+                                return false;
+                            }
+                            last_dma = q_->memcpy(dst, hs, lm.blob_bytes);
+                            used_host_slab = true;
                         }
-                        q_->memcpy(dst, l3_host_slabs_[0], lm.blob_bytes);
-                        run_gpu_small_group(dst, l2_fallback_gpu[i]);
-                        q_->wait();
                     }
+                    if (used_host_slab) l3_bank_dma_ev_[fb_bank] = last_dma;
+                    launch_small_batch(l2_fallback_gpu.data() + i, stage_blobs, nb);
+                    if (!views.empty()) last_dma.wait();  // only wait for H2D DMA before releasing L2Views
                 }
-            }
-            // Single end-of-layer barrier when host stack buffers (cpu_acc / l3_host_slabs_ / group tids) were DMA'd.
-            if (!cpu_acc.empty() || !l3_groups.empty() || tc > 1u) {
-                q_->wait();
             }
             return true;
         }
 
-        // ---- Prefill path (tc > 1): group tokens by expert e in ascending expert (= LBA) order ----
+        // ---- Prefill path (tc > 6): 1-H2D flattened metadata + L2 async 8-slot staging + small-nt AVX-512 + 4-bank L3 ----
         std::vector<std::vector<int32_t>> exp_tids(hp_.n_expert);
         std::vector<std::vector<float>> exp_twts(hp_.n_expert);
         for (uint32_t i = 0; i < tc; ++i) {
@@ -2558,12 +2702,29 @@ private:
             }
         }
 
-        auto run_gpu_expert_batch = [&](const uint8_t* dev_blob, const std::vector<int32_t>& tids,
-                                        const std::vector<float>& twts) {
-            const uint32_t nt = (uint32_t) tids.size();
-            q_->memcpy(dev_exp_tok_ids_, tids.data(), nt * sizeof(int32_t));
-            q_->memcpy(dev_exp_tok_wts_, twts.data(), nt * sizeof(float));
-            launch_gather_rows(*q_, dev_h_norm_, dev_exp_tok_ids_, dev_exp_x_, nt, D);
+        // Pack all active experts' (tids, twts) into ONE contiguous Pinned USM H2D transfer per layer!
+        std::vector<uint32_t> exp_meta_off(hp_.n_expert, 0u);
+        uint32_t total_meta = 0u;
+        pre_meta_ev_.wait();
+        for (uint32_t e = 0; e < hp_.n_expert; ++e) {
+            const uint32_t nt = (uint32_t) exp_tids[e].size();
+            if (nt == 0u) continue;
+            exp_meta_off[e] = total_meta;
+            std::memcpy(h_pin_pre_tids_ + total_meta, exp_tids[e].data(), nt * sizeof(int32_t));
+            std::memcpy(h_pin_pre_twts_ + total_meta, exp_twts[e].data(), nt * sizeof(float));
+            total_meta += nt;
+        }
+        if (total_meta > 0u) {
+            q_->memcpy(dev_exp_tok_ids_, h_pin_pre_tids_, (size_t) total_meta * sizeof(int32_t));
+            pre_meta_ev_ = q_->memcpy(dev_exp_tok_wts_, h_pin_pre_twts_, (size_t) total_meta * sizeof(float));
+        }
+
+        auto run_gpu_expert_batch = [&](const uint8_t* dev_blob, uint32_t e) {
+            const uint32_t nt = (uint32_t) exp_tids[e].size();
+            const uint32_t off = exp_meta_off[e];
+            const int32_t* d_tids = dev_exp_tok_ids_ + off;
+            const float* d_twts = dev_exp_tok_wts_ + off;
+            launch_gather_rows(*q_, dev_h_norm_, d_tids, dev_exp_x_, nt, D);
             const uint8_t* wg = dev_blob;
             const uint8_t* wu = dev_blob + up_off;
             const uint8_t* wd = dev_blob + down_off;
@@ -2574,28 +2735,46 @@ private:
             launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) nt * d_ff, hp_.swiglu_clamp);
             launch_ds4_matmul(*q_, wd, d_rb, lm.d_type, dev_exp_gate_, dev_exp_out_, nt, D, d_ff, d_ff, D,
                               false, &xmx_scratch_, cfg_.enable_xmx_prefill);
-            launch_scatter_add_weighted(*q_, dev_exp_out_, dev_exp_tok_ids_, dev_exp_tok_wts_, dev_sub_out_, nt, D);
+            launch_scatter_add_weighted(*q_, dev_exp_out_, d_tids, d_twts, dev_sub_out_, nt, D);
         };
 
-        // 1. Partition active experts into L1 / L2 / L3 upfront so Bank-0 L3 prefetch overlaps L1 & L2 compute!
-        std::vector<uint32_t> l1_exps, l2_exps, l3_exps;
+        // 1. Partition active experts into L1 / L2(CPU small-nt vs GPU batched) / L3 upfront.
+        const bool allow_pre_cpu_l2 = cfg_.enable_pcie_split && cfg_.enable_xmx_prefill && !has_hooks &&
+                                      archi_own::ds4_cpu::ds4_cpu_expert_type_supported(lm.gu_type) &&
+                                      archi_own::ds4_cpu::ds4_cpu_expert_type_supported(lm.d_type);
+        std::vector<uint32_t> l1_exps, l2_cpu_exps, l2_gpu_exps, l3_exps;
         l1_exps.reserve(hp_.n_expert);
-        l2_exps.reserve(hp_.n_expert);
+        l2_cpu_exps.reserve(hp_.n_expert);
+        l2_gpu_exps.reserve(hp_.n_expert);
         l3_exps.reserve(hp_.n_expert);
         for (uint32_t e = 0; e < hp_.n_expert; ++e) {
             if (exp_tids[e].empty()) continue;
             uint8_t* l1p = (!l1_dev_ptrs_.empty()) ? l1_dev_ptrs_[(size_t) L * meta_.n_expert + e] : nullptr;
             if (l1p != nullptr) l1_exps.push_back(e);
-            else if (arena_.locate_tier((int32_t) L, (int32_t) e) == ExpertTier::L2) l2_exps.push_back(e);
-            else l3_exps.push_back(e);
+            else if (arena_.locate_tier((int32_t) L, (int32_t) e) == ExpertTier::L2) {
+                if (allow_pre_cpu_l2 && exp_tids[e].size() <= 6u) l2_cpu_exps.push_back(e);
+                else l2_gpu_exps.push_back(e);
+            } else {
+                l3_exps.push_back(e);
+            }
         }
 
-        // Start Bank-0 L3 Dual-NVMe prefetch immediately before launching L1/L2 GPU compute!
+        // If any small-nt L2 experts will run on Zen 5 AVX-512, pull h_norm ONCE before launching L1 GPU compute.
+        if (!l2_cpu_exps.empty()) {
+            pre_cpu_ev_.wait();
+            q_->memcpy(h_pin_pre_x_, dev_h_norm_, (size_t) tc * D * sizeof(float)).wait();
+        }
+
+        // Start Bank-0 L3 Dual-NVMe prefetch immediately (overlaps with L1 GPU + L2 CPU + L2 GPU!).
         const size_t bank_cap = (size_t) kL3BankSlots;
         std::vector<ReadReq> reqs;
-        auto build_pre_reqs = [&](size_t start_idx, size_t count, size_t slab_base) {
+        auto submit_pre_l3_bank = [&](size_t start_idx, size_t count, uint32_t& out_bank, uint64_t& out_ticket) -> bool {
+            out_bank = l3_bank_cursor_ % kL3HostBanks;
+            ++l3_bank_cursor_;
+            l3_bank_dma_ev_[out_bank].wait();
             reqs.clear();
             reqs.reserve(count);
+            const size_t slab_base = (size_t) out_bank * bank_cap;
             for (size_t k = 0; k < count; ++k) {
                 const uint32_t e = l3_exps[start_idx + k];
                 ReadReq rq{};
@@ -2607,48 +2786,148 @@ private:
                 rq.expert = (int32_t) e;
                 reqs.push_back(rq);
             }
+            out_ticket = arena_.l3_reader().submit_prefetch(reqs.data(), reqs.size());
+            return out_ticket != 0u;
         };
+
         const size_t first_nb = (std::min)(l3_exps.size(), bank_cap);
+        uint32_t cur_bank = 0u;
         uint64_t cur_ticket = 0u;
         if (first_nb > 0u) {
-            build_pre_reqs(0u, first_nb, 0u);
-            cur_ticket = arena_.l3_reader().submit_prefetch(reqs.data(), reqs.size());
-            if (cur_ticket == 0u) {
+            if (!submit_pre_l3_bank(0u, first_nb, cur_bank, cur_ticket)) {
                 err = "Ds4Engine: Prefill L3 submit_prefetch failed at L" + std::to_string(L);
                 return false;
             }
         }
 
-        // Run L1 VRAM experts (async) and L2 DDR5 experts while Bank-0 L3 streams in background!
+        // Launch ALL L1 VRAM experts asynchronously on GPU!
         for (uint32_t e : l1_exps) {
             l1_hits_ += exp_tids[e].size();
-            run_gpu_expert_batch(l1_dev_ptrs_[(size_t) L * meta_.n_expert + e], exp_tids[e], exp_twts[e]);
+            run_gpu_expert_batch(l1_dev_ptrs_[(size_t) L * meta_.n_expert + e], e);
         }
+
+        // Concurrently with L1 GPU XMX compute & Bank-0 L3 NVMe reads, run small-nt L2 experts on Zen 5 AVX-512!
         std::vector<uint32_t> l2_demoted;
-        for (uint32_t e : l2_exps) {
-            if (auto view = arena_.acquire_l2_view((int32_t) L, (int32_t) e)) {
-                l2_hits_ += exp_tids[e].size();
-                q_->memcpy(dev_exp_stage_, view.data(), lm.blob_bytes);
-                run_gpu_expert_batch(dev_exp_stage_, exp_tids[e], exp_twts[e]);
-                q_->wait();  // ensure memcpy from L2View finishes before releasing view
-            } else {
-                l2_demoted.push_back(e);
+        if (!l2_cpu_exps.empty()) {
+            const size_t x_blk = D / 256u;
+            const size_t g_blk = d_ff / 256u;
+            std::vector<uint8_t> tok_used(tc, 0u);
+            for (uint32_t e : l2_cpu_exps) {
+                for (int32_t tid : exp_tids[e]) tok_used[(size_t) tid] = 1u;
+            }
+            std::vector<own::iq_ggml::block_q8_K> x_q8k((size_t) tc * x_blk);
+            for (uint32_t t = 0; t < tc; ++t) {
+                if (!tok_used[t]) continue;
+                own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K,
+                                             h_pin_pre_x_ + (size_t) t * D,
+                                             x_q8k.data() + (size_t) t * x_blk, (int64_t) D);
+            }
+            // Reuse h_pin_pre_x_ as zero-initialized Pinned USM accumulator!
+            std::memset(h_pin_pre_x_, 0, (size_t) tc * D * sizeof(float));
+            std::vector<float> g_buf(8u * d_ff);
+            std::vector<float> o_buf(8u * D);
+            std::vector<own::iq_ggml::block_q8_K> g_q8k(8u * g_blk);
+            bool any_cpu_done = false;
+            for (uint32_t e : l2_cpu_exps) {
+                auto view = arena_.acquire_l2_view((int32_t) L, (int32_t) e);
+                if (!view) {
+                    l2_demoted.push_back(e);
+                    continue;
+                }
+                any_cpu_done = true;
+                const int nt = (int) exp_tids[e].size();
+                l2_hits_ += (uint64_t) nt;
+                const uint8_t* blob = view.data();
+                const own::iq_ggml::block_q8_K* a0[8];
+                float* gp[8];
+                for (int i = 0; i < nt; ++i) {
+                    a0[i] = x_q8k.data() + (size_t) exp_tids[e][(size_t) i] * x_blk;
+                    gp[i] = g_buf.data() + (size_t) i * d_ff;
+                }
+                cpu_pool_.parallel_for_range((int) d_ff, [&](int r0, int r1) {
+                    archi_own::ds4_cpu::ds4_mixed_gu_rows(lm.gu_type, blob, blob + up_off, gu_rb, (int) D,
+                                                          a0, nt, gp, r0, r1, hp_.swiglu_clamp);
+                });
+                const own::iq_ggml::block_q8_K* a1[8];
+                float* op[8];
+                for (int i = 0; i < nt; ++i) {
+                    own::cpu::traits::from_float(own::cpu::traits::ty::Q8_K, gp[i],
+                                                 g_q8k.data() + (size_t) i * g_blk, (int64_t) d_ff);
+                    a1[i] = g_q8k.data() + (size_t) i * g_blk;
+                    op[i] = o_buf.data() + (size_t) i * D;
+                }
+                cpu_pool_.parallel_for_range((int) D, [&](int r0, int r1) {
+                    archi_own::ds4_cpu::ds4_mixed_dot_rows(lm.d_type, blob + down_off, d_rb, (int) d_ff,
+                                                           a1, nt, op, r0, r1);
+                });
+                for (int i = 0; i < nt; ++i) {
+                    const float wt = exp_twts[e][(size_t) i];
+                    float* dst_row = h_pin_pre_x_ + (size_t) exp_tids[e][(size_t) i] * D;
+                    const float* src_row = op[i];
+                    for (uint32_t d = 0; d < D; ++d) dst_row[d] += wt * src_row[d];
+                }
+            }
+            if (any_cpu_done) {
+                pre_cpu_ev_ = q_->memcpy(dev_exp_out_, h_pin_pre_x_, (size_t) tc * D * sizeof(float));
+                launch_add_inplace(*q_, dev_sub_out_, dev_exp_out_, (size_t) tc * D, 1.0f);
             }
         }
+
+        // Multi-slot double-buffered async PCIe staging for L2 GPU experts (no per-expert q_->wait() stall!).
+        if (!l2_gpu_exps.empty()) {
+            std::vector<Ds4ArenaSource::L2View> prev_views;
+            sycl::event prev_dma{};
+            bool has_prev_dma = false;
+            for (size_t bi = 0; bi < l2_gpu_exps.size(); bi += bank_cap) {
+                const size_t nb = (std::min)(bank_cap, l2_gpu_exps.size() - bi);
+                std::vector<Ds4ArenaSource::L2View> cur_views;
+                cur_views.reserve(nb);
+                sycl::event last_dma{};
+                bool any_dma = false;
+                uint32_t slot = 0u;
+                for (size_t k = 0; k < nb; ++k) {
+                    const uint32_t e = l2_gpu_exps[bi + k];
+                    auto view = arena_.acquire_l2_view((int32_t) L, (int32_t) e);
+                    if (!view) {
+                        l2_demoted.push_back(e);
+                        continue;
+                    }
+                    l2_hits_ += exp_tids[e].size();
+                    uint8_t* dst_stage = dev_exp_stage_ + (size_t) slot * max_expert_stride_;
+                    ++slot;
+                    last_dma = q_->memcpy(dst_stage, view.data(), lm.blob_bytes);
+                    any_dma = true;
+                    run_gpu_expert_batch(dst_stage, e);
+                    cur_views.push_back(std::move(view));
+                }
+                if (has_prev_dma) {
+                    prev_dma.wait();  // drain only previous batch's H2D DMA before releasing its L2Views
+                    prev_views.clear();
+                    has_prev_dma = false;
+                }
+                if (any_dma) {
+                    prev_views = std::move(cur_views);
+                    prev_dma = last_dma;
+                    has_prev_dma = true;
+                }
+            }
+            if (has_prev_dma) {
+                prev_dma.wait();
+                prev_views.clear();
+            }
+        }
+
         if (!l2_demoted.empty()) {
             l3_exps.insert(l3_exps.end(), l2_demoted.begin(), l2_demoted.end());
         }
 
-        // 2. True 2-bank x 8 double-buffered L3 streaming in ascending LBA order via Dual-NVMe!
+        // 2. 4-bank ring-buffered L3 streaming in ascending LBA order via Dual-NVMe (zero inter-bank q_->wait()!).
         if (first_nb > 0u || !l2_demoted.empty()) {
             size_t done = 0u;
             size_t cur_nb = first_nb;
-            size_t cur_bank = 0u;
             if (cur_nb == 0u) {
                 cur_nb = (std::min)(l3_exps.size(), bank_cap);
-                build_pre_reqs(0u, cur_nb, 0u);
-                cur_ticket = arena_.l3_reader().submit_prefetch(reqs.data(), reqs.size());
-                if (cur_ticket == 0u) {
+                if (!submit_pre_l3_bank(0u, cur_nb, cur_bank, cur_ticket)) {
                     err = "Ds4Engine: Prefill L3 demoted submit_prefetch failed at L" + std::to_string(L);
                     return false;
                 }
@@ -2659,38 +2938,41 @@ private:
                     return false;
                 }
                 const size_t next_done = done + cur_nb;
-                const size_t next_bank = 1u - cur_bank;
                 size_t next_nb = 0u;
+                uint32_t next_bank = 0u;
                 uint64_t next_ticket = 0u;
                 if (next_done < l3_exps.size()) {
                     next_nb = (std::min)(l3_exps.size() - next_done, bank_cap);
-                    build_pre_reqs(next_done, next_nb, next_bank * bank_cap);
-                    next_ticket = arena_.l3_reader().submit_prefetch(reqs.data(), reqs.size());
-                    if (next_ticket == 0u) {
-                        err = "Ds4Engine: Prefill L3 double-buffer submit_prefetch failed at L" + std::to_string(L);
+                    if (!submit_pre_l3_bank(next_done, next_nb, next_bank, next_ticket)) {
+                        err = "Ds4Engine: Prefill L3 ring submit_prefetch failed at L" + std::to_string(L);
                         return false;
                     }
                 }
+                sycl::event last_dma{};
                 for (size_t k = 0; k < cur_nb; ++k) {
                     const uint32_t e = l3_exps[done + k];
                     l3_hits_ += exp_tids[e].size();
                     uint8_t* dst_stage = dev_exp_stage_ + k * max_expert_stride_;
-                    q_->memcpy(dst_stage, l3_host_slabs_[cur_bank * bank_cap + k], lm.blob_bytes);
-                    run_gpu_expert_batch(dst_stage, exp_tids[e], exp_twts[e]);
+                    last_dma = q_->memcpy(dst_stage, l3_host_slabs_[(size_t) cur_bank * bank_cap + k], lm.blob_bytes);
+                    run_gpu_expert_batch(dst_stage, e);
                 }
-                q_->wait();  // ensure dev_exp_stage_ and cur_bank host slabs finish before reuse
+                l3_bank_dma_ev_[cur_bank] = last_dma;
                 done = next_done;
                 cur_nb = next_nb;
                 cur_bank = next_bank;
                 cur_ticket = next_ticket;
             }
         }
-        q_->wait();  // ensure exp_tids / exp_twts stay alive until all L1/L2/L3 batches finish DMA
         return true;
     }
 
     static constexpr uint32_t kL3BankSlots = 8u;
+    static constexpr uint32_t kL3HostBanks = 4u;
     static constexpr uint32_t kMaxWinRollback = 8u;
+    static constexpr uint32_t kTaskRingSlots = 64u;
+    static constexpr uint32_t kMaxBatchTasks = 48u;
+    static constexpr uint32_t kMaxBatchHits = 64u;
+    static constexpr uint32_t kCpuAccRingSlots = 8u;
 
     Ds4EngineConfig cfg_{};
     Ds4PackMetadata meta_{};
@@ -2773,9 +3055,35 @@ private:
     float* dev_exp_tok_wts_ = nullptr;
     float* dev_logits_out_ = nullptr;
     uint8_t* dev_exp_stage_ = nullptr;
+    float* dev_batched_act_ = nullptr;
+    float* dev_batched_out_ = nullptr;
+    Ds4ExpertTaskDesc* dev_task_ring_ = nullptr;
     float* dev_win_ckv_ = nullptr;
     float* dev_win_cgate_ = nullptr;
     float* dev_dspark_feats_ = nullptr;
+    Ds4ExpertTaskDesc* h_pin_task_ring_ = nullptr;
+    int32_t* h_pin_rids_ = nullptr;
+    float* h_pin_rwts_ = nullptr;
+    float* h_pin_decode_x_ = nullptr;
+    float* h_pin_cpu_acc_ = nullptr;
+    int32_t* h_pin_pre_tids_ = nullptr;
+    float* h_pin_pre_twts_ = nullptr;
+    float* h_pin_pre_x_ = nullptr;
+    float* h_pin_H_ = nullptr;
+    float* h_pin_pre_ = nullptr;
+    uint8_t* h_pin_is_dead_ = nullptr;
+    uint8_t* h_pin_eng_raw_ = nullptr;
+    std::array<sycl::event, kTaskRingSlots> task_ring_ev_{};
+    std::array<sycl::event, kCpuAccRingSlots> cpu_acc_ev_{};
+    std::array<sycl::event, 2> eng_dma_ev_{};
+    std::array<sycl::event, kL3HostBanks> l3_bank_dma_ev_{};
+    sycl::event embed_dma_ev_{};
+    sycl::event pre_meta_ev_{};
+    sycl::event pre_cpu_ev_{};
+    uint32_t task_ring_cursor_ = 0;
+    uint32_t cpu_acc_cursor_ = 0;
+    uint32_t eng_ring_cursor_ = 0;
+    uint32_t l3_bank_cursor_ = 0;
     uint32_t dspark_feat_cap_ = 0;
     uint32_t dspark_feat_slots_ = 0;
     int32_t last_dspark_feat_pos0_ = 0;

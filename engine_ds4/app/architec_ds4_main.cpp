@@ -207,6 +207,151 @@ int run_sycl_selftest() {
             std::fprintf(stderr, "[ds4-selftest] [PASS] Single-Pass mHC 20-iter Sinkhorn + comb[j][i] (max_abs=%.2e)\n", m.max_abs);
         }
 
+        // 4. Phase DS-3.5: Compile-time specialized Q6_K SIMD16 GEMV + Grouped Q6_K vs CPU reference
+        {
+            const uint32_t N = 64u, K = 512u, T = 3u;
+            const size_t rb = own::cpu::traits::row_size(14, (int64_t) K);  // Q6_K = 210 B per 256
+            std::vector<uint8_t> w_raw(N * rb);
+            std::vector<float> x_h(T * K), w_f32(N * K), ref_y(T * N, 0.0f);
+            for (size_t i = 0; i < w_raw.size(); ++i) w_raw[i] = (uint8_t) ((i * 73u + 19u) & 0xFFu);
+            // Set valid small FP16 scales in block_q6_K.d (bytes [208..209] of each 210 B block) -> 0x2C00 = 0.0625
+            for (uint32_t r = 0; r < N; ++r) {
+                for (uint32_t sb = 0; sb < K / 256u; ++sb) {
+                    uint8_t* blk = w_raw.data() + (size_t) r * rb + (size_t) sb * 210u;
+                    blk[208] = 0x00u;
+                    blk[209] = 0x2Cu;
+                }
+                own::cpu::traits::to_float(14, w_raw.data() + (size_t) r * rb, w_f32.data() + (size_t) r * K, (int64_t) K);
+            }
+            for (size_t i = 0; i < x_h.size(); ++i) x_h[i] = std::sin((float) i * 0.09f) * 0.5f;
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t r = 0; r < N; ++r) {
+                    double s = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) s += (double) x_h[t * K + k] * (double) w_f32[r * K + k];
+                    ref_y[t * N + r] = (float) s;
+                }
+            }
+            uint8_t* d_w = sycl::malloc_device<uint8_t>(w_raw.size(), q);
+            float* d_x = sycl::malloc_device<float>(x_h.size(), q);
+            float* d_y = sycl::malloc_device<float>(T * N, q);
+            q.memcpy(d_w, w_raw.data(), w_raw.size());
+            q.memcpy(d_x, x_h.data(), x_h.size() * sizeof(float));
+            launch_ds4_matmul(q, d_w, rb, 14, d_x, d_y, T, N, K, K, N, false, nullptr, false);
+            std::vector<float> got_y(T * N);
+            q.memcpy(got_y.data(), d_y, got_y.size() * sizeof(float)).wait();
+            const auto mq = archi_own::ds4_gold::compare_f32_vectors(ref_y.data(), got_y.data(), ref_y.size());
+            if (mq.rel_l2 > 1e-5 || mq.cos_sim < 0.999999) {
+                std::fprintf(stderr, "FAIL: Q6_K SIMD16 GEMV parity rel_l2=%.3e cos=%.8f\n", mq.rel_l2, mq.cos_sim);
+                return 1;
+            }
+            // Verify Grouped Q6_K (2 groups of N/2 x K/2) matches individual GEMV
+            const uint32_t G = 2u, N_g = N / 2u, K_g = K / 2u;
+            const size_t rb_g = own::cpu::traits::row_size(14, (int64_t) K_g);
+            std::vector<float> ref_g(T * N, 0.0f);
+            for (uint32_t g = 0; g < G; ++g) {
+                for (uint32_t r = 0; r < N_g; ++r) {
+                    std::vector<float> wr(K_g);
+                    own::cpu::traits::to_float(14, w_raw.data() + ((size_t) g * N_g + r) * rb_g, wr.data(), (int64_t) K_g);
+                    for (uint32_t t = 0; t < T; ++t) {
+                        double s = 0.0;
+                        for (uint32_t k = 0; k < K_g; ++k) s += (double) x_h[t * K + g * K_g + k] * (double) wr[k];
+                        ref_g[t * N + g * N_g + r] = (float) s;
+                    }
+                }
+            }
+            if (!launch_grouped_ds4_gemv(q, d_w, rb_g, 14, d_x, d_y, T, G, N_g, K_g, K, N)) {
+                std::fprintf(stderr, "FAIL: launch_grouped_ds4_gemv returned false for Q6_K\n");
+                return 1;
+            }
+            q.memcpy(got_y.data(), d_y, got_y.size() * sizeof(float)).wait();
+            const auto mg = archi_own::ds4_gold::compare_f32_vectors(ref_g.data(), got_y.data(), ref_g.size());
+            sycl::free(d_w, q); sycl::free(d_x, q); sycl::free(d_y, q);
+            if (mg.rel_l2 > 1e-5 || mg.cos_sim < 0.999999) {
+                std::fprintf(stderr, "FAIL: Grouped Q6_K GEMV parity rel_l2=%.3e cos=%.8f\n", mg.rel_l2, mg.cos_sim);
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Specialized SIMD16 Q6_K & Grouped Q6_K GEMV (rel_l2=%.2e / %.2e)\n",
+                         mq.rel_l2, mg.rel_l2);
+        }
+
+        // 5. Phase DS-3.5: Layer-Batched Multi-Expert 3-kernel fusion (IQ2_XXS/IQ1_S) 0-ULP nt=1 vs nt=5 determinism
+        {
+            const uint32_t D = 256u, d_ff = 256u, tc_win = 5u;
+            const int32_t gu_ty = 16, d_ty = 19;  // IQ2_XXS (66 B) + IQ1_S (50 B)
+            const size_t gu_rb = own::cpu::traits::row_size(gu_ty, (int64_t) D);
+            const size_t d_rb = own::cpu::traits::row_size(d_ty, (int64_t) d_ff);
+            const size_t up_off = (size_t) d_ff * gu_rb;
+            const size_t down_off = 2u * up_off;
+            const size_t blob_bytes = down_off + (size_t) D * d_rb;
+
+            std::vector<uint8_t> b0(blob_bytes), b1(blob_bytes);
+            for (size_t i = 0; i < blob_bytes; ++i) {
+                b0[i] = (uint8_t) ((i * 37u + 11u) & 0xFFu);
+                b1[i] = (uint8_t) ((i * 53u + 29u) & 0xFFu);
+            }
+            // Fix FP16 block scales `d` at byte 0..1 of each block (IQ2_XXS=66 B, IQ1_S=50 B) to 0x2C00 (0.0625)
+            auto fix_scales = [&](std::vector<uint8_t>& b) {
+                for (size_t off = 0; off < down_off; off += 66u) { b[off] = 0x00u; b[off + 1] = 0x2Cu; }
+                for (size_t off = down_off; off < blob_bytes; off += 50u) { b[off] = 0x00u; b[off + 1] = 0x2Cu; }
+            };
+            fix_scales(b0); fix_scales(b1);
+
+            std::vector<float> x_h(tc_win * D);
+            for (size_t i = 0; i < x_h.size(); ++i) x_h[i] = std::cos((float) i * 0.13f) * 0.4f;
+
+            uint8_t* d_b0 = sycl::malloc_device<uint8_t>(blob_bytes, q);
+            uint8_t* d_b1 = sycl::malloc_device<uint8_t>(blob_bytes, q);
+            float* d_x = sycl::malloc_device<float>(x_h.size(), q);
+            float* d_act = sycl::malloc_device<float>(16u * d_ff, q);
+            float* d_out = sycl::malloc_device<float>(16u * D, q);
+            float* d_sub_win = sycl::malloc_device<float>(tc_win * D, q);
+            float* d_sub_one = sycl::malloc_device<float>(D, q);
+            Ds4ExpertTaskDesc* d_tasks = sycl::malloc_device<Ds4ExpertTaskDesc>(2, q);
+            q.memcpy(d_b0, b0.data(), blob_bytes);
+            q.memcpy(d_b1, b1.data(), blob_bytes);
+            q.memcpy(d_x, x_h.data(), x_h.size() * sizeof(float));
+            q.memset(d_sub_win, 0, tc_win * D * sizeof(float));
+            q.memset(d_sub_one, 0, D * sizeof(float));
+
+            // Multi-token verify window (nt=5 on exp 0, nt=3 on exp 1; token 2 appears in both!)
+            Ds4ExpertTaskDesc h_win[2]{};
+            h_win[0].blob = d_b0; h_win[0].nt = 5; h_win[0].out_slot_base = 0;
+            for (int c = 0; c < 5; ++c) { h_win[0].tids[c] = c; h_win[0].twts[c] = 0.25f + 0.05f * c; }
+            h_win[1].blob = d_b1; h_win[1].nt = 3; h_win[1].out_slot_base = 5;
+            h_win[1].tids[0] = 0; h_win[1].tids[1] = 2; h_win[1].tids[2] = 4;
+            h_win[1].twts[0] = 0.6f; h_win[1].twts[1] = 0.7f; h_win[1].twts[2] = 0.8f;
+            q.memcpy(d_tasks, h_win, sizeof(h_win));
+            if (!launch_batched_experts_f32(q, d_tasks, 2u, 5u, tc_win, d_x, d_act, d_out, d_sub_win,
+                                            D, d_ff, gu_ty, gu_rb, up_off, d_ty, d_rb, down_off, 10.0f)) {
+                std::fprintf(stderr, "FAIL: launch_batched_experts_f32 (win) returned false\n");
+                return 1;
+            }
+            std::vector<float> got_win(tc_win * D);
+            q.memcpy(got_win.data(), d_sub_win, got_win.size() * sizeof(float)).wait();
+
+            // Single-token decode (MAX_NT=1) for token 2 alone (both exp 0 & exp 1 in same ascending order!)
+            Ds4ExpertTaskDesc h_one[2]{};
+            h_one[0].blob = d_b0; h_one[0].nt = 1; h_one[0].out_slot_base = 0; h_one[0].tids[0] = 0; h_one[0].twts[0] = 0.35f;
+            h_one[1].blob = d_b1; h_one[1].nt = 1; h_one[1].out_slot_base = 1; h_one[1].tids[0] = 0; h_one[1].twts[0] = 0.7f;
+            q.memcpy(d_tasks, h_one, sizeof(h_one));
+            if (!launch_batched_experts_f32(q, d_tasks, 2u, 1u, 1u, d_x + 2u * D, d_act, d_out, d_sub_one,
+                                            D, d_ff, gu_ty, gu_rb, up_off, d_ty, d_rb, down_off, 10.0f)) {
+                std::fprintf(stderr, "FAIL: launch_batched_experts_f32 (one) returned false\n");
+                return 1;
+            }
+            std::vector<float> got_one(D);
+            q.memcpy(got_one.data(), d_sub_one, got_one.size() * sizeof(float)).wait();
+            const bool bit_exact = (std::memcmp(got_win.data() + 2u * D, got_one.data(), D * sizeof(float)) == 0);
+            sycl::free(d_b0, q); sycl::free(d_b1, q); sycl::free(d_x, q); sycl::free(d_act, q);
+            sycl::free(d_out, q); sycl::free(d_sub_win, q); sycl::free(d_sub_one, q); sycl::free(d_tasks, q);
+            if (!bit_exact) {
+                const auto md = archi_own::ds4_gold::compare_f32_vectors(got_one.data(), got_win.data() + 2u * D, D);
+                std::fprintf(stderr, "FAIL: BatchedExpert nt=1 vs nt=5 NOT 0-ULP! max_abs=%.3e\n", md.max_abs);
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] BatchedExpert 3-kernel fusion (IQ2_XXS+IQ1_S) nt=1 vs nt=5 0-ULP BIT-EXACT\n");
+        }
+
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
@@ -368,7 +513,7 @@ int main(int argc, char** argv) {
         else if (a == "--suite-out-dir") suite_out_dir = need("--suite-out-dir");
         else if (a == "--out-json") out_json = need("--out-json");
         else if (a == "--version") {
-            std::printf("architec-ds4-0.3.0 (Phase DS-3 MXFP4+DSpark+STRP)\n");
+            std::printf("architec-ds4-0.3.5 (Phase DS-3.5 BatchedMoE+SpecGEMV+L2-ROMap)\n");
             return 0;
         } else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());

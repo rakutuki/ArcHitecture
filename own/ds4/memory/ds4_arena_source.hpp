@@ -82,10 +82,11 @@ struct Ds4PackMetadata {
 
 struct Ds4ArenaConfig {
     uint32_t l1_slot_count = 0;                   // Hot VRAM slots reserved at STRP ranks [0, l1_slot_count)
-    uint64_t l2_budget_bytes = 0;                 // Total L2 host DDR5 slab budget (e.g. 51,094 MiB or test size)
+    uint64_t l2_budget_bytes = 0;                 // Total L2 host DDR5 slab budget (e.g. 44 GiB or test size)
     uint64_t l2_slab_bytes = 128ull << 20;        // 64..256 MiB per L2 slab (configurable small for tests)
-    int l2_load_workers = 4;                      // Parallel FILE_FLAG_NO_BUFFERING workers for L2 preload
-    bool try_virtual_lock = true;                 // Apply VirtualLock on each L2 slab
+    int l2_load_workers = 4;                      // Parallel workers for L2 preload
+    bool try_virtual_lock = true;                 // Apply VirtualLock on Private VirtualAlloc slabs (ignored for RO map)
+    bool use_ro_file_map = true;                  // Win32 PAGE_READONLY file-backed L2 (0 B Private/Pagefile Commit!)
     DualNvmeConfig l3_cfg{};
 };
 
@@ -119,14 +120,23 @@ private:
         uint32_t in_slab_offset = 0;
     };
 
+    struct L2RoView {
+        void* view_base = nullptr;
+        uint8_t* data_ptr = nullptr;
+        size_t view_size = 0;
+        uint32_t stride_bytes = 0;
+    };
+
     struct L2Slab {
         uint8_t* ptr = nullptr;
         uint64_t reserve_bytes = 0;
         uint64_t commit_bytes = 0;
         bool vlocked = false;
+        bool ro_mapped = false;
         std::atomic<bool> resident{false};
         std::atomic<uint32_t> active_readers{0};
         std::vector<L2SlabItem> experts;
+        std::vector<L2RoView> ro_views;
     };
 
 public:
@@ -311,6 +321,16 @@ public:
 #endif
             }
             slabs_.clear();
+#if defined(_WIN32)
+            if (ro_map_ != nullptr) {
+                ::CloseHandle(ro_map_);
+                ro_map_ = nullptr;
+            }
+            if (ro_file_ != INVALID_HANDLE_VALUE) {
+                ::CloseHandle(ro_file_);
+                ro_file_ = INVALID_HANDLE_VALUE;
+            }
+#endif
         }
         l3_reader_.close();
         loc_table_.reset();
@@ -409,7 +429,16 @@ public:
             return v;  // Slab was demoted concurrently -> caller falls back to L3
         }
         v.slab_ = s;
-        v.data_ = s->ptr + (uint64_t) in_slab_pages * (uint64_t) kSectorBytes;
+        if (s->ro_mapped) {
+            if (in_slab_pages >= s->ro_views.size() || s->ro_views[in_slab_pages].data_ptr == nullptr) {
+                s->active_readers.fetch_sub(1, std::memory_order_release);
+                v.slab_ = nullptr;
+                return v;
+            }
+            v.data_ = s->ro_views[in_slab_pages].data_ptr;
+        } else {
+            v.data_ = s->ptr + (uint64_t) in_slab_pages * (uint64_t) kSectorBytes;
+        }
         v.blob_bytes_ = meta_.expert_blob(layer);
         v.stride_bytes_ = meta_.expert_stride(layer);
         return v;
@@ -526,14 +555,24 @@ private:
         }
         const uint64_t bytes = s.commit_bytes;
 #if defined(_WIN32)
-        if (s.vlocked && s.ptr != nullptr && bytes > 0) {
-            ::VirtualUnlock(s.ptr, (SIZE_T) bytes);
-            s.vlocked = false;
-            l2_vlocked_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
-        }
-        if (s.ptr != nullptr && bytes > 0) {
-            // MEM_DECOMMIT discards dirty private pages outright -> 0 B written to pagefile.sys!
-            ::VirtualFree(s.ptr, (SIZE_T) bytes, MEM_DECOMMIT);
+        if (s.ro_mapped) {
+            for (auto& rv : s.ro_views) {
+                if (rv.view_base != nullptr) {
+                    ::UnmapViewOfFile(rv.view_base);
+                    rv.view_base = nullptr;
+                    rv.data_ptr = nullptr;
+                }
+            }
+        } else {
+            if (s.vlocked && s.ptr != nullptr && bytes > 0) {
+                ::VirtualUnlock(s.ptr, (SIZE_T) bytes);
+                s.vlocked = false;
+                l2_vlocked_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
+            }
+            if (s.ptr != nullptr && bytes > 0) {
+                // MEM_DECOMMIT discards dirty private pages outright -> 0 B written to pagefile.sys!
+                ::VirtualFree(s.ptr, (SIZE_T) bytes, MEM_DECOMMIT);
+            }
         }
 #endif
         s.commit_bytes = 0;
@@ -550,6 +589,162 @@ private:
     bool build_and_load_l2_slabs(const std::string& experts_path, size_t start_rank, std::string& err) {
         const uint64_t slab_cap = (std::max<uint64_t>)(align_up_u64(cfg_.l2_slab_bytes, kSectorBytes), kSectorBytes);
         uint64_t budget_left = cfg_.l2_budget_bytes;
+
+#if defined(_WIN32)
+        // Win32 PAGE_READONLY file-backed L2 mapping:
+        //   * Consumes 0 B of Private/Pagefile Commit Charge and 0 B of Windows Job Object Commit Limit!
+        //   * Completely eliminates WDDM VRAM Commit mirror collisions, enabling L2 = 42..44 GiB on 64 GB DDR5.
+        //   * 0 B pagefile swap-out guaranteed (clean read-only pages); Stage 1 UnmapViewOfFile returns physical RAM immediately.
+        if (cfg_.use_ro_file_map) {
+            const std::wstring wp = widen_utf8(experts_path);
+            if (wp.empty()) { err = "Ds4ArenaSource: invalid UTF-8 experts path for RO map"; return false; }
+            ro_file_ = ::CreateFileW(wp.c_str(), GENERIC_READ,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+            if (ro_file_ == INVALID_HANDLE_VALUE) {
+                err = "Ds4ArenaSource: CreateFileW failed for RO L2 map (win32=" + std::to_string(::GetLastError()) + ")";
+                return false;
+            }
+            ro_map_ = ::CreateFileMappingW(ro_file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            if (ro_map_ == nullptr) {
+                err = "Ds4ArenaSource: CreateFileMappingW(PAGE_READONLY) failed (win32=" + std::to_string(::GetLastError()) + ")";
+                return false;
+            }
+            SYSTEM_INFO si{};
+            ::GetSystemInfo(&si);
+            const uint64_t gran = (si.dwAllocationGranularity > 0u) ? (uint64_t) si.dwAllocationGranularity : 65536ull;
+
+            struct RoPrefetchTask {
+                uint64_t file_offset = 0;
+                void* view_base = nullptr;
+                uint8_t* data_ptr = nullptr;
+                size_t view_size = 0;
+                uint32_t stride_bytes = 0;
+            };
+            std::vector<RoPrefetchTask> ptasks;
+
+            std::unique_ptr<L2Slab> cur;
+            uint64_t cur_used = 0;
+            auto flush_ro_slab = [&]() -> bool {
+                if (!cur || cur->experts.empty()) return true;
+                cur->ro_mapped = true;
+                cur->reserve_bytes = align_up_u64(cur_used, kSectorBytes);
+                cur->commit_bytes = cur->reserve_bytes;
+                cur->ro_views.reserve(cur->experts.size());
+                for (const auto& item : cur->experts) {
+                    const uint64_t map_off = (item.file_offset / gran) * gran;
+                    const uint64_t delta = item.file_offset - map_off;
+                    const size_t view_sz = (size_t) (delta + item.stride_bytes);
+                    void* vb = ::MapViewOfFile(ro_map_, FILE_MAP_READ,
+                                               (DWORD) (map_off >> 32), (DWORD) (map_off & 0xFFFFFFFFull), view_sz);
+                    if (vb == nullptr) {
+                        err = "Ds4ArenaSource: MapViewOfFile(FILE_MAP_READ) failed (win32=" +
+                              std::to_string(::GetLastError()) + ", off=" + std::to_string(map_off) + ")";
+                        return false;
+                    }
+                    uint8_t* dp = static_cast<uint8_t*>(vb) + delta;
+                    cur->ro_views.push_back(L2RoView{vb, dp, view_sz, item.stride_bytes});
+                    ptasks.push_back(RoPrefetchTask{item.file_offset, vb, dp, view_sz, item.stride_bytes});
+                }
+                slabs_.push_back(std::move(cur));
+                cur_used = 0;
+                return true;
+            };
+
+            for (size_t r = start_rank; r < meta_.ranked.size(); ++r) {
+                const auto [l, e] = meta_.ranked[r];
+                const uint32_t stride = meta_.expert_stride(l);
+                if ((uint64_t) stride > budget_left) break;
+                if (!cur) cur = std::make_unique<L2Slab>();
+                if (!cur->experts.empty() && cur_used + stride > slab_cap) {
+                    if (!flush_ro_slab()) return false;
+                    cur = std::make_unique<L2Slab>();
+                }
+                L2SlabItem it{};
+                it.layer = l;
+                it.expert = e;
+                it.file_offset = meta_.expert_offset(l, e);
+                it.stride_bytes = stride;
+                it.in_slab_offset = (uint32_t) cur->experts.size();  // view index within slab
+                cur->experts.push_back(it);
+                cur_used += stride;
+                budget_left -= stride;
+            }
+            if (!flush_ro_slab()) return false;
+            if (slabs_.empty()) return true;
+
+            // Sort in ascending file-offset order and issue OS PrefetchVirtualMemory + parallel page fault-in.
+            std::sort(ptasks.begin(), ptasks.end(),
+                      [](const RoPrefetchTask& a, const RoPrefetchTask& b) { return a.file_offset < b.file_offset; });
+
+            struct WinMemRangeEntry {
+                PVOID VirtualAddress;
+                SIZE_T NumberOfBytes;
+            };
+            using PrefetchFn = BOOL(*)(HANDLE, ULONG_PTR, WinMemRangeEntry*, ULONG);
+            PrefetchFn pfn_prefetch = nullptr;
+            if (HMODULE hk32 = ::GetModuleHandleW(L"kernel32.dll")) {
+                void* sym = reinterpret_cast<void*>(::GetProcAddress(hk32, "PrefetchVirtualMemory"));
+                pfn_prefetch = reinterpret_cast<PrefetchFn>(sym);
+            }
+
+            const int eff_w = std::clamp(cfg_.l2_load_workers > 0 ? cfg_.l2_load_workers : 4, 1,
+                                         (int) (std::min<size_t>)(8, ptasks.size()));
+            std::atomic<size_t> next{0};
+            std::atomic<uint64_t> sink_acc{0};
+            HANDLE self = ::GetCurrentProcess();
+            auto touch_worker = [&]() {
+                uint64_t local_acc = 0;
+                constexpr size_t kBatch = 16;
+                WinMemRangeEntry ranges[kBatch];
+                for (;;) {
+                    const size_t k0 = next.fetch_add(kBatch, std::memory_order_relaxed);
+                    if (k0 >= ptasks.size()) break;
+                    const size_t k1 = (std::min)(k0 + kBatch, ptasks.size());
+                    if (pfn_prefetch != nullptr) {
+                        for (size_t k = k0; k < k1; ++k) {
+                            ranges[k - k0].VirtualAddress = ptasks[k].data_ptr;
+                            ranges[k - k0].NumberOfBytes = ptasks[k].stride_bytes;
+                        }
+                        pfn_prefetch(self, (ULONG_PTR) (k1 - k0), ranges, 0);
+                    }
+                    for (size_t k = k0; k < k1; ++k) {
+                        const volatile uint8_t* p = ptasks[k].data_ptr;
+                        const size_t n = ptasks[k].stride_bytes;
+                        for (size_t off = 0; off < n; off += kSectorBytes) {
+                            local_acc += p[off];
+                        }
+                    }
+                }
+                sink_acc.fetch_add(local_acc, std::memory_order_relaxed);
+            };
+            std::vector<std::thread> th;
+            th.reserve((size_t) eff_w);
+            for (int i = 0; i < eff_w; ++i) th.emplace_back(touch_worker);
+            for (auto& t : th)
+                if (t.joinable()) t.join();
+            (void) sink_acc.load(std::memory_order_relaxed);
+
+            uint64_t total_commit = 0;
+            uint32_t total_l2_exp = 0;
+            for (size_t si = 0; si < slabs_.size(); ++si) {
+                L2Slab& s = *slabs_[si];
+                s.resident.store(true, std::memory_order_release);
+                total_commit += s.commit_bytes;
+                for (size_t vi = 0; vi < s.experts.size(); ++vi) {
+                    const auto& item = s.experts[vi];
+                    loc_table_[expert_flat_idx(item.layer, item.expert)].store(
+                        encode_loc(ExpertTier::L2, (uint32_t) si, (uint32_t) vi),
+                        std::memory_order_release);
+                    ++total_l2_exp;
+                }
+            }
+            l2_count_ = total_l2_exp;
+            l2_committed_bytes_.store(total_commit, std::memory_order_release);
+            l2_vlocked_bytes_.store(0, std::memory_order_release);
+            return true;
+        }
+#endif
 
         struct LoadTask {
             uint64_t file_offset = 0;
@@ -744,6 +939,10 @@ private:
     std::unique_ptr<std::atomic<uint64_t>[]> loc_table_;
     std::vector<std::unique_ptr<L2Slab>> slabs_;
     mutable std::mutex yield_mu_;
+#if defined(_WIN32)
+    HANDLE ro_file_ = INVALID_HANDLE_VALUE;
+    HANDLE ro_map_ = nullptr;
+#endif
 
     uint32_t l1_count_ = 0;
     uint32_t l2_count_ = 0;
