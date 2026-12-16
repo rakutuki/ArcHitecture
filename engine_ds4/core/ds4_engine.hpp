@@ -133,9 +133,10 @@ public:
         task_ctx_ = &fn;
         task_active_ = nt;
         task_total_ = total;
-        pending_.store(nt - 1, std::memory_order_relaxed);
-        gen_.fetch_add(1, std::memory_order_release);
-        if (sleepers_.load(std::memory_order_acquire) > 0) {
+        // Wait for ALL workers (not just active subset) so every worker advances my_gen before next dispatch!
+        pending_.store((int) workers_.size(), std::memory_order_relaxed);
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleepers_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
         }
@@ -160,11 +161,11 @@ private:
             }
             if (g == my_gen && !stop_.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(mu_);
-                sleepers_.fetch_add(1, std::memory_order_relaxed);
+                sleepers_.fetch_add(1, std::memory_order_seq_cst);
                 cv_.wait(lk, [&]() {
                     return stop_.load(std::memory_order_acquire) || gen_.load(std::memory_order_acquire) != my_gen;
                 });
-                sleepers_.fetch_sub(1, std::memory_order_relaxed);
+                sleepers_.fetch_sub(1, std::memory_order_seq_cst);
                 g = gen_.load(std::memory_order_acquire);
             }
             if (stop_.load(std::memory_order_acquire)) return;
@@ -175,8 +176,8 @@ private:
             const int tot = task_total_;
             if (tid < n_act && fn != nullptr) {
                 fn(ctx, tid, n_act, tot);
-                pending_.fetch_sub(1, std::memory_order_release);
             }
+            pending_.fetch_sub(1, std::memory_order_release);
         }
     }
 

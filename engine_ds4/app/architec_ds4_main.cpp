@@ -352,6 +352,28 @@ int run_sycl_selftest() {
             std::fprintf(stderr, "[ds4-selftest] [PASS] BatchedExpert 3-kernel fusion (IQ2_XXS+IQ1_S) nt=1 vs nt=5 0-ULP BIT-EXACT\n");
         }
 
+        // Test 6: Ds4CpuPool 16-thread lock-free spin stress test across varying nt (1..64, partial & full active)
+        {
+            archi_ds4::Ds4CpuPool pool;
+            pool.start(16);
+            std::vector<int> marks(64, 0);
+            for (int iter = 0; iter < 5000; ++iter) {
+                const int total = 1 + (iter % 23);
+                std::fill(marks.begin(), marks.begin() + total, 0);
+                pool.parallel_for_range(total, [&](int r0, int r1) {
+                    for (int r = r0; r < r1; ++r) marks[(size_t) r] = r + iter + 1;
+                });
+                for (int r = 0; r < total; ++r) {
+                    if (marks[(size_t) r] != r + iter + 1) {
+                        std::fprintf(stderr, "[ds4-selftest] FAIL: Ds4CpuPool mismatch at iter=%d r=%d\n", iter, r);
+                        return 1;
+                    }
+                }
+            }
+            pool.stop();
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Ds4CpuPool 16-thread x 5000 partial/full dispatches\n");
+        }
+
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
