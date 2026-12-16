@@ -14,15 +14,23 @@
 //   * --bench-decode <tok.txt>            : Decode tok/s (DSpark OFF or ON) + Prefill + L1/L2/L3 + WS/swap check
 //   * --bench-prefill <tok.txt>           : Long-context chunk Prefill TTFT / tok/s (CED L21..39 tail pruning)
 //   * --out-json <path>                   : Machine-readable JSON report
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../core/ds4_engine.hpp"
+#include "ds4_sampler.hpp"
 #include "runtime/eviction_guard_b70.hpp"
 
 namespace {
@@ -671,6 +679,128 @@ int run_sycl_selftest() {
             std::fprintf(stderr, "[ds4-selftest] [PASS] Hybrid L2 (L2_GPU + L2_CPU) tc=1 vs tc=5 0-ULP BIT-EXACT\n");
         }
 
+        // 11. Phase DS-4: VL Router Bias switching (is_dead==0 -> b_txt 0-ULP bit-exact; is_dead==1 -> b_vl).
+        {
+            const uint32_t T = 2u, E = 16u, K = 3u;
+            std::vector<float> h_logits(T * E, 0.1f);
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t e = 0; e < E; ++e) h_logits[t * E + e] = -0.2f + 0.03f * (float) e;
+            }
+            std::vector<float> h_btxt(E, 0.0f), h_bvl(E, 0.0f);
+            h_btxt[1] = 5.0f; h_btxt[3] = 4.5f; h_btxt[5] = 4.0f;
+            h_bvl[10] = 5.0f; h_bvl[12] = 4.5f; h_bvl[14] = 4.0f;
+            std::vector<uint8_t> h_dead = {0u, 1u};
+
+            float* d_logits = sycl::malloc_device<float>(T * E, q);
+            float* d_btxt = sycl::malloc_device<float>(E, q);
+            float* d_bvl = sycl::malloc_device<float>(E, q);
+            uint8_t* d_dead = sycl::malloc_device<uint8_t>(T, q);
+            int32_t* d_ids_vl = sycl::malloc_device<int32_t>(T * K, q);
+            float* d_wts_vl = sycl::malloc_device<float>(T * K, q);
+            int32_t* d_ids_ref = sycl::malloc_device<int32_t>(T * K, q);
+            float* d_wts_ref = sycl::malloc_device<float>(T * K, q);
+            q.memcpy(d_logits, h_logits.data(), T * E * sizeof(float));
+            q.memcpy(d_btxt, h_btxt.data(), E * sizeof(float));
+            q.memcpy(d_bvl, h_bvl.data(), E * sizeof(float));
+            q.memcpy(d_dead, h_dead.data(), T);
+
+            archi_own::ds4_sycl::launch_router_sqrt_softplus_topk(q, d_logits, d_btxt, nullptr, d_ids_ref, d_wts_ref,
+                                                                  T, E, K, 1.5f);
+            archi_own::ds4_sycl::launch_router_sqrt_softplus_topk(q, d_logits, d_btxt, nullptr, d_ids_vl, d_wts_vl,
+                                                                  T, E, K, 1.5f, d_bvl, d_dead);
+            std::vector<int32_t> ids_ref(T * K), ids_vl(T * K);
+            std::vector<float> wts_ref(T * K), wts_vl(T * K);
+            q.memcpy(ids_ref.data(), d_ids_ref, T * K * sizeof(int32_t));
+            q.memcpy(wts_ref.data(), d_wts_ref, T * K * sizeof(float));
+            q.memcpy(ids_vl.data(), d_ids_vl, T * K * sizeof(int32_t));
+            q.memcpy(wts_vl.data(), d_wts_vl, T * K * sizeof(float)).wait();
+            sycl::free(d_logits, q); sycl::free(d_btxt, q); sycl::free(d_bvl, q); sycl::free(d_dead, q);
+            sycl::free(d_ids_vl, q); sycl::free(d_wts_vl, q); sycl::free(d_ids_ref, q); sycl::free(d_wts_ref, q);
+
+            const bool txt_bit_exact = (std::memcmp(ids_ref.data(), ids_vl.data(), K * sizeof(int32_t)) == 0) &&
+                                       (std::memcmp(wts_ref.data(), wts_vl.data(), K * sizeof(float)) == 0);
+            const bool vl_selected = (ids_vl[K + 0] == 10 && ids_vl[K + 1] == 12 && ids_vl[K + 2] == 14);
+            const float sum_vl = wts_vl[K + 0] + wts_vl[K + 1] + wts_vl[K + 2];
+            const bool wts_norm_ok = std::fabs(sum_vl - 1.5f) < 1e-5f;
+            if (!txt_bit_exact || !vl_selected || !wts_norm_ok) {
+                std::fprintf(stderr, "FAIL: VL Router Bias selftest (txt=%d vl=%d wsum=%.6f)\n",
+                             (int)txt_bit_exact, (int)vl_selected, sum_vl);
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] VL Router Bias switch (txt 0-ULP bit-exact, vl=[10,12,14], wsum=%.4f)\n", sum_vl);
+        }
+
+        // 12. Phase DS-4: Sampler (top_nsigma + LangGuard after_think/code-fence) & multi-image .sve loader.
+        {
+            archi_own::lang_guard::BiasGroupRegistry reg;
+            std::string gname, gerr;
+            size_t gcnt = 0;
+            if (!reg.define_group("ja_zh -10.0 5", 16, gname, gcnt, gerr) ||
+                !reg.define_meta("think_end=10 fence=11 bt1=- bt2=-", 16, gerr)) {
+                std::fprintf(stderr, "FAIL: LangGuard registry setup: %s\n", gerr.c_str());
+                return 1;
+            }
+            archi_ds4::Ds4ServeSampling sp{};
+            sp.base.temperature = 0.0f;
+            sp.base.bias_groups = "ja_zh";
+            sp.base.bias_phase = "after_think";
+            sp.base.bias_code_exempt = 1;
+            archi_ds4::Ds4TokenSampler sampler;
+            sampler.prepare(16, sp, reg, gerr);
+
+            std::vector<float> logits(16, 0.0f);
+            logits[5] = 4.0f;  // blocked Chinese token
+            logits[7] = 3.0f;  // Japanese fallback token
+            std::vector<int32_t> recent;
+            // Inside <think>: guard must NOT block token 5
+            if (sampler.sample_one(logits.data(), recent) != 5) {
+                std::fprintf(stderr, "FAIL: LangGuard blocked inside <think>\n");
+                return 1;
+            }
+            // After </think> (tok 10): guard MUST block token 5 and pick token 7
+            sampler.on_committed_token(10);
+            if (sampler.sample_one(logits.data(), recent) != 7) {
+                std::fprintf(stderr, "FAIL: LangGuard failed to block after </think>\n");
+                return 1;
+            }
+            // Inside ``` code fence (tok 11): guard exempts token 5
+            sampler.on_committed_token(11);
+            if (sampler.sample_one(logits.data(), recent) != 5) {
+                std::fprintf(stderr, "FAIL: LangGuard failed to exempt code fence\n");
+                return 1;
+            }
+            // Close code fence (tok 11): guard resumes
+            sampler.on_committed_token(11);
+            if (sampler.sample_one(logits.data(), recent) != 7) {
+                std::fprintf(stderr, "FAIL: LangGuard failed to resume after code fence\n");
+                return 1;
+            }
+
+            // Concatenated 2-image .sve round-trip
+            const std::filesystem::path tmp_sve =
+                std::filesystem::temp_directory_path() / "architec_ds4_selftest_concat.sve";
+            {
+                std::FILE* f = std::fopen(tmp_sve.string().c_str(), "wb");
+                if (!f) { std::fprintf(stderr, "FAIL: cannot write temp .sve\n"); return 1; }
+                const int32_t h1[5] = {0x31455653, 2, 1, 1, 4};
+                const float d1[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+                const int32_t h2[5] = {0x31455653, 1, 1, 1, 4};
+                const float d2[4] = {9, 10, 11, 12};
+                std::fwrite(h1, 4, 5, f); std::fwrite(d1, 4, 8, f);
+                std::fwrite(h2, 4, 5, f); std::fwrite(d2, 4, 4, f);
+                std::fclose(f);
+            }
+            archi_ds4::SveEmbeddings sve;
+            const bool ok_sve = archi_ds4::load_sve_concatenated(tmp_sve.string(), 4, sve, gerr);
+            std::error_code ec_rm;
+            std::filesystem::remove(tmp_sve, ec_rm);
+            if (!ok_sve || sve.n_tokens != 3 || sve.n_embd != 4 || sve.data.size() != 12u || sve.data[11] != 12.0f) {
+                std::fprintf(stderr, "FAIL: concatenated .sve loader failed (%s)\n", gerr.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Sampler (LangGuard after_think+fence) & Multi-Image .sve loader\n");
+        }
+
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
@@ -784,6 +914,203 @@ std::vector<std::string> split_csv_arg(const std::string& s) {
     return out;
 }
 
+int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image_token_id) {
+    using namespace archi_own::serve_proto;
+    const auto st = eng.arena().stats();
+    const auto& hp = eng.hparams();
+    const auto& ecfg = eng.config();
+
+    // Emit INFO + READY compatible with own/serve/engine_ipc.py (ArchitecEngine, batch_slots=1).
+    InfoFields info{};
+    info.context = (long long) ecfg.max_ctx;
+    info.kv = "csa2_fp4";
+    info.kv_resident = (long long) ecfg.max_ctx;
+    info.expert_slots = (long long) st.l1_experts;
+    info.expert_cache_mib = (long long)(eng.l1_vram_bytes() / (1024ull * 1024ull));
+    info.spec = (use_dspark && eng.has_dspark()) ? 1 : 0;
+    info.mtp_max = (use_dspark && eng.has_dspark()) ? (int) ecfg.dspark_draft_max : 0;
+    info.lookup = 0;
+    info.vram_free_mib = (long long) eng.query_vram_free_mib();
+    info.cvec = "off";
+    info.arena_mib = (long long)(st.l2_committed_bytes / (1024ull * 1024ull));
+    info.pool_workers = ecfg.cpu_threads > 0 ? ecfg.cpu_threads : 0;
+    info.pcie_frac = ecfg.enable_pcie_split ? ecfg.l2_gpu_split_ratio : 0.0;
+    info.spec_min_p = (double) ecfg.dspark_p_min;
+    info.spec_window = (use_dspark && eng.has_dspark()) ? "dspark" : "off";
+    info.vram_elastic = 1;
+    info.batch_slots = 1;
+    info.rt_ctl = 1;
+    info.bias_def = 1;
+    info.cvec_loaded = 0;
+    info.experts_ram = "ro_map";
+    info.igc_workaround = "none";
+    info.engine = "architec-ds4-1.0.0";
+    std::fputs(format_info(info).c_str(), stdout);
+    std::fputs(format_ready((int64_t) ecfg.max_ctx).c_str(), stdout);
+    std::fflush(stdout);
+
+    // Background stdin reader so STOP interrupts active generation immediately.
+    std::mutex q_mu;
+    std::condition_variable q_cv;
+    std::deque<std::string> cmd_queue;
+    std::atomic<bool> stop_flag{false};
+    bool eof_reached = false;
+
+    std::thread reader([&]() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            strip_cr(line);
+            if (line == "STOP") {
+                stop_flag.store(true, std::memory_order_release);
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                cmd_queue.push_back(std::move(line));
+            }
+            q_cv.notify_one();
+        }
+        stop_flag.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            eof_reached = true;
+        }
+        q_cv.notify_one();
+    });
+
+    archi_own::lang_guard::BiasGroupRegistry bias_registry;
+    const std::vector<int32_t> eos_ids = {1, 128805}; // <｜end▁of▁sentence｜>, <|EOT|>
+
+    while (true) {
+        std::string line;
+        {
+            std::unique_lock<std::mutex> lk(q_mu);
+            q_cv.wait(lk, [&]() { return !cmd_queue.empty() || eof_reached; });
+            if (cmd_queue.empty()) break;
+            line = std::move(cmd_queue.front());
+            cmd_queue.pop_front();
+        }
+        const ServeCommand cmd = parse_serve_command(line);
+        if (cmd.kind == CommandKind::Empty) continue;
+        if (cmd.kind == CommandKind::Quit) break;
+
+        if (cmd.kind == CommandKind::BiasDef) {
+            std::string gname, gerr;
+            size_t gcnt = 0;
+            if (bias_registry.define_group(cmd.text, (int64_t) hp.vocab_size, gname, gcnt, gerr)) {
+                std::printf("OK bias_def %s %zu\n", gname.c_str(), gcnt);
+            } else {
+                std::printf("ERR %s\n", gerr.c_str());
+            }
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd.kind == CommandKind::BiasMeta) {
+            std::string gerr;
+            if (bias_registry.define_meta(cmd.text, (int64_t) hp.vocab_size, gerr)) {
+                std::fputs("OK bias_meta\n", stdout);
+            } else {
+                std::printf("ERR %s\n", gerr.c_str());
+            }
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd.kind == CommandKind::BiasClear) {
+            bias_registry.clear();
+            std::fputs("OK bias_clear\n", stdout);
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd.kind == CommandKind::Vram) {
+            const auto cur_st = eng.arena().stats();
+            const long long l1_mib = (long long)(eng.l1_vram_bytes() / (1024ull * 1024ull));
+            std::fputs(format_vram((long long)(ecfg.vram_reserve_gb * 1024.0),
+                                   (long long) cur_st.l1_experts, (long long) cur_st.l1_experts,
+                                   l1_mib, l1_mib, (long long) eng.query_vram_free_mib(),
+                                   (long long) ecfg.prefill_chunk).c_str(), stdout);
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd.kind == CommandKind::Gen || cmd.kind == CommandKind::GenI) {
+            const bool is_img = (cmd.kind == CommandKind::GenI);
+            stop_flag.store(false, std::memory_order_release);
+            archi_ds4::Ds4ServeSampling spec{};
+            spec.base.top_k = 64;
+            const auto gh = archi_ds4::parse_ds4_gen_header(line, is_img, spec);
+            std::vector<int32_t> prompt_ids;
+            std::string perr;
+            if (!parse_token_ids(gh.ids_begin ? std::string_view(gh.ids_begin) : std::string_view(), prompt_ids, perr)) {
+                std::printf("ERR %s\n", perr.c_str());
+                DoneFields df{};
+                df.finish = "stop";
+                std::fputs(format_done_line(df).c_str(), stdout);
+                std::fflush(stdout);
+                continue;
+            }
+            archi_ds4::SveEmbeddings sve;
+            const std::vector<float>* vl_ptr = nullptr;
+            if (is_img && !gh.emb_path.empty()) {
+                if (!archi_ds4::load_sve_concatenated(gh.emb_path, (int32_t) hp.d_model, sve, perr)) {
+                    std::printf("ERR %s\n", perr.c_str());
+                    DoneFields df{};
+                    df.prompt = (int64_t) prompt_ids.size();
+                    df.finish = "stop";
+                    std::fputs(format_done_line(df).c_str(), stdout);
+                    std::fflush(stdout);
+                    continue;
+                }
+                vl_ptr = &sve.data;
+            }
+            archi_ds4::Ds4TokenSampler sampler;
+            std::string serr;
+            sampler.prepare(hp.vocab_size, spec, bias_registry, serr);
+            if (!serr.empty()) {
+                std::fprintf(stderr, "[architec-ds4 --serve] sampler warning: %s\n", serr.c_str());
+            }
+            const uint32_t max_new = (gh.max_new > 0) ? (uint32_t) std::min<long long>(gh.max_new, ecfg.max_ctx) : 0u;
+            archi_ds4::Ds4Engine::ServeGenResult res;
+            std::string gerr;
+            const bool ok = eng.run_serve_generation(
+                prompt_ids, vl_ptr, image_token_id, max_new, use_dspark, eos_ids, stop_flag, sampler,
+                [&](int64_t done, int64_t total, double ms) {
+                    std::fputs(format_pp(done, total, ms, 0).c_str(), stdout);
+                    std::fflush(stdout);
+                },
+                [&](int32_t tok) {
+                    std::fputs(format_token((int) tok).c_str(), stdout);
+                    std::fflush(stdout);
+                },
+                res, gerr);
+            if (!ok) {
+                std::fprintf(stderr, "[architec-ds4 --serve] generation error: %s\n", gerr.c_str());
+                std::printf("ERR %s\n", gerr.c_str());
+            }
+            DoneFields df{};
+            df.generated = res.generated;
+            df.prompt = res.prompt_tokens;
+            df.prompt_ms = res.prompt_ms;
+            df.decode_ms = res.decode_ms;
+            df.finish = ok ? res.finish.c_str() : "stop";
+            df.draft_accepted = res.drafts_accepted;
+            df.draft_offered = res.drafts_offered;
+            df.reused = 0;
+            df.hits = res.l1_hits + res.l2_hits;
+            df.lookups = res.l1_hits + res.l2_hits + res.l3_hits;
+            df.ram_blobs = res.l2_hits;
+            df.file_blobs = res.l3_hits;
+            df.prompt_read = res.prompt_tokens;
+            std::fputs(format_done_line(df).c_str(), stdout);
+            std::fflush(stdout);
+            continue;
+        }
+        std::fputs("ERR unknown command\n", stdout);
+        std::fflush(stdout);
+    }
+
+    if (reader.joinable()) reader.detach();
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -791,6 +1118,8 @@ int main(int argc, char** argv) {
 
     archi_ds4::Ds4EngineConfig cfg{};
     bool selftest = false;
+    bool serve_mode = false;
+    int32_t image_token_id = 129264; // <｜deepseek_image｜>
     std::string parity_gold_path;
     bool pin_discrete = false;
     std::string prefill_vs_dec_path;
@@ -814,20 +1143,23 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--selftest") selftest = true;
-        else if (a == "--pack-dir") cfg.pack_dir = need("--pack-dir");
+        else if (a == "--serve") serve_mode = true;
+        else if (a == "--vision") { /* accepted for own/serve compatibility */ }
+        else if (a == "--pack-dir" || a == "--pack") cfg.pack_dir = need(a.c_str());
         else if (a == "--mirror-experts") cfg.mirror_experts_path = need("--mirror-experts");
         else if (a == "--engram-gguf") cfg.engram_gguf_path = need("--engram-gguf");
         else if (a == "--expert-profile") cfg.expert_profile_path = need("--expert-profile");
         else if (a == "--expert-profile-save") expert_profile_save = need("--expert-profile-save");
-        else if (a == "--dspark-gguf") cfg.dspark_gguf_path = need("--dspark-gguf");
+        else if (a == "--dspark-gguf" || a == "--dspark") cfg.dspark_gguf_path = need(a.c_str());
         else if (a == "--dspark-draft-max") cfg.dspark_draft_max = (uint32_t) std::atoi(need("--dspark-draft-max").c_str());
         else if (a == "--dspark-p-min") cfg.dspark_p_min = (float) std::atof(need("--dspark-p-min").c_str());
         else if (a == "--no-dspark") force_no_dspark = true;
+        else if (a == "--image-token-id") image_token_id = std::atoi(need("--image-token-id").c_str());
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need("--l1-slots").c_str());
         else if (a == "--l2-gb") cfg.l2_budget_gb = std::atof(need("--l2-gb").c_str());
         else if (a == "--vram-reserve-gb") cfg.vram_reserve_gb = std::atof(need("--vram-reserve-gb").c_str());
         else if (a == "--engram-lru-mb") cfg.engram_lru_mb = (uint64_t) std::strtoull(need("--engram-lru-mb").c_str(), nullptr, 10);
-        else if (a == "--max-ctx") cfg.max_ctx = (uint32_t) std::atoi(need("--max-ctx").c_str());
+        else if (a == "--max-ctx" || a == "--max-context") cfg.max_ctx = (uint32_t) std::atoi(need(a.c_str()).c_str());
         else if (a == "--prefill-chunk") cfg.prefill_chunk = (uint32_t) std::atoi(need("--prefill-chunk").c_str());
         else if (a == "--threads") cfg.cpu_threads = std::atoi(need("--threads").c_str());
         else if (a == "--pcie-split") cfg.enable_pcie_split = (std::atoi(need("--pcie-split").c_str()) != 0);
@@ -852,7 +1184,7 @@ int main(int argc, char** argv) {
         else if (a == "--suite-out-dir") suite_out_dir = need("--suite-out-dir");
         else if (a == "--out-json") out_json = need("--out-json");
         else if (a == "--version") {
-            std::printf("architec-ds4-0.3.6 (Phase DS-3.6 PinnedL3+HybridL2+FusedMHC/ShExp+AsyncEngram)\n");
+            std::printf("architec-ds4-1.0.0 (Phase DS-4 Serve+VL+DSpark+PinnedL3+HybridL2)\n");
             return 0;
         } else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
@@ -873,6 +1205,11 @@ int main(int argc, char** argv) {
     if (!eng.open(cfg, err)) {
         std::fprintf(stderr, "[architec-ds4] ERROR open: %s\n", err.c_str());
         return 1;
+    }
+
+    if (serve_mode) {
+        const bool use_dspark = eng.has_dspark() && !force_no_dspark;
+        return run_ds4_serve_loop(eng, use_dspark, image_token_id);
     }
 
     if (!suite_gold_dir.empty()) {

@@ -86,9 +86,13 @@ struct RmsNormRowsKernel {
 };
 
 /// P0-3: Pure-FP32 sqrt(softplus(logits)) MoE Router Top-K selection + unbiased weight normalization.
+/// Phase DS-4: selects `bias_vl` (exp_probs_b_vl.bias) for vision tokens (`is_dead[t] != 0`) while keeping
+/// the text path (`is_dead == nullptr || is_dead[t] == 0`) bit-for-bit identical to `bias` (exp_probs_b.bias).
 struct RouterSqrtSoftplusTopKKernel {
     const float* logits;
     const float* bias;
+    const float* bias_vl;
+    const uint8_t* is_dead;
     const int16_t* pinned_ids;
     int32_t* out_ids;
     float* out_weights;
@@ -106,13 +110,15 @@ struct RouterSqrtSoftplusTopKKernel {
         const uint32_t lid = (uint32_t) it.get_local_id(0);
         const uint32_t lsz = (uint32_t) it.get_local_range(0);
         const float* lt = logits + (size_t) t * n_expert;
+        const bool use_vl = (is_dead != nullptr && is_dead[t] != 0u && bias_vl != nullptr);
+        const float* b_sel = use_vl ? bias_vl : bias;
 
         for (uint32_t e = lid; e < n_expert; e += lsz) {
             const float z = lt[e];
             const float sp = (z > 0.0f ? z : 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(z)));
             const float sc = sycl::sqrt(sp > 0.0f ? sp : 0.0f);
             sm_scores[e] = sc;
-            sm_biased[e] = sc + (bias != nullptr ? bias[e] : 0.0f);
+            sm_biased[e] = sc + (b_sel != nullptr ? b_sel[e] : 0.0f);
         }
         sycl::group_barrier(it.get_group());
 
@@ -1645,7 +1651,8 @@ inline void launch_rms_norm_rows(sycl::queue& q, const float* x, const float* w,
 
 inline void launch_router_sqrt_softplus_topk(sycl::queue& q, const float* logits, const float* bias,
                                              const int16_t* pinned_ids, int32_t* out_ids, float* out_weights,
-                                             uint32_t T, uint32_t n_expert, uint32_t K, float weights_scale) {
+                                             uint32_t T, uint32_t n_expert, uint32_t K, float weights_scale,
+                                             const float* bias_vl = nullptr, const uint8_t* is_dead = nullptr) {
     if (T == 0u) return;
     const size_t wg = 256;
     q.submit([&](sycl::handler& h) {
@@ -1653,8 +1660,8 @@ inline void launch_router_sqrt_softplus_topk(sycl::queue& q, const float* logits
         sycl::local_accessor<float, 1> sm_biased(512, h);
         h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
                        detail_ds4_moe::RouterSqrtSoftplusTopKKernel{
-                           logits, bias, pinned_ids, out_ids, out_weights, T, n_expert, K, weights_scale,
-                           sm_scores, sm_biased});
+                           logits, bias, bias_vl, is_dead, pinned_ids, out_ids, out_weights, T, n_expert, K,
+                           weights_scale, sm_scores, sm_biased});
     });
 }
 

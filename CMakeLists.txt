@@ -887,6 +887,19 @@ if(ARCHI_BUILD_DS4)
     target_link_libraries(architec-ds4 PRIVATE archi_sycl archi_ds4_iq1s_avx512 archi_warnings Threads::Threads)
   endif()
 
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine_ds4/app/architec_ds4_vision.cpp")
+    add_executable(architec-ds4-vision engine_ds4/app/architec_ds4_vision.cpp)
+    archi_utf8_manifest(architec-ds4-vision)
+    target_include_directories(architec-ds4-vision PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_ds4
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(architec-ds4-vision PRIVATE archi_vision_kernels archi_warnings Threads::Threads)
+    if(WIN32)
+      target_link_libraries(architec-ds4-vision PRIVATE windowscodecs ole32)
+    endif()
+  endif()
+
   if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_ds4_io_test.cpp")
     add_executable(archi_ds4_io_test tests/archi_ds4_io_test.cpp)
     target_include_directories(archi_ds4_io_test PRIVATE
@@ -933,5 +946,10 @@ if(ARCHI_BUILD_DS4)
   if(ARCHI_BUILD_TESTS AND TARGET architec-ds4)
     add_test(NAME architec_ds4_selftest COMMAND architec-ds4 --selftest)
     set_tests_properties(architec_ds4_selftest PROPERTIES TIMEOUT 120)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND TARGET architec-ds4-vision)
+    add_test(NAME architec_ds4_vision_selftest COMMAND architec-ds4-vision --selftest)
+    set_tests_properties(architec_ds4_vision_selftest PROPERTIES TIMEOUT 60)
   endif()
 endif()

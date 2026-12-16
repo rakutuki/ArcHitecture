@@ -1612,7 +1612,7 @@ def _mmproj_plan(t):
     """Target type of one mmproj tensor."""
     lname = t.name
     if (len(t.dims) == 2 and t.dims[0] % 32 == 0 and t.type in (T_F32, T_F16, T_BF16)
-            and not any(s in lname for s in ("patch_embd", "position_embd", "pos_embd"))):
+            and not any(s in lname for s in ("patch_embd", "position_embd", "pos_embd", "token_embd", "image_newline"))):
         return T_Q8_0
     if t.type == T_BF16:
         return T_F32

@@ -9,6 +9,7 @@ approximation based on the standard `re` module is used.
 """
 import json
 import re
+import unicodedata
 from functools import lru_cache
 from pathlib import Path
 
@@ -19,9 +20,158 @@ except ImportError:  # pragma: no cover - depends on environment
 
 _CONTROL, _USER_DEFINED = 3, 4
 _NAMED_SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>",
-                   "<think>", "</think>", "<tool_call>", "</tool_call>", "<|return|>", "<|call|>"]
-_EOS_TEXTS = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>"]
+                   "<think>", "</think>", "<tool_call>", "</tool_call>", "<|return|>", "<|call|>",
+                   "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜▁pad▁｜>",
+                   "<｜System｜>", "<｜User｜>", "<｜Assistant｜>", "<|EOT|>",
+                   "｜DSML｜", "<dsml:", "</dsml:",
+                   "<｜begin▁sys｜>", "<｜end▁sys｜>", "<｜latest_reminder｜>",
+                   "<｜deepseek_image｜>"]
+_EOS_TEXTS = ["<|im_end|>", "<|endoftext|>", "<|return|>", "<|call|>", "<｜end▁of▁sentence｜>", "<|EOT|>"]
 _EOS_KEYS = ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id")
+
+# DeepSeek-V3 / DeepSeek-V4.1 (`joyai-llm`) 3-stage pre-tokenizer regexes (llama.cpp LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM).
+_JOYAI_PRE_NAMES = frozenset({"joyai-llm", "deepseek-v3", "deepseek3", "deepseek-llm", "hunyuan-dense"})
+_JOYAI_STAGE1_RE = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]{1,3}")
+_JOYAI_STAGE2_RE = re.compile(r"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+")
+_JOYAI_REGEX_EXPRS = (
+    r"\p{N}{1,3}",
+    r"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+    r"""[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+""",
+)
+_ASCII_PUNCT_SET = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
+def _split_regex_stage(pieces, pat):
+    """Apply one llama.cpp-style pre-tokenizer stage: matched spans stay atomic, unmatched gaps pass forward."""
+    out = []
+    for piece, done in pieces:
+        if done or not piece:
+            if piece:
+                out.append((piece, done))
+            continue
+        pos = 0
+        for m in pat.finditer(piece):
+            s, e = m.start(), m.end()
+            if s > pos:
+                out.append((piece[pos:s], False))
+            if e > s:
+                out.append((piece[s:e], True))
+            pos = e
+        if pos < len(piece):
+            out.append((piece[pos:], False))
+    return out
+
+
+def _joyai_stage3_stdlib(text):
+    """Exact pure-stdlib implementation of joyai-llm stage 3 regex using unicodedata categories (L, M, P, S)."""
+    out = []
+    n = len(text)
+    i = 0
+    cat_of = unicodedata.category
+    while i < n:
+        ch = text[i]
+        # Branch 1: [ASCII_PUNCT][A-Za-z]+
+        if ch in _ASCII_PUNCT_SET and i + 1 < n and text[i + 1].isascii() and text[i + 1].isalpha():
+            j = i + 2
+            while j < n and text[j].isascii() and text[j].isalpha():
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        c0 = cat_of(ch)[0]
+        # Branch 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+        if c0 in ("L", "M"):
+            j = i + 1
+            while j < n and cat_of(text[j])[0] in ("L", "M"):
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        if ch not in ("\r", "\n") and c0 not in ("L", "P", "S") and i + 1 < n and cat_of(text[i + 1])[0] in ("L", "M"):
+            j = i + 2
+            while j < n and cat_of(text[j])[0] in ("L", "M"):
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        # Branch 3: " "?[\p{P}\p{S}]+[\r\n]*
+        if c0 in ("P", "S") or (ch == " " and i + 1 < n and cat_of(text[i + 1])[0] in ("P", "S")):
+            j = i + (1 if ch == " " else 0)
+            while j < n and cat_of(text[j])[0] in ("P", "S"):
+                j += 1
+            while j < n and text[j] in ("\r", "\n"):
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        # Branches 4/5/6: \s*[\r\n]+ | \s+(?!\S) | \s+
+        if ch.isspace():
+            j = i
+            while j < n and text[j].isspace():
+                j += 1
+            # Check if whitespace run contains \r or \n -> Branch 4: \s*[\r\n]+ (up to last \r/\n in run)
+            last_nl = -1
+            for k in range(i, j):
+                if text[k] in ("\r", "\n"):
+                    last_nl = k
+            if last_nl >= i:
+                out.append(text[i:last_nl + 1])
+                i = last_nl + 1
+                continue
+            # Branch 5: \s+(?!\S) -> if followed by non-space and run length > 1, leave last space for next token
+            if j < n and j - i > 1:
+                out.append(text[i:j - 1])
+                i = j - 1
+                continue
+            # Branch 6: \s+
+            out.append(text[i:j])
+            i = j
+            continue
+        # Fallback: single unmatched char
+        out.append(ch)
+        i += 1
+    return out
+
+
+def joyai_llm_pretokenize(text):
+    """Split text using the exact 3-stage joyai-llm / deepseek-v3 pre-tokenizer (stdlib-only safe)."""
+    if not text:
+        return []
+    if _regex is not None:
+        pieces = [(text, False)]
+        for expr in _JOYAI_REGEX_EXPRS:
+            pieces = _split_regex_stage(pieces, _regex.compile(expr))
+        return [p for p, _ in pieces if p]
+    # Pure-stdlib exact 3-stage pipeline:
+    # Stage 1: \p{N}{1,3}
+    s1 = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if unicodedata.category(text[i])[0] == "N":
+            j = i + 1
+            while j < n and j - i < 3 and unicodedata.category(text[j])[0] == "N":
+                j += 1
+            s1.append((text[i:j], True))
+            i = j
+        else:
+            j = i + 1
+            while j < n and unicodedata.category(text[j])[0] != "N":
+                j += 1
+            s1.append((text[i:j], False))
+            i = j
+    # Stage 2: [一-龥぀-ゟ゠-ヿ]+
+    s2 = _split_regex_stage(s1, _JOYAI_STAGE2_RE)
+    # Stage 3: remaining unmatched gaps
+    out = []
+    for piece, done in s2:
+        if not piece:
+            continue
+        if done:
+            out.append(piece)
+        else:
+            out.extend(_joyai_stage3_stdlib(piece))
+    return out
 
 # Approximation of the Qwen pre-tokenizer pattern using only `re` (\p{L} ~ [^\W\d_], \p{N} ~ \d).
 _APPROX_PATTERN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
@@ -90,6 +240,8 @@ class BpeTokenizer:
             alts = sorted(spec, key=len, reverse=True)
             self._special_re = re.compile("(" + "|".join(re.escape(s) for s in alts) + ")")
 
+        self.pre_name = str(meta.get("pre") or "").lower()
+        self._use_joyai_pre = self.pre_name in _JOYAI_PRE_NAMES
         self._pre = self._compile_pre(meta.get("pre_pattern"))
         self._bpe = lru_cache(maxsize=65536)(self._bpe_uncached)
 
@@ -166,6 +318,13 @@ class BpeTokenizer:
 
     def _encode_plain(self, text):
         out = []
+        if self._use_joyai_pre:
+            for piece in joyai_llm_pretokenize(text):
+                if not piece:
+                    continue
+                word = "".join(_B2U[b] for b in piece.encode("utf-8"))
+                out.extend(self._bpe(word))
+            return out
         for m in self._pre.finditer(text):
             piece = m.group(0)
             if not piece:
@@ -212,6 +371,27 @@ class BpeTokenizer:
             pos = e
         if pos < len(text):
             out.extend(self._encode_plain(text[pos:]))
+        return out
+
+    def encode_special_spans(self, text, special_spans):
+        """Encode `text` where ONLY the explicit `(start, end)` ranges in `special_spans` become special token IDs;
+        all surrounding text (including literal control-token strings in user input) is encoded as ordinary BPE."""
+        out = []
+        if self.add_bos_token and self._bos_id is not None:
+            out.append(self._bos_id)
+        cursor = 0
+        for s, e in special_spans:
+            if s > cursor:
+                out.extend(self._encode_plain(text[cursor:s]))
+            tok_str = text[s:e]
+            tid = self.vocab.get(tok_str)
+            if tid is not None:
+                out.append(int(tid))
+            else:
+                out.extend(self._encode_plain(tok_str))
+            cursor = e
+        if cursor < len(text):
+            out.extend(self._encode_plain(text[cursor:]))
         return out
 
     def token_to_bytes(self, tid):

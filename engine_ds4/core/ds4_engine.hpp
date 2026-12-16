@@ -504,6 +504,7 @@ public:
     }
 
     const Ds4HyperParams& hparams() const noexcept { return hp_; }
+    const Ds4EngineConfig& config() const noexcept { return cfg_; }
     const Ds4ArenaSource& arena() const noexcept { return arena_; }
     const std::string& device_name() const noexcept { return device_name_; }
     uint64_t dense_vram_bytes() const noexcept { return dense_vram_bytes_; }
@@ -511,6 +512,326 @@ public:
     uint64_t scratch_vram_bytes() const noexcept { return scratch_vram_bytes_; }
     bool has_dspark() const noexcept { return dspark_.is_open(); }
     uint64_t dspark_vram_bytes() const noexcept { return dspark_.vram_bytes(); }
+
+    int64_t query_vram_free_mib() const noexcept {
+        if (!q_) return 0;
+        try {
+            const auto dev = q_->get_device();
+            if (dev.has(sycl::aspect::ext_intel_free_memory)) {
+                return (int64_t)(dev.get_info<sycl::ext::intel::info::device::free_memory>() / (1024ull * 1024ull));
+            }
+        } catch (...) {}
+        return 0;
+    }
+
+    struct ServeGenResult {
+        int64_t generated = 0;
+        int64_t prompt_tokens = 0;
+        double prompt_ms = 0.0;
+        double decode_ms = 0.0;
+        std::string finish = "length"; // "stop" | "length"
+        int64_t drafts_accepted = 0;
+        int64_t drafts_offered = 0;
+        int64_t l1_hits = 0;
+        int64_t l2_hits = 0;
+        int64_t l3_hits = 0;
+    };
+
+    /// Resident `--serve` generation driver supporting multimodal `.sve` injection, sampling, Language Guard v2,
+    /// asynchronous STOP cancellation, and lossless greedy DSpark speculative decoding.
+    template <class Sampler, class OnPp, class OnToken>
+    bool run_serve_generation(const std::vector<int32_t>& prompt_tokens,
+                              const std::vector<float>* vl_embeddings,
+                              int32_t image_token_id,
+                              uint32_t max_new,
+                              bool use_dspark_req,
+                              const std::vector<int32_t>& eos_ids,
+                              const std::atomic<bool>& stop_flag,
+                              Sampler& sampler,
+                              OnPp&& on_pp,
+                              OnToken&& on_token,
+                              ServeGenResult& out,
+                              std::string& err) {
+        out = ServeGenResult{};
+        if (!open_) { err = "Ds4Engine: not open"; return false; }
+        if (prompt_tokens.empty()) { err = "Ds4Engine: empty prompt"; return false; }
+        const size_t T = prompt_tokens.size();
+        if (T >= (size_t) cfg_.max_ctx) {
+            err = "Ds4Engine: prompt length exceeds max_ctx";
+            return false;
+        }
+        out.prompt_tokens = (int64_t) T;
+
+        // Validate and map multimodal .sve rows to image_token_id positions.
+        const uint32_t D = hp_.d_model;
+        const bool has_vl = (vl_embeddings != nullptr && !vl_embeddings->empty());
+        std::vector<uint8_t> prompt_is_dead;
+        std::vector<int32_t> prompt_vl_row;
+        if (has_vl) {
+            if ((vl_embeddings->size() % D) != 0u) {
+                err = "Ds4Engine: vl_embeddings size not a multiple of d_model";
+                return false;
+            }
+            const int32_t n_vl_rows = (int32_t)(vl_embeddings->size() / D);
+            prompt_is_dead.assign(T, 0u);
+            prompt_vl_row.assign(T, -1);
+            int32_t k_vl = 0;
+            for (size_t i = 0; i < T; ++i) {
+                if (prompt_tokens[i] == image_token_id) {
+                    if (k_vl >= n_vl_rows) {
+                        err = "Ds4Engine: more image placeholder tokens than .sve rows";
+                        return false;
+                    }
+                    prompt_is_dead[i] = 1u;
+                    prompt_vl_row[i] = k_vl++;
+                }
+            }
+            if (k_vl != n_vl_rows) {
+                err = "Ds4Engine: image placeholder count (" + std::to_string(k_vl) +
+                      ") != .sve rows (" + std::to_string(n_vl_rows) + ")";
+                return false;
+            }
+        }
+
+        auto is_eos = [&](int32_t tok) -> bool {
+            for (int32_t e : eos_ids) if (tok == e) return true;
+            return false;
+        };
+
+        reset_kv_state();
+        l1_hits_ = l2_hits_ = l3_hits_ = 0;
+        const bool active_dspark = use_dspark_req && dspark_.is_open() && (cfg_.dspark_draft_max > 0u) && sampler.is_greedy();
+
+        struct BusyGuard {
+            archi_own::eviction_guard_b70::ServeEvictionGuard<SyclDs4Ops, Ds4ArenaSource>* guard;
+            explicit BusyGuard(decltype(guard) g) : guard(g) {
+                if (guard) guard->request_begin();
+                SyclDs4Ops::progress().busy.store(true, std::memory_order_release);
+            }
+            ~BusyGuard() {
+                SyclDs4Ops::progress().busy.store(false, std::memory_order_release);
+                if (guard) guard->request_end();
+            }
+        } busy_guard(eviction_guard_.get());
+
+        // 1. Chunked prompt Prefill (with optional VL embedding injection and CED tail-128 pruning).
+        const auto t_p0 = std::chrono::steady_clock::now();
+        const uint32_t chunk_max = (std::max)(1u, cfg_.prefill_chunk);
+        const bool do_prune = cfg_.enable_ced_prune && (T > (size_t) hp_.swa_window);
+        const size_t keep_start = do_prune ? (T - (size_t) hp_.swa_window) : 0u;
+        const size_t dspark_min_pos = (T > (size_t) hp_.swa_window) ? (T - (size_t) hp_.swa_window) : 0u;
+        std::vector<float> last_logits;
+        std::vector<float> chunk_vl_emb;
+
+        size_t pos0 = 0u;
+        while (pos0 < T) {
+            if (stop_flag.load(std::memory_order_acquire)) {
+                out.finish = "stop";
+                out.prompt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
+                return true;
+            }
+            const bool in_pruned_prefix = do_prune && (pos0 < keep_start);
+            const size_t seg_end = in_pruned_prefix ? keep_start : T;
+            const uint32_t tc = (uint32_t)(std::min<size_t>)(chunk_max, seg_end - pos0);
+            const bool is_last_chunk = (pos0 + tc == T);
+            std::vector<int32_t> eval_local;
+            if (is_last_chunk) eval_local.push_back((int32_t)(tc - 1u));
+            const int32_t swa_min_dec = do_prune ? (int32_t) keep_start : 0;
+
+            const uint8_t* chunk_dead = nullptr;
+            const float* chunk_emb_ptr = nullptr;
+            if (has_vl) {
+                bool any_dead = false;
+                for (uint32_t i = 0; i < tc; ++i) {
+                    if (prompt_is_dead[pos0 + i] != 0u) { any_dead = true; break; }
+                }
+                if (any_dead) {
+                    chunk_dead = prompt_is_dead.data() + pos0;
+                    chunk_vl_emb.assign((size_t) tc * D, 0.0f);
+                    for (uint32_t i = 0; i < tc; ++i) {
+                        const int32_t row = prompt_vl_row[pos0 + i];
+                        if (row >= 0) {
+                            std::memcpy(chunk_vl_emb.data() + (size_t) i * D,
+                                        vl_embeddings->data() + (size_t) row * D,
+                                        (size_t) D * sizeof(float));
+                        }
+                    }
+                    chunk_emb_ptr = chunk_vl_emb.data();
+                }
+            }
+
+            if (!forward_chunk(prompt_tokens.data() + pos0, chunk_dead, tc, (int32_t) pos0,
+                               in_pruned_prefix, swa_min_dec, eval_local, last_logits, nullptr, err,
+                               chunk_emb_ptr)) {
+                return false;
+            }
+            if (active_dspark && !in_pruned_prefix && last_dspark_feat_count_ > 0u &&
+                (pos0 + tc > dspark_min_pos)) {
+                if (!dspark_.inject_context(dev_dspark_feats_, last_dspark_feat_pos0_, last_dspark_feat_count_, err)) {
+                    return false;
+                }
+            }
+            pos0 += tc;
+            const double p_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
+            on_pp((int64_t) pos0, (int64_t) T, p_ms);
+        }
+        q_->wait();
+        out.prompt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
+
+        if (max_new == 0u || stop_flag.load(std::memory_order_acquire)) {
+            out.finish = "stop";
+            return true;
+        }
+
+        // Track recent tokens for repetition/frequency/presence penalties (prompt tail + generated).
+        std::vector<int32_t> recent_tokens;
+        {
+            const size_t keep_p = (std::min<size_t>)(T, 256u);
+            recent_tokens.reserve(keep_p + max_new);
+            recent_tokens.insert(recent_tokens.end(), prompt_tokens.end() - (ptrdiff_t) keep_p, prompt_tokens.end());
+        }
+
+        const auto t_d0 = std::chrono::steady_clock::now();
+        int32_t next_tok = sampler.sample_one(last_logits.data(), recent_tokens);
+        on_token(next_tok);
+        sampler.on_committed_token(next_tok);
+        recent_tokens.push_back(next_tok);
+        out.generated = 1;
+
+        if (is_eos(next_tok)) {
+            out.finish = "stop";
+            out.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
+            out.l1_hits = (int64_t) l1_hits_;
+            out.l2_hits = (int64_t) l2_hits_;
+            out.l3_hits = (int64_t) l3_hits_;
+            return true;
+        }
+
+        const uint32_t max_steps_ctx = (cfg_.max_ctx > (uint32_t) T) ? (cfg_.max_ctx - (uint32_t) T) : 1u;
+        const uint32_t eff_max_new = (std::min)(max_new, max_steps_ctx);
+
+        if (!active_dspark) {
+            const std::vector<int32_t> single_eval{0};
+            while ((uint32_t) out.generated < eff_max_new) {
+                if (stop_flag.load(std::memory_order_acquire)) {
+                    out.finish = "stop";
+                    break;
+                }
+                const int32_t pos = cur_seq_pos_;
+                if (!forward_chunk(&next_tok, nullptr, 1u, pos, false, 0, single_eval, last_logits, nullptr, err)) {
+                    return false;
+                }
+                next_tok = sampler.sample_one(last_logits.data(), recent_tokens);
+                on_token(next_tok);
+                sampler.on_committed_token(next_tok);
+                recent_tokens.push_back(next_tok);
+                ++out.generated;
+                if (is_eos(next_tok)) {
+                    out.finish = "stop";
+                    break;
+                }
+            }
+        } else {
+            int32_t anchor_tok = next_tok;
+            std::vector<int32_t> draft_toks;
+            std::vector<float> draft_confs;
+            std::vector<int32_t> win_toks;
+            std::vector<int32_t> eval_local;
+            std::vector<float> win_logits;
+
+            while ((uint32_t) out.generated < eff_max_new) {
+                if (stop_flag.load(std::memory_order_acquire)) {
+                    out.finish = "stop";
+                    break;
+                }
+                const uint32_t rem = eff_max_new - (uint32_t) out.generated;
+                const int32_t pos0_cur = cur_seq_pos_;
+                const uint32_t n_draft_req = (rem > 1u)
+                                                 ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
+                                                 : 0u;
+                draft_toks.clear();
+                draft_confs.clear();
+                if (n_draft_req > 0u) {
+                    if (!dspark_.draft_block(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
+                                             draft_toks, draft_confs, err)) {
+                        return false;
+                    }
+                }
+                const uint32_t m = (uint32_t) draft_toks.size();
+                const uint32_t W = 1u + m;
+                win_toks.resize(W);
+                eval_local.resize(W);
+                win_toks[0] = anchor_tok;
+                eval_local[0] = 0;
+                for (uint32_t j = 0; j < m; ++j) {
+                    win_toks[1u + j] = draft_toks[j];
+                    eval_local[1u + j] = (int32_t)(1u + j);
+                }
+
+                if (!forward_chunk(win_toks.data(), nullptr, W, pos0_cur, false, 0, eval_local, win_logits, nullptr, err)) {
+                    return false;
+                }
+
+                uint32_t n_accept = 0u;
+                int32_t bonus_tok = -1;
+                bool hit_stop_or_eos = false;
+                for (uint32_t j = 0; j < m; ++j) {
+                    const int32_t tgt = sampler.sample_one(win_logits.data() + (size_t) j * hp_.vocab_size, recent_tokens);
+                    on_token(tgt);
+                    sampler.on_committed_token(tgt);
+                    recent_tokens.push_back(tgt);
+                    ++out.generated;
+                    if (tgt == draft_toks[j]) {
+                        ++n_accept;
+                        if (is_eos(tgt) || (uint32_t) out.generated >= eff_max_new ||
+                            stop_flag.load(std::memory_order_acquire)) {
+                            if (is_eos(tgt) || stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
+                            hit_stop_or_eos = true;
+                            bonus_tok = tgt;
+                            break;
+                        }
+                    } else {
+                        bonus_tok = tgt;
+                        if (is_eos(tgt) || (uint32_t) out.generated >= eff_max_new ||
+                            stop_flag.load(std::memory_order_acquire)) {
+                            if (is_eos(tgt) || stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
+                            hit_stop_or_eos = true;
+                        }
+                        break;
+                    }
+                }
+                if (!hit_stop_or_eos && n_accept == m && (uint32_t) out.generated < eff_max_new) {
+                    bonus_tok = sampler.sample_one(win_logits.data() + (size_t) m * hp_.vocab_size, recent_tokens);
+                    on_token(bonus_tok);
+                    sampler.on_committed_token(bonus_tok);
+                    recent_tokens.push_back(bonus_tok);
+                    ++out.generated;
+                    if (is_eos(bonus_tok) || stop_flag.load(std::memory_order_acquire)) {
+                        out.finish = "stop";
+                        hit_stop_or_eos = true;
+                    }
+                }
+
+                const uint32_t n_keep = 1u + n_accept;
+                commit_verified_prefix(pos0_cur, n_keep);
+                out.drafts_offered += (int64_t) m;
+                out.drafts_accepted += (int64_t) n_accept;
+
+                if (hit_stop_or_eos || (uint32_t) out.generated >= eff_max_new) break;
+                if (!dspark_.inject_context(dev_dspark_feats_, pos0_cur, n_keep, err)) {
+                    return false;
+                }
+                anchor_tok = bonus_tok;
+            }
+        }
+
+        q_->wait();
+        out.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
+        out.l1_hits = (int64_t) l1_hits_;
+        out.l2_hits = (int64_t) l2_hits_;
+        out.l3_hits = (int64_t) l3_hits_;
+        return true;
+    }
 
     void set_xmx_prefill(bool on) noexcept { cfg_.enable_xmx_prefill = on; }
     bool xmx_prefill() const noexcept { return cfg_.enable_xmx_prefill; }
@@ -1787,9 +2108,13 @@ private:
     }
 
     /// Unified causal chunk forward pass for Prefill (tc <= 1024), Decode (tc == 1), and DSpark verify window (tc <= 6).
+    /// When `custom_embd_chunk != nullptr`, tokens with `dead_history_[pos0 + t] != 0` inject precomputed vision
+    /// embeddings `[tc, D]` directly into the 4-stream residual state (text-only path `custom_embd_chunk == nullptr`
+    /// remains 100% bit-identical to Phase DS-3.6).
     bool forward_chunk(const int32_t* tokens, const uint8_t* is_dead_in, uint32_t tc, int32_t pos0,
                        bool skip_ced_decoder, int32_t swa_min_pos_dec, const std::vector<int32_t>& eval_local_pos,
-                       std::vector<float>& eval_logits_out, ChunkHooks* hooks, std::string& err) {
+                       std::vector<float>& eval_logits_out, ChunkHooks* hooks, std::string& err,
+                       const float* custom_embd_chunk = nullptr) {
         const uint32_t D = hp_.d_model;
         const uint32_t HC = hp_.hc_count;
         const uint32_t D_hc = HC * D;
@@ -1872,13 +2197,20 @@ private:
             std::vector<float> row_f32(D);
             std::memset(h_pin_pre_, 0, (size_t) tc * HC * sizeof(float));
             for (uint32_t t = 0; t < tc; ++t) {
-                const int32_t tok = tokens[t];
-                if (tok < 0 || (uint32_t) tok >= hp_.vocab_size) { err = "token out of range"; return false; }
-                own::cpu::traits::to_float(token_embd_type_,
-                                           token_embd_host_.data() + (size_t) tok * token_embd_row_bytes_,
-                                           row_f32.data(), (int64_t) D);
-                for (uint32_t c = 0; c < HC; ++c) {
-                    std::memcpy(h_pin_H_ + (size_t) t * D_hc + (size_t) c * D, row_f32.data(), D * sizeof(float));
+                if (custom_embd_chunk != nullptr && dead_history_[(size_t) pos0 + t] != 0u) {
+                    const float* vrow = custom_embd_chunk + (size_t) t * D;
+                    for (uint32_t c = 0; c < HC; ++c) {
+                        std::memcpy(h_pin_H_ + (size_t) t * D_hc + (size_t) c * D, vrow, D * sizeof(float));
+                    }
+                } else {
+                    const int32_t tok = tokens[t];
+                    if (tok < 0 || (uint32_t) tok >= hp_.vocab_size) { err = "token out of range"; return false; }
+                    own::cpu::traits::to_float(token_embd_type_,
+                                               token_embd_host_.data() + (size_t) tok * token_embd_row_bytes_,
+                                               row_f32.data(), (int64_t) D);
+                    for (uint32_t c = 0; c < HC; ++c) {
+                        std::memcpy(h_pin_H_ + (size_t) t * D_hc + (size_t) c * D, row_f32.data(), D * sizeof(float));
+                    }
                 }
                 h_pin_pre_[(size_t) t * HC + 0u] = 1.0f;
             }
@@ -2464,10 +2796,12 @@ private:
                 }
                 int32_t* out_rids = use_small_d2h ? dev_d2h_rids_ : dev_router_ids_;
                 float* out_rwts = use_small_d2h ? dev_d2h_rwts_ : dev_router_wts_;
+                const uint8_t* dead_ptr = (cur_tc == tc) ? dev_is_dead_ : (dev_is_dead_ + (cur_pos0 - pos0));
                 launch_router_sqrt_softplus_topk(*q_, dev_router_logits_,
                                                  reinterpret_cast<const float*>(b_txt->ptr), pin_dev,
                                                  out_rids, out_rwts, cur_tc, hp_.n_expert,
-                                                 hp_.expert_used, hp_.expert_weights_scale);
+                                                 hp_.expert_used, hp_.expert_weights_scale,
+                                                 reinterpret_cast<const float*>(b_vl->ptr), dead_ptr);
             }
 
             // Phase DS-3.6: Single-transaction D2H for tc<=6 (rids + rwts + h_norm in ONE memcpy: 120 D2H -> 40 D2H!).

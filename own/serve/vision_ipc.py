@@ -107,7 +107,9 @@ class ResidentVision:
         self.cache_hits = self.cache_misses = self.timeouts = self.restarts = 0
         self._needs_restart = False
         self._inuse = {}                             # .sve name -> pin count (never evicted while a request still needs it)
-        cmd = [str(x) for x in (exe if isinstance(exe, (list, tuple)) else [exe])] + ["--mmproj", str(mmproj), "--model", str(model)]
+        cmd = [str(x) for x in (exe if isinstance(exe, (list, tuple)) else [exe])] + ["--mmproj", str(mmproj)]
+        if model:
+            cmd += ["--model", str(model)]
         if gpu:
             cmd.append("--gpu")
             if gpu_pci:

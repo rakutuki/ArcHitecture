@@ -23,6 +23,7 @@ if __package__ in (None, ""):                       # allow `python own/serve/se
 from . import chat_codec as cc
 from . import control_vector as cv
 from . import conversations as conv
+from . import ds41_codec as ds41
 from . import lang_guard as lg
 from . import radical_fold as rf
 from . import structured_output as so
@@ -388,10 +389,11 @@ class Service:
         return matches_model_id(requested, self.model_name)
 
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None):
         self.ephemeral = bool(ephemeral)
         self.top_nsigma_default = top_nsigma_default if top_nsigma_default and top_nsigma_default > 0.0 else -1.0
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
+        self.is_ds41 = ds41.is_deepseek41_model(tok, tmpl, {"protocol": protocol} if protocol else None)
         self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
         self.reasoning_budget_tokens = int(reasoning_budget_tokens or 0)
         self.keep_awake = keep_awake
@@ -547,14 +549,6 @@ class Service:
             budget = self._reasoning_budget(req)
             stops = cc.parse_stop(req.get("stop"))
             rf_spec = so.parse_response_format(req.get("response_format"))
-            messages, images = cc.extract_messages_and_images(req)
-            messages, _folded = rf.fold_messages_radicals(messages, env=self.lang_guard._merged_env())
-            if _folded:
-                self.lang_guard.note_radicals_folded(_folded)
-            if rf_spec is not None:
-                messages = so.apply_response_format_messages(messages, rf_spec)
-                if not _is_structured_retry:
-                    self.record_structured("requests")
             tools = cc.resolve_tool_choice(req.get("tools") or None, req.get("tool_choice"))
             kw = req.get("chat_template_kwargs") or {}
             r_effort = req.get("reasoning_effort")
@@ -569,35 +563,77 @@ class Service:
             if raw_prefix is not None:
                 cc.validate_architec_prefix(raw_prefix)
             tt = time.time()
-            if raw_prefix is None:
-                prompt = self.tmpl.render(messages, tools, True, kw.get("enable_thinking"),
-                                           reasoning_effort=r_effort, preserve_thinking=r_preserve)
-                thinking = prompt.rstrip().endswith("<think>")
-                ids, rec["prompt_cache_hit"] = self.ptc.encode(prompt)
-            else:
-                prompt, ids = cc.render_and_encode_with_literal_protection(
-                    self.tmpl, self.tok, messages, tools, True, kw.get("enable_thinking"),
-                    reasoning_effort=r_effort, preserve_thinking=r_preserve,
+            if self.is_ds41:
+                messages = list(req.get("messages") or [])
+                messages, _folded = rf.fold_messages_radicals(messages, env=self.lang_guard._merged_env())
+                if _folded:
+                    self.lang_guard.note_radicals_folded(_folded)
+                if rf_spec is not None:
+                    messages = so.apply_response_format_messages(messages, rf_spec)
+                    if not _is_structured_retry:
+                        self.record_structured("requests")
+                t_mode_req = req.get("thinking_mode", kw.get("thinking_mode"))
+                drop_th = kw.get("drop_thinking", req.get("drop_thinking", True))
+                prompt, special_spans, images, thinking = ds41.render_ds41_messages(
+                    messages,
+                    tools=tools,
+                    response_format=rf_spec,
+                    thinking_mode=t_mode_req,
+                    enable_thinking=kw.get("enable_thinking", req.get("enable_thinking")),
+                    reasoning_effort=r_effort,
+                    drop_thinking=drop_th,
+                    add_generation_prompt=True,
                 )
-                thinking = prompt.rstrip().endswith("<think>")
+                ids = ds41.encode_ds41_prompt(self.tok, prompt, special_spans)
                 rec["prompt_cache_hit"] = False
-            rec["tokenize_ms"] = (time.time() - tt) * 1000.0
-            if images:
-                if self.vision is None:
-                    raise ValueError("this server has no vision encoder")
-                tv = time.time()
-                encoded = self.vision.encode_all(images)
-                ids = cc.expand_image_tokens(ids, self.tok, encoded)
-                emb_file = self.vision.combine_embeddings(encoded)
-                rec["vision_ms"] = (time.time() - tv) * 1000.0
-            elif cc.IMAGE_PLACEHOLDER in prompt:
-                ids = cc.expand_image_tokens(ids, self.tok, [])
-            resolved_prefix = None
-            if raw_prefix is not None:
-                resolved_prefix = cc.resolve_architec_prefix(
-                    raw_prefix, messages, tools, kw.get("enable_thinking"), ids, self.tmpl, self.tok,
-                    has_images=bool(images), reasoning_effort=r_effort, preserve_thinking=r_preserve,
-                )
+                rec["tokenize_ms"] = (time.time() - tt) * 1000.0
+                if images:
+                    if self.vision is None:
+                        raise ValueError("this server has no vision encoder")
+                    tv = time.time()
+                    encoded = self.vision.encode_all(images)
+                    ids = ds41.expand_ds41_image_tokens(ids, self.tok, encoded)
+                    emb_file = self.vision.combine_embeddings(encoded)
+                    rec["vision_ms"] = (time.time() - tv) * 1000.0
+                resolved_prefix = None
+            else:
+                messages, images = cc.extract_messages_and_images(req)
+                messages, _folded = rf.fold_messages_radicals(messages, env=self.lang_guard._merged_env())
+                if _folded:
+                    self.lang_guard.note_radicals_folded(_folded)
+                if rf_spec is not None:
+                    messages = so.apply_response_format_messages(messages, rf_spec)
+                    if not _is_structured_retry:
+                        self.record_structured("requests")
+                if raw_prefix is None:
+                    prompt = self.tmpl.render(messages, tools, True, kw.get("enable_thinking"),
+                                               reasoning_effort=r_effort, preserve_thinking=r_preserve)
+                    thinking = prompt.rstrip().endswith("<think>")
+                    ids, rec["prompt_cache_hit"] = self.ptc.encode(prompt)
+                else:
+                    prompt, ids = cc.render_and_encode_with_literal_protection(
+                        self.tmpl, self.tok, messages, tools, True, kw.get("enable_thinking"),
+                        reasoning_effort=r_effort, preserve_thinking=r_preserve,
+                    )
+                    thinking = prompt.rstrip().endswith("<think>")
+                    rec["prompt_cache_hit"] = False
+                rec["tokenize_ms"] = (time.time() - tt) * 1000.0
+                if images:
+                    if self.vision is None:
+                        raise ValueError("this server has no vision encoder")
+                    tv = time.time()
+                    encoded = self.vision.encode_all(images)
+                    ids = cc.expand_image_tokens(ids, self.tok, encoded)
+                    emb_file = self.vision.combine_embeddings(encoded)
+                    rec["vision_ms"] = (time.time() - tv) * 1000.0
+                elif cc.IMAGE_PLACEHOLDER in prompt:
+                    ids = cc.expand_image_tokens(ids, self.tok, [])
+                resolved_prefix = None
+                if raw_prefix is not None:
+                    resolved_prefix = cc.resolve_architec_prefix(
+                        raw_prefix, messages, tools, kw.get("enable_thinking"), ids, self.tmpl, self.tok,
+                        has_images=bool(images), reasoning_effort=r_effort, preserve_thinking=r_preserve,
+                    )
             ctx = self.reported_ctx()
             want = req.get("max_completion_tokens") or req.get("max_tokens") or self.default_max
             if ctx and len(ids) >= ctx:
@@ -623,7 +659,7 @@ class Service:
             cvec_plan = self.cvec.resolve_request(
                 req, getattr(self.engine, "info", None), internal_keepwarm=internal_keepwarm
             )
-            parser = cc.IncrementalOutputParser(thinking, tools)
+            parser = ds41.Ds41IncrementalOutputParser(thinking, tools) if self.is_ds41 else cc.IncrementalOutputParser(thinking, tools)
             use_batch = self._use_batch(req)
             if use_batch:
                 brid = object()                       # no FifoLock: slots run in parallel inside the engine
@@ -1188,13 +1224,14 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
         eff_env.pop("ARCHI_CONVERSATION_SAVE", None)
         eff_env.pop("ARCHI_ROUTING_OUT", None)
     ka = KeepAwake.create(cfg.get("prevent_sleep") is True)
+    proto = "deepseek41" if ds41.is_deepseek41_model(tok, tmpl, cfg) else cfg.get("protocol")
     if engine_kind == "mock":
         mock_ctx = mctx if mctx is not None else 8192
         return Service(MockEngine(tok, ctx=mock_ctx), tok, tmpl, name, MockVision(), kw,
                        int(cfg.get("default_max_tokens", 4096)), rbt, ka,
                        lang_guard_cfg=lg_cfg, engine_env=eff_env, cvec_cfg=cvec_cfg,
                        conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
-                       ephemeral=eph)
+                       ephemeral=eph, protocol=proto)
     job = WinJob()
     raw_args = list(cfg.get("args", []))
     if mctx is not None:
@@ -1222,7 +1259,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
             sync_vis = bool(cfg.get("vision_sync_startup")) or get_env_layered("ARCHI_VISION_SYNC_STARTUP", os.environ, eff_env) == "1"
             vis_defer = None if sync_vis else (threading.Event() if eph else eng.ready)
             vis_cache_max = 0 if eph else int(v.get("cache_max", 64))
-            vis = ResidentVision(_vp(v["exe"]), _vp(v["mmproj"]), _vp(v["model"]), v.get("gpu"), v.get("gpu_pci"),
+            vis_model = _vp(v["model"]) if v.get("model") else ""
+            vis = ResidentVision(_vp(v["exe"]), _vp(v["mmproj"]), vis_model, v.get("gpu"), v.get("gpu_pci"),
                                  v.get("threads"), v.get("max_tokens"), v.get("min_tokens"), env=eff_env,
                                  log=eff_log, winjob=job, async_ready=not sync_vis,
                                  defer_until=vis_defer,
@@ -1239,7 +1277,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     svc = Service(eng, tok, tmpl, name, vis, kw, int(cfg.get("default_max_tokens", 4096)), rbt, ka,
                   lang_guard_cfg=lg_cfg, engine_env=eff_env, cvec_cfg=cvec_cfg,
                   conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
-                  ephemeral=eph)
+                  ephemeral=eph, protocol=proto)
     svc.winjob = job
     return svc
 
