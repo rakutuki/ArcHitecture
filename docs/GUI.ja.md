@@ -24,14 +24,14 @@
 ### 2.1 上部ステータスバー ＆ 基本操作
 
 - **状態表示**：`停止中` / `起動中` / `稼働中`（`/health` と `/metrics` から空き VRAM・エキスパートスロット数・稼働時間・エンジンバージョンを自動表示）/ `ビルド実行中` / `モデル導入中` / `Control Vector 自動生成中` を表示します。
-- **`▶ サーバー起動`**：ポート空き状況・モデルファイル実在・Control Vector GGUF 次元/層範囲・Adaptive Loop アダプタ有無を事前検証したうえで実行設定を書き出し、Windows Job Object 配下で `own/serve/server.py` と選択エンジン（`architec.exe` または `architec-q4.exe`）を起動します。
+- **`▶ サーバー起動`**：ポート空き状況・モデルファイル実在・Control Vector GGUF 次元/層範囲・Adaptive Loop アダプタ有無を事前検証したうえで実行設定を書き出し、Windows Job Object 配下で `own/serve/server.py` と選択エンジン（`architec.exe` / `architec-q4.exe` / `architec-ds4.exe`）を起動します。
 - **`■ 停止`**：Named Event（`ARCHI_SHUTDOWN_EVENT`）によるグレースフル終了を行い、学習済みエキスパートプロファイルや会話キャッシュを安全に保存したうえで子プロセス鎖を確実に終了します。
 - **`API URL コピー`**：`http://<Bind IP>:<ポート>/v1` をワンクリックでクリップボードへコピーします（OpenAI 互換クライアントへそのまま貼付可能）。
 
 ### 2.2 `メイン` タブ
 
 1. **基本設定**：
-   - **モデル**：検出された検証済み 5 モデル（`UD-IQ4_XS` / `GSQ-RCO-IQ3_S` / `Gyro-M-TQ2_0` / `Qwen4-35B-A3B UD-Q4_K_XL` / `Qwen4-35B-A3B UD-IQ4_XS`）から選択します。切替時に該当エンジン（`architec.exe` / `architec-q4.exe`）・Vision `mmproj`・既定コンテキスト長・Control Vector 推奨層範囲（Qwen3.8 `4..44` / Qwen4 `4..36`）が自動連動します。
+   - **モデル**：検出されたモデルパック（`UD-IQ4_XS` / `GSQ-RCO-IQ3_S` / `Gyro-M-TQ2_0` / `Qwen4-35B-A3B UD-Q4_K_XL` / `Qwen4-35B-A3B UD-IQ4_XS` / `DeepSeek-V4.1-Flash-1214 [ArcHitecture-X]`）から選択します。切替時に該当エンジン（`architec.exe` / `architec-q4.exe` / `architec-ds4.exe`）・Vision ランナー（`architec-vision.exe` / `architec-ds4-vision.exe`）・Vision `mmproj`・既定コンテキスト長・`keepwarm`（`ArcHitecture-X` は内蔵 VRAM 退避ガードにより既定 `0`）・Control Vector 対象判定（Qwen3.8 `4..44` / Qwen4 `4..36` / `ArcHitecture-X` 非対象）が自動連動します。
    - **Bind IP / ポート**：既定は `127.0.0.1` / `8080`。LAN 外部へ公開（`0.0.0.0`）する場合は必ず `ARCHI_API_KEY` を設定してください。
    - **コンテキスト長**：モデル・メモリ構成に応じたコンテキスト上限（`65536` / `131072` / `262144` 等）を選択します。
    - **メモリ構成**：

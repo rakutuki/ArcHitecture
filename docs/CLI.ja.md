@@ -94,6 +94,8 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | 実行ファイル | 主なフラグ | 用途 |
 |---|---|---|
 | `architec-vision.exe` | `--version`, `--selftest`, `--mmproj <gguf>`, `--model <gguf>`, `--max-tokens <N>`, `--threads <N>`, `--gpu`（任意） | 純 CPU マルチモーダル画像エンコーダ（3 ISA 自動選択：`avx512`/`avxvnni`/`avx2`・常駐 VRAM 0） |
+| `architec-ds4.exe` | `--serve`, `--pack-dir <dir>`, `--mirror-experts <file>`, `--engram-gguf <file>`, `--dspark-gguf <file>`, `--l2-gb <G>`, `--vram-reserve-gb <G>`, `--max-context <N>`, `--selftest` | 独立 3 階層 `ArcHitecture-X`（`DeepSeek-V4.1-Flash-1214` 748B）推論エンジン（Dual-NVMe ストリーミング・ロスレス DSpark・VRAM 退避ガード内蔵） |
+| `architec-ds4-vision.exe` | `--serve`, `--selftest`, `--mmproj <gguf>`, `--model <gguf>`, `--threads <N>` | `ArcHitecture-X` 専用純 CPU `DeepSeek-ViT` マルチモーダル画像エンコーダ（常駐 VRAM `0 B`、`Q8_0` 重み × `FP32` 活性） |
 | `architec-launcher.exe` | `--version`, `--selftest`, `--check-env`, `--headless-build`, `--headless-run`, `--gui-smoke-ms <ms>` | 純 Win32 GUI ランチャー（詳細は [GUI 説明書](GUI.ja.md)） |
 | `architec-device.exe` | `--json`, `--cpu`, `--selftest` | SYCL / Level Zero GPU・Xe2 機能・CPU ISA の検出診断 |
 | `architec-gguf.exe` | `<file.gguf>` | GGUF メタデータおよびテンソル構成のオフライン検査 |

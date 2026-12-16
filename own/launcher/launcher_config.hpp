@@ -23,8 +23,11 @@ namespace archi::launcher {
 
 namespace fs = std::filesystem;
 
-// Defined below (model-pack classification); needed by apply_config_to_json() for the Qwen4 top_nsigma default.
+// Defined below (model-pack classification); needed by apply_config_to_json() for the Qwen4 top_nsigma default
+// and ArcHitecture-X (DeepSeek-V4.1-Flash-1214) keepwarm/cvec/loop guards.
 inline bool name_is_qwen4_35b(std::string_view text);
+inline bool name_is_deepseek41_748b(std::string_view text);
+inline bool is_deepseek41_config_hint(const struct LauncherConfig& cfg);
 
 struct LauncherConfig {
     // Active config file path (UTF-8)
@@ -41,6 +44,12 @@ struct LauncherConfig {
     std::string tokenizer_dir = "data/packs/iq3_s/tokenizer";
     std::string native_gguf;
     std::string ple_gguf;
+    std::string mirror_experts;
+    std::string engram_gguf;
+    std::string dspark_gguf;
+    std::string protocol;
+    bool pack_flag_uses_pack_dir = false;
+    bool ctx_flag_uses_max_ctx = false;
     std::string expert_cache;
     std::string expert_profile;
     std::string expert_profile_save;
@@ -178,9 +187,13 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     if (auto* v = doc.find("host")) cfg.host = v->as_string(cfg.host);
     if (auto* v = doc.find("port")) cfg.port = static_cast<int>(v->as_int(cfg.port));
     if (auto* v = doc.find("model_name")) cfg.model_name = v->as_string(cfg.model_name);
+    if (auto* v = doc.find("protocol")) cfg.protocol = v->as_string("");
+    else cfg.protocol.clear();
     if (auto* v = doc.find("tokenizer")) cfg.tokenizer_dir = v->as_string(cfg.tokenizer_dir);
     if (auto* v = doc.find("log")) cfg.log_path = v->as_string(cfg.log_path);
+    bool has_explicit_keepwarm = false;
     if (auto* v = doc.find("keepwarm")) {
+        has_explicit_keepwarm = true;
         if (v->is_bool()) cfg.keepwarm_s = v->as_bool() ? 25.0 : 0.0;
         else if (v->is_number()) cfg.keepwarm_s = v->as_double(25.0);
     }
@@ -191,6 +204,11 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     }
     cfg.native_gguf.clear();
     cfg.ple_gguf.clear();
+    cfg.mirror_experts.clear();
+    cfg.engram_gguf.clear();
+    cfg.dspark_gguf.clear();
+    cfg.pack_flag_uses_pack_dir = false;
+    cfg.ctx_flag_uses_max_ctx = false;
     cfg.expert_cache.clear();
     cfg.expert_profile.clear();
     cfg.expert_profile_save.clear();
@@ -204,10 +222,18 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     if (auto* v = doc.find("expert_profile_save")) cfg.expert_profile_save = v->as_string("");
     if (auto* v = doc.find("conversation_save")) cfg.conversation_save = v->as_string("");
     if (auto* args = doc.find("args"); args && args->is_array()) {
-        std::string pack = get_arg_flag(*args, "--pack");
-        if (!pack.empty()) cfg.pack_dir = pack;
+        std::string pack_dir_flag = get_arg_flag(*args, "--pack-dir");
+        std::string pack = !pack_dir_flag.empty() ? pack_dir_flag : get_arg_flag(*args, "--pack");
+        if (!pack.empty()) {
+            cfg.pack_dir = pack;
+            cfg.pack_flag_uses_pack_dir = !pack_dir_flag.empty();
+        }
         cfg.native_gguf = get_arg_flag(*args, "--native");
         cfg.ple_gguf = get_arg_flag(*args, "--ple-gguf");
+        cfg.mirror_experts = get_arg_flag(*args, "--mirror-experts");
+        cfg.engram_gguf = get_arg_flag(*args, "--engram-gguf");
+        cfg.dspark_gguf = get_arg_flag(*args, "--dspark-gguf");
+        if (cfg.dspark_gguf.empty()) cfg.dspark_gguf = get_arg_flag(*args, "--dspark");
         cfg.expert_cache = get_arg_flag(*args, "--expert-cache");
         cfg.expert_profile = get_arg_flag(*args, "--expert-profile");
         cfg.mtp_spec = get_arg_flag(*args, "--mtp");
@@ -225,7 +251,9 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
             }
         }
         if (has_arg_switch(*args, "--ephemeral")) cfg.ephemeral = true;
-        std::string ctx = get_arg_flag(*args, "--max-context");
+        std::string ctx_short = get_arg_flag(*args, "--max-ctx");
+        std::string ctx = !ctx_short.empty() ? ctx_short : get_arg_flag(*args, "--max-context");
+        cfg.ctx_flag_uses_max_ctx = !ctx_short.empty();
         if (!ctx.empty()) {
             try {
                 int parsed = std::stoi(ctx);
@@ -233,6 +261,9 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
             } catch (...) {
             }
         }
+    }
+    if (!has_explicit_keepwarm && is_deepseek41_config_hint(cfg)) {
+        cfg.keepwarm_s = 0.0;
     }
 
     cfg.vision_model.clear();
@@ -314,27 +345,43 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     doc.set("host", JsonValue::make_string(cfg.host.empty() ? "127.0.0.1" : cfg.host));
     doc.set("port", JsonValue::make_int(cfg.port > 0 && cfg.port <= 65535 ? cfg.port : 8080));
     if (!cfg.model_name.empty()) doc.set("model_name", JsonValue::make_string(cfg.model_name));
+    if (!cfg.protocol.empty()) doc.set("protocol", JsonValue::make_string(cfg.protocol));
     if (!cfg.tokenizer_dir.empty()) doc.set("tokenizer", JsonValue::make_string(cfg.tokenizer_dir));
     if (!cfg.log_path.empty()) doc.set("log", JsonValue::make_string(cfg.log_path));
+    const bool is_ds4_cfg = is_deepseek41_config_hint(cfg);
     if (cfg.keepwarm_s == static_cast<double>(static_cast<int64_t>(cfg.keepwarm_s))) {
         doc.set("keepwarm", JsonValue::make_int(static_cast<int64_t>(cfg.keepwarm_s)));
     } else {
         doc.set("keepwarm", JsonValue::make_double(cfg.keepwarm_s));
     }
 
-    // Preserve all existing engine args; update --pack, --native, --ple-gguf, and --max-context
+    // Preserve all existing engine args; update --pack/--pack-dir, --native, --ple-gguf, DS4 paths, and --max-context/--max-ctx
     JsonValue* args = doc.find_mut("args");
     if (!args || !args->is_array()) {
         args = &doc.set("args", JsonValue::make_array());
     }
     if (!cfg.pack_dir.empty()) {
-        set_arg_flag(*args, "--pack", cfg.pack_dir);
+        if (cfg.pack_flag_uses_pack_dir || is_ds4_cfg) {
+            set_arg_flag(*args, "--pack-dir", cfg.pack_dir);
+            remove_arg_flag(*args, "--pack");
+        } else {
+            set_arg_flag(*args, "--pack", cfg.pack_dir);
+        }
     }
     if (!cfg.native_gguf.empty()) {
         set_arg_flag(*args, "--native", cfg.native_gguf);
     }
     if (!cfg.ple_gguf.empty()) {
         set_arg_flag(*args, "--ple-gguf", cfg.ple_gguf);
+    }
+    if (!cfg.mirror_experts.empty()) {
+        set_arg_flag(*args, "--mirror-experts", cfg.mirror_experts);
+    }
+    if (!cfg.engram_gguf.empty()) {
+        set_arg_flag(*args, "--engram-gguf", cfg.engram_gguf);
+    }
+    if (!cfg.dspark_gguf.empty()) {
+        set_arg_flag(*args, "--dspark-gguf", cfg.dspark_gguf);
     }
     if (!cfg.expert_cache.empty()) {
         set_arg_flag(*args, "--expert-cache", cfg.expert_cache);
@@ -356,13 +403,13 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.set("conversation_save", JsonValue::make_string(cfg.conversation_save));
     }
     if (cfg.max_context > 0) {
-        set_arg_flag(*args, "--max-context", std::to_string(cfg.max_context));
+        set_arg_flag(*args, cfg.ctx_flag_uses_max_ctx ? "--max-ctx" : "--max-context", std::to_string(cfg.max_context));
     }
     set_arg_switch(*args, "--ephemeral", cfg.ephemeral);
     if (cfg.ephemeral || doc.find("ephemeral") != nullptr) {
         doc.set("ephemeral", JsonValue::make_bool(cfg.ephemeral));
     }
-    if (!cfg.loop_adapter.empty() && normalize_loop_mode(cfg.loop_mode) != "off") {
+    if (!is_ds4_cfg && !cfg.loop_adapter.empty() && normalize_loop_mode(cfg.loop_mode) != "off") {
         set_arg_flag(*args, "--loop-adapter", cfg.loop_adapter);
         set_arg_flag(*args, "--loop-mode", normalize_loop_mode(cfg.loop_mode));
         const int lp = (cfg.loop_passes >= 1 && cfg.loop_passes <= 3) ? cfg.loop_passes : 3;
@@ -405,12 +452,14 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.set("top_nsigma", JsonValue::make_double(1.2));
     }
 
-    // R2 Control Vector
+    // R2 Control Vector (ineligible on ArcHitecture-X 5120d: always off)
     JsonValue& cv = doc.ensure_object("control_vector");
-    cv.set("enabled", JsonValue::make_bool(cfg.cvec_enabled));
-    cv.set("preset", JsonValue::make_string(cfg.cvec_use_preset ? "auto" : "off"));
-    cv.set("use_preset", JsonValue::make_bool(cfg.cvec_use_preset));
-    cv.set("path", JsonValue::make_string(cfg.cvec_path));
+    const bool eff_cv_en = is_ds4_cfg ? false : cfg.cvec_enabled;
+    const bool eff_cv_preset = is_ds4_cfg ? false : cfg.cvec_use_preset;
+    cv.set("enabled", JsonValue::make_bool(eff_cv_en));
+    cv.set("preset", JsonValue::make_string(eff_cv_preset ? "auto" : "off"));
+    cv.set("use_preset", JsonValue::make_bool(eff_cv_preset));
+    cv.set("path", JsonValue::make_string(is_ds4_cfg ? "" : cfg.cvec_path));
     cv.set("mode", JsonValue::make_string(normalize_cvec_mode(cfg.cvec_mode)));
     cv.set("dir", JsonValue::make_string(normalize_cvec_dir(cfg.cvec_dir)));
     JsonValue layers = JsonValue::make_array();
@@ -534,32 +583,38 @@ inline std::vector<std::wstring> build_server_argv(
     argv.push_back(L"--port");
     argv.push_back(std::to_wstring(cfg.port > 0 && cfg.port <= 65535 ? cfg.port : 8080));
 
-    // Keepwarm interval
+    // Keepwarm interval (ArcHitecture-X uses built-in ServeEvictionGuard, so 0 is preserved)
+    const bool is_ds4_cfg = is_deepseek41_config_hint(cfg);
+    const double eff_kw = (cfg.keepwarm_s >= 0.0) ? cfg.keepwarm_s : (is_ds4_cfg ? 0.0 : 25.0);
     argv.push_back(L"--keepwarm-s");
-    argv.push_back(utf8_to_wide(format_double_compact(cfg.keepwarm_s >= 0.0 ? cfg.keepwarm_s : 25.0)));
+    argv.push_back(utf8_to_wide(format_double_compact(eff_kw)));
 
     // R3 Language Guard explicit CLI pass-through (default OFF)
     const std::string lg_mode = normalize_lang_guard_mode(cfg.lang_guard_mode, cfg.lang_guard_enabled);
     argv.push_back(L"--lang-guard");
     argv.push_back(utf8_to_wide(lg_mode));
 
-    // R2 Control Vector explicit CLI pass-through (default OFF)
+    // R2 Control Vector explicit CLI pass-through (default OFF; always OFF & omitted on ArcHitecture-X)
     argv.push_back(L"--cvec-enabled");
-    argv.push_back(cfg.cvec_enabled ? L"on" : L"off");
-    if (!cfg.cvec_path.empty()) {
-        argv.push_back(L"--cvec-path");
-        argv.push_back(utf8_to_wide(cfg.cvec_path));
-        argv.push_back(L"--cvec-scale");
-        argv.push_back(utf8_to_wide(format_double_compact(cfg.cvec_scale)));
-        argv.push_back(L"--cvec-mode");
-        argv.push_back(utf8_to_wide(normalize_cvec_mode(cfg.cvec_mode)));
-        argv.push_back(L"--cvec-dir");
-        argv.push_back(utf8_to_wide(normalize_cvec_dir(cfg.cvec_dir)));
-        argv.push_back(L"--cvec-layers");
-        argv.push_back(std::to_wstring(cfg.cvec_layer_start) + L"," + std::to_wstring(cfg.cvec_layer_end));
-    } else if (cfg.cvec_enabled && cfg.cvec_use_preset) {
-        argv.push_back(L"--cvec-preset");
-        argv.push_back(L"auto");
+    if (is_ds4_cfg) {
+        argv.push_back(L"off");
+    } else {
+        argv.push_back(cfg.cvec_enabled ? L"on" : L"off");
+        if (!cfg.cvec_path.empty()) {
+            argv.push_back(L"--cvec-path");
+            argv.push_back(utf8_to_wide(cfg.cvec_path));
+            argv.push_back(L"--cvec-scale");
+            argv.push_back(utf8_to_wide(format_double_compact(cfg.cvec_scale)));
+            argv.push_back(L"--cvec-mode");
+            argv.push_back(utf8_to_wide(normalize_cvec_mode(cfg.cvec_mode)));
+            argv.push_back(L"--cvec-dir");
+            argv.push_back(utf8_to_wide(normalize_cvec_dir(cfg.cvec_dir)));
+            argv.push_back(L"--cvec-layers");
+            argv.push_back(std::to_wstring(cfg.cvec_layer_start) + L"," + std::to_wstring(cfg.cvec_layer_end));
+        } else if (cfg.cvec_enabled && cfg.cvec_use_preset) {
+            argv.push_back(L"--cvec-preset");
+            argv.push_back(L"auto");
+        }
     }
     if (cfg.ephemeral) {
         argv.push_back(L"--ephemeral");
@@ -1080,7 +1135,7 @@ inline GyroMPackInfo detect_gyro_m_pack(const fs::path& pdir) {
     return info;
 }
 
-enum class ModelPackKind { Unknown, UDIQ4XS, GSQRCOIQ3S, GyroMTQ20, Qwen4_35B };
+enum class ModelPackKind { Unknown, UDIQ4XS, GSQRCOIQ3S, GyroMTQ20, Qwen4_35B, DeepSeek41_748B };
 
 inline bool name_is_qwen4_35b(std::string_view text) {
     const std::string low = to_lower_ascii(text);
@@ -1090,6 +1145,57 @@ inline bool name_is_qwen4_35b(std::string_view text) {
            low.find("ud-q4_k_xl") != std::string::npos ||
            low.find("ud_q4_k_xl") != std::string::npos ||
            low.find("ud-q4-k-xl") != std::string::npos;
+}
+
+inline bool name_is_deepseek41_748b(std::string_view text) {
+    const std::string low = to_lower_ascii(text);
+    return low.find("deepseek41") != std::string::npos ||
+           low.find("deepseek-v4.1") != std::string::npos ||
+           low.find("deepseek_v4.1") != std::string::npos ||
+           low.find("deepseek-v4") != std::string::npos ||
+           low.find("architec-ds4") != std::string::npos ||
+           low.find("architec_ds4") != std::string::npos ||
+           low.find("architecture-ds4") != std::string::npos ||
+           low.find("architec-x") != std::string::npos ||
+           low.find("architec_x") != std::string::npos ||
+           low.find("architecture-x") != std::string::npos;
+}
+
+// Detect DeepSeek-V4.1-Flash-1214 (ArcHitecture-X) from pack metadata files (pack_manifest.json / model_config.json / experts.bin.src.json).
+inline bool pack_dir_is_deepseek41_manifest(const fs::path& pdir) {
+    if (pdir.empty()) return false;
+    std::error_code ec;
+    auto check_file = [&](const fs::path& f) -> bool {
+        if (!fs::is_regular_file(f, ec)) return false;
+        std::ifstream ifs(f, std::ios::binary);
+        if (!ifs) return false;
+        // Read up to 64 KiB (manifest/config headers are small)
+        std::string head(65536, '\0');
+        ifs.read(head.data(), static_cast<std::streamsize>(head.size()));
+        head.resize(static_cast<size_t>(ifs.gcount()));
+        const std::string low = to_lower_ascii(head);
+        return low.find("deepseek41") != std::string::npos ||
+               low.find("architec-ds4") != std::string::npos ||
+               low.find("deepseek-v4.1") != std::string::npos;
+    };
+    if (check_file(pdir / L"pack_manifest.json")) return true;
+    if (check_file(pdir / L"model_config.json")) return true;
+    if (check_file(pdir / L"experts.bin.src.json")) return true;
+    return false;
+}
+
+inline bool is_deepseek41_config_hint(const LauncherConfig& cfg) {
+    if (name_is_deepseek41_748b(cfg.protocol) ||
+        name_is_deepseek41_748b(cfg.exe) ||
+        name_is_deepseek41_748b(cfg.model_name) ||
+        name_is_deepseek41_748b(cfg.pack_dir)) {
+        return true;
+    }
+    if (!cfg.pack_dir.empty()) {
+        fs::path pdir(utf8_to_wide(cfg.pack_dir));
+        if (pack_dir_is_deepseek41_manifest(pdir)) return true;
+    }
+    return false;
 }
 
 struct ModelPackInfo {
@@ -1114,10 +1220,19 @@ inline ModelPackInfo classify_model_pack(const fs::path& pdir, std::string_view 
             ? std::string{}
             : wide_to_utf8(fs::path(utf8_to_wide(native_gguf_hint)).filename().wstring());
     const std::string combined =
-        low_folder + " " + to_lower_ascii(native_fname) + " " + to_lower_ascii(shard0);
+        low_folder + " " + to_lower_ascii(wide_to_utf8(pdir.wstring())) + " " +
+        to_lower_ascii(native_fname) + " " + to_lower_ascii(shard0);
 
     info.is_abliterated = name_is_abliterated(combined);
     auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
+
+    if (pack_dir_is_deepseek41_manifest(pdir) || name_is_deepseek41_748b(combined)) {
+        info.kind = ModelPackKind::DeepSeek41_748B;
+        info.canonical_dir_name = "architec_x_deepseek41";
+        info.is_canonical_dir = (low_folder == "pack" || low_folder == "architec_x_deepseek41");
+        info.display_name = "DeepSeek-V4.1-Flash-1214 [ArcHitecture-X]";
+        return info;
+    }
 
     if (name_is_gyro_m(combined) || detect_gyro_m_pack(pdir).is_gyro_m) {
         info.kind = ModelPackKind::GyroMTQ20;
@@ -1238,7 +1353,8 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
                 case ModelPackKind::GSQRCOIQ3S: return 1;
                 case ModelPackKind::GyroMTQ20: return 2;
                 case ModelPackKind::Qwen4_35B: return 3;
-                default: return 4;
+                case ModelPackKind::DeepSeek41_748B: return 4;
+                default: return 5;
             }
         };
         const int ka = kind_rank(ia.kind), kb = kind_rank(ib.kind);
@@ -1682,6 +1798,7 @@ enum class VerifiedModelKind {
     VerifiedGyroMNormal,
     VerifiedQwen4_35BNormal,
     AlreadyAbliterated,
+    UnsupportedDeepSeek41,
 };
 
 struct VerifiedCvecPreset {
@@ -1779,6 +1896,18 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
 
     const ModelPackInfo info = classify_model_pack(pdir, cfg.native_gguf);
 
+    if (info.kind == ModelPackKind::DeepSeek41_748B ||
+        (info.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(cfg))) {
+        out.kind = VerifiedModelKind::UnsupportedDeepSeek41;
+        out.model_label = info.kind == ModelPackKind::DeepSeek41_748B
+                              ? info.display_name
+                              : std::string("DeepSeek-V4.1-Flash-1214 [ArcHitecture-X]");
+        out.eligible = false;
+        out.expected_dim = 5120;
+        out.layer_start = 0;
+        out.layer_end = 0;
+        return out;
+    }
     if (info.is_abliterated) {
         out.kind = VerifiedModelKind::AlreadyAbliterated;
         out.model_label = info.display_name + "（abl設定・対象外）";
@@ -1959,7 +2088,10 @@ inline fs::path build_cvec_selfcalib_output_path(const fs::path& models_root,
     }
     const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
     std::string family;
-    if (pinfo.kind == ModelPackKind::Qwen4_35B || name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)) {
+    if (pinfo.kind == ModelPackKind::DeepSeek41_748B ||
+        (pinfo.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(cfg))) {
+        family = "deepseek41-5120d";
+    } else if (pinfo.kind == ModelPackKind::Qwen4_35B || name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)) {
         family = "qwen4-2048d";
     } else if (pinfo.kind == ModelPackKind::UDIQ4XS || pinfo.kind == ModelPackKind::GSQRCOIQ3S ||
                pinfo.kind == ModelPackKind::GyroMTQ20) {
@@ -1971,9 +2103,10 @@ inline fs::path build_cvec_selfcalib_output_path(const fs::path& models_root,
     return (cv_dir / utf8_to_wide(family + "-selfcalib-" + preset + ".gguf")).lexically_normal();
 }
 
-// Resolve matching engine executable for all 5 profiles:
+// Resolve matching engine executable for all 6 profiles:
 //   H/L (UD-IQ4_XS / GSQ-RCO-IQ3_S / Gyro-M-TQ2_0) -> architec.exe (2560d)
 //   F/F-loop/S (Qwen4-35B-A3B)                      -> architec-q4.exe (2048d)
+//   X (DeepSeek-V4.1-Flash-1214 748B)               -> architec-ds4.exe (5120d)
 inline fs::path resolve_engine_exe_for_pack(const fs::path& detected_engine_exe,
                                             const LauncherConfig& cfg,
                                             const fs::path& root) {
@@ -1987,9 +2120,16 @@ inline fs::path resolve_engine_exe_for_pack(const fs::path& detected_engine_exe,
         }
     }
     const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
-    const bool want_q4 = (pinfo.kind == ModelPackKind::Qwen4_35B) ||
-                         (pinfo.kind == ModelPackKind::Unknown && name_is_qwen4_35b(cfg.exe + " " + cfg.model_name));
-    const std::wstring want_name = want_q4 ? L"architec-q4.exe" : L"architec.exe";
+    const bool want_ds4 = (pinfo.kind == ModelPackKind::DeepSeek41_748B) ||
+                          (pinfo.kind == ModelPackKind::Unknown &&
+                           name_is_deepseek41_748b(cfg.exe + " " + cfg.model_name + " " + cfg.protocol));
+    const bool want_q4 = !want_ds4 &&
+                         ((pinfo.kind == ModelPackKind::Qwen4_35B) ||
+                          (pinfo.kind == ModelPackKind::Unknown && name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)));
+    const std::wstring want_name =
+        want_ds4 ? L"architec-ds4.exe" : (want_q4 ? L"architec-q4.exe" : L"architec.exe");
+    const std::string want_low =
+        want_ds4 ? "architec-ds4.exe" : (want_q4 ? "architec-q4.exe" : "architec.exe");
 
     std::error_code ec;
     std::vector<fs::path> search_dirs;
@@ -2010,17 +2150,152 @@ inline fs::path resolve_engine_exe_for_pack(const fs::path& detected_engine_exe,
     }
     if (!detected_engine_exe.empty()) {
         const std::string det_low = to_lower_ascii(wide_to_utf8(detected_engine_exe.filename().wstring()));
-        if ((want_q4 && det_low == "architec-q4.exe") || (!want_q4 && det_low == "architec.exe")) {
+        if (det_low == want_low) {
             return detected_engine_exe;
         }
         // Even if the sibling binary isn't on disk yet (unit tests), return the canonical sibling path
-        // when the detected filename is the opposite engine.
-        if (det_low == "architec.exe" || det_low == "architec-q4.exe") {
+        // when the detected filename is another ArcHitecture engine binary.
+        if (det_low == "architec.exe" || det_low == "architec-q4.exe" || det_low == "architec-ds4.exe") {
             return (detected_engine_exe.parent_path() / want_name).lexically_normal();
         }
         return detected_engine_exe;
     }
     return {};
+}
+
+// Resolve matching standalone Vision executable for all profiles:
+//   X (DeepSeek-V4.1-Flash-1214 748B) -> architec-ds4-vision.exe (pure CPU DeepSeek-ViT)
+//   H/L/F/F-loop/S (Qwen3.8 / Qwen4)  -> architec-vision.exe
+inline fs::path resolve_vision_exe_for_pack(const fs::path& detected_vision_exe,
+                                            const LauncherConfig& cfg,
+                                            const fs::path& root) {
+    fs::path pdir;
+    if (!cfg.pack_dir.empty()) {
+        pdir = fs::path(utf8_to_wide(cfg.pack_dir));
+        if (!pdir.is_absolute()) {
+            fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+            if (!base.is_absolute()) base = root / base;
+            pdir = (base / pdir).lexically_normal();
+        }
+    }
+    const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
+    const bool want_ds4 = (pinfo.kind == ModelPackKind::DeepSeek41_748B) ||
+                          (pinfo.kind == ModelPackKind::Unknown &&
+                           name_is_deepseek41_748b(cfg.exe + " " + cfg.vision_exe + " " + cfg.model_name + " " + cfg.protocol));
+    const std::wstring want_name = want_ds4 ? L"architec-ds4-vision.exe" : L"architec-vision.exe";
+    const std::string want_low = want_ds4 ? "architec-ds4-vision.exe" : "architec-vision.exe";
+
+    std::error_code ec;
+    std::vector<fs::path> search_dirs;
+    if (!detected_vision_exe.empty() && detected_vision_exe.has_parent_path()) {
+        search_dirs.push_back(detected_vision_exe.parent_path());
+    }
+    if (!cfg.vision_exe.empty()) {
+        fs::path ve(utf8_to_wide(cfg.vision_exe));
+        if (!ve.is_absolute()) ve = (root / ve).lexically_normal();
+        if (ve.has_parent_path()) search_dirs.push_back(ve.parent_path());
+    }
+    if (!cfg.exe.empty()) {
+        fs::path ce(utf8_to_wide(cfg.exe));
+        if (!ce.is_absolute()) ce = (root / ce).lexically_normal();
+        if (ce.has_parent_path()) search_dirs.push_back(ce.parent_path());
+    }
+    search_dirs.push_back(root / L"bin");
+    search_dirs.push_back(root / L"build");
+    for (const auto& d : search_dirs) {
+        if (d.empty()) continue;
+        fs::path cand = (d / want_name).lexically_normal();
+        if (fs::is_regular_file(cand, ec)) return cand;
+    }
+    if (!detected_vision_exe.empty()) {
+        const std::string det_low = to_lower_ascii(wide_to_utf8(detected_vision_exe.filename().wstring()));
+        if (det_low == want_low) return detected_vision_exe;
+        if (det_low == "architec-vision.exe" || det_low == "architec-ds4-vision.exe") {
+            return (detected_vision_exe.parent_path() / want_name).lexically_normal();
+        }
+        return detected_vision_exe;
+    }
+    return {};
+}
+
+// Asset readiness check for ArcHitecture-X (DeepSeek-V4.1-Flash-1214 748B Dual-NVMe pack).
+struct Ds4AssetStatus {
+    bool has_pack_dir = false;
+    bool has_mirror_experts = false;
+    bool has_engram_gguf = false;
+    bool has_dspark_gguf = false;
+    bool has_mmproj_q8 = false;
+    bool ram_ok_64gb = false;
+    fs::path pack_dir;
+    fs::path mirror_experts;
+    fs::path engram_gguf;
+    fs::path dspark_gguf;
+    fs::path mmproj_q8;
+
+    bool ready() const {
+        return has_pack_dir && has_mirror_experts && has_engram_gguf && has_dspark_gguf && has_mmproj_q8;
+    }
+};
+
+inline Ds4AssetStatus inspect_ds4_pack_assets(const LauncherConfig* cfg,
+                                              const fs::path& root,
+                                              double total_phys_gib = 64.0) {
+    Ds4AssetStatus st;
+    std::error_code ec;
+    st.ram_ok_64gb = (total_phys_gib >= 56.0);
+    auto resolve_p = [&](const std::string& p_u8) -> fs::path {
+        if (p_u8.empty()) return {};
+        fs::path fp(utf8_to_wide(p_u8));
+        if (fp.is_absolute()) return fp.lexically_normal();
+        fs::path base = (cfg && !cfg->cwd.empty()) ? fs::path(utf8_to_wide(cfg->cwd)) : root;
+        if (!base.is_absolute()) base = root / base;
+        return (base / fp).lexically_normal();
+    };
+    const fs::path def_pack(L"C:\\ArcHitecture-ds4\\pack");
+    const fs::path def_mirror(L"X:\\ArcHitecture-ds4\\experts.bin");
+    const fs::path def_engram(L"X:\\ArcHitecture-ds4\\engram_q5_k.gguf");
+
+    fs::path pdir;
+    if (cfg && !cfg->pack_dir.empty()) {
+        fs::path cp = resolve_p(cfg->pack_dir);
+        if (classify_model_pack(cp, cfg->native_gguf).kind == ModelPackKind::DeepSeek41_748B) {
+            pdir = cp;
+        }
+    }
+    if (pdir.empty() && is_valid_model_pack_dir(def_pack) && pack_dir_is_deepseek41_manifest(def_pack)) {
+        pdir = def_pack;
+    }
+    if (!pdir.empty() && is_valid_model_pack_dir(pdir)) {
+        st.has_pack_dir = true;
+        st.pack_dir = pdir;
+    }
+    const fs::path mirror = (cfg && !cfg->mirror_experts.empty()) ? resolve_p(cfg->mirror_experts) : def_mirror;
+    if (!mirror.empty() && fs::is_regular_file(mirror, ec)) {
+        st.has_mirror_experts = true;
+        st.mirror_experts = mirror;
+    }
+    const fs::path engram = (cfg && !cfg->engram_gguf.empty()) ? resolve_p(cfg->engram_gguf) : def_engram;
+    if (!engram.empty() && fs::is_regular_file(engram, ec)) {
+        st.has_engram_gguf = true;
+        st.engram_gguf = engram;
+    }
+    const fs::path dspark = (cfg && !cfg->dspark_gguf.empty())
+                                ? resolve_p(cfg->dspark_gguf)
+                                : (pdir.empty() ? (def_pack / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf")
+                                                : (pdir / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"));
+    if (!dspark.empty() && fs::is_regular_file(dspark, ec)) {
+        st.has_dspark_gguf = true;
+        st.dspark_gguf = dspark;
+    }
+    const fs::path mmproj = (cfg && !cfg->vision_mmproj.empty() &&
+                             to_lower_ascii(cfg->vision_mmproj).find("qwen") == std::string::npos)
+                                ? resolve_p(cfg->vision_mmproj)
+                                : (pdir.empty() ? (def_pack / L"mmproj-Q8_0.gguf") : (pdir / L"mmproj-Q8_0.gguf"));
+    if (!mmproj.empty() && fs::is_regular_file(mmproj, ec)) {
+        st.has_mmproj_q8 = true;
+        st.mmproj_q8 = mmproj;
+    }
+    return st;
 }
 
 struct CvecCalibParams {
@@ -2234,7 +2509,7 @@ inline bool is_auto_managed_model_name(std::string_view name) {
     if (name.empty()) return true;
     const std::string low = to_lower_ascii(std::string(name));
     // "xe-strata-" is the pre-1.2.0 auto name: still recognized so old configs upgrade to "architec-*" on pack switch.
-    for (const char* pre : {"architec-", "xe-strata-", "qwen3.8-flash-next", "qwen4-35b-a3b"}) {
+    for (const char* pre : {"architec-", "xe-strata-", "qwen3.8-flash-next", "qwen4-35b-a3b", "deepseek-v4.1"}) {
         if (low.rfind(pre, 0) == 0) return true;
     }
     return low == "ud-iq4-xs" || low == "iq3-s" || low == "iq3-s43" || low == "gsq-rco-iq3-s" ||
@@ -2328,8 +2603,10 @@ inline std::string infer_model_name_for_pack(const fs::path& pdir,
                                              const std::string& shard0_name) {
     const std::string combined = to_lower_ascii(
         wide_to_utf8(pdir.filename().wstring()) + " " +
+        wide_to_utf8(pdir.wstring()) + " " +
         wide_to_utf8(fs::path(utf8_to_wide(native_gguf)).filename().wstring()) + " " + shard0_name);
     auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
+    if (pack_dir_is_deepseek41_manifest(pdir) || name_is_deepseek41_748b(combined)) return "architec-x-deepseek41";
     if (name_is_gyro_m(combined)) return "architec-gyro-m";
     if (name_is_qwen4_35b(combined)) {
         if (has("ud-iq4_xs") || has("ud_iq4_xs") || has("ud-iq4-xs") || has("iq4_xs") || has("iq4-xs")) {
@@ -2480,9 +2757,13 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             changed = true;
             if (notes_out) notes_out->push_back("--expert-cache -> auto");
         }
+        const ModelPackKind pk_kind = classify_model_pack(pdir, cfg.native_gguf).kind;
+        const bool is_ds4_pack =
+            (pk_kind == ModelPackKind::DeepSeek41_748B) || (inferred == "architec-x-deepseek41");
         const bool is_q4_pack =
-            (classify_model_pack(pdir, cfg.native_gguf).kind == ModelPackKind::Qwen4_35B) ||
-            (inferred.rfind("architec-qwen4-35b-a3b", 0) == 0);
+            !is_ds4_pack &&
+            ((pk_kind == ModelPackKind::Qwen4_35B) ||
+             (inferred.rfind("architec-qwen4-35b-a3b", 0) == 0));
         const fs::path base_dir = [&]() {
             if (cfg.cwd.empty()) return root;
             fs::path b(utf8_to_wide(cfg.cwd));
@@ -2543,7 +2824,116 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             return {};
         };
 
-        if (is_q4_pack) {
+        if (is_ds4_pack) {
+            // ArcHitecture-X (DeepSeek-V4.1-Flash-1214 748B):
+            //  - Built-in ServeEvictionGuard -> keepwarm_s = 0 (never wake NVMe with 40-layer dummy decode)
+            //  - Control Vector (2560d/2048d) & Adaptive Loop ineligible -> force OFF
+            //  - Resolve architec-ds4.exe & architec-ds4-vision.exe
+            if (cfg.keepwarm_s != 0.0) {
+                cfg.keepwarm_s = 0.0;
+                changed = true;
+                if (notes_out) notes_out->push_back("keepwarm -> 0 (ArcHitecture-X ServeEvictionGuard)");
+            }
+            if (cfg.cvec_enabled || cfg.cvec_use_preset) {
+                cfg.cvec_enabled = false;
+                cfg.cvec_use_preset = false;
+                changed = true;
+                if (notes_out) notes_out->push_back("control_vector -> off (ArcHitecture-X ineligible)");
+            }
+            if (normalize_loop_mode(cfg.loop_mode) != "off" || !cfg.loop_adapter.empty()) {
+                cfg.loop_mode = "off";
+                cfg.loop_adapter.clear();
+                changed = true;
+                if (notes_out) notes_out->push_back("loop_mode -> off (ArcHitecture-X ineligible)");
+            }
+            if (cfg.protocol != "deepseek41") {
+                cfg.protocol = "deepseek41";
+                changed = true;
+                if (notes_out) notes_out->push_back("protocol -> deepseek41");
+            }
+            cfg.pack_flag_uses_pack_dir = true;
+            if (!cfg.exe.empty()) {
+                fs::path exep(utf8_to_wide(cfg.exe));
+                const std::string fn = to_lower_ascii(wide_to_utf8(exep.filename().wstring()));
+                if (fn == "architec.exe" || fn == "architec-q4.exe") {
+                    fs::path sib = exep.parent_path() / L"architec-ds4.exe";
+                    fs::path probe = sib.is_absolute() ? sib : (root / sib);
+                    if (fs::is_regular_file(probe, ec)) {
+                        cfg.exe = wide_to_utf8(sib.wstring());
+                        changed = true;
+                        if (notes_out) notes_out->push_back("exe -> " + cfg.exe);
+                    }
+                }
+            }
+            if (!cfg.vision_exe.empty()) {
+                fs::path vep(utf8_to_wide(cfg.vision_exe));
+                const std::string fn = to_lower_ascii(wide_to_utf8(vep.filename().wstring()));
+                if (fn == "architec-vision.exe") {
+                    fs::path sib = vep.parent_path() / L"architec-ds4-vision.exe";
+                    fs::path probe = sib.is_absolute() ? sib : (root / sib);
+                    if (fs::is_regular_file(probe, ec)) {
+                        cfg.vision_exe = wide_to_utf8(sib.wstring());
+                        changed = true;
+                        if (notes_out) notes_out->push_back("vision.exe -> " + cfg.vision_exe);
+                    }
+                }
+            }
+            const fs::path ds4_mm = pdir / L"mmproj-Q8_0.gguf";
+            if (fs::is_regular_file(ds4_mm, ec)) {
+                const std::string mm_u8 = wide_to_utf8(ds4_mm.lexically_normal().wstring());
+                if (cfg.vision_mmproj != mm_u8) {
+                    cfg.vision_mmproj = mm_u8;
+                    changed = true;
+                    if (notes_out) notes_out->push_back("vision.mmproj -> " + mm_u8);
+                }
+            }
+            const fs::path ds4_hdr = pdir / L"header_shard1.gguf";
+            if (fs::is_regular_file(ds4_hdr, ec)) {
+                const std::string hdr_u8 = wide_to_utf8(ds4_hdr.lexically_normal().wstring());
+                if (cfg.vision_model != hdr_u8) {
+                    cfg.vision_model = hdr_u8;
+                    changed = true;
+                    if (notes_out) notes_out->push_back("vision.model -> " + hdr_u8);
+                }
+            }
+            const fs::path ds4_ep = pdir / L"expert-profile-learned.bin";
+            if (fs::is_regular_file(ds4_ep, ec)) {
+                const std::string ep_u8 = wide_to_utf8(ds4_ep.lexically_normal().wstring());
+                if (cfg.expert_profile != ep_u8) {
+                    cfg.expert_profile = ep_u8;
+                    cfg.expert_profile_cleared = false;
+                    changed = true;
+                    if (notes_out) notes_out->push_back("--expert-profile -> " + ep_u8);
+                }
+            }
+            const fs::path ds4_dsp = pdir / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf";
+            if (fs::is_regular_file(ds4_dsp, ec) && cfg.dspark_gguf.empty()) {
+                cfg.dspark_gguf = wide_to_utf8(ds4_dsp.lexically_normal().wstring());
+                changed = true;
+                if (notes_out) notes_out->push_back("--dspark-gguf -> " + cfg.dspark_gguf);
+            }
+        } else if (is_q4_pack) {
+            if (cfg.protocol == "deepseek41") {
+                cfg.protocol.clear();
+                changed = true;
+            }
+            if (cfg.keepwarm_s == 0.0) {
+                cfg.keepwarm_s = 25.0;
+                changed = true;
+            }
+            cfg.pack_flag_uses_pack_dir = false;
+            if (!cfg.vision_exe.empty()) {
+                fs::path vep(utf8_to_wide(cfg.vision_exe));
+                if (to_lower_ascii(wide_to_utf8(vep.filename().wstring())) == "architec-ds4-vision.exe") {
+                    fs::path sib = vep.parent_path() / L"architec-vision.exe";
+                    fs::path probe = sib.is_absolute() ? sib : (root / sib);
+                    if (fs::is_regular_file(probe, ec)) {
+                        cfg.vision_exe = wide_to_utf8(sib.wstring());
+                        changed = true;
+                        if (notes_out) notes_out->push_back("vision.exe -> " + cfg.vision_exe);
+                    }
+                }
+            }
             if (cfg.cvec_layer_end > 39) {
                 cfg.cvec_layer_end = 36;
                 changed = true;
@@ -2551,7 +2941,8 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             }
             if (!cfg.exe.empty()) {
                 fs::path exep(utf8_to_wide(cfg.exe));
-                if (to_lower_ascii(wide_to_utf8(exep.filename().wstring())) == "architec.exe") {
+                const std::string fn = to_lower_ascii(wide_to_utf8(exep.filename().wstring()));
+                if (fn == "architec.exe" || fn == "architec-ds4.exe") {
                     fs::path sib = exep.parent_path() / L"architec-q4.exe";
                     fs::path probe = sib.is_absolute() ? sib : (root / sib);
                     if (fs::is_regular_file(probe, ec)) {
@@ -2631,6 +3022,27 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                 }
             }
         } else if (!inferred.empty()) {
+            if (cfg.protocol == "deepseek41") {
+                cfg.protocol.clear();
+                changed = true;
+            }
+            if (cfg.keepwarm_s == 0.0) {
+                cfg.keepwarm_s = 25.0;
+                changed = true;
+            }
+            cfg.pack_flag_uses_pack_dir = false;
+            if (!cfg.vision_exe.empty()) {
+                fs::path vep(utf8_to_wide(cfg.vision_exe));
+                if (to_lower_ascii(wide_to_utf8(vep.filename().wstring())) == "architec-ds4-vision.exe") {
+                    fs::path sib = vep.parent_path() / L"architec-vision.exe";
+                    fs::path probe = sib.is_absolute() ? sib : (root / sib);
+                    if (fs::is_regular_file(probe, ec)) {
+                        cfg.vision_exe = wide_to_utf8(sib.wstring());
+                        changed = true;
+                        if (notes_out) notes_out->push_back("vision.exe -> " + cfg.vision_exe);
+                    }
+                }
+            }
             if (cfg.cvec_layer_start == 4 && cfg.cvec_layer_end == 36) {
                 cfg.cvec_layer_end = 44;
                 changed = true;
@@ -2638,7 +3050,8 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             }
             if (!cfg.exe.empty()) {
                 fs::path exep(utf8_to_wide(cfg.exe));
-                if (to_lower_ascii(wide_to_utf8(exep.filename().wstring())) == "architec-q4.exe") {
+                const std::string fn = to_lower_ascii(wide_to_utf8(exep.filename().wstring()));
+                if (fn == "architec-q4.exe" || fn == "architec-ds4.exe") {
                     fs::path sib = exep.parent_path() / L"architec.exe";
                     fs::path probe = sib.is_absolute() ? sib : (root / sib);
                     if (fs::is_regular_file(probe, ec)) {

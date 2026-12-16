@@ -94,6 +94,8 @@ Both binaries share the core CLI contract; `architec-q4.exe` adds Qwen4-specific
 | Executable | Key Flags | Purpose |
 |---|---|---|
 | `architec-vision.exe` | `--version`, `--selftest`, `--mmproj <gguf>`, `--model <gguf>`, `--max-tokens <N>`, `--threads <N>`, `--gpu` (optional) | Pure-CPU multimodal image encoder (3-ISA auto dispatch: `avx512`/`avxvnni`/`avx2`, 0 resident VRAM) |
+| `architec-ds4.exe` | `--serve`, `--pack-dir <dir>`, `--mirror-experts <file>`, `--engram-gguf <file>`, `--dspark-gguf <file>`, `--l2-gb <G>`, `--vram-reserve-gb <G>`, `--max-context <N>`, `--selftest` | Standalone 3-tier `ArcHitecture-X` (`DeepSeek-V4.1-Flash-1214` 748B) inference engine (Dual-NVMe streaming, lossless DSpark drafting, built-in VRAM eviction guard) |
+| `architec-ds4-vision.exe` | `--serve`, `--selftest`, `--mmproj <gguf>`, `--model <gguf>`, `--threads <N>` | Pure-CPU `DeepSeek-ViT` multimodal image encoder for `ArcHitecture-X` (`0 B` VRAM, `Q8_0` weights × `FP32` activations) |
 | `architec-launcher.exe` | `--version`, `--selftest`, `--check-env`, `--headless-build`, `--headless-run`, `--gui-smoke-ms <ms>` | Pure Win32 GUI launcher (see [GUI Guide](GUI.md)) |
 | `architec-device.exe` | `--json`, `--cpu`, `--selftest` | Probe SYCL/Level Zero GPUs, Xe2 capabilities, and CPU ISA features |
 | `architec-gguf.exe` | `<file.gguf>` | Inspect GGUF metadata and tensor layouts offline |

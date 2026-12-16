@@ -1222,8 +1222,15 @@ private:
         cfg_.host = wide_to_utf8(get_ctrl_text(edt_host_));
         try { cfg_.port = std::stoi(wide_to_utf8(get_ctrl_text(edt_port_))); } catch (...) {}
         try { cfg_.max_context = std::stoi(wide_to_utf8(get_ctrl_text(cmb_ctx_))); } catch (...) {}
-        // keepwarm_s is intentionally hidden from UI and kept safely at internal value (default 25s)
-        if (cfg_.keepwarm_s <= 0.0 || cfg_.keepwarm_s > 45.0) cfg_.keepwarm_s = 25.0;
+        // keepwarm_s is intentionally hidden from UI and kept safely at internal value:
+        //   - ArcHitecture-X (DeepSeek-V4.1-Flash-1214) uses built-in ServeEvictionGuard -> 0s (disabled)
+        //   - Qwen3.8 / Qwen4 profiles -> default 25s
+        const bool is_ds4_ui = is_deepseek41_config_hint(cfg_);
+        if (is_ds4_ui) {
+            if (cfg_.keepwarm_s < 0.0 || cfg_.keepwarm_s > 45.0) cfg_.keepwarm_s = 0.0;
+        } else {
+            if (cfg_.keepwarm_s <= 0.0 || cfg_.keepwarm_s > 45.0) cfg_.keepwarm_s = 25.0;
+        }
 
         // Adaptive Loop: read before the pack sync so sync_pack_companions can force it off for non-Qwen4 packs.
         cfg_.loop_adapter = wide_to_utf8(get_ctrl_text(edt_loop_adapter_));
@@ -1327,6 +1334,8 @@ private:
             } else {
                 set_info(L"判定: " + mlabel + L" | 詳細カスタムモード");
             }
+        } else if (cvec_preset_.kind == VerifiedModelKind::UnsupportedDeepSeek41) {
+            set_info(L"判定: " + mlabel + L"（Control Vector / Adaptive Loop 非対象・ServeEvictionGuard 内蔵のため keepwarm 自動無効）");
         } else if (cvec_preset_.kind == VerifiedModelKind::AlreadyAbliterated) {
             set_info(L"判定: " + mlabel + L"（通常版モデルの選択を推奨・カスタムGGUFのみ可）");
         } else {
@@ -1416,7 +1425,19 @@ private:
         ::EnableWindow(cmb_mem_, idle);
         ::EnableWindow(chk_lg_en_, idle);
         ::EnableWindow(chk_ephemeral_, idle);
-        ::EnableWindow(chk_cv_en_, idle);
+        // ArcHitecture-X (DeepSeek-V4.1-Flash-1214 5120d): Control Vector & Adaptive Loop are ineligible.
+        const bool is_ds4_pack =
+            (cvec_preset_.kind == VerifiedModelKind::UnsupportedDeepSeek41) ||
+            (classify_model_pack(fs::path(utf8_to_wide(cfg_.pack_dir)), cfg_.native_gguf).kind ==
+             ModelPackKind::DeepSeek41_748B) ||
+            is_deepseek41_config_hint(cfg_);
+        if (is_ds4_pack) {
+            cfg_.cvec_enabled = false;
+            cfg_.cvec_use_preset = false;
+            ::SendMessageW(chk_cv_en_, BM_SETCHECK, BST_UNCHECKED, 0);
+            ::SendMessageW(chk_cv_preset_, BM_SETCHECK, BST_UNCHECKED, 0);
+        }
+        ::EnableWindow(chk_cv_en_, idle && !is_ds4_pack);
 
         // Advanced tab controls
         ::EnableWindow(btn_models_dir_, idle);
@@ -1427,9 +1448,9 @@ private:
         ::EnableWindow(btn_save_as_, idle);
         ::EnableWindow(cmb_lg_mode_, idle);
 
-        // Control Vector preset vs custom enablement (active only when Control Vector is checked ON)
-        const bool cv_on = (::SendMessageW(chk_cv_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-        const bool can_simple = cvec_preset_.eligible;
+        // Control Vector preset vs custom enablement (active only when Control Vector is checked ON and eligible)
+        const bool cv_on = !is_ds4_pack && (::SendMessageW(chk_cv_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        const bool can_simple = !is_ds4_pack && cvec_preset_.eligible;
         ::EnableWindow(chk_cv_preset_, idle && cv_on && can_simple);
         const bool use_simple = can_simple && (::SendMessageW(chk_cv_preset_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         const bool custom_enabled = idle && cv_on && !use_simple;
@@ -1439,11 +1460,11 @@ private:
         ::EnableWindow(cmb_cv_mode_, custom_enabled);
         ::EnableWindow(cmb_cv_dir_, custom_enabled);
 
-        // Self-calibrated Control Vector generation panel (usable whenever Idle + model pack present, or active for cancel)
+        // Self-calibrated Control Vector generation panel (Qwen3.8/Qwen4 only; disabled on ArcHitecture-X)
         const bool is_calibrating = (mode_ == RunMode::CvecCalibrate);
-        ::EnableWindow(cmb_cv_calib_preset_, idle);
+        ::EnableWindow(cmb_cv_calib_preset_, idle && !is_ds4_pack);
         set_ctrl_text(btn_cv_calib_, is_calibrating ? L"■ 生成を中断" : L"⚙ 現在のモデルから自動生成");
-        ::EnableWindow(btn_cv_calib_, is_calibrating || (idle && env_.has_model_pack && env_.has_engine_exe));
+        ::EnableWindow(btn_cv_calib_, is_calibrating || (idle && !is_ds4_pack && env_.has_model_pack && env_.has_engine_exe));
 
         // Adaptive Looped: Qwen4 packs only; non-Qwen4 forces it off so architec.exe never receives --loop-adapter.
         {
@@ -1488,9 +1509,10 @@ private:
                          : L"[launcher] ERROR: クリップボードへのコピーに失敗しました");
     }
 
-    // Compact status of the 5 model slots (H x2, L, F/F-loop, S).
+    // Compact status of the 6 model slots (H x2, L, F/F-loop, S, X).
     std::wstring format_model_onboarding() const {
         bool has_ud = false, has_iq3 = false, has_gyro = false, has_q4_f_pack = false, has_q4_s_pack = false;
+        bool has_ds4_pack = false;
         for (const auto& pk : packs_) {
             const ModelPackInfo mi = classify_model_pack(pk);
             switch (mi.kind) {
@@ -1504,6 +1526,7 @@ private:
                         has_q4_f_pack = true;
                     }
                     break;
+                case ModelPackKind::DeepSeek41_748B: has_ds4_pack = true; break;
                 default: break;
             }
         }
@@ -1516,8 +1539,33 @@ private:
         const bool has_q4_s_gguf =
             fs::is_regular_file(q4dir_s / L"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", ec) &&
             fs::is_regular_file(q4dir_s / L"Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", ec);
+        const Ds4AssetStatus ds4_st = env_.ds4_assets.has_pack_dir
+                                          ? env_.ds4_assets
+                                          : inspect_ds4_pack_assets(
+                                                &cfg_, root_dir_,
+                                                static_cast<double>(env_.ram.total_phys) / (1024.0 * 1024.0 * 1024.0));
+        has_ds4_pack = has_ds4_pack || ds4_st.has_pack_dir;
+        std::wstring ds4_tag;
+        if (ds4_st.ready()) {
+            ds4_tag = L"導入済み (Dual-NVMe ミラー/Engram/DSpark/Vision OK・64GB RAM 推奨)";
+        } else if (has_ds4_pack) {
+            ds4_tag = L"一部未配置 (";
+            bool first = true;
+            auto add_m = [&](const wchar_t* s) {
+                if (!first) ds4_tag += L"/";
+                ds4_tag += s;
+                first = false;
+            };
+            if (!ds4_st.has_mirror_experts) add_m(L"X:ミラー");
+            if (!ds4_st.has_engram_gguf) add_m(L"Engram");
+            if (!ds4_st.has_dspark_gguf) add_m(L"DSpark");
+            if (!ds4_st.has_mmproj_q8) add_m(L"mmproj");
+            ds4_tag += L"不足・64GB RAM 推奨)";
+        } else {
+            ds4_tag = L"未導入 (64GB RAM + Dual-NVMe 推奨)";
+        }
         auto mk = [](bool b) -> const wchar_t* { return b ? L"導入済み" : L"未導入"; };
-        std::wstring t = L"\r\n\r\n[モデル5枠]\r\n";
+        std::wstring t = L"\r\n\r\n[モデル6枠]\r\n";
         t += std::wstring(L"  UD-IQ4_XS        : ") + mk(has_ud) + L"  [ArcHitecture-H]\r\n";
         t += std::wstring(L"  GSQ-RCO-IQ3_S    : ") + mk(has_iq3) + L"  [ArcHitecture-H]\r\n";
         t += std::wstring(L"  Gyro-M-TQ2_0     : ") + mk(has_gyro) + L"  [ArcHitecture-L]\r\n";
@@ -1526,7 +1574,8 @@ private:
              L"  [ArcHitecture-F / F-loop]\r\n";
         t += L"  Qwen4-35B-A3B(S) : " +
              std::wstring(has_q4_s_pack ? L"導入済み" : (has_q4_s_gguf ? L"GGUF 取得済み (未パック変換)" : L"未導入")) +
-             L"  [ArcHitecture-S]";
+             L"  [ArcHitecture-S]\r\n";
+        t += L"  DeepSeek-V4.1    : " + ds4_tag + L"  [ArcHitecture-X]";
         if (!(has_ud && has_iq3 && has_gyro && (has_q4_f_pack || has_q4_f_gguf) && (has_q4_s_pack || has_q4_s_gguf)))
             t += L"\r\n  未導入のモデルは下の [モデル選択導入] または download_model.bat --model <ud-iq4-xs|iq3-s|gyro-m|qwen4-35b-a3b|qwen4-35b-a3b-iq4-xs|auto> で取得できます。";
         return t;

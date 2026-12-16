@@ -24,14 +24,14 @@ The launcher window is organized into four tabs plus a persistent top status / l
 ### 2.1 Top Status Bar & Primary Controls
 
 - **Status indicator**: displays `Stopped`, `Starting`, `Running` (with live VRAM free, expert slots, uptime, and engine version polled from `/health` and `/metrics`), `Building`, `Downloading`, or `Calibrating Control Vector`.
-- **`Start Server` (`▶`)**: validates settings (port availability, model files, Control Vector GGUF dimension/layers, Adaptive Loop adapter if enabled), writes the active launch config, and starts `own/serve/server.py` + the selected engine (`architec.exe` or `architec-q4.exe`) inside a Windows Job Object.
+- **`Start Server` (`▶`)**: validates settings (port availability, model files, Control Vector GGUF dimension/layers, Adaptive Loop adapter if enabled), writes the active launch config, and starts `own/serve/server.py` + the selected engine (`architec.exe`, `architec-q4.exe`, or `architec-ds4.exe`) inside a Windows Job Object.
 - **`Stop` (`■`)**: performs graceful shutdown via Named Event (`ARCHI_SHUTDOWN_EVENT`) so learned expert profiles and conversation caches flush cleanly, then cleans up the Job Object.
 - **`Copy API URL`**: copies `http://<bind-ip>:<port>/v1` directly to the Windows clipboard for OpenAI-compatible clients.
 
 ### 2.2 `Main` Tab (`メイン`)
 
 1. **Basic Settings (`基本設定`)**:
-   - **Model (`モデル`)**: choose among all five detected verified model packs (`UD-IQ4_XS`, `GSQ-RCO-IQ3_S`, `Gyro-M-TQ2_0`, `Qwen4-35B-A3B UD-Q4_K_XL`, `Qwen4-35B-A3B UD-IQ4_XS`). Selecting a model automatically synchronizes the matching engine (`architec.exe` vs `architec-q4.exe`), Vision `mmproj`, default context length, and Control Vector preset geometry (`2560d` / `4..44` for `ArcHitecture-H` & `ArcHitecture-L` vs `2048d` / `4..36` for `ArcHitecture-F`, `ArcHitecture-F-loop`, & `ArcHitecture-S`).
+   - **Model (`モデル`)**: choose among all detected model packs (`UD-IQ4_XS`, `GSQ-RCO-IQ3_S`, `Gyro-M-TQ2_0`, `Qwen4-35B-A3B UD-Q4_K_XL`, `Qwen4-35B-A3B UD-IQ4_XS`, and `DeepSeek-V4.1-Flash-1214 [ArcHitecture-X]`). Selecting a model automatically synchronizes the matching engine (`architec.exe` / `architec-q4.exe` / `architec-ds4.exe`), Vision runner (`architec-vision.exe` / `architec-ds4-vision.exe`), Vision `mmproj`, default context length, `keepwarm` (`0` for `ArcHitecture-X` via its built-in eviction guard), and Control Vector preset eligibility (`2560d` / `4..44` for `ArcHitecture-H` & `ArcHitecture-L`; `2048d` / `4..36` for `ArcHitecture-F`, `ArcHitecture-F-loop`, & `ArcHitecture-S`; disabled for `ArcHitecture-X`).
    - **Bind IP / Port (`Bind IP` / `ポート`)**: default `127.0.0.1` and `8080`. If you bind `0.0.0.0`, configure `ARCHI_API_KEY` before exposing the port beyond localhost.
    - **Context Length (`コンテキスト長`)**: selectable presets (`65536`, `131072`, `262144`, etc. depending on model and memory profile).
    - **Memory Profile (`メモリ構成`)**:

@@ -636,7 +636,8 @@ def test_audit_avx512_isa_classifier_and_parsers():
 def test_audit_avx512_isa_allow_list_names():
     import audit_avx512_isa as aa  # noqa: E402
     assert set(aa.ALLOWED_AVX512_OBJS) == {"expert.cpp.obj", "iq_avx512.cpp.obj", "tq_avx512.cpp.obj",
-                                           "pinned_copy_avx512.cpp.obj", "vision_kernels_avx512.cpp.obj"}
+                                           "pinned_copy_avx512.cpp.obj", "vision_kernels_avx512.cpp.obj",
+                                           "ds4_iq1s_avx512.cpp.obj"}
 
 
 def test_example_config_has_no_legacy_env_keys():

@@ -710,6 +710,41 @@ public:
         const uint32_t max_steps_ctx = (cfg_.max_ctx > (uint32_t) T) ? (cfg_.max_ctx - (uint32_t) T) : 1u;
         const uint32_t eff_max_new = (std::min)(max_new, max_steps_ctx);
 
+        // Optional read-only 500-token telemetry to stderr when ARCHI_DS4_SERVE_TELEMETRY=1 (default OFF; 0 impact on math/stdout).
+        const bool serve_tel = (std::getenv("ARCHI_DS4_SERVE_TELEMETRY") != nullptr &&
+                                std::getenv("ARCHI_DS4_SERVE_TELEMETRY")[0] == '1');
+        int64_t next_tel_gen = 500;
+        int64_t prev_tel_acc = 0;
+        int64_t prev_tel_off = 0;
+        auto maybe_emit_tel = [&](bool force) {
+            if (!serve_tel) return;
+            if (!force && out.generated < next_tel_gen) return;
+            while (next_tel_gen <= out.generated) next_tel_gen += 500;
+            const auto ast = arena_.stats();
+            const auto pm = archi_own::ds4_io::sample_process_mem();
+            const int64_t d_acc = out.drafts_accepted - prev_tel_acc;
+            const int64_t d_off = out.drafts_offered - prev_tel_off;
+            prev_tel_acc = out.drafts_accepted;
+            prev_tel_off = out.drafts_offered;
+            const double alpha_tot = (out.drafts_offered > 0)
+                                         ? ((double) out.drafts_accepted / (double) out.drafts_offered)
+                                         : 0.0;
+            const double alpha_seg = (d_off > 0) ? ((double) d_acc / (double) d_off) : 0.0;
+            std::fprintf(stderr,
+                         "[ds4-serve-telemetry] gen=%lld pos0=%d ws_gib=%.4f priv_gib=%.4f "
+                         "l2_yielded=%llu l2_slabs_live=%u "
+                         "dspark_acc=%lld dspark_off=%lld alpha_tot=%.4f delta_acc=%lld delta_off=%lld alpha_seg=%.4f "
+                         "vram_free_mib=%.1f\n",
+                         (long long) out.generated, (int) cur_seq_pos_,
+                         (double) pm.working_set_bytes / (1024.0 * 1024.0 * 1024.0),
+                         (double) pm.private_bytes / (1024.0 * 1024.0 * 1024.0),
+                         (unsigned long long) ast.l2_yielded_bytes, (unsigned) ast.l2_slabs_live,
+                         (long long) out.drafts_accepted, (long long) out.drafts_offered, alpha_tot,
+                         (long long) d_acc, (long long) d_off, alpha_seg,
+                         (double) query_vram_free_mib());
+            std::fflush(stderr);
+        };
+
         if (!active_dspark) {
             const std::vector<int32_t> single_eval{0};
             while ((uint32_t) out.generated < eff_max_new) {
@@ -726,6 +761,7 @@ public:
                 sampler.on_committed_token(next_tok);
                 recent_tokens.push_back(next_tok);
                 ++out.generated;
+                maybe_emit_tel(false);
                 if (is_eos(next_tok)) {
                     out.finish = "stop";
                     break;
@@ -816,6 +852,7 @@ public:
                 commit_verified_prefix(pos0_cur, n_keep);
                 out.drafts_offered += (int64_t) m;
                 out.drafts_accepted += (int64_t) n_accept;
+                maybe_emit_tel(false);
 
                 if (hit_stop_or_eos || (uint32_t) out.generated >= eff_max_new) break;
                 if (!dspark_.inject_context(dev_dspark_feats_, pos0_cur, n_keep, err)) {
@@ -826,6 +863,7 @@ public:
         }
 
         q_->wait();
+        maybe_emit_tel(true);
         out.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
         out.l1_hits = (int64_t) l1_hits_;
         out.l2_hits = (int64_t) l2_hits_;

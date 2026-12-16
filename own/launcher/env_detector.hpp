@@ -199,6 +199,9 @@ struct EnvironmentStatus {
     // (6) v1.4.0 RAM / commit-limit snapshot (GlobalMemoryStatusEx)
     RamStatus ram;
 
+    // (7) ArcHitecture-X (DeepSeek-V4.1-Flash-1214 748B Dual-NVMe) asset status
+    Ds4AssetStatus ds4_assets;
+
     bool ready_to_launch() const {
         return has_engine_exe && has_venv_python && has_server_py && has_config_file;
     }
@@ -763,6 +766,10 @@ inline EnvironmentStatus detect_environment(
             }
         }
     }
+
+    // (3c) ArcHitecture-X (748B Dual-NVMe) asset verification
+    st.ds4_assets = inspect_ds4_pack_assets(
+        cfg, st.root_dir, static_cast<double>(st.ram.total_phys) / (1024.0 * 1024.0 * 1024.0));
 
     // (4) Build toolchain
     if (probe_system_toolchain) {

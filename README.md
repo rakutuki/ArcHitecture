@@ -33,6 +33,7 @@ Select the profile that matches your PC and workload (all models can be download
 | **`ArcHitecture-F`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b`) | **32 GB+ RAM** / **10–32 GB VRAM** | Fastest single & parallel throughput (**141 tok/s** solo, **209 tok/s** 4-way; **101 tok/s** on 10 GB sim, Warm API Ready **3.8 s**) |
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` + Loop Adapter | **32 GB+ RAM** / **10–32 GB VRAM** | Deeper multi-pass reasoning for hard math & algorithms (**103 tok/s** solo, 1× KV memory, Warm API Ready **3.8 s**) |
 | **`ArcHitecture-S`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b-iq4-xs`) | **32 GB UMA** (Core Ultra 200V / Arc 140V) | Zero-copy 3-tier UMA laptop inference (**31.2 tok/s** PL2 peak, **21.6 tok/s** PL1 17W sustained, Warm API Ready **7.7 s**, **32K / 64K** ctx, `--ephemeral` 0 B disk mode) |
+| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214` (748B, `architec-x-deepseek41`) | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | Flagship 3-tier 748B MoE (`architec-ds4.exe` + pure-CPU `architec-ds4-vision.exe`, 256K–507K ctx, `｜DSML｜` parallel tools, lossless DSpark drafting, built-in VRAM eviction guard) |
 
 ## Quick Start (Windows)
 
@@ -86,6 +87,6 @@ Once running, connect any OpenAI-compatible client to **`http://127.0.0.1:8080/v
 ArcHitecture-core uses a dual-layer license (see [LICENSE](LICENSE) and [CHANGELOG](CHANGELOG.md)):
 
 - **Inference engines (`architec.exe`, `architec-q4.exe`)**: `LGPL-3.0-or-later` with the GNU GPLv3 Section 7 additional permission for linking with Intel oneAPI, Windows UCRT, and MSVC runtime libraries ([LGPL-3.0](COPYING.LESSER), [GPL-3.0](COPYING)).
-- **Standalone self-authored components** (`architec-vision.exe`, `architec-launcher.exe`, `own/serve/`, `tools/`, `assets/`, `.bat` scripts, example config): `MIT` ([own/LICENSE](own/LICENSE)).
+- **Standalone self-authored components** (`architec-ds4.exe`, `architec-ds4-vision.exe`, `architec-vision.exe`, `architec-launcher.exe`, `own/serve/`, `tools/`, `assets/`, `.bat` scripts, example config): `MIT` ([own/LICENSE](own/LICENSE)).
 
 We thank the authors of **Strata** (MIT, Copyright (c) 2026 Niko1221 and contributors) and **XeStrata** (LGPL-3.0-or-later + GPLv3 Sec. 7 permission, Copyright (C) 2026 MistVVK and contributors), on whose work ArcHitecture-core was restructured with independent Windows + Intel Arc Xe2 implementations, and **The ggml authors** for the MIT specification-fixed quantization constant tables isolated in `own/kernels/iq_ggml_grids_mit.hpp`. Full notices: [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

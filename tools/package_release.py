@@ -30,10 +30,14 @@ import audit_zero_deps as azd  # noqa: E402
 
 FIXED_DATE = (2026, 12, 10, 0, 0, 0)
 REQUIRED_BINARIES = (
-    "architec.exe", "architec-q4.exe", "architec-vision.exe", "architec-launcher.exe", "architec-device.exe",
+    "architec.exe", "architec-q4.exe", "architec-ds4.exe",
+    "architec-vision.exe", "architec-ds4-vision.exe", "architec-launcher.exe", "architec-device.exe",
     "architec-gguf.exe", "architec-dequant.exe", "architec-plan.exe",
 )
-PE_CHECKED = ("architec.exe", "architec-q4.exe", "architec-vision.exe", "architec-launcher.exe", "architec-device.exe")
+PE_CHECKED = (
+    "architec.exe", "architec-q4.exe", "architec-ds4.exe",
+    "architec-vision.exe", "architec-ds4-vision.exe", "architec-launcher.exe", "architec-device.exe",
+)
 BUNDLE_FILES = (
     "own/weights/b70_pack_converter.py", "own/weights/__init__.py",
     "tools/build_pack.py", "tools/prepare_model.py", "tools/make_draft_vocab.py", "tools/audit_zero_deps.py", "tools/package_release.py",
