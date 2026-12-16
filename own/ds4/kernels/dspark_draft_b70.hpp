@@ -553,6 +553,7 @@ public:
             fr(dev_arg_vals_);
             fr(dev_arg_ids_);
             fr(dev_debug_logits_);
+            fr(h_pin_draft_logits_);
         }
         vram_bytes_ = 0;
         open_ = false;
@@ -569,6 +570,39 @@ public:
             q_->memset(r.data, 0, (size_t) r.cap * hp_.d_kv * sizeof(float));
         }
         q_->wait();
+    }
+
+    /// Snapshot all DSpark 3-layer SWA ring buffers to host RAM (~1.5 MiB) for Turn Checkpoint restore.
+    bool save_swa_rings(std::vector<float>& dst) const {
+        dst.clear();
+        if (!open_ || !q_ || swa_rings_.empty()) return false;
+        size_t total = 0u;
+        for (const auto& r : swa_rings_) total += (size_t) r.cap * hp_.d_kv;
+        dst.resize(total);
+        size_t off = 0u;
+        for (const auto& r : swa_rings_) {
+            const size_t n = (size_t) r.cap * hp_.d_kv;
+            q_->memcpy(dst.data() + off, r.data, n * sizeof(float));
+            off += n;
+        }
+        q_->wait();
+        return true;
+    }
+
+    /// Restore all DSpark 3-layer SWA ring buffers from a Turn Checkpoint host snapshot.
+    bool restore_swa_rings(const std::vector<float>& src) {
+        if (!open_ || !q_ || swa_rings_.empty()) return false;
+        size_t total = 0u;
+        for (const auto& r : swa_rings_) total += (size_t) r.cap * hp_.d_kv;
+        if (src.size() != total) return false;
+        size_t off = 0u;
+        for (auto& r : swa_rings_) {
+            const size_t n = (size_t) r.cap * hp_.d_kv;
+            q_->memcpy(r.data, src.data() + off, n * sizeof(float));
+            off += n;
+        }
+        q_->wait();
+        return true;
     }
 
     /// Inject verified target features `dev_feats [n_tok, n_target_layers * D]` at positions `[pos0 .. pos0 + n_tok - 1]`.
@@ -611,6 +645,82 @@ public:
         return true;
     }
 
+    /// Phase XT-1: Stochastic DSpark draft generation for lossless temperature > 0 Speculative Rejection Sampling.
+    /// Runs the exact same 3-layer backbone + LM head as `draft_block`, then at each Markov chain step `i`:
+    ///   1. Computes Markov-biased draft logits [vocab_size_] on GPU (zero new SPIR-V kernels, ContractionOff == 0).
+    ///   2. Copies confidence + logits to pinned host buffer and invokes `sample_step(step_idx, logits_ptr, vocab_size)`
+    ///      to compute q_j(.), draw draft token x_j ~ q_j, and store q_j for rejection verification.
+    ///   3. Feeds sampled x_j back into `dev_prev_tok_` so the next Markov step conditions on x_j.
+    template <class SampleStepFn>
+    bool draft_block_stochastic(int32_t anchor_tok, int32_t pos0, uint32_t n_block, float p_min,
+                                SampleStepFn&& sample_step,
+                                std::vector<int32_t>& out_draft_toks, std::vector<float>& out_confs,
+                                std::string& err) {
+        using namespace archi_own::ds4_sycl;
+        out_draft_toks.clear();
+        out_confs.clear();
+        if (!open_ || n_block == 0u) return true;
+        if (n_block > hp_.block_size) n_block = hp_.block_size;
+
+        if (!run_dspark_backbone(anchor_tok, pos0, n_block, err)) return false;
+
+        const uint32_t D = hp_.d_model;
+        const DevTensor* mw1 = find_t("markov_w1.weight");
+        const DevTensor* mw2 = find_t("markov_w2.weight");
+        const DevTensor* cp = find_t("conf_proj.weight");
+        if (!mw1 || !mw2) { err = "Dspark: missing markov_w1/w2"; return false; }
+        const float* cp_ptr = (hp_.has_confidence_head && cp) ? reinterpret_cast<const float*>(cp->ptr) : nullptr;
+        const uint32_t R = hp_.markov_rank;
+        const uint32_t i_beg = hp_.sample_from_anchor ? 0u : 1u;
+
+        if (dev_debug_logits_ == nullptr) {
+            dev_debug_logits_ = sycl::malloc_device<float>((size_t) hp_.block_size * vocab_size_, *q_);
+            if (!dev_debug_logits_) { err = "Dspark: VRAM OOM for stochastic draft logits"; return false; }
+        }
+        if (h_pin_draft_logits_ == nullptr) {
+            h_pin_draft_logits_ = sycl::malloc_host<float>(vocab_size_, *q_);
+            if (!h_pin_draft_logits_) { err = "Dspark: Pinned USM OOM for stochastic draft logits"; return false; }
+        }
+
+        const uint32_t n_groups = (std::min<uint32_t>)(kArgmaxGroups, (vocab_size_ + 15u) / 16u);
+        for (uint32_t i = i_beg; i < n_block; ++i) {
+            q_->submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> smem(16, h);
+                h.parallel_for(sycl::nd_range<1>(256, 256),
+                               detail_dspark_sycl::DsparkMarkovStepPrepKernel{
+                                   mw1->ptr, dev_conf_inp_ + (size_t) i * D, cp_ptr,
+                                   dev_prev_tok_, dev_w1_prev_, dev_confs_ + i,
+                                   D, R, vocab_size_, mw1->ggml_type, smem});
+            });
+            float* step_logits_dev = dev_debug_logits_ + (size_t) i * vocab_size_;
+            q_->submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> sm_v(16, h);
+                sycl::local_accessor<int32_t, 1> sm_id(16, h);
+                h.parallel_for(sycl::nd_range<1>((size_t) n_groups * 256u, 256),
+                               detail_dspark_sycl::DsparkMarkovBiasArgmaxStage1Kernel{
+                                   mw2->ptr, dev_w1_prev_, dev_base_logits_ + (size_t) i * vocab_size_,
+                                   step_logits_dev, dev_arg_vals_, dev_arg_ids_, vocab_size_, R, mw2->ggml_type,
+                                   sm_v, sm_id});
+            });
+
+            float conf_i = 1.0f;
+            q_->memcpy(&conf_i, dev_confs_ + i, sizeof(float));
+            q_->memcpy(h_pin_draft_logits_, step_logits_dev, (size_t) vocab_size_ * sizeof(float));
+            q_->wait();
+
+            if (p_min > 0.0f && conf_i < p_min) break;
+
+            const int32_t sampled_tok = sample_step((uint32_t) (i - i_beg), h_pin_draft_logits_, vocab_size_);
+            out_draft_toks.push_back(sampled_tok);
+            out_confs.push_back(conf_i);
+
+            if (i + 1u < n_block) {
+                q_->memcpy(dev_prev_tok_, &sampled_tok, sizeof(int32_t)).wait();
+            }
+        }
+        return true;
+    }
+
     /// Generate up to `n_block` (<= block_size = 5) draft tokens from `anchor_tok` at position `pos0`.
     /// Truncates at first slot where `p_min > 0.0f && conf < p_min`.
     bool draft_block(int32_t anchor_tok, int32_t pos0, uint32_t n_block, float p_min,
@@ -622,238 +732,8 @@ public:
         if (!open_ || n_block == 0u) return true;
         if (n_block > hp_.block_size) n_block = hp_.block_size;
 
+        if (!run_dspark_backbone(anchor_tok, pos0, n_block, err)) return false;
         const uint32_t D = hp_.d_model;
-        const uint32_t HC = hp_.hc_count;
-        const uint32_t D_hc = D * HC;
-        const uint32_t d_ff = hp_.d_ff;
-
-        // 1. Embed block tokens [anchor_tok, mask_token_id, ..., mask_token_id] -> 4-stream H + copy-0 pre_prev.
-        {
-            std::vector<float> h_host((size_t) n_block * D_hc);
-            std::vector<float> row_f32(D);
-            std::vector<float> pre_host((size_t) n_block * HC, 0.0f);
-            for (uint32_t i = 0; i < n_block; ++i) {
-                const int32_t tok = (i == 0u) ? anchor_tok : hp_.mask_token_id;
-                if (tok < 0 || (uint32_t) tok >= vocab_size_) { err = "Dspark: token out of range"; return false; }
-                own::cpu::traits::to_float(tok_embd_type_,
-                                           tok_embd_host_ + (size_t) tok * tok_embd_row_bytes_,
-                                           row_f32.data(), (int64_t) D);
-                for (uint32_t c = 0; c < HC; ++c) {
-                    std::memcpy(h_host.data() + (size_t) i * D_hc + (size_t) c * D, row_f32.data(), D * sizeof(float));
-                }
-                pre_host[(size_t) i * HC + 0u] = 1.0f;
-            }
-            q_->memcpy(dev_H_, h_host.data(), h_host.size() * sizeof(float));
-            q_->memcpy(dev_pre_prev_, pre_host.data(), pre_host.size() * sizeof(float));
-            q_->memcpy(dev_prev_tok_, &anchor_tok, sizeof(int32_t));
-            q_->wait();  // ensure host buffers stay alive until DMA completes
-        }
-
-        // 2. Run 3 Single-Pass mHC DSV4.1 layers (non-causal block_uniform SWA + 128-Exp/Top-3 MXFP4 MoE).
-        auto run_t_mm = [&](const std::string& name, const float* X, float* Y, uint32_t T,
-                            uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) -> bool {
-            const DevTensor* dt = find_t(name);
-            if (!dt) { err = "Dspark: missing tensor " + name; return false; }
-            const size_t rb = (size_t) dspark_row_bytes(dt->ggml_type, K);
-            launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, xs, ys, acc, nullptr, false);
-            return true;
-        };
-
-        for (uint32_t il = 0; il < hp_.n_layers; ++il) {
-            const std::string pfx = "blk." + std::to_string(il) + ".";
-
-            // (A) Attention sub-layer: lagged collapse + mHC mix + norm
-            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, n_block, HC, D);
-            {
-                const DevTensor* fn = find_t(pfx + "hc_attn_fn.weight");
-                const DevTensor* bs = find_t(pfx + "hc_attn_base.weight");
-                const DevTensor* sc = find_t(pfx + "hc_attn_scale.weight");
-                const DevTensor* an = find_t(pfx + "attn_norm.weight");
-                if (!fn || !bs || !sc || !an) { err = "Dspark: missing attn mHC/norm"; return false; }
-                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
-                                       reinterpret_cast<const float*>(bs->ptr),
-                                       reinterpret_cast<const float*>(sc->ptr),
-                                       dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
-                                       n_block, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
-                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(an->ptr),
-                                     dev_h_norm_, n_block, D, hp_.rms_eps);
-            }
-
-            // Q_a -> Q_a_norm -> Q_b -> tail RoPE (base=10000)
-            {
-                const DevTensor* qan = find_t(pfx + "attn_q_a_norm.weight");
-                if (!qan) { err = "Dspark: missing attn_q_a_norm"; return false; }
-                if (!run_t_mm(pfx + "attn_q_a.weight", dev_h_norm_, dev_qa_norm_, n_block,
-                              hp_.q_lora_rank, D, D, hp_.q_lora_rank, false)) return false;
-                launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(qan->ptr),
-                                     dev_qa_norm_, n_block, hp_.q_lora_rank, hp_.rms_eps);
-                if (!run_t_mm(pfx + "attn_q_b.weight", dev_qa_norm_, dev_q_buf_, n_block,
-                              hp_.n_head * hp_.d_kv, hp_.q_lora_rank, hp_.q_lora_rank, hp_.n_head * hp_.d_kv, false))
-                    return false;
-                launch_tail_rope(*q_, dev_q_buf_, dev_inv_freq_, n_block, hp_.n_head, hp_.d_kv, hp_.rope_dim,
-                                 pos0, 1, false);
-            }
-
-            // Block KV -> kv_norm -> tail RoPE (NOT committed to swa_rings_!)
-            {
-                const DevTensor* kvn = find_t(pfx + "attn_kv_a_norm.weight");
-                if (!kvn) { err = "Dspark: missing attn_kv_a_norm"; return false; }
-                if (!run_t_mm(pfx + "attn_kv.weight", dev_h_norm_, dev_swa_chunk_, n_block,
-                              hp_.d_kv, D, D, hp_.d_kv, false)) return false;
-                launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(kvn->ptr),
-                                     dev_swa_chunk_, n_block, hp_.d_kv, hp_.rms_eps);
-                launch_tail_rope(*q_, dev_swa_chunk_, dev_inv_freq_, n_block, 1u, hp_.d_kv, hp_.rope_dim,
-                                 pos0, 1, false);
-            }
-
-            // Non-causal block_uniform Attention + Fused Tail-64d De-RoPE
-            {
-                const DevTensor* sinks = find_t(pfx + "attn_sinks.weight");
-                const float* sp = sinks ? reinterpret_cast<const float*>(sinks->ptr) : nullptr;
-                launch_csa2_gqa_attn_derope(*q_, dev_q_buf_, swa_rings_[il], dev_swa_chunk_,
-                                            nullptr, nullptr, nullptr, sp, dev_inv_freq_, dev_o_buf_,
-                                            n_block, hp_.n_head, hp_.swa_window, 0u, hp_.rope_dim,
-                                            pos0, /*use_global_kv=*/false, /*block_uniform=*/true);
-            }
-
-            // 8-Group Output LoRA (wo_a -> wo_b)
-            {
-                const DevTensor* woa = find_t(pfx + "attn_output_a.weight");
-                if (!woa) { err = "Dspark: missing attn_output_a"; return false; }
-                const uint32_t g_in = (hp_.n_head / hp_.o_group_count) * hp_.d_kv;
-                const uint32_t g_out = hp_.o_lora_rank;
-                const uint32_t oa_dim = hp_.o_group_count * g_out;
-                const size_t woa_rb = (size_t) dspark_row_bytes(woa->ggml_type, g_in);
-                const size_t woa_grp_bytes = (size_t) g_out * woa_rb;
-                for (uint32_t g = 0; g < hp_.o_group_count; ++g) {
-                    launch_pack_strided(*q_, dev_o_buf_, dev_grp_in_, n_block, g_in, hp_.n_head * hp_.d_kv, g * g_in);
-                    launch_ds4_matmul(*q_, woa->ptr + (size_t) g * woa_grp_bytes, woa_rb, woa->ggml_type,
-                                      dev_grp_in_, dev_grp_out_, n_block, g_out, g_in, g_in, g_out, false, nullptr, false);
-                    launch_unpack_strided(*q_, dev_grp_out_, dev_oa_buf_, n_block, g_out, oa_dim, g * g_out);
-                }
-                if (!run_t_mm(pfx + "attn_output_b.weight", dev_oa_buf_, dev_sub_out_, n_block,
-                              D, oa_dim, oa_dim, D, false)) return false;
-            }
-
-            launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, n_block, D);
-            q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) n_block * HC * sizeof(float));
-
-            // (B) FFN sub-layer: mHC collapse + mix + norm
-            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, n_block, HC, D);
-            {
-                const DevTensor* fn = find_t(pfx + "hc_ffn_fn.weight");
-                const DevTensor* bs = find_t(pfx + "hc_ffn_base.weight");
-                const DevTensor* sc = find_t(pfx + "hc_ffn_scale.weight");
-                const DevTensor* fnw = find_t(pfx + "ffn_norm.weight");
-                if (!fn || !bs || !sc || !fnw) { err = "Dspark: missing ffn mHC/norm"; return false; }
-                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
-                                       reinterpret_cast<const float*>(bs->ptr),
-                                       reinterpret_cast<const float*>(sc->ptr),
-                                       dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
-                                       n_block, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
-                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(fnw->ptr),
-                                     dev_h_norm_, n_block, D, hp_.rms_eps);
-            }
-
-            // Shared Expert (Q8_0) -> dev_sub_out_
-            if (!run_t_mm(pfx + "ffn_gate_shexp.weight", dev_h_norm_, dev_exp_gate_, n_block, d_ff, D, D, d_ff, false) ||
-                !run_t_mm(pfx + "ffn_up_shexp.weight", dev_h_norm_, dev_exp_up_, n_block, d_ff, D, D, d_ff, false))
-                return false;
-            launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) n_block * d_ff, hp_.swiglu_clamp);
-            if (!run_t_mm(pfx + "ffn_down_shexp.weight", dev_exp_gate_, dev_sub_out_, n_block, D, d_ff, d_ff, D, false))
-                return false;
-
-            // Router (sqrt(softplus) Top-3 / 128) + MXFP4 Routed Experts (all VRAM-resident!)
-            {
-                const DevTensor* bias = find_t(pfx + "exp_probs_b.bias");
-                const DevTensor* g_exps = find_t(pfx + "ffn_gate_exps.weight");
-                const DevTensor* u_exps = find_t(pfx + "ffn_up_exps.weight");
-                const DevTensor* d_exps = find_t(pfx + "ffn_down_exps.weight");
-                if (!bias || !g_exps || !u_exps || !d_exps) { err = "Dspark: missing MoE weights"; return false; }
-                if (!run_t_mm(pfx + "ffn_gate_inp.weight", dev_h_norm_, dev_router_logits_, n_block,
-                              hp_.n_expert, D, D, hp_.n_expert, false)) return false;
-                launch_router_sqrt_softplus_topk(*q_, dev_router_logits_, reinterpret_cast<const float*>(bias->ptr),
-                                                 nullptr, dev_router_ids_, dev_router_wts_,
-                                                 n_block, hp_.n_expert, hp_.expert_used, hp_.expert_weights_scale);
-
-                std::vector<int32_t> h_rids((size_t) n_block * hp_.expert_used);
-                std::vector<float> h_rwts((size_t) n_block * hp_.expert_used);
-                q_->memcpy(h_rids.data(), dev_router_ids_, h_rids.size() * sizeof(int32_t));
-                q_->memcpy(h_rwts.data(), dev_router_wts_, h_rwts.size() * sizeof(float));
-                q_->wait();
-
-                // Deduplicate active experts across the block (typically 4..9 unique experts out of 128).
-                struct Grp { int32_t e = 0; int32_t tids[8]{}; float twts[8]{}; uint32_t nt = 0; };
-                std::vector<Grp> grps;
-                grps.reserve(n_block * hp_.expert_used);
-                for (uint32_t i = 0; i < n_block; ++i) {
-                    for (uint32_t k = 0; k < hp_.expert_used; ++k) {
-                        const int32_t e = h_rids[(size_t) i * hp_.expert_used + k];
-                        const float w = h_rwts[(size_t) i * hp_.expert_used + k];
-                        size_t found = grps.size();
-                        for (size_t gi = 0; gi < grps.size(); ++gi) {
-                            if (grps[gi].e == e) { found = gi; break; }
-                        }
-                        if (found == grps.size()) {
-                            Grp g{}; g.e = e; grps.push_back(g);
-                        }
-                        if (grps[found].nt < 8u) {
-                            grps[found].tids[grps[found].nt] = (int32_t) i;
-                            grps[found].twts[grps[found].nt] = w;
-                            ++grps[found].nt;
-                        }
-                    }
-                }
-
-                const size_t g_rb = (size_t) dspark_row_bytes(g_exps->ggml_type, D);
-                const size_t u_rb = (size_t) dspark_row_bytes(u_exps->ggml_type, D);
-                const size_t d_rb = (size_t) dspark_row_bytes(d_exps->ggml_type, d_ff);
-                const size_t g_eb = (size_t) d_ff * g_rb;
-                const size_t u_eb = (size_t) d_ff * u_rb;
-                const size_t d_eb = (size_t) D * d_rb;
-
-                for (const auto& grp : grps) {
-                    const uint8_t* wg = g_exps->ptr + (size_t) grp.e * g_eb;
-                    const uint8_t* wu = u_exps->ptr + (size_t) grp.e * u_eb;
-                    const uint8_t* wd = d_exps->ptr + (size_t) grp.e * d_eb;
-                    if (grp.nt == 1u) {
-                        const uint32_t tid = (uint32_t) grp.tids[0];
-                        const float* xin = dev_h_norm_ + (size_t) tid * D;
-                        launch_ds4_matmul(*q_, wg, g_rb, g_exps->ggml_type, xin, dev_exp_gate_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
-                        launch_ds4_matmul(*q_, wu, u_rb, u_exps->ggml_type, xin, dev_exp_up_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
-                        launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, d_ff, hp_.swiglu_clamp);
-                        launch_ds4_matmul(*q_, wd, d_rb, d_exps->ggml_type, dev_exp_gate_, dev_exp_out_, 1u, D, d_ff, d_ff, D, false, nullptr, false);
-                        launch_add_inplace(*q_, dev_sub_out_ + (size_t) tid * D, dev_exp_out_, D, grp.twts[0]);
-                    } else {
-                        q_->memcpy(dev_exp_tok_ids_, grp.tids, grp.nt * sizeof(int32_t));
-                        q_->memcpy(dev_exp_tok_wts_, grp.twts, grp.nt * sizeof(float));
-                        launch_gather_rows(*q_, dev_h_norm_, dev_exp_tok_ids_, dev_exp_x_, grp.nt, D);
-                        launch_ds4_matmul(*q_, wg, g_rb, g_exps->ggml_type, dev_exp_x_, dev_exp_gate_, grp.nt, d_ff, D, D, d_ff, false, nullptr, false);
-                        launch_ds4_matmul(*q_, wu, u_rb, u_exps->ggml_type, dev_exp_x_, dev_exp_up_, grp.nt, d_ff, D, D, d_ff, false, nullptr, false);
-                        launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) grp.nt * d_ff, hp_.swiglu_clamp);
-                        launch_ds4_matmul(*q_, wd, d_rb, d_exps->ggml_type, dev_exp_gate_, dev_exp_out_, grp.nt, D, d_ff, d_ff, D, false, nullptr, false);
-                        launch_scatter_add_weighted(*q_, dev_exp_out_, dev_exp_tok_ids_, dev_exp_tok_wts_, dev_sub_out_, grp.nt, D);
-                    }
-                }
-                if (n_block > 1u) q_->wait();  // ensure grp stack arrays outlive DMA
-            }
-
-            launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, n_block, D);
-            q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) n_block * HC * sizeof(float));
-        }
-
-        // 3. Terminal Collapse with last FFN pre_prev (NO hc_head!).
-        //    `dev_conf_inp_` = UN-NORMED collapsed hidden state (`dspark.cpp:876-877`).
-        launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_conf_inp_, n_block, HC, D);
-        {
-            const DevTensor* onw = find_t("output_norm.weight");
-            if (!onw) { err = "Dspark: missing output_norm.weight"; return false; }
-            launch_rms_norm_rows(*q_, dev_conf_inp_, reinterpret_cast<const float*>(onw->ptr),
-                                 dev_x_in_, n_block, D, hp_.rms_eps);
-            // Shared target LM head (`output.weight`) -> base_logits [n_block, vocab_size_]
-            launch_ds4_matmul(*q_, output_dev_, output_row_bytes_, output_type_, dev_x_in_, dev_base_logits_,
-                              n_block, vocab_size_, D, D, vocab_size_, false, nullptr, false);
-        }
 
         // 4. Sequential Markov + Confidence chain on GPU (single D2H sync at end: 40 B total!).
         {
@@ -919,6 +799,231 @@ public:
 
 private:
     static constexpr uint32_t kArgmaxGroups = 256u;
+
+    bool run_dspark_backbone(int32_t anchor_tok, int32_t pos0, uint32_t n_block, std::string& err) {
+        using namespace archi_own::ds4_sycl;
+        const uint32_t D = hp_.d_model;
+        const uint32_t HC = hp_.hc_count;
+        const uint32_t D_hc = D * HC;
+        const uint32_t d_ff = hp_.d_ff;
+
+        // 1. Embed block tokens [anchor_tok, mask_token_id, ..., mask_token_id] -> 4-stream H + copy-0 pre_prev.
+        {
+            std::vector<float> h_host((size_t) n_block * D_hc);
+            std::vector<float> row_f32(D);
+            std::vector<float> pre_host((size_t) n_block * HC, 0.0f);
+            for (uint32_t i = 0; i < n_block; ++i) {
+                const int32_t tok = (i == 0u) ? anchor_tok : hp_.mask_token_id;
+                if (tok < 0 || (uint32_t) tok >= vocab_size_) { err = "Dspark: token out of range"; return false; }
+                own::cpu::traits::to_float(tok_embd_type_,
+                                           tok_embd_host_ + (size_t) tok * tok_embd_row_bytes_,
+                                           row_f32.data(), (int64_t) D);
+                for (uint32_t c = 0; c < HC; ++c) {
+                    std::memcpy(h_host.data() + (size_t) i * D_hc + (size_t) c * D, row_f32.data(), D * sizeof(float));
+                }
+                pre_host[(size_t) i * HC + 0u] = 1.0f;
+            }
+            q_->memcpy(dev_H_, h_host.data(), h_host.size() * sizeof(float));
+            q_->memcpy(dev_pre_prev_, pre_host.data(), pre_host.size() * sizeof(float));
+            q_->memcpy(dev_prev_tok_, &anchor_tok, sizeof(int32_t));
+            q_->wait();  // ensure host buffers stay alive until DMA completes
+        }
+
+        // 2. Run 3 Single-Pass mHC DSV4.1 layers (non-causal block_uniform SWA + 128-Exp/Top-3 MXFP4 MoE).
+        auto run_t_mm = [&](const std::string& name, const float* X, float* Y, uint32_t T,
+                            uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) -> bool {
+            const DevTensor* dt = find_t(name);
+            if (!dt) { err = "Dspark: missing tensor " + name; return false; }
+            const size_t rb = (size_t) dspark_row_bytes(dt->ggml_type, K);
+            launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, xs, ys, acc, nullptr, false);
+            return true;
+        };
+
+        for (uint32_t il = 0; il < hp_.n_layers; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+
+            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, n_block, HC, D);
+            {
+                const DevTensor* fn = find_t(pfx + "hc_attn_fn.weight");
+                const DevTensor* bs = find_t(pfx + "hc_attn_base.weight");
+                const DevTensor* sc = find_t(pfx + "hc_attn_scale.weight");
+                const DevTensor* an = find_t(pfx + "attn_norm.weight");
+                if (!fn || !bs || !sc || !an) { err = "Dspark: missing attn mHC/norm"; return false; }
+                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
+                                       reinterpret_cast<const float*>(bs->ptr),
+                                       reinterpret_cast<const float*>(sc->ptr),
+                                       dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
+                                       n_block, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
+                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(an->ptr),
+                                     dev_h_norm_, n_block, D, hp_.rms_eps);
+            }
+
+            {
+                const DevTensor* qan = find_t(pfx + "attn_q_a_norm.weight");
+                if (!qan) { err = "Dspark: missing attn_q_a_norm"; return false; }
+                if (!run_t_mm(pfx + "attn_q_a.weight", dev_h_norm_, dev_qa_norm_, n_block,
+                              hp_.q_lora_rank, D, D, hp_.q_lora_rank, false)) return false;
+                launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(qan->ptr),
+                                     dev_qa_norm_, n_block, hp_.q_lora_rank, hp_.rms_eps);
+                if (!run_t_mm(pfx + "attn_q_b.weight", dev_qa_norm_, dev_q_buf_, n_block,
+                              hp_.n_head * hp_.d_kv, hp_.q_lora_rank, hp_.q_lora_rank, hp_.n_head * hp_.d_kv, false))
+                    return false;
+                launch_tail_rope(*q_, dev_q_buf_, dev_inv_freq_, n_block, hp_.n_head, hp_.d_kv, hp_.rope_dim,
+                                 pos0, 1, false);
+            }
+
+            {
+                const DevTensor* kvn = find_t(pfx + "attn_kv_a_norm.weight");
+                if (!kvn) { err = "Dspark: missing attn_kv_a_norm"; return false; }
+                if (!run_t_mm(pfx + "attn_kv.weight", dev_h_norm_, dev_swa_chunk_, n_block,
+                              hp_.d_kv, D, D, hp_.d_kv, false)) return false;
+                launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(kvn->ptr),
+                                     dev_swa_chunk_, n_block, hp_.d_kv, hp_.rms_eps);
+                launch_tail_rope(*q_, dev_swa_chunk_, dev_inv_freq_, n_block, 1u, hp_.d_kv, hp_.rope_dim,
+                                 pos0, 1, false);
+            }
+
+            {
+                const DevTensor* sinks = find_t(pfx + "attn_sinks.weight");
+                const float* sp = sinks ? reinterpret_cast<const float*>(sinks->ptr) : nullptr;
+                launch_csa2_gqa_attn_derope(*q_, dev_q_buf_, swa_rings_[il], dev_swa_chunk_,
+                                            nullptr, nullptr, nullptr, sp, dev_inv_freq_, dev_o_buf_,
+                                            n_block, hp_.n_head, hp_.swa_window, 0u, hp_.rope_dim,
+                                            pos0, /*use_global_kv=*/false, /*block_uniform=*/true);
+            }
+
+            {
+                const DevTensor* woa = find_t(pfx + "attn_output_a.weight");
+                if (!woa) { err = "Dspark: missing attn_output_a"; return false; }
+                const uint32_t g_in = (hp_.n_head / hp_.o_group_count) * hp_.d_kv;
+                const uint32_t g_out = hp_.o_lora_rank;
+                const uint32_t oa_dim = hp_.o_group_count * g_out;
+                const size_t woa_rb = (size_t) dspark_row_bytes(woa->ggml_type, g_in);
+                const size_t woa_grp_bytes = (size_t) g_out * woa_rb;
+                for (uint32_t g = 0; g < hp_.o_group_count; ++g) {
+                    launch_pack_strided(*q_, dev_o_buf_, dev_grp_in_, n_block, g_in, hp_.n_head * hp_.d_kv, g * g_in);
+                    launch_ds4_matmul(*q_, woa->ptr + (size_t) g * woa_grp_bytes, woa_rb, woa->ggml_type,
+                                      dev_grp_in_, dev_grp_out_, n_block, g_out, g_in, g_in, g_out, false, nullptr, false);
+                    launch_unpack_strided(*q_, dev_grp_out_, dev_oa_buf_, n_block, g_out, oa_dim, g * g_out);
+                }
+                if (!run_t_mm(pfx + "attn_output_b.weight", dev_oa_buf_, dev_sub_out_, n_block,
+                              D, oa_dim, oa_dim, D, false)) return false;
+            }
+
+            launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, n_block, D);
+            q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) n_block * HC * sizeof(float));
+
+            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, n_block, HC, D);
+            {
+                const DevTensor* fn = find_t(pfx + "hc_ffn_fn.weight");
+                const DevTensor* bs = find_t(pfx + "hc_ffn_base.weight");
+                const DevTensor* sc = find_t(pfx + "hc_ffn_scale.weight");
+                const DevTensor* fnw = find_t(pfx + "ffn_norm.weight");
+                if (!fn || !bs || !sc || !fnw) { err = "Dspark: missing ffn mHC/norm"; return false; }
+                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
+                                       reinterpret_cast<const float*>(bs->ptr),
+                                       reinterpret_cast<const float*>(sc->ptr),
+                                       dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
+                                       n_block, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
+                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(fnw->ptr),
+                                     dev_h_norm_, n_block, D, hp_.rms_eps);
+            }
+
+            if (!run_t_mm(pfx + "ffn_gate_shexp.weight", dev_h_norm_, dev_exp_gate_, n_block, d_ff, D, D, d_ff, false) ||
+                !run_t_mm(pfx + "ffn_up_shexp.weight", dev_h_norm_, dev_exp_up_, n_block, d_ff, D, D, d_ff, false))
+                return false;
+            launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) n_block * d_ff, hp_.swiglu_clamp);
+            if (!run_t_mm(pfx + "ffn_down_shexp.weight", dev_exp_gate_, dev_sub_out_, n_block, D, d_ff, d_ff, D, false))
+                return false;
+
+            {
+                const DevTensor* bias = find_t(pfx + "exp_probs_b.bias");
+                const DevTensor* g_exps = find_t(pfx + "ffn_gate_exps.weight");
+                const DevTensor* u_exps = find_t(pfx + "ffn_up_exps.weight");
+                const DevTensor* d_exps = find_t(pfx + "ffn_down_exps.weight");
+                if (!bias || !g_exps || !u_exps || !d_exps) { err = "Dspark: missing MoE weights"; return false; }
+                if (!run_t_mm(pfx + "ffn_gate_inp.weight", dev_h_norm_, dev_router_logits_, n_block,
+                              hp_.n_expert, D, D, hp_.n_expert, false)) return false;
+                launch_router_sqrt_softplus_topk(*q_, dev_router_logits_, reinterpret_cast<const float*>(bias->ptr),
+                                                 nullptr, dev_router_ids_, dev_router_wts_,
+                                                 n_block, hp_.n_expert, hp_.expert_used, hp_.expert_weights_scale);
+
+                std::vector<int32_t> h_rids((size_t) n_block * hp_.expert_used);
+                std::vector<float> h_rwts((size_t) n_block * hp_.expert_used);
+                q_->memcpy(h_rids.data(), dev_router_ids_, h_rids.size() * sizeof(int32_t));
+                q_->memcpy(h_rwts.data(), dev_router_wts_, h_rwts.size() * sizeof(float));
+                q_->wait();
+
+                struct Grp { int32_t e = 0; int32_t tids[8]{}; float twts[8]{}; uint32_t nt = 0; };
+                std::vector<Grp> grps;
+                grps.reserve(n_block * hp_.expert_used);
+                for (uint32_t i = 0; i < n_block; ++i) {
+                    for (uint32_t k = 0; k < hp_.expert_used; ++k) {
+                        const int32_t e = h_rids[(size_t) i * hp_.expert_used + k];
+                        const float w = h_rwts[(size_t) i * hp_.expert_used + k];
+                        size_t found = grps.size();
+                        for (size_t gi = 0; gi < grps.size(); ++gi) {
+                            if (grps[gi].e == e) { found = gi; break; }
+                        }
+                        if (found == grps.size()) {
+                            Grp g{}; g.e = e; grps.push_back(g);
+                        }
+                        if (grps[found].nt < 8u) {
+                            grps[found].tids[grps[found].nt] = (int32_t) i;
+                            grps[found].twts[grps[found].nt] = w;
+                            ++grps[found].nt;
+                        }
+                    }
+                }
+
+                const size_t g_rb = (size_t) dspark_row_bytes(g_exps->ggml_type, D);
+                const size_t u_rb = (size_t) dspark_row_bytes(u_exps->ggml_type, D);
+                const size_t d_rb = (size_t) dspark_row_bytes(d_exps->ggml_type, d_ff);
+                const size_t g_eb = (size_t) d_ff * g_rb;
+                const size_t u_eb = (size_t) d_ff * u_rb;
+                const size_t d_eb = (size_t) D * d_rb;
+
+                for (const auto& grp : grps) {
+                    const uint8_t* wg = g_exps->ptr + (size_t) grp.e * g_eb;
+                    const uint8_t* wu = u_exps->ptr + (size_t) grp.e * u_eb;
+                    const uint8_t* wd = d_exps->ptr + (size_t) grp.e * d_eb;
+                    if (grp.nt == 1u) {
+                        const uint32_t tid = (uint32_t) grp.tids[0];
+                        const float* xin = dev_h_norm_ + (size_t) tid * D;
+                        launch_ds4_matmul(*q_, wg, g_rb, g_exps->ggml_type, xin, dev_exp_gate_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
+                        launch_ds4_matmul(*q_, wu, u_rb, u_exps->ggml_type, xin, dev_exp_up_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
+                        launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, d_ff, hp_.swiglu_clamp);
+                        launch_ds4_matmul(*q_, wd, d_rb, d_exps->ggml_type, dev_exp_gate_, dev_exp_out_, 1u, D, d_ff, d_ff, D, false, nullptr, false);
+                        launch_add_inplace(*q_, dev_sub_out_ + (size_t) tid * D, dev_exp_out_, D, grp.twts[0]);
+                    } else {
+                        q_->memcpy(dev_exp_tok_ids_, grp.tids, grp.nt * sizeof(int32_t));
+                        q_->memcpy(dev_exp_tok_wts_, grp.twts, grp.nt * sizeof(float));
+                        launch_gather_rows(*q_, dev_h_norm_, dev_exp_tok_ids_, dev_exp_x_, grp.nt, D);
+                        launch_ds4_matmul(*q_, wg, g_rb, g_exps->ggml_type, dev_exp_x_, dev_exp_gate_, grp.nt, d_ff, D, D, d_ff, false, nullptr, false);
+                        launch_ds4_matmul(*q_, wu, u_rb, u_exps->ggml_type, dev_exp_x_, dev_exp_up_, grp.nt, d_ff, D, D, d_ff, false, nullptr, false);
+                        launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) grp.nt * d_ff, hp_.swiglu_clamp);
+                        launch_ds4_matmul(*q_, wd, d_rb, d_exps->ggml_type, dev_exp_gate_, dev_exp_out_, grp.nt, D, d_ff, d_ff, D, false, nullptr, false);
+                        launch_scatter_add_weighted(*q_, dev_exp_out_, dev_exp_tok_ids_, dev_exp_tok_wts_, dev_sub_out_, grp.nt, D);
+                    }
+                }
+                if (n_block > 1u) q_->wait();
+            }
+
+            launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, n_block, D);
+            q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) n_block * HC * sizeof(float));
+        }
+
+        launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_conf_inp_, n_block, HC, D);
+        {
+            const DevTensor* onw = find_t("output_norm.weight");
+            if (!onw) { err = "Dspark: missing output_norm.weight"; return false; }
+            launch_rms_norm_rows(*q_, dev_conf_inp_, reinterpret_cast<const float*>(onw->ptr),
+                                 dev_x_in_, n_block, D, hp_.rms_eps);
+            launch_ds4_matmul(*q_, output_dev_, output_row_bytes_, output_type_, dev_x_in_, dev_base_logits_,
+                              n_block, vocab_size_, D, D, vocab_size_, false, nullptr, false);
+        }
+        return true;
+    }
 
     const DevTensor* find_t(const std::string& name) const noexcept {
         auto it = tensors_.find(name);
@@ -1124,6 +1229,7 @@ private:
     float* dev_arg_vals_ = nullptr;
     int32_t* dev_arg_ids_ = nullptr;
     float* dev_debug_logits_ = nullptr;
+    float* h_pin_draft_logits_ = nullptr;
 };
 
 }  // namespace archi_own::ds4_dspark

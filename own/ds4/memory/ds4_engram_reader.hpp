@@ -43,6 +43,9 @@ namespace archi_own::ds4_io {
 inline constexpr uint64_t kDs4EngramDefaultTableOffset = 192ull;
 inline constexpr uint64_t kDs4EngramDefaultRows = 768022850ull;
 inline constexpr uint32_t kDs4EngramDefaultRowBytes = 176u;  // Q5_K 256 elements = 176 B
+inline constexpr uint32_t kDs4EngramMxfp8RowBytes = 264u;    // MXFP8: 256 B F8_E4M3FN + 8 B UE8M0 = 264 B
+inline constexpr uint32_t kDs4EngramMxfp8SlotStride = 272u;  // 16 B-aligned GPU pinned slot stride
+inline constexpr uint64_t kDs4EngramMxfp8HeaderBytes = 4096ull;
 inline constexpr uint32_t kDs4EngramHeads = 48u;             // 2 layers (L01, L14) x 3 ngrams (2,3,4) x 8 heads
 inline constexpr uint32_t kDs4EngramLayers = 2u;
 inline constexpr uint32_t kDs4EngramMaxNgram = 4u;
@@ -50,7 +53,14 @@ inline constexpr uint32_t kDs4EngramHeadsPerNgram = 8u;
 inline constexpr uint32_t kDs4EngramDefaultMaxQd = 64u;
 inline constexpr uint64_t kDs4EngramDefaultCacheBytes = 2048ull << 20;  // 2,048 MiB
 
+enum class Ds4EngramFormat : uint8_t {
+    Auto = 0,
+    Q5_K = 1,   // 176 B/row (GGUF table_offset=192)
+    MXFP8 = 2,  // 264 B/row ([256 B F8_E4M3FN + 8 B UE8M0], DS4ENGM8 header table_offset=4096 or raw)
+};
+
 struct Ds4EngramConfig {
+    Ds4EngramFormat format = Ds4EngramFormat::Auto;
     uint64_t table_offset = kDs4EngramDefaultTableOffset;
     uint64_t n_rows = kDs4EngramDefaultRows;
     uint32_t row_bytes = kDs4EngramDefaultRowBytes;
@@ -270,9 +280,67 @@ public:
         return true;
     }
 
+    /// Auto-detect Q5_K (176 B/row) vs MXFP8 (264 B/row) from magic header ("DS4ENGM8" / "GGUF") or file size.
+    static bool detect_file_format(const std::string& path, Ds4EngramConfig& cfg, std::string& err) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) {
+            err = "Ds4EngramReader: cannot probe " + path;
+            return false;
+        }
+        const uint64_t fsz = (uint64_t) f.tellg();
+        f.seekg(0, std::ios::beg);
+        uint8_t hdr[64]{};
+        const size_t nread = (size_t) (std::min<uint64_t>)(fsz, sizeof(hdr));
+        if (nread > 0u) f.read(reinterpret_cast<char*>(hdr), (std::streamsize) nread);
+
+        if (nread >= 60u && std::memcmp(hdr, "DS4ENGM8", 8) == 0) {
+            uint32_t ver = 0, rb = 0, dim = 0, gs = 0;
+            uint64_t toff = 0, n1 = 0, n14 = 0, ntot = 0;
+            std::memcpy(&ver, hdr + 8, 4);
+            std::memcpy(&rb, hdr + 12, 4);
+            std::memcpy(&dim, hdr + 16, 4);
+            std::memcpy(&gs, hdr + 20, 4);
+            std::memcpy(&toff, hdr + 24, 8);
+            std::memcpy(&n1, hdr + 32, 8);
+            std::memcpy(&n14, hdr + 40, 8);
+            std::memcpy(&ntot, hdr + 48, 8);
+            if (ver != 1u || rb != kDs4EngramMxfp8RowBytes || dim != 256u || gs != 32u || ntot == 0ull) {
+                err = "Ds4EngramReader: invalid DS4ENGM8 header";
+                return false;
+            }
+            cfg.format = Ds4EngramFormat::MXFP8;
+            cfg.row_bytes = rb;
+            cfg.table_offset = toff;
+            cfg.n_rows = ntot;
+            return true;
+        }
+        if (nread >= 4u && std::memcmp(hdr, "GGUF", 4) == 0) {
+            cfg.format = Ds4EngramFormat::Q5_K;
+            if (cfg.row_bytes == 0u) cfg.row_bytes = kDs4EngramDefaultRowBytes;
+            return true;
+        }
+        // Fallback by exact file size (for headerless raw MXFP8 or raw Q5_K synthetic tests)
+        if (cfg.format == Ds4EngramFormat::Auto) {
+            if (cfg.n_rows > 0ull && fsz == cfg.n_rows * (uint64_t) kDs4EngramMxfp8RowBytes) {
+                cfg.format = Ds4EngramFormat::MXFP8;
+                cfg.row_bytes = kDs4EngramMxfp8RowBytes;
+                cfg.table_offset = 0ull;
+            } else if (cfg.n_rows > 0ull && fsz == cfg.table_offset + cfg.n_rows * (uint64_t) kDs4EngramMxfp8RowBytes) {
+                cfg.format = Ds4EngramFormat::MXFP8;
+                cfg.row_bytes = kDs4EngramMxfp8RowBytes;
+            } else {
+                cfg.format = (cfg.row_bytes == kDs4EngramMxfp8RowBytes) ? Ds4EngramFormat::MXFP8 : Ds4EngramFormat::Q5_K;
+            }
+        }
+        return true;
+    }
+
     bool open(const std::string& engram_gguf_path, const Ds4EngramConfig& cfg, std::string& err) {
         close();
         cfg_ = cfg;
+        if (cfg_.format == Ds4EngramFormat::Auto) {
+            if (!detect_file_format(engram_gguf_path, cfg_, err)) return false;
+        }
         if (cfg_.max_qd == 0 || cfg_.max_qd > 256) {
             err = "Ds4EngramReader: max_qd must be 1..256";
             return false;
@@ -396,6 +464,11 @@ public:
     uint64_t cache_used_rows() const noexcept { return cache_.used_rows(); }
     size_t cache_allocated_bytes() const noexcept { return cache_.allocated_bytes(); }
     const Ds4EngramConfig& config() const noexcept { return cfg_; }
+    Ds4EngramFormat format() const noexcept { return cfg_.format; }
+    bool is_mxfp8() const noexcept { return cfg_.format == Ds4EngramFormat::MXFP8; }
+    uint32_t gpu_slot_stride() const noexcept {
+        return is_mxfp8() ? kDs4EngramMxfp8SlotStride : cfg_.row_bytes;
+    }
 
     /// Compressed representation of pad_token_id (P0-2: token_map[pad_token_id], falling back to raw pad_token_id only
     /// when token_map is empty or out of bounds).
@@ -538,9 +611,11 @@ public:
         }
     }
 
-    /// Issue async Direct I/O reads for `n_rows` row IDs (writing raw Q5_K bytes into `out_raw[i * row_bytes]`).
-    uint64_t issue_rows_async(const uint32_t* row_ids, size_t n_rows, uint8_t* out_raw) {
+    /// Issue async Direct I/O reads for `n_rows` row IDs (writing raw Q5_K or MXFP8 bytes into
+    /// `out_raw[i * out_stride]`, where `out_stride == 0` defaults to `cfg_.row_bytes`, e.g. 272 B for MXFP8).
+    uint64_t issue_rows_async(const uint32_t* row_ids, size_t n_rows, uint8_t* out_raw, uint32_t out_row_stride = 0u) {
         if (!open_ || (n_rows > 0 && (row_ids == nullptr || out_raw == nullptr))) return 0;
+        const uint32_t stride = (out_row_stride >= cfg_.row_bytes) ? out_row_stride : cfg_.row_bytes;
         std::lock_guard<std::mutex> lk(mu_);
         const uint64_t tid = next_ticket_++;
         if (next_ticket_ == 0) next_ticket_ = 1;
@@ -552,10 +627,10 @@ public:
         std::vector<std::pair<uint32_t, uint8_t*>> misses;
         misses.reserve(n_rows);
         for (size_t i = 0; i < n_rows; ++i) {
-            uint8_t* dst = out_raw + i * cfg_.row_bytes;
+            uint8_t* dst = out_raw + i * (size_t) stride;
             const uint32_t rid = row_ids[i];
             if (rid >= cfg_.n_rows) {
-                std::memset(dst, 0, cfg_.row_bytes);
+                std::memset(dst, 0, stride);
                 continue;
             }
             if (cache_.lookup(rid, dst)) {
@@ -609,8 +684,8 @@ public:
     }
 
     bool fetch_rows_sync(const uint32_t* row_ids, size_t n_rows, uint8_t* out_raw, Ds4EngramStats* stats = nullptr,
-                         uint32_t timeout_ms = 30000) {
-        const uint64_t tid = issue_rows_async(row_ids, n_rows, out_raw);
+                         uint32_t timeout_ms = 30000, uint32_t out_row_stride = 0u) {
+        const uint64_t tid = issue_rows_async(row_ids, n_rows, out_raw, out_row_stride);
         if (tid == 0) return false;
         return collect_rows(tid, stats, timeout_ms);
     }

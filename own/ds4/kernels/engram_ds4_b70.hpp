@@ -16,6 +16,7 @@
 #include <sycl/sycl.hpp>
 #include <cstdint>
 
+#include "fp4_e2m1_common_b70.hpp"
 #include "../../kernels/iq_dequant_b70.hpp"
 
 namespace archi_own::ds4_sycl {
@@ -37,6 +38,45 @@ struct EngramDequantQ5KKernel {
         if (row >= n_rows) return;
         own::iq_dequant_b70::ToGlobal<float> out{out_f32 + (size_t) row * 256u};
         own::iq_dequant_b70::dq_q5_k(raw_q5k, (int64_t) row, out, tid);
+    }
+};
+
+/// Phase XT-1: Dequantize `n_rows` MXFP8 Engram rows ([256 B F8_E4M3FN + 8 B UE8M0 = 264 B],
+/// stored at `row_stride` bytes per row, e.g. 272 B 16B-aligned pinned slot stride) into FP32 [n_rows, 256].
+/// Uses a 256-entry Xe2 SLM LUT for F8_E4M3FN -> FP32 + UE8M0 2^(e-127) scale with 0xFF NaN -> 0.0f guard.
+/// Strict ContractionOff == 0 compliant (single multiply, bit-exact match with Python reference).
+struct EngramDequantMXFP8Kernel {
+    const uint8_t* raw_mxfp8;  // [n_rows * row_stride], row_stride >= 264 (default 272 B)
+    float* out_f32;            // [n_rows * 256]
+    uint32_t n_rows;
+    uint32_t row_stride;
+    sycl::local_accessor<float, 1> fp8_lut;  // [256]
+
+    static constexpr uint32_t kRowsPerWg = 8u;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t lid = (uint32_t) it.get_local_id(0);  // 0..255
+        fp8_lut[lid] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) lid);
+        sycl::group_barrier(it.get_group());
+
+        const uint32_t row0 = (uint32_t) it.get_group(0) * kRowsPerWg;
+        const uint32_t grp = lid >> 5;  // 0..7 (32 elements per UE8M0 scale)
+        for (uint32_t r = 0u; r < kRowsPerWg; ++r) {
+            const uint32_t row = row0 + r;
+            if (row >= n_rows) break;
+            const uint8_t* src = raw_mxfp8 + (size_t) row * (size_t) row_stride;
+            const float w_val = fp8_lut[src[lid]];
+            const uint8_t sb = src[256u + grp];
+            float res;
+            if (sb == 0u) {
+                // Avoid GPU DAZ flushing subnormal 2^-127 input: multiply by normal 0.5f then normal 2^-126.
+                res = (w_val * 0.5f) * ds4_fp4::bit_u32_to_f32(0x00800000u);
+            } else {
+                res = w_val * ds4_fp4::ue8m0_to_f32(sb);
+            }
+            out_f32[(size_t) row * 256u + lid] = res;
+        }
     }
 };
 
@@ -130,6 +170,19 @@ inline void launch_engram_dequant_q5k(sycl::queue& q, const uint8_t* raw_q5k, fl
     const size_t gs = (total + wg - 1u) / wg * wg;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs, wg), detail_engram::EngramDequantQ5KKernel{raw_q5k, out_f32, n_rows});
+    });
+}
+
+inline void launch_engram_dequant_mxfp8(sycl::queue& q, const uint8_t* raw_mxfp8, float* out_f32,
+                                        uint32_t n_rows, uint32_t row_stride = 272u) {
+    if (n_rows == 0u) return;
+    const size_t wg = 256;
+    const size_t n_wg = ((size_t) n_rows + detail_engram::EngramDequantMXFP8Kernel::kRowsPerWg - 1u) /
+                        detail_engram::EngramDequantMXFP8Kernel::kRowsPerWg;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> fp8_lut(256, h);
+        h.parallel_for(sycl::nd_range<1>(n_wg * wg, wg),
+                       detail_engram::EngramDequantMXFP8Kernel{raw_mxfp8, out_f32, n_rows, row_stride, fp8_lut});
     });
 }
 

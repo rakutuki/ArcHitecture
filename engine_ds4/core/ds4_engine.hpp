@@ -246,7 +246,10 @@ struct Ds4EngineConfig {
     std::string expert_profile_path;  // Optional STRP v1 learned profile override (empty = pack_dir/expert-profile-init.bin)
     std::string dspark_gguf_path;     // Optional DSpark (dflash) GGUF path (empty = DSpark disabled)
     int32_t l1_slots = -1;            // -1 = auto from VRAM free margin, 0 = none, >0 = explicit
-    double l2_budget_gb = 32.0;       // Host DDR5 L2 budget in GiB (RO file-mapped: 0 B Private/Pagefile Commit!)
+    double l2_budget_gb = 47.0;       // Host DDR5 L2 budget in GiB (RO file-mapped: 0 B Private/Pagefile Commit!)
+    bool enable_l2_os_headroom_clamp = true; // Clamp L2 budget against live Win32 ullAvailPhys - headroom
+    bool enable_dual_queue_dma = true;       // Phase XT-1: dedicated in-order Copy Engine queue q_copy_ + 2x VRAM stage
+    bool enable_turn_checkpoint = true;      // Phase XT-1: Turn-Boundary SWA-128 + CSA2 KV snapshot (0 ms re-prefill)
     double vram_reserve_gb = 1.2;     // Discrete GPU VRAM safety reserve in GiB (keeps >= 1.1 GiB WDDM headroom on B70)
     uint64_t engram_lru_mb = 1024u;   // Host RAM LRU cache budget for Engram Q5_K rows (MiB)
     uint32_t max_ctx = 32768u;        // Maximum KV cache context tokens
@@ -336,6 +339,13 @@ struct Ds4BenchDecodeResult {
     double prof_l3_nvme_wait_ms = 0.0;
     double prof_l3_submit_ms = 0.0;
     double prof_lm_head_ms = 0.0;
+    // Phase XT-1 Dual-Queue H2D DMA telemetry
+    bool dual_queue_dma = true;
+    uint64_t dma_h2d_banks = 0;
+    uint64_t dma_h2d_bytes = 0;
+    uint64_t dma_h2d_overlapped_banks = 0;
+    double dma_h2d_wait_ms = 0.0;
+    double dma_h2d_overlap_pct = 0.0;
     std::vector<int32_t> generated_tokens;
 };
 
@@ -358,13 +368,15 @@ public:
         try {
             sycl::device chosen = select_sycl_device();
             q_ = std::make_unique<sycl::queue>(chosen, sycl::property::queue::in_order{});
+            q_copy_ = std::make_unique<sycl::queue>(q_->get_context(), chosen, sycl::property::queue::in_order{});
             device_name_ = chosen.get_info<sycl::info::device::name>();
             device_global_mem_ = chosen.get_info<sycl::info::device::global_mem_size>();
             is_integrated_gpu_ = is_device_integrated(chosen);
             if (cfg_.verbose) {
-                std::fprintf(stderr, "[ds4-engine] SYCL device: %s (VRAM=%.2f GiB, UMA=%d, AVX512=%d)\n",
+                std::fprintf(stderr, "[ds4-engine] SYCL device: %s (VRAM=%.2f GiB, UMA=%d, AVX512=%d, DualQ=%d)\n",
                              device_name_.c_str(), (double) device_global_mem_ / (1024.0 * 1024.0 * 1024.0),
-                             is_integrated_gpu_ ? 1 : 0, archi_own::ds4_cpu::cpu_has_avx512_ds4() ? 1 : 0);
+                             is_integrated_gpu_ ? 1 : 0, archi_own::ds4_cpu::cpu_has_avx512_ds4() ? 1 : 0,
+                             cfg_.enable_dual_queue_dma ? 1 : 0);
             }
         } catch (const std::exception& ex) {
             err = std::string("Ds4Engine: SYCL queue init failed: ") + ex.what();
@@ -407,10 +419,38 @@ public:
         // 5. Decide L1 VRAM slot count within safe VRAM headroom (accounting for dense + scratch + DSpark + reserve).
         uint32_t l1_n = compute_safe_l1_slots();
 
-        // 6. Open 3-tier Ds4ArenaSource (L1 rank reservation + L2 VirtualLock DDR5 slabs + L3 Dual-NVMe).
+        // 6. Open 3-tier Ds4ArenaSource (L1 rank reservation + L2 RO file-mapped DDR5 slabs + L3 Dual-NVMe).
         Ds4ArenaConfig acfg{};
         acfg.l1_slot_count = l1_n;
-        acfg.l2_budget_bytes = (uint64_t) ((std::max)(0.0, cfg_.l2_budget_gb) * 1024.0 * 1024.0 * 1024.0);
+        uint64_t req_l2_bytes = (uint64_t) ((std::max)(0.0, cfg_.l2_budget_gb) * 1024.0 * 1024.0 * 1024.0);
+#if defined(_WIN32)
+        if (cfg_.enable_l2_os_headroom_clamp && req_l2_bytes >= (512ull << 20)) {
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (::GlobalMemoryStatusEx(&ms)) {
+                const uint64_t eng_lru_b = cfg_.engram_gguf_path.empty()
+                                               ? 0ull
+                                               : ((std::max<uint64_t>)(64ull, cfg_.engram_lru_mb) << 20);
+                // Keep >= 3.0 GiB free OS headroom above Engram LRU (safely above AD-492 Stage-1 2.5 GiB soft trigger).
+                const uint64_t os_reserve = eng_lru_b + (uint64_t) (3.0 * 1024.0 * 1024.0 * 1024.0);
+                const uint64_t avail = (uint64_t) ms.ullAvailPhys;
+                const uint64_t safe_cap = (avail > os_reserve) ? (avail - os_reserve) : 0ull;
+                if (req_l2_bytes > safe_cap) {
+                    if (cfg_.verbose) {
+                        std::fprintf(stderr,
+                                     "[ds4-engine] L2 budget clamped by OS headroom: req=%.2f GiB -> safe=%.2f GiB "
+                                     "(avail_phys=%.2f GiB, reserve=%.2f GiB)\n",
+                                     (double) req_l2_bytes / (1024.0 * 1024.0 * 1024.0),
+                                     (double) safe_cap / (1024.0 * 1024.0 * 1024.0),
+                                     (double) avail / (1024.0 * 1024.0 * 1024.0),
+                                     (double) os_reserve / (1024.0 * 1024.0 * 1024.0));
+                    }
+                    req_l2_bytes = safe_cap;
+                }
+            }
+        }
+#endif
+        acfg.l2_budget_bytes = req_l2_bytes;
         acfg.l2_slab_bytes = 128ull << 20;
         acfg.l2_load_workers = 4;
         acfg.try_virtual_lock = true;
@@ -484,6 +524,9 @@ public:
         engram_reader_.close();
         has_engram_ = false;
 
+        if (q_copy_) {
+            try { q_copy_->wait(); } catch (...) {}
+        }
         if (q_) {
             try { q_->wait(); } catch (...) {}
         }
@@ -493,6 +536,7 @@ public:
             dspark_.close();
             free_device_resources();
         }
+        clear_turn_checkpoints();
         l2_gpu_mask_.clear();
         l2_gpu_assigned_count_ = 0;
         l2_cpu_assigned_count_ = 0;
@@ -500,6 +544,7 @@ public:
         dense_dev_.clear();
         l1_dev_ptrs_.clear();
         router_counts_.clear();
+        q_copy_.reset();
         q_.reset();
     }
 
@@ -527,6 +572,8 @@ public:
     struct ServeGenResult {
         int64_t generated = 0;
         int64_t prompt_tokens = 0;
+        int64_t reused_tokens = 0;
+        bool checkpoint_hit = false;
         double prompt_ms = 0.0;
         double decode_ms = 0.0;
         std::string finish = "length"; // "stop" | "length"
@@ -537,8 +584,34 @@ public:
         int64_t l3_hits = 0;
     };
 
+    /// Clear all host-RAM Turn-Boundary SWA-128/CSA2 KV checkpoints (explicit reset / session change).
+    void clear_turn_checkpoints() noexcept {
+        for (auto& cp : turn_checkpoints_) {
+            cp.valid = false;
+            cp.pos = 0;
+            cp.tokens.clear();
+            cp.dead.clear();
+            cp.swa_rings_host.clear();
+            cp.csa2_snaps.clear();
+            cp.dspark_swa_host.clear();
+            cp.has_dspark_swa = false;
+        }
+    }
+
+    uint32_t valid_turn_checkpoint_count() const noexcept {
+        uint32_t c = 0u;
+        for (const auto& cp : turn_checkpoints_) if (cp.valid) ++c;
+        return c;
+    }
+
+    void set_turn_checkpoint(bool on) noexcept { cfg_.enable_turn_checkpoint = on; }
+    bool turn_checkpoint_enabled() const noexcept { return cfg_.enable_turn_checkpoint; }
+    void set_dual_queue_dma(bool on) noexcept { cfg_.enable_dual_queue_dma = on; }
+    bool dual_queue_dma_enabled() const noexcept { return cfg_.enable_dual_queue_dma; }
+
     /// Resident `--serve` generation driver supporting multimodal `.sve` injection, sampling, Language Guard v2,
-    /// asynchronous STOP cancellation, and lossless greedy DSpark speculative decoding.
+    /// asynchronous STOP cancellation, Phase XT-1 Turn-Boundary SWA-128 KV checkpoints, and lossless
+    /// greedy + stochastic (temperature > 0) DSpark speculative rejection sampling.
     template <class Sampler, class OnPp, class OnToken>
     bool run_serve_generation(const std::vector<int32_t>& prompt_tokens,
                               const std::vector<float>* vl_embeddings,
@@ -567,12 +640,16 @@ public:
         const bool has_vl = (vl_embeddings != nullptr && !vl_embeddings->empty());
         std::vector<uint8_t> prompt_is_dead;
         std::vector<int32_t> prompt_vl_row;
+        uint32_t vl_count = 0u;
+        uint64_t vl_hash = 0ull;
         if (has_vl) {
             if ((vl_embeddings->size() % D) != 0u) {
                 err = "Ds4Engine: vl_embeddings size not a multiple of d_model";
                 return false;
             }
             const int32_t n_vl_rows = (int32_t)(vl_embeddings->size() / D);
+            vl_count = (uint32_t) n_vl_rows;
+            vl_hash = hash_f32_bytes(vl_embeddings->data(), vl_embeddings->size());
             prompt_is_dead.assign(T, 0u);
             prompt_vl_row.assign(T, -1);
             int32_t k_vl = 0;
@@ -598,9 +675,8 @@ public:
             return false;
         };
 
-        reset_kv_state();
         l1_hits_ = l2_hits_ = l3_hits_ = 0;
-        const bool active_dspark = use_dspark_req && dspark_.is_open() && (cfg_.dspark_draft_max > 0u) && sampler.is_greedy();
+        const bool active_dspark = use_dspark_req && dspark_.is_open() && (cfg_.dspark_draft_max > 0u);
 
         struct BusyGuard {
             archi_own::eviction_guard_b70::ServeEvictionGuard<SyclDs4Ops, Ds4ArenaSource>* guard;
@@ -614,16 +690,41 @@ public:
             }
         } busy_guard(eviction_guard_.get());
 
-        // 1. Chunked prompt Prefill (with optional VL embedding injection and CED tail-128 pruning).
+        // 1. Phase XT-1 Turn-Boundary SWA-128 + CSA2 KV Checkpoint lookup & O(1) restore.
         const auto t_p0 = std::chrono::steady_clock::now();
+        size_t pos0 = 0u;
+        int cp_slot = -1;
+        if (cfg_.enable_turn_checkpoint) {
+            cp_slot = find_best_turn_checkpoint(prompt_tokens, prompt_is_dead, has_vl, vl_count, vl_hash);
+        }
+        if (cp_slot >= 0) {
+            if (!restore_turn_checkpoint(cp_slot, active_dspark)) {
+                reset_kv_state();
+                clear_turn_checkpoints();
+                pos0 = 0u;
+            } else {
+                pos0 = (size_t) cur_seq_pos_;
+                out.reused_tokens = (int64_t) pos0;
+                out.checkpoint_hit = true;
+            }
+        } else {
+            reset_kv_state();
+            clear_turn_checkpoints();
+            pos0 = 0u;
+        }
+
+        // 2. Chunked prompt Prefill (delta-only when checkpoint hit; with optional VL injection & CED tail pruning).
         const uint32_t chunk_max = (std::max)(1u, cfg_.prefill_chunk);
-        const bool do_prune = cfg_.enable_ced_prune && (T > (size_t) hp_.swa_window);
-        const size_t keep_start = do_prune ? (T - (size_t) hp_.swa_window) : 0u;
+        const bool want_pre_think_cp = cfg_.enable_turn_checkpoint && (T >= 2u) && (pos0 < T - 1u);
+        const size_t pre_think_pos = want_pre_think_cp ? (T - 1u) : 0u;
+        const size_t rem_prompt = T - pos0;
+        const size_t swa_keep_need = (size_t) hp_.swa_window + (want_pre_think_cp ? 1u : 0u);
+        const bool do_prune = cfg_.enable_ced_prune && (rem_prompt > swa_keep_need);
+        const size_t keep_start = do_prune ? (T - swa_keep_need) : pos0;
         const size_t dspark_min_pos = (T > (size_t) hp_.swa_window) ? (T - (size_t) hp_.swa_window) : 0u;
         std::vector<float> last_logits;
         std::vector<float> chunk_vl_emb;
 
-        size_t pos0 = 0u;
         while (pos0 < T) {
             if (stop_flag.load(std::memory_order_acquire)) {
                 out.finish = "stop";
@@ -631,7 +732,10 @@ public:
                 return true;
             }
             const bool in_pruned_prefix = do_prune && (pos0 < keep_start);
-            const size_t seg_end = in_pruned_prefix ? keep_start : T;
+            size_t seg_end = in_pruned_prefix ? keep_start : T;
+            if (want_pre_think_cp && pos0 < pre_think_pos && seg_end > pre_think_pos) {
+                seg_end = pre_think_pos;
+            }
             const uint32_t tc = (uint32_t)(std::min<size_t>)(chunk_max, seg_end - pos0);
             const bool is_last_chunk = (pos0 + tc == T);
             std::vector<int32_t> eval_local;
@@ -672,6 +776,9 @@ public:
                 }
             }
             pos0 += tc;
+            if (want_pre_think_cp && pos0 == pre_think_pos) {
+                (void) save_turn_checkpoint(has_vl, vl_count, vl_hash, active_dspark);
+            }
             const double p_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
             on_pp((int64_t) pos0, (int64_t) T, p_ms);
         }
@@ -774,6 +881,11 @@ public:
             std::vector<int32_t> win_toks;
             std::vector<int32_t> eval_local;
             std::vector<float> win_logits;
+            using DistT = typename Sampler::DistType;
+            std::vector<DistT> draft_dists;
+            std::vector<int32_t> draft_recent;
+            DistT target_dist;
+            const bool greedy_mode = sampler.is_greedy();
 
             while ((uint32_t) out.generated < eff_max_new) {
                 if (stop_flag.load(std::memory_order_acquire)) {
@@ -787,10 +899,29 @@ public:
                                                  : 0u;
                 draft_toks.clear();
                 draft_confs.clear();
+                draft_dists.clear();
                 if (n_draft_req > 0u) {
-                    if (!dspark_.draft_block(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
-                                             draft_toks, draft_confs, err)) {
-                        return false;
+                    if (greedy_mode) {
+                        if (!dspark_.draft_block(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
+                                                 draft_toks, draft_confs, err)) {
+                            return false;
+                        }
+                    } else {
+                        // Phase XT-1: Stochastic DSpark draft chain (temp > 0, top_k/top_p/min_p/top_nsigma aware).
+                        draft_recent = recent_tokens;
+                        draft_dists.reserve(n_draft_req);
+                        auto sample_step = [&](uint32_t /*step_i*/, const float* raw_draft_logits, uint32_t /*v*/) -> int32_t {
+                            DistT q_j;
+                            sampler.compute_distribution(raw_draft_logits, draft_recent, q_j);
+                            const int32_t x_j = sampler.sample_from_dist(q_j);
+                            draft_recent.push_back(x_j);
+                            draft_dists.push_back(std::move(q_j));
+                            return x_j;
+                        };
+                        if (!dspark_.draft_block_stochastic(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
+                                                            sample_step, draft_toks, draft_confs, err)) {
+                            return false;
+                        }
                     }
                 }
                 const uint32_t m = (uint32_t) draft_toks.size();
@@ -812,25 +943,35 @@ public:
                 int32_t bonus_tok = -1;
                 bool hit_stop_or_eos = false;
                 for (uint32_t j = 0; j < m; ++j) {
-                    const int32_t tgt = sampler.sample_one(win_logits.data() + (size_t) j * hp_.vocab_size, recent_tokens);
-                    on_token(tgt);
-                    sampler.on_committed_token(tgt);
-                    recent_tokens.push_back(tgt);
+                    const float* tgt_logits_j = win_logits.data() + (size_t) j * hp_.vocab_size;
+                    int32_t chosen_tok = -1;
+                    bool accepted = false;
+                    if (greedy_mode) {
+                        chosen_tok = sampler.sample_one(tgt_logits_j, recent_tokens);
+                        accepted = (chosen_tok == draft_toks[j]);
+                    } else {
+                        sampler.compute_distribution(tgt_logits_j, recent_tokens, target_dist);
+                        accepted = sampler.speculative_accept_or_resample(target_dist, draft_dists[j],
+                                                                          draft_toks[j], chosen_tok);
+                    }
+                    on_token(chosen_tok);
+                    sampler.on_committed_token(chosen_tok);
+                    recent_tokens.push_back(chosen_tok);
                     ++out.generated;
-                    if (tgt == draft_toks[j]) {
+                    if (accepted) {
                         ++n_accept;
-                        if (is_eos(tgt) || (uint32_t) out.generated >= eff_max_new ||
+                        if (is_eos(chosen_tok) || (uint32_t) out.generated >= eff_max_new ||
                             stop_flag.load(std::memory_order_acquire)) {
-                            if (is_eos(tgt) || stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
+                            if (is_eos(chosen_tok) || stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
                             hit_stop_or_eos = true;
-                            bonus_tok = tgt;
+                            bonus_tok = chosen_tok;
                             break;
                         }
                     } else {
-                        bonus_tok = tgt;
-                        if (is_eos(tgt) || (uint32_t) out.generated >= eff_max_new ||
+                        bonus_tok = chosen_tok;
+                        if (is_eos(chosen_tok) || (uint32_t) out.generated >= eff_max_new ||
                             stop_flag.load(std::memory_order_acquire)) {
-                            if (is_eos(tgt) || stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
+                            if (is_eos(chosen_tok) || stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
                             hit_stop_or_eos = true;
                         }
                         break;
@@ -863,6 +1004,11 @@ public:
         }
 
         q_->wait();
+        // Save turn-end committed KV checkpoint (covers drop_thinking=False / Tool Calling continuation turns!).
+        if (cfg_.enable_turn_checkpoint && !stop_flag.load(std::memory_order_acquire) &&
+            cur_seq_pos_ > (int32_t) pre_think_pos) {
+            (void) save_turn_checkpoint(has_vl, vl_count, vl_hash, active_dspark);
+        }
         maybe_emit_tel(true);
         out.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
         out.l1_hits = (int64_t) l1_hits_;
@@ -1258,6 +1404,10 @@ public:
         l1_hits_ = l2_hits_ = l3_hits_ = 0;
         prof_engram_ms_ = prof_gpu_layer_ms_ = prof_l1_submit_ms_ = prof_l2_gpu_ms_ = 0.0;
         prof_l2_cpu_ms_ = prof_l3_nvme_wait_ms_ = prof_l3_submit_ms_ = prof_lm_head_ms_ = 0.0;
+        dma_h2d_banks_ = 0;
+        dma_h2d_bytes_ = 0;
+        dma_h2d_overlapped_banks_ = 0;
+        dma_h2d_wait_ms_ = 0.0;
         struct ProfScope {
             bool& flag;
             explicit ProfScope(bool& f) : flag(f) { flag = true; }
@@ -1400,6 +1550,14 @@ public:
         out.prof_l3_nvme_wait_ms = prof_l3_nvme_wait_ms_;
         out.prof_l3_submit_ms = prof_l3_submit_ms_;
         out.prof_lm_head_ms = prof_lm_head_ms_;
+        out.dual_queue_dma = cfg_.enable_dual_queue_dma;
+        out.dma_h2d_banks = dma_h2d_banks_;
+        out.dma_h2d_bytes = dma_h2d_bytes_;
+        out.dma_h2d_overlapped_banks = dma_h2d_overlapped_banks_;
+        out.dma_h2d_wait_ms = dma_h2d_wait_ms_;
+        out.dma_h2d_overlap_pct = (dma_h2d_banks_ > 0u)
+                                      ? (100.0 * (double) dma_h2d_overlapped_banks_ / (double) dma_h2d_banks_)
+                                      : 0.0;
         return true;
     }
 
@@ -1721,9 +1879,9 @@ private:
         dev_grp_in_ = alloc_f((size_t) kMicroT * group_in);
         dev_grp_out_ = alloc_f((size_t) kMicroT * hp_.output_lora_rank);
 
-        // Engram buffers (micro_t = 64 -> 64 * 25600 * 4 B = 6.25 MiB)
+        // Engram buffers (micro_t = 64; sized for max(Q5_K 176 B, MXFP8 272 B aligned slot stride))
         const uint32_t ple_in = hp_.ple_heads_per_layer * hp_.ple_dim;
-        dev_eng_raw_ = sycl::malloc_device<uint8_t>((size_t) kMicroT * hp_.ple_heads_per_layer * 176u, *q_);
+        dev_eng_raw_ = sycl::malloc_device<uint8_t>((size_t) kMicroT * hp_.ple_heads_per_layer * kDs4EngramMxfp8SlotStride, *q_);
         dev_eng_f32_ = alloc_f((size_t) kMicroT * ple_in);
         dev_eng_kv_ = alloc_f((size_t) kMicroT * (HC + 1u) * D);
         dev_is_dead_ = sycl::malloc_device<uint8_t>(C, *q_);
@@ -1771,7 +1929,7 @@ private:
         h_pin_H_ = sycl::malloc_host<float>((size_t) C * HC * D, *q_);
         h_pin_pre_ = sycl::malloc_host<float>((size_t) C * HC, *q_);
         h_pin_is_dead_ = sycl::malloc_host<uint8_t>(C, *q_);
-        h_pin_eng_raw_ = sycl::malloc_host<uint8_t>(2u * (size_t) kMicroT * hp_.ple_heads_per_layer * 176u, *q_);
+        h_pin_eng_raw_ = sycl::malloc_host<uint8_t>(2u * (size_t) kMicroT * hp_.ple_heads_per_layer * kDs4EngramMxfp8SlotStride, *q_);
 
         // Phase DS-3.6: Single-transaction contiguous D2H slab for Decode/Verify (rids + rwts + h_norm -> 1 D2H/layer!)
         d2h_off_rwts_ = align_up_sz(8u * (size_t) hp_.expert_used * sizeof(int32_t), 64u);
@@ -1797,12 +1955,16 @@ private:
         l3_bank_cursor_ = 0u;
         l2_pin_cursor_ = 0u;
 
-        // L3/L2 GPU staging slots (8 slots) + 4-bank x 8 4096B-aligned Pinned Host USM L3 slabs (zero bounce DMA!)
-        // + 3-bank x 8 4096B-aligned Pinned Host USM L2-GPU staging slabs for hybrid B70/Zen5 & Prefill L2 offload.
+        // L3/L2 GPU double-buffered staging slots (2 banks x 8 slots) + 4-bank x 8 4096B-aligned Pinned Host USM L3 slabs
+        // + 3-bank x 8 4096B-aligned Pinned Host USM L2-GPU staging slabs for Dual-Queue Copy Engine H2D overlap.
         max_expert_stride_ = 4096u;
         for (const auto& lm : meta_.layers) max_expert_stride_ = (std::max)(max_expert_stride_, lm.stride_bytes);
-        dev_exp_stage_ = sycl::malloc_device<uint8_t>((size_t) kL3BankSlots * max_expert_stride_, *q_);
-        scratch_vram_bytes_ += (uint64_t) kL3BankSlots * max_expert_stride_;
+        for (uint32_t sb = 0; sb < kDevStageBanks; ++sb) {
+            dev_exp_stage_buf_[sb] = sycl::malloc_device<uint8_t>((size_t) kL3BankSlots * max_expert_stride_, *q_);
+            if (dev_exp_stage_buf_[sb]) scratch_vram_bytes_ += (uint64_t) kL3BankSlots * max_expert_stride_;
+        }
+        dev_exp_stage_ = dev_exp_stage_buf_[0];
+        dev_stage_cursor_ = 0u;
         l3_host_slabs_.resize((size_t) kL3HostBanks * kL3BankSlots, nullptr);
         for (uint32_t k = 0; k < kL3HostBanks * kL3BankSlots; ++k) {
             l3_host_slabs_[k] = static_cast<uint8_t*>(sycl::aligned_alloc_host(4096u, max_expert_stride_, *q_));
@@ -1849,7 +2011,8 @@ private:
         }
         scratch_vram_bytes_ += (xmx_w_elems + xmx_x_elems) * sizeof(sycl::half) + (size_t) C * sizeof(float);
 
-        if (!dev_H_ || !dev_q_micro_ || !dev_o_micro_ || !dev_idx_scores_ || !dev_exp_stage_ || !dev_logits_out_ ||
+        if (!dev_H_ || !dev_q_micro_ || !dev_o_micro_ || !dev_idx_scores_ ||
+            !dev_exp_stage_buf_[0] || !dev_exp_stage_buf_[1] || !dev_logits_out_ ||
             !dev_win_ckv_ || !dev_win_cgate_ || !dev_batched_act_ || !dev_batched_out_ || !dev_task_ring_ ||
             !h_pin_task_ring_ || !h_pin_rids_ || !h_pin_rwts_ || !h_pin_decode_x_ || !h_pin_cpu_acc_ ||
             !h_pin_pre_tids_ || !h_pin_pre_twts_ || !h_pin_pre_x_ || !h_pin_H_ || !h_pin_pre_ || !h_pin_is_dead_ ||
@@ -2015,7 +2178,12 @@ private:
         freep(dev_exp_tok_ids_);
         freep(dev_exp_tok_wts_);
         freep(dev_logits_out_);
-        freep(dev_exp_stage_);
+        for (uint32_t sb = 0; sb < kDevStageBanks; ++sb) {
+            if (dev_exp_stage_buf_[sb]) { sycl::free(dev_exp_stage_buf_[sb], *q_); dev_exp_stage_buf_[sb] = nullptr; }
+            stage_compute_done_ev_[sb] = sycl::event{};
+            stage_copy_ev_[sb] = sycl::event{};
+        }
+        dev_exp_stage_ = nullptr;
         freep(dev_batched_act_);
         freep(dev_batched_out_);
         freep(dev_task_ring_);
@@ -2189,7 +2357,8 @@ private:
         std::vector<uint32_t> chunk_engram_rows;
         std::vector<uint32_t> eng_rows_l01;
         std::vector<uint32_t> eng_rows_l14;
-        const size_t eng_slot_stride = (size_t) kMicroT * hp_.ple_heads_per_layer * 176u;
+        const uint32_t eng_row_stride = has_engram_ ? engram_reader_.gpu_slot_stride() : kDs4EngramDefaultRowBytes;
+        const size_t eng_slot_stride = (size_t) kMicroT * hp_.ple_heads_per_layer * (size_t) eng_row_stride;
         bool win_eng_async_active = false;
         const auto t_eng0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (has_engram_) {
@@ -2203,7 +2372,7 @@ private:
             const size_t skip = (size_t) pos0 - win0;
             std::memcpy(chunk_engram_rows.data(), win_rows.data() + skip * kDs4EngramHeads,
                         (size_t) tc * kDs4EngramHeads * sizeof(uint32_t));
-            if (tc <= 6u && engram_reader_.config().row_bytes <= 176u) {
+            if (tc <= 6u && eng_row_stride <= kDs4EngramMxfp8SlotStride) {
                 const uint32_t n_h = hp_.ple_heads_per_layer;  // 24
                 eng_rows_l01.resize((size_t) tc * n_h);
                 eng_rows_l14.resize((size_t) tc * n_h);
@@ -2220,7 +2389,7 @@ private:
                 arena_.l3_reader().set_engram_gate_active(true);
                 eng_guard.gate_active = true;
                 eng_guard.ticket_l01 = engram_reader_.issue_rows_async(eng_rows_l01.data(), eng_rows_l01.size(),
-                                                                       h_pin_eng_raw_);
+                                                                       h_pin_eng_raw_, eng_row_stride);
                 if (eng_guard.ticket_l01 == 0u) {
                     err = "Ds4Engine: window-head L01 async Engram issue failed";
                     return false;
@@ -2309,7 +2478,6 @@ private:
             if (ple_slot >= 0 && has_engram_) {
                 const uint32_t n_h = hp_.ple_heads_per_layer;  // 24
                 const uint32_t ple_in = n_h * hp_.ple_dim;     // 6144
-                const uint32_t rb_eng = engram_reader_.config().row_bytes;
                 const DevTensor* eng_gate = find_dense(pfx + "engram_gate.weight");
                 if (!eng_gate) { err = "missing engram_gate.weight"; return false; }
 
@@ -2330,7 +2498,7 @@ private:
                         // Immediately launch L14 Engram async prefetch into Pinned USM slot 1 (hidden under L02..L13!)
                         eng_dma_ev_[1].wait();
                         eng_guard.ticket_l14 = engram_reader_.issue_rows_async(
-                            eng_rows_l14.data(), eng_rows_l14.size(), h_pin_eng_raw_ + eng_slot_stride);
+                            eng_rows_l14.data(), eng_rows_l14.size(), h_pin_eng_raw_ + eng_slot_stride, eng_row_stride);
                         if (eng_guard.ticket_l14 == 0u) {
                             err = "Ds4Engine: async L14 Engram issue failed";
                             return false;
@@ -2346,8 +2514,12 @@ private:
                     if (prof_active_) {
                         prof_engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ew0).count();
                     }
-                    eng_dma_ev_[eslot] = q_->memcpy(dev_eng_raw_, pin_dst, (size_t) cur_tc * n_h * rb_eng);
-                    launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, cur_tc * n_h);
+                    eng_dma_ev_[eslot] = q_->memcpy(dev_eng_raw_, pin_dst, (size_t) cur_tc * n_h * eng_row_stride);
+                    if (engram_reader_.is_mxfp8()) {
+                        launch_engram_dequant_mxfp8(*q_, dev_eng_raw_, dev_eng_f32_, cur_tc * n_h, eng_row_stride);
+                    } else {
+                        launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, cur_tc * n_h);
+                    }
                     if (!dense_mm(pfx + "engram_kv.weight", dev_eng_f32_, dev_eng_kv_, cur_tc, (HC + 1u) * D, ple_in,
                                   ple_in, (HC + 1u) * D, false, /*allow_xmx=*/false, err)) {
                         return false;
@@ -2374,7 +2546,7 @@ private:
                     fill_m_rows(0u, first_mc);
                     eng_dma_ev_[cur_eslot].wait();
                     eng_guard.ticket_pre = engram_reader_.issue_rows_async(
-                        m_rows.data(), m_rows.size(), h_pin_eng_raw_ + (size_t) cur_eslot * eng_slot_stride);
+                        m_rows.data(), m_rows.size(), h_pin_eng_raw_ + (size_t) cur_eslot * eng_slot_stride, eng_row_stride);
                     if (eng_guard.ticket_pre == 0u) {
                         err = "Ds4Engine: Prefill Engram async issue failed at L" + std::to_string(L);
                         return false;
@@ -2397,14 +2569,18 @@ private:
                             fill_m_rows(next_t0, next_mc);
                             eng_dma_ev_[next_eslot].wait();
                             eng_guard.ticket_pre = engram_reader_.issue_rows_async(
-                                m_rows.data(), m_rows.size(), h_pin_eng_raw_ + (size_t) next_eslot * eng_slot_stride);
+                                m_rows.data(), m_rows.size(), h_pin_eng_raw_ + (size_t) next_eslot * eng_slot_stride, eng_row_stride);
                             if (eng_guard.ticket_pre == 0u) {
                                 err = "Ds4Engine: Prefill Engram next async issue failed at L" + std::to_string(L);
                                 return false;
                             }
                         }
-                        eng_dma_ev_[cur_eslot] = q_->memcpy(dev_eng_raw_, pin_cur, (size_t) mc * n_h * rb_eng);
-                        launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, mc * n_h);
+                        eng_dma_ev_[cur_eslot] = q_->memcpy(dev_eng_raw_, pin_cur, (size_t) mc * n_h * eng_row_stride);
+                        if (engram_reader_.is_mxfp8()) {
+                            launch_engram_dequant_mxfp8(*q_, dev_eng_raw_, dev_eng_f32_, mc * n_h, eng_row_stride);
+                        } else {
+                            launch_engram_dequant_q5k(*q_, dev_eng_raw_, dev_eng_f32_, mc * n_h);
+                        }
                         if (!dense_mm(pfx + "engram_kv.weight", dev_eng_f32_, dev_eng_kv_, mc, (HC + 1u) * D, ple_in,
                                       ple_in, (HC + 1u) * D, false, /*allow_xmx=*/false, err)) {
                             return false;
@@ -3158,7 +3334,8 @@ private:
             if (l3_groups.size() > 1u) std::sort(l3_groups.begin(), l3_groups.end(), by_exp_asc);
 
             // Fallback per-expert helper (only used for non-standard types outside DS4's 7 quantized formats).
-            auto run_gpu_small_fallback = [&](const uint8_t* dev_blob, const SmallExpGroup& g) {
+            auto run_gpu_small_fallback = [&](const uint8_t* dev_blob, const SmallExpGroup& g,
+                                              sycl::event* out_last_ev) {
                 const uint8_t* wg = dev_blob;
                 const uint8_t* wu = dev_blob + up_off;
                 const uint8_t* wd = dev_blob + down_off;
@@ -3169,7 +3346,7 @@ private:
                     launch_ds4_matmul(*q_, wu, gu_rb, lm.gu_type, xin, dev_exp_up_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
                     launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, d_ff, hp_.swiglu_clamp);
                     launch_ds4_matmul(*q_, wd, d_rb, lm.d_type, dev_exp_gate_, dev_exp_out_, 1u, D, d_ff, d_ff, D, false, nullptr, false);
-                    launch_add_inplace(*q_, dev_sub_out_ + (size_t) tid * D, dev_exp_out_, D, g.twts[0]);
+                    launch_add_inplace(*q_, dev_sub_out_ + (size_t) tid * D, dev_exp_out_, D, g.twts[0], out_last_ev);
                 } else {
                     pre_meta_ev_.wait();
                     std::memcpy(h_pin_pre_tids_, g.tids, g.nt * sizeof(int32_t));
@@ -3181,15 +3358,18 @@ private:
                     launch_ds4_matmul(*q_, wu, gu_rb, lm.gu_type, dev_exp_x_, dev_exp_up_, g.nt, d_ff, D, D, d_ff, false, nullptr, false);
                     launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) g.nt * d_ff, hp_.swiglu_clamp);
                     launch_ds4_matmul(*q_, wd, d_rb, lm.d_type, dev_exp_gate_, dev_exp_out_, g.nt, D, d_ff, d_ff, D, false, nullptr, false);
-                    launch_scatter_add_weighted(*q_, dev_exp_out_, dev_exp_tok_ids_, dev_exp_tok_wts_, dev_sub_out_, g.nt, D);
+                    launch_scatter_add_weighted(*q_, dev_exp_out_, dev_exp_tok_ids_, dev_exp_tok_wts_, dev_sub_out_, g.nt, D, out_last_ev);
                 }
             };
 
             const bool can_batch = ds4_batched_expert_types_supported(lm.gu_type, lm.d_type, D, d_ff);
-            auto launch_small_batch = [&](const SmallExpGroup* groups, const uint8_t* const* blobs, size_t n_grp) {
+            auto launch_small_batch = [&](const SmallExpGroup* groups, const uint8_t* const* blobs, size_t n_grp,
+                                          sycl::event* out_last_ev = nullptr) {
                 if (n_grp == 0u) return;
                 if (!can_batch) {
-                    for (size_t i = 0; i < n_grp; ++i) run_gpu_small_fallback(blobs[i], groups[i]);
+                    for (size_t i = 0; i < n_grp; ++i) {
+                        run_gpu_small_fallback(blobs[i], groups[i], (i + 1u == n_grp) ? out_last_ev : nullptr);
+                    }
                     return;
                 }
                 size_t pos = 0u;
@@ -3222,77 +3402,140 @@ private:
                     launch_batched_experts_f32(*q_, d_dst, n_tasks, max_nt, tc, dev_x_norm,
                                                dev_batched_act_, dev_batched_out_, dev_sub_out_,
                                                D, d_ff, lm.gu_type, gu_rb, up_off, lm.d_type, d_rb, down_off,
-                                               hp_.swiglu_clamp);
+                                               hp_.swiglu_clamp, (pos >= n_grp) ? out_last_ev : nullptr);
                 }
             };
 
             const size_t bank_cap = (size_t) kL3BankSlots;
-            auto submit_l2_gpu_groups = [&](const std::vector<SmallExpGroup>& grps) -> bool {
-                for (size_t i = 0; i < grps.size(); i += bank_cap) {
-                    const size_t nb = (std::min)(bank_cap, grps.size() - i);
-                    const uint32_t pbank = l2_pin_cursor_ % kL2PinBanks;
-                    ++l2_pin_cursor_;
-                    l2_pin_dma_ev_[pbank].wait();
-                    const size_t pbase = (size_t) pbank * bank_cap;
+            const bool use_dual_q = cfg_.enable_dual_queue_dma && (q_copy_ != nullptr);
+            sycl::queue* q_dma = use_dual_q ? q_copy_.get() : q_.get();
 
-                    std::vector<Ds4ArenaSource::L2View> views;
-                    views.reserve(nb);
-                    const uint8_t* cp_srcs[kL3BankSlots];
-                    uint8_t* cp_dsts[kL3BankSlots];
-                    size_t n_cp = 0u;
-                    for (size_t k = 0; k < nb; ++k) {
-                        uint8_t* pin_dst = l2_pin_slabs_[pbase + k];
-                        auto view = arena_.acquire_l2_view((int32_t) L, grps[i + k].e);
-                        if (view) {
-                            cp_srcs[n_cp] = view.data();
-                            cp_dsts[n_cp] = pin_dst;
-                            ++n_cp;
-                            views.push_back(std::move(view));
-                        } else {
-                            // Stage-1 yielded L2 slot -> read directly from Dual-NVMe into 4K-aligned Pinned slab!
-                            if (!arena_.read_expert_host((int32_t) L, grps[i + k].e, pin_dst)) {
-                                err = "Ds4Engine: L2-GPU->L3 fallback failed";
-                                return false;
-                            }
+            // Helper: wait for Copy Engine H2D completion on stage `s` (no h.depends_on -> Level Zero safe!).
+            auto wait_stage_h2d_ready = [&](uint32_t s) {
+                if (!use_dual_q) return;
+                bool already_done = false;
+                try {
+                    already_done = (stage_copy_ev_[s].get_info<sycl::info::event::command_execution_status>() ==
+                                    sycl::info::event_command_status::complete);
+                } catch (...) {}
+                if (already_done) {
+                    if (prof_active_) ++dma_h2d_overlapped_banks_;
+                } else {
+                    const auto tw0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    stage_copy_ev_[s].wait();
+                    if (prof_active_) {
+                        const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                        dma_h2d_wait_ms_ += wms;
+                        if (wms < 0.05) ++dma_h2d_overlapped_banks_;
+                    }
+                }
+            };
+
+            // Helper: copy an L2-GPU bank from RO-map into Pinned USM bank `pbank`.
+            auto stage_l2_bank_to_pinned = [&](const std::vector<SmallExpGroup>& grps, size_t start_i, size_t nb,
+                                               uint32_t& out_pbank) -> bool {
+                out_pbank = l2_pin_cursor_ % kL2PinBanks;
+                ++l2_pin_cursor_;
+                l2_pin_dma_ev_[out_pbank].wait();
+                const size_t pbase = (size_t) out_pbank * bank_cap;
+
+                std::vector<Ds4ArenaSource::L2View> views;
+                views.reserve(nb);
+                const uint8_t* cp_srcs[kL3BankSlots];
+                uint8_t* cp_dsts[kL3BankSlots];
+                size_t n_cp = 0u;
+                for (size_t k = 0; k < nb; ++k) {
+                    uint8_t* pin_dst = l2_pin_slabs_[pbase + k];
+                    auto view = arena_.acquire_l2_view((int32_t) L, grps[start_i + k].e);
+                    if (view) {
+                        cp_srcs[n_cp] = view.data();
+                        cp_dsts[n_cp] = pin_dst;
+                        ++n_cp;
+                        views.push_back(std::move(view));
+                    } else {
+                        // Stage-1 yielded L2 slot -> read directly from Dual-NVMe into 4K-aligned Pinned slab!
+                        if (!arena_.read_expert_host((int32_t) L, grps[start_i + k].e, pin_dst)) {
+                            err = "Ds4Engine: L2-GPU->L3 fallback failed";
+                            return false;
                         }
                     }
-                    if (n_cp > 0u) {
-                        parallel_copy_to_pinned(cp_srcs, cp_dsts, n_cp, lm.blob_bytes);
-                    }
-                    views.clear();  // RO views released immediately; async PCIe DMA reads from Pinned USM only!
+                }
+                if (n_cp > 0u) {
+                    parallel_copy_to_pinned(cp_srcs, cp_dsts, n_cp, lm.blob_bytes);
+                }
+                views.clear();  // RO views released immediately; async PCIe DMA reads from Pinned USM only!
+                return true;
+            };
 
-                    const uint8_t* stage_blobs[kL3BankSlots];
-                    sycl::event last_dma{};
-                    for (size_t k = 0; k < nb; ++k) {
-                        uint8_t* dst = dev_exp_stage_ + k * max_expert_stride_;
-                        stage_blobs[k] = dst;
-                        last_dma = q_->memcpy(dst, l2_pin_slabs_[pbase + k], lm.blob_bytes);
+            // Helper: issue async H2D DMA from `host_ptrs[0..nb-1]` into next double-buffered VRAM stage via q_copy_.
+            auto issue_h2d_bank = [&](const uint8_t* const* host_ptrs, size_t nb, sycl::event& host_pin_ev,
+                                      uint32_t& out_stage, const uint8_t* out_stage_blobs[kL3BankSlots]) {
+                out_stage = dev_stage_cursor_ % kDevStageBanks;
+                ++dev_stage_cursor_;
+                if (use_dual_q) {
+                    stage_compute_done_ev_[out_stage].wait();
+                }
+                uint8_t* stage_base = dev_exp_stage_buf_[out_stage];
+                sycl::event last_dma{};
+                for (size_t k = 0; k < nb; ++k) {
+                    uint8_t* dst = stage_base + k * max_expert_stride_;
+                    out_stage_blobs[k] = dst;
+                    last_dma = q_dma->memcpy(dst, host_ptrs[k], lm.blob_bytes);
+                }
+                host_pin_ev = last_dma;
+                stage_copy_ev_[out_stage] = last_dma;
+                if (prof_active_) {
+                    ++dma_h2d_banks_;
+                    dma_h2d_bytes_ += (uint64_t) nb * (uint64_t) lm.blob_bytes;
+                }
+            };
+
+            auto submit_l2_gpu_groups = [&](const std::vector<SmallExpGroup>& grps) -> bool {
+                if (grps.empty()) return true;
+                // Double-buffered Copy Engine pipeline: Bank b GPU compute || Bank b+1 Pinned copy & q_copy_ H2D DMA!
+                size_t cur_i = 0u;
+                size_t cur_nb = (std::min)(bank_cap, grps.size());
+                uint32_t cur_pbank = 0u;
+                if (!stage_l2_bank_to_pinned(grps, cur_i, cur_nb, cur_pbank)) return false;
+
+                uint32_t cur_stage = 0u;
+                const uint8_t* cur_blobs[kL3BankSlots];
+                const uint8_t* cur_hptrs[kL3BankSlots];
+                for (size_t k = 0; k < cur_nb; ++k) cur_hptrs[k] = l2_pin_slabs_[(size_t) cur_pbank * bank_cap + k];
+                issue_h2d_bank(cur_hptrs, cur_nb, l2_pin_dma_ev_[cur_pbank], cur_stage, cur_blobs);
+
+                while (cur_i < grps.size()) {
+                    const size_t next_i = cur_i + cur_nb;
+                    const size_t next_nb = (next_i < grps.size()) ? (std::min)(bank_cap, grps.size() - next_i) : 0u;
+                    uint32_t next_pbank = 0u;
+                    // While q_copy_ transfers Bank cur_i (and q_ computes L1 or prev bank), stage Bank next_i on CPU!
+                    if (next_nb > 0u) {
+                        if (!stage_l2_bank_to_pinned(grps, next_i, next_nb, next_pbank)) return false;
                     }
-                    l2_pin_dma_ev_[pbank] = last_dma;
-                    launch_small_batch(grps.data() + i, stage_blobs, nb);
+
+                    wait_stage_h2d_ready(cur_stage);
+                    launch_small_batch(grps.data() + cur_i, cur_blobs, cur_nb, &stage_compute_done_ev_[cur_stage]);
+
+                    if (next_nb > 0u) {
+                        uint32_t next_stage = 0u;
+                        const uint8_t* next_blobs[kL3BankSlots];
+                        const uint8_t* next_hptrs[kL3BankSlots];
+                        for (size_t k = 0; k < next_nb; ++k) {
+                            next_hptrs[k] = l2_pin_slabs_[(size_t) next_pbank * bank_cap + k];
+                        }
+                        // Issue Bank next_i H2D DMA on q_copy_ IMMEDIATELY while q_ computes Bank cur_i!
+                        issue_h2d_bank(next_hptrs, next_nb, l2_pin_dma_ev_[next_pbank], next_stage, next_blobs);
+                        cur_stage = next_stage;
+                        for (size_t k = 0; k < next_nb; ++k) cur_blobs[k] = next_blobs[k];
+                    }
+                    cur_i = next_i;
+                    cur_nb = next_nb;
+                    cur_pbank = next_pbank;
                 }
                 return true;
             };
 
-            // 1. Launch ALL L1 VRAM experts asynchronously in 1 batched 3-kernel submission!
-            const auto t_l1s0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            if (!l1_groups.empty()) {
-                const uint8_t* l1_blobs[64];
-                const size_t n1 = l1_groups.size();
-                if (n1 <= 64u) {
-                    for (size_t i = 0; i < n1; ++i) l1_blobs[i] = l1_groups[i].l1_ptr;
-                    launch_small_batch(l1_groups.data(), l1_blobs, n1);
-                } else {
-                    std::vector<const uint8_t*> tmp_b(n1);
-                    for (size_t i = 0; i < n1; ++i) tmp_b[i] = l1_groups[i].l1_ptr;
-                    launch_small_batch(l1_groups.data(), tmp_b.data(), n1);
-                }
-            }
-            if (prof_active_) {
-                prof_l1_submit_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l1s0).count();
-            }
-
-            // 2. Simultaneously while GPU computes L1 experts, submit Bank-0 L3 Dual-NVMe batch into 4K Pinned USM!
+            // 1. Submit Bank-0 L3 Dual-NVMe prefetch FIRST so NVMe latency overlaps L1 + L2-GPU + L2-CPU!
             const size_t first_l3_nb = (std::min)(l3_groups.size(), bank_cap);
             uint64_t l3_ticket = 0;
             uint32_t first_bank = 0u;
@@ -3325,8 +3568,27 @@ private:
                 }
             }
 
-            // 3. Submit L2-GPU partition via multi-threaded copy -> Pinned USM -> async PCIe H2D -> Batched GPU!
-            //    Its PCIe H2D DMA + B70 GPU execution runs 100% in parallel with step 4 (L2-CPU Zen 5 AVX-512)!
+            // 2. Launch ALL L1 VRAM experts asynchronously in 1 batched 3-kernel submission on q_!
+            const auto t_l1s0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (!l1_groups.empty()) {
+                const uint8_t* l1_blobs[64];
+                const size_t n1 = l1_groups.size();
+                if (n1 <= 64u) {
+                    for (size_t i = 0; i < n1; ++i) l1_blobs[i] = l1_groups[i].l1_ptr;
+                    launch_small_batch(l1_groups.data(), l1_blobs, n1);
+                } else {
+                    std::vector<const uint8_t*> tmp_b(n1);
+                    for (size_t i = 0; i < n1; ++i) tmp_b[i] = l1_groups[i].l1_ptr;
+                    launch_small_batch(l1_groups.data(), tmp_b.data(), n1);
+                }
+            }
+            if (prof_active_) {
+                prof_l1_submit_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l1s0).count();
+            }
+
+            // 3. Submit L2-GPU partition via Dual-Queue Copy Engine double-buffered pipeline!
+            //    Bank 0 H2D overlaps L1 GPU compute; Bank b+1 H2D overlaps Bank b GPU compute;
+            //    final L2-GPU compute overlaps Step 4 (L2-CPU Zen 5 AVX-512)!
             if (!l2_gpu_groups.empty()) {
                 const auto t_l2g0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (!submit_l2_gpu_groups(l2_gpu_groups)) return false;
@@ -3456,49 +3718,88 @@ private:
                 prof_l2_cpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l2c0).count();
             }
 
-            // 5. 4-bank ring-buffered 4K-Pinned L3 streaming + batched GPU launch (zero bounce DMA!).
+            // 5. 4-bank Dual-NVMe + Dual-Queue Copy Engine 3-stage pipeline (NVMe || q_copy_ H2D || q_ Compute!).
             if (first_l3_nb > 0u) {
-                size_t done = 0u;
-                size_t cur_nb = first_l3_nb;
-                uint32_t cur_bank = first_bank;
-                uint64_t cur_ticket = l3_ticket;
-                while (done < l3_groups.size()) {
+                // Prime Bank 0: await NVMe -> immediately launch Bank 1 NVMe + Bank 0 q_copy_ H2D!
+                {
                     const auto t_nv0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    if (!arena_.l3_reader().await_prefetch(cur_ticket)) {
+                    if (!arena_.l3_reader().await_prefetch(l3_ticket)) {
                         err = "Ds4Engine: L3 DualNvme await_prefetch failed at L" + std::to_string(L);
                         return false;
                     }
                     if (prof_active_) {
                         prof_l3_nvme_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_nv0).count();
                     }
+                }
+                size_t done = 0u;
+                size_t cur_nb = first_l3_nb;
+                uint32_t cur_bank = first_bank;
+                size_t next_done = done + cur_nb;
+                size_t next_nb = 0u;
+                uint32_t next_bank = 0u;
+                uint64_t next_ticket = 0u;
+                if (next_done < l3_groups.size()) {
+                    next_nb = (std::min)(l3_groups.size() - next_done, bank_cap);
+                    if (!submit_l3_bank(next_done, next_nb, next_bank, next_ticket)) {
+                        err = "Ds4Engine: L3 DualNvme ring submit_prefetch failed at L" + std::to_string(L);
+                        return false;
+                    }
+                }
+                uint32_t cur_stage = 0u;
+                const uint8_t* cur_blobs[kL3BankSlots];
+                const uint8_t* cur_hptrs[kL3BankSlots];
+                for (size_t i = 0; i < cur_nb; ++i) {
+                    cur_hptrs[i] = l3_host_slabs_[(size_t) cur_bank * bank_cap + i];
+                }
+                issue_h2d_bank(cur_hptrs, cur_nb, l3_bank_dma_ev_[cur_bank], cur_stage, cur_blobs);
+
+                while (done < l3_groups.size()) {
                     const auto t_l3s0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    const size_t next_done = done + cur_nb;
-                    size_t next_nb = 0u;
-                    uint32_t next_bank = 0u;
-                    uint64_t next_ticket = 0u;
-                    if (next_done < l3_groups.size()) {
-                        next_nb = (std::min)(l3_groups.size() - next_done, bank_cap);
-                        if (!submit_l3_bank(next_done, next_nb, next_bank, next_ticket)) {
+                    wait_stage_h2d_ready(cur_stage);
+                    launch_small_batch(l3_groups.data() + done, cur_blobs, cur_nb, &stage_compute_done_ev_[cur_stage]);
+                    if (prof_active_) {
+                        prof_l3_submit_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l3s0).count();
+                    }
+
+                    if (next_nb == 0u) break;
+
+                    // While q_ computes Bank `done`, await Bank `next_done` from NVMe, kick Bank `after`, and fire q_copy_ H2D!
+                    const auto t_nv0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    if (!arena_.l3_reader().await_prefetch(next_ticket)) {
+                        err = "Ds4Engine: L3 DualNvme await_prefetch failed at L" + std::to_string(L);
+                        return false;
+                    }
+                    if (prof_active_) {
+                        prof_l3_nvme_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_nv0).count();
+                    }
+                    const size_t after_done = next_done + next_nb;
+                    size_t after_nb = 0u;
+                    uint32_t after_bank = 0u;
+                    uint64_t after_ticket = 0u;
+                    if (after_done < l3_groups.size()) {
+                        after_nb = (std::min)(l3_groups.size() - after_done, bank_cap);
+                        if (!submit_l3_bank(after_done, after_nb, after_bank, after_ticket)) {
                             err = "Ds4Engine: L3 DualNvme ring submit_prefetch failed at L" + std::to_string(L);
                             return false;
                         }
                     }
-                    const uint8_t* stage_blobs[kL3BankSlots];
-                    sycl::event last_dma{};
-                    for (size_t i = 0; i < cur_nb; ++i) {
-                        uint8_t* dst = dev_exp_stage_ + i * max_expert_stride_;
-                        stage_blobs[i] = dst;
-                        last_dma = q_->memcpy(dst, l3_host_slabs_[(size_t) cur_bank * bank_cap + i], lm.blob_bytes);
+                    uint32_t next_stage = 0u;
+                    const uint8_t* next_blobs[kL3BankSlots];
+                    const uint8_t* next_hptrs[kL3BankSlots];
+                    for (size_t i = 0; i < next_nb; ++i) {
+                        next_hptrs[i] = l3_host_slabs_[(size_t) next_bank * bank_cap + i];
                     }
-                    l3_bank_dma_ev_[cur_bank] = last_dma;
-                    launch_small_batch(l3_groups.data() + done, stage_blobs, cur_nb);
-                    if (prof_active_) {
-                        prof_l3_submit_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l3s0).count();
-                    }
+                    issue_h2d_bank(next_hptrs, next_nb, l3_bank_dma_ev_[next_bank], next_stage, next_blobs);
+
                     done = next_done;
                     cur_nb = next_nb;
                     cur_bank = next_bank;
-                    cur_ticket = next_ticket;
+                    cur_stage = next_stage;
+                    for (size_t i = 0; i < cur_nb; ++i) cur_blobs[i] = next_blobs[i];
+                    next_done = after_done;
+                    next_nb = after_nb;
+                    next_bank = after_bank;
+                    next_ticket = after_ticket;
                 }
             }
 
@@ -3542,7 +3843,7 @@ private:
             pre_meta_ev_ = q_->memcpy(dev_exp_tok_wts_, h_pin_pre_twts_, (size_t) total_meta * sizeof(float));
         }
 
-        auto run_gpu_expert_batch = [&](const uint8_t* dev_blob, uint32_t e) {
+        auto run_gpu_expert_batch = [&](const uint8_t* dev_blob, uint32_t e, sycl::event* out_last_ev = nullptr) {
             const uint32_t nt = (uint32_t) exp_tids[e].size();
             const uint32_t off = exp_meta_off[e];
             const int32_t* d_tids = dev_exp_tok_ids_ + off;
@@ -3558,7 +3859,7 @@ private:
             launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) nt * d_ff, hp_.swiglu_clamp);
             launch_ds4_matmul(*q_, wd, d_rb, lm.d_type, dev_exp_gate_, dev_exp_out_, nt, D, d_ff, d_ff, D,
                               false, &xmx_scratch_, cfg_.enable_xmx_prefill);
-            launch_scatter_add_weighted(*q_, dev_exp_out_, d_tids, d_twts, dev_sub_out_, nt, D);
+            launch_scatter_add_weighted(*q_, dev_exp_out_, d_tids, d_twts, dev_sub_out_, nt, D, out_last_ev);
         };
 
         // 1. Partition active experts into L1 / L2(CPU small-nt vs GPU batched) / L3 upfront.
@@ -3696,7 +3997,9 @@ private:
             }
         }
 
-        // Phase DS-3.6: 3-bank Pinned USM ring + multi-threaded memcpy for Prefill L2 GPU experts (true async PCIe DMA!).
+        // Phase XT-1: 3-bank Pinned USM ring + Dual-Queue double-buffered VRAM stage for Prefill L2 GPU experts!
+        const bool pre_dual_q = cfg_.enable_dual_queue_dma && (q_copy_ != nullptr);
+        sycl::queue* q_pre_dma = pre_dual_q ? q_copy_.get() : q_.get();
         if (!l2_gpu_exps.empty()) {
             for (size_t bi = 0; bi < l2_gpu_exps.size(); bi += bank_cap) {
                 const size_t nb = (std::min)(bank_cap, l2_gpu_exps.size() - bi);
@@ -3728,13 +4031,21 @@ private:
                 if (n_ok > 0u) {
                     parallel_copy_to_pinned(cp_srcs, cp_dsts, n_ok, lm.blob_bytes);
                     views.clear();
+                    const uint32_t s = dev_stage_cursor_ % kDevStageBanks;
+                    ++dev_stage_cursor_;
+                    if (pre_dual_q) stage_compute_done_ev_[s].wait();
+                    uint8_t* sbase = dev_exp_stage_buf_[s];
                     sycl::event last_dma{};
                     for (size_t k = 0; k < n_ok; ++k) {
-                        uint8_t* dst_stage = dev_exp_stage_ + k * max_expert_stride_;
-                        last_dma = q_->memcpy(dst_stage, l2_pin_slabs_[pbase + k], lm.blob_bytes);
-                        run_gpu_expert_batch(dst_stage, active_exps[k]);
+                        uint8_t* dst_stage = sbase + k * max_expert_stride_;
+                        last_dma = q_pre_dma->memcpy(dst_stage, l2_pin_slabs_[pbase + k], lm.blob_bytes);
                     }
                     l2_pin_dma_ev_[pbank] = last_dma;
+                    if (pre_dual_q) last_dma.wait();
+                    for (size_t k = 0; k < n_ok; ++k) {
+                        uint8_t* dst_stage = sbase + k * max_expert_stride_;
+                        run_gpu_expert_batch(dst_stage, active_exps[k], (k + 1u == n_ok) ? &stage_compute_done_ev_[s] : nullptr);
+                    }
                 }
             }
         }
@@ -3743,7 +4054,7 @@ private:
             l3_exps.insert(l3_exps.end(), l2_demoted.begin(), l2_demoted.end());
         }
 
-        // 2. 4-bank ring-buffered L3 streaming in ascending LBA order via Dual-NVMe (zero inter-bank q_->wait()!).
+        // 2. 4-bank ring-buffered L3 streaming + Dual-Queue double-buffered VRAM stage!
         if (first_nb > 0u || !l2_demoted.empty()) {
             size_t done = 0u;
             size_t cur_nb = first_nb;
@@ -3770,15 +4081,23 @@ private:
                         return false;
                     }
                 }
+                const uint32_t s = dev_stage_cursor_ % kDevStageBanks;
+                ++dev_stage_cursor_;
+                if (pre_dual_q) stage_compute_done_ev_[s].wait();
+                uint8_t* sbase = dev_exp_stage_buf_[s];
                 sycl::event last_dma{};
+                for (size_t k = 0; k < cur_nb; ++k) {
+                    uint8_t* dst_stage = sbase + k * max_expert_stride_;
+                    last_dma = q_pre_dma->memcpy(dst_stage, l3_host_slabs_[(size_t) cur_bank * bank_cap + k], lm.blob_bytes);
+                }
+                l3_bank_dma_ev_[cur_bank] = last_dma;
+                if (pre_dual_q) last_dma.wait();
                 for (size_t k = 0; k < cur_nb; ++k) {
                     const uint32_t e = l3_exps[done + k];
                     l3_hits_ += exp_tids[e].size();
-                    uint8_t* dst_stage = dev_exp_stage_ + k * max_expert_stride_;
-                    last_dma = q_->memcpy(dst_stage, l3_host_slabs_[(size_t) cur_bank * bank_cap + k], lm.blob_bytes);
-                    run_gpu_expert_batch(dst_stage, e);
+                    uint8_t* dst_stage = sbase + k * max_expert_stride_;
+                    run_gpu_expert_batch(dst_stage, e, (k + 1u == cur_nb) ? &stage_compute_done_ev_[s] : nullptr);
                 }
-                l3_bank_dma_ev_[cur_bank] = last_dma;
                 done = next_done;
                 cur_nb = next_nb;
                 cur_bank = next_bank;
@@ -3788,9 +4107,206 @@ private:
         return true;
     }
 
+    static uint64_t hash_f32_bytes(const float* p, size_t n) noexcept {
+        uint64_t h = 14695981039346656037ull;
+        if (!p || n == 0u) return 0ull;
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(p);
+        const size_t nb = n * sizeof(float);
+        for (size_t i = 0; i < nb; ++i) {
+            h ^= (uint64_t) b[i];
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+    void invalidate_checkpoints_after(int32_t pos_limit) noexcept {
+        for (auto& cp : turn_checkpoints_) {
+            if (cp.valid && cp.pos > pos_limit) {
+                cp.valid = false;
+            }
+        }
+    }
+
+    int find_best_turn_checkpoint(const std::vector<int32_t>& prompt_tokens,
+                                  const std::vector<uint8_t>& prompt_dead,
+                                  bool has_vl, uint32_t vl_count, uint64_t vl_hash) const noexcept {
+        int best_slot = -1;
+        int32_t best_pos = 0;
+        const size_t T = prompt_tokens.size();
+        for (size_t i = 0; i < turn_checkpoints_.size(); ++i) {
+            const auto& cp = turn_checkpoints_[i];
+            if (!cp.valid || cp.pos <= 0 || (size_t) cp.pos >= T) continue;
+            if (cp.has_vl != has_vl || cp.vl_token_count != vl_count || cp.vl_hash != vl_hash) continue;
+            if (cp.tokens.size() != (size_t) cp.pos || cp.dead.size() != (size_t) cp.pos) continue;
+            if (std::memcmp(cp.tokens.data(), prompt_tokens.data(), (size_t) cp.pos * sizeof(int32_t)) != 0) continue;
+            bool dead_ok = true;
+            if (has_vl) {
+                if (prompt_dead.size() < (size_t) cp.pos ||
+                    std::memcmp(cp.dead.data(), prompt_dead.data(), (size_t) cp.pos) != 0) {
+                    dead_ok = false;
+                }
+            } else {
+                for (int32_t p = 0; p < cp.pos; ++p) {
+                    if (cp.dead[(size_t) p] != 0u) { dead_ok = false; break; }
+                }
+            }
+            if (!dead_ok) continue;
+            if (cp.pos > best_pos) {
+                best_pos = cp.pos;
+                best_slot = (int) i;
+            }
+        }
+        return best_slot;
+    }
+
+    bool save_turn_checkpoint(bool has_vl, uint32_t vl_count, uint64_t vl_hash, bool capture_dspark) {
+        if (!open_ || !q_ || cur_seq_pos_ <= 0) return false;
+        if ((int32_t) token_history_.size() != cur_seq_pos_ || (int32_t) dead_history_.size() != cur_seq_pos_) {
+            return false;
+        }
+        q_->wait();
+
+        // Pick slot: reuse same `pos` slot if present, else first invalid, else oldest LRU slot.
+        size_t slot = 0u;
+        bool picked = false;
+        for (size_t i = 0; i < turn_checkpoints_.size(); ++i) {
+            if (turn_checkpoints_[i].valid && turn_checkpoints_[i].pos == cur_seq_pos_) {
+                slot = i;
+                picked = true;
+                break;
+            }
+        }
+        if (!picked) {
+            for (size_t i = 0; i < turn_checkpoints_.size(); ++i) {
+                if (!turn_checkpoints_[i].valid) { slot = i; picked = true; break; }
+            }
+        }
+        if (!picked) {
+            uint64_t min_seq = turn_checkpoints_[0].lru_seq;
+            slot = 0u;
+            for (size_t i = 1; i < turn_checkpoints_.size(); ++i) {
+                if (turn_checkpoints_[i].lru_seq < min_seq) {
+                    min_seq = turn_checkpoints_[i].lru_seq;
+                    slot = i;
+                }
+            }
+        }
+
+        TurnCheckpoint& cp = turn_checkpoints_[slot];
+        cp.valid = false;
+        cp.pos = cur_seq_pos_;
+        cp.tokens = token_history_;
+        cp.dead = dead_history_;
+        cp.has_vl = has_vl;
+        cp.vl_token_count = vl_count;
+        cp.vl_hash = vl_hash;
+
+        // Snapshot all 40-layer SWA-128 rings (~11.25 MiB total) to host RAM.
+        const size_t per_layer = (size_t) kSwaRingCap * hp_.d_kv;
+        cp.swa_rings_host.resize(swa_rings_.size() * per_layer);
+        for (size_t L = 0; L < swa_rings_.size(); ++L) {
+            q_->memcpy(cp.swa_rings_host.data() + L * per_layer, swa_rings_[L].data, per_layer * sizeof(float));
+        }
+
+        // Snapshot CSA2 4-source entry counts + ratio==2 odd-token staging vectors (~12 KiB max).
+        cp.csa2_snaps.resize(kv_caches_.size());
+        for (size_t s = 0; s < kv_caches_.size(); ++s) {
+            const Csa2SourceKvCache& kv = kv_caches_[s];
+            auto& sn = cp.csa2_snaps[s];
+            sn.n_entries = kv.n_entries;
+            sn.has_staged = kv.has_staged;
+            if (kv.ratio == 2 && kv.has_staged && kv.stage_ckv && kv.stage_cgate) {
+                sn.stage_ckv.resize(hp_.d_kv);
+                sn.stage_cgate.resize(hp_.d_kv);
+                q_->memcpy(sn.stage_ckv.data(), kv.stage_ckv, (size_t) hp_.d_kv * sizeof(float));
+                q_->memcpy(sn.stage_cgate.data(), kv.stage_cgate, (size_t) hp_.d_kv * sizeof(float));
+            } else {
+                sn.stage_ckv.clear();
+                sn.stage_cgate.clear();
+            }
+        }
+        q_->wait();
+
+        cp.has_dspark_swa = false;
+        cp.dspark_swa_host.clear();
+        if (capture_dspark && dspark_.is_open()) {
+            cp.has_dspark_swa = dspark_.save_swa_rings(cp.dspark_swa_host);
+        }
+        cp.lru_seq = ++turn_cp_seq_;
+        cp.valid = true;
+        return true;
+    }
+
+    bool restore_turn_checkpoint(int slot_idx, bool restore_dspark) {
+        if (!open_ || !q_ || slot_idx < 0 || (size_t) slot_idx >= turn_checkpoints_.size()) return false;
+        TurnCheckpoint& cp = turn_checkpoints_[(size_t) slot_idx];
+        if (!cp.valid || cp.pos <= 0) return false;
+        const size_t per_layer = (size_t) kSwaRingCap * hp_.d_kv;
+        if (cp.swa_rings_host.size() != swa_rings_.size() * per_layer) return false;
+        if (cp.csa2_snaps.size() != kv_caches_.size()) return false;
+
+        q_->wait();
+        cur_seq_pos_ = cp.pos;
+        last_dspark_feat_pos0_ = cp.pos;
+        last_dspark_feat_count_ = 0u;
+        token_history_ = cp.tokens;
+        dead_history_ = cp.dead;
+
+        for (size_t L = 0; L < swa_rings_.size(); ++L) {
+            q_->memcpy(swa_rings_[L].data, cp.swa_rings_host.data() + L * per_layer, per_layer * sizeof(float));
+        }
+        for (size_t s = 0; s < kv_caches_.size(); ++s) {
+            Csa2SourceKvCache& kv = kv_caches_[s];
+            const auto& sn = cp.csa2_snaps[s];
+            kv.n_entries = sn.n_entries;
+            kv.has_staged = sn.has_staged;
+            if (kv.ratio == 2 && kv.has_staged && kv.stage_ckv && kv.stage_cgate &&
+                sn.stage_ckv.size() == hp_.d_kv && sn.stage_cgate.size() == hp_.d_kv) {
+                q_->memcpy(kv.stage_ckv, sn.stage_ckv.data(), (size_t) hp_.d_kv * sizeof(float));
+                q_->memcpy(kv.stage_cgate, sn.stage_cgate.data(), (size_t) hp_.d_kv * sizeof(float));
+            }
+        }
+        q_->wait();
+
+        if (dspark_.is_open()) {
+            if (restore_dspark && cp.has_dspark_swa) {
+                (void) dspark_.restore_swa_rings(cp.dspark_swa_host);
+            } else {
+                dspark_.reset();
+            }
+        }
+        // Any checkpoint beyond `cp.pos` will have its Global KV entries overwritten by upcoming delta tokens.
+        invalidate_checkpoints_after(cp.pos);
+        cp.lru_seq = ++turn_cp_seq_;
+        return true;
+    }
+
+    static constexpr uint32_t kTurnCheckpointSlots = 4u;
+    struct Csa2SlotSnap {
+        uint32_t n_entries = 0;
+        bool has_staged = false;
+        std::vector<float> stage_ckv;
+        std::vector<float> stage_cgate;
+    };
+    struct TurnCheckpoint {
+        bool valid = false;
+        int32_t pos = 0;
+        std::vector<int32_t> tokens;
+        std::vector<uint8_t> dead;
+        bool has_vl = false;
+        uint32_t vl_token_count = 0;
+        uint64_t vl_hash = 0;
+        std::vector<float> swa_rings_host;
+        std::vector<Csa2SlotSnap> csa2_snaps;
+        bool has_dspark_swa = false;
+        std::vector<float> dspark_swa_host;
+        uint64_t lru_seq = 0;
+    };
+
     static constexpr uint32_t kL3BankSlots = 8u;
     static constexpr uint32_t kL3HostBanks = 4u;
     static constexpr uint32_t kL2PinBanks = 3u;
+    static constexpr uint32_t kDevStageBanks = 2u;
     static constexpr uint32_t kMaxWinRollback = 8u;
     static constexpr uint32_t kTaskRingSlots = 64u;
     static constexpr uint32_t kMaxBatchTasks = 48u;
@@ -3801,6 +4317,7 @@ private:
     Ds4PackMetadata meta_{};
     Ds4HyperParams hp_{};
     std::unique_ptr<sycl::queue> q_;
+    std::unique_ptr<sycl::queue> q_copy_;
     std::string device_name_;
     uint64_t device_global_mem_ = 0;
     bool is_integrated_gpu_ = false;
@@ -3882,6 +4399,10 @@ private:
     float* dev_exp_tok_wts_ = nullptr;
     float* dev_logits_out_ = nullptr;
     uint8_t* dev_exp_stage_ = nullptr;
+    std::array<uint8_t*, kDevStageBanks> dev_exp_stage_buf_{nullptr, nullptr};
+    std::array<sycl::event, kDevStageBanks> stage_compute_done_ev_{};
+    std::array<sycl::event, kDevStageBanks> stage_copy_ev_{};
+    uint32_t dev_stage_cursor_ = 0;
     float* dev_batched_act_ = nullptr;
     float* dev_batched_out_ = nullptr;
     Ds4ExpertTaskDesc* dev_task_ring_ = nullptr;
@@ -3945,9 +4466,15 @@ private:
     double prof_l3_nvme_wait_ms_ = 0.0;
     double prof_l3_submit_ms_ = 0.0;
     double prof_lm_head_ms_ = 0.0;
+    uint64_t dma_h2d_banks_ = 0;
+    uint64_t dma_h2d_bytes_ = 0;
+    uint64_t dma_h2d_overlapped_banks_ = 0;
+    double dma_h2d_wait_ms_ = 0.0;
     int32_t cur_seq_pos_ = 0;
     std::vector<int32_t> token_history_;
     std::vector<uint8_t> dead_history_;
+    std::array<TurnCheckpoint, kTurnCheckpointSlots> turn_checkpoints_{};
+    uint64_t turn_cp_seq_ = 0;
     uint64_t l1_hits_ = 0;
     uint64_t l2_hits_ = 0;
     uint64_t l3_hits_ = 0;

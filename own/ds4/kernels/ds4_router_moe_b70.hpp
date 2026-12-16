@@ -1580,7 +1580,7 @@ inline bool launch_batched_experts_f32(sycl::queue& q, const Ds4ExpertTaskDesc* 
                                        uint32_t max_nt, uint32_t tc, const float* X_norm, float* batched_act,
                                        float* batched_out, float* sub_out, uint32_t D, uint32_t d_ff,
                                        int32_t gu_type, size_t gu_rb, size_t up_off, int32_t d_type, size_t d_rb,
-                                       size_t down_off, float clamp_val) {
+                                       size_t down_off, float clamp_val, sycl::event* out_last_ev = nullptr) {
     if (n_tasks == 0u || tc == 0u) return true;
     if (!ds4_batched_expert_types_supported(gu_type, d_type, D, d_ff)) return false;
 
@@ -1598,11 +1598,12 @@ inline bool launch_batched_experts_f32(sycl::queue& q, const Ds4ExpertTaskDesc* 
 
     const size_t wg = 256;
     const size_t gs1 = (((size_t) D + wg - 1u) / wg) * wg;
-    q.submit([&](sycl::handler& h) {
+    sycl::event ev = q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<2>({(size_t) tc, gs1}, {1, wg}),
                        detail_ds4_moe::BatchedExpertDeterministicReduceKernel{
                            tasks, batched_out, sub_out, n_tasks, tc, D});
     });
+    if (out_last_ev) *out_last_ev = ev;
     return true;
 }
 
@@ -1685,21 +1686,25 @@ inline void launch_gather_rows(sycl::queue& q, const float* src, const int32_t* 
 }
 
 inline void launch_scatter_add_weighted(sycl::queue& q, const float* src, const int32_t* tok_ids,
-                                        const float* tok_weights, float* dst, uint32_t nt, uint32_t D) {
+                                        const float* tok_weights, float* dst, uint32_t nt, uint32_t D,
+                                        sycl::event* out_last_ev = nullptr) {
     if (nt == 0u) return;
     const size_t wg = 256;
     const size_t gs = ((size_t) D + wg - 1u) / wg * wg;
-    q.submit([&](sycl::handler& h) {
+    sycl::event ev = q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<2>({(size_t) nt, gs}, {1, wg}),
                        detail_ds4_moe::ScatterAddWeightedKernel{src, tok_ids, tok_weights, dst, nt, D});
     });
+    if (out_last_ev) *out_last_ev = ev;
 }
 
-inline void launch_add_inplace(sycl::queue& q, float* dst, const float* src, size_t count, float alpha = 1.0f) {
+inline void launch_add_inplace(sycl::queue& q, float* dst, const float* src, size_t count, float alpha = 1.0f,
+                               sycl::event* out_last_ev = nullptr) {
     if (count == 0u) return;
-    q.submit([&](sycl::handler& h) {
+    sycl::event ev = q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::range<1>(count), detail_ds4_moe::AddInplaceKernel{dst, src, count, alpha});
     });
+    if (out_last_ev) *out_last_ev = ev;
 }
 
 inline void launch_scale_inplace(sycl::queue& q, float* dst, size_t count, float alpha) {

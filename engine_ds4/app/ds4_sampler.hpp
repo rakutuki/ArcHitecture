@@ -192,10 +192,23 @@ struct SplitMix64 {
     }
 };
 
+// Normalized sparse probability distribution produced by Ds4TokenSampler (used for lossless Speculative Rejection Sampling).
+struct SparseProbDist {
+    std::vector<std::pair<int32_t, double>> items; // (token_id, probability), sum(prob) == 1.0
+
+    double prob_of(int32_t tok) const noexcept {
+        for (const auto& [tid, p] : items) {
+            if (tid == tok) return p;
+        }
+        return 0.0;
+    }
+};
+
 // Apply penalties + logit_bias/LangGuard + Top-n-sigma / Top-K / Temperature / Min-P / Top-P and sample one token.
 // When `temperature <= 0` and no bias/penalties are active, performs exact argmax identical to Ds4Engine::run_bench_decode.
 class Ds4TokenSampler {
 public:
+    using DistType = SparseProbDist;
     void prepare(uint32_t vocab_size, const Ds4ServeSampling& spec,
                  const archi_own::lang_guard::BiasGroupRegistry& registry,
                  std::string& err) {
@@ -242,8 +255,14 @@ public:
         if (has_guard_bias_) tracker_.on_token(tok);
     }
 
-    int32_t sample_one(const float* raw_logits, const std::vector<int32_t>& recent_tokens) {
+    /// Compute normalized sparse target/draft distribution p(.) after bias, penalties, top_nsigma, top_k,
+    /// temperature, min_p, and top_p filtering. Does not advance RNG or LangGuard tracker state.
+    void compute_distribution(const float* raw_logits, const std::vector<int32_t>& recent_tokens,
+                              SparseProbDist& out_dist) {
+        out_dist.items.clear();
         const uint32_t V = vocab_size_;
+        if (V == 0u || raw_logits == nullptr) return;
+
         const bool guard_on = has_guard_bias_ && tracker_.active_request() &&
                               !tracker_.in_think() && !tracker_.in_code_block() && !tracker_.auto_relaxed();
         const float* bias_ptr = guard_on ? active_bias_.data()
@@ -251,27 +270,22 @@ public:
         const bool use_pen = (spec_.base.penalty_repeat != 1.0f || spec_.base.penalty_freq != 0.0f ||
                               spec_.base.penalty_present != 0.0f) && !recent_tokens.empty();
 
-        // Fast exact greedy path (bit-identical to raw argmax when no modifiers are active)
         if (is_greedy() && !bias_ptr && !use_pen) {
             int32_t best = 0;
             float bv = raw_logits[0];
             for (uint32_t v = 1; v < V; ++v) {
-                if (raw_logits[v] > bv) {
-                    bv = raw_logits[v];
-                    best = (int32_t)v;
-                }
+                if (raw_logits[v] > bv) { bv = raw_logits[v]; best = (int32_t)v; }
             }
-            return best;
+            out_dist.items.emplace_back(best, 1.0);
+            return;
         }
 
-        // Copy logits + apply bias
         if (bias_ptr) {
             for (uint32_t v = 0; v < V; ++v) work_[v] = raw_logits[v] + bias_ptr[v];
         } else {
             std::memcpy(work_.data(), raw_logits, (size_t)V * sizeof(float));
         }
 
-        // Apply repetition / frequency / presence penalties over trailing window
         if (use_pen) {
             const int last_n = spec_.base.penalty_last_n > 0 ? spec_.base.penalty_last_n : 64;
             const size_t start = recent_tokens.size() > (size_t)last_n ? (recent_tokens.size() - (size_t)last_n) : 0u;
@@ -286,33 +300,30 @@ public:
             const float pp = spec_.base.penalty_present;
             for (const auto& [tid, cnt] : counts) {
                 float& lg = work_[(size_t)tid];
-                if (pr != 1.0f && pr > 0.0f) {
-                    lg = (lg > 0.0f) ? (lg / pr) : (lg * pr);
-                }
+                if (pr != 1.0f && pr > 0.0f) lg = (lg > 0.0f) ? (lg / pr) : (lg * pr);
                 if (pf != 0.0f) lg -= pf * (float)cnt;
                 if (pp != 0.0f) lg -= pp;
             }
         }
 
-        // Greedy after modifiers
         if (is_greedy()) {
             int32_t best = 0;
             float bv = work_[0];
             for (uint32_t v = 1; v < V; ++v) {
-                if (work_[v] > bv) {
-                    bv = work_[v];
-                    best = (int32_t)v;
-                }
+                if (work_[v] > bv) { bv = work_[v]; best = (int32_t)v; }
             }
-            return best;
+            out_dist.items.emplace_back(best, 1.0);
+            return;
         }
 
-        // Stochastic sampling: Top-n-sigma -> Top-K -> Temperature -> Softmax -> Min-P -> Top-P -> Draw
         float max_l = -std::numeric_limits<float>::infinity();
         for (uint32_t v = 0; v < V; ++v) {
             if (std::isfinite(work_[v]) && work_[v] > max_l) max_l = work_[v];
         }
-        if (!std::isfinite(max_l)) return 0;
+        if (!std::isfinite(max_l)) {
+            out_dist.items.emplace_back(0, 1.0);
+            return;
+        }
 
         float thresh_nsigma = -std::numeric_limits<float>::infinity();
         if (spec_.top_nsigma > 0.0f) {
@@ -340,14 +351,12 @@ public:
         const int top_k = std::clamp(spec_.base.top_k > 0 ? spec_.base.top_k : 64, 1, (int)V);
         cands_.clear();
         cands_.reserve((size_t)std::min<uint32_t>(V, 256u));
-        // Collect top-K candidates above n-sigma threshold (or full scan via partial_sort)
         if (thresh_nsigma > -1e30f) {
             for (uint32_t v = 0; v < V; ++v) {
                 if (work_[v] >= thresh_nsigma) cands_.emplace_back(work_[v], (int32_t)v);
             }
             if (cands_.empty()) cands_.emplace_back(max_l, 0);
         } else {
-            // Fast two-pass: maintain top_k via partial_sort over all finite logits
             cands_.resize(V);
             for (uint32_t v = 0; v < V; ++v) cands_[v] = {work_[v], (int32_t)v};
         }
@@ -368,17 +377,18 @@ public:
             probs_[i] = p;
             sum_p += p;
         }
-        if (sum_p <= 0.0) return cands_[0].second;
+        if (sum_p <= 0.0) {
+            out_dist.items.emplace_back(cands_[0].second, 1.0);
+            return;
+        }
         for (size_t i = 0; i < k_eff; ++i) probs_[i] /= sum_p;
 
-        // min_p filter (always keep at least rank 0)
         size_t keep = k_eff;
         if (spec_.base.min_p > 0.0f && spec_.base.min_p <= 1.0f) {
             const double p_cut = probs_[0] * (double)spec_.base.min_p;
             keep = 1;
             while (keep < k_eff && probs_[keep] >= p_cut) ++keep;
         }
-        // top_p (nucleus) filter
         if (spec_.base.top_p > 0.0f && spec_.base.top_p < 1.0f) {
             double cum = 0.0;
             size_t nuc = 0;
@@ -392,13 +402,99 @@ public:
 
         double norm = 0.0;
         for (size_t i = 0; i < keep; ++i) norm += probs_[i];
-        const double u = rng_.next_unit() * norm;
-        double acc = 0.0;
-        for (size_t i = 0; i < keep; ++i) {
-            acc += probs_[i];
-            if (u <= acc) return cands_[i].second;
+        out_dist.items.reserve(keep);
+        if (norm <= 0.0) {
+            out_dist.items.emplace_back(cands_[0].second, 1.0);
+            return;
         }
-        return cands_[keep - 1].second;
+        for (size_t i = 0; i < keep; ++i) {
+            out_dist.items.emplace_back(cands_[i].second, probs_[i] / norm);
+        }
+    }
+
+    int32_t sample_from_dist(const SparseProbDist& dist) {
+        if (dist.items.empty()) return 0;
+        if (dist.items.size() == 1u) return dist.items[0].first;
+        const double u = rng_.next_unit();
+        double acc = 0.0;
+        for (const auto& [tid, p] : dist.items) {
+            acc += p;
+            if (u <= acc) return tid;
+        }
+        return dist.items.back().first;
+    }
+
+    /// Mathematically lossless Speculative Rejection Sampling (Leviathan et al. 2023):
+    ///   - Accepts `draft_tok` with probability min(1, p(draft_tok) / q(draft_tok)).
+    ///   - On rejection, draws `out_tok` from normalized residual distribution norm(max(0, p - q)).
+    ///   - Guarantees P(output == v) == p(v) identically for every token v in vocabulary.
+    bool speculative_accept_or_resample(const SparseProbDist& p_target, const SparseProbDist& q_draft,
+                                        int32_t draft_tok, int32_t& out_tok) {
+        const double px = p_target.prob_of(draft_tok);
+        const double qx = q_draft.prob_of(draft_tok);
+        if (qx > 0.0) {
+            if (px >= qx) {
+                out_tok = draft_tok;
+                return true;
+            }
+            const double r = rng_.next_unit();
+            if (r * qx <= px) {
+                out_tok = draft_tok;
+                return true;
+            }
+        }
+        // Reject: sample from normalized residual max(0, p - q) (only support of p can be > 0).
+        double sum_res = 0.0;
+        for (const auto& [tid, pv] : p_target.items) {
+            const double diff = pv - q_draft.prob_of(tid);
+            if (diff > 0.0) sum_res += diff;
+        }
+        if (sum_res > 0.0) {
+            const double u = rng_.next_unit() * sum_res;
+            double acc = 0.0;
+            int32_t last_tid = p_target.items[0].first;
+            for (const auto& [tid, pv] : p_target.items) {
+                const double diff = pv - q_draft.prob_of(tid);
+                if (diff > 0.0) {
+                    last_tid = tid;
+                    acc += diff;
+                    if (u <= acc) {
+                        out_tok = tid;
+                        return false;
+                    }
+                }
+            }
+            out_tok = last_tid;
+            return false;
+        }
+        out_tok = sample_from_dist(p_target);
+        return false;
+    }
+
+    int32_t sample_one(const float* raw_logits, const std::vector<int32_t>& recent_tokens) {
+        const uint32_t V = vocab_size_;
+        const bool guard_on = has_guard_bias_ && tracker_.active_request() &&
+                              !tracker_.in_think() && !tracker_.in_code_block() && !tracker_.auto_relaxed();
+        const float* bias_ptr = guard_on ? active_bias_.data()
+                                         : (!manual_bias_.empty() ? manual_bias_.data() : nullptr);
+        const bool use_pen = (spec_.base.penalty_repeat != 1.0f || spec_.base.penalty_freq != 0.0f ||
+                              spec_.base.penalty_present != 0.0f) && !recent_tokens.empty();
+
+        // Fast exact greedy path (bit-identical to raw argmax when no modifiers are active)
+        if (is_greedy() && !bias_ptr && !use_pen) {
+            int32_t best = 0;
+            float bv = raw_logits[0];
+            for (uint32_t v = 1; v < V; ++v) {
+                if (raw_logits[v] > bv) {
+                    bv = raw_logits[v];
+                    best = (int32_t)v;
+                }
+            }
+            return best;
+        }
+
+        compute_distribution(raw_logits, recent_tokens, tmp_dist_);
+        return sample_from_dist(tmp_dist_);
     }
 
 private:
@@ -412,6 +508,7 @@ private:
     std::vector<float> work_;
     std::vector<std::pair<float, int32_t>> cands_;
     std::vector<double> probs_;
+    SparseProbDist tmp_dist_;
 };
 
 } // namespace archi_ds4

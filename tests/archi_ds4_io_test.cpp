@@ -728,6 +728,67 @@ static void test8_eviction_guard_wiring() {
     arena.close();
 }
 
+static void test9_engram_mxfp8_dual_format() {
+    std::puts("[9] Ds4EngramReader dual-format auto-detect (MXFP8 264B/row + 272B slot stride vs Q5_K 176B/row)");
+    TempDirGuard td("engram_mxfp8");
+    const uint64_t n_rows_l01 = 64;
+    const uint64_t n_rows_l14 = 64;
+    const uint64_t n_rows = n_rows_l01 + n_rows_l14;
+    const fs::path bin_path = td.dir / "engram_mxfp8.bin";
+
+    std::vector<uint8_t> file_buf(kDs4EngramMxfp8HeaderBytes + n_rows * kDs4EngramMxfp8RowBytes, 0u);
+    std::memcpy(file_buf.data(), "DS4ENGM8", 8);
+    const uint32_t ver = 1u, rb = kDs4EngramMxfp8RowBytes, dim = 256u, gs = 32u, flags = 1u;
+    const uint64_t toff = kDs4EngramMxfp8HeaderBytes;
+    std::memcpy(file_buf.data() + 8, &ver, 4);
+    std::memcpy(file_buf.data() + 12, &rb, 4);
+    std::memcpy(file_buf.data() + 16, &dim, 4);
+    std::memcpy(file_buf.data() + 20, &gs, 4);
+    std::memcpy(file_buf.data() + 24, &toff, 8);
+    std::memcpy(file_buf.data() + 32, &n_rows_l01, 8);
+    std::memcpy(file_buf.data() + 40, &n_rows_l14, 8);
+    std::memcpy(file_buf.data() + 48, &n_rows, 8);
+    std::memcpy(file_buf.data() + 56, &flags, 4);
+    for (uint64_t r = 0; r < n_rows; ++r) {
+        fill_pattern(file_buf.data() + toff + r * rb, rb, 0x55AA0000ull + r);
+    }
+    CHECK(write_file_bytes(bin_path, file_buf));
+
+    Ds4EngramConfig cfg{};
+    cfg.format = Ds4EngramFormat::Auto;
+    cfg.lru_cache_max_bytes = 2ull << 20;
+    Ds4EngramReader reader;
+    std::string err;
+    CHECK(reader.open(bin_path.string(), cfg, err));
+    CHECK(reader.is_mxfp8());
+    CHECK(reader.config().row_bytes == 264u);
+    CHECK(reader.config().table_offset == 4096ull);
+    CHECK(reader.config().n_rows == n_rows);
+    CHECK(reader.gpu_slot_stride() == 272u);
+
+    // Cold miss fetch + warm LRU hit fetch with 272 B stride padding guard
+    const uint32_t rids[6] = {0u, 15u, 63u, 64u, 99u, 127u};
+    std::vector<uint8_t> out_cold(6u * 272u, 0xA5u);
+    Ds4EngramStats st_cold{};
+    CHECK(reader.fetch_rows_sync(rids, 6u, out_cold.data(), &st_cold, 15000, 272u));
+    CHECK(st_cold.cache_misses == 6u);
+    for (size_t i = 0; i < 6u; ++i) {
+        const uint8_t* exp = file_buf.data() + toff + (size_t) rids[i] * 264u;
+        CHECK(std::memcmp(out_cold.data() + i * 272u, exp, 264u) == 0);
+        // Padding bytes [264..271] must remain untouched
+        for (size_t p = 264u; p < 272u; ++p) CHECK(out_cold[i * 272u + p] == 0xA5u);
+    }
+    std::vector<uint8_t> out_warm(6u * 272u, 0x5Au);
+    Ds4EngramStats st_warm{};
+    CHECK(reader.fetch_rows_sync(rids, 6u, out_warm.data(), &st_warm, 15000, 272u));
+    CHECK(st_warm.cache_hits == 6u && st_warm.cache_misses == 0u);
+    for (size_t i = 0; i < 6u; ++i) {
+        const uint8_t* exp = file_buf.data() + toff + (size_t) rids[i] * 264u;
+        CHECK(std::memcmp(out_warm.data() + i * 272u, exp, 264u) == 0);
+    }
+    reader.close();
+}
+
 int main() {
     test1_integrity_and_fallback();
     test2_dispatch_probe_and_peer_retry();
@@ -736,10 +797,11 @@ int main() {
     test6_arena_3tier_and_mem_decommit();
     test7_cancelioex_safe_shutdown();
     test8_eviction_guard_wiring();
+    test9_engram_mxfp8_dual_format();
     if (g_fail != 0) {
         std::printf("archi_ds4_io_test: %d FAILED\n", g_fail);
         return 1;
     }
-    std::puts("archi_ds4_io_test: all 8 test groups passed");
+    std::puts("archi_ds4_io_test: all 9 test groups passed");
     return 0;
 }

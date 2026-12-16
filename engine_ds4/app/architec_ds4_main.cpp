@@ -801,6 +801,151 @@ int run_sycl_selftest() {
             std::fprintf(stderr, "[ds4-selftest] [PASS] Sampler (LangGuard after_think+fence) & Multi-Image .sve loader\n");
         }
 
+        // 13. Phase XT-1: EngramDequantMXFP8Kernel (Xe2 SLM 256-entry LUT + UE8M0 + 0xFF NaN guard + 272B stride) 0-ULP
+        {
+            constexpr uint32_t kRows = 16u;
+            constexpr uint32_t kStride = 272u;
+            std::vector<uint8_t> raw(kRows * kStride, 0xCCu);  // non-zero padding in [264..271] to verify stride isolation
+            // Covers full finite dynamic range + 0xFF NaN guard (2^-111 .. 2^+113 so all 256 F8_E4M3FN codes stay normal finite FP32)
+            const uint8_t test_scales[8] = {16u, 64u, 118u, 126u, 127u, 128u, 240u, 255u};
+            for (uint32_t r = 0; r < kRows; ++r) {
+                uint8_t* row = raw.data() + (size_t) r * kStride;
+                for (uint32_t d = 0; d < 256u; ++d) {
+                    row[d] = (uint8_t) ((d + r * 17u) & 0xFFu);  // covers all 256 F8_E4M3FN codes including 0x7F/0xFF NaN!
+                }
+                for (uint32_t g = 0; g < 8u; ++g) {
+                    row[256u + g] = test_scales[(g + r) & 7u];
+                }
+            }
+            // Dedicated extreme-exponent row (row 15): e=0 (2^-127) with normal w=2.0 (0x40), e=254 (2^127) with w=1.0 (0x38), e=255 (NaN->0)
+            {
+                uint8_t* row = raw.data() + (size_t) (kRows - 1u) * kStride;
+                for (uint32_t d = 0; d < 256u; ++d) row[d] = (d < 128u) ? 0x40u : 0x38u;
+                row[256u + 0u] = 0u;    // 2^-127 * 2.0 = 2^-126 (exact min normal FP32)
+                row[256u + 1u] = 1u;    // 2^-126 * 2.0 = 2^-125
+                row[256u + 4u] = 254u;  // 2^127  * 1.0 = 2^127  (exact max power-of-2 FP32)
+                row[256u + 7u] = 255u;  // NaN guard -> 0.0f
+            }
+            std::vector<float> ref_f32(kRows * 256u, 0.0f);
+            for (uint32_t r = 0; r < kRows; ++r) {
+                const uint8_t* row = raw.data() + (size_t) r * kStride;
+                for (uint32_t d = 0; d < 256u; ++d) {
+                    const float w = archi_own::ds4_fp4::fp8_e4m3_to_f32(row[d]);
+                    const float s = archi_own::ds4_fp4::ue8m0_to_f32(row[256u + (d >> 5)]);
+                    ref_f32[(size_t) r * 256u + d] = w * s;
+                }
+            }
+            uint8_t* d_raw = sycl::malloc_device<uint8_t>(raw.size(), q);
+            float* d_out = sycl::malloc_device<float>(ref_f32.size(), q);
+            q.memcpy(d_raw, raw.data(), raw.size());
+            archi_own::ds4_sycl::launch_engram_dequant_mxfp8(q, d_raw, d_out, kRows, kStride);
+            std::vector<float> got_f32(ref_f32.size(), -1.0f);
+            q.memcpy(got_f32.data(), d_out, got_f32.size() * sizeof(float)).wait();
+            sycl::free(d_raw, q);
+            sycl::free(d_out, q);
+            size_t bit_mismatches = 0;
+            size_t nonfinite = 0;
+            for (size_t i = 0; i < ref_f32.size(); ++i) {
+                if (!std::isfinite(got_f32[i])) ++nonfinite;
+                uint32_t a = 0, b = 0;
+                std::memcpy(&a, &ref_f32[i], 4);
+                std::memcpy(&b, &got_f32[i], 4);
+                // Allow signed zero equivalence (+0.0 vs -0.0); require exact bit match on all non-zero values
+                if (a != b && !(ref_f32[i] == 0.0f && got_f32[i] == 0.0f)) ++bit_mismatches;
+            }
+            if (bit_mismatches != 0u || nonfinite != 0u) {
+                std::fprintf(stderr, "FAIL: EngramDequantMXFP8Kernel mismatch=%zu nonfinite=%zu\n",
+                             bit_mismatches, nonfinite);
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] EngramDequantMXFP8Kernel (SLM 256-LUT + UE8M0 + 0xFF guard + 272B stride: 0-ULP EXACT)\n");
+        }
+
+        // 14. Phase XT-1: Lossless temperature > 0 Speculative Rejection Sampling (top_k + top_p, 100k trials)
+        {
+            archi_own::lang_guard::BiasGroupRegistry reg;
+            std::string gerr;
+            archi_ds4::Ds4ServeSampling sp{};
+            sp.base.temperature = 0.7f;
+            sp.base.top_k = 8;
+            sp.base.top_p = 0.92f;
+            sp.base.seed = 20261217ull;
+            archi_ds4::Ds4TokenSampler sampler;
+            sampler.prepare(12, sp, reg, gerr);
+
+            const std::vector<float> tgt_logits = {2.1f, 1.8f, 1.2f, 0.9f, 0.4f, 0.1f, -0.5f, -1.0f, -2.0f, -3.0f, -4.0f, -5.0f};
+            const std::vector<float> drf_logits = {1.5f, 2.3f, 0.6f, 1.4f, 0.2f, 0.5f, -0.2f, -0.8f, -1.5f, -2.5f, -3.5f, -4.5f};
+            std::vector<int32_t> empty_recent;
+            archi_ds4::SparseProbDist p_dist, q_dist;
+            sampler.compute_distribution(tgt_logits.data(), empty_recent, p_dist);
+            sampler.compute_distribution(drf_logits.data(), empty_recent, q_dist);
+
+            constexpr int kTrials = 100000;
+            std::vector<int> counts(12, 0);
+            int acc_cnt = 0;
+            for (int t = 0; t < kTrials; ++t) {
+                const int32_t x = sampler.sample_from_dist(q_dist);
+                int32_t out_tok = -1;
+                if (sampler.speculative_accept_or_resample(p_dist, q_dist, x, out_tok)) ++acc_cnt;
+                if (out_tok < 0 || out_tok >= 12) {
+                    std::fprintf(stderr, "FAIL: speculative_accept_or_resample OOB tok=%d\n", out_tok);
+                    return 1;
+                }
+                ++counts[(size_t) out_tok];
+            }
+            double tv_dist = 0.0;
+            for (int v = 0; v < 12; ++v) {
+                const double emp = (double) counts[(size_t) v] / (double) kTrials;
+                const double exact_p = p_dist.prob_of(v);
+                tv_dist += 0.5 * std::fabs(emp - exact_p);
+            }
+            if (tv_dist > 0.008) {
+                std::fprintf(stderr, "FAIL: Speculative Rejection Sampling TV=%.5f > 0.008\n", tv_dist);
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Lossless temp>0 Speculative Rejection Sampling (100k trials, TV=%.5f, accept=%.3f)\n",
+                         tv_dist, (double) acc_cnt / (double) kTrials);
+        }
+
+        // 15. Phase XT-1: Dual-Queue (q + q_copy sharing sycl::context) double-buffered H2D + Compute 0-bit integrity
+        {
+            sycl::queue q_copy(q.get_context(), dev, sycl::property::queue::in_order{});
+            constexpr size_t kN = 4096u;
+            float* h_pin0 = sycl::malloc_host<float>(kN, q);
+            float* h_pin1 = sycl::malloc_host<float>(kN, q);
+            float* d_stage0 = sycl::malloc_device<float>(kN, q);
+            float* d_stage1 = sycl::malloc_device<float>(kN, q);
+            float* d_acc = sycl::malloc_device<float>(kN, q);
+            q.memset(d_acc, 0, kN * sizeof(float)).wait();
+            for (size_t i = 0; i < kN; ++i) {
+                h_pin0[i] = (float) (i % 97u) * 0.25f;
+                h_pin1[i] = (float) ((i * 3u) % 89u) * 0.5f;
+            }
+            sycl::event ev_c0 = q_copy.memcpy(d_stage0, h_pin0, kN * sizeof(float));
+            sycl::event ev_c1 = q_copy.memcpy(d_stage1, h_pin1, kN * sizeof(float));
+            ev_c0.wait();
+            sycl::event ev_k0{};
+            launch_add_inplace(q, d_acc, d_stage0, kN, 1.0f, &ev_k0);
+            ev_c1.wait();
+            sycl::event ev_k1{};
+            launch_add_inplace(q, d_acc, d_stage1, kN, 1.0f, &ev_k1);
+            std::vector<float> got(kN, 0.0f);
+            ev_k0.wait();
+            ev_k1.wait();
+            q.memcpy(got.data(), d_acc, kN * sizeof(float)).wait();
+            bool ok_dq = true;
+            for (size_t i = 0; i < kN; ++i) {
+                if (got[i] != h_pin0[i] + h_pin1[i]) { ok_dq = false; break; }
+            }
+            sycl::free(h_pin0, q); sycl::free(h_pin1, q);
+            sycl::free(d_stage0, q); sycl::free(d_stage1, q); sycl::free(d_acc, q);
+            if (!ok_dq) {
+                std::fprintf(stderr, "FAIL: Dual-Queue q_copy + q_compute double-buffer mismatch\n");
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Dual-Queue Copy Engine (q_copy + q_compute double-buffer 0-bit match)\n");
+        }
+
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
@@ -896,6 +1041,12 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"prof_l3_nvme_wait_ms\": " << br.prof_l3_nvme_wait_ms << ",\n"
       << "  \"prof_l3_submit_ms\": " << br.prof_l3_submit_ms << ",\n"
       << "  \"prof_lm_head_ms\": " << br.prof_lm_head_ms << ",\n"
+      << "  \"dual_queue_dma\": " << (br.dual_queue_dma ? "true" : "false") << ",\n"
+      << "  \"dma_h2d_banks\": " << br.dma_h2d_banks << ",\n"
+      << "  \"dma_h2d_bytes\": " << br.dma_h2d_bytes << ",\n"
+      << "  \"dma_h2d_overlapped_banks\": " << br.dma_h2d_overlapped_banks << ",\n"
+      << "  \"dma_h2d_wait_ms\": " << br.dma_h2d_wait_ms << ",\n"
+      << "  \"dma_h2d_overlap_pct\": " << br.dma_h2d_overlap_pct << ",\n"
       << "  \"generated_tokens\": [";
     for (size_t i = 0; i < br.generated_tokens.size(); ++i) {
         f << br.generated_tokens[i] << (i + 1 < br.generated_tokens.size() ? ", " : "");
@@ -993,6 +1144,13 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
         const ServeCommand cmd = parse_serve_command(line);
         if (cmd.kind == CommandKind::Empty) continue;
         if (cmd.kind == CommandKind::Quit) break;
+        if (line == "RESET") {
+            eng.reset_kv_state();
+            eng.clear_turn_checkpoints();
+            std::fputs("OK reset\n", stdout);
+            std::fflush(stdout);
+            continue;
+        }
 
         if (cmd.kind == CommandKind::BiasDef) {
             std::string gname, gerr;
@@ -1085,6 +1243,9 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 std::fprintf(stderr, "[architec-ds4 --serve] generation error: %s\n", gerr.c_str());
                 std::printf("ERR %s\n", gerr.c_str());
             }
+            if (res.reused_tokens > 0) {
+                std::fputs(format_resume(res.reused_tokens).c_str(), stdout);
+            }
             DoneFields df{};
             df.generated = res.generated;
             df.prompt = res.prompt_tokens;
@@ -1093,12 +1254,12 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             df.finish = ok ? res.finish.c_str() : "stop";
             df.draft_accepted = res.drafts_accepted;
             df.draft_offered = res.drafts_offered;
-            df.reused = 0;
+            df.reused = res.reused_tokens;
             df.hits = res.l1_hits + res.l2_hits;
             df.lookups = res.l1_hits + res.l2_hits + res.l3_hits;
             df.ram_blobs = res.l2_hits;
             df.file_blobs = res.l3_hits;
-            df.prompt_read = res.prompt_tokens;
+            df.prompt_read = res.prompt_tokens - res.reused_tokens;
             std::fputs(format_done_line(df).c_str(), stdout);
             std::fflush(stdout);
             continue;
@@ -1131,6 +1292,12 @@ int main(int argc, char** argv) {
     std::string expert_profile_save;
     bool force_no_dspark = false;
     uint32_t bench_steps = 32u;
+    float bench_temp = 0.0f;
+    float bench_top_p = 0.95f;
+    int bench_top_k = 64;
+    uint64_t bench_seed = 42ull;
+    std::string verify_mxfp8_bin;
+    std::string verify_mxfp8_out;
     uint32_t idle_eviction_sec = 0u;
     std::string suite_gold_dir;
     std::string suite_out_dir;
@@ -1156,7 +1323,20 @@ int main(int argc, char** argv) {
         else if (a == "--no-dspark") force_no_dspark = true;
         else if (a == "--image-token-id") image_token_id = std::atoi(need("--image-token-id").c_str());
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need("--l1-slots").c_str());
-        else if (a == "--l2-gb") cfg.l2_budget_gb = std::atof(need("--l2-gb").c_str());
+        else if (a == "--l2-gb") {
+            const std::string v = need("--l2-gb");
+            cfg.l2_budget_gb = (v == "auto" || v == "AUTO") ? 47.0 : std::atof(v.c_str());
+        }
+        else if (a == "--no-dual-queue-dma") cfg.enable_dual_queue_dma = false;
+        else if (a == "--dual-queue-dma") cfg.enable_dual_queue_dma = (std::atoi(need("--dual-queue-dma").c_str()) != 0);
+        else if (a == "--no-turn-checkpoint") cfg.enable_turn_checkpoint = false;
+        else if (a == "--turn-checkpoint") cfg.enable_turn_checkpoint = (std::atoi(need("--turn-checkpoint").c_str()) != 0);
+        else if (a == "--bench-temp") bench_temp = (float) std::atof(need("--bench-temp").c_str());
+        else if (a == "--bench-top-p") bench_top_p = (float) std::atof(need("--bench-top-p").c_str());
+        else if (a == "--bench-top-k") bench_top_k = std::atoi(need("--bench-top-k").c_str());
+        else if (a == "--bench-seed") bench_seed = (uint64_t) std::strtoull(need("--bench-seed").c_str(), nullptr, 10);
+        else if (a == "--verify-mxfp8-bin") verify_mxfp8_bin = need("--verify-mxfp8-bin");
+        else if (a == "--verify-mxfp8-out") verify_mxfp8_out = need("--verify-mxfp8-out");
         else if (a == "--vram-reserve-gb") cfg.vram_reserve_gb = std::atof(need("--vram-reserve-gb").c_str());
         else if (a == "--engram-lru-mb") cfg.engram_lru_mb = (uint64_t) std::strtoull(need("--engram-lru-mb").c_str(), nullptr, 10);
         else if (a == "--max-ctx" || a == "--max-context") cfg.max_ctx = (uint32_t) std::atoi(need(a.c_str()).c_str());
@@ -1193,6 +1373,49 @@ int main(int argc, char** argv) {
     }
 
     if (selftest) return run_sycl_selftest();
+
+    if (!verify_mxfp8_bin.empty()) {
+        // Standalone GPU MXFP8 Engram reader + EngramDequantMXFP8Kernel verification against Python reference.
+        archi_own::ds4_io::Ds4EngramConfig ecfg{};
+        ecfg.format = archi_own::ds4_io::Ds4EngramFormat::Auto;
+        ecfg.lru_cache_max_bytes = 16ull << 20;
+        archi_own::ds4_io::Ds4EngramReader reader;
+        std::string merr;
+        if (!reader.open(verify_mxfp8_bin, ecfg, merr)) {
+            std::fprintf(stderr, "[verify-mxfp8] ERROR open: %s\n", merr.c_str());
+            return 1;
+        }
+        if (!reader.is_mxfp8()) {
+            std::fprintf(stderr, "[verify-mxfp8] ERROR: file not detected as MXFP8\n");
+            return 1;
+        }
+        const uint32_t n_rows = (uint32_t) (std::min<uint64_t>)(reader.config().n_rows, 256ull);
+        const uint32_t stride = reader.gpu_slot_stride();
+        std::vector<uint32_t> rids(n_rows);
+        for (uint32_t i = 0; i < n_rows; ++i) rids[i] = i;
+        std::vector<uint8_t> h_raw((size_t) n_rows * stride, 0u);
+        if (!reader.fetch_rows_sync(rids.data(), n_rows, h_raw.data(), nullptr, 30000, stride)) {
+            std::fprintf(stderr, "[verify-mxfp8] ERROR fetch_rows_sync failed\n");
+            return 1;
+        }
+        auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+        sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
+        sycl::queue q(dev, sycl::property::queue::in_order{});
+        uint8_t* d_raw = sycl::malloc_device<uint8_t>(h_raw.size(), q);
+        float* d_out = sycl::malloc_device<float>((size_t) n_rows * 256u, q);
+        q.memcpy(d_raw, h_raw.data(), h_raw.size());
+        archi_own::ds4_sycl::launch_engram_dequant_mxfp8(q, d_raw, d_out, n_rows, stride);
+        std::vector<float> h_out((size_t) n_rows * 256u, 0.0f);
+        q.memcpy(h_out.data(), d_out, h_out.size() * sizeof(float)).wait();
+        sycl::free(d_raw, q);
+        sycl::free(d_out, q);
+        if (!verify_mxfp8_out.empty()) {
+            std::ofstream ofs(verify_mxfp8_out, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(h_out.data()), (std::streamsize) (h_out.size() * sizeof(float)));
+        }
+        std::printf("[verify-mxfp8] OK rows=%u stride=%u\n", n_rows, stride);
+        return 0;
+    }
 
     if (cfg.pack_dir.empty()) {
         std::fprintf(stderr, "Usage: architec-ds4 --pack-dir <dir> [--parity-check <.ds4gold> [--parity-pin-discrete]] "
@@ -1528,23 +1751,78 @@ int main(int argc, char** argv) {
                 return 1;
             }
             archi_ds4::Ds4BenchDecodeResult br;
-            if (!eng.run_bench_decode(toks, bench_steps, br, err, use_dspark)) {
-                std::fprintf(stderr, "[architec-ds4] ERROR bench_decode: %s\n", err.c_str());
-                return 1;
+            if (bench_temp > 0.0f) {
+                // Phase XT-1: Stochastic temperature > 0 benchmark via run_serve_generation (lossless DSpark Rejection Sampling).
+                archi_own::lang_guard::BiasGroupRegistry empty_reg;
+                archi_ds4::Ds4ServeSampling sp{};
+                sp.base.temperature = bench_temp;
+                sp.base.top_p = bench_top_p;
+                sp.base.top_k = bench_top_k;
+                sp.base.seed = bench_seed;
+                archi_ds4::Ds4TokenSampler sampler;
+                std::string serr;
+                sampler.prepare(eng.hparams().vocab_size, sp, empty_reg, serr);
+                const std::vector<int32_t> no_eos;
+                std::atomic<bool> no_stop{false};
+                archi_ds4::Ds4Engine::ServeGenResult sres;
+                eng.clear_turn_checkpoints();
+                const bool prev_cp = eng.turn_checkpoint_enabled();
+                eng.set_turn_checkpoint(false);
+                if (!eng.run_serve_generation(
+                        toks, nullptr, image_token_id, bench_steps, use_dspark, no_eos, no_stop, sampler,
+                        [](int64_t, int64_t, double) {},
+                        [&](int32_t tok) { br.generated_tokens.push_back(tok); },
+                        sres, err)) {
+                    eng.set_turn_checkpoint(prev_cp);
+                    std::fprintf(stderr, "[architec-ds4] ERROR bench_decode(temp=%.2f): %s\n", bench_temp, err.c_str());
+                    return 1;
+                }
+                eng.set_turn_checkpoint(prev_cp);
+                br.prompt_tokens = (uint32_t) sres.prompt_tokens;
+                br.decode_steps = (uint32_t) sres.generated;
+                br.dspark_enabled = use_dspark && eng.has_dspark();
+                br.dspark_draft_max = br.dspark_enabled ? cfg.dspark_draft_max : 0u;
+                br.dspark_p_min = br.dspark_enabled ? cfg.dspark_p_min : 0.0f;
+                br.prefill_ms = sres.prompt_ms;
+                br.prefill_tok_s = (sres.prompt_ms > 0.0) ? ((double) sres.prompt_tokens * 1000.0 / sres.prompt_ms) : 0.0;
+                const uint32_t timed_s = (sres.generated > 1) ? (uint32_t) (sres.generated - 1) : 1u;
+                br.decode_ms = sres.decode_ms;
+                br.decode_tok_s = (sres.decode_ms > 0.0) ? ((double) timed_s * 1000.0 / sres.decode_ms) : 0.0;
+                br.decode_ms_per_tok = (sres.decode_ms > 0.0) ? (sres.decode_ms / (double) timed_s) : 0.0;
+                br.l1_hits = (uint64_t) sres.l1_hits;
+                br.l2_hits = (uint64_t) sres.l2_hits;
+                br.l3_hits = (uint64_t) sres.l3_hits;
+                br.dspark_drafted = (uint64_t) sres.drafts_offered;
+                br.dspark_accepted = (uint64_t) sres.drafts_accepted;
+                br.dspark_accept_rate = (sres.drafts_offered > 0)
+                                            ? ((double) sres.drafts_accepted / (double) sres.drafts_offered)
+                                            : 0.0;
+                br.dual_queue_dma = eng.dual_queue_dma_enabled();
+                br.l1_vram_gib = (double) eng.l1_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
+                br.l2_ram_gib = (double) eng.arena().stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
+            } else {
+                if (!eng.run_bench_decode(toks, bench_steps, br, err, use_dspark)) {
+                    std::fprintf(stderr, "[architec-ds4] ERROR bench_decode: %s\n", err.c_str());
+                    return 1;
+                }
             }
             const double rnds = (br.dspark_rounds > 0u) ? (double) br.dspark_rounds : 1.0;
-            std::printf("[BENCH-DECODE %s] prompt=%u prefill=%.1fms (%.1f tok/s) decode=%u steps=%.1fms "
+            std::printf("[BENCH-DECODE %s temp=%.2f] prompt=%u prefill=%.1fms (%.1f tok/s) decode=%u steps=%.1fms "
                         "(%.2f tok/s, %.2f ms/tok) hits(L1=%llu,L2=%llu,L3=%llu) "
                         "dspark(rounds=%llu,acc=%llu/%llu=%.3f,mean_tok=%.2f,draft=%.1fms,ver=%.1fms,inj=%.1fms) "
+                        "dma(dualq=%d,banks=%llu,ovl=%llu=%.1f%%,wait=%.1fms,MiB=%.1f) "
                         "prof_ms/rnd(eng=%.1f,gpu_lay=%.1f,l1sub=%.1f,l2gpu=%.1f,l2cpu=%.1f,l3nvme=%.1f,l3sub=%.1f,lm=%.1f) "
                         "WS=%.2f->%.2f GiB (bloat=%.3f GiB, priv_delta=%.1f MiB)\n",
-                        br.dspark_enabled ? "DSPARK-ON" : "DSPARK-OFF",
+                        br.dspark_enabled ? "DSPARK-ON" : "DSPARK-OFF", bench_temp,
                         br.prompt_tokens, br.prefill_ms, br.prefill_tok_s, br.decode_steps, br.decode_ms,
                         br.decode_tok_s, br.decode_ms_per_tok,
                         (unsigned long long) br.l1_hits, (unsigned long long) br.l2_hits, (unsigned long long) br.l3_hits,
                         (unsigned long long) br.dspark_rounds, (unsigned long long) br.dspark_accepted,
                         (unsigned long long) br.dspark_drafted, br.dspark_accept_rate, br.dspark_mean_tok_per_round,
                         br.dspark_draft_ms, br.dspark_verify_ms, br.dspark_inject_ms,
+                        br.dual_queue_dma ? 1 : 0, (unsigned long long) br.dma_h2d_banks,
+                        (unsigned long long) br.dma_h2d_overlapped_banks, br.dma_h2d_overlap_pct,
+                        br.dma_h2d_wait_ms, (double) br.dma_h2d_bytes / (1024.0 * 1024.0),
                         br.prof_engram_ms / rnds, br.prof_gpu_layer_ms / rnds, br.prof_l1_submit_ms / rnds,
                         br.prof_l2_gpu_ms / rnds, br.prof_l2_cpu_ms / rnds, br.prof_l3_nvme_wait_ms / rnds,
                         br.prof_l3_submit_ms / rnds, br.prof_lm_head_ms / rnds,
