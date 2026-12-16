@@ -490,7 +490,14 @@ public:
         }
 
         // 9. Arm unmodified AD-492 ServeEvictionGuard<SyclDs4Ops, Ds4ArenaSource>, persistent CPU pool & STRP counters.
-        router_counts_.assign((size_t) meta_.n_layers * meta_.n_expert, 0ull);
+        const size_t total_exp_slots = (size_t) meta_.n_layers * meta_.n_expert;
+        router_counts_.assign(total_exp_slots, 0ull);
+        router_text_counts_.assign(total_exp_slots, 0ull);
+        router_text_wsum_.assign(total_exp_slots, 0.0);
+        router_vis_counts_.assign(total_exp_slots, 0ull);
+        router_vis_wsum_.assign(total_exp_slots, 0.0);
+        router_text_tokens_ = 0ull;
+        router_vis_tokens_ = 0ull;
         cpu_pool_.start(cfg_.cpu_threads);
         SyclDs4Ops::active_queue() = q_.get();
         SyclDs4Ops::progress().beats.store(0);
@@ -547,6 +554,12 @@ public:
         dense_dev_.clear();
         l1_dev_ptrs_.clear();
         router_counts_.clear();
+        router_text_counts_.clear();
+        router_text_wsum_.clear();
+        router_vis_counts_.clear();
+        router_vis_wsum_.clear();
+        router_text_tokens_ = 0ull;
+        router_vis_tokens_ = 0ull;
         q_copy_.reset();
         q_.reset();
     }
@@ -1040,6 +1053,69 @@ public:
 
     void reset_router_counts() {
         std::fill(router_counts_.begin(), router_counts_.end(), 0ull);
+        std::fill(router_text_counts_.begin(), router_text_counts_.end(), 0ull);
+        std::fill(router_text_wsum_.begin(), router_text_wsum_.end(), 0.0);
+        std::fill(router_vis_counts_.begin(), router_vis_counts_.end(), 0ull);
+        std::fill(router_vis_wsum_.begin(), router_vis_wsum_.end(), 0.0);
+        router_text_tokens_ = 0ull;
+        router_vis_tokens_ = 0ull;
+    }
+
+    /// Save empirical per-layer text/vision router activation counts & weight sums to JSON (Phase XT-2 pruning).
+    bool save_router_stats_json(const std::string& out_path, std::string& err) const {
+        if (!open_) { err = "Ds4Engine: not open"; return false; }
+        const std::filesystem::path dst(out_path);
+        const std::filesystem::path tmp = dst.string() + ".tmp";
+        std::error_code ec;
+        if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path(), ec);
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) { err = "Ds4Engine: cannot open router stats output " + tmp.string(); return false; }
+        f << "{\n"
+          << "  \"n_layers\": " << meta_.n_layers << ",\n"
+          << "  \"n_expert\": " << meta_.n_expert << ",\n"
+          << "  \"expert_used\": " << hp_.expert_used << ",\n"
+          << "  \"text_tokens\": " << router_text_tokens_ << ",\n"
+          << "  \"vis_tokens\": " << router_vis_tokens_ << ",\n"
+          << "  \"layers\": [\n";
+        char numbuf[64];
+        for (uint32_t l = 0; l < meta_.n_layers; ++l) {
+            const size_t base = (size_t) l * meta_.n_expert;
+            f << "    {\"layer\": " << l << ", \"text_counts\": [";
+            for (uint32_t e = 0; e < meta_.n_expert; ++e) {
+                f << router_text_counts_[base + e] << (e + 1u < meta_.n_expert ? "," : "");
+            }
+            f << "], \"text_wsum\": [";
+            for (uint32_t e = 0; e < meta_.n_expert; ++e) {
+                std::snprintf(numbuf, sizeof(numbuf), "%.9g", router_text_wsum_[base + e]);
+                f << numbuf << (e + 1u < meta_.n_expert ? "," : "");
+            }
+            f << "], \"vis_counts\": [";
+            for (uint32_t e = 0; e < meta_.n_expert; ++e) {
+                f << router_vis_counts_[base + e] << (e + 1u < meta_.n_expert ? "," : "");
+            }
+            f << "], \"vis_wsum\": [";
+            for (uint32_t e = 0; e < meta_.n_expert; ++e) {
+                std::snprintf(numbuf, sizeof(numbuf), "%.9g", router_vis_wsum_[base + e]);
+                f << numbuf << (e + 1u < meta_.n_expert ? "," : "");
+            }
+            f << "]}" << (l + 1u < meta_.n_layers ? ",\n" : "\n");
+        }
+        f << "  ]\n}\n";
+        f.close();
+        if (!f) { err = "Ds4Engine: write failed for router stats " + tmp.string(); return false; }
+        std::filesystem::rename(tmp, dst, ec);
+        if (ec) {
+            std::filesystem::remove(dst, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, dst, ec);
+            if (ec) { err = "Ds4Engine: rename failed for router stats " + dst.string(); return false; }
+        }
+        if (cfg_.verbose) {
+            std::fprintf(stderr, "[ds4-engine] Saved router stats JSON -> %s (text_tok=%llu, vis_tok=%llu)\n",
+                         out_path.c_str(), (unsigned long long) router_text_tokens_,
+                         (unsigned long long) router_vis_tokens_);
+        }
+        return true;
     }
 
     /// Save empirical expert activation frequencies accumulated during inference as a `STRP v1` learned profile.
@@ -3045,12 +3121,33 @@ private:
                 prof_gpu_layer_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lay0).count();
             }
 
-            // Accumulate empirical expert routing frequencies for learned STRP v1 profile generation.
+            // Accumulate empirical expert routing frequencies (text vs vision separated by dead_history_).
             if (!router_counts_.empty()) {
                 const size_t lbase = (size_t) L * meta_.n_expert;
-                for (size_t ri = 0; ri < n_route; ++ri) {
-                    const int32_t eid = h_rids_cur[ri];
-                    if (eid >= 0 && (uint32_t) eid < meta_.n_expert) ++router_counts_[lbase + (size_t) eid];
+                const uint32_t K = hp_.expert_used;
+                for (uint32_t ti = 0; ti < cur_tc; ++ti) {
+                    const size_t pos = (size_t) (cur_pos0 + (int32_t) ti);
+                    const bool is_vis = (pos < dead_history_.size() && dead_history_[pos] != 0u);
+                    if (L == 0u) {
+                        if (is_vis) ++router_vis_tokens_;
+                        else ++router_text_tokens_;
+                    }
+                    for (uint32_t ki = 0; ki < K; ++ki) {
+                        const size_t ri = (size_t) ti * K + ki;
+                        const int32_t eid = h_rids_cur[ri];
+                        const float w = h_rwts_cur[ri];
+                        if (eid >= 0 && (uint32_t) eid < meta_.n_expert) {
+                            const size_t idx = lbase + (size_t) eid;
+                            ++router_counts_[idx];
+                            if (is_vis) {
+                                ++router_vis_counts_[idx];
+                                if (std::isfinite(w) && w > 0.0f) router_vis_wsum_[idx] += (double) w;
+                            } else {
+                                ++router_text_counts_[idx];
+                                if (std::isfinite(w) && w > 0.0f) router_text_wsum_[idx] += (double) w;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -4566,6 +4663,12 @@ private:
     std::vector<float> l2_o_buf_;
     std::vector<own::iq_ggml::block_q8_K> l2_g_q8k_;
     std::vector<uint64_t> router_counts_;
+    std::vector<uint64_t> router_text_counts_;
+    std::vector<double> router_text_wsum_;
+    std::vector<uint64_t> router_vis_counts_;
+    std::vector<double> router_vis_wsum_;
+    uint64_t router_text_tokens_ = 0;
+    uint64_t router_vis_tokens_ = 0;
     bool prof_active_ = false;
     double prof_engram_ms_ = 0.0;
     double prof_gpu_layer_ms_ = 0.0;

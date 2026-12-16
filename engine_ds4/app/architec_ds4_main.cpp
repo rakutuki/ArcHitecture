@@ -1065,7 +1065,8 @@ std::vector<std::string> split_csv_arg(const std::string& s) {
     return out;
 }
 
-int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image_token_id) {
+int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image_token_id,
+                       const std::string& dump_router_stats_path = "") {
     using namespace archi_own::serve_proto;
     const auto st = eng.arena().stats();
     const auto& hp = eng.hparams();
@@ -1148,6 +1149,23 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             eng.reset_kv_state();
             eng.clear_turn_checkpoints();
             std::fputs("OK reset\n", stdout);
+            std::fflush(stdout);
+            continue;
+        }
+        if (line == "RESET_ROUTER_STATS") {
+            eng.reset_router_counts();
+            std::fputs("OK reset_router_stats\n", stdout);
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("DUMP_ROUTER_STATS ", 0) == 0) {
+            const std::string rpath = line.substr(18);
+            std::string rerr;
+            if (!rpath.empty() && eng.save_router_stats_json(rpath, rerr)) {
+                std::printf("OK dump_router_stats %s\n", rpath.c_str());
+            } else {
+                std::printf("ERR %s\n", rerr.empty() ? "empty path" : rerr.c_str());
+            }
             std::fflush(stdout);
             continue;
         }
@@ -1268,6 +1286,12 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
         std::fflush(stdout);
     }
 
+    if (!dump_router_stats_path.empty()) {
+        std::string rerr;
+        if (!eng.save_router_stats_json(dump_router_stats_path, rerr)) {
+            std::fprintf(stderr, "[architec-ds4 --serve] ERROR dump_router_stats: %s\n", rerr.c_str());
+        }
+    }
     if (reader.joinable()) reader.detach();
     return 0;
 }
@@ -1290,6 +1314,7 @@ int main(int argc, char** argv) {
     std::string verify_dspark_path;
     std::string train_profile_csv;
     std::string expert_profile_save;
+    std::string dump_router_stats_path;
     bool force_no_dspark = false;
     uint32_t bench_steps = 32u;
     float bench_temp = 0.0f;
@@ -1317,6 +1342,7 @@ int main(int argc, char** argv) {
         else if (a == "--engram-gguf") cfg.engram_gguf_path = need("--engram-gguf");
         else if (a == "--expert-profile") cfg.expert_profile_path = need("--expert-profile");
         else if (a == "--expert-profile-save") expert_profile_save = need("--expert-profile-save");
+        else if (a == "--dump-router-stats") dump_router_stats_path = need("--dump-router-stats");
         else if (a == "--dspark-gguf" || a == "--dspark") cfg.dspark_gguf_path = need(a.c_str());
         else if (a == "--dspark-draft-max") cfg.dspark_draft_max = (uint32_t) std::atoi(need("--dspark-draft-max").c_str());
         else if (a == "--dspark-p-min") cfg.dspark_p_min = (float) std::atof(need("--dspark-p-min").c_str());
@@ -1344,7 +1370,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") cfg.cpu_threads = std::atoi(need("--threads").c_str());
         else if (a == "--pcie-split") cfg.enable_pcie_split = (std::atoi(need("--pcie-split").c_str()) != 0);
         else if (a == "--no-pcie-split") cfg.enable_pcie_split = false;
-        else if (a == "--l2-gpu-ratio") cfg.l2_gpu_split_ratio = std::atof(need("--l2-gpu-ratio").c_str());
+        else if (a == "--l2-gpu-ratio" || a == "--l2-gpu-split") cfg.l2_gpu_split_ratio = std::atof(need(a.c_str()).c_str());
         else if (a == "--xmx-prefill") cfg.enable_xmx_prefill = (std::atoi(need("--xmx-prefill").c_str()) != 0);
         else if (a == "--no-xmx-prefill") cfg.enable_xmx_prefill = false;
         else if (a == "--no-ced-prune") cfg.enable_ced_prune = false;
@@ -1432,7 +1458,7 @@ int main(int argc, char** argv) {
 
     if (serve_mode) {
         const bool use_dspark = eng.has_dspark() && !force_no_dspark;
-        return run_ds4_serve_loop(eng, use_dspark, image_token_id);
+        return run_ds4_serve_loop(eng, use_dspark, image_token_id, dump_router_stats_path);
     }
 
     if (!suite_gold_dir.empty()) {
@@ -1650,6 +1676,12 @@ int main(int argc, char** argv) {
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("[TRAIN-PROFILE] seqs=%zu decode_each=%u elapsed=%.2fs saved=%s\n",
                     seqs.size(), bench_steps, dt, expert_profile_save.c_str());
+        if (!dump_router_stats_path.empty()) {
+            if (!eng.save_router_stats_json(dump_router_stats_path, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR dump_router_stats: %s\n", err.c_str());
+                return 1;
+            }
+        }
         return 0;
     }
 
@@ -1735,6 +1767,12 @@ int main(int argc, char** argv) {
                   << "  \"l2_hits\": " << l2h << ",\n"
                   << "  \"l3_hits\": " << l3h << ",\n"
                   << "  \"first_tok\": " << first_tok << "\n}\n";
+            }
+        }
+        if (!dump_router_stats_path.empty()) {
+            if (!eng.save_router_stats_json(dump_router_stats_path, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR dump_router_stats: %s\n", err.c_str());
+                return 1;
             }
         }
         return 0;
@@ -1836,6 +1874,12 @@ int main(int argc, char** argv) {
         if (!expert_profile_save.empty()) {
             if (!eng.save_learned_profile(expert_profile_save, err)) {
                 std::fprintf(stderr, "[architec-ds4] ERROR save_profile: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        if (!dump_router_stats_path.empty()) {
+            if (!eng.save_router_stats_json(dump_router_stats_path, err)) {
+                std::fprintf(stderr, "[architec-ds4] ERROR dump_router_stats: %s\n", err.c_str());
                 return 1;
             }
         }
