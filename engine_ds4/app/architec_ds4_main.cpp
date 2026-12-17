@@ -1332,6 +1332,141 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             std::fflush(stdout);
             continue;
         }
+        if (line.rfind("SET_OPT ", 0) == 0) {
+            bool dyn_l1 = ecfg.enable_l1_dynamic_promote;
+            uint32_t phits = ecfg.l1_promote_hits;
+            bool pl3 = ecfg.l1_promote_from_l3;
+            uint32_t eused = ecfg.expert_used_override;
+            float cmass = ecfg.expert_cum_mass;
+            uint32_t astart = ecfg.expert_adapt_start_layer;
+            uint32_t emin = ecfg.expert_min_used;
+            std::istringstream iss(line.substr(8));
+            std::string tok;
+            while (iss >> tok) {
+                const size_t eq = tok.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = tok.substr(0, eq);
+                const std::string v = tok.substr(eq + 1);
+                if (k == "dyn_l1") dyn_l1 = (std::atoi(v.c_str()) != 0);
+                else if (k == "promote_hits") phits = (uint32_t) (std::max)(1, std::atoi(v.c_str()));
+                else if (k == "promote_l3") pl3 = (std::atoi(v.c_str()) != 0);
+                else if (k == "expert_used") eused = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
+                else if (k == "cum_mass") cmass = (float) std::atof(v.c_str());
+                else if (k == "adapt_start") astart = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
+                else if (k == "min_used") emin = (uint32_t) (std::max)(1, std::atoi(v.c_str()));
+            }
+            eng.set_runtime_turbo_options(dyn_l1, phits, pl3, eused, cmass, astart, emin);
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d used=%u cm=%.3f start=%u min=%u\n",
+                        dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, eused, cmass, astart, emin);
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("BENCH_RUN ", 0) == 0) {
+            uint32_t b_steps = 128u;
+            float b_temp = 0.0f;
+            uint64_t b_seed = 20261217ull;
+            bool b_dspark = use_dspark;
+            std::string b_tok_file, b_out_json;
+            std::istringstream iss(line.substr(10));
+            std::string tok;
+            while (iss >> tok) {
+                const size_t eq = tok.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = tok.substr(0, eq);
+                const std::string v = tok.substr(eq + 1);
+                if (k == "steps") b_steps = (uint32_t) (std::max)(2, std::atoi(v.c_str()));
+                else if (k == "temp") b_temp = (float) std::atof(v.c_str());
+                else if (k == "seed") b_seed = (uint64_t) std::strtoull(v.c_str(), nullptr, 10);
+                else if (k == "dspark") b_dspark = (std::atoi(v.c_str()) != 0);
+                else if (k == "tok_file") b_tok_file = v;
+                else if (k == "out_json") b_out_json = v;
+            }
+            std::vector<int32_t> btoks;
+            std::string berr;
+            if (b_tok_file.empty() || !load_int_list(b_tok_file, btoks, berr)) {
+                std::printf("ERR %s\n", berr.empty() ? "missing tok_file" : berr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            archi_ds4::Ds4BenchDecodeResult br;
+            bool ok_b = false;
+            if (b_temp > 0.0f) {
+                archi_own::lang_guard::BiasGroupRegistry empty_reg;
+                archi_ds4::Ds4ServeSampling sp{};
+                sp.base.temperature = b_temp;
+                sp.base.top_p = 0.95f;
+                sp.base.top_k = 64;
+                sp.base.seed = b_seed;
+                archi_ds4::Ds4TokenSampler sampler;
+                std::string serr;
+                sampler.prepare(hp.vocab_size, sp, empty_reg, serr);
+                const std::vector<int32_t> no_eos;
+                std::atomic<bool> no_stop{false};
+                archi_ds4::Ds4Engine::ServeGenResult sres;
+                eng.clear_turn_checkpoints();
+                const bool prev_cp = eng.turn_checkpoint_enabled();
+                eng.set_turn_checkpoint(false);
+                ok_b = eng.run_serve_generation(
+                    btoks, nullptr, image_token_id, b_steps, b_dspark, no_eos, no_stop, sampler,
+                    [](int64_t, int64_t, double) {},
+                    [&](int32_t t_id) { br.generated_tokens.push_back(t_id); },
+                    sres, berr);
+                eng.set_turn_checkpoint(prev_cp);
+                if (ok_b) {
+                    br.prompt_tokens = (uint32_t) sres.prompt_tokens;
+                    br.decode_steps = (uint32_t) sres.generated;
+                    br.dspark_enabled = b_dspark && eng.has_dspark();
+                    br.prefill_ms = sres.prompt_ms;
+                    br.prefill_tok_s = (sres.prompt_ms > 0.0) ? ((double) sres.prompt_tokens * 1000.0 / sres.prompt_ms) : 0.0;
+                    const uint32_t ts = (sres.generated > 1) ? (uint32_t) (sres.generated - 1) : 1u;
+                    br.decode_ms = sres.decode_ms;
+                    br.decode_tok_s = (sres.decode_ms > 0.0) ? ((double) ts * 1000.0 / sres.decode_ms) : 0.0;
+                    br.decode_ms_per_tok = (sres.decode_ms > 0.0) ? (sres.decode_ms / (double) ts) : 0.0;
+                    br.l1_hits = (uint64_t) sres.l1_hits;
+                    br.l2_hits = (uint64_t) sres.l2_hits;
+                    br.l3_hits = (uint64_t) sres.l3_hits;
+                    br.l1_promotions = eng.l1_promotions();
+                    br.dspark_drafted = (uint64_t) sres.drafts_offered;
+                    br.dspark_accepted = (uint64_t) sres.drafts_accepted;
+                    br.dspark_rounds = sres.dspark_rounds;
+                    br.dspark_mean_tok_per_round = (sres.dspark_rounds > 0u)
+                                                       ? ((double) ts / (double) sres.dspark_rounds)
+                                                       : 1.0;
+                    br.dspark_accept_rate = (sres.drafts_offered > 0)
+                                                ? ((double) sres.drafts_accepted / (double) sres.drafts_offered)
+                                                : 0.0;
+                    br.first_128_steps = sres.first_128_steps;
+                    br.first_128_tok_s = sres.first_128_tok_s;
+                    br.first_128_l1_pct = sres.first_128_l1_pct;
+                    br.steady_tail_steps = sres.steady_tail_steps;
+                    br.steady_tail_tok_s = sres.steady_tail_tok_s;
+                    br.steady_tail_l1_pct = sres.steady_tail_l1_pct;
+                    br.dual_queue_dma = eng.dual_queue_dma_enabled();
+                }
+            } else {
+                ok_b = eng.run_bench_decode(btoks, b_steps, br, berr, b_dspark);
+            }
+            if (!ok_b) {
+                std::printf("ERR %s\n", berr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (!b_out_json.empty()) {
+                std::ofstream f(b_out_json);
+                write_bench_json(f, br, eng);
+            }
+            const double rnds = (br.dspark_rounds > 0u) ? (double) br.dspark_rounds : 1.0;
+            std::printf("OK bench_run tok_s=%.3f l1=%llu l2=%llu l3=%llu prom=%llu f128=%.3f f128_l1=%.2f tail=%.3f tail_l1=%.2f mt=%.3f draft_ms_r=%.2f gpu_lay=%.1f l2gpu=%.1f l3nvme=%.1f l3sub=%.1f\n",
+                        br.decode_tok_s,
+                        (unsigned long long) br.l1_hits, (unsigned long long) br.l2_hits, (unsigned long long) br.l3_hits,
+                        (unsigned long long) br.l1_promotions,
+                        br.first_128_tok_s, br.first_128_l1_pct, br.steady_tail_tok_s, br.steady_tail_l1_pct,
+                        br.dspark_mean_tok_per_round, br.dspark_draft_ms / rnds,
+                        br.prof_gpu_layer_ms / rnds, br.prof_l2_gpu_ms / rnds,
+                        br.prof_l3_nvme_wait_ms / rnds, br.prof_l3_submit_ms / rnds);
+            std::fflush(stdout);
+            continue;
+        }
 
         if (cmd.kind == CommandKind::BiasDef) {
             std::string gname, gerr;
@@ -2015,9 +2150,19 @@ int main(int argc, char** argv) {
                 br.l3_hits = (uint64_t) sres.l3_hits;
                 br.dspark_drafted = (uint64_t) sres.drafts_offered;
                 br.dspark_accepted = (uint64_t) sres.drafts_accepted;
+                br.dspark_rounds = sres.dspark_rounds;
+                br.dspark_mean_tok_per_round = (sres.dspark_rounds > 0u)
+                                                   ? ((double) timed_s / (double) sres.dspark_rounds)
+                                                   : 1.0;
                 br.dspark_accept_rate = (sres.drafts_offered > 0)
                                             ? ((double) sres.drafts_accepted / (double) sres.drafts_offered)
                                             : 0.0;
+                br.first_128_steps = sres.first_128_steps;
+                br.first_128_tok_s = sres.first_128_tok_s;
+                br.first_128_l1_pct = sres.first_128_l1_pct;
+                br.steady_tail_steps = sres.steady_tail_steps;
+                br.steady_tail_tok_s = sres.steady_tail_tok_s;
+                br.steady_tail_l1_pct = sres.steady_tail_l1_pct;
                 br.dual_queue_dma = eng.dual_queue_dma_enabled();
                 br.l1_promotions = eng.l1_promotions();
                 br.l1_vram_gib = (double) eng.l1_vram_bytes() / (1024.0 * 1024.0 * 1024.0);

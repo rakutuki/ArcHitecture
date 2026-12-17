@@ -732,6 +732,19 @@ public:
         return total_kept;
     }
 
+    /// Runtime configuration update (for multi-arm single-process --serve benchmark sweeps; 0 reload cost).
+    void set_runtime_turbo_options(bool enable_dyn_l1, uint32_t promote_hits, bool promote_l3,
+                                   uint32_t expert_used_override, float expert_cum_mass,
+                                   uint32_t expert_adapt_start_layer, uint32_t expert_min_used) noexcept {
+        cfg_.enable_l1_dynamic_promote = enable_dyn_l1;
+        cfg_.l1_promote_hits = (std::max)(1u, promote_hits);
+        cfg_.l1_promote_from_l3 = promote_l3;
+        cfg_.expert_used_override = expert_used_override;
+        cfg_.expert_cum_mass = expert_cum_mass;
+        cfg_.expert_adapt_start_layer = expert_adapt_start_layer;
+        cfg_.expert_min_used = (std::max)(1u, expert_min_used);
+    }
+
     uint64_t l1_promotions() const noexcept { return l1_promotions_; }
 
     /// Decay/reset per-expert session hit counters between independent benchmark prompts while preserving warm L1.
@@ -780,6 +793,13 @@ public:
         int64_t l1_hits = 0;
         int64_t l2_hits = 0;
         int64_t l3_hits = 0;
+        uint32_t dspark_rounds = 0;
+        uint32_t first_128_steps = 0;
+        double first_128_tok_s = 0.0;
+        double first_128_l1_pct = 0.0;
+        uint32_t steady_tail_steps = 0;
+        double steady_tail_tok_s = 0.0;
+        double steady_tail_l1_pct = 0.0;
     };
 
     /// Clear all host-RAM Turn-Boundary SWA-128/CSA2 KV checkpoints (explicit reset / session change).
@@ -1014,6 +1034,21 @@ public:
 
         const uint32_t max_steps_ctx = (cfg_.max_ctx > (uint32_t) T) ? (cfg_.max_ctx - (uint32_t) T) : 1u;
         const uint32_t eff_max_new = (std::min)(max_new, max_steps_ctx);
+        const uint64_t dec_l1_0 = l1_hits_, dec_l2_0 = l2_hits_, dec_l3_0 = l3_hits_;
+        bool snap_128_done = false;
+        uint32_t snap_128_steps = 0u;
+        double snap_128_ms = 0.0;
+        uint64_t snap_128_l1 = 0u, snap_128_l2 = 0u, snap_128_l3 = 0u;
+        auto maybe_snap_128 = [&]() {
+            if (!snap_128_done && eff_max_new >= 256u && out.generated >= 129) {
+                snap_128_done = true;
+                snap_128_steps = (uint32_t) (out.generated - 1);
+                snap_128_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
+                snap_128_l1 = l1_hits_ - dec_l1_0;
+                snap_128_l2 = l2_hits_ - dec_l2_0;
+                snap_128_l3 = l3_hits_ - dec_l3_0;
+            }
+        };
 
         // Optional read-only 500-token telemetry to stderr when ARCHI_DS4_SERVE_TELEMETRY=1 (default OFF; 0 impact on math/stdout).
         const bool serve_tel = (std::getenv("ARCHI_DS4_SERVE_TELEMETRY") != nullptr &&
@@ -1192,6 +1227,8 @@ public:
                 commit_verified_prefix(pos0_cur, n_keep);
                 out.drafts_offered += (int64_t) m;
                 out.drafts_accepted += (int64_t) n_accept;
+                ++out.dspark_rounds;
+                maybe_snap_128();
                 maybe_emit_tel(false);
 
                 if (hit_stop_or_eos || (uint32_t) out.generated >= eff_max_new) break;
@@ -1213,6 +1250,22 @@ public:
         out.l1_hits = (int64_t) l1_hits_;
         out.l2_hits = (int64_t) l2_hits_;
         out.l3_hits = (int64_t) l3_hits_;
+        if (snap_128_done && out.generated > (int64_t) (snap_128_steps + 1u)) {
+            const uint32_t tot_timed = (uint32_t) (out.generated - 1);
+            const uint64_t f_tot = snap_128_l1 + snap_128_l2 + snap_128_l3;
+            out.first_128_steps = snap_128_steps;
+            out.first_128_tok_s = (snap_128_ms > 0.0) ? ((double) snap_128_steps * 1000.0 / snap_128_ms) : 0.0;
+            out.first_128_l1_pct = (f_tot > 0u) ? (100.0 * (double) snap_128_l1 / (double) f_tot) : 0.0;
+            const uint32_t tail_steps = tot_timed - snap_128_steps;
+            const double tail_ms = out.decode_ms - snap_128_ms;
+            const uint64_t t_l1 = (l1_hits_ - dec_l1_0) - snap_128_l1;
+            const uint64_t t_l2 = (l2_hits_ - dec_l2_0) - snap_128_l2;
+            const uint64_t t_l3 = (l3_hits_ - dec_l3_0) - snap_128_l3;
+            const uint64_t t_tot = t_l1 + t_l2 + t_l3;
+            out.steady_tail_steps = tail_steps;
+            out.steady_tail_tok_s = (tail_ms > 0.0) ? ((double) tail_steps * 1000.0 / tail_ms) : 0.0;
+            out.steady_tail_l1_pct = (t_tot > 0u) ? (100.0 * (double) t_l1 / (double) t_tot) : 0.0;
+        }
         return true;
     }
 
@@ -1864,6 +1917,8 @@ public:
     }
 
     /// Verify 100.0% exact greedy token-ID equivalence between DSpark OFF and DSpark ON on the same prompt.
+    /// Captures a TurnCheckpoint right after Prefill when dynamic L1 promotion is active so OFF and ON start from
+    /// bit-identical Prefill KV states while exercising dynamic L1 promotions across completely different L1 layouts!
     bool run_verify_dspark_lossless(const std::vector<int32_t>& prompt_tokens, uint32_t decode_steps,
                                     Ds4BenchDecodeResult& off_res, Ds4BenchDecodeResult& on_res,
                                     int32_t& first_mismatch_idx, std::string& err) {
@@ -1872,8 +1927,50 @@ public:
             err = "Ds4Engine: DSpark drafter is not loaded (pass --dspark-gguf)";
             return false;
         }
-        if (!run_bench_decode(prompt_tokens, decode_steps, off_res, err, /*use_dspark=*/false)) return false;
-        if (!run_bench_decode(prompt_tokens, decode_steps, on_res, err, /*use_dspark=*/true)) return false;
+        if (cfg_.enable_l1_dynamic_promote) {
+            // Run a shared Prefill once, checkpoint KV + DSpark SWA, then verify OFF vs ON from identical KV state.
+            reset_kv_state();
+            std::vector<float> shared_logits;
+            eviction_guard_->request_begin();
+            SyclDs4Ops::progress().busy.store(true);
+            const auto t_p0 = std::chrono::steady_clock::now();
+            if (!prefill_prompt_for_decode(prompt_tokens, shared_logits, /*inject_dspark=*/true, err)) {
+                SyclDs4Ops::progress().busy.store(false);
+                eviction_guard_->request_end();
+                return false;
+            }
+            q_->wait();
+            const double p_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
+            if (!save_turn_checkpoint(false, 0u, 0ull, /*save_dspark=*/true)) {
+                SyclDs4Ops::progress().busy.store(false);
+                eviction_guard_->request_end();
+                err = "Ds4Engine: failed saving shared Prefill checkpoint for lossless verify";
+                return false;
+            }
+            int cp_slot = -1;
+            for (size_t i = 0; i < turn_checkpoints_.size(); ++i) {
+                if (turn_checkpoints_[i].valid && turn_checkpoints_[i].pos == (int32_t) prompt_tokens.size()) {
+                    cp_slot = (int) i;
+                    break;
+                }
+            }
+            SyclDs4Ops::progress().busy.store(false);
+            eviction_guard_->request_end();
+
+            if (!run_bench_decode_from_prefilled(prompt_tokens, shared_logits, p_ms, decode_steps, off_res, err, false)) {
+                return false;
+            }
+            if (cp_slot < 0 || !restore_turn_checkpoint(cp_slot, /*restore_dspark=*/true)) {
+                err = "Ds4Engine: failed restoring shared Prefill checkpoint for lossless verify";
+                return false;
+            }
+            if (!run_bench_decode_from_prefilled(prompt_tokens, shared_logits, p_ms, decode_steps, on_res, err, true)) {
+                return false;
+            }
+        } else {
+            if (!run_bench_decode(prompt_tokens, decode_steps, off_res, err, /*use_dspark=*/false)) return false;
+            if (!run_bench_decode(prompt_tokens, decode_steps, on_res, err, /*use_dspark=*/true)) return false;
+        }
         const size_t n = (std::min)(off_res.generated_tokens.size(), on_res.generated_tokens.size());
         for (size_t i = 0; i < n; ++i) {
             if (off_res.generated_tokens[i] != on_res.generated_tokens[i]) {
@@ -1884,6 +1981,144 @@ public:
         if (first_mismatch_idx < 0 && off_res.generated_tokens.size() != on_res.generated_tokens.size()) {
             first_mismatch_idx = (int32_t) n;
         }
+        return true;
+    }
+
+    /// Decode loop starting from an already-prefilled KV state & last-token logits (used by lossless checkpoint verify).
+    bool run_bench_decode_from_prefilled(const std::vector<int32_t>& prompt_tokens,
+                                         const std::vector<float>& prefill_logits, double prefill_ms,
+                                         uint32_t decode_steps, Ds4BenchDecodeResult& out, std::string& err,
+                                         bool use_dspark) {
+        out = Ds4BenchDecodeResult{};
+        out.prompt_tokens = (uint32_t) prompt_tokens.size();
+        out.decode_steps = decode_steps;
+        out.prefill_ms = prefill_ms;
+        out.prefill_tok_s = (prefill_ms > 0.0) ? ((double) prompt_tokens.size() * 1000.0 / prefill_ms) : 0.0;
+        const bool active_dspark = use_dspark && dspark_.is_open() && (cfg_.dspark_draft_max > 0u);
+        out.dspark_enabled = active_dspark;
+        out.dspark_draft_max = active_dspark ? (std::min)(cfg_.dspark_draft_max, dspark_.hparams().block_size) : 0u;
+        out.dspark_p_min = active_dspark ? cfg_.dspark_p_min : 0.0f;
+        out.dspark_p_min_decay = active_dspark ? cfg_.dspark_p_min_decay : 1.0f;
+        out.dspark_vram_gib = (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
+        out.l1_vram_gib = (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0);
+        out.l2_ram_gib = (double) arena_.stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
+
+        auto argmax_ptr = [&](const float* lg) -> int32_t {
+            int32_t best = 0;
+            float bv = lg[0];
+            for (uint32_t v = 1; v < hp_.vocab_size; ++v) {
+                if (lg[v] > bv) { bv = lg[v]; best = (int32_t) v; }
+            }
+            return best;
+        };
+
+        eviction_guard_->request_begin();
+        SyclDs4Ops::progress().busy.store(true);
+        int32_t next_tok = argmax_ptr(prefill_logits.data());
+        out.generated_tokens.push_back(next_tok);
+        l1_hits_ = l2_hits_ = l3_hits_ = 0;
+        l1_promotions_ = 0;
+        const size_t T = prompt_tokens.size();
+        const auto t_d0 = std::chrono::steady_clock::now();
+        std::vector<float> last_logits;
+        if (!active_dspark) {
+            const std::vector<int32_t> single_eval{0};
+            for (uint32_t s = 1; s < decode_steps; ++s) {
+                const int32_t pos = (int32_t) (T + s - 1u);
+                if (!forward_chunk(&next_tok, nullptr, 1u, pos, false, 0, single_eval, last_logits, nullptr, err)) {
+                    SyclDs4Ops::progress().busy.store(false);
+                    eviction_guard_->request_end();
+                    return false;
+                }
+                next_tok = argmax_ptr(last_logits.data());
+                out.generated_tokens.push_back(next_tok);
+                ++out.dspark_rounds;
+            }
+        } else {
+            int32_t anchor_tok = next_tok;
+            std::vector<int32_t> draft_toks, win_toks, eval_local;
+            std::vector<float> draft_confs, win_logits;
+            while (out.generated_tokens.size() < decode_steps) {
+                const uint32_t rem = decode_steps - (uint32_t) out.generated_tokens.size();
+                const int32_t pos0 = cur_seq_pos_;
+                const uint32_t n_draft_req = (rem > 1u)
+                                                 ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
+                                                 : 0u;
+                draft_toks.clear();
+                draft_confs.clear();
+                if (n_draft_req > 0u) {
+                    const auto td0 = std::chrono::steady_clock::now();
+                    if (!dspark_.draft_block(anchor_tok, pos0, n_draft_req, cfg_.dspark_p_min,
+                                             draft_toks, draft_confs, err, nullptr, cfg_.dspark_p_min_decay)) {
+                        SyclDs4Ops::progress().busy.store(false);
+                        eviction_guard_->request_end();
+                        return false;
+                    }
+                    out.dspark_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                }
+                const uint32_t m = (uint32_t) draft_toks.size();
+                const uint32_t W = 1u + m;
+                win_toks.resize(W);
+                eval_local.resize(W);
+                win_toks[0] = anchor_tok;
+                eval_local[0] = 0;
+                for (uint32_t j = 0; j < m; ++j) {
+                    win_toks[1u + j] = draft_toks[j];
+                    eval_local[1u + j] = (int32_t) (1u + j);
+                }
+                const auto tv0 = std::chrono::steady_clock::now();
+                if (!forward_chunk(win_toks.data(), nullptr, W, pos0, false, 0, eval_local, win_logits, nullptr, err)) {
+                    SyclDs4Ops::progress().busy.store(false);
+                    eviction_guard_->request_end();
+                    return false;
+                }
+                out.dspark_verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                uint32_t n_accept = 0u;
+                int32_t bonus_tok = -1;
+                for (uint32_t j = 0; j < m; ++j) {
+                    const int32_t tgt = argmax_ptr(win_logits.data() + (size_t) j * hp_.vocab_size);
+                    if (tgt == draft_toks[j]) {
+                        ++n_accept;
+                        if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(tgt);
+                    } else {
+                        bonus_tok = tgt;
+                        if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(bonus_tok);
+                        break;
+                    }
+                }
+                if (n_accept == m) {
+                    bonus_tok = argmax_ptr(win_logits.data() + (size_t) m * hp_.vocab_size);
+                    if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(bonus_tok);
+                }
+                const uint32_t n_keep = 1u + n_accept;
+                commit_verified_prefix(pos0, n_keep);
+                const auto ti0 = std::chrono::steady_clock::now();
+                if (!dspark_.inject_context(dev_dspark_feats_, pos0, n_keep, err)) {
+                    SyclDs4Ops::progress().busy.store(false);
+                    eviction_guard_->request_end();
+                    return false;
+                }
+                out.dspark_inject_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
+                ++out.dspark_rounds;
+                out.dspark_drafted += m;
+                out.dspark_accepted += n_accept;
+                anchor_tok = bonus_tok;
+            }
+        }
+        q_->wait();
+        const double d_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
+        SyclDs4Ops::progress().busy.store(false);
+        eviction_guard_->request_end();
+        const uint32_t timed_steps = (decode_steps > 1u) ? (decode_steps - 1u) : 1u;
+        out.decode_ms = d_ms;
+        out.decode_tok_s = (d_ms > 0.0) ? ((double) timed_steps * 1000.0 / d_ms) : 0.0;
+        out.decode_ms_per_tok = d_ms / (double) timed_steps;
+        out.l1_hits = l1_hits_;
+        out.l2_hits = l2_hits_;
+        out.l3_hits = l3_hits_;
+        out.l1_promotions = l1_promotions_;
+        out.dspark_accept_rate = (out.dspark_drafted > 0u) ? ((double) out.dspark_accepted / (double) out.dspark_drafted) : 0.0;
+        out.dspark_mean_tok_per_round = (out.dspark_rounds > 0u) ? ((double) timed_steps / (double) out.dspark_rounds) : 1.0;
         return true;
     }
 
@@ -2369,6 +2604,7 @@ private:
             uint64_t file_offset;
             uint32_t stride_bytes;
             uint8_t* dev_dst;
+            uint32_t strp_rank;
         };
         std::vector<L1Item> items;
         items.reserve(l1_n);
@@ -2391,7 +2627,7 @@ private:
             uint8_t* dst = cur_slab + cur_off;
             cur_off += stride;
             l1_dev_ptrs_[(size_t) l * meta_.n_expert + (size_t) e] = dst;
-            items.push_back(L1Item{l, e, meta_.expert_offset(l, e), stride, dst});
+            items.push_back(L1Item{l, e, meta_.expert_offset(l, e), stride, dst, r});
         }
 
         // Sort in ascending file offset for fast sequential NVMe streaming into VRAM.
@@ -2446,6 +2682,7 @@ private:
         l1_class_slots_.resize(unique_strides.size());
         l1_class_hand_.assign(unique_strides.size(), 0u);
         l1_slots_.reserve(items.size());
+        const uint32_t pin_core_cutoff = (uint32_t) ((items.size() * 4u) / 10u);  // Protect top 40% universal STRP core
         for (const auto& it : items) {
             const uint32_t cls = layer_size_class_[(size_t) it.layer];
             const uint32_t sid = (uint32_t) l1_slots_.size();
@@ -2457,6 +2694,7 @@ private:
             sm.last_round = 0u;
             sm.session_hits = 0u;
             sm.size_class = cls;
+            sm.pinned_core = (it.strp_rank < pin_core_cutoff);
             l1_slots_.push_back(sm);
             l1_class_slots_[cls].push_back(sid);
             l1_slot_of_exp_[(size_t) it.layer * meta_.n_expert + (size_t) it.expert] = (int32_t) sid;
@@ -2514,7 +2752,11 @@ private:
         return true;
     }
 
-    /// Phase XT-6 Track 1: Select an eviction victim L1 slot within the exact same `stride_bytes` size class.
+    /// Phase XT-6 Track 1 (v2): L3-spill-preventing victim selector within identical `stride_bytes` size class.
+    ///   Pass 1: Unreferenced (0-hit) slot that has live L2 RAM backing (0 L3 NVMe spill!).
+    ///   Pass 2: Unreferenced (0-hit) non-core initial L1 slot (bottom 60% STRP; never referenced in this session).
+    ///   Pass 3: LFU-LRU recycle strictly among L2-backed promoted slots (0 L3 NVMe spill; active original L1 is NEVER
+    ///           evicted to L3 NVMe!).
     /// Guarantees `slot.last_round < l1_round_seq_` and `slot.layer != target_layer` (0 GPU data hazards).
     int32_t pick_l1_victim_slot(uint32_t target_layer, uint32_t candidate_hits) noexcept {
         if (target_layer >= layer_size_class_.size()) return -1;
@@ -2524,17 +2766,29 @@ private:
         const size_t n = pool.size();
         size_t hand = l1_class_hand_[cls] % n;
 
-        // Pass 1 (O(1) amortized): Prefer unreferenced (0-hit) cold STRP slots in this session.
+        // Pass 1: 0-hit slot with live L2 backing (zero L3 penalty).
         for (size_t step = 0; step < n; ++step) {
             const size_t idx = (hand + step) % n;
             const uint32_t sid = pool[idx];
             const L1SlotMeta& sl = l1_slots_[sid];
-            if (sl.session_hits == 0u && sl.last_round < l1_round_seq_ && sl.layer != (int32_t) target_layer) {
+            if (sl.session_hits == 0u && sl.last_round < l1_round_seq_ && sl.layer != (int32_t) target_layer &&
+                arena_.has_live_l2_backing(sl.layer, sl.expert)) {
                 l1_class_hand_[cls] = (idx + 1u) % n;
                 return (int32_t) sid;
             }
         }
-        // Pass 2 (LFU-LRU fallback after full warmup): evict strictly colder & oldest slot (anti-thrash).
+        // Pass 2: 0-hit non-pinned initial L1 slot (cold cross-domain STRP slot).
+        for (size_t step = 0; step < n; ++step) {
+            const size_t idx = (hand + step) % n;
+            const uint32_t sid = pool[idx];
+            const L1SlotMeta& sl = l1_slots_[sid];
+            if (!sl.pinned_core && sl.session_hits == 0u && sl.last_round < l1_round_seq_ &&
+                sl.layer != (int32_t) target_layer) {
+                l1_class_hand_[cls] = (idx + 1u) % n;
+                return (int32_t) sid;
+            }
+        }
+        // Pass 3: LFU-LRU strictly among L2-backed slots (zero L3 NVMe spill; active initial L1 is permanently safe!).
         int32_t best_sid = -1;
         uint32_t best_hits = candidate_hits;
         uint64_t best_round = UINT64_MAX;
@@ -2544,6 +2798,7 @@ private:
             const uint32_t sid = pool[idx];
             const L1SlotMeta& sl = l1_slots_[sid];
             if (sl.last_round >= l1_round_seq_ || sl.layer == (int32_t) target_layer) continue;
+            if (!arena_.has_live_l2_backing(sl.layer, sl.expert)) continue;
             if (sl.session_hits < best_hits || (sl.session_hits == best_hits && sl.last_round < best_round)) {
                 if (sl.session_hits < candidate_hits) {
                     best_sid = (int32_t) sid;
@@ -3982,6 +4237,7 @@ private:
                 vs.expert = eid;
                 vs.last_round = l1_round_seq_;
                 vs.session_hits = exp_session_hits_[ge];
+                vs.pinned_core = false;
                 l1_dev_ptrs_[ge] = vs.dev_ptr;
                 l1_slot_of_exp_[ge] = vsid;
                 arena_.dynamic_promote_to_l1((int32_t) L, eid, (uint32_t) vsid);
@@ -5218,6 +5474,7 @@ private:
         uint64_t last_round = 0;
         uint32_t session_hits = 0;
         uint32_t size_class = 0;
+        bool pinned_core = false;
     };
 
     std::unordered_map<std::string, DevTensor> dense_dev_;
