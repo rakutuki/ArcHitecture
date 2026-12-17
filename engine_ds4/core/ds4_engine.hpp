@@ -437,9 +437,12 @@ public:
                 const uint64_t eng_lru_b = cfg_.engram_gguf_path.empty()
                                                ? 0ull
                                                : ((std::max<uint64_t>)(64ull, cfg_.engram_lru_mb) << 20);
-                // Keep >= 2.8 GiB free OS headroom above Engram LRU (above AD-492 Stage-1 2.5 GiB soft trigger)
-                // and quantize down to 0.5 GiB steps so minor OS free-RAM jitter never shifts L2 GPU/CPU boundaries.
-                const uint64_t os_reserve = eng_lru_b + (uint64_t) (2.8 * 1024.0 * 1024.0 * 1024.0);
+                const bool want_direct_pin =
+                    (cfg_.l2_pinned_budget_gb > 0.0) || (!is_integrated_gpu_ && cfg_.l2_pinned_budget_gb < 0.0);
+                // Keep >= 3.5 GiB OS headroom when Direct Pinned USM is active (prevents AD-492 Stage-1 2.5 GiB
+                // soft-relief demotion jitter), or >= 2.8 GiB for RO-map-only mode.
+                const double base_res_gb = want_direct_pin ? 3.5 : 2.8;
+                const uint64_t os_reserve = eng_lru_b + (uint64_t) (base_res_gb * 1024.0 * 1024.0 * 1024.0);
                 const uint64_t avail = (uint64_t) ms.ullAvailPhys;
                 const uint64_t raw_cap = (avail > os_reserve) ? (avail - os_reserve) : 0ull;
                 const uint64_t half_gib = 512ull << 20;
@@ -458,13 +461,11 @@ public:
                 }
                 // Phase XT-4 Step 3: Safe Direct Pinned Host USM budget (guards both AvailPhys & AvailCommit
                 // accounting for upcoming L1 VRAM WDDM commit mirror so pagefile swap stays strictly 0 B!).
-                const bool want_direct_pin =
-                    (cfg_.l2_pinned_budget_gb > 0.0) || (!is_integrated_gpu_ && cfg_.l2_pinned_budget_gb < 0.0);
                 if (want_direct_pin && req_l2_bytes > 0) {
                     const uint64_t pin_phys_res = eng_lru_b + (uint64_t) (3.5 * 1024.0 * 1024.0 * 1024.0);
                     const uint64_t pin_phys_cap = (avail > pin_phys_res) ? ((avail - pin_phys_res) / half_gib) * half_gib : 0ull;
                     const uint64_t avail_commit = (uint64_t) ms.ullAvailPageFile;
-                    const uint64_t pin_commit_res = l1_est_vram_bytes + eng_lru_b + (uint64_t) (6.0 * 1024.0 * 1024.0 * 1024.0);
+                    const uint64_t pin_commit_res = l1_est_vram_bytes + eng_lru_b + (uint64_t) (4.0 * 1024.0 * 1024.0 * 1024.0);
                     const uint64_t pin_commit_cap = (avail_commit > pin_commit_res)
                                                         ? ((avail_commit - pin_commit_res) / half_gib) * half_gib
                                                         : 0ull;
@@ -3985,11 +3986,6 @@ private:
             if (l2_head < l2_tail) {
                 const auto t_l2g1 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 while (l2_head < l2_tail) {
-                    // Once all L2-GPU banks have been enqueued to q_copy_, fire L3 Bank 0 H2D into a free stage
-                    // slot BEFORE awaiting/running the final L2-GPU bank so L3 H2D overlaps L2-GPU compute!
-                    if (l2_next_i >= l2_gpu_groups.size() && !l3_b0_primed) {
-                        if (!try_prime_l3_b0()) return false;
-                    }
                     const PrimedL2Bank& cur = l2_ring[l2_head % kL2PrimeCap];
                     wait_stage_h2d_ready(cur.stage);
                     launch_small_batch(l2_gpu_groups.data() + cur.start_i, cur.blobs, cur.nb,
@@ -4004,6 +4000,10 @@ private:
                         }
                         l2_next_i += nb.nb;
                         ++l2_tail;
+                    } else if (l2_head == l2_tail && !l3_b0_primed) {
+                        // All L2-GPU banks are now queued on GPU `q_`! While GPU computes L2-GPU,
+                        // await L3 Bank 0 NVMe (typically already finished) and fire L3 Bank 0 H2D on `q_copy_`!
+                        if (!try_prime_l3_b0()) return false;
                     }
                 }
                 if (prof_active_) {
