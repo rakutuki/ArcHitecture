@@ -34,10 +34,16 @@ struct alignas(64) Ds4ExpertTaskDesc {
     const uint8_t* blob;     // Device pointer to expert blob (gate || up || down)
     int32_t tids[8];         // Token indices in [0, tc)
     float   twts[8];         // Router weights corresponding to tids[0..nt-1]
-    uint32_t nt;             // Number of active tokens routed to this expert (1..6, max 8)
+    uint32_t nt;             // Number of active tokens routed to this expert (0 = empty/skip, 1..6, max 8)
     uint32_t out_slot_base;  // Starting slot index in dev_batched_act_ / dev_batched_out_
+    uint8_t slot_k[8];       // Phase XT-6 Track 1: ascending expert-ID rank in [0, K) per token hit
 };
 static_assert((sizeof(Ds4ExpertTaskDesc) % 64u) == 0u, "Ds4ExpertTaskDesc must be 64-byte aligned");
+
+/// Compact per-token active expert count passed by value to DeterministicSlotReduceKernel (max tc = 8).
+struct Ds4TokKCounts {
+    uint8_t n[8];
+};
 
 namespace detail_ds4_moe {
 
@@ -1087,7 +1093,8 @@ struct BatchedExpertGateUpSwigluKernel {
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
 
         const Ds4ExpertTaskDesc td = tasks[task_idx];
-        const uint32_t nt = (MAX_NT == 1) ? 1u : td.nt;
+        const uint32_t nt = (MAX_NT == 1) ? (td.nt > 0u ? 1u : 0u) : td.nt;
+        if (nt == 0u) return;
         const uint8_t* wg_row = td.blob + (size_t) r * gu_rb;
         const uint8_t* wu_row = td.blob + up_off + (size_t) r * gu_rb;
 
@@ -1159,7 +1166,8 @@ struct BatchedExpertDownKernel {
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();  // 0..15
 
         const Ds4ExpertTaskDesc td = tasks[task_idx];
-        const uint32_t nt = (MAX_NT == 1) ? 1u : td.nt;
+        const uint32_t nt = (MAX_NT == 1) ? (td.nt > 0u ? 1u : 0u) : td.nt;
+        if (nt == 0u) return;
         const uint8_t* wd_row = td.blob + down_off + (size_t) r * d_rb;
         const float* act_base = batched_act + (size_t) td.out_slot_base * d_ff;
 
@@ -1211,6 +1219,58 @@ struct BatchedExpertDeterministicReduceKernel {
                     break;
                 }
             }
+        }
+        dst[(size_t) t * D + d] = sum;
+    }
+};
+
+/// Phase XT-6 Track 1: Scatter batched expert outputs into per-(token, ascending_expert_rank) slots (0 data races).
+/// Decouples execution tier (L1 / L2_GPU / L3 / dynamic L1 promotion) from final FP32 reduction order -> 0-ULP!
+struct BatchedExpertSlotStoreKernel {
+    const Ds4ExpertTaskDesc* tasks;
+    const float* batched_out;
+    float* slot_out;   // [tc * max_k, D]
+    float* slot_wts;   // [tc * max_k]
+    uint32_t n_tasks;
+    uint32_t max_k;
+    uint32_t D;
+
+    void operator()(sycl::nd_item<2> it) const {
+        const uint32_t ti = (uint32_t) it.get_group(0);
+        const uint32_t d = (uint32_t) it.get_global_id(1);
+        if (ti >= n_tasks || d >= D) return;
+        const Ds4ExpertTaskDesc td = tasks[ti];
+        for (uint32_t c = 0; c < td.nt; ++c) {
+            const uint32_t t = (uint32_t) td.tids[c];
+            const uint32_t sk = (uint32_t) td.slot_k[c];
+            const size_t dst_slot = (size_t) t * max_k + sk;
+            slot_out[dst_slot * D + d] = batched_out[(size_t) (td.out_slot_base + c) * D + d];
+            if (d == 0u) {
+                slot_wts[dst_slot] = td.twts[c];
+            }
+        }
+    }
+};
+
+/// Phase XT-6 Track 1: Strict tier-invariant ascending-expert-ID weighted reduction from `slot_out[tc, max_k, D]`.
+struct DeterministicSlotReduceKernel {
+    const float* slot_out;  // [tc * max_k, D]
+    const float* slot_wts;  // [tc * max_k]
+    float* dst;             // [tc, D] (already holds Shared Expert output)
+    Ds4TokKCounts k_cnt;
+    uint32_t tc;
+    uint32_t max_k;
+    uint32_t D;
+
+    void operator()(sycl::nd_item<2> it) const {
+        const uint32_t t = (uint32_t) it.get_global_id(0);
+        const uint32_t d = (uint32_t) it.get_global_id(1);
+        if (t >= tc || d >= D) return;
+        float sum = dst[(size_t) t * D + d];
+        const uint32_t cnt = (uint32_t) k_cnt.n[t];
+        const size_t base = (size_t) t * max_k;
+        for (uint32_t k = 0; k < cnt; ++k) {
+            sum += slot_wts[base + k] * slot_out[(base + k) * D + d];
         }
         dst[(size_t) t * D + d] = sum;
     }
@@ -1605,6 +1665,53 @@ inline bool launch_batched_experts_f32(sycl::queue& q, const Ds4ExpertTaskDesc* 
     });
     if (out_last_ev) *out_last_ev = ev;
     return true;
+}
+
+/// Phase XT-6 Track 1: Batched expert execution storing raw Down outputs into ascending-expert-ID slots `slot_out`.
+inline bool launch_batched_experts_to_slots_f32(sycl::queue& q, const Ds4ExpertTaskDesc* tasks, uint32_t n_tasks,
+                                                uint32_t max_nt, uint32_t tc, uint32_t max_k, const float* X_norm,
+                                                float* batched_act, float* batched_out, float* slot_out,
+                                                float* slot_wts, uint32_t D, uint32_t d_ff, int32_t gu_type,
+                                                size_t gu_rb, size_t up_off, int32_t d_type, size_t d_rb,
+                                                size_t down_off, float clamp_val, sycl::event* out_last_ev = nullptr) {
+    if (n_tasks == 0u || tc == 0u) return true;
+    if (!ds4_batched_expert_types_supported(gu_type, d_type, D, d_ff)) return false;
+
+    if (max_nt <= 1u) {
+        if (!detail_ds4_moe::dispatch_batched_gu<1>(q, gu_type, tasks, X_norm, batched_act, n_tasks, D, d_ff,
+                                                    gu_rb, up_off, clamp_val)) return false;
+        if (!detail_ds4_moe::dispatch_batched_down<1>(q, d_type, tasks, batched_act, batched_out, n_tasks, D, d_ff,
+                                                      d_rb, down_off)) return false;
+    } else {
+        if (!detail_ds4_moe::dispatch_batched_gu<6>(q, gu_type, tasks, X_norm, batched_act, n_tasks, D, d_ff,
+                                                    gu_rb, up_off, clamp_val)) return false;
+        if (!detail_ds4_moe::dispatch_batched_down<6>(q, d_type, tasks, batched_act, batched_out, n_tasks, D, d_ff,
+                                                      d_rb, down_off)) return false;
+    }
+
+    const size_t wg = 256;
+    const size_t gs1 = (((size_t) D + wg - 1u) / wg) * wg;
+    sycl::event ev = q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<2>({(size_t) n_tasks, gs1}, {1, wg}),
+                       detail_ds4_moe::BatchedExpertSlotStoreKernel{
+                           tasks, batched_out, slot_out, slot_wts, n_tasks, max_k, D});
+    });
+    if (out_last_ev) *out_last_ev = ev;
+    return true;
+}
+
+/// Phase XT-6 Track 1: Final tier-invariant ascending-expert-ID weighted reduction into `sub_out[tc, D]`.
+inline void launch_deterministic_slot_reduce(sycl::queue& q, const float* slot_out, const float* slot_wts,
+                                             float* sub_out, Ds4TokKCounts k_cnt, uint32_t tc, uint32_t max_k,
+                                             uint32_t D) {
+    if (tc == 0u || max_k == 0u) return;
+    const size_t wg = 256;
+    const size_t gs1 = (((size_t) D + wg - 1u) / wg) * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<2>({(size_t) tc, gs1}, {1, wg}),
+                       detail_ds4_moe::DeterministicSlotReduceKernel{
+                           slot_out, slot_wts, sub_out, k_cnt, tc, max_k, D});
+    });
 }
 
 inline bool launch_grouped_ds4_gemv(sycl::queue& q, const uint8_t* W, size_t row_bytes, int32_t ggml_type,

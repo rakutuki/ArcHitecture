@@ -264,6 +264,15 @@ struct Ds4EngineConfig {
     bool enable_xmx_prefill = true;   // Use row-scaled FP16 XMX joint_matrix for T >= 16 prefill GEMMs
     bool enable_ced_prune = true;     // Prune L21..39 on prompt prefix tokens outside trailing SWA-128 window (lossless!)
     bool disable_global_kv = false;   // Ablation switch (SWA-128 only)
+    // Phase XT-6 Track 1 (100% lossless): Dynamic L1 VRAM working-set promotion within identical stride_bytes classes
+    bool enable_l1_dynamic_promote = false;
+    uint32_t l1_promote_hits = 2u;    // Promote L2/L3 expert to L1 once session round-hits >= threshold
+    bool l1_promote_from_l3 = true;   // Allow hot L3 NVMe experts to promote directly into L1
+    // Phase XT-6 Track 4 (opt-in speed/quality Pareto, default OFF = exact lossless Top-6):
+    uint32_t expert_used_override = 0u;      // 0 = model native (6); 4 or 5 = top-K cap with weight renorm
+    float expert_cum_mass = 1.0f;            // < 1.0 (e.g. 0.88): adaptive cumulative mass cutoff
+    uint32_t expert_adapt_start_layer = 0u;  // Layer index from which adaptive cum_mass applies (e.g. 20)
+    uint32_t expert_min_used = 4u;           // Minimum experts kept under adaptive cum_mass
     bool verbose = true;
 };
 
@@ -349,6 +358,16 @@ struct Ds4BenchDecodeResult {
     uint64_t dma_h2d_overlapped_banks = 0;
     double dma_h2d_wait_ms = 0.0;
     double dma_h2d_overlap_pct = 0.0;
+    // Phase XT-6 Track 1: Dynamic L1 promotion & long-horizon warmup-vs-steady telemetry
+    uint64_t l1_promotions = 0;
+    uint32_t first_128_steps = 0;
+    double first_128_ms = 0.0;
+    double first_128_tok_s = 0.0;
+    double first_128_l1_pct = 0.0;
+    uint32_t steady_tail_steps = 0;
+    double steady_tail_ms = 0.0;
+    double steady_tail_tok_s = 0.0;
+    double steady_tail_l1_pct = 0.0;
     std::vector<int32_t> generated_tokens;
 };
 
@@ -535,6 +554,7 @@ public:
                 return false;
             }
         }
+        build_layer_dense_cache();
 
         // 8. Open 48-head Engram Q5_K reader (P0-2 fixed) if provided.
         if (!cfg_.engram_gguf_path.empty()) {
@@ -621,7 +641,18 @@ public:
         l2_cpu_assigned_count_ = 0;
         token_embd_host_.clear();
         dense_dev_.clear();
+        layer_dense_.clear();
+        t_output_norm_ = nullptr;
+        t_output_weight_ = nullptr;
         l1_dev_ptrs_.clear();
+        l1_slots_.clear();
+        l1_slot_of_exp_.clear();
+        l1_class_slots_.clear();
+        l1_class_hand_.clear();
+        layer_size_class_.clear();
+        exp_session_hits_.clear();
+        l1_round_seq_ = 0u;
+        l1_promotions_ = 0u;
         router_counts_.clear();
         router_text_counts_.clear();
         router_text_wsum_.clear();
@@ -631,6 +662,88 @@ public:
         router_vis_tokens_ = 0ull;
         q_copy_.reset();
         q_.reset();
+    }
+
+    /// Phase XT-6 Track 4 helper: filter & renormalize Top-K router selections (opt-in; 0-cost passthrough when default).
+    /// Returns total experts kept across all `tc` tokens. Removed slots are marked `eid = -1, w = 0.0f`.
+    static uint32_t filter_and_renorm_router_topk(uint32_t layer, uint32_t tc, uint32_t native_k,
+                                                  const int32_t* in_ids, const float* in_wts,
+                                                  int32_t* out_ids, float* out_wts,
+                                                  uint32_t expert_used_override, float expert_cum_mass,
+                                                  uint32_t expert_adapt_start_layer, uint32_t expert_min_used) noexcept {
+        uint32_t total_kept = 0u;
+        const uint32_t k_cap = (expert_used_override > 0u && expert_used_override < native_k)
+                                   ? expert_used_override
+                                   : native_k;
+        const bool do_adapt = (expert_cum_mass > 0.0f && expert_cum_mass < 1.0f && layer >= expert_adapt_start_layer);
+        const uint32_t min_k = (std::min)(k_cap, (std::max)(1u, expert_min_used));
+        for (uint32_t t = 0; t < tc; ++t) {
+            const size_t base = (size_t) t * native_k;
+            uint32_t ord[16];
+            const uint32_t K = (native_k <= 16u) ? native_k : 16u;
+            float w_all = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) {
+                ord[k] = k;
+                const float w = in_wts[base + k];
+                if (w > 0.0f) w_all += w;
+            }
+            for (uint32_t i = 1; i < K; ++i) {
+                const uint32_t key = ord[i];
+                const float kw = in_wts[base + key];
+                uint32_t j = i;
+                while (j > 0u && in_wts[base + ord[j - 1u]] < kw) {
+                    ord[j] = ord[j - 1u];
+                    --j;
+                }
+                ord[j] = key;
+            }
+            uint32_t keep = k_cap;
+            if (do_adapt && w_all > 0.0f) {
+                float cum = 0.0f;
+                const float target = expert_cum_mass * w_all;
+                keep = k_cap;
+                for (uint32_t i = 0; i < k_cap; ++i) {
+                    const float w = in_wts[base + ord[i]];
+                    if (w > 0.0f) cum += w;
+                    if (i + 1u >= min_k && cum >= target) {
+                        keep = i + 1u;
+                        break;
+                    }
+                }
+            }
+            float w_kept = 0.0f;
+            for (uint32_t i = 0; i < keep; ++i) {
+                const float w = in_wts[base + ord[i]];
+                if (w > 0.0f) w_kept += w;
+            }
+            const float scale = (w_kept > 1e-20f && w_all > 0.0f) ? (w_all / w_kept) : 1.0f;
+            for (uint32_t i = 0; i < K; ++i) {
+                if (i < keep) {
+                    const uint32_t src = ord[i];
+                    out_ids[base + i] = in_ids[base + src];
+                    out_wts[base + i] = in_wts[base + src] * scale;
+                } else {
+                    out_ids[base + i] = -1;
+                    out_wts[base + i] = 0.0f;
+                }
+            }
+            total_kept += keep;
+        }
+        return total_kept;
+    }
+
+    uint64_t l1_promotions() const noexcept { return l1_promotions_; }
+
+    /// Decay/reset per-expert session hit counters between independent benchmark prompts while preserving warm L1.
+    void reset_l1_session_counters(bool hard_zero = false) noexcept {
+        if (hard_zero) {
+            std::fill(exp_session_hits_.begin(), exp_session_hits_.end(), 0u);
+            for (auto& sl : l1_slots_) sl.session_hits = 0u;
+        } else {
+            for (auto& h : exp_session_hits_) h >>= 1;
+            for (auto& sl : l1_slots_) sl.session_hits >>= 1;
+        }
+        l1_promotions_ = 0u;
     }
 
     const Ds4HyperParams& hparams() const noexcept { return hp_; }
@@ -1551,7 +1664,11 @@ public:
         out.generated_tokens.push_back(next_tok);
 
         // Reset hit counters & zero-overhead phase profiler to measure pure Decode distribution.
+        if (cfg_.enable_l1_dynamic_promote) {
+            reset_l1_session_counters(/*hard_zero=*/false);
+        }
         l1_hits_ = l2_hits_ = l3_hits_ = 0;
+        l1_promotions_ = 0;
         prof_engram_ms_ = prof_gpu_layer_ms_ = prof_l1_submit_ms_ = prof_l2_gpu_ms_ = 0.0;
         prof_l2_cpu_ms_ = prof_l3_nvme_wait_ms_ = prof_l3_submit_ms_ = prof_lm_head_ms_ = 0.0;
         dma_h2d_banks_ = 0;
@@ -1566,6 +1683,21 @@ public:
         const auto pm_d0 = sample_process_mem();
         const auto t_d0 = std::chrono::steady_clock::now();
 
+        bool snap_128_taken = false;
+        uint32_t snap_128_steps = 0u;
+        double snap_128_ms = 0.0;
+        uint64_t snap_128_l1 = 0u, snap_128_l2 = 0u, snap_128_l3 = 0u;
+        auto maybe_take_128_snap = [&]() {
+            if (!snap_128_taken && decode_steps > 128u && out.generated_tokens.size() >= 129u) {
+                snap_128_taken = true;
+                snap_128_steps = (uint32_t) (out.generated_tokens.size() - 1u);
+                snap_128_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
+                snap_128_l1 = l1_hits_;
+                snap_128_l2 = l2_hits_;
+                snap_128_l3 = l3_hits_;
+            }
+        };
+
         if (!active_dspark) {
             const std::vector<int32_t> single_eval{0};
             for (uint32_t s = 1; s < decode_steps; ++s) {
@@ -1578,6 +1710,7 @@ public:
                 next_tok = argmax_ptr(last_logits.data());
                 out.generated_tokens.push_back(next_tok);
                 ++out.dspark_rounds;
+                maybe_take_128_snap();
             }
         } else {
             int32_t anchor_tok = next_tok;
@@ -1666,6 +1799,7 @@ public:
                 out.dspark_drafted += m;
                 out.dspark_accepted += n_accept;
                 anchor_tok = bonus_tok;
+                maybe_take_128_snap();
             }
         }
         q_->wait();
@@ -1682,6 +1816,24 @@ public:
         out.l1_hits = l1_hits_;
         out.l2_hits = l2_hits_;
         out.l3_hits = l3_hits_;
+        out.l1_promotions = l1_promotions_;
+        if (snap_128_taken && snap_128_ms > 0.0) {
+            out.first_128_steps = snap_128_steps;
+            out.first_128_ms = snap_128_ms;
+            out.first_128_tok_s = (double) snap_128_steps * 1000.0 / snap_128_ms;
+            const uint64_t t1 = snap_128_l1 + snap_128_l2 + snap_128_l3;
+            out.first_128_l1_pct = (t1 > 0u) ? (100.0 * (double) snap_128_l1 / (double) t1) : 0.0;
+            if (timed_steps > snap_128_steps && out.decode_ms > snap_128_ms) {
+                out.steady_tail_steps = timed_steps - snap_128_steps;
+                out.steady_tail_ms = out.decode_ms - snap_128_ms;
+                out.steady_tail_tok_s = (double) out.steady_tail_steps * 1000.0 / out.steady_tail_ms;
+                const uint64_t dl1 = l1_hits_ - snap_128_l1;
+                const uint64_t dl2 = l2_hits_ - snap_128_l2;
+                const uint64_t dl3 = l3_hits_ - snap_128_l3;
+                const uint64_t dtot = dl1 + dl2 + dl3;
+                out.steady_tail_l1_pct = (dtot > 0u) ? (100.0 * (double) dl1 / (double) dtot) : 0.0;
+            }
+        }
         out.dspark_accept_rate = (out.dspark_drafted > 0u) ? ((double) out.dspark_accepted / (double) out.dspark_drafted) : 0.0;
         out.dspark_mean_tok_per_round = (out.dspark_rounds > 0u) ? ((double) timed_steps / (double) out.dspark_rounds) : 1.0;
         out.ws_start_gib = (double) pm_d0.working_set_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -2065,9 +2217,12 @@ private:
         // Layer-batched multi-expert buffers (Device + Host Pinned USM ring -> zero per-layer defensive q_->wait()!)
         dev_batched_act_ = alloc_f((size_t) kMaxBatchHits * hp_.d_ff);
         dev_batched_out_ = alloc_f((size_t) kMaxBatchHits * D);
+        dev_slot_out_ = alloc_f(8u * (size_t) (std::max)(8u, hp_.expert_used) * D);
+        dev_slot_wts_ = alloc_f(8u * (size_t) (std::max)(8u, hp_.expert_used));
         dev_task_ring_ = sycl::malloc_device<Ds4ExpertTaskDesc>((size_t) kTaskRingSlots * kMaxBatchTasks, *q_);
         scratch_vram_bytes_ += (uint64_t) kTaskRingSlots * kMaxBatchTasks * sizeof(Ds4ExpertTaskDesc);
 
+        h_pin_logits_ = sycl::malloc_host<float>(8u * (size_t) hp_.vocab_size, *q_);
         h_pin_task_ring_ = sycl::malloc_host<Ds4ExpertTaskDesc>((size_t) kTaskRingSlots * kMaxBatchTasks, *q_);
         h_pin_rids_ = sycl::malloc_host<int32_t>((size_t) C * hp_.expert_used, *q_);
         h_pin_rwts_ = sycl::malloc_host<float>((size_t) C * hp_.expert_used, *q_);
@@ -2167,7 +2322,8 @@ private:
         }
         if (!dev_H_ || !dev_q_micro_ || !dev_o_micro_ || !dev_idx_scores_ ||
             !stages_ok || !dev_logits_out_ ||
-            !dev_win_ckv_ || !dev_win_cgate_ || !dev_batched_act_ || !dev_batched_out_ || !dev_task_ring_ ||
+            !dev_win_ckv_ || !dev_win_cgate_ || !dev_batched_act_ || !dev_batched_out_ ||
+            !dev_slot_out_ || !dev_slot_wts_ || !dev_task_ring_ || !h_pin_logits_ ||
             !h_pin_task_ring_ || !h_pin_rids_ || !h_pin_rwts_ || !h_pin_decode_x_ || !h_pin_cpu_acc_ ||
             !h_pin_pre_tids_ || !h_pin_pre_twts_ || !h_pin_pre_x_ || !h_pin_H_ || !h_pin_pre_ || !h_pin_is_dead_ ||
             !h_pin_eng_raw_ || !dev_d2h_slab_ || !h_pin_d2h_slab_) {
@@ -2269,7 +2425,136 @@ private:
             }
             q_->wait();
         }
+
+        // Phase XT-6 Track 1: Initialize stride_bytes size-class pools for O(1) dynamic L1 VRAM promotion.
+        l1_slots_.clear();
+        l1_slot_of_exp_.assign(total_exp, -1);
+        exp_session_hits_.assign(total_exp, 0u);
+        l1_class_slots_.clear();
+        l1_class_hand_.clear();
+        layer_size_class_.assign(meta_.n_layers, 0u);
+        std::vector<uint32_t> unique_strides;
+        for (uint32_t l = 0; l < meta_.n_layers; ++l) {
+            const uint32_t sb = meta_.expert_stride((int32_t) l);
+            uint32_t cls = (uint32_t) unique_strides.size();
+            for (uint32_t c = 0; c < unique_strides.size(); ++c) {
+                if (unique_strides[c] == sb) { cls = c; break; }
+            }
+            if (cls == unique_strides.size()) unique_strides.push_back(sb);
+            layer_size_class_[l] = cls;
+        }
+        l1_class_slots_.resize(unique_strides.size());
+        l1_class_hand_.assign(unique_strides.size(), 0u);
+        l1_slots_.reserve(items.size());
+        for (const auto& it : items) {
+            const uint32_t cls = layer_size_class_[(size_t) it.layer];
+            const uint32_t sid = (uint32_t) l1_slots_.size();
+            L1SlotMeta sm{};
+            sm.dev_ptr = it.dev_dst;
+            sm.stride_bytes = it.stride_bytes;
+            sm.layer = it.layer;
+            sm.expert = it.expert;
+            sm.last_round = 0u;
+            sm.session_hits = 0u;
+            sm.size_class = cls;
+            l1_slots_.push_back(sm);
+            l1_class_slots_[cls].push_back(sid);
+            l1_slot_of_exp_[(size_t) it.layer * meta_.n_expert + (size_t) it.expert] = (int32_t) sid;
+        }
         return true;
+    }
+
+    /// Phase XT-6 Track 2: Cache direct DevTensor* pointers per layer to eliminate ~1,000 string/hash lookups/round.
+    void build_layer_dense_cache() {
+        layer_dense_.assign(hp_.n_layers, LayerDensePtrs{});
+        for (uint32_t L = 0; L < hp_.n_layers; ++L) {
+            const std::string pfx = "blk." + std::to_string(L) + ".";
+            LayerDensePtrs& lp = layer_dense_[L];
+            lp.hc_attn_fn = find_dense(pfx + "hc_attn_fn.weight");
+            lp.hc_attn_base = find_dense(pfx + "hc_attn_base.weight");
+            lp.hc_attn_scale = find_dense(pfx + "hc_attn_scale.weight");
+            lp.attn_norm = find_dense(pfx + "attn_norm.weight");
+            lp.attn_q_a = find_dense(pfx + "attn_q_a.weight");
+            lp.attn_q_a_norm = find_dense(pfx + "attn_q_a_norm.weight");
+            lp.attn_q_b = find_dense(pfx + "attn_q_b.weight");
+            lp.attn_kv = find_dense(pfx + "attn_kv.weight");
+            lp.attn_kv_a_norm = find_dense(pfx + "attn_kv_a_norm.weight");
+            lp.attn_compressor_kv = find_dense(pfx + "attn_compressor_kv.weight");
+            lp.attn_compressor_gate = find_dense(pfx + "attn_compressor_gate.weight");
+            lp.attn_compressor_norm = find_dense(pfx + "attn_compressor_norm.weight");
+            lp.indexer_k_norm = find_dense(pfx + "indexer.k_norm.weight");
+            lp.indexer_attn_k = find_dense(pfx + "indexer.attn_k.weight");
+            lp.indexer_proj = find_dense(pfx + "indexer.proj.weight");
+            lp.indexer_attn_q_b = find_dense(pfx + "indexer.attn_q_b.weight");
+            lp.attn_sinks = find_dense(pfx + "attn_sinks.weight");
+            lp.attn_output_a = find_dense(pfx + "attn_output_a.weight");
+            lp.attn_output_b = find_dense(pfx + "attn_output_b.weight");
+            lp.hc_ffn_fn = find_dense(pfx + "hc_ffn_fn.weight");
+            lp.hc_ffn_base = find_dense(pfx + "hc_ffn_base.weight");
+            lp.hc_ffn_scale = find_dense(pfx + "hc_ffn_scale.weight");
+            lp.ffn_norm = find_dense(pfx + "ffn_norm.weight");
+            lp.ffn_gate_shexp = find_dense(pfx + "ffn_gate_shexp.weight");
+            lp.ffn_up_shexp = find_dense(pfx + "ffn_up_shexp.weight");
+            lp.ffn_down_shexp = find_dense(pfx + "ffn_down_shexp.weight");
+            lp.ffn_gate_inp = find_dense(pfx + "ffn_gate_inp.weight");
+            lp.exp_probs_b = find_dense(pfx + "exp_probs_b.bias");
+            lp.exp_probs_b_vl = find_dense(pfx + "exp_probs_b_vl.bias");
+        }
+        t_output_norm_ = find_dense("output_norm.weight");
+        t_output_weight_ = find_dense("output.weight");
+    }
+
+    bool dense_mm_ptr(const DevTensor* dt, const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
+                      uint32_t x_stride, uint32_t y_stride, bool acc, bool allow_xmx, std::string& err,
+                      const char* label = "dense") {
+        if (!dt) { err = std::string("Ds4Engine: missing cached dense tensor ") + label; return false; }
+        const size_t rb = own::cpu::traits::row_size(dt->ggml_type, (int64_t) K);
+        launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, x_stride, y_stride, acc,
+                          &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill);
+        return true;
+    }
+
+    /// Phase XT-6 Track 1: Select an eviction victim L1 slot within the exact same `stride_bytes` size class.
+    /// Guarantees `slot.last_round < l1_round_seq_` and `slot.layer != target_layer` (0 GPU data hazards).
+    int32_t pick_l1_victim_slot(uint32_t target_layer, uint32_t candidate_hits) noexcept {
+        if (target_layer >= layer_size_class_.size()) return -1;
+        const uint32_t cls = layer_size_class_[target_layer];
+        if (cls >= l1_class_slots_.size() || l1_class_slots_[cls].empty()) return -1;
+        const auto& pool = l1_class_slots_[cls];
+        const size_t n = pool.size();
+        size_t hand = l1_class_hand_[cls] % n;
+
+        // Pass 1 (O(1) amortized): Prefer unreferenced (0-hit) cold STRP slots in this session.
+        for (size_t step = 0; step < n; ++step) {
+            const size_t idx = (hand + step) % n;
+            const uint32_t sid = pool[idx];
+            const L1SlotMeta& sl = l1_slots_[sid];
+            if (sl.session_hits == 0u && sl.last_round < l1_round_seq_ && sl.layer != (int32_t) target_layer) {
+                l1_class_hand_[cls] = (idx + 1u) % n;
+                return (int32_t) sid;
+            }
+        }
+        // Pass 2 (LFU-LRU fallback after full warmup): evict strictly colder & oldest slot (anti-thrash).
+        int32_t best_sid = -1;
+        uint32_t best_hits = candidate_hits;
+        uint64_t best_round = UINT64_MAX;
+        size_t best_idx = hand;
+        for (size_t step = 0; step < n; ++step) {
+            const size_t idx = (hand + step) % n;
+            const uint32_t sid = pool[idx];
+            const L1SlotMeta& sl = l1_slots_[sid];
+            if (sl.last_round >= l1_round_seq_ || sl.layer == (int32_t) target_layer) continue;
+            if (sl.session_hits < best_hits || (sl.session_hits == best_hits && sl.last_round < best_round)) {
+                if (sl.session_hits < candidate_hits) {
+                    best_sid = (int32_t) sid;
+                    best_hits = sl.session_hits;
+                    best_round = sl.last_round;
+                    best_idx = idx;
+                }
+            }
+        }
+        if (best_sid >= 0) l1_class_hand_[cls] = (best_idx + 1u) % n;
+        return best_sid;
     }
 
     void free_device_resources() {
@@ -2340,10 +2625,13 @@ private:
         dev_exp_stage_ = nullptr;
         freep(dev_batched_act_);
         freep(dev_batched_out_);
+        freep(dev_slot_out_);
+        freep(dev_slot_wts_);
         freep(dev_task_ring_);
         freep(dev_win_ckv_);
         freep(dev_win_cgate_);
         freep(dev_dspark_feats_);
+        freep(h_pin_logits_);
         freep(h_pin_task_ring_);
         freep(h_pin_rids_);
         freep(h_pin_rwts_);
@@ -2479,6 +2767,7 @@ private:
         const uint32_t HC = hp_.hc_count;
         const uint32_t D_hc = HC * D;
         constexpr uint32_t kMicroT = 64u;
+        if (tc <= 6u) ++l1_round_seq_;
         last_dspark_feat_pos0_ = pos0;
         last_dspark_feat_count_ = 0u;
 
@@ -2783,11 +3072,12 @@ private:
                 }
             }
 
+            const LayerDensePtrs& lp = layer_dense_[L];
             {
-                const DevTensor* fn = find_dense(pfx + "hc_attn_fn.weight");
-                const DevTensor* bs = find_dense(pfx + "hc_attn_base.weight");
-                const DevTensor* sc = find_dense(pfx + "hc_attn_scale.weight");
-                const DevTensor* an = find_dense(pfx + "attn_norm.weight");
+                const DevTensor* fn = lp.hc_attn_fn;
+                const DevTensor* bs = lp.hc_attn_base;
+                const DevTensor* sc = lp.hc_attn_scale;
+                const DevTensor* an = lp.attn_norm;
                 if (!fn || !bs || !sc || !an) { err = "missing attn mHC/norm tensors"; return false; }
                 if (!attn_norm_prefused) {
                     if (HC == 4u) {
@@ -2810,20 +3100,20 @@ private:
 
             // Q_a -> Q_a_norm
             {
-                const DevTensor* qan = find_dense(pfx + "attn_q_a_norm.weight");
+                const DevTensor* qan = lp.attn_q_a_norm;
                 if (!qan) { err = "missing attn_q_a_norm"; return false; }
-                if (!dense_mm(pfx + "attn_q_a.weight", dev_h_norm_, dev_qa_norm_, cur_tc, hp_.q_lora_rank, D,
-                              D, hp_.q_lora_rank, false, /*allow_xmx=*/true, err)) return false;
+                if (!dense_mm_ptr(lp.attn_q_a, dev_h_norm_, dev_qa_norm_, cur_tc, hp_.q_lora_rank, D,
+                                  D, hp_.q_lora_rank, false, /*allow_xmx=*/true, err, "attn_q_a")) return false;
                 launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(qan->ptr),
                                      dev_qa_norm_, cur_tc, hp_.q_lora_rank, hp_.rms_eps);
             }
 
             // SWA-128 KV: h_norm @ attn_kv^T -> rms_norm -> tail 64d RoPE (at cur_pos0 + t)
             {
-                const DevTensor* kvn = find_dense(pfx + "attn_kv_a_norm.weight");
+                const DevTensor* kvn = lp.attn_kv_a_norm;
                 if (!kvn) { err = "missing attn_kv_a_norm"; return false; }
-                if (!dense_mm(pfx + "attn_kv.weight", dev_h_norm_, dev_swa_chunk_, cur_tc, hp_.d_kv, D,
-                              D, hp_.d_kv, false, /*allow_xmx=*/true, err)) return false;
+                if (!dense_mm_ptr(lp.attn_kv, dev_h_norm_, dev_swa_chunk_, cur_tc, hp_.d_kv, D,
+                                  D, hp_.d_kv, false, /*allow_xmx=*/true, err, "attn_kv")) return false;
                 launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(kvn->ptr),
                                      dev_swa_chunk_, cur_tc, hp_.d_kv, hp_.rms_eps);
                 launch_tail_rope(*q_, dev_swa_chunk_, inv_freq, cur_tc, 1u, hp_.d_kv, hp_.rope_dim,
@@ -2833,20 +3123,20 @@ private:
             // ---- (B1) Global KV & Indexer K update (KV source layers L02, L08, L14, L20) ----
             if (is_kv_src && kv_slot >= 0) {
                 Csa2SourceKvCache& kv = kv_caches_[(size_t) kv_slot];
-                const DevTensor* cnorm = find_dense(pfx + "attn_compressor_norm.weight");
-                const DevTensor* ikn = find_dense(pfx + "indexer.k_norm.weight");
+                const DevTensor* cnorm = lp.attn_compressor_norm;
+                const DevTensor* ikn = lp.indexer_k_norm;
                 if (!cnorm || !ikn) { err = "missing compressor/indexer k_norm"; return false; }
 
-                if (!dense_mm(pfx + "attn_compressor_kv.weight", dev_h_norm_, dev_ckv_, cur_tc, hp_.d_kv, D,
-                              D, hp_.d_kv, false, /*allow_xmx=*/false, err)) return false;
+                if (!dense_mm_ptr(lp.attn_compressor_kv, dev_h_norm_, dev_ckv_, cur_tc, hp_.d_kv, D,
+                                  D, hp_.d_kv, false, /*allow_xmx=*/false, err, "attn_compressor_kv")) return false;
 
                 uint32_t n_new = 0;
                 const uint32_t entry0 = kv.n_entries;
                 if (ratio == 2) {
-                    if (!dense_mm(pfx + "attn_compressor_gate.weight", dev_h_norm_, dev_cgate_, cur_tc, hp_.d_kv, D,
-                                  D, hp_.d_kv, false, /*allow_xmx=*/false, err)) return false;
-                    // Save uncompressed window vectors for exact odd-token rollback during speculative verify!
-                    if (cur_tc <= kMaxWinRollback && dev_win_ckv_ != nullptr && dev_win_cgate_ != nullptr) {
+                    if (!dense_mm_ptr(lp.attn_compressor_gate, dev_h_norm_, dev_cgate_, cur_tc, hp_.d_kv, D,
+                                      D, hp_.d_kv, false, /*allow_xmx=*/false, err, "attn_compressor_gate")) return false;
+                    // Save uncompressed window vectors for exact odd-token rollback during speculative verify (tc > 1 only)!
+                    if (cur_tc > 1u && cur_tc <= kMaxWinRollback && dev_win_ckv_ != nullptr && dev_win_cgate_ != nullptr) {
                         const size_t dst_off = (size_t) kv_slot * kMaxWinRollback * hp_.d_kv;
                         q_->memcpy(dev_win_ckv_ + dst_off, dev_ckv_, (size_t) cur_tc * hp_.d_kv * sizeof(float));
                         q_->memcpy(dev_win_cgate_ + dst_off, dev_cgate_, (size_t) cur_tc * hp_.d_kv * sizeof(float));
@@ -2872,9 +3162,9 @@ private:
 
                 if (n_new > 0u) {
                     // P0-7: indexer_k branches BEFORE RoPE from comp_latent, then tail RoPE at entry*ratio, then FP4 E2M1+UE8M0!
-                    if (!dense_mm(pfx + "indexer.attn_k.weight", dev_comp_latent_, dev_idx_k_tmp_,
-                                  n_new, hp_.idx_key_length, hp_.d_kv, hp_.d_kv, hp_.idx_key_length,
-                                  false, /*allow_xmx=*/false, err)) return false;
+                    if (!dense_mm_ptr(lp.indexer_attn_k, dev_comp_latent_, dev_idx_k_tmp_,
+                                      n_new, hp_.idx_key_length, hp_.d_kv, hp_.d_kv, hp_.idx_key_length,
+                                      false, /*allow_xmx=*/false, err, "indexer.attn_k")) return false;
                     launch_rms_norm_rows(*q_, dev_idx_k_tmp_, reinterpret_cast<const float*>(ikn->ptr),
                                          dev_idx_k_tmp_, n_new, hp_.idx_key_length, hp_.rms_eps);
                     launch_tail_rope(*q_, dev_idx_k_tmp_, inv_freq, n_new, 1u, hp_.idx_key_length, hp_.rope_dim,
@@ -2921,8 +3211,8 @@ private:
                     const uint32_t iq_dim = hp_.idx_head_count * hp_.idx_key_length;
                     const float proj_scale = 1.0f / std::sqrt((float) iq_dim);
                     // indexer.proj is sensitive (32 rows): keep exact FP32 GEMV!
-                    if (!dense_mm(pfx + "indexer.proj.weight", dev_h_norm_, dev_iw_, cur_tc, hp_.idx_head_count, D,
-                                  D, hp_.idx_head_count, false, /*allow_xmx=*/false, err)) return false;
+                    if (!dense_mm_ptr(lp.indexer_proj, dev_h_norm_, dev_iw_, cur_tc, hp_.idx_head_count, D,
+                                      D, hp_.idx_head_count, false, /*allow_xmx=*/false, err, "indexer.proj")) return false;
                     launch_scale_inplace(*q_, dev_iw_, (size_t) cur_tc * hp_.idx_head_count, proj_scale);
 
                     const uint32_t max_n_vis = (uint32_t) ((cur_pos0 + (int32_t) cur_tc) / ratio);
@@ -2939,9 +3229,9 @@ private:
                     for (uint32_t t0 = 0; t0 < cur_tc; t0 += idx_mt) {
                         const uint32_t mc = (std::min)(idx_mt, cur_tc - t0);
                         const int32_t m_pos0 = cur_pos0 + (int32_t) t0;
-                        if (!dense_mm(pfx + "indexer.attn_q_b.weight", dev_qa_norm_ + (size_t) t0 * hp_.q_lora_rank,
-                                      dev_iq_, mc, iq_dim, hp_.q_lora_rank, hp_.q_lora_rank, iq_dim,
-                                      false, /*allow_xmx=*/false, err)) return false;
+                        if (!dense_mm_ptr(lp.indexer_attn_q_b, dev_qa_norm_ + (size_t) t0 * hp_.q_lora_rank,
+                                          dev_iq_, mc, iq_dim, hp_.q_lora_rank, hp_.q_lora_rank, iq_dim,
+                                          false, /*allow_xmx=*/false, err, "indexer.attn_q_b")) return false;
                         launch_tail_rope(*q_, dev_iq_, inv_freq, mc, hp_.idx_head_count, hp_.idx_key_length, hp_.rope_dim,
                                          m_pos0, 1, /*inverse=*/false);
 
@@ -3040,8 +3330,8 @@ private:
 
             // ---- (B3) Q_b + CSA2/SWA Attention + Fused De-RoPE + 8-Group Output LoRA (micro-chunked 64 tok) ----
             {
-                const DevTensor* w_sinks = find_dense(pfx + "attn_sinks.weight");
-                const DevTensor* w_oa = find_dense(pfx + "attn_output_a.weight");
+                const DevTensor* w_sinks = lp.attn_sinks;
+                const DevTensor* w_oa = lp.attn_output_a;
                 if (!w_sinks || !w_oa) { err = "missing attn_sinks/output_a"; return false; }
                 const uint32_t q_full = hp_.n_head * hp_.d_kv;
                 const uint32_t oa_dim = hp_.output_group_count * hp_.output_lora_rank;
@@ -3054,9 +3344,9 @@ private:
                     const uint32_t mc = (std::min)(kMicroT, cur_tc - t0);
                     const int32_t m_pos0 = cur_pos0 + (int32_t) t0;
 
-                    if (!dense_mm(pfx + "attn_q_b.weight", dev_qa_norm_ + (size_t) t0 * hp_.q_lora_rank,
-                                  dev_q_micro_, mc, q_full, hp_.q_lora_rank, hp_.q_lora_rank, q_full,
-                                  false, /*allow_xmx=*/true, err)) return false;
+                    if (!dense_mm_ptr(lp.attn_q_b, dev_qa_norm_ + (size_t) t0 * hp_.q_lora_rank,
+                                      dev_q_micro_, mc, q_full, hp_.q_lora_rank, hp_.q_lora_rank, q_full,
+                                      false, /*allow_xmx=*/true, err, "attn_q_b")) return false;
                     launch_tail_rope(*q_, dev_q_micro_, inv_freq, mc, hp_.n_head, hp_.d_kv, hp_.rope_dim,
                                      m_pos0, 1, /*inverse=*/false);
 
@@ -3085,8 +3375,8 @@ private:
                                                   oa_dim, g * hp_.output_lora_rank);
                         }
                     }
-                    if (!dense_mm(pfx + "attn_output_b.weight", dev_oa_micro_, dev_sub_out_ + (size_t) t0 * D,
-                                  mc, D, oa_dim, oa_dim, D, false, /*allow_xmx=*/true, err)) return false;
+                    if (!dense_mm_ptr(lp.attn_output_b, dev_oa_micro_, dev_sub_out_ + (size_t) t0 * D,
+                                      mc, D, oa_dim, oa_dim, D, false, /*allow_xmx=*/true, err, "attn_output_b")) return false;
 
                     // Commit this micro-chunk's SWA KV into the ring IMMEDIATELY so subsequent micro-chunks (t0 >= 64)
                     // within the same prefill chunk read freshly committed tokens instead of stale ring contents!
@@ -3098,10 +3388,10 @@ private:
             const bool use_small_d2h = (cur_tc <= 6u);
             float* ffn_h_norm = use_small_d2h ? dev_d2h_hnorm_ : dev_h_norm_;
             {
-                const DevTensor* fn = find_dense(pfx + "hc_ffn_fn.weight");
-                const DevTensor* bs = find_dense(pfx + "hc_ffn_base.weight");
-                const DevTensor* sc = find_dense(pfx + "hc_ffn_scale.weight");
-                const DevTensor* fnw = find_dense(pfx + "ffn_norm.weight");
+                const DevTensor* fn = lp.hc_ffn_fn;
+                const DevTensor* bs = lp.hc_ffn_base;
+                const DevTensor* sc = lp.hc_ffn_scale;
+                const DevTensor* fnw = lp.ffn_norm;
                 if (!fn || !bs || !sc || !fnw) { err = "missing ffn mHC/norm tensors"; return false; }
                 if (HC == 4u) {
                     // 4-in-1 fused kernel: Attn residual update + pre_prev<-mix_pre + FFN collapse + ffn_norm!
@@ -3128,8 +3418,8 @@ private:
             // GPU q_ is busy executing Shared Expert (+ L1)! Accumulation order on dev_sub_out_ remains 100%
             // identical (Shared overwrite -> L1 -> L2-GPU -> L3 -> L2-CPU -> bit-exact 0-ULP!).
             auto launch_shared_expert = [&]() -> bool {
-                const DevTensor* sg = find_dense(pfx + "ffn_gate_shexp.weight");
-                const DevTensor* su = find_dense(pfx + "ffn_up_shexp.weight");
+                const DevTensor* sg = lp.ffn_gate_shexp;
+                const DevTensor* su = lp.ffn_up_shexp;
                 if (!sg || !su) { err = "missing shared expert gate/up"; return false; }
                 bool fused_ok = false;
                 if (cur_tc <= 6u && sg->ggml_type == su->ggml_type) {
@@ -3139,24 +3429,24 @@ private:
                                                            D, hp_.d_ff, hp_.swiglu_clamp);
                 }
                 if (!fused_ok) {
-                    if (!dense_mm(pfx + "ffn_gate_shexp.weight", ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
-                                  D, hp_.d_ff, false, /*allow_xmx=*/true, err) ||
-                        !dense_mm(pfx + "ffn_up_shexp.weight", ffn_h_norm, dev_exp_up_, cur_tc, hp_.d_ff, D,
-                                  D, hp_.d_ff, false, /*allow_xmx=*/true, err)) return false;
+                    if (!dense_mm_ptr(sg, ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
+                                      D, hp_.d_ff, false, /*allow_xmx=*/true, err, "ffn_gate_shexp") ||
+                        !dense_mm_ptr(su, ffn_h_norm, dev_exp_up_, cur_tc, hp_.d_ff, D,
+                                      D, hp_.d_ff, false, /*allow_xmx=*/true, err, "ffn_up_shexp")) return false;
                     launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_,
                                        (size_t) cur_tc * hp_.d_ff, hp_.swiglu_clamp);
                 }
-                if (!dense_mm(pfx + "ffn_down_shexp.weight", dev_exp_gate_, dev_sub_out_, cur_tc, D, hp_.d_ff,
-                              hp_.d_ff, D, false, /*allow_xmx=*/true, err)) return false;
+                if (!dense_mm_ptr(lp.ffn_down_shexp, dev_exp_gate_, dev_sub_out_, cur_tc, D, hp_.d_ff,
+                                  hp_.d_ff, D, false, /*allow_xmx=*/true, err, "ffn_down_shexp")) return false;
                 return true;
             };
 
             auto launch_router_topk = [&]() -> bool {
-                const DevTensor* b_txt = find_dense(pfx + "exp_probs_b.bias");
-                const DevTensor* b_vl = find_dense(pfx + "exp_probs_b_vl.bias");
+                const DevTensor* b_txt = lp.exp_probs_b;
+                const DevTensor* b_vl = lp.exp_probs_b_vl;
                 if (!b_txt || !b_vl) { err = "missing router bias"; return false; }
-                if (!dense_mm(pfx + "ffn_gate_inp.weight", ffn_h_norm, dev_router_logits_, cur_tc, hp_.n_expert, D,
-                              D, hp_.n_expert, false, /*allow_xmx=*/false, err)) return false;
+                if (!dense_mm_ptr(lp.ffn_gate_inp, ffn_h_norm, dev_router_logits_, cur_tc, hp_.n_expert, D,
+                                  D, hp_.n_expert, false, /*allow_xmx=*/false, err, "ffn_gate_inp")) return false;
                 const int16_t* pin_dev = nullptr;
                 if (hooks && hooks->pin_discrete && hooks->gold) {
                     const size_t T_all = hooks->gold->tokens.size();
@@ -3181,9 +3471,10 @@ private:
             const float* h_rwts_cur = nullptr;
             const float* h_x_cur = nullptr;
             if (use_small_d2h) {
-                // (C2-first) Router + single-transaction async D2H -> (C1) Shared Expert -> await ONLY Router D2H!
+                // Phase XT-6 Track 2: Skip 120 KB/layer ffn_h_norm D2H when l2_gpu_split == 1.0 (l2_cpu_assigned == 0)!
+                const bool need_h_x = cfg_.enable_pcie_split && (l2_cpu_assigned_count_ > 0u);
                 if (!launch_router_topk()) return false;
-                const size_t xfer_bytes = cfg_.enable_pcie_split
+                const size_t xfer_bytes = need_h_x
                                               ? (d2h_off_hnorm_ + (size_t) cur_tc * D * sizeof(float))
                                               : (d2h_off_rwts_ + n_route * sizeof(float));
                 sycl::event router_d2h_ev = q_->memcpy(h_pin_d2h_slab_, dev_d2h_slab_, xfer_bytes);
@@ -3191,7 +3482,7 @@ private:
                 router_d2h_ev.wait();
                 h_rids_cur = h_pin_d2h_rids_;
                 h_rwts_cur = h_pin_d2h_rwts_;
-                h_x_cur = h_pin_d2h_hnorm_;
+                h_x_cur = need_h_x ? h_pin_d2h_hnorm_ : nullptr;
             } else {
                 if (!launch_shared_expert()) return false;
                 if (!launch_router_topk()) return false;
@@ -3265,7 +3556,7 @@ private:
             const bool can_fuse_terminal =
                 (HC == 4u) && (L + 1u == hp_.n_layers) && (hooks == nullptr) && eval_is_identity;
             if (can_fuse_next_attn) {
-                const DevTensor* next_an = find_dense("blk." + std::to_string(L + 1u) + ".attn_norm.weight");
+                const DevTensor* next_an = layer_dense_[L + 1u].attn_norm;
                 if (!next_an) { err = "missing next layer attn_norm.weight"; return false; }
                 launch_mhc_update_collapse_rms_norm(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_,
                                                     dev_mix_pre_, dev_pre_prev_,
@@ -3273,7 +3564,7 @@ private:
                                                     dev_h_norm_, dev_x_in_, cur_tc, D, hp_.rms_eps);
                 attn_norm_prefused = true;
             } else if (can_fuse_terminal) {
-                const DevTensor* onw = find_dense("output_norm.weight");
+                const DevTensor* onw = t_output_norm_;
                 if (!onw) { err = "missing output_norm.weight"; return false; }
                 launch_mhc_update_collapse_rms_norm(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_,
                                                     dev_mix_pre_, dev_pre_prev_,
@@ -3336,10 +3627,15 @@ private:
                     launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(onw->ptr),
                                          dev_exp_x_, mc, D, hp_.rms_eps);
                 }
-                if (!dense_mm("output.weight", dev_exp_x_, dev_logits_out_, mc, hp_.vocab_size, D,
-                              D, hp_.vocab_size, false, /*allow_xmx=*/false, err)) return false;
-                q_->memcpy(eval_logits_out.data(), dev_logits_out_,
-                           (size_t) mc * hp_.vocab_size * sizeof(float)).wait();
+                if (!dense_mm_ptr(t_output_weight_, dev_exp_x_, dev_logits_out_, mc, hp_.vocab_size, D,
+                                  D, hp_.vocab_size, false, /*allow_xmx=*/false, err, "output.weight")) return false;
+                const size_t lg_bytes = (size_t) mc * hp_.vocab_size * sizeof(float);
+                if (mc <= 8u && h_pin_logits_ != nullptr) {
+                    q_->memcpy(h_pin_logits_, dev_logits_out_, lg_bytes).wait();
+                    std::memcpy(eval_logits_out.data(), h_pin_logits_, lg_bytes);
+                } else {
+                    q_->memcpy(eval_logits_out.data(), dev_logits_out_, lg_bytes).wait();
+                }
             } else {
                 std::vector<int32_t> local_idx(n_ev);
                 for (size_t i = 0; i < n_ev; ++i) local_idx[i] = eval_local_pos[i];
@@ -3424,14 +3720,30 @@ private:
         const size_t down_off = 2u * up_off;
 
         // ---- Fast path: Decode (tc == 1) & DSpark verify window (tc <= 6, max anchor + 5 drafts) ----
-        // Strict deterministic reduction order: Shared -> L1 (asc) -> L2_GPU (asc) -> L3 (asc) -> L2_CPU (asc).
-        // Because L2_GPU vs L2_CPU partition depends ONLY on (L, e) (never on tc/nt), tc=1 and tc<=6 are 0-ULP bit-exact!
+        // Strict deterministic reduction order:
+        //   * Default (static L1): Shared -> L1 (asc) -> L2_GPU (asc) -> L3 (asc) -> L2_CPU (asc) (0-ULP OFF vs ON).
+        //   * Track 1 (--l1-dynamic-promote 1): Tier-invariant ascending expert-ID slot reduction (0-ULP across ANY
+        //     dynamic L1 promotion timing and OFF vs ON!).
         if (tc <= 6u) {
+            int32_t filt_rids[64];
+            float filt_rwts[64];
+            const bool do_track4_filter =
+                !has_hooks && ((cfg_.expert_used_override > 0u && cfg_.expert_used_override < hp_.expert_used) ||
+                               (cfg_.expert_cum_mass > 0.0f && cfg_.expert_cum_mass < 1.0f));
+            if (do_track4_filter && (size_t) tc * hp_.expert_used <= 64u) {
+                filter_and_renorm_router_topk(L, tc, hp_.expert_used, h_rids, h_rwts, filt_rids, filt_rwts,
+                                              cfg_.expert_used_override, cfg_.expert_cum_mass,
+                                              cfg_.expert_adapt_start_layer, cfg_.expert_min_used);
+                h_rids = filt_rids;
+                h_rwts = filt_rwts;
+            }
+
             struct SmallExpGroup {
                 int32_t e = 0;
                 uint8_t* l1_ptr = nullptr;
                 int32_t tids[8]{};
                 float twts[8]{};
+                uint8_t slot_ks[8]{};
                 uint32_t nt = 0;
             };
             const bool can_cpu_l2 = cfg_.enable_pcie_split && h_x_norm != nullptr &&
@@ -3452,6 +3764,29 @@ private:
             const uint32_t n_exp_cap = (hp_.n_expert <= 512u) ? hp_.n_expert : 512u;
             std::memset(exp_bucket, -1, n_exp_cap * sizeof(int16_t));
 
+            // Precompute per-token ascending expert-ID rank for tier-invariant slot reduction (Track 1).
+            Ds4TokKCounts tok_k_cnt{};
+            int32_t tok_sorted_e[8][8]{};
+            for (uint32_t t = 0; t < tc; ++t) {
+                uint32_t cnt = 0u;
+                for (uint32_t k = 0; k < hp_.expert_used; ++k) {
+                    const int32_t e = h_rids[(size_t) t * hp_.expert_used + k];
+                    if (e >= 0 && (uint32_t) e < n_exp_cap && cnt < 8u) {
+                        tok_sorted_e[t][cnt++] = e;
+                    }
+                }
+                for (uint32_t i = 1u; i < cnt; ++i) {
+                    const int32_t key = tok_sorted_e[t][i];
+                    uint32_t j = i;
+                    while (j > 0u && tok_sorted_e[t][j - 1u] > key) {
+                        tok_sorted_e[t][j] = tok_sorted_e[t][j - 1u];
+                        --j;
+                    }
+                    tok_sorted_e[t][j] = key;
+                }
+                tok_k_cnt.n[t] = (uint8_t) cnt;
+            }
+
             for (uint32_t t = 0; t < tc; ++t) {
                 for (uint32_t k = 0; k < hp_.expert_used; ++k) {
                     const int32_t e = h_rids[(size_t) t * hp_.expert_used + k];
@@ -3469,6 +3804,14 @@ private:
                             g.e = e;
                             g.l1_ptr = l1p;
                             l1_groups.push_back(g);
+                            if (cfg_.enable_l1_dynamic_promote && ge_idx < l1_slot_of_exp_.size()) {
+                                const int32_t sid = l1_slot_of_exp_[ge_idx];
+                                if (sid >= 0) {
+                                    l1_slots_[(size_t) sid].last_round = l1_round_seq_;
+                                    ++l1_slots_[(size_t) sid].session_hits;
+                                }
+                                if (ge_idx < exp_session_hits_.size()) ++exp_session_hits_[ge_idx];
+                            }
                         } else if (arena_.locate_tier((int32_t) L, e) == ExpertTier::L2) {
                             const bool to_gpu = !can_cpu_l2 ||
                                                 (ge_idx < l2_gpu_mask_.size() && l2_gpu_mask_[ge_idx] != 0u);
@@ -3479,6 +3822,9 @@ private:
                                 SmallExpGroup g{};
                                 g.e = e;
                                 l2_gpu_groups.push_back(g);
+                                if (cfg_.enable_l1_dynamic_promote && ge_idx < exp_session_hits_.size()) {
+                                    ++exp_session_hits_[ge_idx];
+                                }
                             } else {
                                 bkt = 2;
                                 exp_bucket[e] = 2;
@@ -3494,6 +3840,10 @@ private:
                             SmallExpGroup g{};
                             g.e = e;
                             l3_groups.push_back(g);
+                            if (cfg_.enable_l1_dynamic_promote && cfg_.l1_promote_from_l3 &&
+                                ge_idx < exp_session_hits_.size()) {
+                                ++exp_session_hits_[ge_idx];
+                            }
                         }
                     }
                     SmallExpGroup& grp = (bkt == 0) ? l1_groups[(size_t) exp_slot[e]]
@@ -3501,8 +3851,13 @@ private:
                                        : (bkt == 2) ? l2_cpu_groups[(size_t) exp_slot[e]]
                                                     : l3_groups[(size_t) exp_slot[e]];
                     if (grp.nt < 8u) {
+                        uint8_t sk = 0u;
+                        for (uint32_t s = 0u; s < (uint32_t) tok_k_cnt.n[t]; ++s) {
+                            if (tok_sorted_e[t][s] == e) { sk = (uint8_t) s; break; }
+                        }
                         grp.tids[grp.nt] = (int32_t) t;
                         grp.twts[grp.nt] = w;
+                        grp.slot_ks[grp.nt] = sk;
                         ++grp.nt;
                     }
                     if (bkt == 0) ++l1_hits_;
@@ -3547,6 +3902,9 @@ private:
             };
 
             const bool can_batch = ds4_batched_expert_types_supported(lm.gu_type, lm.d_type, D, d_ff);
+            const uint32_t slot_max_k = (std::max)(8u, hp_.expert_used);
+            const bool use_slot_reduce = cfg_.enable_l1_dynamic_promote && can_batch && l2_cpu_groups.empty() &&
+                                         dev_slot_out_ != nullptr && dev_slot_wts_ != nullptr;
             auto launch_small_batch = [&](const SmallExpGroup* groups, const uint8_t* const* blobs, size_t n_grp,
                                           sycl::event* out_last_ev = nullptr) {
                 if (n_grp == 0u) return;
@@ -3576,6 +3934,7 @@ private:
                         for (uint32_t c = 0; c < g.nt; ++c) {
                             td.tids[c] = g.tids[c];
                             td.twts[c] = g.twts[c];
+                            td.slot_k[c] = g.slot_ks[c];
                         }
                         if (g.nt > max_nt) max_nt = g.nt;
                         hit_cursor += g.nt;
@@ -3583,16 +3942,52 @@ private:
                         ++pos;
                     }
                     task_ring_ev_[rslot] = q_->memcpy(d_dst, h_dst, (size_t) n_tasks * sizeof(Ds4ExpertTaskDesc));
-                    launch_batched_experts_f32(*q_, d_dst, n_tasks, max_nt, tc, dev_x_norm,
-                                               dev_batched_act_, dev_batched_out_, dev_sub_out_,
-                                               D, d_ff, lm.gu_type, gu_rb, up_off, lm.d_type, d_rb, down_off,
-                                               hp_.swiglu_clamp, (pos >= n_grp) ? out_last_ev : nullptr);
+                    if (use_slot_reduce) {
+                        launch_batched_experts_to_slots_f32(*q_, d_dst, n_tasks, max_nt, tc, slot_max_k, dev_x_norm,
+                                                            dev_batched_act_, dev_batched_out_, dev_slot_out_,
+                                                            dev_slot_wts_, D, d_ff, lm.gu_type, gu_rb, up_off,
+                                                            lm.d_type, d_rb, down_off, hp_.swiglu_clamp,
+                                                            (pos >= n_grp) ? out_last_ev : nullptr);
+                    } else {
+                        launch_batched_experts_f32(*q_, d_dst, n_tasks, max_nt, tc, dev_x_norm,
+                                                   dev_batched_act_, dev_batched_out_, dev_sub_out_,
+                                                   D, d_ff, lm.gu_type, gu_rb, up_off, lm.d_type, d_rb, down_off,
+                                                   hp_.swiglu_clamp, (pos >= n_grp) ? out_last_ev : nullptr);
+                    }
                 }
             };
 
             const size_t bank_cap = (size_t) kL3BankSlots;
             const bool use_dual_q = cfg_.enable_dual_queue_dma && (q_copy_ != nullptr);
             sycl::queue* q_dma = use_dual_q ? q_copy_.get() : q_.get();
+
+            // Phase XT-6 Track 1: Zero-extra-PCIe dynamic L1 promotion target allocator (0 B D2H writeback!).
+            auto try_promote_target_on_dma = [&](int32_t eid, bool from_l3) -> uint8_t* {
+                if (!cfg_.enable_l1_dynamic_promote || l1_slots_.empty() || !use_dual_q) return nullptr;
+                if (from_l3 && !cfg_.l1_promote_from_l3) return nullptr;
+                const size_t ge = (size_t) L * meta_.n_expert + (size_t) eid;
+                if (ge >= exp_session_hits_.size() || exp_session_hits_[ge] < cfg_.l1_promote_hits) return nullptr;
+                if (ge >= l1_dev_ptrs_.size() || l1_dev_ptrs_[ge] != nullptr) return nullptr;
+                const int32_t vsid = pick_l1_victim_slot(L, exp_session_hits_[ge]);
+                if (vsid < 0) return nullptr;
+                L1SlotMeta& vs = l1_slots_[(size_t) vsid];
+                const size_t old_ge = (size_t) vs.layer * meta_.n_expert + (size_t) vs.expert;
+                if (old_ge < l1_dev_ptrs_.size()) l1_dev_ptrs_[old_ge] = nullptr;
+                if (old_ge < l1_slot_of_exp_.size()) l1_slot_of_exp_[old_ge] = -1;
+                const ExpertTier bt = arena_.dynamic_demote_from_l1(vs.layer, vs.expert);
+                if (bt == ExpertTier::L2 && cfg_.l2_gpu_split_ratio >= 1.0 && old_ge < l2_gpu_mask_.size()) {
+                    l2_gpu_mask_[old_ge] = 1u;
+                }
+                vs.layer = (int32_t) L;
+                vs.expert = eid;
+                vs.last_round = l1_round_seq_;
+                vs.session_hits = exp_session_hits_[ge];
+                l1_dev_ptrs_[ge] = vs.dev_ptr;
+                l1_slot_of_exp_[ge] = vsid;
+                arena_.dynamic_promote_to_l1((int32_t) L, eid, (uint32_t) vsid);
+                ++l1_promotions_;
+                return vs.dev_ptr;
+            };
 
             // Helper: wait for Copy Engine H2D completion on stage `s` (no h.depends_on -> Level Zero safe!).
             auto wait_stage_h2d_ready = [&](uint32_t s) {
@@ -3615,10 +4010,11 @@ private:
                 }
             };
 
-            // Helper: issue async H2D DMA from `host_ptrs[0..nb-1]` into next VRAM stage via q_copy_.
+            // Helper: issue async H2D DMA from `host_ptrs[0..nb-1]` into next VRAM stage (or direct L1 slot override!).
             auto issue_h2d_bank = [&](const uint8_t* const* host_ptrs, size_t nb, sycl::event* host_pin_ev,
                                       uint32_t& out_stage, const uint8_t* out_stage_blobs[kL3BankSlots],
-                                      std::vector<Ds4ArenaSource::L2View>* pin_views = nullptr) {
+                                      std::vector<Ds4ArenaSource::L2View>* pin_views = nullptr,
+                                      uint8_t* const* dst_overrides = nullptr) {
                 out_stage = dev_stage_cursor_ % kDevStageBanks;
                 ++dev_stage_cursor_;
                 if (use_dual_q) {
@@ -3634,7 +4030,9 @@ private:
                 uint8_t* stage_base = dev_exp_stage_buf_[out_stage];
                 sycl::event last_dma{};
                 for (size_t k = 0; k < nb; ++k) {
-                    uint8_t* dst = stage_base + k * max_expert_stride_;
+                    uint8_t* dst = (dst_overrides != nullptr && dst_overrides[k] != nullptr)
+                                       ? dst_overrides[k]
+                                       : (stage_base + k * max_expert_stride_);
                     out_stage_blobs[k] = dst;
                     last_dma = q_dma->memcpy(dst, host_ptrs[k], lm.blob_bytes);
                 }
@@ -3701,8 +4099,15 @@ private:
                     parallel_copy_to_pinned(cp_srcs, cp_dsts, n_cp, lm.blob_bytes);
                     ro_views.clear();
                 }
+                uint8_t* dst_ovr[kL3BankSlots]{};
+                if (cfg_.enable_l1_dynamic_promote) {
+                    for (size_t k = 0; k < nb; ++k) {
+                        dst_ovr[k] = try_promote_target_on_dma(grps[start_i + k].e, /*from_l3=*/false);
+                    }
+                }
                 issue_h2d_bank(hptrs, nb, used_pbank ? &l2_pin_dma_ev_[pbank] : nullptr,
-                               out_stage, out_stage_blobs, &direct_views);
+                               out_stage, out_stage_blobs, &direct_views,
+                               cfg_.enable_l1_dynamic_promote ? dst_ovr : nullptr);
                 return true;
             };
 
@@ -3862,13 +4267,18 @@ private:
                     }
                     ++l3_nvme_head;
                     const uint8_t* hptrs[kL3BankSlots];
+                    uint8_t* dst_ovr[kL3BankSlots]{};
                     for (size_t i = 0; i < nv.nb; ++i) {
                         hptrs[i] = l3_host_slabs_[(size_t) nv.host_bank * bank_cap + i];
+                        if (cfg_.enable_l1_dynamic_promote && cfg_.l1_promote_from_l3) {
+                            dst_ovr[i] = try_promote_target_on_dma(l3_groups[nv.start_i + i].e, /*from_l3=*/true);
+                        }
                     }
                     L3StageEntry& se = l3_stage_ring[l3_stage_tail % kL3StageLookahead];
                     se.start_i = nv.start_i;
                     se.nb = nv.nb;
-                    issue_h2d_bank(hptrs, nv.nb, &l3_bank_dma_ev_[nv.host_bank], se.stage, se.blobs);
+                    issue_h2d_bank(hptrs, nv.nb, &l3_bank_dma_ev_[nv.host_bank], se.stage, se.blobs, nullptr,
+                                   (cfg_.enable_l1_dynamic_promote && cfg_.l1_promote_from_l3) ? dst_ovr : nullptr);
                     ++l3_stage_tail;
                     if (!submit_next_l3_nvme()) return abort_l3();  // refill NVMe queue after dma event is recorded
                 }
@@ -4186,7 +4596,13 @@ private:
                 }
             }
 
-            // 6. Async Pinned USM merge of Zen 5 CPU L2 accumulation (strict deterministic tail add!).
+            // 6. Final deterministic reduction:
+            //    * Track 1 (`use_slot_reduce`): tier-invariant ascending expert-ID reduction from dev_slot_out_.
+            //    * Legacy (`!use_slot_reduce`): async Pinned USM merge of Zen 5 CPU L2 accumulation.
+            if (use_slot_reduce) {
+                launch_deterministic_slot_reduce(*q_, dev_slot_out_, dev_slot_wts_, dev_sub_out_,
+                                                 tok_k_cnt, tc, slot_max_k, D);
+            }
             if (has_cpu_acc) {
                 const float* cpu_acc_ptr = h_pin_cpu_acc_ + (size_t) cpu_acc_slot * 8u * D;
                 cpu_acc_ev_[cpu_acc_slot] = q_->memcpy(dev_exp_out_, cpu_acc_ptr, (size_t) tc * D * sizeof(float));
@@ -4199,11 +4615,24 @@ private:
         }
 
         // ---- Prefill path (tc > 6): 1-H2D flattened metadata + L2 async 8-slot staging + small-nt AVX-512 + 4-bank L3 ----
+        std::vector<int32_t> pre_filt_ids;
+        std::vector<float> pre_filt_wts;
+        if (!has_hooks && ((cfg_.expert_used_override > 0u && cfg_.expert_used_override < hp_.expert_used) ||
+                           (cfg_.expert_cum_mass > 0.0f && cfg_.expert_cum_mass < 1.0f))) {
+            pre_filt_ids.resize((size_t) tc * hp_.expert_used);
+            pre_filt_wts.resize((size_t) tc * hp_.expert_used);
+            filter_and_renorm_router_topk(L, tc, hp_.expert_used, h_rids, h_rwts, pre_filt_ids.data(),
+                                          pre_filt_wts.data(), cfg_.expert_used_override, cfg_.expert_cum_mass,
+                                          cfg_.expert_adapt_start_layer, cfg_.expert_min_used);
+            h_rids = pre_filt_ids.data();
+            h_rwts = pre_filt_wts.data();
+        }
         std::vector<std::vector<int32_t>> exp_tids(hp_.n_expert);
         std::vector<std::vector<float>> exp_twts(hp_.n_expert);
         for (uint32_t i = 0; i < tc; ++i) {
             for (uint32_t k = 0; k < hp_.expert_used; ++k) {
                 const int32_t e = h_rids[(size_t) i * hp_.expert_used + k];
+                if (e < 0 || (uint32_t) e >= hp_.n_expert) continue;
                 exp_tids[(size_t) e].push_back((int32_t) i);
                 exp_twts[(size_t) e].push_back(h_rwts[(size_t) i * hp_.expert_used + k]);
             }
@@ -4749,10 +5178,63 @@ private:
     int32_t token_embd_type_ = 0;
     size_t token_embd_row_bytes_ = 0;
 
+    struct LayerDensePtrs {
+        const DevTensor* hc_attn_fn = nullptr;
+        const DevTensor* hc_attn_base = nullptr;
+        const DevTensor* hc_attn_scale = nullptr;
+        const DevTensor* attn_norm = nullptr;
+        const DevTensor* attn_q_a = nullptr;
+        const DevTensor* attn_q_a_norm = nullptr;
+        const DevTensor* attn_q_b = nullptr;
+        const DevTensor* attn_kv = nullptr;
+        const DevTensor* attn_kv_a_norm = nullptr;
+        const DevTensor* attn_compressor_kv = nullptr;
+        const DevTensor* attn_compressor_gate = nullptr;
+        const DevTensor* attn_compressor_norm = nullptr;
+        const DevTensor* indexer_k_norm = nullptr;
+        const DevTensor* indexer_attn_k = nullptr;
+        const DevTensor* indexer_proj = nullptr;
+        const DevTensor* indexer_attn_q_b = nullptr;
+        const DevTensor* attn_sinks = nullptr;
+        const DevTensor* attn_output_a = nullptr;
+        const DevTensor* attn_output_b = nullptr;
+        const DevTensor* hc_ffn_fn = nullptr;
+        const DevTensor* hc_ffn_base = nullptr;
+        const DevTensor* hc_ffn_scale = nullptr;
+        const DevTensor* ffn_norm = nullptr;
+        const DevTensor* ffn_gate_shexp = nullptr;
+        const DevTensor* ffn_up_shexp = nullptr;
+        const DevTensor* ffn_down_shexp = nullptr;
+        const DevTensor* ffn_gate_inp = nullptr;
+        const DevTensor* exp_probs_b = nullptr;
+        const DevTensor* exp_probs_b_vl = nullptr;
+    };
+
+    struct L1SlotMeta {
+        uint8_t* dev_ptr = nullptr;
+        uint32_t stride_bytes = 0;
+        int32_t layer = -1;
+        int32_t expert = -1;
+        uint64_t last_round = 0;
+        uint32_t session_hits = 0;
+        uint32_t size_class = 0;
+    };
+
     std::unordered_map<std::string, DevTensor> dense_dev_;
+    std::vector<LayerDensePtrs> layer_dense_;
+    const DevTensor* t_output_norm_ = nullptr;
+    const DevTensor* t_output_weight_ = nullptr;
     std::vector<uint8_t*> dense_slabs_;
     std::vector<uint8_t*> l1_vram_slabs_;
     std::vector<uint8_t*> l1_dev_ptrs_;
+    std::vector<L1SlotMeta> l1_slots_;
+    std::vector<int32_t> l1_slot_of_exp_;
+    std::vector<std::vector<uint32_t>> l1_class_slots_;
+    std::vector<size_t> l1_class_hand_;
+    std::vector<uint32_t> layer_size_class_;
+    std::vector<uint32_t> exp_session_hits_;
+    uint64_t l1_round_seq_ = 0;
+    uint64_t l1_promotions_ = 0;
     std::vector<uint8_t*> l3_host_slabs_;
     std::vector<uint8_t*> l2_pin_slabs_;
     std::vector<uint8_t> l2_gpu_mask_;
@@ -4824,10 +5306,13 @@ private:
     uint32_t dev_stage_cursor_ = 0;
     float* dev_batched_act_ = nullptr;
     float* dev_batched_out_ = nullptr;
+    float* dev_slot_out_ = nullptr;
+    float* dev_slot_wts_ = nullptr;
     Ds4ExpertTaskDesc* dev_task_ring_ = nullptr;
     float* dev_win_ckv_ = nullptr;
     float* dev_win_cgate_ = nullptr;
     float* dev_dspark_feats_ = nullptr;
+    float* h_pin_logits_ = nullptr;
     Ds4ExpertTaskDesc* h_pin_task_ring_ = nullptr;
     int32_t* h_pin_rids_ = nullptr;
     float* h_pin_rwts_ = nullptr;

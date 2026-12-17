@@ -471,6 +471,86 @@ struct DsparkMarkovArgmaxStage2Kernel {
     }
 };
 
+/// Phase XT-6 Track 2: GPU-side router Top-K grouping into ascending-expert-ID `Ds4ExpertTaskDesc` array.
+/// Eliminates all 3 per-layer host D2H syncs (`q_->wait()`) in DSpark 3-layer backbone (zero FP math -> ContractionOff == 0).
+struct DsparkBuildPackedTasksKernel {
+    const int32_t* router_ids;  // [n_block, K]
+    const float* router_wts;    // [n_block, K]
+    const uint8_t* exp_base;    // packed_exps_[il].ptr
+    size_t exp_stride;
+    archi_own::ds4_sycl::Ds4ExpertTaskDesc* out_tasks;  // [max_tasks]
+    uint32_t n_block;
+    uint32_t K;
+    uint32_t max_tasks;
+
+    void operator()(sycl::nd_item<1> it) const {
+        if (it.get_local_id(0) != 0u) return;
+        int32_t u_exp[16];
+        uint32_t u_nt[16];
+        int32_t u_tids[16][8];
+        float u_twts[16][8];
+        uint32_t n_grp = 0u;
+
+        for (uint32_t i = 0; i < n_block; ++i) {
+            for (uint32_t k = 0; k < K; ++k) {
+                const int32_t e = router_ids[(size_t) i * K + k];
+                const float w = router_wts[(size_t) i * K + k];
+                uint32_t found = n_grp;
+                for (uint32_t g = 0; g < n_grp; ++g) {
+                    if (u_exp[g] == e) { found = g; break; }
+                }
+                if (found == n_grp) {
+                    if (n_grp >= max_tasks || n_grp >= 16u) continue;
+                    u_exp[n_grp] = e;
+                    u_nt[n_grp] = 0u;
+                    ++n_grp;
+                }
+                const uint32_t c = u_nt[found];
+                if (c < 8u) {
+                    u_tids[found][c] = (int32_t) i;
+                    u_twts[found][c] = w;
+                    u_nt[found] = c + 1u;
+                }
+            }
+        }
+
+        // Deterministic ascending expert-ID sort (exact parity with host std::sort).
+        uint32_t ord[16];
+        for (uint32_t g = 0; g < n_grp; ++g) ord[g] = g;
+        for (uint32_t i = 1; i < n_grp; ++i) {
+            const uint32_t key = ord[i];
+            const int32_t key_e = u_exp[key];
+            uint32_t j = i;
+            while (j > 0u && u_exp[ord[j - 1u]] > key_e) {
+                ord[j] = ord[j - 1u];
+                --j;
+            }
+            ord[j] = key;
+        }
+
+        uint32_t hit_cursor = 0u;
+        for (uint32_t oi = 0; oi < n_grp; ++oi) {
+            const uint32_t g = ord[oi];
+            archi_own::ds4_sycl::Ds4ExpertTaskDesc td{};
+            td.blob = exp_base + (size_t) u_exp[g] * exp_stride;
+            td.nt = u_nt[g];
+            td.out_slot_base = hit_cursor;
+            for (uint32_t c = 0; c < td.nt; ++c) {
+                td.tids[c] = u_tids[g][c];
+                td.twts[c] = u_twts[g][c];
+                td.slot_k[c] = 0u;
+            }
+            hit_cursor += td.nt;
+            out_tasks[oi] = td;
+        }
+        for (uint32_t oi = n_grp; oi < max_tasks; ++oi) {
+            out_tasks[oi].nt = 0u;
+            out_tasks[oi].out_slot_base = 0u;
+            out_tasks[oi].blob = nullptr;
+        }
+    }
+};
+
 }  // namespace detail_dspark_sycl
 
 /// Xe2 SYCL 3-layer DSpark (`dflash` / BACKBONE_DSV41) drafter.
@@ -559,6 +639,15 @@ public:
             fr(dev_arg_ids_);
             fr(dev_debug_logits_);
             fr(h_pin_draft_logits_);
+            fr(h_pin_H_);
+            fr(h_pin_pre_);
+            fr(h_pin_prev_tok_);
+            fr(h_pin_toks_);
+            fr(h_pin_confs_);
+            fr(h_pin_rids_);
+            fr(h_pin_rwts_);
+            layer_ptrs_.clear();
+            t_fc_ = t_enc_norm_ = t_output_norm_ = t_mw1_ = t_mw2_ = t_conf_proj_ = nullptr;
         }
         vram_bytes_ = 0;
         open_ = false;
@@ -670,9 +759,9 @@ public:
         if (!run_dspark_backbone(anchor_tok, pos0, n_block, err)) return false;
 
         const uint32_t D = hp_.d_model;
-        const DevTensor* mw1 = find_t("markov_w1.weight");
-        const DevTensor* mw2 = find_t("markov_w2.weight");
-        const DevTensor* cp = find_t("conf_proj.weight");
+        const DevTensor* mw1 = t_mw1_ ? t_mw1_ : find_t("markov_w1.weight");
+        const DevTensor* mw2 = t_mw2_ ? t_mw2_ : find_t("markov_w2.weight");
+        const DevTensor* cp = t_conf_proj_ ? t_conf_proj_ : find_t("conf_proj.weight");
         if (!mw1 || !mw2) { err = "Dspark: missing markov_w1/w2"; return false; }
         const float* cp_ptr = (hp_.has_confidence_head && cp) ? reinterpret_cast<const float*>(cp->ptr) : nullptr;
         const uint32_t R = hp_.markov_rank;
@@ -708,10 +797,10 @@ public:
                                    sm_v, sm_id});
             });
 
-            float conf_i = 1.0f;
-            q_->memcpy(&conf_i, dev_confs_ + i, sizeof(float));
+            q_->memcpy(h_pin_confs_, dev_confs_ + i, sizeof(float));
             q_->memcpy(h_pin_draft_logits_, step_logits_dev, (size_t) vocab_size_ * sizeof(float));
             q_->wait();
+            const float conf_i = h_pin_confs_[0];
 
             // Per-slot cut-off: thr_i = p_min * decay^(i - i_beg); p_min <= 0 disables, decay == 1 is the legacy rule.
             const float thr_i = (p_min > 0.0f)
@@ -724,7 +813,8 @@ public:
             out_confs.push_back(conf_i);
 
             if (i + 1u < n_block) {
-                q_->memcpy(dev_prev_tok_, &sampled_tok, sizeof(int32_t)).wait();
+                h_pin_prev_tok_[0] = sampled_tok;
+                q_->memcpy(dev_prev_tok_, h_pin_prev_tok_, sizeof(int32_t));
             }
         }
         return true;
@@ -746,9 +836,9 @@ public:
 
         // 4. Sequential Markov + Confidence chain on GPU (single D2H sync at end: 40 B total!).
         {
-            const DevTensor* mw1 = find_t("markov_w1.weight");
-            const DevTensor* mw2 = find_t("markov_w2.weight");
-            const DevTensor* cp = find_t("conf_proj.weight");
+            const DevTensor* mw1 = t_mw1_ ? t_mw1_ : find_t("markov_w1.weight");
+            const DevTensor* mw2 = t_mw2_ ? t_mw2_ : find_t("markov_w2.weight");
+            const DevTensor* cp = t_conf_proj_ ? t_conf_proj_ : find_t("conf_proj.weight");
             if (!mw1 || !mw2) { err = "Dspark: missing markov_w1/w2"; return false; }
             const float* cp_ptr = (hp_.has_confidence_head && cp) ? reinterpret_cast<const float*>(cp->ptr) : nullptr;
             const uint32_t R = hp_.markov_rank;
@@ -787,10 +877,8 @@ public:
                 });
             }
 
-            std::vector<int32_t> h_toks(n_block, 0);
-            std::vector<float> h_confs(n_block, 1.0f);
-            q_->memcpy(h_toks.data(), dev_draft_toks_, n_block * sizeof(int32_t));
-            q_->memcpy(h_confs.data(), dev_confs_, n_block * sizeof(float));
+            q_->memcpy(h_pin_toks_, dev_draft_toks_, n_block * sizeof(int32_t));
+            q_->memcpy(h_pin_confs_, dev_confs_, n_block * sizeof(float));
             if (debug_logits_out != nullptr && dev_debug_logits_ != nullptr) {
                 debug_logits_out->resize((size_t) n_block * vocab_size_);
                 q_->memcpy(debug_logits_out->data(), dev_debug_logits_, (size_t) n_block * vocab_size_ * sizeof(float));
@@ -801,9 +889,9 @@ public:
                 const float thr_i = (p_min > 0.0f)
                                         ? (p_min * (p_min_decay == 1.0f ? 1.0f : std::pow(p_min_decay, (float) (i - i_beg))))
                                         : 0.0f;
-                if (p_min > 0.0f && h_confs[i] < thr_i) break;
-                out_draft_toks.push_back(h_toks[i]);
-                out_confs.push_back(h_confs[i]);
+                if (p_min > 0.0f && h_pin_confs_[i] < thr_i) break;
+                out_draft_toks.push_back(h_pin_toks_[i]);
+                out_confs.push_back(h_pin_confs_[i]);
             }
         }
         return true;
@@ -819,85 +907,87 @@ private:
         const uint32_t D_hc = D * HC;
         const uint32_t d_ff = hp_.d_ff;
 
-        // 1. Embed block tokens [anchor_tok, mask_token_id, ..., mask_token_id] -> 4-stream H + copy-0 pre_prev.
+        // 1. Phase XT-6 Track 2: Zero-sync Pinned USM embed upload [anchor_tok, mask, ...] -> 4-stream H + copy-0 pre_prev.
         {
-            std::vector<float> h_host((size_t) n_block * D_hc);
-            std::vector<float> row_f32(D);
-            std::vector<float> pre_host((size_t) n_block * HC, 0.0f);
+            embed_h2d_ev_.wait();  // Already complete after previous round's terminal wait (0.00 ms)
+            std::memset(h_pin_pre_, 0, (size_t) n_block * HC * sizeof(float));
             for (uint32_t i = 0; i < n_block; ++i) {
                 const int32_t tok = (i == 0u) ? anchor_tok : hp_.mask_token_id;
                 if (tok < 0 || (uint32_t) tok >= vocab_size_) { err = "Dspark: token out of range"; return false; }
+                float* dst0 = h_pin_H_ + (size_t) i * D_hc;
                 own::cpu::traits::to_float(tok_embd_type_,
                                            tok_embd_host_ + (size_t) tok * tok_embd_row_bytes_,
-                                           row_f32.data(), (int64_t) D);
-                for (uint32_t c = 0; c < HC; ++c) {
-                    std::memcpy(h_host.data() + (size_t) i * D_hc + (size_t) c * D, row_f32.data(), D * sizeof(float));
+                                           dst0, (int64_t) D);
+                for (uint32_t c = 1u; c < HC; ++c) {
+                    std::memcpy(dst0 + (size_t) c * D, dst0, D * sizeof(float));
                 }
-                pre_host[(size_t) i * HC + 0u] = 1.0f;
+                h_pin_pre_[(size_t) i * HC + 0u] = 1.0f;
             }
-            q_->memcpy(dev_H_, h_host.data(), h_host.size() * sizeof(float));
-            q_->memcpy(dev_pre_prev_, pre_host.data(), pre_host.size() * sizeof(float));
-            q_->memcpy(dev_prev_tok_, &anchor_tok, sizeof(int32_t));
-            q_->wait();  // ensure host buffers stay alive until DMA completes
+            h_pin_prev_tok_[0] = anchor_tok;
+            q_->memcpy(dev_H_, h_pin_H_, (size_t) n_block * D_hc * sizeof(float));
+            q_->memcpy(dev_pre_prev_, h_pin_pre_, (size_t) n_block * HC * sizeof(float));
+            embed_h2d_ev_ = q_->memcpy(dev_prev_tok_, h_pin_prev_tok_, sizeof(int32_t));
+            // No q_->wait()! Pinned USM stays alive until next call's embed_h2d_ev_.wait()!
         }
 
-        // 2. Run 3 Single-Pass mHC DSV4.1 layers (non-causal block_uniform SWA + 128-Exp/Top-3 MXFP4 MoE).
-        auto run_t_mm = [&](const std::string& name, const float* X, float* Y, uint32_t T,
-                            uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) -> bool {
-            const DevTensor* dt = find_t(name);
-            if (!dt) { err = "Dspark: missing tensor " + name; return false; }
+        // 2. Run 3 Single-Pass mHC DSV4.1 layers (0 host syncs on packed compact drafters!).
+        auto run_dt_mm = [&](const DevTensor* dt, const float* X, float* Y, uint32_t T,
+                             uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) -> bool {
+            if (!dt) { err = "Dspark: missing cached tensor"; return false; }
             const size_t rb = (size_t) dspark_row_bytes(dt->ggml_type, K);
             launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, xs, ys, acc, nullptr, false);
             return true;
         };
 
+        bool attn_norm_prefused = false;
         for (uint32_t il = 0; il < hp_.n_layers; ++il) {
-            const std::string pfx = "blk." + std::to_string(il) + ".";
-
-            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, n_block, HC, D);
-            {
-                const DevTensor* fn = find_t(pfx + "hc_attn_fn.weight");
-                const DevTensor* bs = find_t(pfx + "hc_attn_base.weight");
-                const DevTensor* sc = find_t(pfx + "hc_attn_scale.weight");
-                const DevTensor* an = find_t(pfx + "attn_norm.weight");
-                if (!fn || !bs || !sc || !an) { err = "Dspark: missing attn mHC/norm"; return false; }
-                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
-                                       reinterpret_cast<const float*>(bs->ptr),
-                                       reinterpret_cast<const float*>(sc->ptr),
-                                       dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
-                                       n_block, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
-                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(an->ptr),
-                                     dev_h_norm_, n_block, D, hp_.rms_eps);
+            const DsparkLayerPtrs& lp = layer_ptrs_[il];
+            if (!lp.hc_attn_fn || !lp.hc_attn_base || !lp.hc_attn_scale || !lp.attn_norm) {
+                err = "Dspark: missing attn mHC/norm"; return false;
             }
+            if (!attn_norm_prefused) {
+                if (HC == 4u) {
+                    launch_mhc_collapse_rms_norm(*q_, dev_H_, dev_pre_prev_,
+                                                 reinterpret_cast<const float*>(lp.attn_norm->ptr),
+                                                 dev_h_norm_, dev_x_in_, n_block, D, hp_.rms_eps);
+                } else {
+                    launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, n_block, HC, D);
+                    launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(lp.attn_norm->ptr),
+                                         dev_h_norm_, n_block, D, hp_.rms_eps);
+                }
+            }
+            attn_norm_prefused = false;
+            launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(lp.hc_attn_fn->ptr),
+                                   reinterpret_cast<const float*>(lp.hc_attn_base->ptr),
+                                   reinterpret_cast<const float*>(lp.hc_attn_scale->ptr),
+                                   dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
+                                   n_block, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
 
             {
-                const DevTensor* qan = find_t(pfx + "attn_q_a_norm.weight");
-                if (!qan) { err = "Dspark: missing attn_q_a_norm"; return false; }
-                if (!run_t_mm(pfx + "attn_q_a.weight", dev_h_norm_, dev_qa_norm_, n_block,
-                              hp_.q_lora_rank, D, D, hp_.q_lora_rank, false)) return false;
-                launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(qan->ptr),
+                if (!lp.attn_q_a_norm) { err = "Dspark: missing attn_q_a_norm"; return false; }
+                if (!run_dt_mm(lp.attn_q_a, dev_h_norm_, dev_qa_norm_, n_block,
+                               hp_.q_lora_rank, D, D, hp_.q_lora_rank, false)) return false;
+                launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(lp.attn_q_a_norm->ptr),
                                      dev_qa_norm_, n_block, hp_.q_lora_rank, hp_.rms_eps);
-                if (!run_t_mm(pfx + "attn_q_b.weight", dev_qa_norm_, dev_q_buf_, n_block,
-                              hp_.n_head * hp_.d_kv, hp_.q_lora_rank, hp_.q_lora_rank, hp_.n_head * hp_.d_kv, false))
+                if (!run_dt_mm(lp.attn_q_b, dev_qa_norm_, dev_q_buf_, n_block,
+                               hp_.n_head * hp_.d_kv, hp_.q_lora_rank, hp_.q_lora_rank, hp_.n_head * hp_.d_kv, false))
                     return false;
                 launch_tail_rope(*q_, dev_q_buf_, dev_inv_freq_, n_block, hp_.n_head, hp_.d_kv, hp_.rope_dim,
                                  pos0, 1, false);
             }
 
             {
-                const DevTensor* kvn = find_t(pfx + "attn_kv_a_norm.weight");
-                if (!kvn) { err = "Dspark: missing attn_kv_a_norm"; return false; }
-                if (!run_t_mm(pfx + "attn_kv.weight", dev_h_norm_, dev_swa_chunk_, n_block,
-                              hp_.d_kv, D, D, hp_.d_kv, false)) return false;
-                launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(kvn->ptr),
+                if (!lp.attn_kv_a_norm) { err = "Dspark: missing attn_kv_a_norm"; return false; }
+                if (!run_dt_mm(lp.attn_kv, dev_h_norm_, dev_swa_chunk_, n_block,
+                               hp_.d_kv, D, D, hp_.d_kv, false)) return false;
+                launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(lp.attn_kv_a_norm->ptr),
                                      dev_swa_chunk_, n_block, hp_.d_kv, hp_.rms_eps);
                 launch_tail_rope(*q_, dev_swa_chunk_, dev_inv_freq_, n_block, 1u, hp_.d_kv, hp_.rope_dim,
                                  pos0, 1, false);
             }
 
             {
-                const DevTensor* sinks = find_t(pfx + "attn_sinks.weight");
-                const float* sp = sinks ? reinterpret_cast<const float*>(sinks->ptr) : nullptr;
+                const float* sp = lp.attn_sinks ? reinterpret_cast<const float*>(lp.attn_sinks->ptr) : nullptr;
                 launch_csa2_gqa_attn_derope(*q_, dev_q_buf_, swa_rings_[il], dev_swa_chunk_,
                                             nullptr, nullptr, nullptr, sp, dev_inv_freq_, dev_o_buf_,
                                             n_block, hp_.n_head, hp_.swa_window, 0u, hp_.rope_dim,
@@ -905,170 +995,219 @@ private:
             }
 
             {
-                const DevTensor* woa = find_t(pfx + "attn_output_a.weight");
+                const DevTensor* woa = lp.attn_output_a;
                 if (!woa) { err = "Dspark: missing attn_output_a"; return false; }
-                const uint32_t g_in = (hp_.n_head / hp_.o_group_count) * hp_.d_kv;
+                const uint32_t q_full = hp_.n_head * hp_.d_kv;
+                const uint32_t g_in = q_full / hp_.o_group_count;
                 const uint32_t g_out = hp_.o_lora_rank;
                 const uint32_t oa_dim = hp_.o_group_count * g_out;
                 const size_t woa_rb = (size_t) dspark_row_bytes(woa->ggml_type, g_in);
-                const size_t woa_grp_bytes = (size_t) g_out * woa_rb;
-                for (uint32_t g = 0; g < hp_.o_group_count; ++g) {
-                    launch_pack_strided(*q_, dev_o_buf_, dev_grp_in_, n_block, g_in, hp_.n_head * hp_.d_kv, g * g_in);
-                    launch_ds4_matmul(*q_, woa->ptr + (size_t) g * woa_grp_bytes, woa_rb, woa->ggml_type,
-                                      dev_grp_in_, dev_grp_out_, n_block, g_out, g_in, g_in, g_out, false, nullptr, false);
-                    launch_unpack_strided(*q_, dev_grp_out_, dev_oa_buf_, n_block, g_out, oa_dim, g * g_out);
+                // Phase XT-6 Track 2: Reuse existing fused 8-group Output LoRA GEMV (24 launches -> 1 launch!).
+                if (!launch_grouped_ds4_gemv(*q_, woa->ptr, woa_rb, woa->ggml_type,
+                                             dev_o_buf_, dev_oa_buf_, n_block, hp_.o_group_count,
+                                             g_out, g_in, q_full, oa_dim)) {
+                    const size_t woa_grp_bytes = (size_t) g_out * woa_rb;
+                    for (uint32_t g = 0; g < hp_.o_group_count; ++g) {
+                        launch_pack_strided(*q_, dev_o_buf_, dev_grp_in_, n_block, g_in, q_full, g * g_in);
+                        launch_ds4_matmul(*q_, woa->ptr + (size_t) g * woa_grp_bytes, woa_rb, woa->ggml_type,
+                                          dev_grp_in_, dev_grp_out_, n_block, g_out, g_in, g_in, g_out, false, nullptr, false);
+                        launch_unpack_strided(*q_, dev_grp_out_, dev_oa_buf_, n_block, g_out, oa_dim, g * g_out);
+                    }
                 }
-                if (!run_t_mm(pfx + "attn_output_b.weight", dev_oa_buf_, dev_sub_out_, n_block,
-                              D, oa_dim, oa_dim, D, false)) return false;
+                if (!run_dt_mm(lp.attn_output_b, dev_oa_buf_, dev_sub_out_, n_block,
+                               D, oa_dim, oa_dim, D, false)) return false;
             }
 
-            launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, n_block, D);
-            q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) n_block * HC * sizeof(float));
-
-            launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, n_block, HC, D);
             {
-                const DevTensor* fn = find_t(pfx + "hc_ffn_fn.weight");
-                const DevTensor* bs = find_t(pfx + "hc_ffn_base.weight");
-                const DevTensor* sc = find_t(pfx + "hc_ffn_scale.weight");
-                const DevTensor* fnw = find_t(pfx + "ffn_norm.weight");
-                if (!fn || !bs || !sc || !fnw) { err = "Dspark: missing ffn mHC/norm"; return false; }
-                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
-                                       reinterpret_cast<const float*>(bs->ptr),
-                                       reinterpret_cast<const float*>(sc->ptr),
+                if (!lp.hc_ffn_fn || !lp.hc_ffn_base || !lp.hc_ffn_scale || !lp.ffn_norm) {
+                    err = "Dspark: missing ffn mHC/norm"; return false;
+                }
+                if (HC == 4u) {
+                    launch_mhc_update_collapse_rms_norm(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_,
+                                                        dev_mix_pre_, dev_pre_prev_,
+                                                        reinterpret_cast<const float*>(lp.ffn_norm->ptr),
+                                                        dev_h_norm_, dev_x_in_, n_block, D, hp_.rms_eps);
+                } else {
+                    launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, n_block, D);
+                    q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) n_block * HC * sizeof(float));
+                    launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_x_in_, n_block, HC, D);
+                    launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(lp.ffn_norm->ptr),
+                                         dev_h_norm_, n_block, D, hp_.rms_eps);
+                }
+                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(lp.hc_ffn_fn->ptr),
+                                       reinterpret_cast<const float*>(lp.hc_ffn_base->ptr),
+                                       reinterpret_cast<const float*>(lp.hc_ffn_scale->ptr),
                                        dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
                                        n_block, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
-                launch_rms_norm_rows(*q_, dev_x_in_, reinterpret_cast<const float*>(fnw->ptr),
-                                     dev_h_norm_, n_block, D, hp_.rms_eps);
             }
 
-            if (!run_t_mm(pfx + "ffn_gate_shexp.weight", dev_h_norm_, dev_exp_gate_, n_block, d_ff, D, D, d_ff, false) ||
-                !run_t_mm(pfx + "ffn_up_shexp.weight", dev_h_norm_, dev_exp_up_, n_block, d_ff, D, D, d_ff, false))
-                return false;
-            launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) n_block * d_ff, hp_.swiglu_clamp);
-            if (!run_t_mm(pfx + "ffn_down_shexp.weight", dev_exp_gate_, dev_sub_out_, n_block, D, d_ff, d_ff, D, false))
-                return false;
+            // Phase XT-6 Track 2: Reuse existing fused Shared Expert Gate+Up+SwiGLU (3 launches -> 1 launch!).
+            {
+                bool fused_sh = false;
+                if (n_block <= 6u && lp.ffn_gate_shexp && lp.ffn_up_shexp &&
+                    lp.ffn_gate_shexp->ggml_type == lp.ffn_up_shexp->ggml_type) {
+                    const size_t sh_rb = (size_t) dspark_row_bytes(lp.ffn_gate_shexp->ggml_type, D);
+                    fused_sh = launch_fused_gate_up_swiglu(*q_, lp.ffn_gate_shexp->ptr, lp.ffn_up_shexp->ptr,
+                                                           sh_rb, lp.ffn_gate_shexp->ggml_type, dev_h_norm_,
+                                                           dev_exp_gate_, n_block, d_ff, D, D, d_ff, hp_.swiglu_clamp);
+                }
+                if (!fused_sh) {
+                    if (!run_dt_mm(lp.ffn_gate_shexp, dev_h_norm_, dev_exp_gate_, n_block, d_ff, D, D, d_ff, false) ||
+                        !run_dt_mm(lp.ffn_up_shexp, dev_h_norm_, dev_exp_up_, n_block, d_ff, D, D, d_ff, false))
+                        return false;
+                    launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) n_block * d_ff, hp_.swiglu_clamp);
+                }
+                if (!run_dt_mm(lp.ffn_down_shexp, dev_exp_gate_, dev_sub_out_, n_block, D, d_ff, d_ff, D, false))
+                    return false;
+            }
 
             {
-                const DevTensor* bias = find_t(pfx + "exp_probs_b.bias");
+                const DevTensor* bias = lp.exp_probs_b;
                 const bool use_packed_batch =
                     (il < packed_exps_.size() && packed_exps_[il].ptr != nullptr &&
                      dev_exp_tasks_ != nullptr && h_pin_exp_tasks_ != nullptr &&
                      dev_batched_act_ != nullptr && dev_batched_out_ != nullptr);
-                const DevTensor* g_exps = use_packed_batch ? nullptr : find_t(pfx + "ffn_gate_exps.weight");
-                const DevTensor* u_exps = use_packed_batch ? nullptr : find_t(pfx + "ffn_up_exps.weight");
-                const DevTensor* d_exps = use_packed_batch ? nullptr : find_t(pfx + "ffn_down_exps.weight");
+                const DevTensor* g_exps = use_packed_batch ? nullptr : lp.ffn_gate_exps;
+                const DevTensor* u_exps = use_packed_batch ? nullptr : lp.ffn_up_exps;
+                const DevTensor* d_exps = use_packed_batch ? nullptr : lp.ffn_down_exps;
                 if (!bias || (!use_packed_batch && (!g_exps || !u_exps || !d_exps))) {
                     err = "Dspark: missing MoE weights";
                     return false;
                 }
-                if (!run_t_mm(pfx + "ffn_gate_inp.weight", dev_h_norm_, dev_router_logits_, n_block,
-                              hp_.n_expert, D, D, hp_.n_expert, false)) return false;
+                if (!run_dt_mm(lp.ffn_gate_inp, dev_h_norm_, dev_router_logits_, n_block,
+                               hp_.n_expert, D, D, hp_.n_expert, false)) return false;
                 launch_router_sqrt_softplus_topk(*q_, dev_router_logits_, reinterpret_cast<const float*>(bias->ptr),
                                                  nullptr, dev_router_ids_, dev_router_wts_,
                                                  n_block, hp_.n_expert, hp_.expert_used, hp_.expert_weights_scale);
 
-                std::vector<int32_t> h_rids((size_t) n_block * hp_.expert_used);
-                std::vector<float> h_rwts((size_t) n_block * hp_.expert_used);
-                q_->memcpy(h_rids.data(), dev_router_ids_, h_rids.size() * sizeof(int32_t));
-                q_->memcpy(h_rwts.data(), dev_router_wts_, h_rwts.size() * sizeof(float));
-                q_->wait();
-
-                struct Grp { int32_t e = 0; int32_t tids[8]{}; float twts[8]{}; uint32_t nt = 0; };
-                std::vector<Grp> grps;
-                grps.reserve(n_block * hp_.expert_used);
-                for (uint32_t i = 0; i < n_block; ++i) {
-                    for (uint32_t k = 0; k < hp_.expert_used; ++k) {
-                        const int32_t e = h_rids[(size_t) i * hp_.expert_used + k];
-                        const float w = h_rwts[(size_t) i * hp_.expert_used + k];
-                        size_t found = grps.size();
-                        for (size_t gi = 0; gi < grps.size(); ++gi) {
-                            if (grps[gi].e == e) { found = gi; break; }
-                        }
-                        if (found == grps.size()) {
-                            Grp g{}; g.e = e; grps.push_back(g);
-                        }
-                        if (grps[found].nt < 8u) {
-                            grps[found].tids[grps[found].nt] = (int32_t) i;
-                            grps[found].twts[grps[found].nt] = w;
-                            ++grps[found].nt;
-                        }
-                    }
-                }
-
-                if (use_packed_batch) {
-                    // Phase XT-4 Step 2: Reuse existing Xe2 batched expert kernel (IQ2_XXS / IQ1_S, ContractionOff == 0).
-                    std::sort(grps.begin(), grps.end(), [](const Grp& a, const Grp& b) { return a.e < b.e; });
+                const uint32_t max_possible_tasks = n_block * hp_.expert_used;
+                if (use_packed_batch && max_possible_tasks <= kMaxDsparkBatchTasks &&
+                    max_possible_tasks <= kMaxDsparkBatchHits && n_block <= 6u) {
+                    // Phase XT-6 Track 2: 100% GPU-side task build + batched dispatch -> ZERO host syncs per layer!
                     const auto& pe = packed_exps_[il];
-                    size_t pos = 0u;
-                    while (pos < grps.size()) {
-                        uint32_t n_tasks = 0u;
-                        uint32_t hit_cursor = 0u;
-                        uint32_t max_nt = 0u;
-                        while (pos < grps.size() && n_tasks < kMaxDsparkBatchTasks &&
-                               hit_cursor + grps[pos].nt <= kMaxDsparkBatchHits) {
-                            const auto& g = grps[pos];
-                            Ds4ExpertTaskDesc& td = h_pin_exp_tasks_[n_tasks];
-                            td.blob = pe.ptr + (size_t) g.e * pe.exp_stride;
-                            td.nt = g.nt;
-                            td.out_slot_base = hit_cursor;
-                            for (uint32_t c = 0; c < g.nt; ++c) {
-                                td.tids[c] = g.tids[c];
-                                td.twts[c] = g.twts[c];
-                            }
-                            if (g.nt > max_nt) max_nt = g.nt;
-                            hit_cursor += g.nt;
-                            ++n_tasks;
-                            ++pos;
-                        }
-                        q_->memcpy(dev_exp_tasks_, h_pin_exp_tasks_, (size_t) n_tasks * sizeof(Ds4ExpertTaskDesc));
-                        launch_batched_experts_f32(*q_, dev_exp_tasks_, n_tasks, max_nt, n_block, dev_h_norm_,
-                                                   dev_batched_act_, dev_batched_out_, dev_sub_out_,
-                                                   D, d_ff, pe.gu_type, pe.gu_rb, pe.up_off,
-                                                   pe.d_type, pe.d_rb, pe.down_off, hp_.swiglu_clamp);
-                        if (pos < grps.size()) q_->wait();
-                    }
+                    q_->submit([&](sycl::handler& h) {
+                        h.parallel_for(sycl::nd_range<1>(16, 16),
+                                       detail_dspark_sycl::DsparkBuildPackedTasksKernel{
+                                           dev_router_ids_, dev_router_wts_, pe.ptr, pe.exp_stride,
+                                           dev_exp_tasks_, n_block, hp_.expert_used, max_possible_tasks});
+                    });
+                    launch_batched_experts_f32(*q_, dev_exp_tasks_, max_possible_tasks, n_block, n_block, dev_h_norm_,
+                                               dev_batched_act_, dev_batched_out_, dev_sub_out_,
+                                               D, d_ff, pe.gu_type, pe.gu_rb, pe.up_off,
+                                               pe.d_type, pe.d_rb, pe.down_off, hp_.swiglu_clamp);
                 } else {
-                    const size_t g_rb = (size_t) dspark_row_bytes(g_exps->ggml_type, D);
-                    const size_t u_rb = (size_t) dspark_row_bytes(u_exps->ggml_type, D);
-                    const size_t d_rb = (size_t) dspark_row_bytes(d_exps->ggml_type, d_ff);
-                    const size_t g_eb = (size_t) d_ff * g_rb;
-                    const size_t u_eb = (size_t) d_ff * u_rb;
-                    const size_t d_eb = (size_t) D * d_rb;
+                    const size_t nr = (size_t) n_block * hp_.expert_used;
+                    q_->memcpy(h_pin_rids_, dev_router_ids_, nr * sizeof(int32_t));
+                    q_->memcpy(h_pin_rwts_, dev_router_wts_, nr * sizeof(float));
+                    q_->wait();
 
-                    for (const auto& grp : grps) {
-                        const uint8_t* wg = g_exps->ptr + (size_t) grp.e * g_eb;
-                        const uint8_t* wu = u_exps->ptr + (size_t) grp.e * u_eb;
-                        const uint8_t* wd = d_exps->ptr + (size_t) grp.e * d_eb;
-                        if (grp.nt == 1u) {
-                            const uint32_t tid = (uint32_t) grp.tids[0];
-                            const float* xin = dev_h_norm_ + (size_t) tid * D;
-                            launch_ds4_matmul(*q_, wg, g_rb, g_exps->ggml_type, xin, dev_exp_gate_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
-                            launch_ds4_matmul(*q_, wu, u_rb, u_exps->ggml_type, xin, dev_exp_up_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
-                            launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, d_ff, hp_.swiglu_clamp);
-                            launch_ds4_matmul(*q_, wd, d_rb, d_exps->ggml_type, dev_exp_gate_, dev_exp_out_, 1u, D, d_ff, d_ff, D, false, nullptr, false);
-                            launch_add_inplace(*q_, dev_sub_out_ + (size_t) tid * D, dev_exp_out_, D, grp.twts[0]);
-                        } else {
-                            q_->memcpy(dev_exp_tok_ids_, grp.tids, grp.nt * sizeof(int32_t));
-                            q_->memcpy(dev_exp_tok_wts_, grp.twts, grp.nt * sizeof(float));
-                            launch_gather_rows(*q_, dev_h_norm_, dev_exp_tok_ids_, dev_exp_x_, grp.nt, D);
-                            launch_ds4_matmul(*q_, wg, g_rb, g_exps->ggml_type, dev_exp_x_, dev_exp_gate_, grp.nt, d_ff, D, D, d_ff, false, nullptr, false);
-                            launch_ds4_matmul(*q_, wu, u_rb, u_exps->ggml_type, dev_exp_x_, dev_exp_up_, grp.nt, d_ff, D, D, d_ff, false, nullptr, false);
-                            launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) grp.nt * d_ff, hp_.swiglu_clamp);
-                            launch_ds4_matmul(*q_, wd, d_rb, d_exps->ggml_type, dev_exp_gate_, dev_exp_out_, grp.nt, D, d_ff, d_ff, D, false, nullptr, false);
-                            launch_scatter_add_weighted(*q_, dev_exp_out_, dev_exp_tok_ids_, dev_exp_tok_wts_, dev_sub_out_, grp.nt, D);
+                    struct Grp { int32_t e = 0; int32_t tids[8]{}; float twts[8]{}; uint32_t nt = 0; };
+                    std::vector<Grp> grps;
+                    grps.reserve(nr);
+                    for (uint32_t i = 0; i < n_block; ++i) {
+                        for (uint32_t k = 0; k < hp_.expert_used; ++k) {
+                            const int32_t e = h_pin_rids_[(size_t) i * hp_.expert_used + k];
+                            const float w = h_pin_rwts_[(size_t) i * hp_.expert_used + k];
+                            size_t found = grps.size();
+                            for (size_t gi = 0; gi < grps.size(); ++gi) {
+                                if (grps[gi].e == e) { found = gi; break; }
+                            }
+                            if (found == grps.size()) {
+                                Grp g{}; g.e = e; grps.push_back(g);
+                            }
+                            if (grps[found].nt < 8u) {
+                                grps[found].tids[grps[found].nt] = (int32_t) i;
+                                grps[found].twts[grps[found].nt] = w;
+                                ++grps[found].nt;
+                            }
                         }
                     }
-                    if (n_block > 1u) q_->wait();
+
+                    if (use_packed_batch) {
+                        std::sort(grps.begin(), grps.end(), [](const Grp& a, const Grp& b) { return a.e < b.e; });
+                        const auto& pe = packed_exps_[il];
+                        size_t pos = 0u;
+                        while (pos < grps.size()) {
+                            uint32_t n_tasks = 0u;
+                            uint32_t hit_cursor = 0u;
+                            uint32_t max_nt = 0u;
+                            while (pos < grps.size() && n_tasks < kMaxDsparkBatchTasks &&
+                                   hit_cursor + grps[pos].nt <= kMaxDsparkBatchHits) {
+                                const auto& g = grps[pos];
+                                Ds4ExpertTaskDesc& td = h_pin_exp_tasks_[n_tasks];
+                                td.blob = pe.ptr + (size_t) g.e * pe.exp_stride;
+                                td.nt = g.nt;
+                                td.out_slot_base = hit_cursor;
+                                for (uint32_t c = 0; c < g.nt; ++c) {
+                                    td.tids[c] = g.tids[c];
+                                    td.twts[c] = g.twts[c];
+                                }
+                                if (g.nt > max_nt) max_nt = g.nt;
+                                hit_cursor += g.nt;
+                                ++n_tasks;
+                                ++pos;
+                            }
+                            q_->memcpy(dev_exp_tasks_, h_pin_exp_tasks_, (size_t) n_tasks * sizeof(Ds4ExpertTaskDesc));
+                            launch_batched_experts_f32(*q_, dev_exp_tasks_, n_tasks, max_nt, n_block, dev_h_norm_,
+                                                       dev_batched_act_, dev_batched_out_, dev_sub_out_,
+                                                       D, d_ff, pe.gu_type, pe.gu_rb, pe.up_off,
+                                                       pe.d_type, pe.d_rb, pe.down_off, hp_.swiglu_clamp);
+                            if (pos < grps.size()) q_->wait();
+                        }
+                    } else {
+                        const size_t g_rb = (size_t) dspark_row_bytes(g_exps->ggml_type, D);
+                        const size_t u_rb = (size_t) dspark_row_bytes(u_exps->ggml_type, D);
+                        const size_t d_rb = (size_t) dspark_row_bytes(d_exps->ggml_type, d_ff);
+                        const size_t g_eb = (size_t) d_ff * g_rb;
+                        const size_t u_eb = (size_t) d_ff * u_rb;
+                        const size_t d_eb = (size_t) D * d_rb;
+
+                        for (const auto& grp : grps) {
+                            const uint8_t* wg = g_exps->ptr + (size_t) grp.e * g_eb;
+                            const uint8_t* wu = u_exps->ptr + (size_t) grp.e * u_eb;
+                            const uint8_t* wd = d_exps->ptr + (size_t) grp.e * d_eb;
+                            if (grp.nt == 1u) {
+                                const uint32_t tid = (uint32_t) grp.tids[0];
+                                const float* xin = dev_h_norm_ + (size_t) tid * D;
+                                launch_ds4_matmul(*q_, wg, g_rb, g_exps->ggml_type, xin, dev_exp_gate_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
+                                launch_ds4_matmul(*q_, wu, u_rb, u_exps->ggml_type, xin, dev_exp_up_, 1u, d_ff, D, D, d_ff, false, nullptr, false);
+                                launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, d_ff, hp_.swiglu_clamp);
+                                launch_ds4_matmul(*q_, wd, d_rb, d_exps->ggml_type, dev_exp_gate_, dev_exp_out_, 1u, D, d_ff, d_ff, D, false, nullptr, false);
+                                launch_add_inplace(*q_, dev_sub_out_ + (size_t) tid * D, dev_exp_out_, D, grp.twts[0]);
+                            } else {
+                                q_->memcpy(dev_exp_tok_ids_, grp.tids, grp.nt * sizeof(int32_t));
+                                q_->memcpy(dev_exp_tok_wts_, grp.twts, grp.nt * sizeof(float));
+                                launch_gather_rows(*q_, dev_h_norm_, dev_exp_tok_ids_, dev_exp_x_, grp.nt, D);
+                                launch_ds4_matmul(*q_, wg, g_rb, g_exps->ggml_type, dev_exp_x_, dev_exp_gate_, grp.nt, d_ff, D, D, d_ff, false, nullptr, false);
+                                launch_ds4_matmul(*q_, wu, u_rb, u_exps->ggml_type, dev_exp_x_, dev_exp_up_, grp.nt, d_ff, D, D, d_ff, false, nullptr, false);
+                                launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_, (size_t) grp.nt * d_ff, hp_.swiglu_clamp);
+                                launch_ds4_matmul(*q_, wd, d_rb, d_exps->ggml_type, dev_exp_gate_, dev_exp_out_, grp.nt, D, d_ff, d_ff, D, false, nullptr, false);
+                                launch_scatter_add_weighted(*q_, dev_exp_out_, dev_exp_tok_ids_, dev_exp_tok_wts_, dev_sub_out_, grp.nt, D);
+                            }
+                        }
+                        if (n_block > 1u) q_->wait();
+                    }
                 }
             }
 
-            launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, n_block, D);
-            q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) n_block * HC * sizeof(float));
+            if (HC == 4u && il + 1u < hp_.n_layers && layer_ptrs_[il + 1u].attn_norm != nullptr) {
+                launch_mhc_update_collapse_rms_norm(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_,
+                                                    dev_mix_pre_, dev_pre_prev_,
+                                                    reinterpret_cast<const float*>(layer_ptrs_[il + 1u].attn_norm->ptr),
+                                                    dev_h_norm_, dev_x_in_, n_block, D, hp_.rms_eps);
+                attn_norm_prefused = true;
+            } else if (HC == 4u) {
+                launch_mhc_update_residual_and_pre(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_,
+                                                   dev_mix_pre_, dev_pre_prev_, n_block, D);
+            } else {
+                launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, n_block, D);
+                q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) n_block * HC * sizeof(float));
+            }
         }
 
         launch_mhc_collapse(*q_, dev_H_, dev_pre_prev_, dev_conf_inp_, n_block, HC, D);
         {
-            const DevTensor* onw = find_t("output_norm.weight");
+            const DevTensor* onw = t_output_norm_ ? t_output_norm_ : find_t("output_norm.weight");
             if (!onw) { err = "Dspark: missing output_norm.weight"; return false; }
             launch_rms_norm_rows(*q_, dev_conf_inp_, reinterpret_cast<const float*>(onw->ptr),
                                  dev_x_in_, n_block, D, hp_.rms_eps);
@@ -1224,6 +1363,43 @@ private:
             }
             tensors_[t.name] = std::move(dt);
         }
+
+        // Phase XT-6 Track 2: Cache direct DevTensor* pointers per layer to eliminate ~60 string/hash lookups per round.
+        layer_ptrs_.assign(hp_.n_layers, DsparkLayerPtrs{});
+        for (uint32_t il = 0; il < hp_.n_layers; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            DsparkLayerPtrs& lp = layer_ptrs_[il];
+            lp.hc_attn_fn = find_t(pfx + "hc_attn_fn.weight");
+            lp.hc_attn_base = find_t(pfx + "hc_attn_base.weight");
+            lp.hc_attn_scale = find_t(pfx + "hc_attn_scale.weight");
+            lp.attn_norm = find_t(pfx + "attn_norm.weight");
+            lp.attn_q_a = find_t(pfx + "attn_q_a.weight");
+            lp.attn_q_a_norm = find_t(pfx + "attn_q_a_norm.weight");
+            lp.attn_q_b = find_t(pfx + "attn_q_b.weight");
+            lp.attn_kv = find_t(pfx + "attn_kv.weight");
+            lp.attn_kv_a_norm = find_t(pfx + "attn_kv_a_norm.weight");
+            lp.attn_sinks = find_t(pfx + "attn_sinks.weight");
+            lp.attn_output_a = find_t(pfx + "attn_output_a.weight");
+            lp.attn_output_b = find_t(pfx + "attn_output_b.weight");
+            lp.hc_ffn_fn = find_t(pfx + "hc_ffn_fn.weight");
+            lp.hc_ffn_base = find_t(pfx + "hc_ffn_base.weight");
+            lp.hc_ffn_scale = find_t(pfx + "hc_ffn_scale.weight");
+            lp.ffn_norm = find_t(pfx + "ffn_norm.weight");
+            lp.ffn_gate_shexp = find_t(pfx + "ffn_gate_shexp.weight");
+            lp.ffn_up_shexp = find_t(pfx + "ffn_up_shexp.weight");
+            lp.ffn_down_shexp = find_t(pfx + "ffn_down_shexp.weight");
+            lp.ffn_gate_inp = find_t(pfx + "ffn_gate_inp.weight");
+            lp.exp_probs_b = find_t(pfx + "exp_probs_b.bias");
+            lp.ffn_gate_exps = find_t(pfx + "ffn_gate_exps.weight");
+            lp.ffn_up_exps = find_t(pfx + "ffn_up_exps.weight");
+            lp.ffn_down_exps = find_t(pfx + "ffn_down_exps.weight");
+        }
+        t_fc_ = find_t("fc.weight");
+        t_enc_norm_ = find_t("enc.output_norm.weight");
+        t_output_norm_ = find_t("output_norm.weight");
+        t_mw1_ = find_t("markov_w1.weight");
+        t_mw2_ = find_t("markov_w2.weight");
+        t_conf_proj_ = find_t("conf_proj.weight");
         return true;
     }
 
@@ -1313,10 +1489,20 @@ private:
                 return false;
             }
         }
+        // Phase XT-6 Track 2: Pre-allocated Pinned Host USM buffers for zero-sync embed H2D & terminal D2H.
+        h_pin_H_ = sycl::malloc_host<float>((size_t) B * HC * D, *q_);
+        h_pin_pre_ = sycl::malloc_host<float>((size_t) B * HC, *q_);
+        h_pin_prev_tok_ = sycl::malloc_host<int32_t>(1, *q_);
+        h_pin_toks_ = sycl::malloc_host<int32_t>(B, *q_);
+        h_pin_confs_ = sycl::malloc_host<float>(B, *q_);
+        h_pin_rids_ = sycl::malloc_host<int32_t>((size_t) B * hp_.expert_used, *q_);
+        h_pin_rwts_ = sycl::malloc_host<float>((size_t) B * hp_.expert_used, *q_);
         q_->wait();
 
-        if (!dev_inj_g_ || !dev_H_ || !dev_q_buf_ || !dev_base_logits_ || !dev_arg_ids_) {
-            err = "Dspark: VRAM OOM allocating scratch buffers";
+        if (!dev_inj_g_ || !dev_H_ || !dev_q_buf_ || !dev_base_logits_ || !dev_arg_ids_ ||
+            !h_pin_H_ || !h_pin_pre_ || !h_pin_prev_tok_ || !h_pin_toks_ || !h_pin_confs_ ||
+            !h_pin_rids_ || !h_pin_rwts_) {
+            err = "Dspark: VRAM/Pinned-USM OOM allocating scratch buffers";
             return false;
         }
         return true;
@@ -1347,7 +1533,41 @@ private:
     static constexpr uint32_t kMaxDsparkBatchTasks = 16u;
     static constexpr uint32_t kMaxDsparkBatchHits = 24u;
 
+    struct DsparkLayerPtrs {
+        const DevTensor* hc_attn_fn = nullptr;
+        const DevTensor* hc_attn_base = nullptr;
+        const DevTensor* hc_attn_scale = nullptr;
+        const DevTensor* attn_norm = nullptr;
+        const DevTensor* attn_q_a = nullptr;
+        const DevTensor* attn_q_a_norm = nullptr;
+        const DevTensor* attn_q_b = nullptr;
+        const DevTensor* attn_kv = nullptr;
+        const DevTensor* attn_kv_a_norm = nullptr;
+        const DevTensor* attn_sinks = nullptr;
+        const DevTensor* attn_output_a = nullptr;
+        const DevTensor* attn_output_b = nullptr;
+        const DevTensor* hc_ffn_fn = nullptr;
+        const DevTensor* hc_ffn_base = nullptr;
+        const DevTensor* hc_ffn_scale = nullptr;
+        const DevTensor* ffn_norm = nullptr;
+        const DevTensor* ffn_gate_shexp = nullptr;
+        const DevTensor* ffn_up_shexp = nullptr;
+        const DevTensor* ffn_down_shexp = nullptr;
+        const DevTensor* ffn_gate_inp = nullptr;
+        const DevTensor* exp_probs_b = nullptr;
+        const DevTensor* ffn_gate_exps = nullptr;
+        const DevTensor* ffn_up_exps = nullptr;
+        const DevTensor* ffn_down_exps = nullptr;
+    };
+
     std::unordered_map<std::string, DevTensor> tensors_;
+    std::vector<DsparkLayerPtrs> layer_ptrs_;
+    const DevTensor* t_fc_ = nullptr;
+    const DevTensor* t_enc_norm_ = nullptr;
+    const DevTensor* t_output_norm_ = nullptr;
+    const DevTensor* t_mw1_ = nullptr;
+    const DevTensor* t_mw2_ = nullptr;
+    const DevTensor* t_conf_proj_ = nullptr;
     std::vector<PackedLayerExperts> packed_exps_;
     std::vector<uint8_t*> weight_slabs_;
     std::vector<archi_own::ds4_sycl::SwaRingBuffer> swa_rings_;
@@ -1395,6 +1615,14 @@ private:
     int32_t* dev_arg_ids_ = nullptr;
     float* dev_debug_logits_ = nullptr;
     float* h_pin_draft_logits_ = nullptr;
+    float* h_pin_H_ = nullptr;
+    float* h_pin_pre_ = nullptr;
+    int32_t* h_pin_prev_tok_ = nullptr;
+    int32_t* h_pin_toks_ = nullptr;
+    float* h_pin_confs_ = nullptr;
+    int32_t* h_pin_rids_ = nullptr;
+    float* h_pin_rwts_ = nullptr;
+    sycl::event embed_h2d_ev_{};
 };
 
 }  // namespace archi_own::ds4_dspark

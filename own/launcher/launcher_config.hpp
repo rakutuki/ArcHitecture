@@ -2237,9 +2237,20 @@ struct Ds4AssetStatus {
     }
 };
 
+struct Ds4DefaultAssetPaths {
+    fs::path pack_p320 = fs::path(L"C:\\ArcHitecture-ds4\\pack_iq1s_p320");
+    fs::path pack_legacy = fs::path(L"C:\\ArcHitecture-ds4\\pack");
+    fs::path mirror_p320 = fs::path(L"X:\\ArcHitecture-ds4\\mirror_iq1s_p320\\experts.bin");
+    fs::path mirror_legacy = fs::path(L"X:\\ArcHitecture-ds4\\experts.bin");
+    fs::path engram_mxfp8 = fs::path(L"X:\\ArcHitecture-ds4\\engram_mxfp8.bin");
+    fs::path engram_legacy = fs::path(L"X:\\ArcHitecture-ds4\\engram_q5_k.gguf");
+    fs::path dspark_compact = fs::path(L"E:\\models_pack\\dspark_compact\\dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf");
+};
+
 inline Ds4AssetStatus inspect_ds4_pack_assets(const LauncherConfig* cfg,
                                               const fs::path& root,
-                                              double total_phys_gib = 64.0) {
+                                              double total_phys_gib = 64.0,
+                                              const Ds4DefaultAssetPaths& defs = Ds4DefaultAssetPaths{}) {
     Ds4AssetStatus st;
     std::error_code ec;
     st.ram_ok_64gb = (total_phys_gib >= 56.0);
@@ -2251,9 +2262,18 @@ inline Ds4AssetStatus inspect_ds4_pack_assets(const LauncherConfig* cfg,
         if (!base.is_absolute()) base = root / base;
         return (base / fp).lexically_normal();
     };
-    const fs::path def_pack(L"C:\\ArcHitecture-ds4\\pack");
-    const fs::path def_mirror(L"X:\\ArcHitecture-ds4\\experts.bin");
-    const fs::path def_engram(L"X:\\ArcHitecture-ds4\\engram_q5_k.gguf");
+    const fs::path& def_pack_p320 = defs.pack_p320;
+    const fs::path& def_pack_legacy = defs.pack_legacy;
+    const fs::path& def_mirror_p320 = defs.mirror_p320;
+    const fs::path& def_mirror_legacy = defs.mirror_legacy;
+    const fs::path& def_engram_mxfp8 = defs.engram_mxfp8;
+    const fs::path& def_engram_legacy = defs.engram_legacy;
+    const fs::path& def_dspark_compact = defs.dspark_compact;
+
+    auto is_p320_dir = [](const fs::path& p) -> bool {
+        const std::string low = to_lower_ascii(wide_to_utf8(p.filename().wstring()));
+        return low.find("p320") != std::string::npos || low.find("pack_iq1s_p320") != std::string::npos;
+    };
 
     fs::path pdir;
     if (cfg && !cfg->pack_dir.empty()) {
@@ -2262,27 +2282,50 @@ inline Ds4AssetStatus inspect_ds4_pack_assets(const LauncherConfig* cfg,
             pdir = cp;
         }
     }
-    if (pdir.empty() && is_valid_model_pack_dir(def_pack) && pack_dir_is_deepseek41_manifest(def_pack)) {
-        pdir = def_pack;
+    if (pdir.empty() && is_valid_model_pack_dir(def_pack_p320) && pack_dir_is_deepseek41_manifest(def_pack_p320)) {
+        pdir = def_pack_p320;
     }
+    if (pdir.empty() && is_valid_model_pack_dir(def_pack_legacy) && pack_dir_is_deepseek41_manifest(def_pack_legacy)) {
+        pdir = def_pack_legacy;
+    }
+    const bool pdir_is_p320 = !pdir.empty() && is_p320_dir(pdir);
     if (!pdir.empty() && is_valid_model_pack_dir(pdir)) {
         st.has_pack_dir = true;
         st.pack_dir = pdir;
     }
-    const fs::path mirror = (cfg && !cfg->mirror_experts.empty()) ? resolve_p(cfg->mirror_experts) : def_mirror;
+    const fs::path mirror = (cfg && !cfg->mirror_experts.empty())
+                                ? resolve_p(cfg->mirror_experts)
+                                : (pdir_is_p320 ? def_mirror_p320 : def_mirror_legacy);
     if (!mirror.empty() && fs::is_regular_file(mirror, ec)) {
         st.has_mirror_experts = true;
         st.mirror_experts = mirror;
     }
-    const fs::path engram = (cfg && !cfg->engram_gguf.empty()) ? resolve_p(cfg->engram_gguf) : def_engram;
+    fs::path engram;
+    if (cfg && !cfg->engram_gguf.empty()) {
+        engram = resolve_p(cfg->engram_gguf);
+    } else if (fs::is_regular_file(def_engram_mxfp8, ec)) {
+        engram = def_engram_mxfp8;
+    } else {
+        engram = def_engram_legacy;
+    }
     if (!engram.empty() && fs::is_regular_file(engram, ec)) {
         st.has_engram_gguf = true;
         st.engram_gguf = engram;
     }
-    const fs::path dspark = (cfg && !cfg->dspark_gguf.empty())
-                                ? resolve_p(cfg->dspark_gguf)
-                                : (pdir.empty() ? (def_pack / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf")
-                                                : (pdir / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"));
+    fs::path dspark;
+    if (cfg && !cfg->dspark_gguf.empty()) {
+        dspark = resolve_p(cfg->dspark_gguf);
+    } else if (fs::is_regular_file(def_dspark_compact, ec)) {
+        dspark = def_dspark_compact;
+    } else {
+        const fs::path base_p = pdir.empty() ? def_pack_legacy : pdir;
+        const fs::path local_iq2xxs = base_p / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf";
+        if (fs::is_regular_file(local_iq2xxs, ec)) {
+            dspark = local_iq2xxs;
+        } else {
+            dspark = base_p / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf";
+        }
+    }
     if (!dspark.empty() && fs::is_regular_file(dspark, ec)) {
         st.has_dspark_gguf = true;
         st.dspark_gguf = dspark;
@@ -2290,7 +2333,7 @@ inline Ds4AssetStatus inspect_ds4_pack_assets(const LauncherConfig* cfg,
     const fs::path mmproj = (cfg && !cfg->vision_mmproj.empty() &&
                              to_lower_ascii(cfg->vision_mmproj).find("qwen") == std::string::npos)
                                 ? resolve_p(cfg->vision_mmproj)
-                                : (pdir.empty() ? (def_pack / L"mmproj-Q8_0.gguf") : (pdir / L"mmproj-Q8_0.gguf"));
+                                : (pdir.empty() ? (def_pack_legacy / L"mmproj-Q8_0.gguf") : (pdir / L"mmproj-Q8_0.gguf"));
     if (!mmproj.empty() && fs::is_regular_file(mmproj, ec)) {
         st.has_mmproj_q8 = true;
         st.mmproj_q8 = mmproj;
@@ -2896,8 +2939,17 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                     if (notes_out) notes_out->push_back("vision.model -> " + hdr_u8);
                 }
             }
-            const fs::path ds4_ep = pdir / L"expert-profile-learned.bin";
-            if (fs::is_regular_file(ds4_ep, ec)) {
+            // Phase XT-6 Guard 2: Resolve pack-local STRP profile (`expert-profile-learned.bin` -> `expert-profile-init.bin`)
+            // and never leave a stale cross-pack profile behind when switching between DS4 packs (e.g. pack -> pack_iq1s_p320).
+            const fs::path ds4_ep_learned = pdir / L"expert-profile-learned.bin";
+            const fs::path ds4_ep_init = pdir / L"expert-profile-init.bin";
+            fs::path ds4_ep;
+            if (fs::is_regular_file(ds4_ep_learned, ec)) {
+                ds4_ep = ds4_ep_learned;
+            } else if (fs::is_regular_file(ds4_ep_init, ec)) {
+                ds4_ep = ds4_ep_init;
+            }
+            if (!ds4_ep.empty()) {
                 const std::string ep_u8 = wide_to_utf8(ds4_ep.lexically_normal().wstring());
                 if (cfg.expert_profile != ep_u8) {
                     cfg.expert_profile = ep_u8;
@@ -2905,12 +2957,60 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                     changed = true;
                     if (notes_out) notes_out->push_back("--expert-profile -> " + ep_u8);
                 }
+            } else if (!cfg.expert_profile.empty()) {
+                // Avoid carrying an incompatible STRP from another pack directory.
+                const fs::path cur_ep(utf8_to_wide(cfg.expert_profile));
+                if (cur_ep.parent_path().lexically_normal() != pdir.lexically_normal()) {
+                    cfg.expert_profile.clear();
+                    cfg.expert_profile_cleared = true;
+                    changed = true;
+                    if (notes_out) notes_out->push_back("--expert-profile -> cleared (pack switched)");
+                }
             }
-            const fs::path ds4_dsp = pdir / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf";
-            if (fs::is_regular_file(ds4_dsp, ec) && cfg.dspark_gguf.empty()) {
-                cfg.dspark_gguf = wide_to_utf8(ds4_dsp.lexically_normal().wstring());
-                changed = true;
-                if (notes_out) notes_out->push_back("--dspark-gguf -> " + cfg.dspark_gguf);
+
+            // Phase XT-6 Guard 2: Auto-resolve compact DSpark / MXFP8 Engram / matching p320 mirror if unset.
+            if (cfg.dspark_gguf.empty()) {
+                const fs::path compact_iq2xxs(L"E:\\models_pack\\dspark_compact\\dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf");
+                const fs::path local_iq2xxs = pdir / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf";
+                const fs::path local_q8 = pdir / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf";
+                fs::path ds4_dsp;
+                if (fs::is_regular_file(compact_iq2xxs, ec)) ds4_dsp = compact_iq2xxs;
+                else if (fs::is_regular_file(local_iq2xxs, ec)) ds4_dsp = local_iq2xxs;
+                else if (fs::is_regular_file(local_q8, ec)) ds4_dsp = local_q8;
+                if (!ds4_dsp.empty()) {
+                    cfg.dspark_gguf = wide_to_utf8(ds4_dsp.lexically_normal().wstring());
+                    changed = true;
+                    if (notes_out) notes_out->push_back("--dspark-gguf -> " + cfg.dspark_gguf);
+                }
+            }
+            if (cfg.engram_gguf.empty()) {
+                const fs::path eng_mxfp8(L"X:\\ArcHitecture-ds4\\engram_mxfp8.bin");
+                const fs::path eng_q5k(L"X:\\ArcHitecture-ds4\\engram_q5_k.gguf");
+                const fs::path local_mxfp8 = pdir / L"engram_mxfp8.bin";
+                fs::path eng_sel;
+                if (fs::is_regular_file(local_mxfp8, ec)) eng_sel = local_mxfp8;
+                else if (fs::is_regular_file(eng_mxfp8, ec)) eng_sel = eng_mxfp8;
+                else if (fs::is_regular_file(eng_q5k, ec)) eng_sel = eng_q5k;
+                if (!eng_sel.empty()) {
+                    cfg.engram_gguf = wide_to_utf8(eng_sel.lexically_normal().wstring());
+                    changed = true;
+                    if (notes_out) notes_out->push_back("--engram-gguf -> " + cfg.engram_gguf);
+                }
+            }
+            {
+                const std::string pdir_low = to_lower_ascii(wide_to_utf8(pdir.filename().wstring()));
+                const bool pdir_is_p320 =
+                    (pdir_low.find("p320") != std::string::npos || pdir_low.find("pack_iq1s_p320") != std::string::npos);
+                if (cfg.mirror_experts.empty()) {
+                    const fs::path mir_p320(L"X:\\ArcHitecture-ds4\\mirror_iq1s_p320\\experts.bin");
+                    const fs::path mir_leg(L"X:\\ArcHitecture-ds4\\experts.bin");
+                    const fs::path mir_sel = pdir_is_p320 ? mir_p320 : mir_leg;
+                    if (fs::is_regular_file(mir_sel, ec)) {
+                        cfg.mirror_experts = wide_to_utf8(mir_sel.lexically_normal().wstring());
+                        changed = true;
+                        if (notes_out) notes_out->push_back("--mirror-experts -> " + cfg.mirror_experts);
+                    }
+                }
             }
         } else if (is_q4_pack) {
             if (cfg.protocol == "deepseek41") {

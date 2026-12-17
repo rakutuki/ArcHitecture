@@ -277,12 +277,27 @@ public:
         if (!parse_pack_metadata(pack_dir, meta_, err, profile_override_path)) return false;
 
         const std::string primary_experts = (std::filesystem::path(pack_dir) / "experts.bin").string();
+        // Phase XT-6 Guard 1: Fail-Closed exact file byte size check between primary_experts and mirror_experts.
+        if (!mirror_experts_path.empty()) {
+            std::error_code sz_ec;
+            if (std::filesystem::is_regular_file(mirror_experts_path, sz_ec)) {
+                std::error_code p_ec;
+                const uint64_t p_sz = std::filesystem::file_size(primary_experts, p_ec);
+                const uint64_t m_sz = std::filesystem::file_size(mirror_experts_path, sz_ec);
+                if (!p_ec && !sz_ec && p_sz != m_sz) {
+                    err = "Ds4ArenaSource: primary_experts and mirror_experts file size mismatch (primary=" +
+                          std::to_string(p_sz) + " B, mirror=" + std::to_string(m_sz) + " B)";
+                    return false;
+                }
+            }
+        }
         if (!l3_reader_.open(primary_experts, mirror_experts_path, err, cfg_.l3_cfg)) {
             return false;
         }
 
         const size_t total_exp = (size_t) meta_.n_layers * (size_t) meta_.n_expert;
         loc_table_.reset(new std::atomic<uint64_t>[total_exp]);
+        backing_loc_table_.assign(total_exp, encode_loc(ExpertTier::L3, 0, 0));
         for (size_t i = 0; i < total_exp; ++i) {
             loc_table_[i].store(encode_loc(ExpertTier::L3, 0, 0), std::memory_order_relaxed);
         }
@@ -305,6 +320,14 @@ public:
                 return false;
             }
             l2_load_elapsed_us_ = (uint64_t) now_us() - t0_us;
+        }
+
+        // Snapshot permanent host backing (L2 slab location if resident in L2, else L3 NVMe) for O(1) dynamic L1 swap.
+        for (size_t i = 0; i < total_exp; ++i) {
+            const uint64_t enc = loc_table_[i].load(std::memory_order_acquire);
+            if (decode_tier(enc) == ExpertTier::L2) {
+                backing_loc_table_[i] = enc;
+            }
         }
 
         open_ = true;
@@ -342,6 +365,7 @@ public:
         }
         l3_reader_.close();
         loc_table_.reset();
+        backing_loc_table_.clear();
         l1_count_ = 0;
         l2_count_ = 0;
         l2_committed_bytes_.store(0, std::memory_order_release);
@@ -363,6 +387,48 @@ public:
             return ExpertTier::L3;
         }
         return decode_tier(loc_table_[expert_flat_idx(layer, expert)].load(std::memory_order_acquire));
+    }
+
+    /// Phase XT-6 Track 1: O(1) dynamic L1 VRAM working-set promotion (0 B D2H writeback; backing L2/L3 stays intact).
+    void dynamic_promote_to_l1(int32_t layer, int32_t expert, uint32_t l1_slot) noexcept {
+        if (!loc_table_ || layer < 0 || (uint32_t) layer >= meta_.n_layers || expert < 0 ||
+            (uint32_t) expert >= meta_.n_expert) {
+            return;
+        }
+        loc_table_[expert_flat_idx(layer, expert)].store(encode_loc(ExpertTier::L1, l1_slot, 0),
+                                                         std::memory_order_release);
+    }
+
+    /// Phase XT-6 Track 1: O(1) dynamic L1 eviction back to permanent backing tier (L2 if slab still resident, else L3).
+    ExpertTier dynamic_demote_from_l1(int32_t layer, int32_t expert) noexcept {
+        if (!loc_table_ || layer < 0 || (uint32_t) layer >= meta_.n_layers || expert < 0 ||
+            (uint32_t) expert >= meta_.n_expert) {
+            return ExpertTier::L3;
+        }
+        const size_t idx = expert_flat_idx(layer, expert);
+        uint64_t back = (idx < backing_loc_table_.size()) ? backing_loc_table_[idx]
+                                                          : encode_loc(ExpertTier::L3, 0, 0);
+        if (decode_tier(back) == ExpertTier::L2) {
+            const uint32_t si = decode_slot(back);
+            if (si >= slabs_.size() || !slabs_[si] || !slabs_[si]->resident.load(std::memory_order_acquire)) {
+                back = encode_loc(ExpertTier::L3, 0, 0);
+            }
+        }
+        loc_table_[idx].store(back, std::memory_order_release);
+        return decode_tier(back);
+    }
+
+    /// True if (layer, expert) has a live resident L2 slab backing even if currently promoted into L1.
+    bool has_live_l2_backing(int32_t layer, int32_t expert) const noexcept {
+        if (layer < 0 || (uint32_t) layer >= meta_.n_layers || expert < 0 || (uint32_t) expert >= meta_.n_expert) {
+            return false;
+        }
+        const size_t idx = expert_flat_idx(layer, expert);
+        if (idx >= backing_loc_table_.size()) return false;
+        const uint64_t back = backing_loc_table_[idx];
+        if (decode_tier(back) != ExpertTier::L2) return false;
+        const uint32_t si = decode_slot(back);
+        return si < slabs_.size() && slabs_[si] && slabs_[si]->resident.load(std::memory_order_acquire);
     }
 
     /// RAII pinned view into an L2 slab (guarantees MEM_DECOMMIT waits until this view goes out of scope).
@@ -564,9 +630,16 @@ private:
     uint64_t demote_slab_locked(L2Slab& s, bool closing) noexcept {
         if (!s.resident.load(std::memory_order_acquire)) return 0;
         // 1. Atomically demote every expert in this slab to Tier::L3 BEFORE flipping slab.resident=false.
+        //    (Keep any dynamically L1-promoted expert in L1; only clear its L2 backing entry.)
         for (const auto& item : s.experts) {
-            loc_table_[expert_flat_idx(item.layer, item.expert)].store(encode_loc(ExpertTier::L3, 0, 0),
-                                                                       std::memory_order_release);
+            const size_t idx = expert_flat_idx(item.layer, item.expert);
+            if (idx < backing_loc_table_.size()) {
+                backing_loc_table_[idx] = encode_loc(ExpertTier::L3, 0, 0);
+            }
+            uint64_t cur = loc_table_[idx].load(std::memory_order_acquire);
+            if (decode_tier(cur) == ExpertTier::L2) {
+                loc_table_[idx].store(encode_loc(ExpertTier::L3, 0, 0), std::memory_order_release);
+            }
         }
         // 2. Prevent any new reader from entering this slab.
         s.resident.store(false, std::memory_order_release);
@@ -1065,6 +1138,7 @@ private:
     Ds4PackMetadata meta_{};
     DualNvmeExpertReader l3_reader_;
     std::unique_ptr<std::atomic<uint64_t>[]> loc_table_;
+    std::vector<uint64_t> backing_loc_table_;
     std::vector<std::unique_ptr<L2Slab>> slabs_;
     mutable std::mutex yield_mu_;
 #if defined(_WIN32)

@@ -212,8 +212,15 @@ public:
                 report_.mirror_bytes = md.bytes;
                 report_.mirror_head_sha256 = md.head_sha256;
                 report_.mirror_tail_sha256 = md.tail_sha256;
-                if (md.bytes != pd.bytes || md.head_sha256 != pd.head_sha256 || md.tail_sha256 != pd.tail_sha256) {
-                    report_.warning = "mirror 3-point integrity mismatch (size/head/tail SHA-256), "
+                if (md.bytes != pd.bytes) {
+                    err = "DualNvmeExpertReader: mirror experts.bin byte size mismatch (primary=" +
+                          std::to_string(pd.bytes) + " B, mirror=" + std::to_string(md.bytes) +
+                          " B; refusing mixed pack/mirror pair)";
+                    close();
+                    return false;
+                }
+                if (md.head_sha256 != pd.head_sha256 || md.tail_sha256 != pd.tail_sha256) {
+                    report_.warning = "mirror 3-point integrity mismatch (head/tail SHA-256), "
                                       "disabling mirror and falling back to primary only";
                 } else {
                     std::string oerr;

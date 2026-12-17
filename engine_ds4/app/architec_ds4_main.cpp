@@ -946,6 +946,159 @@ int run_sycl_selftest() {
             std::fprintf(stderr, "[ds4-selftest] [PASS] Dual-Queue Copy Engine (q_copy + q_compute double-buffer 0-bit match)\n");
         }
 
+        // Test 16: Phase XT-6 Track 1 tier-invariant ascending-expert-ID slot reduction (0-ULP across ANY tier order!)
+        {
+            const uint32_t D = 256u, d_ff = 256u, tc_w = 4u, max_k = 8u;
+            const int32_t gu_ty = 16, d_ty = 19;
+            const size_t gu_rb = own::cpu::traits::row_size(gu_ty, (int64_t) D);
+            const size_t d_rb = own::cpu::traits::row_size(d_ty, (int64_t) d_ff);
+            const size_t up_off = (size_t) d_ff * gu_rb;
+            const size_t down_off = 2u * up_off;
+            const size_t blob_b = down_off + (size_t) D * d_rb;
+            auto make_blob = [&](uint32_t salt) {
+                std::vector<uint8_t> b(blob_b);
+                for (size_t i = 0; i < blob_b; ++i) b[i] = (uint8_t) ((i * (31u + salt * 17u) + salt * 7u) & 0xFFu);
+                for (size_t off = 0; off < down_off; off += 66u) { b[off] = 0x00u; b[off + 1] = 0x2Cu; }
+                for (size_t off = down_off; off < blob_b; off += 50u) { b[off] = 0x00u; b[off + 1] = 0x2Cu; }
+                return b;
+            };
+            auto b0 = make_blob(1), b1 = make_blob(2), b2 = make_blob(3);
+            std::vector<float> x_h(tc_w * D), base_sub(tc_w * D);
+            for (size_t i = 0; i < x_h.size(); ++i) {
+                x_h[i] = std::sin((float) i * 0.11f) * 0.35f;
+                base_sub[i] = std::cos((float) i * 0.07f) * 0.2f;
+            }
+            uint8_t* db[3] = {
+                sycl::malloc_device<uint8_t>(blob_b, q),
+                sycl::malloc_device<uint8_t>(blob_b, q),
+                sycl::malloc_device<uint8_t>(blob_b, q),
+            };
+            q.memcpy(db[0], b0.data(), blob_b);
+            q.memcpy(db[1], b1.data(), blob_b);
+            q.memcpy(db[2], b2.data(), blob_b);
+            float* d_x = sycl::malloc_device<float>(x_h.size(), q);
+            float* d_act = sycl::malloc_device<float>(16u * d_ff, q);
+            float* d_out = sycl::malloc_device<float>(16u * D, q);
+            float* d_slot_out = sycl::malloc_device<float>(tc_w * max_k * D, q);
+            float* d_slot_wts = sycl::malloc_device<float>(tc_w * max_k, q);
+            float* d_sub_a = sycl::malloc_device<float>(tc_w * D, q);
+            float* d_sub_b = sycl::malloc_device<float>(tc_w * D, q);
+            Ds4ExpertTaskDesc* d_tasks = sycl::malloc_device<Ds4ExpertTaskDesc>(3, q);
+            q.memcpy(d_x, x_h.data(), x_h.size() * sizeof(float));
+            q.memcpy(d_sub_a, base_sub.data(), base_sub.size() * sizeof(float));
+            q.memcpy(d_sub_b, base_sub.data(), base_sub.size() * sizeof(float));
+
+            // Order A: all 3 experts in one batch [E0, E1, E2] (simulating all-L1)
+            Ds4ExpertTaskDesc t_all[3]{};
+            for (int e = 0; e < 3; ++e) {
+                t_all[e].blob = db[e];
+                t_all[e].nt = tc_w;
+                t_all[e].out_slot_base = (uint32_t) (e * tc_w);
+                for (uint32_t t = 0; t < tc_w; ++t) {
+                    t_all[e].tids[t] = (int32_t) t;
+                    t_all[e].twts[t] = 0.3f + 0.1f * (float) e + 0.02f * (float) t;
+                    t_all[e].slot_k[t] = (uint8_t) e;
+                }
+            }
+            Ds4TokKCounts kc{};
+            for (uint32_t t = 0; t < tc_w; ++t) kc.n[t] = 3u;
+            q.memcpy(d_tasks, t_all, sizeof(t_all));
+            launch_batched_experts_to_slots_f32(q, d_tasks, 3u, tc_w, tc_w, max_k, d_x, d_act, d_out,
+                                                d_slot_out, d_slot_wts, D, d_ff, gu_ty, gu_rb, up_off, d_ty, d_rb, down_off, 10.0f);
+            launch_deterministic_slot_reduce(q, d_slot_out, d_slot_wts, d_sub_a, kc, tc_w, max_k, D);
+
+            // Order B: reversed/split tiers [E2] (L1), then [E0] (L2), then [E1] (L3)
+            const int perm[3] = {2, 0, 1};
+            Ds4ExpertTaskDesc t_perm[3]{};
+            for (int p = 0; p < 3; ++p) {
+                t_perm[p] = t_all[perm[p]];
+                t_perm[p].out_slot_base = 0u;
+                q.memcpy(d_tasks, &t_perm[p], sizeof(Ds4ExpertTaskDesc));
+                launch_batched_experts_to_slots_f32(q, d_tasks, 1u, tc_w, tc_w, max_k, d_x, d_act, d_out,
+                                                    d_slot_out, d_slot_wts, D, d_ff, gu_ty, gu_rb, up_off, d_ty, d_rb, down_off, 10.0f);
+            }
+            launch_deterministic_slot_reduce(q, d_slot_out, d_slot_wts, d_sub_b, kc, tc_w, max_k, D);
+
+            std::vector<float> got_a(tc_w * D), got_b(tc_w * D);
+            q.memcpy(got_a.data(), d_sub_a, got_a.size() * sizeof(float));
+            q.memcpy(got_b.data(), d_sub_b, got_b.size() * sizeof(float)).wait();
+            const bool exact_slot = (std::memcmp(got_a.data(), got_b.data(), got_a.size() * sizeof(float)) == 0);
+            for (int e = 0; e < 3; ++e) sycl::free(db[e], q);
+            sycl::free(d_x, q); sycl::free(d_act, q); sycl::free(d_out, q);
+            sycl::free(d_slot_out, q); sycl::free(d_slot_wts, q);
+            sycl::free(d_sub_a, q); sycl::free(d_sub_b, q); sycl::free(d_tasks, q);
+            if (!exact_slot) {
+                std::fprintf(stderr, "FAIL: Track 1 tier-invariant slot reduction NOT 0-ULP!\n");
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Track 1 Tier-Invariant Slot Reduction (L1/L2/L3 reordered: 0-ULP BIT-EXACT)\n");
+        }
+
+        // Test 17: Phase XT-6 Track 2 GPU-side DsparkBuildPackedTasksKernel (zero host sync) vs host sort 0-ULP
+        {
+            const uint32_t n_blk = 5u, K = 3u, max_t = 15u;
+            const int32_t h_ids[15] = {7, 2, 11, 2, 5, 7, 11, 0, 2, 5, 7, 1, 2, 11, 9};
+            const float h_wts[15] = {0.5f, 0.3f, 0.2f, 0.4f, 0.4f, 0.2f, 0.6f, 0.2f, 0.2f, 0.3f, 0.5f, 0.2f, 0.3f, 0.4f, 0.3f};
+            int32_t* d_ids = sycl::malloc_device<int32_t>(15, q);
+            float* d_wts = sycl::malloc_device<float>(15, q);
+            Ds4ExpertTaskDesc* d_tasks = sycl::malloc_device<Ds4ExpertTaskDesc>(max_t, q);
+            q.memcpy(d_ids, h_ids, sizeof(h_ids));
+            q.memcpy(d_wts, h_wts, sizeof(h_wts));
+            const uint8_t* fake_base = reinterpret_cast<const uint8_t*>(0x100000ull);
+            const size_t fake_stride = 4096u;
+            q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(16, 16),
+                               archi_own::ds4_dspark::detail_dspark_sycl::DsparkBuildPackedTasksKernel{
+                                   d_ids, d_wts, fake_base, fake_stride, d_tasks, n_blk, K, max_t});
+            });
+            std::vector<Ds4ExpertTaskDesc> got(max_t);
+            q.memcpy(got.data(), d_tasks, max_t * sizeof(Ds4ExpertTaskDesc)).wait();
+            sycl::free(d_ids, q); sycl::free(d_wts, q); sycl::free(d_tasks, q);
+
+            // Unique sorted experts: {0, 1, 2, 5, 7, 9, 11} -> 7 tasks, remaining 8 slots have nt == 0
+            const int32_t exp_e[7] = {0, 1, 2, 5, 7, 9, 11};
+            const uint32_t exp_nt[7] = {1, 1, 4, 2, 3, 1, 3};
+            uint32_t cur_slot = 0u;
+            bool ok_t = true;
+            for (uint32_t g = 0; g < 7u; ++g) {
+                if (got[g].blob != fake_base + (size_t) exp_e[g] * fake_stride ||
+                    got[g].nt != exp_nt[g] || got[g].out_slot_base != cur_slot) {
+                    ok_t = false;
+                }
+                cur_slot += exp_nt[g];
+            }
+            for (uint32_t g = 7u; g < max_t; ++g) {
+                if (got[g].nt != 0u) ok_t = false;
+            }
+            if (!ok_t) {
+                std::fprintf(stderr, "FAIL: Track 2 DsparkBuildPackedTasksKernel mismatch\n");
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Track 2 DsparkBuildPackedTasksKernel (GPU-side 0-sync task builder)\n");
+        }
+
+        // Test 18: Phase XT-6 Track 4 filter_and_renorm_router_topk (Top-5, Top-4, Adaptive cum_mass + weight preservation)
+        {
+            const int32_t in_ids[6] = {10, 20, 30, 40, 50, 60};
+            const float in_wts[6] = {0.45f, 0.35f, 0.30f, 0.25f, 0.10f, 0.05f};  // sum = 1.50
+            int32_t out_ids[6]{};
+            float out_wts[6]{};
+            // Adaptive cum_mass=0.88 starting at L20: L19 stays full Top-6, L20 drops bottom 2 (0.45+0.35+0.30+0.25=1.35 >= 0.88*1.50=1.32) -> keeps 4
+            const uint32_t k19 = archi_ds4::Ds4Engine::filter_and_renorm_router_topk(19u, 1u, 6u, in_ids, in_wts, out_ids, out_wts, 0u, 0.88f, 20u, 4u);
+            float sum19 = 0.0f;
+            for (int i = 0; i < 6; ++i) sum19 += out_wts[i];
+            const uint32_t k20 = archi_ds4::Ds4Engine::filter_and_renorm_router_topk(20u, 1u, 6u, in_ids, in_wts, out_ids, out_wts, 0u, 0.88f, 20u, 4u);
+            float sum20 = 0.0f;
+            for (int i = 0; i < 6; ++i) sum20 += out_wts[i];
+            if (k19 != 6u || k20 != 4u || std::fabs(sum19 - 1.50f) > 1e-5f || std::fabs(sum20 - 1.50f) > 1e-5f ||
+                out_ids[4] != -1 || out_ids[5] != -1) {
+                std::fprintf(stderr, "FAIL: Track 4 filter_and_renorm_router_topk k19=%u k20=%u sum19=%.5f sum20=%.5f\n",
+                             k19, k20, sum19, sum20);
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Track 4 Adaptive Top-K / cum_mass filter & exact weight renorm\n");
+        }
+
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
@@ -1048,6 +1201,15 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"dma_h2d_overlapped_banks\": " << br.dma_h2d_overlapped_banks << ",\n"
       << "  \"dma_h2d_wait_ms\": " << br.dma_h2d_wait_ms << ",\n"
       << "  \"dma_h2d_overlap_pct\": " << br.dma_h2d_overlap_pct << ",\n"
+      << "  \"l1_promotions\": " << br.l1_promotions << ",\n"
+      << "  \"first_128_steps\": " << br.first_128_steps << ",\n"
+      << "  \"first_128_ms\": " << br.first_128_ms << ",\n"
+      << "  \"first_128_tok_s\": " << br.first_128_tok_s << ",\n"
+      << "  \"first_128_l1_pct\": " << br.first_128_l1_pct << ",\n"
+      << "  \"steady_tail_steps\": " << br.steady_tail_steps << ",\n"
+      << "  \"steady_tail_ms\": " << br.steady_tail_ms << ",\n"
+      << "  \"steady_tail_tok_s\": " << br.steady_tail_tok_s << ",\n"
+      << "  \"steady_tail_l1_pct\": " << br.steady_tail_l1_pct << ",\n"
       << "  \"generated_tokens\": [";
     for (size_t i = 0; i < br.generated_tokens.size(); ++i) {
         f << br.generated_tokens[i] << (i + 1 < br.generated_tokens.size() ? ", " : "");
@@ -1361,6 +1523,20 @@ int main(int argc, char** argv) {
         }
         else if (a == "--no-dual-queue-dma") cfg.enable_dual_queue_dma = false;
         else if (a == "--dual-queue-dma") cfg.enable_dual_queue_dma = (std::atoi(need("--dual-queue-dma").c_str()) != 0);
+        else if (a == "--no-l1-dynamic-promote") cfg.enable_l1_dynamic_promote = false;
+        else if (a == "--l1-dynamic-promote") {
+            if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) {
+                cfg.enable_l1_dynamic_promote = (std::atoi(argv[++i]) != 0);
+            } else {
+                cfg.enable_l1_dynamic_promote = true;
+            }
+        }
+        else if (a == "--l1-promote-hits") cfg.l1_promote_hits = (uint32_t) (std::max)(1, std::atoi(need("--l1-promote-hits").c_str()));
+        else if (a == "--l1-promote-l3") cfg.l1_promote_from_l3 = (std::atoi(need("--l1-promote-l3").c_str()) != 0);
+        else if (a == "--expert-used") cfg.expert_used_override = (uint32_t) (std::max)(0, std::atoi(need("--expert-used").c_str()));
+        else if (a == "--expert-cum-mass") cfg.expert_cum_mass = (float) std::atof(need("--expert-cum-mass").c_str());
+        else if (a == "--expert-adapt-start-layer") cfg.expert_adapt_start_layer = (uint32_t) (std::max)(0, std::atoi(need("--expert-adapt-start-layer").c_str()));
+        else if (a == "--expert-min-used") cfg.expert_min_used = (uint32_t) (std::max)(1, std::atoi(need("--expert-min-used").c_str()));
         else if (a == "--no-turn-checkpoint") cfg.enable_turn_checkpoint = false;
         else if (a == "--turn-checkpoint") cfg.enable_turn_checkpoint = (std::atoi(need("--turn-checkpoint").c_str()) != 0);
         else if (a == "--bench-temp") bench_temp = (float) std::atof(need("--bench-temp").c_str());
@@ -1843,6 +2019,7 @@ int main(int argc, char** argv) {
                                             ? ((double) sres.drafts_accepted / (double) sres.drafts_offered)
                                             : 0.0;
                 br.dual_queue_dma = eng.dual_queue_dma_enabled();
+                br.l1_promotions = eng.l1_promotions();
                 br.l1_vram_gib = (double) eng.l1_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
                 br.l2_ram_gib = (double) eng.arena().stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
             } else {
@@ -1853,15 +2030,16 @@ int main(int argc, char** argv) {
             }
             const double rnds = (br.dspark_rounds > 0u) ? (double) br.dspark_rounds : 1.0;
             std::printf("[BENCH-DECODE %s temp=%.2f] prompt=%u prefill=%.1fms (%.1f tok/s) decode=%u steps=%.1fms "
-                        "(%.2f tok/s, %.2f ms/tok) hits(L1=%llu,L2=%llu,L3=%llu) "
+                        "(%.2f tok/s, %.2f ms/tok) hits(L1=%llu,L2=%llu,L3=%llu,prom=%llu) "
                         "dspark(rounds=%llu,acc=%llu/%llu=%.3f,mean_tok=%.2f,draft=%.1fms,ver=%.1fms,inj=%.1fms) "
                         "dma(dualq=%d,banks=%llu,ovl=%llu=%.1f%%,wait=%.1fms,MiB=%.1f) "
                         "prof_ms/rnd(eng=%.1f,gpu_lay=%.1f,l1sub=%.1f,l2gpu=%.1f,l2cpu=%.1f,l3nvme=%.1f,l3sub=%.1f,lm=%.1f) "
-                        "WS=%.2f->%.2f GiB (bloat=%.3f GiB, priv_delta=%.1f MiB)\n",
+                        "WS=%.2f->%.2f GiB (bloat=%.3f GiB, priv_delta=%.1f MiB)",
                         br.dspark_enabled ? "DSPARK-ON" : "DSPARK-OFF", bench_temp,
                         br.prompt_tokens, br.prefill_ms, br.prefill_tok_s, br.decode_steps, br.decode_ms,
                         br.decode_tok_s, br.decode_ms_per_tok,
                         (unsigned long long) br.l1_hits, (unsigned long long) br.l2_hits, (unsigned long long) br.l3_hits,
+                        (unsigned long long) br.l1_promotions,
                         (unsigned long long) br.dspark_rounds, (unsigned long long) br.dspark_accepted,
                         (unsigned long long) br.dspark_drafted, br.dspark_accept_rate, br.dspark_mean_tok_per_round,
                         br.dspark_draft_ms, br.dspark_verify_ms, br.dspark_inject_ms,
@@ -1872,6 +2050,12 @@ int main(int argc, char** argv) {
                         br.prof_l2_gpu_ms / rnds, br.prof_l2_cpu_ms / rnds, br.prof_l3_nvme_wait_ms / rnds,
                         br.prof_l3_submit_ms / rnds, br.prof_lm_head_ms / rnds,
                         br.ws_start_gib, br.ws_end_gib, br.ws_bloat_gib, br.pagefile_delta_mib);
+            if (br.steady_tail_steps > 0u) {
+                std::printf(" long(f128=%.2f tok/s L1=%.1f%%, tail%u=%.2f tok/s L1=%.1f%%)",
+                            br.first_128_tok_s, br.first_128_l1_pct, br.steady_tail_steps,
+                            br.steady_tail_tok_s, br.steady_tail_l1_pct);
+            }
+            std::printf("\n");
             std::fflush(stdout);
             if (pi < outs.size()) {
                 std::ofstream f(outs[pi]);

@@ -236,6 +236,28 @@ static void test1_integrity_and_fallback() {
         CHECK(!r.open(sp.primary_experts.string(), "", err, DualNvmeConfig{}, bad_json.string()));
         CHECK(!err.empty());
     }
+
+    // (f) Phase XT-6 Guard 1: Mirror file byte size mismatch -> Fail-Closed error on BOTH reader & arena!
+    {
+        std::vector<uint8_t> short_mirror(sp.experts_data.begin(), sp.experts_data.begin() + 4096);
+        const fs::path mismatch_mirror = tmp.dir / "mismatch_size_mirror.bin";
+        CHECK(write_file_bytes(mismatch_mirror, short_mirror));
+        {
+            DualNvmeExpertReader r;
+            std::string err;
+            CHECK(!r.open(sp.primary_experts.string(), mismatch_mirror.string(), err));
+            CHECK(err.find("size mismatch") != std::string::npos);
+        }
+        {
+            Ds4ArenaSource arena;
+            Ds4ArenaConfig acfg{};
+            acfg.l1_slot_count = 4;
+            acfg.l2_budget_bytes = 64 * 1024;
+            std::string err;
+            CHECK(!arena.open(sp.pack_dir.string(), mismatch_mirror.string(), acfg, err));
+            CHECK(err.find("size mismatch") != std::string::npos);
+        }
+    }
 }
 
 static void test2_dispatch_probe_and_peer_retry() {
@@ -838,6 +860,67 @@ static void test9_engram_mxfp8_dual_format() {
     reader.close();
 }
 
+static void test11_dynamic_l1_promote_demote_and_backing() {
+    std::puts("[11] Phase XT-6 Track 1: O(1) dynamic L1 promote/demote & backing tier preservation");
+    TempDirGuard tmp("t11");
+    SyntheticPack sp;
+    CHECK(create_synthetic_pack(tmp.dir, sp, 4, 16, 4096, 4096));
+
+    Ds4ArenaSource arena;
+    Ds4ArenaConfig acfg{};
+    acfg.l1_slot_count = 8;
+    acfg.l2_budget_bytes = 16u * 4096u;
+    acfg.l2_slab_bytes = 8u * 4096u;
+    acfg.use_ro_file_map = false;
+    std::string err;
+    CHECK(arena.open(sp.pack_dir.string(), sp.mirror_experts.string(), acfg, err));
+
+    // Find one initial L1, one L2, and one L3 expert.
+    int32_t l1_l = -1, l1_e = -1, l2_l = -1, l2_e = -1, l3_l = -1, l3_e = -1;
+    for (int32_t l = 0; l < 4; ++l) {
+        for (int32_t e = 0; e < 16; ++e) {
+            const ExpertTier t = arena.locate_tier(l, e);
+            if (t == ExpertTier::L1 && l1_l < 0) { l1_l = l; l1_e = e; }
+            else if (t == ExpertTier::L2 && l2_l < 0) { l2_l = l; l2_e = e; }
+            else if (t == ExpertTier::L3 && l3_l < 0) { l3_l = l; l3_e = e; }
+        }
+    }
+    CHECK(l1_l >= 0 && l2_l >= 0 && l3_l >= 0);
+
+    // 1. Demote initial L1 -> must fall back to L3 (not in L2 slabs)
+    CHECK(arena.dynamic_demote_from_l1(l1_l, l1_e) == ExpertTier::L3);
+    CHECK(arena.locate_tier(l1_l, l1_e) == ExpertTier::L3);
+
+    // 2. Promote L2 expert into L1 -> locate_tier becomes L1, yet live L2 backing remains intact
+    CHECK(arena.has_live_l2_backing(l2_l, l2_e));
+    arena.dynamic_promote_to_l1(l2_l, l2_e, 0u);
+    CHECK(arena.locate_tier(l2_l, l2_e) == ExpertTier::L1);
+    CHECK(arena.has_live_l2_backing(l2_l, l2_e));
+
+    // 3. Evict that promoted L2 expert back from L1 -> restores directly to L2 (0 B D2H writeback!)
+    CHECK(arena.dynamic_demote_from_l1(l2_l, l2_e) == ExpertTier::L2);
+    CHECK(arena.locate_tier(l2_l, l2_e) == ExpertTier::L2);
+    {
+        auto v = arena.acquire_l2_view(l2_l, l2_e);
+        CHECK(static_cast<bool>(v));
+        const uint64_t off = arena.metadata().expert_offset(l2_l, l2_e);
+        CHECK(std::memcmp(v.data(), sp.experts_data.data() + off, 4096u) == 0);
+    }
+
+    // 4. Promote L2 expert, yield ALL L2 slabs (Stage-1 decommit), then demote from L1 -> safely returns L3 (never dangling!)
+    arena.dynamic_promote_to_l1(l2_l, l2_e, 1u);
+    CHECK(arena.yield_cold_host_pin_bytes(1024ull * 1024ull) > 0u);
+    CHECK(arena.locate_tier(l2_l, l2_e) == ExpertTier::L1);  // stayed resident in L1 during L2 yield
+    CHECK(arena.dynamic_demote_from_l1(l2_l, l2_e) == ExpertTier::L3);
+    CHECK(arena.locate_tier(l2_l, l2_e) == ExpertTier::L3);
+
+    // 5. Promote L3 -> L1 -> demote -> L3
+    arena.dynamic_promote_to_l1(l3_l, l3_e, 2u);
+    CHECK(arena.locate_tier(l3_l, l3_e) == ExpertTier::L1);
+    CHECK(arena.dynamic_demote_from_l1(l3_l, l3_e) == ExpertTier::L3);
+    arena.close();
+}
+
 int main() {
     test1_integrity_and_fallback();
     test2_dispatch_probe_and_peer_retry();
@@ -848,10 +931,11 @@ int main() {
     test8_eviction_guard_wiring();
     test9_engram_mxfp8_dual_format();
     test10_is_prefetch_ready_nonblocking_probe();
+    test11_dynamic_l1_promote_demote_and_backing();
     if (g_fail != 0) {
         std::printf("archi_ds4_io_test: %d FAILED\n", g_fail);
         return 1;
     }
-    std::puts("archi_ds4_io_test: all 10 test groups passed");
+    std::puts("archi_ds4_io_test: all 11 test groups passed");
     return 0;
 }

@@ -357,6 +357,88 @@ void test_existing_five_profiles_non_regression(const fs::path& root) {
     }
 }
 
+void test_xt6_p320_priority_and_strp_init_fix(const fs::path& root) {
+    const fs::path bin_dir = root / L"bin_xt6";
+    write_text(bin_dir / L"architec.exe", "MZ");
+    write_text(bin_dir / L"architec-ds4.exe", "MZ");
+    write_text(bin_dir / L"architec-vision.exe", "MZ");
+    write_text(bin_dir / L"architec-ds4-vision.exe", "MZ");
+
+    // Create BOTH p320 and legacy packs under temp test root
+    const fs::path p320 = root / L"ds4_defs" / L"pack_iq1s_p320";
+    const fs::path pleg = root / L"ds4_defs" / L"pack";
+    const fs::path pnop = root / L"ds4_defs" / L"pack_no_strp";
+    write_dummy_pack(p320, "DeepSeek-V4.1-Flash-1214-IQ1_S-00001-of-00006.gguf", "deepseek41");
+    write_dummy_pack(pleg, "DeepSeek-V4.1-Flash-1214-IQ1_S-00001-of-00006.gguf", "deepseek41");
+    write_dummy_pack(pnop, "DeepSeek-V4.1-Flash-1214-IQ1_S-00001-of-00006.gguf", "deepseek41");
+
+    write_text(p320 / L"mmproj-Q8_0.gguf", "GGUF");
+    write_text(p320 / L"expert-profile-init.bin", "STRP_INIT_320");
+    write_text(pleg / L"mmproj-Q8_0.gguf", "GGUF");
+    write_text(pleg / L"expert-profile-learned.bin", "STRP_LEARNED_384");
+    write_text(pleg / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", "GGUF");
+
+    const fs::path mir320 = root / L"x_defs" / L"mirror_iq1s_p320" / L"experts.bin";
+    const fs::path mirleg = root / L"x_defs" / L"experts.bin";
+    const fs::path eng_mx = root / L"x_defs" / L"engram_mxfp8.bin";
+    const fs::path eng_q5 = root / L"x_defs" / L"engram_q5_k.gguf";
+    const fs::path dsp_c = root / L"e_defs" / L"dspark_compact" / L"dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf";
+    write_text(mir320, "M320");
+    write_text(mirleg, "M384");
+    write_text(eng_mx, "MXFP8");
+    write_text(eng_q5, "Q5K");
+    write_text(dsp_c, "IQ2XXS");
+
+    Ds4DefaultAssetPaths defs{};
+    defs.pack_p320 = p320;
+    defs.pack_legacy = pleg;
+    defs.mirror_p320 = mir320;
+    defs.mirror_legacy = mirleg;
+    defs.engram_mxfp8 = eng_mx;
+    defs.engram_legacy = eng_q5;
+    defs.dspark_compact = dsp_c;
+
+    // 1. When all XT-6 preferred assets exist, inspect_ds4_pack_assets prioritizes p320 + mirror_p320 + mxfp8 + IQ2_XXS
+    const Ds4AssetStatus st_pref = inspect_ds4_pack_assets(nullptr, root, 64.0, defs);
+    CHECK(st_pref.ready());
+    CHECK(st_pref.pack_dir == p320);
+    CHECK(st_pref.mirror_experts == mir320);
+    CHECK(st_pref.engram_gguf == eng_mx);
+    CHECK(st_pref.dspark_gguf == dsp_c);
+
+    // 2. When preferred p320 / mxfp8 / IQ2_XXS are absent, cleanly falls back to legacy pack + mirror + Q5_K + Q8_0
+    Ds4DefaultAssetPaths defs_fb = defs;
+    defs_fb.pack_p320 = root / L"nonexistent_p320";
+    defs_fb.engram_mxfp8 = root / L"nonexistent_mxfp8.bin";
+    defs_fb.dspark_compact = root / L"nonexistent_iq2xxs.gguf";
+    const Ds4AssetStatus st_fb = inspect_ds4_pack_assets(nullptr, root, 64.0, defs_fb);
+    CHECK(st_fb.ready());
+    CHECK(st_fb.pack_dir == pleg);
+    CHECK(st_fb.mirror_experts == mirleg);
+    CHECK(st_fb.engram_gguf == eng_q5);
+    CHECK(st_fb.dspark_gguf.filename() == L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf");
+
+    // 3. Pack switch bugfix: switching legacy (learned.bin) -> p320 (init.bin only) -> pack_no_strp (none)
+    LauncherConfig cfg;
+    cfg.exe = wide_to_utf8((bin_dir / L"architec-ds4.exe").wstring());
+    cfg.vision_exe = wide_to_utf8((bin_dir / L"architec-ds4-vision.exe").wstring());
+    cfg.pack_dir = wide_to_utf8(pleg.wstring());
+    std::vector<std::string> notes;
+    CHECK(sync_pack_companions(cfg, root, &notes));
+    CHECK(fs::path(utf8_to_wide(cfg.expert_profile)).filename() == L"expert-profile-learned.bin");
+
+    cfg.pack_dir = wide_to_utf8(p320.wstring());
+    notes.clear();
+    CHECK(sync_pack_companions(cfg, root, &notes));
+    CHECK(fs::path(utf8_to_wide(cfg.expert_profile)) == (p320 / L"expert-profile-init.bin").lexically_normal());
+
+    cfg.pack_dir = wide_to_utf8(pnop.wstring());
+    notes.clear();
+    CHECK(sync_pack_companions(cfg, root, &notes));
+    CHECK(cfg.expert_profile.empty());
+    CHECK(cfg.expert_profile_cleared == true);
+}
+
 }  // namespace
 
 int main() {
@@ -365,6 +447,7 @@ int main() {
     test_pack_classification_and_binary_resolution(tmp);
     test_sync_companions_and_ds4_assets(tmp);
     test_existing_five_profiles_non_regression(tmp);
+    test_xt6_p320_priority_and_strp_init_fix(tmp);
     std::error_code ec;
     fs::remove_all(tmp, ec);
     std::printf("[archi_ds4_launcher_test] PASS=%d FAIL=%d\n", g_pass, g_fail);
