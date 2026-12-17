@@ -274,7 +274,15 @@ void test_sync_companions_and_ds4_assets(const fs::path& root) {
     CHECK(cfg.loop_mode == "off");
     CHECK(cfg.loop_adapter.empty());
     CHECK(fs::path(utf8_to_wide(cfg.vision_mmproj)).filename() == L"mmproj-Q8_0.gguf");
-    CHECK(fs::path(utf8_to_wide(cfg.dspark_gguf)).filename() == L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf");
+    {
+        std::error_code ec_dsp;
+        const bool has_compact_iq2xxs = fs::is_regular_file(
+            fs::path(L"E:\\models_pack\\dspark_compact\\dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf"), ec_dsp);
+        const std::wstring exp_dsp = has_compact_iq2xxs
+                                         ? L"dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf"
+                                         : L"dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf";
+        CHECK(fs::path(utf8_to_wide(cfg.dspark_gguf)).filename() == exp_dsp);
+    }
 
     // Asset readiness check (complete vs missing mirror)
     const Ds4AssetStatus st_ok = inspect_ds4_pack_assets(&cfg, root, 64.0);
