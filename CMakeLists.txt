@@ -875,6 +875,16 @@ if(ARCHI_BUILD_DS4)
     target_link_libraries(architec-ds4-oracle PRIVATE archi_ds4_iq1s_avx512 archi_warnings Threads::Threads)
   endif()
 
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine_ds4/app/architec_ds4_quant.cpp")
+    add_executable(architec-ds4-quant engine_ds4/app/architec_ds4_quant.cpp)
+    archi_utf8_manifest(architec-ds4-quant)
+    target_include_directories(architec-ds4-quant PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_ds4
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(architec-ds4-quant PRIVATE archi_warnings Threads::Threads)
+  endif()
+
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine_ds4/app/architec_ds4_main.cpp")
     add_executable(architec-ds4 engine_ds4/app/architec_ds4_main.cpp)
     archi_utf8_manifest(architec-ds4)
@@ -941,6 +951,10 @@ if(ARCHI_BUILD_DS4)
   if(ARCHI_BUILD_TESTS AND TARGET architec-ds4-oracle)
     add_test(NAME architec_ds4_oracle_selftest COMMAND architec-ds4-oracle --selftest)
     set_tests_properties(architec_ds4_oracle_selftest PROPERTIES TIMEOUT 60)
+  endif()
+  if(ARCHI_BUILD_TESTS AND TARGET architec-ds4-quant)
+    add_test(NAME architec_ds4_quant_selftest COMMAND architec-ds4-quant --selftest)
+    set_tests_properties(architec_ds4_quant_selftest PROPERTIES TIMEOUT 60)
   endif()
 
   if(ARCHI_BUILD_TESTS AND TARGET architec-ds4)

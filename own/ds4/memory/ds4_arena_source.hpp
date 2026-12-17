@@ -87,6 +87,12 @@ struct Ds4ArenaConfig {
     int l2_load_workers = 4;                      // Parallel workers for L2 preload
     bool try_virtual_lock = true;                 // Apply VirtualLock on Private VirtualAlloc slabs (ignored for RO map)
     bool use_ro_file_map = true;                  // Win32 PAGE_READONLY file-backed L2 (0 B Private/Pagefile Commit!)
+    // Phase XT-4 Step 3: Optional Direct Pinned Host USM allocator for hottest L2 slabs (zero-copy PCIe H2D DMA!).
+    // Keeps Ds4ArenaSource 100% SYCL-free via function pointers; any failure/overflow falls back to RO file map.
+    uint64_t l2_direct_pinned_budget_bytes = 0;   // 0 = disabled (legacy RO-map only)
+    void* (*pinned_alloc_fn)(size_t bytes, void* user) = nullptr;
+    void (*pinned_free_fn)(void* ptr, void* user) = nullptr;
+    void* pinned_alloc_user = nullptr;
     DualNvmeConfig l3_cfg{};
 };
 
@@ -95,10 +101,12 @@ struct Ds4ArenaStats {
     uint32_t l1_experts = 0;
     uint32_t l2_experts = 0;
     uint32_t l3_experts = 0;
+    uint32_t l2_direct_pinned_experts = 0;
     uint32_t l2_slabs_allocated = 0;
     uint32_t l2_slabs_live = 0;
     uint32_t l2_slabs_decommitted = 0;
     uint64_t l2_committed_bytes = 0;
+    uint64_t l2_direct_pinned_bytes = 0;
     uint64_t l2_vlocked_bytes = 0;
     uint64_t l2_yielded_bytes = 0;
     uint64_t l2_load_elapsed_us = 0;
@@ -133,6 +141,7 @@ private:
         uint64_t commit_bytes = 0;
         bool vlocked = false;
         bool ro_mapped = false;
+        bool direct_pinned = false;
         std::atomic<bool> resident{false};
         std::atomic<uint32_t> active_readers{0};
         std::vector<L2SlabItem> experts;
@@ -310,15 +319,14 @@ public:
             for (auto& sp : slabs_) {
                 if (!sp) continue;
                 demote_slab_locked(*sp, true);
+                if (!sp->direct_pinned && sp->ptr != nullptr) {
 #if defined(_WIN32)
-                if (sp->ptr != nullptr) {
                     ::VirtualFree(sp->ptr, 0, MEM_RELEASE);
+#else
+                    free_aligned_slab(sp->ptr);
+#endif
                     sp->ptr = nullptr;
                 }
-#else
-                free_aligned_slab(sp->ptr);
-                sp->ptr = nullptr;
-#endif
             }
             slabs_.clear();
 #if defined(_WIN32)
@@ -337,6 +345,7 @@ public:
         l1_count_ = 0;
         l2_count_ = 0;
         l2_committed_bytes_.store(0, std::memory_order_release);
+        l2_direct_pinned_bytes_.store(0, std::memory_order_release);
         l2_vlocked_bytes_.store(0, std::memory_order_release);
         l2_yielded_bytes_.store(0, std::memory_order_release);
         l2_slabs_decommitted_.store(0, std::memory_order_release);
@@ -363,11 +372,13 @@ public:
         L2View(const L2View&) = delete;
         L2View& operator=(const L2View&) = delete;
         L2View(L2View&& o) noexcept
-            : slab_(o.slab_), data_(o.data_), blob_bytes_(o.blob_bytes_), stride_bytes_(o.stride_bytes_) {
+            : slab_(o.slab_), data_(o.data_), blob_bytes_(o.blob_bytes_), stride_bytes_(o.stride_bytes_),
+              direct_pinned_(o.direct_pinned_) {
             o.slab_ = nullptr;
             o.data_ = nullptr;
             o.blob_bytes_ = 0;
             o.stride_bytes_ = 0;
+            o.direct_pinned_ = false;
         }
         L2View& operator=(L2View&& o) noexcept {
             if (this != &o) {
@@ -376,10 +387,12 @@ public:
                 data_ = o.data_;
                 blob_bytes_ = o.blob_bytes_;
                 stride_bytes_ = o.stride_bytes_;
+                direct_pinned_ = o.direct_pinned_;
                 o.slab_ = nullptr;
                 o.data_ = nullptr;
                 o.blob_bytes_ = 0;
                 o.stride_bytes_ = 0;
+                o.direct_pinned_ = false;
             }
             return *this;
         }
@@ -393,12 +406,14 @@ public:
             data_ = nullptr;
             blob_bytes_ = 0;
             stride_bytes_ = 0;
+            direct_pinned_ = false;
         }
 
         explicit operator bool() const noexcept { return data_ != nullptr; }
         const uint8_t* data() const noexcept { return data_; }
         uint32_t blob_bytes() const noexcept { return blob_bytes_; }
         uint32_t stride_bytes() const noexcept { return stride_bytes_; }
+        bool is_direct_pinned() const noexcept { return direct_pinned_; }
 
     private:
         friend class Ds4ArenaSource;
@@ -406,6 +421,7 @@ public:
         const uint8_t* data_ = nullptr;
         uint32_t blob_bytes_ = 0;
         uint32_t stride_bytes_ = 0;
+        bool direct_pinned_ = false;
     };
 
     /// Acquire a zero-copy pinned pointer to an L2 resident expert; returns empty L2View if demoted to L3 or in L1.
@@ -438,6 +454,7 @@ public:
             v.data_ = s->ro_views[in_slab_pages].data_ptr;
         } else {
             v.data_ = s->ptr + (uint64_t) in_slab_pages * (uint64_t) kSectorBytes;
+            v.direct_pinned_ = s->direct_pinned;
         }
         v.blob_bytes_ = meta_.expert_blob(layer);
         v.stride_bytes_ = meta_.expert_stride(layer);
@@ -499,13 +516,16 @@ public:
         st.l1_experts = l1_count_;
         uint32_t live_slabs = 0;
         uint32_t live_l2_exp = 0;
+        uint32_t live_pin_exp = 0;
         for (const auto& sp : slabs_) {
             if (sp && sp->resident.load(std::memory_order_acquire)) {
                 ++live_slabs;
                 live_l2_exp += (uint32_t) sp->experts.size();
+                if (sp->direct_pinned) live_pin_exp += (uint32_t) sp->experts.size();
             }
         }
         st.l2_experts = live_l2_exp;
+        st.l2_direct_pinned_experts = live_pin_exp;
         st.l3_experts = st.total_experts >= (st.l1_experts + st.l2_experts)
                             ? (st.total_experts - st.l1_experts - st.l2_experts)
                             : 0u;
@@ -513,6 +533,7 @@ public:
         st.l2_slabs_live = live_slabs;
         st.l2_slabs_decommitted = l2_slabs_decommitted_.load(std::memory_order_acquire);
         st.l2_committed_bytes = l2_committed_bytes_.load(std::memory_order_acquire);
+        st.l2_direct_pinned_bytes = l2_direct_pinned_bytes_.load(std::memory_order_acquire);
         st.l2_vlocked_bytes = l2_vlocked_bytes_.load(std::memory_order_acquire);
         st.l2_yielded_bytes = l2_yielded_bytes_.load(std::memory_order_acquire);
         st.l2_load_elapsed_us = l2_load_elapsed_us_;
@@ -554,27 +575,38 @@ private:
             std::this_thread::yield();
         }
         const uint64_t bytes = s.commit_bytes;
-#if defined(_WIN32)
-        if (s.ro_mapped) {
-            for (auto& rv : s.ro_views) {
-                if (rv.view_base != nullptr) {
-                    ::UnmapViewOfFile(rv.view_base);
-                    rv.view_base = nullptr;
-                    rv.data_ptr = nullptr;
-                }
+        if (s.direct_pinned) {
+            if (s.ptr != nullptr && cfg_.pinned_free_fn != nullptr) {
+                cfg_.pinned_free_fn(s.ptr, cfg_.pinned_alloc_user);
+                s.ptr = nullptr;
             }
-        } else {
-            if (s.vlocked && s.ptr != nullptr && bytes > 0) {
-                ::VirtualUnlock(s.ptr, (SIZE_T) bytes);
-                s.vlocked = false;
+            if (bytes > 0) {
+                l2_direct_pinned_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
                 l2_vlocked_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
             }
-            if (s.ptr != nullptr && bytes > 0) {
-                // MEM_DECOMMIT discards dirty private pages outright -> 0 B written to pagefile.sys!
-                ::VirtualFree(s.ptr, (SIZE_T) bytes, MEM_DECOMMIT);
+        } else {
+#if defined(_WIN32)
+            if (s.ro_mapped) {
+                for (auto& rv : s.ro_views) {
+                    if (rv.view_base != nullptr) {
+                        ::UnmapViewOfFile(rv.view_base);
+                        rv.view_base = nullptr;
+                        rv.data_ptr = nullptr;
+                    }
+                }
+            } else {
+                if (s.vlocked && s.ptr != nullptr && bytes > 0) {
+                    ::VirtualUnlock(s.ptr, (SIZE_T) bytes);
+                    s.vlocked = false;
+                    l2_vlocked_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
+                }
+                if (s.ptr != nullptr && bytes > 0) {
+                    // MEM_DECOMMIT discards dirty private pages outright -> 0 B written to pagefile.sys!
+                    ::VirtualFree(s.ptr, (SIZE_T) bytes, MEM_DECOMMIT);
+                }
             }
-        }
 #endif
+        }
         s.commit_bytes = 0;
         if (bytes > 0) {
             l2_committed_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
@@ -589,9 +621,111 @@ private:
     bool build_and_load_l2_slabs(const std::string& experts_path, size_t start_rank, std::string& err) {
         const uint64_t slab_cap = (std::max<uint64_t>)(align_up_u64(cfg_.l2_slab_bytes, kSectorBytes), kSectorBytes);
         uint64_t budget_left = cfg_.l2_budget_bytes;
+        size_t cur_rank = start_rank;
+
+        struct LoadTask {
+            uint64_t file_offset = 0;
+            uint32_t stride_bytes = 0;
+            uint8_t* dst = nullptr;
+        };
+
+        // Phase XT-4 Step 3 (Phase A): Allocate hottest L2 slabs directly in Level Zero Host Pinned USM
+        // (`sycl::aligned_alloc_host(4096, ...)` via SYCL-free callback) so `q_copy_->memcpy` executes
+        // zero-copy PCIe H2D DMA straight from L2 without any CPU DDR5 staging copy!
+        // Any allocation failure or budget cap stops cleanly and lets Phase B fill remaining L2 via RO file-map.
+        if (cfg_.l2_direct_pinned_budget_bytes > 0 && cfg_.pinned_alloc_fn != nullptr && cfg_.pinned_free_fn != nullptr) {
+            uint64_t pin_budget = (std::min)(cfg_.l2_direct_pinned_budget_bytes, budget_left);
+            std::vector<LoadTask> pin_tasks;
+            std::unique_ptr<L2Slab> cur;
+            uint64_t cur_used = 0;
+            size_t slab_start_rank = cur_rank;
+            bool pin_oom = false;
+
+            auto flush_pinned_slab = [&]() -> bool {
+                if (!cur || cur->experts.empty()) return true;
+                const uint64_t commit_b = align_up_u64(cur_used, kSectorBytes);
+                void* p = cfg_.pinned_alloc_fn((size_t) commit_b, cfg_.pinned_alloc_user);
+                if (p == nullptr) {
+                    // Graceful fallback: rewind rank to start of this failed slab so Phase B (RO-map) picks it up.
+                    cur_rank = slab_start_rank;
+                    budget_left += cur_used;
+                    cur.reset();
+                    cur_used = 0;
+                    pin_oom = true;
+                    return false;
+                }
+                cur->ptr = static_cast<uint8_t*>(p);
+                cur->reserve_bytes = commit_b;
+                cur->commit_bytes = commit_b;
+                cur->direct_pinned = true;
+                for (const auto& item : cur->experts) {
+                    pin_tasks.push_back(LoadTask{item.file_offset, item.stride_bytes, cur->ptr + item.in_slab_offset});
+                }
+                slabs_.push_back(std::move(cur));
+                cur_used = 0;
+                return true;
+            };
+
+            while (cur_rank < meta_.ranked.size()) {
+                const auto [l, e] = meta_.ranked[cur_rank];
+                const uint32_t stride = meta_.expert_stride(l);
+                if ((uint64_t) stride > pin_budget || (uint64_t) stride > budget_left) break;
+                if (!cur) {
+                    cur = std::make_unique<L2Slab>();
+                    slab_start_rank = cur_rank;
+                }
+                if (!cur->experts.empty() && cur_used + stride > slab_cap) {
+                    if (!flush_pinned_slab()) break;
+                    cur = std::make_unique<L2Slab>();
+                    slab_start_rank = cur_rank;
+                }
+                L2SlabItem it{};
+                it.layer = l;
+                it.expert = e;
+                it.file_offset = meta_.expert_offset(l, e);
+                it.stride_bytes = stride;
+                it.in_slab_offset = (uint32_t) cur_used;
+                cur->experts.push_back(it);
+                cur_used += stride;
+                pin_budget -= stride;
+                budget_left -= stride;
+                ++cur_rank;
+            }
+            if (!pin_oom && cur && !cur->experts.empty()) {
+                (void) flush_pinned_slab();
+            }
+
+            if (!pin_tasks.empty()) {
+                std::sort(pin_tasks.begin(), pin_tasks.end(),
+                          [](const LoadTask& a, const LoadTask& b) { return a.file_offset < b.file_offset; });
+                if (!parallel_direct_read_tasks(experts_path, pin_tasks, cfg_.l2_load_workers, err)) {
+                    return false;
+                }
+                uint64_t total_pin_bytes = 0;
+                uint32_t total_pin_exp = 0;
+                for (size_t si = 0; si < slabs_.size(); ++si) {
+                    L2Slab& s = *slabs_[si];
+                    s.resident.store(true, std::memory_order_release);
+                    total_pin_bytes += s.commit_bytes;
+                    for (const auto& item : s.experts) {
+                        loc_table_[expert_flat_idx(item.layer, item.expert)].store(
+                            encode_loc(ExpertTier::L2, (uint32_t) si, item.in_slab_offset / kSectorBytes),
+                            std::memory_order_release);
+                        ++total_pin_exp;
+                    }
+                }
+                l2_count_ += total_pin_exp;
+                l2_committed_bytes_.fetch_add(total_pin_bytes, std::memory_order_release);
+                l2_direct_pinned_bytes_.fetch_add(total_pin_bytes, std::memory_order_release);
+                l2_vlocked_bytes_.fetch_add(total_pin_bytes, std::memory_order_release);
+            }
+        }
+
+        if (budget_left == 0 || cur_rank >= meta_.ranked.size()) return true;
+        const size_t fallback_slab_begin = slabs_.size();
 
 #if defined(_WIN32)
-        // Win32 PAGE_READONLY file-backed L2 mapping:
+        // Win32 PAGE_READONLY file-backed L2 mapping (Phase B fallback for remaining L2 budget):
         //   * Consumes 0 B of Private/Pagefile Commit Charge and 0 B of Windows Job Object Commit Limit!
         //   * Completely eliminates WDDM VRAM Commit mirror collisions, enabling L2 = 42..44 GiB on 64 GB DDR5.
         //   * 0 B pagefile swap-out guaranteed (clean read-only pages); Stage 1 UnmapViewOfFile returns physical RAM immediately.
@@ -651,7 +785,7 @@ private:
                 return true;
             };
 
-            for (size_t r = start_rank; r < meta_.ranked.size(); ++r) {
+            for (size_t r = cur_rank; r < meta_.ranked.size(); ++r) {
                 const auto [l, e] = meta_.ranked[r];
                 const uint32_t stride = meta_.expert_stride(l);
                 if ((uint64_t) stride > budget_left) break;
@@ -671,7 +805,7 @@ private:
                 budget_left -= stride;
             }
             if (!flush_ro_slab()) return false;
-            if (slabs_.empty()) return true;
+            if (slabs_.size() <= fallback_slab_begin) return true;
 
             // Sort in ascending file-offset order and issue OS PrefetchVirtualMemory + parallel page fault-in.
             std::sort(ptasks.begin(), ptasks.end(),
@@ -727,7 +861,7 @@ private:
 
             uint64_t total_commit = 0;
             uint32_t total_l2_exp = 0;
-            for (size_t si = 0; si < slabs_.size(); ++si) {
+            for (size_t si = fallback_slab_begin; si < slabs_.size(); ++si) {
                 L2Slab& s = *slabs_[si];
                 s.resident.store(true, std::memory_order_release);
                 total_commit += s.commit_bytes;
@@ -739,18 +873,12 @@ private:
                     ++total_l2_exp;
                 }
             }
-            l2_count_ = total_l2_exp;
-            l2_committed_bytes_.store(total_commit, std::memory_order_release);
-            l2_vlocked_bytes_.store(0, std::memory_order_release);
+            l2_count_ += total_l2_exp;
+            l2_committed_bytes_.fetch_add(total_commit, std::memory_order_release);
             return true;
         }
 #endif
 
-        struct LoadTask {
-            uint64_t file_offset = 0;
-            uint32_t stride_bytes = 0;
-            uint8_t* dst = nullptr;
-        };
         std::vector<LoadTask> tasks;
 
         // Plan slab packing in hot -> cold STRP rank order.
@@ -782,7 +910,7 @@ private:
             return true;
         };
 
-        for (size_t r = start_rank; r < meta_.ranked.size(); ++r) {
+        for (size_t r = cur_rank; r < meta_.ranked.size(); ++r) {
             const auto [l, e] = meta_.ranked[r];
             const uint32_t stride = meta_.expert_stride(l);
             if ((uint64_t) stride > budget_left) break;
@@ -802,7 +930,7 @@ private:
             budget_left -= stride;
         }
         if (!flush_slab()) return false;
-        if (slabs_.empty()) return true;
+        if (slabs_.size() <= fallback_slab_begin) return true;
 
         // Load all L2 slabs in ascending file-offset order via parallel FILE_FLAG_NO_BUFFERING reads (0 page-cache).
         std::sort(tasks.begin(), tasks.end(),
@@ -815,7 +943,7 @@ private:
 #if defined(_WIN32)
         if (cfg_.try_virtual_lock) {
             uint64_t planned_commit = 0;
-            for (const auto& sp : slabs_) planned_commit += sp->commit_bytes;
+            for (size_t si = fallback_slab_begin; si < slabs_.size(); ++si) planned_commit += slabs_[si]->commit_bytes;
             if (planned_commit > 0) {
                 HANDLE self = ::GetCurrentProcess();
                 SIZE_T min_ws = 0, max_ws = 0;
@@ -835,7 +963,7 @@ private:
         uint64_t total_commit = 0;
         uint64_t total_vlock = 0;
         uint32_t total_l2_exp = 0;
-        for (size_t si = 0; si < slabs_.size(); ++si) {
+        for (size_t si = fallback_slab_begin; si < slabs_.size(); ++si) {
             L2Slab& s = *slabs_[si];
 #if defined(_WIN32)
             if (cfg_.try_virtual_lock && s.commit_bytes > 0) {
@@ -854,9 +982,9 @@ private:
                 ++total_l2_exp;
             }
         }
-        l2_count_ = total_l2_exp;
-        l2_committed_bytes_.store(total_commit, std::memory_order_release);
-        l2_vlocked_bytes_.store(total_vlock, std::memory_order_release);
+        l2_count_ += total_l2_exp;
+        l2_committed_bytes_.fetch_add(total_commit, std::memory_order_release);
+        l2_vlocked_bytes_.fetch_add(total_vlock, std::memory_order_release);
         return true;
     }
 
@@ -947,6 +1075,7 @@ private:
     uint32_t l1_count_ = 0;
     uint32_t l2_count_ = 0;
     std::atomic<uint64_t> l2_committed_bytes_{0};
+    std::atomic<uint64_t> l2_direct_pinned_bytes_{0};
     std::atomic<uint64_t> l2_vlocked_bytes_{0};
     std::atomic<uint64_t> l2_yielded_bytes_{0};
     std::atomic<uint32_t> l2_slabs_decommitted_{0};

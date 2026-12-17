@@ -320,9 +320,11 @@ def select_surviving_experts(
             total_vis_mass_kept += vis_mass_kept
             vis_layers += 1
 
-        # Store per-new-id empirical score for L1/L2 STRP profile generation
+        # Store per-new-id empirical scores & pure text counts for L1/L2 STRP profile generation
         new_scores = [comp[orig_e] for orig_e in kept]
         new_counts = [tc[orig_e] + vc[orig_e] for orig_e in kept]
+        new_text_counts = [int(tc[orig_e]) for orig_e in kept]
+        new_text_wsum = [float(tw[orig_e]) for orig_e in kept]
 
         layer_plans.append({
             "layer": l,
@@ -337,6 +339,8 @@ def select_surviving_experts(
             "max_pruned_score": round(max((comp[e] for e in pruned), default=0.0), 8),
             "new_scores": new_scores,
             "new_counts": new_counts,
+            "new_text_counts": new_text_counts,
+            "new_text_wsum": new_text_wsum,
         })
 
     return {
@@ -357,24 +361,44 @@ def select_surviving_experts(
     }
 
 
-def write_strp_profile_from_plan(out_path: Path, plan: dict, min_per_layer: int = 40) -> dict:
-    """Write STRP v1 `expert-profile-init.bin` ranking surviving experts by empirical importance.
+def write_strp_profile_from_plan(
+    out_path: Path,
+    plan: dict,
+    min_per_layer: int = 0,
+    rank_by: str = "text_counts",
+) -> dict:
+    """Write STRP v1 `expert-profile-init.bin` ranking surviving experts for L1/L2 cache residency.
 
-    Ranks 0 .. n_layers*floor_k - 1 interleave each layer's top `floor_k` experts round-robin so every layer
-    receives a healthy minimum L1 budget; remaining experts are ranked globally by descending composite score
-    so B70 L1 (~2,100) and DDR5 L2 (~6,100) hold the globally hottest experts.
+    Phase XT-4 exact 0-1 knapsack optimality (default `rank_by="text_counts"`, `min_per_layer=0`):
+      - Pruning survival `S_l` continues to protect Vision/Tool experts via composite importance + 3 protection floors.
+      - For L1/L2 cache placement, PCIe H2D bytes saved by pinning expert (l, e) is `P(select l,e) * blob_bytes`
+        and VRAM cost is `blob_bytes`, so `blob_bytes` cancels and the exact greedy knapsack optimum is global
+        descending order of pure empirical text selection counts `text_counts[l, e]` across all layers (tie-broken
+        by `text_wsum[l, e]`), without Vision score contamination or uniform per-layer floors crushing Zipf skew.
+      - `min_per_layer > 0` (e.g. <= 2) and legacy `rank_by="composite"` remain available for controlled ablations.
     """
+    if rank_by not in ("text_counts", "composite"):
+        raise ValueError(f"Unsupported rank_by={rank_by!r}; expected 'text_counts' or 'composite'")
     n_layers = int(plan["n_layers"])
     k = int(plan["keep_experts"])
     floor_k = max(0, min(int(min_per_layer), k))
 
+    def _layer_keys(lp: dict) -> tuple[list[float | int], list[float | int]]:
+        if rank_by == "text_counts":
+            prim = lp.get("new_text_counts")
+            sec = lp.get("new_text_wsum")
+            if prim is None:
+                prim = lp["new_counts"]
+            if sec is None:
+                sec = lp.get("new_scores", [0.0] * k)
+            return prim, sec
+        return lp["new_scores"], lp["new_counts"]
+
     layer_sorted: list[list[int]] = []
     for l in range(n_layers):
-        lp = plan["layers"][l]
-        sc = lp["new_scores"]
-        ct = lp["new_counts"]
+        prim, sec = _layer_keys(plan["layers"][l])
         exps = list(range(k))
-        exps.sort(key=lambda e: (-sc[e], -ct[e], e))
+        exps.sort(key=lambda e: (-prim[e], -sec[e], e))
         layer_sorted.append(exps)
 
     ordered: list[tuple[int, int]] = []
@@ -384,14 +408,16 @@ def write_strp_profile_from_plan(out_path: Path, plan: dict, min_per_layer: int 
 
     rest = []
     for l in range(n_layers):
-        lp = plan["layers"][l]
-        sc = lp["new_scores"]
-        ct = lp["new_counts"]
+        prim, sec = _layer_keys(plan["layers"][l])
         for j in range(floor_k, k):
             e = layer_sorted[l][j]
-            rest.append((-sc[e], -ct[e], j, l, e))
+            if rank_by == "text_counts":
+                rest.append((-prim[e], -sec[e], l, e))
+            else:
+                rest.append((-prim[e], -sec[e], j, l, e))
     rest.sort()
-    for _, _, _, l, e in rest:
+    for tup in rest:
+        l, e = tup[-2], tup[-1]
         ordered.append((l, e))
 
     n = n_layers * k
@@ -410,7 +436,88 @@ def write_strp_profile_from_plan(out_path: Path, plan: dict, min_per_layer: int 
     buf += pairs
     buf += struct.pack(f"<{n}i", *ranks)
     atomic_write_bytes(out_path, bytes(buf))
-    return {"file": out_path.name, "n_layers": n_layers, "n_expert": k, "pairs": n, "min_per_layer": floor_k}
+
+    # Report expected text hit rate at representative L1 slot budgets when text_counts are present
+    text_hit_preview: dict[str, float] = {}
+    if all("new_text_counts" in plan["layers"][l] for l in range(n_layers)):
+        tot_tc = sum(sum(plan["layers"][l]["new_text_counts"]) for l in range(n_layers))
+        if tot_tc > 0:
+            for cap in (1384, 2131, 2730):
+                if cap <= n:
+                    h = sum(plan["layers"][l]["new_text_counts"][e] for l, e in ordered[:cap])
+                    text_hit_preview[f"l1_{cap}_pct"] = round(100.0 * h / tot_tc, 3)
+
+    return {
+        "file": out_path.name,
+        "n_layers": n_layers,
+        "n_expert": k,
+        "pairs": n,
+        "min_per_layer": floor_k,
+        "rank_by": rank_by,
+        "text_hit_preview": text_hit_preview,
+    }
+
+
+def rebuild_strp_profile_from_manifest(
+    manifest_path: Path,
+    router_stats_paths: list[Path],
+    out_profile_path: Path,
+    *,
+    min_per_layer: int = 0,
+    rank_by: str = "text_counts",
+    vis_weight: float = 0.25,
+) -> dict:
+    """Regenerate STRP v1 `expert-profile-init.bin` directly from an existing `pruning_manifest.json`
+    and raw `--dump-router-stats` JSONs without touching `dense.bin` or `experts.bin`.
+    """
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    stats = merge_router_stats(router_stats_paths)
+    n_layers = int(stats["n_layers"])
+    orig_n = int(stats["n_expert"])
+    keep_k = int(manifest["keep_experts"])
+    if len(manifest["layers"]) != n_layers:
+        raise ValueError(f"Manifest layers ({len(manifest['layers'])}) != stats layers ({n_layers})")
+
+    layer_plans: list[dict] = []
+    for l in range(n_layers):
+        kept = [int(x) for x in manifest["layers"][l]["kept_ids"]]
+        if len(kept) != keep_k or kept != sorted(set(kept)):
+            raise ValueError(f"Invalid kept_ids at layer {l} in {manifest_path}")
+        if kept and (kept[0] < 0 or kept[-1] >= orig_n):
+            raise ValueError(f"kept_ids out of range [0, {orig_n}) at layer {l}")
+        lobj = stats["layers"][l]
+        tc = lobj["text_counts"]
+        tw = lobj["text_wsum"]
+        vc = lobj["vis_counts"]
+        vw = lobj["vis_wsum"]
+        sum_tw = sum(tw)
+        sum_vw = sum(vw)
+        w_text_hat = [(tw[e] / sum_tw) if sum_tw > 0.0 else 0.0 for e in range(orig_n)]
+        w_vis_hat = [(vw[e] / sum_vw) if sum_vw > 0.0 else 0.0 for e in range(orig_n)]
+        comp = [w_text_hat[e] + vis_weight * w_vis_hat[e] for e in range(orig_n)]
+        layer_plans.append({
+            "layer": l,
+            "kept_ids": kept,
+            "new_scores": [comp[oe] for oe in kept],
+            "new_counts": [int(tc[oe] + vc[oe]) for oe in kept],
+            "new_text_counts": [int(tc[oe]) for oe in kept],
+            "new_text_wsum": [float(tw[oe]) for oe in kept],
+        })
+
+    plan = {
+        "n_layers": n_layers,
+        "orig_n_expert": orig_n,
+        "keep_experts": keep_k,
+        "text_tokens": int(stats.get("text_tokens", 0)),
+        "vis_tokens": int(stats.get("vis_tokens", 0)),
+        "layers": layer_plans,
+    }
+    info = write_strp_profile_from_plan(out_profile_path, plan, min_per_layer=min_per_layer, rank_by=rank_by)
+    info["out_path"] = str(out_profile_path)
+    info["manifest"] = str(manifest_path)
+    info["text_tokens"] = plan["text_tokens"]
+    info["vis_tokens"] = plan["vis_tokens"]
+    return info
 
 
 def _slice_dense_pack(
@@ -649,7 +756,8 @@ def prune_pack(
     vl_bias_protect_top: int = 16,
     tool_stats_paths: list[Path] | None = None,
     tool_protect_top: int = 16,
-    min_per_layer_profile: int = 40,
+    min_per_layer_profile: int = 0,
+    strp_rank_by: str = "text_counts",
     mirror_dir: Path | None = None,
     companion_pack: Path | None = None,
     min_free_out_gib: float = 300.0,
@@ -759,9 +867,12 @@ def prune_pack(
             )
             companions_info[f"dspark/{df.name}"] = {"src": str(df), "mode": mode}
 
-    # 4. Write new importance-ranked STRP v1 expert-profile-init.bin
+    # 4. Write new STRP v1 expert-profile-init.bin (default: pure text_counts global 0-1 knapsack, min_per_layer=0)
     prof_info = write_strp_profile_from_plan(
-        out_pack / "expert-profile-init.bin", plan, min_per_layer=min_per_layer_profile
+        out_pack / "expert-profile-init.bin",
+        plan,
+        min_per_layer=min_per_layer_profile,
+        rank_by=strp_rank_by,
     )
 
     # 5. Synchronously slice dense.bin (ffn_gate_inp, exp_probs_b, exp_probs_b_vl)
@@ -797,7 +908,7 @@ def prune_pack(
         "companions": companions_info,
         "elapsed_s": round(time.monotonic() - t_all, 2),
         "layers": [
-            {k: v for k, v in lp.items() if k not in ("new_scores", "new_counts")}
+            {k: v for k, v in lp.items() if k not in ("new_scores", "new_counts", "new_text_counts", "new_text_wsum")}
             for lp in plan["layers"]
         ],
     }
@@ -810,8 +921,12 @@ def prune_pack(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Multimodal-safe offline expert pruner for ArcHitecture-X")
-    ap.add_argument("--src-pack", required=True, help="Source unpruned 384-expert pack directory")
-    ap.add_argument("--out-pack", required=True, help="Destination pruned pack directory")
+    ap.add_argument("--src-pack", default=None, help="Source unpruned 384-expert pack directory")
+    ap.add_argument("--out-pack", default=None, help="Destination pruned pack directory")
+    ap.add_argument("--rebuild-profile-only", action="store_true",
+                    help="Regenerate STRP v1 expert-profile-init.bin from existing pruning_manifest.json without repacking")
+    ap.add_argument("--manifest", default=None, help="Path to existing pruning_manifest.json (for --rebuild-profile-only)")
+    ap.add_argument("--out-profile", default=None, help="Output STRP v1 .bin path (for --rebuild-profile-only)")
     ap.add_argument("--router-stats", nargs="+", required=True, help="One or more --dump-router-stats JSON files")
     ap.add_argument("--tool-stats", nargs="*", default=None, help="Optional tool/JSON-specific router stats JSON files")
     ap.add_argument("--keep-experts", type=int, default=320, help="Surviving routed experts per layer (default: 320)")
@@ -819,7 +934,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--vis-protect-top", type=int, default=32, help="Top empirical vision experts protected per layer")
     ap.add_argument("--vl-bias-protect-top", type=int, default=16, help="Top exp_probs_b_vl.bias experts protected per layer")
     ap.add_argument("--tool-protect-top", type=int, default=16, help="Top tool-active experts protected per layer")
-    ap.add_argument("--min-per-layer-profile", type=int, default=40, help="STRP v1 round-robin prefix per layer")
+    ap.add_argument("--min-per-layer-profile", type=int, default=0,
+                    help="STRP v1 round-robin prefix per layer (default: 0 for exact global text_counts knapsack)")
+    ap.add_argument("--strp-rank-by", choices=["text_counts", "composite"], default="text_counts",
+                    help="STRP v1 ranking key (default: text_counts)")
     ap.add_argument("--mirror-dir", default=None, help="Optional Dual-NVMe mirror directory for experts.bin")
     ap.add_argument("--companion-pack", default=None, help="Optional existing pack dir to inherit dspark/mmproj/tokenizer")
     ap.add_argument("--min-free-out-gib", type=float, default=300.0, help="Min free GiB on output drive (default: 300)")
@@ -828,6 +946,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--low-impact", action="store_true", help="Set BELOW_NORMAL process priority on Windows")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.rebuild_profile_only:
+        if not args.manifest or not args.out_profile:
+            ap.error("--rebuild-profile-only requires --manifest and --out-profile")
+        info = rebuild_strp_profile_from_manifest(
+            Path(args.manifest),
+            [Path(p) for p in args.router_stats],
+            Path(args.out_profile),
+            min_per_layer=args.min_per_layer_profile,
+            rank_by=args.strp_rank_by,
+            vis_weight=args.vis_weight,
+        )
+        print(json.dumps(info, ensure_ascii=False, indent=2), flush=True)
+        return 0
+
+    if not args.src_pack or not args.out_pack:
+        ap.error("--src-pack and --out-pack are required unless --rebuild-profile-only is set")
 
     summary = prune_pack(
         Path(args.src_pack),
@@ -840,6 +975,7 @@ def main(argv: list[str] | None = None) -> int:
         tool_stats_paths=[Path(p) for p in args.tool_stats] if args.tool_stats else None,
         tool_protect_top=args.tool_protect_top,
         min_per_layer_profile=args.min_per_layer_profile,
+        strp_rank_by=args.strp_rank_by,
         mirror_dir=Path(args.mirror_dir) if args.mirror_dir else None,
         companion_pack=Path(args.companion_pack) if args.companion_pack else None,
         min_free_out_gib=args.min_free_out_gib,

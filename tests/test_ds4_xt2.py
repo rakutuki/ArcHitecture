@@ -107,12 +107,90 @@ def test_select_surviving_experts_multimodal_protection(tmp_path: Path):
 
     # Verify STRP v1 profile output integrity
     strp_path = tmp_path / "expert-profile-init.bin"
-    pinfo = pruner.write_strp_profile_from_plan(strp_path, plan, min_per_layer=4)
+    pinfo = pruner.write_strp_profile_from_plan(strp_path, plan, min_per_layer=0)
     assert pinfo["pairs"] == n_layers * keep
+    assert pinfo["rank_by"] == "text_counts"
+    assert pinfo["min_per_layer"] == 0
     raw = strp_path.read_bytes()
     assert raw[:4] == b"STRP"
     ver, nl, ne, npairs, nranked = struct.unpack_from("<5I", raw, 4)
     assert (ver, nl, ne, npairs, nranked) == (1, n_layers, keep, n_layers * keep, n_layers * keep)
+
+
+def test_strp_pure_text_counts_global_knapsack_and_manifest_rebuild(tmp_path: Path):
+    """Phase XT-4 Step 1:
+    1. Vision-only experts survive pruning (via vis_protect_top) but MUST NOT pollute top L1 STRP slots.
+    2. With min_per_layer=0, global descending text_counts preserves cross-layer Zipf skew.
+    3. `rebuild_strp_profile_from_manifest()` reproduces byte-exact STRP v1 without repacking dense/experts.
+    """
+    n_layers = 2
+    n_expert = 10
+    keep = 6
+    # Layer 0 has 5 very hot text experts (counts 500..460) and 1 pure vision expert (e=9, text=0, vis=9999)
+    # Layer 1 has mild text experts (counts 50..10) and 1 pure vision expert (e=9, text=0, vis=9999)
+    stats = {
+        "n_layers": n_layers,
+        "n_expert": n_expert,
+        "expert_used": 2,
+        "text_tokens": 5000,
+        "vis_tokens": 500,
+        "layers": [
+            {
+                "layer": 0,
+                "text_counts": [500, 490, 480, 470, 460, 5, 4, 3, 2, 0],
+                "text_wsum":   [250.0, 245.0, 240.0, 235.0, 230.0, 1.0, 1.0, 1.0, 1.0, 0.0],
+                "vis_counts":  [0, 0, 0, 0, 0, 0, 0, 0, 0, 9999],
+                "vis_wsum":    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5000.0],
+            },
+            {
+                "layer": 1,
+                "text_counts": [50, 40, 30, 20, 10, 5, 4, 3, 2, 0],
+                "text_wsum":   [25.0, 20.0, 15.0, 10.0, 5.0, 1.0, 1.0, 1.0, 1.0, 0.0],
+                "vis_counts":  [0, 0, 0, 0, 0, 0, 0, 0, 0, 9999],
+                "vis_wsum":    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5000.0],
+            },
+        ],
+    }
+    vl_biases = [[0.0] * n_expert for _ in range(n_layers)]
+    plan = pruner.select_surviving_experts(
+        stats, vl_biases, keep_experts=keep, vis_weight=0.25, vis_protect_top=1, vl_bias_protect_top=0,
+    )
+    # Vision expert 9 MUST survive in both layers (new index = 5)
+    for l in range(n_layers):
+        assert plan["layers"][l]["kept_ids"] == [0, 1, 2, 3, 4, 9]
+
+    p_opt = tmp_path / "strp_opt.bin"
+    pruner.write_strp_profile_from_plan(p_opt, plan, min_per_layer=0, rank_by="text_counts")
+    raw = p_opt.read_bytes()
+    pairs = [struct.unpack_from("<2H", raw, 24 + 4 * i) for i in range(n_layers * keep)]
+
+    # Top 5 global slots MUST ALL come from hot Layer 0 (text_counts 500..460), proving Zipf skew is preserved!
+    assert pairs[:5] == [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]
+    # Next 5 come from Layer 1 (text_counts 50..10)
+    assert pairs[5:10] == [(1, 0), (1, 1), (1, 2), (1, 3), (1, 4)]
+    # Pure vision experts (new_id == 5, text_counts == 0) MUST sit at the very bottom!
+    assert set(pairs[10:]) == {(0, 5), (1, 5)}
+
+    # Legacy composite ranking would have put vision expert (0,5) and (1,5) near the top — verify contrast
+    p_old = tmp_path / "strp_old.bin"
+    pruner.write_strp_profile_from_plan(p_old, plan, min_per_layer=2, rank_by="composite")
+    old_pairs = [struct.unpack_from("<2H", p_old.read_bytes(), 24 + 4 * i) for i in range(n_layers * keep)]
+    assert (0, 5) in old_pairs[:4] or (1, 5) in old_pairs[:4]
+
+    # Verify rebuild_strp_profile_from_manifest produces byte-identical output without repacking
+    stats_path = tmp_path / "stats.json"
+    manifest_path = tmp_path / "pruning_manifest.json"
+    stats_path.write_text(json.dumps(stats), encoding="utf-8")
+    manifest_path.write_text(json.dumps({
+        "keep_experts": keep,
+        "layers": [{"layer": l, "kept_ids": plan["layers"][l]["kept_ids"]} for l in range(n_layers)],
+    }), encoding="utf-8")
+    p_rebuilt = tmp_path / "strp_rebuilt.bin"
+    info = pruner.rebuild_strp_profile_from_manifest(
+        manifest_path, [stats_path], p_rebuilt, min_per_layer=0, rank_by="text_counts",
+    )
+    assert info["pairs"] == n_layers * keep
+    assert p_rebuilt.read_bytes() == raw
 
 
 def test_dump_router_stats_text_and_vision_and_prune_e2e(tmp_path: Path):

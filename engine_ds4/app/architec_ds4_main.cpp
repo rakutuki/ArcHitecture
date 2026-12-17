@@ -1343,7 +1343,7 @@ int main(int argc, char** argv) {
         else if (a == "--expert-profile") cfg.expert_profile_path = need("--expert-profile");
         else if (a == "--expert-profile-save") expert_profile_save = need("--expert-profile-save");
         else if (a == "--dump-router-stats") dump_router_stats_path = need("--dump-router-stats");
-        else if (a == "--dspark-gguf" || a == "--dspark") cfg.dspark_gguf_path = need(a.c_str());
+        else if (a == "--dspark-gguf" || a == "--dspark" || a == "--dspark-model") cfg.dspark_gguf_path = need(a.c_str());
         else if (a == "--dspark-draft-max") cfg.dspark_draft_max = (uint32_t) std::atoi(need("--dspark-draft-max").c_str());
         else if (a == "--dspark-p-min") cfg.dspark_p_min = (float) std::atof(need("--dspark-p-min").c_str());
         else if (a == "--no-dspark") force_no_dspark = true;
@@ -1352,6 +1352,10 @@ int main(int argc, char** argv) {
         else if (a == "--l2-gb") {
             const std::string v = need("--l2-gb");
             cfg.l2_budget_gb = (v == "auto" || v == "AUTO") ? 47.0 : std::atof(v.c_str());
+        }
+        else if (a == "--l2-pinned-gb") {
+            const std::string v = need("--l2-pinned-gb");
+            cfg.l2_pinned_budget_gb = (v == "auto" || v == "AUTO") ? -1.0 : std::atof(v.c_str());
         }
         else if (a == "--no-dual-queue-dma") cfg.enable_dual_queue_dma = false;
         else if (a == "--dual-queue-dma") cfg.enable_dual_queue_dma = (std::atoi(need("--dual-queue-dma").c_str()) != 0);
