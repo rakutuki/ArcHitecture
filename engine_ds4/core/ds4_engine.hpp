@@ -465,7 +465,7 @@ public:
                     const uint64_t pin_phys_res = eng_lru_b + (uint64_t) (3.5 * 1024.0 * 1024.0 * 1024.0);
                     const uint64_t pin_phys_cap = (avail > pin_phys_res) ? ((avail - pin_phys_res) / half_gib) * half_gib : 0ull;
                     const uint64_t avail_commit = (uint64_t) ms.ullAvailPageFile;
-                    const uint64_t pin_commit_res = l1_est_vram_bytes + eng_lru_b + (uint64_t) (4.0 * 1024.0 * 1024.0 * 1024.0);
+                    const uint64_t pin_commit_res = l1_est_vram_bytes + eng_lru_b + (uint64_t) (6.0 * 1024.0 * 1024.0 * 1024.0);
                     const uint64_t pin_commit_cap = (avail_commit > pin_commit_res)
                                                         ? ((avail_commit - pin_commit_res) / half_gib) * half_gib
                                                         : 0ull;
