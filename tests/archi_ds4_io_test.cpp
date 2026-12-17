@@ -11,6 +11,7 @@
 //   [6] Ds4ArenaSource pack v-DS4 parsing, 3-tier L1/L2/L3 layout, Stage 1 MEM_DECOMMIT yield (reader-safe) -> L3 fallback
 //   [7] Safe shutdown via CancelIoEx + full IOCP drain during active batch I/O
 //   [8] AD-492 ServeEvictionGuard<MockDs4Ops, Ds4ArenaSource> integration (Stage 1 relief + 0xE000004D breaker)
+//   [10] Phase XT-5 DualNvmeExpertReader::is_prefetch_ready non-blocking completion probe
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -598,6 +599,54 @@ static void test7_cancelioex_safe_shutdown() {
     free_aligned_slab(buf);
 }
 
+static void test10_is_prefetch_ready_nonblocking_probe() {
+    std::puts("[10] DualNvmeExpertReader::is_prefetch_ready non-blocking completion probe (XT-5 L3 pipeline)");
+    TempDirGuard tmp("t10");
+    SyntheticPack sp;
+    CHECK(create_synthetic_pack(tmp.dir, sp, 4, 32, 6144, 8192));
+
+    DualNvmeExpertReader r;
+    DualNvmeConfig cfg;
+    cfg.slab_slot_count = 8;
+    cfg.slab_slot_bytes = sp.stride_bytes;
+    std::string err;
+    CHECK(r.open(sp.primary_experts.string(), sp.mirror_experts.string(), err, cfg));
+    const DualNvmeExpertReader& cr = r;  // method must be callable on a const reader
+
+    // Ticket 0 and unknown tickets are never "ready".
+    CHECK(!cr.is_prefetch_ready(0));
+    CHECK(!cr.is_prefetch_ready(0xDEADBEEFull));
+
+    const size_t n = 8;
+    uint8_t* buf = static_cast<uint8_t*>(alloc_aligned_slab(n * sp.stride_bytes));
+    std::vector<ReadReq> reqs(n);
+    for (size_t i = 0; i < n; ++i) {
+        reqs[i] = ReadReq{i * sp.stride_bytes, sp.stride_bytes, buf + i * sp.stride_bytes, sp.blob_bytes, 0, (int32_t) i};
+    }
+    const uint64_t tid = r.submit_prefetch(reqs.data(), reqs.size());
+    CHECK(tid != 0);
+
+    // Poll without blocking until every read of the ticket has completed (bounded to 10 s).
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ready = false;
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10)) {
+        if (cr.is_prefetch_ready(tid)) { ready = true; break; }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    CHECK(ready);
+    // Probing never consumes the ticket: still ready, and await_prefetch returns immediately with exact bytes.
+    CHECK(cr.is_prefetch_ready(tid));
+    CHECK(r.await_prefetch(tid));
+    for (size_t i = 0; i < n; ++i) {
+        CHECK(std::memcmp(buf + i * sp.stride_bytes, sp.experts_data.data() + i * sp.stride_bytes, sp.blob_bytes) == 0);
+    }
+    // After await the ticket is retired.
+    CHECK(!cr.is_prefetch_ready(tid));
+
+    r.close();
+    free_aligned_slab(buf);
+}
+
 struct MockDs4Ops {
     static inline std::atomic<int> allocs{0};
     static inline std::atomic<int> touches{0};
@@ -798,10 +847,11 @@ int main() {
     test7_cancelioex_safe_shutdown();
     test8_eviction_guard_wiring();
     test9_engram_mxfp8_dual_format();
+    test10_is_prefetch_ready_nonblocking_probe();
     if (g_fail != 0) {
         std::printf("archi_ds4_io_test: %d FAILED\n", g_fail);
         return 1;
     }
-    std::puts("archi_ds4_io_test: all 9 test groups passed");
+    std::puts("archi_ds4_io_test: all 10 test groups passed");
     return 0;
 }

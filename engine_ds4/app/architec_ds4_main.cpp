@@ -1007,6 +1007,7 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"dspark_enabled\": " << (br.dspark_enabled ? "true" : "false") << ",\n"
       << "  \"dspark_draft_max\": " << br.dspark_draft_max << ",\n"
       << "  \"dspark_p_min\": " << br.dspark_p_min << ",\n"
+      << "  \"dspark_p_min_decay\": " << br.dspark_p_min_decay << ",\n"
       << "  \"prefill_ms\": " << br.prefill_ms << ",\n"
       << "  \"prefill_tok_s\": " << br.prefill_tok_s << ",\n"
       << "  \"decode_ms\": " << br.decode_ms << ",\n"
@@ -1346,6 +1347,7 @@ int main(int argc, char** argv) {
         else if (a == "--dspark-gguf" || a == "--dspark" || a == "--dspark-model") cfg.dspark_gguf_path = need(a.c_str());
         else if (a == "--dspark-draft-max") cfg.dspark_draft_max = (uint32_t) std::atoi(need("--dspark-draft-max").c_str());
         else if (a == "--dspark-p-min") cfg.dspark_p_min = (float) std::atof(need("--dspark-p-min").c_str());
+        else if (a == "--dspark-p-min-decay") cfg.dspark_p_min_decay = (float) std::atof(need("--dspark-p-min-decay").c_str());
         else if (a == "--no-dspark") force_no_dspark = true;
         else if (a == "--image-token-id") image_token_id = std::atoi(need("--image-token-id").c_str());
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need("--l1-slots").c_str());
@@ -1825,6 +1827,7 @@ int main(int argc, char** argv) {
                 br.dspark_enabled = use_dspark && eng.has_dspark();
                 br.dspark_draft_max = br.dspark_enabled ? cfg.dspark_draft_max : 0u;
                 br.dspark_p_min = br.dspark_enabled ? cfg.dspark_p_min : 0.0f;
+                br.dspark_p_min_decay = br.dspark_enabled ? cfg.dspark_p_min_decay : 1.0f;
                 br.prefill_ms = sres.prompt_ms;
                 br.prefill_tok_s = (sres.prompt_ms > 0.0) ? ((double) sres.prompt_tokens * 1000.0 / sres.prompt_ms) : 0.0;
                 const uint32_t timed_s = (sres.generated > 1) ? (uint32_t) (sres.generated - 1) : 1u;

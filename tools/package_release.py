@@ -32,11 +32,12 @@ FIXED_DATE = (2026, 12, 10, 0, 0, 0)
 REQUIRED_BINARIES = (
     "architec.exe", "architec-q4.exe", "architec-ds4.exe",
     "architec-vision.exe", "architec-ds4-vision.exe", "architec-launcher.exe", "architec-device.exe",
-    "architec-gguf.exe", "architec-dequant.exe", "architec-plan.exe",
+    "architec-gguf.exe", "architec-dequant.exe", "architec-plan.exe", "architec-ds4-quant.exe",
 )
 PE_CHECKED = (
     "architec.exe", "architec-q4.exe", "architec-ds4.exe",
     "architec-vision.exe", "architec-ds4-vision.exe", "architec-launcher.exe", "architec-device.exe",
+    "architec-ds4-quant.exe",
 )
 BUNDLE_FILES = (
     "own/weights/b70_pack_converter.py", "own/weights/__init__.py",
@@ -154,11 +155,12 @@ def collect_bundle(repo: pathlib.Path, build_dir: pathlib.Path) -> tuple[dict[st
         pe_imports[b] = imps
         vision = "vision" in b.lower()
         launcher = "launcher" in b.lower()
+        ds4_quant = "ds4-quant" in b.lower()  # pure-CPU MIT quantizer: no GPU runtime DLLs allowed
         for dll in imps:
             low = dll.lower()
             if any(bad in low for bad in azd.FORBIDDEN_PE_DLL_SUBSTR):
                 raise ReleaseError(f"{b} imports forbidden external DLL: {dll}")
-            if (vision or launcher) and any(bad in low for bad in azd.FORBIDDEN_VISION_GPU_SUBSTR):
+            if (vision or launcher or ds4_quant) and any(bad in low for bad in azd.FORBIDDEN_VISION_GPU_SUBSTR):
                 raise ReleaseError(f"{b} imports forbidden GPU DLL: {dll}")
 
     bj = build_dir / "BUILD.json"

@@ -7,6 +7,7 @@ Converts the 9 large MXFP4 (GGML_TYPE_MXFP4 = 39) routed expert tensors in a DSp
 (`blk.{0,1,2}.ffn_{gate,up,down}_exps.weight`, ~6.72 GiB) into:
   - `IQ2_XXS` (GGML_TYPE_IQ2_XXS = 16, ~3.26 GiB -> saves ~3.46 GiB VRAM)
   - `IQ1_S`   (GGML_TYPE_IQ1_S   = 19, ~2.47 GiB -> saves ~4.25 GiB VRAM)
+  - `IQ2_S`   (GGML_TYPE_IQ2_S   = 22, 2.5625 bpw, 82 B / 256 elems)
 while copying ALL remaining 69 sensitive non-expert tensors (Attention, `fc.weight`,
 `markov_w1/w2`, `conf_proj`, Shared Expert, mHC, norms, biases; ~0.71 GiB) and every GGUF KV
 metadata entry byte-for-byte intact!
@@ -31,6 +32,7 @@ GGUF_MAGIC = 0x46554747
 GGML_TYPE_MXFP4 = 39
 GGML_TYPE_IQ2_XXS = 16
 GGML_TYPE_IQ1_S = 19
+GGML_TYPE_IQ2_S = 22
 
 _TYPE_GEOM: dict[int, tuple[int, int]] = {
     0: (1, 4),      # F32
@@ -226,8 +228,10 @@ def quantize_dspark_gguf(
         dst_type_id = GGML_TYPE_IQ2_XXS
     elif t_norm == "IQ1_S":
         dst_type_id = GGML_TYPE_IQ1_S
+    elif t_norm == "IQ2_S":
+        dst_type_id = GGML_TYPE_IQ2_S
     else:
-        raise ValueError(f"Unsupported dst_type={dst_type_name!r}; expected IQ2_XXS or IQ1_S")
+        raise ValueError(f"Unsupported dst_type={dst_type_name!r}; expected IQ2_XXS, IQ1_S or IQ2_S")
 
     if src_gguf.resolve() == dst_gguf.resolve():
         raise ValueError("dst_gguf must differ from src_gguf (non-destructive rule)")
@@ -425,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Offline DSpark routed-expert quantizer (MXFP4 -> IQ2_XXS / IQ1_S)")
     ap.add_argument("--src", required=True, help="Source DSpark GGUF path (MXFP4 routed experts)")
     ap.add_argument("--dst", required=True, help="Destination compact DSpark GGUF path")
-    ap.add_argument("--dst-type", choices=["IQ2_XXS", "IQ1_S"], default="IQ2_XXS",
+    ap.add_argument("--dst-type", choices=["IQ2_XXS", "IQ1_S", "IQ2_S"], default="IQ2_XXS",
                     help="Target quantization type for routed experts (default: IQ2_XXS)")
     ap.add_argument("--quant-exe", default=None, help="Path to architec-ds4-quant executable")
     ap.add_argument("--threads", type=int, default=0, help="Worker thread count (0 = auto)")

@@ -1015,6 +1015,27 @@ def test_download_progress_lines(tmp_path, monkeypatch, tty):
     assert lines[-1] == "[DL 100%] done: y.gguf"
 
 
+def test_package_requires_ds4_quant_pure_cpu_tool():
+    assert "architec-ds4-quant.exe" in pr.REQUIRED_BINARIES
+    assert "architec-ds4-quant.exe" in pr.PE_CHECKED
+
+
+def test_collect_bundle_rejects_gpu_dll_in_ds4_quant(tmp_path, monkeypatch):
+    repo_root = Path(__file__).resolve().parents[1]
+    build = tmp_path / "build"
+    build.mkdir()
+    for exe in pr.REQUIRED_BINARIES:
+        (build / exe).write_bytes(b"MZ" + b"\x00" * 64)
+    (build / "BUILD.json").write_text('{"version":"v1.12.0-test"}\n', encoding="utf-8")
+
+    def _imports(p):
+        return ["KERNEL32.dll", "sycl8.dll"] if "ds4-quant" in Path(p).name else ["KERNEL32.dll"]
+
+    monkeypatch.setattr(pr.azd, "parse_pe_imports", _imports)
+    with pytest.raises(pr.ReleaseError, match="architec-ds4-quant.exe imports forbidden GPU DLL"):
+        pr.collect_bundle(repo_root, build)
+
+
 def test_package_requires_q4_engine_and_rejects_gguf(tmp_path, monkeypatch, capsys):
     assert "architec-q4.exe" in pr.REQUIRED_BINARIES
     assert "architec-q4.exe" in pr.PE_CHECKED

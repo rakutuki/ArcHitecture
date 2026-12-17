@@ -4,7 +4,7 @@
 //
 // engine_ds4/app/architec_ds4_quant.cpp - Phase XT-4 Step 2:
 //   Pure-MIT, zero-dependency, multi-threaded CPU quantizer converting MXFP4 (GGML_TYPE_MXFP4 = 39)
-//   DSpark routed expert tensors into GGML_TYPE_IQ2_XXS (16) or GGML_TYPE_IQ1_S (19) using the exact
+//   DSpark routed expert tensors into GGML_TYPE_IQ2_XXS (16), GGML_TYPE_IQ1_S (19) or GGML_TYPE_IQ2_S (22) using the exact
 //   GGUF codebook tables in `own/kernels/iq_ggml_grids_mit.hpp`.
 //
 // Compiled with generic x86-64-v3 flags (0 AVX-512 instructions, 0 SYCL dependency).
@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -165,6 +166,35 @@ struct Iq1STables {
     }
 };
 
+// IQ2_S (type 22, 2.5625 bpw): 1024-entry grid (10-bit index), free 8-bit signs per 8-vector, 4-bit scale per 16 elems.
+// SoA grid layout lets one 8-vector's dot products against ALL 1024 grid points be computed in a single vectorised sweep.
+struct Iq2STables {
+    alignas(32) float g_soa[8][1024];
+    alignas(32) float norm2[1024];
+    float grid_rms;
+
+    Iq2STables() {
+        double tot = 0.0;
+        for (int i = 0; i < 1024; ++i) {
+            const uint64_t word = iq2s_grid[i];
+            float n2 = 0.0f;
+            for (int j = 0; j < 8; ++j) {
+                const float v = (float) (uint8_t) ((word >> (8 * j)) & 0xFFu);
+                g_soa[j][i] = v;
+                n2 += v * v;
+            }
+            norm2[i] = n2;
+            tot += (double) n2;
+        }
+        grid_rms = (float) std::sqrt(tot / (1024.0 * 8.0));
+    }
+};
+
+// Per-thread scratch: cached dots[1024] for each of the 32 eight-element vectors of a 256-element block.
+struct Iq2SScratch {
+    alignas(32) float dots[32][1024];
+};
+
 // ---- Exact CPU dequantizers matching `own/kernels/iq_dequant_b70.hpp` 1:1 (for self-test & SNR audit) ----------
 
 inline void dequant_block_iq2_xxs_ref(const block_iq2_xxs& blk, float out[QK_K]) noexcept {
@@ -201,6 +231,25 @@ inline void dequant_block_iq1_s_ref(const block_iq1_s& blk, float out[QK_K]) noe
             for (int j = 0; j < 4; ++j) {
                 y[j] = d * ((float) (int8_t) ((g0 >> (8 * j)) & 0xFFu) + delta);
                 y[j + 4] = d * ((float) (int8_t) ((g1 >> (8 * j)) & 0xFFu) + delta);
+            }
+        }
+    }
+}
+
+inline void dequant_block_iq2_s_ref(const block_iq2_s& blk, float out[QK_K]) noexcept {
+    // 1:1 with `dq_iq2_s` in own/kernels/iq_dequant_b70.hpp.
+    const float d_base = fp16_to_fp32(blk.d);
+    for (int ib = 0; ib < 8; ++ib) {
+        for (int il = 0; il < 4; ++il) {
+            const uint32_t idx = (uint32_t) blk.qs[4 * ib + il] | (((uint32_t) blk.qh[ib] << (8 - 2 * il)) & 0x300u);
+            const uint64_t grid = iq2s_grid[idx];
+            const uint32_t s4 = ((uint32_t) blk.scales[ib] >> (4 * (il / 2))) & 0xFu;
+            const float d = d_base * (0.5f + (float) s4) * 0.25f;
+            const uint32_t signs = blk.qs[QK_K / 8 + 4 * ib + il];
+            float* y = out + 32 * ib + 8 * il;
+            for (int j = 0; j < 8; ++j) {
+                const float gval = (float) (uint8_t) ((grid >> (8 * j)) & 0xFFu);
+                y[j] = d * gval * ((signs & (1u << j)) ? -1.0f : 1.0f);
             }
         }
     }
@@ -549,11 +598,150 @@ inline void quantize_block_iq1_s(const float x[QK_K], block_iq1_s& out, const Iq
     }
 }
 
+// ---- IQ2_S L2-optimal block quantizer (cached dots[1024], 3 passes) ---------------------------------------------------
+//   Error for a fixed scale d_sub and sign-matched |v|:  ||v||^2 - (2*d_sub*dot_i - d_sub^2*||g_i||^2)
+//   -> maximise obj_i = 2*d_sub*dots[i] - d_sub^2*norm2[i]  over all 1024 grid points (signs are free: sign(v)).
+
+inline void iq2s_dots(const float a[8], const Iq2STables& t, float* __restrict dots) noexcept {
+    const float* __restrict g0 = t.g_soa[0];
+    const float* __restrict g1 = t.g_soa[1];
+    const float* __restrict g2 = t.g_soa[2];
+    const float* __restrict g3 = t.g_soa[3];
+    const float* __restrict g4 = t.g_soa[4];
+    const float* __restrict g5 = t.g_soa[5];
+    const float* __restrict g6 = t.g_soa[6];
+    const float* __restrict g7 = t.g_soa[7];
+    for (int i = 0; i < 1024; ++i) {
+        dots[i] = a[0] * g0[i] + a[1] * g1[i] + a[2] * g2[i] + a[3] * g3[i] +
+                  a[4] * g4[i] + a[5] * g5[i] + a[6] * g6[i] + a[7] * g7[i];
+    }
+}
+
+// Deterministic argmax (8 lanes, strict '>' per lane, ties -> smaller index).
+inline float iq2s_argmax(const float* dots, const float* n2, float two_d, float d2, int& best_i) noexcept {
+    float bv[8];
+    int bi[8];
+    for (int k = 0; k < 8; ++k) { bv[k] = -1e38f; bi[k] = k; }
+    for (int i = 0; i < 1024; i += 8) {
+        for (int k = 0; k < 8; ++k) {
+            const float o = two_d * dots[i + k] - d2 * n2[i + k];
+            if (o > bv[k]) { bv[k] = o; bi[k] = i + k; }
+        }
+    }
+    float v = bv[0];
+    int ix = bi[0];
+    for (int k = 1; k < 8; ++k) {
+        if (bv[k] > v || (bv[k] == v && bi[k] < ix)) { v = bv[k]; ix = bi[k]; }
+    }
+    best_i = ix;
+    return v;
+}
+
+inline void quantize_block_iq2_s(const float x[QK_K], block_iq2_s& out, const Iq2STables& tbl,
+                                 Iq2SScratch& sc) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    uint8_t sgn[32];
+    float half_sum2[16];
+    float total2 = 0.0f;
+    for (int hh = 0; hh < 16; ++hh) half_sum2[hh] = 0.0f;
+    for (int v = 0; v < 32; ++v) {
+        const float* xv = x + 8 * v;
+        float a[8];
+        uint32_t s = 0u;
+        float s2 = 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            if (xv[j] < 0.0f) { s |= (1u << j); a[j] = -xv[j]; } else { a[j] = xv[j]; }
+            s2 += xv[j] * xv[j];
+        }
+        sgn[v] = (uint8_t) s;
+        half_sum2[v / 2] += s2;
+        total2 += s2;
+        iq2s_dots(a, tbl, sc.dots[v]);
+    }
+    if (!(total2 > 1e-30f)) return;  // all-zero block: d = 0, everything dequantizes to 0
+
+    // Pass 1: per 16-element half-subblock initial scale + 3 closed-form refinement iterations.
+    float hs[16];
+    int hidx[16][2];
+    float max_s = 0.0f;
+    for (int hh = 0; hh < 16; ++hh) {
+        hidx[hh][0] = hidx[hh][1] = 0;
+        const float rms = std::sqrt(half_sum2[hh] * (1.0f / 16.0f));
+        if (rms <= 1e-30f) { hs[hh] = 0.0f; continue; }
+        float s = rms / tbl.grid_rms;
+        for (int it = 0; it < 3; ++it) {
+            float sd = 0.0f, sn = 0.0f;
+            for (int k = 0; k < 2; ++k) {
+                int bi = 0;
+                iq2s_argmax(sc.dots[2 * hh + k], tbl.norm2, 2.0f * s, s * s, bi);
+                hidx[hh][k] = bi;
+                sd += sc.dots[2 * hh + k][bi];
+                sn += tbl.norm2[bi];
+            }
+            if (sd > 0.0f && sn > 0.0f) s = sd / sn;
+        }
+        hs[hh] = s;
+        if (s > max_s) max_s = s;
+    }
+    if (!(max_s > 0.0f)) return;
+
+    // Pass 2: choose the FP16-representable super-block scale d (d_sub = d * (0.5 + s4) * 0.25, s4 in 0..15).
+    const float d_init = max_s * 4.0f / 15.5f;
+    constexpr float kMult[9] = {0.80f, 0.86f, 0.92f, 0.96f, 1.00f, 1.04f, 1.09f, 1.15f, 1.22f};
+    float best_d = fp16_to_fp32(fp32_to_fp16(d_init));
+    float best_obj = -1e38f;
+    for (float m : kMult) {
+        const float d = fp16_to_fp32(fp32_to_fp16(d_init * m));
+        if (!(d > 0.0f)) continue;
+        float obj = 0.0f;
+        for (int hh = 0; hh < 16; ++hh) {
+            if (!(hs[hh] > 0.0f)) continue;
+            int s4 = (int) (4.0f * hs[hh] / d);
+            s4 = s4 < 0 ? 0 : (s4 > 15 ? 15 : s4);
+            const float d_sub = d * (0.5f + (float) s4) * 0.25f;
+            for (int k = 0; k < 2; ++k) {
+                const int bi = hidx[hh][k];
+                obj += 2.0f * d_sub * sc.dots[2 * hh + k][bi] - d_sub * d_sub * tbl.norm2[bi];
+            }
+        }
+        if (obj > best_obj) { best_obj = obj; best_d = d; }
+    }
+    if (!(best_d > 0.0f)) return;
+
+    // Pass 3: under the quantized d, exhaustive s4 in 0..15 with exact optimal grid re-selection per vector.
+    out.d = fp32_to_fp16(best_d);
+    for (int hh = 0; hh < 16; ++hh) {
+        float h_best = -1e38f;
+        int h_s4 = 0;
+        int h_idx[2] = {0, 0};
+        for (int s4 = 0; s4 < 16; ++s4) {
+            const float d_sub = best_d * (0.5f + (float) s4) * 0.25f;
+            const float two_d = 2.0f * d_sub, d2 = d_sub * d_sub;
+            int i0 = 0, i1 = 0;
+            const float o = iq2s_argmax(sc.dots[2 * hh], tbl.norm2, two_d, d2, i0) +
+                            iq2s_argmax(sc.dots[2 * hh + 1], tbl.norm2, two_d, d2, i1);
+            if (o > h_best) { h_best = o; h_s4 = s4; h_idx[0] = i0; h_idx[1] = i1; }
+        }
+        const int ib = hh / 2, half = hh % 2;
+        out.scales[ib] = (uint8_t) (out.scales[ib] | (h_s4 << (4 * half)));
+        for (int k = 0; k < 2; ++k) {
+            const int il = 2 * half + k;
+            const uint32_t idx = (uint32_t) h_idx[k];
+            out.qs[4 * ib + il] = (uint8_t) (idx & 0xFFu);
+            out.qh[ib] = (uint8_t) (out.qh[ib] | (((idx >> 8) & 3u) << (2 * il)));
+            out.qs[QK_K / 8 + 4 * ib + il] = sgn[4 * ib + il];
+        }
+    }
+}
+
 // ---- Self-test: verify exact roundtrip SNR & bit layout against `dq_iq2_xxs` / `dq_iq1_s` -----------------------
 
 int run_selftest() {
     const Iq2XxsTables tbl2{};
     const Iq1STables tbl1{};
+    const auto tbl2s_p = std::make_unique<Iq2STables>();
+    const Iq2STables& tbl2s = *tbl2s_p;
+    const auto sc2s = std::make_unique<Iq2SScratch>();
 
     constexpr uint32_t kRows = 32;
     constexpr uint32_t kCols = 512;  // 2 blocks of 256 per row
@@ -599,6 +787,19 @@ int run_selftest() {
                         return false;
                     }
                 }
+            } else if (dst_type == 22) {
+                std::vector<block_iq2_s> qrow(nblk);
+                for (size_t b = 0; b < nblk; ++b) quantize_block_iq2_s(row + b * QK_K, qrow[b], tbl2s, *sc2s);
+                for (size_t b = 0; b < nblk; ++b) dequant_block_iq2_s_ref(qrow[b], dec.data() + b * QK_K);
+                std::vector<float> dec_traits(kCols);
+                own::cpu::traits::to_float(22, qrow.data(), dec_traits.data(), (int64_t) kCols);
+                for (uint32_t c = 0; c < kCols; ++c) {
+                    if (std::fabs(dec[c] - dec_traits[c]) > 1e-6f) {
+                        std::fprintf(stderr, "FAIL: %s ref vs traits mismatch at c=%u (%g vs %g)\n",
+                                     name, c, dec[c], dec_traits[c]);
+                        return false;
+                    }
+                }
             } else {
                 std::vector<block_iq1_s> qrow(nblk);
                 for (size_t b = 0; b < nblk; ++b) quantize_block_iq1_s(row + b * QK_K, qrow[b], tbl1);
@@ -633,6 +834,7 @@ int run_selftest() {
 
     if (!eval_type(16, "IQ2_XXS", 0.94)) return 1;
     if (!eval_type(19, "IQ1_S", 0.89)) return 1;
+    if (!eval_type(22, "IQ2_S", 0.96)) return 1;
     std::printf("[ds4-quant-selftest] PASS\n");
     return 0;
 }
@@ -682,8 +884,9 @@ int main(int argc, char** argv) {
     int32_t dst_type = 0;
     if (dst_type_str == "IQ2_XXS" || dst_type_str == "iq2_xxs" || dst_type_str == "16") dst_type = 16;
     else if (dst_type_str == "IQ1_S" || dst_type_str == "iq1_s" || dst_type_str == "19") dst_type = 19;
+    else if (dst_type_str == "IQ2_S" || dst_type_str == "iq2_s" || dst_type_str == "22") dst_type = 22;
     else {
-        std::fprintf(stderr, "Unsupported --dst-type '%s' (expected IQ2_XXS or IQ1_S)\n", dst_type_str.c_str());
+        std::fprintf(stderr, "Unsupported --dst-type '%s' (expected IQ2_XXS, IQ1_S or IQ2_S)\n", dst_type_str.c_str());
         return 2;
     }
     if (in_path.empty() || out_path.empty() || n_rows == 0 || k_cols == 0 || (k_cols % QK_K) != 0) {
@@ -694,11 +897,15 @@ int main(int argc, char** argv) {
     const int n_threads = (threads > 0) ? threads : (int) (std::max)(1u, std::thread::hardware_concurrency());
     const size_t src_rb = mxfp4_row_bytes(k_cols);
     const size_t nblk = k_cols / QK_K;
-    const size_t dst_rb = (dst_type == 16) ? (nblk * sizeof(block_iq2_xxs)) : (nblk * sizeof(block_iq1_s));
+    const size_t dst_rb = (dst_type == 16) ? (nblk * sizeof(block_iq2_xxs))
+                        : (dst_type == 22) ? (nblk * sizeof(block_iq2_s))
+                                           : (nblk * sizeof(block_iq1_s));
 
     std::unique_ptr<Iq2XxsTables> tbl2;
     std::unique_ptr<Iq1STables> tbl1;
+    std::unique_ptr<Iq2STables> tbl2s;
     if (dst_type == 16) tbl2 = std::make_unique<Iq2XxsTables>();
+    else if (dst_type == 22) tbl2s = std::make_unique<Iq2STables>();
     else tbl1 = std::make_unique<Iq1STables>();
 
     std::ifstream fin(in_path, std::ios::binary);
@@ -751,6 +958,8 @@ int main(int argc, char** argv) {
             pool.emplace_back([&, ti, r0, r1]() {
                 std::vector<float> frow(k_cols);
                 std::vector<float> dec(k_cols);
+                std::unique_ptr<Iq2SScratch> sc2s;
+                if (dst_type == 22) sc2s = std::make_unique<Iq2SScratch>();
                 double ld = 0.0, la = 0.0, lb = 0.0, le = 0.0;
                 for (uint64_t r = r0; r < r1; ++r) {
                     const uint8_t* sptr = in_buf.data() + (size_t) r * src_rb;
@@ -765,6 +974,16 @@ int main(int argc, char** argv) {
                         if (sample_snr) {
                             for (size_t b = 0; b < nblk; ++b) {
                                 dequant_block_iq2_xxs_ref(qblk[b], dec.data() + b * QK_K);
+                            }
+                        }
+                    } else if (dst_type == 22) {
+                        auto* qblk = reinterpret_cast<block_iq2_s*>(dptr);
+                        for (size_t b = 0; b < nblk; ++b) {
+                            quantize_block_iq2_s(frow.data() + b * QK_K, qblk[b], *tbl2s, *sc2s);
+                        }
+                        if (sample_snr) {
+                            for (size_t b = 0; b < nblk; ++b) {
+                                dequant_block_iq2_s_ref(qblk[b], dec.data() + b * QK_K);
                             }
                         }
                     } else {

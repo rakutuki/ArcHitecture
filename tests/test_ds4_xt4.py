@@ -6,6 +6,8 @@
      (D=256, d_ff=256 -> exercises real Xe2 `launch_batched_experts_f32` path!) to IQ2_XXS (16) and IQ1_S (19),
      verifying byte-exact non-expert tensor preservation, cosine similarity, and live `archi_mxfp4_test --dspark-verify`
      / `architec-ds4 --dspark-model` execution.
+  1b. Phase XT-5: IQ2_S (type 22) drafter, `--dspark-draft-max 5 --dspark-p-min 0.0` (+ `--dspark-p-min-decay`) and
+     multi-bank L3 NVMe/H2D pipeline temp=0.0 0-ULP parity (dual-queue vs legacy single-queue).
   2. Step 3 Direct Pinned Host USM L2 zero-copy DMA (`--l2-pinned-gb auto`) vs legacy RO-map (`--l2-pinned-gb 0`)
      strict 100.0% deterministic token-ID parity on `architec-ds4.exe` (temp=0.0).
 """
@@ -263,6 +265,132 @@ def test_dspark_quantize_iq2xxs_and_iq1s_and_batched_kernel_e2e(tmp_path: Path):
         assert "exact=PASS" in r.stdout or "exact=YES" in r.stdout or "first_mismatch=-1" in r.stdout, (
             f"Expected exact lossless DSpark match for {dtype_name}, got:\n{r.stdout}\n{r.stderr}"
         )
+
+
+@pytest.fixture(scope="module")
+def iq2s_drafter(tmp_path_factory):
+    """Phase XT-5: synthetic MXFP4 DSpark GGUF -> IQ2_S (type 22, 2.5625 bpw) + a synthetic target pack."""
+    qexe = sycl_e2e._find_bin("architec-ds4-quant")
+    ds4_exe = sycl_e2e._find_bin("architec-ds4")
+    if qexe is None or ds4_exe is None:
+        pytest.skip("architec-ds4-quant or architec-ds4 not built")
+    root = tmp_path_factory.mktemp("xt5_iq2s")
+    src = root / "dspark_mxfp4.gguf"
+    info = _build_synthetic_dspark_gguf_256(src)
+    dst = root / "dspark_iq2_s.gguf"
+    summary = dq.quantize_dspark_gguf(
+        src, dst, dst_type_name="IQ2_S", quant_exe=qexe, min_free_gib=0.01, verbose=False)
+    pack = root / "pack"
+    pack.mkdir()
+    mirror = root / "mirror.bin"
+    toks = sycl_e2e._build_synthetic_pack(pack, mirror)
+    tok_file = root / "prompt.txt"
+    tok_file.write_text(" ".join(map(str, toks[:20])), encoding="utf-8")
+    return {
+        "exe": ds4_exe, "src": src, "dst": dst, "summary": summary, "info": info,
+        "pack": pack, "mirror": mirror, "tok_file": tok_file, "env": sycl_e2e._run_env(),
+    }
+
+
+def _run_ds4(d: dict, extra: list[str], timeout: int = 240) -> subprocess.CompletedProcess:
+    cmd = [
+        str(d["exe"]), "--pack-dir", str(d["pack"]), "--mirror-experts", str(d["mirror"]),
+        "--dspark-model", str(d["dst"]), "--max-ctx", "256", *extra,
+    ]
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          env=d["env"], timeout=timeout)
+
+
+def _assert_lossless(r: subprocess.CompletedProcess, label: str) -> None:
+    assert r.returncode == 0, f"{label} failed:\n{r.stdout}\n{r.stderr}"
+    assert "exact=PASS" in r.stdout or "first_mismatch=-1" in r.stdout, f"{label}: not lossless:\n{r.stdout}\n{r.stderr}"
+
+
+def test_dspark_quantize_iq2s_and_run_e2e(iq2s_drafter):
+    """IQ2_S (GGML type 22): 9 routed-expert tensors quantized (cos >= 0.95), the other tensors byte-exact,
+    `dq_iq2_s`-compatible layout (82 B / 256 elems) and `architec-ds4 --dspark-model` runs lossless on it."""
+    d = iq2s_drafter
+    s = d["summary"]
+    assert s["quantized_tensors"] == 9
+    assert s["copied_tensors"] == d["info"]["n_tensors"] - 9
+    assert s["saved_bytes"] > 0
+    assert s["min_cos_sim"] >= 0.95, f"IQ2_S min_cos={s['min_cos_sim']}"
+
+    src_meta = dq.parse_gguf_raw(d["src"])
+    dst_meta = dq.parse_gguf_raw(d["dst"])
+    src_by = {t["name"]: t for t in src_meta["tensors"]}
+    dst_by = {t["name"]: t for t in dst_meta["tensors"]}
+    assert dq.GGML_TYPE_IQ2_S == 22
+    with d["src"].open("rb") as sf, d["dst"].open("rb") as df:
+        for name, st in src_by.items():
+            dt = dst_by[name]
+            if dq.is_target_routed_expert_tensor(name, st["type"]):
+                assert dt["type"] == 22
+                n_el = 1
+                for x in st["dims"]:
+                    n_el *= x
+                assert dt["nbytes"] == n_el // 256 * 82
+            else:
+                assert dt["type"] == st["type"] and dt["nbytes"] == st["nbytes"]
+                sf.seek(st["abs_off"])
+                df.seek(dt["abs_off"])
+                assert sf.read(st["nbytes"]) == df.read(dt["nbytes"]), f"Non-expert tensor altered: {name}"
+
+    r = _run_ds4(d, ["--dspark-draft-max", "4", "--l1-slots", "8", "--l2-gb", "0.02",
+                     "--verify-dspark-lossless", str(d["tok_file"]), "--decode-steps", "8"])
+    _assert_lossless(r, "IQ2_S drafter (draft-max 4)")
+
+
+def test_dspark_draft_max5_pmin0_and_decay_cli(iq2s_drafter):
+    """`--dspark-draft-max 5 --dspark-p-min 0.0` (verify window tc=6) must stay exactly lossless; the new
+    `--dspark-p-min-decay` flag is accepted (decay 1.0 == legacy constant threshold) and stays lossless too."""
+    d = iq2s_drafter
+    base = ["--l1-slots", "8", "--l2-gb", "0.02", "--verify-dspark-lossless", str(d["tok_file"]), "--decode-steps", "12"]
+    _assert_lossless(_run_ds4(d, ["--dspark-draft-max", "5", "--dspark-p-min", "0.0", *base]), "draft-max 5 p-min 0")
+    _assert_lossless(_run_ds4(d, ["--dspark-draft-max", "5", "--dspark-p-min", "0.35",
+                                  "--dspark-p-min-decay", "0.8", *base]), "draft-max 5 p-min 0.35 decay 0.8")
+
+    # bench JSON reports the sweepable knobs back.
+    out = d["pack"].parent / "bench_knobs.json"
+    r = _run_ds4(d, ["--l1-slots", "8", "--l2-gb", "0.02", "--bench-decode", str(d["tok_file"]), "--decode-steps", "12",
+                     "--dspark-draft-max", "5", "--dspark-p-min", "0.0", "--dspark-p-min-decay", "0.9",
+                     "--out-json", str(out)])
+    assert r.returncode == 0, r.stderr[-1000:]
+    j = json.loads(out.read_text(encoding="utf-8"))
+    assert j["dspark_draft_max"] == 5
+    assert j["dspark_p_min"] == 0.0
+    assert j["dspark_p_min_decay"] == pytest.approx(0.9)
+
+
+def test_multi_l3_bank_pipeline_temp0_bit_exact(iq2s_drafter):
+    """Phase XT-5 L3 pipeline (NVMe ring x2 + H2D stage ring x2): all experts in L3 (`--l1-slots 1 --l2-gb 0`) and a
+    6-token verify window (draft-max 5) make L3 span >= 2 banks of 8 experts per layer. The dual-queue pipeline must
+    emit exactly the same temp=0.0 token IDs as the legacy single-queue path (0-ULP deterministic add order)."""
+    d = iq2s_drafter
+    outs = {}
+    for name, flag in (("dq1", ["--dual-queue-dma", "1"]), ("dq0", ["--no-dual-queue-dma"])):
+        out = d["pack"].parent / f"l3_{name}.json"
+        r = _run_ds4(d, ["--l1-slots", "1", "--l2-gb", "0", "--bench-decode", str(d["tok_file"]),
+                         "--decode-steps", "24", "--dspark-draft-max", "5", "--dspark-p-min", "0.0",
+                         "--out-json", str(out), *flag])
+        assert r.returncode == 0, f"{name} failed:\n{r.stdout[-800:]}\n{r.stderr[-800:]}"
+        outs[name] = json.loads(out.read_text(encoding="utf-8"))
+    on, off = outs["dq1"], outs["dq0"]
+    assert on["dual_queue_dma"] is True and off["dual_queue_dma"] is False
+    assert on["l3_hits"] > 0
+    n_layers = 6
+    assert on["dspark_rounds"] > 0
+    assert on["dma_h2d_banks"] > n_layers * on["dspark_rounds"], "expected > 1 L3 bank per layer-round"
+    assert len(on["generated_tokens"]) >= 24
+    assert on["generated_tokens"] == off["generated_tokens"]
+    assert on["dma_h2d_banks"] == off["dma_h2d_banks"]
+    # Same pipeline, second run: deterministic.
+    out2 = d["pack"].parent / "l3_dq1_again.json"
+    r = _run_ds4(d, ["--l1-slots", "1", "--l2-gb", "0", "--bench-decode", str(d["tok_file"]), "--decode-steps", "24",
+                     "--dspark-draft-max", "5", "--dspark-p-min", "0.0", "--out-json", str(out2),
+                     "--dual-queue-dma", "1"])
+    assert r.returncode == 0
+    assert json.loads(out2.read_text(encoding="utf-8"))["generated_tokens"] == on["generated_tokens"]
 
 
 def test_direct_pinned_usm_l2_zero_copy_bit_exact(tmp_path: Path):

@@ -493,6 +493,15 @@ public:
         return ticket_id;
     }
 
+    /// Phase XT-5: non-blocking completion probe. True iff the ticket exists and every read of it has finished
+    /// (a following `await_prefetch(ticket_id)` then returns without sleeping). Never consumes the ticket.
+    bool is_prefetch_ready(uint64_t ticket_id) const {
+        if (ticket_id == 0) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = tickets_.find(ticket_id);
+        return (it != tickets_.end() && it->second.remaining == 0);
+    }
+
     bool await_prefetch(uint64_t ticket_id, uint32_t timeout_ms = 30000, IoStats* stats = nullptr) {
         if (ticket_id == 0) return false;
         std::unique_lock<std::mutex> lk(mu_);
@@ -877,7 +886,7 @@ private:
     std::atomic<uint64_t> total_engram_gated_{0};
     std::atomic<bool> stop_{false};
 
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::condition_variable cv_sched_;
     std::condition_variable cv_done_;
     std::deque<PendingItem> pending_queue_;

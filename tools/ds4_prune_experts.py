@@ -207,6 +207,98 @@ def merge_router_stats(paths: list[Path]) -> dict:
     return merged
 
 
+def merge_domain_balanced_router_stats(domain_specs: list[tuple[str, float, list[Path]]]) -> dict:
+    """Merge per-domain router stats into a token-count-balanced profile (Phase XT-5).
+
+    `domain_specs` is a list of `(name, weight, paths)`. For each domain `d` the stats files are merged with
+    `merge_router_stats`, `tok_d = max(1, text_tokens_d)`, and `weight` is checked positive and normalised to sum 1.
+    For every layer `l` and expert `e`:
+        balanced_freq[l][e] = sum_d norm_w_d * count_d[l][e] / tok_d
+        balanced_wsum[l][e] = sum_d norm_w_d * wsum_d[l][e]  / tok_d
+    so a domain with 10x more tokens does not drown a minority domain's hot experts.
+
+    Returns a merged-stats-shaped dict (plain summed `text_counts`/`text_wsum`/`vis_*` for compatibility) plus
+    per-layer `balanced_freq` / `balanced_wsum` and `domains`: [{name, weight, text_tokens, layers_text_counts}].
+    """
+    if not domain_specs:
+        raise ValueError("At least one domain spec is required")
+    names = [str(s[0]) for s in domain_specs]
+    if len(set(names)) != len(names):
+        raise ValueError(f"Duplicate domain names: {names}")
+    weights = [float(s[1]) for s in domain_specs]
+    if any((not math.isfinite(w)) or w <= 0.0 for w in weights):
+        raise ValueError(f"Domain weights must be positive finite numbers: {weights}")
+    wsum_all = sum(weights)
+    norm_w = [w / wsum_all for w in weights]
+
+    per_domain = [merge_router_stats([Path(p) for p in s[2]]) for s in domain_specs]
+    nl = int(per_domain[0]["n_layers"])
+    ne = int(per_domain[0]["n_expert"])
+    for name, st in zip(names, per_domain):
+        if int(st["n_layers"]) != nl or int(st["n_expert"]) != ne:
+            raise ValueError(
+                f"Domain {name!r} stats shape ({st['n_layers']},{st['n_expert']}) != ({nl},{ne})")
+
+    toks = [max(1, int(st["text_tokens"])) for st in per_domain]
+    layers: list[dict] = []
+    for l in range(nl):
+        bf = [0.0] * ne
+        bw = [0.0] * ne
+        tc = [0] * ne
+        tw = [0.0] * ne
+        vc = [0] * ne
+        vw = [0.0] * ne
+        for d, st in enumerate(per_domain):
+            lo = st["layers"][l]
+            scale = norm_w[d] / toks[d]
+            for e in range(ne):
+                c = int(lo["text_counts"][e])
+                w = float(lo["text_wsum"][e])
+                bf[e] += scale * c
+                bw[e] += scale * w
+                tc[e] += c
+                tw[e] += w
+                vc[e] += int(lo["vis_counts"][e])
+                vw[e] += float(lo["vis_wsum"][e])
+        layers.append({
+            "layer": l,
+            "text_counts": tc, "text_wsum": tw, "vis_counts": vc, "vis_wsum": vw,
+            "balanced_freq": bf, "balanced_wsum": bw,
+        })
+    return {
+        "n_layers": nl,
+        "n_expert": ne,
+        "expert_used": int(per_domain[0].get("expert_used", 6)),
+        "text_tokens": sum(int(st["text_tokens"]) for st in per_domain),
+        "vis_tokens": sum(int(st["vis_tokens"]) for st in per_domain),
+        "layers": layers,
+        "domains": [
+            {
+                "name": names[d],
+                "weight": norm_w[d],
+                "text_tokens": toks[d],
+                "layers_text_counts": [st["layers"][l]["text_counts"] for l in range(nl)],
+            }
+            for d, st in enumerate(per_domain)
+        ],
+    }
+
+
+def parse_domain_stats_arg(spec: str) -> tuple[str, float, list[Path]]:
+    """Parse `<name>:<weight>:<path>[,<path2>...]` (paths may contain drive-letter colons)."""
+    parts = spec.split(":", 2)
+    if len(parts) != 3 or not parts[0] or not parts[2]:
+        raise ValueError(f"--domain-stats expects <name>:<weight>:<path>[,<path2>...], got {spec!r}")
+    try:
+        weight = float(parts[1])
+    except ValueError as e:
+        raise ValueError(f"--domain-stats weight is not a number in {spec!r}") from e
+    paths = [Path(p) for p in parts[2].split(",") if p]
+    if not paths:
+        raise ValueError(f"--domain-stats has no path in {spec!r}")
+    return parts[0], weight, paths
+
+
 def read_vl_biases_from_pack(src_pack: Path, entries: list[dict], n_layers: int, n_expert: int) -> list[list[float]]:
     """Read `blk.{L}.exp_probs_b_vl.bias` [n_expert] F32 vectors from dense.bin."""
     by_name = {e["name"]: e for e in entries}
@@ -376,14 +468,22 @@ def write_strp_profile_from_plan(
         descending order of pure empirical text selection counts `text_counts[l, e]` across all layers (tie-broken
         by `text_wsum[l, e]`), without Vision score contamination or uniform per-layer floors crushing Zipf skew.
       - `min_per_layer > 0` (e.g. <= 2) and legacy `rank_by="composite"` remain available for controlled ablations.
+      - `rank_by="balanced_freq"` (Phase XT-5): same global 0-1 knapsack but on token-normalised, domain-weighted
+        frequency (`new_balanced_freq`, tie-break `new_balanced_wsum`) so JP/EN or code/chat domains with very
+        different token counts are balanced. If `plan["domain_new_counts"]` exists, `domain_hit_preview` reports each
+        domain's (and the equal-weight mean) hit rate at L1 caps 2131 / 2620 / 2734.
     """
-    if rank_by not in ("text_counts", "composite"):
-        raise ValueError(f"Unsupported rank_by={rank_by!r}; expected 'text_counts' or 'composite'")
+    if rank_by not in ("text_counts", "composite", "balanced_freq"):
+        raise ValueError(f"Unsupported rank_by={rank_by!r}; expected 'text_counts', 'composite' or 'balanced_freq'")
+    if rank_by == "balanced_freq" and not all("new_balanced_freq" in lp for lp in plan["layers"]):
+        raise ValueError("rank_by='balanced_freq' needs plan layers with new_balanced_freq (use --domain-stats)")
     n_layers = int(plan["n_layers"])
     k = int(plan["keep_experts"])
     floor_k = max(0, min(int(min_per_layer), k))
 
     def _layer_keys(lp: dict) -> tuple[list[float | int], list[float | int]]:
+        if rank_by == "balanced_freq":
+            return lp["new_balanced_freq"], lp.get("new_balanced_wsum", [0.0] * k)
         if rank_by == "text_counts":
             prim = lp.get("new_text_counts")
             sec = lp.get("new_text_wsum")
@@ -411,7 +511,7 @@ def write_strp_profile_from_plan(
         prim, sec = _layer_keys(plan["layers"][l])
         for j in range(floor_k, k):
             e = layer_sorted[l][j]
-            if rank_by == "text_counts":
+            if rank_by in ("text_counts", "balanced_freq"):
                 rest.append((-prim[e], -sec[e], l, e))
             else:
                 rest.append((-prim[e], -sec[e], j, l, e))
@@ -447,7 +547,31 @@ def write_strp_profile_from_plan(
                     h = sum(plan["layers"][l]["new_text_counts"][e] for l, e in ordered[:cap])
                     text_hit_preview[f"l1_{cap}_pct"] = round(100.0 * h / tot_tc, 3)
 
-    return {
+    domain_hit_preview: dict[str, dict[str, float]] = {}
+    dnc = plan.get("domain_new_counts")
+    if dnc:
+        caps = (2131, 2620, 2734)
+        per_dom: list[dict[str, float]] = []
+        for dom in dnc:
+            cnts = dom["counts"]
+            tot = sum(sum(cnts[l]) for l in range(n_layers))
+            row: dict[str, float] = {}
+            for cap in caps:
+                if cap <= n and tot > 0:
+                    h = sum(cnts[l][e] for l, e in ordered[:cap])
+                    row[f"l1_{cap}_pct"] = round(100.0 * h / tot, 3)
+            domain_hit_preview[str(dom["name"])] = row
+            per_dom.append(row)
+        if per_dom:
+            eq: dict[str, float] = {}
+            for cap in caps:
+                key = f"l1_{cap}_pct"
+                vals = [r[key] for r in per_dom if key in r]
+                if vals:
+                    eq[key] = round(sum(vals) / len(vals), 3)
+            domain_hit_preview["equal_mean"] = eq
+
+    out = {
         "file": out_path.name,
         "n_layers": n_layers,
         "n_expert": k,
@@ -456,35 +580,70 @@ def write_strp_profile_from_plan(
         "rank_by": rank_by,
         "text_hit_preview": text_hit_preview,
     }
+    if domain_hit_preview:
+        out["domain_hit_preview"] = domain_hit_preview
+    return out
 
 
 def rebuild_strp_profile_from_manifest(
-    manifest_path: Path,
-    router_stats_paths: list[Path],
+    manifest_path: Path | None,
+    router_stats_paths: list[Path] | None,
     out_profile_path: Path,
     *,
     min_per_layer: int = 0,
-    rank_by: str = "text_counts",
+    rank_by: str | None = None,
     vis_weight: float = 0.25,
+    domain_specs: list[tuple[str, float, list[Path]]] | None = None,
 ) -> dict:
-    """Regenerate STRP v1 `expert-profile-init.bin` directly from an existing `pruning_manifest.json`
-    and raw `--dump-router-stats` JSONs without touching `dense.bin` or `experts.bin`.
-    """
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    stats = merge_router_stats(router_stats_paths)
-    n_layers = int(stats["n_layers"])
-    orig_n = int(stats["n_expert"])
-    keep_k = int(manifest["keep_experts"])
-    if len(manifest["layers"]) != n_layers:
-        raise ValueError(f"Manifest layers ({len(manifest['layers'])}) != stats layers ({n_layers})")
+    """Regenerate STRP v1 `expert-profile-init.bin` from router stats without touching `dense.bin` / `experts.bin`.
 
+    Stats source: `domain_specs` (domain-balanced, default `rank_by="balanced_freq"`) or `router_stats_paths`
+    (default `rank_by="text_counts"`).
+    Expert-ID mapping (transparent for 384-expert and 320-expert stats):
+      - no manifest, or stats n_expert == manifest["keep_experts"]  -> stats are already in final IDs: kept = range(n)
+      - stats n_expert == manifest original expert count            -> slice by manifest layers[l]["kept_ids"]
+    """
+    if domain_specs:
+        stats = merge_domain_balanced_router_stats(domain_specs)
+    elif router_stats_paths:
+        stats = merge_router_stats(router_stats_paths)
+    else:
+        raise ValueError("Either router_stats_paths or domain_specs is required")
+    if rank_by is None:
+        rank_by = "balanced_freq" if domain_specs else "text_counts"
+    n_layers = int(stats["n_layers"])
+    ne = int(stats["n_expert"])
+
+    manifest: dict | None = None
+    if manifest_path is not None:
+        manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+        if len(manifest["layers"]) != n_layers:
+            raise ValueError(f"Manifest layers ({len(manifest['layers'])}) != stats layers ({n_layers})")
+    if manifest is None:
+        slice_mode = False
+        keep_k = ne
+    else:
+        keep_k = int(manifest["keep_experts"])
+        orig_manifest_n = int(manifest.get("orig_n_expert", manifest.get("n_expert", 0)) or 0)
+        if ne == keep_k:
+            slice_mode = False
+        elif ne == orig_manifest_n or (orig_manifest_n == 0 and ne > keep_k):
+            slice_mode = True
+        else:
+            raise ValueError(
+                f"Stats n_expert={ne} matches neither manifest keep_experts={keep_k} nor original n_expert={orig_manifest_n}")
+
+    domains = stats.get("domains")
     layer_plans: list[dict] = []
     for l in range(n_layers):
-        kept = [int(x) for x in manifest["layers"][l]["kept_ids"]]
-        if len(kept) != keep_k or kept != sorted(set(kept)):
-            raise ValueError(f"Invalid kept_ids at layer {l} in {manifest_path}")
-        if kept and (kept[0] < 0 or kept[-1] >= orig_n):
-            raise ValueError(f"kept_ids out of range [0, {orig_n}) at layer {l}")
+        if slice_mode:
+            kept = [int(x) for x in manifest["layers"][l]["kept_ids"]]  # type: ignore[index]
+            if len(kept) != keep_k or kept != sorted(set(kept)):
+                raise ValueError(f"Invalid kept_ids at layer {l} in {manifest_path}")
+            if kept and (kept[0] < 0 or kept[-1] >= ne):
+                raise ValueError(f"kept_ids out of range [0, {ne}) at layer {l}")
+        else:
+            kept = list(range(ne))
         lobj = stats["layers"][l]
         tc = lobj["text_counts"]
         tw = lobj["text_wsum"]
@@ -492,31 +651,53 @@ def rebuild_strp_profile_from_manifest(
         vw = lobj["vis_wsum"]
         sum_tw = sum(tw)
         sum_vw = sum(vw)
-        w_text_hat = [(tw[e] / sum_tw) if sum_tw > 0.0 else 0.0 for e in range(orig_n)]
-        w_vis_hat = [(vw[e] / sum_vw) if sum_vw > 0.0 else 0.0 for e in range(orig_n)]
-        comp = [w_text_hat[e] + vis_weight * w_vis_hat[e] for e in range(orig_n)]
-        layer_plans.append({
+        w_text_hat = [(tw[e] / sum_tw) if sum_tw > 0.0 else 0.0 for e in range(ne)]
+        w_vis_hat = [(vw[e] / sum_vw) if sum_vw > 0.0 else 0.0 for e in range(ne)]
+        comp = [w_text_hat[e] + vis_weight * w_vis_hat[e] for e in range(ne)]
+        lp = {
             "layer": l,
             "kept_ids": kept,
             "new_scores": [comp[oe] for oe in kept],
             "new_counts": [int(tc[oe] + vc[oe]) for oe in kept],
             "new_text_counts": [int(tc[oe]) for oe in kept],
             "new_text_wsum": [float(tw[oe]) for oe in kept],
-        })
+        }
+        if "balanced_freq" in lobj:
+            lp["new_balanced_freq"] = [float(lobj["balanced_freq"][oe]) for oe in kept]
+            lp["new_balanced_wsum"] = [float(lobj["balanced_wsum"][oe]) for oe in kept]
+        layer_plans.append(lp)
 
     plan = {
         "n_layers": n_layers,
-        "orig_n_expert": orig_n,
+        "orig_n_expert": ne,
         "keep_experts": keep_k,
         "text_tokens": int(stats.get("text_tokens", 0)),
         "vis_tokens": int(stats.get("vis_tokens", 0)),
         "layers": layer_plans,
     }
+    if domains:
+        plan["domain_new_counts"] = [
+            {
+                "name": dom["name"],
+                "weight": dom["weight"],
+                "text_tokens": dom["text_tokens"],
+                "counts": [
+                    [int(dom["layers_text_counts"][l][oe]) for oe in layer_plans[l]["kept_ids"]]
+                    for l in range(n_layers)
+                ],
+            }
+            for dom in domains
+        ]
     info = write_strp_profile_from_plan(out_profile_path, plan, min_per_layer=min_per_layer, rank_by=rank_by)
     info["out_path"] = str(out_profile_path)
-    info["manifest"] = str(manifest_path)
+    info["manifest"] = str(manifest_path) if manifest_path is not None else None
+    info["stats_mode"] = "slice_by_manifest" if slice_mode else "identity"
     info["text_tokens"] = plan["text_tokens"]
     info["vis_tokens"] = plan["vis_tokens"]
+    if domains:
+        info["domains"] = [
+            {"name": d["name"], "weight": round(d["weight"], 6), "text_tokens": d["text_tokens"]} for d in domains
+        ]
     return info
 
 
@@ -927,7 +1108,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="Regenerate STRP v1 expert-profile-init.bin from existing pruning_manifest.json without repacking")
     ap.add_argument("--manifest", default=None, help="Path to existing pruning_manifest.json (for --rebuild-profile-only)")
     ap.add_argument("--out-profile", default=None, help="Output STRP v1 .bin path (for --rebuild-profile-only)")
-    ap.add_argument("--router-stats", nargs="+", required=True, help="One or more --dump-router-stats JSON files")
+    ap.add_argument("--router-stats", nargs="+", default=None,
+                    help="One or more --dump-router-stats JSON files (optional with --domain-stats)")
+    ap.add_argument("--domain-stats", action="append", default=None, metavar="NAME:WEIGHT:PATH[,PATH2...]",
+                    help="Domain-balanced STRP (with --rebuild-profile-only): repeatable; weights are normalised and "
+                         "per-domain counts are divided by that domain's text tokens. Implies --strp-rank-by balanced_freq.")
     ap.add_argument("--tool-stats", nargs="*", default=None, help="Optional tool/JSON-specific router stats JSON files")
     ap.add_argument("--keep-experts", type=int, default=320, help="Surviving routed experts per layer (default: 320)")
     ap.add_argument("--vis-weight", type=float, default=0.25, help="Vision weight coefficient alpha (default: 0.25)")
@@ -936,8 +1121,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tool-protect-top", type=int, default=16, help="Top tool-active experts protected per layer")
     ap.add_argument("--min-per-layer-profile", type=int, default=0,
                     help="STRP v1 round-robin prefix per layer (default: 0 for exact global text_counts knapsack)")
-    ap.add_argument("--strp-rank-by", choices=["text_counts", "composite"], default="text_counts",
-                    help="STRP v1 ranking key (default: text_counts)")
+    ap.add_argument("--strp-rank-by", choices=["text_counts", "composite", "balanced_freq"], default=None,
+                    help="STRP v1 ranking key (default: text_counts; balanced_freq when --domain-stats is given)")
     ap.add_argument("--mirror-dir", default=None, help="Optional Dual-NVMe mirror directory for experts.bin")
     ap.add_argument("--companion-pack", default=None, help="Optional existing pack dir to inherit dspark/mmproj/tokenizer")
     ap.add_argument("--min-free-out-gib", type=float, default=300.0, help="Min free GiB on output drive (default: 300)")
@@ -948,21 +1133,32 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.rebuild_profile_only:
-        if not args.manifest or not args.out_profile:
-            ap.error("--rebuild-profile-only requires --manifest and --out-profile")
+        if not args.out_profile:
+            ap.error("--rebuild-profile-only requires --out-profile")
+        if not args.router_stats and not args.domain_stats:
+            ap.error("--rebuild-profile-only requires --router-stats and/or --domain-stats")
+        try:
+            domain_specs = [parse_domain_stats_arg(s) for s in args.domain_stats] if args.domain_stats else None
+        except ValueError as e:
+            ap.error(str(e))
         info = rebuild_strp_profile_from_manifest(
-            Path(args.manifest),
-            [Path(p) for p in args.router_stats],
+            Path(args.manifest) if args.manifest else None,
+            [Path(p) for p in args.router_stats] if args.router_stats else None,
             Path(args.out_profile),
             min_per_layer=args.min_per_layer_profile,
             rank_by=args.strp_rank_by,
             vis_weight=args.vis_weight,
+            domain_specs=domain_specs,
         )
         print(json.dumps(info, ensure_ascii=False, indent=2), flush=True)
         return 0
 
     if not args.src_pack or not args.out_pack:
         ap.error("--src-pack and --out-pack are required unless --rebuild-profile-only is set")
+    if not args.router_stats:
+        ap.error("--router-stats is required when pruning a pack")
+    if args.domain_stats:
+        ap.error("--domain-stats is only supported together with --rebuild-profile-only")
 
     summary = prune_pack(
         Path(args.src_pack),
@@ -975,7 +1171,7 @@ def main(argv: list[str] | None = None) -> int:
         tool_stats_paths=[Path(p) for p in args.tool_stats] if args.tool_stats else None,
         tool_protect_top=args.tool_protect_top,
         min_per_layer_profile=args.min_per_layer_profile,
-        strp_rank_by=args.strp_rank_by,
+        strp_rank_by=args.strp_rank_by or "text_counts",
         mirror_dir=Path(args.mirror_dir) if args.mirror_dir else None,
         companion_pack=Path(args.companion_pack) if args.companion_pack else None,
         min_free_out_gib=args.min_free_out_gib,

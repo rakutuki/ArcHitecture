@@ -257,6 +257,7 @@ struct Ds4EngineConfig {
     uint32_t prefill_chunk = 1024u;   // Max chunk tokens for XMX batch prefill
     uint32_t dspark_draft_max = 4u;   // Draft tokens per DSpark round (4 -> verify window W=5; max block_size=5 -> W=6)
     float dspark_p_min = 0.35f;       // DSpark confidence head early-truncation threshold (default 0.35; CLI overridable)
+    float dspark_p_min_decay = 1.0f;  // per-slot threshold decay: thr_i = p_min * decay^i (1.0 = legacy constant threshold)
     int cpu_threads = 0;              // 0 = auto (hardware_concurrency / 2, capped at 16)
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
     double l2_gpu_split_ratio = 0.45; // Phase DS-3.6: deterministic top-ranked L2 fraction offloaded to B70 GPU (0-ULP lossless!)
@@ -308,6 +309,7 @@ struct Ds4BenchDecodeResult {
     bool dspark_enabled = false;
     uint32_t dspark_draft_max = 0;
     float dspark_p_min = 0.0f;
+    float dspark_p_min_decay = 1.0f;
     double prefill_ms = 0.0;
     double prefill_tok_s = 0.0;
     double decode_ms = 0.0;
@@ -986,7 +988,7 @@ public:
                 if (n_draft_req > 0u) {
                     if (greedy_mode) {
                         if (!dspark_.draft_block(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
-                                                 draft_toks, draft_confs, err)) {
+                                                 draft_toks, draft_confs, err, nullptr, cfg_.dspark_p_min_decay)) {
                             return false;
                         }
                     } else {
@@ -1002,7 +1004,8 @@ public:
                             return x_j;
                         };
                         if (!dspark_.draft_block_stochastic(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
-                                                            sample_step, draft_toks, draft_confs, err)) {
+                                                            sample_step, draft_toks, draft_confs, err,
+                                                            cfg_.dspark_p_min_decay)) {
                             return false;
                         }
                     }
@@ -1510,6 +1513,7 @@ public:
         out.dspark_enabled = active_dspark;
         out.dspark_draft_max = active_dspark ? (std::min)(cfg_.dspark_draft_max, dspark_.hparams().block_size) : 0u;
         out.dspark_p_min = active_dspark ? cfg_.dspark_p_min : 0.0f;
+        out.dspark_p_min_decay = active_dspark ? cfg_.dspark_p_min_decay : 1.0f;
         out.dspark_vram_gib = (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
         out.l1_vram_gib = (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0);
         out.l2_ram_gib = (double) arena_.stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -1594,7 +1598,7 @@ public:
                 if (n_draft_req > 0u) {
                     const auto td0 = std::chrono::steady_clock::now();
                     if (!dspark_.draft_block(anchor_tok, pos0, n_draft_req, cfg_.dspark_p_min,
-                                             draft_toks, draft_confs, err)) {
+                                             draft_toks, draft_confs, err, nullptr, cfg_.dspark_p_min_decay)) {
                         SyclDs4Ops::progress().busy.store(false);
                         eviction_guard_->request_end();
                         return false;
@@ -3762,7 +3766,57 @@ private:
                 out_ticket = arena_.l3_reader().submit_prefetch(l3_reqs.data(), l3_reqs.size());
                 return out_ticket != 0u;
             };
-            if (first_l3_nb > 0u) {
+
+            // Phase XT-5: L3 NVMe ring (x2) + H2D stage ring (x2). Host Pinned banks in flight <= NVMe + stage lookahead.
+            constexpr size_t kL3NvmeLookahead = 2u;
+            constexpr size_t kL3StageLookahead = 2u;
+            static_assert(kL3NvmeLookahead + kL3StageLookahead <= kL3HostBanks,
+                          "L3 NVMe + H2D stage lookahead must fit in the Pinned host bank ring");
+            struct L3NvmeEntry {
+                size_t start_i = 0;
+                size_t nb = 0;
+                uint32_t host_bank = 0;
+                uint64_t ticket = 0;
+            };
+            struct L3StageEntry {
+                size_t start_i = 0;
+                size_t nb = 0;
+                uint32_t stage = 0;
+                const uint8_t* blobs[kL3BankSlots]{};
+            };
+            L3NvmeEntry l3_nvme_ring[kL3NvmeLookahead];
+            L3StageEntry l3_stage_ring[kL3StageLookahead];
+            size_t l3_nvme_head = 0u, l3_nvme_tail = 0u, l3_next_i = 0u;
+            size_t l3_stage_head = 0u, l3_stage_tail = 0u;
+
+            // Submit the next un-submitted L3 bank to the dual-NVMe queue (no-op when ring full / nothing left).
+            auto submit_next_l3_nvme = [&]() -> bool {
+                if (l3_next_i >= l3_groups.size() || (l3_nvme_tail - l3_nvme_head) >= kL3NvmeLookahead) return true;
+                L3NvmeEntry& e = l3_nvme_ring[l3_nvme_tail % kL3NvmeLookahead];
+                e.start_i = l3_next_i;
+                e.nb = (std::min)(bank_cap, l3_groups.size() - l3_next_i);
+                if (!submit_l3_bank(e.start_i, e.nb, e.host_bank, e.ticket)) {
+                    err = "Ds4Engine: L3 DualNvme submit_prefetch failed at L" + std::to_string(L);
+                    return false;
+                }
+                l3_next_i += e.nb;
+                ++l3_nvme_tail;
+                return true;
+            };
+            // Error exit: reap every still-outstanding NVMe ticket so none leaks, then report failure.
+            auto abort_l3 = [&]() -> bool {
+                while (l3_nvme_head < l3_nvme_tail) {
+                    (void) arena_.l3_reader().await_prefetch(l3_nvme_ring[l3_nvme_head % kL3NvmeLookahead].ticket);
+                    ++l3_nvme_head;
+                }
+                return false;
+            };
+            if (use_dual_q) {
+                // Banks 0 and 1 are fetched in parallel behind Shared + L1 + L2-GPU compute.
+                while ((l3_nvme_tail - l3_nvme_head) < kL3NvmeLookahead && l3_next_i < l3_groups.size()) {
+                    if (!submit_next_l3_nvme()) return abort_l3();
+                }
+            } else if (first_l3_nb > 0u) {
                 if (!submit_l3_bank(0u, first_l3_nb, first_bank, l3_ticket)) {
                     err = "Ds4Engine: L3 DualNvme submit_prefetch failed at L" + std::to_string(L);
                     return false;
@@ -3780,14 +3834,53 @@ private:
             };
             constexpr size_t kL2PrimeCap = 2u;  // safe with kDevStageBanks == 4 (leaves 2 free stages for next bank + L3)
             PrimedL2Bank l2_ring[kL2PrimeCap];
+            static_assert(kL2PrimeCap + kL3StageLookahead <= kDevStageBanks,
+                          "L2 prime ring + L3 H2D stage ring must fit in the VRAM stage banks");
             size_t l2_head = 0u, l2_tail = 0u, l2_next_i = 0u;
+
+            // Advance NVMe-complete L3 banks into q_copy_ H2D (stage ring). Never stalls q_ submission unless
+            // `block_if_empty` and no L3 bank is staged yet (then it waits for the head NVMe ticket).
+            auto try_advance_l3_pipeline = [&](bool block_if_empty) -> bool {
+                if (!use_dual_q) return true;
+                while (l3_nvme_head < l3_nvme_tail &&
+                       ((l2_tail - l2_head) + (l3_stage_tail - l3_stage_head)) < (size_t) kDevStageBanks &&
+                       (l3_stage_tail - l3_stage_head) < kL3StageLookahead) {
+                    const L3NvmeEntry nv = l3_nvme_ring[l3_nvme_head % kL3NvmeLookahead];
+                    if (!arena_.l3_reader().is_prefetch_ready(nv.ticket)) {
+                        if (!(block_if_empty && l3_stage_head == l3_stage_tail)) break;
+                    }
+                    {
+                        const auto t_nv0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        if (!arena_.l3_reader().await_prefetch(nv.ticket)) {
+                            err = "Ds4Engine: L3 DualNvme await_prefetch failed at L" + std::to_string(L);
+                            ++l3_nvme_head;
+                            return abort_l3();
+                        }
+                        if (prof_active_) {
+                            prof_l3_nvme_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_nv0).count();
+                        }
+                    }
+                    ++l3_nvme_head;
+                    const uint8_t* hptrs[kL3BankSlots];
+                    for (size_t i = 0; i < nv.nb; ++i) {
+                        hptrs[i] = l3_host_slabs_[(size_t) nv.host_bank * bank_cap + i];
+                    }
+                    L3StageEntry& se = l3_stage_ring[l3_stage_tail % kL3StageLookahead];
+                    se.start_i = nv.start_i;
+                    se.nb = nv.nb;
+                    issue_h2d_bank(hptrs, nv.nb, &l3_bank_dma_ev_[nv.host_bank], se.stage, se.blobs);
+                    ++l3_stage_tail;
+                    if (!submit_next_l3_nvme()) return abort_l3();  // refill NVMe queue after dma event is recorded
+                }
+                return true;
+            };
             if (!l2_gpu_groups.empty() && use_dual_q) {
                 const auto t_l2g0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 while ((l2_tail - l2_head) < kL2PrimeCap && l2_next_i < l2_gpu_groups.size()) {
                     PrimedL2Bank& b = l2_ring[l2_tail % kL2PrimeCap];
                     b.start_i = l2_next_i;
                     b.nb = (std::min)(bank_cap, l2_gpu_groups.size() - l2_next_i);
-                    if (!issue_l2_gpu_bank_zero_copy(l2_gpu_groups, b.start_i, b.nb, b.stage, b.blobs)) return false;
+                    if (!issue_l2_gpu_bank_zero_copy(l2_gpu_groups, b.start_i, b.nb, b.stage, b.blobs)) return abort_l3();
                     l2_next_i += b.nb;
                     ++l2_tail;
                 }
@@ -3944,45 +4037,14 @@ private:
                 prof_l2_cpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l2c0).count();
             }
 
-            // 4.5 & 5a: Drain primed L2-GPU ring (maintaining Lookahead=2 zero-copy DMA on q_copy_) and prime
-            //           L3 Bank 0 H2D into a free VRAM stage slot before the final L2-GPU compute finishes!
-            bool l3_b0_primed = false;
-            size_t l3_b0_next_done = 0u;
-            size_t l3_b0_next_nb = 0u;
-            uint32_t l3_b0_next_bank = 0u;
-            uint64_t l3_b0_next_ticket = 0u;
-            uint32_t l3_b0_stage = 0u;
-            const uint8_t* l3_b0_blobs[kL3BankSlots]{};
-
-            auto try_prime_l3_b0 = [&]() -> bool {
-                if (l3_b0_primed || !use_dual_q || first_l3_nb == 0u) return true;
-                {
-                    const auto t_nv0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    if (!arena_.l3_reader().await_prefetch(l3_ticket)) {
-                        err = "Ds4Engine: L3 DualNvme await_prefetch failed at L" + std::to_string(L);
-                        return false;
-                    }
-                    if (prof_active_) {
-                        prof_l3_nvme_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_nv0).count();
-                    }
-                }
-                l3_b0_next_done = first_l3_nb;
-                if (l3_b0_next_done < l3_groups.size()) {
-                    l3_b0_next_nb = (std::min)(l3_groups.size() - l3_b0_next_done, bank_cap);
-                    if (!submit_l3_bank(l3_b0_next_done, l3_b0_next_nb, l3_b0_next_bank, l3_b0_next_ticket)) {
-                        err = "Ds4Engine: L3 DualNvme ring submit_prefetch failed at L" + std::to_string(L);
-                        return false;
-                    }
-                }
-                const uint8_t* l3_hptrs[kL3BankSlots];
-                for (size_t i = 0; i < first_l3_nb; ++i) {
-                    l3_hptrs[i] = l3_host_slabs_[(size_t) first_bank * bank_cap + i];
-                }
-                issue_h2d_bank(l3_hptrs, first_l3_nb, &l3_bank_dma_ev_[first_bank], l3_b0_stage, l3_b0_blobs);
-                l3_b0_primed = true;
-                return true;
-            };
-
+            // 4.5 (Phase XT-5): Drain primed L2-GPU ring (Lookahead=2 zero-copy DMA on q_copy_). As soon as the LAST
+            //     L2-GPU bank H2D has been issued, every q_ submission is followed by a NON-blocking
+            //     `try_advance_l3_pipeline(false)` (NVMe-ready L3 banks -> q_copy_ H2D). After the loop (GPU is now
+            //     computing the final L2-GPU banks) one blocking call guarantees L3 Bank 0 H2D is in flight.
+            if (use_dual_q && l2_next_i >= l2_gpu_groups.size()) {
+                // If L2-GPU had 0..1 bank (already all queued on q_copy_), chain any NVMe-ready L3 banks right behind!
+                if (!try_advance_l3_pipeline(/*block_if_empty=*/false)) return false;
+            }
             if (l2_head < l2_tail) {
                 const auto t_l2g1 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 while (l2_head < l2_tail) {
@@ -3996,25 +4058,50 @@ private:
                         nb.start_i = l2_next_i;
                         nb.nb = (std::min)(bank_cap, l2_gpu_groups.size() - l2_next_i);
                         if (!issue_l2_gpu_bank_zero_copy(l2_gpu_groups, nb.start_i, nb.nb, nb.stage, nb.blobs)) {
-                            return false;
+                            return abort_l3();
                         }
                         l2_next_i += nb.nb;
                         ++l2_tail;
-                    } else if (l2_head == l2_tail && !l3_b0_primed) {
-                        // All L2-GPU banks are now queued on GPU `q_`! While GPU computes L2-GPU,
-                        // await L3 Bank 0 NVMe (typically already finished) and fire L3 Bank 0 H2D on `q_copy_`!
-                        if (!try_prime_l3_b0()) return false;
+                    }
+                    if (l2_next_i >= l2_gpu_groups.size()) {
+                        if (!try_advance_l3_pipeline(/*block_if_empty=*/false)) return false;
                     }
                 }
                 if (prof_active_) {
                     prof_l2_gpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l2g1).count();
                 }
-            } else if (use_dual_q && first_l3_nb > 0u) {
-                if (!try_prime_l3_b0()) return false;
+                if (!try_advance_l3_pipeline(/*block_if_empty=*/true)) return false;
+            } else if (use_dual_q) {
+                if (!try_advance_l3_pipeline(/*block_if_empty=*/true)) return false;
             }
 
-            // 5. 4-bank Dual-NVMe + Dual-Queue Copy Engine 3-stage pipeline (NVMe || q_copy_ H2D || q_ Compute!).
-            if (first_l3_nb > 0u) {
+            // 5. L3 consumption.
+            if (use_dual_q) {
+                // Phase XT-5 pipeline: NVMe ring (x2) || q_copy_ H2D stage ring (x2) || q_ compute.
+                // Bank order == l3_groups order (by_exp_asc), so the Shared -> L1 -> L2-GPU -> L3 -> L2-CPU
+                // accumulation order is unchanged (bit-identical at temp=0).
+                while (l3_stage_head < l3_stage_tail || l3_nvme_head < l3_nvme_tail || l3_next_i < l3_groups.size()) {
+                    if (l3_stage_head == l3_stage_tail) {
+                        if (l3_nvme_head == l3_nvme_tail && !submit_next_l3_nvme()) return abort_l3();
+                        if (!try_advance_l3_pipeline(/*block_if_empty=*/true)) return false;
+                        if (l3_stage_head == l3_stage_tail) {
+                            err = "Ds4Engine: L3 pipeline stalled (no stage bank) at L" + std::to_string(L);
+                            return abort_l3();
+                        }
+                    }
+                    const L3StageEntry& cur = l3_stage_ring[l3_stage_head % kL3StageLookahead];
+                    const auto t_l3s0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    wait_stage_h2d_ready(cur.stage);
+                    launch_small_batch(l3_groups.data() + cur.start_i, cur.blobs, cur.nb, &stage_compute_done_ev_[cur.stage]);
+                    if (prof_active_) {
+                        prof_l3_submit_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_l3s0).count();
+                    }
+                    ++l3_stage_head;
+                    // GPU is now computing this bank: stream the next NVMe-ready banks into q_copy_ without stalling.
+                    if (!try_advance_l3_pipeline(/*block_if_empty=*/false)) return false;
+                }
+            } else if (first_l3_nb > 0u) {
+                // Legacy single-queue safe fallback (use_dual_q == false): NVMe(next) || H2D+compute on one queue.
                 size_t done = 0u;
                 size_t cur_nb = first_l3_nb;
                 uint32_t cur_bank = first_bank;
@@ -4025,15 +4112,7 @@ private:
                 uint32_t cur_stage = 0u;
                 const uint8_t* cur_blobs[kL3BankSlots];
 
-                if (l3_b0_primed) {
-                    next_done = l3_b0_next_done;
-                    next_nb = l3_b0_next_nb;
-                    next_bank = l3_b0_next_bank;
-                    next_ticket = l3_b0_next_ticket;
-                    cur_stage = l3_b0_stage;
-                    for (size_t i = 0; i < cur_nb; ++i) cur_blobs[i] = l3_b0_blobs[i];
-                } else {
-                    // Prime Bank 0: await NVMe -> immediately launch Bank 1 NVMe + Bank 0 q_copy_ H2D!
+                {
                     {
                         const auto t_nv0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         if (!arena_.l3_reader().await_prefetch(l3_ticket)) {
@@ -4068,7 +4147,6 @@ private:
 
                     if (next_nb == 0u) break;
 
-                    // While q_ computes Bank `done`, await Bank `next_done` from NVMe, kick Bank `after`, and fire q_copy_ H2D!
                     const auto t_nv0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     if (!arena_.l3_reader().await_prefetch(next_ticket)) {
                         err = "Ds4Engine: L3 DualNvme await_prefetch failed at L" + std::to_string(L);

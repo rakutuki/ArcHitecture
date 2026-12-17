@@ -660,7 +660,7 @@ public:
     bool draft_block_stochastic(int32_t anchor_tok, int32_t pos0, uint32_t n_block, float p_min,
                                 SampleStepFn&& sample_step,
                                 std::vector<int32_t>& out_draft_toks, std::vector<float>& out_confs,
-                                std::string& err) {
+                                std::string& err, float p_min_decay = 1.0f) {
         using namespace archi_own::ds4_sycl;
         out_draft_toks.clear();
         out_confs.clear();
@@ -713,7 +713,11 @@ public:
             q_->memcpy(h_pin_draft_logits_, step_logits_dev, (size_t) vocab_size_ * sizeof(float));
             q_->wait();
 
-            if (p_min > 0.0f && conf_i < p_min) break;
+            // Per-slot cut-off: thr_i = p_min * decay^(i - i_beg); p_min <= 0 disables, decay == 1 is the legacy rule.
+            const float thr_i = (p_min > 0.0f)
+                                    ? (p_min * (p_min_decay == 1.0f ? 1.0f : std::pow(p_min_decay, (float) (i - i_beg))))
+                                    : 0.0f;
+            if (p_min > 0.0f && conf_i < thr_i) break;
 
             const int32_t sampled_tok = sample_step((uint32_t) (i - i_beg), h_pin_draft_logits_, vocab_size_);
             out_draft_toks.push_back(sampled_tok);
@@ -727,10 +731,10 @@ public:
     }
 
     /// Generate up to `n_block` (<= block_size = 5) draft tokens from `anchor_tok` at position `pos0`.
-    /// Truncates at first slot where `p_min > 0.0f && conf < p_min`.
+    /// Truncates at first slot i where `p_min > 0.0f && conf < p_min * p_min_decay^(i - i_beg)` (decay 1.0 = legacy).
     bool draft_block(int32_t anchor_tok, int32_t pos0, uint32_t n_block, float p_min,
                      std::vector<int32_t>& out_draft_toks, std::vector<float>& out_confs,
-                     std::string& err, std::vector<float>* debug_logits_out = nullptr) {
+                     std::string& err, std::vector<float>* debug_logits_out = nullptr, float p_min_decay = 1.0f) {
         using namespace archi_own::ds4_sycl;
         out_draft_toks.clear();
         out_confs.clear();
@@ -794,7 +798,10 @@ public:
             q_->wait();
 
             for (uint32_t i = i_beg; i < n_block; ++i) {
-                if (p_min > 0.0f && h_confs[i] < p_min) break;
+                const float thr_i = (p_min > 0.0f)
+                                        ? (p_min * (p_min_decay == 1.0f ? 1.0f : std::pow(p_min_decay, (float) (i - i_beg))))
+                                        : 0.0f;
+                if (p_min > 0.0f && h_confs[i] < thr_i) break;
                 out_draft_toks.push_back(h_toks[i]);
                 out_confs.push_back(h_confs[i]);
             }

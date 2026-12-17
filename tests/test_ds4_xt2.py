@@ -193,6 +193,138 @@ def test_strp_pure_text_counts_global_knapsack_and_manifest_rebuild(tmp_path: Pa
     assert p_rebuilt.read_bytes() == raw
 
 
+def _mk_stats(n_layers: int, n_expert: int, tokens: int, counts: list[list[int]]) -> dict:
+    return {
+        "n_layers": n_layers, "n_expert": n_expert, "expert_used": 2, "text_tokens": tokens, "vis_tokens": 0,
+        "layers": [
+            {"layer": l, "text_counts": list(counts[l]), "text_wsum": [c * 0.5 for c in counts[l]],
+             "vis_counts": [0] * n_expert, "vis_wsum": [0.0] * n_expert}
+            for l in range(n_layers)
+        ],
+    }
+
+
+def _read_strp_pairs(path: Path, n: int) -> list[tuple[int, int]]:
+    raw = path.read_bytes()
+    assert raw[:4] == b"STRP"
+    return [struct.unpack_from("<2H", raw, 24 + 4 * i) for i in range(n)]
+
+
+def _hit(pairs, counts, tokens_total=None) -> float:
+    tot = sum(sum(c) for c in counts)
+    return sum(counts[l][e] for l, e in pairs) / tot
+
+
+_A_COUNTS = [[5000, 4000, 3000, 2000, 100, 100, 50, 10], [4800, 3900, 2900, 1900, 120, 90, 40, 5]]
+_B_COUNTS = [[10, 10, 10, 10, 900, 800, 20, 5], [8, 8, 8, 8, 880, 790, 15, 5]]
+
+
+def test_domain_balanced_strp_keeps_minority_domain_hot_experts(tmp_path: Path):
+    """Phase XT-5: domain A has 10x more tokens than B. Plain text_counts pushes B's hot experts (4, 5) out of the
+    L1 cut-off (top-8 of 16); token-normalised `balanced_freq` keeps them in and equalises both domains' hit rates."""
+    sa = tmp_path / "a.json"
+    sb = tmp_path / "b.json"
+    sa.write_text(json.dumps(_mk_stats(2, 8, 10000, _A_COUNTS)), encoding="utf-8")
+    sb.write_text(json.dumps(_mk_stats(2, 8, 1000, _B_COUNTS)), encoding="utf-8")
+
+    plain = tmp_path / "plain.bin"
+    info_p = pruner.rebuild_strp_profile_from_manifest(None, [sa, sb], plain)
+    assert info_p["rank_by"] == "text_counts" and info_p["stats_mode"] == "identity"
+    plain_top = set(_read_strp_pairs(plain, 16)[:8])
+    assert plain_top == {(l, e) for l in range(2) for e in range(4)}  # all A; B's hot experts evicted
+
+    bal = tmp_path / "bal.bin"
+    info_b = pruner.rebuild_strp_profile_from_manifest(
+        None, None, bal, domain_specs=[("en", 1.0, [sa]), ("ja", 1.0, [sb])])
+    assert info_b["rank_by"] == "balanced_freq"  # default when domain stats are given
+    bal_top = _read_strp_pairs(bal, 16)[:8]
+    assert {(0, 4), (0, 5), (1, 4), (1, 5)} <= set(bal_top)
+    assert {d["name"] for d in info_b["domains"]} == {"en", "ja"}
+
+    hp_a, hp_b = _hit(_read_strp_pairs(plain, 16)[:8], _A_COUNTS), _hit(_read_strp_pairs(plain, 16)[:8], _B_COUNTS)
+    hb_a, hb_b = _hit(bal_top, _A_COUNTS), _hit(bal_top, _B_COUNTS)
+    assert min(hb_a, hb_b) > min(hp_a, hp_b)
+    assert abs(hb_a - hb_b) < abs(hp_a - hp_b)
+
+    # Weight normalisation: (1,1) == (5,5); non-positive weights are rejected.
+    bal2 = tmp_path / "bal2.bin"
+    pruner.rebuild_strp_profile_from_manifest(None, None, bal2, domain_specs=[("en", 5.0, [sa]), ("ja", 5.0, [sb])])
+    assert bal2.read_bytes() == bal.read_bytes()
+    with pytest.raises(ValueError):
+        pruner.merge_domain_balanced_router_stats([("en", 0.0, [sa]), ("ja", 1.0, [sb])])
+    with pytest.raises(ValueError):
+        pruner.merge_domain_balanced_router_stats([("en", -1.0, [sa])])
+
+    merged = pruner.merge_domain_balanced_router_stats([("en", 1.0, [sa]), ("ja", 3.0, [sb])])
+    assert abs(sum(d["weight"] for d in merged["domains"]) - 1.0) < 1e-12
+    assert merged["layers"][0]["balanced_freq"][4] == pytest.approx(0.25 * 100 / 10000 + 0.75 * 900 / 1000)
+
+
+def test_domain_balanced_strp_supports_384_style_and_320_style_stats(tmp_path: Path):
+    """Stats over the ORIGINAL expert space are sliced by manifest kept_ids; stats already in the pruned (final) ID
+    space map identity. Both must produce the same STRP. Also exercises the `--domain-stats` CLI."""
+    ne, keep = 10, 6
+    kept = [[0, 2, 3, 5, 7, 8], [1, 2, 4, 5, 6, 9]]
+    a_full = [[400, 3, 300, 200, 2, 100, 1, 90, 80, 0], [5, 300, 250, 4, 200, 150, 120, 3, 2, 100]]
+    b_full = [[10, 1, 40, 60, 0, 90, 1, 50, 70, 0], [0, 30, 20, 1, 80, 60, 40, 0, 1, 90]]
+    manifest = tmp_path / "pruning_manifest.json"
+    manifest.write_text(json.dumps({
+        "keep_experts": keep, "orig_n_expert": ne,
+        "layers": [{"layer": l, "kept_ids": kept[l]} for l in range(2)],
+    }), encoding="utf-8")
+
+    def write(name, tokens, counts, ids=None):
+        c = counts if ids is None else [[counts[l][e] for e in ids[l]] for l in range(2)]
+        p = tmp_path / name
+        p.write_text(json.dumps(_mk_stats(2, len(c[0]), tokens, c)), encoding="utf-8")
+        return p
+
+    fa, fb = write("a384.json", 8000, a_full), write("b384.json", 800, b_full)
+    pa, pb = write("a320.json", 8000, a_full, kept), write("b320.json", 800, b_full, kept)
+
+    out_full = tmp_path / "full.bin"
+    out_pruned = tmp_path / "pruned.bin"
+    i1 = pruner.rebuild_strp_profile_from_manifest(
+        manifest, None, out_full, domain_specs=[("en", 1.0, [fa]), ("ja", 1.0, [fb])])
+    i2 = pruner.rebuild_strp_profile_from_manifest(
+        manifest, None, out_pruned, domain_specs=[("en", 1.0, [pa]), ("ja", 1.0, [pb])])
+    assert i1["stats_mode"] == "slice_by_manifest" and i2["stats_mode"] == "identity"
+    assert i1["n_expert"] == i2["n_expert"] == keep
+    assert out_full.read_bytes() == out_pruned.read_bytes()
+
+    # CLI: --manifest optional, --router-stats not required with --domain-stats, rank_by defaults to balanced_freq.
+    out_cli = tmp_path / "cli.bin"
+    rc = pruner.main(["--rebuild-profile-only", "--out-profile", str(out_cli),
+                      "--domain-stats", f"en:1:{pa}", "--domain-stats", f"ja:1:{pb}"])
+    assert rc == 0 and out_cli.read_bytes() == out_pruned.read_bytes()
+    out_cli2 = tmp_path / "cli2.bin"
+    rc = pruner.main(["--rebuild-profile-only", "--manifest", str(manifest), "--out-profile", str(out_cli2),
+                      "--domain-stats", f"en:1:{fa}", "--domain-stats", f"ja:1:{fb}"])
+    assert rc == 0 and out_cli2.read_bytes() == out_pruned.read_bytes()
+
+    with pytest.raises(ValueError):  # stats matching neither keep_experts nor orig_n_expert
+        bad = write("bad.json", 100, [[1] * 8, [1] * 8])
+        pruner.rebuild_strp_profile_from_manifest(manifest, None, tmp_path / "bad.bin", domain_specs=[("x", 1.0, [bad])])
+
+
+def test_domain_hit_preview_reports_each_domain_and_equal_mean(tmp_path: Path):
+    n_layers, k = 4, 700  # 2800 pairs >= 2734 so all three L1 caps are reported
+    def counts(skew):
+        return [[(1 + ((l * 131 + e * 17 + skew) % 97)) * (700 - e) // 7 for e in range(k)] for l in range(n_layers)]
+    pa, pb = tmp_path / "a.json", tmp_path / "b.json"
+    pa.write_text(json.dumps(_mk_stats(n_layers, k, 50000, counts(0))), encoding="utf-8")
+    pb.write_text(json.dumps(_mk_stats(n_layers, k, 5000, counts(31))), encoding="utf-8")
+    info = pruner.rebuild_strp_profile_from_manifest(
+        None, None, tmp_path / "o.bin", domain_specs=[("en", 1.0, [pa]), ("ja", 1.0, [pb])])
+    prev = info["domain_hit_preview"]
+    assert set(prev) == {"en", "ja", "equal_mean"}
+    for name in ("en", "ja", "equal_mean"):
+        assert set(prev[name]) == {"l1_2131_pct", "l1_2620_pct", "l1_2734_pct"}
+        assert 0.0 < prev[name]["l1_2131_pct"] <= prev[name]["l1_2620_pct"] <= prev[name]["l1_2734_pct"] <= 100.0
+    assert prev["equal_mean"]["l1_2131_pct"] == pytest.approx(
+        (prev["en"]["l1_2131_pct"] + prev["ja"]["l1_2131_pct"]) / 2, abs=1e-3)
+
+
 def test_dump_router_stats_text_and_vision_and_prune_e2e(tmp_path: Path):
     """End-to-end synthetic verification:
     1) Collect text + Vision (`GENI`) router stats via `architec-ds4 --serve --dump-router-stats`
