@@ -34,7 +34,7 @@ Select the profile that matches your PC and workload (all models can be download
 | **`ArcHitecture-F`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b`) | **32 GB+ RAM** / **10–32 GB VRAM** | Fastest single & parallel throughput (**141 tok/s** solo, **209 tok/s** 4-way; **101 tok/s** on 10 GB sim, Warm API Ready **3.8 s**) |
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` + Loop Adapter | **32 GB+ RAM** / **10–32 GB VRAM** | Deeper multi-pass reasoning for hard math & algorithms (**103 tok/s** solo, 1× KV memory, Warm API Ready **3.8 s**) |
 | **`ArcHitecture-S`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b-iq4-xs`) | **32 GB UMA** (Core Ultra 200V / Arc 140V) | Zero-copy 3-tier UMA laptop inference (**31.2 tok/s** PL2 peak, **21.6 tok/s** PL1 17W sustained, Warm API Ready **7.7 s**, **32K / 64K** ctx, `--ephemeral` 0 B disk mode) |
-| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214` (748B, `architec-x-deepseek41`) | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | Flagship 3-tier 748B MoE (`architec-ds4.exe` + `architec-ds4-vision.exe`, `UD-IQ1_S` P320 + MXFP8, 4-tier Speed Mode, `5120d` ControlVector, 4-step setup wizard, built-in VRAM eviction guard) |
+| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214` (748B, `architec-x-deepseek41`) | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | Flagship 3-tier 748B MoE (**up to 21.27 tok/s** coding [`2.63x` vs `v1.12.0`], **17.11 tok/s** 3-task avg, **12.6–15.8 tok/s** Japanese prose, **~60% faster** initial load ~104–115 s, **up to 21.7x** multi-turn TTFT speedup; `UD-IQ1_S` P320 + MXFP8 + Compact DSpark + Direct Pinned L2 + Dynamic L1, `5120d` ControlVector, 4-tier Speed Mode, 4-step setup wizard) |
 
 ## Quick Start (Windows)
 

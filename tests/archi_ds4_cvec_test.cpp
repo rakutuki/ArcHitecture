@@ -212,6 +212,70 @@ void test_mhc4_mean_projection_and_broadcast(const fs::path& tmp) {
     CHECK(max_stream_diff < 1e-5);
 }
 
+struct MockTurnCheckpoint {
+    bool valid = false;
+    int32_t pos = 0;
+    std::vector<int32_t> tokens;
+    std::vector<uint8_t> dead;
+    bool has_vl = false;
+    uint32_t vl_token_count = 0;
+    uint64_t vl_hash = 0;
+    bool cvec_on = false;
+    float cvec_scale1 = 0.0f;
+    float cvec_scale2 = 0.0f;
+};
+
+void test_turn_checkpoint_cvec_key_matching() {
+    // Direct matcher checks: OFF/ON polarity and scale1/scale2 matching when ON.
+    CHECK(turn_checkpoint_cvec_matches(false, 0.0f, 0.0f, false, 0.0f, 0.0f));
+    CHECK(turn_checkpoint_cvec_matches(false, 0.0f, 0.0f, false, 1.0f, 1.0f));
+    CHECK(!turn_checkpoint_cvec_matches(false, 0.0f, 0.0f, true, 0.75f, 0.75f));
+    CHECK(!turn_checkpoint_cvec_matches(true, 0.75f, 0.75f, false, 0.0f, 0.0f));
+    CHECK(turn_checkpoint_cvec_matches(true, 0.75f, 0.60f, true, 0.75f, 0.60f));
+    CHECK(!turn_checkpoint_cvec_matches(true, 0.75f, 0.60f, true, 0.80f, 0.60f));
+    CHECK(!turn_checkpoint_cvec_matches(true, 0.75f, 0.60f, true, 0.75f, 0.55f));
+
+    // Slot selection over 4 TurnCheckpoint slots with identical prefix tokens.
+    const std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60};
+    const std::vector<uint8_t> dead(prompt.size(), 0u);
+
+    auto make_cp = [&](int32_t pos, bool cv_on, float s1, float s2) {
+        MockTurnCheckpoint cp{};
+        cp.valid = true;
+        cp.pos = pos;
+        cp.tokens.assign(prompt.begin(), prompt.begin() + pos);
+        cp.dead.assign(static_cast<size_t>(pos), 0u);
+        cp.cvec_on = cv_on;
+        cp.cvec_scale1 = cv_on ? s1 : 0.0f;
+        cp.cvec_scale2 = cv_on ? s2 : 0.0f;
+        return cp;
+    };
+
+    // Case 1: Only CVec-OFF checkpoint saved -> OFF hits, ON skips.
+    MockTurnCheckpoint slots_off[4]{};
+    slots_off[0] = make_cp(4, false, 0.0f, 0.0f);
+    CHECK(select_best_turn_checkpoint_slot(slots_off, 4, prompt, dead, false, 0u, 0ull, false, 0.0f, 0.0f) == 0);
+    CHECK(select_best_turn_checkpoint_slot(slots_off, 4, prompt, dead, false, 0u, 0ull, true, 0.75f, 0.75f) == -1);
+
+    // Case 2: Only CVec-ON (s1=0.75, s2=0.60) saved -> exact ON hits, OFF skips, altered scale1/scale2 skip.
+    MockTurnCheckpoint slots_on[4]{};
+    slots_on[1] = make_cp(5, true, 0.75f, 0.60f);
+    CHECK(select_best_turn_checkpoint_slot(slots_on, 4, prompt, dead, false, 0u, 0ull, true, 0.75f, 0.60f) == 1);
+    CHECK(select_best_turn_checkpoint_slot(slots_on, 4, prompt, dead, false, 0u, 0ull, false, 0.0f, 0.0f) == -1);
+    CHECK(select_best_turn_checkpoint_slot(slots_on, 4, prompt, dead, false, 0u, 0ull, true, 1.00f, 0.60f) == -1);
+    CHECK(select_best_turn_checkpoint_slot(slots_on, 4, prompt, dead, false, 0u, 0ull, true, 0.75f, 0.75f) == -1);
+
+    // Case 3: Mixed slots with longer mismatched CVec checkpoint vs shorter matching CVec checkpoint.
+    MockTurnCheckpoint slots_mix[4]{};
+    slots_mix[0] = make_cp(3, true, 0.75f, 0.60f);  // shorter, matches (0.75, 0.60)
+    slots_mix[1] = make_cp(5, true, 1.25f, 1.00f);  // longer, different scale
+    slots_mix[2] = make_cp(4, false, 0.0f, 0.0f);   // medium, OFF
+    CHECK(select_best_turn_checkpoint_slot(slots_mix, 4, prompt, dead, false, 0u, 0ull, true, 0.75f, 0.60f) == 0);
+    CHECK(select_best_turn_checkpoint_slot(slots_mix, 4, prompt, dead, false, 0u, 0ull, true, 1.25f, 1.00f) == 1);
+    CHECK(select_best_turn_checkpoint_slot(slots_mix, 4, prompt, dead, false, 0u, 0ull, false, 0.0f, 0.0f) == 2);
+    CHECK(select_best_turn_checkpoint_slot(slots_mix, 4, prompt, dead, false, 0u, 0ull, true, 0.50f, 0.50f) == -1);
+}
+
 }  // namespace
 
 int main() {
@@ -221,6 +285,7 @@ int main() {
     fs::create_directories(tmp, ec);
     test_acvi_acvt_and_sink_roundtrip(tmp);
     test_mhc4_mean_projection_and_broadcast(tmp);
+    test_turn_checkpoint_cvec_key_matching();
     fs::remove_all(tmp, ec);
     std::printf("[archi_ds4_cvec_test] PASS=%d FAIL=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

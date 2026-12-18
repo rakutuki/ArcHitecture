@@ -857,4 +857,65 @@ inline void apply_mhc4_cvec_cpu(float* H_tc_hc_d, uint32_t tc, uint32_t hc, uint
     }
 }
 
+/// ControlVector state key matcher used by Ds4Engine::TurnCheckpoint so that
+/// switching ControlVector ON/OFF or changing scale1/scale2 within the same
+/// conversation never reuses SWA-128 / CSA2 KV snapshots computed under a
+/// different steering state (parity with mainline conversation_cache_b70.hpp).
+inline bool turn_checkpoint_cvec_matches(bool cp_on, float cp_scale1, float cp_scale2,
+                                         bool req_on, float req_scale1, float req_scale2) noexcept {
+    if (cp_on != req_on) return false;
+    if (!req_on) return true;
+    constexpr float kScaleEps = 1e-6f;
+    return std::isfinite(cp_scale1) && std::isfinite(req_scale1) &&
+           std::isfinite(cp_scale2) && std::isfinite(req_scale2) &&
+           (std::fabs(cp_scale1 - req_scale1) <= kScaleEps) &&
+           (std::fabs(cp_scale2 - req_scale2) <= kScaleEps);
+}
+
+/// Pure-CPU TurnCheckpoint slot selector shared directly by Ds4Engine::find_best_turn_checkpoint()
+/// and unit tests (archi_ds4_cvec_test).
+template <typename CpT>
+inline int select_best_turn_checkpoint_slot(const CpT* slots,
+                                            size_t n_slots,
+                                            const std::vector<int32_t>& prompt_tokens,
+                                            const std::vector<uint8_t>& prompt_dead,
+                                            bool has_vl,
+                                            uint32_t vl_count,
+                                            uint64_t vl_hash,
+                                            bool req_cvec_on,
+                                            float req_cvec_scale1,
+                                            float req_cvec_scale2) noexcept {
+    int best_slot = -1;
+    int32_t best_pos = 0;
+    const size_t T = prompt_tokens.size();
+    for (size_t i = 0; i < n_slots; ++i) {
+        const auto& cp = slots[i];
+        if (!cp.valid || cp.pos <= 0 || (size_t) cp.pos >= T) continue;
+        if (cp.has_vl != has_vl || cp.vl_token_count != vl_count || cp.vl_hash != vl_hash) continue;
+        if (!turn_checkpoint_cvec_matches(cp.cvec_on, cp.cvec_scale1, cp.cvec_scale2,
+                                          req_cvec_on, req_cvec_scale1, req_cvec_scale2)) {
+            continue;
+        }
+        if (cp.tokens.size() != (size_t) cp.pos || cp.dead.size() != (size_t) cp.pos) continue;
+        if (std::memcmp(cp.tokens.data(), prompt_tokens.data(), (size_t) cp.pos * sizeof(int32_t)) != 0) continue;
+        bool dead_ok = true;
+        if (has_vl) {
+            if (prompt_dead.size() < (size_t) cp.pos ||
+                std::memcmp(cp.dead.data(), prompt_dead.data(), (size_t) cp.pos) != 0) {
+                dead_ok = false;
+            }
+        } else {
+            for (int32_t p = 0; p < cp.pos; ++p) {
+                if (cp.dead[(size_t) p] != 0u) { dead_ok = false; break; }
+            }
+        }
+        if (!dead_ok) continue;
+        if (cp.pos > best_pos) {
+            best_pos = cp.pos;
+            best_slot = (int) i;
+        }
+    }
+    return best_slot;
+}
+
 }  // namespace archi_own::ds4_cvec

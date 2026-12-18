@@ -5,11 +5,20 @@ All notable changes to ArcHitecture-core are recorded here. The format follows K
 
 ## [1.13.0] - 2026-12-18
 
-**`ArcHitecture-X` Turbo & 5120d `mHC` ControlVector Support, Major Win32 GUI Launcher UX Upgrade (2-Tier Factory/Personal Profiles, 4-Tier Speed Mode, Temperature & Reasoning Budget, Hardware Diagnosis & Overspec Warnings, 4-Step `ArcHitecture-X` Setup Assistant), and Deterministic AI Agent PC Optimization Runbook.**
+**Major `ArcHitecture-X` (`DeepSeek-V4.1` 748B) Engine Turbo Acceleration (up to `21.27 tok/s` sustained coding / `2.63x` vs `v1.12.0`, `17.11 tok/s` 3-task average, ~60% faster initial load, up to `21.7x` multi-turn TTFT reduction), `5120d` `mHC` 4-Stream ControlVector Support, Major Win32 GUI Launcher UX Upgrade (2-Tier Factory/Personal Profiles, 4-Tier Speed Mode, Temperature & Reasoning Budget, Hardware Diagnosis & Overspec Warnings, 4-Step Setup Assistant), and Deterministic AI Agent PC Optimization Runbook.**
 
 Mainline `engine/` (including `engine/app/launcher_main.cpp` and `engine/app/vision_main.cpp`), `engine_q4/`, `include/`, `include_q4/`, and `own/runtime/eviction_guard_b70.hpp` remain **0-line modified** from `v1.12.0`, preserving byte-identical embedded SYCL SPIR-V images on both `architec.exe` (`92 images / 13,340,924 B`) and `architec-q4.exe` (`96 images / 13,440,028 B`), with `ContractionOff == 0` on `architec-ds4.exe`.
 
 ### Added
+- **`ArcHitecture-X` (`DeepSeek-V4.1` 748B) multi-stage throughput & latency acceleration (`engine_ds4/`, `own/ds4/`, `tools/`)**:
+  - **Turn-Boundary `SWA-128` + `CSA2` KV Snapshots**: 4-slot host ring checkpointing (`~11.25 MiB/slot`) across pre-`<think>` and turn-end boundaries cuts multi-turn TTFT by up to **`21.7x`** (`85.81 s -> 3.95 s` at 15K context), with strict ControlVector state-key matching (`cvec_on`, `cvec_scale1`, `cvec_scale2`) so toggling or rescaling Control Vectors within a conversation never reuses stale steered KV states.
+  - **Compact `DSpark` Offline Quantizer (`architec-ds4-quant.exe`, `tools/ds4_quantize_dspark.py`)**: Pure-MIT CPU quantizer converting the 9 `MXFP4` `DSpark` routed expert tensors to `IQ2_XXS`, `IQ1_S`, or `IQ2_S` while preserving all 69 non-expert tensors byte-identically, freeing **`+3.5 to +4.3 GiB`** of B70 VRAM (`+493 to +607` L1 expert slots).
+  - **Official Raw `MXFP8` Engram Streaming Packer & Xe2 SLM Kernel (`tools/ds4_pack_engram_mxfp8.py`, `own/ds4/kernels/engram_ds4_b70.hpp`)**: Single-pass streaming packer (`< 4 GiB` peak RAM) and Xe2 SLM 256-LUT `UE8M0` dequantization kernel (`0-ULP` parity with Python reference, automatic `Q5_K` / `MXFP8` dual-format detection).
+  - **Multimodal-Safe `P320` Expert Pruning & Global Knapsack STRP (`tools/ds4_prune_experts.py`, `--dump-router-stats`)**: Prunes 384 -> 320 experts with triple Vision/Tool protection floors (retaining `99.16%` text and `99.48%` Vision routing mass while keeping all 128 `DSpark` experts untouched) and pure `text_counts` / domain-balanced global 0-1 knapsack STRP profiles.
+  - **Direct Pinned Host USM L2 Zero-Copy DMA & Dual-Queue / 2x2 L3 Overlap (`own/ds4/memory/`, `engine_ds4/core/ds4_engine.hpp`)**: Eliminates per-round DDR5 staging copies via Direct Level Zero Host USM L2 (`--l2-gpu-split 1.0`, guarded by physical RAM + 6.0 GiB WDDM commit clamps), paired with a dedicated `q_copy_` Copy Engine queue and 2x2 lookahead L3 NVMe/H2D pipeline overlap.
+  - **Lossless `temp > 0` Speculative Rejection Sampling & Sync-Free `DSpark` (`engine_ds4/app/ds4_sampler.hpp`, `own/ds4/kernels/dspark_draft_b70.hpp`)**: Exact rejection sampling at `temperature > 0` with native `draft_max=5, p_min=0.45` peak tuning and GPU-side zero-host-sync `DsparkBuildPackedTasksKernel` (`ContractionOff == 0`).
+  - **L3-Spill-Free Dynamic L1 VRAM Promotion & Opt-In Active-Expert Speed Modes (`--l1-dynamic-promote`, `--expert-used`, `--expert-cum-mass`)**: 3-pass victim selection pinning the top 40% STRP core prevents L3 eviction spill while lifting L1 hit rates; strictly opt-in (CLI default remains 100% lossless `Top-6`, Static L1). Verified on Desktop B70 (`UD-IQ1_S P320` + `MXFP8`): coding (`eval_cpp`) sustained up to **`21.27 tok/s`** (`2.63x` vs `v1.12.0`), 3-task average up to **`17.11 tok/s`**, Japanese prose **`12.6–15.8 tok/s`**, initial load time reduced by **~60%** (~`104–115 s`), and 100% quality pass (**`8/8`** hard reasoning, 5-turn parallel `｜DSML｜` Agent, **`6/6`** strict `json_schema`, **`6/6`** real-image Vision, `non_jis = 0`).
+  - **Dual-NVMe Mirror Byte-Size Fail-Closed Guard (`own/ds4/memory/dual_nvme_expert_reader.hpp`)**: Rejects mismatched primary/mirror `experts.bin` byte lengths fail-closed at load time.
 - **`ArcHitecture-X` (`DeepSeek-V4.1` 5120d / `mHC` 4-stream) ControlVector steering & offline self-calibration (`own/ds4/runtime/cvec_tap_ds4.hpp`, `own/ds4/kernels/cvec_ds4_b70.hpp`, `engine_ds4/`, `own/serve/control_vector.py`, `tools/calibrate_cvec.py`)**:
   - Added `"deepseek41-5120d"` (`dim=5120`, `n_layers=40`, `layers=(4, 36)`) to `control_vector.py` and unlocked `ArcHitecture-X` ControlVector steering and one-click self-calibration in the GUI launcher while keeping default strictly OFF.
   - Implemented `ACVI`/`ACVT v1` residual tap at the CED-unpruned last prompt token (`pos = T - 1`) across all 40 layers, and SYCL `mHC` 4-stream mean projection / uniform 4-stream broadcast steering (`\bar{h}_L = \frac{1}{4}\sum_{s=0}^3 H_{L,s}`) with 0-ULP bypass when inactive and `ContractionOff == 0`.
@@ -25,7 +34,7 @@ Mainline `engine/` (including `engine/app/launcher_main.cpp` and `engine/app/vis
 
 ### Changed
 - Bumped `ARCHI_CORE_VERSION` to `architec-core-1.13.0` and DS4 engine version to `architec-ds4-1.13.0` (`engine/` and `engine_q4/` sources remain 0-line changed).
-- Added `tools/diagnose_pc.py`, `tools/calibrate_cvec.py`, and `docs/AI_AGENT_OPTIMIZATION_MANUAL_{JA,EN}.md` to `tools/package_release.py` binary release bundle.
+- Added `architec-ds4-quant.exe`, `tools/diagnose_pc.py`, `tools/calibrate_cvec.py`, and `docs/AI_AGENT_OPTIMIZATION_MANUAL_{JA,EN}.md` to `tools/package_release.py` binary release bundle.
 
 ## [1.12.0] - 2026-12-17
 

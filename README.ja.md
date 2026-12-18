@@ -34,7 +34,7 @@
 | **`ArcHitecture-F`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b`） | **32 GB+ RAM** / **10〜32 GB VRAM** | 最高速度・並列処理（単発 **141 tok/s**・4 並列 **209 tok/s**；10 GB 模擬 **101 tok/s**、Warm 起動 **3.8 s**） |
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` ＋ Loop アダプタ | **32 GB+ RAM** / **10–32 GB VRAM** | 数学・アルゴリズム等の難問に対する深思考モード（単発 **103 tok/s**・1×KV 省メモリ、Warm 起動 **3.8 s**） |
 | **`ArcHitecture-S`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b-iq4-xs`） | **32 GB 統合メモリ**（Core Ultra 200V / Arc 140V） | ノート PC 向け 3 層 UMA ゼロコピー推論（PL2 ピーク **31.2 tok/s**・PL1 17W 定常 **21.6 tok/s**・Warm 起動 **7.7 s**・**32K / 64K**・`--ephemeral` 機密モード） |
-| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214`（748B / `architec-x-deepseek41`） | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | フラッグシップ 3 階層 748B MoE（`architec-ds4.exe` ＋ `architec-ds4-vision.exe`、`UD-IQ1_S` P320 + MXFP8、4 段階 Speed Mode、`5120d` ControlVector、4 ステップ導入ガイド、VRAM 退避ガード内蔵） |
+| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214`（748B / `architec-x-deepseek41`） | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | フラッグシップ 3 階層 748B MoE（コーディング定常最大 **21.27 tok/s**［`v1.12.0` 比 **2.63×**］・3 種平均最大 **17.11 tok/s**・日本語散文 **12.6〜15.8 tok/s**・初回ロード約 **60% 短縮**［約 104〜115 秒］・マルチターン TTFT 最大 **21.7×** 短縮；`UD-IQ1_S` P320 + MXFP8 + Compact DSpark + Direct Pinned L2 + Dynamic L1、`5120d` ControlVector、4 段階 Speed Mode、4 ステップ導入ガイド） |
 
 ## クイックスタート（Windows）
 

@@ -5505,33 +5505,10 @@ private:
     int find_best_turn_checkpoint(const std::vector<int32_t>& prompt_tokens,
                                   const std::vector<uint8_t>& prompt_dead,
                                   bool has_vl, uint32_t vl_count, uint64_t vl_hash) const noexcept {
-        int best_slot = -1;
-        int32_t best_pos = 0;
-        const size_t T = prompt_tokens.size();
-        for (size_t i = 0; i < turn_checkpoints_.size(); ++i) {
-            const auto& cp = turn_checkpoints_[i];
-            if (!cp.valid || cp.pos <= 0 || (size_t) cp.pos >= T) continue;
-            if (cp.has_vl != has_vl || cp.vl_token_count != vl_count || cp.vl_hash != vl_hash) continue;
-            if (cp.tokens.size() != (size_t) cp.pos || cp.dead.size() != (size_t) cp.pos) continue;
-            if (std::memcmp(cp.tokens.data(), prompt_tokens.data(), (size_t) cp.pos * sizeof(int32_t)) != 0) continue;
-            bool dead_ok = true;
-            if (has_vl) {
-                if (prompt_dead.size() < (size_t) cp.pos ||
-                    std::memcmp(cp.dead.data(), prompt_dead.data(), (size_t) cp.pos) != 0) {
-                    dead_ok = false;
-                }
-            } else {
-                for (int32_t p = 0; p < cp.pos; ++p) {
-                    if (cp.dead[(size_t) p] != 0u) { dead_ok = false; break; }
-                }
-            }
-            if (!dead_ok) continue;
-            if (cp.pos > best_pos) {
-                best_pos = cp.pos;
-                best_slot = (int) i;
-            }
-        }
-        return best_slot;
+        return archi_own::ds4_cvec::select_best_turn_checkpoint_slot(
+            turn_checkpoints_.data(), turn_checkpoints_.size(),
+            prompt_tokens, prompt_dead, has_vl, vl_count, vl_hash,
+            req_cvec_on_, req_cvec_scale1_, req_cvec_scale2_);
     }
 
     bool save_turn_checkpoint(bool has_vl, uint32_t vl_count, uint64_t vl_hash, bool capture_dspark) {
@@ -5545,7 +5522,10 @@ private:
         size_t slot = 0u;
         bool picked = false;
         for (size_t i = 0; i < turn_checkpoints_.size(); ++i) {
-            if (turn_checkpoints_[i].valid && turn_checkpoints_[i].pos == cur_seq_pos_) {
+            if (turn_checkpoints_[i].valid && turn_checkpoints_[i].pos == cur_seq_pos_ &&
+                archi_own::ds4_cvec::turn_checkpoint_cvec_matches(
+                    turn_checkpoints_[i].cvec_on, turn_checkpoints_[i].cvec_scale1, turn_checkpoints_[i].cvec_scale2,
+                    req_cvec_on_, req_cvec_scale1_, req_cvec_scale2_)) {
                 slot = i;
                 picked = true;
                 break;
@@ -5575,6 +5555,9 @@ private:
         cp.has_vl = has_vl;
         cp.vl_token_count = vl_count;
         cp.vl_hash = vl_hash;
+        cp.cvec_on = req_cvec_on_;
+        cp.cvec_scale1 = req_cvec_on_ ? req_cvec_scale1_ : 0.0f;
+        cp.cvec_scale2 = req_cvec_on_ ? req_cvec_scale2_ : 0.0f;
 
         // Snapshot all 40-layer SWA-128 rings (~11.25 MiB total) to host RAM.
         const size_t per_layer = (size_t) kSwaRingCap * hp_.d_kv;
@@ -5671,6 +5654,9 @@ private:
         bool has_vl = false;
         uint32_t vl_token_count = 0;
         uint64_t vl_hash = 0;
+        bool cvec_on = false;
+        float cvec_scale1 = 0.0f;
+        float cvec_scale2 = 0.0f;
         std::vector<float> swa_rings_host;
         std::vector<Csa2SlotSnap> csa2_snaps;
         bool has_dspark_swa = false;
