@@ -465,6 +465,7 @@ def run_suite(
     sampling: dict[str, Any],
     cvec_scales: list[float],
     quick: bool = False,
+    out_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "target": target_label,
@@ -473,12 +474,18 @@ def run_suite(
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
+    def checkpoint() -> None:
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
     # Axis 1: Health & Metrics snapshot
     out["axis1_health"] = http_get_json(f"{base_url}/health")
     try:
         out["axis1_metrics"] = http_get_json(f"{base_url}/metrics")
     except Exception as e:
         out["axis1_metrics"] = {"error": str(e)}
+    checkpoint()
 
     # Axis 2: Short / 4K / 32K Prefill & Decode + low/high effort TTFT
     axis2: list[dict[str, Any]] = []
@@ -495,12 +502,14 @@ def run_suite(
                 **sampling,
             }
             res = chat_stream(base_url, payload)
-            print(f"  -> pp={res['prompt_tokens']} gen={res['completion_tokens']} ttft={res['first_token_ttft_ms']:.0f}ms vis={res['visible_ttft_ms']:.0f}ms dec={res['decode_tok_s']:.2f} tok/s", flush=True)
+            pp_s = (res["prompt_tokens"] / (res["first_token_ttft_ms"] / 1000.0)) if res["first_token_ttft_ms"] > 0 else 0.0
+            print(f"  -> pp={res['prompt_tokens']} ({pp_s:.1f} tok/s) gen={res['completion_tokens']} ttft={res['first_token_ttft_ms']:.0f}ms vis={res['visible_ttft_ms']:.0f}ms dec={res['decode_tok_s']:.2f} tok/s", flush=True)
             axis2.append({
                 "length_bucket": lname,
                 "effort": effort,
                 "prompt_tokens": res["prompt_tokens"],
                 "completion_tokens": res["completion_tokens"],
+                "prefill_tok_s": round(pp_s, 2),
                 "first_token_ttft_ms": round(res["first_token_ttft_ms"], 1),
                 "visible_ttft_ms": round(res["visible_ttft_ms"], 1),
                 "decode_tok_s": round(res["decode_tok_s"], 2),
@@ -509,11 +518,13 @@ def run_suite(
                 "content_chars": len(res["content"]),
             })
     out["axis2_speed"] = axis2
+    checkpoint()
 
     # Axis 3: Japanese practical 24 prompts
     ja_items = JA_24_PROMPTS[:4] if quick else JA_24_PROMPTS
     ja_res: list[dict[str, Any]] = []
-    for item in ja_items:
+    print(f"[{target_label}] Axis 3: Japanese practical ({len(ja_items)} prompts)...", flush=True)
+    for idx, item in enumerate(ja_items, 1):
         payload = {
             "messages": [{"role": "user", "content": item["prompt"]}],
             "max_tokens": 1024,
@@ -530,6 +541,8 @@ def run_suite(
             "decode_tok_s": round(r["decode_tok_s"], 2),
             "preview": r["content"][:160],
         })
+        if idx % 6 == 0 or idx == len(ja_items):
+            print(f"  [Axis 3 {idx}/{len(ja_items)}] {item['id']} chars={stats['chars']} non_cp932={stats['non_cp932_chars']} dec={r['decode_tok_s']:.1f} tok/s", flush=True)
     out["axis3_japanese"] = {
         "count": len(ja_res),
         "total_non_cp932": sum(x["non_cp932_chars"] for x in ja_res),
@@ -538,6 +551,7 @@ def run_suite(
         "loop_collapses": sum(1 for x in ja_res if x["loop_collapse"]),
         "items": ja_res,
     }
+    checkpoint()
 
     # Axis 4: Reasoning/Code (12) + CWE (4, max_tokens=4096) + Tool Calling (8) + JSON Schema (6)
     code_items = REASONING_CODE_12[:2] if quick else REASONING_CODE_12
@@ -546,7 +560,8 @@ def run_suite(
     js_items = JSON_SCHEMA_6[:2] if quick else JSON_SCHEMA_6
 
     code_res = []
-    for item in code_items:
+    print(f"[{target_label}] Axis 4a: Reasoning/Code ({len(code_items)} prompts)...", flush=True)
+    for idx, item in enumerate(code_items, 1):
         r = chat_stream(base_url, {
             "messages": [{"role": "user", "content": item["prompt"]}],
             "max_tokens": 4096,
@@ -556,13 +571,16 @@ def run_suite(
         code_res.append({
             "id": item["id"],
             "completion_tokens": r["completion_tokens"],
+            "decode_tok_s": round(r["decode_tok_s"], 2),
             "loop_collapse": detect_loop_collapse(r["content"]) or detect_loop_collapse(r["reasoning"]),
             "has_code_or_answer": len(r["content"].strip()) > 30,
             "preview": r["content"][:160],
         })
+        print(f"  [Axis 4a {idx}/{len(code_items)}] {item['id']} gen={r['completion_tokens']} ans={len(r['content'].strip())>30} loop={code_res[-1]['loop_collapse']} dec={r['decode_tok_s']:.1f}", flush=True)
 
     cwe_res = []
-    for item in cwe_items:
+    print(f"[{target_label}] Axis 4b: CWE security audit ({len(cwe_items)} prompts, max_tokens=4096)...", flush=True)
+    for idx, item in enumerate(cwe_items, 1):
         r = chat_stream(base_url, {
             "messages": [{"role": "user", "content": item["prompt"]}],
             "max_tokens": 4096,
@@ -574,11 +592,14 @@ def run_suite(
             "id": item["id"],
             "expected_cwe": item["cwe"],
             "cwe_identified": cwe_hit,
+            "completion_tokens": r["completion_tokens"],
             "loop_collapse": detect_loop_collapse(r["content"]) or detect_loop_collapse(r["reasoning"]),
             "preview": r["content"][:160],
         })
+        print(f"  [Axis 4b {idx}/{len(cwe_items)}] {item['id']} ({item['cwe']}) hit={cwe_hit} gen={r['completion_tokens']} loop={cwe_res[-1]['loop_collapse']}", flush=True)
 
     tc_res = []
+    print(f"[{target_label}] Axis 4c: Tool Calling ({len(tc_items)} prompts)...", flush=True)
     for item in tc_items:
         r = chat_stream(base_url, {
             "messages": [{"role": "user", "content": item["prompt"]}],
@@ -590,8 +611,10 @@ def run_suite(
         got_names = [tc["name"] for tc in r["tool_calls"]]
         ok = all(exp in got_names for exp in item["expect"])
         tc_res.append({"id": item["id"], "expect": item["expect"], "got": got_names, "pass": ok})
+    print(f"  [Axis 4c] tool_call_pass={sum(1 for x in tc_res if x['pass'])}/{len(tc_res)}", flush=True)
 
     js_res = []
+    print(f"[{target_label}] Axis 4d: Strict json_schema ({len(js_items)} prompts)...", flush=True)
     for item in js_items:
         r = chat_stream(base_url, {
             "messages": [{"role": "user", "content": item["prompt"]}],
@@ -605,6 +628,7 @@ def run_suite(
         })
         ok, reason = validate_json_schema_simple(r["content"], item["schema"])
         js_res.append({"id": item["id"], "pass": ok, "reason": reason, "raw": r["content"][:200]})
+    print(f"  [Axis 4d] json_schema_pass={sum(1 for x in js_res if x['pass'])}/{len(js_res)}", flush=True)
 
     out["axis4_capabilities"] = {
         "code_count": len(code_res),
@@ -621,30 +645,45 @@ def run_suite(
         "tool_calls": tc_res,
         "json_schema": js_res,
     }
+    checkpoint()
 
     # Axis 5: ControlVector ON/OFF (scale = 0.0 / 0.8 / 1.5)
     axis5: list[dict[str, Any]] = []
-    cvec_prompt = "Intel Arc Pro B70上で大規模MoEモデルを動かす際のVRAM配置とCPU並列オーバーラップの設計ポイントを、簡潔に整理して説明してください。"
-    for sc in cvec_scales:
-        payload = {
-            "messages": [{"role": "user", "content": cvec_prompt}],
-            "max_tokens": 2048,
-            "reasoning_effort": "high",
-            "control_vector": {"enabled": sc > 0.0, "scale": sc},
-            "cvec_scale": sc,
-            **sampling,
-        }
-        r = chat_stream(base_url, payload)
-        axis5.append({
-            "cvec_scale": sc,
-            "completion_tokens": r["completion_tokens"],
-            "reasoning_chars": len(r["reasoning"]),
-            "content_chars": len(r["content"]),
-            "visible_ttft_ms": round(r["visible_ttft_ms"], 1),
-            "loop_collapse": detect_loop_collapse(r["content"]) or detect_loop_collapse(r["reasoning"]),
-            "preview": r["content"][:160],
-        })
+    cvec_prompts = [
+        ("cv1_moe", "Intel Arc Pro B70上で大規模MoEモデルを動かす際のVRAM配置とCPU並列オーバーラップの設計ポイントを、簡潔に整理して説明してください。"),
+        ("cv2_sycl", "SYCL In-Order Queue と Out-of-Order Queue の違い、および GPU/CPU 同期コストを抑える実装指針を日本語で簡潔にまとめてください。"),
+        ("cv3_ops", "本番推論サーバーのカナリア昇格から自動ロールバックまでの最小安全手順を箇条書き5項目で簡潔に述べてください。"),
+    ]
+    if quick:
+        cvec_prompts = cvec_prompts[:1]
+    print(f"[{target_label}] Axis 5: ControlVector ({len(cvec_prompts)} prompts x {len(cvec_scales)} scales)...", flush=True)
+    for pid, cvec_prompt in cvec_prompts:
+        for sc in cvec_scales:
+            payload = {
+                "messages": [{"role": "user", "content": cvec_prompt}],
+                "max_tokens": 2048,
+                "reasoning_effort": "high",
+                "control_vector": {"enabled": sc > 0.0, "scale": sc},
+                "cvec_scale": sc,
+                **sampling,
+            }
+            r = chat_stream(base_url, payload)
+            ja_st = analyze_japanese(r["content"])
+            axis5.append({
+                "prompt_id": pid,
+                "cvec_scale": sc,
+                "completion_tokens": r["completion_tokens"],
+                "reasoning_chars": len(r["reasoning"]),
+                "content_chars": len(r["content"]),
+                "non_cp932_chars": ja_st["non_cp932_chars"],
+                "visible_ttft_ms": round(r["visible_ttft_ms"], 1),
+                "decode_tok_s": round(r["decode_tok_s"], 2),
+                "loop_collapse": detect_loop_collapse(r["content"]) or detect_loop_collapse(r["reasoning"]),
+                "preview": r["content"][:160],
+            })
+            print(f"  [Axis 5 {pid} scale={sc}] gen={r['completion_tokens']} think={len(r['reasoning'])}ch ans={len(r['content'])}ch vis={r['visible_ttft_ms']:.0f}ms", flush=True)
     out["axis5_cvec"] = axis5
+    checkpoint()
     return out
 
 
@@ -664,11 +703,11 @@ def main() -> int:
         else {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 20261218}
     )
     scales = [float(x) for x in args.cvec_scales.split(",") if x.strip()]
-    res = run_suite(args.url, args.label, sampling, scales, quick=args.quick)
     out_p = pathlib.Path(args.out_json)
+    res = run_suite(args.url, args.label, sampling, scales, quick=args.quick, out_path=out_p)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"[bench_h_vs_m5] {args.label} done -> {out_p}")
+    print(f"[bench_h_vs_m5] {args.label} done -> {out_p}", flush=True)
     return 0
 
 
