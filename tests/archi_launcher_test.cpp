@@ -1385,10 +1385,14 @@ void test_c2_conversation_id_and_json() {
 // ---------------------------------------------------------------- Wave 2-C2: model onboarding
 void test_c2_onboarding_catalog_and_disk() {
     const auto cat = get_model_onboarding_catalog();
-    CHECK(cat.size() == 6);
-    if (cat.size() == 6) {
+    CHECK(cat.size() == 7);
+    if (cat.size() == 7) {
         CHECK(cat[0].id == "auto" && cat[1].id == "ud-iq4-xs" && cat[2].id == "iq3-s");
         CHECK(cat[3].id == "gyro-m" && cat[4].id == "qwen4-35b-a3b" && cat[5].id == "qwen4-35b-a3b-iq4-xs");
+        CHECK(cat[6].id == "m5-nano");
+        CHECK(cat[6].ram_gib == 64 && cat[6].vram_gib == 32);
+        CHECK(std::fabs(cat[6].download_gib - 55.8) < 0.1);
+        CHECK(cat[6].label.find("ArcHitecture-M5") != std::string::npos);
         CHECK(cat[0].label == "自動推奨 (auto)");
         CHECK(cat[1].label.find("UD-IQ4_XS") == 0 && cat[1].label.find("87.2 GiB") != std::string::npos);
         CHECK(cat[4].label.find("Qwen4-35B-A3B") == 0 && cat[4].label.find("ArcHitecture-F") != std::string::npos);

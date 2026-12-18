@@ -719,10 +719,27 @@ inline EnvironmentStatus detect_environment(
     st.has_server_py = detect_serve_script(st.root_dir, st.server_py, st.serve_pythonpath);
 
     // (3) Model pack & native GGUF presence (strict check: never silently fall back when user specified a path)
-    if (cfg && !cfg->pack_dir.empty()) {
+    if (cfg && is_m5_config_hint(*cfg)) {
+        fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
+        fs::path gguf;
+        if (!cfg->m5_model_gguf.empty()) {
+            fs::path cand = resolve_rel_path(base, cfg->m5_model_gguf);
+            if (fs::is_regular_file(cand, ec)) gguf = cand.lexically_normal();
+        }
+        if (gguf.empty() && !cfg->pack_dir.empty()) {
+            fs::path pk = resolve_rel_path(base, cfg->pack_dir);
+            gguf = find_m5_gguf_in_dir(pk);
+        }
+        if (!gguf.empty()) {
+            st.has_model_pack = true;
+            st.model_pack_path = gguf.has_parent_path() ? gguf.parent_path() : gguf;
+            st.has_native_gguf = true;
+            st.native_gguf_path = gguf;
+        }
+    } else if (cfg && !cfg->pack_dir.empty()) {
         fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
         fs::path pk = resolve_rel_path(base, cfg->pack_dir);
-        if (is_valid_model_pack_dir(pk)) {
+        if (is_valid_model_pack_dir(pk) || is_valid_m5_model_path(pk)) {
             st.has_model_pack = true;
             st.model_pack_path = pk;
         }
@@ -731,11 +748,12 @@ inline EnvironmentStatus detect_environment(
             st.root_dir / L"models",
             st.root_dir / L"models" / L"packs",
             st.root_dir / L"data" / L"packs",
+            st.root_dir / L"data" / L"models",
         };
         for (const auto& packs : scan_roots) {
             if (!fs::is_directory(packs, ec)) continue;
             for (const auto& e : fs::directory_iterator(packs, ec)) {
-                if (e.is_directory(ec) && is_valid_model_pack_dir(e.path())) {
+                if (e.is_directory(ec) && (is_valid_model_pack_dir(e.path()) || is_valid_m5_model_path(e.path()))) {
                     st.has_model_pack = true;
                     st.model_pack_path = e.path().lexically_normal();
                     break;
@@ -744,7 +762,7 @@ inline EnvironmentStatus detect_environment(
             if (st.has_model_pack) break;
         }
     }
-    if (cfg && !cfg->native_gguf.empty()) {
+    if (!st.has_native_gguf && cfg && !cfg->native_gguf.empty()) {
         fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
         fs::path ng = resolve_rel_path(base, cfg->native_gguf);
         if (fs::is_regular_file(ng, ec)) {
@@ -819,7 +837,7 @@ inline std::wstring build_offline_compile_cmdline(
 
     script += cmake_cmd + L" --build " + quote_win_arg(bdir.wstring());
     if (preset == BuildPreset::GenericX86_64V3Release || preset == BuildPreset::Zen5B70Release) {
-        script += L" --target architec architec-q4 architec-vision architec-launcher";
+        script += L" --target architec architec-q4 architec-vision architec-launcher architec-ds4 architec-m5";
     } else if (preset == BuildPreset::CpuOnlyTools) {
         script += L" --target architec-vision architec-launcher";
     }
@@ -850,6 +868,8 @@ inline std::vector<ModelOnboardingSpec> get_model_onboarding_catalog() {
          44.1, 67.1, false},
         {"qwen4-35b-a3b-iq4-xs", "Qwen4-35B-A3B UD-IQ4_XS (ArcHitecture-Small / 32GB UMA / 約30.7 GiB)", 32, 16,
          30.7, 49.1, false},
+        {"m5-nano", "Mistral 5 Nano Preview MXFP4 (ArcHitecture-M5 / 64GB RAM[省RAM 13-26GB] / 32GB VRAM / 約55.8 GiB)", 64, 32,
+         55.8, 102.0, false},
     };
 }
 
@@ -1315,6 +1335,7 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
     };
 
     const bool is_x = (d.active_profile == FactoryProfileKind::X);
+    const bool is_m5 = (d.active_profile == FactoryProfileKind::M5);
     const bool is_h_or_n = (d.active_profile == FactoryProfileKind::H || d.active_profile == FactoryProfileKind::N);
     const bool is_l = (d.active_profile == FactoryProfileKind::L);
 
@@ -1326,6 +1347,12 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
                           "物理 RAM %.1f GiB に対してプロファイル %s は過大です (64 GB 推奨)。推奨: プロファイル %s。",
                           phys, factory_profile_id(d.active_profile).c_str(),
                           factory_profile_id(d.recommended_profile).c_str());
+            add_warn(buf, true);
+        } else if (is_m5 && phys < 48.0) {
+            char buf[320];
+            std::snprintf(buf, sizeof(buf),
+                          "物理 RAM %.1f GiB は ArcHitecture-M5 (64 GB 推奨・実使用 13〜26 GB) に不足しています。推奨: プロファイル %s。",
+                          phys, factory_profile_id(d.recommended_profile).c_str());
             add_warn(buf, true);
         } else if (is_l && phys < 24.0) {
             char buf[256];
@@ -1354,7 +1381,7 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
     }
 
     // 3. GPU VRAM / iGPU UMA check
-    if (hw.gpu.is_igpu_uma && (is_x || is_h_or_n || is_l)) {
+    if (hw.gpu.is_igpu_uma && (is_x || is_m5 || is_h_or_n || is_l)) {
         add_warn("iGPU UMA 環境 (" + hw.gpu.adapter_name + ") で大型 dGPU プロファイル " +
                      factory_profile_id(d.active_profile) + " が選択されています。推奨: プロファイル S (ArcHitecture-S)。",
                  true);
@@ -1363,6 +1390,12 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
             char buf[256];
             std::snprintf(buf, sizeof(buf),
                           "専用 VRAM %.1f GiB は ArcHitecture-X (32 GB 推奨) に不足しています。推奨: プロファイル %s。",
+                          vram, factory_profile_id(d.recommended_profile).c_str());
+            add_warn(buf, true);
+        } else if (is_m5 && vram < 28.0) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "専用 VRAM %.1f GiB は ArcHitecture-M5 (32 GB / Intel Arc Pro B70・B65 推奨) に不足しています。推奨: プロファイル %s。",
                           vram, factory_profile_id(d.recommended_profile).c_str());
             add_warn(buf, true);
         } else if ((is_h_or_n || is_l) && vram < 20.0) {
@@ -1374,7 +1407,12 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
         }
     }
 
-    // 4. ArcHitecture-X Dual-NVMe & physical disk isolation check
+    // 4. ArcHitecture-X Dual-NVMe & ArcHitecture-M5 NVMe fast-boot check
+    if (is_m5 && hw.primary_drive.valid && hw.primary_drive.is_sata_or_usb) {
+        add_warn("モデル配置先 (" + hw.primary_drive.root_path + ", " + hw.primary_drive.bus_type +
+                     ") が SATA/USB です。ArcHitecture-M5 の高速起動（15〜16秒）には NVMe SSD を推奨します。",
+                 false);
+    }
     if (is_x) {
         if (hw.primary_drive.valid && hw.primary_drive.is_sata_or_usb) {
             add_warn("本体パック配置先 (" + hw.primary_drive.root_path + ", " + hw.primary_drive.bus_type +
@@ -1399,7 +1437,9 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
     }
 
     // 5. Context length vs RAM / VRAM check
-    if (d.ram_diag.valid && phys <= 40.0 && cfg.max_context > 131072) {
+    if (is_m5 && cfg.max_context > 32768) {
+        add_warn("ArcHitecture-M5 の検証済み推奨コンテキスト長は 32768 (32K) です。", false);
+    } else if (d.ram_diag.valid && phys <= 40.0 && cfg.max_context > 131072) {
         add_warn("32 GB クラス RAM でコンテキスト長 " + std::to_string(cfg.max_context) +
                      " が設定されています。131072 (128K) 以下を推奨します。",
                  false);

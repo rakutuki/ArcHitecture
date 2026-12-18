@@ -480,7 +480,7 @@ def validate_diagnosis_schema(doc: dict[str, Any]) -> list[str]:
         if k not in st:
             errs.append(f"storage.{k} missing")
     rec = doc.get("recommendation", {})
-    if rec.get("profile") not in ("X", "H", "N", "L", "S"):
+    if rec.get("profile") not in ("X", "H", "N", "M5", "L", "S"):
         errs.append(f"recommendation.profile invalid: {rec.get('profile')!r}")
     if not isinstance(rec.get("max_context"), int) or rec["max_context"] < 4096:
         errs.append("recommendation.max_context must be int >= 4096")

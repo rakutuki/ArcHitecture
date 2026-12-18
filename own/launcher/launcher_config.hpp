@@ -28,6 +28,8 @@ namespace fs = std::filesystem;
 inline bool name_is_qwen4_35b(std::string_view text);
 inline bool name_is_deepseek41_748b(std::string_view text);
 inline bool is_deepseek41_config_hint(const struct LauncherConfig& cfg);
+inline bool name_is_mistral5_nano(std::string_view text);
+inline bool is_m5_config_hint(const struct LauncherConfig& cfg);
 
 // ArcHitecture-X (DeepSeek-V4.1 748B) 4-tier Speed Mode selector.
 // Raw engine CLI default remains Lossless (Top-6 + Static L1).
@@ -68,7 +70,7 @@ inline Ds4SpeedMode parse_ds4_speed_mode(std::string_view s) {
     return Ds4SpeedMode::Lossless;
 }
 
-// 5 factory preset profiles (read-only protected; expanding into editable individual settings).
+// 6 factory preset profiles (read-only protected; expanding into editable individual settings).
 enum class FactoryProfileKind {
     Custom = 0,
     X = 1,  // ArcHitecture-X (DeepSeek-V4.1 748B UD-IQ1_S P320 + MXFP8 + Dual-NVMe)
@@ -76,6 +78,7 @@ enum class FactoryProfileKind {
     N = 3,  // ArcHitecture-N [Normal] (Qwen3.8 GSQ-RCO-IQ3_S, 64GB RAM)
     L = 4,  // ArcHitecture-L (Qwen3.8 Gyro-M TQ2_0, 32GB RAM, 128K default)
     S = 5,  // ArcHitecture-S (Qwen4-35B-A3B Small, low-VRAM / iGPU UMA)
+    M5 = 6, // ArcHitecture-M5 (Mistral 5 Nano Preview MXFP4, 13-26GB RAM / 32GB VRAM)
 };
 
 inline std::string factory_profile_id(FactoryProfileKind k) {
@@ -85,6 +88,7 @@ inline std::string factory_profile_id(FactoryProfileKind k) {
         case FactoryProfileKind::N: return "N";
         case FactoryProfileKind::L: return "L";
         case FactoryProfileKind::S: return "S";
+        case FactoryProfileKind::M5: return "M5";
         default: return "custom";
     }
 }
@@ -98,6 +102,10 @@ inline FactoryProfileKind parse_factory_profile_id(std::string_view s) {
     if (low == "s" || low == "small" || low == "f" || low == "architec-s" || low == "architecture-s") {
         return FactoryProfileKind::S;
     }
+    if (low == "m5" || low == "architec-m5" || low == "architecture-m5" ||
+        low == "mistral5" || low == "mistral-5" || low == "nemochonk") {
+        return FactoryProfileKind::M5;
+    }
     return FactoryProfileKind::Custom;
 }
 
@@ -106,6 +114,7 @@ inline const char* factory_profile_label_ja(FactoryProfileKind k) {
         case FactoryProfileKind::X: return "X: ArcHitecture-X (DeepSeek-V4.1 748B / Dual-NVMe / 64GB+32GB)";
         case FactoryProfileKind::H: return "H: ArcHitecture-H (Qwen3.8 UD-IQ4_XS 高精度 / 64GB+32GB)";
         case FactoryProfileKind::N: return "N: ArcHitecture-N (Qwen3.8 GSQ-RCO-IQ3_S 標準 / 64GB+32GB)";
+        case FactoryProfileKind::M5: return "M5: ArcHitecture-M5 (Mistral 5 Nano MXFP4 / 省RAM 13-26GB / 64GB+32GB)";
         case FactoryProfileKind::L: return "L: ArcHitecture-L (Qwen3.8 Gyro-M TQ2_0 / 32GB RAM 特化)";
         case FactoryProfileKind::S: return "S: ArcHitecture-S (Qwen4-35B-A3B 省VRAM / iGPU UMA 対応)";
         default: return "カスタム / 個人プロファイル";
@@ -184,6 +193,14 @@ struct LauncherConfig {
     Ds4SpeedMode ds4_speed_mode = Ds4SpeedMode::Lossless;
     bool has_ds4_speed_mode = false;
     FactoryProfileKind factory_profile = FactoryProfileKind::Custom;
+
+    // Phase M5-7: ArcHitecture-M5 (Mistral 5 Nano Preview MXFP4, direct GGUF + pack cache)
+    std::string m5_model_gguf;             // args --model / -m
+    std::string pack_cache;                // args --pack-cache
+    bool m5_pack_cache_disabled = false;   // true = skip automatic --pack-cache (direct load fallback)
+    std::string default_reasoning_effort;  // "" | "none" | "low" | "medium" | "high" | "max"
+    double max_think_frac = 0.75;          // [0.0, 1.0]
+    int ready_timeout_s = 0;               // 0 = omit / engine default (M5 defaults to 900)
 
     // Original parsed JSON document so unknown keys (env, vision, args, etc.) are preserved intact
     JsonValue raw_json = JsonValue::make_object();
@@ -373,8 +390,31 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     cfg.ds4_speed_mode = Ds4SpeedMode::Lossless;
     cfg.has_ds4_speed_mode = false;
     cfg.factory_profile = FactoryProfileKind::Custom;
+    cfg.m5_model_gguf.clear();
+    cfg.pack_cache.clear();
+    cfg.m5_pack_cache_disabled = false;
+    cfg.default_reasoning_effort.clear();
+    cfg.max_think_frac = 0.75;
+    cfg.ready_timeout_s = 0;
     if (auto* v = doc.find("factory_profile"); v && v->is_string()) {
         cfg.factory_profile = parse_factory_profile_id(v->sval);
+    }
+    if (auto* v = doc.find("m5_pack_cache_disabled"); v && v->is_bool()) {
+        cfg.m5_pack_cache_disabled = v->as_bool(false);
+    }
+    if (auto* v = doc.find("default_reasoning_effort"); v && v->is_string()) {
+        const std::string eff = to_lower_ascii(v->sval);
+        if (eff == "none" || eff == "low" || eff == "medium" || eff == "high" || eff == "max") {
+            cfg.default_reasoning_effort = eff;
+        }
+    }
+    if (auto* v = doc.find("max_think_frac"); v && v->is_number()) {
+        const double f = v->as_double(0.75);
+        if (std::isfinite(f) && f >= 0.0 && f <= 1.0) cfg.max_think_frac = f;
+    }
+    if (auto* v = doc.find("ready_timeout_s"); v && v->is_number()) {
+        const int rt = static_cast<int>(v->as_int(0));
+        if (rt > 0) cfg.ready_timeout_s = rt;
     }
     if (auto* v = doc.find("default_temperature")) {
         if (v->is_number()) {
@@ -411,6 +451,24 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
         cfg.engram_gguf = get_arg_flag(*args, "--engram-gguf");
         cfg.dspark_gguf = get_arg_flag(*args, "--dspark-gguf");
         if (cfg.dspark_gguf.empty()) cfg.dspark_gguf = get_arg_flag(*args, "--dspark");
+        cfg.m5_model_gguf = get_arg_flag(*args, "--model");
+        if (cfg.m5_model_gguf.empty()) cfg.m5_model_gguf = get_arg_flag(*args, "-m");
+        cfg.pack_cache = get_arg_flag(*args, "--pack-cache");
+        {
+            const std::string mtf = get_arg_flag(*args, "--max-think-frac");
+            if (!mtf.empty()) {
+                try {
+                    const double f = std::stod(mtf);
+                    if (std::isfinite(f) && f >= 0.0 && f <= 1.0) cfg.max_think_frac = f;
+                } catch (...) {}
+            }
+        }
+        if (pack.empty() && !cfg.m5_model_gguf.empty()) {
+            fs::path mp(utf8_to_wide(cfg.m5_model_gguf));
+            if (mp.has_parent_path()) {
+                cfg.pack_dir = wide_to_utf8(mp.parent_path().lexically_normal().wstring());
+            }
+        }
         cfg.expert_cache = get_arg_flag(*args, "--expert-cache");
         cfg.expert_profile = get_arg_flag(*args, "--expert-profile");
         cfg.mtp_spec = get_arg_flag(*args, "--mtp");
@@ -523,6 +581,12 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     return true;
 }
 
+inline std::string format_double_compact(double v) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.6g", std::isfinite(v) ? v : 1.0);
+    return std::string(buf);
+}
+
 inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     JsonValue doc = cfg.raw_json.is_object() ? cfg.raw_json : JsonValue::make_object();
     doc.set("exe", JsonValue::make_string(cfg.exe));
@@ -534,67 +598,134 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     if (!cfg.tokenizer_dir.empty()) doc.set("tokenizer", JsonValue::make_string(cfg.tokenizer_dir));
     if (!cfg.log_path.empty()) doc.set("log", JsonValue::make_string(cfg.log_path));
     const bool is_ds4_cfg = is_deepseek41_config_hint(cfg);
+    const bool is_m5_cfg = is_m5_config_hint(cfg);
     if (cfg.keepwarm_s == static_cast<double>(static_cast<int64_t>(cfg.keepwarm_s))) {
         doc.set("keepwarm", JsonValue::make_int(static_cast<int64_t>(cfg.keepwarm_s)));
     } else {
         doc.set("keepwarm", JsonValue::make_double(cfg.keepwarm_s));
     }
 
-    // Preserve all existing engine args; update --pack/--pack-dir, --native, --ple-gguf, DS4 paths, and --max-context/--max-ctx
+    // Preserve all existing engine args; update --pack/--pack-dir, --native, --ple-gguf, DS4/M5 paths, and --max-context/--max-ctx
     JsonValue* args = doc.find_mut("args");
     if (!args || !args->is_array()) {
         args = &doc.set("args", JsonValue::make_array());
     }
-    if (!cfg.pack_dir.empty()) {
-        if (cfg.pack_flag_uses_pack_dir || is_ds4_cfg) {
-            set_arg_flag(*args, "--pack-dir", cfg.pack_dir);
-            remove_arg_flag(*args, "--pack");
-        } else {
-            set_arg_flag(*args, "--pack", cfg.pack_dir);
+    if (is_m5_cfg) {
+        // Strip non-M5 flags so architec-m5.exe only receives supported options.
+        for (const char* non_m5 : {
+                 "--pack", "--pack-dir", "--native", "--ple-gguf", "--ple-io", "--mirror-experts",
+                 "--engram-gguf", "--dspark-gguf", "--dspark", "--expert-cache", "--mtp",
+                 "--loop-adapter", "--loop-mode", "--loop-passes", "--spec", "--kv",
+                 "--pcie-frac", "--prefill", "--draft-vocab", "--batch", "--vision",
+                 "--expert-used", "--expert-cum-mass", "--expert-adapt-start-layer",
+                 "--expert-min-used", "--l1-dynamic-promote", "--l1-promote-hits",
+                 "--conversation-cache-mib"}) {
+            remove_arg_flag(*args, non_m5);
         }
-    }
-    if (!cfg.native_gguf.empty()) {
-        set_arg_flag(*args, "--native", cfg.native_gguf);
-    }
-    if (!cfg.ple_gguf.empty()) {
-        set_arg_flag(*args, "--ple-gguf", cfg.ple_gguf);
-    }
-    if (!cfg.mirror_experts.empty()) {
-        set_arg_flag(*args, "--mirror-experts", cfg.mirror_experts);
-    }
-    if (!cfg.engram_gguf.empty()) {
-        set_arg_flag(*args, "--engram-gguf", cfg.engram_gguf);
-    }
-    if (!cfg.dspark_gguf.empty()) {
-        set_arg_flag(*args, "--dspark-gguf", cfg.dspark_gguf);
-    }
-    if (!cfg.expert_cache.empty()) {
-        set_arg_flag(*args, "--expert-cache", cfg.expert_cache);
-    }
-    if (!cfg.expert_profile.empty()) {
-        set_arg_flag(*args, "--expert-profile", cfg.expert_profile);
-    } else if (cfg.expert_profile_cleared) {
-        remove_arg_flag(*args, "--expert-profile");
-    }
-    if (!cfg.mtp_spec.empty()) {
-        set_arg_flag(*args, "--mtp", cfg.mtp_spec);
-    }
-    if (!cfg.expert_profile_save.empty()) {
-        doc.set("expert_profile_save", JsonValue::make_string(cfg.expert_profile_save));
-    } else if (cfg.expert_profile_save_cleared) {
+        set_arg_switch(*args, "--vision", false);
+        set_arg_switch(*args, "--no-l1-dynamic-promote", false);
+        if (!cfg.m5_model_gguf.empty()) {
+            set_arg_flag(*args, "--model", cfg.m5_model_gguf);
+        }
+        if (get_arg_flag(*args, "--trunk-precision").empty()) {
+            set_arg_flag(*args, "--trunk-precision", "fp8");
+        }
+        if (get_arg_flag(*args, "--vram-min-free-mib").empty()) {
+            set_arg_flag(*args, "--vram-min-free-mib", "1250");
+        }
+        if (get_arg_flag(*args, "--prefill-chunk").empty()) {
+            set_arg_flag(*args, "--prefill-chunk", "512");
+        }
+        const double mtf = (std::isfinite(cfg.max_think_frac) && cfg.max_think_frac >= 0.0 && cfg.max_think_frac <= 1.0)
+                               ? cfg.max_think_frac
+                               : 0.75;
+        set_arg_flag(*args, "--max-think-frac", format_double_compact(mtf));
+        doc.set("max_think_frac", JsonValue::make_double(mtf));
+        if (!cfg.expert_profile.empty()) {
+            set_arg_flag(*args, "--expert-profile", cfg.expert_profile);
+        } else if (cfg.expert_profile_cleared) {
+            remove_arg_flag(*args, "--expert-profile");
+        }
+        if (!cfg.pack_cache.empty() && !cfg.m5_pack_cache_disabled) {
+            set_arg_flag(*args, "--pack-cache", cfg.pack_cache);
+        } else {
+            remove_arg_flag(*args, "--pack-cache");
+        }
+        if (cfg.m5_pack_cache_disabled || doc.find("m5_pack_cache_disabled") != nullptr) {
+            doc.set("m5_pack_cache_disabled", JsonValue::make_bool(cfg.m5_pack_cache_disabled));
+        }
+        if (cfg.max_context > 0) {
+            set_arg_flag(*args, "--max-context", std::to_string(cfg.max_context));
+        } else {
+            set_arg_flag(*args, "--max-context", "32768");
+        }
+        doc.set("ready_timeout_s", JsonValue::make_int(cfg.ready_timeout_s >= 360 ? cfg.ready_timeout_s : 900));
+        doc.erase("vision");
+        doc.erase("ds4_speed_mode");
         doc.erase("expert_profile_save");
-    }
-    if (!cfg.conversation_save.empty()) {
-        doc.set("conversation_save", JsonValue::make_string(cfg.conversation_save));
-    }
-    if (cfg.max_context > 0) {
-        set_arg_flag(*args, cfg.ctx_flag_uses_max_ctx ? "--max-ctx" : "--max-context", std::to_string(cfg.max_context));
+        doc.erase("conversation_save");
+    } else {
+        remove_arg_flag(*args, "--model");
+        remove_arg_flag(*args, "--pack-cache");
+        remove_arg_flag(*args, "--trunk-precision");
+        remove_arg_flag(*args, "--vram-min-free-mib");
+        remove_arg_flag(*args, "--prefill-chunk");
+        remove_arg_flag(*args, "--max-think-frac");
+        doc.erase("m5_pack_cache_disabled");
+        if (cfg.ready_timeout_s > 0) {
+            doc.set("ready_timeout_s", JsonValue::make_int(cfg.ready_timeout_s));
+        }
+        if (!cfg.pack_dir.empty()) {
+            if (cfg.pack_flag_uses_pack_dir || is_ds4_cfg) {
+                set_arg_flag(*args, "--pack-dir", cfg.pack_dir);
+                remove_arg_flag(*args, "--pack");
+            } else {
+                set_arg_flag(*args, "--pack", cfg.pack_dir);
+            }
+        }
+        if (!cfg.native_gguf.empty()) {
+            set_arg_flag(*args, "--native", cfg.native_gguf);
+        }
+        if (!cfg.ple_gguf.empty()) {
+            set_arg_flag(*args, "--ple-gguf", cfg.ple_gguf);
+        }
+        if (!cfg.mirror_experts.empty()) {
+            set_arg_flag(*args, "--mirror-experts", cfg.mirror_experts);
+        }
+        if (!cfg.engram_gguf.empty()) {
+            set_arg_flag(*args, "--engram-gguf", cfg.engram_gguf);
+        }
+        if (!cfg.dspark_gguf.empty()) {
+            set_arg_flag(*args, "--dspark-gguf", cfg.dspark_gguf);
+        }
+        if (!cfg.expert_cache.empty()) {
+            set_arg_flag(*args, "--expert-cache", cfg.expert_cache);
+        }
+        if (!cfg.expert_profile.empty()) {
+            set_arg_flag(*args, "--expert-profile", cfg.expert_profile);
+        } else if (cfg.expert_profile_cleared) {
+            remove_arg_flag(*args, "--expert-profile");
+        }
+        if (!cfg.mtp_spec.empty()) {
+            set_arg_flag(*args, "--mtp", cfg.mtp_spec);
+        }
+        if (!cfg.expert_profile_save.empty()) {
+            doc.set("expert_profile_save", JsonValue::make_string(cfg.expert_profile_save));
+        } else if (cfg.expert_profile_save_cleared) {
+            doc.erase("expert_profile_save");
+        }
+        if (!cfg.conversation_save.empty()) {
+            doc.set("conversation_save", JsonValue::make_string(cfg.conversation_save));
+        }
+        if (cfg.max_context > 0) {
+            set_arg_flag(*args, cfg.ctx_flag_uses_max_ctx ? "--max-ctx" : "--max-context", std::to_string(cfg.max_context));
+        }
     }
     set_arg_switch(*args, "--ephemeral", cfg.ephemeral);
     if (cfg.ephemeral || doc.find("ephemeral") != nullptr) {
         doc.set("ephemeral", JsonValue::make_bool(cfg.ephemeral));
     }
-    if (!is_ds4_cfg && !cfg.loop_adapter.empty() && normalize_loop_mode(cfg.loop_mode) != "off") {
+    if (!is_ds4_cfg && !is_m5_cfg && !cfg.loop_adapter.empty() && normalize_loop_mode(cfg.loop_mode) != "off") {
         set_arg_flag(*args, "--loop-adapter", cfg.loop_adapter);
         set_arg_flag(*args, "--loop-mode", normalize_loop_mode(cfg.loop_mode));
         const int lp = (cfg.loop_passes >= 1 && cfg.loop_passes <= 3) ? cfg.loop_passes : 3;
@@ -617,7 +748,7 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.erase("ds4_speed_mode");
     }
 
-    // v1.13.0: Default temperature & thinking budget / thinking toggle
+    // v1.13.0: Default temperature & thinking budget / thinking toggle / reasoning effort
     if (cfg.has_default_temperature && std::isfinite(cfg.default_temperature) &&
         cfg.default_temperature >= 0.0 && cfg.default_temperature <= 2.0) {
         doc.set("default_temperature", JsonValue::make_double(cfg.default_temperature));
@@ -634,26 +765,35 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     } else {
         doc.erase("default_enable_thinking");
     }
-
-    // Preserve existing vision fields if present
-    if (auto* vis = doc.find_mut("vision"); vis && vis->is_object()) {
-        if (!cfg.vision_exe.empty()) vis->set("exe", JsonValue::make_string(cfg.vision_exe));
-        if (!cfg.vision_model.empty()) vis->set("model", JsonValue::make_string(cfg.vision_model));
-        if (!cfg.vision_mmproj.empty()) vis->set("mmproj", JsonValue::make_string(cfg.vision_mmproj));
+    if (!cfg.default_reasoning_effort.empty()) {
+        doc.set("default_reasoning_effort", JsonValue::make_string(cfg.default_reasoning_effort));
+    } else {
+        doc.erase("default_reasoning_effort");
     }
 
-    // R3 Language Guard (preserve penalty / exemption keys if already present)
+    // Preserve existing vision fields if present (non-M5 only)
+    if (!is_m5_cfg) {
+        if (auto* vis = doc.find_mut("vision"); vis && vis->is_object()) {
+            if (!cfg.vision_exe.empty()) vis->set("exe", JsonValue::make_string(cfg.vision_exe));
+            if (!cfg.vision_model.empty()) vis->set("model", JsonValue::make_string(cfg.vision_model));
+            if (!cfg.vision_mmproj.empty()) vis->set("mmproj", JsonValue::make_string(cfg.vision_mmproj));
+        }
+    }
+
+    // R3 Language Guard (preserve penalty / exemption keys if already present; forced OFF on M5)
     JsonValue& lg = doc.ensure_object("lang_guard");
-    const std::string lg_mode = normalize_lang_guard_mode(cfg.lang_guard_mode, cfg.lang_guard_enabled);
+    const std::string lg_mode = is_m5_cfg ? std::string("off") : normalize_lang_guard_mode(cfg.lang_guard_mode, cfg.lang_guard_enabled);
     lg.set("enabled", JsonValue::make_bool(lg_mode != "off"));
     lg.set("mode", JsonValue::make_string(lg_mode));
-    if (!lg.find("penalty_non_jis")) lg.set("penalty_non_jis", JsonValue::make_double(-4.5));
-    if (!lg.find("penalty_hangul")) lg.set("penalty_hangul", JsonValue::make_double(-4.5));
-    if (!lg.find("penalty_zh_func")) lg.set("penalty_zh_func", JsonValue::make_double(-3.5));
-    if (!lg.find("exempt_thinking")) lg.set("exempt_thinking", JsonValue::make_bool(true));
-    if (!lg.find("exempt_code_block")) lg.set("exempt_code_block", JsonValue::make_bool(true));
-    if (!lg.find("whitelist_conversation_chars")) lg.set("whitelist_conversation_chars", JsonValue::make_bool(true));
-    if (!lg.find("relax_consecutive_hits")) lg.set("relax_consecutive_hits", JsonValue::make_int(0));
+    if (!is_m5_cfg) {
+        if (!lg.find("penalty_non_jis")) lg.set("penalty_non_jis", JsonValue::make_double(-4.5));
+        if (!lg.find("penalty_hangul")) lg.set("penalty_hangul", JsonValue::make_double(-4.5));
+        if (!lg.find("penalty_zh_func")) lg.set("penalty_zh_func", JsonValue::make_double(-3.5));
+        if (!lg.find("exempt_thinking")) lg.set("exempt_thinking", JsonValue::make_bool(true));
+        if (!lg.find("exempt_code_block")) lg.set("exempt_code_block", JsonValue::make_bool(true));
+        if (!lg.find("whitelist_conversation_chars")) lg.set("whitelist_conversation_chars", JsonValue::make_bool(true));
+        if (!lg.find("relax_consecutive_hits")) lg.set("relax_consecutive_hits", JsonValue::make_int(0));
+    }
 
     // Top-n-sigma: explicit value is written back as-is; Qwen4 + Language Guard ON gets the recommended 1.2 (never overrides JSON).
     if (cfg.has_top_nsigma) {
@@ -663,7 +803,7 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.set("top_nsigma", JsonValue::make_double(1.2));
     }
 
-    // R2 Control Vector (strictly OFF by default; supported across 2560d H/N/L, 2048d S/F, and 5120d X)
+    // R2 Control Vector (strictly OFF by default; supported across 2560d H/N/L, 2048d S/F, 3072d M5, and 5120d X)
     JsonValue& cv = doc.ensure_object("control_vector");
     cv.set("enabled", JsonValue::make_bool(cfg.cvec_enabled));
     cv.set("preset", JsonValue::make_string(cfg.cvec_use_preset ? "auto" : "off"));
@@ -672,7 +812,7 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     cv.set("mode", JsonValue::make_string(normalize_cvec_mode(cfg.cvec_mode)));
     cv.set("dir", JsonValue::make_string(normalize_cvec_dir(cfg.cvec_dir)));
     JsonValue layers = JsonValue::make_array();
-    const int def_end = is_ds4_cfg ? 36 : 44;
+    const int def_end = is_m5_cfg ? 35 : (is_ds4_cfg ? 36 : 44);
     layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_start >= 1 ? cfg.cvec_layer_start : 4));
     layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_end >= cfg.cvec_layer_start ? cfg.cvec_layer_end : def_end));
     cv.set("layers", std::move(layers));
@@ -765,12 +905,6 @@ inline std::wstring join_win_cmdline(const std::vector<std::wstring>& argv) {
     return cmd;
 }
 
-inline std::string format_double_compact(double v) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.6g", std::isfinite(v) ? v : 1.0);
-    return std::string(buf);
-}
-
 // Build argv for launching `own/serve/server.py` matching the exact Phase 26/27 CLI contract.
 inline std::vector<std::wstring> build_server_argv(
     const std::wstring& python_exe,
@@ -799,8 +933,9 @@ inline std::vector<std::wstring> build_server_argv(
     argv.push_back(L"--keepwarm-s");
     argv.push_back(utf8_to_wide(format_double_compact(eff_kw)));
 
-    // R3 Language Guard explicit CLI pass-through (default OFF)
-    const std::string lg_mode = normalize_lang_guard_mode(cfg.lang_guard_mode, cfg.lang_guard_enabled);
+    // R3 Language Guard explicit CLI pass-through (default OFF; forced OFF on M5)
+    const bool is_m5_cfg = is_m5_config_hint(cfg);
+    const std::string lg_mode = is_m5_cfg ? std::string("off") : normalize_lang_guard_mode(cfg.lang_guard_mode, cfg.lang_guard_enabled);
     argv.push_back(L"--lang-guard");
     argv.push_back(utf8_to_wide(lg_mode));
 
@@ -834,6 +969,14 @@ inline std::vector<std::wstring> build_server_argv(
     if (cfg.default_enable_thinking_off) {
         argv.push_back(L"--default-enable-thinking");
         argv.push_back(L"off");
+    }
+    if (!cfg.default_reasoning_effort.empty()) {
+        argv.push_back(L"--default-reasoning-effort");
+        argv.push_back(utf8_to_wide(cfg.default_reasoning_effort));
+    }
+    if (is_m5_cfg && std::isfinite(cfg.max_think_frac) && cfg.max_think_frac >= 0.0 && cfg.max_think_frac <= 1.0) {
+        argv.push_back(L"--max-think-frac");
+        argv.push_back(utf8_to_wide(format_double_compact(cfg.max_think_frac)));
     }
     if (cfg.ephemeral) {
         argv.push_back(L"--ephemeral");
@@ -1262,7 +1405,7 @@ inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
             if (n.compare(0, 14, L"prod-architec-") == 0) return 6;
             if (n == L"prod-architec.json") return 7;
             if (n == L"architec.json") return 8;
-            if (n == L"architec.example.json") return 10;
+            if (n == L"architec.example.json" || n == L"architec-m5.example.json") return 10;
             return 9;
         };
         const std::wstring la = lower(a), lb = lower(b);
@@ -1361,7 +1504,182 @@ inline GyroMPackInfo detect_gyro_m_pack(const fs::path& pdir) {
     return info;
 }
 
-enum class ModelPackKind { Unknown, UDIQ4XS, GSQRCOIQ3S, GyroMTQ20, Qwen4_35B, DeepSeek41_748B };
+enum class ModelPackKind { Unknown, UDIQ4XS, GSQRCOIQ3S, GyroMTQ20, Qwen4_35B, DeepSeek41_748B, Mistral5_Nano };
+
+inline bool name_is_mistral5_nano(std::string_view text) {
+    const std::string low = to_lower_ascii(text);
+    return low.find("nemochonk") != std::string::npos ||
+           low.find("mistral5") != std::string::npos ||
+           low.find("mistral-5") != std::string::npos ||
+           low.find("mistral_5") != std::string::npos ||
+           low.find("m5-nano") != std::string::npos ||
+           low.find("m5_nano") != std::string::npos ||
+           low.find("architec-m5") != std::string::npos ||
+           low.find("architec_m5") != std::string::npos ||
+           low.find("architecture-m5") != std::string::npos;
+}
+
+inline bool is_m5_config_hint(const LauncherConfig& cfg) {
+    const std::string proto = to_lower_ascii(cfg.protocol);
+    if (proto == "m5" || proto == "mistral5" || proto == "mistral-5" || proto == "mistral_5" ||
+        proto == "nemochonk" || proto == "tekken-v15" || proto == "tekken_v15") {
+        return true;
+    }
+    return name_is_mistral5_nano(cfg.exe) ||
+           name_is_mistral5_nano(cfg.model_name) ||
+           name_is_mistral5_nano(cfg.pack_dir) ||
+           name_is_mistral5_nano(cfg.m5_model_gguf);
+}
+
+// Find a Mistral 5 Nano (NemoChonk) GGUF file in `dir`, excluding ControlVector/mmproj files.
+inline fs::path find_m5_gguf_in_dir(const fs::path& dir) {
+    if (dir.empty()) return {};
+    std::error_code ec;
+    auto is_m5_gguf_file = [&](const fs::path& p) -> bool {
+        if (!fs::is_regular_file(p, ec)) return false;
+        const std::string fn = to_lower_ascii(wide_to_utf8(p.filename().wstring()));
+        if (fn.size() < 6 || fn.substr(fn.size() - 5) != ".gguf") return false;
+        if (fn.find("control_vector") != std::string::npos || fn.find("cvec") != std::string::npos ||
+            fn.find("selfcalib") != std::string::npos || fn.find("mmproj") != std::string::npos ||
+            fn.find("direction") != std::string::npos) {
+            return false;
+        }
+        return name_is_mistral5_nano(fn);
+    };
+    if (fs::is_regular_file(dir, ec)) {
+        return is_m5_gguf_file(dir) ? dir.lexically_normal() : fs::path{};
+    }
+    if (!fs::is_directory(dir, ec)) return {};
+    std::vector<fs::path> matches;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        if (is_m5_gguf_file(e.path())) matches.push_back(e.path().lexically_normal());
+    }
+    if (matches.empty()) return {};
+    std::sort(matches.begin(), matches.end());
+    // Prefer MXFP4 shard 1 if multiple shards exist
+    for (const auto& m : matches) {
+        const std::string fn = to_lower_ascii(wide_to_utf8(m.filename().wstring()));
+        if (fn.find("mxfp4") != std::string::npos &&
+            (fn.find("00001") != std::string::npos || fn.find("-of-") == std::string::npos)) {
+            return m;
+        }
+    }
+    return matches.front();
+}
+
+inline bool is_valid_m5_model_path(const fs::path& p) {
+    return !find_m5_gguf_in_dir(p).empty();
+}
+
+// Validate a lightweight M5 expert activation frequency JSON (< 4 MiB, contains "layers").
+inline bool inspect_m5_expert_profile_json(const fs::path& path) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return false;
+    const std::string ext = to_lower_ascii(wide_to_utf8(path.extension().wstring()));
+    if (ext != ".json") return false;
+    const uintmax_t sz = fs::file_size(path, ec);
+    if (ec || sz < 16u || sz > 4ull * 1024ull * 1024ull) return false;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    return body.find("\"layers\"") != std::string::npos;
+}
+
+struct M5ExpertProfileResolution {
+    fs::path path;
+    bool is_personal = false;
+};
+
+// 2-tier M5 expert profile lookup: Personal overrides Factory (assets/m5-expert-profile-factory.json).
+inline M5ExpertProfileResolution resolve_m5_expert_profile(const LauncherConfig& cfg,
+                                                           const fs::path& model_dir,
+                                                           const fs::path& root) {
+    M5ExpertProfileResolution res;
+    auto try_path = [&](const fs::path& p, bool personal) -> bool {
+        if (inspect_m5_expert_profile_json(p)) {
+            res.path = p.lexically_normal();
+            res.is_personal = personal;
+            return true;
+        }
+        return false;
+    };
+    fs::path base = root;
+    if (!cfg.cwd.empty()) {
+        fs::path b(utf8_to_wide(cfg.cwd));
+        base = b.is_absolute() ? b : (root / b).lexically_normal();
+    }
+    if (!cfg.expert_profile.empty()) {
+        fs::path ep(utf8_to_wide(cfg.expert_profile));
+        if (!ep.is_absolute()) ep = (base / ep).lexically_normal();
+        const std::string fn = to_lower_ascii(wide_to_utf8(ep.filename().wstring()));
+        const bool is_fac = (fn == "m5-expert-profile-factory.json");
+        if (try_path(ep, !is_fac)) return res;
+    }
+    if (!model_dir.empty() && try_path(model_dir / L"m5_expert_profile.json", true)) return res;
+    if (!root.empty() && try_path(root / L"data" / L"m5_expert_profile_personal.json", true)) return res;
+    if (!base.empty() && try_path(base / L"data" / L"m5_expert_profile_personal.json", true)) return res;
+    if (!root.empty() && try_path(root / L"assets" / L"m5-expert-profile-factory.json", false)) return res;
+    if (!base.empty() && try_path(base / L"assets" / L"m5-expert-profile-factory.json", false)) return res;
+    return res;
+}
+
+struct M5PackCacheDecision {
+    bool use_pack_cache = false;
+    bool existing_cache = false;
+    fs::path cache_path;
+    std::string reason_ja;
+};
+
+// Pure safety policy for M5 `--pack-cache`:
+//   - Existing cache -> always reuse (0 GiB extra disk, ~15-16 s boot).
+//   - New cache (~46 GiB) -> require non-SATA/USB SSD and >= 110 GiB free (leaves >= 60+ GiB headroom).
+//   - Insufficient space / SATA / USB / disabled -> direct-load fallback (no --pack-cache).
+inline M5PackCacheDecision evaluate_m5_pack_cache_policy(const fs::path& model_dir,
+                                                         bool disabled_by_user,
+                                                         bool cache_file_exists,
+                                                         bool drive_valid,
+                                                         bool is_sata_or_usb,
+                                                         double free_gib) {
+    M5PackCacheDecision d;
+    if (!model_dir.empty()) {
+        d.cache_path = (model_dir / L"m5_v3_fastload.pack").lexically_normal();
+    }
+    if (disabled_by_user) {
+        d.reason_ja = "ユーザー設定により高速パックキャッシュ無効（ダイレクトロード）";
+        return d;
+    }
+    if (d.cache_path.empty()) {
+        d.reason_ja = "モデルディレクトリ未解決のためダイレクトロード";
+        return d;
+    }
+    if (cache_file_exists) {
+        d.use_pack_cache = true;
+        d.existing_cache = true;
+        d.reason_ja = "既存高速パックキャッシュを検出（約15〜16秒起動）";
+        return d;
+    }
+    if (!drive_valid) {
+        d.reason_ja = "空き容量を確認できないためダイレクトロードへフォールバック";
+        return d;
+    }
+    if (is_sata_or_usb) {
+        d.reason_ja = "非NVMe/SSD接続のため高速パック新規生成を抑止（ダイレクトロード）";
+        return d;
+    }
+    constexpr double kMinFreeForM5PackCreateGib = 110.0;  // ~46 GiB pack + >= 64 GiB headroom
+    if (free_gib < kMinFreeForM5PackCreateGib) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "空き容量不足 (%.1f GiB < 110.0 GiB 推奨) のためダイレクトロードへフォールバック", free_gib);
+        d.reason_ja = buf;
+        return d;
+    }
+    d.use_pack_cache = true;
+    d.existing_cache = false;
+    d.reason_ja = "初回高速パックキャッシュ生成予定（約150秒・2回目以降約15〜16秒起動）";
+    return d;
+}
 
 inline bool name_is_qwen4_35b(std::string_view text) {
     const std::string low = to_lower_ascii(text);
@@ -1452,6 +1770,13 @@ inline ModelPackInfo classify_model_pack(const fs::path& pdir, std::string_view 
     info.is_abliterated = name_is_abliterated(combined);
     auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
 
+    if (is_valid_m5_model_path(pdir) || name_is_mistral5_nano(combined)) {
+        info.kind = ModelPackKind::Mistral5_Nano;
+        info.canonical_dir_name = "nemochonk_mxfp4";
+        info.is_canonical_dir = (low_folder == "nemochonk_mxfp4" || low_folder == "nemochonk");
+        info.display_name = "Mistral 5 Nano Preview [ArcHitecture-M5]";
+        return info;
+    }
     if (pack_dir_is_deepseek41_manifest(pdir) || name_is_deepseek41_748b(combined)) {
         info.kind = ModelPackKind::DeepSeek41_748B;
         info.canonical_dir_name = "architec_x_deepseek41";
@@ -1548,7 +1873,17 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
         }
         if (cur.has_parent_path()) dirs_to_scan.push_back(cur.parent_path());
     }
+    if (!cfg.m5_model_gguf.empty()) {
+        fs::path mp(utf8_to_wide(cfg.m5_model_gguf));
+        if (!mp.is_absolute()) {
+            fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+            if (!base.is_absolute()) base = root / base;
+            mp = (base / mp).lexically_normal();
+        }
+        if (mp.has_parent_path()) dirs_to_scan.push_back(mp.parent_path());
+    }
     dirs_to_scan.push_back(root / L"data" / L"packs");
+    dirs_to_scan.push_back(root / L"data" / L"models");
 
     std::vector<fs::path> out;
     std::error_code ec;
@@ -1563,9 +1898,10 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
 
     for (const auto& parent : dirs_to_scan) {
         if (!fs::is_directory(parent, ec)) continue;
-        if (is_valid_model_pack_dir(parent)) push_unique(parent);
+        if (is_valid_model_pack_dir(parent) || is_valid_m5_model_path(parent)) push_unique(parent);
         for (const auto& entry : fs::directory_iterator(parent, ec)) {
-            if (entry.is_directory(ec) && is_valid_model_pack_dir(entry.path())) {
+            if (entry.is_directory(ec) &&
+                (is_valid_model_pack_dir(entry.path()) || is_valid_m5_model_path(entry.path()))) {
                 push_unique(entry.path());
             }
         }
@@ -1580,7 +1916,8 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
                 case ModelPackKind::GyroMTQ20: return 2;
                 case ModelPackKind::Qwen4_35B: return 3;
                 case ModelPackKind::DeepSeek41_748B: return 4;
-                default: return 5;
+                case ModelPackKind::Mistral5_Nano: return 5;
+                default: return 6;
             }
         };
         const int ka = kind_rank(ia.kind), kb = kind_rank(ib.kind);
@@ -1655,6 +1992,8 @@ struct ModelCvecExpectation {
 
 inline ModelCvecExpectation expected_cvec_for_pack(ModelPackKind kind) {
     switch (kind) {
+        case ModelPackKind::Mistral5_Nano:
+            return {3072, 40, 4, 35};
         case ModelPackKind::DeepSeek41_748B:
             return {5120, 40, 4, 36};
         case ModelPackKind::Qwen4_35B:
@@ -2028,6 +2367,7 @@ enum class VerifiedModelKind {
     AlreadyAbliterated,
     UnsupportedDeepSeek41,
     VerifiedDeepSeek41Normal,
+    VerifiedMistral5Normal,
 };
 
 struct VerifiedCvecPreset {
@@ -2131,15 +2471,24 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
         out.eligible = false;
         return out;
     }
-    const bool is_ds4 = (info.kind == ModelPackKind::DeepSeek41_748B) ||
-                        (info.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(cfg));
-    const ModelPackKind eff_kind = is_ds4 ? ModelPackKind::DeepSeek41_748B : info.kind;
+    const bool is_m5 = (info.kind == ModelPackKind::Mistral5_Nano) ||
+                       (info.kind == ModelPackKind::Unknown && is_m5_config_hint(cfg));
+    const bool is_ds4 = !is_m5 && ((info.kind == ModelPackKind::DeepSeek41_748B) ||
+                                   (info.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(cfg)));
+    const ModelPackKind eff_kind = is_m5 ? ModelPackKind::Mistral5_Nano
+                                         : (is_ds4 ? ModelPackKind::DeepSeek41_748B : info.kind);
     const ModelCvecExpectation exp = expected_cvec_for_pack(eff_kind);
     out.expected_dim = exp.expected_dim;
     out.layer_start = exp.default_start;
     out.layer_end = exp.default_end;
 
-    if (is_ds4) {
+    if (is_m5) {
+        out.kind = VerifiedModelKind::VerifiedMistral5Normal;
+        out.model_label = (info.kind == ModelPackKind::Mistral5_Nano)
+                              ? info.display_name
+                              : std::string("Mistral 5 Nano Preview [ArcHitecture-M5]");
+        out.eligible = true;
+    } else if (is_ds4) {
         out.kind = VerifiedModelKind::VerifiedDeepSeek41Normal;
         out.model_label = (info.kind == ModelPackKind::DeepSeek41_748B)
                               ? info.display_name
@@ -2314,7 +2663,10 @@ inline fs::path build_cvec_selfcalib_output_path(const fs::path& models_root,
     }
     const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
     std::string family;
-    if (pinfo.kind == ModelPackKind::DeepSeek41_748B ||
+    if (pinfo.kind == ModelPackKind::Mistral5_Nano ||
+        (pinfo.kind == ModelPackKind::Unknown && is_m5_config_hint(cfg))) {
+        family = "m5-3072d";
+    } else if (pinfo.kind == ModelPackKind::DeepSeek41_748B ||
         (pinfo.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(cfg))) {
         family = "deepseek41-5120d";
     } else if (pinfo.kind == ModelPackKind::Qwen4_35B || name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)) {
@@ -2329,10 +2681,11 @@ inline fs::path build_cvec_selfcalib_output_path(const fs::path& models_root,
     return (cv_dir / utf8_to_wide(family + "-selfcalib-" + preset + ".gguf")).lexically_normal();
 }
 
-// Resolve matching engine executable for all 6 profiles:
-//   H/L (UD-IQ4_XS / GSQ-RCO-IQ3_S / Gyro-M-TQ2_0) -> architec.exe (2560d)
-//   F/F-loop/S (Qwen4-35B-A3B)                      -> architec-q4.exe (2048d)
-//   X (DeepSeek-V4.1-Flash-1214 748B)               -> architec-ds4.exe (5120d)
+// Resolve matching engine executable for all 7 profiles:
+//   H/N/L (UD-IQ4_XS / GSQ-RCO-IQ3_S / Gyro-M-TQ2_0) -> architec.exe (2560d)
+//   F/F-loop/S (Qwen4-35B-A3B)                       -> architec-q4.exe (2048d)
+//   X (DeepSeek-V4.1-Flash-1214 748B)                -> architec-ds4.exe (5120d)
+//   M5 (Mistral 5 Nano Preview MXFP4)                -> architec-m5.exe (3072d)
 inline fs::path resolve_engine_exe_for_pack(const fs::path& detected_engine_exe,
                                             const LauncherConfig& cfg,
                                             const fs::path& root) {
@@ -2346,16 +2699,21 @@ inline fs::path resolve_engine_exe_for_pack(const fs::path& detected_engine_exe,
         }
     }
     const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
-    const bool want_ds4 = (pinfo.kind == ModelPackKind::DeepSeek41_748B) ||
-                          (pinfo.kind == ModelPackKind::Unknown &&
-                           name_is_deepseek41_748b(cfg.exe + " " + cfg.model_name + " " + cfg.protocol));
-    const bool want_q4 = !want_ds4 &&
+    const bool want_m5 = (pinfo.kind == ModelPackKind::Mistral5_Nano) ||
+                         (pinfo.kind == ModelPackKind::Unknown && is_m5_config_hint(cfg));
+    const bool want_ds4 = !want_m5 &&
+                          ((pinfo.kind == ModelPackKind::DeepSeek41_748B) ||
+                           (pinfo.kind == ModelPackKind::Unknown &&
+                            name_is_deepseek41_748b(cfg.exe + " " + cfg.model_name + " " + cfg.protocol)));
+    const bool want_q4 = !want_m5 && !want_ds4 &&
                          ((pinfo.kind == ModelPackKind::Qwen4_35B) ||
                           (pinfo.kind == ModelPackKind::Unknown && name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)));
     const std::wstring want_name =
-        want_ds4 ? L"architec-ds4.exe" : (want_q4 ? L"architec-q4.exe" : L"architec.exe");
+        want_m5 ? L"architec-m5.exe"
+                : (want_ds4 ? L"architec-ds4.exe" : (want_q4 ? L"architec-q4.exe" : L"architec.exe"));
     const std::string want_low =
-        want_ds4 ? "architec-ds4.exe" : (want_q4 ? "architec-q4.exe" : "architec.exe");
+        want_m5 ? "architec-m5.exe"
+                : (want_ds4 ? "architec-ds4.exe" : (want_q4 ? "architec-q4.exe" : "architec.exe"));
 
     std::error_code ec;
     std::vector<fs::path> search_dirs;
@@ -2381,7 +2739,8 @@ inline fs::path resolve_engine_exe_for_pack(const fs::path& detected_engine_exe,
         }
         // Even if the sibling binary isn't on disk yet (unit tests), return the canonical sibling path
         // when the detected filename is another ArcHitecture engine binary.
-        if (det_low == "architec.exe" || det_low == "architec-q4.exe" || det_low == "architec-ds4.exe") {
+        if (det_low == "architec.exe" || det_low == "architec-q4.exe" ||
+            det_low == "architec-ds4.exe" || det_low == "architec-m5.exe") {
             return (detected_engine_exe.parent_path() / want_name).lexically_normal();
         }
         return detected_engine_exe;
@@ -2390,6 +2749,7 @@ inline fs::path resolve_engine_exe_for_pack(const fs::path& detected_engine_exe,
 }
 
 // Resolve matching standalone Vision executable for all profiles:
+//   M5 (Mistral 5 Nano Preview)       -> {} (text-only, Vision unsupported)
 //   X (DeepSeek-V4.1-Flash-1214 748B) -> architec-ds4-vision.exe (pure CPU DeepSeek-ViT)
 //   H/L/F/F-loop/S (Qwen3.8 / Qwen4)  -> architec-vision.exe
 inline fs::path resolve_vision_exe_for_pack(const fs::path& detected_vision_exe,
@@ -2405,6 +2765,10 @@ inline fs::path resolve_vision_exe_for_pack(const fs::path& detected_vision_exe,
         }
     }
     const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
+    if (pinfo.kind == ModelPackKind::Mistral5_Nano ||
+        (pinfo.kind == ModelPackKind::Unknown && is_m5_config_hint(cfg))) {
+        return {};
+    }
     const bool want_ds4 = (pinfo.kind == ModelPackKind::DeepSeek41_748B) ||
                           (pinfo.kind == ModelPackKind::Unknown &&
                            name_is_deepseek41_748b(cfg.exe + " " + cfg.vision_exe + " " + cfg.model_name + " " + cfg.protocol));
@@ -2609,12 +2973,17 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
     const fs::path native_p = res_path(p.cfg.native_gguf);
     const fs::path ple_p = res_path(p.cfg.ple_gguf);
     const fs::path prof_p = res_path(p.cfg.expert_profile);
+    const fs::path m5_gguf_p = res_path(p.cfg.m5_model_gguf);
     const fs::path eng_exe = resolve_engine_exe_for_pack(p.engine_exe, p.cfg, p.root_dir);
     const ModelPackInfo pinfo = classify_model_pack(pack_dir, p.cfg.native_gguf);
-    const bool is_ds4 = (pinfo.kind == ModelPackKind::DeepSeek41_748B) ||
-                        (pinfo.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(p.cfg));
-    const bool is_q4 = !is_ds4 && ((pinfo.kind == ModelPackKind::Qwen4_35B) ||
-                                   (pinfo.kind == ModelPackKind::Unknown && name_is_qwen4_35b(p.cfg.exe + " " + p.cfg.model_name)));
+    const bool is_m5 = (pinfo.kind == ModelPackKind::Mistral5_Nano) ||
+                       (pinfo.kind == ModelPackKind::Unknown && is_m5_config_hint(p.cfg));
+    const bool is_ds4 = !is_m5 && ((pinfo.kind == ModelPackKind::DeepSeek41_748B) ||
+                                   (pinfo.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(p.cfg)));
+    const bool is_q4 = !is_m5 && !is_ds4 && ((pinfo.kind == ModelPackKind::Qwen4_35B) ||
+                                             (pinfo.kind == ModelPackKind::Unknown && name_is_qwen4_35b(p.cfg.exe + " " + p.cfg.model_name)));
+
+    const fs::path target_pack_arg = (is_m5 && !m5_gguf_p.empty()) ? m5_gguf_p : pack_dir;
 
     std::vector<std::wstring> argv;
     argv.push_back(p.python_exe.wstring());
@@ -2625,10 +2994,14 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
     argv.push_back(L"--engine");
     argv.push_back(eng_exe.wstring());
     argv.push_back(L"--pack");
-    argv.push_back(pack_dir.wstring());
+    argv.push_back(target_pack_arg.wstring());
     if (!tok_dir.empty()) {
         argv.push_back(L"--tokenizer");
         argv.push_back(tok_dir.wstring());
+    }
+    if (is_m5) {
+        argv.push_back(L"--model-family");
+        argv.push_back(L"m5");
     }
     argv.push_back(L"--preset");
     argv.push_back(utf8_to_wide(preset));
@@ -2641,7 +3014,26 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
     argv.push_back(L"--max-context");
     argv.push_back(std::to_wstring(p.max_context > 0 ? p.max_context : 2048));
 
-    if (is_ds4) {
+    if (is_m5) {
+        argv.push_back(L"--probe-tokens");
+        argv.push_back(L"2");
+        argv.push_back(L"--max-pairs");
+        argv.push_back(std::to_wstring(preset == "composite" ? 8 : 12));
+        argv.push_back(L"--max-anchors");
+        argv.push_back(L"12");
+        argv.push_back(L"--smoke-max-new");
+        argv.push_back(L"24");
+        argv.push_back(L"--extra-arg=--trunk-precision");
+        argv.push_back(L"--extra-arg=fp8");
+        argv.push_back(L"--extra-arg=--vram-min-free-mib");
+        argv.push_back(L"--extra-arg=1250");
+        std::error_code m5_ec;
+        const fs::path pc_p = res_path(p.cfg.pack_cache);
+        if (!pc_p.empty() && !p.cfg.m5_pack_cache_disabled && fs::is_regular_file(pc_p, m5_ec)) {
+            argv.push_back(L"--extra-arg=--pack-cache");
+            argv.push_back(L"--extra-arg=" + pc_p.wstring());
+        }
+    } else if (is_ds4) {
         argv.push_back(L"--probe-tokens");
         argv.push_back(L"2");
         argv.push_back(L"--max-pairs");
@@ -2701,11 +3093,11 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
         argv.push_back(L"--extra-arg=0.00");
     }
 
-    if (!native_p.empty()) {
+    if (!is_m5 && !native_p.empty()) {
         argv.push_back(L"--extra-arg=--native");
         argv.push_back(L"--extra-arg=" + native_p.wstring());
     }
-    if (!ple_p.empty()) {
+    if (!is_m5 && !ple_p.empty()) {
         argv.push_back(L"--extra-arg=--ple-gguf");
         argv.push_back(L"--extra-arg=" + ple_p.wstring());
     }
@@ -2749,7 +3141,9 @@ inline bool validate_cvec_gguf_for_pack(const LauncherConfig& cfg,
     }
     const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
     ModelCvecExpectation exp = expected_cvec_for_pack(pinfo.kind);
-    if (exp.expected_dim == 0 && is_deepseek41_config_hint(cfg)) {
+    if (exp.expected_dim == 0 && is_m5_config_hint(cfg)) {
+        exp = expected_cvec_for_pack(ModelPackKind::Mistral5_Nano);
+    } else if (exp.expected_dim == 0 && is_deepseek41_config_hint(cfg)) {
         exp = expected_cvec_for_pack(ModelPackKind::DeepSeek41_748B);
     } else if (exp.expected_dim == 0 && name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)) {
         exp = expected_cvec_for_pack(ModelPackKind::Qwen4_35B);
@@ -2804,7 +3198,7 @@ inline bool is_auto_managed_model_name(std::string_view name) {
     if (name.empty()) return true;
     const std::string low = to_lower_ascii(std::string(name));
     // "xe-strata-" is the pre-1.2.0 auto name: still recognized so old configs upgrade to "architec-*" on pack switch.
-    for (const char* pre : {"architec-", "xe-strata-", "qwen3.8-flash-next", "qwen4-35b-a3b", "deepseek-v4.1"}) {
+    for (const char* pre : {"architec-", "xe-strata-", "qwen3.8-flash-next", "qwen4-35b-a3b", "deepseek-v4.1", "mistral-5", "nemochonk"}) {
         if (low.rfind(pre, 0) == 0) return true;
     }
     return low == "ud-iq4-xs" || low == "iq3-s" || low == "iq3-s43" || low == "gsq-rco-iq3-s" ||
@@ -2901,6 +3295,7 @@ inline std::string infer_model_name_for_pack(const fs::path& pdir,
         wide_to_utf8(pdir.wstring()) + " " +
         wide_to_utf8(fs::path(utf8_to_wide(native_gguf)).filename().wstring()) + " " + shard0_name);
     auto has = [&](const char* s) { return combined.find(s) != std::string::npos; };
+    if (is_valid_m5_model_path(pdir) || name_is_mistral5_nano(combined)) return "architec-m5-nemochonk";
     if (pack_dir_is_deepseek41_manifest(pdir) || name_is_deepseek41_748b(combined)) return "architec-x-deepseek41";
     if (name_is_gyro_m(combined)) return "architec-gyro-m";
     if (name_is_qwen4_35b(combined)) {
@@ -3053,10 +3448,13 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             if (notes_out) notes_out->push_back("--expert-cache -> auto");
         }
         const ModelPackKind pk_kind = classify_model_pack(pdir, cfg.native_gguf).kind;
+        const bool is_m5_pack =
+            (pk_kind == ModelPackKind::Mistral5_Nano) || (inferred == "architec-m5-nemochonk");
         const bool is_ds4_pack =
-            (pk_kind == ModelPackKind::DeepSeek41_748B) || (inferred == "architec-x-deepseek41");
+            !is_m5_pack &&
+            ((pk_kind == ModelPackKind::DeepSeek41_748B) || (inferred == "architec-x-deepseek41"));
         const bool is_q4_pack =
-            !is_ds4_pack &&
+            !is_m5_pack && !is_ds4_pack &&
             ((pk_kind == ModelPackKind::Qwen4_35B) ||
              (inferred.rfind("architec-qwen4-35b-a3b", 0) == 0));
         const fs::path base_dir = [&]() {
@@ -3119,7 +3517,147 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             return {};
         };
 
-        if (is_ds4_pack) {
+        if (is_m5_pack) {
+            // ArcHitecture-M5 (Mistral 5 Nano Preview MXFP4):
+            //  - Direct 2-shard/single-file GGUF (--model) + optional fast-load --pack-cache
+            //  - Text-only (Vision unsupported), Language Guard unsupported (forced OFF)
+            //  - 3072d 3-stream Rank-2 Control Vector supported (40L -> L4..35), default OFF
+            //  - 2-tier Personal -> Factory (assets/m5-expert-profile-factory.json) expert profile
+            if (cfg.protocol != "mistral5") {
+                cfg.protocol = "mistral5";
+                if (cfg.cvec_enabled) {
+                    cfg.cvec_enabled = false;
+                    cfg.cvec_use_preset = false;
+                    if (notes_out) notes_out->push_back("control_vector -> off (reset on switch to 3072d)");
+                }
+                changed = true;
+                if (notes_out) notes_out->push_back("protocol -> mistral5");
+            }
+            if (cfg.keepwarm_s == 0.0) {
+                cfg.keepwarm_s = 25.0;
+                changed = true;
+            }
+            cfg.pack_flag_uses_pack_dir = false;
+            if (cfg.lang_guard_enabled || cfg.lang_guard_mode != "off") {
+                cfg.lang_guard_enabled = false;
+                cfg.lang_guard_mode = "off";
+                changed = true;
+                if (notes_out) notes_out->push_back("lang_guard -> off (M5 native)");
+            }
+            if (normalize_loop_mode(cfg.loop_mode) != "off" || !cfg.loop_adapter.empty()) {
+                cfg.loop_mode = "off";
+                cfg.loop_adapter.clear();
+                changed = true;
+                if (notes_out) notes_out->push_back("loop_mode -> off (ArcHitecture-M5 ineligible)");
+            }
+            if (cfg.cvec_layer_end > 35) {
+                cfg.cvec_layer_end = 35;
+                changed = true;
+                if (notes_out) notes_out->push_back("cvec_layers -> 4..35 (Mistral 5 Nano 40L)");
+            }
+            if (!cfg.vision_exe.empty() || !cfg.vision_model.empty() || !cfg.vision_mmproj.empty()) {
+                cfg.vision_model.clear();
+                cfg.vision_mmproj.clear();
+                changed = true;
+                if (notes_out) notes_out->push_back("vision -> disabled (M5 text-only)");
+            }
+            if (!cfg.exe.empty()) {
+                fs::path exep(utf8_to_wide(cfg.exe));
+                const std::string fn = to_lower_ascii(wide_to_utf8(exep.filename().wstring()));
+                if (fn == "architec.exe" || fn == "architec-q4.exe" || fn == "architec-ds4.exe") {
+                    fs::path sib = exep.parent_path() / L"architec-m5.exe";
+                    fs::path probe = sib.is_absolute() ? sib : (root / sib);
+                    if (fs::is_regular_file(probe, ec)) {
+                        cfg.exe = wide_to_utf8(sib.wstring());
+                        changed = true;
+                        if (notes_out) notes_out->push_back("exe -> " + cfg.exe);
+                    }
+                }
+            }
+            fs::path m5_gguf = find_m5_gguf_in_dir(pdir);
+            if (!m5_gguf.empty()) {
+                const std::string mg_u8 = wide_to_utf8(m5_gguf.wstring());
+                if (cfg.m5_model_gguf != mg_u8) {
+                    cfg.m5_model_gguf = mg_u8;
+                    changed = true;
+                    if (notes_out) notes_out->push_back("--model -> " + mg_u8);
+                }
+            }
+            const fs::path m5_dir = (!m5_gguf.empty() && m5_gguf.has_parent_path()) ? m5_gguf.parent_path() : pdir;
+            const M5ExpertProfileResolution ep_res = resolve_m5_expert_profile(cfg, m5_dir, root);
+            if (!ep_res.path.empty()) {
+                const std::string ep_u8 = wide_to_utf8(ep_res.path.wstring());
+                if (cfg.expert_profile != ep_u8) {
+                    cfg.expert_profile = ep_u8;
+                    cfg.expert_profile_cleared = false;
+                    changed = true;
+                    if (notes_out) {
+                        notes_out->push_back(std::string("--expert-profile -> ") + ep_u8 +
+                                             (ep_res.is_personal ? " [Personal]" : " [Factory]"));
+                    }
+                }
+            } else if (!cfg.expert_profile.empty() && !inspect_m5_expert_profile_json(resolve_cfg_path(cfg.expert_profile))) {
+                cfg.expert_profile.clear();
+                cfg.expert_profile_cleared = true;
+                changed = true;
+                if (notes_out) notes_out->push_back("--expert-profile -> cleared (non-M5 profile)");
+            }
+            if (!cfg.m5_pack_cache_disabled && !m5_dir.empty()) {
+                const fs::path cand_pc = (m5_dir / L"m5_v3_fastload.pack").lexically_normal();
+                const bool exists_pc = fs::is_regular_file(cand_pc, ec);
+                double free_gib = 0.0;
+                bool drv_ok = false;
+                if (!exists_pc) {
+                    std::error_code sp_ec;
+                    fs::path probe = m5_dir;
+                    while (!probe.empty() && !fs::is_directory(probe, sp_ec)) {
+                        fs::path par = probe.parent_path();
+                        if (par == probe) break;
+                        probe = par;
+                    }
+                    if (!probe.empty()) {
+                        const auto si = fs::space(probe, sp_ec);
+                        if (!sp_ec) {
+                            free_gib = static_cast<double>(si.available) / static_cast<double>(kGiB);
+                            drv_ok = true;
+                        }
+                    }
+                }
+                const M5PackCacheDecision pc_dec =
+                    evaluate_m5_pack_cache_policy(m5_dir, cfg.m5_pack_cache_disabled, exists_pc, drv_ok, false, free_gib);
+                if (pc_dec.use_pack_cache) {
+                    const std::string pc_u8 = wide_to_utf8(pc_dec.cache_path.wstring());
+                    if (cfg.pack_cache != pc_u8) {
+                        cfg.pack_cache = pc_u8;
+                        changed = true;
+                        if (notes_out) notes_out->push_back("--pack-cache -> " + pc_u8);
+                    }
+                } else if (!cfg.pack_cache.empty()) {
+                    cfg.pack_cache.clear();
+                    changed = true;
+                    if (notes_out) notes_out->push_back("--pack-cache -> disabled (" + pc_dec.reason_ja + ")");
+                }
+            } else if (cfg.m5_pack_cache_disabled && !cfg.pack_cache.empty()) {
+                cfg.pack_cache.clear();
+                changed = true;
+                if (notes_out) notes_out->push_back("--pack-cache -> cleared (user disabled)");
+            }
+            if (cfg.max_context > 32768 || cfg.max_context <= 0) {
+                cfg.max_context = 32768;
+                changed = true;
+                if (notes_out) notes_out->push_back("--max-context -> 32768 (M5 default)");
+            }
+            if (!cfg.has_default_temperature) {
+                cfg.has_default_temperature = true;
+                cfg.default_temperature = 1.0;
+                changed = true;
+                if (notes_out) notes_out->push_back("default_temperature -> 1.0 (M5 default)");
+            }
+            if (cfg.ready_timeout_s < 360) {
+                cfg.ready_timeout_s = 900;
+                changed = true;
+            }
+        } else if (is_ds4_pack) {
             // ArcHitecture-X (DeepSeek-V4.1-Flash-1214 748B):
             //  - Built-in ServeEvictionGuard -> keepwarm_s = 0 (never wake NVMe with 40-layer dummy decode)
             //  - 5120d Control Vector is supported (40L -> clamp layer_end to 36); default stays OFF
@@ -3155,7 +3693,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             if (!cfg.exe.empty()) {
                 fs::path exep(utf8_to_wide(cfg.exe));
                 const std::string fn = to_lower_ascii(wide_to_utf8(exep.filename().wstring()));
-                if (fn == "architec.exe" || fn == "architec-q4.exe") {
+                if (fn == "architec.exe" || fn == "architec-q4.exe" || fn == "architec-m5.exe") {
                     fs::path sib = exep.parent_path() / L"architec-ds4.exe";
                     fs::path probe = sib.is_absolute() ? sib : (root / sib);
                     if (fs::is_regular_file(probe, ec)) {
@@ -3270,7 +3808,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                 }
             }
         } else if (is_q4_pack) {
-            if (cfg.protocol == "deepseek41") {
+            if (cfg.protocol == "deepseek41" || cfg.protocol == "mistral5") {
                 cfg.protocol.clear();
                 changed = true;
             }
@@ -3299,7 +3837,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             if (!cfg.exe.empty()) {
                 fs::path exep(utf8_to_wide(cfg.exe));
                 const std::string fn = to_lower_ascii(wide_to_utf8(exep.filename().wstring()));
-                if (fn == "architec.exe" || fn == "architec-ds4.exe") {
+                if (fn == "architec.exe" || fn == "architec-ds4.exe" || fn == "architec-m5.exe") {
                     fs::path sib = exep.parent_path() / L"architec-q4.exe";
                     fs::path probe = sib.is_absolute() ? sib : (root / sib);
                     if (fs::is_regular_file(probe, ec)) {
@@ -3379,7 +3917,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                 }
             }
         } else if (!inferred.empty()) {
-            if (cfg.protocol == "deepseek41") {
+            if (cfg.protocol == "deepseek41" || cfg.protocol == "mistral5") {
                 cfg.protocol.clear();
                 changed = true;
             }
@@ -3408,7 +3946,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             if (!cfg.exe.empty()) {
                 fs::path exep(utf8_to_wide(cfg.exe));
                 const std::string fn = to_lower_ascii(wide_to_utf8(exep.filename().wstring()));
-                if (fn == "architec-q4.exe" || fn == "architec-ds4.exe") {
+                if (fn == "architec-q4.exe" || fn == "architec-ds4.exe" || fn == "architec-m5.exe") {
                     fs::path sib = exep.parent_path() / L"architec.exe";
                     fs::path probe = sib.is_absolute() ? sib : (root / sib);
                     if (fs::is_regular_file(probe, ec)) {
@@ -3514,7 +4052,7 @@ inline std::string sanitize_personal_profile_name(std::string_view raw) {
     if (out.size() > 64) out.resize(64);
     const std::string low = to_lower_ascii(out);
     // Reject factory preset IDs and protected production prefixes
-    if (low.empty() || low == "x" || low == "h" || low == "n" || low == "l" || low == "s" ||
+    if (low.empty() || low == "x" || low == "h" || low == "n" || low == "l" || low == "s" || low == "m5" ||
         low == "con" || low == "prn" || low == "aux" || low == "nul" ||
         low.rfind("prod-architec", 0) == 0 || low.rfind("prod-abl", 0) == 0 ||
         low.rfind("factory-", 0) == 0) {
@@ -3528,7 +4066,7 @@ inline bool is_protected_factory_or_prod_path(const fs::path& path) {
     if (is_protected_prod_profile(path)) return true;
     const std::string low = to_lower_ascii(wide_to_utf8(path.filename().wstring()));
     return low.rfind("factory-", 0) == 0 || low == "x.json" || low == "h.json" ||
-           low == "n.json" || low == "l.json" || low == "s.json";
+           low == "n.json" || low == "l.json" || low == "s.json" || low == "m5.json";
 }
 
 inline bool is_personal_profile_path(const fs::path& root, const fs::path& path) {
@@ -3620,8 +4158,9 @@ inline bool delete_personal_profile(const fs::path& root,
     return true;
 }
 
-/// Infer which of the 5 factory profiles (X/H/N/L/S) best matches a LauncherConfig.
+/// Infer which of the 6 factory profiles (X/H/N/M5/L/S) best matches a LauncherConfig.
 inline FactoryProfileKind infer_factory_profile_from_config(const LauncherConfig& cfg, const fs::path& root = {}) {
+    if (is_m5_config_hint(cfg)) return FactoryProfileKind::M5;
     if (is_deepseek41_config_hint(cfg)) return FactoryProfileKind::X;
     fs::path pdir;
     if (!cfg.pack_dir.empty()) {
@@ -3630,6 +4169,7 @@ inline FactoryProfileKind infer_factory_profile_from_config(const LauncherConfig
     }
     const ModelPackInfo mi = classify_model_pack(pdir, cfg.native_gguf);
     switch (mi.kind) {
+        case ModelPackKind::Mistral5_Nano: return FactoryProfileKind::M5;
         case ModelPackKind::DeepSeek41_748B: return FactoryProfileKind::X;
         case ModelPackKind::UDIQ4XS: return FactoryProfileKind::H;
         case ModelPackKind::GSQRCOIQ3S: return FactoryProfileKind::N;
@@ -3642,7 +4182,7 @@ inline FactoryProfileKind infer_factory_profile_from_config(const LauncherConfig
     return cfg.factory_profile;
 }
 
-/// Expand one of the 5 read-only factory profiles (X/H/N/L/S) into `cfg` with recommended defaults.
+/// Expand one of the 6 read-only factory profiles (X/H/N/M5/L/S) into `cfg` with recommended defaults.
 inline void apply_factory_profile(FactoryProfileKind kind,
                                   LauncherConfig& cfg,
                                   const fs::path& root,
@@ -3750,6 +4290,36 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             if (!eng.empty()) cfg.exe = wide_to_utf8(eng.wstring());
             const fs::path vis = resolve_vision_exe_for_pack(fs::path(utf8_to_wide(cfg.vision_exe)), cfg, root);
             if (!vis.empty()) cfg.vision_exe = wide_to_utf8(vis.wstring());
+            sync_pack_companions(cfg, root, notes_out, models_root);
+            break;
+        }
+        case FactoryProfileKind::M5: {
+            fs::path p = find_pack(ModelPackKind::Mistral5_Nano);
+            if (p.empty()) {
+                const fs::path mroot = models_root.empty() ? (root / L"models") : models_root;
+                p = mroot / L"nemochonk_mxfp4";
+            }
+            cfg.pack_dir = wide_to_utf8(p.wstring());
+            cfg.pack_flag_uses_pack_dir = false;
+            cfg.protocol = "mistral5";
+            cfg.model_name = "architec-m5-nemochonk";
+            cfg.keepwarm_s = 25.0;
+            cfg.max_context = 32768;
+            cfg.has_default_temperature = true;
+            cfg.default_temperature = 1.0;
+            cfg.max_think_frac = 0.75;
+            cfg.ready_timeout_s = 900;
+            cfg.lang_guard_enabled = false;
+            cfg.lang_guard_mode = "off";
+            cfg.has_ds4_speed_mode = false;
+            cfg.cvec_layer_start = 4;
+            cfg.cvec_layer_end = 35;
+            cfg.vision_model.clear();
+            cfg.vision_mmproj.clear();
+            fs::path gg = find_m5_gguf_in_dir(p);
+            if (!gg.empty()) cfg.m5_model_gguf = wide_to_utf8(gg.wstring());
+            const fs::path eng = resolve_engine_exe_for_pack(fs::path(utf8_to_wide(cfg.exe)), cfg, root);
+            if (!eng.empty()) cfg.exe = wide_to_utf8(eng.wstring());
             sync_pack_companions(cfg, root, notes_out, models_root);
             break;
         }

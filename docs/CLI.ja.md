@@ -4,7 +4,7 @@
 
 [English](CLI.md) | **日本語**
 
-本ドキュメントは **ArcHitecture-core v1.11.0** の全 CLI エントリポイント、バッチスクリプト、API サーバー引数、推論エンジンオプション（`architec.exe`・`architec-q4.exe`・`architec-vision.exe`・`architec-launcher.exe`）、補助ツール、HTTP API エンドポイント、および環境変数／Kill-Switch の一覧です。
+本ドキュメントは **ArcHitecture-core v1.13.0+（`ArcHitecture-M5` 含む）** の全 CLI エントリポイント、バッチスクリプト、API サーバー引数、推論エンジンオプション（`architec.exe`・`architec-q4.exe`・`architec-ds4.exe`・`architec-m5.exe`・`architec-vision.exe`・`architec-launcher.exe`）、補助ツール、HTTP API エンドポイント、および環境変数／Kill-Switch の一覧です。
 
 
 ## 1. ルート・バッチスクリプト（Windows）
@@ -15,7 +15,7 @@
 |---|---|
 | `setup.bat` | ワンストップ導入ウィザード（環境診断・`.venv` 作成・`bin\architec.exe` 不在時のオフラインビルド・モデル導入）。フラグ：`--check-only`, `--skip-build`, `--skip-model`, `--yes` |
 | `build.bat` | Intel oneAPI `icx` ＋ Ninja ＋ CMake によるオフラインビルド。フラグ：`--preset generic-x86_64-v3`（既定）\| `--preset zen5-b70-native`, `--test`, `--no-test` |
-| `download_model.bat` | 対話型モデルダウンローダ＆パック変換（`tools\prepare_model.py` ラッパー）。引数なしで 4 モデル一覧を表示（Enter = `auto`）。引数指定時はそのまま転送（例：`download_model.bat --model qwen4-35b-a3b`） |
+| `download_model.bat` | 対話型モデルダウンローダ＆パック変換（`tools\prepare_model.py` ラッパー）。引数なしで 6 モデル一覧を表示（Enter = `auto`）。引数指定時はそのまま転送（例：`download_model.bat --model qwen4-35b-a3b`） |
 | `start.bat` | `.venv` と oneAPI を有効化し、`ZES_ENABLE_SYSMAN=1` を設定して `own\serve\server.py --engine architec --config config\architec.json --port 8080` を起動 |
 
 
@@ -38,6 +38,8 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `--lang-guard` | `off` \| `auto` \| `ja` \| `ja-soft` \| `ja-hard` | 動的日本語 Language Guard v2 モード（Qwen3.8 は既定 `off`、Qwen4 は `prepare_model.py` で `auto`・`relax_consecutive_hits=0`・Think-Lite 既定有効；厳格遮断時は `ja-hard` を使用） |
 | `--lang-guard-think` | *(フラグ)* | `<think>` ブロック内にもフル強度の Language Guard を適用（Qwen4 `auto` 既定では `<think>` 内は Think-Lite `0.5x` 静的異言語減算＋英数コード無制限） |
 | `--top-nsigma <val>` | `-1.0`（OFF） | `architec-q4.exe` の既定 Top-$n\sigma$ 閾値（Qwen4 は `prepare_model.py` で既定 `1.2`；`ARCHI_TOP_NSIGMA=-1` で設定上書き無効化可） |
+| `--default-reasoning-effort <lvl>` | `auto` \| `none` \| `low` \| `medium` \| `high` \| `max` | リクエスト省略時の既定 Reasoning Effort（`ArcHitecture-M5` で `none` 指定時は思考をスキップし約 `0.26 s` 即答） |
+| `--max-think-frac <f>` | `0.75`（M5） | `max_tokens` に対する `<think>` の上限比率（`architec-m5.exe` / サーバー共通） |
 | `--ephemeral` / `--no-ephemeral` | *(無効)* | ゼロディスク機密モード（ログ・会話・プロファイル等のディスク書込 `0 B`＋終了時 `SecureZeroMemory` 消去） |
 | `--cvec-enabled` | `off` \| `on` | Runtime Control Vector の有効化（既定 `off`） |
 | `--cvec-preset` | `auto` \| `off` | `--cvec-path` 未指定で有効化時に `models\control_vectors\` から一致する `2560d` / `2048d` `.gguf` を自動選択（既定 `auto`）。自己校正 GGUF に `controlvector.recommended_scale`・`recommended_scale2` / `scale2_ratio`（Rank-2）や有効層メタデータがある場合は自動採用し、既存教師 GGUF は `1.0`・`4..44` / `4..36` を維持 |
@@ -96,6 +98,7 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 | `architec-vision.exe` | `--version`, `--selftest`, `--mmproj <gguf>`, `--model <gguf>`, `--max-tokens <N>`, `--threads <N>`, `--gpu`（任意） | 純 CPU マルチモーダル画像エンコーダ（3 ISA 自動選択：`avx512`/`avxvnni`/`avx2`・常駐 VRAM 0） |
 | `architec-ds4.exe` | `--serve`, `--pack-dir <dir>`, `--mirror-experts <file>`, `--engram-gguf <file>`, `--dspark-gguf <file>`, `--l2-gb <G>`, `--vram-reserve-gb <G>`, `--max-context <N>`, `--selftest` | 独立 3 階層 `ArcHitecture-X`（`DeepSeek-V4.1-Flash-1214` 748B）推論エンジン（Dual-NVMe ストリーミング・ロスレス DSpark・VRAM 退避ガード内蔵） |
 | `architec-ds4-vision.exe` | `--serve`, `--selftest`, `--mmproj <gguf>`, `--model <gguf>`, `--threads <N>` | `ArcHitecture-X` 専用純 CPU `DeepSeek-ViT` マルチモーダル画像エンコーダ（常駐 VRAM `0 B`、`Q8_0` 重み × `FP32` 活性） |
+| `architec-m5.exe` | `--serve`, `--model <gguf>`, `--max-context <N>`（`32768`）, `--trunk-precision <fp8\|bf16>`, `--vram-min-free-mib <M>`（`1250`）, `--prefill-chunk <N>`（`512`）, `--pack-cache <path>`, `--expert-profile <json>`, `--dump-expert-freq <json>`, `--max-think-frac <f>`（`0.75`）, `--no-graph`, `--control-vector-scaled <gguf:scale>`, `--selftest` | 独立 MIT **`ArcHitecture-M5`**（`Mistral 5 Nano Preview` 95B-A7B `MXFP4`・テキスト専用）推論エンジン（Xe2 XMX DPAS・Doorbell SYCL Command Graph・ゼロコミット `ro_map` パックキャッシュ `m5_v3_fastload.pack`・2 層エキスパートプロファイル `assets/m5-expert-profile-factory.json`） |
 | `architec-launcher.exe` | `--version`, `--selftest`, `--check-env`, `--headless-build`, `--headless-run`, `--gui-smoke-ms <ms>` | 純 Win32 GUI ランチャー（詳細は [GUI 説明書](GUI.ja.md)） |
 | `architec-device.exe` | `--json`, `--cpu`, `--selftest` | SYCL / Level Zero GPU・Xe2 機能・CPU ISA の検出診断 |
 | `architec-gguf.exe` | `<file.gguf>` | GGUF メタデータおよびテンソル構成のオフライン検査 |
@@ -118,7 +121,7 @@ python tools\prepare_model.py --write-config-only --model ud-iq4-xs
 
 | スクリプト | 主なフラグ | 用途 |
 |---|---|---|
-| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}`（エイリアス：`arc-140v`, `140v`, `258v`, `core-ultra-200v`, `uma-32gb`, `small`）, `--draft-vocab <path\|off>`, `--loop-adapter`, `--cvec-from <path_or_https_url>`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | モデルシャード取得（レジューム対応）・エキスパートパック変換・`mmproj` の `Q8_0` 変換・UMA プリセット時の `data/draft_vocab_ja_32768.bin` 自動生成・任意 `F-loop` アダプタ取得・`config\architec.json` 生成 |
+| `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs,m5-nano}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}`（エイリアス：`arc-140v`, `140v`, `258v`, `core-ultra-200v`, `uma-32gb`, `small`）, `--draft-vocab <path\|off>`, `--loop-adapter`, `--cvec-from <path_or_https_url>`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only`, `--root <dir>`, `--hf-token <token>` | モデルシャード取得（レジューム対応）・エキスパートパック変換（`m5-nano` は `MXFP4` GGUF を SHA-256 検証付き直読）・`mmproj` の `Q8_0` 変換・UMA プリセット時の `data/draft_vocab_ja_32768.bin` 自動生成・任意 `F-loop` アダプタ取得・`config\architec.json` 生成 |
 | `tools/calibrate_cvec.py` | `--engine <exe>`, `--pack <dir>`, `--tokenizer <dir>`, `--preset {over_refusal,ja_natural,composite,custom}`, `--pairs <jsonl>`, `--output <gguf>`, `--max-pairs <N>`, `--max-anchors <N>`（既定 `40`）, `--probe-tokens <N>`（既定 `4`）, `--tap-chunk-size <N>`, `--tap-chunk-tokens <T>`, `--smoke-max-new <N>`（既定 `32`）, `--rank {auto,1,2}`（既定 `auto`）, `--layer-window {auto,legacy,S:E}`（既定 `auto`）, `--think-prefix {auto,none,<text>}`（既定 `auto`）, `--recommended-scale <f>`, `--recommended-scale2 <f>`, `--scale2-ratio <f>`, `--extra-arg=<arg>`, `--summary-json <path>`, `--skip-smoke`, `-v/--verbose` | 外部派生モデル・外部パッケージ依存ゼロ（純標準ライブラリ）の単一モデル自己校正 Control Vector 生成。Dual-Mode（Direct ＋ Thinking）Rank-2 校正（モード別無害平均引き・因果中盤層窓 `[round(0.20 N), round(0.825 N)]`・分割 SNR / 革新性ガードによる Rank-1 への安全縮退；内蔵推奨 `scale` / `scale2`：`over_refusal`・`composite` は `1.25 / 1.0625`（比 `0.85`）、`ja_natural` は `0.45 / 0.0`）に対応（冪乗法 SVD・Tool Calling 含む中立能力 Gram-Schmidt 保護・有効層自動推定・3 段階セルフチェック後 `.part` アトミック確定・`controlvector.recommended_scale` 埋め込み） |
 | `tools/make_draft_vocab.py` | `--gguf <path>`, `--out <bin>`, `--size <N>`（既定 `32768`）, `--profile {ja-code-en,ja-heavy,en-code}`, `--corpus <files...>`, `--stats-json <path>` | 純 Python 標準ライブラリで GGUF v2/v3 から特殊トークン・バイト・日本語かな・JIS CP932 単漢字を 100% 保護した頻度校正 `draft_vocab` を生成 |
 | `tools/build_pack.py` | `--layers <N>`, `--experts <N>` | GGUF の MoE エキスパート重みを `experts.bin` 形式へ変換 |

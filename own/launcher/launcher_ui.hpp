@@ -448,6 +448,9 @@ private:
     HWND lbl_lg_badge_ = nullptr;
     HWND chk_ephemeral_ = nullptr;
     bool active_run_ephemeral_ = false;
+    bool reasoning_combo_is_m5_ = false;
+    bool active_m5_first_pack_build_ = false;
+    bool active_m5_pack_cache_hit_ = false;
     HWND chk_filter_kw_ = nullptr;
     HWND lbl_kw_count_ = nullptr;
     HWND chk_autoscroll_ = nullptr;
@@ -794,7 +797,8 @@ private:
         lbl_factory_   = make_card_label(L"初期プロファイル:", &tab_main_ctrls_);
         cmb_factory_   = make_combo(CBS_DROPDOWNLIST, IDC_CMB_FACTORY_PROFILE, &tab_main_ctrls_);
         for (FactoryProfileKind fk : {FactoryProfileKind::X, FactoryProfileKind::H, FactoryProfileKind::N,
-                                      FactoryProfileKind::L, FactoryProfileKind::S, FactoryProfileKind::Custom}) {
+                                      FactoryProfileKind::M5, FactoryProfileKind::L, FactoryProfileKind::S,
+                                      FactoryProfileKind::Custom}) {
             const std::wstring lbl = utf8_to_wide(factory_profile_label_ja(fk));
             ::SendMessageW(cmb_factory_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
         }
@@ -1228,9 +1232,10 @@ private:
             case FactoryProfileKind::X: return 0;
             case FactoryProfileKind::H: return 1;
             case FactoryProfileKind::N: return 2;
-            case FactoryProfileKind::L: return 3;
-            case FactoryProfileKind::S: return 4;
-            default: return 5;
+            case FactoryProfileKind::M5: return 3;
+            case FactoryProfileKind::L: return 4;
+            case FactoryProfileKind::S: return 5;
+            default: return 6;
         }
     }
 
@@ -1239,8 +1244,9 @@ private:
             case 0: return FactoryProfileKind::X;
             case 1: return FactoryProfileKind::H;
             case 2: return FactoryProfileKind::N;
-            case 3: return FactoryProfileKind::L;
-            case 4: return FactoryProfileKind::S;
+            case 3: return FactoryProfileKind::M5;
+            case 4: return FactoryProfileKind::L;
+            case 5: return FactoryProfileKind::S;
             default: return FactoryProfileKind::Custom;
         }
     }
@@ -1279,6 +1285,46 @@ private:
         thinking_off_out = (idx == 6);
         static constexpr int kBudgets[] = {0, 1024, 2048, 4096, 8192, 16384, 0};
         budget_out = (idx >= 0 && idx <= 6) ? kBudgets[idx] : 0;
+    }
+
+    static int m5_effort_to_combo_idx(const std::string& eff) {
+        const std::string low = to_lower_ascii(eff);
+        if (low == "none") return 1;
+        if (low == "low") return 2;
+        if (low == "high") return 3;
+        if (low == "max") return 4;
+        return 0;  // auto
+    }
+
+    static std::string combo_idx_to_m5_effort(int idx) {
+        switch (idx) {
+            case 1: return "none";
+            case 2: return "low";
+            case 3: return "high";
+            case 4: return "max";
+            default: return "";
+        }
+    }
+
+    void repopulate_reasoning_combo(bool is_m5) {
+        if (!cmb_reasoning_ || reasoning_combo_is_m5_ == is_m5) return;
+        reasoning_combo_is_m5_ = is_m5;
+        ::SendMessageW(cmb_reasoning_, CB_RESETCONTENT, 0, 0);
+        if (is_m5) {
+            set_ctrl_text(lbl_reasoning_, L"推論強度 (Effort):");
+            for (auto* c : {L"auto (既定 high)", L"none (即答 0.26s・思考スキップ)",
+                            L"low (軽量思考)", L"high (標準思考)", L"max (最大思考)"}) {
+                ::SendMessageW(cmb_reasoning_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(c));
+            }
+            ::SendMessageW(cmb_reasoning_, CB_SETCURSEL, m5_effort_to_combo_idx(cfg_.default_reasoning_effort), 0);
+        } else {
+            set_ctrl_text(lbl_reasoning_, L"思考トークン上限:");
+            for (auto* c : {L"0: 無制限", L"1024", L"2048", L"4096", L"8192", L"16384", L"思考OFF (enable_thinking=false)"}) {
+                ::SendMessageW(cmb_reasoning_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(c));
+            }
+            ::SendMessageW(cmb_reasoning_, CB_SETCURSEL,
+                           reasoning_to_combo_idx(cfg_.reasoning_budget_tokens, cfg_.default_enable_thinking_off), 0);
+        }
     }
 
     void repopulate_personal_profile_combo(const fs::path& active_path) {
@@ -1435,8 +1481,14 @@ private:
             }
         }
         if (cmb_reasoning_) {
-            ::SendMessageW(cmb_reasoning_, CB_SETCURSEL,
-                           reasoning_to_combo_idx(cfg_.reasoning_budget_tokens, cfg_.default_enable_thinking_off), 0);
+            const bool is_m5_ui = (inferred_fk == FactoryProfileKind::M5) || is_m5_config_hint(cfg_);
+            repopulate_reasoning_combo(is_m5_ui);
+            if (is_m5_ui) {
+                ::SendMessageW(cmb_reasoning_, CB_SETCURSEL, m5_effort_to_combo_idx(cfg_.default_reasoning_effort), 0);
+            } else {
+                ::SendMessageW(cmb_reasoning_, CB_SETCURSEL,
+                               reasoning_to_combo_idx(cfg_.reasoning_budget_tokens, cfg_.default_enable_thinking_off), 0);
+            }
         }
 
         ::SendMessageW(chk_lg_en_, BM_SETCHECK, cfg_.lang_guard_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1499,10 +1551,14 @@ private:
                 } catch (...) {}
             }
         }
-        // Reasoning budget tokens / thinking OFF
+        // Reasoning budget tokens / thinking OFF (or M5 Reasoning Effort / instant reply)
         if (cmb_reasoning_) {
             const int ridx = static_cast<int>(::SendMessageW(cmb_reasoning_, CB_GETCURSEL, 0, 0));
-            combo_idx_to_reasoning(ridx, cfg_.reasoning_budget_tokens, cfg_.default_enable_thinking_off);
+            if (reasoning_combo_is_m5_) {
+                cfg_.default_reasoning_effort = combo_idx_to_m5_effort(ridx);
+            } else {
+                combo_idx_to_reasoning(ridx, cfg_.reasoning_budget_tokens, cfg_.default_enable_thinking_off);
+            }
         }
         // ArcHitecture-X 4-tier Speed Mode
         if (cmb_ds4_speed_) {
@@ -1598,9 +1654,15 @@ private:
         const fs::path mroot = resolve_models_root(prefs_, root_dir_);
         cvec_preset_ = detect_verified_cvec_preset(cfg_, root_dir_, mroot);
 
-        int lg_idx = static_cast<int>(::SendMessageW(cmb_lg_mode_, CB_GETCURSEL, 0, 0));
-        std::wstring lg_m = (lg_idx == 1) ? L"ja（常時抑制）" : L"auto（日本語時のみ自動抑制）";
-        set_ctrl_text(lbl_lg_badge_, L"適用モード: " + lg_m);
+        const bool is_m5_lg = is_m5_config_hint(cfg_) ||
+                              (cvec_preset_.kind == VerifiedModelKind::VerifiedMistral5Normal);
+        if (is_m5_lg) {
+            set_ctrl_text(lbl_lg_badge_, L"不要（M5 ネイティブ対応・非 CP932 混入 0）");
+        } else {
+            int lg_idx = static_cast<int>(::SendMessageW(cmb_lg_mode_, CB_GETCURSEL, 0, 0));
+            std::wstring lg_m = (lg_idx == 1) ? L"ja（常時抑制）" : L"auto（日本語時のみ自動抑制）";
+            set_ctrl_text(lbl_lg_badge_, L"適用モード: " + lg_m);
+        }
 
         auto set_info = [this](const std::wstring& t) { cvec_info_base_ = t; };
         std::wstring mlabel = utf8_to_wide(cvec_preset_.model_label);
@@ -1722,16 +1784,28 @@ private:
         ::EnableWindow(cmb_mem_, idle);
         ::EnableWindow(cmb_temp_, idle);
         ::EnableWindow(cmb_reasoning_, idle);
-        ::EnableWindow(chk_lg_en_, idle);
+        const bool is_m5_pack =
+            (cvec_preset_.kind == VerifiedModelKind::VerifiedMistral5Normal) ||
+            (classify_model_pack(fs::path(utf8_to_wide(cfg_.pack_dir)), cfg_.native_gguf).kind ==
+             ModelPackKind::Mistral5_Nano) ||
+            is_m5_config_hint(cfg_);
+        repopulate_reasoning_combo(is_m5_pack);
+        if (is_m5_pack) {
+            cfg_.lang_guard_enabled = false;
+            cfg_.lang_guard_mode = "off";
+            ::SendMessageW(chk_lg_en_, BM_SETCHECK, BST_UNCHECKED, 0);
+        }
+        ::EnableWindow(chk_lg_en_, idle && !is_m5_pack);
         ::EnableWindow(chk_ephemeral_, idle);
 
-        // v1.13.0: ArcHitecture-X (DeepSeek-V4.1 5120d) supports Control Vector (default strictly OFF).
+        // v1.13.0: ArcHitecture-X (DeepSeek-V4.1 5120d) & ArcHitecture-M5 (3072d) support Control Vector (default strictly OFF).
         // Adaptive Loop remains Qwen4-only; X 4-tier Speed Mode is active when ArcHitecture-X is selected.
         const bool is_ds4_pack =
-            (cvec_preset_.kind == VerifiedModelKind::VerifiedDeepSeek41Normal) ||
-            (classify_model_pack(fs::path(utf8_to_wide(cfg_.pack_dir)), cfg_.native_gguf).kind ==
-             ModelPackKind::DeepSeek41_748B) ||
-            is_deepseek41_config_hint(cfg_);
+            !is_m5_pack &&
+            ((cvec_preset_.kind == VerifiedModelKind::VerifiedDeepSeek41Normal) ||
+             (classify_model_pack(fs::path(utf8_to_wide(cfg_.pack_dir)), cfg_.native_gguf).kind ==
+              ModelPackKind::DeepSeek41_748B) ||
+             is_deepseek41_config_hint(cfg_));
         ::EnableWindow(cmb_ds4_speed_, idle && is_ds4_pack);
         ::EnableWindow(chk_cv_en_, idle);
 
@@ -1742,7 +1816,7 @@ private:
         ::EnableWindow(btn_open_cfg_, idle);
         ::EnableWindow(btn_save_user_, idle);
         ::EnableWindow(btn_save_as_, idle);
-        ::EnableWindow(cmb_lg_mode_, idle);
+        ::EnableWindow(cmb_lg_mode_, idle && !is_m5_pack);
 
         // Control Vector preset vs custom enablement (active when Control Vector is checked ON)
         const bool cv_on = (::SendMessageW(chk_cv_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1805,10 +1879,10 @@ private:
                          : L"[launcher] ERROR: クリップボードへのコピーに失敗しました");
     }
 
-    // Compact status of the 6 model slots (H x2, L, F/F-loop, S, X).
+    // Compact status of the 7 model slots (H x2, L, F/F-loop, S, X, M5).
     std::wstring format_model_onboarding() const {
         bool has_ud = false, has_iq3 = false, has_gyro = false, has_q4_f_pack = false, has_q4_s_pack = false;
-        bool has_ds4_pack = false;
+        bool has_ds4_pack = false, has_m5_pack = false;
         for (const auto& pk : packs_) {
             const ModelPackInfo mi = classify_model_pack(pk);
             switch (mi.kind) {
@@ -1823,6 +1897,7 @@ private:
                     }
                     break;
                 case ModelPackKind::DeepSeek41_748B: has_ds4_pack = true; break;
+                case ModelPackKind::Mistral5_Nano: has_m5_pack = true; break;
                 default: break;
             }
         }
@@ -1861,7 +1936,7 @@ private:
             ds4_tag = L"未導入 (64GB RAM + Dual-NVMe 推奨)";
         }
         auto mk = [](bool b) -> const wchar_t* { return b ? L"導入済み" : L"未導入"; };
-        std::wstring t = L"\r\n\r\n[モデル6枠]\r\n";
+        std::wstring t = L"\r\n\r\n[モデル7枠]\r\n";
         t += std::wstring(L"  UD-IQ4_XS        : ") + mk(has_ud) + L"  [ArcHitecture-H]\r\n";
         t += std::wstring(L"  GSQ-RCO-IQ3_S    : ") + mk(has_iq3) + L"  [ArcHitecture-H]\r\n";
         t += std::wstring(L"  Gyro-M-TQ2_0     : ") + mk(has_gyro) + L"  [ArcHitecture-L]\r\n";
@@ -1871,9 +1946,10 @@ private:
         t += L"  Qwen4-35B-A3B(S) : " +
              std::wstring(has_q4_s_pack ? L"導入済み" : (has_q4_s_gguf ? L"GGUF 取得済み (未パック変換)" : L"未導入")) +
              L"  [ArcHitecture-S]\r\n";
-        t += L"  DeepSeek-V4.1    : " + ds4_tag + L"  [ArcHitecture-X]";
-        if (!(has_ud && has_iq3 && has_gyro && (has_q4_f_pack || has_q4_f_gguf) && (has_q4_s_pack || has_q4_s_gguf)))
-            t += L"\r\n  未導入のモデルは下の [モデル選択導入] または download_model.bat --model <ud-iq4-xs|iq3-s|gyro-m|qwen4-35b-a3b|qwen4-35b-a3b-iq4-xs|auto> で取得できます。";
+        t += L"  DeepSeek-V4.1    : " + ds4_tag + L"  [ArcHitecture-X]\r\n";
+        t += std::wstring(L"  Mistral 5 Nano   : ") + mk(has_m5_pack) + L"  [ArcHitecture-M5 / テキスト専用]";
+        if (!(has_ud && has_iq3 && has_gyro && (has_q4_f_pack || has_q4_f_gguf) && (has_q4_s_pack || has_q4_s_gguf) && has_m5_pack))
+            t += L"\r\n  未導入のモデルは下の [モデル選択導入] または download_model.bat --model <ud-iq4-xs|iq3-s|gyro-m|qwen4-35b-a3b|qwen4-35b-a3b-iq4-xs|m5-nano|auto> で取得できます。";
         return t;
     }
 
@@ -1913,15 +1989,17 @@ private:
         std::wstring srv_tag  = env_.has_server_py ? (L"OK(" + env_.serve_pythonpath.filename().wstring() + L")") : L"未検出";
         std::wstring gguf_tag = cfg_.native_gguf.empty() ? L"-" : (env_.has_native_gguf ? L"OK" : L"未検出");
 
+        const bool is_m5_env = is_m5_config_hint(cfg_);
         set_ctrl_text(lbl_env_summary_,
-                      L"Engine=" + eng_tag + L" | Vision=" + (env_.has_vision_exe ? L"OK" : L"未検出") +
+                      L"Engine=" + eng_tag +
+                          L" | Vision=" + (is_m5_env ? std::wstring(L"非対応(M5)") : (env_.has_vision_exe ? std::wstring(L"OK") : std::wstring(L"未検出"))) +
                           L" | .venv=" + (env_.has_venv_python ? L"OK" : L"未検出") +
                           L" | Serve=" + srv_tag + L" | Pack=" + pack_tag + L" | GGUF=" + gguf_tag +
                           L" | Loop=" + (env_.has_loop_adapter ? L"OK" : L"-"));
 
         std::wstring detail;
         detail += L"Engine      : " + (env_.has_engine_exe ? env_.engine_exe.wstring() : L"未検出 (" + utf8_to_wide(cfg_.exe) + L")") + L"\r\n";
-        detail += L"Vision      : " + (env_.has_vision_exe ? env_.vision_exe.wstring() : L"未検出") + L"\r\n";
+        detail += L"Vision      : " + (is_m5_env ? std::wstring(L"非対応 (テキスト専用)") : (env_.has_vision_exe ? env_.vision_exe.wstring() : std::wstring(L"未検出"))) + L"\r\n";
         detail += L"Python .venv: " + (env_.has_venv_python ? env_.python_exe.wstring() : L"未検出") + L"\r\n";
         detail += L"Serve Layer : " + (env_.has_server_py ? env_.server_py.wstring() : L"未検出") + L"\r\n";
         detail += L"Models Root : " + resolve_models_root(prefs_, root_dir_).wstring() + L"\r\n";
@@ -2232,6 +2310,34 @@ private:
             return;
         }
 
+        // Phase M5-7: safe automatic --pack-cache policy (SSD/NVMe + headroom check)
+        active_m5_first_pack_build_ = false;
+        active_m5_pack_cache_hit_ = false;
+        if (is_m5_config_hint(eff_cfg)) {
+            eff_cfg.lang_guard_enabled = false;
+            eff_cfg.lang_guard_mode = "off";
+            const fs::path base = eff_cfg.cwd.empty() ? root_dir_ : resolve_rel_path(root_dir_, eff_cfg.cwd);
+            const fs::path m5_gg = !eff_cfg.m5_model_gguf.empty()
+                                       ? resolve_rel_path(base, eff_cfg.m5_model_gguf)
+                                       : find_m5_gguf_in_dir(resolve_rel_path(base, eff_cfg.pack_dir));
+            const fs::path m5_dir = (!m5_gg.empty() && m5_gg.has_parent_path()) ? m5_gg.parent_path() : resolve_rel_path(base, eff_cfg.pack_dir);
+            const fs::path pc_cand = (m5_dir / L"m5_v3_fastload.pack").lexically_normal();
+            std::error_code pc_ec;
+            const bool pc_exists = !m5_dir.empty() && fs::is_regular_file(pc_cand, pc_ec);
+            const StorageDriveInfo drv = query_storage_drive_info(m5_dir);
+            const M5PackCacheDecision pc_dec = evaluate_m5_pack_cache_policy(
+                m5_dir, eff_cfg.m5_pack_cache_disabled, pc_exists, drv.valid, drv.is_sata_or_usb, drv.free_gib);
+            if (pc_dec.use_pack_cache) {
+                eff_cfg.pack_cache = wide_to_utf8(pc_dec.cache_path.wstring());
+                active_m5_first_pack_build_ = !pc_dec.existing_cache;
+                active_m5_pack_cache_hit_ = pc_dec.existing_cache;
+            } else {
+                eff_cfg.pack_cache.clear();
+            }
+            append_log_ui(L"[m5] パックキャッシュ判定: " + utf8_to_wide(pc_dec.reason_ja));
+            if (eff_cfg.ready_timeout_s < 360) eff_cfg.ready_timeout_s = 900;
+        }
+
         fs::path runtime_cfg = root_dir_ / L"logs" / L"launcher-active-config.json";
         if (eff_cfg.ephemeral && !cfg_.config_path.empty() && fs::exists(fs::path(utf8_to_wide(cfg_.config_path)))) {
             runtime_cfg = fs::path(utf8_to_wide(cfg_.config_path));
@@ -2291,7 +2397,13 @@ private:
         active_run_ephemeral_ = eff_cfg.ephemeral;
         std::wstring pack_short =
             utf8_to_wide(format_pack_display_label(fs::path(utf8_to_wide(eff_cfg.pack_dir)), eff_cfg.native_gguf));
-        set_ctrl_text(lbl_status_, L"状態: 起動中... (" + pack_short + L" / PID=" + std::to_wstring(proc_.pid()) + L")");
+        if (active_m5_first_pack_build_) {
+            set_ctrl_text(lbl_status_, L"状態: 初回高速パック生成中 (約150秒 / 2回目以降15〜16秒) — PID=" + std::to_wstring(proc_.pid()));
+        } else if (active_m5_pack_cache_hit_) {
+            set_ctrl_text(lbl_status_, L"状態: 高速パックロード中 (約15〜16秒) — PID=" + std::to_wstring(proc_.pid()));
+        } else {
+            set_ctrl_text(lbl_status_, L"状態: 起動中... (" + pack_short + L" / PID=" + std::to_wstring(proc_.pid()) + L")");
+        }
         append_log_ui(L"[launcher] サーバー起動開始 (黒窓なし / PID=" + std::to_wstring(proc_.pid()) + L")");
         append_log_ui(L"[launcher] Pack=" + pack_short +
                       L" | ctx=" + std::to_wstring(eff_cfg.max_context) +
@@ -3330,7 +3442,13 @@ private:
                     set_ctrl_text(lbl_metrics_,
                                   L"API: OK | " + utf8_to_wide(format_live_metrics_summary(s, wide_to_utf8(pack_short))));
                 } else if (s.reachable) {
-                    set_ctrl_text(lbl_status_, L"状態: モデルロード中 (" + pack_short + L")...");
+                    if (active_m5_first_pack_build_) {
+                        set_ctrl_text(lbl_status_, L"状態: 初回高速パック生成中 (約150秒 / 2回目以降15〜16秒)...");
+                    } else if (active_m5_pack_cache_hit_) {
+                        set_ctrl_text(lbl_status_, L"状態: 高速パックロード中 (約15〜16秒)...");
+                    } else {
+                        set_ctrl_text(lbl_status_, L"状態: モデルロード中 (" + pack_short + L")...");
+                    }
                 }
                 return 0;
             }

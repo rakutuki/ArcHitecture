@@ -35,6 +35,7 @@
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` ＋ Loop アダプタ | **32 GB+ RAM** / **10–32 GB VRAM** | 数学・アルゴリズム等の難問に対する深思考モード（単発 **103 tok/s**・1×KV 省メモリ、Warm 起動 **3.8 s**） |
 | **`ArcHitecture-S`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b-iq4-xs`） | **32 GB 統合メモリ**（Core Ultra 200V / Arc 140V） | ノート PC 向け 3 層 UMA ゼロコピー推論（PL2 ピーク **31.2 tok/s**・PL1 17W 定常 **21.6 tok/s**・Warm 起動 **7.7 s**・**32K / 64K**・`--ephemeral` 機密モード） |
 | **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214`（748B / `architec-x-deepseek41`） | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | フラッグシップ 3 階層 748B MoE（コーディング定常最大 **21.27 tok/s**［`v1.12.0` 比 **2.63×**］・3 種平均最大 **17.11 tok/s**・日本語散文 **12.6〜15.8 tok/s**・初回ロード約 **60% 短縮**［約 104〜115 秒］・マルチターン TTFT 最大 **21.7×** 短縮；`UD-IQ1_S` P320 + MXFP8 + Compact DSpark + Direct Pinned L2 + Dynamic L1、`5120d` ControlVector、4 段階 Speed Mode、4 ステップ導入ガイド） |
+| **`ArcHitecture-M5`** | `Mistral 5 Nano Preview`（`m5-nano` / `NemoChonk-Nano-95B-A7B-Preview` `MXFP4`） | **64 GB RAM**（実使用約 13〜26 GB で 35 GB+ 空き）/ 32 GB VRAM / NVMe | 他重量アプリと並存しやすい高効率 95B-A7B MoE（単トークン **41〜45 tok/s**・即答 TTFT **0.26 s**［`effort=none`］・Warm パック起動 **15〜16 s**・**32K** ctx・テキスト専用・Language Guard 不要で非 CP932 混入 `0`・2 層プロファイル・`3072d` Rank-2 ControlVector） |
 
 ## クイックスタート（Windows）
 
@@ -89,6 +90,6 @@ start.bat
 ArcHitecture-core は二層ライセンス構成です（詳細は [LICENSE](LICENSE) および [変更履歴 (CHANGELOG)](CHANGELOG.md) を参照）：
 
 - **推論エンジン全体（`architec.exe`, `architec-q4.exe`）**: `LGPL-3.0-or-later`（Intel oneAPI・Windows UCRT・MSVC ランタイムとのリンクを認める GPLv3 Section 7 追加許諾つき：[LGPL-3.0](COPYING.LESSER)、[GPL-3.0](COPYING)）。
-- **独立自作コンポーネント**（`architec-ds4.exe`、`architec-ds4-vision.exe`、`architec-vision.exe`、`architec-launcher.exe`、`own/serve/`、`tools/`、`assets/`、`.bat` スクリプト、設定例）: `MIT`（[own/LICENSE](own/LICENSE)）。
+- **独立自作コンポーネント**（`architec-ds4.exe`、`architec-ds4-vision.exe`、`architec-m5.exe`、`architec-vision.exe`、`architec-launcher.exe`、`own/serve/`、`tools/`、`assets/`、`.bat` スクリプト、設定例）: `MIT`（[own/LICENSE](own/LICENSE)）。
 
 本プロジェクトの土台となった **Strata**（MIT、Copyright (c) 2026 Niko1221 and contributors）および **XeStrata**（LGPL-3.0-or-later ＋ GPLv3 Section 7 追加許諾、Copyright (C) 2026 MistVVK and contributors）、ならびに `own/kernels/iq_ggml_grids_mit.hpp` に隔離された仕様固定の量子化定数表（MIT）の著作者である **The ggml authors** に感謝いたします。完全な帰属表示は [NOTICE](NOTICE) および [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。

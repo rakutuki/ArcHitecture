@@ -178,6 +178,38 @@ MODEL_CATALOG = {
             ("loop_sidecar.json", 763),
         ],
     },
+    "m5-nano": {
+        "title": "Mistral 5 Nano Preview MXFP4 (ArcHitecture-M5, 64 GB RAM [13-26 GB used] / 32 GB VRAM, text-only)",
+        "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+        "shards": [("NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf", 59897383776)],
+        "shard_sha256": {
+            "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf": "52fdf74c8b99e85edf99ba063331668c2001119cc6b1c3d505ac723499928115",
+        },
+        "native": 0, "ple": 0,
+        "models_subdir": "nemochonk_mxfp4",
+        "pack": "nemochonk_mxfp4",
+        "profile": "m5-expert-profile-factory.json",
+        "profile_save": "",
+        "conversation_save": "",
+        "model_name": "architec-m5-nemochonk",
+        "max_context": 32768,
+        "extra_args": [
+            "--trunk-precision", "fp8",
+            "--vram-min-free-mib", "1250",
+            "--prefill-chunk", "512",
+            "--max-think-frac", "0.75",
+        ],
+        "pack_estimate": 46 * GIB,
+        "ram_gib": 64,
+        "vram_gib": 32,
+        "note": "ArcHitecture-M5 (text-only)",
+        "license": "Mistral 5 Ecosystem Open-Weight License (commercial use permitted; separate license required if annual revenue > $1B or offering MaaS)",
+        "n_layers": 40, "n_expert": 512,
+        "engine_family": "mistral5",
+        "direct_gguf": True,
+        "vision_supported": False,
+        "cvec_family": "m5-3072d", "cvec_dim": 3072, "cvec_layers": [4, 35],
+    },
 }
 
 MODEL_ALIASES = {
@@ -193,6 +225,9 @@ MODEL_ALIASES = {
     "qwen4-small": "qwen4-35b-a3b-iq4-xs",
     "archi-small": "qwen4-35b-a3b-iq4-xs",
     "archi-s": "qwen4-35b-a3b-iq4-xs",
+    "m5-nano": "m5-nano", "m5": "m5-nano", "architec-m5": "m5-nano", "architecture-m5": "m5-nano",
+    "archi-m5": "m5-nano", "mistral5": "m5-nano", "mistral-5": "m5-nano", "mistral-5-nano": "m5-nano",
+    "nemochonk": "m5-nano", "nemochonk-mxfp4": "m5-nano",
     "auto": "auto",
 }
 AUTO_RAM_THRESHOLD_GIB = 40.0
@@ -531,7 +566,7 @@ def status(root, vision=True, model=DEFAULT_MODEL, *, loop_adapter=False):
     spec = _spec(model)
     p = paths(root, model)
     items = [("shard%d" % i, p["shards"][i - 1], size) for i, (_, size) in enumerate(spec["shards"], 1)]
-    if vision:
+    if vision and spec.get("vision_supported", True):
         items.append(("mmproj_bf16", p["mmproj_bf16"], mmproj_info(spec)[2]))
     if loop_adapter:
         items += _loop_items(spec, p)
@@ -552,7 +587,7 @@ def space_report(root, missing, vision=True, model=DEFAULT_MODEL, *, loop_adapte
     dl = sum(s for _, path, s in missing) - sum(
         os.path.getsize(path + ".part") for _, path, s in missing if os.path.isfile(path + ".part"))
     pack = _spec(model)["pack_estimate"]  # experts.bin ~ the expert tensors of the shards (upper bound)
-    q8 = mmproj_info(_spec(model))[2] // 2 if vision else 0
+    q8 = (mmproj_info(_spec(model))[2] // 2) if (vision and _spec(model).get("vision_supported", True)) else 0
     return free, max(dl, 0), max(dl, 0) + pack + q8
 
 
@@ -804,12 +839,77 @@ def find_q4_engine(root):
     return "build/architec-q4.exe"
 
 
+def find_m5_engine(root):
+    """Dedicated standalone MIT engine for Mistral 5 Nano (ArcHitecture-M5)."""
+    for rel in ("bin/architec-m5.exe", "build/architec-m5.exe"):
+        if os.path.isfile(os.path.join(root, rel)):
+            return rel
+    return "build/architec-m5.exe"
+
+
 def make_config(root, vision=True, model=DEFAULT_MODEL, vram_budget_mib=None, gpu_preset=None, *, loop_adapter=False, draft_vocab=None, max_context=None, ephemeral=False):
     rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
     gp = GPU_PRESETS[normalize_gpu_preset(gpu_preset)] if gpu_preset else None
     mid = normalize_model_id_strict(model, vram_gib=(gp["vram_gib"] if gp else None), gpu_preset=gpu_preset)
     spec = MODEL_CATALOG[mid]
     p = paths(root, mid)
+    if spec["engine_family"] == "mistral5":
+        max_ctx = int(max_context) if max_context is not None else spec["max_context"]
+        if max_ctx < 1024:
+            raise ValueError("--max-context must be >= 1024, got %r" % (max_context,))
+        args = [
+            "--model", rel(p["native_shard"]),
+            "--max-context", str(max_ctx),
+            "--trunk-precision", "fp8",
+            "--vram-min-free-mib", "1250",
+            "--prefill-chunk", "512",
+            "--max-think-frac", "0.75",
+            "--expert-profile", "assets/m5-expert-profile-factory.json",
+        ]
+        # Auto-enable --pack-cache only when existing or disk has >= 110 GiB free (leaves >= 64 GiB headroom).
+        pc_path = os.path.join(p["models"], "m5_v3_fastload.pack")
+        try:
+            probe = p["models"]
+            while not os.path.isdir(probe) and os.path.dirname(probe) != probe:
+                probe = os.path.dirname(probe)
+            free_b = shutil.disk_usage(probe).free
+            if os.path.isfile(pc_path) or free_b >= 110 * GIB:
+                args.extend(["--pack-cache", rel(pc_path)])
+        except OSError:
+            pass
+        cfg = {
+            "exe": find_m5_engine(root),
+            "cwd": ".",
+            "protocol": "mistral5",
+            "tokenizer": rel(p["models"]) + "/tokenizer",
+            "model_name": spec["model_name"],
+            "host": "127.0.0.1",
+            "port": 8080,
+            "keepwarm": 25,
+            "prevent_sleep": False,
+            "default_max_tokens": 4096,
+            "default_temperature": 1.0,
+            "max_think_frac": 0.75,
+            "reasoning_budget_tokens": 0,
+            "ready_timeout_s": 900,
+            "log": None if ephemeral else "data/logs/architec-m5.log",
+            "args": args,
+            "env": {"ZES_ENABLE_SYSMAN": "1"},
+            "lang_guard": {"enabled": False, "mode": "off"},
+            "control_vector": {
+                "enabled": False,
+                "preset": "auto",
+                "use_preset": True,
+                "path": "",
+                "mode": "project",
+                "dir": "per-layer",
+                "layers": list(spec["cvec_layers"]),
+                "default_scale": 1.0,
+            },
+        }
+        if ephemeral:
+            cfg["ephemeral"] = True
+        return cfg
     eff_budget = vram_budget_mib if vram_budget_mib else (gp["vram_budget_mib"] if gp else None)
     max_ctx = spec["max_context"]
     extra = list(spec["extra_args"])
@@ -940,7 +1040,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default=os.path.dirname(HERE))
     ap.add_argument("--model", type=_model_arg, default=None,
-                    help="auto, ud-iq4-xs, iq3-s (default when no --gpu-preset), gyro-m, qwen4-35b-a3b or qwen4-35b-a3b-iq4-xs (aliases accepted)")
+                    help="auto, ud-iq4-xs, iq3-s (default when no --gpu-preset), gyro-m, qwen4-35b-a3b, qwen4-35b-a3b-iq4-xs or m5-nano (aliases accepted)")
     ap.add_argument("--gpu-preset", type=_gpu_preset_arg, default=None,
                     help="Intel Arc B / Arc Pro B / Core Ultra 200V UMA preset: b570-10gb, b580-12gb, pro-b50-16gb, pro-b60-24gb, pro-b65-32gb, pro-b70-32gb, arc-140v-uma-32gb, arc-140v-uma-32gb-64k")
     ap.add_argument("--draft-vocab", default=None,
@@ -1004,7 +1104,10 @@ def main(argv=None):
     print("model: %s (%s)" % (model, spec["title"]))
     for k, path, size in items:
         print("  %-12s %s" % (k, "OK" if _present(path, size) else "MISSING (%.1f GiB)" % (size / GIB)))
-    print("  pack         %s" % ("OK" if os.path.isfile(os.path.join(p["pack"], "index.txt")) else "not built"))
+    print("  %-12s %s" % (
+        "tokenizer" if spec.get("direct_gguf") else "pack",
+        "OK" if os.path.isfile(os.path.join(p["models"], "tokenizer", "vocab.json") if spec.get("direct_gguf")
+                               else os.path.join(p["pack"], "index.txt")) else "not built"))
     cv_found = find_matching_cvec(root, model)
     cv_lo, cv_hi = spec["cvec_layers"]
     print("  cvec_preset  %s" % (
@@ -1021,7 +1124,7 @@ def main(argv=None):
         if free < need:
             print("warning: free space is below the download + pack estimate; the pack step may fail")
         jobs = [(spec["repo"], rel, p["shard%d" % i], size) for i, (rel, size) in enumerate(spec["shards"], 1)]
-        if vision:
+        if vision and spec.get("vision_supported", True):
             mm_repo, mm_rel, mm_size, _, _ = mmproj_info(spec)
             jobs.append((mm_repo, mm_rel, p["mmproj_bf16"], mm_size))
         if loop:
@@ -1042,13 +1145,17 @@ def main(argv=None):
 
     sys.path.insert(0, HERE)
     import build_pack
-    print("building pack ...")
-    pack_shards = [p["shards"][i] for i in spec["pack_shards"]] if spec.get("pack_shards") else p["shards"]
-    print(build_pack.build_pack(pack_shards[0], out_dir=p["pack"], shards=pack_shards))
-    os.makedirs(os.path.dirname(p["profile"]), exist_ok=True)
-    build_pack.write_initial_expert_profile(p["profile"], n_layers=spec["n_layers"], n_expert=spec["n_expert"])
-    if vision:
-        print("converting mmproj ...", build_pack.convert_mmproj_to_q8_0(p["mmproj_bf16"], p["mmproj_q8"]))
+    if spec.get("direct_gguf"):
+        print("extracting tokenizer for direct-GGUF model ...")
+        print(build_pack.extract_tokenizer_only(p["native_shard"], p["models"]))
+    else:
+        print("building pack ...")
+        pack_shards = [p["shards"][i] for i in spec["pack_shards"]] if spec.get("pack_shards") else p["shards"]
+        print(build_pack.build_pack(pack_shards[0], out_dir=p["pack"], shards=pack_shards))
+        os.makedirs(os.path.dirname(p["profile"]), exist_ok=True)
+        build_pack.write_initial_expert_profile(p["profile"], n_layers=spec["n_layers"], n_expert=spec["n_expert"])
+        if vision and spec.get("vision_supported", True):
+            print("converting mmproj ...", build_pack.convert_mmproj_to_q8_0(p["mmproj_bf16"], p["mmproj_q8"]))
     eff_draft_vocab = a.draft_vocab
     if (
         gp is not None

@@ -73,7 +73,7 @@ if errorlevel 1 (
   echo [build] ERROR: build failed.
   exit /b 1
 )
-echo [build] OK: %BUILD_DIR%\architec.exe
+echo [build] OK: %BUILD_DIR%\architec.exe ^(plus architec-q4.exe / architec-ds4.exe / architec-m5.exe / architec-launcher.exe^)
 
 rem --- 4. optional tests ---
 if "%RUN_TEST%"=="0" if "%ASK_TEST%"=="1" (

@@ -1,0 +1,54 @@
+{
+  "_comment_origin": "Origin: own (ArcHitecture). Template config for ArcHitecture-M5 (Mistral 5 Nano Preview MXFP4, text-only). All paths are relative to the repository root.",
+  "_comment_license": "Model weights (downloaded separately): Mistral 5 Ecosystem Open-Weight License (commercial use permitted; separate license required if annual revenue > $1B or offering MaaS).",
+  "exe": "bin/architec-m5.exe",
+  "cwd": ".",
+  "protocol": "mistral5",
+  "tokenizer": "data/models/nemochonk_mxfp4/tokenizer",
+  "model_name": "architec-m5-nemochonk",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "keepwarm": 25,
+  "prevent_sleep": false,
+  "default_max_tokens": 4096,
+  "default_temperature": 1.0,
+  "max_think_frac": 0.75,
+  "reasoning_budget_tokens": 0,
+  "ready_timeout_s": 900,
+  "log": "data/logs/architec-m5.log",
+  "args": [
+    "--model",
+    "data/models/nemochonk_mxfp4/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+    "--max-context",
+    "32768",
+    "--trunk-precision",
+    "fp8",
+    "--vram-min-free-mib",
+    "1250",
+    "--prefill-chunk",
+    "512",
+    "--max-think-frac",
+    "0.75",
+    "--expert-profile",
+    "assets/m5-expert-profile-factory.json",
+    "--pack-cache",
+    "data/models/nemochonk_mxfp4/m5_v3_fastload.pack"
+  ],
+  "env": {
+    "ZES_ENABLE_SYSMAN": "1"
+  },
+  "lang_guard": {
+    "enabled": false,
+    "mode": "off"
+  },
+  "control_vector": {
+    "enabled": false,
+    "preset": "auto",
+    "use_preset": true,
+    "path": "",
+    "mode": "project",
+    "dir": "per-layer",
+    "layers": [4, 35],
+    "default_scale": 1.0
+  }
+}

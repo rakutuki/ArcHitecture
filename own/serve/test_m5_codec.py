@@ -542,5 +542,63 @@ class TestM5ControlVector(unittest.TestCase):
                          (4, 35))
 
 
+class TestM5ServerDefaultsAndVisionOff(unittest.TestCase):
+    def test_resolve_default_reasoning_effort(self):
+        self.assertIsNone(srv.resolve_default_reasoning_effort())
+        self.assertIsNone(srv.resolve_default_reasoning_effort("auto"))
+        for eff in ("none", "low", "medium", "high", "max"):
+            self.assertEqual(srv.resolve_default_reasoning_effort(eff), eff)
+            self.assertEqual(srv.resolve_default_reasoning_effort(None, {"default_reasoning_effort": eff.upper()}), eff)
+        with self.assertRaises(ValueError):
+            srv.resolve_default_reasoning_effort("invalid")
+
+    def test_m5_service_forces_images_false_and_lang_guard_off_and_default_effort(self):
+        tok = _make_m5_tokenizer(add_bos=False)
+
+        class _CapEngine(srv.MockEngine):
+            def __init__(self, t, text):
+                super().__init__(t, ctx=8192, bias_ctx=True, bias_think_lite=True)
+                self.reply_text, self.last_ids = text, None
+
+            def generate(self, ids, max_new, sampling, cancel_ev, embeddings=None):
+                self.last_ids = list(ids)
+                for tid in self.tok.encode(self.reply_text, parse_special=True)[:max_new]:
+                    if cancel_ev.is_set():
+                        break
+                    yield tid
+                self.last = {"generated": 1, "prompt_tokens": len(ids), "prompt_ms": 1.0,
+                             "decode_ms": 1.0, "finish": "stop", "drafts_accepted": 0, "drafts_offered": 0}
+
+        eng = _CapEngine(tok, "hi</s>")
+        svc = srv.Service(
+            eng, tok, None, model_name="architec-m5-nemochonk", vision=srv.MockVision(),
+            lang_guard_cfg=lg.LangGuardConfig.from_dict({"enabled": True, "mode": "ja"}),
+            protocol="mistral5", default_reasoning_effort="none",
+        )
+        httpd = srv.OwnServer(("127.0.0.1", 0), svc)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            self.assertIsNone(svc.vision)
+            self.assertEqual(svc.lang_guard.effective_mode(), "off")
+            m = svc.metrics()
+            self.assertFalse(m["engine"]["images"])
+            self.assertFalse(m["runtime_control"]["lang_guard"]["enabled"])
+            self.assertFalse(m["runtime_control"]["lang_guard_supported"])
+            self.assertEqual(m["runtime_control"]["default_reasoning_effort"], "none")
+            code, raw = TestServerM5Integration._post(httpd.server_address[1], {
+                "model": "architec-m5-nemochonk",
+                "messages": [{"role": "user", "content": "ping"}],
+            })
+            self.assertEqual(code, 200)
+            prompt = eng.tok.decode(eng.last_ids)
+            self.assertNotIn('"reasoning_effort"', prompt)
+            self.assertTrue(prompt.endswith(m5.THINK_START + m5.THINK_END))
+            self.assertEqual(json.loads(raw)["choices"][0]["message"]["content"], "hi")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            svc.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 |---|---|---:|---|---|
 | `architec.exe` | `architec-core-1.6.0` | 約 28.52 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 本線 `Qwen3.8-Flash-Next` エンジン（`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`）。SPIR-V 92 個（`13,315,068 B`, `ContractionOff 13/275`）、クリーンビルド約 89.9 秒。 |
 | `architec-q4.exe` | `architec-q4-1.6.0` | 約 29.33 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 専用 `Qwen4-35B-A3B` エンジン（`ArcHitecture-F` / `F-loop` / `S`）。`engine_q4/` 分離構成（SPIR-V 96 個、`ContractionOff 13/275`）、内蔵 MTP・4 並列・Adaptive Looped・3 層 UMA 対応。 |
+| `architec-m5.exe` | `architec-m5-1.0.0` | 約 2.1 MiB | `MIT` | 独立 `Mistral 5 Nano Preview`（`95B-A7B MXFP4`・テキスト専用）エンジン。`engine_m5/` ＋ `own/m5/` 分離構成（SPIR-V 4 個、`ContractionOff=0`）、Xe2 XMX DPAS・Doorbell SYCL Command Graph・ゼロコミット `ro_map` パックキャッシュ対応。 |
 | `architec-vision.exe` | `architec-vision-core-1.3.0` | 約 298.0 KiB | `MIT` | 純 CPU マルチモーダル Vision エンコーダ。3 ISA 自動選択（`avx512` / `avxvnni` / `avx2`）、GPU DLL 0、常駐 VRAM 0（Qwen3.8 / Qwen4 両 `mmproj` 対応）。 |
 | `architec-launcher.exe` | `architec-launcher-1.3.0` | 約 0.92 MiB | `MIT` | 純 C++20＋Win32 ネイティブ GUI ランチャー。マルチサイズアイコン（`16/32/48/256 px`）内蔵、ライブメトリクス、5 モデル導入、会話管理、起動前 GGUF/アダプタ検証。 |
 | `architec-device.exe`, `architec-gguf.exe`, `architec-dequant.exe`, `architec-plan.exe` | — | 約 74〜871 KiB | `LGPL-3.0+` / `MIT` | SYCL/CPU 機能診断、オフライン GGUF ヘッダ検査、逆量子化単体検証、VRAM 配置計画試算用の独立 CLI ツール群。 |
@@ -51,6 +52,14 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 - **L2（WDDM 枠外・有界 Victim/LRU RAM キャッシュ）**: WDDM GPU 上限を消費しない通常プロセス RAM 内に最大 `2,048 MiB`（OS 空き `>= 3.5 GiB` 維持で動的縮小、`ARCHI_UMA_L2_MIB` 調整可）の Victim/LRU キャッシュを保持し、L1 退避エキスパートを即座に保護します。
 - **L3（`OVERLAPPED` NVMe Direct I/O ＋ `MapViewOfFile` ゼロ化ラッパー）**: 一括事前引数検証および `CancelIoEx`＋`GetOverlappedResult` 完全ドレインを備えた `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` 並列読込と `UmaDirectPrefillSource` / `UmaDirectDecodeSource` により、本線 `engine/` に 1 行も触れず推論中 WorkingSet 膨張を **`0.00 GiB`** に抑えます。
 - **頻度校正 `draft_vocab`（`tools/make_draft_vocab.py` ＋ `--draft-vocab PATH|off`）**: 純 Python 標準ライブラリで GGUF の GPT-2 バイトレベル BPE を逆変換し、特殊トークン・バイト断片・日本語かな/句読点（`5,684/5,684`）・JIS CP932 単漢字（`3,773/3,773`）を 100% 保護した 32K サブセット（`52.5 MiB`, `7.58×` 圧縮）を生成します。GPU `gather_rows` 実行前にホスト側で `O(N)` の範囲・重複検証を行い、無効時は 0-ULP・追加 VRAM 0 B を維持します。
+
+### 2.6 `ArcHitecture-M5`（`Mistral 5 Nano Preview`：`engine_m5/` ＆ `own/m5/`）
+`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`（`MXFP4`・40 層・512 エキスパート・隠れ次元 `3072d`・32K コンテキスト・テキスト専用）向けの独立 MIT エンジンです：
+- **3 ストリーム Wide Residual ＆ 32 層 GDP 3-Householder**: 3 ストリーム残差結合と 32 層の 3-Householder 直交混合（GDP）を統合実装。
+- **8 層 DSA SLM Radix Top-2048 ＋ 32-Head Split-K GQA**: SLM 上の Radix Top-2048 動的スパース注意選択と 32 ヘッド Split-K GQA を採用。
+- **Per-Row FP8→BF16 無誤差 Xe2 XMX DPAS**: 密行列トランクを Per-Row FP8 化し、Intel Xe2 XMX DPAS 演算器内で BF16 へ無誤差展開して高速実行。
+- **Doorbell SYCL Command Graph**: デコードラウンドを単一の軽量ドアベル投入で実行（全 4 SPIR-V モジュールで `ContractionOff == 0`）。
+- **ゼロコミット `ro_map` パックキャッシュ（`m5_v3_fastload.pack`）＆ 2 層エキスパートプロファイル**: 事前パック済みエキスパートをコミット肥大ゼロの読取専用マップで高速展開し（Warm 起動 `14.9〜16.4 s`、容量不足時はダイレクトロードへ安全フォールバック）、Personal 優先または同梱 Factory（`assets/m5-expert-profile-factory.json`）プロファイルにより初回から L1 ヒット率 `90.0%` を達成します。
 
 ## 3. 任意のランタイム制御（OFF 時オーバーヘッド 0）
 

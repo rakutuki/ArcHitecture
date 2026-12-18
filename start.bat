@@ -24,8 +24,13 @@ if not exist "config\architec.json" (
   echo [start] config\architec.json not found. Run download_model.bat first.
   exit /b 1
 )
-if not exist "bin\architec.exe" if not exist "build\architec.exe" (
-  echo [start] architec.exe not found in bin\ or build\. Run build.bat first, or use the prebuilt ZIP.
+set "HAVE_ENGINE=0"
+for %%E in (architec.exe architec-q4.exe architec-ds4.exe architec-m5.exe) do (
+  if exist "bin\%%E" set "HAVE_ENGINE=1"
+  if exist "build\%%E" set "HAVE_ENGINE=1"
+)
+if "%HAVE_ENGINE%"=="0" (
+  echo [start] No engine binary ^(architec.exe / architec-q4.exe / architec-ds4.exe / architec-m5.exe^) found in bin\ or build\. Run build.bat first, or use the prebuilt ZIP.
   exit /b 1
 )
 

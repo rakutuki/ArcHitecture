@@ -139,8 +139,9 @@ inline std::string format_live_metrics_summary(const HealthSnapshot& s, const st
     if (s.vram_free_mib >= 0) o += " | VRAM空き " + std::to_string(s.vram_free_mib) + " MiB";
     if (s.tok_s > 0.0) o += " | " + num(s.tok_s, 1) + " tok/s";
     else if (s.ttft_ms_p50 > 0.0) o += " | TTFT " + num(s.ttft_ms_p50, 0) + "ms";
-    o += std::string(" | Vision: ") + (s.vision_ready ? "OK" : "待機");
-    o += " | 日本語ガード: " + (s.lang_guard_enabled ? s.lang_guard_mode : std::string("OFF"));
+    const bool is_m5_ver = (s.version.find("architec-m5") != std::string::npos);
+    o += std::string(" | Vision: ") + (is_m5_ver ? "非対応(テキスト専用)" : (s.vision_ready ? "OK" : "待機"));
+    o += " | 日本語ガード: " + (is_m5_ver ? std::string("不要(M5ネイティブ)") : (s.lang_guard_enabled ? s.lang_guard_mode : std::string("OFF")));
     o += " | ステアリング: ";
     if (s.cvec_enabled) o += "ON(" + num(s.cvec_scale, 2) + ")";
     else o += "OFF";

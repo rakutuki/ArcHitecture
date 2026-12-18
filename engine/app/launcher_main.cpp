@@ -90,7 +90,7 @@ int run_selftest(const fs::path& out_file) {
         emit_stdout_utf8("SELFTEST FAIL: progress parser mismatch\n");
         return 1;
     }
-    // v1.4.0: memory profile / RAM diagnostics / Gyro-M helpers
+    // v1.4.0: memory profile / RAM diagnostics / Gyro-M / ArcHitecture-M5 helpers
     {
         RamStatus r32{32ull * kGiB, 64ull * kGiB, 20ull * kGiB};
         RamStatus r64{64ull * kGiB, 96ull * kGiB, 40ull * kGiB};
@@ -98,6 +98,9 @@ int run_selftest(const fs::path& out_file) {
             resolve_memory_profile(MemoryProfile::Auto, r64) != MemoryProfile::Standard ||
             parse_memory_profile("low-ram") != MemoryProfile::LowRam || !name_is_gyro_m("Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf") ||
             !name_is_abliterated("iq3_s_abl") ||
+            parse_factory_profile_id("M5") != FactoryProfileKind::M5 ||
+            !name_is_mistral5_nano("NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf") ||
+            classify_model_pack(L"nemochonk_mxfp4").kind != ModelPackKind::Mistral5_Nano ||
             classify_model_pack(L"ud_iq4_xs").display_name != "UD-IQ4_XS（unsloth）" ||
             classify_model_pack(L"gsq_rco_iq3_s").display_name != "GSQ-RCO-IQ3_S（ISTA-DASLab）" ||
             classify_model_pack(L"gyro_m_tq2_0").display_name != "Gyro-M-TQ2_0（agentionai）") {
@@ -153,6 +156,9 @@ int run_check_env(const fs::path& root, const fs::path& cfg_path, const fs::path
     j.set("ninja_exe", JsonValue::make_string(wide_to_utf8(st.ninja_exe.wstring())));
     j.set("has_vs_build_tools", JsonValue::make_bool(st.has_vs_build_tools));
     j.set("cpu_isa", JsonValue::make_string(st.cpu_isa));
+    j.set("is_m5", JsonValue::make_bool(cfg_ok && is_m5_config_hint(cfg)));
+    j.set("m5_model_gguf", JsonValue::make_string(cfg_ok ? cfg.m5_model_gguf : ""));
+    j.set("m5_pack_cache", JsonValue::make_string(cfg_ok ? cfg.pack_cache : ""));
     {
         LauncherPrefs prefs;
         load_launcher_prefs(root, prefs);
@@ -203,6 +209,7 @@ int run_headless_server(const fs::path& root,
                         double cvec_scale_ov,
                         const std::string& memory_profile_ov,
                         int ready_timeout_s,
+                        bool ready_timeout_explicit,
                         int hold_ms,
                         const fs::path& out_file) {
     LauncherConfig cfg;
@@ -248,6 +255,13 @@ int run_headless_server(const fs::path& root,
         return 2;
     }
     cfg = eff_cfg;
+    if (is_m5_config_hint(cfg)) {
+        cfg.lang_guard_enabled = false;
+        cfg.lang_guard_mode = "off";
+        if (!ready_timeout_explicit && ready_timeout_s < 360) {
+            ready_timeout_s = 360;  // allow first-time ~150 s --pack-cache generation
+        }
+    }
     if (mem_resolved == MemoryProfile::LowRam) {
         apply_low_ram_serve_defaults(cfg, false, &pack_notes);
     }
@@ -483,6 +497,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     double cvec_scale_ov = 1.0;
     std::string preset_str = "generic-x86_64-v3-release";
     int ready_timeout_s = 120;
+    bool ready_timeout_explicit = false;
     int hold_ms = 1000;
 
     for (size_t i = 0; i < args.size(); ++i) {
@@ -510,7 +525,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         else if (a == L"--cvec-on") cvec_on_ov = true;
         else if (a == L"--cvec-simple") cvec_simple_ov = true;
         else if (a == L"--cvec-scale") cvec_scale_ov = std::stod(wide_to_utf8(next_val()));
-        else if (a == L"--ready-timeout-s") ready_timeout_s = std::stoi(wide_to_utf8(next_val()));
+        else if (a == L"--ready-timeout-s") { ready_timeout_s = std::stoi(wide_to_utf8(next_val())); ready_timeout_explicit = true; }
         else if (a == L"--hold-ms") hold_ms = std::stoi(wide_to_utf8(next_val()));
         else if (a == L"--gui-smoke-ms") gui_smoke_ms = std::stoi(wide_to_utf8(next_val()));
     }
@@ -530,7 +545,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     if (do_headless_run) {
         return run_headless_server(root_dir, cfg_path, port_ov, host_ov, pack_ov, engine_kind,
                                    lg_mode_ov, cvec_path_ov, cvec_on_ov, cvec_simple_ov, cvec_scale_ov,
-                                   memory_profile_ov, ready_timeout_s, hold_ms, out_file);
+                                   memory_profile_ov, ready_timeout_s, ready_timeout_explicit, hold_ms, out_file);
     }
     if (do_headless_build) {
         return run_headless_build(root_dir, preset_str, build_dir, out_file);

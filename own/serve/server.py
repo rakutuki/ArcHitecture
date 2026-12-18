@@ -428,6 +428,23 @@ def resolve_default_enable_thinking(cli=None, cfg=None):
     return None
 
 
+def resolve_default_reasoning_effort(cli=None, cfg=None):
+    """CLI --default-reasoning-effort > config "default_reasoning_effort" > None (model default)."""
+    cfg = cfg or {}
+    allowed = ("none", "low", "medium", "high", "max")
+    for name, v in (("--default-reasoning-effort", cli), ('"default_reasoning_effort"', cfg.get("default_reasoning_effort"))):
+        if v is None:
+            continue
+        if isinstance(v, str):
+            s = v.strip().lower()
+            if s in ("", "auto", "default"):
+                return None
+            if s in allowed:
+                return s
+        raise ValueError(f"{name} must be one of 'auto'/'none'/'low'/'medium'/'high'/'max', not {v!r}")
+    return None
+
+
 class Service:
     def model_card(self):
         return {"id": self.model_name, "object": "model", "owned_by": "architecture"}
@@ -436,18 +453,20 @@ class Service:
         return matches_model_id(requested, self.model_name)
 
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None, default_temperature=None, default_enable_thinking=None, max_think_frac=0.75):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None, default_temperature=None, default_enable_thinking=None, max_think_frac=0.75, default_reasoning_effort=None):
         self.ephemeral = bool(ephemeral)
         self.top_nsigma_default = top_nsigma_default if top_nsigma_default and top_nsigma_default > 0.0 else -1.0
         self.default_temperature = resolve_default_temperature(default_temperature) if default_temperature is not None else None
         self.default_enable_thinking = resolve_default_enable_thinking(default_enable_thinking) if default_enable_thinking is not None else None
+        self.default_reasoning_effort = resolve_default_reasoning_effort(default_reasoning_effort) if default_reasoning_effort is not None else None
         self.max_think_frac = float(max_think_frac) if max_think_frac is not None else 0.75
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.is_ds41 = ds41.is_deepseek41_model(tok, tmpl, {"protocol": protocol} if protocol else None)
         self.is_m5 = m5.is_m5_model(tok, tmpl, {"protocol": protocol} if protocol else None)
         if self.is_m5:
-            # Mistral 5 Nano: Language Guard is not supported -> forced OFF (never classified/registered/applied)
+            # Mistral 5 Nano: text-only & Language Guard unsupported -> force both OFF
             self.is_ds41 = False
+            self.vision = None
             lang_guard_cfg = lg.LangGuardConfig(enabled=False, mode="off", mode_explicit=True)
         self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
         self.reasoning_budget_tokens = int(reasoning_budget_tokens or 0)
@@ -616,6 +635,7 @@ class Service:
         rc["default_temperature"] = self.default_temperature
         rc["reasoning_budget_tokens"] = self.reasoning_budget_tokens
         rc["default_enable_thinking"] = self.default_enable_thinking
+        rc["default_reasoning_effort"] = self.default_reasoning_effort
         if self.is_m5:
             rc["lang_guard_supported"] = False
         return rc
@@ -673,6 +693,8 @@ class Service:
             r_effort = req.get("reasoning_effort")
             if r_effort is None:
                 r_effort = kw.get("reasoning_effort")
+            if r_effort is None and self.default_reasoning_effort is not None:
+                r_effort = self.default_reasoning_effort
             r_preserve = kw.get("preserve_thinking")
             if r_preserve is None:
                 r_preserve = req.get("preserve_thinking")
@@ -1395,6 +1417,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     tns_default = resolve_default_top_nsigma(cfg.get("_cli_top_nsigma"), cfg)
     def_temp = resolve_default_temperature(cfg.get("_cli_default_temperature"), cfg)
     def_en_think = resolve_default_enable_thinking(cfg.get("_cli_default_enable_thinking"), cfg)
+    def_r_effort = resolve_default_reasoning_effort(cfg.get("_cli_default_reasoning_effort"), cfg)
     rbt = cfg.get("_cli_reasoning_budget_tokens")
     if rbt is None:
         rbt = cfg.get("reasoning_budget_tokens")
@@ -1423,12 +1446,14 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
         proto = cfg.get("protocol")
     if engine_kind == "mock":
         mock_ctx = mctx if mctx is not None else 8192
-        return Service(MockEngine(tok, ctx=mock_ctx), tok, tmpl, name, MockVision(), kw,
+        mock_vis = None if proto == "mistral5" else MockVision()
+        return Service(MockEngine(tok, ctx=mock_ctx), tok, tmpl, name, mock_vis, kw,
                        int(cfg.get("default_max_tokens", 4096)), rbt, ka,
                        lang_guard_cfg=lg_cfg, engine_env=eff_env, cvec_cfg=cvec_cfg,
                        conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
                        ephemeral=eph, protocol=proto, default_temperature=def_temp,
-                       default_enable_thinking=def_en_think, max_think_frac=mtf)
+                       default_enable_thinking=def_en_think, max_think_frac=mtf,
+                       default_reasoning_effort=def_r_effort)
     job = WinJob()
     raw_args = list(cfg.get("args", []))
     if mctx is not None:
@@ -1436,11 +1461,14 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     if eph:
         args = cv.control_vector_args(cfg, raw_args, env=eff_env, cli_overrides=cv_cli, repo_root=root, resolved_cvec=cvec_cfg)
         args = scrub_ephemeral_engine_args(args)
+    elif proto == "mistral5":
+        # M5 uses JSON expert profiles and does not support --conversation-save / --expert-profile-save.
+        args = cv.control_vector_args(cfg, raw_args, env=eff_env, cli_overrides=cv_cli, repo_root=root, resolved_cvec=cvec_cfg)
     else:
         args = conversation_save_args(cfg, raw_args)
         args = learned_profile_args(cfg, args)
         args = cv.control_vector_args(cfg, args, env=eff_env, cli_overrides=cv_cli, repo_root=root, resolved_cvec=cvec_cfg)
-    v = cfg.get("vision")
+    v = None if proto == "mistral5" else cfg.get("vision")
     if isinstance(v, dict) and v.get("exe") and "--vision" not in args:
         args.append("--vision")
     eff_log = None if eph else cfg.get("log")
@@ -1475,7 +1503,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
                   lang_guard_cfg=lg_cfg, engine_env=eff_env, cvec_cfg=cvec_cfg,
                   conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
                   ephemeral=eph, protocol=proto, default_temperature=def_temp,
-                  default_enable_thinking=def_en_think, max_think_frac=mtf)
+                  default_enable_thinking=def_en_think, max_think_frac=mtf,
+                  default_reasoning_effort=def_r_effort)
     svc.winjob = job
     return svc
 
@@ -1550,6 +1579,8 @@ def main(argv=None):
                     help="default thinking budget fraction of max_tokens for M5 (default 0.75, 0 disables)")
     ap.add_argument("--default-enable-thinking", choices=["auto", "on", "off"], default=None,
                     help="default enable_thinking when requests omit it (off: disable thinking)")
+    ap.add_argument("--default-reasoning-effort", choices=["auto", "none", "low", "medium", "high", "max"], default=None,
+                    help="default reasoning_effort when requests omit it (M5 instant reply: none)")
     ap.add_argument("--max-context", type=int, default=None,
                     help="override engine --max-context tokens (e.g. 65536 for 64K)")
     ap.add_argument("--ephemeral", dest="ephemeral", action="store_true", default=None,
@@ -1568,6 +1599,8 @@ def main(argv=None):
         cfg = dict(cfg, _cli_max_think_frac=a.max_think_frac)
     if a.default_enable_thinking is not None:
         cfg = dict(cfg, _cli_default_enable_thinking=a.default_enable_thinking)
+    if a.default_reasoning_effort is not None:
+        cfg = dict(cfg, _cli_default_reasoning_effort=a.default_reasoning_effort)
     if a.ephemeral is not None:
         cfg = dict(cfg, _cli_ephemeral=a.ephemeral)
     if a.max_context is not None:

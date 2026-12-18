@@ -16,7 +16,9 @@ Two-layer license
 - Layer 1 - the repository as a whole and the text inference engine `architec.exe`:
   LGPL-3.0-or-later (`COPYING.LESSER`, `COPYING`) with the GNU GPL version 3 section 7 additional permission below.
 - Layer 2 - independently authored components: MIT License (`own/LICENSE`):
-  `own/serve/` (the OpenAI-compatible `:8080` server and `bpe_tokenizer.py`), `own/vision/` and `engine/app/vision_main.cpp` (`architec-vision`), `tools/` (`build_pack.py`, `prepare_model.py`, `package_release.py`, `audit_zero_deps.py`), `own/runtime/conv_disk_codec_b70.hpp` (the `ACZ1` codec), `own/kernels/cpu/gguf_cpu_traits_b70.hpp`, the Windows `.bat` launchers and `config/architec.example.json`.
+  `own/serve/` (the OpenAI-compatible `:8080` server and `bpe_tokenizer.py`), `own/m5/` and `engine_m5/` (`architec-m5.exe`), `own/vision/` and `engine/app/vision_main.cpp` (`architec-vision`), `tools/` (`build_pack.py`, `prepare_model.py`, `package_release.py`, `audit_zero_deps.py`), `own/runtime/conv_disk_codec_b70.hpp` (the `ACZ1` codec), `own/kernels/cpu/gguf_cpu_traits_b70.hpp`, the Windows `.bat` launchers and `config/architec.example.json`.
+
+Note on user-downloaded model weights: `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`ArcHitecture-M5`) is NOT bundled and is governed by the Mistral 5 Ecosystem Open-Weight License (commercial use permitted; separate license required if annual revenue exceeds USD 1B or when offering MaaS).
 
 Combined into `architec.exe`, the work is governed by Layer 1.
 

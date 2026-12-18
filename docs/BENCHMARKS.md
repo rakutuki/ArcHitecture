@@ -278,6 +278,22 @@ MTP adds only `+682 MiB` VRAM (`7,737 MiB` free on B70, all `10,240` experts res
 
 On Desktop Arc Pro B70, dGPU detection automatically disables the UMA path (`0`), preserving 3/3 0-ULP parity when MTP is OFF and zero regression on discrete GPUs.
 
+## 7.5 `ArcHitecture-M5` (`Mistral 5 Nano Preview` 95B-A7B `MXFP4`, Text-Only)
+
+Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5** (`--max-context 32768 --trunk-precision fp8 --vram-min-free-mib 1250 --prefill-chunk 512 --max-think-frac 0.75`, XMX DPAS ON, SYCL Command Graph doorbell ON, 2-tier Factory expert profile `assets/m5-expert-profile-factory.json`):
+
+| Item | Verified Measurement |
+|---|---|
+| Model & Binary | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`55.78 GiB`) / `architec-m5.exe` (`MIT`, 4 SPIR-V modules, `ContractionOff=0`) |
+| Warm Pack Boot (`--pack-cache`) | **`14.9–16.4 s`** (first-time `m5_v3_fastload.pack` build ~`150 s`) |
+| Free Physical RAM (while loaded) | **`35.5–48.6 GiB`** (`13–26 GiB` used; leaves generous headroom for heavy concurrent apps) |
+| L1 Expert Hit Rate | **`90.0%`** (out-of-the-box with bundled Factory profile) |
+| Single Decode Speed | **`40.9–44.8 tok/s`** |
+| Instant Reply TTFT (`reasoning_effort="none"`) | **`0.26 s`** (skips `<think>`) |
+| 4K Cold Prefill | **`573 tok/s`** |
+| Agent & Reliability Suite | Tool Calling **`8/8`** \| Strict JSON **`6/6`** \| CWE Security **`4/4`** \| Non-CP932 Leakage **`0`** (Language Guard not required) |
+| Vision / Control Vector | Text-only (`images: false`) \| `3072d` × 3-stream Rank-2 Control Vector (`L=4..35`) |
+
 ## 8. Runtime Controls & Multimodal Common Performance
 
 ### 8.1 Dual-Mode Rank-2 Control Vector Speed Impact & Self-Calibration Timing

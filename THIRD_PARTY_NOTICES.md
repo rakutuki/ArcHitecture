@@ -11,9 +11,12 @@ repeats them identically.
 
 The build links **no external library**: there is no `ggml-cpu` / `ggml-base` link, no external
 compression library link, no `FetchContent` download, and no `third_party/` directory. There are **0** lines of
-external-library implementation code in this repository, and no external DLL is bundled. The CPU type traits are in
+external-library implementation code in this repository, and no external DLL is bundled. The standalone `architec-m5.exe`
+engine (`engine_m5/`, `own/m5/`) is independently authored under the MIT License (`own/LICENSE`). The CPU type traits are in
 `own/kernels/cpu/gguf_cpu_traits_b70.hpp`, the conversation-folder compression is the in-tree `ACZ1` codec in
 `own/runtime/conv_disk_codec_b70.hpp`, both written from the format specifications.
+
+User-downloaded `ArcHitecture-M5` model weights (`NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`) are not part of this repository and are governed by the **Mistral 5 Ecosystem Open-Weight License** (commercial use permitted; separate agreement required if annual revenue exceeds USD 1B or for MaaS offerings).
 
 ## Upstream origin and attribution (3 items)
 

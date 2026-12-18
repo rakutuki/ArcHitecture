@@ -774,8 +774,18 @@ def _write_tokenizer(g, out_dir):
     meta = {"model": kv.get("tokenizer.ggml.model"), "pre": pre, "vocab_size": len(toks), "n_merges": len(merges),
             "special_ids": special, "add_bos_token": bool(kv.get("tokenizer.ggml.add_bos_token", False)),
             "pre_pattern": _QWEN_PRE if pre and "qwen" in str(pre).lower() else None}
+    arch = kv.get("general.architecture")
+    if arch:
+        meta["architecture"] = str(arch)
     with open(os.path.join(tdir, "tokenizer.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
+
+
+def extract_tokenizer_only(gguf_path, out_dir):
+    """Extract only `<out_dir>/tokenizer/` from a GGUF file without rewriting weights (used by direct-GGUF M5)."""
+    g = GGUF(gguf_path)
+    _write_tokenizer(g, out_dir)
+    return os.path.join(out_dir, "tokenizer")
 
 
 # ---------------------------------------------------------------- DeepSeek-V4.1-Flash (deepseek41 / pack v-DS4)

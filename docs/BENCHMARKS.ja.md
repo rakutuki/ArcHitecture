@@ -278,6 +278,22 @@ MTP による VRAM 増分は `+682 MiB` にとどまり（B70 で空き `7,737 M
 
 Desktop Arc Pro B70 側では dGPU 判定により UMA パスは自動非活性（`0`）となり、MTP OFF 時の 3/3 0-ULP 完全一致と非退行が確認されています。
 
+## 7.5 `ArcHitecture-M5`（`Mistral 5 Nano Preview` 95B-A7B `MXFP4`・テキスト専用）
+
+**Desktop Intel Arc Pro B70 32 GB ＋ AMD Ryzen 9 9950X3D ＋ 64 GB DDR5** における検証済み実測値（`--max-context 32768 --trunk-precision fp8 --vram-min-free-mib 1250 --prefill-chunk 512 --max-think-frac 0.75`、XMX DPAS ON、SYCL Command Graph `doorbell` ON、Factory プロファイル `assets/m5-expert-profile-factory.json` 同梱時）：
+
+| 項目 | 実測値 |
+|---|---|
+| モデル・バイナリ | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`（`55.78 GiB`） / `architec-m5.exe`（`MIT`, SPIR-V 4 モジュール, `ContractionOff=0`） |
+| Warm パック起動時間（`--pack-cache`） | **`14.9〜16.4 s`**（初回 `m5_v3_fastload.pack` 生成時は約 `150 s`） |
+| 稼働時空き物理 RAM | **`35.5〜48.6 GiB`**（実使用 `13〜26 GiB`；他の重量級アプリとの並存に余裕） |
+| L1 エキスパートヒット率 | **`90.0%`**（同梱 Factory プロファイルで初回起動時から達成） |
+| 単発 Decode 速度 | **`40.9〜44.8 tok/s`** |
+| 即答 TTFT（`reasoning_effort="none"`） | **`0.26 s`**（`<think>` スキップ） |
+| 4K Cold Prefill | **`573 tok/s`** |
+| エージェント・品質・安全性検証 | Tool Calling **`8/8`** \| 厳格 JSON **`6/6`** \| CWE セキュリティ **`4/4`** \| 非 CP932 混入 **`0`**（Language Guard 不要） |
+| Vision / Control Vector | テキスト専用（`images: false`） \| `3072d` × 3 ストリーム Rank-2 Control Vector（`L=4..35`） |
+
 ## 8. ランタイム制御・マルチモーダル共通性能
 
 ### 8.1 Dual-Mode Rank-2 Control Vector 速度影響 ＆ 自己校正 GGUF 生成所要時間

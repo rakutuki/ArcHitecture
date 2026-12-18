@@ -637,7 +637,7 @@ def test_audit_avx512_isa_allow_list_names():
     import audit_avx512_isa as aa  # noqa: E402
     assert set(aa.ALLOWED_AVX512_OBJS) == {"expert.cpp.obj", "iq_avx512.cpp.obj", "tq_avx512.cpp.obj",
                                            "pinned_copy_avx512.cpp.obj", "vision_kernels_avx512.cpp.obj",
-                                           "ds4_iq1s_avx512.cpp.obj"}
+                                           "ds4_iq1s_avx512.cpp.obj", "m5_mxfp4_avx512.cpp.obj"}
 
 
 def test_example_config_has_no_legacy_env_keys():
@@ -848,6 +848,9 @@ def test_qwen4_catalog_entry():
         assert "vram_gib" in v and "engine_family" in v
         if k in (Q4, "qwen4-35b-a3b-iq4-xs"):
             assert v["engine_family"] == "qwen4-35b-a3b" and not v.get("download_only_preview")
+        elif k == "m5-nano":
+            assert v["engine_family"] == "mistral5" and not v.get("download_only_preview")
+            assert v.get("vision_supported") is False and v.get("direct_gguf") is True
         else:
             assert v["engine_family"] == "qwen3.8-flash-next" and not v.get("download_only_preview")
             assert "mmproj_rel" not in v  # keep the shared MMPROJ_REL / MMPROJ_Q8_NAME
@@ -1018,6 +1021,18 @@ def test_download_progress_lines(tmp_path, monkeypatch, tty):
 def test_package_requires_ds4_quant_pure_cpu_tool():
     assert "architec-ds4-quant.exe" in pr.REQUIRED_BINARIES
     assert "architec-ds4-quant.exe" in pr.PE_CHECKED
+    assert "architec-m5.exe" in pr.REQUIRED_BINARIES
+    assert "architec-m5.exe" in pr.PE_CHECKED
+    assert "assets/m5-expert-profile-factory.json" in pr.BUNDLE_FILES
+    assert "config/architec-m5.example.json" in pr.BUNDLE_FILES
+    m5_cfg = pm.make_config(str(Path(__file__).resolve().parent.parent), True, "m5-nano")
+    assert m5_cfg["protocol"] == "mistral5"
+    assert "vision" not in m5_cfg
+    assert m5_cfg["lang_guard"] == {"enabled": False, "mode": "off"}
+    assert "--trunk-precision" in m5_cfg["args"] and "fp8" in m5_cfg["args"]
+    assert "--vram-min-free-mib" in m5_cfg["args"] and "1250" in m5_cfg["args"]
+    assert "--prefill-chunk" in m5_cfg["args"] and "512" in m5_cfg["args"]
+    assert m5_cfg["ready_timeout_s"] == 900
 
 
 def test_collect_bundle_rejects_gpu_dll_in_ds4_quant(tmp_path, monkeypatch):
@@ -1432,6 +1447,7 @@ def test_wave66_cvec_preset_onboarding_and_import(tmp_path, monkeypatch, capsys)
         "gyro-m": ("qwen38-2560d", 2560, [4, 44]),
         "qwen4-35b-a3b": ("qwen4-2048d", 2048, [4, 36]),
         "qwen4-35b-a3b-iq4-xs": ("qwen4-2048d", 2048, [4, 36]),
+        "m5-nano": ("m5-3072d", 3072, [4, 35]),
     }
     assert set(pm.MODEL_CATALOG) == set(exp_meta)
     for mid, (fam, dim, layers) in exp_meta.items():
@@ -1499,9 +1515,19 @@ def test_wave66_cvec_preset_onboarding_and_import(tmp_path, monkeypatch, capsys)
     ]) == 0
     capsys.readouterr()
 
+    f3072 = src_dir / "m_cvec_3072.gguf"
+    f3072.write_bytes(_synth_cvec_bytes("controlvector", [("direction.4", [3072]), ("direction.35", [3072])]))
+    assert pm.main(["--root", str(app_root), "--model", "m5-nano", "--cvec-from", str(f3072), "--write-config-only"]) == 0
+    capsys.readouterr()
+
     for mid, (_, _, _) in exp_meta.items():
         matched = pm.find_matching_cvec(str(app_root), mid)
-        exp_name = "a_cvec_2560.gguf" if mid in ("ud-iq4-xs", "iq3-s", "gyro-m") else "z_cvec_2048.gguf"
+        if mid in ("ud-iq4-xs", "iq3-s", "gyro-m"):
+            exp_name = "a_cvec_2560.gguf"
+        elif mid == "m5-nano":
+            exp_name = "m_cvec_3072.gguf"
+        else:
+            exp_name = "z_cvec_2048.gguf"
         assert os.path.basename(matched) == exp_name
 
     assert pm.main(["--root", str(app_root), "--model", "archi-s", "--check-only"]) == 1

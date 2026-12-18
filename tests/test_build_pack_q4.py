@@ -454,6 +454,8 @@ def test_catalog_n_layers_n_expert():
     for k, v in pm.MODEL_CATALOG.items():
         if k in (Q4, "qwen4-35b-a3b-iq4-xs"):
             assert (v["n_layers"], v["n_expert"]) == (40, 256)
+        elif k == "m5-nano":
+            assert (v["n_layers"], v["n_expert"]) == (40, 512)
         else:
             assert (v["n_layers"], v["n_expert"]) == (48, 512)
 
