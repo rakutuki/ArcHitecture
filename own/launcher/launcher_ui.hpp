@@ -1400,7 +1400,7 @@ private:
 
     void repopulate_pack_combo() {
         const fs::path mroot = resolve_models_root(prefs_, root_dir_);
-        packs_ = discover_model_packs(cfg_, root_dir_, mroot);
+        packs_ = discover_model_packs(cfg_, root_dir_, mroot, false, M5DefaultAssetPaths{}, true);
         fs::path cur_pack;
         bool cur_is_abl = false;
         if (!cfg_.pack_dir.empty()) {
@@ -2800,7 +2800,7 @@ private:
 
         const std::string preset_id = normalize_cvec_calib_preset(preset_raw);
         std::error_code ec;
-        const fs::path script = root_dir_ / L"tools" / L"calibrate_cvec.py";
+        const fs::path script = resolve_cvec_calibrate_script(env_.serve_pythonpath, root_dir_);
         if (!fs::is_regular_file(script, ec)) {
             ::MessageBoxW(hwnd_, (L"tools\\calibrate_cvec.py が見つかりません。\r\n" + script.wstring()).c_str(),
                           L"生成ツール未検出", MB_OK | MB_ICONWARNING);

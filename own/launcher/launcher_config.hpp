@@ -1852,12 +1852,27 @@ inline std::vector<std::string> build_pack_combo_labels(const std::vector<fs::pa
     return labels;
 }
 
+// Default external directory candidates for ArcHitecture-M5 (Mistral 5 Nano Preview MXFP4)
+// when no M5 pack is installed under <AppRoot>\models.
+struct M5DefaultAssetPaths {
+    fs::path model_dir = fs::path(L"X:\\models\\nemochonk");
+};
+
+inline fs::path resolve_m5_default_model_dir(const M5DefaultAssetPaths& defs = M5DefaultAssetPaths{}) {
+    if (!defs.model_dir.empty() && is_valid_m5_model_path(defs.model_dir)) {
+        return defs.model_dir.lexically_normal();
+    }
+    return {};
+}
+
 // Discover valid sibling model packs around configured models_root (default: <AppRoot>/models),
 // current pack path, and legacy root/data/packs. Excludes abliterated variants by default for UI selection.
 inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
                                                   const fs::path& root,
                                                   const fs::path& models_root = {},
-                                                  bool include_abliterated = false) {
+                                                  bool include_abliterated = false,
+                                                  const M5DefaultAssetPaths& m5_defs = M5DefaultAssetPaths{},
+                                                  bool include_external_defaults = false) {
     std::vector<fs::path> dirs_to_scan;
     const fs::path mroot = models_root.empty() ? (root / L"models") : models_root;
     dirs_to_scan.push_back(mroot);
@@ -1884,6 +1899,9 @@ inline std::vector<fs::path> discover_model_packs(const LauncherConfig& cfg,
     }
     dirs_to_scan.push_back(root / L"data" / L"packs");
     dirs_to_scan.push_back(root / L"data" / L"models");
+    if (include_external_defaults && !m5_defs.model_dir.empty()) {
+        dirs_to_scan.push_back(m5_defs.model_dir);
+    }
 
     std::vector<fs::path> out;
     std::error_code ec;
@@ -2433,6 +2451,9 @@ inline fs::path find_local_default_cvec_gguf(const fs::path& pack_dir,
         scan_dirs.push_back(data_root / L"abliteration");
     }
     scan_dirs.push_back(root / L"data" / L"control_vectors");
+    if (!pack_dir.empty()) {
+        scan_dirs.push_back(pack_dir);
+    }
 
     for (const auto& d : scan_dirs) {
         if (!fs::is_directory(d, ec)) continue;
@@ -2473,6 +2494,26 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
     }
     const bool is_m5 = (info.kind == ModelPackKind::Mistral5_Nano) ||
                        (info.kind == ModelPackKind::Unknown && is_m5_config_hint(cfg));
+    if (is_m5) {
+        std::error_code m5_ec;
+        if (pdir.empty() || !fs::is_directory(pdir, m5_ec)) {
+            if (!cfg.m5_model_gguf.empty()) {
+                fs::path mp(utf8_to_wide(cfg.m5_model_gguf));
+                if (!mp.is_absolute()) {
+                    fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+                    if (!base.is_absolute()) base = root / base;
+                    mp = (base / mp).lexically_normal();
+                }
+                if (mp.has_parent_path() && fs::is_directory(mp.parent_path(), m5_ec)) {
+                    pdir = mp.parent_path();
+                }
+            }
+            if (pdir.empty() || !fs::is_directory(pdir, m5_ec)) {
+                fs::path def_m5 = resolve_m5_default_model_dir();
+                if (!def_m5.empty()) pdir = def_m5;
+            }
+        }
+    }
     const bool is_ds4 = !is_m5 && ((info.kind == ModelPackKind::DeepSeek41_748B) ||
                                    (info.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(cfg)));
     const ModelPackKind eff_kind = is_m5 ? ModelPackKind::Mistral5_Nano
@@ -2952,6 +2993,16 @@ struct CvecCalibParams {
     int max_context = 2048;
 };
 
+// Resolve tools/calibrate_cvec.py, preferring active serve_pythonpath (e.g. own-serve-v1140) over root_dir.
+inline fs::path resolve_cvec_calibrate_script(const fs::path& serve_pythonpath, const fs::path& root_dir) {
+    std::error_code ec;
+    if (!serve_pythonpath.empty()) {
+        const fs::path cand = (serve_pythonpath / L"tools" / L"calibrate_cvec.py").lexically_normal();
+        if (fs::is_regular_file(cand, ec)) return cand;
+    }
+    return (root_dir / L"tools" / L"calibrate_cvec.py").lexically_normal();
+}
+
 // Build argv for tools/calibrate_cvec.py (Wave 9 Stage W9-3).
 // Automatically selects UMA vs dGPU sample budget, resolves all 5 profile companions, and uses
 // `--extra-arg=<val>` form so hyphen-prefixed engine flags parse cleanly in argparse.
@@ -3322,8 +3373,20 @@ inline std::string infer_model_name_for_pack(const fs::path& pdir,
 inline bool sync_pack_companions(LauncherConfig& cfg,
                                  const fs::path& root,
                                  std::vector<std::string>* notes_out = nullptr,
-                                 const fs::path& models_root = {}) {
-    if (cfg.pack_dir.empty()) return false;
+                                 const fs::path& models_root = {},
+                                 const M5DefaultAssetPaths& m5_defs = M5DefaultAssetPaths{}) {
+    if (cfg.pack_dir.empty()) {
+        if (is_m5_config_hint(cfg)) {
+            const fs::path def_m5 = resolve_m5_default_model_dir(m5_defs);
+            if (!def_m5.empty()) {
+                cfg.pack_dir = wide_to_utf8(def_m5.wstring());
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
     fs::path pdir(utf8_to_wide(cfg.pack_dir));
     if (!pdir.is_absolute()) {
         fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
@@ -3575,6 +3638,19 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                 }
             }
             fs::path m5_gguf = find_m5_gguf_in_dir(pdir);
+            if (m5_gguf.empty()) {
+                const fs::path def_m5 = resolve_m5_default_model_dir(m5_defs);
+                if (!def_m5.empty()) {
+                    pdir = def_m5;
+                    const std::string pdir_u8 = wide_to_utf8(pdir.wstring());
+                    if (cfg.pack_dir != pdir_u8) {
+                        cfg.pack_dir = pdir_u8;
+                        changed = true;
+                        if (notes_out) notes_out->push_back("pack_dir -> " + pdir_u8);
+                    }
+                    m5_gguf = find_m5_gguf_in_dir(pdir);
+                }
+            }
             if (!m5_gguf.empty()) {
                 const std::string mg_u8 = wide_to_utf8(m5_gguf.wstring());
                 if (cfg.m5_model_gguf != mg_u8) {
@@ -3584,6 +3660,17 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                 }
             }
             const fs::path m5_dir = (!m5_gguf.empty() && m5_gguf.has_parent_path()) ? m5_gguf.parent_path() : pdir;
+            if (!m5_dir.empty()) {
+                const fs::path m5_tok = (m5_dir / L"tokenizer").lexically_normal();
+                if (fs::is_directory(m5_tok, ec)) {
+                    const std::string tok_u8 = wide_to_utf8(m5_tok.wstring());
+                    if (cfg.tokenizer_dir != tok_u8) {
+                        cfg.tokenizer_dir = tok_u8;
+                        changed = true;
+                        if (notes_out) notes_out->push_back("tokenizer -> " + tok_u8);
+                    }
+                }
+            }
             const M5ExpertProfileResolution ep_res = resolve_m5_expert_profile(cfg, m5_dir, root);
             if (!ep_res.path.empty()) {
                 const std::string ep_u8 = wide_to_utf8(ep_res.path.wstring());
@@ -4188,11 +4275,12 @@ inline void apply_factory_profile(FactoryProfileKind kind,
                                   const fs::path& root,
                                   const fs::path& models_root = {},
                                   std::vector<std::string>* notes_out = nullptr,
-                                  const Ds4DefaultAssetPaths& ds4_defs = Ds4DefaultAssetPaths{}) {
+                                  const Ds4DefaultAssetPaths& ds4_defs = Ds4DefaultAssetPaths{},
+                                  const M5DefaultAssetPaths& m5_defs = M5DefaultAssetPaths{}) {
     cfg.factory_profile = kind;
     if (kind == FactoryProfileKind::Custom) return;
 
-    const auto discovered = discover_model_packs(cfg, root, models_root, false);
+    const auto discovered = discover_model_packs(cfg, root, models_root, false, m5_defs, true);
     auto find_pack = [&](ModelPackKind want, const std::string& pref_substr = "") -> fs::path {
         fs::path fallback;
         for (const auto& p : discovered) {
@@ -4295,6 +4383,7 @@ inline void apply_factory_profile(FactoryProfileKind kind,
         }
         case FactoryProfileKind::M5: {
             fs::path p = find_pack(ModelPackKind::Mistral5_Nano);
+            if (p.empty()) p = resolve_m5_default_model_dir(m5_defs);
             if (p.empty()) {
                 const fs::path mroot = models_root.empty() ? (root / L"models") : models_root;
                 p = mroot / L"nemochonk_mxfp4";
@@ -4318,9 +4407,16 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             cfg.vision_mmproj.clear();
             fs::path gg = find_m5_gguf_in_dir(p);
             if (!gg.empty()) cfg.m5_model_gguf = wide_to_utf8(gg.wstring());
+            {
+                std::error_code tok_ec;
+                const fs::path m5_tok = (p / L"tokenizer").lexically_normal();
+                if (fs::is_directory(m5_tok, tok_ec)) {
+                    cfg.tokenizer_dir = wide_to_utf8(m5_tok.wstring());
+                }
+            }
             const fs::path eng = resolve_engine_exe_for_pack(fs::path(utf8_to_wide(cfg.exe)), cfg, root);
             if (!eng.empty()) cfg.exe = wide_to_utf8(eng.wstring());
-            sync_pack_companions(cfg, root, notes_out, models_root);
+            sync_pack_companions(cfg, root, notes_out, models_root, m5_defs);
             break;
         }
         case FactoryProfileKind::S: {

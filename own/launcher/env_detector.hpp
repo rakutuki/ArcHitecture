@@ -616,7 +616,8 @@ inline bool detect_serve_script(const fs::path& root, fs::path& server_py_out, f
 inline EnvironmentStatus detect_environment(
     const fs::path& root_dir,
     const LauncherConfig* cfg = nullptr,
-    bool probe_system_toolchain = true) {
+    bool probe_system_toolchain = true,
+    const M5DefaultAssetPaths& m5_defs = M5DefaultAssetPaths{}) {
     EnvironmentStatus st;
     std::error_code ec;
     st.root_dir = root_dir.lexically_normal();
@@ -729,6 +730,10 @@ inline EnvironmentStatus detect_environment(
         if (gguf.empty() && !cfg->pack_dir.empty()) {
             fs::path pk = resolve_rel_path(base, cfg->pack_dir);
             gguf = find_m5_gguf_in_dir(pk);
+        }
+        if (gguf.empty()) {
+            const fs::path def_m5 = resolve_m5_default_model_dir(m5_defs);
+            if (!def_m5.empty()) gguf = find_m5_gguf_in_dir(def_m5);
         }
         if (!gguf.empty()) {
             st.has_model_pack = true;

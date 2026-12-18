@@ -14,7 +14,7 @@ ArcHitecture-core is built completely offline with **0 external library links**,
 |---|---|---:|---|---|
 | `architec.exe` | `architec-core-1.14.0` | ~28.52 MiB | `LGPL-3.0-or-later` (+ GPLv3 Sec. 7) | Mainline `Qwen3.8-Flash-Next` engine (`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`). 92 SPIR-V device images (`13,315,068 B`, `ContractionOff 13/275`), offline clean build in ~89.9 s. |
 | `architec-q4.exe` | `architec-q4-1.12.0` | ~29.33 MiB | `LGPL-3.0-or-later` (+ GPLv3 Sec. 7) | Dedicated `Qwen4-35B-A3B` engine (`ArcHitecture-F`, `F-loop` & `S`). Isolated `engine_q4/` overlay (`96` SPIR-V images, `ContractionOff 13/275`), embedded MTP, 4-slot batching, Adaptive Looped Core, 3-tier UMA. |
-| `architec-m5.exe` | `architec-m5-1.14.0` | ~2.1 MiB | `MIT` | Standalone `Mistral 5 Nano Preview` (`95B-A7B MXFP4`, text-only) engine. Isolated `engine_m5/` + `own/m5/` (`4` SPIR-V images, `ContractionOff=0`), Xe2 XMX DPAS, Doorbell SYCL Command Graph, zero-commit `ro_map` pack cache. |
+| `architec-m5.exe` | `architec-m5-1.14.0` | ~2.1 MiB | `MIT` | Standalone `Mistral 5 Nano Preview` (`95B-A7B MXFP4`, text-only) engine. Isolated `engine_m5/` + `own/m5/` (`5` SPIR-V images, `916,256 B`, `155` entries, `ContractionOff=0`), Xe2 XMX DPAS, Doorbell SYCL Command Graph, zero-commit `ro_map` pack cache. |
 | `architec-vision.exe` | `architec-vision-core-1.3.0` | ~298.0 KiB | `MIT` | Pure-CPU multimodal Vision encoder with 3-ISA runtime dispatch (`avx512` / `avxvnni` / `avx2`), 0 GPU DLLs, and 0 resident VRAM (supports both Qwen3.8 and Qwen4 `mmproj`). |
 | `architec-launcher.exe` | `architec-launcher-1.3.0` | ~0.92 MiB | `MIT` | Pure C++20 + Win32 native GUI launcher with embedded multi-size icon (`16/32/48/256 px`), live telemetry, 5-model onboarding, conversation manager, and pre-launch GGUF/adapter checks. |
 | `architec-device.exe`, `architec-gguf.exe`, `architec-dequant.exe`, `architec-plan.exe` | — | ~74–871 KiB | `LGPL-3.0+` / `MIT` | Standalone CLI utilities for SYCL/CPU capability probing, offline GGUF inspection, dequantization self-tests, and VRAM placement planning. |
@@ -58,7 +58,7 @@ Standalone MIT engine targeting `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (
 - **3-stream Wide Residual & 32-layer GDP 3-Householder**: Maintains 3 hyper-connection residual streams with 32 GDP layers applying 3-Householder orthogonal mixing.
 - **8-layer DSA SLM Radix Top-2048 + 32-Head Split-K GQA**: Uses shared-local-memory Radix Top-2048 dynamic sparse attention selection paired with 32-head Split-K grouped-query attention.
 - **Per-Row FP8→BF16 lossless Xe2 XMX DPAS**: Quantizes dense trunks to FP8 with per-row scaling, expanding losslessly to BF16 inside Intel Xe2 XMX DPAS systolic units.
-- **Doorbell SYCL Command Graph**: Executes decode rounds through a single low-overhead graph doorbell submission (`ContractionOff == 0` across all 4 SPIR-V modules).
+- **Doorbell SYCL Command Graph**: Executes decode rounds through a single low-overhead graph doorbell submission (`ContractionOff == 0` across all 5 SPIR-V modules).
 - **Zero-commit `ro_map` pack cache (`m5_v3_fastload.pack`) & 2-tier expert profile**: Memory-maps pre-packed expert blobs read-only with zero commit bloat (`14.9–16.4 s` warm boot; safe direct-load fallback when free disk is low) and loads Personal or bundled Factory (`assets/m5-expert-profile-factory.json`) routing profiles (`90.0%` L1 hit rate out of the box).
 
 ## 3. Optional Runtime Controls (Zero Overhead When OFF)

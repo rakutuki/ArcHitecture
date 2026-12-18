@@ -306,6 +306,128 @@ void test_m5_factory_cvec_hwdiag_and_transitions(const fs::path& root) {
     switch_to(p_m5, L"architec-m5.exe");
 }
 
+static void write_minimal_cvec_gguf(const fs::path& path, uint32_t dim, uint32_t layer_start, uint32_t layer_end) {
+    fs::create_directories(path.parent_path());
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    auto wr_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+    auto wr_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+    auto wr_str = [&](const std::string& s) {
+        wr_u64(static_cast<uint64_t>(s.size()));
+        ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+    const uint64_t n_tensors = static_cast<uint64_t>(layer_end - layer_start + 1);
+    ofs.write("GGUF", 4);
+    wr_u32(3);          // version 3
+    wr_u64(n_tensors);  // n_tensors
+    wr_u64(1);          // n_kv: general.architecture = "controlvector"
+    wr_str("general.architecture");
+    wr_u32(8);          // GGUF_TYPE_STRING
+    wr_str("controlvector");
+    for (uint32_t l = layer_start; l <= layer_end; ++l) {
+        wr_str("direction." + std::to_string(l));
+        wr_u32(1);      // 1-D
+        wr_u64(dim);
+        wr_u32(0);      // F32
+        wr_u64(0);      // offset
+    }
+    wr_u32(0);          // non-empty body
+}
+
+static void test_m5_external_default_path_and_cvec_hotfix(const fs::path& base) {
+    // Root has NO M5 pack under <AppRoot>\models; M5 lives in an external directory (mirroring X:\models\nemochonk).
+    const fs::path root = base / L"t4_ext_default";
+    const fs::path ext_m5 = base / L"t4_ext_drive" / L"models" / L"nemochonk";
+    const fs::path bin_dir = root / L"engine-v1140-test";
+    const fs::path serve_dir = root / L"own-serve-v1140";
+    fs::create_directories(root / L"models");
+    fs::create_directories(bin_dir);
+    fs::create_directories(serve_dir / L"own" / L"serve");
+    fs::create_directories(serve_dir / L"tools");
+    fs::create_directories(root / L"tools");
+    fs::create_directories(ext_m5 / L"tokenizer");
+
+    write_text(bin_dir / L"architec.exe", "MZ");
+    write_text(bin_dir / L"architec-m5.exe", "MZ");
+    write_text(serve_dir / L"own" / L"serve" / L"server.py", "# serve\n");
+    write_text(serve_dir / L"tools" / L"calibrate_cvec.py", "# serve-v1140 calibrate\n");
+    write_text(root / L"tools" / L"calibrate_cvec.py", "# root calibrate\n");
+    write_text(ext_m5 / L"NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf", "GGUF");
+    write_text(ext_m5 / L"m5_v3_fastload.pack", "ARCHIM5P");
+    write_text(ext_m5 / L"m5_expert_profile.json", "{\"layers\":{\"3\":[1,2]}}\n");
+    write_minimal_cvec_gguf(ext_m5 / L"m5_cvec_rank2.gguf", 3072u, 4u, 35u);
+    write_minimal_cvec_gguf(ext_m5 / L"wrong_2560d.gguf", 2560u, 4u, 44u);
+
+    M5DefaultAssetPaths m5_defs;
+    m5_defs.model_dir = ext_m5;
+
+    // 1. discover_model_packs keeps isolated calls clean by default and finds external M5 dir when enabled
+    LauncherConfig empty_cfg;
+    const auto isolated_packs = discover_model_packs(empty_cfg, root, root / L"models", false, m5_defs);
+    CHECK(isolated_packs.empty());
+    const auto packs = discover_model_packs(empty_cfg, root, root / L"models", false, m5_defs, true);
+    bool found_ext = false;
+    for (const auto& p : packs) {
+        if (p == ext_m5.lexically_normal()) found_ext = true;
+    }
+    CHECK(found_ext);
+
+    // 2. apply_factory_profile(M5) resolves GGUF, tokenizer, pack_cache, expert_profile from external M5 dir
+    LauncherConfig cfg;
+    cfg.exe = wide_to_utf8((bin_dir / L"architec.exe").wstring());
+    apply_factory_profile(FactoryProfileKind::M5, cfg, root, root / L"models", nullptr, Ds4DefaultAssetPaths{}, m5_defs);
+    CHECK(fs::path(utf8_to_wide(cfg.pack_dir)) == ext_m5.lexically_normal());
+    CHECK(fs::path(utf8_to_wide(cfg.m5_model_gguf)).filename() == L"NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf");
+    CHECK(fs::path(utf8_to_wide(cfg.tokenizer_dir)) == (ext_m5 / L"tokenizer").lexically_normal());
+    CHECK(fs::path(utf8_to_wide(cfg.pack_cache)).filename() == L"m5_v3_fastload.pack");
+    CHECK(fs::path(utf8_to_wide(cfg.expert_profile)).filename() == L"m5_expert_profile.json");
+    CHECK(fs::path(utf8_to_wide(cfg.exe)).filename() == L"architec-m5.exe");
+
+    // 3. detect_environment sets has_model_pack = true even when cfg only hints M5 without pack_dir
+    LauncherConfig hint_cfg;
+    hint_cfg.protocol = "mistral5";
+    hint_cfg.model_name = "architec-m5-nemochonk";
+    hint_cfg.exe = wide_to_utf8((bin_dir / L"architec-m5.exe").wstring());
+    const EnvironmentStatus env = detect_environment(root, &hint_cfg, false, m5_defs);
+    CHECK(env.has_model_pack == true);
+    CHECK(env.has_native_gguf == true);
+    CHECK(env.model_pack_path == ext_m5.lexically_normal());
+    CHECK(env.native_gguf_path.filename() == L"NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf");
+
+    // 4. sync_pack_companions also backfills external M5 dir when cfg.pack_dir points to non-existent local dir
+    LauncherConfig stale_cfg;
+    stale_cfg.protocol = "mistral5";
+    stale_cfg.pack_dir = wide_to_utf8((root / L"models" / L"nemochonk_mxfp4").wstring());
+    stale_cfg.exe = wide_to_utf8((bin_dir / L"architec.exe").wstring());
+    CHECK(sync_pack_companions(stale_cfg, root, nullptr, root / L"models", m5_defs) == true);
+    CHECK(fs::path(utf8_to_wide(stale_cfg.pack_dir)) == ext_m5.lexically_normal());
+    CHECK(fs::path(utf8_to_wide(stale_cfg.tokenizer_dir)) == (ext_m5 / L"tokenizer").lexically_normal());
+    CHECK(fs::path(utf8_to_wide(stale_cfg.m5_model_gguf)).filename() == L"NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf");
+
+    // 5. find_local_default_cvec_gguf finds 3072d m5_cvec_rank2.gguf directly inside pack_dir (ignores 2560d)
+    const VerifiedCvecPreset cvp = detect_verified_cvec_preset(cfg, root, root / L"models");
+    CHECK(cvp.eligible == true);
+    CHECK(cvp.expected_dim == 3072);
+    CHECK(cvp.default_gguf_path.filename() == L"m5_cvec_rank2.gguf");
+
+    // 6. resolve_cvec_calibrate_script prefers serve_pythonpath/tools/calibrate_cvec.py over root/tools/calibrate_cvec.py
+    const fs::path pref_script = resolve_cvec_calibrate_script(serve_dir, root);
+    CHECK(pref_script == (serve_dir / L"tools" / L"calibrate_cvec.py").lexically_normal());
+    const fs::path fb_script = resolve_cvec_calibrate_script(root / L"nonexistent-serve", root);
+    CHECK(fb_script == (root / L"tools" / L"calibrate_cvec.py").lexically_normal());
+
+    // 7. build_cvec_calibrate_argv resolves --model-family m5 with preferred serve script
+    CvecCalibParams cp;
+    cp.python_exe = L"python.exe";
+    cp.script_path = pref_script;
+    cp.engine_exe = bin_dir / L"architec-m5.exe";
+    cp.root_dir = root;
+    cp.cfg = cfg;
+    cp.output_gguf = root / L"models" / L"control_vectors" / L"m5-3072d-selfcalib-over_refusal.gguf";
+    const std::wstring cal_cmd = join_argv(build_cvec_calibrate_argv(cp));
+    CHECK(cal_cmd.find(L"own-serve-v1140") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--model-family m5 ") != std::wstring::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -313,6 +435,7 @@ int main() {
     test_m5_json_roundtrip_and_cli_argv(root);
     test_m5_two_tier_profile_and_pack_cache_policy(root);
     test_m5_factory_cvec_hwdiag_and_transitions(root);
+    test_m5_external_default_path_and_cvec_hotfix(root);
     std::error_code ec;
     fs::remove_all(root, ec);
     std::printf("archi_m5_launcher_test: %d passed, %d failed\n", g_pass, g_fail);
