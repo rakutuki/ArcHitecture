@@ -86,6 +86,7 @@ public:
         stop_.store(false, std::memory_order_relaxed);
         gen_.store(0, std::memory_order_relaxed);
         pending_.store(0, std::memory_order_relaxed);
+        sleeping_.store(0, std::memory_order_relaxed);
         workers_.reserve((size_t) nt);
         for (int tid = 0; tid < nt; ++tid) {
             workers_.emplace_back([this, tid]() { worker_loop(tid); });
@@ -98,7 +99,7 @@ public:
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 stop_.store(true, std::memory_order_release);
-                gen_.fetch_add(1, std::memory_order_release);
+                gen_.fetch_add(1, std::memory_order_seq_cst);
             }
             cv_.notify_all();
             for (auto& w : workers_) if (w.joinable()) w.join();
@@ -122,11 +123,13 @@ public:
         active_workers_.store(use_w, std::memory_order_relaxed);
         pending_.store(use_w, std::memory_order_relaxed);
         async_active_ = true;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            gen_.fetch_add(1, std::memory_order_release);
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+            }
+            cv_.notify_all();
         }
-        cv_.notify_all();
     }
 
     /// Launch `fn(tid, n_workers)` asynchronously across all worker threads (non-blocking!).
@@ -144,7 +147,7 @@ public:
 
 private:
     void worker_loop(int tid) {
-        constexpr int kSpinIters = 40000;
+        constexpr int kSpinIters = 1000000;
         uint64_t my_gen = 0;
         for (;;) {
             uint64_t g = gen_.load(std::memory_order_acquire);
@@ -157,9 +160,11 @@ private:
             }
             if (g == my_gen && !stop_.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(mu_);
+                sleeping_.fetch_add(1, std::memory_order_seq_cst);
                 cv_.wait(lk, [&]() {
-                    return stop_.load(std::memory_order_acquire) || gen_.load(std::memory_order_acquire) != my_gen;
+                    return stop_.load(std::memory_order_acquire) || gen_.load(std::memory_order_seq_cst) != my_gen;
                 });
+                sleeping_.fetch_sub(1, std::memory_order_seq_cst);
                 g = gen_.load(std::memory_order_acquire);
             }
             if (stop_.load(std::memory_order_acquire)) return;
@@ -180,6 +185,7 @@ private:
     alignas(64) std::atomic<uint64_t> gen_{0};
     alignas(64) std::atomic<int> active_workers_{0};
     alignas(64) std::atomic<int> pending_{0};
+    alignas(64) std::atomic<int> sleeping_{0};
     bool async_active_ = false;
     std::function<void(int, int)> task_fn_;
 };
@@ -1953,9 +1959,10 @@ private:
         worker_accum_stride_ = ((size_t) T * D_lat + 15u) & ~15u;  // 64B-aligned float stride
         // 8-token batch tile scratch per worker for m5_mxfp4_expert_ffn_batch
         worker_hid_stride_ = ((size_t) 8u * (std::max)(1u, moe_f_exp_) + 15u) & ~15u;
+        shared_hid_stride_ = ((size_t) (std::max)(1u, moe_f_exp_) + 15u) & ~15u;
         h_worker_accum_flat_.assign((size_t) nw * worker_accum_stride_, 0.0f);
         h_worker_hid_flat_.assign((size_t) nw * worker_hid_stride_, 0.0f);
-        h_shared_hid_.assign(((size_t) (std::max)(1u, moe_f_exp_) + 15u) & ~15u, 0.0f);
+        h_shared_hid_.assign((size_t) (std::max)(16u, hp.n_expert_used) * shared_hid_stride_, 0.0f);
         // Pre-allocate CSR bucket scratch for expert_id grouping (T >= 2)
         h_exp_bucket_cnt_.assign(hp.n_expert, 0u);
         h_exp_bucket_off_.assign(hp.n_expert + 1u, 0u);
@@ -2187,69 +2194,60 @@ private:
         const size_t c_dn_off = l1_down_offset_;
         const size_t n_tot = (size_t) D_lat;
 
-        if (n_cold <= 2u && pool_.size() > 1) {
-            std::memset(lat_cold_out, 0, n_tot * sizeof(float));
-            const int nw = pool_.size();
-            for (uint32_t ci = 0; ci < n_cold; ++ci) {
-                const int32_t eid = cold_ids[ci];
-                const float wt = cold_w[ci];
-                const int32_t cslot = (eid >= 0 && (uint32_t) eid < n_exp) ? cold_slots_layer[eid] : -1;
-                if (cslot < 0) continue;
-                const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
-                const uint8_t* up_w = cbase;
-                const uint8_t* dn_w = cbase + c_dn_off;
-                float* shid = h_shared_hid_.data();
-                const bool acc = (ci > 0u);
-                pool_.launch_async_n(nw, [up_w, up_rb, lat_in, shid, D_lat, f_exp, cscale](int tid, int nt) {
-                    const uint32_t r0 = (uint32_t) ((uint64_t) tid * f_exp / (uint64_t) nt);
-                    const uint32_t r1 = (uint32_t) ((uint64_t) (tid + 1) * f_exp / (uint64_t) nt);
-                    archi_own::m5_cpu::m5_mxfp4_gemv_rows(up_w, up_rb, lat_in, shid, r0, r1, D_lat);
-                    for (uint32_t f = r0; f < r1; ++f) {
-                        shid[f] = archi_own::m5_cpu::m5_clamped_squared_relu(shid[f], cscale);
-                    }
-                });
-                pool_.wait();
-                pool_.launch_async_n(nw, [this, dn_w, dn_rb, shid, lat_cold_out, D_lat, f_exp, wt, acc](int tid, int nt) {
-                    const uint32_t d0 = (uint32_t) ((uint64_t) tid * D_lat / (uint64_t) nt);
-                    const uint32_t d1 = (uint32_t) ((uint64_t) (tid + 1) * D_lat / (uint64_t) nt);
-                    if (!acc) {
-                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, lat_cold_out, d0, d1, f_exp);
-                        for (uint32_t d = d0; d < d1; ++d) lat_cold_out[d] *= wt;
-                    } else {
-                        float* tmp = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
-                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, tmp, d0, d1, f_exp);
-                        for (uint32_t d = d0; d < d1; ++d) lat_cold_out[d] += wt * tmp[d];
-                    }
-                });
-                pool_.wait();
-            }
-        } else {
-            const int active_w = (std::min)(pool_.size(), (int) n_cold);
-            pool_.launch_async_n(active_w, [this, cold_slots_layer, c_stride, c_dn_off, cold_ids, cold_w, n_cold, n_exp, lat_in, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int nt) {
-                float* local_out = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
-                std::memset(local_out, 0, n_tot * sizeof(float));
-                float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
-                for (uint32_t idx = (uint32_t) tid; idx < n_cold; idx += (uint32_t) nt) {
-                    const int32_t eid = cold_ids[idx];
-                    const int32_t cslot = (eid >= 0 && (uint32_t) eid < n_exp) ? cold_slots_layer[eid] : -1;
-                    if (cslot < 0) continue;
-                    const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
-                    archi_own::m5_cpu::m5_mxfp4_expert_ffn(
-                        cbase, up_rb,
-                        cbase + c_dn_off, dn_rb,
-                        lat_in,
-                        hid, local_out,
-                        D_lat, f_exp, cold_w[idx], cscale, /*accumulate=*/true);
-                }
-            });
-            pool_.wait();
-            std::memcpy(lat_cold_out, h_worker_accum_flat_.data(), n_tot * sizeof(float));
-            for (int wi = 1; wi < active_w; ++wi) {
-                m5_vec_add_f32(lat_cold_out,
-                               h_worker_accum_flat_.data() + (size_t) wi * worker_accum_stride_,
-                               n_tot);
-            }
+        struct ValidCold {
+            const uint8_t* up_w;
+            const uint8_t* dn_w;
+            float wt;
+        } vlist[16];
+        uint32_t nv = 0u;
+        for (uint32_t ci = 0; ci < n_cold && nv < 16u; ++ci) {
+            const int32_t eid = cold_ids[ci];
+            const int32_t cslot = (eid >= 0 && (uint32_t) eid < n_exp) ? cold_slots_layer[eid] : -1;
+            if (cslot < 0) continue;
+            const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
+            vlist[nv++] = ValidCold{cbase, cbase + c_dn_off, cold_w[ci]};
         }
+        if (nv == 0u) {
+            std::memset(lat_cold_out, 0, n_tot * sizeof(float));
+            return;
+        }
+
+        const int nw = (std::max)(1, pool_.size());
+        float* shid_base = h_shared_hid_.data();
+        const size_t shid_stride = shared_hid_stride_;
+        const ValidCold* vp = vlist;
+
+        pool_.launch_async_n(nw, [vp, nv, shid_base, shid_stride, up_rb, lat_in, D_lat, f_exp, cscale](int tid, int nt) {
+            const uint32_t r0 = (uint32_t) ((uint64_t) tid * f_exp / (uint64_t) nt);
+            const uint32_t r1 = (uint32_t) ((uint64_t) (tid + 1) * f_exp / (uint64_t) nt);
+            for (uint32_t ci = 0u; ci < nv; ++ci) {
+                float* sh = shid_base + (size_t) ci * shid_stride;
+                archi_own::m5_cpu::m5_mxfp4_gemv_rows(vp[ci].up_w, up_rb, lat_in, sh, r0, r1, D_lat);
+                for (uint32_t f = r0; f < r1; ++f) {
+                    sh[f] = archi_own::m5_cpu::m5_clamped_squared_relu(sh[f], cscale);
+                }
+            }
+        });
+        pool_.wait();
+
+        pool_.launch_async_n(nw, [this, vp, nv, shid_base, shid_stride, dn_rb, lat_cold_out, D_lat, f_exp](int tid, int nt) {
+            const uint32_t d0 = (uint32_t) ((uint64_t) tid * D_lat / (uint64_t) nt);
+            const uint32_t d1 = (uint32_t) ((uint64_t) (tid + 1) * D_lat / (uint64_t) nt);
+            {
+                const float* sh0 = shid_base;
+                const float w0 = vp[0].wt;
+                archi_own::m5_cpu::m5_mxfp4_gemv_rows(vp[0].dn_w, dn_rb, sh0, lat_cold_out, d0, d1, f_exp);
+                for (uint32_t d = d0; d < d1; ++d) lat_cold_out[d] *= w0;
+            }
+            float* tmp = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
+            for (uint32_t ci = 1u; ci < nv; ++ci) {
+                const float* sh = shid_base + (size_t) ci * shid_stride;
+                const float wt = vp[ci].wt;
+                archi_own::m5_cpu::m5_mxfp4_gemv_rows(vp[ci].dn_w, dn_rb, sh, tmp, d0, d1, f_exp);
+                for (uint32_t d = d0; d < d1; ++d) lat_cold_out[d] += wt * tmp[d];
+            }
+        });
+        pool_.wait();
     }
 
     bool record_decode_graph(uint32_t g_idx, bool use_sparse, bool cvec_on) {
@@ -2583,7 +2581,7 @@ private:
                                 const uint32_t end = h_exp_bucket_off_[e + 1u];
                                 uint32_t p = beg;
                                 if (use_l1_xmx) {
-                                    while (end - p >= 4u) {
+                                    while (end - p >= 16u) {
                                         const uint32_t take = (end - p >= 32u) ? 32u : (end - p);
                                         h_pin_l1_xmx_tiles_[n_xmx_tiles++] = M5L1XmxTile{(uint32_t) slot, p, take};
                                         p += take;
@@ -2976,6 +2974,7 @@ private:
     std::vector<ColdTask> h_cold_tasks_;
     size_t worker_accum_stride_ = 0u;
     size_t worker_hid_stride_ = 0u;
+    size_t shared_hid_stride_ = 0u;
     std::vector<float> h_worker_accum_flat_;
     std::vector<float> h_worker_hid_flat_;
     std::vector<float> h_shared_hid_;
