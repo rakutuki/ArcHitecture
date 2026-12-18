@@ -487,12 +487,33 @@ def run_suite(
         out["axis1_metrics"] = {"error": str(e)}
     checkpoint()
 
-    # Axis 2: Short / 4K / 32K Prefill & Decode + low/high effort TTFT
+    def reset_conv() -> None:
+        try:
+            req = urllib.request.Request(f"{base_url}/v1/conv/reset", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=10) as _:
+                pass
+        except Exception:
+            pass
+
+    # Warmup 1 small prefill (~300 tok) outside timed stats so first-run SYCL JIT does not skew Axis 2
+    print(f"[{target_label}] Warmup prefill (untimed)...", flush=True)
+    reset_conv()
+    _ = chat_stream(base_url, {
+        "messages": [{"role": "user", "content": make_long_prompt(220)}],
+        "max_tokens": 16,
+        "reasoning_effort": "low",
+        "enable_thinking": False,
+        **sampling,
+    })
+
+    # Axis 2: Short / 4K / 32K Prefill & Decode + low/high effort TTFT (strictly Cold Prefill)
     axis2: list[dict[str, Any]] = []
     lengths = [("short", 20), ("4k", 2200)] + ([] if quick else [("32k", 17000)])
     for lname, n_words in lengths:
-        prompt = make_long_prompt(n_words) if n_words > 50 else "Explain KV cache compression in 3 sentences."
+        base_prompt = make_long_prompt(n_words) if n_words > 50 else "Explain KV cache compression in 3 sentences."
         for effort in ("low", "high"):
+            reset_conv()
+            prompt = f"[Eval {lname}/{effort}] " + base_prompt
             print(f"[{target_label}] Axis 2: {lname} effort={effort}...", flush=True)
             payload = {
                 "messages": [{"role": "user", "content": prompt}],
