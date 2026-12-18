@@ -24,10 +24,93 @@ namespace archi::launcher {
 namespace fs = std::filesystem;
 
 // Defined below (model-pack classification); needed by apply_config_to_json() for the Qwen4 top_nsigma default
-// and ArcHitecture-X (DeepSeek-V4.1-Flash-1214) keepwarm/cvec/loop guards.
+// and ArcHitecture-X (DeepSeek-V4.1-Flash-1214) keepwarm/loop/speed-mode handling.
 inline bool name_is_qwen4_35b(std::string_view text);
 inline bool name_is_deepseek41_748b(std::string_view text);
 inline bool is_deepseek41_config_hint(const struct LauncherConfig& cfg);
+
+// ArcHitecture-X (DeepSeek-V4.1 748B) 4-tier Speed Mode selector.
+// Raw engine CLI default remains Lossless (Top-6 + Static L1).
+enum class Ds4SpeedMode {
+    Lossless = 0,     // --expert-used 6 --expert-cum-mass 1.0 --l1-dynamic-promote 0
+    SmartHybrid = 1,  // --expert-used 6 --expert-cum-mass 0.85 --expert-adapt-start-layer 16 --expert-min-used 4 --l1-dynamic-promote 1 --l1-promote-hits 3
+    Turbo20Plus = 2,  // --expert-used 5 --l1-dynamic-promote 1 --l1-promote-hits 3
+    MaxSpeed = 3,     // --expert-used 4 --l1-dynamic-promote 1 --l1-promote-hits 3
+};
+
+inline std::string ds4_speed_mode_id(Ds4SpeedMode m) {
+    switch (m) {
+        case Ds4SpeedMode::SmartHybrid: return "smart_hybrid";
+        case Ds4SpeedMode::Turbo20Plus: return "turbo_20plus";
+        case Ds4SpeedMode::MaxSpeed: return "max_speed";
+        default: return "lossless";
+    }
+}
+
+inline const char* ds4_speed_mode_label_ja(Ds4SpeedMode m) {
+    switch (m) {
+        case Ds4SpeedMode::SmartHybrid: return "Smart Hybrid (動的Top-4..6 + 動的L1)";
+        case Ds4SpeedMode::Turbo20Plus: return "Turbo 20+ (Top-5 + 動的L1)";
+        case Ds4SpeedMode::MaxSpeed: return "Max Speed (Top-4 + 動的L1)";
+        default: return "Lossless (Top-6 既定・無劣化)";
+    }
+}
+
+inline Ds4SpeedMode parse_ds4_speed_mode(std::string_view s) {
+    const std::string low = to_lower_ascii(s);
+    if (low == "smart_hybrid" || low == "smart-hybrid" || low == "hybrid") return Ds4SpeedMode::SmartHybrid;
+    if (low == "turbo_20plus" || low == "turbo-20plus" || low == "turbo" || low == "top5" || low == "top-5") {
+        return Ds4SpeedMode::Turbo20Plus;
+    }
+    if (low == "max_speed" || low == "max-speed" || low == "max" || low == "top4" || low == "top-4") {
+        return Ds4SpeedMode::MaxSpeed;
+    }
+    return Ds4SpeedMode::Lossless;
+}
+
+// 5 factory preset profiles (read-only protected; expanding into editable individual settings).
+enum class FactoryProfileKind {
+    Custom = 0,
+    X = 1,  // ArcHitecture-X (DeepSeek-V4.1 748B UD-IQ1_S P320 + MXFP8 + Dual-NVMe)
+    H = 2,  // ArcHitecture-H (Qwen3.8 UD-IQ4_XS, 64GB RAM)
+    N = 3,  // ArcHitecture-N [Normal] (Qwen3.8 GSQ-RCO-IQ3_S, 64GB RAM)
+    L = 4,  // ArcHitecture-L (Qwen3.8 Gyro-M TQ2_0, 32GB RAM, 128K default)
+    S = 5,  // ArcHitecture-S (Qwen4-35B-A3B Small, low-VRAM / iGPU UMA)
+};
+
+inline std::string factory_profile_id(FactoryProfileKind k) {
+    switch (k) {
+        case FactoryProfileKind::X: return "X";
+        case FactoryProfileKind::H: return "H";
+        case FactoryProfileKind::N: return "N";
+        case FactoryProfileKind::L: return "L";
+        case FactoryProfileKind::S: return "S";
+        default: return "custom";
+    }
+}
+
+inline FactoryProfileKind parse_factory_profile_id(std::string_view s) {
+    const std::string low = to_lower_ascii(s);
+    if (low == "x" || low == "architec-x" || low == "architecture-x") return FactoryProfileKind::X;
+    if (low == "h" || low == "architec-h" || low == "architecture-h") return FactoryProfileKind::H;
+    if (low == "n" || low == "normal" || low == "architec-n" || low == "architecture-n") return FactoryProfileKind::N;
+    if (low == "l" || low == "low-ram" || low == "architec-l" || low == "architecture-l") return FactoryProfileKind::L;
+    if (low == "s" || low == "small" || low == "f" || low == "architec-s" || low == "architecture-s") {
+        return FactoryProfileKind::S;
+    }
+    return FactoryProfileKind::Custom;
+}
+
+inline const char* factory_profile_label_ja(FactoryProfileKind k) {
+    switch (k) {
+        case FactoryProfileKind::X: return "X: ArcHitecture-X (DeepSeek-V4.1 748B / Dual-NVMe / 64GB+32GB)";
+        case FactoryProfileKind::H: return "H: ArcHitecture-H (Qwen3.8 UD-IQ4_XS 高精度 / 64GB+32GB)";
+        case FactoryProfileKind::N: return "N: ArcHitecture-N (Qwen3.8 GSQ-RCO-IQ3_S 標準 / 64GB+32GB)";
+        case FactoryProfileKind::L: return "L: ArcHitecture-L (Qwen3.8 Gyro-M TQ2_0 / 32GB RAM 特化)";
+        case FactoryProfileKind::S: return "S: ArcHitecture-S (Qwen4-35B-A3B 省VRAM / iGPU UMA 対応)";
+        default: return "カスタム / 個人プロファイル";
+    }
+}
 
 struct LauncherConfig {
     // Active config file path (UTF-8)
@@ -90,6 +173,17 @@ struct LauncherConfig {
     std::string loop_adapter;              // path to loop_sidecar.safetensors or its directory
     std::string loop_mode = "off";         // "off" | "auto" | "fixed"
     int loop_passes = 3;                   // 1..3
+
+    // v1.13.0: Default temperature & thinking budget / thinking toggle
+    bool has_default_temperature = false;  // false = model/engine auto
+    double default_temperature = 0.6;      // valid range [0.0, 2.0] when has_default_temperature == true
+    int reasoning_budget_tokens = 0;       // 0 = unlimited, >0 = token cap (1024/2048/4096/8192/16384)
+    bool default_enable_thinking_off = false;  // true = emit default_enable_thinking=false (思考OFF)
+
+    // v1.13.0: ArcHitecture-X 4-stage Speed Mode & factory profile hint
+    Ds4SpeedMode ds4_speed_mode = Ds4SpeedMode::Lossless;
+    bool has_ds4_speed_mode = false;
+    FactoryProfileKind factory_profile = FactoryProfileKind::Custom;
 
     // Original parsed JSON document so unknown keys (env, vision, args, etc.) are preserved intact
     JsonValue raw_json = JsonValue::make_object();
@@ -174,6 +268,59 @@ inline std::string normalize_cvec_dir(std::string_view dir) {
     return "per-layer";
 }
 
+inline Ds4SpeedMode infer_ds4_speed_mode_from_args(const JsonValue& args_arr, bool& has_flags_out) {
+    has_flags_out = false;
+    if (!args_arr.is_array()) return Ds4SpeedMode::Lossless;
+    const std::string eu = get_arg_flag(args_arr, "--expert-used");
+    const std::string cm = get_arg_flag(args_arr, "--expert-cum-mass");
+    const std::string dl1 = get_arg_flag(args_arr, "--l1-dynamic-promote");
+    const bool has_dl1_sw = has_arg_switch(args_arr, "--l1-dynamic-promote");
+    if (!eu.empty() || !cm.empty() || !dl1.empty() || has_dl1_sw) has_flags_out = true;
+    const int eu_v = eu.empty() ? 6 : std::atoi(eu.c_str());
+    const double cm_v = cm.empty() ? 1.0 : std::atof(cm.c_str());
+    const bool dyn = has_dl1_sw || (!dl1.empty() && std::atoi(dl1.c_str()) != 0);
+    if (eu_v == 4 && dyn) return Ds4SpeedMode::MaxSpeed;
+    if (eu_v == 5 && dyn) return Ds4SpeedMode::Turbo20Plus;
+    if (cm_v > 0.0 && cm_v < 0.99 && dyn) return Ds4SpeedMode::SmartHybrid;
+    return Ds4SpeedMode::Lossless;
+}
+
+inline void apply_ds4_speed_mode_to_args(JsonValue& args_arr, Ds4SpeedMode mode) {
+    remove_arg_flag(args_arr, "--expert-used");
+    remove_arg_flag(args_arr, "--expert-cum-mass");
+    remove_arg_flag(args_arr, "--expert-adapt-start-layer");
+    remove_arg_flag(args_arr, "--expert-min-used");
+    remove_arg_flag(args_arr, "--l1-dynamic-promote");
+    remove_arg_flag(args_arr, "--l1-promote-hits");
+    set_arg_switch(args_arr, "--no-l1-dynamic-promote", false);
+    switch (mode) {
+        case Ds4SpeedMode::SmartHybrid:
+            set_arg_flag(args_arr, "--expert-used", "6");
+            set_arg_flag(args_arr, "--expert-cum-mass", "0.85");
+            set_arg_flag(args_arr, "--expert-adapt-start-layer", "16");
+            set_arg_flag(args_arr, "--expert-min-used", "4");
+            set_arg_flag(args_arr, "--l1-dynamic-promote", "1");
+            set_arg_flag(args_arr, "--l1-promote-hits", "3");
+            break;
+        case Ds4SpeedMode::Turbo20Plus:
+            set_arg_flag(args_arr, "--expert-used", "5");
+            set_arg_flag(args_arr, "--l1-dynamic-promote", "1");
+            set_arg_flag(args_arr, "--l1-promote-hits", "3");
+            break;
+        case Ds4SpeedMode::MaxSpeed:
+            set_arg_flag(args_arr, "--expert-used", "4");
+            set_arg_flag(args_arr, "--l1-dynamic-promote", "1");
+            set_arg_flag(args_arr, "--l1-promote-hits", "3");
+            break;
+        case Ds4SpeedMode::Lossless:
+        default:
+            set_arg_flag(args_arr, "--expert-used", "6");
+            set_arg_flag(args_arr, "--expert-cum-mass", "1.0");
+            set_arg_flag(args_arr, "--l1-dynamic-promote", "0");
+            break;
+    }
+}
+
 inline bool load_config_from_json_string(std::string_view json_text, LauncherConfig& cfg, std::string* err_out = nullptr) {
     JsonValue doc;
     if (!parse_json(json_text, doc, err_out)) return false;
@@ -219,6 +366,36 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     cfg.loop_adapter.clear();
     cfg.loop_mode = "off";
     cfg.loop_passes = 3;
+    cfg.has_default_temperature = false;
+    cfg.default_temperature = 0.6;
+    cfg.reasoning_budget_tokens = 0;
+    cfg.default_enable_thinking_off = false;
+    cfg.ds4_speed_mode = Ds4SpeedMode::Lossless;
+    cfg.has_ds4_speed_mode = false;
+    cfg.factory_profile = FactoryProfileKind::Custom;
+    if (auto* v = doc.find("factory_profile"); v && v->is_string()) {
+        cfg.factory_profile = parse_factory_profile_id(v->sval);
+    }
+    if (auto* v = doc.find("default_temperature")) {
+        if (v->is_number()) {
+            const double t = v->as_double(0.6);
+            if (std::isfinite(t) && t >= 0.0 && t <= 2.0) {
+                cfg.has_default_temperature = true;
+                cfg.default_temperature = t;
+            }
+        }
+    }
+    if (auto* v = doc.find("reasoning_budget_tokens"); v && v->is_number()) {
+        const int b = static_cast<int>(v->as_int(0));
+        if (b >= 0) cfg.reasoning_budget_tokens = b;
+    }
+    if (auto* v = doc.find("default_enable_thinking"); v && v->is_bool()) {
+        cfg.default_enable_thinking_off = !v->as_bool(true);
+    }
+    if (auto* v = doc.find("ds4_speed_mode"); v && v->is_string()) {
+        cfg.ds4_speed_mode = parse_ds4_speed_mode(v->sval);
+        cfg.has_ds4_speed_mode = true;
+    }
     if (auto* v = doc.find("expert_profile_save")) cfg.expert_profile_save = v->as_string("");
     if (auto* v = doc.find("conversation_save")) cfg.conversation_save = v->as_string("");
     if (auto* args = doc.find("args"); args && args->is_array()) {
@@ -259,6 +436,14 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
                 int parsed = std::stoi(ctx);
                 if (parsed > 0) cfg.max_context = parsed;
             } catch (...) {
+            }
+        }
+        if (!cfg.has_ds4_speed_mode) {
+            bool has_spd = false;
+            const Ds4SpeedMode inferred_spd = infer_ds4_speed_mode_from_args(*args, has_spd);
+            if (has_spd) {
+                cfg.ds4_speed_mode = inferred_spd;
+                cfg.has_ds4_speed_mode = true;
             }
         }
     }
@@ -424,6 +609,32 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         remove_arg_flag(*args, "--loop-passes");
     }
 
+    // v1.13.0: ArcHitecture-X 4-stage Speed Mode CLI sync (when active)
+    if (is_ds4_cfg && cfg.has_ds4_speed_mode) {
+        apply_ds4_speed_mode_to_args(*args, cfg.ds4_speed_mode);
+        doc.set("ds4_speed_mode", JsonValue::make_string(ds4_speed_mode_id(cfg.ds4_speed_mode)));
+    } else if (!is_ds4_cfg) {
+        doc.erase("ds4_speed_mode");
+    }
+
+    // v1.13.0: Default temperature & thinking budget / thinking toggle
+    if (cfg.has_default_temperature && std::isfinite(cfg.default_temperature) &&
+        cfg.default_temperature >= 0.0 && cfg.default_temperature <= 2.0) {
+        doc.set("default_temperature", JsonValue::make_double(cfg.default_temperature));
+    } else {
+        doc.erase("default_temperature");
+    }
+    if (cfg.reasoning_budget_tokens > 0) {
+        doc.set("reasoning_budget_tokens", JsonValue::make_int(cfg.reasoning_budget_tokens));
+    } else if (doc.find("reasoning_budget_tokens") != nullptr) {
+        doc.set("reasoning_budget_tokens", JsonValue::make_int(0));
+    }
+    if (cfg.default_enable_thinking_off) {
+        doc.set("default_enable_thinking", JsonValue::make_bool(false));
+    } else {
+        doc.erase("default_enable_thinking");
+    }
+
     // Preserve existing vision fields if present
     if (auto* vis = doc.find_mut("vision"); vis && vis->is_object()) {
         if (!cfg.vision_exe.empty()) vis->set("exe", JsonValue::make_string(cfg.vision_exe));
@@ -452,19 +663,18 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.set("top_nsigma", JsonValue::make_double(1.2));
     }
 
-    // R2 Control Vector (ineligible on ArcHitecture-X 5120d: always off)
+    // R2 Control Vector (strictly OFF by default; supported across 2560d H/N/L, 2048d S/F, and 5120d X)
     JsonValue& cv = doc.ensure_object("control_vector");
-    const bool eff_cv_en = is_ds4_cfg ? false : cfg.cvec_enabled;
-    const bool eff_cv_preset = is_ds4_cfg ? false : cfg.cvec_use_preset;
-    cv.set("enabled", JsonValue::make_bool(eff_cv_en));
-    cv.set("preset", JsonValue::make_string(eff_cv_preset ? "auto" : "off"));
-    cv.set("use_preset", JsonValue::make_bool(eff_cv_preset));
-    cv.set("path", JsonValue::make_string(is_ds4_cfg ? "" : cfg.cvec_path));
+    cv.set("enabled", JsonValue::make_bool(cfg.cvec_enabled));
+    cv.set("preset", JsonValue::make_string(cfg.cvec_use_preset ? "auto" : "off"));
+    cv.set("use_preset", JsonValue::make_bool(cfg.cvec_use_preset));
+    cv.set("path", JsonValue::make_string(cfg.cvec_path));
     cv.set("mode", JsonValue::make_string(normalize_cvec_mode(cfg.cvec_mode)));
     cv.set("dir", JsonValue::make_string(normalize_cvec_dir(cfg.cvec_dir)));
     JsonValue layers = JsonValue::make_array();
+    const int def_end = is_ds4_cfg ? 36 : 44;
     layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_start >= 1 ? cfg.cvec_layer_start : 4));
-    layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_end >= cfg.cvec_layer_start ? cfg.cvec_layer_end : 44));
+    layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_end >= cfg.cvec_layer_start ? cfg.cvec_layer_end : def_end));
     cv.set("layers", std::move(layers));
     cv.set("default_scale", JsonValue::make_double(std::isfinite(cfg.cvec_scale) ? cfg.cvec_scale : 1.0));
 
@@ -594,27 +804,36 @@ inline std::vector<std::wstring> build_server_argv(
     argv.push_back(L"--lang-guard");
     argv.push_back(utf8_to_wide(lg_mode));
 
-    // R2 Control Vector explicit CLI pass-through (default OFF; always OFF & omitted on ArcHitecture-X)
+    // R2 Control Vector explicit CLI pass-through (strictly OFF by default; supported on 5120d X / 2560d / 2048d)
     argv.push_back(L"--cvec-enabled");
-    if (is_ds4_cfg) {
+    argv.push_back(cfg.cvec_enabled ? L"on" : L"off");
+    if (!cfg.cvec_path.empty()) {
+        argv.push_back(L"--cvec-path");
+        argv.push_back(utf8_to_wide(cfg.cvec_path));
+        argv.push_back(L"--cvec-scale");
+        argv.push_back(utf8_to_wide(format_double_compact(cfg.cvec_scale)));
+        argv.push_back(L"--cvec-mode");
+        argv.push_back(utf8_to_wide(normalize_cvec_mode(cfg.cvec_mode)));
+        argv.push_back(L"--cvec-dir");
+        argv.push_back(utf8_to_wide(normalize_cvec_dir(cfg.cvec_dir)));
+        argv.push_back(L"--cvec-layers");
+        argv.push_back(std::to_wstring(cfg.cvec_layer_start) + L"," + std::to_wstring(cfg.cvec_layer_end));
+    } else if (cfg.cvec_enabled && cfg.cvec_use_preset) {
+        argv.push_back(L"--cvec-preset");
+        argv.push_back(L"auto");
+    }
+    if (cfg.has_default_temperature && std::isfinite(cfg.default_temperature) &&
+        cfg.default_temperature >= 0.0 && cfg.default_temperature <= 2.0) {
+        argv.push_back(L"--default-temperature");
+        argv.push_back(utf8_to_wide(format_double_compact(cfg.default_temperature)));
+    }
+    if (cfg.reasoning_budget_tokens > 0) {
+        argv.push_back(L"--reasoning-budget-tokens");
+        argv.push_back(std::to_wstring(cfg.reasoning_budget_tokens));
+    }
+    if (cfg.default_enable_thinking_off) {
+        argv.push_back(L"--default-enable-thinking");
         argv.push_back(L"off");
-    } else {
-        argv.push_back(cfg.cvec_enabled ? L"on" : L"off");
-        if (!cfg.cvec_path.empty()) {
-            argv.push_back(L"--cvec-path");
-            argv.push_back(utf8_to_wide(cfg.cvec_path));
-            argv.push_back(L"--cvec-scale");
-            argv.push_back(utf8_to_wide(format_double_compact(cfg.cvec_scale)));
-            argv.push_back(L"--cvec-mode");
-            argv.push_back(utf8_to_wide(normalize_cvec_mode(cfg.cvec_mode)));
-            argv.push_back(L"--cvec-dir");
-            argv.push_back(utf8_to_wide(normalize_cvec_dir(cfg.cvec_dir)));
-            argv.push_back(L"--cvec-layers");
-            argv.push_back(std::to_wstring(cfg.cvec_layer_start) + L"," + std::to_wstring(cfg.cvec_layer_end));
-        } else if (cfg.cvec_enabled && cfg.cvec_use_preset) {
-            argv.push_back(L"--cvec-preset");
-            argv.push_back(L"auto");
-        }
     }
     if (cfg.ephemeral) {
         argv.push_back(L"--ephemeral");
@@ -636,6 +855,13 @@ inline std::string validate_launcher_config(const LauncherConfig& cfg,
     }
     if (!std::isfinite(cfg.cvec_scale) || cfg.cvec_scale < -10.0 || cfg.cvec_scale > 10.0) {
         return "Control Vector scale must be a finite number in [-10.0, 10.0]";
+    }
+    if (cfg.has_default_temperature &&
+        (!std::isfinite(cfg.default_temperature) || cfg.default_temperature < 0.0 || cfg.default_temperature > 2.0)) {
+        return "Default temperature must be a finite number in [0.0, 2.0]";
+    }
+    if (cfg.reasoning_budget_tokens < 0 || cfg.reasoning_budget_tokens > 1048576) {
+        return "Reasoning budget tokens must be between 0 and 1048576";
     }
     if (cfg.cvec_enabled && cfg.cvec_path.empty() && !(allow_empty_cvec_for_preset && cfg.cvec_use_preset)) {
         return "Control Vector is enabled, but no .gguf file path is selected";
@@ -1429,6 +1655,8 @@ struct ModelCvecExpectation {
 
 inline ModelCvecExpectation expected_cvec_for_pack(ModelPackKind kind) {
     switch (kind) {
+        case ModelPackKind::DeepSeek41_748B:
+            return {5120, 40, 4, 36};
         case ModelPackKind::Qwen4_35B:
             return {2048, 40, 4, 36};
         case ModelPackKind::UDIQ4XS:
@@ -1799,6 +2027,7 @@ enum class VerifiedModelKind {
     VerifiedQwen4_35BNormal,
     AlreadyAbliterated,
     UnsupportedDeepSeek41,
+    VerifiedDeepSeek41Normal,
 };
 
 struct VerifiedCvecPreset {
@@ -1896,30 +2125,27 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
 
     const ModelPackInfo info = classify_model_pack(pdir, cfg.native_gguf);
 
-    if (info.kind == ModelPackKind::DeepSeek41_748B ||
-        (info.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(cfg))) {
-        out.kind = VerifiedModelKind::UnsupportedDeepSeek41;
-        out.model_label = info.kind == ModelPackKind::DeepSeek41_748B
-                              ? info.display_name
-                              : std::string("DeepSeek-V4.1-Flash-1214 [ArcHitecture-X]");
-        out.eligible = false;
-        out.expected_dim = 5120;
-        out.layer_start = 0;
-        out.layer_end = 0;
-        return out;
-    }
     if (info.is_abliterated) {
         out.kind = VerifiedModelKind::AlreadyAbliterated;
         out.model_label = info.display_name + "（abl設定・対象外）";
         out.eligible = false;
         return out;
     }
-    const ModelCvecExpectation exp = expected_cvec_for_pack(info.kind);
+    const bool is_ds4 = (info.kind == ModelPackKind::DeepSeek41_748B) ||
+                        (info.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(cfg));
+    const ModelPackKind eff_kind = is_ds4 ? ModelPackKind::DeepSeek41_748B : info.kind;
+    const ModelCvecExpectation exp = expected_cvec_for_pack(eff_kind);
     out.expected_dim = exp.expected_dim;
     out.layer_start = exp.default_start;
     out.layer_end = exp.default_end;
 
-    if (info.kind == ModelPackKind::UDIQ4XS) {
+    if (is_ds4) {
+        out.kind = VerifiedModelKind::VerifiedDeepSeek41Normal;
+        out.model_label = (info.kind == ModelPackKind::DeepSeek41_748B)
+                              ? info.display_name
+                              : std::string("DeepSeek-V4.1-Flash-1214 [ArcHitecture-X]");
+        out.eligible = true;
+    } else if (info.kind == ModelPackKind::UDIQ4XS) {
         out.kind = VerifiedModelKind::VerifiedUDIQ4XSNormal;
         out.model_label = info.display_name;
         out.eligible = true;
@@ -2385,8 +2611,10 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
     const fs::path prof_p = res_path(p.cfg.expert_profile);
     const fs::path eng_exe = resolve_engine_exe_for_pack(p.engine_exe, p.cfg, p.root_dir);
     const ModelPackInfo pinfo = classify_model_pack(pack_dir, p.cfg.native_gguf);
-    const bool is_q4 = (pinfo.kind == ModelPackKind::Qwen4_35B) ||
-                       (pinfo.kind == ModelPackKind::Unknown && name_is_qwen4_35b(p.cfg.exe + " " + p.cfg.model_name));
+    const bool is_ds4 = (pinfo.kind == ModelPackKind::DeepSeek41_748B) ||
+                        (pinfo.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(p.cfg));
+    const bool is_q4 = !is_ds4 && ((pinfo.kind == ModelPackKind::Qwen4_35B) ||
+                                   (pinfo.kind == ModelPackKind::Unknown && name_is_qwen4_35b(p.cfg.exe + " " + p.cfg.model_name)));
 
     std::vector<std::wstring> argv;
     argv.push_back(p.python_exe.wstring());
@@ -2413,7 +2641,29 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
     argv.push_back(L"--max-context");
     argv.push_back(std::to_wstring(p.max_context > 0 ? p.max_context : 2048));
 
-    if (p.is_igpu_uma) {
+    if (is_ds4) {
+        argv.push_back(L"--probe-tokens");
+        argv.push_back(L"2");
+        argv.push_back(L"--max-pairs");
+        argv.push_back(std::to_wstring(preset == "composite" ? 8 : 12));
+        argv.push_back(L"--max-anchors");
+        argv.push_back(L"12");
+        argv.push_back(L"--smoke-max-new");
+        argv.push_back(L"24");
+        const fs::path mir_p = res_path(p.cfg.mirror_experts);
+        const fs::path eng_p = res_path(p.cfg.engram_gguf);
+        if (!mir_p.empty()) {
+            argv.push_back(L"--extra-arg=--mirror-experts");
+            argv.push_back(L"--extra-arg=" + mir_p.wstring());
+        }
+        if (!eng_p.empty()) {
+            argv.push_back(L"--extra-arg=--engram-gguf");
+            argv.push_back(L"--extra-arg=" + eng_p.wstring());
+        }
+        argv.push_back(L"--extra-arg=--no-dspark");
+        argv.push_back(L"--extra-arg=--vram-reserve-gb");
+        argv.push_back(L"--extra-arg=1.2");
+    } else if (p.is_igpu_uma) {
         int mp = p.uma_single_max_pairs;
         if (preset == "composite") mp = p.uma_composite_max_pairs;
         else if (preset == "ja_natural") mp = p.uma_ja_max_pairs;
@@ -2499,7 +2749,9 @@ inline bool validate_cvec_gguf_for_pack(const LauncherConfig& cfg,
     }
     const ModelPackInfo pinfo = classify_model_pack(pdir, cfg.native_gguf);
     ModelCvecExpectation exp = expected_cvec_for_pack(pinfo.kind);
-    if (exp.expected_dim == 0 && name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)) {
+    if (exp.expected_dim == 0 && is_deepseek41_config_hint(cfg)) {
+        exp = expected_cvec_for_pack(ModelPackKind::DeepSeek41_748B);
+    } else if (exp.expected_dim == 0 && name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)) {
         exp = expected_cvec_for_pack(ModelPackKind::Qwen4_35B);
     }
 
@@ -2870,18 +3122,18 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
         if (is_ds4_pack) {
             // ArcHitecture-X (DeepSeek-V4.1-Flash-1214 748B):
             //  - Built-in ServeEvictionGuard -> keepwarm_s = 0 (never wake NVMe with 40-layer dummy decode)
-            //  - Control Vector (2560d/2048d) & Adaptive Loop ineligible -> force OFF
+            //  - 5120d Control Vector is supported (40L -> clamp layer_end to 36); default stays OFF
+            //  - Adaptive Loop (Qwen4-only) forced OFF
             //  - Resolve architec-ds4.exe & architec-ds4-vision.exe
             if (cfg.keepwarm_s != 0.0) {
                 cfg.keepwarm_s = 0.0;
                 changed = true;
                 if (notes_out) notes_out->push_back("keepwarm -> 0 (ArcHitecture-X ServeEvictionGuard)");
             }
-            if (cfg.cvec_enabled || cfg.cvec_use_preset) {
-                cfg.cvec_enabled = false;
-                cfg.cvec_use_preset = false;
+            if (cfg.cvec_layer_end > 39) {
+                cfg.cvec_layer_end = 36;
                 changed = true;
-                if (notes_out) notes_out->push_back("control_vector -> off (ArcHitecture-X ineligible)");
+                if (notes_out) notes_out->push_back("cvec_layers -> 4..36 (DeepSeek-V4.1 40L)");
             }
             if (normalize_loop_mode(cfg.loop_mode) != "off" || !cfg.loop_adapter.empty()) {
                 cfg.loop_mode = "off";
@@ -2891,6 +3143,11 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             }
             if (cfg.protocol != "deepseek41") {
                 cfg.protocol = "deepseek41";
+                if (cfg.cvec_enabled) {
+                    cfg.cvec_enabled = false;
+                    cfg.cvec_use_preset = false;
+                    if (notes_out) notes_out->push_back("control_vector -> off (reset on switch to 5120d)");
+                }
                 changed = true;
                 if (notes_out) notes_out->push_back("protocol -> deepseek41");
             }
@@ -3227,6 +3484,301 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
         }
     }
     return changed;
+}
+
+// ---- v1.13.0: 2-tier Profile Management (5 Factory Presets X/H/N/L/S + Personal Profiles config/profiles/) ----
+
+inline fs::path personal_profiles_dir(const fs::path& root) {
+    return (root / L"config" / L"profiles").lexically_normal();
+}
+
+/// Sanitize a user-provided personal profile name (prevents path traversal, reserved Windows names, and factory collisions).
+inline std::string sanitize_personal_profile_name(std::string_view raw) {
+    // Strictly reject path traversal / drive / separator characters instead of silently rewriting them.
+    if (raw.find("..") != std::string_view::npos || raw.find('/') != std::string_view::npos ||
+        raw.find('\\') != std::string_view::npos || raw.find(':') != std::string_view::npos) {
+        return {};
+    }
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ' || c == '.') {
+            if (!out.empty() && out.back() != '-') out.push_back('-');
+        }
+    }
+    while (!out.empty() && (out.front() == '-' || out.front() == '_')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == '-' || out.back() == '_')) out.pop_back();
+    if (out.size() > 64) out.resize(64);
+    const std::string low = to_lower_ascii(out);
+    // Reject factory preset IDs and protected production prefixes
+    if (low.empty() || low == "x" || low == "h" || low == "n" || low == "l" || low == "s" ||
+        low == "con" || low == "prn" || low == "aux" || low == "nul" ||
+        low.rfind("prod-architec", 0) == 0 || low.rfind("prod-abl", 0) == 0 ||
+        low.rfind("factory-", 0) == 0) {
+        return {};
+    }
+    return out;
+}
+
+inline bool is_protected_factory_or_prod_path(const fs::path& path) {
+    if (path.empty()) return true;
+    if (is_protected_prod_profile(path)) return true;
+    const std::string low = to_lower_ascii(wide_to_utf8(path.filename().wstring()));
+    return low.rfind("factory-", 0) == 0 || low == "x.json" || low == "h.json" ||
+           low == "n.json" || low == "l.json" || low == "s.json";
+}
+
+inline bool is_personal_profile_path(const fs::path& root, const fs::path& path) {
+    if (path.empty() || is_protected_factory_or_prod_path(path)) return false;
+    std::error_code ec;
+    const fs::path pdir = fs::weakly_canonical(personal_profiles_dir(root), ec);
+    const fs::path cand = fs::weakly_canonical(path, ec);
+    if (ec) return false;
+    if (cand.parent_path() != pdir) return false;
+    const std::string ext = to_lower_ascii(wide_to_utf8(cand.extension().wstring()));
+    return ext == ".json";
+}
+
+inline std::vector<fs::path> discover_personal_profiles(const fs::path& root) {
+    std::vector<fs::path> out;
+    const fs::path pdir = personal_profiles_dir(root);
+    std::error_code ec;
+    if (!fs::is_directory(pdir, ec)) return out;
+    for (const auto& entry : fs::directory_iterator(pdir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string ext = to_lower_ascii(wide_to_utf8(entry.path().extension().wstring()));
+        if (ext == ".json" && !is_protected_factory_or_prod_path(entry.path())) {
+            out.push_back(entry.path().lexically_normal());
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+inline bool save_personal_profile(const fs::path& root,
+                                  std::string_view raw_name,
+                                  const LauncherConfig& cfg,
+                                  bool allow_overwrite,
+                                  fs::path* saved_path_out = nullptr,
+                                  std::string* err_out = nullptr) {
+    const std::string safe = sanitize_personal_profile_name(raw_name);
+    if (safe.empty()) {
+        if (err_out) {
+            *err_out = "プロファイル名が無効または保護対象名です（英数字・ハイフン・アンダースコアを使用してください）";
+        }
+        return false;
+    }
+    const fs::path dest = (personal_profiles_dir(root) / utf8_to_wide(safe + ".json")).lexically_normal();
+    if (is_protected_factory_or_prod_path(dest)) {
+        if (err_out) *err_out = "初期プロファイルまたは本番設定は上書き保護されています";
+        return false;
+    }
+    std::error_code ec;
+    if (!allow_overwrite && fs::exists(dest, ec)) {
+        if (err_out) *err_out = "同名の個人プロファイルが既に存在します: " + safe;
+        return false;
+    }
+    if (!save_config_file(dest, cfg, err_out)) return false;
+    if (saved_path_out) *saved_path_out = dest;
+    return true;
+}
+
+inline bool overwrite_personal_profile(const fs::path& root,
+                                       const fs::path& target_path,
+                                       const LauncherConfig& cfg,
+                                       std::string* err_out = nullptr) {
+    if (is_protected_factory_or_prod_path(target_path) || !is_personal_profile_path(root, target_path)) {
+        if (err_out) {
+            *err_out = "初期プロファイル 5種および本番設定 (prod-architec-*.json) は上書き保護されています。「新規プロファイル保存」を使用してください。";
+        }
+        return false;
+    }
+    return save_config_file(target_path, cfg, err_out);
+}
+
+inline bool delete_personal_profile(const fs::path& root,
+                                    const fs::path& target_path,
+                                    std::string* err_out = nullptr) {
+    if (is_protected_factory_or_prod_path(target_path) || !is_personal_profile_path(root, target_path)) {
+        if (err_out) {
+            *err_out = "初期プロファイル 5種および本番設定は削除できません（config/profiles/ 配下の個人プロファイルのみ削除可能）。";
+        }
+        return false;
+    }
+    std::error_code ec;
+    if (!fs::is_regular_file(target_path, ec)) {
+        if (err_out) *err_out = "削除対象の個人プロファイルが見つかりません";
+        return false;
+    }
+    if (!fs::remove(target_path, ec)) {
+        if (err_out) *err_out = "個人プロファイルの削除に失敗しました: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+/// Infer which of the 5 factory profiles (X/H/N/L/S) best matches a LauncherConfig.
+inline FactoryProfileKind infer_factory_profile_from_config(const LauncherConfig& cfg, const fs::path& root = {}) {
+    if (is_deepseek41_config_hint(cfg)) return FactoryProfileKind::X;
+    fs::path pdir;
+    if (!cfg.pack_dir.empty()) {
+        pdir = fs::path(utf8_to_wide(cfg.pack_dir));
+        if (!pdir.is_absolute() && !root.empty()) pdir = (root / pdir).lexically_normal();
+    }
+    const ModelPackInfo mi = classify_model_pack(pdir, cfg.native_gguf);
+    switch (mi.kind) {
+        case ModelPackKind::DeepSeek41_748B: return FactoryProfileKind::X;
+        case ModelPackKind::UDIQ4XS: return FactoryProfileKind::H;
+        case ModelPackKind::GSQRCOIQ3S: return FactoryProfileKind::N;
+        case ModelPackKind::GyroMTQ20: return FactoryProfileKind::L;
+        case ModelPackKind::Qwen4_35B: return FactoryProfileKind::S;
+        default: break;
+    }
+    if (name_is_qwen4_35b(cfg.exe + " " + cfg.model_name + " " + cfg.pack_dir)) return FactoryProfileKind::S;
+    if (name_is_gyro_m(cfg.model_name + " " + cfg.pack_dir)) return FactoryProfileKind::L;
+    return cfg.factory_profile;
+}
+
+/// Expand one of the 5 read-only factory profiles (X/H/N/L/S) into `cfg` with recommended defaults.
+inline void apply_factory_profile(FactoryProfileKind kind,
+                                  LauncherConfig& cfg,
+                                  const fs::path& root,
+                                  const fs::path& models_root = {},
+                                  std::vector<std::string>* notes_out = nullptr,
+                                  const Ds4DefaultAssetPaths& ds4_defs = Ds4DefaultAssetPaths{}) {
+    cfg.factory_profile = kind;
+    if (kind == FactoryProfileKind::Custom) return;
+
+    const auto discovered = discover_model_packs(cfg, root, models_root, false);
+    auto find_pack = [&](ModelPackKind want, const std::string& pref_substr = "") -> fs::path {
+        fs::path fallback;
+        for (const auto& p : discovered) {
+            const ModelPackInfo mi = classify_model_pack(p);
+            if (mi.kind != want) continue;
+            if (!pref_substr.empty() && to_lower_ascii(mi.folder_name).find(pref_substr) != std::string::npos) {
+                return p;
+            }
+            if (fallback.empty()) fallback = p;
+        }
+        return fallback;
+    };
+
+    switch (kind) {
+        case FactoryProfileKind::X: {
+            const Ds4AssetStatus st = inspect_ds4_pack_assets(nullptr, root, 64.0, ds4_defs);
+            fs::path p = st.has_pack_dir ? st.pack_dir : find_pack(ModelPackKind::DeepSeek41_748B, "p320");
+            if (p.empty()) p = ds4_defs.pack_p320;
+            cfg.pack_dir = wide_to_utf8(p.wstring());
+            cfg.pack_flag_uses_pack_dir = true;
+            cfg.protocol = "deepseek41";
+            cfg.model_name = "architec-x-deepseek41";
+            cfg.keepwarm_s = 0.0;
+            cfg.max_context = 262144;
+            cfg.ds4_speed_mode = Ds4SpeedMode::Lossless;
+            cfg.has_ds4_speed_mode = true;
+            cfg.cvec_layer_start = 4;
+            cfg.cvec_layer_end = 36;
+            if (st.has_mirror_experts) cfg.mirror_experts = wide_to_utf8(st.mirror_experts.wstring());
+            if (st.has_engram_gguf) cfg.engram_gguf = wide_to_utf8(st.engram_gguf.wstring());
+            if (st.has_dspark_gguf) cfg.dspark_gguf = wide_to_utf8(st.dspark_gguf.wstring());
+            if (st.has_mmproj_q8) cfg.vision_mmproj = wide_to_utf8(st.mmproj_q8.wstring());
+            const fs::path eng = resolve_engine_exe_for_pack(fs::path(utf8_to_wide(cfg.exe)), cfg, root);
+            if (!eng.empty()) cfg.exe = wide_to_utf8(eng.wstring());
+            const fs::path vis = resolve_vision_exe_for_pack(fs::path(utf8_to_wide(cfg.vision_exe)), cfg, root);
+            if (!vis.empty()) cfg.vision_exe = wide_to_utf8(vis.wstring());
+            sync_pack_companions(cfg, root, notes_out, models_root);
+            break;
+        }
+        case FactoryProfileKind::H: {
+            fs::path p = find_pack(ModelPackKind::UDIQ4XS);
+            if (p.empty()) p = (models_root.empty() ? (root / L"models") : models_root) / L"packs" / L"ud_iq4_xs";
+            cfg.pack_dir = wide_to_utf8(p.wstring());
+            cfg.pack_flag_uses_pack_dir = false;
+            cfg.protocol.clear();
+            cfg.model_name = "architec-ud-iq4-xs";
+            cfg.keepwarm_s = 25.0;
+            cfg.max_context = 262144;
+            cfg.expert_cache = "auto";
+            cfg.has_ds4_speed_mode = false;
+            cfg.cvec_layer_start = 4;
+            cfg.cvec_layer_end = 44;
+            const fs::path eng = resolve_engine_exe_for_pack(fs::path(utf8_to_wide(cfg.exe)), cfg, root);
+            if (!eng.empty()) cfg.exe = wide_to_utf8(eng.wstring());
+            const fs::path vis = resolve_vision_exe_for_pack(fs::path(utf8_to_wide(cfg.vision_exe)), cfg, root);
+            if (!vis.empty()) cfg.vision_exe = wide_to_utf8(vis.wstring());
+            sync_pack_companions(cfg, root, notes_out, models_root);
+            break;
+        }
+        case FactoryProfileKind::N: {
+            fs::path p = find_pack(ModelPackKind::GSQRCOIQ3S);
+            if (p.empty()) p = (models_root.empty() ? (root / L"models") : models_root) / L"packs" / L"gsq_rco_iq3_s";
+            cfg.pack_dir = wide_to_utf8(p.wstring());
+            cfg.pack_flag_uses_pack_dir = false;
+            cfg.protocol.clear();
+            cfg.model_name = "architec-iq3-s";
+            cfg.keepwarm_s = 25.0;
+            cfg.max_context = 262144;
+            cfg.expert_cache = "auto";
+            cfg.has_ds4_speed_mode = false;
+            cfg.cvec_layer_start = 4;
+            cfg.cvec_layer_end = 44;
+            const fs::path eng = resolve_engine_exe_for_pack(fs::path(utf8_to_wide(cfg.exe)), cfg, root);
+            if (!eng.empty()) cfg.exe = wide_to_utf8(eng.wstring());
+            const fs::path vis = resolve_vision_exe_for_pack(fs::path(utf8_to_wide(cfg.vision_exe)), cfg, root);
+            if (!vis.empty()) cfg.vision_exe = wide_to_utf8(vis.wstring());
+            sync_pack_companions(cfg, root, notes_out, models_root);
+            break;
+        }
+        case FactoryProfileKind::L: {
+            fs::path p = find_pack(ModelPackKind::GyroMTQ20);
+            if (p.empty()) p = (models_root.empty() ? (root / L"models") : models_root) / L"packs" / L"gyro_m_tq2_0";
+            cfg.pack_dir = wide_to_utf8(p.wstring());
+            cfg.pack_flag_uses_pack_dir = false;
+            cfg.protocol.clear();
+            cfg.model_name = "architec-gyro-m";
+            cfg.keepwarm_s = 25.0;
+            cfg.max_context = kLowRamDefaultContext;
+            cfg.expert_cache = "auto";
+            cfg.has_ds4_speed_mode = false;
+            cfg.cvec_layer_start = 4;
+            cfg.cvec_layer_end = 44;
+            apply_low_ram_serve_defaults(cfg, true, notes_out);
+            const fs::path eng = resolve_engine_exe_for_pack(fs::path(utf8_to_wide(cfg.exe)), cfg, root);
+            if (!eng.empty()) cfg.exe = wide_to_utf8(eng.wstring());
+            const fs::path vis = resolve_vision_exe_for_pack(fs::path(utf8_to_wide(cfg.vision_exe)), cfg, root);
+            if (!vis.empty()) cfg.vision_exe = wide_to_utf8(vis.wstring());
+            sync_pack_companions(cfg, root, notes_out, models_root);
+            break;
+        }
+        case FactoryProfileKind::S: {
+            fs::path p = find_pack(ModelPackKind::Qwen4_35B, "iq4_xs");
+            if (p.empty()) p = find_pack(ModelPackKind::Qwen4_35B);
+            if (p.empty()) {
+                p = (models_root.empty() ? (root / L"models") : models_root) / L"packs" / L"qwen4_35b_a3b_ud_iq4_xs";
+            }
+            cfg.pack_dir = wide_to_utf8(p.wstring());
+            cfg.pack_flag_uses_pack_dir = false;
+            cfg.protocol.clear();
+            cfg.model_name = "architec-qwen4-35b-a3b-small";
+            cfg.keepwarm_s = 25.0;
+            cfg.max_context = 65536;
+            cfg.expert_cache = "auto";
+            cfg.has_ds4_speed_mode = false;
+            cfg.cvec_layer_start = 4;
+            cfg.cvec_layer_end = 36;
+            const fs::path eng = resolve_engine_exe_for_pack(fs::path(utf8_to_wide(cfg.exe)), cfg, root);
+            if (!eng.empty()) cfg.exe = wide_to_utf8(eng.wstring());
+            const fs::path vis = resolve_vision_exe_for_pack(fs::path(utf8_to_wide(cfg.vision_exe)), cfg, root);
+            if (!vis.empty()) cfg.vision_exe = wide_to_utf8(vis.wstring());
+            sync_pack_companions(cfg, root, notes_out, models_root);
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 }  // namespace archi::launcher

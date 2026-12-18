@@ -260,6 +260,10 @@ class MockEngine:
         self.bias_ctx = None
         return "OK bias_clear"
 
+    def reset_conv(self):
+        self.reset_count = getattr(self, "reset_count", 0) + 1
+        return "OK reset restored_l1=0"
+
     def generate(self, ids, max_new, sampling, cancel_ev, embeddings=None):
         self.last_sampling = dict(sampling or {})
         self.progress = self.progress_total = len(ids)
@@ -381,6 +385,48 @@ def resolve_request_top_nsigma(req, default=-1.0):
     return f if f > 0.0 else -1.0
 
 
+def resolve_default_temperature(cli=None, cfg=None):
+    """CLI --default-temperature > config "default_temperature" > None (model/engine auto). Range [0.0, 2.0]."""
+    cfg = cfg or {}
+    for name, v in (("--default-temperature", cli), ('"default_temperature"', cfg.get("default_temperature"))):
+        if v is None:
+            continue
+        if isinstance(v, str):
+            s = v.strip().lower()
+            if s in ("", "auto", "default", "none"):
+                return None
+        if isinstance(v, bool):
+            raise ValueError(f"{name} must be a number in [0.0, 2.0] or 'auto', not {v!r}")
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a finite number in [0.0, 2.0] or 'auto', not {v!r}")
+        if not math.isfinite(f) or f < 0.0 or f > 2.0:
+            raise ValueError(f"{name} must be in [0.0, 2.0], not {v!r}")
+        return f
+    return None
+
+
+def resolve_default_enable_thinking(cli=None, cfg=None):
+    """CLI --default-enable-thinking > config "default_enable_thinking" > None (model template default)."""
+    cfg = cfg or {}
+    for name, v in (("--default-enable-thinking", cli), ('"default_enable_thinking"', cfg.get("default_enable_thinking"))):
+        if v is None:
+            continue
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            s = v.strip().lower()
+            if s in ("", "auto", "default", "none"):
+                return None
+            if s in ("1", "true", "on", "yes"):
+                return True
+            if s in ("0", "false", "off", "no"):
+                return False
+        raise ValueError(f"{name} must be boolean or 'auto'/'on'/'off', not {v!r}")
+    return None
+
+
 class Service:
     def model_card(self):
         return {"id": self.model_name, "object": "model", "owned_by": "architecture"}
@@ -389,9 +435,11 @@ class Service:
         return matches_model_id(requested, self.model_name)
 
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None, default_temperature=None, default_enable_thinking=None):
         self.ephemeral = bool(ephemeral)
         self.top_nsigma_default = top_nsigma_default if top_nsigma_default and top_nsigma_default > 0.0 else -1.0
+        self.default_temperature = resolve_default_temperature(default_temperature) if default_temperature is not None else None
+        self.default_enable_thinking = resolve_default_enable_thinking(default_enable_thinking) if default_enable_thinking is not None else None
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.is_ds41 = ds41.is_deepseek41_model(tok, tmpl, {"protocol": protocol} if protocol else None)
         self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
@@ -518,7 +566,29 @@ class Service:
         rc = self.lang_guard.metrics(info)
         rc["control_vector"] = self.cvec.metrics(info)
         rc["top_nsigma_default"] = self.top_nsigma_default
+        rc["default_temperature"] = self.default_temperature
+        rc["reasoning_budget_tokens"] = self.reasoning_budget_tokens
+        rc["default_enable_thinking"] = self.default_enable_thinking
         return rc
+
+    def reset_conversation(self):
+        """Reset conversation KV/checkpoints and trigger Dynamic L1 STRP core restore when supported."""
+        if not self.loaded():
+            raise EngineStarting("engine is not ready")
+        fn = getattr(self.engine, "reset_conv", None)
+        self.fifo.acquire()
+        try:
+            if not callable(fn):
+                return {"ok": True, "engine_reset": False, "detail": "reset_conv not supported"}
+            try:
+                reply = fn()
+                return {"ok": True, "engine_reset": True, "detail": str(reply)}
+            except ValueError as e:
+                if "unknown command" in str(e).lower():
+                    return {"ok": True, "engine_reset": False, "detail": str(e)}
+                raise
+        finally:
+            self.fifo.release()
 
     def _latency_summary(self):
         """Ordinary (non-keepwarm) requests in `history` only. Caller holds self.mu."""
@@ -574,12 +644,15 @@ class Service:
                         self.record_structured("requests")
                 t_mode_req = req.get("thinking_mode", kw.get("thinking_mode"))
                 drop_th = kw.get("drop_thinking", req.get("drop_thinking", True))
+                req_en_th = kw.get("enable_thinking", req.get("enable_thinking"))
+                if req_en_th is None and t_mode_req is None and req.get("thinking") is None and kw.get("thinking") is None:
+                    req_en_th = self.default_enable_thinking
                 prompt, special_spans, images, thinking = ds41.render_ds41_messages(
                     messages,
                     tools=tools,
                     response_format=rf_spec,
                     thinking_mode=t_mode_req,
-                    enable_thinking=kw.get("enable_thinking", req.get("enable_thinking")),
+                    enable_thinking=req_en_th,
                     reasoning_effort=r_effort,
                     drop_thinking=drop_th,
                     add_generation_prompt=True,
@@ -605,14 +678,17 @@ class Service:
                     messages = so.apply_response_format_messages(messages, rf_spec)
                     if not _is_structured_retry:
                         self.record_structured("requests")
+                eff_en_th = kw.get("enable_thinking", req.get("enable_thinking"))
+                if eff_en_th is None:
+                    eff_en_th = self.default_enable_thinking
                 if raw_prefix is None:
-                    prompt = self.tmpl.render(messages, tools, True, kw.get("enable_thinking"),
+                    prompt = self.tmpl.render(messages, tools, True, eff_en_th,
                                                reasoning_effort=r_effort, preserve_thinking=r_preserve)
                     thinking = prompt.rstrip().endswith("<think>")
                     ids, rec["prompt_cache_hit"] = self.ptc.encode(prompt)
                 else:
                     prompt, ids = cc.render_and_encode_with_literal_protection(
-                        self.tmpl, self.tok, messages, tools, True, kw.get("enable_thinking"),
+                        self.tmpl, self.tok, messages, tools, True, eff_en_th,
                         reasoning_effort=r_effort, preserve_thinking=r_preserve,
                     )
                     thinking = prompt.rstrip().endswith("<think>")
@@ -631,7 +707,7 @@ class Service:
                 resolved_prefix = None
                 if raw_prefix is not None:
                     resolved_prefix = cc.resolve_architec_prefix(
-                        raw_prefix, messages, tools, kw.get("enable_thinking"), ids, self.tmpl, self.tok,
+                        raw_prefix, messages, tools, eff_en_th, ids, self.tmpl, self.tok,
                         has_images=bool(images), reasoning_effort=r_effort, preserve_thinking=r_preserve,
                     )
             ctx = self.reported_ctx()
@@ -641,6 +717,8 @@ class Service:
             max_new = max(1, min(int(want), ctx - len(ids)) if ctx else int(want))
             sampling = {k: req.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
                                                 "frequency_penalty", "presence_penalty", "seed", "logit_bias")}
+            if sampling.get("temperature") is None and not internal_keepwarm and self.default_temperature is not None:
+                sampling["temperature"] = self.default_temperature
             tns = resolve_request_top_nsigma(req, self.top_nsigma_default)   # ValueError -> HTTP 400
             if tns > 0.0:
                 sampling["top_nsigma"] = tns    # absent when off: the GEN / BGEN line stays byte-identical
@@ -1031,6 +1109,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, self.svc.cvec.update_runtime(body, getattr(self.svc.engine, "info", None)))
             except ValueError as e:
                 return self._json(400, {"error": {"message": str(e)}})
+        if path in ("/v1/conv/reset", "/conv/reset"):
+            try:
+                cl = int(self.headers.get("Content-Length") or 0)
+                if 0 < cl <= 65536:
+                    self.rfile.read(cl)
+                return self._json(200, self.svc.reset_conversation())
+            except ValueError as e:
+                return self._json(400, {"error": {"message": str(e)}})
+            except (EngineDied, EngineStarting) as e:
+                return self._json(503, {"error": {"message": str(e)}})
         if not is_tok and path not in ("/v1/chat/completions", "/chat/completions"):
             return self._json(404, {"error": {"message": "not found"}})
         try:
@@ -1212,7 +1300,11 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     cvec_cfg = cv.resolve_cvec_config(cfg, list(cfg.get("args", [])), env=cfg.get("env"), cli_overrides=cv_cli, repo_root=root)
     api_key = resolve_api_key(api_key, cfg)
     tns_default = resolve_default_top_nsigma(cfg.get("_cli_top_nsigma"), cfg)
-    rbt = cfg.get("reasoning_budget_tokens")
+    def_temp = resolve_default_temperature(cfg.get("_cli_default_temperature"), cfg)
+    def_en_think = resolve_default_enable_thinking(cfg.get("_cli_default_enable_thinking"), cfg)
+    rbt = cfg.get("_cli_reasoning_budget_tokens")
+    if rbt is None:
+        rbt = cfg.get("reasoning_budget_tokens")
     if isinstance(rbt, float) and rbt.is_integer():
         rbt = int(rbt)
     if rbt is not None and (isinstance(rbt, bool) or not isinstance(rbt, int) or rbt < 0):
@@ -1231,7 +1323,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
                        int(cfg.get("default_max_tokens", 4096)), rbt, ka,
                        lang_guard_cfg=lg_cfg, engine_env=eff_env, cvec_cfg=cvec_cfg,
                        conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
-                       ephemeral=eph, protocol=proto)
+                       ephemeral=eph, protocol=proto, default_temperature=def_temp,
+                       default_enable_thinking=def_en_think)
     job = WinJob()
     raw_args = list(cfg.get("args", []))
     if mctx is not None:
@@ -1277,7 +1370,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     svc = Service(eng, tok, tmpl, name, vis, kw, int(cfg.get("default_max_tokens", 4096)), rbt, ka,
                   lang_guard_cfg=lg_cfg, engine_env=eff_env, cvec_cfg=cvec_cfg,
                   conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
-                  ephemeral=eph, protocol=proto)
+                  ephemeral=eph, protocol=proto, default_temperature=def_temp,
+                  default_enable_thinking=def_en_think)
     svc.winjob = job
     return svc
 
@@ -1344,6 +1438,12 @@ def main(argv=None):
     ap.add_argument("--api-key", default=None, help="require this key (Bearer / X-API-Key); default: ARCHI_API_KEY or off")
     ap.add_argument("--top-nsigma", type=float, default=None,
                     help="default Top-n-sigma for requests that do not set top_nsigma (<= 0: off); default: config / ARCHI_TOP_NSIGMA / off")
+    ap.add_argument("--default-temperature", default=None,
+                    help="default temperature [0.0..2.0] or 'auto' when requests omit temperature")
+    ap.add_argument("--reasoning-budget-tokens", type=int, default=None,
+                    help="default thinking token budget (0: unlimited)")
+    ap.add_argument("--default-enable-thinking", choices=["auto", "on", "off"], default=None,
+                    help="default enable_thinking when requests omit it (off: disable thinking)")
     ap.add_argument("--max-context", type=int, default=None,
                     help="override engine --max-context tokens (e.g. 65536 for 64K)")
     ap.add_argument("--ephemeral", dest="ephemeral", action="store_true", default=None,
@@ -1354,6 +1454,12 @@ def main(argv=None):
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}
     if a.top_nsigma is not None:
         cfg = dict(cfg, _cli_top_nsigma=a.top_nsigma)
+    if a.default_temperature is not None:
+        cfg = dict(cfg, _cli_default_temperature=a.default_temperature)
+    if a.reasoning_budget_tokens is not None:
+        cfg = dict(cfg, _cli_reasoning_budget_tokens=a.reasoning_budget_tokens)
+    if a.default_enable_thinking is not None:
+        cfg = dict(cfg, _cli_default_enable_thinking=a.default_enable_thinking)
     if a.ephemeral is not None:
         cfg = dict(cfg, _cli_ephemeral=a.ephemeral)
     if a.max_context is not None:

@@ -53,6 +53,8 @@
 #include "ds4/kernels/engram_ds4_b70.hpp"
 #include "ds4/kernels/fp4_e2m1_common_b70.hpp"
 #include "ds4/kernels/mhc_sinkhorn_b70.hpp"
+#include "ds4/kernels/cvec_ds4_b70.hpp"
+#include "ds4/runtime/cvec_tap_ds4.hpp"
 #include "ds4/memory/ds4_arena_source.hpp"
 #include "ds4/memory/ds4_engram_reader.hpp"
 #include "ds4/memory/ds4_io_common.hpp"
@@ -268,6 +270,7 @@ struct Ds4EngineConfig {
     bool enable_l1_dynamic_promote = false;
     uint32_t l1_promote_hits = 2u;    // Promote L2/L3 expert to L1 once session round-hits >= threshold
     bool l1_promote_from_l3 = true;   // Allow hot L3 NVMe experts to promote directly into L1
+    archi_own::ds4_cvec::Ds4CvecLoadOptions cvec_opts{};  // Optional 5120d Control Vector (default empty = OFF)
     // Phase XT-6 Track 4 (opt-in speed/quality Pareto, default OFF = exact lossless Top-6):
     uint32_t expert_used_override = 0u;      // 0 = model native (6); 4 or 5 = top-K cap with weight renorm
     float expert_cum_mass = 1.0f;            // < 1.0 (e.g. 0.88): adaptive cumulative mass cutoff
@@ -589,6 +592,25 @@ public:
         SyclDs4Ops::progress().busy.store(false);
         eviction_guard_ = std::make_unique<Ds4ServeEvictionGuard<SyclDs4Ops>>(arena_, is_integrated_gpu_);
 
+        if (!cfg_.cvec_opts.files.empty()) {
+            archi_own::ds4_cvec::Ds4CvecHostData host_cvec;
+            if (!archi_own::ds4_cvec::load_ds4_cvec_gguf(cfg_.cvec_opts, hp_.n_layers, hp_.d_model, host_cvec, err)) {
+                close();
+                return false;
+            }
+            if (!cvec_.upload(*q_, host_cvec, err)) {
+                close();
+                return false;
+            }
+            req_cvec_on_ = true;
+            req_cvec_scale1_ = 1.0f;
+            req_cvec_scale2_ = 1.0f;
+            if (cfg_.verbose) {
+                std::fprintf(stderr, "[ds4-engine] ControlVector loaded: %s (dim=%u, rank=%d)\n",
+                             cvec_.summary.c_str(), hp_.d_model, cvec_.rank);
+            }
+        }
+
         if (cfg_.verbose) {
             const auto st = arena_.stats();
             std::fprintf(stderr,
@@ -646,6 +668,7 @@ public:
         t_output_weight_ = nullptr;
         l1_dev_ptrs_.clear();
         l1_slots_.clear();
+        initial_l1_entries_.clear();
         l1_slot_of_exp_.clear();
         l1_class_slots_.clear();
         l1_class_hand_.clear();
@@ -746,6 +769,231 @@ public:
     }
 
     uint64_t l1_promotions() const noexcept { return l1_promotions_; }
+    bool has_cvec() const noexcept { return cvec_.loaded; }
+    std::string cvec_info_summary() const { return cvec_.loaded ? cvec_.summary : std::string("off"); }
+
+    /// Set per-request 5120d Control Vector steering state (zero-cost when disabled or unloaded).
+    void set_request_cvec(bool enabled, float scale1, bool has_scale2 = false, float scale2 = 1.0f) noexcept {
+        if (!cvec_.loaded || !enabled) {
+            req_cvec_on_ = false;
+            req_cvec_scale1_ = 0.0f;
+            req_cvec_scale2_ = 0.0f;
+            return;
+        }
+        req_cvec_on_ = true;
+        req_cvec_scale1_ = std::isfinite(scale1) ? scale1 : 1.0f;
+        req_cvec_scale2_ = has_scale2 ? (std::isfinite(scale2) ? scale2 : req_cvec_scale1_) : req_cvec_scale1_;
+    }
+
+    /// Lightweight drift-prevention hook: restore any L1 slots displaced by dynamic L1 promotion
+    /// back to their initial STRP core experts (called on conversation reset /v1/conv/reset).
+    uint32_t restore_initial_l1_core() {
+        if (!open_ || l1_slots_.empty() || initial_l1_entries_.empty() || l1_promotions_ == 0u) {
+            reset_l1_session_counters(true);
+            return 0u;
+        }
+        if (q_copy_) q_copy_->wait();
+        if (q_) q_->wait();
+        uint32_t restored = 0u;
+        std::vector<uint8_t> tmp_buf;
+        for (const auto& init : initial_l1_entries_) {
+            if (init.sid >= l1_slots_.size()) continue;
+            L1SlotMeta& sl = l1_slots_[init.sid];
+            if (sl.layer == init.layer && sl.expert == init.expert) continue;
+
+            // Demote the currently occupying promoted expert back to its permanent L2/L3 backing.
+            if (sl.layer >= 0 && sl.expert >= 0) {
+                const size_t old_ge = (size_t) sl.layer * meta_.n_expert + (size_t) sl.expert;
+                if (old_ge < l1_dev_ptrs_.size()) l1_dev_ptrs_[old_ge] = nullptr;
+                if (old_ge < l1_slot_of_exp_.size()) l1_slot_of_exp_[old_ge] = -1;
+                arena_.dynamic_demote_from_l1(sl.layer, sl.expert);
+            }
+
+            // Copy initial STRP expert back into VRAM slot (prefer zero-disk L2 view, else Dual-NVMe).
+            bool copied = false;
+            const size_t blob_b = (size_t) meta_.layers[(size_t) init.layer].blob_bytes;
+            if (auto view = arena_.acquire_l2_view(init.layer, init.expert)) {
+                q_->memcpy(sl.dev_ptr, view.data(), blob_b).wait();
+                copied = true;
+            } else {
+                if (tmp_buf.size() < init.stride_bytes) tmp_buf.resize(init.stride_bytes);
+                if (arena_.read_expert_host(init.layer, init.expert, tmp_buf.data())) {
+                    q_->memcpy(sl.dev_ptr, tmp_buf.data(), blob_b).wait();
+                    copied = true;
+                }
+            }
+            if (copied) {
+                const size_t new_ge = (size_t) init.layer * meta_.n_expert + (size_t) init.expert;
+                sl.layer = init.layer;
+                sl.expert = init.expert;
+                sl.last_round = 0u;
+                sl.session_hits = 0u;
+                sl.pinned_core = init.pinned_core;
+                if (new_ge < l1_dev_ptrs_.size()) l1_dev_ptrs_[new_ge] = sl.dev_ptr;
+                if (new_ge < l1_slot_of_exp_.size()) l1_slot_of_exp_[new_ge] = (int32_t) init.sid;
+                arena_.dynamic_promote_to_l1(init.layer, init.expert, init.sid);
+                ++restored;
+            }
+        }
+        q_->wait();
+        reset_l1_session_counters(true);
+        return restored;
+    }
+
+    /// Capture 40-layer x 5120d 4-stream-averaged residuals from ACVI prompts (pos = T - 1, CED pruning OFF)
+    /// into an ACVT v1 file compatible with tools/calibrate_cvec.py.
+    bool run_cvec_tap_batch(const std::string& acvi_path, const std::string& acvt_path, std::string& err) {
+        if (!open_) { err = "Ds4Engine: not open"; return false; }
+        archi_own::ds4_cvec::AcviFile acvi;
+        if (!archi_own::ds4_cvec::read_acvi(acvi_path, acvi, err)) return false;
+
+        uint32_t max_len = 0u;
+        for (const auto& s : acvi.samples) max_len = (std::max)(max_len, (uint32_t) s.tokens.size());
+        if (max_len + acvi.max_probe_tokens >= cfg_.max_ctx) {
+            err = "Ds4Engine cvec-tap: sample length (" + std::to_string(max_len) + ") + probe (" +
+                  std::to_string(acvi.max_probe_tokens) + ") exceeds --max-ctx " + std::to_string(cfg_.max_ctx);
+            return false;
+        }
+
+        archi_own::ds4_cvec::AcvtWriter writer;
+        const uint32_t n_samples = (uint32_t) acvi.samples.size();
+        if (!writer.open(acvt_path, n_samples, hp_.n_layers, hp_.d_model, acvi.max_probe_tokens,
+                         archi_own::ds4_cvec::kFlagStreamAveraged, err)) {
+            return false;
+        }
+
+        archi_own::ds4_cvec::Ds4TapSink sink;
+        sink.init(hp_.n_layers, hp_.hc_count, hp_.d_model);
+        std::vector<float> avg((size_t) hp_.n_layers * hp_.d_model, 0.0f);
+        std::vector<int32_t> probe_ids(acvi.max_probe_tokens, 0);
+        const bool prev_cvec_on = req_cvec_on_;
+        req_cvec_on_ = false;  // Never steer while tapping raw residuals.
+
+        auto argmax_v = [&](const std::vector<float>& lg) -> int32_t {
+            int32_t best = 0;
+            float bv = lg[0];
+            for (uint32_t v = 1u; v < hp_.vocab_size; ++v) {
+                if (lg[v] > bv) { bv = lg[v]; best = (int32_t) v; }
+            }
+            return best;
+        };
+
+        const uint32_t chunk_max = (std::max)(1u, cfg_.prefill_chunk);
+        const auto t_begin = std::chrono::steady_clock::now();
+        eviction_guard_->request_begin();
+        SyclDs4Ops::progress().busy.store(true);
+
+        bool ok_all = true;
+        for (uint32_t si = 0; si < n_samples; ++si) {
+            reset_kv_state();
+            clear_turn_checkpoints();
+            const auto& toks = acvi.samples[si].tokens;
+            const size_t T = toks.size();
+            sink.arm_for_pos((int32_t) (T - 1u));
+            ChunkHooks hk{};
+            hk.tap_sink = &sink;
+
+            std::vector<float> last_logits;
+            size_t pos0 = 0u;
+            while (pos0 < T) {
+                const uint32_t tc = (uint32_t) (std::min<size_t>)(chunk_max, T - pos0);
+                const bool is_last = (pos0 + tc == T);
+                std::vector<int32_t> eval_local;
+                if (is_last && acvi.max_probe_tokens > 0u) eval_local.push_back((int32_t) (tc - 1u));
+                // in_pruned_prefix=false ensures CED L21..39 never prunes pos = T - 1.
+                if (!forward_chunk(toks.data() + pos0, nullptr, tc, (int32_t) pos0,
+                                   /*in_pruned_prefix=*/false, 0, eval_local, last_logits, &hk, err)) {
+                    ok_all = false;
+                    break;
+                }
+                pos0 += tc;
+            }
+            sink.disarm();
+            if (!ok_all) break;
+            if (!sink.all_captured()) {
+                err = "Ds4Engine cvec-tap: not all 40 layers captured in sample " + std::to_string(si);
+                ok_all = false;
+                break;
+            }
+            archi_own::ds4_cvec::average_streams_to_f32(sink.raw_stage.data(), hp_.n_layers, hp_.hc_count,
+                                                        hp_.d_model, avg.data());
+
+            if (acvi.max_probe_tokens > 0u) {
+                probe_ids[0] = argmax_v(last_logits);
+                const std::vector<int32_t> single_eval{0};
+                for (uint32_t p = 1u; p < acvi.max_probe_tokens; ++p) {
+                    const int32_t prev_tok = probe_ids[p - 1u];
+                    const int32_t pos = (int32_t) (T + (size_t) (p - 1u));
+                    if (!forward_chunk(&prev_tok, nullptr, 1u, pos, false, 0, single_eval, last_logits, nullptr, err)) {
+                        ok_all = false;
+                        break;
+                    }
+                    probe_ids[p] = argmax_v(last_logits);
+                }
+                if (!ok_all) break;
+            }
+
+            if (!writer.write_sample(probe_ids.data(), probe_ids.size(), avg.data(), avg.size(), err)) {
+                ok_all = false;
+                break;
+            }
+            const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_begin).count();
+            std::fprintf(stderr, "[calib %u/%u] tokens=%zu elapsed=%.1fs\n", si + 1u, n_samples, T, elapsed_s);
+            std::fflush(stderr);
+        }
+
+        SyclDs4Ops::progress().busy.store(false);
+        eviction_guard_->request_end();
+        req_cvec_on_ = prev_cvec_on;
+        if (!ok_all) return false;
+        return writer.close(err);
+    }
+
+    /// Greedy token generation from prompt token IDs (used by tools/calibrate_cvec.py Check 3 smoke test).
+    bool run_tokens_generate(const std::vector<int32_t>& prompt_tokens, uint32_t max_new,
+                             std::vector<int32_t>& out_tokens, std::string& err) {
+        out_tokens.clear();
+        if (!open_) { err = "Ds4Engine: not open"; return false; }
+        if (prompt_tokens.empty()) { err = "Ds4Engine: empty prompt"; return false; }
+        reset_kv_state();
+        clear_turn_checkpoints();
+        eviction_guard_->request_begin();
+        SyclDs4Ops::progress().busy.store(true);
+        std::vector<float> last_logits;
+        const bool ok_pf = prefill_prompt_for_decode(prompt_tokens, last_logits, false, err);
+        if (!ok_pf) {
+            SyclDs4Ops::progress().busy.store(false);
+            eviction_guard_->request_end();
+            return false;
+        }
+        auto argmax_v = [&](const std::vector<float>& lg) -> int32_t {
+            int32_t best = 0;
+            float bv = lg[0];
+            for (uint32_t v = 1u; v < hp_.vocab_size; ++v) {
+                if (lg[v] > bv) { bv = lg[v]; best = (int32_t) v; }
+            }
+            return best;
+        };
+        const uint32_t eff_max = (std::max)(1u, max_new);
+        int32_t next_tok = argmax_v(last_logits);
+        out_tokens.push_back(next_tok);
+        const std::vector<int32_t> single_eval{0};
+        for (uint32_t s = 1u; s < eff_max; ++s) {
+            if (next_tok == 1 || next_tok == 128805) break;
+            const int32_t pos = cur_seq_pos_;
+            if (!forward_chunk(&next_tok, nullptr, 1u, pos, false, 0, single_eval, last_logits, nullptr, err)) {
+                SyclDs4Ops::progress().busy.store(false);
+                eviction_guard_->request_end();
+                return false;
+            }
+            next_tok = argmax_v(last_logits);
+            out_tokens.push_back(next_tok);
+        }
+        q_->wait();
+        SyclDs4Ops::progress().busy.store(false);
+        eviction_guard_->request_end();
+        return true;
+    }
 
     /// Decay/reset per-expert session hit counters between independent benchmark prompts while preserving warm L1.
     void reset_l1_session_counters(bool hard_zero = false) noexcept {
@@ -2179,6 +2427,7 @@ private:
         size_t* overlap_cnt = nullptr;
         size_t* router_match = nullptr;
         size_t* router_total = nullptr;
+        archi_own::ds4_cvec::Ds4TapSink* tap_sink = nullptr;
     };
 
     static bool is_device_integrated(const sycl::device& d) {
@@ -2682,6 +2931,8 @@ private:
         l1_class_slots_.resize(unique_strides.size());
         l1_class_hand_.assign(unique_strides.size(), 0u);
         l1_slots_.reserve(items.size());
+        initial_l1_entries_.clear();
+        initial_l1_entries_.reserve(items.size());
         const uint32_t pin_core_cutoff = (uint32_t) ((items.size() * 4u) / 10u);  // Protect top 40% universal STRP core
         for (const auto& it : items) {
             const uint32_t cls = layer_size_class_[(size_t) it.layer];
@@ -2696,6 +2947,7 @@ private:
             sm.size_class = cls;
             sm.pinned_core = (it.strp_rank < pin_core_cutoff);
             l1_slots_.push_back(sm);
+            initial_l1_entries_.push_back(InitialL1Entry{sid, it.layer, it.expert, it.stride_bytes, sm.pinned_core});
             l1_class_slots_[cls].push_back(sid);
             l1_slot_of_exp_[(size_t) it.layer * meta_.n_expert + (size_t) it.expert] = (int32_t) sid;
         }
@@ -2825,6 +3077,7 @@ private:
         for (auto& r : swa_rings_) r.free(*q_);
         swa_rings_.clear();
         xmx_scratch_.free(*q_);
+        cvec_.release(*q_);
 
         freep(dev_inv_freq_r0_);
         freep(dev_inv_freq_comp_);
@@ -3804,12 +4057,14 @@ private:
             }
 
             // Phase DS-3.6: Fuse FFN mHC residual + pre_prev update with next layer's Attn collapse+norm (or L39 output_norm)!
+            // Disable boundary fusion only on layers where 5120d Control Vector steering is active (0-ULP unchanged when OFF).
+            const bool cvec_layer_on = req_cvec_on_ && cvec_.layer_active(L, req_cvec_scale1_, req_cvec_scale2_);
             const bool can_fuse_next_attn =
-                (HC == 4u) && (L + 1u < hp_.n_layers) && (hooks == nullptr) &&
+                (HC == 4u) && (L + 1u < hp_.n_layers) && (hooks == nullptr) && !cvec_layer_on &&
                 !(skip_ced_decoder && L == (uint32_t) hp_.cand_source_layer) &&
                 (hp_.ple_slot_for((int32_t) (L + 1u)) < 0) && !is_dspark_target_layer(L + 1u);
             const bool can_fuse_terminal =
-                (HC == 4u) && (L + 1u == hp_.n_layers) && (hooks == nullptr) && eval_is_identity;
+                (HC == 4u) && (L + 1u == hp_.n_layers) && (hooks == nullptr) && !cvec_layer_on && eval_is_identity;
             if (can_fuse_next_attn) {
                 const DevTensor* next_an = layer_dense_[L + 1u].attn_norm;
                 if (!next_an) { err = "missing next layer attn_norm.weight"; return false; }
@@ -3832,6 +4087,24 @@ private:
             } else {
                 launch_mhc_update_residual(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_, cur_tc, D);
                 q_->memcpy(dev_pre_prev_, dev_mix_pre_, (size_t) cur_tc * HC * sizeof(float));
+            }
+
+            // DeepSeek-V4.1 5120d Control Vector steering (4-stream mean reference + uniform broadcast to all 4 streams)
+            if (cvec_layer_on) {
+                archi_own::ds4_sycl::launch_ds4_mhc4_cvec_apply(*q_, dev_H_, L, cur_tc, HC, D, cvec_,
+                                                                req_cvec_scale1_, req_cvec_scale2_);
+            }
+
+            // ACVI->ACVT residual tap capture (last prompt token pos = T - 1, all 40 layers, CED unaffected)
+            if (hooks && hooks->tap_sink && hooks->tap_sink->armed) {
+                const int32_t tpos = hooks->tap_sink->target_pos;
+                if (tpos >= cur_pos0 && tpos < cur_pos0 + (int32_t) cur_tc) {
+                    const uint32_t local_t = (uint32_t) (tpos - cur_pos0);
+                    float* dst = hooks->tap_sink->layer_dst(L);
+                    if (dst != nullptr) {
+                        q_->memcpy(dst, dev_H_ + (size_t) local_t * D_hc, D_hc * sizeof(float)).wait();
+                    }
+                }
             }
 
             // Capture Golden Taps 0..6 if hooks active
@@ -5484,7 +5757,20 @@ private:
     std::vector<uint8_t*> dense_slabs_;
     std::vector<uint8_t*> l1_vram_slabs_;
     std::vector<uint8_t*> l1_dev_ptrs_;
+    struct InitialL1Entry {
+        uint32_t sid = 0;
+        int32_t layer = -1;
+        int32_t expert = -1;
+        uint32_t stride_bytes = 0;
+        bool pinned_core = false;
+    };
+
     std::vector<L1SlotMeta> l1_slots_;
+    std::vector<InitialL1Entry> initial_l1_entries_;
+    archi_own::ds4_sycl::Ds4CvecDeviceState cvec_{};
+    bool req_cvec_on_ = false;
+    float req_cvec_scale1_ = 1.0f;
+    float req_cvec_scale2_ = 1.0f;
     std::vector<int32_t> l1_slot_of_exp_;
     std::vector<std::vector<uint32_t>> l1_class_slots_;
     std::vector<size_t> l1_class_hand_;

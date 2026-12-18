@@ -1560,5 +1560,117 @@ class TestVisionWorkDir(unittest.TestCase):
             shutil.rmtree(fake_tmp, ignore_errors=True)
 
 
+class TestV1130TempReasoningConvResetAndDs4Cvec(unittest.TestCase):
+    def _tiny_tok(self):
+        from own.serve import bpe_tokenizer as bt
+        entries = [
+            ("<|im_start|>", 0, 3), ("<|im_end|>", 1, 3),
+            ("<think>", 2, 3), ("</think>", 3, 3),
+            ("OK", 5, 1), ("日本語", 6, 1), ("hello", 7, 1), ("连接", 20, 1),
+        ]
+        vocab, ttypes = {}, {}
+        for txt, tid, tt in entries:
+            vocab[txt if tt == 3 else "".join(bt._B2U[b] for b in txt.encode("utf-8"))] = tid
+            ttypes[tid] = tt
+        return bt.BpeTokenizer(vocab, merges=[], token_types=ttypes)
+
+    def test_default_temperature_and_thinking_off_and_budget(self):
+        from own.serve import server as srv
+        self.assertIsNone(srv.resolve_default_temperature(None, {}))
+        self.assertAlmostEqual(srv.resolve_default_temperature(None, {"default_temperature": 0.35}), 0.35)
+        self.assertAlmostEqual(srv.resolve_default_temperature("0.8", {"default_temperature": 0.35}), 0.8)
+        self.assertIsNone(srv.resolve_default_temperature("auto", {"default_temperature": 0.35}))
+        with self.assertRaises(ValueError):
+            srv.resolve_default_temperature("2.5", {})
+
+        self.assertIsNone(srv.resolve_default_enable_thinking(None, {}))
+        self.assertFalse(srv.resolve_default_enable_thinking(None, {"default_enable_thinking": False}))
+        self.assertFalse(srv.resolve_default_enable_thinking("off", {}))
+        self.assertTrue(srv.resolve_default_enable_thinking("on", {}))
+
+        tok = self._tiny_tok()
+        eng = srv.MockEngine(tok)
+        svc = srv.Service(
+            eng, tok, srv.cc.ChatTemplateWrapper(None),
+            model_name="architec-x-deepseek41",
+            vision=srv.MockVision(),
+            default_temperature=0.4,
+            reasoning_budget_tokens=2048,
+            default_enable_thinking=False,
+        )
+        try:
+            # Unspecified request uses default_temperature=0.4 and reasoning_budget_tokens=2048
+            list(svc.events({"messages": [{"role": "user", "content": "hello"}]}, threading.Event()))
+            self.assertAlmostEqual(eng.last_sampling.get("temperature", -1.0), 0.4, places=6)
+            self.assertEqual(svc._reasoning_budget({}), 2048)
+            self.assertEqual(svc._reasoning_budget({"reasoning_budget_tokens": 512}), 512)
+            m = svc.metrics()
+            self.assertEqual(m["runtime_control"]["reasoning_budget_tokens"], 2048)
+            self.assertIs(m["runtime_control"]["default_enable_thinking"], False)
+            self.assertAlmostEqual(m["runtime_control"]["default_temperature"], 0.4, places=6)
+
+            # Explicit request temperature overrides default_temperature
+            list(svc.events({"messages": [{"role": "user", "content": "hello"}], "temperature": 0.9}, threading.Event()))
+            self.assertAlmostEqual(eng.last_sampling.get("temperature", -1.0), 0.9, places=6)
+        finally:
+            svc.close()
+
+    def test_http_conv_reset_and_lang_guard_plus_5120d_cvec_coexistence(self):
+        import urllib.request
+        from own.serve import control_vector as cv
+        from own.serve import lang_guard as lg
+        from own.serve import server as srv
+
+        tok = self._tiny_tok()
+        eng = srv.MockEngine(tok)
+        eng.info["cvec_loaded"] = 1
+        eng.info["cvec"] = "project:4-36"
+        eng.info["bias_modes"] = "ja,ja-hard"
+        cvec_cfg = cv.ControlVectorConfig.from_dict({
+            "enabled": False,
+            "path": "ds41-5120d.gguf",
+            "mode": "project",
+            "layers": [4, 36],
+            "default_scale": 0.85,
+        })
+        lg_cfg = lg.LangGuardConfig(enabled=True, mode="auto")
+        svc = srv.Service(
+            eng, tok, srv.cc.ChatTemplateWrapper(None),
+            model_name="architec-x-deepseek41",
+            vision=srv.MockVision(),
+            lang_guard_cfg=lg_cfg,
+            cvec_cfg=cvec_cfg,
+        )
+        httpd = srv.OwnServer(("127.0.0.1", 0), svc)
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            # 1. POST /v1/conv/reset invokes engine.reset_conv()
+            rq = urllib.request.Request(f"{base}/v1/conv/reset", data=b"{}", method="POST",
+                                        headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(rq, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                body = json.loads(r.read())
+                self.assertTrue(body.get("ok"))
+                self.assertTrue(body.get("engine_reset"))
+            self.assertGreaterEqual(eng.reset_count, 1)
+
+            # 2. LangGuard + 5120d ControlVector simultaneous request
+            list(svc.events({
+                "messages": [{"role": "user", "content": "日本語で簡潔に答えて"}],
+                "experimental_speed_projection": True,
+                "cvec_scale": 0.7,
+            }, threading.Event()))
+            self.assertEqual(eng.last_sampling.get("cvec"), 1)
+            self.assertAlmostEqual(eng.last_sampling.get("cvec_scale"), 0.7, places=6)
+            self.assertIn("bias_groups", eng.last_sampling)
+            self.assertIn("bias_phase", eng.last_sampling)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            svc.close()
+
+
 if __name__ == "__main__":
     unittest.main()

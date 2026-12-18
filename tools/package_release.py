@@ -42,6 +42,7 @@ PE_CHECKED = (
 BUNDLE_FILES = (
     "own/weights/b70_pack_converter.py", "own/weights/__init__.py",
     "tools/build_pack.py", "tools/prepare_model.py", "tools/make_draft_vocab.py", "tools/audit_zero_deps.py", "tools/package_release.py",
+    "tools/calibrate_cvec.py", "tools/diagnose_pc.py",
     "tools/generate_launcher_icon.py",
     "assets/icon_master.svg", "assets/favicon.svg",
     "config/architec.example.json", "setup.bat", "download_model.bat", "start.bat", "requirements.txt",
@@ -52,6 +53,7 @@ BUNDLE_FILES = (
     "docs/BUILD.md", "docs/BUILD.ja.md",
     "docs/BENCHMARKS.md", "docs/BENCHMARKS.ja.md",
     "docs/ARCHITECTURE.md", "docs/ARCHITECTURE.ja.md",
+    "docs/AI_AGENT_OPTIMIZATION_MANUAL_EN.md", "docs/AI_AGENT_OPTIMIZATION_MANUAL_JA.md",
 )
 SRC_EXCLUDE_DIRS = set(azd.SKIP_DIRS) | {"dist", ".venv", "venv", "data", "models"}
 REQUIRED_BUNDLE_LICENSE_FILES = ("COPYING", "COPYING.LESSER", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md")

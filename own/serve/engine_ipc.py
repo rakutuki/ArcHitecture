@@ -391,6 +391,10 @@ class ArchitecEngine:
     def clear_bias_groups(self):
         return self._control_cmd("BIAS_CLEAR")
 
+    def reset_conv(self):
+        """Reset conversation KV/checkpoints and restore initial STRP L1 core when supported."""
+        return self._control_cmd("RESET")
+
     def generate(self, ids, max_new, sampling, cancel_ev, embeddings=None):
         """Yields token ids (int) and None (progress / keep-alive tick). One request at a time (self.lock)."""
         if not self.ready.is_set():

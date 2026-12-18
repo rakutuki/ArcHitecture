@@ -25,6 +25,7 @@ MAX_CVEC_GGUF_BYTES = 128 * 1024 * 1024
 CVEC_FAMILIES = {
     "qwen38-2560d": {"dim": 2560, "n_layers": 48, "layers": (4, 44)},
     "qwen4-2048d": {"dim": 2048, "n_layers": 40, "layers": (4, 36)},
+    "deepseek41-5120d": {"dim": 5120, "n_layers": 40, "layers": (4, 36)},
 }
 
 
@@ -390,19 +391,21 @@ def _name_is_abliterated(low: str) -> bool:
 
 
 def infer_cvec_family_from_cfg(cfg: dict, args: list[str] | None = None) -> tuple[str | None, bool]:
-    """Classify active pack/config into ('qwen38-2560d' | 'qwen4-2048d' | None, is_abliterated)."""
+    """Classify active pack/config into ('qwen38-2560d' | 'qwen4-2048d' | 'deepseek41-5120d' | None, is_abliterated)."""
     eff_args = list(args) if args is not None else list(cfg.get("args") or [])
     cwd = Path(cfg.get("cwd") or ".")
-    pack_raw = _get_arg_flag(eff_args, "--pack")
+    pack_raw = _get_arg_flag(eff_args, "--pack-dir") or _get_arg_flag(eff_args, "--pack")
     native_raw = _get_arg_flag(eff_args, "--native")
     exe_name = Path(str(cfg.get("exe") or "")).name.lower()
     model_name = str(cfg.get("model_name") or "").lower()
+    protocol = str(cfg.get("protocol") or "").lower()
 
     pack_path = (Path(pack_raw) if os.path.isabs(pack_raw) else (cwd / pack_raw)) if pack_raw else None
     pack_folder = Path(pack_raw).name.lower() if pack_raw else ""
     native_name = Path(native_raw).name.lower() if native_raw else ""
     shard0_name = ""
     has_gyro_marker = False
+    has_ds4_manifest = False
     if pack_path is not None:
         src_json = pack_path / "experts.bin.src.json"
         if src_json.is_file():
@@ -411,14 +414,31 @@ def infer_cvec_family_from_cfg(cfg: dict, args: list[str] | None = None) -> tupl
                 shards = doc.get("shards")
                 if isinstance(shards, list) and shards and isinstance(shards[0], dict):
                     shard0_name = str(shards[0].get("name") or "").lower()
+                if "deepseek41" in str(doc.get("architecture") or "").lower():
+                    has_ds4_manifest = True
             except Exception:
                 pass
+        for mf in ("pack_manifest.json", "model_config.json"):
+            mp = pack_path / mf
+            if mp.is_file():
+                try:
+                    head = mp.read_text(encoding="utf-8", errors="replace")[:65536].lower()
+                    if any(k in head for k in ("deepseek41", "architec-ds4", "deepseek-v4.1")):
+                        has_ds4_manifest = True
+                except Exception:
+                    pass
         if (pack_path / "hadamard.txt").is_file() and (pack_path / "native_experts.txt").is_file():
             has_gyro_marker = True
 
-    combined = f"{pack_folder} {native_name} {shard0_name} {model_name} {exe_name}"
+    combined = f"{pack_folder} {native_name} {shard0_name} {model_name} {exe_name} {protocol}"
     if _name_is_abliterated(combined):
         return None, True
+
+    if has_ds4_manifest or any(
+        t in combined
+        for t in ("deepseek41", "deepseek-v4.1", "deepseek_v4.1", "architec-ds4", "architec-x", "architecture-x")
+    ):
+        return "deepseek41-5120d", False
 
     if any(t in combined for t in ("qwen4", "35b-a3b", "35b_a3b", "ud-q4_k_xl", "ud_q4_k_xl", "architec-q4")):
         return "qwen4-2048d", False
@@ -669,10 +689,10 @@ def resolve_cvec_config(
         if is_abl:
             raise ValueError("Control Vector preset (auto) is disabled for abliterated model packs; specify --cvec-path explicitly")
         if fam_id is None:
-            raise ValueError("Control Vector preset (auto) requires a verified model pack (2560d H/L or 2048d F/F-loop/S); specify --cvec-path explicitly")
+            raise ValueError("Control Vector preset (auto) requires a verified model pack (5120d X, 2560d H/N/L, or 2048d F/F-loop/S); specify --cvec-path explicitly")
         fam = CVEC_FAMILIES[fam_id]
         fam_bound = fam["n_layers"] - 1
-        pack_raw = _get_arg_flag(eff_args, "--pack")
+        pack_raw = _get_arg_flag(eff_args, "--pack-dir") or _get_arg_flag(eff_args, "--pack")
         pack_dir = (Path(pack_raw) if os.path.isabs(pack_raw) else (cwd / pack_raw)) if pack_raw else None
         if not cli_has_layers and (not cvec_cfg.explicit_layers or cvec_cfg.layers[1] >= fam["n_layers"]):
             cvec_cfg.layers = fam["layers"]
@@ -694,6 +714,19 @@ def resolve_cvec_config(
 
     if cvec_cfg.path:
         gguf_path = Path(cvec_cfg.path) if os.path.isabs(cvec_cfg.path) else (cwd / cvec_cfg.path)
+        if cvec_cfg.enabled and gguf_path.is_file():
+            fam_chk, _ = infer_cvec_family_from_cfg(cfg, eff_args)
+            if fam_chk in CVEC_FAMILIES:
+                fam_spec = CVEC_FAMILIES[fam_chk]
+                fam_bound = fam_bound or (fam_spec["n_layers"] - 1)
+                insp = inspect_cvec_gguf_header(gguf_path)
+                if not insp.get("ok"):
+                    raise ValueError(f"invalid Control Vector GGUF {gguf_path.name}: {insp.get('error')}")
+                if int(insp.get("dim", 0)) != int(fam_spec["dim"]):
+                    raise ValueError(
+                        f"Control Vector GGUF dimension mismatch for {fam_chk}: "
+                        f"got {insp.get('dim')}d, expected {fam_spec['dim']}d ({gguf_path.name})"
+                    )
         _apply_selfcalib_gguf_metadata(
             cvec_cfg,
             gguf_path,

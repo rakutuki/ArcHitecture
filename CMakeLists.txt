@@ -2,17 +2,17 @@
 # SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.24)
-project(ArcHitectureCore VERSION 1.12.0 LANGUAGES CXX C)
+project(ArcHitectureCore VERSION 1.13.0 LANGUAGES CXX C)
 
 if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Windows|Linux)$")
   message(FATAL_ERROR "ArcHitecture-core builds for Windows and Linux")
 endif()
 
-set(ARCHI_CORE_VERSION "architec-core-1.12.0")
+set(ARCHI_CORE_VERSION "architec-core-1.13.0")
 add_compile_definitions(
   ARCHI_CORE_VERSION="${ARCHI_CORE_VERSION}"
   ARCHI_BACKEND="xe"
-  ARCHI_UPSTREAM_VERSION="1.12.0"
+  ARCHI_UPSTREAM_VERSION="1.13.0"
   ARCHI_UPSTREAM_COMMIT="core-mit"
   ARCHI_KEEP_LEGACY_FALLBACK=0
   ARCHI_BUILD_PLAIN_MODELS=0
@@ -979,5 +979,16 @@ if(ARCHI_BUILD_DS4)
     endif()
     add_test(NAME archi_ds4_launcher_test COMMAND archi_ds4_launcher_test)
     set_tests_properties(archi_ds4_launcher_test PROPERTIES TIMEOUT 60)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_ds4_cvec_test.cpp")
+    add_executable(archi_ds4_cvec_test tests/archi_ds4_cvec_test.cpp)
+    target_include_directories(archi_ds4_cvec_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_ds4
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(archi_ds4_cvec_test PRIVATE archi_warnings Threads::Threads)
+    add_test(NAME archi_ds4_cvec_test COMMAND archi_ds4_cvec_test)
+    set_tests_properties(archi_ds4_cvec_test PROPERTIES TIMEOUT 60)
   endif()
 endif()

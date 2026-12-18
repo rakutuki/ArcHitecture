@@ -848,5 +848,73 @@ class TestIpcCvecScale2Keys(unittest.TestCase):
         self.assertEqual(ipc.sampling_keys({"temperature": 0.6}), " temperature=0.6")
 
 
+class TestDeepSeek41ControlVector5120d(unittest.TestCase):
+    def _write_gguf(self, path: Path, dim: int, lo: int = 4, hi: int = 36) -> None:
+        import struct
+        n_tensors = hi - lo + 1
+        out = bytearray()
+        out += b"GGUF"
+        out += struct.pack("<IQQ", 3, n_tensors, 0)
+        off = 0
+        for l in range(lo, hi + 1):
+            name = f"direction.{l}".encode("utf-8")
+            out += struct.pack("<Q", len(name)) + name
+            out += struct.pack("<IQIQ", 1, dim, 0, off)
+            off += dim * 4
+        pad = (32 - (len(out) % 32)) % 32
+        out += b"\x00" * pad
+        vec = struct.pack(f"<{dim}f", 1.0, *([0.0] * (dim - 1)))
+        for _ in range(n_tensors):
+            out += vec
+        path.write_bytes(bytes(out))
+
+    def test_family_spec_and_inference(self):
+        self.assertIn("deepseek41-5120d", cv.CVEC_FAMILIES)
+        spec = cv.CVEC_FAMILIES["deepseek41-5120d"]
+        self.assertEqual(spec["dim"], 5120)
+        self.assertEqual(spec["n_layers"], 40)
+        self.assertEqual(spec["layers"], (4, 36))
+
+        cfg = {
+            "exe": "bin/architec-ds4.exe",
+            "protocol": "deepseek41",
+            "args": ["--pack-dir", "C:/models/pack_iq1s_p320"],
+        }
+        fam, is_abl = cv.infer_cvec_family_from_cfg(cfg)
+        self.assertEqual(fam, "deepseek41-5120d")
+        self.assertFalse(is_abl)
+
+    def test_5120d_validation_and_default_off_request_toggle(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p5120 = Path(td) / "ds41-5120d.gguf"
+            p2560 = Path(td) / "q38-2560d.gguf"
+            self._write_gguf(p5120, 5120, 4, 36)
+            self._write_gguf(p2560, 2560, 4, 36)
+
+            cfg_ok = {
+                "exe": "bin/architec-ds4.exe",
+                "protocol": "deepseek41",
+                "args": ["--pack-dir", td],
+                "control_vector": {"enabled": False, "path": str(p5120), "layers": [4, 36], "default_scale": 0.9},
+            }
+            resolved = cv.resolve_cvec_config(cfg_ok)
+            self.assertFalse(resolved.enabled)  # default strictly OFF
+            self.assertEqual(resolved.layers, (4, 36))
+
+            mgr = cv.ControlVectorManager(resolved)
+            info = {"cvec_loaded": 1, "cvec": "project:4-36"}
+            self.assertEqual(mgr.resolve_request({}, info, env={}), {"cvec": 0, "cvec_scale": 0.0})
+            self.assertEqual(
+                mgr.resolve_request({"experimental_speed_projection": True, "cvec_scale": 0.75}, info, env={}),
+                {"cvec": 1, "cvec_scale": 0.75},
+            )
+
+            cfg_bad = dict(cfg_ok)
+            cfg_bad["control_vector"] = {"enabled": True, "path": str(p2560), "layers": [4, 36]}
+            with self.assertRaises(ValueError):
+                cv.resolve_cvec_config(cfg_bad)
+
+
 if __name__ == "__main__":
     unittest.main()

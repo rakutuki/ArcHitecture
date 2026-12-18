@@ -4,9 +4,7 @@
 
 [English](GUI.md) | **日本語**
 
-`architec-launcher.exe` は、**ArcHitecture-core** 専用の純 C++20 ＋ Win32 製 GUI ランチャーです（`MIT` ライセンス・外部 DLL 0・GPU DLL 0・約 0.9 MiB）。バッチスクリプト（`setup.bat`, `build.bat`, `download_model.bat`, `start.bat`）と完全共存でき、環境診断・オフラインビルド・5 モデル選択導入・サーバー起動/安全停止・ランタイム制御・リアルタイムログ・保存済み会話管理を 1 つのネイティブ画面から操作できます。
-
----
+`architec-launcher.exe` は、**ArcHitecture-core** 専用の純 C++20 ＋ Win32 製 GUI ランチャーです（`MIT` ライセンス・外部 DLL 0・GPU DLL 0・約 0.9 MiB）。バッチスクリプト（`setup.bat`, `build.bat`, `download_model.bat`, `start.bat`）と完全共存でき、起動時ハードウェア診断＆警告・2 階層プロファイル管理（初期 5 種保護＋個人設定）・`ArcHitecture-X` 4 段階 Speed Mode＆4 ステップ導入ガイド・オフラインビルド・モデル選択導入・サーバー起動/安全停止・ランタイム制御・リアルタイムログ・保存済み会話管理を 1 つのネイティブ画面から操作できます。
 
 ## 1. 起動方法と基本動作
 
@@ -14,8 +12,6 @@
 - **ソースビルド時**：`build.bat` 実行後、`build\architec-launcher.exe` を起動します。
 - **ライト／ダーク切替**：画面右上の切替ボタン（`☀ ライト` / `☾ ダーク`）で即時切替でき、Windows ダークタイトルバーにも自動追従します。
 - **実行中の設定ロック**：サーバー稼働中・ビルド実行中・モデル導入中・Control Vector 自動生成中は設定変更が自動ロックされ、不整合を防止します。変更する場合は対象処理を一時停止してください。
-
----
 
 ## 2. タブ別の操作ガイド
 
@@ -30,15 +26,17 @@
 
 ### 2.2 `メイン` タブ
 
-1. **基本設定**：
-   - **モデル**：検出されたモデルパック（`UD-IQ4_XS` / `GSQ-RCO-IQ3_S` / `Gyro-M-TQ2_0` / `Qwen4-35B-A3B UD-Q4_K_XL` / `Qwen4-35B-A3B UD-IQ4_XS` / `DeepSeek-V4.1-Flash-1214 [ArcHitecture-X]`）から選択します。切替時に該当エンジン（`architec.exe` / `architec-q4.exe` / `architec-ds4.exe`）・Vision ランナー（`architec-vision.exe` / `architec-ds4-vision.exe`）・Vision `mmproj`・既定コンテキスト長・`keepwarm`（`ArcHitecture-X` は内蔵 VRAM 退避ガードにより既定 `0`）・Control Vector 対象判定（Qwen3.8 `4..44` / Qwen4 `4..36` / `ArcHitecture-X` 非対象）が自動連動します。
-   - **Bind IP / ポート**：既定は `127.0.0.1` / `8080`。LAN 外部へ公開（`0.0.0.0`）する場合は必ず `ARCHI_API_KEY` を設定してください。
-   - **コンテキスト長**：モデル・メモリ構成に応じたコンテキスト上限（`65536` / `131072` / `262144` 等）を選択します。
-   - **メモリ構成**：
-     - `自動 (RAM 容量で判定・既定)`：物理 RAM `<= 40 GiB` で自動的に `ArcHitecture-L`（128K 既定）、それ以上で `標準 (64 GB)` を適用します。
-     - `標準 (64 GB)`：Qwen3.8 の 252K フル運用向け。
-     - `ArcHitecture-L (32 GB)`：32 GB RAM 省メモリ構成（Windows ページファイル 32 GB 未満の場合は警告を表示します）。
-2. **ランタイム制御**：
+1. **起動時ハードウェア規模簡易診断 ＆ オーバースペック警告バナー**：
+   - 純 Win32 および動的ロード DXGI（PE Import の GPU DLL 0）と `IOCTL_STORAGE_GET_DEVICE_NUMBER` / `IOCTL_STORAGE_QUERY_PROPERTY` により、CPU ISA・専用 VRAM／iGPU UMA・物理 RAM／OS コミット上限・ストレージの物理ディスク番号とバス種別（`NVMe` / `SATA` / `USB`）を診断し、`logs/hardware-diagnosis.json` へ自動出力します。
+   - RAM/VRAM 不足・SATA 接続・同一物理 SSD 上の別パーティションミラー・ページファイル不足を検出すると、メイン画面上部に警告バナーと推奨プロファイルを表示し、起動ボタン押下時にも確認ダイアログを出します。
+2. **2 階層プロファイル ＆ 基本設定**：
+   - **初期プロファイル 5 種（上書き保護ロック付き）**：`X`（DeepSeek-V4.1 748B）・`H`（Qwen3.8 `UD-IQ4_XS`）・`N`（Qwen3.8 `GSQ-RCO-IQ3_S`）・`L`（Qwen3.8 `Gyro-M TQ2_0` 32 GB）・`S`（Qwen4-35B-A3B 省 VRAM/UMA）を選ぶと下の個別設定へ推奨値が展開されます。
+   - **個人プロファイル（`config/profiles/<name>.json`）**：個別調整後に「新規保存...」「上書き保存」「削除」が可能です（初期 5 種および本番 `prod-architec-*.json` は厳格に上書き保護）。
+   - **`ArcHitecture-X` 4 ステップ導入ガイド ＆ 4 段階 Speed Mode**：`X 4ステップ導入ガイド` ボタンで本体 NVMe #1・別物理 NVMe #2 ミラー＆バイト一致・DSpark/Tokenizer/Vision・RAM/ページファイルを信号機ステータスで点検できます。Speed Mode は `Lossless (Top-6)`（既定）・`Smart Hybrid`・`Turbo 20+ (Top-5)`・`Max Speed (Top-4)` から選択できます。
+   - **モデル**：検出されたモデルパックから選択します。切替時に該当エンジン（`architec.exe` / `architec-q4.exe` / `architec-ds4.exe`）・Vision ランナー・既定コンテキスト長・`keepwarm`（`ArcHitecture-X` は `0`）・Control Vector 対象判定（Qwen3.8 `2560d` `4..44` / Qwen4 `2048d` `4..36` / `ArcHitecture-X` `5120d` `4..36`、いずれも既定 OFF）が自動連動します。
+   - **Bind IP / ポート / コンテキスト長 / メモリ構成**：ネットワーク待受・コンテキスト上限・`自動` / `標準 (64 GB)` / `ArcHitecture-L (32 GB)` を設定します。
+   - **既定温度 (`default_temperature`) ＆ 思考トークン上限 (`reasoning_budget_tokens`)**：リクエスト未指定時の既定温度（自動 / `0.0` / `0.6` / 任意数値 `0.0..2.0`）と思考トークン上限（`0: 無制限` / `1024..16384` / `思考OFF [enable_thinking=false]`）を設定できます。
+3. **ランタイム制御**：
    - **日本語出力ガード（他言語混入を抑制）**：ワンクリックで ON/OFF 切替できます（Qwen3.8 は既定 OFF、Qwen4 で ON にすると推奨 `top_nsigma=1.2`・`relax_consecutive_hits=0` が自動連動；OFF 時は 0-ULP 一致・オーバーヘッド 0）。動作モード詳細は `詳細設定` タブで指定します。
 3. **リアルタイムログ**：
    - サーバーおよびエンジンの標準出力をリアルタイム表示します。
@@ -82,8 +80,6 @@
 - 稼働中サーバーの `GET /v1/conversations` を取得し、保存済み会話セッション（ID・サイズ・更新日時；物理ディレクトリパスは非露出）を一覧表示します。
 - **`↻ 更新`** で再取得、対象を選んで **`選択した会話を削除`**（確認ダイアログ付き）で `DELETE /v1/conversations/<id>` を実行します。
 
----
-
 ## 3. ランチャーのコマンドライン引数（自動化・自己診断）
 
 `architec-launcher.exe` はヘッドレス実行・自己テスト用の CLI 引数にも対応しています：
@@ -101,13 +97,11 @@
 | `--pack`, `--engine`, `--host`, `--port`, `--max-context`, `--memory-profile` | 起動パラメータを CLI から上書き |
 | `--lang-guard`, `--cvec-on`, `--cvec-simple`, `--cvec-path`, `--cvec-scale` | ランタイム制御を CLI から上書き |
 
----
-
 ## 4. トラブルシューティング
 
 - **「ポート使用中」エラー**：起動前に TCP ポート占有を検知しています。別プロセス（既存の `start.bat` 等）を停止するか、ポート番号を変更してください。
 - **32 GB RAM でのページファイル警告**：`ArcHitecture-L`（`Gyro-M`）利用時は Windows ページファイルを 32 GB 以上（コミット上限 56 GiB 以上）に設定するか、32 GB RAM でも軽快な `ArcHitecture-F`（`Qwen4-35B-A3B`）をご利用ください。
-- **Control Vector 検証エラー**：GGUF の次元数がモデル（Qwen3.8: `2560` / Qwen4: `2048`）と一致しているか、層範囲が上限内かを確認してください。
+- **Control Vector 検証エラー**：GGUF の次元数がモデル（Qwen3.8: `2560` / Qwen4: `2048` / `ArcHitecture-X` DeepSeek-V4.1: `5120`）と一致しているか、層範囲が上限内かを確認してください。
 - **ツールチェーン不足**：ソースビルドには Intel oneAPI 2026（`icx`）・CMake 3.24+・Ninja が必要です。ビルド済みバイナリ ZIP を利用すればビルド不要ですぐ起動できます。
 
 関連ドキュメント：[CLI 説明書・コマンドリスト](CLI.ja.md) | [ビルド手順](BUILD.ja.md) | [ベンチマーク結果](BENCHMARKS.ja.md)

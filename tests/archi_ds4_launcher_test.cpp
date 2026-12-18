@@ -122,11 +122,12 @@ void test_prod_architec_x_json_roundtrip(const fs::path& root) {
     CHECK(cfg.max_context == 262144);
     CHECK(cfg.keepwarm_s == 0.0);
 
-    // Attempt to enable Qwen4 loop adapter; apply_config_to_json must strip it and force CVec OFF.
+    // Attempt to enable Qwen4 loop adapter; apply_config_to_json must strip loop_adapter while preserving valid DS4 CVec config.
     cfg.loop_adapter = "models/loop_adapter/loop_sidecar.safetensors";
     cfg.loop_mode = "auto";
-    cfg.cvec_enabled = true;
-    cfg.cvec_use_preset = true;
+    cfg.cvec_enabled = false;
+    cfg.cvec_use_preset = false;
+    cfg.cvec_path.clear();
     cfg.max_context = 512000;
 
     const fs::path saved = root / L"prod-architec-x-rt.json";
@@ -161,7 +162,7 @@ void test_prod_architec_x_json_roundtrip(const fs::path& root) {
         CHECK(get_arg_flag(*rt_args, "--loop-adapter").empty());
     }
 
-    // build_server_argv must emit --keepwarm-s 0 and --cvec-enabled off without --cvec-path / --cvec-preset.
+    // build_server_argv emits --keepwarm-s 0 and --cvec-enabled off when CVec is OFF (default).
     const auto argv = build_server_argv(L"python.exe", L"own/serve/server.py", saved.wstring(), cfg);
     std::wstring joined;
     for (const auto& a : argv) joined += a + L" ";
@@ -169,6 +170,20 @@ void test_prod_architec_x_json_roundtrip(const fs::path& root) {
     CHECK(joined.find(L"--cvec-enabled off ") != std::wstring::npos);
     CHECK(joined.find(L"--cvec-path") == std::wstring::npos);
     CHECK(joined.find(L"--cvec-preset") == std::wstring::npos);
+
+    // When user explicitly enables 5120d CVec on ArcHitecture-X, build_server_argv emits --cvec-enabled on & --cvec-path.
+    LauncherConfig cv_on_cfg = cfg;
+    cv_on_cfg.cvec_enabled = true;
+    cv_on_cfg.cvec_use_preset = false;
+    cv_on_cfg.cvec_path = "models/control_vectors/ds41-selfcalib-over_refusal.gguf";
+    cv_on_cfg.cvec_layer_start = 4;
+    cv_on_cfg.cvec_layer_end = 36;
+    const auto argv_on = build_server_argv(L"python.exe", L"own/serve/server.py", saved.wstring(), cv_on_cfg);
+    std::wstring joined_on;
+    for (const auto& a : argv_on) joined_on += a + L" ";
+    CHECK(joined_on.find(L"--cvec-enabled on ") != std::wstring::npos);
+    CHECK(joined_on.find(L"--cvec-path") != std::wstring::npos);
+    CHECK(joined_on.find(L"ds41-selfcalib-over_refusal.gguf") != std::wstring::npos);
 }
 
 void test_pack_classification_and_binary_resolution(const fs::path& root) {
@@ -217,11 +232,13 @@ void test_pack_classification_and_binary_resolution(const fs::path& root) {
     CHECK(resolve_engine_exe_for_pack(phantom, xcfg_nodisk, root / L"empty").filename() == L"architec-ds4.exe");
     CHECK(resolve_vision_exe_for_pack(phantom_vis, xcfg_nodisk, root / L"empty").filename() == L"architec-ds4-vision.exe");
 
-    // 5. Control Vector ineligibility for ArcHitecture-X
+    // 5. v1.13.0 Control Vector 5120d support for ArcHitecture-X (default OFF, eligible=true)
     const VerifiedCvecPreset cvp = detect_verified_cvec_preset(xcfg, root);
-    CHECK(cvp.kind == VerifiedModelKind::UnsupportedDeepSeek41);
-    CHECK(cvp.eligible == false);
+    CHECK(cvp.kind == VerifiedModelKind::VerifiedDeepSeek41Normal);
+    CHECK(cvp.eligible == true);
     CHECK(cvp.expected_dim == 5120);
+    CHECK(cvp.layer_start == 4);
+    CHECK(cvp.layer_end == 36);
 }
 
 void test_sync_companions_and_ds4_assets(const fs::path& root) {
@@ -269,8 +286,8 @@ void test_sync_companions_and_ds4_assets(const fs::path& root) {
     CHECK(cfg.model_name == "architec-x-deepseek41");
     CHECK(cfg.protocol == "deepseek41");
     CHECK(cfg.keepwarm_s == 0.0);
+    // Switching from Qwen3.8 to DeepSeek-V4.1 resets cvec_enabled to default OFF so stale 2560d vectors are never loaded on 5120d.
     CHECK(cfg.cvec_enabled == false);
-    CHECK(cfg.cvec_use_preset == false);
     CHECK(cfg.loop_mode == "off");
     CHECK(cfg.loop_adapter.empty());
     CHECK(fs::path(utf8_to_wide(cfg.vision_mmproj)).filename() == L"mmproj-Q8_0.gguf");
@@ -447,6 +464,342 @@ void test_xt6_p320_priority_and_strp_init_fix(const fs::path& root) {
     CHECK(cfg.expert_profile_cleared == true);
 }
 
+void write_minimal_cvec_gguf(const fs::path& out_path, uint64_t dim, int layer_lo, int layer_hi) {
+    std::error_code ec;
+    if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path(), ec);
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    auto w32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+    auto w64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+    auto wstr = [&](const std::string& s) {
+        w64(s.size());
+        ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+    };
+    const uint64_t n_tensors = static_cast<uint64_t>(layer_hi - layer_lo + 1);
+    ofs.write("GGUF", 4);
+    w32(3);          // version
+    w64(n_tensors);  // tensor_count
+    w64(0);          // kv_count
+    uint64_t offset = 0;
+    for (int l = layer_lo; l <= layer_hi; ++l) {
+        wstr("direction." + std::to_string(l));
+        w32(1);      // n_dims
+        w64(dim);    // ne[0]
+        w32(0);      // GGML_TYPE_F32
+        w64(offset);
+        offset += dim * 4;
+    }
+    const std::streampos pos = ofs.tellp();
+    const size_t pad = (32 - (static_cast<size_t>(pos) % 32)) % 32;
+    std::vector<char> zeros(pad, 0);
+    if (!zeros.empty()) ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    std::vector<float> vec(static_cast<size_t>(dim), 0.0f);
+    vec[0] = 1.0f;
+    for (int l = layer_lo; l <= layer_hi; ++l) {
+        ofs.write(reinterpret_cast<const char*>(vec.data()), static_cast<std::streamsize>(vec.size() * sizeof(float)));
+    }
+}
+
+void test_v1130_factory_and_personal_profiles(const fs::path& root) {
+    const fs::path work = root / L"v1130_profiles";
+    const fs::path bin_dir = work / L"bin";
+    write_text(bin_dir / L"architec.exe", "MZ");
+    write_text(bin_dir / L"architec-q4.exe", "MZ");
+    write_text(bin_dir / L"architec-ds4.exe", "MZ");
+    write_text(bin_dir / L"architec-vision.exe", "MZ");
+    write_text(bin_dir / L"architec-ds4-vision.exe", "MZ");
+
+    // 1. Expand all 5 read-only factory profiles (X/H/N/L/S)
+    LauncherConfig cfg;
+    apply_factory_profile(FactoryProfileKind::H, cfg, work);
+    CHECK(cfg.factory_profile == FactoryProfileKind::H);
+    CHECK(cfg.model_name == "architec-ud-iq4-xs");
+    CHECK(cfg.max_context == 262144);
+    CHECK(cfg.cvec_layer_start == 4 && cfg.cvec_layer_end == 44);
+
+    apply_factory_profile(FactoryProfileKind::N, cfg, work);
+    CHECK(cfg.factory_profile == FactoryProfileKind::N);
+    CHECK(cfg.model_name == "architec-iq3-s");
+    CHECK(cfg.max_context == 262144);
+
+    apply_factory_profile(FactoryProfileKind::L, cfg, work);
+    CHECK(cfg.factory_profile == FactoryProfileKind::L);
+    CHECK(cfg.max_context == 131072);
+
+    apply_factory_profile(FactoryProfileKind::S, cfg, work);
+    CHECK(cfg.factory_profile == FactoryProfileKind::S);
+    CHECK(cfg.max_context == 65536);
+
+    apply_factory_profile(FactoryProfileKind::X, cfg, work);
+    CHECK(cfg.factory_profile == FactoryProfileKind::X);
+    CHECK(cfg.protocol == "deepseek41");
+    CHECK(cfg.keepwarm_s == 0.0);
+    CHECK(cfg.ds4_speed_mode == Ds4SpeedMode::Lossless);
+
+    // 2. Personal profile save / overwrite / delete + factory & prod protection
+    std::string err;
+    fs::path saved_p;
+    CHECK(!save_personal_profile(work, "X", cfg, true, &saved_p, &err));
+    CHECK(!save_personal_profile(work, "H", cfg, true, &saved_p, &err));
+    CHECK(!save_personal_profile(work, "prod-architec-v1120", cfg, true, &saved_p, &err));
+    CHECK(!save_personal_profile(work, "../escape", cfg, true, &saved_p, &err));
+
+    CHECK(save_personal_profile(work, "my_daily_x", cfg, false, &saved_p, &err));
+    CHECK(fs::is_regular_file(saved_p));
+    CHECK(is_personal_profile_path(work, saved_p));
+    // Duplicate rejected when allow_overwrite=false
+    CHECK(!save_personal_profile(work, "my_daily_x", cfg, false, nullptr, &err));
+    // Overwrite personal profile succeeds
+    cfg.max_context = 131072;
+    CHECK(overwrite_personal_profile(work, saved_p, cfg, &err));
+    LauncherConfig loaded;
+    CHECK(load_config_file(saved_p, loaded, &err));
+    CHECK(loaded.max_context == 131072);
+
+    // Overwrite & delete of protected prod profile must fail
+    const fs::path prod_p = work / L"config" / L"prod-architec-v1120.json";
+    write_text(prod_p, "{}\n");
+    CHECK(is_protected_factory_or_prod_path(prod_p));
+    CHECK(!overwrite_personal_profile(work, prod_p, cfg, &err));
+    CHECK(!delete_personal_profile(work, prod_p, &err));
+    CHECK(fs::is_regular_file(prod_p));
+
+    // Delete personal profile succeeds
+    const auto list_before = discover_personal_profiles(work);
+    CHECK(list_before.size() == 1);
+    CHECK(delete_personal_profile(work, saved_p, &err));
+    CHECK(!fs::exists(saved_p));
+}
+
+void test_v1130_speed_modes_temp_and_reasoning(const fs::path& root) {
+    const fs::path work = root / L"v1130_speed_temp";
+    LauncherConfig cfg;
+    cfg.exe = "bin/architec-ds4.exe";
+    cfg.protocol = "deepseek41";
+    cfg.pack_dir = "C:/models/pack_iq1s_p320";
+    cfg.pack_flag_uses_pack_dir = true;
+    cfg.keepwarm_s = 0.0;
+    cfg.has_ds4_speed_mode = true;
+
+    struct SpeedCase {
+        Ds4SpeedMode mode;
+        const char* exp_used;
+        const char* exp_dyn;
+        const char* exp_cm;
+    };
+    const SpeedCase scases[] = {
+        {Ds4SpeedMode::Lossless, "6", "0", "1.0"},
+        {Ds4SpeedMode::SmartHybrid, "6", "1", "0.85"},
+        {Ds4SpeedMode::Turbo20Plus, "5", "1", ""},
+        {Ds4SpeedMode::MaxSpeed, "4", "1", ""},
+    };
+    for (const auto& sc : scases) {
+        cfg.ds4_speed_mode = sc.mode;
+        JsonValue j = apply_config_to_json(cfg);
+        const JsonValue* args = j.find("args");
+        CHECK(args && args->is_array());
+        if (args) {
+            CHECK(get_arg_flag(*args, "--expert-used") == sc.exp_used);
+            CHECK(get_arg_flag(*args, "--l1-dynamic-promote") == sc.exp_dyn);
+            if (sc.exp_cm[0] != '\0') CHECK(get_arg_flag(*args, "--expert-cum-mass") == sc.exp_cm);
+            bool has_flags = false;
+            CHECK(infer_ds4_speed_mode_from_args(*args, has_flags) == sc.mode);
+            CHECK(has_flags);
+        }
+    }
+
+    // Temperature + Reasoning budget + Thinking OFF JSON round-trip & argv
+    cfg.has_default_temperature = true;
+    cfg.default_temperature = 0.6;
+    cfg.reasoning_budget_tokens = 4096;
+    cfg.default_enable_thinking_off = false;
+    const fs::path p1 = work / L"temp_budget.json";
+    std::string err;
+    CHECK(save_config_file(p1, cfg, &err));
+    LauncherConfig rt1;
+    CHECK(load_config_file(p1, rt1, &err));
+    CHECK(rt1.has_default_temperature == true);
+    CHECK(rt1.default_temperature > 0.59 && rt1.default_temperature < 0.61);
+    CHECK(rt1.reasoning_budget_tokens == 4096);
+    CHECK(rt1.default_enable_thinking_off == false);
+
+    auto argv1 = build_server_argv(L"python.exe", L"own/serve/server.py", p1.wstring(), rt1);
+    std::wstring j1;
+    for (const auto& a : argv1) j1 += a + L" ";
+    CHECK(j1.find(L"--default-temperature 0.6 ") != std::wstring::npos);
+    CHECK(j1.find(L"--reasoning-budget-tokens 4096 ") != std::wstring::npos);
+
+    // Thinking OFF mode
+    cfg.has_default_temperature = false;
+    cfg.reasoning_budget_tokens = 0;
+    cfg.default_enable_thinking_off = true;
+    const fs::path p2 = work / L"think_off.json";
+    CHECK(save_config_file(p2, cfg, &err));
+    LauncherConfig rt2;
+    CHECK(load_config_file(p2, rt2, &err));
+    CHECK(rt2.has_default_temperature == false);
+    CHECK(rt2.default_enable_thinking_off == true);
+    auto argv2 = build_server_argv(L"python.exe", L"own/serve/server.py", p2.wstring(), rt2);
+    std::wstring j2;
+    for (const auto& a : argv2) j2 += a + L" ";
+    CHECK(j2.find(L"--default-enable-thinking off ") != std::wstring::npos);
+    CHECK(j2.find(L"--default-temperature") == std::wstring::npos);
+
+    // Out-of-range temperature rejected by validate_launcher_config
+    LauncherConfig bad_t = cfg;
+    bad_t.has_default_temperature = true;
+    bad_t.default_temperature = 3.5;
+    CHECK(!validate_launcher_config(bad_t, false).empty());
+}
+
+void test_v1130_hw_diagnosis_and_ds4_guide(const fs::path& root) {
+    const fs::path work = root / L"v1130_hw";
+    LauncherConfig xcfg;
+    xcfg.protocol = "deepseek41";
+    xcfg.pack_dir = "C:/models/pack_iq1s_p320";
+    xcfg.mirror_experts = "D:/models/experts.bin";
+    xcfg.max_context = 262144;
+
+    auto make_drive = [](const char* root_p, double free_g, double tot_g, int dev_no, const char* bus, bool nvme, bool slow) {
+        StorageDriveInfo s{};
+        s.root_path = root_p;
+        s.free_gib = free_g;
+        s.total_gib = tot_g;
+        s.device_number = dev_no;
+        s.bus_type = bus;
+        s.is_nvme = nvme;
+        s.is_sata_or_usb = slow;
+        s.valid = true;
+        return s;
+    };
+
+    // 1. 32 GB RAM host selecting X -> critical warning + recommends L
+    HardwareSnapshot hw32{};
+    hw32.cpu_isa = "AVX2";
+    hw32.ram = RamStatus{32ull * kGiB, 48ull * kGiB, 20ull * kGiB};
+    hw32.gpu.detected_via_dxgi = true;
+    hw32.gpu.adapter_name = "Intel(R) Arc(TM) Pro B70 Graphics";
+    hw32.gpu.dedicated_vram_gib = 32.0;
+    hw32.gpu.is_igpu_uma = false;
+    hw32.primary_drive = make_drive("C:\\", 400.0, 2000.0, 0, "NVMe", true, false);
+    hw32.mirror_drive = make_drive("D:\\", 400.0, 2000.0, 0, "NVMe", true, false);  // SAME physical disk #0!
+    const HardwareDiagnosis d32 = evaluate_hardware_diagnosis(hw32, xcfg, FactoryProfileKind::X);
+    CHECK(d32.severity == "critical");
+    CHECK(d32.recommended_profile == FactoryProfileKind::L);
+    CHECK(d32.same_physical_disk_for_mirror == true);
+    CHECK(!d32.warnings.empty());
+
+    // 2. SATA drive warning on X (even with 64GB RAM & 32GB VRAM)
+    HardwareSnapshot hw_sata{};
+    hw_sata.cpu_isa = "AVX-512";
+    hw_sata.ram = RamStatus{64ull * kGiB, 112ull * kGiB, 48ull * kGiB};
+    hw_sata.gpu.detected_via_dxgi = true;
+    hw_sata.gpu.adapter_name = "Intel(R) Arc(TM) Pro B70 Graphics";
+    hw_sata.gpu.dedicated_vram_gib = 32.0;
+    hw_sata.primary_drive = make_drive("C:\\", 500.0, 2000.0, 0, "NVMe", true, false);
+    hw_sata.mirror_drive = make_drive("E:\\", 500.0, 2000.0, 1, "SATA", false, true);
+    const HardwareDiagnosis dsata = evaluate_hardware_diagnosis(hw_sata, xcfg, FactoryProfileKind::X);
+    CHECK(dsata.severity == "warning" || dsata.severity == "critical");
+    CHECK(dsata.same_physical_disk_for_mirror == false);
+
+    // 3. Ideal Dual-NVMe 64GB + 32GB B70 -> ok
+    HardwareSnapshot hw_ok = hw_sata;
+    hw_ok.mirror_drive = make_drive("X:\\", 600.0, 2000.0, 1, "NVMe", true, false);
+    const HardwareDiagnosis dok = evaluate_hardware_diagnosis(hw_ok, xcfg, FactoryProfileKind::X);
+    CHECK(dok.severity == "ok");
+    CHECK(dok.recommended_profile == FactoryProfileKind::X);
+    const fs::path diag_json = work / L"hardware-diagnosis.json";
+    CHECK(write_hardware_diagnosis_json(diag_json, dok));
+    CHECK(fs::is_regular_file(diag_json));
+
+    // 4. iGPU UMA selecting H -> critical + recommends S
+    HardwareSnapshot hw_uma{};
+    hw_uma.cpu_isa = "AVX2";
+    hw_uma.ram = RamStatus{32ull * kGiB, 64ull * kGiB, 20ull * kGiB};
+    hw_uma.gpu.detected_via_dxgi = true;
+    hw_uma.gpu.adapter_name = "Intel(R) Arc(TM) 140V GPU";
+    hw_uma.gpu.dedicated_vram_gib = 0.5;
+    hw_uma.gpu.is_igpu_uma = true;
+    LauncherConfig hcfg;
+    hcfg.model_name = "architec-ud-iq4-xs";
+    hcfg.max_context = 262144;
+    const HardwareDiagnosis duma = evaluate_hardware_diagnosis(hw_uma, hcfg, FactoryProfileKind::H);
+    CHECK(duma.severity == "critical");
+    CHECK(duma.recommended_profile == FactoryProfileKind::S);
+
+    // 5. 4-step ArcHitecture-X Setup Guide traffic-light verification (Green when all assets & byte parity match)
+    const fs::path p320 = work / L"pack_iq1s_p320";
+    write_dummy_pack(p320, "DeepSeek-V4.1-Flash-1214-IQ1_S-00001-of-00006.gguf", "deepseek41");
+    write_text(p320 / L"experts.bin", "EXPERTS_SAME_SIZE");
+    write_text(p320 / L"tokenizer" / L"tokenizer.json", "{}");
+    write_text(p320 / L"mmproj-Q8_0.gguf", "GGUF");
+    const fs::path mir = work / L"mirror" / L"experts.bin";
+    const fs::path eng = work / L"mirror" / L"engram_mxfp8.bin";
+    const fs::path dsp = work / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf";
+    write_text(mir, "EXPERTS_SAME_SIZE");
+    write_text(eng, "ENGRAM");
+    write_text(dsp, "DSPARK");
+    const fs::path vis_bin = work / L"bin" / L"architec-ds4-vision.exe";
+    write_text(vis_bin, "MZ");
+    LauncherConfig gcfg = xcfg;
+    gcfg.pack_dir = wide_to_utf8(p320.wstring());
+    gcfg.mirror_experts = wide_to_utf8(mir.wstring());
+    gcfg.engram_gguf = wide_to_utf8(eng.wstring());
+    gcfg.dspark_gguf = wide_to_utf8(dsp.wstring());
+    gcfg.vision_mmproj = wide_to_utf8((p320 / L"mmproj-Q8_0.gguf").wstring());
+    gcfg.vision_exe = wide_to_utf8(vis_bin.wstring());
+    const Ds4SetupGuideReport rep_green = evaluate_ds4_setup_guide(gcfg, work, hw_ok);
+    CHECK(rep_green.overall == TrafficLight::Green);
+    CHECK(rep_green.steps[0].light == TrafficLight::Green);
+    CHECK(rep_green.steps[1].light == TrafficLight::Green);
+    CHECK(rep_green.steps[2].light == TrafficLight::Green);
+    CHECK(rep_green.steps[3].light == TrafficLight::Green);
+
+    // Mirror byte mismatch -> Step 2 Red
+    write_text(mir, "DIFF_SIZE");
+    const Ds4SetupGuideReport rep_bad_mir = evaluate_ds4_setup_guide(gcfg, work, hw_ok);
+    CHECK(rep_bad_mir.steps[1].light == TrafficLight::Red);
+    CHECK(rep_bad_mir.overall == TrafficLight::Red);
+}
+
+void test_v1130_ds4_5120d_cvec_validation_and_calib_argv(const fs::path& root) {
+    const fs::path work = root / L"v1130_cvec5120";
+    const fs::path p320 = work / L"pack_iq1s_p320";
+    write_dummy_pack(p320, "DeepSeek-V4.1-Flash-1214-IQ1_S-00001-of-00006.gguf", "deepseek41");
+
+    const fs::path good_5120 = work / L"cvec_5120.gguf";
+    const fs::path bad_2560 = work / L"cvec_2560.gguf";
+    write_minimal_cvec_gguf(good_5120, 5120, 4, 36);
+    write_minimal_cvec_gguf(bad_2560, 2560, 4, 36);
+
+    LauncherConfig xcfg;
+    xcfg.pack_dir = wide_to_utf8(p320.wstring());
+    xcfg.protocol = "deepseek41";
+    xcfg.cvec_enabled = true;
+    xcfg.cvec_use_preset = false;
+    xcfg.cvec_layer_start = 4;
+    xcfg.cvec_layer_end = 36;
+    xcfg.cvec_path = wide_to_utf8(good_5120.wstring());
+    std::string verr;
+    CHECK(validate_cvec_gguf_for_pack(xcfg, work, &verr));
+
+    xcfg.cvec_path = wide_to_utf8(bad_2560.wstring());
+    CHECK(!validate_cvec_gguf_for_pack(xcfg, work, &verr));
+
+    CvecCalibParams cp;
+    cp.python_exe = L"python.exe";
+    cp.script_path = work / L"tools" / L"calibrate_cvec.py";
+    cp.engine_exe = work / L"bin" / L"architec-ds4.exe";
+    cp.root_dir = work;
+    cp.cfg = xcfg;
+    cp.preset = "over_refusal";
+    cp.output_gguf = work / L"models" / L"control_vectors" / L"deepseek41-5120d-selfcalib-over_refusal.gguf";
+    const auto argv = build_cvec_calibrate_argv(cp);
+    std::wstring joined;
+    for (const auto& a : argv) joined += a + L" ";
+    CHECK(joined.find(L"--preset over_refusal") != std::wstring::npos);
+    CHECK(joined.find(L"architec-ds4.exe") != std::wstring::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -456,6 +809,10 @@ int main() {
     test_sync_companions_and_ds4_assets(tmp);
     test_existing_five_profiles_non_regression(tmp);
     test_xt6_p320_priority_and_strp_init_fix(tmp);
+    test_v1130_factory_and_personal_profiles(tmp);
+    test_v1130_speed_modes_temp_and_reasoning(tmp);
+    test_v1130_hw_diagnosis_and_ds4_guide(tmp);
+    test_v1130_ds4_5120d_cvec_validation_and_calib_argv(tmp);
     std::error_code ec;
     fs::remove_all(tmp, ec);
     std::printf("[archi_ds4_launcher_test] PASS=%d FAIL=%d\n", g_pass, g_fail);

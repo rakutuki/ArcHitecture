@@ -1099,6 +1099,88 @@ int run_sycl_selftest() {
             std::fprintf(stderr, "[ds4-selftest] [PASS] Track 4 Adaptive Top-K / cum_mass filter & exact weight renorm\n");
         }
 
+        // Test 19: v1.13.0 DeepSeek-V4.1 5120d mHC 4-stream ControlVector (project Rank-2 & add) SYCL vs CPU parity
+        {
+            const uint32_t T = 3u, HC = 4u, D = 5120u;
+            std::vector<float> H0((size_t) T * HC * D), v1(D), v2(D);
+            for (size_t i = 0; i < H0.size(); ++i) H0[i] = std::sin((float) i * 0.013f) * 0.7f;
+            double n1 = 0.0, n2 = 0.0;
+            for (uint32_t d = 0; d < D; ++d) {
+                v1[d] = std::cos((float) d * 0.017f);
+                n1 += (double) v1[d] * (double) v1[d];
+            }
+            n1 = std::sqrt(n1);
+            for (uint32_t d = 0; d < D; ++d) v1[d] = (float) ((double) v1[d] / n1);
+            double dot12 = 0.0;
+            for (uint32_t d = 0; d < D; ++d) {
+                v2[d] = std::sin((float) d * 0.029f + 0.3f);
+                dot12 += (double) v2[d] * (double) v1[d];
+            }
+            for (uint32_t d = 0; d < D; ++d) {
+                v2[d] -= (float) (dot12 * (double) v1[d]);
+                n2 += (double) v2[d] * (double) v2[d];
+            }
+            n2 = std::sqrt(n2);
+            for (uint32_t d = 0; d < D; ++d) v2[d] = (float) ((double) v2[d] / n2);
+
+            archi_own::ds4_cvec::Ds4CvecHostData host{};
+            host.loaded = true;
+            host.mode = 0;  // project
+            host.first_layer = 0;
+            host.last_layer = 0;
+            host.n_layers = 1u;
+            host.n_embd = D;
+            host.rank = 2;
+            host.dir1 = v1;
+            host.s1 = {1.0f};
+            host.dir2 = v2;
+            host.s2 = {0.8f};
+
+            archi_own::ds4_sycl::Ds4CvecDeviceState st{};
+            std::string cerr;
+            if (!st.upload(q, host, cerr)) {
+                std::fprintf(stderr, "FAIL: Ds4CvecDeviceState::upload: %s\n", cerr.c_str());
+                return 1;
+            }
+            float* d_H = sycl::malloc_device<float>(H0.size(), q);
+            q.memcpy(d_H, H0.data(), H0.size() * sizeof(float));
+            archi_own::ds4_sycl::launch_ds4_mhc4_cvec_apply(q, d_H, 0u, T, HC, D, st, 1.0f, 1.0f);
+            std::vector<float> H_gpu(H0.size());
+            q.memcpy(H_gpu.data(), d_H, H0.size() * sizeof(float)).wait();
+
+            std::vector<float> H_cpu = H0;
+            archi_own::ds4_cvec::apply_mhc4_cvec_cpu(H_cpu.data(), T, HC, D, 0,
+                                                     v1.data(), 1.0f, 1.0f, v2.data(), 0.8f, 1.0f);
+            const auto mc = archi_own::ds4_gold::compare_f32_vectors(H_cpu.data(), H_gpu.data(), H0.size());
+
+            // Verify 4-stream mean orthogonality (<h_bar', v1> == 0) and exact uniform delta across all 4 streams!
+            double max_ortho = 0.0, max_stream_diff = 0.0;
+            for (uint32_t t = 0; t < T; ++t) {
+                double d_dot = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    const double d0 = (double) H_gpu[((size_t) t * HC + 0u) * D + d] - (double) H0[((size_t) t * HC + 0u) * D + d];
+                    double mean_after = 0.0;
+                    for (uint32_t s = 0; s < HC; ++s) {
+                        const double v_after = (double) H_gpu[((size_t) t * HC + s) * D + d];
+                        const double ds = v_after - (double) H0[((size_t) t * HC + s) * D + d];
+                        max_stream_diff = (std::max)(max_stream_diff, std::fabs(ds - d0));
+                        mean_after += v_after;
+                    }
+                    d_dot += (mean_after * 0.25) * (double) v1[d];
+                }
+                max_ortho = (std::max)(max_ortho, std::fabs(d_dot));
+            }
+            sycl::free(d_H, q);
+            st.release(q);
+            if (mc.max_abs > 1e-5 || max_ortho > 1e-4 || max_stream_diff > 1e-6) {
+                std::fprintf(stderr, "FAIL: Ds4Mhc4CvecKernel parity=%.2e ortho=%.2e sdiff=%.2e\n",
+                             mc.max_abs, max_ortho, max_stream_diff);
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] 5120d mHC 4-stream ControlVector (max_abs=%.2e, ortho=%.2e, uniform_delta=%.2e)\n",
+                         mc.max_abs, max_ortho, max_stream_diff);
+        }
+
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
@@ -1246,7 +1328,8 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
     info.mtp_max = (use_dspark && eng.has_dspark()) ? (int) ecfg.dspark_draft_max : 0;
     info.lookup = 0;
     info.vram_free_mib = (long long) eng.query_vram_free_mib();
-    info.cvec = "off";
+    const std::string cvec_sum = eng.cvec_info_summary();
+    info.cvec = cvec_sum.c_str();
     info.arena_mib = (long long)(st.l2_committed_bytes / (1024ull * 1024ull));
     info.pool_workers = ecfg.cpu_threads > 0 ? ecfg.cpu_threads : 0;
     info.pcie_frac = ecfg.enable_pcie_split ? ecfg.l2_gpu_split_ratio : 0.0;
@@ -1256,10 +1339,10 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
     info.batch_slots = 1;
     info.rt_ctl = 1;
     info.bias_def = 1;
-    info.cvec_loaded = 0;
+    info.cvec_loaded = eng.has_cvec() ? 1 : 0;
     info.experts_ram = "ro_map";
     info.igc_workaround = "none";
-    info.engine = "architec-ds4-1.12.0";
+    info.engine = "architec-ds4-1.13.0";
     std::fputs(format_info(info).c_str(), stdout);
     std::fputs(format_ready((int64_t) ecfg.max_ctx).c_str(), stdout);
     std::fflush(stdout);
@@ -1311,7 +1394,8 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
         if (line == "RESET") {
             eng.reset_kv_state();
             eng.clear_turn_checkpoints();
-            std::fputs("OK reset\n", stdout);
+            const uint32_t restored = eng.restore_initial_l1_core();
+            std::printf("OK reset restored_l1=%u\n", restored);
             std::fflush(stdout);
             continue;
         }
@@ -1541,6 +1625,11 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             if (!serr.empty()) {
                 std::fprintf(stderr, "[architec-ds4 --serve] sampler warning: %s\n", serr.c_str());
             }
+            if (eng.has_cvec()) {
+                const bool cv_on = (spec.base.cvec != 0);
+                const float cv_s1 = spec.base.cvec_scale_set ? spec.base.cvec_scale : 1.0f;
+                eng.set_request_cvec(cv_on, cv_s1, spec.base.cvec_scale2_set, spec.base.cvec_scale2);
+            }
             const uint32_t max_new = (gh.max_new > 0) ? (uint32_t) std::min<long long>(gh.max_new, ecfg.max_ctx) : 0u;
             archi_ds4::Ds4Engine::ServeGenResult res;
             std::string gerr;
@@ -1625,6 +1714,11 @@ int main(int argc, char** argv) {
     std::string suite_gold_dir;
     std::string suite_out_dir;
     std::string out_json;
+    std::string cvec_tap_in;
+    std::string cvec_tap_out;
+    std::string tokens_file_path;
+    uint32_t cli_max_new = 32u;
+    bool cli_greedy = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1637,7 +1731,38 @@ int main(int argc, char** argv) {
         else if (a == "--vision") { /* accepted for own/serve compatibility */ }
         else if (a == "--pack-dir" || a == "--pack") cfg.pack_dir = need(a.c_str());
         else if (a == "--mirror-experts") cfg.mirror_experts_path = need("--mirror-experts");
-        else if (a == "--engram-gguf") cfg.engram_gguf_path = need("--engram-gguf");
+        else if (a == "--engram-gguf" || a == "--engram") cfg.engram_gguf_path = need(a.c_str());
+        else if (a == "--control-vector") {
+            cfg.cvec_opts.files.push_back(archi_own::ds4_cvec::Ds4CvecFileSpec{need("--control-vector"), 1.0f});
+        } else if (a == "--control-vector-scaled") {
+            archi_own::ds4_cvec::Ds4CvecFileSpec sp{};
+            std::string perr;
+            if (!archi_own::ds4_cvec::parse_cvec_scaled_arg(need("--control-vector-scaled"), sp, perr)) {
+                std::fprintf(stderr, "%s\n", perr.c_str());
+                return 2;
+            }
+            cfg.cvec_opts.files.push_back(std::move(sp));
+        } else if (a == "--control-vector-layer-range") {
+            cfg.cvec_opts.layer_start = std::atoi(need("--control-vector-layer-range").c_str());
+            cfg.cvec_opts.layer_end = std::atoi(need("--control-vector-layer-range").c_str());
+        } else if (a == "--cvec-mode") {
+            const std::string m = need("--cvec-mode");
+            cfg.cvec_opts.mode = (m == "add" || m == "1") ? 1 : 0;
+        } else if (a == "--cvec-dir") {
+            cfg.cvec_opts.dir = need("--cvec-dir");
+        } else if (a == "--cvec-scale2") {
+            cfg.cvec_opts.scale2 = (float) std::atof(need("--cvec-scale2").c_str());
+            cfg.cvec_opts.scale2_set = true;
+        } else if (a == "--cvec-tap-in") cvec_tap_in = need("--cvec-tap-in");
+        else if (a == "--cvec-tap-out") cvec_tap_out = need("--cvec-tap-out");
+        else if (a == "--tokens-file") tokens_file_path = need("--tokens-file");
+        else if (a == "--max-new") cli_max_new = (uint32_t) (std::max)(1, std::atoi(need("--max-new").c_str()));
+        else if (a == "--greedy") cli_greedy = true;
+        else if (a == "--vram-reserve-mib") cfg.vram_reserve_gb = std::atof(need("--vram-reserve-mib").c_str()) / 1024.0;
+        else if (a == "--prefill") cfg.prefill_chunk = (uint32_t) (std::max)(1, std::atoi(need("--prefill").c_str()));
+        else if (a == "--batch" || a == "--mtp" || a == "--spec" || a == "--expert-cache" || a == "--pcie-frac") {
+            (void) need(a.c_str());  // accepted for tools/calibrate_cvec.py CLI compatibility
+        }
         else if (a == "--expert-profile") cfg.expert_profile_path = need("--expert-profile");
         else if (a == "--expert-profile-save") expert_profile_save = need("--expert-profile-save");
         else if (a == "--dump-router-stats") dump_router_stats_path = need("--dump-router-stats");
@@ -1707,7 +1832,7 @@ int main(int argc, char** argv) {
         else if (a == "--suite-out-dir") suite_out_dir = need("--suite-out-dir");
         else if (a == "--out-json") out_json = need("--out-json");
         else if (a == "--version") {
-            std::printf("architec-ds4-1.12.0 (ArcHitecture-X 3-Tier Serve+VL+DSpark)\n");
+            std::printf("architec-ds4-1.13.0 (ArcHitecture-X 3-Tier Serve+VL+DSpark+CVec5120d)\n");
             return 0;
         } else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
@@ -1776,6 +1901,43 @@ int main(int argc, char** argv) {
     if (serve_mode) {
         const bool use_dspark = eng.has_dspark() && !force_no_dspark;
         return run_ds4_serve_loop(eng, use_dspark, image_token_id, dump_router_stats_path);
+    }
+
+    if (!cvec_tap_in.empty() || !cvec_tap_out.empty()) {
+        if (cvec_tap_in.empty() || cvec_tap_out.empty()) {
+            std::fprintf(stderr, "architec cvec-tap: --cvec-tap-in and --cvec-tap-out must both be set\n");
+            return 2;
+        }
+        if (!eng.run_cvec_tap_batch(cvec_tap_in, cvec_tap_out, err)) {
+            std::fprintf(stderr, "architec cvec-tap: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+
+    if (!tokens_file_path.empty()) {
+        (void) cli_greedy;
+        std::ifstream tf(tokens_file_path);
+        if (!tf) {
+            std::fprintf(stderr, "[architec-ds4] ERROR cannot open tokens-file: %s\n", tokens_file_path.c_str());
+            return 1;
+        }
+        std::string body((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+        std::vector<int32_t> ptoks;
+        if (!archi_own::serve_proto::parse_token_ids(body, ptoks, err)) {
+            std::fprintf(stderr, "[architec-ds4] ERROR tokens-file parse: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<int32_t> gen;
+        if (!eng.run_tokens_generate(ptoks, cli_max_new, gen, err)) {
+            std::fprintf(stderr, "[architec-ds4] ERROR tokens-file generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("output  :");
+        for (int32_t tid : gen) std::printf(" %d", tid);
+        std::printf("\n");
+        std::fflush(stdout);
+        return 0;
     }
 
     if (!suite_gold_dir.empty()) {

@@ -3,6 +3,30 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.13.0] - 2026-12-18
+
+**`ArcHitecture-X` Turbo & 5120d `mHC` ControlVector Support, Major Win32 GUI Launcher UX Upgrade (2-Tier Factory/Personal Profiles, 4-Tier Speed Mode, Temperature & Reasoning Budget, Hardware Diagnosis & Overspec Warnings, 4-Step `ArcHitecture-X` Setup Assistant), and Deterministic AI Agent PC Optimization Runbook.**
+
+Mainline `engine/` (including `engine/app/launcher_main.cpp` and `engine/app/vision_main.cpp`), `engine_q4/`, `include/`, `include_q4/`, and `own/runtime/eviction_guard_b70.hpp` remain **0-line modified** from `v1.12.0`, preserving byte-identical embedded SYCL SPIR-V images on both `architec.exe` (`92 images / 13,340,924 B`) and `architec-q4.exe` (`96 images / 13,440,028 B`), with `ContractionOff == 0` on `architec-ds4.exe`.
+
+### Added
+- **`ArcHitecture-X` (`DeepSeek-V4.1` 5120d / `mHC` 4-stream) ControlVector steering & offline self-calibration (`own/ds4/runtime/cvec_tap_ds4.hpp`, `own/ds4/kernels/cvec_ds4_b70.hpp`, `engine_ds4/`, `own/serve/control_vector.py`, `tools/calibrate_cvec.py`)**:
+  - Added `"deepseek41-5120d"` (`dim=5120`, `n_layers=40`, `layers=(4, 36)`) to `control_vector.py` and unlocked `ArcHitecture-X` ControlVector steering and one-click self-calibration in the GUI launcher while keeping default strictly OFF.
+  - Implemented `ACVI`/`ACVT v1` residual tap at the CED-unpruned last prompt token (`pos = T - 1`) across all 40 layers, and SYCL `mHC` 4-stream mean projection / uniform 4-stream broadcast steering (`\bar{h}_L = \frac{1}{4}\sum_{s=0}^3 H_{L,s}`) with 0-ULP bypass when inactive and `ContractionOff == 0`.
+- **Win32 GUI Launcher UX overhaul (`own/launcher/launcher_config.hpp`, `own/launcher/env_detector.hpp`, `own/launcher/launcher_ui.hpp`)**:
+  - **2-Tier Profile UI**: 5 read-only factory presets (`X / H / N / L / S`) plus personal profile management (`config/profiles/<name>.json`: save new, overwrite selected, delete) with strict overwrite protection for factory presets and `prod-architec-*.json`.
+  - **4-Tier `ArcHitecture-X` Speed Mode selector**: `Lossless (Top-6)` (engine CLI default), `Smart Hybrid`, `Turbo 20+ (Top-5)`, and `Max Speed (Top-4)`, paired with a lightweight `POST /v1/conv/reset` -> `RESET` hook that restores the initial STRP L1 core when Dynamic L1 is active.
+  - **Default Temperature & Reasoning Budget controls**: GUI + JSON + `own/serve/server.py` wiring for `default_temperature` (auto or `0.0..2.0`), `reasoning_budget_tokens` (`0` unlimited / `1024..16384`), and `default_enable_thinking: false` (Thinking OFF).
+  - **Startup Hardware Scale Diagnosis & Overspec Warnings**: pure Win32 / dynamic DXGI (0 GPU DLL PE imports) + `IOCTL_STORAGE_GET_DEVICE_NUMBER` / `IOCTL_STORAGE_QUERY_PROPERTY` (`NVMe` vs `SATA` / `USB`, distinct physical disk detection), emitted to `logs/hardware-diagnosis.json` with top warning banner and launch confirmation dialog.
+  - **4-Step `ArcHitecture-X` Setup Assistant**: traffic-light status dialog (`Green` / `Yellow` / `Red`) checking primary NVMe pack, distinct-physical-NVMe mirror & byte parity, DSpark + Tokenizer + Vision assets, and RAM / pagefile commit headroom.
+- **Headless PC diagnostics & deterministic AI Agent Optimization Runbook (`tools/diagnose_pc.py`, `docs/AI_AGENT_OPTIMIZATION_MANUAL_JA.md`, `docs/AI_AGENT_OPTIMIZATION_MANUAL_EN.md`)**:
+  - Pure-stdlib CLI `tools/diagnose_pc.py --json --validate-schema` emitting `architec.pc_diagnosis.v1` JSON for autonomous local (`Qwen4` 35B / `Qwen3.8`) and cloud (`Gemini` / `Claude`) agents.
+  - Bilingual deterministic 4-step runbook covering diagnostic JSON capture, numeric threshold if-then profile decision table, smoke-test pass criteria (`vram_free_mib >= 1100`, `ws_bloat_gib <= 0.05`, `error_count == 0`), atomic save to `config/profiles/ai-optimized.json`, and rollback procedure.
+
+### Changed
+- Bumped `ARCHI_CORE_VERSION` to `architec-core-1.13.0` and DS4 engine version to `architec-ds4-1.13.0` (`engine/` and `engine_q4/` sources remain 0-line changed).
+- Added `tools/diagnose_pc.py`, `tools/calibrate_cvec.py`, and `docs/AI_AGENT_OPTIMIZATION_MANUAL_{JA,EN}.md` to `tools/package_release.py` binary release bundle.
+
 ## [1.12.0] - 2026-12-17
 
 **Flagship 3-Tier `ArcHitecture-X` Profile (`DeepSeek-V4.1-Flash-1214` 748B MoE on 64 GB RAM + 32 GB Intel Arc Pro B70 + Dual-NVMe)** and **Built-in Idle VRAM Eviction Guard & Console QuickEdit Freeze Prevention** across all discrete Arc Pro engines.

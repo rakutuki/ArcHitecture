@@ -4,9 +4,7 @@
 
 **English** | [日本語](GUI.ja.md)
 
-`architec-launcher.exe` is a standalone, pure C++20 + Win32 GUI launcher for **ArcHitecture-core** (`MIT` license, 0 external DLLs, 0 GPU DLLs, ~0.9 MiB). It coexists cleanly with `.bat` scripts (`setup.bat`, `build.bat`, `download_model.bat`, `start.bat`) and manages environment checks, offline builds, 5-model downloads, server lifecycle, runtime controls, live logs, and saved conversations from one native Windows window.
-
----
+`architec-launcher.exe` is a standalone, pure C++20 + Win32 GUI launcher for **ArcHitecture-core** (`MIT` license, 0 external DLLs, 0 GPU DLLs, ~0.9 MiB). It coexists cleanly with `.bat` scripts (`setup.bat`, `build.bat`, `download_model.bat`, `start.bat`) and manages startup hardware diagnosis, 2-tier factory/personal profiles, `ArcHitecture-X` 4-tier Speed Mode & 4-step setup wizard, offline builds, model downloads, server lifecycle, runtime controls, live logs, and saved conversations from one native Windows window.
 
 ## 1. Launching the GUI
 
@@ -14,8 +12,6 @@
 - **From source build**: double-click `build\architec-launcher.exe` after running `build.bat`.
 - **Theme toggle**: click the top-right **Light / Dark** toggle button (`☀` / `☾`); Windows dark titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`) follows automatically.
 - **Configuration locking**: while the server is running, building, downloading a model, or running self-calibrated Control Vector generation, settings controls are locked automatically to prevent inconsistent state. Stop or cancel the active task to edit settings.
-
----
 
 ## 2. Tab-by-Tab Guide
 
@@ -30,15 +26,17 @@ The launcher window is organized into four tabs plus a persistent top status / l
 
 ### 2.2 `Main` Tab (`メイン`)
 
-1. **Basic Settings (`基本設定`)**:
-   - **Model (`モデル`)**: choose among all detected model packs (`UD-IQ4_XS`, `GSQ-RCO-IQ3_S`, `Gyro-M-TQ2_0`, `Qwen4-35B-A3B UD-Q4_K_XL`, `Qwen4-35B-A3B UD-IQ4_XS`, and `DeepSeek-V4.1-Flash-1214 [ArcHitecture-X]`). Selecting a model automatically synchronizes the matching engine (`architec.exe` / `architec-q4.exe` / `architec-ds4.exe`), Vision runner (`architec-vision.exe` / `architec-ds4-vision.exe`), Vision `mmproj`, default context length, `keepwarm` (`0` for `ArcHitecture-X` via its built-in eviction guard), and Control Vector preset eligibility (`2560d` / `4..44` for `ArcHitecture-H` & `ArcHitecture-L`; `2048d` / `4..36` for `ArcHitecture-F`, `ArcHitecture-F-loop`, & `ArcHitecture-S`; disabled for `ArcHitecture-X`).
-   - **Bind IP / Port (`Bind IP` / `ポート`)**: default `127.0.0.1` and `8080`. If you bind `0.0.0.0`, configure `ARCHI_API_KEY` before exposing the port beyond localhost.
-   - **Context Length (`コンテキスト長`)**: selectable presets (`65536`, `131072`, `262144`, etc. depending on model and memory profile).
-   - **Memory Profile (`メモリ構成`)**:
-     - `Auto` (default): activates `ArcHitecture-L` (`low-ram-32g`, 128K default) when physical RAM `<= 40 GiB`, or `Standard (64 GB)` otherwise.
-     - `Standard (64 GB)`: full 252K context for Qwen3.8 models.
-     - `ArcHitecture-L (32 GB)`: low-DRAM profile for 32 GB RAM hosts (displays a warning if Windows page file is `< 32 GB`).
-2. **Quick Runtime Controls (`ランタイム制御`)**:
+1. **Startup Hardware Diagnosis Banner**:
+   - Uses pure Win32 and dynamically loaded DXGI (0 GPU DLL PE imports) plus `IOCTL_STORAGE_GET_DEVICE_NUMBER` / `IOCTL_STORAGE_QUERY_PROPERTY` to inspect CPU ISA, dedicated VRAM vs iGPU UMA, physical RAM & OS commit limit, and physical NVMe/SATA/USB storage layout, writing `logs/hardware-diagnosis.json`.
+   - Displays an overspec warning banner and launch confirmation dialog if the selected profile exceeds host RAM/VRAM, uses a slow SATA/USB drive, or places the `ArcHitecture-X` mirror on another partition of the same physical SSD.
+2. **2-Tier Profile & Basic Settings**:
+   - **Factory Profiles (`X / H / N / L / S`, read-only protected)**: expands recommended defaults for `ArcHitecture-X` (DeepSeek-V4.1 748B), `ArcHitecture-H` (Qwen3.8 `UD-IQ4_XS`), `ArcHitecture-N` (Qwen3.8 `GSQ-RCO-IQ3_S`), `ArcHitecture-L` (Qwen3.8 `Gyro-M TQ2_0` 32 GB), or `ArcHitecture-S` (Qwen4-35B-A3B UMA).
+   - **Personal Profiles (`config/profiles/<name>.json`)**: save new personal profiles, overwrite the selected personal profile, or delete personal profiles while factory presets and `prod-architec-*.json` remain strictly protected.
+   - **`ArcHitecture-X` 4-Step Setup Assistant & 4-Tier Speed Mode**: click **`X 4-Step Setup Guide`** for traffic-light verification (primary NVMe pack, separate physical NVMe mirror + byte parity, DSpark/Tokenizer/Vision, RAM/pagefile). Select `Lossless (Top-6)` (default), `Smart Hybrid`, `Turbo 20+ (Top-5)`, or `Max Speed (Top-4)`.
+   - **Model (`モデル`)**: choose among all detected model packs. Selecting a model automatically synchronizes the matching engine (`architec.exe` / `architec-q4.exe` / `architec-ds4.exe`), Vision runner, default context length, `keepwarm` (`0` for `ArcHitecture-X`), and Control Vector dimension/layers (`2560d` / `4..44` for `H` & `L`; `2048d` / `4..36` for `F` / `F-loop` / `S`; `5120d` / `4..36` for `X`, default strictly OFF).
+   - **Bind IP / Port / Context Length / Memory Profile**: configure network binding, context length, and `Auto` / `Standard (64 GB)` / `ArcHitecture-L (32 GB)`.
+   - **Default Temperature & Reasoning Budget**: configure `default_temperature` (auto or `0.0..2.0`) and `reasoning_budget_tokens` (`0: Unlimited`, `1024..16384`, or `Thinking OFF [enable_thinking=false]`).
+3. **Quick Runtime Controls (`ランタイム制御`)**:
    - **Japanese Language Guard (`日本語出力ガード`)**: quick ON/OFF toggle (default OFF on Qwen3.8; `prepare_model.py` enables `auto` + `top_nsigma=1.2` on Qwen4, and toggling ON for Qwen4 in the GUI automatically synchronizes `top_nsigma=1.2` and `relax_consecutive_hits=0`; 0-ULP / 0 overhead when OFF). Mode details (`auto` recommended vs `ja` / `ja-hard`) are configured in the `Advanced` tab.
 3. **Real-Time Log (`リアルタイムログ`)**:
    - Streams `server.py` and engine output in real time.
@@ -85,8 +83,6 @@ The launcher window is organized into four tabs plus a persistent top status / l
 - Queries `GET /v1/conversations` on the running server (physical disk paths remain hidden).
 - Click **`Refresh` (`↻`)** to list saved conversation snapshots (ID, size, timestamp) and **`Delete Selected`** (with confirmation prompt) to call `DELETE /v1/conversations/<id>`.
 
----
-
 ## 3. Launcher Command-Line Flags (Automation & Diagnostics)
 
 `architec-launcher.exe` also supports headless CLI flags for scripting and self-tests:
@@ -104,13 +100,11 @@ The launcher window is organized into four tabs plus a persistent top status / l
 | `--pack`, `--engine`, `--host`, `--port`, `--max-context`, `--memory-profile` | Override launch parameters from CLI |
 | `--lang-guard`, `--cvec-on`, `--cvec-simple`, `--cvec-path`, `--cvec-scale` | Override runtime controls from CLI |
 
----
-
 ## 4. Troubleshooting
 
 - **Port already in use**: the launcher checks TCP port availability before starting and displays a warning if another process occupies `:8080`. Change the port or stop the other server.
 - **32 GB RAM warning (`Page file < 32 GB`)**: when running `ArcHitecture-L` (`Gyro-M`), raise the Windows page file to at least `32 GB` (commit limit `>= 56 GiB`) or switch to `ArcHitecture-F` (`Qwen4-35B-A3B`).
-- **Control Vector rejected**: verify the GGUF vector dimension matches the selected model (`2560` for Qwen3.8, `2048` for Qwen4) and layer range is within `1..47` (Qwen3.8) or `1..39` (Qwen4).
+- **Control Vector rejected**: verify the GGUF vector dimension matches the selected model (`2560` for Qwen3.8, `2048` for Qwen4, `5120` for `ArcHitecture-X` DeepSeek-V4.1) and layer range is within `1..47` (Qwen3.8) or `1..39` (Qwen4 / DeepSeek-V4.1).
 - **Toolchain missing in `Environment & Build`**: install Intel oneAPI Base Toolkit 2026 (`icx`), CMake 3.24+, and Ninja, or use the prebuilt binary ZIP (no build required).
 
 See also: [CLI Guide](CLI.md) | [Build Guide](BUILD.md) | [Benchmarks](BENCHMARKS.md)

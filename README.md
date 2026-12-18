@@ -13,7 +13,7 @@
 ![Bundled DLLs: 0](https://img.shields.io/badge/bundled%20DLLs-0-brightgreen)
 ![Hardware: Intel Arc Xe2 + x86-64-v3/Zen 5](https://img.shields.io/badge/hardware-Intel%20Arc%20Xe2%20%2B%20x86--64--v3%2FZen%205-blue)
 
-**ArcHitecture-core** (`v1.12.0`) is a self-contained local LLM inference engine and native Windows GUI launcher built for **Windows 11 + Intel Arc Xe2 GPUs** (both discrete Arc B / Arc Pro B GPUs and Core Ultra 200V integrated UMA GPUs). It runs completely standalone with zero external libraries or bundled DLLs, serving an OpenAI-compatible local API (`http://127.0.0.1:8080/v1`) with streaming, Tool Calling (including `｜DSML｜` parallel tool calls), multimodal Vision, strict `json_schema` structured outputs, Japanese Language Guard v2, offline one-click Dual-Mode Rank-2 self-calibrated Control Vectors, built-in idle VRAM eviction protection, and the flagship **`ArcHitecture-X`** 748B 3-tier MoE profile.
+**ArcHitecture-core** (`v1.13.0`) is a self-contained local LLM inference engine and native Windows GUI launcher built for **Windows 11 + Intel Arc Xe2 GPUs** (both discrete Arc B / Arc Pro B GPUs and Core Ultra 200V integrated UMA GPUs). It runs completely standalone with zero external libraries or bundled DLLs, serving an OpenAI-compatible local API (`http://127.0.0.1:8080/v1`) with streaming, Tool Calling (including `｜DSML｜` parallel tool calls), multimodal Vision, strict `json_schema` structured outputs, Japanese Language Guard v2, offline one-click self-calibrated Control Vectors (including `5120d` `mHC` 4-stream steering for **`ArcHitecture-X`**), built-in idle VRAM eviction protection, 2-tier factory/personal profile management, startup hardware diagnosis, and a deterministic AI-agent optimization runbook.
 
 ## Key Features
 
@@ -28,12 +28,13 @@ Select the profile that matches your PC and workload (all models can be download
 
 | Profile | Model (`--model`) | Recommended PC (RAM / VRAM) | Best For, Reference Speed & Warm Boot |
 |---|---|---|---|
-| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next` (`ud-iq4-xs` / `iq3-s`) | **64 GB RAM** / 32 GB VRAM | Best Japanese accuracy, reliable Tool Calling, and **252K** long context (**77–82 tok/s**, Warm API Ready **4.4 s**) |
+| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next` (`ud-iq4-xs`) | **64 GB RAM** / 32 GB VRAM | Best Japanese accuracy, reliable Tool Calling, and **252K** long context (**77–82 tok/s**, Warm API Ready **4.4 s**) |
+| **`ArcHitecture-N`** | `Qwen3.8-Flash-Next` (`iq3-s`, Normal) | **64 GB RAM** / 32 GB VRAM | High-speed quality-balanced standard (`GSQ-RCO-IQ3_S`, **252K** context) |
 | **`ArcHitecture-L`** | `Qwen3.8 Gyro-M` (`gyro-m`) | **32 GB RAM** (page file ≥ 32 GB) / 32 GB VRAM | Running Qwen3.8 **128K** context on 32 GB RAM PCs (**74 tok/s**, Warm API Ready **5.6 s**) |
 | **`ArcHitecture-F`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b`) | **32 GB+ RAM** / **10–32 GB VRAM** | Fastest single & parallel throughput (**141 tok/s** solo, **209 tok/s** 4-way; **101 tok/s** on 10 GB sim, Warm API Ready **3.8 s**) |
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` + Loop Adapter | **32 GB+ RAM** / **10–32 GB VRAM** | Deeper multi-pass reasoning for hard math & algorithms (**103 tok/s** solo, 1× KV memory, Warm API Ready **3.8 s**) |
 | **`ArcHitecture-S`** | `Qwen4-35B-A3B` (`qwen4-35b-a3b-iq4-xs`) | **32 GB UMA** (Core Ultra 200V / Arc 140V) | Zero-copy 3-tier UMA laptop inference (**31.2 tok/s** PL2 peak, **21.6 tok/s** PL1 17W sustained, Warm API Ready **7.7 s**, **32K / 64K** ctx, `--ephemeral` 0 B disk mode) |
-| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214` (748B, `architec-x-deepseek41`) | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | Flagship 3-tier 748B MoE (`architec-ds4.exe` + pure-CPU `architec-ds4-vision.exe`, 256K–507K ctx, `｜DSML｜` parallel tools, lossless DSpark drafting, built-in VRAM eviction guard) |
+| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214` (748B, `architec-x-deepseek41`) | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | Flagship 3-tier 748B MoE (`architec-ds4.exe` + `architec-ds4-vision.exe`, `UD-IQ1_S` P320 + MXFP8, 4-tier Speed Mode, `5120d` ControlVector, 4-step setup wizard, built-in VRAM eviction guard) |
 
 ## Quick Start (Windows)
 
@@ -81,6 +82,7 @@ Once running, connect any OpenAI-compatible client to **`http://127.0.0.1:8080/v
 | Build Guide | [Build Guide](docs/BUILD.md) | [ビルド手順](docs/BUILD.ja.md) |
 | Verified Benchmarks | [Benchmarks](docs/BENCHMARKS.md) | [ベンチマーク結果](docs/BENCHMARKS.ja.md) |
 | Architecture & Technical Details | [Architecture](docs/ARCHITECTURE.md) | [アーキテクチャ・技術詳細](docs/ARCHITECTURE.ja.md) |
+| AI Agent PC Optimization Runbook | [AI Agent Manual (EN)](docs/AI_AGENT_OPTIMIZATION_MANUAL_EN.md) | [AI エージェント向け PC 最適化マニュアル](docs/AI_AGENT_OPTIMIZATION_MANUAL_JA.md) |
 
 ## License & Acknowledgments
 

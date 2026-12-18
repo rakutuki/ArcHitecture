@@ -645,8 +645,14 @@ def parse_layer_window(window_spec, n_layers):
     return s, e
 
 
-def template_supports_thinking(template) -> bool:
+def template_supports_thinking(template, tokenizer=None) -> bool:
     """True iff the chat template renders differently with enable_thinking=True and mentions ``<think>``."""
+    try:
+        from own.serve import ds41_codec as ds41
+        if ds41.is_deepseek41_model(tokenizer, template):
+            return True
+    except Exception:
+        pass
     try:
         msgs = [{"role": "user", "content": "hello"}]
         off = template.render(msgs, tools=None, add_generation_prompt=True, enable_thinking=False)
@@ -1383,6 +1389,22 @@ def _layer_table(layers):
 # ----------------------------------------------------------------------------------------------------------
 def render_prompt_ids(tokenizer, template, text, system=None, tools=None, *, enable_thinking=False, think_prefix=""):
     msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": text}]
+    try:
+        from own.serve import ds41_codec as ds41
+        is_ds41 = ds41.is_deepseek41_model(tokenizer, template)
+    except Exception:
+        is_ds41 = False
+    if is_ds41:
+        prompt, spans, _imgs, _th = ds41.render_ds41_messages(
+            msgs,
+            tools=tools,
+            enable_thinking=bool(enable_thinking),
+            add_generation_prompt=True,
+        )
+        ids = list(ds41.encode_ds41_prompt(tokenizer, prompt, spans))
+        if enable_thinking and think_prefix:
+            ids.extend(int(t) for t in tokenizer.encode(think_prefix, parse_special=False))
+        return ids
     if not enable_thinking:
         rendered = template.render(msgs, tools=tools, add_generation_prompt=True, enable_thinking=False)
     else:
@@ -1763,7 +1785,7 @@ def main(argv=None) -> int:
         else:
             if tokenizer is None:
                 raise ValueError("real tokenizer not found (use --pack with <pack>/tokenizer or --tokenizer)")
-            supports = args.rank != "1" and template_supports_thinking(template)
+            supports = args.rank != "1" and template_supports_thinking(template, tokenizer)
             if args.rank == "2" and not supports:
                 raise ValueError("--rank 2 requires a chat template that supports <think> (enable_thinking)")
             dual = supports

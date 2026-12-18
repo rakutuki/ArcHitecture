@@ -77,6 +77,16 @@ enum ControlId : int {
     IDC_BTN_STOP        = 1102,
     IDC_BTN_COPY_URL    = 1115,
     IDC_CHK_EPHEMERAL   = 1116,
+    IDC_LBL_HW_BANNER   = 1117,
+    IDC_CMB_FACTORY_PROFILE  = 1118,
+    IDC_CMB_PERSONAL_PROFILE = 1119,
+    IDC_BTN_PERSONAL_NEW     = 1120,
+    IDC_BTN_PERSONAL_OVERWRITE = 1121,
+    IDC_BTN_PERSONAL_DELETE  = 1122,
+    IDC_CMB_DS4_SPEED   = 1123,
+    IDC_BTN_DS4_GUIDE   = 1124,
+    IDC_CMB_TEMP        = 1125,
+    IDC_CMB_REASONING   = 1126,
     IDC_CMB_PACK        = 1103,
     IDC_EDT_HOST        = 1104,
     IDC_EDT_PORT        = 1105,
@@ -167,16 +177,23 @@ struct ThemeColors {
     COLORREF danger_hover = RGB(168, 40, 40);
     COLORREF ok_text      = RGB(16, 124, 52);
     COLORREF warn_text    = RGB(180, 96, 8);
+    COLORREF crit_text    = RGB(180, 28, 28);
+    COLORREF warn_bg      = RGB(255, 246, 224);
+    COLORREF crit_bg      = RGB(255, 232, 232);
     HBRUSH br_bg          = nullptr;
     HBRUSH br_card        = nullptr;
     HBRUSH br_input       = nullptr;
     HBRUSH br_log         = nullptr;
+    HBRUSH br_warn        = nullptr;
+    HBRUSH br_crit        = nullptr;
 
     void reset(bool is_dark) {
         if (br_bg) ::DeleteObject(br_bg);
         if (br_card) ::DeleteObject(br_card);
         if (br_input) ::DeleteObject(br_input);
         if (br_log) ::DeleteObject(br_log);
+        if (br_warn) ::DeleteObject(br_warn);
+        if (br_crit) ::DeleteObject(br_crit);
         dark = is_dark;
         if (dark) {
             bg           = RGB(24, 26, 30);
@@ -195,6 +212,9 @@ struct ThemeColors {
             danger_hover = RGB(218, 72, 72);
             ok_text      = RGB(92, 212, 132);
             warn_text    = RGB(240, 178, 64);
+            crit_text    = RGB(255, 118, 118);
+            warn_bg      = RGB(64, 48, 20);
+            crit_bg      = RGB(74, 28, 30);
         } else {
             bg           = RGB(243, 245, 248);
             card         = RGB(255, 255, 255);
@@ -211,12 +231,17 @@ struct ThemeColors {
             danger_bg    = RGB(196, 52, 52);
             danger_hover = RGB(168, 40, 40);
             ok_text      = RGB(16, 124, 52);
-            warn_text    = RGB(180, 96, 8);
+            warn_text    = RGB(168, 86, 4);
+            crit_text    = RGB(180, 28, 28);
+            warn_bg      = RGB(255, 246, 224);
+            crit_bg      = RGB(255, 232, 232);
         }
         br_bg    = ::CreateSolidBrush(bg);
         br_card  = ::CreateSolidBrush(card);
         br_input = ::CreateSolidBrush(input_bg);
         br_log   = ::CreateSolidBrush(log_bg);
+        br_warn  = ::CreateSolidBrush(warn_bg);
+        br_crit  = ::CreateSolidBrush(crit_bg);
     }
 
     ~ThemeColors() {
@@ -224,6 +249,8 @@ struct ThemeColors {
         if (br_card) ::DeleteObject(br_card);
         if (br_input) ::DeleteObject(br_input);
         if (br_log) ::DeleteObject(br_log);
+        if (br_warn) ::DeleteObject(br_warn);
+        if (br_crit) ::DeleteObject(br_crit);
     }
 };
 
@@ -290,8 +317,8 @@ public:
         wc.lpszClassName = L"ArcHitectureLauncherWndV12";
         ::RegisterClassExW(&wc);
 
-        int init_w = dp(980);
-        int init_h = dp(740);
+        int init_w = dp(1040);
+        int init_h = dp(820);
         hwnd_ = ::CreateWindowExW(
             0, wc.lpszClassName,
             L"ArcHitecture Launcher",
@@ -357,7 +384,10 @@ private:
     LauncherConfig cfg_;
     VerifiedCvecPreset cvec_preset_;
     EnvironmentStatus env_;
+    HardwareSnapshot hw_snap_;
+    HardwareDiagnosis hw_diag_;
     std::vector<fs::path> profiles_;
+    std::vector<fs::path> personal_profiles_;
     std::vector<fs::path> packs_;
     bool warned_abl_pack_ = false;
     std::map<std::wstring, std::wstring> cached_setvars_env_;
@@ -388,8 +418,19 @@ private:
     HWND btn_stop_ = nullptr;
     HWND btn_copy_url_ = nullptr;
     HWND lbl_lock_hint_ = nullptr;
+    HWND lbl_hw_banner_ = nullptr;
+    HWND lbl_factory_ = nullptr;
+    HWND cmb_factory_ = nullptr;
+    HWND btn_ds4_guide_ = nullptr;
+    HWND lbl_personal_ = nullptr;
+    HWND cmb_personal_ = nullptr;
+    HWND btn_personal_new_ = nullptr;
+    HWND btn_personal_overwrite_ = nullptr;
+    HWND btn_personal_delete_ = nullptr;
     HWND lbl_pack_ = nullptr;
     HWND cmb_pack_ = nullptr;
+    HWND lbl_ds4_speed_ = nullptr;
+    HWND cmb_ds4_speed_ = nullptr;
     HWND lbl_host_ = nullptr;
     HWND edt_host_ = nullptr;
     HWND lbl_port_ = nullptr;
@@ -399,6 +440,10 @@ private:
     HWND lbl_mem_ = nullptr;
     HWND cmb_mem_ = nullptr;
     HWND lbl_mem_diag_ = nullptr;
+    HWND lbl_temp_ = nullptr;
+    HWND cmb_temp_ = nullptr;
+    HWND lbl_reasoning_ = nullptr;
+    HWND cmb_reasoning_ = nullptr;
     HWND chk_lg_en_ = nullptr;
     HWND lbl_lg_badge_ = nullptr;
     HWND chk_ephemeral_ = nullptr;
@@ -624,6 +669,7 @@ private:
         const bool is_accent = (h == btn_start_ || h == btn_build_ || h == btn_model_setup_ ||
                                 (h == btn_cv_calib_ && mode_ != RunMode::CvecCalibrate));
         const bool is_danger = (h == btn_stop_ || h == btn_conv_delete_ || h == btn_model_cancel_ ||
+                                h == btn_personal_delete_ ||
                                 (h == btn_cv_calib_ && mode_ == RunMode::CvecCalibrate));
 
         COLORREF bg = theme_.btn_bg;
@@ -741,9 +787,36 @@ private:
         btn_stop_      = make_owner_btn(L"■ 停止", IDC_BTN_STOP, &tab_main_ctrls_);
         btn_copy_url_  = make_owner_btn(L"API URL コピー", IDC_BTN_COPY_URL, &tab_main_ctrls_);
         lbl_lock_hint_ = make_ctrl(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, 0, 0, font_ui_, &tab_main_ctrls_);
+        lbl_hw_banner_ = make_ctrl(L"STATIC", L"ハードウェア診断中...",
+                                   SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS | WS_BORDER,
+                                   IDC_LBL_HW_BANNER, 0, font_bold_, &tab_main_ctrls_);
+
+        lbl_factory_   = make_card_label(L"初期プロファイル:", &tab_main_ctrls_);
+        cmb_factory_   = make_combo(CBS_DROPDOWNLIST, IDC_CMB_FACTORY_PROFILE, &tab_main_ctrls_);
+        for (FactoryProfileKind fk : {FactoryProfileKind::X, FactoryProfileKind::H, FactoryProfileKind::N,
+                                      FactoryProfileKind::L, FactoryProfileKind::S, FactoryProfileKind::Custom}) {
+            const std::wstring lbl = utf8_to_wide(factory_profile_label_ja(fk));
+            ::SendMessageW(cmb_factory_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+        }
+        ::SendMessageW(cmb_factory_, CB_SETCURSEL, 1, 0);
+        btn_ds4_guide_ = make_owner_btn(L"X 4ステップ導入ガイド", IDC_BTN_DS4_GUIDE, &tab_main_ctrls_);
+
+        lbl_personal_           = make_card_label(L"個人プロファイル:", &tab_main_ctrls_);
+        cmb_personal_           = make_combo(CBS_DROPDOWNLIST, IDC_CMB_PERSONAL_PROFILE, &tab_main_ctrls_);
+        btn_personal_new_       = make_owner_btn(L"新規保存...", IDC_BTN_PERSONAL_NEW, &tab_main_ctrls_);
+        btn_personal_overwrite_ = make_owner_btn(L"上書き保存", IDC_BTN_PERSONAL_OVERWRITE, &tab_main_ctrls_);
+        btn_personal_delete_    = make_owner_btn(L"削除", IDC_BTN_PERSONAL_DELETE, &tab_main_ctrls_);
 
         lbl_pack_ = make_card_label(L"モデル:", &tab_main_ctrls_);
         cmb_pack_ = make_combo(CBS_DROPDOWNLIST, IDC_CMB_PACK, &tab_main_ctrls_);
+        lbl_ds4_speed_ = make_card_label(L"X Speed Mode:", &tab_main_ctrls_);
+        cmb_ds4_speed_ = make_combo(CBS_DROPDOWNLIST, IDC_CMB_DS4_SPEED, &tab_main_ctrls_);
+        for (Ds4SpeedMode sm : {Ds4SpeedMode::Lossless, Ds4SpeedMode::SmartHybrid,
+                                Ds4SpeedMode::Turbo20Plus, Ds4SpeedMode::MaxSpeed}) {
+            const std::wstring lbl = utf8_to_wide(ds4_speed_mode_label_ja(sm));
+            ::SendMessageW(cmb_ds4_speed_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+        }
+        ::SendMessageW(cmb_ds4_speed_, CB_SETCURSEL, 0, 0);
 
         lbl_host_ = make_card_label(L"Bind IP:", &tab_main_ctrls_);
         edt_host_ = make_edit(L"127.0.0.1", 0, IDC_EDT_HOST, &tab_main_ctrls_);
@@ -762,7 +835,21 @@ private:
         ::SendMessageW(cmb_mem_, CB_SETCURSEL, 0, 0);
         lbl_mem_diag_ = make_card_label(L"RAM: 確認中...", &tab_main_ctrls_);
 
-        // Runtime control on Main tab (Language Guard toggle only; Control Vector & Ephemeral live in Advanced tab)
+        lbl_temp_ = make_card_label(L"既定温度 (Temp):", &tab_main_ctrls_);
+        cmb_temp_ = make_combo(CBS_DROPDOWN, IDC_CMB_TEMP, &tab_main_ctrls_);
+        for (auto* c : {L"自動 (モデル推奨)", L"0.0", L"0.6", L"0.7", L"1.0"}) {
+            ::SendMessageW(cmb_temp_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(c));
+        }
+        ::SendMessageW(cmb_temp_, CB_SETCURSEL, 0, 0);
+
+        lbl_reasoning_ = make_card_label(L"思考トークン上限:", &tab_main_ctrls_);
+        cmb_reasoning_ = make_combo(CBS_DROPDOWNLIST, IDC_CMB_REASONING, &tab_main_ctrls_);
+        for (auto* c : {L"0: 無制限", L"1024", L"2048", L"4096", L"8192", L"16384", L"思考OFF (enable_thinking=false)"}) {
+            ::SendMessageW(cmb_reasoning_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(c));
+        }
+        ::SendMessageW(cmb_reasoning_, CB_SETCURSEL, 0, 0);
+
+        // Runtime control on Main tab (Language Guard toggle; Control Vector & Ephemeral live in Advanced tab)
         chk_lg_en_    = make_check(L"日本語出力ガード（他言語混入を抑制）", IDC_CHK_LG_EN, &tab_main_ctrls_);
         lbl_lg_badge_ = make_card_label(L"モード: auto", &tab_main_ctrls_);
 
@@ -929,52 +1016,90 @@ private:
 
         if (active_tab_ == 0) {
             // === Tab 1: Main ===
-            move(btn_start_, pad, y, dp(164), dp(34));
-            move(btn_stop_,  pad + dp(174), y, dp(108), dp(34));
-            move(btn_copy_url_, pad + dp(292), y, dp(136), dp(34));
-            move(lbl_lock_hint_, pad + dp(440), y + dp(7), cw - dp(440), dp(22));
-            y += dp(44);
+            move(btn_start_, pad, y, dp(164), dp(32));
+            move(btn_stop_,  pad + dp(174), y, dp(104), dp(32));
+            move(btn_copy_url_, pad + dp(286), y, dp(132), dp(32));
+            move(lbl_lock_hint_, pad + dp(428), y + dp(6), cw - dp(428), dp(22));
+            y += dp(38);
 
-            // Card 1: Basic settings
-            const int c1_h = card_hdr + row_h * 3 + gap * 3 + dp(12);
-            sections_.push_back({{pad, y, pad + cw, y + c1_h}, L"基本設定"});
-            int cy = y + card_hdr + dp(4);
-            move(lbl_pack_, ix, cy + dp(3), dp(68), row_h);
-            move(cmb_pack_, ix + dp(72), cy, iw - dp(72), dp(220));
+            // Hardware diagnosis / overspec warning banner
+            move(lbl_hw_banner_, pad, y, cw, dp(24));
+            y += dp(30);
 
-            cy += row_h + gap;
+            // Card 1: 2-tier Profile & Basic settings
+            const int row_m = dp(24);
+            const int gap_m = dp(6);
+            const int hdr_m = dp(22);
+            const int c1_h = hdr_m + row_m * 6 + gap_m * 5 + dp(10);
+            sections_.push_back({{pad, y, pad + cw, y + c1_h}, L"プロファイル・基本設定（初期5種は保護・個人設定は config\\profiles\\ へ保存）"});
+            int cy = y + hdr_m + dp(3);
+
+            // Row 1: Factory profile (5 presets) + X 4-step guide button
+            move(lbl_factory_, ix, cy + dp(2), dp(112), row_m);
+            move(cmb_factory_, ix + dp(116), cy, std::max(dp(260), iw - dp(116) - dp(168)), dp(220));
+            move(btn_ds4_guide_, ix + iw - dp(160), cy, dp(160), row_m);
+
+            // Row 2: Personal profile + New / Overwrite / Delete
+            cy += row_m + gap_m;
+            move(lbl_personal_, ix, cy + dp(2), dp(112), row_m);
+            move(cmb_personal_, ix + dp(116), cy, std::max(dp(180), iw - dp(116) - dp(264)), dp(200));
+            move(btn_personal_new_,       ix + iw - dp(256), cy, dp(88), row_m);
+            move(btn_personal_overwrite_, ix + iw - dp(162), cy, dp(90), row_m);
+            move(btn_personal_delete_,    ix + iw - dp(66),  cy, dp(66), row_m);
+
+            // Row 3: Model pack + X Speed Mode
+            cy += row_m + gap_m;
+            const int speed_w = dp(236);
+            const int speed_lbl_w = dp(92);
+            move(lbl_pack_, ix, cy + dp(2), dp(60), row_m);
+            move(cmb_pack_, ix + dp(64), cy, std::max(dp(200), iw - dp(64) - speed_lbl_w - speed_w - dp(14)), dp(220));
+            move(lbl_ds4_speed_, ix + iw - speed_lbl_w - speed_w - dp(4), cy + dp(2), speed_lbl_w, row_m);
+            move(cmb_ds4_speed_, ix + iw - speed_w, cy, speed_w, dp(180));
+
+            // Row 4: Bind IP / Port / Context
+            cy += row_m + gap_m;
             int x = ix;
-            move(lbl_host_, x, cy + dp(3), dp(58), row_h); x += dp(62);
-            move(edt_host_, x, cy, dp(130), row_h); x += dp(142);
-            move(lbl_port_, x, cy + dp(3), dp(52), row_h); x += dp(56);
-            move(edt_port_, x, cy, dp(82), row_h); x += dp(96);
-            move(lbl_ctx_,  x, cy + dp(3), dp(106), row_h); x += dp(110);
+            move(lbl_host_, x, cy + dp(2), dp(56), row_m); x += dp(60);
+            move(edt_host_, x, cy, dp(124), row_m); x += dp(134);
+            move(lbl_port_, x, cy + dp(2), dp(50), row_m); x += dp(54);
+            move(edt_port_, x, cy, dp(76), row_m); x += dp(88);
+            move(lbl_ctx_,  x, cy + dp(2), dp(104), row_m); x += dp(108);
             move(cmb_ctx_,  x, cy, std::max(dp(120), ix + iw - x), dp(160));
-            cy += row_h + gap;
-            move(lbl_mem_, ix, cy + dp(3), dp(84), row_h);
-            move(cmb_mem_, ix + dp(88), cy, dp(230), dp(160));
-            move(lbl_mem_diag_, ix + dp(328), cy + dp(3), std::max(dp(100), iw - dp(328)), row_h);
-            y += c1_h + dp(10);
+
+            // Row 5: Memory profile + RAM diagnosis
+            cy += row_m + gap_m;
+            move(lbl_mem_, ix, cy + dp(2), dp(80), row_m);
+            move(cmb_mem_, ix + dp(84), cy, dp(224), dp(160));
+            move(lbl_mem_diag_, ix + dp(316), cy + dp(2), std::max(dp(100), iw - dp(316)), row_m);
+
+            // Row 6: Default Temperature + Reasoning Budget
+            cy += row_m + gap_m;
+            x = ix;
+            move(lbl_temp_, x, cy + dp(2), dp(112), row_m); x += dp(116);
+            move(cmb_temp_, x, cy, dp(146), dp(160)); x += dp(158);
+            move(lbl_reasoning_, x, cy + dp(2), dp(118), row_m); x += dp(122);
+            move(cmb_reasoning_, x, cy, std::max(dp(180), ix + iw - x), dp(180));
+            y += c1_h + dp(8);
 
             // Card 2: Runtime toggle (Language Guard only; Control Vector & Ephemeral live in Advanced tab)
-            const int c2_h = card_hdr + row_h + dp(14);
+            const int c2_h = hdr_m + row_m + dp(10);
             sections_.push_back({{pad, y, pad + cw, y + c2_h}, L"ランタイム制御（既定 OFF・詳細設定タブで調整可能）"});
-            cy = y + card_hdr + dp(4);
-            move(chk_lg_en_, ix, cy, dp(286), row_h);
-            move(lbl_lg_badge_, ix + dp(292), cy + dp(4), std::max(dp(140), iw - dp(292)), row_h);
-            y += c2_h + dp(10);
+            cy = y + hdr_m + dp(3);
+            move(chk_lg_en_, ix, cy, dp(286), row_m);
+            move(lbl_lg_badge_, ix + dp(292), cy + dp(2), std::max(dp(140), iw - dp(292)), row_m);
+            y += c2_h + dp(8);
 
             // Card 3: Real-time Log Viewer (fills remaining height)
-            const int log_card_h = std::max(dp(170), H - y - pad);
+            const int log_card_h = std::max(dp(140), H - y - pad);
             sections_.push_back({{pad, y, pad + cw, y + log_card_h}, L"リアルタイムログ"});
-            cy = y + card_hdr + dp(2);
-            move(chk_filter_kw_, ix, cy, dp(256), row_h);
-            move(lbl_kw_count_, ix + dp(264), cy + dp(4), dp(100), row_h);
-            move(chk_autoscroll_, ix + dp(370), cy, dp(130), row_h);
-            move(btn_save_log_, ix + iw - dp(168), cy, dp(82), row_h);
-            move(btn_clear_log_, ix + iw - dp(80), cy, dp(80), row_h);
-            cy += row_h + dp(6);
-            move(edt_log_, ix, cy, iw, std::max(dp(90), y + log_card_h - cy - dp(10)));
+            cy = y + hdr_m + dp(2);
+            move(chk_filter_kw_, ix, cy, dp(256), row_m);
+            move(lbl_kw_count_, ix + dp(264), cy + dp(2), dp(100), row_m);
+            move(chk_autoscroll_, ix + dp(370), cy, dp(130), row_m);
+            move(btn_save_log_, ix + iw - dp(168), cy, dp(82), row_m);
+            move(btn_clear_log_, ix + iw - dp(80), cy, dp(80), row_m);
+            cy += row_m + dp(5);
+            move(edt_log_, ix, cy, iw, std::max(dp(80), y + log_card_h - cy - dp(8)));
         } else if (active_tab_ == 1) {
             // === Tab 2: Advanced ===
             // Compact vertical rhythm (row_h2 / card_hdr2 / gap2 / cgap) keeps all 4 cards inside dp(640) min height.
@@ -1098,6 +1223,105 @@ private:
         }
     }
 
+    static int factory_kind_to_combo_idx(FactoryProfileKind k) {
+        switch (k) {
+            case FactoryProfileKind::X: return 0;
+            case FactoryProfileKind::H: return 1;
+            case FactoryProfileKind::N: return 2;
+            case FactoryProfileKind::L: return 3;
+            case FactoryProfileKind::S: return 4;
+            default: return 5;
+        }
+    }
+
+    static FactoryProfileKind combo_idx_to_factory_kind(int idx) {
+        switch (idx) {
+            case 0: return FactoryProfileKind::X;
+            case 1: return FactoryProfileKind::H;
+            case 2: return FactoryProfileKind::N;
+            case 3: return FactoryProfileKind::L;
+            case 4: return FactoryProfileKind::S;
+            default: return FactoryProfileKind::Custom;
+        }
+    }
+
+    static int ds4_speed_to_combo_idx(Ds4SpeedMode m) {
+        switch (m) {
+            case Ds4SpeedMode::SmartHybrid: return 1;
+            case Ds4SpeedMode::Turbo20Plus: return 2;
+            case Ds4SpeedMode::MaxSpeed: return 3;
+            default: return 0;
+        }
+    }
+
+    static Ds4SpeedMode combo_idx_to_ds4_speed(int idx) {
+        switch (idx) {
+            case 1: return Ds4SpeedMode::SmartHybrid;
+            case 2: return Ds4SpeedMode::Turbo20Plus;
+            case 3: return Ds4SpeedMode::MaxSpeed;
+            default: return Ds4SpeedMode::Lossless;
+        }
+    }
+
+    static int reasoning_to_combo_idx(int budget, bool thinking_off) {
+        if (thinking_off) return 6;
+        switch (budget) {
+            case 1024: return 1;
+            case 2048: return 2;
+            case 4096: return 3;
+            case 8192: return 4;
+            case 16384: return 5;
+            default: return 0;
+        }
+    }
+
+    static void combo_idx_to_reasoning(int idx, int& budget_out, bool& thinking_off_out) {
+        thinking_off_out = (idx == 6);
+        static constexpr int kBudgets[] = {0, 1024, 2048, 4096, 8192, 16384, 0};
+        budget_out = (idx >= 0 && idx <= 6) ? kBudgets[idx] : 0;
+    }
+
+    void repopulate_personal_profile_combo(const fs::path& active_path) {
+        personal_profiles_ = discover_personal_profiles(root_dir_);
+        if (!cmb_personal_) return;
+        ::SendMessageW(cmb_personal_, CB_RESETCONTENT, 0, 0);
+        ::SendMessageW(cmb_personal_, CB_ADDSTRING, 0,
+                       reinterpret_cast<LPARAM>(L"（未選択 — 初期プロファイル / 既存設定）"));
+        int sel = 0;
+        for (size_t i = 0; i < personal_profiles_.size(); ++i) {
+            std::wstring label = personal_profiles_[i].stem().wstring();
+            ::SendMessageW(cmb_personal_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            if (!active_path.empty() &&
+                _wcsicmp(personal_profiles_[i].lexically_normal().wstring().c_str(),
+                         active_path.lexically_normal().wstring().c_str()) == 0) {
+                sel = static_cast<int>(i) + 1;
+            }
+        }
+        ::SendMessageW(cmb_personal_, CB_SETCURSEL, sel, 0);
+    }
+
+    fs::path selected_personal_profile_path() const {
+        if (!cmb_personal_) return {};
+        const int sel = static_cast<int>(::SendMessageW(cmb_personal_, CB_GETCURSEL, 0, 0));
+        if (sel >= 1 && static_cast<size_t>(sel - 1) < personal_profiles_.size()) {
+            return personal_profiles_[static_cast<size_t>(sel - 1)];
+        }
+        return {};
+    }
+
+    void update_hardware_diagnosis(bool write_json = true) {
+        hw_snap_ = collect_hardware_snapshot(&cfg_, root_dir_);
+        const FactoryProfileKind fk = infer_factory_profile_from_config(cfg_, root_dir_);
+        hw_diag_ = evaluate_hardware_diagnosis(hw_snap_, cfg_, fk);
+        if (lbl_hw_banner_) {
+            set_ctrl_text(lbl_hw_banner_, L" " + utf8_to_wide(hw_diag_.banner_ja));
+            ::InvalidateRect(lbl_hw_banner_, nullptr, TRUE);
+        }
+        if (write_json && !cfg_.ephemeral) {
+            write_hardware_diagnosis_json(root_dir_ / L"logs" / L"hardware-diagnosis.json", hw_diag_);
+        }
+    }
+
     void repopulate_profile_combo(const fs::path& active_path) {
         profiles_ = discover_config_profiles(root_dir_);
         if (!active_path.empty()) {
@@ -1188,12 +1412,32 @@ private:
     void sync_ui_from_config() {
         set_ctrl_text(edt_models_root_, resolve_models_root(prefs_, root_dir_).wstring());
         repopulate_pack_combo();
+        const FactoryProfileKind inferred_fk = infer_factory_profile_from_config(cfg_, root_dir_);
+        if (cmb_factory_) {
+            ::SendMessageW(cmb_factory_, CB_SETCURSEL, factory_kind_to_combo_idx(inferred_fk), 0);
+        }
+        if (cmb_ds4_speed_) {
+            ::SendMessageW(cmb_ds4_speed_, CB_SETCURSEL, ds4_speed_to_combo_idx(cfg_.ds4_speed_mode), 0);
+        }
+        repopulate_personal_profile_combo(cfg_.config_path.empty() ? fs::path{} : fs::path(utf8_to_wide(cfg_.config_path)));
         set_ctrl_text(edt_host_, utf8_to_wide(cfg_.host));
         set_ctrl_text(edt_port_, std::to_wstring(cfg_.port));
         set_ctrl_text(cmb_ctx_, std::to_wstring(cfg_.max_context));
         ::SendMessageW(cmb_mem_, CB_SETCURSEL,
                        prefs_.memory_profile == MemoryProfile::Standard ? 1 : (prefs_.memory_profile == MemoryProfile::LowRam ? 2 : 0), 0);
         update_mem_diag();
+
+        if (cmb_temp_) {
+            if (!cfg_.has_default_temperature) {
+                ::SendMessageW(cmb_temp_, CB_SETCURSEL, 0, 0);
+            } else {
+                set_ctrl_text(cmb_temp_, utf8_to_wide(format_double_compact(cfg_.default_temperature)));
+            }
+        }
+        if (cmb_reasoning_) {
+            ::SendMessageW(cmb_reasoning_, CB_SETCURSEL,
+                           reasoning_to_combo_idx(cfg_.reasoning_budget_tokens, cfg_.default_enable_thinking_off), 0);
+        }
 
         ::SendMessageW(chk_lg_en_, BM_SETCHECK, cfg_.lang_guard_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
         ::SendMessageW(chk_ephemeral_, BM_SETCHECK, cfg_.ephemeral ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1215,6 +1459,7 @@ private:
         set_ctrl_text(edt_loop_adapter_, utf8_to_wide(cfg_.loop_adapter));
 
         update_cvec_preset_display();
+        update_hardware_diagnosis(false);
         update_option_enable_state();
     }
 
@@ -1222,11 +1467,55 @@ private:
         cfg_.host = wide_to_utf8(get_ctrl_text(edt_host_));
         try { cfg_.port = std::stoi(wide_to_utf8(get_ctrl_text(edt_port_))); } catch (...) {}
         try { cfg_.max_context = std::stoi(wide_to_utf8(get_ctrl_text(cmb_ctx_))); } catch (...) {}
+
+        // Default temperature (auto or numeric 0.0..2.0)
+        if (cmb_temp_) {
+            std::wstring wraw = get_ctrl_text(cmb_temp_);
+            const int tsel = static_cast<int>(::SendMessageW(cmb_temp_, CB_GETCURSEL, 0, 0));
+            if (tsel >= 0) {
+                const LRESULT tlen = ::SendMessageW(cmb_temp_, CB_GETLBTEXTLEN, static_cast<WPARAM>(tsel), 0);
+                if (tlen > 0 && tlen < 128) {
+                    std::wstring lb(static_cast<size_t>(tlen) + 1, L'\0');
+                    if (::SendMessageW(cmb_temp_, CB_GETLBTEXT, static_cast<WPARAM>(tsel),
+                                       reinterpret_cast<LPARAM>(lb.data())) != CB_ERR) {
+                        lb.resize(static_cast<size_t>(tlen));
+                        wraw = std::move(lb);
+                    }
+                }
+            }
+            std::string t_raw = wide_to_utf8(wraw);
+            while (!t_raw.empty() && (t_raw.front() == ' ' || t_raw.front() == '\t')) t_raw.erase(t_raw.begin());
+            while (!t_raw.empty() && (t_raw.back() == ' ' || t_raw.back() == '\t')) t_raw.pop_back();
+            const std::string t_low = to_lower_ascii(t_raw);
+            if (t_raw.empty() || t_low == "auto" || t_raw.find("自動") != std::string::npos) {
+                cfg_.has_default_temperature = false;
+            } else {
+                try {
+                    const double tv = std::stod(t_raw);
+                    if (std::isfinite(tv) && tv >= 0.0 && tv <= 2.0) {
+                        cfg_.has_default_temperature = true;
+                        cfg_.default_temperature = tv;
+                    }
+                } catch (...) {}
+            }
+        }
+        // Reasoning budget tokens / thinking OFF
+        if (cmb_reasoning_) {
+            const int ridx = static_cast<int>(::SendMessageW(cmb_reasoning_, CB_GETCURSEL, 0, 0));
+            combo_idx_to_reasoning(ridx, cfg_.reasoning_budget_tokens, cfg_.default_enable_thinking_off);
+        }
+        // ArcHitecture-X 4-tier Speed Mode
+        if (cmb_ds4_speed_) {
+            const int sidx = static_cast<int>(::SendMessageW(cmb_ds4_speed_, CB_GETCURSEL, 0, 0));
+            cfg_.ds4_speed_mode = combo_idx_to_ds4_speed(sidx);
+        }
+
         // keepwarm_s is intentionally hidden from UI and kept safely at internal value:
         //   - ArcHitecture-X (DeepSeek-V4.1-Flash-1214) uses built-in ServeEvictionGuard -> 0s (disabled)
         //   - Qwen3.8 / Qwen4 profiles -> default 25s
         const bool is_ds4_ui = is_deepseek41_config_hint(cfg_);
         if (is_ds4_ui) {
+            cfg_.has_ds4_speed_mode = true;
             if (cfg_.keepwarm_s < 0.0 || cfg_.keepwarm_s > 45.0) cfg_.keepwarm_s = 0.0;
         } else {
             if (cfg_.keepwarm_s <= 0.0 || cfg_.keepwarm_s > 45.0) cfg_.keepwarm_s = 25.0;
@@ -1335,7 +1624,7 @@ private:
                 set_info(L"判定: " + mlabel + L" | 詳細カスタムモード");
             }
         } else if (cvec_preset_.kind == VerifiedModelKind::UnsupportedDeepSeek41) {
-            set_info(L"判定: " + mlabel + L"（Control Vector / Adaptive Loop 非対象・ServeEvictionGuard 内蔵のため keepwarm 自動無効）");
+            set_info(L"判定: " + mlabel + L"（カスタムGGUFまたは自己校正で 5120d Control Vector を適用可能・ServeEvictionGuard 内蔵）");
         } else if (cvec_preset_.kind == VerifiedModelKind::AlreadyAbliterated) {
             set_info(L"判定: " + mlabel + L"（通常版モデルの選択を推奨・カスタムGGUFのみ可）");
         } else {
@@ -1418,26 +1707,33 @@ private:
         }
 
         // Strict running-state lock: disable EVERY setting that cannot change while running
+        ::EnableWindow(cmb_factory_, idle);
+        ::EnableWindow(btn_ds4_guide_, idle);
+        ::EnableWindow(cmb_personal_, idle);
+        ::EnableWindow(btn_personal_new_, idle);
+        const fs::path sel_personal = selected_personal_profile_path();
+        const bool can_edit_personal = idle && !sel_personal.empty() && is_personal_profile_path(root_dir_, sel_personal);
+        ::EnableWindow(btn_personal_overwrite_, can_edit_personal);
+        ::EnableWindow(btn_personal_delete_, can_edit_personal);
         ::EnableWindow(cmb_pack_, idle);
         ::EnableWindow(edt_host_, idle);
         ::EnableWindow(edt_port_, idle);
         ::EnableWindow(cmb_ctx_, idle);
         ::EnableWindow(cmb_mem_, idle);
+        ::EnableWindow(cmb_temp_, idle);
+        ::EnableWindow(cmb_reasoning_, idle);
         ::EnableWindow(chk_lg_en_, idle);
         ::EnableWindow(chk_ephemeral_, idle);
-        // ArcHitecture-X (DeepSeek-V4.1-Flash-1214 5120d): Control Vector & Adaptive Loop are ineligible.
+
+        // v1.13.0: ArcHitecture-X (DeepSeek-V4.1 5120d) supports Control Vector (default strictly OFF).
+        // Adaptive Loop remains Qwen4-only; X 4-tier Speed Mode is active when ArcHitecture-X is selected.
         const bool is_ds4_pack =
-            (cvec_preset_.kind == VerifiedModelKind::UnsupportedDeepSeek41) ||
+            (cvec_preset_.kind == VerifiedModelKind::VerifiedDeepSeek41Normal) ||
             (classify_model_pack(fs::path(utf8_to_wide(cfg_.pack_dir)), cfg_.native_gguf).kind ==
              ModelPackKind::DeepSeek41_748B) ||
             is_deepseek41_config_hint(cfg_);
-        if (is_ds4_pack) {
-            cfg_.cvec_enabled = false;
-            cfg_.cvec_use_preset = false;
-            ::SendMessageW(chk_cv_en_, BM_SETCHECK, BST_UNCHECKED, 0);
-            ::SendMessageW(chk_cv_preset_, BM_SETCHECK, BST_UNCHECKED, 0);
-        }
-        ::EnableWindow(chk_cv_en_, idle && !is_ds4_pack);
+        ::EnableWindow(cmb_ds4_speed_, idle && is_ds4_pack);
+        ::EnableWindow(chk_cv_en_, idle);
 
         // Advanced tab controls
         ::EnableWindow(btn_models_dir_, idle);
@@ -1448,9 +1744,9 @@ private:
         ::EnableWindow(btn_save_as_, idle);
         ::EnableWindow(cmb_lg_mode_, idle);
 
-        // Control Vector preset vs custom enablement (active only when Control Vector is checked ON and eligible)
-        const bool cv_on = !is_ds4_pack && (::SendMessageW(chk_cv_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-        const bool can_simple = !is_ds4_pack && cvec_preset_.eligible;
+        // Control Vector preset vs custom enablement (active when Control Vector is checked ON)
+        const bool cv_on = (::SendMessageW(chk_cv_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        const bool can_simple = cvec_preset_.eligible;
         ::EnableWindow(chk_cv_preset_, idle && cv_on && can_simple);
         const bool use_simple = can_simple && (::SendMessageW(chk_cv_preset_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         const bool custom_enabled = idle && cv_on && !use_simple;
@@ -1460,11 +1756,11 @@ private:
         ::EnableWindow(cmb_cv_mode_, custom_enabled);
         ::EnableWindow(cmb_cv_dir_, custom_enabled);
 
-        // Self-calibrated Control Vector generation panel (Qwen3.8/Qwen4 only; disabled on ArcHitecture-X)
+        // Self-calibrated Control Vector generation panel (Qwen3.8 / Qwen4 / DeepSeek-V4.1 5120d)
         const bool is_calibrating = (mode_ == RunMode::CvecCalibrate);
-        ::EnableWindow(cmb_cv_calib_preset_, idle && !is_ds4_pack);
+        ::EnableWindow(cmb_cv_calib_preset_, idle);
         set_ctrl_text(btn_cv_calib_, is_calibrating ? L"■ 生成を中断" : L"⚙ 現在のモデルから自動生成");
-        ::EnableWindow(btn_cv_calib_, is_calibrating || (idle && !is_ds4_pack && env_.has_model_pack && env_.has_engine_exe));
+        ::EnableWindow(btn_cv_calib_, is_calibrating || (idle && env_.has_model_pack && env_.has_engine_exe));
 
         // Adaptive Looped: Qwen4 packs only; non-Qwen4 forces it off so architec.exe never receives --loop-adapter.
         {
@@ -1598,10 +1894,12 @@ private:
         }
 
         repopulate_profile_combo(cfg_.config_path.empty() ? fs::path{} : fs::path(utf8_to_wide(cfg_.config_path)));
+        repopulate_personal_profile_combo(cfg_.config_path.empty() ? fs::path{} : fs::path(utf8_to_wide(cfg_.config_path)));
         repopulate_pack_combo();
         update_cvec_preset_display();
 
         env_ = detect_environment(root_dir_, &cfg_, true);
+        update_hardware_diagnosis(true);
 
         auto short_dir = [](const fs::path& p) -> std::wstring {
             return p.empty() ? L"未検出" : p.parent_path().filename().wstring();
@@ -1651,6 +1949,32 @@ private:
             detail += L"\r\nMem Profile : " + utf8_to_wide(memory_profile_label_ja(prefs_.memory_profile)) + L" -> " +
                       utf8_to_wide(memory_profile_label_ja(resolve_memory_profile(prefs_.memory_profile, env_.ram)));
             if (!rd.warning_ja.empty()) detail += L"\r\n" + utf8_to_wide(rd.warning_ja);
+        }
+        detail += L"\r\nHW Diag     : " + utf8_to_wide(hw_diag_.banner_ja);
+        if (hw_snap_.gpu.detected_via_dxgi || !hw_snap_.gpu.adapter_name.empty()) {
+            wchar_t gb[128];
+            std::swprintf(gb, sizeof(gb) / sizeof(gb[0]), L"%.1f GiB 専用VRAM (%s)",
+                          hw_snap_.gpu.dedicated_vram_gib, hw_snap_.gpu.is_igpu_uma ? L"iGPU UMA" : L"dGPU");
+            detail += L"\r\nGPU (DXGI)  : " + utf8_to_wide(hw_snap_.gpu.adapter_name) + L" / " + gb;
+        }
+        if (hw_snap_.primary_drive.valid) {
+            wchar_t db[160];
+            std::swprintf(db, sizeof(db) / sizeof(db[0]), L"%s | Disk #%d | %s | 空き %.1f GiB",
+                          utf8_to_wide(hw_snap_.primary_drive.root_path).c_str(),
+                          hw_snap_.primary_drive.device_number,
+                          utf8_to_wide(hw_snap_.primary_drive.bus_type).c_str(),
+                          hw_snap_.primary_drive.free_gib);
+            detail += L"\r\nPrimary SSD : " + std::wstring(db);
+        }
+        if (hw_snap_.mirror_drive.valid) {
+            wchar_t mb[160];
+            std::swprintf(mb, sizeof(mb) / sizeof(mb[0]), L"%s | Disk #%d | %s | 空き %.1f GiB%s",
+                          utf8_to_wide(hw_snap_.mirror_drive.root_path).c_str(),
+                          hw_snap_.mirror_drive.device_number,
+                          utf8_to_wide(hw_snap_.mirror_drive.bus_type).c_str(),
+                          hw_snap_.mirror_drive.free_gib,
+                          hw_diag_.same_physical_disk_for_mirror ? L" [⚠ 本体と同一物理SSD]" : L"");
+            detail += L"\r\nMirror SSD  : " + std::wstring(mb);
         }
         detail += format_model_onboarding();
         update_mem_diag();
@@ -1814,6 +2138,22 @@ private:
         if (mode_ != RunMode::Idle) return;
         sync_config_from_ui(true);
         update_cvec_preset_display();
+        update_hardware_diagnosis(true);
+
+        if (smoke_exit_ms_ == 0 && hw_diag_.severity != "ok") {
+            std::wstring warn_msg = L"ハードウェア規模診断でオーバースペックまたは構成上の警告が検出されました。\r\n\r\n";
+            for (const auto& w : hw_diag_.warnings) {
+                warn_msg += L"・" + utf8_to_wide(w) + L"\r\n";
+            }
+            warn_msg += L"\r\n推奨プロファイル: " + utf8_to_wide(factory_profile_label_ja(hw_diag_.recommended_profile));
+            warn_msg += L"\r\n\r\nこのまま起動を続行しますか？（性能低下・ページング増大・OOM の可能性があります）";
+            const UINT icon = (hw_diag_.severity == "critical") ? MB_ICONERROR : MB_ICONWARNING;
+            if (::MessageBoxW(hwnd_, warn_msg.c_str(), L"ハードウェア診断警告 — 起動確認",
+                              MB_YESNO | icon | MB_DEFBUTTON2) != IDYES) {
+                append_log_ui(L"[launcher] ハードウェア診断警告により起動をキャンセルしました。");
+                return;
+            }
+        }
 
         LauncherConfig eff_cfg;
         std::string verr;
@@ -2624,6 +2964,158 @@ private:
         refresh_environment(false, true);
     }
 
+    void on_factory_profile_changed() {
+        if (!cmb_factory_) return;
+        const int idx = static_cast<int>(::SendMessageW(cmb_factory_, CB_GETCURSEL, 0, 0));
+        const FactoryProfileKind fk = combo_idx_to_factory_kind(idx);
+        if (fk == FactoryProfileKind::Custom) {
+            cfg_.factory_profile = FactoryProfileKind::Custom;
+            update_hardware_diagnosis(true);
+            update_option_enable_state();
+            return;
+        }
+        sync_config_from_ui(false);
+        std::vector<std::string> notes;
+        apply_factory_profile(fk, cfg_, root_dir_, resolve_models_root(prefs_, root_dir_), &notes);
+        // Factory presets are read-only templates: detach from any personal/prod file path until explicitly saved.
+        cfg_.config_path.clear();
+        sync_ui_from_config();
+        refresh_environment(false, true);
+        append_log_ui(L"[launcher] 初期プロファイル展開 (上書き保護): " + utf8_to_wide(factory_profile_label_ja(fk)));
+        for (const auto& n : notes) {
+            append_log_ui(L"[launcher]   " + utf8_to_wide(n));
+        }
+    }
+
+    void on_personal_profile_selected() {
+        const fs::path p = selected_personal_profile_path();
+        if (p.empty()) {
+            update_option_enable_state();
+            return;
+        }
+        std::string err;
+        if (load_config_file(p, cfg_, &err)) {
+            sync_ui_from_config();
+            refresh_environment(false, true);
+            append_log_ui(L"[launcher] 個人プロファイル読込: " + p.filename().wstring());
+        } else {
+            ::MessageBoxW(hwnd_, utf8_to_wide(err).c_str(), L"個人プロファイル読込失敗", MB_OK | MB_ICONERROR);
+        }
+    }
+
+    void on_personal_save_new() {
+        sync_config_from_ui(true);
+        update_cvec_preset_display();
+        const std::string verr = validate_launcher_config(cfg_, cvec_preset_.eligible);
+        if (!verr.empty()) {
+            ::MessageBoxW(hwnd_, utf8_to_wide(verr).c_str(), L"設定エラー", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        const fs::path pdir = personal_profiles_dir(root_dir_);
+        std::error_code ec;
+        fs::create_directories(pdir, ec);
+        wchar_t buf[MAX_PATH * 2] = L"my-profile.json";
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrTitle = L"新規個人プロファイルを保存 (config\\profiles\\<name>.json)";
+        ofn.lpstrFilter = L"JSON Profile (*.json)\0*.json\0";
+        ofn.lpstrInitialDir = pdir.c_str();
+        ofn.lpstrFile = buf;
+        ofn.nMaxFile = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+        ofn.lpstrDefExt = L"json";
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+        if (!::GetSaveFileNameW(&ofn)) return;
+
+        const fs::path chosen(buf);
+        const std::string stem = wide_to_utf8(chosen.stem().wstring());
+        fs::path saved_path;
+        std::string serr;
+        if (!save_personal_profile(root_dir_, stem, cfg_, true, &saved_path, &serr)) {
+            ::MessageBoxW(hwnd_, utf8_to_wide(serr).c_str(), L"新規プロファイル保存不可", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        cfg_.config_path = wide_to_utf8(saved_path.wstring());
+        refresh_environment(false, false);
+        append_log_ui(L"[launcher] 新規個人プロファイルを保存しました: " + saved_path.wstring());
+        ::MessageBoxW(hwnd_, (L"個人プロファイルを保存しました:\r\n" + saved_path.wstring()).c_str(),
+                      L"保存完了", MB_OK | MB_ICONINFORMATION);
+    }
+
+    void on_personal_overwrite() {
+        const fs::path target = selected_personal_profile_path();
+        if (target.empty() || !is_personal_profile_path(root_dir_, target)) {
+            ::MessageBoxW(hwnd_,
+                          L"初期プロファイル 5種および本番設定は上書き保護されています。\r\n"
+                          L"「新規保存...」で個人プロファイルを作成してください。",
+                          L"上書き保護", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        sync_config_from_ui(true);
+        update_cvec_preset_display();
+        const std::string verr = validate_launcher_config(cfg_, cvec_preset_.eligible);
+        if (!verr.empty()) {
+            ::MessageBoxW(hwnd_, utf8_to_wide(verr).c_str(), L"設定エラー", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        std::string serr;
+        if (!overwrite_personal_profile(root_dir_, target, cfg_, &serr)) {
+            ::MessageBoxW(hwnd_, utf8_to_wide(serr).c_str(), L"上書き保存失敗", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        cfg_.config_path = wide_to_utf8(target.wstring());
+        refresh_environment(false, false);
+        append_log_ui(L"[launcher] 個人プロファイルを上書き保存しました: " + target.wstring());
+        ::MessageBoxW(hwnd_, (L"個人プロファイルを上書き保存しました:\r\n" + target.filename().wstring()).c_str(),
+                      L"上書き保存完了", MB_OK | MB_ICONINFORMATION);
+    }
+
+    void on_personal_delete() {
+        const fs::path target = selected_personal_profile_path();
+        if (target.empty() || !is_personal_profile_path(root_dir_, target)) {
+            ::MessageBoxW(hwnd_,
+                          L"初期プロファイル 5種および本番設定は削除できません。\r\n"
+                          L"削除する個人プロファイルを選択してください。",
+                          L"削除不可", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        const std::wstring msg = L"個人プロファイルを削除しますか？\r\n\r\n" + target.wstring();
+        if (::MessageBoxW(hwnd_, msg.c_str(), L"個人プロファイル削除の確認",
+                          MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+        std::string serr;
+        if (!delete_personal_profile(root_dir_, target, &serr)) {
+            ::MessageBoxW(hwnd_, utf8_to_wide(serr).c_str(), L"削除失敗", MB_OK | MB_ICONERROR);
+            return;
+        }
+        if (!cfg_.config_path.empty() &&
+            _wcsicmp(fs::path(utf8_to_wide(cfg_.config_path)).lexically_normal().wstring().c_str(),
+                     target.lexically_normal().wstring().c_str()) == 0) {
+            cfg_.config_path.clear();
+        }
+        refresh_environment(false, false);
+        append_log_ui(L"[launcher] 個人プロファイルを削除しました: " + target.filename().wstring());
+    }
+
+    void on_ds4_setup_guide() {
+        sync_config_from_ui(false);
+        update_hardware_diagnosis(true);
+        const Ds4SetupGuideReport rep = evaluate_ds4_setup_guide(cfg_, root_dir_, hw_snap_);
+        const std::wstring wrep = utf8_to_wide(rep.full_report_ja);
+        append_log_ui(L"[launcher] ArcHitecture-X 4ステップ導入診断: 総合=" +
+                      utf8_to_wide(traffic_light_tag_ja(rep.overall)));
+        for (const auto& s : rep.steps) {
+            append_log_ui(L"[launcher]   Step " + std::to_wstring(s.step_no) + L" " +
+                          utf8_to_wide(traffic_light_tag_ja(s.light)) + L" " +
+                          utf8_to_wide(s.title_ja) + L": " + utf8_to_wide(s.detail_ja));
+        }
+        const UINT icon = (rep.overall == TrafficLight::Green)
+                              ? MB_ICONINFORMATION
+                              : (rep.overall == TrafficLight::Yellow ? MB_ICONWARNING : MB_ICONERROR);
+        ::MessageBoxW(hwnd_, wrep.c_str(), L"ArcHitecture-X 4ステップ導入アシスタント", MB_OK | icon);
+    }
+
     void on_save_config(bool save_as) {
         sync_config_from_ui(true);
         update_cvec_preset_display();
@@ -2647,17 +3139,17 @@ private:
             ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
             if (!::GetSaveFileNameW(&ofn)) return;
             dst = fs::path(buf);
-            if (is_protected_prod_profile(dst)) {
+            if (is_protected_factory_or_prod_path(dst)) {
                 ::MessageBoxW(hwnd_,
-                              L"本番ロールバック保護ファイル (prod-architec-*.json) には直接上書きできません。\r\n"
-                              L"architec-user.json など別名を指定してください。",
+                              L"本番ロールバック保護ファイル (prod-architec-*.json) および初期プロファイル 5種には直接上書きできません。\r\n"
+                              L"architec-user.json または config\\profiles\\<name>.json を指定してください。",
                               L"上書き保護", MB_OK | MB_ICONWARNING);
                 return;
             }
         } else {
             // Always save user settings safely to config/architec-user.json (or current non-protected user file)
             fs::path cur = cfg_.config_path.empty() ? fs::path{} : fs::path(utf8_to_wide(cfg_.config_path));
-            dst = (cur.empty() || is_protected_prod_profile(cur)) ? default_user_config_path(root_dir_) : cur;
+            dst = (cur.empty() || is_protected_factory_or_prod_path(cur)) ? default_user_config_path(root_dir_) : cur;
         }
 
         std::string err;
@@ -2710,8 +3202,8 @@ private:
                 return 0;
             case WM_GETMINMAXINFO: {
                 auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-                mmi->ptMinTrackSize.x = dp(860);
-                mmi->ptMinTrackSize.y = dp(640);
+                mmi->ptMinTrackSize.x = dp(900);
+                mmi->ptMinTrackSize.y = dp(700);
                 return 0;
             }
             case WM_ERASEBKGND:
@@ -2760,6 +3252,21 @@ private:
                     ::SetTextColor(hdc, theme_.text);
                     ::SetBkColor(hdc, theme_.input_bg);
                     return reinterpret_cast<LRESULT>(theme_.br_input);
+                }
+                if (ctrl == lbl_hw_banner_) {
+                    if (hw_diag_.severity == "critical") {
+                        ::SetTextColor(hdc, theme_.crit_text);
+                        ::SetBkColor(hdc, theme_.crit_bg);
+                        return reinterpret_cast<LRESULT>(theme_.br_crit);
+                    }
+                    if (hw_diag_.severity == "warning") {
+                        ::SetTextColor(hdc, theme_.warn_text);
+                        ::SetBkColor(hdc, theme_.warn_bg);
+                        return reinterpret_cast<LRESULT>(theme_.br_warn);
+                    }
+                    ::SetTextColor(hdc, theme_.ok_text);
+                    ::SetBkColor(hdc, theme_.card);
+                    return reinterpret_cast<LRESULT>(theme_.br_card);
                 }
                 if (ctrl == lbl_lock_hint_) {
                     ::SetTextColor(hdc, mode_ != RunMode::Idle ? theme_.warn_text : theme_.muted);
@@ -2894,6 +3401,47 @@ private:
                     case IDC_BTN_CONV_REFRESH: refresh_conversations(); break;
                     case IDC_BTN_CONV_DELETE:  on_conv_delete(); break;
 
+                    case IDC_CMB_FACTORY_PROFILE:
+                        if (code == CBN_SELCHANGE) on_factory_profile_changed();
+                        break;
+                    case IDC_BTN_DS4_GUIDE:
+                        on_ds4_setup_guide();
+                        break;
+                    case IDC_CMB_PERSONAL_PROFILE:
+                        if (code == CBN_SELCHANGE) on_personal_profile_selected();
+                        break;
+                    case IDC_BTN_PERSONAL_NEW:
+                        on_personal_save_new();
+                        break;
+                    case IDC_BTN_PERSONAL_OVERWRITE:
+                        on_personal_overwrite();
+                        break;
+                    case IDC_BTN_PERSONAL_DELETE:
+                        on_personal_delete();
+                        break;
+                    case IDC_CMB_DS4_SPEED:
+                        if (code == CBN_SELCHANGE) {
+                            sync_config_from_ui(false);
+                            append_log_ui(L"[launcher] ArcHitecture-X Speed Mode: " +
+                                          utf8_to_wide(ds4_speed_mode_label_ja(cfg_.ds4_speed_mode)));
+                        }
+                        break;
+                    case IDC_CMB_TEMP:
+                        if (code == CBN_SELCHANGE || code == CBN_EDITCHANGE) {
+                            sync_config_from_ui(false);
+                        }
+                        break;
+                    case IDC_CMB_REASONING:
+                        if (code == CBN_SELCHANGE) {
+                            sync_config_from_ui(false);
+                        }
+                        break;
+                    case IDC_CMB_CTX:
+                        if (code == CBN_SELCHANGE || code == CBN_EDITCHANGE) {
+                            sync_config_from_ui(false);
+                            update_hardware_diagnosis(false);
+                        }
+                        break;
                     case IDC_CMB_PACK:
                         if (code == CBN_SELCHANGE) {
                             sync_config_from_ui(true);

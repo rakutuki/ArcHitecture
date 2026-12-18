@@ -13,7 +13,7 @@
 ![Bundled DLLs: 0](https://img.shields.io/badge/bundled%20DLLs-0-brightgreen)
 ![Hardware: Intel Arc Xe2 + x86-64-v3/Zen 5](https://img.shields.io/badge/hardware-Intel%20Arc%20Xe2%20%2B%20x86--64--v3%2FZen%205-blue)
 
-**ArcHitecture-core**（`v1.12.0`）は、**Windows 11 ＋ Intel Arc Xe2 GPU**（デスクトップ向け Arc B / Arc Pro B および Core Ultra 200V 統合メモリ iGPU）向けに設計された自己完結型のローカル LLM 推論エンジン＆ネイティブ GUI ランチャーです。外部ライブラリや同梱 DLL を一切必要とせず単体で動作し、ストリーミング・Tool Calling（`｜DSML｜` 並列ツール呼び出し含む）・画像認識（Vision）・厳格な `json_schema` 構造化出力・日本語出力ガード v2・オフラインワンクリックの Dual-Mode Rank-2 自己校正 Control Vector・アイドル時 VRAM 退避ガードおよび新フラッグシップ **`ArcHitecture-X`**（748B 3 階層 MoE）に対応した OpenAI 互換ローカル API（`http://127.0.0.1:8080/v1`）を提供します。
+**ArcHitecture-core**（`v1.13.0`）は、**Windows 11 ＋ Intel Arc Xe2 GPU**（デスクトップ向け Arc B / Arc Pro B および Core Ultra 200V 統合メモリ iGPU）向けに設計された自己完結型のローカル LLM 推論エンジン＆ネイティブ GUI ランチャーです。外部ライブラリや同梱 DLL を一切必要とせず単体で動作し、ストリーミング・Tool Calling（`｜DSML｜` 並列ツール呼び出し含む）・画像認識（Vision）・厳格な `json_schema` 構造化出力・日本語出力ガード v2・オフラインワンクリック自己校正 Control Vector（**`ArcHitecture-X`** 向け `5120d` `mHC` 4ストリーム対応含む）・アイドル時 VRAM 退避ガード・2 階層プロファイル管理（初期 5 種保護＋個人設定）・起動時ハードウェア診断＆オーバースペック警告・AI エージェント向け決定論的 PC 最適化マニュアルを備えた OpenAI 互換ローカル API（`http://127.0.0.1:8080/v1`）を提供します。
 
 ## 主な特徴
 
@@ -28,12 +28,13 @@
 
 | プロファイル | 対応モデル（`--model`） | 推奨 PC 環境（RAM / VRAM） | 向いている用途・参考速度 ＆ Warm 起動時間 |
 |---|---|---|---|
-| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next`（`ud-iq4-xs` / `iq3-s`） | **64 GB RAM** / 32 GB VRAM | 日本語の自然さ・Tool Calling 精度重視・**252K** 長文運用（**77〜82 tok/s**、Warm 起動 **4.4 s**） |
+| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next`（`ud-iq4-xs`） | **64 GB RAM** / 32 GB VRAM | 日本語の自然さ・Tool Calling 精度重視・**252K** 長文運用（**77〜82 tok/s**、Warm 起動 **4.4 s**） |
+| **`ArcHitecture-N`** | `Qwen3.8-Flash-Next`（`iq3-s` / Normal） | **64 GB RAM** / 32 GB VRAM | 高速・品質バランス標準（`GSQ-RCO-IQ3_S`、**252K** 文脈） |
 | **`ArcHitecture-L`** | `Qwen3.8 Gyro-M`（`gyro-m`） | **32 GB RAM**（ページファイル 32 GB 以上）/ 32 GB VRAM | 32 GB RAM 環境で Qwen3.8 を **128K** コンテキスト運用（**74 tok/s**、Warm 起動 **5.6 s**） |
 | **`ArcHitecture-F`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b`） | **32 GB+ RAM** / **10〜32 GB VRAM** | 最高速度・並列処理（単発 **141 tok/s**・4 並列 **209 tok/s**；10 GB 模擬 **101 tok/s**、Warm 起動 **3.8 s**） |
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` ＋ Loop アダプタ | **32 GB+ RAM** / **10–32 GB VRAM** | 数学・アルゴリズム等の難問に対する深思考モード（単発 **103 tok/s**・1×KV 省メモリ、Warm 起動 **3.8 s**） |
 | **`ArcHitecture-S`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b-iq4-xs`） | **32 GB 統合メモリ**（Core Ultra 200V / Arc 140V） | ノート PC 向け 3 層 UMA ゼロコピー推論（PL2 ピーク **31.2 tok/s**・PL1 17W 定常 **21.6 tok/s**・Warm 起動 **7.7 s**・**32K / 64K**・`--ephemeral` 機密モード） |
-| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214`（748B / `architec-x-deepseek41`） | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | フラッグシップ 3 階層 748B MoE（`architec-ds4.exe` ＋ 純 CPU `architec-ds4-vision.exe`、256K〜507K 文脈、`｜DSML｜` 並列 Tool Calling、ロスレス DSpark、VRAM 退避ガード内蔵） |
+| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214`（748B / `architec-x-deepseek41`） | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | フラッグシップ 3 階層 748B MoE（`architec-ds4.exe` ＋ `architec-ds4-vision.exe`、`UD-IQ1_S` P320 + MXFP8、4 段階 Speed Mode、`5120d` ControlVector、4 ステップ導入ガイド、VRAM 退避ガード内蔵） |
 
 ## クイックスタート（Windows）
 
@@ -81,6 +82,7 @@ start.bat
 | ビルド手順 | [ビルド手順](docs/BUILD.ja.md) | [Build Guide](docs/BUILD.md) |
 | 実測ベンチマーク結果 | [ベンチマーク結果](docs/BENCHMARKS.ja.md) | [Benchmarks](docs/BENCHMARKS.md) |
 | アーキテクチャ・技術詳細 | [アーキテクチャ・技術詳細](docs/ARCHITECTURE.ja.md) | [Architecture](docs/ARCHITECTURE.md) |
+| AI エージェント向け PC 最適化手順 | [AI エージェント向け PC 最適化マニュアル](docs/AI_AGENT_OPTIMIZATION_MANUAL_JA.md) | [AI Agent Manual (EN)](docs/AI_AGENT_OPTIMIZATION_MANUAL_EN.md) |
 
 ## ライセンス・由来と謝辞
 
