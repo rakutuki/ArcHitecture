@@ -1649,17 +1649,16 @@ private:
                         const size_t c_dn_off = l1_down_offset_;
                         const size_t n_tot = (size_t) T * D_lat;
                         const int active_w = (std::min)(pool_.size(), (int) n_buckets);
-                        std::atomic<uint32_t> next_b{0u};
 
-                        pool_.launch_async_n(active_w, [this, &next_b, cold_slots_layer, c_stride, c_dn_off, n_buckets, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int /*nt*/) {
+                        // Deterministic static round-robin assignment across buckets guarantees 0-ULP bit-identical
+                        // FP32 reduction order across runs (e.g., ControlVector OFF == baseline on 16-core Zen 5).
+                        pool_.launch_async_n(active_w, [this, cold_slots_layer, c_stride, c_dn_off, n_buckets, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int nt) {
                             float* local_out = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
                             std::memset(local_out, 0, n_tot * sizeof(float));
                             float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
                             const float* xp_buf[kMaxChunkT];
                             float* op_buf[kMaxChunkT];
-                            for (;;) {
-                                const uint32_t bi = next_b.fetch_add(1u, std::memory_order_relaxed);
-                                if (bi >= n_buckets) break;
+                            for (uint32_t bi = (uint32_t) tid; bi < n_buckets; bi += (uint32_t) nt) {
                                 const uint32_t eid = h_cold_bucket_eids_[bi];
                                 const int32_t cslot = cold_slots_layer[eid];
                                 if (cslot < 0) continue;
