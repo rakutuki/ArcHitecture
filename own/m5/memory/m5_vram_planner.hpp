@@ -15,8 +15,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,11 +30,14 @@ namespace archi_own::m5_mem {
 
 struct M5VramBudgetConfig {
     uint64_t total_vram_bytes = 32ull * 1024ull * 1024ull * 1024ull;
-    uint64_t wddm_reserve_bytes = (uint64_t) (1.20 * 1024.0 * 1024.0 * 1024.0);  // 1.20 GiB WDDM headroom
-    uint64_t scratch_bytes = (uint64_t) (0.45 * 1024.0 * 1024.0 * 1024.0);       // 0.45 GiB activation scratch
+    uint64_t wddm_reserve_bytes = 1250ull * 1024ull * 1024ull;        // 1,250 MiB WDDM headroom (>= 1,100 MiB guard + 150 MiB)
+    uint64_t scratch_bytes = 256ull * 1024ull * 1024ull;              // ~256 MiB activation scratch
     uint32_t max_ctx = 32768u;
     int32_t l1_slots_override = -1;   // -1 = auto from VRAM budget, >= 0 = explicit slot cap
     bool token_embd_on_host = true;   // Always keep 1.50 GiB token_embd in Host RAM by default
+    bool trunk_fp8 = true;            // Quantize eligible 2D BF16 trunk layers to Per-Row FP8 E4M3 on load
+    bool trunk_fp8_output = true;     // Also quantize output head (lm_head) to Per-Row FP8 E4M3
+    uint32_t min_slots_per_moe_layer = 64u;  // Guaranteed floor per MoE layer for non-uniform profile placement
     bool cvec_enabled = false;
     uint32_t cvec_rank = 2u;
 };
@@ -110,32 +116,42 @@ inline M5PlacementPlan build_m5_placement_plan(
     auto add_t = [&](const m5_io::M5TensorView& tv) {
         if (tv.valid()) trunk += align_up_64(tv.nbytes);
     };
+    auto add_lin = [&](const m5_io::M5TensorView& tv, bool allow_fp8) {
+        if (!tv.valid()) return;
+        const bool fp8 = cfg.trunk_fp8 && allow_fp8 &&
+                         (tv.gtype == m5_io::kGgmlTypeBf16 || tv.gtype == m5_io::kGgmlTypeF16 || tv.gtype == m5_io::kGgmlTypeF32);
+        if (fp8) {
+            trunk += align_up_64(tv.ne[0] * tv.ne[1]) + align_up_64(tv.ne[1] * sizeof(float));
+        } else {
+            trunk += align_up_64(tv.nbytes);
+        }
+    };
     if (!cfg.token_embd_on_host) add_t(model.tok_embd());
     add_t(model.output_norm());
     add_t(model.hc_head_read());
-    add_t(model.output());
+    add_lin(model.output(), cfg.trunk_fp8_output);
 
     uint64_t expert_bytes = 0u;
     uint32_t n_moe_layers = 0u;
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         const auto& l = model.layer(il);
         add_t(l.hc_attn_read); add_t(l.hc_attn_write); add_t(l.hc_attn_mix); add_t(l.attn_norm);
-        add_t(l.wq); add_t(l.wk); add_t(l.wv); add_t(l.wo);
+        add_lin(l.wq, true); add_lin(l.wk, true); add_lin(l.wv, true); add_lin(l.wo, true);
         if (l.kind != m5_io::M5BlockKind::DsaMoe) {
-            add_t(l.wg); add_t(l.ssm_conv1d); add_t(l.ssm_alpha); add_t(l.ssm_beta);
+            add_lin(l.wg, true); add_t(l.ssm_conv1d); add_t(l.ssm_alpha); add_t(l.ssm_beta);
             add_t(l.ssm_a); add_t(l.ssm_dt_b); add_t(l.ssm_norm);
         } else {
             add_t(l.idx_q_norm); add_t(l.idx_q_norm_b); add_t(l.idx_k_norm); add_t(l.idx_k_norm_b);
-            add_t(l.idx_attn_q_b); add_t(l.idx_attn_k); add_t(l.idx_proj);
+            add_lin(l.idx_attn_q_b, true); add_lin(l.idx_attn_k, true); add_t(l.idx_proj);
         }
         if (l.kind == m5_io::M5BlockKind::GdpOnly) continue;
         add_t(l.ffn_norm); add_t(l.hc_ffn_read); add_t(l.hc_ffn_write); add_t(l.hc_ffn_mix);
         if (l.kind == m5_io::M5BlockKind::GdpDense) {
-            add_t(l.ffn_up); add_t(l.ffn_down);
+            add_lin(l.ffn_up, true); add_lin(l.ffn_down, true);
         } else {
             add_t(l.hc_moe_read); add_t(l.ffn_pre_exp_norm); add_t(l.ffn_gate_inp);
-            add_t(l.ffn_exp_probs_b); add_t(l.ffn_latent_down); add_t(l.ffn_latent_up);
-            add_t(l.ffn_routed_norm); add_t(l.ffn_up_shexp); add_t(l.ffn_down_shexp);
+            add_t(l.ffn_exp_probs_b); add_lin(l.ffn_latent_down, true); add_lin(l.ffn_latent_up, true);
+            add_t(l.ffn_routed_norm); add_lin(l.ffn_up_shexp, true); add_lin(l.ffn_down_shexp, true);
             const uint64_t eb = align_up_64(l.expert_up_bytes()) + align_up_64(l.expert_down_bytes());
             if (eb > expert_bytes) expert_bytes = eb;
             ++n_moe_layers;
@@ -188,8 +204,32 @@ inline M5PlacementPlan build_m5_placement_plan(
         plan.l1_slot_owners.push_back(M5ExpertSlotId{il, e});
     };
 
-    // First honor learned priority order if provided.
-    if (priority_order != nullptr) {
+    // First honor learned priority order if provided, guaranteeing >= min_slots_per_moe_layer per MoE layer.
+    if (priority_order != nullptr && !priority_order->empty()) {
+        const uint32_t floor_per_layer =
+            (n_moe_layers > 0u && plan.l1_expert_slots >= n_moe_layers * cfg.min_slots_per_moe_layer)
+                ? (std::min)(cfg.min_slots_per_moe_layer, hp.n_expert)
+                : ((n_moe_layers > 0u) ? (plan.l1_expert_slots / n_moe_layers) : 0u);
+        if (floor_per_layer > 0u) {
+            std::vector<uint32_t> layer_cnt(hp.n_layer, 0u);
+            for (const auto& id : *priority_order) {
+                if (id.layer < hp.n_layer && layer_cnt[id.layer] < floor_per_layer) {
+                    const size_t before = plan.l1_slot_owners.size();
+                    assign_slot(id.layer, id.expert);
+                    if (plan.l1_slot_owners.size() > before) ++layer_cnt[id.layer];
+                }
+            }
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                const auto kind = hp.block_kind[il];
+                if (kind != m5_io::M5BlockKind::GdpMoe && kind != m5_io::M5BlockKind::DsaMoe) continue;
+                for (uint32_t e = 0; e < hp.n_expert && layer_cnt[il] < floor_per_layer; ++e) {
+                    const size_t before = plan.l1_slot_owners.size();
+                    assign_slot(il, e);
+                    if (plan.l1_slot_owners.size() > before) ++layer_cnt[il];
+                }
+            }
+        }
+        // Assign all remaining L1 slots by global descending frequency across all 28 MoE layers.
         for (const auto& id : *priority_order) {
             if (plan.l1_slot_owners.size() >= plan.l1_expert_slots) break;
             assign_slot(id.layer, id.expert);
@@ -202,6 +242,115 @@ inline M5PlacementPlan build_m5_placement_plan(
         }
     }
     return plan;
+}
+
+/// Zero-dependency parser for `--expert-profile <json>` produced by `--dump-expert-freq`.
+/// Expects `"layers": { "<il>": [c0, c1, ...], ... }` and outputs `(layer, expert)` sorted by global descending count.
+inline bool load_m5_expert_profile_json(
+    const std::string& path,
+    const m5_io::M5HParams& hp,
+    std::vector<M5ExpertSlotId>& out_priority,
+    std::string& err) {
+    std::ifstream f(path);
+    if (!f) {
+        err = "m5_profile: cannot open expert profile: " + path;
+        return false;
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    const std::string s = ss.str();
+
+    const size_t layers_pos = s.find("\"layers\"");
+    if (layers_pos == std::string::npos) {
+        err = "m5_profile: missing \"layers\" key in " + path;
+        return false;
+    }
+    size_t pos = s.find('{', layers_pos);
+    if (pos == std::string::npos) {
+        err = "m5_profile: malformed \"layers\" object in " + path;
+        return false;
+    }
+    ++pos;
+
+    struct Entry {
+        uint64_t count;
+        uint32_t layer;
+        uint32_t expert;
+    };
+    std::vector<Entry> entries;
+    entries.reserve((size_t) hp.num_moe_layers() * hp.n_expert);
+
+    auto skip_ws = [&]() {
+        while (pos < s.size() && std::isspace((unsigned char) s[pos])) ++pos;
+    };
+
+    while (pos < s.size()) {
+        skip_ws();
+        if (pos >= s.size() || s[pos] == '}') break;
+        if (s[pos] == ',') { ++pos; continue; }
+        if (s[pos] != '"') {
+            err = "m5_profile: expected layer key string in " + path;
+            return false;
+        }
+        ++pos;
+        const size_t k0 = pos;
+        while (pos < s.size() && s[pos] != '"') ++pos;
+        if (pos >= s.size()) {
+            err = "m5_profile: unterminated layer key in " + path;
+            return false;
+        }
+        const uint32_t il = (uint32_t) std::strtoul(s.substr(k0, pos - k0).c_str(), nullptr, 10);
+        ++pos;
+        skip_ws();
+        if (pos >= s.size() || s[pos] != ':') {
+            err = "m5_profile: expected ':' after layer key in " + path;
+            return false;
+        }
+        ++pos;
+        skip_ws();
+        if (pos >= s.size() || s[pos] != '[') {
+            err = "m5_profile: expected '[' for layer counts in " + path;
+            return false;
+        }
+        ++pos;
+        uint32_t eid = 0u;
+        while (pos < s.size()) {
+            skip_ws();
+            if (pos >= s.size()) break;
+            if (s[pos] == ']') { ++pos; break; }
+            if (s[pos] == ',') { ++pos; continue; }
+            char* endp = nullptr;
+            const uint64_t cnt = std::strtoull(s.c_str() + pos, &endp, 10);
+            if (!endp || endp == s.c_str() + pos) {
+                err = "m5_profile: invalid count integer in " + path;
+                return false;
+            }
+            pos = (size_t) (endp - s.c_str());
+            if (il < hp.n_layer && eid < hp.n_expert) {
+                const auto kind = hp.block_kind[il];
+                if (kind == m5_io::M5BlockKind::GdpMoe || kind == m5_io::M5BlockKind::DsaMoe) {
+                    entries.push_back(Entry{cnt, il, eid});
+                }
+            }
+            ++eid;
+        }
+    }
+
+    if (entries.empty()) {
+        err = "m5_profile: no valid MoE layer entries found in " + path;
+        return false;
+    }
+    std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+        if (a.count != b.count) return a.count > b.count;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.expert < b.expert;
+    });
+    out_priority.clear();
+    out_priority.reserve(entries.size());
+    for (const auto& e : entries) {
+        out_priority.push_back(M5ExpertSlotId{e.layer, e.expert});
+    }
+    return true;
 }
 
 }  // namespace archi_own::m5_mem

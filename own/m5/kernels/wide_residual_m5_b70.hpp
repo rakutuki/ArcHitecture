@@ -19,6 +19,7 @@
 #include <cstring>
 
 #include "../memory/m5_gguf_loader.hpp"
+#include "../../ds4/kernels/fp4_e2m1_common_b70.hpp"
 
 #if defined(SYCL_LANGUAGE_VERSION)
 #  include <sycl/sycl.hpp>
@@ -135,6 +136,24 @@ inline void m5_linear_cpu(const uint8_t* W, uint32_t gtype, size_t row_bytes,
                 for (uint32_t k = 0; k < K; ++k) acc += (double) wr[k] * (double) xt[k];
             }
             yt[r] = accumulate ? (yt[r] + (float) acc) : (float) acc;
+        }
+    }
+}
+
+inline void m5_linear_fp8_row_cpu(const uint8_t* W_fp8, const float* row_scales,
+                                  const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
+                                  uint32_t x_stride, uint32_t y_stride, bool accumulate = false) noexcept {
+    for (uint32_t t = 0; t < T; ++t) {
+        const float* xt = X + (size_t) t * x_stride;
+        float* yt = Y + (size_t) t * y_stride;
+        for (uint32_t r = 0; r < N; ++r) {
+            const uint8_t* row = W_fp8 + (size_t) r * K;
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; ++k) {
+                acc += (double) archi_own::ds4_fp4::fp8_e4m3_to_f32(row[k]) * (double) xt[k];
+            }
+            const float val = (float) acc * row_scales[r];
+            yt[r] = accumulate ? (yt[r] + val) : val;
         }
     }
 }
@@ -496,6 +515,79 @@ struct F16GemvKernel {
     }
 };
 
+/// Xe2 SIMD16 Per-Row Scaled FP8 E4M3FN GEMV: Y[NC, N] = X[NC, K] @ (W_fp8[N, K] * row_scales[N])^T.
+/// Uses coalesced uint32 (4x FP8 bytes) loads when K % 64 == 0 (true for all NemoChonk 2D linear layers).
+template <int NC>
+struct Fp8RowGemvKernel {
+    const uint8_t* W;         // [N, K] FP8 E4M3FN
+    const float* row_scales;  // [N] FP32
+    const float* X;           // [NC, K] stride x_stride
+    float* Y;                 // [NC, N] stride y_stride
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    int32_t accumulate;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t r = (uint32_t) (it.get_global_id(0) / 16u);
+        if (r >= N) return;
+
+        float acc[NC];
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+        const uint8_t* row = W + (size_t) r * K;
+        if ((K & 63u) == 0u) {
+            const uint32_t* row4 = reinterpret_cast<const uint32_t*>(row);
+            const uint32_t k_quads = K >> 2;
+            for (uint32_t kq = lane; kq < k_quads; kq += 16u) {
+                const uint32_t packed = row4[kq];
+                const float w0 = ds4_fp4::fp8_e4m3_to_f32((uint8_t) (packed & 0xFFu));
+                const float w1 = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((packed >> 8) & 0xFFu));
+                const float w2 = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((packed >> 16) & 0xFFu));
+                const float w3 = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((packed >> 24) & 0xFFu));
+                const uint32_t k0 = kq << 2;
+                for (int c = 0; c < NC; ++c) {
+                    const float* xc = X + (size_t) c * x_stride + k0;
+                    acc[c] = sycl::fma(w0, xc[0], acc[c]);
+                    acc[c] = sycl::fma(w1, xc[1], acc[c]);
+                    acc[c] = sycl::fma(w2, xc[2], acc[c]);
+                    acc[c] = sycl::fma(w3, xc[3], acc[c]);
+                }
+            }
+        } else {
+            for (uint32_t k = lane; k < K; k += 16u) {
+                const float wv = ds4_fp4::fp8_e4m3_to_f32(row[k]);
+                for (int c = 0; c < NC; ++c) {
+                    acc[c] = sycl::fma(wv, X[(size_t) c * x_stride + k], acc[c]);
+                }
+            }
+        }
+        const float rs = row_scales[r];
+        for (int c = 0; c < NC; ++c) {
+            const float sum = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>()) * rs;
+            if (lane == 0u) {
+                float& dst = Y[(size_t) c * y_stride + r];
+                dst = accumulate ? (dst + sum) : sum;
+            }
+        }
+    }
+};
+
+template <int NC>
+inline void launch_fp8_row_n(sycl::queue& q, const uint8_t* W, const float* row_scales, const float* X, float* Y,
+                             uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) {
+    constexpr size_t wg = 256u;
+    const size_t gs = ((size_t) N * 16u + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg),
+                       Fp8RowGemvKernel<NC>{W, row_scales, X, Y, N, K, xs, ys, acc ? 1 : 0});
+    });
+}
+
 template <int NC>
 inline void launch_bf16_n(sycl::queue& q, const uint16_t* W, const float* X, float* Y,
                           uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) {
@@ -601,13 +693,26 @@ inline void launch_m5_add(sycl::queue& q, float* dst, const float* src, uint32_t
 
 inline void launch_m5_linear(sycl::queue& q, const void* W, uint32_t gtype,
                              const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
-                             uint32_t x_stride, uint32_t y_stride, bool accumulate = false) {
+                             uint32_t x_stride, uint32_t y_stride, bool accumulate = false,
+                             const float* row_scales = nullptr) {
     if (T == 0u || N == 0u || K == 0u) return;
     for (uint32_t t0 = 0; t0 < T;) {
         const uint32_t take = (T - t0 >= 8u) ? 8u : (T - t0);
         const float* xt = X + (size_t) t0 * x_stride;
         float* yt = Y + (size_t) t0 * y_stride;
-        if (gtype == m5_io::kGgmlTypeBf16) {
+        if (gtype == m5_io::kM5DevTypeFp8Row && row_scales != nullptr) {
+            const auto* wf8 = static_cast<const uint8_t*>(W);
+            switch (take) {
+                case 8: detail_m5_wr::launch_fp8_row_n<8>(q, wf8, row_scales, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 7: detail_m5_wr::launch_fp8_row_n<7>(q, wf8, row_scales, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 6: detail_m5_wr::launch_fp8_row_n<6>(q, wf8, row_scales, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 5: detail_m5_wr::launch_fp8_row_n<5>(q, wf8, row_scales, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 4: detail_m5_wr::launch_fp8_row_n<4>(q, wf8, row_scales, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 3: detail_m5_wr::launch_fp8_row_n<3>(q, wf8, row_scales, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 2: detail_m5_wr::launch_fp8_row_n<2>(q, wf8, row_scales, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                default: detail_m5_wr::launch_fp8_row_n<1>(q, wf8, row_scales, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+            }
+        } else if (gtype == m5_io::kGgmlTypeBf16) {
             const auto* wb = static_cast<const uint16_t*>(W);
             switch (take) {
                 case 8: detail_m5_wr::launch_bf16_n<8>(q, wb, xt, yt, N, K, x_stride, y_stride, accumulate); break;

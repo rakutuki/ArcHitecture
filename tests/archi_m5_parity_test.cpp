@@ -534,6 +534,7 @@ int main() {
     cfg.wddm_reserve_mib = 0;
     cfg.scratch_mib = 0;
     cfg.cpu_threads = 2;
+    cfg.trunk_fp8 = false;  // Exact BF16 parity against pure CPU FP32 reference
     if (!eng.init(cfg, err)) {
         std::fprintf(stderr, "FAIL: M5Engine::init: %s\n", err.c_str());
         return 1;
@@ -645,6 +646,143 @@ int main() {
             std::fprintf(stderr, "FAIL: ACVT validation failed: %s\n", err.c_str()); return 1;
         }
         std::fprintf(stderr, "[m5-parity] [PASS] ACVI -> ACVT 3-stream-averaged tap roundtrip\n");
+    }
+
+    // 5. Phase M5-5B: Per-Row Scaled FP8 E4M3 trunk vs BF16 reference (single-layer GPU==CPU + cos_sim >= 0.9995)
+    //    + 5-layer E2E top-1 & cos_sim check (output FP8 vs BF16) + expert frequency dump & --expert-profile reload
+    {
+        // 5a. Single-layer Per-Row FP8 GEMV parity (GPU vs CPU FP8 ref AND FP8 vs BF16 ref cos_sim >= 0.9995)
+        {
+            const uint32_t T_t = 4u, N_t = 256u, K_t = 512u;
+            auto w_f32 = det_vec((size_t) N_t * K_t, 5050u, 0.25f);
+            auto x_f32 = det_vec((size_t) T_t * K_t, 5051u, 1.0f);
+            std::vector<uint16_t> w_bf16((size_t) N_t * K_t);
+            for (size_t i = 0; i < w_f32.size(); ++i) w_bf16[i] = archi_own::m5_io::f32_to_bf16(w_f32[i]);
+
+            std::vector<uint8_t> w_fp8((size_t) N_t * K_t);
+            std::vector<float> w_sc(N_t);
+            archi_own::m5_io::convert_weight_to_fp8_row_parallel(
+                reinterpret_cast<const uint8_t*>(w_bf16.data()), archi_own::m5_io::kGgmlTypeBf16,
+                N_t, K_t, w_fp8.data(), w_sc.data(), 4);
+
+            std::vector<float> y_bf16_cpu((size_t) T_t * N_t, 0.0f);
+            std::vector<float> y_fp8_cpu((size_t) T_t * N_t, 0.0f);
+            archi_own::m5_sycl::m5_linear_cpu(reinterpret_cast<const uint8_t*>(w_bf16.data()),
+                                              archi_own::m5_io::kGgmlTypeBf16, (size_t) K_t * 2u,
+                                              x_f32.data(), y_bf16_cpu.data(), T_t, N_t, K_t, K_t, N_t, false);
+            archi_own::m5_sycl::m5_linear_fp8_row_cpu(w_fp8.data(), w_sc.data(),
+                                                      x_f32.data(), y_fp8_cpu.data(), T_t, N_t, K_t, K_t, N_t, false);
+
+            auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+            sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
+            sycl::queue q(dev, sycl::property::queue::in_order{});
+            uint8_t* dw = sycl::malloc_device<uint8_t>(w_fp8.size(), q);
+            float* dsc = sycl::malloc_device<float>(w_sc.size(), q);
+            float* dx = sycl::malloc_device<float>(x_f32.size(), q);
+            float* dy = sycl::malloc_device<float>(y_fp8_cpu.size(), q);
+            q.memcpy(dw, w_fp8.data(), w_fp8.size());
+            q.memcpy(dsc, w_sc.data(), w_sc.size() * sizeof(float));
+            q.memcpy(dx, x_f32.data(), x_f32.size() * sizeof(float));
+            archi_own::m5_sycl::launch_m5_linear(q, dw, archi_own::m5_io::kM5DevTypeFp8Row,
+                                                 dx, dy, T_t, N_t, K_t, K_t, N_t, false, dsc);
+            std::vector<float> y_fp8_gpu(y_fp8_cpu.size(), 0.0f);
+            q.memcpy(y_fp8_gpu.data(), dy, y_fp8_gpu.size() * sizeof(float)).wait();
+            sycl::free(dw, q); sycl::free(dsc, q); sycl::free(dx, q); sycl::free(dy, q);
+
+            float max_gpu_cpu = 0.0f;
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < y_fp8_cpu.size(); ++i) {
+                max_gpu_cpu = std::max(max_gpu_cpu, std::fabs(y_fp8_gpu[i] - y_fp8_cpu[i]));
+                dot += (double) y_bf16_cpu[i] * (double) y_fp8_gpu[i];
+                na += (double) y_bf16_cpu[i] * (double) y_bf16_cpu[i];
+                nb += (double) y_fp8_gpu[i] * (double) y_fp8_gpu[i];
+            }
+            const double cs_lin = dot / (std::sqrt(na) * std::sqrt(nb));
+            if (max_gpu_cpu > 1e-4f || cs_lin < 0.9995) {
+                std::fprintf(stderr, "FAIL: FP8 single-layer parity max_gpu_cpu=%.3e cos_sim=%.6f\n", max_gpu_cpu, cs_lin);
+                return 1;
+            }
+            std::fprintf(stderr, "[m5-parity] [PASS] FP8 Per-Row single-layer GPU==CPU (%.2e) & vs BF16 cos_sim=%.6f\n",
+                         max_gpu_cpu, cs_lin);
+        }
+
+        // 5b. Full 5-layer E2E FP8 trunk: test output head FP8 vs BF16
+        auto cos_sim_and_top1 = [](const std::vector<float>& a, const std::vector<float>& b,
+                                   size_t& top_a, size_t& top_b) -> double {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            top_a = 0; top_b = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                dot += (double) a[i] * (double) b[i];
+                na += (double) a[i] * (double) a[i];
+                nb += (double) b[i] * (double) b[i];
+                if (a[i] > a[top_a]) top_a = i;
+                if (b[i] > b[top_b]) top_b = i;
+            }
+            return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+        };
+
+        for (int out_fp8 = 0; out_fp8 <= 1; ++out_fp8) {
+            archi_m5::M5Engine eng_chk;
+            archi_m5::M5EngineConfig c = cfg;
+            c.trunk_fp8 = true;
+            c.trunk_fp8_output = (out_fp8 != 0);
+            if (!eng_chk.init(c, err)) {
+                std::fprintf(stderr, "FAIL: M5Engine FP8(out=%d) init: %s\n", out_fp8, err.c_str()); return 1;
+            }
+            std::vector<float> pf, dc;
+            if (!eng_chk.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, pf, err) ||
+                !eng_chk.forward_tokens(&decode_tok, 1u, (uint32_t) prefill_toks.size(), dc, err)) {
+                std::fprintf(stderr, "FAIL: M5Engine FP8(out=%d) forward: %s\n", out_fp8, err.c_str()); return 1;
+            }
+            size_t ta_pf = 0, tb_pf = 0, ta_dc = 0, tb_dc = 0;
+            const double cs_pf = cos_sim_and_top1(cpu_pf, pf, ta_pf, tb_pf);
+            const double cs_dc = cos_sim_and_top1(cpu_dc, dc, ta_dc, tb_dc);
+            std::fprintf(stderr, "[m5-parity] [INFO] 5-layer FP8(out=%d): cs_pf=%.6f (top1 %zu vs %zu) cs_dc=%.6f (top1 %zu vs %zu)\n",
+                         out_fp8, cs_pf, ta_pf, tb_pf, cs_dc, ta_dc, tb_dc);
+            if (ta_pf != tb_pf || ta_dc != tb_dc || cs_pf < 0.98 || cs_dc < 0.99) {
+                std::fprintf(stderr, "FAIL: 5-layer FP8(out=%d) degraded\n", out_fp8); return 1;
+            }
+        }
+
+        const std::string freq_p = (tmp / "mini_expert_freq.json").string();
+        archi_m5::M5Engine eng_fp8;
+        archi_m5::M5EngineConfig fcfg = cfg;
+        fcfg.trunk_fp8 = true;
+        fcfg.trunk_fp8_output = true;
+        fcfg.dump_expert_freq_path = freq_p;
+        if (!eng_fp8.init(fcfg, err)) {
+            std::fprintf(stderr, "FAIL: M5Engine FP8 init: %s\n", err.c_str()); return 1;
+        }
+        std::vector<float> fp8_pf, fp8_dc;
+        uint64_t l1_f = 0, cold_f = 0;
+        if (!eng_fp8.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, fp8_pf, err, nullptr, &l1_f, &cold_f) ||
+            !eng_fp8.forward_tokens(&decode_tok, 1u, (uint32_t) prefill_toks.size(), fp8_dc, err, nullptr, &l1_f, &cold_f)) {
+            std::fprintf(stderr, "FAIL: M5Engine FP8 forward: %s\n", err.c_str()); return 1;
+        }
+        if (!eng_fp8.dump_expert_freq(freq_p, err) || eng_fp8.total_expert_selections() == 0u) {
+            std::fprintf(stderr, "FAIL: dump_expert_freq: %s\n", err.c_str()); return 1;
+        }
+        // Reload using --expert-profile and verify non-uniform placement loads cleanly
+        archi_m5::M5Engine eng_prof;
+        archi_m5::M5EngineConfig pcfg = fcfg;
+        pcfg.dump_expert_freq_path.clear();
+        pcfg.expert_profile_path = freq_p;
+        pcfg.min_slots_per_moe_layer = 2u;
+        if (!eng_prof.init(pcfg, err)) {
+            std::fprintf(stderr, "FAIL: M5Engine expert-profile init: %s\n", err.c_str()); return 1;
+        }
+        std::vector<float> prof_pf;
+        uint64_t l1_p = 0, cold_p = 0;
+        if (!eng_prof.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, prof_pf, err, nullptr, &l1_p, &cold_p)) {
+            std::fprintf(stderr, "FAIL: M5Engine expert-profile forward: %s\n", err.c_str()); return 1;
+        }
+        size_t tp_a = 0, tp_b = 0;
+        const double cs_prof = cos_sim_and_top1(fp8_pf, prof_pf, tp_a, tp_b);
+        if (cs_prof < 0.99999 || tp_a != tp_b) {
+            std::fprintf(stderr, "FAIL: expert-profile output mismatch cs=%.6f\n", cs_prof); return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] FP8 trunk & profile reload (L1=%llu->%llu, cos=%.6f)\n",
+                     (unsigned long long) l1_f, (unsigned long long) l1_p, cs_prof);
     }
 
     fs::remove_all(tmp, ec);

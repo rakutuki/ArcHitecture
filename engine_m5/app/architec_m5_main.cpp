@@ -451,7 +451,21 @@ int main(int argc, char** argv) {
         else if (a == "--batch" || a == "--mtp") { (void) need(i, a.c_str()); }
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need(i, "--l1-slots").c_str());
         else if (a == "--cpu-threads" || a == "-t") cfg.cpu_threads = std::max(1, std::atoi(need(i, "--cpu-threads").c_str()));
-        else if (a == "--wddm-reserve-mib") cfg.wddm_reserve_mib = (uint64_t) std::max(0, std::atoi(need(i, "--wddm-reserve-mib").c_str()));
+        else if (a == "--wddm-reserve-mib" || a == "--vram-min-free-mib") cfg.wddm_reserve_mib = (uint64_t) std::max(0, std::atoi(need(i, a.c_str()).c_str()));
+        else if (a == "--trunk-precision") {
+            const std::string p = need(i, "--trunk-precision");
+            if (p == "fp8") cfg.trunk_fp8 = true;
+            else if (p == "bf16") cfg.trunk_fp8 = false;
+            else {
+                std::fprintf(stderr, "architec-m5: --trunk-precision must be fp8 or bf16 (got '%s')\n", p.c_str());
+                return 2;
+            }
+        } else if (a == "--trunk-fp8-output") {
+            const std::string v = need(i, "--trunk-fp8-output");
+            cfg.trunk_fp8_output = (v != "0" && v != "off" && v != "false");
+        } else if (a == "--expert-profile") cfg.expert_profile_path = need(i, "--expert-profile");
+        else if (a == "--dump-expert-freq") cfg.dump_expert_freq_path = need(i, "--dump-expert-freq");
+        else if (a == "--min-slots-per-layer") cfg.min_slots_per_moe_layer = (uint32_t) std::max(0, std::atoi(need(i, "--min-slots-per-layer").c_str()));
         else if (a == "--max-think-frac") cfg.max_think_frac = (float) std::max(0.0, std::min(1.0, std::atof(need(i, "--max-think-frac").c_str())));
         else if (a == "--no-turn-checkpoint") cfg.enable_turn_checkpoint = false;
         else if (a == "--lang-guard") {
@@ -496,6 +510,11 @@ int main(int argc, char** argv) {
                 "  --model <path>         Path to 2-shard BF16-MXFP4 GGUF (shard 1 auto-discovers shard 2)\n"
                 "  --max-context <N>      Max KV context length (default 32768)\n"
                 "  --l1-slots <N>         Override L1 VRAM MXFP4 expert slots (-1 = auto)\n"
+                "  --trunk-precision <p>  Trunk 2D linear precision: fp8 (default) or bf16\n"
+                "  --vram-min-free-mib N  Target free VRAM headroom in MiB (default 1250)\n"
+                "  --expert-profile <p>   Load non-uniform MoE activation frequency JSON\n"
+                "  --dump-expert-freq <p> Dump per-layer MoE activation counts JSON\n"
+                "  --max-think-frac <f>   Thinking budget cap fraction of max_tokens (default 0.75, 0=off)\n"
                 "  --cpu-threads <N>      CPU threads for AVX-512 cold MXFP4 experts (default 16)\n"
                 "  --serve                Line-protocol IPC server mode\n"
                 "  --control-vector*      Rank-1/Rank-2 3072d x 3-stream ControlVector options\n"
@@ -522,13 +541,16 @@ int main(int argc, char** argv) {
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
     const auto& pl = eng.placement_plan();
     std::fprintf(stderr,
-        "[architec-m5] loaded in %.1f ms | dev=%s | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
-        "HostEmbd=%.2f GiB | VRAM_free=%llu MiB | cvec=%s\n",
+        "[architec-m5] loaded in %.1f ms | dev=%s | trunk=%s(out=%s) | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
+        "HostEmbd=%.2f GiB | VRAM_free=%llu MiB | profile=%s | cvec=%s\n",
         load_ms, eng.device_name().c_str(),
+        cfg.trunk_fp8 ? "fp8" : "bf16",
+        (cfg.trunk_fp8 && cfg.trunk_fp8_output) ? "fp8" : "bf16",
         pl.l1_expert_slots, pl.total_expert_slots, (double) pl.l1_vram_bytes / (1024.0 * 1024.0 * 1024.0),
         pl.host_cold_expert_slots, (double) pl.host_cold_bytes / (1024.0 * 1024.0 * 1024.0),
         (double) pl.host_embd_bytes / (1024.0 * 1024.0 * 1024.0),
         (unsigned long long) eng.query_vram_free_mib(),
+        cfg.expert_profile_path.empty() ? "uniform" : cfg.expert_profile_path.c_str(),
         eng.cvec_info_summary().c_str());
 
     if (!cvec_tap_in.empty() || !cvec_tap_out.empty()) {
@@ -562,15 +584,18 @@ int main(int argc, char** argv) {
         const double pp_ts = (st.prefill_ms > 0.0) ? ((double) st.prompt_tokens * 1000.0 / st.prefill_ms) : 0.0;
         const uint32_t dec_n = (st.generated_tokens > 1u) ? (st.generated_tokens - 1u) : 1u;
         const double dec_ts = (st.decode_ms > 0.0) ? ((double) dec_n * 1000.0 / st.decode_ms) : 0.0;
+        const uint64_t tot_lookups = st.l1_hits + st.cpu_cold_hits;
+        const double l1_hr = (tot_lookups > 0u) ? ((double) st.l1_hits / (double) tot_lookups) : 0.0;
         std::fprintf(stderr,
             "[architec-m5 bench] prompt=%u (%.1f ms, %.2f tok/s) | decode=%u (%.1f ms, %.2f tok/s) | "
-            "L1_hits=%llu Cold_hits=%llu\n",
+            "L1_hits=%llu Cold_hits=%llu (l1_hit_rate=%.4f)\n",
             st.prompt_tokens, st.prefill_ms, pp_ts, st.generated_tokens, st.decode_ms, dec_ts,
-            (unsigned long long) st.l1_hits, (unsigned long long) st.cpu_cold_hits);
+            (unsigned long long) st.l1_hits, (unsigned long long) st.cpu_cold_hits, l1_hr);
         if (!out_json_path.empty()) {
             std::ofstream jf(out_json_path);
             jf << "{\n"
                << "  \"load_ms\": " << load_ms << ",\n"
+               << "  \"trunk_precision\": \"" << (cfg.trunk_fp8 ? "fp8" : "bf16") << "\",\n"
                << "  \"prompt_tokens\": " << st.prompt_tokens << ",\n"
                << "  \"prefill_ms\": " << st.prefill_ms << ",\n"
                << "  \"prefill_tok_s\": " << pp_ts << ",\n"
@@ -581,6 +606,7 @@ int main(int argc, char** argv) {
                << "  \"total_slots\": " << pl.total_expert_slots << ",\n"
                << "  \"l1_hits\": " << st.l1_hits << ",\n"
                << "  \"cpu_cold_hits\": " << st.cpu_cold_hits << ",\n"
+               << "  \"l1_hit_rate\": " << l1_hr << ",\n"
                << "  \"vram_free_mib\": " << eng.query_vram_free_mib() << "\n"
                << "}\n";
         }

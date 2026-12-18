@@ -28,9 +28,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -172,10 +174,15 @@ struct M5EngineConfig {
     std::string model_path;
     uint32_t max_ctx = 32768u;
     int32_t l1_slots = -1;                 // -1 = auto from VRAM budget, >= 0 = explicit cap
-    uint64_t wddm_reserve_mib = 1229ull;   // ~1.20 GiB WDDM headroom
-    uint64_t scratch_mib = 461ull;         // ~0.45 GiB activation scratch
+    uint64_t wddm_reserve_mib = 1250ull;   // 1,250 MiB WDDM headroom (eviction_guard 1,100 MiB + 150 MiB)
+    uint64_t scratch_mib = 256ull;         // ~256 MiB activation scratch
     int cpu_threads = 16;                  // Zen 5 AVX-512 cold-expert threads
     bool token_embd_on_host = true;        // Keep 1.50 GiB token_embd in Host RAM
+    bool trunk_fp8 = true;                 // Per-Row Scaled FP8 E4M3FN for eligible 2D trunk layers
+    bool trunk_fp8_output = true;          // Quantize output head (lm_head) to Per-Row FP8 E4M3FN
+    uint32_t min_slots_per_moe_layer = 64u;  // Floor per MoE layer for non-uniform expert profile
+    std::string expert_profile_path;       // Optional --expert-profile <json>
+    std::string dump_expert_freq_path;     // Optional --dump-expert-freq <json>
     bool enable_turn_checkpoint = true;
     uint32_t max_turn_checkpoints = 4u;
     float max_think_frac = 0.75f;          // Thinking Budget Cap fraction (0 = disabled)
@@ -184,6 +191,7 @@ struct M5EngineConfig {
 
 struct M5DeviceTensor {
     void* ptr = nullptr;
+    float* row_scales = nullptr;  // Non-null only for kM5DevTypeFp8Row
     uint32_t gtype = 0u;
     uint32_t n0 = 0u;
     uint32_t n1 = 0u;
@@ -307,47 +315,28 @@ public:
             }
         }
 
-        // Compute VRAM placement plan (token_embd in Host RAM, WDDM reserve, L1 MXFP4 slots).
-        M5VramBudgetConfig bcfg{};
-        bcfg.total_vram_bytes = total_vram_bytes_;
-        bcfg.wddm_reserve_bytes = cfg_.wddm_reserve_mib * 1024ull * 1024ull;
-        bcfg.scratch_bytes = cfg_.scratch_mib * 1024ull * 1024ull;
-        bcfg.max_ctx = cfg_.max_ctx;
-        bcfg.l1_slots_override = cfg_.l1_slots;
-        bcfg.token_embd_on_host = cfg_.token_embd_on_host;
-        bcfg.cvec_enabled = cvec_host.loaded;
-        bcfg.cvec_rank = (uint32_t) cvec_host.rank;
-
-        // If queried free VRAM is tighter than total_vram_bytes_, respect live free memory too.
-        const uint64_t live_free = query_vram_free_bytes();
-        if (live_free > 0u && live_free < bcfg.total_vram_bytes) {
-            bcfg.total_vram_bytes = live_free;
+        // Optional non-uniform expert priority profile (--expert-profile)
+        std::vector<M5ExpertSlotId> priority_order;
+        if (!cfg_.expert_profile_path.empty()) {
+            if (!load_m5_expert_profile_json(cfg_.expert_profile_path, hp, priority_order, err)) {
+                shutdown();
+                return false;
+            }
         }
-        plan_ = build_m5_placement_plan(model_, bcfg);
 
-        // Upload trunk weights to VRAM.
+        // Upload trunk weights (with optional parallel Per-Row FP8 E4M3 quantization) to VRAM first.
         if (!upload_trunk_weights(err)) {
             shutdown();
             return false;
         }
 
-        // Allocate DSA FP8 KV caches & GDP recurrent/conv states (also copies router biases from model_).
+        // Allocate DSA FP8 KV caches & GDP recurrent/conv states + scratch buffers.
         if (!alloc_states_and_scratch(err)) {
             shutdown();
             return false;
         }
 
-        // Single-pass sequential load from GGUF (1x HDD/NVMe scan):
-        //   * token_embd -> Host RAM (1.50 GiB)
-        //   * L1 experts -> VRAM pool (~22 GiB)
-        //   * Cold experts -> Host RAM pool (~22.5 GiB)
-        // Then immediately release OS file mappings to prevent page-cache bloat and eliminate inference disk I/O.
-        if (!upload_l1_and_preload_host(err)) {
-            shutdown();
-            return false;
-        }
-
-        // Upload ControlVector to VRAM (0 B when disabled).
+        // Upload ControlVector to VRAM before sizing L1 pool (0 B when disabled).
         if (cvec_host.loaded) {
             if (!cvec_.upload(*q_, cvec_host, err)) {
                 shutdown();
@@ -361,7 +350,52 @@ public:
             req_cvec_scale1_ = 1.0f;
             req_cvec_scale2_ = 1.0f;
         }
+        q_->wait();
 
+        // Two-stage VRAM placement plan: measure exact free VRAM AFTER fixed allocations (trunk + KV + scratch + CVec)
+        // so L1 fills right up to wddm_reserve_mib (default 1,250 MiB, >= 1,100 MiB eviction guard) with zero waste.
+        M5VramBudgetConfig bcfg{};
+        bcfg.total_vram_bytes = total_vram_bytes_;
+        bcfg.wddm_reserve_bytes = cfg_.wddm_reserve_mib * 1024ull * 1024ull;
+        bcfg.scratch_bytes = cfg_.scratch_mib * 1024ull * 1024ull;
+        bcfg.max_ctx = cfg_.max_ctx;
+        bcfg.l1_slots_override = cfg_.l1_slots;
+        bcfg.token_embd_on_host = cfg_.token_embd_on_host;
+        bcfg.trunk_fp8 = cfg_.trunk_fp8;
+        bcfg.trunk_fp8_output = cfg_.trunk_fp8_output;
+        bcfg.min_slots_per_moe_layer = cfg_.min_slots_per_moe_layer;
+        bcfg.cvec_enabled = cvec_host.loaded;
+        bcfg.cvec_rank = (uint32_t) cvec_host.rank;
+
+        const uint64_t live_free_after_fixed = query_vram_free_bytes();
+        if (live_free_after_fixed > 0u && l1_slot_stride_ > 0u) {
+            const uint64_t avail_l1 = (live_free_after_fixed > bcfg.wddm_reserve_bytes)
+                                          ? (live_free_after_fixed - bcfg.wddm_reserve_bytes)
+                                          : 0u;
+            const uint32_t live_fit = (uint32_t) (avail_l1 / l1_slot_stride_);
+            const uint32_t target_slots = (cfg_.l1_slots >= 0)
+                                              ? (std::min)(live_fit, (uint32_t) cfg_.l1_slots)
+                                              : live_fit;
+            // Ensure build_m5_placement_plan honors exact live_fit rather than conservative static scratch estimate.
+            bcfg.total_vram_bytes = (std::max)(bcfg.total_vram_bytes,
+                                               (uint64_t) target_slots * l1_slot_stride_ +
+                                                   bcfg.wddm_reserve_bytes + (16ull << 30));
+            bcfg.l1_slots_override = (int32_t) target_slots;
+        }
+        plan_ = build_m5_placement_plan(model_, bcfg, priority_order.empty() ? nullptr : &priority_order);
+
+        // Single-pass parallel load from GGUF (NVMe/HDD):
+        //   * token_embd -> Host RAM (1.50 GiB)
+        //   * L1 experts -> VRAM pool (~27 GiB with FP8 trunk, ~8,400-8,750 slots)
+        //   * Cold experts -> Host RAM pool (~18 GiB)
+        // Then immediately release OS file mappings to prevent page-cache bloat and eliminate inference disk I/O.
+        if (!upload_l1_and_preload_host(err)) {
+            shutdown();
+            return false;
+        }
+
+        expert_freq_.assign((size_t) hp.n_layer * hp.n_expert, 0u);
+        total_expert_selections_ = 0u;
         turn_checkpoints_.resize(cfg_.max_turn_checkpoints);
         pool_.start(cfg_.cpu_threads);
         reset_state();
@@ -370,6 +404,10 @@ public:
     }
 
     void shutdown() noexcept {
+        if (initialized_ && !cfg_.dump_expert_freq_path.empty() && total_expert_selections_ > 0u) {
+            std::string ign;
+            (void) dump_expert_freq(cfg_.dump_expert_freq_path, ign);
+        }
         pool_.stop();
         if (q_) {
             try { q_->wait(); } catch (...) {}
@@ -407,6 +445,65 @@ public:
     std::string cvec_info_summary() const { return cvec_.summary; }
     int cvec_mode() const noexcept { return cvec_.mode; }
     uint32_t current_pos() const noexcept { return cur_pos_; }
+    uint64_t total_expert_selections() const noexcept { return total_expert_selections_; }
+
+    /// Write accumulated per-(layer, expert) router selection counts to a JSON file compatible with `--expert-profile`.
+    bool dump_expert_freq(const std::string& path, std::string& err) const {
+        if (path.empty()) return true;
+        const auto& hp = model_.hparams();
+        if (expert_freq_.size() < (size_t) hp.n_layer * hp.n_expert) {
+            err = "M5Engine::dump_expert_freq: frequency table not initialized";
+            return false;
+        }
+        const std::string tmp_path = path + ".tmp";
+        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            err = "M5Engine::dump_expert_freq: cannot open " + tmp_path;
+            return false;
+        }
+        f << "{\n"
+          << "  \"n_layer\": " << hp.n_layer << ",\n"
+          << "  \"n_expert\": " << hp.n_expert << ",\n"
+          << "  \"total_selections\": " << total_expert_selections_ << ",\n"
+          << "  \"layers\": {\n";
+        bool first_layer = true;
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            const auto kind = hp.block_kind[il];
+            if (kind != M5BlockKind::GdpMoe && kind != M5BlockKind::DsaMoe) continue;
+            if (!first_layer) f << ",\n";
+            first_layer = false;
+            f << "    \"" << il << "\": [";
+            const uint64_t* row = expert_freq_.data() + (size_t) il * hp.n_expert;
+            for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                if (e > 0u) f << ',';
+                f << row[e];
+            }
+            f << "]";
+        }
+        f << "\n  }\n}\n";
+        f.close();
+        if (!f) {
+            err = "M5Engine::dump_expert_freq: write failed for " + tmp_path;
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::rename(
+            std::filesystem::path(reinterpret_cast<const char8_t*>(tmp_path.c_str())),
+            std::filesystem::path(reinterpret_cast<const char8_t*>(path.c_str())), ec);
+        if (ec) {
+            // Fallback direct write if rename across devices fails on Windows
+            std::ofstream f2(path, std::ios::binary | std::ios::trunc);
+            std::ifstream fi(tmp_path, std::ios::binary);
+            if (!f2 || !fi) {
+                err = "M5Engine::dump_expert_freq: cannot write " + path;
+                return false;
+            }
+            f2 << fi.rdbuf();
+            f2.close();
+            std::filesystem::remove(std::filesystem::path(reinterpret_cast<const char8_t*>(tmp_path.c_str())), ec);
+        }
+        return true;
+    }
 
     void set_cvec_request(bool on, float scale1, float scale2) noexcept {
         req_cvec_on_ = cvec_.loaded && on;
@@ -696,6 +793,10 @@ public:
         if (cfg_.enable_turn_checkpoint && !stop_flag.load(std::memory_order_acquire) && cur_pos_ > 0u) {
             (void) save_turn_checkpoint();
         }
+        if (!cfg_.dump_expert_freq_path.empty() && total_expert_selections_ > 0u) {
+            std::string derr;
+            (void) dump_expert_freq(cfg_.dump_expert_freq_path, derr);
+        }
         return true;
     }
 
@@ -725,19 +826,52 @@ private:
         return d;
     }
 
-    bool upload_weight_tensor(const M5TensorView& tv, M5DeviceTensor& out, std::string& err) {
+    bool upload_weight_tensor(const M5TensorView& tv, M5DeviceTensor& out, std::string& err, bool allow_fp8 = false) {
         if (!tv.valid()) {
             err = "M5Engine: invalid weight tensor: " + tv.name;
             return false;
         }
+        const uint32_t K = (uint32_t) tv.ne[0];
+        const uint32_t N = (uint32_t) tv.ne[1];
+        const bool do_fp8 = cfg_.trunk_fp8 && allow_fp8 &&
+                            (tv.gtype == kGgmlTypeBf16 || tv.gtype == kGgmlTypeF16 || tv.gtype == kGgmlTypeF32);
+        if (do_fp8) {
+            const size_t n_elems = (size_t) N * K;
+            std::vector<uint8_t> h_fp8(n_elems);
+            std::vector<float> h_scales(N);
+            if (!convert_weight_to_fp8_row_parallel(tv.data, tv.gtype, N, K, h_fp8.data(), h_scales.data(),
+                                                    (std::max)(1, cfg_.cpu_threads))) {
+                err = "M5Engine: FP8 quantization failed: " + tv.name;
+                return false;
+            }
+            uint8_t* d_w = alloc_dev<uint8_t>(n_elems, err, (tv.name + ".fp8").c_str());
+            if (!d_w) return false;
+            float* d_sc = alloc_dev<float>(N, err, (tv.name + ".fp8_scale").c_str());
+            if (!d_sc) return false;
+            q_->memcpy(d_w, h_fp8.data(), n_elems);
+            q_->memcpy(d_sc, h_scales.data(), (size_t) N * sizeof(float)).wait();
+            out.ptr = d_w;
+            out.row_scales = d_sc;
+            out.gtype = kM5DevTypeFp8Row;
+            out.n0 = K;
+            out.n1 = N;
+            return true;
+        }
         void* d = alloc_dev<uint8_t>(tv.nbytes, err, tv.name.c_str());
         if (!d) return false;
-        q_->memcpy(d, tv.data, tv.nbytes);
+        q_->memcpy(d, tv.data, tv.nbytes).wait();
         out.ptr = d;
+        out.row_scales = nullptr;
         out.gtype = tv.gtype;
-        out.n0 = (uint32_t) tv.ne[0];
-        out.n1 = (uint32_t) tv.ne[1];
+        out.n0 = K;
+        out.n1 = N;
         return true;
+    }
+
+    inline void launch_m5_linear_t(const M5DeviceTensor& t, const float* X, float* Y,
+                                   uint32_t T, uint32_t N, uint32_t K,
+                                   uint32_t x_stride, uint32_t y_stride, bool accumulate = false) {
+        launch_m5_linear(*q_, t.ptr, t.gtype, X, Y, T, N, K, x_stride, y_stride, accumulate, t.row_scales);
     }
 
     bool upload_trunk_weights(std::string& err) {
@@ -746,7 +880,7 @@ private:
         if (!d_output_norm_) return false;
         d_hc_head_read_ = upload_f32_tensor(model_.hc_head_read(), err);
         if (!d_hc_head_read_) return false;
-        if (!upload_weight_tensor(model_.output(), d_output_, err)) return false;
+        if (!upload_weight_tensor(model_.output(), d_output_, err, cfg_.trunk_fp8_output)) return false;
 
         dev_layers_.resize(hp.n_layer);
         int32_t dsa_cnt = 0, gdp_cnt = 0;
@@ -761,18 +895,19 @@ private:
             dst.attn_norm     = upload_f32_tensor(src.attn_norm, err);
             if (!dst.hc_attn_read || !dst.hc_attn_write || !dst.hc_attn_mix || !dst.attn_norm) return false;
 
-            if (!upload_weight_tensor(src.wq, dst.wq, err) ||
-                !upload_weight_tensor(src.wk, dst.wk, err) ||
-                !upload_weight_tensor(src.wv, dst.wv, err) ||
-                !upload_weight_tensor(src.wo, dst.wo, err)) {
+            if (!upload_weight_tensor(src.wq, dst.wq, err, true) ||
+                !upload_weight_tensor(src.wk, dst.wk, err, true) ||
+                !upload_weight_tensor(src.wv, dst.wv, err, true) ||
+                !upload_weight_tensor(src.wo, dst.wo, err, true)) {
                 return false;
             }
 
             if (src.kind != M5BlockKind::DsaMoe) {
                 dst.gdp_idx = gdp_cnt++;
-                if (!upload_weight_tensor(src.wg, dst.wg, err) ||
-                    !upload_weight_tensor(src.ssm_alpha, dst.ssm_alpha, err) ||
-                    !upload_weight_tensor(src.ssm_beta, dst.ssm_beta, err)) {
+                // wg is FP8-eligible; ssm_alpha & ssm_beta are small sensitivity projections kept in BF16/FP32.
+                if (!upload_weight_tensor(src.wg, dst.wg, err, true) ||
+                    !upload_weight_tensor(src.ssm_alpha, dst.ssm_alpha, err, false) ||
+                    !upload_weight_tensor(src.ssm_beta, dst.ssm_beta, err, false)) {
                     return false;
                 }
                 dst.ssm_conv1d = upload_f32_tensor(src.ssm_conv1d, err);
@@ -788,9 +923,10 @@ private:
                 dst.idx_k_norm   = upload_f32_tensor(src.idx_k_norm, err);
                 dst.idx_k_norm_b = upload_f32_tensor(src.idx_k_norm_b, err);
                 if (!dst.idx_q_norm || !dst.idx_q_norm_b || !dst.idx_k_norm || !dst.idx_k_norm_b) return false;
-                if (!upload_weight_tensor(src.idx_attn_q_b, dst.idx_attn_q_b, err) ||
-                    !upload_weight_tensor(src.idx_attn_k, dst.idx_attn_k, err) ||
-                    !upload_weight_tensor(src.idx_proj, dst.idx_proj, err)) {
+                // idx_attn_q_b & idx_attn_k are FP8-eligible; idx_proj MUST remain BF16/FP32.
+                if (!upload_weight_tensor(src.idx_attn_q_b, dst.idx_attn_q_b, err, true) ||
+                    !upload_weight_tensor(src.idx_attn_k, dst.idx_attn_k, err, true) ||
+                    !upload_weight_tensor(src.idx_proj, dst.idx_proj, err, false)) {
                     return false;
                 }
             }
@@ -804,8 +940,8 @@ private:
             if (!dst.ffn_norm || !dst.hc_ffn_read || !dst.hc_ffn_write || !dst.hc_ffn_mix) return false;
 
             if (src.kind == M5BlockKind::GdpDense) {
-                if (!upload_weight_tensor(src.ffn_up, dst.ffn_up, err) ||
-                    !upload_weight_tensor(src.ffn_down, dst.ffn_down, err)) {
+                if (!upload_weight_tensor(src.ffn_up, dst.ffn_up, err, true) ||
+                    !upload_weight_tensor(src.ffn_down, dst.ffn_down, err, true)) {
                     return false;
                 }
             } else {
@@ -816,11 +952,12 @@ private:
                 if (!dst.hc_moe_read || !dst.ffn_pre_exp_norm || !dst.ffn_exp_probs_b || !dst.ffn_routed_norm) {
                     return false;
                 }
-                if (!upload_weight_tensor(src.ffn_gate_inp, dst.ffn_gate_inp, err) ||
-                    !upload_weight_tensor(src.ffn_latent_down, dst.ffn_latent_down, err) ||
-                    !upload_weight_tensor(src.ffn_latent_up, dst.ffn_latent_up, err) ||
-                    !upload_weight_tensor(src.ffn_up_shexp, dst.ffn_up_shexp, err) ||
-                    !upload_weight_tensor(src.ffn_down_shexp, dst.ffn_down_shexp, err)) {
+                // ffn_gate_inp (Router) MUST remain BF16/FP32; latent_down/up & shared_expert are FP8-eligible.
+                if (!upload_weight_tensor(src.ffn_gate_inp, dst.ffn_gate_inp, err, false) ||
+                    !upload_weight_tensor(src.ffn_latent_down, dst.ffn_latent_down, err, true) ||
+                    !upload_weight_tensor(src.ffn_latent_up, dst.ffn_latent_up, err, true) ||
+                    !upload_weight_tensor(src.ffn_up_shexp, dst.ffn_up_shexp, err, true) ||
+                    !upload_weight_tensor(src.ffn_down_shexp, dst.ffn_down_shexp, err, true)) {
                     return false;
                 }
                 // Record MoE expert dimensions & byte strides
@@ -853,7 +990,23 @@ private:
 
         try {
             h_embd_ram_.resize(te.nbytes);
-            if (te.nbytes > 0u) std::memcpy(h_embd_ram_.data(), te.data, te.nbytes);
+            const int load_nt = (std::min)((std::max)(1, cfg_.cpu_threads), 16);
+            if (te.nbytes > 0u) {
+                if (te.nbytes >= (4ull << 20) && load_nt > 1) {
+                    std::vector<std::thread> ths;
+                    ths.reserve((size_t) load_nt);
+                    for (int t = 0; t < load_nt; ++t) {
+                        const size_t b0 = (size_t) ((uint64_t) t * te.nbytes / (uint64_t) load_nt);
+                        const size_t b1 = (size_t) ((uint64_t) (t + 1) * te.nbytes / (uint64_t) load_nt);
+                        ths.emplace_back([&, b0, b1]() {
+                            std::memcpy(h_embd_ram_.data() + b0, te.data + b0, b1 - b0);
+                        });
+                    }
+                    for (auto& th : ths) th.join();
+                } else {
+                    std::memcpy(h_embd_ram_.data(), te.data, te.nbytes);
+                }
+            }
 
             cold_slot_table_.assign((size_t) hp.n_layer * hp.n_expert, -1);
             uint32_t n_cold = 0u;
@@ -871,39 +1024,109 @@ private:
                 h_cold_pool_.resize((size_t) n_cold * l1_slot_stride_);
             }
 
-            // Single sequential pass per MoE layer: scan ffn_up_exps[0..E-1] once, then ffn_down_exps[0..E-1] once.
+            // Fast parallel per-layer load: pack L1 experts into a pinned staging buffer for large DMA transfers
+            // while copying cold experts directly into h_cold_pool_ in parallel across NVMe/DDR5.
+            const size_t kStageSlots = 64u;
+            uint8_t* pinned_stage = (d_l1_pool_ && l1_slot_stride_ > 0u)
+                                        ? sycl::malloc_host<uint8_t>(kStageSlots * l1_slot_stride_, *q_)
+                                        : nullptr;
+            std::vector<uint8_t> fallback_stage;
+            uint8_t* stage_buf = pinned_stage;
+            if (!stage_buf && d_l1_pool_ && l1_slot_stride_ > 0u) {
+                fallback_stage.resize(kStageSlots * l1_slot_stride_);
+                stage_buf = fallback_stage.data();
+            }
+
             for (uint32_t il = 0; il < hp.n_layer; ++il) {
                 const auto kind = hp.block_kind[il];
                 if (kind != M5BlockKind::GdpMoe && kind != M5BlockKind::DsaMoe) continue;
                 const auto& l = model_.layer(il);
+
+                // Collect L1 and Cold expert lists for this layer
+                std::vector<std::pair<uint32_t, int32_t>> l1_list;
+                std::vector<std::pair<uint32_t, int32_t>> cold_list;
+                l1_list.reserve(hp.n_expert);
+                cold_list.reserve(hp.n_expert);
                 for (uint32_t e = 0; e < hp.n_expert; ++e) {
                     const int32_t l1s = plan_.slot_table[(size_t) il * hp.n_expert + e];
                     if (l1s >= 0 && d_l1_pool_) {
-                        q_->memcpy(d_l1_pool_ + (size_t) l1s * l1_slot_stride_,
-                                   l.expert_up_ptr(e), moe_up_exp_bytes_);
+                        l1_list.push_back({e, l1s});
                     } else {
                         const int32_t cs = cold_slot_table_[(size_t) il * hp.n_expert + e];
-                        if (cs >= 0) {
-                            std::memcpy(h_cold_pool_.data() + (size_t) cs * l1_slot_stride_,
-                                        l.expert_up_ptr(e), moe_up_exp_bytes_);
+                        if (cs >= 0) cold_list.push_back({e, cs});
+                    }
+                }
+
+                // Parallel copy cold experts for this layer into Host RAM arena
+                if (!cold_list.empty()) {
+                    const int nt = (std::min)(load_nt, (int) cold_list.size());
+                    if (nt > 1) {
+                        std::vector<std::thread> ths;
+                        ths.reserve((size_t) nt);
+                        for (int t = 0; t < nt; ++t) {
+                            ths.emplace_back([&, t, nt]() {
+                                for (size_t idx = (size_t) t; idx < cold_list.size(); idx += (size_t) nt) {
+                                    const uint32_t e = cold_list[idx].first;
+                                    const int32_t cs = cold_list[idx].second;
+                                    uint8_t* dst = h_cold_pool_.data() + (size_t) cs * l1_slot_stride_;
+                                    std::memcpy(dst, l.expert_up_ptr(e), moe_up_exp_bytes_);
+                                    std::memcpy(dst + l1_down_offset_, l.expert_down_ptr(e), moe_down_exp_bytes_);
+                                }
+                            });
+                        }
+                        for (auto& th : ths) th.join();
+                    } else {
+                        for (const auto& pr : cold_list) {
+                            uint8_t* dst = h_cold_pool_.data() + (size_t) pr.second * l1_slot_stride_;
+                            std::memcpy(dst, l.expert_up_ptr(pr.first), moe_up_exp_bytes_);
+                            std::memcpy(dst + l1_down_offset_, l.expert_down_ptr(pr.first), moe_down_exp_bytes_);
                         }
                     }
                 }
-                for (uint32_t e = 0; e < hp.n_expert; ++e) {
-                    const int32_t l1s = plan_.slot_table[(size_t) il * hp.n_expert + e];
-                    if (l1s >= 0 && d_l1_pool_) {
-                        q_->memcpy(d_l1_pool_ + (size_t) l1s * l1_slot_stride_ + l1_down_offset_,
-                                   l.expert_down_ptr(e), moe_down_exp_bytes_);
+
+                // Batched pinned staging + DMA upload for L1 experts in this layer
+                for (size_t base = 0; base < l1_list.size(); base += kStageSlots) {
+                    const size_t cnt = (std::min)(kStageSlots, l1_list.size() - base);
+                    const int nt = (std::min)(load_nt, (int) cnt);
+                    if (nt > 1) {
+                        std::vector<std::thread> ths;
+                        ths.reserve((size_t) nt);
+                        for (int t = 0; t < nt; ++t) {
+                            ths.emplace_back([&, t, nt, base, cnt]() {
+                                for (size_t j = (size_t) t; j < cnt; j += (size_t) nt) {
+                                    const uint32_t e = l1_list[base + j].first;
+                                    uint8_t* dst = stage_buf + j * l1_slot_stride_;
+                                    std::memcpy(dst, l.expert_up_ptr(e), moe_up_exp_bytes_);
+                                    std::memcpy(dst + l1_down_offset_, l.expert_down_ptr(e), moe_down_exp_bytes_);
+                                }
+                            });
+                        }
+                        for (auto& th : ths) th.join();
                     } else {
-                        const int32_t cs = cold_slot_table_[(size_t) il * hp.n_expert + e];
-                        if (cs >= 0) {
-                            std::memcpy(h_cold_pool_.data() + (size_t) cs * l1_slot_stride_ + l1_down_offset_,
-                                        l.expert_down_ptr(e), moe_down_exp_bytes_);
+                        for (size_t j = 0; j < cnt; ++j) {
+                            const uint32_t e = l1_list[base + j].first;
+                            uint8_t* dst = stage_buf + j * l1_slot_stride_;
+                            std::memcpy(dst, l.expert_up_ptr(e), moe_up_exp_bytes_);
+                            std::memcpy(dst + l1_down_offset_, l.expert_down_ptr(e), moe_down_exp_bytes_);
                         }
                     }
+                    // Coalesce contiguous L1 slot ranges into bulk DMAs when slots are consecutive
+                    size_t j = 0;
+                    while (j < cnt) {
+                        size_t run = 1;
+                        const int32_t s0 = l1_list[base + j].second;
+                        while (j + run < cnt && l1_list[base + j + run].second == s0 + (int32_t) run) {
+                            ++run;
+                        }
+                        q_->memcpy(d_l1_pool_ + (size_t) s0 * l1_slot_stride_,
+                                   stage_buf + j * l1_slot_stride_,
+                                   run * l1_slot_stride_);
+                        j += run;
+                    }
+                    q_->wait();
                 }
-                q_->wait();
             }
+            if (pinned_stage) sycl::free(pinned_stage, *q_);
         } catch (const std::bad_alloc&) {
             err = "M5Engine: Host RAM OOM while preloading token_embd + cold MXFP4 experts";
             return false;
@@ -1062,10 +1285,8 @@ private:
             uint32_t n_l1_tasks = 0u;
             if (is_moe) {
                 launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_moe_read, dl.ffn_pre_exp_norm, d_shortcut_, T, D, hp.rms_eps);
-                launch_m5_linear(*q_, dl.ffn_gate_inp.ptr, dl.ffn_gate_inp.gtype, d_shortcut_, d_router_log_,
-                                 T, hp.n_expert, D, D, hp.n_expert, false);
-                launch_m5_linear(*q_, dl.ffn_latent_down.ptr, dl.ffn_latent_down.gtype, d_shortcut_, d_lat_in_,
-                                 T, D_lat, D, D, D_lat, false);
+                launch_m5_linear_t(dl.ffn_gate_inp, d_shortcut_, d_router_log_, T, hp.n_expert, D, D, hp.n_expert, false);
+                launch_m5_linear_t(dl.ffn_latent_down, d_shortcut_, d_lat_in_, T, D_lat, D, D, D_lat, false);
                 q_->memcpy(h_router_log_.data(), d_router_log_, (size_t) T * hp.n_expert * sizeof(float));
                 q_->memcpy(h_lat_in_.data(), d_lat_in_, (size_t) T * D_lat * sizeof(float));
                 q_->wait();
@@ -1080,12 +1301,17 @@ private:
                 h_l1_tasks_.clear();
                 h_cold_tasks_.clear();
                 const int32_t* lslots = plan_.slot_table.data() + (size_t) il * hp.n_expert;
+                const bool record_freq = !cfg_.dump_expert_freq_path.empty();
                 for (uint32_t t = 0; t < T; ++t) {
                     h_l1_beg_[t] = (uint32_t) h_l1_tasks_.size();
                     for (uint32_t k = 0; k < top_k; ++k) {
                         const int32_t eid = h_top_ids_[(size_t) t * top_k + k];
                         const float w = h_top_w_[(size_t) t * top_k + k];
                         if (eid < 0) continue;
+                        if (record_freq) {
+                            ++expert_freq_[(size_t) il * hp.n_expert + (uint32_t) eid];
+                            ++total_expert_selections_;
+                        }
                         const int32_t slot = lslots[eid];
                         if (slot >= 0) {
                             h_l1_tasks_.push_back(M5L1Task{t, (uint32_t) slot, w});
@@ -1150,23 +1376,23 @@ private:
                 const uint32_t off_k = H * D_qk;
                 const uint32_t off_v = H * D_qk * (1u + R);
 
-                launch_m5_linear(*q_, dl.wq.ptr, dl.wq.gtype, d_cur_, d_qkv_, T, H * D_qk, D, D, C, false);
-                launch_m5_linear(*q_, dl.wk.ptr, dl.wk.gtype, d_cur_, d_qkv_ + off_k, T, H * D_qk * R, D, D, C, false);
-                launch_m5_linear(*q_, dl.wv.ptr, dl.wv.gtype, d_cur_, d_qkv_ + off_v, T, H * D_v * R, D, D, C, false);
+                launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, H * D_qk, D, D, C, false);
+                launch_m5_linear_t(dl.wk, d_cur_, d_qkv_ + off_k, T, H * D_qk * R, D, D, C, false);
+                launch_m5_linear_t(dl.wv, d_cur_, d_qkv_ + off_v, T, H * D_v * R, D, D, C, false);
 
                 launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C);
 
-                launch_m5_linear(*q_, dl.ssm_alpha.ptr, dl.ssm_alpha.gtype, d_cur_, d_gdp_alpha_, T, H, D, D, H, false);
-                launch_m5_linear(*q_, dl.ssm_beta.ptr, dl.ssm_beta.gtype, d_cur_, d_gdp_beta_, T, H * R, D, D, H * R, false);
+                launch_m5_linear_t(dl.ssm_alpha, d_cur_, d_gdp_alpha_, T, H, D, D, H, false);
+                launch_m5_linear_t(dl.ssm_beta, d_cur_, d_gdp_beta_, T, H * R, D, D, H * R, false);
                 launch_m5_gdp_decay_beta(*q_, d_gdp_alpha_, dl.ssm_dt_b, dl.ssm_a, d_gdp_beta_,
                                          d_gdp_g_, d_gdp_beta_, T, H, R, hp.ssm_decay_min);
 
                 launch_m5_gdp_3step_recurrence(*q_, d_mixed_, d_gdp_g_, d_gdp_beta_,
                                                gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R);
 
-                launch_m5_linear(*q_, dl.wg.ptr, dl.wg.gtype, d_cur_, d_gdp_gate_, T, H * D_v, D, D, H * D_v, false);
+                launch_m5_linear_t(dl.wg, d_cur_, d_gdp_gate_, T, H * D_v, D, D, H * D_v, false);
                 launch_m5_gdp_gate_rmsnorm(*q_, d_gdp_o_, d_gdp_gate_, dl.ssm_norm, T, H, D_v, dl.ssm_norm_len, hp.rms_eps);
-                launch_m5_linear(*q_, dl.wo.ptr, dl.wo.gtype, d_gdp_o_, d_attn_out_, T, D, H * D_v, H * D_v, D, false);
+                launch_m5_linear_t(dl.wo, d_gdp_o_, d_attn_out_, T, D, H * D_v, H * D_v, D, false);
             } else {
                 const uint32_t n_h = hp.n_head;
                 const uint32_t hd = hp.head_dim;
@@ -1174,11 +1400,11 @@ private:
                 const uint32_t idx_d = hp.indexer_head_dim;
                 auto& kv = dsa_kv_[(size_t) dl.dsa_idx];
 
-                launch_m5_linear(*q_, dl.wq.ptr, dl.wq.gtype, d_cur_, d_qkv_, T, n_h * hd, D, D, n_h * hd, false);
-                launch_m5_linear(*q_, dl.wk.ptr, dl.wk.gtype, d_cur_, d_dsa_k_, T, hd, D, D, hd, false);
-                launch_m5_linear(*q_, dl.wv.ptr, dl.wv.gtype, d_cur_, d_dsa_v_, T, hd, D, D, hd, false);
+                launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, n_h * hd, D, D, n_h * hd, false);
+                launch_m5_linear_t(dl.wk, d_cur_, d_dsa_k_, T, hd, D, D, hd, false);
+                launch_m5_linear_t(dl.wv, d_cur_, d_dsa_v_, T, hd, D, D, hd, false);
 
-                launch_m5_linear(*q_, dl.idx_attn_k.ptr, dl.idx_attn_k.gtype, d_cur_, d_idx_k_, T, idx_d, D, D, idx_d, false);
+                launch_m5_linear_t(dl.idx_attn_k, d_cur_, d_idx_k_, T, idx_d, D, D, idx_d, false);
                 launch_m5_layernorm(*q_, d_idx_k_, dl.idx_k_norm, dl.idx_k_norm_b, d_idx_k_, T, idx_d, hp.layer_norm_eps);
 
                 launch_m5_dsa_store_kv(*q_, d_dsa_k_, d_dsa_v_, d_idx_k_, kv, pos0, T);
@@ -1186,10 +1412,10 @@ private:
                 const bool use_sparse = (pos0 + T > hp.indexer_top_k);
                 if (use_sparse) {
                     launch_m5_layernorm(*q_, d_cur_, dl.idx_q_norm, dl.idx_q_norm_b, d_idx_qnorm_, T, D, hp.layer_norm_eps);
-                    launch_m5_linear(*q_, dl.idx_attn_q_b.ptr, dl.idx_attn_q_b.gtype, d_idx_qnorm_, d_idx_q_,
-                                     T, idx_h * idx_d, D, D, idx_h * idx_d, false);
-                    launch_m5_linear(*q_, dl.idx_proj.ptr, dl.idx_proj.gtype, d_cur_, d_idx_w_,
-                                     T, idx_h, D, D, idx_h, false);
+                    launch_m5_linear_t(dl.idx_attn_q_b, d_idx_qnorm_, d_idx_q_,
+                                       T, idx_h * idx_d, D, D, idx_h * idx_d, false);
+                    launch_m5_linear_t(dl.idx_proj, d_cur_, d_idx_w_,
+                                       T, idx_h, D, D, idx_h, false);
                     launch_m5_dsa_indexer_topk(*q_, d_idx_q_, d_idx_w_, kv, d_idx_scores_,
                                                d_idx_topk_, d_idx_cnt_, pos0, T, idx_h, hp.indexer_top_k);
                 }
@@ -1198,7 +1424,7 @@ private:
                                    use_sparse ? d_idx_topk_ : nullptr,
                                    use_sparse ? d_idx_cnt_ : nullptr,
                                    d_gdp_o_, pos0, T, n_h, hp.indexer_top_k);
-                launch_m5_linear(*q_, dl.wo.ptr, dl.wo.gtype, d_gdp_o_, d_attn_out_, T, D, n_h * hd, n_h * hd, D, false);
+                launch_m5_linear_t(dl.wo, d_gdp_o_, d_attn_out_, T, D, n_h * hd, n_h * hd, D, false);
             }
 
             // 2d. Write Attention update into 3-stream Wide Residual
@@ -1208,18 +1434,18 @@ private:
             if (dl.kind == M5BlockKind::GdpDense) {
                 const uint32_t n_ff = hp.n_ff_arr[il];
                 launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_ffn_read, dl.ffn_norm, d_cur_, T, D, hp.rms_eps);
-                launch_m5_linear(*q_, dl.ffn_up.ptr, dl.ffn_up.gtype, d_cur_, d_ffn_hid_, T, n_ff, D, D, n_ff, false);
+                launch_m5_linear_t(dl.ffn_up, d_cur_, d_ffn_hid_, T, n_ff, D, D, n_ff, false);
                 launch_m5_clamped_sqrelu(*q_, d_ffn_hid_, T * n_ff, hp.relu_clamp);
-                launch_m5_linear(*q_, dl.ffn_down.ptr, dl.ffn_down.gtype, d_ffn_hid_, d_ffn_out_, T, D, n_ff, n_ff, D, false);
+                launch_m5_linear_t(dl.ffn_down, d_ffn_hid_, d_ffn_out_, T, D, n_ff, n_ff, D, false);
                 launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_ffn_out_, T, D);
             } else if (is_moe) {
                 // Shared expert takes POST-attention streams via hc_ffn_read + ffn_norm
                 launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_ffn_read, dl.ffn_norm, d_cur_, T, D, hp.rms_eps);
-                launch_m5_linear(*q_, dl.ffn_up_shexp.ptr, dl.ffn_up_shexp.gtype, d_cur_, d_ffn_hid_,
-                                 T, moe_f_exp_, D, D, moe_f_exp_, false);
+                launch_m5_linear_t(dl.ffn_up_shexp, d_cur_, d_ffn_hid_,
+                                   T, moe_f_exp_, D, D, moe_f_exp_, false);
                 launch_m5_clamped_sqrelu(*q_, d_ffn_hid_, T * moe_f_exp_, hp.relu_clamp);
-                launch_m5_linear(*q_, dl.ffn_down_shexp.ptr, dl.ffn_down_shexp.gtype, d_ffn_hid_, d_shared_out_,
-                                 T, D, moe_f_exp_, moe_f_exp_, D, false);
+                launch_m5_linear_t(dl.ffn_down_shexp, d_ffn_hid_, d_shared_out_,
+                                   T, D, moe_f_exp_, moe_f_exp_, D, false);
 
                 // Zero routed latent accumulator and run L1 GPU experts
                 q_->memset(d_lat_out_, 0, (size_t) T * D_lat * sizeof(float));
@@ -1249,8 +1475,8 @@ private:
 
                 // Routed RMSNorm -> latent_up -> + shared_out -> hc_ffn_write
                 launch_m5_rmsnorm(*q_, d_lat_out_, dl.ffn_routed_norm, d_lat_norm_, T, D_lat, hp.rms_eps);
-                launch_m5_linear(*q_, dl.ffn_latent_up.ptr, dl.ffn_latent_up.gtype, d_lat_norm_, d_ffn_out_,
-                                 T, D, D_lat, D_lat, D, false);
+                launch_m5_linear_t(dl.ffn_latent_up, d_lat_norm_, d_ffn_out_,
+                                   T, D, D_lat, D_lat, D, false);
                 launch_m5_add(*q_, d_ffn_out_, d_shared_out_, T * D);
                 launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_ffn_out_, T, D);
             }
@@ -1273,8 +1499,8 @@ private:
         if (compute_logits && out_logits_last != nullptr) {
             const float* last_stream = d_streams_ + (size_t) (T - 1u) * hp.n_stream * D;
             launch_m5_hc_read_rmsnorm(*q_, last_stream, d_hc_head_read_, d_output_norm_, d_cur_, 1u, D, hp.rms_eps);
-            launch_m5_linear(*q_, d_output_.ptr, d_output_.gtype, d_cur_, d_logits_,
-                             1u, hp.vocab_size, D, D, hp.vocab_size, false);
+            launch_m5_linear_t(d_output_, d_cur_, d_logits_,
+                               1u, hp.vocab_size, D, D, hp.vocab_size, false);
             out_logits_last->resize(hp.vocab_size);
             q_->memcpy(out_logits_last->data(), d_logits_, (size_t) hp.vocab_size * sizeof(float)).wait();
         } else {
@@ -1448,6 +1674,10 @@ private:
     std::vector<int32_t> cur_tokens_;
     std::vector<M5TurnCheckpoint> turn_checkpoints_;
     uint64_t checkpoint_lru_counter_ = 0u;
+
+    // Expert activation frequency telemetry (--dump-expert-freq)
+    std::vector<uint64_t> expert_freq_;
+    uint64_t total_expert_selections_ = 0u;
 };
 
 }  // namespace archi_m5

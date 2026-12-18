@@ -24,9 +24,12 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "../../ds4/kernels/fp4_e2m1_common_b70.hpp"
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -52,6 +55,8 @@ inline constexpr uint32_t kGgmlTypeF32   = 0u;
 inline constexpr uint32_t kGgmlTypeF16   = 1u;
 inline constexpr uint32_t kGgmlTypeBf16  = 30u;
 inline constexpr uint32_t kGgmlTypeMxfp4 = 39u;
+// Internal device-only tensor format: Per-Row Scaled FP8 E4M3FN (1 byte/elem + FP32 scale per output row)
+inline constexpr uint32_t kM5DevTypeFp8Row = 0x1001u;
 
 inline constexpr uint32_t kMxfp4Qk    = 32u;
 inline constexpr uint32_t kMxfp4Bytes = 17u;
@@ -130,6 +135,85 @@ inline bool tensor_to_f32_vec(const uint8_t* data, uint32_t gtype, size_t n_elem
         return true;
     }
     return false;
+}
+
+/// Parallel load-time conversion of a 2D BF16/F16/F32 weight matrix [N, K] into Per-Row Scaled FP8 E4M3FN.
+/// Each output row r in [0, N) gets scale[r] = max(|row|) / 448.0f (or 1.0f if near zero).
+inline bool convert_weight_to_fp8_row_parallel(
+    const uint8_t* src, uint32_t gtype, uint32_t N, uint32_t K,
+    uint8_t* dst_fp8, float* dst_scales, int n_threads = 16) {
+    if (!src || !dst_fp8 || !dst_scales || N == 0u || K == 0u) return false;
+    if (gtype != kGgmlTypeBf16 && gtype != kGgmlTypeF16 && gtype != kGgmlTypeF32) return false;
+
+    auto convert_range = [&](uint32_t r0, uint32_t r1) {
+        if (gtype == kGgmlTypeBf16) {
+            const auto* w = reinterpret_cast<const uint16_t*>(src);
+            for (uint32_t r = r0; r < r1; ++r) {
+                const uint16_t* row = w + (size_t) r * K;
+                float amax = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const float a = std::fabs(bf16_to_f32(row[k]));
+                    if (a > amax) amax = a;
+                }
+                const float sc = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+                const float inv = 1.0f / sc;
+                dst_scales[r] = sc;
+                uint8_t* out = dst_fp8 + (size_t) r * K;
+                for (uint32_t k = 0; k < K; ++k) {
+                    out[k] = archi_own::ds4_fp4::f32_to_fp8_e4m3(bf16_to_f32(row[k]) * inv);
+                }
+            }
+        } else if (gtype == kGgmlTypeF16) {
+            const auto* w = reinterpret_cast<const uint16_t*>(src);
+            for (uint32_t r = r0; r < r1; ++r) {
+                const uint16_t* row = w + (size_t) r * K;
+                float amax = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const float a = std::fabs(fp16_to_f32(row[k]));
+                    if (a > amax) amax = a;
+                }
+                const float sc = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+                const float inv = 1.0f / sc;
+                dst_scales[r] = sc;
+                uint8_t* out = dst_fp8 + (size_t) r * K;
+                for (uint32_t k = 0; k < K; ++k) {
+                    out[k] = archi_own::ds4_fp4::f32_to_fp8_e4m3(fp16_to_f32(row[k]) * inv);
+                }
+            }
+        } else {
+            const auto* w = reinterpret_cast<const float*>(src);
+            for (uint32_t r = r0; r < r1; ++r) {
+                const float* row = w + (size_t) r * K;
+                float amax = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const float a = std::fabs(row[k]);
+                    if (a > amax) amax = a;
+                }
+                const float sc = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+                const float inv = 1.0f / sc;
+                dst_scales[r] = sc;
+                uint8_t* out = dst_fp8 + (size_t) r * K;
+                for (uint32_t k = 0; k < K; ++k) {
+                    out[k] = archi_own::ds4_fp4::f32_to_fp8_e4m3(row[k] * inv);
+                }
+            }
+        }
+    };
+
+    const int nt = (N >= 256u && n_threads > 1) ? (std::min)(n_threads, (int) ((N + 63u) / 64u)) : 1;
+    if (nt <= 1) {
+        convert_range(0u, N);
+        return true;
+    }
+    std::vector<std::thread> ths;
+    ths.reserve((size_t) nt);
+    for (int t = 0; t < nt; ++t) {
+        const uint32_t r0 = (uint32_t) ((uint64_t) t * N / (uint64_t) nt);
+        const uint32_t r1 = (uint32_t) ((uint64_t) (t + 1) * N / (uint64_t) nt);
+        ths.emplace_back(convert_range, r0, r1);
+    }
+    for (auto& th : ths) th.join();
+    return true;
 }
 
 struct M5TensorView {
