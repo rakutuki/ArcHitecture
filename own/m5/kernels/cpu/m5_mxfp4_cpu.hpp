@@ -90,43 +90,46 @@ inline bool cpu_has_avx512_m5() noexcept {
         const char* f3 = archi::env::get("ARCHI_FORCE_CPU_ISA");
         if (f3 != nullptr && std::strcmp(f3, "avx2") == 0) return false;
     }
+    static const bool hw_has_avx512 = []() noexcept -> bool {
 #if defined(__x86_64__) || defined(_M_X64)
-    auto cpuid_ex = [](int leaf, int subleaf, uint32_t out[4]) noexcept {
+        auto cpuid_ex = [](int leaf, int subleaf, uint32_t out[4]) noexcept {
 #  if defined(_MSC_VER)
-        int r[4]{};
-        __cpuidex(r, leaf, subleaf);
-        for (int i = 0; i < 4; ++i) out[i] = (uint32_t) r[i];
+            int r[4]{};
+            __cpuidex(r, leaf, subleaf);
+            for (int i = 0; i < 4; ++i) out[i] = (uint32_t) r[i];
 #  else
-        __cpuid_count(leaf, subleaf, out[0], out[1], out[2], out[3]);
+            __cpuid_count(leaf, subleaf, out[0], out[1], out[2], out[3]);
 #  endif
-    };
-    uint32_t r0[4]{};
-    cpuid_ex(0, 0, r0);
-    if (r0[0] < 7u) return false;
-    uint32_t r1[4]{};
-    cpuid_ex(1, 0, r1);
-    if ((r1[2] & (1u << 27)) == 0u) return false;  // OSXSAVE
-    uint64_t xcr0 = 0;
+        };
+        uint32_t r0[4]{};
+        cpuid_ex(0, 0, r0);
+        if (r0[0] < 7u) return false;
+        uint32_t r1[4]{};
+        cpuid_ex(1, 0, r1);
+        if ((r1[2] & (1u << 27)) == 0u) return false;  // OSXSAVE
+        uint64_t xcr0 = 0;
 #  if defined(_MSC_VER)
-    xcr0 = _xgetbv(0);
+        xcr0 = _xgetbv(0);
 #  else
-    uint32_t lo = 0, hi = 0;
-    __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-    xcr0 = ((uint64_t) hi << 32) | lo;
+        uint32_t lo = 0, hi = 0;
+        __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        xcr0 = ((uint64_t) hi << 32) | lo;
 #  endif
-    // XMM(1), YMM(2), opmask(5), ZMM_Hi256(6), Hi16_ZMM(7) -> 0xE6
-    if ((xcr0 & 0xE6ull) != 0xE6ull) return false;
-    uint32_t r7[4]{};
-    cpuid_ex(7, 0, r7);
-    const bool avx512f = (r7[1] & (1u << 16)) != 0u;
-    const bool avx512dq = (r7[1] & (1u << 17)) != 0u;
-    const bool avx512bw = (r7[1] & (1u << 30)) != 0u;
-    const bool avx512vl = (r7[1] & (1u << 31)) != 0u;
-    const bool avx512vbmi = (r7[2] & (1u << 1)) != 0u;
-    return avx512f && avx512dq && avx512bw && avx512vl && avx512vbmi;
+        // XMM(1), YMM(2), opmask(5), ZMM_Hi256(6), Hi16_ZMM(7) -> 0xE6
+        if ((xcr0 & 0xE6ull) != 0xE6ull) return false;
+        uint32_t r7[4]{};
+        cpuid_ex(7, 0, r7);
+        const bool avx512f = (r7[1] & (1u << 16)) != 0u;
+        const bool avx512dq = (r7[1] & (1u << 17)) != 0u;
+        const bool avx512bw = (r7[1] & (1u << 30)) != 0u;
+        const bool avx512vl = (r7[1] & (1u << 31)) != 0u;
+        const bool avx512vbmi = (r7[2] & (1u << 1)) != 0u;
+        return avx512f && avx512dq && avx512bw && avx512vl && avx512vbmi;
 #else
-    return false;
+        return false;
 #endif
+    }();
+    return hw_has_avx512;
 }
 
 /// Scalar reference dot: bit-identical to one row of ds4_mxfp4::mxfp4_gemv_cpu (same fmaf order).

@@ -274,6 +274,63 @@ struct StoreFp8VecKernel {
     }
 };
 
+inline float m5_dsa_fp8_to_f32_fast(uint32_t b) noexcept {
+    const uint32_t ax = b & 0x7Fu;
+    const uint32_t s = (b & 0x80u) << 24;
+    const float norm_f = sycl::bit_cast<float>(s | ((ax + 960u) << 20));
+    const float sub_f = (norm_f - sycl::bit_cast<float>(s | 0x3C000000u)) * 2.0f;
+    const float v = ((b & 0x78u) == 0u) ? sub_f : norm_f;
+    return (ax == 0x7Fu) ? 0.0f : v;
+}
+
+template <uint32_t NBINS>
+inline void m5_find_radix_bucket_desc(const sycl::nd_item<1>& it,
+                                      const sycl::local_accessor<uint32_t, 1>& hist,
+                                      const sycl::local_accessor<uint32_t, 1>& meta,
+                                      uint32_t target_k) {
+    constexpr uint32_t kStride = NBINS / 256u;
+    auto grp = it.get_group();
+    auto sg = it.get_sub_group();
+    const uint32_t lid = (uint32_t) it.get_local_id(0);
+    const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+    const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+
+    const uint32_t b_hi = (NBINS - 1u) - lid * kStride;
+    uint32_t my_sum = 0u;
+    for (uint32_t s = 0u; s < kStride; ++s) {
+        my_sum += hist[b_hi - s];
+    }
+    const uint32_t sg_inc = sycl::inclusive_scan_over_group(sg, my_sum, sycl::plus<uint32_t>());
+    const uint32_t sg_exc = sg_inc - my_sum;
+    if (lane == 15u) meta[16u + sg_id] = sg_inc;
+    if (lid == 0u) {
+        meta[14] = 0u;
+        meta[15] = 0u;
+    }
+    sycl::group_barrier(grp);
+
+    uint32_t sg_base = 0u;
+    for (uint32_t s = 0u; s < sg_id; ++s) sg_base += meta[16u + s];
+    const uint32_t before = sg_base + sg_exc;
+    const uint32_t after = sg_base + sg_inc;
+    if (before < target_k && after >= target_k) {
+        uint32_t acc = before;
+        uint32_t bf = 0u;
+        for (uint32_t s = 0u; s < kStride; ++s) {
+            const uint32_t b = b_hi - s;
+            const uint32_t c = hist[b];
+            if (acc + c >= target_k) {
+                bf = b;
+                break;
+            }
+            acc += c;
+        }
+        meta[14] = bf;
+        meta[15] = target_k - acc;
+    }
+    sycl::group_barrier(grp);
+}
+
 inline uint32_t m5_f32_to_sortable_u32(float v) noexcept {
     const uint32_t u = sycl::bit_cast<uint32_t>(v);
     const uint32_t mask = (uint32_t) (-((int32_t) (u >> 31))) | 0x80000000u;
@@ -329,7 +386,7 @@ struct M5IndexerScoreFp8Kernel {
         const uint32_t n_el = (idx_d + 15u) / 16u;
         for (uint32_t c = 0; c < n_el; ++c) {
             const uint32_t d = lane + c * 16u;
-            k_reg[c] = (d < idx_d) ? (ds4_fp4::fp8_e4m3_to_f32(kj[d]) * ks) : 0.0f;
+            k_reg[c] = (d < idx_d) ? (m5_dsa_fp8_to_f32_fast(kj[d]) * ks) : 0.0f;
         }
 
         float total = 0.0f;
@@ -393,23 +450,14 @@ struct M5DsaRadixTopK2PassKernel {
         }
         sycl::group_barrier(grp);
 
-        if (lid == 0u) {
-            uint32_t acc = 0u, b1 = 0u;
-            for (int32_t b = 2047; b >= 0; --b) {
-                const uint32_t c = hist[b];
-                if (acc + c >= K) { b1 = (uint32_t) b; break; }
-                acc += c;
-            }
-            meta[0] = b1;
-            meta[1] = K - acc;
-            out_counts[t] = (int32_t) K;
-        }
-        sycl::group_barrier(grp);
-        const uint32_t b1 = meta[0];
-        const uint32_t rem1 = meta[1];
+        if (lid == 0u) out_counts[t] = (int32_t) K;
+        detail_m5_dsa::m5_find_radix_bucket_desc<2048u>(it, hist, meta, K);
+        const uint32_t b1 = meta[14];
+        const uint32_t rem1 = meta[15];
 
         // Pass 2: middle 11 bits [20..10] within bucket b1
         for (uint32_t b = lid; b < 2048u; b += lsz) hist[b] = 0u;
+        if (lid == 0u) meta[8] = 0u;
         sycl::group_barrier(grp);
 
         for (uint32_t i = lid; i < N; i += lsz) {
@@ -422,22 +470,10 @@ struct M5DsaRadixTopK2PassKernel {
         }
         sycl::group_barrier(grp);
 
-        if (lid == 0u) {
-            uint32_t acc = 0u, b2 = 0u;
-            for (int32_t b = 2047; b >= 0; --b) {
-                const uint32_t c = hist[b];
-                if (acc + c >= rem1) { b2 = (uint32_t) b; break; }
-                acc += c;
-            }
-            meta[2] = b2;
-            meta[3] = rem1 - acc;       // needed inside prefix22
-            meta[4] = hist[b2];         // total count inside prefix22
-            meta[8] = 0u;               // atomic write cursor
-        }
-        sycl::group_barrier(grp);
-        const uint32_t b2 = meta[2];
-        const uint32_t rem2 = meta[3];
-        const uint32_t cnt22 = meta[4];
+        detail_m5_dsa::m5_find_radix_bucket_desc<2048u>(it, hist, meta, rem1);
+        const uint32_t b2 = meta[14];
+        const uint32_t rem2 = meta[15];
+        const uint32_t cnt22 = hist[b2];
         const uint32_t prefix22 = (b1 << 11) | b2;
 
         // Fast 2-pass emit when the entire boundary bucket fits (common case!)
@@ -456,6 +492,7 @@ struct M5DsaRadixTopK2PassKernel {
 
         // Exact tie-bucket refinement only when cnt22 > rem2 (rare): find exact lower-10b threshold in SLM
         for (uint32_t b = lid; b < 1024u; b += lsz) hist[b] = 0u;
+        if (lid == 0u) meta[8] = 0u;
         sycl::group_barrier(grp);
 
         for (uint32_t i = lid; i < N; i += lsz) {
@@ -468,24 +505,11 @@ struct M5DsaRadixTopK2PassKernel {
         }
         sycl::group_barrier(grp);
 
-        if (lid == 0u) {
-            uint32_t acc = 0u, b3 = 0u;
-            for (int32_t b = 1023; b >= 0; --b) {
-                const uint32_t c = hist[b];
-                if (acc + c >= rem2) { b3 = (uint32_t) b; break; }
-                acc += c;
-            }
-            const uint32_t thresh = (prefix22 << 10) | b3;
-            const uint32_t eq_need = rem2 - acc;
-            meta[5] = thresh;
-            meta[6] = K - eq_need;
-            meta[7] = eq_need;
-        }
-        sycl::group_barrier(grp);
-
-        const uint32_t thresh = meta[5];
-        const uint32_t gt_cnt = meta[6];
-        const uint32_t eq_need = meta[7];
+        detail_m5_dsa::m5_find_radix_bucket_desc<1024u>(it, hist, meta, rem2);
+        const uint32_t b3 = meta[14];
+        const uint32_t eq_need = meta[15];
+        const uint32_t thresh = (prefix22 << 10) | b3;
+        const uint32_t gt_cnt = K - eq_need;
 
         for (uint32_t i = lid; i < N; i += lsz) {
             const uint32_t u = m5_f32_to_sortable_u32(row_s[i]);
@@ -590,8 +614,8 @@ struct M5DsaSharedGqaKernel {
                 if (pos >= 0) {
                     const float ks = k_scale[pos];
                     const float vs = v_scale[pos];
-                    slm_k[idx] = ds4_fp4::fp8_e4m3_to_f32(k_fp8[(size_t) pos * head_dim + d]) * ks;
-                    slm_v[idx] = ds4_fp4::fp8_e4m3_to_f32(v_fp8[(size_t) pos * head_dim + d]) * vs;
+                    slm_k[idx] = m5_dsa_fp8_to_f32_fast(k_fp8[(size_t) pos * head_dim + d]) * ks;
+                    slm_v[idx] = m5_dsa_fp8_to_f32_fast(v_fp8[(size_t) pos * head_dim + d]) * vs;
                 } else {
                     slm_k[idx] = 0.0f;
                     slm_v[idx] = 0.0f;
@@ -796,7 +820,7 @@ struct M5IndexerScoreFp8T1PosKernel {
             float k_reg[16];
             for (uint32_t c = 0u; c < n_el; ++c) {
                 const uint32_t d = lane + c * 16u;
-                k_reg[c] = (d < idx_d) ? (ds4_fp4::fp8_e4m3_to_f32(kj[d]) * ks) : 0.0f;
+                k_reg[c] = (d < idx_d) ? (m5_dsa_fp8_to_f32_fast(kj[d]) * ks) : 0.0f;
             }
             float total = 0.0f;
             for (uint32_t h = 0u; h < idx_h; ++h) {
@@ -852,22 +876,13 @@ struct M5DsaRadixTopK2PassT1PosKernel {
         }
         sycl::group_barrier(grp);
 
-        if (lid == 0u) {
-            uint32_t acc = 0u, b1 = 0u;
-            for (int32_t b = 2047; b >= 0; --b) {
-                const uint32_t c = hist[b];
-                if (acc + c >= K) { b1 = (uint32_t) b; break; }
-                acc += c;
-            }
-            meta[0] = b1;
-            meta[1] = K - acc;
-            out_counts[0] = (int32_t) K;
-        }
-        sycl::group_barrier(grp);
-        const uint32_t b1 = meta[0];
-        const uint32_t rem1 = meta[1];
+        if (lid == 0u) out_counts[0] = (int32_t) K;
+        detail_m5_dsa::m5_find_radix_bucket_desc<2048u>(it, hist, meta, K);
+        const uint32_t b1 = meta[14];
+        const uint32_t rem1 = meta[15];
 
         for (uint32_t b = lid; b < 2048u; b += lsz) hist[b] = 0u;
+        if (lid == 0u) meta[8] = 0u;
         sycl::group_barrier(grp);
 
         for (uint32_t i = lid; i < N; i += lsz) {
@@ -880,22 +895,10 @@ struct M5DsaRadixTopK2PassT1PosKernel {
         }
         sycl::group_barrier(grp);
 
-        if (lid == 0u) {
-            uint32_t acc = 0u, b2 = 0u;
-            for (int32_t b = 2047; b >= 0; --b) {
-                const uint32_t c = hist[b];
-                if (acc + c >= rem1) { b2 = (uint32_t) b; break; }
-                acc += c;
-            }
-            meta[2] = b2;
-            meta[3] = rem1 - acc;
-            meta[4] = hist[b2];
-            meta[8] = 0u;
-        }
-        sycl::group_barrier(grp);
-        const uint32_t b2 = meta[2];
-        const uint32_t rem2 = meta[3];
-        const uint32_t cnt22 = meta[4];
+        detail_m5_dsa::m5_find_radix_bucket_desc<2048u>(it, hist, meta, rem1);
+        const uint32_t b2 = meta[14];
+        const uint32_t rem2 = meta[15];
+        const uint32_t cnt22 = hist[b2];
         const uint32_t prefix22 = (b1 << 11) | b2;
 
         if (cnt22 == rem2) {
@@ -912,6 +915,7 @@ struct M5DsaRadixTopK2PassT1PosKernel {
         }
 
         for (uint32_t b = lid; b < 1024u; b += lsz) hist[b] = 0u;
+        if (lid == 0u) meta[8] = 0u;
         sycl::group_barrier(grp);
 
         for (uint32_t i = lid; i < N; i += lsz) {
@@ -924,24 +928,11 @@ struct M5DsaRadixTopK2PassT1PosKernel {
         }
         sycl::group_barrier(grp);
 
-        if (lid == 0u) {
-            uint32_t acc = 0u, b3 = 0u;
-            for (int32_t b = 1023; b >= 0; --b) {
-                const uint32_t c = hist[b];
-                if (acc + c >= rem2) { b3 = (uint32_t) b; break; }
-                acc += c;
-            }
-            const uint32_t thresh = (prefix22 << 10) | b3;
-            const uint32_t eq_need = rem2 - acc;
-            meta[5] = thresh;
-            meta[6] = K - eq_need;
-            meta[7] = eq_need;
-        }
-        sycl::group_barrier(grp);
-
-        const uint32_t thresh = meta[5];
-        const uint32_t gt_cnt = meta[6];
-        const uint32_t eq_need = meta[7];
+        detail_m5_dsa::m5_find_radix_bucket_desc<1024u>(it, hist, meta, rem2);
+        const uint32_t b3 = meta[14];
+        const uint32_t eq_need = meta[15];
+        const uint32_t thresh = (prefix22 << 10) | b3;
+        const uint32_t gt_cnt = K - eq_need;
 
         for (uint32_t i = lid; i < N; i += lsz) {
             const uint32_t u = m5_f32_to_sortable_u32(scores[i]);
@@ -1031,8 +1022,8 @@ struct M5DsaSharedGqaT1PosKernel {
                 if (pos >= 0) {
                     const float ks = k_scale[pos];
                     const float vs = v_scale[pos];
-                    slm_k[idx] = ds4_fp4::fp8_e4m3_to_f32(k_fp8[(size_t) pos * head_dim + d]) * ks;
-                    slm_v[idx] = ds4_fp4::fp8_e4m3_to_f32(v_fp8[(size_t) pos * head_dim + d]) * vs;
+                    slm_k[idx] = m5_dsa_fp8_to_f32_fast(k_fp8[(size_t) pos * head_dim + d]) * ks;
+                    slm_v[idx] = m5_dsa_fp8_to_f32_fast(v_fp8[(size_t) pos * head_dim + d]) * vs;
                 } else {
                     slm_k[idx] = 0.0f;
                     slm_v[idx] = 0.0f;
@@ -1141,7 +1132,7 @@ inline void launch_m5_dsa_indexer_topk(sycl::queue& q, const float* q_idx, const
     // O(N) SLM 2-pass Radix Histogram Top-K (no Bitonic Sort needed for Softmax attention)
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(2048u), h);
-        sycl::local_accessor<uint32_t, 1> meta(sycl::range<1>(16u), h);
+        sycl::local_accessor<uint32_t, 1> meta(sycl::range<1>(32u), h);
         h.parallel_for(sycl::nd_range<1>((size_t) T * 256u, 256u),
                        detail_m5_dsa::M5DsaRadixTopK2PassKernel{
                            scratch_scores, out_ids, out_counts, T, score_stride, top_k, pos0, hist, meta});
@@ -1222,7 +1213,7 @@ inline void launch_m5_dsa_indexer_topk_t1_pos(sycl::queue& q, const float* q_idx
     });
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(2048u), h);
-        sycl::local_accessor<uint32_t, 1> meta(sycl::range<1>(16u), h);
+        sycl::local_accessor<uint32_t, 1> meta(sycl::range<1>(32u), h);
         h.parallel_for(sycl::nd_range<1>(wg, wg),
                        detail_m5_dsa::M5DsaRadixTopK2PassT1PosKernel{
                            scratch_scores, out_ids, out_counts, score_stride, top_k, d_pos, hist, meta});

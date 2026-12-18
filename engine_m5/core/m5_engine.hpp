@@ -654,6 +654,7 @@ public:
         doorbell_ok_ = false;
         decode_step_seq_ = 0u;
         d_l1_xmx_tiles_ = nullptr;
+        xmx_scratch_ = {};
         d_l1_csr_tok_ = nullptr;
         d_l1_csr_task_ = nullptr;
         d_l1_csr_w_ = nullptr;
@@ -1469,7 +1470,8 @@ private:
     inline void launch_m5_linear_t(const M5DeviceTensor& t, const float* X, float* Y,
                                    uint32_t T, uint32_t N, uint32_t K,
                                    uint32_t x_stride, uint32_t y_stride, bool accumulate = false) {
-        launch_m5_linear(*q_, t.ptr, t.gtype, X, Y, T, N, K, x_stride, y_stride, accumulate, t.row_scales);
+        launch_m5_linear(*q_, t.ptr, t.gtype, X, Y, T, N, K, x_stride, y_stride, accumulate, t.row_scales,
+                         xmx_enabled_ ? &xmx_scratch_ : nullptr);
     }
 
     bool prepare_trunk_layout_and_alloc(std::string& err) {
@@ -1887,6 +1889,16 @@ private:
             !d_l1_hid_ || !d_l1_tout_ || !d_logits_) {
             return false;
         }
+        if (xmx_enabled_) {
+            const uint32_t max_xmx_k = (std::max)({D, max_ff, D_lat, dsa_q_dim});
+            const size_t x_elems = (size_t) T * max_xmx_k;
+            const size_t w_elems = (size_t) 1024u * 4096u;
+            xmx_scratch_.x_bf16 = alloc_dev<uint16_t>(x_elems, err, "d_xmx_x_bf16");
+            xmx_scratch_.w_bf16 = alloc_dev<uint16_t>(w_elems, err, "d_xmx_w_bf16");
+            if (!xmx_scratch_.x_bf16 || !xmx_scratch_.w_bf16) return false;
+            xmx_scratch_.max_x_elems = x_elems;
+            xmx_scratch_.max_w_elems = w_elems;
+        }
 
         // Pinned USM host buffers for async zero-stall D2H/H2D cold-MoE & grouped L1 handoff
         h_pin_route_ids_    = alloc_host_pinned<int32_t>(max_tasks, err, "h_pin_route_ids");
@@ -2161,7 +2173,7 @@ private:
         const size_t c_dn_off = l1_down_offset_;
         const size_t n_tot = (size_t) D_lat;
 
-        if (n_cold <= 3u && pool_.size() > 1) {
+        if (n_cold <= 4u && pool_.size() > 1) {
             std::memset(lat_cold_out, 0, n_tot * sizeof(float));
             const int nw = pool_.size();
             for (uint32_t ci = 0; ci < n_cold; ++ci) {
@@ -2919,6 +2931,7 @@ private:
     float* d_route_w_ = nullptr;
     uint32_t *d_l1_beg_ = nullptr, *d_l1_end_ = nullptr;
     float *d_l1_hid_ = nullptr, *d_l1_tout_ = nullptr, *d_logits_ = nullptr;
+    M5XmxScratch xmx_scratch_{};
 
     // Host scratch (Pinned USM + fixed 64B-aligned pools + CSR buckets) & async CPU pool
     uint32_t active_chunk_t_ = kMaxChunkT;

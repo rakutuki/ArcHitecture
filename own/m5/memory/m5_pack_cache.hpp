@@ -383,7 +383,8 @@ public:
         const std::wstring wp = detail_pack::utf8_to_wide(path);
         HANDLE hf = CreateFileW(wp.c_str(), GENERIC_READ,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (hf == INVALID_HANDLE_VALUE) {
             err = "pack_cache: CreateFileW mmap failed: " + path + " (winerr=" + std::to_string(GetLastError()) + ")";
             return false;
