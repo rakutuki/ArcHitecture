@@ -514,12 +514,23 @@ public:
                 shutdown();
                 return false;
             }
+            // Stream GPU regions first and close FILE_FLAG_NO_BUFFERING before opening mmap views,
+            // so Windows Cache Manager never invalidates standby pages of the mapped host pools.
+            if (!load_pack_cache_regions(*q_, cfg_.pack_cache_path, cached_hdr,
+                                         d_trunk_blob_, d_l1_pool_,
+                                         nullptr, nullptr, err)) {
+                shutdown();
+                return false;
+            }
             const size_t cold_bytes = (size_t) cached_hdr.cold_bytes;
             std::string mmap_err;
             const bool mapped_host =
                 (embd_nbytes == 0u || h_embd_ram_.map_file_view(cfg_.pack_cache_path, cached_hdr.embd_offset, embd_nbytes, mmap_err)) &&
                 (cold_bytes == 0u || h_cold_pool_.map_file_view(cfg_.pack_cache_path, cached_hdr.cold_offset, cold_bytes, mmap_err));
-            if (!mapped_host) {
+            if (mapped_host) {
+                (void) h_embd_ram_.prefetch_to_ram();
+                (void) h_cold_pool_.prefetch_to_ram();
+            } else {
                 h_embd_ram_.reset();
                 h_cold_pool_.reset();
                 if ((embd_nbytes > 0u && !h_embd_ram_.allocate(embd_nbytes)) ||
@@ -528,14 +539,12 @@ public:
                     shutdown();
                     return false;
                 }
-            }
-            void* host_embd_dst = mapped_host ? nullptr : static_cast<void*>(h_embd_ram_.get());
-            void* host_cold_dst = mapped_host ? nullptr : static_cast<void*>(h_cold_pool_.get());
-            if (!load_pack_cache_regions(*q_, cfg_.pack_cache_path, cached_hdr,
-                                         d_trunk_blob_, d_l1_pool_,
-                                         host_embd_dst, host_cold_dst, err)) {
-                shutdown();
-                return false;
+                if (!load_pack_cache_regions(*q_, cfg_.pack_cache_path, cached_hdr,
+                                             nullptr, nullptr,
+                                             h_embd_ram_.get(), h_cold_pool_.get(), err)) {
+                    shutdown();
+                    return false;
+                }
             }
             model_.release_mappings();
             pack_cache_status_ = "hit";
@@ -2178,7 +2187,7 @@ private:
         const size_t c_dn_off = l1_down_offset_;
         const size_t n_tot = (size_t) D_lat;
 
-        if (n_cold <= 4u && pool_.size() > 1) {
+        if (n_cold <= 2u && pool_.size() > 1) {
             std::memset(lat_cold_out, 0, n_tot * sizeof(float));
             const int nw = pool_.size();
             for (uint32_t ci = 0; ci < n_cold; ++ci) {

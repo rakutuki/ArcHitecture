@@ -383,8 +383,7 @@ public:
         const std::wstring wp = detail_pack::utf8_to_wide(path);
         HANDLE hf = CreateFileW(wp.c_str(), GENERIC_READ,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                nullptr, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hf == INVALID_HANDLE_VALUE) {
             err = "pack_cache: CreateFileW mmap failed: " + path + " (winerr=" + std::to_string(GetLastError()) + ")";
             return false;
@@ -469,6 +468,41 @@ public:
         }
         size_ = 0u;
         alloc_size_ = 0u;
+    }
+
+    bool prefetch_to_ram() const noexcept {
+        if (!is_mmap_ || !map_base_ || mmap_len_ == 0u) return true;
+#if defined(_WIN32)
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (!GlobalMemoryStatusEx(&ms)) return false;
+        if (ms.ullAvailPhys < (uint64_t) size_ + (6ull << 30)) return false;
+
+        struct M5WinMemRange {
+            void* VirtualAddress;
+            SIZE_T NumberOfBytes;
+        };
+        static_assert(sizeof(M5WinMemRange) == 2u * sizeof(void*), "WIN32_MEMORY_RANGE_ENTRY ABI mismatch");
+        using PfnPrefetchVirtualMemory = BOOL(WINAPI*)(HANDLE, ULONG_PTR, M5WinMemRange*, ULONG);
+
+        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+        if (!hK32) return false;
+        auto pPrefetch = reinterpret_cast<PfnPrefetchVirtualMemory>(
+            reinterpret_cast<void*>(GetProcAddress(hK32, "PrefetchVirtualMemory")));
+        if (!pPrefetch) return false;
+
+        constexpr size_t kChunk = 64ull * 1024ull * 1024ull;
+        const size_t n_entries = (mmap_len_ + kChunk - 1u) / kChunk;
+        std::vector<M5WinMemRange> entries;
+        entries.reserve(n_entries);
+        for (size_t off = 0u; off < mmap_len_; off += kChunk) {
+            const size_t len = (std::min)(kChunk, mmap_len_ - off);
+            entries.push_back(M5WinMemRange{map_base_ + off, (SIZE_T) len});
+        }
+        return pPrefetch(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0u) != FALSE;
+#else
+        return true;
+#endif
     }
 
     uint8_t* get() noexcept { return ptr_; }
