@@ -1571,8 +1571,7 @@ private:
 
         h_embd_ram_.reset();
         if (embd_nbytes > 0u) {
-            h_embd_ram_.reset(new (std::nothrow) uint8_t[embd_nbytes]);
-            if (!h_embd_ram_) {
+            if (!h_embd_ram_.allocate(embd_nbytes)) {
                 err = "M5Engine: Host RAM OOM allocating token_embd (" + std::to_string(embd_nbytes) + " B)";
                 return false;
             }
@@ -1592,8 +1591,7 @@ private:
         h_cold_pool_.reset();
         if (n_cold > 0u && l1_slot_stride_ > 0u) {
             const size_t cold_bytes = (size_t) n_cold * l1_slot_stride_;
-            h_cold_pool_.reset(new (std::nothrow) uint8_t[cold_bytes]);
-            if (!h_cold_pool_) {
+            if (!h_cold_pool_.allocate(cold_bytes)) {
                 err = "M5Engine: Host RAM OOM allocating cold MXFP4 pool (" + std::to_string(cold_bytes) + " B)";
                 return false;
             }
@@ -2780,8 +2778,8 @@ private:
     int32_t* d_slot_table_ = nullptr;
     uint32_t tok_embd_gtype_ = 0u;
     size_t tok_embd_row_bytes_ = 0u;
-    std::unique_ptr<uint8_t[]> h_embd_ram_;
-    std::unique_ptr<uint8_t[]> h_cold_pool_;
+    M5AlignedBuffer h_embd_ram_;
+    M5AlignedBuffer h_cold_pool_;
     std::vector<int32_t> cold_slot_table_;
     uint32_t moe_f_exp_ = 0u;
     size_t moe_up_row_bytes_ = 0u;

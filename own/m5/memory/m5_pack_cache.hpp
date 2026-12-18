@@ -215,7 +215,7 @@ public:
         close();
         const std::wstring wp = utf8_to_wide(path);
         h_ = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h_ == INVALID_HANDLE_VALUE) {
             err = "pack_cache: cannot open for read: " + path + " (winerr=" + std::to_string(GetLastError()) + ")";
             return false;
@@ -227,7 +227,7 @@ public:
         close();
         const std::wstring wp = utf8_to_wide(path);
         h_ = CreateFileW(wp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h_ == INVALID_HANDLE_VALUE) {
             err = "pack_cache: cannot create for write: " + path + " (winerr=" + std::to_string(GetLastError()) + ")";
             return false;
@@ -285,7 +285,7 @@ public:
     }
 
     bool flush() {
-        return (h_ != INVALID_HANDLE_VALUE) ? (FlushFileBuffers(h_) != 0) : true;
+        return true;  // FILE_FLAG_NO_BUFFERING writes directly to disk; no OS file cache to flush
     }
 
     void close() noexcept {
@@ -343,6 +343,56 @@ inline uint64_t compute_header_checksum(M5PackCacheHeader h) noexcept {
 }
 
 }  // namespace detail_pack
+
+/// 4 KiB-aligned & 4 KiB-padded RAII buffer (VirtualAlloc on Windows) for zero-copy FILE_FLAG_NO_BUFFERING I/O.
+class M5AlignedBuffer {
+public:
+    M5AlignedBuffer() = default;
+    ~M5AlignedBuffer() { reset(); }
+    M5AlignedBuffer(const M5AlignedBuffer&) = delete;
+    M5AlignedBuffer& operator=(const M5AlignedBuffer&) = delete;
+
+    bool allocate(size_t logical_bytes) noexcept {
+        reset();
+        if (logical_bytes == 0u) return true;
+        const size_t alloc_bytes = (size_t) detail_pack::pack_align_up(logical_bytes);
+#if defined(_WIN32)
+        void* p = VirtualAlloc(nullptr, alloc_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!p) return false;
+        ptr_ = static_cast<uint8_t*>(p);
+#else
+        ptr_ = new (std::nothrow) uint8_t[alloc_bytes];
+        if (!ptr_) return false;
+#endif
+        size_ = logical_bytes;
+        alloc_size_ = alloc_bytes;
+        return true;
+    }
+
+    void reset() noexcept {
+        if (ptr_) {
+#if defined(_WIN32)
+            VirtualFree(ptr_, 0, MEM_RELEASE);
+#else
+            delete[] ptr_;
+#endif
+            ptr_ = nullptr;
+        }
+        size_ = 0u;
+        alloc_size_ = 0u;
+    }
+
+    uint8_t* get() noexcept { return ptr_; }
+    const uint8_t* get() const noexcept { return ptr_; }
+    size_t size() const noexcept { return size_; }
+    size_t padded_size() const noexcept { return alloc_size_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    uint8_t* ptr_ = nullptr;
+    size_t size_ = 0u;
+    size_t alloc_size_ = 0u;
+};
 
 inline M5PackFingerprint compute_pack_fingerprint(const std::vector<m5_io::M5MappedFile>& shards,
                                                   const std::string& expert_profile_path) {
@@ -426,7 +476,9 @@ inline bool read_and_validate_pack_header(const std::string& cache_path,
         miss_reason = "file shorter than 4 KiB header";
         return false;
     }
-    if (!sf.read_exact(&out_hdr, sizeof(out_hdr), miss_reason)) return false;
+    alignas(kM5PackAlignBytes) uint8_t hdr_page[kM5PackAlignBytes]{};
+    if (!sf.read_exact(hdr_page, kM5PackAlignBytes, miss_reason)) return false;
+    std::memcpy(&out_hdr, hdr_page, sizeof(out_hdr));
 #else
     std::ifstream sf(cache_path, std::ios::binary | std::ios::ate);
     if (!sf) { miss_reason = "cannot open pack cache"; return false; }
@@ -500,22 +552,22 @@ inline bool load_pack_cache_regions(sycl::queue& q,
                                     void* h_embd_ram,
                                     void* h_cold_pool,
                                     std::string& err) {
-    // Allocate double-buffered Pinned USM staging buffers (64 MiB each, or smaller if GPU data < 64 MiB).
+    // Allocate double-buffered 4 KiB-aligned Pinned USM staging buffers (64 MiB each, or smaller if GPU data < 64 MiB).
     const size_t max_gpu_region = (size_t) (std::max)(hdr.trunk_bytes, hdr.l1_bytes);
     const size_t stage_bytes = (max_gpu_region > 0u)
                                    ? (std::min)(kM5PackDmaChunkBytes, (size_t) detail_pack::pack_align_up(max_gpu_region))
                                    : 0u;
     uint8_t* pin[2] = {nullptr, nullptr};
-    std::unique_ptr<uint8_t[]> fallback[2];
+    M5AlignedBuffer fallback[2];
     uint8_t* stage[2] = {nullptr, nullptr};
     if (stage_bytes > 0u) {
         for (int b = 0; b < 2; ++b) {
             pin[b] = sycl::malloc_host<uint8_t>(stage_bytes, q);
-            if (pin[b]) {
+            if (pin[b] && (((uintptr_t) pin[b] & (kM5PackAlignBytes - 1u)) == 0u)) {
                 stage[b] = pin[b];
             } else {
-                fallback[b].reset(new (std::nothrow) uint8_t[stage_bytes]);
-                if (!fallback[b]) {
+                if (pin[b]) { sycl::free(pin[b], q); pin[b] = nullptr; }
+                if (!fallback[b].allocate(stage_bytes)) {
                     for (int k = 0; k < 2; ++k) if (pin[k]) sycl::free(pin[k], q);
                     err = "pack_cache: Host OOM allocating DMA read staging buffer";
                     return false;
@@ -548,11 +600,12 @@ inline bool load_pack_cache_regions(sycl::queue& q,
         uint64_t off = 0u;
         while (off < bytes) {
             const size_t chunk = (size_t) (std::min)((uint64_t) stage_bytes, bytes - off);
+            const size_t aligned_chunk = (size_t) detail_pack::pack_align_up(chunk);
             if (active[cur]) {
                 ev[cur].wait();
                 active[cur] = false;
             }
-            if (!sf.read_exact(stage[cur], chunk, err)) return false;
+            if (!sf.read_exact(stage[cur], aligned_chunk, err)) return false;
             ev[cur] = q.memcpy(static_cast<uint8_t*>(dev_dst) + off, stage[cur], chunk);
             active[cur] = true;
             cur ^= 1;
@@ -567,7 +620,19 @@ inline bool load_pack_cache_regions(sycl::queue& q,
     auto read_host_region = [&](uint64_t file_off, void* host_dst, uint64_t bytes) -> bool {
         if (bytes == 0u || host_dst == nullptr) return true;
         if (!sf.seek(file_off, err)) return false;
-        return sf.read_exact(host_dst, (size_t) bytes, err);
+        auto* dst = static_cast<uint8_t*>(host_dst);
+        if ((((uintptr_t) dst) & (kM5PackAlignBytes - 1u)) != 0u) {
+            err = "pack_cache: unaligned host_dst for FILE_FLAG_NO_BUFFERING";
+            return false;
+        }
+        uint64_t off = 0u;
+        while (off < bytes) {
+            const size_t chunk = (size_t) (std::min)((uint64_t) kM5PackDmaChunkBytes, bytes - off);
+            const size_t aligned_chunk = (size_t) detail_pack::pack_align_up(chunk);
+            if (!sf.read_exact(dst + off, aligned_chunk, err)) return false;
+            off += chunk;
+        }
+        return true;
     };
 #else
     std::ifstream sf(cache_path, std::ios::binary);
@@ -687,16 +752,16 @@ inline bool save_pack_cache_file(sycl::queue& q,
                                    ? (std::min)(kM5PackDmaChunkBytes, (size_t) detail_pack::pack_align_up(max_gpu_region))
                                    : 0u;
     uint8_t* pin[2] = {nullptr, nullptr};
-    std::unique_ptr<uint8_t[]> fallback[2];
+    M5AlignedBuffer fallback[2];
     uint8_t* stage[2] = {nullptr, nullptr};
     if (stage_bytes > 0u) {
         for (int b = 0; b < 2; ++b) {
             pin[b] = sycl::malloc_host<uint8_t>(stage_bytes, q);
-            if (pin[b]) {
+            if (pin[b] && (((uintptr_t) pin[b] & (kM5PackAlignBytes - 1u)) == 0u)) {
                 stage[b] = pin[b];
             } else {
-                fallback[b].reset(new (std::nothrow) uint8_t[stage_bytes]);
-                if (!fallback[b]) {
+                if (pin[b]) { sycl::free(pin[b], q); pin[b] = nullptr; }
+                if (!fallback[b].allocate(stage_bytes)) {
                     for (int k = 0; k < 2; ++k) if (pin[k]) sycl::free(pin[k], q);
                     err = "pack_cache: Host OOM allocating DMA write staging buffer";
                     return false;
@@ -722,9 +787,9 @@ inline bool save_pack_cache_file(sycl::queue& q,
     };
 
     q.wait();
-    uint8_t hdr_page[kM5PackAlignBytes]{};
+    alignas(kM5PackAlignBytes) uint8_t hdr_page[kM5PackAlignBytes]{};
     std::memcpy(hdr_page, &hdr, sizeof(hdr));
-    uint8_t zero_pad[kM5PackAlignBytes]{};
+    alignas(kM5PackAlignBytes) uint8_t tail_page[kM5PackAlignBytes]{};
 
 #if defined(_WIN32)
     detail_pack::SeqFile sf;
@@ -733,13 +798,10 @@ inline bool save_pack_cache_file(sycl::queue& q,
 
     uint64_t written = kM5PackAlignBytes;
     auto write_pad_to = [&](uint64_t target_off) -> bool {
-        if (target_off > written) {
-            const size_t pad = (size_t) (target_off - written);
-            if (pad > kM5PackAlignBytes) { err = "pack_cache: internal pad overflow"; return false; }
-            if (!sf.write_exact(zero_pad, pad, err)) return false;
-            written += pad;
-        }
-        return true;
+        if (target_off == written) return true;
+        err = "pack_cache: internal file offset alignment mismatch (" +
+              std::to_string(written) + " != " + std::to_string(target_off) + ")";
+        return false;
     };
 
     auto dump_gpu_region = [&](uint64_t target_off, const void* dev_src, uint64_t bytes) -> bool {
@@ -752,14 +814,18 @@ inline bool save_pack_cache_file(sycl::queue& q,
         int cur = 0;
         while (off < bytes) {
             const size_t chunk = (size_t) (std::min)((uint64_t) stage_bytes, bytes - off);
+            const size_t aligned_chunk = (size_t) detail_pack::pack_align_up(chunk);
             const uint64_t next_off = off + chunk;
             if (next_off < bytes) {
                 const size_t next_chunk = (size_t) (std::min)((uint64_t) stage_bytes, bytes - next_off);
                 ev[cur ^ 1] = q.memcpy(stage[cur ^ 1], static_cast<const uint8_t*>(dev_src) + next_off, next_chunk);
             }
             ev[cur].wait();
-            if (!sf.write_exact(stage[cur], chunk, err)) return false;
-            written += chunk;
+            if (aligned_chunk > chunk) {
+                std::memset(stage[cur] + chunk, 0, aligned_chunk - chunk);
+            }
+            if (!sf.write_exact(stage[cur], aligned_chunk, err)) return false;
+            written += aligned_chunk;
             off = next_off;
             cur ^= 1;
         }
@@ -769,8 +835,26 @@ inline bool save_pack_cache_file(sycl::queue& q,
     auto dump_host_region = [&](uint64_t target_off, const void* host_src, uint64_t bytes) -> bool {
         if (!write_pad_to(target_off)) return false;
         if (bytes == 0u || host_src == nullptr) return true;
-        if (!sf.write_exact(host_src, (size_t) bytes, err)) return false;
-        written += bytes;
+        const auto* src = static_cast<const uint8_t*>(host_src);
+        if ((((uintptr_t) src) & (kM5PackAlignBytes - 1u)) != 0u) {
+            err = "pack_cache: unaligned host_src for FILE_FLAG_NO_BUFFERING";
+            return false;
+        }
+        const uint64_t aligned_prefix = bytes & ~((uint64_t) kM5PackAlignBytes - 1ull);
+        uint64_t off = 0u;
+        while (off < aligned_prefix) {
+            const size_t chunk = (size_t) (std::min)((uint64_t) kM5PackDmaChunkBytes, aligned_prefix - off);
+            if (!sf.write_exact(src + off, chunk, err)) return false;
+            written += chunk;
+            off += chunk;
+        }
+        if (aligned_prefix < bytes) {
+            const size_t rem = (size_t) (bytes - aligned_prefix);
+            std::memset(tail_page, 0, kM5PackAlignBytes);
+            std::memcpy(tail_page, src + aligned_prefix, rem);
+            if (!sf.write_exact(tail_page, kM5PackAlignBytes, err)) return false;
+            written += kM5PackAlignBytes;
+        }
         return true;
     };
 
@@ -802,6 +886,7 @@ inline bool save_pack_cache_file(sycl::queue& q,
     auto write_pad_to = [&](uint64_t target_off) -> bool {
         if (target_off > written) {
             const size_t pad = (size_t) (target_off - written);
+            static const uint8_t zero_pad[kM5PackAlignBytes]{};
             sf.write(reinterpret_cast<const char*>(zero_pad), (std::streamsize) pad);
             written += pad;
         }
