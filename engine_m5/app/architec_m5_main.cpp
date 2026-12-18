@@ -461,13 +461,13 @@ int main(int argc, char** argv) {
         } else if (a == "--control-vector-layer-range") {
             cfg.cvec_opts.layer_start = std::atoi(need(i, "--control-vector-layer-range").c_str());
             cfg.cvec_opts.layer_end = std::atoi(need(i, "--control-vector-layer-range").c_str());
-        } else if (a == "--control-vector-mode") {
-            const std::string m = need(i, "--control-vector-mode");
+        } else if (a == "--control-vector-mode" || a == "--cvec-mode") {
+            const std::string m = need(i, a.c_str());
             cfg.cvec_opts.mode = (m == "add") ? 1 : 0;
-        } else if (a == "--control-vector-dir") {
-            cfg.cvec_opts.dir = need(i, "--control-vector-dir");
-        } else if (a == "--control-vector-scale2") {
-            cfg.cvec_opts.scale2 = (float) std::atof(need(i, "--control-vector-scale2").c_str());
+        } else if (a == "--control-vector-dir" || a == "--cvec-dir") {
+            cfg.cvec_opts.dir = need(i, a.c_str());
+        } else if (a == "--control-vector-scale2" || a == "--cvec-scale2") {
+            cfg.cvec_opts.scale2 = (float) std::atof(need(i, a.c_str()).c_str());
             cfg.cvec_opts.scale2_set = true;
         } else if (a == "--cvec-tap-in") {
             cvec_tap_in = need(i, "--cvec-tap-in");

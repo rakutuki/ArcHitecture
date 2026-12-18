@@ -630,7 +630,7 @@ def run_suite(
             "messages": [{"role": "user", "content": cvec_prompt}],
             "max_tokens": 2048,
             "reasoning_effort": "high",
-            "cvec": 0 if sc == 0.0 else 1,
+            "control_vector": {"enabled": sc > 0.0, "scale": sc},
             "cvec_scale": sc,
             **sampling,
         }
