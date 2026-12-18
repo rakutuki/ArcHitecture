@@ -256,97 +256,120 @@ def chat_stream(
     base_url: str,
     payload: dict[str, Any],
     timeout_s: float = 600.0,
+    max_retries: int = 4,
 ) -> dict[str, Any]:
     """Stream /v1/chat/completions and measure First-Token TTFT, Visible TTFT (post-[/THINK]), and throughput."""
     body = dict(payload)
     body["stream"] = True
-    req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/v1/chat/completions",
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    t0 = time.perf_counter()
-    first_tok_s: float | None = None
-    first_visible_s: float | None = None
-    reasoning_parts: list[str] = []
-    content_parts: list[str] = []
-    tool_calls_map: dict[int, dict[str, Any]] = {}
-    usage: dict[str, Any] = {}
-    finish_reason = ""
-    chunk_count = 0
+    raw_body = json.dumps(body).encode("utf-8")
+    url = f"{base_url.rstrip('/')}/v1/chat/completions"
 
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line or not line.startswith("data:"):
+    last_err: Exception | None = None
+    for attempt in range(max_retries):
+        req = urllib.request.Request(
+            url,
+            data=raw_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t0 = time.perf_counter()
+        first_tok_s: float | None = None
+        first_visible_s: float | None = None
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+        tool_calls_map: dict[int, dict[str, Any]] = {}
+        usage: dict[str, Any] = {}
+        finish_reason = ""
+        chunk_count = 0
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if "usage" in obj and isinstance(obj["usage"], dict):
+                        usage = obj["usage"]
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    ch = choices[0]
+                    if ch.get("finish_reason"):
+                        finish_reason = str(ch["finish_reason"])
+                    delta = ch.get("delta") or {}
+                    now = time.perf_counter() - t0
+                    rc = delta.get("reasoning_content")
+                    ct = delta.get("content")
+                    tcs = delta.get("tool_calls")
+                    if rc:
+                        if first_tok_s is None:
+                            first_tok_s = now
+                        reasoning_parts.append(str(rc))
+                        chunk_count += 1
+                    if ct:
+                        if first_tok_s is None:
+                            first_tok_s = now
+                        if first_visible_s is None and str(ct).strip():
+                            first_visible_s = now
+                        content_parts.append(str(ct))
+                        chunk_count += 1
+                    if tcs:
+                        if first_tok_s is None:
+                            first_tok_s = now
+                        if first_visible_s is None:
+                            first_visible_s = now
+                        for tc in tcs:
+                            idx = int(tc.get("index", 0))
+                            slot = tool_calls_map.setdefault(idx, {"name": "", "arguments": ""})
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                slot["name"] += str(fn["name"])
+                            if fn.get("arguments"):
+                                slot["arguments"] += str(fn["arguments"])
+                        chunk_count += 1
+            total_s = time.perf_counter() - t0
+            reasoning = "".join(reasoning_parts)
+            content = "".join(content_parts)
+            tool_calls = [tool_calls_map[k] for k in sorted(tool_calls_map)]
+            comp_toks = int(usage.get("completion_tokens", 0) or chunk_count)
+            prompt_toks = int(usage.get("prompt_tokens", 0) or 0)
+            decode_s = max(1e-6, total_s - (first_tok_s or 0.0))
+            return {
+                "total_ms": total_s * 1000.0,
+                "first_token_ttft_ms": (first_tok_s * 1000.0) if first_tok_s is not None else total_s * 1000.0,
+                "visible_ttft_ms": (first_visible_s * 1000.0) if first_visible_s is not None else total_s * 1000.0,
+                "prompt_tokens": prompt_toks,
+                "completion_tokens": comp_toks,
+                "decode_tok_s": (max(comp_toks - 1, 1) / decode_s) if comp_toks > 0 else 0.0,
+                "finish_reason": finish_reason,
+                "reasoning": reasoning,
+                "content": content,
+                "tool_calls": tool_calls,
+            }
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (502, 503, 504) and attempt + 1 < max_retries:
+                wait_s = 10.0 * (attempt + 1)
+                print(f"  [retry {attempt+1}/{max_retries}] HTTP {e.code}, waiting {wait_s:.0f}s...", flush=True)
+                time.sleep(wait_s)
                 continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
-            try:
-                obj = json.loads(data_str)
-            except json.JSONDecodeError:
+            raise
+        except Exception as e:
+            last_err = e
+            if attempt + 1 < max_retries:
+                wait_s = 5.0 * (attempt + 1)
+                print(f"  [retry {attempt+1}/{max_retries}] {e}, waiting {wait_s:.0f}s...", flush=True)
+                time.sleep(wait_s)
                 continue
-            if "usage" in obj and isinstance(obj["usage"], dict):
-                usage = obj["usage"]
-            choices = obj.get("choices") or []
-            if not choices:
-                continue
-            ch = choices[0]
-            if ch.get("finish_reason"):
-                finish_reason = str(ch["finish_reason"])
-            delta = ch.get("delta") or {}
-            now = time.perf_counter() - t0
-            rc = delta.get("reasoning_content")
-            ct = delta.get("content")
-            tcs = delta.get("tool_calls")
-            if rc:
-                if first_tok_s is None:
-                    first_tok_s = now
-                reasoning_parts.append(str(rc))
-                chunk_count += 1
-            if ct:
-                if first_tok_s is None:
-                    first_tok_s = now
-                if first_visible_s is None and str(ct).strip():
-                    first_visible_s = now
-                content_parts.append(str(ct))
-                chunk_count += 1
-            if tcs:
-                if first_tok_s is None:
-                    first_tok_s = now
-                if first_visible_s is None:
-                    first_visible_s = now
-                for tc in tcs:
-                    idx = int(tc.get("index", 0))
-                    slot = tool_calls_map.setdefault(idx, {"name": "", "arguments": ""})
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        slot["name"] += str(fn["name"])
-                    if fn.get("arguments"):
-                        slot["arguments"] += str(fn["arguments"])
-                chunk_count += 1
-
-    total_s = time.perf_counter() - t0
-    reasoning = "".join(reasoning_parts)
-    content = "".join(content_parts)
-    tool_calls = [tool_calls_map[k] for k in sorted(tool_calls_map)]
-    comp_toks = int(usage.get("completion_tokens", 0) or chunk_count)
-    prompt_toks = int(usage.get("prompt_tokens", 0) or 0)
-    decode_s = max(1e-6, total_s - (first_tok_s or 0.0))
-    return {
-        "total_ms": total_s * 1000.0,
-        "first_token_ttft_ms": (first_tok_s * 1000.0) if first_tok_s is not None else total_s * 1000.0,
-        "visible_ttft_ms": (first_visible_s * 1000.0) if first_visible_s is not None else total_s * 1000.0,
-        "prompt_tokens": prompt_toks,
-        "completion_tokens": comp_toks,
-        "decode_tok_s": (max(comp_toks - 1, 1) / decode_s) if comp_toks > 0 else 0.0,
-        "finish_reason": finish_reason,
-        "reasoning": reasoning,
-        "content": content,
-        "tool_calls": tool_calls,
-    }
+            raise
+    assert last_err is not None
+    raise last_err
 
 
 # ---- Quality / Defect Analyzers ----------------------------------------------------------------------------------
@@ -459,10 +482,11 @@ def run_suite(
 
     # Axis 2: Short / 4K / 32K Prefill & Decode + low/high effort TTFT
     axis2: list[dict[str, Any]] = []
-    lengths = [("short", 20), ("4k", 3200)] + ([] if quick else [("32k", 24000)])
+    lengths = [("short", 20), ("4k", 2400)] + ([] if quick else [("32k", 18000)])
     for lname, n_words in lengths:
         prompt = make_long_prompt(n_words) if n_words > 50 else "Explain KV cache compression in 3 sentences."
         for effort in ("low", "high"):
+            print(f"[{target_label}] Axis 2: {lname} effort={effort}...", flush=True)
             payload = {
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": 512 if effort == "low" else 2048,
@@ -471,6 +495,7 @@ def run_suite(
                 **sampling,
             }
             res = chat_stream(base_url, payload)
+            print(f"  -> pp={res['prompt_tokens']} gen={res['completion_tokens']} ttft={res['first_token_ttft_ms']:.0f}ms vis={res['visible_ttft_ms']:.0f}ms dec={res['decode_tok_s']:.2f} tok/s", flush=True)
             axis2.append({
                 "length_bucket": lname,
                 "effort": effort,

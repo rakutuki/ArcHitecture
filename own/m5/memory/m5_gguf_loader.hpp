@@ -664,6 +664,12 @@ public:
         return tot;
     }
 
+    /// Release OS file mappings after all needed weights have been uploaded to VRAM / copied to Host RAM.
+    /// Keeps `hp_` metadata intact while preventing OS page-cache bloat on 55+ GiB GGUF files.
+    void release_mappings() noexcept {
+        shards_.clear();
+    }
+
     uint32_t skipped_mtp_tensors() const noexcept { return skipped_mtp_tensors_; }
 
 private:
@@ -797,6 +803,9 @@ private:
             return false;
         }
         opt_u32("nextn_predict_layers", hp_.n_layer_nextn);
+        if (hp_.n_layer_nextn > 0u && hp_.n_layer > hp_.n_layer_nextn) {
+            hp_.n_layer -= hp_.n_layer_nextn;
+        }
         opt_u32("context_length", hp_.max_context);
         if (const auto* v = get("tokenizer.ggml.bos_token_id")) hp_.bos_token_id = (int32_t) v->as_u32(1u);
         if (const auto* v = get("tokenizer.ggml.eos_token_id")) hp_.eos_token_id = (int32_t) v->as_u32(2u);

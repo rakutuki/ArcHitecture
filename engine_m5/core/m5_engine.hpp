@@ -329,14 +329,18 @@ public:
             return false;
         }
 
-        // Upload L1 MXFP4 expert pool to VRAM.
-        if (!upload_l1_experts(err)) {
+        // Allocate DSA FP8 KV caches & GDP recurrent/conv states (also copies router biases from model_).
+        if (!alloc_states_and_scratch(err)) {
             shutdown();
             return false;
         }
 
-        // Allocate DSA FP8 KV caches & GDP recurrent/conv states.
-        if (!alloc_states_and_scratch(err)) {
+        // Single-pass sequential load from GGUF (1x HDD/NVMe scan):
+        //   * token_embd -> Host RAM (1.50 GiB)
+        //   * L1 experts -> VRAM pool (~22 GiB)
+        //   * Cold experts -> Host RAM pool (~22.5 GiB)
+        // Then immediately release OS file mappings to prevent page-cache bloat and eliminate inference disk I/O.
+        if (!upload_l1_and_preload_host(err)) {
             shutdown();
             return false;
         }
@@ -382,6 +386,11 @@ public:
         gdp_state_ptrs_.clear();
         gdp_conv_ptrs_.clear();
         d_l1_pool_ = nullptr;
+        h_embd_ram_.clear();
+        h_embd_ram_.shrink_to_fit();
+        h_cold_pool_.clear();
+        h_cold_pool_.shrink_to_fit();
+        cold_slot_table_.clear();
         turn_checkpoints_.clear();
         model_.clear();
         initialized_ = false;
@@ -792,20 +801,76 @@ private:
         return true;
     }
 
-    bool upload_l1_experts(std::string& err) {
-        if (plan_.l1_expert_slots == 0u || l1_slot_stride_ == 0u) return true;
-        const size_t total = (size_t) plan_.l1_expert_slots * l1_slot_stride_;
-        d_l1_pool_ = alloc_dev<uint8_t>(total, err, "l1_expert_pool");
-        if (!d_l1_pool_) return false;
+    bool upload_l1_and_preload_host(std::string& err) {
+        const auto& hp = model_.hparams();
+        const auto& te = model_.tok_embd();
+        tok_embd_gtype_ = te.gtype;
+        tok_embd_row_bytes_ = te.row_bytes;
 
-        for (uint32_t slot = 0; slot < plan_.l1_expert_slots; ++slot) {
-            const auto owner = plan_.l1_slot_owners[slot];
-            const auto& l = model_.layer(owner.layer);
-            uint8_t* dst = d_l1_pool_ + (size_t) slot * l1_slot_stride_;
-            q_->memcpy(dst, l.expert_up_ptr(owner.expert), moe_up_exp_bytes_);
-            q_->memcpy(dst + l1_down_offset_, l.expert_down_ptr(owner.expert), moe_down_exp_bytes_);
+        if (plan_.l1_expert_slots > 0u && l1_slot_stride_ > 0u) {
+            const size_t total = (size_t) plan_.l1_expert_slots * l1_slot_stride_;
+            d_l1_pool_ = alloc_dev<uint8_t>(total, err, "l1_expert_pool");
+            if (!d_l1_pool_) return false;
         }
-        q_->wait();
+
+        try {
+            h_embd_ram_.resize(te.nbytes);
+            if (te.nbytes > 0u) std::memcpy(h_embd_ram_.data(), te.data, te.nbytes);
+
+            cold_slot_table_.assign((size_t) hp.n_layer * hp.n_expert, -1);
+            uint32_t n_cold = 0u;
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                const auto kind = hp.block_kind[il];
+                if (kind != M5BlockKind::GdpMoe && kind != M5BlockKind::DsaMoe) continue;
+                for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                    if (plan_.slot_table[(size_t) il * hp.n_expert + e] < 0) {
+                        cold_slot_table_[(size_t) il * hp.n_expert + e] = (int32_t) n_cold++;
+                    }
+                }
+            }
+            h_cold_pool_.clear();
+            if (n_cold > 0u && l1_slot_stride_ > 0u) {
+                h_cold_pool_.resize((size_t) n_cold * l1_slot_stride_);
+            }
+
+            // Single sequential pass per MoE layer: scan ffn_up_exps[0..E-1] once, then ffn_down_exps[0..E-1] once.
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                const auto kind = hp.block_kind[il];
+                if (kind != M5BlockKind::GdpMoe && kind != M5BlockKind::DsaMoe) continue;
+                const auto& l = model_.layer(il);
+                for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                    const int32_t l1s = plan_.slot_table[(size_t) il * hp.n_expert + e];
+                    if (l1s >= 0 && d_l1_pool_) {
+                        q_->memcpy(d_l1_pool_ + (size_t) l1s * l1_slot_stride_,
+                                   l.expert_up_ptr(e), moe_up_exp_bytes_);
+                    } else {
+                        const int32_t cs = cold_slot_table_[(size_t) il * hp.n_expert + e];
+                        if (cs >= 0) {
+                            std::memcpy(h_cold_pool_.data() + (size_t) cs * l1_slot_stride_,
+                                        l.expert_up_ptr(e), moe_up_exp_bytes_);
+                        }
+                    }
+                }
+                for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                    const int32_t l1s = plan_.slot_table[(size_t) il * hp.n_expert + e];
+                    if (l1s >= 0 && d_l1_pool_) {
+                        q_->memcpy(d_l1_pool_ + (size_t) l1s * l1_slot_stride_ + l1_down_offset_,
+                                   l.expert_down_ptr(e), moe_down_exp_bytes_);
+                    } else {
+                        const int32_t cs = cold_slot_table_[(size_t) il * hp.n_expert + e];
+                        if (cs >= 0) {
+                            std::memcpy(h_cold_pool_.data() + (size_t) cs * l1_slot_stride_ + l1_down_offset_,
+                                        l.expert_down_ptr(e), moe_down_exp_bytes_);
+                        }
+                    }
+                }
+                q_->wait();
+            }
+        } catch (const std::bad_alloc&) {
+            err = "M5Engine: Host RAM OOM while preloading token_embd + cold MXFP4 experts";
+            return false;
+        }
+        model_.release_mappings();
         return true;
     }
 
@@ -927,16 +992,15 @@ private:
         const uint32_t D_lat = hp.moe_latent_size;
 
         // 1. Lookup token_embd from Host RAM (BF16/F16/F32 -> FP32) and H2D
-        const auto& te = model_.tok_embd();
         for (uint32_t t = 0; t < T; ++t) {
             int32_t tid = tokens[t];
             if (tid < 0 || (uint32_t) tid >= hp.vocab_size) tid = 0;
-            const uint8_t* row = te.data + (size_t) tid * te.row_bytes;
+            const uint8_t* row = h_embd_ram_.data() + (size_t) tid * tok_embd_row_bytes_;
             float* dst = h_embd_.data() + (size_t) t * D;
-            if (te.gtype == kGgmlTypeBf16) {
+            if (tok_embd_gtype_ == kGgmlTypeBf16) {
                 const auto* w = reinterpret_cast<const uint16_t*>(row);
                 for (uint32_t d = 0; d < D; ++d) dst[d] = bf16_to_f32(w[d]);
-            } else if (te.gtype == kGgmlTypeF16) {
+            } else if (tok_embd_gtype_ == kGgmlTypeF16) {
                 const auto* w = reinterpret_cast<const uint16_t*>(row);
                 for (uint32_t d = 0; d < D; ++d) dst[d] = fp16_to_f32(w[d]);
             } else {
@@ -949,7 +1013,6 @@ private:
         // 2. Trunk layer loop (blk.0..n_layer-1)
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             const auto& dl = dev_layers_[il];
-            const auto& hl = model_.layer(il);
             const bool is_moe = (dl.kind == M5BlockKind::GdpMoe || dl.kind == M5BlockKind::DsaMoe);
 
             // 2a. Pre-Attention stream read
@@ -1006,7 +1069,9 @@ private:
                     const size_t dn_rb = moe_down_row_bytes_;
                     const float cscale = hp.relu_clamp;
                     const uint32_t n_cold = (uint32_t) h_cold_tasks_.size();
-                    const auto* layer_ptr = &hl;
+                    const int32_t* cold_slots_layer = cold_slot_table_.data() + (size_t) il * hp.n_expert;
+                    const size_t c_stride = l1_slot_stride_;
+                    const size_t c_dn_off = l1_down_offset_;
                     cold_dispatched = true;
 
                     // Thread-local accumulation buffers per worker to avoid contention
@@ -1018,14 +1083,17 @@ private:
                         h_worker_hid_[(size_t) wi].resize(f_exp);
                     }
 
-                    pool_.launch_async([this, layer_ptr, n_cold, D_lat, f_exp, up_rb, dn_rb, cscale](int tid, int nt) {
+                    pool_.launch_async([this, cold_slots_layer, c_stride, c_dn_off, n_cold, D_lat, f_exp, up_rb, dn_rb, cscale](int tid, int nt) {
                         float* local_out = h_worker_accum_[(size_t) tid].data();
                         float* hid = h_worker_hid_[(size_t) tid].data();
                         for (uint32_t idx = (uint32_t) tid; idx < n_cold; idx += (uint32_t) nt) {
                             const ColdTask ct = h_cold_tasks_[idx];
+                            const int32_t cslot = cold_slots_layer[ct.expert_id];
+                            if (cslot < 0) continue;
+                            const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
                             archi_own::m5_cpu::m5_mxfp4_expert_ffn(
-                                layer_ptr->expert_up_ptr(ct.expert_id), up_rb,
-                                layer_ptr->expert_down_ptr(ct.expert_id), dn_rb,
+                                cbase, up_rb,
+                                cbase + c_dn_off, dn_rb,
                                 h_lat_in_.data() + (size_t) ct.tok_idx * D_lat,
                                 hid, local_out + (size_t) ct.tok_idx * D_lat,
                                 D_lat, f_exp, ct.weight, cscale, /*accumulate=*/true);
@@ -1288,8 +1356,13 @@ private:
     M5DeviceTensor d_output_{};
     std::vector<M5DeviceLayer> dev_layers_;
 
-    // L1 MXFP4 Expert VRAM pool
+    // L1 MXFP4 Expert VRAM pool & Host RAM preloaded cold pool + token_embd
     uint8_t* d_l1_pool_ = nullptr;
+    uint32_t tok_embd_gtype_ = 0u;
+    size_t tok_embd_row_bytes_ = 0u;
+    std::vector<uint8_t> h_embd_ram_;
+    std::vector<uint8_t> h_cold_pool_;
+    std::vector<int32_t> cold_slot_table_;
     uint32_t moe_f_exp_ = 0u;
     size_t moe_up_row_bytes_ = 0u;
     size_t moe_down_row_bytes_ = 0u;

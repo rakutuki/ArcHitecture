@@ -350,8 +350,8 @@ bool build_synthetic_2shard_gguf(const std::string& shard1, const std::string& s
 
     GgufWriter w1, w2;
     w1.add_str("general.architecture", "nemochonk");
-    w1.add_u32("nemochonk.block_count", n_layer);
-    w1.add_u32("nemochonk.nextn_predict_layers", 1u);  // Test MTP ignore
+    w1.add_u32("nemochonk.block_count", n_layer + 1u); // 5 trunk + 1 MTP (matches ggml-org block_count=41)
+    w1.add_u32("nemochonk.nextn_predict_layers", 1u);  // Subtracted to n_layer=5 trunk blocks; blk.5 ignored
     w1.add_u32("nemochonk.embedding_length", D);
     w1.add_u32("nemochonk.context_length", 128u);
     w1.add_u32("nemochonk.hyper_connection.count", 3u);
@@ -378,10 +378,10 @@ bool build_synthetic_2shard_gguf(const std::string& shard1, const std::string& s
     w1.add_str("nemochonk.router_bias_space", "score");
     w1.add_u32("tokenizer.ggml.bos_token_id", 1u);
     w1.add_u32("tokenizer.ggml.eos_token_id", 2u);
-    // blk.0=GdpDense, blk.1=GdpOnly, blk.2=GdpMoe, blk.3=DsaMoe, blk.4=GdpDense
-    w1.add_u32_arr("nemochonk.attention.head_count_kv", {0u, 0u, 0u, 1u, 0u});
-    w1.add_u32_arr("nemochonk.feed_forward_length", {n_ff_dense, 0u, 0u, 0u, n_ff_dense});
-    w1.add_u32_arr("nemochonk.expert_feed_forward_length", {0u, 0u, f_exp, f_exp, 0u});
+    // blk.0=GdpDense, blk.1=GdpOnly, blk.2=GdpMoe, blk.3=DsaMoe, blk.4=GdpDense, blk.5=MTP(ignored)
+    w1.add_u32_arr("nemochonk.attention.head_count_kv", {0u, 0u, 0u, 1u, 0u, 1u});
+    w1.add_u32_arr("nemochonk.feed_forward_length", {n_ff_dense, 0u, 0u, 0u, n_ff_dense, 0u});
+    w1.add_u32_arr("nemochonk.expert_feed_forward_length", {0u, 0u, f_exp, f_exp, 0u, f_exp});
 
     w1.add_tensor_bf16("token_embd.weight", {D, vocab}, det_vec(D * vocab, 1, 0.2f));
     w2.add_tensor_f32("output_norm.weight", {D}, std::vector<float>(D, 1.0f));
