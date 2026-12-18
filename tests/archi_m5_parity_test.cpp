@@ -820,6 +820,89 @@ int main() {
                      (unsigned long long) l1_f, (unsigned long long) l1_p, cs_prof);
     }
 
+    // 6. Phase M5-6C: SYCL Command Graph + d_pos + Doorbell ON vs Graph OFF (--no-graph) parity
+    //    Covers dense (pos=0..2), sparse (pos=4..6), CVec OFF (0-ULP / <= 1e-6), and CVec ON (<= 1e-5).
+    {
+        archi_m5::M5EngineConfig g_on_cfg = cfg;
+        g_on_cfg.trunk_fp8 = true;
+        g_on_cfg.use_graph = true;
+        g_on_cfg.cvec_opts.files.push_back(archi_own::m5_cvec::M5CvecFileSpec{cvec_p, 1.0f});
+
+        archi_m5::M5EngineConfig g_off_cfg = g_on_cfg;
+        g_off_cfg.use_graph = false;
+
+        archi_m5::M5Engine eng_on, eng_off;
+        if (!eng_on.init(g_on_cfg, err) || !eng_off.init(g_off_cfg, err)) {
+            std::fprintf(stderr, "FAIL: Phase M5-6C Graph init: %s\n", err.c_str());
+            return 1;
+        }
+        const std::vector<int32_t> step_toks = {3, 17, 42, 88, 55, 19, 105};
+        auto run_7_steps = [&](archi_m5::M5Engine& e, bool cv_on, float s1, float s2,
+                               std::vector<float>& out_dense, std::vector<float>& out_sparse,
+                               uint64_t& l1_cnt, uint64_t& cold_cnt) -> bool {
+            e.reset_state();
+            e.set_cvec_request(cv_on, s1, s2);
+            l1_cnt = 0u;
+            cold_cnt = 0u;
+            for (uint32_t pos = 0; pos < (uint32_t) step_toks.size(); ++pos) {
+                std::vector<float> logits;
+                if (!e.forward_tokens(&step_toks[pos], 1u, pos, logits, err, nullptr, &l1_cnt, &cold_cnt)) {
+                    return false;
+                }
+                if (pos == 2u) out_dense = std::move(logits);
+                if (pos == 6u) out_sparse = std::move(logits);
+            }
+            return true;
+        };
+
+        std::vector<float> on_d0, on_s0, off_d0, off_s0;
+        uint64_t on_l1 = 0, on_cold = 0, off_l1 = 0, off_cold = 0;
+        if (!run_7_steps(eng_on, false, 1.0f, 1.0f, on_d0, on_s0, on_l1, on_cold) ||
+            !run_7_steps(eng_off, false, 1.0f, 1.0f, off_d0, off_s0, off_l1, off_cold)) {
+            std::fprintf(stderr, "FAIL: Phase M5-6C CVec OFF forward: %s\n", err.c_str());
+            return 1;
+        }
+        float md_dense = 0.0f, md_sparse = 0.0f;
+        for (size_t i = 0; i < on_d0.size(); ++i) md_dense = std::max(md_dense, std::fabs(on_d0[i] - off_d0[i]));
+        for (size_t i = 0; i < on_s0.size(); ++i) md_sparse = std::max(md_sparse, std::fabs(on_s0[i] - off_s0[i]));
+        if (md_dense > 1e-6f || md_sparse > 1e-6f || on_l1 != off_l1 || on_cold != off_cold) {
+            std::fprintf(stderr, "FAIL: Graph ON vs OFF CVec OFF mismatch: dense=%.3e sparse=%.3e hits=(%llu/%llu vs %llu/%llu)\n",
+                         md_dense, md_sparse,
+                         (unsigned long long) on_l1, (unsigned long long) on_cold,
+                         (unsigned long long) off_l1, (unsigned long long) off_cold);
+            return 1;
+        }
+
+        // Also check CVec OFF again after CVec ON (0-ULP within Graph ON)
+        std::vector<float> on_dc, on_sc, off_dc, off_sc;
+        uint64_t cv_l1 = 0, cv_cold = 0, off_cv_l1 = 0, off_cv_cold = 0;
+        if (!run_7_steps(eng_on, true, 1.2f, 0.7f, on_dc, on_sc, cv_l1, cv_cold) ||
+            !run_7_steps(eng_off, true, 1.2f, 0.7f, off_dc, off_sc, off_cv_l1, off_cv_cold)) {
+            std::fprintf(stderr, "FAIL: Phase M5-6C CVec ON forward: %s\n", err.c_str());
+            return 1;
+        }
+        float md_cv = 0.0f;
+        for (size_t i = 0; i < on_sc.size(); ++i) md_cv = std::max(md_cv, std::fabs(on_sc[i] - off_sc[i]));
+        std::vector<float> reoff_d, reoff_s;
+        uint64_t rl1 = 0, rcold = 0;
+        if (!run_7_steps(eng_on, false, 1.0f, 1.0f, reoff_d, reoff_s, rl1, rcold)) {
+            std::fprintf(stderr, "FAIL: Phase M5-6C CVec re-OFF forward: %s\n", err.c_str());
+            return 1;
+        }
+        const bool reoff_exact = (reoff_d.size() == on_d0.size()) &&
+                                 (std::memcmp(reoff_d.data(), on_d0.data(), reoff_d.size() * sizeof(float)) == 0) &&
+                                 (reoff_s.size() == on_s0.size()) &&
+                                 (std::memcmp(reoff_s.data(), on_s0.data(), reoff_s.size() * sizeof(float)) == 0);
+        if (md_cv > 1e-5f || !reoff_exact) {
+            std::fprintf(stderr, "FAIL: Graph CVec ON/OFF mismatch md_cv=%.3e reoff_exact=%d\n", md_cv, reoff_exact ? 1 : 0);
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] CommandGraph=%s dense=%.2e sparse=%.2e cvec_on=%.2e cvec_off=0-ULP (L1=%llu Cold=%llu)\n",
+                     eng_on.use_graph() ? "on(doorbell)" : "fallback",
+                     md_dense, md_sparse, md_cv,
+                     (unsigned long long) on_l1, (unsigned long long) on_cold);
+    }
+
     fs::remove_all(tmp, ec);
     std::fprintf(stderr, "[m5-parity] ALL PASS\n");
     return 0;

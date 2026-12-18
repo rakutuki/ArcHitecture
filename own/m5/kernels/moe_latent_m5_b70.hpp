@@ -21,10 +21,13 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -34,6 +37,12 @@
 
 #if defined(SYCL_LANGUAGE_VERSION)
 #  include <sycl/sycl.hpp>
+#  if __has_include(<sycl/ext/oneapi/experimental/graph.hpp>)
+#    include <sycl/ext/oneapi/experimental/graph.hpp>
+#    define ARCHI_M5_HAS_SYCL_GRAPH 1
+#  else
+#    define ARCHI_M5_HAS_SYCL_GRAPH 0
+#  endif
 #endif
 
 namespace archi_own::m5_sycl {
@@ -134,6 +143,23 @@ struct M5L1XmxTile {
     uint32_t l1_slot;
     uint32_t beg;             // start offset in csr_tok / csr_task / csr_w
     uint32_t count;           // 8..32
+};
+
+/// Pinned USM per-MoE-layer doorbell slot for zero-sync T==1 Command Graph Decode overlap.
+inline constexpr uint32_t kM5MaxDoorbellLatent = 1536u;
+inline constexpr uint32_t kM5MaxDoorbellTopK   = 16u;
+
+struct alignas(64) M5DecodeSyncSlot {
+    volatile uint32_t route_seq;
+    volatile uint32_t n_cold;
+    int32_t cold_ids[kM5MaxDoorbellTopK];
+    float cold_w[kM5MaxDoorbellTopK];
+    int32_t all_ids[kM5MaxDoorbellTopK];
+    uint32_t _pad0[12];
+    alignas(64) float lat_in[kM5MaxDoorbellLatent];
+    alignas(64) float lat_cold[kM5MaxDoorbellLatent];
+    volatile uint32_t done_seq;
+    uint32_t _pad1[15];
 };
 
 inline constexpr uint32_t kM5ColdSlotSentinel = 0xFFFFFFFFu;
@@ -1059,6 +1085,258 @@ inline void launch_m5_l1_experts(sycl::queue& q,
         h.parallel_for(sycl::nd_range<1>(gs_red, wg),
                        detail_m5_moe::M5L1ReduceKernel{d_tasks, d_task_out, d_tok_beg, d_tok_end, d_out_lat, T, D_lat});
     });
+}
+
+namespace detail_m5_moe {
+
+/// T==1 Graph-invariant Router Top-K + Doorbell writer.
+/// Writes `slot->all_ids`, compressed `slot->cold_ids/cold_w/n_cold`, `*d_layer_n_cold`,
+/// copies `d_lat_in -> slot->lat_in` ONLY when `n_cold > 0`, and rings `slot->route_seq = *d_step_seq`.
+struct M5RouterTopKDoorbellT1Kernel {
+    const float* logits;         // [n_expert]
+    const float* bias;           // [n_expert] or nullptr
+    const int32_t* slot_table;   // [n_expert]: >= 0 L1 slot, -1 cold
+    const float* d_lat_in;       // [D_lat]
+    M5L1Task* out_l1_tasks;      // [top_k]
+    M5DecodeSyncSlot* slot;      // Pinned Host USM
+    uint32_t* d_layer_n_cold;    // Device scalar [1] for WaitAndAdd zero-sync fast path
+    const uint32_t* d_step_seq;  // Device scalar [1]
+    uint32_t n_expert;
+    uint32_t top_k;
+    uint32_t D_lat;
+    int32_t bias_on_logits;
+    int32_t norm_weights;
+    float routed_scale;
+    sycl::local_accessor<float, 1> s_sel;     // [n_expert]
+    sycl::local_accessor<float, 1> s_prob;    // [n_expert]
+    sycl::local_accessor<float, 1> s_sg_val;  // [16]
+    sycl::local_accessor<int32_t, 1> s_sg_id; // [16]
+    sycl::local_accessor<int32_t, 1> s_top_e; // [top_k]
+    sycl::local_accessor<float, 1> s_top_p;   // [top_k]
+    sycl::local_accessor<uint32_t, 1> s_nc;   // [1]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t nsg = lsz / 16u;
+
+        for (uint32_t e = lid; e < n_expert; e += lsz) {
+            const float x = logits[e];
+            const float p = 1.0f / (1.0f + sycl::exp(-x));
+            const float b = (bias != nullptr) ? bias[e] : 0.0f;
+            s_prob[e] = p;
+            s_sel[e] = bias_on_logits ? (x + b) : (p + b);
+        }
+        sycl::group_barrier(grp);
+
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            float best_v = -3.402823466e+38f;
+            int32_t best_e = 0x7FFFFFFF;
+            for (uint32_t e = lid; e < n_expert; e += lsz) {
+                const float v = s_sel[e];
+                if (v > best_v || (v == best_v && (int32_t) e < best_e)) {
+                    best_v = v;
+                    best_e = (int32_t) e;
+                }
+            }
+            for (uint32_t off = 8u; off > 0u; off >>= 1) {
+                const float ov = sycl::shift_group_left(sg, best_v, off);
+                const int32_t oe = sycl::shift_group_left(sg, best_e, off);
+                if (ov > best_v || (ov == best_v && oe < best_e)) {
+                    best_v = ov;
+                    best_e = oe;
+                }
+            }
+            if (lane == 0u) {
+                s_sg_val[sg_id] = best_v;
+                s_sg_id[sg_id] = best_e;
+            }
+            sycl::group_barrier(grp);
+            if (lid == 0u) {
+                float gv = s_sg_val[0];
+                int32_t ge = s_sg_id[0];
+                for (uint32_t s = 1u; s < nsg; ++s) {
+                    const float sv = s_sg_val[s];
+                    const int32_t se = s_sg_id[s];
+                    if (sv > gv || (sv == gv && se < ge)) {
+                        gv = sv;
+                        ge = se;
+                    }
+                }
+                s_top_e[k] = ge;
+                s_top_p[k] = (ge >= 0 && (uint32_t) ge < n_expert) ? s_prob[(uint32_t) ge] : 0.0f;
+                if (ge >= 0 && (uint32_t) ge < n_expert) {
+                    s_sel[(uint32_t) ge] = -3.402823466e+38f;
+                }
+            }
+            sycl::group_barrier(grp);
+        }
+
+        if (lid == 0u) {
+            float wsum = 0.0f;
+            for (uint32_t k = 0u; k < top_k; ++k) wsum += s_top_p[k];
+            const float inv = (norm_weights && wsum > 1e-20f) ? (routed_scale / wsum) : routed_scale;
+            uint32_t nc = 0u;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                const int32_t eid = s_top_e[k];
+                const float w = s_top_p[k] * inv;
+                const int32_t lslot = (slot_table != nullptr && eid >= 0 && (uint32_t) eid < n_expert)
+                                          ? slot_table[(uint32_t) eid]
+                                          : -1;
+                out_l1_tasks[k] = M5L1Task{0u, (lslot >= 0) ? (uint32_t) lslot : kM5ColdSlotSentinel, w};
+                if (k < kM5MaxDoorbellTopK) {
+                    slot->all_ids[k] = eid;
+                    if (lslot < 0 && eid >= 0) {
+                        slot->cold_ids[nc] = eid;
+                        slot->cold_w[nc] = w;
+                        ++nc;
+                    }
+                }
+            }
+            slot->n_cold = nc;
+            *d_layer_n_cold = nc;
+            s_nc[0] = nc;
+        }
+        sycl::group_barrier(grp);
+
+        if (s_nc[0] > 0u) {
+            for (uint32_t d = lid; d < D_lat; d += lsz) {
+                slot->lat_in[d] = d_lat_in[d];
+            }
+            sycl::group_barrier(grp);
+        }
+
+        if (lid == 0u) {
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            *reinterpret_cast<volatile uint32_t*>(&slot->route_seq) = *d_step_seq;
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+        }
+    }
+};
+
+/// T==1 Graph-invariant Wait-and-Add Cold MoE output kernel.
+/// Zero-sync fast path: if `*d_layer_n_cold == 0u`, exits immediately without touching Pinned Host USM!
+struct M5WaitAndAddColdT1Kernel {
+    const M5DecodeSyncSlot* slot;
+    const uint32_t* d_layer_n_cold;
+    const uint32_t* d_step_seq;
+    float* d_lat_out;
+    uint32_t D_lat;
+
+    void operator()(sycl::nd_item<1> it) const {
+        if (*d_layer_n_cold == 0u) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+        if (lid == 0u) {
+            const uint32_t target = *d_step_seq;
+            for (uint32_t iter = 0u; iter < (1u << 28); ++iter) {
+                const uint32_t v = *reinterpret_cast<const volatile uint32_t*>(&slot->done_seq);
+                sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+                if (v >= target) break;
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        for (uint32_t d = lid; d < D_lat; d += lsz) {
+            d_lat_out[d] += slot->lat_cold[d];
+        }
+    }
+};
+
+}  // namespace detail_m5_moe
+
+inline void launch_m5_router_topk_doorbell_t1(
+    sycl::queue& q,
+    const float* d_logits, const float* d_bias, const int32_t* d_slot_table_layer,
+    const float* d_lat_in, M5L1Task* d_out_l1_tasks,
+    M5DecodeSyncSlot* h_pin_slot, uint32_t* d_layer_n_cold, const uint32_t* d_step_seq,
+    uint32_t n_expert, uint32_t top_k, uint32_t D_lat,
+    bool bias_on_logits, bool norm_weights, float routed_scale) {
+    if (n_expert == 0u || top_k == 0u) return;
+    constexpr size_t wg = 256u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> s_sel(sycl::range<1>(n_expert), h);
+        sycl::local_accessor<float, 1> s_prob(sycl::range<1>(n_expert), h);
+        sycl::local_accessor<float, 1> s_sg_val(sycl::range<1>(16u), h);
+        sycl::local_accessor<int32_t, 1> s_sg_id(sycl::range<1>(16u), h);
+        sycl::local_accessor<int32_t, 1> s_top_e(sycl::range<1>(top_k), h);
+        sycl::local_accessor<float, 1> s_top_p(sycl::range<1>(top_k), h);
+        sycl::local_accessor<uint32_t, 1> s_nc(sycl::range<1>(1u), h);
+        h.parallel_for(sycl::nd_range<1>(wg, wg),
+                       detail_m5_moe::M5RouterTopKDoorbellT1Kernel{
+                           d_logits, d_bias, d_slot_table_layer, d_lat_in, d_out_l1_tasks,
+                           h_pin_slot, d_layer_n_cold, d_step_seq,
+                           n_expert, top_k, D_lat,
+                           bias_on_logits ? 1 : 0, norm_weights ? 1 : 0, routed_scale,
+                           s_sel, s_prob, s_sg_val, s_sg_id, s_top_e, s_top_p, s_nc});
+    });
+}
+
+inline void launch_m5_wait_and_add_cold_t1(
+    sycl::queue& q, const M5DecodeSyncSlot* h_pin_slot,
+    const uint32_t* d_layer_n_cold, const uint32_t* d_step_seq,
+    float* d_lat_out, uint32_t D_lat) {
+    constexpr size_t wg = 256u;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(wg, wg),
+                       detail_m5_moe::M5WaitAndAddColdT1Kernel{h_pin_slot, d_layer_n_cold, d_step_seq, d_lat_out, D_lat});
+    });
+}
+
+/// Probe whether GPU<->CPU Pinned USM system-scope doorbell works inside SYCL Command Graph replay (< 2 ms).
+inline bool m5_probe_doorbell_visible(sycl::queue& q) noexcept {
+#if ARCHI_M5_HAS_SYCL_GRAPH
+    try {
+        auto* m = sycl::malloc_host<uint32_t>(4u, q);
+        if (!m) return false;
+        volatile uint32_t* hm = m;
+        hm[0] = 0u; hm[1] = 0u; hm[2] = 0u; hm[3] = 0u;
+        uint32_t* ring = m;
+        uint32_t* flag = m + 1;
+        uint32_t* seen = m + 2;
+
+        namespace sx = sycl::ext::oneapi::experimental;
+        sx::command_graph<sx::graph_state::modifiable> g(q.get_context(), q.get_device());
+        g.begin_recording(q);
+        q.single_task([=]() {
+            *reinterpret_cast<volatile uint32_t*>(ring) = 1u;
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            for (uint32_t i = 0u; i < (1u << 22); ++i) {
+                const uint32_t v = *reinterpret_cast<const volatile uint32_t*>(flag);
+                sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+                if (v == 1u) { *seen = 1u; break; }
+            }
+        });
+        g.end_recording(q);
+        auto exec = g.finalize();
+        sycl::event ev = q.ext_oneapi_graph(exec);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        bool host_saw = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (hm[0] == 1u) {
+                hm[1] = 1u;
+                std::atomic_thread_fence(std::memory_order_release);
+                host_saw = true;
+                break;
+            }
+        }
+        ev.wait();
+        const bool ok = host_saw && (hm[2] == 1u);
+        sycl::free(m, q);
+        return ok;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void) q;
+    return false;
+#endif
 }
 
 #endif  // SYCL_LANGUAGE_VERSION

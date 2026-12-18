@@ -32,6 +32,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -212,6 +213,7 @@ struct M5EngineConfig {
     bool enable_turn_checkpoint = true;
     uint32_t max_turn_checkpoints = 4u;
     float max_think_frac = 0.75f;          // Thinking Budget Cap fraction (0 = disabled)
+    bool use_graph = true;                 // Enable T==1 SYCL Command Graph + doorbell overlap
     M5CvecLoadOptions cvec_opts{};
 };
 
@@ -469,6 +471,13 @@ public:
         total_expert_selections_ = 0u;
         turn_checkpoints_.resize(cfg_.max_turn_checkpoints);
         pool_.start(cfg_.cpu_threads);
+#if ARCHI_M5_HAS_SYCL_GRAPH
+        graph_ok_ = cfg_.use_graph;
+        doorbell_ok_ = graph_ok_ && m5_probe_doorbell_visible(*q_);
+#else
+        graph_ok_ = false;
+        doorbell_ok_ = false;
+#endif
         reset_state();
         initialized_ = true;
         return true;
@@ -482,6 +491,9 @@ public:
         pool_.stop();
         if (q_) {
             try { q_->wait(); } catch (...) {}
+#if ARCHI_M5_HAS_SYCL_GRAPH
+            for (auto& g : decode_graphs_) g.reset();
+#endif
             cvec_.release(*q_);
             dsa_split_scratch_.free(*q_);
             for (auto& kc : dsa_kv_) kc.free(*q_);
@@ -509,6 +521,15 @@ public:
         h_pin_l1_csr_tok_ = nullptr;
         h_pin_l1_csr_task_ = nullptr;
         h_pin_l1_csr_w_ = nullptr;
+        h_pin_embd_ = nullptr;
+        h_pin_step_ctrl_ = nullptr;
+        h_pin_sync_slots_ = nullptr;
+        d_step_ctrl_ = nullptr;
+        d_layer_n_cold_ = nullptr;
+        moe_layer_indices_.clear();
+        graph_ok_ = false;
+        doorbell_ok_ = false;
+        decode_step_seq_ = 0u;
         d_l1_xmx_tiles_ = nullptr;
         d_l1_csr_tok_ = nullptr;
         d_l1_csr_task_ = nullptr;
@@ -539,6 +560,8 @@ public:
     const M5PlacementPlan& placement_plan() const noexcept { return plan_; }
     const std::string& device_name() const noexcept { return device_name_; }
     bool xmx_enabled() const noexcept { return xmx_enabled_; }
+    bool use_graph() const noexcept { return graph_ok_ && doorbell_ok_; }
+    bool doorbell_enabled() const noexcept { return doorbell_ok_; }
     bool has_cvec() const noexcept { return cvec_.loaded; }
     std::string cvec_info_summary() const { return cvec_.summary; }
     int cvec_mode() const noexcept { return cvec_.mode; }
@@ -1738,9 +1761,26 @@ private:
         h_pin_l1_csr_tok_   = alloc_host_pinned<uint32_t>(max_tasks, err, "h_pin_l1_csr_tok");
         h_pin_l1_csr_task_  = alloc_host_pinned<uint32_t>(max_tasks, err, "h_pin_l1_csr_task");
         h_pin_l1_csr_w_     = alloc_host_pinned<float>(max_tasks, err, "h_pin_l1_csr_w");
+        h_pin_embd_         = alloc_host_pinned<float>(D, err, "h_pin_embd");
+        d_step_ctrl_        = alloc_dev<M5StepCtrl>(1u, err, "d_step_ctrl");
+        h_pin_step_ctrl_    = alloc_host_pinned<M5StepCtrl>(1u, err, "h_pin_step_ctrl");
         if (!h_pin_route_ids_ || !h_pin_route_w_ || !h_pin_lat_in_ || !h_pin_lat_cold_ || !h_pin_l1_groups_ ||
-            !h_pin_l1_xmx_tiles_ || !h_pin_l1_csr_tok_ || !h_pin_l1_csr_task_ || !h_pin_l1_csr_w_) {
+            !h_pin_l1_xmx_tiles_ || !h_pin_l1_csr_tok_ || !h_pin_l1_csr_task_ || !h_pin_l1_csr_w_ ||
+            !h_pin_embd_ || !d_step_ctrl_ || !h_pin_step_ctrl_) {
             return false;
+        }
+        moe_layer_indices_.clear();
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            if (hp.block_kind[il] == M5BlockKind::GdpMoe || hp.block_kind[il] == M5BlockKind::DsaMoe) {
+                moe_layer_indices_.push_back(il);
+            }
+        }
+        const uint32_t n_moe = (uint32_t) moe_layer_indices_.size();
+        if (n_moe > 0u) {
+            d_layer_n_cold_ = alloc_dev<uint32_t>(n_moe, err, "d_layer_n_cold");
+            h_pin_sync_slots_ = alloc_host_pinned<M5DecodeSyncSlot>(n_moe, err, "h_pin_sync_slots");
+            if (!d_layer_n_cold_ || !h_pin_sync_slots_) return false;
+            std::memset(h_pin_sync_slots_, 0, (size_t) n_moe * sizeof(M5DecodeSyncSlot));
         }
 
         // Pre-allocate fixed 64B-aligned host scratch (zero per-layer allocations during inference!)
@@ -1770,19 +1810,21 @@ private:
         float weight;
     };
 
-    bool forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0, bool compute_logits,
-                       std::vector<float>* out_logits_last, M5TapSink* tap_sink,
-                       uint64_t* out_l1_hits, uint64_t* out_cold_hits, std::string& err) {
+    struct M5StepCtrl {
+        uint32_t pos;
+        uint32_t seq;
+        float cvec_s1;
+        float cvec_s2;
+    };
+
+    void lookup_token_embd_into(const int32_t* tokens, uint32_t T, float* dst_buf) const noexcept {
         const auto& hp = model_.hparams();
         const uint32_t D = hp.n_embd;
-        const uint32_t D_lat = hp.moe_latent_size;
-
-        // 1. Lookup token_embd from Host RAM (BF16/F16/F32 -> FP32) and H2D
         for (uint32_t t = 0; t < T; ++t) {
             int32_t tid = tokens[t];
             if (tid < 0 || (uint32_t) tid >= hp.vocab_size) tid = 0;
             const uint8_t* row = h_embd_ram_.get() + (size_t) tid * tok_embd_row_bytes_;
-            float* dst = h_embd_.data() + (size_t) t * D;
+            float* dst = dst_buf + (size_t) t * D;
             if (tok_embd_gtype_ == kGgmlTypeBf16) {
                 const auto* w = reinterpret_cast<const uint16_t*>(row);
                 for (uint32_t d = 0; d < D; ++d) dst[d] = bf16_to_f32(w[d]);
@@ -1793,6 +1835,443 @@ private:
                 std::memcpy(dst, row, (size_t) D * sizeof(float));
             }
         }
+    }
+
+    void enqueue_attention_subblock(uint32_t il, uint32_t T, uint32_t pos0, bool use_sparse, bool graph_t1) {
+        const auto& hp = model_.hparams();
+        const auto& dl = dev_layers_[il];
+        const uint32_t D = hp.n_embd;
+        if (dl.kind != M5BlockKind::DsaMoe) {
+            const uint32_t H = hp.ssm_n_group;
+            const uint32_t D_qk = hp.ssm_d_state;
+            const uint32_t D_v = hp.d_v();
+            const uint32_t R = hp.ssm_householder_count;
+            const uint32_t C = hp.gdp_qkv_channels();
+            const uint32_t qkvg_dim = C + H * D_v;
+            const uint32_t ab_dim = H + H * R;
+
+            if (dl.gdp_fused_qkvg) {
+                launch_m5_linear_t(dl.w_gdp_qkvg, d_cur_, d_qkv_, T, qkvg_dim, D, D, qkvg_dim, false);
+                launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C, qkvg_dim);
+            } else {
+                const uint32_t off_k = H * D_qk;
+                const uint32_t off_v = H * D_qk * (1u + R);
+                launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, H * D_qk, D, D, C, false);
+                launch_m5_linear_t(dl.wk, d_cur_, d_qkv_ + off_k, T, H * D_qk * R, D, D, C, false);
+                launch_m5_linear_t(dl.wv, d_cur_, d_qkv_ + off_v, T, H * D_v * R, D, D, C, false);
+                launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C);
+            }
+
+            if (dl.gdp_fused_ab) {
+                launch_m5_linear_t(dl.w_gdp_ab, d_cur_, d_gdp_ab_, T, ab_dim, D, D, ab_dim, false);
+                launch_m5_gdp_decay_beta(*q_, d_gdp_ab_, dl.ssm_dt_b, dl.ssm_a, d_gdp_ab_ + H,
+                                         d_gdp_g_, d_gdp_beta_, T, H, R, hp.ssm_decay_min, ab_dim, ab_dim);
+                launch_m5_gdp_3step_recurrence(*q_, d_mixed_, d_gdp_g_, d_gdp_beta_,
+                                               gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R);
+            } else {
+                launch_m5_linear_t(dl.ssm_alpha, d_cur_, d_gdp_alpha_, T, H, D, D, H, false);
+                launch_m5_linear_t(dl.ssm_beta, d_cur_, d_gdp_beta_, T, H * R, D, D, H * R, false);
+                launch_m5_gdp_decay_beta(*q_, d_gdp_alpha_, dl.ssm_dt_b, dl.ssm_a, d_gdp_beta_,
+                                         d_gdp_g_, d_gdp_beta_, T, H, R, hp.ssm_decay_min);
+                launch_m5_gdp_3step_recurrence(*q_, d_mixed_, d_gdp_g_, d_gdp_beta_,
+                                               gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R);
+            }
+
+            if (dl.gdp_fused_qkvg) {
+                launch_m5_gdp_gate_rmsnorm(*q_, d_gdp_o_, d_qkv_ + C, dl.ssm_norm, T, H, D_v, dl.ssm_norm_len, hp.rms_eps, qkvg_dim);
+            } else {
+                launch_m5_linear_t(dl.wg, d_cur_, d_gdp_gate_, T, H * D_v, D, D, H * D_v, false);
+                launch_m5_gdp_gate_rmsnorm(*q_, d_gdp_o_, d_gdp_gate_, dl.ssm_norm, T, H, D_v, dl.ssm_norm_len, hp.rms_eps);
+            }
+            launch_m5_linear_t(dl.wo, d_gdp_o_, d_attn_out_, T, D, H * D_v, H * D_v, D, false);
+        } else {
+            const uint32_t n_h = hp.n_head;
+            const uint32_t hd = hp.head_dim;
+            const uint32_t idx_h = hp.indexer_n_head;
+            const uint32_t idx_d = hp.indexer_head_dim;
+            const uint32_t dsa_qkvk_dim = n_h * hd + 2u * hd + idx_d;
+            auto& kv = dsa_kv_[(size_t) dl.dsa_idx];
+
+            const float* q_ptr = d_qkv_;
+            uint32_t q_str = n_h * hd;
+            const float* k_src = d_dsa_k_;
+            const float* v_src = d_dsa_v_;
+            if (dl.dsa_fused_qkvk) {
+                launch_m5_linear_t(dl.w_dsa_qkvk, d_cur_, d_qkv_, T, dsa_qkvk_dim, D, D, dsa_qkvk_dim, false);
+                k_src = d_qkv_ + (size_t) n_h * hd;
+                v_src = k_src + hd;
+                const float* ik_raw = v_src + hd;
+                launch_m5_layernorm(*q_, ik_raw, dl.idx_k_norm, dl.idx_k_norm_b, d_idx_k_, T, idx_d, hp.layer_norm_eps,
+                                    dsa_qkvk_dim, idx_d);
+                q_str = dsa_qkvk_dim;
+            } else {
+                launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, n_h * hd, D, D, n_h * hd, false);
+                launch_m5_linear_t(dl.wk, d_cur_, d_dsa_k_, T, hd, D, D, hd, false);
+                launch_m5_linear_t(dl.wv, d_cur_, d_dsa_v_, T, hd, D, D, hd, false);
+                launch_m5_linear_t(dl.idx_attn_k, d_cur_, d_idx_k_, T, idx_d, D, D, idx_d, false);
+                launch_m5_layernorm(*q_, d_idx_k_, dl.idx_k_norm, dl.idx_k_norm_b, d_idx_k_, T, idx_d, hp.layer_norm_eps);
+            }
+
+            if (graph_t1) {
+                launch_m5_dsa_store_kv_t1_pos(*q_, k_src, v_src, d_idx_k_, kv, &d_step_ctrl_->pos);
+            } else if (dl.dsa_fused_qkvk) {
+                launch_m5_dsa_store_kv(*q_, k_src, v_src, d_idx_k_, kv, pos0, T, dsa_qkvk_dim, idx_d);
+            } else {
+                launch_m5_dsa_store_kv(*q_, k_src, v_src, d_idx_k_, kv, pos0, T);
+            }
+
+            if (use_sparse) {
+                launch_m5_layernorm(*q_, d_cur_, dl.idx_q_norm, dl.idx_q_norm_b, d_idx_qnorm_, T, D, hp.layer_norm_eps);
+                launch_m5_linear_t(dl.idx_attn_q_b, d_idx_qnorm_, d_idx_q_,
+                                   T, idx_h * idx_d, D, D, idx_h * idx_d, false);
+                launch_m5_linear_t(dl.idx_proj, d_cur_, d_idx_w_,
+                                   T, idx_h, D, D, idx_h, false);
+                if (graph_t1) {
+                    launch_m5_dsa_indexer_topk_t1_pos(*q_, d_idx_q_, d_idx_w_, kv, d_idx_scores_,
+                                                      d_idx_topk_, d_idx_cnt_, &d_step_ctrl_->pos,
+                                                      cfg_.max_ctx, idx_h, hp.indexer_top_k);
+                } else {
+                    launch_m5_dsa_indexer_topk(*q_, d_idx_q_, d_idx_w_, kv, d_idx_scores_,
+                                               d_idx_topk_, d_idx_cnt_, pos0, T, idx_h, hp.indexer_top_k);
+                }
+            }
+
+            if (graph_t1) {
+                launch_m5_dsa_attn_t1_pos(*q_, q_ptr, kv,
+                                          use_sparse ? d_idx_topk_ : nullptr,
+                                          use_sparse ? d_idx_cnt_ : nullptr,
+                                          d_gdp_o_, &d_step_ctrl_->pos, n_h, &dsa_split_scratch_);
+            } else {
+                launch_m5_dsa_attn(*q_, q_ptr, kv,
+                                   use_sparse ? d_idx_topk_ : nullptr,
+                                   use_sparse ? d_idx_cnt_ : nullptr,
+                                   d_gdp_o_, pos0, T, n_h, hp.indexer_top_k, &dsa_split_scratch_, q_str);
+            }
+            launch_m5_linear_t(dl.wo, d_gdp_o_, d_attn_out_, T, D, n_h * hd, n_h * hd, D, false);
+        }
+    }
+
+    void enqueue_dense_ffn(uint32_t il, uint32_t T) {
+        const auto& hp = model_.hparams();
+        const auto& dl = dev_layers_[il];
+        const uint32_t D = hp.n_embd;
+        const uint32_t n_ff = hp.n_ff_arr[il];
+        launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_ffn_read, dl.ffn_norm, d_cur_, T, D, hp.rms_eps);
+        launch_m5_linear_t(dl.ffn_up, d_cur_, d_ffn_hid_, T, n_ff, D, D, n_ff, false);
+        launch_m5_clamped_sqrelu(*q_, d_ffn_hid_, T * n_ff, hp.relu_clamp);
+        launch_m5_linear_t(dl.ffn_down, d_ffn_hid_, d_ffn_out_, T, D, n_ff, n_ff, D, false);
+        launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_ffn_out_, T, D);
+    }
+
+    void enqueue_moe_shared_and_l1(uint32_t il, uint32_t T, uint32_t top_k_layer, bool dispatch_l1, bool graph_mode) {
+        const auto& hp = model_.hparams();
+        const auto& dl = dev_layers_[il];
+        const uint32_t D = hp.n_embd;
+        const uint32_t D_lat = hp.moe_latent_size;
+        launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_ffn_read, dl.ffn_norm, d_cur_, T, D, hp.rms_eps);
+        launch_m5_linear_t(dl.ffn_up_shexp, d_cur_, d_ffn_hid_, T, moe_f_exp_, D, D, moe_f_exp_, false);
+        launch_m5_clamped_sqrelu(*q_, d_ffn_hid_, T * moe_f_exp_, hp.relu_clamp);
+        launch_m5_linear_t(dl.ffn_down_shexp, d_ffn_hid_, d_shared_out_, T, D, moe_f_exp_, moe_f_exp_, D, false);
+        if (dispatch_l1) {
+            if (d_l1_pool_) {
+                launch_m5_l1_experts_fixed(*q_, d_l1_pool_, l1_slot_stride_,
+                                           moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
+                                           d_l1_tasks_, T, top_k_layer,
+                                           d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
+                                           D_lat, moe_f_exp_, hp.relu_clamp);
+            } else if (graph_mode) {
+                float* dst = d_lat_out_;
+                const size_t n_el = (size_t) T * D_lat;
+                q_->submit([&](sycl::handler& h) {
+                    h.parallel_for(sycl::range<1>(n_el), [=](sycl::id<1> idx) { dst[idx] = 0.0f; });
+                });
+            } else {
+                q_->memset(d_lat_out_, 0, (size_t) T * D_lat * sizeof(float));
+            }
+        }
+    }
+
+    void enqueue_moe_routed_tail(uint32_t il, uint32_t T) {
+        const auto& hp = model_.hparams();
+        const auto& dl = dev_layers_[il];
+        const uint32_t D = hp.n_embd;
+        const uint32_t D_lat = hp.moe_latent_size;
+        launch_m5_rmsnorm(*q_, d_lat_out_, dl.ffn_routed_norm, d_lat_norm_, T, D_lat, hp.rms_eps);
+        launch_m5_linear_t(dl.ffn_latent_up, d_lat_norm_, d_shared_out_, T, D, D_lat, D_lat, D, true);
+        launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_shared_out_, T, D);
+    }
+
+    void enqueue_output_head(uint32_t T) {
+        const auto& hp = model_.hparams();
+        const uint32_t D = hp.n_embd;
+        const float* last_stream = d_streams_ + (size_t) (T - 1u) * hp.n_stream * D;
+        launch_m5_hc_read_rmsnorm(*q_, last_stream, d_hc_head_read_, d_output_norm_, d_cur_, 1u, D, hp.rms_eps);
+        launch_m5_linear_t(d_output_, d_cur_, d_logits_, 1u, hp.vocab_size, D, D, hp.vocab_size, false);
+    }
+
+    void run_cpu_cold_t1(uint32_t il, const int32_t* cold_ids, const float* cold_w, uint32_t n_cold,
+                         const float* lat_in, float* lat_cold_out) {
+        if (n_cold == 0u) return;
+        const auto& hp = model_.hparams();
+        const uint32_t D_lat = hp.moe_latent_size;
+        const uint32_t n_exp = hp.n_expert;
+        const uint32_t f_exp = moe_f_exp_;
+        const size_t up_rb = moe_up_row_bytes_;
+        const size_t dn_rb = moe_down_row_bytes_;
+        const float cscale = hp.relu_clamp;
+        const int32_t* cold_slots_layer = cold_slot_table_.data() + (size_t) il * n_exp;
+        const size_t c_stride = l1_slot_stride_;
+        const size_t c_dn_off = l1_down_offset_;
+        const size_t n_tot = (size_t) D_lat;
+
+        if (n_cold <= 3u && pool_.size() > 1) {
+            std::memset(lat_cold_out, 0, n_tot * sizeof(float));
+            const int nw = pool_.size();
+            for (uint32_t ci = 0; ci < n_cold; ++ci) {
+                const int32_t eid = cold_ids[ci];
+                const float wt = cold_w[ci];
+                const int32_t cslot = (eid >= 0 && (uint32_t) eid < n_exp) ? cold_slots_layer[eid] : -1;
+                if (cslot < 0) continue;
+                const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
+                const uint8_t* up_w = cbase;
+                const uint8_t* dn_w = cbase + c_dn_off;
+                float* shid = h_shared_hid_.data();
+                const bool acc = (ci > 0u);
+                pool_.launch_async_n(nw, [up_w, up_rb, lat_in, shid, D_lat, f_exp, cscale](int tid, int nt) {
+                    const uint32_t r0 = (uint32_t) ((uint64_t) tid * f_exp / (uint64_t) nt);
+                    const uint32_t r1 = (uint32_t) ((uint64_t) (tid + 1) * f_exp / (uint64_t) nt);
+                    archi_own::m5_cpu::m5_mxfp4_gemv_rows(up_w, up_rb, lat_in, shid, r0, r1, D_lat);
+                    for (uint32_t f = r0; f < r1; ++f) {
+                        shid[f] = archi_own::m5_cpu::m5_clamped_squared_relu(shid[f], cscale);
+                    }
+                });
+                pool_.wait();
+                pool_.launch_async_n(nw, [this, dn_w, dn_rb, shid, lat_cold_out, D_lat, f_exp, wt, acc](int tid, int nt) {
+                    const uint32_t d0 = (uint32_t) ((uint64_t) tid * D_lat / (uint64_t) nt);
+                    const uint32_t d1 = (uint32_t) ((uint64_t) (tid + 1) * D_lat / (uint64_t) nt);
+                    if (!acc) {
+                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, lat_cold_out, d0, d1, f_exp);
+                        for (uint32_t d = d0; d < d1; ++d) lat_cold_out[d] *= wt;
+                    } else {
+                        float* tmp = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
+                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, tmp, d0, d1, f_exp);
+                        for (uint32_t d = d0; d < d1; ++d) lat_cold_out[d] += wt * tmp[d];
+                    }
+                });
+                pool_.wait();
+            }
+        } else {
+            const int active_w = (std::min)(pool_.size(), (int) n_cold);
+            pool_.launch_async_n(active_w, [this, cold_slots_layer, c_stride, c_dn_off, cold_ids, cold_w, n_cold, n_exp, lat_in, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int nt) {
+                float* local_out = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
+                std::memset(local_out, 0, n_tot * sizeof(float));
+                float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
+                for (uint32_t idx = (uint32_t) tid; idx < n_cold; idx += (uint32_t) nt) {
+                    const int32_t eid = cold_ids[idx];
+                    const int32_t cslot = (eid >= 0 && (uint32_t) eid < n_exp) ? cold_slots_layer[eid] : -1;
+                    if (cslot < 0) continue;
+                    const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
+                    archi_own::m5_cpu::m5_mxfp4_expert_ffn(
+                        cbase, up_rb,
+                        cbase + c_dn_off, dn_rb,
+                        lat_in,
+                        hid, local_out,
+                        D_lat, f_exp, cold_w[idx], cscale, /*accumulate=*/true);
+                }
+            });
+            pool_.wait();
+            std::memcpy(lat_cold_out, h_worker_accum_flat_.data(), n_tot * sizeof(float));
+            for (int wi = 1; wi < active_w; ++wi) {
+                m5_vec_add_f32(lat_cold_out,
+                               h_worker_accum_flat_.data() + (size_t) wi * worker_accum_stride_,
+                               n_tot);
+            }
+        }
+    }
+
+    bool record_decode_graph(uint32_t g_idx, bool use_sparse, bool cvec_on) {
+#if ARCHI_M5_HAS_SYCL_GRAPH
+        namespace sx = sycl::ext::oneapi::experimental;
+        const auto& hp = model_.hparams();
+        const uint32_t D = hp.n_embd;
+        const uint32_t D_lat = hp.moe_latent_size;
+        bool recording = false;
+        try {
+            q_->wait();
+            sx::command_graph<sx::graph_state::modifiable> graph(q_->get_context(), q_->get_device());
+            graph.begin_recording(*q_);
+            recording = true;
+
+            launch_m5_init_streams(*q_, d_embd_, d_streams_, 1u, D);
+            uint32_t moe_ord = 0u;
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                const auto& dl = dev_layers_[il];
+                const bool is_moe = (dl.kind == M5BlockKind::GdpMoe || dl.kind == M5BlockKind::DsaMoe);
+                launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_attn_read, dl.attn_norm, d_cur_, 1u, D, hp.rms_eps);
+
+                uint32_t top_k_layer = 0u;
+                if (is_moe) {
+                    top_k_layer = hp.n_expert_used_arr[il];
+                    const int32_t* d_lslots = d_slot_table_ ? (d_slot_table_ + (size_t) il * hp.n_expert) : nullptr;
+                    launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_moe_read, dl.ffn_pre_exp_norm, d_shortcut_, 1u, D, hp.rms_eps);
+                    launch_m5_linear_t(dl.ffn_gate_inp, d_shortcut_, d_router_log_, 1u, hp.n_expert, D, D, hp.n_expert, false);
+                    launch_m5_linear_t(dl.ffn_latent_down, d_shortcut_, d_lat_in_, 1u, D_lat, D, D, D_lat, false);
+                    launch_m5_router_topk_doorbell_t1(
+                        *q_, d_router_log_, dl.ffn_exp_probs_b, d_lslots,
+                        d_lat_in_, d_l1_tasks_,
+                        &h_pin_sync_slots_[moe_ord], &d_layer_n_cold_[moe_ord], &d_step_ctrl_->seq,
+                        hp.n_expert, top_k_layer, D_lat,
+                        hp.router_bias_on_logits, hp.expert_weights_norm, hp.expert_weights_scale);
+                }
+
+                enqueue_attention_subblock(il, 1u, 0u, use_sparse, /*graph_t1=*/true);
+                launch_m5_hc_write(*q_, d_streams_, dl.hc_attn_mix, dl.hc_attn_write, d_attn_out_, 1u, D);
+
+                if (dl.kind == M5BlockKind::GdpDense) {
+                    enqueue_dense_ffn(il, 1u);
+                } else if (is_moe) {
+                    enqueue_moe_shared_and_l1(il, 1u, top_k_layer, /*dispatch_l1=*/true, /*graph_mode=*/true);
+                    launch_m5_wait_and_add_cold_t1(*q_, &h_pin_sync_slots_[moe_ord], &d_layer_n_cold_[moe_ord],
+                                                   &d_step_ctrl_->seq, d_lat_out_, D_lat);
+                    enqueue_moe_routed_tail(il, 1u);
+                    ++moe_ord;
+                }
+
+                if (cvec_on && cvec_.layer_active(il, 1.0f, 1.0f)) {
+                    launch_m5_cvec_apply_ptr(*q_, d_streams_, il, 1u, hp.n_stream, D, cvec_,
+                                             &d_step_ctrl_->cvec_s1);
+                }
+            }
+            enqueue_output_head(1u);
+
+            graph.end_recording(*q_);
+            recording = false;
+            decode_graphs_[g_idx].emplace(graph.finalize());
+            return true;
+        } catch (...) {
+            if (recording) {
+                try {
+                    // Best-effort abandon recording state if throw occurred inside recording
+                    sx::command_graph<sx::graph_state::modifiable> dummy(q_->get_context(), q_->get_device());
+                    dummy.end_recording(*q_);
+                } catch (...) {}
+            }
+            decode_graphs_[g_idx].reset();
+            return false;
+        }
+#else
+        (void) g_idx; (void) use_sparse; (void) cvec_on;
+        return false;
+#endif
+    }
+
+    bool try_forward_decode_t1_graph(int32_t token, uint32_t pos0, std::vector<float>* out_logits_last,
+                                     uint64_t* out_l1_hits, uint64_t* out_cold_hits,
+                                     bool& out_fatal_err, std::string& err) {
+        out_fatal_err = false;
+#if ARCHI_M5_HAS_SYCL_GRAPH
+        const auto& hp = model_.hparams();
+        const uint32_t D = hp.n_embd;
+        const bool use_sparse = (pos0 + 1u > hp.indexer_top_k);
+        const bool cvec_on = req_cvec_on_ && cvec_.loaded &&
+                             (req_cvec_scale1_ != 0.0f || req_cvec_scale2_ != 0.0f);
+        const uint32_t g_idx = (use_sparse ? 2u : 0u) | (cvec_on ? 1u : 0u);
+        if (!decode_graphs_[g_idx].has_value()) {
+            if (!record_decode_graph(g_idx, use_sparse, cvec_on)) {
+                graph_ok_ = false;
+                return false;
+            }
+        }
+
+        lookup_token_embd_into(&token, 1u, h_pin_embd_);
+        ++decode_step_seq_;
+        const uint32_t seq = decode_step_seq_;
+        *h_pin_step_ctrl_ = M5StepCtrl{pos0, seq, req_cvec_scale1_, req_cvec_scale2_};
+
+        q_->memcpy(d_embd_, h_pin_embd_, (size_t) D * sizeof(float));
+        q_->memcpy(d_step_ctrl_, h_pin_step_ctrl_, sizeof(M5StepCtrl));
+        q_->ext_oneapi_graph(*decode_graphs_[g_idx]);
+
+        const uint32_t n_moe = (uint32_t) moe_layer_indices_.size();
+        const bool record_freq = !cfg_.dump_expert_freq_path.empty();
+        const uint32_t n_exp = hp.n_expert;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+
+        for (uint32_t moe_ord = 0u; moe_ord < n_moe; ++moe_ord) {
+            const uint32_t il = moe_layer_indices_[moe_ord];
+            const uint32_t top_k_layer = hp.n_expert_used_arr[il];
+            auto& slot = h_pin_sync_slots_[moe_ord];
+
+            uint32_t spin = 0u;
+            while (true) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint32_t rseq = *reinterpret_cast<const volatile uint32_t*>(&slot.route_seq);
+                if (rseq >= seq) break;
+                if ((++spin & 4095u) == 0u && std::chrono::steady_clock::now() >= deadline) {
+                    try { q_->wait(); } catch (...) {}
+                    err = "M5Engine: GPU->CPU doorbell timeout during Command Graph decode at layer " +
+                          std::to_string(il);
+                    out_fatal_err = true;
+                    return false;
+                }
+#if defined(_M_X64) || defined(__x86_64__)
+                _mm_pause();
+#else
+                std::this_thread::yield();
+#endif
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t nc = *reinterpret_cast<const volatile uint32_t*>(&slot.n_cold);
+
+            if (record_freq) {
+                for (uint32_t k = 0; k < top_k_layer; ++k) {
+                    const int32_t eid = slot.all_ids[k];
+                    if (eid >= 0 && (uint32_t) eid < n_exp) {
+                        ++expert_freq_[(size_t) il * n_exp + (uint32_t) eid];
+                        ++total_expert_selections_;
+                    }
+                }
+            }
+            if (out_l1_hits) *out_l1_hits += (top_k_layer > nc) ? (top_k_layer - nc) : 0u;
+            if (out_cold_hits) *out_cold_hits += nc;
+
+            if (nc > 0u) {
+                run_cpu_cold_t1(il, slot.cold_ids, slot.cold_w, nc, slot.lat_in, slot.lat_cold);
+                std::atomic_thread_fence(std::memory_order_release);
+                *reinterpret_cast<volatile uint32_t*>(&slot.done_seq) = seq;
+                std::atomic_thread_fence(std::memory_order_release);
+            }
+        }
+
+        out_logits_last->resize(hp.vocab_size);
+        q_->memcpy(out_logits_last->data(), d_logits_, (size_t) hp.vocab_size * sizeof(float)).wait();
+        return true;
+#else
+        (void) token; (void) pos0; (void) out_logits_last;
+        (void) out_l1_hits; (void) out_cold_hits; (void) err;
+        return false;
+#endif
+    }
+
+    bool forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0, bool compute_logits,
+                       std::vector<float>* out_logits_last, M5TapSink* tap_sink,
+                       uint64_t* out_l1_hits, uint64_t* out_cold_hits, std::string& err) {
+        if (T == 1u && compute_logits && out_logits_last != nullptr && tap_sink == nullptr &&
+            cfg_.use_graph && graph_ok_ && doorbell_ok_) {
+            bool fatal_err = false;
+            if (try_forward_decode_t1_graph(tokens[0], pos0, out_logits_last,
+                                            out_l1_hits, out_cold_hits, fatal_err, err)) {
+                return true;
+            }
+            if (fatal_err) return false;
+        }
+
+        const auto& hp = model_.hparams();
+        const uint32_t D = hp.n_embd;
+        const uint32_t D_lat = hp.moe_latent_size;
+
+        // 1. Lookup token_embd from Host RAM (BF16/F16/F32 -> FP32) and H2D
+        lookup_token_embd_into(tokens, T, h_embd_.data());
         q_->memcpy(d_embd_, h_embd_.data(), (size_t) T * D * sizeof(float));
         launch_m5_init_streams(*q_, d_embd_, d_streams_, T, D);
 
@@ -1828,131 +2307,18 @@ private:
             }
 
             // 2c. GPU Attention (GDP 3-Householder OR DSA NoPE) — runs in parallel with CPU cold experts!
-            if (dl.kind != M5BlockKind::DsaMoe) {
-                const uint32_t H = hp.ssm_n_group;
-                const uint32_t D_qk = hp.ssm_d_state;
-                const uint32_t D_v = hp.d_v();
-                const uint32_t R = hp.ssm_householder_count;
-                const uint32_t C = hp.gdp_qkv_channels();
-                const uint32_t qkvg_dim = C + H * D_v;
-                const uint32_t ab_dim = H + H * R;
-
-                if (dl.gdp_fused_qkvg) {
-                    launch_m5_linear_t(dl.w_gdp_qkvg, d_cur_, d_qkv_, T, qkvg_dim, D, D, qkvg_dim, false);
-                    launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C, qkvg_dim);
-                } else {
-                    const uint32_t off_k = H * D_qk;
-                    const uint32_t off_v = H * D_qk * (1u + R);
-                    launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, H * D_qk, D, D, C, false);
-                    launch_m5_linear_t(dl.wk, d_cur_, d_qkv_ + off_k, T, H * D_qk * R, D, D, C, false);
-                    launch_m5_linear_t(dl.wv, d_cur_, d_qkv_ + off_v, T, H * D_v * R, D, D, C, false);
-                    launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C);
-                }
-
-                if (dl.gdp_fused_ab) {
-                    launch_m5_linear_t(dl.w_gdp_ab, d_cur_, d_gdp_ab_, T, ab_dim, D, D, ab_dim, false);
-                    launch_m5_gdp_decay_beta(*q_, d_gdp_ab_, dl.ssm_dt_b, dl.ssm_a, d_gdp_ab_ + H,
-                                             d_gdp_g_, d_gdp_beta_, T, H, R, hp.ssm_decay_min, ab_dim, ab_dim);
-                    launch_m5_gdp_3step_recurrence(*q_, d_mixed_, d_gdp_g_, d_gdp_beta_,
-                                                   gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R);
-                } else {
-                    launch_m5_linear_t(dl.ssm_alpha, d_cur_, d_gdp_alpha_, T, H, D, D, H, false);
-                    launch_m5_linear_t(dl.ssm_beta, d_cur_, d_gdp_beta_, T, H * R, D, D, H * R, false);
-                    launch_m5_gdp_decay_beta(*q_, d_gdp_alpha_, dl.ssm_dt_b, dl.ssm_a, d_gdp_beta_,
-                                             d_gdp_g_, d_gdp_beta_, T, H, R, hp.ssm_decay_min);
-                    launch_m5_gdp_3step_recurrence(*q_, d_mixed_, d_gdp_g_, d_gdp_beta_,
-                                                   gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R);
-                }
-
-                if (dl.gdp_fused_qkvg) {
-                    launch_m5_gdp_gate_rmsnorm(*q_, d_gdp_o_, d_qkv_ + C, dl.ssm_norm, T, H, D_v, dl.ssm_norm_len, hp.rms_eps, qkvg_dim);
-                } else {
-                    launch_m5_linear_t(dl.wg, d_cur_, d_gdp_gate_, T, H * D_v, D, D, H * D_v, false);
-                    launch_m5_gdp_gate_rmsnorm(*q_, d_gdp_o_, d_gdp_gate_, dl.ssm_norm, T, H, D_v, dl.ssm_norm_len, hp.rms_eps);
-                }
-                launch_m5_linear_t(dl.wo, d_gdp_o_, d_attn_out_, T, D, H * D_v, H * D_v, D, false);
-            } else {
-                const uint32_t n_h = hp.n_head;
-                const uint32_t hd = hp.head_dim;
-                const uint32_t idx_h = hp.indexer_n_head;
-                const uint32_t idx_d = hp.indexer_head_dim;
-                const uint32_t dsa_qkvk_dim = n_h * hd + 2u * hd + idx_d;
-                auto& kv = dsa_kv_[(size_t) dl.dsa_idx];
-
-                const float* q_ptr = d_qkv_;
-                uint32_t q_str = n_h * hd;
-                if (dl.dsa_fused_qkvk) {
-                    launch_m5_linear_t(dl.w_dsa_qkvk, d_cur_, d_qkv_, T, dsa_qkvk_dim, D, D, dsa_qkvk_dim, false);
-                    const float* k_ptr = d_qkv_ + (size_t) n_h * hd;
-                    const float* v_ptr = k_ptr + hd;
-                    const float* ik_raw = v_ptr + hd;
-                    launch_m5_layernorm(*q_, ik_raw, dl.idx_k_norm, dl.idx_k_norm_b, d_idx_k_, T, idx_d, hp.layer_norm_eps,
-                                        dsa_qkvk_dim, idx_d);
-                    launch_m5_dsa_store_kv(*q_, k_ptr, v_ptr, d_idx_k_, kv, pos0, T, dsa_qkvk_dim, idx_d);
-                    q_str = dsa_qkvk_dim;
-                } else {
-                    launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, n_h * hd, D, D, n_h * hd, false);
-                    launch_m5_linear_t(dl.wk, d_cur_, d_dsa_k_, T, hd, D, D, hd, false);
-                    launch_m5_linear_t(dl.wv, d_cur_, d_dsa_v_, T, hd, D, D, hd, false);
-                    launch_m5_linear_t(dl.idx_attn_k, d_cur_, d_idx_k_, T, idx_d, D, D, idx_d, false);
-                    launch_m5_layernorm(*q_, d_idx_k_, dl.idx_k_norm, dl.idx_k_norm_b, d_idx_k_, T, idx_d, hp.layer_norm_eps);
-                    launch_m5_dsa_store_kv(*q_, d_dsa_k_, d_dsa_v_, d_idx_k_, kv, pos0, T);
-                }
-
-                const bool use_sparse = (pos0 + T > hp.indexer_top_k);
-                if (use_sparse) {
-                    launch_m5_layernorm(*q_, d_cur_, dl.idx_q_norm, dl.idx_q_norm_b, d_idx_qnorm_, T, D, hp.layer_norm_eps);
-                    launch_m5_linear_t(dl.idx_attn_q_b, d_idx_qnorm_, d_idx_q_,
-                                       T, idx_h * idx_d, D, D, idx_h * idx_d, false);
-                    launch_m5_linear_t(dl.idx_proj, d_cur_, d_idx_w_,
-                                       T, idx_h, D, D, idx_h, false);
-                    launch_m5_dsa_indexer_topk(*q_, d_idx_q_, d_idx_w_, kv, d_idx_scores_,
-                                               d_idx_topk_, d_idx_cnt_, pos0, T, idx_h, hp.indexer_top_k);
-                }
-
-                launch_m5_dsa_attn(*q_, q_ptr, kv,
-                                   use_sparse ? d_idx_topk_ : nullptr,
-                                   use_sparse ? d_idx_cnt_ : nullptr,
-                                   d_gdp_o_, pos0, T, n_h, hp.indexer_top_k, &dsa_split_scratch_, q_str);
-                launch_m5_linear_t(dl.wo, d_gdp_o_, d_attn_out_, T, D, n_h * hd, n_h * hd, D, false);
-            }
+            const bool use_sparse = (pos0 + T > hp.indexer_top_k);
+            enqueue_attention_subblock(il, T, pos0, use_sparse, /*graph_t1=*/false);
 
             // 2d. Write Attention update into 3-stream Wide Residual
             launch_m5_hc_write(*q_, d_streams_, dl.hc_attn_mix, dl.hc_attn_write, d_attn_out_, T, D);
 
             // 2e. FFN / MoE sub-block (Trap 2: skipped for GdpOnly layers!)
             if (dl.kind == M5BlockKind::GdpDense) {
-                const uint32_t n_ff = hp.n_ff_arr[il];
-                launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_ffn_read, dl.ffn_norm, d_cur_, T, D, hp.rms_eps);
-                launch_m5_linear_t(dl.ffn_up, d_cur_, d_ffn_hid_, T, n_ff, D, D, n_ff, false);
-                launch_m5_clamped_sqrelu(*q_, d_ffn_hid_, T * n_ff, hp.relu_clamp);
-                launch_m5_linear_t(dl.ffn_down, d_ffn_hid_, d_ffn_out_, T, D, n_ff, n_ff, D, false);
-                launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_ffn_out_, T, D);
+                enqueue_dense_ffn(il, T);
             } else if (is_moe) {
-                // Shared expert takes POST-attention streams via hc_ffn_read + ffn_norm
-                launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_ffn_read, dl.ffn_norm, d_cur_, T, D, hp.rms_eps);
-                launch_m5_linear_t(dl.ffn_up_shexp, d_cur_, d_ffn_hid_,
-                                   T, moe_f_exp_, D, D, moe_f_exp_, false);
-                launch_m5_clamped_sqrelu(*q_, d_ffn_hid_, T * moe_f_exp_, hp.relu_clamp);
-                launch_m5_linear_t(dl.ffn_down_shexp, d_ffn_hid_, d_shared_out_,
-                                   T, D, moe_f_exp_, moe_f_exp_, D, false);
-
-                // GPU L1 Experts:
-                //   * Decode / small batch (T < 16): submit immediately from GPU-generated d_l1_tasks_ (zero host sync!)
-                //   * Prefill (T >= 16): wait for ev_route (overlapped with Attention + Shared), group L1 tasks by slot
-                //     (up to 8 tokens sharing one MXFP4 weight read!), and launch grouped L1 + CSR-batched CPU cold!
                 const bool use_grouped_prefill = (T >= 16u);
-                if (!use_grouped_prefill) {
-                    if (d_l1_pool_) {
-                        launch_m5_l1_experts_fixed(*q_, d_l1_pool_, l1_slot_stride_,
-                                                   moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
-                                                   d_l1_tasks_, T, top_k_layer,
-                                                   d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
-                                                   D_lat, moe_f_exp_, hp.relu_clamp);
-                    } else {
-                        q_->memset(d_lat_out_, 0, (size_t) T * D_lat * sizeof(float));
-                    }
-                }
+                enqueue_moe_shared_and_l1(il, T, top_k_layer, /*dispatch_l1=*/!use_grouped_prefill, /*graph_mode=*/false);
 
                 // Wait ONLY on the compact D2H event (while GPU is busy running Attention + Shared [+ L1])
                 ev_route.wait();
@@ -2120,8 +2486,10 @@ private:
                         launch_m5_add(*q_, d_lat_out_, d_lat_cold_, (uint32_t) n_tot);
                     }
                 } else {
-                    // T == 1 Decode fast path (zero bucket overhead + row-parallel for 1..3 cold experts)
-                    h_cold_tasks_.clear();
+                    // T == 1 Decode fast path (zero bucket overhead + shared run_cpu_cold_t1)
+                    int32_t cold_ids[16];
+                    float cold_w[16];
+                    uint32_t n_cold = 0u;
                     for (uint32_t k = 0; k < top_k_layer; ++k) {
                         const int32_t eid = h_pin_route_ids_[k];
                         const float w = h_pin_route_w_[k];
@@ -2133,98 +2501,24 @@ private:
                         if (lslots[eid] >= 0) {
                             if (out_l1_hits) ++(*out_l1_hits);
                         } else {
-                            h_cold_tasks_.push_back(ColdTask{0u, (uint32_t) eid, w});
+                            if (n_cold < 16u) {
+                                cold_ids[n_cold] = eid;
+                                cold_w[n_cold] = w;
+                                ++n_cold;
+                            }
                             if (out_cold_hits) ++(*out_cold_hits);
                         }
                     }
 
-                    if (!h_cold_tasks_.empty()) {
-                        const uint32_t f_exp = moe_f_exp_;
-                        const size_t up_rb = moe_up_row_bytes_;
-                        const size_t dn_rb = moe_down_row_bytes_;
-                        const float cscale = hp.relu_clamp;
-                        const uint32_t n_cold = (uint32_t) h_cold_tasks_.size();
-                        const int32_t* cold_slots_layer = cold_slot_table_.data() + (size_t) il * n_exp;
-                        const size_t c_stride = l1_slot_stride_;
-                        const size_t c_dn_off = l1_down_offset_;
-                        const size_t n_tot = (size_t) D_lat;
-
-                        if (n_cold <= 3u && pool_.size() > 1) {
-                            std::memset(h_pin_lat_cold_, 0, n_tot * sizeof(float));
-                            const int nw = pool_.size();
-                            for (uint32_t ci = 0; ci < n_cold; ++ci) {
-                                const ColdTask ct = h_cold_tasks_[ci];
-                                const int32_t cslot = cold_slots_layer[ct.expert_id];
-                                if (cslot < 0) continue;
-                                const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
-                                const uint8_t* up_w = cbase;
-                                const uint8_t* dn_w = cbase + c_dn_off;
-                                const float* x_in = h_pin_lat_in_;
-                                float* shid = h_shared_hid_.data();
-                                const float wt = ct.weight;
-                                const bool acc = (ci > 0u);
-                                pool_.launch_async_n(nw, [up_w, up_rb, x_in, shid, D_lat, f_exp, cscale](int tid, int nt) {
-                                    const uint32_t r0 = (uint32_t) ((uint64_t) tid * f_exp / (uint64_t) nt);
-                                    const uint32_t r1 = (uint32_t) ((uint64_t) (tid + 1) * f_exp / (uint64_t) nt);
-                                    archi_own::m5_cpu::m5_mxfp4_gemv_rows(up_w, up_rb, x_in, shid, r0, r1, D_lat);
-                                    for (uint32_t f = r0; f < r1; ++f) {
-                                        shid[f] = archi_own::m5_cpu::m5_clamped_squared_relu(shid[f], cscale);
-                                    }
-                                });
-                                pool_.wait();
-                                pool_.launch_async_n(nw, [this, dn_w, dn_rb, shid, D_lat, f_exp, wt, acc](int tid, int nt) {
-                                    const uint32_t d0 = (uint32_t) ((uint64_t) tid * D_lat / (uint64_t) nt);
-                                    const uint32_t d1 = (uint32_t) ((uint64_t) (tid + 1) * D_lat / (uint64_t) nt);
-                                    float* dst = h_pin_lat_cold_;
-                                    if (!acc) {
-                                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, dst, d0, d1, f_exp);
-                                        for (uint32_t d = d0; d < d1; ++d) dst[d] *= wt;
-                                    } else {
-                                        float* tmp = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
-                                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, tmp, d0, d1, f_exp);
-                                        for (uint32_t d = d0; d < d1; ++d) dst[d] += wt * tmp[d];
-                                    }
-                                });
-                                pool_.wait();
-                            }
-                        } else {
-                            const int active_w = (std::min)(pool_.size(), (int) n_cold);
-                            pool_.launch_async_n(active_w, [this, cold_slots_layer, c_stride, c_dn_off, n_cold, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int nt) {
-                                float* local_out = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
-                                std::memset(local_out, 0, n_tot * sizeof(float));
-                                float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
-                                for (uint32_t idx = (uint32_t) tid; idx < n_cold; idx += (uint32_t) nt) {
-                                    const ColdTask ct = h_cold_tasks_[idx];
-                                    const int32_t cslot = cold_slots_layer[ct.expert_id];
-                                    if (cslot < 0) continue;
-                                    const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
-                                    archi_own::m5_cpu::m5_mxfp4_expert_ffn(
-                                        cbase, up_rb,
-                                        cbase + c_dn_off, dn_rb,
-                                        h_pin_lat_in_,
-                                        hid, local_out,
-                                        D_lat, f_exp, ct.weight, cscale, /*accumulate=*/true);
-                                }
-                            });
-                            pool_.wait();
-                            std::memcpy(h_pin_lat_cold_, h_worker_accum_flat_.data(), n_tot * sizeof(float));
-                            for (int wi = 1; wi < active_w; ++wi) {
-                                m5_vec_add_f32(h_pin_lat_cold_,
-                                               h_worker_accum_flat_.data() + (size_t) wi * worker_accum_stride_,
-                                               n_tot);
-                            }
-                        }
-
-                        q_->memcpy(d_lat_cold_, h_pin_lat_cold_, n_tot * sizeof(float));
-                        launch_m5_add(*q_, d_lat_out_, d_lat_cold_, (uint32_t) n_tot);
+                    if (n_cold > 0u) {
+                        run_cpu_cold_t1(il, cold_ids, cold_w, n_cold, h_pin_lat_in_, h_pin_lat_cold_);
+                        q_->memcpy(d_lat_cold_, h_pin_lat_cold_, (size_t) D_lat * sizeof(float));
+                        launch_m5_add(*q_, d_lat_out_, d_lat_cold_, D_lat);
                     }
                 }
 
                 // Routed RMSNorm -> latent_up (accumulate directly onto d_shared_out_) -> hc_ffn_write
-                launch_m5_rmsnorm(*q_, d_lat_out_, dl.ffn_routed_norm, d_lat_norm_, T, D_lat, hp.rms_eps);
-                launch_m5_linear_t(dl.ffn_latent_up, d_lat_norm_, d_shared_out_,
-                                   T, D, D_lat, D_lat, D, true);
-                launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_shared_out_, T, D);
+                enqueue_moe_routed_tail(il, T);
             }
 
             // 2f. Block-end `l_out` hook (ALL 40 trunk layers including GdpOnly!)
@@ -2243,10 +2537,7 @@ private:
 
         // 3. Final output head (only on the last token of the final chunk)
         if (compute_logits && out_logits_last != nullptr) {
-            const float* last_stream = d_streams_ + (size_t) (T - 1u) * hp.n_stream * D;
-            launch_m5_hc_read_rmsnorm(*q_, last_stream, d_hc_head_read_, d_output_norm_, d_cur_, 1u, D, hp.rms_eps);
-            launch_m5_linear_t(d_output_, d_cur_, d_logits_,
-                               1u, hp.vocab_size, D, D, hp.vocab_size, false);
+            enqueue_output_head(T);
             out_logits_last->resize(hp.vocab_size);
             q_->memcpy(out_logits_last->data(), d_logits_, (size_t) hp.vocab_size * sizeof(float)).wait();
         } else {
@@ -2433,6 +2724,19 @@ private:
     uint32_t* h_pin_l1_csr_tok_ = nullptr;
     uint32_t* h_pin_l1_csr_task_ = nullptr;
     float* h_pin_l1_csr_w_ = nullptr;
+    float* h_pin_embd_ = nullptr;
+    M5StepCtrl* d_step_ctrl_ = nullptr;
+    M5StepCtrl* h_pin_step_ctrl_ = nullptr;
+    uint32_t* d_layer_n_cold_ = nullptr;
+    M5DecodeSyncSlot* h_pin_sync_slots_ = nullptr;
+    std::vector<uint32_t> moe_layer_indices_;
+    bool graph_ok_ = false;
+    bool doorbell_ok_ = false;
+    uint32_t decode_step_seq_ = 0u;
+#if ARCHI_M5_HAS_SYCL_GRAPH
+    std::optional<sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>> decode_graphs_[4];
+#endif
     std::vector<float> h_embd_;
     std::vector<ColdTask> h_cold_tasks_;
     size_t worker_accum_stride_ = 0u;

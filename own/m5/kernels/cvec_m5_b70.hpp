@@ -175,6 +175,81 @@ struct M5PerStreamCvecKernel {
     }
 };
 
+struct M5PerStreamCvecPtrKernel {
+    float* H;                  // [T, n_stream, D]
+    const float* v1;           // [D]
+    const float* v2;           // [D] or nullptr
+    const float* d_req_scales; // [2]: {req_s1, req_s2}
+    uint32_t total_rows;       // T * n_stream
+    uint32_t D;
+    int mode;                  // 0 = project, 1 = add
+    float sv1;
+    float sv2;
+    sycl::local_accessor<float, 1> smem;  // [32]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t row_id = (uint32_t) it.get_group(0);
+        if (row_id >= total_rows) return;
+        const float req_s1 = d_req_scales[0];
+        const float req_s2 = d_req_scales[1];
+        const bool steer1 = (v1 != nullptr) && (sv1 != 0.0f) && (req_s1 != 0.0f);
+        const bool steer2 = (v2 != nullptr) && (sv2 != 0.0f) && (req_s2 != 0.0f);
+        if (!steer1 && !steer2) return;
+
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);
+        float* hs = H + (size_t) row_id * D;
+        float dot1 = 0.0f, dot2 = 0.0f;
+
+        if (mode == 0) {
+            for (uint32_t d = lid; d < D; d += lsz) {
+                const float x = hs[d];
+                if (steer1) dot1 = sycl::fma(x, v1[d], dot1);
+                if (steer2) dot2 = sycl::fma(x, v2[d], dot2);
+            }
+            auto sg = it.get_sub_group();
+            const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+            const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+            const uint32_t nsg = lsz / 16u;
+            if (steer1) {
+                dot1 = sycl::reduce_over_group(sg, dot1, sycl::plus<float>());
+                if (lane == 0u) smem[sg_id] = dot1;
+            }
+            if (steer2) {
+                dot2 = sycl::reduce_over_group(sg, dot2, sycl::plus<float>());
+                if (lane == 0u) smem[16u + sg_id] = dot2;
+            }
+            sycl::group_barrier(it.get_group());
+            if (lid == 0u) {
+                if (steer1) {
+                    float tot = 0.0f;
+                    for (uint32_t k = 0; k < nsg; ++k) tot += smem[k];
+                    smem[0] = tot;
+                }
+                if (steer2) {
+                    float tot = 0.0f;
+                    for (uint32_t k = 0; k < nsg; ++k) tot += smem[16u + k];
+                    smem[16u] = tot;
+                }
+            }
+            sycl::group_barrier(it.get_group());
+            if (steer1) dot1 = smem[0];
+            if (steer2) dot2 = smem[16u];
+        }
+
+        const float c1 = steer1 ? (mode == 0 ? (-dot1 * sv1 * req_s1) : (sv1 * req_s1)) : 0.0f;
+        const float c2 = steer2 ? (mode == 0 ? (-dot2 * sv2 * req_s2) : (sv2 * req_s2)) : 0.0f;
+
+        for (uint32_t d = lid; d < D; d += lsz) {
+            float delta = 0.0f;
+            if (steer1) delta = sycl::fma(c1, v1[d], delta);
+            if (steer2) delta = sycl::fma(c2, v2[d], delta);
+            hs[d] += delta;
+        }
+    }
+};
+
 }  // namespace detail_m5_cvec
 
 inline void launch_m5_cvec_apply(sycl::queue& q, float* d_H, uint32_t layer, uint32_t tc,
@@ -196,6 +271,25 @@ inline void launch_m5_cvec_apply(sycl::queue& q, float* d_H, uint32_t layer, uin
         h.parallel_for(sycl::nd_range<1>((size_t) total_rows * kWg, kWg),
                        detail_m5_cvec::M5PerStreamCvecKernel{
                            d_H, v1, v2, total_rows, D, st.mode, sv1, req_s1, sv2, req_s2, smem});
+    });
+}
+
+inline void launch_m5_cvec_apply_ptr(sycl::queue& q, float* d_H, uint32_t layer, uint32_t tc,
+                                     uint32_t n_stream, uint32_t D, const M5CvecDeviceState& st,
+                                     const float* d_req_scales) {
+    if (!st.loaded || tc == 0u || layer >= st.n_layers) return;
+    const float sv1 = (layer < st.h_s1.size()) ? st.h_s1[layer] : 0.0f;
+    const float sv2 = (st.d_dir2 != nullptr && layer < st.h_s2.size()) ? st.h_s2[layer] : 0.0f;
+    if ((st.d_dir1 == nullptr || sv1 == 0.0f) && (st.d_dir2 == nullptr || sv2 == 0.0f)) return;
+    const float* v1 = (st.d_dir1 != nullptr && sv1 != 0.0f) ? (st.d_dir1 + (size_t) layer * D) : nullptr;
+    const float* v2 = (st.d_dir2 != nullptr && sv2 != 0.0f) ? (st.d_dir2 + (size_t) layer * D) : nullptr;
+    const uint32_t total_rows = tc * n_stream;
+    constexpr size_t kWg = 256u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(32u), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) total_rows * kWg, kWg),
+                       detail_m5_cvec::M5PerStreamCvecPtrKernel{
+                           d_H, v1, v2, d_req_scales, total_rows, D, st.mode, sv1, sv2, smem});
     });
 }
 
