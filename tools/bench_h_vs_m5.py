@@ -482,7 +482,7 @@ def run_suite(
 
     # Axis 2: Short / 4K / 32K Prefill & Decode + low/high effort TTFT
     axis2: list[dict[str, Any]] = []
-    lengths = [("short", 20), ("4k", 2400)] + ([] if quick else [("32k", 18000)])
+    lengths = [("short", 20), ("4k", 2200)] + ([] if quick else [("32k", 17000)])
     for lname, n_words in lengths:
         prompt = make_long_prompt(n_words) if n_words > 50 else "Explain KV cache compression in 3 sentences."
         for effort in ("low", "high"):

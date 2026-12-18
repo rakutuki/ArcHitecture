@@ -40,11 +40,14 @@ _JOYAI_REGEX_EXPRS = (
 )
 _ASCII_PUNCT_SET = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 
-# Mistral Tekken (tiktoken-derived; gguf `tokenizer.ggml.pre == "tekken"`, llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN).
-_TEKKEN_PRE_NAMES = frozenset({"tekken"})
+# Mistral Tekken (tiktoken-derived; gguf `tokenizer.ggml.pre == "tekken"` or `"tekken-num3"`).
+_TEKKEN_PRE_NAMES = frozenset({"tekken", "tekken-num3"})
 TEKKEN_PRE_PATTERN = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
                       r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
                       r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+TEKKEN_NUM3_PRE_PATTERN = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+                           r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+                           r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 # Tekken control tokens recognised as specials only when pre == tekken (never for other vocabularies).
 _TEKKEN_NAMED_SPECIALS = ["<s>", "</s>", "<unk>", "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]",
                           "[CALL_ID]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
@@ -80,14 +83,17 @@ def _tekken_class(ch):
 # (U=Lu/Lt, l=Ll, o=Lm/Lo, m=M, N=\p{N}, t=other \s, P=everything else, ' ' '/' CR LF literal).
 _TEKKEN_CLASS_RE = re.compile("[ m/Pt]?[Uom]*[lom]+|[ m/Pt]?[Uom]+[lom]*|N| ?[mP/]+[\r\n/]*"
                               "|[ t\r\n]*[\r\n]+|[ t\r\n]+(?![^ t\r\n])|[ t\r\n]+")
+_TEKKEN_NUM3_CLASS_RE = re.compile("[ m/Pt]?[Uom]*[lom]+|[ m/Pt]?[Uom]+[lom]*|N{1,3}| ?[mP/]+[\r\n/]*"
+                                   "|[ t\r\n]*[\r\n]+|[ t\r\n]+(?![^ t\r\n])|[ t\r\n]+")
 
 
-def tekken_pretokenize(text):
+def tekken_pretokenize(text, num3=False):
     """Stdlib-exact Tekken pre-tokenizer (used when the third-party `regex` module is unavailable)."""
     if not text:
         return []
     cls = "".join(_tekken_class(c) for c in text)
-    return [text[m.start():m.end()] for m in _TEKKEN_CLASS_RE.finditer(cls) if m.end() > m.start()]
+    rx = _TEKKEN_NUM3_CLASS_RE if num3 else _TEKKEN_CLASS_RE
+    return [text[m.start():m.end()] for m in rx.finditer(cls) if m.end() > m.start()]
 
 
 def _split_regex_stage(pieces, pat):
@@ -343,7 +349,8 @@ class BpeTokenizer:
         if self._use_tekken_pre:
             if _regex is not None:
                 try:
-                    return _regex.compile(pattern if isinstance(pattern, str) and pattern else TEKKEN_PRE_PATTERN)
+                    default_pat = TEKKEN_NUM3_PRE_PATTERN if self.pre_name == "tekken-num3" else TEKKEN_PRE_PATTERN
+                    return _regex.compile(pattern if isinstance(pattern, str) and pattern else default_pat)
                 except Exception:
                     pass
             return None  # stdlib path: tekken_pretokenize()
@@ -388,7 +395,7 @@ class BpeTokenizer:
                 out.extend(self._bpe(word))
             return out
         if self._pre is None:  # tekken without the `regex` module
-            for piece in tekken_pretokenize(text):
+            for piece in tekken_pretokenize(text, num3=(self.pre_name == "tekken-num3")):
                 word = "".join(_B2U[b] for b in piece.encode("utf-8"))
                 out.extend(self._bpe(word))
             return out

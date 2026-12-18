@@ -436,8 +436,9 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--selftest") selftest = true;
         else if (a == "--serve") serve = true;
-        else if (a == "--model" || a == "-m") cfg.model_path = need(i, "--model");
+        else if (a == "--model" || a == "-m" || a == "--pack") cfg.model_path = need(i, "--model");
         else if (a == "--max-context" || a == "-c") cfg.max_ctx = (uint32_t) std::max(1, std::atoi(need(i, "--max-context").c_str()));
+        else if (a == "--batch" || a == "--mtp") { (void) need(i, a.c_str()); }
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need(i, "--l1-slots").c_str());
         else if (a == "--cpu-threads" || a == "-t") cfg.cpu_threads = std::max(1, std::atoi(need(i, "--cpu-threads").c_str()));
         else if (a == "--wddm-reserve-mib") cfg.wddm_reserve_mib = (uint64_t) std::max(0, std::atoi(need(i, "--wddm-reserve-mib").c_str()));
