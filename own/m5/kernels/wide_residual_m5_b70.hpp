@@ -1,0 +1,653 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+//
+// own/m5/kernels/wide_residual_m5_b70.hpp - Xe2 SYCL & CPU reference kernels for Mistral 5 Nano (NemoChonk):
+//   * 3-stream Wide Residual init, fused HC-read + RMSNorm, and HC-mix + HC-write
+//   * BF16 / F16 / F32 linear projections (SIMD16, NC=1..8 multi-token tiling)
+//   * Tanh-soft-clamped Squared-ReLU: (relu(limit * tanh(x / limit)))^2  (limit = 16.0f)
+//   * Standard RMSNorm, LayerNorm (with weight + bias), and elementwise add
+//
+// Strict invariants:
+//   * Zero `#pragma clang fp contract(off)` (ContractionOff == 0).
+//   * In-order SYCL queue only (never uses `h.depends_on`).
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include "../memory/m5_gguf_loader.hpp"
+
+#if defined(SYCL_LANGUAGE_VERSION)
+#  include <sycl/sycl.hpp>
+#endif
+
+namespace archi_own::m5_sycl {
+
+// ---- Exact CPU reference primitives (shared by unit tests & golden parity) ----
+
+inline float clamped_squared_relu_f32(float x, float clamp_scale = 16.0f) noexcept {
+    if (x <= 0.0f) return 0.0f;
+    const float y = (clamp_scale > 0.0f) ? (clamp_scale * std::tanh(x / clamp_scale)) : x;
+    return (y > 0.0f) ? (y * y) : 0.0f;
+}
+
+inline void m5_init_streams_cpu(const float* embd, float* streams, uint32_t T, uint32_t D) noexcept {
+    for (uint32_t t = 0; t < T; ++t) {
+        const float* src = embd + (size_t) t * D;
+        float* dst = streams + (size_t) t * 3u * D;
+        for (uint32_t s = 0; s < 3u; ++s) {
+            std::memcpy(dst + (size_t) s * D, src, (size_t) D * sizeof(float));
+        }
+    }
+}
+
+inline void m5_hc_read_rmsnorm_cpu(const float* streams, const float* hc_read, const float* norm_w,
+                                   float* out, uint32_t T, uint32_t D, float eps) noexcept {
+    const float w0 = hc_read[0], w1 = hc_read[1], w2 = hc_read[2];
+    for (uint32_t t = 0; t < T; ++t) {
+        const float* s0 = streams + ((size_t) t * 3u + 0u) * D;
+        const float* s1 = streams + ((size_t) t * 3u + 1u) * D;
+        const float* s2 = streams + ((size_t) t * 3u + 2u) * D;
+        float* y = out + (size_t) t * D;
+        double sq = 0.0;
+        for (uint32_t d = 0; d < D; ++d) {
+            const float v = w0 * s0[d] + w1 * s1[d] + w2 * s2[d];
+            y[d] = v;
+            sq += (double) v * (double) v;
+        }
+        const float inv = 1.0f / std::sqrt((float) (sq / (double) D) + eps);
+        for (uint32_t d = 0; d < D; ++d) {
+            y[d] = y[d] * inv * norm_w[d];
+        }
+    }
+}
+
+inline void m5_hc_write_cpu(float* streams, const float* hc_mix, const float* hc_write,
+                            const float* update, uint32_t T, uint32_t D) noexcept {
+    // hc_mix is [3, 3] stored row-major (GGUF ne[0]=3, ne[1]=3 -> row s, col j at hc_mix[s*3 + j]).
+    for (uint32_t t = 0; t < T; ++t) {
+        float* s0 = streams + ((size_t) t * 3u + 0u) * D;
+        float* s1 = streams + ((size_t) t * 3u + 1u) * D;
+        float* s2 = streams + ((size_t) t * 3u + 2u) * D;
+        const float* u = update + (size_t) t * D;
+        for (uint32_t d = 0; d < D; ++d) {
+            const float x0 = s0[d], x1 = s1[d], x2 = s2[d];
+            const float ud = u[d];
+            s0[d] = hc_mix[0] * x0 + hc_mix[1] * x1 + hc_mix[2] * x2 + hc_write[0] * ud;
+            s1[d] = hc_mix[3] * x0 + hc_mix[4] * x1 + hc_mix[5] * x2 + hc_write[1] * ud;
+            s2[d] = hc_mix[6] * x0 + hc_mix[7] * x1 + hc_mix[8] * x2 + hc_write[2] * ud;
+        }
+    }
+}
+
+inline void m5_rmsnorm_cpu(const float* x, const float* w, float* out, uint32_t T, uint32_t D, float eps) noexcept {
+    for (uint32_t t = 0; t < T; ++t) {
+        const float* xt = x + (size_t) t * D;
+        float* yt = out + (size_t) t * D;
+        double sq = 0.0;
+        for (uint32_t d = 0; d < D; ++d) sq += (double) xt[d] * (double) xt[d];
+        const float inv = 1.0f / std::sqrt((float) (sq / (double) D) + eps);
+        for (uint32_t d = 0; d < D; ++d) yt[d] = xt[d] * inv * w[d];
+    }
+}
+
+inline void m5_layernorm_cpu(const float* x, const float* w, const float* b, float* out,
+                             uint32_t T, uint32_t D, float eps) noexcept {
+    for (uint32_t t = 0; t < T; ++t) {
+        const float* xt = x + (size_t) t * D;
+        float* yt = out + (size_t) t * D;
+        double mean = 0.0;
+        for (uint32_t d = 0; d < D; ++d) mean += (double) xt[d];
+        mean /= (double) D;
+        double var = 0.0;
+        for (uint32_t d = 0; d < D; ++d) {
+            const double diff = (double) xt[d] - mean;
+            var += diff * diff;
+        }
+        const float inv = 1.0f / std::sqrt((float) (var / (double) D) + eps);
+        const float mf = (float) mean;
+        for (uint32_t d = 0; d < D; ++d) {
+            yt[d] = (xt[d] - mf) * inv * w[d] + (b ? b[d] : 0.0f);
+        }
+    }
+}
+
+inline void m5_linear_cpu(const uint8_t* W, uint32_t gtype, size_t row_bytes,
+                          const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
+                          uint32_t x_stride, uint32_t y_stride, bool accumulate = false) noexcept {
+    for (uint32_t t = 0; t < T; ++t) {
+        const float* xt = X + (size_t) t * x_stride;
+        float* yt = Y + (size_t) t * y_stride;
+        for (uint32_t r = 0; r < N; ++r) {
+            const uint8_t* row = W + (size_t) r * row_bytes;
+            double acc = 0.0;
+            if (gtype == m5_io::kGgmlTypeBf16) {
+                const auto* wr = reinterpret_cast<const uint16_t*>(row);
+                for (uint32_t k = 0; k < K; ++k) acc += (double) m5_io::bf16_to_f32(wr[k]) * (double) xt[k];
+            } else if (gtype == m5_io::kGgmlTypeF16) {
+                const auto* wr = reinterpret_cast<const uint16_t*>(row);
+                for (uint32_t k = 0; k < K; ++k) acc += (double) m5_io::fp16_to_f32(wr[k]) * (double) xt[k];
+            } else {
+                const auto* wr = reinterpret_cast<const float*>(row);
+                for (uint32_t k = 0; k < K; ++k) acc += (double) wr[k] * (double) xt[k];
+            }
+            yt[r] = accumulate ? (yt[r] + (float) acc) : (float) acc;
+        }
+    }
+}
+
+#if defined(SYCL_LANGUAGE_VERSION)
+
+namespace detail_m5_wr {
+
+inline float dev_bf16_to_f32(uint16_t b) noexcept {
+    return sycl::bit_cast<float>(((uint32_t) b) << 16);
+}
+
+inline float dev_f16_to_f32(uint16_t h) noexcept {
+    return (float) sycl::bit_cast<sycl::half>(h);
+}
+
+struct InitStreamsKernel {
+    const float* embd;   // [T, D]
+    float* streams;      // [T, 3, D]
+    uint32_t T;
+    uint32_t D;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t gid = (uint32_t) it.get_global_id(0);
+        const uint32_t total = T * D;
+        if (gid >= total) return;
+        const uint32_t t = gid / D;
+        const uint32_t d = gid % D;
+        const float v = embd[gid];
+        float* dst = streams + (size_t) t * 3u * D + d;
+        dst[0u] = v;
+        dst[D] = v;
+        dst[2u * D] = v;
+    }
+};
+
+struct HcReadRmsNormKernel {
+    const float* streams;   // [T, 3, D]
+    const float* hc_read;   // [3]
+    const float* norm_w;    // [D]
+    float* out;             // [T, D]
+    uint32_t T;
+    uint32_t D;
+    float eps;
+    sycl::local_accessor<float, 1> smem;  // [16]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= T) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+        const float w0 = hc_read[0], w1 = hc_read[1], w2 = hc_read[2];
+        const float* s0 = streams + ((size_t) t * 3u + 0u) * D;
+        const float* s1 = streams + ((size_t) t * 3u + 1u) * D;
+        const float* s2 = streams + ((size_t) t * 3u + 2u) * D;
+        float* yt = out + (size_t) t * D;
+
+        float sq = 0.0f;
+        for (uint32_t d = lid; d < D; d += lsz) {
+            const float v = sycl::fma(w2, s2[d], sycl::fma(w1, s1[d], w0 * s0[d]));
+            yt[d] = v;
+            sq = sycl::fma(v, v, sq);
+        }
+        auto sg = it.get_sub_group();
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        sq = sycl::reduce_over_group(sg, sq, sycl::plus<float>());
+        if (lane == 0u) smem[sg_id] = sq;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float tot = 0.0f;
+            const uint32_t nsg = lsz / 16u;
+            for (uint32_t k = 0; k < nsg; ++k) tot += smem[k];
+            smem[0] = sycl::rsqrt(tot / (float) D + eps);
+        }
+        sycl::group_barrier(it.get_group());
+        const float inv = smem[0];
+        for (uint32_t d = lid; d < D; d += lsz) {
+            yt[d] = yt[d] * inv * norm_w[d];
+        }
+    }
+};
+
+struct HcWriteKernel {
+    float* streams;          // [T, 3, D]
+    const float* hc_mix;     // [9]
+    const float* hc_write;   // [3]
+    const float* update;     // [T, D]
+    uint32_t T;
+    uint32_t D;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t gid = (uint32_t) it.get_global_id(0);
+        if (gid >= T * D) return;
+        const uint32_t t = gid / D;
+        const uint32_t d = gid % D;
+        float* base = streams + (size_t) t * 3u * D + d;
+        const float x0 = base[0u];
+        const float x1 = base[D];
+        const float x2 = base[2u * D];
+        const float u = update[gid];
+        base[0u]     = hc_mix[0] * x0 + hc_mix[1] * x1 + hc_mix[2] * x2 + hc_write[0] * u;
+        base[D]      = hc_mix[3] * x0 + hc_mix[4] * x1 + hc_mix[5] * x2 + hc_write[1] * u;
+        base[2u * D] = hc_mix[6] * x0 + hc_mix[7] * x1 + hc_mix[8] * x2 + hc_write[2] * u;
+    }
+};
+
+struct RmsNormKernel {
+    const float* x;
+    const float* w;
+    float* out;
+    uint32_t T;
+    uint32_t D;
+    float eps;
+    sycl::local_accessor<float, 1> smem;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= T) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);
+        const float* xt = x + (size_t) t * D;
+        float* yt = out + (size_t) t * D;
+        float sq = 0.0f;
+        for (uint32_t d = lid; d < D; d += lsz) {
+            const float v = xt[d];
+            sq = sycl::fma(v, v, sq);
+        }
+        auto sg = it.get_sub_group();
+        sq = sycl::reduce_over_group(sg, sq, sycl::plus<float>());
+        if (sg.get_local_linear_id() == 0u) smem[sg.get_group_linear_id()] = sq;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float tot = 0.0f;
+            const uint32_t nsg = lsz / 16u;
+            for (uint32_t k = 0; k < nsg; ++k) tot += smem[k];
+            smem[0] = sycl::rsqrt(tot / (float) D + eps);
+        }
+        sycl::group_barrier(it.get_group());
+        const float inv = smem[0];
+        for (uint32_t d = lid; d < D; d += lsz) {
+            yt[d] = xt[d] * inv * w[d];
+        }
+    }
+};
+
+struct LayerNormKernel {
+    const float* x;
+    const float* w;
+    const float* b;
+    float* out;
+    uint32_t T;
+    uint32_t D;
+    float eps;
+    sycl::local_accessor<float, 1> smem;  // [32]: [0..15] sum, [16..31] var
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= T) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);
+        const float* xt = x + (size_t) t * D;
+        float* yt = out + (size_t) t * D;
+        auto sg = it.get_sub_group();
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t nsg = lsz / 16u;
+
+        float sum = 0.0f;
+        for (uint32_t d = lid; d < D; d += lsz) sum += xt[d];
+        sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+        if (lane == 0u) smem[sg_id] = sum;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float tot = 0.0f;
+            for (uint32_t k = 0; k < nsg; ++k) tot += smem[k];
+            smem[0] = tot / (float) D;
+        }
+        sycl::group_barrier(it.get_group());
+        const float mean = smem[0];
+
+        float var = 0.0f;
+        for (uint32_t d = lid; d < D; d += lsz) {
+            const float diff = xt[d] - mean;
+            var = sycl::fma(diff, diff, var);
+        }
+        var = sycl::reduce_over_group(sg, var, sycl::plus<float>());
+        if (lane == 0u) smem[16u + sg_id] = var;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float tot = 0.0f;
+            for (uint32_t k = 0; k < nsg; ++k) tot += smem[16u + k];
+            smem[16u] = sycl::rsqrt(tot / (float) D + eps);
+        }
+        sycl::group_barrier(it.get_group());
+        const float inv = smem[16u];
+        for (uint32_t d = lid; d < D; d += lsz) {
+            yt[d] = (xt[d] - mean) * inv * w[d] + (b ? b[d] : 0.0f);
+        }
+    }
+};
+
+struct ClampedSqReluKernel {
+    float* x;
+    uint32_t n;
+    float clamp_scale;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t i = (uint32_t) it.get_global_id(0);
+        if (i >= n) return;
+        const float v = x[i];
+        if (v <= 0.0f) {
+            x[i] = 0.0f;
+        } else {
+            const float y = (clamp_scale > 0.0f) ? (clamp_scale * sycl::tanh(v / clamp_scale)) : v;
+            x[i] = (y > 0.0f) ? (y * y) : 0.0f;
+        }
+    }
+};
+
+struct AddKernel {
+    float* dst;
+    const float* src;
+    uint32_t n;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t i = (uint32_t) it.get_global_id(0);
+        if (i < n) dst[i] += src[i];
+    }
+};
+
+/// Xe2 SIMD16 BF16 GEMV: Y[NC, N] = X[NC, K] @ W[N, K]^T (coalesced uint32 2xBF16 loads when K is even).
+template <int NC>
+struct Bf16GemvKernel {
+    const uint16_t* W;   // [N, K] BF16
+    const float* X;      // [NC, K] stride x_stride
+    float* Y;            // [NC, N] stride y_stride
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    int32_t accumulate;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t r = (uint32_t) (it.get_global_id(0) / 16u);
+        if (r >= N) return;
+
+        float acc[NC];
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+        const uint16_t* row = W + (size_t) r * K;
+        if ((K & 31u) == 0u) {
+            const uint32_t* row2 = reinterpret_cast<const uint32_t*>(row);
+            const uint32_t k_pairs = K >> 1;
+            for (uint32_t kp = lane; kp < k_pairs; kp += 16u) {
+                const uint32_t packed = row2[kp];
+                const float w0 = dev_bf16_to_f32((uint16_t) (packed & 0xFFFFu));
+                const float w1 = dev_bf16_to_f32((uint16_t) (packed >> 16));
+                const uint32_t k0 = kp << 1;
+                for (int c = 0; c < NC; ++c) {
+                    const float* xc = X + (size_t) c * x_stride;
+                    acc[c] = sycl::fma(w0, xc[k0], acc[c]);
+                    acc[c] = sycl::fma(w1, xc[k0 + 1u], acc[c]);
+                }
+            }
+        } else {
+            for (uint32_t k = lane; k < K; k += 16u) {
+                const float wv = dev_bf16_to_f32(row[k]);
+                for (int c = 0; c < NC; ++c) {
+                    acc[c] = sycl::fma(wv, X[(size_t) c * x_stride + k], acc[c]);
+                }
+            }
+        }
+        for (int c = 0; c < NC; ++c) {
+            const float sum = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (lane == 0u) {
+                float& dst = Y[(size_t) c * y_stride + r];
+                dst = accumulate ? (dst + sum) : sum;
+            }
+        }
+    }
+};
+
+template <int NC>
+struct F32GemvKernel {
+    const float* W;
+    const float* X;
+    float* Y;
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    int32_t accumulate;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t r = (uint32_t) (it.get_global_id(0) / 16u);
+        if (r >= N) return;
+        float acc[NC];
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+        const float* row = W + (size_t) r * K;
+        for (uint32_t k = lane; k < K; k += 16u) {
+            const float wv = row[k];
+            for (int c = 0; c < NC; ++c) {
+                acc[c] = sycl::fma(wv, X[(size_t) c * x_stride + k], acc[c]);
+            }
+        }
+        for (int c = 0; c < NC; ++c) {
+            const float sum = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (lane == 0u) {
+                float& dst = Y[(size_t) c * y_stride + r];
+                dst = accumulate ? (dst + sum) : sum;
+            }
+        }
+    }
+};
+
+template <int NC>
+struct F16GemvKernel {
+    const uint16_t* W;
+    const float* X;
+    float* Y;
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    int32_t accumulate;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t r = (uint32_t) (it.get_global_id(0) / 16u);
+        if (r >= N) return;
+        float acc[NC];
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+        const uint16_t* row = W + (size_t) r * K;
+        for (uint32_t k = lane; k < K; k += 16u) {
+            const float wv = dev_f16_to_f32(row[k]);
+            for (int c = 0; c < NC; ++c) {
+                acc[c] = sycl::fma(wv, X[(size_t) c * x_stride + k], acc[c]);
+            }
+        }
+        for (int c = 0; c < NC; ++c) {
+            const float sum = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+            if (lane == 0u) {
+                float& dst = Y[(size_t) c * y_stride + r];
+                dst = accumulate ? (dst + sum) : sum;
+            }
+        }
+    }
+};
+
+template <int NC>
+inline void launch_bf16_n(sycl::queue& q, const uint16_t* W, const float* X, float* Y,
+                          uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) {
+    constexpr size_t wg = 256u;
+    const size_t gs = ((size_t) N * 16u + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg), Bf16GemvKernel<NC>{W, X, Y, N, K, xs, ys, acc ? 1 : 0});
+    });
+}
+
+template <int NC>
+inline void launch_f32_n(sycl::queue& q, const float* W, const float* X, float* Y,
+                         uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) {
+    constexpr size_t wg = 256u;
+    const size_t gs = ((size_t) N * 16u + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg), F32GemvKernel<NC>{W, X, Y, N, K, xs, ys, acc ? 1 : 0});
+    });
+}
+
+template <int NC>
+inline void launch_f16_n(sycl::queue& q, const uint16_t* W, const float* X, float* Y,
+                         uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) {
+    constexpr size_t wg = 256u;
+    const size_t gs = ((size_t) N * 16u + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg), F16GemvKernel<NC>{W, X, Y, N, K, xs, ys, acc ? 1 : 0});
+    });
+}
+
+}  // namespace detail_m5_wr
+
+inline void launch_m5_init_streams(sycl::queue& q, const float* embd, float* streams, uint32_t T, uint32_t D) {
+    if (T == 0u || D == 0u) return;
+    constexpr size_t wg = 256u;
+    const size_t gs = ((size_t) T * D + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg), detail_m5_wr::InitStreamsKernel{embd, streams, T, D});
+    });
+}
+
+inline void launch_m5_hc_read_rmsnorm(sycl::queue& q, const float* streams, const float* hc_read,
+                                      const float* norm_w, float* out, uint32_t T, uint32_t D, float eps) {
+    if (T == 0u || D == 0u) return;
+    constexpr size_t wg = 256u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(16u), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
+                       detail_m5_wr::HcReadRmsNormKernel{streams, hc_read, norm_w, out, T, D, eps, smem});
+    });
+}
+
+inline void launch_m5_hc_write(sycl::queue& q, float* streams, const float* hc_mix,
+                               const float* hc_write, const float* update, uint32_t T, uint32_t D) {
+    if (T == 0u || D == 0u) return;
+    constexpr size_t wg = 256u;
+    const size_t gs = ((size_t) T * D + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg),
+                       detail_m5_wr::HcWriteKernel{streams, hc_mix, hc_write, update, T, D});
+    });
+}
+
+inline void launch_m5_rmsnorm(sycl::queue& q, const float* x, const float* w, float* out,
+                              uint32_t T, uint32_t D, float eps) {
+    if (T == 0u || D == 0u) return;
+    constexpr size_t wg = 256u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(16u), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
+                       detail_m5_wr::RmsNormKernel{x, w, out, T, D, eps, smem});
+    });
+}
+
+inline void launch_m5_layernorm(sycl::queue& q, const float* x, const float* w, const float* b, float* out,
+                                uint32_t T, uint32_t D, float eps) {
+    if (T == 0u || D == 0u) return;
+    constexpr size_t wg = 256u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(32u), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
+                       detail_m5_wr::LayerNormKernel{x, w, b, out, T, D, eps, smem});
+    });
+}
+
+inline void launch_m5_clamped_sqrelu(sycl::queue& q, float* x, uint32_t n, float clamp_scale = 16.0f) {
+    if (n == 0u) return;
+    constexpr size_t wg = 256u;
+    const size_t gs = ((size_t) n + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg), detail_m5_wr::ClampedSqReluKernel{x, n, clamp_scale});
+    });
+}
+
+inline void launch_m5_add(sycl::queue& q, float* dst, const float* src, uint32_t n) {
+    if (n == 0u) return;
+    constexpr size_t wg = 256u;
+    const size_t gs = ((size_t) n + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg), detail_m5_wr::AddKernel{dst, src, n});
+    });
+}
+
+inline void launch_m5_linear(sycl::queue& q, const void* W, uint32_t gtype,
+                             const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
+                             uint32_t x_stride, uint32_t y_stride, bool accumulate = false) {
+    if (T == 0u || N == 0u || K == 0u) return;
+    for (uint32_t t0 = 0; t0 < T;) {
+        const uint32_t take = (T - t0 >= 8u) ? 8u : (T - t0);
+        const float* xt = X + (size_t) t0 * x_stride;
+        float* yt = Y + (size_t) t0 * y_stride;
+        if (gtype == m5_io::kGgmlTypeBf16) {
+            const auto* wb = static_cast<const uint16_t*>(W);
+            switch (take) {
+                case 8: detail_m5_wr::launch_bf16_n<8>(q, wb, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 7: detail_m5_wr::launch_bf16_n<7>(q, wb, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 6: detail_m5_wr::launch_bf16_n<6>(q, wb, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 5: detail_m5_wr::launch_bf16_n<5>(q, wb, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 4: detail_m5_wr::launch_bf16_n<4>(q, wb, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 3: detail_m5_wr::launch_bf16_n<3>(q, wb, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 2: detail_m5_wr::launch_bf16_n<2>(q, wb, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                default: detail_m5_wr::launch_bf16_n<1>(q, wb, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+            }
+        } else if (gtype == m5_io::kGgmlTypeF16) {
+            const auto* wh = static_cast<const uint16_t*>(W);
+            switch (take) {
+                case 8: detail_m5_wr::launch_f16_n<8>(q, wh, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 7: detail_m5_wr::launch_f16_n<7>(q, wh, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 6: detail_m5_wr::launch_f16_n<6>(q, wh, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 5: detail_m5_wr::launch_f16_n<5>(q, wh, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 4: detail_m5_wr::launch_f16_n<4>(q, wh, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 3: detail_m5_wr::launch_f16_n<3>(q, wh, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 2: detail_m5_wr::launch_f16_n<2>(q, wh, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                default: detail_m5_wr::launch_f16_n<1>(q, wh, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+            }
+        } else {
+            const auto* wf = static_cast<const float*>(W);
+            switch (take) {
+                case 8: detail_m5_wr::launch_f32_n<8>(q, wf, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 7: detail_m5_wr::launch_f32_n<7>(q, wf, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 6: detail_m5_wr::launch_f32_n<6>(q, wf, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 5: detail_m5_wr::launch_f32_n<5>(q, wf, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 4: detail_m5_wr::launch_f32_n<4>(q, wf, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 3: detail_m5_wr::launch_f32_n<3>(q, wf, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                case 2: detail_m5_wr::launch_f32_n<2>(q, wf, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+                default: detail_m5_wr::launch_f32_n<1>(q, wf, xt, yt, N, K, x_stride, y_stride, accumulate); break;
+            }
+        }
+        t0 += take;
+    }
+}
+
+#endif  // SYCL_LANGUAGE_VERSION
+
+}  // namespace archi_own::m5_sycl

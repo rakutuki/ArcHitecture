@@ -25,6 +25,7 @@ from . import control_vector as cv
 from . import conversations as conv
 from . import ds41_codec as ds41
 from . import lang_guard as lg
+from . import m5_codec as m5
 from . import radical_fold as rf
 from . import structured_output as so
 from .engine_ipc import EngineDied, EngineStarting, ArchitecEngine
@@ -442,6 +443,11 @@ class Service:
         self.default_enable_thinking = resolve_default_enable_thinking(default_enable_thinking) if default_enable_thinking is not None else None
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.is_ds41 = ds41.is_deepseek41_model(tok, tmpl, {"protocol": protocol} if protocol else None)
+        self.is_m5 = m5.is_m5_model(tok, tmpl, {"protocol": protocol} if protocol else None)
+        if self.is_m5:
+            # Mistral 5 Nano: Language Guard is not supported -> forced OFF (never classified/registered/applied)
+            self.is_ds41 = False
+            lang_guard_cfg = lg.LangGuardConfig(enabled=False, mode="off", mode_explicit=True)
         self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
         self.reasoning_budget_tokens = int(reasoning_budget_tokens or 0)
         self.keep_awake = keep_awake
@@ -449,7 +455,7 @@ class Service:
         self.ptc = cc.PromptTokenCache(self.tok, maxsize=32)
         self.lang_guard = lg.LangGuardManager(tok, lang_guard_cfg, engine_env=engine_env, cvec_cfg=cvec_cfg)
         self.cvec = cv.ControlVectorManager(cvec_cfg, engine_env=engine_env)
-        if self.lang_guard.effective_mode() != "off":
+        if not self.is_m5 and self.lang_guard.effective_mode() != "off":
             self.lang_guard.warmup(engine)
         self.fifo, self.engine_failure = FifoLock(), None
         self.history = collections.deque(maxlen=32)
@@ -569,6 +575,8 @@ class Service:
         rc["default_temperature"] = self.default_temperature
         rc["reasoning_budget_tokens"] = self.reasoning_budget_tokens
         rc["default_enable_thinking"] = self.default_enable_thinking
+        if self.is_m5:
+            rc["lang_guard_supported"] = False
         return rc
 
     def reset_conversation(self):
@@ -633,7 +641,29 @@ class Service:
             if raw_prefix is not None:
                 cc.validate_architec_prefix(raw_prefix)
             tt = time.time()
-            if self.is_ds41:
+            if self.is_m5:
+                # Tekken v15: no radical fold / Language Guard on this path
+                messages = list(req.get("messages") or [])
+                if rf_spec is not None:
+                    messages = so.apply_response_format_messages(messages, rf_spec)
+                    if not _is_structured_retry:
+                        self.record_structured("requests")
+                req_en_th = kw.get("enable_thinking", req.get("enable_thinking"))
+                if req_en_th is None:
+                    req_en_th = self.default_enable_thinking
+                prompt, special_spans, images, thinking = m5.render_m5_messages(
+                    messages,
+                    tools=tools,
+                    enable_thinking=True if req_en_th is None else bool(req_en_th),
+                    reasoning_effort=r_effort,
+                    response_format=rf_spec,
+                    add_generation_prompt=True,
+                )
+                ids = m5.encode_m5_prompt(self.tok, prompt, special_spans)
+                rec["prompt_cache_hit"] = False
+                rec["tokenize_ms"] = (time.time() - tt) * 1000.0
+                resolved_prefix = None
+            elif self.is_ds41:
                 messages = list(req.get("messages") or [])
                 messages, _folded = rf.fold_messages_radicals(messages, env=self.lang_guard._merged_env())
                 if _folded:
@@ -719,6 +749,8 @@ class Service:
                                                 "frequency_penalty", "presence_penalty", "seed", "logit_bias")}
             if sampling.get("temperature") is None and not internal_keepwarm and self.default_temperature is not None:
                 sampling["temperature"] = self.default_temperature
+            if self.is_m5 and not internal_keepwarm:
+                m5.apply_m5_sampling_defaults(sampling)
             tns = resolve_request_top_nsigma(req, self.top_nsigma_default)   # ValueError -> HTTP 400
             if tns > 0.0:
                 sampling["top_nsigma"] = tns    # absent when off: the GEN / BGEN line stays byte-identical
@@ -728,7 +760,7 @@ class Service:
             sampling["architec_checkpoint"] = ckpt
             if resolved_prefix:
                 sampling["architec_prefix"] = resolved_prefix
-            lg_plan = self.lang_guard.resolve_request(
+            lg_plan = None if self.is_m5 else self.lang_guard.resolve_request(
                 req, messages, thinking, internal_keepwarm=internal_keepwarm, prompt_ids=ids,
                 structured_json=bool(rf_spec),
                 engine_supports_ctx=bool((getattr(self.engine, "info", None) or {}).get("bias_ctx")),
@@ -737,7 +769,10 @@ class Service:
             cvec_plan = self.cvec.resolve_request(
                 req, getattr(self.engine, "info", None), internal_keepwarm=internal_keepwarm
             )
-            parser = ds41.Ds41IncrementalOutputParser(thinking, tools) if self.is_ds41 else cc.IncrementalOutputParser(thinking, tools)
+            if self.is_m5:
+                parser = m5.M5IncrementalOutputParser(thinking, tools)
+            else:
+                parser = ds41.Ds41IncrementalOutputParser(thinking, tools) if self.is_ds41 else cc.IncrementalOutputParser(thinking, tools)
             use_batch = self._use_batch(req)
             if use_batch:
                 brid = object()                       # no FifoLock: slots run in parallel inside the engine
@@ -839,7 +874,8 @@ class Service:
                 if stopped or not seg_wrap or cancel_ev.is_set() or parser.state != "reasoning":
                     break
                 wrapped = True
-                extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
+                extra = (m5.encode_m5_wrap_up(self.tok) if self.is_m5
+                         else self.tok.encode(REASONING_WRAP_UP, parse_special=True))
                 if max_new - len(out) - len(extra) < 1:
                     break
                 out.extend(extra)
@@ -1316,7 +1352,12 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
         eff_env.pop("ARCHI_CONVERSATION_SAVE", None)
         eff_env.pop("ARCHI_ROUTING_OUT", None)
     ka = KeepAwake.create(cfg.get("prevent_sleep") is True)
-    proto = "deepseek41" if ds41.is_deepseek41_model(tok, tmpl, cfg) else cfg.get("protocol")
+    if ds41.is_deepseek41_model(tok, tmpl, cfg):
+        proto = "deepseek41"
+    elif m5.is_m5_model(tok, tmpl, cfg):
+        proto = "mistral5"
+    else:
+        proto = cfg.get("protocol")
     if engine_kind == "mock":
         mock_ctx = mctx if mctx is not None else 8192
         return Service(MockEngine(tok, ctx=mock_ctx), tok, tmpl, name, MockVision(), kw,

@@ -1,0 +1,582 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+//
+// engine_m5/app/architec_m5_main.cpp - Standalone CLI & `--serve` engine `architec-m5.exe` for
+// Mistral 5 Nano (NemoChonk-95B-A7B-Preview, BF16-MXFP4 2-shard GGUF).
+//
+// Modes:
+//   * --selftest                          : Quick SYCL kernel smoke test (Wide Residual, GDP, DSA FP8, MoE, CVec)
+//   * --serve                             : Line-protocol IPC compatible with own/serve/engine_ipc.py
+//   * --cvec-tap-in <acvi> --cvec-tap-out <acvt> : Offline 3-stream-averaged residual tap for ControlVector calibration
+//   * --bench-decode <tok_file>           : Prefill + Decode throughput benchmark with JSON output
+//   * --lang-guard off                    : Accepted and harmlessly ignored (Language Guard is NOT supported on M5)
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../core/m5_engine.hpp"
+#include "runtime/serve_protocol_b70.hpp"
+
+namespace {
+
+bool load_int_list(const std::string& path, std::vector<int32_t>& out, std::string& err) {
+    std::ifstream f(path);
+    if (!f) { err = "cannot open token file: " + path; return false; }
+    out.clear();
+    int64_t v = 0;
+    while (f >> v) out.push_back((int32_t) v);
+    if (out.empty()) { err = "empty token file: " + path; return false; }
+    return true;
+}
+
+int run_m5_selftest() {
+    using namespace archi_own::m5_sycl;
+    using namespace archi_own::m5_cvec;
+    try {
+        auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+        sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
+        sycl::queue q(dev, sycl::property::queue::in_order{});
+        std::fprintf(stderr, "[m5-selftest] device=%s\n", dev.get_info<sycl::info::device::name>().c_str());
+
+        // 1. Wide Residual 3-stream HC read+RMSNorm & HC write parity
+        {
+            const uint32_t T = 3u, D = 128u;
+            std::vector<float> emb(T * D), hc_r = {0.35f, 0.45f, 0.20f}, norm_w(D, 1.1f);
+            std::vector<float> hc_mix = {0.95f, 0.0f, 0.0f, 0.0f, 0.92f, 0.0f, 0.0f, 0.0f, 0.97f};
+            std::vector<float> hc_w = {1.1f, 0.9f, 1.2f}, upd(T * D);
+            for (size_t i = 0; i < emb.size(); ++i) emb[i] = std::sin((float) i * 0.17f);
+            for (size_t i = 0; i < upd.size(); ++i) upd[i] = std::cos((float) i * 0.13f) * 0.5f;
+
+            std::vector<float> s_cpu(T * 3 * D), r_cpu(T * D);
+            m5_init_streams_cpu(emb.data(), s_cpu.data(), T, D);
+            m5_hc_read_rmsnorm_cpu(s_cpu.data(), hc_r.data(), norm_w.data(), r_cpu.data(), T, D, 1e-5f);
+            m5_hc_write_cpu(s_cpu.data(), hc_mix.data(), hc_w.data(), upd.data(), T, D);
+
+            float *d_emb = sycl::malloc_device<float>(T * D, q);
+            float *d_str = sycl::malloc_device<float>(T * 3 * D, q);
+            float *d_hr = sycl::malloc_device<float>(3, q);
+            float *d_nw = sycl::malloc_device<float>(D, q);
+            float *d_out = sycl::malloc_device<float>(T * D, q);
+            float *d_hm = sycl::malloc_device<float>(9, q);
+            float *d_hw = sycl::malloc_device<float>(3, q);
+            float *d_up = sycl::malloc_device<float>(T * D, q);
+            q.memcpy(d_emb, emb.data(), T * D * sizeof(float));
+            q.memcpy(d_hr, hc_r.data(), 3 * sizeof(float));
+            q.memcpy(d_nw, norm_w.data(), D * sizeof(float));
+            q.memcpy(d_hm, hc_mix.data(), 9 * sizeof(float));
+            q.memcpy(d_hw, hc_w.data(), 3 * sizeof(float));
+            q.memcpy(d_up, upd.data(), T * D * sizeof(float));
+
+            launch_m5_init_streams(q, d_emb, d_str, T, D);
+            launch_m5_hc_read_rmsnorm(q, d_str, d_hr, d_nw, d_out, T, D, 1e-5f);
+            launch_m5_hc_write(q, d_str, d_hm, d_hw, d_up, T, D);
+
+            std::vector<float> r_gpu(T * D), s_gpu(T * 3 * D);
+            q.memcpy(r_gpu.data(), d_out, r_gpu.size() * sizeof(float));
+            q.memcpy(s_gpu.data(), d_str, s_gpu.size() * sizeof(float)).wait();
+            sycl::free(d_emb, q); sycl::free(d_str, q); sycl::free(d_hr, q); sycl::free(d_nw, q);
+            sycl::free(d_out, q); sycl::free(d_hm, q); sycl::free(d_hw, q); sycl::free(d_up, q);
+
+            float max_err = 0.0f;
+            for (size_t i = 0; i < r_cpu.size(); ++i) max_err = std::max(max_err, std::fabs(r_cpu[i] - r_gpu[i]));
+            for (size_t i = 0; i < s_cpu.size(); ++i) max_err = std::max(max_err, std::fabs(s_cpu[i] - s_gpu[i]));
+            if (max_err > 1e-5f) {
+                std::fprintf(stderr, "[m5-selftest] FAIL Wide Residual max_err=%.3e\n", max_err);
+                return 1;
+            }
+            std::fprintf(stderr, "[m5-selftest] [PASS] Wide Residual 3-stream (max_err=%.2e)\n", max_err);
+        }
+
+        // 2. GDP 3-Householder recurrence parity
+        {
+            const uint32_t T = 3u, H = 4u, D_qk = 32u, D_v = 16u, R = 3u;
+            const uint32_t C = H * (D_qk + R * (D_qk + D_v));
+            std::vector<float> mixed(T * C), g(T * H), beta(T * H * R);
+            for (size_t i = 0; i < mixed.size(); ++i) mixed[i] = std::sin((float) i * 0.07f);
+            for (size_t i = 0; i < g.size(); ++i) g[i] = -0.1f - 0.05f * (float) (i % 4u);
+            for (size_t i = 0; i < beta.size(); ++i) beta[i] = 0.2f + 0.1f * (float) (i % 5u);
+
+            std::vector<float> s_cpu(H * D_qk * D_v, 0.0f), o_cpu(T * H * D_v, 0.0f);
+            m5_gdp_3step_recurrence_cpu(mixed.data(), g.data(), beta.data(), s_cpu.data(), o_cpu.data(), T, H, D_qk, D_v, R);
+
+            float *d_m = sycl::malloc_device<float>(mixed.size(), q);
+            float *d_g = sycl::malloc_device<float>(g.size(), q);
+            float *d_b = sycl::malloc_device<float>(beta.size(), q);
+            float *d_s = sycl::malloc_device<float>(s_cpu.size(), q);
+            float *d_o = sycl::malloc_device<float>(o_cpu.size(), q);
+            q.memcpy(d_m, mixed.data(), mixed.size() * sizeof(float));
+            q.memcpy(d_g, g.data(), g.size() * sizeof(float));
+            q.memcpy(d_b, beta.data(), beta.size() * sizeof(float));
+            q.memset(d_s, 0, s_cpu.size() * sizeof(float));
+            launch_m5_gdp_3step_recurrence(q, d_m, d_g, d_b, d_s, d_o, T, H, D_qk, D_v, R);
+            std::vector<float> o_gpu(o_cpu.size()), s_gpu(s_cpu.size());
+            q.memcpy(o_gpu.data(), d_o, o_gpu.size() * sizeof(float));
+            q.memcpy(s_gpu.data(), d_s, s_gpu.size() * sizeof(float)).wait();
+            sycl::free(d_m, q); sycl::free(d_g, q); sycl::free(d_b, q); sycl::free(d_s, q); sycl::free(d_o, q);
+
+            float max_err = 0.0f;
+            for (size_t i = 0; i < o_cpu.size(); ++i) max_err = std::max(max_err, std::fabs(o_cpu[i] - o_gpu[i]));
+            for (size_t i = 0; i < s_cpu.size(); ++i) max_err = std::max(max_err, std::fabs(s_cpu[i] - s_gpu[i]));
+            if (max_err > 1e-5f) {
+                std::fprintf(stderr, "[m5-selftest] FAIL GDP 3-step max_err=%.3e\n", max_err);
+                return 1;
+            }
+            std::fprintf(stderr, "[m5-selftest] [PASS] GDP 3-Householder recurrence (max_err=%.2e)\n", max_err);
+        }
+
+        // 3. ControlVector 3-stream per-stream Rank-2 parity
+        {
+            const uint32_t T = 2u, D = 128u;
+            std::vector<float> H(T * 3 * D), u1(D), u2(D);
+            double n1 = 0.0, n2 = 0.0;
+            for (size_t i = 0; i < H.size(); ++i) H[i] = std::sin((float) i * 0.11f);
+            for (uint32_t d = 0; d < D; ++d) {
+                u1[d] = std::cos((float) d * 0.19f);
+                u2[d] = std::sin((float) d * 0.23f);
+                n1 += (double) u1[d] * u1[d];
+            }
+            n1 = std::sqrt(n1);
+            for (uint32_t d = 0; d < D; ++d) u1[d] = (float) (u1[d] / n1);
+            double dot12 = 0.0;
+            for (uint32_t d = 0; d < D; ++d) dot12 += (double) u2[d] * u1[d];
+            for (uint32_t d = 0; d < D; ++d) { u2[d] -= (float) (dot12 * u1[d]); n2 += (double) u2[d] * u2[d]; }
+            n2 = std::sqrt(n2);
+            for (uint32_t d = 0; d < D; ++d) u2[d] = (float) (u2[d] / n2);
+
+            std::vector<float> H_cpu = H;
+            apply_m5_cvec_cpu(H_cpu.data(), T, 3u, D, 0, u1.data(), 1.2f, 0.8f, u2.data(), 0.7f, 0.5f);
+
+            M5CvecHostData hd{};
+            hd.loaded = true; hd.mode = 0; hd.first_layer = 0; hd.last_layer = 0;
+            hd.n_layers = 1u; hd.n_embd = D; hd.rank = 2; hd.scale2_ratio = 1.0f;
+            hd.dir1 = u1; hd.s1 = {1.2f};
+            hd.dir2 = u2; hd.s2 = {0.7f};
+            M5CvecDeviceState st{};
+            std::string err;
+            if (!st.upload(q, hd, err)) { std::fprintf(stderr, "FAIL upload: %s\n", err.c_str()); return 1; }
+            float* d_H = sycl::malloc_device<float>(H.size(), q);
+            q.memcpy(d_H, H.data(), H.size() * sizeof(float));
+            launch_m5_cvec_apply(q, d_H, 0u, T, 3u, D, st, 0.8f, 0.5f);
+            std::vector<float> H_gpu(H.size());
+            q.memcpy(H_gpu.data(), d_H, H.size() * sizeof(float)).wait();
+            sycl::free(d_H, q);
+            st.release(q);
+
+            float max_err = 0.0f;
+            for (size_t i = 0; i < H_cpu.size(); ++i) max_err = std::max(max_err, std::fabs(H_cpu[i] - H_gpu[i]));
+            if (max_err > 1e-5f) {
+                std::fprintf(stderr, "[m5-selftest] FAIL CVec Rank-2 max_err=%.3e\n", max_err);
+                return 1;
+            }
+            std::fprintf(stderr, "[m5-selftest] [PASS] ControlVector 3-stream Rank-2 (max_err=%.2e)\n", max_err);
+        }
+
+        std::fprintf(stderr, "[m5-selftest] ALL PASS\n");
+        return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[m5-selftest] EXCEPTION: %s\n", ex.what());
+        return 1;
+    }
+}
+
+struct M5GenHeader {
+    long long max_new = 0;
+    archi_own::serve_proto::SamplingSpec base{};
+    float top_nsigma = 0.0f;
+    const char* ids_begin = nullptr;
+};
+
+M5GenHeader parse_m5_gen_line(const std::string& line) {
+    M5GenHeader gh{};
+    const char* p = line.c_str();
+    while (*p != '\0' && *p != ' ') ++p;
+    while (*p == ' ') ++p;
+    char* endp = nullptr;
+    gh.max_new = std::strtoll(p, &endp, 10);
+    p = endp ? endp : p;
+
+    // Parse key=value tokens including top_nsigma
+    for (;;) {
+        while (*p == ' ') ++p;
+        const char* start = p;
+        while (*p != '\0' && *p != ' ') ++p;
+        if (p == start) break;
+        const std::string_view tok(start, (size_t) (p - start));
+        const size_t eq = tok.find('=');
+        if (eq == std::string_view::npos) {
+            gh.ids_begin = start;
+            return gh;
+        }
+        const std::string_view k = tok.substr(0, eq);
+        const std::string_view v = tok.substr(eq + 1);
+        if (k == "top_nsigma") {
+            gh.top_nsigma = std::strtof(std::string(v).c_str(), nullptr);
+        } else {
+            std::string ign;
+            archi_own::serve_proto::parse_sampling_kv(k, v, gh.base, ign);
+        }
+    }
+    gh.ids_begin = p;
+    return gh;
+}
+
+int run_m5_serve_loop(archi_m5::M5Engine& eng) {
+    using namespace archi_own::serve_proto;
+    const auto& hp = eng.hparams();
+    const auto& cfg = eng.config();
+    const auto& pl = eng.placement_plan();
+
+    InfoFields info{};
+    info.context = (long long) cfg.max_ctx;
+    info.kv = "dsa_fp8_gdp";
+    info.kv_resident = (long long) cfg.max_ctx;
+    info.expert_slots = (long long) pl.l1_expert_slots;
+    info.expert_cache_mib = (long long) (pl.l1_vram_bytes / (1024ull * 1024ull));
+    info.spec = 0;
+    info.mtp_max = 0;
+    info.lookup = 0;
+    info.vram_free_mib = (long long) eng.query_vram_free_mib();
+    const std::string cvec_sum = eng.cvec_info_summary();
+    info.cvec = cvec_sum.c_str();
+    info.arena_mib = (long long) (pl.host_cold_bytes / (1024ull * 1024ull));
+    info.pool_workers = cfg.cpu_threads;
+    info.pcie_frac = 0.0;
+    info.spec_min_p = 0.0;
+    info.spec_window = "off";
+    info.vram_elastic = 0;
+    info.batch_slots = 1;
+    info.rt_ctl = 1;
+    info.bias_def = 0;  // Language Guard intentionally disabled for M5
+    info.cvec_loaded = eng.has_cvec() ? 1 : 0;
+    info.experts_ram = "ro_map";
+    info.igc_workaround = "none";
+    info.engine = "architec-m5-1.13.0";
+    std::fputs(format_info(info).c_str(), stdout);
+    std::fputs(format_ready((int64_t) cfg.max_ctx).c_str(), stdout);
+    std::fflush(stdout);
+
+    std::mutex q_mu;
+    std::condition_variable q_cv;
+    std::deque<std::string> cmd_queue;
+    std::atomic<bool> stop_flag{false};
+    bool eof_reached = false;
+
+    std::thread reader([&]() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line == "STOP") {
+                stop_flag.store(true, std::memory_order_release);
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                cmd_queue.push_back(std::move(line));
+            }
+            q_cv.notify_one();
+        }
+        stop_flag.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            eof_reached = true;
+        }
+        q_cv.notify_one();
+    });
+
+    const std::vector<int32_t> eos_ids = {hp.eos_token_id};
+
+    while (true) {
+        std::string line;
+        {
+            std::unique_lock<std::mutex> lk(q_mu);
+            q_cv.wait(lk, [&]() { return !cmd_queue.empty() || eof_reached; });
+            if (cmd_queue.empty()) break;
+            line = std::move(cmd_queue.front());
+            cmd_queue.pop_front();
+        }
+        const ServeCommand cmd = parse_serve_command(line);
+        if (cmd.kind == CommandKind::Empty) continue;
+        if (cmd.kind == CommandKind::Quit) break;
+        if (line == "RESET") {
+            eng.reset_state();
+            eng.clear_turn_checkpoints();
+            std::fputs("OK reset\n", stdout);
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd.kind == CommandKind::Vram) {
+            const long long l1_mib = (long long) (pl.l1_vram_bytes / (1024ull * 1024ull));
+            std::fputs(format_vram((long long) cfg.wddm_reserve_mib,
+                                   (long long) pl.l1_expert_slots, (long long) pl.l1_expert_slots,
+                                   l1_mib, l1_mib, (long long) eng.query_vram_free_mib(),
+                                   (long long) archi_m5::M5Engine::kMaxChunkT).c_str(), stdout);
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd.kind == CommandKind::BiasDef || cmd.kind == CommandKind::BiasMeta || cmd.kind == CommandKind::BiasClear) {
+            // Harmlessly acknowledge no-op if a shared client sends bias clear
+            std::fputs("OK bias_noop\n", stdout);
+            std::fflush(stdout);
+            continue;
+        }
+        if (cmd.kind == CommandKind::Gen) {
+            stop_flag.store(false, std::memory_order_release);
+            const auto gh = parse_m5_gen_line(line);
+            std::vector<int32_t> prompt_ids;
+            std::string perr;
+            if (!parse_token_ids(gh.ids_begin ? std::string_view(gh.ids_begin) : std::string_view(), prompt_ids, perr)) {
+                std::printf("ERR %s\n", perr.c_str());
+                DoneFields df{};
+                df.finish = "stop";
+                std::fputs(format_done_line(df).c_str(), stdout);
+                std::fflush(stdout);
+                continue;
+            }
+            if (eng.has_cvec()) {
+                const bool cv_on = (gh.base.cvec != 0);
+                const float s1 = gh.base.cvec_scale_set ? gh.base.cvec_scale : 1.0f;
+                const float s2 = gh.base.cvec_scale2_set ? gh.base.cvec_scale2 : s1;
+                eng.set_cvec_request(cv_on, s1, s2);
+            }
+            const bool prev_ckpt = eng.turn_checkpoint_enabled();
+            if (gh.base.ckpt == 0) eng.set_turn_checkpoint(false);
+
+            archi_m5::M5SamplingParams sp{};
+            sp.temperature = gh.base.temperature;
+            sp.top_p = gh.base.top_p;
+            sp.top_k = (gh.base.temperature > 0.0f && line.find("top_k=") != std::string::npos) ? gh.base.top_k : 0;
+            sp.min_p = gh.base.min_p;
+            sp.top_nsigma = gh.top_nsigma;
+            sp.penalty_repeat = gh.base.penalty_repeat;
+            sp.penalty_freq = gh.base.penalty_freq;
+            sp.penalty_present = gh.base.penalty_present;
+            sp.penalty_last_n = gh.base.penalty_last_n;
+            sp.seed = (uint64_t) gh.base.seed;
+
+            const uint32_t max_new = (gh.max_new > 0) ? (uint32_t) std::min<long long>(gh.max_new, cfg.max_ctx) : 0u;
+            archi_m5::M5GenStats st{};
+            std::string gerr;
+            const bool ok = eng.run_serve_generation(
+                prompt_ids, max_new, sp, eos_ids, stop_flag,
+                [&](int64_t done, int64_t total, double ms) {
+                    std::fputs(format_pp(done, total, ms, 0).c_str(), stdout);
+                    std::fflush(stdout);
+                },
+                [&](int32_t tok) {
+                    std::fputs(format_token((int) tok).c_str(), stdout);
+                    std::fflush(stdout);
+                },
+                st, gerr);
+            eng.set_turn_checkpoint(prev_ckpt);
+
+            if (!ok) {
+                std::fprintf(stderr, "[architec-m5 --serve] error: %s\n", gerr.c_str());
+                std::printf("ERR %s\n", gerr.c_str());
+            }
+            if (st.reused_tokens > 0u) {
+                std::fputs(format_resume((int64_t) st.reused_tokens).c_str(), stdout);
+            }
+            DoneFields df{};
+            df.generated = (int64_t) st.generated_tokens;
+            df.prompt = (int64_t) st.prompt_tokens;
+            df.prompt_ms = st.prefill_ms;
+            df.decode_ms = st.decode_ms;
+            df.finish = (ok && st.generated_tokens >= max_new && max_new > 0u) ? "length" : "stop";
+            df.reused = (int64_t) st.reused_tokens;
+            df.hits = (int64_t) st.l1_hits;
+            df.lookups = (int64_t) (st.l1_hits + st.cpu_cold_hits);
+            df.ram_blobs = (int64_t) st.cpu_cold_hits;
+            df.prompt_read = (int64_t) (st.prompt_tokens - st.reused_tokens);
+            std::fputs(format_done_line(df).c_str(), stdout);
+            std::fflush(stdout);
+            continue;
+        }
+        std::fputs("ERR unknown command\n", stdout);
+        std::fflush(stdout);
+    }
+
+    stop_flag.store(true, std::memory_order_release);
+    if (reader.joinable()) reader.join();
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool selftest = false;
+    bool serve = false;
+    std::string bench_decode_file;
+    std::string out_json_path;
+    std::string cvec_tap_in, cvec_tap_out;
+    uint32_t bench_steps = 128u;
+    archi_m5::M5EngineConfig cfg{};
+
+    auto need = [&](int& i, const char* flag) -> std::string {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "architec-m5: missing value for %s\n", flag);
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--selftest") selftest = true;
+        else if (a == "--serve") serve = true;
+        else if (a == "--model" || a == "-m") cfg.model_path = need(i, "--model");
+        else if (a == "--max-context" || a == "-c") cfg.max_ctx = (uint32_t) std::max(1, std::atoi(need(i, "--max-context").c_str()));
+        else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need(i, "--l1-slots").c_str());
+        else if (a == "--cpu-threads" || a == "-t") cfg.cpu_threads = std::max(1, std::atoi(need(i, "--cpu-threads").c_str()));
+        else if (a == "--wddm-reserve-mib") cfg.wddm_reserve_mib = (uint64_t) std::max(0, std::atoi(need(i, "--wddm-reserve-mib").c_str()));
+        else if (a == "--no-turn-checkpoint") cfg.enable_turn_checkpoint = false;
+        else if (a == "--lang-guard") {
+            const std::string lg = need(i, "--lang-guard");
+            if (lg != "off" && lg != "0" && lg != "none") {
+                std::fprintf(stderr, "[architec-m5] note: --lang-guard '%s' ignored (Language Guard is not supported on M5)\n", lg.c_str());
+            }
+        } else if (a == "--control-vector") {
+            cfg.cvec_opts.files.push_back(archi_own::m5_cvec::M5CvecFileSpec{need(i, "--control-vector"), 1.0f});
+        } else if (a == "--control-vector-scaled") {
+            archi_own::m5_cvec::M5CvecFileSpec sp{};
+            std::string perr;
+            if (!archi_own::m5_cvec::parse_cvec_scaled_arg(need(i, "--control-vector-scaled"), sp, perr)) {
+                std::fprintf(stderr, "architec-m5: %s\n", perr.c_str());
+                return 2;
+            }
+            cfg.cvec_opts.files.push_back(std::move(sp));
+        } else if (a == "--control-vector-layer-range") {
+            cfg.cvec_opts.layer_start = std::atoi(need(i, "--control-vector-layer-range").c_str());
+            cfg.cvec_opts.layer_end = std::atoi(need(i, "--control-vector-layer-range").c_str());
+        } else if (a == "--control-vector-mode") {
+            const std::string m = need(i, "--control-vector-mode");
+            cfg.cvec_opts.mode = (m == "add") ? 1 : 0;
+        } else if (a == "--control-vector-dir") {
+            cfg.cvec_opts.dir = need(i, "--control-vector-dir");
+        } else if (a == "--control-vector-scale2") {
+            cfg.cvec_opts.scale2 = (float) std::atof(need(i, "--control-vector-scale2").c_str());
+            cfg.cvec_opts.scale2_set = true;
+        } else if (a == "--cvec-tap-in") {
+            cvec_tap_in = need(i, "--cvec-tap-in");
+        } else if (a == "--cvec-tap-out") {
+            cvec_tap_out = need(i, "--cvec-tap-out");
+        } else if (a == "--bench-decode") {
+            bench_decode_file = need(i, "--bench-decode");
+        } else if (a == "--bench-steps") {
+            bench_steps = (uint32_t) std::max(1, std::atoi(need(i, "--bench-steps").c_str()));
+        } else if (a == "--out-json") {
+            out_json_path = need(i, "--out-json");
+        } else if (a == "--help" || a == "-h") {
+            std::fprintf(stderr,
+                "architec-m5 (Mistral 5 Nano / NemoChonk-95B-A7B-Preview standalone engine)\n"
+                "  --model <path>         Path to 2-shard BF16-MXFP4 GGUF (shard 1 auto-discovers shard 2)\n"
+                "  --max-context <N>      Max KV context length (default 32768)\n"
+                "  --l1-slots <N>         Override L1 VRAM MXFP4 expert slots (-1 = auto)\n"
+                "  --cpu-threads <N>      CPU threads for AVX-512 cold MXFP4 experts (default 16)\n"
+                "  --serve                Line-protocol IPC server mode\n"
+                "  --control-vector*      Rank-1/Rank-2 3072d x 3-stream ControlVector options\n"
+                "  --cvec-tap-in/out      ACVI -> ACVT offline residual tap\n"
+                "  --selftest             Run SYCL kernel smoke tests\n");
+            return 0;
+        }
+    }
+
+    if (selftest) return run_m5_selftest();
+
+    if (cfg.model_path.empty()) {
+        std::fprintf(stderr, "architec-m5: --model is required (or use --selftest)\n");
+        return 2;
+    }
+
+    const auto t_load0 = std::chrono::steady_clock::now();
+    archi_m5::M5Engine eng;
+    std::string err;
+    if (!eng.init(cfg, err)) {
+        std::fprintf(stderr, "architec-m5: init failed: %s\n", err.c_str());
+        return 1;
+    }
+    const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
+    const auto& pl = eng.placement_plan();
+    std::fprintf(stderr,
+        "[architec-m5] loaded in %.1f ms | dev=%s | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
+        "HostEmbd=%.2f GiB | VRAM_free=%llu MiB | cvec=%s\n",
+        load_ms, eng.device_name().c_str(),
+        pl.l1_expert_slots, pl.total_expert_slots, (double) pl.l1_vram_bytes / (1024.0 * 1024.0 * 1024.0),
+        pl.host_cold_expert_slots, (double) pl.host_cold_bytes / (1024.0 * 1024.0 * 1024.0),
+        (double) pl.host_embd_bytes / (1024.0 * 1024.0 * 1024.0),
+        (unsigned long long) eng.query_vram_free_mib(),
+        eng.cvec_info_summary().c_str());
+
+    if (!cvec_tap_in.empty() || !cvec_tap_out.empty()) {
+        if (cvec_tap_in.empty() || cvec_tap_out.empty()) {
+            std::fprintf(stderr, "architec-m5: both --cvec-tap-in and --cvec-tap-out must be set\n");
+            return 2;
+        }
+        if (!eng.run_cvec_tap(cvec_tap_in, cvec_tap_out, err)) {
+            std::fprintf(stderr, "architec-m5 cvec-tap failed: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[architec-m5] cvec-tap OK -> %s\n", cvec_tap_out.c_str());
+        return 0;
+    }
+
+    if (!bench_decode_file.empty()) {
+        std::vector<int32_t> toks;
+        if (!load_int_list(bench_decode_file, toks, err)) {
+            std::fprintf(stderr, "architec-m5: %s\n", err.c_str());
+            return 1;
+        }
+        archi_m5::M5SamplingParams sp{};
+        sp.temperature = 0.0f;
+        std::atomic<bool> stop_flag{false};
+        archi_m5::M5GenStats st{};
+        eng.set_turn_checkpoint(false);
+        if (!eng.run_serve_generation(toks, bench_steps, sp, {}, stop_flag, nullptr, nullptr, st, err)) {
+            std::fprintf(stderr, "architec-m5 bench failed: %s\n", err.c_str());
+            return 1;
+        }
+        const double pp_ts = (st.prefill_ms > 0.0) ? ((double) st.prompt_tokens * 1000.0 / st.prefill_ms) : 0.0;
+        const uint32_t dec_n = (st.generated_tokens > 1u) ? (st.generated_tokens - 1u) : 1u;
+        const double dec_ts = (st.decode_ms > 0.0) ? ((double) dec_n * 1000.0 / st.decode_ms) : 0.0;
+        std::fprintf(stderr,
+            "[architec-m5 bench] prompt=%u (%.1f ms, %.2f tok/s) | decode=%u (%.1f ms, %.2f tok/s) | "
+            "L1_hits=%llu Cold_hits=%llu\n",
+            st.prompt_tokens, st.prefill_ms, pp_ts, st.generated_tokens, st.decode_ms, dec_ts,
+            (unsigned long long) st.l1_hits, (unsigned long long) st.cpu_cold_hits);
+        if (!out_json_path.empty()) {
+            std::ofstream jf(out_json_path);
+            jf << "{\n"
+               << "  \"load_ms\": " << load_ms << ",\n"
+               << "  \"prompt_tokens\": " << st.prompt_tokens << ",\n"
+               << "  \"prefill_ms\": " << st.prefill_ms << ",\n"
+               << "  \"prefill_tok_s\": " << pp_ts << ",\n"
+               << "  \"generated_tokens\": " << st.generated_tokens << ",\n"
+               << "  \"decode_ms\": " << st.decode_ms << ",\n"
+               << "  \"decode_tok_s\": " << dec_ts << ",\n"
+               << "  \"l1_slots\": " << pl.l1_expert_slots << ",\n"
+               << "  \"total_slots\": " << pl.total_expert_slots << ",\n"
+               << "  \"l1_hits\": " << st.l1_hits << ",\n"
+               << "  \"cpu_cold_hits\": " << st.cpu_cold_hits << ",\n"
+               << "  \"vram_free_mib\": " << eng.query_vram_free_mib() << "\n"
+               << "}\n";
+        }
+        return 0;
+    }
+
+    if (serve) return run_m5_serve_loop(eng);
+
+    std::fprintf(stderr, "architec-m5: specify --serve, --bench-decode, --cvec-tap-in/out, or --selftest\n");
+    return 0;
+}

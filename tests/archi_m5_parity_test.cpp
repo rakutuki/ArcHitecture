@@ -1,0 +1,653 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+//
+// tests/archi_m5_parity_test.cpp - Phase M5-1 & M5-2 full-stack synthetic 2-shard GGUF parity test:
+//   * Builds a tiny 2-shard NemoChonk GGUF (dim=128, 5 trunk layers + dummy blk.5 MTP layer to verify ignore)
+//     covering ALL 4 block kinds:
+//       blk.0 = GdpDense (GDP + Dense FFN)
+//       blk.1 = GdpOnly  (Standalone GDP, NO FFN tensors!)
+//       blk.2 = GdpMoe   (GDP + Latent Shortcut MoE MXFP4)
+//       blk.3 = DsaMoe   (DSA NoPE + FP8 KV + Lightning Indexer top_k=4 + Latent Shortcut MoE MXFP4)
+//       blk.4 = GdpDense (GDP + Dense FFN)
+//   * Exercises hybrid L1 VRAM (half of experts) + CPU AVX-512/AVX2 cold async overlap (other half).
+//   * Verifies:
+//       1. Pure CPU FP32 reference vs SYCL GPU M5Engine Prefill (6 tokens -> triggers DSA sparse top_k=4!)
+//          and Decode (1 token) logits match with max_abs < 1e-4.
+//       2. ControlVector OFF = 0-ULP bit-identical & 0 B extra VRAM.
+//       3. ControlVector ON (Rank-2 project & add GGUF) GPU vs CPU reference exact parity (< 1e-4).
+//       4. ACVI -> run_cvec_tap -> ACVT roundtrip (3-stream average + probe tokens).
+//       5. TurnCheckpoint state-key guard (cvec_on, cvec_mode, cvec_scale1, cvec_scale2) prevents stale reuse.
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "../engine_m5/core/m5_engine.hpp"
+#include "ds4/kernels/mxfp4_b70.hpp"
+
+namespace {
+
+// ---- Minimal GGUF v3 writer for synthetic 2-shard & ControlVector test files ----
+struct GgufWriter {
+    struct Kv {
+        std::string key;
+        uint32_t vtype;
+        std::vector<uint8_t> payload;
+    };
+    struct Tensor {
+        std::string name;
+        std::vector<uint64_t> ne;
+        uint32_t gtype;
+        std::vector<uint8_t> data;
+    };
+    std::vector<Kv> kvs;
+    std::vector<Tensor> tensors;
+
+    template <typename T>
+    static void append_val(std::vector<uint8_t>& buf, const T& v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + sizeof(T));
+    }
+    static void append_str(std::vector<uint8_t>& buf, const std::string& s) {
+        const uint64_t ln = s.size();
+        append_val(buf, ln);
+        buf.insert(buf.end(), s.begin(), s.end());
+    }
+
+    void add_str(const std::string& k, const std::string& v) {
+        Kv kv{k, 8u, {}};
+        append_str(kv.payload, v);
+        kvs.push_back(std::move(kv));
+    }
+    void add_u32(const std::string& k, uint32_t v) {
+        Kv kv{k, 4u, {}};
+        append_val(kv.payload, v);
+        kvs.push_back(std::move(kv));
+    }
+    void add_f32(const std::string& k, float v) {
+        Kv kv{k, 6u, {}};
+        append_val(kv.payload, v);
+        kvs.push_back(std::move(kv));
+    }
+    void add_bool(const std::string& k, bool v) {
+        Kv kv{k, 7u, {}};
+        const uint8_t b = v ? 1u : 0u;
+        append_val(kv.payload, b);
+        kvs.push_back(std::move(kv));
+    }
+    void add_u32_arr(const std::string& k, const std::vector<uint32_t>& arr) {
+        Kv kv{k, 9u, {}};
+        const uint32_t et = 4u;
+        const uint64_t cnt = arr.size();
+        append_val(kv.payload, et);
+        append_val(kv.payload, cnt);
+        for (uint32_t v : arr) append_val(kv.payload, v);
+        kvs.push_back(std::move(kv));
+    }
+
+    void add_tensor_f32(const std::string& name, std::vector<uint64_t> ne, const std::vector<float>& vals) {
+        Tensor t{name, std::move(ne), archi_own::m5_io::kGgmlTypeF32, {}};
+        t.data.resize(vals.size() * sizeof(float));
+        std::memcpy(t.data.data(), vals.data(), t.data.size());
+        tensors.push_back(std::move(t));
+    }
+    void add_tensor_bf16(const std::string& name, std::vector<uint64_t> ne, const std::vector<float>& vals) {
+        Tensor t{name, std::move(ne), archi_own::m5_io::kGgmlTypeBf16, {}};
+        t.data.resize(vals.size() * 2u);
+        auto* dst = reinterpret_cast<uint16_t*>(t.data.data());
+        for (size_t i = 0; i < vals.size(); ++i) dst[i] = archi_own::m5_io::f32_to_bf16(vals[i]);
+        tensors.push_back(std::move(t));
+    }
+    void add_tensor_mxfp4(const std::string& name, uint64_t K, uint64_t N, uint64_t E, const std::vector<float>& vals) {
+        const size_t rb = archi_own::ds4_mxfp4::mxfp4_row_bytes((size_t) K);
+        Tensor t{name, {K, N, E}, archi_own::m5_io::kGgmlTypeMxfp4, {}};
+        t.data.resize((size_t) (N * E) * rb);
+        for (uint64_t r = 0; r < N * E; ++r) {
+            archi_own::ds4_mxfp4::quantize_row_mxfp4_cpu(
+                vals.data() + (size_t) r * K, t.data.data() + (size_t) r * rb, (uint32_t) K);
+        }
+        tensors.push_back(std::move(t));
+    }
+
+    bool write(const std::string& path) const {
+        std::vector<uint8_t> hdr;
+        const char magic[4] = {'G', 'G', 'U', 'F'};
+        hdr.insert(hdr.end(), magic, magic + 4);
+        append_val<uint32_t>(hdr, 3u);
+        append_val<uint64_t>(hdr, tensors.size());
+        append_val<uint64_t>(hdr, kvs.size());
+        for (const auto& kv : kvs) {
+            append_str(hdr, kv.key);
+            append_val<uint32_t>(hdr, kv.vtype);
+            hdr.insert(hdr.end(), kv.payload.begin(), kv.payload.end());
+        }
+        uint64_t cur_off = 0u;
+        std::vector<uint64_t> offsets;
+        offsets.reserve(tensors.size());
+        for (const auto& t : tensors) {
+            cur_off = (cur_off + 31ull) & ~31ull;
+            offsets.push_back(cur_off);
+            append_str(hdr, t.name);
+            append_val<uint32_t>(hdr, (uint32_t) t.ne.size());
+            for (uint64_t d : t.ne) append_val<uint64_t>(hdr, d);
+            append_val<uint32_t>(hdr, t.gtype);
+            append_val<uint64_t>(hdr, cur_off);
+            cur_off += t.data.size();
+        }
+        const size_t data_base = (hdr.size() + 31u) & ~31u;
+        hdr.resize(data_base, 0u);
+
+        std::ofstream f(path, std::ios::binary);
+        if (!f) return false;
+        f.write(reinterpret_cast<const char*>(hdr.data()), (std::streamsize) hdr.size());
+        uint64_t written = 0u;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            while (written < offsets[i]) {
+                char z = 0;
+                f.write(&z, 1);
+                ++written;
+            }
+            f.write(reinterpret_cast<const char*>(tensors[i].data.data()), (std::streamsize) tensors[i].data.size());
+            written += tensors[i].data.size();
+        }
+        return f.good();
+    }
+};
+
+std::vector<float> det_vec(size_t n, uint32_t seed, float scale) {
+    std::vector<float> v(n);
+    uint64_t s = 0x9E3779B97F4A7C15ull ^ ((uint64_t) seed * 0xBF58476D1CE4E5B9ull);
+    for (size_t i = 0; i < n; ++i) {
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        const float u = (float) ((int32_t) (s >> 33) - (1 << 30)) / (float) (1 << 30);
+        v[i] = u * scale;
+    }
+    return v;
+}
+
+/// Pure CPU FP32 reference forward pass over an M5GgufModel (all 4 block kinds + optional CVec).
+struct CpuM5Ref {
+    const archi_own::m5_io::M5GgufModel& m;
+    const archi_own::m5_cvec::M5CvecHostData* cvec = nullptr;
+    bool cvec_on = false;
+    float cvec_s1 = 1.0f;
+    float cvec_s2 = 1.0f;
+
+    struct DsaState {
+        std::vector<uint8_t> k_fp8, v_fp8, ik_fp8;
+        std::vector<float> k_sc, v_sc, ik_sc;
+    };
+    struct GdpState {
+        std::vector<float> S, conv;
+    };
+    std::vector<DsaState> dsa_st;
+    std::vector<GdpState> gdp_st;
+
+    explicit CpuM5Ref(const archi_own::m5_io::M5GgufModel& model, uint32_t max_ctx) : m(model) {
+        const auto& hp = m.hparams();
+        dsa_st.resize(hp.num_dsa_layers());
+        for (auto& ds : dsa_st) {
+            ds.k_fp8.assign((size_t) max_ctx * hp.head_dim, 0u);
+            ds.v_fp8.assign((size_t) max_ctx * hp.head_dim, 0u);
+            ds.ik_fp8.assign((size_t) max_ctx * hp.indexer_head_dim, 0u);
+            ds.k_sc.assign(max_ctx, 1.0f);
+            ds.v_sc.assign(max_ctx, 1.0f);
+            ds.ik_sc.assign(max_ctx, 1.0f);
+        }
+        gdp_st.resize(hp.num_gdp_layers());
+        for (auto& gs : gdp_st) {
+            gs.S.assign((size_t) hp.ssm_n_group * hp.ssm_d_state * hp.d_v(), 0.0f);
+            gs.conv.assign((size_t) (hp.ssm_conv_k - 1u) * hp.gdp_qkv_channels(), 0.0f);
+        }
+    }
+
+    static std::vector<float> f32_of(const archi_own::m5_io::M5TensorView& tv) {
+        std::vector<float> v;
+        archi_own::m5_io::tensor_to_f32_vec(tv.data, tv.gtype, (size_t) tv.numel(), v);
+        return v;
+    }
+
+    std::vector<float> forward(const std::vector<int32_t>& toks, uint32_t pos0) {
+        using namespace archi_own::m5_io;
+        using namespace archi_own::m5_sycl;
+        const auto& hp = m.hparams();
+        const uint32_t T = (uint32_t) toks.size();
+        const uint32_t D = hp.n_embd;
+
+        std::vector<float> emb(T * D);
+        const auto& te = m.tok_embd();
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint8_t* row = te.data + (size_t) toks[t] * te.row_bytes;
+            if (te.gtype == kGgmlTypeBf16) {
+                const auto* w = reinterpret_cast<const uint16_t*>(row);
+                for (uint32_t d = 0; d < D; ++d) emb[t * D + d] = bf16_to_f32(w[d]);
+            } else {
+                std::memcpy(emb.data() + t * D, row, D * sizeof(float));
+            }
+        }
+        std::vector<float> streams(T * 3 * D);
+        m5_init_streams_cpu(emb.data(), streams.data(), T, D);
+
+        uint32_t gdp_i = 0u, dsa_i = 0u;
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            const auto& l = m.layer(il);
+            std::vector<float> cur(T * D), shortcut(T * D), attn_out(T * D);
+            m5_hc_read_rmsnorm_cpu(streams.data(), f32_of(l.hc_attn_read).data(), f32_of(l.attn_norm).data(),
+                                   cur.data(), T, D, hp.rms_eps);
+            const bool is_moe = (l.kind == M5BlockKind::GdpMoe || l.kind == M5BlockKind::DsaMoe);
+            if (is_moe) {
+                m5_hc_read_rmsnorm_cpu(streams.data(), f32_of(l.hc_moe_read).data(), f32_of(l.ffn_pre_exp_norm).data(),
+                                       shortcut.data(), T, D, hp.rms_eps);
+            }
+
+            if (l.kind != M5BlockKind::DsaMoe) {
+                auto& gs = gdp_st[gdp_i++];
+                const uint32_t H = hp.ssm_n_group, D_qk = hp.ssm_d_state, D_v = hp.d_v(), R = hp.ssm_householder_count;
+                const uint32_t C = hp.gdp_qkv_channels();
+                std::vector<float> qkv(T * C), mixed(T * C), alpha(T * H), beta(T * H * R), g(T * H), o(T * H * D_v), gate(T * H * D_v);
+                m5_linear_cpu(l.wq.data, l.wq.gtype, l.wq.row_bytes, cur.data(), qkv.data(), T, H * D_qk, D, D, C);
+                m5_linear_cpu(l.wk.data, l.wk.gtype, l.wk.row_bytes, cur.data(), qkv.data() + H * D_qk, T, H * D_qk * R, D, D, C);
+                m5_linear_cpu(l.wv.data, l.wv.gtype, l.wv.row_bytes, cur.data(), qkv.data() + H * D_qk * (1 + R), T, H * D_v * R, D, D, C);
+                m5_gdp_conv1d_silu_cpu(qkv.data(), gs.conv.data(), f32_of(l.ssm_conv1d).data(), mixed.data(), T, C);
+                m5_linear_cpu(l.ssm_alpha.data, l.ssm_alpha.gtype, l.ssm_alpha.row_bytes, cur.data(), alpha.data(), T, H, D, D, H);
+                m5_linear_cpu(l.ssm_beta.data, l.ssm_beta.gtype, l.ssm_beta.row_bytes, cur.data(), beta.data(), T, H * R, D, D, H * R);
+                m5_gdp_decay_beta_cpu(alpha.data(), f32_of(l.ssm_dt_b).data(), f32_of(l.ssm_a).data(), beta.data(),
+                                      g.data(), beta.data(), T, H, R, hp.ssm_decay_min);
+                m5_gdp_3step_recurrence_cpu(mixed.data(), g.data(), beta.data(), gs.S.data(), o.data(), T, H, D_qk, D_v, R);
+                m5_linear_cpu(l.wg.data, l.wg.gtype, l.wg.row_bytes, cur.data(), gate.data(), T, H * D_v, D, D, H * D_v);
+                auto sn = f32_of(l.ssm_norm);
+                m5_gdp_gate_rmsnorm_cpu(o.data(), gate.data(), sn.data(), T, H, D_v, (uint32_t) sn.size(), hp.rms_eps);
+                m5_linear_cpu(l.wo.data, l.wo.gtype, l.wo.row_bytes, o.data(), attn_out.data(), T, D, H * D_v, H * D_v, D);
+            } else {
+                auto& ds = dsa_st[dsa_i++];
+                const uint32_t n_h = hp.n_head, hd = hp.head_dim, ih = hp.indexer_n_head, id = hp.indexer_head_dim;
+                std::vector<float> qv(T * n_h * hd), kv(T * hd), vv(T * hd), ik(T * id), qn(T * D), iq(T * ih * id), iw(T * ih), ao(T * n_h * hd);
+                m5_linear_cpu(l.wq.data, l.wq.gtype, l.wq.row_bytes, cur.data(), qv.data(), T, n_h * hd, D, D, n_h * hd);
+                m5_linear_cpu(l.wk.data, l.wk.gtype, l.wk.row_bytes, cur.data(), kv.data(), T, hd, D, D, hd);
+                m5_linear_cpu(l.wv.data, l.wv.gtype, l.wv.row_bytes, cur.data(), vv.data(), T, hd, D, D, hd);
+                m5_linear_cpu(l.idx_attn_k.data, l.idx_attn_k.gtype, l.idx_attn_k.row_bytes, cur.data(), ik.data(), T, id, D, D, id);
+                m5_layernorm_cpu(ik.data(), f32_of(l.idx_k_norm).data(), f32_of(l.idx_k_norm_b).data(), ik.data(), T, id, hp.layer_norm_eps);
+                m5_dsa_store_kv_cpu(kv.data(), vv.data(), ik.data(),
+                                    ds.k_fp8.data(), ds.k_sc.data(), ds.v_fp8.data(), ds.v_sc.data(),
+                                    ds.ik_fp8.data(), ds.ik_sc.data(), pos0, T, hd, id);
+                if (pos0 + T > hp.indexer_top_k) {
+                    m5_layernorm_cpu(cur.data(), f32_of(l.idx_q_norm).data(), f32_of(l.idx_q_norm_b).data(), qn.data(), T, D, hp.layer_norm_eps);
+                    m5_linear_cpu(l.idx_attn_q_b.data, l.idx_attn_q_b.gtype, l.idx_attn_q_b.row_bytes, qn.data(), iq.data(), T, ih * id, D, D, ih * id);
+                    m5_linear_cpu(l.idx_proj.data, l.idx_proj.gtype, l.idx_proj.row_bytes, cur.data(), iw.data(), T, ih, D, D, ih);
+                }
+                m5_dsa_attn_cpu(qv.data(), ds.k_fp8.data(), ds.k_sc.data(), ds.v_fp8.data(), ds.v_sc.data(),
+                                iq.data(), iw.data(), ds.ik_fp8.data(), ds.ik_sc.data(),
+                                ao.data(), pos0, T, n_h, hd, ih, id, hp.indexer_top_k);
+                m5_linear_cpu(l.wo.data, l.wo.gtype, l.wo.row_bytes, ao.data(), attn_out.data(), T, D, n_h * hd, n_h * hd, D);
+            }
+
+            m5_hc_write_cpu(streams.data(), f32_of(l.hc_attn_mix).data(), f32_of(l.hc_attn_write).data(), attn_out.data(), T, D);
+
+            if (l.kind == M5BlockKind::GdpDense) {
+                const uint32_t nf = hp.n_ff_arr[il];
+                std::vector<float> hid(T * nf), fo(T * D);
+                m5_hc_read_rmsnorm_cpu(streams.data(), f32_of(l.hc_ffn_read).data(), f32_of(l.ffn_norm).data(), cur.data(), T, D, hp.rms_eps);
+                m5_linear_cpu(l.ffn_up.data, l.ffn_up.gtype, l.ffn_up.row_bytes, cur.data(), hid.data(), T, nf, D, D, nf);
+                for (float& v : hid) v = clamped_squared_relu_f32(v, hp.relu_clamp);
+                m5_linear_cpu(l.ffn_down.data, l.ffn_down.gtype, l.ffn_down.row_bytes, hid.data(), fo.data(), T, D, nf, nf, D);
+                m5_hc_write_cpu(streams.data(), f32_of(l.hc_ffn_mix).data(), f32_of(l.hc_ffn_write).data(), fo.data(), T, D);
+            } else if (is_moe) {
+                const uint32_t dl = hp.moe_latent_size, fe = (uint32_t) l.ffn_up_exps.ne[1], tk = hp.n_expert_used_arr[il];
+                std::vector<float> rlog(T * hp.n_expert), lin(T * dl), lout(T * dl), lnorm(T * dl), fo(T * D), shid(T * fe), sout(T * D);
+                std::vector<int32_t> tids(T * tk);
+                std::vector<float> tw(T * tk);
+                m5_linear_cpu(l.ffn_gate_inp.data, l.ffn_gate_inp.gtype, l.ffn_gate_inp.row_bytes, shortcut.data(), rlog.data(), T, hp.n_expert, D, D, hp.n_expert);
+                m5_router_topk_cpu(rlog.data(), f32_of(l.ffn_exp_probs_b).data(), T, hp.n_expert, tk,
+                                   hp.router_bias_on_logits, hp.expert_weights_norm, hp.expert_weights_scale,
+                                   tids.data(), tw.data());
+                m5_linear_cpu(l.ffn_latent_down.data, l.ffn_latent_down.gtype, l.ffn_latent_down.row_bytes, shortcut.data(), lin.data(), T, dl, D, D, dl);
+                m5_moe_routed_cpu(l.ffn_up_exps.data, l.ffn_up_exps.row_bytes,
+                                  l.ffn_down_exps.data, l.ffn_down_exps.row_bytes,
+                                  lin.data(), tids.data(), tw.data(), lout.data(), T, tk, dl, fe, hp.relu_clamp);
+                m5_rmsnorm_cpu(lout.data(), f32_of(l.ffn_routed_norm).data(), lnorm.data(), T, dl, hp.rms_eps);
+                m5_linear_cpu(l.ffn_latent_up.data, l.ffn_latent_up.gtype, l.ffn_latent_up.row_bytes, lnorm.data(), fo.data(), T, D, dl, dl, D);
+
+                m5_hc_read_rmsnorm_cpu(streams.data(), f32_of(l.hc_ffn_read).data(), f32_of(l.ffn_norm).data(), cur.data(), T, D, hp.rms_eps);
+                m5_linear_cpu(l.ffn_up_shexp.data, l.ffn_up_shexp.gtype, l.ffn_up_shexp.row_bytes, cur.data(), shid.data(), T, fe, D, D, fe);
+                for (float& v : shid) v = clamped_squared_relu_f32(v, hp.relu_clamp);
+                m5_linear_cpu(l.ffn_down_shexp.data, l.ffn_down_shexp.gtype, l.ffn_down_shexp.row_bytes, shid.data(), sout.data(), T, D, fe, fe, D);
+                for (size_t i = 0; i < fo.size(); ++i) fo[i] += sout[i];
+                m5_hc_write_cpu(streams.data(), f32_of(l.hc_ffn_mix).data(), f32_of(l.hc_ffn_write).data(), fo.data(), T, D);
+            }
+
+            if (cvec_on && cvec && cvec->loaded && il < cvec->n_layers) {
+                const float* v1 = cvec->dir1.data() + (size_t) il * D;
+                const float* v2 = (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr;
+                archi_own::m5_cvec::apply_m5_cvec_cpu(
+                    streams.data(), T, 3u, D, cvec->mode,
+                    v1, cvec->s1[il], cvec_s1,
+                    v2, (v2 ? cvec->s2[il] : 0.0f), cvec_s2);
+            }
+        }
+
+        std::vector<float> x_out(D), logits(hp.vocab_size);
+        m5_hc_read_rmsnorm_cpu(streams.data() + (size_t) (T - 1u) * 3u * D,
+                               f32_of(m.hc_head_read()).data(), f32_of(m.output_norm()).data(),
+                               x_out.data(), 1u, D, hp.rms_eps);
+        m5_linear_cpu(m.output().data, m.output().gtype, m.output().row_bytes, x_out.data(), logits.data(),
+                      1u, hp.vocab_size, D, D, hp.vocab_size);
+        return logits;
+    }
+};
+
+bool build_synthetic_2shard_gguf(const std::string& shard1, const std::string& shard2) {
+    const uint32_t n_layer = 5u, D = 128u, vocab = 256u;
+    const uint32_t H_gdp = 4u, D_qk = 32u, D_v = 16u, R = 3u, conv_k = 4u;
+    const uint32_t C_gdp = H_gdp * (D_qk + R * (D_qk + D_v));
+    const uint32_t n_head = 4u, head_dim = 32u, idx_h = 2u, idx_d = 32u, idx_topk = 4u;
+    const uint32_t d_lat = 64u, f_exp = 64u, n_exp = 8u, n_exp_used = 2u, n_ff_dense = 256u;
+
+    GgufWriter w1, w2;
+    w1.add_str("general.architecture", "nemochonk");
+    w1.add_u32("nemochonk.block_count", n_layer);
+    w1.add_u32("nemochonk.nextn_predict_layers", 1u);  // Test MTP ignore
+    w1.add_u32("nemochonk.embedding_length", D);
+    w1.add_u32("nemochonk.context_length", 128u);
+    w1.add_u32("nemochonk.hyper_connection.count", 3u);
+    w1.add_f32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
+    w1.add_f32("nemochonk.attention.layer_norm_epsilon", 1e-6f);
+    w1.add_u32("nemochonk.attention.head_count", n_head);
+    w1.add_u32("nemochonk.attention.key_length", head_dim);
+    w1.add_u32("nemochonk.attention.indexer.head_count", idx_h);
+    w1.add_u32("nemochonk.attention.indexer.key_length", idx_d);
+    w1.add_u32("nemochonk.attention.indexer.top_k", idx_topk);
+    w1.add_u32("nemochonk.ssm.conv_kernel", conv_k);
+    w1.add_u32("nemochonk.ssm.state_size", D_qk);
+    w1.add_u32("nemochonk.ssm.inner_size", H_gdp * D_v);
+    w1.add_u32("nemochonk.ssm.group_count", H_gdp);
+    w1.add_u32("nemochonk.ssm.time_step_rank", H_gdp);
+    w1.add_f32("nemochonk.ssm.decay_min", -8.0f);
+    w1.add_u32("nemochonk.moe_latent_size", d_lat);
+    w1.add_u32("nemochonk.expert_count", n_exp);
+    w1.add_u32("nemochonk.expert_used_count", n_exp_used);
+    w1.add_u32("nemochonk.expert_shared_count", 1u);
+    w1.add_f32("nemochonk.expert_weights_scale", 3.16f);
+    w1.add_bool("nemochonk.expert_weights_norm", true);
+    w1.add_u32("nemochonk.expert_gating_func", 2u);
+    w1.add_str("nemochonk.router_bias_space", "score");
+    w1.add_u32("tokenizer.ggml.bos_token_id", 1u);
+    w1.add_u32("tokenizer.ggml.eos_token_id", 2u);
+    // blk.0=GdpDense, blk.1=GdpOnly, blk.2=GdpMoe, blk.3=DsaMoe, blk.4=GdpDense
+    w1.add_u32_arr("nemochonk.attention.head_count_kv", {0u, 0u, 0u, 1u, 0u});
+    w1.add_u32_arr("nemochonk.feed_forward_length", {n_ff_dense, 0u, 0u, 0u, n_ff_dense});
+    w1.add_u32_arr("nemochonk.expert_feed_forward_length", {0u, 0u, f_exp, f_exp, 0u});
+
+    w1.add_tensor_bf16("token_embd.weight", {D, vocab}, det_vec(D * vocab, 1, 0.2f));
+    w2.add_tensor_f32("output_norm.weight", {D}, std::vector<float>(D, 1.0f));
+    w2.add_tensor_f32("hc_head_read.weight", {3}, {0.33f, 0.34f, 0.33f});
+    w2.add_tensor_bf16("output.weight", {D, vocab}, det_vec(D * vocab, 2, 0.1f));
+
+    for (uint32_t i = 0; i < n_layer; ++i) {
+        GgufWriter& w = (i < 3u) ? w1 : w2;  // Split across shard 1 (blk.0..2) and shard 2 (blk.3..4)
+        const std::string bp = "blk." + std::to_string(i) + ".";
+        const uint32_t sd = 100u * (i + 1u);
+
+        w.add_tensor_f32(bp + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f));
+        w.add_tensor_f32(bp + "hc_attn_read.weight", {3}, {0.3f, 0.4f, 0.3f});
+        w.add_tensor_f32(bp + "hc_attn_write.weight", {3}, {0.8f, 0.9f, 0.7f});
+        w.add_tensor_f32(bp + "hc_attn_mix.weight", {3, 3}, {0.95f, 0.0f, 0.0f, 0.0f, 0.93f, 0.0f, 0.0f, 0.0f, 0.96f});
+
+        if (i != 3u) {
+            w.add_tensor_bf16(bp + "attn_q.weight", {D, H_gdp * D_qk}, det_vec(D * H_gdp * D_qk, sd + 1, 0.08f));
+            w.add_tensor_bf16(bp + "attn_k.weight", {D, H_gdp * D_qk * R}, det_vec(D * H_gdp * D_qk * R, sd + 2, 0.08f));
+            w.add_tensor_bf16(bp + "attn_v.weight", {D, H_gdp * D_v * R}, det_vec(D * H_gdp * D_v * R, sd + 3, 0.08f));
+            w.add_tensor_bf16(bp + "attn_output.weight", {H_gdp * D_v, D}, det_vec(H_gdp * D_v * D, sd + 4, 0.08f));
+            w.add_tensor_bf16(bp + "attn_gate.weight", {D, H_gdp * D_v}, det_vec(D * H_gdp * D_v, sd + 5, 0.08f));
+            w.add_tensor_f32(bp + "ssm_conv1d.weight", {conv_k, C_gdp}, det_vec(conv_k * C_gdp, sd + 6, 0.25f));
+            w.add_tensor_bf16(bp + "ssm_alpha.weight", {D, H_gdp}, det_vec(D * H_gdp, sd + 7, 0.08f));
+            w.add_tensor_bf16(bp + "ssm_beta.weight", {D, H_gdp * R}, det_vec(D * H_gdp * R, sd + 8, 0.08f));
+            w.add_tensor_f32(bp + "ssm_a.weight", {H_gdp}, {-0.5f, -0.7f, -0.3f, -0.9f});
+            w.add_tensor_f32(bp + "ssm_dt.bias", {H_gdp}, {0.1f, -0.2f, 0.05f, 0.15f});
+            w.add_tensor_f32(bp + "ssm_norm.weight", {H_gdp * D_v}, std::vector<float>(H_gdp * D_v, 1.0f));
+        } else {
+            w.add_tensor_bf16(bp + "attn_q.weight", {D, n_head * head_dim}, det_vec(D * n_head * head_dim, sd + 1, 0.08f));
+            w.add_tensor_bf16(bp + "attn_k.weight", {D, head_dim}, det_vec(D * head_dim, sd + 2, 0.08f));
+            w.add_tensor_bf16(bp + "attn_v.weight", {D, head_dim}, det_vec(D * head_dim, sd + 3, 0.08f));
+            w.add_tensor_bf16(bp + "attn_output.weight", {n_head * head_dim, D}, det_vec(n_head * head_dim * D, sd + 4, 0.08f));
+            w.add_tensor_f32(bp + "indexer.q_norm.weight", {D}, std::vector<float>(D, 1.0f));
+            w.add_tensor_f32(bp + "indexer.q_norm.bias", {D}, std::vector<float>(D, 0.0f));
+            w.add_tensor_f32(bp + "indexer.k_norm.weight", {idx_d}, std::vector<float>(idx_d, 1.0f));
+            w.add_tensor_f32(bp + "indexer.k_norm.bias", {idx_d}, std::vector<float>(idx_d, 0.0f));
+            w.add_tensor_bf16(bp + "indexer.attn_q_b.weight", {D, idx_d * idx_h}, det_vec(D * idx_d * idx_h, sd + 5, 0.1f));
+            w.add_tensor_bf16(bp + "indexer.attn_k.weight", {D, idx_d}, det_vec(D * idx_d, sd + 6, 0.1f));
+            w.add_tensor_bf16(bp + "indexer.proj.weight", {D, idx_h}, det_vec(D * idx_h, sd + 7, 0.1f));
+        }
+
+        if (i == 1u) continue;  // GdpOnly: intentionally NO FFN tensors!
+
+        w.add_tensor_f32(bp + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f));
+        w.add_tensor_f32(bp + "hc_ffn_read.weight", {3}, {0.35f, 0.35f, 0.30f});
+        w.add_tensor_f32(bp + "hc_ffn_write.weight", {3}, {0.75f, 0.85f, 0.80f});
+        w.add_tensor_f32(bp + "hc_ffn_mix.weight", {3, 3}, {0.94f, 0.0f, 0.0f, 0.0f, 0.95f, 0.0f, 0.0f, 0.0f, 0.92f});
+
+        if (i == 0u || i == 4u) {
+            w.add_tensor_bf16(bp + "ffn_up.weight", {D, n_ff_dense}, det_vec(D * n_ff_dense, sd + 20, 0.08f));
+            w.add_tensor_bf16(bp + "ffn_down.weight", {n_ff_dense, D}, det_vec(n_ff_dense * D, sd + 21, 0.08f));
+        } else {
+            w.add_tensor_f32(bp + "hc_moe_read.weight", {3}, {0.4f, 0.3f, 0.3f});
+            w.add_tensor_f32(bp + "ffn_pre_exp_norm.weight", {D}, std::vector<float>(D, 1.0f));
+            w.add_tensor_bf16(bp + "ffn_gate_inp.weight", {D, n_exp}, det_vec(D * n_exp, sd + 30, 0.15f));
+            w.add_tensor_f32(bp + "exp_probs_b.bias", {n_exp}, det_vec(n_exp, sd + 31, 0.05f));
+            w.add_tensor_bf16(bp + "ffn_latent_down.weight", {D, d_lat}, det_vec(D * d_lat, sd + 32, 0.08f));
+            w.add_tensor_bf16(bp + "ffn_latent_up.weight", {d_lat, D}, det_vec(d_lat * D, sd + 33, 0.08f));
+            w.add_tensor_f32(bp + "ffn_routed_norm.weight", {d_lat}, std::vector<float>(d_lat, 1.0f));
+            w.add_tensor_mxfp4(bp + "ffn_up_exps.weight", d_lat, f_exp, n_exp, det_vec(d_lat * f_exp * n_exp, sd + 34, 0.15f));
+            w.add_tensor_mxfp4(bp + "ffn_down_exps.weight", f_exp, d_lat, n_exp, det_vec(f_exp * d_lat * n_exp, sd + 35, 0.15f));
+            w.add_tensor_bf16(bp + "ffn_up_shexp.weight", {D, f_exp}, det_vec(D * f_exp, sd + 36, 0.08f));
+            w.add_tensor_bf16(bp + "ffn_down_shexp.weight", {f_exp, D}, det_vec(f_exp * D, sd + 37, 0.08f));
+        }
+    }
+    // Add dummy blk.5.* MTP tensor in shard 2 to confirm it is safely ignored
+    w2.add_tensor_f32("blk.5.nextn.enorm.weight", {D}, std::vector<float>(D, 1.0f));
+    return w1.write(shard1) && w2.write(shard2);
+}
+
+bool build_synthetic_cvec_gguf(const std::string& path, uint32_t n_layer, uint32_t D) {
+    GgufWriter w;
+    w.add_str("general.architecture", "controlvector");
+    w.add_f32("controlvector.scale2_ratio", 0.6f);
+    for (uint32_t l = 0; l < n_layer; ++l) {
+        w.add_tensor_f32("direction." + std::to_string(l), {D}, det_vec(D, 700u + l, 0.08f));
+        w.add_tensor_f32("direction2." + std::to_string(l), {D}, det_vec(D, 800u + l, 0.06f));
+    }
+    return w.write(path);
+}
+
+}  // namespace
+
+int main() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "archi_m5_parity_test_dir";
+    std::error_code ec;
+    fs::create_directories(tmp, ec);
+
+    const std::string shard1 = (tmp / "mini-nemochonk-00001-of-00002.gguf").string();
+    const std::string shard2 = (tmp / "mini-nemochonk-00002-of-00002.gguf").string();
+    const std::string cvec_p = (tmp / "mini-m5-cvec.gguf").string();
+    const std::string acvi_p = (tmp / "mini.acvi").string();
+    const std::string acvt_p = (tmp / "mini.acvt").string();
+
+    if (!build_synthetic_2shard_gguf(shard1, shard2) || !build_synthetic_cvec_gguf(cvec_p, 5u, 128u)) {
+        std::fprintf(stderr, "FAIL: could not write synthetic GGUFs\n");
+        return 1;
+    }
+
+    // 1. Test TurnCheckpoint state-key guard (pure CPU)
+    {
+        archi_m5::M5TurnCheckpoint slots[2]{};
+        slots[0].valid = true; slots[0].pos = 4; slots[0].tokens = {1, 5, 9, 12};
+        slots[0].cvec_on = true; slots[0].cvec_mode = 0; slots[0].cvec_scale1 = 1.0f; slots[0].cvec_scale2 = 0.6f;
+
+        const std::vector<int32_t> prompt = {1, 5, 9, 12, 20};
+        if (archi_own::m5_cvec::select_best_m5_checkpoint_slot(slots, 2, prompt, true, 0, 1.0f, 0.6f) != 0) {
+            std::fprintf(stderr, "FAIL: TurnCheckpoint exact match rejected\n"); return 1;
+        }
+        if (archi_own::m5_cvec::select_best_m5_checkpoint_slot(slots, 2, prompt, false, 0, 1.0f, 0.6f) != -1) {
+            std::fprintf(stderr, "FAIL: TurnCheckpoint cvec_on mismatch reused\n"); return 1;
+        }
+        if (archi_own::m5_cvec::select_best_m5_checkpoint_slot(slots, 2, prompt, true, 1, 1.0f, 0.6f) != -1) {
+            std::fprintf(stderr, "FAIL: TurnCheckpoint cvec_mode mismatch reused\n"); return 1;
+        }
+        if (archi_own::m5_cvec::select_best_m5_checkpoint_slot(slots, 2, prompt, true, 0, 1.5f, 0.6f) != -1) {
+            std::fprintf(stderr, "FAIL: TurnCheckpoint scale1 mismatch reused\n"); return 1;
+        }
+        if (archi_own::m5_cvec::select_best_m5_checkpoint_slot(slots, 2, prompt, true, 0, 1.0f, 0.8f) != -1) {
+            std::fprintf(stderr, "FAIL: TurnCheckpoint scale2 mismatch reused\n"); return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] TurnCheckpoint (cvec_on, cvec_mode, scale1, scale2) guard\n");
+    }
+
+    // 2. Load 2-shard GGUF and verify MTP ignore & 4 block kinds
+    archi_own::m5_io::M5GgufModel cpu_model;
+    std::string err;
+    if (!cpu_model.load(shard1, err)) {
+        std::fprintf(stderr, "FAIL: M5GgufModel::load: %s\n", err.c_str());
+        return 1;
+    }
+    if (cpu_model.shards().size() != 2u || cpu_model.skipped_mtp_tensors() != 1u ||
+        cpu_model.layer(1).kind != archi_own::m5_io::M5BlockKind::GdpOnly ||
+        cpu_model.layer(2).kind != archi_own::m5_io::M5BlockKind::GdpMoe ||
+        cpu_model.layer(3).kind != archi_own::m5_io::M5BlockKind::DsaMoe) {
+        std::fprintf(stderr, "FAIL: 2-shard discovery or block classification mismatch\n");
+        return 1;
+    }
+    std::fprintf(stderr, "[m5-parity] [PASS] 2-shard zero-copy GGUF load & MTP blk.5 ignore\n");
+
+    // 3. Full SYCL GPU M5Engine vs pure CPU FP32 reference (Prefill 6 tokens -> sparse top_k=4 + Decode 1 token)
+    //    Force l1_slots = 8 (half of 16 total experts) so BOTH GPU L1 and CPU AVX-512/AVX2 cold overlap execute!
+    archi_m5::M5Engine eng;
+    archi_m5::M5EngineConfig cfg{};
+    cfg.model_path = shard1;
+    cfg.max_ctx = 64u;
+    cfg.l1_slots = 8;
+    cfg.wddm_reserve_mib = 0;
+    cfg.scratch_mib = 0;
+    cfg.cpu_threads = 2;
+    if (!eng.init(cfg, err)) {
+        std::fprintf(stderr, "FAIL: M5Engine::init: %s\n", err.c_str());
+        return 1;
+    }
+
+    const std::vector<int32_t> prefill_toks = {1, 7, 19, 42, 83, 105};
+    const int32_t decode_tok = 55;
+
+    CpuM5Ref cpu_ref(cpu_model, 64u);
+    auto cpu_pf = cpu_ref.forward(prefill_toks, 0u);
+    auto cpu_dc = cpu_ref.forward({decode_tok}, (uint32_t) prefill_toks.size());
+
+    std::vector<float> gpu_pf, gpu_dc;
+    uint64_t l1_h = 0, cold_h = 0;
+    if (!eng.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, gpu_pf, err, nullptr, &l1_h, &cold_h) ||
+        !eng.forward_tokens(&decode_tok, 1u, (uint32_t) prefill_toks.size(), gpu_dc, err, nullptr, &l1_h, &cold_h)) {
+        std::fprintf(stderr, "FAIL: M5Engine forward: %s\n", err.c_str());
+        return 1;
+    }
+    float max_pf = 0.0f, max_dc = 0.0f;
+    bool all_fin = true;
+    for (size_t i = 0; i < cpu_pf.size(); ++i) {
+        if (!std::isfinite(cpu_pf[i]) || !std::isfinite(gpu_pf[i])) all_fin = false;
+        max_pf = std::max(max_pf, std::fabs(cpu_pf[i] - gpu_pf[i]));
+    }
+    for (size_t i = 0; i < cpu_dc.size(); ++i) {
+        if (!std::isfinite(cpu_dc[i]) || !std::isfinite(gpu_dc[i])) all_fin = false;
+        max_dc = std::max(max_dc, std::fabs(cpu_dc[i] - gpu_dc[i]));
+    }
+    if (!all_fin || max_pf > 1e-4f || max_dc > 1e-4f || l1_h == 0u || cold_h == 0u) {
+        std::fprintf(stderr, "FAIL: Prefill/Decode parity max_pf=%.3e max_dc=%.3e l1=%llu cold=%llu\n",
+                     max_pf, max_dc, (unsigned long long) l1_h, (unsigned long long) cold_h);
+        return 1;
+    }
+    std::fprintf(stderr, "[m5-parity] [PASS] 5-layer all-4-kinds Prefill (%.2e) & Decode (%.2e) | L1=%llu Cold=%llu\n",
+                 max_pf, max_dc, (unsigned long long) l1_h, (unsigned long long) cold_h);
+
+    // 4. ControlVector OFF (0-ULP) vs ON (Rank-2 project, GPU == CPU ref) + ACVI/ACVT roundtrip
+    {
+        archi_m5::M5Engine eng_cv;
+        archi_m5::M5EngineConfig cv_cfg = cfg;
+        cv_cfg.cvec_opts.files.push_back({cvec_p, 1.0f});
+        cv_cfg.cvec_opts.layer_start = 1;
+        cv_cfg.cvec_opts.layer_end = 3;
+        cv_cfg.cvec_opts.mode = 0;
+        if (!eng_cv.init(cv_cfg, err)) {
+            std::fprintf(stderr, "FAIL: M5Engine cvec init: %s\n", err.c_str());
+            return 1;
+        }
+        // 4a. OFF (cvec=0) must be 0-ULP bit-identical to baseline gpu_pf!
+        eng_cv.set_cvec_request(false, 1.0f, 0.6f);
+        std::vector<float> off_pf;
+        if (!eng_cv.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, off_pf, err)) {
+            std::fprintf(stderr, "FAIL: cvec off forward: %s\n", err.c_str()); return 1;
+        }
+        if (std::memcmp(off_pf.data(), gpu_pf.data(), gpu_pf.size() * sizeof(float)) != 0) {
+            float md = 0.0f;
+            size_t bad_i = 0;
+            for (size_t i = 0; i < gpu_pf.size(); ++i) {
+                float d = std::fabs(off_pf[i] - gpu_pf[i]);
+                if (d > md) { md = d; bad_i = i; }
+            }
+            std::fprintf(stderr, "FAIL: ControlVector OFF is not 0-ULP identical! max_diff=%.3e at %zu (off=%.9g vs base=%.9g)\n",
+                         md, bad_i, off_pf[bad_i], gpu_pf[bad_i]);
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] ControlVector OFF = 0-ULP bit-identical\n");
+
+        // 4b. ON (Rank-2 project) GPU vs CPU reference
+        archi_own::m5_cvec::M5CvecHostData cv_host;
+        if (!archi_own::m5_cvec::load_m5_cvec_gguf(cv_cfg.cvec_opts, 5u, 128u, cv_host, err)) {
+            std::fprintf(stderr, "FAIL: load_m5_cvec_gguf: %s\n", err.c_str()); return 1;
+        }
+        CpuM5Ref cpu_cv(cpu_model, 64u);
+        cpu_cv.cvec = &cv_host; cpu_cv.cvec_on = true; cpu_cv.cvec_s1 = 1.2f; cpu_cv.cvec_s2 = 0.7f;
+        auto ref_cv = cpu_cv.forward(prefill_toks, 0u);
+
+        eng_cv.reset_state();
+        eng_cv.set_cvec_request(true, 1.2f, 0.7f);
+        std::vector<float> gpu_cv;
+        if (!eng_cv.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, gpu_cv, err)) {
+            std::fprintf(stderr, "FAIL: cvec on forward: %s\n", err.c_str()); return 1;
+        }
+        float max_cv = 0.0f, diff_from_base = 0.0f;
+        for (size_t i = 0; i < ref_cv.size(); ++i) {
+            max_cv = std::max(max_cv, std::fabs(ref_cv[i] - gpu_cv[i]));
+            diff_from_base = std::max(diff_from_base, std::fabs(gpu_pf[i] - gpu_cv[i]));
+        }
+        if (max_cv > 1e-4f || diff_from_base < 1e-4f) {
+            std::fprintf(stderr, "FAIL: CVec ON parity max_cv=%.3e diff_from_base=%.3e\n", max_cv, diff_from_base);
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] ControlVector ON Rank-2 GPU==CPU (max=%.2e, shift=%.2e)\n",
+                     max_cv, diff_from_base);
+
+        // 4c. ACVI -> run_cvec_tap -> ACVT roundtrip
+        archi_own::m5_cvec::AcviFile acvi{};
+        acvi.max_probe_tokens = 2u;
+        acvi.samples.push_back({{1, 7, 19}});
+        acvi.samples.push_back({{2, 11, 23, 31}});
+        if (!archi_own::m5_cvec::write_acvi(acvi_p, acvi, err) ||
+            !eng_cv.run_cvec_tap(acvi_p, acvt_p, err)) {
+            std::fprintf(stderr, "FAIL: run_cvec_tap: %s\n", err.c_str()); return 1;
+        }
+        archi_own::m5_cvec::AcvtFile acvt{};
+        if (!archi_own::m5_cvec::read_acvt(acvt_p, acvt, err) ||
+            acvt.hdr.n_samples != 2u || acvt.hdr.n_layers != 5u || acvt.hdr.n_embd != 128u ||
+            acvt.hdr.n_probe_tokens != 2u || (acvt.hdr.flags & archi_own::m5_cvec::kFlagStreamAveraged) == 0u) {
+            std::fprintf(stderr, "FAIL: ACVT validation failed: %s\n", err.c_str()); return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] ACVI -> ACVT 3-stream-averaged tap roundtrip\n");
+    }
+
+    fs::remove_all(tmp, ec);
+    std::fprintf(stderr, "[m5-parity] ALL PASS\n");
+    return 0;
+}

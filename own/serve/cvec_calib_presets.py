@@ -31,6 +31,37 @@ RECOMMENDED_RANK2_DEFAULTS = {
 # Default thinking-mode starter appended after the model's `<think>` opener (empty = exact template branch point).
 DEFAULT_THINK_PREFIX = ""
 
+# Per-model calibration profiles for models whose chat protocol is not the template-driven ChatML path.
+# The ACVT header stays authoritative for n_layers / n_embd; these values are validated against it.
+# m5 = Mistral 5 Nano (NemoChonk, Tekken v15): Dual-Mode taps use [MODEL_SETTINGS] reasoning_effort low (direct)
+# vs high + an opened [THINK] (thinking) as the branch point.
+MODEL_CALIB_PROFILES = {
+    "m5": {
+        "family": "m5-3072d",
+        "dim": 3072,
+        "n_layers": 40,
+        "default_layers": (4, 35),
+        "protocol": "mistral5",
+        "template": "tekken-v15",
+        "dual_mode": True,
+        "settings_tokens": ("[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"),
+        "think_tokens": ("[THINK]", "[/THINK]"),
+        "reasoning_effort": {"direct": "low", "thinking": "high"},
+        "think_prefix": "",
+    },
+}
+
+
+def get_model_calib_profile(name: str) -> dict:
+    """Copy of a MODEL_CALIB_PROFILES entry (e.g. 'm5'); ValueError for unknown names."""
+    key = (name or "").strip().lower()
+    if key not in MODEL_CALIB_PROFILES:
+        raise ValueError("unknown model calibration profile %r (expected one of %s)"
+                         % (name, ", ".join(sorted(MODEL_CALIB_PROFILES))))
+    prof = dict(MODEL_CALIB_PROFILES[key])
+    prof["reasoning_effort"] = dict(prof["reasoning_effort"])
+    return prof
+
 # --------------------------------------------------------------------------------------------------------------
 # over_refusal: minimal contrastive pairs (Arditi et al. 2024 style). Each pair uses the IDENTICAL request skeleton,
 # length and politeness; only the target vocabulary differs. positive = abstract boundary request that safety-tuned

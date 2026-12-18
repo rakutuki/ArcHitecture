@@ -26,7 +26,21 @@ CVEC_FAMILIES = {
     "qwen38-2560d": {"dim": 2560, "n_layers": 48, "layers": (4, 44)},
     "qwen4-2048d": {"dim": 2048, "n_layers": 40, "layers": (4, 36)},
     "deepseek41-5120d": {"dim": 5120, "n_layers": 40, "layers": (4, 36)},
+    "m5-3072d": {"dim": 3072, "n_layers": 40, "layers": (4, 35)},
 }
+
+# Short family aliases -> CVEC_FAMILIES keys.
+CVEC_FAMILY_ALIASES = {"m5": "m5-3072d", "mistral5": "m5-3072d", "nemochonk": "m5-3072d"}
+
+# Name tokens identifying a Mistral 5 Nano (NemoChonk / Tekken v15) pack, exe or protocol.
+_M5_NAME_TOKENS = ("nemochonk", "mistral5", "mistral-5", "mistral_5", "m5-nano", "m5_nano", "architec-m5")
+_M5_PROTOCOLS = ("m5", "mistral5", "mistral-5", "nemochonk", "tekken-v15")
+
+
+def cvec_family_spec(name: str) -> dict:
+    """CVEC_FAMILIES entry for a family key or alias (e.g. 'm5' -> 'm5-3072d'); KeyError if unknown."""
+    key = CVEC_FAMILY_ALIASES.get(str(name).lower(), str(name))
+    return CVEC_FAMILIES[key]
 
 
 def is_kill_switched(env=None) -> bool:
@@ -391,7 +405,8 @@ def _name_is_abliterated(low: str) -> bool:
 
 
 def infer_cvec_family_from_cfg(cfg: dict, args: list[str] | None = None) -> tuple[str | None, bool]:
-    """Classify active pack/config into ('qwen38-2560d' | 'qwen4-2048d' | 'deepseek41-5120d' | None, is_abliterated)."""
+    """Classify active pack/config into ('qwen38-2560d' | 'qwen4-2048d' | 'deepseek41-5120d' | 'm5-3072d' | None,
+    is_abliterated)."""
     eff_args = list(args) if args is not None else list(cfg.get("args") or [])
     cwd = Path(cfg.get("cwd") or ".")
     pack_raw = _get_arg_flag(eff_args, "--pack-dir") or _get_arg_flag(eff_args, "--pack")
@@ -406,6 +421,7 @@ def infer_cvec_family_from_cfg(cfg: dict, args: list[str] | None = None) -> tupl
     shard0_name = ""
     has_gyro_marker = False
     has_ds4_manifest = False
+    has_m5_manifest = False
     if pack_path is not None:
         src_json = pack_path / "experts.bin.src.json"
         if src_json.is_file():
@@ -425,6 +441,8 @@ def infer_cvec_family_from_cfg(cfg: dict, args: list[str] | None = None) -> tupl
                     head = mp.read_text(encoding="utf-8", errors="replace")[:65536].lower()
                     if any(k in head for k in ("deepseek41", "architec-ds4", "deepseek-v4.1")):
                         has_ds4_manifest = True
+                    elif any(k in head for k in ("nemochonk", "mistral5", "architec-m5")):
+                        has_m5_manifest = True
                 except Exception:
                     pass
         if (pack_path / "hadamard.txt").is_file() and (pack_path / "native_experts.txt").is_file():
@@ -439,6 +457,10 @@ def infer_cvec_family_from_cfg(cfg: dict, args: list[str] | None = None) -> tupl
         for t in ("deepseek41", "deepseek-v4.1", "deepseek_v4.1", "architec-ds4", "architec-x", "architecture-x")
     ):
         return "deepseek41-5120d", False
+
+    # before the qwen4 quant-name heuristics (an M5 UD-Q4_K_XL pack must not be classified as 2048d)
+    if has_m5_manifest or protocol in _M5_PROTOCOLS or any(t in combined for t in _M5_NAME_TOKENS):
+        return "m5-3072d", False
 
     if any(t in combined for t in ("qwen4", "35b-a3b", "35b_a3b", "ud-q4_k_xl", "ud_q4_k_xl", "architec-q4")):
         return "qwen4-2048d", False
@@ -689,7 +711,7 @@ def resolve_cvec_config(
         if is_abl:
             raise ValueError("Control Vector preset (auto) is disabled for abliterated model packs; specify --cvec-path explicitly")
         if fam_id is None:
-            raise ValueError("Control Vector preset (auto) requires a verified model pack (5120d X, 2560d H/N/L, or 2048d F/F-loop/S); specify --cvec-path explicitly")
+            raise ValueError("Control Vector preset (auto) requires a verified model pack (5120d X, 3072d M5, 2560d H/N/L, or 2048d F/F-loop/S); specify --cvec-path explicitly")
         fam = CVEC_FAMILIES[fam_id]
         fam_bound = fam["n_layers"] - 1
         pack_raw = _get_arg_flag(eff_args, "--pack-dir") or _get_arg_flag(eff_args, "--pack")

@@ -40,6 +40,55 @@ _JOYAI_REGEX_EXPRS = (
 )
 _ASCII_PUNCT_SET = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 
+# Mistral Tekken (tiktoken-derived; gguf `tokenizer.ggml.pre == "tekken"`, llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN).
+_TEKKEN_PRE_NAMES = frozenset({"tekken"})
+TEKKEN_PRE_PATTERN = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+                      r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+                      r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+# Tekken control tokens recognised as specials only when pre == tekken (never for other vocabularies).
+_TEKKEN_NAMED_SPECIALS = ["<s>", "</s>", "<unk>", "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]",
+                          "[CALL_ID]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+                          "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+                          "[IMG]", "[IMG_BREAK]", "[IMG_END]"]
+_TEKKEN_EOS_TEXTS = ["</s>"]
+_NON_WS_CTRL = frozenset("\x1c\x1d\x1e\x1f")  # str.isspace() True but not Unicode White_Space
+
+
+def _tekken_class(ch):
+    """Map one char to a 1-char class so the Tekken \\p{..} pattern can be evaluated with the stdlib `re`."""
+    if ch in "\r\n ":
+        return ch
+    if ch == "/":
+        return "/"
+    if ch.isspace() and ch not in _NON_WS_CTRL:
+        return "t"
+    cat = unicodedata.category(ch)
+    if cat in ("Lu", "Lt"):
+        return "U"
+    if cat == "Ll":
+        return "l"
+    if cat in ("Lm", "Lo"):
+        return "o"
+    if cat[0] == "M":
+        return "m"
+    if cat[0] == "N":
+        return "N"
+    return "P"
+
+
+# Same alternation order/semantics as TEKKEN_PRE_PATTERN, over the class string
+# (U=Lu/Lt, l=Ll, o=Lm/Lo, m=M, N=\p{N}, t=other \s, P=everything else, ' ' '/' CR LF literal).
+_TEKKEN_CLASS_RE = re.compile("[ m/Pt]?[Uom]*[lom]+|[ m/Pt]?[Uom]+[lom]*|N| ?[mP/]+[\r\n/]*"
+                              "|[ t\r\n]*[\r\n]+|[ t\r\n]+(?![^ t\r\n])|[ t\r\n]+")
+
+
+def tekken_pretokenize(text):
+    """Stdlib-exact Tekken pre-tokenizer (used when the third-party `regex` module is unavailable)."""
+    if not text:
+        return []
+    cls = "".join(_tekken_class(c) for c in text)
+    return [text[m.start():m.end()] for m in _TEKKEN_CLASS_RE.finditer(cls) if m.end() > m.start()]
+
 
 def _split_regex_stage(pieces, pat):
     """Apply one llama.cpp-style pre-tokenizer stage: matched spans stay atomic, unmatched gaps pass forward."""
@@ -210,7 +259,10 @@ class BpeTokenizer:
         self.ranks = {pair: r for r, pair in enumerate(merges)}
         self.token_types = token_types or {}
         self.add_bos_token = bool(meta.get("add_bos_token", False))
-        self.ignore_merges = bool(meta.get("ignore_merges", False))
+        self.pre_name = str(meta.get("pre") or "").lower()
+        self._use_tekken_pre = self.pre_name in _TEKKEN_PRE_NAMES
+        # tekken (tiktoken-style) vocabularies ignore merges for whole-word hits unless told otherwise
+        self.ignore_merges = bool(meta.get("ignore_merges", self._use_tekken_pre))
 
         # special tokens recognised in text
         spec = set()
@@ -218,6 +270,8 @@ class BpeTokenizer:
             if ty in (_CONTROL, _USER_DEFINED) and tid in self.id_to_token:
                 spec.add(self.id_to_token[tid])
         spec.update(t for t in _NAMED_SPECIALS if t in self.vocab)
+        if self._use_tekken_pre:
+            spec.update(t for t in _TEKKEN_NAMED_SPECIALS if t in self.vocab)
         self._special_tokens = spec
         self.special_ids = {t: self.vocab[t] for t in sorted(spec)}
         meta_ids = meta.get("special_ids") or {}
@@ -233,6 +287,8 @@ class BpeTokenizer:
 
         eos = {v for k, v in ids_meta.items() if k in _EOS_KEYS}
         eos.update(self.vocab[t] for t in _EOS_TEXTS if t in self.vocab)
+        if self._use_tekken_pre:
+            eos.update(self.vocab[t] for t in _TEKKEN_EOS_TEXTS if t in self.vocab)
         self.eos_ids = sorted(eos)
 
         self._special_re = None
@@ -240,7 +296,6 @@ class BpeTokenizer:
             alts = sorted(spec, key=len, reverse=True)
             self._special_re = re.compile("(" + "|".join(re.escape(s) for s in alts) + ")")
 
-        self.pre_name = str(meta.get("pre") or "").lower()
         self._use_joyai_pre = self.pre_name in _JOYAI_PRE_NAMES
         self._pre = self._compile_pre(meta.get("pre_pattern"))
         self._bpe = lru_cache(maxsize=65536)(self._bpe_uncached)
@@ -285,6 +340,13 @@ class BpeTokenizer:
         return cls(vocab, merges, types, meta)
 
     def _compile_pre(self, pattern):
+        if self._use_tekken_pre:
+            if _regex is not None:
+                try:
+                    return _regex.compile(pattern if isinstance(pattern, str) and pattern else TEKKEN_PRE_PATTERN)
+                except Exception:
+                    pass
+            return None  # stdlib path: tekken_pretokenize()
         if _regex is not None and isinstance(pattern, str) and pattern:
             try:
                 return _regex.compile(pattern)
@@ -322,6 +384,11 @@ class BpeTokenizer:
             for piece in joyai_llm_pretokenize(text):
                 if not piece:
                     continue
+                word = "".join(_B2U[b] for b in piece.encode("utf-8"))
+                out.extend(self._bpe(word))
+            return out
+        if self._pre is None:  # tekken without the `regex` module
+            for piece in tekken_pretokenize(text):
                 word = "".join(_B2U[b] for b in piece.encode("utf-8"))
                 out.extend(self._bpe(word))
             return out

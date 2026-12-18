@@ -1,0 +1,437 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+//
+// own/m5/kernels/dsa_m5_b70.hpp - Xe2 SYCL & CPU reference kernels for Mistral 5 Nano (NemoChonk)
+// DeepSeek-style Sparse Attention (DSA, 8 layers: blk.3,7,12,17,22,27,32,36):
+//   * NoPE (no RoPE), n_heads=16, n_kv_heads=1 (MQA), head_dim=256, scale = 1/sqrt(head_dim) = 1/16
+//   * FP8 E4M3FN per-vector-scaled KV + Indexer K cache (~652 B/layer/tok = 5.09 KiB/tok across 8 layers)
+//   * Lightning Indexer: k_idx = LayerNorm(indexer.attn_k @ x), q_idx = indexer.attn_q_b @ LayerNorm(x),
+//     w_idx = (indexer.proj @ x) / sqrt(H_idx * D_idx), score(j) = sum_h max(0, q_idx[h] . k_idx[j]) * w_idx[h]
+//   * Reuses unmodified `archi_own::ds4_sycl::launch_radix_topk_gpu` (SLM 3-pass radix Top-K, sort_asc=true)
+//     when n_kv > indexer_top_k (2048); full causal dense attention when n_kv <= indexer_top_k.
+//
+// Strict invariants:
+//   * Zero `#pragma clang fp contract(off)` (ContractionOff == 0).
+//   * In-order SYCL queue only (never uses `h.depends_on`).
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "../../ds4/kernels/fp4_e2m1_common_b70.hpp"
+#if defined(SYCL_LANGUAGE_VERSION)
+#  include <sycl/sycl.hpp>
+#  include "../../ds4/kernels/csa2_indexer_b70.hpp"
+#endif
+
+namespace archi_own::m5_sycl {
+
+struct M5DsaLayerKvCache {
+    uint8_t* k_fp8 = nullptr;      // [max_ctx, head_dim]
+    float* k_scale = nullptr;      // [max_ctx]
+    uint8_t* v_fp8 = nullptr;      // [max_ctx, head_dim]
+    float* v_scale = nullptr;      // [max_ctx]
+    uint8_t* ik_fp8 = nullptr;     // [max_ctx, idx_dim]
+    float* ik_scale = nullptr;     // [max_ctx]
+    uint32_t max_ctx = 0u;
+    uint32_t head_dim = 0u;
+    uint32_t idx_dim = 0u;
+
+    size_t total_bytes() const noexcept {
+        return (size_t) max_ctx * (head_dim * 2u + idx_dim + 3u * sizeof(float));
+    }
+
+#if defined(SYCL_LANGUAGE_VERSION)
+    bool alloc(sycl::queue& q, uint32_t ctx, uint32_t hd, uint32_t id) {
+        free(q);
+        max_ctx = ctx; head_dim = hd; idx_dim = id;
+        k_fp8    = sycl::malloc_device<uint8_t>((size_t) ctx * hd, q);
+        k_scale  = sycl::malloc_device<float>(ctx, q);
+        v_fp8    = sycl::malloc_device<uint8_t>((size_t) ctx * hd, q);
+        v_scale  = sycl::malloc_device<float>(ctx, q);
+        ik_fp8   = sycl::malloc_device<uint8_t>((size_t) ctx * id, q);
+        ik_scale = sycl::malloc_device<float>(ctx, q);
+        if (!k_fp8 || !k_scale || !v_fp8 || !v_scale || !ik_fp8 || !ik_scale) {
+            free(q);
+            return false;
+        }
+        return true;
+    }
+
+    void free(sycl::queue& q) noexcept {
+        if (k_fp8)    { sycl::free(k_fp8, q);    k_fp8 = nullptr; }
+        if (k_scale)  { sycl::free(k_scale, q);  k_scale = nullptr; }
+        if (v_fp8)    { sycl::free(v_fp8, q);    v_fp8 = nullptr; }
+        if (v_scale)  { sycl::free(v_scale, q);  v_scale = nullptr; }
+        if (ik_fp8)   { sycl::free(ik_fp8, q);   ik_fp8 = nullptr; }
+        if (ik_scale) { sycl::free(ik_scale, q); ik_scale = nullptr; }
+        max_ctx = head_dim = idx_dim = 0u;
+    }
+#endif
+};
+
+// ---- Exact CPU reference implementations ----
+
+inline void m5_fp8_quant_vec_cpu(const float* src, uint8_t* dst, float& out_scale, uint32_t D) noexcept {
+    float amax = 0.0f;
+    for (uint32_t i = 0; i < D; ++i) {
+        const float a = std::fabs(src[i]);
+        if (a > amax) amax = a;
+    }
+    const float sc = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+    const float inv = 1.0f / sc;
+    out_scale = sc;
+    for (uint32_t i = 0; i < D; ++i) {
+        dst[i] = ds4_fp4::f32_to_fp8_e4m3(src[i] * inv);
+    }
+}
+
+inline void m5_dsa_store_kv_cpu(const float* k_in, const float* v_in, const float* ik_in,
+                                uint8_t* k_fp8, float* k_scale,
+                                uint8_t* v_fp8, float* v_scale,
+                                uint8_t* ik_fp8, float* ik_scale,
+                                uint32_t pos0, uint32_t T, uint32_t head_dim, uint32_t idx_dim) noexcept {
+    for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t p = pos0 + t;
+        m5_fp8_quant_vec_cpu(k_in + (size_t) t * head_dim, k_fp8 + (size_t) p * head_dim, k_scale[p], head_dim);
+        m5_fp8_quant_vec_cpu(v_in + (size_t) t * head_dim, v_fp8 + (size_t) p * head_dim, v_scale[p], head_dim);
+        m5_fp8_quant_vec_cpu(ik_in + (size_t) t * idx_dim, ik_fp8 + (size_t) p * idx_dim, ik_scale[p], idx_dim);
+    }
+}
+
+inline void m5_dsa_attn_cpu(const float* q_in,
+                            const uint8_t* k_fp8, const float* k_scale,
+                            const uint8_t* v_fp8, const float* v_scale,
+                            const float* q_idx, const float* w_idx,
+                            const uint8_t* ik_fp8, const float* ik_scale,
+                            float* out,
+                            uint32_t pos0, uint32_t T, uint32_t n_heads, uint32_t head_dim,
+                            uint32_t idx_h, uint32_t idx_d, uint32_t top_k) {
+    const float attn_scale = 1.0f / std::sqrt((float) head_dim);
+    const float idx_w_scale = 1.0f / std::sqrt((float) (idx_h * idx_d));
+    const uint32_t total_kv = pos0 + T;
+    const bool use_sparse = (total_kv > top_k);
+
+    std::vector<int32_t> sel_pos;
+    std::vector<std::pair<float, int32_t>> scored;
+    std::vector<float> logits;
+
+    for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t n_vis = pos0 + t + 1u;
+        sel_pos.clear();
+        if (!use_sparse || n_vis <= top_k) {
+            sel_pos.resize(n_vis);
+            for (uint32_t j = 0; j < n_vis; ++j) sel_pos[j] = (int32_t) j;
+        } else {
+            scored.resize(n_vis);
+            const float* qt = q_idx + (size_t) t * idx_h * idx_d;
+            const float* wt = w_idx + (size_t) t * idx_h;
+            for (uint32_t j = 0; j < n_vis; ++j) {
+                const uint8_t* kj = ik_fp8 + (size_t) j * idx_d;
+                const float ks = ik_scale[j];
+                float total_s = 0.0f;
+                for (uint32_t h = 0; h < idx_h; ++h) {
+                    const float* qh = qt + (size_t) h * idx_d;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < idx_d; ++d) {
+                        dot += qh[d] * (ds4_fp4::fp8_e4m3_to_f32(kj[d]) * ks);
+                    }
+                    if (dot > 0.0f) total_s += dot * (wt[h] * idx_w_scale);
+                }
+                scored[j] = {total_s, (int32_t) j};
+            }
+            std::partial_sort(scored.begin(), scored.begin() + top_k, scored.end(),
+                              [](const auto& a, const auto& b) {
+                                  if (a.first != b.first) return a.first > b.first;
+                                  return a.second < b.second;
+                              });
+            sel_pos.resize(top_k);
+            for (uint32_t k = 0; k < top_k; ++k) sel_pos[k] = scored[k].second;
+            std::sort(sel_pos.begin(), sel_pos.end());
+        }
+
+        const uint32_t M = (uint32_t) sel_pos.size();
+        logits.resize(M);
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            const float* qh = q_in + ((size_t) t * n_heads + h) * head_dim;
+            float mx = -1e30f;
+            for (uint32_t m = 0; m < M; ++m) {
+                const uint32_t j = (uint32_t) sel_pos[m];
+                const uint8_t* kj = k_fp8 + (size_t) j * head_dim;
+                const float ks = k_scale[j];
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < head_dim; ++d) {
+                    dot += qh[d] * (ds4_fp4::fp8_e4m3_to_f32(kj[d]) * ks);
+                }
+                const float sc = dot * attn_scale;
+                logits[m] = sc;
+                if (sc > mx) mx = sc;
+            }
+            float sum_e = 0.0f;
+            for (uint32_t m = 0; m < M; ++m) {
+                logits[m] = std::exp(logits[m] - mx);
+                sum_e += logits[m];
+            }
+            const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+            float* oh = out + ((size_t) t * n_heads + h) * head_dim;
+            for (uint32_t d = 0; d < head_dim; ++d) oh[d] = 0.0f;
+            for (uint32_t m = 0; m < M; ++m) {
+                const uint32_t j = (uint32_t) sel_pos[m];
+                const float p = logits[m] * inv_sum * v_scale[j];
+                const uint8_t* vj = v_fp8 + (size_t) j * head_dim;
+                for (uint32_t d = 0; d < head_dim; ++d) {
+                    oh[d] += p * ds4_fp4::fp8_e4m3_to_f32(vj[d]);
+                }
+            }
+        }
+    }
+}
+
+#if defined(SYCL_LANGUAGE_VERSION)
+
+namespace detail_m5_dsa {
+
+struct StoreFp8VecKernel {
+    const float* src;    // [T, D]
+    uint8_t* dst_fp8;    // [max_ctx, D]
+    float* dst_scale;    // [max_ctx]
+    uint32_t pos0;
+    uint32_t T;
+    uint32_t D;
+    sycl::local_accessor<float, 1> smem;  // [16]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= T) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);
+        auto sg = it.get_sub_group();
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t nsg = lsz / 16u;
+
+        const float* x = src + (size_t) t * D;
+        float amax = 0.0f;
+        for (uint32_t d = lid; d < D; d += lsz) {
+            const float a = sycl::fabs(x[d]);
+            if (a > amax) amax = a;
+        }
+        amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+        if (lane == 0u) smem[sg_id] = amax;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float mx = 0.0f;
+            for (uint32_t k = 0; k < nsg; ++k) mx = sycl::fmax(mx, smem[k]);
+            const float sc = (mx > 1e-12f) ? (mx / 448.0f) : 1.0f;
+            smem[0] = sc;
+            dst_scale[pos0 + t] = sc;
+        }
+        sycl::group_barrier(it.get_group());
+        const float inv = 1.0f / smem[0];
+        uint8_t* out = dst_fp8 + (size_t) (pos0 + t) * D;
+        for (uint32_t d = lid; d < D; d += lsz) {
+            out[d] = ds4_fp4::f32_to_fp8_e4m3(x[d] * inv);
+        }
+    }
+};
+
+struct M5IndexerScoreFp8Kernel {
+    const float* q_idx;     // [T, idx_h, idx_d]
+    const float* w_idx;     // [T, idx_h] (unscaled; kernel applies 1/sqrt(idx_h*idx_d))
+    const uint8_t* ik_fp8;  // [max_ctx, idx_d]
+    const float* ik_scale;  // [max_ctx]
+    float* out_scores;      // [T, score_stride]
+    uint32_t T;
+    uint32_t idx_h;
+    uint32_t idx_d;
+    uint32_t score_stride;
+    uint32_t pos0;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<2> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t t = (uint32_t) it.get_global_id(0);
+        const uint32_t j = (uint32_t) (it.get_global_id(1) / 16u);
+        if (t >= T) return;
+
+        const uint32_t n_vis = pos0 + t + 1u;
+        if (j >= n_vis) {
+            if (j < score_stride && lane == 0u) out_scores[(size_t) t * score_stride + j] = -1e30f;
+            return;
+        }
+
+        const uint8_t* kj = ik_fp8 + (size_t) j * idx_d;
+        const float ks = ik_scale[j];
+        const float w_scale = sycl::rsqrt((float) (idx_h * idx_d));
+        const float* qt = q_idx + (size_t) t * idx_h * idx_d;
+        const float* wt = w_idx + (size_t) t * idx_h;
+
+        float total = 0.0f;
+        for (uint32_t h = 0; h < idx_h; ++h) {
+            const float* qh = qt + (size_t) h * idx_d;
+            float part = 0.0f;
+            for (uint32_t d = lane; d < idx_d; d += 16u) {
+                const float kv = ds4_fp4::fp8_e4m3_to_f32(kj[d]) * ks;
+                part = sycl::fma(qh[d], kv, part);
+            }
+            const float dot = sycl::reduce_over_group(sg, part, sycl::plus<float>());
+            if (dot > 0.0f) total = sycl::fma(dot, wt[h] * w_scale, total);
+        }
+        if (lane == 0u) out_scores[(size_t) t * score_stride + j] = total;
+    }
+};
+
+/// NoPE MQA Online-Softmax Attention (supports both Dense causal [0..pos0+t] and Sparse topk_ids[t, 0..cnt-1]).
+/// 1 work-group of 128 work-items (8 subgroups of 16) per (t, h); each work-item holds D/128 output accumulators.
+struct M5DsaAttnKernel {
+    const float* q;          // [T, n_heads, head_dim]
+    const uint8_t* k_fp8;    // [max_ctx, head_dim]
+    const float* k_scale;    // [max_ctx]
+    const uint8_t* v_fp8;    // [max_ctx, head_dim]
+    const float* v_scale;    // [max_ctx]
+    const int32_t* topk_ids; // nullptr -> dense causal; else [T, top_k]
+    const int32_t* topk_cnt; // nullptr -> dense causal; else [T]
+    float* out;              // [T, n_heads, head_dim]
+    uint32_t T;
+    uint32_t n_heads;
+    uint32_t head_dim;
+    uint32_t top_k;
+    uint32_t pos0;
+    sycl::local_accessor<float, 1> q_slm;  // [head_dim]
+    sycl::local_accessor<float, 1> r_slm;  // [8]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t th = (uint32_t) it.get_group(0);
+        if (th >= T * n_heads) return;
+        const uint32_t t = th / n_heads;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 128
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t nsg = lsz / 16u;
+
+        const float scale = sycl::rsqrt((float) head_dim);
+        const float* qh = q + (size_t) th * head_dim;
+        for (uint32_t d = lid; d < head_dim; d += lsz) q_slm[d] = qh[d];
+        sycl::group_barrier(grp);
+
+        const uint32_t M = (topk_ids != nullptr && topk_cnt != nullptr)
+                               ? (uint32_t) topk_cnt[t]
+                               : (pos0 + t + 1u);
+        const int32_t* ids_t = (topk_ids != nullptr) ? (topk_ids + (size_t) t * top_k) : nullptr;
+
+        // head_dim <= 256 -> at most 2 elements per work-item (lsz = 128)
+        float acc0 = 0.0f, acc1 = 0.0f;
+        const uint32_t d0 = lid;
+        const uint32_t d1 = lid + lsz;
+        float m_cur = -1e30f;
+        float l_cur = 0.0f;
+
+        for (uint32_t idx = 0; idx < M; ++idx) {
+            const int32_t pos = (ids_t != nullptr) ? ids_t[idx] : (int32_t) idx;
+            if (pos < 0) continue;
+            const uint8_t* kj = k_fp8 + (size_t) pos * head_dim;
+            const float ks = k_scale[pos];
+
+            float part = 0.0f;
+            if (d0 < head_dim) part = sycl::fma(q_slm[d0], ds4_fp4::fp8_e4m3_to_f32(kj[d0]) * ks, part);
+            if (d1 < head_dim) part = sycl::fma(q_slm[d1], ds4_fp4::fp8_e4m3_to_f32(kj[d1]) * ks, part);
+            part = sycl::reduce_over_group(sg, part, sycl::plus<float>());
+            if (lane == 0u) r_slm[sg_id] = part;
+            sycl::group_barrier(grp);
+            if (lid == 0u) {
+                float dot = 0.0f;
+                for (uint32_t s = 0; s < nsg; ++s) dot += r_slm[s];
+                r_slm[0] = dot * scale;
+            }
+            sycl::group_barrier(grp);
+            const float score = r_slm[0];
+
+            const float m_new = sycl::fmax(m_cur, score);
+            const float alpha = (l_cur > 0.0f) ? sycl::exp(m_cur - m_new) : 0.0f;
+            const float p = sycl::exp(score - m_new);
+            l_cur = l_cur * alpha + p;
+            m_cur = m_new;
+
+            const uint8_t* vj = v_fp8 + (size_t) pos * head_dim;
+            const float pv = p * v_scale[pos];
+            if (d0 < head_dim) acc0 = sycl::fma(pv, ds4_fp4::fp8_e4m3_to_f32(vj[d0]), acc0 * alpha);
+            if (d1 < head_dim) acc1 = sycl::fma(pv, ds4_fp4::fp8_e4m3_to_f32(vj[d1]), acc1 * alpha);
+            sycl::group_barrier(grp);
+        }
+
+        const float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
+        float* oh = out + (size_t) th * head_dim;
+        if (d0 < head_dim) oh[d0] = acc0 * inv_l;
+        if (d1 < head_dim) oh[d1] = acc1 * inv_l;
+    }
+};
+
+}  // namespace detail_m5_dsa
+
+inline void launch_m5_dsa_store_kv(sycl::queue& q, const float* k_in, const float* v_in, const float* ik_in,
+                                   M5DsaLayerKvCache& cache, uint32_t pos0, uint32_t T) {
+    if (T == 0u) return;
+    auto launch_vec = [&](const float* src, uint8_t* dst_fp8, float* dst_scale, uint32_t D) {
+        const size_t wg = (D <= 128u) ? 128u : 256u;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> smem(sycl::range<1>(16u), h);
+            h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
+                           detail_m5_dsa::StoreFp8VecKernel{src, dst_fp8, dst_scale, pos0, T, D, smem});
+        });
+    };
+    launch_vec(k_in, cache.k_fp8, cache.k_scale, cache.head_dim);
+    launch_vec(v_in, cache.v_fp8, cache.v_scale, cache.head_dim);
+    launch_vec(ik_in, cache.ik_fp8, cache.ik_scale, cache.idx_dim);
+}
+
+inline void launch_m5_dsa_indexer_topk(sycl::queue& q, const float* q_idx, const float* w_idx,
+                                       const M5DsaLayerKvCache& cache,
+                                       float* scratch_scores, int32_t* out_ids, int32_t* out_counts,
+                                       uint32_t pos0, uint32_t T, uint32_t idx_h, uint32_t top_k) {
+    if (T == 0u) return;
+    const uint32_t score_stride = pos0 + T;
+    const size_t wg_j = 256u;
+    const size_t gs_j = ((size_t) score_stride * 16u + wg_j - 1u) / wg_j * wg_j;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<2>({(size_t) T, gs_j}, {1u, wg_j}),
+                       detail_m5_dsa::M5IndexerScoreFp8Kernel{
+                           q_idx, w_idx, cache.ik_fp8, cache.ik_scale,
+                           scratch_scores, T, idx_h, cache.idx_dim, score_stride, pos0});
+    });
+    // Reuse unmodified ds4 3-pass exact GPU Radix Top-K (count_mode=1 -> pos0+t+1 visible entries, sort_asc=true).
+    archi_own::ds4_sycl::launch_radix_topk_gpu(
+        q, scratch_scores, nullptr, out_ids, out_counts,
+        T, score_stride, top_k, (int32_t) pos0, /*count_mode=*/1, /*compress_ratio=*/1,
+        /*block_size=*/1u, /*fixed_n=*/0u, /*sort_asc=*/true);
+}
+
+inline void launch_m5_dsa_attn(sycl::queue& q, const float* q_in, const M5DsaLayerKvCache& cache,
+                               const int32_t* topk_ids, const int32_t* topk_cnt,
+                               float* out, uint32_t pos0, uint32_t T,
+                               uint32_t n_heads, uint32_t top_k) {
+    if (T == 0u || n_heads == 0u) return;
+    constexpr size_t wg = 128u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> q_slm(sycl::range<1>(cache.head_dim), h);
+        sycl::local_accessor<float, 1> r_slm(sycl::range<1>(8u), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * n_heads * wg, wg),
+                       detail_m5_dsa::M5DsaAttnKernel{
+                           q_in, cache.k_fp8, cache.k_scale, cache.v_fp8, cache.v_scale,
+                           topk_ids, topk_cnt, out, T, n_heads, cache.head_dim, top_k, pos0, q_slm, r_slm});
+    });
+}
+
+#endif  // SYCL_LANGUAGE_VERSION
+
+}  // namespace archi_own::m5_sycl

@@ -648,6 +648,12 @@ def parse_layer_window(window_spec, n_layers):
 def template_supports_thinking(template, tokenizer=None) -> bool:
     """True iff the chat template renders differently with enable_thinking=True and mentions ``<think>``."""
     try:
+        from own.serve import m5_codec as m5
+        if m5.is_m5_model(tokenizer, template):
+            return True  # Tekken v15: [MODEL_SETTINGS] reasoning_effort + [THINK] Dual-Mode
+    except Exception:
+        pass
+    try:
         from own.serve import ds41_codec as ds41
         if ds41.is_deepseek41_model(tokenizer, template):
             return True
@@ -1390,6 +1396,23 @@ def _layer_table(layers):
 def render_prompt_ids(tokenizer, template, text, system=None, tools=None, *, enable_thinking=False, think_prefix=""):
     msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": text}]
     try:
+        from own.serve import m5_codec as m5
+        is_m5 = m5.is_m5_model(tokenizer, template)
+    except Exception:
+        is_m5 = False
+    if is_m5:
+        # direct: [MODEL_SETTINGS] reasoning_effort=low; thinking: reasoning_effort=high + opened [THINK]
+        prompt, spans, _imgs, _th = m5.render_m5_messages(msgs, tools=tools, enable_thinking=bool(enable_thinking),
+                                                          add_generation_prompt=True)
+        if enable_thinking:
+            s = len(prompt)
+            prompt += m5.THINK_START
+            spans = tuple(spans) + ((s, len(prompt)),)
+        ids = list(m5.encode_m5_prompt(tokenizer, prompt, spans))
+        if enable_thinking and think_prefix:
+            ids.extend(int(t) for t in m5.encode_m5_prompt(tokenizer, think_prefix, ()))
+        return ids
+    try:
         from own.serve import ds41_codec as ds41
         is_ds41 = ds41.is_deepseek41_model(tokenizer, template)
     except Exception:
@@ -1688,6 +1711,9 @@ def build_parser():
     ap.add_argument("--rank", choices=["auto", "1", "2"], default="auto",
                     help="1 = legacy single-mode Rank-1; 2 = force Dual-Mode Rank-2; auto = Rank-2 when the template "
                          "supports <think> (live tap) or the ACVT carries both modes (default)")
+    ap.add_argument("--model-family", choices=["auto"] + sorted(presets.MODEL_CALIB_PROFILES), default="auto",
+                    help="auto = detect from tokenizer/template; m5 = Mistral 5 Nano (3072d, 40 layers, default "
+                         "layer window 4:35, Tekken v15 [MODEL_SETTINGS] + [THINK] Dual-Mode)")
     ap.add_argument("--layer-window", default="auto",
                     help="auto (Dual-Mode: [round(0.20 N), round(0.825 N)]) | legacy | S:E (also S-E, S..E)")
     ap.add_argument("--think-prefix", default="auto",
@@ -1755,6 +1781,16 @@ def main(argv=None) -> int:
             if getattr(tokenizer, "is_fallback", False):
                 tokenizer = template = None
         decode = (lambda ids: tokenizer.decode(ids)) if tokenizer is not None else None
+        family = args.model_family
+        if family == "auto" and tokenizer is not None:
+            from own.serve import m5_codec as _m5
+            if _m5.is_m5_model(tokenizer, template):
+                family = "m5"
+        fam_prof = presets.get_model_calib_profile(family) if family != "auto" else None
+        if fam_prof is not None:
+            summary["model_family"] = family
+            if str(args.layer_window).strip().lower() in ("auto", ""):
+                args.layer_window = "%d:%d" % tuple(fam_prof["default_layers"])
 
         n_single = sum(2 * n for _, n in objectives) + n_anchors
         ja_anchor_indices = [i for i, a in enumerate(bundle["anchors"])
@@ -1810,6 +1846,13 @@ def main(argv=None) -> int:
                 seqs = build_samples(bundle, tokenizer, template, args.max_context, args.probe_tokens)
                 acvt = run_engine_tap_chunked(args.engine, args.pack, seqs, args.probe_tokens, args.keep_acvt,
                                               args.max_context, args.extra_arg, args.engram, **tap_kw)
+
+        if fam_prof is not None:
+            for a_ in (acvt, acvt_on):
+                if a_ is not None and (a_["n_embd"] != fam_prof["dim"]
+                                       or a_["n_layers"] <= fam_prof["default_layers"][1]):
+                    raise ValueError("ACVT shape %dx%d does not match model family %s (%d layers x %dd)" % (
+                        a_["n_layers"], a_["n_embd"], family, fam_prof["n_layers"], fam_prof["dim"]))
 
         def progress(tag, i, n):
             if i == n or i % 8 == 0:

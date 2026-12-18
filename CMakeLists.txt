@@ -992,3 +992,45 @@ if(ARCHI_BUILD_DS4)
     set_tests_properties(archi_ds4_cvec_test PROPERTIES TIMEOUT 60)
   endif()
 endif()
+
+# ---- Dedicated Mistral 5 Nano (NemoChonk-95B-A7B-Preview) Engine (Phase M5) -
+# Zero-modification isolation: engine/, engine_q4/, engine_ds4/, include/, include_q4/,
+# and own/runtime/eviction_guard_b70.hpp remain completely untouched.
+option(ARCHI_BUILD_M5 "Build Mistral 5 Nano (NemoChonk) standalone engine (architec-m5.exe)" ON)
+if(ARCHI_BUILD_M5)
+  # Dedicated AVX-512 TU for MXFP4 cold expert rows (strictly isolated; allow-listed in tools/audit_avx512_isa.py).
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/own/m5/kernels/cpu/m5_mxfp4_avx512.cpp")
+    add_library(archi_m5_mxfp4_avx512 STATIC own/m5/kernels/cpu/m5_mxfp4_avx512.cpp)
+    target_include_directories(archi_m5_mxfp4_avx512 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/own)
+    target_compile_options(archi_m5_mxfp4_avx512 PRIVATE -Wall -Wextra ${ARCHI_AVX512_FLAGS})
+  endif()
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine_m5/app/architec_m5_main.cpp")
+    add_executable(architec-m5 engine_m5/app/architec_m5_main.cpp)
+    archi_utf8_manifest(architec-m5)
+    target_include_directories(architec-m5 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/own)
+    # Strict ContractionOff == 0 discipline: never pass /fp:precise or -ffp-contract=off here.
+    target_link_libraries(architec-m5 PRIVATE archi_sycl archi_m5_mxfp4_avx512 archi_warnings Threads::Threads)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_m5_mxfp4_cpu_test.cpp")
+    add_executable(archi_m5_mxfp4_cpu_test tests/archi_m5_mxfp4_cpu_test.cpp)
+    target_include_directories(archi_m5_mxfp4_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/own)
+    target_link_libraries(archi_m5_mxfp4_cpu_test PRIVATE archi_m5_mxfp4_avx512 archi_warnings Threads::Threads)
+    add_test(NAME archi_m5_mxfp4_cpu_test COMMAND archi_m5_mxfp4_cpu_test)
+    set_tests_properties(archi_m5_mxfp4_cpu_test PROPERTIES TIMEOUT 60)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_m5_parity_test.cpp")
+    add_executable(archi_m5_parity_test tests/archi_m5_parity_test.cpp)
+    target_include_directories(archi_m5_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/own)
+    target_link_libraries(archi_m5_parity_test PRIVATE archi_sycl archi_m5_mxfp4_avx512 archi_warnings Threads::Threads)
+    add_test(NAME archi_m5_parity_test COMMAND archi_m5_parity_test)
+    set_tests_properties(archi_m5_parity_test PROPERTIES TIMEOUT 120)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND TARGET architec-m5)
+    add_test(NAME architec_m5_selftest COMMAND architec-m5 --selftest)
+    set_tests_properties(architec_m5_selftest PROPERTIES TIMEOUT 120)
+  endif()
+endif()
