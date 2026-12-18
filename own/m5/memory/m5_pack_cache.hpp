@@ -30,6 +30,10 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <sys/mman.h>
+#  include <unistd.h>
 #endif
 
 #include "m5_vram_planner.hpp"
@@ -214,7 +218,8 @@ public:
     bool open_read(const std::string& path, std::string& err) {
         close();
         const std::wstring wp = utf8_to_wide(path);
-        h_ = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        h_ = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING,
                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h_ == INVALID_HANDLE_VALUE) {
             err = "pack_cache: cannot open for read: " + path + " (winerr=" + std::to_string(GetLastError()) + ")";
@@ -344,7 +349,7 @@ inline uint64_t compute_header_checksum(M5PackCacheHeader h) noexcept {
 
 }  // namespace detail_pack
 
-/// 4 KiB-aligned & 4 KiB-padded RAII buffer (VirtualAlloc on Windows) for zero-copy FILE_FLAG_NO_BUFFERING I/O.
+/// 4 KiB-aligned & 4 KiB-padded RAII buffer (VirtualAlloc or zero-commit read-only file mapping).
 class M5AlignedBuffer {
 public:
     M5AlignedBuffer() = default;
@@ -366,11 +371,94 @@ public:
 #endif
         size_ = logical_bytes;
         alloc_size_ = alloc_bytes;
+        is_mmap_ = false;
         return true;
     }
 
+    // Zero-commit read-only view over an aligned region of an immutable pack file.
+    bool map_file_view(const std::string& path, uint64_t file_offset, size_t logical_bytes, std::string& err) {
+        reset();
+        if (logical_bytes == 0u) return true;
+#if defined(_WIN32)
+        const std::wstring wp = detail_pack::utf8_to_wide(path);
+        HANDLE hf = CreateFileW(wp.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) {
+            err = "pack_cache: CreateFileW mmap failed: " + path + " (winerr=" + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0u, 0u, nullptr);
+        if (!hm) {
+            const DWORD gle = GetLastError();
+            CloseHandle(hf);
+            err = "pack_cache: CreateFileMappingW failed (winerr=" + std::to_string(gle) + ")";
+            return false;
+        }
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        const uint64_t gran = si.dwAllocationGranularity ? (uint64_t) si.dwAllocationGranularity : 65536ull;
+        const uint64_t base_off = file_offset & ~(gran - 1ull);
+        const size_t delta = (size_t) (file_offset - base_off);
+        const SIZE_T view_len = (SIZE_T) (delta + logical_bytes);
+        void* base = MapViewOfFile(hm, FILE_MAP_READ,
+                                   (DWORD) (base_off >> 32), (DWORD) (base_off & 0xFFFFFFFFull),
+                                   view_len);
+        const DWORD map_gle = base ? 0u : GetLastError();
+        CloseHandle(hm);
+        CloseHandle(hf);
+        if (!base) {
+            err = "pack_cache: MapViewOfFile failed (winerr=" + std::to_string(map_gle) + ")";
+            return false;
+        }
+        map_base_ = static_cast<uint8_t*>(base);
+        ptr_ = map_base_ + delta;
+        size_ = logical_bytes;
+        alloc_size_ = (size_t) view_len;
+        mmap_len_ = (size_t) view_len;
+        is_mmap_ = true;
+        return true;
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            err = "pack_cache: open mmap failed: " + path;
+            return false;
+        }
+        long pg = ::sysconf(_SC_PAGESIZE);
+        const uint64_t gran = (pg > 0) ? (uint64_t) pg : 4096ull;
+        const uint64_t base_off = file_offset & ~(gran - 1ull);
+        const size_t delta = (size_t) (file_offset - base_off);
+        const size_t view_len = delta + logical_bytes;
+        void* base = ::mmap(nullptr, view_len, PROT_READ, MAP_PRIVATE, fd, (off_t) base_off);
+        ::close(fd);
+        if (base == MAP_FAILED) {
+            err = "pack_cache: mmap failed";
+            return false;
+        }
+        map_base_ = static_cast<uint8_t*>(base);
+        ptr_ = map_base_ + delta;
+        size_ = logical_bytes;
+        alloc_size_ = view_len;
+        mmap_len_ = view_len;
+        is_mmap_ = true;
+        return true;
+#endif
+    }
+
     void reset() noexcept {
-        if (ptr_) {
+        if (is_mmap_) {
+            if (map_base_) {
+#if defined(_WIN32)
+                UnmapViewOfFile(map_base_);
+#else
+                ::munmap(map_base_, mmap_len_);
+#endif
+                map_base_ = nullptr;
+            }
+            ptr_ = nullptr;
+            is_mmap_ = false;
+            mmap_len_ = 0u;
+        } else if (ptr_) {
 #if defined(_WIN32)
             VirtualFree(ptr_, 0, MEM_RELEASE);
 #else
@@ -386,12 +474,16 @@ public:
     const uint8_t* get() const noexcept { return ptr_; }
     size_t size() const noexcept { return size_; }
     size_t padded_size() const noexcept { return alloc_size_; }
+    bool is_mmap() const noexcept { return is_mmap_; }
     explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
 private:
     uint8_t* ptr_ = nullptr;
+    uint8_t* map_base_ = nullptr;
     size_t size_ = 0u;
     size_t alloc_size_ = 0u;
+    size_t mmap_len_ = 0u;
+    bool is_mmap_ = false;
 };
 
 inline M5PackFingerprint compute_pack_fingerprint(const std::vector<m5_io::M5MappedFile>& shards,

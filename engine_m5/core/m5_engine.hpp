@@ -505,13 +505,30 @@ public:
                 }
                 q_->memcpy(d_slot_table_, plan_.slot_table.data(), plan_.slot_table.size() * sizeof(int32_t)).wait();
             }
-            if (!alloc_l1_and_host_pools(embd_nbytes, err)) {
+            if (!alloc_l1_and_host_pools(embd_nbytes, err, /*host_mapped_from_pack=*/true)) {
                 shutdown();
                 return false;
             }
+            const size_t cold_bytes = (size_t) cached_hdr.cold_bytes;
+            std::string mmap_err;
+            const bool mapped_host =
+                (embd_nbytes == 0u || h_embd_ram_.map_file_view(cfg_.pack_cache_path, cached_hdr.embd_offset, embd_nbytes, mmap_err)) &&
+                (cold_bytes == 0u || h_cold_pool_.map_file_view(cfg_.pack_cache_path, cached_hdr.cold_offset, cold_bytes, mmap_err));
+            if (!mapped_host) {
+                h_embd_ram_.reset();
+                h_cold_pool_.reset();
+                if ((embd_nbytes > 0u && !h_embd_ram_.allocate(embd_nbytes)) ||
+                    (cold_bytes > 0u && !h_cold_pool_.allocate(cold_bytes))) {
+                    err = "M5Engine: Host RAM OOM allocating cold/embd fallback (" + mmap_err + ")";
+                    shutdown();
+                    return false;
+                }
+            }
+            void* host_embd_dst = mapped_host ? nullptr : static_cast<void*>(h_embd_ram_.get());
+            void* host_cold_dst = mapped_host ? nullptr : static_cast<void*>(h_cold_pool_.get());
             if (!load_pack_cache_regions(*q_, cfg_.pack_cache_path, cached_hdr,
                                          d_trunk_blob_, d_l1_pool_,
-                                         h_embd_ram_.get(), h_cold_pool_.get(), err)) {
+                                         host_embd_dst, host_cold_dst, err)) {
                 shutdown();
                 return false;
             }
@@ -1572,7 +1589,7 @@ private:
         return true;
     }
 
-    bool alloc_l1_and_host_pools(size_t embd_nbytes, std::string& err) {
+    bool alloc_l1_and_host_pools(size_t embd_nbytes, std::string& err, bool host_mapped_from_pack = false) {
         const auto& hp = model_.hparams();
         if (plan_.l1_expert_slots > 0u && l1_slot_stride_ > 0u) {
             const size_t total = (size_t) plan_.l1_expert_slots * l1_slot_stride_;
@@ -1581,7 +1598,7 @@ private:
         }
 
         h_embd_ram_.reset();
-        if (embd_nbytes > 0u) {
+        if (!host_mapped_from_pack && embd_nbytes > 0u) {
             if (!h_embd_ram_.allocate(embd_nbytes)) {
                 err = "M5Engine: Host RAM OOM allocating token_embd (" + std::to_string(embd_nbytes) + " B)";
                 return false;
@@ -1600,7 +1617,7 @@ private:
             }
         }
         h_cold_pool_.reset();
-        if (n_cold > 0u && l1_slot_stride_ > 0u) {
+        if (!host_mapped_from_pack && n_cold > 0u && l1_slot_stride_ > 0u) {
             const size_t cold_bytes = (size_t) n_cold * l1_slot_stride_;
             if (!h_cold_pool_.allocate(cold_bytes)) {
                 err = "M5Engine: Host RAM OOM allocating cold MXFP4 pool (" + std::to_string(cold_bytes) + " B)";
