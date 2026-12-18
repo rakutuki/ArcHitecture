@@ -3,6 +3,22 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.14.1] - 2026-12-19
+
+Patch release fixing `ArcHitecture-M5` external model discovery, `3072d` Control Vector auto-detection, and `own-serve-*`-first `calibrate_cvec.py` resolution in the native Win32 GUI launcher (`architec-launcher.exe`), plus synchronizing the `architec-m5.exe` SPIR-V image count (`5`) across architecture documentation.
+
+All inference engines and vision binaries (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`, `architec-ds4-quant.exe`, `architec-m5.exe`, `architec-vision.exe`, `architec-ds4-vision.exe`) remain **0-line modified** and **1-byte identical** to `v1.14.0` (all embedded SYCL SPIR-V bundles unchanged).
+
+### Fixed
+- **GUI launcher `ArcHitecture-M5` external pack resolution (`own/launcher/launcher_config.hpp`, `own/launcher/env_detector.hpp`)**:
+  - Added `M5DefaultAssetPaths` so `apply_factory_profile(M5)`, `discover_model_packs(..., include_external_defaults=true)`, `sync_pack_companions`, and `detect_environment` automatically resolve external M5 model packs (`NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`, `tokenizer`, `m5_v3_fastload.pack`, `m5_expert_profile.json`) and set `has_model_pack = true` immediately on switching to the `M5` profile, while keeping isolated unit-test calls clean by default (`include_external_defaults = false`).
+- **GUI launcher `3072d` Control Vector & `calibrate_cvec.py` resolution (`own/launcher/launcher_config.hpp`, `own/launcher/launcher_ui.hpp`)**:
+  - Extended `find_local_default_cvec_gguf` to also scan the active `pack_dir` for `< 128 MiB` header-verified Control Vector `.gguf` files matching the expected hidden dimension and layer range (`3072d`, `L=4..35`).
+  - Updated `resolve_cvec_calibrate_script` so `architec-launcher.exe` prioritizes `<serve_pythonpath>/tools/calibrate_cvec.py` (e.g., `own-serve-*/tools/calibrate_cvec.py`) before falling back to `<AppRoot>/tools/calibrate_cvec.py`.
+- **Documentation & unit tests (`docs/ARCHITECTURE.md`, `docs/ARCHITECTURE.ja.md`, `tests/archi_m5_launcher_test.cpp`)**:
+  - Synchronized the `architec-m5.exe` embedded SPIR-V count to the measured `5` images (`916,256 B`, `155` entry points, `ContractionOff == 0`, `NoContraction == 0`).
+  - Expanded `archi_m5_launcher_test` to **104 assertions** covering external M5 default resolution, `pack_dir` `3072d` CVec detection, `serve_pythonpath`-first `calibrate_cvec.py` lookup, and isolated `discover_model_packs` safety (`archi_launcher_test` `921/921` PASS, `archi_ds4_launcher_test` `225/225` PASS).
+
 ## [1.14.0] - 2026-12-19
 
 **Promotes `ArcHitecture-M5` (`Mistral 5 Nano Preview` / `NemoChonk-Nano-95B-A7B-Preview` 95B-A7B `MXFP4`, text-only) to a first-class Engine, CLI, and 6-Preset Factory Profile (`X / H / N / M5 / L / S`) with PII-free bundled Factory expert profile, safe automatic `--pack-cache`, `reasoning_effort` (`none` = instant `0.26 s` TTFT), and `3072d` × 3-stream Rank-2 Control Vector integration.**
