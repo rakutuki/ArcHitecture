@@ -196,6 +196,9 @@ struct M5GenHeader {
     long long max_new = 0;
     archi_own::serve_proto::SamplingSpec base{};
     float top_nsigma = 0.0f;
+    int32_t max_think_tokens = -1;
+    int32_t think_start_id = -1;
+    int32_t think_end_id = -1;
     const char* ids_begin = nullptr;
 };
 
@@ -224,6 +227,12 @@ M5GenHeader parse_m5_gen_line(const std::string& line) {
         const std::string_view v = tok.substr(eq + 1);
         if (k == "top_nsigma") {
             gh.top_nsigma = std::strtof(std::string(v).c_str(), nullptr);
+        } else if (k == "max_think_tokens") {
+            gh.max_think_tokens = (int32_t) std::strtol(std::string(v).c_str(), nullptr, 10);
+        } else if (k == "think_start_id") {
+            gh.think_start_id = (int32_t) std::strtol(std::string(v).c_str(), nullptr, 10);
+        } else if (k == "think_end_id") {
+            gh.think_end_id = (int32_t) std::strtol(std::string(v).c_str(), nullptr, 10);
         } else {
             std::string ign;
             archi_own::serve_proto::parse_sampling_kv(k, v, gh.base, ign);
@@ -379,7 +388,8 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
                     std::fputs(format_token((int) tok).c_str(), stdout);
                     std::fflush(stdout);
                 },
-                st, gerr);
+                st, gerr,
+                gh.max_think_tokens, gh.think_start_id, gh.think_end_id);
             eng.set_turn_checkpoint(prev_ckpt);
 
             if (!ok) {
@@ -442,6 +452,7 @@ int main(int argc, char** argv) {
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need(i, "--l1-slots").c_str());
         else if (a == "--cpu-threads" || a == "-t") cfg.cpu_threads = std::max(1, std::atoi(need(i, "--cpu-threads").c_str()));
         else if (a == "--wddm-reserve-mib") cfg.wddm_reserve_mib = (uint64_t) std::max(0, std::atoi(need(i, "--wddm-reserve-mib").c_str()));
+        else if (a == "--max-think-frac") cfg.max_think_frac = (float) std::max(0.0, std::min(1.0, std::atof(need(i, "--max-think-frac").c_str())));
         else if (a == "--no-turn-checkpoint") cfg.enable_turn_checkpoint = false;
         else if (a == "--lang-guard") {
             const std::string lg = need(i, "--lang-guard");

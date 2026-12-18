@@ -178,6 +178,7 @@ struct M5EngineConfig {
     bool token_embd_on_host = true;        // Keep 1.50 GiB token_embd in Host RAM
     bool enable_turn_checkpoint = true;
     uint32_t max_turn_checkpoints = 4u;
+    float max_think_frac = 0.75f;          // Thinking Budget Cap fraction (0 = disabled)
     M5CvecLoadOptions cvec_opts{};
 };
 
@@ -261,6 +262,7 @@ struct M5GenStats {
     uint64_t l1_hits = 0u;
     uint64_t cpu_cold_hits = 0u;
     bool checkpoint_hit = false;
+    bool think_budget_triggered = false;
 };
 
 class M5Engine {
@@ -555,7 +557,8 @@ public:
         return writer.close(err);
     }
 
-    /// Full serve generation loop with TurnCheckpoint restore/save, progress & token callbacks, and STOP support.
+    /// Full serve generation loop with TurnCheckpoint restore/save, progress & token callbacks,
+    /// Thinking Budget Cap (forced [/THINK] transition), and STOP support.
     bool run_serve_generation(
         const std::vector<int32_t>& prompt_tokens,
         uint32_t max_new_tokens,
@@ -565,7 +568,10 @@ public:
         const std::function<void(int64_t, int64_t, double)>& on_pp,
         const std::function<void(int32_t)>& on_tok,
         M5GenStats& stats,
-        std::string& err) {
+        std::string& err,
+        int32_t max_think_tokens_override = -1,
+        int32_t think_start_id_override = -1,
+        int32_t think_end_id_override = -1) {
         stats = M5GenStats{};
         if (prompt_tokens.empty()) {
             err = "M5Engine: empty prompt";
@@ -636,10 +642,42 @@ public:
             return false;
         };
 
+        // Thinking Budget Cap setup: if in [THINK] and reaching max_think_tokens without [/THINK],
+        // force [/THINK] on the next step so visible answer generation always proceeds.
+        const auto& hp_gen = model_.hparams();
+        const int32_t eff_think_start = (think_start_id_override >= 0) ? think_start_id_override : hp_gen.think_start_token_id;
+        const int32_t eff_think_end = (think_end_id_override >= 0) ? think_end_id_override : hp_gen.think_end_token_id;
+        uint32_t eff_max_think = 0u;
+        if (max_think_tokens_override > 0) {
+            eff_max_think = (uint32_t) max_think_tokens_override;
+        } else if (max_think_tokens_override < 0 && cfg_.max_think_frac > 0.0f && max_new_tokens >= 256u) {
+            eff_max_think = (std::max)(1u, (uint32_t) ((double) max_new_tokens * (double) cfg_.max_think_frac));
+        }
+        bool in_think = false;
+        if (eff_think_start >= 0 && !prompt_tokens.empty() && prompt_tokens.back() == eff_think_start) {
+            in_think = true;
+        }
+        uint32_t think_toks = 0u;
+
         const auto t_dec0 = std::chrono::steady_clock::now();
         for (uint32_t step = 0; step < max_new_tokens; ++step) {
             if (stop_flag.load(std::memory_order_acquire)) break;
-            const int32_t next_tok = sampler.sample(logits.data());
+            int32_t next_tok = 0;
+            if (eff_max_think > 0u && eff_think_end >= 0 && in_think && think_toks >= eff_max_think) {
+                next_tok = eff_think_end;
+                in_think = false;
+                stats.think_budget_triggered = true;
+            } else {
+                next_tok = sampler.sample(logits.data());
+                if (eff_think_start >= 0 && next_tok == eff_think_start) {
+                    in_think = true;
+                    think_toks = 0u;
+                } else if (eff_think_end >= 0 && next_tok == eff_think_end) {
+                    in_think = false;
+                } else if (in_think) {
+                    ++think_toks;
+                }
+            }
             sampler.observe(next_tok);
             ++stats.generated_tokens;
             if (on_tok) on_tok(next_tok);

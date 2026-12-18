@@ -172,6 +172,8 @@ struct M5HParams {
     uint32_t max_context = 1048576u;
     int32_t bos_token_id = 1;
     int32_t eos_token_id = 2;
+    int32_t think_start_token_id = -1;
+    int32_t think_end_token_id = -1;
 
     // Wide Residual Hyper-Connections
     uint32_t n_stream = 3u;
@@ -347,7 +349,7 @@ struct M5MappedFile {
         std::wstring wp((size_t) wlen, L'\0');
         MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, wp.data(), wlen);
         h_file = CreateFileW(wp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h_file == INVALID_HANDLE_VALUE) {
             err = "m5_mmap: cannot open file: " + p;
             return false;
@@ -623,6 +625,8 @@ public:
             clear();
             return false;
         }
+        hp_.think_start_token_id = scanned_think_start_id_;
+        hp_.think_end_token_id = scanned_think_end_id_;
         if (!bind_tensors(err)) {
             clear();
             return false;
@@ -640,6 +644,8 @@ public:
         hc_head_read_ = {};
         output_ = {};
         hp_ = {};
+        scanned_think_start_id_ = -1;
+        scanned_think_end_id_ = -1;
         shards_.clear();
     }
 
@@ -700,6 +706,39 @@ private:
             if (!rd.read_str(key) || !rd.read_val(vt)) {
                 err = "m5_gguf: truncated KV metadata in " + mf.path;
                 return false;
+            }
+            if (key == "tokenizer.ggml.tokens" && vt == 9u) {
+                uint32_t et = 0u;
+                uint64_t cnt = 0u;
+                if (!rd.read_val(et) || !rd.read_val(cnt) || cnt > 4000000ull) {
+                    err = "m5_gguf: failed reading tokenizer.ggml.tokens in " + mf.path;
+                    return false;
+                }
+                if (et == 8u) {
+                    for (uint64_t ti = 0; ti < cnt; ++ti) {
+                        uint64_t slen = 0u;
+                        if (!rd.read_val(slen) || slen > (64ull << 20) || slen > rd.size - rd.pos) {
+                            err = "m5_gguf: truncated token string in " + mf.path;
+                            return false;
+                        }
+                        if (slen == 7u && std::memcmp(rd.base + rd.pos, "[THINK]", 7) == 0 &&
+                            scanned_think_start_id_ < 0) {
+                            scanned_think_start_id_ = (int32_t) ti;
+                        } else if (slen == 8u && std::memcmp(rd.base + rd.pos, "[/THINK]", 8) == 0 &&
+                                   scanned_think_end_id_ < 0) {
+                            scanned_think_end_id_ = (int32_t) ti;
+                        }
+                        rd.pos += (size_t) slen;
+                    }
+                } else {
+                    for (uint64_t ti = 0; ti < cnt; ++ti) {
+                        if (!detail_gguf::skip_kv_value(rd, et, 1)) {
+                            err = "m5_gguf: failed skipping tokenizer.ggml.tokens in " + mf.path;
+                            return false;
+                        }
+                    }
+                }
+                continue;
             }
             const bool keep = (key == "general.alignment") ||
                               (key == "general.architecture") ||
@@ -1014,6 +1053,8 @@ private:
     M5TensorView output_{};
     std::vector<M5LayerWeights> layers_;
     uint32_t skipped_mtp_tensors_ = 0u;
+    int32_t scanned_think_start_id_ = -1;
+    int32_t scanned_think_end_id_ = -1;
 };
 
 }  // namespace archi_own::m5_io

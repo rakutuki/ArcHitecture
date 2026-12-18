@@ -169,6 +169,15 @@ def sampling_keys(s):
     cvs2 = s.get("cvec_scale2")
     if cvs2 is not None:
         k.append("cvec_scale2=%g" % float(cvs2))
+    mtt = s.get("max_think_tokens")
+    if mtt is not None and int(mtt) > 0:
+        k.append("max_think_tokens=%d" % int(mtt))
+    tsid = s.get("think_start_id")
+    if tsid is not None and int(tsid) >= 0:
+        k.append("think_start_id=%d" % int(tsid))
+    teid = s.get("think_end_id")
+    if teid is not None and int(teid) >= 0:
+        k.append("think_end_id=%d" % int(teid))
     return (" " + " ".join(k)) if k else ""
 
 

@@ -176,10 +176,10 @@ def _validate_tool_name(name) -> str:
 
 
 def resolve_m5_reasoning_effort(enable_thinking=True, reasoning_effort=None):
-    """Return (effort: 'none'|'low'|'medium'|'high', thinking: bool). Explicit default: high (thinking) / low."""
+    """Return (effort: 'none'|'low'|'medium'|'high', thinking: bool). Default: high (thinking) / none (direct)."""
     eff = reasoning_effort
     if eff is None:
-        eff = "high" if enable_thinking or enable_thinking is None else "low"
+        eff = "high" if enable_thinking or enable_thinking is None else "none"
     elif isinstance(eff, bool):
         raise ValueError(f"Invalid reasoning_effort: {eff!r}")
     elif isinstance(eff, int):
@@ -304,17 +304,20 @@ def render_m5_messages(
         sp.add_plain(_to_json(_tool_schemas(tools)))
         sp.add_special(AVAILABLE_TOOLS_END)
 
-    settings = {"reasoning_effort": effort}
+    # Direct-answer mode (thinking=False): omit reasoning_effort; drop the whole block when nothing else remains.
+    settings = {"reasoning_effort": effort} if thinking else {}
     schema = _extract_json_schema(response_format)
     if schema is not None:
         settings["json_schema"] = schema
-    sp.add_special(MODEL_SETTINGS_START)
-    sp.add_plain(_to_json(settings))
-    sp.add_special(MODEL_SETTINGS_END)
+    if settings:
+        sp.add_special(MODEL_SETTINGS_START)
+        sp.add_plain(_to_json(settings))
+        sp.add_special(MODEL_SETTINGS_END)
 
     rest = msgs[i:]
     n = len(rest)
     last_role = None
+    ends_with_prefill = False
     for idx, m in enumerate(rest):
         role = m["role"]
         is_last = idx == n - 1
@@ -352,7 +355,9 @@ def render_m5_messages(
                 sp.add_special(ARGS_TOKEN)
                 sp.add_plain(_tool_call_args_json(fn.get("arguments")))
             prefill = is_last and not m.get("tool_calls") and (bool(m.get("prefix")) or not add_generation_prompt)
-            if not prefill:
+            if prefill:
+                ends_with_prefill = True
+            else:
                 sp.add_special(EOS_TOKEN)
         elif role == "tool":
             c = m.get("content")
@@ -363,6 +368,11 @@ def render_m5_messages(
         else:
             raise ValueError(f"Unknown role: {role}")
         last_role = role
+
+    if not thinking and add_generation_prompt and not ends_with_prefill:
+        # direct-answer mode: pre-close an empty reasoning block so the model answers immediately
+        sp.add_special(THINK_START)
+        sp.add_special(THINK_END)
 
     prompt_text, special_spans = sp.build()
     return prompt_text, special_spans, [], thinking

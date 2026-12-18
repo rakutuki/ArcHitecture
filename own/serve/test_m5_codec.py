@@ -80,13 +80,13 @@ class TestM5Render(unittest.TestCase):
     def test_reasoning_effort_low_and_explicit(self):
         msgs = [{"role": "user", "content": "hi"}]
         p, _s, _i, th = m5.render_m5_messages(msgs, enable_thinking=False)
-        self.assertIn(_settings(reasoning_effort="low"), p)
+        self.assertEqual(p, "<s>[INST]hi[/INST][THINK][/THINK]")
         self.assertFalse(th)
         p, _s, _i, th = m5.render_m5_messages(msgs, enable_thinking=True, reasoning_effort="low")
         self.assertIn(_settings(reasoning_effort="low"), p)
         self.assertTrue(th)
         p, _s, _i, th = m5.render_m5_messages(msgs, reasoning_effort="none")
-        self.assertIn(_settings(reasoning_effort="none"), p)
+        self.assertEqual(p, "<s>[INST]hi[/INST][THINK][/THINK]")
         self.assertFalse(th)
         p, _s, _i, _th = m5.render_m5_messages(msgs, reasoning_effort="max")
         self.assertIn(_settings(reasoning_effort="high"), p)
@@ -105,6 +105,50 @@ class TestM5Render(unittest.TestCase):
             self.assertIn(_settings(reasoning_effort="high", json_schema=schema), p)
         p, _s, _i, _t = m5.render_m5_messages(msgs, response_format={"type": "json_object"})
         self.assertIn(_settings(reasoning_effort="high"), p)
+
+    def test_resolve_direct_mode(self):
+        self.assertEqual(m5.resolve_m5_reasoning_effort(False, None), ("none", False))
+        self.assertEqual(m5.resolve_m5_reasoning_effort(True, "none"), ("none", False))
+        self.assertEqual(m5.resolve_m5_reasoning_effort(False, "low"), ("low", False))
+        self.assertEqual(m5.resolve_m5_reasoning_effort(True, None), ("high", True))
+        self.assertEqual(m5.resolve_m5_reasoning_effort(None, None), ("high", True))
+
+    def test_direct_mode_spans_and_no_settings(self):
+        msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "hi"}]
+        for kw in ({"enable_thinking": False}, {"reasoning_effort": "none"}, {"reasoning_effort": 0},
+                   {"enable_thinking": False, "reasoning_effort": "low"}):
+            p, spans, _i, th = m5.render_m5_messages(msgs, **kw)
+            self.assertFalse(th)
+            self.assertEqual(p, "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][INST]hi[/INST][THINK][/THINK]")
+            self.assertNotIn("reasoning_effort", p)
+            self.assertNotIn(m5.MODEL_SETTINGS_START, p)
+            texts = _span_texts(p, spans)
+            self.assertEqual(texts[-2:], [m5.THINK_START, m5.THINK_END])
+            self.assertTrue(all(t in m5.M5_SPECIAL_TOKENS for t in texts))
+        # add_generation_prompt=False -> no empty think appended
+        p, _s, _i, _t = m5.render_m5_messages(msgs, enable_thinking=False, add_generation_prompt=False)
+        self.assertTrue(p.endswith("[INST]hi[/INST]"))
+
+    def test_direct_mode_with_json_schema(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
+        msgs = [{"role": "user", "content": "json"}]
+        rf = {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}
+        for kw in ({"enable_thinking": False}, {"reasoning_effort": "none"}):
+            p, _s, _i, th = m5.render_m5_messages(msgs, response_format=rf, **kw)
+            self.assertFalse(th)
+            self.assertEqual(p, "<s>" + _settings(json_schema=schema) + "[INST]json[/INST][THINK][/THINK]")
+
+    def test_direct_mode_assistant_prefill(self):
+        msgs = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Sure", "prefix": True}]
+        p, spans, _i, th = m5.render_m5_messages(msgs, enable_thinking=False)
+        self.assertFalse(th)
+        self.assertEqual(p, "<s>[INST]hi[/INST]Sure")
+        self.assertNotIn(m5.THINK_START, _span_texts(p, spans))
+        # a completed (non-prefill) assistant turn still gets the empty think after the next user turn
+        msgs2 = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+                 {"role": "user", "content": "c"}]
+        p, _s, _i, _t = m5.render_m5_messages(msgs2, reasoning_effort="none")
+        self.assertEqual(p, "<s>[INST]a[/INST]b</s>[INST]c[/INST][THINK][/THINK]")
 
     def test_multi_turn_tool_calls_and_results(self):
         msgs = [
@@ -445,8 +489,9 @@ class TestServerM5Integration(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(json.loads(raw)["choices"][0]["message"]["content"]), {"a": 1})
             prompt = eng.tok.decode(eng.last_ids)
-            self.assertIn('"reasoning_effort": "low"', prompt)
-            self.assertIn('"json_schema": ' + json.dumps(schema, ensure_ascii=False), prompt)
+            self.assertNotIn('"reasoning_effort"', prompt)
+            self.assertIn(_settings(json_schema=schema), prompt)
+            self.assertTrue(prompt.endswith(m5.THINK_START + m5.THINK_END))
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -489,9 +534,9 @@ class TestM5ControlVector(unittest.TestCase):
         on = cc.render_prompt_ids(tok, None, "hello", enable_thinking=True)
         self.assertEqual(off[0], _SPECIAL_IDS["<s>"])
         self.assertEqual(off.count(_SPECIAL_IDS["<s>"]), 1)
-        self.assertEqual(off[-1], _SPECIAL_IDS[m5.INST_END])
+        self.assertEqual(off[-2:], [_SPECIAL_IDS[m5.THINK_START], _SPECIAL_IDS[m5.THINK_END]])
         self.assertEqual(on[-1], _SPECIAL_IDS[m5.THINK_START])
-        self.assertIn('"reasoning_effort": "low"', tok.decode(off))
+        self.assertNotIn('"reasoning_effort"', tok.decode(off))
         self.assertIn('"reasoning_effort": "high"', tok.decode(on))
         self.assertEqual(cc.parse_layer_window("%d:%d" % presets.MODEL_CALIB_PROFILES["m5"]["default_layers"], 40),
                          (4, 35))

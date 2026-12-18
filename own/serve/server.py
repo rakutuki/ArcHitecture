@@ -436,11 +436,12 @@ class Service:
         return matches_model_id(requested, self.model_name)
 
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None, default_temperature=None, default_enable_thinking=None):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None, default_temperature=None, default_enable_thinking=None, max_think_frac=0.75):
         self.ephemeral = bool(ephemeral)
         self.top_nsigma_default = top_nsigma_default if top_nsigma_default and top_nsigma_default > 0.0 else -1.0
         self.default_temperature = resolve_default_temperature(default_temperature) if default_temperature is not None else None
         self.default_enable_thinking = resolve_default_enable_thinking(default_enable_thinking) if default_enable_thinking is not None else None
+        self.max_think_frac = float(max_think_frac) if max_think_frac is not None else 0.75
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.is_ds41 = ds41.is_deepseek41_model(tok, tmpl, {"protocol": protocol} if protocol else None)
         self.is_m5 = m5.is_m5_model(tok, tmpl, {"protocol": protocol} if protocol else None)
@@ -467,7 +468,7 @@ class Service:
         self._stat_lock = threading.Lock()
         self.structured_stats = {"requests": 0, "valid_json": 0, "invalid_json": 0, "retries": 0, "schema_invalid": 0}
         self.totals = dict(requests=0, prompt_tokens=0, reused=0, output_tokens=0, prompt_ms=0.0, decode_ms=0.0,
-                           drafts_offered=0, drafts_accepted=0)
+                           drafts_offered=0, drafts_accepted=0, l1_hits=0, l1_lookups=0)
         self.live = dict(state="idle", prompt_read=0, prompt_total=0, generated=0, tok_s=0.0)
         self.last_request_at = time.time()
         self.stop_ev = threading.Event()
@@ -478,7 +479,15 @@ class Service:
             threading.Thread(target=self._keepwarm, daemon=True).start()
 
     def _reasoning_budget(self, req):
-        v = req.get("reasoning_budget_tokens") if isinstance(req, dict) else None
+        v = None
+        if isinstance(req, dict):
+            v = req.get("thinking_budget")
+            if v is None:
+                eb = req.get("extra_body")
+                if isinstance(eb, dict):
+                    v = eb.get("thinking_budget")
+            if v is None:
+                v = req.get("reasoning_budget_tokens")
         if v is None:
             v = self.reasoning_budget_tokens
         if isinstance(v, float) and v.is_integer():
@@ -486,6 +495,33 @@ class Service:
         if isinstance(v, bool) or not isinstance(v, int):
             raise ValueError(f"reasoning_budget_tokens={v!r}: expected an integer (0: no budget)")
         return v if v > 0 else None
+
+    def _m5_thinking_budget(self, req, max_new, thinking):
+        """Resolve M5 Thinking Budget Cap: explicit thinking_budget / reasoning_budget_tokens (0 disables)
+        or default int(max_new * max_think_frac) when thinking=True and max_new >= 256."""
+        if not thinking:
+            return None
+        explicit = None
+        if isinstance(req, dict):
+            for key in ("thinking_budget", "reasoning_budget_tokens"):
+                if key in req and req.get(key) is not None:
+                    explicit = req.get(key)
+                    break
+            if explicit is None:
+                eb = req.get("extra_body")
+                if isinstance(eb, dict) and eb.get("thinking_budget") is not None:
+                    explicit = eb.get("thinking_budget")
+        if explicit is not None:
+            if isinstance(explicit, float) and explicit.is_integer():
+                explicit = int(explicit)
+            if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < 0:
+                raise ValueError(f"thinking_budget={explicit!r}: expected an integer >= 0")
+            return explicit if explicit > 0 else None
+        if self.reasoning_budget_tokens > 0:
+            return self.reasoning_budget_tokens
+        if self.max_think_frac > 0.0 and max_new >= 256:
+            return max(1, int(max_new * self.max_think_frac))
+        return None
 
     def _lg_register(self):
         """lang_guard.ensure_registered under a lock; lock-free fast path once registered for this engine process."""
@@ -546,10 +582,15 @@ class Service:
                 live["state"] = "busy"
             if not self.loaded() and live["state"] == "idle":
                 live["state"] = "unloaded"
+            tot_d = dict(self.totals, since=self.since)
+            tot_l = int(tot_d.get("l1_lookups") or 0)
+            tot_h = int(tot_d.get("l1_hits") or 0)
+            l1_hr = round(tot_h / tot_l, 6) if tot_l > 0 else 0.0
+            tot_d["l1_hit_rate"] = l1_hr
             return {**bi, "engine": {"model": self.model_name, "max_context": self.reported_ctx(),
                                "images": self.vision is not None, **self.engine.info},
                     "live": live, "requests": list(reversed(self.history)),
-                    "totals": dict(self.totals, since=self.since), "time": time.time(),
+                    "totals": tot_d, "l1_hit_rate": l1_hr, "time": time.time(),
                     "engine_failure": self.engine_failure, "latency_summary": self._latency_summary(),
                     "keepwarm": dict(self.keepwarm_stats), "prompt_cache": self.ptc.stats(),
                     "vision": self.vision.stats() if hasattr(self.vision, "stats") else None,
@@ -751,6 +792,21 @@ class Service:
                 sampling["temperature"] = self.default_temperature
             if self.is_m5 and not internal_keepwarm:
                 m5.apply_m5_sampling_defaults(sampling)
+                m5_tb = self._m5_thinking_budget(req, max_new, thinking)
+                if m5_tb is not None and m5_tb > 0:
+                    if isinstance(self.engine, ArchitecEngine):
+                        sampling["max_think_tokens"] = m5_tb
+                        ts_id = m5._special_id(m5._unwrap_tok(self.tok), m5.THINK_START)
+                        te_id = m5._special_id(m5._unwrap_tok(self.tok), m5.THINK_END)
+                        if ts_id is not None:
+                            sampling["think_start_id"] = int(ts_id)
+                        if te_id is not None:
+                            sampling["think_end_id"] = int(te_id)
+                        budget = None  # Handled in-engine with 0-overhead [/THINK] transition
+                    else:
+                        budget = m5_tb
+                else:
+                    budget = None
             tns = resolve_request_top_nsigma(req, self.top_nsigma_default)   # ValueError -> HTTP 400
             if tns > 0.0:
                 sampling["top_nsigma"] = tns    # absent when off: the GEN / BGEN line stays byte-identical
@@ -909,6 +965,7 @@ class Service:
                    "prompt_read": len(ids) if use_batch else self.engine.progress,
                    "engine_generated": sum(int(s.get("generated") or 0) for s in segments),
                    "prompt_ms": pms, "decode_ms": dms, "decode_tok_s": (gen / (dms / 1000.0)) if dms > 0 else 0.0,
+                   "l1_hits": hits, "l1_lookups": lookups,
                    "hit_rate": (hits / lookups) if lookups else 0.0,
                    "drafts_offered": sum(int(s.get("drafts_offered") or 0) for s in segments),
                    "drafts_accepted": sum(int(s.get("drafts_accepted") or 0) for s in segments), "wallclock_s": dur}
@@ -938,7 +995,7 @@ class Service:
                     t = self.totals
                     t["requests"] += 1
                     for k in ("prompt_tokens", "reused", "output_tokens", "prompt_ms", "decode_ms", "drafts_offered",
-                              "drafts_accepted"):
+                              "drafts_accepted", "l1_hits", "l1_lookups"):
                         t[k] += rec.get(k, 0)
                 if use_batch:
                     self._batch_live_update(brid)
@@ -1345,6 +1402,12 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
         rbt = int(rbt)
     if rbt is not None and (isinstance(rbt, bool) or not isinstance(rbt, int) or rbt < 0):
         raise ValueError(f'"reasoning_budget_tokens" must be an integer >= 0, not {rbt!r}')
+    mtf = cfg.get("_cli_max_think_frac")
+    if mtf is None:
+        mtf = cfg.get("max_think_frac", 0.75)
+    mtf = float(mtf)
+    if mtf < 0.0 or mtf > 1.0:
+        raise ValueError(f'"max_think_frac" must be in [0.0, 1.0], not {mtf!r}')
     rbt = int(rbt or 0)
     eff_env = dict(cfg.get("env") or {}) if isinstance(cfg.get("env"), dict) else ({} if eph else cfg.get("env"))
     if eph and isinstance(eff_env, dict):
@@ -1365,7 +1428,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
                        lang_guard_cfg=lg_cfg, engine_env=eff_env, cvec_cfg=cvec_cfg,
                        conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
                        ephemeral=eph, protocol=proto, default_temperature=def_temp,
-                       default_enable_thinking=def_en_think)
+                       default_enable_thinking=def_en_think, max_think_frac=mtf)
     job = WinJob()
     raw_args = list(cfg.get("args", []))
     if mctx is not None:
@@ -1412,7 +1475,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
                   lang_guard_cfg=lg_cfg, engine_env=eff_env, cvec_cfg=cvec_cfg,
                   conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
                   ephemeral=eph, protocol=proto, default_temperature=def_temp,
-                  default_enable_thinking=def_en_think)
+                  default_enable_thinking=def_en_think, max_think_frac=mtf)
     svc.winjob = job
     return svc
 
@@ -1483,6 +1546,8 @@ def main(argv=None):
                     help="default temperature [0.0..2.0] or 'auto' when requests omit temperature")
     ap.add_argument("--reasoning-budget-tokens", type=int, default=None,
                     help="default thinking token budget (0: unlimited)")
+    ap.add_argument("--max-think-frac", type=float, default=None,
+                    help="default thinking budget fraction of max_tokens for M5 (default 0.75, 0 disables)")
     ap.add_argument("--default-enable-thinking", choices=["auto", "on", "off"], default=None,
                     help="default enable_thinking when requests omit it (off: disable thinking)")
     ap.add_argument("--max-context", type=int, default=None,
@@ -1499,6 +1564,8 @@ def main(argv=None):
         cfg = dict(cfg, _cli_default_temperature=a.default_temperature)
     if a.reasoning_budget_tokens is not None:
         cfg = dict(cfg, _cli_reasoning_budget_tokens=a.reasoning_budget_tokens)
+    if a.max_think_frac is not None:
+        cfg = dict(cfg, _cli_max_think_frac=a.max_think_frac)
     if a.default_enable_thinking is not None:
         cfg = dict(cfg, _cli_default_enable_thinking=a.default_enable_thinking)
     if a.ephemeral is not None:
