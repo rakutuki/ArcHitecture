@@ -492,7 +492,12 @@ public:
                     hash_slot_table(probe_plan.slot_table) == cached_hdr.slot_table_fnv1a64) {
                     plan_ = std::move(probe_plan);
                     cache_hit = true;
+                } else {
+                    miss_why = "slot table probe mismatch";
                 }
+            }
+            if (!cache_hit && !miss_why.empty()) {
+                std::fprintf(stderr, "[architec-m5] info: pack-cache miss (%s)\n", miss_why.c_str());
             }
         }
 
@@ -1892,7 +1897,7 @@ private:
         if (xmx_enabled_) {
             const uint32_t max_xmx_k = (std::max)({D, max_ff, D_lat, dsa_q_dim});
             const size_t x_elems = (size_t) T * max_xmx_k;
-            const size_t w_elems = (size_t) 1024u * 4096u;
+            const size_t w_elems = (size_t) 512u * 4096u;
             xmx_scratch_.x_bf16 = alloc_dev<uint16_t>(x_elems, err, "d_xmx_x_bf16");
             xmx_scratch_.w_bf16 = alloc_dev<uint16_t>(w_elems, err, "d_xmx_w_bf16");
             if (!xmx_scratch_.x_bf16 || !xmx_scratch_.w_bf16) return false;

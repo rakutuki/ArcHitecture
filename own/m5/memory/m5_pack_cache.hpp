@@ -615,12 +615,16 @@ inline bool read_and_validate_pack_header(const std::string& cache_path,
         miss_reason = "engine config or tensor layout changed";
         return false;
     }
+    const uint64_t need_l1_bytes = (uint64_t) out_hdr.l1_slots * l1_slot_stride;
+    constexpr uint64_t kEvictionSafeFloorB = 1120ull * 1024ull * 1024ull;
     const bool slots_ok = (cfg_l1_slots >= 0)
                               ? (out_hdr.l1_slots == (live_free_after_fixed > 0u
                                                           ? (std::min)(live_fit, (uint32_t) cfg_l1_slots)
                                                           : (uint32_t) cfg_l1_slots))
                               : (live_free_after_fixed == 0u ||
-                                 (out_hdr.l1_slots <= live_fit && (live_fit - out_hdr.l1_slots) <= 64u));
+                                 (out_hdr.l1_slots <= live_fit && (live_fit - out_hdr.l1_slots) <= 64u) ||
+                                 (out_hdr.l1_slots > live_fit && (out_hdr.l1_slots - live_fit) <= 32u &&
+                                  live_free_after_fixed >= need_l1_bytes + kEvictionSafeFloorB));
     if (!slots_ok) {
         miss_reason = "VRAM L1 slot count out of tolerance";
         return false;
