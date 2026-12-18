@@ -184,6 +184,62 @@ int run_m5_selftest() {
             std::fprintf(stderr, "[m5-selftest] [PASS] ControlVector 3-stream Rank-2 (max_err=%.2e)\n", max_err);
         }
 
+        // 4. GPU Router Top-10 & L1/Cold dispatch exact parity vs CPU m5_router_topk_cpu
+        {
+            const uint32_t T = 4u, E = 512u, K = 10u;
+            std::vector<float> logits(T * E), bias(E);
+            std::vector<int32_t> slots(E, -1);
+            for (size_t i = 0; i < logits.size(); ++i) logits[i] = std::sin((float) i * 0.37f) * 2.5f;
+            for (uint32_t e = 0; e < E; ++e) {
+                bias[e] = std::cos((float) e * 0.19f) * 0.15f;
+                if ((e % 3u) != 0u) slots[e] = (int32_t) e;
+            }
+            // Inject deliberate tie on token 0
+            logits[10] = logits[20] = 3.0f;
+            bias[10] = bias[20] = 0.0f;
+
+            std::vector<int32_t> cpu_ids(T * K), gpu_ids(T * K);
+            std::vector<float> cpu_w(T * K), gpu_w(T * K);
+            std::vector<M5L1Task> gpu_tasks(T * K);
+            m5_router_topk_cpu(logits.data(), bias.data(), T, E, K, false, true, 3.16f, cpu_ids.data(), cpu_w.data());
+
+            float* d_log = sycl::malloc_device<float>(logits.size(), q);
+            float* d_b = sycl::malloc_device<float>(bias.size(), q);
+            int32_t* d_sl = sycl::malloc_device<int32_t>(slots.size(), q);
+            int32_t* d_oi = sycl::malloc_device<int32_t>(T * K, q);
+            float* d_ow = sycl::malloc_device<float>(T * K, q);
+            M5L1Task* d_ot = sycl::malloc_device<M5L1Task>(T * K, q);
+            q.memcpy(d_log, logits.data(), logits.size() * sizeof(float));
+            q.memcpy(d_b, bias.data(), bias.size() * sizeof(float));
+            q.memcpy(d_sl, slots.data(), slots.size() * sizeof(int32_t));
+            launch_m5_router_topk_dispatch(q, d_log, d_b, d_sl, d_oi, d_ow, d_ot, T, E, K, false, true, 3.16f);
+            q.memcpy(gpu_ids.data(), d_oi, T * K * sizeof(int32_t));
+            q.memcpy(gpu_w.data(), d_ow, T * K * sizeof(float));
+            q.memcpy(gpu_tasks.data(), d_ot, T * K * sizeof(M5L1Task)).wait();
+            sycl::free(d_log, q); sycl::free(d_b, q); sycl::free(d_sl, q);
+            sycl::free(d_oi, q); sycl::free(d_ow, q); sycl::free(d_ot, q);
+
+            float max_werr = 0.0f;
+            for (size_t i = 0; i < T * K; ++i) {
+                if (cpu_ids[i] != gpu_ids[i]) {
+                    std::fprintf(stderr, "[m5-selftest] FAIL GPU Router Top-K id mismatch at %zu: cpu=%d gpu=%d\n",
+                                 i, cpu_ids[i], gpu_ids[i]);
+                    return 1;
+                }
+                max_werr = std::max(max_werr, std::fabs(cpu_w[i] - gpu_w[i]));
+                const uint32_t exp_slot = (slots[(size_t) cpu_ids[i]] >= 0) ? (uint32_t) slots[(size_t) cpu_ids[i]] : kM5ColdSlotSentinel;
+                if (gpu_tasks[i].l1_slot != exp_slot) {
+                    std::fprintf(stderr, "[m5-selftest] FAIL GPU Router L1 slot mismatch at %zu\n", i);
+                    return 1;
+                }
+            }
+            if (max_werr > 1e-5f) {
+                std::fprintf(stderr, "[m5-selftest] FAIL GPU Router Top-K max_werr=%.3e\n", max_werr);
+                return 1;
+            }
+            std::fprintf(stderr, "[m5-selftest] [PASS] GPU Router Top-10 & L1 dispatch (max_werr=%.2e)\n", max_werr);
+        }
+
         std::fprintf(stderr, "[m5-selftest] ALL PASS\n");
         return 0;
     } catch (const std::exception& ex) {

@@ -107,21 +107,29 @@ public:
 
     int size() const noexcept { return n_threads_; }
 
-    /// Launch `fn(tid, n_workers)` asynchronously across all worker threads (non-blocking!).
-    void launch_async(std::function<void(int, int)> fn) {
+    /// Launch `fn(tid, n_active)` asynchronously across `active_threads` workers (1..size(), non-blocking!).
+    void launch_async_n(int active_threads, std::function<void(int, int)> fn) {
         wait();
-        if (workers_.empty()) {
+        const int max_w = (int) workers_.size();
+        const int use_w = (std::max)(1, (std::min)(active_threads, max_w));
+        if (workers_.empty() || use_w <= 1) {
             fn(0, 1);
             return;
         }
         task_fn_ = std::move(fn);
-        pending_.store((int) workers_.size(), std::memory_order_relaxed);
+        active_workers_.store(use_w, std::memory_order_relaxed);
+        pending_.store(use_w, std::memory_order_relaxed);
         async_active_ = true;
         {
             std::lock_guard<std::mutex> lk(mu_);
             gen_.fetch_add(1, std::memory_order_release);
         }
         cv_.notify_all();
+    }
+
+    /// Launch `fn(tid, n_workers)` asynchronously across all worker threads (non-blocking!).
+    void launch_async(std::function<void(int, int)> fn) {
+        launch_async_n(n_threads_, std::move(fn));
     }
 
     void wait() noexcept {
@@ -154,8 +162,11 @@ private:
             }
             if (stop_.load(std::memory_order_acquire)) return;
             my_gen = g;
-            if (task_fn_) task_fn_(tid, (int) workers_.size());
-            pending_.fetch_sub(1, std::memory_order_release);
+            const int aw = active_workers_.load(std::memory_order_acquire);
+            if (tid < aw) {
+                if (task_fn_) task_fn_(tid, aw);
+                pending_.fetch_sub(1, std::memory_order_release);
+            }
         }
     }
 
@@ -165,10 +176,24 @@ private:
     std::condition_variable cv_;
     alignas(64) std::atomic<bool> stop_{false};
     alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<int> active_workers_{0};
     alignas(64) std::atomic<int> pending_{0};
     bool async_active_ = false;
     std::function<void(int, int)> task_fn_;
 };
+
+/// Fast SIMD vector accumulation `dst[i] += src[i]` (AVX2/FMA in generic TU, zero AVX-512 instructions!).
+inline void m5_vec_add_f32(float* dst, const float* src, size_t n) noexcept {
+    size_t i = 0;
+#if defined(__AVX2__)
+    for (; i + 8u <= n; i += 8u) {
+        __m256 a = _mm256_loadu_ps(dst + i);
+        __m256 b = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(a, b));
+    }
+#endif
+    for (; i < n; ++i) dst[i] += src[i];
+}
 
 struct M5EngineConfig {
     std::string model_path;
@@ -384,6 +409,16 @@ public:
         }
         plan_ = build_m5_placement_plan(model_, bcfg, priority_order.empty() ? nullptr : &priority_order);
 
+        // Upload GPU-resident slot_table for zero-host-sync GPU Router Top-K L1 dispatch
+        if (!plan_.slot_table.empty()) {
+            d_slot_table_ = alloc_dev<int32_t>(plan_.slot_table.size(), err, "d_slot_table");
+            if (!d_slot_table_) {
+                shutdown();
+                return false;
+            }
+            q_->memcpy(d_slot_table_, plan_.slot_table.data(), plan_.slot_table.size() * sizeof(int32_t)).wait();
+        }
+
         // Single-pass parallel load from GGUF (NVMe/HDD):
         //   * token_embd -> Host RAM (1.50 GiB)
         //   * L1 experts -> VRAM pool (~27 GiB with FP8 trunk, ~8,400-8,750 slots)
@@ -420,8 +455,19 @@ public:
                 }
             }
             dev_allocs_.clear();
+            for (void* p : host_pin_allocs_) {
+                if (p) {
+                    try { sycl::free(p, *q_); } catch (...) {}
+                }
+            }
+            host_pin_allocs_.clear();
             q_.reset();
         }
+        h_pin_route_ids_ = nullptr;
+        h_pin_route_w_ = nullptr;
+        h_pin_lat_in_ = nullptr;
+        h_pin_lat_cold_ = nullptr;
+        d_slot_table_ = nullptr;
         dev_layers_.clear();
         gdp_state_ptrs_.clear();
         gdp_conv_ptrs_.clear();
@@ -814,6 +860,19 @@ private:
         return p;
     }
 
+    template <typename T>
+    T* alloc_host_pinned(size_t count, std::string& err, const char* tag) {
+        if (count == 0u) return nullptr;
+        T* p = sycl::malloc_host<T>(count, *q_);
+        if (!p) {
+            err = std::string("M5Engine: Pinned Host USM OOM allocating ") + tag +
+                  " (" + std::to_string(count * sizeof(T)) + " B)";
+            return nullptr;
+        }
+        host_pin_allocs_.push_back(p);
+        return p;
+    }
+
     float* upload_f32_tensor(const M5TensorView& tv, std::string& err) {
         std::vector<float> tmp;
         if (!tensor_to_f32_vec(tv.data, tv.gtype, (size_t) tv.numel(), tmp)) {
@@ -1201,6 +1260,8 @@ private:
         d_lat_cold_    = alloc_dev<float>((size_t) T * D_lat, err, "d_lat_cold");
         d_lat_norm_    = alloc_dev<float>((size_t) T * D_lat, err, "d_lat_norm");
         d_l1_tasks_    = alloc_dev<M5L1Task>(max_tasks, err, "d_l1_tasks");
+        d_route_ids_   = alloc_dev<int32_t>(max_tasks, err, "d_route_ids");
+        d_route_w_     = alloc_dev<float>(max_tasks, err, "d_route_w");
         d_l1_beg_      = alloc_dev<uint32_t>(T, err, "d_l1_beg");
         d_l1_end_      = alloc_dev<uint32_t>(T, err, "d_l1_end");
         d_l1_hid_      = alloc_dev<float>((size_t) max_tasks * (std::max)(1u, moe_f_exp_), err, "d_l1_hid");
@@ -1213,29 +1274,29 @@ private:
             !d_dsa_k_ || !d_dsa_v_ || !d_idx_k_ || !d_idx_qnorm_ || !d_idx_q_ || !d_idx_w_ ||
             !d_idx_scores_ || !d_idx_topk_ || !d_idx_cnt_ || !d_router_log_ ||
             !d_lat_in_ || !d_lat_out_ || !d_lat_cold_ || !d_lat_norm_ ||
-            !d_l1_tasks_ || !d_l1_beg_ || !d_l1_end_ || !d_l1_hid_ || !d_l1_tout_ || !d_logits_) {
+            !d_l1_tasks_ || !d_route_ids_ || !d_route_w_ || !d_l1_beg_ || !d_l1_end_ ||
+            !d_l1_hid_ || !d_l1_tout_ || !d_logits_) {
             return false;
         }
 
-        // Pre-allocate host scratch
-        h_embd_.resize((size_t) T * D);
-        h_router_log_.resize((size_t) T * hp.n_expert);
-        h_lat_in_.resize((size_t) T * D_lat);
-        h_lat_cold_.resize((size_t) T * D_lat);
-        h_top_ids_.resize((size_t) T * hp.n_expert_used);
-        h_top_w_.resize((size_t) T * hp.n_expert_used);
-        h_l1_tasks_.reserve(max_tasks);
-        h_l1_beg_.resize(T);
-        h_l1_end_.resize(T);
-        h_cold_tasks_.reserve(max_tasks);
-        // Copy router biases to host for fast CPU Top-10 selection
-        h_exp_bias_.resize(hp.n_layer);
-        for (uint32_t il = 0; il < hp.n_layer; ++il) {
-            const auto& l = model_.layer(il);
-            if (l.kind == M5BlockKind::GdpMoe || l.kind == M5BlockKind::DsaMoe) {
-                tensor_to_f32_vec(l.ffn_exp_probs_b.data, l.ffn_exp_probs_b.gtype, hp.n_expert, h_exp_bias_[il]);
-            }
+        // Pinned USM host buffers for async zero-stall D2H/H2D cold-MoE handoff (only ~6.2 KB at T=1)
+        h_pin_route_ids_ = alloc_host_pinned<int32_t>(max_tasks, err, "h_pin_route_ids");
+        h_pin_route_w_   = alloc_host_pinned<float>(max_tasks, err, "h_pin_route_w");
+        h_pin_lat_in_    = alloc_host_pinned<float>((size_t) T * D_lat, err, "h_pin_lat_in");
+        h_pin_lat_cold_  = alloc_host_pinned<float>((size_t) T * D_lat, err, "h_pin_lat_cold");
+        if (!h_pin_route_ids_ || !h_pin_route_w_ || !h_pin_lat_in_ || !h_pin_lat_cold_) {
+            return false;
         }
+
+        // Pre-allocate fixed 64B-aligned host scratch (zero per-layer allocations during inference!)
+        h_embd_.resize((size_t) T * D);
+        h_cold_tasks_.reserve(max_tasks);
+        const int nw = (std::max)(1, cfg_.cpu_threads);
+        worker_accum_stride_ = ((size_t) T * D_lat + 15u) & ~15u;  // 64B-aligned float stride
+        worker_hid_stride_ = ((size_t) (std::max)(1u, moe_f_exp_) + 15u) & ~15u;
+        h_worker_accum_flat_.assign((size_t) nw * worker_accum_stride_, 0.0f);
+        h_worker_hid_flat_.assign((size_t) nw * worker_hid_stride_, 0.0f);
+        h_shared_hid_.assign(worker_hid_stride_, 0.0f);
         return true;
     }
 
@@ -1279,91 +1340,27 @@ private:
             // 2a. Pre-Attention stream read
             launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_attn_read, dl.attn_norm, d_cur_, T, D, hp.rms_eps);
 
-            // 2b. Trap 3 (shortcut_moe_pos1): read MoE shortcut BEFORE Attention updates streams,
-            //     run Router + latent_down, and launch cold MXFP4 experts on Zen 5 AVX-512 CPU asynchronously!
-            bool cold_dispatched = false;
-            uint32_t n_l1_tasks = 0u;
+            // 2b. Trap 3 (shortcut_moe_pos1): GPU Router Top-K + L1 direct dispatch with ZERO q_->wait()!
+            //     Only compact Pinned USM (route_ids, route_w, lat_in) is copied asynchronously; GPU immediately
+            //     continues queuing Attention (GDP/DSA) + Shared Expert + L1 Experts without waiting for CPU!
+            sycl::event ev_route;
+            uint32_t top_k_layer = 0u;
             if (is_moe) {
+                top_k_layer = hp.n_expert_used_arr[il];
+                const int32_t* d_lslots = d_slot_table_ ? (d_slot_table_ + (size_t) il * hp.n_expert) : nullptr;
                 launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_moe_read, dl.ffn_pre_exp_norm, d_shortcut_, T, D, hp.rms_eps);
                 launch_m5_linear_t(dl.ffn_gate_inp, d_shortcut_, d_router_log_, T, hp.n_expert, D, D, hp.n_expert, false);
                 launch_m5_linear_t(dl.ffn_latent_down, d_shortcut_, d_lat_in_, T, D_lat, D, D, D_lat, false);
-                q_->memcpy(h_router_log_.data(), d_router_log_, (size_t) T * hp.n_expert * sizeof(float));
-                q_->memcpy(h_lat_in_.data(), d_lat_in_, (size_t) T * D_lat * sizeof(float));
-                q_->wait();
+                launch_m5_router_topk_dispatch(
+                    *q_, d_router_log_, dl.ffn_exp_probs_b, d_lslots,
+                    d_route_ids_, d_route_w_, d_l1_tasks_,
+                    T, hp.n_expert, top_k_layer,
+                    hp.router_bias_on_logits, hp.expert_weights_norm, hp.expert_weights_scale);
 
-                const uint32_t top_k = hp.n_expert_used_arr[il];
-                m5_router_topk_cpu(h_router_log_.data(), h_exp_bias_[il].data(),
-                                   T, hp.n_expert, top_k,
-                                   hp.router_bias_on_logits, hp.expert_weights_norm, hp.expert_weights_scale,
-                                   h_top_ids_.data(), h_top_w_.data());
-
-                // Partition selected experts into GPU L1 slots vs Host Cold AVX-512 tasks
-                h_l1_tasks_.clear();
-                h_cold_tasks_.clear();
-                const int32_t* lslots = plan_.slot_table.data() + (size_t) il * hp.n_expert;
-                const bool record_freq = !cfg_.dump_expert_freq_path.empty();
-                for (uint32_t t = 0; t < T; ++t) {
-                    h_l1_beg_[t] = (uint32_t) h_l1_tasks_.size();
-                    for (uint32_t k = 0; k < top_k; ++k) {
-                        const int32_t eid = h_top_ids_[(size_t) t * top_k + k];
-                        const float w = h_top_w_[(size_t) t * top_k + k];
-                        if (eid < 0) continue;
-                        if (record_freq) {
-                            ++expert_freq_[(size_t) il * hp.n_expert + (uint32_t) eid];
-                            ++total_expert_selections_;
-                        }
-                        const int32_t slot = lslots[eid];
-                        if (slot >= 0) {
-                            h_l1_tasks_.push_back(M5L1Task{t, (uint32_t) slot, w});
-                            if (out_l1_hits) ++(*out_l1_hits);
-                        } else {
-                            h_cold_tasks_.push_back(ColdTask{t, (uint32_t) eid, w});
-                            if (out_cold_hits) ++(*out_cold_hits);
-                        }
-                    }
-                    h_l1_end_[t] = (uint32_t) h_l1_tasks_.size();
-                }
-                n_l1_tasks = (uint32_t) h_l1_tasks_.size();
-
-                // Kick off CPU AVX-512 cold experts asynchronously right now (overlaps with GPU Attention + Shared + L1!)
-                if (!h_cold_tasks_.empty()) {
-                    std::memset(h_lat_cold_.data(), 0, (size_t) T * D_lat * sizeof(float));
-                    const uint32_t f_exp = moe_f_exp_;
-                    const size_t up_rb = moe_up_row_bytes_;
-                    const size_t dn_rb = moe_down_row_bytes_;
-                    const float cscale = hp.relu_clamp;
-                    const uint32_t n_cold = (uint32_t) h_cold_tasks_.size();
-                    const int32_t* cold_slots_layer = cold_slot_table_.data() + (size_t) il * hp.n_expert;
-                    const size_t c_stride = l1_slot_stride_;
-                    const size_t c_dn_off = l1_down_offset_;
-                    cold_dispatched = true;
-
-                    // Thread-local accumulation buffers per worker to avoid contention
-                    const int nw = pool_.size();
-                    if (h_worker_accum_.size() < (size_t) nw) h_worker_accum_.resize((size_t) nw);
-                    if (h_worker_hid_.size() < (size_t) nw) h_worker_hid_.resize((size_t) nw);
-                    for (int wi = 0; wi < nw; ++wi) {
-                        h_worker_accum_[(size_t) wi].assign((size_t) T * D_lat, 0.0f);
-                        h_worker_hid_[(size_t) wi].resize(f_exp);
-                    }
-
-                    pool_.launch_async([this, cold_slots_layer, c_stride, c_dn_off, n_cold, D_lat, f_exp, up_rb, dn_rb, cscale](int tid, int nt) {
-                        float* local_out = h_worker_accum_[(size_t) tid].data();
-                        float* hid = h_worker_hid_[(size_t) tid].data();
-                        for (uint32_t idx = (uint32_t) tid; idx < n_cold; idx += (uint32_t) nt) {
-                            const ColdTask ct = h_cold_tasks_[idx];
-                            const int32_t cslot = cold_slots_layer[ct.expert_id];
-                            if (cslot < 0) continue;
-                            const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
-                            archi_own::m5_cpu::m5_mxfp4_expert_ffn(
-                                cbase, up_rb,
-                                cbase + c_dn_off, dn_rb,
-                                h_lat_in_.data() + (size_t) ct.tok_idx * D_lat,
-                                hid, local_out + (size_t) ct.tok_idx * D_lat,
-                                D_lat, f_exp, ct.weight, cscale, /*accumulate=*/true);
-                        }
-                    });
-                }
+                // Async compact D2H to Pinned USM (no q_->wait()!)
+                q_->memcpy(h_pin_route_ids_, d_route_ids_, (size_t) T * top_k_layer * sizeof(int32_t));
+                q_->memcpy(h_pin_route_w_, d_route_w_, (size_t) T * top_k_layer * sizeof(float));
+                ev_route = q_->memcpy(h_pin_lat_in_, d_lat_in_, (size_t) T * D_lat * sizeof(float));
             }
 
             // 2c. GPU Attention (GDP 3-Householder OR DSA NoPE) — runs in parallel with CPU cold experts!
@@ -1447,29 +1444,123 @@ private:
                 launch_m5_linear_t(dl.ffn_down_shexp, d_ffn_hid_, d_shared_out_,
                                    T, D, moe_f_exp_, moe_f_exp_, D, false);
 
-                // Zero routed latent accumulator and run L1 GPU experts
-                q_->memset(d_lat_out_, 0, (size_t) T * D_lat * sizeof(float));
-                if (n_l1_tasks > 0u) {
-                    q_->memcpy(d_l1_tasks_, h_l1_tasks_.data(), n_l1_tasks * sizeof(M5L1Task));
-                    q_->memcpy(d_l1_beg_, h_l1_beg_.data(), T * sizeof(uint32_t));
-                    q_->memcpy(d_l1_end_, h_l1_end_.data(), T * sizeof(uint32_t));
-                    launch_m5_l1_experts(*q_, d_l1_pool_, l1_slot_stride_,
-                                         moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
-                                         d_l1_tasks_, n_l1_tasks, d_l1_beg_, d_l1_end_,
-                                         d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
-                                         T, D_lat, moe_f_exp_, hp.relu_clamp);
+                // GPU L1 Experts: submitted directly from GPU-generated d_l1_tasks_ (zero host sync!)
+                if (d_l1_pool_) {
+                    launch_m5_l1_experts_fixed(*q_, d_l1_pool_, l1_slot_stride_,
+                                               moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
+                                               d_l1_tasks_, T, top_k_layer,
+                                               d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
+                                               D_lat, moe_f_exp_, hp.relu_clamp);
+                } else {
+                    q_->memset(d_lat_out_, 0, (size_t) T * D_lat * sizeof(float));
                 }
 
-                // Wait for CPU AVX-512 cold experts (ran in parallel with Attention + Shared + L1!) and merge
-                if (cold_dispatched) {
-                    pool_.wait();
-                    const int nw = pool_.size();
-                    const size_t n_tot = (size_t) T * D_lat;
-                    for (int wi = 0; wi < nw; ++wi) {
-                        const float* src = h_worker_accum_[(size_t) wi].data();
-                        for (size_t idx = 0; idx < n_tot; ++idx) h_lat_cold_[idx] += src[idx];
+                // Wait ONLY on the tiny compact D2H event (while GPU is busy running Attention + Shared + L1!)
+                ev_route.wait();
+
+                h_cold_tasks_.clear();
+                const int32_t* lslots = plan_.slot_table.data() + (size_t) il * hp.n_expert;
+                const bool record_freq = !cfg_.dump_expert_freq_path.empty();
+                for (uint32_t t = 0; t < T; ++t) {
+                    for (uint32_t k = 0; k < top_k_layer; ++k) {
+                        const int32_t eid = h_pin_route_ids_[(size_t) t * top_k_layer + k];
+                        const float w = h_pin_route_w_[(size_t) t * top_k_layer + k];
+                        if (eid < 0) continue;
+                        if (record_freq) {
+                            ++expert_freq_[(size_t) il * hp.n_expert + (uint32_t) eid];
+                            ++total_expert_selections_;
+                        }
+                        if (lslots[eid] >= 0) {
+                            if (out_l1_hits) ++(*out_l1_hits);
+                        } else {
+                            h_cold_tasks_.push_back(ColdTask{t, (uint32_t) eid, w});
+                            if (out_cold_hits) ++(*out_cold_hits);
+                        }
                     }
-                    q_->memcpy(d_lat_cold_, h_lat_cold_.data(), n_tot * sizeof(float));
+                }
+
+                // Run CPU AVX-512 cold experts (if any) in parallel with GPU Attention + Shared + L1
+                if (!h_cold_tasks_.empty()) {
+                    const uint32_t f_exp = moe_f_exp_;
+                    const size_t up_rb = moe_up_row_bytes_;
+                    const size_t dn_rb = moe_down_row_bytes_;
+                    const float cscale = hp.relu_clamp;
+                    const uint32_t n_cold = (uint32_t) h_cold_tasks_.size();
+                    const int32_t* cold_slots_layer = cold_slot_table_.data() + (size_t) il * hp.n_expert;
+                    const size_t c_stride = l1_slot_stride_;
+                    const size_t c_dn_off = l1_down_offset_;
+                    const size_t n_tot = (size_t) T * D_lat;
+
+                    if (T == 1u && n_cold <= 3u && pool_.size() > 1) {
+                        // Row-parallel fast path for high L1-hit Decode (1..3 cold experts):
+                        // engages ALL CPU cores across F_exp / D_lat rows, eliminating single-core bottleneck & reduction!
+                        std::memset(h_pin_lat_cold_, 0, n_tot * sizeof(float));
+                        const int nw = pool_.size();
+                        for (uint32_t ci = 0; ci < n_cold; ++ci) {
+                            const ColdTask ct = h_cold_tasks_[ci];
+                            const int32_t cslot = cold_slots_layer[ct.expert_id];
+                            if (cslot < 0) continue;
+                            const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
+                            const uint8_t* up_w = cbase;
+                            const uint8_t* dn_w = cbase + c_dn_off;
+                            const float* x_in = h_pin_lat_in_;
+                            float* shid = h_shared_hid_.data();
+                            const float wt = ct.weight;
+                            const bool acc = (ci > 0u);
+                            pool_.launch_async_n(nw, [up_w, up_rb, x_in, shid, D_lat, f_exp, cscale](int tid, int nt) {
+                                const uint32_t r0 = (uint32_t) ((uint64_t) tid * f_exp / (uint64_t) nt);
+                                const uint32_t r1 = (uint32_t) ((uint64_t) (tid + 1) * f_exp / (uint64_t) nt);
+                                archi_own::m5_cpu::m5_mxfp4_gemv_rows(up_w, up_rb, x_in, shid, r0, r1, D_lat);
+                                for (uint32_t f = r0; f < r1; ++f) {
+                                    shid[f] = archi_own::m5_cpu::m5_clamped_squared_relu(shid[f], cscale);
+                                }
+                            });
+                            pool_.wait();
+                            pool_.launch_async_n(nw, [this, dn_w, dn_rb, shid, D_lat, f_exp, wt, acc](int tid, int nt) {
+                                const uint32_t d0 = (uint32_t) ((uint64_t) tid * D_lat / (uint64_t) nt);
+                                const uint32_t d1 = (uint32_t) ((uint64_t) (tid + 1) * D_lat / (uint64_t) nt);
+                                float* dst = h_pin_lat_cold_;
+                                if (!acc) {
+                                    archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, dst, d0, d1, f_exp);
+                                    for (uint32_t d = d0; d < d1; ++d) dst[d] *= wt;
+                                } else {
+                                    float* tmp = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
+                                    archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, tmp, d0, d1, f_exp);
+                                    for (uint32_t d = d0; d < d1; ++d) dst[d] += wt * tmp[d];
+                                }
+                            });
+                            pool_.wait();
+                        }
+                    } else {
+                        const int active_w = (std::min)(pool_.size(), (int) n_cold);
+                        pool_.launch_async_n(active_w, [this, cold_slots_layer, c_stride, c_dn_off, n_cold, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int nt) {
+                            float* local_out = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
+                            std::memset(local_out, 0, n_tot * sizeof(float));
+                            float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
+                            for (uint32_t idx = (uint32_t) tid; idx < n_cold; idx += (uint32_t) nt) {
+                                const ColdTask ct = h_cold_tasks_[idx];
+                                const int32_t cslot = cold_slots_layer[ct.expert_id];
+                                if (cslot < 0) continue;
+                                const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
+                                archi_own::m5_cpu::m5_mxfp4_expert_ffn(
+                                    cbase, up_rb,
+                                    cbase + c_dn_off, dn_rb,
+                                    h_pin_lat_in_ + (size_t) ct.tok_idx * D_lat,
+                                    hid, local_out + (size_t) ct.tok_idx * D_lat,
+                                    D_lat, f_exp, ct.weight, cscale, /*accumulate=*/true);
+                            }
+                        });
+                        pool_.wait();
+                        // Vectorized reduction into Pinned USM h_pin_lat_cold_
+                        std::memcpy(h_pin_lat_cold_, h_worker_accum_flat_.data(), n_tot * sizeof(float));
+                        for (int wi = 1; wi < active_w; ++wi) {
+                            m5_vec_add_f32(h_pin_lat_cold_,
+                                           h_worker_accum_flat_.data() + (size_t) wi * worker_accum_stride_,
+                                           n_tot);
+                        }
+                    }
+
+                    q_->memcpy(d_lat_cold_, h_pin_lat_cold_, n_tot * sizeof(float));
                     launch_m5_add(*q_, d_lat_out_, d_lat_cold_, (uint32_t) n_tot);
                 }
 
@@ -1613,6 +1704,7 @@ private:
     std::string device_name_;
     uint64_t total_vram_bytes_ = 0u;
     std::vector<void*> dev_allocs_;
+    std::vector<void*> host_pin_allocs_;
 
     // Device trunk weights
     float* d_output_norm_ = nullptr;
@@ -1622,6 +1714,7 @@ private:
 
     // L1 MXFP4 Expert VRAM pool & Host RAM preloaded cold pool + token_embd
     uint8_t* d_l1_pool_ = nullptr;
+    int32_t* d_slot_table_ = nullptr;
     uint32_t tok_embd_gtype_ = 0u;
     size_t tok_embd_row_bytes_ = 0u;
     std::vector<uint8_t> h_embd_ram_;
@@ -1656,18 +1749,24 @@ private:
     int32_t *d_idx_topk_ = nullptr, *d_idx_cnt_ = nullptr;
     float *d_router_log_ = nullptr, *d_lat_in_ = nullptr, *d_lat_out_ = nullptr, *d_lat_cold_ = nullptr, *d_lat_norm_ = nullptr;
     M5L1Task* d_l1_tasks_ = nullptr;
+    int32_t* d_route_ids_ = nullptr;
+    float* d_route_w_ = nullptr;
     uint32_t *d_l1_beg_ = nullptr, *d_l1_end_ = nullptr;
     float *d_l1_hid_ = nullptr, *d_l1_tout_ = nullptr, *d_logits_ = nullptr;
 
-    // Host scratch & async CPU pool
+    // Host scratch (Pinned USM + fixed 64B-aligned pools) & async CPU pool
     M5CpuPool pool_;
-    std::vector<float> h_embd_, h_router_log_, h_lat_in_, h_lat_cold_;
-    std::vector<int32_t> h_top_ids_;
-    std::vector<float> h_top_w_;
-    std::vector<M5L1Task> h_l1_tasks_;
-    std::vector<uint32_t> h_l1_beg_, h_l1_end_;
+    int32_t* h_pin_route_ids_ = nullptr;
+    float* h_pin_route_w_ = nullptr;
+    float* h_pin_lat_in_ = nullptr;
+    float* h_pin_lat_cold_ = nullptr;
+    std::vector<float> h_embd_;
     std::vector<ColdTask> h_cold_tasks_;
-    std::vector<std::vector<float>> h_worker_accum_, h_worker_hid_, h_exp_bias_;
+    size_t worker_accum_stride_ = 0u;
+    size_t worker_hid_stride_ = 0u;
+    std::vector<float> h_worker_accum_flat_;
+    std::vector<float> h_worker_hid_flat_;
+    std::vector<float> h_shared_hid_;
 
     // Sequence state & TurnCheckpoints
     uint32_t cur_pos_ = 0u;
