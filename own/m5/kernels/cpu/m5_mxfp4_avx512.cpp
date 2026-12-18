@@ -17,6 +17,7 @@
 #include "m5_mxfp4_cpu.hpp"
 
 #include <immintrin.h>
+#include <type_traits>
 
 namespace archi_own::m5_cpu {
 
@@ -147,6 +148,94 @@ void m5_mxfp4_expert_ffn_avx512(const uint8_t* up_w, size_t up_row_bytes, const 
                   const float s = weight * v;
                   out_lat[d] = accumulate ? (out_lat[d] + s) : s;
               });
+}
+
+namespace {
+
+/// AVX-512 1-row x BM-token dot (BM in 1..8): decodes each MXFP4 block ONCE into 2 ZMMs
+/// and multiplies against BM token activation vectors (16 ZMM accumulators at BM=8, zero register spills!).
+template <uint32_t BM>
+inline void dot_row_batch_avx512(const uint8_t* row, const float* const* x_ptrs, uint32_t nb,
+                                 __m512 lut, __m128i m4, float out[BM]) noexcept {
+    __m512 a0[BM], a1[BM];
+    for (uint32_t m = 0; m < BM; ++m) {
+        a0[m] = _mm512_setzero_ps();
+        a1[m] = _mm512_setzero_ps();
+    }
+    for (uint32_t b = 0; b < nb; ++b) {
+        const Decoded w = decode_block(row + (size_t) b * kBlockMxfp4Bytes, lut, m4);
+        const size_t xoff = (size_t) b * kQkMxfp4;
+        for (uint32_t m = 0; m < BM; ++m) {
+            const float* xb = x_ptrs[m] + xoff;
+            a0[m] = _mm512_fmadd_ps(w.lo, _mm512_loadu_ps(xb), a0[m]);
+            a1[m] = _mm512_fmadd_ps(w.hi, _mm512_loadu_ps(xb + 16), a1[m]);
+        }
+    }
+    for (uint32_t m = 0; m < BM; ++m) {
+        out[m] = _mm512_reduce_add_ps(_mm512_add_ps(a0[m], a1[m]));
+    }
+}
+
+template <uint32_t BM>
+inline void ffn_tile_avx512(const uint8_t* up_w, size_t up_row_bytes,
+                            const uint8_t* down_w, size_t down_row_bytes,
+                            const float* const* x_ptrs, const float* weights, float* const* out_ptrs,
+                            float* hid_buf, uint32_t D_lat, uint32_t F_exp,
+                            float clamp_scale, bool accumulate) noexcept {
+    const __m512 lut = load_lut16();
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const uint32_t nb_up = D_lat / kQkMxfp4;
+    const uint32_t nb_dn = F_exp / kQkMxfp4;
+    const float* hp[BM];
+    for (uint32_t m = 0; m < BM; ++m) hp[m] = hid_buf + (size_t) m * F_exp;
+
+    for (uint32_t f = 0; f < F_exp; ++f) {
+        float o[BM];
+        dot_row_batch_avx512<BM>(up_w + (size_t) f * up_row_bytes, x_ptrs, nb_up, lut, m4, o);
+        for (uint32_t m = 0; m < BM; ++m) {
+            hid_buf[(size_t) m * F_exp + f] = csrelu_local(o[m], clamp_scale);
+        }
+    }
+    for (uint32_t d = 0; d < D_lat; ++d) {
+        float o[BM];
+        dot_row_batch_avx512<BM>(down_w + (size_t) d * down_row_bytes, hp, nb_dn, lut, m4, o);
+        for (uint32_t m = 0; m < BM; ++m) {
+            const float v = weights[m] * o[m];
+            float& dst = out_ptrs[m][d];
+            dst = accumulate ? (dst + v) : v;
+        }
+    }
+}
+
+}  // namespace
+
+void m5_mxfp4_expert_ffn_batch_avx512(
+    const uint8_t* up_w, size_t up_row_bytes, const uint8_t* down_w, size_t down_row_bytes,
+    const float* const* x_ptrs, const float* weights, float* const* out_ptrs,
+    float* hid_buf, uint32_t M, uint32_t D_lat, uint32_t F_exp,
+    float clamp_scale, bool accumulate) noexcept {
+    if (up_w == nullptr || down_w == nullptr || x_ptrs == nullptr || weights == nullptr ||
+        out_ptrs == nullptr || hid_buf == nullptr || M == 0u || D_lat == 0u || F_exp == 0u) {
+        return;
+    }
+    if (up_row_bytes < ds4_mxfp4::mxfp4_row_bytes(D_lat) || down_row_bytes < ds4_mxfp4::mxfp4_row_bytes(F_exp)) return;
+    constexpr uint32_t kTile = 8u;
+    for (uint32_t m0 = 0; m0 < M; m0 += kTile) {
+        const uint32_t bm = (M - m0 >= kTile) ? kTile : (M - m0);
+        const float* const* xp = x_ptrs + m0;
+        const float* wp = weights + m0;
+        float* const* op = out_ptrs + m0;
+        switch (bm) {
+            case 8u: ffn_tile_avx512<8u>(up_w, up_row_bytes, down_w, down_row_bytes, xp, wp, op, hid_buf, D_lat, F_exp, clamp_scale, accumulate); break;
+            case 7u: ffn_tile_avx512<7u>(up_w, up_row_bytes, down_w, down_row_bytes, xp, wp, op, hid_buf, D_lat, F_exp, clamp_scale, accumulate); break;
+            case 6u: ffn_tile_avx512<6u>(up_w, up_row_bytes, down_w, down_row_bytes, xp, wp, op, hid_buf, D_lat, F_exp, clamp_scale, accumulate); break;
+            case 5u: ffn_tile_avx512<5u>(up_w, up_row_bytes, down_w, down_row_bytes, xp, wp, op, hid_buf, D_lat, F_exp, clamp_scale, accumulate); break;
+            case 4u: ffn_tile_avx512<4u>(up_w, up_row_bytes, down_w, down_row_bytes, xp, wp, op, hid_buf, D_lat, F_exp, clamp_scale, accumulate); break;
+            case 3u: ffn_tile_avx512<3u>(up_w, up_row_bytes, down_w, down_row_bytes, xp, wp, op, hid_buf, D_lat, F_exp, clamp_scale, accumulate); break;
+            case 2u: ffn_tile_avx512<2u>(up_w, up_row_bytes, down_w, down_row_bytes, xp, wp, op, hid_buf, D_lat, F_exp, clamp_scale, accumulate); break;
+            default: ffn_tile_avx512<1u>(up_w, up_row_bytes, down_w, down_row_bytes, xp, wp, op, hid_buf, D_lat, F_exp, clamp_scale, accumulate); break;
+        }
+    }
 }
 
 }  // namespace archi_own::m5_cpu

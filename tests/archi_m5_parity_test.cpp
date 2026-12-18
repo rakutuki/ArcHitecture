@@ -572,6 +572,25 @@ int main() {
     std::fprintf(stderr, "[m5-parity] [PASS] 5-layer all-4-kinds Prefill (%.2e) & Decode (%.2e) | L1=%llu Cold=%llu\n",
                  max_pf, max_dc, (unsigned long long) l1_h, (unsigned long long) cold_h);
 
+    // 3b. Phase M5-5D: T=20 chunk Prefill (triggers Xe2 SLM Tiled GEMM + Grouped L1 + CSR Batched Cold FFN!)
+    {
+        std::vector<int32_t> long_pf(20);
+        for (uint32_t i = 0; i < 20u; ++i) long_pf[i] = (int32_t) ((i * 11u + 3u) % 256u);
+        CpuM5Ref cpu_ref20(cpu_model, 64u);
+        auto ref20 = cpu_ref20.forward(long_pf, 0u);
+        eng.reset_state();
+        std::vector<float> gpu20;
+        if (!eng.forward_tokens(long_pf.data(), (uint32_t) long_pf.size(), 0u, gpu20, err)) {
+            std::fprintf(stderr, "FAIL: M5Engine T=20 prefill: %s\n", err.c_str()); return 1;
+        }
+        float max20 = 0.0f;
+        for (size_t i = 0; i < ref20.size(); ++i) max20 = std::max(max20, std::fabs(ref20[i] - gpu20[i]));
+        if (max20 > 1e-4f) {
+            std::fprintf(stderr, "FAIL: T=20 Tiled/Grouped Prefill parity max=%.3e\n", max20); return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] T=20 Prefill (Xe2 Tiled GEMM + Grouped L1 + CSR Cold, max=%.2e)\n", max20);
+    }
+
     // 4. ControlVector OFF (0-ULP) vs ON (Rank-2 project, GPU == CPU ref) + ACVI/ACVT roundtrip
     {
         archi_m5::M5Engine eng_cv;

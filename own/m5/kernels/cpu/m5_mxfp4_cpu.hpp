@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "../../../ds4/kernels/mxfp4_b70.hpp"
 
@@ -58,6 +59,14 @@ void m5_mxfp4_gemv_rows_avx512(const uint8_t* w, size_t row_bytes, const float* 
 void m5_mxfp4_expert_ffn_avx512(const uint8_t* up_w, size_t up_row_bytes, const uint8_t* down_w, size_t down_row_bytes,
                                 const float* x_lat, float* hid_buf, float* out_lat, uint32_t D_lat, uint32_t F_exp,
                                 float weight, float clamp_scale, bool accumulate) noexcept;
+
+/// Multi-token batched MXFP4 expert FFN (streams up_w and down_w from DDR5 ONCE across M tokens, up to 8-wide tile).
+/// `hid_buf` must hold at least `min(M, 8u) * F_exp` floats.
+void m5_mxfp4_expert_ffn_batch_avx512(
+    const uint8_t* up_w, size_t up_row_bytes, const uint8_t* down_w, size_t down_row_bytes,
+    const float* const* x_ptrs, const float* weights, float* const* out_ptrs,
+    float* hid_buf, uint32_t M, uint32_t D_lat, uint32_t F_exp,
+    float clamp_scale, bool accumulate) noexcept;
 
 #if !defined(ARCHI_M5_MXFP4_AVX512_TU)
 
@@ -230,6 +239,117 @@ inline void m5_mxfp4_expert_ffn(const uint8_t* up_w, size_t up_row_bytes, const 
         const float v = weight * m5_mxfp4_dot_f32_avx2(down_w + (size_t) d * down_row_bytes, hid_buf, F_exp);
         out_lat[d] = accumulate ? (out_lat[d] + v) : v;
     }
+}
+
+/// AVX2/FMA 1-row x BM-token dot (BM in 1..4): decodes each MXFP4 block once and broadcasts across BM tokens.
+template <uint32_t BM>
+inline void m5_mxfp4_dot_batch_avx2(const uint8_t* row, const float* const* x_ptrs, uint32_t K, float out[BM]) noexcept {
+#if defined(__AVX2__) && defined(__FMA__)
+    using archi_own::ds4_mxfp4::e8m0_to_fp32_half;
+    using archi_own::ds4_mxfp4::kValuesMxfp4;
+    const uint32_t nb = K / kQkMxfp4;
+    const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kValuesMxfp4));
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    __m256 a0[BM], a1[BM];
+    for (uint32_t m = 0; m < BM; ++m) {
+        a0[m] = _mm256_setzero_ps();
+        a1[m] = _mm256_setzero_ps();
+    }
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = row + (size_t) b * kBlockMxfp4Bytes;
+        const __m256 d = _mm256_set1_ps(e8m0_to_fp32_half(blk[0]));
+        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 1));
+        const __m128i vlo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m4));
+        const __m128i vhi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
+        const __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vlo)), d);
+        const __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vlo, 8))), d);
+        const __m256 w2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vhi)), d);
+        const __m256 w3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vhi, 8))), d);
+        const size_t xoff = (size_t) b * kQkMxfp4;
+        for (uint32_t m = 0; m < BM; ++m) {
+            const float* xb = x_ptrs[m] + xoff;
+            a0[m] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xb + 0), a0[m]);
+            a1[m] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xb + 8), a1[m]);
+            a0[m] = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xb + 16), a0[m]);
+            a1[m] = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xb + 24), a1[m]);
+        }
+    }
+    for (uint32_t m = 0; m < BM; ++m) {
+        const __m256 s = _mm256_add_ps(a0[m], a1[m]);
+        __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
+        s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 0x55));
+        out[m] = _mm_cvtss_f32(s4);
+    }
+#else
+    for (uint32_t m = 0; m < BM; ++m) out[m] = m5_mxfp4_dot_f32_scalar(row, x_ptrs[m], K);
+#endif
+}
+
+inline void m5_mxfp4_expert_ffn_batch_avx2(
+    const uint8_t* up_w, size_t up_row_bytes, const uint8_t* down_w, size_t down_row_bytes,
+    const float* const* x_ptrs, const float* weights, float* const* out_ptrs,
+    float* hid_buf, uint32_t M, uint32_t D_lat, uint32_t F_exp,
+    float clamp_scale, bool accumulate) noexcept {
+    constexpr uint32_t kTile = 4u;
+    for (uint32_t m0 = 0; m0 < M; m0 += kTile) {
+        const uint32_t bm = (M - m0 >= kTile) ? kTile : (M - m0);
+        const float* xp[kTile]{};
+        const float* hp[kTile]{};
+        for (uint32_t i = 0; i < bm; ++i) {
+            xp[i] = x_ptrs[m0 + i];
+            hp[i] = hid_buf + (size_t) i * F_exp;
+        }
+        auto run_tile = [&](auto tag) {
+            constexpr uint32_t B = decltype(tag)::value;
+            for (uint32_t f = 0; f < F_exp; ++f) {
+                float o[B];
+                m5_mxfp4_dot_batch_avx2<B>(up_w + (size_t) f * up_row_bytes, xp, D_lat, o);
+                for (uint32_t i = 0; i < B; ++i) {
+                    hid_buf[(size_t) i * F_exp + f] = m5_clamped_squared_relu(o[i], clamp_scale);
+                }
+            }
+            for (uint32_t d = 0; d < D_lat; ++d) {
+                float o[B];
+                m5_mxfp4_dot_batch_avx2<B>(down_w + (size_t) d * down_row_bytes, hp, F_exp, o);
+                for (uint32_t i = 0; i < B; ++i) {
+                    const float v = weights[m0 + i] * o[i];
+                    float& dst = out_ptrs[m0 + i][d];
+                    dst = accumulate ? (dst + v) : v;
+                }
+            }
+        };
+        if (bm == 4u) run_tile(std::integral_constant<uint32_t, 4u>{});
+        else if (bm == 3u) run_tile(std::integral_constant<uint32_t, 3u>{});
+        else if (bm == 2u) run_tile(std::integral_constant<uint32_t, 2u>{});
+        else run_tile(std::integral_constant<uint32_t, 1u>{});
+    }
+}
+
+/// Runtime-dispatched multi-token batched expert FFN (AVX-512 8-wide tile or AVX2 4-wide tile).
+/// `hid_buf` must hold at least `min(M, 8u) * F_exp` floats.
+inline void m5_mxfp4_expert_ffn_batch(
+    const uint8_t* up_w, size_t up_row_bytes, const uint8_t* down_w, size_t down_row_bytes,
+    const float* const* x_ptrs, const float* weights, float* const* out_ptrs,
+    float* hid_buf, uint32_t M, uint32_t D_lat, uint32_t F_exp,
+    float clamp_scale = kM5DefaultClampScale, bool accumulate = true) noexcept {
+    if (up_w == nullptr || down_w == nullptr || x_ptrs == nullptr || weights == nullptr ||
+        out_ptrs == nullptr || hid_buf == nullptr || M == 0u || D_lat == 0u || F_exp == 0u) {
+        return;
+    }
+    if (up_row_bytes < ds4_mxfp4::mxfp4_row_bytes(D_lat) || down_row_bytes < ds4_mxfp4::mxfp4_row_bytes(F_exp)) return;
+    if (M == 1u) {
+        m5_mxfp4_expert_ffn(up_w, up_row_bytes, down_w, down_row_bytes,
+                            x_ptrs[0], hid_buf, out_ptrs[0], D_lat, F_exp, weights[0], clamp_scale, accumulate);
+        return;
+    }
+    if (cpu_has_avx512_m5()) {
+        m5_mxfp4_expert_ffn_batch_avx512(up_w, up_row_bytes, down_w, down_row_bytes,
+                                         x_ptrs, weights, out_ptrs, hid_buf, M, D_lat, F_exp, clamp_scale, accumulate);
+        return;
+    }
+    m5_mxfp4_expert_ffn_batch_avx2(up_w, up_row_bytes, down_w, down_row_bytes,
+                                   x_ptrs, weights, out_ptrs, hid_buf, M, D_lat, F_exp, clamp_scale, accumulate);
 }
 
 #endif  // !ARCHI_M5_MXFP4_AVX512_TU

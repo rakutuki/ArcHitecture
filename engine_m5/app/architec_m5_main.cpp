@@ -240,6 +240,56 @@ int run_m5_selftest() {
             std::fprintf(stderr, "[m5-selftest] [PASS] GPU Router Top-10 & L1 dispatch (max_werr=%.2e)\n", max_werr);
         }
 
+        // 5. Pure-SYCL Xe2 SLM Tiled GEMM (T=33, N=192, K=256) parity for both Per-Row FP8 & BF16
+        {
+            const uint32_t T = 33u, N = 192u, K = 256u;
+            std::vector<float> X(T * K), Wf(N * K);
+            std::vector<uint16_t> Wb(N * K);
+            for (size_t i = 0; i < X.size(); ++i) X[i] = std::sin((float) i * 0.13f);
+            for (size_t i = 0; i < Wf.size(); ++i) {
+                Wf[i] = std::cos((float) i * 0.09f) * 0.5f;
+                Wb[i] = archi_own::m5_io::f32_to_bf16(Wf[i]);
+            }
+            std::vector<uint8_t> Wfp8(N * K);
+            std::vector<float> Wsc(N);
+            archi_own::m5_io::convert_weight_to_fp8_row_parallel(
+                reinterpret_cast<const uint8_t*>(Wb.data()), archi_own::m5_io::kGgmlTypeBf16,
+                N, K, Wfp8.data(), Wsc.data(), 4);
+
+            std::vector<float> y_bf16_cpu(T * N), y_fp8_cpu(T * N);
+            m5_linear_cpu(reinterpret_cast<const uint8_t*>(Wb.data()), archi_own::m5_io::kGgmlTypeBf16,
+                          (size_t) K * 2u, X.data(), y_bf16_cpu.data(), T, N, K, K, N, false);
+            m5_linear_fp8_row_cpu(Wfp8.data(), Wsc.data(), X.data(), y_fp8_cpu.data(), T, N, K, K, N, false);
+
+            float* d_x = sycl::malloc_device<float>(X.size(), q);
+            uint16_t* d_wb = sycl::malloc_device<uint16_t>(Wb.size(), q);
+            uint8_t* d_w8 = sycl::malloc_device<uint8_t>(Wfp8.size(), q);
+            float* d_sc = sycl::malloc_device<float>(Wsc.size(), q);
+            float* d_y = sycl::malloc_device<float>(T * N, q);
+            q.memcpy(d_x, X.data(), X.size() * sizeof(float));
+            q.memcpy(d_wb, Wb.data(), Wb.size() * sizeof(uint16_t));
+            q.memcpy(d_w8, Wfp8.data(), Wfp8.size());
+            q.memcpy(d_sc, Wsc.data(), Wsc.size() * sizeof(float));
+
+            std::vector<float> y_bf16_gpu(T * N), y_fp8_gpu(T * N);
+            launch_m5_linear(q, d_wb, archi_own::m5_io::kGgmlTypeBf16, d_x, d_y, T, N, K, K, N, false);
+            q.memcpy(y_bf16_gpu.data(), d_y, T * N * sizeof(float)).wait();
+            launch_m5_linear(q, d_w8, archi_own::m5_io::kM5DevTypeFp8Row, d_x, d_y, T, N, K, K, N, false, d_sc);
+            q.memcpy(y_fp8_gpu.data(), d_y, T * N * sizeof(float)).wait();
+            sycl::free(d_x, q); sycl::free(d_wb, q); sycl::free(d_w8, q); sycl::free(d_sc, q); sycl::free(d_y, q);
+
+            float max_b = 0.0f, max_8 = 0.0f;
+            for (size_t i = 0; i < T * N; ++i) {
+                max_b = std::max(max_b, std::fabs(y_bf16_cpu[i] - y_bf16_gpu[i]));
+                max_8 = std::max(max_8, std::fabs(y_fp8_cpu[i] - y_fp8_gpu[i]));
+            }
+            if (max_b > 1e-4f || max_8 > 1e-4f) {
+                std::fprintf(stderr, "[m5-selftest] FAIL Xe2 Tiled GEMM bf16=%.3e fp8=%.3e\n", max_b, max_8);
+                return 1;
+            }
+            std::fprintf(stderr, "[m5-selftest] [PASS] Xe2 SLM Tiled GEMM (BF16=%.2e, FP8=%.2e)\n", max_b, max_8);
+        }
+
         std::fprintf(stderr, "[m5-selftest] ALL PASS\n");
         return 0;
     } catch (const std::exception& ex) {
@@ -504,6 +554,7 @@ int main(int argc, char** argv) {
         else if (a == "--serve") serve = true;
         else if (a == "--model" || a == "-m" || a == "--pack") cfg.model_path = need(i, "--model");
         else if (a == "--max-context" || a == "-c") cfg.max_ctx = (uint32_t) std::max(1, std::atoi(need(i, "--max-context").c_str()));
+        else if (a == "--prefill-chunk") cfg.prefill_chunk = (uint32_t) std::max(1, std::atoi(need(i, "--prefill-chunk").c_str()));
         else if (a == "--batch" || a == "--mtp") { (void) need(i, a.c_str()); }
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need(i, "--l1-slots").c_str());
         else if (a == "--cpu-threads" || a == "-t") cfg.cpu_threads = std::max(1, std::atoi(need(i, "--cpu-threads").c_str()));
@@ -565,6 +616,7 @@ int main(int argc, char** argv) {
                 "architec-m5 (Mistral 5 Nano / NemoChonk-95B-A7B-Preview standalone engine)\n"
                 "  --model <path>         Path to 2-shard BF16-MXFP4 GGUF (shard 1 auto-discovers shard 2)\n"
                 "  --max-context <N>      Max KV context length (default 32768)\n"
+                "  --prefill-chunk <N>    Prefill chunk token size (default 256)\n"
                 "  --l1-slots <N>         Override L1 VRAM MXFP4 expert slots (-1 = auto)\n"
                 "  --trunk-precision <p>  Trunk 2D linear precision: fp8 (default) or bf16\n"
                 "  --vram-min-free-mib N  Target free VRAM headroom in MiB (default 1250)\n"

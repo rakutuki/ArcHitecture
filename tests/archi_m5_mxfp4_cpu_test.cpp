@@ -318,6 +318,60 @@ void test_expert_ffn(bool has512) {
     CHECK(out == base, "expert_ffn guard wrote output");
 }
 
+void test_expert_ffn_batch(bool has512) {
+    const uint32_t D = 256, F = 512;
+    const size_t up_rb = mx::mxfp4_row_bytes(D), dn_rb = mx::mxfp4_row_bytes(F);
+    std::mt19937 rng(20261218);
+    auto up = random_rows(rng, F, D, up_rb, 118, 124);
+    auto dn = random_rows(rng, D, F, dn_rb, 116, 122);
+    const uint32_t Ms[] = {1, 2, 4, 7, 16, 33};
+    const float cs = 16.0f;
+
+    auto run_mode = [&](const char* tag, bool force_avx2) {
+        EnvSaver s1("ARCHI_FORCE_AVX2");
+        if (force_avx2) set_env("ARCHI_FORCE_AVX2", "1");
+        else clear_force_env();
+
+        double worst_rel = 0.0;
+        for (uint32_t M : Ms) {
+            std::vector<std::vector<float>> xs(M), bases(M), refs(M), outs(M);
+            std::vector<float> ws(M);
+            std::vector<const float*> x_ptrs(M);
+            std::vector<float*> o_ptrs(M);
+            std::vector<float> hid_single(F);
+            for (uint32_t m = 0; m < M; ++m) {
+                xs[m] = random_vec(rng, D, 1.0f);
+                bases[m] = random_vec(rng, D, 0.25f);
+                ws[m] = 0.2f + 0.05f * (float) (m % 7u);
+                refs[m] = bases[m];
+                m5::m5_mxfp4_expert_ffn(up.data(), up_rb, dn.data(), dn_rb,
+                                        xs[m].data(), hid_single.data(), refs[m].data(),
+                                        D, F, ws[m], cs, /*accumulate=*/true);
+                outs[m] = bases[m];
+                x_ptrs[m] = xs[m].data();
+                o_ptrs[m] = outs[m].data();
+            }
+            std::vector<float> hid_batch((size_t) std::min(M, 8u) * F, NAN);
+            m5::m5_mxfp4_expert_ffn_batch(up.data(), up_rb, dn.data(), dn_rb,
+                                          x_ptrs.data(), ws.data(), o_ptrs.data(),
+                                          hid_batch.data(), M, D, F, cs, /*accumulate=*/true);
+            for (uint32_t m = 0; m < M; ++m) {
+                double norm = 0.0;
+                for (uint32_t d = 0; d < D; ++d) norm = std::max(norm, (double) std::fabs(refs[m][d]));
+                for (uint32_t d = 0; d < D; ++d) {
+                    const double rel = std::fabs((double) outs[m][d] - (double) refs[m][d]) / std::max(norm, 1e-6);
+                    worst_rel = std::max(worst_rel, rel);
+                }
+            }
+        }
+        std::printf("  expert_ffn_batch %-8s (M=1,2,4,7,16,33) worst rel=%.3g\n", tag, worst_rel);
+        CHECK(worst_rel <= 1e-6, "expert_ffn_batch %s worst_rel=%.3g > 1e-6", tag, worst_rel);
+    };
+
+    run_mode("avx2", true);
+    if (has512) run_mode("avx512", false);
+}
+
 void test_force_avx2(bool has512) {
     EnvSaver s1("ARCHI_FORCE_AVX2"), s2("ARCHI_CPU_FORCE_ISA"), s3("ARCHI_FORCE_CPU_ISA");
     std::mt19937 rng(555);
@@ -368,6 +422,7 @@ int main() {
     test_gemv(has512);
     test_csrelu();
     test_expert_ffn(has512);
+    test_expert_ffn_batch(has512);
     test_force_avx2(has512);
     std::printf("archi_m5_mxfp4_cpu_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

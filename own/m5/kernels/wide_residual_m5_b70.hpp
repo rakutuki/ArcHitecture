@@ -618,6 +618,177 @@ inline void launch_f16_n(sycl::queue& q, const uint16_t* W, const float* X, floa
     });
 }
 
+/// Pure-SYCL Xe2 SLM 2D Tiled GEMM for Prefill (T >= 16): Y[T, N] = X[T, K] @ W[N, K]^T.
+/// Zero external libraries, zero ContractionOff.
+/// Tile: BM=64 (tokens), BN=64 (output rows), BK=32 (K); WG=16x16=256 threads; 4x4 register blocking per thread.
+/// SLM: slm_x[64][33] + slm_w[64][33] = 16.9 KB (+1 stride avoids SLM bank conflicts).
+/// WeightKind: 0 = Per-Row FP8 E4M3FN, 1 = BF16, 2 = F16, 3 = F32.
+template <int WeightKind>
+struct TiledGemmKernel {
+    const void* W;
+    const float* row_scales;  // used only when WeightKind == 0
+    const float* X;
+    float* Y;
+    uint32_t T;
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    int32_t accumulate;
+    sycl::local_accessor<float, 1> slm_x;  // [64 * 33]
+    sycl::local_accessor<float, 1> slm_w;  // [64 * 33]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<2> it) const {
+        constexpr uint32_t BM = 64u;
+        constexpr uint32_t BN = 64u;
+        constexpr uint32_t BK = 32u;
+        constexpr uint32_t SLD = 33u;
+
+        const uint32_t bm = (uint32_t) it.get_group(0) * BM;
+        const uint32_t bn = (uint32_t) it.get_group(1) * BN;
+        const uint32_t ty = (uint32_t) it.get_local_id(0);  // 0..15
+        const uint32_t tx = (uint32_t) it.get_local_id(1);  // 0..15
+        const uint32_t lid = ty * 16u + tx;                 // 0..255
+        auto grp = it.get_group();
+
+        float acc[4][4];
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+
+        // Cooperative load indices: 256 threads load 64x32 = 2048 floats (2 rows x 4 contiguous cols per thread).
+        const uint32_t lr0 = lid >> 3;           // 0..31
+        const uint32_t lc0 = (lid & 7u) << 2;    // 0, 4, 8, ..., 28
+
+        for (uint32_t k0 = 0; k0 < K; k0 += BK) {
+            // Load X tile [bm..bm+63, k0..k0+31]
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                const uint32_t rr = lr0 + half * 32u;
+                const uint32_t gt = bm + rr;
+                float* dst_x = &slm_x[rr * SLD + lc0];
+                if (gt < T) {
+                    const float* gx = X + (size_t) gt * x_stride + k0 + lc0;
+                    if (k0 + lc0 + 3u < K) {
+                        dst_x[0] = gx[0]; dst_x[1] = gx[1]; dst_x[2] = gx[2]; dst_x[3] = gx[3];
+                    } else {
+                        for (uint32_t c = 0; c < 4u; ++c) dst_x[c] = (k0 + lc0 + c < K) ? gx[c] : 0.0f;
+                    }
+                } else {
+                    dst_x[0] = 0.0f; dst_x[1] = 0.0f; dst_x[2] = 0.0f; dst_x[3] = 0.0f;
+                }
+            }
+
+            // Load & dequantize W tile [bn..bn+63, k0..k0+31]
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                const uint32_t rr = lr0 + half * 32u;
+                const uint32_t gn = bn + rr;
+                float* dst_w = &slm_w[rr * SLD + lc0];
+                if (gn < N) {
+                    if constexpr (WeightKind == 0) {
+                        const uint8_t* gw = static_cast<const uint8_t*>(W) + (size_t) gn * K + k0 + lc0;
+                        if (k0 + lc0 + 3u < K) {
+                            const uint32_t p = *reinterpret_cast<const uint32_t*>(gw);
+                            dst_w[0] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) (p & 0xFFu));
+                            dst_w[1] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((p >> 8) & 0xFFu));
+                            dst_w[2] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((p >> 16) & 0xFFu));
+                            dst_w[3] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((p >> 24) & 0xFFu));
+                        } else {
+                            for (uint32_t c = 0; c < 4u; ++c) {
+                                dst_w[c] = (k0 + lc0 + c < K) ? ds4_fp4::fp8_e4m3_to_f32(gw[c]) : 0.0f;
+                            }
+                        }
+                    } else if constexpr (WeightKind == 1) {
+                        const uint16_t* gw = static_cast<const uint16_t*>(W) + (size_t) gn * K + k0 + lc0;
+                        for (uint32_t c = 0; c < 4u; ++c) {
+                            dst_w[c] = (k0 + lc0 + c < K) ? dev_bf16_to_f32(gw[c]) : 0.0f;
+                        }
+                    } else if constexpr (WeightKind == 2) {
+                        const uint16_t* gw = static_cast<const uint16_t*>(W) + (size_t) gn * K + k0 + lc0;
+                        for (uint32_t c = 0; c < 4u; ++c) {
+                            dst_w[c] = (k0 + lc0 + c < K) ? dev_f16_to_f32(gw[c]) : 0.0f;
+                        }
+                    } else {
+                        const float* gw = static_cast<const float*>(W) + (size_t) gn * K + k0 + lc0;
+                        for (uint32_t c = 0; c < 4u; ++c) {
+                            dst_w[c] = (k0 + lc0 + c < K) ? gw[c] : 0.0f;
+                        }
+                    }
+                } else {
+                    dst_w[0] = 0.0f; dst_w[1] = 0.0f; dst_w[2] = 0.0f; dst_w[3] = 0.0f;
+                }
+            }
+
+            sycl::group_barrier(grp);
+
+            for (uint32_t k = 0; k < BK; ++k) {
+                const float vx0 = slm_x[(ty + 0u) * SLD + k];
+                const float vx1 = slm_x[(ty + 16u) * SLD + k];
+                const float vx2 = slm_x[(ty + 32u) * SLD + k];
+                const float vx3 = slm_x[(ty + 48u) * SLD + k];
+                const float vw0 = slm_w[(tx + 0u) * SLD + k];
+                const float vw1 = slm_w[(tx + 16u) * SLD + k];
+                const float vw2 = slm_w[(tx + 32u) * SLD + k];
+                const float vw3 = slm_w[(tx + 48u) * SLD + k];
+
+                acc[0][0] = sycl::fma(vx0, vw0, acc[0][0]);
+                acc[0][1] = sycl::fma(vx0, vw1, acc[0][1]);
+                acc[0][2] = sycl::fma(vx0, vw2, acc[0][2]);
+                acc[0][3] = sycl::fma(vx0, vw3, acc[0][3]);
+
+                acc[1][0] = sycl::fma(vx1, vw0, acc[1][0]);
+                acc[1][1] = sycl::fma(vx1, vw1, acc[1][1]);
+                acc[1][2] = sycl::fma(vx1, vw2, acc[1][2]);
+                acc[1][3] = sycl::fma(vx1, vw3, acc[1][3]);
+
+                acc[2][0] = sycl::fma(vx2, vw0, acc[2][0]);
+                acc[2][1] = sycl::fma(vx2, vw1, acc[2][1]);
+                acc[2][2] = sycl::fma(vx2, vw2, acc[2][2]);
+                acc[2][3] = sycl::fma(vx2, vw3, acc[2][3]);
+
+                acc[3][0] = sycl::fma(vx3, vw0, acc[3][0]);
+                acc[3][1] = sycl::fma(vx3, vw1, acc[3][1]);
+                acc[3][2] = sycl::fma(vx3, vw2, acc[3][2]);
+                acc[3][3] = sycl::fma(vx3, vw3, acc[3][3]);
+            }
+
+            sycl::group_barrier(grp);
+        }
+
+        float sc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        if constexpr (WeightKind == 0) {
+            for (uint32_t j = 0; j < 4u; ++j) {
+                const uint32_t gn = bn + tx + j * 16u;
+                sc[j] = (gn < N) ? row_scales[gn] : 0.0f;
+            }
+        }
+        for (uint32_t i = 0; i < 4u; ++i) {
+            const uint32_t gt = bm + ty + i * 16u;
+            if (gt >= T) continue;
+            float* yr = Y + (size_t) gt * y_stride;
+            for (uint32_t j = 0; j < 4u; ++j) {
+                const uint32_t gn = bn + tx + j * 16u;
+                if (gn >= N) continue;
+                const float val = (WeightKind == 0) ? (acc[i][j] * sc[j]) : acc[i][j];
+                yr[gn] = accumulate ? (yr[gn] + val) : val;
+            }
+        }
+    }
+};
+
+template <int WeightKind>
+inline void launch_tiled_gemm(sycl::queue& q, const void* W, const float* row_scales,
+                              const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
+                              uint32_t xs, uint32_t ys, bool acc) {
+    const size_t gm = ((size_t) (T + 63u) / 64u) * 16u;
+    const size_t gn = ((size_t) (N + 63u) / 64u) * 16u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> slm_x(sycl::range<1>(64u * 33u), h);
+        sycl::local_accessor<float, 1> slm_w(sycl::range<1>(64u * 33u), h);
+        h.parallel_for(sycl::nd_range<2>({gm, gn}, {16u, 16u}),
+                       TiledGemmKernel<WeightKind>{W, row_scales, X, Y, T, N, K, xs, ys, acc ? 1 : 0, slm_x, slm_w});
+    });
+}
+
 }  // namespace detail_m5_wr
 
 inline void launch_m5_init_streams(sycl::queue& q, const float* embd, float* streams, uint32_t T, uint32_t D) {
@@ -696,6 +867,22 @@ inline void launch_m5_linear(sycl::queue& q, const void* W, uint32_t gtype,
                              uint32_t x_stride, uint32_t y_stride, bool accumulate = false,
                              const float* row_scales = nullptr) {
     if (T == 0u || N == 0u || K == 0u) return;
+    // Prefill fast path: Xe2 SLM 64x64x32 Tiled GEMM for T >= 16 (reuses weights 64x per load!)
+    if (T >= 16u && N >= 16u && K >= 32u) {
+        if (gtype == m5_io::kM5DevTypeFp8Row && row_scales != nullptr) {
+            detail_m5_wr::launch_tiled_gemm<0>(q, W, row_scales, X, Y, T, N, K, x_stride, y_stride, accumulate);
+            return;
+        } else if (gtype == m5_io::kGgmlTypeBf16) {
+            detail_m5_wr::launch_tiled_gemm<1>(q, W, nullptr, X, Y, T, N, K, x_stride, y_stride, accumulate);
+            return;
+        } else if (gtype == m5_io::kGgmlTypeF16) {
+            detail_m5_wr::launch_tiled_gemm<2>(q, W, nullptr, X, Y, T, N, K, x_stride, y_stride, accumulate);
+            return;
+        } else {
+            detail_m5_wr::launch_tiled_gemm<3>(q, W, nullptr, X, Y, T, N, K, x_stride, y_stride, accumulate);
+            return;
+        }
+    }
     for (uint32_t t0 = 0; t0 < T;) {
         const uint32_t take = (T - t0 >= 8u) ? 8u : (T - t0);
         const float* xt = X + (size_t) t0 * x_stride;

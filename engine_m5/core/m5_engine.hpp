@@ -198,6 +198,7 @@ inline void m5_vec_add_f32(float* dst, const float* src, size_t n) noexcept {
 struct M5EngineConfig {
     std::string model_path;
     uint32_t max_ctx = 32768u;
+    uint32_t prefill_chunk = 256u;         // Prefill chunk size (default 256, CLI --prefill-chunk)
     int32_t l1_slots = -1;                 // -1 = auto from VRAM budget, >= 0 = explicit cap
     uint64_t wddm_reserve_mib = 1250ull;   // 1,250 MiB WDDM headroom (eviction_guard 1,100 MiB + 150 MiB)
     uint64_t scratch_mib = 256ull;         // ~256 MiB activation scratch
@@ -300,7 +301,7 @@ struct M5GenStats {
 
 class M5Engine {
 public:
-    static constexpr uint32_t kMaxChunkT = 64u;
+    static constexpr uint32_t kMaxChunkT = 256u;
 
     M5Engine() = default;
     ~M5Engine() { shutdown(); }
@@ -318,6 +319,10 @@ public:
         if (cfg_.max_ctx == 0u || cfg_.max_ctx > hp.max_context) {
             cfg_.max_ctx = (std::min)(hp.max_context, 32768u);
         }
+        if (cfg_.prefill_chunk == 0u) cfg_.prefill_chunk = kMaxChunkT;
+        if (cfg_.prefill_chunk > kMaxChunkT) cfg_.prefill_chunk = kMaxChunkT;
+        active_chunk_t_ = (std::min)(cfg_.prefill_chunk, cfg_.max_ctx);
+        if (active_chunk_t_ == 0u) active_chunk_t_ = 1u;
 
         // Create In-Order SYCL GPU queue (falls back to default selector if no GPU).
         try {
@@ -467,6 +472,7 @@ public:
         h_pin_route_w_ = nullptr;
         h_pin_lat_in_ = nullptr;
         h_pin_lat_cold_ = nullptr;
+        h_pin_l1_groups_ = nullptr;
         d_slot_table_ = nullptr;
         dev_layers_.clear();
         gdp_state_ptrs_.clear();
@@ -618,7 +624,7 @@ public:
         }
         uint32_t offset = 0u;
         while (offset < T) {
-            const uint32_t chunk = (std::min)(kMaxChunkT, T - offset);
+            const uint32_t chunk = (std::min)(active_chunk_t_, T - offset);
             const bool is_last_chunk = (offset + chunk == T);
             if (!forward_chunk(tokens + offset, chunk, pos0 + offset, is_last_chunk,
                                is_last_chunk ? &out_logits_last : nullptr,
@@ -751,7 +757,7 @@ public:
         uint32_t done = 0u;
         while (done < delta) {
             if (stop_flag.load(std::memory_order_acquire)) break;
-            const uint32_t take = (std::min)(kMaxChunkT, delta - done);
+            const uint32_t take = (std::min)(active_chunk_t_, delta - done);
             const bool is_last = (done + take == delta);
             if (!forward_chunk(prompt_tokens.data() + pos0 + done, take, pos0 + done, is_last,
                                is_last ? &logits : nullptr, nullptr,
@@ -1217,8 +1223,8 @@ private:
             if (!gdp_state_ptrs_[i] || !gdp_conv_ptrs_[i]) return false;
         }
 
-        // Reusable device scratch buffers sized for kMaxChunkT
-        const uint32_t T = kMaxChunkT;
+        // Reusable device scratch buffers sized for active_chunk_t_ (up to kMaxChunkT=256)
+        const uint32_t T = active_chunk_t_;
         const uint32_t D = hp.n_embd;
         const uint32_t C = hp.gdp_qkv_channels();
         const uint32_t H_gdp = hp.ssm_n_group;
@@ -1260,6 +1266,7 @@ private:
         d_lat_cold_    = alloc_dev<float>((size_t) T * D_lat, err, "d_lat_cold");
         d_lat_norm_    = alloc_dev<float>((size_t) T * D_lat, err, "d_lat_norm");
         d_l1_tasks_    = alloc_dev<M5L1Task>(max_tasks, err, "d_l1_tasks");
+        d_l1_groups_   = alloc_dev<M5L1Group>(max_tasks, err, "d_l1_groups");
         d_route_ids_   = alloc_dev<int32_t>(max_tasks, err, "d_route_ids");
         d_route_w_     = alloc_dev<float>(max_tasks, err, "d_route_w");
         d_l1_beg_      = alloc_dev<uint32_t>(T, err, "d_l1_beg");
@@ -1274,17 +1281,18 @@ private:
             !d_dsa_k_ || !d_dsa_v_ || !d_idx_k_ || !d_idx_qnorm_ || !d_idx_q_ || !d_idx_w_ ||
             !d_idx_scores_ || !d_idx_topk_ || !d_idx_cnt_ || !d_router_log_ ||
             !d_lat_in_ || !d_lat_out_ || !d_lat_cold_ || !d_lat_norm_ ||
-            !d_l1_tasks_ || !d_route_ids_ || !d_route_w_ || !d_l1_beg_ || !d_l1_end_ ||
+            !d_l1_tasks_ || !d_l1_groups_ || !d_route_ids_ || !d_route_w_ || !d_l1_beg_ || !d_l1_end_ ||
             !d_l1_hid_ || !d_l1_tout_ || !d_logits_) {
             return false;
         }
 
-        // Pinned USM host buffers for async zero-stall D2H/H2D cold-MoE handoff (only ~6.2 KB at T=1)
+        // Pinned USM host buffers for async zero-stall D2H/H2D cold-MoE & grouped L1 handoff
         h_pin_route_ids_ = alloc_host_pinned<int32_t>(max_tasks, err, "h_pin_route_ids");
         h_pin_route_w_   = alloc_host_pinned<float>(max_tasks, err, "h_pin_route_w");
         h_pin_lat_in_    = alloc_host_pinned<float>((size_t) T * D_lat, err, "h_pin_lat_in");
         h_pin_lat_cold_  = alloc_host_pinned<float>((size_t) T * D_lat, err, "h_pin_lat_cold");
-        if (!h_pin_route_ids_ || !h_pin_route_w_ || !h_pin_lat_in_ || !h_pin_lat_cold_) {
+        h_pin_l1_groups_ = alloc_host_pinned<M5L1Group>(max_tasks, err, "h_pin_l1_groups");
+        if (!h_pin_route_ids_ || !h_pin_route_w_ || !h_pin_lat_in_ || !h_pin_lat_cold_ || !h_pin_l1_groups_) {
             return false;
         }
 
@@ -1293,10 +1301,19 @@ private:
         h_cold_tasks_.reserve(max_tasks);
         const int nw = (std::max)(1, cfg_.cpu_threads);
         worker_accum_stride_ = ((size_t) T * D_lat + 15u) & ~15u;  // 64B-aligned float stride
-        worker_hid_stride_ = ((size_t) (std::max)(1u, moe_f_exp_) + 15u) & ~15u;
+        // 8-token batch tile scratch per worker for m5_mxfp4_expert_ffn_batch
+        worker_hid_stride_ = ((size_t) 8u * (std::max)(1u, moe_f_exp_) + 15u) & ~15u;
         h_worker_accum_flat_.assign((size_t) nw * worker_accum_stride_, 0.0f);
         h_worker_hid_flat_.assign((size_t) nw * worker_hid_stride_, 0.0f);
-        h_shared_hid_.assign(worker_hid_stride_, 0.0f);
+        h_shared_hid_.assign(((size_t) (std::max)(1u, moe_f_exp_) + 15u) & ~15u, 0.0f);
+        // Pre-allocate CSR bucket scratch for expert_id grouping (T >= 2)
+        h_exp_bucket_cnt_.assign(hp.n_expert, 0u);
+        h_exp_bucket_off_.assign(hp.n_expert + 1u, 0u);
+        h_exp_bucket_cur_.assign(hp.n_expert, 0u);
+        h_exp_bucket_tok_.assign(max_tasks, 0u);
+        h_exp_bucket_task_.assign(max_tasks, 0u);
+        h_exp_bucket_w_.assign(max_tasks, 0.0f);
+        h_cold_bucket_eids_.reserve(hp.n_expert);
         return true;
     }
 
@@ -1444,124 +1461,258 @@ private:
                 launch_m5_linear_t(dl.ffn_down_shexp, d_ffn_hid_, d_shared_out_,
                                    T, D, moe_f_exp_, moe_f_exp_, D, false);
 
-                // GPU L1 Experts: submitted directly from GPU-generated d_l1_tasks_ (zero host sync!)
-                if (d_l1_pool_) {
-                    launch_m5_l1_experts_fixed(*q_, d_l1_pool_, l1_slot_stride_,
-                                               moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
-                                               d_l1_tasks_, T, top_k_layer,
-                                               d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
-                                               D_lat, moe_f_exp_, hp.relu_clamp);
-                } else {
-                    q_->memset(d_lat_out_, 0, (size_t) T * D_lat * sizeof(float));
-                }
-
-                // Wait ONLY on the tiny compact D2H event (while GPU is busy running Attention + Shared + L1!)
-                ev_route.wait();
-
-                h_cold_tasks_.clear();
-                const int32_t* lslots = plan_.slot_table.data() + (size_t) il * hp.n_expert;
-                const bool record_freq = !cfg_.dump_expert_freq_path.empty();
-                for (uint32_t t = 0; t < T; ++t) {
-                    for (uint32_t k = 0; k < top_k_layer; ++k) {
-                        const int32_t eid = h_pin_route_ids_[(size_t) t * top_k_layer + k];
-                        const float w = h_pin_route_w_[(size_t) t * top_k_layer + k];
-                        if (eid < 0) continue;
-                        if (record_freq) {
-                            ++expert_freq_[(size_t) il * hp.n_expert + (uint32_t) eid];
-                            ++total_expert_selections_;
-                        }
-                        if (lslots[eid] >= 0) {
-                            if (out_l1_hits) ++(*out_l1_hits);
-                        } else {
-                            h_cold_tasks_.push_back(ColdTask{t, (uint32_t) eid, w});
-                            if (out_cold_hits) ++(*out_cold_hits);
-                        }
+                // GPU L1 Experts:
+                //   * Decode / small batch (T < 16): submit immediately from GPU-generated d_l1_tasks_ (zero host sync!)
+                //   * Prefill (T >= 16): wait for ev_route (overlapped with Attention + Shared), group L1 tasks by slot
+                //     (up to 8 tokens sharing one MXFP4 weight read!), and launch grouped L1 + CSR-batched CPU cold!
+                const bool use_grouped_prefill = (T >= 16u);
+                if (!use_grouped_prefill) {
+                    if (d_l1_pool_) {
+                        launch_m5_l1_experts_fixed(*q_, d_l1_pool_, l1_slot_stride_,
+                                                   moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
+                                                   d_l1_tasks_, T, top_k_layer,
+                                                   d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
+                                                   D_lat, moe_f_exp_, hp.relu_clamp);
+                    } else {
+                        q_->memset(d_lat_out_, 0, (size_t) T * D_lat * sizeof(float));
                     }
                 }
 
-                // Run CPU AVX-512 cold experts (if any) in parallel with GPU Attention + Shared + L1
-                if (!h_cold_tasks_.empty()) {
-                    const uint32_t f_exp = moe_f_exp_;
-                    const size_t up_rb = moe_up_row_bytes_;
-                    const size_t dn_rb = moe_down_row_bytes_;
-                    const float cscale = hp.relu_clamp;
-                    const uint32_t n_cold = (uint32_t) h_cold_tasks_.size();
-                    const int32_t* cold_slots_layer = cold_slot_table_.data() + (size_t) il * hp.n_expert;
-                    const size_t c_stride = l1_slot_stride_;
-                    const size_t c_dn_off = l1_down_offset_;
-                    const size_t n_tot = (size_t) T * D_lat;
+                // Wait ONLY on the compact D2H event (while GPU is busy running Attention + Shared [+ L1])
+                ev_route.wait();
 
-                    if (T == 1u && n_cold <= 3u && pool_.size() > 1) {
-                        // Row-parallel fast path for high L1-hit Decode (1..3 cold experts):
-                        // engages ALL CPU cores across F_exp / D_lat rows, eliminating single-core bottleneck & reduction!
-                        std::memset(h_pin_lat_cold_, 0, n_tot * sizeof(float));
-                        const int nw = pool_.size();
-                        for (uint32_t ci = 0; ci < n_cold; ++ci) {
-                            const ColdTask ct = h_cold_tasks_[ci];
-                            const int32_t cslot = cold_slots_layer[ct.expert_id];
-                            if (cslot < 0) continue;
-                            const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
-                            const uint8_t* up_w = cbase;
-                            const uint8_t* dn_w = cbase + c_dn_off;
-                            const float* x_in = h_pin_lat_in_;
-                            float* shid = h_shared_hid_.data();
-                            const float wt = ct.weight;
-                            const bool acc = (ci > 0u);
-                            pool_.launch_async_n(nw, [up_w, up_rb, x_in, shid, D_lat, f_exp, cscale](int tid, int nt) {
-                                const uint32_t r0 = (uint32_t) ((uint64_t) tid * f_exp / (uint64_t) nt);
-                                const uint32_t r1 = (uint32_t) ((uint64_t) (tid + 1) * f_exp / (uint64_t) nt);
-                                archi_own::m5_cpu::m5_mxfp4_gemv_rows(up_w, up_rb, x_in, shid, r0, r1, D_lat);
-                                for (uint32_t f = r0; f < r1; ++f) {
-                                    shid[f] = archi_own::m5_cpu::m5_clamped_squared_relu(shid[f], cscale);
-                                }
-                            });
-                            pool_.wait();
-                            pool_.launch_async_n(nw, [this, dn_w, dn_rb, shid, D_lat, f_exp, wt, acc](int tid, int nt) {
-                                const uint32_t d0 = (uint32_t) ((uint64_t) tid * D_lat / (uint64_t) nt);
-                                const uint32_t d1 = (uint32_t) ((uint64_t) (tid + 1) * D_lat / (uint64_t) nt);
-                                float* dst = h_pin_lat_cold_;
-                                if (!acc) {
-                                    archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, dst, d0, d1, f_exp);
-                                    for (uint32_t d = d0; d < d1; ++d) dst[d] *= wt;
-                                } else {
-                                    float* tmp = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
-                                    archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, tmp, d0, d1, f_exp);
-                                    for (uint32_t d = d0; d < d1; ++d) dst[d] += wt * tmp[d];
-                                }
-                            });
-                            pool_.wait();
+                const int32_t* lslots = plan_.slot_table.data() + (size_t) il * hp.n_expert;
+                const bool record_freq = !cfg_.dump_expert_freq_path.empty();
+                const uint32_t n_exp = hp.n_expert;
+
+                if (T >= 2u) {
+                    // Build CSR buckets by expert_id (0..n_expert-1) in O(T * top_k + n_expert) time (~15 us at T=256!)
+                    std::memset(h_exp_bucket_cnt_.data(), 0, (size_t) n_exp * sizeof(uint32_t));
+                    for (uint32_t t = 0; t < T; ++t) {
+                        for (uint32_t k = 0; k < top_k_layer; ++k) {
+                            const int32_t eid = h_pin_route_ids_[(size_t) t * top_k_layer + k];
+                            if (eid < 0 || (uint32_t) eid >= n_exp) continue;
+                            ++h_exp_bucket_cnt_[(uint32_t) eid];
+                            if (record_freq) {
+                                ++expert_freq_[(size_t) il * n_exp + (uint32_t) eid];
+                                ++total_expert_selections_;
+                            }
+                            if (lslots[eid] >= 0) {
+                                if (out_l1_hits) ++(*out_l1_hits);
+                            } else {
+                                if (out_cold_hits) ++(*out_cold_hits);
+                            }
                         }
-                    } else {
-                        const int active_w = (std::min)(pool_.size(), (int) n_cold);
-                        pool_.launch_async_n(active_w, [this, cold_slots_layer, c_stride, c_dn_off, n_cold, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int nt) {
+                    }
+                    uint32_t running = 0u;
+                    for (uint32_t e = 0; e < n_exp; ++e) {
+                        h_exp_bucket_off_[e] = running;
+                        h_exp_bucket_cur_[e] = running;
+                        running += h_exp_bucket_cnt_[e];
+                    }
+                    h_exp_bucket_off_[n_exp] = running;
+                    for (uint32_t t = 0; t < T; ++t) {
+                        for (uint32_t k = 0; k < top_k_layer; ++k) {
+                            const size_t ti = (size_t) t * top_k_layer + k;
+                            const int32_t eid = h_pin_route_ids_[ti];
+                            if (eid < 0 || (uint32_t) eid >= n_exp) continue;
+                            const uint32_t dst_p = h_exp_bucket_cur_[(uint32_t) eid]++;
+                            h_exp_bucket_tok_[dst_p] = t;
+                            h_exp_bucket_task_[dst_p] = (uint32_t) ti;
+                            h_exp_bucket_w_[dst_p] = h_pin_route_w_[ti];
+                        }
+                    }
+
+                    // For Prefill (T >= 16), pack L1 buckets into M5L1Group (<= 8 tokens per group) & submit to GPU NOW
+                    if (use_grouped_prefill) {
+                        uint32_t n_groups = 0u;
+                        if (d_l1_pool_) {
+                            for (uint32_t e = 0; e < n_exp; ++e) {
+                                const int32_t slot = lslots[e];
+                                if (slot < 0) continue;
+                                const uint32_t beg = h_exp_bucket_off_[e];
+                                const uint32_t end = h_exp_bucket_off_[e + 1u];
+                                for (uint32_t p = beg; p < end; p += 8u) {
+                                    M5L1Group& g = h_pin_l1_groups_[n_groups++];
+                                    g.l1_slot = (uint32_t) slot;
+                                    const uint32_t cnt = (end - p >= 8u) ? 8u : (end - p);
+                                    g.count = cnt;
+                                    for (uint32_t c = 0; c < cnt; ++c) {
+                                        g.tok_idx[c] = h_exp_bucket_tok_[p + c];
+                                        g.task_idx[c] = h_exp_bucket_task_[p + c];
+                                        g.weight[c] = h_exp_bucket_w_[p + c];
+                                    }
+                                }
+                            }
+                        }
+                        if (n_groups > 0u) {
+                            q_->memcpy(d_l1_groups_, h_pin_l1_groups_, (size_t) n_groups * sizeof(M5L1Group));
+                        }
+                        launch_m5_l1_experts_grouped(*q_, d_l1_pool_, l1_slot_stride_,
+                                                     moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
+                                                     d_l1_groups_, n_groups,
+                                                     d_l1_tasks_, T, top_k_layer,
+                                                     d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
+                                                     D_lat, moe_f_exp_, hp.relu_clamp);
+                    }
+
+                    // Collect active Cold expert buckets and execute via batched AVX-512/AVX2 FFN (1 weight stream/expert!)
+                    h_cold_bucket_eids_.clear();
+                    for (uint32_t e = 0; e < n_exp; ++e) {
+                        if (lslots[e] < 0 && h_exp_bucket_cnt_[e] > 0u) {
+                            h_cold_bucket_eids_.push_back(e);
+                        }
+                    }
+                    if (!h_cold_bucket_eids_.empty()) {
+                        const uint32_t f_exp = moe_f_exp_;
+                        const size_t up_rb = moe_up_row_bytes_;
+                        const size_t dn_rb = moe_down_row_bytes_;
+                        const float cscale = hp.relu_clamp;
+                        const uint32_t n_buckets = (uint32_t) h_cold_bucket_eids_.size();
+                        const int32_t* cold_slots_layer = cold_slot_table_.data() + (size_t) il * n_exp;
+                        const size_t c_stride = l1_slot_stride_;
+                        const size_t c_dn_off = l1_down_offset_;
+                        const size_t n_tot = (size_t) T * D_lat;
+                        const int active_w = (std::min)(pool_.size(), (int) n_buckets);
+                        std::atomic<uint32_t> next_b{0u};
+
+                        pool_.launch_async_n(active_w, [this, &next_b, cold_slots_layer, c_stride, c_dn_off, n_buckets, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int /*nt*/) {
                             float* local_out = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
                             std::memset(local_out, 0, n_tot * sizeof(float));
                             float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
-                            for (uint32_t idx = (uint32_t) tid; idx < n_cold; idx += (uint32_t) nt) {
-                                const ColdTask ct = h_cold_tasks_[idx];
-                                const int32_t cslot = cold_slots_layer[ct.expert_id];
+                            const float* xp_buf[kMaxChunkT];
+                            float* op_buf[kMaxChunkT];
+                            for (;;) {
+                                const uint32_t bi = next_b.fetch_add(1u, std::memory_order_relaxed);
+                                if (bi >= n_buckets) break;
+                                const uint32_t eid = h_cold_bucket_eids_[bi];
+                                const int32_t cslot = cold_slots_layer[eid];
                                 if (cslot < 0) continue;
+                                const uint32_t beg = h_exp_bucket_off_[eid];
+                                const uint32_t end = h_exp_bucket_off_[eid + 1u];
+                                const uint32_t M_e = end - beg;
+                                for (uint32_t m = 0; m < M_e; ++m) {
+                                    const uint32_t tok = h_exp_bucket_tok_[beg + m];
+                                    xp_buf[m] = h_pin_lat_in_ + (size_t) tok * D_lat;
+                                    op_buf[m] = local_out + (size_t) tok * D_lat;
+                                }
                                 const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
-                                archi_own::m5_cpu::m5_mxfp4_expert_ffn(
+                                archi_own::m5_cpu::m5_mxfp4_expert_ffn_batch(
                                     cbase, up_rb,
                                     cbase + c_dn_off, dn_rb,
-                                    h_pin_lat_in_ + (size_t) ct.tok_idx * D_lat,
-                                    hid, local_out + (size_t) ct.tok_idx * D_lat,
-                                    D_lat, f_exp, ct.weight, cscale, /*accumulate=*/true);
+                                    xp_buf, h_exp_bucket_w_.data() + beg, op_buf,
+                                    hid, M_e, D_lat, f_exp, cscale, /*accumulate=*/true);
                             }
                         });
                         pool_.wait();
-                        // Vectorized reduction into Pinned USM h_pin_lat_cold_
                         std::memcpy(h_pin_lat_cold_, h_worker_accum_flat_.data(), n_tot * sizeof(float));
                         for (int wi = 1; wi < active_w; ++wi) {
                             m5_vec_add_f32(h_pin_lat_cold_,
                                            h_worker_accum_flat_.data() + (size_t) wi * worker_accum_stride_,
                                            n_tot);
                         }
+                        q_->memcpy(d_lat_cold_, h_pin_lat_cold_, n_tot * sizeof(float));
+                        launch_m5_add(*q_, d_lat_out_, d_lat_cold_, (uint32_t) n_tot);
+                    }
+                } else {
+                    // T == 1 Decode fast path (zero bucket overhead + row-parallel for 1..3 cold experts)
+                    h_cold_tasks_.clear();
+                    for (uint32_t k = 0; k < top_k_layer; ++k) {
+                        const int32_t eid = h_pin_route_ids_[k];
+                        const float w = h_pin_route_w_[k];
+                        if (eid < 0) continue;
+                        if (record_freq) {
+                            ++expert_freq_[(size_t) il * n_exp + (uint32_t) eid];
+                            ++total_expert_selections_;
+                        }
+                        if (lslots[eid] >= 0) {
+                            if (out_l1_hits) ++(*out_l1_hits);
+                        } else {
+                            h_cold_tasks_.push_back(ColdTask{0u, (uint32_t) eid, w});
+                            if (out_cold_hits) ++(*out_cold_hits);
+                        }
                     }
 
-                    q_->memcpy(d_lat_cold_, h_pin_lat_cold_, n_tot * sizeof(float));
-                    launch_m5_add(*q_, d_lat_out_, d_lat_cold_, (uint32_t) n_tot);
+                    if (!h_cold_tasks_.empty()) {
+                        const uint32_t f_exp = moe_f_exp_;
+                        const size_t up_rb = moe_up_row_bytes_;
+                        const size_t dn_rb = moe_down_row_bytes_;
+                        const float cscale = hp.relu_clamp;
+                        const uint32_t n_cold = (uint32_t) h_cold_tasks_.size();
+                        const int32_t* cold_slots_layer = cold_slot_table_.data() + (size_t) il * n_exp;
+                        const size_t c_stride = l1_slot_stride_;
+                        const size_t c_dn_off = l1_down_offset_;
+                        const size_t n_tot = (size_t) D_lat;
+
+                        if (n_cold <= 3u && pool_.size() > 1) {
+                            std::memset(h_pin_lat_cold_, 0, n_tot * sizeof(float));
+                            const int nw = pool_.size();
+                            for (uint32_t ci = 0; ci < n_cold; ++ci) {
+                                const ColdTask ct = h_cold_tasks_[ci];
+                                const int32_t cslot = cold_slots_layer[ct.expert_id];
+                                if (cslot < 0) continue;
+                                const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
+                                const uint8_t* up_w = cbase;
+                                const uint8_t* dn_w = cbase + c_dn_off;
+                                const float* x_in = h_pin_lat_in_;
+                                float* shid = h_shared_hid_.data();
+                                const float wt = ct.weight;
+                                const bool acc = (ci > 0u);
+                                pool_.launch_async_n(nw, [up_w, up_rb, x_in, shid, D_lat, f_exp, cscale](int tid, int nt) {
+                                    const uint32_t r0 = (uint32_t) ((uint64_t) tid * f_exp / (uint64_t) nt);
+                                    const uint32_t r1 = (uint32_t) ((uint64_t) (tid + 1) * f_exp / (uint64_t) nt);
+                                    archi_own::m5_cpu::m5_mxfp4_gemv_rows(up_w, up_rb, x_in, shid, r0, r1, D_lat);
+                                    for (uint32_t f = r0; f < r1; ++f) {
+                                        shid[f] = archi_own::m5_cpu::m5_clamped_squared_relu(shid[f], cscale);
+                                    }
+                                });
+                                pool_.wait();
+                                pool_.launch_async_n(nw, [this, dn_w, dn_rb, shid, D_lat, f_exp, wt, acc](int tid, int nt) {
+                                    const uint32_t d0 = (uint32_t) ((uint64_t) tid * D_lat / (uint64_t) nt);
+                                    const uint32_t d1 = (uint32_t) ((uint64_t) (tid + 1) * D_lat / (uint64_t) nt);
+                                    float* dst = h_pin_lat_cold_;
+                                    if (!acc) {
+                                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, dst, d0, d1, f_exp);
+                                        for (uint32_t d = d0; d < d1; ++d) dst[d] *= wt;
+                                    } else {
+                                        float* tmp = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
+                                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, tmp, d0, d1, f_exp);
+                                        for (uint32_t d = d0; d < d1; ++d) dst[d] += wt * tmp[d];
+                                    }
+                                });
+                                pool_.wait();
+                            }
+                        } else {
+                            const int active_w = (std::min)(pool_.size(), (int) n_cold);
+                            pool_.launch_async_n(active_w, [this, cold_slots_layer, c_stride, c_dn_off, n_cold, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int nt) {
+                                float* local_out = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
+                                std::memset(local_out, 0, n_tot * sizeof(float));
+                                float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
+                                for (uint32_t idx = (uint32_t) tid; idx < n_cold; idx += (uint32_t) nt) {
+                                    const ColdTask ct = h_cold_tasks_[idx];
+                                    const int32_t cslot = cold_slots_layer[ct.expert_id];
+                                    if (cslot < 0) continue;
+                                    const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
+                                    archi_own::m5_cpu::m5_mxfp4_expert_ffn(
+                                        cbase, up_rb,
+                                        cbase + c_dn_off, dn_rb,
+                                        h_pin_lat_in_,
+                                        hid, local_out,
+                                        D_lat, f_exp, ct.weight, cscale, /*accumulate=*/true);
+                                }
+                            });
+                            pool_.wait();
+                            std::memcpy(h_pin_lat_cold_, h_worker_accum_flat_.data(), n_tot * sizeof(float));
+                            for (int wi = 1; wi < active_w; ++wi) {
+                                m5_vec_add_f32(h_pin_lat_cold_,
+                                               h_worker_accum_flat_.data() + (size_t) wi * worker_accum_stride_,
+                                               n_tot);
+                            }
+                        }
+
+                        q_->memcpy(d_lat_cold_, h_pin_lat_cold_, n_tot * sizeof(float));
+                        launch_m5_add(*q_, d_lat_out_, d_lat_cold_, (uint32_t) n_tot);
+                    }
                 }
 
                 // Routed RMSNorm -> latent_up -> + shared_out -> hc_ffn_write
@@ -1749,17 +1900,20 @@ private:
     int32_t *d_idx_topk_ = nullptr, *d_idx_cnt_ = nullptr;
     float *d_router_log_ = nullptr, *d_lat_in_ = nullptr, *d_lat_out_ = nullptr, *d_lat_cold_ = nullptr, *d_lat_norm_ = nullptr;
     M5L1Task* d_l1_tasks_ = nullptr;
+    M5L1Group* d_l1_groups_ = nullptr;
     int32_t* d_route_ids_ = nullptr;
     float* d_route_w_ = nullptr;
     uint32_t *d_l1_beg_ = nullptr, *d_l1_end_ = nullptr;
     float *d_l1_hid_ = nullptr, *d_l1_tout_ = nullptr, *d_logits_ = nullptr;
 
-    // Host scratch (Pinned USM + fixed 64B-aligned pools) & async CPU pool
+    // Host scratch (Pinned USM + fixed 64B-aligned pools + CSR buckets) & async CPU pool
+    uint32_t active_chunk_t_ = kMaxChunkT;
     M5CpuPool pool_;
     int32_t* h_pin_route_ids_ = nullptr;
     float* h_pin_route_w_ = nullptr;
     float* h_pin_lat_in_ = nullptr;
     float* h_pin_lat_cold_ = nullptr;
+    M5L1Group* h_pin_l1_groups_ = nullptr;
     std::vector<float> h_embd_;
     std::vector<ColdTask> h_cold_tasks_;
     size_t worker_accum_stride_ = 0u;
@@ -1767,6 +1921,9 @@ private:
     std::vector<float> h_worker_accum_flat_;
     std::vector<float> h_worker_hid_flat_;
     std::vector<float> h_shared_hid_;
+    std::vector<uint32_t> h_exp_bucket_cnt_, h_exp_bucket_off_, h_exp_bucket_cur_;
+    std::vector<uint32_t> h_exp_bucket_tok_, h_exp_bucket_task_, h_cold_bucket_eids_;
+    std::vector<float> h_exp_bucket_w_;
 
     // Sequence state & TurnCheckpoints
     uint32_t cur_pos_ = 0u;
