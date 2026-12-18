@@ -483,7 +483,11 @@ public:
             SIZE_T NumberOfBytes;
         };
         static_assert(sizeof(M5WinMemRange) == 2u * sizeof(void*), "WIN32_MEMORY_RANGE_ENTRY ABI mismatch");
+#if defined(_M_X64) || defined(__x86_64__)
+        using PfnPrefetchVirtualMemory = BOOL(*)(HANDLE, ULONG_PTR, M5WinMemRange*, ULONG);
+#else
         using PfnPrefetchVirtualMemory = BOOL(WINAPI*)(HANDLE, ULONG_PTR, M5WinMemRange*, ULONG);
+#endif
 
         HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
         if (!hK32) return false;
