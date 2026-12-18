@@ -596,6 +596,15 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Default to Level Zero Immediate Command Lists for zero-batch-delay GPU/CPU overlap (unless explicitly overridden).
+#if defined(_WIN32)
+    if (!std::getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS")) {
+        _putenv_s("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "1");
+    }
+    if (!std::getenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS")) {
+        _putenv_s("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", "1");
+    }
+#endif
     bool selftest = false;
     bool serve = false;
     std::string bench_decode_file;

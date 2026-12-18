@@ -515,8 +515,88 @@ struct F16GemvKernel {
     }
 };
 
-/// Xe2 SIMD16 Per-Row Scaled FP8 E4M3FN GEMV: Y[NC, N] = X[NC, K] @ (W_fp8[N, K] * row_scales[N])^T.
-/// Uses coalesced uint32 (4x FP8 bytes) loads when K % 64 == 0 (true for all NemoChonk 2D linear layers).
+/// Xe2 SIMD16 Per-Row Scaled FP8 E4M3FN GEMV with 1 KB SLM LUT (ZERO branches in inner loop!).
+/// NC==1 uses 4-row-per-subgroup register reuse of X for peak GDDR6 bandwidth on B70.
+struct Fp8RowGemvT1_4RowKernel {
+    const uint8_t* W;         // [N, K] FP8 E4M3FN
+    const float* row_scales;  // [N] FP32
+    const float* X;           // [K]
+    float* Y;                 // [N]
+    uint32_t N;
+    uint32_t K;
+    int32_t accumulate;
+    sycl::local_accessor<float, 1> fp8_lut;  // [256] (1 KB SLM)
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        if (lid < 256u) fp8_lut[lid] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) lid);
+        sycl::group_barrier(it.get_group());
+
+        auto sg = it.get_sub_group();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t r0 = (uint32_t) (it.get_global_id(0) / 16u) * 4u;
+        if (r0 >= N) return;
+
+        const uint32_t nr = (N - r0 >= 4u) ? 4u : (N - r0);
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        if ((K & 63u) == 0u && nr == 4u) {
+            const uint32_t* w0 = reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 0u) * K);
+            const uint32_t* w1 = reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 1u) * K);
+            const uint32_t* w2 = reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 2u) * K);
+            const uint32_t* w3 = reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 3u) * K);
+            const uint32_t k_quads = K >> 2;
+            for (uint32_t kq = lane; kq < k_quads; kq += 16u) {
+                const uint32_t k0 = kq << 2;
+                const float x0 = X[k0 + 0u], x1 = X[k0 + 1u], x2 = X[k0 + 2u], x3 = X[k0 + 3u];
+                const uint32_t p0 = w0[kq];
+                const uint32_t p1 = w1[kq];
+                const uint32_t p2 = w2[kq];
+                const uint32_t p3 = w3[kq];
+                acc0 = sycl::fma(fp8_lut[p0 & 0xFFu], x0, acc0);
+                acc0 = sycl::fma(fp8_lut[(p0 >> 8) & 0xFFu], x1, acc0);
+                acc0 = sycl::fma(fp8_lut[(p0 >> 16) & 0xFFu], x2, acc0);
+                acc0 = sycl::fma(fp8_lut[p0 >> 24], x3, acc0);
+
+                acc1 = sycl::fma(fp8_lut[p1 & 0xFFu], x0, acc1);
+                acc1 = sycl::fma(fp8_lut[(p1 >> 8) & 0xFFu], x1, acc1);
+                acc1 = sycl::fma(fp8_lut[(p1 >> 16) & 0xFFu], x2, acc1);
+                acc1 = sycl::fma(fp8_lut[p1 >> 24], x3, acc1);
+
+                acc2 = sycl::fma(fp8_lut[p2 & 0xFFu], x0, acc2);
+                acc2 = sycl::fma(fp8_lut[(p2 >> 8) & 0xFFu], x1, acc2);
+                acc2 = sycl::fma(fp8_lut[(p2 >> 16) & 0xFFu], x2, acc2);
+                acc2 = sycl::fma(fp8_lut[p2 >> 24], x3, acc2);
+
+                acc3 = sycl::fma(fp8_lut[p3 & 0xFFu], x0, acc3);
+                acc3 = sycl::fma(fp8_lut[(p3 >> 8) & 0xFFu], x1, acc3);
+                acc3 = sycl::fma(fp8_lut[(p3 >> 16) & 0xFFu], x2, acc3);
+                acc3 = sycl::fma(fp8_lut[p3 >> 24], x3, acc3);
+            }
+            const float s0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>()) * row_scales[r0 + 0u];
+            const float s1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>()) * row_scales[r0 + 1u];
+            const float s2 = sycl::reduce_over_group(sg, acc2, sycl::plus<float>()) * row_scales[r0 + 2u];
+            const float s3 = sycl::reduce_over_group(sg, acc3, sycl::plus<float>()) * row_scales[r0 + 3u];
+            if (lane == 0u) {
+                Y[r0 + 0u] = accumulate ? (Y[r0 + 0u] + s0) : s0;
+                Y[r0 + 1u] = accumulate ? (Y[r0 + 1u] + s1) : s1;
+                Y[r0 + 2u] = accumulate ? (Y[r0 + 2u] + s2) : s2;
+                Y[r0 + 3u] = accumulate ? (Y[r0 + 3u] + s3) : s3;
+            }
+            return;
+        }
+
+        for (uint32_t dr = 0; dr < nr; ++dr) {
+            const uint8_t* row = W + (size_t) (r0 + dr) * K;
+            float a = 0.0f;
+            for (uint32_t k = lane; k < K; k += 16u) a = sycl::fma(fp8_lut[row[k]], X[k], a);
+            const float s = sycl::reduce_over_group(sg, a, sycl::plus<float>()) * row_scales[r0 + dr];
+            if (lane == 0u) Y[r0 + dr] = accumulate ? (Y[r0 + dr] + s) : s;
+        }
+    }
+};
+
 template <int NC>
 struct Fp8RowGemvKernel {
     const uint8_t* W;         // [N, K] FP8 E4M3FN
@@ -528,9 +608,14 @@ struct Fp8RowGemvKernel {
     uint32_t x_stride;
     uint32_t y_stride;
     int32_t accumulate;
+    sycl::local_accessor<float, 1> fp8_lut;  // [256] (1 KB SLM)
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        if (lid < 256u) fp8_lut[lid] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) lid);
+        sycl::group_barrier(it.get_group());
+
         auto sg = it.get_sub_group();
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();
         const uint32_t r = (uint32_t) (it.get_global_id(0) / 16u);
@@ -545,10 +630,10 @@ struct Fp8RowGemvKernel {
             const uint32_t k_quads = K >> 2;
             for (uint32_t kq = lane; kq < k_quads; kq += 16u) {
                 const uint32_t packed = row4[kq];
-                const float w0 = ds4_fp4::fp8_e4m3_to_f32((uint8_t) (packed & 0xFFu));
-                const float w1 = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((packed >> 8) & 0xFFu));
-                const float w2 = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((packed >> 16) & 0xFFu));
-                const float w3 = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((packed >> 24) & 0xFFu));
+                const float w0 = fp8_lut[packed & 0xFFu];
+                const float w1 = fp8_lut[(packed >> 8) & 0xFFu];
+                const float w2 = fp8_lut[(packed >> 16) & 0xFFu];
+                const float w3 = fp8_lut[packed >> 24];
                 const uint32_t k0 = kq << 2;
                 for (int c = 0; c < NC; ++c) {
                     const float* xc = X + (size_t) c * x_stride + k0;
@@ -560,7 +645,7 @@ struct Fp8RowGemvKernel {
             }
         } else {
             for (uint32_t k = lane; k < K; k += 16u) {
-                const float wv = ds4_fp4::fp8_e4m3_to_f32(row[k]);
+                const float wv = fp8_lut[row[k]];
                 for (int c = 0; c < NC; ++c) {
                     acc[c] = sycl::fma(wv, X[(size_t) c * x_stride + k], acc[c]);
                 }
@@ -581,10 +666,21 @@ template <int NC>
 inline void launch_fp8_row_n(sycl::queue& q, const uint8_t* W, const float* row_scales, const float* X, float* Y,
                              uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) {
     constexpr size_t wg = 256u;
+    if constexpr (NC == 1) {
+        const size_t n_groups4 = ((size_t) N + 3u) / 4u;
+        const size_t gs = (n_groups4 * 16u + wg - 1u) / wg * wg;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> fp8_lut(sycl::range<1>(256u), h);
+            h.parallel_for(sycl::nd_range<1>(gs, wg),
+                           Fp8RowGemvT1_4RowKernel{W, row_scales, X, Y, N, K, acc ? 1 : 0, fp8_lut});
+        });
+        return;
+    }
     const size_t gs = ((size_t) N * 16u + wg - 1u) / wg * wg;
     q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> fp8_lut(sycl::range<1>(256u), h);
         h.parallel_for(sycl::nd_range<1>(gs, wg),
-                       Fp8RowGemvKernel<NC>{W, row_scales, X, Y, N, K, xs, ys, acc ? 1 : 0});
+                       Fp8RowGemvKernel<NC>{W, row_scales, X, Y, N, K, xs, ys, acc ? 1 : 0, fp8_lut});
     });
 }
 
@@ -635,8 +731,9 @@ struct TiledGemmKernel {
     uint32_t x_stride;
     uint32_t y_stride;
     int32_t accumulate;
-    sycl::local_accessor<float, 1> slm_x;  // [64 * 33]
-    sycl::local_accessor<float, 1> slm_w;  // [64 * 33]
+    sycl::local_accessor<float, 1> slm_x;    // [64 * 33]
+    sycl::local_accessor<float, 1> slm_w;    // [64 * 33]
+    sycl::local_accessor<float, 1> fp8_lut;  // [256] (used when WeightKind == 0, 1 KB SLM)
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<2> it) const {
@@ -651,6 +748,11 @@ struct TiledGemmKernel {
         const uint32_t tx = (uint32_t) it.get_local_id(1);  // 0..15
         const uint32_t lid = ty * 16u + tx;                 // 0..255
         auto grp = it.get_group();
+
+        if constexpr (WeightKind == 0) {
+            fp8_lut[lid] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) lid);
+            sycl::group_barrier(grp);
+        }
 
         float acc[4][4];
         for (int i = 0; i < 4; ++i)
@@ -688,13 +790,13 @@ struct TiledGemmKernel {
                         const uint8_t* gw = static_cast<const uint8_t*>(W) + (size_t) gn * K + k0 + lc0;
                         if (k0 + lc0 + 3u < K) {
                             const uint32_t p = *reinterpret_cast<const uint32_t*>(gw);
-                            dst_w[0] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) (p & 0xFFu));
-                            dst_w[1] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((p >> 8) & 0xFFu));
-                            dst_w[2] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((p >> 16) & 0xFFu));
-                            dst_w[3] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) ((p >> 24) & 0xFFu));
+                            dst_w[0] = fp8_lut[p & 0xFFu];
+                            dst_w[1] = fp8_lut[(p >> 8) & 0xFFu];
+                            dst_w[2] = fp8_lut[(p >> 16) & 0xFFu];
+                            dst_w[3] = fp8_lut[p >> 24];
                         } else {
                             for (uint32_t c = 0; c < 4u; ++c) {
-                                dst_w[c] = (k0 + lc0 + c < K) ? ds4_fp4::fp8_e4m3_to_f32(gw[c]) : 0.0f;
+                                dst_w[c] = (k0 + lc0 + c < K) ? fp8_lut[gw[c]] : 0.0f;
                             }
                         }
                     } else if constexpr (WeightKind == 1) {
@@ -784,8 +886,9 @@ inline void launch_tiled_gemm(sycl::queue& q, const void* W, const float* row_sc
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> slm_x(sycl::range<1>(64u * 33u), h);
         sycl::local_accessor<float, 1> slm_w(sycl::range<1>(64u * 33u), h);
+        sycl::local_accessor<float, 1> fp8_lut(sycl::range<1>(WeightKind == 0 ? 256u : 1u), h);
         h.parallel_for(sycl::nd_range<2>({gm, gn}, {16u, 16u}),
-                       TiledGemmKernel<WeightKind>{W, row_scales, X, Y, T, N, K, xs, ys, acc ? 1 : 0, slm_x, slm_w});
+                       TiledGemmKernel<WeightKind>{W, row_scales, X, Y, T, N, K, xs, ys, acc ? 1 : 0, slm_x, slm_w, fp8_lut});
     });
 }
 

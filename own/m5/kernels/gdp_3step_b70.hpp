@@ -232,11 +232,53 @@ struct GdpDecayBetaKernel {
     }
 };
 
-/// Xe2 GDP 3-Householder recurrence kernel.
-/// 1 work-group of `D_v` work-items (or up to 64, 1 work-item per `(hd, j)`).
-/// Each work-group processes one head `hd`, sharing L2-normalized `q` and `k_u` in SLM (only 2 * D_qk floats = 1 KB).
+/// Pre-pass: fully parallel in-place L2 normalization of q [T, H, D_qk] and k_u [T, R, H, D_qk] inside `mixed`.
+/// Eliminates ALL 12 work-group barriers per token from the recurrence loop!
+struct GdpL2NormPreKernel {
+    float* mixed;   // [T, C]
+    uint32_t T;
+    uint32_t H;
+    uint32_t D_qk;
+    uint32_t R;
+    uint32_t C;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t vec_id = (uint32_t) (it.get_global_id(0) / 16u);
+        const uint32_t vecs_per_tok = H * (1u + R);
+        if (vec_id >= T * vecs_per_tok) return;
+
+        const uint32_t t = vec_id / vecs_per_tok;
+        const uint32_t vh = vec_id % vecs_per_tok;  // 0..H-1: q; H..(1+R)*H-1: k_0..k_{R-1}
+        float* v = mixed + (size_t) t * C + (size_t) vh * D_qk;
+
+        constexpr float kL2Eps = 1e-6f;
+        float vals[8];
+        const uint32_t n_el = (D_qk + 15u) / 16u;  // exact 8 for D_qk=128
+        float sq = 0.0f;
+        for (uint32_t c = 0; c < n_el; ++c) {
+            const uint32_t i = lane + c * 16u;
+            const float x = (i < D_qk) ? v[i] : 0.0f;
+            vals[c] = x;
+            sq = sycl::fma(x, x, sq);
+        }
+        const float tot = sycl::reduce_over_group(sg, sq, sycl::plus<float>());
+        const float inv = sycl::rsqrt(tot + kL2Eps);
+        for (uint32_t c = 0; c < n_el; ++c) {
+            const uint32_t i = lane + c * 16u;
+            if (i < D_qk) v[i] = vals[c] * inv;
+        }
+    }
+};
+
+/// Zero-barrier, zero-register-spill Xe2 GDP 3-Householder recurrence kernel!
+///   * 1 SIMD16 sub-group per (hd, j) state column (H * D_v = 1,536 sub-groups = 24,576 threads -> full B70 saturation!).
+///   * Each lane holds only D_qk / 16 = 8 state floats in registers (ZERO VRAM register spill!).
+///   * ZERO work-group barriers inside the T loop (uses 1-cycle hardware subgroup reductions only!).
 struct Gdp3StepRecurrenceKernel {
-    const float* mixed;    // [T, C]
+    const float* mixed;    // [T, C] (q and k_u already L2-normalized by GdpL2NormPreKernel)
     const float* g_in;     // [T, H]
     const float* beta_in;  // [T, H*R]
     float* state;          // [H, D_qk, D_v]
@@ -246,59 +288,29 @@ struct Gdp3StepRecurrenceKernel {
     uint32_t D_qk;
     uint32_t D_v;
     uint32_t R;
-    sycl::local_accessor<float, 1> q_slm;   // [D_qk]
-    sycl::local_accessor<float, 1> k_slm;   // [D_qk]
-    sycl::local_accessor<float, 1> r_slm;   // [8] for norm reduction
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
-        const uint32_t hd = (uint32_t) it.get_group(0);
-        if (hd >= H) return;
-        const uint32_t j = (uint32_t) it.get_local_id(0);
-        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // >= D_v, multiple of 16
-        auto grp = it.get_group();
         auto sg = it.get_sub_group();
-        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();
-        const uint32_t nsg = lsz / 16u;
+        const uint32_t col_id = (uint32_t) (it.get_global_id(0) / 16u);
+        if (col_id >= H * D_v) return;
 
+        const uint32_t hd = col_id / D_v;
+        const uint32_t j = col_id % D_v;
         const uint32_t C = H * (D_qk + R * (D_qk + D_v));
         const uint32_t off_k = H * D_qk;
         const uint32_t off_v = H * D_qk * (1u + R);
         const float q_scale = sycl::rsqrt((float) D_qk);
-        constexpr float kL2Eps = 1e-6f;
+        const uint32_t n_el = (D_qk + 15u) / 16u;  // <= 8 (exact 8 for D_qk=128)
 
-        // Load state column S[hd, 0..D_qk-1, j] into registers (at most 128 floats)
+        // Load state column S[hd, lane + c*16, j] into 8 registers per lane (zero register spill!)
         float* S_head = state + (size_t) hd * D_qk * D_v;
-        float s[kM5GdpMaxDqk];
-        if (j < D_v) {
-            for (uint32_t i = 0; i < D_qk; ++i) {
-                s[i] = S_head[(size_t) i * D_v + j];
-            }
+        float s[8];
+        for (uint32_t c = 0; c < n_el; ++c) {
+            const uint32_t i = lane + c * 16u;
+            s[c] = (i < D_qk) ? S_head[(size_t) i * D_v + j] : 0.0f;
         }
-
-        auto load_l2norm = [&](const float* src, const sycl::local_accessor<float, 1>& dst) {
-            float sq = 0.0f;
-            for (uint32_t i = j; i < D_qk; i += lsz) {
-                const float v = src[i];
-                dst[i] = v;
-                sq = sycl::fma(v, v, sq);
-            }
-            sq = sycl::reduce_over_group(sg, sq, sycl::plus<float>());
-            if (lane == 0u) r_slm[sg_id] = sq;
-            sycl::group_barrier(grp);
-            if (j == 0u) {
-                float tot = 0.0f;
-                for (uint32_t k = 0; k < nsg; ++k) tot += r_slm[k];
-                r_slm[0] = sycl::rsqrt(tot + kL2Eps);
-            }
-            sycl::group_barrier(grp);
-            const float inv = r_slm[0];
-            for (uint32_t i = j; i < D_qk; i += lsz) {
-                dst[i] *= inv;
-            }
-            sycl::group_barrier(grp);
-        };
 
         for (uint32_t t = 0; t < T; ++t) {
             const float* row = mixed + (size_t) t * C;
@@ -306,41 +318,41 @@ struct Gdp3StepRecurrenceKernel {
 
             for (uint32_t u = 0; u < R; ++u) {
                 const float* kr = row + off_k + ((size_t) u * H + hd) * D_qk;
-                load_l2norm(kr, k_slm);
+                const float vj = row[off_v + ((size_t) u * H + hd) * D_v + j];
+                const float g_eff = (u == 0u) ? g_decay : 1.0f;
+                const float bu = beta_in[(size_t) t * H * R + u * H + hd];
 
-                if (j < D_v) {
-                    const float vj = row[off_v + ((size_t) u * H + hd) * D_v + j];
-                    const float g_eff = (u == 0u) ? g_decay : 1.0f;
-                    const float bu = beta_in[(size_t) t * H * R + u * H + hd];
-                    float kv = 0.0f;
-                    for (uint32_t i = 0; i < D_qk; ++i) {
-                        kv = sycl::fma(s[i], k_slm[i], kv);
-                    }
-                    const float delta = (vj - g_eff * kv) * bu;
-                    for (uint32_t i = 0; i < D_qk; ++i) {
-                        s[i] = sycl::fma(g_eff, s[i], k_slm[i] * delta);
-                    }
+                float kv_part = 0.0f;
+                float kv_reg[8];
+                for (uint32_t c = 0; c < n_el; ++c) {
+                    const uint32_t i = lane + c * 16u;
+                    const float ku = (i < D_qk) ? kr[i] : 0.0f;
+                    kv_reg[c] = ku;
+                    kv_part = sycl::fma(s[c], ku, kv_part);
                 }
-                sycl::group_barrier(grp);
+                const float kv = sycl::reduce_over_group(sg, kv_part, sycl::plus<float>());
+                const float delta = (vj - g_eff * kv) * bu;
+                for (uint32_t c = 0; c < n_el; ++c) {
+                    s[c] = sycl::fma(g_eff, s[c], kv_reg[c] * delta);
+                }
             }
 
             // Readout ONLY after final substep u = R - 1
             const float* qr = row + (size_t) hd * D_qk;
-            load_l2norm(qr, q_slm);
-            if (j < D_v) {
-                float acc = 0.0f;
-                for (uint32_t i = 0; i < D_qk; ++i) {
-                    acc = sycl::fma(s[i], q_slm[i], acc);
-                }
+            float acc_part = 0.0f;
+            for (uint32_t c = 0; c < n_el; ++c) {
+                const uint32_t i = lane + c * 16u;
+                if (i < D_qk) acc_part = sycl::fma(s[c], qr[i], acc_part);
+            }
+            const float acc = sycl::reduce_over_group(sg, acc_part, sycl::plus<float>());
+            if (lane == 0u) {
                 out_o[((size_t) t * H + hd) * D_v + j] = acc * q_scale;
             }
-            sycl::group_barrier(grp);
         }
 
-        if (j < D_v) {
-            for (uint32_t i = 0; i < D_qk; ++i) {
-                S_head[(size_t) i * D_v + j] = s[i];
-            }
+        for (uint32_t c = 0; c < n_el; ++c) {
+            const uint32_t i = lane + c * 16u;
+            if (i < D_qk) S_head[(size_t) i * D_v + j] = s[c];
         }
     }
 };
@@ -422,18 +434,22 @@ inline void launch_m5_gdp_decay_beta(sycl::queue& q, const float* alpha_in, cons
     });
 }
 
-inline void launch_m5_gdp_3step_recurrence(sycl::queue& q, const float* mixed, const float* g_in,
+inline void launch_m5_gdp_3step_recurrence(sycl::queue& q, float* mixed, const float* g_in,
                                            const float* beta_in, float* state, float* out_o,
                                            uint32_t T, uint32_t H, uint32_t D_qk, uint32_t D_v, uint32_t R) {
     if (T == 0u || H == 0u || D_qk == 0u || D_v == 0u) return;
-    const size_t wg = ((size_t) D_v + 15u) / 16u * 16u;  // 64 for production D_v=64; 16 for tiny tests
+    constexpr size_t wg = 256u;
+    const uint32_t C = H * (D_qk + R * (D_qk + D_v));
+    const size_t n_vecs = (size_t) T * H * (1u + R);
+    const size_t gs_norm = ((n_vecs * 16u + wg - 1u) / wg) * wg;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> q_slm(sycl::range<1>(D_qk), h);
-        sycl::local_accessor<float, 1> k_slm(sycl::range<1>(D_qk), h);
-        sycl::local_accessor<float, 1> r_slm(sycl::range<1>(8u), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) H * wg, wg),
-                       detail_m5_gdp::Gdp3StepRecurrenceKernel{
-                           mixed, g_in, beta_in, state, out_o, T, H, D_qk, D_v, R, q_slm, k_slm, r_slm});
+        h.parallel_for(sycl::nd_range<1>(gs_norm, wg),
+                       detail_m5_gdp::GdpL2NormPreKernel{mixed, T, H, D_qk, R, C});
+    });
+    const size_t gs_rec = (((size_t) H * D_v * 16u + wg - 1u) / wg) * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs_rec, wg),
+                       detail_m5_gdp::Gdp3StepRecurrenceKernel{mixed, g_in, beta_in, state, out_o, T, H, D_qk, D_v, R});
     });
 }
 

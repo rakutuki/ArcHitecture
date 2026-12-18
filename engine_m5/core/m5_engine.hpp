@@ -479,10 +479,8 @@ public:
         gdp_state_ptrs_.clear();
         gdp_conv_ptrs_.clear();
         d_l1_pool_ = nullptr;
-        h_embd_ram_.clear();
-        h_embd_ram_.shrink_to_fit();
-        h_cold_pool_.clear();
-        h_cold_pool_.shrink_to_fit();
+        h_embd_ram_.reset();
+        h_cold_pool_.reset();
         cold_slot_table_.clear();
         turn_checkpoints_.clear();
         model_.clear();
@@ -880,19 +878,42 @@ private:
         return p;
     }
 
-    float* upload_f32_tensor(const M5TensorView& tv, std::string& err) {
-        std::vector<float> tmp;
+    struct TrunkUploadCtx {
+        std::vector<std::vector<float>> f32_keepalive;
+        struct Fp8Slot {
+            std::vector<uint8_t> fp8;
+            std::vector<float> scales;
+            sycl::event ev;
+            bool active = false;
+        };
+        Fp8Slot fp8_slots[2]{};
+        int cur_slot = 0;
+
+        void wait_all() {
+            for (int i = 0; i < 2; ++i) {
+                if (fp8_slots[i].active) {
+                    fp8_slots[i].ev.wait();
+                    fp8_slots[i].active = false;
+                }
+            }
+        }
+    };
+
+    float* upload_f32_tensor(const M5TensorView& tv, std::string& err, TrunkUploadCtx& ctx) {
+        ctx.f32_keepalive.emplace_back();
+        auto& tmp = ctx.f32_keepalive.back();
         if (!tensor_to_f32_vec(tv.data, tv.gtype, (size_t) tv.numel(), tmp)) {
             err = "M5Engine: cannot convert tensor to F32: " + tv.name;
             return nullptr;
         }
         float* d = alloc_dev<float>(tmp.size(), err, tv.name.c_str());
         if (!d) return nullptr;
-        q_->memcpy(d, tmp.data(), tmp.size() * sizeof(float)).wait();
+        q_->memcpy(d, tmp.data(), tmp.size() * sizeof(float));
         return d;
     }
 
-    bool upload_weight_tensor(const M5TensorView& tv, M5DeviceTensor& out, std::string& err, bool allow_fp8 = false) {
+    bool upload_weight_tensor(const M5TensorView& tv, M5DeviceTensor& out, std::string& err,
+                              TrunkUploadCtx& ctx, bool allow_fp8 = false) {
         if (!tv.valid()) {
             err = "M5Engine: invalid weight tensor: " + tv.name;
             return false;
@@ -903,9 +924,15 @@ private:
                             (tv.gtype == kGgmlTypeBf16 || tv.gtype == kGgmlTypeF16 || tv.gtype == kGgmlTypeF32);
         if (do_fp8) {
             const size_t n_elems = (size_t) N * K;
-            std::vector<uint8_t> h_fp8(n_elems);
-            std::vector<float> h_scales(N);
-            if (!convert_weight_to_fp8_row_parallel(tv.data, tv.gtype, N, K, h_fp8.data(), h_scales.data(),
+            auto& slot = ctx.fp8_slots[ctx.cur_slot];
+            ctx.cur_slot ^= 1;
+            if (slot.active) {
+                slot.ev.wait();
+                slot.active = false;
+            }
+            if (slot.fp8.size() < n_elems) slot.fp8.resize(n_elems);
+            if (slot.scales.size() < N) slot.scales.resize(N);
+            if (!convert_weight_to_fp8_row_parallel(tv.data, tv.gtype, N, K, slot.fp8.data(), slot.scales.data(),
                                                     (std::max)(1, cfg_.cpu_threads))) {
                 err = "M5Engine: FP8 quantization failed: " + tv.name;
                 return false;
@@ -914,8 +941,9 @@ private:
             if (!d_w) return false;
             float* d_sc = alloc_dev<float>(N, err, (tv.name + ".fp8_scale").c_str());
             if (!d_sc) return false;
-            q_->memcpy(d_w, h_fp8.data(), n_elems);
-            q_->memcpy(d_sc, h_scales.data(), (size_t) N * sizeof(float)).wait();
+            q_->memcpy(d_w, slot.fp8.data(), n_elems);
+            slot.ev = q_->memcpy(d_sc, slot.scales.data(), (size_t) N * sizeof(float));
+            slot.active = true;
             out.ptr = d_w;
             out.row_scales = d_sc;
             out.gtype = kM5DevTypeFp8Row;
@@ -925,7 +953,8 @@ private:
         }
         void* d = alloc_dev<uint8_t>(tv.nbytes, err, tv.name.c_str());
         if (!d) return false;
-        q_->memcpy(d, tv.data, tv.nbytes).wait();
+        // tv.data resides in persistent mmap until model_.release_mappings() -> async memcpy with zero per-tensor wait!
+        q_->memcpy(d, tv.data, tv.nbytes);
         out.ptr = d;
         out.row_scales = nullptr;
         out.gtype = tv.gtype;
@@ -942,11 +971,14 @@ private:
 
     bool upload_trunk_weights(std::string& err) {
         const auto& hp = model_.hparams();
-        d_output_norm_ = upload_f32_tensor(model_.output_norm(), err);
+        TrunkUploadCtx ctx{};
+        ctx.f32_keepalive.reserve((size_t) hp.n_layer * 14u + 4u);
+
+        d_output_norm_ = upload_f32_tensor(model_.output_norm(), err, ctx);
         if (!d_output_norm_) return false;
-        d_hc_head_read_ = upload_f32_tensor(model_.hc_head_read(), err);
+        d_hc_head_read_ = upload_f32_tensor(model_.hc_head_read(), err, ctx);
         if (!d_hc_head_read_) return false;
-        if (!upload_weight_tensor(model_.output(), d_output_, err, cfg_.trunk_fp8_output)) return false;
+        if (!upload_weight_tensor(model_.output(), d_output_, err, ctx, cfg_.trunk_fp8_output)) return false;
 
         dev_layers_.resize(hp.n_layer);
         int32_t dsa_cnt = 0, gdp_cnt = 0;
@@ -955,75 +987,75 @@ private:
             const auto& src = model_.layer(il);
             auto& dst = dev_layers_[il];
             dst.kind = src.kind;
-            dst.hc_attn_read  = upload_f32_tensor(src.hc_attn_read, err);
-            dst.hc_attn_write = upload_f32_tensor(src.hc_attn_write, err);
-            dst.hc_attn_mix   = upload_f32_tensor(src.hc_attn_mix, err);
-            dst.attn_norm     = upload_f32_tensor(src.attn_norm, err);
+            dst.hc_attn_read  = upload_f32_tensor(src.hc_attn_read, err, ctx);
+            dst.hc_attn_write = upload_f32_tensor(src.hc_attn_write, err, ctx);
+            dst.hc_attn_mix   = upload_f32_tensor(src.hc_attn_mix, err, ctx);
+            dst.attn_norm     = upload_f32_tensor(src.attn_norm, err, ctx);
             if (!dst.hc_attn_read || !dst.hc_attn_write || !dst.hc_attn_mix || !dst.attn_norm) return false;
 
-            if (!upload_weight_tensor(src.wq, dst.wq, err, true) ||
-                !upload_weight_tensor(src.wk, dst.wk, err, true) ||
-                !upload_weight_tensor(src.wv, dst.wv, err, true) ||
-                !upload_weight_tensor(src.wo, dst.wo, err, true)) {
+            if (!upload_weight_tensor(src.wq, dst.wq, err, ctx, true) ||
+                !upload_weight_tensor(src.wk, dst.wk, err, ctx, true) ||
+                !upload_weight_tensor(src.wv, dst.wv, err, ctx, true) ||
+                !upload_weight_tensor(src.wo, dst.wo, err, ctx, true)) {
                 return false;
             }
 
             if (src.kind != M5BlockKind::DsaMoe) {
                 dst.gdp_idx = gdp_cnt++;
                 // wg is FP8-eligible; ssm_alpha & ssm_beta are small sensitivity projections kept in BF16/FP32.
-                if (!upload_weight_tensor(src.wg, dst.wg, err, true) ||
-                    !upload_weight_tensor(src.ssm_alpha, dst.ssm_alpha, err, false) ||
-                    !upload_weight_tensor(src.ssm_beta, dst.ssm_beta, err, false)) {
+                if (!upload_weight_tensor(src.wg, dst.wg, err, ctx, true) ||
+                    !upload_weight_tensor(src.ssm_alpha, dst.ssm_alpha, err, ctx, false) ||
+                    !upload_weight_tensor(src.ssm_beta, dst.ssm_beta, err, ctx, false)) {
                     return false;
                 }
-                dst.ssm_conv1d = upload_f32_tensor(src.ssm_conv1d, err);
-                dst.ssm_a      = upload_f32_tensor(src.ssm_a, err);
-                dst.ssm_dt_b   = upload_f32_tensor(src.ssm_dt_b, err);
-                dst.ssm_norm   = upload_f32_tensor(src.ssm_norm, err);
+                dst.ssm_conv1d = upload_f32_tensor(src.ssm_conv1d, err, ctx);
+                dst.ssm_a      = upload_f32_tensor(src.ssm_a, err, ctx);
+                dst.ssm_dt_b   = upload_f32_tensor(src.ssm_dt_b, err, ctx);
+                dst.ssm_norm   = upload_f32_tensor(src.ssm_norm, err, ctx);
                 dst.ssm_norm_len = (uint32_t) src.ssm_norm.numel();
                 if (!dst.ssm_conv1d || !dst.ssm_a || !dst.ssm_dt_b || !dst.ssm_norm) return false;
             } else {
                 dst.dsa_idx = dsa_cnt++;
-                dst.idx_q_norm   = upload_f32_tensor(src.idx_q_norm, err);
-                dst.idx_q_norm_b = upload_f32_tensor(src.idx_q_norm_b, err);
-                dst.idx_k_norm   = upload_f32_tensor(src.idx_k_norm, err);
-                dst.idx_k_norm_b = upload_f32_tensor(src.idx_k_norm_b, err);
+                dst.idx_q_norm   = upload_f32_tensor(src.idx_q_norm, err, ctx);
+                dst.idx_q_norm_b = upload_f32_tensor(src.idx_q_norm_b, err, ctx);
+                dst.idx_k_norm   = upload_f32_tensor(src.idx_k_norm, err, ctx);
+                dst.idx_k_norm_b = upload_f32_tensor(src.idx_k_norm_b, err, ctx);
                 if (!dst.idx_q_norm || !dst.idx_q_norm_b || !dst.idx_k_norm || !dst.idx_k_norm_b) return false;
                 // idx_attn_q_b & idx_attn_k are FP8-eligible; idx_proj MUST remain BF16/FP32.
-                if (!upload_weight_tensor(src.idx_attn_q_b, dst.idx_attn_q_b, err, true) ||
-                    !upload_weight_tensor(src.idx_attn_k, dst.idx_attn_k, err, true) ||
-                    !upload_weight_tensor(src.idx_proj, dst.idx_proj, err, false)) {
+                if (!upload_weight_tensor(src.idx_attn_q_b, dst.idx_attn_q_b, err, ctx, true) ||
+                    !upload_weight_tensor(src.idx_attn_k, dst.idx_attn_k, err, ctx, true) ||
+                    !upload_weight_tensor(src.idx_proj, dst.idx_proj, err, ctx, false)) {
                     return false;
                 }
             }
 
             if (src.kind == M5BlockKind::GdpOnly) continue;
 
-            dst.ffn_norm     = upload_f32_tensor(src.ffn_norm, err);
-            dst.hc_ffn_read  = upload_f32_tensor(src.hc_ffn_read, err);
-            dst.hc_ffn_write = upload_f32_tensor(src.hc_ffn_write, err);
-            dst.hc_ffn_mix   = upload_f32_tensor(src.hc_ffn_mix, err);
+            dst.ffn_norm     = upload_f32_tensor(src.ffn_norm, err, ctx);
+            dst.hc_ffn_read  = upload_f32_tensor(src.hc_ffn_read, err, ctx);
+            dst.hc_ffn_write = upload_f32_tensor(src.hc_ffn_write, err, ctx);
+            dst.hc_ffn_mix   = upload_f32_tensor(src.hc_ffn_mix, err, ctx);
             if (!dst.ffn_norm || !dst.hc_ffn_read || !dst.hc_ffn_write || !dst.hc_ffn_mix) return false;
 
             if (src.kind == M5BlockKind::GdpDense) {
-                if (!upload_weight_tensor(src.ffn_up, dst.ffn_up, err, true) ||
-                    !upload_weight_tensor(src.ffn_down, dst.ffn_down, err, true)) {
+                if (!upload_weight_tensor(src.ffn_up, dst.ffn_up, err, ctx, true) ||
+                    !upload_weight_tensor(src.ffn_down, dst.ffn_down, err, ctx, true)) {
                     return false;
                 }
             } else {
-                dst.hc_moe_read      = upload_f32_tensor(src.hc_moe_read, err);
-                dst.ffn_pre_exp_norm = upload_f32_tensor(src.ffn_pre_exp_norm, err);
-                dst.ffn_exp_probs_b  = upload_f32_tensor(src.ffn_exp_probs_b, err);
-                dst.ffn_routed_norm  = upload_f32_tensor(src.ffn_routed_norm, err);
+                dst.hc_moe_read      = upload_f32_tensor(src.hc_moe_read, err, ctx);
+                dst.ffn_pre_exp_norm = upload_f32_tensor(src.ffn_pre_exp_norm, err, ctx);
+                dst.ffn_exp_probs_b  = upload_f32_tensor(src.ffn_exp_probs_b, err, ctx);
+                dst.ffn_routed_norm  = upload_f32_tensor(src.ffn_routed_norm, err, ctx);
                 if (!dst.hc_moe_read || !dst.ffn_pre_exp_norm || !dst.ffn_exp_probs_b || !dst.ffn_routed_norm) {
                     return false;
                 }
                 // ffn_gate_inp (Router) MUST remain BF16/FP32; latent_down/up & shared_expert are FP8-eligible.
-                if (!upload_weight_tensor(src.ffn_gate_inp, dst.ffn_gate_inp, err, false) ||
-                    !upload_weight_tensor(src.ffn_latent_down, dst.ffn_latent_down, err, true) ||
-                    !upload_weight_tensor(src.ffn_latent_up, dst.ffn_latent_up, err, true) ||
-                    !upload_weight_tensor(src.ffn_up_shexp, dst.ffn_up_shexp, err, true) ||
-                    !upload_weight_tensor(src.ffn_down_shexp, dst.ffn_down_shexp, err, true)) {
+                if (!upload_weight_tensor(src.ffn_gate_inp, dst.ffn_gate_inp, err, ctx, false) ||
+                    !upload_weight_tensor(src.ffn_latent_down, dst.ffn_latent_down, err, ctx, true) ||
+                    !upload_weight_tensor(src.ffn_latent_up, dst.ffn_latent_up, err, ctx, true) ||
+                    !upload_weight_tensor(src.ffn_up_shexp, dst.ffn_up_shexp, err, ctx, true) ||
+                    !upload_weight_tensor(src.ffn_down_shexp, dst.ffn_down_shexp, err, ctx, true)) {
                     return false;
                 }
                 // Record MoE expert dimensions & byte strides
@@ -1038,6 +1070,7 @@ private:
                 }
             }
         }
+        ctx.wait_all();
         q_->wait();
         return true;
     }
@@ -1054,148 +1087,183 @@ private:
             if (!d_l1_pool_) return false;
         }
 
-        try {
-            h_embd_ram_.resize(te.nbytes);
-            const int load_nt = (std::min)((std::max)(1, cfg_.cpu_threads), 16);
-            if (te.nbytes > 0u) {
-                if (te.nbytes >= (4ull << 20) && load_nt > 1) {
+        // Uninitialized VirtualAlloc-backed buffers avoid ~25 s single-thread zero-fill on 20+ GiB Windows heaps!
+        h_embd_ram_.reset();
+        if (te.nbytes > 0u) {
+            h_embd_ram_.reset(new (std::nothrow) uint8_t[te.nbytes]);
+            if (!h_embd_ram_) {
+                err = "M5Engine: Host RAM OOM allocating token_embd (" + std::to_string(te.nbytes) + " B)";
+                return false;
+            }
+        }
+        const int load_nt = (std::min)((std::max)(1, cfg_.cpu_threads), 16);
+        if (te.nbytes > 0u) {
+            if (te.nbytes >= (4ull << 20) && load_nt > 1) {
+                std::vector<std::thread> ths;
+                ths.reserve((size_t) load_nt);
+                for (int t = 0; t < load_nt; ++t) {
+                    const size_t b0 = (size_t) ((uint64_t) t * te.nbytes / (uint64_t) load_nt);
+                    const size_t b1 = (size_t) ((uint64_t) (t + 1) * te.nbytes / (uint64_t) load_nt);
+                    ths.emplace_back([&, b0, b1]() {
+                        std::memcpy(h_embd_ram_.get() + b0, te.data + b0, b1 - b0);
+                    });
+                }
+                for (auto& th : ths) th.join();
+            } else {
+                std::memcpy(h_embd_ram_.get(), te.data, te.nbytes);
+            }
+        }
+
+        cold_slot_table_.assign((size_t) hp.n_layer * hp.n_expert, -1);
+        uint32_t n_cold = 0u;
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            const auto kind = hp.block_kind[il];
+            if (kind != M5BlockKind::GdpMoe && kind != M5BlockKind::DsaMoe) continue;
+            for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                if (plan_.slot_table[(size_t) il * hp.n_expert + e] < 0) {
+                    cold_slot_table_[(size_t) il * hp.n_expert + e] = (int32_t) n_cold++;
+                }
+            }
+        }
+        h_cold_pool_.reset();
+        if (n_cold > 0u && l1_slot_stride_ > 0u) {
+            const size_t cold_bytes = (size_t) n_cold * l1_slot_stride_;
+            h_cold_pool_.reset(new (std::nothrow) uint8_t[cold_bytes]);
+            if (!h_cold_pool_) {
+                err = "M5Engine: Host RAM OOM allocating cold MXFP4 pool (" + std::to_string(cold_bytes) + " B)";
+                return false;
+            }
+        }
+
+        // Double-buffered pinned staging + parallel AoS->SoA packing for L1 experts (contiguous slots -> 1 bulk DMA!)
+        // Cold experts stay in native AoS format in h_cold_pool_ for Zen 5 AVX-512 / AVX2 CPU kernels.
+        const size_t kStageSlots = 96u;
+        uint8_t* pinned_stage[2] = {nullptr, nullptr};
+        std::unique_ptr<uint8_t[]> fallback_stage[2];
+        uint8_t* stage_buf[2] = {nullptr, nullptr};
+        sycl::event stage_ev[2];
+        bool stage_active[2] = {false, false};
+        int cur_stage = 0;
+
+        if (d_l1_pool_ && l1_slot_stride_ > 0u) {
+            const size_t sb = kStageSlots * l1_slot_stride_;
+            for (int b = 0; b < 2; ++b) {
+                pinned_stage[b] = sycl::malloc_host<uint8_t>(sb, *q_);
+                if (pinned_stage[b]) {
+                    stage_buf[b] = pinned_stage[b];
+                } else {
+                    fallback_stage[b].reset(new (std::nothrow) uint8_t[sb]);
+                    if (!fallback_stage[b]) {
+                        for (int k = 0; k < 2; ++k) if (pinned_stage[k]) sycl::free(pinned_stage[k], *q_);
+                        err = "M5Engine: Host RAM OOM allocating L1 staging buffer";
+                        return false;
+                    }
+                    stage_buf[b] = fallback_stage[b].get();
+                }
+            }
+        }
+
+        const uint32_t d_lat = hp.moe_latent_size;
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            const auto kind = hp.block_kind[il];
+            if (kind != M5BlockKind::GdpMoe && kind != M5BlockKind::DsaMoe) continue;
+            const auto& l = model_.layer(il);
+
+            // Collect L1 (already canonicalized to contiguous slot IDs by m5_vram_planner!) and Cold lists
+            std::vector<std::pair<uint32_t, int32_t>> l1_list;
+            std::vector<std::pair<uint32_t, int32_t>> cold_list;
+            l1_list.reserve(hp.n_expert);
+            cold_list.reserve(hp.n_expert);
+            for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                const int32_t l1s = plan_.slot_table[(size_t) il * hp.n_expert + e];
+                if (l1s >= 0 && d_l1_pool_) {
+                    l1_list.push_back({e, l1s});
+                } else {
+                    const int32_t cs = cold_slot_table_[(size_t) il * hp.n_expert + e];
+                    if (cs >= 0) cold_list.push_back({e, cs});
+                }
+            }
+
+            // Double-buffered L1 AoS->SoA pack + async bulk DMA (overlaps NVMe/SoA pack with PCIe DMA!)
+            for (size_t base = 0; base < l1_list.size(); base += kStageSlots) {
+                const size_t cnt = (std::min)(kStageSlots, l1_list.size() - base);
+                const int sb_idx = cur_stage;
+                cur_stage ^= 1;
+                if (stage_active[sb_idx]) {
+                    stage_ev[sb_idx].wait();
+                    stage_active[sb_idx] = false;
+                }
+                uint8_t* sbuf = stage_buf[sb_idx];
+                const int nt = (std::min)(load_nt, (int) cnt);
+                if (nt > 1) {
                     std::vector<std::thread> ths;
-                    ths.reserve((size_t) load_nt);
-                    for (int t = 0; t < load_nt; ++t) {
-                        const size_t b0 = (size_t) ((uint64_t) t * te.nbytes / (uint64_t) load_nt);
-                        const size_t b1 = (size_t) ((uint64_t) (t + 1) * te.nbytes / (uint64_t) load_nt);
-                        ths.emplace_back([&, b0, b1]() {
-                            std::memcpy(h_embd_ram_.data() + b0, te.data + b0, b1 - b0);
+                    ths.reserve((size_t) nt);
+                    for (int t = 0; t < nt; ++t) {
+                        ths.emplace_back([&, t, nt, base, cnt, sbuf]() {
+                            for (size_t j = (size_t) t; j < cnt; j += (size_t) nt) {
+                                const uint32_t e = l1_list[base + j].first;
+                                uint8_t* dst = sbuf + j * l1_slot_stride_;
+                                m5_mxfp4_pack_aos_to_soa(l.expert_up_ptr(e), moe_up_row_bytes_, dst, moe_f_exp_, d_lat);
+                                m5_mxfp4_pack_aos_to_soa(l.expert_down_ptr(e), moe_down_row_bytes_, dst + l1_down_offset_, d_lat, moe_f_exp_);
+                            }
                         });
                     }
                     for (auto& th : ths) th.join();
                 } else {
-                    std::memcpy(h_embd_ram_.data(), te.data, te.nbytes);
+                    for (size_t j = 0; j < cnt; ++j) {
+                        const uint32_t e = l1_list[base + j].first;
+                        uint8_t* dst = sbuf + j * l1_slot_stride_;
+                        m5_mxfp4_pack_aos_to_soa(l.expert_up_ptr(e), moe_up_row_bytes_, dst, moe_f_exp_, d_lat);
+                        m5_mxfp4_pack_aos_to_soa(l.expert_down_ptr(e), moe_down_row_bytes_, dst + l1_down_offset_, d_lat, moe_f_exp_);
+                    }
                 }
+                size_t j = 0;
+                sycl::event last_ev;
+                while (j < cnt) {
+                    size_t run = 1;
+                    const int32_t s0 = l1_list[base + j].second;
+                    while (j + run < cnt && l1_list[base + j + run].second == s0 + (int32_t) run) {
+                        ++run;
+                    }
+                    last_ev = q_->memcpy(d_l1_pool_ + (size_t) s0 * l1_slot_stride_,
+                                         sbuf + j * l1_slot_stride_,
+                                         run * l1_slot_stride_);
+                    j += run;
+                }
+                stage_ev[sb_idx] = last_ev;
+                stage_active[sb_idx] = true;
             }
 
-            cold_slot_table_.assign((size_t) hp.n_layer * hp.n_expert, -1);
-            uint32_t n_cold = 0u;
-            for (uint32_t il = 0; il < hp.n_layer; ++il) {
-                const auto kind = hp.block_kind[il];
-                if (kind != M5BlockKind::GdpMoe && kind != M5BlockKind::DsaMoe) continue;
-                for (uint32_t e = 0; e < hp.n_expert; ++e) {
-                    if (plan_.slot_table[(size_t) il * hp.n_expert + e] < 0) {
-                        cold_slot_table_[(size_t) il * hp.n_expert + e] = (int32_t) n_cold++;
+            // Parallel copy cold experts into Host RAM arena (runs overlapped with last L1 DMA!)
+            if (!cold_list.empty()) {
+                const int nt = (std::min)(load_nt, (int) cold_list.size());
+                if (nt > 1) {
+                    std::vector<std::thread> ths;
+                    ths.reserve((size_t) nt);
+                    for (int t = 0; t < nt; ++t) {
+                        ths.emplace_back([&, t, nt]() {
+                            for (size_t idx = (size_t) t; idx < cold_list.size(); idx += (size_t) nt) {
+                                const uint32_t e = cold_list[idx].first;
+                                const int32_t cs = cold_list[idx].second;
+                                uint8_t* dst = h_cold_pool_.get() + (size_t) cs * l1_slot_stride_;
+                                std::memcpy(dst, l.expert_up_ptr(e), moe_up_exp_bytes_);
+                                std::memcpy(dst + l1_down_offset_, l.expert_down_ptr(e), moe_down_exp_bytes_);
+                            }
+                        });
+                    }
+                    for (auto& th : ths) th.join();
+                } else {
+                    for (const auto& pr : cold_list) {
+                        uint8_t* dst = h_cold_pool_.get() + (size_t) pr.second * l1_slot_stride_;
+                        std::memcpy(dst, l.expert_up_ptr(pr.first), moe_up_exp_bytes_);
+                        std::memcpy(dst + l1_down_offset_, l.expert_down_ptr(pr.first), moe_down_exp_bytes_);
                     }
                 }
             }
-            h_cold_pool_.clear();
-            if (n_cold > 0u && l1_slot_stride_ > 0u) {
-                h_cold_pool_.resize((size_t) n_cold * l1_slot_stride_);
-            }
-
-            // Fast parallel per-layer load: pack L1 experts into a pinned staging buffer for large DMA transfers
-            // while copying cold experts directly into h_cold_pool_ in parallel across NVMe/DDR5.
-            const size_t kStageSlots = 64u;
-            uint8_t* pinned_stage = (d_l1_pool_ && l1_slot_stride_ > 0u)
-                                        ? sycl::malloc_host<uint8_t>(kStageSlots * l1_slot_stride_, *q_)
-                                        : nullptr;
-            std::vector<uint8_t> fallback_stage;
-            uint8_t* stage_buf = pinned_stage;
-            if (!stage_buf && d_l1_pool_ && l1_slot_stride_ > 0u) {
-                fallback_stage.resize(kStageSlots * l1_slot_stride_);
-                stage_buf = fallback_stage.data();
-            }
-
-            for (uint32_t il = 0; il < hp.n_layer; ++il) {
-                const auto kind = hp.block_kind[il];
-                if (kind != M5BlockKind::GdpMoe && kind != M5BlockKind::DsaMoe) continue;
-                const auto& l = model_.layer(il);
-
-                // Collect L1 and Cold expert lists for this layer
-                std::vector<std::pair<uint32_t, int32_t>> l1_list;
-                std::vector<std::pair<uint32_t, int32_t>> cold_list;
-                l1_list.reserve(hp.n_expert);
-                cold_list.reserve(hp.n_expert);
-                for (uint32_t e = 0; e < hp.n_expert; ++e) {
-                    const int32_t l1s = plan_.slot_table[(size_t) il * hp.n_expert + e];
-                    if (l1s >= 0 && d_l1_pool_) {
-                        l1_list.push_back({e, l1s});
-                    } else {
-                        const int32_t cs = cold_slot_table_[(size_t) il * hp.n_expert + e];
-                        if (cs >= 0) cold_list.push_back({e, cs});
-                    }
-                }
-
-                // Parallel copy cold experts for this layer into Host RAM arena
-                if (!cold_list.empty()) {
-                    const int nt = (std::min)(load_nt, (int) cold_list.size());
-                    if (nt > 1) {
-                        std::vector<std::thread> ths;
-                        ths.reserve((size_t) nt);
-                        for (int t = 0; t < nt; ++t) {
-                            ths.emplace_back([&, t, nt]() {
-                                for (size_t idx = (size_t) t; idx < cold_list.size(); idx += (size_t) nt) {
-                                    const uint32_t e = cold_list[idx].first;
-                                    const int32_t cs = cold_list[idx].second;
-                                    uint8_t* dst = h_cold_pool_.data() + (size_t) cs * l1_slot_stride_;
-                                    std::memcpy(dst, l.expert_up_ptr(e), moe_up_exp_bytes_);
-                                    std::memcpy(dst + l1_down_offset_, l.expert_down_ptr(e), moe_down_exp_bytes_);
-                                }
-                            });
-                        }
-                        for (auto& th : ths) th.join();
-                    } else {
-                        for (const auto& pr : cold_list) {
-                            uint8_t* dst = h_cold_pool_.data() + (size_t) pr.second * l1_slot_stride_;
-                            std::memcpy(dst, l.expert_up_ptr(pr.first), moe_up_exp_bytes_);
-                            std::memcpy(dst + l1_down_offset_, l.expert_down_ptr(pr.first), moe_down_exp_bytes_);
-                        }
-                    }
-                }
-
-                // Batched pinned staging + DMA upload for L1 experts in this layer
-                for (size_t base = 0; base < l1_list.size(); base += kStageSlots) {
-                    const size_t cnt = (std::min)(kStageSlots, l1_list.size() - base);
-                    const int nt = (std::min)(load_nt, (int) cnt);
-                    if (nt > 1) {
-                        std::vector<std::thread> ths;
-                        ths.reserve((size_t) nt);
-                        for (int t = 0; t < nt; ++t) {
-                            ths.emplace_back([&, t, nt, base, cnt]() {
-                                for (size_t j = (size_t) t; j < cnt; j += (size_t) nt) {
-                                    const uint32_t e = l1_list[base + j].first;
-                                    uint8_t* dst = stage_buf + j * l1_slot_stride_;
-                                    std::memcpy(dst, l.expert_up_ptr(e), moe_up_exp_bytes_);
-                                    std::memcpy(dst + l1_down_offset_, l.expert_down_ptr(e), moe_down_exp_bytes_);
-                                }
-                            });
-                        }
-                        for (auto& th : ths) th.join();
-                    } else {
-                        for (size_t j = 0; j < cnt; ++j) {
-                            const uint32_t e = l1_list[base + j].first;
-                            uint8_t* dst = stage_buf + j * l1_slot_stride_;
-                            std::memcpy(dst, l.expert_up_ptr(e), moe_up_exp_bytes_);
-                            std::memcpy(dst + l1_down_offset_, l.expert_down_ptr(e), moe_down_exp_bytes_);
-                        }
-                    }
-                    // Coalesce contiguous L1 slot ranges into bulk DMAs when slots are consecutive
-                    size_t j = 0;
-                    while (j < cnt) {
-                        size_t run = 1;
-                        const int32_t s0 = l1_list[base + j].second;
-                        while (j + run < cnt && l1_list[base + j + run].second == s0 + (int32_t) run) {
-                            ++run;
-                        }
-                        q_->memcpy(d_l1_pool_ + (size_t) s0 * l1_slot_stride_,
-                                   stage_buf + j * l1_slot_stride_,
-                                   run * l1_slot_stride_);
-                        j += run;
-                    }
-                    q_->wait();
-                }
-            }
-            if (pinned_stage) sycl::free(pinned_stage, *q_);
-        } catch (const std::bad_alloc&) {
-            err = "M5Engine: Host RAM OOM while preloading token_embd + cold MXFP4 experts";
-            return false;
+        }
+        for (int b = 0; b < 2; ++b) {
+            if (stage_active[b]) stage_ev[b].wait();
+            if (pinned_stage[b]) sycl::free(pinned_stage[b], *q_);
         }
         model_.release_mappings();
         return true;
@@ -1341,7 +1409,7 @@ private:
         for (uint32_t t = 0; t < T; ++t) {
             int32_t tid = tokens[t];
             if (tid < 0 || (uint32_t) tid >= hp.vocab_size) tid = 0;
-            const uint8_t* row = h_embd_ram_.data() + (size_t) tid * tok_embd_row_bytes_;
+            const uint8_t* row = h_embd_ram_.get() + (size_t) tid * tok_embd_row_bytes_;
             float* dst = h_embd_.data() + (size_t) t * D;
             if (tok_embd_gtype_ == kGgmlTypeBf16) {
                 const auto* w = reinterpret_cast<const uint16_t*>(row);
@@ -1603,7 +1671,7 @@ private:
                                     xp_buf[m] = h_pin_lat_in_ + (size_t) tok * D_lat;
                                     op_buf[m] = local_out + (size_t) tok * D_lat;
                                 }
-                                const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
+                                const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
                                 archi_own::m5_cpu::m5_mxfp4_expert_ffn_batch(
                                     cbase, up_rb,
                                     cbase + c_dn_off, dn_rb,
@@ -1658,7 +1726,7 @@ private:
                                 const ColdTask ct = h_cold_tasks_[ci];
                                 const int32_t cslot = cold_slots_layer[ct.expert_id];
                                 if (cslot < 0) continue;
-                                const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
+                                const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
                                 const uint8_t* up_w = cbase;
                                 const uint8_t* dn_w = cbase + c_dn_off;
                                 const float* x_in = h_pin_lat_in_;
@@ -1699,7 +1767,7 @@ private:
                                     const ColdTask ct = h_cold_tasks_[idx];
                                     const int32_t cslot = cold_slots_layer[ct.expert_id];
                                     if (cslot < 0) continue;
-                                    const uint8_t* cbase = h_cold_pool_.data() + (size_t) cslot * c_stride;
+                                    const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
                                     archi_own::m5_cpu::m5_mxfp4_expert_ffn(
                                         cbase, up_rb,
                                         cbase + c_dn_off, dn_rb,
@@ -1875,8 +1943,8 @@ private:
     int32_t* d_slot_table_ = nullptr;
     uint32_t tok_embd_gtype_ = 0u;
     size_t tok_embd_row_bytes_ = 0u;
-    std::vector<uint8_t> h_embd_ram_;
-    std::vector<uint8_t> h_cold_pool_;
+    std::unique_ptr<uint8_t[]> h_embd_ram_;
+    std::unique_ptr<uint8_t[]> h_cold_pool_;
     std::vector<int32_t> cold_slot_table_;
     uint32_t moe_f_exp_ = 0u;
     size_t moe_up_row_bytes_ = 0u;
