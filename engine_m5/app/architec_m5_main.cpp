@@ -771,6 +771,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-think-frac") cfg.max_think_frac = (float) std::max(0.0, std::min(1.0, std::atof(need(i, "--max-think-frac").c_str())));
         else if (a == "--no-turn-checkpoint") cfg.enable_turn_checkpoint = false;
         else if (a == "--no-graph") cfg.use_graph = false;
+        else if (a == "--pack-cache") cfg.pack_cache_path = need(i, "--pack-cache");
         else if (a == "--lang-guard") {
             const std::string lg = need(i, "--lang-guard");
             if (lg != "off" && lg != "0" && lg != "none") {
@@ -820,6 +821,7 @@ int main(int argc, char** argv) {
                 "  --dump-expert-freq <p> Dump per-layer MoE activation counts JSON\n"
                 "  --max-think-frac <f>   Thinking budget cap fraction of max_tokens (default 0.75, 0=off)\n"
                 "  --no-graph             Disable SYCL Command Graph & doorbell overlap for T==1 decode\n"
+                "  --pack-cache <path>    Fast-load pre-quantized/packed binary cache file\n"
                 "  --cpu-threads <N>      CPU threads for AVX-512 cold MXFP4 experts (default 16)\n"
                 "  --serve                Line-protocol IPC server mode\n"
                 "  --control-vector*      Rank-1/Rank-2 3072d x 3-stream ControlVector options\n"
@@ -847,10 +849,10 @@ int main(int argc, char** argv) {
     const auto& pl = eng.placement_plan();
     const char* graph_str = eng.use_graph() ? (eng.doorbell_enabled() ? "on(doorbell)" : "on") : "off";
     std::fprintf(stderr,
-        "[architec-m5] loaded in %.1f ms | dev=%s | xmx=%s | graph=%s | trunk=%s(out=%s) | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
+        "[architec-m5] loaded in %.1f ms | dev=%s | xmx=%s | graph=%s | pack_cache=%s | trunk=%s(out=%s) | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
         "HostEmbd=%.2f GiB | VRAM_free=%llu MiB | profile=%s | cvec=%s\n",
         load_ms, eng.device_name().c_str(), eng.xmx_enabled() ? "on" : "off", graph_str,
-        cfg.trunk_fp8 ? "fp8" : "bf16",
+        eng.pack_cache_status().c_str(), cfg.trunk_fp8 ? "fp8" : "bf16",
         (cfg.trunk_fp8 && cfg.trunk_fp8_output) ? "fp8" : "bf16",
         pl.l1_expert_slots, pl.total_expert_slots, (double) pl.l1_vram_bytes / (1024.0 * 1024.0 * 1024.0),
         pl.host_cold_expert_slots, (double) pl.host_cold_bytes / (1024.0 * 1024.0 * 1024.0),

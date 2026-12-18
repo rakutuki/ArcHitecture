@@ -45,6 +45,7 @@
 
 #include "m5/memory/m5_gguf_loader.hpp"
 #include "m5/memory/m5_vram_planner.hpp"
+#include "m5/memory/m5_pack_cache.hpp"
 #include "m5/kernels/cpu/m5_mxfp4_cpu.hpp"
 #include "m5/kernels/wide_residual_m5_b70.hpp"
 #include "m5/kernels/gdp_3step_b70.hpp"
@@ -214,6 +215,7 @@ struct M5EngineConfig {
     uint32_t max_turn_checkpoints = 4u;
     float max_think_frac = 0.75f;          // Thinking Budget Cap fraction (0 = disabled)
     bool use_graph = true;                 // Enable T==1 SYCL Command Graph + doorbell overlap
+    std::string pack_cache_path;           // Optional --pack-cache <path> fast-load binary cache
     M5CvecLoadOptions cvec_opts{};
 };
 
@@ -387,8 +389,15 @@ public:
             }
         }
 
-        // Upload trunk weights (with optional parallel Per-Row FP8 E4M3 quantization) to VRAM first.
-        if (!upload_trunk_weights(err)) {
+        // Compute source fingerprints BEFORE touching weight data or releasing mappings.
+        pack_cache_status_ = "off";
+        M5PackFingerprint pack_fp{};
+        if (!cfg_.pack_cache_path.empty()) {
+            pack_fp = compute_pack_fingerprint(model_.shards(), cfg_.expert_profile_path);
+        }
+
+        // Plan trunk + L1 expert layout & allocate d_trunk_blob_ + bind_trunk_ptrs() (no GGUF quantization yet).
+        if (!prepare_trunk_layout_and_alloc(err)) {
             shutdown();
             return false;
         }
@@ -431,40 +440,128 @@ public:
         bcfg.cvec_rank = (uint32_t) cvec_host.rank;
 
         const uint64_t live_free_after_fixed = query_vram_free_bytes();
+        uint32_t live_fit = 0u;
+        uint32_t target_slots = 0u;
         if (live_free_after_fixed > 0u && l1_slot_stride_ > 0u) {
             const uint64_t avail_l1 = (live_free_after_fixed > bcfg.wddm_reserve_bytes)
                                           ? (live_free_after_fixed - bcfg.wddm_reserve_bytes)
                                           : 0u;
-            const uint32_t live_fit = (uint32_t) (avail_l1 / l1_slot_stride_);
-            const uint32_t target_slots = (cfg_.l1_slots >= 0)
-                                              ? (std::min)(live_fit, (uint32_t) cfg_.l1_slots)
-                                              : live_fit;
-            // Ensure build_m5_placement_plan honors exact live_fit rather than conservative static scratch estimate.
-            bcfg.total_vram_bytes = (std::max)(bcfg.total_vram_bytes,
-                                               (uint64_t) target_slots * l1_slot_stride_ +
-                                                   bcfg.wddm_reserve_bytes + (16ull << 30));
-            bcfg.l1_slots_override = (int32_t) target_slots;
+            live_fit = (uint32_t) (avail_l1 / l1_slot_stride_);
+            target_slots = (cfg_.l1_slots >= 0)
+                               ? (std::min)(live_fit, (uint32_t) cfg_.l1_slots)
+                               : live_fit;
         }
-        plan_ = build_m5_placement_plan(model_, bcfg, priority_order.empty() ? nullptr : &priority_order);
 
-        // Upload GPU-resident slot_table for zero-host-sync GPU Router Top-K L1 dispatch
-        if (!plan_.slot_table.empty()) {
-            d_slot_table_ = alloc_dev<int32_t>(plan_.slot_table.size(), err, "d_slot_table");
-            if (!d_slot_table_) {
+        const size_t embd_nbytes = model_.tok_embd().nbytes;
+        tok_embd_gtype_ = model_.tok_embd().gtype;
+        tok_embd_row_bytes_ = model_.tok_embd().row_bytes;
+
+        bool cache_hit = false;
+        M5PackCacheHeader cached_hdr{};
+        if (!cfg_.pack_cache_path.empty()) {
+            std::string miss_why;
+            if (read_and_validate_pack_header(
+                    cfg_.pack_cache_path, pack_fp,
+                    hp.n_layer, hp.n_expert,
+                    cfg_.trunk_fp8, cfg_.trunk_fp8_output,
+                    fused_flags_, cfg_.min_slots_per_moe_layer,
+                    cfg_.l1_slots, live_free_after_fixed, live_fit,
+                    trunk_blob_bytes_, l1_slot_stride_, l1_down_offset_,
+                    tok_embd_gtype_, tok_embd_row_bytes_, embd_nbytes,
+                    cached_hdr, miss_why)) {
+                M5VramBudgetConfig hit_bcfg = bcfg;
+                if (l1_slot_stride_ > 0u) {
+                    hit_bcfg.total_vram_bytes = (std::max)(hit_bcfg.total_vram_bytes,
+                                                           (uint64_t) cached_hdr.l1_slots * l1_slot_stride_ +
+                                                               hit_bcfg.wddm_reserve_bytes + (16ull << 30));
+                }
+                hit_bcfg.l1_slots_override = (int32_t) cached_hdr.l1_slots;
+                M5PlacementPlan probe_plan = build_m5_placement_plan(
+                    model_, hit_bcfg, priority_order.empty() ? nullptr : &priority_order);
+                if (probe_plan.l1_expert_slots == cached_hdr.l1_slots &&
+                    probe_plan.host_cold_expert_slots == cached_hdr.cold_slots &&
+                    hash_slot_table(probe_plan.slot_table) == cached_hdr.slot_table_fnv1a64) {
+                    plan_ = std::move(probe_plan);
+                    cache_hit = true;
+                }
+            }
+        }
+
+        if (cache_hit) {
+            if (!plan_.slot_table.empty()) {
+                d_slot_table_ = alloc_dev<int32_t>(plan_.slot_table.size(), err, "d_slot_table");
+                if (!d_slot_table_) {
+                    shutdown();
+                    return false;
+                }
+                q_->memcpy(d_slot_table_, plan_.slot_table.data(), plan_.slot_table.size() * sizeof(int32_t)).wait();
+            }
+            if (!alloc_l1_and_host_pools(embd_nbytes, err)) {
                 shutdown();
                 return false;
             }
-            q_->memcpy(d_slot_table_, plan_.slot_table.data(), plan_.slot_table.size() * sizeof(int32_t)).wait();
-        }
+            if (!load_pack_cache_regions(*q_, cfg_.pack_cache_path, cached_hdr,
+                                         d_trunk_blob_, d_l1_pool_,
+                                         h_embd_ram_.get(), h_cold_pool_.get(), err)) {
+                shutdown();
+                return false;
+            }
+            model_.release_mappings();
+            pack_cache_status_ = "hit";
+        } else {
+            // Upload trunk weights (with optional parallel Per-Row FP8 E4M3 quantization) to VRAM.
+            if (!upload_trunk_weights_data(err)) {
+                shutdown();
+                return false;
+            }
+            if (live_free_after_fixed > 0u && l1_slot_stride_ > 0u) {
+                // Ensure build_m5_placement_plan honors exact live_fit rather than conservative static scratch estimate.
+                bcfg.total_vram_bytes = (std::max)(bcfg.total_vram_bytes,
+                                                   (uint64_t) target_slots * l1_slot_stride_ +
+                                                       bcfg.wddm_reserve_bytes + (16ull << 30));
+                bcfg.l1_slots_override = (int32_t) target_slots;
+            }
+            plan_ = build_m5_placement_plan(model_, bcfg, priority_order.empty() ? nullptr : &priority_order);
 
-        // Single-pass parallel load from GGUF (NVMe/HDD):
-        //   * token_embd -> Host RAM (1.50 GiB)
-        //   * L1 experts -> VRAM pool (~27 GiB with FP8 trunk, ~8,400-8,750 slots)
-        //   * Cold experts -> Host RAM pool (~18 GiB)
-        // Then immediately release OS file mappings to prevent page-cache bloat and eliminate inference disk I/O.
-        if (!upload_l1_and_preload_host(err)) {
-            shutdown();
-            return false;
+            // Upload GPU-resident slot_table for zero-host-sync GPU Router Top-K L1 dispatch
+            if (!plan_.slot_table.empty()) {
+                d_slot_table_ = alloc_dev<int32_t>(plan_.slot_table.size(), err, "d_slot_table");
+                if (!d_slot_table_) {
+                    shutdown();
+                    return false;
+                }
+                q_->memcpy(d_slot_table_, plan_.slot_table.data(), plan_.slot_table.size() * sizeof(int32_t)).wait();
+            }
+
+            // Single-pass parallel load from GGUF (NVMe/HDD) + immediately release OS file mappings.
+            if (!upload_l1_and_preload_host(err)) {
+                shutdown();
+                return false;
+            }
+
+            if (!cfg_.pack_cache_path.empty()) {
+                std::string save_err;
+                const uint64_t l1_bytes = (uint64_t) plan_.l1_expert_slots * l1_slot_stride_;
+                const uint64_t cold_bytes = (uint64_t) plan_.host_cold_expert_slots * l1_slot_stride_;
+                if (save_pack_cache_file(
+                        *q_, cfg_.pack_cache_path, pack_fp, plan_.slot_table,
+                        hp.n_layer, hp.n_expert,
+                        cfg_.trunk_fp8, cfg_.trunk_fp8_output,
+                        fused_flags_, cfg_.min_slots_per_moe_layer,
+                        plan_.l1_expert_slots, plan_.host_cold_expert_slots,
+                        l1_slot_stride_, l1_down_offset_,
+                        tok_embd_gtype_, tok_embd_row_bytes_,
+                        d_trunk_blob_, trunk_blob_bytes_,
+                        d_l1_pool_, l1_bytes,
+                        h_embd_ram_.get(), embd_nbytes,
+                        h_cold_pool_.get(), cold_bytes,
+                        save_err)) {
+                    pack_cache_status_ = "miss_saved";
+                } else {
+                    std::fprintf(stderr, "[architec-m5] warning: pack-cache write skipped (%s)\n", save_err.c_str());
+                    pack_cache_status_ = "miss_skipped";
+                }
+            }
         }
 
         expert_freq_.assign((size_t) hp.n_layer * hp.n_expert, 0u);
@@ -549,6 +646,7 @@ public:
         h_embd_ram_.reset();
         h_cold_pool_.reset();
         cold_slot_table_.clear();
+        pack_cache_status_ = "off";
         turn_checkpoints_.clear();
         model_.clear();
         initialized_ = false;
@@ -562,6 +660,7 @@ public:
     bool xmx_enabled() const noexcept { return xmx_enabled_; }
     bool use_graph() const noexcept { return graph_ok_ && doorbell_ok_; }
     bool doorbell_enabled() const noexcept { return doorbell_ok_; }
+    const std::string& pack_cache_status() const noexcept { return pack_cache_status_; }
     bool has_cvec() const noexcept { return cvec_.loaded; }
     std::string cvec_info_summary() const { return cvec_.summary; }
     int cvec_mode() const noexcept { return cvec_.mode; }
@@ -1345,12 +1444,18 @@ private:
         launch_m5_linear(*q_, t.ptr, t.gtype, X, Y, T, N, K, x_stride, y_stride, accumulate, t.row_scales);
     }
 
-    bool upload_trunk_weights(std::string& err) {
+    bool prepare_trunk_layout_and_alloc(std::string& err) {
         if (!plan_trunk_layout(err)) return false;
         d_trunk_blob_ = alloc_dev<uint8_t>(trunk_blob_bytes_, err, "trunk_blob");
         if (!d_trunk_blob_) return false;
         bind_trunk_ptrs();
+        return true;
+    }
 
+    bool upload_trunk_weights_data(std::string& err) {
+        if (!d_trunk_blob_) {
+            if (!prepare_trunk_layout_and_alloc(err)) return false;
+        }
         const auto& hp = model_.hparams();
         TrunkUploadCtx ctx{};
         ctx.f32_keepalive.reserve((size_t) hp.n_layer * 14u + 4u);
@@ -1456,42 +1561,20 @@ private:
         return true;
     }
 
-    bool upload_l1_and_preload_host(std::string& err) {
+    bool alloc_l1_and_host_pools(size_t embd_nbytes, std::string& err) {
         const auto& hp = model_.hparams();
-        const auto& te = model_.tok_embd();
-        tok_embd_gtype_ = te.gtype;
-        tok_embd_row_bytes_ = te.row_bytes;
-
         if (plan_.l1_expert_slots > 0u && l1_slot_stride_ > 0u) {
             const size_t total = (size_t) plan_.l1_expert_slots * l1_slot_stride_;
             d_l1_pool_ = alloc_dev<uint8_t>(total, err, "l1_expert_pool");
             if (!d_l1_pool_) return false;
         }
 
-        // Uninitialized VirtualAlloc-backed buffers avoid ~25 s single-thread zero-fill on 20+ GiB Windows heaps!
         h_embd_ram_.reset();
-        if (te.nbytes > 0u) {
-            h_embd_ram_.reset(new (std::nothrow) uint8_t[te.nbytes]);
+        if (embd_nbytes > 0u) {
+            h_embd_ram_.reset(new (std::nothrow) uint8_t[embd_nbytes]);
             if (!h_embd_ram_) {
-                err = "M5Engine: Host RAM OOM allocating token_embd (" + std::to_string(te.nbytes) + " B)";
+                err = "M5Engine: Host RAM OOM allocating token_embd (" + std::to_string(embd_nbytes) + " B)";
                 return false;
-            }
-        }
-        const int load_nt = (std::min)((std::max)(1, cfg_.cpu_threads), 16);
-        if (te.nbytes > 0u) {
-            if (te.nbytes >= (4ull << 20) && load_nt > 1) {
-                std::vector<std::thread> ths;
-                ths.reserve((size_t) load_nt);
-                for (int t = 0; t < load_nt; ++t) {
-                    const size_t b0 = (size_t) ((uint64_t) t * te.nbytes / (uint64_t) load_nt);
-                    const size_t b1 = (size_t) ((uint64_t) (t + 1) * te.nbytes / (uint64_t) load_nt);
-                    ths.emplace_back([&, b0, b1]() {
-                        std::memcpy(h_embd_ram_.get() + b0, te.data + b0, b1 - b0);
-                    });
-                }
-                for (auto& th : ths) th.join();
-            } else {
-                std::memcpy(h_embd_ram_.get(), te.data, te.nbytes);
             }
         }
 
@@ -1513,6 +1596,34 @@ private:
             if (!h_cold_pool_) {
                 err = "M5Engine: Host RAM OOM allocating cold MXFP4 pool (" + std::to_string(cold_bytes) + " B)";
                 return false;
+            }
+        }
+        return true;
+    }
+
+    bool upload_l1_and_preload_host(std::string& err) {
+        const auto& hp = model_.hparams();
+        const auto& te = model_.tok_embd();
+        tok_embd_gtype_ = te.gtype;
+        tok_embd_row_bytes_ = te.row_bytes;
+
+        if (!alloc_l1_and_host_pools(te.nbytes, err)) return false;
+
+        const int load_nt = (std::min)((std::max)(1, cfg_.cpu_threads), 16);
+        if (te.nbytes > 0u) {
+            if (te.nbytes >= (4ull << 20) && load_nt > 1) {
+                std::vector<std::thread> ths;
+                ths.reserve((size_t) load_nt);
+                for (int t = 0; t < load_nt; ++t) {
+                    const size_t b0 = (size_t) ((uint64_t) t * te.nbytes / (uint64_t) load_nt);
+                    const size_t b1 = (size_t) ((uint64_t) (t + 1) * te.nbytes / (uint64_t) load_nt);
+                    ths.emplace_back([&, b0, b1]() {
+                        std::memcpy(h_embd_ram_.get() + b0, te.data + b0, b1 - b0);
+                    });
+                }
+                for (auto& th : ths) th.join();
+            } else {
+                std::memcpy(h_embd_ram_.get(), te.data, te.nbytes);
             }
         }
 
@@ -2754,7 +2865,8 @@ private:
     std::vector<M5TurnCheckpoint> turn_checkpoints_;
     uint64_t checkpoint_lru_counter_ = 0u;
 
-    // Expert activation frequency telemetry (--dump-expert-freq)
+    // Expert activation frequency telemetry (--dump-expert-freq) & pack cache status
+    std::string pack_cache_status_ = "off";
     std::vector<uint64_t> expert_freq_;
     uint64_t total_expert_selections_ = 0u;
 };

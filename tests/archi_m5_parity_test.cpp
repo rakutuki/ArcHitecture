@@ -903,6 +903,70 @@ int main() {
                      (unsigned long long) on_l1, (unsigned long long) on_cold);
     }
 
+    // 7. Phase M5-6D: --pack-cache write -> reload 0-ULP exact match -> config mismatch invalidation
+    {
+        const std::string pack_p = (tmp / "mini_m5_v3.pack").string();
+        archi_m5::M5EngineConfig pc_cfg = cfg;
+        pc_cfg.trunk_fp8 = true;
+        pc_cfg.trunk_fp8_output = true;
+        pc_cfg.pack_cache_path = pack_p;
+
+        std::vector<float> logits_miss, logits_hit;
+        {
+            archi_m5::M5Engine eng_miss;
+            if (!eng_miss.init(pc_cfg, err)) {
+                std::fprintf(stderr, "FAIL: Phase M5-6D pack-cache write init: %s\n", err.c_str());
+                return 1;
+            }
+            if (eng_miss.pack_cache_status() != "miss_saved") {
+                std::fprintf(stderr, "FAIL: expected pack_cache_status=miss_saved, got %s\n",
+                             eng_miss.pack_cache_status().c_str());
+                return 1;
+            }
+            std::vector<float> pf;
+            if (!eng_miss.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, pf, err) ||
+                !eng_miss.forward_tokens(&decode_tok, 1u, (uint32_t) prefill_toks.size(), logits_miss, err)) {
+                std::fprintf(stderr, "FAIL: Phase M5-6D miss forward: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        {
+            archi_m5::M5Engine eng_hit;
+            if (!eng_hit.init(pc_cfg, err)) {
+                std::fprintf(stderr, "FAIL: Phase M5-6D pack-cache reload init: %s\n", err.c_str());
+                return 1;
+            }
+            if (eng_hit.pack_cache_status() != "hit") {
+                std::fprintf(stderr, "FAIL: expected pack_cache_status=hit, got %s\n",
+                             eng_hit.pack_cache_status().c_str());
+                return 1;
+            }
+            std::vector<float> pf;
+            if (!eng_hit.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, pf, err) ||
+                !eng_hit.forward_tokens(&decode_tok, 1u, (uint32_t) prefill_toks.size(), logits_hit, err)) {
+                std::fprintf(stderr, "FAIL: Phase M5-6D hit forward: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        if (logits_miss.size() != logits_hit.size() ||
+            std::memcmp(logits_miss.data(), logits_hit.data(), logits_miss.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL: Phase M5-6D pack-cache reload is not 0-ULP bit-identical!\n");
+            return 1;
+        }
+        // Verify invalidation when config changes (e.g., trunk_fp8_output=false)
+        {
+            archi_m5::M5EngineConfig inv_cfg = pc_cfg;
+            inv_cfg.trunk_fp8_output = false;
+            archi_m5::M5Engine eng_inv;
+            if (!eng_inv.init(inv_cfg, err) || eng_inv.pack_cache_status() != "miss_saved") {
+                std::fprintf(stderr, "FAIL: Phase M5-6D invalidation check failed (status=%s err=%s)\n",
+                             eng_inv.pack_cache_status().c_str(), err.c_str());
+                return 1;
+            }
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] --pack-cache write->hit=0-ULP & config-mismatch invalidation\n");
+    }
+
     fs::remove_all(tmp, ec);
     std::fprintf(stderr, "[m5-parity] ALL PASS\n");
     return 0;
