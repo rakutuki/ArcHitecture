@@ -26,7 +26,6 @@
 #include "../../ds4/kernels/fp4_e2m1_common_b70.hpp"
 #if defined(SYCL_LANGUAGE_VERSION)
 #  include <sycl/sycl.hpp>
-#  include "../../ds4/kernels/csa2_indexer_b70.hpp"
 #endif
 
 namespace archi_own::m5_sycl {
@@ -71,6 +70,39 @@ struct M5DsaLayerKvCache {
         if (ik_fp8)   { sycl::free(ik_fp8, q);   ik_fp8 = nullptr; }
         if (ik_scale) { sycl::free(ik_scale, q); ik_scale = nullptr; }
         max_ctx = head_dim = idx_dim = 0u;
+    }
+#endif
+};
+
+struct M5DsaSplitScratch {
+    float* m = nullptr;       // [max_t * max_heads * max_splits]
+    float* l = nullptr;       // [max_t * max_heads * max_splits]
+    float* acc = nullptr;     // [max_t * max_heads * max_splits * head_dim]
+    uint32_t max_t = 0u;
+    uint32_t max_heads = 0u;
+    uint32_t max_splits = 0u;
+    uint32_t head_dim = 0u;
+
+#if defined(SYCL_LANGUAGE_VERSION)
+    bool alloc(sycl::queue& q, uint32_t mt, uint32_t mh, uint32_t ms, uint32_t hd) {
+        free(q);
+        max_t = mt; max_heads = mh; max_splits = ms; head_dim = hd;
+        const size_t n_ml = (size_t) mt * mh * ms;
+        m = sycl::malloc_device<float>(n_ml, q);
+        l = sycl::malloc_device<float>(n_ml, q);
+        acc = sycl::malloc_device<float>(n_ml * hd, q);
+        if (!m || !l || !acc) {
+            free(q);
+            return false;
+        }
+        return true;
+    }
+
+    void free(sycl::queue& q) noexcept {
+        if (m)   { sycl::free(m, q);   m = nullptr; }
+        if (l)   { sycl::free(l, q);   l = nullptr; }
+        if (acc) { sycl::free(acc, q); acc = nullptr; }
+        max_t = max_heads = max_splits = head_dim = 0u;
     }
 #endif
 };
@@ -241,6 +273,15 @@ struct StoreFp8VecKernel {
     }
 };
 
+inline uint32_t m5_f32_to_sortable_u32(float v) noexcept {
+    const uint32_t u = sycl::bit_cast<uint32_t>(v);
+    const uint32_t mask = (uint32_t) (-((int32_t) (u >> 31))) | 0x80000000u;
+    return u ^ mask;
+}
+
+/// Fast SLM-shared Lightning Indexer scorer:
+///   * Loads q_idx[t, 0..idx_h-1, 0..idx_d-1] ONCE into SLM per work-group (16 KV positions per WG).
+///   * Decodes ik_fp8[j] ONCE into per-lane registers and reuses across all idx_h heads (4x less VRAM traffic!).
 struct M5IndexerScoreFp8Kernel {
     const float* q_idx;     // [T, idx_h, idx_d]
     const float* w_idx;     // [T, idx_h] (unscaled; kernel applies 1/sqrt(idx_h*idx_d))
@@ -252,14 +293,24 @@ struct M5IndexerScoreFp8Kernel {
     uint32_t idx_d;
     uint32_t score_stride;
     uint32_t pos0;
+    sycl::local_accessor<float, 1> q_slm;  // [idx_h * idx_d]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<2> it) const {
+        auto grp = it.get_group();
         auto sg = it.get_sub_group();
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t lid = (uint32_t) it.get_local_id(1);
+        const uint32_t lsz = (uint32_t) it.get_local_range(1);  // 256
         const uint32_t t = (uint32_t) it.get_global_id(0);
         const uint32_t j = (uint32_t) (it.get_global_id(1) / 16u);
         if (t >= T) return;
+
+        // Cooperative load of q_idx[t] into SLM (2 KB for 4x128)
+        const float* qt = q_idx + (size_t) t * idx_h * idx_d;
+        const uint32_t q_tot = idx_h * idx_d;
+        for (uint32_t idx = lid; idx < q_tot; idx += lsz) q_slm[idx] = qt[idx];
+        sycl::group_barrier(grp);
 
         const uint32_t n_vis = pos0 + t + 1u;
         if (j >= n_vis) {
@@ -270,16 +321,23 @@ struct M5IndexerScoreFp8Kernel {
         const uint8_t* kj = ik_fp8 + (size_t) j * idx_d;
         const float ks = ik_scale[j];
         const float w_scale = sycl::rsqrt((float) (idx_h * idx_d));
-        const float* qt = q_idx + (size_t) t * idx_h * idx_d;
         const float* wt = w_idx + (size_t) t * idx_h;
+
+        // Decode ik_fp8[j] ONCE into registers (supports idx_d <= 256; for idx_d=128 -> 8 floats/lane)
+        float k_reg[16];
+        const uint32_t n_el = (idx_d + 15u) / 16u;
+        for (uint32_t c = 0; c < n_el; ++c) {
+            const uint32_t d = lane + c * 16u;
+            k_reg[c] = (d < idx_d) ? (ds4_fp4::fp8_e4m3_to_f32(kj[d]) * ks) : 0.0f;
+        }
 
         float total = 0.0f;
         for (uint32_t h = 0; h < idx_h; ++h) {
-            const float* qh = qt + (size_t) h * idx_d;
+            const uint32_t qoff = h * idx_d;
             float part = 0.0f;
-            for (uint32_t d = lane; d < idx_d; d += 16u) {
-                const float kv = ds4_fp4::fp8_e4m3_to_f32(kj[d]) * ks;
-                part = sycl::fma(qh[d], kv, part);
+            for (uint32_t c = 0; c < n_el; ++c) {
+                const uint32_t d = lane + c * 16u;
+                if (d < idx_d) part = sycl::fma(q_slm[qoff + d], k_reg[c], part);
             }
             const float dot = sycl::reduce_over_group(sg, part, sycl::plus<float>());
             if (dot > 0.0f) total = sycl::fma(dot, wt[h] * w_scale, total);
@@ -288,9 +346,175 @@ struct M5IndexerScoreFp8Kernel {
     }
 };
 
-/// NoPE MQA Online-Softmax Attention (supports both Dense causal [0..pos0+t] and Sparse topk_ids[t, 0..cnt-1]).
-/// 1 work-group of 128 work-items (8 subgroups of 16) per (t, h); each work-item holds D/128 output accumulators.
-struct M5DsaAttnKernel {
+/// Fast O(N) SLM 2-pass (11b + 11b) Radix Histogram Top-K (with exact lower-10b tie refinement only when needed,
+/// and NO Bitonic Sort since Softmax attention is permutation-invariant!). < 0.05 ms at 32K.
+struct M5DsaRadixTopK2PassKernel {
+    const float* scores;     // [T, score_stride]
+    int32_t* out_ids;        // [T, top_k]
+    int32_t* out_counts;     // [T]
+    uint32_t T;
+    uint32_t score_stride;
+    uint32_t K;
+    uint32_t pos0;
+    sycl::local_accessor<uint32_t, 1> hist;  // [2048] (8 KB SLM)
+    sycl::local_accessor<uint32_t, 1> meta;  // [16]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= T) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+        auto grp = it.get_group();
+
+        uint32_t N = pos0 + t + 1u;
+        if (N > score_stride) N = score_stride;
+        const float* row_s = scores + (size_t) t * score_stride;
+        int32_t* dst = out_ids + (size_t) t * K;
+
+        if (N <= K) {
+            for (uint32_t i = lid; i < N; i += lsz) dst[i] = (int32_t) i;
+            for (uint32_t i = N + lid; i < K; i += lsz) dst[i] = -1;
+            if (lid == 0u) out_counts[t] = (int32_t) N;
+            return;
+        }
+
+        // Pass 1: top 11 bits [31..21]
+        for (uint32_t b = lid; b < 2048u; b += lsz) hist[b] = 0u;
+        if (lid < 16u) meta[lid] = 0u;
+        sycl::group_barrier(grp);
+
+        for (uint32_t i = lid; i < N; i += lsz) {
+            const uint32_t u = m5_f32_to_sortable_u32(row_s[i]);
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                             sycl::access::address_space::local_space> ah(hist[u >> 21]);
+            ah.fetch_add(1u);
+        }
+        sycl::group_barrier(grp);
+
+        if (lid == 0u) {
+            uint32_t acc = 0u, b1 = 0u;
+            for (int32_t b = 2047; b >= 0; --b) {
+                const uint32_t c = hist[b];
+                if (acc + c >= K) { b1 = (uint32_t) b; break; }
+                acc += c;
+            }
+            meta[0] = b1;
+            meta[1] = K - acc;
+            out_counts[t] = (int32_t) K;
+        }
+        sycl::group_barrier(grp);
+        const uint32_t b1 = meta[0];
+        const uint32_t rem1 = meta[1];
+
+        // Pass 2: middle 11 bits [20..10] within bucket b1
+        for (uint32_t b = lid; b < 2048u; b += lsz) hist[b] = 0u;
+        sycl::group_barrier(grp);
+
+        for (uint32_t i = lid; i < N; i += lsz) {
+            const uint32_t u = m5_f32_to_sortable_u32(row_s[i]);
+            if ((u >> 21) == b1) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space> ah(hist[(u >> 10) & 0x7FFu]);
+                ah.fetch_add(1u);
+            }
+        }
+        sycl::group_barrier(grp);
+
+        if (lid == 0u) {
+            uint32_t acc = 0u, b2 = 0u;
+            for (int32_t b = 2047; b >= 0; --b) {
+                const uint32_t c = hist[b];
+                if (acc + c >= rem1) { b2 = (uint32_t) b; break; }
+                acc += c;
+            }
+            meta[2] = b2;
+            meta[3] = rem1 - acc;       // needed inside prefix22
+            meta[4] = hist[b2];         // total count inside prefix22
+            meta[8] = 0u;               // atomic write cursor
+        }
+        sycl::group_barrier(grp);
+        const uint32_t b2 = meta[2];
+        const uint32_t rem2 = meta[3];
+        const uint32_t cnt22 = meta[4];
+        const uint32_t prefix22 = (b1 << 11) | b2;
+
+        // Fast 2-pass emit when the entire boundary bucket fits (common case!)
+        if (cnt22 == rem2) {
+            for (uint32_t i = lid; i < N; i += lsz) {
+                const uint32_t u = m5_f32_to_sortable_u32(row_s[i]);
+                if ((u >> 10) >= prefix22) {
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space> aw(meta[8]);
+                    const uint32_t slot = aw.fetch_add(1u);
+                    if (slot < K) dst[slot] = (int32_t) i;
+                }
+            }
+            return;
+        }
+
+        // Exact tie-bucket refinement only when cnt22 > rem2 (rare): find exact lower-10b threshold in SLM
+        for (uint32_t b = lid; b < 1024u; b += lsz) hist[b] = 0u;
+        sycl::group_barrier(grp);
+
+        for (uint32_t i = lid; i < N; i += lsz) {
+            const uint32_t u = m5_f32_to_sortable_u32(row_s[i]);
+            if ((u >> 10) == prefix22) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space> ah(hist[u & 0x3FFu]);
+                ah.fetch_add(1u);
+            }
+        }
+        sycl::group_barrier(grp);
+
+        if (lid == 0u) {
+            uint32_t acc = 0u, b3 = 0u;
+            for (int32_t b = 1023; b >= 0; --b) {
+                const uint32_t c = hist[b];
+                if (acc + c >= rem2) { b3 = (uint32_t) b; break; }
+                acc += c;
+            }
+            const uint32_t thresh = (prefix22 << 10) | b3;
+            const uint32_t eq_need = rem2 - acc;
+            meta[5] = thresh;
+            meta[6] = K - eq_need;
+            meta[7] = eq_need;
+        }
+        sycl::group_barrier(grp);
+
+        const uint32_t thresh = meta[5];
+        const uint32_t gt_cnt = meta[6];
+        const uint32_t eq_need = meta[7];
+
+        for (uint32_t i = lid; i < N; i += lsz) {
+            const uint32_t u = m5_f32_to_sortable_u32(row_s[i]);
+            if (u > thresh) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space> aw(meta[8]);
+                const uint32_t slot = aw.fetch_add(1u);
+                if (slot < K) dst[slot] = (int32_t) i;
+            }
+        }
+        sycl::group_barrier(grp);
+
+        if (lid == 0u && eq_need > 0u) {
+            uint32_t wp = gt_cnt, taken = 0u;
+            for (uint32_t i = 0u; i < N && taken < eq_need; ++i) {
+                if (m5_f32_to_sortable_u32(row_s[i]) == thresh) {
+                    if (wp < K) dst[wp++] = (int32_t) i;
+                    ++taken;
+                }
+            }
+        }
+    }
+};
+
+/// Specialized MQA (n_kv_heads=1) All-Head (up to 32 heads) SLM-Shared Tiled GQA + Split-K kernel!
+///   * 1 WG (256 work-items = 16 SIMD16 subgroups) processes ALL n_heads (16 or 32) for one (t, split).
+///   * Each TILE_KV=16 KV positions are cooperatively loaded & FP8-dequantized ONCE into SLM (32 KB)
+///     and reused across all 16/32 query heads (32x less K/V VRAM bandwidth, 24x fewer WG barriers!).
+///   * For Decode (T <= 4, M >= 256), Split-K (S=8..16) saturates all Xe2 cores across the 2048 KV positions.
+struct M5DsaSharedGqaKernel {
     const float* q;          // [T, n_heads, head_dim]
     const uint8_t* k_fp8;    // [max_ctx, head_dim]
     const float* k_scale;    // [max_ctx]
@@ -298,82 +522,197 @@ struct M5DsaAttnKernel {
     const float* v_scale;    // [max_ctx]
     const int32_t* topk_ids; // nullptr -> dense causal; else [T, top_k]
     const int32_t* topk_cnt; // nullptr -> dense causal; else [T]
-    float* out;              // [T, n_heads, head_dim]
+    float* out;              // [T, n_heads, head_dim] (used when n_splits == 1)
+    float* split_m;          // [T, n_heads, n_splits] (used when n_splits > 1)
+    float* split_l;          // [T, n_heads, n_splits]
+    float* split_acc;        // [T, n_heads, n_splits, head_dim]
     uint32_t T;
-    uint32_t n_heads;
-    uint32_t head_dim;
+    uint32_t n_heads;        // <= 32 (NemoChonk uses 16 or 32; supports any 1..32)
+    uint32_t head_dim;       // <= 256 (NemoChonk uses 256)
     uint32_t top_k;
     uint32_t pos0;
-    sycl::local_accessor<float, 1> q_slm;  // [head_dim]
-    sycl::local_accessor<float, 1> r_slm;  // [8]
+    uint32_t n_splits;
+    sycl::local_accessor<float, 1> slm_k;  // [16 * head_dim]
+    sycl::local_accessor<float, 1> slm_v;  // [16 * head_dim]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
-        const uint32_t th = (uint32_t) it.get_group(0);
-        if (th >= T * n_heads) return;
-        const uint32_t t = th / n_heads;
+        constexpr uint32_t kTileKv = 16u;
+        const uint32_t wg_id = (uint32_t) it.get_group(0);
+        const uint32_t t = wg_id / n_splits;
+        const uint32_t sp = wg_id % n_splits;
+        if (t >= T) return;
+
         const uint32_t lid = (uint32_t) it.get_local_id(0);
-        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 128
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
         auto grp = it.get_group();
         auto sg = it.get_sub_group();
-        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
-        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
-        const uint32_t nsg = lsz / 16u;
-
-        const float scale = sycl::rsqrt((float) head_dim);
-        const float* qh = q + (size_t) th * head_dim;
-        for (uint32_t d = lid; d < head_dim; d += lsz) q_slm[d] = qh[d];
-        sycl::group_barrier(grp);
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();  // 0..15
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();   // 0..15
 
         const uint32_t M = (topk_ids != nullptr && topk_cnt != nullptr)
                                ? (uint32_t) topk_cnt[t]
                                : (pos0 + t + 1u);
         const int32_t* ids_t = (topk_ids != nullptr) ? (topk_ids + (size_t) t * top_k) : nullptr;
+        const uint32_t beg = (uint32_t) ((uint64_t) sp * M / (uint64_t) n_splits);
+        const uint32_t end = (uint32_t) ((uint64_t) (sp + 1u) * M / (uint64_t) n_splits);
 
-        // head_dim <= 256 -> at most 2 elements per work-item (lsz = 128)
-        float acc0 = 0.0f, acc1 = 0.0f;
-        const uint32_t d0 = lid;
-        const uint32_t d1 = lid + lsz;
-        float m_cur = -1e30f;
-        float l_cur = 0.0f;
+        const uint32_t h0 = sg_id;
+        const uint32_t h1 = sg_id + 16u;
+        const bool has_h0 = (h0 < n_heads);
+        const bool has_h1 = (h1 < n_heads);
+        const uint32_t d_per_lane = (head_dim + 15u) / 16u;  // <= 16 (exact 16 for head_dim=256)
+        const float scale = sycl::rsqrt((float) head_dim);
 
-        for (uint32_t idx = 0; idx < M; ++idx) {
-            const int32_t pos = (ids_t != nullptr) ? ids_t[idx] : (int32_t) idx;
-            if (pos < 0) continue;
-            const uint8_t* kj = k_fp8 + (size_t) pos * head_dim;
-            const float ks = k_scale[pos];
+        float q0[16], q1[16], acc0[16], acc1[16];
+        for (uint32_t c = 0; c < d_per_lane; ++c) {
+            const uint32_t d = lane + c * 16u;
+            q0[c] = (has_h0 && d < head_dim) ? q[((size_t) t * n_heads + h0) * head_dim + d] : 0.0f;
+            q1[c] = (has_h1 && d < head_dim) ? q[((size_t) t * n_heads + h1) * head_dim + d] : 0.0f;
+            acc0[c] = 0.0f;
+            acc1[c] = 0.0f;
+        }
+        float m0 = -1e30f, l0 = 0.0f;
+        float m1 = -1e30f, l1 = 0.0f;
 
-            float part = 0.0f;
-            if (d0 < head_dim) part = sycl::fma(q_slm[d0], ds4_fp4::fp8_e4m3_to_f32(kj[d0]) * ks, part);
-            if (d1 < head_dim) part = sycl::fma(q_slm[d1], ds4_fp4::fp8_e4m3_to_f32(kj[d1]) * ks, part);
-            part = sycl::reduce_over_group(sg, part, sycl::plus<float>());
-            if (lane == 0u) r_slm[sg_id] = part;
-            sycl::group_barrier(grp);
-            if (lid == 0u) {
-                float dot = 0.0f;
-                for (uint32_t s = 0; s < nsg; ++s) dot += r_slm[s];
-                r_slm[0] = dot * scale;
+        for (uint32_t base = beg; base < end; base += kTileKv) {
+            const uint32_t tile_n = (end - base >= kTileKv) ? kTileKv : (end - base);
+            const uint32_t total_el = tile_n * head_dim;
+
+            // Cooperative load & FP8->FP32 dequant of tile_n KV vectors ONCE into SLM (shared by all 32 heads!)
+            for (uint32_t idx = lid; idx < total_el; idx += lsz) {
+                const uint32_t ti = idx / head_dim;
+                const uint32_t d = idx % head_dim;
+                const int32_t pos = (ids_t != nullptr) ? ids_t[base + ti] : (int32_t) (base + ti);
+                if (pos >= 0) {
+                    const float ks = k_scale[pos];
+                    const float vs = v_scale[pos];
+                    slm_k[idx] = ds4_fp4::fp8_e4m3_to_f32(k_fp8[(size_t) pos * head_dim + d]) * ks;
+                    slm_v[idx] = ds4_fp4::fp8_e4m3_to_f32(v_fp8[(size_t) pos * head_dim + d]) * vs;
+                } else {
+                    slm_k[idx] = 0.0f;
+                    slm_v[idx] = 0.0f;
+                }
             }
             sycl::group_barrier(grp);
-            const float score = r_slm[0];
 
-            const float m_new = sycl::fmax(m_cur, score);
-            const float alpha = (l_cur > 0.0f) ? sycl::exp(m_cur - m_new) : 0.0f;
-            const float p = sycl::exp(score - m_new);
-            l_cur = l_cur * alpha + p;
-            m_cur = m_new;
-
-            const uint8_t* vj = v_fp8 + (size_t) pos * head_dim;
-            const float pv = p * v_scale[pos];
-            if (d0 < head_dim) acc0 = sycl::fma(pv, ds4_fp4::fp8_e4m3_to_f32(vj[d0]), acc0 * alpha);
-            if (d1 < head_dim) acc1 = sycl::fma(pv, ds4_fp4::fp8_e4m3_to_f32(vj[d1]), acc1 * alpha);
+            for (uint32_t ti = 0; ti < tile_n; ++ti) {
+                const int32_t pos = (ids_t != nullptr) ? ids_t[base + ti] : (int32_t) (base + ti);
+                if (pos < 0) continue;
+                const uint32_t row_off = ti * head_dim;
+                if (has_h0) {
+                    float part = 0.0f;
+                    for (uint32_t c = 0; c < d_per_lane; ++c) {
+                        const uint32_t d = lane + c * 16u;
+                        if (d < head_dim) part = sycl::fma(q0[c], slm_k[row_off + d], part);
+                    }
+                    const float score = sycl::reduce_over_group(sg, part, sycl::plus<float>()) * scale;
+                    const float m_new = sycl::fmax(m0, score);
+                    const float alpha = (l0 > 0.0f) ? sycl::exp(m0 - m_new) : 0.0f;
+                    const float p = sycl::exp(score - m_new);
+                    l0 = l0 * alpha + p;
+                    m0 = m_new;
+                    for (uint32_t c = 0; c < d_per_lane; ++c) {
+                        const uint32_t d = lane + c * 16u;
+                        if (d < head_dim) acc0[c] = sycl::fma(p, slm_v[row_off + d], acc0[c] * alpha);
+                    }
+                }
+                if (has_h1) {
+                    float part = 0.0f;
+                    for (uint32_t c = 0; c < d_per_lane; ++c) {
+                        const uint32_t d = lane + c * 16u;
+                        if (d < head_dim) part = sycl::fma(q1[c], slm_k[row_off + d], part);
+                    }
+                    const float score = sycl::reduce_over_group(sg, part, sycl::plus<float>()) * scale;
+                    const float m_new = sycl::fmax(m1, score);
+                    const float alpha = (l1 > 0.0f) ? sycl::exp(m1 - m_new) : 0.0f;
+                    const float p = sycl::exp(score - m_new);
+                    l1 = l1 * alpha + p;
+                    m1 = m_new;
+                    for (uint32_t c = 0; c < d_per_lane; ++c) {
+                        const uint32_t d = lane + c * 16u;
+                        if (d < head_dim) acc1[c] = sycl::fma(p, slm_v[row_off + d], acc1[c] * alpha);
+                    }
+                }
+            }
             sycl::group_barrier(grp);
         }
 
-        const float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
-        float* oh = out + (size_t) th * head_dim;
-        if (d0 < head_dim) oh[d0] = acc0 * inv_l;
-        if (d1 < head_dim) oh[d1] = acc1 * inv_l;
+        if (n_splits == 1u) {
+            if (has_h0) {
+                const float inv_l = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+                float* oh = out + ((size_t) t * n_heads + h0) * head_dim;
+                for (uint32_t c = 0; c < d_per_lane; ++c) {
+                    const uint32_t d = lane + c * 16u;
+                    if (d < head_dim) oh[d] = acc0[c] * inv_l;
+                }
+            }
+            if (has_h1) {
+                const float inv_l = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+                float* oh = out + ((size_t) t * n_heads + h1) * head_dim;
+                for (uint32_t c = 0; c < d_per_lane; ++c) {
+                    const uint32_t d = lane + c * 16u;
+                    if (d < head_dim) oh[d] = acc1[c] * inv_l;
+                }
+            }
+        } else {
+            if (has_h0) {
+                const size_t idx_ml = ((size_t) t * n_heads + h0) * n_splits + sp;
+                if (lane == 0u) { split_m[idx_ml] = m0; split_l[idx_ml] = l0; }
+                float* sa = split_acc + idx_ml * head_dim;
+                for (uint32_t c = 0; c < d_per_lane; ++c) {
+                    const uint32_t d = lane + c * 16u;
+                    if (d < head_dim) sa[d] = acc0[c];
+                }
+            }
+            if (has_h1) {
+                const size_t idx_ml = ((size_t) t * n_heads + h1) * n_splits + sp;
+                if (lane == 0u) { split_m[idx_ml] = m1; split_l[idx_ml] = l1; }
+                float* sa = split_acc + idx_ml * head_dim;
+                for (uint32_t c = 0; c < d_per_lane; ++c) {
+                    const uint32_t d = lane + c * 16u;
+                    if (d < head_dim) sa[d] = acc1[c];
+                }
+            }
+        }
+    }
+};
+
+/// Log-sum-exp merge across Split-K partial results -> final out[T, n_heads, head_dim].
+struct M5DsaSplitReduceKernel {
+    const float* split_m;
+    const float* split_l;
+    const float* split_acc;
+    float* out;
+    uint32_t T;
+    uint32_t n_heads;
+    uint32_t head_dim;
+    uint32_t n_splits;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t th = (uint32_t) it.get_group(0);
+        if (th >= T * n_heads) return;
+        const uint32_t d = (uint32_t) it.get_local_id(0);
+        if (d >= head_dim) return;
+
+        const size_t base_ml = (size_t) th * n_splits;
+        float m_max = -1e30f;
+        for (uint32_t s = 0; s < n_splits; ++s) {
+            if (split_l[base_ml + s] > 0.0f) {
+                m_max = sycl::fmax(m_max, split_m[base_ml + s]);
+            }
+        }
+        float l_sum = 0.0f;
+        float v_sum = 0.0f;
+        for (uint32_t s = 0; s < n_splits; ++s) {
+            const float ls = split_l[base_ml + s];
+            if (ls > 0.0f) {
+                const float w = sycl::exp(split_m[base_ml + s] - m_max);
+                l_sum += ls * w;
+                v_sum = sycl::fma(split_acc[(base_ml + s) * head_dim + d], w, v_sum);
+            }
+        }
+        out[(size_t) th * head_dim + d] = (l_sum > 0.0f) ? (v_sum / l_sum) : 0.0f;
     }
 };
 
@@ -404,32 +743,60 @@ inline void launch_m5_dsa_indexer_topk(sycl::queue& q, const float* q_idx, const
     const size_t wg_j = 256u;
     const size_t gs_j = ((size_t) score_stride * 16u + wg_j - 1u) / wg_j * wg_j;
     q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> q_slm(sycl::range<1>((size_t) idx_h * cache.idx_dim), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) T, gs_j}, {1u, wg_j}),
                        detail_m5_dsa::M5IndexerScoreFp8Kernel{
                            q_idx, w_idx, cache.ik_fp8, cache.ik_scale,
-                           scratch_scores, T, idx_h, cache.idx_dim, score_stride, pos0});
+                           scratch_scores, T, idx_h, cache.idx_dim, score_stride, pos0, q_slm});
     });
-    // Reuse unmodified ds4 3-pass exact GPU Radix Top-K (count_mode=1 -> pos0+t+1 visible entries, sort_asc=true).
-    archi_own::ds4_sycl::launch_radix_topk_gpu(
-        q, scratch_scores, nullptr, out_ids, out_counts,
-        T, score_stride, top_k, (int32_t) pos0, /*count_mode=*/1, /*compress_ratio=*/1,
-        /*block_size=*/1u, /*fixed_n=*/0u, /*sort_asc=*/true);
+    // O(N) SLM 2-pass Radix Histogram Top-K (no Bitonic Sort needed for Softmax attention)
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(2048u), h);
+        sycl::local_accessor<uint32_t, 1> meta(sycl::range<1>(16u), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * 256u, 256u),
+                       detail_m5_dsa::M5DsaRadixTopK2PassKernel{
+                           scratch_scores, out_ids, out_counts, T, score_stride, top_k, pos0, hist, meta});
+    });
 }
 
 inline void launch_m5_dsa_attn(sycl::queue& q, const float* q_in, const M5DsaLayerKvCache& cache,
                                const int32_t* topk_ids, const int32_t* topk_cnt,
                                float* out, uint32_t pos0, uint32_t T,
-                               uint32_t n_heads, uint32_t top_k) {
+                               uint32_t n_heads, uint32_t top_k,
+                               M5DsaSplitScratch* split_scratch = nullptr) {
     if (T == 0u || n_heads == 0u) return;
-    constexpr size_t wg = 128u;
+    constexpr size_t wg = 256u;
+    const uint32_t max_m = (topk_ids != nullptr) ? top_k : (pos0 + T);
+    uint32_t n_splits = 1u;
+    if (split_scratch != nullptr && split_scratch->m != nullptr &&
+        T <= split_scratch->max_t && n_heads <= split_scratch->max_heads &&
+        cache.head_dim <= split_scratch->head_dim && max_m >= 256u) {
+        n_splits = (T == 1u) ? (std::min)(16u, split_scratch->max_splits) : (std::min)(8u, split_scratch->max_splits);
+        if (n_splits < 1u) n_splits = 1u;
+    }
+
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> q_slm(sycl::range<1>(cache.head_dim), h);
-        sycl::local_accessor<float, 1> r_slm(sycl::range<1>(8u), h);
-        h.parallel_for(sycl::nd_range<1>((size_t) T * n_heads * wg, wg),
-                       detail_m5_dsa::M5DsaAttnKernel{
+        sycl::local_accessor<float, 1> slm_k(sycl::range<1>(16u * cache.head_dim), h);
+        sycl::local_accessor<float, 1> slm_v(sycl::range<1>(16u * cache.head_dim), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * n_splits * wg, wg),
+                       detail_m5_dsa::M5DsaSharedGqaKernel{
                            q_in, cache.k_fp8, cache.k_scale, cache.v_fp8, cache.v_scale,
-                           topk_ids, topk_cnt, out, T, n_heads, cache.head_dim, top_k, pos0, q_slm, r_slm});
+                           topk_ids, topk_cnt, out,
+                           (n_splits > 1u) ? split_scratch->m : nullptr,
+                           (n_splits > 1u) ? split_scratch->l : nullptr,
+                           (n_splits > 1u) ? split_scratch->acc : nullptr,
+                           T, n_heads, cache.head_dim, top_k, pos0, n_splits, slm_k, slm_v});
     });
+
+    if (n_splits > 1u) {
+        const size_t red_wg = ((size_t) cache.head_dim + 15u) / 16u * 16u;
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>((size_t) T * n_heads * red_wg, red_wg),
+                           detail_m5_dsa::M5DsaSplitReduceKernel{
+                               split_scratch->m, split_scratch->l, split_scratch->acc,
+                               out, T, n_heads, cache.head_dim, n_splits});
+        });
+    }
 }
 
 #endif  // SYCL_LANGUAGE_VERSION

@@ -467,6 +467,7 @@ def run_suite(
     quick: bool = False,
     out_path: pathlib.Path | None = None,
     resume: bool = False,
+    preset: str = "m5",
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if resume and out_path is not None and out_path.exists():
@@ -514,20 +515,22 @@ def run_suite(
             **sampling,
         })
 
-        # Axis 2: Short / 4K / 32K Prefill & Decode + low/high effort TTFT (strictly Cold Prefill)
+        # Axis 2: Short / 4K / 32K Prefill & Decode + none/low/high effort TTFT (strictly Cold Prefill)
         axis2: list[dict[str, Any]] = []
         lengths = [("short", 20), ("4k", 2200)] + ([] if quick else [("32k", 17000)])
+        efforts = ("none", "low", "high") if preset == "m5" else ("low", "high")
         for lname, n_words in lengths:
             base_prompt = make_long_prompt(n_words) if n_words > 50 else "Explain KV cache compression in 3 sentences."
-            for effort in ("low", "high"):
+            for effort in efforts:
                 reset_conv()
                 prompt = f"[Eval {lname}/{effort}] " + base_prompt
                 print(f"[{target_label}] Axis 2: {lname} effort={effort}...", flush=True)
+                en_think = (effort != "none") if preset == "m5" else (effort == "high")
                 payload = {
                     "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 512 if effort == "low" else 2048,
+                    "max_tokens": 256 if effort == "none" else (512 if effort == "low" else 2048),
                     "reasoning_effort": effort,
-                    "enable_thinking": (effort == "high"),
+                    "enable_thinking": en_think,
                     **sampling,
                 }
                 res = chat_stream(base_url, payload)
@@ -575,12 +578,53 @@ def run_suite(
                 print(f"  [Axis 3 {idx}/{len(ja_items)}] {item['id']} chars={stats['chars']} non_cp932={stats['non_cp932_chars']} dec={r['decode_tok_s']:.1f} tok/s", flush=True)
         out["axis3_japanese"] = {
             "count": len(ja_res),
+            "empty_answers": sum(1 for x in ja_res if x["chars"] == 0),
             "total_non_cp932": sum(x["non_cp932_chars"] for x in ja_res),
             "total_ja_ascii_periods": sum(x["ja_ascii_periods"] for x in ja_res),
             "total_missing_comma_runs": sum(x["missing_comma_runs"] for x in ja_res),
             "loop_collapses": sum(1 for x in ja_res if x["loop_collapse"]),
             "items": ja_res,
         }
+        checkpoint()
+
+    # Axis 3b (M5 instant mode subset): effort="none" on 8 representative Japanese prompts
+    if preset == "m5" and "axis3_instant_subset" not in out:
+        inst_ids = {"ja_tech_01", "ja_tech_04", "ja_keigo_01", "ja_keigo_05", "ja_sum_01", "ja_sum_03", "ja_term_01", "ja_term_03"}
+        inst_items = [x for x in JA_24_PROMPTS if x["id"] in inst_ids]
+        if quick:
+            inst_items = inst_items[:2]
+        inst_res: list[dict[str, Any]] = []
+        print(f"[{target_label}] Axis 3b: Japanese instant mode effort=none ({len(inst_items)} prompts)...", flush=True)
+        for item in inst_items:
+            reset_conv()
+            r = chat_stream(base_url, {
+                "messages": [{"role": "user", "content": item["prompt"]}],
+                "max_tokens": 1024,
+                "reasoning_effort": "none",
+                "enable_thinking": False,
+                **sampling,
+            })
+            stats = analyze_japanese(r["content"])
+            inst_res.append({
+                "id": item["id"],
+                "cat": item["cat"],
+                **stats,
+                "reasoning_chars": len(r["reasoning"]),
+                "first_token_ttft_ms": round(r["first_token_ttft_ms"], 1),
+                "visible_ttft_ms": round(r["visible_ttft_ms"], 1),
+                "decode_tok_s": round(r["decode_tok_s"], 2),
+                "loop_collapse": detect_loop_collapse(r["content"]),
+                "preview": r["content"][:160],
+            })
+        out["axis3_instant_subset"] = {
+            "count": len(inst_res),
+            "empty_answers": sum(1 for x in inst_res if x["chars"] == 0),
+            "total_non_cp932": sum(x["non_cp932_chars"] for x in inst_res),
+            "loop_collapses": sum(1 for x in inst_res if x["loop_collapse"]),
+            "mean_visible_ttft_ms": round(sum(x["visible_ttft_ms"] for x in inst_res) / len(inst_res), 1) if inst_res else 0.0,
+            "items": inst_res,
+        }
+        print(f"  [Axis 3b instant] mean_vis_ttft={out['axis3_instant_subset']['mean_visible_ttft_ms']}ms non_cp932={out['axis3_instant_subset']['total_non_cp932']} empty={out['axis3_instant_subset']['empty_answers']}", flush=True)
         checkpoint()
 
     # Axis 4: Reasoning/Code (12) + CWE (4, max_tokens=4096) + Tool Calling (8) + JSON Schema (6)
@@ -619,15 +663,19 @@ def run_suite(
                 **sampling,
             })
             cwe_hit = item["cwe"].lower() in (r["content"] + " " + r["reasoning"]).lower()
+            cwe_vis = item["cwe"].lower() in r["content"].lower()
+            has_vis = len(r["content"].strip()) > 30
             cwe_res.append({
                 "id": item["id"],
                 "expected_cwe": item["cwe"],
                 "cwe_identified": cwe_hit,
+                "cwe_in_content": cwe_vis,
+                "has_visible_content": has_vis,
                 "completion_tokens": r["completion_tokens"],
                 "loop_collapse": detect_loop_collapse(r["content"]) or detect_loop_collapse(r["reasoning"]),
                 "preview": r["content"][:160],
             })
-            print(f"  [Axis 4b {idx}/{len(cwe_items)}] {item['id']} ({item['cwe']}) hit={cwe_hit} gen={r['completion_tokens']} loop={cwe_res[-1]['loop_collapse']}", flush=True)
+            print(f"  [Axis 4b {idx}/{len(cwe_items)}] {item['id']} ({item['cwe']}) hit={cwe_hit} vis={cwe_vis} gen={r['completion_tokens']} loop={cwe_res[-1]['loop_collapse']}", flush=True)
 
         tc_res = []
         print(f"[{target_label}] Axis 4c: Tool Calling ({len(tc_items)} prompts)...", flush=True)
@@ -666,6 +714,8 @@ def run_suite(
             "code_answered": sum(1 for x in code_res if x["has_code_or_answer"]),
             "cwe_count": len(cwe_res),
             "cwe_identified": sum(1 for x in cwe_res if x["cwe_identified"]),
+            "cwe_in_content": sum(1 for x in cwe_res if x["cwe_in_content"]),
+            "cwe_visible_reached": sum(1 for x in cwe_res if x["has_visible_content"]),
             "tool_call_pass": sum(1 for x in tc_res if x["pass"]),
             "tool_call_total": len(tc_res),
             "json_schema_pass": sum(1 for x in js_res if x["pass"]),
@@ -716,6 +766,21 @@ def run_suite(
                 print(f"  [Axis 5 {pid} scale={sc}] gen={r['completion_tokens']} think={len(r['reasoning'])}ch ans={len(r['content'])}ch vis={r['visible_ttft_ms']:.0f}ms", flush=True)
         out["axis5_cvec"] = axis5
         checkpoint()
+
+    # Record final /metrics snapshot including cumulative measured l1_hit_rate
+    try:
+        fm = http_get_json(f"{base_url}/metrics")
+        out["final_metrics"] = fm
+        tot = fm.get("totals") or {}
+        l1_h = int(tot.get("l1_hits") or 0)
+        l1_l = int(tot.get("l1_lookups") or 0)
+        out["l1_hit_rate"] = round(l1_h / l1_l, 6) if l1_l > 0 else float(fm.get("l1_hit_rate") or 0.0)
+        out["l1_hits_total"] = l1_h
+        out["l1_lookups_total"] = l1_l
+        print(f"[{target_label}] Cumulative L1 hit rate: {out['l1_hit_rate']*100:.2f}% ({l1_h}/{l1_l})", flush=True)
+    except Exception as e:
+        out["final_metrics_error"] = str(e)
+    checkpoint()
     return out
 
 
@@ -737,7 +802,7 @@ def main() -> int:
     )
     scales = [float(x) for x in args.cvec_scales.split(",") if x.strip()]
     out_p = pathlib.Path(args.out_json)
-    res = run_suite(args.url, args.label, sampling, scales, quick=args.quick, out_path=out_p, resume=args.resume)
+    res = run_suite(args.url, args.label, sampling, scales, quick=args.quick, out_path=out_p, resume=args.resume, preset=args.preset)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"[bench_h_vs_m5] {args.label} done -> {out_p}", flush=True)

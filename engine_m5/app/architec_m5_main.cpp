@@ -290,6 +290,70 @@ int run_m5_selftest() {
             std::fprintf(stderr, "[m5-selftest] [PASS] Xe2 SLM Tiled GEMM (BF16=%.2e, FP8=%.2e)\n", max_b, max_8);
         }
 
+        // 6. DSA SLM 2-pass Radix Top-K + 32-Head Split-K Shared GQA parity (M=300, top_k=64, n_heads=32, hd=256)
+        {
+            const uint32_t n_kv = 300u, n_heads = 32u, hd = 256u, idx_h = 4u, idx_d = 128u, top_k = 64u;
+            std::vector<float> k_in(n_kv * hd), v_in(n_kv * hd), ik_in(n_kv * idx_d);
+            for (size_t i = 0; i < k_in.size(); ++i) {
+                k_in[i] = std::sin((float) i * 0.031f) * 0.6f;
+                v_in[i] = std::cos((float) i * 0.027f) * 0.5f;
+            }
+            for (size_t i = 0; i < ik_in.size(); ++i) ik_in[i] = std::sin((float) i * 0.053f) * 0.7f;
+            std::vector<float> q_in(n_heads * hd), q_idx(idx_h * idx_d), w_idx(idx_h);
+            for (size_t i = 0; i < q_in.size(); ++i) q_in[i] = std::cos((float) i * 0.041f) * 0.6f;
+            for (size_t i = 0; i < q_idx.size(); ++i) q_idx[i] = std::sin((float) i * 0.067f) * 0.8f;
+            for (uint32_t h = 0; h < idx_h; ++h) w_idx[h] = 0.5f + 0.25f * (float) h;
+
+            std::vector<uint8_t> k8(n_kv * hd), v8(n_kv * hd), ik8(n_kv * idx_d);
+            std::vector<float> ks(n_kv), vs(n_kv), iks(n_kv), out_cpu(n_heads * hd);
+            m5_dsa_store_kv_cpu(k_in.data(), v_in.data(), ik_in.data(),
+                                k8.data(), ks.data(), v8.data(), vs.data(), ik8.data(), iks.data(),
+                                0u, n_kv, hd, idx_d);
+            m5_dsa_attn_cpu(q_in.data(), k8.data(), ks.data(), v8.data(), vs.data(),
+                            q_idx.data(), w_idx.data(), ik8.data(), iks.data(),
+                            out_cpu.data(), n_kv - 1u, 1u, n_heads, hd, idx_h, idx_d, top_k);
+
+            M5DsaLayerKvCache kv{};
+            M5DsaSplitScratch sp{};
+            if (!kv.alloc(q, n_kv, hd, idx_d) || !sp.alloc(q, 4u, n_heads, 16u, hd)) {
+                std::fprintf(stderr, "[m5-selftest] FAIL DSA alloc\n"); return 1;
+            }
+            float* d_k = sycl::malloc_device<float>(k_in.size(), q);
+            float* d_v = sycl::malloc_device<float>(v_in.size(), q);
+            float* d_ik = sycl::malloc_device<float>(ik_in.size(), q);
+            float* d_q = sycl::malloc_device<float>(q_in.size(), q);
+            float* d_qi = sycl::malloc_device<float>(q_idx.size(), q);
+            float* d_wi = sycl::malloc_device<float>(w_idx.size(), q);
+            float* d_sc = sycl::malloc_device<float>(n_kv, q);
+            int32_t* d_tk = sycl::malloc_device<int32_t>(top_k, q);
+            int32_t* d_cnt = sycl::malloc_device<int32_t>(1, q);
+            float* d_o = sycl::malloc_device<float>(n_heads * hd, q);
+            q.memcpy(d_k, k_in.data(), k_in.size() * sizeof(float));
+            q.memcpy(d_v, v_in.data(), v_in.size() * sizeof(float));
+            q.memcpy(d_ik, ik_in.data(), ik_in.size() * sizeof(float));
+            q.memcpy(d_q, q_in.data(), q_in.size() * sizeof(float));
+            q.memcpy(d_qi, q_idx.data(), q_idx.size() * sizeof(float));
+            q.memcpy(d_wi, w_idx.data(), w_idx.size() * sizeof(float));
+
+            launch_m5_dsa_store_kv(q, d_k, d_v, d_ik, kv, 0u, n_kv);
+            launch_m5_dsa_indexer_topk(q, d_qi, d_wi, kv, d_sc, d_tk, d_cnt, n_kv - 1u, 1u, idx_h, top_k);
+            launch_m5_dsa_attn(q, d_q, kv, d_tk, d_cnt, d_o, n_kv - 1u, 1u, n_heads, top_k, &sp);
+            std::vector<float> out_gpu(n_heads * hd);
+            q.memcpy(out_gpu.data(), d_o, out_gpu.size() * sizeof(float)).wait();
+            sycl::free(d_k, q); sycl::free(d_v, q); sycl::free(d_ik, q); sycl::free(d_q, q);
+            sycl::free(d_qi, q); sycl::free(d_wi, q); sycl::free(d_sc, q); sycl::free(d_tk, q);
+            sycl::free(d_cnt, q); sycl::free(d_o, q);
+            sp.free(q); kv.free(q);
+
+            float max_err = 0.0f;
+            for (size_t i = 0; i < out_cpu.size(); ++i) max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
+            if (max_err > 1e-4f) {
+                std::fprintf(stderr, "[m5-selftest] FAIL DSA 32-Head Split-K GQA max_err=%.3e\n", max_err);
+                return 1;
+            }
+            std::fprintf(stderr, "[m5-selftest] [PASS] DSA 2-pass Radix Top-K + 32-Head SLM GQA (max_err=%.2e)\n", max_err);
+        }
+
         std::fprintf(stderr, "[m5-selftest] ALL PASS\n");
         return 0;
     } catch (const std::exception& ex) {

@@ -452,6 +452,7 @@ public:
         if (q_) {
             try { q_->wait(); } catch (...) {}
             cvec_.release(*q_);
+            dsa_split_scratch_.free(*q_);
             for (auto& kc : dsa_kv_) kc.free(*q_);
             dsa_kv_.clear();
             for (void* p : dev_allocs_) {
@@ -1212,6 +1213,12 @@ private:
                 return false;
             }
         }
+        if (n_dsa > 0u) {
+            if (!dsa_split_scratch_.alloc(*q_, 4u, (std::max)(hp.n_head, 32u), 16u, hp.head_dim)) {
+                err = "M5Engine: VRAM OOM allocating DSA Split-K scratch";
+                return false;
+            }
+        }
 
         const size_t s_elems = (size_t) hp.ssm_n_group * hp.ssm_d_state * hp.d_v();
         const size_t c_elems = (size_t) (hp.ssm_conv_k - 1u) * hp.gdp_qkv_channels();
@@ -1437,7 +1444,7 @@ private:
                 launch_m5_dsa_attn(*q_, d_qkv_, kv,
                                    use_sparse ? d_idx_topk_ : nullptr,
                                    use_sparse ? d_idx_cnt_ : nullptr,
-                                   d_gdp_o_, pos0, T, n_h, hp.indexer_top_k);
+                                   d_gdp_o_, pos0, T, n_h, hp.indexer_top_k, &dsa_split_scratch_);
                 launch_m5_linear_t(dl.wo, d_gdp_o_, d_attn_out_, T, D, n_h * hd, n_h * hd, D, false);
             }
 
@@ -1881,6 +1888,7 @@ private:
 
     // Recurrent & KV states
     std::vector<M5DsaLayerKvCache> dsa_kv_;
+    M5DsaSplitScratch dsa_split_scratch_{};
     std::vector<float*> gdp_state_ptrs_;
     std::vector<float*> gdp_conv_ptrs_;
 
