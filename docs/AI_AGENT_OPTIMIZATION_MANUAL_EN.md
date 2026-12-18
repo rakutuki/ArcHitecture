@@ -1,5 +1,5 @@
 <!-- Origin: own (ArcHitecture) -->
-# AI Agent PC Optimization Runbook (ArcHitecture v1.13.0)
+# AI Agent PC Optimization Runbook (ArcHitecture v1.14.0)
 
 Target agents: Local `Qwen4` (35B class) / `Qwen3.8` / `Gemini` / `Claude`
 Goal: Run headless PC hardware diagnostics, deterministically select the optimal profile (`X / H / N / L / S`), context length, and Speed Mode, verify with a short smoke test, and safely save to `config/profiles/ai-optimized.json`.

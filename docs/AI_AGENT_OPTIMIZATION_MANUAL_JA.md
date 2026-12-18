@@ -1,5 +1,5 @@
 <!-- Origin: own (ArcHitecture) -->
-# AI エージェント向け PC 最適化手順マニュアル (ArcHitecture v1.13.0)
+# AI エージェント向け PC 最適化手順マニュアル (ArcHitecture v1.14.0)
 
 対象エージェント: ローカル `Qwen4` (35B クラス) / `Qwen3.8` / `Gemini` / `Claude`
 目的: ユーザーの PC ハードウェア規模をヘッドレス診断し、最適なプロファイル (`X / H / N / L / S`)・コンテキスト長・Speed Mode を決定論的に選定し、スモーク検証のうえ `config/profiles/ai-optimized.json` へ安全保存する。

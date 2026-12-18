@@ -4,7 +4,7 @@
 
 **English** | [日本語](ARCHITECTURE.ja.md)
 
-This document describes the internal architecture, binary composition, hardware scaling mechanisms, runtime controls, and repository structure of **ArcHitecture-core v1.6.0**. For everyday setup and usage, start from the top-level [README](../README.md).
+This document describes the internal architecture, binary composition, hardware scaling mechanisms, runtime controls, and repository structure of **ArcHitecture-core v1.14.0**. For everyday setup and usage, start from the top-level [README](../README.md).
 
 ## 1. Engine Suite & Binary Composition
 
@@ -12,9 +12,9 @@ ArcHitecture-core is built completely offline with **0 external library links**,
 
 | Binary | Embedded Version | Approx. Size | License | Role & Technical Summary |
 |---|---|---:|---|---|
-| `architec.exe` | `architec-core-1.6.0` | ~28.52 MiB | `LGPL-3.0-or-later` (+ GPLv3 Sec. 7) | Mainline `Qwen3.8-Flash-Next` engine (`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`). 92 SPIR-V device images (`13,315,068 B`, `ContractionOff 13/275`), offline clean build in ~89.9 s. |
-| `architec-q4.exe` | `architec-q4-1.6.0` | ~29.33 MiB | `LGPL-3.0-or-later` (+ GPLv3 Sec. 7) | Dedicated `Qwen4-35B-A3B` engine (`ArcHitecture-F`, `F-loop` & `S`). Isolated `engine_q4/` overlay (`96` SPIR-V images, `ContractionOff 13/275`), embedded MTP, 4-slot batching, Adaptive Looped Core, 3-tier UMA. |
-| `architec-m5.exe` | `architec-m5-1.0.0` | ~2.1 MiB | `MIT` | Standalone `Mistral 5 Nano Preview` (`95B-A7B MXFP4`, text-only) engine. Isolated `engine_m5/` + `own/m5/` (`4` SPIR-V images, `ContractionOff=0`), Xe2 XMX DPAS, Doorbell SYCL Command Graph, zero-commit `ro_map` pack cache. |
+| `architec.exe` | `architec-core-1.14.0` | ~28.52 MiB | `LGPL-3.0-or-later` (+ GPLv3 Sec. 7) | Mainline `Qwen3.8-Flash-Next` engine (`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`). 92 SPIR-V device images (`13,315,068 B`, `ContractionOff 13/275`), offline clean build in ~89.9 s. |
+| `architec-q4.exe` | `architec-q4-1.12.0` | ~29.33 MiB | `LGPL-3.0-or-later` (+ GPLv3 Sec. 7) | Dedicated `Qwen4-35B-A3B` engine (`ArcHitecture-F`, `F-loop` & `S`). Isolated `engine_q4/` overlay (`96` SPIR-V images, `ContractionOff 13/275`), embedded MTP, 4-slot batching, Adaptive Looped Core, 3-tier UMA. |
+| `architec-m5.exe` | `architec-m5-1.14.0` | ~2.1 MiB | `MIT` | Standalone `Mistral 5 Nano Preview` (`95B-A7B MXFP4`, text-only) engine. Isolated `engine_m5/` + `own/m5/` (`4` SPIR-V images, `ContractionOff=0`), Xe2 XMX DPAS, Doorbell SYCL Command Graph, zero-commit `ro_map` pack cache. |
 | `architec-vision.exe` | `architec-vision-core-1.3.0` | ~298.0 KiB | `MIT` | Pure-CPU multimodal Vision encoder with 3-ISA runtime dispatch (`avx512` / `avxvnni` / `avx2`), 0 GPU DLLs, and 0 resident VRAM (supports both Qwen3.8 and Qwen4 `mmproj`). |
 | `architec-launcher.exe` | `architec-launcher-1.3.0` | ~0.92 MiB | `MIT` | Pure C++20 + Win32 native GUI launcher with embedded multi-size icon (`16/32/48/256 px`), live telemetry, 5-model onboarding, conversation manager, and pre-launch GGUF/adapter checks. |
 | `architec-device.exe`, `architec-gguf.exe`, `architec-dequant.exe`, `architec-plan.exe` | — | ~74–871 KiB | `LGPL-3.0+` / `MIT` | Standalone CLI utilities for SYCL/CPU capability probing, offline GGUF inspection, dequantization self-tests, and VRAM placement planning. |

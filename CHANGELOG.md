@@ -3,7 +3,11 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
-## [Unreleased]
+## [1.14.0] - 2026-12-19
+
+**Promotes `ArcHitecture-M5` (`Mistral 5 Nano Preview` / `NemoChonk-Nano-95B-A7B-Preview` 95B-A7B `MXFP4`, text-only) to a first-class Engine, CLI, and 6-Preset Factory Profile (`X / H / N / M5 / L / S`) with PII-free bundled Factory expert profile, safe automatic `--pack-cache`, `reasoning_effort` (`none` = instant `0.26 s` TTFT), and `3072d` × 3-stream Rank-2 Control Vector integration.**
+
+All existing inference kernels (`engine/` inference kernels, `engine_q4/`, `engine_ds4/`, `include/`, `include_q4/`, and `own/runtime/eviction_guard_b70.hpp`) remain **0-line modified** from `v1.13.0`, preserving byte-identical embedded SYCL SPIR-V images on `architec.exe` (`92 images / 13,340,924 B`), `architec-q4.exe` (`96 images / 13,440,028 B`), and `architec-ds4.exe` (`7 images / 2,509,548 B`, `ContractionOff == 0`), with `ContractionOff == 0` on `architec-m5.exe` (`4` SPIR-V images).
 
 ### Added
 - **`ArcHitecture-M5` (`Mistral 5 Nano Preview` / `NemoChonk-Nano-95B-A7B-Preview` 95B-A7B `MXFP4`, text-only) full GUI/CLI/profile promotion**:
@@ -11,6 +15,10 @@ All notable changes to ArcHitecture-core are recorded here. The format follows K
   - Bundled PII-free Factory expert routing profile (`assets/m5-expert-profile-factory.json`, 28 MoE layers / 512 experts) with 2-tier Personal → Factory resolution for out-of-the-box **`90.0%` L1 hit rate** (`40.9–44.8 tok/s` decode, **`14.9–16.4 s`** warm pack boot, `35.5–48.6 GiB` free RAM on 64 GB + Arc Pro B70).
   - Integrated safe automatic `--pack-cache` (`m5_v3_fastload.pack`) NVMe/free-space policy with direct-load fallback, extended first-time pack build readiness timeout (~`150 s`), `reasoning_effort` (`auto`/`none`/`low`/`high`/`max`; `none` = **`0.26 s`** instant TTFT), Language Guard disabled badge (native `0` non-CP932 leakage), `images: false` text-only handling, and `3072d` × 3-stream Rank-2 Control Vector (`L=4..35`) calibration integration.
   - Added `tests/archi_m5_launcher_test.cpp` and synchronized bilingual docs (`README`, `GUI`, `CLI`, `BENCHMARKS`, `ARCHITECTURE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`).
+- Added `--version` / `-V` CLI flag to `architec-m5.exe` (`architec-m5-1.14.0`).
+
+### Changed
+- Bumped `ARCHI_CORE_VERSION` to `architec-core-1.14.0` and `architec-m5` engine version to `architec-m5-1.14.0`.
 
 ## [1.13.0] - 2026-12-18
 
