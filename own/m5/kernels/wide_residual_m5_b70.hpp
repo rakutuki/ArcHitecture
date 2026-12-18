@@ -1323,16 +1323,16 @@ struct F32ToBf16FlatKernel {
         if (gid >= n4) {
             if (gid == n4) {
                 for (size_t i = (n4 << 2); i < n_elems; ++i) {
-                    dst[i] = sycl::bit_cast<uint16_t>(sycl::ext::oneapi::bfloat16(src[i]));
+                    dst[i] = dev_f32_to_bf16_bits(src[i]);
                 }
             }
             return;
         }
         const sycl::float4 v = reinterpret_cast<const sycl::float4*>(src)[gid];
-        const uint32_t b0 = (uint32_t) sycl::bit_cast<uint16_t>(sycl::ext::oneapi::bfloat16(v.x()));
-        const uint32_t b1 = (uint32_t) sycl::bit_cast<uint16_t>(sycl::ext::oneapi::bfloat16(v.y()));
-        const uint32_t b2 = (uint32_t) sycl::bit_cast<uint16_t>(sycl::ext::oneapi::bfloat16(v.z()));
-        const uint32_t b3 = (uint32_t) sycl::bit_cast<uint16_t>(sycl::ext::oneapi::bfloat16(v.w()));
+        const uint32_t b0 = (uint32_t) dev_f32_to_bf16_bits(v.x());
+        const uint32_t b1 = (uint32_t) dev_f32_to_bf16_bits(v.y());
+        const uint32_t b2 = (uint32_t) dev_f32_to_bf16_bits(v.z());
+        const uint32_t b3 = (uint32_t) dev_f32_to_bf16_bits(v.w());
         reinterpret_cast<sycl::uint2*>(dst)[gid] = sycl::uint2{b0 | (b1 << 16), b2 | (b3 << 16)};
     }
 };
