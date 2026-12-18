@@ -229,12 +229,13 @@ inline void m5_dsa_attn_cpu(const float* q_in,
 namespace detail_m5_dsa {
 
 struct StoreFp8VecKernel {
-    const float* src;    // [T, D]
+    const float* src;    // [T, src_stride]
     uint8_t* dst_fp8;    // [max_ctx, D]
     float* dst_scale;    // [max_ctx]
     uint32_t pos0;
     uint32_t T;
     uint32_t D;
+    uint32_t src_stride;
     sycl::local_accessor<float, 1> smem;  // [16]
 
     [[sycl::reqd_sub_group_size(16)]]
@@ -248,7 +249,7 @@ struct StoreFp8VecKernel {
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();
         const uint32_t nsg = lsz / 16u;
 
-        const float* x = src + (size_t) t * D;
+        const float* x = src + (size_t) t * src_stride;
         float amax = 0.0f;
         for (uint32_t d = lid; d < D; d += lsz) {
             const float a = sycl::fabs(x[d]);
@@ -515,7 +516,7 @@ struct M5DsaRadixTopK2PassKernel {
 ///     and reused across all 16/32 query heads (32x less K/V VRAM bandwidth, 24x fewer WG barriers!).
 ///   * For Decode (T <= 4, M >= 256), Split-K (S=8..16) saturates all Xe2 cores across the 2048 KV positions.
 struct M5DsaSharedGqaKernel {
-    const float* q;          // [T, n_heads, head_dim]
+    const float* q;          // [T, q_stride]
     const uint8_t* k_fp8;    // [max_ctx, head_dim]
     const float* k_scale;    // [max_ctx]
     const uint8_t* v_fp8;    // [max_ctx, head_dim]
@@ -532,6 +533,7 @@ struct M5DsaSharedGqaKernel {
     uint32_t top_k;
     uint32_t pos0;
     uint32_t n_splits;
+    uint32_t q_stride;
     sycl::local_accessor<float, 1> slm_k;  // [16 * head_dim]
     sycl::local_accessor<float, 1> slm_v;  // [16 * head_dim]
 
@@ -565,10 +567,11 @@ struct M5DsaSharedGqaKernel {
         const float scale = sycl::rsqrt((float) head_dim);
 
         float q0[16], q1[16], acc0[16], acc1[16];
+        const size_t q_base = (size_t) t * q_stride;
         for (uint32_t c = 0; c < d_per_lane; ++c) {
             const uint32_t d = lane + c * 16u;
-            q0[c] = (has_h0 && d < head_dim) ? q[((size_t) t * n_heads + h0) * head_dim + d] : 0.0f;
-            q1[c] = (has_h1 && d < head_dim) ? q[((size_t) t * n_heads + h1) * head_dim + d] : 0.0f;
+            q0[c] = (has_h0 && d < head_dim) ? q[q_base + (size_t) h0 * head_dim + d] : 0.0f;
+            q1[c] = (has_h1 && d < head_dim) ? q[q_base + (size_t) h1 * head_dim + d] : 0.0f;
             acc0[c] = 0.0f;
             acc1[c] = 0.0f;
         }
@@ -719,19 +722,21 @@ struct M5DsaSplitReduceKernel {
 }  // namespace detail_m5_dsa
 
 inline void launch_m5_dsa_store_kv(sycl::queue& q, const float* k_in, const float* v_in, const float* ik_in,
-                                   M5DsaLayerKvCache& cache, uint32_t pos0, uint32_t T) {
+                                   M5DsaLayerKvCache& cache, uint32_t pos0, uint32_t T,
+                                   uint32_t kv_stride = 0u, uint32_t ik_stride = 0u) {
     if (T == 0u) return;
-    auto launch_vec = [&](const float* src, uint8_t* dst_fp8, float* dst_scale, uint32_t D) {
+    auto launch_vec = [&](const float* src, uint8_t* dst_fp8, float* dst_scale, uint32_t D, uint32_t stride) {
         const size_t wg = (D <= 128u) ? 128u : 256u;
+        const uint32_t eff_stride = (stride > 0u) ? stride : D;
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> smem(sycl::range<1>(16u), h);
             h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
-                           detail_m5_dsa::StoreFp8VecKernel{src, dst_fp8, dst_scale, pos0, T, D, smem});
+                           detail_m5_dsa::StoreFp8VecKernel{src, dst_fp8, dst_scale, pos0, T, D, eff_stride, smem});
         });
     };
-    launch_vec(k_in, cache.k_fp8, cache.k_scale, cache.head_dim);
-    launch_vec(v_in, cache.v_fp8, cache.v_scale, cache.head_dim);
-    launch_vec(ik_in, cache.ik_fp8, cache.ik_scale, cache.idx_dim);
+    launch_vec(k_in, cache.k_fp8, cache.k_scale, cache.head_dim, kv_stride);
+    launch_vec(v_in, cache.v_fp8, cache.v_scale, cache.head_dim, kv_stride);
+    launch_vec(ik_in, cache.ik_fp8, cache.ik_scale, cache.idx_dim, ik_stride);
 }
 
 inline void launch_m5_dsa_indexer_topk(sycl::queue& q, const float* q_idx, const float* w_idx,
@@ -763,8 +768,10 @@ inline void launch_m5_dsa_attn(sycl::queue& q, const float* q_in, const M5DsaLay
                                const int32_t* topk_ids, const int32_t* topk_cnt,
                                float* out, uint32_t pos0, uint32_t T,
                                uint32_t n_heads, uint32_t top_k,
-                               M5DsaSplitScratch* split_scratch = nullptr) {
+                               M5DsaSplitScratch* split_scratch = nullptr,
+                               uint32_t q_stride = 0u) {
     if (T == 0u || n_heads == 0u) return;
+    const uint32_t eff_q_stride = (q_stride > 0u) ? q_stride : (n_heads * cache.head_dim);
     constexpr size_t wg = 256u;
     const uint32_t max_m = (topk_ids != nullptr) ? top_k : (pos0 + T);
     uint32_t n_splits = 1u;
@@ -785,7 +792,7 @@ inline void launch_m5_dsa_attn(sycl::queue& q, const float* q_in, const M5DsaLay
                            (n_splits > 1u) ? split_scratch->m : nullptr,
                            (n_splits > 1u) ? split_scratch->l : nullptr,
                            (n_splits > 1u) ? split_scratch->acc : nullptr,
-                           T, n_heads, cache.head_dim, top_k, pos0, n_splits, slm_k, slm_v});
+                           T, n_heads, cache.head_dim, top_k, pos0, n_splits, eff_q_stride, slm_k, slm_v});
     });
 
     if (n_splits > 1u) {

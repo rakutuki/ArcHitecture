@@ -221,6 +221,10 @@ struct M5DeviceTensor {
     uint32_t gtype = 0u;
     uint32_t n0 = 0u;
     uint32_t n1 = 0u;
+    size_t blob_offset = 0u;
+    size_t scale_blob_offset = 0u;
+    size_t data_bytes = 0u;
+    size_t scale_bytes = 0u;
 };
 
 struct M5DeviceLayer {
@@ -232,20 +236,38 @@ struct M5DeviceLayer {
     float* hc_attn_write = nullptr;
     float* hc_attn_mix = nullptr;
     float* attn_norm = nullptr;
+    size_t off_hc_attn_read = 0u;
+    size_t off_hc_attn_write = 0u;
+    size_t off_hc_attn_mix = 0u;
+    size_t off_attn_norm = 0u;
 
     M5DeviceTensor wq, wk, wv, wo;
     // GDP
     M5DeviceTensor wg, ssm_alpha, ssm_beta;
+    M5DeviceTensor w_gdp_qkvg;  // Fused [wq; wk; wv; wg] when compatible
+    M5DeviceTensor w_gdp_ab;    // Fused [ssm_alpha; ssm_beta] when compatible
+    bool gdp_fused_qkvg = false;
+    bool gdp_fused_ab = false;
     float* ssm_conv1d = nullptr;
     float* ssm_a = nullptr;
     float* ssm_dt_b = nullptr;
     float* ssm_norm = nullptr;
+    size_t off_ssm_conv1d = 0u;
+    size_t off_ssm_a = 0u;
+    size_t off_ssm_dt_b = 0u;
+    size_t off_ssm_norm = 0u;
     uint32_t ssm_norm_len = 0u;
     // DSA
+    M5DeviceTensor w_dsa_qkvk;  // Fused [wq; wk; wv; idx_attn_k] when compatible
+    bool dsa_fused_qkvk = false;
     float* idx_q_norm = nullptr;
     float* idx_q_norm_b = nullptr;
     float* idx_k_norm = nullptr;
     float* idx_k_norm_b = nullptr;
+    size_t off_idx_q_norm = 0u;
+    size_t off_idx_q_norm_b = 0u;
+    size_t off_idx_k_norm = 0u;
+    size_t off_idx_k_norm_b = 0u;
     M5DeviceTensor idx_attn_q_b, idx_attn_k, idx_proj;
 
     // FFN / MoE
@@ -253,6 +275,10 @@ struct M5DeviceLayer {
     float* hc_ffn_read = nullptr;
     float* hc_ffn_write = nullptr;
     float* hc_ffn_mix = nullptr;
+    size_t off_ffn_norm = 0u;
+    size_t off_hc_ffn_read = 0u;
+    size_t off_hc_ffn_write = 0u;
+    size_t off_hc_ffn_mix = 0u;
     M5DeviceTensor ffn_up, ffn_down;
 
     float* hc_moe_read = nullptr;
@@ -261,6 +287,10 @@ struct M5DeviceLayer {
     float* ffn_exp_probs_b = nullptr;
     M5DeviceTensor ffn_latent_down, ffn_latent_up;
     float* ffn_routed_norm = nullptr;
+    size_t off_hc_moe_read = 0u;
+    size_t off_ffn_pre_exp_norm = 0u;
+    size_t off_ffn_exp_probs_b = 0u;
+    size_t off_ffn_routed_norm = 0u;
     M5DeviceTensor ffn_up_shexp, ffn_down_shexp;
 };
 
@@ -475,6 +505,12 @@ public:
         h_pin_lat_cold_ = nullptr;
         h_pin_l1_groups_ = nullptr;
         d_slot_table_ = nullptr;
+        d_trunk_blob_ = nullptr;
+        trunk_blob_bytes_ = 0u;
+        fused_flags_ = 0u;
+        d_output_norm_ = nullptr;
+        d_hc_head_read_ = nullptr;
+        d_output_ = {};
         dev_layers_.clear();
         gdp_state_ptrs_.clear();
         gdp_conv_ptrs_.clear();
@@ -899,30 +935,310 @@ private:
         }
     };
 
-    float* upload_f32_tensor(const M5TensorView& tv, std::string& err, TrunkUploadCtx& ctx) {
+    static bool can_fuse_vertical(const M5TensorView* const* parts, size_t count,
+                                  bool want_fp8, uint32_t& out_gtype) noexcept {
+        if (count == 0u || !parts[0] || !parts[0]->valid()) return false;
+        const uint64_t k0 = parts[0]->ne[0];
+        const uint32_t gt0 = parts[0]->gtype;
+        if (want_fp8) {
+            for (size_t i = 0; i < count; ++i) {
+                const auto* tv = parts[i];
+                if (!tv || !tv->valid() || tv->ne[0] != k0) return false;
+                if (tv->gtype != kGgmlTypeBf16 && tv->gtype != kGgmlTypeF16 && tv->gtype != kGgmlTypeF32) return false;
+            }
+            out_gtype = kM5DevTypeFp8Row;
+            return true;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto* tv = parts[i];
+            if (!tv || !tv->valid() || tv->ne[0] != k0 || tv->gtype != gt0) return false;
+        }
+        out_gtype = gt0;
+        return true;
+    }
+
+    bool plan_trunk_layout(std::string& err) {
+        const auto& hp = model_.hparams();
+        trunk_blob_bytes_ = 0u;
+        fused_flags_ = 0u;
+
+        auto reserve = [&](size_t bytes) -> size_t {
+            const size_t off = trunk_blob_bytes_;
+            trunk_blob_bytes_ += (size_t) align_up_64(bytes);
+            return off;
+        };
+        auto plan_f32 = [&](const M5TensorView& tv, size_t& out_off) -> bool {
+            if (!tv.valid()) {
+                err = "M5Engine: invalid F32 tensor: " + tv.name;
+                return false;
+            }
+            out_off = reserve((size_t) tv.numel() * sizeof(float));
+            return true;
+        };
+        auto plan_weight = [&](const M5TensorView& tv, M5DeviceTensor& out, bool allow_fp8) -> bool {
+            if (!tv.valid()) {
+                err = "M5Engine: invalid weight tensor: " + tv.name;
+                return false;
+            }
+            const uint32_t K = (uint32_t) tv.ne[0];
+            const uint32_t N = (uint32_t) tv.ne[1];
+            const bool do_fp8 = cfg_.trunk_fp8 && allow_fp8 &&
+                                (tv.gtype == kGgmlTypeBf16 || tv.gtype == kGgmlTypeF16 || tv.gtype == kGgmlTypeF32);
+            out = M5DeviceTensor{};
+            out.n0 = K;
+            out.n1 = N;
+            if (do_fp8) {
+                out.gtype = kM5DevTypeFp8Row;
+                out.data_bytes = (size_t) N * K;
+                out.scale_bytes = (size_t) N * sizeof(float);
+                out.blob_offset = reserve(out.data_bytes);
+                out.scale_blob_offset = reserve(out.scale_bytes);
+            } else {
+                out.gtype = tv.gtype;
+                out.data_bytes = tv.nbytes;
+                out.scale_bytes = 0u;
+                out.blob_offset = reserve(out.data_bytes);
+            }
+            return true;
+        };
+        auto plan_fused = [&](const M5TensorView* const* parts, size_t count, M5DeviceTensor& out,
+                              bool allow_fp8, std::string& fuse_err) -> bool {
+            const bool want_fp8 = cfg_.trunk_fp8 && allow_fp8;
+            uint32_t ftype = 0u;
+            if (!can_fuse_vertical(parts, count, want_fp8, ftype)) {
+                fuse_err = "incompatible parts for vertical fusion";
+                return false;
+            }
+            const uint32_t K = (uint32_t) parts[0]->ne[0];
+            uint32_t N_tot = 0u;
+            size_t raw_tot = 0u;
+            for (size_t i = 0; i < count; ++i) {
+                N_tot += (uint32_t) parts[i]->ne[1];
+                raw_tot += parts[i]->nbytes;
+            }
+            out = M5DeviceTensor{};
+            out.gtype = ftype;
+            out.n0 = K;
+            out.n1 = N_tot;
+            if (ftype == kM5DevTypeFp8Row) {
+                out.data_bytes = (size_t) N_tot * K;
+                out.scale_bytes = (size_t) N_tot * sizeof(float);
+                out.blob_offset = reserve(out.data_bytes);
+                out.scale_blob_offset = reserve(out.scale_bytes);
+            } else {
+                out.data_bytes = raw_tot;
+                out.scale_bytes = 0u;
+                out.blob_offset = reserve(out.data_bytes);
+            }
+            return true;
+        };
+
+        if (!plan_f32(model_.output_norm(), off_output_norm_) ||
+            !plan_f32(model_.hc_head_read(), off_hc_head_read_) ||
+            !plan_weight(model_.output(), d_output_, cfg_.trunk_fp8_output)) {
+            return false;
+        }
+
+        dev_layers_.assign(hp.n_layer, M5DeviceLayer{});
+        int32_t dsa_cnt = 0, gdp_cnt = 0;
+        bool all_gdp_qkvg = true, all_gdp_ab = true, all_dsa_qkvk = true;
+
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            const auto& src = model_.layer(il);
+            auto& dst = dev_layers_[il];
+            dst.kind = src.kind;
+            if (!plan_f32(src.hc_attn_read, dst.off_hc_attn_read) ||
+                !plan_f32(src.hc_attn_write, dst.off_hc_attn_write) ||
+                !plan_f32(src.hc_attn_mix, dst.off_hc_attn_mix) ||
+                !plan_f32(src.attn_norm, dst.off_attn_norm) ||
+                !plan_weight(src.wo, dst.wo, true)) {
+                return false;
+            }
+
+            if (src.kind != M5BlockKind::DsaMoe) {
+                dst.gdp_idx = gdp_cnt++;
+                const M5TensorView* qkvg_parts[4] = {&src.wq, &src.wk, &src.wv, &src.wg};
+                std::string fign;
+                if (plan_fused(qkvg_parts, 4u, dst.w_gdp_qkvg, true, fign)) {
+                    dst.gdp_fused_qkvg = true;
+                } else {
+                    all_gdp_qkvg = false;
+                    if (!plan_weight(src.wq, dst.wq, true) ||
+                        !plan_weight(src.wk, dst.wk, true) ||
+                        !plan_weight(src.wv, dst.wv, true) ||
+                        !plan_weight(src.wg, dst.wg, true)) {
+                        return false;
+                    }
+                }
+                const M5TensorView* ab_parts[2] = {&src.ssm_alpha, &src.ssm_beta};
+                if (plan_fused(ab_parts, 2u, dst.w_gdp_ab, false, fign)) {
+                    dst.gdp_fused_ab = true;
+                } else {
+                    all_gdp_ab = false;
+                    if (!plan_weight(src.ssm_alpha, dst.ssm_alpha, false) ||
+                        !plan_weight(src.ssm_beta, dst.ssm_beta, false)) {
+                        return false;
+                    }
+                }
+                if (!plan_f32(src.ssm_conv1d, dst.off_ssm_conv1d) ||
+                    !plan_f32(src.ssm_a, dst.off_ssm_a) ||
+                    !plan_f32(src.ssm_dt_b, dst.off_ssm_dt_b) ||
+                    !plan_f32(src.ssm_norm, dst.off_ssm_norm)) {
+                    return false;
+                }
+                dst.ssm_norm_len = (uint32_t) src.ssm_norm.numel();
+            } else {
+                dst.dsa_idx = dsa_cnt++;
+                if (!plan_f32(src.idx_q_norm, dst.off_idx_q_norm) ||
+                    !plan_f32(src.idx_q_norm_b, dst.off_idx_q_norm_b) ||
+                    !plan_f32(src.idx_k_norm, dst.off_idx_k_norm) ||
+                    !plan_f32(src.idx_k_norm_b, dst.off_idx_k_norm_b)) {
+                    return false;
+                }
+                const M5TensorView* qkvk_parts[4] = {&src.wq, &src.wk, &src.wv, &src.idx_attn_k};
+                std::string fign;
+                if (plan_fused(qkvk_parts, 4u, dst.w_dsa_qkvk, true, fign)) {
+                    dst.dsa_fused_qkvk = true;
+                } else {
+                    all_dsa_qkvk = false;
+                    if (!plan_weight(src.wq, dst.wq, true) ||
+                        !plan_weight(src.wk, dst.wk, true) ||
+                        !plan_weight(src.wv, dst.wv, true) ||
+                        !plan_weight(src.idx_attn_k, dst.idx_attn_k, true)) {
+                        return false;
+                    }
+                }
+                if (!plan_weight(src.idx_attn_q_b, dst.idx_attn_q_b, true) ||
+                    !plan_weight(src.idx_proj, dst.idx_proj, false)) {
+                    return false;
+                }
+            }
+
+            if (src.kind == M5BlockKind::GdpOnly) continue;
+
+            if (!plan_f32(src.ffn_norm, dst.off_ffn_norm) ||
+                !plan_f32(src.hc_ffn_read, dst.off_hc_ffn_read) ||
+                !plan_f32(src.hc_ffn_write, dst.off_hc_ffn_write) ||
+                !plan_f32(src.hc_ffn_mix, dst.off_hc_ffn_mix)) {
+                return false;
+            }
+
+            if (src.kind == M5BlockKind::GdpDense) {
+                if (!plan_weight(src.ffn_up, dst.ffn_up, true) ||
+                    !plan_weight(src.ffn_down, dst.ffn_down, true)) {
+                    return false;
+                }
+            } else {
+                if (!plan_f32(src.hc_moe_read, dst.off_hc_moe_read) ||
+                    !plan_f32(src.ffn_pre_exp_norm, dst.off_ffn_pre_exp_norm) ||
+                    !plan_f32(src.ffn_exp_probs_b, dst.off_ffn_exp_probs_b) ||
+                    !plan_f32(src.ffn_routed_norm, dst.off_ffn_routed_norm) ||
+                    !plan_weight(src.ffn_gate_inp, dst.ffn_gate_inp, false) ||
+                    !plan_weight(src.ffn_latent_down, dst.ffn_latent_down, true) ||
+                    !plan_weight(src.ffn_latent_up, dst.ffn_latent_up, true) ||
+                    !plan_weight(src.ffn_up_shexp, dst.ffn_up_shexp, true) ||
+                    !plan_weight(src.ffn_down_shexp, dst.ffn_down_shexp, true)) {
+                    return false;
+                }
+                if (moe_f_exp_ == 0u) {
+                    moe_f_exp_ = (uint32_t) src.ffn_up_exps.ne[1];
+                    moe_up_row_bytes_ = src.ffn_up_exps.row_bytes;
+                    moe_down_row_bytes_ = src.ffn_down_exps.row_bytes;
+                    moe_up_exp_bytes_ = src.expert_up_bytes();
+                    moe_down_exp_bytes_ = src.expert_down_bytes();
+                    l1_down_offset_ = (size_t) align_up_64(moe_up_exp_bytes_);
+                    l1_slot_stride_ = l1_down_offset_ + (size_t) align_up_64(moe_down_exp_bytes_);
+                }
+            }
+        }
+        if (all_gdp_qkvg) fused_flags_ |= 0x1u;
+        if (all_gdp_ab)   fused_flags_ |= 0x2u;
+        if (all_dsa_qkvk) fused_flags_ |= 0x4u;
+        return true;
+    }
+
+    void bind_trunk_ptrs() noexcept {
+        uint8_t* base = d_trunk_blob_;
+        auto ptr_f32 = [&](size_t off) -> float* {
+            return reinterpret_cast<float*>(base + off);
+        };
+        auto bind_w = [&](M5DeviceTensor& t) {
+            if (t.data_bytes > 0u) {
+                t.ptr = base + t.blob_offset;
+                t.row_scales = (t.scale_bytes > 0u) ? reinterpret_cast<float*>(base + t.scale_blob_offset) : nullptr;
+            }
+        };
+
+        d_output_norm_ = ptr_f32(off_output_norm_);
+        d_hc_head_read_ = ptr_f32(off_hc_head_read_);
+        bind_w(d_output_);
+
+        for (auto& dst : dev_layers_) {
+            dst.hc_attn_read  = ptr_f32(dst.off_hc_attn_read);
+            dst.hc_attn_write = ptr_f32(dst.off_hc_attn_write);
+            dst.hc_attn_mix   = ptr_f32(dst.off_hc_attn_mix);
+            dst.attn_norm     = ptr_f32(dst.off_attn_norm);
+            bind_w(dst.wo);
+
+            if (dst.kind != M5BlockKind::DsaMoe) {
+                if (dst.gdp_fused_qkvg) bind_w(dst.w_gdp_qkvg);
+                else { bind_w(dst.wq); bind_w(dst.wk); bind_w(dst.wv); bind_w(dst.wg); }
+                if (dst.gdp_fused_ab) bind_w(dst.w_gdp_ab);
+                else { bind_w(dst.ssm_alpha); bind_w(dst.ssm_beta); }
+                dst.ssm_conv1d = ptr_f32(dst.off_ssm_conv1d);
+                dst.ssm_a      = ptr_f32(dst.off_ssm_a);
+                dst.ssm_dt_b   = ptr_f32(dst.off_ssm_dt_b);
+                dst.ssm_norm   = ptr_f32(dst.off_ssm_norm);
+            } else {
+                dst.idx_q_norm   = ptr_f32(dst.off_idx_q_norm);
+                dst.idx_q_norm_b = ptr_f32(dst.off_idx_q_norm_b);
+                dst.idx_k_norm   = ptr_f32(dst.off_idx_k_norm);
+                dst.idx_k_norm_b = ptr_f32(dst.off_idx_k_norm_b);
+                if (dst.dsa_fused_qkvk) bind_w(dst.w_dsa_qkvk);
+                else { bind_w(dst.wq); bind_w(dst.wk); bind_w(dst.wv); bind_w(dst.idx_attn_k); }
+                bind_w(dst.idx_attn_q_b);
+                bind_w(dst.idx_proj);
+            }
+
+            if (dst.kind == M5BlockKind::GdpOnly) continue;
+
+            dst.ffn_norm     = ptr_f32(dst.off_ffn_norm);
+            dst.hc_ffn_read  = ptr_f32(dst.off_hc_ffn_read);
+            dst.hc_ffn_write = ptr_f32(dst.off_hc_ffn_write);
+            dst.hc_ffn_mix   = ptr_f32(dst.off_hc_ffn_mix);
+            if (dst.kind == M5BlockKind::GdpDense) {
+                bind_w(dst.ffn_up);
+                bind_w(dst.ffn_down);
+            } else {
+                dst.hc_moe_read      = ptr_f32(dst.off_hc_moe_read);
+                dst.ffn_pre_exp_norm = ptr_f32(dst.off_ffn_pre_exp_norm);
+                dst.ffn_exp_probs_b  = ptr_f32(dst.off_ffn_exp_probs_b);
+                dst.ffn_routed_norm  = ptr_f32(dst.off_ffn_routed_norm);
+                bind_w(dst.ffn_gate_inp);
+                bind_w(dst.ffn_latent_down);
+                bind_w(dst.ffn_latent_up);
+                bind_w(dst.ffn_up_shexp);
+                bind_w(dst.ffn_down_shexp);
+            }
+        }
+    }
+
+    bool upload_f32_into_blob(const M5TensorView& tv, float* dst_dev, std::string& err, TrunkUploadCtx& ctx) {
         ctx.f32_keepalive.emplace_back();
         auto& tmp = ctx.f32_keepalive.back();
         if (!tensor_to_f32_vec(tv.data, tv.gtype, (size_t) tv.numel(), tmp)) {
             err = "M5Engine: cannot convert tensor to F32: " + tv.name;
-            return nullptr;
-        }
-        float* d = alloc_dev<float>(tmp.size(), err, tv.name.c_str());
-        if (!d) return nullptr;
-        q_->memcpy(d, tmp.data(), tmp.size() * sizeof(float));
-        return d;
-    }
-
-    bool upload_weight_tensor(const M5TensorView& tv, M5DeviceTensor& out, std::string& err,
-                              TrunkUploadCtx& ctx, bool allow_fp8 = false) {
-        if (!tv.valid()) {
-            err = "M5Engine: invalid weight tensor: " + tv.name;
             return false;
         }
-        const uint32_t K = (uint32_t) tv.ne[0];
-        const uint32_t N = (uint32_t) tv.ne[1];
-        const bool do_fp8 = cfg_.trunk_fp8 && allow_fp8 &&
-                            (tv.gtype == kGgmlTypeBf16 || tv.gtype == kGgmlTypeF16 || tv.gtype == kGgmlTypeF32);
-        if (do_fp8) {
+        q_->memcpy(dst_dev, tmp.data(), tmp.size() * sizeof(float));
+        return true;
+    }
+
+    bool upload_weight_into_blob(const M5TensorView& tv, const M5DeviceTensor& out, std::string& err,
+                                 TrunkUploadCtx& ctx) {
+        if (out.gtype == kM5DevTypeFp8Row) {
+            const uint32_t K = out.n0;
+            const uint32_t N = out.n1;
             const size_t n_elems = (size_t) N * K;
             auto& slot = ctx.fp8_slots[ctx.cur_slot];
             ctx.cur_slot ^= 1;
@@ -937,29 +1253,55 @@ private:
                 err = "M5Engine: FP8 quantization failed: " + tv.name;
                 return false;
             }
-            uint8_t* d_w = alloc_dev<uint8_t>(n_elems, err, (tv.name + ".fp8").c_str());
-            if (!d_w) return false;
-            float* d_sc = alloc_dev<float>(N, err, (tv.name + ".fp8_scale").c_str());
-            if (!d_sc) return false;
-            q_->memcpy(d_w, slot.fp8.data(), n_elems);
-            slot.ev = q_->memcpy(d_sc, slot.scales.data(), (size_t) N * sizeof(float));
+            q_->memcpy(out.ptr, slot.fp8.data(), n_elems);
+            slot.ev = q_->memcpy(out.row_scales, slot.scales.data(), (size_t) N * sizeof(float));
             slot.active = true;
-            out.ptr = d_w;
-            out.row_scales = d_sc;
-            out.gtype = kM5DevTypeFp8Row;
-            out.n0 = K;
-            out.n1 = N;
             return true;
         }
-        void* d = alloc_dev<uint8_t>(tv.nbytes, err, tv.name.c_str());
-        if (!d) return false;
-        // tv.data resides in persistent mmap until model_.release_mappings() -> async memcpy with zero per-tensor wait!
-        q_->memcpy(d, tv.data, tv.nbytes);
-        out.ptr = d;
-        out.row_scales = nullptr;
-        out.gtype = tv.gtype;
-        out.n0 = K;
-        out.n1 = N;
+        q_->memcpy(out.ptr, tv.data, tv.nbytes);
+        return true;
+    }
+
+    bool upload_fused_into_blob(const M5TensorView* const* parts, size_t count, const M5DeviceTensor& out,
+                                std::string& err, TrunkUploadCtx& ctx) {
+        if (out.gtype == kM5DevTypeFp8Row) {
+            const uint32_t K = out.n0;
+            const uint32_t N_tot = out.n1;
+            const size_t n_elems = (size_t) N_tot * K;
+            auto& slot = ctx.fp8_slots[ctx.cur_slot];
+            ctx.cur_slot ^= 1;
+            if (slot.active) {
+                slot.ev.wait();
+                slot.active = false;
+            }
+            if (slot.fp8.size() < n_elems) slot.fp8.resize(n_elems);
+            if (slot.scales.size() < N_tot) slot.scales.resize(N_tot);
+
+            uint32_t row_off = 0u;
+            for (size_t i = 0; i < count; ++i) {
+                const auto& tv = *parts[i];
+                const uint32_t Np = (uint32_t) tv.ne[1];
+                if (!convert_weight_to_fp8_row_parallel(tv.data, tv.gtype, Np, K,
+                                                        slot.fp8.data() + (size_t) row_off * K,
+                                                        slot.scales.data() + row_off,
+                                                        (std::max)(1, cfg_.cpu_threads))) {
+                    err = "M5Engine: fused FP8 quantization failed: " + tv.name;
+                    return false;
+                }
+                row_off += Np;
+            }
+            q_->memcpy(out.ptr, slot.fp8.data(), n_elems);
+            slot.ev = q_->memcpy(out.row_scales, slot.scales.data(), (size_t) N_tot * sizeof(float));
+            slot.active = true;
+            return true;
+        }
+        size_t byte_off = 0u;
+        uint8_t* dst = static_cast<uint8_t*>(out.ptr);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& tv = *parts[i];
+            q_->memcpy(dst + byte_off, tv.data, tv.nbytes);
+            byte_off += tv.nbytes;
+        }
         return true;
     }
 
@@ -970,103 +1312,108 @@ private:
     }
 
     bool upload_trunk_weights(std::string& err) {
+        if (!plan_trunk_layout(err)) return false;
+        d_trunk_blob_ = alloc_dev<uint8_t>(trunk_blob_bytes_, err, "trunk_blob");
+        if (!d_trunk_blob_) return false;
+        bind_trunk_ptrs();
+
         const auto& hp = model_.hparams();
         TrunkUploadCtx ctx{};
         ctx.f32_keepalive.reserve((size_t) hp.n_layer * 14u + 4u);
 
-        d_output_norm_ = upload_f32_tensor(model_.output_norm(), err, ctx);
-        if (!d_output_norm_) return false;
-        d_hc_head_read_ = upload_f32_tensor(model_.hc_head_read(), err, ctx);
-        if (!d_hc_head_read_) return false;
-        if (!upload_weight_tensor(model_.output(), d_output_, err, ctx, cfg_.trunk_fp8_output)) return false;
-
-        dev_layers_.resize(hp.n_layer);
-        int32_t dsa_cnt = 0, gdp_cnt = 0;
+        if (!upload_f32_into_blob(model_.output_norm(), d_output_norm_, err, ctx) ||
+            !upload_f32_into_blob(model_.hc_head_read(), d_hc_head_read_, err, ctx) ||
+            !upload_weight_into_blob(model_.output(), d_output_, err, ctx)) {
+            return false;
+        }
 
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             const auto& src = model_.layer(il);
             auto& dst = dev_layers_[il];
-            dst.kind = src.kind;
-            dst.hc_attn_read  = upload_f32_tensor(src.hc_attn_read, err, ctx);
-            dst.hc_attn_write = upload_f32_tensor(src.hc_attn_write, err, ctx);
-            dst.hc_attn_mix   = upload_f32_tensor(src.hc_attn_mix, err, ctx);
-            dst.attn_norm     = upload_f32_tensor(src.attn_norm, err, ctx);
-            if (!dst.hc_attn_read || !dst.hc_attn_write || !dst.hc_attn_mix || !dst.attn_norm) return false;
-
-            if (!upload_weight_tensor(src.wq, dst.wq, err, ctx, true) ||
-                !upload_weight_tensor(src.wk, dst.wk, err, ctx, true) ||
-                !upload_weight_tensor(src.wv, dst.wv, err, ctx, true) ||
-                !upload_weight_tensor(src.wo, dst.wo, err, ctx, true)) {
+            if (!upload_f32_into_blob(src.hc_attn_read, dst.hc_attn_read, err, ctx) ||
+                !upload_f32_into_blob(src.hc_attn_write, dst.hc_attn_write, err, ctx) ||
+                !upload_f32_into_blob(src.hc_attn_mix, dst.hc_attn_mix, err, ctx) ||
+                !upload_f32_into_blob(src.attn_norm, dst.attn_norm, err, ctx) ||
+                !upload_weight_into_blob(src.wo, dst.wo, err, ctx)) {
                 return false;
             }
 
             if (src.kind != M5BlockKind::DsaMoe) {
-                dst.gdp_idx = gdp_cnt++;
-                // wg is FP8-eligible; ssm_alpha & ssm_beta are small sensitivity projections kept in BF16/FP32.
-                if (!upload_weight_tensor(src.wg, dst.wg, err, ctx, true) ||
-                    !upload_weight_tensor(src.ssm_alpha, dst.ssm_alpha, err, ctx, false) ||
-                    !upload_weight_tensor(src.ssm_beta, dst.ssm_beta, err, ctx, false)) {
+                if (dst.gdp_fused_qkvg) {
+                    const M5TensorView* parts[4] = {&src.wq, &src.wk, &src.wv, &src.wg};
+                    if (!upload_fused_into_blob(parts, 4u, dst.w_gdp_qkvg, err, ctx)) return false;
+                } else {
+                    if (!upload_weight_into_blob(src.wq, dst.wq, err, ctx) ||
+                        !upload_weight_into_blob(src.wk, dst.wk, err, ctx) ||
+                        !upload_weight_into_blob(src.wv, dst.wv, err, ctx) ||
+                        !upload_weight_into_blob(src.wg, dst.wg, err, ctx)) {
+                        return false;
+                    }
+                }
+                if (dst.gdp_fused_ab) {
+                    const M5TensorView* parts[2] = {&src.ssm_alpha, &src.ssm_beta};
+                    if (!upload_fused_into_blob(parts, 2u, dst.w_gdp_ab, err, ctx)) return false;
+                } else {
+                    if (!upload_weight_into_blob(src.ssm_alpha, dst.ssm_alpha, err, ctx) ||
+                        !upload_weight_into_blob(src.ssm_beta, dst.ssm_beta, err, ctx)) {
+                        return false;
+                    }
+                }
+                if (!upload_f32_into_blob(src.ssm_conv1d, dst.ssm_conv1d, err, ctx) ||
+                    !upload_f32_into_blob(src.ssm_a, dst.ssm_a, err, ctx) ||
+                    !upload_f32_into_blob(src.ssm_dt_b, dst.ssm_dt_b, err, ctx) ||
+                    !upload_f32_into_blob(src.ssm_norm, dst.ssm_norm, err, ctx)) {
                     return false;
                 }
-                dst.ssm_conv1d = upload_f32_tensor(src.ssm_conv1d, err, ctx);
-                dst.ssm_a      = upload_f32_tensor(src.ssm_a, err, ctx);
-                dst.ssm_dt_b   = upload_f32_tensor(src.ssm_dt_b, err, ctx);
-                dst.ssm_norm   = upload_f32_tensor(src.ssm_norm, err, ctx);
-                dst.ssm_norm_len = (uint32_t) src.ssm_norm.numel();
-                if (!dst.ssm_conv1d || !dst.ssm_a || !dst.ssm_dt_b || !dst.ssm_norm) return false;
             } else {
-                dst.dsa_idx = dsa_cnt++;
-                dst.idx_q_norm   = upload_f32_tensor(src.idx_q_norm, err, ctx);
-                dst.idx_q_norm_b = upload_f32_tensor(src.idx_q_norm_b, err, ctx);
-                dst.idx_k_norm   = upload_f32_tensor(src.idx_k_norm, err, ctx);
-                dst.idx_k_norm_b = upload_f32_tensor(src.idx_k_norm_b, err, ctx);
-                if (!dst.idx_q_norm || !dst.idx_q_norm_b || !dst.idx_k_norm || !dst.idx_k_norm_b) return false;
-                // idx_attn_q_b & idx_attn_k are FP8-eligible; idx_proj MUST remain BF16/FP32.
-                if (!upload_weight_tensor(src.idx_attn_q_b, dst.idx_attn_q_b, err, ctx, true) ||
-                    !upload_weight_tensor(src.idx_attn_k, dst.idx_attn_k, err, ctx, true) ||
-                    !upload_weight_tensor(src.idx_proj, dst.idx_proj, err, ctx, false)) {
+                if (!upload_f32_into_blob(src.idx_q_norm, dst.idx_q_norm, err, ctx) ||
+                    !upload_f32_into_blob(src.idx_q_norm_b, dst.idx_q_norm_b, err, ctx) ||
+                    !upload_f32_into_blob(src.idx_k_norm, dst.idx_k_norm, err, ctx) ||
+                    !upload_f32_into_blob(src.idx_k_norm_b, dst.idx_k_norm_b, err, ctx)) {
+                    return false;
+                }
+                if (dst.dsa_fused_qkvk) {
+                    const M5TensorView* parts[4] = {&src.wq, &src.wk, &src.wv, &src.idx_attn_k};
+                    if (!upload_fused_into_blob(parts, 4u, dst.w_dsa_qkvk, err, ctx)) return false;
+                } else {
+                    if (!upload_weight_into_blob(src.wq, dst.wq, err, ctx) ||
+                        !upload_weight_into_blob(src.wk, dst.wk, err, ctx) ||
+                        !upload_weight_into_blob(src.wv, dst.wv, err, ctx) ||
+                        !upload_weight_into_blob(src.idx_attn_k, dst.idx_attn_k, err, ctx)) {
+                        return false;
+                    }
+                }
+                if (!upload_weight_into_blob(src.idx_attn_q_b, dst.idx_attn_q_b, err, ctx) ||
+                    !upload_weight_into_blob(src.idx_proj, dst.idx_proj, err, ctx)) {
                     return false;
                 }
             }
 
             if (src.kind == M5BlockKind::GdpOnly) continue;
 
-            dst.ffn_norm     = upload_f32_tensor(src.ffn_norm, err, ctx);
-            dst.hc_ffn_read  = upload_f32_tensor(src.hc_ffn_read, err, ctx);
-            dst.hc_ffn_write = upload_f32_tensor(src.hc_ffn_write, err, ctx);
-            dst.hc_ffn_mix   = upload_f32_tensor(src.hc_ffn_mix, err, ctx);
-            if (!dst.ffn_norm || !dst.hc_ffn_read || !dst.hc_ffn_write || !dst.hc_ffn_mix) return false;
+            if (!upload_f32_into_blob(src.ffn_norm, dst.ffn_norm, err, ctx) ||
+                !upload_f32_into_blob(src.hc_ffn_read, dst.hc_ffn_read, err, ctx) ||
+                !upload_f32_into_blob(src.hc_ffn_write, dst.hc_ffn_write, err, ctx) ||
+                !upload_f32_into_blob(src.hc_ffn_mix, dst.hc_ffn_mix, err, ctx)) {
+                return false;
+            }
 
             if (src.kind == M5BlockKind::GdpDense) {
-                if (!upload_weight_tensor(src.ffn_up, dst.ffn_up, err, ctx, true) ||
-                    !upload_weight_tensor(src.ffn_down, dst.ffn_down, err, ctx, true)) {
+                if (!upload_weight_into_blob(src.ffn_up, dst.ffn_up, err, ctx) ||
+                    !upload_weight_into_blob(src.ffn_down, dst.ffn_down, err, ctx)) {
                     return false;
                 }
             } else {
-                dst.hc_moe_read      = upload_f32_tensor(src.hc_moe_read, err, ctx);
-                dst.ffn_pre_exp_norm = upload_f32_tensor(src.ffn_pre_exp_norm, err, ctx);
-                dst.ffn_exp_probs_b  = upload_f32_tensor(src.ffn_exp_probs_b, err, ctx);
-                dst.ffn_routed_norm  = upload_f32_tensor(src.ffn_routed_norm, err, ctx);
-                if (!dst.hc_moe_read || !dst.ffn_pre_exp_norm || !dst.ffn_exp_probs_b || !dst.ffn_routed_norm) {
+                if (!upload_f32_into_blob(src.hc_moe_read, dst.hc_moe_read, err, ctx) ||
+                    !upload_f32_into_blob(src.ffn_pre_exp_norm, dst.ffn_pre_exp_norm, err, ctx) ||
+                    !upload_f32_into_blob(src.ffn_exp_probs_b, dst.ffn_exp_probs_b, err, ctx) ||
+                    !upload_f32_into_blob(src.ffn_routed_norm, dst.ffn_routed_norm, err, ctx) ||
+                    !upload_weight_into_blob(src.ffn_gate_inp, dst.ffn_gate_inp, err, ctx) ||
+                    !upload_weight_into_blob(src.ffn_latent_down, dst.ffn_latent_down, err, ctx) ||
+                    !upload_weight_into_blob(src.ffn_latent_up, dst.ffn_latent_up, err, ctx) ||
+                    !upload_weight_into_blob(src.ffn_up_shexp, dst.ffn_up_shexp, err, ctx) ||
+                    !upload_weight_into_blob(src.ffn_down_shexp, dst.ffn_down_shexp, err, ctx)) {
                     return false;
-                }
-                // ffn_gate_inp (Router) MUST remain BF16/FP32; latent_down/up & shared_expert are FP8-eligible.
-                if (!upload_weight_tensor(src.ffn_gate_inp, dst.ffn_gate_inp, err, ctx, false) ||
-                    !upload_weight_tensor(src.ffn_latent_down, dst.ffn_latent_down, err, ctx, true) ||
-                    !upload_weight_tensor(src.ffn_latent_up, dst.ffn_latent_up, err, ctx, true) ||
-                    !upload_weight_tensor(src.ffn_up_shexp, dst.ffn_up_shexp, err, ctx, true) ||
-                    !upload_weight_tensor(src.ffn_down_shexp, dst.ffn_down_shexp, err, ctx, true)) {
-                    return false;
-                }
-                // Record MoE expert dimensions & byte strides
-                if (moe_f_exp_ == 0u) {
-                    moe_f_exp_ = (uint32_t) src.ffn_up_exps.ne[1];
-                    moe_up_row_bytes_ = src.ffn_up_exps.row_bytes;
-                    moe_down_row_bytes_ = src.ffn_down_exps.row_bytes;
-                    moe_up_exp_bytes_ = src.expert_up_bytes();
-                    moe_down_exp_bytes_ = src.expert_down_bytes();
-                    l1_down_offset_ = (size_t) align_up_64(moe_up_exp_bytes_);
-                    l1_slot_stride_ = l1_down_offset_ + (size_t) align_up_64(moe_down_exp_bytes_);
                 }
             }
         }
@@ -1310,6 +1657,9 @@ private:
         max_ff = (std::max)(max_ff, moe_f_exp_);
         const uint32_t max_tasks = T * hp.n_expert_used;
         const uint32_t dsa_q_dim = hp.n_head * hp.head_dim;
+        const uint32_t gdp_qkvg_dim = C + hp.ssm_d_inner;
+        const uint32_t dsa_qkvk_dim = dsa_q_dim + 2u * hp.head_dim + hp.indexer_head_dim;
+        const uint32_t qkv_max_dim = (std::max)(gdp_qkvg_dim, dsa_qkvk_dim);
 
         d_embd_        = alloc_dev<float>((size_t) T * D, err, "d_embd");
         d_streams_     = alloc_dev<float>((size_t) T * hp.n_stream * D, err, "d_streams");
@@ -1319,11 +1669,12 @@ private:
         d_ffn_hid_     = alloc_dev<float>((size_t) T * max_ff, err, "d_ffn_hid");
         d_ffn_out_     = alloc_dev<float>((size_t) T * D, err, "d_ffn_out");
         d_shared_out_  = alloc_dev<float>((size_t) T * D, err, "d_shared_out");
-        d_qkv_         = alloc_dev<float>((size_t) T * (std::max)(C, dsa_q_dim), err, "d_qkv");
+        d_qkv_         = alloc_dev<float>((size_t) T * qkv_max_dim, err, "d_qkv");
         d_mixed_       = alloc_dev<float>((size_t) T * C, err, "d_mixed");
         d_gdp_o_       = alloc_dev<float>((size_t) T * (std::max)(hp.ssm_d_inner, dsa_q_dim), err, "d_gdp_o");
         d_gdp_gate_    = alloc_dev<float>((size_t) T * hp.ssm_d_inner, err, "d_gdp_gate");
-        d_gdp_alpha_   = alloc_dev<float>((size_t) T * H_gdp, err, "d_gdp_alpha");
+        d_gdp_ab_      = alloc_dev<float>((size_t) T * (H_gdp + H_gdp * R), err, "d_gdp_ab");
+        d_gdp_alpha_   = d_gdp_ab_;
         d_gdp_beta_    = alloc_dev<float>((size_t) T * H_gdp * R, err, "d_gdp_beta");
         d_gdp_g_       = alloc_dev<float>((size_t) T * H_gdp, err, "d_gdp_g");
         d_dsa_k_       = alloc_dev<float>((size_t) T * hp.head_dim, err, "d_dsa_k");
@@ -1352,7 +1703,7 @@ private:
 
         if (!d_embd_ || !d_streams_ || !d_cur_ || !d_shortcut_ || !d_attn_out_ ||
             !d_ffn_hid_ || !d_ffn_out_ || !d_shared_out_ || !d_qkv_ || !d_mixed_ ||
-            !d_gdp_o_ || !d_gdp_gate_ || !d_gdp_alpha_ || !d_gdp_beta_ || !d_gdp_g_ ||
+            !d_gdp_o_ || !d_gdp_gate_ || !d_gdp_ab_ || !d_gdp_alpha_ || !d_gdp_beta_ || !d_gdp_g_ ||
             !d_dsa_k_ || !d_dsa_v_ || !d_idx_k_ || !d_idx_qnorm_ || !d_idx_q_ || !d_idx_w_ ||
             !d_idx_scores_ || !d_idx_topk_ || !d_idx_cnt_ || !d_router_log_ ||
             !d_lat_in_ || !d_lat_out_ || !d_lat_cold_ || !d_lat_norm_ ||
@@ -1462,41 +1813,70 @@ private:
                 const uint32_t D_v = hp.d_v();
                 const uint32_t R = hp.ssm_householder_count;
                 const uint32_t C = hp.gdp_qkv_channels();
-                const uint32_t off_k = H * D_qk;
-                const uint32_t off_v = H * D_qk * (1u + R);
+                const uint32_t qkvg_dim = C + H * D_v;
+                const uint32_t ab_dim = H + H * R;
 
-                launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, H * D_qk, D, D, C, false);
-                launch_m5_linear_t(dl.wk, d_cur_, d_qkv_ + off_k, T, H * D_qk * R, D, D, C, false);
-                launch_m5_linear_t(dl.wv, d_cur_, d_qkv_ + off_v, T, H * D_v * R, D, D, C, false);
+                if (dl.gdp_fused_qkvg) {
+                    launch_m5_linear_t(dl.w_gdp_qkvg, d_cur_, d_qkv_, T, qkvg_dim, D, D, qkvg_dim, false);
+                    launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C, qkvg_dim);
+                } else {
+                    const uint32_t off_k = H * D_qk;
+                    const uint32_t off_v = H * D_qk * (1u + R);
+                    launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, H * D_qk, D, D, C, false);
+                    launch_m5_linear_t(dl.wk, d_cur_, d_qkv_ + off_k, T, H * D_qk * R, D, D, C, false);
+                    launch_m5_linear_t(dl.wv, d_cur_, d_qkv_ + off_v, T, H * D_v * R, D, D, C, false);
+                    launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C);
+                }
 
-                launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C);
+                if (dl.gdp_fused_ab) {
+                    launch_m5_linear_t(dl.w_gdp_ab, d_cur_, d_gdp_ab_, T, ab_dim, D, D, ab_dim, false);
+                    launch_m5_gdp_decay_beta(*q_, d_gdp_ab_, dl.ssm_dt_b, dl.ssm_a, d_gdp_ab_ + H,
+                                             d_gdp_g_, d_gdp_beta_, T, H, R, hp.ssm_decay_min, ab_dim, ab_dim);
+                    launch_m5_gdp_3step_recurrence(*q_, d_mixed_, d_gdp_g_, d_gdp_beta_,
+                                                   gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R);
+                } else {
+                    launch_m5_linear_t(dl.ssm_alpha, d_cur_, d_gdp_alpha_, T, H, D, D, H, false);
+                    launch_m5_linear_t(dl.ssm_beta, d_cur_, d_gdp_beta_, T, H * R, D, D, H * R, false);
+                    launch_m5_gdp_decay_beta(*q_, d_gdp_alpha_, dl.ssm_dt_b, dl.ssm_a, d_gdp_beta_,
+                                             d_gdp_g_, d_gdp_beta_, T, H, R, hp.ssm_decay_min);
+                    launch_m5_gdp_3step_recurrence(*q_, d_mixed_, d_gdp_g_, d_gdp_beta_,
+                                                   gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R);
+                }
 
-                launch_m5_linear_t(dl.ssm_alpha, d_cur_, d_gdp_alpha_, T, H, D, D, H, false);
-                launch_m5_linear_t(dl.ssm_beta, d_cur_, d_gdp_beta_, T, H * R, D, D, H * R, false);
-                launch_m5_gdp_decay_beta(*q_, d_gdp_alpha_, dl.ssm_dt_b, dl.ssm_a, d_gdp_beta_,
-                                         d_gdp_g_, d_gdp_beta_, T, H, R, hp.ssm_decay_min);
-
-                launch_m5_gdp_3step_recurrence(*q_, d_mixed_, d_gdp_g_, d_gdp_beta_,
-                                               gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R);
-
-                launch_m5_linear_t(dl.wg, d_cur_, d_gdp_gate_, T, H * D_v, D, D, H * D_v, false);
-                launch_m5_gdp_gate_rmsnorm(*q_, d_gdp_o_, d_gdp_gate_, dl.ssm_norm, T, H, D_v, dl.ssm_norm_len, hp.rms_eps);
+                if (dl.gdp_fused_qkvg) {
+                    launch_m5_gdp_gate_rmsnorm(*q_, d_gdp_o_, d_qkv_ + C, dl.ssm_norm, T, H, D_v, dl.ssm_norm_len, hp.rms_eps, qkvg_dim);
+                } else {
+                    launch_m5_linear_t(dl.wg, d_cur_, d_gdp_gate_, T, H * D_v, D, D, H * D_v, false);
+                    launch_m5_gdp_gate_rmsnorm(*q_, d_gdp_o_, d_gdp_gate_, dl.ssm_norm, T, H, D_v, dl.ssm_norm_len, hp.rms_eps);
+                }
                 launch_m5_linear_t(dl.wo, d_gdp_o_, d_attn_out_, T, D, H * D_v, H * D_v, D, false);
             } else {
                 const uint32_t n_h = hp.n_head;
                 const uint32_t hd = hp.head_dim;
                 const uint32_t idx_h = hp.indexer_n_head;
                 const uint32_t idx_d = hp.indexer_head_dim;
+                const uint32_t dsa_qkvk_dim = n_h * hd + 2u * hd + idx_d;
                 auto& kv = dsa_kv_[(size_t) dl.dsa_idx];
 
-                launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, n_h * hd, D, D, n_h * hd, false);
-                launch_m5_linear_t(dl.wk, d_cur_, d_dsa_k_, T, hd, D, D, hd, false);
-                launch_m5_linear_t(dl.wv, d_cur_, d_dsa_v_, T, hd, D, D, hd, false);
-
-                launch_m5_linear_t(dl.idx_attn_k, d_cur_, d_idx_k_, T, idx_d, D, D, idx_d, false);
-                launch_m5_layernorm(*q_, d_idx_k_, dl.idx_k_norm, dl.idx_k_norm_b, d_idx_k_, T, idx_d, hp.layer_norm_eps);
-
-                launch_m5_dsa_store_kv(*q_, d_dsa_k_, d_dsa_v_, d_idx_k_, kv, pos0, T);
+                const float* q_ptr = d_qkv_;
+                uint32_t q_str = n_h * hd;
+                if (dl.dsa_fused_qkvk) {
+                    launch_m5_linear_t(dl.w_dsa_qkvk, d_cur_, d_qkv_, T, dsa_qkvk_dim, D, D, dsa_qkvk_dim, false);
+                    const float* k_ptr = d_qkv_ + (size_t) n_h * hd;
+                    const float* v_ptr = k_ptr + hd;
+                    const float* ik_raw = v_ptr + hd;
+                    launch_m5_layernorm(*q_, ik_raw, dl.idx_k_norm, dl.idx_k_norm_b, d_idx_k_, T, idx_d, hp.layer_norm_eps,
+                                        dsa_qkvk_dim, idx_d);
+                    launch_m5_dsa_store_kv(*q_, k_ptr, v_ptr, d_idx_k_, kv, pos0, T, dsa_qkvk_dim, idx_d);
+                    q_str = dsa_qkvk_dim;
+                } else {
+                    launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, n_h * hd, D, D, n_h * hd, false);
+                    launch_m5_linear_t(dl.wk, d_cur_, d_dsa_k_, T, hd, D, D, hd, false);
+                    launch_m5_linear_t(dl.wv, d_cur_, d_dsa_v_, T, hd, D, D, hd, false);
+                    launch_m5_linear_t(dl.idx_attn_k, d_cur_, d_idx_k_, T, idx_d, D, D, idx_d, false);
+                    launch_m5_layernorm(*q_, d_idx_k_, dl.idx_k_norm, dl.idx_k_norm_b, d_idx_k_, T, idx_d, hp.layer_norm_eps);
+                    launch_m5_dsa_store_kv(*q_, d_dsa_k_, d_dsa_v_, d_idx_k_, kv, pos0, T);
+                }
 
                 const bool use_sparse = (pos0 + T > hp.indexer_top_k);
                 if (use_sparse) {
@@ -1509,10 +1889,10 @@ private:
                                                d_idx_topk_, d_idx_cnt_, pos0, T, idx_h, hp.indexer_top_k);
                 }
 
-                launch_m5_dsa_attn(*q_, d_qkv_, kv,
+                launch_m5_dsa_attn(*q_, q_ptr, kv,
                                    use_sparse ? d_idx_topk_ : nullptr,
                                    use_sparse ? d_idx_cnt_ : nullptr,
-                                   d_gdp_o_, pos0, T, n_h, hp.indexer_top_k, &dsa_split_scratch_);
+                                   d_gdp_o_, pos0, T, n_h, hp.indexer_top_k, &dsa_split_scratch_, q_str);
                 launch_m5_linear_t(dl.wo, d_gdp_o_, d_attn_out_, T, D, n_h * hd, n_h * hd, D, false);
             }
 
@@ -1789,12 +2169,11 @@ private:
                     }
                 }
 
-                // Routed RMSNorm -> latent_up -> + shared_out -> hc_ffn_write
+                // Routed RMSNorm -> latent_up (accumulate directly onto d_shared_out_) -> hc_ffn_write
                 launch_m5_rmsnorm(*q_, d_lat_out_, dl.ffn_routed_norm, d_lat_norm_, T, D_lat, hp.rms_eps);
-                launch_m5_linear_t(dl.ffn_latent_up, d_lat_norm_, d_ffn_out_,
-                                   T, D, D_lat, D_lat, D, false);
-                launch_m5_add(*q_, d_ffn_out_, d_shared_out_, T * D);
-                launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_ffn_out_, T, D);
+                launch_m5_linear_t(dl.ffn_latent_up, d_lat_norm_, d_shared_out_,
+                                   T, D, D_lat, D_lat, D, true);
+                launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_shared_out_, T, D);
             }
 
             // 2f. Block-end `l_out` hook (ALL 40 trunk layers including GdpOnly!)
@@ -1931,7 +2310,12 @@ private:
     std::vector<void*> dev_allocs_;
     std::vector<void*> host_pin_allocs_;
 
-    // Device trunk weights
+    // Device trunk weights (packed into single contiguous d_trunk_blob_)
+    uint8_t* d_trunk_blob_ = nullptr;
+    size_t trunk_blob_bytes_ = 0u;
+    uint32_t fused_flags_ = 0u;
+    size_t off_output_norm_ = 0u;
+    size_t off_hc_head_read_ = 0u;
     float* d_output_norm_ = nullptr;
     float* d_hc_head_read_ = nullptr;
     M5DeviceTensor d_output_{};
@@ -1969,7 +2353,7 @@ private:
     float *d_embd_ = nullptr, *d_streams_ = nullptr, *d_cur_ = nullptr, *d_shortcut_ = nullptr;
     float *d_attn_out_ = nullptr, *d_ffn_hid_ = nullptr, *d_ffn_out_ = nullptr, *d_shared_out_ = nullptr;
     float *d_qkv_ = nullptr, *d_mixed_ = nullptr, *d_gdp_o_ = nullptr, *d_gdp_gate_ = nullptr;
-    float *d_gdp_alpha_ = nullptr, *d_gdp_beta_ = nullptr, *d_gdp_g_ = nullptr;
+    float *d_gdp_ab_ = nullptr, *d_gdp_alpha_ = nullptr, *d_gdp_beta_ = nullptr, *d_gdp_g_ = nullptr;
     float *d_dsa_k_ = nullptr, *d_dsa_v_ = nullptr, *d_idx_k_ = nullptr, *d_idx_qnorm_ = nullptr;
     float *d_idx_q_ = nullptr, *d_idx_w_ = nullptr, *d_idx_scores_ = nullptr;
     int32_t *d_idx_topk_ = nullptr, *d_idx_cnt_ = nullptr;

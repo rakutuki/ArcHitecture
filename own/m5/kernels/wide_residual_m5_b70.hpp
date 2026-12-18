@@ -310,6 +310,8 @@ struct LayerNormKernel {
     uint32_t T;
     uint32_t D;
     float eps;
+    uint32_t x_stride;
+    uint32_t y_stride;
     sycl::local_accessor<float, 1> smem;  // [32]: [0..15] sum, [16..31] var
 
     [[sycl::reqd_sub_group_size(16)]]
@@ -318,8 +320,8 @@ struct LayerNormKernel {
         if (t >= T) return;
         const uint32_t lid = (uint32_t) it.get_local_id(0);
         const uint32_t lsz = (uint32_t) it.get_local_range(0);
-        const float* xt = x + (size_t) t * D;
-        float* yt = out + (size_t) t * D;
+        const float* xt = x + (size_t) t * x_stride;
+        float* yt = out + (size_t) t * y_stride;
         auto sg = it.get_sub_group();
         const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();
@@ -385,6 +387,88 @@ struct AddKernel {
     void operator()(sycl::nd_item<1> it) const {
         const uint32_t i = (uint32_t) it.get_global_id(0);
         if (i < n) dst[i] += src[i];
+    }
+};
+
+/// Xe2 SIMD16 BF16 GEMV (T == 1): 4-row-per-subgroup with SLM-cached X and 16B uint4 coalesced loads.
+struct Bf16GemvT1_4RowKernel {
+    const uint16_t* W;   // [N, K] BF16
+    const float* X;      // [K]
+    float* Y;            // [N]
+    uint32_t N;
+    uint32_t K;
+    int32_t accumulate;
+    sycl::local_accessor<float, 1> x_slm;  // [K] when K <= 4096, else [1]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const bool use_slm = (K <= 4096u);
+        if (use_slm) {
+            const uint32_t lid = (uint32_t) it.get_local_id(0);
+            const uint32_t lsz = (uint32_t) it.get_local_range(0);
+            for (uint32_t k = lid; k < K; k += lsz) x_slm[k] = X[k];
+            sycl::group_barrier(it.get_group());
+        }
+
+        auto sg = it.get_sub_group();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t r0 = (uint32_t) (it.get_global_id(0) / 16u) * 4u;
+        if (r0 >= N) return;
+
+        const uint32_t nr = (N - r0 >= 4u) ? 4u : (N - r0);
+        if (use_slm && (K & 127u) == 0u && nr == 4u) {
+            const sycl::uint4* w0 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 0u) * K);
+            const sycl::uint4* w1 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 1u) * K);
+            const sycl::uint4* w2 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 2u) * K);
+            const sycl::uint4* w3 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 3u) * K);
+            const uint32_t k_octs = K >> 3;  // 8 BF16 (16 B) per uint4
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            auto dot_u4 = [&](const sycl::uint4& p, const float* xp, float& a) {
+                const uint32_t v0 = p.x(), v1 = p.y(), v2 = p.z(), v3 = p.w();
+                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v0 & 0xFFFFu)), xp[0], a);
+                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v0 >> 16)),      xp[1], a);
+                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v1 & 0xFFFFu)), xp[2], a);
+                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v1 >> 16)),      xp[3], a);
+                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v2 & 0xFFFFu)), xp[4], a);
+                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v2 >> 16)),      xp[5], a);
+                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v3 & 0xFFFFu)), xp[6], a);
+                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v3 >> 16)),      xp[7], a);
+            };
+            for (uint32_t ko = lane; ko < k_octs; ko += 16u) {
+                const float* xp = &x_slm[ko << 3];
+                const sycl::uint4 p0 = w0[ko];
+                const sycl::uint4 p1 = w1[ko];
+                const sycl::uint4 p2 = w2[ko];
+                const sycl::uint4 p3 = w3[ko];
+                dot_u4(p0, xp, acc0);
+                dot_u4(p1, xp, acc1);
+                dot_u4(p2, xp, acc2);
+                dot_u4(p3, xp, acc3);
+            }
+            const float s0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>());
+            const float s1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>());
+            const float s2 = sycl::reduce_over_group(sg, acc2, sycl::plus<float>());
+            const float s3 = sycl::reduce_over_group(sg, acc3, sycl::plus<float>());
+            if (lane == 0u) {
+                Y[r0 + 0u] = accumulate ? (Y[r0 + 0u] + s0) : s0;
+                Y[r0 + 1u] = accumulate ? (Y[r0 + 1u] + s1) : s1;
+                Y[r0 + 2u] = accumulate ? (Y[r0 + 2u] + s2) : s2;
+                Y[r0 + 3u] = accumulate ? (Y[r0 + 3u] + s3) : s3;
+            }
+            return;
+        }
+
+        for (uint32_t dr = 0; dr < nr; ++dr) {
+            const uint16_t* row = W + (size_t) (r0 + dr) * K;
+            float a = 0.0f;
+            if (use_slm) {
+                for (uint32_t k = lane; k < K; k += 16u) a = sycl::fma(dev_bf16_to_f32(row[k]), x_slm[k], a);
+            } else {
+                for (uint32_t k = lane; k < K; k += 16u) a = sycl::fma(dev_bf16_to_f32(row[k]), X[k], a);
+            }
+            const float s = sycl::reduce_over_group(sg, a, sycl::plus<float>());
+            if (lane == 0u) Y[r0 + dr] = accumulate ? (Y[r0 + dr] + s) : s;
+        }
     }
 };
 
@@ -515,8 +599,8 @@ struct F16GemvKernel {
     }
 };
 
-/// Xe2 SIMD16 Per-Row Scaled FP8 E4M3FN GEMV with 1 KB SLM LUT (ZERO branches in inner loop!).
-/// NC==1 uses 4-row-per-subgroup register reuse of X for peak GDDR6 bandwidth on B70.
+/// Xe2 SIMD16 Per-Row Scaled FP8 E4M3FN GEMV with 1 KB SLM LUT + SLM X cache (ZERO branches in inner loop!).
+/// NC==1 uses 4-row-per-subgroup + 16B uint4 coalesced loads + SLM X reuse for peak GDDR6 bandwidth on B70.
 struct Fp8RowGemvT1_4RowKernel {
     const uint8_t* W;         // [N, K] FP8 E4M3FN
     const float* row_scales;  // [N] FP32
@@ -526,11 +610,17 @@ struct Fp8RowGemvT1_4RowKernel {
     uint32_t K;
     int32_t accumulate;
     sycl::local_accessor<float, 1> fp8_lut;  // [256] (1 KB SLM)
+    sycl::local_accessor<float, 1> x_slm;    // [K] when K <= 4096, else [1]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
         const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);
         if (lid < 256u) fp8_lut[lid] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) lid);
+        const bool use_slm = (K <= 4096u);
+        if (use_slm) {
+            for (uint32_t k = lid; k < K; k += lsz) x_slm[k] = X[k];
+        }
         sycl::group_barrier(it.get_group());
 
         auto sg = it.get_sub_group();
@@ -541,6 +631,55 @@ struct Fp8RowGemvT1_4RowKernel {
         const uint32_t nr = (N - r0 >= 4u) ? 4u : (N - r0);
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
+        if (use_slm && (K & 255u) == 0u && nr == 4u) {
+            const sycl::uint4* w0 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 0u) * K);
+            const sycl::uint4* w1 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 1u) * K);
+            const sycl::uint4* w2 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 2u) * K);
+            const sycl::uint4* w3 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 3u) * K);
+            const uint32_t k_hex = K >> 4;  // 16 FP8 (16 B) per uint4
+            auto dot_u4 = [&](const sycl::uint4& p, const float* xp, float& a) {
+                const uint32_t v0 = p.x(), v1 = p.y(), v2 = p.z(), v3 = p.w();
+                a = sycl::fma(fp8_lut[v0 & 0xFFu],         xp[0],  a);
+                a = sycl::fma(fp8_lut[(v0 >> 8) & 0xFFu],  xp[1],  a);
+                a = sycl::fma(fp8_lut[(v0 >> 16) & 0xFFu], xp[2],  a);
+                a = sycl::fma(fp8_lut[v0 >> 24],           xp[3],  a);
+                a = sycl::fma(fp8_lut[v1 & 0xFFu],         xp[4],  a);
+                a = sycl::fma(fp8_lut[(v1 >> 8) & 0xFFu],  xp[5],  a);
+                a = sycl::fma(fp8_lut[(v1 >> 16) & 0xFFu], xp[6],  a);
+                a = sycl::fma(fp8_lut[v1 >> 24],           xp[7],  a);
+                a = sycl::fma(fp8_lut[v2 & 0xFFu],         xp[8],  a);
+                a = sycl::fma(fp8_lut[(v2 >> 8) & 0xFFu],  xp[9],  a);
+                a = sycl::fma(fp8_lut[(v2 >> 16) & 0xFFu], xp[10], a);
+                a = sycl::fma(fp8_lut[v2 >> 24],           xp[11], a);
+                a = sycl::fma(fp8_lut[v3 & 0xFFu],         xp[12], a);
+                a = sycl::fma(fp8_lut[(v3 >> 8) & 0xFFu],  xp[13], a);
+                a = sycl::fma(fp8_lut[(v3 >> 16) & 0xFFu], xp[14], a);
+                a = sycl::fma(fp8_lut[v3 >> 24],           xp[15], a);
+            };
+            for (uint32_t kh = lane; kh < k_hex; kh += 16u) {
+                const float* xp = &x_slm[kh << 4];
+                const sycl::uint4 p0 = w0[kh];
+                const sycl::uint4 p1 = w1[kh];
+                const sycl::uint4 p2 = w2[kh];
+                const sycl::uint4 p3 = w3[kh];
+                dot_u4(p0, xp, acc0);
+                dot_u4(p1, xp, acc1);
+                dot_u4(p2, xp, acc2);
+                dot_u4(p3, xp, acc3);
+            }
+            const float s0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>()) * row_scales[r0 + 0u];
+            const float s1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>()) * row_scales[r0 + 1u];
+            const float s2 = sycl::reduce_over_group(sg, acc2, sycl::plus<float>()) * row_scales[r0 + 2u];
+            const float s3 = sycl::reduce_over_group(sg, acc3, sycl::plus<float>()) * row_scales[r0 + 3u];
+            if (lane == 0u) {
+                Y[r0 + 0u] = accumulate ? (Y[r0 + 0u] + s0) : s0;
+                Y[r0 + 1u] = accumulate ? (Y[r0 + 1u] + s1) : s1;
+                Y[r0 + 2u] = accumulate ? (Y[r0 + 2u] + s2) : s2;
+                Y[r0 + 3u] = accumulate ? (Y[r0 + 3u] + s3) : s3;
+            }
+            return;
+        }
+
         if ((K & 63u) == 0u && nr == 4u) {
             const uint32_t* w0 = reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 0u) * K);
             const uint32_t* w1 = reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 1u) * K);
@@ -549,7 +688,10 @@ struct Fp8RowGemvT1_4RowKernel {
             const uint32_t k_quads = K >> 2;
             for (uint32_t kq = lane; kq < k_quads; kq += 16u) {
                 const uint32_t k0 = kq << 2;
-                const float x0 = X[k0 + 0u], x1 = X[k0 + 1u], x2 = X[k0 + 2u], x3 = X[k0 + 3u];
+                const float x0 = use_slm ? x_slm[k0 + 0u] : X[k0 + 0u];
+                const float x1 = use_slm ? x_slm[k0 + 1u] : X[k0 + 1u];
+                const float x2 = use_slm ? x_slm[k0 + 2u] : X[k0 + 2u];
+                const float x3 = use_slm ? x_slm[k0 + 3u] : X[k0 + 3u];
                 const uint32_t p0 = w0[kq];
                 const uint32_t p1 = w1[kq];
                 const uint32_t p2 = w2[kq];
@@ -590,7 +732,11 @@ struct Fp8RowGemvT1_4RowKernel {
         for (uint32_t dr = 0; dr < nr; ++dr) {
             const uint8_t* row = W + (size_t) (r0 + dr) * K;
             float a = 0.0f;
-            for (uint32_t k = lane; k < K; k += 16u) a = sycl::fma(fp8_lut[row[k]], X[k], a);
+            if (use_slm) {
+                for (uint32_t k = lane; k < K; k += 16u) a = sycl::fma(fp8_lut[row[k]], x_slm[k], a);
+            } else {
+                for (uint32_t k = lane; k < K; k += 16u) a = sycl::fma(fp8_lut[row[k]], X[k], a);
+            }
             const float s = sycl::reduce_over_group(sg, a, sycl::plus<float>()) * row_scales[r0 + dr];
             if (lane == 0u) Y[r0 + dr] = accumulate ? (Y[r0 + dr] + s) : s;
         }
@@ -669,10 +815,12 @@ inline void launch_fp8_row_n(sycl::queue& q, const uint8_t* W, const float* row_
     if constexpr (NC == 1) {
         const size_t n_groups4 = ((size_t) N + 3u) / 4u;
         const size_t gs = (n_groups4 * 16u + wg - 1u) / wg * wg;
+        const size_t slm_x_n = (K <= 4096u) ? (size_t) K : 1u;
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> fp8_lut(sycl::range<1>(256u), h);
+            sycl::local_accessor<float, 1> x_slm(sycl::range<1>(slm_x_n), h);
             h.parallel_for(sycl::nd_range<1>(gs, wg),
-                           Fp8RowGemvT1_4RowKernel{W, row_scales, X, Y, N, K, acc ? 1 : 0, fp8_lut});
+                           Fp8RowGemvT1_4RowKernel{W, row_scales, X, Y, N, K, acc ? 1 : 0, fp8_lut, x_slm});
         });
         return;
     }
@@ -688,6 +836,16 @@ template <int NC>
 inline void launch_bf16_n(sycl::queue& q, const uint16_t* W, const float* X, float* Y,
                           uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) {
     constexpr size_t wg = 256u;
+    if constexpr (NC == 1) {
+        const size_t n_groups4 = ((size_t) N + 3u) / 4u;
+        const size_t gs = (n_groups4 * 16u + wg - 1u) / wg * wg;
+        const size_t slm_x_n = (K <= 4096u) ? (size_t) K : 1u;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> x_slm(sycl::range<1>(slm_x_n), h);
+            h.parallel_for(sycl::nd_range<1>(gs, wg), Bf16GemvT1_4RowKernel{W, X, Y, N, K, acc ? 1 : 0, x_slm});
+        });
+        return;
+    }
     const size_t gs = ((size_t) N * 16u + wg - 1u) / wg * wg;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs, wg), Bf16GemvKernel<NC>{W, X, Y, N, K, xs, ys, acc ? 1 : 0});
@@ -937,13 +1095,16 @@ inline void launch_m5_rmsnorm(sycl::queue& q, const float* x, const float* w, fl
 }
 
 inline void launch_m5_layernorm(sycl::queue& q, const float* x, const float* w, const float* b, float* out,
-                                uint32_t T, uint32_t D, float eps) {
+                                uint32_t T, uint32_t D, float eps,
+                                uint32_t x_stride = 0u, uint32_t y_stride = 0u) {
     if (T == 0u || D == 0u) return;
+    const uint32_t xs = (x_stride > 0u) ? x_stride : D;
+    const uint32_t ys = (y_stride > 0u) ? y_stride : D;
     constexpr size_t wg = 256u;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> smem(sycl::range<1>(32u), h);
         h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
-                       detail_m5_wr::LayerNormKernel{x, w, b, out, T, D, eps, smem});
+                       detail_m5_wr::LayerNormKernel{x, w, b, out, T, D, eps, xs, ys, smem});
     });
 }
 

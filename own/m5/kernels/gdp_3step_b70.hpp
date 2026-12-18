@@ -167,12 +167,13 @@ inline void m5_gdp_gate_rmsnorm_cpu(float* out_o, const float* gate_in, const fl
 namespace detail_m5_gdp {
 
 struct GdpConv1dSiluKernel {
-    const float* qkv_in;   // [T, C]
+    const float* qkv_in;   // [T, qkv_stride]
     float* conv_state;     // [3, C]
     const float* conv_w;   // [C, 4]
     float* mixed_out;      // [T, C]
     uint32_t T;
     uint32_t C;
+    uint32_t qkv_stride;
 
     void operator()(sycl::nd_item<1> it) const {
         const uint32_t c = (uint32_t) it.get_global_id(0);
@@ -185,7 +186,7 @@ struct GdpConv1dSiluKernel {
         const float w2 = conv_w[(size_t) c * 4u + 2u];
         const float w3 = conv_w[(size_t) c * 4u + 3u];
         for (uint32_t t = 0; t < T; ++t) {
-            const float x = qkv_in[(size_t) t * C + c];
+            const float x = qkv_in[(size_t) t * qkv_stride + c];
             const float acc = sycl::fma(w3, x, sycl::fma(w2, h2, sycl::fma(w1, h1, w0 * h0)));
             const float sig = 1.0f / (1.0f + sycl::exp(-acc));
             mixed_out[(size_t) t * C + c] = acc * sig;
@@ -200,24 +201,27 @@ struct GdpConv1dSiluKernel {
 };
 
 struct GdpDecayBetaKernel {
-    const float* alpha_in;  // [T, H]
+    const float* alpha_in;  // [T, alpha_stride]
     const float* dt_b;      // [H]
     const float* ssm_a;     // [H]
-    const float* beta_in;   // [T, H*R]
+    const float* beta_in;   // [T, beta_stride]
     float* g_out;           // [T, H]
     float* beta_out;        // [T, H*R]
     uint32_t T;
     uint32_t H;
     uint32_t R;
     float decay_min;
+    uint32_t alpha_stride;
+    uint32_t beta_stride;
 
     void operator()(sycl::nd_item<1> it) const {
         const uint32_t idx = (uint32_t) it.get_global_id(0);
         const uint32_t total_g = T * H;
         const uint32_t total_b = T * H * R;
         if (idx < total_g) {
+            const uint32_t t = idx / H;
             const uint32_t h = idx % H;
-            const float a = alpha_in[idx] + dt_b[h];
+            const float a = alpha_in[(size_t) t * alpha_stride + h] + dt_b[h];
             const float sp = (a > 20.0f) ? a : sycl::log1p(sycl::exp(a));
             float g = sp * ssm_a[h];
             if (decay_min < 0.0f) {
@@ -226,7 +230,10 @@ struct GdpDecayBetaKernel {
             g_out[idx] = g;
         }
         if (idx < total_b) {
-            const float b = beta_in[idx];
+            const uint32_t hr = H * R;
+            const uint32_t t = idx / hr;
+            const uint32_t k = idx % hr;
+            const float b = beta_in[(size_t) t * beta_stride + k];
             beta_out[idx] = 1.0f / (1.0f + sycl::exp(-b));
         }
     }
@@ -359,19 +366,21 @@ struct Gdp3StepRecurrenceKernel {
 
 struct GdpGateRmsNormKernel {
     float* out_o;          // [T, H, D_v]
-    const float* gate_in;  // [T, H, D_v]
+    const float* gate_in;  // [T, gate_stride]
     const float* ssm_norm; // [H*D_v] or [D_v]
     uint32_t T;
     uint32_t H;
     uint32_t D_v;
     uint32_t norm_len;
     float eps;
+    uint32_t gate_stride;
     sycl::local_accessor<float, 1> smem;  // [8]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
         const uint32_t th = (uint32_t) it.get_group(0);
         if (th >= T * H) return;
+        const uint32_t t = th / H;
         const uint32_t hd = th % H;
         const uint32_t lid = (uint32_t) it.get_local_id(0);
         const uint32_t lsz = (uint32_t) it.get_local_range(0);
@@ -381,7 +390,7 @@ struct GdpGateRmsNormKernel {
         const uint32_t nsg = lsz / 16u;
 
         float* o = out_o + (size_t) th * D_v;
-        const float* g = gate_in + (size_t) th * D_v;
+        const float* g = gate_in + (size_t) t * gate_stride + (size_t) hd * D_v;
         float sq = 0.0f;
         for (uint32_t j = lid; j < D_v; j += lsz) {
             const float gv = g[j];
@@ -409,28 +418,33 @@ struct GdpGateRmsNormKernel {
 }  // namespace detail_m5_gdp
 
 inline void launch_m5_gdp_conv1d_silu(sycl::queue& q, const float* qkv_in, float* conv_state,
-                                      const float* conv_w, float* mixed_out, uint32_t T, uint32_t C) {
+                                      const float* conv_w, float* mixed_out, uint32_t T, uint32_t C,
+                                      uint32_t qkv_stride = 0u) {
     if (T == 0u || C == 0u) return;
+    const uint32_t qs = (qkv_stride > 0u) ? qkv_stride : C;
     constexpr size_t wg = 256u;
     const size_t gs = ((size_t) C + wg - 1u) / wg * wg;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs, wg),
-                       detail_m5_gdp::GdpConv1dSiluKernel{qkv_in, conv_state, conv_w, mixed_out, T, C});
+                       detail_m5_gdp::GdpConv1dSiluKernel{qkv_in, conv_state, conv_w, mixed_out, T, C, qs});
     });
 }
 
 inline void launch_m5_gdp_decay_beta(sycl::queue& q, const float* alpha_in, const float* dt_b,
                                      const float* ssm_a, const float* beta_in,
                                      float* g_out, float* beta_out,
-                                     uint32_t T, uint32_t H, uint32_t R, float decay_min) {
+                                     uint32_t T, uint32_t H, uint32_t R, float decay_min,
+                                     uint32_t alpha_stride = 0u, uint32_t beta_stride = 0u) {
     if (T == 0u || H == 0u) return;
+    const uint32_t as = (alpha_stride > 0u) ? alpha_stride : H;
+    const uint32_t bs = (beta_stride > 0u) ? beta_stride : (H * R);
     constexpr size_t wg = 256u;
     const size_t n = (size_t) T * H * R;
     const size_t gs = (n + wg - 1u) / wg * wg;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs, wg),
                        detail_m5_gdp::GdpDecayBetaKernel{alpha_in, dt_b, ssm_a, beta_in,
-                                                         g_out, beta_out, T, H, R, decay_min});
+                                                         g_out, beta_out, T, H, R, decay_min, as, bs});
     });
 }
 
@@ -455,14 +469,16 @@ inline void launch_m5_gdp_3step_recurrence(sycl::queue& q, float* mixed, const f
 
 inline void launch_m5_gdp_gate_rmsnorm(sycl::queue& q, float* out_o, const float* gate_in,
                                        const float* ssm_norm, uint32_t T, uint32_t H,
-                                       uint32_t D_v, uint32_t norm_len, float eps) {
+                                       uint32_t D_v, uint32_t norm_len, float eps,
+                                       uint32_t gate_stride = 0u) {
     if (T == 0u || H == 0u || D_v == 0u) return;
+    const uint32_t gs_str = (gate_stride > 0u) ? gate_stride : (H * D_v);
     const size_t wg = ((size_t) D_v + 15u) / 16u * 16u;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> smem(sycl::range<1>(8u), h);
         h.parallel_for(sycl::nd_range<1>((size_t) T * H * wg, wg),
                        detail_m5_gdp::GdpGateRmsNormKernel{
-                           out_o, gate_in, ssm_norm, T, H, D_v, norm_len, eps, smem});
+                           out_o, gate_in, ssm_norm, T, H, D_v, norm_len, eps, gs_str, smem});
     });
 }
 
