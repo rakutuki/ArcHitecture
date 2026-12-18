@@ -129,6 +129,13 @@ struct M5L1Group {
     float weight[8];
 };
 
+/// Prefill XMX grouped L1 tile (up to 32 tokens sharing one L1 MXFP4 expert slot, stored in CSR slices).
+struct M5L1XmxTile {
+    uint32_t l1_slot;
+    uint32_t beg;             // start offset in csr_tok / csr_task / csr_w
+    uint32_t count;           // 8..32
+};
+
 inline constexpr uint32_t kM5ColdSlotSentinel = 0xFFFFFFFFu;
 
 /// Pack AoS GGML MXFP4 matrix [N, nb * 17] into 16B-aligned SoA [qs: N * nb * 16 B][scales: N * nb B] (0 extra bytes!).
@@ -650,6 +657,194 @@ struct M5L1DownGroupedKernel {
     }
 };
 
+/// Pure-SYCL Xe2 XMX (joint_matrix DPAS 8x16x16 BF16->FP32) Grouped L1 MXFP4 Expert Up / Down Kernel.
+/// Up (IsUp=true):  hid_out[csr_task] = clamped_sqrelu(X[csr_tok] @ W_up[slot]^T)
+/// Down (IsUp=false): task_out[csr_task] = (hid_in[csr_task] @ W_down[slot]^T) * csr_w
+template <bool IsUp>
+struct M5L1XmxKernel {
+    static constexpr uint32_t WM = 32u;
+    static constexpr uint32_t WN = 128u;
+    static constexpr uint32_t KC = 64u;
+    static constexpr uint32_t LDK = KC + 8u;   // 72 bf16
+    static constexpr uint32_t LDN = WN + 8u;   // 136 bf16
+    static constexpr int TM = 8, TN = 16, TK = 16;
+    static constexpr int NSG_M = 2, NSG_N = 4;
+    static constexpr int SGM = 2, SGN = 2;     // MS=16, NS=32
+    static constexpr uint32_t NSG = (uint32_t) (NSG_M * NSG_N);  // 8
+    static constexpr uint32_t WG = NSG * 16u;                    // 128
+
+    using bf16_t = sycl::ext::oneapi::bfloat16;
+
+    const uint8_t* l1_pool;
+    size_t slot_stride;
+    size_t w_offset;              // 0 for Up, down_offset for Down
+    const M5L1XmxTile* tiles;     // [n_tiles]
+    const uint32_t* csr_src;      // csr_tok (Up) or csr_task (Down)
+    const uint32_t* csr_task;     // destination task_idx
+    const float* csr_w;           // router weight (Down only)
+    const float* x_in;            // d_x_lat (Up) or d_hid (Down)
+    float* y_out;                 // d_hid (Up) or d_task_out (Down)
+    uint32_t n_tiles;
+    uint32_t N_out;               // F_exp (Up) or D_lat (Down)
+    uint32_t K_in;                // D_lat (Up) or F_exp (Down)
+    float clamp_scale;
+    sycl::local_accessor<bf16_t, 1> slm_x;   // [WM * LDK]
+    sycl::local_accessor<bf16_t, 1> slm_w;   // [KC * LDN]
+    sycl::local_accessor<float, 1> slm_out;  // [NSG * 128]
+
+    void operator()(sycl::nd_item<1> it) const {
+#if ARCHI_DEVICE_NOT_INTEL
+        (void) it;
+#else
+        namespace mx = sycl::ext::oneapi::experimental::matrix;
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+
+        const uint32_t nN = (N_out + WN - 1u) / WN;
+        const uint32_t g = (uint32_t) it.get_group(0);
+        const uint32_t ti = g / nN;
+        if (ti >= n_tiles) return;
+        const uint32_t tn = g % nN;
+        const uint32_t bn = tn * WN;
+
+        const M5L1XmxTile tile = tiles[ti];
+        const uint32_t cnt = tile.count;
+        const uint32_t beg = tile.beg;
+        const uint32_t nb = K_in / ds4_mxfp4::kQkMxfp4;
+        const uint8_t* w_base = l1_pool + (size_t) tile.l1_slot * slot_stride + w_offset;
+        const uint8_t* w_qs_base = w_base;
+        const uint8_t* w_sc_base = w_base + (size_t) N_out * nb * 16u;
+        const float lut2 = ds4_fp4::e2m1_lut_lane(lane) * 2.0f;
+
+        const uint32_t sg_m = sg_id / (uint32_t) NSG_N;
+        const uint32_t sg_n = sg_id % (uint32_t) NSG_N;
+        const uint32_t m_sg = sg_m * (uint32_t) (SGM * TM);
+        const uint32_t n_sg = sg_n * (uint32_t) (SGN * TN);
+
+        mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, TM, TN> c[SGM][SGN];
+        for (int i = 0; i < SGM; ++i)
+            for (int j = 0; j < SGN; ++j)
+                mx::joint_matrix_fill(sg, c[i][j], 0.0f);
+
+        const auto p_slm_x = slm_x.template get_multi_ptr<sycl::access::decorated::no>();
+        const auto p_slm_w = slm_w.template get_multi_ptr<sycl::access::decorated::no>();
+
+        for (uint32_t k0 = 0u; k0 < K_in; k0 += KC) {
+            // 1. Load & convert X[cnt rows, k0..k0+63] -> slm_x[m * LDK + k]
+            const uint32_t k_off = k0 + lane * 4u;
+            const bool k_vec_ok = (k_off + 3u < K_in);
+            for (uint32_t m = sg_id; m < WM; m += NSG) {
+                bf16_t* dst = &slm_x[(size_t) m * LDK + lane * 4u];
+                if (m < cnt) {
+                    const float* gx = x_in + (size_t) csr_src[beg + m] * K_in + k_off;
+                    if (k_vec_ok) {
+                        dst[0] = detail_m5_wr::dev_f32_to_bf16(gx[0]);
+                        dst[1] = detail_m5_wr::dev_f32_to_bf16(gx[1]);
+                        dst[2] = detail_m5_wr::dev_f32_to_bf16(gx[2]);
+                        dst[3] = detail_m5_wr::dev_f32_to_bf16(gx[3]);
+                    } else {
+                        for (uint32_t cc = 0u; cc < 4u; ++cc) {
+                            dst[cc] = (k_off + cc < K_in) ? detail_m5_wr::dev_f32_to_bf16(gx[cc]) : sycl::bit_cast<bf16_t>((uint16_t) 0u);
+                        }
+                    }
+                } else {
+                    const bf16_t z = sycl::bit_cast<bf16_t>((uint16_t) 0u);
+                    dst[0] = z; dst[1] = z; dst[2] = z; dst[3] = z;
+                }
+            }
+
+            // 2. Dequantize SoA MXFP4 blocks (b0, b0+1) -> lossless BF16 transposed in slm_w[k * LDN + n]
+            const uint32_t b0 = k0 >> 5;
+            for (uint32_t n = sg_id; n < WN; n += NSG) {
+                const uint32_t gn = bn + n;
+                const bool valid_n = (gn < N_out);
+                const uint8_t* qs_row = valid_n ? (w_qs_base + (size_t) gn * nb * 16u) : nullptr;
+                const uint8_t* sc_row = valid_n ? (w_sc_base + (size_t) gn * nb) : nullptr;
+                for (uint32_t db = 0u; db < 2u; ++db) {
+                    const uint32_t b = b0 + db;
+                    const uint32_t kbase = db * 32u;
+                    if (valid_n && b < nb) {
+                        const float d = ds4_mxfp4::e8m0_to_fp32_half(sc_row[b]);
+                        const uint8_t p = qs_row[(size_t) b * 16u + lane];
+                        const float w0 = ds4_fp4::e2m1_decode_sg16(sg, lut2, (uint32_t) (p & 0x0Fu)) * d;
+                        const float w1 = ds4_fp4::e2m1_decode_sg16(sg, lut2, (uint32_t) (p >> 4)) * d;
+                        slm_w[(size_t) (kbase + lane) * LDN + n] = detail_m5_wr::dev_f32_to_bf16(w0);
+                        slm_w[(size_t) (kbase + lane + 16u) * LDN + n] = detail_m5_wr::dev_f32_to_bf16(w1);
+                    } else {
+                        const bf16_t z = sycl::bit_cast<bf16_t>((uint16_t) 0u);
+                        slm_w[(size_t) (kbase + lane) * LDN + n] = z;
+                        slm_w[(size_t) (kbase + lane + 16u) * LDN + n] = z;
+                    }
+                }
+            }
+
+            sycl::group_barrier(grp);
+
+            // 3. Straight-line Xe2 XMX DPAS K-step (KC=64 -> 4 x 16)
+            for (int kk = 0; kk < (int) KC; kk += TK) {
+                mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::a, TM, TK, mx::layout::row_major> a[SGM];
+                mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::b, TK, TN, mx::layout::row_major> b[SGN];
+                for (int i = 0; i < SGM; ++i) {
+                    const auto off_a = (std::ptrdiff_t) ((size_t) (m_sg + (uint32_t) i * (uint32_t) TM) * LDK + (size_t) kk);
+                    mx::joint_matrix_load(sg, a[i], p_slm_x + off_a, LDK);
+                }
+                for (int j = 0; j < SGN; ++j) {
+                    const auto off_b = (std::ptrdiff_t) ((size_t) kk * LDN + (size_t) (n_sg + (uint32_t) j * (uint32_t) TN));
+                    mx::joint_matrix_load(sg, b[j], p_slm_w + off_b, LDN);
+                }
+                for (int i = 0; i < SGM; ++i)
+                    for (int j = 0; j < SGN; ++j)
+                        mx::joint_matrix_mad(sg, c[i][j], a[i], b[j], c[i][j]);
+            }
+
+            if (k0 + KC < K_in) sycl::group_barrier(grp);
+        }
+
+        // 4. Store with fused Clamped-SqReLU (Up) or router weight multiply (Down)
+        const auto p_slm_out = slm_out.template get_multi_ptr<sycl::access::decorated::no>() + (std::ptrdiff_t) (sg_id * 128u);
+        float* s_tile = &slm_out[sg_id * 128u];
+        for (int j = 0; j < SGN; ++j) {
+            const uint32_t gn = bn + n_sg + (uint32_t) j * (uint32_t) TN + lane;
+            const bool valid_n = (gn < N_out);
+            for (int i = 0; i < SGM; ++i) {
+                mx::joint_matrix_store(sg, c[i][j], p_slm_out, 16, mx::layout::row_major);
+                sycl::group_barrier(sg);
+                if (valid_n) {
+                    const uint32_t m0 = m_sg + (uint32_t) i * (uint32_t) TM;
+                    for (uint32_t r = 0u; r < (uint32_t) TM; ++r) {
+                        const uint32_t m = m0 + r;
+                        if (m < cnt) {
+                            const float raw = s_tile[r * 16u + lane];
+                            float out_v = raw;
+                            if constexpr (IsUp) {
+                                float y = 0.0f;
+                                if (raw > 0.0f) {
+                                    const float cv = (clamp_scale > 0.0f) ? (clamp_scale * sycl::tanh(raw / clamp_scale)) : raw;
+                                    y = (cv > 0.0f) ? (cv * cv) : 0.0f;
+                                }
+                                out_v = y;
+                            } else {
+                                out_v = raw * csr_w[beg + m];
+                            }
+                            y_out[(size_t) csr_task[beg + m] * N_out + gn] = out_v;
+                        }
+                    }
+                }
+                sycl::group_barrier(sg);
+            }
+        }
+#endif
+    }
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+};
+
 }  // namespace detail_m5_moe
 
 inline void launch_m5_router_topk_dispatch(
@@ -748,6 +943,85 @@ inline void launch_m5_l1_experts_grouped(
                            l1_pool, slot_stride, down_offset, d_groups, d_hid, d_task_out,
                            n_groups, D_lat, F_exp, h_slm});
     });
+    const size_t gs_red = ((size_t) T * D_lat + wg - 1u) / wg * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs_red, wg),
+                       detail_m5_moe::M5L1ReduceFixedKernel{d_tasks_fixed, d_task_out, d_out_lat, T, top_k, D_lat});
+    });
+}
+
+inline void launch_m5_l1_experts_grouped_xmx(
+    sycl::queue& q,
+    const uint8_t* l1_pool, size_t slot_stride,
+    size_t up_row_bytes, size_t down_offset, size_t down_row_bytes,
+    const M5L1XmxTile* d_xmx_tiles, uint32_t n_xmx_tiles,
+    const uint32_t* d_csr_tok, const uint32_t* d_csr_task, const float* d_csr_w,
+    const M5L1Group* d_small_groups, uint32_t n_small_groups,
+    const M5L1Task* d_tasks_fixed, uint32_t T, uint32_t top_k,
+    const float* d_x_lat, float* d_hid, float* d_task_out, float* d_out_lat,
+    uint32_t D_lat, uint32_t F_exp, float clamp_scale = 16.0f) {
+    if (T == 0u || top_k == 0u) return;
+    if (n_xmx_tiles == 0u && n_small_groups == 0u) {
+        q.memset(d_out_lat, 0, (size_t) T * D_lat * sizeof(float));
+        return;
+    }
+    const bool can_xmx = (n_xmx_tiles > 0u) && ((D_lat & 31u) == 0u) && ((F_exp & 31u) == 0u) &&
+                         detail_m5_wr::m5_device_supports_bf16_xmx(q.get_device());
+    if (!can_xmx) {
+        // Fallback: if caller passed small groups only, or XMX unavailable (caller keeps groups in d_small_groups)
+        launch_m5_l1_experts_grouped(q, l1_pool, slot_stride, up_row_bytes, down_offset, down_row_bytes,
+                                     d_small_groups, n_small_groups, d_tasks_fixed, T, top_k,
+                                     d_x_lat, d_hid, d_task_out, d_out_lat, D_lat, F_exp, clamp_scale);
+        return;
+    }
+
+    // 1. Run XMX Grouped Up & Down for tiles with count >= 8
+    {
+        using UpKn = detail_m5_moe::M5L1XmxKernel<true>;
+        const size_t nN_up = ((size_t) F_exp + UpKn::WN - 1u) / UpKn::WN;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<UpKn::bf16_t, 1> slm_x(sycl::range<1>((size_t) UpKn::WM * UpKn::LDK), h);
+            sycl::local_accessor<UpKn::bf16_t, 1> slm_w(sycl::range<1>((size_t) UpKn::KC * UpKn::LDN), h);
+            sycl::local_accessor<float, 1> slm_out(sycl::range<1>((size_t) UpKn::NSG * 128u), h);
+            h.parallel_for(sycl::nd_range<1>((size_t) n_xmx_tiles * nN_up * UpKn::WG, UpKn::WG),
+                           UpKn{l1_pool, slot_stride, 0u, d_xmx_tiles, d_csr_tok, d_csr_task, d_csr_w,
+                                d_x_lat, d_hid, n_xmx_tiles, F_exp, D_lat, clamp_scale, slm_x, slm_w, slm_out});
+        });
+
+        using DnKn = detail_m5_moe::M5L1XmxKernel<false>;
+        const size_t nN_dn = ((size_t) D_lat + DnKn::WN - 1u) / DnKn::WN;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<DnKn::bf16_t, 1> slm_x(sycl::range<1>((size_t) DnKn::WM * DnKn::LDK), h);
+            sycl::local_accessor<DnKn::bf16_t, 1> slm_w(sycl::range<1>((size_t) DnKn::KC * DnKn::LDN), h);
+            sycl::local_accessor<float, 1> slm_out(sycl::range<1>((size_t) DnKn::NSG * 128u), h);
+            h.parallel_for(sycl::nd_range<1>((size_t) n_xmx_tiles * nN_dn * DnKn::WG, DnKn::WG),
+                           DnKn{l1_pool, slot_stride, down_offset, d_xmx_tiles, d_csr_task, d_csr_task, d_csr_w,
+                                d_hid, d_task_out, n_xmx_tiles, D_lat, F_exp, clamp_scale, slm_x, slm_w, slm_out});
+        });
+    }
+
+    // 2. Run SIMT Grouped Up & Down for tail small buckets (< 8 tokens)
+    constexpr size_t wg = 256u;
+    if (n_small_groups > 0u) {
+        const size_t gs_up = ((size_t) F_exp * 16u + wg - 1u) / wg * wg;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> x_slm(sycl::range<1>((size_t) 8u * D_lat), h);
+            h.parallel_for(sycl::nd_range<2>({(size_t) n_small_groups, gs_up}, {1u, wg}),
+                           detail_m5_moe::M5L1UpGroupedKernel{
+                               l1_pool, slot_stride, d_small_groups, d_x_lat, d_hid,
+                               n_small_groups, D_lat, F_exp, clamp_scale, x_slm});
+        });
+        const size_t gs_dn = ((size_t) D_lat * 16u + wg - 1u) / wg * wg;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> h_slm(sycl::range<1>((size_t) 8u * 512u), h);
+            h.parallel_for(sycl::nd_range<2>({(size_t) n_small_groups, gs_dn}, {1u, wg}),
+                           detail_m5_moe::M5L1DownGroupedKernel{
+                               l1_pool, slot_stride, down_offset, d_small_groups, d_hid, d_task_out,
+                               n_small_groups, D_lat, F_exp, h_slm});
+        });
+    }
+
+    // 3. Single unified reduction across all [T, top_k] tasks
     const size_t gs_red = ((size_t) T * D_lat + wg - 1u) / wg * wg;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs_red, wg),

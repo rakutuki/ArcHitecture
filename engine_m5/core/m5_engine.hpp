@@ -198,7 +198,7 @@ inline void m5_vec_add_f32(float* dst, const float* src, size_t n) noexcept {
 struct M5EngineConfig {
     std::string model_path;
     uint32_t max_ctx = 32768u;
-    uint32_t prefill_chunk = 256u;         // Prefill chunk size (default 256, CLI --prefill-chunk)
+    uint32_t prefill_chunk = 512u;         // Prefill chunk size (default 512, CLI --prefill-chunk)
     int32_t l1_slots = -1;                 // -1 = auto from VRAM budget, >= 0 = explicit cap
     uint64_t wddm_reserve_mib = 1250ull;   // 1,250 MiB WDDM headroom (eviction_guard 1,100 MiB + 150 MiB)
     uint64_t scratch_mib = 256ull;         // ~256 MiB activation scratch
@@ -331,7 +331,7 @@ struct M5GenStats {
 
 class M5Engine {
 public:
-    static constexpr uint32_t kMaxChunkT = 256u;
+    static constexpr uint32_t kMaxChunkT = 512u;
 
     M5Engine() = default;
     ~M5Engine() { shutdown(); }
@@ -361,6 +361,7 @@ public:
             q_ = std::make_unique<sycl::queue>(dev, sycl::property::queue::in_order{});
             device_name_ = dev.get_info<sycl::info::device::name>();
             total_vram_bytes_ = dev.get_info<sycl::info::device::global_mem_size>();
+            xmx_enabled_ = archi_own::m5_sycl::detail_m5_wr::m5_device_supports_bf16_xmx(dev);
         } catch (const std::exception& ex) {
             err = std::string("M5Engine: SYCL queue creation failed: ") + ex.what();
             return false;
@@ -504,6 +505,15 @@ public:
         h_pin_lat_in_ = nullptr;
         h_pin_lat_cold_ = nullptr;
         h_pin_l1_groups_ = nullptr;
+        h_pin_l1_xmx_tiles_ = nullptr;
+        h_pin_l1_csr_tok_ = nullptr;
+        h_pin_l1_csr_task_ = nullptr;
+        h_pin_l1_csr_w_ = nullptr;
+        d_l1_xmx_tiles_ = nullptr;
+        d_l1_csr_tok_ = nullptr;
+        d_l1_csr_task_ = nullptr;
+        d_l1_csr_w_ = nullptr;
+        xmx_enabled_ = false;
         d_slot_table_ = nullptr;
         d_trunk_blob_ = nullptr;
         trunk_blob_bytes_ = 0u;
@@ -528,6 +538,7 @@ public:
     const M5HParams& hparams() const noexcept { return model_.hparams(); }
     const M5PlacementPlan& placement_plan() const noexcept { return plan_; }
     const std::string& device_name() const noexcept { return device_name_; }
+    bool xmx_enabled() const noexcept { return xmx_enabled_; }
     bool has_cvec() const noexcept { return cvec_.loaded; }
     std::string cvec_info_summary() const { return cvec_.summary; }
     int cvec_mode() const noexcept { return cvec_.mode; }
@@ -1693,6 +1704,10 @@ private:
         d_lat_norm_    = alloc_dev<float>((size_t) T * D_lat, err, "d_lat_norm");
         d_l1_tasks_    = alloc_dev<M5L1Task>(max_tasks, err, "d_l1_tasks");
         d_l1_groups_   = alloc_dev<M5L1Group>(max_tasks, err, "d_l1_groups");
+        d_l1_xmx_tiles_ = alloc_dev<M5L1XmxTile>(max_tasks, err, "d_l1_xmx_tiles");
+        d_l1_csr_tok_   = alloc_dev<uint32_t>(max_tasks, err, "d_l1_csr_tok");
+        d_l1_csr_task_  = alloc_dev<uint32_t>(max_tasks, err, "d_l1_csr_task");
+        d_l1_csr_w_     = alloc_dev<float>(max_tasks, err, "d_l1_csr_w");
         d_route_ids_   = alloc_dev<int32_t>(max_tasks, err, "d_route_ids");
         d_route_w_     = alloc_dev<float>(max_tasks, err, "d_route_w");
         d_l1_beg_      = alloc_dev<uint32_t>(T, err, "d_l1_beg");
@@ -1707,18 +1722,24 @@ private:
             !d_dsa_k_ || !d_dsa_v_ || !d_idx_k_ || !d_idx_qnorm_ || !d_idx_q_ || !d_idx_w_ ||
             !d_idx_scores_ || !d_idx_topk_ || !d_idx_cnt_ || !d_router_log_ ||
             !d_lat_in_ || !d_lat_out_ || !d_lat_cold_ || !d_lat_norm_ ||
-            !d_l1_tasks_ || !d_l1_groups_ || !d_route_ids_ || !d_route_w_ || !d_l1_beg_ || !d_l1_end_ ||
+            !d_l1_tasks_ || !d_l1_groups_ || !d_l1_xmx_tiles_ || !d_l1_csr_tok_ || !d_l1_csr_task_ || !d_l1_csr_w_ ||
+            !d_route_ids_ || !d_route_w_ || !d_l1_beg_ || !d_l1_end_ ||
             !d_l1_hid_ || !d_l1_tout_ || !d_logits_) {
             return false;
         }
 
         // Pinned USM host buffers for async zero-stall D2H/H2D cold-MoE & grouped L1 handoff
-        h_pin_route_ids_ = alloc_host_pinned<int32_t>(max_tasks, err, "h_pin_route_ids");
-        h_pin_route_w_   = alloc_host_pinned<float>(max_tasks, err, "h_pin_route_w");
-        h_pin_lat_in_    = alloc_host_pinned<float>((size_t) T * D_lat, err, "h_pin_lat_in");
-        h_pin_lat_cold_  = alloc_host_pinned<float>((size_t) T * D_lat, err, "h_pin_lat_cold");
-        h_pin_l1_groups_ = alloc_host_pinned<M5L1Group>(max_tasks, err, "h_pin_l1_groups");
-        if (!h_pin_route_ids_ || !h_pin_route_w_ || !h_pin_lat_in_ || !h_pin_lat_cold_ || !h_pin_l1_groups_) {
+        h_pin_route_ids_    = alloc_host_pinned<int32_t>(max_tasks, err, "h_pin_route_ids");
+        h_pin_route_w_      = alloc_host_pinned<float>(max_tasks, err, "h_pin_route_w");
+        h_pin_lat_in_       = alloc_host_pinned<float>((size_t) T * D_lat, err, "h_pin_lat_in");
+        h_pin_lat_cold_     = alloc_host_pinned<float>((size_t) T * D_lat, err, "h_pin_lat_cold");
+        h_pin_l1_groups_    = alloc_host_pinned<M5L1Group>(max_tasks, err, "h_pin_l1_groups");
+        h_pin_l1_xmx_tiles_ = alloc_host_pinned<M5L1XmxTile>(max_tasks, err, "h_pin_l1_xmx_tiles");
+        h_pin_l1_csr_tok_   = alloc_host_pinned<uint32_t>(max_tasks, err, "h_pin_l1_csr_tok");
+        h_pin_l1_csr_task_  = alloc_host_pinned<uint32_t>(max_tasks, err, "h_pin_l1_csr_task");
+        h_pin_l1_csr_w_     = alloc_host_pinned<float>(max_tasks, err, "h_pin_l1_csr_w");
+        if (!h_pin_route_ids_ || !h_pin_route_w_ || !h_pin_lat_in_ || !h_pin_lat_cold_ || !h_pin_l1_groups_ ||
+            !h_pin_l1_xmx_tiles_ || !h_pin_l1_csr_tok_ || !h_pin_l1_csr_task_ || !h_pin_l1_csr_w_) {
             return false;
         }
 
@@ -1978,8 +1999,10 @@ private:
                         }
                     }
 
-                    // For Prefill (T >= 16), pack L1 buckets into M5L1Group (<= 8 tokens per group) & submit to GPU NOW
+                    // For Prefill (T >= 16), partition L1 buckets into Xe2 XMX tiles (8..32 tokens) + tail M5L1Group (1..7)
                     if (use_grouped_prefill) {
+                        const bool use_l1_xmx = xmx_enabled_ && ((D_lat & 31u) == 0u) && ((moe_f_exp_ & 31u) == 0u);
+                        uint32_t n_xmx_tiles = 0u;
                         uint32_t n_groups = 0u;
                         if (d_l1_pool_) {
                             for (uint32_t e = 0; e < n_exp; ++e) {
@@ -1987,7 +2010,15 @@ private:
                                 if (slot < 0) continue;
                                 const uint32_t beg = h_exp_bucket_off_[e];
                                 const uint32_t end = h_exp_bucket_off_[e + 1u];
-                                for (uint32_t p = beg; p < end; p += 8u) {
+                                uint32_t p = beg;
+                                if (use_l1_xmx) {
+                                    while (end - p >= 8u) {
+                                        const uint32_t take = (end - p >= 32u) ? 32u : (end - p);
+                                        h_pin_l1_xmx_tiles_[n_xmx_tiles++] = M5L1XmxTile{(uint32_t) slot, p, take};
+                                        p += take;
+                                    }
+                                }
+                                for (; p < end; p += 8u) {
                                     M5L1Group& g = h_pin_l1_groups_[n_groups++];
                                     g.l1_slot = (uint32_t) slot;
                                     const uint32_t cnt = (end - p >= 8u) ? 8u : (end - p);
@@ -2000,15 +2031,35 @@ private:
                                 }
                             }
                         }
+                        if (n_xmx_tiles > 0u) {
+                            std::memcpy(h_pin_l1_csr_tok_, h_exp_bucket_tok_.data(), (size_t) running * sizeof(uint32_t));
+                            std::memcpy(h_pin_l1_csr_task_, h_exp_bucket_task_.data(), (size_t) running * sizeof(uint32_t));
+                            std::memcpy(h_pin_l1_csr_w_, h_exp_bucket_w_.data(), (size_t) running * sizeof(float));
+                            q_->memcpy(d_l1_xmx_tiles_, h_pin_l1_xmx_tiles_, (size_t) n_xmx_tiles * sizeof(M5L1XmxTile));
+                            q_->memcpy(d_l1_csr_tok_, h_pin_l1_csr_tok_, (size_t) running * sizeof(uint32_t));
+                            q_->memcpy(d_l1_csr_task_, h_pin_l1_csr_task_, (size_t) running * sizeof(uint32_t));
+                            q_->memcpy(d_l1_csr_w_, h_pin_l1_csr_w_, (size_t) running * sizeof(float));
+                        }
                         if (n_groups > 0u) {
                             q_->memcpy(d_l1_groups_, h_pin_l1_groups_, (size_t) n_groups * sizeof(M5L1Group));
                         }
-                        launch_m5_l1_experts_grouped(*q_, d_l1_pool_, l1_slot_stride_,
-                                                     moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
-                                                     d_l1_groups_, n_groups,
-                                                     d_l1_tasks_, T, top_k_layer,
-                                                     d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
-                                                     D_lat, moe_f_exp_, hp.relu_clamp);
+                        if (n_xmx_tiles > 0u) {
+                            launch_m5_l1_experts_grouped_xmx(*q_, d_l1_pool_, l1_slot_stride_,
+                                                             moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
+                                                             d_l1_xmx_tiles_, n_xmx_tiles,
+                                                             d_l1_csr_tok_, d_l1_csr_task_, d_l1_csr_w_,
+                                                             d_l1_groups_, n_groups,
+                                                             d_l1_tasks_, T, top_k_layer,
+                                                             d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
+                                                             D_lat, moe_f_exp_, hp.relu_clamp);
+                        } else {
+                            launch_m5_l1_experts_grouped(*q_, d_l1_pool_, l1_slot_stride_,
+                                                         moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
+                                                         d_l1_groups_, n_groups,
+                                                         d_l1_tasks_, T, top_k_layer,
+                                                         d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
+                                                         D_lat, moe_f_exp_, hp.relu_clamp);
+                        }
                     }
 
                     // Collect active Cold expert buckets and execute via batched AVX-512/AVX2 FFN (1 weight stream/expert!)
@@ -2306,6 +2357,7 @@ private:
     M5PlacementPlan plan_{};
     std::unique_ptr<sycl::queue> q_;
     std::string device_name_;
+    bool xmx_enabled_ = false;
     uint64_t total_vram_bytes_ = 0u;
     std::vector<void*> dev_allocs_;
     std::vector<void*> host_pin_allocs_;
@@ -2360,6 +2412,10 @@ private:
     float *d_router_log_ = nullptr, *d_lat_in_ = nullptr, *d_lat_out_ = nullptr, *d_lat_cold_ = nullptr, *d_lat_norm_ = nullptr;
     M5L1Task* d_l1_tasks_ = nullptr;
     M5L1Group* d_l1_groups_ = nullptr;
+    M5L1XmxTile* d_l1_xmx_tiles_ = nullptr;
+    uint32_t* d_l1_csr_tok_ = nullptr;
+    uint32_t* d_l1_csr_task_ = nullptr;
+    float* d_l1_csr_w_ = nullptr;
     int32_t* d_route_ids_ = nullptr;
     float* d_route_w_ = nullptr;
     uint32_t *d_l1_beg_ = nullptr, *d_l1_end_ = nullptr;
@@ -2373,6 +2429,10 @@ private:
     float* h_pin_lat_in_ = nullptr;
     float* h_pin_lat_cold_ = nullptr;
     M5L1Group* h_pin_l1_groups_ = nullptr;
+    M5L1XmxTile* h_pin_l1_xmx_tiles_ = nullptr;
+    uint32_t* h_pin_l1_csr_tok_ = nullptr;
+    uint32_t* h_pin_l1_csr_task_ = nullptr;
+    float* h_pin_l1_csr_w_ = nullptr;
     std::vector<float> h_embd_;
     std::vector<ColdTask> h_cold_tasks_;
     size_t worker_accum_stride_ = 0u;

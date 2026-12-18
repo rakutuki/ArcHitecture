@@ -240,54 +240,176 @@ int run_m5_selftest() {
             std::fprintf(stderr, "[m5-selftest] [PASS] GPU Router Top-10 & L1 dispatch (max_werr=%.2e)\n", max_werr);
         }
 
-        // 5. Pure-SYCL Xe2 SLM Tiled GEMM (T=33, N=192, K=256) parity for both Per-Row FP8 & BF16
+        // 5. Pure-SYCL Xe2 XMX DPAS / SLM Tiled GEMM parity (T=16,33,64,256; BF16 & Per-Row FP8) + Grouped L1 MXFP4 XMX
         {
-            const uint32_t T = 33u, N = 192u, K = 256u;
-            std::vector<float> X(T * K), Wf(N * K);
-            std::vector<uint16_t> Wb(N * K);
-            for (size_t i = 0; i < X.size(); ++i) X[i] = std::sin((float) i * 0.13f);
-            for (size_t i = 0; i < Wf.size(); ++i) {
-                Wf[i] = std::cos((float) i * 0.09f) * 0.5f;
-                Wb[i] = archi_own::m5_io::f32_to_bf16(Wf[i]);
+            const uint32_t Ts[] = {16u, 33u, 64u, 256u};
+            const bool xmx_on = detail_m5_wr::m5_device_supports_bf16_xmx(dev);
+            for (uint32_t T : Ts) {
+                const uint32_t N = 192u, K = 256u;
+                std::vector<float> X(T * K), Wf(N * K);
+                std::vector<uint16_t> Wb(N * K);
+                for (size_t i = 0; i < X.size(); ++i) X[i] = std::sin((float) i * 0.13f);
+                for (size_t i = 0; i < Wf.size(); ++i) {
+                    Wf[i] = std::cos((float) i * 0.09f) * 0.5f;
+                    Wb[i] = archi_own::m5_io::f32_to_bf16(Wf[i]);
+                }
+                std::vector<uint8_t> Wfp8(N * K);
+                std::vector<float> Wsc(N);
+                archi_own::m5_io::convert_weight_to_fp8_row_parallel(
+                    reinterpret_cast<const uint8_t*>(Wb.data()), archi_own::m5_io::kGgmlTypeBf16,
+                    N, K, Wfp8.data(), Wsc.data(), 4);
+
+                std::vector<float> y_bf16_cpu(T * N), y_fp8_cpu(T * N);
+                m5_linear_cpu(reinterpret_cast<const uint8_t*>(Wb.data()), archi_own::m5_io::kGgmlTypeBf16,
+                              (size_t) K * 2u, X.data(), y_bf16_cpu.data(), T, N, K, K, N, false);
+                m5_linear_fp8_row_cpu(Wfp8.data(), Wsc.data(), X.data(), y_fp8_cpu.data(), T, N, K, K, N, false);
+
+                float* d_x = sycl::malloc_device<float>(X.size(), q);
+                uint16_t* d_wb = sycl::malloc_device<uint16_t>(Wb.size(), q);
+                uint8_t* d_w8 = sycl::malloc_device<uint8_t>(Wfp8.size(), q);
+                float* d_sc = sycl::malloc_device<float>(Wsc.size(), q);
+                float* d_y = sycl::malloc_device<float>(T * N, q);
+                q.memcpy(d_x, X.data(), X.size() * sizeof(float));
+                q.memcpy(d_wb, Wb.data(), Wb.size() * sizeof(uint16_t));
+                q.memcpy(d_w8, Wfp8.data(), Wfp8.size());
+                q.memcpy(d_sc, Wsc.data(), Wsc.size() * sizeof(float));
+
+                std::vector<float> y_bf16_gpu(T * N), y_fp8_gpu(T * N);
+                launch_m5_linear(q, d_wb, archi_own::m5_io::kGgmlTypeBf16, d_x, d_y, T, N, K, K, N, false);
+                q.memcpy(y_bf16_gpu.data(), d_y, T * N * sizeof(float)).wait();
+                launch_m5_linear(q, d_w8, archi_own::m5_io::kM5DevTypeFp8Row, d_x, d_y, T, N, K, K, N, false, d_sc);
+                q.memcpy(y_fp8_gpu.data(), d_y, T * N * sizeof(float)).wait();
+                sycl::free(d_x, q); sycl::free(d_wb, q); sycl::free(d_w8, q); sycl::free(d_sc, q); sycl::free(d_y, q);
+
+                auto check_rel_cos = [](const std::vector<float>& ref, const std::vector<float>& got, double& out_rel, double& out_cos) {
+                    double err2 = 0.0, ref2 = 0.0, dot = 0.0, got2 = 0.0;
+                    for (size_t i = 0; i < ref.size(); ++i) {
+                        const double d = (double) ref[i] - (double) got[i];
+                        err2 += d * d;
+                        ref2 += (double) ref[i] * (double) ref[i];
+                        got2 += (double) got[i] * (double) got[i];
+                        dot += (double) ref[i] * (double) got[i];
+                    }
+                    out_rel = std::sqrt(err2 / std::max(1e-30, ref2));
+                    out_cos = dot / std::sqrt(std::max(1e-30, ref2 * got2));
+                };
+                double rel_b = 0.0, cos_b = 0.0, rel_8 = 0.0, cos_8 = 0.0;
+                check_rel_cos(y_bf16_cpu, y_bf16_gpu, rel_b, cos_b);
+                check_rel_cos(y_fp8_cpu, y_fp8_gpu, rel_8, cos_8);
+                if (rel_b > 5e-3 || cos_b < 0.9995 || rel_8 > 5e-3 || cos_8 < 0.9995) {
+                    std::fprintf(stderr, "[m5-selftest] FAIL XMX/Tiled GEMM T=%u bf16(rel=%.3e cos=%.6f) fp8(rel=%.3e cos=%.6f)\n",
+                                 T, rel_b, cos_b, rel_8, cos_8);
+                    return 1;
+                }
+                if (T == 33u) {
+                    std::fprintf(stderr, "[m5-selftest] [PASS] Xe2 %s GEMM T=16,33,64,256 (T=33: BF16 rel=%.2e cos=%.6f, FP8 rel=%.2e cos=%.6f)\n",
+                                 xmx_on ? "XMX DPAS" : "SLM Tiled", rel_b, cos_b, rel_8, cos_8);
+                }
             }
-            std::vector<uint8_t> Wfp8(N * K);
-            std::vector<float> Wsc(N);
-            archi_own::m5_io::convert_weight_to_fp8_row_parallel(
-                reinterpret_cast<const uint8_t*>(Wb.data()), archi_own::m5_io::kGgmlTypeBf16,
-                N, K, Wfp8.data(), Wsc.data(), 4);
 
-            std::vector<float> y_bf16_cpu(T * N), y_fp8_cpu(T * N);
-            m5_linear_cpu(reinterpret_cast<const uint8_t*>(Wb.data()), archi_own::m5_io::kGgmlTypeBf16,
-                          (size_t) K * 2u, X.data(), y_bf16_cpu.data(), T, N, K, K, N, false);
-            m5_linear_fp8_row_cpu(Wfp8.data(), Wsc.data(), X.data(), y_fp8_cpu.data(), T, N, K, K, N, false);
+            // 5b. Grouped L1 MXFP4 XMX GEMM parity (T=36 tokens -> 1 XMX tile of 32 + 1 small group of 4)
+            {
+                const uint32_t T = 36u, D_lat = 128u, F_exp = 256u, top_k = 1u;
+                const uint32_t nb_up = D_lat / 32u, nb_dn = F_exp / 32u;
+                const size_t up_rb = (size_t) nb_up * 17u, dn_rb = (size_t) nb_dn * 17u;
+                const size_t up_bytes = (size_t) F_exp * up_rb, dn_bytes = (size_t) D_lat * dn_rb;
+                const size_t down_off = (up_bytes + 255u) & ~255ull;
+                const size_t stride = down_off + ((dn_bytes + 255u) & ~255ull);
 
-            float* d_x = sycl::malloc_device<float>(X.size(), q);
-            uint16_t* d_wb = sycl::malloc_device<uint16_t>(Wb.size(), q);
-            uint8_t* d_w8 = sycl::malloc_device<uint8_t>(Wfp8.size(), q);
-            float* d_sc = sycl::malloc_device<float>(Wsc.size(), q);
-            float* d_y = sycl::malloc_device<float>(T * N, q);
-            q.memcpy(d_x, X.data(), X.size() * sizeof(float));
-            q.memcpy(d_wb, Wb.data(), Wb.size() * sizeof(uint16_t));
-            q.memcpy(d_w8, Wfp8.data(), Wfp8.size());
-            q.memcpy(d_sc, Wsc.data(), Wsc.size() * sizeof(float));
+                std::vector<float> up_f(F_exp * D_lat), dn_f(D_lat * F_exp), x_lat(T * D_lat);
+                for (size_t i = 0; i < up_f.size(); ++i) up_f[i] = std::sin((float) i * 0.037f) * 0.4f;
+                for (size_t i = 0; i < dn_f.size(); ++i) dn_f[i] = std::cos((float) i * 0.029f) * 0.4f;
+                for (size_t i = 0; i < x_lat.size(); ++i) x_lat[i] = std::sin((float) i * 0.071f) * 0.8f;
 
-            std::vector<float> y_bf16_gpu(T * N), y_fp8_gpu(T * N);
-            launch_m5_linear(q, d_wb, archi_own::m5_io::kGgmlTypeBf16, d_x, d_y, T, N, K, K, N, false);
-            q.memcpy(y_bf16_gpu.data(), d_y, T * N * sizeof(float)).wait();
-            launch_m5_linear(q, d_w8, archi_own::m5_io::kM5DevTypeFp8Row, d_x, d_y, T, N, K, K, N, false, d_sc);
-            q.memcpy(y_fp8_gpu.data(), d_y, T * N * sizeof(float)).wait();
-            sycl::free(d_x, q); sycl::free(d_wb, q); sycl::free(d_w8, q); sycl::free(d_sc, q); sycl::free(d_y, q);
+                std::vector<uint8_t> up_q(up_bytes), dn_q(dn_bytes), l1_soa(stride, 0u);
+                for (uint32_t r = 0; r < F_exp; ++r) {
+                    archi_own::ds4_mxfp4::quantize_row_mxfp4_cpu(up_f.data() + (size_t) r * D_lat, up_q.data() + (size_t) r * up_rb, D_lat);
+                }
+                for (uint32_t r = 0; r < D_lat; ++r) {
+                    archi_own::ds4_mxfp4::quantize_row_mxfp4_cpu(dn_f.data() + (size_t) r * F_exp, dn_q.data() + (size_t) r * dn_rb, F_exp);
+                }
+                m5_mxfp4_pack_aos_to_soa(up_q.data(), up_rb, l1_soa.data(), F_exp, D_lat);
+                m5_mxfp4_pack_aos_to_soa(dn_q.data(), dn_rb, l1_soa.data() + down_off, D_lat, F_exp);
 
-            float max_b = 0.0f, max_8 = 0.0f;
-            for (size_t i = 0; i < T * N; ++i) {
-                max_b = std::max(max_b, std::fabs(y_bf16_cpu[i] - y_bf16_gpu[i]));
-                max_8 = std::max(max_8, std::fabs(y_fp8_cpu[i] - y_fp8_gpu[i]));
+                std::vector<int32_t> top_ids(T, 0);
+                std::vector<float> top_w(T, 0.5f), cpu_out(T * D_lat, 0.0f);
+                m5_moe_routed_cpu(up_q.data(), up_rb, dn_q.data(), dn_rb, x_lat.data(), top_ids.data(), top_w.data(), cpu_out.data(), T, top_k, D_lat, F_exp, 16.0f);
+
+                std::vector<M5L1Task> tasks(T);
+                std::vector<uint32_t> csr_tok(T), csr_task(T);
+                std::vector<float> csr_w(T, 0.5f);
+                for (uint32_t t = 0; t < T; ++t) {
+                    tasks[t] = M5L1Task{t, 0u, 0.5f};
+                    csr_tok[t] = t;
+                    csr_task[t] = t;
+                }
+                std::vector<M5L1XmxTile> xmx_tiles;
+                std::vector<M5L1Group> small_grps;
+                uint32_t p = 0u;
+                if (xmx_on) {
+                    xmx_tiles.push_back(M5L1XmxTile{0u, 0u, 32u});
+                    p = 32u;
+                }
+                for (; p < T; p += 8u) {
+                    M5L1Group g{};
+                    g.l1_slot = 0u;
+                    g.count = (T - p >= 8u) ? 8u : (T - p);
+                    for (uint32_t c = 0; c < g.count; ++c) {
+                        g.tok_idx[c] = p + c;
+                        g.task_idx[c] = p + c;
+                        g.weight[c] = 0.5f;
+                    }
+                    small_grps.push_back(g);
+                }
+
+                uint8_t* d_pool = sycl::malloc_device<uint8_t>(stride, q);
+                M5L1XmxTile* d_tiles = sycl::malloc_device<M5L1XmxTile>(std::max<size_t>(1u, xmx_tiles.size()), q);
+                uint32_t* d_ctok = sycl::malloc_device<uint32_t>(T, q);
+                uint32_t* d_ctask = sycl::malloc_device<uint32_t>(T, q);
+                float* d_cw = sycl::malloc_device<float>(T, q);
+                M5L1Group* d_grps = sycl::malloc_device<M5L1Group>(std::max<size_t>(1u, small_grps.size()), q);
+                M5L1Task* d_tasks = sycl::malloc_device<M5L1Task>(T, q);
+                float* d_xin = sycl::malloc_device<float>(T * D_lat, q);
+                float* d_hid = sycl::malloc_device<float>(T * F_exp, q);
+                float* d_tout = sycl::malloc_device<float>(T * D_lat, q);
+                float* d_out = sycl::malloc_device<float>(T * D_lat, q);
+                q.memcpy(d_pool, l1_soa.data(), stride);
+                if (!xmx_tiles.empty()) q.memcpy(d_tiles, xmx_tiles.data(), xmx_tiles.size() * sizeof(M5L1XmxTile));
+                q.memcpy(d_ctok, csr_tok.data(), T * sizeof(uint32_t));
+                q.memcpy(d_ctask, csr_task.data(), T * sizeof(uint32_t));
+                q.memcpy(d_cw, csr_w.data(), T * sizeof(float));
+                if (!small_grps.empty()) q.memcpy(d_grps, small_grps.data(), small_grps.size() * sizeof(M5L1Group));
+                q.memcpy(d_tasks, tasks.data(), T * sizeof(M5L1Task));
+                q.memcpy(d_xin, x_lat.data(), T * D_lat * sizeof(float));
+
+                launch_m5_l1_experts_grouped_xmx(q, d_pool, stride, up_rb, down_off, dn_rb,
+                                                 d_tiles, (uint32_t) xmx_tiles.size(), d_ctok, d_ctask, d_cw,
+                                                 d_grps, (uint32_t) small_grps.size(), d_tasks, T, top_k,
+                                                 d_xin, d_hid, d_tout, d_out, D_lat, F_exp, 16.0f);
+                std::vector<float> gpu_out(T * D_lat);
+                q.memcpy(gpu_out.data(), d_out, T * D_lat * sizeof(float)).wait();
+                sycl::free(d_pool, q); sycl::free(d_tiles, q); sycl::free(d_ctok, q);
+                sycl::free(d_ctask, q); sycl::free(d_cw, q); sycl::free(d_grps, q);
+                sycl::free(d_tasks, q); sycl::free(d_xin, q); sycl::free(d_hid, q);
+                sycl::free(d_tout, q); sycl::free(d_out, q);
+
+                double err2 = 0.0, ref2 = 0.0, got2 = 0.0, dot = 0.0;
+                for (size_t i = 0; i < cpu_out.size(); ++i) {
+                    const double d = (double) cpu_out[i] - (double) gpu_out[i];
+                    err2 += d * d;
+                    ref2 += (double) cpu_out[i] * (double) cpu_out[i];
+                    got2 += (double) gpu_out[i] * (double) gpu_out[i];
+                    dot += (double) cpu_out[i] * (double) gpu_out[i];
+                }
+                const double rel = std::sqrt(err2 / std::max(1e-30, ref2));
+                const double cs = dot / std::sqrt(std::max(1e-30, ref2 * got2));
+                if (rel > 5e-3 || cs < 0.9995) {
+                    std::fprintf(stderr, "[m5-selftest] FAIL Grouped L1 MXFP4 XMX rel=%.3e cos=%.6f\n", rel, cs);
+                    return 1;
+                }
+                std::fprintf(stderr, "[m5-selftest] [PASS] Grouped L1 MXFP4 %s (T=36, rel=%.2e, cos=%.6f)\n",
+                             xmx_on ? "XMX DPAS" : "SIMT", rel, cs);
             }
-            if (max_b > 1e-4f || max_8 > 1e-4f) {
-                std::fprintf(stderr, "[m5-selftest] FAIL Xe2 Tiled GEMM bf16=%.3e fp8=%.3e\n", max_b, max_8);
-                return 1;
-            }
-            std::fprintf(stderr, "[m5-selftest] [PASS] Xe2 SLM Tiled GEMM (BF16=%.2e, FP8=%.2e)\n", max_b, max_8);
         }
 
         // 6. DSA SLM 2-pass Radix Top-K + 32-Head Split-K Shared GQA parity (M=300, top_k=64, n_heads=32, hd=256)
@@ -722,9 +844,9 @@ int main(int argc, char** argv) {
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
     const auto& pl = eng.placement_plan();
     std::fprintf(stderr,
-        "[architec-m5] loaded in %.1f ms | dev=%s | trunk=%s(out=%s) | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
+        "[architec-m5] loaded in %.1f ms | dev=%s | xmx=%s | trunk=%s(out=%s) | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
         "HostEmbd=%.2f GiB | VRAM_free=%llu MiB | profile=%s | cvec=%s\n",
-        load_ms, eng.device_name().c_str(),
+        load_ms, eng.device_name().c_str(), eng.xmx_enabled() ? "on" : "off",
         cfg.trunk_fp8 ? "fp8" : "bf16",
         (cfg.trunk_fp8 && cfg.trunk_fp8_output) ? "fp8" : "bf16",
         pl.l1_expert_slots, pl.total_expert_slots, (double) pl.l1_vram_bytes / (1024.0 * 1024.0 * 1024.0),

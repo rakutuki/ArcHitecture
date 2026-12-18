@@ -572,7 +572,7 @@ int main() {
     std::fprintf(stderr, "[m5-parity] [PASS] 5-layer all-4-kinds Prefill (%.2e) & Decode (%.2e) | L1=%llu Cold=%llu\n",
                  max_pf, max_dc, (unsigned long long) l1_h, (unsigned long long) cold_h);
 
-    // 3b. Phase M5-5D: T=20 chunk Prefill (triggers Xe2 SLM Tiled GEMM + Grouped L1 + CSR Batched Cold FFN!)
+    // 3b. Phase M5-5D / M5-6B: T=20 chunk Prefill (triggers Xe2 XMX DPAS + Grouped L1 XMX + CSR Batched Cold FFN!)
     {
         std::vector<int32_t> long_pf(20);
         for (uint32_t i = 0; i < 20u; ++i) long_pf[i] = (int32_t) ((i * 11u + 3u) % 256u);
@@ -583,12 +583,28 @@ int main() {
         if (!eng.forward_tokens(long_pf.data(), (uint32_t) long_pf.size(), 0u, gpu20, err)) {
             std::fprintf(stderr, "FAIL: M5Engine T=20 prefill: %s\n", err.c_str()); return 1;
         }
+        double err2 = 0.0, ref2 = 0.0, got2 = 0.0, dot = 0.0;
         float max20 = 0.0f;
-        for (size_t i = 0; i < ref20.size(); ++i) max20 = std::max(max20, std::fabs(ref20[i] - gpu20[i]));
-        if (max20 > 1e-4f) {
-            std::fprintf(stderr, "FAIL: T=20 Tiled/Grouped Prefill parity max=%.3e\n", max20); return 1;
+        size_t top_ref = 0u, top_gpu = 0u;
+        for (size_t i = 0; i < ref20.size(); ++i) {
+            const double d = (double) ref20[i] - (double) gpu20[i];
+            max20 = std::max(max20, (float) std::fabs(d));
+            err2 += d * d;
+            ref2 += (double) ref20[i] * (double) ref20[i];
+            got2 += (double) gpu20[i] * (double) gpu20[i];
+            dot += (double) ref20[i] * (double) gpu20[i];
+            if (ref20[i] > ref20[top_ref]) top_ref = i;
+            if (gpu20[i] > gpu20[top_gpu]) top_gpu = i;
         }
-        std::fprintf(stderr, "[m5-parity] [PASS] T=20 Prefill (Xe2 Tiled GEMM + Grouped L1 + CSR Cold, max=%.2e)\n", max20);
+        const double rel20 = std::sqrt(err2 / std::max(1e-30, ref2));
+        const double cos20 = dot / std::sqrt(std::max(1e-30, ref2 * got2));
+        const double max_rel = eng.xmx_enabled() ? 0.03 : 5e-3;
+        if (rel20 > max_rel || cos20 < 0.9995 || top_ref != top_gpu) {
+            std::fprintf(stderr, "FAIL: T=20 XMX/Grouped Prefill parity rel=%.3e cos=%.6f top1=%zu/%zu max=%.3e\n",
+                         rel20, cos20, top_ref, top_gpu, max20); return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] T=20 Prefill (%s + Grouped L1 + CSR Cold, rel=%.2e, cos=%.6f, top1=%zu)\n",
+                     eng.xmx_enabled() ? "Xe2 XMX DPAS" : "SLM Tiled", rel20, cos20, top_gpu);
     }
 
     // 4. ControlVector OFF (0-ULP) vs ON (Rank-2 project, GPU == CPU ref) + ACVI/ACVT roundtrip

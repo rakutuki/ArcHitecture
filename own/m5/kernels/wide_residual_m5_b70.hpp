@@ -23,6 +23,11 @@
 
 #if defined(SYCL_LANGUAGE_VERSION)
 #  include <sycl/sycl.hpp>
+#  include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#endif
+
+#ifndef ARCHI_DEVICE_NOT_INTEL
+#  define ARCHI_DEVICE_NOT_INTEL 0
 #endif
 
 namespace archi_own::m5_sycl {
@@ -168,6 +173,50 @@ inline float dev_bf16_to_f32(uint16_t b) noexcept {
 
 inline float dev_f16_to_f32(uint16_t h) noexcept {
     return (float) sycl::bit_cast<sycl::half>(h);
+}
+
+inline uint16_t dev_f32_to_bf16_bits(float f) noexcept {
+    const uint32_t bits = sycl::bit_cast<uint32_t>(f);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+        return (uint16_t) ((bits >> 16) | 0x0040u);
+    }
+    const uint32_t rb = 0x00007FFFu + ((bits >> 16) & 1u);
+    return (uint16_t) ((bits + rb) >> 16);
+}
+
+inline sycl::ext::oneapi::bfloat16 dev_f32_to_bf16(float f) noexcept {
+    return sycl::bit_cast<sycl::ext::oneapi::bfloat16>(dev_f32_to_bf16_bits(f));
+}
+
+inline bool m5_device_supports_bf16_xmx(const sycl::device& dev) noexcept {
+#if ARCHI_DEVICE_NOT_INTEL
+    (void) dev;
+    return false;
+#else
+    if (const char* env = std::getenv("ARCHI_M5_DISABLE_XMX")) {
+        if (env[0] == '1' && env[1] == '\0') return false;
+    }
+    try {
+        if (!dev.is_gpu()) return false;
+        const uint32_t vid = dev.get_info<sycl::info::device::vendor_id>();
+        if (vid != 0x8086u) return false;
+        const auto caps = dev.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>();
+        for (const auto& c : caps) {
+            const uint32_t em = c.max_msize ? (uint32_t) c.max_msize : (uint32_t) c.msize;
+            const uint32_t en = c.max_nsize ? (uint32_t) c.max_nsize : (uint32_t) c.nsize;
+            const uint32_t ek = c.max_ksize ? (uint32_t) c.max_ksize : (uint32_t) c.ksize;
+            if (c.atype == sycl::ext::oneapi::experimental::matrix::matrix_type::bf16 &&
+                c.btype == sycl::ext::oneapi::experimental::matrix::matrix_type::bf16 &&
+                c.ctype == sycl::ext::oneapi::experimental::matrix::matrix_type::fp32 &&
+                c.dtype == sycl::ext::oneapi::experimental::matrix::matrix_type::fp32 &&
+                em >= 8u && en >= 16u && ek >= 16u) {
+                return true;
+            }
+        }
+    } catch (...) {
+    }
+    return false;
+#endif
 }
 
 struct InitStreamsKernel {
@@ -1050,6 +1099,233 @@ inline void launch_tiled_gemm(sycl::queue& q, const void* W, const float* row_sc
     });
 }
 
+/// Pure-SYCL Xe2 XMX (joint_matrix DPAS 8x16x16 BF16->FP32) GEMM for Prefill (T >= 16):
+///   Y[T, N] = (+=) X[T, K] @ W[N, K]^T
+///   WeightKind == 0: Per-Row Scaled FP8 E4M3FN -> lossless BF16 via 512B SLM LUT, row_scales applied ONCE on store!
+///   WeightKind == 1: BF16 weights directly loaded to SLM row-major [KC][LDN].
+/// Follows all B70 Xe2 XMX rules: functor with grf_size<256> + sub_group_size<16>, straight-line XMX loop,
+/// zero joint_matrix_prefetch, zero col_major joint_matrix_load_checked, zero ContractionOff.
+template <int WeightKind, uint32_t WM, uint32_t WN>
+struct XmxTrunkGemmKernel {
+    static constexpr uint32_t KC = 64u;
+    static constexpr uint32_t LDK = KC + 8u;   // 72 bf16 (144 B)
+    static constexpr uint32_t LDN = WN + 8u;   // 136 bf16 (272 B)
+    static constexpr int TM = 8, TN = 16, TK = 16;
+    static constexpr int NSG_M = (WM == 128u) ? 4 : 4;
+    static constexpr int NSG_N = 2;
+    static constexpr int SGM = (WM == 128u) ? 4 : 2;
+    static constexpr int SGN = 4;
+    static constexpr uint32_t NSG = (uint32_t) (NSG_M * NSG_N);  // 8
+    static constexpr uint32_t WG = NSG * 16u;                    // 128
+
+    using bf16_t = sycl::ext::oneapi::bfloat16;
+
+    const void* W;
+    const float* row_scales;  // WeightKind == 0 only
+    const float* X;
+    float* Y;
+    uint32_t T;
+    uint32_t N;
+    uint32_t K;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    int32_t accumulate;
+    sycl::local_accessor<bf16_t, 1> slm_x;         // [WM * LDK]
+    sycl::local_accessor<bf16_t, 1> slm_w;         // [KC * LDN]
+    sycl::local_accessor<uint16_t, 1> fp8_bf16;    // [256] when WeightKind == 0, else [1]
+    sycl::local_accessor<float, 1> slm_out;        // [NSG * 128] (4 KB)
+
+    void operator()(sycl::nd_item<1> it) const {
+#if ARCHI_DEVICE_NOT_INTEL
+        (void) it;
+#else
+        namespace mx = sycl::ext::oneapi::experimental::matrix;
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t lid = (uint32_t) it.get_local_linear_id();
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+
+        const uint32_t nN = (N + WN - 1u) / WN;
+        const uint32_t g = (uint32_t) it.get_group(0);
+        const uint32_t tm = g / nN;
+        const uint32_t tn = g % nN;
+        const uint32_t bm = tm * WM;
+        const uint32_t bn = tn * WN;
+
+        if constexpr (WeightKind == 0) {
+            for (uint32_t i = lid; i < 256u; i += WG) {
+                const float fv = ds4_fp4::fp8_e4m3_to_f32((uint8_t) i);
+                fp8_bf16[i] = (uint16_t) (sycl::bit_cast<uint32_t>(fv) >> 16);
+            }
+            sycl::group_barrier(grp);
+        }
+
+        const uint32_t sg_m = sg_id / (uint32_t) NSG_N;
+        const uint32_t sg_n = sg_id % (uint32_t) NSG_N;
+        const uint32_t m_sg = sg_m * (uint32_t) (SGM * TM);
+        const uint32_t n_sg = sg_n * (uint32_t) (SGN * TN);
+
+        mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, TM, TN> c[SGM][SGN];
+        for (int i = 0; i < SGM; ++i)
+            for (int j = 0; j < SGN; ++j)
+                mx::joint_matrix_fill(sg, c[i][j], 0.0f);
+
+        const auto p_slm_x = slm_x.template get_multi_ptr<sycl::access::decorated::no>();
+        const auto p_slm_w = slm_w.template get_multi_ptr<sycl::access::decorated::no>();
+
+        for (uint32_t k0 = 0u; k0 < K; k0 += KC) {
+            // 1. Load & convert X[bm..bm+WM-1, k0..k0+63] -> slm_x[m * LDK + k] (16 lanes x 4 floats coalesced)
+            const uint32_t k_off = k0 + lane * 4u;
+            const bool k_vec_ok = (k_off + 3u < K);
+            for (uint32_t m = sg_id; m < WM; m += NSG) {
+                const uint32_t gt = bm + m;
+                bf16_t* dst = &slm_x[(size_t) m * LDK + lane * 4u];
+                if (gt < T && k_vec_ok) {
+                    const float* gx = X + (size_t) gt * x_stride + k_off;
+                    dst[0] = dev_f32_to_bf16(gx[0]);
+                    dst[1] = dev_f32_to_bf16(gx[1]);
+                    dst[2] = dev_f32_to_bf16(gx[2]);
+                    dst[3] = dev_f32_to_bf16(gx[3]);
+                } else if (gt < T) {
+                    const float* gx = X + (size_t) gt * x_stride + k_off;
+                    for (uint32_t cc = 0u; cc < 4u; ++cc) {
+                        dst[cc] = (k_off + cc < K) ? dev_f32_to_bf16(gx[cc]) : sycl::bit_cast<bf16_t>((uint16_t) 0u);
+                    }
+                } else {
+                    const bf16_t z = sycl::bit_cast<bf16_t>((uint16_t) 0u);
+                    dst[0] = z; dst[1] = z; dst[2] = z; dst[3] = z;
+                }
+            }
+
+            // 2. Load & transpose W[bn..bn+WN-1, k0..k0+63] -> slm_w[k * LDN + n]
+            for (uint32_t n = sg_id; n < WN; n += NSG) {
+                const uint32_t gn = bn + n;
+                const uint32_t kl = lane * 4u;
+                if (gn < N) {
+                    if constexpr (WeightKind == 0) {
+                        const uint8_t* gw = static_cast<const uint8_t*>(W) + (size_t) gn * K + k_off;
+                        if (k_vec_ok && (((uintptr_t) gw & 3u) == 0u)) {
+                            const uint32_t p = *reinterpret_cast<const uint32_t*>(gw);
+                            slm_w[(size_t) (kl + 0u) * LDN + n] = sycl::bit_cast<bf16_t>(fp8_bf16[p & 0xFFu]);
+                            slm_w[(size_t) (kl + 1u) * LDN + n] = sycl::bit_cast<bf16_t>(fp8_bf16[(p >> 8) & 0xFFu]);
+                            slm_w[(size_t) (kl + 2u) * LDN + n] = sycl::bit_cast<bf16_t>(fp8_bf16[(p >> 16) & 0xFFu]);
+                            slm_w[(size_t) (kl + 3u) * LDN + n] = sycl::bit_cast<bf16_t>(fp8_bf16[p >> 24]);
+                        } else {
+                            for (uint32_t cc = 0u; cc < 4u; ++cc) {
+                                const uint16_t b = (k_off + cc < K) ? fp8_bf16[gw[cc]] : (uint16_t) 0u;
+                                slm_w[(size_t) (kl + cc) * LDN + n] = sycl::bit_cast<bf16_t>(b);
+                            }
+                        }
+                    } else {
+                        const uint16_t* gw = static_cast<const uint16_t*>(W) + (size_t) gn * K + k_off;
+                        if (k_vec_ok && (((uintptr_t) gw & 7u) == 0u)) {
+                            const sycl::uint2 p = *reinterpret_cast<const sycl::uint2*>(gw);
+                            slm_w[(size_t) (kl + 0u) * LDN + n] = sycl::bit_cast<bf16_t>((uint16_t) (p.x() & 0xFFFFu));
+                            slm_w[(size_t) (kl + 1u) * LDN + n] = sycl::bit_cast<bf16_t>((uint16_t) (p.x() >> 16));
+                            slm_w[(size_t) (kl + 2u) * LDN + n] = sycl::bit_cast<bf16_t>((uint16_t) (p.y() & 0xFFFFu));
+                            slm_w[(size_t) (kl + 3u) * LDN + n] = sycl::bit_cast<bf16_t>((uint16_t) (p.y() >> 16));
+                        } else {
+                            for (uint32_t cc = 0u; cc < 4u; ++cc) {
+                                const uint16_t b = (k_off + cc < K) ? gw[cc] : (uint16_t) 0u;
+                                slm_w[(size_t) (kl + cc) * LDN + n] = sycl::bit_cast<bf16_t>(b);
+                            }
+                        }
+                    }
+                } else {
+                    const bf16_t z = sycl::bit_cast<bf16_t>((uint16_t) 0u);
+                    slm_w[(size_t) (kl + 0u) * LDN + n] = z;
+                    slm_w[(size_t) (kl + 1u) * LDN + n] = z;
+                    slm_w[(size_t) (kl + 2u) * LDN + n] = z;
+                    slm_w[(size_t) (kl + 3u) * LDN + n] = z;
+                }
+            }
+
+            sycl::group_barrier(grp);
+
+            // 3. Straight-line Xe2 XMX DPAS K-step (KC=64 -> 4 x 16)
+            for (int kk = 0; kk < (int) KC; kk += TK) {
+                mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::a, TM, TK, mx::layout::row_major> a[SGM];
+                mx::joint_matrix<sycl::sub_group, bf16_t, mx::use::b, TK, TN, mx::layout::row_major> b[SGN];
+                for (int i = 0; i < SGM; ++i) {
+                    const auto off_a = (std::ptrdiff_t) ((size_t) (m_sg + (uint32_t) i * (uint32_t) TM) * LDK + (size_t) kk);
+                    mx::joint_matrix_load(sg, a[i], p_slm_x + off_a, LDK);
+                }
+                for (int j = 0; j < SGN; ++j) {
+                    const auto off_b = (std::ptrdiff_t) ((size_t) kk * LDN + (size_t) (n_sg + (uint32_t) j * (uint32_t) TN));
+                    mx::joint_matrix_load(sg, b[j], p_slm_w + off_b, LDN);
+                }
+                for (int i = 0; i < SGM; ++i)
+                    for (int j = 0; j < SGN; ++j)
+                        mx::joint_matrix_mad(sg, c[i][j], a[i], b[j], c[i][j]);
+            }
+
+            if (k0 + KC < K) sycl::group_barrier(grp);
+        }
+
+        // 4. Store accumulators through per-subgroup 512B SLM stage (exact arbitrary T/N bounds + 1x row_scale)
+        const auto p_slm_out = slm_out.template get_multi_ptr<sycl::access::decorated::no>() + (std::ptrdiff_t) (sg_id * 128u);
+        float* s_tile = &slm_out[sg_id * 128u];
+        for (int j = 0; j < SGN; ++j) {
+            const uint32_t gn = bn + n_sg + (uint32_t) j * (uint32_t) TN + lane;
+            const bool valid_n = (gn < N);
+            const float sc = (WeightKind == 0 && valid_n) ? row_scales[gn] : 1.0f;
+            for (int i = 0; i < SGM; ++i) {
+                mx::joint_matrix_store(sg, c[i][j], p_slm_out, 16, mx::layout::row_major);
+                sycl::group_barrier(sg);
+                if (valid_n) {
+                    const uint32_t gt0 = bm + m_sg + (uint32_t) i * (uint32_t) TM;
+                    for (uint32_t r = 0u; r < (uint32_t) TM; ++r) {
+                        const uint32_t gt = gt0 + r;
+                        if (gt < T) {
+                            const float raw = s_tile[r * 16u + lane];
+                            const float val = (WeightKind == 0) ? (raw * sc) : raw;
+                            float* dst = Y + (size_t) gt * y_stride + gn;
+                            *dst = accumulate ? (*dst + val) : val;
+                        }
+                    }
+                }
+                sycl::group_barrier(sg);
+            }
+        }
+#endif
+    }
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+};
+
+template <int WeightKind, uint32_t WM, uint32_t WN>
+inline void launch_xmx_trunk_gemm_t(sycl::queue& q, const void* W, const float* row_scales,
+                                    const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
+                                    uint32_t xs, uint32_t ys, bool acc) {
+    using Kn = XmxTrunkGemmKernel<WeightKind, WM, WN>;
+    const size_t nM = ((size_t) T + WM - 1u) / WM;
+    const size_t nN = ((size_t) N + WN - 1u) / WN;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<typename Kn::bf16_t, 1> slm_x(sycl::range<1>((size_t) WM * Kn::LDK), h);
+        sycl::local_accessor<typename Kn::bf16_t, 1> slm_w(sycl::range<1>((size_t) Kn::KC * Kn::LDN), h);
+        sycl::local_accessor<uint16_t, 1> fp8_bf16(sycl::range<1>(WeightKind == 0 ? 256u : 1u), h);
+        sycl::local_accessor<float, 1> slm_out(sycl::range<1>((size_t) Kn::NSG * 128u), h);
+        h.parallel_for(sycl::nd_range<1>(nM * nN * Kn::WG, Kn::WG),
+                       Kn{W, row_scales, X, Y, T, N, K, xs, ys, acc ? 1 : 0, slm_x, slm_w, fp8_bf16, slm_out});
+    });
+}
+
+template <int WeightKind>
+inline void launch_xmx_trunk_gemm(sycl::queue& q, const void* W, const float* row_scales,
+                                  const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
+                                  uint32_t xs, uint32_t ys, bool acc) {
+    if (T <= 64u) {
+        launch_xmx_trunk_gemm_t<WeightKind, 64u, 128u>(q, W, row_scales, X, Y, T, N, K, xs, ys, acc);
+    } else {
+        launch_xmx_trunk_gemm_t<WeightKind, 128u, 128u>(q, W, row_scales, X, Y, T, N, K, xs, ys, acc);
+    }
+}
+
 }  // namespace detail_m5_wr
 
 inline void launch_m5_init_streams(sycl::queue& q, const float* embd, float* streams, uint32_t T, uint32_t D) {
@@ -1131,8 +1407,19 @@ inline void launch_m5_linear(sycl::queue& q, const void* W, uint32_t gtype,
                              uint32_t x_stride, uint32_t y_stride, bool accumulate = false,
                              const float* row_scales = nullptr) {
     if (T == 0u || N == 0u || K == 0u) return;
-    // Prefill fast path: Xe2 SLM 64x64x32 Tiled GEMM for T >= 16 (reuses weights 64x per load!)
+    // Prefill fast path: Xe2 XMX DPAS (or SLM 64x64x32 Tiled GEMM fallback) for T >= 16
     if (T >= 16u && N >= 16u && K >= 32u) {
+        const bool can_xmx = ((K & 15u) == 0u) &&
+                             (gtype == m5_io::kM5DevTypeFp8Row || gtype == m5_io::kGgmlTypeBf16) &&
+                             detail_m5_wr::m5_device_supports_bf16_xmx(q.get_device());
+        if (can_xmx && gtype == m5_io::kM5DevTypeFp8Row && row_scales != nullptr) {
+            detail_m5_wr::launch_xmx_trunk_gemm<0>(q, W, row_scales, X, Y, T, N, K, x_stride, y_stride, accumulate);
+            return;
+        }
+        if (can_xmx && gtype == m5_io::kGgmlTypeBf16) {
+            detail_m5_wr::launch_xmx_trunk_gemm<1>(q, W, nullptr, X, Y, T, N, K, x_stride, y_stride, accumulate);
+            return;
+        }
         if (gtype == m5_io::kM5DevTypeFp8Row && row_scales != nullptr) {
             detail_m5_wr::launch_tiled_gemm<0>(q, W, row_scales, X, Y, T, N, K, x_stride, y_stride, accumulate);
             return;
