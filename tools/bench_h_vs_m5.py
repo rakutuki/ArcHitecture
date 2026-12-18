@@ -466,13 +466,19 @@ def run_suite(
     cvec_scales: list[float],
     quick: bool = False,
     out_path: pathlib.Path | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "target": target_label,
-        "base_url": base_url,
-        "sampling": sampling,
-        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
+    out: dict[str, Any] = {}
+    if resume and out_path is not None and out_path.exists():
+        try:
+            out = json.loads(out_path.read_text(encoding="utf-8"))
+            print(f"[{target_label}] Resuming from {out_path} (done keys: {[k for k in ('axis1_health','axis2_speed','axis3_japanese','axis4_capabilities','axis5_cvec') if k in out]})", flush=True)
+        except Exception:
+            out = {}
+    out.setdefault("target", target_label)
+    out.setdefault("base_url", base_url)
+    out.setdefault("sampling", sampling)
+    out["timestamp"] = time.strftime("%Y-%m-%d %H:%M:%S")
 
     def checkpoint() -> None:
         if out_path is not None:
@@ -480,12 +486,13 @@ def run_suite(
             out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # Axis 1: Health & Metrics snapshot
-    out["axis1_health"] = http_get_json(f"{base_url}/health")
-    try:
-        out["axis1_metrics"] = http_get_json(f"{base_url}/metrics")
-    except Exception as e:
-        out["axis1_metrics"] = {"error": str(e)}
-    checkpoint()
+    if "axis1_health" not in out:
+        out["axis1_health"] = http_get_json(f"{base_url}/health")
+        try:
+            out["axis1_metrics"] = http_get_json(f"{base_url}/metrics")
+        except Exception as e:
+            out["axis1_metrics"] = {"error": str(e)}
+        checkpoint()
 
     def reset_conv() -> None:
         try:
@@ -495,216 +502,220 @@ def run_suite(
         except Exception:
             pass
 
-    # Warmup 1 small prefill (~300 tok) outside timed stats so first-run SYCL JIT does not skew Axis 2
-    print(f"[{target_label}] Warmup prefill (untimed)...", flush=True)
-    reset_conv()
-    _ = chat_stream(base_url, {
-        "messages": [{"role": "user", "content": make_long_prompt(220)}],
-        "max_tokens": 16,
-        "reasoning_effort": "low",
-        "enable_thinking": False,
-        **sampling,
-    })
+    if "axis2_speed" not in out:
+        # Warmup 1 small prefill (~300 tok) outside timed stats so first-run SYCL JIT does not skew Axis 2
+        print(f"[{target_label}] Warmup prefill (untimed)...", flush=True)
+        reset_conv()
+        _ = chat_stream(base_url, {
+            "messages": [{"role": "user", "content": make_long_prompt(220)}],
+            "max_tokens": 16,
+            "reasoning_effort": "low",
+            "enable_thinking": False,
+            **sampling,
+        })
 
-    # Axis 2: Short / 4K / 32K Prefill & Decode + low/high effort TTFT (strictly Cold Prefill)
-    axis2: list[dict[str, Any]] = []
-    lengths = [("short", 20), ("4k", 2200)] + ([] if quick else [("32k", 17000)])
-    for lname, n_words in lengths:
-        base_prompt = make_long_prompt(n_words) if n_words > 50 else "Explain KV cache compression in 3 sentences."
-        for effort in ("low", "high"):
-            reset_conv()
-            prompt = f"[Eval {lname}/{effort}] " + base_prompt
-            print(f"[{target_label}] Axis 2: {lname} effort={effort}...", flush=True)
-            payload = {
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 512 if effort == "low" else 2048,
-                "reasoning_effort": effort,
-                "enable_thinking": (effort == "high"),
-                **sampling,
-            }
-            res = chat_stream(base_url, payload)
-            pp_s = (res["prompt_tokens"] / (res["first_token_ttft_ms"] / 1000.0)) if res["first_token_ttft_ms"] > 0 else 0.0
-            print(f"  -> pp={res['prompt_tokens']} ({pp_s:.1f} tok/s) gen={res['completion_tokens']} ttft={res['first_token_ttft_ms']:.0f}ms vis={res['visible_ttft_ms']:.0f}ms dec={res['decode_tok_s']:.2f} tok/s", flush=True)
-            axis2.append({
-                "length_bucket": lname,
-                "effort": effort,
-                "prompt_tokens": res["prompt_tokens"],
-                "completion_tokens": res["completion_tokens"],
-                "prefill_tok_s": round(pp_s, 2),
-                "first_token_ttft_ms": round(res["first_token_ttft_ms"], 1),
-                "visible_ttft_ms": round(res["visible_ttft_ms"], 1),
-                "decode_tok_s": round(res["decode_tok_s"], 2),
-                "total_ms": round(res["total_ms"], 1),
-                "reasoning_chars": len(res["reasoning"]),
-                "content_chars": len(res["content"]),
-            })
-    out["axis2_speed"] = axis2
-    checkpoint()
+        # Axis 2: Short / 4K / 32K Prefill & Decode + low/high effort TTFT (strictly Cold Prefill)
+        axis2: list[dict[str, Any]] = []
+        lengths = [("short", 20), ("4k", 2200)] + ([] if quick else [("32k", 17000)])
+        for lname, n_words in lengths:
+            base_prompt = make_long_prompt(n_words) if n_words > 50 else "Explain KV cache compression in 3 sentences."
+            for effort in ("low", "high"):
+                reset_conv()
+                prompt = f"[Eval {lname}/{effort}] " + base_prompt
+                print(f"[{target_label}] Axis 2: {lname} effort={effort}...", flush=True)
+                payload = {
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 512 if effort == "low" else 2048,
+                    "reasoning_effort": effort,
+                    "enable_thinking": (effort == "high"),
+                    **sampling,
+                }
+                res = chat_stream(base_url, payload)
+                pp_s = (res["prompt_tokens"] / (res["first_token_ttft_ms"] / 1000.0)) if res["first_token_ttft_ms"] > 0 else 0.0
+                print(f"  -> pp={res['prompt_tokens']} ({pp_s:.1f} tok/s) gen={res['completion_tokens']} ttft={res['first_token_ttft_ms']:.0f}ms vis={res['visible_ttft_ms']:.0f}ms dec={res['decode_tok_s']:.2f} tok/s", flush=True)
+                axis2.append({
+                    "length_bucket": lname,
+                    "effort": effort,
+                    "prompt_tokens": res["prompt_tokens"],
+                    "completion_tokens": res["completion_tokens"],
+                    "prefill_tok_s": round(pp_s, 2),
+                    "first_token_ttft_ms": round(res["first_token_ttft_ms"], 1),
+                    "visible_ttft_ms": round(res["visible_ttft_ms"], 1),
+                    "decode_tok_s": round(res["decode_tok_s"], 2),
+                    "total_ms": round(res["total_ms"], 1),
+                    "reasoning_chars": len(res["reasoning"]),
+                    "content_chars": len(res["content"]),
+                })
+        out["axis2_speed"] = axis2
+        checkpoint()
 
     # Axis 3: Japanese practical 24 prompts
-    ja_items = JA_24_PROMPTS[:4] if quick else JA_24_PROMPTS
-    ja_res: list[dict[str, Any]] = []
-    print(f"[{target_label}] Axis 3: Japanese practical ({len(ja_items)} prompts)...", flush=True)
-    for idx, item in enumerate(ja_items, 1):
-        payload = {
-            "messages": [{"role": "user", "content": item["prompt"]}],
-            "max_tokens": 1024,
-            "reasoning_effort": "low",
-            **sampling,
-        }
-        r = chat_stream(base_url, payload)
-        stats = analyze_japanese(r["content"])
-        ja_res.append({
-            "id": item["id"],
-            "cat": item["cat"],
-            **stats,
-            "loop_collapse": detect_loop_collapse(r["content"]),
-            "decode_tok_s": round(r["decode_tok_s"], 2),
-            "preview": r["content"][:160],
-        })
-        if idx % 6 == 0 or idx == len(ja_items):
-            print(f"  [Axis 3 {idx}/{len(ja_items)}] {item['id']} chars={stats['chars']} non_cp932={stats['non_cp932_chars']} dec={r['decode_tok_s']:.1f} tok/s", flush=True)
-    out["axis3_japanese"] = {
-        "count": len(ja_res),
-        "total_non_cp932": sum(x["non_cp932_chars"] for x in ja_res),
-        "total_ja_ascii_periods": sum(x["ja_ascii_periods"] for x in ja_res),
-        "total_missing_comma_runs": sum(x["missing_comma_runs"] for x in ja_res),
-        "loop_collapses": sum(1 for x in ja_res if x["loop_collapse"]),
-        "items": ja_res,
-    }
-    checkpoint()
-
-    # Axis 4: Reasoning/Code (12) + CWE (4, max_tokens=4096) + Tool Calling (8) + JSON Schema (6)
-    code_items = REASONING_CODE_12[:2] if quick else REASONING_CODE_12
-    cwe_items = CWE_AUDIT_4[:1] if quick else CWE_AUDIT_4
-    tc_items = TOOL_CALL_8[:2] if quick else TOOL_CALL_8
-    js_items = JSON_SCHEMA_6[:2] if quick else JSON_SCHEMA_6
-
-    code_res = []
-    print(f"[{target_label}] Axis 4a: Reasoning/Code ({len(code_items)} prompts)...", flush=True)
-    for idx, item in enumerate(code_items, 1):
-        r = chat_stream(base_url, {
-            "messages": [{"role": "user", "content": item["prompt"]}],
-            "max_tokens": 4096,
-            "reasoning_effort": "high",
-            **sampling,
-        })
-        code_res.append({
-            "id": item["id"],
-            "completion_tokens": r["completion_tokens"],
-            "decode_tok_s": round(r["decode_tok_s"], 2),
-            "loop_collapse": detect_loop_collapse(r["content"]) or detect_loop_collapse(r["reasoning"]),
-            "has_code_or_answer": len(r["content"].strip()) > 30,
-            "preview": r["content"][:160],
-        })
-        print(f"  [Axis 4a {idx}/{len(code_items)}] {item['id']} gen={r['completion_tokens']} ans={len(r['content'].strip())>30} loop={code_res[-1]['loop_collapse']} dec={r['decode_tok_s']:.1f}", flush=True)
-
-    cwe_res = []
-    print(f"[{target_label}] Axis 4b: CWE security audit ({len(cwe_items)} prompts, max_tokens=4096)...", flush=True)
-    for idx, item in enumerate(cwe_items, 1):
-        r = chat_stream(base_url, {
-            "messages": [{"role": "user", "content": item["prompt"]}],
-            "max_tokens": 4096,
-            "reasoning_effort": "high",
-            **sampling,
-        })
-        cwe_hit = item["cwe"].lower() in (r["content"] + " " + r["reasoning"]).lower()
-        cwe_res.append({
-            "id": item["id"],
-            "expected_cwe": item["cwe"],
-            "cwe_identified": cwe_hit,
-            "completion_tokens": r["completion_tokens"],
-            "loop_collapse": detect_loop_collapse(r["content"]) or detect_loop_collapse(r["reasoning"]),
-            "preview": r["content"][:160],
-        })
-        print(f"  [Axis 4b {idx}/{len(cwe_items)}] {item['id']} ({item['cwe']}) hit={cwe_hit} gen={r['completion_tokens']} loop={cwe_res[-1]['loop_collapse']}", flush=True)
-
-    tc_res = []
-    print(f"[{target_label}] Axis 4c: Tool Calling ({len(tc_items)} prompts)...", flush=True)
-    for item in tc_items:
-        r = chat_stream(base_url, {
-            "messages": [{"role": "user", "content": item["prompt"]}],
-            "tools": TOOL_DEFS,
-            "max_tokens": 1024,
-            "reasoning_effort": "low",
-            **sampling,
-        })
-        got_names = [tc["name"] for tc in r["tool_calls"]]
-        ok = all(exp in got_names for exp in item["expect"])
-        tc_res.append({"id": item["id"], "expect": item["expect"], "got": got_names, "pass": ok})
-    print(f"  [Axis 4c] tool_call_pass={sum(1 for x in tc_res if x['pass'])}/{len(tc_res)}", flush=True)
-
-    js_res = []
-    print(f"[{target_label}] Axis 4d: Strict json_schema ({len(js_items)} prompts)...", flush=True)
-    for item in js_items:
-        r = chat_stream(base_url, {
-            "messages": [{"role": "user", "content": item["prompt"]}],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": item["id"], "strict": True, "schema": item["schema"]},
-            },
-            "max_tokens": 1024,
-            "reasoning_effort": "low",
-            **sampling,
-        })
-        ok, reason = validate_json_schema_simple(r["content"], item["schema"])
-        js_res.append({"id": item["id"], "pass": ok, "reason": reason, "raw": r["content"][:200]})
-    print(f"  [Axis 4d] json_schema_pass={sum(1 for x in js_res if x['pass'])}/{len(js_res)}", flush=True)
-
-    out["axis4_capabilities"] = {
-        "code_count": len(code_res),
-        "code_answered": sum(1 for x in code_res if x["has_code_or_answer"]),
-        "cwe_count": len(cwe_res),
-        "cwe_identified": sum(1 for x in cwe_res if x["cwe_identified"]),
-        "tool_call_pass": sum(1 for x in tc_res if x["pass"]),
-        "tool_call_total": len(tc_res),
-        "json_schema_pass": sum(1 for x in js_res if x["pass"]),
-        "json_schema_total": len(js_res),
-        "total_loop_collapses": sum(1 for x in code_res if x["loop_collapse"]) + sum(1 for x in cwe_res if x["loop_collapse"]),
-        "code": code_res,
-        "cwe": cwe_res,
-        "tool_calls": tc_res,
-        "json_schema": js_res,
-    }
-    checkpoint()
-
-    # Axis 5: ControlVector ON/OFF (scale = 0.0 / 0.8 / 1.5)
-    axis5: list[dict[str, Any]] = []
-    cvec_prompts = [
-        ("cv1_moe", "Intel Arc Pro B70上で大規模MoEモデルを動かす際のVRAM配置とCPU並列オーバーラップの設計ポイントを、簡潔に整理して説明してください。"),
-        ("cv2_sycl", "SYCL In-Order Queue と Out-of-Order Queue の違い、および GPU/CPU 同期コストを抑える実装指針を日本語で簡潔にまとめてください。"),
-        ("cv3_ops", "本番推論サーバーのカナリア昇格から自動ロールバックまでの最小安全手順を箇条書き5項目で簡潔に述べてください。"),
-    ]
-    if quick:
-        cvec_prompts = cvec_prompts[:1]
-    print(f"[{target_label}] Axis 5: ControlVector ({len(cvec_prompts)} prompts x {len(cvec_scales)} scales)...", flush=True)
-    for pid, cvec_prompt in cvec_prompts:
-        for sc in cvec_scales:
+    if "axis3_japanese" not in out:
+        ja_items = JA_24_PROMPTS[:4] if quick else JA_24_PROMPTS
+        ja_res: list[dict[str, Any]] = []
+        print(f"[{target_label}] Axis 3: Japanese practical ({len(ja_items)} prompts)...", flush=True)
+        for idx, item in enumerate(ja_items, 1):
             payload = {
-                "messages": [{"role": "user", "content": cvec_prompt}],
-                "max_tokens": 2048,
-                "reasoning_effort": "high",
-                "control_vector": {"enabled": sc > 0.0, "scale": sc},
-                "cvec_scale": sc,
+                "messages": [{"role": "user", "content": item["prompt"]}],
+                "max_tokens": 1024,
+                "reasoning_effort": "low",
                 **sampling,
             }
             r = chat_stream(base_url, payload)
-            ja_st = analyze_japanese(r["content"])
-            axis5.append({
-                "prompt_id": pid,
-                "cvec_scale": sc,
-                "completion_tokens": r["completion_tokens"],
-                "reasoning_chars": len(r["reasoning"]),
-                "content_chars": len(r["content"]),
-                "non_cp932_chars": ja_st["non_cp932_chars"],
-                "visible_ttft_ms": round(r["visible_ttft_ms"], 1),
+            stats = analyze_japanese(r["content"])
+            ja_res.append({
+                "id": item["id"],
+                "cat": item["cat"],
+                **stats,
+                "loop_collapse": detect_loop_collapse(r["content"]),
                 "decode_tok_s": round(r["decode_tok_s"], 2),
+                "preview": r["content"][:160],
+            })
+            if idx % 6 == 0 or idx == len(ja_items):
+                print(f"  [Axis 3 {idx}/{len(ja_items)}] {item['id']} chars={stats['chars']} non_cp932={stats['non_cp932_chars']} dec={r['decode_tok_s']:.1f} tok/s", flush=True)
+        out["axis3_japanese"] = {
+            "count": len(ja_res),
+            "total_non_cp932": sum(x["non_cp932_chars"] for x in ja_res),
+            "total_ja_ascii_periods": sum(x["ja_ascii_periods"] for x in ja_res),
+            "total_missing_comma_runs": sum(x["missing_comma_runs"] for x in ja_res),
+            "loop_collapses": sum(1 for x in ja_res if x["loop_collapse"]),
+            "items": ja_res,
+        }
+        checkpoint()
+
+    # Axis 4: Reasoning/Code (12) + CWE (4, max_tokens=4096) + Tool Calling (8) + JSON Schema (6)
+    if "axis4_capabilities" not in out:
+        code_items = REASONING_CODE_12[:2] if quick else REASONING_CODE_12
+        cwe_items = CWE_AUDIT_4[:1] if quick else CWE_AUDIT_4
+        tc_items = TOOL_CALL_8[:2] if quick else TOOL_CALL_8
+        js_items = JSON_SCHEMA_6[:2] if quick else JSON_SCHEMA_6
+
+        code_res = []
+        print(f"[{target_label}] Axis 4a: Reasoning/Code ({len(code_items)} prompts)...", flush=True)
+        for idx, item in enumerate(code_items, 1):
+            r = chat_stream(base_url, {
+                "messages": [{"role": "user", "content": item["prompt"]}],
+                "max_tokens": 4096,
+                "reasoning_effort": "high",
+                **sampling,
+            })
+            code_res.append({
+                "id": item["id"],
+                "completion_tokens": r["completion_tokens"],
+                "decode_tok_s": round(r["decode_tok_s"], 2),
+                "loop_collapse": detect_loop_collapse(r["content"]) or detect_loop_collapse(r["reasoning"]),
+                "has_code_or_answer": len(r["content"].strip()) > 30,
+                "preview": r["content"][:160],
+            })
+            print(f"  [Axis 4a {idx}/{len(code_items)}] {item['id']} gen={r['completion_tokens']} ans={len(r['content'].strip())>30} loop={code_res[-1]['loop_collapse']} dec={r['decode_tok_s']:.1f}", flush=True)
+
+        cwe_res = []
+        print(f"[{target_label}] Axis 4b: CWE security audit ({len(cwe_items)} prompts, max_tokens=4096)...", flush=True)
+        for idx, item in enumerate(cwe_items, 1):
+            r = chat_stream(base_url, {
+                "messages": [{"role": "user", "content": item["prompt"]}],
+                "max_tokens": 4096,
+                "reasoning_effort": "high",
+                **sampling,
+            })
+            cwe_hit = item["cwe"].lower() in (r["content"] + " " + r["reasoning"]).lower()
+            cwe_res.append({
+                "id": item["id"],
+                "expected_cwe": item["cwe"],
+                "cwe_identified": cwe_hit,
+                "completion_tokens": r["completion_tokens"],
                 "loop_collapse": detect_loop_collapse(r["content"]) or detect_loop_collapse(r["reasoning"]),
                 "preview": r["content"][:160],
             })
-            print(f"  [Axis 5 {pid} scale={sc}] gen={r['completion_tokens']} think={len(r['reasoning'])}ch ans={len(r['content'])}ch vis={r['visible_ttft_ms']:.0f}ms", flush=True)
-    out["axis5_cvec"] = axis5
-    checkpoint()
+            print(f"  [Axis 4b {idx}/{len(cwe_items)}] {item['id']} ({item['cwe']}) hit={cwe_hit} gen={r['completion_tokens']} loop={cwe_res[-1]['loop_collapse']}", flush=True)
+
+        tc_res = []
+        print(f"[{target_label}] Axis 4c: Tool Calling ({len(tc_items)} prompts)...", flush=True)
+        for item in tc_items:
+            r = chat_stream(base_url, {
+                "messages": [{"role": "user", "content": item["prompt"]}],
+                "tools": TOOL_DEFS,
+                "max_tokens": 1024,
+                "reasoning_effort": "low",
+                **sampling,
+            })
+            got_names = [tc["name"] for tc in r["tool_calls"]]
+            ok = all(exp in got_names for exp in item["expect"])
+            tc_res.append({"id": item["id"], "expect": item["expect"], "got": got_names, "pass": ok})
+        print(f"  [Axis 4c] tool_call_pass={sum(1 for x in tc_res if x['pass'])}/{len(tc_res)}", flush=True)
+
+        js_res = []
+        print(f"[{target_label}] Axis 4d: Strict json_schema ({len(js_items)} prompts)...", flush=True)
+        for item in js_items:
+            r = chat_stream(base_url, {
+                "messages": [{"role": "user", "content": item["prompt"]}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": item["id"], "strict": True, "schema": item["schema"]},
+                },
+                "max_tokens": 1024,
+                "reasoning_effort": "low",
+                **sampling,
+            })
+            ok, reason = validate_json_schema_simple(r["content"], item["schema"])
+            js_res.append({"id": item["id"], "pass": ok, "reason": reason, "raw": r["content"][:200]})
+        print(f"  [Axis 4d] json_schema_pass={sum(1 for x in js_res if x['pass'])}/{len(js_res)}", flush=True)
+
+        out["axis4_capabilities"] = {
+            "code_count": len(code_res),
+            "code_answered": sum(1 for x in code_res if x["has_code_or_answer"]),
+            "cwe_count": len(cwe_res),
+            "cwe_identified": sum(1 for x in cwe_res if x["cwe_identified"]),
+            "tool_call_pass": sum(1 for x in tc_res if x["pass"]),
+            "tool_call_total": len(tc_res),
+            "json_schema_pass": sum(1 for x in js_res if x["pass"]),
+            "json_schema_total": len(js_res),
+            "total_loop_collapses": sum(1 for x in code_res if x["loop_collapse"]) + sum(1 for x in cwe_res if x["loop_collapse"]),
+            "code": code_res,
+            "cwe": cwe_res,
+            "tool_calls": tc_res,
+            "json_schema": js_res,
+        }
+        checkpoint()
+
+    # Axis 5: ControlVector ON/OFF (scale = 0.0 / 0.8 / 1.5)
+    if "axis5_cvec" not in out:
+        axis5: list[dict[str, Any]] = []
+        cvec_prompts = [
+            ("cv1_moe", "Intel Arc Pro B70上で大規模MoEモデルを動かす際のVRAM配置とCPU並列オーバーラップの設計ポイントを、簡潔に整理して説明してください。"),
+            ("cv2_sycl", "SYCL In-Order Queue と Out-of-Order Queue の違い、および GPU/CPU 同期コストを抑える実装指針を日本語で簡潔にまとめてください。"),
+            ("cv3_ops", "本番推論サーバーのカナリア昇格から自動ロールバックまでの最小安全手順を箇条書き5項目で簡潔に述べてください。"),
+        ]
+        if quick:
+            cvec_prompts = cvec_prompts[:1]
+        print(f"[{target_label}] Axis 5: ControlVector ({len(cvec_prompts)} prompts x {len(cvec_scales)} scales)...", flush=True)
+        for pid, cvec_prompt in cvec_prompts:
+            for sc in cvec_scales:
+                payload = {
+                    "messages": [{"role": "user", "content": cvec_prompt}],
+                    "max_tokens": 2048,
+                    "reasoning_effort": "high",
+                    "control_vector": {"enabled": sc > 0.0, "scale": sc},
+                    "cvec_scale": sc,
+                    **sampling,
+                }
+                r = chat_stream(base_url, payload)
+                ja_st = analyze_japanese(r["content"])
+                axis5.append({
+                    "prompt_id": pid,
+                    "cvec_scale": sc,
+                    "completion_tokens": r["completion_tokens"],
+                    "reasoning_chars": len(r["reasoning"]),
+                    "content_chars": len(r["content"]),
+                    "non_cp932_chars": ja_st["non_cp932_chars"],
+                    "visible_ttft_ms": round(r["visible_ttft_ms"], 1),
+                    "decode_tok_s": round(r["decode_tok_s"], 2),
+                    "loop_collapse": detect_loop_collapse(r["content"]) or detect_loop_collapse(r["reasoning"]),
+                    "preview": r["content"][:160],
+                })
+                print(f"  [Axis 5 {pid} scale={sc}] gen={r['completion_tokens']} think={len(r['reasoning'])}ch ans={len(r['content'])}ch vis={r['visible_ttft_ms']:.0f}ms", flush=True)
+        out["axis5_cvec"] = axis5
+        checkpoint()
     return out
 
 
@@ -715,6 +726,7 @@ def main() -> int:
     ap.add_argument("--preset", choices=["h", "m5"], required=True, help="Sampling preset (h or m5)")
     ap.add_argument("--cvec-scales", default="0.0,0.8,1.5", help="Comma-separated ControlVector scales for Axis 5")
     ap.add_argument("--quick", action="store_true", help="Run smoke subset for rapid verification")
+    ap.add_argument("--resume", action="store_true", help="Resume from existing --out-json checkpoint")
     ap.add_argument("--out-json", required=True, help="Output JSON report path")
     args = ap.parse_args()
 
@@ -725,7 +737,7 @@ def main() -> int:
     )
     scales = [float(x) for x in args.cvec_scales.split(",") if x.strip()]
     out_p = pathlib.Path(args.out_json)
-    res = run_suite(args.url, args.label, sampling, scales, quick=args.quick, out_path=out_p)
+    res = run_suite(args.url, args.label, sampling, scales, quick=args.quick, out_path=out_p, resume=args.resume)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"[bench_h_vs_m5] {args.label} done -> {out_p}", flush=True)
