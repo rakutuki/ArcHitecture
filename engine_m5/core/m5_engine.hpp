@@ -215,8 +215,17 @@ struct M5EngineConfig {
     uint32_t max_turn_checkpoints = 4u;
     float max_think_frac = 0.75f;          // Thinking Budget Cap fraction (0 = disabled)
     bool use_graph = true;                 // Enable T==1 SYCL Command Graph + doorbell overlap
+    bool profile_stages = false;           // --profile-stages: per-stage q_->wait() timing
     std::string pack_cache_path;           // Optional --pack-cache <path> fast-load binary cache
     M5CvecLoadOptions cvec_opts{};
+};
+
+struct M5StageProfile {
+    uint64_t prefill_calls = 0u, prefill_tokens = 0u, decode_calls = 0u;
+    double pf_embd_ms = 0, pf_router_ms = 0, pf_gdp_ms = 0, pf_dsa_ms = 0, pf_dense_ms = 0,
+           pf_shared_ms = 0, pf_l1_ms = 0, pf_cold_ms = 0, pf_tail_ms = 0, pf_cvec_ms = 0, pf_head_ms = 0;
+    double dc_embd_ms = 0, dc_router_ms = 0, dc_gdp_ms = 0, dc_dsa_ms = 0, dc_dense_ms = 0,
+           dc_shared_ms = 0, dc_l1_ms = 0, dc_cold_ms = 0, dc_tail_ms = 0, dc_cvec_ms = 0, dc_head_ms = 0;
 };
 
 struct M5DeviceTensor {
@@ -661,6 +670,8 @@ public:
     bool use_graph() const noexcept { return graph_ok_ && doorbell_ok_; }
     bool doorbell_enabled() const noexcept { return doorbell_ok_; }
     const std::string& pack_cache_status() const noexcept { return pack_cache_status_; }
+    const M5StageProfile& stage_profile() const noexcept { return stage_prof_; }
+    void reset_stage_profile() noexcept { stage_prof_ = M5StageProfile{}; }
     bool has_cvec() const noexcept { return cvec_.loaded; }
     std::string cvec_info_summary() const { return cvec_.summary; }
     int cvec_mode() const noexcept { return cvec_.mode; }
@@ -2366,7 +2377,7 @@ private:
                        std::vector<float>* out_logits_last, M5TapSink* tap_sink,
                        uint64_t* out_l1_hits, uint64_t* out_cold_hits, std::string& err) {
         if (T == 1u && compute_logits && out_logits_last != nullptr && tap_sink == nullptr &&
-            cfg_.use_graph && graph_ok_ && doorbell_ok_) {
+            !cfg_.profile_stages && cfg_.use_graph && graph_ok_ && doorbell_ok_) {
             bool fatal_err = false;
             if (try_forward_decode_t1_graph(tokens[0], pos0, out_logits_last,
                                             out_l1_hits, out_cold_hits, fatal_err, err)) {
@@ -2378,11 +2389,28 @@ private:
         const auto& hp = model_.hparams();
         const uint32_t D = hp.n_embd;
         const uint32_t D_lat = hp.moe_latent_size;
+        const bool prof = cfg_.profile_stages;
+        const bool is_dc = (T == 1u);
+        auto sync_now_ms = [&]() -> double {
+            q_->wait();
+            return std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        if (prof) {
+            if (is_dc) ++stage_prof_.decode_calls;
+            else { ++stage_prof_.prefill_calls; stage_prof_.prefill_tokens += T; }
+        }
+        double t_st = prof ? sync_now_ms() : 0.0;
 
         // 1. Lookup token_embd from Host RAM (BF16/F16/F32 -> FP32) and H2D
         lookup_token_embd_into(tokens, T, h_embd_.data());
         q_->memcpy(d_embd_, h_embd_.data(), (size_t) T * D * sizeof(float));
         launch_m5_init_streams(*q_, d_embd_, d_streams_, T, D);
+        if (prof) {
+            const double now = sync_now_ms();
+            (is_dc ? stage_prof_.dc_embd_ms : stage_prof_.pf_embd_ms) += (now - t_st);
+            t_st = now;
+        }
 
         // 2. Trunk layer loop (blk.0..n_layer-1)
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
@@ -2413,6 +2441,11 @@ private:
                 q_->memcpy(h_pin_route_ids_, d_route_ids_, (size_t) T * top_k_layer * sizeof(int32_t));
                 q_->memcpy(h_pin_route_w_, d_route_w_, (size_t) T * top_k_layer * sizeof(float));
                 ev_route = q_->memcpy(h_pin_lat_in_, d_lat_in_, (size_t) T * D_lat * sizeof(float));
+                if (prof) {
+                    const double now = sync_now_ms();
+                    (is_dc ? stage_prof_.dc_router_ms : stage_prof_.pf_router_ms) += (now - t_st);
+                    t_st = now;
+                }
             }
 
             // 2c. GPU Attention (GDP 3-Householder OR DSA NoPE) — runs in parallel with CPU cold experts!
@@ -2421,13 +2454,33 @@ private:
 
             // 2d. Write Attention update into 3-stream Wide Residual
             launch_m5_hc_write(*q_, d_streams_, dl.hc_attn_mix, dl.hc_attn_write, d_attn_out_, T, D);
+            if (prof) {
+                const double now = sync_now_ms();
+                if (dl.kind != M5BlockKind::DsaMoe) {
+                    (is_dc ? stage_prof_.dc_gdp_ms : stage_prof_.pf_gdp_ms) += (now - t_st);
+                } else {
+                    (is_dc ? stage_prof_.dc_dsa_ms : stage_prof_.pf_dsa_ms) += (now - t_st);
+                }
+                t_st = now;
+            }
 
             // 2e. FFN / MoE sub-block (Trap 2: skipped for GdpOnly layers!)
             if (dl.kind == M5BlockKind::GdpDense) {
                 enqueue_dense_ffn(il, T);
+                if (prof) {
+                    const double now = sync_now_ms();
+                    (is_dc ? stage_prof_.dc_dense_ms : stage_prof_.pf_dense_ms) += (now - t_st);
+                    t_st = now;
+                }
             } else if (is_moe) {
                 const bool use_grouped_prefill = (T >= 16u);
                 enqueue_moe_shared_and_l1(il, T, top_k_layer, /*dispatch_l1=*/!use_grouped_prefill, /*graph_mode=*/false);
+                if (prof) {
+                    const double now = sync_now_ms();
+                    (is_dc ? (use_grouped_prefill ? stage_prof_.dc_shared_ms : stage_prof_.dc_l1_ms)
+                           : stage_prof_.pf_shared_ms) += (now - t_st);
+                    t_st = now;
+                }
 
                 // Wait ONLY on the compact D2H event (while GPU is busy running Attention + Shared [+ L1])
                 ev_route.wait();
@@ -2487,7 +2540,7 @@ private:
                                 const uint32_t end = h_exp_bucket_off_[e + 1u];
                                 uint32_t p = beg;
                                 if (use_l1_xmx) {
-                                    while (end - p >= 8u) {
+                                    while (end - p >= 4u) {
                                         const uint32_t take = (end - p >= 32u) ? 32u : (end - p);
                                         h_pin_l1_xmx_tiles_[n_xmx_tiles++] = M5L1XmxTile{(uint32_t) slot, p, take};
                                         p += take;
@@ -2534,6 +2587,11 @@ private:
                                                          d_l1_tasks_, T, top_k_layer,
                                                          d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_out_,
                                                          D_lat, moe_f_exp_, hp.relu_clamp);
+                        }
+                        if (prof) {
+                            const double now = sync_now_ms();
+                            (is_dc ? stage_prof_.dc_l1_ms : stage_prof_.pf_l1_ms) += (now - t_st);
+                            t_st = now;
                         }
                     }
 
@@ -2594,6 +2652,11 @@ private:
                         q_->memcpy(d_lat_cold_, h_pin_lat_cold_, n_tot * sizeof(float));
                         launch_m5_add(*q_, d_lat_out_, d_lat_cold_, (uint32_t) n_tot);
                     }
+                    if (prof) {
+                        const double now = sync_now_ms();
+                        (is_dc ? stage_prof_.dc_cold_ms : stage_prof_.pf_cold_ms) += (now - t_st);
+                        t_st = now;
+                    }
                 } else {
                     // T == 1 Decode fast path (zero bucket overhead + shared run_cpu_cold_t1)
                     int32_t cold_ids[16];
@@ -2624,10 +2687,20 @@ private:
                         q_->memcpy(d_lat_cold_, h_pin_lat_cold_, (size_t) D_lat * sizeof(float));
                         launch_m5_add(*q_, d_lat_out_, d_lat_cold_, D_lat);
                     }
+                    if (prof) {
+                        const double now = sync_now_ms();
+                        (is_dc ? stage_prof_.dc_cold_ms : stage_prof_.pf_cold_ms) += (now - t_st);
+                        t_st = now;
+                    }
                 }
 
                 // Routed RMSNorm -> latent_up (accumulate directly onto d_shared_out_) -> hc_ffn_write
                 enqueue_moe_routed_tail(il, T);
+                if (prof) {
+                    const double now = sync_now_ms();
+                    (is_dc ? stage_prof_.dc_tail_ms : stage_prof_.pf_tail_ms) += (now - t_st);
+                    t_st = now;
+                }
             }
 
             // 2f. Block-end `l_out` hook (ALL 40 trunk layers including GdpOnly!)
@@ -2641,6 +2714,11 @@ private:
             if (req_cvec_on_ && cvec_.layer_active(il, req_cvec_scale1_, req_cvec_scale2_)) {
                 launch_m5_cvec_apply(*q_, d_streams_, il, T, hp.n_stream, D, cvec_,
                                      req_cvec_scale1_, req_cvec_scale2_);
+                if (prof) {
+                    const double now = sync_now_ms();
+                    (is_dc ? stage_prof_.dc_cvec_ms : stage_prof_.pf_cvec_ms) += (now - t_st);
+                    t_st = now;
+                }
             }
         }
 
@@ -2649,6 +2727,10 @@ private:
             enqueue_output_head(T);
             out_logits_last->resize(hp.vocab_size);
             q_->memcpy(out_logits_last->data(), d_logits_, (size_t) hp.vocab_size * sizeof(float)).wait();
+            if (prof) {
+                const double now = sync_now_ms();
+                (is_dc ? stage_prof_.dc_head_ms : stage_prof_.pf_head_ms) += (now - t_st);
+            }
         } else {
             q_->wait();
         }
@@ -2863,8 +2945,9 @@ private:
     std::vector<M5TurnCheckpoint> turn_checkpoints_;
     uint64_t checkpoint_lru_counter_ = 0u;
 
-    // Expert activation frequency telemetry (--dump-expert-freq) & pack cache status
+    // Expert activation frequency telemetry (--dump-expert-freq), pack cache status & stage profile
     std::string pack_cache_status_ = "off";
+    M5StageProfile stage_prof_{};
     std::vector<uint64_t> expert_freq_;
     uint64_t total_expert_selections_ = 0u;
 };

@@ -188,6 +188,30 @@ inline sycl::ext::oneapi::bfloat16 dev_f32_to_bf16(float f) noexcept {
     return sycl::bit_cast<sycl::ext::oneapi::bfloat16>(dev_f32_to_bf16_bits(f));
 }
 
+inline uint32_t fast_fp8_e4m3_to_f32_bits(uint32_t b) noexcept {
+    const uint32_t ax = b & 0x7Fu;
+    if (ax == 0x7Fu) return 0u;  // E4M3FN NaN -> +0.0f
+    const uint32_t s = (b & 0x80u) << 24;
+    const uint32_t e = (ax >> 3);
+    const uint32_t m = (ax & 0x07u);
+    if (e != 0u) {
+        return s | ((e + 120u) << 23) | (m << 20);
+    }
+    if (m == 0u) return s;
+    const uint32_t lz = sycl::clz(m) - 29u;
+    const uint32_t exp32 = 120u - lz;
+    const uint32_t mant = (m << (21u + lz)) & 0x7FFFFFu;
+    return s | (exp32 << 23) | mant;
+}
+
+inline float fast_fp8_e4m3_to_f32(uint32_t b) noexcept {
+    return sycl::bit_cast<float>(fast_fp8_e4m3_to_f32_bits(b));
+}
+
+inline sycl::ext::oneapi::bfloat16 fast_fp8_e4m3_to_bf16(uint32_t b) noexcept {
+    return sycl::bit_cast<sycl::ext::oneapi::bfloat16>((uint16_t) (fast_fp8_e4m3_to_f32_bits(b) >> 16));
+}
+
 inline bool m5_device_supports_bf16_xmx(const sycl::device& dev) noexcept {
 #if ARCHI_DEVICE_NOT_INTEL
     (void) dev;
@@ -439,83 +463,72 @@ struct AddKernel {
     }
 };
 
-/// Xe2 SIMD16 BF16 GEMV (T == 1): 4-row-per-subgroup with SLM-cached X and 16B uint4 coalesced loads.
-struct Bf16GemvT1_4RowKernel {
+/// Xe2 SIMD16 BF16 GEMV (T == 1): zero SLM, zero barrier, L1-cached sycl::float4 X + coalesced sycl::uint2 W.
+template <int RPerSg>
+struct Bf16GemvT1FastKernel {
     const uint16_t* W;   // [N, K] BF16
     const float* X;      // [K]
     float* Y;            // [N]
     uint32_t N;
     uint32_t K;
     int32_t accumulate;
-    sycl::local_accessor<float, 1> x_slm;  // [K] when K <= 4096, else [1]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
-        const bool use_slm = (K <= 4096u);
-        if (use_slm) {
-            const uint32_t lid = (uint32_t) it.get_local_id(0);
-            const uint32_t lsz = (uint32_t) it.get_local_range(0);
-            for (uint32_t k = lid; k < K; k += lsz) x_slm[k] = X[k];
-            sycl::group_barrier(it.get_group());
-        }
-
         auto sg = it.get_sub_group();
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();
-        const uint32_t r0 = (uint32_t) (it.get_global_id(0) / 16u) * 4u;
+        const uint32_t r0 = (uint32_t) (it.get_global_id(0) / 16u) * (uint32_t) RPerSg;
         if (r0 >= N) return;
 
-        const uint32_t nr = (N - r0 >= 4u) ? 4u : (N - r0);
-        if (use_slm && (K & 127u) == 0u && nr == 4u) {
-            const sycl::uint4* w0 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 0u) * K);
-            const sycl::uint4* w1 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 1u) * K);
-            const sycl::uint4* w2 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 2u) * K);
-            const sycl::uint4* w3 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 3u) * K);
-            const uint32_t k_octs = K >> 3;  // 8 BF16 (16 B) per uint4
-            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-            auto dot_u4 = [&](const sycl::uint4& p, const float* xp, float& a) {
-                const uint32_t v0 = p.x(), v1 = p.y(), v2 = p.z(), v3 = p.w();
-                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v0 & 0xFFFFu)), xp[0], a);
-                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v0 >> 16)),      xp[1], a);
-                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v1 & 0xFFFFu)), xp[2], a);
-                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v1 >> 16)),      xp[3], a);
-                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v2 & 0xFFFFu)), xp[4], a);
-                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v2 >> 16)),      xp[5], a);
-                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v3 & 0xFFFFu)), xp[6], a);
-                a = sycl::fma(dev_bf16_to_f32((uint16_t) (v3 >> 16)),      xp[7], a);
+        const bool all_rows = (r0 + (uint32_t) RPerSg <= N);
+        float acc[RPerSg];
+        for (int dr = 0; dr < RPerSg; ++dr) acc[dr] = 0.0f;
+
+        if ((K & 63u) == 0u && (((uintptr_t) X & 15u) == 0u) && all_rows) {
+            const sycl::float4* x4 = reinterpret_cast<const sycl::float4*>(X);
+            const sycl::uint2* wr0 = reinterpret_cast<const sycl::uint2*>(W + (size_t) r0 * K);
+            const sycl::uint2* wr1 = (RPerSg > 1) ? reinterpret_cast<const sycl::uint2*>(W + (size_t) (r0 + 1u) * K) : nullptr;
+            const uint32_t kq_end = K >> 2;  // 4 BF16 (8 B) + 1 float4 per step
+
+            auto step_one = [&](uint32_t kq) {
+                const sycl::float4 xv = x4[kq];
+                const sycl::uint2 p0 = wr0[kq];
+                const uint32_t a0 = p0.x(), b0 = p0.y();
+                acc[0] = sycl::fma(dev_bf16_to_f32((uint16_t) (a0 & 0xFFFFu)), xv.x(), acc[0]);
+                acc[0] = sycl::fma(dev_bf16_to_f32((uint16_t) (a0 >> 16)),      xv.y(), acc[0]);
+                acc[0] = sycl::fma(dev_bf16_to_f32((uint16_t) (b0 & 0xFFFFu)), xv.z(), acc[0]);
+                acc[0] = sycl::fma(dev_bf16_to_f32((uint16_t) (b0 >> 16)),      xv.w(), acc[0]);
+                if constexpr (RPerSg > 1) {
+                    const sycl::uint2 p1 = wr1[kq];
+                    const uint32_t a1 = p1.x(), b1 = p1.y();
+                    acc[1] = sycl::fma(dev_bf16_to_f32((uint16_t) (a1 & 0xFFFFu)), xv.x(), acc[1]);
+                    acc[1] = sycl::fma(dev_bf16_to_f32((uint16_t) (a1 >> 16)),      xv.y(), acc[1]);
+                    acc[1] = sycl::fma(dev_bf16_to_f32((uint16_t) (b1 & 0xFFFFu)), xv.z(), acc[1]);
+                    acc[1] = sycl::fma(dev_bf16_to_f32((uint16_t) (b1 >> 16)),      xv.w(), acc[1]);
+                }
             };
-            for (uint32_t ko = lane; ko < k_octs; ko += 16u) {
-                const float* xp = &x_slm[ko << 3];
-                const sycl::uint4 p0 = w0[ko];
-                const sycl::uint4 p1 = w1[ko];
-                const sycl::uint4 p2 = w2[ko];
-                const sycl::uint4 p3 = w3[ko];
-                dot_u4(p0, xp, acc0);
-                dot_u4(p1, xp, acc1);
-                dot_u4(p2, xp, acc2);
-                dot_u4(p3, xp, acc3);
+
+            uint32_t kq = lane;
+            for (; kq + 16u < kq_end; kq += 32u) {
+                step_one(kq);
+                step_one(kq + 16u);
             }
-            const float s0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>());
-            const float s1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>());
-            const float s2 = sycl::reduce_over_group(sg, acc2, sycl::plus<float>());
-            const float s3 = sycl::reduce_over_group(sg, acc3, sycl::plus<float>());
-            if (lane == 0u) {
-                Y[r0 + 0u] = accumulate ? (Y[r0 + 0u] + s0) : s0;
-                Y[r0 + 1u] = accumulate ? (Y[r0 + 1u] + s1) : s1;
-                Y[r0 + 2u] = accumulate ? (Y[r0 + 2u] + s2) : s2;
-                Y[r0 + 3u] = accumulate ? (Y[r0 + 3u] + s3) : s3;
+            if (kq < kq_end) {
+                step_one(kq);
             }
-            return;
+        } else {
+            const uint32_t nr = all_rows ? (uint32_t) RPerSg : (N - r0);
+            for (uint32_t k = lane; k < K; k += 16u) {
+                const float xv = X[k];
+                for (uint32_t dr = 0; dr < nr; ++dr) {
+                    acc[dr] = sycl::fma(dev_bf16_to_f32(W[(size_t) (r0 + dr) * K + k]), xv, acc[dr]);
+                }
+            }
         }
 
+        const uint32_t nr = all_rows ? (uint32_t) RPerSg : (N - r0);
         for (uint32_t dr = 0; dr < nr; ++dr) {
-            const uint16_t* row = W + (size_t) (r0 + dr) * K;
-            float a = 0.0f;
-            if (use_slm) {
-                for (uint32_t k = lane; k < K; k += 16u) a = sycl::fma(dev_bf16_to_f32(row[k]), x_slm[k], a);
-            } else {
-                for (uint32_t k = lane; k < K; k += 16u) a = sycl::fma(dev_bf16_to_f32(row[k]), X[k], a);
-            }
-            const float s = sycl::reduce_over_group(sg, a, sycl::plus<float>());
+            const float s = sycl::reduce_over_group(sg, acc[dr], sycl::plus<float>());
             if (lane == 0u) Y[r0 + dr] = accumulate ? (Y[r0 + dr] + s) : s;
         }
     }
@@ -648,9 +661,10 @@ struct F16GemvKernel {
     }
 };
 
-/// Xe2 SIMD16 Per-Row Scaled FP8 E4M3FN GEMV with 1 KB SLM LUT + SLM X cache (ZERO branches in inner loop!).
-/// NC==1 uses 4-row-per-subgroup + 16B uint4 coalesced loads + SLM X reuse for peak GDDR6 bandwidth on B70.
-struct Fp8RowGemvT1_4RowKernel {
+/// Xe2 SIMD16 Per-Row Scaled FP8 E4M3FN GEMV (T == 1):
+/// ZERO SLM LUT (eliminates 16-way bank conflicts), ZERO group_barrier, L1-cached float4 X, 2x unrolled uint32 W.
+template <int RPerSg>
+struct Fp8RowGemvT1FastKernel {
     const uint8_t* W;         // [N, K] FP8 E4M3FN
     const float* row_scales;  // [N] FP32
     const float* X;           // [K]
@@ -658,135 +672,61 @@ struct Fp8RowGemvT1_4RowKernel {
     uint32_t N;
     uint32_t K;
     int32_t accumulate;
-    sycl::local_accessor<float, 1> fp8_lut;  // [256] (1 KB SLM)
-    sycl::local_accessor<float, 1> x_slm;    // [K] when K <= 4096, else [1]
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
-        const uint32_t lid = (uint32_t) it.get_local_id(0);
-        const uint32_t lsz = (uint32_t) it.get_local_range(0);
-        if (lid < 256u) fp8_lut[lid] = ds4_fp4::fp8_e4m3_to_f32((uint8_t) lid);
-        const bool use_slm = (K <= 4096u);
-        if (use_slm) {
-            for (uint32_t k = lid; k < K; k += lsz) x_slm[k] = X[k];
-        }
-        sycl::group_barrier(it.get_group());
-
         auto sg = it.get_sub_group();
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();
-        const uint32_t r0 = (uint32_t) (it.get_global_id(0) / 16u) * 4u;
+        const uint32_t r0 = (uint32_t) (it.get_global_id(0) / 16u) * (uint32_t) RPerSg;
         if (r0 >= N) return;
 
-        const uint32_t nr = (N - r0 >= 4u) ? 4u : (N - r0);
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        const bool all_rows = (r0 + (uint32_t) RPerSg <= N);
+        float acc[RPerSg];
+        for (int dr = 0; dr < RPerSg; ++dr) acc[dr] = 0.0f;
 
-        if (use_slm && (K & 255u) == 0u && nr == 4u) {
-            const sycl::uint4* w0 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 0u) * K);
-            const sycl::uint4* w1 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 1u) * K);
-            const sycl::uint4* w2 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 2u) * K);
-            const sycl::uint4* w3 = reinterpret_cast<const sycl::uint4*>(W + (size_t) (r0 + 3u) * K);
-            const uint32_t k_hex = K >> 4;  // 16 FP8 (16 B) per uint4
-            auto dot_u4 = [&](const sycl::uint4& p, const float* xp, float& a) {
-                const uint32_t v0 = p.x(), v1 = p.y(), v2 = p.z(), v3 = p.w();
-                a = sycl::fma(fp8_lut[v0 & 0xFFu],         xp[0],  a);
-                a = sycl::fma(fp8_lut[(v0 >> 8) & 0xFFu],  xp[1],  a);
-                a = sycl::fma(fp8_lut[(v0 >> 16) & 0xFFu], xp[2],  a);
-                a = sycl::fma(fp8_lut[v0 >> 24],           xp[3],  a);
-                a = sycl::fma(fp8_lut[v1 & 0xFFu],         xp[4],  a);
-                a = sycl::fma(fp8_lut[(v1 >> 8) & 0xFFu],  xp[5],  a);
-                a = sycl::fma(fp8_lut[(v1 >> 16) & 0xFFu], xp[6],  a);
-                a = sycl::fma(fp8_lut[v1 >> 24],           xp[7],  a);
-                a = sycl::fma(fp8_lut[v2 & 0xFFu],         xp[8],  a);
-                a = sycl::fma(fp8_lut[(v2 >> 8) & 0xFFu],  xp[9],  a);
-                a = sycl::fma(fp8_lut[(v2 >> 16) & 0xFFu], xp[10], a);
-                a = sycl::fma(fp8_lut[v2 >> 24],           xp[11], a);
-                a = sycl::fma(fp8_lut[v3 & 0xFFu],         xp[12], a);
-                a = sycl::fma(fp8_lut[(v3 >> 8) & 0xFFu],  xp[13], a);
-                a = sycl::fma(fp8_lut[(v3 >> 16) & 0xFFu], xp[14], a);
-                a = sycl::fma(fp8_lut[v3 >> 24],           xp[15], a);
-            };
-            for (uint32_t kh = lane; kh < k_hex; kh += 16u) {
-                const float* xp = &x_slm[kh << 4];
-                const sycl::uint4 p0 = w0[kh];
-                const sycl::uint4 p1 = w1[kh];
-                const sycl::uint4 p2 = w2[kh];
-                const sycl::uint4 p3 = w3[kh];
-                dot_u4(p0, xp, acc0);
-                dot_u4(p1, xp, acc1);
-                dot_u4(p2, xp, acc2);
-                dot_u4(p3, xp, acc3);
-            }
-            const float s0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>()) * row_scales[r0 + 0u];
-            const float s1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>()) * row_scales[r0 + 1u];
-            const float s2 = sycl::reduce_over_group(sg, acc2, sycl::plus<float>()) * row_scales[r0 + 2u];
-            const float s3 = sycl::reduce_over_group(sg, acc3, sycl::plus<float>()) * row_scales[r0 + 3u];
-            if (lane == 0u) {
-                Y[r0 + 0u] = accumulate ? (Y[r0 + 0u] + s0) : s0;
-                Y[r0 + 1u] = accumulate ? (Y[r0 + 1u] + s1) : s1;
-                Y[r0 + 2u] = accumulate ? (Y[r0 + 2u] + s2) : s2;
-                Y[r0 + 3u] = accumulate ? (Y[r0 + 3u] + s3) : s3;
-            }
-            return;
-        }
+        if ((K & 63u) == 0u && (((uintptr_t) X & 15u) == 0u) && all_rows) {
+            const sycl::float4* x4 = reinterpret_cast<const sycl::float4*>(X);
+            const uint32_t* w0 = reinterpret_cast<const uint32_t*>(W + (size_t) r0 * K);
+            const uint32_t* w1 = (RPerSg > 1) ? reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 1u) * K) : nullptr;
+            const uint32_t kq_end = K >> 2;  // 4 FP8 (4 B) + 1 float4 per step
 
-        if ((K & 63u) == 0u && nr == 4u) {
-            const uint32_t* w0 = reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 0u) * K);
-            const uint32_t* w1 = reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 1u) * K);
-            const uint32_t* w2 = reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 2u) * K);
-            const uint32_t* w3 = reinterpret_cast<const uint32_t*>(W + (size_t) (r0 + 3u) * K);
-            const uint32_t k_quads = K >> 2;
-            for (uint32_t kq = lane; kq < k_quads; kq += 16u) {
-                const uint32_t k0 = kq << 2;
-                const float x0 = use_slm ? x_slm[k0 + 0u] : X[k0 + 0u];
-                const float x1 = use_slm ? x_slm[k0 + 1u] : X[k0 + 1u];
-                const float x2 = use_slm ? x_slm[k0 + 2u] : X[k0 + 2u];
-                const float x3 = use_slm ? x_slm[k0 + 3u] : X[k0 + 3u];
+            auto step_one = [&](uint32_t kq) {
+                const sycl::float4 xv = x4[kq];
                 const uint32_t p0 = w0[kq];
-                const uint32_t p1 = w1[kq];
-                const uint32_t p2 = w2[kq];
-                const uint32_t p3 = w3[kq];
-                acc0 = sycl::fma(fp8_lut[p0 & 0xFFu], x0, acc0);
-                acc0 = sycl::fma(fp8_lut[(p0 >> 8) & 0xFFu], x1, acc0);
-                acc0 = sycl::fma(fp8_lut[(p0 >> 16) & 0xFFu], x2, acc0);
-                acc0 = sycl::fma(fp8_lut[p0 >> 24], x3, acc0);
+                acc[0] = sycl::fma(fast_fp8_e4m3_to_f32(p0 & 0xFFu),         xv.x(), acc[0]);
+                acc[0] = sycl::fma(fast_fp8_e4m3_to_f32((p0 >> 8) & 0xFFu),  xv.y(), acc[0]);
+                acc[0] = sycl::fma(fast_fp8_e4m3_to_f32((p0 >> 16) & 0xFFu), xv.z(), acc[0]);
+                acc[0] = sycl::fma(fast_fp8_e4m3_to_f32(p0 >> 24),           xv.w(), acc[0]);
+                if constexpr (RPerSg > 1) {
+                    const uint32_t p1 = w1[kq];
+                    acc[1] = sycl::fma(fast_fp8_e4m3_to_f32(p1 & 0xFFu),         xv.x(), acc[1]);
+                    acc[1] = sycl::fma(fast_fp8_e4m3_to_f32((p1 >> 8) & 0xFFu),  xv.y(), acc[1]);
+                    acc[1] = sycl::fma(fast_fp8_e4m3_to_f32((p1 >> 16) & 0xFFu), xv.z(), acc[1]);
+                    acc[1] = sycl::fma(fast_fp8_e4m3_to_f32(p1 >> 24),           xv.w(), acc[1]);
+                }
+            };
 
-                acc1 = sycl::fma(fp8_lut[p1 & 0xFFu], x0, acc1);
-                acc1 = sycl::fma(fp8_lut[(p1 >> 8) & 0xFFu], x1, acc1);
-                acc1 = sycl::fma(fp8_lut[(p1 >> 16) & 0xFFu], x2, acc1);
-                acc1 = sycl::fma(fp8_lut[p1 >> 24], x3, acc1);
-
-                acc2 = sycl::fma(fp8_lut[p2 & 0xFFu], x0, acc2);
-                acc2 = sycl::fma(fp8_lut[(p2 >> 8) & 0xFFu], x1, acc2);
-                acc2 = sycl::fma(fp8_lut[(p2 >> 16) & 0xFFu], x2, acc2);
-                acc2 = sycl::fma(fp8_lut[p2 >> 24], x3, acc2);
-
-                acc3 = sycl::fma(fp8_lut[p3 & 0xFFu], x0, acc3);
-                acc3 = sycl::fma(fp8_lut[(p3 >> 8) & 0xFFu], x1, acc3);
-                acc3 = sycl::fma(fp8_lut[(p3 >> 16) & 0xFFu], x2, acc3);
-                acc3 = sycl::fma(fp8_lut[p3 >> 24], x3, acc3);
+            uint32_t kq = lane;
+            for (; kq + 16u < kq_end; kq += 32u) {
+                step_one(kq);
+                step_one(kq + 16u);
             }
-            const float s0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>()) * row_scales[r0 + 0u];
-            const float s1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>()) * row_scales[r0 + 1u];
-            const float s2 = sycl::reduce_over_group(sg, acc2, sycl::plus<float>()) * row_scales[r0 + 2u];
-            const float s3 = sycl::reduce_over_group(sg, acc3, sycl::plus<float>()) * row_scales[r0 + 3u];
-            if (lane == 0u) {
-                Y[r0 + 0u] = accumulate ? (Y[r0 + 0u] + s0) : s0;
-                Y[r0 + 1u] = accumulate ? (Y[r0 + 1u] + s1) : s1;
-                Y[r0 + 2u] = accumulate ? (Y[r0 + 2u] + s2) : s2;
-                Y[r0 + 3u] = accumulate ? (Y[r0 + 3u] + s3) : s3;
+            if (kq < kq_end) {
+                step_one(kq);
             }
-            return;
+        } else {
+            const uint32_t nr = all_rows ? (uint32_t) RPerSg : (N - r0);
+            for (uint32_t k = lane; k < K; k += 16u) {
+                const float xv = X[k];
+                for (uint32_t dr = 0; dr < nr; ++dr) {
+                    acc[dr] = sycl::fma(fast_fp8_e4m3_to_f32(W[(size_t) (r0 + dr) * K + k]), xv, acc[dr]);
+                }
+            }
         }
 
+        const uint32_t nr = all_rows ? (uint32_t) RPerSg : (N - r0);
         for (uint32_t dr = 0; dr < nr; ++dr) {
-            const uint8_t* row = W + (size_t) (r0 + dr) * K;
-            float a = 0.0f;
-            if (use_slm) {
-                for (uint32_t k = lane; k < K; k += 16u) a = sycl::fma(fp8_lut[row[k]], x_slm[k], a);
-            } else {
-                for (uint32_t k = lane; k < K; k += 16u) a = sycl::fma(fp8_lut[row[k]], X[k], a);
-            }
-            const float s = sycl::reduce_over_group(sg, a, sycl::plus<float>()) * row_scales[r0 + dr];
+            const float s = sycl::reduce_over_group(sg, acc[dr], sycl::plus<float>()) * row_scales[r0 + dr];
             if (lane == 0u) Y[r0 + dr] = accumulate ? (Y[r0 + dr] + s) : s;
         }
     }
@@ -862,15 +802,20 @@ inline void launch_fp8_row_n(sycl::queue& q, const uint8_t* W, const float* row_
                              uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) {
     constexpr size_t wg = 256u;
     if constexpr (NC == 1) {
-        const size_t n_groups4 = ((size_t) N + 3u) / 4u;
-        const size_t gs = (n_groups4 * 16u + wg - 1u) / wg * wg;
-        const size_t slm_x_n = (K <= 4096u) ? (size_t) K : 1u;
-        q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> fp8_lut(sycl::range<1>(256u), h);
-            sycl::local_accessor<float, 1> x_slm(sycl::range<1>(slm_x_n), h);
-            h.parallel_for(sycl::nd_range<1>(gs, wg),
-                           Fp8RowGemvT1_4RowKernel{W, row_scales, X, Y, N, K, acc ? 1 : 0, fp8_lut, x_slm});
-        });
+        if (N <= 4096u) {
+            const size_t gs = ((size_t) N * 16u + wg - 1u) / wg * wg;
+            q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(gs, wg),
+                               Fp8RowGemvT1FastKernel<1>{W, row_scales, X, Y, N, K, acc ? 1 : 0});
+            });
+        } else {
+            const size_t n_groups2 = ((size_t) N + 1u) / 2u;
+            const size_t gs = (n_groups2 * 16u + wg - 1u) / wg * wg;
+            q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(gs, wg),
+                               Fp8RowGemvT1FastKernel<2>{W, row_scales, X, Y, N, K, acc ? 1 : 0});
+            });
+        }
         return;
     }
     const size_t gs = ((size_t) N * 16u + wg - 1u) / wg * wg;
@@ -886,13 +831,18 @@ inline void launch_bf16_n(sycl::queue& q, const uint16_t* W, const float* X, flo
                           uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) {
     constexpr size_t wg = 256u;
     if constexpr (NC == 1) {
-        const size_t n_groups4 = ((size_t) N + 3u) / 4u;
-        const size_t gs = (n_groups4 * 16u + wg - 1u) / wg * wg;
-        const size_t slm_x_n = (K <= 4096u) ? (size_t) K : 1u;
-        q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<float, 1> x_slm(sycl::range<1>(slm_x_n), h);
-            h.parallel_for(sycl::nd_range<1>(gs, wg), Bf16GemvT1_4RowKernel{W, X, Y, N, K, acc ? 1 : 0, x_slm});
-        });
+        if (N <= 4096u) {
+            const size_t gs = ((size_t) N * 16u + wg - 1u) / wg * wg;
+            q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(gs, wg), Bf16GemvT1FastKernel<1>{W, X, Y, N, K, acc ? 1 : 0});
+            });
+        } else {
+            const size_t n_groups2 = ((size_t) N + 1u) / 2u;
+            const size_t gs = (n_groups2 * 16u + wg - 1u) / wg * wg;
+            q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(gs, wg), Bf16GemvT1FastKernel<2>{W, X, Y, N, K, acc ? 1 : 0});
+            });
+        }
         return;
     }
     const size_t gs = ((size_t) N * 16u + wg - 1u) / wg * wg;
@@ -1132,8 +1082,7 @@ struct XmxTrunkGemmKernel {
     int32_t accumulate;
     sycl::local_accessor<bf16_t, 1> slm_x;         // [WM * LDK]
     sycl::local_accessor<bf16_t, 1> slm_w;         // [KC * LDN]
-    sycl::local_accessor<uint16_t, 1> fp8_bf16;    // [256] when WeightKind == 0, else [1]
-    sycl::local_accessor<float, 1> slm_out;        // [NSG * 128] (4 KB)
+    sycl::local_accessor<float, 1> slm_out;        // [NSG * 128]
 
     void operator()(sycl::nd_item<1> it) const {
 #if ARCHI_DEVICE_NOT_INTEL
@@ -1142,7 +1091,6 @@ struct XmxTrunkGemmKernel {
         namespace mx = sycl::ext::oneapi::experimental::matrix;
         auto grp = it.get_group();
         auto sg = it.get_sub_group();
-        const uint32_t lid = (uint32_t) it.get_local_linear_id();
         const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();
 
@@ -1152,14 +1100,6 @@ struct XmxTrunkGemmKernel {
         const uint32_t tn = g % nN;
         const uint32_t bm = tm * WM;
         const uint32_t bn = tn * WN;
-
-        if constexpr (WeightKind == 0) {
-            for (uint32_t i = lid; i < 256u; i += WG) {
-                const float fv = ds4_fp4::fp8_e4m3_to_f32((uint8_t) i);
-                fp8_bf16[i] = (uint16_t) (sycl::bit_cast<uint32_t>(fv) >> 16);
-            }
-            sycl::group_barrier(grp);
-        }
 
         const uint32_t sg_m = sg_id / (uint32_t) NSG_N;
         const uint32_t sg_n = sg_id % (uint32_t) NSG_N;
@@ -1175,7 +1115,7 @@ struct XmxTrunkGemmKernel {
         const auto p_slm_w = slm_w.template get_multi_ptr<sycl::access::decorated::no>();
 
         for (uint32_t k0 = 0u; k0 < K; k0 += KC) {
-            // 1. Load & convert X[bm..bm+WM-1, k0..k0+63] -> slm_x[m * LDK + k] (16 lanes x 4 floats coalesced)
+            // 1. Load & convert X[bm..bm+WM-1, k0..k0+63] -> slm_x[m * LDK + k] (16 lanes x float4 coalesced)
             const uint32_t k_off = k0 + lane * 4u;
             const bool k_vec_ok = (k_off + 3u < K);
             for (uint32_t m = sg_id; m < WM; m += NSG) {
@@ -1183,10 +1123,18 @@ struct XmxTrunkGemmKernel {
                 bf16_t* dst = &slm_x[(size_t) m * LDK + lane * 4u];
                 if (gt < T && k_vec_ok) {
                     const float* gx = X + (size_t) gt * x_stride + k_off;
-                    dst[0] = dev_f32_to_bf16(gx[0]);
-                    dst[1] = dev_f32_to_bf16(gx[1]);
-                    dst[2] = dev_f32_to_bf16(gx[2]);
-                    dst[3] = dev_f32_to_bf16(gx[3]);
+                    if ((((uintptr_t) gx) & 15u) == 0u) {
+                        const sycl::float4 xv = *reinterpret_cast<const sycl::float4*>(gx);
+                        dst[0] = dev_f32_to_bf16(xv.x());
+                        dst[1] = dev_f32_to_bf16(xv.y());
+                        dst[2] = dev_f32_to_bf16(xv.z());
+                        dst[3] = dev_f32_to_bf16(xv.w());
+                    } else {
+                        dst[0] = dev_f32_to_bf16(gx[0]);
+                        dst[1] = dev_f32_to_bf16(gx[1]);
+                        dst[2] = dev_f32_to_bf16(gx[2]);
+                        dst[3] = dev_f32_to_bf16(gx[3]);
+                    }
                 } else if (gt < T) {
                     const float* gx = X + (size_t) gt * x_stride + k_off;
                     for (uint32_t cc = 0u; cc < 4u; ++cc) {
@@ -1198,7 +1146,7 @@ struct XmxTrunkGemmKernel {
                 }
             }
 
-            // 2. Load & transpose W[bn..bn+WN-1, k0..k0+63] -> slm_w[k * LDN + n]
+            // 2. Load & transpose W[bn..bn+WN-1, k0..k0+63] -> slm_w[k * LDN + n] (pure register ALU FP8->BF16!)
             for (uint32_t n = sg_id; n < WN; n += NSG) {
                 const uint32_t gn = bn + n;
                 const uint32_t kl = lane * 4u;
@@ -1207,14 +1155,15 @@ struct XmxTrunkGemmKernel {
                         const uint8_t* gw = static_cast<const uint8_t*>(W) + (size_t) gn * K + k_off;
                         if (k_vec_ok && (((uintptr_t) gw & 3u) == 0u)) {
                             const uint32_t p = *reinterpret_cast<const uint32_t*>(gw);
-                            slm_w[(size_t) (kl + 0u) * LDN + n] = sycl::bit_cast<bf16_t>(fp8_bf16[p & 0xFFu]);
-                            slm_w[(size_t) (kl + 1u) * LDN + n] = sycl::bit_cast<bf16_t>(fp8_bf16[(p >> 8) & 0xFFu]);
-                            slm_w[(size_t) (kl + 2u) * LDN + n] = sycl::bit_cast<bf16_t>(fp8_bf16[(p >> 16) & 0xFFu]);
-                            slm_w[(size_t) (kl + 3u) * LDN + n] = sycl::bit_cast<bf16_t>(fp8_bf16[p >> 24]);
+                            slm_w[(size_t) (kl + 0u) * LDN + n] = fast_fp8_e4m3_to_bf16(p & 0xFFu);
+                            slm_w[(size_t) (kl + 1u) * LDN + n] = fast_fp8_e4m3_to_bf16((p >> 8) & 0xFFu);
+                            slm_w[(size_t) (kl + 2u) * LDN + n] = fast_fp8_e4m3_to_bf16((p >> 16) & 0xFFu);
+                            slm_w[(size_t) (kl + 3u) * LDN + n] = fast_fp8_e4m3_to_bf16(p >> 24);
                         } else {
                             for (uint32_t cc = 0u; cc < 4u; ++cc) {
-                                const uint16_t b = (k_off + cc < K) ? fp8_bf16[gw[cc]] : (uint16_t) 0u;
-                                slm_w[(size_t) (kl + cc) * LDN + n] = sycl::bit_cast<bf16_t>(b);
+                                slm_w[(size_t) (kl + cc) * LDN + n] =
+                                    (k_off + cc < K) ? fast_fp8_e4m3_to_bf16(gw[cc])
+                                                     : sycl::bit_cast<bf16_t>((uint16_t) 0u);
                             }
                         }
                     } else {
@@ -1308,10 +1257,9 @@ inline void launch_xmx_trunk_gemm_t(sycl::queue& q, const void* W, const float* 
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<typename Kn::bf16_t, 1> slm_x(sycl::range<1>((size_t) WM * Kn::LDK), h);
         sycl::local_accessor<typename Kn::bf16_t, 1> slm_w(sycl::range<1>((size_t) Kn::KC * Kn::LDN), h);
-        sycl::local_accessor<uint16_t, 1> fp8_bf16(sycl::range<1>(WeightKind == 0 ? 256u : 1u), h);
         sycl::local_accessor<float, 1> slm_out(sycl::range<1>((size_t) Kn::NSG * 128u), h);
         h.parallel_for(sycl::nd_range<1>(nM * nN * Kn::WG, Kn::WG),
-                       Kn{W, row_scales, X, Y, T, N, K, xs, ys, acc ? 1 : 0, slm_x, slm_w, fp8_bf16, slm_out});
+                       Kn{W, row_scales, X, Y, T, N, K, xs, ys, acc ? 1 : 0, slm_x, slm_w, slm_out});
     });
 }
 

@@ -771,6 +771,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-think-frac") cfg.max_think_frac = (float) std::max(0.0, std::min(1.0, std::atof(need(i, "--max-think-frac").c_str())));
         else if (a == "--no-turn-checkpoint") cfg.enable_turn_checkpoint = false;
         else if (a == "--no-graph") cfg.use_graph = false;
+        else if (a == "--profile-stages") cfg.profile_stages = true;
         else if (a == "--pack-cache") cfg.pack_cache_path = need(i, "--pack-cache");
         else if (a == "--lang-guard") {
             const std::string lg = need(i, "--lang-guard");
@@ -899,6 +900,32 @@ int main(int argc, char** argv) {
             "L1_hits=%llu Cold_hits=%llu (l1_hit_rate=%.4f)\n",
             st.prompt_tokens, st.prefill_ms, pp_ts, st.generated_tokens, st.decode_ms, dec_ts,
             (unsigned long long) st.l1_hits, (unsigned long long) st.cpu_cold_hits, l1_hr);
+        if (cfg.profile_stages) {
+            const auto& spf = eng.stage_profile();
+            const double p_den = spf.prefill_calls ? 1.0 : 1.0;
+            const double d_den = spf.decode_calls ? (double) spf.decode_calls : 1.0;
+            const double pf_tot = spf.pf_embd_ms + spf.pf_router_ms + spf.pf_gdp_ms + spf.pf_dsa_ms +
+                                  spf.pf_dense_ms + spf.pf_shared_ms + spf.pf_l1_ms + spf.pf_cold_ms +
+                                  spf.pf_tail_ms + spf.pf_cvec_ms + spf.pf_head_ms;
+            const double dc_tot = spf.dc_embd_ms + spf.dc_router_ms + spf.dc_gdp_ms + spf.dc_dsa_ms +
+                                  spf.dc_dense_ms + spf.dc_shared_ms + spf.dc_l1_ms + spf.dc_cold_ms +
+                                  spf.dc_tail_ms + spf.dc_cvec_ms + spf.dc_head_ms;
+            (void) p_den;
+            std::fprintf(stderr,
+                "[m5-profile PREFILL] calls=%llu toks=%llu total=%.1f ms | embd=%.1f router=%.1f gdp=%.1f "
+                "dsa=%.1f dense=%.1f shared=%.1f l1=%.1f cold=%.1f tail=%.1f cvec=%.1f head=%.1f\n",
+                (unsigned long long) spf.prefill_calls, (unsigned long long) spf.prefill_tokens, pf_tot,
+                spf.pf_embd_ms, spf.pf_router_ms, spf.pf_gdp_ms, spf.pf_dsa_ms, spf.pf_dense_ms,
+                spf.pf_shared_ms, spf.pf_l1_ms, spf.pf_cold_ms, spf.pf_tail_ms, spf.pf_cvec_ms, spf.pf_head_ms);
+            std::fprintf(stderr,
+                "[m5-profile DECODE ] steps=%llu avg=%.2f ms/tok | embd=%.2f router=%.2f gdp=%.2f "
+                "dsa=%.2f dense=%.2f shared+l1=%.2f cold=%.2f tail=%.2f cvec=%.2f head=%.2f\n",
+                (unsigned long long) spf.decode_calls, dc_tot / d_den,
+                spf.dc_embd_ms / d_den, spf.dc_router_ms / d_den, spf.dc_gdp_ms / d_den,
+                spf.dc_dsa_ms / d_den, spf.dc_dense_ms / d_den,
+                (spf.dc_shared_ms + spf.dc_l1_ms) / d_den, spf.dc_cold_ms / d_den,
+                spf.dc_tail_ms / d_den, spf.dc_cvec_ms / d_den, spf.dc_head_ms / d_den);
+        }
         if (!out_json_path.empty()) {
             std::ofstream jf(out_json_path);
             jf << "{\n"
