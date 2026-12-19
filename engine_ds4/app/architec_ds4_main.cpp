@@ -1181,6 +1181,107 @@ int run_sycl_selftest() {
                          mc.max_abs, max_ortho, max_stream_diff);
         }
 
+        // Test 20: Phase XT-7B Tree Attention (T1 2+2+1) + logical-pos SWA-128 left-boundary + De-RoPE + SWA Compact 0-ULP
+        {
+            using namespace archi_own::ds4_tree;
+            const uint32_t n_head = 64u, rope_dim = 64u, swa_win = 128u;
+            const int32_t pos0 = 131;  // crosses SWA-128 boundary (pos0+3 - 128 = 6 > 0)!
+            const Ds4TreeMeta t1 = make_canonical_t1_meta();  // parents: [-1, 0, 0, 1, 2, 3], W=6
+            std::vector<double> inv_d;
+            archi_own::ds4_math::rope_build_inv_freq(rope_dim, 160000.0f, false, 1.0f, 0.0f, 32.0f, 1.0f, inv_d);
+            std::vector<float> inv_f(inv_d.begin(), inv_d.end());
+
+            // Pre-populate SWA ring for positions [0..pos0-1]
+            std::vector<float> ring_h((size_t) kSwaRingCap * 512u, 0.0f);
+            for (int32_t p = 0; p < pos0; ++p) {
+                const uint32_t sl = (uint32_t) (p % (int32_t) kSwaRingCap);
+                for (uint32_t d = 0u; d < 512u; ++d) {
+                    ring_h[(size_t) sl * 512u + d] = std::sin((float) (p * 13 + (int32_t) d) * 0.017f) * 0.25f;
+                }
+            }
+            // Build 6 distinct window Q/K vectors (nodes 0..5); branch 2 (n2 -> n4) has completely different values from branch 1 (n1 -> n3 -> n5)!
+            std::vector<float> q_raw(6u * n_head * 512u), k_raw(6u * 512u), sinks_h(n_head, 0.15f);
+            for (size_t i = 0; i < q_raw.size(); ++i) q_raw[i] = std::cos((float) i * 0.007f) * 0.2f;
+            for (uint32_t w = 0u; w < 6u; ++w) {
+                for (uint32_t d = 0u; d < 512u; ++d) {
+                    k_raw[(size_t) w * 512u + d] = std::sin((float) ((w + 1u) * 37u + d) * 0.031f) * 0.35f;
+                }
+            }
+
+            SwaRingBuffer ring_tree{}, ring_seq{};
+            ring_tree.alloc(q, kSwaRingCap);
+            ring_seq.alloc(q, kSwaRingCap);
+            q.memcpy(ring_tree.data, ring_h.data(), ring_h.size() * sizeof(float));
+            q.memcpy(ring_seq.data, ring_h.data(), ring_h.size() * sizeof(float));
+
+            float* d_inv = sycl::malloc_device<float>(inv_f.size(), q);
+            float* d_sinks = sycl::malloc_device<float>(n_head, q);
+            float* d_q_tree = sycl::malloc_device<float>(q_raw.size(), q);
+            float* d_k_tree = sycl::malloc_device<float>(k_raw.size(), q);
+            float* d_o_tree = sycl::malloc_device<float>(q_raw.size(), q);
+            float* d_q_seq = sycl::malloc_device<float>((size_t) n_head * 512u, q);
+            float* d_k_seq = sycl::malloc_device<float>(512u, q);
+            float* d_o_seq = sycl::malloc_device<float>((size_t) n_head * 512u, q);
+            q.memcpy(d_inv, inv_f.data(), inv_f.size() * sizeof(float));
+            q.memcpy(d_sinks, sinks_h.data(), n_head * sizeof(float));
+            q.memcpy(d_q_tree, q_raw.data(), q_raw.size() * sizeof(float));
+            q.memcpy(d_k_tree, k_raw.data(), k_raw.size() * sizeof(float));
+
+            Ds4ExplicitPos epos{};
+            epos.active = 1u;
+            for (uint32_t w = 0u; w < 6u; ++w) epos.pos[w] = pos0 + (int32_t) t1.pos_off[w];
+            launch_tail_rope(q, d_q_tree, d_inv, 6u, n_head, 512u, rope_dim, pos0, 1, false, epos);
+            launch_tail_rope(q, d_k_tree, d_inv, 6u, 1u, 512u, rope_dim, pos0, 1, false, epos);
+            launch_csa2_gqa_attn_derope(q, d_q_tree, ring_tree, d_k_tree, nullptr, nullptr, nullptr,
+                                        d_sinks, d_inv, d_o_tree, 6u, n_head, swa_win, 0u, rope_dim,
+                                        pos0, false, false, 0, t1);
+            launch_swa_ring_commit(q, d_k_tree, ring_tree, 6u, pos0);
+
+            // Verify second branch path [0, 2, 4] bit-identically against sequential T=1 execution!
+            const uint32_t path_b2[3] = {0u, 2u, 4u};
+            std::vector<float> o_tree_h(q_raw.size()), o_seq_h((size_t) n_head * 512u);
+            q.memcpy(o_tree_h.data(), d_o_tree, o_tree_h.size() * sizeof(float)).wait();
+            bool all_0ulp = true;
+            for (uint32_t d = 0u; d < 3u; ++d) {
+                const uint32_t w = path_b2[d];
+                const int32_t p = pos0 + (int32_t) d;
+                q.memcpy(d_q_seq, q_raw.data() + (size_t) w * n_head * 512u, (size_t) n_head * 512u * sizeof(float));
+                q.memcpy(d_k_seq, k_raw.data() + (size_t) w * 512u, 512u * sizeof(float));
+                launch_tail_rope(q, d_q_seq, d_inv, 1u, n_head, 512u, rope_dim, p, 1, false);
+                launch_tail_rope(q, d_k_seq, d_inv, 1u, 1u, 512u, rope_dim, p, 1, false);
+                launch_csa2_gqa_attn_derope(q, d_q_seq, ring_seq, d_k_seq, nullptr, nullptr, nullptr,
+                                            d_sinks, d_inv, d_o_seq, 1u, n_head, swa_win, 0u, rope_dim,
+                                            p, false, false, 0);
+                launch_swa_ring_commit(q, d_k_seq, ring_seq, 1u, p);
+                q.memcpy(o_seq_h.data(), d_o_seq, o_seq_h.size() * sizeof(float)).wait();
+                if (std::memcmp(o_tree_h.data() + (size_t) w * n_head * 512u, o_seq_h.data(), o_seq_h.size() * sizeof(float)) != 0) {
+                    all_0ulp = false;
+                }
+            }
+            // Verify SwaRingCompactTreeKernel makes ring_tree match ring_seq on slots [pos0, pos0+1, pos0+2] 0-ULP!
+            launch_swa_ring_compact_tree(q, &ring_tree, 1u, path_b2, 3u, pos0);
+            std::vector<float> rt_after((size_t) kSwaRingCap * 512u), rs_after((size_t) kSwaRingCap * 512u);
+            q.memcpy(rt_after.data(), ring_tree.data, rt_after.size() * sizeof(float));
+            q.memcpy(rs_after.data(), ring_seq.data, rs_after.size() * sizeof(float)).wait();
+            bool ring_0ulp = true;
+            for (uint32_t d = 0u; d < 3u; ++d) {
+                const uint32_t sl = (uint32_t) ((pos0 + (int32_t) d) % (int32_t) kSwaRingCap);
+                if (std::memcmp(rt_after.data() + (size_t) sl * 512u, rs_after.data() + (size_t) sl * 512u, 512u * sizeof(float)) != 0) {
+                    ring_0ulp = false;
+                }
+            }
+            ring_tree.free(q); ring_seq.free(q);
+            sycl::free(d_inv, q); sycl::free(d_sinks, q);
+            sycl::free(d_q_tree, q); sycl::free(d_k_tree, q); sycl::free(d_o_tree, q);
+            sycl::free(d_q_seq, q); sycl::free(d_k_seq, q); sycl::free(d_o_seq, q);
+            if (!all_0ulp || !ring_0ulp) {
+                std::fprintf(stderr, "FAIL: XT-7B Tree Attention/De-RoPE/SWA-Compact 0-ULP failed (attn=%d ring=%d)\n",
+                             all_0ulp ? 1 : 0, ring_0ulp ? 1 : 0);
+                return 1;
+            }
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Phase XT-7B Tree Attention + Logical SWA-128 Boundary + De-RoPE + SWA Compact (0-ULP BIT-EXACT)\n");
+        }
+
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
@@ -1244,6 +1345,12 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"dspark_p_min\": " << br.dspark_p_min << ",\n"
       << "  \"dspark_p_min_decay\": " << br.dspark_p_min_decay << ",\n"
       << "  \"dspark_draft_temp_scale\": " << br.dspark_draft_temp_scale << ",\n"
+      << "  \"dspark_tree_mode\": \"" << br.dspark_tree_mode << "\",\n"
+      << "  \"tree_t0_rounds\": " << br.tree_t0_rounds << ",\n"
+      << "  \"tree_t1_rounds\": " << br.tree_t1_rounds << ",\n"
+      << "  \"tree_t2_rounds\": " << br.tree_t2_rounds << ",\n"
+      << "  \"tree_second_branch_rescues\": " << br.tree_second_branch_rescues << ",\n"
+      << "  \"tree_total_nodes\": " << br.tree_total_nodes << ",\n"
       << "  \"l1_promote_margin\": " << eng.config().l1_promote_margin << ",\n"
       << "  \"l1_max_promotes_per_round\": " << eng.config().l1_max_promotes_per_round << ",\n"
       << "  \"l1_max_promotes_per_layer\": " << eng.config().l1_max_promotes_per_layer << ",\n"
@@ -1434,6 +1541,8 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             float cmass = ecfg.expert_cum_mass;
             uint32_t astart = ecfg.expert_adapt_start_layer;
             uint32_t emin = ecfg.expert_min_used;
+            auto tmode = ecfg.dspark_tree_mode;
+            auto tthr = ecfg.dspark_tree_thr;
             std::istringstream iss(line.substr(8));
             std::string tok;
             while (iss >> tok) {
@@ -1453,12 +1562,21 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "cum_mass") cmass = (float) std::atof(v.c_str());
                 else if (k == "adapt_start") astart = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
                 else if (k == "min_used") emin = (uint32_t) (std::max)(1, std::atoi(v.c_str()));
+                else if (k == "tree_mode") tmode = archi_own::ds4_tree::parse_tree_mode(v);
+                else if (k == "tree_conf_hi") tthr.conf_linear_hi = (float) std::atof(v.c_str());
+                else if (k == "tree_conf_d1") tthr.conf_depth1_hi = (float) std::atof(v.c_str());
+                else if (k == "tree_conf_lo") tthr.conf_branch_lo = (float) std::atof(v.c_str());
+                else if (k == "tree_top2_trig") tthr.top2_trigger_prob = (float) std::atof(v.c_str());
+                else if (k == "tree_branch_min") tthr.p_branch_min = (float) std::atof(v.c_str());
+                else if (k == "tree_extend_min") tthr.p_extend_min = (float) std::atof(v.c_str());
             }
             eng.set_runtime_turbo_options(dyn_l1, phits, pl3, eused, cmass, astart, emin,
                                           pmargin, pmax_rnd, pcooldown, dt_scale, pmax_lay);
-            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u\n",
+            eng.set_dspark_tree_mode(tmode);
+            eng.set_dspark_tree_thresholds(tthr);
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s\n",
                         dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pmax_lay, pcooldown, dt_scale,
-                        eused, cmass, astart, emin);
+                        eused, cmass, astart, emin, archi_own::ds4_tree::tree_mode_name(tmode));
             std::fflush(stdout);
             continue;
         }
@@ -1521,6 +1639,12 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                     br.dspark_p_min = br.dspark_enabled ? ecfg.dspark_p_min : 0.0f;
                     br.dspark_p_min_decay = br.dspark_enabled ? ecfg.dspark_p_min_decay : 1.0f;
                     br.dspark_draft_temp_scale = br.dspark_enabled ? ecfg.dspark_draft_temp_scale : 1.0f;
+                    br.dspark_tree_mode = archi_own::ds4_tree::tree_mode_name(ecfg.dspark_tree_mode);
+                    br.tree_t0_rounds = sres.tree_t0_rounds;
+                    br.tree_t1_rounds = sres.tree_t1_rounds;
+                    br.tree_t2_rounds = sres.tree_t2_rounds;
+                    br.tree_second_branch_rescues = sres.tree_second_branch_rescues;
+                    br.tree_total_nodes = sres.tree_total_nodes;
                     br.prefill_ms = sres.prompt_ms;
                     br.prefill_tok_s = (sres.prompt_ms > 0.0) ? ((double) sres.prompt_tokens * 1000.0 / sres.prompt_ms) : 0.0;
                     const uint32_t ts = (sres.generated > 1) ? (uint32_t) (sres.generated - 1) : 1u;
@@ -1582,14 +1706,16 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 write_bench_json(f, br, eng);
             }
             const double rnds = (br.dspark_rounds > 0u) ? (double) br.dspark_rounds : 1.0;
-            std::printf("OK bench_run tok_s=%.3f l1=%llu l2=%llu l3=%llu prom=%llu f128=%.3f f128_l1=%.2f tail=%.3f tail_l1=%.2f mt=%.3f draft_ms_r=%.2f gpu_lay=%.1f l2gpu=%.1f l3nvme=%.1f l3sub=%.1f\n",
+            std::printf("OK bench_run tok_s=%.3f l1=%llu l2=%llu l3=%llu prom=%llu f128=%.3f f128_l1=%.2f tail=%.3f tail_l1=%.2f mt=%.3f draft_ms_r=%.2f gpu_lay=%.1f l2gpu=%.1f l3nvme=%.1f l3sub=%.1f t0=%llu t1=%llu t2=%llu res2=%llu\n",
                         br.decode_tok_s,
                         (unsigned long long) br.l1_hits, (unsigned long long) br.l2_hits, (unsigned long long) br.l3_hits,
                         (unsigned long long) br.l1_promotions,
                         br.first_128_tok_s, br.first_128_l1_pct, br.steady_tail_tok_s, br.steady_tail_l1_pct,
                         br.dspark_mean_tok_per_round, br.dspark_draft_ms / rnds,
                         br.prof_gpu_layer_ms / rnds, br.prof_l2_gpu_ms / rnds,
-                        br.prof_l3_nvme_wait_ms / rnds, br.prof_l3_submit_ms / rnds);
+                        br.prof_l3_nvme_wait_ms / rnds, br.prof_l3_submit_ms / rnds,
+                        (unsigned long long) br.tree_t0_rounds, (unsigned long long) br.tree_t1_rounds,
+                        (unsigned long long) br.tree_t2_rounds, (unsigned long long) br.tree_second_branch_rescues);
             std::fflush(stdout);
             continue;
         }
@@ -1813,6 +1939,13 @@ int main(int argc, char** argv) {
         else if (a == "--dspark-p-min") cfg.dspark_p_min = (float) std::atof(need("--dspark-p-min").c_str());
         else if (a == "--dspark-p-min-decay") cfg.dspark_p_min_decay = (float) std::atof(need("--dspark-p-min-decay").c_str());
         else if (a == "--dspark-draft-temp-scale") cfg.dspark_draft_temp_scale = (float) std::atof(need("--dspark-draft-temp-scale").c_str());
+        else if (a == "--dspark-tree-mode") cfg.dspark_tree_mode = archi_own::ds4_tree::parse_tree_mode(need("--dspark-tree-mode"));
+        else if (a == "--dspark-tree-conf-hi") cfg.dspark_tree_thr.conf_linear_hi = (float) std::atof(need("--dspark-tree-conf-hi").c_str());
+        else if (a == "--dspark-tree-conf-d1") cfg.dspark_tree_thr.conf_depth1_hi = (float) std::atof(need("--dspark-tree-conf-d1").c_str());
+        else if (a == "--dspark-tree-conf-lo") cfg.dspark_tree_thr.conf_branch_lo = (float) std::atof(need("--dspark-tree-conf-lo").c_str());
+        else if (a == "--dspark-tree-top2-trig") cfg.dspark_tree_thr.top2_trigger_prob = (float) std::atof(need("--dspark-tree-top2-trig").c_str());
+        else if (a == "--dspark-tree-branch-min") cfg.dspark_tree_thr.p_branch_min = (float) std::atof(need("--dspark-tree-branch-min").c_str());
+        else if (a == "--dspark-tree-extend-min") cfg.dspark_tree_thr.p_extend_min = (float) std::atof(need("--dspark-tree-extend-min").c_str());
         else if (a == "--no-dspark") force_no_dspark = true;
         else if (a == "--image-token-id") image_token_id = std::atoi(need("--image-token-id").c_str());
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need("--l1-slots").c_str());
@@ -2349,6 +2482,12 @@ int main(int argc, char** argv) {
                 br.dspark_p_min = br.dspark_enabled ? cfg.dspark_p_min : 0.0f;
                 br.dspark_p_min_decay = br.dspark_enabled ? cfg.dspark_p_min_decay : 1.0f;
                 br.dspark_draft_temp_scale = br.dspark_enabled ? cfg.dspark_draft_temp_scale : 1.0f;
+                br.dspark_tree_mode = archi_own::ds4_tree::tree_mode_name(cfg.dspark_tree_mode);
+                br.tree_t0_rounds = sres.tree_t0_rounds;
+                br.tree_t1_rounds = sres.tree_t1_rounds;
+                br.tree_t2_rounds = sres.tree_t2_rounds;
+                br.tree_second_branch_rescues = sres.tree_second_branch_rescues;
+                br.tree_total_nodes = sres.tree_total_nodes;
                 br.prefill_ms = sres.prompt_ms;
                 br.prefill_tok_s = (sres.prompt_ms > 0.0) ? ((double) sres.prompt_tokens * 1000.0 / sres.prompt_ms) : 0.0;
                 const uint32_t timed_s = (sres.generated > 1) ? (uint32_t) (sres.generated - 1) : 1u;

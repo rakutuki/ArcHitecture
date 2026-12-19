@@ -16,6 +16,7 @@
 
 #include "fp4_e2m1_common_b70.hpp"
 #include "csa2_kv_fp4_b70.hpp"
+#include "../memory/ds4_tree_spec.hpp"
 
 namespace archi_own::ds4_sycl {
 
@@ -44,6 +45,7 @@ struct IndexerScoreAllKernel {
     uint32_t score_stride;       // >= max_n_vis
     int32_t pos0;
     int32_t compress_ratio;      // 2 (L02/08/14) or 1 (L20)
+    archi_own::ds4_tree::Ds4TreeKvVis kv_vis{};
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<2> it) const {
@@ -53,8 +55,14 @@ struct IndexerScoreAllKernel {
         const uint32_t j = (uint32_t) (it.get_global_id(1) / 16u);
         if (t >= T) return;
 
-        const int32_t n_vis = (pos0 + (int32_t) t + 1) / compress_ratio;
-        if ((int32_t) j >= n_vis) {
+        bool visible = false;
+        if (kv_vis.active != 0u) {
+            visible = archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, (int32_t) j);
+        } else {
+            const int32_t n_vis = (pos0 + (int32_t) t + 1) / compress_ratio;
+            visible = ((int32_t) j < n_vis);
+        }
+        if (!visible) {
             if (j < score_stride && lane == 0u) {
                 out_scores[(size_t) t * score_stride + j] = -1e30f;
             }
@@ -112,6 +120,7 @@ struct IndexerScoreCandidatesKernel {
     uint32_t block_size;         // 8
     int32_t pos0;
     int32_t compress_ratio;
+    archi_own::ds4_tree::Ds4TreeKvVis kv_vis{};
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<2> it) const {
@@ -125,10 +134,16 @@ struct IndexerScoreCandidatesKernel {
         const uint32_t bi = m / block_size;
         const uint32_t bo = m % block_size;
         const int32_t blk = cand_blocks[(size_t) t * cand_stride + bi];
-        const int32_t n_vis = (pos0 + (int32_t) t + 1) / compress_ratio;
         const int32_t j = (blk >= 0) ? (blk * (int32_t) block_size + (int32_t) bo) : -1;
 
-        if (j < 0 || j >= n_vis) {
+        bool visible = false;
+        if (kv_vis.active != 0u) {
+            visible = archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, j);
+        } else {
+            const int32_t n_vis = (pos0 + (int32_t) t + 1) / compress_ratio;
+            visible = (j >= 0 && j < n_vis);
+        }
+        if (!visible) {
             if (lane == 0u) {
                 out_scores[(size_t) t * max_cands + m] = -1e30f;
                 out_entry_ids[(size_t) t * max_cands + m] = -1;
@@ -180,13 +195,16 @@ struct IndexerBlockMaxKernel {
     uint32_t block_size;         // 8
     int32_t pos0;
     int32_t compress_ratio;      // 1 for L20
+    archi_own::ds4_tree::Ds4TreeKvVis kv_vis{};
 
     void operator()(sycl::nd_item<2> it) const {
         const uint32_t t = (uint32_t) it.get_global_id(0);
         const uint32_t b = (uint32_t) it.get_global_id(1);
         if (t >= T || b >= blk_stride) return;
 
-        const int32_t n_vis = (pos0 + (int32_t) t + 1) / compress_ratio;
+        const int32_t n_vis = (kv_vis.active != 0u)
+                                  ? (archi_own::ds4_tree::tree_kv_max_visible_entry(kv_vis, t) + 1)
+                                  : ((pos0 + (int32_t) t + 1) / compress_ratio);
         const int32_t n_blocks = (n_vis > 0) ? ((n_vis + (int32_t) block_size - 1) / (int32_t) block_size) : 0;
         if ((int32_t) b >= n_blocks) {
             blk_scores[(size_t) t * blk_stride + b] = -1e30f;
@@ -197,6 +215,7 @@ struct IndexerBlockMaxKernel {
         const float* row = entry_scores + (size_t) t * score_stride;
         float mx = -1e30f;
         for (int32_t j = j0; j < j1; ++j) {
+            if (kv_vis.active != 0u && !archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, j)) continue;
             const float s = row[j];
             if (s > mx) mx = s;
         }
@@ -221,6 +240,7 @@ struct IndexerGatherBlockScoresKernel {
     uint32_t block_size;
     int32_t pos0;
     int32_t compress_ratio;
+    archi_own::ds4_tree::Ds4TreeKvVis kv_vis{};
 
     void operator()(sycl::nd_item<2> it) const {
         const uint32_t t = (uint32_t) it.get_global_id(0);
@@ -231,9 +251,15 @@ struct IndexerGatherBlockScoresKernel {
         const uint32_t bi = m / block_size;
         const uint32_t bo = m % block_size;
         const int32_t blk = cand_blocks[(size_t) t * K_blk + bi];
-        const int32_t n_vis = (pos0 + (int32_t) t + 1) / compress_ratio;
         const int32_t j = (blk >= 0) ? (blk * (int32_t) block_size + (int32_t) bo) : -1;
-        if (j < 0 || j >= n_vis) {
+        bool visible = false;
+        if (kv_vis.active != 0u) {
+            visible = archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, j);
+        } else {
+            const int32_t n_vis = (pos0 + (int32_t) t + 1) / compress_ratio;
+            visible = (j >= 0 && j < n_vis);
+        }
+        if (!visible) {
             out_scores[(size_t) t * max_cands + m] = -1e30f;
             out_entry_ids[(size_t) t * max_cands + m] = -1;
         } else {
@@ -262,6 +288,7 @@ struct RadixTopKGpuKernel {
     uint32_t block_size;
     uint32_t fixed_n;
     int32_t sort_asc;                        // 1 = sort output IDs ascending via in-SLM Bitonic sort (K <= 2048, power of 2)
+    archi_own::ds4_tree::Ds4TreeKvVis kv_vis{};  // Phase XT-7B: when active && count_mode==1, filters identity entries by tree visibility
     sycl::local_accessor<uint32_t, 1> hist;  // [2048] (8 KB; reused as Bitonic sort buffer after Emit!)
     sycl::local_accessor<uint32_t, 1> meta;  // [16]: [0]=b1,[1]=rem1,[2]=b2,[3]=rem2,[4]=thresh,[5]=gt_cnt,[6]=eq_rem,[7]=valid_cnt,[8]=write_pos
 
@@ -273,12 +300,19 @@ struct RadixTopKGpuKernel {
         const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
         auto grp = it.get_group();
 
+        const bool filter_tree_id = (kv_vis.active != 0u && count_mode == 1 && in_ids == nullptr);
         uint32_t N = fixed_n;
         if (count_mode == 1) {
-            const int32_t nv = (pos0 + (int32_t) t + 1) / compress_ratio;
-            N = (nv > 0) ? (uint32_t) nv : 0u;
+            if (kv_vis.active != 0u) {
+                N = kv_vis.base_ent + kv_vis.n_tmp;
+            } else {
+                const int32_t nv = (pos0 + (int32_t) t + 1) / compress_ratio;
+                N = (nv > 0) ? (uint32_t) nv : 0u;
+            }
         } else if (count_mode == 2) {
-            const int32_t nv = (pos0 + (int32_t) t + 1) / compress_ratio;
+            const int32_t nv = (kv_vis.active != 0u)
+                                   ? (archi_own::ds4_tree::tree_kv_max_visible_entry(kv_vis, t) + 1)
+                                   : ((pos0 + (int32_t) t + 1) / compress_ratio);
             N = (nv > 0) ? (uint32_t) ((nv + (int32_t) block_size - 1) / (int32_t) block_size) : 0u;
         }
         if (N > in_stride) N = in_stride;
@@ -289,13 +323,32 @@ struct RadixTopKGpuKernel {
 
         // Fast path: if all items fit without pruning (N <= K and no invalid filter needed).
         if (row_id == nullptr && N <= K) {
-            for (uint32_t i = lid; i < N; i += lsz) dst[i] = (int32_t) i;
-            for (uint32_t i = N + lid; i < K; i += lsz) dst[i] = -1;
-            if (lid == 0u) out_counts[t] = (int32_t) N;
+            if (!filter_tree_id) {
+                for (uint32_t i = lid; i < N; i += lsz) dst[i] = (int32_t) i;
+                for (uint32_t i = N + lid; i < K; i += lsz) dst[i] = -1;
+                if (lid == 0u) out_counts[t] = (int32_t) N;
+                return;
+            }
+            // Tree fast path: emit [0..base_ent-1] in parallel, then visible temporary slots in ascending order.
+            const uint32_t be = (kv_vis.base_ent < N) ? kv_vis.base_ent : N;
+            for (uint32_t i = lid; i < be; i += lsz) dst[i] = (int32_t) i;
+            if (lid == 0u) {
+                uint32_t wp = be;
+                for (uint32_t k = 0u; k < kv_vis.n_tmp && (be + k) < N; ++k) {
+                    if (t < archi_own::ds4_tree::kMaxTreeNodes && ((kv_vis.node_tmp_mask[t] >> k) & 1u) != 0u) {
+                        if (wp < K) dst[wp++] = (int32_t) (be + k);
+                    }
+                }
+                meta[0] = wp;
+                out_counts[t] = (int32_t) wp;
+            }
+            sycl::group_barrier(grp);
+            const uint32_t wp_tot = meta[0];
+            for (uint32_t i = wp_tot + lid; i < K; i += lsz) dst[i] = -1;
             return;
         }
 
-        // Count valid items (skip id < 0 when in_ids != nullptr).
+        // Count valid items (skip id < 0 when in_ids != nullptr, or invisible tree entries when filter_tree_id).
         if (lid < 16u) meta[lid] = 0u;
         for (uint32_t b = lid; b < 2048u; b += lsz) hist[b] = 0u;
         sycl::group_barrier(grp);
@@ -304,6 +357,7 @@ struct RadixTopKGpuKernel {
         uint32_t local_valid = 0u;
         for (uint32_t i = lid; i < N; i += lsz) {
             if (row_id != nullptr && row_id[i] < 0) continue;
+            if (filter_tree_id && !archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, (int32_t) i)) continue;
             ++local_valid;
             const uint32_t u = f32_to_sortable_u32(row_s[i]);
             sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
@@ -325,6 +379,7 @@ struct RadixTopKGpuKernel {
             if (lid == 0u) {
                 uint32_t wp = 0u;
                 for (uint32_t i = 0u; i < N; ++i) {
+                    if (filter_tree_id && !archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, (int32_t) i)) continue;
                     const int32_t id = (row_id != nullptr) ? row_id[i] : (int32_t) i;
                     if (id >= 0) dst[wp++] = id;
                 }
@@ -359,6 +414,7 @@ struct RadixTopKGpuKernel {
 
         for (uint32_t i = lid; i < N; i += lsz) {
             if (row_id != nullptr && row_id[i] < 0) continue;
+            if (filter_tree_id && !archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, (int32_t) i)) continue;
             const uint32_t u = f32_to_sortable_u32(row_s[i]);
             if ((u >> 21) == b1) {
                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
@@ -394,6 +450,7 @@ struct RadixTopKGpuKernel {
 
         for (uint32_t i = lid; i < N; i += lsz) {
             if (row_id != nullptr && row_id[i] < 0) continue;
+            if (filter_tree_id && !archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, (int32_t) i)) continue;
             const uint32_t u = f32_to_sortable_u32(row_s[i]);
             if ((u >> 10) == prefix22) {
                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
@@ -431,6 +488,7 @@ struct RadixTopKGpuKernel {
 
         // ---- Emit pass 1: all elements strictly > thresh in parallel ----
         for (uint32_t i = lid; i < N; i += lsz) {
+            if (filter_tree_id && !archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, (int32_t) i)) continue;
             const int32_t id = (row_id != nullptr) ? row_id[i] : (int32_t) i;
             if (id < 0) continue;
             const uint32_t u = f32_to_sortable_u32(row_s[i]);
@@ -449,6 +507,7 @@ struct RadixTopKGpuKernel {
             uint32_t wp = gt_cnt;
             uint32_t taken = 0u;
             for (uint32_t i = 0u; i < N && taken < eq_need; ++i) {
+                if (filter_tree_id && !archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, (int32_t) i)) continue;
                 const int32_t id = (row_id != nullptr) ? row_id[i] : (int32_t) i;
                 if (id < 0) continue;
                 const uint32_t u = f32_to_sortable_u32(row_s[i]);
@@ -501,7 +560,8 @@ struct RadixTopKGpuKernel {
 inline void launch_indexer_score_all(sycl::queue& q, const float* iq, const float* iw,
                                      const Csa2SourceKvCache& cache, float* out_scores,
                                      uint32_t T, uint32_t H_idx, uint32_t score_stride,
-                                     int32_t pos0, int32_t compress_ratio) {
+                                     int32_t pos0, int32_t compress_ratio,
+                                     archi_own::ds4_tree::Ds4TreeKvVis kv_vis = {}) {
     if (T == 0u || score_stride == 0u) return;
     const size_t wg_j = 256;  // 16 subgroups of 16 -> 16 entries per work-group
     const size_t total_j = (size_t) score_stride * 16u;
@@ -509,7 +569,8 @@ inline void launch_indexer_score_all(sycl::queue& q, const float* iq, const floa
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<2>({(size_t) T, gs_j}, {1, wg_j}),
                        detail_csa2_idx::IndexerScoreAllKernel{iq, iw, cache.idx_k_data, cache.idx_k_scale,
-                                                              out_scores, T, H_idx, score_stride, pos0, compress_ratio});
+                                                              out_scores, T, H_idx, score_stride, pos0, compress_ratio,
+                                                              kv_vis});
     });
 }
 
@@ -518,7 +579,8 @@ inline void launch_indexer_score_candidates(sycl::queue& q, const float* iq, con
                                             float* out_scores, int32_t* out_entry_ids,
                                             uint32_t T, uint32_t H_idx, uint32_t n_cand_blocks,
                                             uint32_t cand_stride, uint32_t block_size,
-                                            int32_t pos0, int32_t compress_ratio) {
+                                            int32_t pos0, int32_t compress_ratio,
+                                            archi_own::ds4_tree::Ds4TreeKvVis kv_vis = {}) {
     if (T == 0u || n_cand_blocks == 0u) return;
     const uint32_t max_cands = n_cand_blocks * block_size;
     const size_t wg_j = 256;
@@ -528,27 +590,30 @@ inline void launch_indexer_score_candidates(sycl::queue& q, const float* iq, con
         h.parallel_for(sycl::nd_range<2>({(size_t) T, gs_j}, {1, wg_j}),
                        detail_csa2_idx::IndexerScoreCandidatesKernel{
                            iq, iw, cache.idx_k_data, cache.idx_k_scale, cand_blocks,
-                           out_scores, out_entry_ids, T, H_idx, n_cand_blocks, cand_stride, block_size, pos0, compress_ratio});
+                           out_scores, out_entry_ids, T, H_idx, n_cand_blocks, cand_stride, block_size, pos0, compress_ratio,
+                           kv_vis});
     });
 }
 
 inline void launch_indexer_block_max(sycl::queue& q, const float* entry_scores, float* blk_scores,
                                      uint32_t T, uint32_t score_stride, uint32_t blk_stride,
-                                     uint32_t block_size, int32_t pos0, int32_t compress_ratio) {
+                                     uint32_t block_size, int32_t pos0, int32_t compress_ratio,
+                                     archi_own::ds4_tree::Ds4TreeKvVis kv_vis = {}) {
     if (T == 0u || blk_stride == 0u) return;
     const size_t wg = 128;
     const size_t gs = ((size_t) blk_stride + wg - 1u) / wg * wg;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<2>({(size_t) T, gs}, {1, wg}),
                        detail_csa2_idx::IndexerBlockMaxKernel{entry_scores, blk_scores, T, score_stride, blk_stride,
-                                                              block_size, pos0, compress_ratio});
+                                                              block_size, pos0, compress_ratio, kv_vis});
     });
 }
 
 inline void launch_indexer_gather_block_scores(sycl::queue& q, const float* entry_scores, const int32_t* cand_blocks,
                                                float* out_scores, int32_t* out_entry_ids,
                                                uint32_t T, uint32_t score_stride, uint32_t K_blk,
-                                               uint32_t block_size, int32_t pos0, int32_t compress_ratio) {
+                                               uint32_t block_size, int32_t pos0, int32_t compress_ratio,
+                                               archi_own::ds4_tree::Ds4TreeKvVis kv_vis = {}) {
     if (T == 0u || K_blk == 0u) return;
     const uint32_t max_cands = K_blk * block_size;
     const size_t wg = 256;
@@ -557,7 +622,7 @@ inline void launch_indexer_gather_block_scores(sycl::queue& q, const float* entr
         h.parallel_for(sycl::nd_range<2>({(size_t) T, gs}, {1, wg}),
                        detail_csa2_idx::IndexerGatherBlockScoresKernel{entry_scores, cand_blocks, out_scores,
                                                                        out_entry_ids, T, score_stride, K_blk,
-                                                                       block_size, pos0, compress_ratio});
+                                                                       block_size, pos0, compress_ratio, kv_vis});
     });
 }
 
@@ -568,7 +633,8 @@ inline void launch_radix_topk_gpu(sycl::queue& q, const float* scores, const int
                                   int32_t* out_ids, int32_t* out_counts,
                                   uint32_t T, uint32_t in_stride, uint32_t K,
                                   int32_t pos0, int32_t count_mode, int32_t compress_ratio,
-                                  uint32_t block_size, uint32_t fixed_n, bool sort_asc = false) {
+                                  uint32_t block_size, uint32_t fixed_n, bool sort_asc = false,
+                                  archi_own::ds4_tree::Ds4TreeKvVis kv_vis = {}) {
     if (T == 0u || K == 0u) return;
     const size_t wg = 256;
     q.submit([&](sycl::handler& h) {
@@ -578,7 +644,7 @@ inline void launch_radix_topk_gpu(sycl::queue& q, const float* scores, const int
                        detail_csa2_idx::RadixTopKGpuKernel{scores, in_ids, out_ids, out_counts,
                                                            T, in_stride, K, pos0, count_mode,
                                                            compress_ratio, block_size, fixed_n,
-                                                           sort_asc ? 1 : 0, hist, meta});
+                                                           sort_asc ? 1 : 0, kv_vis, hist, meta});
     });
 }
 

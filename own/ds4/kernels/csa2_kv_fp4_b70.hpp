@@ -16,6 +16,7 @@
 #include <cstdint>
 
 #include "fp4_e2m1_common_b70.hpp"
+#include "../memory/ds4_tree_spec.hpp"
 
 namespace archi_own::ds4_sycl {
 
@@ -81,6 +82,7 @@ struct TailRopeKernel {
     int32_t pos0;
     int32_t pos_stride;
     int32_t inverse;        // 0 = forward, 1 = inverse (De-RoPE)
+    archi_own::ds4_tree::Ds4ExplicitPos explicit_pos{};  // Phase XT-7B: explicit per-node logical pos (active=0 -> legacy)
 
     void operator()(sycl::nd_item<1> it) const {
         const uint32_t n_pairs = rope_dim / 2u;
@@ -91,7 +93,9 @@ struct TailRopeKernel {
         const uint32_t tmp = gid / n_pairs;
         const uint32_t h = tmp % n_heads;
         const uint32_t i = tmp / n_heads;
-        const int32_t pos = pos0 + (int32_t) i * pos_stride;
+        const int32_t pos = (explicit_pos.active != 0u && i < archi_own::ds4_tree::kMaxTreeNodes)
+                                ? explicit_pos.pos[i]
+                                : (pos0 + (int32_t) i * pos_stride);
         const float theta = (float) pos * inv_freq[p];
         const float c = sycl::cos(theta);
         const float s = inverse ? -sycl::sin(theta) : sycl::sin(theta);
@@ -101,6 +105,62 @@ struct TailRopeKernel {
         const float x1 = base[1];
         base[0] = x0 * c - x1 * s;
         base[1] = x0 * s + x1 * c;
+    }
+};
+
+/// Phase XT-7B: Tree-aware 2:1 Softmax-gate compression + RMSNorm for arbitrary (src0[j], src1[j]) parent-child pairs.
+/// `src0[j] == -1` selects `stage_ckv/stage_cgate`; otherwise selects `ckv[src0[j]]/cgate[src0[j]]`.
+struct Compress2to1TreeNormKernel {
+    const float* ckv;         // [W, 512]
+    const float* cgate;       // [W, 512]
+    const float* stage_ckv;   // [512]
+    const float* stage_cgate; // [512]
+    const float* norm_w;      // [512]
+    float* out_latent;        // [n_pairs, 512]
+    uint32_t n_pairs;
+    archi_own::ds4_tree::Ds4TreeKvPlan plan;
+    float rms_eps;
+    sycl::local_accessor<float, 1> smem;  // [512 + 16]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        const uint32_t j = (uint32_t) it.get_group(0);
+        if (j >= n_pairs || j >= archi_own::ds4_tree::kMaxTreeNodes) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);  // 0..255
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);
+        const int8_t i0 = plan.src0[j];
+        const int8_t i1 = plan.src1[j];
+        const float* v0 = (i0 < 0) ? stage_ckv : (ckv + (size_t) i0 * 512u);
+        const float* g0 = (i0 < 0) ? stage_cgate : (cgate + (size_t) i0 * 512u);
+        const float* v1 = ckv + (size_t) i1 * 512u;
+        const float* g1 = cgate + (size_t) i1 * 512u;
+
+        float ss = 0.0f;
+        for (uint32_t d = lid; d < 512u; d += lsz) {
+            const float a = g0[d], b = g1[d];
+            const float mx = a > b ? a : b;
+            const float e0 = sycl::exp(a - mx);
+            const float e1 = sycl::exp(b - mx);
+            const float m = (e0 * v0[d] + e1 * v1[d]) / (e0 + e1);
+            smem[d] = m;
+            ss += m * m;
+        }
+        auto sg = it.get_sub_group();
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        if (sg.get_local_linear_id() == 0u) smem[512u + sg.get_group_linear_id()] = ss;
+        sycl::group_barrier(it.get_group());
+        if (lid == 0u) {
+            float tot = 0.0f;
+            for (uint32_t s = 0; s < lsz / 16u; ++s) tot += smem[512u + s];
+            smem[512u] = 1.0f / sycl::sqrt(tot / 512.0f + rms_eps);
+        }
+        sycl::group_barrier(it.get_group());
+        const float inv = smem[512u];
+        float* dst = out_latent + (size_t) j * 512u;
+        for (uint32_t d = lid; d < 512u; d += lsz) {
+            dst[d] = smem[d] * inv * norm_w[d];
+        }
     }
 };
 
@@ -256,7 +316,8 @@ struct QuantIndexerKFp4Kernel {
 
 inline void launch_tail_rope(sycl::queue& q, float* vecs, const float* inv_freq,
                              uint32_t N_vecs, uint32_t n_heads, uint32_t dim, uint32_t rope_dim,
-                             int32_t pos0, int32_t pos_stride, bool inverse = false) {
+                             int32_t pos0, int32_t pos_stride, bool inverse = false,
+                             archi_own::ds4_tree::Ds4ExplicitPos explicit_pos = {}) {
     if (N_vecs == 0u) return;
     const size_t total = (size_t) N_vecs * n_heads * (rope_dim / 2u);
     const size_t wg = 256;
@@ -264,7 +325,21 @@ inline void launch_tail_rope(sycl::queue& q, float* vecs, const float* inv_freq,
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs, wg),
                        detail_csa2_kv::TailRopeKernel{vecs, inv_freq, N_vecs, n_heads, dim, rope_dim,
-                                                      pos0, pos_stride, inverse ? 1 : 0});
+                                                      pos0, pos_stride, inverse ? 1 : 0, explicit_pos});
+    });
+}
+
+inline void launch_compress_2to1_tree_norm(sycl::queue& q, const float* ckv, const float* cgate,
+                                           const float* stage_ckv, const float* stage_cgate, const float* norm_w,
+                                           float* out_latent, const archi_own::ds4_tree::Ds4TreeKvPlan& plan,
+                                           float rms_eps = 1e-20f) {
+    if (plan.vis.n_tmp == 0u) return;
+    const size_t wg = 256;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(528, h);
+        h.parallel_for(sycl::nd_range<1>((size_t) plan.vis.n_tmp * wg, wg),
+                       detail_csa2_kv::Compress2to1TreeNormKernel{ckv, cgate, stage_ckv, stage_cgate, norm_w,
+                                                                  out_latent, plan.vis.n_tmp, plan, rms_eps, smem});
     });
 }
 

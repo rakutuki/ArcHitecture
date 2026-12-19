@@ -474,6 +474,86 @@ public:
         return false;
     }
 
+    /// Build a without-replacement conditional proposal distribution by excluding `excluded_tok`:
+    ///   Q_cond(x) = (x == excluded_tok) ? 0 : Q_base(x) / (1 - Q_base(excluded_tok)).
+    /// Also reports `out_rem_top_prob = max_{x != excluded_tok} Q_base(x)` (unnormalized mass of best remaining candidate).
+    /// Returns false if remaining probability mass <= 1e-6 or no valid alternative token exists.
+    static bool build_without_replacement_dist(const SparseProbDist& q_base, int32_t excluded_tok,
+                                               SparseProbDist& q_cond, double& out_rem_top_prob) {
+        q_cond.items.clear();
+        out_rem_top_prob = 0.0;
+        double rem_sum = 0.0;
+        for (const auto& [tid, p] : q_base.items) {
+            if (tid == excluded_tok) continue;
+            if (p > out_rem_top_prob) out_rem_top_prob = p;
+            rem_sum += p;
+        }
+        if (rem_sum <= 1e-6) return false;
+        q_cond.items.reserve(q_base.items.size());
+        const double inv = 1.0 / rem_sum;
+        for (const auto& [tid, p] : q_base.items) {
+            if (tid == excluded_tok) continue;
+            q_cond.items.emplace_back(tid, p * inv);
+        }
+        return !q_cond.items.empty();
+    }
+
+    /// Phase XT-7B: Mathematically lossless Multi-Branch Iterative Residual Rejection Sampling.
+    /// Evaluates k >= 1 sibling child proposals `(draft_toks[i], q_dists[i])` sequentially against
+    /// iteratively updated residual Target distributions `P^(i+1) = norm(max(0, P^(i) - Q^(i)))`.
+    /// Returns the accepted child index in `[0, k-1]` (setting `out_tok = draft_toks[idx]`),
+    /// OR returns `-1` if all children are rejected (drawing bonus `out_tok` from the final residual `P^(k)`).
+    /// Guarantees exact marginal P(out_tok == v) == p_target(v) for every token v in vocabulary (0 bias!).
+    int speculative_accept_or_resample_multi(const SparseProbDist& p_target,
+                                             const int32_t* draft_toks,
+                                             const SparseProbDist* q_dists,
+                                             size_t k,
+                                             int32_t& out_tok) {
+        if (k == 0u || draft_toks == nullptr || q_dists == nullptr) {
+            out_tok = sample_from_dist(p_target);
+            return -1;
+        }
+        if (k == 1u) {
+            return speculative_accept_or_resample(p_target, q_dists[0], draft_toks[0], out_tok) ? 0 : -1;
+        }
+        SparseProbDist p_cur = p_target;
+        SparseProbDist p_next;
+        for (size_t i = 0u; i < k; ++i) {
+            const int32_t xi = draft_toks[i];
+            const double px = p_cur.prob_of(xi);
+            const double qx = q_dists[i].prob_of(xi);
+            if (qx > 0.0) {
+                if (px >= qx) {
+                    out_tok = xi;
+                    return (int) i;
+                }
+                const double r = rng_.next_unit();
+                if (r * qx <= px) {
+                    out_tok = xi;
+                    return (int) i;
+                }
+            }
+            // Reject child i: update residual Target distribution P_next = norm(max(0, P_cur - Q^(i))).
+            p_next.items.clear();
+            p_next.items.reserve(p_cur.items.size());
+            double sum_res = 0.0;
+            for (const auto& [tid, pv] : p_cur.items) {
+                const double diff = pv - q_dists[i].prob_of(tid);
+                if (diff > 0.0) {
+                    p_next.items.emplace_back(tid, diff);
+                    sum_res += diff;
+                }
+            }
+            if (sum_res > 1e-7) {
+                const double inv = 1.0 / sum_res;
+                for (auto& [tid, dv] : p_next.items) dv *= inv;
+                p_cur.items.swap(p_next.items);
+            }
+        }
+        out_tok = sample_from_dist(p_cur);
+        return -1;
+    }
+
     int32_t sample_one(const float* raw_logits, const std::vector<int32_t>& recent_tokens) {
         const uint32_t V = vocab_size_;
         const bool guard_on = has_guard_bias_ && tracker_.active_request() &&

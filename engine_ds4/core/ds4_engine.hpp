@@ -262,6 +262,9 @@ struct Ds4EngineConfig {
     float dspark_p_min = 0.35f;       // DSpark confidence head early-truncation threshold (default 0.35; CLI overridable)
     float dspark_p_min_decay = 1.0f;  // per-slot threshold decay: thr_i = p_min * decay^i (1.0 = legacy constant threshold)
     float dspark_draft_temp_scale = 1.0f; // Phase XT-7A: draft proposal temp multiplier for T>0 lossless rejection sampling
+    // Phase XT-7B: Adaptive Hybrid Chain/Tree Speculative Decoding (W <= 6, 100% lossless, 0 B extra VRAM)
+    archi_own::ds4_tree::Ds4TreeMode dspark_tree_mode = archi_own::ds4_tree::Ds4TreeMode::Auto;
+    archi_own::ds4_tree::Ds4TreeThresholds dspark_tree_thr{};
     int cpu_threads = 0;              // 0 = auto (hardware_concurrency / 2, capped at 16)
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
     double l2_gpu_split_ratio = 0.45; // Phase DS-3.6: deterministic top-ranked L2 fraction offloaded to B70 GPU (0-ULP lossless!)
@@ -329,6 +332,12 @@ struct Ds4BenchDecodeResult {
     float dspark_p_min = 0.0f;
     float dspark_p_min_decay = 1.0f;
     float dspark_draft_temp_scale = 1.0f;
+    std::string dspark_tree_mode = "auto";
+    uint64_t tree_t0_rounds = 0;
+    uint64_t tree_t1_rounds = 0;
+    uint64_t tree_t2_rounds = 0;
+    uint64_t tree_second_branch_rescues = 0;
+    uint64_t tree_total_nodes = 0;
     double prefill_ms = 0.0;
     double prefill_tok_s = 0.0;
     double decode_ms = 0.0;
@@ -788,6 +797,14 @@ public:
         cfg_.expert_min_used = (std::max)(1u, expert_min_used);
     }
 
+    void set_dspark_tree_mode(archi_own::ds4_tree::Ds4TreeMode mode) noexcept {
+        cfg_.dspark_tree_mode = mode;
+    }
+
+    void set_dspark_tree_thresholds(const archi_own::ds4_tree::Ds4TreeThresholds& thr) noexcept {
+        cfg_.dspark_tree_thr = thr;
+    }
+
     uint64_t l1_promotions() const noexcept { return l1_promotions_; }
     bool has_cvec() const noexcept { return cvec_.loaded; }
     std::string cvec_info_summary() const { return cvec_.loaded ? cvec_.summary : std::string("off"); }
@@ -1090,6 +1107,12 @@ public:
         uint32_t steady_tail_steps = 0;
         double steady_tail_tok_s = 0.0;
         double steady_tail_l1_pct = 0.0;
+        // Phase XT-7B: Adaptive Hybrid Chain/Tree telemetry
+        uint64_t tree_t0_rounds = 0;
+        uint64_t tree_t1_rounds = 0;
+        uint64_t tree_t2_rounds = 0;
+        uint64_t tree_second_branch_rescues = 0;
+        uint64_t tree_total_nodes = 0;
     };
 
     /// Clear all host-RAM Turn-Boundary SWA-128/CSA2 KV checkpoints (explicit reset / session change).
@@ -1413,14 +1436,14 @@ public:
             int32_t anchor_tok = next_tok;
             std::vector<int32_t> draft_toks;
             std::vector<float> draft_confs;
-            std::vector<int32_t> win_toks;
             std::vector<int32_t> eval_local;
             std::vector<float> win_logits;
             using DistT = typename Sampler::DistType;
-            std::vector<DistT> draft_dists;
+            std::array<DistT, 8> node_draft_dists;
             std::vector<int32_t> draft_recent;
             DistT target_dist;
             const bool greedy_mode = sampler.is_greedy();
+            const bool fast_greedy_tree = greedy_mode && !sampler.has_active_modifiers();
 
             while ((uint32_t) out.generated < eff_max_new) {
                 if (stop_flag.load(std::memory_order_acquire)) {
@@ -1432,40 +1455,121 @@ public:
                 const uint32_t n_draft_req = (rem > 1u)
                                                  ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
                                                  : 0u;
-                draft_toks.clear();
-                draft_confs.clear();
-                draft_dists.clear();
+                const bool ctx_ok_for_tree = ((uint32_t) pos0_cur + 8u <= cfg_.max_ctx);
+                const auto eff_tree_mode = ctx_ok_for_tree
+                                               ? cfg_.dspark_tree_mode
+                                               : archi_own::ds4_tree::Ds4TreeMode::Off;
+
+                archi_own::ds4_dspark::DsparkSyclDrafter::DsparkTreeDraftResult tree_res{};
+                tree_res.W = 1u;
+                tree_res.win_toks[0] = anchor_tok;
+                tree_res.node_confs[0] = 1.0f;
+                tree_res.meta = archi_own::ds4_tree::make_linear_tree_meta(1u);
+                tree_res.topology = archi_own::ds4_tree::Ds4TreeTopology::T0_Linear;
+
                 if (n_draft_req > 0u) {
                     const auto td0 = std::chrono::steady_clock::now();
-                    if (greedy_mode) {
-                        if (!dspark_.draft_block(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
-                                                 draft_toks, draft_confs, err, nullptr, cfg_.dspark_p_min_decay)) {
+                    if (eff_tree_mode == archi_own::ds4_tree::Ds4TreeMode::Off) {
+                        draft_toks.clear();
+                        draft_confs.clear();
+                        if (greedy_mode) {
+                            if (!dspark_.draft_block(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
+                                                     draft_toks, draft_confs, err, nullptr, cfg_.dspark_p_min_decay)) {
+                                return false;
+                            }
+                        } else {
+                            draft_recent = recent_tokens;
+                            const float t_target = sampler.temperature();
+                            const float draft_scale = (std::isfinite(cfg_.dspark_draft_temp_scale) &&
+                                                       cfg_.dspark_draft_temp_scale > 0.0f)
+                                                          ? cfg_.dspark_draft_temp_scale
+                                                          : 1.0f;
+                            const float t_draft = (draft_scale != 1.0f)
+                                                      ? (std::max)(0.05f, t_target * draft_scale)
+                                                      : -1.0f;
+                            auto sample_step = [&](uint32_t step_i, const float* raw_draft_logits, uint32_t /*v*/) -> int32_t {
+                                DistT q_j;
+                                sampler.compute_distribution(raw_draft_logits, draft_recent, q_j, t_draft);
+                                const int32_t x_j = sampler.sample_from_dist(q_j);
+                                draft_recent.push_back(x_j);
+                                if (1u + step_i < 8u) node_draft_dists[1u + step_i] = std::move(q_j);
+                                return x_j;
+                            };
+                            if (!dspark_.draft_block_stochastic(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
+                                                                sample_step, draft_toks, draft_confs, err,
+                                                                cfg_.dspark_p_min_decay)) {
+                                return false;
+                            }
+                        }
+                        tree_res.W = 1u + (uint32_t) draft_toks.size();
+                        for (uint32_t j = 0u; j < (uint32_t) draft_toks.size(); ++j) {
+                            tree_res.win_toks[1u + j] = draft_toks[j];
+                            tree_res.node_confs[1u + j] = draft_confs[j];
+                        }
+                        tree_res.meta = archi_own::ds4_tree::make_linear_tree_meta(tree_res.W);
+                        tree_res.topology = archi_own::ds4_tree::Ds4TreeTopology::T0_Linear;
+                    } else if (fast_greedy_tree) {
+                        if (!dspark_.draft_tree(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
+                                                cfg_.dspark_p_min_decay, eff_tree_mode, cfg_.dspark_tree_thr,
+                                                tree_res, err)) {
                             return false;
                         }
                     } else {
-                        // Phase XT-1 + XT-7A: Stochastic DSpark draft chain (temp > 0, optional draft temp sharpening;
-                        // 100% lossless because rejection sampling uses exact q_j stored here vs Target p_j).
-                        draft_recent = recent_tokens;
-                        draft_dists.reserve(n_draft_req);
+                        // Phase XT-7B: Lossless Stochastic (or modifier-aware Greedy) Hybrid Chain/Tree drafting.
+                        // Uses exact ancestor-path `recent_tokens` (never mixes sibling tokens!) and without-replacement Q^(2).
                         const float t_target = sampler.temperature();
                         const float draft_scale = (std::isfinite(cfg_.dspark_draft_temp_scale) &&
                                                    cfg_.dspark_draft_temp_scale > 0.0f)
                                                       ? cfg_.dspark_draft_temp_scale
                                                       : 1.0f;
-                        const float t_draft = (draft_scale != 1.0f)
+                        const float t_draft = (!greedy_mode && draft_scale != 1.0f)
                                                   ? (std::max)(0.05f, t_target * draft_scale)
                                                   : -1.0f;
-                        auto sample_step = [&](uint32_t /*step_i*/, const float* raw_draft_logits, uint32_t /*v*/) -> int32_t {
-                            DistT q_j;
-                            sampler.compute_distribution(raw_draft_logits, draft_recent, q_j, t_draft);
-                            const int32_t x_j = sampler.sample_from_dist(q_j);
-                            draft_recent.push_back(x_j);
-                            draft_dists.push_back(std::move(q_j));
-                            return x_j;
+                        auto sample_node = [&](uint32_t parent_idx, uint32_t /*slot_s*/,
+                                               const float* raw_draft_logits, uint32_t /*v*/,
+                                               bool allow_branch, float top2_trig, float p_br_min,
+                                               bool force_br, float conf_cur, float conf_lin_hi,
+                                               uint32_t next_node_idx,
+                                               int32_t& out_tok1, bool& out_spawn_2, int32_t& out_tok2) {
+                            // Build exact ancestor path tokens for `parent_idx` (anchor_tok is already at recent_tokens.back()).
+                            draft_recent = recent_tokens;
+                            if (parent_idx > 0u) {
+                                int32_t chain[8];
+                                uint32_t clen = 0u;
+                                int32_t cur = (int32_t) parent_idx;
+                                while (cur > 0 && clen < 8u) {
+                                    chain[clen++] = tree_res.win_toks[cur];
+                                    cur = (int32_t) tree_res.meta.parent[cur];
+                                }
+                                for (uint32_t k = clen; k > 0u; --k) {
+                                    draft_recent.push_back(chain[k - 1u]);
+                                }
+                            }
+                            out_spawn_2 = false;
+                            out_tok2 = 0;
+                            if (greedy_mode) {
+                                out_tok1 = sampler.sample_one(raw_draft_logits, draft_recent);
+                                return;
+                            }
+                            DistT q1;
+                            sampler.compute_distribution(raw_draft_logits, draft_recent, q1, t_draft);
+                            out_tok1 = sampler.sample_from_dist(q1);
+                            if (next_node_idx < 8u) node_draft_dists[next_node_idx] = q1;
+                            if (allow_branch && next_node_idx + 1u < 8u) {
+                                DistT q2;
+                                double rem_top = 0.0;
+                                const bool has_q2 = Sampler::build_without_replacement_dist(q1, out_tok1, q2, rem_top);
+                                const bool want_br = force_br || (conf_cur < conf_lin_hi) || (rem_top >= (double) top2_trig);
+                                if (has_q2 && want_br && (force_br || rem_top >= (double) p_br_min)) {
+                                    out_tok2 = sampler.sample_from_dist(q2);
+                                    node_draft_dists[next_node_idx + 1u] = std::move(q2);
+                                    out_spawn_2 = true;
+                                }
+                            }
                         };
-                        if (!dspark_.draft_block_stochastic(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
-                                                            sample_step, draft_toks, draft_confs, err,
-                                                            cfg_.dspark_p_min_decay)) {
+                        if (!dspark_.draft_tree_stochastic(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
+                                                           cfg_.dspark_p_min_decay, eff_tree_mode,
+                                                           cfg_.dspark_tree_thr, sample_node, tree_res, err)) {
                             return false;
                         }
                     }
@@ -1473,46 +1577,83 @@ public:
                                                std::chrono::steady_clock::now() - td0)
                                                .count();
                 }
-                const uint32_t m = (uint32_t) draft_toks.size();
-                const uint32_t W = 1u + m;
-                win_toks.resize(W);
+
+                const uint32_t W = tree_res.W;
+                const uint32_t m = (W > 0u) ? (W - 1u) : 0u;
                 eval_local.resize(W);
-                win_toks[0] = anchor_tok;
-                eval_local[0] = 0;
-                for (uint32_t j = 0; j < m; ++j) {
-                    win_toks[1u + j] = draft_toks[j];
-                    eval_local[1u + j] = (int32_t)(1u + j);
-                }
+                for (uint32_t j = 0u; j < W; ++j) eval_local[j] = (int32_t) j;
 
                 const auto tv0 = std::chrono::steady_clock::now();
-                if (!forward_chunk(win_toks.data(), nullptr, W, pos0_cur, false, 0, eval_local, win_logits, nullptr, err)) {
+                if (!forward_chunk(tree_res.win_toks, nullptr, W, pos0_cur, false, 0, eval_local, win_logits,
+                                   nullptr, err, nullptr, &tree_res.meta)) {
                     return false;
                 }
                 out.dspark_verify_ms += std::chrono::duration<double, std::milli>(
                                             std::chrono::steady_clock::now() - tv0)
                                             .count();
 
+                uint32_t path[8] = {0u};
+                uint32_t n_keep = 1u;
                 uint32_t n_accept = 0u;
                 int32_t bonus_tok = -1;
                 bool hit_stop_or_eos = false;
-                for (uint32_t j = 0; j < m; ++j) {
-                    const float* tgt_logits_j = win_logits.data() + (size_t) j * hp_.vocab_size;
-                    int32_t chosen_tok = -1;
-                    bool accepted = false;
-                    if (greedy_mode) {
-                        chosen_tok = sampler.sample_one(tgt_logits_j, recent_tokens);
-                        accepted = (chosen_tok == draft_toks[j]);
-                    } else {
-                        sampler.compute_distribution(tgt_logits_j, recent_tokens, target_dist);
-                        accepted = sampler.speculative_accept_or_resample(target_dist, draft_dists[j],
-                                                                          draft_toks[j], chosen_tok);
+                uint32_t u = 0u;
+
+                while (true) {
+                    uint32_t children[8];
+                    uint32_t n_ch = 0u;
+                    for (uint32_t c = u + 1u; c < W; ++c) {
+                        if (tree_res.meta.parent[c] == (int8_t) u) {
+                            children[n_ch++] = c;
+                        }
                     }
+                    const float* tgt_logits_u = win_logits.data() + (size_t) u * hp_.vocab_size;
+                    if (n_ch == 0u) {
+                        bonus_tok = sampler.sample_one(tgt_logits_u, recent_tokens);
+                        on_token(bonus_tok);
+                        sampler.on_committed_token(bonus_tok);
+                        recent_tokens.push_back(bonus_tok);
+                        ++out.generated;
+                        if (is_eos(bonus_tok) || (uint32_t) out.generated >= eff_max_new ||
+                            stop_flag.load(std::memory_order_acquire)) {
+                            if (is_eos(bonus_tok) || stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
+                            hit_stop_or_eos = true;
+                        }
+                        break;
+                    }
+
+                    int hit_ci = -1;
+                    int32_t chosen_tok = -1;
+                    if (greedy_mode) {
+                        chosen_tok = sampler.sample_one(tgt_logits_u, recent_tokens);
+                        for (uint32_t ci = 0u; ci < n_ch; ++ci) {
+                            if (tree_res.win_toks[children[ci]] == chosen_tok) {
+                                hit_ci = (int) ci;
+                                break;
+                            }
+                        }
+                    } else {
+                        sampler.compute_distribution(tgt_logits_u, recent_tokens, target_dist);
+                        int32_t c_toks[8];
+                        DistT c_dists[8];
+                        for (uint32_t ci = 0u; ci < n_ch; ++ci) {
+                            c_toks[ci] = tree_res.win_toks[children[ci]];
+                            c_dists[ci] = node_draft_dists[children[ci]];
+                        }
+                        hit_ci = sampler.speculative_accept_or_resample_multi(target_dist, c_toks, c_dists, n_ch, chosen_tok);
+                    }
+
                     on_token(chosen_tok);
                     sampler.on_committed_token(chosen_tok);
                     recent_tokens.push_back(chosen_tok);
                     ++out.generated;
-                    if (accepted) {
+
+                    if (hit_ci >= 0) {
+                        if (hit_ci > 0) ++out.tree_second_branch_rescues;
                         ++n_accept;
+                        const uint32_t next_u = children[(uint32_t) hit_ci];
+                        path[n_keep++] = next_u;
+                        u = next_u;
                         if (is_eos(chosen_tok) || (uint32_t) out.generated >= eff_max_new ||
                             stop_flag.load(std::memory_order_acquire)) {
                             if (is_eos(chosen_tok) || stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
@@ -1530,22 +1671,14 @@ public:
                         break;
                     }
                 }
-                if (!hit_stop_or_eos && n_accept == m && (uint32_t) out.generated < eff_max_new) {
-                    bonus_tok = sampler.sample_one(win_logits.data() + (size_t) m * hp_.vocab_size, recent_tokens);
-                    on_token(bonus_tok);
-                    sampler.on_committed_token(bonus_tok);
-                    recent_tokens.push_back(bonus_tok);
-                    ++out.generated;
-                    if (is_eos(bonus_tok) || stop_flag.load(std::memory_order_acquire)) {
-                        out.finish = "stop";
-                        hit_stop_or_eos = true;
-                    }
-                }
 
-                const uint32_t n_keep = 1u + n_accept;
-                commit_verified_prefix(pos0_cur, n_keep);
+                commit_verified_prefix_tree(pos0_cur, path, n_keep, tree_res.meta);
                 out.drafts_offered += (int64_t) m;
                 out.drafts_accepted += (int64_t) n_accept;
+                out.tree_total_nodes += (uint64_t) m;
+                if (tree_res.topology == archi_own::ds4_tree::Ds4TreeTopology::T1_RootBranch) ++out.tree_t1_rounds;
+                else if (tree_res.topology == archi_own::ds4_tree::Ds4TreeTopology::T2_Depth1Branch) ++out.tree_t2_rounds;
+                else ++out.tree_t0_rounds;
                 ++out.dspark_rounds;
                 maybe_snap_128();
                 maybe_emit_tel(false);
@@ -2017,6 +2150,7 @@ public:
         out.dspark_p_min = active_dspark ? cfg_.dspark_p_min : 0.0f;
         out.dspark_p_min_decay = active_dspark ? cfg_.dspark_p_min_decay : 1.0f;
         out.dspark_draft_temp_scale = active_dspark ? cfg_.dspark_draft_temp_scale : 1.0f;
+        out.dspark_tree_mode = archi_own::ds4_tree::tree_mode_name(cfg_.dspark_tree_mode);
         out.dspark_vram_gib = (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
         out.l1_vram_gib = (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0);
         out.l2_ram_gib = (double) arena_.stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -2104,9 +2238,6 @@ public:
             }
         } else {
             int32_t anchor_tok = next_tok;
-            std::vector<int32_t> draft_toks;
-            std::vector<float> draft_confs;
-            std::vector<int32_t> win_toks;
             std::vector<int32_t> eval_local;
             std::vector<float> win_logits;
 
@@ -2116,12 +2247,20 @@ public:
                 const uint32_t n_draft_req = (rem > 1u)
                                                  ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
                                                  : 0u;
-                draft_toks.clear();
-                draft_confs.clear();
+                const auto eff_tree_mode = ((uint32_t) pos0 + 8u <= cfg_.max_ctx)
+                                               ? cfg_.dspark_tree_mode
+                                               : archi_own::ds4_tree::Ds4TreeMode::Off;
+                archi_own::ds4_dspark::DsparkSyclDrafter::DsparkTreeDraftResult tree_res{};
+                tree_res.W = 1u;
+                tree_res.win_toks[0] = anchor_tok;
+                tree_res.node_confs[0] = 1.0f;
+                tree_res.meta = archi_own::ds4_tree::make_linear_tree_meta(1u);
+                tree_res.topology = archi_own::ds4_tree::Ds4TreeTopology::T0_Linear;
                 if (n_draft_req > 0u) {
                     const auto td0 = std::chrono::steady_clock::now();
-                    if (!dspark_.draft_block(anchor_tok, pos0, n_draft_req, cfg_.dspark_p_min,
-                                             draft_toks, draft_confs, err, nullptr, cfg_.dspark_p_min_decay)) {
+                    if (!dspark_.draft_tree(anchor_tok, pos0, n_draft_req, cfg_.dspark_p_min,
+                                            cfg_.dspark_p_min_decay, eff_tree_mode, cfg_.dspark_tree_thr,
+                                            tree_res, err)) {
                         SyclDs4Ops::progress().busy.store(false);
                         eviction_guard_->request_end();
                         return false;
@@ -2131,19 +2270,14 @@ public:
                                                .count();
                 }
 
-                const uint32_t m = (uint32_t) draft_toks.size();
-                const uint32_t W = 1u + m;
-                win_toks.resize(W);
+                const uint32_t W = tree_res.W;
+                const uint32_t m = (W > 0u) ? (W - 1u) : 0u;
                 eval_local.resize(W);
-                win_toks[0] = anchor_tok;
-                eval_local[0] = 0;
-                for (uint32_t j = 0; j < m; ++j) {
-                    win_toks[1u + j] = draft_toks[j];
-                    eval_local[1u + j] = (int32_t) (1u + j);
-                }
+                for (uint32_t j = 0u; j < W; ++j) eval_local[j] = (int32_t) j;
 
                 const auto tv0 = std::chrono::steady_clock::now();
-                if (!forward_chunk(win_toks.data(), nullptr, W, pos0, false, 0, eval_local, win_logits, nullptr, err)) {
+                if (!forward_chunk(tree_res.win_toks, nullptr, W, pos0, false, 0, eval_local, win_logits,
+                                   nullptr, err, nullptr, &tree_res.meta)) {
                     SyclDs4Ops::progress().busy.store(false);
                     eviction_guard_->request_end();
                     return false;
@@ -2152,28 +2286,40 @@ public:
                                             std::chrono::steady_clock::now() - tv0)
                                             .count();
 
-                // Exact lossless Greedy verification over the draft window.
+                // Exact lossless Greedy tree verification over the draft tree.
+                uint32_t path[8] = {0u};
+                uint32_t n_keep = 1u;
                 uint32_t n_accept = 0u;
                 int32_t bonus_tok = -1;
-                for (uint32_t j = 0; j < m; ++j) {
-                    const int32_t tgt = argmax_ptr(win_logits.data() + (size_t) j * hp_.vocab_size);
-                    if (tgt == draft_toks[j]) {
+                uint32_t u = 0u;
+                while (true) {
+                    uint32_t children[8];
+                    uint32_t n_ch = 0u;
+                    for (uint32_t c = u + 1u; c < W; ++c) {
+                        if (tree_res.meta.parent[c] == (int8_t) u) children[n_ch++] = c;
+                    }
+                    const int32_t tgt = argmax_ptr(win_logits.data() + (size_t) u * hp_.vocab_size);
+                    int hit_ci = -1;
+                    for (uint32_t ci = 0u; ci < n_ch; ++ci) {
+                        if (tree_res.win_toks[children[ci]] == tgt) { hit_ci = (int) ci; break; }
+                    }
+                    if (hit_ci >= 0) {
+                        if (hit_ci > 0) ++out.tree_second_branch_rescues;
                         ++n_accept;
+                        const uint32_t next_u = children[(uint32_t) hit_ci];
+                        path[n_keep++] = next_u;
+                        u = next_u;
                         if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(tgt);
+                        if (out.generated_tokens.size() >= decode_steps) { bonus_tok = tgt; break; }
                     } else {
                         bonus_tok = tgt;
                         if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(bonus_tok);
                         break;
                     }
                 }
-                if (n_accept == m) {
-                    bonus_tok = argmax_ptr(win_logits.data() + (size_t) m * hp_.vocab_size);
-                    if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(bonus_tok);
-                }
 
-                // Exact state rollback (including ratio==2 L02/L08/L14 odd-token staging!) & DSpark context inject.
-                const uint32_t n_keep = 1u + n_accept;
-                commit_verified_prefix(pos0, n_keep);
+                // Exact state rollback + ascending in-place compaction & DSpark context inject.
+                commit_verified_prefix_tree(pos0, path, n_keep, tree_res.meta);
 
                 const auto ti0 = std::chrono::steady_clock::now();
                 if (!dspark_.inject_context(dev_dspark_feats_, pos0, n_keep, err)) {
@@ -2188,6 +2334,10 @@ public:
                 ++out.dspark_rounds;
                 out.dspark_drafted += m;
                 out.dspark_accepted += n_accept;
+                out.tree_total_nodes += m;
+                if (tree_res.topology == archi_own::ds4_tree::Ds4TreeTopology::T1_RootBranch) ++out.tree_t1_rounds;
+                else if (tree_res.topology == archi_own::ds4_tree::Ds4TreeTopology::T2_Depth1Branch) ++out.tree_t2_rounds;
+                else ++out.tree_t0_rounds;
                 anchor_tok = bonus_tok;
                 maybe_take_128_snap();
             }
@@ -2337,6 +2487,7 @@ public:
         out.dspark_p_min = active_dspark ? cfg_.dspark_p_min : 0.0f;
         out.dspark_p_min_decay = active_dspark ? cfg_.dspark_p_min_decay : 1.0f;
         out.dspark_draft_temp_scale = active_dspark ? cfg_.dspark_draft_temp_scale : 1.0f;
+        out.dspark_tree_mode = archi_own::ds4_tree::tree_mode_name(cfg_.dspark_tree_mode);
         out.dspark_vram_gib = (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
         out.l1_vram_gib = (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0);
         out.l2_ram_gib = (double) arena_.stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -2374,62 +2525,77 @@ public:
             }
         } else {
             int32_t anchor_tok = next_tok;
-            std::vector<int32_t> draft_toks, win_toks, eval_local;
-            std::vector<float> draft_confs, win_logits;
+            std::vector<int32_t> eval_local;
+            std::vector<float> win_logits;
             while (out.generated_tokens.size() < decode_steps) {
                 const uint32_t rem = decode_steps - (uint32_t) out.generated_tokens.size();
                 const int32_t pos0 = cur_seq_pos_;
                 const uint32_t n_draft_req = (rem > 1u)
                                                  ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
                                                  : 0u;
-                draft_toks.clear();
-                draft_confs.clear();
+                const auto eff_tree_mode = ((uint32_t) pos0 + 8u <= cfg_.max_ctx)
+                                               ? cfg_.dspark_tree_mode
+                                               : archi_own::ds4_tree::Ds4TreeMode::Off;
+                archi_own::ds4_dspark::DsparkSyclDrafter::DsparkTreeDraftResult tree_res{};
+                tree_res.W = 1u;
+                tree_res.win_toks[0] = anchor_tok;
+                tree_res.node_confs[0] = 1.0f;
+                tree_res.meta = archi_own::ds4_tree::make_linear_tree_meta(1u);
+                tree_res.topology = archi_own::ds4_tree::Ds4TreeTopology::T0_Linear;
                 if (n_draft_req > 0u) {
                     const auto td0 = std::chrono::steady_clock::now();
-                    if (!dspark_.draft_block(anchor_tok, pos0, n_draft_req, cfg_.dspark_p_min,
-                                             draft_toks, draft_confs, err, nullptr, cfg_.dspark_p_min_decay)) {
+                    if (!dspark_.draft_tree(anchor_tok, pos0, n_draft_req, cfg_.dspark_p_min,
+                                            cfg_.dspark_p_min_decay, eff_tree_mode, cfg_.dspark_tree_thr,
+                                            tree_res, err)) {
                         SyclDs4Ops::progress().busy.store(false);
                         eviction_guard_->request_end();
                         return false;
                     }
                     out.dspark_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
                 }
-                const uint32_t m = (uint32_t) draft_toks.size();
-                const uint32_t W = 1u + m;
-                win_toks.resize(W);
+                const uint32_t W = tree_res.W;
+                const uint32_t m = (W > 0u) ? (W - 1u) : 0u;
                 eval_local.resize(W);
-                win_toks[0] = anchor_tok;
-                eval_local[0] = 0;
-                for (uint32_t j = 0; j < m; ++j) {
-                    win_toks[1u + j] = draft_toks[j];
-                    eval_local[1u + j] = (int32_t) (1u + j);
-                }
+                for (uint32_t j = 0u; j < W; ++j) eval_local[j] = (int32_t) j;
                 const auto tv0 = std::chrono::steady_clock::now();
-                if (!forward_chunk(win_toks.data(), nullptr, W, pos0, false, 0, eval_local, win_logits, nullptr, err)) {
+                if (!forward_chunk(tree_res.win_toks, nullptr, W, pos0, false, 0, eval_local, win_logits,
+                                   nullptr, err, nullptr, &tree_res.meta)) {
                     SyclDs4Ops::progress().busy.store(false);
                     eviction_guard_->request_end();
                     return false;
                 }
                 out.dspark_verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                uint32_t path[8] = {0u};
+                uint32_t n_keep = 1u;
                 uint32_t n_accept = 0u;
                 int32_t bonus_tok = -1;
-                for (uint32_t j = 0; j < m; ++j) {
-                    const int32_t tgt = argmax_ptr(win_logits.data() + (size_t) j * hp_.vocab_size);
-                    if (tgt == draft_toks[j]) {
+                uint32_t u = 0u;
+                while (true) {
+                    uint32_t children[8];
+                    uint32_t n_ch = 0u;
+                    for (uint32_t c = u + 1u; c < W; ++c) {
+                        if (tree_res.meta.parent[c] == (int8_t) u) children[n_ch++] = c;
+                    }
+                    const int32_t tgt = argmax_ptr(win_logits.data() + (size_t) u * hp_.vocab_size);
+                    int hit_ci = -1;
+                    for (uint32_t ci = 0u; ci < n_ch; ++ci) {
+                        if (tree_res.win_toks[children[ci]] == tgt) { hit_ci = (int) ci; break; }
+                    }
+                    if (hit_ci >= 0) {
+                        if (hit_ci > 0) ++out.tree_second_branch_rescues;
                         ++n_accept;
+                        const uint32_t next_u = children[(uint32_t) hit_ci];
+                        path[n_keep++] = next_u;
+                        u = next_u;
                         if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(tgt);
+                        if (out.generated_tokens.size() >= decode_steps) { bonus_tok = tgt; break; }
                     } else {
                         bonus_tok = tgt;
                         if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(bonus_tok);
                         break;
                     }
                 }
-                if (n_accept == m) {
-                    bonus_tok = argmax_ptr(win_logits.data() + (size_t) m * hp_.vocab_size);
-                    if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(bonus_tok);
-                }
-                const uint32_t n_keep = 1u + n_accept;
-                commit_verified_prefix(pos0, n_keep);
+                commit_verified_prefix_tree(pos0, path, n_keep, tree_res.meta);
                 const auto ti0 = std::chrono::steady_clock::now();
                 if (!dspark_.inject_context(dev_dspark_feats_, pos0, n_keep, err)) {
                     SyclDs4Ops::progress().busy.store(false);
@@ -2440,6 +2606,10 @@ public:
                 ++out.dspark_rounds;
                 out.dspark_drafted += m;
                 out.dspark_accepted += n_accept;
+                out.tree_total_nodes += m;
+                if (tree_res.topology == archi_own::ds4_tree::Ds4TreeTopology::T1_RootBranch) ++out.tree_t1_rounds;
+                else if (tree_res.topology == archi_own::ds4_tree::Ds4TreeTopology::T2_Depth1Branch) ++out.tree_t2_rounds;
+                else ++out.tree_t0_rounds;
                 anchor_tok = bonus_tok;
             }
         }
@@ -2714,6 +2884,11 @@ private:
         swa_rings_.resize(hp_.n_layers);
         for (uint32_t L = 0; L < hp_.n_layers; ++L) {
             if (!swa_rings_[L].alloc(*q_, kSwaRingCap)) { err = "VRAM OOM for SWA ring"; return false; }
+            if (swa_rings_[L].cap < hp_.swa_window + 8u) {
+                err = "Ds4Engine: SWA ring cap (" + std::to_string(swa_rings_[L].cap) +
+                      ") < swa_window + 8 (" + std::to_string(hp_.swa_window + 8u) + ")";
+                return false;
+            }
             scratch_vram_bytes_ += (uint64_t) kSwaRingCap * 512ull * sizeof(float);
         }
 
@@ -3311,6 +3486,108 @@ private:
         }
     }
 
+    /// Phase XT-7B: Exact tree-path rollback & ascending in-place compaction across all 6 synchronized engine states:
+    ///   1. `token_history_` / `dead_history_` / `cur_seq_pos_`
+    ///   2. All 40 `swa_rings_[L]` (single-launch ascending compaction, 0 B extra VRAM)
+    ///   3. `dev_dspark_feats_` (L37..39 stream-mean features ascending compaction for DSpark context inject)
+    ///   4. All 4 `kv_caches_[slot]` (`ratio == 1` L20 & `ratio == 2` L02/L08/L14 + odd-token staging)
+    void commit_verified_prefix_tree(int32_t pos0, const uint32_t* path, uint32_t n_keep,
+                                     const archi_own::ds4_tree::Ds4TreeMeta& tree) {
+        bool identity = (tree.is_tree == 0u);
+        if (identity) {
+            for (uint32_t d = 0u; d < n_keep; ++d) {
+                if (path[d] != d) { identity = false; break; }
+            }
+        }
+        if (identity) {
+            commit_verified_prefix(pos0, n_keep);
+            return;
+        }
+
+        const int32_t new_pos = pos0 + (int32_t) n_keep;
+        cur_seq_pos_ = new_pos;
+        // 1. Compact token_history_ & dead_history_ in ascending order (path[d] >= d guaranteed).
+        for (uint32_t d = 0u; d < n_keep; ++d) {
+            const uint32_t w = path[d];
+            if (w != d) {
+                if ((size_t) (pos0 + (int32_t) w) < token_history_.size()) {
+                    token_history_[(size_t) (pos0 + (int32_t) d)] = token_history_[(size_t) (pos0 + (int32_t) w)];
+                }
+                if ((size_t) (pos0 + (int32_t) w) < dead_history_.size()) {
+                    dead_history_[(size_t) (pos0 + (int32_t) d)] = dead_history_[(size_t) (pos0 + (int32_t) w)];
+                }
+            }
+        }
+        if (token_history_.size() > (size_t) new_pos) token_history_.resize((size_t) new_pos);
+        if (dead_history_.size() > (size_t) new_pos) dead_history_.resize((size_t) new_pos);
+
+        // 2. Single-launch ascending in-place compaction of all 40 SWA rings (0 B extra VRAM).
+        launch_swa_ring_compact_tree(*q_, swa_rings_.data(), hp_.n_layers, path, n_keep, pos0);
+
+        // 3. Ascending in-place compaction of DSpark target-layer features `dev_dspark_feats_`.
+        if (dspark_.is_open() && dev_dspark_feats_ != nullptr && dspark_feat_slots_ > 0u) {
+            const size_t row_elems = (size_t) dspark_feat_slots_ * hp_.d_model;
+            for (uint32_t d = 1u; d < n_keep; ++d) {
+                const uint32_t w = path[d];
+                if (w != d) {
+                    q_->memcpy(dev_dspark_feats_ + (size_t) d * row_elems,
+                               dev_dspark_feats_ + (size_t) w * row_elems,
+                               row_elems * sizeof(float));
+                }
+            }
+        }
+
+        // 4. Compact committed CSA2 Global KV + Indexer K entries & restore ratio==2 odd-token staging from path tail.
+        auto copy_kv_entry = [&](Csa2SourceKvCache& kv, uint32_t src_ent, uint32_t dst_ent) {
+            q_->memcpy(kv.fp4_kv_data + (size_t) dst_ent * 256u, kv.fp4_kv_data + (size_t) src_ent * 256u, 256u);
+            q_->memcpy(kv.fp4_kv_scale + (size_t) dst_ent * 32u, kv.fp4_kv_scale + (size_t) src_ent * 32u, 32u);
+            q_->memcpy(kv.idx_k_data + (size_t) dst_ent * 64u, kv.idx_k_data + (size_t) src_ent * 64u, 64u);
+            q_->memcpy(kv.idx_k_scale + (size_t) dst_ent * 4u, kv.idx_k_scale + (size_t) src_ent * 4u, 4u);
+        };
+        for (size_t slot = 0u; slot < kv_caches_.size(); ++slot) {
+            Csa2SourceKvCache& kv = kv_caches_[slot];
+            const uint32_t r = (uint32_t) kv.ratio;
+            const auto& plan = last_tree_kv_plans_[slot];
+            const uint32_t base_ent = plan.vis.base_ent;
+            if (r == 1u) {
+                for (uint32_t d = 0u; d < n_keep; ++d) {
+                    const uint32_t src_k = path[d];
+                    if (src_k != d) {
+                        copy_kv_entry(kv, base_ent + src_k, base_ent + d);
+                    }
+                }
+            } else {
+                uint32_t out_i = 0u;
+                for (uint32_t d = 0u; d < n_keep; ++d) {
+                    if (((pos0 + (int32_t) d) & 1) != 0) {
+                        const int8_t target_u = (int8_t) path[d];
+                        uint32_t found_k = out_i;
+                        for (uint32_t k = 0u; k < plan.vis.n_tmp; ++k) {
+                            if (plan.src1[k] == target_u) { found_k = k; break; }
+                        }
+                        if (found_k != out_i) {
+                            copy_kv_entry(kv, base_ent + found_k, base_ent + out_i);
+                        }
+                        ++out_i;
+                    }
+                }
+            }
+            kv.n_entries = (uint32_t) new_pos / r;
+            if (r == 2u) {
+                const bool want_staged = ((new_pos & 1) != 0);
+                kv.has_staged = want_staged;
+                if (want_staged && n_keep >= 1u) {
+                    const uint32_t last_node = path[n_keep - 1u];
+                    if (last_node < kMaxWinRollback) {
+                        const size_t off = (slot * kMaxWinRollback + (size_t) last_node) * hp_.d_kv;
+                        q_->memcpy(kv.stage_ckv, dev_win_ckv_ + off, hp_.d_kv * sizeof(float));
+                        q_->memcpy(kv.stage_cgate, dev_win_cgate_ + off, hp_.d_kv * sizeof(float));
+                    }
+                }
+            }
+        }
+    }
+
     /// Chunked prompt Prefill for Decode/Prefill benchmarking with optional official CED L21..39 tail-128 pruning
     /// (aligned chunk boundary at `T - swa_window` -> zero overlapping device memcpy!) and optional DSpark context inject.
     bool prefill_prompt_for_decode(const std::vector<int32_t>& prompt_tokens, std::vector<float>& last_logits,
@@ -3373,11 +3650,23 @@ private:
     bool forward_chunk(const int32_t* tokens, const uint8_t* is_dead_in, uint32_t tc, int32_t pos0,
                        bool skip_ced_decoder, int32_t swa_min_pos_dec, const std::vector<int32_t>& eval_local_pos,
                        std::vector<float>& eval_logits_out, ChunkHooks* hooks, std::string& err,
-                       const float* custom_embd_chunk = nullptr) {
+                       const float* custom_embd_chunk = nullptr,
+                       const archi_own::ds4_tree::Ds4TreeMeta* tree_meta = nullptr) {
         const uint32_t D = hp_.d_model;
         const uint32_t HC = hp_.hc_count;
         const uint32_t D_hc = HC * D;
         constexpr uint32_t kMicroT = 64u;
+        const bool tree_active = (tree_meta != nullptr && tree_meta->is_tree != 0u &&
+                                  tc > 1u && tc <= kMaxWinRollback && tc <= archi_own::ds4_tree::kMaxTreeNodes);
+        archi_own::ds4_tree::Ds4ExplicitPos win_explicit_pos{};
+        if (tree_active) {
+            win_explicit_pos.active = 1u;
+            for (uint32_t w = 0u; w < tc; ++w) {
+                win_explicit_pos.pos[w] = pos0 + (int32_t) tree_meta->pos_off[w];
+            }
+        }
+        for (auto& pl : last_tree_kv_plans_) pl = archi_own::ds4_tree::Ds4TreeKvPlan{};
+
         if (tc <= 6u) {
             ++l1_round_seq_;
             round_l1_promotions_ = 0u;
@@ -3389,6 +3678,23 @@ private:
         if ((int32_t) token_history_.size() != pos0) {
             err = "Ds4Engine: non-contiguous pos0 (" + std::to_string(pos0) + " vs " + std::to_string(token_history_.size()) + ")";
             return false;
+        }
+        // Compute tree ancestor-chain Engram rows BEFORE appending window tokens (guaranteed zero sibling leakage!).
+        std::vector<uint32_t> precomputed_tree_engram;
+        if (has_engram_ && tree_active) {
+            precomputed_tree_engram.resize((size_t) tc * kDs4EngramHeads);
+            const int32_t* h_tok = token_history_.empty() ? nullptr : token_history_.data();
+            const uint8_t* h_dead = dead_history_.empty() ? nullptr : dead_history_.data();
+            for (uint32_t w = 0u; w < tc; ++w) {
+                int32_t prev3[3];
+                uint8_t dead3[3];
+                archi_own::ds4_tree::trace_ancestor_prev3(w, *tree_meta, tokens, is_dead_in,
+                                                          h_tok, h_dead, pos0, prev3, dead3);
+                const bool cur_dead = (is_dead_in != nullptr) && (is_dead_in[w] != 0u);
+                engram_reader_.compute_row_ids_one(tokens[w], prev3,
+                                                   precomputed_tree_engram.data() + (size_t) w * kDs4EngramHeads,
+                                                   cur_dead, dead3);
+            }
         }
         token_history_.insert(token_history_.end(), tokens, tokens + tc);
         if (is_dead_in != nullptr) dead_history_.insert(dead_history_.end(), is_dead_in, is_dead_in + tc);
@@ -3419,16 +3725,20 @@ private:
         bool win_eng_async_active = false;
         const auto t_eng0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (has_engram_) {
-            const size_t total_t = token_history_.size();
-            const size_t win0 = (pos0 >= 4) ? (size_t) (pos0 - 4) : 0u;
-            const size_t win_n = total_t - win0;
-            std::vector<uint32_t> win_rows(win_n * kDs4EngramHeads);
-            engram_reader_.compute_row_ids_batch(token_history_.data() + win0, win_n, nullptr, win_rows.data(),
-                                                 dead_history_.data() + win0, nullptr);
-            chunk_engram_rows.resize((size_t) tc * kDs4EngramHeads);
-            const size_t skip = (size_t) pos0 - win0;
-            std::memcpy(chunk_engram_rows.data(), win_rows.data() + skip * kDs4EngramHeads,
-                        (size_t) tc * kDs4EngramHeads * sizeof(uint32_t));
+            if (tree_active) {
+                chunk_engram_rows = std::move(precomputed_tree_engram);
+            } else {
+                const size_t total_t = token_history_.size();
+                const size_t win0 = (pos0 >= 4) ? (size_t) (pos0 - 4) : 0u;
+                const size_t win_n = total_t - win0;
+                std::vector<uint32_t> win_rows(win_n * kDs4EngramHeads);
+                engram_reader_.compute_row_ids_batch(token_history_.data() + win0, win_n, nullptr, win_rows.data(),
+                                                     dead_history_.data() + win0, nullptr);
+                chunk_engram_rows.resize((size_t) tc * kDs4EngramHeads);
+                const size_t skip = (size_t) pos0 - win0;
+                std::memcpy(chunk_engram_rows.data(), win_rows.data() + skip * kDs4EngramHeads,
+                            (size_t) tc * kDs4EngramHeads * sizeof(uint32_t));
+            }
             if (tc <= 6u && eng_row_stride <= kDs4EngramMxfp8SlotStride) {
                 const uint32_t n_h = hp_.ple_heads_per_layer;  // 24
                 eng_rows_l01.resize((size_t) tc * n_h);
@@ -3722,7 +4032,7 @@ private:
                                      dev_qa_norm_, cur_tc, hp_.q_lora_rank, hp_.rms_eps);
             }
 
-            // SWA-128 KV: h_norm @ attn_kv^T -> rms_norm -> tail 64d RoPE (at cur_pos0 + t)
+            // SWA-128 KV: h_norm @ attn_kv^T -> rms_norm -> tail 64d RoPE (at cur_pos0 + t, or explicit tree pos)
             {
                 const DevTensor* kvn = lp.attn_kv_a_norm;
                 if (!kvn) { err = "missing attn_kv_a_norm"; return false; }
@@ -3731,7 +4041,7 @@ private:
                 launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(kvn->ptr),
                                      dev_swa_chunk_, cur_tc, hp_.d_kv, hp_.rms_eps);
                 launch_tail_rope(*q_, dev_swa_chunk_, inv_freq, cur_tc, 1u, hp_.d_kv, hp_.rope_dim,
-                                 cur_pos0, 1, /*inverse=*/false);
+                                 cur_pos0, 1, /*inverse=*/false, win_explicit_pos);
             }
 
             // ---- (B1) Global KV & Indexer K update (KV source layers L02, L08, L14, L20) ----
@@ -3746,7 +4056,35 @@ private:
 
                 uint32_t n_new = 0;
                 const uint32_t entry0 = kv.n_entries;
-                if (ratio == 2) {
+                archi_own::ds4_tree::Ds4ExplicitPos kv_rope_pos{};
+                if (tree_active) {
+                    const auto plan = archi_own::ds4_tree::build_tree_kv_plan(*tree_meta, cur_tc, cur_pos0, ratio);
+                    last_tree_kv_plans_[(size_t) kv_slot] = plan;
+                    if (ratio == 2) {
+                        if (!dense_mm_ptr(lp.attn_compressor_gate, dev_h_norm_, dev_cgate_, cur_tc, hp_.d_kv, D,
+                                          D, hp_.d_kv, false, /*allow_xmx=*/false, err, "attn_compressor_gate")) return false;
+                        if (cur_tc <= kMaxWinRollback && dev_win_ckv_ != nullptr && dev_win_cgate_ != nullptr) {
+                            const size_t dst_off = (size_t) kv_slot * kMaxWinRollback * hp_.d_kv;
+                            q_->memcpy(dev_win_ckv_ + dst_off, dev_ckv_, (size_t) cur_tc * hp_.d_kv * sizeof(float));
+                            q_->memcpy(dev_win_cgate_ + dst_off, dev_cgate_, (size_t) cur_tc * hp_.d_kv * sizeof(float));
+                        }
+                        n_new = plan.vis.n_tmp;
+                        if (n_new > 0u) {
+                            launch_compress_2to1_tree_norm(*q_, dev_ckv_, dev_cgate_, kv.stage_ckv, kv.stage_cgate,
+                                                           reinterpret_cast<const float*>(cnorm->ptr),
+                                                           dev_comp_latent_, plan, hp_.rms_eps);
+                        }
+                        // Note: kv.stage_ckv / kv.has_staged remain untouched until commit_verified_prefix_tree!
+                    } else {
+                        n_new = plan.vis.n_tmp;
+                        launch_rms_norm_rows(*q_, dev_ckv_, reinterpret_cast<const float*>(cnorm->ptr),
+                                             dev_comp_latent_, n_new, hp_.d_kv, hp_.rms_eps);
+                    }
+                    if (n_new > 0u) {
+                        kv_rope_pos.active = 1u;
+                        for (uint32_t k = 0u; k < n_new; ++k) kv_rope_pos.pos[k] = plan.rope_pos[k];
+                    }
+                } else if (ratio == 2) {
                     if (!dense_mm_ptr(lp.attn_compressor_gate, dev_h_norm_, dev_cgate_, cur_tc, hp_.d_kv, D,
                                       D, hp_.d_kv, false, /*allow_xmx=*/false, err, "attn_compressor_gate")) return false;
                     // Save uncompressed window vectors for exact odd-token rollback during speculative verify (tc > 1 only)!
@@ -3782,12 +4120,12 @@ private:
                     launch_rms_norm_rows(*q_, dev_idx_k_tmp_, reinterpret_cast<const float*>(ikn->ptr),
                                          dev_idx_k_tmp_, n_new, hp_.idx_key_length, hp_.rms_eps);
                     launch_tail_rope(*q_, dev_idx_k_tmp_, inv_freq, n_new, 1u, hp_.idx_key_length, hp_.rope_dim,
-                                     (int32_t) entry0 * ratio, ratio, /*inverse=*/false);
+                                     (int32_t) entry0 * ratio, ratio, /*inverse=*/false, kv_rope_pos);
                     launch_quant_indexer_k_fp4(*q_, dev_idx_k_tmp_, kv, entry0, n_new);
 
                     // Global KV: tail RoPE at entry*ratio, then FP4 E2M1+E4M3FN!
                     launch_tail_rope(*q_, dev_comp_latent_, inv_freq, n_new, 1u, hp_.d_kv, hp_.rope_dim,
-                                     (int32_t) entry0 * ratio, ratio, /*inverse=*/false);
+                                     (int32_t) entry0 * ratio, ratio, /*inverse=*/false, kv_rope_pos);
                     launch_quant_compress_kv_fp4(*q_, dev_comp_latent_, kv, entry0, n_new);
                     kv.n_entries += n_new;
                 }
@@ -3829,7 +4167,13 @@ private:
                                       D, hp_.idx_head_count, false, /*allow_xmx=*/false, err, "indexer.proj")) return false;
                     launch_scale_inplace(*q_, dev_iw_, (size_t) cur_tc * hp_.idx_head_count, proj_scale);
 
-                    const uint32_t max_n_vis = (uint32_t) ((cur_pos0 + (int32_t) cur_tc) / ratio);
+                    const archi_own::ds4_tree::Ds4TreeKvVis cur_vis =
+                        (tree_active && (size_t) kv_slot < last_tree_kv_plans_.size())
+                            ? last_tree_kv_plans_[(size_t) kv_slot].vis
+                            : archi_own::ds4_tree::Ds4TreeKvVis{};
+                    const uint32_t max_n_vis = tree_active
+                                                   ? (cur_vis.base_ent + cur_vis.n_tmp)
+                                                   : (uint32_t) ((cur_pos0 + (int32_t) cur_tc) / ratio);
                     const uint32_t max_n_blks = (max_n_vis > 0u) ? ((max_n_vis + hp_.cand_block_size - 1u) / hp_.cand_block_size) : 0u;
                     if (do_coarse) cand_active_l20 = (max_n_blks > hp_.cand_top_k_blocks);
 
@@ -3847,7 +4191,7 @@ private:
                                           dev_iq_, mc, iq_dim, hp_.q_lora_rank, hp_.q_lora_rank, iq_dim,
                                           false, /*allow_xmx=*/false, err, "indexer.attn_q_b")) return false;
                         launch_tail_rope(*q_, dev_iq_, inv_freq, mc, hp_.idx_head_count, hp_.idx_key_length, hp_.rope_dim,
-                                         m_pos0, 1, /*inverse=*/false);
+                                         m_pos0, 1, /*inverse=*/false, win_explicit_pos);
 
                         if (max_n_vis == 0u) {
                             q_->memset(dev_active_cnt_ + t0, 0, mc * sizeof(int32_t));
@@ -3856,21 +4200,21 @@ private:
 
                         if (do_coarse && cand_active_l20) {
                             launch_indexer_score_all(*q_, dev_iq_, dev_iw_ + (size_t) t0 * hp_.idx_head_count,
-                                                     kv, dev_idx_scores_, mc, hp_.idx_head_count, max_n_vis, m_pos0, ratio);
+                                                     kv, dev_idx_scores_, mc, hp_.idx_head_count, max_n_vis, m_pos0, ratio, cur_vis);
                             launch_indexer_block_max(*q_, dev_idx_scores_, dev_idx_blk_scores_, mc, max_n_vis,
-                                                     max_n_blks, hp_.cand_block_size, m_pos0, ratio);
+                                                     max_n_blks, hp_.cand_block_size, m_pos0, ratio, cur_vis);
                             // Step DS3-0: sort Coarse cand_blocks ascending in SLM so Fine/Reindex tie-breaks
                             // (especially ReLU 0.0f ties) deterministically match CPU partial_sort ascending ID order!
                             launch_radix_topk_gpu(*q_, dev_idx_blk_scores_, nullptr,
                                                   dev_cand_blocks_l20_ + (size_t) t0 * hp_.cand_top_k_blocks,
                                                   dev_cand_cnt_l20_ + t0, mc, max_n_blks, hp_.cand_top_k_blocks,
                                                   m_pos0, /*count_mode=*/2, ratio, hp_.cand_block_size, 0u,
-                                                  /*sort_asc=*/true);
+                                                  /*sort_asc=*/true, cur_vis);
                             launch_indexer_gather_block_scores(*q_, dev_idx_scores_,
                                                                dev_cand_blocks_l20_ + (size_t) t0 * hp_.cand_top_k_blocks,
                                                                dev_idx_cand_scores_, dev_idx_cand_ids_,
                                                                mc, max_n_vis, hp_.cand_top_k_blocks, hp_.cand_block_size,
-                                                               m_pos0, ratio);
+                                                               m_pos0, ratio, cur_vis);
                             const uint32_t max_cands = hp_.cand_top_k_blocks * hp_.cand_block_size;
                             launch_radix_topk_gpu(*q_, dev_idx_cand_scores_, dev_idx_cand_ids_,
                                                   dev_active_idx_ + (size_t) t0 * hp_.idx_top_k,
@@ -3882,7 +4226,7 @@ private:
                                                             kv, dev_cand_blocks_l20_ + (size_t) t0 * hp_.cand_top_k_blocks,
                                                             dev_idx_cand_scores_, dev_idx_cand_ids_,
                                                             mc, hp_.idx_head_count, hp_.cand_top_k_blocks,
-                                                            hp_.cand_top_k_blocks, hp_.cand_block_size, m_pos0, ratio);
+                                                            hp_.cand_top_k_blocks, hp_.cand_block_size, m_pos0, ratio, cur_vis);
                             const uint32_t max_cands = hp_.cand_top_k_blocks * hp_.cand_block_size;
                             launch_radix_topk_gpu(*q_, dev_idx_cand_scores_, dev_idx_cand_ids_,
                                                   dev_active_idx_ + (size_t) t0 * hp_.idx_top_k,
@@ -3896,15 +4240,15 @@ private:
                                                       dev_active_idx_ + (size_t) t0 * hp_.idx_top_k,
                                                       dev_active_cnt_ + t0, mc, max_n_vis, hp_.idx_top_k,
                                                       m_pos0, /*count_mode=*/1, ratio, hp_.cand_block_size, 0u,
-                                                      /*sort_asc=*/false);
+                                                      /*sort_asc=*/false, cur_vis);
                             } else {
                                 launch_indexer_score_all(*q_, dev_iq_, dev_iw_ + (size_t) t0 * hp_.idx_head_count,
-                                                         kv, dev_idx_scores_, mc, hp_.idx_head_count, max_n_vis, m_pos0, ratio);
+                                                         kv, dev_idx_scores_, mc, hp_.idx_head_count, max_n_vis, m_pos0, ratio, cur_vis);
                                 launch_radix_topk_gpu(*q_, dev_idx_scores_, nullptr,
                                                       dev_active_idx_ + (size_t) t0 * hp_.idx_top_k,
                                                       dev_active_cnt_ + t0, mc, max_n_vis, hp_.idx_top_k,
                                                       m_pos0, /*count_mode=*/1, ratio, hp_.cand_block_size, 0u,
-                                                      /*sort_asc=*/true);
+                                                      /*sort_asc=*/true, cur_vis);
                             }
                         }
                     }
@@ -3962,7 +4306,7 @@ private:
                                       dev_q_micro_, mc, q_full, hp_.q_lora_rank, hp_.q_lora_rank, q_full,
                                       false, /*allow_xmx=*/true, err, "attn_q_b")) return false;
                     launch_tail_rope(*q_, dev_q_micro_, inv_freq, mc, hp_.n_head, hp_.d_kv, hp_.rope_dim,
-                                     m_pos0, 1, /*inverse=*/false);
+                                     m_pos0, 1, /*inverse=*/false, win_explicit_pos);
 
                     const int32_t layer_swa_min = ((int32_t) L > hp_.cand_source_layer) ? swa_min_pos_dec : 0;
                     launch_csa2_gqa_attn_derope(*q_, dev_q_micro_, swa_rings_[L],
@@ -3972,7 +4316,8 @@ private:
                                                 reinterpret_cast<const float*>(w_sinks->ptr), inv_freq,
                                                 dev_o_micro_, mc, hp_.n_head, hp_.swa_window, hp_.idx_top_k,
                                                 hp_.rope_dim, m_pos0, use_global, /*block_uniform=*/false,
-                                                layer_swa_min);
+                                                layer_swa_min,
+                                                tree_active ? *tree_meta : archi_own::ds4_tree::Ds4TreeMeta{});
 
                     // P0-9: 8-Group block-diagonal Output LoRA (`attn_output_a` -> `attn_output_b`)
                     // Fast path for T <= 6: single fused 2D grouped kernel (24 launches -> 1 launch/layer!).
@@ -5995,6 +6340,7 @@ private:
     float* dev_batched_out_ = nullptr;
     float* dev_slot_out_ = nullptr;
     float* dev_slot_wts_ = nullptr;
+    std::array<archi_own::ds4_tree::Ds4TreeKvPlan, 4> last_tree_kv_plans_{};
     Ds4ExpertTaskDesc* dev_task_ring_ = nullptr;
     float* dev_win_ckv_ = nullptr;
     float* dev_win_cgate_ = nullptr;

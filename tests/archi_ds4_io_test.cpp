@@ -31,6 +31,7 @@
 #include "ds4/memory/ds4_io_common.hpp"
 #include "ds4/memory/dual_nvme_expert_reader.hpp"
 #include "ds4/memory/l1_hysteresis_policy.hpp"
+#include "ds4/memory/ds4_tree_spec.hpp"
 #include "../engine_ds4/app/ds4_sampler.hpp"
 
 namespace fs = std::filesystem;
@@ -1131,6 +1132,231 @@ static void test14_l1_pass3_margin_and_fair_layer_distribution() {
     }
 }
 
+static void test15_hybrid_tree_topology_ngram_and_compaction() {
+    std::puts("[15] Phase XT-7B: Ds4TreeMeta T0/T1/T2 topology, ancestor N-gram trace, CSA2 KV plan & compaction invariants");
+    using namespace archi_own::ds4_tree;
+
+    // 1. T0 Linear fast-path (W=6, is_tree==0)
+    const Ds4TreeMeta t0 = make_linear_tree_meta(6u);
+    CHECK(t0.is_tree == 0u);
+    for (uint32_t w = 0u; w < 6u; ++w) {
+        CHECK(t0.parent[w] == (w == 0u ? -1 : (int8_t) (w - 1u)));
+        CHECK(t0.pos_off[w] == (uint8_t) w);
+        CHECK(t0.tree_mask[w] == (uint8_t) ((1u << (w + 1u)) - 1u));
+    }
+
+    // 2. T1 Root Branch (2+2+1): parent=[-1, 0, 0, 1, 2, 3], pos_off=[0, 1, 1, 2, 2, 3]
+    const Ds4TreeMeta t1 = make_canonical_t1_meta();
+    CHECK(t1.is_tree == 1u);
+    const uint8_t exp_t1_pos[6]  = {0u, 1u, 1u, 2u, 2u, 3u};
+    const uint8_t exp_t1_mask[6] = {0x01u, 0x03u, 0x05u, 0x0Bu, 0x15u, 0x2Bu};
+    for (uint32_t w = 0u; w < 6u; ++w) {
+        CHECK(t1.pos_off[w] == exp_t1_pos[w]);
+        CHECK(t1.tree_mask[w] == exp_t1_mask[w]);
+    }
+    // Verify sibling isolation in T1: n2 must not see n1; n4 must see {0,2,4} only (never n1/n3/n5)
+    CHECK(((t1.tree_mask[2] >> 1) & 1u) == 0u);
+    CHECK(((t1.tree_mask[4] >> 1) & 1u) == 0u);
+    CHECK(((t1.tree_mask[4] >> 3) & 1u) == 0u);
+    CHECK(((t1.tree_mask[5] >> 2) & 1u) == 0u);
+    CHECK(((t1.tree_mask[5] >> 4) & 1u) == 0u);
+
+    // 3. T2 Depth-1 Branch (1+2+2): parent=[-1, 0, 1, 1, 2, 3], pos_off=[0, 1, 2, 2, 3, 3]
+    const Ds4TreeMeta t2 = make_canonical_t2_meta();
+    CHECK(t2.is_tree == 1u);
+    const uint8_t exp_t2_pos[6]  = {0u, 1u, 2u, 2u, 3u, 3u};
+    const uint8_t exp_t2_mask[6] = {0x01u, 0x03u, 0x07u, 0x0Bu, 0x17u, 0x2Bu};
+    for (uint32_t w = 0u; w < 6u; ++w) {
+        CHECK(t2.pos_off[w] == exp_t2_pos[w]);
+        CHECK(t2.tree_mask[w] == exp_t2_mask[w]);
+    }
+    // Invalid non-topological parent (parent[w] >= w) must be rejected
+    Ds4TreeMeta bad{};
+    const int8_t bad_p[4] = {-1, 2, 0, 1};
+    CHECK(!build_tree_meta_from_parents(bad_p, 4u, bad));
+
+    // 4. Ancestor-chain N-gram trace (no sibling leakage + history lookback + dead cut)
+    const int32_t hist_toks[4] = {10, 20, 30, 40};
+    const uint8_t hist_dead[4] = {0u, 1u, 0u, 0u};
+    const int32_t win_toks[6]  = {100, 101, 201, 102, 202, 103};
+    const uint8_t win_dead[6]  = {0u, 0u, 0u, 0u, 0u, 0u};
+    int32_t p3[3]{};
+    uint8_t d3[3]{};
+    // T1 node 4 (b2, path [0=100, 2=201, 4=202]): prev3 must be [hist[3]=40, 100, 201] (NEVER 101 or 102!)
+    trace_ancestor_prev3(4u, t1, win_toks, win_dead, hist_toks, hist_dead, 4, p3, d3);
+    CHECK(p3[0] == 40 && p3[1] == 100 && p3[2] == 201);
+    CHECK(d3[0] == 0u && d3[1] == 0u && d3[2] == 0u);
+    // T1 node 2 (b1, path [0=100, 2=201]): prev3 must be [hist[2]=30, hist[3]=40, 100]
+    trace_ancestor_prev3(2u, t1, win_toks, win_dead, hist_toks, hist_dead, 4, p3, d3);
+    CHECK(p3[0] == 30 && p3[1] == 40 && p3[2] == 100);
+    // T1 node 0 (anchor): prev3 must be [hist[1]=20 (dead!), hist[2]=30, hist[3]=40]
+    trace_ancestor_prev3(0u, t1, win_toks, win_dead, hist_toks, hist_dead, 4, p3, d3);
+    CHECK(p3[0] == 20 && p3[1] == 30 && p3[2] == 40);
+    CHECK(d3[0] == 1u && d3[1] == 0u && d3[2] == 0u);
+    // T2 node 5 (b3, path [0=100, 1=101, 3=102, 5=103]): prev3 must be [100, 101, 102] (NEVER node 2=201 or 4=202!)
+    trace_ancestor_prev3(5u, t2, win_toks, win_dead, hist_toks, hist_dead, 4, p3, d3);
+    CHECK(p3[0] == 100 && p3[1] == 101 && p3[2] == 102);
+
+    // 5. CSA2 Global KV tree visibility plan (ratio==2 even & odd pos0, ratio==1)
+    {
+        // T1 @ even pos0=10 (ratio=2 -> base_ent=5): odd P_u nodes are n1(P=11), n2(P=11), n5(P=13) -> 3 pairs
+        const Ds4TreeKvPlan pe = build_tree_kv_plan(t1, 6u, 10, 2);
+        CHECK(pe.vis.active == 1u && pe.vis.base_ent == 5u && pe.vis.n_tmp == 3u);
+        CHECK(pe.src0[0] == 0 && pe.src1[0] == 1 && pe.rope_pos[0] == 10);
+        CHECK(pe.src0[1] == 0 && pe.src1[1] == 2 && pe.rope_pos[1] == 10);
+        CHECK(pe.src0[2] == 3 && pe.src1[2] == 5 && pe.rope_pos[2] == 12);
+        // n4 (branch 2, P=12) must see pair 1 (0,n2) ONLY, NEVER pair 0 (0,n1) or pair 2 (n3,n5)!
+        CHECK(!tree_kv_entry_visible(pe.vis, 4u, 5));
+        CHECK(tree_kv_entry_visible(pe.vis, 4u, 6));
+        CHECK(!tree_kv_entry_visible(pe.vis, 4u, 7));
+        // n5 (branch 1, P=13) must see pair 0 & pair 2 ONLY, NEVER pair 1!
+        CHECK(tree_kv_entry_visible(pe.vis, 5u, 5));
+        CHECK(!tree_kv_entry_visible(pe.vis, 5u, 6));
+        CHECK(tree_kv_entry_visible(pe.vis, 5u, 7));
+
+        // T1 @ odd pos0=11 (ratio=2 -> base_ent=5): odd P_u nodes are n0(P=11, staged!), n3(P=13), n4(P=13) -> 3 pairs
+        const Ds4TreeKvPlan po = build_tree_kv_plan(t1, 6u, 11, 2);
+        CHECK(po.vis.active == 1u && po.vis.base_ent == 5u && po.vis.n_tmp == 3u);
+        CHECK(po.src0[0] == -1 && po.src1[0] == 0 && po.rope_pos[0] == 10);
+        CHECK(po.src0[1] == 1  && po.src1[1] == 3 && po.rope_pos[1] == 12);
+        CHECK(po.src0[2] == 2  && po.src1[2] == 4 && po.rope_pos[2] == 12);
+        // n4 sees pair 0 (staged,n0) and pair 2 (n2,n4) ONLY, NEVER pair 1 (n1,n3)!
+        CHECK(tree_kv_entry_visible(po.vis, 4u, 5));
+        CHECK(!tree_kv_entry_visible(po.vis, 4u, 6));
+        CHECK(tree_kv_entry_visible(po.vis, 4u, 7));
+    }
+
+    // 6. Ascending in-place compaction invariant (`path[d] >= d`) for every valid path in T1 and T2
+    const uint32_t t1_p1[4] = {0u, 1u, 3u, 5u};
+    const uint32_t t1_p2[3] = {0u, 2u, 4u};
+    const uint32_t t2_p1[4] = {0u, 1u, 2u, 4u};
+    const uint32_t t2_p2[4] = {0u, 1u, 3u, 5u};
+    const uint32_t bad_path[3] = {0u, 2u, 3u};  // parent[3]==1 != 2 in T1!
+    CHECK(check_in_place_compaction_invariant(t1_p1, 4u, t1, 6u));
+    CHECK(check_in_place_compaction_invariant(t1_p2, 3u, t1, 6u));
+    CHECK(check_in_place_compaction_invariant(t2_p1, 4u, t2, 6u));
+    CHECK(check_in_place_compaction_invariant(t2_p2, 4u, t2, 6u));
+    CHECK(!check_in_place_compaction_invariant(bad_path, 3u, t1, 6u));
+}
+
+static void test16_multi_branch_residual_rejection_sampling() {
+    std::puts("[16] Phase XT-7B: Multi-branch without-replacement Iterative Residual Rejection Sampling (200k x 4 cases TV & Chi-Sq)");
+    using namespace archi_ds4;
+    archi_own::lang_guard::BiasGroupRegistry reg;
+    std::string gerr;
+
+    struct CaseSpec {
+        const char* name;
+        size_t n_branches;
+        std::vector<double> p_probs;
+        std::vector<double> q_probs;
+        uint64_t seed;
+    };
+    const std::vector<CaseSpec> cases = {
+        // Case 1: 2-branch Japanese-like bimodal split (dense distribution, moderate mismatch)
+        {"2br_bimodal_dense", 2u,
+         {0.34, 0.29, 0.14, 0.09, 0.06, 0.04, 0.025, 0.015},
+         {0.26, 0.36, 0.12, 0.11, 0.07, 0.04, 0.02, 0.02},
+         2026121911ull},
+        // Case 2: 3-branch multi-way split (exercises 3 sequential residual updates)
+        {"3br_multiway", 3u,
+         {0.28, 0.24, 0.20, 0.12, 0.08, 0.05, 0.03},
+         {0.18, 0.30, 0.15, 0.17, 0.10, 0.06, 0.04},
+         2026121922ull},
+        // Case 3: Sparse vs dense support mismatch (tokens present in P but absent in Q, and vice versa)
+        {"2br_sparse_mismatch", 2u,
+         {0.40, 0.00, 0.25, 0.20, 0.00, 0.10, 0.05, 0.00},
+         {0.15, 0.35, 0.10, 0.00, 0.25, 0.00, 0.05, 0.10},
+         2026121933ull},
+        // Case 4: Extreme probability case (0.995 vs 0.005 peak inversion -> tests numerical stability & residual norm)
+        {"2br_extreme_prob", 2u,
+         {0.004, 0.990, 0.003, 0.002, 0.001},
+         {0.992, 0.003, 0.002, 0.002, 0.001},
+         2026121944ull},
+    };
+
+    for (const auto& cs : cases) {
+        const size_t V = cs.p_probs.size();
+        Ds4ServeSampling sp{};
+        sp.base.temperature = 0.6f;
+        sp.base.seed = cs.seed;
+        Ds4TokenSampler sampler;
+        sampler.prepare((uint32_t) V, sp, reg, gerr);
+        CHECK(gerr.empty());
+
+        SparseProbDist p_dist, q_base;
+        for (size_t v = 0u; v < V; ++v) {
+            if (cs.p_probs[v] > 0.0) p_dist.items.emplace_back((int32_t) v, cs.p_probs[v]);
+            if (cs.q_probs[v] > 0.0) q_base.items.emplace_back((int32_t) v, cs.q_probs[v]);
+        }
+
+        constexpr int kTrials = 200000;
+        std::vector<int> counts(V, 0);
+        int acc_br0 = 0, acc_br_extra = 0;
+
+        for (int t = 0; t < kTrials; ++t) {
+            int32_t c_toks[4]{};
+            SparseProbDist c_dists[4];
+            size_t k_act = 0u;
+            SparseProbDist q_cur = q_base;
+            for (size_t bi = 0u; bi < cs.n_branches; ++bi) {
+                if (q_cur.items.empty()) break;
+                const int32_t x = sampler.sample_from_dist(q_cur);
+                c_toks[k_act] = x;
+                c_dists[k_act] = q_cur;
+                ++k_act;
+                if (bi + 1u < cs.n_branches) {
+                    SparseProbDist q_next;
+                    double rem_top = 0.0;
+                    if (!Ds4TokenSampler::build_without_replacement_dist(q_cur, x, q_next, rem_top)) break;
+                    q_cur = std::move(q_next);
+                }
+            }
+            // All drawn sibling tokens must be strictly distinct (without replacement!)
+            for (size_t i = 0u; i < k_act; ++i) {
+                for (size_t j = i + 1u; j < k_act; ++j) {
+                    CHECK(c_toks[i] != c_toks[j]);
+                }
+            }
+
+            int32_t out_tok = -1;
+            const int hit = sampler.speculative_accept_or_resample_multi(p_dist, c_toks, c_dists, k_act, out_tok);
+            CHECK(out_tok >= 0 && (size_t) out_tok < V);
+            CHECK(p_dist.prob_of(out_tok) > 0.0);
+            if (hit == 0) ++acc_br0;
+            else if (hit > 0) ++acc_br_extra;
+            ++counts[(size_t) out_tok];
+        }
+
+        double tv = 0.0, chi2 = 0.0;
+        int valid_bins = 0;
+        for (size_t v = 0u; v < V; ++v) {
+            const double pv = p_dist.prob_of((int32_t) v);
+            const double emp = (double) counts[v] / (double) kTrials;
+            tv += 0.5 * std::fabs(emp - pv);
+            if (pv == 0.0) {
+                CHECK(counts[v] == 0);
+            } else {
+                const double exp_cnt = pv * (double) kTrials;
+                if (exp_cnt >= 5.0) {
+                    const double diff = (double) counts[v] - exp_cnt;
+                    chi2 += (diff * diff) / exp_cnt;
+                    ++valid_bins;
+                }
+            }
+        }
+        const int df = (valid_bins > 1) ? (valid_bins - 1) : 1;
+        const double chi2_limit = (double) df + 4.5 * std::sqrt(2.0 * (double) df) + 12.0;
+        std::printf("  %-20s (k=%zu): TV=%.5f chi2=%.2f (df=%d, lim=%.1f) acc_b0=%.4f rescue_b1+=%.4f tot_acc=%.4f\n",
+                    cs.name, cs.n_branches, tv, chi2, df, chi2_limit,
+                    (double) acc_br0 / (double) kTrials, (double) acc_br_extra / (double) kTrials,
+                    (double) (acc_br0 + acc_br_extra) / (double) kTrials);
+        CHECK(tv < 0.005);
+        CHECK(chi2 < chi2_limit);
+        CHECK(acc_br_extra > 0);  // Extra branches must actually rescue rejected drafts!
+    }
+}
+
 int main() {
     test1_integrity_and_fallback();
     test2_dispatch_probe_and_peer_retry();
@@ -1145,10 +1371,12 @@ int main() {
     test12_stochastic_draft_temp_scale_lossless();
     test13_l1_hysteresis_policy();
     test14_l1_pass3_margin_and_fair_layer_distribution();
+    test15_hybrid_tree_topology_ngram_and_compaction();
+    test16_multi_branch_residual_rejection_sampling();
     if (g_fail != 0) {
         std::printf("archi_ds4_io_test: %d FAILED\n", g_fail);
         return 1;
     }
-    std::puts("archi_ds4_io_test: all 14 test groups passed");
+    std::puts("archi_ds4_io_test: all 16 test groups passed");
     return 0;
 }

@@ -47,6 +47,7 @@
 #include "csa2_attn_b70.hpp"
 #include "ds4_router_moe_b70.hpp"
 #include "../oracle/ds4_math_core.hpp"
+#include "../memory/ds4_tree_spec.hpp"
 
 namespace archi_own::ds4_dspark {
 
@@ -468,6 +469,133 @@ struct DsparkMarkovArgmaxStage2Kernel {
         }
         out_tok_slot[0] = best_id;
         prev_tok_ptr[0] = best_id;
+    }
+};
+
+/// Phase XT-7B: Fused Markov bias + base_logits + block-wise Top-2 reduction (Stage 1: vocab -> n_groups x 2 partials).
+/// Reuses existing `dev_arg_vals_[0..2*n_groups-1]` and `dev_arg_ids_[0..2*n_groups-1]` (n_groups <= 128 -> 0 B extra VRAM!).
+/// Zero `#pragma clang fp contract(off)`, deterministic lowest-ID tie-break matching Stage 1 Argmax bit-for-bit.
+struct DsparkMarkovBiasTop2Stage1Kernel {
+    const void* markov_w2;      // [vocab, R] in BF16(30) or F32(0)
+    const float* w1_prev;       // [R]
+    const float* base_logits_i; // [vocab]
+    float* part_vals;           // [2 * n_groups]: [0..n_groups-1]=best1, [n_groups..2*n_groups-1]=best2
+    int32_t* part_ids;          // [2 * n_groups]
+    uint32_t vocab;
+    uint32_t R;
+    int32_t w2_type;            // 30 = BF16, 0 = F32
+    sycl::local_accessor<float, 1> sm_v1;    // [16]
+    sycl::local_accessor<int32_t, 1> sm_id1; // [16]
+    sycl::local_accessor<float, 1> sm_v2;    // [16]
+    sycl::local_accessor<int32_t, 1> sm_id2; // [16]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();      // 0..15
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();     // 0..15
+        const uint32_t gid = (uint32_t) it.get_group(0);
+        const uint32_t n_groups = (uint32_t) it.get_group_range(0);
+        const uint32_t total_sgs = n_groups * 16u;
+        const uint32_t global_sg = gid * 16u + sg_id;
+
+        float b1_v = -1e38f;
+        int32_t b1_id = 0;
+        float b2_v = -1e38f;
+        int32_t b2_id = 0;
+
+        for (uint32_t v = global_sg; v < vocab; v += total_sgs) {
+            float acc = 0.0f;
+            if (w2_type == 30) {
+                const uint16_t* row = reinterpret_cast<const uint16_t*>(markov_w2) + (size_t) v * R;
+                for (uint32_t r = lane; r < R; r += 16u) {
+                    const float w = sycl::bit_cast<float>((uint32_t) row[r] << 16);
+                    acc = sycl::fma(w, w1_prev[r], acc);
+                }
+            } else {
+                const float* row = reinterpret_cast<const float*>(markov_w2) + (size_t) v * R;
+                for (uint32_t r = lane; r < R; r += 16u) {
+                    acc = sycl::fma(row[r], w1_prev[r], acc);
+                }
+            }
+            const float bias = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0u) {
+                const float logit = base_logits_i[v] + bias;
+                const int32_t vid = (int32_t) v;
+                if (logit > b1_v || (logit == b1_v && vid < b1_id)) {
+                    b2_v = b1_v;
+                    b2_id = b1_id;
+                    b1_v = logit;
+                    b1_id = vid;
+                } else if (logit > b2_v || (logit == b2_v && vid < b2_id)) {
+                    b2_v = logit;
+                    b2_id = vid;
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            sm_v1[sg_id] = b1_v;
+            sm_id1[sg_id] = b1_id;
+            sm_v2[sg_id] = b2_v;
+            sm_id2[sg_id] = b2_id;
+        }
+        sycl::group_barrier(it.get_group());
+        if (sg_id == 0u && lane == 0u) {
+            float g1_v = -1e38f, g2_v = -1e38f;
+            int32_t g1_id = 0, g2_id = 0;
+            auto push_cand = [&](float v, int32_t id) {
+                if (v <= -1e37f) return;
+                if (v > g1_v || (v == g1_v && id < g1_id)) {
+                    if (g1_v > -1e37f && g1_id != id) { g2_v = g1_v; g2_id = g1_id; }
+                    g1_v = v; g1_id = id;
+                } else if (id != g1_id && (v > g2_v || (v == g2_v && id < g2_id))) {
+                    g2_v = v; g2_id = id;
+                }
+            };
+            for (uint32_t s = 0u; s < 16u; ++s) {
+                push_cand(sm_v1[s], sm_id1[s]);
+                push_cand(sm_v2[s], sm_id2[s]);
+            }
+            part_vals[gid] = g1_v;
+            part_ids[gid] = g1_id;
+            part_vals[n_groups + gid] = g2_v;
+            part_ids[n_groups + gid] = g2_id;
+        }
+    }
+};
+
+/// Phase XT-7B: Stage 2 Top-2 reduction (single WG over `n_groups` Top-2 partials -> writes `out_ids[0..1]`, `out_vals[0..1]`).
+struct DsparkMarkovTop2Stage2Kernel {
+    const float* part_vals;  // [2 * n_groups]
+    const int32_t* part_ids; // [2 * n_groups]
+    int32_t* out_ids;        // [2]
+    float* out_vals;         // [2]
+    int32_t* prev_tok_ptr;   // [1] updated to best1_id
+    uint32_t n_groups;
+
+    void operator()(sycl::nd_item<1> it) const {
+        if (it.get_local_id(0) != 0u) return;
+        float g1_v = -1e38f, g2_v = -1e38f;
+        int32_t g1_id = 0, g2_id = 0;
+        auto push_cand = [&](float v, int32_t id) {
+            if (v <= -1e37f) return;
+            if (v > g1_v || (v == g1_v && id < g1_id)) {
+                if (g1_v > -1e37f && g1_id != id) { g2_v = g1_v; g2_id = g1_id; }
+                g1_v = v; g1_id = id;
+            } else if (id != g1_id && (v > g2_v || (v == g2_v && id < g2_id))) {
+                g2_v = v; g2_id = id;
+            }
+        };
+        for (uint32_t i = 0u; i < n_groups; ++i) {
+            push_cand(part_vals[i], part_ids[i]);
+            push_cand(part_vals[n_groups + i], part_ids[n_groups + i]);
+        }
+        out_ids[0] = g1_id;
+        out_ids[1] = g2_id;
+        out_vals[0] = g1_v;
+        out_vals[1] = g2_v;
+        prev_tok_ptr[0] = g1_id;
     }
 };
 
@@ -909,8 +1037,494 @@ public:
         return true;
     }
 
+    /// Output of Adaptive Hybrid Chain/Tree drafting (W <= 6, topological order `parent[w] < w`).
+    struct DsparkTreeDraftResult {
+        uint32_t W = 1u;  // Total window nodes including anchor_tok at index 0 (1..6)
+        int32_t win_toks[8]{};
+        float node_confs[8]{};
+        archi_own::ds4_tree::Ds4TreeMeta meta{};
+        archi_own::ds4_tree::Ds4TreeTopology topology = archi_own::ds4_tree::Ds4TreeTopology::T0_Linear;
+    };
+
+    /// Phase XT-7B (Greedy T=0, zero 517 KB D2H): Adaptive Hybrid Chain/Tree drafting reusing ONE DSpark backbone pass.
+    /// Dynamically selects T0 (linear depth<=5), T1 (root 2-way branch 2+2+1), or T2 (depth-1 2-way branch 1+2+2)
+    /// strictly inside `W <= 1 + max_drafts <= 6`, with 0 B extra VRAM and GPU-side Top-2 extraction (20 B D2H/node).
+    bool draft_tree(int32_t anchor_tok, int32_t pos0, uint32_t max_drafts, float p_min, float p_min_decay,
+                    archi_own::ds4_tree::Ds4TreeMode mode, const archi_own::ds4_tree::Ds4TreeThresholds& thr,
+                    DsparkTreeDraftResult& out, std::string& err) {
+        using namespace archi_own::ds4_sycl;
+        using namespace archi_own::ds4_tree;
+        out = DsparkTreeDraftResult{};
+        out.W = 1u;
+        out.win_toks[0] = anchor_tok;
+        out.node_confs[0] = 1.0f;
+        out.meta = make_linear_tree_meta(1u);
+        out.topology = Ds4TreeTopology::T0_Linear;
+        if (!open_ || max_drafts == 0u) return true;
+
+        const uint32_t budget = (std::min)({max_drafts, hp_.block_size, kMaxVerifyWindow - 1u});
+        if (budget == 0u) return true;
+
+        // If mode==Off or budget < 2, run the exact legacy single-D2H linear fast path.
+        if (mode == Ds4TreeMode::Off || budget < 2u || !hp_.sample_from_anchor) {
+            std::vector<int32_t> dtoks;
+            std::vector<float> dconfs;
+            if (!draft_block(anchor_tok, pos0, budget, p_min, dtoks, dconfs, err, nullptr, p_min_decay)) return false;
+            out.W = 1u + (uint32_t) dtoks.size();
+            for (uint32_t j = 0u; j < (uint32_t) dtoks.size(); ++j) {
+                out.win_toks[1u + j] = dtoks[j];
+                out.node_confs[1u + j] = dconfs[j];
+            }
+            out.meta = make_linear_tree_meta(out.W);
+            out.topology = Ds4TreeTopology::T0_Linear;
+            return true;
+        }
+
+        const uint32_t n_block = budget;
+        if (!run_dspark_backbone(anchor_tok, pos0, n_block, err)) return false;
+
+        const uint32_t D = hp_.d_model;
+        const DevTensor* mw1 = t_mw1_ ? t_mw1_ : find_t("markov_w1.weight");
+        const DevTensor* mw2 = t_mw2_ ? t_mw2_ : find_t("markov_w2.weight");
+        const DevTensor* cp = t_conf_proj_ ? t_conf_proj_ : find_t("conf_proj.weight");
+        if (!mw1 || !mw2) { err = "Dspark: missing markov_w1/w2"; return false; }
+        const float* cp_ptr = (hp_.has_confidence_head && cp) ? reinterpret_cast<const float*>(cp->ptr) : nullptr;
+        const uint32_t R = hp_.markov_rank;
+        const uint32_t n_groups_top2 = (std::min<uint32_t>)(kTop2Groups, (vocab_size_ + 15u) / 16u);
+
+        auto eval_conf = [&](uint32_t slot_s, int32_t prev_tok) -> float {
+            h_pin_prev_tok_[0] = prev_tok;
+            q_->memcpy(dev_prev_tok_, h_pin_prev_tok_, sizeof(int32_t));
+            q_->submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> smem(16, h);
+                h.parallel_for(sycl::nd_range<1>(256, 256),
+                               detail_dspark_sycl::DsparkMarkovStepPrepKernel{
+                                   mw1->ptr, dev_conf_inp_ + (size_t) slot_s * D, cp_ptr,
+                                   dev_prev_tok_, dev_w1_prev_, dev_confs_,
+                                   D, R, vocab_size_, mw1->ggml_type, smem});
+            });
+            q_->memcpy(h_pin_confs_, dev_confs_, sizeof(float));
+            q_->wait();
+            return h_pin_confs_[0];
+        };
+
+        struct Top2Out { int32_t id1 = 0, id2 = 0; float v1 = 0.0f, v2 = -1e30f, p2 = 0.0f; };
+        auto eval_top2 = [&](uint32_t slot_s) -> Top2Out {
+            q_->submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> sm_v1(16, h);
+                sycl::local_accessor<int32_t, 1> sm_id1(16, h);
+                sycl::local_accessor<float, 1> sm_v2(16, h);
+                sycl::local_accessor<int32_t, 1> sm_id2(16, h);
+                h.parallel_for(sycl::nd_range<1>((size_t) n_groups_top2 * 256u, 256),
+                               detail_dspark_sycl::DsparkMarkovBiasTop2Stage1Kernel{
+                                   mw2->ptr, dev_w1_prev_, dev_base_logits_ + (size_t) slot_s * vocab_size_,
+                                   dev_arg_vals_, dev_arg_ids_, vocab_size_, R, mw2->ggml_type,
+                                   sm_v1, sm_id1, sm_v2, sm_id2});
+            });
+            q_->submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(16, 16),
+                               detail_dspark_sycl::DsparkMarkovTop2Stage2Kernel{
+                                   dev_arg_vals_, dev_arg_ids_, dev_draft_toks_, dev_confs_ + 1u,
+                                   dev_prev_tok_, n_groups_top2});
+            });
+            q_->memcpy(h_pin_toks_, dev_draft_toks_, 2u * sizeof(int32_t));
+            q_->memcpy(h_pin_confs_ + 1u, dev_confs_ + 1u, 2u * sizeof(float));
+            q_->wait();
+            Top2Out r{};
+            r.id1 = h_pin_toks_[0];
+            r.id2 = h_pin_toks_[1];
+            r.v1 = h_pin_confs_[1];
+            r.v2 = h_pin_confs_[2];
+            const float gap = (std::max)(0.0f, (std::min)(40.0f, r.v1 - r.v2));
+            r.p2 = (r.id2 != r.id1 && r.v2 > -1e30f) ? (1.0f / (1.0f + std::exp(gap))) : 0.0f;
+            return r;
+        };
+
+        int8_t parents[8] = {-1, 0, 1, 2, 3, 4, 5, 6};
+        uint32_t W = 1u;
+        const uint32_t max_W = 1u + budget;
+        auto push_node = [&](int8_t parent, int32_t tok, float conf) -> uint32_t {
+            const uint32_t idx = W++;
+            parents[idx] = parent;
+            out.meta.parent[idx] = parent;
+            out.win_toks[idx] = tok;
+            out.node_confs[idx] = conf;
+            return idx;
+        };
+        auto pmin_at = [&](uint32_t depth_idx) -> float {
+            if (p_min <= 0.0f) return 0.0f;
+            return p_min * (p_min_decay == 1.0f ? 1.0f : std::pow(p_min_decay, (float) depth_idx));
+        };
+
+        // ---- Slot 0 (root children from anchor_tok) ----
+        const float conf0 = eval_conf(0u, anchor_tok);
+        const bool force = (mode == Ds4TreeMode::ForceTree);
+        if (!force && p_min > 0.0f && conf0 < thr.conf_branch_lo) {
+            out.W = 1u;
+            out.meta = make_linear_tree_meta(1u);
+            out.topology = Ds4TreeTopology::T0_Linear;
+            return true;
+        }
+        const Top2Out r0 = eval_top2(0u);
+        const bool want_t1 = force || (conf0 < thr.conf_linear_hi) || (r0.p2 >= thr.top2_trigger_prob);
+        const bool spawn_b1 = want_t1 && (max_W >= 3u) && (r0.id2 != r0.id1) &&
+                              (force || r0.p2 >= thr.p_branch_min);
+
+        if (spawn_b1) {
+            // ---- T1: Root Branch (2+2+1) ----
+            const uint32_t n1 = push_node(0, r0.id1, conf0);
+            const uint32_t n2 = push_node(0, r0.id2, conf0);
+            uint32_t n3 = 0u;
+            Top2Out r1a{};
+            bool has_r1a = false;
+            if (W < max_W && 1u < n_block) {
+                const float c_a2 = eval_conf(1u, r0.id1);
+                if (force || c_a2 >= thr.p_extend_min) {
+                    r1a = eval_top2(1u);
+                    has_r1a = true;
+                    n3 = push_node((int8_t) n1, r1a.id1, c_a2);
+                }
+            }
+            if (W < max_W && 1u < n_block) {
+                const float c_b2 = eval_conf(1u, r0.id2);
+                if (force || c_b2 >= thr.p_extend_min) {
+                    const Top2Out r1b = eval_top2(1u);
+                    (void) push_node((int8_t) n2, r1b.id1, c_b2);
+                }
+            }
+            if (W < max_W && n3 > 0u && 2u < n_block) {
+                const float c_a3 = eval_conf(2u, out.win_toks[n3]);
+                if (force || c_a3 >= thr.p_extend_min) {
+                    const Top2Out r2a = eval_top2(2u);
+                    (void) push_node((int8_t) n3, r2a.id1, c_a3);
+                } else if (has_r1a && r1a.id2 != r1a.id1 && r1a.p2 >= thr.p_branch_min) {
+                    (void) push_node((int8_t) n1, r1a.id2, out.node_confs[n3]);
+                }
+            }
+            out.W = W;
+            out.topology = Ds4TreeTopology::T1_RootBranch;
+            (void) build_tree_meta_from_parents(parents, W, out.meta, /*force_tree_flag=*/true);
+            return true;
+        }
+
+        // Root did not branch: if Auto with p_min > 0 and conf0 < p_min (weak top2 so T1 declined), stop cleanly.
+        if (!force && p_min > 0.0f && conf0 < pmin_at(0u)) {
+            out.W = 1u;
+            out.meta = make_linear_tree_meta(1u);
+            out.topology = Ds4TreeTopology::T0_Linear;
+            return true;
+        }
+        const uint32_t n1 = push_node(0, r0.id1, conf0);
+
+        // ---- Slot 1 (children of n1 -> T2 vs T0 decision) ----
+        if (W < max_W && 1u < n_block) {
+            const float conf1 = eval_conf(1u, r0.id1);
+            if (!force && p_min > 0.0f && conf1 < thr.conf_branch_lo) {
+                out.W = W;
+                out.topology = Ds4TreeTopology::T0_Linear;
+                (void) build_tree_meta_from_parents(parents, W, out.meta, force);
+                return true;
+            }
+            const Top2Out r1 = eval_top2(1u);
+            const bool want_t2 = force || (conf1 < thr.conf_depth1_hi) || (r1.p2 >= thr.top2_trigger_prob);
+            const bool spawn_b2 = want_t2 && (W + 2u <= max_W) && (r1.id2 != r1.id1) &&
+                                  (force || r1.p2 >= thr.p_branch_min);
+            if (spawn_b2) {
+                // ---- T2: Depth-1 Branch (1+2+2) ----
+                const uint32_t n2 = push_node((int8_t) n1, r1.id1, conf1);
+                const uint32_t n3 = push_node((int8_t) n1, r1.id2, conf1);
+                if (W < max_W && 2u < n_block) {
+                    const float c_a3 = eval_conf(2u, r1.id1);
+                    if (force || c_a3 >= thr.p_extend_min) {
+                        const Top2Out r2a = eval_top2(2u);
+                        (void) push_node((int8_t) n2, r2a.id1, c_a3);
+                    }
+                }
+                if (W < max_W && 2u < n_block) {
+                    const float c_b3 = eval_conf(2u, r1.id2);
+                    if (force || c_b3 >= thr.p_extend_min) {
+                        const Top2Out r2b = eval_top2(2u);
+                        (void) push_node((int8_t) n3, r2b.id1, c_b3);
+                    }
+                }
+                out.W = W;
+                out.topology = Ds4TreeTopology::T2_Depth1Branch;
+                (void) build_tree_meta_from_parents(parents, W, out.meta, /*force_tree_flag=*/true);
+                return true;
+            }
+
+            // ---- T0: Linear Chain fast path ----
+            if (!force && p_min > 0.0f && conf1 < pmin_at(1u)) {
+                out.W = W;
+                out.topology = Ds4TreeTopology::T0_Linear;
+                (void) build_tree_meta_from_parents(parents, W, out.meta, force);
+                return true;
+            }
+            uint32_t prev_node = push_node((int8_t) n1, r1.id1, conf1);
+            for (uint32_t s = 2u; s < n_block && W < max_W; ++s) {
+                const float cs = eval_conf(s, out.win_toks[prev_node]);
+                if (!force && p_min > 0.0f && cs < pmin_at(s)) break;
+                const Top2Out rs = eval_top2(s);
+                prev_node = push_node((int8_t) prev_node, rs.id1, cs);
+            }
+        }
+
+        out.W = W;
+        out.topology = Ds4TreeTopology::T0_Linear;
+        (void) build_tree_meta_from_parents(parents, W, out.meta, force);
+        return true;
+    }
+
+    /// Phase XT-7B (Stochastic T>0 or modifier-aware Greedy): Adaptive Hybrid Chain/Tree drafting.
+    /// Callback signature:
+    ///   `sample_node_fn(uint32_t parent_idx, uint32_t slot_s, const float* raw_logits, uint32_t vocab,
+    ///                   bool allow_branch, float top2_trigger_prob, float p_branch_min, bool force_branch,
+    ///                   float conf_cur, float conf_linear_hi,
+    ///                   int32_t& out_tok1, bool& out_spawn_2, int32_t& out_tok2,
+    ///                   int32_t& out_alt_tok, double& out_alt_prob)`
+    /// Never issues Stage1 GEMV or 517 KB D2H on confidence-truncated branches (early 4 B `conf` break preserved!).
+    template <class SampleNodeFn>
+    bool draft_tree_stochastic(int32_t anchor_tok, int32_t pos0, uint32_t max_drafts, float p_min, float p_min_decay,
+                               archi_own::ds4_tree::Ds4TreeMode mode,
+                               const archi_own::ds4_tree::Ds4TreeThresholds& thr,
+                               SampleNodeFn&& sample_node_fn,
+                               DsparkTreeDraftResult& out, std::string& err) {
+        using namespace archi_own::ds4_sycl;
+        using namespace archi_own::ds4_tree;
+        out = DsparkTreeDraftResult{};
+        out.W = 1u;
+        out.win_toks[0] = anchor_tok;
+        out.node_confs[0] = 1.0f;
+        out.meta = make_linear_tree_meta(1u);
+        out.topology = Ds4TreeTopology::T0_Linear;
+        if (!open_ || max_drafts == 0u) return true;
+
+        const uint32_t budget = (std::min)({max_drafts, hp_.block_size, kMaxVerifyWindow - 1u});
+        if (budget == 0u) return true;
+
+        const uint32_t n_block = budget;
+        if (!run_dspark_backbone(anchor_tok, pos0, n_block, err)) return false;
+
+        const uint32_t D = hp_.d_model;
+        const DevTensor* mw1 = t_mw1_ ? t_mw1_ : find_t("markov_w1.weight");
+        const DevTensor* mw2 = t_mw2_ ? t_mw2_ : find_t("markov_w2.weight");
+        const DevTensor* cp = t_conf_proj_ ? t_conf_proj_ : find_t("conf_proj.weight");
+        if (!mw1 || !mw2) { err = "Dspark: missing markov_w1/w2"; return false; }
+        const float* cp_ptr = (hp_.has_confidence_head && cp) ? reinterpret_cast<const float*>(cp->ptr) : nullptr;
+        const uint32_t R = hp_.markov_rank;
+
+        if (dev_debug_logits_ == nullptr) {
+            dev_debug_logits_ = sycl::malloc_device<float>((size_t) hp_.block_size * vocab_size_, *q_);
+            if (!dev_debug_logits_) { err = "Dspark: VRAM OOM for stochastic tree logits"; return false; }
+        }
+        if (h_pin_draft_logits_ == nullptr) {
+            h_pin_draft_logits_ = sycl::malloc_host<float>(vocab_size_, *q_);
+            if (!h_pin_draft_logits_) { err = "Dspark: Pinned USM OOM for stochastic tree logits"; return false; }
+        }
+        const uint32_t n_groups = (std::min<uint32_t>)(kArgmaxGroups, (vocab_size_ + 15u) / 16u);
+
+        auto eval_conf = [&](uint32_t slot_s, int32_t prev_tok) -> float {
+            h_pin_prev_tok_[0] = prev_tok;
+            q_->memcpy(dev_prev_tok_, h_pin_prev_tok_, sizeof(int32_t));
+            q_->submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> smem(16, h);
+                h.parallel_for(sycl::nd_range<1>(256, 256),
+                               detail_dspark_sycl::DsparkMarkovStepPrepKernel{
+                                   mw1->ptr, dev_conf_inp_ + (size_t) slot_s * D, cp_ptr,
+                                   dev_prev_tok_, dev_w1_prev_, dev_confs_,
+                                   D, R, vocab_size_, mw1->ggml_type, smem});
+            });
+            q_->memcpy(h_pin_confs_, dev_confs_, sizeof(float));
+            q_->wait();
+            return h_pin_confs_[0];
+        };
+
+        auto fetch_logits = [&](uint32_t slot_s) -> const float* {
+            float* step_logits_dev = dev_debug_logits_;  // reuse slot 0 (0 extra VRAM)
+            q_->submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> sm_v(16, h);
+                sycl::local_accessor<int32_t, 1> sm_id(16, h);
+                h.parallel_for(sycl::nd_range<1>((size_t) n_groups * 256u, 256),
+                               detail_dspark_sycl::DsparkMarkovBiasArgmaxStage1Kernel{
+                                   mw2->ptr, dev_w1_prev_, dev_base_logits_ + (size_t) slot_s * vocab_size_,
+                                   step_logits_dev, dev_arg_vals_, dev_arg_ids_, vocab_size_, R, mw2->ggml_type,
+                                   sm_v, sm_id});
+            });
+            q_->memcpy(h_pin_draft_logits_, step_logits_dev, (size_t) vocab_size_ * sizeof(float));
+            q_->wait();
+            return h_pin_draft_logits_;
+        };
+
+        int8_t parents[8] = {-1, 0, 1, 2, 3, 4, 5, 6};
+        uint32_t W = 1u;
+        const uint32_t max_W = 1u + budget;
+        auto push_node = [&](int8_t parent, int32_t tok, float conf) -> uint32_t {
+            const uint32_t idx = W++;
+            parents[idx] = parent;
+            out.meta.parent[idx] = parent;
+            out.win_toks[idx] = tok;
+            out.node_confs[idx] = conf;
+            return idx;
+        };
+        auto pmin_at = [&](uint32_t depth_idx) -> float {
+            if (p_min <= 0.0f) return 0.0f;
+            return p_min * (p_min_decay == 1.0f ? 1.0f : std::pow(p_min_decay, (float) depth_idx));
+        };
+
+        const bool force = (mode == Ds4TreeMode::ForceTree);
+        const bool tree_allowed = (mode != Ds4TreeMode::Off && budget >= 2u && hp_.sample_from_anchor);
+
+        // ---- Slot 0 (root) ----
+        const float conf0 = eval_conf(0u, anchor_tok);
+        if (!force && p_min > 0.0f) {
+            const float stop_lo = tree_allowed ? thr.conf_branch_lo : pmin_at(0u);
+            if (conf0 < stop_lo) {
+                out.W = 1u;
+                out.meta = make_linear_tree_meta(1u);
+                out.topology = Ds4TreeTopology::T0_Linear;
+                return true;
+            }
+        }
+
+        const float* lg0 = fetch_logits(0u);
+        int32_t a1 = 0, b1 = 0;
+        bool spawn_b1 = false;
+        const bool can_branch_0 = tree_allowed && (max_W >= 3u);
+        sample_node_fn(0u, 0u, lg0, vocab_size_, can_branch_0, thr.top2_trigger_prob, thr.p_branch_min, force,
+                       conf0, thr.conf_linear_hi, /*next_node_idx=*/W, a1, spawn_b1, b1);
+
+        if (spawn_b1) {
+            // ---- T1: Root Branch (2+2+1) ----
+            const uint32_t n1 = push_node(0, a1, conf0);
+            const uint32_t n2 = push_node(0, b1, conf0);
+            uint32_t n3 = 0u;
+            if (W < max_W && 1u < n_block) {
+                const float c_a2 = eval_conf(1u, a1);
+                if (force || c_a2 >= thr.p_extend_min) {
+                    const float* lg1a = fetch_logits(1u);
+                    int32_t a2 = 0, unused2 = 0;
+                    bool unused_sp = false;
+                    sample_node_fn(n1, 1u, lg1a, vocab_size_, false, 1.0f, 1.0f, false,
+                                   c_a2, 1.0f, W, a2, unused_sp, unused2);
+                    n3 = push_node((int8_t) n1, a2, c_a2);
+                }
+            }
+            if (W < max_W && 1u < n_block) {
+                const float c_b2 = eval_conf(1u, b1);
+                if (force || c_b2 >= thr.p_extend_min) {
+                    const float* lg1b = fetch_logits(1u);
+                    int32_t b2 = 0, unused2 = 0;
+                    bool unused_sp = false;
+                    sample_node_fn(n2, 1u, lg1b, vocab_size_, false, 1.0f, 1.0f, false,
+                                   c_b2, 1.0f, W, b2, unused_sp, unused2);
+                    (void) push_node((int8_t) n2, b2, c_b2);
+                }
+            }
+            if (W < max_W && n3 > 0u && 2u < n_block) {
+                const float c_a3 = eval_conf(2u, out.win_toks[n3]);
+                if (force || c_a3 >= thr.p_extend_min) {
+                    const float* lg2a = fetch_logits(2u);
+                    int32_t a3 = 0, unused2 = 0;
+                    bool unused_sp = false;
+                    sample_node_fn(n3, 2u, lg2a, vocab_size_, false, 1.0f, 1.0f, false,
+                                   c_a3, 1.0f, W, a3, unused_sp, unused2);
+                    (void) push_node((int8_t) n3, a3, c_a3);
+                }
+            }
+            out.W = W;
+            out.topology = Ds4TreeTopology::T1_RootBranch;
+            (void) build_tree_meta_from_parents(parents, W, out.meta, /*force_tree_flag=*/true);
+            return true;
+        }
+
+        // Root did not branch: check legacy p_min gate before committing a1 on T0 path.
+        if (!force && p_min > 0.0f && conf0 < pmin_at(0u)) {
+            out.W = 1u;
+            out.meta = make_linear_tree_meta(1u);
+            out.topology = Ds4TreeTopology::T0_Linear;
+            return true;
+        }
+        const uint32_t n1 = push_node(0, a1, conf0);
+
+        // ---- Slot 1 (children of n1 -> T2 vs T0) ----
+        if (W < max_W && 1u < n_block) {
+            const float conf1 = eval_conf(1u, a1);
+            if (!force && p_min > 0.0f) {
+                const float stop_lo = tree_allowed ? thr.conf_branch_lo : pmin_at(1u);
+                if (conf1 < stop_lo) {
+                    out.W = W;
+                    out.topology = Ds4TreeTopology::T0_Linear;
+                    (void) build_tree_meta_from_parents(parents, W, out.meta, force);
+                    return true;
+                }
+            }
+            const float* lg1 = fetch_logits(1u);
+            int32_t a2 = 0, b2 = 0;
+            bool spawn_b2 = false;
+            const bool can_branch_1 = tree_allowed && (W + 2u <= max_W);
+            sample_node_fn(n1, 1u, lg1, vocab_size_, can_branch_1, thr.top2_trigger_prob, thr.p_branch_min, force,
+                           conf1, thr.conf_depth1_hi, W, a2, spawn_b2, b2);
+            if (spawn_b2) {
+                // ---- T2: Depth-1 Branch (1+2+2) ----
+                const uint32_t n2 = push_node((int8_t) n1, a2, conf1);
+                const uint32_t n3 = push_node((int8_t) n1, b2, conf1);
+                if (W < max_W && 2u < n_block) {
+                    const float c_a3 = eval_conf(2u, a2);
+                    if (force || c_a3 >= thr.p_extend_min) {
+                        const float* lg2a = fetch_logits(2u);
+                        int32_t a3 = 0, unused2 = 0;
+                        bool unused_sp = false;
+                        sample_node_fn(n2, 2u, lg2a, vocab_size_, false, 1.0f, 1.0f, false,
+                                       c_a3, 1.0f, W, a3, unused_sp, unused2);
+                        (void) push_node((int8_t) n2, a3, c_a3);
+                    }
+                }
+                if (W < max_W && 2u < n_block) {
+                    const float c_b3 = eval_conf(2u, b2);
+                    if (force || c_b3 >= thr.p_extend_min) {
+                        const float* lg2b = fetch_logits(2u);
+                        int32_t b3 = 0, unused2 = 0;
+                        bool unused_sp = false;
+                        sample_node_fn(n3, 2u, lg2b, vocab_size_, false, 1.0f, 1.0f, false,
+                                       c_b3, 1.0f, W, b3, unused_sp, unused2);
+                        (void) push_node((int8_t) n3, b3, c_b3);
+                    }
+                }
+                out.W = W;
+                out.topology = Ds4TreeTopology::T2_Depth1Branch;
+                (void) build_tree_meta_from_parents(parents, W, out.meta, /*force_tree_flag=*/true);
+                return true;
+            }
+
+            // ---- T0: Linear Chain fast path ----
+            if (!force && p_min > 0.0f && conf1 < pmin_at(1u)) {
+                out.W = W;
+                out.topology = Ds4TreeTopology::T0_Linear;
+                (void) build_tree_meta_from_parents(parents, W, out.meta, force);
+                return true;
+            }
+            uint32_t prev_node = push_node((int8_t) n1, a2, conf1);
+            for (uint32_t s = 2u; s < n_block && W < max_W; ++s) {
+                const float cs = eval_conf(s, out.win_toks[prev_node]);
+                if (!force && p_min > 0.0f && cs < pmin_at(s)) break;
+                const float* lgs = fetch_logits(s);
+                int32_t xs = 0, unused2 = 0;
+                bool unused_sp = false;
+                sample_node_fn(prev_node, s, lgs, vocab_size_, false, 1.0f, 1.0f, false,
+                               cs, 1.0f, W, xs, unused_sp, unused2);
+                prev_node = push_node((int8_t) prev_node, xs, cs);
+            }
+        }
+
+        out.W = W;
+        out.topology = Ds4TreeTopology::T0_Linear;
+        (void) build_tree_meta_from_parents(parents, W, out.meta, force);
+        return true;
+    }
+
 private:
     static constexpr uint32_t kArgmaxGroups = 256u;
+    static constexpr uint32_t kTop2Groups = 128u;
 
     bool run_dspark_backbone(int32_t anchor_tok, int32_t pos0, uint32_t n_block, std::string& err) {
         using namespace archi_own::ds4_sycl;
