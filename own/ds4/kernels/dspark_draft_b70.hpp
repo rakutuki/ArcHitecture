@@ -786,6 +786,20 @@ public:
                                    dev_prev_tok_, dev_w1_prev_, dev_confs_ + i,
                                    D, R, vocab_size_, mw1->ggml_type, smem});
             });
+
+            // Phase XT-7A: Early confidence check (4 B D2H only) before Stage1 logits & 517 KB D2H copy.
+            // Eliminates wasted 517 KB PCIe D2H and Stage1 GEMV on truncated Markov steps (100% lossless).
+            const float thr_i = (p_min > 0.0f)
+                                    ? (p_min * (p_min_decay == 1.0f ? 1.0f : std::pow(p_min_decay, (float) (i - i_beg))))
+                                    : 0.0f;
+            float conf_i = 1.0f;
+            if (p_min > 0.0f) {
+                q_->memcpy(h_pin_confs_, dev_confs_ + i, sizeof(float));
+                q_->wait();
+                conf_i = h_pin_confs_[0];
+                if (conf_i < thr_i) break;
+            }
+
             float* step_logits_dev = dev_debug_logits_ + (size_t) i * vocab_size_;
             q_->submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> sm_v(16, h);
@@ -797,16 +811,14 @@ public:
                                    sm_v, sm_id});
             });
 
-            q_->memcpy(h_pin_confs_, dev_confs_ + i, sizeof(float));
+            if (p_min <= 0.0f) {
+                q_->memcpy(h_pin_confs_, dev_confs_ + i, sizeof(float));
+            }
             q_->memcpy(h_pin_draft_logits_, step_logits_dev, (size_t) vocab_size_ * sizeof(float));
             q_->wait();
-            const float conf_i = h_pin_confs_[0];
-
-            // Per-slot cut-off: thr_i = p_min * decay^(i - i_beg); p_min <= 0 disables, decay == 1 is the legacy rule.
-            const float thr_i = (p_min > 0.0f)
-                                    ? (p_min * (p_min_decay == 1.0f ? 1.0f : std::pow(p_min_decay, (float) (i - i_beg))))
-                                    : 0.0f;
-            if (p_min > 0.0f && conf_i < thr_i) break;
+            if (p_min <= 0.0f) {
+                conf_i = h_pin_confs_[0];
+            }
 
             const int32_t sampled_tok = sample_step((uint32_t) (i - i_beg), h_pin_draft_logits_, vocab_size_);
             out_draft_toks.push_back(sampled_tok);

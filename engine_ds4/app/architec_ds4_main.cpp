@@ -1243,6 +1243,10 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"dspark_draft_max\": " << br.dspark_draft_max << ",\n"
       << "  \"dspark_p_min\": " << br.dspark_p_min << ",\n"
       << "  \"dspark_p_min_decay\": " << br.dspark_p_min_decay << ",\n"
+      << "  \"dspark_draft_temp_scale\": " << br.dspark_draft_temp_scale << ",\n"
+      << "  \"l1_promote_margin\": " << eng.config().l1_promote_margin << ",\n"
+      << "  \"l1_max_promotes_per_round\": " << eng.config().l1_max_promotes_per_round << ",\n"
+      << "  \"l1_promote_cooldown_rounds\": " << eng.config().l1_promote_cooldown_rounds << ",\n"
       << "  \"prefill_ms\": " << br.prefill_ms << ",\n"
       << "  \"prefill_tok_s\": " << br.prefill_tok_s << ",\n"
       << "  \"decode_ms\": " << br.decode_ms << ",\n"
@@ -1420,6 +1424,10 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             bool dyn_l1 = ecfg.enable_l1_dynamic_promote;
             uint32_t phits = ecfg.l1_promote_hits;
             bool pl3 = ecfg.l1_promote_from_l3;
+            uint32_t pmargin = ecfg.l1_promote_margin;
+            uint32_t pmax_rnd = ecfg.l1_max_promotes_per_round;
+            uint32_t pcooldown = ecfg.l1_promote_cooldown_rounds;
+            float dt_scale = ecfg.dspark_draft_temp_scale;
             uint32_t eused = ecfg.expert_used_override;
             float cmass = ecfg.expert_cum_mass;
             uint32_t astart = ecfg.expert_adapt_start_layer;
@@ -1434,14 +1442,20 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 if (k == "dyn_l1") dyn_l1 = (std::atoi(v.c_str()) != 0);
                 else if (k == "promote_hits") phits = (uint32_t) (std::max)(1, std::atoi(v.c_str()));
                 else if (k == "promote_l3") pl3 = (std::atoi(v.c_str()) != 0);
+                else if (k == "promote_margin") pmargin = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
+                else if (k == "max_promotes_round") pmax_rnd = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
+                else if (k == "promote_cooldown") pcooldown = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
+                else if (k == "draft_temp_scale") dt_scale = (float) std::atof(v.c_str());
                 else if (k == "expert_used") eused = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
                 else if (k == "cum_mass") cmass = (float) std::atof(v.c_str());
                 else if (k == "adapt_start") astart = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
                 else if (k == "min_used") emin = (uint32_t) (std::max)(1, std::atoi(v.c_str()));
             }
-            eng.set_runtime_turbo_options(dyn_l1, phits, pl3, eused, cmass, astart, emin);
-            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d used=%u cm=%.3f start=%u min=%u\n",
-                        dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, eused, cmass, astart, emin);
+            eng.set_runtime_turbo_options(dyn_l1, phits, pl3, eused, cmass, astart, emin,
+                                          pmargin, pmax_rnd, pcooldown, dt_scale);
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u\n",
+                        dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pcooldown, dt_scale,
+                        eused, cmass, astart, emin);
             std::fflush(stdout);
             continue;
         }
@@ -1500,6 +1514,10 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                     br.prompt_tokens = (uint32_t) sres.prompt_tokens;
                     br.decode_steps = (uint32_t) sres.generated;
                     br.dspark_enabled = b_dspark && eng.has_dspark();
+                    br.dspark_draft_max = br.dspark_enabled ? ecfg.dspark_draft_max : 0u;
+                    br.dspark_p_min = br.dspark_enabled ? ecfg.dspark_p_min : 0.0f;
+                    br.dspark_p_min_decay = br.dspark_enabled ? ecfg.dspark_p_min_decay : 1.0f;
+                    br.dspark_draft_temp_scale = br.dspark_enabled ? ecfg.dspark_draft_temp_scale : 1.0f;
                     br.prefill_ms = sres.prompt_ms;
                     br.prefill_tok_s = (sres.prompt_ms > 0.0) ? ((double) sres.prompt_tokens * 1000.0 / sres.prompt_ms) : 0.0;
                     const uint32_t ts = (sres.generated > 1) ? (uint32_t) (sres.generated - 1) : 1u;
@@ -1509,16 +1527,34 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                     br.l1_hits = (uint64_t) sres.l1_hits;
                     br.l2_hits = (uint64_t) sres.l2_hits;
                     br.l3_hits = (uint64_t) sres.l3_hits;
-                    br.l1_promotions = eng.l1_promotions();
+                    br.l1_promotions = sres.l1_promotions;
                     br.dspark_drafted = (uint64_t) sres.drafts_offered;
                     br.dspark_accepted = (uint64_t) sres.drafts_accepted;
                     br.dspark_rounds = sres.dspark_rounds;
+                    br.dspark_draft_ms = sres.dspark_draft_ms;
+                    br.dspark_verify_ms = sres.dspark_verify_ms;
+                    br.dspark_inject_ms = sres.dspark_inject_ms;
                     br.dspark_mean_tok_per_round = (sres.dspark_rounds > 0u)
                                                        ? ((double) ts / (double) sres.dspark_rounds)
                                                        : 1.0;
                     br.dspark_accept_rate = (sres.drafts_offered > 0)
                                                 ? ((double) sres.drafts_accepted / (double) sres.drafts_offered)
                                                 : 0.0;
+                    br.prof_engram_ms = sres.prof_engram_ms;
+                    br.prof_gpu_layer_ms = sres.prof_gpu_layer_ms;
+                    br.prof_l1_submit_ms = sres.prof_l1_submit_ms;
+                    br.prof_l2_gpu_ms = sres.prof_l2_gpu_ms;
+                    br.prof_l2_cpu_ms = sres.prof_l2_cpu_ms;
+                    br.prof_l3_nvme_wait_ms = sres.prof_l3_nvme_wait_ms;
+                    br.prof_l3_submit_ms = sres.prof_l3_submit_ms;
+                    br.prof_lm_head_ms = sres.prof_lm_head_ms;
+                    br.dma_h2d_banks = sres.dma_h2d_banks;
+                    br.dma_h2d_bytes = sres.dma_h2d_bytes;
+                    br.dma_h2d_overlapped_banks = sres.dma_h2d_overlapped_banks;
+                    br.dma_h2d_wait_ms = sres.dma_h2d_wait_ms;
+                    br.dma_h2d_overlap_pct = (sres.dma_h2d_banks > 0u)
+                                                 ? (100.0 * (double) sres.dma_h2d_overlapped_banks / (double) sres.dma_h2d_banks)
+                                                 : 0.0;
                     br.first_128_steps = sres.first_128_steps;
                     br.first_128_tok_s = sres.first_128_tok_s;
                     br.first_128_l1_pct = sres.first_128_l1_pct;
@@ -1526,6 +1562,9 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                     br.steady_tail_tok_s = sres.steady_tail_tok_s;
                     br.steady_tail_l1_pct = sres.steady_tail_l1_pct;
                     br.dual_queue_dma = eng.dual_queue_dma_enabled();
+                    br.dspark_vram_gib = (double) eng.dspark_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
+                    br.l1_vram_gib = (double) eng.l1_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
+                    br.l2_ram_gib = (double) eng.arena().stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
                 }
             } else {
                 ok_b = eng.run_bench_decode(btoks, b_steps, br, berr, b_dspark);
@@ -1770,6 +1809,7 @@ int main(int argc, char** argv) {
         else if (a == "--dspark-draft-max") cfg.dspark_draft_max = (uint32_t) std::atoi(need("--dspark-draft-max").c_str());
         else if (a == "--dspark-p-min") cfg.dspark_p_min = (float) std::atof(need("--dspark-p-min").c_str());
         else if (a == "--dspark-p-min-decay") cfg.dspark_p_min_decay = (float) std::atof(need("--dspark-p-min-decay").c_str());
+        else if (a == "--dspark-draft-temp-scale") cfg.dspark_draft_temp_scale = (float) std::atof(need("--dspark-draft-temp-scale").c_str());
         else if (a == "--no-dspark") force_no_dspark = true;
         else if (a == "--image-token-id") image_token_id = std::atoi(need("--image-token-id").c_str());
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need("--l1-slots").c_str());
@@ -1793,6 +1833,9 @@ int main(int argc, char** argv) {
         }
         else if (a == "--l1-promote-hits") cfg.l1_promote_hits = (uint32_t) (std::max)(1, std::atoi(need("--l1-promote-hits").c_str()));
         else if (a == "--l1-promote-l3") cfg.l1_promote_from_l3 = (std::atoi(need("--l1-promote-l3").c_str()) != 0);
+        else if (a == "--l1-promote-margin") cfg.l1_promote_margin = (uint32_t) (std::max)(0, std::atoi(need("--l1-promote-margin").c_str()));
+        else if (a == "--l1-max-promotes-round") cfg.l1_max_promotes_per_round = (uint32_t) (std::max)(0, std::atoi(need("--l1-max-promotes-round").c_str()));
+        else if (a == "--l1-promote-cooldown") cfg.l1_promote_cooldown_rounds = (uint32_t) (std::max)(0, std::atoi(need("--l1-promote-cooldown").c_str()));
         else if (a == "--expert-used") cfg.expert_used_override = (uint32_t) (std::max)(0, std::atoi(need("--expert-used").c_str()));
         else if (a == "--expert-cum-mass") cfg.expert_cum_mass = (float) std::atof(need("--expert-cum-mass").c_str());
         else if (a == "--expert-adapt-start-layer") cfg.expert_adapt_start_layer = (uint32_t) (std::max)(0, std::atoi(need("--expert-adapt-start-layer").c_str()));
@@ -2301,6 +2344,7 @@ int main(int argc, char** argv) {
                 br.dspark_draft_max = br.dspark_enabled ? cfg.dspark_draft_max : 0u;
                 br.dspark_p_min = br.dspark_enabled ? cfg.dspark_p_min : 0.0f;
                 br.dspark_p_min_decay = br.dspark_enabled ? cfg.dspark_p_min_decay : 1.0f;
+                br.dspark_draft_temp_scale = br.dspark_enabled ? cfg.dspark_draft_temp_scale : 1.0f;
                 br.prefill_ms = sres.prompt_ms;
                 br.prefill_tok_s = (sres.prompt_ms > 0.0) ? ((double) sres.prompt_tokens * 1000.0 / sres.prompt_ms) : 0.0;
                 const uint32_t timed_s = (sres.generated > 1) ? (uint32_t) (sres.generated - 1) : 1u;
@@ -2313,12 +2357,30 @@ int main(int argc, char** argv) {
                 br.dspark_drafted = (uint64_t) sres.drafts_offered;
                 br.dspark_accepted = (uint64_t) sres.drafts_accepted;
                 br.dspark_rounds = sres.dspark_rounds;
+                br.dspark_draft_ms = sres.dspark_draft_ms;
+                br.dspark_verify_ms = sres.dspark_verify_ms;
+                br.dspark_inject_ms = sres.dspark_inject_ms;
                 br.dspark_mean_tok_per_round = (sres.dspark_rounds > 0u)
                                                    ? ((double) timed_s / (double) sres.dspark_rounds)
                                                    : 1.0;
                 br.dspark_accept_rate = (sres.drafts_offered > 0)
                                             ? ((double) sres.drafts_accepted / (double) sres.drafts_offered)
                                             : 0.0;
+                br.prof_engram_ms = sres.prof_engram_ms;
+                br.prof_gpu_layer_ms = sres.prof_gpu_layer_ms;
+                br.prof_l1_submit_ms = sres.prof_l1_submit_ms;
+                br.prof_l2_gpu_ms = sres.prof_l2_gpu_ms;
+                br.prof_l2_cpu_ms = sres.prof_l2_cpu_ms;
+                br.prof_l3_nvme_wait_ms = sres.prof_l3_nvme_wait_ms;
+                br.prof_l3_submit_ms = sres.prof_l3_submit_ms;
+                br.prof_lm_head_ms = sres.prof_lm_head_ms;
+                br.dma_h2d_banks = sres.dma_h2d_banks;
+                br.dma_h2d_bytes = sres.dma_h2d_bytes;
+                br.dma_h2d_overlapped_banks = sres.dma_h2d_overlapped_banks;
+                br.dma_h2d_wait_ms = sres.dma_h2d_wait_ms;
+                br.dma_h2d_overlap_pct = (sres.dma_h2d_banks > 0u)
+                                             ? (100.0 * (double) sres.dma_h2d_overlapped_banks / (double) sres.dma_h2d_banks)
+                                             : 0.0;
                 br.first_128_steps = sres.first_128_steps;
                 br.first_128_tok_s = sres.first_128_tok_s;
                 br.first_128_l1_pct = sres.first_128_l1_pct;
@@ -2326,7 +2388,8 @@ int main(int argc, char** argv) {
                 br.steady_tail_tok_s = sres.steady_tail_tok_s;
                 br.steady_tail_l1_pct = sres.steady_tail_l1_pct;
                 br.dual_queue_dma = eng.dual_queue_dma_enabled();
-                br.l1_promotions = eng.l1_promotions();
+                br.l1_promotions = sres.l1_promotions;
+                br.dspark_vram_gib = (double) eng.dspark_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
                 br.l1_vram_gib = (double) eng.l1_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
                 br.l2_ram_gib = (double) eng.arena().stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
             } else {

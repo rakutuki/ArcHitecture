@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +30,8 @@
 #include "ds4/memory/ds4_engram_reader.hpp"
 #include "ds4/memory/ds4_io_common.hpp"
 #include "ds4/memory/dual_nvme_expert_reader.hpp"
+#include "ds4/memory/l1_hysteresis_policy.hpp"
+#include "../engine_ds4/app/ds4_sampler.hpp"
 
 namespace fs = std::filesystem;
 using namespace archi_own::ds4_io;
@@ -921,6 +924,127 @@ static void test11_dynamic_l1_promote_demote_and_backing() {
     arena.close();
 }
 
+static void test12_stochastic_draft_temp_scale_lossless() {
+    std::puts("[12] Phase XT-7A: Lossless stochastic draft_temp_scale (0.3, 0.5, 1.0) Rejection Sampling TV & Chi-Sq");
+    archi_own::lang_guard::BiasGroupRegistry reg;
+    std::string gerr;
+
+    const std::vector<float> tgt_logits = {
+        2.40f, 2.05f, 1.60f, 1.15f, 0.80f, 0.45f, 0.10f, -0.35f,
+        -0.80f, -1.40f, -2.10f, -3.00f, -4.00f, -5.00f, -6.00f, -7.00f
+    };
+    const std::vector<float> drf_logits = {
+        1.95f, 2.25f, 1.10f, 1.50f, 0.55f, 0.70f, -0.10f, -0.50f,
+        -1.00f, -1.70f, -2.40f, -3.20f, -4.20f, -5.10f, -6.20f, -7.10f
+    };
+    const uint32_t V = (uint32_t) tgt_logits.size();
+    const std::vector<int32_t> empty_recent;
+
+    const float t_target = 0.6f;
+    const float scales[3] = {0.30f, 0.50f, 1.00f};
+    double max_q_peak[3] = {0.0, 0.0, 0.0};
+
+    for (int si = 0; si < 3; ++si) {
+        const float sc = scales[si];
+        archi_ds4::Ds4ServeSampling sp{};
+        sp.base.temperature = t_target;
+        sp.base.top_k = 12;
+        sp.base.top_p = 0.95f;
+        sp.base.seed = 2026121901ull + (uint64_t) si * 131ull;
+
+        archi_ds4::Ds4TokenSampler sampler;
+        sampler.prepare(V, sp, reg, gerr);
+        CHECK(gerr.empty());
+        CHECK(std::fabs(sampler.temperature() - t_target) < 1e-6f);
+
+        archi_ds4::SparseProbDist p_dist, q_dist;
+        sampler.compute_distribution(tgt_logits.data(), empty_recent, p_dist);
+        const float t_draft = (std::max)(0.05f, t_target * sc);
+        sampler.compute_distribution(drf_logits.data(), empty_recent, q_dist, (sc != 1.0f) ? t_draft : -1.0f);
+
+        CHECK(!p_dist.items.empty() && !q_dist.items.empty());
+        max_q_peak[si] = q_dist.items[0].second;
+
+        constexpr int kTrials = 200000;
+        std::vector<int> counts(V, 0);
+        int acc_cnt = 0;
+        for (int t = 0; t < kTrials; ++t) {
+            const int32_t x = sampler.sample_from_dist(q_dist);
+            int32_t out_tok = -1;
+            if (sampler.speculative_accept_or_resample(p_dist, q_dist, x, out_tok)) ++acc_cnt;
+            CHECK(out_tok >= 0 && (uint32_t) out_tok < V);
+            CHECK(p_dist.prob_of(out_tok) > 0.0);
+            ++counts[(size_t) out_tok];
+        }
+
+        double tv = 0.0;
+        double chi2 = 0.0;
+        int valid_bins = 0;
+        for (uint32_t v = 0; v < V; ++v) {
+            const double pv = p_dist.prob_of((int32_t) v);
+            const double emp = (double) counts[v] / (double) kTrials;
+            tv += 0.5 * std::fabs(emp - pv);
+            const double exp_cnt = pv * (double) kTrials;
+            if (exp_cnt >= 5.0) {
+                const double diff = (double) counts[v] - exp_cnt;
+                chi2 += (diff * diff) / exp_cnt;
+                ++valid_bins;
+            }
+        }
+        const int df = (valid_bins > 1) ? (valid_bins - 1) : 1;
+        // Conservative upper bound at p ~ 1e-4 for Pearson chi-squared
+        const double chi2_limit = (double) df + 4.5 * std::sqrt(2.0 * (double) df) + 12.0;
+        std::printf("  scale=%.2f (T_draft=%.3f): TV=%.5f chi2=%.2f (df=%d, lim=%.1f) accept=%.4f q_top1=%.4f\n",
+                    sc, t_draft, tv, chi2, df, chi2_limit, (double) acc_cnt / (double) kTrials, max_q_peak[si]);
+        CHECK(tv < 0.006);
+        CHECK(chi2 < chi2_limit);
+    }
+    // Sharper draft temperature must monotonically increase top-1 proposal mass
+    CHECK(max_q_peak[0] > max_q_peak[1] && max_q_peak[1] > max_q_peak[2]);
+}
+
+static void test13_l1_hysteresis_policy() {
+    std::puts("[13] Phase XT-7A: Dynamic L1 hysteresis (margin, cooldown, per-round cap & priority ordering)");
+    using namespace archi_own::ds4_l1_policy;
+
+    // 1. Cooldown checks
+    CHECK(!is_slot_in_cooldown(10u, 0u, 16u));    // initial STRP slot is never cooldown-protected
+    CHECK(!is_slot_in_cooldown(10u, 5u, 0u));     // cooldown disabled
+    CHECK(is_slot_in_cooldown(10u, 10u, 16u));    // same round -> protected
+    CHECK(is_slot_in_cooldown(25u, 10u, 16u));    // delta=15 < 16 -> protected
+    CHECK(!is_slot_in_cooldown(26u, 10u, 16u));   // delta=16 == 16 -> evictable again
+
+    // 2. Hysteresis margin checks
+    CHECK(clears_promote_margin(3u, 0u, 0u, false));
+    CHECK(clears_promote_margin(4u, 3u, 0u, true));    // legacy strict >
+    CHECK(!clears_promote_margin(3u, 3u, 0u, true));
+    CHECK(!clears_promote_margin(4u, 3u, 2u, true));   // margin=2 blocks diff=1
+    CHECK(clears_promote_margin(5u, 3u, 2u, true));    // margin=2 allows diff=2
+    CHECK(!clears_promote_margin(2u, 5u, 2u, true));   // underflow-safe false
+    CHECK(!clears_promote_margin(1u, 0u, 2u, false));  // Pass 1/2 also honors margin=2
+    CHECK(clears_promote_margin(2u, 0u, 2u, false));
+
+    // 3. Per-round cap & descending hit priority (ties broken by ascending expert ID)
+    CHECK(remaining_round_budget(0u, 0u) == 0xFFFFFFFFu);
+    CHECK(remaining_round_budget(2u, 4u) == 2u);
+    CHECK(remaining_round_budget(4u, 4u) == 0u);
+    CHECK(remaining_round_budget(7u, 4u) == 0u);
+
+    std::vector<PromoteCandidate> cands = {
+        {10, 4u, false},
+        {3, 9u, true},
+        {7, 6u, false},
+        {2, 6u, false},
+        {15, 12u, false},
+        {8, 4u, true},
+    };
+    const auto top3 = select_top_candidates_for_layer(cands, 3u);
+    CHECK(top3.size() == 3u);
+    CHECK(top3[0] == 15 && top3[1] == 3 && top3[2] == 2); // hits 12, 9, 6 (eid 2 < eid 7)
+    const auto empty_sel = select_top_candidates_for_layer(cands, 0u);
+    CHECK(empty_sel.empty());
+}
+
 int main() {
     test1_integrity_and_fallback();
     test2_dispatch_probe_and_peer_retry();
@@ -932,10 +1056,12 @@ int main() {
     test9_engram_mxfp8_dual_format();
     test10_is_prefetch_ready_nonblocking_probe();
     test11_dynamic_l1_promote_demote_and_backing();
+    test12_stochastic_draft_temp_scale_lossless();
+    test13_l1_hysteresis_policy();
     if (g_fail != 0) {
         std::printf("archi_ds4_io_test: %d FAILED\n", g_fail);
         return 1;
     }
-    std::puts("archi_ds4_io_test: all 11 test groups passed");
+    std::puts("archi_ds4_io_test: all 13 test groups passed");
     return 0;
 }

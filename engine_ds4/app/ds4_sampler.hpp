@@ -244,6 +244,7 @@ public:
     }
 
     bool is_greedy() const noexcept { return spec_.base.temperature <= 0.0f; }
+    float temperature() const noexcept { return spec_.base.temperature; }
 
     bool has_active_modifiers() const noexcept {
         return !active_bias_.empty() || !manual_bias_.empty() ||
@@ -256,9 +257,10 @@ public:
     }
 
     /// Compute normalized sparse target/draft distribution p(.) after bias, penalties, top_nsigma, top_k,
-    /// temperature, min_p, and top_p filtering. Does not advance RNG or LangGuard tracker state.
+    /// temperature (optionally overridden via `temp_override > 0` for sharpened lossless draft proposals),
+    /// min_p, and top_p filtering. Does not advance RNG or LangGuard tracker state.
     void compute_distribution(const float* raw_logits, const std::vector<int32_t>& recent_tokens,
-                              SparseProbDist& out_dist) {
+                              SparseProbDist& out_dist, float temp_override = -1.0f) {
         out_dist.items.clear();
         const uint32_t V = vocab_size_;
         if (V == 0u || raw_logits == nullptr) return;
@@ -368,7 +370,8 @@ public:
                           });
         cands_.resize(k_eff);
 
-        const float inv_t = 1.0f / std::max(1e-5f, spec_.base.temperature);
+        const float eff_temp = (temp_override > 0.0f) ? temp_override : spec_.base.temperature;
+        const float inv_t = 1.0f / std::max(1e-5f, eff_temp);
         const float top_l = cands_[0].first;
         double sum_p = 0.0;
         probs_.resize(k_eff);

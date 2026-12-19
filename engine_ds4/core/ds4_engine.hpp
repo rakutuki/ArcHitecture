@@ -58,6 +58,7 @@
 #include "ds4/memory/ds4_arena_source.hpp"
 #include "ds4/memory/ds4_engram_reader.hpp"
 #include "ds4/memory/ds4_io_common.hpp"
+#include "ds4/memory/l1_hysteresis_policy.hpp"
 #include "ds4/memory/dual_nvme_expert_reader.hpp"
 #include "ds4/oracle/ds4_gold_format.hpp"
 #include "ds4/oracle/ds4_math_core.hpp"
@@ -260,16 +261,20 @@ struct Ds4EngineConfig {
     uint32_t dspark_draft_max = 4u;   // Draft tokens per DSpark round (4 -> verify window W=5; max block_size=5 -> W=6)
     float dspark_p_min = 0.35f;       // DSpark confidence head early-truncation threshold (default 0.35; CLI overridable)
     float dspark_p_min_decay = 1.0f;  // per-slot threshold decay: thr_i = p_min * decay^i (1.0 = legacy constant threshold)
+    float dspark_draft_temp_scale = 1.0f; // Phase XT-7A: draft proposal temp multiplier for T>0 lossless rejection sampling
     int cpu_threads = 0;              // 0 = auto (hardware_concurrency / 2, capped at 16)
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
     double l2_gpu_split_ratio = 0.45; // Phase DS-3.6: deterministic top-ranked L2 fraction offloaded to B70 GPU (0-ULP lossless!)
     bool enable_xmx_prefill = true;   // Use row-scaled FP16 XMX joint_matrix for T >= 16 prefill GEMMs
     bool enable_ced_prune = true;     // Prune L21..39 on prompt prefix tokens outside trailing SWA-128 window (lossless!)
     bool disable_global_kv = false;   // Ablation switch (SWA-128 only)
-    // Phase XT-6 Track 1 (100% lossless): Dynamic L1 VRAM working-set promotion within identical stride_bytes classes
+    // Phase XT-6 Track 1 + XT-7A (100% lossless): Dynamic L1 VRAM working-set promotion with hysteresis & cooldown
     bool enable_l1_dynamic_promote = false;
-    uint32_t l1_promote_hits = 2u;    // Promote L2/L3 expert to L1 once session round-hits >= threshold
-    bool l1_promote_from_l3 = true;   // Allow hot L3 NVMe experts to promote directly into L1
+    uint32_t l1_promote_hits = 2u;            // Promote L2/L3 expert to L1 once session round-hits >= threshold
+    bool l1_promote_from_l3 = true;           // Allow hot L3 NVMe experts to promote directly into L1
+    uint32_t l1_promote_margin = 2u;          // Required cand_hits >= victim_hits + margin (0 = legacy strict >)
+    uint32_t l1_max_promotes_per_round = 4u;  // Cap total L1 swaps across all layers per decode/verify round (0 = unlimited)
+    uint32_t l1_promote_cooldown_rounds = 16u;// Protect newly promoted L1 slot from eviction for N rounds (0 = disabled)
     archi_own::ds4_cvec::Ds4CvecLoadOptions cvec_opts{};  // Optional 5120d Control Vector (default empty = OFF)
     // Phase XT-6 Track 4 (opt-in speed/quality Pareto, default OFF = exact lossless Top-6):
     uint32_t expert_used_override = 0u;      // 0 = model native (6); 4 or 5 = top-K cap with weight renorm
@@ -322,6 +327,7 @@ struct Ds4BenchDecodeResult {
     uint32_t dspark_draft_max = 0;
     float dspark_p_min = 0.0f;
     float dspark_p_min_decay = 1.0f;
+    float dspark_draft_temp_scale = 1.0f;
     double prefill_ms = 0.0;
     double prefill_tok_s = 0.0;
     double decode_ms = 0.0;
@@ -675,7 +681,9 @@ public:
         layer_size_class_.clear();
         exp_session_hits_.clear();
         l1_round_seq_ = 0u;
+        round_l1_promotions_ = 0u;
         l1_promotions_ = 0u;
+        l1_dirty_ = false;
         router_counts_.clear();
         router_text_counts_.clear();
         router_text_wsum_.clear();
@@ -758,10 +766,19 @@ public:
     /// Runtime configuration update (for multi-arm single-process --serve benchmark sweeps; 0 reload cost).
     void set_runtime_turbo_options(bool enable_dyn_l1, uint32_t promote_hits, bool promote_l3,
                                    uint32_t expert_used_override, float expert_cum_mass,
-                                   uint32_t expert_adapt_start_layer, uint32_t expert_min_used) noexcept {
+                                   uint32_t expert_adapt_start_layer, uint32_t expert_min_used,
+                                   uint32_t promote_margin = 2u, uint32_t max_promotes_per_round = 4u,
+                                   uint32_t promote_cooldown_rounds = 16u,
+                                   float draft_temp_scale = 1.0f) noexcept {
         cfg_.enable_l1_dynamic_promote = enable_dyn_l1;
         cfg_.l1_promote_hits = (std::max)(1u, promote_hits);
         cfg_.l1_promote_from_l3 = promote_l3;
+        cfg_.l1_promote_margin = promote_margin;
+        cfg_.l1_max_promotes_per_round = max_promotes_per_round;
+        cfg_.l1_promote_cooldown_rounds = promote_cooldown_rounds;
+        cfg_.dspark_draft_temp_scale = (std::isfinite(draft_temp_scale) && draft_temp_scale > 0.0f)
+                                           ? draft_temp_scale
+                                           : 1.0f;
         cfg_.expert_used_override = expert_used_override;
         cfg_.expert_cum_mass = expert_cum_mass;
         cfg_.expert_adapt_start_layer = expert_adapt_start_layer;
@@ -788,7 +805,7 @@ public:
     /// Lightweight drift-prevention hook: restore any L1 slots displaced by dynamic L1 promotion
     /// back to their initial STRP core experts (called on conversation reset /v1/conv/reset).
     uint32_t restore_initial_l1_core() {
-        if (!open_ || l1_slots_.empty() || initial_l1_entries_.empty() || l1_promotions_ == 0u) {
+        if (!open_ || l1_slots_.empty() || initial_l1_entries_.empty() || (!l1_dirty_ && l1_promotions_ == 0u)) {
             reset_l1_session_counters(true);
             return 0u;
         }
@@ -827,6 +844,7 @@ public:
                 sl.layer = init.layer;
                 sl.expert = init.expert;
                 sl.last_round = 0u;
+                sl.last_promoted_round = 0u;
                 sl.session_hits = 0u;
                 sl.pinned_core = init.pinned_core;
                 if (new_ge < l1_dev_ptrs_.size()) l1_dev_ptrs_[new_ge] = sl.dev_ptr;
@@ -999,11 +1017,16 @@ public:
     void reset_l1_session_counters(bool hard_zero = false) noexcept {
         if (hard_zero) {
             std::fill(exp_session_hits_.begin(), exp_session_hits_.end(), 0u);
-            for (auto& sl : l1_slots_) sl.session_hits = 0u;
+            for (auto& sl : l1_slots_) {
+                sl.session_hits = 0u;
+                sl.last_promoted_round = 0u;
+            }
+            l1_dirty_ = false;
         } else {
             for (auto& h : exp_session_hits_) h >>= 1;
             for (auto& sl : l1_slots_) sl.session_hits >>= 1;
         }
+        round_l1_promotions_ = 0u;
         l1_promotions_ = 0u;
     }
 
@@ -1042,6 +1065,22 @@ public:
         int64_t l2_hits = 0;
         int64_t l3_hits = 0;
         uint32_t dspark_rounds = 0;
+        double dspark_draft_ms = 0.0;
+        double dspark_verify_ms = 0.0;
+        double dspark_inject_ms = 0.0;
+        double prof_engram_ms = 0.0;
+        double prof_gpu_layer_ms = 0.0;
+        double prof_l1_submit_ms = 0.0;
+        double prof_l2_gpu_ms = 0.0;
+        double prof_l2_cpu_ms = 0.0;
+        double prof_l3_nvme_wait_ms = 0.0;
+        double prof_l3_submit_ms = 0.0;
+        double prof_lm_head_ms = 0.0;
+        uint64_t dma_h2d_banks = 0;
+        uint64_t dma_h2d_bytes = 0;
+        uint64_t dma_h2d_overlapped_banks = 0;
+        double dma_h2d_wait_ms = 0.0;
+        uint64_t l1_promotions = 0;
         uint32_t first_128_steps = 0;
         double first_128_tok_s = 0.0;
         double first_128_l1_pct = 0.0;
@@ -1283,6 +1322,18 @@ public:
         const uint32_t max_steps_ctx = (cfg_.max_ctx > (uint32_t) T) ? (cfg_.max_ctx - (uint32_t) T) : 1u;
         const uint32_t eff_max_new = (std::min)(max_new, max_steps_ctx);
         const uint64_t dec_l1_0 = l1_hits_, dec_l2_0 = l2_hits_, dec_l3_0 = l3_hits_;
+        const uint64_t dec_l1_prom_0 = l1_promotions_;
+        prof_engram_ms_ = prof_gpu_layer_ms_ = prof_l1_submit_ms_ = prof_l2_gpu_ms_ = 0.0;
+        prof_l2_cpu_ms_ = prof_l3_nvme_wait_ms_ = prof_l3_submit_ms_ = prof_lm_head_ms_ = 0.0;
+        dma_h2d_banks_ = 0;
+        dma_h2d_bytes_ = 0;
+        dma_h2d_overlapped_banks_ = 0;
+        dma_h2d_wait_ms_ = 0.0;
+        struct ServeProfScope {
+            bool& flag;
+            explicit ServeProfScope(bool& f) : flag(f) { flag = true; }
+            ~ServeProfScope() { flag = false; }
+        } serve_prof_scope(prof_active_);
         bool snap_128_done = false;
         uint32_t snap_128_steps = 0u;
         double snap_128_ms = 0.0;
@@ -1382,18 +1433,28 @@ public:
                 draft_confs.clear();
                 draft_dists.clear();
                 if (n_draft_req > 0u) {
+                    const auto td0 = std::chrono::steady_clock::now();
                     if (greedy_mode) {
                         if (!dspark_.draft_block(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
                                                  draft_toks, draft_confs, err, nullptr, cfg_.dspark_p_min_decay)) {
                             return false;
                         }
                     } else {
-                        // Phase XT-1: Stochastic DSpark draft chain (temp > 0, top_k/top_p/min_p/top_nsigma aware).
+                        // Phase XT-1 + XT-7A: Stochastic DSpark draft chain (temp > 0, optional draft temp sharpening;
+                        // 100% lossless because rejection sampling uses exact q_j stored here vs Target p_j).
                         draft_recent = recent_tokens;
                         draft_dists.reserve(n_draft_req);
+                        const float t_target = sampler.temperature();
+                        const float draft_scale = (std::isfinite(cfg_.dspark_draft_temp_scale) &&
+                                                   cfg_.dspark_draft_temp_scale > 0.0f)
+                                                      ? cfg_.dspark_draft_temp_scale
+                                                      : 1.0f;
+                        const float t_draft = (draft_scale != 1.0f)
+                                                  ? (std::max)(0.05f, t_target * draft_scale)
+                                                  : -1.0f;
                         auto sample_step = [&](uint32_t /*step_i*/, const float* raw_draft_logits, uint32_t /*v*/) -> int32_t {
                             DistT q_j;
-                            sampler.compute_distribution(raw_draft_logits, draft_recent, q_j);
+                            sampler.compute_distribution(raw_draft_logits, draft_recent, q_j, t_draft);
                             const int32_t x_j = sampler.sample_from_dist(q_j);
                             draft_recent.push_back(x_j);
                             draft_dists.push_back(std::move(q_j));
@@ -1405,6 +1466,9 @@ public:
                             return false;
                         }
                     }
+                    out.dspark_draft_ms += std::chrono::duration<double, std::milli>(
+                                               std::chrono::steady_clock::now() - td0)
+                                               .count();
                 }
                 const uint32_t m = (uint32_t) draft_toks.size();
                 const uint32_t W = 1u + m;
@@ -1417,9 +1481,13 @@ public:
                     eval_local[1u + j] = (int32_t)(1u + j);
                 }
 
+                const auto tv0 = std::chrono::steady_clock::now();
                 if (!forward_chunk(win_toks.data(), nullptr, W, pos0_cur, false, 0, eval_local, win_logits, nullptr, err)) {
                     return false;
                 }
+                out.dspark_verify_ms += std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - tv0)
+                                            .count();
 
                 uint32_t n_accept = 0u;
                 int32_t bonus_tok = -1;
@@ -1480,9 +1548,13 @@ public:
                 maybe_emit_tel(false);
 
                 if (hit_stop_or_eos || (uint32_t) out.generated >= eff_max_new) break;
+                const auto ti0 = std::chrono::steady_clock::now();
                 if (!dspark_.inject_context(dev_dspark_feats_, pos0_cur, n_keep, err)) {
                     return false;
                 }
+                out.dspark_inject_ms += std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - ti0)
+                                            .count();
                 anchor_tok = bonus_tok;
             }
         }
@@ -1498,6 +1570,19 @@ public:
         out.l1_hits = (int64_t) l1_hits_;
         out.l2_hits = (int64_t) l2_hits_;
         out.l3_hits = (int64_t) l3_hits_;
+        out.l1_promotions = (l1_promotions_ >= dec_l1_prom_0) ? (l1_promotions_ - dec_l1_prom_0) : l1_promotions_;
+        out.prof_engram_ms = prof_engram_ms_;
+        out.prof_gpu_layer_ms = prof_gpu_layer_ms_;
+        out.prof_l1_submit_ms = prof_l1_submit_ms_;
+        out.prof_l2_gpu_ms = prof_l2_gpu_ms_;
+        out.prof_l2_cpu_ms = prof_l2_cpu_ms_;
+        out.prof_l3_nvme_wait_ms = prof_l3_nvme_wait_ms_;
+        out.prof_l3_submit_ms = prof_l3_submit_ms_;
+        out.prof_lm_head_ms = prof_lm_head_ms_;
+        out.dma_h2d_banks = dma_h2d_banks_;
+        out.dma_h2d_bytes = dma_h2d_bytes_;
+        out.dma_h2d_overlapped_banks = dma_h2d_overlapped_banks_;
+        out.dma_h2d_wait_ms = dma_h2d_wait_ms_;
         if (snap_128_done && out.generated > (int64_t) (snap_128_steps + 1u)) {
             const uint32_t tot_timed = (uint32_t) (out.generated - 1);
             const uint64_t f_tot = snap_128_l1 + snap_128_l2 + snap_128_l3;
@@ -1928,6 +2013,7 @@ public:
         out.dspark_draft_max = active_dspark ? (std::min)(cfg_.dspark_draft_max, dspark_.hparams().block_size) : 0u;
         out.dspark_p_min = active_dspark ? cfg_.dspark_p_min : 0.0f;
         out.dspark_p_min_decay = active_dspark ? cfg_.dspark_p_min_decay : 1.0f;
+        out.dspark_draft_temp_scale = active_dspark ? cfg_.dspark_draft_temp_scale : 1.0f;
         out.dspark_vram_gib = (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
         out.l1_vram_gib = (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0);
         out.l2_ram_gib = (double) arena_.stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -2247,6 +2333,7 @@ public:
         out.dspark_draft_max = active_dspark ? (std::min)(cfg_.dspark_draft_max, dspark_.hparams().block_size) : 0u;
         out.dspark_p_min = active_dspark ? cfg_.dspark_p_min : 0.0f;
         out.dspark_p_min_decay = active_dspark ? cfg_.dspark_p_min_decay : 1.0f;
+        out.dspark_draft_temp_scale = active_dspark ? cfg_.dspark_draft_temp_scale : 1.0f;
         out.dspark_vram_gib = (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
         out.l1_vram_gib = (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0);
         out.l2_ram_gib = (double) arena_.stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -3004,45 +3091,55 @@ private:
         return true;
     }
 
-    /// Phase XT-6 Track 1 (v2): L3-spill-preventing victim selector within identical `stride_bytes` size class.
+    /// Phase XT-6 Track 1 (v2) + XT-7A: L3-spill-preventing victim selector with hysteresis margin & cooldown.
     ///   Pass 1: Unreferenced (0-hit) slot that has live L2 RAM backing (0 L3 NVMe spill!).
     ///   Pass 2: Unreferenced (0-hit) non-core initial L1 slot (bottom 60% STRP; never referenced in this session).
     ///   Pass 3: LFU-LRU recycle strictly among L2-backed promoted slots (0 L3 NVMe spill; active original L1 is NEVER
     ///           evicted to L3 NVMe!).
-    /// Guarantees `slot.last_round < l1_round_seq_` and `slot.layer != target_layer` (0 GPU data hazards).
+    /// Enforces:
+    ///   - `slot.last_round < l1_round_seq_` and `slot.layer != target_layer` (0 GPU data hazards)
+    ///   - Cooldown protection: skips slots promoted within `cfg_.l1_promote_cooldown_rounds` rounds
+    ///   - Margin hysteresis: requires `cand_hits >= victim_hits + cfg_.l1_promote_margin` (0 = legacy strict `>`)
     int32_t pick_l1_victim_slot(uint32_t target_layer, uint32_t candidate_hits) noexcept {
+        using namespace archi_own::ds4_l1_policy;
         if (target_layer >= layer_size_class_.size()) return -1;
         const uint32_t cls = layer_size_class_[target_layer];
         if (cls >= l1_class_slots_.size() || l1_class_slots_[cls].empty()) return -1;
         const auto& pool = l1_class_slots_[cls];
         const size_t n = pool.size();
         size_t hand = l1_class_hand_[cls] % n;
+        const uint32_t margin = cfg_.l1_promote_margin;
+        const uint32_t cooldown = cfg_.l1_promote_cooldown_rounds;
 
         // Pass 1: 0-hit slot with live L2 backing (zero L3 penalty).
-        for (size_t step = 0; step < n; ++step) {
-            const size_t idx = (hand + step) % n;
-            const uint32_t sid = pool[idx];
-            const L1SlotMeta& sl = l1_slots_[sid];
-            if (sl.session_hits == 0u && sl.last_round < l1_round_seq_ && sl.layer != (int32_t) target_layer &&
-                arena_.has_live_l2_backing(sl.layer, sl.expert)) {
-                l1_class_hand_[cls] = (idx + 1u) % n;
-                return (int32_t) sid;
+        if (clears_promote_margin(candidate_hits, 0u, margin, /*pass3_active_victim=*/false)) {
+            for (size_t step = 0; step < n; ++step) {
+                const size_t idx = (hand + step) % n;
+                const uint32_t sid = pool[idx];
+                const L1SlotMeta& sl = l1_slots_[sid];
+                if (sl.session_hits == 0u && sl.last_round < l1_round_seq_ && sl.layer != (int32_t) target_layer &&
+                    !is_slot_in_cooldown(l1_round_seq_, sl.last_promoted_round, cooldown) &&
+                    arena_.has_live_l2_backing(sl.layer, sl.expert)) {
+                    l1_class_hand_[cls] = (idx + 1u) % n;
+                    return (int32_t) sid;
+                }
             }
-        }
-        // Pass 2: 0-hit non-pinned initial L1 slot (cold cross-domain STRP slot).
-        for (size_t step = 0; step < n; ++step) {
-            const size_t idx = (hand + step) % n;
-            const uint32_t sid = pool[idx];
-            const L1SlotMeta& sl = l1_slots_[sid];
-            if (!sl.pinned_core && sl.session_hits == 0u && sl.last_round < l1_round_seq_ &&
-                sl.layer != (int32_t) target_layer) {
-                l1_class_hand_[cls] = (idx + 1u) % n;
-                return (int32_t) sid;
+            // Pass 2: 0-hit non-pinned initial L1 slot (cold cross-domain STRP slot).
+            for (size_t step = 0; step < n; ++step) {
+                const size_t idx = (hand + step) % n;
+                const uint32_t sid = pool[idx];
+                const L1SlotMeta& sl = l1_slots_[sid];
+                if (!sl.pinned_core && sl.session_hits == 0u && sl.last_round < l1_round_seq_ &&
+                    !is_slot_in_cooldown(l1_round_seq_, sl.last_promoted_round, cooldown) &&
+                    sl.layer != (int32_t) target_layer) {
+                    l1_class_hand_[cls] = (idx + 1u) % n;
+                    return (int32_t) sid;
+                }
             }
         }
         // Pass 3: LFU-LRU strictly among L2-backed slots (zero L3 NVMe spill; active initial L1 is permanently safe!).
         int32_t best_sid = -1;
-        uint32_t best_hits = candidate_hits;
+        uint32_t best_hits = UINT32_MAX;
         uint64_t best_round = UINT64_MAX;
         size_t best_idx = hand;
         for (size_t step = 0; step < n; ++step) {
@@ -3050,14 +3147,17 @@ private:
             const uint32_t sid = pool[idx];
             const L1SlotMeta& sl = l1_slots_[sid];
             if (sl.last_round >= l1_round_seq_ || sl.layer == (int32_t) target_layer) continue;
+            if (is_slot_in_cooldown(l1_round_seq_, sl.last_promoted_round, cooldown)) continue;
             if (!arena_.has_live_l2_backing(sl.layer, sl.expert)) continue;
-            if (sl.session_hits < best_hits || (sl.session_hits == best_hits && sl.last_round < best_round)) {
-                if (sl.session_hits < candidate_hits) {
-                    best_sid = (int32_t) sid;
-                    best_hits = sl.session_hits;
-                    best_round = sl.last_round;
-                    best_idx = idx;
-                }
+            if (!clears_promote_margin(candidate_hits, sl.session_hits, margin, /*pass3_active_victim=*/true)) {
+                continue;
+            }
+            if (best_sid < 0 || sl.session_hits < best_hits ||
+                (sl.session_hits == best_hits && sl.last_round < best_round)) {
+                best_sid = (int32_t) sid;
+                best_hits = sl.session_hits;
+                best_round = sl.last_round;
+                best_idx = idx;
             }
         }
         if (best_sid >= 0) l1_class_hand_[cls] = (best_idx + 1u) % n;
@@ -3275,7 +3375,10 @@ private:
         const uint32_t HC = hp_.hc_count;
         const uint32_t D_hc = HC * D;
         constexpr uint32_t kMicroT = 64u;
-        if (tc <= 6u) ++l1_round_seq_;
+        if (tc <= 6u) {
+            ++l1_round_seq_;
+            round_l1_promotions_ = 0u;
+        }
         last_dspark_feat_pos0_ = pos0;
         last_dspark_feat_count_ = 0u;
 
@@ -4489,10 +4592,47 @@ private:
             const bool use_dual_q = cfg_.enable_dual_queue_dma && (q_copy_ != nullptr);
             sycl::queue* q_dma = use_dual_q ? q_copy_.get() : q_.get();
 
-            // Phase XT-6 Track 1: Zero-extra-PCIe dynamic L1 promotion target allocator (0 B D2H writeback!).
+            // Phase XT-7A: Per-round promotion cap & priority ordering (highest session hits first within layer).
+            std::vector<int32_t> layer_promote_allow;
+            if (cfg_.enable_l1_dynamic_promote && !l1_slots_.empty() && use_dual_q &&
+                cfg_.l1_max_promotes_per_round > 0u) {
+                const uint32_t rem_b = archi_own::ds4_l1_policy::remaining_round_budget(
+                    round_l1_promotions_, cfg_.l1_max_promotes_per_round);
+                if (rem_b > 0u) {
+                    std::vector<archi_own::ds4_l1_policy::PromoteCandidate> cands;
+                    cands.reserve(l2_gpu_groups.size() + (cfg_.l1_promote_from_l3 ? l3_groups.size() : 0u));
+                    for (const auto& g : l2_gpu_groups) {
+                        const size_t ge = (size_t) L * meta_.n_expert + (size_t) g.e;
+                        if (ge < exp_session_hits_.size() && exp_session_hits_[ge] >= cfg_.l1_promote_hits &&
+                            ge < l1_dev_ptrs_.size() && l1_dev_ptrs_[ge] == nullptr) {
+                            cands.push_back({g.e, exp_session_hits_[ge], false});
+                        }
+                    }
+                    if (cfg_.l1_promote_from_l3) {
+                        for (const auto& g : l3_groups) {
+                            const size_t ge = (size_t) L * meta_.n_expert + (size_t) g.e;
+                            if (ge < exp_session_hits_.size() && exp_session_hits_[ge] >= cfg_.l1_promote_hits &&
+                                ge < l1_dev_ptrs_.size() && l1_dev_ptrs_[ge] == nullptr) {
+                                cands.push_back({g.e, exp_session_hits_[ge], true});
+                            }
+                        }
+                    }
+                    layer_promote_allow = archi_own::ds4_l1_policy::select_top_candidates_for_layer(
+                        std::move(cands), rem_b);
+                }
+            }
+
+            // Phase XT-6 Track 1 + XT-7A: Zero-extra-PCIe dynamic L1 promotion target allocator (0 B D2H writeback!).
             auto try_promote_target_on_dma = [&](int32_t eid, bool from_l3) -> uint8_t* {
                 if (!cfg_.enable_l1_dynamic_promote || l1_slots_.empty() || !use_dual_q) return nullptr;
                 if (from_l3 && !cfg_.l1_promote_from_l3) return nullptr;
+                if (cfg_.l1_max_promotes_per_round > 0u) {
+                    if (round_l1_promotions_ >= cfg_.l1_max_promotes_per_round) return nullptr;
+                    if (std::find(layer_promote_allow.begin(), layer_promote_allow.end(), eid) ==
+                        layer_promote_allow.end()) {
+                        return nullptr;
+                    }
+                }
                 const size_t ge = (size_t) L * meta_.n_expert + (size_t) eid;
                 if (ge >= exp_session_hits_.size() || exp_session_hits_[ge] < cfg_.l1_promote_hits) return nullptr;
                 if (ge >= l1_dev_ptrs_.size() || l1_dev_ptrs_[ge] != nullptr) return nullptr;
@@ -4509,11 +4649,14 @@ private:
                 vs.layer = (int32_t) L;
                 vs.expert = eid;
                 vs.last_round = l1_round_seq_;
+                vs.last_promoted_round = l1_round_seq_;
                 vs.session_hits = exp_session_hits_[ge];
                 vs.pinned_core = false;
                 l1_dev_ptrs_[ge] = vs.dev_ptr;
                 l1_slot_of_exp_[ge] = vsid;
                 arena_.dynamic_promote_to_l1((int32_t) L, eid, (uint32_t) vsid);
+                l1_dirty_ = true;
+                ++round_l1_promotions_;
                 ++l1_promotions_;
                 return vs.dev_ptr;
             };
@@ -5731,6 +5874,7 @@ private:
         int32_t layer = -1;
         int32_t expert = -1;
         uint64_t last_round = 0;
+        uint64_t last_promoted_round = 0;
         uint32_t session_hits = 0;
         uint32_t size_class = 0;
         bool pinned_core = false;
@@ -5763,7 +5907,9 @@ private:
     std::vector<uint32_t> layer_size_class_;
     std::vector<uint32_t> exp_session_hits_;
     uint64_t l1_round_seq_ = 0;
+    uint32_t round_l1_promotions_ = 0;
     uint64_t l1_promotions_ = 0;
+    bool l1_dirty_ = false;
     std::vector<uint8_t*> l3_host_slabs_;
     std::vector<uint8_t*> l2_pin_slabs_;
     std::vector<uint8_t> l2_gpu_mask_;
