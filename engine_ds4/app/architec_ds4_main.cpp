@@ -1282,6 +1282,238 @@ int run_sycl_selftest() {
             std::fprintf(stderr, "[ds4-selftest] [PASS] Phase XT-7B Tree Attention + Logical SWA-128 Boundary + De-RoPE + SWA Compact (0-ULP BIT-EXACT)\n");
         }
 
+        // Test 21: Phase XT-8A Fused [Q_a; KV] + Strided RMSNorm + SYCL Command Graph + Ds4StepCtrl + Pinned USM Doorbell
+        // Multi-round parity (pos0 mutation & tree_mode off -> T1 -> T2 -> T1+need_h_x): 0-ULP bit-exact vs Eager!
+        {
+            using namespace archi_own::ds4_tree;
+            const bool db_ok = ds4_probe_doorbell_visible(q);
+            std::fprintf(stderr, "[ds4-selftest] XT-8A doorbell_probe=%d\n", db_ok ? 1 : 0);
+
+            // (a) Fused [attn_q_a; attn_kv] + strided RMSNorm vs 2 separate GEMV + RMSNorm (Q8_0, 0-ULP bit-exact)
+            {
+                const uint32_t T = 5u, K = 512u, N_qa = 128u, N_kv = 64u, N_tot = N_qa + N_kv;
+                const int32_t ty = 8;  // Q8_0
+                const size_t rb = own::cpu::traits::row_size(ty, (int64_t) K);
+                std::vector<uint8_t> w_tot((size_t) N_tot * rb);
+                for (size_t i = 0; i < w_tot.size(); ++i) w_tot[i] = (uint8_t) ((i * 59u + 13u) & 0xFFu);
+                for (size_t off = 0; off < w_tot.size(); off += 34u) { w_tot[off] = 0x00u; w_tot[off + 1] = 0x2Cu; }
+                std::vector<float> x_h((size_t) T * K), nw_qa(N_qa), nw_kv(N_kv);
+                for (size_t i = 0; i < x_h.size(); ++i) x_h[i] = std::sin((float) i * 0.051f) * 0.4f;
+                for (uint32_t d = 0; d < N_qa; ++d) nw_qa[d] = 0.7f + 0.2f * std::cos((float) d * 0.07f);
+                for (uint32_t d = 0; d < N_kv; ++d) nw_kv[d] = 0.8f + 0.2f * std::sin((float) d * 0.09f);
+
+                uint8_t* d_wt = sycl::malloc_device<uint8_t>(w_tot.size(), q);
+                float* d_x = sycl::malloc_device<float>(x_h.size(), q);
+                float* d_nw_qa = sycl::malloc_device<float>(N_qa, q);
+                float* d_nw_kv = sycl::malloc_device<float>(N_kv, q);
+                float* d_qkv = sycl::malloc_device<float>((size_t) T * N_tot, q);
+                float* d_qa_sep = sycl::malloc_device<float>((size_t) T * N_qa, q);
+                float* d_kv_sep = sycl::malloc_device<float>((size_t) T * N_kv, q);
+                float* d_qa_fus = sycl::malloc_device<float>((size_t) T * N_qa, q);
+                float* d_kv_fus = sycl::malloc_device<float>((size_t) T * N_kv, q);
+                q.memcpy(d_wt, w_tot.data(), w_tot.size());
+                q.memcpy(d_x, x_h.data(), x_h.size() * sizeof(float));
+                q.memcpy(d_nw_qa, nw_qa.data(), N_qa * sizeof(float));
+                q.memcpy(d_nw_kv, nw_kv.data(), N_kv * sizeof(float));
+
+                // Separate path
+                launch_ds4_matmul(q, d_wt, rb, ty, d_x, d_qa_sep, T, N_qa, K, K, N_qa, false, nullptr, false);
+                launch_rms_norm_rows(q, d_qa_sep, d_nw_qa, d_qa_sep, T, N_qa, 1e-20f);
+                launch_ds4_matmul(q, d_wt + (size_t) N_qa * rb, rb, ty, d_x, d_kv_sep, T, N_kv, K, K, N_kv, false, nullptr, false);
+                launch_rms_norm_rows(q, d_kv_sep, d_nw_kv, d_kv_sep, T, N_kv, 1e-20f);
+
+                // Fused vertical projection + strided RMSNorm path
+                launch_ds4_matmul(q, d_wt, rb, ty, d_x, d_qkv, T, N_tot, K, K, N_tot, false, nullptr, false);
+                launch_rms_norm_rows(q, d_qkv, d_nw_qa, d_qa_fus, T, N_qa, 1e-20f, N_tot);
+                launch_rms_norm_rows(q, d_qkv + N_qa, d_nw_kv, d_kv_fus, T, N_kv, 1e-20f, N_tot);
+
+                std::vector<float> h_qa_s((size_t) T * N_qa), h_qa_f((size_t) T * N_qa);
+                std::vector<float> h_kv_s((size_t) T * N_kv), h_kv_f((size_t) T * N_kv);
+                q.memcpy(h_qa_s.data(), d_qa_sep, h_qa_s.size() * sizeof(float));
+                q.memcpy(h_qa_f.data(), d_qa_fus, h_qa_f.size() * sizeof(float));
+                q.memcpy(h_kv_s.data(), d_kv_sep, h_kv_s.size() * sizeof(float));
+                q.memcpy(h_kv_f.data(), d_kv_fus, h_kv_f.size() * sizeof(float)).wait();
+                const bool qa_exact = (std::memcmp(h_qa_s.data(), h_qa_f.data(), h_qa_s.size() * sizeof(float)) == 0);
+                const bool kv_exact = (std::memcmp(h_kv_s.data(), h_kv_f.data(), h_kv_s.size() * sizeof(float)) == 0);
+                sycl::free(d_wt, q); sycl::free(d_x, q); sycl::free(d_nw_qa, q); sycl::free(d_nw_kv, q);
+                sycl::free(d_qkv, q); sycl::free(d_qa_sep, q); sycl::free(d_kv_sep, q);
+                sycl::free(d_qa_fus, q); sycl::free(d_kv_fus, q);
+                if (!qa_exact || !kv_exact) {
+                    std::fprintf(stderr, "FAIL: XT-8A fused [Q_a;KV]+strided RMSNorm not 0-ULP (qa=%d kv=%d)\n",
+                                 qa_exact ? 1 : 0, kv_exact ? 1 : 0);
+                    return 1;
+                }
+            }
+
+            // (b) Multi-round Graph + Ds4StepCtrl + Router Doorbell vs Eager parity across changing pos0 & tree modes!
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+            if (db_ok) {
+                const uint32_t W = 6u, n_head = 64u, rope_dim = 64u, swa_win = 128u;
+                const uint32_t n_exp = 64u, top_k = 6u, D_small = 256u;
+                std::vector<double> inv_d;
+                archi_own::ds4_math::rope_build_inv_freq(rope_dim, 160000.0f, false, 1.0f, 0.0f, 32.0f, 1.0f, inv_d);
+                std::vector<float> inv_f(inv_d.begin(), inv_d.end());
+
+                std::vector<float> ring_init((size_t) kSwaRingCap * 512u, 0.0f);
+                for (uint32_t p = 0u; p < kSwaRingCap; ++p) {
+                    for (uint32_t d = 0u; d < 512u; ++d) {
+                        ring_init[(size_t) p * 512u + d] = std::sin((float) (p * 19u + d) * 0.013f) * 0.2f;
+                    }
+                }
+                std::vector<float> sinks_h(n_head, 0.12f), rbias_h(n_exp, 0.0f);
+                for (uint32_t e = 0u; e < n_exp; ++e) rbias_h[e] = std::cos((float) e * 0.23f) * 0.05f;
+
+                SwaRingBuffer ring_g{}, ring_e{};
+                ring_g.alloc(q, kSwaRingCap);
+                ring_e.alloc(q, kSwaRingCap);
+                q.memcpy(ring_g.data, ring_init.data(), ring_init.size() * sizeof(float));
+                q.memcpy(ring_e.data, ring_init.data(), ring_init.size() * sizeof(float));
+
+                float* d_inv = sycl::malloc_device<float>(inv_f.size(), q);
+                float* d_sinks = sycl::malloc_device<float>(n_head, q);
+                float* d_rbias = sycl::malloc_device<float>(n_exp, q);
+                float* d_q_g = sycl::malloc_device<float>((size_t) W * n_head * 512u, q);
+                float* d_k_g = sycl::malloc_device<float>((size_t) W * 512u, q);
+                float* d_o_g = sycl::malloc_device<float>((size_t) W * n_head * 512u, q);
+                float* d_q_e = sycl::malloc_device<float>((size_t) W * n_head * 512u, q);
+                float* d_k_e = sycl::malloc_device<float>((size_t) W * 512u, q);
+                float* d_o_e = sycl::malloc_device<float>((size_t) W * n_head * 512u, q);
+                float* d_rlog = sycl::malloc_device<float>((size_t) W * n_exp, q);
+                float* d_hnorm = sycl::malloc_device<float>((size_t) W * D_small, q);
+                int32_t* d_rids_e = sycl::malloc_device<int32_t>((size_t) W * top_k, q);
+                float* d_rwts_e = sycl::malloc_device<float>((size_t) W * top_k, q);
+                Ds4StepCtrl* d_ctrl = sycl::malloc_device<Ds4StepCtrl>(1u, q);
+                Ds4StepCtrl* h_ctrl = sycl::malloc_host<Ds4StepCtrl>(1u, q);
+                Ds4DecodeSyncSlot* h_slot = sycl::malloc_host<Ds4DecodeSyncSlot>(1u, q);
+                std::memset(h_slot, 0, sizeof(Ds4DecodeSyncSlot));
+                q.memcpy(d_inv, inv_f.data(), inv_f.size() * sizeof(float));
+                q.memcpy(d_sinks, sinks_h.data(), n_head * sizeof(float));
+                q.memcpy(d_rbias, rbias_h.data(), n_exp * sizeof(float));
+                q.wait();
+
+                // Record ONE invariant command_graph covering RoPE + Tree/Linear Attn + SWA Commit + Router Doorbell!
+                namespace sx = sycl::ext::oneapi::experimental;
+                sx::command_graph<sx::graph_state::modifiable> gmod(q.get_context(), q.get_device());
+                gmod.begin_recording(q);
+                launch_tail_rope(q, d_q_g, d_inv, W, n_head, 512u, rope_dim, 0, 1, false, {}, &d_ctrl->pos0, &d_ctrl->epos);
+                launch_tail_rope(q, d_k_g, d_inv, W, 1u, 512u, rope_dim, 0, 1, false, {}, &d_ctrl->pos0, &d_ctrl->epos);
+                launch_csa2_gqa_attn_derope(q, d_q_g, ring_g, d_k_g, nullptr, nullptr, nullptr,
+                                            d_sinks, d_inv, d_o_g, W, n_head, swa_win, 0u, rope_dim,
+                                            0, false, false, 0, {}, &d_ctrl->pos0, &d_ctrl->swa_min_pos_dec, &d_ctrl->tree);
+                launch_swa_ring_commit(q, d_k_g, ring_g, W, 0, &d_ctrl->pos0);
+                launch_router_sqrt_softplus_topk_doorbell(
+                    q, d_rlog, d_rbias, d_rbias, nullptr, d_hnorm, h_slot,
+                    &d_ctrl->step_seq, &d_ctrl->need_h_x, W, n_exp, top_k, D_small, 2.5f);
+                gmod.end_recording(q);
+                auto gexec = gmod.finalize();
+
+                struct RoundCase { int32_t pos0; int32_t swa_min; Ds4TreeMeta meta; uint32_t need_hx; };
+                const RoundCase rounds[4] = {
+                    {131, 0,  make_linear_tree_meta(W), 0u},  // Linear (tree_mode=off)
+                    {137, 10, make_canonical_t1_meta(), 0u},  // T1 Root Branch
+                    {143, 12, make_canonical_t2_meta(), 0u},  // T2 Depth-1 Branch
+                    {149, 15, make_canonical_t1_meta(), 1u},  // T1 + need_h_x=1 (verifies h_norm copy!)
+                };
+
+                bool multi_ok = true;
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const auto& rc = rounds[r];
+                    std::vector<float> q_in((size_t) W * n_head * 512u), k_in((size_t) W * 512u);
+                    std::vector<float> rlog_in((size_t) W * n_exp), hn_in((size_t) W * D_small);
+                    for (size_t i = 0; i < q_in.size(); ++i) q_in[i] = std::cos((float) (i + r * 31u) * 0.009f) * 0.25f;
+                    for (size_t i = 0; i < k_in.size(); ++i) k_in[i] = std::sin((float) (i + r * 47u) * 0.021f) * 0.3f;
+                    for (size_t i = 0; i < rlog_in.size(); ++i) rlog_in[i] = std::sin((float) (i + r * 17u) * 0.17f) * 2.0f;
+                    for (size_t i = 0; i < hn_in.size(); ++i) hn_in[i] = std::cos((float) (i + r * 11u) * 0.03f);
+
+                    Ds4ExplicitPos epos{};
+                    if (rc.meta.is_tree != 0u) {
+                        epos.active = 1u;
+                        for (uint32_t w = 0u; w < W; ++w) epos.pos[w] = rc.pos0 + (int32_t) rc.meta.pos_off[w];
+                    }
+
+                    // Run Graph + Doorbell path
+                    *h_ctrl = Ds4StepCtrl{};
+                    h_ctrl->pos0 = rc.pos0;
+                    h_ctrl->step_seq = r + 1u;
+                    h_ctrl->swa_min_pos_dec = rc.swa_min;
+                    h_ctrl->need_h_x = rc.need_hx;
+                    h_ctrl->tree = rc.meta;
+                    h_ctrl->epos = epos;
+                    q.memcpy(d_q_g, q_in.data(), q_in.size() * sizeof(float));
+                    q.memcpy(d_k_g, k_in.data(), k_in.size() * sizeof(float));
+                    q.memcpy(d_rlog, rlog_in.data(), rlog_in.size() * sizeof(float));
+                    q.memcpy(d_hnorm, hn_in.data(), hn_in.size() * sizeof(float));
+                    q.memcpy(d_ctrl, h_ctrl, sizeof(Ds4StepCtrl));
+                    q.ext_oneapi_graph(gexec);
+
+                    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    bool saw_db = false;
+                    while (std::chrono::steady_clock::now() < dl) {
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        if (*reinterpret_cast<const volatile uint32_t*>(&h_slot->route_seq) >= r + 1u) {
+                            saw_db = true;
+                            break;
+                        }
+                        archi_ds4::Ds4CpuPool::cpu_pause();
+                    }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (!saw_db) { multi_ok = false; break; }
+
+                    // Run Eager reference path
+                    q.memcpy(d_q_e, q_in.data(), q_in.size() * sizeof(float));
+                    q.memcpy(d_k_e, k_in.data(), k_in.size() * sizeof(float));
+                    launch_tail_rope(q, d_q_e, d_inv, W, n_head, 512u, rope_dim, rc.pos0, 1, false, epos);
+                    launch_tail_rope(q, d_k_e, d_inv, W, 1u, 512u, rope_dim, rc.pos0, 1, false, epos);
+                    launch_csa2_gqa_attn_derope(q, d_q_e, ring_e, d_k_e, nullptr, nullptr, nullptr,
+                                                d_sinks, d_inv, d_o_e, W, n_head, swa_win, 0u, rope_dim,
+                                                rc.pos0, false, false, rc.swa_min, rc.meta);
+                    launch_swa_ring_commit(q, d_k_e, ring_e, W, rc.pos0);
+                    launch_router_sqrt_softplus_topk(q, d_rlog, d_rbias, nullptr, d_rids_e, d_rwts_e,
+                                                     W, n_exp, top_k, 2.5f, d_rbias, nullptr);
+
+                    std::vector<float> og(q_in.size()), oe(q_in.size());
+                    std::vector<int32_t> rids_e((size_t) W * top_k);
+                    std::vector<float> rwts_e((size_t) W * top_k);
+                    q.memcpy(og.data(), d_o_g, og.size() * sizeof(float));
+                    q.memcpy(oe.data(), d_o_e, oe.size() * sizeof(float));
+                    q.memcpy(rids_e.data(), d_rids_e, rids_e.size() * sizeof(int32_t));
+                    q.memcpy(rwts_e.data(), d_rwts_e, rwts_e.size() * sizeof(float)).wait();
+
+                    if (std::memcmp(og.data(), oe.data(), og.size() * sizeof(float)) != 0 ||
+                        std::memcmp(h_slot->rids, rids_e.data(), rids_e.size() * sizeof(int32_t)) != 0 ||
+                        std::memcmp(h_slot->rwts, rwts_e.data(), rwts_e.size() * sizeof(float)) != 0) {
+                        multi_ok = false;
+                        break;
+                    }
+                    if (rc.need_hx != 0u &&
+                        std::memcmp(h_slot->h_norm, hn_in.data(), hn_in.size() * sizeof(float)) != 0) {
+                        multi_ok = false;
+                        break;
+                    }
+                }
+
+                // Also verify both SWA rings stayed 0-ULP identical across all 4 rounds!
+                std::vector<float> rg_h((size_t) kSwaRingCap * 512u), re_h((size_t) kSwaRingCap * 512u);
+                q.memcpy(rg_h.data(), ring_g.data, rg_h.size() * sizeof(float));
+                q.memcpy(re_h.data(), ring_e.data, re_h.size() * sizeof(float)).wait();
+                if (std::memcmp(rg_h.data(), re_h.data(), rg_h.size() * sizeof(float)) != 0) multi_ok = false;
+
+                ring_g.free(q); ring_e.free(q);
+                sycl::free(d_inv, q); sycl::free(d_sinks, q); sycl::free(d_rbias, q);
+                sycl::free(d_q_g, q); sycl::free(d_k_g, q); sycl::free(d_o_g, q);
+                sycl::free(d_q_e, q); sycl::free(d_k_e, q); sycl::free(d_o_e, q);
+                sycl::free(d_rlog, q); sycl::free(d_hnorm, q); sycl::free(d_rids_e, q); sycl::free(d_rwts_e, q);
+                sycl::free(d_ctrl, q); sycl::free(h_ctrl, q); sycl::free(h_slot, q);
+                if (!multi_ok) {
+                    std::fprintf(stderr, "FAIL: XT-8A multi-round Command Graph + Ds4StepCtrl + Doorbell vs Eager parity failed\n");
+                    return 1;
+                }
+            }
+#endif
+            std::fprintf(stderr, "[ds4-selftest] [PASS] Phase XT-8A Fused [Q_a;KV] + Command Graph + Ds4StepCtrl + Doorbell (4-round off/T1/T2 0-ULP BIT-EXACT, doorbell=%d)\n",
+                         db_ok ? 1 : 0);
+        }
+
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
@@ -1390,6 +1622,10 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"prof_l3_submit_ms\": " << br.prof_l3_submit_ms << ",\n"
       << "  \"prof_lm_head_ms\": " << br.prof_lm_head_ms << ",\n"
       << "  \"dual_queue_dma\": " << (br.dual_queue_dma ? "true" : "false") << ",\n"
+      << "  \"dspark_graph_active\": " << (br.dspark_graph_active ? "true" : "false") << ",\n"
+      << "  \"ds4_graph_active\": " << (br.ds4_graph_active ? "true" : "false") << ",\n"
+      << "  \"doorbell_active\": " << (br.doorbell_active ? "true" : "false") << ",\n"
+      << "  \"cpu_single_ccd\": " << (br.cpu_single_ccd ? "true" : "false") << ",\n"
       << "  \"dma_h2d_banks\": " << br.dma_h2d_banks << ",\n"
       << "  \"dma_h2d_bytes\": " << br.dma_h2d_bytes << ",\n"
       << "  \"dma_h2d_overlapped_banks\": " << br.dma_h2d_overlapped_banks << ",\n"
@@ -1543,6 +1779,11 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             uint32_t emin = ecfg.expert_min_used;
             auto tmode = ecfg.dspark_tree_mode;
             auto tthr = ecfg.dspark_tree_thr;
+            bool dspark_g = ecfg.enable_dspark_graph;
+            bool ds4_g = ecfg.enable_ds4_graph;
+            bool single_ccd = ecfg.cpu_single_ccd;
+            bool set_l2_split = false;
+            double l2_split = ecfg.l2_gpu_split_ratio;
             std::istringstream iss(line.substr(8));
             std::string tok;
             while (iss >> tok) {
@@ -1569,14 +1810,24 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "tree_top2_trig") tthr.top2_trigger_prob = (float) std::atof(v.c_str());
                 else if (k == "tree_branch_min") tthr.p_branch_min = (float) std::atof(v.c_str());
                 else if (k == "tree_extend_min") tthr.p_extend_min = (float) std::atof(v.c_str());
+                else if (k == "dspark_graph") dspark_g = (std::atoi(v.c_str()) != 0);
+                else if (k == "ds4_graph") ds4_g = (std::atoi(v.c_str()) != 0);
+                else if (k == "cpu_single_ccd") single_ccd = (std::atoi(v.c_str()) != 0);
+                else if (k == "l2_gpu_split") { l2_split = std::atof(v.c_str()); set_l2_split = true; }
             }
             eng.set_runtime_turbo_options(dyn_l1, phits, pl3, eused, cmass, astart, emin,
                                           pmargin, pmax_rnd, pcooldown, dt_scale, pmax_lay);
             eng.set_dspark_tree_mode(tmode);
             eng.set_dspark_tree_thresholds(tthr);
-            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s\n",
+            eng.set_graph_options(dspark_g, ds4_g);
+            eng.set_cpu_single_ccd(single_ccd);
+            if (set_l2_split) eng.set_l2_gpu_split_ratio(l2_split);
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s dspark_g=%d ds4_g=%d db=%d ccd1=%d nt=%d l2split=%.2f\n",
                         dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pmax_lay, pcooldown, dt_scale,
-                        eused, cmass, astart, emin, archi_own::ds4_tree::tree_mode_name(tmode));
+                        eused, cmass, astart, emin, archi_own::ds4_tree::tree_mode_name(tmode),
+                        eng.dspark_graph_active() ? 1 : 0, eng.ds4_graph_active() ? 1 : 0,
+                        eng.doorbell_active() ? 1 : 0, eng.cpu_single_ccd_active() ? 1 : 0,
+                        eng.cpu_pool_size(), eng.config().l2_gpu_split_ratio);
             std::fflush(stdout);
             continue;
         }
@@ -1689,6 +1940,10 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                     br.steady_tail_tok_s = sres.steady_tail_tok_s;
                     br.steady_tail_l1_pct = sres.steady_tail_l1_pct;
                     br.dual_queue_dma = eng.dual_queue_dma_enabled();
+                    br.dspark_graph_active = eng.dspark_graph_active();
+                    br.ds4_graph_active = eng.ds4_graph_active();
+                    br.doorbell_active = eng.doorbell_active();
+                    br.cpu_single_ccd = eng.cpu_single_ccd_active();
                     br.dspark_vram_gib = (double) eng.dspark_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
                     br.l1_vram_gib = (double) eng.l1_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
                     br.l2_ram_gib = (double) eng.arena().stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -1706,7 +1961,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 write_bench_json(f, br, eng);
             }
             const double rnds = (br.dspark_rounds > 0u) ? (double) br.dspark_rounds : 1.0;
-            std::printf("OK bench_run tok_s=%.3f l1=%llu l2=%llu l3=%llu prom=%llu f128=%.3f f128_l1=%.2f tail=%.3f tail_l1=%.2f mt=%.3f draft_ms_r=%.2f gpu_lay=%.1f l2gpu=%.1f l3nvme=%.1f l3sub=%.1f t0=%llu t1=%llu t2=%llu res2=%llu\n",
+            std::printf("OK bench_run tok_s=%.3f l1=%llu l2=%llu l3=%llu prom=%llu f128=%.3f f128_l1=%.2f tail=%.3f tail_l1=%.2f mt=%.3f draft_ms_r=%.2f gpu_lay=%.1f l2gpu=%.1f l3nvme=%.1f l3sub=%.1f t0=%llu t1=%llu t2=%llu res2=%llu dspg=%d ds4g=%d db=%d ccd1=%d\n",
                         br.decode_tok_s,
                         (unsigned long long) br.l1_hits, (unsigned long long) br.l2_hits, (unsigned long long) br.l3_hits,
                         (unsigned long long) br.l1_promotions,
@@ -1715,7 +1970,9 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                         br.prof_gpu_layer_ms / rnds, br.prof_l2_gpu_ms / rnds,
                         br.prof_l3_nvme_wait_ms / rnds, br.prof_l3_submit_ms / rnds,
                         (unsigned long long) br.tree_t0_rounds, (unsigned long long) br.tree_t1_rounds,
-                        (unsigned long long) br.tree_t2_rounds, (unsigned long long) br.tree_second_branch_rescues);
+                        (unsigned long long) br.tree_t2_rounds, (unsigned long long) br.tree_second_branch_rescues,
+                        br.dspark_graph_active ? 1 : 0, br.ds4_graph_active ? 1 : 0,
+                        br.doorbell_active ? 1 : 0, br.cpu_single_ccd ? 1 : 0);
             std::fflush(stdout);
             continue;
         }
@@ -1990,6 +2247,9 @@ int main(int argc, char** argv) {
         else if (a == "--max-ctx" || a == "--max-context") cfg.max_ctx = (uint32_t) std::atoi(need(a.c_str()).c_str());
         else if (a == "--prefill-chunk") cfg.prefill_chunk = (uint32_t) std::atoi(need("--prefill-chunk").c_str());
         else if (a == "--threads") cfg.cpu_threads = std::atoi(need("--threads").c_str());
+        else if (a == "--cpu-single-ccd") cfg.cpu_single_ccd = (std::atoi(need("--cpu-single-ccd").c_str()) != 0);
+        else if (a == "--dspark-graph") cfg.enable_dspark_graph = (std::atoi(need("--dspark-graph").c_str()) != 0);
+        else if (a == "--ds4-graph") cfg.enable_ds4_graph = (std::atoi(need("--ds4-graph").c_str()) != 0);
         else if (a == "--pcie-split") cfg.enable_pcie_split = (std::atoi(need("--pcie-split").c_str()) != 0);
         else if (a == "--no-pcie-split") cfg.enable_pcie_split = false;
         else if (a == "--l2-gpu-ratio" || a == "--l2-gpu-split") cfg.l2_gpu_split_ratio = std::atof(need(a.c_str()).c_str());
@@ -2531,6 +2791,10 @@ int main(int argc, char** argv) {
                 br.steady_tail_tok_s = sres.steady_tail_tok_s;
                 br.steady_tail_l1_pct = sres.steady_tail_l1_pct;
                 br.dual_queue_dma = eng.dual_queue_dma_enabled();
+                br.dspark_graph_active = eng.dspark_graph_active();
+                br.ds4_graph_active = eng.ds4_graph_active();
+                br.doorbell_active = eng.doorbell_active();
+                br.cpu_single_ccd = eng.cpu_single_ccd_active();
                 br.l1_promotions = sres.l1_promotions;
                 br.dspark_vram_gib = (double) eng.dspark_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
                 br.l1_vram_gib = (double) eng.l1_vram_bytes() / (1024.0 * 1024.0 * 1024.0);

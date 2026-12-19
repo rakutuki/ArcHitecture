@@ -1357,6 +1357,54 @@ static void test16_multi_branch_residual_rejection_sampling() {
     }
 }
 
+static void test17_xt8a_step_ctrl_doorbell_and_single_ccd_mask() {
+    std::puts("[17] Phase XT-8A: Ds4StepCtrl/DsparkStepCtrl/Ds4DecodeSyncSlot layout & 1-CCD 8-core physical mask");
+    using namespace archi_own::ds4_tree;
+
+    static_assert(std::is_trivially_copyable_v<DsparkStepCtrl>);
+    static_assert(std::is_trivially_copyable_v<Ds4StepCtrl>);
+    static_assert((alignof(DsparkStepCtrl) % 64u) == 0u);
+    static_assert((alignof(Ds4StepCtrl) % 64u) == 0u);
+    static_assert((alignof(Ds4DecodeSyncSlot) % 64u) == 0u);
+    CHECK(sizeof(DsparkStepCtrl) == 64u);
+
+    // Verify Ds4StepCtrl accurately tracks multi-round mutations across linear / T1 / T2 modes
+    Ds4StepCtrl c{};
+    c.pos0 = 131;
+    c.step_seq = 1u;
+    c.swa_min_pos_dec = 16;
+    c.need_h_x = 1u;
+    c.tree = make_canonical_t1_meta();
+    c.epos.active = 1u;
+    for (uint32_t w = 0u; w < 6u; ++w) c.epos.pos[w] = c.pos0 + (int32_t) c.tree.pos_off[w];
+    CHECK(c.tree.is_tree == 1u && c.epos.pos[2] == 132 && c.epos.pos[4] == 133 && c.epos.pos[5] == 134);
+
+    // Mutate to T2 at next round pos0 = 134
+    c.pos0 = 134;
+    c.step_seq = 2u;
+    c.need_h_x = 0u;
+    c.tree = make_canonical_t2_meta();
+    for (uint32_t w = 0u; w < 6u; ++w) c.epos.pos[w] = c.pos0 + (int32_t) c.tree.pos_off[w];
+    CHECK(c.tree.is_tree == 1u && c.epos.pos[2] == 136 && c.epos.pos[3] == 136 && c.epos.pos[5] == 137);
+
+    // 9950X3D simulated topology: 16 physical cores x 2 SMT = 32 logical CPUs; CCD0 = bits [0..15], CCD1 = bits [16..31].
+    uint64_t ryzen_cores[16];
+    for (size_t i = 0; i < 16u; ++i) ryzen_cores[i] = (3ull << (2u * i));
+    uint32_t cnt = 0u;
+    const uint64_t mask_9950 = select_single_ccd_physical_mask(0x0000FFFFull, ryzen_cores, 16u, 8u, &cnt);
+    CHECK(cnt == 8u);
+    CHECK(mask_9950 == 0x5555ull);  // Strictly 8 distinct physical cores (0,2,4,6,8,10,12,14) inside CCD0!
+
+    // Non-SMT 8-core (e.g. Lunar Lake 258V): 1 logical CPU per core
+    uint64_t lnl_cores[8];
+    for (size_t i = 0; i < 8u; ++i) lnl_cores[i] = (1ull << i);
+    const uint64_t mask_lnl = select_single_ccd_physical_mask(0x00FFull, lnl_cores, 8u, 8u, &cnt);
+    CHECK(cnt == 8u && mask_lnl == 0x00FFull);
+
+    // Empty / invalid inputs safely return 0
+    CHECK(select_single_ccd_physical_mask(0ull, ryzen_cores, 16u, 8u, &cnt) == 0ull && cnt == 0u);
+}
+
 int main() {
     test1_integrity_and_fallback();
     test2_dispatch_probe_and_peer_retry();
@@ -1373,10 +1421,11 @@ int main() {
     test14_l1_pass3_margin_and_fair_layer_distribution();
     test15_hybrid_tree_topology_ngram_and_compaction();
     test16_multi_branch_residual_rejection_sampling();
+    test17_xt8a_step_ctrl_doorbell_and_single_ccd_mask();
     if (g_fail != 0) {
         std::printf("archi_ds4_io_test: %d FAILED\n", g_fail);
         return 1;
     }
-    std::puts("archi_ds4_io_test: all 16 test groups passed");
+    std::puts("archi_ds4_io_test: all 17 test groups passed");
     return 0;
 }

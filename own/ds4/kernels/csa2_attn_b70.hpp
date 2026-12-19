@@ -50,6 +50,7 @@ struct SwaRingCommitKernel {
     uint32_t T;
     int32_t pos0;
     uint32_t ring_cap;
+    const int32_t* pos0_ptr = nullptr;  // Phase XT-8A: Device USM indirect pos0 for SYCL command_graph
 
     void operator()(sycl::nd_item<2> it) const {
         const uint32_t idx = (uint32_t) it.get_global_id(0);
@@ -57,7 +58,8 @@ struct SwaRingCommitKernel {
         const uint32_t n_copy = (T < ring_cap) ? T : ring_cap;
         if (idx >= n_copy || d >= 512u) return;
         const uint32_t t = T - n_copy + idx;
-        const uint32_t slot = (uint32_t) ((pos0 + (int32_t) t) % (int32_t) ring_cap);
+        const int32_t eff_pos0 = (pos0_ptr != nullptr) ? *pos0_ptr : pos0;
+        const uint32_t slot = (uint32_t) ((eff_pos0 + (int32_t) t) % (int32_t) ring_cap);
         ring[(size_t) slot * 512u + d] = chunk_kv[(size_t) t * 512u + d];
     }
 };
@@ -135,6 +137,9 @@ struct Csa2GqaAttnDeRopeKernel {
     int32_t swa_min_pos;          // Floor position for SWA visibility (non-zero when CED L21..39 prefix pruning skipped earlier tokens)
     float scale;                  // 1 / sqrt(512)
     archi_own::ds4_tree::Ds4TreeMeta tree{};  // Phase XT-7B: pass-by-value tree mask/pos_off (is_tree==0 -> legacy fast path)
+    const int32_t* pos0_ptr = nullptr;        // Phase XT-8A: Device USM indirect pos0 for SYCL command_graph
+    const int32_t* swa_min_pos_ptr = nullptr; // Phase XT-8A: Device USM indirect swa_min_pos (non-null for L > cand_src)
+    const archi_own::ds4_tree::Ds4TreeMeta* tree_ptr = nullptr;  // Phase XT-8A: Device USM indirect tree metadata
     sycl::local_accessor<float, 1> kv_smem;  // [TILE_KV * 512] = 8 * 512 = 4096 floats (16 KB)
 
     static constexpr uint32_t kTileKv = 8u;
@@ -177,21 +182,24 @@ struct Csa2GqaAttnDeRopeKernel {
         float m = (valid_h && attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
         float l = (valid_h && attn_sinks != nullptr) ? 1.0f : 0.0f;
 
-        const bool tree_on = (tree.is_tree != 0u && block_uniform == 0 && t < archi_own::ds4_tree::kMaxTreeNodes);
-        const int32_t pos = tree_on ? (pos0 + (int32_t) tree.pos_off[t]) : (pos0 + (int32_t) t);
+        const int32_t eff_pos0 = (pos0_ptr != nullptr) ? *pos0_ptr : pos0;
+        const int32_t eff_swa_min = (swa_min_pos_ptr != nullptr) ? *swa_min_pos_ptr : swa_min_pos;
+        const archi_own::ds4_tree::Ds4TreeMeta eff_tree = (tree_ptr != nullptr) ? *tree_ptr : tree;
+        const bool tree_on = (eff_tree.is_tree != 0u && block_uniform == 0 && t < archi_own::ds4_tree::kMaxTreeNodes);
+        const int32_t pos = tree_on ? (eff_pos0 + (int32_t) eff_tree.pos_off[t]) : (eff_pos0 + (int32_t) t);
         int32_t swa_start = 0;
         int32_t swa_end = 0;
         if (block_uniform != 0) {
             // DSpark (dspark.cpp:42, 766): every query in the block sees the anchor's past SWA window
-            // [max(0, pos0 - swa_window), pos0) plus every token in the current block [pos0, pos0 + T).
-            swa_start = (pos0 > (int32_t) swa_window) ? (pos0 - (int32_t) swa_window) : 0;
-            swa_end = pos0 + (int32_t) T;
+            // [max(0, eff_pos0 - swa_window), eff_pos0) plus every token in the current block [eff_pos0, eff_pos0 + T).
+            swa_start = (eff_pos0 > (int32_t) swa_window) ? (eff_pos0 - (int32_t) swa_window) : 0;
+            swa_end = eff_pos0 + (int32_t) T;
         } else {
-            // Phase XT-7B: In tree mode, prefix left boundary `swa_start` uses logical position `pos = pos0 + pos_off[t]`,
-            // while window scan covers physical `[pos0, pos0 + t + 1)` filtered by `tree.tree_mask[t]`.
+            // Phase XT-7B: In tree mode, prefix left boundary `swa_start` uses logical position `pos = eff_pos0 + pos_off[t]`,
+            // while window scan covers physical `[eff_pos0, eff_pos0 + t + 1)` filtered by `eff_tree.tree_mask[t]`.
             swa_start = (pos + 1 > (int32_t) swa_window) ? (pos + 1 - (int32_t) swa_window) : 0;
-            if (swa_start < swa_min_pos) swa_start = swa_min_pos;
-            swa_end = tree_on ? (pos0 + (int32_t) t + 1) : (pos + 1);
+            if (swa_start < eff_swa_min) swa_start = eff_swa_min;
+            swa_end = tree_on ? (eff_pos0 + (int32_t) t + 1) : (pos + 1);
         }
         const int32_t swa_len = swa_end - swa_start;
 
@@ -201,9 +209,9 @@ struct Csa2GqaAttnDeRopeKernel {
             // Cooperative load: 256 work-items load `cur * 512` floats (2 floats/WI per vector).
             for (uint32_t v = 0; v < cur; ++v) {
                 const int32_t s = swa_start + base + (int32_t) v;
-                const float* src = (s < pos0)
+                const float* src = (s < eff_pos0)
                                        ? (swa_ring + (size_t) (s % (int32_t) ring_cap) * 512u)
-                                       : (swa_chunk + (size_t) (s - pos0) * 512u);
+                                       : (swa_chunk + (size_t) (s - eff_pos0) * 512u);
                 const uint32_t dst_off = v * 512u;
                 kv_smem[dst_off + lid] = src[lid];
                 kv_smem[dst_off + lid + 256u] = src[lid + 256u];
@@ -214,9 +222,9 @@ struct Csa2GqaAttnDeRopeKernel {
                 for (uint32_t v = 0; v < cur; ++v) {
                     if (tree_on) {
                         const int32_t s = swa_start + base + (int32_t) v;
-                        if (s >= pos0) {
-                            const uint32_t u = (uint32_t) (s - pos0);
-                            if (((tree.tree_mask[t] >> u) & 1u) == 0u) continue;
+                        if (s >= eff_pos0) {
+                            const uint32_t u = (uint32_t) (s - eff_pos0);
+                            if (((eff_tree.tree_mask[t] >> u) & 1u) == 0u) continue;
                         }
                     }
                     const uint32_t v_off = v * 512u;
@@ -366,12 +374,12 @@ struct Csa2GqaAttnDeRopeKernel {
 }  // namespace detail_csa2_attn
 
 inline void launch_swa_ring_commit(sycl::queue& q, const float* chunk_kv, SwaRingBuffer& ring,
-                                   uint32_t T, int32_t pos0) {
+                                   uint32_t T, int32_t pos0, const int32_t* pos0_ptr = nullptr) {
     if (T == 0u) return;
     const uint32_t n_copy = (T < ring.cap) ? T : ring.cap;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<2>({(size_t) n_copy, 512}, {1, 256}),
-                       detail_csa2_attn::SwaRingCommitKernel{chunk_kv, ring.data, T, pos0, ring.cap});
+                       detail_csa2_attn::SwaRingCommitKernel{chunk_kv, ring.data, T, pos0, ring.cap, pos0_ptr});
     });
 }
 
@@ -402,7 +410,10 @@ inline void launch_csa2_gqa_attn_derope(sycl::queue& q, const float* q_all, cons
                                         uint32_t T, uint32_t n_head, uint32_t swa_window, uint32_t sel_stride,
                                         uint32_t rope_dim, int32_t pos0, bool use_global_kv,
                                         bool block_uniform = false, int32_t swa_min_pos = 0,
-                                        archi_own::ds4_tree::Ds4TreeMeta tree = {}) {
+                                        archi_own::ds4_tree::Ds4TreeMeta tree = {},
+                                        const int32_t* pos0_ptr = nullptr,
+                                        const int32_t* swa_min_pos_ptr = nullptr,
+                                        const archi_own::ds4_tree::Ds4TreeMeta* tree_ptr = nullptr) {
     if (T == 0u) return;
     const uint32_t n_hb = (n_head + 15u) / 16u;
     const float scale = 1.0f / std::sqrt(512.0f);
@@ -416,7 +427,8 @@ inline void launch_csa2_gqa_attn_derope(sycl::queue& q, const float* q_all, cons
                            selected_ids, selected_cnt, attn_sinks, inv_freq, out_all,
                            T, n_head, swa_window, swa_ring.cap, sel_stride, rope_dim, pos0,
                            (use_global_kv && global_kv != nullptr) ? 1 : 0,
-                           block_uniform ? 1 : 0, swa_min_pos, scale, tree, kv_smem});
+                           block_uniform ? 1 : 0, swa_min_pos, scale, tree,
+                           pos0_ptr, swa_min_pos_ptr, tree_ptr, kv_smem});
     });
 }
 

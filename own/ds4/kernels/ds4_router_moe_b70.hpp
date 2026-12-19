@@ -18,14 +18,31 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#if defined(SYCL_LANGUAGE_VERSION)
+#  if __has_include(<sycl/ext/oneapi/experimental/graph.hpp>)
+#    include <sycl/ext/oneapi/experimental/graph.hpp>
+#    define ARCHI_DS4_HAS_SYCL_GRAPH 1
+#  else
+#    define ARCHI_DS4_HAS_SYCL_GRAPH 0
+#  endif
+#else
+#  define ARCHI_DS4_HAS_SYCL_GRAPH 0
+#endif
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
+#include <thread>
 
 #include "kernels/iq_dequant_b70.hpp"
 #include "kernels/xmx_gemm_b70.hpp"
 #include "mxfp4_b70.hpp"
+#include "../memory/ds4_tree_spec.hpp"
 
 namespace archi_own::ds4_sycl {
 
@@ -48,13 +65,15 @@ struct Ds4TokKCounts {
 namespace detail_ds4_moe {
 
 /// Row-wise RMSNorm: y[t, d] = x[t, d] * rsqrt(mean(x^2) + eps) * (w ? w[d] : 1.0f).
+/// Optional `x_stride` (0 -> D) enables zero-copy split-RMSNorm directly from a fused vertical projection buffer.
 struct RmsNormRowsKernel {
-    const float* x;   // [T, D]
+    const float* x;   // [T, x_stride]
     const float* w;   // [D] or nullptr
     float* y;         // [T, D]
     uint32_t T;
     uint32_t D;
     float eps;
+    uint32_t x_stride;
     sycl::local_accessor<float, 1> smem;  // [16]
 
     [[sycl::reqd_sub_group_size(16)]]
@@ -64,7 +83,8 @@ struct RmsNormRowsKernel {
         if (t >= T) return;
         const uint32_t lid = (uint32_t) it.get_local_id(0);
         const uint32_t lsz = (uint32_t) it.get_local_range(0);
-        const float* xt = x + (size_t) t * D;
+        const uint32_t xs = (x_stride != 0u) ? x_stride : D;
+        const float* xt = x + (size_t) t * xs;
         float* yt = y + (size_t) t * D;
 
         float ss = 0.0f;
@@ -153,6 +173,89 @@ struct RouterSqrtSoftplusTopKKernel {
             for (uint32_t i = 0; i < K; ++i) sum_s += sm_scores[(uint32_t) ids[i]];
             const float inv_s = weights_scale / sum_s;
             for (uint32_t i = 0; i < K; ++i) wts[i] = sm_scores[(uint32_t) ids[i]] * inv_s;
+        }
+    }
+};
+
+/// Phase XT-8A: Single-WG (256 WI) Graph-safe Router Top-K + Pinned USM Doorbell kernel (`T <= 6`).
+/// Exact 0-ULP tie-break parity with `RouterSqrtSoftplusTopKKernel`, writes directly to Pinned USM `Ds4DecodeSyncSlot`
+/// (optionally copying `ffn_h_norm` only when `*need_h_x_ptr != 0`), then executes a system-scope release fence +
+/// `route_seq = *step_seq_ptr` so host CPU immediately launches L2 `q_copy_` H2D DMA & L3 NVMe prefetch while GPU
+/// continues executing Shared Expert inside the same SYCL Command Sub-Graph!
+struct RouterSqrtSoftplusTopKDoorbellKernel {
+    const float* logits;          // [T, n_expert]
+    const float* bias;            // [n_expert]
+    const float* bias_vl;         // [n_expert] or nullptr
+    const uint8_t* is_dead;       // [T] or nullptr
+    const float* ffn_h_norm;      // [T, D] (copied into slot->h_norm iff *need_h_x_ptr != 0)
+    archi_own::ds4_tree::Ds4DecodeSyncSlot* slot;
+    const uint32_t* step_seq_ptr; // Device USM &d_step_ctrl_->step_seq
+    const uint32_t* need_h_x_ptr; // Device USM &d_step_ctrl_->need_h_x
+    uint32_t T;
+    uint32_t n_expert;
+    uint32_t K;
+    uint32_t D;
+    float weights_scale;
+    sycl::local_accessor<float, 1> sm_scores;  // [512]
+    sycl::local_accessor<float, 1> sm_biased;  // [512]
+
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);
+        auto grp = it.get_group();
+
+        for (uint32_t t = 0u; t < T; ++t) {
+            const float* lt = logits + (size_t) t * n_expert;
+            const bool use_vl = (is_dead != nullptr && is_dead[t] != 0u && bias_vl != nullptr);
+            const float* b_sel = use_vl ? bias_vl : bias;
+
+            for (uint32_t e = lid; e < n_expert; e += lsz) {
+                const float z = lt[e];
+                const float sp = (z > 0.0f ? z : 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(z)));
+                const float sc = sycl::sqrt(sp > 0.0f ? sp : 0.0f);
+                sm_scores[e] = sc;
+                sm_biased[e] = sc + (b_sel != nullptr ? b_sel[e] : 0.0f);
+            }
+            sycl::group_barrier(grp);
+
+            if (lid == 0u) {
+                int32_t* ids = slot->rids + (size_t) t * K;
+                float* wts = slot->rwts + (size_t) t * K;
+                for (uint32_t i = 0u; i < K; ++i) {
+                    float best_v = -1e38f;
+                    int32_t best_e = 0;
+                    for (uint32_t e = 0u; e < n_expert; ++e) {
+                        const float v = sm_biased[e];
+                        if (v > best_v) {
+                            best_v = v;
+                            best_e = (int32_t) e;
+                        }
+                    }
+                    ids[i] = best_e;
+                    sm_biased[(uint32_t) best_e] = -1e38f;
+                }
+                float sum_s = 1e-20f;
+                for (uint32_t i = 0u; i < K; ++i) sum_s += sm_scores[(uint32_t) ids[i]];
+                const float inv_s = weights_scale / sum_s;
+                for (uint32_t i = 0u; i < K; ++i) wts[i] = sm_scores[(uint32_t) ids[i]] * inv_s;
+            }
+            sycl::group_barrier(grp);
+        }
+
+        if (need_h_x_ptr != nullptr && *need_h_x_ptr != 0u && ffn_h_norm != nullptr) {
+            const size_t total = (size_t) T * D;
+            for (size_t idx = lid; idx < total; idx += lsz) {
+                slot->h_norm[idx] = ffn_h_norm[idx];
+            }
+            sycl::group_barrier(grp);
+        }
+
+        if (lid == 0u) {
+            slot->tc = T;
+            sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
+            *reinterpret_cast<volatile uint32_t*>(&slot->route_seq) = *step_seq_ptr;
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
         }
     }
 };
@@ -1747,13 +1850,13 @@ inline bool launch_fused_gate_up_swiglu(sycl::queue& q, const uint8_t* Wg, const
 }
 
 inline void launch_rms_norm_rows(sycl::queue& q, const float* x, const float* w, float* y,
-                                 uint32_t T, uint32_t D, float eps = 1e-20f) {
+                                 uint32_t T, uint32_t D, float eps = 1e-20f, uint32_t x_stride = 0u) {
     if (T == 0u) return;
     const size_t wg = 256;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> smem(16, h);
         h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
-                       detail_ds4_moe::RmsNormRowsKernel{x, w, y, T, D, eps, smem});
+                       detail_ds4_moe::RmsNormRowsKernel{x, w, y, T, D, eps, x_stride, smem});
     });
 }
 
@@ -1771,6 +1874,79 @@ inline void launch_router_sqrt_softplus_topk(sycl::queue& q, const float* logits
                            logits, bias, bias_vl, is_dead, pinned_ids, out_ids, out_weights, T, n_expert, K,
                            weights_scale, sm_scores, sm_biased});
     });
+}
+
+inline void launch_router_sqrt_softplus_topk_doorbell(
+    sycl::queue& q, const float* logits, const float* bias, const float* bias_vl,
+    const uint8_t* is_dead, const float* ffn_h_norm,
+    archi_own::ds4_tree::Ds4DecodeSyncSlot* slot,
+    const uint32_t* step_seq_ptr, const uint32_t* need_h_x_ptr,
+    uint32_t T, uint32_t n_expert, uint32_t K, uint32_t D, float weights_scale) {
+    if (T == 0u) return;
+    constexpr size_t wg = 256u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm_scores(512, h);
+        sycl::local_accessor<float, 1> sm_biased(512, h);
+        h.parallel_for(sycl::nd_range<1>(wg, wg),
+                       detail_ds4_moe::RouterSqrtSoftplusTopKDoorbellKernel{
+                           logits, bias, bias_vl, is_dead, ffn_h_norm, slot, step_seq_ptr, need_h_x_ptr,
+                           T, n_expert, K, D, weights_scale, sm_scores, sm_biased});
+    });
+}
+
+/// Phase XT-8A: Probe GPU->CPU Pinned USM system-scope Doorbell visibility inside SYCL Command Graph replay (< 2 ms).
+/// Zero GPU spin (cannot TDR on iGPU/B70): writes payload + release-fenced seq from graph replay and checks host spin.
+inline bool ds4_probe_doorbell_visible(sycl::queue& q) noexcept {
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+    try {
+        auto* m = sycl::malloc_host<uint32_t>(4u, q);
+        if (!m) return false;
+        volatile uint32_t* hm = m;
+        hm[0] = 0u;
+        hm[1] = 0u;
+        hm[2] = 0u;
+        hm[3] = 0u;
+        uint32_t* payload = m;
+        uint32_t* seq = m + 1;
+
+        namespace sx = sycl::ext::oneapi::experimental;
+        sx::command_graph<sx::graph_state::modifiable> g(q.get_context(), q.get_device());
+        g.begin_recording(q);
+        q.single_task([=]() {
+            *reinterpret_cast<volatile uint32_t*>(payload) = 0x5A5A1234u;
+            sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
+            *reinterpret_cast<volatile uint32_t*>(seq) = 1u;
+            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+        });
+        g.end_recording(q);
+        auto exec = g.finalize();
+        sycl::event ev = q.ext_oneapi_graph(exec);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        bool host_saw = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (hm[1] == 1u) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                host_saw = (hm[0] == 0x5A5A1234u);
+                break;
+            }
+#if defined(_M_X64) || defined(__x86_64__)
+            _mm_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+        ev.wait();
+        sycl::free(m, q);
+        return host_saw;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void) q;
+    return false;
+#endif
 }
 
 inline void launch_swiglu_asym(sycl::queue& q, const float* gate, const float* up, float* out,

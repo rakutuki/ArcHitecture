@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -88,16 +89,56 @@ public:
 #endif
     }
 
-    void start(int n_threads) {
+    void start(int n_threads, bool single_ccd = false) {
         stop();
-        const int nt = (std::max)(1, n_threads);
-        n_threads_ = nt;
-        if (nt <= 1) return;
+        single_ccd_ = single_ccd;
+        int nt = (std::max)(1, n_threads);
+#if defined(_WIN32)
+        worker_affinity_mask_ = 0ull;
+        if (single_ccd) {
+            DWORD_PTR proc_mask = 0, sys_mask = 0;
+            if (::GetProcessAffinityMask(::GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {
+                orig_proc_mask_ = (uint64_t) proc_mask;
+                has_orig_proc_mask_ = true;
+            }
+            uint32_t ccd_cores = 0u;
+            uint64_t ccd_mask = query_windows_single_ccd_mask(8u, &ccd_cores);
+            if (ccd_mask != 0ull && proc_mask != 0) {
+                ccd_mask &= (uint64_t) proc_mask;
+            }
+            if (ccd_mask == 0ull) {
+                const uint32_t hw = (std::max)(1u, std::thread::hardware_concurrency());
+                if (hw >= 16u) {
+                    ccd_mask = 0x5555ull;  // 8 primary logical threads on cores 0..7 (SMT stride 2)
+                    ccd_cores = 8u;
+                } else {
+                    const uint32_t lim = (std::min)(8u, hw);
+                    ccd_mask = (lim >= 64u) ? ~0ull : ((1ull << lim) - 1ull);
+                    ccd_cores = lim;
+                }
+                if (proc_mask != 0) ccd_mask &= (uint64_t) proc_mask;
+            }
+            if (ccd_mask != 0ull) {
+                worker_affinity_mask_ = ccd_mask;
+                // Count bits in final mask and cap pool threads to <= 8 (1 CCD physical cores).
+                uint32_t bits = 0u;
+                for (uint64_t m = ccd_mask; m != 0ull; m &= (m - 1ull)) ++bits;
+                if (bits > 0u) nt = (std::min)(nt, (int) (std::min)(8u, bits));
+                ::SetThreadAffinityMask(::GetCurrentThread(), (DWORD_PTR) ccd_mask);
+            } else {
+                nt = (std::min)(nt, 8);
+            }
+        } else if (has_orig_proc_mask_ && orig_proc_mask_ != 0ull) {
+            ::SetThreadAffinityMask(::GetCurrentThread(), (DWORD_PTR) orig_proc_mask_);
+        }
+#endif
+        n_threads_ = (std::max)(1, nt);
+        if (n_threads_ <= 1) return;
         stop_.store(false, std::memory_order_relaxed);
         gen_.store(0, std::memory_order_relaxed);
         sleepers_.store(0, std::memory_order_relaxed);
-        workers_.reserve((size_t) nt - 1u);
-        for (int tid = 1; tid < nt; ++tid) {
+        workers_.reserve((size_t) n_threads_ - 1u);
+        for (int tid = 1; tid < n_threads_; ++tid) {
             workers_.emplace_back([this, tid]() { worker_loop(tid); });
         }
     }
@@ -113,10 +154,19 @@ public:
             for (auto& w : workers_) if (w.joinable()) w.join();
             workers_.clear();
         }
+#if defined(_WIN32)
+        if (single_ccd_ && has_orig_proc_mask_ && orig_proc_mask_ != 0ull) {
+            ::SetThreadAffinityMask(::GetCurrentThread(), (DWORD_PTR) orig_proc_mask_);
+        }
+        worker_affinity_mask_ = 0ull;
+#endif
+        single_ccd_ = false;
         n_threads_ = 1;
     }
 
     int size() const noexcept { return n_threads_; }
+    bool single_ccd() const noexcept { return single_ccd_; }
+    uint64_t affinity_mask() const noexcept { return worker_affinity_mask_; }
 
     template <class Fn>
     void parallel_for_range(int total, Fn&& fn) {
@@ -150,7 +200,62 @@ public:
     }
 
 private:
+#if defined(_WIN32)
+    static uint64_t query_windows_single_ccd_mask(uint32_t max_cores, uint32_t* out_cnt) noexcept {
+        if (out_cnt) *out_cnt = 0u;
+        uint64_t ccd0_mask = 0ull;
+        DWORD len = 0;
+        ::GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+        if (len > 0) {
+            std::vector<uint8_t> buf(len);
+            if (::GetLogicalProcessorInformationEx(
+                    RelationCache, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+                DWORD off = 0;
+                while (off < len) {
+                    auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                    if (info->Size == 0) break;
+                    if (info->Relationship == RelationCache && info->Cache.Level == 3 &&
+                        info->Cache.GroupMask.Group == 0 && info->Cache.GroupMask.Mask != 0) {
+                        const uint64_t m = (uint64_t) info->Cache.GroupMask.Mask;
+                        if (ccd0_mask == 0ull || (m & (~m + 1ull)) < (ccd0_mask & (~ccd0_mask + 1ull))) {
+                            ccd0_mask = m;
+                        }
+                    }
+                    off += info->Size;
+                }
+            }
+        }
+        if (ccd0_mask == 0ull) return 0ull;
+        std::vector<uint64_t> core_masks;
+        len = 0;
+        ::GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        if (len > 0) {
+            std::vector<uint8_t> buf(len);
+            if (::GetLogicalProcessorInformationEx(
+                    RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+                DWORD off = 0;
+                while (off < len) {
+                    auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                    if (info->Size == 0) break;
+                    if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0 &&
+                        info->Processor.GroupMask[0].Group == 0) {
+                        core_masks.push_back((uint64_t) info->Processor.GroupMask[0].Mask);
+                    }
+                    off += info->Size;
+                }
+            }
+        }
+        return archi_own::ds4_tree::select_single_ccd_physical_mask(
+            ccd0_mask, core_masks.data(), core_masks.size(), max_cores, out_cnt);
+    }
+#endif
+
     void worker_loop(int tid) {
+#if defined(_WIN32)
+        if (single_ccd_ && worker_affinity_mask_ != 0ull) {
+            ::SetThreadAffinityMask(::GetCurrentThread(), (DWORD_PTR) worker_affinity_mask_);
+        }
+#endif
         constexpr int kSpinIters = 60000;
         uint64_t my_gen = 0;
         for (;;) {
@@ -185,6 +290,10 @@ private:
     }
 
     int n_threads_ = 1;
+    bool single_ccd_ = false;
+    uint64_t worker_affinity_mask_ = 0ull;
+    uint64_t orig_proc_mask_ = 0ull;
+    bool has_orig_proc_mask_ = false;
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -266,6 +375,9 @@ struct Ds4EngineConfig {
     archi_own::ds4_tree::Ds4TreeMode dspark_tree_mode = archi_own::ds4_tree::Ds4TreeMode::Auto;
     archi_own::ds4_tree::Ds4TreeThresholds dspark_tree_thr{};
     int cpu_threads = 0;              // 0 = auto (hardware_concurrency / 2, capped at 16)
+    bool cpu_single_ccd = false;      // Phase XT-8A: pin L2 CPU pool to single CCD (<= 8 physical cores on 9950X3D)
+    bool enable_dspark_graph = true;  // Phase XT-8A: single SYCL command_graph for DSpark 3-layer backbone
+    bool enable_ds4_graph = true;     // Phase XT-8A: per-layer Dense Trunk Sub-Graph + Pinned USM Doorbell
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
     double l2_gpu_split_ratio = 0.45; // Phase DS-3.6: deterministic top-ranked L2 fraction offloaded to B70 GPU (0-ULP lossless!)
     bool enable_xmx_prefill = true;   // Use row-scaled FP16 XMX joint_matrix for T >= 16 prefill GEMMs
@@ -372,6 +484,11 @@ struct Ds4BenchDecodeResult {
     double prof_lm_head_ms = 0.0;
     // Phase XT-1 Dual-Queue H2D DMA telemetry
     bool dual_queue_dma = true;
+    // Phase XT-8A: Command Graph + Pinned USM Doorbell + 1-CCD telemetry
+    bool dspark_graph_active = false;
+    bool ds4_graph_active = false;
+    bool doorbell_active = false;
+    bool cpu_single_ccd = false;
     uint64_t dma_h2d_banks = 0;
     uint64_t dma_h2d_bytes = 0;
     uint64_t dma_h2d_overlapped_banks = 0;
@@ -449,6 +566,7 @@ public:
                 close();
                 return false;
             }
+            dspark_.set_graph_enabled(cfg_.enable_dspark_graph);
         }
 
         // 4. Allocate KV caches (4 CSA2 sources + 40 SWA rings) and device scratch buffers.
@@ -602,7 +720,15 @@ public:
         router_vis_wsum_.assign(total_exp_slots, 0.0);
         router_text_tokens_ = 0ull;
         router_vis_tokens_ = 0ull;
-        cpu_pool_.start(cfg_.cpu_threads);
+        cpu_pool_.start(cfg_.cpu_threads, cfg_.cpu_single_ccd);
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+        ds4_graph_ok_ = true;
+        doorbell_ok_ = ds4_probe_doorbell_visible(*q_);
+#else
+        ds4_graph_ok_ = false;
+        doorbell_ok_ = false;
+#endif
+        init_trunk_graph_slots();
         SyclDs4Ops::active_queue() = q_.get();
         SyclDs4Ops::progress().beats.store(0);
         SyclDs4Ops::progress().busy.store(false);
@@ -632,7 +758,7 @@ public:
             std::fprintf(stderr,
                          "[ds4-engine] READY: dense=%.2f GiB, scratch=%.2f GiB, dspark=%.2f GiB, "
                          "L1=%u (%.2f GiB), L2=%u (%.2f GiB; pin=%.2f GiB/%u; gpu=%u/cpu=%u), L3=%u (pinned4k=%zu), "
-                         "guard=%d, mirror=%d, profile=%s\n",
+                         "guard=%d, mirror=%d, graph(dspark=%d,ds4=%d,doorbell=%d), cpu(nt=%d,ccd1=%d), profile=%s\n",
                          (double) dense_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                          (double) scratch_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                          (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0),
@@ -644,6 +770,10 @@ public:
                          st.l3_experts, l3_host_slabs_.size(),
                          eviction_guard_->active() ? 1 : 0,
                          arena_.l3_reader().integrity_report().mirror_healthy ? 1 : 0,
+                         dspark_.graph_active() ? 1 : 0,
+                         (cfg_.enable_ds4_graph && ds4_graph_ok_ && doorbell_ok_) ? 1 : 0,
+                         doorbell_ok_ ? 1 : 0,
+                         cpu_pool_.size(), cpu_pool_.single_ccd() ? 1 : 0,
                          cfg_.expert_profile_path.empty() ? "init" : cfg_.expert_profile_path.c_str());
         }
 
@@ -670,9 +800,13 @@ public:
         // Drain all Dual-NVMe OVERLAPPED I/O BEFORE sycl::free of 4K-aligned Pinned USM slabs!
         arena_.close();
         if (q_) {
+            clear_trunk_graphs();
             dspark_.close();
             free_device_resources();
         }
+        ds4_graph_ok_ = false;
+        doorbell_ok_ = false;
+        fused_qkv_dev_.clear();
         clear_turn_checkpoints();
         l2_gpu_mask_.clear();
         l2_gpu_assigned_count_ = 0;
@@ -804,6 +938,35 @@ public:
     void set_dspark_tree_thresholds(const archi_own::ds4_tree::Ds4TreeThresholds& thr) noexcept {
         cfg_.dspark_tree_thr = thr;
     }
+
+    // Phase XT-8A runtime controls (zero-reload A/B sweeps inside --serve)
+    void set_graph_options(bool dspark_graph, bool ds4_graph) noexcept {
+        cfg_.enable_dspark_graph = dspark_graph;
+        cfg_.enable_ds4_graph = ds4_graph;
+        dspark_.set_graph_enabled(dspark_graph);
+    }
+    void set_cpu_single_ccd(bool single_ccd) {
+        if (cfg_.cpu_single_ccd == single_ccd && cpu_pool_.single_ccd() == single_ccd) return;
+        cfg_.cpu_single_ccd = single_ccd;
+        if (open_) {
+            cpu_pool_.start(cfg_.cpu_threads, cfg_.cpu_single_ccd);
+        }
+    }
+    void set_l2_gpu_split_ratio(double ratio) {
+        const double clamped = (std::min)(1.0, (std::max)(0.0, ratio));
+        if (std::fabs(cfg_.l2_gpu_split_ratio - clamped) < 1e-9) return;
+        cfg_.l2_gpu_split_ratio = clamped;
+        if (open_) {
+            if (q_copy_) q_copy_->wait();
+            if (q_) q_->wait();
+            build_l2_gpu_partition();
+        }
+    }
+    bool dspark_graph_active() const noexcept { return dspark_.graph_active(); }
+    bool ds4_graph_active() const noexcept { return open_ && cfg_.enable_ds4_graph && ds4_graph_ok_ && doorbell_ok_; }
+    bool doorbell_active() const noexcept { return open_ && doorbell_ok_; }
+    bool cpu_single_ccd_active() const noexcept { return cpu_pool_.single_ccd(); }
+    int cpu_pool_size() const noexcept { return cpu_pool_.size(); }
 
     uint64_t l1_promotions() const noexcept { return l1_promotions_; }
     bool has_cvec() const noexcept { return cvec_.loaded; }
@@ -2393,6 +2556,10 @@ public:
         out.prof_l3_submit_ms = prof_l3_submit_ms_;
         out.prof_lm_head_ms = prof_lm_head_ms_;
         out.dual_queue_dma = cfg_.enable_dual_queue_dma;
+        out.dspark_graph_active = dspark_graph_active();
+        out.ds4_graph_active = ds4_graph_active();
+        out.doorbell_active = doorbell_active();
+        out.cpu_single_ccd = cpu_single_ccd_active();
         out.dma_h2d_banks = dma_h2d_banks_;
         out.dma_h2d_bytes = dma_h2d_bytes_;
         out.dma_h2d_overlapped_banks = dma_h2d_overlapped_banks_;
@@ -2808,9 +2975,70 @@ private:
             return p;
         };
 
+        // Phase XT-8A: Vertically fuse [attn_q_a; attn_kv] contiguously in VRAM per layer (0 B extra VRAM!).
+        std::unordered_map<std::string, const Ds4DenseTensorEntry*> dense_by_name;
+        dense_by_name.reserve(meta_.dense_tensors.size());
+        for (const auto& t : meta_.dense_tensors) dense_by_name[t.name] = &t;
+
+        fused_qkv_dev_.assign(hp_.n_layers, DevTensor{});
+        std::unordered_set<std::string> skip_dense;
         std::vector<uint8_t> host_buf;
         std::vector<float> f32_buf;
+        for (uint32_t L = 0u; L < hp_.n_layers; ++L) {
+            const std::string pfx = "blk." + std::to_string(L) + ".";
+            const auto it_qa = dense_by_name.find(pfx + "attn_q_a.weight");
+            const auto it_kv = dense_by_name.find(pfx + "attn_kv.weight");
+            if (it_qa == dense_by_name.end() || it_kv == dense_by_name.end()) continue;
+            const auto* tqa = it_qa->second;
+            const auto* tkv = it_kv->second;
+            const size_t rb = own::cpu::traits::row_size(tqa->ggml_type, (int64_t) hp_.d_model);
+            if (tqa->ggml_type == tkv->ggml_type && rb > 0u &&
+                tqa->nbytes == (uint64_t) hp_.q_lora_rank * rb &&
+                tkv->nbytes == (uint64_t) hp_.d_kv * rb) {
+                const uint64_t tot = tqa->nbytes + tkv->nbytes;
+                uint8_t* ptr = alloc_in_pool(tot);
+                if (!ptr) { err = "Ds4Engine: VRAM OOM allocating fused qkv L" + std::to_string(L); return false; }
+                host_buf.resize((size_t) tot);
+                f.seekg((std::streamoff) tqa->offset, std::ios::beg);
+                if (!f.read(reinterpret_cast<char*>(host_buf.data()), (std::streamsize) tqa->nbytes)) {
+                    err = "Ds4Engine: failed reading fused attn_q_a L" + std::to_string(L);
+                    return false;
+                }
+                f.seekg((std::streamoff) tkv->offset, std::ios::beg);
+                if (!f.read(reinterpret_cast<char*>(host_buf.data() + tqa->nbytes), (std::streamsize) tkv->nbytes)) {
+                    err = "Ds4Engine: failed reading fused attn_kv L" + std::to_string(L);
+                    return false;
+                }
+                q_->memcpy(ptr, host_buf.data(), (size_t) tot).wait();
+
+                DevTensor dqa{};
+                dqa.ptr = ptr;
+                dqa.ggml_type = tqa->ggml_type;
+                dqa.nbytes = tqa->nbytes;
+                dqa.dims = tqa->dims;
+                dense_dev_[tqa->name] = std::move(dqa);
+
+                DevTensor dkv{};
+                dkv.ptr = ptr + tqa->nbytes;
+                dkv.ggml_type = tkv->ggml_type;
+                dkv.nbytes = tkv->nbytes;
+                dkv.dims = tkv->dims;
+                dense_dev_[tkv->name] = std::move(dkv);
+
+                DevTensor dfused{};
+                dfused.ptr = ptr;
+                dfused.ggml_type = tqa->ggml_type;
+                dfused.nbytes = tot;
+                dfused.dims = {hp_.d_model, (uint64_t) (hp_.q_lora_rank + hp_.d_kv)};
+                fused_qkv_dev_[L] = std::move(dfused);
+
+                skip_dense.insert(tqa->name);
+                skip_dense.insert(tkv->name);
+            }
+        }
+
         for (const auto& t : meta_.dense_tensors) {
+            if (skip_dense.count(t.name)) continue;
             f.seekg((std::streamoff) t.offset, std::ios::beg);
             if (t.name == "token_embd.weight") {
                 token_embd_host_.resize((size_t) t.nbytes);
@@ -2912,6 +3140,7 @@ private:
         dev_x_in_ = alloc_f((size_t) C * D);
         dev_h_norm_ = alloc_f((size_t) C * D);
         dev_sub_out_ = alloc_f((size_t) C * D);
+        dev_qkv_tmp_ = alloc_f(8u * (size_t) (hp_.q_lora_rank + hp_.d_kv));
         dev_qa_norm_ = alloc_f((size_t) C * hp_.q_lora_rank);
         dev_swa_chunk_ = alloc_f((size_t) C * hp_.d_kv);
         dev_ckv_ = alloc_f((size_t) C * hp_.d_kv);
@@ -2992,6 +3221,14 @@ private:
         dev_d2h_slab_ = sycl::malloc_device<uint8_t>(d2h_slab_bytes_, *q_);
         scratch_vram_bytes_ += d2h_slab_bytes_;
         h_pin_d2h_slab_ = sycl::malloc_host<uint8_t>(d2h_slab_bytes_, *q_);
+        // Phase XT-8A: Device USM indirect step control + Pinned Host USM per-layer Doorbell slots (~4.7 MiB host RAM).
+        d_step_ctrl_ = sycl::malloc_device<archi_own::ds4_tree::Ds4StepCtrl>(1u, *q_);
+        if (d_step_ctrl_) scratch_vram_bytes_ += sizeof(archi_own::ds4_tree::Ds4StepCtrl);
+        h_pin_step_ctrl_ = sycl::malloc_host<archi_own::ds4_tree::Ds4StepCtrl>(1u, *q_);
+        h_pin_sync_slots_ = sycl::malloc_host<archi_own::ds4_tree::Ds4DecodeSyncSlot>(hp_.n_layers, *q_);
+        if (h_pin_sync_slots_) {
+            std::memset(h_pin_sync_slots_, 0, (size_t) hp_.n_layers * sizeof(archi_own::ds4_tree::Ds4DecodeSyncSlot));
+        }
         if (dev_d2h_slab_) {
             dev_d2h_rids_ = reinterpret_cast<int32_t*>(dev_d2h_slab_);
             dev_d2h_rwts_ = reinterpret_cast<float*>(dev_d2h_slab_ + d2h_off_rwts_);
@@ -3234,6 +3471,7 @@ private:
             lp.attn_q_b = find_dense(pfx + "attn_q_b.weight");
             lp.attn_kv = find_dense(pfx + "attn_kv.weight");
             lp.attn_kv_a_norm = find_dense(pfx + "attn_kv_a_norm.weight");
+            lp.attn_qkv_fused = (L < fused_qkv_dev_.size()) ? fused_qkv_dev_[L] : DevTensor{};
             lp.attn_compressor_kv = find_dense(pfx + "attn_compressor_kv.weight");
             lp.attn_compressor_gate = find_dense(pfx + "attn_compressor_gate.weight");
             lp.attn_compressor_norm = find_dense(pfx + "attn_compressor_norm.weight");
@@ -3367,6 +3605,7 @@ private:
         freep(dev_x_in_);
         freep(dev_h_norm_);
         freep(dev_sub_out_);
+        freep(dev_qkv_tmp_);
         freep(dev_qa_norm_);
         freep(dev_swa_chunk_);
         freep(dev_ckv_);
@@ -3432,6 +3671,9 @@ private:
         freep(h_pin_eng_raw_);
         freep(dev_d2h_slab_);
         freep(h_pin_d2h_slab_);
+        freep(d_step_ctrl_);
+        freep(h_pin_step_ctrl_);
+        freep(h_pin_sync_slots_);
         dev_d2h_rids_ = nullptr;
         dev_d2h_rwts_ = nullptr;
         dev_d2h_hnorm_ = nullptr;
@@ -3804,6 +4046,37 @@ private:
         uint32_t cur_tc = tc;
         int32_t cur_pos0 = pos0;
 
+        // Phase XT-8A: Upload Device USM Ds4StepCtrl once per round for per-layer Dense Trunk Sub-Graph + Doorbell!
+        const bool use_ds4_graph_chunk =
+            (tc >= 1u && tc <= archi_own::ds4_tree::kDs4MaxDoorbellTc) && (hooks == nullptr) &&
+            cfg_.enable_ds4_graph && ds4_graph_ok_ && doorbell_ok_ && (HC == 4u) &&
+            (D <= archi_own::ds4_tree::kDs4MaxDoorbellD) &&
+            (hp_.expert_used <= archi_own::ds4_tree::kDs4MaxDoorbellTopK) &&
+            (d_step_ctrl_ != nullptr) && (h_pin_step_ctrl_ != nullptr) && (h_pin_sync_slots_ != nullptr);
+        uint32_t cur_step_seq = 0u;
+        const bool need_h_x_round = cfg_.enable_pcie_split && (l2_cpu_assigned_count_ > 0u);
+        if (use_ds4_graph_chunk) {
+            step_ctrl_ev_.wait();
+            if (decode_step_seq_ >= 0xFFFFFF00u) {
+                q_->wait();
+                std::memset(h_pin_sync_slots_, 0,
+                            (size_t) hp_.n_layers * sizeof(archi_own::ds4_tree::Ds4DecodeSyncSlot));
+                decode_step_seq_ = 0u;
+            }
+            cur_step_seq = ++decode_step_seq_;
+            archi_own::ds4_tree::Ds4StepCtrl ctrl{};
+            ctrl.pos0 = pos0;
+            ctrl.step_seq = cur_step_seq;
+            ctrl.swa_min_pos_dec = swa_min_pos_dec;
+            ctrl.need_h_x = need_h_x_round ? 1u : 0u;
+            ctrl.cvec_scale1 = req_cvec_scale1_;
+            ctrl.cvec_scale2 = req_cvec_scale2_;
+            ctrl.tree = tree_active ? *tree_meta : archi_own::ds4_tree::Ds4TreeMeta{};
+            ctrl.epos = win_explicit_pos;
+            *h_pin_step_ctrl_ = ctrl;
+            step_ctrl_ev_ = q_->memcpy(d_step_ctrl_, h_pin_step_ctrl_, sizeof(archi_own::ds4_tree::Ds4StepCtrl));
+        }
+
         const bool eval_is_identity = [&]() {
             if (eval_local_pos.empty() || eval_local_pos.size() > kMicroT) return false;
             for (size_t i = 0; i < eval_local_pos.size(); ++i) {
@@ -3963,6 +4236,245 @@ private:
             }
 
             // ---- (B) Attention sub-layer: lagged collapse + hc_attn_mix ----
+            const LayerDensePtrs& lp = layer_dense_[L];
+            const bool use_small_d2h = (cur_tc <= 6u);
+            float* ffn_h_norm = use_small_d2h ? dev_d2h_hnorm_ : dev_h_norm_;
+            const bool use_ds4_graph_layer =
+                use_ds4_graph_chunk && ds4_graph_ok_ && (cur_tc == tc) && (cur_pos0 == pos0);
+            const size_t n_route = (size_t) cur_tc * hp_.expert_used;
+            const int32_t* h_rids_cur = nullptr;
+            const float* h_rwts_cur = nullptr;
+            const float* h_x_cur = nullptr;
+            bool layer_trunk_done = false;
+            bool pre_trunk_done = false;
+
+            auto launch_shared_expert = [&]() -> bool {
+                const DevTensor* sg = lp.ffn_gate_shexp;
+                const DevTensor* su = lp.ffn_up_shexp;
+                if (!sg || !su) { err = "missing shared expert gate/up"; return false; }
+                bool fused_ok = false;
+                if (cur_tc <= 6u && sg->ggml_type == su->ggml_type) {
+                    const size_t rb_sh = own::cpu::traits::row_size(sg->ggml_type, (int64_t) D);
+                    fused_ok = launch_fused_gate_up_swiglu(*q_, sg->ptr, su->ptr, rb_sh, sg->ggml_type,
+                                                           ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
+                                                           D, hp_.d_ff, hp_.swiglu_clamp);
+                }
+                if (!fused_ok) {
+                    if (!dense_mm_ptr(sg, ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
+                                      D, hp_.d_ff, false, /*allow_xmx=*/true, err, "ffn_gate_shexp") ||
+                        !dense_mm_ptr(su, ffn_h_norm, dev_exp_up_, cur_tc, hp_.d_ff, D,
+                                      D, hp_.d_ff, false, /*allow_xmx=*/true, err, "ffn_up_shexp")) return false;
+                    launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_,
+                                       (size_t) cur_tc * hp_.d_ff, hp_.swiglu_clamp);
+                }
+                if (!dense_mm_ptr(lp.ffn_down_shexp, dev_exp_gate_, dev_sub_out_, cur_tc, D, hp_.d_ff,
+                                  hp_.d_ff, D, false, /*allow_xmx=*/true, err, "ffn_down_shexp")) return false;
+                return true;
+            };
+
+            auto enqueue_pre_trunk_graph = [&](bool prefused_in) -> bool {
+                if (dspark_.is_open() && dev_dspark_feats_ != nullptr) {
+                    const auto& tlayers = dspark_.hparams().target_layers;
+                    for (uint32_t s_idx = 0; s_idx < (uint32_t) tlayers.size(); ++s_idx) {
+                        if (L == tlayers[s_idx]) {
+                            launch_hc_stream_mean_slot(*q_, dev_H_, dev_dspark_feats_,
+                                                       cur_tc, HC, D, dspark_feat_slots_, s_idx);
+                            break;
+                        }
+                    }
+                }
+                const DevTensor* fn = lp.hc_attn_fn;
+                const DevTensor* bs = lp.hc_attn_base;
+                const DevTensor* sc = lp.hc_attn_scale;
+                const DevTensor* an = lp.attn_norm;
+                const DevTensor* qan = lp.attn_q_a_norm;
+                const DevTensor* kvn = lp.attn_kv_a_norm;
+                if (!fn || !bs || !sc || !an || !qan || !kvn) {
+                    err = "missing attn mHC/norm tensors";
+                    return false;
+                }
+                if (!prefused_in) {
+                    launch_mhc_collapse_rms_norm(*q_, dev_H_, dev_pre_prev_,
+                                                 reinterpret_cast<const float*>(an->ptr),
+                                                 dev_h_norm_, dev_x_in_, cur_tc, D, hp_.rms_eps);
+                }
+                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
+                                       reinterpret_cast<const float*>(bs->ptr),
+                                       reinterpret_cast<const float*>(sc->ptr),
+                                       dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
+                                       cur_tc, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
+                if (lp.attn_qkv_fused.ptr != nullptr && dev_qkv_tmp_ != nullptr) {
+                    const uint32_t qkv_n = hp_.q_lora_rank + hp_.d_kv;
+                    if (!dense_mm_ptr(&lp.attn_qkv_fused, dev_h_norm_, dev_qkv_tmp_, cur_tc, qkv_n, D,
+                                      D, qkv_n, false, /*allow_xmx=*/false, err, "attn_qkv_fused")) return false;
+                    launch_rms_norm_rows(*q_, dev_qkv_tmp_, reinterpret_cast<const float*>(qan->ptr),
+                                         dev_qa_norm_, cur_tc, hp_.q_lora_rank, hp_.rms_eps, qkv_n);
+                    launch_rms_norm_rows(*q_, dev_qkv_tmp_ + hp_.q_lora_rank,
+                                         reinterpret_cast<const float*>(kvn->ptr),
+                                         dev_swa_chunk_, cur_tc, hp_.d_kv, hp_.rms_eps, qkv_n);
+                } else {
+                    if (!dense_mm_ptr(lp.attn_q_a, dev_h_norm_, dev_qa_norm_, cur_tc, hp_.q_lora_rank, D,
+                                      D, hp_.q_lora_rank, false, /*allow_xmx=*/false, err, "attn_q_a")) return false;
+                    launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(qan->ptr),
+                                         dev_qa_norm_, cur_tc, hp_.q_lora_rank, hp_.rms_eps);
+                    if (!dense_mm_ptr(lp.attn_kv, dev_h_norm_, dev_swa_chunk_, cur_tc, hp_.d_kv, D,
+                                      D, hp_.d_kv, false, /*allow_xmx=*/false, err, "attn_kv")) return false;
+                    launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(kvn->ptr),
+                                         dev_swa_chunk_, cur_tc, hp_.d_kv, hp_.rms_eps);
+                }
+                launch_tail_rope(*q_, dev_swa_chunk_, inv_freq, cur_tc, 1u, hp_.d_kv, hp_.rope_dim,
+                                 0, 1, /*inverse=*/false, {}, &d_step_ctrl_->pos0, &d_step_ctrl_->epos);
+                return true;
+            };
+
+            auto enqueue_post_trunk_graph = [&](bool use_global_in, const Csa2SourceKvCache* gkv_in) -> bool {
+                const DevTensor* w_sinks = lp.attn_sinks;
+                const DevTensor* w_oa = lp.attn_output_a;
+                const DevTensor* fn = lp.hc_ffn_fn;
+                const DevTensor* bs = lp.hc_ffn_base;
+                const DevTensor* sc = lp.hc_ffn_scale;
+                const DevTensor* fnw = lp.ffn_norm;
+                const DevTensor* b_txt = lp.exp_probs_b;
+                const DevTensor* b_vl = lp.exp_probs_b_vl;
+                if (!w_sinks || !w_oa || !fn || !bs || !sc || !fnw || !b_txt || !b_vl) {
+                    err = "missing post-trunk tensors";
+                    return false;
+                }
+                const uint32_t q_full = hp_.n_head * hp_.d_kv;
+                const uint32_t oa_dim = hp_.output_group_count * hp_.output_lora_rank;
+                const uint32_t group_in = q_full / hp_.output_group_count;
+                const size_t rb_oa = own::cpu::traits::row_size(w_oa->ggml_type, (int64_t) group_in);
+
+                if (!dense_mm_ptr(lp.attn_q_b, dev_qa_norm_, dev_q_micro_, cur_tc, q_full, hp_.q_lora_rank,
+                                  hp_.q_lora_rank, q_full, false, /*allow_xmx=*/false, err, "attn_q_b")) return false;
+                launch_tail_rope(*q_, dev_q_micro_, inv_freq, cur_tc, hp_.n_head, hp_.d_kv, hp_.rope_dim,
+                                 0, 1, /*inverse=*/false, {}, &d_step_ctrl_->pos0, &d_step_ctrl_->epos);
+
+                const int32_t* swa_min_ptr =
+                    ((int32_t) L > hp_.cand_source_layer) ? &d_step_ctrl_->swa_min_pos_dec : nullptr;
+                launch_csa2_gqa_attn_derope(*q_, dev_q_micro_, swa_rings_[L], dev_swa_chunk_, gkv_in,
+                                            use_global_in ? dev_active_idx_ : nullptr,
+                                            use_global_in ? dev_active_cnt_ : nullptr,
+                                            reinterpret_cast<const float*>(w_sinks->ptr), inv_freq,
+                                            dev_o_micro_, cur_tc, hp_.n_head, hp_.swa_window, hp_.idx_top_k,
+                                            hp_.rope_dim, 0, use_global_in, /*block_uniform=*/false, 0, {},
+                                            &d_step_ctrl_->pos0, swa_min_ptr, &d_step_ctrl_->tree);
+
+                if (!launch_grouped_ds4_gemv(*q_, w_oa->ptr, rb_oa, w_oa->ggml_type,
+                                             dev_o_micro_, dev_oa_micro_, cur_tc, hp_.output_group_count,
+                                             hp_.output_lora_rank, group_in, q_full, oa_dim)) {
+                    for (uint32_t g = 0; g < hp_.output_group_count; ++g) {
+                        launch_pack_strided(*q_, dev_o_micro_, dev_grp_in_, cur_tc, group_in, q_full, g * group_in);
+                        const uint8_t* wg = w_oa->ptr + (size_t) g * (size_t) hp_.output_lora_rank * rb_oa;
+                        launch_ds4_matmul(*q_, wg, rb_oa, w_oa->ggml_type, dev_grp_in_, dev_grp_out_,
+                                          cur_tc, hp_.output_lora_rank, group_in, group_in, hp_.output_lora_rank,
+                                          false, nullptr, false);
+                        launch_unpack_strided(*q_, dev_grp_out_, dev_oa_micro_, cur_tc, hp_.output_lora_rank,
+                                              oa_dim, g * hp_.output_lora_rank);
+                    }
+                }
+                if (!dense_mm_ptr(lp.attn_output_b, dev_oa_micro_, dev_sub_out_, cur_tc, D, oa_dim,
+                                  oa_dim, D, false, /*allow_xmx=*/false, err, "attn_output_b")) return false;
+                launch_swa_ring_commit(*q_, dev_swa_chunk_, swa_rings_[L], cur_tc, 0, &d_step_ctrl_->pos0);
+
+                launch_mhc_update_collapse_rms_norm(*q_, dev_H_, dev_sub_out_, dev_mix_post_, dev_mix_comb_,
+                                                    dev_mix_pre_, dev_pre_prev_,
+                                                    reinterpret_cast<const float*>(fnw->ptr),
+                                                    ffn_h_norm, dev_x_in_, cur_tc, D, hp_.rms_eps);
+                launch_mhc_compute_mix(*q_, dev_H_, reinterpret_cast<const float*>(fn->ptr),
+                                       reinterpret_cast<const float*>(bs->ptr),
+                                       reinterpret_cast<const float*>(sc->ptr),
+                                       dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
+                                       cur_tc, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
+
+                if (!dense_mm_ptr(lp.ffn_gate_inp, ffn_h_norm, dev_router_logits_, cur_tc, hp_.n_expert, D,
+                                  D, hp_.n_expert, false, /*allow_xmx=*/false, err, "ffn_gate_inp")) return false;
+                launch_router_sqrt_softplus_topk_doorbell(
+                    *q_, dev_router_logits_,
+                    reinterpret_cast<const float*>(b_txt->ptr),
+                    reinterpret_cast<const float*>(b_vl->ptr),
+                    dev_is_dead_, ffn_h_norm,
+                    &h_pin_sync_slots_[L], &d_step_ctrl_->step_seq, &d_step_ctrl_->need_h_x,
+                    cur_tc, hp_.n_expert, hp_.expert_used, D, hp_.expert_weights_scale);
+
+                if (!launch_shared_expert()) return false;
+                return true;
+            };
+
+            auto wait_layer_doorbell = [&]() -> bool {
+                auto& slot = h_pin_sync_slots_[L];
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                uint32_t spin = 0u;
+                while (true) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    const uint32_t rseq = *reinterpret_cast<const volatile uint32_t*>(&slot.route_seq);
+                    if (rseq >= cur_step_seq) break;
+                    if ((++spin & 4095u) == 0u && std::chrono::steady_clock::now() >= deadline) {
+                        try { q_->wait(); } catch (...) {}
+                        err = "Ds4Engine: GPU->CPU Doorbell timeout during Trunk Sub-Graph at L" + std::to_string(L);
+                        return false;
+                    }
+                    Ds4CpuPool::cpu_pause();
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                h_rids_cur = slot.rids;
+                h_rwts_cur = slot.rwts;
+                h_x_cur = need_h_x_round ? slot.h_norm : nullptr;
+                return true;
+            };
+
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+            if (use_ds4_graph_layer && !is_kv_src && !is_idx_src) {
+                const bool use_global_now =
+                    (ratio > 0) && !cfg_.disable_global_kv && (kv_slot >= 0) &&
+                    (kv_caches_[(size_t) kv_slot].n_entries > 0u);
+                const Csa2SourceKvCache* gkv_now = use_global_now ? &kv_caches_[(size_t) kv_slot] : nullptr;
+                const uint32_t key =
+                    (cur_tc - 1u) * 4u + (attn_norm_prefused ? 2u : 0u) + (use_global_now ? 1u : 0u);
+                const bool pref_now = attn_norm_prefused;
+                if (run_or_record_trunk_graph(full_trunk_graphs_[L][key], [&]() -> bool {
+                        return enqueue_pre_trunk_graph(pref_now) &&
+                               enqueue_post_trunk_graph(use_global_now, gkv_now);
+                    })) {
+                    if (dspark_.is_open() && dev_dspark_feats_ != nullptr) {
+                        for (uint32_t tl : dspark_.hparams().target_layers) {
+                            if (L == tl) {
+                                last_dspark_feat_pos0_ = cur_pos0;
+                                last_dspark_feat_count_ = cur_tc;
+                                break;
+                            }
+                        }
+                    }
+                    attn_norm_prefused = false;
+                    if (!wait_layer_doorbell()) return false;
+                    layer_trunk_done = true;
+                } else {
+                    ds4_graph_ok_ = false;
+                }
+            } else if (use_ds4_graph_layer && (is_kv_src || is_idx_src)) {
+                const uint32_t pkey = (cur_tc - 1u) * 2u + (attn_norm_prefused ? 1u : 0u);
+                const bool pref_now = attn_norm_prefused;
+                if (run_or_record_trunk_graph(pre_trunk_graphs_[L][pkey], [&]() -> bool {
+                        return enqueue_pre_trunk_graph(pref_now);
+                    })) {
+                    if (dspark_.is_open() && dev_dspark_feats_ != nullptr) {
+                        for (uint32_t tl : dspark_.hparams().target_layers) {
+                            if (L == tl) {
+                                last_dspark_feat_pos0_ = cur_pos0;
+                                last_dspark_feat_count_ = cur_tc;
+                                break;
+                            }
+                        }
+                    }
+                    attn_norm_prefused = false;
+                    pre_trunk_done = true;
+                } else {
+                    ds4_graph_ok_ = false;
+                }
+            }
+#endif
+
+            if (!layer_trunk_done && !pre_trunk_done) {
             // Device-side DSpark target-layer 4-stream mean capture (zero host sync!)
             if (dspark_.is_open() && dev_dspark_feats_ != nullptr) {
                 const auto& tlayers = dspark_.hparams().target_layers;
@@ -3996,7 +4508,6 @@ private:
                 }
             }
 
-            const LayerDensePtrs& lp = layer_dense_[L];
             {
                 const DevTensor* fn = lp.hc_attn_fn;
                 const DevTensor* bs = lp.hc_attn_base;
@@ -4022,27 +4533,35 @@ private:
                                        cur_tc, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
             }
 
-            // Q_a -> Q_a_norm
+            // Q_a -> Q_a_norm & SWA-128 KV -> kv_a_norm -> tail 64d RoPE
             {
                 const DevTensor* qan = lp.attn_q_a_norm;
-                if (!qan) { err = "missing attn_q_a_norm"; return false; }
-                if (!dense_mm_ptr(lp.attn_q_a, dev_h_norm_, dev_qa_norm_, cur_tc, hp_.q_lora_rank, D,
-                                  D, hp_.q_lora_rank, false, /*allow_xmx=*/true, err, "attn_q_a")) return false;
-                launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(qan->ptr),
-                                     dev_qa_norm_, cur_tc, hp_.q_lora_rank, hp_.rms_eps);
-            }
-
-            // SWA-128 KV: h_norm @ attn_kv^T -> rms_norm -> tail 64d RoPE (at cur_pos0 + t, or explicit tree pos)
-            {
                 const DevTensor* kvn = lp.attn_kv_a_norm;
+                if (!qan) { err = "missing attn_q_a_norm"; return false; }
                 if (!kvn) { err = "missing attn_kv_a_norm"; return false; }
-                if (!dense_mm_ptr(lp.attn_kv, dev_h_norm_, dev_swa_chunk_, cur_tc, hp_.d_kv, D,
-                                  D, hp_.d_kv, false, /*allow_xmx=*/true, err, "attn_kv")) return false;
-                launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(kvn->ptr),
-                                     dev_swa_chunk_, cur_tc, hp_.d_kv, hp_.rms_eps);
+                if (cfg_.enable_ds4_graph && cur_tc <= 6u && lp.attn_qkv_fused.ptr != nullptr && dev_qkv_tmp_ != nullptr) {
+                    const uint32_t qkv_n = hp_.q_lora_rank + hp_.d_kv;
+                    if (!dense_mm_ptr(&lp.attn_qkv_fused, dev_h_norm_, dev_qkv_tmp_, cur_tc, qkv_n, D,
+                                      D, qkv_n, false, /*allow_xmx=*/false, err, "attn_qkv_fused")) return false;
+                    launch_rms_norm_rows(*q_, dev_qkv_tmp_, reinterpret_cast<const float*>(qan->ptr),
+                                         dev_qa_norm_, cur_tc, hp_.q_lora_rank, hp_.rms_eps, qkv_n);
+                    launch_rms_norm_rows(*q_, dev_qkv_tmp_ + hp_.q_lora_rank,
+                                         reinterpret_cast<const float*>(kvn->ptr),
+                                         dev_swa_chunk_, cur_tc, hp_.d_kv, hp_.rms_eps, qkv_n);
+                } else {
+                    if (!dense_mm_ptr(lp.attn_q_a, dev_h_norm_, dev_qa_norm_, cur_tc, hp_.q_lora_rank, D,
+                                      D, hp_.q_lora_rank, false, /*allow_xmx=*/true, err, "attn_q_a")) return false;
+                    launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(qan->ptr),
+                                         dev_qa_norm_, cur_tc, hp_.q_lora_rank, hp_.rms_eps);
+                    if (!dense_mm_ptr(lp.attn_kv, dev_h_norm_, dev_swa_chunk_, cur_tc, hp_.d_kv, D,
+                                      D, hp_.d_kv, false, /*allow_xmx=*/true, err, "attn_kv")) return false;
+                    launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(kvn->ptr),
+                                         dev_swa_chunk_, cur_tc, hp_.d_kv, hp_.rms_eps);
+                }
                 launch_tail_rope(*q_, dev_swa_chunk_, inv_freq, cur_tc, 1u, hp_.d_kv, hp_.rope_dim,
                                  cur_pos0, 1, /*inverse=*/false, win_explicit_pos);
             }
+            }  // end if (!layer_trunk_done && !pre_trunk_done)
 
             // ---- (B1) Global KV & Indexer K update (KV source layers L02, L08, L14, L20) ----
             if (is_kv_src && kv_slot >= 0) {
@@ -4287,6 +4806,24 @@ private:
             }
 
             // ---- (B3) Q_b + CSA2/SWA Attention + Fused De-RoPE + 8-Group Output LoRA (micro-chunked 64 tok) ----
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+            if (!layer_trunk_done && use_ds4_graph_layer && ds4_graph_ok_ && (is_kv_src || is_idx_src)) {
+                const bool use_global_now =
+                    (ratio > 0) && !cfg_.disable_global_kv && (kv_slot >= 0) &&
+                    (kv_caches_[(size_t) kv_slot].n_entries > 0u);
+                const Csa2SourceKvCache* gkv_now = use_global_now ? &kv_caches_[(size_t) kv_slot] : nullptr;
+                const uint32_t post_key = (cur_tc - 1u) * 2u + (use_global_now ? 1u : 0u);
+                if (run_or_record_trunk_graph(post_trunk_graphs_[L][post_key], [&]() -> bool {
+                        return enqueue_post_trunk_graph(use_global_now, gkv_now);
+                    })) {
+                    if (!wait_layer_doorbell()) return false;
+                    layer_trunk_done = true;
+                } else {
+                    ds4_graph_ok_ = false;
+                }
+            }
+#endif
+            if (!layer_trunk_done) {
             {
                 const DevTensor* w_sinks = lp.attn_sinks;
                 const DevTensor* w_oa = lp.attn_output_a;
@@ -4344,8 +4881,6 @@ private:
             }
 
             // ---- (C) FFN sub-layer: Phase DS-3.6 4-in-1 mHC boundary fusion + Shared Expert fusion + 1-D2H pack ----
-            const bool use_small_d2h = (cur_tc <= 6u);
-            float* ffn_h_norm = use_small_d2h ? dev_d2h_hnorm_ : dev_h_norm_;
             {
                 const DevTensor* fn = lp.hc_ffn_fn;
                 const DevTensor* bs = lp.hc_ffn_base;
@@ -4376,30 +4911,6 @@ private:
             // Shared Expert so CPU receives Router Top-6 and fires zero-copy L2-GPU H2D DMA on q_copy_ WHILE
             // GPU q_ is busy executing Shared Expert (+ L1)! Accumulation order on dev_sub_out_ remains 100%
             // identical (Shared overwrite -> L1 -> L2-GPU -> L3 -> L2-CPU -> bit-exact 0-ULP!).
-            auto launch_shared_expert = [&]() -> bool {
-                const DevTensor* sg = lp.ffn_gate_shexp;
-                const DevTensor* su = lp.ffn_up_shexp;
-                if (!sg || !su) { err = "missing shared expert gate/up"; return false; }
-                bool fused_ok = false;
-                if (cur_tc <= 6u && sg->ggml_type == su->ggml_type) {
-                    const size_t rb_sh = own::cpu::traits::row_size(sg->ggml_type, (int64_t) D);
-                    fused_ok = launch_fused_gate_up_swiglu(*q_, sg->ptr, su->ptr, rb_sh, sg->ggml_type,
-                                                           ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
-                                                           D, hp_.d_ff, hp_.swiglu_clamp);
-                }
-                if (!fused_ok) {
-                    if (!dense_mm_ptr(sg, ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
-                                      D, hp_.d_ff, false, /*allow_xmx=*/true, err, "ffn_gate_shexp") ||
-                        !dense_mm_ptr(su, ffn_h_norm, dev_exp_up_, cur_tc, hp_.d_ff, D,
-                                      D, hp_.d_ff, false, /*allow_xmx=*/true, err, "ffn_up_shexp")) return false;
-                    launch_swiglu_asym(*q_, dev_exp_gate_, dev_exp_up_, dev_exp_gate_,
-                                       (size_t) cur_tc * hp_.d_ff, hp_.swiglu_clamp);
-                }
-                if (!dense_mm_ptr(lp.ffn_down_shexp, dev_exp_gate_, dev_sub_out_, cur_tc, D, hp_.d_ff,
-                                  hp_.d_ff, D, false, /*allow_xmx=*/true, err, "ffn_down_shexp")) return false;
-                return true;
-            };
-
             auto launch_router_topk = [&]() -> bool {
                 const DevTensor* b_txt = lp.exp_probs_b;
                 const DevTensor* b_vl = lp.exp_probs_b_vl;
@@ -4425,10 +4936,6 @@ private:
                 return true;
             };
 
-            const size_t n_route = (size_t) cur_tc * hp_.expert_used;
-            const int32_t* h_rids_cur = nullptr;
-            const float* h_rwts_cur = nullptr;
-            const float* h_x_cur = nullptr;
             if (use_small_d2h) {
                 // Phase XT-6 Track 2: Skip 120 KB/layer ffn_h_norm D2H when l2_gpu_split == 1.0 (l2_cpu_assigned == 0)!
                 const bool need_h_x = cfg_.enable_pcie_split && (l2_cpu_assigned_count_ > 0u);
@@ -4451,6 +4958,7 @@ private:
                 h_rids_cur = h_pin_rids_;
                 h_rwts_cur = h_pin_rwts_;
             }
+            }  // end if (!layer_trunk_done)
             if (prof_active_) {
                 prof_gpu_layer_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lay0).count();
             }
@@ -4637,6 +5145,10 @@ private:
             prof_lm_head_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lm0).count();
         }
 
+        if (use_ds4_graph_chunk && eval_local_pos.empty()) {
+            // Ensure all sub-graphs finished reading d_step_ctrl_ before a future chunk can overwrite it.
+            q_->wait();
+        }
         cur_seq_pos_ = pos0 + (int32_t) tc;
         return true;
     }
@@ -6203,6 +6715,7 @@ private:
         const DevTensor* attn_q_b = nullptr;
         const DevTensor* attn_kv = nullptr;
         const DevTensor* attn_kv_a_norm = nullptr;
+        DevTensor attn_qkv_fused{};
         const DevTensor* attn_compressor_kv = nullptr;
         const DevTensor* attn_compressor_gate = nullptr;
         const DevTensor* attn_compressor_norm = nullptr;
@@ -6238,6 +6751,7 @@ private:
     };
 
     std::unordered_map<std::string, DevTensor> dense_dev_;
+    std::vector<DevTensor> fused_qkv_dev_;
     std::vector<LayerDensePtrs> layer_dense_;
     const DevTensor* t_output_norm_ = nullptr;
     const DevTensor* t_output_weight_ = nullptr;
@@ -6292,6 +6806,7 @@ private:
     float* dev_x_in_ = nullptr;
     float* dev_h_norm_ = nullptr;
     float* dev_sub_out_ = nullptr;
+    float* dev_qkv_tmp_ = nullptr;
     float* dev_qa_norm_ = nullptr;
     float* dev_swa_chunk_ = nullptr;
     float* dev_ckv_ = nullptr;
@@ -6360,6 +6875,71 @@ private:
     uint8_t* h_pin_eng_raw_ = nullptr;
     uint8_t* dev_d2h_slab_ = nullptr;
     uint8_t* h_pin_d2h_slab_ = nullptr;
+    archi_own::ds4_tree::Ds4StepCtrl* d_step_ctrl_ = nullptr;
+    archi_own::ds4_tree::Ds4StepCtrl* h_pin_step_ctrl_ = nullptr;
+    archi_own::ds4_tree::Ds4DecodeSyncSlot* h_pin_sync_slots_ = nullptr;
+    sycl::event step_ctrl_ev_{};
+    uint32_t decode_step_seq_ = 0u;
+    bool ds4_graph_ok_ = false;
+    bool doorbell_ok_ = false;
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+    using ExecGraph = sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>;
+    std::vector<std::array<std::optional<ExecGraph>, 24>> full_trunk_graphs_;
+    std::vector<std::array<std::optional<ExecGraph>, 12>> pre_trunk_graphs_;
+    std::vector<std::array<std::optional<ExecGraph>, 12>> post_trunk_graphs_;
+
+    void init_trunk_graph_slots() {
+        full_trunk_graphs_.clear();
+        pre_trunk_graphs_.clear();
+        post_trunk_graphs_.clear();
+        full_trunk_graphs_.resize(hp_.n_layers);
+        pre_trunk_graphs_.resize(hp_.n_layers);
+        post_trunk_graphs_.resize(hp_.n_layers);
+    }
+
+    void clear_trunk_graphs() {
+        full_trunk_graphs_.clear();
+        pre_trunk_graphs_.clear();
+        post_trunk_graphs_.clear();
+    }
+
+    template <class RecordFn>
+    bool run_or_record_trunk_graph(std::optional<ExecGraph>& slot, RecordFn&& record_fn) {
+        namespace sx = sycl::ext::oneapi::experimental;
+        if (!slot.has_value()) {
+            bool recording = false;
+            try {
+                q_->wait();
+                sx::command_graph<sx::graph_state::modifiable> g(q_->get_context(), q_->get_device());
+                g.begin_recording(*q_);
+                recording = true;
+                const bool ok = record_fn();
+                g.end_recording(*q_);
+                recording = false;
+                if (!ok) {
+                    slot.reset();
+                    return false;
+                }
+                slot.emplace(g.finalize());
+            } catch (...) {
+                if (recording) {
+                    try {
+                        sx::command_graph<sx::graph_state::modifiable> dummy(q_->get_context(), q_->get_device());
+                        dummy.end_recording(*q_);
+                    } catch (...) {}
+                }
+                slot.reset();
+                return false;
+            }
+        }
+        q_->ext_oneapi_graph(*slot);
+        return true;
+    }
+#else
+    void init_trunk_graph_slots() {}
+    void clear_trunk_graphs() {}
+#endif
     int32_t* dev_d2h_rids_ = nullptr;
     float* dev_d2h_rwts_ = nullptr;
     float* dev_d2h_hnorm_ = nullptr;

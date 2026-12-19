@@ -83,6 +83,8 @@ struct TailRopeKernel {
     int32_t pos_stride;
     int32_t inverse;        // 0 = forward, 1 = inverse (De-RoPE)
     archi_own::ds4_tree::Ds4ExplicitPos explicit_pos{};  // Phase XT-7B: explicit per-node logical pos (active=0 -> legacy)
+    const int32_t* pos0_ptr = nullptr;                   // Phase XT-8A: Device USM indirect pos0 for SYCL command_graph
+    const archi_own::ds4_tree::Ds4ExplicitPos* explicit_pos_ptr = nullptr;  // Phase XT-8A: Device USM indirect tree pos
 
     void operator()(sycl::nd_item<1> it) const {
         const uint32_t n_pairs = rope_dim / 2u;
@@ -93,9 +95,12 @@ struct TailRopeKernel {
         const uint32_t tmp = gid / n_pairs;
         const uint32_t h = tmp % n_heads;
         const uint32_t i = tmp / n_heads;
-        const int32_t pos = (explicit_pos.active != 0u && i < archi_own::ds4_tree::kMaxTreeNodes)
-                                ? explicit_pos.pos[i]
-                                : (pos0 + (int32_t) i * pos_stride);
+        const int32_t eff_pos0 = (pos0_ptr != nullptr) ? *pos0_ptr : pos0;
+        const archi_own::ds4_tree::Ds4ExplicitPos ep =
+            (explicit_pos_ptr != nullptr) ? *explicit_pos_ptr : explicit_pos;
+        const int32_t pos = (ep.active != 0u && i < archi_own::ds4_tree::kMaxTreeNodes)
+                                ? ep.pos[i]
+                                : (eff_pos0 + (int32_t) i * pos_stride);
         const float theta = (float) pos * inv_freq[p];
         const float c = sycl::cos(theta);
         const float s = inverse ? -sycl::sin(theta) : sycl::sin(theta);
@@ -317,7 +322,9 @@ struct QuantIndexerKFp4Kernel {
 inline void launch_tail_rope(sycl::queue& q, float* vecs, const float* inv_freq,
                              uint32_t N_vecs, uint32_t n_heads, uint32_t dim, uint32_t rope_dim,
                              int32_t pos0, int32_t pos_stride, bool inverse = false,
-                             archi_own::ds4_tree::Ds4ExplicitPos explicit_pos = {}) {
+                             archi_own::ds4_tree::Ds4ExplicitPos explicit_pos = {},
+                             const int32_t* pos0_ptr = nullptr,
+                             const archi_own::ds4_tree::Ds4ExplicitPos* explicit_pos_ptr = nullptr) {
     if (N_vecs == 0u) return;
     const size_t total = (size_t) N_vecs * n_heads * (rope_dim / 2u);
     const size_t wg = 256;
@@ -325,7 +332,8 @@ inline void launch_tail_rope(sycl::queue& q, float* vecs, const float* inv_freq,
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs, wg),
                        detail_csa2_kv::TailRopeKernel{vecs, inv_freq, N_vecs, n_heads, dim, rope_dim,
-                                                      pos0, pos_stride, inverse ? 1 : 0, explicit_pos});
+                                                      pos0, pos_stride, inverse ? 1 : 0, explicit_pos,
+                                                      pos0_ptr, explicit_pos_ptr});
     });
 }
 

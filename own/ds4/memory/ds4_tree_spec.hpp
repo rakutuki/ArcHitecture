@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace archi_own::ds4_tree {
 
@@ -261,6 +262,78 @@ inline bool check_in_place_compaction_invariant(const uint32_t* path, uint32_t n
         if (tree.pos_off[w] != (uint8_t) d) return false;
     }
     return true;
+}
+
+// =================================================================================================
+// Phase XT-8A: Device USM Indirect Control Blocks & Pinned USM Doorbell Slot (Pure C++20 POD)
+// =================================================================================================
+
+inline constexpr uint32_t kDs4MaxDoorbellTc   = 6u;
+inline constexpr uint32_t kDs4MaxDoorbellTopK = 8u;
+inline constexpr uint32_t kDs4MaxDoorbellD    = 5120u;
+
+/// Device USM per-round indirect control block for DSpark single Command Graph replay.
+struct alignas(64) DsparkStepCtrl {
+    int32_t pos0 = 0;
+    int32_t anchor_tok = 0;
+    uint32_t n_block = 0u;
+    uint32_t step_seq = 0u;
+    uint32_t _pad[12] = {};
+};
+static_assert(std::is_trivially_copyable_v<DsparkStepCtrl>, "DsparkStepCtrl must be trivially copyable");
+static_assert(sizeof(DsparkStepCtrl) == 64u, "DsparkStepCtrl must be 64 B");
+
+/// Device USM per-round indirect control block for DS4 40-layer Trunk Sub-Graph replay.
+/// Holds every per-round varying scalar and XT-7B tree metadata so recorded Command Graphs remain 100% invariant
+/// across changing `pos0`, `tree_mode` (`off`/`auto`/`force_tree`), `T1/T2` masks, and `l2_gpu_split` settings.
+struct alignas(64) Ds4StepCtrl {
+    int32_t pos0 = 0;
+    uint32_t step_seq = 0u;
+    int32_t swa_min_pos_dec = 0;
+    uint32_t need_h_x = 0u;
+    float cvec_scale1 = 0.0f;
+    float cvec_scale2 = 0.0f;
+    uint32_t _pad0[2] = {};
+    Ds4TreeMeta tree{};
+    uint8_t _pad1[7] = {};
+    Ds4ExplicitPos epos{};
+};
+static_assert(std::is_trivially_copyable_v<Ds4StepCtrl>, "Ds4StepCtrl must be trivially copyable");
+
+/// Pinned Host USM per-layer Doorbell slot for zero-`router_d2h_ev.wait()` overlap between GPU Shared Expert
+/// and Host L2 `q_copy_` H2D DMA + L3 Dual-NVMe async prefetch.
+struct alignas(64) Ds4DecodeSyncSlot {
+    volatile uint32_t route_seq;
+    uint32_t tc;
+    uint32_t _pad0[14];
+    int32_t rids[kDs4MaxDoorbellTc * kDs4MaxDoorbellTopK];
+    float   rwts[kDs4MaxDoorbellTc * kDs4MaxDoorbellTopK];
+    alignas(64) float h_norm[kDs4MaxDoorbellTc * kDs4MaxDoorbellD];
+};
+static_assert((alignof(Ds4DecodeSyncSlot) % 64u) == 0u, "Ds4DecodeSyncSlot must be 64-byte aligned");
+
+/// Pure C++20 helper: given a CCD0 L3 logical processor mask and per-physical-core logical masks,
+/// pick up to `max_cores` (default 8) distinct physical cores inside `ccd0_mask` (1 logical thread/core, no SMT clash).
+inline uint64_t select_single_ccd_physical_mask(uint64_t ccd0_mask,
+                                                const uint64_t* core_masks, size_t n_cores,
+                                                uint32_t max_cores = 8u,
+                                                uint32_t* out_selected_count = nullptr) noexcept {
+    uint64_t out_mask = 0ull;
+    uint32_t cnt = 0u;
+    if (ccd0_mask != 0ull && core_masks != nullptr && n_cores > 0u) {
+        for (size_t i = 0u; i < n_cores && cnt < max_cores; ++i) {
+            const uint64_t m = core_masks[i] & ccd0_mask;
+            if (m == 0ull) continue;
+            // Lowest set bit inside this physical core (primary logical CPU, avoids SMT sibling contention).
+            const uint64_t lsb = m & (~m + 1ull);
+            if ((out_mask & lsb) == 0ull) {
+                out_mask |= lsb;
+                ++cnt;
+            }
+        }
+    }
+    if (out_selected_count != nullptr) *out_selected_count = cnt;
+    return out_mask;
 }
 
 }  // namespace archi_own::ds4_tree

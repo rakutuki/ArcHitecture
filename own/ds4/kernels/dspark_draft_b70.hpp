@@ -32,10 +32,12 @@
 
 #include <sycl/sycl.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -712,6 +714,12 @@ public:
 
         if (!load_weights_vram(gguf_path, err)) { close(); return false; }
         if (!alloc_scratch(err)) { close(); return false; }
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+        dspark_graph_ok_ = true;
+#else
+        dspark_graph_ok_ = false;
+#endif
+        dspark_step_seq_ = 0u;
         open_ = true;
         return true;
     }
@@ -719,6 +727,9 @@ public:
     void close() {
         if (q_) {
             q_->wait();
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+            for (auto& g : dspark_graphs_) g.reset();
+#endif
             auto fr = [&](auto*& p) { if (p) { sycl::free(p, *q_); p = nullptr; } };
             for (auto& r : swa_rings_) r.free(*q_);
             swa_rings_.clear();
@@ -737,6 +748,7 @@ public:
             fr(dev_x_in_);
             fr(dev_h_norm_);
             fr(dev_sub_out_);
+            fr(dev_qkv_tmp_);
             fr(dev_qa_norm_);
             fr(dev_swa_chunk_);
             fr(dev_q_buf_);
@@ -766,6 +778,8 @@ public:
             fr(dev_arg_vals_);
             fr(dev_arg_ids_);
             fr(dev_debug_logits_);
+            fr(d_dspark_ctrl_);
+            fr(h_pin_dspark_ctrl_);
             fr(h_pin_draft_logits_);
             fr(h_pin_H_);
             fr(h_pin_pre_);
@@ -778,6 +792,8 @@ public:
             t_fc_ = t_enc_norm_ = t_output_norm_ = t_mw1_ = t_mw2_ = t_conf_proj_ = nullptr;
         }
         vram_bytes_ = 0;
+        dspark_graph_ok_ = false;
+        dspark_step_seq_ = 0u;
         open_ = false;
         q_ = nullptr;
     }
@@ -785,6 +801,9 @@ public:
     bool is_open() const noexcept { return open_; }
     const DsparkHyperParams& hparams() const noexcept { return hp_; }
     uint64_t vram_bytes() const noexcept { return vram_bytes_; }
+    void set_graph_enabled(bool enabled) noexcept { dspark_graph_enabled_ = enabled; }
+    bool graph_enabled() const noexcept { return dspark_graph_enabled_; }
+    bool graph_active() const noexcept { return open_ && dspark_graph_enabled_ && dspark_graph_ok_; }
 
     void reset() {
         if (!open_) return;
@@ -1540,37 +1559,33 @@ private:
     static constexpr uint32_t kArgmaxGroups = 256u;
     static constexpr uint32_t kTop2Groups = 128u;
 
-    bool run_dspark_backbone(int32_t anchor_tok, int32_t pos0, uint32_t n_block, std::string& err) {
+    bool can_use_backbone_graph(uint32_t n_block) const noexcept {
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+        if (!dspark_graph_enabled_ || !dspark_graph_ok_ || n_block == 0u || n_block > 6u) return false;
+        if (!d_dspark_ctrl_ || !h_pin_dspark_ctrl_ || !dev_exp_tasks_ || !dev_batched_act_ || !dev_batched_out_) {
+            return false;
+        }
+        const uint32_t max_possible_tasks = n_block * hp_.expert_used;
+        if (max_possible_tasks > kMaxDsparkBatchTasks || max_possible_tasks > kMaxDsparkBatchHits) return false;
+        if (packed_exps_.size() < hp_.n_layers) return false;
+        for (uint32_t il = 0u; il < hp_.n_layers; ++il) {
+            if (packed_exps_[il].ptr == nullptr) return false;
+        }
+        return true;
+#else
+        (void) n_block;
+        return false;
+#endif
+    }
+
+    bool enqueue_dspark_backbone_ops(uint32_t n_block, int32_t pos0, bool graph_mode, std::string& err) {
         using namespace archi_own::ds4_sycl;
         const uint32_t D = hp_.d_model;
         const uint32_t HC = hp_.hc_count;
         const uint32_t D_hc = D * HC;
         const uint32_t d_ff = hp_.d_ff;
+        const int32_t* pos0_ptr = graph_mode ? &d_dspark_ctrl_->pos0 : nullptr;
 
-        // 1. Phase XT-6 Track 2: Zero-sync Pinned USM embed upload [anchor_tok, mask, ...] -> 4-stream H + copy-0 pre_prev.
-        {
-            embed_h2d_ev_.wait();  // Already complete after previous round's terminal wait (0.00 ms)
-            std::memset(h_pin_pre_, 0, (size_t) n_block * HC * sizeof(float));
-            for (uint32_t i = 0; i < n_block; ++i) {
-                const int32_t tok = (i == 0u) ? anchor_tok : hp_.mask_token_id;
-                if (tok < 0 || (uint32_t) tok >= vocab_size_) { err = "Dspark: token out of range"; return false; }
-                float* dst0 = h_pin_H_ + (size_t) i * D_hc;
-                own::cpu::traits::to_float(tok_embd_type_,
-                                           tok_embd_host_ + (size_t) tok * tok_embd_row_bytes_,
-                                           dst0, (int64_t) D);
-                for (uint32_t c = 1u; c < HC; ++c) {
-                    std::memcpy(dst0 + (size_t) c * D, dst0, D * sizeof(float));
-                }
-                h_pin_pre_[(size_t) i * HC + 0u] = 1.0f;
-            }
-            h_pin_prev_tok_[0] = anchor_tok;
-            q_->memcpy(dev_H_, h_pin_H_, (size_t) n_block * D_hc * sizeof(float));
-            q_->memcpy(dev_pre_prev_, h_pin_pre_, (size_t) n_block * HC * sizeof(float));
-            embed_h2d_ev_ = q_->memcpy(dev_prev_tok_, h_pin_prev_tok_, sizeof(int32_t));
-            // No q_->wait()! Pinned USM stays alive until next call's embed_h2d_ev_.wait()!
-        }
-
-        // 2. Run 3 Single-Pass mHC DSV4.1 layers (0 host syncs on packed compact drafters!).
         auto run_dt_mm = [&](const DevTensor* dt, const float* X, float* Y, uint32_t T,
                              uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) -> bool {
             if (!dt) { err = "Dspark: missing cached tensor"; return false; }
@@ -1603,27 +1618,35 @@ private:
                                    dev_mix_pre_, dev_mix_post_, dev_mix_comb_,
                                    n_block, D_hc, hp_.rms_eps, hp_.hc_eps, hp_.sinkhorn_iters);
 
+            // Phase XT-8A: Fused vertical projection [attn_q_a; attn_kv] -> strided split RMSNorm (0-ULP bit-exact!).
             {
-                if (!lp.attn_q_a_norm) { err = "Dspark: missing attn_q_a_norm"; return false; }
-                if (!run_dt_mm(lp.attn_q_a, dev_h_norm_, dev_qa_norm_, n_block,
-                               hp_.q_lora_rank, D, D, hp_.q_lora_rank, false)) return false;
-                launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(lp.attn_q_a_norm->ptr),
-                                     dev_qa_norm_, n_block, hp_.q_lora_rank, hp_.rms_eps);
+                if (!lp.attn_q_a_norm || !lp.attn_kv_a_norm) { err = "Dspark: missing attn_q_a_norm/kv_a_norm"; return false; }
+                if (dspark_graph_enabled_ && lp.attn_qkv_fused.ptr != nullptr && dev_qkv_tmp_ != nullptr) {
+                    const uint32_t qkv_n = hp_.q_lora_rank + hp_.d_kv;
+                    if (!run_dt_mm(&lp.attn_qkv_fused, dev_h_norm_, dev_qkv_tmp_, n_block,
+                                   qkv_n, D, D, qkv_n, false)) return false;
+                    launch_rms_norm_rows(*q_, dev_qkv_tmp_, reinterpret_cast<const float*>(lp.attn_q_a_norm->ptr),
+                                         dev_qa_norm_, n_block, hp_.q_lora_rank, hp_.rms_eps, qkv_n);
+                    launch_rms_norm_rows(*q_, dev_qkv_tmp_ + hp_.q_lora_rank,
+                                         reinterpret_cast<const float*>(lp.attn_kv_a_norm->ptr),
+                                         dev_swa_chunk_, n_block, hp_.d_kv, hp_.rms_eps, qkv_n);
+                } else {
+                    if (!run_dt_mm(lp.attn_q_a, dev_h_norm_, dev_qa_norm_, n_block,
+                                   hp_.q_lora_rank, D, D, hp_.q_lora_rank, false)) return false;
+                    launch_rms_norm_rows(*q_, dev_qa_norm_, reinterpret_cast<const float*>(lp.attn_q_a_norm->ptr),
+                                         dev_qa_norm_, n_block, hp_.q_lora_rank, hp_.rms_eps);
+                    if (!run_dt_mm(lp.attn_kv, dev_h_norm_, dev_swa_chunk_, n_block,
+                                   hp_.d_kv, D, D, hp_.d_kv, false)) return false;
+                    launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(lp.attn_kv_a_norm->ptr),
+                                         dev_swa_chunk_, n_block, hp_.d_kv, hp_.rms_eps);
+                }
                 if (!run_dt_mm(lp.attn_q_b, dev_qa_norm_, dev_q_buf_, n_block,
                                hp_.n_head * hp_.d_kv, hp_.q_lora_rank, hp_.q_lora_rank, hp_.n_head * hp_.d_kv, false))
                     return false;
                 launch_tail_rope(*q_, dev_q_buf_, dev_inv_freq_, n_block, hp_.n_head, hp_.d_kv, hp_.rope_dim,
-                                 pos0, 1, false);
-            }
-
-            {
-                if (!lp.attn_kv_a_norm) { err = "Dspark: missing attn_kv_a_norm"; return false; }
-                if (!run_dt_mm(lp.attn_kv, dev_h_norm_, dev_swa_chunk_, n_block,
-                               hp_.d_kv, D, D, hp_.d_kv, false)) return false;
-                launch_rms_norm_rows(*q_, dev_swa_chunk_, reinterpret_cast<const float*>(lp.attn_kv_a_norm->ptr),
-                                     dev_swa_chunk_, n_block, hp_.d_kv, hp_.rms_eps);
+                                 pos0, 1, false, {}, pos0_ptr, nullptr);
                 launch_tail_rope(*q_, dev_swa_chunk_, dev_inv_freq_, n_block, 1u, hp_.d_kv, hp_.rope_dim,
-                                 pos0, 1, false);
+                                 pos0, 1, false, {}, pos0_ptr, nullptr);
             }
 
             {
@@ -1631,7 +1654,8 @@ private:
                 launch_csa2_gqa_attn_derope(*q_, dev_q_buf_, swa_rings_[il], dev_swa_chunk_,
                                             nullptr, nullptr, nullptr, sp, dev_inv_freq_, dev_o_buf_,
                                             n_block, hp_.n_head, hp_.swa_window, 0u, hp_.rope_dim,
-                                            pos0, /*use_global_kv=*/false, /*block_uniform=*/true);
+                                            pos0, /*use_global_kv=*/false, /*block_uniform=*/true,
+                                            0, {}, pos0_ptr, nullptr, nullptr);
             }
 
             {
@@ -1857,6 +1881,98 @@ private:
         return true;
     }
 
+    bool record_dspark_graph(uint32_t n_block, std::string& err) {
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+        namespace sx = sycl::ext::oneapi::experimental;
+        if (n_block == 0u || n_block >= dspark_graphs_.size()) return false;
+        bool recording = false;
+        try {
+            q_->wait();
+            sx::command_graph<sx::graph_state::modifiable> graph(q_->get_context(), q_->get_device());
+            graph.begin_recording(*q_);
+            recording = true;
+            std::string rec_err;
+            const bool ok = enqueue_dspark_backbone_ops(n_block, 0, /*graph_mode=*/true, rec_err);
+            graph.end_recording(*q_);
+            recording = false;
+            if (!ok) {
+                err = rec_err;
+                dspark_graphs_[n_block].reset();
+                return false;
+            }
+            dspark_graphs_[n_block].emplace(graph.finalize());
+            return true;
+        } catch (...) {
+            if (recording) {
+                try {
+                    sx::command_graph<sx::graph_state::modifiable> dummy(q_->get_context(), q_->get_device());
+                    dummy.end_recording(*q_);
+                } catch (...) {}
+            }
+            dspark_graphs_[n_block].reset();
+            return false;
+        }
+#else
+        (void) n_block; (void) err;
+        return false;
+#endif
+    }
+
+    bool run_dspark_backbone(int32_t anchor_tok, int32_t pos0, uint32_t n_block, std::string& err) {
+        const uint32_t D = hp_.d_model;
+        const uint32_t HC = hp_.hc_count;
+        const uint32_t D_hc = D * HC;
+
+        // 1. Phase XT-6 Track 2 + XT-8A: Zero-sync Pinned USM embed + DsparkStepCtrl upload.
+        {
+            embed_h2d_ev_.wait();  // Already complete after previous round's terminal wait (0.00 ms)
+            std::memset(h_pin_pre_, 0, (size_t) n_block * HC * sizeof(float));
+            for (uint32_t i = 0; i < n_block; ++i) {
+                const int32_t tok = (i == 0u) ? anchor_tok : hp_.mask_token_id;
+                if (tok < 0 || (uint32_t) tok >= vocab_size_) { err = "Dspark: token out of range"; return false; }
+                float* dst0 = h_pin_H_ + (size_t) i * D_hc;
+                own::cpu::traits::to_float(tok_embd_type_,
+                                           tok_embd_host_ + (size_t) tok * tok_embd_row_bytes_,
+                                           dst0, (int64_t) D);
+                for (uint32_t c = 1u; c < HC; ++c) {
+                    std::memcpy(dst0 + (size_t) c * D, dst0, D * sizeof(float));
+                }
+                h_pin_pre_[(size_t) i * HC + 0u] = 1.0f;
+            }
+            h_pin_prev_tok_[0] = anchor_tok;
+            q_->memcpy(dev_H_, h_pin_H_, (size_t) n_block * D_hc * sizeof(float));
+            q_->memcpy(dev_pre_prev_, h_pin_pre_, (size_t) n_block * HC * sizeof(float));
+            if (d_dspark_ctrl_ && h_pin_dspark_ctrl_) {
+                h_pin_dspark_ctrl_->pos0 = pos0;
+                h_pin_dspark_ctrl_->anchor_tok = anchor_tok;
+                h_pin_dspark_ctrl_->n_block = n_block;
+                h_pin_dspark_ctrl_->step_seq = ++dspark_step_seq_;
+                q_->memcpy(dev_prev_tok_, h_pin_prev_tok_, sizeof(int32_t));
+                embed_h2d_ev_ = q_->memcpy(d_dspark_ctrl_, h_pin_dspark_ctrl_, sizeof(archi_own::ds4_tree::DsparkStepCtrl));
+            } else {
+                embed_h2d_ev_ = q_->memcpy(dev_prev_tok_, h_pin_prev_tok_, sizeof(int32_t));
+            }
+            // No q_->wait()! Pinned USM stays alive until next call's embed_h2d_ev_.wait()!
+        }
+
+        // 2. Phase XT-8A: Single SYCL Command Graph replay for the entire 3-layer DSpark backbone + LM head!
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+        if (can_use_backbone_graph(n_block)) {
+            if (!dspark_graphs_[n_block].has_value()) {
+                std::string gerr;
+                if (!record_dspark_graph(n_block, gerr)) {
+                    dspark_graph_ok_ = false;
+                }
+            }
+            if (dspark_graph_ok_ && dspark_graphs_[n_block].has_value()) {
+                q_->ext_oneapi_graph(*dspark_graphs_[n_block]);
+                return true;
+            }
+        }
+#endif
+        return enqueue_dspark_backbone_ops(n_block, pos0, /*graph_mode=*/false, err);
+    }
+
     const DevTensor* find_t(const std::string& name) const noexcept {
         auto it = tensors_.find(name);
         return (it != tensors_.end()) ? &it->second : nullptr;
@@ -1935,6 +2051,63 @@ private:
                 skip_in_pool[tg->name] = true;
                 skip_in_pool[tu->name] = true;
                 skip_in_pool[td->name] = true;
+            }
+        }
+
+        // Phase XT-8A: Vertically fuse [attn_q_a; attn_kv] contiguously in VRAM (0 B extra VRAM!) when types match.
+        std::vector<DevTensor> fused_qkv_layers(hp_.n_layers);
+        for (uint32_t il = 0u; il < hp_.n_layers; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            const auto it_qa = by_name.find(pfx + "attn_q_a.weight");
+            const auto it_kv = by_name.find(pfx + "attn_kv.weight");
+            if (it_qa == by_name.end() || it_kv == by_name.end()) continue;
+            const DsparkTensorMeta* tqa = it_qa->second;
+            const DsparkTensorMeta* tkv = it_kv->second;
+            const uint64_t rb = dspark_row_bytes(tqa->ggml_type, hp_.d_model);
+            if (tqa->ggml_type == tkv->ggml_type && rb > 0ull &&
+                tqa->nbytes == (uint64_t) hp_.q_lora_rank * rb &&
+                tkv->nbytes == (uint64_t) hp_.d_kv * rb) {
+                const uint64_t tot = tqa->nbytes + tkv->nbytes;
+                uint8_t* ptr = sycl::malloc_device<uint8_t>(tot, *q_);
+                if (!ptr) { err = "Dspark: VRAM OOM allocating fused qkv L" + std::to_string(il); return false; }
+                weight_slabs_.push_back(ptr);
+                vram_bytes_ += tot;
+                std::vector<uint8_t> buf((size_t) tot);
+                f.seekg((std::streamoff) tqa->abs_off, std::ios::beg);
+                if (!f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) tqa->nbytes)) {
+                    err = "Dspark: failed reading fused attn_q_a L" + std::to_string(il);
+                    return false;
+                }
+                f.seekg((std::streamoff) tkv->abs_off, std::ios::beg);
+                if (!f.read(reinterpret_cast<char*>(buf.data() + tqa->nbytes), (std::streamsize) tkv->nbytes)) {
+                    err = "Dspark: failed reading fused attn_kv L" + std::to_string(il);
+                    return false;
+                }
+                q_->memcpy(ptr, buf.data(), (size_t) tot).wait();
+
+                DevTensor dqa{};
+                dqa.ptr = ptr;
+                dqa.ggml_type = tqa->ggml_type;
+                dqa.nbytes = tqa->nbytes;
+                dqa.dims = tqa->dims;
+                tensors_[tqa->name] = std::move(dqa);
+
+                DevTensor dkv{};
+                dkv.ptr = ptr + tqa->nbytes;
+                dkv.ggml_type = tkv->ggml_type;
+                dkv.nbytes = tkv->nbytes;
+                dkv.dims = tkv->dims;
+                tensors_[tkv->name] = std::move(dkv);
+
+                DevTensor dfused{};
+                dfused.ptr = ptr;
+                dfused.ggml_type = tqa->ggml_type;
+                dfused.nbytes = tot;
+                dfused.dims = {hp_.d_model, (uint64_t) (hp_.q_lora_rank + hp_.d_kv)};
+                fused_qkv_layers[il] = std::move(dfused);
+
+                skip_in_pool[tqa->name] = true;
+                skip_in_pool[tkv->name] = true;
             }
         }
 
@@ -2018,6 +2191,7 @@ private:
             lp.attn_q_b = find_t(pfx + "attn_q_b.weight");
             lp.attn_kv = find_t(pfx + "attn_kv.weight");
             lp.attn_kv_a_norm = find_t(pfx + "attn_kv_a_norm.weight");
+            lp.attn_qkv_fused = fused_qkv_layers[il];
             lp.attn_sinks = find_t(pfx + "attn_sinks.weight");
             lp.attn_output_a = find_t(pfx + "attn_output_a.weight");
             lp.attn_output_b = find_t(pfx + "attn_output_b.weight");
@@ -2089,6 +2263,7 @@ private:
         dev_x_in_ = alloc_f((size_t) B * D);
         dev_h_norm_ = alloc_f((size_t) B * D);
         dev_sub_out_ = alloc_f((size_t) B * D);
+        dev_qkv_tmp_ = alloc_f((size_t) B * (hp_.q_lora_rank + hp_.d_kv));
         dev_qa_norm_ = alloc_f((size_t) B * hp_.q_lora_rank);
         dev_swa_chunk_ = alloc_f((size_t) B * hp_.d_kv);
         dev_q_buf_ = alloc_f((size_t) B * hp_.n_head * hp_.d_kv);
@@ -2129,7 +2304,10 @@ private:
                 return false;
             }
         }
-        // Phase XT-6 Track 2: Pre-allocated Pinned Host USM buffers for zero-sync embed H2D & terminal D2H.
+        // Phase XT-6 Track 2 + XT-8A: Pre-allocated Pinned Host USM & Device USM control block for zero-sync graph replay.
+        d_dspark_ctrl_ = sycl::malloc_device<archi_own::ds4_tree::DsparkStepCtrl>(1u, *q_);
+        if (d_dspark_ctrl_) vram_bytes_ += sizeof(archi_own::ds4_tree::DsparkStepCtrl);
+        h_pin_dspark_ctrl_ = sycl::malloc_host<archi_own::ds4_tree::DsparkStepCtrl>(1u, *q_);
         h_pin_H_ = sycl::malloc_host<float>((size_t) B * HC * D, *q_);
         h_pin_pre_ = sycl::malloc_host<float>((size_t) B * HC, *q_);
         h_pin_prev_tok_ = sycl::malloc_host<int32_t>(1, *q_);
@@ -2183,6 +2361,7 @@ private:
         const DevTensor* attn_q_b = nullptr;
         const DevTensor* attn_kv = nullptr;
         const DevTensor* attn_kv_a_norm = nullptr;
+        DevTensor attn_qkv_fused{};
         const DevTensor* attn_sinks = nullptr;
         const DevTensor* attn_output_a = nullptr;
         const DevTensor* attn_output_b = nullptr;
@@ -2225,6 +2404,7 @@ private:
     float* dev_x_in_ = nullptr;
     float* dev_h_norm_ = nullptr;
     float* dev_sub_out_ = nullptr;
+    float* dev_qkv_tmp_ = nullptr;
     float* dev_qa_norm_ = nullptr;
     float* dev_swa_chunk_ = nullptr;
     float* dev_q_buf_ = nullptr;
@@ -2262,6 +2442,15 @@ private:
     float* h_pin_confs_ = nullptr;
     int32_t* h_pin_rids_ = nullptr;
     float* h_pin_rwts_ = nullptr;
+    archi_own::ds4_tree::DsparkStepCtrl* d_dspark_ctrl_ = nullptr;
+    archi_own::ds4_tree::DsparkStepCtrl* h_pin_dspark_ctrl_ = nullptr;
+    bool dspark_graph_enabled_ = true;
+    bool dspark_graph_ok_ = false;
+    uint32_t dspark_step_seq_ = 0u;
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+    std::array<std::optional<sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>>, 9> dspark_graphs_;
+#endif
     sycl::event embed_h2d_ev_{};
 };
 
