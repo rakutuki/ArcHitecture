@@ -328,6 +328,8 @@ struct M5TurnCheckpoint {
     uint64_t cvec_epoch = 0u;
     float cvec_scale1 = 1.0f;
     float cvec_scale2 = 1.0f;
+    float cvec_scale3 = 1.0f;
+    float cvec_scale4 = 1.0f;
     std::vector<M5DsaSnap> dsa_snaps;
     std::vector<M5GdpSnap> gdp_snaps;
 };
@@ -427,11 +429,15 @@ public:
             }
             req_cvec_on_ = true;
             req_cvec_scale1_ = 1.0f;
-            req_cvec_scale2_ = cvec_.scale2_ratio;
+            req_cvec_scale2_ = 1.0f;
+            req_cvec_scale3_ = 1.0f;
+            req_cvec_scale4_ = 1.0f;
         } else {
             req_cvec_on_ = false;
             req_cvec_scale1_ = 1.0f;
             req_cvec_scale2_ = 1.0f;
+            req_cvec_scale3_ = 1.0f;
+            req_cvec_scale4_ = 1.0f;
         }
         q_->wait();
 
@@ -772,10 +778,13 @@ public:
         return true;
     }
 
-    void set_cvec_request(bool on, float scale1, float scale2) noexcept {
+    void set_cvec_request(bool on, float scale1, float scale2,
+                          float scale3 = 1.0f, float scale4 = 1.0f) noexcept {
         req_cvec_on_ = cvec_.loaded && on;
         req_cvec_scale1_ = scale1;
         req_cvec_scale2_ = scale2;
+        req_cvec_scale3_ = scale3;
+        req_cvec_scale4_ = scale4;
     }
 
     /// Hot-reload ControlVector GGUF without reloading model weights (invalidates CVec decode graphs & checkpoints).
@@ -795,6 +804,8 @@ public:
         req_cvec_on_ = false;
         req_cvec_scale1_ = 1.0f;
         req_cvec_scale2_ = 1.0f;
+        req_cvec_scale3_ = 1.0f;
+        req_cvec_scale4_ = 1.0f;
         cfg_.cvec_opts = opts;
         if (opts.files.empty()) {
             return true;
@@ -810,7 +821,9 @@ public:
             }
             req_cvec_on_ = true;
             req_cvec_scale1_ = 1.0f;
-            req_cvec_scale2_ = cvec_.scale2_ratio;
+            req_cvec_scale2_ = 1.0f;
+            req_cvec_scale3_ = 1.0f;
+            req_cvec_scale4_ = 1.0f;
         }
         return true;
     }
@@ -892,22 +905,33 @@ public:
 
     /// ACVI -> ACVT offline residual tap across all samples (ControlVector strictly disabled during tapping).
     /// When `rollout_k == 0`, captures exact prompt-end residual (legacy behavior).
-    /// When `rollout_k > 0`, runs greedy short rollout up to `rollout_k` tokens (stopping at EOS or [/THINK]),
-    /// records rollout token IDs into `probe_ids`, and writes blended 3-stream-averaged residuals
-    /// (`0.80 * mean_rollout + 0.20 * prompt_end`, or `prompt_end` if 0 rollout steps captured).
+    /// When `rollout_k > 0`, runs greedy rollout up to `rollout_k` tokens (extended up to `post_think_tokens`
+    /// past `[/THINK]` when reached, capped at `m5_cvec::kMaxProbeTokens`), records all rollout token IDs into
+    /// `probe_ids`, skips the first `rollout_skip` pre-`[/THINK]` tokens from the primary average (falling back
+    /// to all captured rollout steps if a short sample ends earlier), upweights post-`[/THINK]` answer-onset
+    /// tokens (2.0x), and blends the 3-stream-averaged residuals with `prompt_end`.
     bool run_cvec_tap(const std::string& acvi_path, const std::string& acvt_path, std::string& err,
-                      uint32_t rollout_k = 0u) {
+                      uint32_t rollout_k = 0u, uint32_t rollout_skip = 0u, uint32_t post_think_tokens = 0u) {
         AcviFile in{};
         if (!archi_own::m5_cvec::read_acvi(acvi_path, in, err)) return false;
 
         const auto& hp = model_.hparams();
         const uint32_t eff_rollout = (rollout_k > 0u)
-            ? (std::min)(rollout_k, archi_own::ds4_cvec::kMaxProbeTokens)
+            ? (std::min)(rollout_k, archi_own::m5_cvec::kMaxProbeTokens)
+            : 0u;
+        const uint32_t eff_post = (eff_rollout > 0u)
+            ? (std::min)(post_think_tokens, 32u)
+            : 0u;
+        const uint32_t max_steps = (eff_rollout > 0u)
+            ? (std::min)(archi_own::m5_cvec::kMaxProbeTokens, eff_rollout + eff_post)
             : 0u;
         const uint32_t out_n_probe = (eff_rollout > 0u)
-            ? (std::max)(in.max_probe_tokens, eff_rollout)
-            : in.max_probe_tokens;
-        const uint32_t acvt_flags = kFlagStreamAveraged | ((eff_rollout > 0u) ? kFlagRolloutTap : 0u);
+            ? (std::min)(archi_own::m5_cvec::kMaxProbeTokens, (std::max)(in.max_probe_tokens, max_steps))
+            : (std::min)(archi_own::m5_cvec::kMaxProbeTokens, in.max_probe_tokens);
+        const bool windowed = (eff_rollout > 0u) && (rollout_skip > 0u || eff_post > 0u);
+        const uint32_t acvt_flags = kFlagStreamAveraged |
+                                    ((eff_rollout > 0u) ? kFlagRolloutTap : 0u) |
+                                    (windowed ? kFlagRolloutWindowed : 0u);
 
         AcvtWriter writer;
         if (!writer.open(acvt_path, (uint32_t) in.samples.size(), hp.n_layer, hp.n_embd,
@@ -925,8 +949,12 @@ public:
         std::vector<float> avg_prompt(n_ld);
         std::vector<float> avg_step(n_ld);
         std::vector<float> avg_res(n_ld);
-        std::vector<double> acc_rollout;
-        if (eff_rollout > 0u) acc_rollout.resize(n_ld, 0.0);
+        std::vector<double> acc_win;
+        std::vector<double> acc_all;
+        if (eff_rollout > 0u) {
+            acc_win.resize(n_ld, 0.0);
+            acc_all.resize(n_ld, 0.0);
+        }
         std::vector<int32_t> probes(out_n_probe, 0);
 
         bool ok = true;
@@ -970,51 +998,76 @@ public:
                 avg_res = avg_prompt;
             } else {
                 std::fill(probes.begin(), probes.end(), -1);
-                std::fill(acc_rollout.begin(), acc_rollout.end(), 0.0);
-                uint32_t n_captured = 0u;
+                std::fill(acc_win.begin(), acc_win.end(), 0.0);
+                std::fill(acc_all.begin(), acc_all.end(), 0.0);
+                double w_win_sum = 0.0;
+                uint32_t n_all = 0u;
+                bool saw_think_end = false;
+                uint32_t post_taken = 0u;
+
                 for (uint32_t step = 0; step < out_n_probe; ++step) {
                     const int32_t tok = gs.sample(logits.data());
                     probes[step] = tok;
-                    const bool is_stop = (tok == hp.eos_token_id) ||
-                                         (hp.think_end_token_id >= 0 && tok == hp.think_end_token_id);
-                    if (is_stop) break;
+                    if (tok == hp.eos_token_id) break;
+                    const bool is_think_end = (hp.think_end_token_id >= 0 && tok == hp.think_end_token_id);
+                    if (is_think_end && eff_post == 0u) break;
+                    if (is_think_end) saw_think_end = true;
                     if (pos >= cfg_.max_ctx) break;
-                    const bool do_tap = (step < eff_rollout);
-                    if (do_tap) {
-                        sink.arm_for_pos((int32_t) pos);
-                        if (!forward_tokens(&tok, 1u, pos, logits, err, &sink)) {
-                            ok = false;
-                            break;
-                        }
-                        sink.disarm();
-                        if (!sink.all_captured()) {
-                            err = "M5Engine::run_cvec_tap: incomplete rollout capture on sample " + std::to_string(si);
-                            ok = false;
-                            break;
-                        }
-                        average_3streams_to_f32(sink.raw_stage.data(), hp.n_layer, hp.n_embd, avg_step.data());
-                        for (size_t k = 0; k < n_ld; ++k) acc_rollout[k] += (double) avg_step[k];
-                        ++n_captured;
-                    } else if (step + 1u < out_n_probe) {
-                        if (!forward_tokens(&tok, 1u, pos, logits, err)) {
-                            ok = false;
-                            break;
-                        }
+
+                    const bool within_budget = saw_think_end
+                        ? (post_taken < eff_post)
+                        : (step < eff_rollout);
+                    if (!within_budget) break;
+
+                    sink.arm_for_pos((int32_t) pos);
+                    if (!forward_tokens(&tok, 1u, pos, logits, err, &sink)) {
+                        ok = false;
+                        break;
+                    }
+                    sink.disarm();
+                    if (!sink.all_captured()) {
+                        err = "M5Engine::run_cvec_tap: incomplete rollout capture on sample " + std::to_string(si);
+                        ok = false;
+                        break;
+                    }
+                    average_3streams_to_f32(sink.raw_stage.data(), hp.n_layer, hp.n_embd, avg_step.data());
+                    for (size_t k = 0; k < n_ld; ++k) acc_all[k] += (double) avg_step[k];
+                    ++n_all;
+
+                    // Weighting: skip initial prompt-echo tokens before rollout_skip unless already post-[/THINK];
+                    // upweight [/THINK] transition and answer-onset tokens (2.0x).
+                    const double step_w = saw_think_end ? 2.0 : ((step >= rollout_skip) ? 1.0 : 0.0);
+                    if (step_w > 0.0) {
+                        for (size_t k = 0; k < n_ld; ++k) acc_win[k] += step_w * (double) avg_step[k];
+                        w_win_sum += step_w;
+                    }
+                    if (saw_think_end && !is_think_end) {
+                        ++post_taken;
+                        if (post_taken >= eff_post) break;
                     }
                     ++pos;
                 }
                 if (!ok) break;
-                if (n_captured > 0u) {
-                    const double w_roll = 0.80 / (double) n_captured;
+                if (w_win_sum > 0.0) {
+                    const double r_frac = windowed ? 0.85 : 0.80;
+                    const double w_roll = r_frac / w_win_sum;
+                    const double w_prompt = 1.0 - r_frac;
+                    for (size_t k = 0; k < n_ld; ++k) {
+                        avg_res[k] = (float) (acc_win[k] * w_roll + (double) avg_prompt[k] * w_prompt);
+                    }
+                } else if (n_all > 0u) {
+                    const double w_roll = 0.80 / (double) n_all;
                     const double w_prompt = 0.20;
                     for (size_t k = 0; k < n_ld; ++k) {
-                        avg_res[k] = (float) (acc_rollout[k] * w_roll + (double) avg_prompt[k] * w_prompt);
+                        avg_res[k] = (float) (acc_all[k] * w_roll + (double) avg_prompt[k] * w_prompt);
                     }
                 } else {
                     avg_res = avg_prompt;
                 }
                 if (((si + 1u) % 4u) == 0u || (si + 1u) == in.samples.size()) {
-                    std::printf("[calib %zu/%zu] rollout=%u/%u\n", si + 1u, in.samples.size(), n_captured, eff_rollout);
+                    std::printf("[calib %zu/%zu] rollout=%u/%u%s\n",
+                                si + 1u, in.samples.size(), n_all, eff_rollout,
+                                saw_think_end ? " (+post_think)" : "");
                     std::fflush(stdout);
                 }
             }
@@ -1062,7 +1115,7 @@ public:
             const int cp_slot = select_best_m5_checkpoint_slot(
                 turn_checkpoints_.data(), turn_checkpoints_.size(), prompt_tokens,
                 req_cvec_on_, cvec_.mode, req_cvec_scale1_, req_cvec_scale2_,
-                cvec_.apply_target, cvec_epoch_);
+                cvec_.apply_target, cvec_epoch_, req_cvec_scale3_, req_cvec_scale4_);
             if (cp_slot >= 0 && restore_turn_checkpoint(cp_slot)) {
                 pos0 = (uint32_t) turn_checkpoints_[(size_t) cp_slot].pos;
                 stats.reused_tokens = pos0;
@@ -2091,6 +2144,8 @@ private:
         uint32_t seq;
         float cvec_s1;
         float cvec_s2;
+        float cvec_s3;
+        float cvec_s4;
     };
 
     void lookup_token_embd_into(const int32_t* tokens, uint32_t T, float* dst_buf) const noexcept {
@@ -2238,13 +2293,13 @@ private:
         launch_m5_linear_t(dl.ffn_down, d_ffn_hid_, d_ffn_out_, T, D, n_ff, n_ff, D, false);
         if (cvec_on && cvec_.apply_target == kCvecTargetBranchWrites) {
             if (graph_t1) {
-                if (cvec_.ffn_active(il, 1.0f, 1.0f)) {
+                if (cvec_.ffn_active(il, 1.0f, 1.0f, 1.0f, 1.0f)) {
                     launch_m5_cvec_apply_branch_ptr(*q_, d_ffn_out_, il, T, D, cvec_, /*is_ffn=*/true,
                                                     &d_step_ctrl_->cvec_s1);
                 }
-            } else if (cvec_.ffn_active(il, req_cvec_scale1_, req_cvec_scale2_)) {
+            } else if (cvec_.ffn_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_)) {
                 launch_m5_cvec_apply_branch(*q_, d_ffn_out_, il, T, D, cvec_, /*is_ffn=*/true,
-                                            req_cvec_scale1_, req_cvec_scale2_);
+                                            req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_);
             }
         }
         launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_ffn_out_, T, D);
@@ -2287,13 +2342,13 @@ private:
         launch_m5_linear_t(dl.ffn_latent_up, d_lat_norm_, d_shared_out_, T, D, D_lat, D_lat, D, true);
         if (cvec_on && cvec_.apply_target == kCvecTargetBranchWrites) {
             if (graph_t1) {
-                if (cvec_.ffn_active(il, 1.0f, 1.0f)) {
+                if (cvec_.ffn_active(il, 1.0f, 1.0f, 1.0f, 1.0f)) {
                     launch_m5_cvec_apply_branch_ptr(*q_, d_shared_out_, il, T, D, cvec_, /*is_ffn=*/true,
                                                     &d_step_ctrl_->cvec_s1);
                 }
-            } else if (cvec_.ffn_active(il, req_cvec_scale1_, req_cvec_scale2_)) {
+            } else if (cvec_.ffn_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_)) {
                 launch_m5_cvec_apply_branch(*q_, d_shared_out_, il, T, D, cvec_, /*is_ffn=*/true,
-                                            req_cvec_scale1_, req_cvec_scale2_);
+                                            req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_);
             }
         }
         launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_shared_out_, T, D);
@@ -2424,7 +2479,7 @@ private:
                 }
 
                 enqueue_attention_subblock(il, 1u, 0u, use_sparse, /*graph_t1=*/true);
-                if (cvec_on && cvec_.apply_target == kCvecTargetBranchWrites && cvec_.mixer_active(il, 1.0f, 1.0f)) {
+                if (cvec_on && cvec_.apply_target == kCvecTargetBranchWrites && cvec_.mixer_active(il, 1.0f, 1.0f, 1.0f, 1.0f)) {
                     launch_m5_cvec_apply_branch_ptr(*q_, d_attn_out_, il, 1u, D, cvec_, /*is_ffn=*/false,
                                                     &d_step_ctrl_->cvec_s1);
                 }
@@ -2440,7 +2495,7 @@ private:
                     ++moe_ord;
                 }
 
-                if (cvec_on && cvec_.apply_target == kCvecTargetBlockEnd && cvec_.layer_active(il, 1.0f, 1.0f)) {
+                if (cvec_on && cvec_.apply_target == kCvecTargetBlockEnd && cvec_.layer_active(il, 1.0f, 1.0f, 1.0f, 1.0f)) {
                     launch_m5_cvec_apply_ptr(*q_, d_streams_, il, 1u, hp.n_stream, D, cvec_,
                                              &d_step_ctrl_->cvec_s1);
                 }
@@ -2477,7 +2532,8 @@ private:
         const uint32_t D = hp.n_embd;
         const bool use_sparse = (pos0 + 1u > hp.indexer_top_k);
         const bool cvec_on = req_cvec_on_ && cvec_.loaded &&
-                             (req_cvec_scale1_ != 0.0f || req_cvec_scale2_ != 0.0f);
+                             (req_cvec_scale1_ != 0.0f || req_cvec_scale2_ != 0.0f ||
+                              req_cvec_scale3_ != 0.0f || req_cvec_scale4_ != 0.0f);
         const uint32_t g_idx = (use_sparse ? 2u : 0u) | (cvec_on ? 1u : 0u);
         if (!decode_graphs_[g_idx].has_value()) {
             if (!record_decode_graph(g_idx, use_sparse, cvec_on)) {
@@ -2489,7 +2545,7 @@ private:
         lookup_token_embd_into(&token, 1u, h_pin_embd_);
         ++decode_step_seq_;
         const uint32_t seq = decode_step_seq_;
-        *h_pin_step_ctrl_ = M5StepCtrl{pos0, seq, req_cvec_scale1_, req_cvec_scale2_};
+        *h_pin_step_ctrl_ = M5StepCtrl{pos0, seq, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_};
 
         q_->memcpy(d_embd_, h_pin_embd_, (size_t) D * sizeof(float));
         q_->memcpy(d_step_ctrl_, h_pin_step_ctrl_, sizeof(M5StepCtrl));
@@ -2637,9 +2693,9 @@ private:
 
             // 2d. Optional branch_writes Mixer projection + Write Attention update into 3-stream Wide Residual
             if (req_cvec_on_ && cvec_.apply_target == kCvecTargetBranchWrites &&
-                cvec_.mixer_active(il, req_cvec_scale1_, req_cvec_scale2_)) {
+                cvec_.mixer_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_)) {
                 launch_m5_cvec_apply_branch(*q_, d_attn_out_, il, T, D, cvec_, /*is_ffn=*/false,
-                                            req_cvec_scale1_, req_cvec_scale2_);
+                                            req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_);
             }
             launch_m5_hc_write(*q_, d_streams_, dl.hc_attn_mix, dl.hc_attn_write, d_attn_out_, T, D);
             if (prof) {
@@ -2900,9 +2956,9 @@ private:
                 }
             }
             if (req_cvec_on_ && cvec_.apply_target == kCvecTargetBlockEnd &&
-                cvec_.layer_active(il, req_cvec_scale1_, req_cvec_scale2_)) {
+                cvec_.layer_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_)) {
                 launch_m5_cvec_apply(*q_, d_streams_, il, T, hp.n_stream, D, cvec_,
-                                     req_cvec_scale1_, req_cvec_scale2_);
+                                     req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_);
                 if (prof) {
                     const double now = sync_now_ms();
                     (is_dc ? stage_prof_.dc_cvec_ms : stage_prof_.pf_cvec_ms) += (now - t_st);
@@ -2938,7 +2994,9 @@ private:
                 turn_checkpoint_cvec_matches(cp.cvec_on, cp.cvec_mode, cp.cvec_scale1, cp.cvec_scale2,
                                              req_cvec_on_, cvec_.mode, req_cvec_scale1_, req_cvec_scale2_,
                                              cp.cvec_apply_target, cvec_.apply_target,
-                                             cp.cvec_epoch, cvec_epoch_)) {
+                                             cp.cvec_epoch, cvec_epoch_,
+                                             cp.cvec_scale3, req_cvec_scale3_,
+                                             cp.cvec_scale4, req_cvec_scale4_)) {
                 slot = i; found = true; break;
             }
         }
@@ -2966,6 +3024,8 @@ private:
         cp.cvec_epoch = cvec_epoch_;
         cp.cvec_scale1 = req_cvec_scale1_;
         cp.cvec_scale2 = req_cvec_scale2_;
+        cp.cvec_scale3 = req_cvec_scale3_;
+        cp.cvec_scale4 = req_cvec_scale4_;
 
         cp.dsa_snaps.resize(dsa_kv_.size());
         for (size_t i = 0; i < dsa_kv_.size(); ++i) {
@@ -3076,6 +3136,8 @@ private:
     bool req_cvec_on_ = false;
     float req_cvec_scale1_ = 1.0f;
     float req_cvec_scale2_ = 1.0f;
+    float req_cvec_scale3_ = 1.0f;
+    float req_cvec_scale4_ = 1.0f;
 
     // Scratch device buffers
     float *d_embd_ = nullptr, *d_streams_ = nullptr, *d_cur_ = nullptr, *d_shortcut_ = nullptr;

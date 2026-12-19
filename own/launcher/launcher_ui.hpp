@@ -1718,7 +1718,13 @@ private:
         std::string r2;
         if (cfg_.cvec_use_preset && cvec_preset_.eligible && cvec_preset_.has_default_gguf) {
             if (cvec_preset_.rank >= 2) {
-                r2 = format_cvec_rank2_status(cvec_preset_.scale, cvec_preset_.layer_start,
+                double cur = cvec_preset_.scale;
+                if (cfg_.cvec_scale_explicit || std::fabs(cfg_.cvec_scale - 1.0) > 1e-6) cur = cfg_.cvec_scale;
+                try {
+                    const double v = std::stod(wide_to_utf8(get_ctrl_text(edt_cv_scale_)));
+                    if (std::isfinite(v)) cur = v;
+                } catch (...) {}
+                r2 = format_cvec_rank2_status(cur, cvec_preset_.layer_start,
                                               cvec_preset_.layer_end, cvec_preset_.rank,
                                               cvec_preset_.scale2_ratio);
             }
@@ -1826,7 +1832,8 @@ private:
         const bool custom_enabled = idle && cv_on && !use_simple;
         ::EnableWindow(edt_cv_path_, custom_enabled);
         ::EnableWindow(btn_cv_browse_, custom_enabled);
-        ::EnableWindow(edt_cv_scale_, custom_enabled);
+        // Scale remains directly editable even in simple preset mode so users can try e.g. 1.25 or 1.5 without leaving preset mode.
+        ::EnableWindow(edt_cv_scale_, idle && cv_on);
         ::EnableWindow(cmb_cv_mode_, custom_enabled);
         ::EnableWindow(cmb_cv_dir_, custom_enabled);
 
@@ -3024,14 +3031,18 @@ private:
             set_ctrl_text(target_edit, buf);
             sync_config_from_ui(false);
             if (target_edit == edt_cv_path_) {
-                if (sync_cvec_metadata_to_config(cfg_, fs::path(buf), 0, false)) {
-                    cfg_.cvec_scale_explicit = false;
+                const bool keep_user_scale = cfg_.cvec_scale_explicit || (std::fabs(cfg_.cvec_scale - 1.0) > 1e-6);
+                if (sync_cvec_metadata_to_config(cfg_, fs::path(buf), 0, /*respect_explicit=*/keep_user_scale)) {
                     cfg_.cvec_layers_explicit = false;
-                    ++ui_programmatic_depth_;
-                    set_ctrl_text(edt_cv_scale_, utf8_to_wide(format_double_compact(cfg_.cvec_scale)));
-                    --ui_programmatic_depth_;
-                    append_log_ui(L"[cvec] GGUF 推奨設定を自動反映: scale=" +
+                    if (!keep_user_scale) {
+                        cfg_.cvec_scale_explicit = false;
+                        ++ui_programmatic_depth_;
+                        set_ctrl_text(edt_cv_scale_, utf8_to_wide(format_double_compact(cfg_.cvec_scale)));
+                        --ui_programmatic_depth_;
+                    }
+                    append_log_ui(L"[cvec] GGUF メタデータを反映: scale=" +
                                   utf8_to_wide(format_double_compact(cfg_.cvec_scale)) +
+                                  (keep_user_scale ? L"（入力値を維持）" : L"（推奨値）") +
                                   L", layers=" + std::to_wstring(cfg_.cvec_layer_start) +
                                   L".." + std::to_wstring(cfg_.cvec_layer_end));
                 }
@@ -3646,12 +3657,33 @@ private:
                         break;
                     case IDC_CHK_CV_PRESET:
                         sync_config_from_ui(false);
+                        // When switching from simple preset to custom mode, auto-prefill default GGUF path if empty
+                        // while preserving any scale explicitly typed by the user.
+                        if (!cfg_.cvec_use_preset && cfg_.cvec_path.empty() &&
+                            cvec_preset_.eligible && cvec_preset_.has_default_gguf) {
+                            cfg_.cvec_path = wide_to_utf8(cvec_preset_.default_gguf_path.wstring());
+                            ++ui_programmatic_depth_;
+                            set_ctrl_text(edt_cv_path_, cvec_preset_.default_gguf_path.wstring());
+                            if (!cfg_.cvec_scale_explicit && cvec_preset_.has_recommended_scale &&
+                                std::fabs(cfg_.cvec_scale - 1.0) <= 1e-6) {
+                                cfg_.cvec_scale = cvec_preset_.scale;
+                                set_ctrl_text(edt_cv_scale_, utf8_to_wide(format_double_compact(cfg_.cvec_scale)));
+                            }
+                            --ui_programmatic_depth_;
+                        }
                         update_cvec_preset_display();
                         update_option_enable_state();
                         break;
                     case IDC_EDT_CV_SCALE:
-                        if (code == EN_CHANGE && ui_programmatic_depth_ == 0 && lbl_cv_model_info_) {
-                            apply_cvec_info_label();
+                        if (code == EN_CHANGE && ui_programmatic_depth_ == 0) {
+                            try {
+                                const double v = std::stod(wide_to_utf8(get_ctrl_text(edt_cv_scale_)));
+                                if (std::isfinite(v)) {
+                                    cfg_.cvec_scale = v;
+                                    cfg_.cvec_scale_explicit = true;
+                                }
+                            } catch (...) {}
+                            if (lbl_cv_model_info_) apply_cvec_info_label();
                         }
                         break;
                     case IDC_CHK_FILTER_KW: rerender_log_view(); break;

@@ -502,7 +502,7 @@ class TestServerM5Integration(unittest.TestCase):
 class TestM5ControlVector(unittest.TestCase):
     def test_family_spec(self):
         spec = cv.CVEC_FAMILIES["m5-3072d"]
-        self.assertEqual(spec, {"dim": 3072, "n_layers": 40, "layers": (4, 38)})
+        self.assertEqual(spec, {"dim": 3072, "n_layers": 40, "layers": (1, 39)})
         self.assertIs(cv.cvec_family_spec("m5"), spec)
         self.assertEqual(cv.CVEC_FAMILIES["qwen4-2048d"]["layers"], (4, 36))
         self.assertEqual(cv.CVEC_FAMILIES["deepseek41-5120d"]["dim"], 5120)
@@ -518,7 +518,7 @@ class TestM5ControlVector(unittest.TestCase):
 
     def test_calib_profile(self):
         prof = presets.get_model_calib_profile("m5")
-        self.assertEqual((prof["dim"], prof["n_layers"], prof["default_layers"]), (3072, 40, (4, 38)))
+        self.assertEqual((prof["dim"], prof["n_layers"], prof["default_layers"]), (3072, 40, (1, 39)))
         self.assertEqual(prof["think_tokens"], (m5.THINK_START, m5.THINK_END))
         self.assertEqual(prof["settings_tokens"], (m5.MODEL_SETTINGS_START, m5.MODEL_SETTINGS_END))
         self.assertTrue(prof["dual_mode"])
@@ -539,7 +539,7 @@ class TestM5ControlVector(unittest.TestCase):
         self.assertNotIn('"reasoning_effort"', tok.decode(off))
         self.assertIn('"reasoning_effort": "high"', tok.decode(on))
         self.assertEqual(cc.parse_layer_window("%d:%d" % presets.MODEL_CALIB_PROFILES["m5"]["default_layers"], 40),
-                         (4, 38))
+                         (1, 39))
 
 
 class TestM5ServerDefaultsAndVisionOff(unittest.TestCase):

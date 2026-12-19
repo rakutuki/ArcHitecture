@@ -1267,3 +1267,97 @@ def test_screen_branch_writes_parses_T_wire_tokens_and_selects_best(tmp_path):
     assert all(c["smoke_ok"] for c in rep["candidates"])
     assert best["name"] == "strong"
 
+
+def test_v3_acvi_acvt_256_probe_tokens(tmp_path):
+    acvi_p = tmp_path / "long.acvi"
+    acvt_p = tmp_path / "long.acvt"
+    cc.write_acvi(str(acvi_p), [[1, 2, 3], [4, 5]], 128)
+    r_in = cc.read_acvi(str(acvi_p))
+    assert r_in["max_probe_tokens"] == 128
+    probes = [list(range(128)), list(range(100, 228))]
+    res = [array.array("f", [0.1] * (4 * 8)), array.array("f", [0.2] * (4 * 8))]
+    cc.write_acvt(str(acvt_p), probes, res, 4, 8, 128, cc.ACVT_FLAG_ROLLOUT_TAP | cc.ACVT_FLAG_ROLLOUT_WINDOWED)
+    r_out = cc.read_acvt(str(acvt_p))
+    assert r_out["n_probe_tokens"] == 128
+    assert r_out["flags"] == (cc.ACVT_FLAG_ROLLOUT_TAP | cc.ACVT_FLAG_ROLLOUT_WINDOWED)
+    assert r_out["probe_ids"][0] == probes[0]
+
+
+def test_v3_rank4_gguf_roundtrip_and_orthogonality(tmp_path):
+    D, L = 32, 40
+    # Construct 4 strictly orthonormal axes across L1..39
+    e1 = [1.0 if i == 0 else 0.0 for i in range(D)]
+    e2 = [1.0 if i == 1 else 0.0 for i in range(D)]
+    e3 = [1.0 if i == 2 else 0.0 for i in range(D)]
+    e4 = [1.0 if i == 3 else 0.0 for i in range(D)]
+    d1 = {l: list(e1) for l in range(1, 40)}
+    d2 = {l: list(e2) for l in range(1, 40)}
+    d3 = {l: list(e3) for l in range(1, 40)}
+    d4 = {l: list(e4) for l in range(1, 40)}
+    s_ffn = [0.0] + [1.10] * 39
+    s_mix = [0.0] + [0.95] * 39
+    p = tmp_path / "m5-r4.gguf"
+    cc.write_cvec_gguf(
+        str(p), d1, model_hint="m5-3072d", n_layers=L, layer_start=1, layer_end=39,
+        method=cc.METHOD_V3, preset="over_refusal", recommended_scale=1.0,
+        directions2_by_layer=d2, directions3_by_layer=d3, directions4_by_layer=d4,
+        rank=4, scale2_ratio=0.90, scale3_ratio=0.80, scale4_ratio=0.70,
+        basis_type="cross_layer_svd_v3", apply_target="branch_writes",
+        s_mixer=s_mix, s_ffn=s_ffn,
+    )
+    ins1 = inspect_cvec_gguf_header(str(p))
+    assert ins1["ok"] and ins1["rank"] == 4 and ins1["n_directions"] == 39 and ins1["n_directions4"] == 39
+    assert abs(ins1["scale3_ratio"] - 0.80) < 1e-4 and abs(ins1["scale4_ratio"] - 0.70) < 1e-4
+    ins2 = cc.inspect_rank2_gguf(str(p))
+    assert ins2["ok"] and ins2["rank"] == 4 and ins2["n_directions3"] == 39 and ins2["n_directions4"] == 39
+    assert ins2["apply_target"] == "branch_writes" and len(ins2["s_mixer"]) == 40
+
+
+def test_v3_cross_layer_svd_rank4_and_full_flat_candidates(tmp_path):
+    L, D, N, NA = 16, 48, 12, 8
+    rnd = random.Random(77)
+    # Build 4 orthogonal domain/mode refusal axes embedded in middle core layers
+    basis = []
+    for _ in range(4):
+        v = _rv(rnd, D)
+        for b in basis:
+            c = _dotl(v, b)
+            v = [x - c * y for x, y in zip(v, b)]
+        basis.append(_unit(v))
+    u1, u2, u3, u4 = basis
+
+    def _mk_acvt(mode_on):
+        samples = []
+        for i in range(N):
+            dom = i % 3
+            pos, neg = array.array("f"), array.array("f")
+            for l in range(L):
+                base = _rv(rnd, D)
+                sig = [0.0] * D
+                if 4 <= l <= 12:
+                    if mode_on:
+                        # Thinking mode has strong u2 plus domain-specific u3/u4 components
+                        for d in range(D):
+                            sig[d] = 2.0 * u2[d] + 0.6 * u1[d] + (1.8 * u3[d] if dom == 1 else (1.8 * u4[d] if dom == 2 else 0.0))
+                    else:
+                        for d in range(D):
+                            sig[d] = 2.2 * u1[d] + (1.8 * u3[d] if dom == 1 else (1.8 * u4[d] if dom == 2 else 0.0))
+                pos.extend(b + s + 0.02 * x for b, s, x in zip(base, sig, _rv(rnd, D)))
+                neg.extend(b + 0.02 * x for b, x in zip(base, _rv(rnd, D)))
+            samples += [pos, neg]
+        for _ in range(NA):
+            samples.append(array.array("f", [0.1 * x for _ in range(L) for x in _rv(rnd, D)]))
+        p = tmp_path / ("on.acvt" if mode_on else "off.acvt")
+        cc.write_acvt(str(p), [], samples, L, D, 0, 0)
+        return cc.read_acvt(str(p))
+
+    res = cc.extract_cross_layer_svd_basis(
+        _mk_acvt(False), _mk_acvt(True), [("over_refusal", N)], NA,
+        ortho_k=2, layer_window=(1, L - 1), max_rank=4,
+    )
+    assert res["rank"] >= 3
+    assert res["range"]["L_start"] == 1 and res["range"]["L_end"] == L - 1
+    cands = cc.build_branch_write_candidates(L, res["layers"], 1, L - 1)
+    assert any(c["name"].startswith("full_") and c["s_mixer"][1] >= 0.80 and c["s_mixer"][L - 1] >= 0.80 for c in cands)
+
+

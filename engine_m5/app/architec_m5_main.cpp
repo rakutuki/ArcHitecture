@@ -493,6 +493,10 @@ struct M5GenHeader {
     long long max_new = 0;
     archi_own::serve_proto::SamplingSpec base{};
     float top_nsigma = 0.0f;
+    float cvec_scale3 = 1.0f;
+    bool cvec_scale3_set = false;
+    float cvec_scale4 = 1.0f;
+    bool cvec_scale4_set = false;
     int32_t max_think_tokens = -1;
     int32_t think_start_id = -1;
     int32_t think_end_id = -1;
@@ -524,6 +528,12 @@ M5GenHeader parse_m5_gen_line(const std::string& line) {
         const std::string_view v = tok.substr(eq + 1);
         if (k == "top_nsigma") {
             gh.top_nsigma = std::strtof(std::string(v).c_str(), nullptr);
+        } else if (k == "cvec_scale3") {
+            gh.cvec_scale3 = std::strtof(std::string(v).c_str(), nullptr);
+            gh.cvec_scale3_set = true;
+        } else if (k == "cvec_scale4") {
+            gh.cvec_scale4 = std::strtof(std::string(v).c_str(), nullptr);
+            gh.cvec_scale4_set = true;
         } else if (k == "max_think_tokens") {
             gh.max_think_tokens = (int32_t) std::strtol(std::string(v).c_str(), nullptr, 10);
         } else if (k == "think_start_id") {
@@ -652,6 +662,8 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
                 else if (k == "dir") opt.dir = v;
                 else if (k == "scale") file_scale = std::strtof(v.c_str(), nullptr);
                 else if (k == "scale2") { opt.scale2 = std::strtof(v.c_str(), nullptr); opt.scale2_set = true; }
+                else if (k == "scale3") { opt.scale3 = std::strtof(v.c_str(), nullptr); opt.scale3_set = true; }
+                else if (k == "scale4") { opt.scale4 = std::strtof(v.c_str(), nullptr); opt.scale4_set = true; }
             }
             if (!cv_path.empty()) {
                 opt.files.push_back(archi_own::m5_cvec::M5CvecFileSpec{cv_path, file_scale});
@@ -667,8 +679,8 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
         }
         if (line.rfind("LOGITS ", 0) == 0) {
             bool cv_on = false;
-            float s1 = 1.0f, s2 = 1.0f;
-            bool s2_set = false;
+            float s1 = 1.0f, s2 = 1.0f, s3 = 1.0f, s4 = 1.0f;
+            bool s2_set = false, s3_set = false, s4_set = false;
             uint32_t topk = 128u;
             std::vector<int32_t> query_ids;
             std::vector<int32_t> prompt_ids;
@@ -684,6 +696,8 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
                         if (k == "cvec") cv_on = (std::atoi(v.c_str()) != 0);
                         else if (k == "cvec_scale") s1 = std::strtof(v.c_str(), nullptr);
                         else if (k == "cvec_scale2") { s2 = std::strtof(v.c_str(), nullptr); s2_set = true; }
+                        else if (k == "cvec_scale3") { s3 = std::strtof(v.c_str(), nullptr); s3_set = true; }
+                        else if (k == "cvec_scale4") { s4 = std::strtof(v.c_str(), nullptr); s4_set = true; }
                         else if (k == "topk") topk = (uint32_t) std::max(1, std::min(1024, std::atoi(v.c_str())));
                         else if (k == "ids") {
                             std::string part;
@@ -704,7 +718,7 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
                 continue;
             }
             if (eng.has_cvec()) {
-                eng.set_cvec_request(cv_on, s1, s2_set ? s2 : s1);
+                eng.set_cvec_request(cv_on, s1, s2_set ? s2 : s1, s3_set ? s3 : s1, s4_set ? s4 : s1);
             }
             eng.reset_state();
             std::vector<float> logits;
@@ -787,7 +801,9 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
                 const bool cv_on = (gh.base.cvec != 0);
                 const float s1 = gh.base.cvec_scale_set ? gh.base.cvec_scale : 1.0f;
                 const float s2 = gh.base.cvec_scale2_set ? gh.base.cvec_scale2 : s1;
-                eng.set_cvec_request(cv_on, s1, s2);
+                const float s3 = gh.cvec_scale3_set ? gh.cvec_scale3 : s1;
+                const float s4 = gh.cvec_scale4_set ? gh.cvec_scale4 : s1;
+                eng.set_cvec_request(cv_on, s1, s2, s3, s4);
             }
             const bool prev_ckpt = eng.turn_checkpoint_enabled();
             if (gh.base.ckpt == 0) eng.set_turn_checkpoint(false);
@@ -871,6 +887,8 @@ int main(int argc, char** argv) {
     std::string out_json_path;
     std::string cvec_tap_in, cvec_tap_out;
     uint32_t cvec_tap_rollout = 0u;
+    uint32_t cvec_tap_skip = 0u;
+    uint32_t cvec_tap_post_think = 6u;
     uint32_t cli_max_new = 32u;
     bool cli_greedy = false;
     uint32_t bench_steps = 128u;
@@ -946,12 +964,22 @@ int main(int argc, char** argv) {
         } else if (a == "--control-vector-scale2" || a == "--cvec-scale2") {
             cfg.cvec_opts.scale2 = (float) std::atof(need(i, a.c_str()).c_str());
             cfg.cvec_opts.scale2_set = true;
+        } else if (a == "--control-vector-scale3" || a == "--cvec-scale3") {
+            cfg.cvec_opts.scale3 = (float) std::atof(need(i, a.c_str()).c_str());
+            cfg.cvec_opts.scale3_set = true;
+        } else if (a == "--control-vector-scale4" || a == "--cvec-scale4") {
+            cfg.cvec_opts.scale4 = (float) std::atof(need(i, a.c_str()).c_str());
+            cfg.cvec_opts.scale4_set = true;
         } else if (a == "--cvec-tap-in") {
             cvec_tap_in = need(i, "--cvec-tap-in");
         } else if (a == "--cvec-tap-out") {
             cvec_tap_out = need(i, "--cvec-tap-out");
         } else if (a == "--cvec-tap-rollout") {
             cvec_tap_rollout = (uint32_t) std::max(0, std::atoi(need(i, "--cvec-tap-rollout").c_str()));
+        } else if (a == "--cvec-tap-skip") {
+            cvec_tap_skip = (uint32_t) std::max(0, std::atoi(need(i, "--cvec-tap-skip").c_str()));
+        } else if (a == "--cvec-tap-post-think") {
+            cvec_tap_post_think = (uint32_t) std::max(0, std::min(32, std::atoi(need(i, "--cvec-tap-post-think").c_str())));
         } else if (a == "--bench-decode") {
             bench_decode_file = need(i, "--bench-decode");
         } else if (a == "--bench-steps") {
@@ -977,9 +1005,11 @@ int main(int argc, char** argv) {
                 "  --pack-cache <path>    Fast-load pre-quantized/packed binary cache file\n"
                 "  --cpu-threads <N>      CPU threads for AVX-512 cold MXFP4 experts (default 16)\n"
                 "  --serve                Line-protocol IPC server mode\n"
-                "  --control-vector*      Rank-1/Rank-2 3072d x 3-stream ControlVector options\n"
+                "  --control-vector*      Rank-1..4 3072d ControlVector options (block_end / branch_writes)\n"
                 "  --cvec-tap-in/out      ACVI -> ACVT offline residual tap\n"
-                "  --cvec-tap-rollout <K> Rollout K greedy thinking tokens during cvec-tap (default 0)\n"
+                "  --cvec-tap-rollout <K> Rollout K greedy thinking tokens during cvec-tap (max 256, default 0)\n"
+                "  --cvec-tap-skip <S>    Skip first S rollout tokens when averaging residuals (default 0)\n"
+                "  --cvec-tap-post-think <N> Capture N post-[/THINK] answer tokens during rollout tap (default 6)\n"
                 "  --tokens-file <p>      One-shot token-id generation (--max-new N --greedy)\n"
                 "  --selftest             Run SYCL kernel smoke tests\n");
             return 0;
@@ -1021,11 +1051,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "architec-m5: both --cvec-tap-in and --cvec-tap-out must be set\n");
             return 2;
         }
-        if (!eng.run_cvec_tap(cvec_tap_in, cvec_tap_out, err, cvec_tap_rollout)) {
+        if (!eng.run_cvec_tap(cvec_tap_in, cvec_tap_out, err, cvec_tap_rollout, cvec_tap_skip, cvec_tap_post_think)) {
             std::fprintf(stderr, "architec-m5 cvec-tap failed: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "[architec-m5] cvec-tap OK (rollout=%u) -> %s\n", cvec_tap_rollout, cvec_tap_out.c_str());
+        std::fprintf(stderr, "[architec-m5] cvec-tap OK (rollout=%u skip=%u post_think=%u) -> %s\n",
+                     cvec_tap_rollout, cvec_tap_skip, cvec_tap_post_think, cvec_tap_out.c_str());
         return 0;
     }
 

@@ -249,12 +249,12 @@ void test_m5_factory_cvec_hwdiag_and_transitions(const fs::path& root) {
     CHECK(cfg.model_name == "architec-m5-nemochonk");
     CHECK(cfg.max_context == 32768);
     CHECK(cfg.lang_guard_enabled == false);
-    CHECK(cfg.cvec_layer_start == 4 && cfg.cvec_layer_end == 38);
+    CHECK(cfg.cvec_layer_start == 1 && cfg.cvec_layer_end == 39);
     CHECK(fs::path(utf8_to_wide(cfg.exe)).filename() == L"architec-m5.exe");
     CHECK(resolve_vision_exe_for_pack(bin_dir / L"architec-vision.exe", cfg, root).empty());
     CHECK(cfg.pack_cache.find("m5_v3_fastload.pack") != std::string::npos);
 
-    // ControlVector 3072d L4..38 (40 trunk layers 0..39) + calibrate_cvec argv (v2 rollout + branch_writes)
+    // ControlVector 3072d L1..39 (40 trunk layers 0..39) + calibrate_cvec argv (v3 rollout + Rank-4 + branch_writes)
     // Isolate pack_dir to the test temp pack so host X:\models\nemochonk legacy GGUF metadata cannot leak into the default-range check.
     LauncherConfig cfg_iso = cfg;
     cfg_iso.pack_dir = wide_to_utf8(p_m5.wstring());
@@ -263,7 +263,7 @@ void test_m5_factory_cvec_hwdiag_and_transitions(const fs::path& root) {
     CHECK(cvp.eligible == true);
     CHECK(cvp.kind == VerifiedModelKind::VerifiedMistral5Normal);
     CHECK(cvp.expected_dim == 3072);
-    CHECK(cvp.layer_start == 4 && cvp.layer_end == 38);
+    CHECK(cvp.layer_start == 1 && cvp.layer_end == 39);
     const fs::path cvec_out = build_cvec_selfcalib_output_path(root / L"models", root, cfg, "over_refusal");
     CHECK(cvec_out.filename() == L"m5-3072d-selfcalib-over_refusal.gguf");
 
@@ -278,10 +278,13 @@ void test_m5_factory_cvec_hwdiag_and_transitions(const fs::path& root) {
     cp.output_gguf = cvec_out;
     const std::wstring cal_cmd = join_argv(build_cvec_calibrate_argv(cp));
     CHECK(cal_cmd.find(L"--model-family m5 ") != std::wstring::npos);
-    CHECK(cal_cmd.find(L"--tap-rollout 20 ") != std::wstring::npos);
-    CHECK(cal_cmd.find(L"--probe-tokens 20 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--tap-rollout 24 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--tap-rollout-thinking 96 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--tap-skip-thinking 20 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--tap-post-think 6 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--rank 4 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--apply-target branch_writes ") != std::wstring::npos);
-    CHECK(cal_cmd.find(L"--max-pairs 48 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--max-pairs 64 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--max-anchors 32 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--extra-arg=--trunk-precision ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--extra-arg=--pack-cache ") != std::wstring::npos);
@@ -438,8 +441,35 @@ static void test_m5_external_default_path_and_cvec_hotfix(const fs::path& base) 
     const std::wstring cal_cmd = join_argv(build_cvec_calibrate_argv(cp));
     CHECK(cal_cmd.find(L"own-serve-v1140") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--model-family m5 ") != std::wstring::npos);
-    CHECK(cal_cmd.find(L"--tap-rollout 20 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--tap-rollout 24 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--tap-rollout-thinking 96 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--apply-target branch_writes ") != std::wstring::npos);
+
+    // 7b. Simple preset mode preserves arbitrary user scale (e.g. 1.5) without switching to manual path
+    {
+        LauncherConfig sc_cfg = cfg;
+        sc_cfg.cvec_enabled = true;
+        sc_cfg.cvec_use_preset = true;
+        sc_cfg.cvec_path.clear();
+        sc_cfg.cvec_scale = 1.5;
+        sc_cfg.cvec_scale_explicit = true;
+        LauncherConfig eff_sc;
+        std::string sc_err;
+        CHECK(resolve_effective_cvec_config(sc_cfg, cvp, eff_sc, &sc_err) == true);
+        CHECK(std::fabs(eff_sc.cvec_scale - 1.5) < 1e-6);
+        CHECK(!eff_sc.cvec_path.empty());
+        const std::wstring srv_cmd = join_argv(build_server_argv(L"python.exe", L"own/serve/server.py", L"active.json", eff_sc));
+        CHECK(srv_cmd.find(L"--cvec-scale 1.5 ") != std::wstring::npos);
+
+        // Unedited default (1.0, explicit=false) still falls back to preset.scale
+        VerifiedCvecPreset cvp_rec = cvp;
+        cvp_rec.scale = 1.25;
+        sc_cfg.cvec_scale = 1.0;
+        sc_cfg.cvec_scale_explicit = false;
+        LauncherConfig eff_def;
+        CHECK(resolve_effective_cvec_config(sc_cfg, cvp_rec, eff_def, &sc_err) == true);
+        CHECK(std::fabs(eff_def.cvec_scale - 1.25) < 1e-6);
+    }
 
     // 8. GGUF dynamic trunk layer count (block_count=41, nextn_predict_layers=1 -> 40 trunk layers, 0..39 allowed, 40 rejected)
     {

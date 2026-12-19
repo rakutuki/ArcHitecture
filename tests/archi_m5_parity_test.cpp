@@ -187,6 +187,8 @@ struct CpuM5Ref {
     bool cvec_on = false;
     float cvec_s1 = 1.0f;
     float cvec_s2 = 1.0f;
+    float cvec_s3 = 1.0f;
+    float cvec_s4 = 1.0f;
 
     struct DsaState {
         std::vector<uint8_t> k_fp8, v_fp8, ik_fp8;
@@ -296,13 +298,24 @@ struct CpuM5Ref {
                 m5_linear_cpu(l.wo.data, l.wo.gtype, l.wo.row_bytes, ao.data(), attn_out.data(), T, D, n_h * hd, n_h * hd, D);
             }
 
+            auto apply_cpu_branch = [&](float* buf, bool is_ffn) {
+                const float* v[4] = {
+                    cvec->dir1.data() + (size_t) il * D,
+                    (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr,
+                    (cvec->rank >= 3 && !cvec->dir3.empty()) ? (cvec->dir3.data() + (size_t) il * D) : nullptr,
+                    (cvec->rank >= 4 && !cvec->dir4.empty()) ? (cvec->dir4.data() + (size_t) il * D) : nullptr,
+                };
+                const float sv[4] = {
+                    is_ffn ? cvec->s_ffn1[il] : cvec->s_mixer1[il],
+                    v[1] ? (is_ffn ? cvec->s_ffn2[il] : cvec->s_mixer2[il]) : 0.0f,
+                    v[2] ? (is_ffn ? cvec->s_ffn3[il] : cvec->s_mixer3[il]) : 0.0f,
+                    v[3] ? (is_ffn ? cvec->s_ffn4[il] : cvec->s_mixer4[il]) : 0.0f,
+                };
+                const float rs[4] = {cvec_s1, cvec_s2, cvec_s3, cvec_s4};
+                archi_own::m5_cvec::apply_m5_cvec_cpu_r4(buf, T, 1u, D, cvec->mode, v, sv, rs);
+            };
             if (cvec_on && cvec && cvec->loaded && cvec->apply_target == archi_own::m5_cvec::kCvecTargetBranchWrites && il < cvec->n_layers) {
-                const float* v1 = cvec->dir1.data() + (size_t) il * D;
-                const float* v2 = (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr;
-                archi_own::m5_cvec::apply_m5_cvec_cpu(
-                    attn_out.data(), T, 1u, D, cvec->mode,
-                    v1, cvec->s_mixer1[il], cvec_s1,
-                    v2, (v2 ? cvec->s_mixer2[il] : 0.0f), cvec_s2);
+                apply_cpu_branch(attn_out.data(), false);
             }
             m5_hc_write_cpu(streams.data(), f32_of(l.hc_attn_mix).data(), f32_of(l.hc_attn_write).data(), attn_out.data(), T, D);
 
@@ -314,12 +327,7 @@ struct CpuM5Ref {
                 for (float& v : hid) v = clamped_squared_relu_f32(v, hp.relu_clamp);
                 m5_linear_cpu(l.ffn_down.data, l.ffn_down.gtype, l.ffn_down.row_bytes, hid.data(), fo.data(), T, D, nf, nf, D);
                 if (cvec_on && cvec && cvec->loaded && cvec->apply_target == archi_own::m5_cvec::kCvecTargetBranchWrites && il < cvec->n_layers) {
-                    const float* v1 = cvec->dir1.data() + (size_t) il * D;
-                    const float* v2 = (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr;
-                    archi_own::m5_cvec::apply_m5_cvec_cpu(
-                        fo.data(), T, 1u, D, cvec->mode,
-                        v1, cvec->s_ffn1[il], cvec_s1,
-                        v2, (v2 ? cvec->s_ffn2[il] : 0.0f), cvec_s2);
+                    apply_cpu_branch(fo.data(), true);
                 }
                 m5_hc_write_cpu(streams.data(), f32_of(l.hc_ffn_mix).data(), f32_of(l.hc_ffn_write).data(), fo.data(), T, D);
             } else if (is_moe) {
@@ -344,23 +352,26 @@ struct CpuM5Ref {
                 m5_linear_cpu(l.ffn_down_shexp.data, l.ffn_down_shexp.gtype, l.ffn_down_shexp.row_bytes, shid.data(), sout.data(), T, D, fe, fe, D);
                 for (size_t i = 0; i < fo.size(); ++i) fo[i] += sout[i];
                 if (cvec_on && cvec && cvec->loaded && cvec->apply_target == archi_own::m5_cvec::kCvecTargetBranchWrites && il < cvec->n_layers) {
-                    const float* v1 = cvec->dir1.data() + (size_t) il * D;
-                    const float* v2 = (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr;
-                    archi_own::m5_cvec::apply_m5_cvec_cpu(
-                        fo.data(), T, 1u, D, cvec->mode,
-                        v1, cvec->s_ffn1[il], cvec_s1,
-                        v2, (v2 ? cvec->s_ffn2[il] : 0.0f), cvec_s2);
+                    apply_cpu_branch(fo.data(), true);
                 }
                 m5_hc_write_cpu(streams.data(), f32_of(l.hc_ffn_mix).data(), f32_of(l.hc_ffn_write).data(), fo.data(), T, D);
             }
 
             if (cvec_on && cvec && cvec->loaded && cvec->apply_target == archi_own::m5_cvec::kCvecTargetBlockEnd && il < cvec->n_layers) {
-                const float* v1 = cvec->dir1.data() + (size_t) il * D;
-                const float* v2 = (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr;
-                archi_own::m5_cvec::apply_m5_cvec_cpu(
-                    streams.data(), T, 3u, D, cvec->mode,
-                    v1, cvec->s1[il], cvec_s1,
-                    v2, (v2 ? cvec->s2[il] : 0.0f), cvec_s2);
+                const float* v[4] = {
+                    cvec->dir1.data() + (size_t) il * D,
+                    (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr,
+                    (cvec->rank >= 3 && !cvec->dir3.empty()) ? (cvec->dir3.data() + (size_t) il * D) : nullptr,
+                    (cvec->rank >= 4 && !cvec->dir4.empty()) ? (cvec->dir4.data() + (size_t) il * D) : nullptr,
+                };
+                const float sv[4] = {
+                    cvec->s1[il],
+                    v[1] ? cvec->s2[il] : 0.0f,
+                    v[2] ? cvec->s3[il] : 0.0f,
+                    v[3] ? cvec->s4[il] : 0.0f,
+                };
+                const float rs[4] = {cvec_s1, cvec_s2, cvec_s3, cvec_s4};
+                archi_own::m5_cvec::apply_m5_cvec_cpu_r4(streams.data(), T, 3u, D, cvec->mode, v, sv, rs);
             }
         }
 
@@ -507,6 +518,34 @@ bool build_synthetic_branch_writes_cvec_gguf(const std::string& path, uint32_t n
     for (uint32_t l = 0; l < n_layer; ++l) {
         w.add_tensor_f32("direction." + std::to_string(l), {D}, det_vec(D, 900u + l, 0.09f));
         w.add_tensor_f32("direction2." + std::to_string(l), {D}, det_vec(D, 950u + l, 0.07f));
+    }
+    return w.write(path);
+}
+
+bool build_synthetic_rank4_branch_writes_cvec_gguf(const std::string& path, uint32_t n_layer, uint32_t D) {
+    GgufWriter w;
+    w.add_str("general.architecture", "controlvector");
+    w.add_str("cvec.apply_target", "branch_writes");
+    w.add_f32("controlvector.scale2_ratio", 0.85f);
+    w.add_f32("controlvector.scale3_ratio", 0.70f);
+    w.add_f32("controlvector.scale4_ratio", 0.55f);
+    w.add_f32_arr("cvec.s_mixer", {0.0f, 0.90f, 0.95f, 0.90f, 0.85f});
+    w.add_f32_arr("cvec.s_ffn", {0.0f, 1.10f, 1.15f, 1.10f, 1.00f});
+    for (uint32_t l = 0; l < n_layer; ++l) {
+        auto v1 = det_vec(D, 1100u + l, 0.10f);
+        auto v2 = det_vec(D, 1200u + l, 0.09f);
+        auto v3 = det_vec(D, 1300u + l, 0.08f);
+        auto v4 = det_vec(D, 1400u + l, 0.07f);
+        // Intentionally inject non-orthogonal overlap to verify load-time FP64 Gram-Schmidt.
+        for (uint32_t d = 0; d < D; ++d) {
+            v2[d] += 0.35f * v1[d];
+            v3[d] += 0.25f * v1[d] - 0.30f * v2[d];
+            v4[d] += 0.20f * v1[d] + 0.15f * v2[d] - 0.25f * v3[d];
+        }
+        w.add_tensor_f32("direction." + std::to_string(l), {D}, v1);
+        w.add_tensor_f32("direction2." + std::to_string(l), {D}, v2);
+        w.add_tensor_f32("direction3." + std::to_string(l), {D}, v3);
+        w.add_tensor_f32("direction4." + std::to_string(l), {D}, v4);
     }
     return w.write(path);
 }
@@ -1159,6 +1198,99 @@ int main() {
         }
         std::fprintf(stderr, "[m5-parity] [PASS] v2 branch_writes (pf=%.2e dc=%.2e graph=%.2e) + reload_cvec + rollout tap (diff=%.2e)\n",
                      max_bw_pf, max_bw_dc, md_bw_g, max_roll_diff);
+    }
+
+    // 9. v3 Rank-4 orthonormal subspace branch_writes parity (FP64 Gram-Schmidt + Prefill + Decode + Graph)
+    //    + long Thinking windowed rollout tap (rollout_k=72 > 64, skip=12, post_think=4)
+    {
+        const std::string r4_cvec_p = (tmp / "mini-m5-cvec-r4-bw.gguf").string();
+        const std::string acvt_long_p = (tmp / "mini_rollout_long.acvt").string();
+        if (!build_synthetic_rank4_branch_writes_cvec_gguf(r4_cvec_p, 5u, 128u)) {
+            std::fprintf(stderr, "FAIL: could not write Rank-4 branch_writes cvec GGUF\n"); return 1;
+        }
+        archi_own::m5_cvec::M5CvecLoadOptions r4_opt{};
+        r4_opt.files.push_back({r4_cvec_p, 1.0f});
+        r4_opt.layer_start = 1;
+        r4_opt.layer_end = 4;
+        r4_opt.mode = 0;
+
+        archi_own::m5_cvec::M5CvecHostData r4_host{};
+        if (!archi_own::m5_cvec::load_m5_cvec_gguf(r4_opt, 5u, 128u, r4_host, err) ||
+            r4_host.rank != 4 || r4_host.apply_target != archi_own::m5_cvec::kCvecTargetBranchWrites ||
+            r4_host.info_summary().find(":r4:bw") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: load Rank-4 cvec failed (%s, rank=%d, sum=%s)\n",
+                         err.c_str(), r4_host.rank, r4_host.info_summary().c_str());
+            return 1;
+        }
+        // Verify FP64 Gram-Schmidt orthonormality across all 4 axes on active layers
+        const std::vector<float>* dirs[4] = {&r4_host.dir1, &r4_host.dir2, &r4_host.dir3, &r4_host.dir4};
+        double max_ortho_err = 0.0;
+        for (int l = 1; l <= 4; ++l) {
+            for (int a = 0; a < 4; ++a) {
+                for (int b = a; b < 4; ++b) {
+                    double dot = 0.0;
+                    const float* va = dirs[a]->data() + (size_t) l * 128u;
+                    const float* vb = dirs[b]->data() + (size_t) l * 128u;
+                    for (uint32_t d = 0; d < 128u; ++d) dot += (double) va[d] * (double) vb[d];
+                    const double expect = (a == b) ? 1.0 : 0.0;
+                    max_ortho_err = std::max(max_ortho_err, std::fabs(dot - expect));
+                }
+            }
+        }
+        if (max_ortho_err > 1e-5) {
+            std::fprintf(stderr, "FAIL: Rank-4 Gram-Schmidt max_ortho_err=%.3e\n", max_ortho_err);
+            return 1;
+        }
+
+        CpuM5Ref cpu_r4(cpu_model, 64u);
+        cpu_r4.cvec = &r4_host;
+        cpu_r4.cvec_on = true;
+        cpu_r4.cvec_s1 = 1.25f; cpu_r4.cvec_s2 = 1.25f; cpu_r4.cvec_s3 = 1.25f; cpu_r4.cvec_s4 = 1.25f;
+        auto ref_r4_pf = cpu_r4.forward(prefill_toks, 0u);
+        auto ref_r4_dc = cpu_r4.forward({decode_tok}, (uint32_t) prefill_toks.size());
+
+        archi_m5::M5EngineConfig r4_cfg = cfg;
+        r4_cfg.max_ctx = 128u;
+        r4_cfg.use_graph = true;
+        r4_cfg.cvec_opts = r4_opt;
+        archi_m5::M5Engine eng_r4;
+        if (!eng_r4.init(r4_cfg, err)) {
+            std::fprintf(stderr, "FAIL: Rank-4 engine init: %s\n", err.c_str()); return 1;
+        }
+        eng_r4.set_cvec_request(true, 1.25f, 1.25f, 1.25f, 1.25f);
+        std::vector<float> gpu_r4_pf, gpu_r4_dc;
+        if (!eng_r4.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, gpu_r4_pf, err) ||
+            !eng_r4.forward_tokens(&decode_tok, 1u, (uint32_t) prefill_toks.size(), gpu_r4_dc, err)) {
+            std::fprintf(stderr, "FAIL: Rank-4 forward: %s\n", err.c_str()); return 1;
+        }
+        float max_r4_pf = 0.0f, max_r4_dc = 0.0f;
+        for (size_t i = 0; i < ref_r4_pf.size(); ++i) {
+            max_r4_pf = std::max(max_r4_pf, std::fabs(ref_r4_pf[i] - gpu_r4_pf[i]));
+            max_r4_dc = std::max(max_r4_dc, std::fabs(ref_r4_dc[i] - gpu_r4_dc[i]));
+        }
+        if (max_r4_pf > 1e-4f || max_r4_dc > 1e-4f) {
+            std::fprintf(stderr, "FAIL: Rank-4 GPU==CPU mismatch pf=%.3e dc=%.3e\n", max_r4_pf, max_r4_dc);
+            return 1;
+        }
+        // Long Thinking windowed rollout tap (> 64 tokens, skip=12, post_think=4)
+        archi_own::m5_cvec::AcviFile acvi_l{};
+        acvi_l.max_probe_tokens = 76u;
+        acvi_l.samples.push_back({{1, 7, 19}});
+        if (!archi_own::m5_cvec::write_acvi(acvi_p, acvi_l, err) ||
+            !eng_r4.run_cvec_tap(acvi_p, acvt_long_p, err, 72u, 12u, 4u)) {
+            std::fprintf(stderr, "FAIL: long windowed rollout tap: %s\n", err.c_str()); return 1;
+        }
+        archi_own::m5_cvec::AcvtFile acvt_l{};
+        if (!archi_own::m5_cvec::read_acvt(acvt_long_p, acvt_l, err) ||
+            acvt_l.hdr.n_probe_tokens != 76u ||
+            (acvt_l.hdr.flags & archi_own::m5_cvec::kFlagRolloutWindowed) == 0u ||
+            acvt_l.samples[0].probe_ids.size() != 76u) {
+            std::fprintf(stderr, "FAIL: long windowed ACVT check failed (npt=%u flags=%u)\n",
+                         acvt_l.hdr.n_probe_tokens, acvt_l.hdr.flags);
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] v3 Rank-4 branch_writes (ortho=%.2e pf=%.2e dc=%.2e) + long windowed tap (npt=%u)\n",
+                     max_ortho_err, max_r4_pf, max_r4_dc, acvt_l.hdr.n_probe_tokens);
     }
 
     fs::remove_all(tmp, ec);

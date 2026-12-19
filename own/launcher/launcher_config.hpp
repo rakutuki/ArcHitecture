@@ -812,8 +812,9 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     cv.set("mode", JsonValue::make_string(normalize_cvec_mode(cfg.cvec_mode)));
     cv.set("dir", JsonValue::make_string(normalize_cvec_dir(cfg.cvec_dir)));
     JsonValue layers = JsonValue::make_array();
-    const int def_end = is_m5_cfg ? 38 : (is_ds4_cfg ? 36 : 44);
-    layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_start >= 0 ? cfg.cvec_layer_start : 4));
+    const int def_start = is_m5_cfg ? 1 : 4;
+    const int def_end = is_m5_cfg ? 39 : (is_ds4_cfg ? 36 : 44);
+    layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_start >= 0 ? cfg.cvec_layer_start : def_start));
     layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_end >= cfg.cvec_layer_start ? cfg.cvec_layer_end : def_end));
     cv.set("layers", std::move(layers));
     cv.set("default_scale", JsonValue::make_double(std::isfinite(cfg.cvec_scale) ? cfg.cvec_scale : 1.0));
@@ -956,6 +957,10 @@ inline std::vector<std::wstring> build_server_argv(
     } else if (cfg.cvec_enabled && cfg.cvec_use_preset) {
         argv.push_back(L"--cvec-preset");
         argv.push_back(L"auto");
+        if (cfg.cvec_scale_explicit || (std::isfinite(cfg.cvec_scale) && std::fabs(cfg.cvec_scale - 1.0) > 1e-6)) {
+            argv.push_back(L"--cvec-scale");
+            argv.push_back(utf8_to_wide(format_double_compact(cfg.cvec_scale)));
+        }
     }
     if (cfg.has_default_temperature && std::isfinite(cfg.default_temperature) &&
         cfg.default_temperature >= 0.0 && cfg.default_temperature <= 2.0) {
@@ -2011,7 +2016,7 @@ struct ModelCvecExpectation {
 inline ModelCvecExpectation expected_cvec_for_pack(ModelPackKind kind) {
     switch (kind) {
         case ModelPackKind::Mistral5_Nano:
-            return {3072, 40, 4, 38};
+            return {3072, 40, 1, 39};
         case ModelPackKind::DeepSeek41_748B:
             return {5120, 40, 4, 36};
         case ModelPackKind::Qwen4_35B:
@@ -2147,14 +2152,20 @@ struct CvecGgufInspectResult {
     int meta_layer_end = -1;
     std::string preset;
     std::string method;
-    // Rank-2 (dual-mode) extension. Rank-1 files keep the defaults below.
+    // Rank-2..4 (dual-mode / multi-axis subspace) extension. Rank-1 files keep the defaults below.
     int n_directions2 = 0;
+    int n_directions3 = 0;
+    int n_directions4 = 0;
     int rank = 1;
     int meta_rank = 1;
     bool has_recommended_scale2 = false;
     double recommended_scale2 = 0.0;
     bool has_scale2_ratio = false;
     double scale2_ratio = 1.0;
+    bool has_scale3_ratio = false;
+    double scale3_ratio = 1.0;
+    bool has_scale4_ratio = false;
+    double scale4_ratio = 1.0;
     std::string basis_type;
     std::string apply_target;
 };
@@ -2327,7 +2338,7 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                 res.error = "controlvector.rank の読取に失敗しました";
                 return res;
             }
-            if (rv == 1 || rv == 2) res.meta_rank = rv;
+            if (rv >= 1 && rv <= 4) res.meta_rank = rv;
         } else if (key == "controlvector.recommended_scale2" && (vtype == 6 || vtype == 12)) {
             double sc = 0.0;
             bool ok_sc = (vtype == 6) ? rd_f32(sc) : rd_f64(sc);
@@ -2339,16 +2350,26 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                 res.has_recommended_scale2 = true;
                 res.recommended_scale2 = std::round(sc * 1000000.0) / 1000000.0;
             }
-        } else if (key == "controlvector.scale2_ratio" && (vtype == 6 || vtype == 12)) {
+        } else if ((key == "controlvector.scale2_ratio" || key == "controlvector.scale3_ratio" ||
+                    key == "controlvector.scale4_ratio") && (vtype == 6 || vtype == 12)) {
             double r = 0.0;
             bool ok_r = (vtype == 6) ? rd_f32(r) : rd_f64(r);
             if (!ok_r) {
-                res.error = "controlvector.scale2_ratio の読取に失敗しました";
+                res.error = key + " の読取に失敗しました";
                 return res;
             }
             if (std::isfinite(r) && r >= -10.0 && r <= 10.0) {
-                res.has_scale2_ratio = true;
-                res.scale2_ratio = std::round(r * 1000000.0) / 1000000.0;
+                const double rv = std::round(r * 1000000.0) / 1000000.0;
+                if (key == "controlvector.scale2_ratio") {
+                    res.has_scale2_ratio = true;
+                    res.scale2_ratio = rv;
+                } else if (key == "controlvector.scale3_ratio") {
+                    res.has_scale3_ratio = true;
+                    res.scale3_ratio = rv;
+                } else {
+                    res.has_scale4_ratio = true;
+                    res.scale4_ratio = rv;
+                }
             }
         } else if (key == "controlvector.basis_type" && vtype == 8) {
             if (!rd_str(res.basis_type)) {
@@ -2405,16 +2426,21 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
         }
         static constexpr std::string_view kPrefix = "direction.";
         static constexpr std::string_view kPrefix2 = "direction2.";
-        const bool is_d1 = name.compare(0, kPrefix.size(), kPrefix) == 0;
-        const bool is_d2 = !is_d1 && name.compare(0, kPrefix2.size(), kPrefix2) == 0;
-        if (is_d1 || is_d2) {
-            const size_t plen = is_d1 ? kPrefix.size() : kPrefix2.size();
+        static constexpr std::string_view kPrefix3 = "direction3.";
+        static constexpr std::string_view kPrefix4 = "direction4.";
+        int axis_idx = 0;
+        size_t plen = 0;
+        const char* lbl = "direction";
+        if (name.compare(0, kPrefix.size(), kPrefix) == 0) { axis_idx = 1; plen = kPrefix.size(); lbl = "direction"; }
+        else if (name.compare(0, kPrefix2.size(), kPrefix2) == 0) { axis_idx = 2; plen = kPrefix2.size(); lbl = "direction2"; }
+        else if (name.compare(0, kPrefix3.size(), kPrefix3) == 0) { axis_idx = 3; plen = kPrefix3.size(); lbl = "direction3"; }
+        else if (name.compare(0, kPrefix4.size(), kPrefix4) == 0) { axis_idx = 4; plen = kPrefix4.size(); lbl = "direction4"; }
+        if (axis_idx > 0) {
             const std::string_view suf(name.data() + plen, name.size() - plen);
             if (suf.empty()) {
                 res.error = "不正なテンソル名です: " + name;
                 return res;
             }
-            const char* lbl = is_d1 ? "direction" : "direction2";
             int layer = 0;
             for (char ch : suf) {
                 if (ch < '0' || ch > '9') {
@@ -2438,12 +2464,16 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                             " vs " + std::to_string(ne[0]) + " in " + name + ")";
                 return res;
             }
-            if (is_d1) {
+            if (axis_idx == 1) {
                 if (res.n_directions == 0 || layer < res.min_layer) res.min_layer = layer;
                 if (res.n_directions == 0 || layer > res.max_layer) res.max_layer = layer;
                 ++res.n_directions;
-            } else {
+            } else if (axis_idx == 2) {
                 ++res.n_directions2;
+            } else if (axis_idx == 3) {
+                ++res.n_directions3;
+            } else {
+                ++res.n_directions4;
             }
         }
     }
@@ -2452,7 +2482,7 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
         res.error = "Control Vector GGUF に direction.<layer> テンソルが含まれていません";
         return res;
     }
-    res.rank = (res.n_directions2 > 0) ? 2 : 1;
+    res.rank = (res.n_directions4 > 0) ? 4 : (res.n_directions3 > 0) ? 3 : (res.n_directions2 > 0) ? 2 : 1;
     if (!res.has_scale2_ratio && res.has_recommended_scale && res.has_recommended_scale2 &&
         std::fabs(res.recommended_scale) > 1e-12) {
         res.scale2_ratio = std::round((res.recommended_scale2 / res.recommended_scale) * 1000000.0) / 1000000.0;
@@ -2475,15 +2505,20 @@ inline double compute_cvec_linked_scale2(double scale1, int rank, double scale2_
     return v;
 }
 
-// "Rank-2 Dual-Mode (L8..33, s1=1.25 / s2=1.06)" for Rank-2 vectors, empty string for Rank-1.
+// "Rank-2 Dual-Mode (L8..33, s1=1.25 / s2=1.06)" or "Rank-4 Subspace (L1..39, s1=1.00 / s2=0.90)"
 inline std::string format_cvec_rank2_status(double scale1, int layer_start, int layer_end,
                                             int rank, double scale2_ratio) {
     if (rank < 2) return std::string();
     const double s1 = (std::isfinite(scale1) && std::fabs(scale1) > 0.0) ? scale1 : 0.0;
     const double s2 = compute_cvec_linked_scale2(s1, rank, scale2_ratio);
     char buf[160];
-    std::snprintf(buf, sizeof(buf), "Rank-2 Dual-Mode (L%d..%d, s1=%.2f / s2=%.2f)",
-                  layer_start, layer_end, s1, s2);
+    if (rank >= 3) {
+        std::snprintf(buf, sizeof(buf), "Rank-%d Subspace (L%d..%d, s1=%.2f / s2=%.2f)",
+                      rank, layer_start, layer_end, s1, s2);
+    } else {
+        std::snprintf(buf, sizeof(buf), "Rank-2 Dual-Mode (L%d..%d, s1=%.2f / s2=%.2f)",
+                      layer_start, layer_end, s1, s2);
+    }
     return std::string(buf);
 }
 
@@ -2756,7 +2791,12 @@ inline bool resolve_effective_cvec_config(const LauncherConfig& cfg,
         effective_out.cvec_dir = preset.dir;
         effective_out.cvec_layer_start = preset.layer_start;
         effective_out.cvec_layer_end = preset.layer_end;
-        effective_out.cvec_scale = preset.scale;
+        // Allow arbitrary user scale override (e.g. 1.25 / 1.5) even in simple preset mode.
+        if (cfg.cvec_scale_explicit || (std::isfinite(cfg.cvec_scale) && std::fabs(cfg.cvec_scale - 1.0) > 1e-6)) {
+            effective_out.cvec_scale = cfg.cvec_scale;
+        } else {
+            effective_out.cvec_scale = preset.scale;
+        }
         return true;
     }
     if (cfg.cvec_path.empty()) {
@@ -3185,13 +3225,19 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
         if (!p.is_igpu_uma) {
             if (is_refusal_or_comp) {
                 argv.push_back(L"--tap-rollout");
+                argv.push_back(L"24");
+                argv.push_back(L"--tap-rollout-thinking");
+                argv.push_back(L"96");
+                argv.push_back(L"--tap-skip-thinking");
                 argv.push_back(L"20");
-                argv.push_back(L"--probe-tokens");
-                argv.push_back(L"20");
+                argv.push_back(L"--tap-post-think");
+                argv.push_back(L"6");
+                argv.push_back(L"--rank");
+                argv.push_back(L"4");
                 argv.push_back(L"--apply-target");
                 argv.push_back(L"branch_writes");
                 argv.push_back(L"--max-pairs");
-                argv.push_back(std::to_wstring(preset == "composite" ? 32 : 48));
+                argv.push_back(std::to_wstring(preset == "composite" ? 32 : 64));
                 argv.push_back(L"--max-anchors");
                 argv.push_back(L"32");
                 argv.push_back(L"--smoke-max-new");
@@ -3797,12 +3843,12 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                 const int gl = inspect_model_gguf_trunk_layers(m5_gg);
                 if (gl > 0) m5_trunk_layers = gl;
             }
-            const int m5_def_end = std::max(4, m5_trunk_layers - 2);
+            const int m5_def_end = std::max(1, m5_trunk_layers - 1);
             if (cfg.cvec_layer_end >= m5_trunk_layers) {
                 cfg.cvec_layer_end = m5_def_end;
                 changed = true;
                 if (notes_out) {
-                    notes_out->push_back("cvec_layers -> 4.." + std::to_string(m5_def_end) +
+                    notes_out->push_back("cvec_layers -> 1.." + std::to_string(m5_def_end) +
                                          " (Mistral 5 Nano " + std::to_string(m5_trunk_layers) + "L)");
                 }
             }
@@ -4589,8 +4635,8 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             cfg.lang_guard_enabled = false;
             cfg.lang_guard_mode = "off";
             cfg.has_ds4_speed_mode = false;
-            cfg.cvec_layer_start = 4;
-            cfg.cvec_layer_end = 38;
+            cfg.cvec_layer_start = 1;
+            cfg.cvec_layer_end = 39;
             cfg.vision_model.clear();
             cfg.vision_mmproj.clear();
             fs::path gg = find_m5_gguf_in_dir(p);
