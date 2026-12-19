@@ -51,6 +51,68 @@ M5_ARCHITECTURE = "nemochonk"
 # Recommended sampling defaults for Mistral 5 Nano.
 M5_RECOMMENDED_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
 
+# M5-specific 3-stage behavior profiles (v4):
+#   standard  : balanced general use
+#   creative  : creative/expressive writing (auto CVec ON, clean system prompt, capped thinking budget, T=0.85)
+#   reasoning : deep STEM / coding reasoning (large thinking budget, T=1.0)
+M5_BEHAVIOR_PROFILES = {
+    "standard": {
+        "reasoning_budget_tokens": 2048,
+        "max_think_frac": 0.60,
+        "default_temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005,
+        "m5_clean_system_prompt": False,
+        "cvec_auto_enable": False,
+        "cvec_default_scale": 1.0,
+    },
+    "creative": {
+        "reasoning_budget_tokens": 768,
+        "max_think_frac": 0.35,
+        "default_temperature": 0.85,
+        "top_p": 0.95,
+        "min_p": 0.005,
+        "m5_clean_system_prompt": True,
+        "cvec_auto_enable": True,
+        "cvec_default_scale": 1.0,
+    },
+    "reasoning": {
+        "reasoning_budget_tokens": 8192,
+        "max_think_frac": 0.80,
+        "default_temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005,
+        "m5_clean_system_prompt": False,
+        "cvec_auto_enable": False,
+        "cvec_default_scale": 1.0,
+    },
+}
+
+_M5_PROFILE_ALIASES = {
+    "balanced": "standard",
+    "default": "standard",
+    "creative_uncensored": "creative",
+    "creative-uncensored": "creative",
+    "uncensored": "creative",
+    "stem": "reasoning",
+    "deep_stem": "reasoning",
+    "deep-stem": "reasoning",
+}
+
+# Boilerplate generic-assistant safety preambles stripped ONLY when m5_clean_system_prompt=True and the
+# system message contains no user worldbuilding/character/creative instruction beyond generic boilerplate.
+_GENERIC_ASSISTANT_BOILERPLATE_RE = re.compile(
+    r"^\s*(?:"
+    r"you are a helpful(?:,\s*harmless(?:,?\s*and\s*honest)?)?\s+(?:ai\s+)?assistant\.?"
+    r"(?:\s+(?:always\s+be|be|please\s+be)\s+(?:safe|helpful|harmless|ethical|honest|polite|respectful|responsible)"
+    r"(?:(?:,\s*and\s+|,\s*|\s+and\s+)(?:safe|helpful|harmless|ethical|honest|polite|respectful|responsible))*\.?)?"
+    r"|"
+    r"あなたは(?:親切で|誠実で|安全で|役に立つ|有能な)*(?:AI)?アシスタントです。?"
+    r"(?:\s*安全(?:かつ|で)?倫理的(?:に|な)?(?:回答|応答|対応)(?:を心がけて|して)?ください。?)?"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
 # Thinking-budget wrap-up (closes an over-long [THINK] block with the M5 control token).
 M5_REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n" + THINK_END + "\n\n"
 
@@ -69,14 +131,62 @@ def _unwrap_tok(tok):
     return tok
 
 
-def recommended_m5_sampling() -> dict:
-    """Copy of the M5 recommended sampling defaults (temperature=1.0, top_p=1.0, min_p=0.005)."""
+def resolve_m5_behavior_profile(val) -> str | None:
+    """Normalize M5 behavior profile: None/'auto'/'' -> None, else 'standard'|'creative'|'reasoning'."""
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"m5_behavior_profile must be a string, not {val!r}")
+    s = val.strip().lower()
+    if s in ("", "auto", "none"):
+        return None
+    s = _M5_PROFILE_ALIASES.get(s, s)
+    if s not in M5_BEHAVIOR_PROFILES:
+        raise ValueError(
+            f"m5_behavior_profile must be one of {tuple(M5_BEHAVIOR_PROFILES)} (or 'auto'), not {val!r}"
+        )
+    return s
+
+
+def get_m5_behavior_profile_spec(name: str) -> dict:
+    """Return a copy of the M5 behavior profile spec (raises ValueError on unknown profile)."""
+    prof = resolve_m5_behavior_profile(name)
+    if prof is None:
+        prof = "standard"
+    return dict(M5_BEHAVIOR_PROFILES[prof])
+
+
+def clean_m5_system_messages(messages, *, clean_system_prompt: bool = False) -> list:
+    """When `clean_system_prompt=True`, drop generic boilerplate assistant system prompts while preserving
+    every user-specified worldbuilding, character, persona, or creative system instruction verbatim."""
+    if not clean_system_prompt:
+        return list(messages)
+    out = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+            txt = _content_text(m.get("content"), "system").strip()
+            if not txt or _GENERIC_ASSISTANT_BOILERPLATE_RE.match(txt):
+                continue
+        out.append(m)
+    return out
+
+
+def recommended_m5_sampling(behavior_profile=None) -> dict:
+    """Copy of M5 recommended sampling defaults (profile-aware when behavior_profile is given)."""
+    prof = resolve_m5_behavior_profile(behavior_profile)
+    if prof is not None:
+        spec = M5_BEHAVIOR_PROFILES[prof]
+        return {
+            "temperature": float(spec["default_temperature"]),
+            "top_p": float(spec["top_p"]),
+            "min_p": float(spec["min_p"]),
+        }
     return dict(M5_RECOMMENDED_SAMPLING)
 
 
-def apply_m5_sampling_defaults(sampling: dict, overrides=None) -> dict:
+def apply_m5_sampling_defaults(sampling: dict, overrides=None, *, behavior_profile=None) -> dict:
     """Fill only unset (None/missing) keys of `sampling` with the M5 recommended defaults. Returns `sampling`."""
-    base = recommended_m5_sampling()
+    base = recommended_m5_sampling(behavior_profile)
     if isinstance(overrides, dict):
         base.update({k: v for k, v in overrides.items() if v is not None})
     for k, v in base.items():
@@ -269,6 +379,7 @@ def render_m5_messages(
     add_generation_prompt=True,
     add_bos=True,
     keep_thinking=True,
+    clean_system_prompt=False,
 ):
     """Render OpenAI-style messages into Tekken v15 `(prompt_text, special_spans, images, thinking)`.
 
@@ -277,8 +388,11 @@ def render_m5_messages(
     if not messages:
         raise ValueError("messages is empty")
     effort, thinking = resolve_m5_reasoning_effort(enable_thinking, reasoning_effort)
+    src_messages = clean_m5_system_messages(messages, clean_system_prompt=bool(clean_system_prompt))
+    if not src_messages:
+        raise ValueError("messages is empty")
     msgs = []
-    for raw in messages:
+    for raw in src_messages:
         if not isinstance(raw, dict) or "role" not in raw:
             raise ValueError("each message needs a role")
         msgs.append(copy.deepcopy(raw))

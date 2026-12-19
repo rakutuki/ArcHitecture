@@ -87,6 +87,7 @@ enum ControlId : int {
     IDC_BTN_DS4_GUIDE   = 1124,
     IDC_CMB_TEMP        = 1125,
     IDC_CMB_REASONING   = 1126,
+    IDC_CMB_M5_PROFILE  = 1127,
     IDC_CMB_PACK        = 1103,
     IDC_EDT_HOST        = 1104,
     IDC_EDT_PORT        = 1105,
@@ -431,6 +432,8 @@ private:
     HWND cmb_pack_ = nullptr;
     HWND lbl_ds4_speed_ = nullptr;
     HWND cmb_ds4_speed_ = nullptr;
+    HWND lbl_m5_profile_ = nullptr;
+    HWND cmb_m5_profile_ = nullptr;
     HWND lbl_host_ = nullptr;
     HWND edt_host_ = nullptr;
     HWND lbl_port_ = nullptr;
@@ -749,6 +752,13 @@ private:
         set_vis(tab_adv_ctrls_,  active_tab_ == 1);
         set_vis(tab_env_ctrls_,  active_tab_ == 2);
         set_vis(tab_conv_ctrls_, active_tab_ == 3);
+        if (active_tab_ == 0) {
+            const bool is_m5_vis = is_m5_config_hint(cfg_);
+            if (lbl_ds4_speed_) ::ShowWindow(lbl_ds4_speed_, is_m5_vis ? SW_HIDE : SW_SHOW);
+            if (cmb_ds4_speed_) ::ShowWindow(cmb_ds4_speed_, is_m5_vis ? SW_HIDE : SW_SHOW);
+            if (lbl_m5_profile_) ::ShowWindow(lbl_m5_profile_, is_m5_vis ? SW_SHOW : SW_HIDE);
+            if (cmb_m5_profile_) ::ShowWindow(cmb_m5_profile_, is_m5_vis ? SW_SHOW : SW_HIDE);
+        }
 
         RECT rc{};
         ::GetClientRect(hwnd_, &rc);
@@ -821,6 +831,15 @@ private:
             ::SendMessageW(cmb_ds4_speed_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
         }
         ::SendMessageW(cmb_ds4_speed_, CB_SETCURSEL, 0, 0);
+
+        lbl_m5_profile_ = make_card_label(L"M5 動作モード:", &tab_main_ctrls_);
+        cmb_m5_profile_ = make_combo(CBS_DROPDOWNLIST, IDC_CMB_M5_PROFILE, &tab_main_ctrls_);
+        for (M5BehaviorProfile mp : {M5BehaviorProfile::Standard, M5BehaviorProfile::Creative,
+                                     M5BehaviorProfile::Reasoning}) {
+            const std::wstring lbl = utf8_to_wide(m5_behavior_profile_label_ja(mp));
+            ::SendMessageW(cmb_m5_profile_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+        }
+        ::SendMessageW(cmb_m5_profile_, CB_SETCURSEL, 0, 0);
 
         lbl_host_ = make_card_label(L"Bind IP:", &tab_main_ctrls_);
         edt_host_ = make_edit(L"127.0.0.1", 0, IDC_EDT_HOST, &tab_main_ctrls_);
@@ -1059,6 +1078,8 @@ private:
             move(cmb_pack_, ix + dp(64), cy, std::max(dp(200), iw - dp(64) - speed_lbl_w - speed_w - dp(14)), dp(220));
             move(lbl_ds4_speed_, ix + iw - speed_lbl_w - speed_w - dp(4), cy + dp(2), speed_lbl_w, row_m);
             move(cmb_ds4_speed_, ix + iw - speed_w, cy, speed_w, dp(180));
+            move(lbl_m5_profile_, ix + iw - speed_lbl_w - speed_w - dp(4), cy + dp(2), speed_lbl_w, row_m);
+            move(cmb_m5_profile_, ix + iw - speed_w, cy, speed_w, dp(180));
 
             // Row 4: Bind IP / Port / Context
             cy += row_m + gap_m;
@@ -1249,6 +1270,20 @@ private:
             case 5: return FactoryProfileKind::S;
             default: return FactoryProfileKind::Custom;
         }
+    }
+
+    static int m5_profile_to_combo_idx(M5BehaviorProfile p) {
+        switch (p) {
+            case M5BehaviorProfile::Creative: return 1;
+            case M5BehaviorProfile::Reasoning: return 2;
+            default: return 0;
+        }
+    }
+
+    static M5BehaviorProfile combo_idx_to_m5_profile(int idx) {
+        if (idx == 1) return M5BehaviorProfile::Creative;
+        if (idx == 2) return M5BehaviorProfile::Reasoning;
+        return M5BehaviorProfile::Standard;
     }
 
     static int ds4_speed_to_combo_idx(Ds4SpeedMode m) {
@@ -1465,6 +1500,9 @@ private:
         if (cmb_ds4_speed_) {
             ::SendMessageW(cmb_ds4_speed_, CB_SETCURSEL, ds4_speed_to_combo_idx(cfg_.ds4_speed_mode), 0);
         }
+        if (cmb_m5_profile_) {
+            ::SendMessageW(cmb_m5_profile_, CB_SETCURSEL, m5_profile_to_combo_idx(cfg_.m5_behavior_profile), 0);
+        }
         repopulate_personal_profile_combo(cfg_.config_path.empty() ? fs::path{} : fs::path(utf8_to_wide(cfg_.config_path)));
         set_ctrl_text(edt_host_, utf8_to_wide(cfg_.host));
         set_ctrl_text(edt_port_, std::to_wstring(cfg_.port));
@@ -1564,6 +1602,11 @@ private:
         if (cmb_ds4_speed_) {
             const int sidx = static_cast<int>(::SendMessageW(cmb_ds4_speed_, CB_GETCURSEL, 0, 0));
             cfg_.ds4_speed_mode = combo_idx_to_ds4_speed(sidx);
+        }
+        if (cmb_m5_profile_ && is_m5_config_hint(cfg_)) {
+            const int midx = static_cast<int>(::SendMessageW(cmb_m5_profile_, CB_GETCURSEL, 0, 0));
+            cfg_.m5_behavior_profile = combo_idx_to_m5_profile(midx);
+            if (midx != 0) cfg_.has_m5_behavior_profile = true;
         }
 
         // keepwarm_s is intentionally hidden from UI and kept safely at internal value:
@@ -1841,6 +1884,13 @@ private:
               ModelPackKind::DeepSeek41_748B) ||
              is_deepseek41_config_hint(cfg_));
         ::EnableWindow(cmb_ds4_speed_, idle && is_ds4_pack);
+        ::EnableWindow(cmb_m5_profile_, idle && is_m5_pack);
+        if (active_tab_ == 0) {
+            if (lbl_ds4_speed_) ::ShowWindow(lbl_ds4_speed_, is_m5_pack ? SW_HIDE : SW_SHOW);
+            if (cmb_ds4_speed_) ::ShowWindow(cmb_ds4_speed_, is_m5_pack ? SW_HIDE : SW_SHOW);
+            if (lbl_m5_profile_) ::ShowWindow(lbl_m5_profile_, is_m5_pack ? SW_SHOW : SW_HIDE);
+            if (cmb_m5_profile_) ::ShowWindow(cmb_m5_profile_, is_m5_pack ? SW_SHOW : SW_HIDE);
+        }
         ::EnableWindow(chk_cv_en_, idle);
 
         // Advanced tab controls
@@ -3581,6 +3631,16 @@ private:
                             sync_config_from_ui(false);
                             append_log_ui(L"[launcher] ArcHitecture-X Speed Mode: " +
                                           utf8_to_wide(ds4_speed_mode_label_ja(cfg_.ds4_speed_mode)));
+                        }
+                        break;
+                    case IDC_CMB_M5_PROFILE:
+                        if (code == CBN_SELCHANGE) {
+                            const int midx = static_cast<int>(::SendMessageW(cmb_m5_profile_, CB_GETCURSEL, 0, 0));
+                            const M5BehaviorProfile mp = combo_idx_to_m5_profile(midx);
+                            apply_m5_behavior_profile_defaults(cfg_, mp);
+                            sync_ui_from_config();
+                            append_log_ui(L"[launcher] ArcHitecture-M5 動作モード: " +
+                                          utf8_to_wide(m5_behavior_profile_label_ja(mp)));
                         }
                         break;
                     case IDC_CMB_TEMP:

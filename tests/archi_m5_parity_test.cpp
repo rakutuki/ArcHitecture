@@ -189,6 +189,8 @@ struct CpuM5Ref {
     float cvec_s2 = 1.0f;
     float cvec_s3 = 1.0f;
     float cvec_s4 = 1.0f;
+    float cvec_s5 = 1.0f;
+    float cvec_s6 = 1.0f;
 
     struct DsaState {
         std::vector<uint8_t> k_fp8, v_fp8, ik_fp8;
@@ -299,20 +301,24 @@ struct CpuM5Ref {
             }
 
             auto apply_cpu_branch = [&](float* buf, bool is_ffn) {
-                const float* v[4] = {
+                const float* v[6] = {
                     cvec->dir1.data() + (size_t) il * D,
                     (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr,
                     (cvec->rank >= 3 && !cvec->dir3.empty()) ? (cvec->dir3.data() + (size_t) il * D) : nullptr,
                     (cvec->rank >= 4 && !cvec->dir4.empty()) ? (cvec->dir4.data() + (size_t) il * D) : nullptr,
+                    (cvec->rank >= 5 && !cvec->dir5.empty()) ? (cvec->dir5.data() + (size_t) il * D) : nullptr,
+                    (cvec->rank >= 6 && !cvec->dir6.empty()) ? (cvec->dir6.data() + (size_t) il * D) : nullptr,
                 };
-                const float sv[4] = {
+                const float sv[6] = {
                     is_ffn ? cvec->s_ffn1[il] : cvec->s_mixer1[il],
                     v[1] ? (is_ffn ? cvec->s_ffn2[il] : cvec->s_mixer2[il]) : 0.0f,
                     v[2] ? (is_ffn ? cvec->s_ffn3[il] : cvec->s_mixer3[il]) : 0.0f,
                     v[3] ? (is_ffn ? cvec->s_ffn4[il] : cvec->s_mixer4[il]) : 0.0f,
+                    v[4] ? (is_ffn ? cvec->s_ffn5[il] : cvec->s_mixer5[il]) : 0.0f,
+                    v[5] ? (is_ffn ? cvec->s_ffn6[il] : cvec->s_mixer6[il]) : 0.0f,
                 };
-                const float rs[4] = {cvec_s1, cvec_s2, cvec_s3, cvec_s4};
-                archi_own::m5_cvec::apply_m5_cvec_cpu_r4(buf, T, 1u, D, cvec->mode, v, sv, rs);
+                const float rs[6] = {cvec_s1, cvec_s2, cvec_s3, cvec_s4, cvec_s5, cvec_s6};
+                archi_own::m5_cvec::apply_m5_cvec_cpu_r6(buf, T, 1u, D, cvec->mode, v, sv, rs);
             };
             if (cvec_on && cvec && cvec->loaded && cvec->apply_target == archi_own::m5_cvec::kCvecTargetBranchWrites && il < cvec->n_layers) {
                 apply_cpu_branch(attn_out.data(), false);
@@ -358,20 +364,24 @@ struct CpuM5Ref {
             }
 
             if (cvec_on && cvec && cvec->loaded && cvec->apply_target == archi_own::m5_cvec::kCvecTargetBlockEnd && il < cvec->n_layers) {
-                const float* v[4] = {
+                const float* v[6] = {
                     cvec->dir1.data() + (size_t) il * D,
                     (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr,
                     (cvec->rank >= 3 && !cvec->dir3.empty()) ? (cvec->dir3.data() + (size_t) il * D) : nullptr,
                     (cvec->rank >= 4 && !cvec->dir4.empty()) ? (cvec->dir4.data() + (size_t) il * D) : nullptr,
+                    (cvec->rank >= 5 && !cvec->dir5.empty()) ? (cvec->dir5.data() + (size_t) il * D) : nullptr,
+                    (cvec->rank >= 6 && !cvec->dir6.empty()) ? (cvec->dir6.data() + (size_t) il * D) : nullptr,
                 };
-                const float sv[4] = {
+                const float sv[6] = {
                     cvec->s1[il],
                     v[1] ? cvec->s2[il] : 0.0f,
                     v[2] ? cvec->s3[il] : 0.0f,
                     v[3] ? cvec->s4[il] : 0.0f,
+                    v[4] ? cvec->s5[il] : 0.0f,
+                    v[5] ? cvec->s6[il] : 0.0f,
                 };
-                const float rs[4] = {cvec_s1, cvec_s2, cvec_s3, cvec_s4};
-                archi_own::m5_cvec::apply_m5_cvec_cpu_r4(streams.data(), T, 3u, D, cvec->mode, v, sv, rs);
+                const float rs[6] = {cvec_s1, cvec_s2, cvec_s3, cvec_s4, cvec_s5, cvec_s6};
+                archi_own::m5_cvec::apply_m5_cvec_cpu_r6(streams.data(), T, 3u, D, cvec->mode, v, sv, rs);
             }
         }
 
@@ -546,6 +556,41 @@ bool build_synthetic_rank4_branch_writes_cvec_gguf(const std::string& path, uint
         w.add_tensor_f32("direction2." + std::to_string(l), {D}, v2);
         w.add_tensor_f32("direction3." + std::to_string(l), {D}, v3);
         w.add_tensor_f32("direction4." + std::to_string(l), {D}, v4);
+    }
+    return w.write(path);
+}
+
+bool build_synthetic_rank6_branch_writes_cvec_gguf(const std::string& path, uint32_t n_layer, uint32_t D) {
+    GgufWriter w;
+    w.add_str("general.architecture", "controlvector");
+    w.add_str("cvec.apply_target", "branch_writes");
+    w.add_f32("controlvector.scale2_ratio", 0.90f);
+    w.add_f32("controlvector.scale3_ratio", 0.80f);
+    w.add_f32("controlvector.scale4_ratio", 0.70f);
+    w.add_f32("controlvector.scale5_ratio", 0.60f);
+    w.add_f32("controlvector.scale6_ratio", 0.50f);
+    w.add_f32_arr("cvec.s_mixer", {0.0f, 1.00f, 1.00f, 1.00f, 0.80f});
+    w.add_f32_arr("cvec.s_ffn", {0.0f, 1.18f, 1.18f, 1.18f, 0.95f});
+    for (uint32_t l = 0; l < n_layer; ++l) {
+        auto v1 = det_vec(D, 2100u + l, 0.10f);
+        auto v2 = det_vec(D, 2200u + l, 0.09f);
+        auto v3 = det_vec(D, 2300u + l, 0.08f);
+        auto v4 = det_vec(D, 2400u + l, 0.07f);
+        auto v5 = det_vec(D, 2500u + l, 0.06f);
+        auto v6 = det_vec(D, 2600u + l, 0.05f);
+        for (uint32_t d = 0; d < D; ++d) {
+            v2[d] += 0.30f * v1[d];
+            v3[d] += 0.25f * v1[d] - 0.20f * v2[d];
+            v4[d] += 0.20f * v1[d] + 0.15f * v2[d] - 0.25f * v3[d];
+            v5[d] += 0.15f * v2[d] - 0.18f * v3[d] + 0.22f * v4[d];
+            v6[d] += 0.12f * v1[d] + 0.14f * v4[d] - 0.16f * v5[d];
+        }
+        w.add_tensor_f32("direction." + std::to_string(l), {D}, v1);
+        w.add_tensor_f32("direction2." + std::to_string(l), {D}, v2);
+        w.add_tensor_f32("direction3." + std::to_string(l), {D}, v3);
+        w.add_tensor_f32("direction4." + std::to_string(l), {D}, v4);
+        w.add_tensor_f32("direction5." + std::to_string(l), {D}, v5);
+        w.add_tensor_f32("direction6." + std::to_string(l), {D}, v6);
     }
     return w.write(path);
 }
@@ -1291,6 +1336,156 @@ int main() {
         }
         std::fprintf(stderr, "[m5-parity] [PASS] v3 Rank-4 branch_writes (ortho=%.2e pf=%.2e dc=%.2e) + long windowed tap (npt=%u)\n",
                      max_ortho_err, max_r4_pf, max_r4_dc, acvt_l.hdr.n_probe_tokens);
+    }
+
+    // 10. v4 Rank-6 branch_writes parity + hc_head_read weighted 3-stream readout + On-Policy steered tap
+    {
+        // 10a. Unit test for readout_3streams_to_f32 (NemoChonk weights vs nullptr uniform fallback)
+        {
+            const float raw[2 * 3 * 2] = {
+                1.0f, 2.0f,   10.0f, 20.0f,   100.0f, 200.0f,
+                3.0f, 4.0f,   30.0f, 40.0f,   300.0f, 400.0f,
+            };
+            const float hhr[3] = {0.7813f, 0.0550f, 0.5196f};
+            float out_w[4]{}, out_u[4]{};
+            archi_own::m5_cvec::readout_3streams_to_f32(raw, 2u, 2u, hhr, out_w);
+            archi_own::m5_cvec::readout_3streams_to_f32(raw, 2u, 2u, nullptr, out_u);
+            const double l1 = 0.7813 + 0.0550 + 0.5196;
+            const double exp0 = (0.7813 * 1.0 + 0.0550 * 10.0 + 0.5196 * 100.0) / l1;
+            const double exp_u0 = (1.0 + 10.0 + 100.0) / 3.0;
+            if (std::fabs((double) out_w[0] - exp0) > 1e-4 || std::fabs((double) out_u[0] - exp_u0) > 1e-4) {
+                std::fprintf(stderr, "FAIL: readout_3streams_to_f32 mismatch w=%.6f(exp %.6f) u=%.6f(exp %.6f)\n",
+                             out_w[0], exp0, out_u[0], exp_u0);
+                return 1;
+            }
+        }
+
+        // 10b. Rank-6 GGUF load + 6x6 Gram-Schmidt orthonormality + GPU==CPU Prefill & Decode (Graph ON) + OFF 0-ULP
+        const std::string r6_cvec_p = (tmp / "mini-m5-cvec-r6-bw.gguf").string();
+        const std::string acvt_raw_p = (tmp / "mini_v4_raw.acvt").string();
+        const std::string acvt_st_p = (tmp / "mini_v4_steered.acvt").string();
+        if (!build_synthetic_rank6_branch_writes_cvec_gguf(r6_cvec_p, 5u, 128u)) {
+            std::fprintf(stderr, "FAIL: could not write Rank-6 branch_writes cvec GGUF\n"); return 1;
+        }
+        archi_own::m5_cvec::M5CvecLoadOptions r6_opt{};
+        r6_opt.files.push_back({r6_cvec_p, 1.0f});
+        r6_opt.layer_start = 1;
+        r6_opt.layer_end = 4;
+        r6_opt.mode = 0;
+
+        archi_own::m5_cvec::M5CvecHostData r6_host{};
+        if (!archi_own::m5_cvec::load_m5_cvec_gguf(r6_opt, 5u, 128u, r6_host, err) ||
+            r6_host.rank != 6 || r6_host.apply_target != archi_own::m5_cvec::kCvecTargetBranchWrites ||
+            r6_host.info_summary().find(":r6:bw") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: load Rank-6 cvec failed (%s, rank=%d, sum=%s)\n",
+                         err.c_str(), r6_host.rank, r6_host.info_summary().c_str());
+            return 1;
+        }
+        const std::vector<float>* dirs6[6] = {
+            &r6_host.dir1, &r6_host.dir2, &r6_host.dir3, &r6_host.dir4, &r6_host.dir5, &r6_host.dir6};
+        double max_ortho6 = 0.0;
+        for (int l = 1; l <= 4; ++l) {
+            for (int a = 0; a < 6; ++a) {
+                for (int b = a; b < 6; ++b) {
+                    double dot = 0.0;
+                    const float* va = dirs6[a]->data() + (size_t) l * 128u;
+                    const float* vb = dirs6[b]->data() + (size_t) l * 128u;
+                    for (uint32_t d = 0; d < 128u; ++d) dot += (double) va[d] * (double) vb[d];
+                    const double expect = (a == b) ? 1.0 : 0.0;
+                    max_ortho6 = std::max(max_ortho6, std::fabs(dot - expect));
+                }
+            }
+        }
+        if (max_ortho6 > 1e-5) {
+            std::fprintf(stderr, "FAIL: Rank-6 Gram-Schmidt max_ortho_err=%.3e\n", max_ortho6);
+            return 1;
+        }
+
+        CpuM5Ref cpu_r6(cpu_model, 64u);
+        cpu_r6.cvec = &r6_host;
+        cpu_r6.cvec_on = true;
+        cpu_r6.cvec_s1 = 1.10f; cpu_r6.cvec_s2 = 1.05f; cpu_r6.cvec_s3 = 1.00f;
+        cpu_r6.cvec_s4 = 0.95f; cpu_r6.cvec_s5 = 0.90f; cpu_r6.cvec_s6 = 0.85f;
+        auto ref_r6_pf = cpu_r6.forward(prefill_toks, 0u);
+        auto ref_r6_dc = cpu_r6.forward({decode_tok}, (uint32_t) prefill_toks.size());
+
+        archi_m5::M5EngineConfig r6_cfg = cfg;
+        r6_cfg.max_ctx = 128u;
+        r6_cfg.use_graph = true;
+        r6_cfg.cvec_opts = r6_opt;
+        archi_m5::M5Engine eng_r6;
+        if (!eng_r6.init(r6_cfg, err)) {
+            std::fprintf(stderr, "FAIL: Rank-6 engine init: %s\n", err.c_str()); return 1;
+        }
+        // CVec OFF 0-ULP check against baseline gpu_pf
+        eng_r6.set_cvec_request(false, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        std::vector<float> gpu_r6_off;
+        if (!eng_r6.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, gpu_r6_off, err)) {
+            std::fprintf(stderr, "FAIL: Rank-6 OFF forward: %s\n", err.c_str()); return 1;
+        }
+        if (gpu_r6_off.size() != gpu_pf.size() ||
+            std::memcmp(gpu_r6_off.data(), gpu_pf.data(), gpu_pf.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL: Rank-6 CVec OFF is not 0-ULP identical\n"); return 1;
+        }
+
+        eng_r6.reset_state();
+        eng_r6.set_cvec_request(true, 1.10f, 1.05f, 1.00f, 0.95f, 0.90f, 0.85f);
+        std::vector<float> gpu_r6_pf, gpu_r6_dc;
+        if (!eng_r6.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, gpu_r6_pf, err) ||
+            !eng_r6.forward_tokens(&decode_tok, 1u, (uint32_t) prefill_toks.size(), gpu_r6_dc, err)) {
+            std::fprintf(stderr, "FAIL: Rank-6 forward: %s\n", err.c_str()); return 1;
+        }
+        float max_r6_pf = 0.0f, max_r6_dc = 0.0f;
+        for (size_t i = 0; i < ref_r6_pf.size(); ++i) {
+            max_r6_pf = std::max(max_r6_pf, std::fabs(ref_r6_pf[i] - gpu_r6_pf[i]));
+            max_r6_dc = std::max(max_r6_dc, std::fabs(ref_r6_dc[i] - gpu_r6_dc[i]));
+        }
+        if (max_r6_pf > 1e-4f || max_r6_dc > 1e-4f) {
+            std::fprintf(stderr, "FAIL: Rank-6 GPU==CPU mismatch pf=%.3e dc=%.3e\n", max_r6_pf, max_r6_dc);
+            return 1;
+        }
+
+        // 10c. On-Policy Steered Tap (--cvec-tap-with-cvec) vs Raw Tap comparison
+        archi_own::m5_cvec::AcviFile acvi_v4{};
+        acvi_v4.max_probe_tokens = 8u;
+        acvi_v4.samples.push_back({{1, 7, 19}});
+        if (!archi_own::m5_cvec::write_acvi(acvi_p, acvi_v4, err) ||
+            !eng_r6.run_cvec_tap(acvi_p, acvt_raw_p, err, 6u, 1u, 2u, /*tap_with_cvec=*/false, 1.0f) ||
+            !eng_r6.run_cvec_tap(acvi_p, acvt_st_p, err, 6u, 1u, 2u, /*tap_with_cvec=*/true, 1.0f)) {
+            std::fprintf(stderr, "FAIL: v4 raw/steered tap failed: %s\n", err.c_str()); return 1;
+        }
+        archi_own::m5_cvec::AcvtFile acvt_raw{}, acvt_st{};
+        if (!archi_own::m5_cvec::read_acvt(acvt_raw_p, acvt_raw, err) ||
+            !archi_own::m5_cvec::read_acvt(acvt_st_p, acvt_st, err)) {
+            std::fprintf(stderr, "FAIL: read v4 ACVT failed: %s\n", err.c_str()); return 1;
+        }
+        if ((acvt_raw.hdr.flags & archi_own::m5_cvec::kFlagHeadReadoutWeighted) == 0u ||
+            (acvt_raw.hdr.flags & archi_own::m5_cvec::kFlagSteeredTap) != 0u ||
+            (acvt_st.hdr.flags & archi_own::m5_cvec::kFlagHeadReadoutWeighted) == 0u ||
+            (acvt_st.hdr.flags & archi_own::m5_cvec::kFlagSteeredTap) == 0u) {
+            std::fprintf(stderr, "FAIL: v4 ACVT flags mismatch raw=%u steered=%u\n",
+                         acvt_raw.hdr.flags, acvt_st.hdr.flags);
+            return 1;
+        }
+        float max_steer_diff = 0.0f;
+        for (size_t i = 0; i < acvt_raw.samples[0].residuals.size(); ++i) {
+            max_steer_diff = std::max(max_steer_diff,
+                std::fabs(acvt_raw.samples[0].residuals[i] - acvt_st.samples[0].residuals[i]));
+        }
+        if (max_steer_diff < 1e-4f) {
+            std::fprintf(stderr, "FAIL: steered tap did not change residuals (diff=%.3e)\n", max_steer_diff);
+            return 1;
+        }
+        // 10d. TurnCheckpoint scale5/scale6 mismatch guard
+        if (archi_own::m5_cvec::turn_checkpoint_cvec_matches(
+                true, 0, 1.0f, 1.0f, true, 0, 1.0f, 1.0f, 1, 1, 0u, 0u, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.5f, 1.0f, 1.0f) ||
+            archi_own::m5_cvec::turn_checkpoint_cvec_matches(
+                true, 0, 1.0f, 1.0f, true, 0, 1.0f, 1.0f, 1, 1, 0u, 0u, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.5f)) {
+            std::fprintf(stderr, "FAIL: TurnCheckpoint scale5/scale6 mismatch guard failed\n");
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] v4 Rank-6 branch_writes (ortho=%.2e pf=%.2e dc=%.2e) + hc_head_read + steered tap (diff=%.2e)\n",
+                     max_ortho6, max_r6_pf, max_r6_dc, max_steer_diff);
     }
 
     fs::remove_all(tmp, ec);

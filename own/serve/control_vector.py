@@ -154,13 +154,13 @@ def _parse_info_summary(summary) -> tuple[str | None, list[int]]:
 
 
 def _parse_info_rank(summary) -> int:
-    """Return 2..4 when the engine INFO `cvec=` summary carries `:r2`/`:r3`/`:r4`, else 1."""
+    """Return 2..6 when the engine INFO `cvec=` summary carries `:r2`..`:r6`, else 1."""
     if not isinstance(summary, str):
         return 1
     parts = summary.strip().split(":")
     for p in parts[1:]:
         pl = p.strip().lower()
-        if pl in ("r2", "r3", "r4"):
+        if pl in ("r2", "r3", "r4", "r5", "r6"):
             return int(pl[1:])
     return 1
 
@@ -206,14 +206,20 @@ def inspect_cvec_gguf_header(path) -> dict:
         "n_directions2": 0,
         "n_directions3": 0,
         "n_directions4": 0,
+        "n_directions5": 0,
+        "n_directions6": 0,
         "rank": 1,
         "meta_rank": 1,
         "recommended_scale2": None,
         "recommended_scale3": None,
         "recommended_scale4": None,
+        "recommended_scale5": None,
+        "recommended_scale6": None,
         "scale2_ratio": None,
         "scale3_ratio": None,
         "scale4_ratio": None,
+        "scale5_ratio": None,
+        "scale6_ratio": None,
         "basis_type": "",
         "apply_target": "",
     }
@@ -330,15 +336,19 @@ def inspect_cvec_gguf_header(path) -> dict:
                     res["method"] = rd_str()
                 elif key == "controlvector.rank" and vtype in (4, 5, 10, 11):
                     iv = rd_int_val(vtype)
-                    if iv is not None and 1 <= iv <= 4:
+                    if iv is not None and 1 <= iv <= 6:
                         res["meta_rank"] = int(iv)
                 elif key in (
                     "controlvector.recommended_scale2",
                     "controlvector.recommended_scale3",
                     "controlvector.recommended_scale4",
+                    "controlvector.recommended_scale5",
+                    "controlvector.recommended_scale6",
                     "controlvector.scale2_ratio",
                     "controlvector.scale3_ratio",
                     "controlvector.scale4_ratio",
+                    "controlvector.scale5_ratio",
+                    "controlvector.scale6_ratio",
                 ) and vtype in (6, 12):
                     val = rd_f32() if vtype == 6 else rd_f64()
                     if math.isfinite(val) and -10.0 <= val <= 10.0:
@@ -374,6 +384,10 @@ def inspect_cvec_gguf_header(path) -> dict:
                     axis_idx, prefix_len = 3, 11
                 elif name.startswith("direction4."):
                     axis_idx, prefix_len = 4, 11
+                elif name.startswith("direction5."):
+                    axis_idx, prefix_len = 5, 11
+                elif name.startswith("direction6."):
+                    axis_idx, prefix_len = 6, 11
                 if axis_idx > 0:
                     lbl = "direction" if axis_idx == 1 else f"direction{axis_idx}"
                     suf = name[prefix_len:]
@@ -404,13 +418,17 @@ def inspect_cvec_gguf_header(path) -> dict:
             if res["n_directions"] == 0:
                 res["error"] = "GGUF contains no direction.<layer> tensors"
                 return res
-            if res["n_directions4"] > 0:
+            if res["n_directions6"] > 0:
+                res["rank"] = 6
+            elif res["n_directions5"] > 0:
+                res["rank"] = 5
+            elif res["n_directions4"] > 0:
                 res["rank"] = 4
             elif res["n_directions3"] > 0:
                 res["rank"] = 3
             elif res["n_directions2"] > 0:
                 res["rank"] = 2
-            for k in (2, 3, 4):
+            for k in (2, 3, 4, 5, 6):
                 rk = f"scale{k}_ratio"
                 sk = f"recommended_scale{k}"
                 if (
@@ -590,6 +608,8 @@ class ControlVectorConfig:
         scale2_ratio: float = 1.0,
         scale3_ratio: float = 1.0,
         scale4_ratio: float = 1.0,
+        scale5_ratio: float = 1.0,
+        scale6_ratio: float = 1.0,
         basis_type: str = "",
         recommended_scale2: float | None = None,
         device_base_scale2: float = 1.0,
@@ -610,6 +630,8 @@ class ControlVectorConfig:
         self.scale2_ratio = float(scale2_ratio)
         self.scale3_ratio = float(scale3_ratio)
         self.scale4_ratio = float(scale4_ratio)
+        self.scale5_ratio = float(scale5_ratio)
+        self.scale6_ratio = float(scale6_ratio)
         self.basis_type = str(basis_type or "")
         self.recommended_scale2 = None if recommended_scale2 is None else float(recommended_scale2)
         self.device_base_scale2 = float(device_base_scale2)
@@ -699,6 +721,8 @@ def _apply_selfcalib_gguf_metadata(
     cvec_cfg.scale2_ratio = ratio
     cvec_cfg.scale3_ratio = float(insp["scale3_ratio"]) if insp.get("scale3_ratio") is not None else 1.0
     cvec_cfg.scale4_ratio = float(insp["scale4_ratio"]) if insp.get("scale4_ratio") is not None else 1.0
+    cvec_cfg.scale5_ratio = float(insp["scale5_ratio"]) if insp.get("scale5_ratio") is not None else 1.0
+    cvec_cfg.scale6_ratio = float(insp["scale6_ratio"]) if insp.get("scale6_ratio") is not None else 1.0
     if cvec_cfg.mode == "project":
         # the engine uploads the per-layer second-axis scale as norm * scale2_ratio at load time
         cvec_cfg.device_base_scale2 = ratio
@@ -1148,6 +1172,8 @@ class ControlVectorManager:
             "scale2_ratio": float(self.cfg.scale2_ratio),
             "scale3_ratio": float(self.cfg.scale3_ratio),
             "scale4_ratio": float(self.cfg.scale4_ratio),
+            "scale5_ratio": float(self.cfg.scale5_ratio),
+            "scale6_ratio": float(self.cfg.scale6_ratio),
             "default_scale2": self.cfg.default_scale2,
             "effective_scale": float(eff_s1),
             "effective_scale2": eff_s2_val,

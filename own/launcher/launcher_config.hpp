@@ -70,6 +70,40 @@ inline Ds4SpeedMode parse_ds4_speed_mode(std::string_view s) {
     return Ds4SpeedMode::Lossless;
 }
 
+// v1.14.4 / CVec v4: ArcHitecture-M5 3-stage behavior profile (standard / creative / reasoning)
+enum class M5BehaviorProfile {
+    Standard = 0,   // 標準バランス (budget=2048, max_think_frac=0.60, T=1.0, CVec user choice)
+    Creative = 1,   // 創作・表現優先 (auto CVec ON scale=1.0, clean system prompt, budget=768, frac=0.35, T=0.85)
+    Reasoning = 2,  // 推論・技術特化 (budget=8192, max_think_frac=0.80, T=1.0)
+};
+
+inline std::string m5_behavior_profile_id(M5BehaviorProfile p) {
+    switch (p) {
+        case M5BehaviorProfile::Creative: return "creative";
+        case M5BehaviorProfile::Reasoning: return "reasoning";
+        default: return "standard";
+    }
+}
+
+inline const char* m5_behavior_profile_label_ja(M5BehaviorProfile p) {
+    switch (p) {
+        case M5BehaviorProfile::Creative: return "創作・表現優先 (Creative Uncensored)";
+        case M5BehaviorProfile::Reasoning: return "推論・技術特化 (Deep STEM)";
+        default: return "標準バランス (Standard)";
+    }
+}
+
+inline M5BehaviorProfile parse_m5_behavior_profile(std::string_view s) {
+    const std::string low = to_lower_ascii(s);
+    if (low == "creative" || low == "creative_uncensored" || low == "creative-uncensored" || low == "uncensored") {
+        return M5BehaviorProfile::Creative;
+    }
+    if (low == "reasoning" || low == "stem" || low == "deep_stem" || low == "deep-stem") {
+        return M5BehaviorProfile::Reasoning;
+    }
+    return M5BehaviorProfile::Standard;
+}
+
 // 6 factory preset profiles (read-only protected; expanding into editable individual settings).
 enum class FactoryProfileKind {
     Custom = 0,
@@ -201,10 +235,49 @@ struct LauncherConfig {
     std::string default_reasoning_effort;  // "" | "none" | "low" | "medium" | "high" | "max"
     double max_think_frac = 0.75;          // [0.0, 1.0]
     int ready_timeout_s = 0;               // 0 = omit / engine default (M5 defaults to 900)
+    // CVec v4: M5-specific 3-stage behavior profile (standard / creative / reasoning)
+    M5BehaviorProfile m5_behavior_profile = M5BehaviorProfile::Standard;
+    bool has_m5_behavior_profile = false;
+    bool m5_clean_system_prompt = false;
 
     // Original parsed JSON document so unknown keys (env, vision, args, etc.) are preserved intact
     JsonValue raw_json = JsonValue::make_object();
 };
+
+// Apply M5 3-stage behavior profile defaults in one click (individual fields remain manually overridable).
+inline void apply_m5_behavior_profile_defaults(LauncherConfig& cfg, M5BehaviorProfile prof) {
+    cfg.m5_behavior_profile = prof;
+    cfg.has_m5_behavior_profile = true;
+    switch (prof) {
+        case M5BehaviorProfile::Creative:
+            cfg.reasoning_budget_tokens = 768;
+            cfg.max_think_frac = 0.35;
+            cfg.has_default_temperature = true;
+            cfg.default_temperature = 0.85;
+            cfg.m5_clean_system_prompt = true;
+            cfg.cvec_enabled = true;
+            cfg.cvec_use_preset = true;
+            cfg.cvec_scale = 1.0;
+            cfg.cvec_scale_explicit = false;
+            break;
+        case M5BehaviorProfile::Reasoning:
+            cfg.reasoning_budget_tokens = 8192;
+            cfg.max_think_frac = 0.80;
+            cfg.has_default_temperature = true;
+            cfg.default_temperature = 1.0;
+            cfg.m5_clean_system_prompt = false;
+            break;
+        case M5BehaviorProfile::Standard:
+        default:
+            cfg.reasoning_budget_tokens = 2048;
+            cfg.max_think_frac = 0.60;
+            cfg.has_default_temperature = true;
+            cfg.default_temperature = 1.0;
+            cfg.m5_clean_system_prompt = false;
+            if (!cfg.cvec_scale_explicit) cfg.cvec_scale = 1.0;
+            break;
+    }
+}
 
 // Helper: find value following a CLI flag in an args array (e.g. "--max-context", "262144").
 inline std::string get_arg_flag(const JsonValue& args_arr, std::string_view flag, const std::string& fallback = "") {
@@ -396,8 +469,23 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     cfg.default_reasoning_effort.clear();
     cfg.max_think_frac = 0.75;
     cfg.ready_timeout_s = 0;
+    cfg.m5_behavior_profile = M5BehaviorProfile::Standard;
+    cfg.has_m5_behavior_profile = false;
+    cfg.m5_clean_system_prompt = false;
     if (auto* v = doc.find("factory_profile"); v && v->is_string()) {
         cfg.factory_profile = parse_factory_profile_id(v->sval);
+    }
+    if (auto* v = doc.find("m5_behavior_profile"); v && v->is_string() && !v->sval.empty()) {
+        const std::string low = to_lower_ascii(v->sval);
+        if (low != "auto" && low != "none") {
+            cfg.m5_behavior_profile = parse_m5_behavior_profile(v->sval);
+            cfg.has_m5_behavior_profile = true;
+        }
+    }
+    if (auto* v = doc.find("m5_clean_system_prompt"); v && v->is_bool()) {
+        cfg.m5_clean_system_prompt = v->as_bool(false);
+    } else if (cfg.has_m5_behavior_profile && cfg.m5_behavior_profile == M5BehaviorProfile::Creative) {
+        cfg.m5_clean_system_prompt = true;
     }
     if (auto* v = doc.find("m5_pack_cache_disabled"); v && v->is_bool()) {
         cfg.m5_pack_cache_disabled = v->as_bool(false);
@@ -750,6 +838,15 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.set("ds4_speed_mode", JsonValue::make_string(ds4_speed_mode_id(cfg.ds4_speed_mode)));
     } else if (!is_ds4_cfg) {
         doc.erase("ds4_speed_mode");
+    }
+
+    // CVec v4: ArcHitecture-M5 3-stage behavior profile sync (when active)
+    if (is_m5_cfg && cfg.has_m5_behavior_profile) {
+        doc.set("m5_behavior_profile", JsonValue::make_string(m5_behavior_profile_id(cfg.m5_behavior_profile)));
+        doc.set("m5_clean_system_prompt", JsonValue::make_bool(cfg.m5_clean_system_prompt));
+    } else if (!is_m5_cfg) {
+        doc.erase("m5_behavior_profile");
+        doc.erase("m5_clean_system_prompt");
     }
 
     // v1.13.0: Default temperature & thinking budget / thinking toggle / reasoning effort
@@ -2156,10 +2253,12 @@ struct CvecGgufInspectResult {
     int meta_layer_end = -1;
     std::string preset;
     std::string method;
-    // Rank-2..4 (dual-mode / multi-axis subspace) extension. Rank-1 files keep the defaults below.
+    // Rank-2..6 (dual-mode / multi-axis subspace) extension. Rank-1 files keep the defaults below.
     int n_directions2 = 0;
     int n_directions3 = 0;
     int n_directions4 = 0;
+    int n_directions5 = 0;
+    int n_directions6 = 0;
     int rank = 1;
     int meta_rank = 1;
     bool has_recommended_scale2 = false;
@@ -2170,6 +2269,10 @@ struct CvecGgufInspectResult {
     double scale3_ratio = 1.0;
     bool has_scale4_ratio = false;
     double scale4_ratio = 1.0;
+    bool has_scale5_ratio = false;
+    double scale5_ratio = 1.0;
+    bool has_scale6_ratio = false;
+    double scale6_ratio = 1.0;
     std::string basis_type;
     std::string apply_target;
 };
@@ -2342,7 +2445,7 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                 res.error = "controlvector.rank の読取に失敗しました";
                 return res;
             }
-            if (rv >= 1 && rv <= 4) res.meta_rank = rv;
+            if (rv >= 1 && rv <= 6) res.meta_rank = rv;
         } else if (key == "controlvector.recommended_scale2" && (vtype == 6 || vtype == 12)) {
             double sc = 0.0;
             bool ok_sc = (vtype == 6) ? rd_f32(sc) : rd_f64(sc);
@@ -2355,7 +2458,8 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                 res.recommended_scale2 = std::round(sc * 1000000.0) / 1000000.0;
             }
         } else if ((key == "controlvector.scale2_ratio" || key == "controlvector.scale3_ratio" ||
-                    key == "controlvector.scale4_ratio") && (vtype == 6 || vtype == 12)) {
+                    key == "controlvector.scale4_ratio" || key == "controlvector.scale5_ratio" ||
+                    key == "controlvector.scale6_ratio") && (vtype == 6 || vtype == 12)) {
             double r = 0.0;
             bool ok_r = (vtype == 6) ? rd_f32(r) : rd_f64(r);
             if (!ok_r) {
@@ -2370,9 +2474,15 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                 } else if (key == "controlvector.scale3_ratio") {
                     res.has_scale3_ratio = true;
                     res.scale3_ratio = rv;
-                } else {
+                } else if (key == "controlvector.scale4_ratio") {
                     res.has_scale4_ratio = true;
                     res.scale4_ratio = rv;
+                } else if (key == "controlvector.scale5_ratio") {
+                    res.has_scale5_ratio = true;
+                    res.scale5_ratio = rv;
+                } else {
+                    res.has_scale6_ratio = true;
+                    res.scale6_ratio = rv;
                 }
             }
         } else if (key == "controlvector.basis_type" && vtype == 8) {
@@ -2432,6 +2542,8 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
         static constexpr std::string_view kPrefix2 = "direction2.";
         static constexpr std::string_view kPrefix3 = "direction3.";
         static constexpr std::string_view kPrefix4 = "direction4.";
+        static constexpr std::string_view kPrefix5 = "direction5.";
+        static constexpr std::string_view kPrefix6 = "direction6.";
         int axis_idx = 0;
         size_t plen = 0;
         const char* lbl = "direction";
@@ -2439,6 +2551,8 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
         else if (name.compare(0, kPrefix2.size(), kPrefix2) == 0) { axis_idx = 2; plen = kPrefix2.size(); lbl = "direction2"; }
         else if (name.compare(0, kPrefix3.size(), kPrefix3) == 0) { axis_idx = 3; plen = kPrefix3.size(); lbl = "direction3"; }
         else if (name.compare(0, kPrefix4.size(), kPrefix4) == 0) { axis_idx = 4; plen = kPrefix4.size(); lbl = "direction4"; }
+        else if (name.compare(0, kPrefix5.size(), kPrefix5) == 0) { axis_idx = 5; plen = kPrefix5.size(); lbl = "direction5"; }
+        else if (name.compare(0, kPrefix6.size(), kPrefix6) == 0) { axis_idx = 6; plen = kPrefix6.size(); lbl = "direction6"; }
         if (axis_idx > 0) {
             const std::string_view suf(name.data() + plen, name.size() - plen);
             if (suf.empty()) {
@@ -2476,8 +2590,12 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                 ++res.n_directions2;
             } else if (axis_idx == 3) {
                 ++res.n_directions3;
-            } else {
+            } else if (axis_idx == 4) {
                 ++res.n_directions4;
+            } else if (axis_idx == 5) {
+                ++res.n_directions5;
+            } else {
+                ++res.n_directions6;
             }
         }
     }
@@ -2486,7 +2604,9 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
         res.error = "Control Vector GGUF に direction.<layer> テンソルが含まれていません";
         return res;
     }
-    res.rank = (res.n_directions4 > 0) ? 4 : (res.n_directions3 > 0) ? 3 : (res.n_directions2 > 0) ? 2 : 1;
+    res.rank = (res.n_directions6 > 0) ? 6 : (res.n_directions5 > 0) ? 5 :
+               (res.n_directions4 > 0) ? 4 : (res.n_directions3 > 0) ? 3 :
+               (res.n_directions2 > 0) ? 2 : 1;
     if (!res.has_scale2_ratio && res.has_recommended_scale && res.has_recommended_scale2 &&
         std::fabs(res.recommended_scale) > 1e-12) {
         res.scale2_ratio = std::round((res.recommended_scale2 / res.recommended_scale) * 1000000.0) / 1000000.0;

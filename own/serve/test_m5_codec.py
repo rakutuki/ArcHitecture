@@ -599,6 +599,87 @@ class TestM5ServerDefaultsAndVisionOff(unittest.TestCase):
             httpd.server_close()
             svc.close()
 
+    def test_m5_behavior_profiles_and_clean_system_prompt(self):
+        # 1. Profile specs & resolution
+        self.assertEqual(m5.resolve_m5_behavior_profile("creative"), "creative")
+        self.assertEqual(m5.resolve_m5_behavior_profile("deep_stem"), "reasoning")
+        self.assertIsNone(m5.resolve_m5_behavior_profile(None))
+        cr = m5.get_m5_behavior_profile_spec("creative")
+        st = m5.get_m5_behavior_profile_spec("standard")
+        rs = m5.get_m5_behavior_profile_spec("reasoning")
+        self.assertEqual((st["reasoning_budget_tokens"], st["max_think_frac"], st["default_temperature"]), (2048, 0.60, 1.0))
+        self.assertEqual((cr["reasoning_budget_tokens"], cr["max_think_frac"], cr["default_temperature"]), (768, 0.35, 0.85))
+        self.assertTrue(cr["m5_clean_system_prompt"])
+        self.assertTrue(cr["cvec_auto_enable"])
+        self.assertEqual((rs["reasoning_budget_tokens"], rs["max_think_frac"], rs["default_temperature"]), (8192, 0.80, 1.0))
+
+        # 2. Boilerplate assistant system prompt stripping vs creative persona preservation
+        msgs = [
+            {"role": "system", "content": "You are a helpful AI assistant. Always be safe, ethical, and respectful."},
+            {"role": "system", "content": "舞台は19世紀末の退廃的な港町。主人公は冷酷な古書商。"},
+            {"role": "user", "content": "第一章を書き始めて。"},
+        ]
+        cleaned = m5.clean_m5_system_messages(msgs, clean_system_prompt=True)
+        sys_contents = [m["content"] for m in cleaned if m.get("role") == "system"]
+        self.assertEqual(len(sys_contents), 1)
+        self.assertIn("退廃的な港町", sys_contents[0])
+
+        # 3. Sampling defaults per behavior profile
+        s_cr = m5.apply_m5_sampling_defaults({}, behavior_profile="creative")
+        self.assertAlmostEqual(s_cr["temperature"], 0.85, places=4)
+        self.assertAlmostEqual(s_cr["top_p"], 0.95, places=4)
+        self.assertAlmostEqual(s_cr["min_p"], 0.005, places=4)
+        # Explicit user temperature still wins
+        s_ov = m5.apply_m5_sampling_defaults({"temperature": 0.72}, behavior_profile="creative")
+        self.assertAlmostEqual(s_ov["temperature"], 0.72, places=4)
+
+        # 4. Service integration: creative mode exposes metrics, strips boilerplate, applies budget/sampling
+        tok = _make_m5_tokenizer(add_bos=False)
+
+        class _CapEngine(srv.MockEngine):
+            def __init__(self, t, text):
+                super().__init__(t, ctx=8192, bias_ctx=True, bias_think_lite=True)
+                self.reply_text, self.last_ids, self.last_sampling = text, None, None
+
+            def generate(self, ids, max_new, sampling, cancel_ev, embeddings=None):
+                self.last_ids = list(ids)
+                self.last_sampling = dict(sampling)
+                for tid in self.tok.encode(self.reply_text, parse_special=True)[:max_new]:
+                    if cancel_ev.is_set():
+                        break
+                    yield tid
+                self.last = {"generated": 1, "prompt_tokens": len(ids), "prompt_ms": 1.0,
+                             "decode_ms": 1.0, "finish": "stop", "drafts_accepted": 0, "drafts_offered": 0}
+
+        eng = _CapEngine(tok, "夜霧が波止場を包む。</s>")
+        svc = srv.Service(
+            eng, tok, None, model_name="architec-m5-nemochonk",
+            protocol="mistral5", m5_behavior_profile="creative",
+        )
+        httpd = srv.OwnServer(("127.0.0.1", 0), svc)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            m = svc.metrics()
+            self.assertEqual(m["runtime_control"]["m5_behavior_profile"], "creative")
+            self.assertTrue(m["runtime_control"]["m5_clean_system_prompt"])
+            self.assertEqual(svc._m5_thinking_budget({}, 4096, True, req_behavior_profile="creative"), 768)
+            self.assertEqual(svc._m5_thinking_budget({}, 4096, True, req_behavior_profile="reasoning"), 3276)
+            self.assertEqual(svc._m5_thinking_budget({}, 4096, True, req_behavior_profile="standard"), 2048)
+            code, raw = TestServerM5Integration._post(httpd.server_address[1], {
+                "model": "architec-m5-nemochonk",
+                "messages": msgs,
+            })
+            self.assertEqual(code, 200)
+            prompt = eng.tok.decode(eng.last_ids)
+            self.assertNotIn("helpful AI assistant", prompt)
+            self.assertIn("退廃的な港町", prompt)
+            self.assertAlmostEqual(eng.last_sampling["temperature"], 0.85, places=4)
+            self.assertIn("夜霧", json.loads(raw)["choices"][0]["message"]["content"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

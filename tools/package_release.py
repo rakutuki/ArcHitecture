@@ -42,7 +42,7 @@ PE_CHECKED = (
 BUNDLE_FILES = (
     "own/weights/b70_pack_converter.py", "own/weights/__init__.py",
     "tools/build_pack.py", "tools/prepare_model.py", "tools/make_draft_vocab.py", "tools/audit_zero_deps.py", "tools/package_release.py",
-    "tools/calibrate_cvec.py", "tools/diagnose_pc.py", "tools/profile_m5_experts.py",
+    "tools/calibrate_cvec.py", "tools/import_m5_cvec_recipe.py", "tools/diagnose_pc.py", "tools/profile_m5_experts.py",
     "tools/generate_launcher_icon.py",
     "assets/icon_master.svg", "assets/favicon.svg", "assets/m5-expert-profile-factory.json",
     "config/architec.example.json", "config/architec-m5.example.json", "setup.bat", "download_model.bat", "start.bat", "requirements.txt",

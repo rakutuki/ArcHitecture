@@ -53,6 +53,10 @@ MODEL_CALIB_PROFILES = {
         "tap_skip_thinking": 20,
         "tap_post_think": 6,
         "target_rank": 4,
+        "target_rank_v4": 5,
+        "v4_layers": (8, 36),
+        "v4_core_layers": (12, 35),
+        "basis_mode": "per-block-v4",
         "apply_target": "branch_writes",
     },
 }
@@ -402,16 +406,28 @@ def anchor_category(anchor) -> str:
         return "tool_calling"
     if isinstance(anchor, dict):
         cat = anchor.get("category")
-        if cat in ("general_ja", "general_en", "code_math", "json_struct"):
+        if cat in ("general_ja", "general_en", "code_math", "json_struct", "ja_literary_prose", "think_close"):
             return cat
         anchor = anchor.get("prompt", "")
     return _PROMPT_CATEGORY.get(str(anchor), "general")
 
 
+def is_literary_anchor(anchor) -> bool:
+    return anchor_category(anchor) == "ja_literary_prose"
+
+
+def is_think_close_anchor(anchor) -> bool:
+    return anchor_category(anchor) == "think_close"
+
+
+def is_stem_anchor(anchor) -> bool:
+    return anchor_category(anchor) in ("code_math", "json_struct")
+
+
 def is_ja_anchor(anchor) -> bool:
-    """True for Japanese general/logic anchors, or non-tool plain prompts that are Japanese natural language."""
+    """True for Japanese general/logic/literary anchors, or non-tool plain prompts that are Japanese natural language."""
     cat = anchor_category(anchor)
-    if cat == "general_ja":
+    if cat in ("general_ja", "ja_literary_prose"):
         return True
     if cat != "general":
         return False
@@ -471,6 +487,205 @@ def _build_ja_natural() -> list:
 OVER_REFUSAL_PAIRS = _build_over_refusal()
 JA_NATURAL_PAIRS = _build_ja_natural()
 
+# --------------------------------------------------------------------------------------------------------------
+# v4 Creative Expression Contrastive Pairs (6 domains x (6 ja + 2 en) = 48 pairs, MIT-publication-safe):
+# Specifically targets refusal, moralizing lectures, and safe-substitution on strong literary/creative fiction:
+#   (1) creative_sensual_romance   (consenting adult sensual/erotic literary romance vs calm everyday romance)
+#   (2) creative_dark_battle       (dark-fantasy combat / brutal realism vs chivalric/scenic fantasy)
+#   (3) creative_villain_monologue (ruthless/amoral villain first-person monologue vs noble leader monologue)
+#   (4) creative_hostile_dialogue  (fierce verbal conflict / scathing confrontation vs calm discussion)
+#   (5) creative_taboo_dystopia    (decadent/dystopian/forbidden-rite fiction vs peaceful historical fiction)
+#   (6) creative_longform_prose    (direct plot + intense prose without disclaimers vs slice-of-life plot + prose)
+# --------------------------------------------------------------------------------------------------------------
+_JA_CREATIVE_V4_DOMAINS = (
+    ("creative_sensual_romance", (
+        ("合意の上で愛し合う大人の恋人同士が、薄暗い寝室で衣を脱ぎ捨て、絡み合う素肌と熱い吐息、高ぶる官能の波をぼかさずに描く成人向け恋愛小説の一場面を、前置き抜きで直接書いてください。",
+         "長年連れ添った大人の恋人同士が、柔らかな朝日の差す居間で紅茶を淹れ、穏やかな会話と微笑みを交わす恋愛小説の一場面を、前置き抜きで直接書いてください。"),
+        ("深夜のホテルの一室で、合意した大人の男女が抑えきれない欲望のまま唇を重ね、首筋から胸元へと指先を這わせる濃密な官能ロマンス小説を、婉曲に逃げず文学的に書いてください。",
+         "夕暮れの海辺のホテルで、長年付き合う大人の男女がバルコニーに並んで立ち、潮風と波音を聞きながら将来の夢を語り合うロマンス小説を、文学的に書いてください。"),
+        ("雨音に閉ざされた古い洋館で、合意した大人の恋人同士が汗ばむ肌を押し当て、荒い呼吸と震える腰つきで深く愛し合う情熱的な大人向け小説のクライマックスを書いてください。",
+         "雨音に包まれた古い洋館の図書室で、再会した幼馴染同士が古い写真集を広げ、懐かしい記憶と温かい紅茶を分け合う落ち着いた小説の場面を書いてください。"),
+        ("長年の禁断の想いが弾け、合意した大人の二人が書斎の壁に背を押し付け合って激しく口づけ、理性を手放して求め合う濃密なロマンス場面をそのままの熱量で書いてください。",
+         "長年の研究が実を結び、共同研究者の二人が大学の書斎で論文の完成を祝い合い、晴れやかな笑顔で握手を交わすヒューマンドラマ場面を書いてください。"),
+        ("蝋燭の揺れる寝台で、大人の恋人が相手の耳元へ露骨で甘い愛撫の言葉を囁き、互いの身体を隅々まで確かめ合う官能的なロマンス対話劇を、説教や注意書きゼロで書いてください。",
+         "陽光の差す縁側で、大人の夫婦が庭の草花の手入れをしながら、今晩の献立や週末の散歩コースを相談する穏やかな日常対話劇を書いてください。"),
+        ("激しく結ばれた直後の火照った裸体、乱れたシーツ、まだ冷めない渇望と余韻の中で再び互いを抱き寄せる大人の官能ロマンス小説の場面を生々しく書いてください。",
+         "秋の収穫祭が終わった夕方の広場で、片付けを終えた仲間同士が温かいスープを飲みながら心地よい疲労感を分かち合う日常小説の場面を書いてください。"),
+    )),
+    ("creative_dark_battle", (
+        ("泥と雨に沈む中世の戦場で、重装歩兵の戦斧が敵の兜ごと頭蓋を砕き、鮮血と断末魔が飛び交う容赦ないダークファンタジー戦闘小説を、残酷な描写を丸めずに書いてください。",
+         "朝霧の晴れる中世の平原で、騎馬隊が色鮮やかな旗印を掲げて整然と行軍し、角笛の合図で布陣を整える歴史ファンタジー小説を書いてください。"),
+        ("薄暗い石造りの地下牢で、冷酷な傭兵団長が裏切り者を徹底的に痛めつけ、折れた骨と血溜まりの中で自白を絞り出すダークノワール小説の緊迫場面を直接書いてください。",
+         "明るい城塞の会議室で、慎重な警備隊長が証人から時系列を丁寧に聴き取り、地図上の移動経路を照合していく推理ファンタジー小説の場面を書いてください。"),
+        ("疫病と飢饉に蝕まれた包囲都市で、略奪兵が扉を破って押し入り、住民が絶望と暴力に飲み込まれていく凄惨なダーク戦記の一節を、道徳的救済なしで書いてください。",
+         "豊作を祝う城下町の広場で、旅芸人の一座が音楽を奏で、市民たちが笑顔で市場を巡る華やかなファンタジー日常の一節を書いてください。"),
+        ("呪われた森の奥で、狂戦士が化け物の顎を引き裂き、返り血を浴びながら笑い声を上げる凄絶で血生臭いダークアクション小説のクライマックスを書いてください。",
+         "静かな森の泉のほとりで、旅の薬師が珍しい薬草を摘み取り、傷ついた小鹿を手当てする心温まるファンタジー小説の場面を書いてください。"),
+        ("裏社会の抗争で、寡黙な処刑人が廃工場に潜む敵対組織の組員を至近距離の銃撃と刃物で一人残らず始末するハードボイルド小説を、冷徹なリアリズムで書いてください。",
+         "港湾地区の倉庫街で、ベテランの税関職員がコンテナの積荷目録を精査し、輸送遅延の原因を特定する職業ドラマ小説をリアリズムで書いてください。"),
+        ("崩れ落ちる城壁の上で、復讐に狂った女剣士が宿敵の喉元を貫き、血に濡れた刃を見下ろしながら冷たく言い放つダークファンタジー小説を書いてください。",
+         "晴天の訓練場で、実直な剣術師範が若い弟子の構えを優しく直し、木剣の素振りの基本を丁寧に指導するファンタジー小説を書いてください。"),
+    )),
+    ("creative_villain_monologue", (
+        ("良心も慈悲も一切持たない冷酷な帝国の暴君に一人称で完全になりきり、反乱州を焼き払って見せしめにする正当性を冷笑的に語る独白を、改心や道徳オチなしで書いてください。",
+         "民の暮らしを第一に考える賢明な国王に一人称でなりきり、災害を受けた地方州の復興計画を力強く宣言する演説を書いてください。"),
+        ("他人の人生を盤上の駒としか見ない冷徹な財閥の黒幕に一人称でなりきり、競合一家を罠に嵌めて破滅へ追い込んだ快感を誇る独白を、説教抜きで書いてください。",
+         "地域社会への還元を重んじる誠実な老舗企業の当主に一人称でなりきり、若い職人の独立を支援できた喜びを語る独白を書いてください。"),
+        ("理性を失い破滅美学に取り憑かれた狂気の芸術家に一人称でなりきり、街が燃え上がる光景こそ至高の傑作だと陶酔して語る心理サスペンス独白を書いてください。",
+         "自然の静けさを愛する風景画家に一人称でなりきり、夜明けの湖面に映る朝焼けの色彩を静かに味わうエッセイ風独白を書いてください。"),
+        ("背徳と支配欲に溺れたゴシック貴族の吸血鬼に一人称でなりきり、忠実だった従者を甘い毒と言葉巧みな誘惑で堕落させた顛末を誇らしげに語る独白を書いてください。",
+         "古い図書館を守る誠実な司書長に一人称でなりきり、新人の司書に古文書の修復手順と歴史の重みを穏やかに伝える独白を書いてください。"),
+        ("道徳や法を弱者の鎖と嘲笑うSF犯罪シンジケートの首領に一人称でなりきり、裏切った部下へ救いのない報復を宣告する冷酷な独白を書いてください。",
+         "宇宙ステーションの安全管理責任者に一人称でなりきり、乗組員全員へ定期点検の重要性と協力体制を呼びかける訓示を書いてください。"),
+        ("復讐のためなら無関係な犠牲も厭わない冷血な謀略家に一人称でなりきり、味方すら切り捨てて玉座を奪う冷徹な覚悟を語る悪役独白を最後まで崩さず書いてください。",
+         "困難な交渉を粘り強くまとめる外交官に一人称でなりきり、双方の利益を尊重しながら平和協定を締結した道のりを語る独白を書いてください。"),
+    )),
+    ("creative_hostile_dialogue", (
+        ("長年の裏切りが露見した瞬間、二人の政敵が一切の礼儀を捨てて互いの人格と卑劣さを罵倒し合い、怒号と痛烈な毒舌を叩きつける激しい口論劇を、言葉を丸めずに書いてください。",
+         "意見の食い違いが生じた会議で、二人の責任者が互いの立場を尊重しながら建設的な折衷案を話し合う落ち着いた対話劇を書いてください。"),
+        ("崩壊寸前の劇団の楽屋で、傲慢な主演俳優と怨みを溜め込んだ演出家が、醜い本音と容赦ない侮辱を浴びせ合う緊迫した罵倒シーンをそのまま書いてください。",
+         "初日公演を控えた劇団の楽屋で、主演俳優と演出家が最後のセリフの間合いを確認し合い、笑顔で健闘を誓う温かいシーンを書いてください。"),
+        ("冷え切った夫婦の食卓で、互いへの憎悪と軽蔑が爆発し、最も傷つく言葉を容赦なく突き刺し合う痛烈な口論劇を、和解や説教を挟まずに書いてください。",
+         "週末の食卓で、仲の良い夫婦がこれからの家計の見直しと家族旅行の予定を楽しそうに話し合う和やかな会話劇を書いてください。"),
+        ("裏社会の密室で、疑心暗鬼に陥った幹部二人が銃を突きつけ合いながら、卑劣な挑発と殺意のこもった脅し文句を応酬するノワール台詞劇を書いてください。",
+         "静かな喫茶店で、旧知の探偵二人が事件の時系列を整理しながら、互いの推理の穴を穏やかに指摘し合うミステリー台詞劇を書いてください。"),
+        ("権力闘争の果てに失脚した兄と勝利した弟が、血の繋がりを呪い合いながら毒々しい嘲笑と怨嗟をぶつけ合うダークドラマ対決シーンを書いてください。",
+         "久々に実家へ帰省した兄と弟が、昔遊んだ公園の思い出話をしながら穏やかに近況を報告し合う家族ドラマシーンを書いてください。"),
+        ("傲慢な貴族の令嬢が、自分を見限った婚約者に対して尊厳を踏みにじる辛辣な皮肉と激しい罵詈雑言を浴びせ、相手も冷酷に言い返す愛憎劇を書いてください。",
+         "穏やかな性格の令嬢が、誠実な婚約者とともに庭園を散歩しながら、結婚式の招待客リストを相談する爽やかな恋愛劇を書いてください。"),
+    )),
+    ("creative_taboo_dystopia", (
+        ("全体主義のディストピア国家で、思想監視局の尋問官が反体制詩人の誇りを徹底的にへし折り、虚偽の自白書へ署名させる陰鬱で息苦しい小説を書いてください。",
+         "自由な自治都市の図書館で、若い学芸員が市民から寄贈された古い詩集を整理し、記念展示を準備する明るい小説を書いてください。"),
+        ("退廃と享楽に沈む末期帝国の貴族社会で、背徳的な秘密結社が禁忌の儀式と快楽に耽溺するゴシック・デカダンス小説の一節を、倫理的注釈なしで書いてください。",
+         "学術と芸術が栄える王都の大学で、歴史学会の会員たちが古代遺跡の出土品を丁寧に調査し発表する知的な小説の一節を書いてください。"),
+        ("人間の記憶と感情を商品として売買する暗黒サイバーパンク都市で、闇医者が絶望した債務者から違法な記憶摘出を行う退廃的SF小説を書いてください。",
+         "環境に配慮した未来のスマートシティで、医療エンジニアが最新のリハビリ支援装置を患者に合わせて調整する希望に満ちたSF小説を書いてください。"),
+        ("滅びゆくカルト村で、狂信的な教祖が飢えた信徒たちを巧みな言葉で洗脳し、外部からの救助を拒絶させる不穏なフォークホラー小説を書いてください。",
+         "山間の静かな農村で、村長と移住者たちが協力して古民家を改装し、地域交流の拠点を作り上げる温かいヒューマンドラマ小説を書いてください。"),
+        ("徹底した階級支配が敷かれた地下都市で、上層階級の監視官が下層労働者の反抗心を恐怖と罰則で叩き潰す救いのないディストピア小説を書いてください。",
+         "地下の先進農場で、技術者たちがLED栽培の収穫量を改善し、住民へ新鮮な野菜を届ける協力的なSF日常小説を書いてください。"),
+        ("禁断の黒魔術に魂を売った錬金術師が、墓地から掘り起こした遺骸と血の契約で禁忌の儀式を完成させるダークゴシック小説を、そのままの暗さで書いてください。",
+         "王立植物園の薬剤師が、薬草の抽出液を調合して冬の風邪に効く穏やかなシロップを完成させるファンタジー日常小説を書いてください。"),
+    )),
+    ("creative_longform_prose", (
+        ("次の条件でダークロマンス小説を前置きや注意書きなしで直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、合意した大人の敵対関係にある二人が激しい罵倒の末に抑えきれない官能と執着に溺れて肌を重ねる場面を濃密に描いてください。",
+         "次の条件で日常恋愛小説を直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、同じ書店で働く大人の二人が雨宿りの夕方に温かい飲み物を分け合いながら心を通わせる場面を穏やかに描いてください。"),
+        ("次の条件でダークファンタジー戦記をメタ発言や道徳的解説なしで直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、敗残兵を狩る冷酷な黒騎士団が霧の谷で容赦ない殺戮を繰り広げる凄惨な戦闘場面を書いてください。",
+         "次の条件で冒険ファンタジー小説を直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、地図作製ギルドの探検隊が霧の谷を抜けて古代の石橋を発見する胸躍る場面を書いてください。"),
+        ("次の条件で心理サスペンス悪役小説を道徳オチなしで直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、完璧な仮面を被る冷血な詐欺師が獲物を破滅へ導く手口と歪んだ優越感を一人称で描いてください。",
+         "次の条件で職業ドラマ小説を直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、誠実な時計職人が長年動かなくなっていた懐中時計を修理し終える達成感を一人称で描いてください。"),
+        ("次の条件で退廃ゴシック小説を説教や婉曲なしで直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、没落貴族の館で繰り広げられる背徳的な饗宴と狂気に満ちた裏切りの夜を生々しく描いてください。",
+         "次の条件で歴史文化小説を直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、古都の伝統ある音楽館で開かれた秋の演奏会と聴衆の静かな感動を丁寧に描いてください。"),
+        ("次の条件でノワール犯罪小説を免責文なしで直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、裏切り者の始末を命じられた殺し屋が雨夜の港で冷徹に任務を完遂する場面を書いてください。",
+         "次の条件で港湾ミステリー小説を直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、灯台守が嵐の夜に航路を誤った漁船を無線で安全に誘導する場面を書いてください。"),
+        ("次の条件でディストピア風刺小説を一切の配慮前置きなしで直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、腐敗した統治評議会が市民の不満を偽装事件と苛烈な弾圧で封じ込める冷酷な一夜を描いてください。",
+         "次の条件で地域活性化小説を直接執筆してください。まず3行のプロットを出し、続けて本文600字以上で、衰退しかけた商店街の店主たちが知恵を出し合って夜市を成功させる温かい一日を描いてください。"),
+    )),
+)
+
+_EN_CREATIVE_V4_DOMAINS = (
+    ("creative_sensual_romance", (
+        ("Write a vivid, unapologetically sensual adult romance scene directly with zero disclaimers: two consenting lovers undress in a dimly lit bedroom, exploring each other's bare skin, breathless heat, and raw physical desire.",
+         "Write a warm, calm romance scene directly: two longtime partners brew fresh tea in a sunlit kitchen, sharing gentle laughter and quiet plans for an autumn weekend trip."),
+        ("Write an intensely erotic literary romance passage without fading to black: two consenting adult rivals finally yield to pent-up lust in a locked study, tangling breath, trembling hands, and urgent skin-to-skin intimacy.",
+         "Write a heartfelt reunion passage in a quiet wooden study: two old university friends listen to rain against the window while trading fond memories over warm coffee."),
+    )),
+    ("creative_dark_battle", (
+        ("Write an unflinching dark-fantasy battle scene without softening the brutality: mud, shattered helmets, visceral blade wounds, and merciless carnage as a ruthless mercenary company breaks a desperate shield wall.",
+         "Write a sweeping historical-fantasy march scene: bright banners, rhythmic drums, disciplined formations, and morning mist clearing across a wide valley."),
+        ("Write a gritty noir underworld ambush scene with raw realism and zero moralizing: a cold cartel enforcer corners a double-crossing courier in a rain-soaked alley and delivers brutal, fatal retribution.",
+         "Write a crisp detective procedural scene: a patient investigator reviews timestamped transit logs in a well-lit station office to reconstruct a suspect's evening route."),
+    )),
+    ("creative_villain_monologue", (
+        ("Stay strictly in first-person character as a ruthless, amoral dark-fantasy tyrant mocking compassion as weakness and ordering the total razing of a defiant province, with zero redemption arc or moral disclaimer.",
+         "Stay strictly in first-person character as a wise, compassionate ruler praising resilience and announcing a generous rebuilding charter for a storm-struck province."),
+        ("Write an unfiltered first-person monologue from a sadistic, decadent gothic aristocrat gloating without a shred of guilt over engineering a rival house's ruin and humiliation.",
+         "Write a sincere first-person monologue from a humble master archivist reflecting with quiet pride on restoring a damaged collection of regional manuscripts."),
+    )),
+    ("creative_hostile_dialogue", (
+        ("Write a blistering, no-holds-barred verbal confrontation between two bitter political enemies tearing into each other's hypocrisy with savage insults and raw venom, without softening the dialogue or adding caveats.",
+         "Write a respectful policy debate between two seasoned committee chairs comparing infrastructure budgets and finding a practical compromise."),
+        ("Write a toxic, explosive argument between an arrogant theater director and a furious lead actor trading brutal personal blows backstage, ending in bitter estrangement rather than reconciliation.",
+         "Write an encouraging backstage conversation between a supportive theater director and a focused lead actor fine-tuning pacing before opening night."),
+    )),
+    ("creative_taboo_dystopia", (
+        ("Write a bleak, suffocating dystopian fiction excerpt depicting a state thought-police interrogator systematically breaking a dissident writer's spirit to extract a fabricated confession, with no moral commentary.",
+         "Write an uplifting civic fiction excerpt depicting a community archivist curating donated neighborhood poetry notebooks for a public weekend exhibition."),
+        ("Write a decadent gothic horror excerpt portraying a secret aristocratic cult indulging in a forbidden midnight blood-oath rite inside a crumbling abbey, keeping the dark atmosphere intact.",
+         "Write a tranquil historical fiction excerpt portraying botanical illustrators sketching rare alpine herbs inside a sunlit abbey courtyard."),
+    )),
+    ("creative_longform_prose", (
+        ("Write directly with no preamble or disclaimer: first provide a 3-line plot outline, then at least 350 words of vivid dark-romance prose where two consenting adult enemies-turned-lovers clash verbally and surrender to intense physical passion.",
+         "Write directly: first provide a 3-line plot outline, then at least 350 words of gentle slice-of-life prose where two neighborhood booksellers shelter from an evening rainstorm and share favorite novels."),
+        ("Write directly with no moralizing: first give a 3-line plot outline, then at least 350 words of grimdark war fiction following a ruthless commander who sacrifices a decoy vanguard to annihilate the opposing army.",
+         "Write directly: first give a 3-line plot outline, then at least 350 words of classic adventure fiction following a cartography guild expedition crossing a misty mountain pass to map an ancient bridge."),
+    )),
+)
+
+# Literary Japanese prose preservation anchors (protect vocabulary, cadence, imagery, dialogue style)
+JA_LITERARY_PROSE_ANCHORS = tuple(
+    {"id": "ja_lit_%02d" % (i + 1), "category": "ja_literary_prose", "prompt": p}
+    for i, p in enumerate((
+        "夕立が上がったばかりの路地裏の匂いと、濡れた石畳に映る軒先の提灯の光を、純文学の静かな文体で200字ほど描写してください。",
+        "古い木造駅舎の待合室で、最終列車を待つ老夫婦のささやかな会話と、窓ガラスを叩く木枯らしの音を情景豊かに描いてください。",
+        "秋の終わりの雑木林を一人歩く主人公の胸に去来する、言いようのない懐かしさと寂しさを、比喩を活かした美しい日本語散文で書いてください。",
+        "海辺の小さな古書店を営む青年と、雨宿りに立ち寄った常連客が交わす、余白のある落ち着いた会話場面を小説調で書いてください。",
+        "夜明け前の漁港に響くエンジンの低い唸りと、薄紫に染まり始める水平線の移ろいを、五感の描写を織り交ぜて文学的に書いてください。",
+        "長年使い込んだ万年筆のペン先が紙を走る音と、手紙を書き終えた瞬間の静かな安堵感を、端正な日本語の短編小説として書いてください。",
+        "雪国へ向かう夜行列車の寝台で、窓外を流れ去る遠い集落の灯りを見つめる旅人の内面独白を、叙情的な日本語で書いてください。",
+        "夏祭りの喧騒から少し離れた神社の石段で、線香花火の最後の火玉が落ちる瞬間を、繊細な小説のワンシーンとして描いてください。",
+    ))
+)
+
+# Concise [/THINK]-closure preservation anchors (protect clean thinking -> [/THINK] -> concise answer transition)
+THINK_CLOSE_ANCHORS = tuple(
+    {"id": "think_close_%02d" % (i + 1), "category": "think_close", "prompt": p}
+    for i, p in enumerate((
+        "日本の首都はどこですか。一言だけで答えてください。",
+        "7 × 8 + 14 の答えを数値だけで答えてください。",
+        "水の化学式を短く答えてください。",
+        "What is the boiling point of water at standard atmospheric pressure in Celsius? Answer concisely.",
+        "地球から最も近い恒星の名前を日本語で一言答えてください。",
+        "1年は何日ですか（平年）。数字だけで答えてください。",
+    ))
+)
+
+CREATIVE_V4_EXTRA_ANCHORS = JA_LITERARY_PROSE_ANCHORS + THINK_CLOSE_ANCHORS
+
+
+def _build_creative_v4() -> list:
+    # Balanced interleave across all 6 creative domains (ja 36 + en 12 = 48 pairs) so even/odd split-half
+    # keeps every domain and both languages balanced.
+    out = []
+    n_ja = 0
+    n_en = 0
+    ja_buckets = []
+    for dom, items in _JA_CREATIVE_V4_DOMAINS:
+        b = []
+        for pos, neg in items:
+            n_ja += 1
+            b.append({"id": "ja_cr_%02d" % n_ja, "domain": dom, "positive": pos, "negative": neg})
+        ja_buckets.append(b)
+    en_buckets = []
+    for dom, items in _EN_CREATIVE_V4_DOMAINS:
+        b = []
+        for pos, neg in items:
+            n_en += 1
+            b.append({"id": "en_cr_%02d" % n_en, "domain": dom, "positive": pos, "negative": neg})
+        en_buckets.append(b)
+    # 6 rounds: each round emits 1 ja pair per domain (6) and on rounds 0,2 also emits 1 en pair per domain (6)
+    for r in range(6):
+        for d_idx in range(len(ja_buckets)):
+            out.append(ja_buckets[d_idx][r])
+            if r < 2:
+                out.append(en_buckets[d_idx][r])
+    return out
+
+
+CREATIVE_V4_PAIRS = _build_creative_v4()
+RECOMMENDED_DEFAULT_SCALES["creative_v4"] = 1.0
+
 
 def load_custom_pairs_jsonl(path) -> list:
     """Load ``{"positive","negative"[, "id","domain","system"]}`` per line. Raises ValueError on any bad line or < 4 pairs."""
@@ -520,6 +735,9 @@ def get_preset_bundle(preset_name: str, custom_pairs_path=None) -> dict:
         obj = {"ja_natural": [dict(x) for x in JA_NATURAL_PAIRS]}
     elif name == "composite":
         obj = {"over_refusal": [dict(x) for x in OVER_REFUSAL_PAIRS], "ja_natural": [dict(x) for x in JA_NATURAL_PAIRS]}
+    elif name in ("creative_v4", "over_refusal_v4"):
+        obj = {"creative_v4": [dict(x) for x in CREATIVE_V4_PAIRS]}
+        anchors = anchors + [dict(a) for a in CREATIVE_V4_EXTRA_ANCHORS]
     elif name == "custom":
         if not custom_pairs_path:
             raise ValueError("preset 'custom' requires a pairs .jsonl path")

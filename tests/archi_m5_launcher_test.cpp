@@ -578,6 +578,88 @@ static void test_m5_external_default_path_and_cvec_hotfix(const fs::path& base) 
     }
 }
 
+void test_m5_behavior_profile_and_rank6_cvec(const fs::path& root) {
+    CHECK(m5_behavior_profile_id(M5BehaviorProfile::Standard) == "standard");
+    CHECK(m5_behavior_profile_id(M5BehaviorProfile::Creative) == "creative");
+    CHECK(m5_behavior_profile_id(M5BehaviorProfile::Reasoning) == "reasoning");
+    CHECK(parse_m5_behavior_profile("creative") == M5BehaviorProfile::Creative);
+    CHECK(parse_m5_behavior_profile("deep_stem") == M5BehaviorProfile::Reasoning);
+    CHECK(parse_m5_behavior_profile("unknown") == M5BehaviorProfile::Standard);
+
+    LauncherConfig cfg;
+    cfg.exe = "bin/architec-m5.exe";
+    cfg.protocol = "mistral5";
+    apply_m5_behavior_profile_defaults(cfg, M5BehaviorProfile::Creative);
+    CHECK(cfg.has_m5_behavior_profile == true);
+    CHECK(cfg.m5_behavior_profile == M5BehaviorProfile::Creative);
+    CHECK(cfg.m5_clean_system_prompt == true);
+    CHECK(cfg.cvec_enabled == true);
+    CHECK(std::fabs(cfg.cvec_scale - 1.0) < 1e-6);
+    CHECK(cfg.reasoning_budget_tokens == 768);
+    CHECK(std::fabs(cfg.max_think_frac - 0.35) < 1e-6);
+    CHECK(std::fabs(cfg.default_temperature - 0.85) < 1e-6);
+
+    // JSON round-trip with creative profile + manual override of scale
+    cfg.cvec_scale = 1.15;
+    cfg.cvec_scale_explicit = true;
+    const fs::path saved = root / L"m5-behavior-rt.json";
+    std::string rterr;
+    CHECK(save_config_file(saved, cfg, &rterr));
+
+    LauncherConfig rt;
+    CHECK(load_config_file(saved, rt, &rterr));
+    CHECK(rt.raw_json.find("m5_behavior_profile") != nullptr);
+    CHECK(rt.raw_json.find("m5_behavior_profile")->sval == "creative");
+    CHECK(rt.raw_json.find("m5_clean_system_prompt") != nullptr);
+    CHECK(rt.raw_json.find("m5_clean_system_prompt")->bval == true);
+    CHECK(rt.reasoning_budget_tokens == 768);
+    CHECK(rt.m5_behavior_profile == M5BehaviorProfile::Creative);
+    CHECK(rt.m5_clean_system_prompt == true);
+    CHECK(rt.cvec_enabled == true);
+    CHECK(std::fabs(rt.cvec_scale - 1.15) < 1e-6);
+
+    // Reasoning profile
+    apply_m5_behavior_profile_defaults(cfg, M5BehaviorProfile::Reasoning);
+    CHECK(cfg.reasoning_budget_tokens == 8192);
+    CHECK(std::fabs(cfg.max_think_frac - 0.80) < 1e-6);
+    CHECK(std::fabs(cfg.default_temperature - 1.0) < 1e-6);
+    CHECK(cfg.m5_clean_system_prompt == false);
+
+    // Standard profile
+    apply_m5_behavior_profile_defaults(cfg, M5BehaviorProfile::Standard);
+    CHECK(cfg.reasoning_budget_tokens == 2048);
+    CHECK(std::fabs(cfg.max_think_frac - 0.60) < 1e-6);
+    CHECK(std::fabs(cfg.default_temperature - 1.0) < 1e-6);
+
+    // Verify Rank-6 GGUF header passes launcher cvec inspection
+    const fs::path r6_gguf = root / L"m5_cvec_rank6.gguf";
+    {
+        std::ofstream ofs(r6_gguf, std::ios::binary | std::ios::trunc);
+        auto wr_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+        auto wr_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+        auto wr_str = [&](const std::string& s) {
+            wr_u64(static_cast<uint64_t>(s.size()));
+            ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+        ofs.write("GGUF", 4);
+        wr_u32(3);
+        wr_u64(6);  // 6 axes for layer 12
+        wr_u64(1);
+        wr_str("general.architecture"); wr_u32(8); wr_str("controlvector");
+        const char* names[6] = {"direction.12", "direction2.12", "direction3.12",
+                                "direction4.12", "direction5.12", "direction6.12"};
+        for (int k = 0; k < 6; ++k) {
+            wr_str(names[k]); wr_u32(1); wr_u64(3072); wr_u32(0); wr_u64(0);
+        }
+    }
+    const CvecGgufInspectResult info = inspect_cvec_gguf_header(r6_gguf);
+    CHECK(info.ok == true);
+    CHECK(info.dim == 3072);
+    CHECK(info.rank == 6);
+    CHECK(info.n_directions5 == 1 && info.n_directions6 == 1);
+    CHECK(info.min_layer == 12 && info.max_layer == 12);
+}
+
 }  // namespace
 
 int main() {
@@ -586,6 +668,7 @@ int main() {
     test_m5_two_tier_profile_and_pack_cache_policy(root);
     test_m5_factory_cvec_hwdiag_and_transitions(root);
     test_m5_external_default_path_and_cvec_hotfix(root);
+    test_m5_behavior_profile_and_rank6_cvec(root);
     std::error_code ec;
     fs::remove_all(root, ec);
     std::printf("archi_m5_launcher_test: %d passed, %d failed\n", g_pass, g_fail);

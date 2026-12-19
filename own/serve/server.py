@@ -453,12 +453,17 @@ class Service:
         return matches_model_id(requested, self.model_name)
 
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None, default_temperature=None, default_enable_thinking=None, max_think_frac=0.75, default_reasoning_effort=None):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None, default_temperature=None, default_enable_thinking=None, max_think_frac=0.75, default_reasoning_effort=None, m5_behavior_profile=None, m5_clean_system_prompt=None):
         self.ephemeral = bool(ephemeral)
         self.top_nsigma_default = top_nsigma_default if top_nsigma_default and top_nsigma_default > 0.0 else -1.0
         self.default_temperature = resolve_default_temperature(default_temperature) if default_temperature is not None else None
         self.default_enable_thinking = resolve_default_enable_thinking(default_enable_thinking) if default_enable_thinking is not None else None
         self.default_reasoning_effort = resolve_default_reasoning_effort(default_reasoning_effort) if default_reasoning_effort is not None else None
+        self.m5_behavior_profile = m5.resolve_m5_behavior_profile(m5_behavior_profile)
+        if m5_clean_system_prompt is None:
+            self.m5_clean_system_prompt = (self.m5_behavior_profile == "creative")
+        else:
+            self.m5_clean_system_prompt = bool(m5_clean_system_prompt)
         self.max_think_frac = float(max_think_frac) if max_think_frac is not None else 0.75
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.is_ds41 = ds41.is_deepseek41_model(tok, tmpl, {"protocol": protocol} if protocol else None)
@@ -515,9 +520,9 @@ class Service:
             raise ValueError(f"reasoning_budget_tokens={v!r}: expected an integer (0: no budget)")
         return v if v > 0 else None
 
-    def _m5_thinking_budget(self, req, max_new, thinking):
+    def _m5_thinking_budget(self, req, max_new, thinking, *, req_behavior_profile=None):
         """Resolve M5 Thinking Budget Cap: explicit thinking_budget / reasoning_budget_tokens (0 disables)
-        or default int(max_new * max_think_frac) when thinking=True and max_new >= 256."""
+        or per-request m5_behavior_profile or default int(max_new * max_think_frac) when thinking=True."""
         if not thinking:
             return None
         explicit = None
@@ -536,7 +541,20 @@ class Service:
             if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < 0:
                 raise ValueError(f"thinking_budget={explicit!r}: expected an integer >= 0")
             return explicit if explicit > 0 else None
+        if req_behavior_profile is not None:
+            pspec = m5.get_m5_behavior_profile_spec(req_behavior_profile)
+            p_rbt = int(pspec["reasoning_budget_tokens"])
+            p_mtf = float(pspec["max_think_frac"])
+            if p_rbt > 0:
+                if p_mtf > 0.0 and max_new >= 256:
+                    return min(p_rbt, max(1, int(max_new * p_mtf)))
+                return p_rbt
+            if p_mtf > 0.0 and max_new >= 256:
+                return max(1, int(max_new * p_mtf))
+            return None
         if self.reasoning_budget_tokens > 0:
+            if self.m5_behavior_profile is not None and self.max_think_frac > 0.0 and max_new >= 256:
+                return min(self.reasoning_budget_tokens, max(1, int(max_new * self.max_think_frac)))
             return self.reasoning_budget_tokens
         if self.max_think_frac > 0.0 and max_new >= 256:
             return max(1, int(max_new * self.max_think_frac))
@@ -638,6 +656,9 @@ class Service:
         rc["default_reasoning_effort"] = self.default_reasoning_effort
         if self.is_m5:
             rc["lang_guard_supported"] = False
+            rc["m5_behavior_profile"] = self.m5_behavior_profile or "standard"
+            rc["m5_clean_system_prompt"] = bool(self.m5_clean_system_prompt)
+            rc["max_think_frac"] = float(self.max_think_frac)
         return rc
 
     def reset_conversation(self):
@@ -704,7 +725,18 @@ class Service:
             if raw_prefix is not None:
                 cc.validate_architec_prefix(raw_prefix)
             tt = time.time()
+            req_m5_prof = None
             if self.is_m5:
+                eb = req.get("extra_body") if isinstance(req.get("extra_body"), dict) else {}
+                raw_m5p = req.get("m5_behavior_profile", eb.get("m5_behavior_profile"))
+                req_m5_prof = m5.resolve_m5_behavior_profile(raw_m5p) if raw_m5p is not None else None
+                raw_clean_sys = req.get("m5_clean_system_prompt", eb.get("m5_clean_system_prompt"))
+                if raw_clean_sys is not None:
+                    eff_clean_sys = bool(raw_clean_sys)
+                elif req_m5_prof is not None:
+                    eff_clean_sys = bool(m5.get_m5_behavior_profile_spec(req_m5_prof)["m5_clean_system_prompt"])
+                else:
+                    eff_clean_sys = self.m5_clean_system_prompt
                 # Tekken v15: no radical fold / Language Guard on this path
                 messages = list(req.get("messages") or [])
                 if rf_spec is not None:
@@ -721,6 +753,7 @@ class Service:
                     reasoning_effort=r_effort,
                     response_format=rf_spec,
                     add_generation_prompt=True,
+                    clean_system_prompt=eff_clean_sys,
                 )
                 ids = m5.encode_m5_prompt(self.tok, prompt, special_spans)
                 rec["prompt_cache_hit"] = False
@@ -810,11 +843,15 @@ class Service:
             max_new = max(1, min(int(want), ctx - len(ids)) if ctx else int(want))
             sampling = {k: req.get(k) for k in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
                                                 "frequency_penalty", "presence_penalty", "seed", "logit_bias")}
-            if sampling.get("temperature") is None and not internal_keepwarm and self.default_temperature is not None:
-                sampling["temperature"] = self.default_temperature
+            if sampling.get("temperature") is None and not internal_keepwarm:
+                if self.is_m5 and req_m5_prof is not None:
+                    sampling["temperature"] = float(m5.get_m5_behavior_profile_spec(req_m5_prof)["default_temperature"])
+                elif self.default_temperature is not None:
+                    sampling["temperature"] = self.default_temperature
             if self.is_m5 and not internal_keepwarm:
-                m5.apply_m5_sampling_defaults(sampling)
-                m5_tb = self._m5_thinking_budget(req, max_new, thinking)
+                eff_m5_samp_prof = req_m5_prof if req_m5_prof is not None else self.m5_behavior_profile
+                m5.apply_m5_sampling_defaults(sampling, behavior_profile=eff_m5_samp_prof)
+                m5_tb = self._m5_thinking_budget(req, max_new, thinking, req_behavior_profile=req_m5_prof)
                 if m5_tb is not None and m5_tb > 0:
                     if isinstance(self.engine, ArchitecEngine):
                         sampling["max_think_tokens"] = m5_tb
@@ -1418,20 +1455,38 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     def_temp = resolve_default_temperature(cfg.get("_cli_default_temperature"), cfg)
     def_en_think = resolve_default_enable_thinking(cfg.get("_cli_default_enable_thinking"), cfg)
     def_r_effort = resolve_default_reasoning_effort(cfg.get("_cli_default_reasoning_effort"), cfg)
+    # M5-specific 3-stage behavior profile (standard / creative / reasoning)
+    raw_m5_prof = cfg.get("_cli_m5_behavior_profile")
+    if raw_m5_prof is None:
+        raw_m5_prof = cfg.get("m5_behavior_profile")
+    m5_prof = m5.resolve_m5_behavior_profile(raw_m5_prof)
+    raw_m5_clean = cfg.get("_cli_m5_clean_system_prompt")
+    if raw_m5_clean is None:
+        raw_m5_clean = cfg.get("m5_clean_system_prompt")
+    m5_clean_sys = None if raw_m5_clean is None else bool(raw_m5_clean)
+
     rbt = cfg.get("_cli_reasoning_budget_tokens")
     if rbt is None:
         rbt = cfg.get("reasoning_budget_tokens")
+    if rbt is None and m5_prof is not None:
+        rbt = int(m5.get_m5_behavior_profile_spec(m5_prof)["reasoning_budget_tokens"])
     if isinstance(rbt, float) and rbt.is_integer():
         rbt = int(rbt)
     if rbt is not None and (isinstance(rbt, bool) or not isinstance(rbt, int) or rbt < 0):
         raise ValueError(f'"reasoning_budget_tokens" must be an integer >= 0, not {rbt!r}')
     mtf = cfg.get("_cli_max_think_frac")
     if mtf is None:
-        mtf = cfg.get("max_think_frac", 0.75)
+        mtf = cfg.get("max_think_frac")
+    if mtf is None:
+        mtf = float(m5.get_m5_behavior_profile_spec(m5_prof)["max_think_frac"]) if m5_prof is not None else 0.75
     mtf = float(mtf)
     if mtf < 0.0 or mtf > 1.0:
         raise ValueError(f'"max_think_frac" must be in [0.0, 1.0], not {mtf!r}')
     rbt = int(rbt or 0)
+    if def_temp is None and m5_prof is not None:
+        def_temp = float(m5.get_m5_behavior_profile_spec(m5_prof)["default_temperature"])
+    if m5_clean_sys is None and m5_prof is not None:
+        m5_clean_sys = bool(m5.get_m5_behavior_profile_spec(m5_prof)["m5_clean_system_prompt"])
     eff_env = dict(cfg.get("env") or {}) if isinstance(cfg.get("env"), dict) else ({} if eph else cfg.get("env"))
     if eph and isinstance(eff_env, dict):
         eff_env["ARCHI_EPHEMERAL"] = "1"
@@ -1444,6 +1499,17 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
         proto = "mistral5"
     else:
         proto = cfg.get("protocol")
+    if proto == "mistral5" and m5_prof == "creative":
+        cv_raw = cfg.get("control_vector") if isinstance(cfg.get("control_vector"), dict) else {}
+        if "enabled" not in cv_raw and (not isinstance(cv_cli, dict) or cv_cli.get("enabled") is None):
+            cv_auto_cli = dict(cv_cli or {}, enabled=True)
+            if "default_scale" not in cv_raw and cv_auto_cli.get("default_scale") is None:
+                cv_auto_cli["default_scale"] = float(m5.get_m5_behavior_profile_spec("creative")["cvec_default_scale"])
+            try:
+                cvec_cfg = cv.resolve_cvec_config(cfg, list(cfg.get("args", [])), env=eff_env, cli_overrides=cv_auto_cli, repo_root=root)
+                cv_cli = cv_auto_cli
+            except ValueError:
+                pass
     if engine_kind == "mock":
         mock_ctx = mctx if mctx is not None else 8192
         mock_vis = None if proto == "mistral5" else MockVision()
@@ -1453,7 +1519,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
                        conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
                        ephemeral=eph, protocol=proto, default_temperature=def_temp,
                        default_enable_thinking=def_en_think, max_think_frac=mtf,
-                       default_reasoning_effort=def_r_effort)
+                       default_reasoning_effort=def_r_effort,
+                       m5_behavior_profile=m5_prof, m5_clean_system_prompt=m5_clean_sys)
     job = WinJob()
     raw_args = list(cfg.get("args", []))
     if mctx is not None:
@@ -1504,7 +1571,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
                   conversation_save_dir=conv_dir, api_key=api_key, top_nsigma_default=tns_default,
                   ephemeral=eph, protocol=proto, default_temperature=def_temp,
                   default_enable_thinking=def_en_think, max_think_frac=mtf,
-                  default_reasoning_effort=def_r_effort)
+                  default_reasoning_effort=def_r_effort,
+                  m5_behavior_profile=m5_prof, m5_clean_system_prompt=m5_clean_sys)
     svc.winjob = job
     return svc
 
@@ -1581,6 +1649,10 @@ def main(argv=None):
                     help="default enable_thinking when requests omit it (off: disable thinking)")
     ap.add_argument("--default-reasoning-effort", choices=["auto", "none", "low", "medium", "high", "max"], default=None,
                     help="default reasoning_effort when requests omit it (M5 instant reply: none)")
+    ap.add_argument("--m5-behavior-profile", choices=["auto", "standard", "creative", "reasoning"], default=None,
+                    help="M5 behavior profile: standard (balanced) | creative (Creative Uncensored) | reasoning (Deep STEM)")
+    ap.add_argument("--m5-clean-system-prompt", choices=["auto", "on", "off"], default=None,
+                    help="M5 clean system prompt mode (on: suppress generic boilerplate assistant system prompts)")
     ap.add_argument("--max-context", type=int, default=None,
                     help="override engine --max-context tokens (e.g. 65536 for 64K)")
     ap.add_argument("--ephemeral", dest="ephemeral", action="store_true", default=None,
@@ -1601,6 +1673,11 @@ def main(argv=None):
         cfg = dict(cfg, _cli_default_enable_thinking=a.default_enable_thinking)
     if a.default_reasoning_effort is not None:
         cfg = dict(cfg, _cli_default_reasoning_effort=a.default_reasoning_effort)
+    if a.m5_behavior_profile is not None:
+        cfg = dict(cfg, _cli_m5_behavior_profile=a.m5_behavior_profile)
+    if a.m5_clean_system_prompt is not None:
+        if a.m5_clean_system_prompt in ("on", "off"):
+            cfg = dict(cfg, _cli_m5_clean_system_prompt=(a.m5_clean_system_prompt == "on"))
     if a.ephemeral is not None:
         cfg = dict(cfg, _cli_ephemeral=a.ephemeral)
     if a.max_context is not None:

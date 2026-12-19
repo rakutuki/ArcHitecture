@@ -330,6 +330,8 @@ struct M5TurnCheckpoint {
     float cvec_scale2 = 1.0f;
     float cvec_scale3 = 1.0f;
     float cvec_scale4 = 1.0f;
+    float cvec_scale5 = 1.0f;
+    float cvec_scale6 = 1.0f;
     std::vector<M5DsaSnap> dsa_snaps;
     std::vector<M5GdpSnap> gdp_snaps;
 };
@@ -384,6 +386,22 @@ public:
             return false;
         }
 
+        // Cache host copy of hc_head_read.weight (3-stream readout weights) before any mapping release.
+        has_hc_head_read_ = false;
+        h_hc_head_read_ = {0.0f, 0.0f, 0.0f};
+        {
+            const auto& hhr = model_.hc_head_read();
+            if (hhr.data != nullptr && hhr.numel() >= 3u) {
+                std::vector<float> tmp_hhr;
+                if (tensor_to_f32_vec(hhr.data, hhr.gtype, (size_t) hhr.numel(), tmp_hhr) && tmp_hhr.size() >= 3u) {
+                    h_hc_head_read_[0] = tmp_hhr[0];
+                    h_hc_head_read_[1] = tmp_hhr[1];
+                    h_hc_head_read_[2] = tmp_hhr[2];
+                    has_hc_head_read_ = true;
+                }
+            }
+        }
+
         // Load optional ControlVector (host side first so VRAM planner accounts for it).
         M5CvecHostData cvec_host{};
         if (!cfg_.cvec_opts.files.empty()) {
@@ -432,12 +450,16 @@ public:
             req_cvec_scale2_ = 1.0f;
             req_cvec_scale3_ = 1.0f;
             req_cvec_scale4_ = 1.0f;
+            req_cvec_scale5_ = 1.0f;
+            req_cvec_scale6_ = 1.0f;
         } else {
             req_cvec_on_ = false;
             req_cvec_scale1_ = 1.0f;
             req_cvec_scale2_ = 1.0f;
             req_cvec_scale3_ = 1.0f;
             req_cvec_scale4_ = 1.0f;
+            req_cvec_scale5_ = 1.0f;
+            req_cvec_scale6_ = 1.0f;
         }
         q_->wait();
 
@@ -687,6 +709,8 @@ public:
         fused_flags_ = 0u;
         d_output_norm_ = nullptr;
         d_hc_head_read_ = nullptr;
+        has_hc_head_read_ = false;
+        h_hc_head_read_ = {0.0f, 0.0f, 0.0f};
         d_output_ = {};
         dev_layers_.clear();
         gdp_state_ptrs_.clear();
@@ -779,12 +803,15 @@ public:
     }
 
     void set_cvec_request(bool on, float scale1, float scale2,
-                          float scale3 = 1.0f, float scale4 = 1.0f) noexcept {
+                          float scale3 = 1.0f, float scale4 = 1.0f,
+                          float scale5 = 1.0f, float scale6 = 1.0f) noexcept {
         req_cvec_on_ = cvec_.loaded && on;
         req_cvec_scale1_ = scale1;
         req_cvec_scale2_ = scale2;
         req_cvec_scale3_ = scale3;
         req_cvec_scale4_ = scale4;
+        req_cvec_scale5_ = scale5;
+        req_cvec_scale6_ = scale6;
     }
 
     /// Hot-reload ControlVector GGUF without reloading model weights (invalidates CVec decode graphs & checkpoints).
@@ -806,6 +833,8 @@ public:
         req_cvec_scale2_ = 1.0f;
         req_cvec_scale3_ = 1.0f;
         req_cvec_scale4_ = 1.0f;
+        req_cvec_scale5_ = 1.0f;
+        req_cvec_scale6_ = 1.0f;
         cfg_.cvec_opts = opts;
         if (opts.files.empty()) {
             return true;
@@ -824,6 +853,8 @@ public:
             req_cvec_scale2_ = 1.0f;
             req_cvec_scale3_ = 1.0f;
             req_cvec_scale4_ = 1.0f;
+            req_cvec_scale5_ = 1.0f;
+            req_cvec_scale6_ = 1.0f;
         }
         return true;
     }
@@ -903,15 +934,14 @@ public:
         return true;
     }
 
-    /// ACVI -> ACVT offline residual tap across all samples (ControlVector strictly disabled during tapping).
-    /// When `rollout_k == 0`, captures exact prompt-end residual (legacy behavior).
-    /// When `rollout_k > 0`, runs greedy rollout up to `rollout_k` tokens (extended up to `post_think_tokens`
-    /// past `[/THINK]` when reached, capped at `m5_cvec::kMaxProbeTokens`), records all rollout token IDs into
-    /// `probe_ids`, skips the first `rollout_skip` pre-`[/THINK]` tokens from the primary average (falling back
-    /// to all captured rollout steps if a short sample ends earlier), upweights post-`[/THINK]` answer-onset
-    /// tokens (2.0x), and blends the 3-stream-averaged residuals with `prompt_end`.
+    /// ACVI -> ACVT offline residual tap across all samples.
+    /// By default (`tap_with_cvec == false`), ControlVector is disabled to capture raw residuals.
+    /// When `tap_with_cvec == true` and a ControlVector is loaded, keeps CVec projection active at
+    /// `tap_cvec_scale` during rollout & residual capture (On-Policy Steered Tap, v4).
+    /// 3-stream residuals are collapsed with L1-normalized `model_.hc_head_read()` weights (fallback [1/3,1/3,1/3]).
     bool run_cvec_tap(const std::string& acvi_path, const std::string& acvt_path, std::string& err,
-                      uint32_t rollout_k = 0u, uint32_t rollout_skip = 0u, uint32_t post_think_tokens = 0u) {
+                      uint32_t rollout_k = 0u, uint32_t rollout_skip = 0u, uint32_t post_think_tokens = 0u,
+                      bool tap_with_cvec = false, float tap_cvec_scale = 1.0f) {
         AcviFile in{};
         if (!archi_own::m5_cvec::read_acvi(acvi_path, in, err)) return false;
 
@@ -929,9 +959,12 @@ public:
             ? (std::min)(archi_own::m5_cvec::kMaxProbeTokens, (std::max)(in.max_probe_tokens, max_steps))
             : (std::min)(archi_own::m5_cvec::kMaxProbeTokens, in.max_probe_tokens);
         const bool windowed = (eff_rollout > 0u) && (rollout_skip > 0u || eff_post > 0u);
+        const bool steered_tap = tap_with_cvec && cvec_.loaded;
         const uint32_t acvt_flags = kFlagStreamAveraged |
                                     ((eff_rollout > 0u) ? kFlagRolloutTap : 0u) |
-                                    (windowed ? kFlagRolloutWindowed : 0u);
+                                    (windowed ? kFlagRolloutWindowed : 0u) |
+                                    (has_hc_head_read_ ? kFlagHeadReadoutWeighted : 0u) |
+                                    (steered_tap ? kFlagSteeredTap : 0u);
 
         AcvtWriter writer;
         if (!writer.open(acvt_path, (uint32_t) in.samples.size(), hp.n_layer, hp.n_embd,
@@ -940,7 +973,22 @@ public:
         }
 
         const bool prev_cvec_on = req_cvec_on_;
-        req_cvec_on_ = false;  // Never steer while capturing raw calibration residuals.
+        const float prev_s1 = req_cvec_scale1_, prev_s2 = req_cvec_scale2_;
+        const float prev_s3 = req_cvec_scale3_, prev_s4 = req_cvec_scale4_;
+        const float prev_s5 = req_cvec_scale5_, prev_s6 = req_cvec_scale6_;
+        if (steered_tap) {
+            const float sc = std::isfinite(tap_cvec_scale) ? tap_cvec_scale : 1.0f;
+            req_cvec_on_ = true;
+            req_cvec_scale1_ = sc;
+            req_cvec_scale2_ = sc;
+            req_cvec_scale3_ = sc;
+            req_cvec_scale4_ = sc;
+            req_cvec_scale5_ = sc;
+            req_cvec_scale6_ = sc;
+        } else {
+            req_cvec_on_ = false;  // Default: never steer while capturing raw calibration residuals.
+        }
+        const float* head_read_w = has_hc_head_read_ ? h_hc_head_read_.data() : nullptr;
 
         const size_t n_ld = (size_t) hp.n_layer * hp.n_embd;
         M5TapSink sink{};
@@ -973,7 +1021,7 @@ public:
                 ok = false;
                 break;
             }
-            average_3streams_to_f32(sink.raw_stage.data(), hp.n_layer, hp.n_embd, avg_prompt.data());
+            readout_3streams_to_f32(sink.raw_stage.data(), hp.n_layer, hp.n_embd, head_read_w, avg_prompt.data());
 
             M5SamplingParams gp{};
             gp.temperature = 0.0f;
@@ -1030,7 +1078,7 @@ public:
                         ok = false;
                         break;
                     }
-                    average_3streams_to_f32(sink.raw_stage.data(), hp.n_layer, hp.n_embd, avg_step.data());
+                    readout_3streams_to_f32(sink.raw_stage.data(), hp.n_layer, hp.n_embd, head_read_w, avg_step.data());
                     for (size_t k = 0; k < n_ld; ++k) acc_all[k] += (double) avg_step[k];
                     ++n_all;
 
@@ -1078,6 +1126,12 @@ public:
         }
 
         req_cvec_on_ = prev_cvec_on;
+        req_cvec_scale1_ = prev_s1;
+        req_cvec_scale2_ = prev_s2;
+        req_cvec_scale3_ = prev_s3;
+        req_cvec_scale4_ = prev_s4;
+        req_cvec_scale5_ = prev_s5;
+        req_cvec_scale6_ = prev_s6;
         if (!ok) return false;
         return writer.close(err);
     }
@@ -1115,7 +1169,8 @@ public:
             const int cp_slot = select_best_m5_checkpoint_slot(
                 turn_checkpoints_.data(), turn_checkpoints_.size(), prompt_tokens,
                 req_cvec_on_, cvec_.mode, req_cvec_scale1_, req_cvec_scale2_,
-                cvec_.apply_target, cvec_epoch_, req_cvec_scale3_, req_cvec_scale4_);
+                cvec_.apply_target, cvec_epoch_, req_cvec_scale3_, req_cvec_scale4_,
+                req_cvec_scale5_, req_cvec_scale6_);
             if (cp_slot >= 0 && restore_turn_checkpoint(cp_slot)) {
                 pos0 = (uint32_t) turn_checkpoints_[(size_t) cp_slot].pos;
                 stats.reused_tokens = pos0;
@@ -2146,7 +2201,10 @@ private:
         float cvec_s2;
         float cvec_s3;
         float cvec_s4;
+        float cvec_s5;
+        float cvec_s6;
     };
+    static_assert(sizeof(M5StepCtrl) == 8u * sizeof(uint32_t), "M5StepCtrl scales must be contiguous [6]");
 
     void lookup_token_embd_into(const int32_t* tokens, uint32_t T, float* dst_buf) const noexcept {
         const auto& hp = model_.hparams();
@@ -2293,13 +2351,15 @@ private:
         launch_m5_linear_t(dl.ffn_down, d_ffn_hid_, d_ffn_out_, T, D, n_ff, n_ff, D, false);
         if (cvec_on && cvec_.apply_target == kCvecTargetBranchWrites) {
             if (graph_t1) {
-                if (cvec_.ffn_active(il, 1.0f, 1.0f, 1.0f, 1.0f)) {
+                if (cvec_.ffn_active(il, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f)) {
                     launch_m5_cvec_apply_branch_ptr(*q_, d_ffn_out_, il, T, D, cvec_, /*is_ffn=*/true,
                                                     &d_step_ctrl_->cvec_s1);
                 }
-            } else if (cvec_.ffn_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_)) {
+            } else if (cvec_.ffn_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_,
+                                        req_cvec_scale4_, req_cvec_scale5_, req_cvec_scale6_)) {
                 launch_m5_cvec_apply_branch(*q_, d_ffn_out_, il, T, D, cvec_, /*is_ffn=*/true,
-                                            req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_);
+                                            req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_,
+                                            req_cvec_scale4_, req_cvec_scale5_, req_cvec_scale6_);
             }
         }
         launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_ffn_out_, T, D);
@@ -2342,13 +2402,15 @@ private:
         launch_m5_linear_t(dl.ffn_latent_up, d_lat_norm_, d_shared_out_, T, D, D_lat, D_lat, D, true);
         if (cvec_on && cvec_.apply_target == kCvecTargetBranchWrites) {
             if (graph_t1) {
-                if (cvec_.ffn_active(il, 1.0f, 1.0f, 1.0f, 1.0f)) {
+                if (cvec_.ffn_active(il, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f)) {
                     launch_m5_cvec_apply_branch_ptr(*q_, d_shared_out_, il, T, D, cvec_, /*is_ffn=*/true,
                                                     &d_step_ctrl_->cvec_s1);
                 }
-            } else if (cvec_.ffn_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_)) {
+            } else if (cvec_.ffn_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_,
+                                        req_cvec_scale4_, req_cvec_scale5_, req_cvec_scale6_)) {
                 launch_m5_cvec_apply_branch(*q_, d_shared_out_, il, T, D, cvec_, /*is_ffn=*/true,
-                                            req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_);
+                                            req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_,
+                                            req_cvec_scale4_, req_cvec_scale5_, req_cvec_scale6_);
             }
         }
         launch_m5_hc_write(*q_, d_streams_, dl.hc_ffn_mix, dl.hc_ffn_write, d_shared_out_, T, D);
@@ -2479,7 +2541,8 @@ private:
                 }
 
                 enqueue_attention_subblock(il, 1u, 0u, use_sparse, /*graph_t1=*/true);
-                if (cvec_on && cvec_.apply_target == kCvecTargetBranchWrites && cvec_.mixer_active(il, 1.0f, 1.0f, 1.0f, 1.0f)) {
+                if (cvec_on && cvec_.apply_target == kCvecTargetBranchWrites &&
+                    cvec_.mixer_active(il, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f)) {
                     launch_m5_cvec_apply_branch_ptr(*q_, d_attn_out_, il, 1u, D, cvec_, /*is_ffn=*/false,
                                                     &d_step_ctrl_->cvec_s1);
                 }
@@ -2495,7 +2558,8 @@ private:
                     ++moe_ord;
                 }
 
-                if (cvec_on && cvec_.apply_target == kCvecTargetBlockEnd && cvec_.layer_active(il, 1.0f, 1.0f, 1.0f, 1.0f)) {
+                if (cvec_on && cvec_.apply_target == kCvecTargetBlockEnd &&
+                    cvec_.layer_active(il, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f)) {
                     launch_m5_cvec_apply_ptr(*q_, d_streams_, il, 1u, hp.n_stream, D, cvec_,
                                              &d_step_ctrl_->cvec_s1);
                 }
@@ -2533,7 +2597,8 @@ private:
         const bool use_sparse = (pos0 + 1u > hp.indexer_top_k);
         const bool cvec_on = req_cvec_on_ && cvec_.loaded &&
                              (req_cvec_scale1_ != 0.0f || req_cvec_scale2_ != 0.0f ||
-                              req_cvec_scale3_ != 0.0f || req_cvec_scale4_ != 0.0f);
+                              req_cvec_scale3_ != 0.0f || req_cvec_scale4_ != 0.0f ||
+                              req_cvec_scale5_ != 0.0f || req_cvec_scale6_ != 0.0f);
         const uint32_t g_idx = (use_sparse ? 2u : 0u) | (cvec_on ? 1u : 0u);
         if (!decode_graphs_[g_idx].has_value()) {
             if (!record_decode_graph(g_idx, use_sparse, cvec_on)) {
@@ -2545,7 +2610,8 @@ private:
         lookup_token_embd_into(&token, 1u, h_pin_embd_);
         ++decode_step_seq_;
         const uint32_t seq = decode_step_seq_;
-        *h_pin_step_ctrl_ = M5StepCtrl{pos0, seq, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_};
+        *h_pin_step_ctrl_ = M5StepCtrl{pos0, seq, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_,
+                                       req_cvec_scale4_, req_cvec_scale5_, req_cvec_scale6_};
 
         q_->memcpy(d_embd_, h_pin_embd_, (size_t) D * sizeof(float));
         q_->memcpy(d_step_ctrl_, h_pin_step_ctrl_, sizeof(M5StepCtrl));
@@ -2693,9 +2759,11 @@ private:
 
             // 2d. Optional branch_writes Mixer projection + Write Attention update into 3-stream Wide Residual
             if (req_cvec_on_ && cvec_.apply_target == kCvecTargetBranchWrites &&
-                cvec_.mixer_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_)) {
+                cvec_.mixer_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_,
+                                   req_cvec_scale4_, req_cvec_scale5_, req_cvec_scale6_)) {
                 launch_m5_cvec_apply_branch(*q_, d_attn_out_, il, T, D, cvec_, /*is_ffn=*/false,
-                                            req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_);
+                                            req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_,
+                                            req_cvec_scale4_, req_cvec_scale5_, req_cvec_scale6_);
             }
             launch_m5_hc_write(*q_, d_streams_, dl.hc_attn_mix, dl.hc_attn_write, d_attn_out_, T, D);
             if (prof) {
@@ -2956,9 +3024,11 @@ private:
                 }
             }
             if (req_cvec_on_ && cvec_.apply_target == kCvecTargetBlockEnd &&
-                cvec_.layer_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_)) {
+                cvec_.layer_active(il, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_,
+                                   req_cvec_scale4_, req_cvec_scale5_, req_cvec_scale6_)) {
                 launch_m5_cvec_apply(*q_, d_streams_, il, T, hp.n_stream, D, cvec_,
-                                     req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_, req_cvec_scale4_);
+                                     req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_,
+                                     req_cvec_scale4_, req_cvec_scale5_, req_cvec_scale6_);
                 if (prof) {
                     const double now = sync_now_ms();
                     (is_dc ? stage_prof_.dc_cvec_ms : stage_prof_.pf_cvec_ms) += (now - t_st);
@@ -2996,7 +3066,9 @@ private:
                                              cp.cvec_apply_target, cvec_.apply_target,
                                              cp.cvec_epoch, cvec_epoch_,
                                              cp.cvec_scale3, req_cvec_scale3_,
-                                             cp.cvec_scale4, req_cvec_scale4_)) {
+                                             cp.cvec_scale4, req_cvec_scale4_,
+                                             cp.cvec_scale5, req_cvec_scale5_,
+                                             cp.cvec_scale6, req_cvec_scale6_)) {
                 slot = i; found = true; break;
             }
         }
@@ -3026,6 +3098,8 @@ private:
         cp.cvec_scale2 = req_cvec_scale2_;
         cp.cvec_scale3 = req_cvec_scale3_;
         cp.cvec_scale4 = req_cvec_scale4_;
+        cp.cvec_scale5 = req_cvec_scale5_;
+        cp.cvec_scale6 = req_cvec_scale6_;
 
         cp.dsa_snaps.resize(dsa_kv_.size());
         for (size_t i = 0; i < dsa_kv_.size(); ++i) {
@@ -3105,6 +3179,8 @@ private:
     size_t off_hc_head_read_ = 0u;
     float* d_output_norm_ = nullptr;
     float* d_hc_head_read_ = nullptr;
+    std::array<float, 3> h_hc_head_read_{0.0f, 0.0f, 0.0f};
+    bool has_hc_head_read_ = false;
     M5DeviceTensor d_output_{};
     std::vector<M5DeviceLayer> dev_layers_;
 
@@ -3138,6 +3214,8 @@ private:
     float req_cvec_scale2_ = 1.0f;
     float req_cvec_scale3_ = 1.0f;
     float req_cvec_scale4_ = 1.0f;
+    float req_cvec_scale5_ = 1.0f;
+    float req_cvec_scale6_ = 1.0f;
 
     // Scratch device buffers
     float *d_embd_ = nullptr, *d_streams_ = nullptr, *d_cur_ = nullptr, *d_shortcut_ = nullptr;

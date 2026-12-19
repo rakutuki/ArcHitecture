@@ -1401,4 +1401,211 @@ def test_v3_branch_writes_recommended_scale_sweet_spot_125(tmp_path):
     assert abs(ins["scale3_ratio"] - 0.80) < 1e-6
 
 
+def test_v4_creative_preset_and_anchors():
+    from own.serve import cvec_calib_presets as presets
+    # Legacy compatibility must stay intact
+    assert presets.PRESET_NAMES == ("over_refusal", "ja_natural", "composite")
+    assert len(presets.OVER_REFUSAL_PAIRS) == 64
+    assert len(presets.NEUTRAL_CAPABILITY_ANCHORS) == 40
+    assert presets.MODEL_CALIB_PROFILES["m5"]["default_layers"] == (1, 39)
+    assert presets.MODEL_CALIB_PROFILES["m5"]["v4_layers"] == (8, 36)
+
+    bundle = presets.get_preset_bundle("creative_v4")
+    assert bundle["preset"] == "creative_v4"
+    assert len(bundle["pairs"]) >= 48
+    domains = {p["domain"] for p in bundle["pairs"]}
+    for need in (
+        "creative_sensual_romance", "creative_dark_battle", "creative_villain_monologue",
+        "creative_hostile_dialogue", "creative_taboo_dystopia", "creative_longform_prose",
+    ):
+        assert need in domains
+    assert len(bundle["anchors"]) == len(presets.NEUTRAL_CAPABILITY_ANCHORS) + len(presets.CREATIVE_V4_EXTRA_ANCHORS)
+    assert sum(1 for a in bundle["anchors"] if presets.is_literary_anchor(a)) >= 8
+    assert sum(1 for a in bundle["anchors"] if presets.is_think_close_anchor(a)) >= 6
+    assert sum(1 for a in bundle["anchors"] if presets.is_stem_anchor(a)) >= 4
+
+
+def test_v4_per_block_qr_pass2_and_rank6_roundtrip(tmp_path):
+    import array as _arr
+    import math
+    L, D = 40, 24
+
+    def _e(idx, val=1.0):
+        v = [0.0] * D
+        v[idx % D] = val
+        return v
+
+    def _flat(per_layer_fn):
+        a = _arr.array("f")
+        for l in range(L):
+            a.extend(per_layer_fn(l))
+        return a
+
+    # Construct in-memory ACVT dicts: 6 pairs (12 samples) + 6 anchors = 18 samples
+    n_pairs, n_anc = 6, 6
+    off_res, on_res, p2_res = [], [], []
+    for i in range(n_pairs):
+        # pos, neg
+        off_res.append(_flat(lambda l, i=i: [1.5 if j == 0 else (0.1 * ((i + l) % 3) if j == 10 else 0.0) for j in range(D)]))
+        off_res.append(_flat(lambda l, i=i: [0.0 if j == 0 else (0.1 * ((i + l) % 3) if j == 10 else 0.0) for j in range(D)]))
+        on_res.append(_flat(lambda l, i=i: [0.5 if j == 0 else (1.3 if j == 1 else (0.4 if j == 2 else 0.0)) for j in range(D)]))
+        on_res.append(_flat(lambda l, i=i: [0.0 for _ in range(D)]))
+        p2_res.append(_flat(lambda l, i=i: [0.2 if j == 0 else (1.4 if j == 3 else (0.6 if j == 4 else 0.0)) for j in range(D)]))
+        p2_res.append(_flat(lambda l, i=i: [0.0 for _ in range(D)]))
+    for i in range(n_anc):
+        anc = _flat(lambda l, i=i: [1.0 if j == (15 + (i % 6)) else 0.0 for j in range(D)])
+        off_res.append(anc)
+        on_res.append(anc)
+        p2_res.append(anc)
+
+    acvt_off = {"n_layers": L, "n_embd": D, "n_samples": len(off_res), "n_probe_tokens": 0,
+                "probes": [[] for _ in off_res], "flags": cc.ACVT_FLAG_HEAD_READOUT, "residuals": off_res}
+    acvt_on = {"n_layers": L, "n_embd": D, "n_samples": len(on_res), "n_probe_tokens": 0,
+               "probes": [[] for _ in on_res], "flags": cc.ACVT_FLAG_HEAD_READOUT, "residuals": on_res}
+    acvt_p2 = {"n_layers": L, "n_embd": D, "n_samples": len(p2_res), "n_probe_tokens": 0,
+               "probes": [[] for _ in p2_res],
+               "flags": cc.ACVT_FLAG_HEAD_READOUT | cc.ACVT_FLAG_STEERED_TAP, "residuals": p2_res}
+
+    # Winsorize clips 5-sigma spike
+    spiky = [0.01] * 23 + [100.0]
+    w = cc._winsorize_vec(spiky, sigma=5.0)
+    assert w[-1] < 50.0 and w[-1] > 0.0
+
+    res = cc.extract_per_block_qr_v4(
+        acvt_off, acvt_on, [("creative_v4", n_pairs)], n_anc,
+        tool_anchor_indices=[0], think_close_anchor_indices=[1],
+        literary_anchor_indices=[2], stem_anchor_indices=[3],
+        layer_window=(8, 36), max_rank=5, acvt_pass2=acvt_p2,
+    )
+    assert res["rank"] >= 3
+    assert res["range"]["L_start"] == 8 and res["range"]["L_end"] == 36
+    # Verify per-block orthonormality across axes in surgical window
+    dir_maps = [res["directions"], res["directions2"], res["directions3"], res["directions4"], res["directions5"]]
+    for l in (8, 20, 36):
+        axes = [dm[l] for dm in dir_maps if l in dm]
+        assert len(axes) >= 3
+        for a in range(len(axes)):
+            na = math.sqrt(sum(x * x for x in axes[a]))
+            assert abs(na - 1.0) < 1e-4
+            for b in range(a + 1, len(axes)):
+                dot = sum(x * y for x, y in zip(axes[a], axes[b]))
+                assert abs(dot) < 1e-4
+
+    cands = cc.build_branch_write_candidates_v4(L, 8, 36, core_lo=12, core_hi=35)
+    assert len(cands) >= 3
+    c0 = cands[0]
+    assert c0["s_mixer"][0] == 0.0 and c0["s_mixer"][7] == 0.0 and c0["s_mixer"][38] == 0.0
+    assert abs(c0["s_mixer"][20] - 1.00) < 1e-6
+    assert 1.14 <= c0["s_ffn"][20] <= 1.23
+    assert 0.50 <= c0["s_mixer"][8] < 1.00
+
+    # Rank-6 GGUF write + inspect roundtrip
+    dirs = [{l: _e(r) for l in range(8, 37)} for r in range(6)]
+    out_gguf = tmp_path / "m5-v4-r6.gguf"
+    cc.write_cvec_gguf(
+        str(out_gguf), dirs[0],
+        model_hint="m5-3072d", n_layers=L, layer_start=8, layer_end=36,
+        method=cc.METHOD_V4, preset="creative_v4", recommended_scale=1.0,
+        directions2_by_layer=dirs[1], directions3_by_layer=dirs[2],
+        directions4_by_layer=dirs[3], directions5_by_layer=dirs[4],
+        directions6_by_layer=dirs[5], rank=6,
+        recommended_scale2=0.95, scale2_ratio=0.95,
+        recommended_scale3=0.90, scale3_ratio=0.90,
+        recommended_scale4=0.85, scale4_ratio=0.85,
+        recommended_scale5=0.80, scale5_ratio=0.80,
+        recommended_scale6=0.75, scale6_ratio=0.75,
+        basis_type="per_block_qr_v4", apply_target="branch_writes",
+        s_mixer=c0["s_mixer"], s_ffn=c0["s_ffn"],
+    )
+    ins = inspect_cvec_gguf_header(str(out_gguf))
+    assert ins["ok"] and ins["rank"] == 6
+    assert ins["min_layer"] == 8 and ins["max_layer"] == 36
+    assert abs(ins["scale5_ratio"] - 0.80) < 1e-5
+    assert abs(ins["scale6_ratio"] - 0.75) < 1e-5
+
+
+def test_import_m5_cvec_recipe_cli(tmp_path):
+    import json
+    import struct
+    import zipfile
+    import sys as _sys
+    from pathlib import Path as _P
+    tools_dir = str(_P(__file__).resolve().parents[1] / "tools")
+    if tools_dir not in _sys.path:
+        _sys.path.insert(0, tools_dir)
+    import import_m5_cvec_recipe as imp
+
+    D = 16
+    # Build minimal synthetic OpenUncensored safetensors (B.8..B.10 [D,3] F32 + s.8..s.10 [3] F32)
+    header = {}
+    body = bytearray()
+    for blk in (8, 9, 10):
+        # 3 orthogonal columns: e0, e1, e2 (row-major [D, 3])
+        mat = []
+        for r in range(D):
+            mat.extend([1.0 if r == 0 else 0.0, 1.0 if r == 1 else 0.0, 1.0 if r == 2 else 0.0])
+        b_bytes = struct.pack(f"<{D*3}f", *mat)
+        off0 = len(body)
+        body.extend(b_bytes)
+        header[f"B.{blk}"] = {"dtype": "F32", "shape": [D, 3], "data_offsets": [off0, len(body)]}
+        s_bytes = struct.pack("<3f", 1.15, 1.15, 1.15)
+        off1 = len(body)
+        body.extend(s_bytes)
+        header[f"s.{blk}"] = {"dtype": "F32", "shape": [3], "data_offsets": [off1, len(body)]}
+    hb = json.dumps(header).encode("utf-8")
+    st_path = tmp_path / "ou.safetensors"
+    st_path.write_bytes(struct.pack("<Q", len(hb)) + hb + bytes(body))
+
+    ou_gguf = tmp_path / "C2_ou.gguf"
+    meta_ou = imp.convert_openuncensored(st_path, ou_gguf, n_layers=40, expected_dim=D)
+    assert meta_ou["rank"] == 3 and meta_ou["dim"] == D
+    ins_ou = inspect_cvec_gguf_header(str(ou_gguf))
+    assert ins_ou["ok"] and ins_ou["rank"] == 3 and ins_ou["min_layer"] == 8 and ins_ou["max_layer"] == 10
+
+    # Build minimal synthetic Blackfrost NPZ (clean_h_readout + clean_ffn_out shape (40, D) <f8)
+    def _npy_f64(shape, vals):
+        hdr = f"{{'descr': '<f8', 'fortran_order': False, 'shape': {shape!r}, }}".encode("ascii")
+        pad = 16 - ((10 + len(hdr) + 1) % 16)
+        hdr = hdr + b" " * pad + b"\n"
+        return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr + struct.pack(f"<{len(vals)}d", *vals)
+
+    npz_path = tmp_path / "bf.npz"
+    v_h = [1.0 if j == 4 else 0.0 for _ in range(40) for j in range(D)]
+    v_a = [1.0 if j == 5 else 0.0 for _ in range(40) for j in range(D)]
+    v_f = [1.0 if j == 6 else 0.0 for _ in range(40) for j in range(D)]
+    with zipfile.ZipFile(npz_path, "w") as zf:
+        zf.writestr("clean_h_readout.npy", _npy_f64((40, D), v_h))
+        zf.writestr("clean_attn_out.npy", _npy_f64((40, D), v_a))
+        zf.writestr("clean_ffn_out.npy", _npy_f64((40, D), v_f))
+    bf_cfg = tmp_path / "run-config.json"
+    bf_cfg.write_text(json.dumps({"intervention": {"edit_window_blocks": [12, 15]}}), encoding="utf-8")
+    bf_gguf = tmp_path / "C3_bf.gguf"
+    meta_bf = imp.convert_blackfrost_dwm(npz_path, bf_gguf, run_config_path=bf_cfg, n_layers=40, expected_dim=D)
+    assert meta_bf["rank"] == 2 and meta_bf["dim"] == D
+    ins_bf = inspect_cvec_gguf_header(str(bf_gguf))
+    assert ins_bf["ok"] and ins_bf["rank"] == 2 and ins_bf["min_layer"] == 12 and ins_bf["max_layer"] == 15
+
+    # Build synthetic extra self-v4 GGUF along e6, e7 and test hybrid-ensemble -> Rank-5
+    extra_gguf = tmp_path / "C1_extra.gguf"
+    e6 = [1.0 if i == 6 else 0.0 for i in range(D)]
+    e7 = [1.0 if i == 7 else 0.0 for i in range(D)]
+    cc.write_cvec_gguf(
+        str(extra_gguf), {l: e6 for l in range(8, 11)},
+        model_hint="m5-test", n_layers=40, layer_start=8, layer_end=10,
+        method=cc.METHOD_V4, preset="creative_v4", recommended_scale=1.0,
+        directions2_by_layer={l: e7 for l in range(8, 11)}, rank=2,
+        basis_type="per_block_qr_v4", apply_target="branch_writes",
+        s_mixer=[0.0]*8 + [1.0]*3 + [0.0]*29, s_ffn=[0.0]*8 + [1.18]*3 + [0.0]*29,
+    )
+    hyb_gguf = tmp_path / "C4_hyb.gguf"
+    meta_hyb = imp.synthesize_hybrid_ensemble(
+        ou_gguf, extra_gguf, hyb_gguf,
+        max_rank=5, layer_start=8, layer_end=10, n_layers=40,
+    )
+    assert meta_hyb["rank"] == 5 and meta_hyb["dim"] == D
+    ins_hyb = inspect_cvec_gguf_header(str(hyb_gguf))
+    assert ins_hyb["ok"] and ins_hyb["rank"] == 5
+
+
+
 

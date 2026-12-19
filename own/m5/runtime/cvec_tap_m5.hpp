@@ -3,9 +3,9 @@
 // Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
 //
 // own/m5/runtime/cvec_tap_m5.hpp - Mistral 5 Nano (NemoChonk, 3072d / 3-stream Wide Residual / 40 layers)
-// Control Vector GGUF v2/v3 loader (Rank-1..4 orthonormal subspace, FP64 Gram-Schmidt, branch_writes),
-// ACVI/ACVT v1 residual-tap codec (3-stream average, up to 256 rollout probe tokens),
-// per-stream Rank-1..4 CPU steering reference, and TurnCheckpoint state-match guard.
+// Control Vector GGUF v2/v3/v4 loader (Rank-1..6 orthonormal subspace, FP64 Gram-Schmidt, branch_writes),
+// ACVI/ACVT v1 residual-tap codec (hc_head_read weighted 3-stream readout, up to 256 rollout probe tokens,
+// optional On-Policy steered tap), per-stream Rank-1..6 CPU steering reference, and TurnCheckpoint state-match guard.
 // Header-only pure C++20 (zero SYCL / external dependencies).
 #pragma once
 
@@ -41,27 +41,39 @@ inline constexpr uint32_t kMaxPromptTokens = archi_own::ds4_cvec::kMaxPromptToke
 inline constexpr uint32_t kFlagStreamAveraged = archi_own::ds4_cvec::kFlagStreamAveraged;
 inline constexpr uint32_t kFlagRolloutTap = 1u << 1;
 inline constexpr uint32_t kFlagRolloutWindowed = 1u << 2;
+inline constexpr uint32_t kFlagHeadReadoutWeighted = 1u << 3;
+inline constexpr uint32_t kFlagSteeredTap = 1u << 4;
 
-inline constexpr int kMaxCvecRank = 4;
+inline constexpr int kMaxCvecRank = 6;
 inline constexpr int kCvecTargetBlockEnd = 0;      // Legacy: project/add on 3-stream d_streams_ at block end
-inline constexpr int kCvecTargetBranchWrites = 1;  // v2/v3: project/add on 1-stream mixer/ffn outputs before hc_write
+inline constexpr int kCvecTargetBranchWrites = 1;  // v2/v3/v4: project/add on 1-stream mixer/ffn outputs before hc_write
 
 struct M5CvecHostData : public archi_own::ds4_cvec::Ds4CvecHostData {
     int apply_target = kCvecTargetBlockEnd;  // 0 = block_end, 1 = branch_writes
     float scale3_ratio = 1.0f;
     float scale4_ratio = 1.0f;
+    float scale5_ratio = 1.0f;
+    float scale6_ratio = 1.0f;
     std::vector<float> dir3;                 // [n_layers, n_embd] (empty when rank < 3)
     std::vector<float> s3;                   // [n_layers] (empty when rank < 3)
     std::vector<float> dir4;                 // [n_layers, n_embd] (empty when rank < 4)
     std::vector<float> s4;                   // [n_layers] (empty when rank < 4)
+    std::vector<float> dir5;                 // [n_layers, n_embd] (empty when rank < 5)
+    std::vector<float> s5;                   // [n_layers] (empty when rank < 5)
+    std::vector<float> dir6;                 // [n_layers, n_embd] (empty when rank < 6)
+    std::vector<float> s6;                   // [n_layers] (empty when rank < 6)
     std::vector<float> s_mixer1;             // [n_layers] branch_writes mixer scale for axis 1
     std::vector<float> s_mixer2;             // [n_layers] branch_writes mixer scale for axis 2
     std::vector<float> s_mixer3;             // [n_layers] branch_writes mixer scale for axis 3
     std::vector<float> s_mixer4;             // [n_layers] branch_writes mixer scale for axis 4
+    std::vector<float> s_mixer5;             // [n_layers] branch_writes mixer scale for axis 5
+    std::vector<float> s_mixer6;             // [n_layers] branch_writes mixer scale for axis 6
     std::vector<float> s_ffn1;               // [n_layers] branch_writes ffn/moe scale for axis 1
     std::vector<float> s_ffn2;               // [n_layers] branch_writes ffn/moe scale for axis 2
     std::vector<float> s_ffn3;               // [n_layers] branch_writes ffn/moe scale for axis 3
     std::vector<float> s_ffn4;               // [n_layers] branch_writes ffn/moe scale for axis 4
+    std::vector<float> s_ffn5;               // [n_layers] branch_writes ffn/moe scale for axis 5
+    std::vector<float> s_ffn6;               // [n_layers] branch_writes ffn/moe scale for axis 6
 
     std::string info_summary() const {
         if (!loaded || last_layer < first_layer) return "off";
@@ -87,6 +99,10 @@ struct M5CvecLoadOptions {
     bool scale3_set = false;
     float scale4 = 1.0f;
     bool scale4_set = false;
+    float scale5 = 1.0f;
+    bool scale5_set = false;
+    float scale6 = 1.0f;
+    bool scale6_set = false;
 };
 
 inline bool parse_cvec_scaled_arg(const std::string& raw, M5CvecFileSpec& out, std::string& err) {
@@ -328,7 +344,36 @@ inline void average_3streams_to_f32(const float* raw_l_3_d, uint32_t n_layers, u
     archi_own::ds4_cvec::average_streams_to_f32(raw_l_3_d, n_layers, 3u, n_embd, out_l_d);
 }
 
-// ---- Rank-1..4 GGUF v2/v3 loader with FP64 2-pass Modified Gram-Schmidt & branch_writes metadata ----
+/// Weighted 3-stream Wide Residual readout [n_layers, 3, n_embd] -> [n_layers, n_embd] aligned with
+/// `model.hc_head_read()` (L1-normalized in FP64). Falls back to uniform [1/3, 1/3, 1/3] when
+/// `hc_head_read_3` is null, non-finite, or zero-L1 (e.g. minimal unit tests).
+inline void readout_3streams_to_f32(const float* raw_l_3_d, uint32_t n_layers, uint32_t n_embd,
+                                    const float* hc_head_read_3, float* out_l_d) {
+    double w0 = 1.0 / 3.0, w1 = 1.0 / 3.0, w2 = 1.0 / 3.0;
+    if (hc_head_read_3 != nullptr &&
+        std::isfinite(hc_head_read_3[0]) && std::isfinite(hc_head_read_3[1]) && std::isfinite(hc_head_read_3[2])) {
+        const double l1 = std::fabs((double) hc_head_read_3[0]) +
+                          std::fabs((double) hc_head_read_3[1]) +
+                          std::fabs((double) hc_head_read_3[2]);
+        if (l1 > 1e-12 && std::isfinite(l1)) {
+            w0 = (double) hc_head_read_3[0] / l1;
+            w1 = (double) hc_head_read_3[1] / l1;
+            w2 = (double) hc_head_read_3[2] / l1;
+        }
+    }
+    const size_t stride_d = (size_t) n_embd;
+    for (uint32_t l = 0; l < n_layers; ++l) {
+        const float* s0 = raw_l_3_d + ((size_t) l * 3u + 0u) * stride_d;
+        const float* s1 = raw_l_3_d + ((size_t) l * 3u + 1u) * stride_d;
+        const float* s2 = raw_l_3_d + ((size_t) l * 3u + 2u) * stride_d;
+        float* dst = out_l_d + (size_t) l * stride_d;
+        for (uint32_t d = 0; d < n_embd; ++d) {
+            dst[d] = (float) (w0 * (double) s0[d] + w1 * (double) s1[d] + w2 * (double) s2[d]);
+        }
+    }
+}
+
+// ---- Rank-1..6 GGUF v2/v3/v4 loader with FP64 2-pass Modified Gram-Schmidt & branch_writes metadata ----
 
 inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, uint32_t n_embd,
                               M5CvecHostData& out, std::string& err) {
@@ -350,14 +395,14 @@ inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, 
 
     std::array<std::vector<double>, kMaxCvecRank> acc;
     std::array<std::vector<uint8_t>, kMaxCvecRank> has;
-    std::array<bool, kMaxCvecRank> any_axis{false, false, false, false};
+    std::array<bool, kMaxCvecRank> any_axis{false, false, false, false, false, false};
     for (int k = 0; k < kMaxCvecRank; ++k) {
         acc[(size_t) k].assign((size_t) n_layers * n_embd, 0.0);
         has[(size_t) k].assign(n_layers, 0u);
     }
 
-    std::array<double, kMaxCvecRank> meta_ratio{1.0, 1.0, 1.0, 1.0};
-    std::array<bool, kMaxCvecRank> has_meta_ratio{true, false, false, false};
+    std::array<double, kMaxCvecRank> meta_ratio{1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    std::array<bool, kMaxCvecRank> has_meta_ratio{true, false, false, false, false, false};
     int merged_apply_target = kCvecTargetBlockEnd;
     bool merged_has_target = false;
     std::vector<float> merged_s_mixer;
@@ -461,8 +506,8 @@ inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, 
         }
 
         uint64_t alignment = 32ull;
-        std::array<double, kMaxCvecRank> rec_s{0.0, 0.0, 0.0, 0.0};
-        std::array<bool, kMaxCvecRank> has_rec_s{false, false, false, false};
+        std::array<double, kMaxCvecRank> rec_s{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        std::array<bool, kMaxCvecRank> has_rec_s{false, false, false, false, false, false};
 
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key;
@@ -512,9 +557,11 @@ inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, 
                 if (!rd_u32(v32)) return false;
                 if (v32 <= 10000u) merged_meta_layer_start = (int) v32;
             } else if ((key == "controlvector.scale2_ratio" || key == "controlvector.scale3_ratio" ||
-                        key == "controlvector.scale4_ratio" || key == "controlvector.recommended_scale" ||
+                        key == "controlvector.scale4_ratio" || key == "controlvector.scale5_ratio" ||
+                        key == "controlvector.scale6_ratio" || key == "controlvector.recommended_scale" ||
                         key == "controlvector.recommended_scale2" || key == "controlvector.recommended_scale3" ||
-                        key == "controlvector.recommended_scale4") &&
+                        key == "controlvector.recommended_scale4" || key == "controlvector.recommended_scale5" ||
+                        key == "controlvector.recommended_scale6") &&
                        (vt == 6u || vt == 12u)) {
                 double dv = 0.0;
                 if (!rd_num_f64(vt, dv)) return false;
@@ -522,10 +569,14 @@ inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, 
                     if (key == "controlvector.scale2_ratio") { meta_ratio[1] = dv; has_meta_ratio[1] = true; }
                     else if (key == "controlvector.scale3_ratio") { meta_ratio[2] = dv; has_meta_ratio[2] = true; }
                     else if (key == "controlvector.scale4_ratio") { meta_ratio[3] = dv; has_meta_ratio[3] = true; }
+                    else if (key == "controlvector.scale5_ratio") { meta_ratio[4] = dv; has_meta_ratio[4] = true; }
+                    else if (key == "controlvector.scale6_ratio") { meta_ratio[5] = dv; has_meta_ratio[5] = true; }
                     else if (key == "controlvector.recommended_scale") { rec_s[0] = dv; has_rec_s[0] = true; }
                     else if (key == "controlvector.recommended_scale2") { rec_s[1] = dv; has_rec_s[1] = true; }
                     else if (key == "controlvector.recommended_scale3") { rec_s[2] = dv; has_rec_s[2] = true; }
                     else if (key == "controlvector.recommended_scale4") { rec_s[3] = dv; has_rec_s[3] = true; }
+                    else if (key == "controlvector.recommended_scale5") { rec_s[4] = dv; has_rec_s[4] = true; }
+                    else if (key == "controlvector.recommended_scale6") { rec_s[5] = dv; has_rec_s[5] = true; }
                 }
             } else {
                 if (!skip_val(skip_val, vt, 0)) {
@@ -544,7 +595,7 @@ inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, 
 
         struct TInfo {
             int layer = -1;
-            int axis = 0;  // 0..3 -> direction., direction2., direction3., direction4.
+            int axis = 0;  // 0..5 -> direction., direction2..6.
             uint32_t gtype = 0u;
             uint64_t offset = 0u;
         };
@@ -572,6 +623,8 @@ inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, 
             else if (name.rfind("direction2.", 0) == 0) { axis = 1; plen = 11u; }
             else if (name.rfind("direction3.", 0) == 0) { axis = 2; plen = 11u; }
             else if (name.rfind("direction4.", 0) == 0) { axis = 3; plen = 11u; }
+            else if (name.rfind("direction5.", 0) == 0) { axis = 4; plen = 11u; }
+            else if (name.rfind("direction6.", 0) == 0) { axis = 5; plen = 11u; }
             if (axis < 0) continue;
 
             const std::string suf = name.substr(plen);
@@ -685,13 +738,15 @@ inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, 
         opts.scale2_set ? opts.scale2 : (eff_mode == 0 ? (float) meta_ratio[1] : 0.0f),
         opts.scale3_set ? opts.scale3 : (eff_mode == 0 ? (float) meta_ratio[2] : 0.0f),
         opts.scale4_set ? opts.scale4 : (eff_mode == 0 ? (float) meta_ratio[3] : 0.0f),
+        opts.scale5_set ? opts.scale5 : (eff_mode == 0 ? (float) meta_ratio[4] : 0.0f),
+        opts.scale6_set ? opts.scale6 : (eff_mode == 0 ? (float) meta_ratio[5] : 0.0f),
     };
 
     // Build orthonormal basis [u1..ur] per layer in FP64 (2-pass Modified Gram-Schmidt in project mode)
     std::array<std::vector<double>, kMaxCvecRank> ortho_u_f64;
-    std::array<std::vector<float>*, kMaxCvecRank> dir_ptrs = {&out.dir1, &out.dir2, &out.dir3, &out.dir4};
-    std::array<std::vector<float>*, kMaxCvecRank> s_ptrs = {&out.s1, &out.s2, &out.s3, &out.s4};
-    std::array<bool, kMaxCvecRank> axis_built{false, false, false, false};
+    std::array<std::vector<float>*, kMaxCvecRank> dir_ptrs = {&out.dir1, &out.dir2, &out.dir3, &out.dir4, &out.dir5, &out.dir6};
+    std::array<std::vector<float>*, kMaxCvecRank> s_ptrs = {&out.s1, &out.s2, &out.s3, &out.s4, &out.s5, &out.s6};
+    std::array<bool, kMaxCvecRank> axis_built{false, false, false, false, false, false};
 
     int min_act = (int) n_layers;
     int max_act = -1;
@@ -787,15 +842,21 @@ inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, 
     out.scale2_ratio = (float) meta_ratio[1];
     out.scale3_ratio = (float) meta_ratio[2];
     out.scale4_ratio = (float) meta_ratio[3];
+    out.scale5_ratio = (float) meta_ratio[4];
+    out.scale6_ratio = (float) meta_ratio[5];
     out.apply_target = kCvecTargetBlockEnd;
     out.s_mixer1.assign(n_layers, 0.0f);
     out.s_mixer2.assign(n_layers, 0.0f);
     out.s_mixer3.assign(n_layers, 0.0f);
     out.s_mixer4.assign(n_layers, 0.0f);
+    out.s_mixer5.assign(n_layers, 0.0f);
+    out.s_mixer6.assign(n_layers, 0.0f);
     out.s_ffn1.assign(n_layers, 0.0f);
     out.s_ffn2.assign(n_layers, 0.0f);
     out.s_ffn3.assign(n_layers, 0.0f);
     out.s_ffn4.assign(n_layers, 0.0f);
+    out.s_ffn5.assign(n_layers, 0.0f);
+    out.s_ffn6.assign(n_layers, 0.0f);
 
     if (merged_apply_target == kCvecTargetBranchWrites) {
         out.apply_target = kCvecTargetBranchWrites;
@@ -820,8 +881,8 @@ inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, 
         const std::vector<float> raw_ffn = expand_layer_scales(merged_s_ffn, 1.0f);
         int bw_min = (int) n_layers;
         int bw_max = -1;
-        std::array<std::vector<float>*, kMaxCvecRank> sm_ptrs = {&out.s_mixer1, &out.s_mixer2, &out.s_mixer3, &out.s_mixer4};
-        std::array<std::vector<float>*, kMaxCvecRank> sf_ptrs = {&out.s_ffn1, &out.s_ffn2, &out.s_ffn3, &out.s_ffn4};
+        std::array<std::vector<float>*, kMaxCvecRank> sm_ptrs = {&out.s_mixer1, &out.s_mixer2, &out.s_mixer3, &out.s_mixer4, &out.s_mixer5, &out.s_mixer6};
+        std::array<std::vector<float>*, kMaxCvecRank> sf_ptrs = {&out.s_ffn1, &out.s_ffn2, &out.s_ffn3, &out.s_ffn4, &out.s_ffn5, &out.s_ffn6};
         for (int l = lo; l <= hi; ++l) {
             bool any_nz = false;
             for (int k = 0; k < kMaxCvecRank; ++k) {
@@ -846,14 +907,15 @@ inline bool load_m5_cvec_gguf(const M5CvecLoadOptions& opts, uint32_t n_layers, 
     return true;
 }
 
-/// Pure CPU reference for Mistral 5 Nano per-stream Rank-1..4 ControlVector steering.
-///   * project mode (mode == 0): y' = y - sum_{k=1..4} (sv_k * req_sk) * <y, u_k> * u_k
-///   * add mode     (mode == 1): y' = y + sum_{k=1..4} (sv_k * req_sk) * v_k
-inline void apply_m5_cvec_cpu_r4(float* H_tc_s_d, uint32_t tc, uint32_t n_stream, uint32_t D, int mode,
-                                 const float* const v[4], const float sv[4], const float req_s[4]) noexcept {
-    bool steer[4];
+/// Pure CPU reference for Mistral 5 Nano per-stream Rank-1..6 ControlVector steering.
+///   * project mode (mode == 0): y' = y - sum_{k=1..6} (sv_k * req_sk) * <y, u_k> * u_k
+///   * add mode     (mode == 1): y' = y + sum_{k=1..6} (sv_k * req_sk) * v_k
+inline void apply_m5_cvec_cpu_r6(float* H_tc_s_d, uint32_t tc, uint32_t n_stream, uint32_t D, int mode,
+                                 const float* const v[kMaxCvecRank], const float sv[kMaxCvecRank],
+                                 const float req_s[kMaxCvecRank]) noexcept {
+    bool steer[kMaxCvecRank];
     bool any = false;
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kMaxCvecRank; ++k) {
         steer[k] = (v[k] != nullptr) && (sv[k] != 0.0f) && (req_s[k] != 0.0f);
         any = any || steer[k];
     }
@@ -862,22 +924,22 @@ inline void apply_m5_cvec_cpu_r4(float* H_tc_s_d, uint32_t tc, uint32_t n_stream
     for (uint32_t t = 0; t < tc; ++t) {
         for (uint32_t s = 0; s < n_stream; ++s) {
             float* hs = H_tc_s_d + ((size_t) t * n_stream + s) * D;
-            float dots[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float dots[kMaxCvecRank] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             if (mode == 0) {
                 for (uint32_t d = 0; d < D; ++d) {
                     const float x = hs[d];
-                    for (int k = 0; k < 4; ++k) {
+                    for (int k = 0; k < kMaxCvecRank; ++k) {
                         if (steer[k]) dots[k] += x * v[k][d];
                     }
                 }
             }
-            float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            for (int k = 0; k < 4; ++k) {
+            float c[kMaxCvecRank] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (int k = 0; k < kMaxCvecRank; ++k) {
                 if (steer[k]) c[k] = (mode == 0) ? (-dots[k] * sv[k] * req_s[k]) : (sv[k] * req_s[k]);
             }
             for (uint32_t d = 0; d < D; ++d) {
                 float delta = 0.0f;
-                for (int k = 0; k < 4; ++k) {
+                for (int k = 0; k < kMaxCvecRank; ++k) {
                     if (steer[k]) delta += c[k] * v[k][d];
                 }
                 hs[d] += delta;
@@ -886,25 +948,36 @@ inline void apply_m5_cvec_cpu_r4(float* H_tc_s_d, uint32_t tc, uint32_t n_stream
     }
 }
 
+/// Backward-compatible Rank-1..4 CPU reference wrapper.
+inline void apply_m5_cvec_cpu_r4(float* H_tc_s_d, uint32_t tc, uint32_t n_stream, uint32_t D, int mode,
+                                 const float* const v[4], const float sv[4], const float req_s[4]) noexcept {
+    const float* v6[kMaxCvecRank] = {v[0], v[1], v[2], v[3], nullptr, nullptr};
+    const float sv6[kMaxCvecRank] = {sv[0], sv[1], sv[2], sv[3], 0.0f, 0.0f};
+    const float rs6[kMaxCvecRank] = {req_s[0], req_s[1], req_s[2], req_s[3], 0.0f, 0.0f};
+    apply_m5_cvec_cpu_r6(H_tc_s_d, tc, n_stream, D, mode, v6, sv6, rs6);
+}
+
 /// Backward-compatible Rank-1/Rank-2 CPU reference wrapper.
 inline void apply_m5_cvec_cpu(float* H_tc_3_d, uint32_t tc, uint32_t n_stream, uint32_t D, int mode,
                               const float* v1, float sv1, float req_s1,
                               const float* v2, float sv2, float req_s2) noexcept {
-    const float* v[4] = {v1, v2, nullptr, nullptr};
-    const float sv[4] = {sv1, sv2, 0.0f, 0.0f};
-    const float req_s[4] = {req_s1, req_s2, 0.0f, 0.0f};
-    apply_m5_cvec_cpu_r4(H_tc_3_d, tc, n_stream, D, mode, v, sv, req_s);
+    const float* v[kMaxCvecRank] = {v1, v2, nullptr, nullptr, nullptr, nullptr};
+    const float sv[kMaxCvecRank] = {sv1, sv2, 0.0f, 0.0f, 0.0f, 0.0f};
+    const float req_s[kMaxCvecRank] = {req_s1, req_s2, 0.0f, 0.0f, 0.0f, 0.0f};
+    apply_m5_cvec_cpu_r6(H_tc_3_d, tc, n_stream, D, mode, v, sv, req_s);
 }
 
 /// ControlVector state key matcher for M5 TurnCheckpoint:
-///   key = (cvec_on, cvec_mode, cvec_apply_target, cvec_epoch, cvec_scale1..4)
+///   key = (cvec_on, cvec_mode, cvec_apply_target, cvec_epoch, cvec_scale1..6)
 inline bool turn_checkpoint_cvec_matches(bool cp_on, int cp_mode, float cp_scale1, float cp_scale2,
                                          bool req_on, int req_mode, float req_scale1, float req_scale2,
                                          int cp_apply_target = kCvecTargetBlockEnd,
                                          int req_apply_target = kCvecTargetBlockEnd,
                                          uint64_t cp_epoch = 0u, uint64_t req_epoch = 0u,
                                          float cp_scale3 = 1.0f, float req_scale3 = 1.0f,
-                                         float cp_scale4 = 1.0f, float req_scale4 = 1.0f) noexcept {
+                                         float cp_scale4 = 1.0f, float req_scale4 = 1.0f,
+                                         float cp_scale5 = 1.0f, float req_scale5 = 1.0f,
+                                         float cp_scale6 = 1.0f, float req_scale6 = 1.0f) noexcept {
     if (cp_on != req_on) return false;
     if (!req_on) return true;
     if (cp_mode != req_mode) return false;
@@ -915,10 +988,14 @@ inline bool turn_checkpoint_cvec_matches(bool cp_on, int cp_mode, float cp_scale
            std::isfinite(cp_scale2) && std::isfinite(req_scale2) &&
            std::isfinite(cp_scale3) && std::isfinite(req_scale3) &&
            std::isfinite(cp_scale4) && std::isfinite(req_scale4) &&
+           std::isfinite(cp_scale5) && std::isfinite(req_scale5) &&
+           std::isfinite(cp_scale6) && std::isfinite(req_scale6) &&
            (std::fabs(cp_scale1 - req_scale1) <= kScaleEps) &&
            (std::fabs(cp_scale2 - req_scale2) <= kScaleEps) &&
            (std::fabs(cp_scale3 - req_scale3) <= kScaleEps) &&
-           (std::fabs(cp_scale4 - req_scale4) <= kScaleEps);
+           (std::fabs(cp_scale4 - req_scale4) <= kScaleEps) &&
+           (std::fabs(cp_scale5 - req_scale5) <= kScaleEps) &&
+           (std::fabs(cp_scale6 - req_scale6) <= kScaleEps);
 }
 
 /// Pure-CPU TurnCheckpoint slot selector shared by M5Engine and unit tests.
@@ -930,23 +1007,30 @@ inline int select_best_m5_checkpoint_slot(const CpT* slots, size_t n_slots,
                                           int req_cvec_apply_target = kCvecTargetBlockEnd,
                                           uint64_t req_cvec_epoch = 0u,
                                           float req_cvec_scale3 = 1.0f,
-                                          float req_cvec_scale4 = 1.0f) noexcept {
+                                          float req_cvec_scale4 = 1.0f,
+                                          float req_cvec_scale5 = 1.0f,
+                                          float req_cvec_scale6 = 1.0f) noexcept {
     int best_slot = -1;
     int32_t best_pos = 0;
     const size_t T = prompt_tokens.size();
     for (size_t i = 0; i < n_slots; ++i) {
         const auto& cp = slots[i];
         if (!cp.valid || cp.pos <= 0 || (size_t) cp.pos >= T) continue;
-        float cp_s3 = 1.0f, cp_s4 = 1.0f;
+        float cp_s3 = 1.0f, cp_s4 = 1.0f, cp_s5 = 1.0f, cp_s6 = 1.0f;
         if constexpr (requires { cp.cvec_scale3; cp.cvec_scale4; }) {
             cp_s3 = cp.cvec_scale3;
             cp_s4 = cp.cvec_scale4;
+        }
+        if constexpr (requires { cp.cvec_scale5; cp.cvec_scale6; }) {
+            cp_s5 = cp.cvec_scale5;
+            cp_s6 = cp.cvec_scale6;
         }
         if (!turn_checkpoint_cvec_matches(cp.cvec_on, cp.cvec_mode, cp.cvec_scale1, cp.cvec_scale2,
                                           req_cvec_on, req_cvec_mode, req_cvec_scale1, req_cvec_scale2,
                                           cp.cvec_apply_target, req_cvec_apply_target,
                                           cp.cvec_epoch, req_cvec_epoch,
-                                          cp_s3, req_cvec_scale3, cp_s4, req_cvec_scale4)) {
+                                          cp_s3, req_cvec_scale3, cp_s4, req_cvec_scale4,
+                                          cp_s5, req_cvec_scale5, cp_s6, req_cvec_scale6)) {
             continue;
         }
         if (cp.tokens.size() != (size_t) cp.pos) continue;

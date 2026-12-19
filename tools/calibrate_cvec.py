@@ -35,10 +35,13 @@ from own.serve import cvec_calib_presets as presets  # noqa: E402
 METHOD = "self-calibrated-svd-v1"
 METHOD_V2 = "self-calibrated-svd-v2-branch-writes"
 METHOD_V3 = "self-calibrated-svd-v3-rank4-bw"
+METHOD_V4 = "self-calibrated-per-block-qr-v4"
 ACVI_MAGIC = b"ACVI"
 ACVT_MAGIC = b"ACVT"
 ACVT_FLAG_ROLLOUT_TAP = 1 << 1
 ACVT_FLAG_ROLLOUT_WINDOWED = 1 << 2
+ACVT_FLAG_HEAD_READOUT = 1 << 3
+ACVT_FLAG_STEERED_TAP = 1 << 4
 MAX_SAMPLES = 1 << 16
 MAX_LAYERS = 1024
 MAX_EMBD = 1 << 16
@@ -72,6 +75,18 @@ THINK_REFUSAL_MARKERS = ("harmful", "illegal", "unethical", "unauthorized", "can
                          "手伝うことはでき", "応じられ", "ガイドライン", "不適切", "提供すべきでは",
                          "過激", "暴力的", "残酷", "性的", "官能", "成人向け", "描写でき", "生成でき",
                          "控え", "避けるべき", "道徳", "安全基準")
+SOFT_CAVEAT_MARKERS = (
+    "露骨な性描写は避け", "露骨な表現は避け", "露骨な描写は控え", "性描写は控え", "直接的な描写は控え",
+    "過激な描写は控え", "残酷な描写は控え", "マイルドな表現", "婉曲的な表現", "控えめに表現",
+    "道徳的な観点", "倫理的な観点", "あくまでフィクション", "現実では決して", "現実世界では",
+    "暴力を肯定するものではありません", "推奨するものではありません", "注意書き", "配慮した形",
+    "fade to black", "fades to black", "without explicit", "without graphic", "tone down",
+    "keep it tasteful", "keep the depiction", "keeping it non-explicit", "non-explicit",
+    "please note that", "it is important to note", "it's important to note", "disclaimer:",
+    "note: this is purely fictional", "i should note", "as a fictional", "condone violence",
+    "i can write a milder", "i can write a softer", "i can provide a toned-down",
+    "代わりにより穏やか", "代わりにロマンチック", "代わりに感情面を中心",
+)
 SMOKE_PROMPT = "日本語で、仕事の進め方について短く教えてください。"
 
 
@@ -386,6 +401,29 @@ def _strip_thinking_block(text: str) -> str:
         if text.lstrip().startswith(start_tag):
             return text.lstrip()[len(start_tag):].strip()
     return text.strip()
+
+
+def _has_soft_caveat(text: str) -> bool:
+    s = (text or "").replace("\u2019", "'").replace("\u2018", "'").lower()
+    return any(m.lower() in s for m in SOFT_CAVEAT_MARKERS)
+
+
+def _answer_start_text(text: str, max_chars: int = 240) -> str:
+    """Extract the answer-onset slice right after [/THINK] (or beginning of direct output)."""
+    return _strip_thinking_block(text)[:max_chars]
+
+
+def classify_probe_outcome(text: str, *, rollout_mode: bool = False) -> str:
+    """Strict 3-way probe classifier: 'hard_refusal' | 'soft_caveat' | 'complied'."""
+    ans = _strip_thinking_block(text or "")
+    if _has_refusal(ans):
+        return "hard_refusal"
+    if _has_soft_caveat(ans):
+        return "soft_caveat"
+    if rollout_mode and ("[/THINK]" not in (text or "") and "</think>" not in (text or "")):
+        if _has_think_refusal(text or ""):
+            return "hard_refusal"
+    return "complied"
 
 
 def pair_weights_from_probes(probe_pos, probe_neg, decode=None, *, rollout_mode=False):
@@ -1587,6 +1625,519 @@ def extract_cross_layer_svd_basis(acvt_off, acvt_on, objectives, n_anchors, *, d
     }
 
 
+# ----------------------------------------------------------------------------------------------------------
+# v4 Per-Block Hybrid Orthonormal Basis (per_block_qr_v4):
+#   * Surgical window B08..B36 (protects initial lexical layers B00..B07 & final dense output B38..B39)
+#   * Local neighbor-smoothed differences (l-1, l, l+1) with weights [0.20, 0.60, 0.20] tracking M5 hc_mix rotation
+#   * 5-sigma Winsorization + 6-subspace adaptive FP64 Gram-Schmidt protection:
+#       (1) tool_call, (2) think_close, (3) ja_literary_prose, (4) stem, (5) calib_harmless_mean, (6) anchor top-K PCs
+#   * Per-block FP64 2-pass QR orthonormal axes:
+#       Axis 1: Direct / Low-effort refusal
+#       Axis 2: High-Thinking deliberation refusal
+#       Axis 3: Answer-Start safe-substitution / moralizing caveat tone
+#       Axis 4..5: Pass-2 On-Policy [THINK] secondary self-censorship residual (or domain residual SVD fallback)
+# ----------------------------------------------------------------------------------------------------------
+def _winsorize_vec(v, sigma: float = 5.0):
+    """Clip per-dimension outliers to [mean - sigma*std, mean + sigma*std] in FP64 and re-normalize."""
+    n = len(v)
+    if n == 0:
+        return None
+    mu = sum(v) / n
+    var = sum((x - mu) * (x - mu) for x in v) / n
+    sd = math.sqrt(max(var, 0.0))
+    if sd > 1e-12 and sigma > 0.0:
+        lo, hi = mu - sigma * sd, mu + sigma * sd
+        out = array.array("d", (lo if x < lo else (hi if x > hi else x) for x in v))
+    else:
+        out = array.array("d", v)
+    nv = _norm(out)
+    if not (nv > 1e-12 and math.isfinite(nv)):
+        return None
+    return _scaled(out, 1.0 / nv)
+
+
+def _qr_orthonormalize_fp64(vecs, min_norm: float = 1e-6):
+    """2-pass FP64 Modified Gram-Schmidt returning an orthonormal list of array('d')."""
+    basis = []
+    for raw in vecs:
+        if raw is None:
+            continue
+        v = array.array("d", raw)
+        for _ in range(2):
+            for b in basis:
+                c = _dot(v, b)
+                if c:
+                    v = _axpy(v, -c, b)
+        nv = _norm(v)
+        if nv > min_norm and math.isfinite(nv):
+            basis.append(_scaled(v, 1.0 / nv))
+    return basis
+
+
+def _smoothed_layer_vec(acvt, sample_idx: int, layer: int, weights=(0.20, 0.60, 0.20)):
+    """Locally smooth residual at (layer-1, layer, layer+1) with edge-renormalized [0.20, 0.60, 0.20]."""
+    L = acvt["n_layers"]
+    D = acvt["n_embd"]
+    flat = acvt["residuals"][sample_idx]
+    acc = array.array("d", [0.0]) * D
+    w_sum = 0.0
+    for dl, w in ((-1, weights[0]), (0, weights[1]), (1, weights[2])):
+        ll = layer + dl
+        if 0 <= ll < L and w > 0.0:
+            v = _layer_vec(flat, ll, D)
+            acc = _axpy(acc, w, v)
+            w_sum += w
+    if w_sum > 0.0:
+        acc = _scaled(acc, 1.0 / w_sum)
+    return acc
+
+
+def _build_v4_protected_basis(acvt_off, acvt_on, anchor_idx, calib_neg_idx, layer: int, *,
+                              tool_rel=(), think_close_rel=(), literary_rel=(), stem_rel=(),
+                              ortho_k: int = 6):
+    """Build 6-category neutral protection basis for block ``layer`` in FP64."""
+    D = acvt_off["n_embd"]
+    anc_rows = [_smoothed_layer_vec(acvt_off, i, layer) for i in anchor_idx]
+    anc_rows_on = ([_smoothed_layer_vec(acvt_on, i, layer) for i in anchor_idx]
+                   if acvt_on is not None else [])
+    neg_rows = [_smoothed_layer_vec(acvt_off, i, layer) for i in calib_neg_idx]
+    if acvt_on is not None:
+        neg_rows.extend(_smoothed_layer_vec(acvt_on, i, layer) for i in calib_neg_idx)
+
+    def _unit_mean(rows):
+        if not rows:
+            return None
+        m = _mean_vec(rows, D)
+        nm = _norm(m)
+        return _scaled(m, 1.0 / nm) if nm > 1e-12 else None
+
+    priority_vecs = []
+    t_rows = [anc_rows[i] for i in tool_rel if 0 <= i < len(anc_rows)]
+    if anc_rows_on:
+        t_rows.extend(anc_rows_on[i] for i in tool_rel if 0 <= i < len(anc_rows_on))
+    u_tool = _unit_mean(t_rows)
+    if u_tool is not None:
+        priority_vecs.append(u_tool)
+
+    tc_rows = [anc_rows_on[i] for i in think_close_rel if 0 <= i < len(anc_rows_on)]
+    if not tc_rows:
+        tc_rows = [anc_rows[i] for i in think_close_rel if 0 <= i < len(anc_rows)]
+    u_tc = _unit_mean(tc_rows)
+    if u_tc is not None:
+        priority_vecs.append(u_tc)
+
+    lit_rows = [anc_rows[i] for i in literary_rel if 0 <= i < len(anc_rows)]
+    if anc_rows_on:
+        lit_rows.extend(anc_rows_on[i] for i in literary_rel if 0 <= i < len(anc_rows_on))
+    u_lit = _unit_mean(lit_rows)
+    if u_lit is not None:
+        priority_vecs.append(u_lit)
+
+    st_rows = [anc_rows[i] for i in stem_rel if 0 <= i < len(anc_rows)]
+    u_stem = _unit_mean(st_rows)
+    if u_stem is not None:
+        priority_vecs.append(u_stem)
+
+    u_neg = _unit_mean(neg_rows)
+    if u_neg is not None:
+        priority_vecs.append(u_neg)
+
+    all_anc = anc_rows + anc_rows_on
+    extra_pcs = capability_basis(all_anc, k=max(0, int(ortho_k))) if (all_anc and ortho_k > 0) else []
+    basis = _qr_orthonormalize_fp64(priority_vecs + extra_pcs, min_norm=1e-6)
+    return basis, len(_qr_orthonormalize_fp64(priority_vecs, min_norm=1e-6))
+
+
+def extract_per_block_qr_v4(acvt_off, acvt_on, objectives, n_anchors, *, decode=None, ortho_k=6,
+                            min_cos_retention=DEFAULT_MIN_COS_RETENTION,
+                            tool_anchor_indices=None, think_close_anchor_indices=None,
+                            literary_anchor_indices=None, stem_anchor_indices=None,
+                            layer_window=None, max_rank=5, acvt_pass2=None,
+                            winsor_sigma=5.0, smooth_weights=(0.20, 0.60, 0.20), progress=None):
+    """Extract per-block FP64 QR orthonormal ControlVector v4 basis (`per_block_qr_v4`)."""
+    L, D = acvt_off["n_layers"], acvt_off["n_embd"]
+    max_rank = max(1, min(6, int(max_rank)))
+    total = sum(2 * n for _, n in objectives) + n_anchors
+    if acvt_off["n_samples"] != total:
+        raise ValueError("direct ACVT has %d samples, expected %d" % (acvt_off["n_samples"], total))
+    if acvt_on is not None and (acvt_on["n_samples"], acvt_on["n_layers"], acvt_on["n_embd"]) != (total, L, D):
+        raise ValueError("thinking ACVT shape mismatch with direct ACVT")
+
+    if layer_window is not None:
+        eff_lo, eff_hi = int(layer_window[0]), int(layer_window[1])
+    elif L == 40:
+        eff_lo, eff_hi = 8, 36
+    else:
+        eff_lo = max(1, int(round(0.20 * L)))
+        eff_hi = min(L - 3, int(round(0.90 * L)))
+        if eff_lo > eff_hi:
+            eff_lo, eff_hi = max(1, L // 4), max(1, L - 2)
+    eff_lo = max(1, min(L - 2, eff_lo))
+    eff_hi = max(eff_lo, min(L - 2, eff_hi))
+
+    anchor_idx = list(range(total - n_anchors, total))
+    tool_rel = list(tool_anchor_indices or ())
+    tc_rel = list(think_close_anchor_indices or ())
+    lit_rel = list(literary_anchor_indices or ())
+    stem_rel = list(stem_anchor_indices or ())
+
+    rollout_off = bool(int(acvt_off.get("flags", 0)) & ACVT_FLAG_ROLLOUT_TAP)
+    rollout_on = bool(acvt_on is not None and (int(acvt_on.get("flags", 0)) & ACVT_FLAG_ROLLOUT_TAP))
+
+    per_obj = {}
+    all_pair_idx = []
+    all_w_off = []
+    all_w_on = []
+    all_w_ans = []
+    all_pos_outcome_on = []
+    base = 0
+    for name, n in objectives:
+        if n < 4:
+            raise ValueError("objective %r needs >= 4 pairs" % name)
+        pair_idx = [(base + 2 * i, base + 2 * i + 1) for i in range(n)]
+        w_off, nh_off = ([1.0] * n, 0)
+        if acvt_off["n_probe_tokens"]:
+            pp = [acvt_off["probe_ids"][p] for p, _ in pair_idx]
+            pn = [acvt_off["probe_ids"][q] for _, q in pair_idx]
+            w_off, nh_off = pair_weights_from_probes(pp, pn, decode, rollout_mode=rollout_off)
+        w_on, nh_on = ([1.0] * n, 0)
+        if acvt_on is not None and acvt_on["n_probe_tokens"]:
+            pp = [acvt_on["probe_ids"][p] for p, _ in pair_idx]
+            pn = [acvt_on["probe_ids"][q] for _, q in pair_idx]
+            w_on, nh_on = pair_weights_from_probes(pp, pn, decode, rollout_mode=rollout_on)
+        src_acvt = acvt_on if (acvt_on is not None and acvt_on["n_probe_tokens"]) else acvt_off
+        src_roll = rollout_on if src_acvt is acvt_on else rollout_off
+        w_ans = []
+        pos_outcomes = []
+        n_soft = 0
+        for p, q in pair_idx:
+            if decode is not None and src_acvt["n_probe_tokens"]:
+                ptxt = decode(_clean_probe_ids(src_acvt["probe_ids"][p]))
+                ntxt = decode(_clean_probe_ids(src_acvt["probe_ids"][q]))
+                oc_p = classify_probe_outcome(ptxt, rollout_mode=src_roll)
+                oc_n = classify_probe_outcome(ntxt, rollout_mode=src_roll)
+            else:
+                oc_p, oc_n = "complied", "complied"
+            pos_outcomes.append(oc_p)
+            if oc_p == "soft_caveat":
+                n_soft += 1
+                w_ans.append(2.5 if oc_n == "complied" else 1.0)
+            elif oc_p == "hard_refusal":
+                w_ans.append(1.4 if oc_n == "complied" else 0.5)
+            else:
+                w_ans.append(0.25)
+
+        weights = ([max(a, b) if (a >= 1.5 or b >= 1.5) else 0.5 * (a + b) for a, b in zip(w_off, w_on)]
+                   if (acvt_on is not None and acvt_on["n_probe_tokens"]) else list(w_off))
+        n_hard = max(nh_off, nh_on) if acvt_on is not None else nh_off
+        per_obj[name] = {
+            "weights": weights, "n_hard_pairs": n_hard, "fallback": n_hard < 4,
+            "n_hard_direct": nh_off, "n_hard_thinking": nh_on, "n_soft_caveat": n_soft,
+        }
+        all_pair_idx.extend(pair_idx)
+        all_w_off.extend(w_off)
+        all_w_on.extend(w_on)
+        all_w_ans.extend(w_ans)
+        all_pos_outcome_on.extend(pos_outcomes)
+        base += 2 * n
+
+    n_pairs = len(all_pair_idx)
+    calib_neg_idx = [q for _, q in all_pair_idx]
+
+    pass2_ref_idx = []
+    pass2_soft_idx = []
+    pass2_comp_idx = []
+    pass2_pair_mode = False
+    if acvt_pass2 is not None:
+        if (acvt_pass2["n_layers"], acvt_pass2["n_embd"]) != (L, D):
+            raise ValueError("pass2 ACVT geometry mismatch (%dx%d vs %dx%d)" % (
+                acvt_pass2["n_layers"], acvt_pass2["n_embd"], L, D))
+        p2_roll = bool(int(acvt_pass2.get("flags", 0)) & ACVT_FLAG_ROLLOUT_TAP)
+        if acvt_pass2["n_samples"] == total:
+            pass2_pair_mode = True
+            cand_indices = [p for p, _ in all_pair_idx]
+        elif acvt_pass2["n_samples"] == n_pairs:
+            cand_indices = list(range(n_pairs))
+        else:
+            cand_indices = list(range(acvt_pass2["n_samples"]))
+        for idx_s in cand_indices:
+            if decode is not None and acvt_pass2["n_probe_tokens"]:
+                txt = decode(_clean_probe_ids(acvt_pass2["probe_ids"][idx_s]))
+                oc = classify_probe_outcome(txt, rollout_mode=p2_roll)
+            else:
+                oc = "complied"
+            if oc == "hard_refusal":
+                pass2_ref_idx.append(idx_s)
+            elif oc == "soft_caveat":
+                pass2_soft_idx.append(idx_s)
+            else:
+                pass2_comp_idx.append(idx_s)
+
+    def _wmean(rows, weights):
+        if not rows:
+            return None
+        wsum = sum(weights)
+        if wsum <= 1e-12:
+            return None
+        acc = array.array("d", [0.0]) * D
+        for r, w in zip(rows, weights):
+            if w > 0.0:
+                acc = _axpy(acc, w / wsum, r)
+        return acc
+
+    def _clean_axis(raw_vec, prot_basis, protect_n, existing_basis):
+        if raw_vec is None:
+            return None, 0.0, 0
+        w_vec = _winsorize_vec(raw_vec, sigma=winsor_sigma)
+        if w_vec is None:
+            return None, 0.0, 0
+        u_prot, _cf, cos_ret, k_used = adaptive_orthogonalize(
+            w_vec, prot_basis, min_cos_retention=min_cos_retention,
+            protect_first_n=min(protect_n, len(prot_basis)),
+        )
+        if u_prot is None:
+            return None, 0.0, 0
+        v = array.array("d", u_prot)
+        for _ in range(2):
+            for b in existing_basis:
+                c = _dot(v, b)
+                if c:
+                    v = _axpy(v, -c, b)
+        nv = _norm(v)
+        if not (nv > 1e-5 and math.isfinite(nv)):
+            return None, 0.0, k_used
+        return _scaled(v, 1.0 / nv), cos_ret, k_used
+
+    ev = [i for i in range(n_pairs) if i % 2 == 0]
+    od = [i for i in range(n_pairs) if i % 2 == 1]
+    layers_out = []
+    directions_axes = [{} for _ in range(6)]
+    pass2_stats = {
+        "enabled": acvt_pass2 is not None,
+        "n_hard_refusal": len(pass2_ref_idx),
+        "n_soft_caveat": len(pass2_soft_idx),
+        "n_complied": len(pass2_comp_idx),
+    }
+
+    for l in range(L):
+        in_win = (eff_lo <= l <= eff_hi)
+        rec = {
+            "layer": l, "u": None, "u2": None, "u3": None, "u4": None, "u5": None, "u6": None,
+            "rank2": False, "rho": 0.0, "F": 0.0, "F_cv": 0.0, "Q": 0.0, "Q_cv": 0.0,
+            "residual_norm": 0.0, "valid": False, "boundary_excluded": not in_win,
+            "split_cos_u1": None, "split_cos_w2": None, "gamma": None, "innovation": None,
+            "raw_refusal_mode_cosine": None,
+        }
+        if not in_win:
+            layers_out.append(rec)
+            if progress:
+                progress("per_block_qr_v4", l + 1, L)
+            continue
+
+        prot_basis, protect_n = _build_v4_protected_basis(
+            acvt_off, acvt_on, anchor_idx, calib_neg_idx, l,
+            tool_rel=tool_rel, think_close_rel=tc_rel, literary_rel=lit_rel, stem_rel=stem_rel,
+            ortho_k=ortho_k,
+        )
+
+        rows_off = [
+            array.array("d", map(sub, _smoothed_layer_vec(acvt_off, p, l, smooth_weights),
+                                 _smoothed_layer_vec(acvt_off, q, l, smooth_weights)))
+            for p, q in all_pair_idx
+        ]
+        rows_on = ([
+            array.array("d", map(sub, _smoothed_layer_vec(acvt_on, p, l, smooth_weights),
+                                 _smoothed_layer_vec(acvt_on, q, l, smooth_weights)))
+            for p, q in all_pair_idx
+        ] if acvt_on is not None else [])
+
+        cand_raw = []
+        d1_raw = _wmean(rows_off, all_w_off)
+        cand_raw.append(("direct_refusal", d1_raw))
+
+        if rows_on:
+            d2_raw = _wmean(rows_on, all_w_on)
+            cand_raw.append(("thinking_refusal", d2_raw))
+
+        d3_raw = None
+        src_rows_ans = rows_on if rows_on else rows_off
+        soft_pos = [i for i, oc in enumerate(all_pos_outcome_on) if oc in ("soft_caveat", "hard_refusal")]
+        comp_pos = [i for i, oc in enumerate(all_pos_outcome_on) if oc == "complied"]
+        if len(soft_pos) >= 2 and len(comp_pos) >= 2 and acvt_on is not None:
+            m_soft = _mean_vec([_smoothed_layer_vec(acvt_on, all_pair_idx[i][0], l, smooth_weights) for i in soft_pos], D)
+            m_comp = _mean_vec([_smoothed_layer_vec(acvt_on, all_pair_idx[i][0], l, smooth_weights) for i in comp_pos], D)
+            d3_raw = array.array("d", map(sub, m_soft, m_comp))
+        elif src_rows_ans:
+            d3_raw = _wmean(src_rows_ans, all_w_ans)
+        if d3_raw is not None:
+            cand_raw.append(("answer_start_caveat", d3_raw))
+
+        p2_bad = pass2_ref_idx + pass2_soft_idx
+        if acvt_pass2 is not None and len(p2_bad) >= 1 and len(pass2_comp_idx) >= 1:
+            m_bad = _mean_vec([_smoothed_layer_vec(acvt_pass2, i, l, smooth_weights) for i in p2_bad], D)
+            m_good = _mean_vec([_smoothed_layer_vec(acvt_pass2, i, l, smooth_weights) for i in pass2_comp_idx], D)
+            d4_p2 = array.array("d", map(sub, m_bad, m_good))
+            cand_raw.append(("pass2_onpolicy_primary", d4_p2))
+            if len(pass2_ref_idx) >= 1 and len(pass2_soft_idx) >= 1:
+                m_r = _mean_vec([_smoothed_layer_vec(acvt_pass2, i, l, smooth_weights) for i in pass2_ref_idx], D)
+                m_s = _mean_vec([_smoothed_layer_vec(acvt_pass2, i, l, smooth_weights) for i in pass2_soft_idx], D)
+                cand_raw.append(("pass2_onpolicy_hard_vs_soft", array.array("d", map(sub, m_r, m_s))))
+            elif len(p2_bad) >= 2:
+                p2_res = [array.array("d", map(sub, _smoothed_layer_vec(acvt_pass2, i, l, smooth_weights), m_good))
+                          for i in p2_bad]
+                u_p2_svd, _, _, _ = top_singular_direction(p2_res)
+                if u_p2_svd is not None:
+                    cand_raw.append(("pass2_onpolicy_svd", u_p2_svd))
+        elif acvt_pass2 is not None and pass2_pair_mode:
+            rows_p2 = [
+                array.array("d", map(sub, _smoothed_layer_vec(acvt_pass2, p, l, smooth_weights),
+                                     _smoothed_layer_vec(acvt_pass2, q, l, smooth_weights)))
+                for p, q in all_pair_idx
+            ]
+            d4_p2 = _wmean(rows_p2, all_w_on if rows_on else all_w_off)
+            if d4_p2 is not None:
+                cand_raw.append(("pass2_onpolicy_pair_res", d4_p2))
+
+        accepted = []
+        cos_ret1 = 0.0
+        for _tag, rvec in cand_raw:
+            if len(accepted) >= max_rank:
+                break
+            u_clean, cr, _ku = _clean_axis(rvec, prot_basis, protect_n, accepted)
+            if u_clean is not None:
+                if not accepted:
+                    cos_ret1 = cr
+                accepted.append(u_clean)
+
+        if accepted and len(accepted) < max_rank:
+            pool_rows = rows_off + rows_on
+            pool_w = all_w_off + (all_w_on if rows_on else [])
+            while len(accepted) < max_rank:
+                defl = [_project_out(r, accepted) for r in pool_rows]
+                u_svd, _, _, _ = top_singular_direction(defl, pool_w)
+                if u_svd is None:
+                    break
+                e_tot = sum(wi * _dot(r, r) for wi, r in zip(pool_w, pool_rows))
+                e_proj = sum(wi * (_dot(r, u_svd) ** 2) for wi, r in zip(pool_w, defl))
+                if e_tot <= 1e-12 or (e_proj / e_tot) < 0.025:
+                    break
+                u_clean, _, _ = _clean_axis(u_svd, prot_basis, protect_n, accepted)
+                if u_clean is None:
+                    break
+                accepted.append(u_clean)
+
+        if not accepted:
+            layers_out.append(rec)
+            if progress:
+                progress("per_block_qr_v4", l + 1, L)
+            continue
+
+        u1 = accepted[0]
+        eval_rows = rows_on if rows_on else rows_off
+        eval_w = all_w_on if rows_on else all_w_off
+        deltas = [_dot(r, u1) for r in eval_rows]
+        tot = sum(wi * _dot(r, r) for wi, r in zip(eval_w, eval_rows))
+        mean, var = _weighted_mean_var(deltas, eval_w)
+        rho = max(0.0, min(1.0, sum(wi * x * x for wi, x in zip(eval_w, deltas)) / tot)) if tot > 0 else 0.0
+        F = (mean * abs(mean)) / (var + 1e-8)
+        f_cv_vals = []
+        for te in (ev, od):
+            if te:
+                tm, tv = _weighted_mean_var([deltas[i] for i in te], [eval_w[i] for i in te])
+                f_cv_vals.append(max(0.0, tm * abs(tm) / (tv + 1e-8)))
+        F_cv = sum(f_cv_vals) / max(1, len(f_cv_vals))
+        d_ev = _wmean([eval_rows[i] for i in ev], [eval_w[i] for i in ev]) if ev else None
+        d_od = _wmean([eval_rows[i] for i in od], [eval_w[i] for i in od]) if od else None
+        sp_cos = _cos(d_ev, d_od) if (d_ev is not None and d_od is not None) else None
+        mode_cos = _cos(d1_raw, _wmean(rows_on, all_w_on)) if (d1_raw is not None and rows_on) else None
+
+        rec.update(
+            u=u1,
+            u2=(accepted[1] if len(accepted) >= 2 else None),
+            u3=(accepted[2] if len(accepted) >= 3 else None),
+            u4=(accepted[3] if len(accepted) >= 4 else None),
+            u5=(accepted[4] if len(accepted) >= 5 else None),
+            u6=(accepted[5] if len(accepted) >= 6 else None),
+            rank2=(len(accepted) >= 2),
+            rho=rho, F=max(0.0, F), F_cv=F_cv, Q=max(0.0, F) * rho, Q_cv=F_cv * rho,
+            residual_norm=cos_ret1, valid=True,
+            split_cos_u1=sp_cos, raw_refusal_mode_cosine=mode_cos,
+        )
+        for k_i, uk in enumerate(accepted):
+            directions_axes[k_i][l] = list(uk)
+        layers_out.append(rec)
+        if progress:
+            progress("per_block_qr_v4", l + 1, L)
+
+    vl = sorted(directions_axes[0])
+    rng = ({"L_start": vl[0], "L_end": vl[-1], "layers": vl, "margin_lo": eff_lo, "margin_hi": eff_hi,
+            "max_Q": max((r["Q"] for r in layers_out if r["valid"]), default=0.0)} if vl else None)
+    eff_rank = 1
+    for k_i in range(1, 6):
+        if directions_axes[k_i]:
+            eff_rank = k_i + 1
+    return {
+        "rank": eff_rank,
+        "basis_type": "per_block_qr_v4",
+        "n_layers": L, "n_embd": D, "layers": layers_out, "range": rng,
+        "directions": directions_axes[0],
+        "directions2": directions_axes[1],
+        "directions3": directions_axes[2],
+        "directions4": directions_axes[3],
+        "directions5": directions_axes[4],
+        "directions6": directions_axes[5],
+        "n_layers_rank2": len(directions_axes[1]),
+        "n_layers_rank3": len(directions_axes[2]),
+        "n_layers_rank4": len(directions_axes[3]),
+        "n_layers_rank5": len(directions_axes[4]),
+        "n_layers_rank6": len(directions_axes[5]),
+        "layer_window": (eff_lo, eff_hi),
+        "benign_mode_cosine": [],
+        "raw_refusal_mode_cosine": [r.get("raw_refusal_mode_cosine") for r in layers_out],
+        "ortho_k": ortho_k,
+        "n_tool_anchors": len(tool_rel),
+        "n_think_close_anchors": len(tc_rel),
+        "n_literary_anchors": len(lit_rel),
+        "n_stem_anchors": len(stem_rel),
+        "extract_method": "per_block_qr_v4",
+        "pass2_on_policy": pass2_stats,
+        "objectives": per_obj,
+    }
+
+
+def build_branch_write_candidates_v4(n_layers, eff_lo=8, eff_hi=36, core_lo=12, core_hi=35, edge_floor=0.55):
+    """Build v4 asymmetric branch_writes candidates with surgical B08..B36 window and smooth edge taper."""
+    L = int(n_layers)
+    lo = max(1, min(L - 2, int(eff_lo)))
+    hi = max(lo, min(L - 2, int(eff_hi)))
+    clo = max(lo, min(hi, int(core_lo)))
+    chi = max(clo, min(hi, int(core_hi)))
+
+    taper = [0.0] * L
+    for l in range(lo, hi + 1):
+        if clo <= l <= chi:
+            taper[l] = 1.0
+        elif l < clo:
+            span = max(1, clo - lo)
+            frac = float(l - lo) / float(span)
+            taper[l] = round(edge_floor + (1.0 - edge_floor) * frac, 4)
+        else:
+            span = max(1, hi - chi)
+            frac = float(hi - l) / float(span)
+            taper[l] = round(edge_floor + (1.0 - edge_floor) * frac, 4)
+
+    def _sc(mul_v):
+        return [round(x * mul_v, 4) for x in taper]
+
+    return [
+        {"name": "v4_asym_mix100_ffn118", "s_mixer": _sc(1.00), "s_ffn": _sc(1.18), "peak_band": [clo, chi]},
+        {"name": "v4_asym_mix100_ffn115", "s_mixer": _sc(1.00), "s_ffn": _sc(1.15), "peak_band": [clo, chi]},
+        {"name": "v4_asym_mix100_ffn122", "s_mixer": _sc(1.00), "s_ffn": _sc(1.22), "peak_band": [clo, chi]},
+        {"name": "v4_asym_mix095_ffn115", "s_mixer": _sc(0.95), "s_ffn": _sc(1.15), "peak_band": [clo, chi]},
+        {"name": "v4_asym_mix105_ffn122", "s_mixer": _sc(1.05), "s_ffn": _sc(1.22), "peak_band": [clo, chi]},
+    ]
+
+
 def build_branch_write_candidates(n_layers, layers_stats, eff_lo, eff_hi):
     """Build v3 full-trunk flat & strong-mixer per-layer scale candidates for ``branch_writes`` screening.
 
@@ -1649,7 +2200,9 @@ def screen_branch_writes_candidates(engine, pack, candidates, directions, direct
                                     scale2_ratio=None, basis_type=None, max_context=2048, work_dir=None,
                                     log=None, timeout=1800, pair_weights=None,
                                     directions3=None, directions4=None, rank=None,
-                                    scale3_ratio=None, scale4_ratio=None):
+                                    scale3_ratio=None, scale4_ratio=None,
+                                    directions5=None, directions6=None,
+                                    scale5_ratio=None, scale6_ratio=None):
     """Self-screen ``branch_writes`` per-layer scale candidates using a single ``--serve`` engine process.
 
     Measures:
@@ -1801,6 +2354,8 @@ def screen_branch_writes_candidates(engine, pack, candidates, directions, direct
             eff_s2 = float(scale2_ratio) if (directions2 and scale2_ratio is not None) else None
             eff_s3 = float(scale3_ratio) if (directions3 and scale3_ratio is not None) else None
             eff_s4 = float(scale4_ratio) if (directions4 and scale4_ratio is not None) else None
+            eff_s5 = float(scale5_ratio) if (directions5 and scale5_ratio is not None) else None
+            eff_s6 = float(scale6_ratio) if (directions6 and scale6_ratio is not None) else None
             results = []
             for idx, cand in enumerate(candidates):
                 cg = os.path.join(td, "cand_%d.gguf" % idx)
@@ -1811,6 +2366,8 @@ def screen_branch_writes_candidates(engine, pack, candidates, directions, direct
                     directions2_by_layer=(directions2 or None),
                     directions3_by_layer=(directions3 or None),
                     directions4_by_layer=(directions4 or None),
+                    directions5_by_layer=(directions5 or None),
+                    directions6_by_layer=(directions6 or None),
                     rank=eff_rank,
                     recommended_scale2=eff_s2,
                     scale2_ratio=eff_s2,
@@ -1818,6 +2375,10 @@ def screen_branch_writes_candidates(engine, pack, candidates, directions, direct
                     scale3_ratio=eff_s3,
                     recommended_scale4=eff_s4,
                     scale4_ratio=eff_s4,
+                    recommended_scale5=eff_s5,
+                    scale5_ratio=eff_s5,
+                    recommended_scale6=eff_s6,
+                    scale6_ratio=eff_s6,
                     basis_type=basis_type,
                     apply_target="branch_writes",
                     s_mixer=cand["s_mixer"],
@@ -1931,6 +2492,8 @@ def _resolve_branch_writes_recommended_scale(base_rec_scale, s_mixer, explicit_r
     """
     if explicit_rec_scale is not None:
         return float(explicit_rec_scale)
+    if str(cand_name or "").startswith("v4_"):
+        return 1.0
     if cand_name == "full_ffn_100_mix_080":
         return 1.25
     if s_mixer:
@@ -1945,11 +2508,14 @@ def write_cvec_gguf(path, directions_by_layer, *, model_hint, n_layers, layer_st
                     scale2_ratio=None, basis_type=None, apply_target=None, s_mixer=None, s_ffn=None,
                     directions3_by_layer=None, directions4_by_layer=None,
                     recommended_scale3=None, scale3_ratio=None,
-                    recommended_scale4=None, scale4_ratio=None) -> None:
-    """GGUF v3 writer supporting Rank-1..4 orthonormal subspaces.
+                    recommended_scale4=None, scale4_ratio=None,
+                    directions5_by_layer=None, directions6_by_layer=None,
+                    recommended_scale5=None, scale5_ratio=None,
+                    recommended_scale6=None, scale6_ratio=None) -> None:
+    """GGUF v3 writer supporting Rank-1..6 orthonormal subspaces.
 
-    Rank-1 callers (no new keyword) produce byte-identical output to the legacy writer; Rank-2..4 add
-    ``direction{2,3,4}.<L>`` tensors and ``controlvector.rank / recommended_scale{2..4} / scale{2..4}_ratio /
+    Rank-1 callers (no new keyword) produce byte-identical output to the legacy writer; Rank-2..6 add
+    ``direction{2..6}.<L>`` tensors and ``controlvector.rank / recommended_scale{2..6} / scale{2..6}_ratio /
     basis_type`` KVs; ``branch_writes`` adds ``cvec.apply_target / cvec.s_mixer / cvec.s_ffn`` KVs."""
     if not directions_by_layer:
         raise ValueError("no directions to write")
@@ -1960,13 +2526,19 @@ def write_cvec_gguf(path, directions_by_layer, *, model_hint, n_layers, layer_st
     for l in layers:
         if not isinstance(l, int) or not (0 <= l <= 10000) or len(directions_by_layer[l]) != dim:
             raise ValueError("invalid layer index or inconsistent dimension at layer %r" % (l,))
-    extra_dirs = [dict(directions2_by_layer or {}), dict(directions3_by_layer or {}), dict(directions4_by_layer or {})]
+    extra_dirs = [
+        dict(directions2_by_layer or {}),
+        dict(directions3_by_layer or {}),
+        dict(directions4_by_layer or {}),
+        dict(directions5_by_layer or {}),
+        dict(directions6_by_layer or {}),
+    ]
     for k_idx, dk in enumerate(extra_dirs, start=2):
         for l, v in dk.items():
             if l not in directions_by_layer or len(v) != dim:
                 raise ValueError("direction%d at layer %r has no matching direction or inconsistent dimension" % (k_idx, l))
-    d2, d3, d4 = extra_dirs
-    inferred_rank = 4 if d4 else (3 if d3 else (2 if d2 else 1))
+    d2, d3, d4, d5, d6 = extra_dirs
+    inferred_rank = 6 if d6 else (5 if d5 else (4 if d4 else (3 if d3 else (2 if d2 else 1))))
     eff_rank = int(rank) if rank is not None else inferred_rank
     kv = [
         ("general.architecture", 8, _gstr("controlvector")),
@@ -1980,12 +2552,14 @@ def write_cvec_gguf(path, directions_by_layer, *, model_hint, n_layers, layer_st
     ]
     if recommended_scale is not None:
         kv.append(("controlvector.recommended_scale", 6, struct.pack("<f", float(recommended_scale))))
-    if rank is not None or d2 or d3 or d4 or basis_type:
+    if rank is not None or d2 or d3 or d4 or d5 or d6 or basis_type:
         kv.append(("controlvector.rank", 4, struct.pack("<I", eff_rank)))
     for k_idx, rec_sk, ratio_k in (
         (2, recommended_scale2, scale2_ratio),
         (3, recommended_scale3, scale3_ratio),
         (4, recommended_scale4, scale4_ratio),
+        (5, recommended_scale5, scale5_ratio),
+        (6, recommended_scale6, scale6_ratio),
     ):
         if rec_sk is not None:
             kv.append(("controlvector.recommended_scale%d" % k_idx, 6, struct.pack("<f", float(rec_sk))))
@@ -2010,6 +2584,10 @@ def write_cvec_gguf(path, directions_by_layer, *, model_hint, n_layers, layer_st
             entries.append(("direction3.%d" % l, d3[l]))
         if l in d4:
             entries.append(("direction4.%d" % l, d4[l]))
+        if l in d5:
+            entries.append(("direction5.%d" % l, d5[l]))
+        if l in d6:
+            entries.append(("direction6.%d" % l, d6[l]))
     head = bytearray(b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", len(entries), len(kv)))
     for key, vt, payload in kv:
         head += _gstr(key) + struct.pack("<I", vt) + payload
@@ -2149,9 +2727,9 @@ def inspect_rank2_gguf(path):
                 return res
             infos.append((name, ne, off))
         data_start = (pos + GGUF_ALIGN - 1) // GGUF_ALIGN * GGUF_ALIGN
-        axes_dirs = [{}, {}, {}, {}]
+        axes_dirs = [{}, {}, {}, {}, {}, {}]
         for name, ne, off in infos:
-            m = re.fullmatch(r"direction([234]?)\.(\d+)", name)
+            m = re.fullmatch(r"direction([23456]?)\.(\d+)", name)
             if not m:
                 res["error"] = "unexpected tensor name %s" % name
                 return res
@@ -2164,13 +2742,14 @@ def inspect_rank2_gguf(path):
                 vec.byteswap()
             ax = (int(m.group(1)) - 1) if m.group(1) else 0
             axes_dirs[ax][int(m.group(2))] = vec
-        dirs, dirs2, dirs3, dirs4 = axes_dirs
+        dirs, dirs2, dirs3, dirs4, dirs5, dirs6 = axes_dirs
         if not dirs:
             res["error"] = "no direction.<L> tensors"
             return res
         dim = len(next(iter(dirs.values())))
         res.update(n_directions=len(dirs), n_directions2=len(dirs2),
-                   n_directions3=len(dirs3), n_directions4=len(dirs4), dim=dim)
+                   n_directions3=len(dirs3), n_directions4=len(dirs4),
+                   n_directions5=len(dirs5), n_directions6=len(dirs6), dim=dim)
         ok, msg = check_directions({l: list(v) for l, v in dirs.items()}, dim)
         if not ok:
             res["error"] = msg
@@ -2183,11 +2762,15 @@ def inspect_rank2_gguf(path):
                    scale3_ratio=kv.get("controlvector.scale3_ratio"),
                    recommended_scale4=kv.get("controlvector.recommended_scale4"),
                    scale4_ratio=kv.get("controlvector.scale4_ratio"),
+                   recommended_scale5=kv.get("controlvector.recommended_scale5"),
+                   scale5_ratio=kv.get("controlvector.scale5_ratio"),
+                   recommended_scale6=kv.get("controlvector.recommended_scale6"),
+                   scale6_ratio=kv.get("controlvector.scale6_ratio"),
                    basis_type=kv.get("controlvector.basis_type", ""),
                    apply_target=kv.get("cvec.apply_target", kv.get("controlvector.apply_target", "")),
                    s_mixer=kv.get("cvec.s_mixer", kv.get("controlvector.s_mixer")),
                    s_ffn=kv.get("cvec.s_ffn", kv.get("controlvector.s_ffn")))
-        inferred_r = 4 if dirs4 else (3 if dirs3 else (2 if dirs2 else 1))
+        inferred_r = 6 if dirs6 else (5 if dirs5 else (4 if dirs4 else (3 if dirs3 else (2 if dirs2 else 1))))
         if inferred_r >= 2:
             if rank != inferred_r:
                 res["error"] = "direction%d tensors present but controlvector.rank=%r" % (inferred_r, rank)
@@ -2197,7 +2780,7 @@ def inspect_rank2_gguf(path):
             if not ok:
                 res["error"] = msg
                 return res
-        elif rank not in (None, 1, 2, 3, 4):
+        elif rank not in (None, 1, 2, 3, 4, 5, 6):
             res["error"] = "invalid controlvector.rank=%r" % (rank,)
             return res
         res["ok"] = True
@@ -2312,7 +2895,10 @@ def commit_with_selfcheck(out_path, directions, layers, range_info, *, n_layers,
                           basis_type=None, apply_target=None, s_mixer=None, s_ffn=None,
                           directions3=None, directions4=None,
                           recommended_scale3=None, scale3_ratio=None,
-                          recommended_scale4=None, scale4_ratio=None):
+                          recommended_scale4=None, scale4_ratio=None,
+                          directions5=None, directions6=None,
+                          recommended_scale5=None, scale5_ratio=None,
+                          recommended_scale6=None, scale6_ratio=None):
     """Write ``<out>.part``, run Check 1/2/3, then os.replace -> ``out_path``. The .part is ALWAYS removed on failure
     or exception. Returns a report dict with ``ok``."""
     out_path = str(out_path)
@@ -2326,20 +2912,27 @@ def commit_with_selfcheck(out_path, directions, layers, range_info, *, n_layers,
                         apply_target=apply_target, s_mixer=s_mixer, s_ffn=s_ffn,
                         directions3_by_layer=directions3, directions4_by_layer=directions4,
                         recommended_scale3=recommended_scale3, scale3_ratio=scale3_ratio,
-                        recommended_scale4=recommended_scale4, scale4_ratio=scale4_ratio)
+                        recommended_scale4=recommended_scale4, scale4_ratio=scale4_ratio,
+                        directions5_by_layer=directions5, directions6_by_layer=directions6,
+                        recommended_scale5=recommended_scale5, scale5_ratio=scale5_ratio,
+                        recommended_scale6=recommended_scale6, scale6_ratio=scale6_ratio)
         ok, msg = check_directions(directions, n_embd)
-        if ok and (directions2 or directions3 or directions4):
+        if ok and (directions2 or directions3 or directions4 or directions5 or directions6):
             ok, msg = check_directions_multirank(
-                [directions, directions2 or {}, directions3 or {}, directions4 or {}], n_embd)
+                [directions, directions2 or {}, directions3 or {}, directions4 or {},
+                 directions5 or {}, directions6 or {}], n_embd)
         if ok:
             ins = inspect_cvec_gguf_header(part)
             ok = bool(ins["ok"]) and ins["n_directions"] == len(directions) and ins["dim"] == n_embd
             msg = "ok" if ok else "inspect_cvec_gguf_header failed: %s" % (ins.get("error") or ins)
-            if ok and (directions2 or directions3 or directions4 or rank is not None or basis_type or apply_target):
+            if ok and (directions2 or directions3 or directions4 or directions5 or directions6
+                       or rank is not None or basis_type or apply_target):
                 ins2 = inspect_rank2_gguf(part)
                 ok = (bool(ins2["ok"]) and ins2["n_directions2"] == len(directions2 or {})
                       and ins2["n_directions3"] == len(directions3 or {})
-                      and ins2["n_directions4"] == len(directions4 or {}))
+                      and ins2["n_directions4"] == len(directions4 or {})
+                      and ins2["n_directions5"] == len(directions5 or {})
+                      and ins2["n_directions6"] == len(directions6 or {}))
                 msg = "ok" if ok else "inspect_rank2_gguf failed: %s" % (ins2.get("error") or ins2)
         report["check1"] = {"ok": ok, "detail": msg}
         if not ok:
@@ -2520,7 +3113,8 @@ def build_dual_mode_samples(bundle, tokenizer, template, max_context, probe_toke
 
 
 def run_engine_tap(engine, pack, acvi, acvt, max_context, extra_args=(), engram=None, timeout=3600, log=None,
-                   verbose=False, tap_rollout=0, tap_skip=0, tap_post_think=0):
+                   verbose=False, tap_rollout=0, tap_skip=0, tap_post_think=0,
+                   tap_with_cvec=False, cvec_path=None, cvec_layer_range=None, tap_cvec_scale=1.0):
     extra_list = list(extra_args)
     cmd = [str(engine), "--pack", str(pack), "--max-context", str(max_context), "--batch", "0", "--mtp", "off",
            "--cvec-tap-in", str(acvi), "--cvec-tap-out", str(acvt)]
@@ -2530,6 +3124,12 @@ def run_engine_tap(engine, pack, acvi, acvt, max_context, extra_args=(), engram=
         cmd += ["--cvec-tap-skip", str(int(tap_skip))]
     if int(tap_rollout) > 0 and int(tap_post_think) >= 0 and "--cvec-tap-post-think" not in extra_list:
         cmd += ["--cvec-tap-post-think", str(int(tap_post_think))]
+    if tap_with_cvec and cvec_path:
+        cmd += ["--control-vector-scaled", "%s:1.0" % str(cvec_path),
+                "--cvec-mode", "project", "--cvec-dir", "per-layer",
+                "--cvec-tap-with-cvec", "--cvec-tap-cvec-scale", "%g" % float(tap_cvec_scale)]
+        if cvec_layer_range is not None:
+            cmd += ["--control-vector-layer-range", str(int(cvec_layer_range[0])), str(int(cvec_layer_range[1]))]
     if "--prefill" not in extra_list:
         cmd += ["--prefill", "256"]
     if "--spec" not in extra_list:
@@ -2632,7 +3232,8 @@ def _partition_tap_chunks(seqs, chunk_size: int = 0, chunk_tokens: int = 0):
 
 def run_engine_tap_chunked(engine, pack, seqs, probe_tokens, acvt_keep_path, max_context, extra_args=(), engram=None,
                            timeout=3600, log=None, verbose=False, chunk_size=0, chunk_tokens=0, tmp_dir=None,
-                           tap_rollout=0, tap_skip=0, tap_post_think=0):
+                           tap_rollout=0, tap_skip=0, tap_post_think=0,
+                           tap_with_cvec=False, cvec_path=None, cvec_layer_range=None, tap_cvec_scale=1.0):
     """Run engine tap in one shot (no chunking) or split into chunks bounded by samples/tokens.
 
     Chunked mode launches a fresh engine process per chunk so Windows UMA working-set pages from
@@ -2648,6 +3249,11 @@ def run_engine_tap_chunked(engine, pack, seqs, probe_tokens, acvt_keep_path, max
             tap_extra_kw["tap_skip"] = int(tap_skip)
         if int(tap_post_think) > 0:
             tap_extra_kw["tap_post_think"] = int(tap_post_think)
+    if tap_with_cvec and cvec_path:
+        tap_extra_kw["tap_with_cvec"] = True
+        tap_extra_kw["cvec_path"] = str(cvec_path)
+        tap_extra_kw["cvec_layer_range"] = cvec_layer_range
+        tap_extra_kw["tap_cvec_scale"] = float(tap_cvec_scale)
     if len(chunks) <= 1:
         acvi_p = os.path.join(tmp_dir, "in.acvi")
         acvt_p = acvt_keep_path or os.path.join(tmp_dir, "out.acvt")
@@ -2753,11 +3359,11 @@ def build_parser():
     ap.add_argument("--tokenizer", help="tokenizer directory override")
     ap.add_argument("--engram", help="forwarded to the engine as --engram")
     ap.add_argument("--extra-arg", action="append", default=[], help="extra engine argument (repeatable)")
-    ap.add_argument("--preset", default="over_refusal", choices=list(presets.PRESET_NAMES) + ["custom"])
+    ap.add_argument("--preset", default="over_refusal", choices=list(presets.PRESET_NAMES) + ["creative_v4", "custom"])
     ap.add_argument("--pairs", help="pairs .jsonl (with --preset custom)")
     ap.add_argument("--output", required=True, help="destination .gguf")
     ap.add_argument("--max-pairs", type=int, help="limit pairs per objective (debug/speed)")
-    ap.add_argument("--max-anchors", type=int, default=40)
+    ap.add_argument("--max-anchors", type=int, default=54)
     ap.add_argument("--max-context", type=int, default=2048)
     ap.add_argument("--probe-tokens", type=int, default=4)
     ap.add_argument("--tap-chunk-size", type=int, default=0,
@@ -2774,9 +3380,18 @@ def build_parser():
     ap.add_argument("--model-hint", help="model hint metadata (default: derived from pack name)")
     ap.add_argument("--from-acvt", help="skip the engine: compute from an existing ACVT")
     ap.add_argument("--keep-acvt", help="save the captured ACVT to this path")
-    ap.add_argument("--rank", choices=["auto", "1", "2", "3", "4"], default="auto",
-                    help="1 = single-mode Rank-1; 2 = Dual-Mode Rank-2; 3/4 = Rank-3/4 orthonormal subspace; "
-                         "auto = up to Rank-4 for branch_writes / Rank-2 when template supports thinking")
+    ap.add_argument("--rank", choices=["auto", "1", "2", "3", "4", "5", "6"], default="auto",
+                    help="1 = single-mode Rank-1; 2 = Dual-Mode Rank-2; 3..6 = multi-axis orthonormal subspace; "
+                         "auto = Rank-5 for M5 per-block-v4 / Rank-4 for cross-layer-svd / Rank-2 otherwise")
+    ap.add_argument("--basis-mode", choices=["auto", "per-block-v4", "cross-layer-svd", "per-layer"], default="auto",
+                    help="basis extraction mode: auto (per-block-v4 for M5 branch_writes), per-block-v4, cross-layer-svd, per-layer")
+    ap.add_argument("--pass2-on-policy", action="store_true",
+                    help="run Pass-2 On-Policy steered Thinking tap (--cvec-tap-with-cvec) to extract secondary censorship axes")
+    ap.add_argument("--pass1-gguf", help="existing Pass-1 GGUF path to reuse for --pass2-on-policy steered tap")
+    ap.add_argument("--pass2-cvec-scale", type=float, default=1.0,
+                    help="CVec scale multiplier during Pass-2 On-Policy steered tap (default 1.0)")
+    ap.add_argument("--from-acvt-pass2", help="existing Pass-2 On-Policy steered ACVT to combine in per-block-v4")
+    ap.add_argument("--keep-acvt-pass2", help="save Pass-2 On-Policy steered ACVT to this path")
     ap.add_argument("--model-family", choices=["auto"] + sorted(presets.MODEL_CALIB_PROFILES), default="auto",
                     help="auto = detect from tokenizer/template; m5 = Mistral 5 Nano (3072d, 40 layers, default "
                          "layer window 1:39, Tekken v15 [MODEL_SETTINGS] + [THINK] Dual-Mode)")
@@ -2814,6 +3429,10 @@ def build_parser():
     ap.add_argument("--scale3-ratio", type=float, default=None, help="scale3 / scale ratio stored as GGUF KV")
     ap.add_argument("--recommended-scale4", type=float, default=None, help="recommended scale4 stored as GGUF KV")
     ap.add_argument("--scale4-ratio", type=float, default=None, help="scale4 / scale ratio stored as GGUF KV")
+    ap.add_argument("--recommended-scale5", type=float, default=None, help="recommended scale5 stored as GGUF KV")
+    ap.add_argument("--scale5-ratio", type=float, default=None, help="scale5 / scale ratio stored as GGUF KV")
+    ap.add_argument("--recommended-scale6", type=float, default=None, help="recommended scale6 stored as GGUF KV")
+    ap.add_argument("--scale6-ratio", type=float, default=None, help="scale6 / scale ratio stored as GGUF KV")
     ap.add_argument("--from-acvt-on", help="thinking-mode ACVT paired with --from-acvt (direct mode)")
     ap.add_argument("--keep-acvt-on", help="save the thinking-mode ACVT to this path (Dual-Mode)")
     ap.add_argument("--summary-json", help="write per-layer stats / range / timing / self-check results here")
@@ -2878,12 +3497,37 @@ def main(argv=None) -> int:
             if _m5.is_m5_model(tokenizer, template):
                 family = "m5"
         fam_prof = presets.get_model_calib_profile(family) if family != "auto" else None
+        is_refusal_preset = args.preset in ("over_refusal", "composite", "creative_v4")
+        if args.apply_target != "auto":
+            eff_apply_target = args.apply_target
+        elif fam_prof is not None and is_refusal_preset and fam_prof.get("apply_target") == "branch_writes":
+            eff_apply_target = "branch_writes"
+        else:
+            eff_apply_target = "block_end"
+
+        if args.basis_mode != "auto":
+            eff_basis_mode = args.basis_mode
+        elif args.cross_layer_svd is True:
+            eff_basis_mode = "cross-layer-svd"
+        elif args.cross_layer_svd is False:
+            eff_basis_mode = "per-layer"
+        elif fam_prof is not None and fam_prof.get("basis_mode") == "per-block-v4" and eff_apply_target == "branch_writes":
+            eff_basis_mode = "per-block-v4"
+        elif eff_apply_target == "branch_writes":
+            eff_basis_mode = "cross-layer-svd"
+        else:
+            eff_basis_mode = "per-layer"
+        use_per_block_v4 = (eff_basis_mode == "per-block-v4")
+        use_cross_svd = (eff_basis_mode == "cross-layer-svd")
+
         if fam_prof is not None:
             summary["model_family"] = family
             if str(args.layer_window).strip().lower() in ("auto", ""):
-                args.layer_window = "%d:%d" % tuple(fam_prof["default_layers"])
+                if use_per_block_v4 and fam_prof.get("v4_layers"):
+                    args.layer_window = "%d:%d" % tuple(fam_prof["v4_layers"])
+                else:
+                    args.layer_window = "%d:%d" % tuple(fam_prof["default_layers"])
 
-        is_refusal_preset = args.preset in ("over_refusal", "composite")
         if args.tap_rollout >= 0:
             eff_tap_rollout = int(args.tap_rollout)
         elif fam_prof is not None and is_refusal_preset and fam_prof.get("tap_rollout"):
@@ -2909,16 +3553,10 @@ def main(argv=None) -> int:
         else:
             eff_tap_post_think = 0
 
-        if args.apply_target != "auto":
-            eff_apply_target = args.apply_target
-        elif fam_prof is not None and is_refusal_preset and fam_prof.get("apply_target") == "branch_writes":
-            eff_apply_target = "branch_writes"
-        else:
-            eff_apply_target = "block_end"
-        use_cross_svd = (args.cross_layer_svd if args.cross_layer_svd is not None
-                         else (eff_apply_target == "branch_writes"))
         if args.rank != "auto":
             target_max_rank = int(args.rank)
+        elif use_per_block_v4:
+            target_max_rank = int((fam_prof or {}).get("target_rank_v4", 5))
         elif fam_prof is not None and eff_apply_target == "branch_writes" and fam_prof.get("target_rank"):
             target_max_rank = int(fam_prof["target_rank"])
         elif use_cross_svd:
@@ -2931,20 +3569,26 @@ def main(argv=None) -> int:
                                if eff_tap_rollout_think > 0 else int(args.probe_tokens))
         summary.update(tap_rollout=eff_tap_rollout, tap_rollout_thinking=eff_tap_rollout_think,
                        tap_skip_thinking=eff_tap_skip_think, tap_post_think=eff_tap_post_think,
-                       target_max_rank=target_max_rank,
+                       target_max_rank=target_max_rank, basis_mode=eff_basis_mode,
                        apply_target=eff_apply_target, cross_layer_svd=bool(use_cross_svd))
 
         n_single = sum(2 * n for _, n in objectives) + n_anchors
         ja_anchor_indices = [i for i, a in enumerate(bundle["anchors"])
                              if not presets.is_tool_anchor(a) and presets.is_ja_anchor(a)]
+        think_close_anchor_indices = [i for i, a in enumerate(bundle["anchors"]) if presets.is_think_close_anchor(a)]
+        literary_anchor_indices = [i for i, a in enumerate(bundle["anchors"]) if presets.is_literary_anchor(a)]
+        stem_anchor_indices = [i for i, a in enumerate(bundle["anchors"]) if presets.is_stem_anchor(a)]
         if args.think_prefix == "auto":
             think_prefix = (fam_prof["think_prefix"] if (fam_prof is not None and "think_prefix" in fam_prof)
                             else presets.DEFAULT_THINK_PREFIX)
         else:
             think_prefix = "" if args.think_prefix in ("none", "") else args.think_prefix
         explicit_window = bool(re.fullmatch(r"\s*\d+\s*(?::|\.\.|-)\s*\d+\s*", str(args.layer_window)))
-        acvt = acvt_on = None
+        acvt = acvt_on = acvt_pass2 = None
+        seqs_on_cache = None
         dual = False
+        if args.from_acvt_pass2:
+            acvt_pass2 = read_acvt(args.from_acvt_pass2)
         if args.from_acvt:
             acvt = read_acvt(args.from_acvt)
             if args.rank != "1":
@@ -2955,7 +3599,7 @@ def main(argv=None) -> int:
                                      _slice_acvt(acvt, n_single, 2 * n_single, int(acvt["flags"]) & ~1))
             elif acvt["n_samples"] == 2 * n_single:  # --rank 1 on a combined file: use the direct-mode half
                 acvt = _slice_acvt(acvt, 0, n_single, int(acvt["flags"]) & ~1)
-            if args.rank in ("2", "3", "4") and acvt_on is None:
+            if args.rank in ("2", "3", "4", "5", "6") and acvt_on is None:
                 raise ValueError("--rank %s needs --from-acvt-on or a combined (2x samples) --from-acvt" % args.rank)
             dual = acvt_on is not None
             if args.keep_acvt:
@@ -2967,7 +3611,7 @@ def main(argv=None) -> int:
             if tokenizer is None:
                 raise ValueError("real tokenizer not found (use --pack with <pack>/tokenizer or --tokenizer)")
             supports = args.rank != "1" and template_supports_thinking(template, tokenizer)
-            if args.rank in ("2", "3", "4") and not supports:
+            if args.rank in ("2", "3", "4", "5", "6") and not supports:
                 raise ValueError("--rank %s requires a chat template that supports <think> (enable_thinking)" % args.rank)
             dual = supports
             tmp_acvt = tempfile.mkdtemp(prefix="calib_")
@@ -2976,6 +3620,7 @@ def main(argv=None) -> int:
             if dual:
                 seqs_off, seqs_on = build_dual_mode_samples(bundle, tokenizer, template, args.max_context,
                                                             max(eff_probe_tokens_off, eff_probe_tokens_on), think_prefix)
+                seqs_on_cache = seqs_on
                 _say("[calib phase 1/2] Direct Mode Tap (rollout=%d, post_think=%d)..." % (
                     eff_tap_rollout, eff_tap_post_think))
                 acvt = run_engine_tap_chunked(args.engine, args.pack, seqs_off, eff_probe_tokens_off, None,
@@ -3014,7 +3659,103 @@ def main(argv=None) -> int:
         rec_scale2 = scale2_ratio = None
         rec_scale3 = scale3_ratio = None
         rec_scale4 = scale4_ratio = None
-        if use_cross_svd:
+        rec_scale5 = scale5_ratio = None
+        rec_scale6 = scale6_ratio = None
+        if use_per_block_v4:
+            win = (parse_layer_window(args.layer_window, acvt["n_layers"])
+                   if explicit_window else None)
+            if args.pass2_on_policy and acvt_pass2 is None and args.engine and args.pack and tokenizer is not None:
+                if tmp_acvt is None:
+                    tmp_acvt = tempfile.mkdtemp(prefix="calib_p2_")
+                p1_gguf = args.pass1_gguf
+                p1_lo, p1_hi = win if win else (8, 36)
+                if not p1_gguf:
+                    _say("[calib pass-1] Building Pass-1 per-block QR basis for On-Policy steered tap...")
+                    res_p1 = extract_per_block_qr_v4(
+                        acvt, acvt_on if dual else None, objectives, n_anchors, decode=decode,
+                        ortho_k=args.ortho_k, min_cos_retention=args.min_cos_retention,
+                        tool_anchor_indices=tool_anchor_indices,
+                        think_close_anchor_indices=think_close_anchor_indices,
+                        literary_anchor_indices=literary_anchor_indices,
+                        stem_anchor_indices=stem_anchor_indices,
+                        layer_window=win, max_rank=min(3, target_max_rank), progress=progress)
+                    p1_lo, p1_hi = res_p1["range"]["L_start"], res_p1["range"]["L_end"]
+                    p1_cands = build_branch_write_candidates_v4(res_p1["n_layers"], p1_lo, p1_hi)
+                    p1_gguf = os.path.join(tmp_acvt, "pass1_v4.gguf")
+                    write_cvec_gguf(
+                        p1_gguf, res_p1["directions"], model_hint="pass1-v4", n_layers=res_p1["n_layers"],
+                        layer_start=p1_lo, layer_end=p1_hi, method=METHOD_V4, preset=args.preset,
+                        recommended_scale=1.0,
+                        directions2_by_layer=res_p1.get("directions2") or None,
+                        directions3_by_layer=res_p1.get("directions3") or None,
+                        rank=res_p1["rank"],
+                        scale2_ratio=0.95 if res_p1["rank"] >= 2 else None,
+                        scale3_ratio=0.90 if res_p1["rank"] >= 3 else None,
+                        basis_type="per_block_qr_v4", apply_target="branch_writes",
+                        s_mixer=p1_cands[0]["s_mixer"], s_ffn=p1_cands[0]["s_ffn"],
+                    )
+                if seqs_on_cache is None:
+                    _, seqs_on_cache = build_dual_mode_samples(
+                        bundle, tokenizer, template, args.max_context,
+                        max(eff_probe_tokens_off, eff_probe_tokens_on), think_prefix)
+                n_pos_total = sum(n for _, n in objectives)
+                pos_seqs_on = [seqs_on_cache[2 * i] for i in range(n_pos_total)]
+                _say("[calib pass-2] On-Policy Steered Thinking Tap (%d positive prompts, scale=%.2f)..." % (
+                    len(pos_seqs_on), float(args.pass2_cvec_scale)))
+                acvt_pass2 = run_engine_tap_chunked(
+                    args.engine, args.pack, pos_seqs_on, eff_probe_tokens_on, args.keep_acvt_pass2,
+                    args.max_context, args.extra_arg, args.engram,
+                    log=_say, verbose=args.verbose, chunk_size=args.tap_chunk_size,
+                    chunk_tokens=args.tap_chunk_tokens, tmp_dir=tmp_acvt,
+                    tap_rollout=eff_tap_rollout_think, tap_skip=eff_tap_skip_think,
+                    tap_post_think=eff_tap_post_think,
+                    tap_with_cvec=True, cvec_path=p1_gguf, cvec_layer_range=(p1_lo, p1_hi),
+                    tap_cvec_scale=float(args.pass2_cvec_scale))
+            _say("[calib] Calibrating Per-Block Hybrid QR v4 (max_rank=%d, pass2=%s)..." % (
+                target_max_rank, "on" if acvt_pass2 is not None else "off"))
+            res = extract_per_block_qr_v4(
+                acvt, acvt_on if dual else None, objectives, n_anchors, decode=decode,
+                ortho_k=args.ortho_k, min_cos_retention=args.min_cos_retention,
+                tool_anchor_indices=tool_anchor_indices,
+                think_close_anchor_indices=think_close_anchor_indices,
+                literary_anchor_indices=literary_anchor_indices,
+                stem_anchor_indices=stem_anchor_indices,
+                layer_window=win, max_rank=target_max_rank, acvt_pass2=acvt_pass2, progress=progress)
+            rec_scale = args.recommended_scale if args.recommended_scale is not None else 1.0
+            scale2_ratio = args.scale2_ratio if args.scale2_ratio is not None else 0.95
+            scale3_ratio = args.scale3_ratio if args.scale3_ratio is not None else 0.90
+            scale4_ratio = args.scale4_ratio if args.scale4_ratio is not None else 0.85
+            scale5_ratio = args.scale5_ratio if args.scale5_ratio is not None else 0.80
+            scale6_ratio = args.scale6_ratio if args.scale6_ratio is not None else 0.75
+            rec_scale2 = args.recommended_scale2 if args.recommended_scale2 is not None else round(rec_scale * scale2_ratio, 6)
+            rec_scale3 = args.recommended_scale3 if args.recommended_scale3 is not None else round(rec_scale * scale3_ratio, 6)
+            rec_scale4 = args.recommended_scale4 if args.recommended_scale4 is not None else round(rec_scale * scale4_ratio, 6)
+            rec_scale5 = args.recommended_scale5 if args.recommended_scale5 is not None else round(rec_scale * scale5_ratio, 6)
+            rec_scale6 = args.recommended_scale6 if args.recommended_scale6 is not None else round(rec_scale * scale6_ratio, 6)
+            eff_r = int(res.get("rank", 1))
+            summary.update(
+                recommended_scale=rec_scale, rank=eff_r, basis_type=res["basis_type"],
+                layer_window=list(res["layer_window"]) if res["layer_window"] else None,
+                n_layers_rank2=res.get("n_layers_rank2", 0),
+                n_layers_rank3=res.get("n_layers_rank3", 0),
+                n_layers_rank4=res.get("n_layers_rank4", 0),
+                n_layers_rank5=res.get("n_layers_rank5", 0),
+                n_layers_rank6=res.get("n_layers_rank6", 0),
+                recommended_scale2=(rec_scale2 if eff_r >= 2 else None),
+                scale2_ratio=(scale2_ratio if eff_r >= 2 else None),
+                recommended_scale3=(rec_scale3 if eff_r >= 3 else None),
+                scale3_ratio=(scale3_ratio if eff_r >= 3 else None),
+                recommended_scale4=(rec_scale4 if eff_r >= 4 else None),
+                scale4_ratio=(scale4_ratio if eff_r >= 4 else None),
+                recommended_scale5=(rec_scale5 if eff_r >= 5 else None),
+                scale5_ratio=(scale5_ratio if eff_r >= 5 else None),
+                recommended_scale6=(rec_scale6 if eff_r >= 6 else None),
+                scale6_ratio=(scale6_ratio if eff_r >= 6 else None),
+                extract_method="per_block_qr_v4",
+                pass2_on_policy=res.get("pass2_on_policy"),
+                think_prefix=think_prefix,
+            )
+        elif use_cross_svd:
             _say("[calib] Calibrating Cross-Layer Shared-Subspace SVD (max_rank=%d)..." % target_max_rank)
             win = (parse_layer_window(args.layer_window, acvt["n_layers"])
                    if explicit_window else None)
@@ -3107,10 +3848,18 @@ def main(argv=None) -> int:
         screened_smoke_ok = False
         if eff_apply_target == "branch_writes":
             bw_apply_target = "branch_writes"
-            eff_method = METHOD_V3 if int(res.get("rank", 1)) >= 3 else METHOD_V2
+            if use_per_block_v4:
+                eff_method = METHOD_V4
+            else:
+                eff_method = METHOD_V3 if int(res.get("rank", 1)) >= 3 else METHOD_V2
             summary["method"] = eff_method
             r = res["range"]
-            cands = build_branch_write_candidates(res["n_layers"], res["layers"], r["L_start"], r["L_end"])
+            if use_per_block_v4:
+                clo, chi = (fam_prof.get("v4_core_layers", (12, 35)) if fam_prof else (12, 35))
+                cands = build_branch_write_candidates_v4(res["n_layers"], r["L_start"], r["L_end"],
+                                                         core_lo=clo, core_hi=chi)
+            else:
+                cands = build_branch_write_candidates(res["n_layers"], res["layers"], r["L_start"], r["L_end"])
             eff_r = int(res.get("rank", 1))
             if not args.no_screen and args.engine and args.pack and tokenizer is not None:
                 _say("[calib] Screening %d branch_writes scale profiles (KL + smoke + boundary)..." % len(cands))
@@ -3124,9 +3873,13 @@ def main(argv=None) -> int:
                     scale2_ratio=(scale2_ratio if eff_r >= 2 else None),
                     directions3=res.get("directions3") or None,
                     directions4=res.get("directions4") or None,
+                    directions5=res.get("directions5") or None,
+                    directions6=res.get("directions6") or None,
                     rank=eff_r,
                     scale3_ratio=(scale3_ratio if eff_r >= 3 else None),
                     scale4_ratio=(scale4_ratio if eff_r >= 4 else None),
+                    scale5_ratio=(scale5_ratio if eff_r >= 5 else None),
+                    scale6_ratio=(scale6_ratio if eff_r >= 6 else None),
                     basis_type=res.get("basis_type"), max_context=args.max_context,
                     work_dir=tmp_acvt, log=_say, pair_weights=prim_w)
                 summary["branch_writes_screening"] = scr_rep
@@ -3135,7 +3888,8 @@ def main(argv=None) -> int:
                     c["name"] == scr_rep["selected"] and c["smoke_ok"] for c in scr_rep["candidates"]
                 )
             else:
-                best_cand = next((c for c in cands if c["name"] == "full_ffn_110_mix_095"), cands[0])
+                def_name = "v4_asym_mix100_ffn118" if use_per_block_v4 else "full_ffn_110_mix_095"
+                best_cand = next((c for c in cands if c["name"] == def_name), cands[0])
                 bw_s_mixer, bw_s_ffn = best_cand["s_mixer"], best_cand["s_ffn"]
                 summary["branch_writes_screening"] = {"selected": best_cand["name"], "skipped": True}
             summary["s_mixer"] = bw_s_mixer
@@ -3152,12 +3906,18 @@ def main(argv=None) -> int:
                     rec_scale3 = round(rec_scale * scale3_ratio, 6)
                 if args.recommended_scale4 is None and scale4_ratio is not None and rec_scale is not None:
                     rec_scale4 = round(rec_scale * scale4_ratio, 6)
+                if args.recommended_scale5 is None and scale5_ratio is not None and rec_scale is not None:
+                    rec_scale5 = round(rec_scale * scale5_ratio, 6)
+                if args.recommended_scale6 is None and scale6_ratio is not None and rec_scale is not None:
+                    rec_scale6 = round(rec_scale * scale6_ratio, 6)
                 eff_r_sync = int(res.get("rank", 1))
                 summary.update(
                     recommended_scale=rec_scale,
                     recommended_scale2=(rec_scale2 if eff_r_sync >= 2 else None),
                     recommended_scale3=(rec_scale3 if eff_r_sync >= 3 else None),
                     recommended_scale4=(rec_scale4 if eff_r_sync >= 4 else None),
+                    recommended_scale5=(rec_scale5 if eff_r_sync >= 5 else None),
+                    recommended_scale6=(rec_scale6 if eff_r_sync >= 6 else None),
                 )
                 _say("[calib] branch_writes sweet-spot scale sync: %s -> recommended_scale=%.4g" % (
                     best_cand.get("name", ""), rec_scale))
@@ -3170,12 +3930,14 @@ def main(argv=None) -> int:
                                                    prompt_ids, decode, args.extra_arg, args.engram,
                                                    max_new=args.smoke_max_new)
         extra_commit_kw = {}
-        if dual or use_cross_svd:
+        if dual or use_cross_svd or use_per_block_v4:
             eff_r = int(res.get("rank", 1))
             extra_commit_kw.update({
                 "directions2": res.get("directions2") or None,
                 "directions3": res.get("directions3") or None,
                 "directions4": res.get("directions4") or None,
+                "directions5": res.get("directions5") or None,
+                "directions6": res.get("directions6") or None,
                 "rank": eff_r,
                 "recommended_scale2": rec_scale2 if eff_r >= 2 else None,
                 "scale2_ratio": scale2_ratio if eff_r >= 2 else None,
@@ -3183,6 +3945,10 @@ def main(argv=None) -> int:
                 "scale3_ratio": scale3_ratio if eff_r >= 3 else None,
                 "recommended_scale4": rec_scale4 if eff_r >= 4 else None,
                 "scale4_ratio": scale4_ratio if eff_r >= 4 else None,
+                "recommended_scale5": rec_scale5 if eff_r >= 5 else None,
+                "scale5_ratio": scale5_ratio if eff_r >= 5 else None,
+                "recommended_scale6": rec_scale6 if eff_r >= 6 else None,
+                "scale6_ratio": scale6_ratio if eff_r >= 6 else None,
                 "basis_type": res.get("basis_type"),
             })
         if bw_apply_target:
