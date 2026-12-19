@@ -1246,6 +1246,7 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"dspark_draft_temp_scale\": " << br.dspark_draft_temp_scale << ",\n"
       << "  \"l1_promote_margin\": " << eng.config().l1_promote_margin << ",\n"
       << "  \"l1_max_promotes_per_round\": " << eng.config().l1_max_promotes_per_round << ",\n"
+      << "  \"l1_max_promotes_per_layer\": " << eng.config().l1_max_promotes_per_layer << ",\n"
       << "  \"l1_promote_cooldown_rounds\": " << eng.config().l1_promote_cooldown_rounds << ",\n"
       << "  \"prefill_ms\": " << br.prefill_ms << ",\n"
       << "  \"prefill_tok_s\": " << br.prefill_tok_s << ",\n"
@@ -1426,6 +1427,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             bool pl3 = ecfg.l1_promote_from_l3;
             uint32_t pmargin = ecfg.l1_promote_margin;
             uint32_t pmax_rnd = ecfg.l1_max_promotes_per_round;
+            uint32_t pmax_lay = ecfg.l1_max_promotes_per_layer;
             uint32_t pcooldown = ecfg.l1_promote_cooldown_rounds;
             float dt_scale = ecfg.dspark_draft_temp_scale;
             uint32_t eused = ecfg.expert_used_override;
@@ -1444,6 +1446,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "promote_l3") pl3 = (std::atoi(v.c_str()) != 0);
                 else if (k == "promote_margin") pmargin = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
                 else if (k == "max_promotes_round") pmax_rnd = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
+                else if (k == "max_promotes_layer") pmax_lay = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
                 else if (k == "promote_cooldown") pcooldown = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
                 else if (k == "draft_temp_scale") dt_scale = (float) std::atof(v.c_str());
                 else if (k == "expert_used") eused = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
@@ -1452,9 +1455,9 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "min_used") emin = (uint32_t) (std::max)(1, std::atoi(v.c_str()));
             }
             eng.set_runtime_turbo_options(dyn_l1, phits, pl3, eused, cmass, astart, emin,
-                                          pmargin, pmax_rnd, pcooldown, dt_scale);
-            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u\n",
-                        dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pcooldown, dt_scale,
+                                          pmargin, pmax_rnd, pcooldown, dt_scale, pmax_lay);
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u\n",
+                        dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pmax_lay, pcooldown, dt_scale,
                         eused, cmass, astart, emin);
             std::fflush(stdout);
             continue;
@@ -1835,6 +1838,7 @@ int main(int argc, char** argv) {
         else if (a == "--l1-promote-l3") cfg.l1_promote_from_l3 = (std::atoi(need("--l1-promote-l3").c_str()) != 0);
         else if (a == "--l1-promote-margin") cfg.l1_promote_margin = (uint32_t) (std::max)(0, std::atoi(need("--l1-promote-margin").c_str()));
         else if (a == "--l1-max-promotes-round") cfg.l1_max_promotes_per_round = (uint32_t) (std::max)(0, std::atoi(need("--l1-max-promotes-round").c_str()));
+        else if (a == "--l1-max-promotes-layer") cfg.l1_max_promotes_per_layer = (uint32_t) (std::max)(0, std::atoi(need("--l1-max-promotes-layer").c_str()));
         else if (a == "--l1-promote-cooldown") cfg.l1_promote_cooldown_rounds = (uint32_t) (std::max)(0, std::atoi(need("--l1-promote-cooldown").c_str()));
         else if (a == "--expert-used") cfg.expert_used_override = (uint32_t) (std::max)(0, std::atoi(need("--expert-used").c_str()));
         else if (a == "--expert-cum-mass") cfg.expert_cum_mass = (float) std::atof(need("--expert-cum-mass").c_str());

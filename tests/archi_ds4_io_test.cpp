@@ -1014,14 +1014,14 @@ static void test13_l1_hysteresis_policy() {
     CHECK(is_slot_in_cooldown(25u, 10u, 16u));    // delta=15 < 16 -> protected
     CHECK(!is_slot_in_cooldown(26u, 10u, 16u));   // delta=16 == 16 -> evictable again
 
-    // 2. Hysteresis margin checks
+    // 2. Hysteresis margin checks (Pass 1/2 always unobstructed; Pass 3 enforces margin)
     CHECK(clears_promote_margin(3u, 0u, 0u, false));
     CHECK(clears_promote_margin(4u, 3u, 0u, true));    // legacy strict >
     CHECK(!clears_promote_margin(3u, 3u, 0u, true));
-    CHECK(!clears_promote_margin(4u, 3u, 2u, true));   // margin=2 blocks diff=1
-    CHECK(clears_promote_margin(5u, 3u, 2u, true));    // margin=2 allows diff=2
+    CHECK(!clears_promote_margin(4u, 3u, 2u, true));   // margin=2 blocks diff=1 on Pass 3
+    CHECK(clears_promote_margin(5u, 3u, 2u, true));    // margin=2 allows diff=2 on Pass 3
     CHECK(!clears_promote_margin(2u, 5u, 2u, true));   // underflow-safe false
-    CHECK(!clears_promote_margin(1u, 0u, 2u, false));  // Pass 1/2 also honors margin=2
+    CHECK(clears_promote_margin(1u, 0u, 2u, false));   // Pass 1/2 (0-hit) is NOT blocked by margin
     CHECK(clears_promote_margin(2u, 0u, 2u, false));
 
     // 3. Per-round cap & descending hit priority (ties broken by ascending expert ID)
@@ -1045,6 +1045,92 @@ static void test13_l1_hysteresis_policy() {
     CHECK(empty_sel.empty());
 }
 
+static void test14_l1_pass3_margin_and_fair_layer_distribution() {
+    std::puts("[14] Phase XT-7A.1: Pass-3-only margin & 40-layer fair rotating promotion budget (no shallow monopoly)");
+    using namespace archi_own::ds4_l1_policy;
+
+    // 1. Verify Pass 1/2 (pass3_active_victim=false) is never blocked even for large margin,
+    //    while Pass 3 (pass3_active_victim=true) strictly enforces cand_hits >= victim_hits + margin.
+    for (uint32_t margin : {1u, 2u, 5u, 10u}) {
+        CHECK(clears_promote_margin(1u, 0u, margin, false));
+        CHECK(clears_promote_margin(3u, 0u, margin, false));
+        CHECK(!clears_promote_margin(3u + margin - 1u, 3u, margin, true));
+        CHECK(clears_promote_margin(3u + margin, 3u, margin, true));
+        CHECK(!clears_promote_margin(0u, 3u, margin, true));
+    }
+
+    // 2. Verify per-layer-only cap (max_round=0, max_layer=2) gives every layer exactly 2 slots per round.
+    constexpr uint32_t kLayers = 40u;
+    for (uint32_t l = 0u; l < kLayers; ++l) {
+        CHECK(compute_layer_promote_budget(l, kLayers, 1ull, 0u, 0u, 2u) == 2u);
+        CHECK(compute_layer_promote_budget(l, kLayers, 1ull, 0u, 0u, 0u) == 0xFFFFFFFFu);
+    }
+
+    // 3. Simulate 40 rounds where ALL 40 layers request promotions every round under max_round=4 (max_layer=0).
+    //    Because stride=7 is coprime to 40, every layer MUST receive exactly 4 promotion slots (0 shallow monopoly!).
+    std::vector<uint32_t> per_layer_grants(kLayers, 0u);
+    uint32_t total_grants = 0u;
+    for (uint64_t r = 1ull; r <= 40ull; ++r) {
+        uint32_t round_used = 0u;
+        for (uint32_t l = 0u; l < kLayers; ++l) {
+            const uint32_t b = compute_layer_promote_budget(l, kLayers, r, round_used, 4u, 0u);
+            if (b > 0u) {
+                per_layer_grants[l] += b;
+                round_used += b;
+                total_grants += b;
+            }
+        }
+        CHECK(round_used == 4u);
+    }
+    CHECK(total_grants == 160u);
+    uint32_t min_g = UINT32_MAX, max_g = 0u;
+    for (uint32_t l = 0u; l < kLayers; ++l) {
+        min_g = (std::min)(min_g, per_layer_grants[l]);
+        max_g = (std::max)(max_g, per_layer_grants[l]);
+    }
+    CHECK(min_g == 4u && max_g == 4u);
+
+    // 4. Verify spill-forward with downstream priority protection when an early priority layer has 0 candidates:
+    //    For round_seq=1, rot_L0 = 7 -> priority layers are L07, L08, L09, L10 (max_round=4).
+    //    If L07 has no candidates (round_used remains 0), L08 can still take 1, L09 takes 1, L10 takes 1,
+    //    and L11 (non-priority) inherits the 1 unused slot from L07 while L00..L06 get 0 (downstream reserved).
+    {
+        uint32_t round_used = 0u;
+        for (uint32_t l = 0u; l < 7u; ++l) {
+            CHECK(compute_layer_promote_budget(l, kLayers, 1ull, round_used, 4u, 0u) == 0u);
+        }
+        CHECK(compute_layer_promote_budget(7u, kLayers, 1ull, round_used, 4u, 0u) == 1u);
+        // L07 skips (0 candidates -> round_used stays 0)
+        CHECK(compute_layer_promote_budget(8u, kLayers, 1ull, round_used, 4u, 0u) == 1u);
+        round_used += 1u;
+        CHECK(compute_layer_promote_budget(9u, kLayers, 1ull, round_used, 4u, 0u) == 1u);
+        round_used += 1u;
+        CHECK(compute_layer_promote_budget(10u, kLayers, 1ull, round_used, 4u, 0u) == 1u);
+        round_used += 1u;
+        // L11 inherits the 1 unused slot from L07
+        CHECK(compute_layer_promote_budget(11u, kLayers, 1ull, round_used, 4u, 0u) == 1u);
+        round_used += 1u;
+        CHECK(round_used == 4u);
+        CHECK(compute_layer_promote_budget(12u, kLayers, 1ull, round_used, 4u, 0u) == 0u);
+    }
+
+    // 5. Verify combined max_round=16 + max_layer=2 across 40 rounds distributes uniformly (16 grants/layer).
+    std::vector<uint32_t> per_layer_16(kLayers, 0u);
+    for (uint64_t r = 1ull; r <= 40ull; ++r) {
+        uint32_t round_used = 0u;
+        for (uint32_t l = 0u; l < kLayers; ++l) {
+            const uint32_t b = compute_layer_promote_budget(l, kLayers, r, round_used, 16u, 2u);
+            CHECK(b <= 2u);
+            per_layer_16[l] += b;
+            round_used += b;
+        }
+        CHECK(round_used == 16u);
+    }
+    for (uint32_t l = 0u; l < kLayers; ++l) {
+        CHECK(per_layer_16[l] == 16u);
+    }
+}
+
 int main() {
     test1_integrity_and_fallback();
     test2_dispatch_probe_and_peer_retry();
@@ -1058,10 +1144,11 @@ int main() {
     test11_dynamic_l1_promote_demote_and_backing();
     test12_stochastic_draft_temp_scale_lossless();
     test13_l1_hysteresis_policy();
+    test14_l1_pass3_margin_and_fair_layer_distribution();
     if (g_fail != 0) {
         std::printf("archi_ds4_io_test: %d FAILED\n", g_fail);
         return 1;
     }
-    std::puts("archi_ds4_io_test: all 13 test groups passed");
+    std::puts("archi_ds4_io_test: all 14 test groups passed");
     return 0;
 }

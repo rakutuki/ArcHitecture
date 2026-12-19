@@ -268,13 +268,14 @@ struct Ds4EngineConfig {
     bool enable_xmx_prefill = true;   // Use row-scaled FP16 XMX joint_matrix for T >= 16 prefill GEMMs
     bool enable_ced_prune = true;     // Prune L21..39 on prompt prefix tokens outside trailing SWA-128 window (lossless!)
     bool disable_global_kv = false;   // Ablation switch (SWA-128 only)
-    // Phase XT-6 Track 1 + XT-7A (100% lossless): Dynamic L1 VRAM working-set promotion with hysteresis & cooldown
+    // Phase XT-6 Track 1 + XT-7A.1 (100% lossless): Dynamic L1 VRAM working-set promotion with fair hysteresis & cooldown
     bool enable_l1_dynamic_promote = false;
     uint32_t l1_promote_hits = 2u;            // Promote L2/L3 expert to L1 once session round-hits >= threshold
     bool l1_promote_from_l3 = true;           // Allow hot L3 NVMe experts to promote directly into L1
-    uint32_t l1_promote_margin = 2u;          // Required cand_hits >= victim_hits + margin (0 = legacy strict >)
-    uint32_t l1_max_promotes_per_round = 4u;  // Cap total L1 swaps across all layers per decode/verify round (0 = unlimited)
-    uint32_t l1_promote_cooldown_rounds = 16u;// Protect newly promoted L1 slot from eviction for N rounds (0 = disabled)
+    uint32_t l1_promote_margin = 0u;          // Pass-3 only: cand_hits >= victim_hits + margin (0 = legacy strict >)
+    uint32_t l1_max_promotes_per_round = 0u;  // Cap total L1 swaps across all layers per decode/verify round (0 = unlimited)
+    uint32_t l1_max_promotes_per_layer = 0u;  // Cap L1 swaps per layer per round (0 = unlimited)
+    uint32_t l1_promote_cooldown_rounds = 0u; // Protect newly promoted L1 slot from eviction for N rounds (0 = disabled)
     archi_own::ds4_cvec::Ds4CvecLoadOptions cvec_opts{};  // Optional 5120d Control Vector (default empty = OFF)
     // Phase XT-6 Track 4 (opt-in speed/quality Pareto, default OFF = exact lossless Top-6):
     uint32_t expert_used_override = 0u;      // 0 = model native (6); 4 or 5 = top-K cap with weight renorm
@@ -767,14 +768,16 @@ public:
     void set_runtime_turbo_options(bool enable_dyn_l1, uint32_t promote_hits, bool promote_l3,
                                    uint32_t expert_used_override, float expert_cum_mass,
                                    uint32_t expert_adapt_start_layer, uint32_t expert_min_used,
-                                   uint32_t promote_margin = 2u, uint32_t max_promotes_per_round = 4u,
-                                   uint32_t promote_cooldown_rounds = 16u,
-                                   float draft_temp_scale = 1.0f) noexcept {
+                                   uint32_t promote_margin = 0u, uint32_t max_promotes_per_round = 0u,
+                                   uint32_t promote_cooldown_rounds = 0u,
+                                   float draft_temp_scale = 1.0f,
+                                   uint32_t max_promotes_per_layer = 0u) noexcept {
         cfg_.enable_l1_dynamic_promote = enable_dyn_l1;
         cfg_.l1_promote_hits = (std::max)(1u, promote_hits);
         cfg_.l1_promote_from_l3 = promote_l3;
         cfg_.l1_promote_margin = promote_margin;
         cfg_.l1_max_promotes_per_round = max_promotes_per_round;
+        cfg_.l1_max_promotes_per_layer = max_promotes_per_layer;
         cfg_.l1_promote_cooldown_rounds = promote_cooldown_rounds;
         cfg_.dspark_draft_temp_scale = (std::isfinite(draft_temp_scale) && draft_temp_scale > 0.0f)
                                            ? draft_temp_scale
@@ -4592,13 +4595,17 @@ private:
             const bool use_dual_q = cfg_.enable_dual_queue_dma && (q_copy_ != nullptr);
             sycl::queue* q_dma = use_dual_q ? q_copy_.get() : q_.get();
 
-            // Phase XT-7A: Per-round promotion cap & priority ordering (highest session hits first within layer).
+            // Phase XT-7A.1: Fair per-layer / rotating per-round promotion budget & priority ordering.
+            const bool has_promote_cap =
+                (cfg_.l1_max_promotes_per_round > 0u) || (cfg_.l1_max_promotes_per_layer > 0u);
+            uint32_t layer_promote_budget = 0xFFFFFFFFu;
+            uint32_t layer_l1_promotions = 0u;
             std::vector<int32_t> layer_promote_allow;
-            if (cfg_.enable_l1_dynamic_promote && !l1_slots_.empty() && use_dual_q &&
-                cfg_.l1_max_promotes_per_round > 0u) {
-                const uint32_t rem_b = archi_own::ds4_l1_policy::remaining_round_budget(
-                    round_l1_promotions_, cfg_.l1_max_promotes_per_round);
-                if (rem_b > 0u) {
+            if (cfg_.enable_l1_dynamic_promote && !l1_slots_.empty() && use_dual_q && has_promote_cap) {
+                layer_promote_budget = archi_own::ds4_l1_policy::compute_layer_promote_budget(
+                    L, hp_.n_layers, l1_round_seq_, round_l1_promotions_,
+                    cfg_.l1_max_promotes_per_round, cfg_.l1_max_promotes_per_layer);
+                if (layer_promote_budget > 0u) {
                     std::vector<archi_own::ds4_l1_policy::PromoteCandidate> cands;
                     cands.reserve(l2_gpu_groups.size() + (cfg_.l1_promote_from_l3 ? l3_groups.size() : 0u));
                     for (const auto& g : l2_gpu_groups) {
@@ -4618,16 +4625,20 @@ private:
                         }
                     }
                     layer_promote_allow = archi_own::ds4_l1_policy::select_top_candidates_for_layer(
-                        std::move(cands), rem_b);
+                        std::move(cands), layer_promote_budget);
                 }
             }
 
-            // Phase XT-6 Track 1 + XT-7A: Zero-extra-PCIe dynamic L1 promotion target allocator (0 B D2H writeback!).
+            // Phase XT-6 Track 1 + XT-7A.1: Zero-extra-PCIe dynamic L1 promotion target allocator (0 B D2H writeback!).
             auto try_promote_target_on_dma = [&](int32_t eid, bool from_l3) -> uint8_t* {
                 if (!cfg_.enable_l1_dynamic_promote || l1_slots_.empty() || !use_dual_q) return nullptr;
                 if (from_l3 && !cfg_.l1_promote_from_l3) return nullptr;
-                if (cfg_.l1_max_promotes_per_round > 0u) {
-                    if (round_l1_promotions_ >= cfg_.l1_max_promotes_per_round) return nullptr;
+                if (has_promote_cap) {
+                    if (layer_l1_promotions >= layer_promote_budget) return nullptr;
+                    if (cfg_.l1_max_promotes_per_round > 0u &&
+                        round_l1_promotions_ >= cfg_.l1_max_promotes_per_round) {
+                        return nullptr;
+                    }
                     if (std::find(layer_promote_allow.begin(), layer_promote_allow.end(), eid) ==
                         layer_promote_allow.end()) {
                         return nullptr;
@@ -4656,6 +4667,7 @@ private:
                 l1_slot_of_exp_[ge] = vsid;
                 arena_.dynamic_promote_to_l1((int32_t) L, eid, (uint32_t) vsid);
                 l1_dirty_ = true;
+                ++layer_l1_promotions;
                 ++round_l1_promotions_;
                 ++l1_promotions_;
                 return vs.dev_ptr;
