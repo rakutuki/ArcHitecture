@@ -284,7 +284,7 @@ Desktop Arc Pro B70 側では dGPU 判定により UMA パスは自動非活性�
 
 | 項目 | 実測値 |
 |---|---|
-| モデル・バイナリ | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`（`55.78 GiB`） / `architec-m5.exe`（`MIT`, SPIR-V 4 モジュール, `ContractionOff=0`） |
+| モデル・バイナリ | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`（`55.78 GiB`） / `architec-m5.exe`（`MIT`, SPIR-V `5` イメージ, `916,256 B`, `155` エントリ, `ContractionOff=0`） |
 | Warm パック起動時間（`--pack-cache`） | **`14.9〜16.4 s`**（初回 `m5_v3_fastload.pack` 生成時は約 `150 s`） |
 | 稼働時空き物理 RAM | **`35.5〜48.6 GiB`**（実使用 `13〜26 GiB`；他の重量級アプリとの並存に余裕） |
 | L1 エキスパートヒット率 | **`90.0%`**（同梱 Factory プロファイルで初回起動時から達成） |
@@ -292,7 +292,7 @@ Desktop Arc Pro B70 側では dGPU 判定により UMA パスは自動非活性�
 | 即答 TTFT（`reasoning_effort="none"`） | **`0.26 s`**（`<think>` スキップ） |
 | 4K Cold Prefill | **`573 tok/s`** |
 | エージェント・品質・安全性検証 | Tool Calling **`8/8`** \| 厳格 JSON **`6/6`** \| CWE セキュリティ **`4/4`** \| 非 CP932 混入 **`0`**（Language Guard 不要） |
-| Vision / Control Vector | テキスト専用（`images: false`） \| `3072d` × 3 ストリーム Rank-2 Control Vector（`L=4..35`） |
+| Vision / Control Vector | テキスト専用（`images: false`） \| `3072d` × 3 ストリーム Rank-2 Control Vector（40 トランク層 `L=4..38`、思考ロールアウトタップ＋`branch_writes` 射影対応） |
 
 ## 8. ランタイム制御・マルチモーダル共通性能
 

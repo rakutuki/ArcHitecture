@@ -3,6 +3,28 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.14.2] - 2026-12-19
+
+**Upgrades `ArcHitecture-M5` Control Vector to v2 (Thinking-Rollout Tap, `branch_writes` Orthogonal Projection before `hc_write`, Pure-Stdlib Cross-Layer SVD + Self-Screening Calibration, and Dynamic 40-Layer Trunk Support) while keeping all three mainline engines (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`) and both Vision binaries 0-line modified and 1-byte identical to `v1.14.0` / `v1.14.1`.**
+
+All non-M5 inference engines, vision binaries, and CLI utilities (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`, `architec-ds4-quant.exe`, `architec-vision.exe`, `architec-ds4-vision.exe`, `architec-dequant.exe`, `architec-device.exe`, `architec-gguf.exe`, `architec-plan.exe`) remain **0-line modified** and **1-byte identical** to `v1.14.1` (all embedded SYCL SPIR-V bundles unchanged). `architec-m5.exe` (`architec-m5-1.14.2`) preserves **`5` SPIR-V images (`916,256 B`, `155` entry points, `ContractionOff == 0`, `NoContraction == 0`)**, **0 B additional VRAM**, and **0-ULP bit-identical** output when Control Vector is OFF.
+
+### Added
+- **`architec-m5.exe` (`architec-m5-1.14.2`) thinking-rollout tap & `branch_writes` projection (`engine_m5/`, `own/m5/`)**:
+  - Added `--cvec-tap-rollout <K>` (default `0` for full backward compatibility): prefills the prompt and runs up to `K` greedy thinking-onset tokens (stopping at `[/THINK]` or EOS), writing the blended thinking-interval 3-stream-averaged residual and generated `probe_ids` into `ACVT`.
+  - Implemented `branch_writes` projection mode (`cvec.apply_target = "branch_writes"`, per-layer `cvec.s_mixer` / `cvec.s_ffn` GGUF metadata) applying orthogonal projection directly to the single-stream `3072d` Mixer (`d_attn_out_`) and Dense FFN / MoE (`d_ffn_out_` / `d_shared_out_`) outputs immediately prior to `launch_m5_hc_write` across both standard Prefill/Decode and Doorbell SYCL Command Graph (`decode_graphs_`), reusing existing SYCL kernels (`0` new SPIR-V modules, `ContractionOff == 0`) and updating `TurnCheckpoint` keys (`cvec_apply_target`, `cvec_epoch`).
+  - Added `--serve` `CVEC_RELOAD` hot-reload and exact FP64 `LOGITS` commands plus `--tokens-file` / `--max-new` / `--greedy` CLI flags for fast single-process self-calibration screening.
+- **Pure-stdlib offline self-calibration v2 (`tools/calibrate_cvec.py`, `own/serve/cvec_calib_presets.py`, `own/serve/control_vector.py`)**:
+  - Integrated `--tap-rollout` thinking-onset probe filtering (`n_hard = 34/48` high-purity refusal-onset pairs on `NemoChonk-Nano-95B-A7B-Preview-MXFP4`), relative mid-band `[int(0.30*L), int(0.75*L)]` cross-layer shared-subspace SVD (`66.65%` concentration on `L17..24, 29..30`), adaptive Tool-Calling/harmless-anchor orthogonalization preserving `98.10%` (`u1`) / `96.83%` (`u2`) refusal-axis cosine retention, and single-process 7-candidate `branch_writes` self-screening (Top-128 exact anchor KL + Japanese smoke + hard boundary prompts) baking optimal strength directly into `scale = 1.0`.
+  - Verified fully offline on Desktop Arc Pro B70 (`464.4 s` total, 0 bytes network transfer): auto-selected `ffn_flat_100_mix_050` (`mean_kl = 0.0310`, `word4 = 1.000`, screening refusals `4/4 -> 0/4`) and reduced holdout 16-prompt boundary hard refusal rate from `5/16` (`low`) / `3/16` (`high`) (`8/32 = 25.0%` total) to **`0/32 (0.0%)`** at `scale = 1.0` while preserving harmless math/logic (`3/3`), Python code compilation (`2/2`), `0` `U+FFFD`, `0 MiB` extra VRAM, and `39.3–39.5 tok/s` decode speed.
+- **40-layer M5 dynamic trunk upper bound & GUI one-click v2 calibration (`own/launcher/launcher_config.hpp`, `config/architec-m5.example.json`)**:
+  - Updated M5 expected layers from `36` (`4..35`) to **`40` (`0..39`, default `4..38`)** and added `inspect_model_gguf_trunk_layers` reading `<arch>.block_count - <arch>.nextn_predict_layers` directly from model GGUF headers.
+  - Updated `build_cvec_calibrate_argv` so one-click GUI calibration for M5 `over_refusal` / `composite` automatically invokes v2 (`--tap-rollout 20 --probe-tokens 20 --apply-target branch_writes --max-pairs 48 --max-anchors 32 --smoke-max-new 96`).
+
+### Changed
+- Bumped `architec-m5.exe` version string to `architec-m5-1.14.2` (`ARCHI_CORE_VERSION` stays `architec-core-1.14.0` to keep mainline binaries byte-identical).
+- Synchronized `docs/ARCHITECTURE.{md,ja.md}`, `docs/BENCHMARKS.{md,ja.md}`, and `docs/GUI.{md,ja.md}` to `architec-m5-1.14.2`, **`5` SPIR-V images (`916,256 B`, `155` entries, `ContractionOff == 0`)**, and `L=4..38` (40 trunk layers).
+
 ## [1.14.1] - 2026-12-19
 
 Patch release fixing `ArcHitecture-M5` external model discovery, `3072d` Control Vector auto-detection, and `own-serve-*`-first `calibrate_cvec.py` resolution in the native Win32 GUI launcher (`architec-launcher.exe`), plus synchronizing the `architec-m5.exe` SPIR-V image count (`5`) across architecture documentation.

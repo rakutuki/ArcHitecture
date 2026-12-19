@@ -14,7 +14,7 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 |---|---|---:|---|---|
 | `architec.exe` | `architec-core-1.14.0` | 約 28.52 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 本線 `Qwen3.8-Flash-Next` エンジン（`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`）。SPIR-V 92 個（`13,315,068 B`, `ContractionOff 13/275`）、クリーンビルド約 89.9 秒。 |
 | `architec-q4.exe` | `architec-q4-1.12.0` | 約 29.33 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 専用 `Qwen4-35B-A3B` エンジン（`ArcHitecture-F` / `F-loop` / `S`）。`engine_q4/` 分離構成（SPIR-V 96 個、`ContractionOff 13/275`）、内蔵 MTP・4 並列・Adaptive Looped・3 層 UMA 対応。 |
-| `architec-m5.exe` | `architec-m5-1.14.0` | 約 2.1 MiB | `MIT` | 独立 `Mistral 5 Nano Preview`（`95B-A7B MXFP4`・テキスト専用）エンジン。`engine_m5/` ＋ `own/m5/` 分離構成（SPIR-V 5 個、`916,256 B`、`155` エントリ、`ContractionOff=0`）、Xe2 XMX DPAS・Doorbell SYCL Command Graph・ゼロコミット `ro_map` パックキャッシュ対応。 |
+| `architec-m5.exe` | `architec-m5-1.14.2` | 約 2.1 MiB | `MIT` | 独立 `Mistral 5 Nano Preview`（`95B-A7B MXFP4`・テキスト専用）エンジン。`engine_m5/` ＋ `own/m5/` 分離構成（SPIR-V 5 個、`916,256 B`、`155` エントリ、`ContractionOff=0`）、Xe2 XMX DPAS・Doorbell SYCL Command Graph・ゼロコミット `ro_map` パックキャッシュ・思考ロールアウトタップ＆`branch_writes` 40 層 Control Vector 射影対応。 |
 | `architec-vision.exe` | `architec-vision-core-1.3.0` | 約 298.0 KiB | `MIT` | 純 CPU マルチモーダル Vision エンコーダ。3 ISA 自動選択（`avx512` / `avxvnni` / `avx2`）、GPU DLL 0、常駐 VRAM 0（Qwen3.8 / Qwen4 両 `mmproj` 対応）。 |
 | `architec-launcher.exe` | `architec-launcher-1.3.0` | 約 0.92 MiB | `MIT` | 純 C++20＋Win32 ネイティブ GUI ランチャー。マルチサイズアイコン（`16/32/48/256 px`）内蔵、ライブメトリクス、5 モデル導入、会話管理、起動前 GGUF/アダプタ検証。 |
 | `architec-device.exe`, `architec-gguf.exe`, `architec-dequant.exe`, `architec-plan.exe` | — | 約 74〜871 KiB | `LGPL-3.0+` / `MIT` | SYCL/CPU 機能診断、オフライン GGUF ヘッダ検査、逆量子化単体検証、VRAM 配置計画試算用の独立 CLI ツール群。 |

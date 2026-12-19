@@ -284,7 +284,7 @@ Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5
 
 | Item | Verified Measurement |
 |---|---|
-| Model & Binary | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`55.78 GiB`) / `architec-m5.exe` (`MIT`, 4 SPIR-V modules, `ContractionOff=0`) |
+| Model & Binary | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`55.78 GiB`) / `architec-m5.exe` (`MIT`, `5` SPIR-V images, `916,256 B`, `155` entries, `ContractionOff=0`) |
 | Warm Pack Boot (`--pack-cache`) | **`14.9–16.4 s`** (first-time `m5_v3_fastload.pack` build ~`150 s`) |
 | Free Physical RAM (while loaded) | **`35.5–48.6 GiB`** (`13–26 GiB` used; leaves generous headroom for heavy concurrent apps) |
 | L1 Expert Hit Rate | **`90.0%`** (out-of-the-box with bundled Factory profile) |
@@ -292,7 +292,7 @@ Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5
 | Instant Reply TTFT (`reasoning_effort="none"`) | **`0.26 s`** (skips `<think>`) |
 | 4K Cold Prefill | **`573 tok/s`** |
 | Agent & Reliability Suite | Tool Calling **`8/8`** \| Strict JSON **`6/6`** \| CWE Security **`4/4`** \| Non-CP932 Leakage **`0`** (Language Guard not required) |
-| Vision / Control Vector | Text-only (`images: false`) \| `3072d` × 3-stream Rank-2 Control Vector (`L=4..35`) |
+| Vision / Control Vector | Text-only (`images: false`) \| `3072d` × 3-stream Rank-2 Control Vector (`L=4..38` across 40 trunk layers, thinking-rollout tap + `branch_writes` projection) |
 
 ## 8. Runtime Controls & Multimodal Common Performance
 
