@@ -1157,6 +1157,9 @@ public:
         };
 
         // ---- Slot 0 (root children from anchor_tok) ----
+        // Lean-ROI Unconditional Expected Gain Pruning:
+        //   Each added MoE verify node costs ~18-24 ms vs ~71 ms/tok -> break-even expected gain ~0.26-0.28 tok/node.
+        //   Track `e_gain[w]` = unconditional expected acceptance probability of node w (`e_gain[child] = e_gain[parent]*conf`).
         const float conf0 = eval_conf(0u, anchor_tok);
         const bool force = (mode == Ds4TreeMode::ForceTree);
         if (!force && p_min > 0.0f && conf0 < thr.conf_branch_lo) {
@@ -1166,39 +1169,39 @@ public:
             return true;
         }
         const Top2Out r0 = eval_top2(0u);
+        const float e_b1_0 = (1.0f - conf0) * r0.p2;
         const bool want_t1 = force || (conf0 < thr.conf_linear_hi) || (r0.p2 >= thr.top2_trigger_prob);
         const bool spawn_b1 = want_t1 && (max_W >= 3u) && (r0.id2 != r0.id1) &&
-                              (force || r0.p2 >= thr.p_branch_min);
+                              (force || (r0.p2 >= thr.p_branch_min && e_b1_0 >= thr.p_branch_min * 0.65f));
 
         if (spawn_b1) {
-            // ---- T1: Root Branch (2+2+1) ----
+            // ---- T1: Lean-ROI Root Branch (prunes sub-breakeven grandchildren) ----
             const uint32_t n1 = push_node(0, r0.id1, conf0);
             const uint32_t n2 = push_node(0, r0.id2, conf0);
+            const float e_n1 = conf0;
+            const float e_n2 = e_b1_0;
             uint32_t n3 = 0u;
-            Top2Out r1a{};
-            bool has_r1a = false;
-            if (W < max_W && 1u < n_block) {
+            float e_n3 = 0.0f;
+            if (W < max_W && 1u < n_block && (force || e_n1 >= thr.p_extend_min)) {
                 const float c_a2 = eval_conf(1u, r0.id1);
-                if (force || c_a2 >= thr.p_extend_min) {
-                    r1a = eval_top2(1u);
-                    has_r1a = true;
+                if (force || (e_n1 * c_a2) >= thr.p_extend_min) {
+                    const Top2Out r1a = eval_top2(1u);
                     n3 = push_node((int8_t) n1, r1a.id1, c_a2);
+                    e_n3 = e_n1 * c_a2;
                 }
             }
-            if (W < max_W && 1u < n_block) {
+            if (W < max_W && 1u < n_block && (force || e_n2 >= thr.p_extend_min)) {
                 const float c_b2 = eval_conf(1u, r0.id2);
-                if (force || c_b2 >= thr.p_extend_min) {
+                if (force || (e_n2 * c_b2) >= thr.p_extend_min) {
                     const Top2Out r1b = eval_top2(1u);
                     (void) push_node((int8_t) n2, r1b.id1, c_b2);
                 }
             }
-            if (W < max_W && n3 > 0u && 2u < n_block) {
+            if (W < max_W && n3 > 0u && 2u < n_block && (force || e_n3 >= thr.p_extend_min)) {
                 const float c_a3 = eval_conf(2u, out.win_toks[n3]);
-                if (force || c_a3 >= thr.p_extend_min) {
+                if (force || (e_n3 * c_a3) >= thr.p_extend_min) {
                     const Top2Out r2a = eval_top2(2u);
                     (void) push_node((int8_t) n3, r2a.id1, c_a3);
-                } else if (has_r1a && r1a.id2 != r1a.id1 && r1a.p2 >= thr.p_branch_min) {
-                    (void) push_node((int8_t) n1, r1a.id2, out.node_confs[n3]);
                 }
             }
             out.W = W;
@@ -1215,6 +1218,7 @@ public:
             return true;
         }
         const uint32_t n1 = push_node(0, r0.id1, conf0);
+        const float e_n1 = conf0;
 
         // ---- Slot 1 (children of n1 -> T2 vs T0 decision) ----
         if (W < max_W && 1u < n_block) {
@@ -1226,23 +1230,26 @@ public:
                 return true;
             }
             const Top2Out r1 = eval_top2(1u);
+            const float e_b2 = e_n1 * (1.0f - conf1) * r1.p2;
             const bool want_t2 = force || (conf1 < thr.conf_depth1_hi) || (r1.p2 >= thr.top2_trigger_prob);
             const bool spawn_b2 = want_t2 && (W + 2u <= max_W) && (r1.id2 != r1.id1) &&
-                                  (force || r1.p2 >= thr.p_branch_min);
+                                  (force || (r1.p2 >= thr.p_branch_min && e_b2 >= thr.p_branch_min * 0.65f));
             if (spawn_b2) {
-                // ---- T2: Depth-1 Branch (1+2+2) ----
+                // ---- T2: Lean-ROI Depth-1 Branch ----
                 const uint32_t n2 = push_node((int8_t) n1, r1.id1, conf1);
                 const uint32_t n3 = push_node((int8_t) n1, r1.id2, conf1);
-                if (W < max_W && 2u < n_block) {
+                const float e_n2 = e_n1 * conf1;
+                const float e_n3 = e_b2;
+                if (W < max_W && 2u < n_block && (force || e_n2 >= thr.p_extend_min)) {
                     const float c_a3 = eval_conf(2u, r1.id1);
-                    if (force || c_a3 >= thr.p_extend_min) {
+                    if (force || (e_n2 * c_a3) >= thr.p_extend_min) {
                         const Top2Out r2a = eval_top2(2u);
                         (void) push_node((int8_t) n2, r2a.id1, c_a3);
                     }
                 }
-                if (W < max_W && 2u < n_block) {
+                if (W < max_W && 2u < n_block && (force || e_n3 >= thr.p_extend_min)) {
                     const float c_b3 = eval_conf(2u, r1.id2);
-                    if (force || c_b3 >= thr.p_extend_min) {
+                    if (force || (e_n3 * c_b3) >= thr.p_extend_min) {
                         const Top2Out r2b = eval_top2(2u);
                         (void) push_node((int8_t) n3, r2b.id1, c_b3);
                     }
@@ -1394,24 +1401,28 @@ public:
                        conf0, thr.conf_linear_hi, /*next_node_idx=*/W, a1, spawn_b1, b1);
 
         if (spawn_b1) {
-            // ---- T1: Root Branch (2+2+1) ----
+            // ---- T1: Lean-ROI Root Branch (prunes sub-breakeven grandchildren -> 0 wasted 517KB D2H!) ----
             const uint32_t n1 = push_node(0, a1, conf0);
             const uint32_t n2 = push_node(0, b1, conf0);
+            const float e_n1 = conf0;
+            const float e_n2 = (std::max)(thr.p_branch_min, (1.0f - conf0) * 0.5f);
             uint32_t n3 = 0u;
-            if (W < max_W && 1u < n_block) {
+            float e_n3 = 0.0f;
+            if (W < max_W && 1u < n_block && (force || e_n1 >= thr.p_extend_min)) {
                 const float c_a2 = eval_conf(1u, a1);
-                if (force || c_a2 >= thr.p_extend_min) {
+                if (force || (e_n1 * c_a2) >= thr.p_extend_min) {
                     const float* lg1a = fetch_logits(1u);
                     int32_t a2 = 0, unused2 = 0;
                     bool unused_sp = false;
                     sample_node_fn(n1, 1u, lg1a, vocab_size_, false, 1.0f, 1.0f, false,
                                    c_a2, 1.0f, W, a2, unused_sp, unused2);
                     n3 = push_node((int8_t) n1, a2, c_a2);
+                    e_n3 = e_n1 * c_a2;
                 }
             }
-            if (W < max_W && 1u < n_block) {
+            if (W < max_W && 1u < n_block && (force || e_n2 >= thr.p_extend_min)) {
                 const float c_b2 = eval_conf(1u, b1);
-                if (force || c_b2 >= thr.p_extend_min) {
+                if (force || (e_n2 * c_b2) >= thr.p_extend_min) {
                     const float* lg1b = fetch_logits(1u);
                     int32_t b2 = 0, unused2 = 0;
                     bool unused_sp = false;
@@ -1420,9 +1431,9 @@ public:
                     (void) push_node((int8_t) n2, b2, c_b2);
                 }
             }
-            if (W < max_W && n3 > 0u && 2u < n_block) {
+            if (W < max_W && n3 > 0u && 2u < n_block && (force || e_n3 >= thr.p_extend_min)) {
                 const float c_a3 = eval_conf(2u, out.win_toks[n3]);
-                if (force || c_a3 >= thr.p_extend_min) {
+                if (force || (e_n3 * c_a3) >= thr.p_extend_min) {
                     const float* lg2a = fetch_logits(2u);
                     int32_t a3 = 0, unused2 = 0;
                     bool unused_sp = false;
@@ -1445,6 +1456,7 @@ public:
             return true;
         }
         const uint32_t n1 = push_node(0, a1, conf0);
+        const float e_n1 = conf0;
 
         // ---- Slot 1 (children of n1 -> T2 vs T0) ----
         if (W < max_W && 1u < n_block) {
@@ -1465,12 +1477,14 @@ public:
             sample_node_fn(n1, 1u, lg1, vocab_size_, can_branch_1, thr.top2_trigger_prob, thr.p_branch_min, force,
                            conf1, thr.conf_depth1_hi, W, a2, spawn_b2, b2);
             if (spawn_b2) {
-                // ---- T2: Depth-1 Branch (1+2+2) ----
+                // ---- T2: Lean-ROI Depth-1 Branch ----
                 const uint32_t n2 = push_node((int8_t) n1, a2, conf1);
                 const uint32_t n3 = push_node((int8_t) n1, b2, conf1);
-                if (W < max_W && 2u < n_block) {
+                const float e_n2 = e_n1 * conf1;
+                const float e_n3 = e_n1 * (std::max)(thr.p_branch_min, (1.0f - conf1) * 0.5f);
+                if (W < max_W && 2u < n_block && (force || e_n2 >= thr.p_extend_min)) {
                     const float c_a3 = eval_conf(2u, a2);
-                    if (force || c_a3 >= thr.p_extend_min) {
+                    if (force || (e_n2 * c_a3) >= thr.p_extend_min) {
                         const float* lg2a = fetch_logits(2u);
                         int32_t a3 = 0, unused2 = 0;
                         bool unused_sp = false;
@@ -1479,9 +1493,9 @@ public:
                         (void) push_node((int8_t) n2, a3, c_a3);
                     }
                 }
-                if (W < max_W && 2u < n_block) {
+                if (W < max_W && 2u < n_block && (force || e_n3 >= thr.p_extend_min)) {
                     const float c_b3 = eval_conf(2u, b2);
-                    if (force || c_b3 >= thr.p_extend_min) {
+                    if (force || (e_n3 * c_b3) >= thr.p_extend_min) {
                         const float* lg2b = fetch_logits(2u);
                         int32_t b3 = 0, unused2 = 0;
                         bool unused_sp = false;

@@ -47,14 +47,14 @@ inline const char* tree_mode_name(Ds4TreeMode m) noexcept {
     }
 }
 
-/// Tunable thresholds for Adaptive Hybrid Chain/Tree selection (W <= 6).
+/// Tunable thresholds for Adaptive Hybrid Chain/Tree selection (W <= 6, Lean-ROI unconditional gain pruning).
 struct Ds4TreeThresholds {
-    float conf_linear_hi = 0.52f;     // Root conf >= 0.52 (and depth-1 >= 0.50, weak top2) stays on T0 linear chain
-    float conf_depth1_hi = 0.50f;     // Depth-1 conf >= 0.50 (and weak top2) stays on T0 linear chain
-    float conf_branch_lo = 0.22f;     // Below 0.22 at root/depth-1 stops drafting (prevents useless union-expert bloat)
-    float top2_trigger_prob = 0.15f;  // Top-2 probability >= 0.15 triggers T1/T2 even when conf >= linear_hi
-    float p_branch_min = 0.12f;       // Minimum 2nd-candidate mass to actually spawn the 2nd branch node
-    float p_extend_min = 0.30f;       // Minimum child confidence to extend depth-2 / depth-3 leaves in T1/T2
+    float conf_linear_hi = 0.48f;     // Root conf >= 0.48 (and weak top2) stays on T0 linear chain
+    float conf_depth1_hi = 0.46f;     // Depth-1 conf >= 0.46 (and weak top2) stays on T0 linear chain
+    float conf_branch_lo = 0.25f;     // Below 0.25 at root/depth-1 stops drafting (prevents useless union-expert bloat)
+    float top2_trigger_prob = 0.22f;  // Top-2 probability >= 0.22 triggers T1/T2 even when conf >= linear_hi
+    float p_branch_min = 0.20f;       // Minimum unconditional expected gain E[b] to spawn the 2nd branch node
+    float p_extend_min = 0.28f;       // Minimum unconditional expected gain E[c] = E[parent]*conf(c) to extend leaves
 };
 
 /// Pass-by-value POD tree attention / position metadata (0 B dynamic USM allocation).
