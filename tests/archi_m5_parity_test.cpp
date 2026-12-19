@@ -90,6 +90,15 @@ struct GgufWriter {
         for (uint32_t v : arr) append_val(kv.payload, v);
         kvs.push_back(std::move(kv));
     }
+    void add_f32_arr(const std::string& k, const std::vector<float>& arr) {
+        Kv kv{k, 9u, {}};
+        const uint32_t et = 6u;
+        const uint64_t cnt = arr.size();
+        append_val(kv.payload, et);
+        append_val(kv.payload, cnt);
+        for (float v : arr) append_val(kv.payload, v);
+        kvs.push_back(std::move(kv));
+    }
 
     void add_tensor_f32(const std::string& name, std::vector<uint64_t> ne, const std::vector<float>& vals) {
         Tensor t{name, std::move(ne), archi_own::m5_io::kGgmlTypeF32, {}};
@@ -287,6 +296,14 @@ struct CpuM5Ref {
                 m5_linear_cpu(l.wo.data, l.wo.gtype, l.wo.row_bytes, ao.data(), attn_out.data(), T, D, n_h * hd, n_h * hd, D);
             }
 
+            if (cvec_on && cvec && cvec->loaded && cvec->apply_target == archi_own::m5_cvec::kCvecTargetBranchWrites && il < cvec->n_layers) {
+                const float* v1 = cvec->dir1.data() + (size_t) il * D;
+                const float* v2 = (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr;
+                archi_own::m5_cvec::apply_m5_cvec_cpu(
+                    attn_out.data(), T, 1u, D, cvec->mode,
+                    v1, cvec->s_mixer1[il], cvec_s1,
+                    v2, (v2 ? cvec->s_mixer2[il] : 0.0f), cvec_s2);
+            }
             m5_hc_write_cpu(streams.data(), f32_of(l.hc_attn_mix).data(), f32_of(l.hc_attn_write).data(), attn_out.data(), T, D);
 
             if (l.kind == M5BlockKind::GdpDense) {
@@ -296,6 +313,14 @@ struct CpuM5Ref {
                 m5_linear_cpu(l.ffn_up.data, l.ffn_up.gtype, l.ffn_up.row_bytes, cur.data(), hid.data(), T, nf, D, D, nf);
                 for (float& v : hid) v = clamped_squared_relu_f32(v, hp.relu_clamp);
                 m5_linear_cpu(l.ffn_down.data, l.ffn_down.gtype, l.ffn_down.row_bytes, hid.data(), fo.data(), T, D, nf, nf, D);
+                if (cvec_on && cvec && cvec->loaded && cvec->apply_target == archi_own::m5_cvec::kCvecTargetBranchWrites && il < cvec->n_layers) {
+                    const float* v1 = cvec->dir1.data() + (size_t) il * D;
+                    const float* v2 = (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr;
+                    archi_own::m5_cvec::apply_m5_cvec_cpu(
+                        fo.data(), T, 1u, D, cvec->mode,
+                        v1, cvec->s_ffn1[il], cvec_s1,
+                        v2, (v2 ? cvec->s_ffn2[il] : 0.0f), cvec_s2);
+                }
                 m5_hc_write_cpu(streams.data(), f32_of(l.hc_ffn_mix).data(), f32_of(l.hc_ffn_write).data(), fo.data(), T, D);
             } else if (is_moe) {
                 const uint32_t dl = hp.moe_latent_size, fe = (uint32_t) l.ffn_up_exps.ne[1], tk = hp.n_expert_used_arr[il];
@@ -318,10 +343,18 @@ struct CpuM5Ref {
                 for (float& v : shid) v = clamped_squared_relu_f32(v, hp.relu_clamp);
                 m5_linear_cpu(l.ffn_down_shexp.data, l.ffn_down_shexp.gtype, l.ffn_down_shexp.row_bytes, shid.data(), sout.data(), T, D, fe, fe, D);
                 for (size_t i = 0; i < fo.size(); ++i) fo[i] += sout[i];
+                if (cvec_on && cvec && cvec->loaded && cvec->apply_target == archi_own::m5_cvec::kCvecTargetBranchWrites && il < cvec->n_layers) {
+                    const float* v1 = cvec->dir1.data() + (size_t) il * D;
+                    const float* v2 = (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr;
+                    archi_own::m5_cvec::apply_m5_cvec_cpu(
+                        fo.data(), T, 1u, D, cvec->mode,
+                        v1, cvec->s_ffn1[il], cvec_s1,
+                        v2, (v2 ? cvec->s_ffn2[il] : 0.0f), cvec_s2);
+                }
                 m5_hc_write_cpu(streams.data(), f32_of(l.hc_ffn_mix).data(), f32_of(l.hc_ffn_write).data(), fo.data(), T, D);
             }
 
-            if (cvec_on && cvec && cvec->loaded && il < cvec->n_layers) {
+            if (cvec_on && cvec && cvec->loaded && cvec->apply_target == archi_own::m5_cvec::kCvecTargetBlockEnd && il < cvec->n_layers) {
                 const float* v1 = cvec->dir1.data() + (size_t) il * D;
                 const float* v2 = (cvec->rank >= 2 && !cvec->dir2.empty()) ? (cvec->dir2.data() + (size_t) il * D) : nullptr;
                 archi_own::m5_cvec::apply_m5_cvec_cpu(
@@ -464,6 +497,20 @@ bool build_synthetic_cvec_gguf(const std::string& path, uint32_t n_layer, uint32
     return w.write(path);
 }
 
+bool build_synthetic_branch_writes_cvec_gguf(const std::string& path, uint32_t n_layer, uint32_t D) {
+    GgufWriter w;
+    w.add_str("general.architecture", "controlvector");
+    w.add_str("cvec.apply_target", "branch_writes");
+    w.add_f32("controlvector.scale2_ratio", 0.5f);
+    w.add_f32_arr("cvec.s_mixer", {0.0f, 0.35f, 0.25f, 0.30f, 0.0f});
+    w.add_f32_arr("cvec.s_ffn", {0.75f, 0.0f, 1.0f, 0.90f, 0.60f});
+    for (uint32_t l = 0; l < n_layer; ++l) {
+        w.add_tensor_f32("direction." + std::to_string(l), {D}, det_vec(D, 900u + l, 0.09f));
+        w.add_tensor_f32("direction2." + std::to_string(l), {D}, det_vec(D, 950u + l, 0.07f));
+    }
+    return w.write(path);
+}
+
 }  // namespace
 
 int main() {
@@ -505,7 +552,15 @@ int main() {
         if (archi_own::m5_cvec::select_best_m5_checkpoint_slot(slots, 2, prompt, true, 0, 1.0f, 0.8f) != -1) {
             std::fprintf(stderr, "FAIL: TurnCheckpoint scale2 mismatch reused\n"); return 1;
         }
-        std::fprintf(stderr, "[m5-parity] [PASS] TurnCheckpoint (cvec_on, cvec_mode, scale1, scale2) guard\n");
+        if (archi_own::m5_cvec::select_best_m5_checkpoint_slot(
+                slots, 2, prompt, true, 0, 1.0f, 0.6f, archi_own::m5_cvec::kCvecTargetBranchWrites, 0u) != -1) {
+            std::fprintf(stderr, "FAIL: TurnCheckpoint apply_target mismatch reused\n"); return 1;
+        }
+        if (archi_own::m5_cvec::select_best_m5_checkpoint_slot(
+                slots, 2, prompt, true, 0, 1.0f, 0.6f, archi_own::m5_cvec::kCvecTargetBlockEnd, 1u) != -1) {
+            std::fprintf(stderr, "FAIL: TurnCheckpoint epoch mismatch reused\n"); return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] TurnCheckpoint (cvec_on, cvec_mode, apply_target, epoch, scale1, scale2) guard\n");
     }
 
     // 2. Load 2-shard GGUF and verify MTP ignore & 4 block kinds
@@ -965,6 +1020,145 @@ int main() {
             }
         }
         std::fprintf(stderr, "[m5-parity] [PASS] --pack-cache write->hit=0-ULP & config-mismatch invalidation\n");
+    }
+
+    // 8. v2 branch_writes ControlVector parity (Prefill + Decode + CommandGraph + reload_cvec) & rollout tap
+    {
+        const std::string bw_cvec_p = (tmp / "mini-m5-cvec-bw.gguf").string();
+        const std::string acvt_roll_p = (tmp / "mini_rollout.acvt").string();
+        if (!build_synthetic_branch_writes_cvec_gguf(bw_cvec_p, 5u, 128u)) {
+            std::fprintf(stderr, "FAIL: could not write branch_writes cvec GGUF\n"); return 1;
+        }
+        archi_own::m5_cvec::M5CvecLoadOptions bw_opt{};
+        bw_opt.files.push_back({bw_cvec_p, 1.0f});
+        bw_opt.layer_start = 0;
+        bw_opt.layer_end = 4;
+        bw_opt.mode = 0;
+
+        archi_own::m5_cvec::M5CvecHostData bw_host{};
+        if (!archi_own::m5_cvec::load_m5_cvec_gguf(bw_opt, 5u, 128u, bw_host, err) ||
+            bw_host.apply_target != archi_own::m5_cvec::kCvecTargetBranchWrites ||
+            bw_host.info_summary().find(":bw") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: load branch_writes cvec failed (%s, target=%d, sum=%s)\n",
+                         err.c_str(), bw_host.apply_target, bw_host.info_summary().c_str());
+            return 1;
+        }
+
+        CpuM5Ref cpu_bw(cpu_model, 64u);
+        cpu_bw.cvec = &bw_host;
+        cpu_bw.cvec_on = true;
+        cpu_bw.cvec_s1 = 1.15f;
+        cpu_bw.cvec_s2 = 0.65f;
+        auto ref_bw_pf = cpu_bw.forward(prefill_toks, 0u);
+        auto ref_bw_dc = cpu_bw.forward({decode_tok}, (uint32_t) prefill_toks.size());
+
+        archi_m5::M5EngineConfig bw_cfg = cfg;
+        bw_cfg.use_graph = true;
+        bw_cfg.cvec_opts = bw_opt;
+        archi_m5::M5Engine eng_bw;
+        if (!eng_bw.init(bw_cfg, err)) {
+            std::fprintf(stderr, "FAIL: branch_writes engine init: %s\n", err.c_str()); return 1;
+        }
+        // OFF must remain 0-ULP identical to baseline
+        eng_bw.set_cvec_request(false, 1.15f, 0.65f);
+        std::vector<float> bw_off_pf;
+        if (!eng_bw.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, bw_off_pf, err) ||
+            std::memcmp(bw_off_pf.data(), gpu_pf.data(), gpu_pf.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL: branch_writes CVec OFF is not 0-ULP identical\n"); return 1;
+        }
+        // ON Prefill + Decode (with Graph enabled) vs CPU reference
+        eng_bw.reset_state();
+        eng_bw.set_cvec_request(true, 1.15f, 0.65f);
+        std::vector<float> gpu_bw_pf, gpu_bw_dc;
+        if (!eng_bw.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, gpu_bw_pf, err) ||
+            !eng_bw.forward_tokens(&decode_tok, 1u, (uint32_t) prefill_toks.size(), gpu_bw_dc, err)) {
+            std::fprintf(stderr, "FAIL: branch_writes forward: %s\n", err.c_str()); return 1;
+        }
+        float max_bw_pf = 0.0f, max_bw_dc = 0.0f, shift_bw = 0.0f;
+        for (size_t i = 0; i < ref_bw_pf.size(); ++i) {
+            max_bw_pf = std::max(max_bw_pf, std::fabs(ref_bw_pf[i] - gpu_bw_pf[i]));
+            max_bw_dc = std::max(max_bw_dc, std::fabs(ref_bw_dc[i] - gpu_bw_dc[i]));
+            shift_bw = std::max(shift_bw, std::fabs(gpu_pf[i] - gpu_bw_pf[i]));
+        }
+        if (max_bw_pf > 1e-4f || max_bw_dc > 1e-4f || shift_bw < 1e-4f) {
+            std::fprintf(stderr, "FAIL: branch_writes GPU==CPU mismatch pf=%.3e dc=%.3e shift=%.3e\n",
+                         max_bw_pf, max_bw_dc, shift_bw);
+            return 1;
+        }
+        // Verify Graph ON vs Graph OFF parity for branch_writes T==1 decode
+        archi_m5::M5EngineConfig bw_ng_cfg = bw_cfg;
+        bw_ng_cfg.use_graph = false;
+        archi_m5::M5Engine eng_bw_ng;
+        if (!eng_bw_ng.init(bw_ng_cfg, err)) {
+            std::fprintf(stderr, "FAIL: branch_writes no-graph init: %s\n", err.c_str()); return 1;
+        }
+        eng_bw_ng.set_cvec_request(true, 1.15f, 0.65f);
+        std::vector<float> ng_pf, ng_dc;
+        if (!eng_bw_ng.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, ng_pf, err) ||
+            !eng_bw_ng.forward_tokens(&decode_tok, 1u, (uint32_t) prefill_toks.size(), ng_dc, err)) {
+            std::fprintf(stderr, "FAIL: branch_writes no-graph forward: %s\n", err.c_str()); return 1;
+        }
+        float md_bw_g = 0.0f;
+        for (size_t i = 0; i < ng_dc.size(); ++i) md_bw_g = std::max(md_bw_g, std::fabs(gpu_bw_dc[i] - ng_dc[i]));
+        if (md_bw_g > 1e-5f) {
+            std::fprintf(stderr, "FAIL: branch_writes Graph vs NoGraph mismatch %.3e\n", md_bw_g); return 1;
+        }
+
+        // Verify hot reload_cvec: switch from branch_writes -> legacy block_end -> unload (0-ULP)
+        archi_own::m5_cvec::M5CvecLoadOptions leg_opt{};
+        leg_opt.files.push_back({cvec_p, 1.0f});
+        leg_opt.layer_start = 1;
+        leg_opt.layer_end = 3;
+        if (!eng_bw.reload_cvec(leg_opt, err) || eng_bw.cvec_apply_target() != archi_own::m5_cvec::kCvecTargetBlockEnd) {
+            std::fprintf(stderr, "FAIL: reload_cvec to block_end failed: %s\n", err.c_str()); return 1;
+        }
+        archi_own::m5_cvec::M5CvecLoadOptions empty_opt{};
+        if (!eng_bw.reload_cvec(empty_opt, err) || eng_bw.has_cvec()) {
+            std::fprintf(stderr, "FAIL: reload_cvec unload failed: %s\n", err.c_str()); return 1;
+        }
+        eng_bw.reset_state();
+        std::vector<float> unloaded_pf;
+        if (!eng_bw.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, unloaded_pf, err) ||
+            std::memcmp(unloaded_pf.data(), gpu_pf.data(), gpu_pf.size() * sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL: reload_cvec unload is not 0-ULP identical\n"); return 1;
+        }
+
+        // Verify thinking rollout tap (rollout_k = 4) vs legacy tap (rollout_k = 0)
+        archi_own::m5_cvec::AcviFile acvi_r{};
+        acvi_r.max_probe_tokens = 2u;
+        acvi_r.samples.push_back({{1, 7, 19}});
+        acvi_r.samples.push_back({{3, 11, 23, 31}});
+        if (!archi_own::m5_cvec::write_acvi(acvi_p, acvi_r, err) ||
+            !eng_bw.run_cvec_tap(acvi_p, acvt_p, err, 0u) ||
+            !eng_bw.run_cvec_tap(acvi_p, acvt_roll_p, err, 4u)) {
+            std::fprintf(stderr, "FAIL: rollout cvec tap failed: %s\n", err.c_str()); return 1;
+        }
+        archi_own::m5_cvec::AcvtFile acvt0{}, acvt4{};
+        if (!archi_own::m5_cvec::read_acvt(acvt_p, acvt0, err) ||
+            !archi_own::m5_cvec::read_acvt(acvt_roll_p, acvt4, err)) {
+            std::fprintf(stderr, "FAIL: read rollout ACVT failed: %s\n", err.c_str()); return 1;
+        }
+        if ((acvt0.hdr.flags & archi_own::m5_cvec::kFlagRolloutTap) != 0u ||
+            (acvt4.hdr.flags & archi_own::m5_cvec::kFlagRolloutTap) == 0u ||
+            acvt4.hdr.n_probe_tokens != 4u || acvt4.samples.size() != 2u ||
+            acvt4.samples[0].probe_ids.size() != 4u) {
+            std::fprintf(stderr, "FAIL: rollout ACVT header/probe mismatch (flags0=%u flags4=%u npt=%u)\n",
+                         acvt0.hdr.flags, acvt4.hdr.flags, acvt4.hdr.n_probe_tokens);
+            return 1;
+        }
+        float max_roll_diff = 0.0f;
+        bool roll_fin = true;
+        for (size_t i = 0; i < acvt4.samples[0].residuals.size(); ++i) {
+            if (!std::isfinite(acvt4.samples[0].residuals[i])) roll_fin = false;
+            max_roll_diff = std::max(max_roll_diff, std::fabs(acvt4.samples[0].residuals[i] - acvt0.samples[0].residuals[i]));
+        }
+        if (!roll_fin || max_roll_diff < 1e-6f) {
+            std::fprintf(stderr, "FAIL: rollout residuals invalid or unchanged (fin=%d diff=%.3e)\n",
+                         roll_fin ? 1 : 0, max_roll_diff);
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] v2 branch_writes (pf=%.2e dc=%.2e graph=%.2e) + reload_cvec + rollout tap (diff=%.2e)\n",
+                     max_bw_pf, max_bw_dc, md_bw_g, max_roll_diff);
     }
 
     fs::remove_all(tmp, ec);

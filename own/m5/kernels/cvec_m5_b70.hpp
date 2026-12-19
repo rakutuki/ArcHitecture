@@ -28,7 +28,8 @@ namespace archi_own::m5_sycl {
 
 struct M5CvecDeviceState {
     bool loaded = false;
-    int mode = 0;       // 0 = project, 1 = add
+    int mode = 0;          // 0 = project, 1 = add
+    int apply_target = 0;  // 0 = block_end (3-stream), 1 = branch_writes (1-stream before hc_write)
     int first_layer = 0;
     int last_layer = -1;
     uint32_t n_layers = 0u;
@@ -41,6 +42,10 @@ struct M5CvecDeviceState {
     float* d_dir2 = nullptr;    // [n_layers, n_embd] (nullptr when rank == 1)
     std::vector<float> h_s1;    // [n_layers]
     std::vector<float> h_s2;    // [n_layers]
+    std::vector<float> h_s_mixer1;  // [n_layers] branch_writes mixer scale axis 1
+    std::vector<float> h_s_mixer2;  // [n_layers] branch_writes mixer scale axis 2
+    std::vector<float> h_s_ffn1;    // [n_layers] branch_writes ffn/moe scale axis 1
+    std::vector<float> h_s_ffn2;    // [n_layers] branch_writes ffn/moe scale axis 2
 
     bool upload(sycl::queue& q, const archi_own::m5_cvec::M5CvecHostData& host, std::string& err) {
         release(q);
@@ -65,6 +70,7 @@ struct M5CvecDeviceState {
         q.wait();
         loaded = true;
         mode = host.mode;
+        apply_target = host.apply_target;
         first_layer = host.first_layer;
         last_layer = host.last_layer;
         n_layers = host.n_layers;
@@ -74,6 +80,10 @@ struct M5CvecDeviceState {
         summary = host.info_summary();
         h_s1 = host.s1;
         h_s2 = host.s2;
+        h_s_mixer1 = host.s_mixer1;
+        h_s_mixer2 = host.s_mixer2;
+        h_s_ffn1 = host.s_ffn1;
+        h_s_ffn2 = host.s_ffn2;
         return true;
     }
 
@@ -82,7 +92,12 @@ struct M5CvecDeviceState {
         if (d_dir2) { sycl::free(d_dir2, q); d_dir2 = nullptr; }
         h_s1.clear();
         h_s2.clear();
+        h_s_mixer1.clear();
+        h_s_mixer2.clear();
+        h_s_ffn1.clear();
+        h_s_ffn2.clear();
         loaded = false;
+        apply_target = 0;
         rank = 1;
         first_layer = 0;
         last_layer = -1;
@@ -93,6 +108,20 @@ struct M5CvecDeviceState {
         if (!loaded || layer >= n_layers) return false;
         const bool a1 = (layer < h_s1.size()) && (h_s1[layer] != 0.0f) && (req_s1 != 0.0f);
         const bool a2 = (d_dir2 != nullptr) && (layer < h_s2.size()) && (h_s2[layer] != 0.0f) && (req_s2 != 0.0f);
+        return a1 || a2;
+    }
+
+    bool mixer_active(uint32_t layer, float req_s1, float req_s2) const noexcept {
+        if (!loaded || apply_target != archi_own::m5_cvec::kCvecTargetBranchWrites || layer >= n_layers) return false;
+        const bool a1 = (layer < h_s_mixer1.size()) && (h_s_mixer1[layer] != 0.0f) && (req_s1 != 0.0f);
+        const bool a2 = (d_dir2 != nullptr) && (layer < h_s_mixer2.size()) && (h_s_mixer2[layer] != 0.0f) && (req_s2 != 0.0f);
+        return a1 || a2;
+    }
+
+    bool ffn_active(uint32_t layer, float req_s1, float req_s2) const noexcept {
+        if (!loaded || apply_target != archi_own::m5_cvec::kCvecTargetBranchWrites || layer >= n_layers) return false;
+        const bool a1 = (layer < h_s_ffn1.size()) && (h_s_ffn1[layer] != 0.0f) && (req_s1 != 0.0f);
+        const bool a2 = (d_dir2 != nullptr) && (layer < h_s_ffn2.size()) && (h_s_ffn2[layer] != 0.0f) && (req_s2 != 0.0f);
         return a1 || a2;
     }
 };
@@ -290,6 +319,57 @@ inline void launch_m5_cvec_apply_ptr(sycl::queue& q, float* d_H, uint32_t layer,
         h.parallel_for(sycl::nd_range<1>((size_t) total_rows * kWg, kWg),
                        detail_m5_cvec::M5PerStreamCvecPtrKernel{
                            d_H, v1, v2, d_req_scales, total_rows, D, st.mode, sv1, sv2, smem});
+    });
+}
+
+/// Single-stream [tc, D] branch-write projection/addition before `hc_write` (reuses M5PerStreamCvecKernel, 0 new SPIR-V).
+inline void launch_m5_cvec_apply_branch(sycl::queue& q, float* d_y, uint32_t layer, uint32_t tc,
+                                        uint32_t D, const M5CvecDeviceState& st, bool is_ffn,
+                                        float req_s1, float req_s2) {
+    if (!st.loaded || tc == 0u || layer >= st.n_layers ||
+        st.apply_target != archi_own::m5_cvec::kCvecTargetBranchWrites) {
+        return;
+    }
+    const auto& s1v = is_ffn ? st.h_s_ffn1 : st.h_s_mixer1;
+    const auto& s2v = is_ffn ? st.h_s_ffn2 : st.h_s_mixer2;
+    const float sv1 = (layer < s1v.size()) ? s1v[layer] : 0.0f;
+    const float sv2 = (st.d_dir2 != nullptr && layer < s2v.size()) ? s2v[layer] : 0.0f;
+    const bool steer1 = (st.d_dir1 != nullptr) && (sv1 != 0.0f) && (req_s1 != 0.0f);
+    const bool steer2 = (st.d_dir2 != nullptr) && (sv2 != 0.0f) && (req_s2 != 0.0f);
+    if (!steer1 && !steer2) return;
+
+    const float* v1 = steer1 ? (st.d_dir1 + (size_t) layer * D) : nullptr;
+    const float* v2 = steer2 ? (st.d_dir2 + (size_t) layer * D) : nullptr;
+    constexpr size_t kWg = 256u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(32u), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) tc * kWg, kWg),
+                       detail_m5_cvec::M5PerStreamCvecKernel{
+                           d_y, v1, v2, tc, D, st.mode, sv1, req_s1, sv2, req_s2, smem});
+    });
+}
+
+/// Graph-safe single-stream [tc, D] branch-write projection/addition reading request scales from `d_req_scales`.
+inline void launch_m5_cvec_apply_branch_ptr(sycl::queue& q, float* d_y, uint32_t layer, uint32_t tc,
+                                            uint32_t D, const M5CvecDeviceState& st, bool is_ffn,
+                                            const float* d_req_scales) {
+    if (!st.loaded || tc == 0u || layer >= st.n_layers ||
+        st.apply_target != archi_own::m5_cvec::kCvecTargetBranchWrites) {
+        return;
+    }
+    const auto& s1v = is_ffn ? st.h_s_ffn1 : st.h_s_mixer1;
+    const auto& s2v = is_ffn ? st.h_s_ffn2 : st.h_s_mixer2;
+    const float sv1 = (layer < s1v.size()) ? s1v[layer] : 0.0f;
+    const float sv2 = (st.d_dir2 != nullptr && layer < s2v.size()) ? s2v[layer] : 0.0f;
+    if ((st.d_dir1 == nullptr || sv1 == 0.0f) && (st.d_dir2 == nullptr || sv2 == 0.0f)) return;
+    const float* v1 = (st.d_dir1 != nullptr && sv1 != 0.0f) ? (st.d_dir1 + (size_t) layer * D) : nullptr;
+    const float* v2 = (st.d_dir2 != nullptr && sv2 != 0.0f) ? (st.d_dir2 + (size_t) layer * D) : nullptr;
+    constexpr size_t kWg = 256u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>(32u), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) tc * kWg, kWg),
+                       detail_m5_cvec::M5PerStreamCvecPtrKernel{
+                           d_y, v1, v2, d_req_scales, tc, D, st.mode, sv1, sv2, smem});
     });
 }
 

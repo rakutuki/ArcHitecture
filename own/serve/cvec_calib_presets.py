@@ -40,7 +40,7 @@ MODEL_CALIB_PROFILES = {
         "family": "m5-3072d",
         "dim": 3072,
         "n_layers": 40,
-        "default_layers": (4, 35),
+        "default_layers": (4, 38),
         "protocol": "mistral5",
         "template": "tekken-v15",
         "dual_mode": True,
@@ -48,6 +48,8 @@ MODEL_CALIB_PROFILES = {
         "think_tokens": ("[THINK]", "[/THINK]"),
         "reasoning_effort": {"direct": "low", "thinking": "high"},
         "think_prefix": "",
+        "tap_rollout": 20,
+        "apply_target": "branch_writes",
     },
 }
 

@@ -36,8 +36,13 @@ bool load_int_list(const std::string& path, std::vector<int32_t>& out, std::stri
     std::ifstream f(path);
     if (!f) { err = "cannot open token file: " + path; return false; }
     out.clear();
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    for (char& ch : content) {
+        if (ch == ',' || ch == '[' || ch == ']') ch = ' ';
+    }
+    std::istringstream iss(content);
     int64_t v = 0;
-    while (f >> v) out.push_back((int32_t) v);
+    while (iss >> v) out.push_back((int32_t) v);
     if (out.empty()) { err = "empty token file: " + path; return false; }
     return true;
 }
@@ -618,6 +623,138 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
             std::fflush(stdout);
             continue;
         }
+        if (line.rfind("CVEC_RELOAD", 0) == 0 && (line.size() == 11u || line[11] == ' ')) {
+            archi_own::m5_cvec::M5CvecLoadOptions opt{};
+            opt.layer_start = 0;
+            opt.layer_end = (int) hp.n_layer - 1;
+            opt.mode = 0;
+            opt.dir = "per-layer";
+            float file_scale = 1.0f;
+            std::string cv_path;
+            const size_t ppos = line.find(" path=");
+            const std::string head_part = (ppos != std::string::npos) ? line.substr(11, ppos - 11) : line.substr(11);
+            if (ppos != std::string::npos) {
+                cv_path = line.substr(ppos + 6);
+                while (!cv_path.empty() && (cv_path.back() == ' ' || cv_path.back() == '\r' || cv_path.back() == '\n')) {
+                    cv_path.pop_back();
+                }
+            }
+            std::istringstream iss(head_part);
+            std::string tok;
+            while (iss >> tok) {
+                const size_t eq = tok.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = tok.substr(0, eq);
+                const std::string v = tok.substr(eq + 1);
+                if (k == "layer_start") opt.layer_start = std::atoi(v.c_str());
+                else if (k == "layer_end") opt.layer_end = std::atoi(v.c_str());
+                else if (k == "mode") opt.mode = (v == "add") ? 1 : 0;
+                else if (k == "dir") opt.dir = v;
+                else if (k == "scale") file_scale = std::strtof(v.c_str(), nullptr);
+                else if (k == "scale2") { opt.scale2 = std::strtof(v.c_str(), nullptr); opt.scale2_set = true; }
+            }
+            if (!cv_path.empty()) {
+                opt.files.push_back(archi_own::m5_cvec::M5CvecFileSpec{cv_path, file_scale});
+            }
+            std::string rerr;
+            if (!eng.reload_cvec(opt, rerr)) {
+                std::printf("ERR %s\n", rerr.c_str());
+            } else {
+                std::printf("OK cvec_reload %s\n", eng.cvec_info_summary().c_str());
+            }
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("LOGITS ", 0) == 0) {
+            bool cv_on = false;
+            float s1 = 1.0f, s2 = 1.0f;
+            bool s2_set = false;
+            uint32_t topk = 128u;
+            std::vector<int32_t> query_ids;
+            std::vector<int32_t> prompt_ids;
+            std::istringstream iss(line.substr(7));
+            std::string tok;
+            bool in_ids = false;
+            while (iss >> tok) {
+                if (!in_ids) {
+                    const size_t eq = tok.find('=');
+                    if (eq != std::string::npos) {
+                        const std::string k = tok.substr(0, eq);
+                        const std::string v = tok.substr(eq + 1);
+                        if (k == "cvec") cv_on = (std::atoi(v.c_str()) != 0);
+                        else if (k == "cvec_scale") s1 = std::strtof(v.c_str(), nullptr);
+                        else if (k == "cvec_scale2") { s2 = std::strtof(v.c_str(), nullptr); s2_set = true; }
+                        else if (k == "topk") topk = (uint32_t) std::max(1, std::min(1024, std::atoi(v.c_str())));
+                        else if (k == "ids") {
+                            std::string part;
+                            std::istringstream cs(v);
+                            while (std::getline(cs, part, ',')) {
+                                if (!part.empty()) query_ids.push_back((int32_t) std::strtol(part.c_str(), nullptr, 10));
+                            }
+                        }
+                        continue;
+                    }
+                    in_ids = true;
+                }
+                prompt_ids.push_back((int32_t) std::strtol(tok.c_str(), nullptr, 10));
+            }
+            if (prompt_ids.empty()) {
+                std::fputs("ERR empty prompt for LOGITS\n", stdout);
+                std::fflush(stdout);
+                continue;
+            }
+            if (eng.has_cvec()) {
+                eng.set_cvec_request(cv_on, s1, s2_set ? s2 : s1);
+            }
+            eng.reset_state();
+            std::vector<float> logits;
+            std::string ferr;
+            if (!eng.forward_tokens(prompt_ids.data(), (uint32_t) prompt_ids.size(), 0u, logits, ferr)) {
+                std::printf("ERR %s\n", ferr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            double max_l = -1e300;
+            for (float lv : logits) {
+                if (std::isfinite(lv) && (double) lv > max_l) max_l = (double) lv;
+            }
+            double sum_exp = 0.0;
+            for (float lv : logits) {
+                if (std::isfinite(lv)) sum_exp += std::exp((double) lv - max_l);
+            }
+            const double lse = max_l + std::log((std::max)(sum_exp, 1e-300));
+            std::ostringstream oss;
+            oss.precision(9);
+            oss << "LOGITS {\"lse\":" << lse;
+            if (!query_ids.empty()) {
+                oss << ",\"vals\":[";
+                for (size_t qi = 0; qi < query_ids.size(); ++qi) {
+                    if (qi > 0u) oss << ',';
+                    const int32_t tid = query_ids[qi];
+                    const float val = (tid >= 0 && (size_t) tid < logits.size() && std::isfinite(logits[(size_t) tid]))
+                                          ? logits[(size_t) tid]
+                                          : -1e9f;
+                    oss << val;
+                }
+                oss << "]}";
+            } else {
+                const size_t k = (std::min)((size_t) topk, logits.size());
+                std::vector<uint32_t> idx(logits.size());
+                for (size_t j = 0; j < logits.size(); ++j) idx[j] = (uint32_t) j;
+                std::partial_sort(idx.begin(), idx.begin() + (ptrdiff_t) k, idx.end(),
+                                  [&](uint32_t a, uint32_t b) { return logits[a] > logits[b]; });
+                oss << ",\"top\":[";
+                for (size_t j = 0; j < k; ++j) {
+                    if (j > 0u) oss << ',';
+                    oss << '[' << idx[j] << ',' << logits[idx[j]] << ']';
+                }
+                oss << "]}";
+            }
+            oss << "\n";
+            std::fputs(oss.str().c_str(), stdout);
+            std::fflush(stdout);
+            continue;
+        }
         if (cmd.kind == CommandKind::Vram) {
             const long long l1_mib = (long long) (pl.l1_vram_bytes / (1024ull * 1024ull));
             std::fputs(format_vram((long long) cfg.wddm_reserve_mib,
@@ -730,8 +867,12 @@ int main(int argc, char** argv) {
     bool selftest = false;
     bool serve = false;
     std::string bench_decode_file;
+    std::string tokens_file;
     std::string out_json_path;
     std::string cvec_tap_in, cvec_tap_out;
+    uint32_t cvec_tap_rollout = 0u;
+    uint32_t cli_max_new = 32u;
+    bool cli_greedy = false;
     uint32_t bench_steps = 128u;
     archi_m5::M5EngineConfig cfg{};
 
@@ -750,7 +891,13 @@ int main(int argc, char** argv) {
         else if (a == "--model" || a == "-m" || a == "--pack") cfg.model_path = need(i, "--model");
         else if (a == "--max-context" || a == "-c") cfg.max_ctx = (uint32_t) std::max(1, std::atoi(need(i, "--max-context").c_str()));
         else if (a == "--prefill-chunk") cfg.prefill_chunk = (uint32_t) std::max(1, std::atoi(need(i, "--prefill-chunk").c_str()));
-        else if (a == "--batch" || a == "--mtp") { (void) need(i, a.c_str()); }
+        else if (a == "--batch" || a == "--mtp" || a == "--prefill" || a == "--spec" ||
+                 a == "--vram-reserve-mib" || a == "--engram") {
+            (void) need(i, a.c_str());
+        }
+        else if (a == "--tokens-file") tokens_file = need(i, "--tokens-file");
+        else if (a == "--max-new") cli_max_new = (uint32_t) std::max(1, std::atoi(need(i, "--max-new").c_str()));
+        else if (a == "--greedy") cli_greedy = true;
         else if (a == "--l1-slots") cfg.l1_slots = std::atoi(need(i, "--l1-slots").c_str());
         else if (a == "--cpu-threads" || a == "-t") cfg.cpu_threads = std::max(1, std::atoi(need(i, "--cpu-threads").c_str()));
         else if (a == "--wddm-reserve-mib" || a == "--vram-min-free-mib") cfg.wddm_reserve_mib = (uint64_t) std::max(0, std::atoi(need(i, a.c_str()).c_str()));
@@ -803,6 +950,8 @@ int main(int argc, char** argv) {
             cvec_tap_in = need(i, "--cvec-tap-in");
         } else if (a == "--cvec-tap-out") {
             cvec_tap_out = need(i, "--cvec-tap-out");
+        } else if (a == "--cvec-tap-rollout") {
+            cvec_tap_rollout = (uint32_t) std::max(0, std::atoi(need(i, "--cvec-tap-rollout").c_str()));
         } else if (a == "--bench-decode") {
             bench_decode_file = need(i, "--bench-decode");
         } else if (a == "--bench-steps") {
@@ -830,6 +979,8 @@ int main(int argc, char** argv) {
                 "  --serve                Line-protocol IPC server mode\n"
                 "  --control-vector*      Rank-1/Rank-2 3072d x 3-stream ControlVector options\n"
                 "  --cvec-tap-in/out      ACVI -> ACVT offline residual tap\n"
+                "  --cvec-tap-rollout <K> Rollout K greedy thinking tokens during cvec-tap (default 0)\n"
+                "  --tokens-file <p>      One-shot token-id generation (--max-new N --greedy)\n"
                 "  --selftest             Run SYCL kernel smoke tests\n");
             return 0;
         }
@@ -870,11 +1021,38 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "architec-m5: both --cvec-tap-in and --cvec-tap-out must be set\n");
             return 2;
         }
-        if (!eng.run_cvec_tap(cvec_tap_in, cvec_tap_out, err)) {
+        if (!eng.run_cvec_tap(cvec_tap_in, cvec_tap_out, err, cvec_tap_rollout)) {
             std::fprintf(stderr, "architec-m5 cvec-tap failed: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "[architec-m5] cvec-tap OK -> %s\n", cvec_tap_out.c_str());
+        std::fprintf(stderr, "[architec-m5] cvec-tap OK (rollout=%u) -> %s\n", cvec_tap_rollout, cvec_tap_out.c_str());
+        return 0;
+    }
+
+    if (!tokens_file.empty()) {
+        std::vector<int32_t> toks;
+        if (!load_int_list(tokens_file, toks, err)) {
+            std::fprintf(stderr, "architec-m5: %s\n", err.c_str());
+            return 1;
+        }
+        archi_m5::M5SamplingParams sp{};
+        sp.temperature = cli_greedy ? 0.0f : 1.0f;
+        std::atomic<bool> stop_flag{false};
+        archi_m5::M5GenStats st{};
+        std::vector<int32_t> gen_ids;
+        gen_ids.reserve(cli_max_new);
+        const std::vector<int32_t> eos_ids = {eng.hparams().eos_token_id};
+        eng.set_turn_checkpoint(false);
+        if (!eng.run_serve_generation(
+                toks, cli_max_new, sp, eos_ids, stop_flag, nullptr,
+                [&](int32_t tid) { gen_ids.push_back(tid); }, st, err)) {
+            std::fprintf(stderr, "architec-m5 tokens-file generate failed: %s\n", err.c_str());
+            return 1;
+        }
+        std::fputs("output  :", stdout);
+        for (int32_t tid : gen_ids) std::printf(" %d", (int) tid);
+        std::fputs("\n", stdout);
+        std::fflush(stdout);
         return 0;
     }
 

@@ -812,8 +812,8 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     cv.set("mode", JsonValue::make_string(normalize_cvec_mode(cfg.cvec_mode)));
     cv.set("dir", JsonValue::make_string(normalize_cvec_dir(cfg.cvec_dir)));
     JsonValue layers = JsonValue::make_array();
-    const int def_end = is_m5_cfg ? 35 : (is_ds4_cfg ? 36 : 44);
-    layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_start >= 1 ? cfg.cvec_layer_start : 4));
+    const int def_end = is_m5_cfg ? 38 : (is_ds4_cfg ? 36 : 44);
+    layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_start >= 0 ? cfg.cvec_layer_start : 4));
     layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_end >= cfg.cvec_layer_start ? cfg.cvec_layer_end : def_end));
     cv.set("layers", std::move(layers));
     cv.set("default_scale", JsonValue::make_double(std::isfinite(cfg.cvec_scale) ? cfg.cvec_scale : 1.0));
@@ -2011,7 +2011,7 @@ struct ModelCvecExpectation {
 inline ModelCvecExpectation expected_cvec_for_pack(ModelPackKind kind) {
     switch (kind) {
         case ModelPackKind::Mistral5_Nano:
-            return {3072, 40, 4, 35};
+            return {3072, 40, 4, 38};
         case ModelPackKind::DeepSeek41_748B:
             return {5120, 40, 4, 36};
         case ModelPackKind::Qwen4_35B:
@@ -2023,6 +2023,114 @@ inline ModelCvecExpectation expected_cvec_for_pack(ModelPackKind kind) {
         default:
             return {0, 0, 4, 44};
     }
+}
+
+// Lightweight GGUF v2/v3 header reader to extract actual trunk block count (`block_count - nextn_predict_layers`).
+// Returns 0 if the file cannot be read or does not expose `<arch>.block_count`.
+inline int inspect_model_gguf_trunk_layers(const fs::path& path) {
+    if (path.empty()) return 0;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return 0;
+    auto rd_bytes = [&](void* dst, size_t n) -> bool {
+        return static_cast<bool>(ifs.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(n)));
+    };
+    auto rd_u32 = [&](uint32_t& out) -> bool {
+        uint8_t b[4];
+        if (!rd_bytes(b, 4)) return false;
+        out = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+              (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+        return true;
+    };
+    auto rd_u64 = [&](uint64_t& out) -> bool {
+        uint8_t b[8];
+        if (!rd_bytes(b, 8)) return false;
+        out = 0;
+        for (int i = 0; i < 8; ++i) out |= (static_cast<uint64_t>(b[i]) << (i * 8));
+        return true;
+    };
+    auto rd_str = [&](std::string& out) -> bool {
+        uint64_t len = 0;
+        if (!rd_u64(len) || len > (64ull * 1024ull * 1024ull)) return false;
+        out.resize(static_cast<size_t>(len));
+        return len == 0 || rd_bytes(out.data(), static_cast<size_t>(len));
+    };
+    auto skip_bytes = [&](uint64_t n) -> bool {
+        if (n == 0) return true;
+        ifs.seekg(static_cast<std::streamoff>(n), std::ios::cur);
+        return static_cast<bool>(ifs);
+    };
+    auto skip_val = [&](auto&& self, uint32_t vtype, int depth) -> bool {
+        if (depth > 4) return false;
+        switch (vtype) {
+            case 0: case 1: case 7: return skip_bytes(1);
+            case 2: case 3: return skip_bytes(2);
+            case 4: case 5: case 6: return skip_bytes(4);
+            case 10: case 11: case 12: return skip_bytes(8);
+            case 8: {
+                uint64_t len = 0;
+                return rd_u64(len) && len <= (64ull * 1024ull * 1024ull) && skip_bytes(len);
+            }
+            case 9: {
+                uint32_t et = 0;
+                uint64_t cnt = 0;
+                if (!rd_u32(et) || !rd_u64(cnt) || cnt > 2000000ull) return false;
+                if (et == 0 || et == 1 || et == 7) return skip_bytes(cnt);
+                if (et == 2 || et == 3) return skip_bytes(cnt * 2ull);
+                if (et == 4 || et == 5 || et == 6) return skip_bytes(cnt * 4ull);
+                if (et == 10 || et == 11 || et == 12) return skip_bytes(cnt * 8ull);
+                for (uint64_t i = 0; i < cnt; ++i) {
+                    if (!self(self, et, depth + 1)) return false;
+                }
+                return true;
+            }
+            default: return false;
+        }
+    };
+    char magic[4] = {};
+    uint32_t version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!rd_bytes(magic, 4) || std::string_view(magic, 4) != "GGUF") return 0;
+    if (!rd_u32(version) || (version != 2 && version != 3)) return 0;
+    if (!rd_u64(n_tensors) || !rd_u64(n_kv) || n_kv > 65536ull) return 0;
+
+    std::string arch;
+    uint32_t block_count = 0;
+    uint32_t nextn = 0;
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        std::string key;
+        uint32_t vt = 0;
+        if (!rd_str(key) || !rd_u32(vt)) return 0;
+        if (key == "general.architecture" && vt == 8) {
+            if (!rd_str(arch)) return 0;
+        } else if ((key.size() > 12 && key.compare(key.size() - 12, 12, ".block_count") == 0) &&
+                   (vt == 4 || vt == 5 || vt == 10 || vt == 11)) {
+            if (vt == 4 || vt == 5) {
+                uint32_t v = 0;
+                if (!rd_u32(v)) return 0;
+                block_count = v;
+            } else {
+                uint64_t v = 0;
+                if (!rd_u64(v)) return 0;
+                if (v <= 10000ull) block_count = static_cast<uint32_t>(v);
+            }
+        } else if ((key.size() > 21 && key.compare(key.size() - 21, 21, ".nextn_predict_layers") == 0) &&
+                   (vt == 4 || vt == 5 || vt == 10 || vt == 11)) {
+            if (vt == 4 || vt == 5) {
+                uint32_t v = 0;
+                if (!rd_u32(v)) return 0;
+                nextn = v;
+            } else {
+                uint64_t v = 0;
+                if (!rd_u64(v)) return 0;
+                if (v <= 10000ull) nextn = static_cast<uint32_t>(v);
+            }
+        } else {
+            if (!skip_val(skip_val, vt, 0)) return 0;
+        }
+    }
+    if (block_count == 0) return 0;
+    const uint32_t trunk = (nextn > 0 && block_count > nextn) ? (block_count - nextn) : block_count;
+    return (trunk > 0 && trunk <= 10000u) ? static_cast<int>(trunk) : 0;
 }
 
 struct CvecGgufInspectResult {
@@ -2048,6 +2156,7 @@ struct CvecGgufInspectResult {
     bool has_scale2_ratio = false;
     double scale2_ratio = 1.0;
     std::string basis_type;
+    std::string apply_target;
 };
 
 // Lightweight, zero-dependency GGUF v2/v3 header validator for Control Vector files.
@@ -2256,6 +2365,11 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                 res.error = "controlvector.method の読取に失敗しました";
                 return res;
             }
+        } else if ((key == "cvec.apply_target" || key == "controlvector.apply_target") && vtype == 8) {
+            if (!rd_str(res.apply_target)) {
+                res.error = "cvec.apply_target の読取に失敗しました";
+                return res;
+            }
         } else {
             if (!skip_val(skip_val, vtype, 0)) {
                 res.error = "Control Vector GGUF のメタデータ値スキップに失敗しました (" + key + ")";
@@ -2408,6 +2522,7 @@ struct VerifiedCvecPreset {
     bool has_scale2_ratio = false;
     double scale2_ratio = 1.0;
     std::string basis_type;
+    std::string apply_target;
 };
 
 // Scan convention directories for a locally placed Control Vector .gguf (< 128 MiB guard to prevent
@@ -3066,14 +3181,47 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
     argv.push_back(std::to_wstring(p.max_context > 0 ? p.max_context : 2048));
 
     if (is_m5) {
-        argv.push_back(L"--probe-tokens");
-        argv.push_back(L"2");
-        argv.push_back(L"--max-pairs");
-        argv.push_back(std::to_wstring(preset == "composite" ? 8 : 12));
-        argv.push_back(L"--max-anchors");
-        argv.push_back(L"12");
-        argv.push_back(L"--smoke-max-new");
-        argv.push_back(L"24");
+        const bool is_refusal_or_comp = (preset == "over_refusal" || preset == "composite");
+        if (!p.is_igpu_uma) {
+            if (is_refusal_or_comp) {
+                argv.push_back(L"--tap-rollout");
+                argv.push_back(L"20");
+                argv.push_back(L"--probe-tokens");
+                argv.push_back(L"20");
+                argv.push_back(L"--apply-target");
+                argv.push_back(L"branch_writes");
+                argv.push_back(L"--max-pairs");
+                argv.push_back(std::to_wstring(preset == "composite" ? 32 : 48));
+                argv.push_back(L"--max-anchors");
+                argv.push_back(L"32");
+                argv.push_back(L"--smoke-max-new");
+                argv.push_back(L"96");
+            } else {
+                argv.push_back(L"--probe-tokens");
+                argv.push_back(L"4");
+                argv.push_back(L"--max-pairs");
+                argv.push_back(L"32");
+                argv.push_back(L"--max-anchors");
+                argv.push_back(L"24");
+                argv.push_back(L"--smoke-max-new");
+                argv.push_back(L"32");
+            }
+        } else {
+            argv.push_back(L"--probe-tokens");
+            argv.push_back(is_refusal_or_comp ? L"12" : L"2");
+            if (is_refusal_or_comp) {
+                argv.push_back(L"--tap-rollout");
+                argv.push_back(L"12");
+                argv.push_back(L"--apply-target");
+                argv.push_back(L"branch_writes");
+            }
+            argv.push_back(L"--max-pairs");
+            argv.push_back(std::to_wstring(preset == "composite" ? 12 : 16));
+            argv.push_back(L"--max-anchors");
+            argv.push_back(L"16");
+            argv.push_back(L"--smoke-max-new");
+            argv.push_back(L"48");
+        }
         argv.push_back(L"--extra-arg=--trunk-precision");
         argv.push_back(L"--extra-arg=fp8");
         argv.push_back(L"--extra-arg=--vram-min-free-mib");
@@ -3199,18 +3347,38 @@ inline bool validate_cvec_gguf_for_pack(const LauncherConfig& cfg,
     } else if (exp.expected_dim == 0 && name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)) {
         exp = expected_cvec_for_pack(ModelPackKind::Qwen4_35B);
     }
+    if (pinfo.kind == ModelPackKind::Mistral5_Nano || is_m5_config_hint(cfg)) {
+        fs::path m5_gg;
+        if (!cfg.m5_model_gguf.empty()) {
+            fs::path cand(utf8_to_wide(cfg.m5_model_gguf));
+            if (!cand.is_absolute()) {
+                fs::path base = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+                if (!base.is_absolute()) base = root / base;
+                cand = (base / cand).lexically_normal();
+            }
+            m5_gg = cand;
+        } else if (!pdir.empty()) {
+            m5_gg = find_m5_gguf_in_dir(pdir);
+        }
+        const int gg_layers = inspect_model_gguf_trunk_layers(m5_gg);
+        if (gg_layers > 0) {
+            exp.n_layers = gg_layers;
+            exp.default_end = std::max(exp.default_start, gg_layers - 2);
+        }
+    }
 
-    if (cfg.cvec_layer_start < 1 || cfg.cvec_layer_end < cfg.cvec_layer_start) {
+    if (cfg.cvec_layer_start < 0 || cfg.cvec_layer_end < cfg.cvec_layer_start) {
         if (err_out) {
             *err_out = "Control Vector の適用層範囲が不正です (" +
                        std::to_string(cfg.cvec_layer_start) + ".." + std::to_string(cfg.cvec_layer_end) + ")";
         }
         return false;
     }
-    if (exp.n_layers > 0 && cfg.cvec_layer_start >= exp.n_layers) {
+    if (exp.n_layers > 0 && (cfg.cvec_layer_start >= exp.n_layers || cfg.cvec_layer_end >= exp.n_layers)) {
         if (err_out) {
-            *err_out = "Control Vector の開始層 (" + std::to_string(cfg.cvec_layer_start) +
-                       ") が対象モデルの層範囲 (1.." + std::to_string(exp.n_layers - 1) +
+            *err_out = "Control Vector の適用層範囲 (" + std::to_string(cfg.cvec_layer_start) + ".." +
+                       std::to_string(cfg.cvec_layer_end) +
+                       ") が対象モデルの層範囲 (0.." + std::to_string(exp.n_layers - 1) +
                        ", 推奨 " + std::to_string(exp.default_start) + ".." + std::to_string(exp.default_end) +
                        ") を超えています";
         }
@@ -3584,7 +3752,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
             // ArcHitecture-M5 (Mistral 5 Nano Preview MXFP4):
             //  - Direct 2-shard/single-file GGUF (--model) + optional fast-load --pack-cache
             //  - Text-only (Vision unsupported), Language Guard unsupported (forced OFF)
-            //  - 3072d 3-stream Rank-2 Control Vector supported (40L -> L4..35), default OFF
+            //  - 3072d 3-stream Rank-2 Control Vector supported (40L: 0..39, default L4..38), default OFF
             //  - 2-tier Personal -> Factory (assets/m5-expert-profile-factory.json) expert profile
             if (cfg.protocol != "mistral5") {
                 cfg.protocol = "mistral5";
@@ -3613,10 +3781,30 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                 changed = true;
                 if (notes_out) notes_out->push_back("loop_mode -> off (ArcHitecture-M5 ineligible)");
             }
-            if (cfg.cvec_layer_end > 35) {
-                cfg.cvec_layer_end = 35;
+            int m5_trunk_layers = 40;
+            {
+                fs::path m5_gg;
+                if (!cfg.m5_model_gguf.empty()) {
+                    m5_gg = fs::path(utf8_to_wide(cfg.m5_model_gguf));
+                    if (!m5_gg.is_absolute()) {
+                        fs::path cbase = cfg.cwd.empty() ? root : fs::path(utf8_to_wide(cfg.cwd));
+                        if (!cbase.is_absolute()) cbase = root / cbase;
+                        m5_gg = (cbase / m5_gg).lexically_normal();
+                    }
+                } else if (!pdir.empty()) {
+                    m5_gg = find_m5_gguf_in_dir(pdir);
+                }
+                const int gl = inspect_model_gguf_trunk_layers(m5_gg);
+                if (gl > 0) m5_trunk_layers = gl;
+            }
+            const int m5_def_end = std::max(4, m5_trunk_layers - 2);
+            if (cfg.cvec_layer_end >= m5_trunk_layers) {
+                cfg.cvec_layer_end = m5_def_end;
                 changed = true;
-                if (notes_out) notes_out->push_back("cvec_layers -> 4..35 (Mistral 5 Nano 40L)");
+                if (notes_out) {
+                    notes_out->push_back("cvec_layers -> 4.." + std::to_string(m5_def_end) +
+                                         " (Mistral 5 Nano " + std::to_string(m5_trunk_layers) + "L)");
+                }
             }
             if (!cfg.vision_exe.empty() || !cfg.vision_model.empty() || !cfg.vision_mmproj.empty()) {
                 cfg.vision_model.clear();
@@ -4402,7 +4590,7 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             cfg.lang_guard_mode = "off";
             cfg.has_ds4_speed_mode = false;
             cfg.cvec_layer_start = 4;
-            cfg.cvec_layer_end = 35;
+            cfg.cvec_layer_end = 38;
             cfg.vision_model.clear();
             cfg.vision_mmproj.clear();
             fs::path gg = find_m5_gguf_in_dir(p);

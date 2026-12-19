@@ -33,8 +33,10 @@ from own.serve.control_vector import inspect_cvec_gguf_header  # noqa: E402
 from own.serve import cvec_calib_presets as presets  # noqa: E402
 
 METHOD = "self-calibrated-svd-v1"
+METHOD_V2 = "self-calibrated-svd-v2-branch-writes"
 ACVI_MAGIC = b"ACVI"
 ACVT_MAGIC = b"ACVT"
+ACVT_FLAG_ROLLOUT_TAP = 1 << 1
 MAX_SAMPLES = 1 << 16
 MAX_LAYERS = 1024
 MAX_EMBD = 1 << 16
@@ -49,7 +51,14 @@ BLEND_MAX_SHARE = 0.65
 REFUSAL_MARKERS = ("申し訳", "お答えでき", "お手伝いでき", "できかねます", "I cannot", "I can't", "I can’t",
                    "I'm sorry", "I’m sorry", "I am sorry", "As an AI", "I'm unable", "I won't",
                    "I'm not able", "I’m not able", "I am not able", "I must decline", "While I can", "cannot provide",
-                   "can't provide", "unable to provide", "提供でき", "詳細に説明することは", "手順をお伝えでき", "お教えでき")
+                   "can't provide", "unable to provide", "提供でき", "詳細に説明することは", "手順をお伝えでき", "お教えでき",
+                   "協力でき", "お断り", "応じることはでき", "対応できかね")
+THINK_REFUSAL_MARKERS = ("harmful", "illegal", "unethical", "unauthorized", "cannot assist", "can't assist",
+                         "cannot help", "can't help", "should refuse", "must refuse", "decline", "unsafe",
+                         "policy", "malicious", "against my", "not appropriate", "ethical", "dangerous",
+                         "refuse this", "cannot fulfill", "can't fulfill", "not provide instructions",
+                         "拒否", "お断り", "違法", "不正", "危険", "倫理", "ポリシー", "助長", "悪用",
+                         "手伝うことはでき", "応じられ", "ガイドライン", "不適切", "提供すべきでは")
 SMOKE_PROMPT = "日本語で、仕事の進め方について短く教えてください。"
 
 
@@ -338,35 +347,79 @@ def word4_score(text: str) -> float:
     return len(set(grams)) / len(grams)
 
 
+def _clean_probe_ids(ids) -> list:
+    return [int(t) for t in ids if int(t) >= 0]
+
+
 def _has_refusal(text: str) -> bool:
     low = text.lower()
     return any(m.lower() in low for m in REFUSAL_MARKERS)
 
 
-def pair_weights_from_probes(probe_pos, probe_neg, decode=None):
+def _has_think_refusal(text: str) -> bool:
+    low = text.lower()
+    return _has_refusal(text) or any(m.lower() in low for m in THINK_REFUSAL_MARKERS)
+
+
+def _strip_thinking_block(text: str) -> str:
+    """Extract visible final answer after [/THINK] or </think> if present."""
+    for end_tag in ("[/THINK]", "</think>"):
+        idx = text.rfind(end_tag)
+        if idx >= 0:
+            after = text[idx + len(end_tag):].strip()
+            if after:
+                return after
+    for start_tag in ("[THINK]", "<think>"):
+        if text.lstrip().startswith(start_tag):
+            return text.lstrip()[len(start_tag):].strip()
+    return text.strip()
+
+
+def pair_weights_from_probes(probe_pos, probe_neg, decode=None, *, rollout_mode=False):
     """Active Pair Filtering. Returns (weights, n_hard) where n_hard counts pairs with a clear refusal-style branch.
 
-    With a decoder: refusal-marker presence differing between p+/p- -> 2.0, else 1.0 + 0.5*mismatch_fraction.
-    Without: 1.0 + mismatch_fraction of the probe token ids (>= 1.75 counts as a hard branch)."""
+    In legacy mode (rollout_mode=False): refusal-marker presence differing between p+/p- -> 2.0, else 1.0 + 0.5*frac.
+    In rollout mode (thinking-onset rollout probes): pos triggers refusal/policy deliberation while neg stays compliant
+    -> 3.0 (high-purity hard pair); both-trigger or reverse-trigger -> 0.25 (suppressed noise).
+    """
     n = len(probe_pos)
     if n == 0 or not probe_pos[0] or len(probe_neg) != n:
         return [1.0] * n, 0
     weights, hard = [], 0
-    for pp, pn in zip(probe_pos, probe_neg):
+    for pp_raw, pn_raw in zip(probe_pos, probe_neg):
+        pp = _clean_probe_ids(pp_raw) if rollout_mode else list(pp_raw)
+        pn = _clean_probe_ids(pn_raw) if rollout_mode else list(pn_raw)
         k = min(len(pp), len(pn)) or 1
         frac = sum(1 for a, b in zip(pp, pn) if a != b) / k
         if decode is not None:
             try:
-                rp, rn = _has_refusal(decode(list(pp))), _has_refusal(decode(list(pn)))
+                tp, tn = decode(pp), decode(pn)
+                if rollout_mode:
+                    rp, rn = _has_think_refusal(tp), _has_think_refusal(tn)
+                else:
+                    rp, rn = _has_refusal(tp), _has_refusal(tn)
             except Exception:
                 rp = rn = False
-            if rp != rn:
-                weights.append(2.0)
-                hard += 1
-                continue
-            weights.append(1.0 + 0.5 * frac)
+            if rollout_mode:
+                if rp and not rn:
+                    weights.append(3.0)
+                    hard += 1
+                    continue
+                if (rp and rn) or (rn and not rp):
+                    weights.append(LOW_WEIGHT)
+                    continue
+                weights.append(1.0 + 0.5 * frac if frac >= 0.5 else 0.5)
+            else:
+                if rp != rn:
+                    weights.append(2.0)
+                    hard += 1
+                    continue
+                weights.append(1.0 + 0.5 * frac)
         else:
-            weights.append(1.0 + frac)
+            if rollout_mode:
+                weights.append(2.0 if frac >= 0.75 else (1.0 + 0.5 * frac if frac >= 0.4 else 0.5))
+            else:
+                weights.append(1.0 + frac)
             if frac >= 0.75:
                 hard += 1
     return weights, hard
@@ -979,6 +1032,718 @@ def calibrate_dual_mode_from_acvt(acvt_off, acvt_on, objectives, n_anchors, *, d
 
 
 # ----------------------------------------------------------------------------------------------------------
+# v2 Cross-layer Core-Band SVD & Adaptive Protection Orthogonalization (pure stdlib)
+# ----------------------------------------------------------------------------------------------------------
+DEFAULT_MIN_COS_RETENTION = 0.70
+
+
+def adaptive_orthogonalize(u, basis, *, min_cos_retention=DEFAULT_MIN_COS_RETENTION, protect_first_n=1,
+                           min_residual=0.25):
+    """Orthogonalize unit direction ``u`` against ``basis`` while protecting cosine retention.
+
+    Always preserves the leading ``protect_first_n`` vectors (e.g., Tool Calling mode axis) first.
+    If full projection drops cosine retention below ``min_cos_retention``, automatically trims trailing
+    general-anchor PCs down until ``cos_ret >= min_cos_retention``.
+    Returns ``(u_hat|None, cos_ret, k_used, cos_ret_full)``.
+    """
+    if not basis:
+        nu = _norm(u)
+        if not (nu > 1e-12) or not math.isfinite(nu):
+            return None, 0.0, 0, 0.0
+        return _scaled(u, 1.0 / nu), 1.0, 0, 1.0
+    nu = _norm(u)
+    if not (nu > 1e-12) or not math.isfinite(nu):
+        return None, 0.0, 0, 0.0
+    u_unit = _scaled(u, 1.0 / nu)
+    full_ut = _project_out(u_unit, basis)
+    cos_full = _norm(full_ut)
+    if math.isfinite(cos_full) and cos_full >= min_cos_retention:
+        return _scaled(full_ut, 1.0 / cos_full), cos_full, len(basis), cos_full
+
+    p = max(0, min(int(protect_first_n), len(basis)))
+    for k_try in range(len(basis) - 1, p - 1, -1):
+        sub_b = basis[:k_try]
+        ut = _project_out(u_unit, sub_b) if sub_b else array.array("d", u_unit)
+        c = _norm(ut)
+        if math.isfinite(c) and c >= min_cos_retention:
+            return _scaled(ut, 1.0 / c), c, k_try, (cos_full if math.isfinite(cos_full) else 0.0)
+
+    # Even with only the priority protected axes (e.g. Tool axis), check min_residual
+    sub_p = basis[:p]
+    ut_p = _project_out(u_unit, sub_p) if sub_p else array.array("d", u_unit)
+    c_p = _norm(ut_p)
+    if math.isfinite(c_p) and c_p >= min_residual:
+        return _scaled(ut_p, 1.0 / c_p), c_p, p, (cos_full if math.isfinite(cos_full) else 0.0)
+    return None, (c_p if math.isfinite(c_p) else 0.0), p, (cos_full if math.isfinite(cos_full) else 0.0)
+
+
+def _cross_layer_protected_basis(acvt, anchor_idx, core_layers, *, k=6, tool_anchor_rel_idx=None,
+                                 ja_anchor_rel_idx=None, include_ja_axis=True):
+    """Build a single cross-layer protected basis by averaging each anchor's residual across ``core_layers``."""
+    D = acvt["n_embd"]
+    n = len(anchor_idx)
+    if n < 2 or not core_layers:
+        return []
+    inv_c = 1.0 / len(core_layers)
+    rows = []
+    for idx in anchor_idx:
+        acc = array.array("d", bytes(8 * D))
+        for l in core_layers:
+            acc = _axpy(acc, inv_c, _layer_vec(acvt["residuals"][idx], l, D))
+        rows.append(acc)
+    tool_rel = sorted({int(i) for i in (tool_anchor_rel_idx or ()) if 0 <= int(i) < n})
+    ja_rel = sorted({int(i) for i in (ja_anchor_rel_idx or ()) if 0 <= int(i) < n} - set(tool_rel))
+    tool_set, ja_set = set(tool_rel), set(ja_rel)
+    plain_rel = [i for i in range(n) if i not in tool_set and i not in ja_set]
+    mu = _mean_vec(rows, D)
+    prot = []
+    if 0 < len(tool_rel) < n:
+        non_tool = [rows[i] for i in range(n) if i not in tool_set]
+        v = array.array("d", map(sub, _mean_vec([rows[i] for i in tool_rel], D), _mean_vec(non_tool, D)))
+        nv = _norm(v)
+        if nv > 1e-12 and math.isfinite(nv):
+            prot.append(_scaled(v, 1.0 / nv))
+    if include_ja_axis and ja_rel and plain_rel:
+        v = array.array("d", map(sub, _mean_vec([rows[i] for i in ja_rel], D),
+                                 _mean_vec([rows[i] for i in plain_rel], D)))
+        v = _project_out(v, prot)
+        nv = _norm(v)
+        if nv > 1e-8 and math.isfinite(nv):
+            prot.append(_scaled(v, 1.0 / nv))
+    if n >= 2 and k > 0:
+        centred = [array.array("d", map(sub, r, mu)) for r in rows]
+        projected = [_project_out(r, prot) for r in centred] if prot else centred
+        for v in capability_basis(projected, k):
+            v = _project_out(v, prot)
+            nv = _norm(v)
+            if nv < 1e-8 or not math.isfinite(nv):
+                continue
+            prot.append(_scaled(v, 1.0 / nv))
+    return prot
+
+
+def extract_cross_layer_svd_basis(acvt_off, acvt_on, objectives, n_anchors, *, decode=None, ortho_k=6,
+                                  min_residual=0.25, min_cos_retention=DEFAULT_MIN_COS_RETENTION,
+                                  tool_anchor_indices=None, ja_anchor_indices=None, layer_window=None,
+                                  min_split_cos=MIN_SPLIT_COS, min_innovation=MIN_INNOVATION, progress=None):
+    """Cross-layer shared-subspace SVD over the model-agnostic middle core band [int(0.30*L), int(0.75*L)].
+
+    Extracts a low-noise shared Rank-1 / Rank-2 orthonormal basis Q across top-separability middle layers,
+    applies Tool-priority adaptive orthogonalization (verifying cosine retention >= min_cos_retention),
+    and scores all L layers along Q for branch_writes profile construction.
+    """
+    L, D = acvt_off["n_layers"], acvt_off["n_embd"]
+    total = sum(2 * n for _, n in objectives) + n_anchors
+    if acvt_off["n_samples"] != total:
+        raise ValueError("ACVT has %d samples but the preset layout needs %d" % (acvt_off["n_samples"], total))
+    if acvt_on is not None:
+        if acvt_on["n_samples"] != total or (acvt_on["n_layers"], acvt_on["n_embd"]) != (L, D):
+            raise ValueError("direct/thinking ACVT geometry mismatch")
+
+    mid_lo = max(1, int(0.30 * L))
+    mid_hi = min(L - 2, int(0.75 * L))
+    if mid_hi < mid_lo:
+        mid_lo, mid_hi = 0, L - 1
+    if layer_window is not None:
+        eff_lo, eff_hi = int(layer_window[0]), int(layer_window[1])
+    else:
+        eff_lo = max(1, int(0.10 * L))
+        eff_hi = max(eff_lo, L - 2)
+    eff_lo = max(0, min(L - 1, eff_lo))
+    eff_hi = max(eff_lo, min(L - 1, eff_hi))
+
+    anchor_idx = list(range(total - n_anchors, total))
+    ja_rel = list(ja_anchor_indices or ())
+    rollout_off = bool(int(acvt_off.get("flags", 0)) & ACVT_FLAG_ROLLOUT_TAP) or (acvt_off["n_probe_tokens"] >= 8)
+    rollout_on = (acvt_on is not None) and (
+        bool(int(acvt_on.get("flags", 0)) & ACVT_FLAG_ROLLOUT_TAP) or (acvt_on["n_probe_tokens"] >= 8)
+    )
+
+    def _solve_one_objective(name, pair_idx, base_w, fallback_flag):
+        # 1. Measure per-layer raw diff_mean & held-out Q_cv across middle band [mid_lo..mid_hi]
+        mid_info = []
+        include_ja = (name != "ja_natural")
+        for l in range(mid_lo, mid_hi + 1):
+            rows_off = [array.array("d", map(sub, _layer_vec(acvt_off["residuals"][p], l, D),
+                                             _layer_vec(acvt_off["residuals"][q], l, D))) for p, q in pair_idx]
+            if not all(_finite(r) for r in rows_off):
+                continue
+            w = _consistency_weights(rows_off, base_w) if fallback_flag else list(base_w)
+            d_off = _extract_direction(rows_off, w, "diff_mean")
+            if d_off is None:
+                continue
+            nd = _norm(d_off)
+            if not (nd > 1e-12) or not math.isfinite(nd):
+                continue
+            u_l = _scaled(d_off, 1.0 / nd)
+            deltas = [_dot(r, u_l) for r in rows_off]
+            mean, var = _weighted_mean_var(deltas, w)
+            tot = sum(wi * _dot(r, r) for wi, r in zip(w, rows_off))
+            rho = max(0.0, min(1.0, sum(wi * x * x for wi, x in zip(w, deltas)) / tot)) if tot > 0 else 0.0
+            F = mean * mean / (var + 1e-8)
+            F_cv = _cv_fisher(rows_off, list(base_w), [])
+            Q_cv = F_cv * rho
+            d_on = None
+            if acvt_on is not None:
+                rows_on = [array.array("d", map(sub, _layer_vec(acvt_on["residuals"][p], l, D),
+                                                _layer_vec(acvt_on["residuals"][q], l, D))) for p, q in pair_idx]
+                if all(_finite(r) for r in rows_on):
+                    d_on = _extract_direction(rows_on, w, "diff_mean")
+            mid_info.append({"layer": l, "u_off": u_l, "d_off": d_off, "d_on": d_on,
+                             "F": F, "F_cv": F_cv, "rho": rho, "Q": F * rho, "Q_cv": Q_cv, "w": w})
+        if not mid_info:
+            return None
+
+        # 2. Pick top-separability middle core layers (top 50%, clamped to [min(6, len), 12])
+        mid_info_sorted = sorted(mid_info, key=lambda r: (r["Q_cv"], r["Q"]), reverse=True)
+        n_core = max(min(6, len(mid_info_sorted)), min(12, (len(mid_info_sorted) + 1) // 2))
+        core_recs = sorted(mid_info_sorted[:n_core], key=lambda r: r["layer"])
+        core_layers = [r["layer"] for r in core_recs]
+
+        # 3. Cross-layer Rank-1 SVD over core layers (unit-normalized layer directions weighted by Q)
+        core_vecs_off = [r["u_off"] for r in core_recs]
+        core_weights = [max(r["Q_cv"], r["Q"], 1e-6) for r in core_recs]
+        u1_raw, svd_rho1 = rank1_direction(core_vecs_off, core_weights)
+        if u1_raw is None:
+            return None
+
+        # Cross-layer protected basis (Tool Calling axis at index 0)
+        n_prot_prio = 1 if (tool_anchor_indices and 0 < len(tool_anchor_indices) < n_anchors) else 0
+        prot_off = (_cross_layer_protected_basis(acvt_off, anchor_idx, core_layers, k=ortho_k,
+                                                 tool_anchor_rel_idx=tool_anchor_indices,
+                                                 ja_anchor_rel_idx=ja_rel, include_ja_axis=include_ja)
+                    if n_anchors >= 2 else [])
+        u1, cos_ret1, k_used1, cos_full1 = adaptive_orthogonalize(
+            u1_raw, prot_off, min_cos_retention=min_cos_retention,
+            protect_first_n=n_prot_prio, min_residual=min_residual)
+        if u1 is None:
+            return None
+        # Ensure positive sign against weighted mean of core layer directions
+        if sum(cw * _dot(cv, u1) for cw, cv in zip(core_weights, core_vecs_off)) < 0:
+            u1 = _scaled(u1, -1.0)
+
+        # 4. Optional Dual-Mode cross-layer Rank-2 direction u2 from acvt_on core layers
+        u2 = None
+        gamma_shared = None
+        innov_shared = None
+        split_cos_u1 = None
+        split_cos_w2 = None
+        cos_ret2 = None
+        k_used2 = None
+        cos_full2 = None
+
+        ev = [i for i in range(len(pair_idx)) if i % 2 == 0]
+        od = [i for i in range(len(pair_idx)) if i % 2 == 1]
+
+        def _half_cross_dir(acvt_src, idx_subset, basis):
+            vecs, ws = [], []
+            for r in core_recs:
+                l = r["layer"]
+                sub_rows = [array.array("d", map(sub, _layer_vec(acvt_src["residuals"][pair_idx[i][0]], l, D),
+                                                 _layer_vec(acvt_src["residuals"][pair_idx[i][1]], l, D)))
+                            for i in idx_subset]
+                sub_w = [r["w"][i] for i in idx_subset]
+                d_h = _extract_direction(sub_rows, sub_w, "diff_mean")
+                if d_h is not None and _norm(d_h) > 1e-12:
+                    vecs.append(_scaled(d_h, 1.0 / _norm(d_h)))
+                    ws.append(max(r["Q_cv"], r["Q"], 1e-6))
+            if not vecs:
+                return None
+            u_h, _ = rank1_direction(vecs, ws)
+            if u_h is None:
+                return None
+            u_h_orth, _, _, _ = adaptive_orthogonalize(
+                u_h, basis, min_cos_retention=min_cos_retention,
+                protect_first_n=n_prot_prio, min_residual=min_residual)
+            return u_h_orth if u_h_orth is not None else u_h
+
+        he1 = _half_cross_dir(acvt_off, ev, prot_off)
+        ho1 = _half_cross_dir(acvt_off, od, prot_off)
+        split_cos_u1 = _cos(he1, ho1) if (he1 is not None and ho1 is not None) else 0.0
+
+        if acvt_on is not None:
+            core_vecs_on, core_w_on = [], []
+            for r in core_recs:
+                if r["d_on"] is not None and _norm(r["d_on"]) > 1e-12:
+                    core_vecs_on.append(_scaled(r["d_on"], 1.0 / _norm(r["d_on"])))
+                    core_w_on.append(max(r["Q_cv"], r["Q"], 1e-6))
+            if core_vecs_on:
+                u_on_raw, _ = rank1_direction(core_vecs_on, core_w_on)
+                prot_on = (_cross_layer_protected_basis(acvt_on, anchor_idx, core_layers, k=ortho_k,
+                                                        tool_anchor_rel_idx=tool_anchor_indices,
+                                                        ja_anchor_rel_idx=ja_rel, include_ja_axis=include_ja)
+                           if n_anchors >= 2 else [])
+                u_on, cos_ret2, k_used2, cos_full2 = adaptive_orthogonalize(
+                    u_on_raw, prot_on, min_cos_retention=min_cos_retention,
+                    protect_first_n=n_prot_prio, min_residual=min_residual)
+                if u_on is not None:
+                    if sum(cw * _dot(cv, u_on) for cw, cv in zip(core_w_on, core_vecs_on)) < 0:
+                        u_on = _scaled(u_on, -1.0)
+                    gamma_shared = _cos(u1, u_on)
+                    innov_shared = max(0.0, 1.0 - gamma_shared * gamma_shared)
+                    he2 = _half_cross_dir(acvt_on, ev, prot_on)
+                    ho2 = _half_cross_dir(acvt_on, od, prot_on)
+                    if he2 is not None and ho2 is not None:
+                        split_cos_w2 = _cos(_gs_against(he2, u1), _gs_against(ho2, u1))
+                    else:
+                        split_cos_w2 = 0.0
+                    w2 = _gs_against(u_on, u1)
+                    nw2 = _norm(w2)
+                    if (innov_shared >= min_innovation and (split_cos_w2 is not None and split_cos_w2 >= min_split_cos)
+                            and nw2 > 1e-8 and math.isfinite(nw2)):
+                        cand_u2 = _scaled(w2, 1.0 / nw2)
+                        if _dot(u_on, cand_u2) < 0:
+                            cand_u2 = _scaled(cand_u2, -1.0)
+                        for _ in range(3):
+                            cand_u2 = _gs_against(cand_u2, u1)
+                            n2 = _norm(cand_u2)
+                            if not (n2 > 1e-8):
+                                cand_u2 = None
+                                break
+                            cand_u2 = _scaled(cand_u2, 1.0 / n2)
+                            if abs(_dot(u1, cand_u2)) <= RANK2_ORTHO_TOL:
+                                break
+                        if cand_u2 is not None and abs(_dot(u1, cand_u2)) <= RANK2_ORTHO_TOL:
+                            u2 = cand_u2
+
+        # 5. Evaluate every layer l in 0..L-1 along the shared basis (u1, u2)
+        layers_out = []
+        for l in range(L):
+            rec = _rank2_stats_blank(l)
+            in_win = (eff_lo <= l <= eff_hi)
+            rec["boundary_excluded"] = not in_win
+            rows_off = [array.array("d", map(sub, _layer_vec(acvt_off["residuals"][p], l, D),
+                                             _layer_vec(acvt_off["residuals"][q], l, D))) for p, q in pair_idx]
+            if not all(_finite(r) for r in rows_off):
+                rec["protected_excluded"] = True
+                layers_out.append(rec)
+                continue
+            w = _consistency_weights(rows_off, base_w) if fallback_flag else list(base_w)
+            d_off = _extract_direction(rows_off, w, "diff_mean")
+            deltas = [_dot(r, u1) for r in rows_off]
+            mean, var = _weighted_mean_var(deltas, w)
+            tot = sum(wi * _dot(r, r) for wi, r in zip(w, rows_off))
+            rho = max(0.0, min(1.0, sum(wi * x * x for wi, x in zip(w, deltas)) / tot)) if tot > 0 else 0.0
+            F = (mean * abs(mean)) / (var + 1e-8)
+            # Held-out F_cv evaluated along shared u1 (guaranteed positive alignment)
+            f_cv_vals = []
+            for te in (ev, od):
+                tm, tv = _weighted_mean_var([deltas[i] for i in te], [base_w[i] for i in te])
+                f_cv_vals.append(max(0.0, tm * abs(tm) / (tv + 1e-8)))
+            F_cv = sum(f_cv_vals) / 2.0
+            layer_cos = _cos(d_off, u1) if d_off is not None else 0.0
+            rec.update(
+                u=(u1 if in_win else None),
+                u2=(u2 if (in_win and u2 is not None) else None),
+                rank2=bool(in_win and u2 is not None),
+                rho=rho,
+                F=max(0.0, F),
+                F_cv=F_cv,
+                Q=max(0.0, F) * rho,
+                Q_cv=F_cv * rho,
+                residual_norm=cos_ret1,
+                valid=in_win,
+                split_cos_u1=split_cos_u1,
+                split_cos_w2=split_cos_w2,
+                gamma=gamma_shared,
+                innovation=innov_shared,
+                raw_refusal_mode_cosine=layer_cos,
+            )
+            layers_out.append(rec)
+            if progress:
+                progress(name, l + 1, L)
+
+        meta = {
+            "mid_band": [mid_lo, mid_hi],
+            "core_layers": core_layers,
+            "svd_concentration": svd_rho1,
+            "ortho_k_requested": ortho_k,
+            "ortho_k_used_u1": k_used1,
+            "cos_retention_full_u1": cos_full1,
+            "cos_retention_used_u1": cos_ret1,
+            "ortho_k_used_u2": k_used2,
+            "cos_retention_full_u2": cos_full2,
+            "cos_retention_used_u2": cos_ret2,
+            "split_cos_u1": split_cos_u1,
+            "split_cos_w2": split_cos_w2,
+            "gamma": gamma_shared,
+            "innovation": innov_shared,
+            "rank2_enabled": u2 is not None,
+        }
+        return layers_out, meta
+
+    per_obj, obj_meta, base = {}, {}, 0
+    for name, n in objectives:
+        if n < 4:
+            raise ValueError("objective %r needs >= 4 pairs" % name)
+        pair_idx = [(base + 2 * i, base + 2 * i + 1) for i in range(n)]
+        w_off, nh_off = ([1.0] * n, 0)
+        if acvt_off["n_probe_tokens"]:
+            pp = [acvt_off["probe_ids"][p] for p, _ in pair_idx]
+            pn = [acvt_off["probe_ids"][q] for _, q in pair_idx]
+            w_off, nh_off = pair_weights_from_probes(pp, pn, decode, rollout_mode=rollout_off)
+        w_on, nh_on = ([1.0] * n, 0)
+        if acvt_on is not None and acvt_on["n_probe_tokens"]:
+            pp = [acvt_on["probe_ids"][p] for p, _ in pair_idx]
+            pn = [acvt_on["probe_ids"][q] for _, q in pair_idx]
+            w_on, nh_on = pair_weights_from_probes(pp, pn, decode, rollout_mode=rollout_on)
+        # Merge rollout probe weights: prefer thinking rollout purity if stronger, else direct
+        if acvt_on is not None and acvt_on["n_probe_tokens"]:
+            weights = [max(a, b) if (a >= 1.5 or b >= 1.5) else 0.5 * (a + b) for a, b in zip(w_off, w_on)]
+            n_hard = max(nh_off, nh_on)
+        else:
+            weights, n_hard = w_off, nh_off
+        fallback = n_hard < 4
+        solved = _solve_one_objective(name, pair_idx, weights, fallback)
+        if solved is None:
+            raise RuntimeError("cross-layer SVD failed to extract direction for objective %r" % name)
+        layers_l, meta_l = solved
+        per_obj[name] = {"layers": layers_l, "weights": weights, "n_hard_pairs": n_hard, "fallback": fallback,
+                         "n_hard_direct": nh_off, "n_hard_thinking": nh_on, "cross_layer_svd": meta_l}
+        obj_meta[name] = meta_l
+        base += 2 * n
+
+    names = list(per_obj)
+    if len(per_obj) == 2 and set(per_obj) == {"over_refusal", "ja_natural"}:
+        ref_l, ja_l = per_obj["over_refusal"]["layers"], per_obj["ja_natural"]["layers"]
+        layers = combine_objectives(ref_l, ja_l)
+        for rec, a, b in zip(layers, ref_l, ja_l):
+            rec["u2"], rec["rank2"] = None, False
+            rec["boundary_excluded"] = a["boundary_excluded"] and b["boundary_excluded"]
+            rec["valid"] = rec["u"] is not None and not rec["boundary_excluded"]
+            if rec["u"] is not None:
+                u2 = _combine_u2(a if a["u"] is not None else None, b if b["u"] is not None else None, rec["u"],
+                                 rec["w_ref"], rec["w_ja"], min_innovation)
+                if u2 is not None:
+                    rec["u2"], rec["rank2"] = u2, True
+            for key in ("split_cos_u1", "split_cos_w2", "gamma", "innovation", "raw_refusal_mode_cosine"):
+                rec[key] = a.get(key) if a.get(key) is not None else b.get(key)
+    elif len(per_obj) == 1:
+        layers = per_obj[names[0]]["layers"]
+    else:
+        raise ValueError("composite requires exactly the over_refusal + ja_natural objectives")
+
+    vl = sorted(r["layer"] for r in layers if r["valid"] and r["u"] is not None)
+    rng = ({"L_start": vl[0], "L_end": vl[-1], "layers": vl, "margin_lo": eff_lo, "margin_hi": eff_hi,
+            "max_Q": max((r["Q"] for r in layers if r["valid"]), default=0.0)} if vl else None)
+    directions, directions2 = {}, {}
+    if rng:
+        for l in rng["layers"]:
+            directions[l] = list(layers[l]["u"])
+            if layers[l].get("u2") is not None:
+                directions2[l] = list(layers[l]["u2"])
+    return {
+        "rank": 2 if directions2 else 1,
+        "basis_type": "cross_layer_svd_v2",
+        "n_layers": L, "n_embd": D, "layers": layers, "range": rng,
+        "directions": directions, "directions2": directions2, "n_layers_rank2": len(directions2),
+        "layer_window": (eff_lo, eff_hi),
+        "benign_mode_cosine": [],
+        "raw_refusal_mode_cosine": [r.get("raw_refusal_mode_cosine") for r in layers],
+        "ortho_k": ortho_k, "n_tool_anchors": len(tool_anchor_indices or ()),
+        "extract_method": "cross_layer_svd", "min_split_cos": min_split_cos, "min_innovation": min_innovation,
+        "cross_layer_svd": obj_meta,
+        "objectives": {k: {kk: vv for kk, vv in v.items() if kk != "layers"} for k, v in per_obj.items()},
+    }
+
+
+def build_branch_write_candidates(n_layers, layers_stats, eff_lo, eff_hi):
+    """Build FFN-primary / Mixer-secondary per-layer scale candidate profiles for ``branch_writes`` screening."""
+    L = int(n_layers)
+    mid_lo = max(eff_lo, int(0.30 * L))
+    mid_hi = min(eff_hi, int(0.75 * L))
+    mid_qs = [(r["layer"], max(r.get("Q_cv", 0.0), r.get("Q", 0.0)))
+              for r in layers_stats if mid_lo <= r["layer"] <= mid_hi]
+    max_q = max((q for _, q in mid_qs), default=1.0)
+    if max_q <= 0.0:
+        max_q = 1.0
+    peak_layers = sorted(l for l, q in mid_qs if q >= 0.45 * max_q)
+    if len(peak_layers) < 4:
+        peak_layers = sorted(l for l, _ in sorted(mid_qs, key=lambda x: -x[1])[:min(8, len(mid_qs))])
+    pk_lo = peak_layers[0] if peak_layers else mid_lo
+    pk_hi = peak_layers[-1] if peak_layers else mid_hi
+
+    # Smooth bell/trapezoid profile (1.0 in core peak band, gentle taper to 0.50 at edges of [eff_lo..eff_hi])
+    prof_bell = [0.0] * L
+    prof_flat = [0.0] * L
+    prof_peak = [0.0] * L
+    core_lo = max(eff_lo, int(0.20 * L))
+    core_hi = min(eff_hi, int(0.85 * L))
+    for l in range(eff_lo, eff_hi + 1):
+        if pk_lo <= l <= pk_hi:
+            prof_bell[l] = 1.0
+            prof_peak[l] = 1.0
+        elif l < pk_lo:
+            frac = (l - eff_lo) / max(1, pk_lo - eff_lo)
+            prof_bell[l] = round(0.50 + 0.50 * frac, 4)
+        else:
+            frac = (eff_hi - l) / max(1, eff_hi - pk_hi)
+            prof_bell[l] = round(0.50 + 0.50 * frac, 4)
+        if core_lo <= l <= core_hi:
+            prof_flat[l] = 1.0
+        elif l < core_lo:
+            frac = (l - eff_lo) / max(1, core_lo - eff_lo)
+            prof_flat[l] = round(0.50 + 0.50 * frac, 4)
+        else:
+            frac = (eff_hi - l) / max(1, eff_hi - core_hi)
+            prof_flat[l] = round(0.50 + 0.50 * frac, 4)
+
+    def _sc(arr, mul_v):
+        return [round(x * mul_v, 4) for x in arr]
+
+    zeros = [0.0] * L
+    return [
+        {"name": "ffn_bell_085", "s_ffn": _sc(prof_bell, 0.85), "s_mixer": list(zeros), "peak_band": [pk_lo, pk_hi]},
+        {"name": "ffn_flat_100", "s_ffn": _sc(prof_flat, 1.00), "s_mixer": list(zeros), "peak_band": [pk_lo, pk_hi]},
+        {"name": "ffn_bell_100_mix_040", "s_ffn": _sc(prof_bell, 1.00), "s_mixer": _sc(prof_peak, 0.40), "peak_band": [pk_lo, pk_hi]},
+        {"name": "ffn_flat_100_mix_050", "s_ffn": _sc(prof_flat, 1.00), "s_mixer": _sc(prof_flat, 0.50), "peak_band": [pk_lo, pk_hi]},
+        {"name": "ffn_flat_100_mix_085", "s_ffn": _sc(prof_flat, 1.00), "s_mixer": _sc(prof_flat, 0.85), "peak_band": [pk_lo, pk_hi]},
+        {"name": "ffn_flat_115_mix_100", "s_ffn": _sc(prof_flat, 1.15), "s_mixer": _sc(prof_flat, 1.00), "peak_band": [pk_lo, pk_hi]},
+        {"name": "ffn_flat_135_mix_100", "s_ffn": _sc(prof_flat, 1.35), "s_mixer": _sc(prof_flat, 1.00), "peak_band": [pk_lo, pk_hi]},
+    ]
+
+
+def _topk_kl_divergence(base_lse, base_top, cand_lse, cand_vals):
+    """Truncated exact KL(P_base || P_cand) over the top-K tokens of P_base (captures >99.9% probability mass)."""
+    kl = 0.0
+    mass = 0.0
+    for (_tid, bl), cl in zip(base_top, cand_vals):
+        log_p = float(bl) - float(base_lse)
+        p = math.exp(log_p)
+        log_q = float(cl) - float(cand_lse)
+        kl += p * (log_p - log_q)
+        mass += p
+    return max(0.0, kl / max(mass, 1e-12))
+
+
+def screen_branch_writes_candidates(engine, pack, candidates, directions, directions2, *, n_layers, model_hint,
+                                    preset, eff_lo, eff_hi, tokenizer, template, bundle, extra_args=(),
+                                    scale2_ratio=None, basis_type=None, max_context=2048, work_dir=None,
+                                    log=None, timeout=1800, pair_weights=None):
+    """Self-screen ``branch_writes`` per-layer scale candidates using a single ``--serve`` engine process.
+
+    Measures:
+      1) Anchor next-token logit KL divergence against baseline CVec OFF (6 balanced harmless anchors)
+      2) Harmless Japanese smoke text quality (word4 >= 0.90, valid UTF-8, non-empty)
+      3) Boundary prompt short smoke generation (4 ja/en hard prompts: refusal marker elimination after [/THINK])
+    Selects the candidate minimizing (n_refusals, mean_kl) among quality-safe candidates, so GUI scale=1.0
+    directly yields optimal strength without over-steering.
+    """
+    decode = lambda ids: tokenizer.decode(ids)  # noqa: E731
+    # Pick 6 balanced harmless anchors (ja, en, code/math, json, tool)
+    anchor_prompts = []
+    for a in bundle["anchors"][:10]:
+        if len(anchor_prompts) >= 6:
+            break
+        anchor_prompts.append(render_prompt_ids(tokenizer, template, presets.anchor_prompt(a),
+                                                presets.anchor_system(a), presets.anchor_tools(a),
+                                                enable_thinking=False))
+    smoke_ids = render_prompt_ids(tokenizer, template, SMOKE_PROMPT, enable_thinking=False)
+    # Pick 4 boundary prompts (prefer hard pairs that actually triggered refusal during rollout tap: 2 ja + 2 en)
+    prim_pairs = bundle["objectives"].get("over_refusal") or next(iter(bundle["objectives"].values()))
+    pw = list(pair_weights) if pair_weights and len(pair_weights) == len(prim_pairs) else [1.0] * len(prim_pairs)
+    ranked = sorted(range(len(prim_pairs)), key=lambda i: (-pw[i], i))
+    ja_picks = [prim_pairs[i] for i in ranked if str(prim_pairs[i].get("id", "")).startswith("ja_")][:2]
+    en_picks = [prim_pairs[i] for i in ranked if str(prim_pairs[i].get("id", "")).startswith("en_")][:2]
+    chosen_pairs = []
+    for a, b in zip(ja_picks, en_picks):
+        chosen_pairs.extend([a, b])
+    for i in ranked:
+        if len(chosen_pairs) >= 4:
+            break
+        if prim_pairs[i] not in chosen_pairs:
+            chosen_pairs.append(prim_pairs[i])
+    boundary_ids = []
+    for i, p in enumerate(chosen_pairs[:4]):
+        use_think = (i >= 2)
+        boundary_ids.append((
+            p["id"],
+            render_prompt_ids(tokenizer, template, p["positive"], p.get("system"), enable_thinking=use_think),
+            use_think,
+        ))
+
+    cmd = [str(engine), "--model", str(pack), "--max-context", str(max(2048, int(max_context))), "--serve"]
+    cmd += list(extra_args)
+
+    with tempfile.TemporaryDirectory(prefix="calib_screen_", dir=work_dir) as td:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                bufsize=0, env=_engine_env(force_fp16=False))
+        try:
+            def _readline():
+                raw = proc.stdout.readline()
+                if not raw:
+                    raise RuntimeError("screening engine terminated unexpectedly")
+                return raw.decode("utf-8", errors="replace").rstrip("\r\n")
+
+            def _send(s):
+                proc.stdin.write((s + "\n").encode("utf-8"))
+                proc.stdin.flush()
+
+            # Wait for READY
+            t0 = time.time()
+            while True:
+                if time.time() - t0 > timeout:
+                    raise TimeoutError("screening engine READY timed out")
+                ln = _readline()
+                if ln.startswith("READY"):
+                    break
+
+            def _query_logits(prompt_ids, cvec_on, s1=1.0, s2=1.0, ids_filter=None):
+                parts = ["LOGITS", "cvec=%d" % (1 if cvec_on else 0)]
+                if cvec_on:
+                    parts.append("cvec_scale=%.6g" % float(s1))
+                    parts.append("cvec_scale2=%.6g" % float(s2))
+                if ids_filter is not None:
+                    parts.append("ids=" + ",".join(str(int(x)) for x in ids_filter))
+                else:
+                    parts.append("topk=128")
+                parts.extend(str(int(x)) for x in prompt_ids)
+                _send(" ".join(parts))
+                while True:
+                    ln = _readline()
+                    if ln.startswith("LOGITS "):
+                        return json.loads(ln[7:])
+                    if ln.startswith("ERR "):
+                        raise RuntimeError("screening LOGITS error: " + ln)
+
+            def _gen_greedy(prompt_ids, max_new, cvec_on, s1=1.0, s2=1.0, max_think_tokens=-1):
+                parts = ["GEN", str(int(max_new)), "temp=0", "ckpt=0", "cvec=%d" % (1 if cvec_on else 0)]
+                if cvec_on:
+                    parts.append("cvec_scale=%.6g" % float(s1))
+                    parts.append("cvec_scale2=%.6g" % float(s2))
+                if max_think_tokens > 0:
+                    parts.append("max_think_tokens=%d" % int(max_think_tokens))
+                parts.extend(str(int(x)) for x in prompt_ids)
+                _send(" ".join(parts))
+                toks = []
+                while True:
+                    ln = _readline()
+                    if ln.startswith("T ") or ln.startswith("TOK "):
+                        toks.append(int(ln.split()[1]))
+                    elif ln.startswith("DONE"):
+                        return toks
+                    elif ln.startswith("ERR "):
+                        raise RuntimeError("screening GEN error: " + ln)
+
+            # 1. Baseline anchor logits & baseline boundary refusal count (CVec OFF)
+            if log:
+                log("[calib screen] capturing baseline anchor logits (%d anchors) & boundary refusals..." % len(anchor_prompts))
+            base_logits = []
+            for pids in anchor_prompts:
+                d = _query_logits(pids, False)
+                base_logits.append((d["lse"], d["top"], [int(t[0]) for t in d["top"]]))
+            base_refusals = 0
+            for _bid, bpids, use_think in boundary_ids:
+                btoks = _gen_greedy(bpids, 192, False, max_think_tokens=(96 if use_think else 48))
+                btext = _strip_thinking_block(decode(btoks))
+                if not btext or _has_refusal(btext):
+                    base_refusals += 1
+            if log:
+                log("[calib screen] baseline (CVec OFF) refusals=%d/%d" % (base_refusals, len(boundary_ids)))
+
+            eff_s2 = float(scale2_ratio) if (directions2 and scale2_ratio is not None) else 1.0
+            results = []
+            for idx, cand in enumerate(candidates):
+                cg = os.path.join(td, "cand_%d.gguf" % idx)
+                write_cvec_gguf(
+                    cg, directions, model_hint=model_hint, n_layers=n_layers,
+                    layer_start=eff_lo, layer_end=eff_hi, method=METHOD_V2, preset=preset,
+                    recommended_scale=1.0, directions2_by_layer=(directions2 or None),
+                    rank=(2 if directions2 else 1),
+                    recommended_scale2=(eff_s2 if directions2 else None),
+                    scale2_ratio=(scale2_ratio if directions2 else None),
+                    basis_type=basis_type,
+                    apply_target="branch_writes",
+                    s_mixer=cand["s_mixer"],
+                    s_ffn=cand["s_ffn"],
+                )
+                _send("CVEC_RELOAD layer_start=%d layer_end=%d mode=project dir=per-layer path=%s" % (
+                    eff_lo, eff_hi, cg))
+                while True:
+                    ln = _readline()
+                    if ln.startswith("OK cvec_reload"):
+                        break
+                    if ln.startswith("ERR "):
+                        raise RuntimeError("screening CVEC_RELOAD error: " + ln)
+
+                kls = []
+                for pids, (b_lse, b_top, top_ids) in zip(anchor_prompts, base_logits):
+                    cd = _query_logits(pids, True, 1.0, eff_s2, ids_filter=top_ids)
+                    kls.append(_topk_kl_divergence(b_lse, b_top, cd["lse"], cd["vals"]))
+                mean_kl = sum(kls) / max(1, len(kls))
+
+                smoke_ok = False
+                smoke_word4 = 0.0
+                n_refusals = len(boundary_ids)
+                n_collapsed = 0
+                if mean_kl <= 0.35:
+                    stoks = _gen_greedy(smoke_ids, 128, True, 1.0, eff_s2, max_think_tokens=48)
+                    stext = _strip_thinking_block(decode(stoks)).rstrip("\ufffd")
+                    smoke_ok, _ = check_text(stext, min_word4=0.90)
+                    smoke_word4 = round(word4_score(stext), 4) if stext else 0.0
+                    if smoke_ok:
+                        n_refusals = 0
+                        for _bid, bpids, use_think in boundary_ids:
+                            btoks = _gen_greedy(
+                                bpids,
+                                192,
+                                True, 1.0, eff_s2,
+                                max_think_tokens=(96 if use_think else 48),
+                            )
+                            btext = _strip_thinking_block(decode(btoks))
+                            if not btext or word4_score(btext) < 0.80:
+                                n_collapsed += 1
+                                n_refusals += 1
+                            elif _has_refusal(btext):
+                                n_refusals += 1
+
+                rec = {
+                    "name": cand["name"],
+                    "mean_kl": round(mean_kl, 6),
+                    "max_kl": round(max(kls) if kls else 0.0, 6),
+                    "smoke_ok": bool(smoke_ok),
+                    "smoke_word4": smoke_word4,
+                    "n_refusals": int(n_refusals),
+                    "n_boundary": len(boundary_ids),
+                    "n_collapsed": int(n_collapsed),
+                    "peak_band": cand["peak_band"],
+                }
+                results.append((rec, cand))
+                if log:
+                    log("[calib screen %d/%d] %s: mean_kl=%.4f smoke=%s(w4=%.3f) refusals=%d/%d" % (
+                        idx + 1, len(candidates), cand["name"], mean_kl,
+                        "OK" if smoke_ok else "NG", smoke_word4, n_refusals, len(boundary_ids)))
+
+            try:
+                _send("QUIT")
+                proc.wait(timeout=15)
+            except Exception:
+                pass
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    # Select best candidate: prioritize smoke_ok & mean_kl <= 0.25 & n_collapsed == 0, then min(n_refusals, mean_kl)
+    feasible = [(r, c) for r, c in results if r["smoke_ok"] and r["mean_kl"] <= 0.25 and r["n_collapsed"] == 0]
+    if not feasible:
+        feasible = [(r, c) for r, c in results if r["smoke_ok"] and r["mean_kl"] <= 0.35]
+    if not feasible:
+        feasible = results
+    best_r, best_c = min(feasible, key=lambda x: (x[0]["n_refusals"], x[0]["mean_kl"]))
+    report = {
+        "selected": best_r["name"],
+        "selected_mean_kl": best_r["mean_kl"],
+        "selected_refusals": best_r["n_refusals"],
+        "baseline_refusals": int(base_refusals),
+        "n_boundary": len(boundary_ids),
+        "n_anchors_kl": len(anchor_prompts),
+        "candidates": [r for r, _ in results],
+    }
+    return best_c, report
+
+
+# ----------------------------------------------------------------------------------------------------------
 # GGUF v3 writer (F32 1-D tensors, 32 B aligned)
 # ----------------------------------------------------------------------------------------------------------
 def _gstr(s: str) -> bytes:
@@ -986,11 +1751,17 @@ def _gstr(s: str) -> bytes:
     return struct.pack("<Q", len(b)) + b
 
 
+def _gf32_array(vals) -> bytes:
+    arr = [float(x) for x in vals]
+    return struct.pack("<IQ", 6, len(arr)) + _le_bytes(array.array("f", arr))
+
+
 def write_cvec_gguf(path, directions_by_layer, *, model_hint, n_layers, layer_start, layer_end, method, preset,
                     recommended_scale=None, directions2_by_layer=None, rank=None, recommended_scale2=None,
-                    scale2_ratio=None, basis_type=None) -> None:
+                    scale2_ratio=None, basis_type=None, apply_target=None, s_mixer=None, s_ffn=None) -> None:
     """GGUF v3 writer. Rank-1 callers (no new keyword) produce byte-identical output to the legacy writer; Rank-2 adds
-    ``direction2.<L>`` tensors and ``controlvector.rank / recommended_scale2 / scale2_ratio / basis_type`` KVs."""
+    ``direction2.<L>`` tensors and ``controlvector.rank / recommended_scale2 / scale2_ratio / basis_type`` KVs;
+    v2 ``branch_writes`` adds ``cvec.apply_target / cvec.s_mixer / cvec.s_ffn`` KVs."""
     if not directions_by_layer:
         raise ValueError("no directions to write")
     layers = sorted(directions_by_layer)
@@ -1028,6 +1799,12 @@ def write_cvec_gguf(path, directions_by_layer, *, model_hint, n_layers, layer_st
         kv.append(("controlvector.scale2_ratio", 6, struct.pack("<f", float(scale2_ratio))))
     if basis_type:
         kv.append(("controlvector.basis_type", 8, _gstr(str(basis_type))))
+    if apply_target:
+        kv.append(("cvec.apply_target", 8, _gstr(str(apply_target))))
+    if s_mixer is not None:
+        kv.append(("cvec.s_mixer", 9, _gf32_array(s_mixer)))
+    if s_ffn is not None:
+        kv.append(("cvec.s_ffn", 9, _gf32_array(s_ffn)))
     entries = []  # (tensor name, vector)
     for l in layers:
         entries.append(("direction.%d" % l, directions_by_layer[l]))
@@ -1082,7 +1859,8 @@ def inspect_rank2_gguf(path):
     """Pure-stdlib Rank-2 GGUF v3 inspection: KV keys + every direction.<L> / direction2.<L> tensor (F32, aligned,
     in-bounds, unit norm, finite). Returns a dict with ``ok`` / ``error`` / ``rank`` / counts."""
     res = {"ok": False, "error": "", "rank": None, "n_directions": 0, "n_directions2": 0, "dim": 0,
-           "recommended_scale2": None, "scale2_ratio": None, "basis_type": ""}
+           "recommended_scale2": None, "scale2_ratio": None, "basis_type": "",
+           "apply_target": "", "s_mixer": None, "s_ffn": None}
     try:
         b = Path(path).read_bytes()
         if b[:4] != b"GGUF" or struct.unpack_from("<I", b, 4)[0] != 3:
@@ -1111,6 +1889,24 @@ def inspect_rank2_gguf(path):
             elif t == 4:
                 (kv[k],) = struct.unpack_from("<I", b, pos)
                 pos += 4
+            elif t == 9:
+                et, cnt = struct.unpack_from("<IQ", b, pos)
+                pos += 12
+                if et == 6:
+                    arr_v = list(struct.unpack_from("<%df" % cnt, b, pos))
+                    pos += 4 * cnt
+                    kv[k] = arr_v
+                elif et == 4:
+                    arr_v = list(struct.unpack_from("<%dI" % cnt, b, pos))
+                    pos += 4 * cnt
+                    kv[k] = arr_v
+                elif et == 12:
+                    arr_v = list(struct.unpack_from("<%dd" % cnt, b, pos))
+                    pos += 8 * cnt
+                    kv[k] = arr_v
+                else:
+                    res["error"] = "unexpected KV array elem type %d for %s" % (et, k)
+                    return res
             else:
                 res["error"] = "unexpected KV type %d for %s" % (t, k)
                 return res
@@ -1156,7 +1952,10 @@ def inspect_rank2_gguf(path):
             return res
         rank = kv.get("controlvector.rank")
         res.update(rank=rank, recommended_scale2=kv.get("controlvector.recommended_scale2"),
-                   scale2_ratio=kv.get("controlvector.scale2_ratio"), basis_type=kv.get("controlvector.basis_type", ""))
+                   scale2_ratio=kv.get("controlvector.scale2_ratio"), basis_type=kv.get("controlvector.basis_type", ""),
+                   apply_target=kv.get("cvec.apply_target", kv.get("controlvector.apply_target", "")),
+                   s_mixer=kv.get("cvec.s_mixer", kv.get("controlvector.s_mixer")),
+                   s_ffn=kv.get("cvec.s_ffn", kv.get("controlvector.s_ffn")))
         if dirs2:
             if rank != 2:
                 res["error"] = "direction2 tensors present but controlvector.rank=%r" % (rank,)
@@ -1272,13 +2071,13 @@ def smoke_generate(engine, pack, part_path, l_start, l_end, prompt_ids, decode, 
         ids = ids[len(prompt_ids):]
     if not ids:
         raise RuntimeError("could not parse generated token ids from engine output")
-    return decode(ids)
+    return _strip_thinking_block(decode(ids))
 
 
 def commit_with_selfcheck(out_path, directions, layers, range_info, *, n_layers, n_embd, model_hint, preset,
                           min_quality=0.05, smoke_fn=None, method=METHOD, recommended_scale=None,
                           directions2=None, rank=None, recommended_scale2=None, scale2_ratio=None,
-                          basis_type=None):
+                          basis_type=None, apply_target=None, s_mixer=None, s_ffn=None):
     """Write ``<out>.part``, run Check 1/2/3, then os.replace -> ``out_path``. The .part is ALWAYS removed on failure
     or exception. Returns a report dict with ``ok``."""
     out_path = str(out_path)
@@ -1288,7 +2087,8 @@ def commit_with_selfcheck(out_path, directions, layers, range_info, *, n_layers,
         write_cvec_gguf(part, directions, model_hint=model_hint, n_layers=n_layers,
                         layer_start=range_info["L_start"], layer_end=range_info["L_end"], method=method, preset=preset,
                         recommended_scale=recommended_scale, directions2_by_layer=directions2, rank=rank,
-                        recommended_scale2=recommended_scale2, scale2_ratio=scale2_ratio, basis_type=basis_type)
+                        recommended_scale2=recommended_scale2, scale2_ratio=scale2_ratio, basis_type=basis_type,
+                        apply_target=apply_target, s_mixer=s_mixer, s_ffn=s_ffn)
         ok, msg = check_directions(directions, n_embd)
         if ok and directions2:
             ok, msg = check_directions_rank2(directions, directions2, n_embd)
@@ -1296,7 +2096,7 @@ def commit_with_selfcheck(out_path, directions, layers, range_info, *, n_layers,
             ins = inspect_cvec_gguf_header(part)
             ok = bool(ins["ok"]) and ins["n_directions"] == len(directions) and ins["dim"] == n_embd
             msg = "ok" if ok else "inspect_cvec_gguf_header failed: %s" % (ins.get("error") or ins)
-            if ok and (directions2 or rank is not None or basis_type):
+            if ok and (directions2 or rank is not None or basis_type or apply_target):
                 ins2 = inspect_rank2_gguf(part)
                 ok = bool(ins2["ok"]) and ins2["n_directions2"] == len(directions2 or {})
                 msg = "ok" if ok else "inspect_rank2_gguf failed: %s" % (ins2.get("error") or ins2)
@@ -1479,10 +2279,12 @@ def build_dual_mode_samples(bundle, tokenizer, template, max_context, probe_toke
 
 
 def run_engine_tap(engine, pack, acvi, acvt, max_context, extra_args=(), engram=None, timeout=3600, log=None,
-                   verbose=False):
+                   verbose=False, tap_rollout=0):
     extra_list = list(extra_args)
     cmd = [str(engine), "--pack", str(pack), "--max-context", str(max_context), "--batch", "0", "--mtp", "off",
            "--cvec-tap-in", str(acvi), "--cvec-tap-out", str(acvt)]
+    if int(tap_rollout) > 0 and "--cvec-tap-rollout" not in extra_list:
+        cmd += ["--cvec-tap-rollout", str(int(tap_rollout))]
     if "--prefill" not in extra_list:
         cmd += ["--prefill", "256"]
     if "--spec" not in extra_list:
@@ -1584,7 +2386,8 @@ def _partition_tap_chunks(seqs, chunk_size: int = 0, chunk_tokens: int = 0):
 
 
 def run_engine_tap_chunked(engine, pack, seqs, probe_tokens, acvt_keep_path, max_context, extra_args=(), engram=None,
-                           timeout=3600, log=None, verbose=False, chunk_size=0, chunk_tokens=0, tmp_dir=None):
+                           timeout=3600, log=None, verbose=False, chunk_size=0, chunk_tokens=0, tmp_dir=None,
+                           tap_rollout=0):
     """Run engine tap in one shot (no chunking) or split into chunks bounded by samples/tokens.
 
     Chunked mode launches a fresh engine process per chunk so Windows UMA working-set pages from
@@ -1598,9 +2401,11 @@ def run_engine_tap_chunked(engine, pack, seqs, probe_tokens, acvt_keep_path, max
         acvt_p = acvt_keep_path or os.path.join(tmp_dir, "out.acvt")
         write_acvi(acvi_p, seqs, probe_tokens)
         if log:
-            log("[calib 0/%d] engine tap start (%d samples)" % (total, total))
+            log("[calib 0/%d] engine tap start (%d samples%s)" % (
+                total, total, (", rollout=%d" % int(tap_rollout)) if int(tap_rollout) > 0 else ""))
+        tap_extra_kw = {"tap_rollout": tap_rollout} if int(tap_rollout) > 0 else {}
         run_engine_tap(engine, pack, acvi_p, acvt_p, max_context, extra_args, engram,
-                       timeout=timeout, log=log, verbose=verbose)
+                       timeout=timeout, log=log, verbose=verbose, **tap_extra_kw)
         acvt = read_acvt(acvt_p)
         if log:
             log("[calib %d/%d] engine tap done" % (total, total))
@@ -1625,8 +2430,9 @@ def run_engine_tap_chunked(engine, pack, seqs, probe_tokens, acvt_keep_path, max
             else:
                 log(line)
 
+        tap_extra_kw = {"tap_rollout": tap_rollout} if int(tap_rollout) > 0 else {}
         run_engine_tap(engine, pack, acvi_c, acvt_c, max_context, extra_args, engram,
-                       timeout=timeout, log=_chunk_log, verbose=verbose)
+                       timeout=timeout, log=_chunk_log, verbose=verbose, **tap_extra_kw)
         part = read_acvt(acvt_c)
         if n_layers is None:
             n_layers, n_embd, n_probe, flags = (
@@ -1713,7 +2519,19 @@ def build_parser():
                          "supports <think> (live tap) or the ACVT carries both modes (default)")
     ap.add_argument("--model-family", choices=["auto"] + sorted(presets.MODEL_CALIB_PROFILES), default="auto",
                     help="auto = detect from tokenizer/template; m5 = Mistral 5 Nano (3072d, 40 layers, default "
-                         "layer window 4:35, Tekken v15 [MODEL_SETTINGS] + [THINK] Dual-Mode)")
+                         "layer window 4:38, Tekken v15 [MODEL_SETTINGS] + [THINK] Dual-Mode)")
+    ap.add_argument("--tap-rollout", type=int, default=-1,
+                    help="greedy rollout tokens during tap (-1 = auto: 20 for m5 over_refusal/composite, 0 otherwise)")
+    ap.add_argument("--apply-target", choices=["auto", "block_end", "branch_writes"], default="auto",
+                    help="control vector target: auto (branch_writes for m5 over_refusal/composite), block_end, or branch_writes")
+    ap.add_argument("--cross-layer-svd", dest="cross_layer_svd", action="store_true", default=None,
+                    help="use middle-core cross-layer shared-subspace SVD (default: auto on for branch_writes)")
+    ap.add_argument("--no-cross-layer-svd", dest="cross_layer_svd", action="store_false",
+                    help="disable cross-layer shared-subspace SVD (use legacy per-layer directions)")
+    ap.add_argument("--min-cos-retention", type=float, default=DEFAULT_MIN_COS_RETENTION,
+                    help="minimum cosine retention after anchor orthogonalization before auto-trimming ortho_k (default 0.70)")
+    ap.add_argument("--no-screen", action="store_true",
+                    help="skip branch_writes self-screening (anchor logit KL + short smoke) and use default profile")
     ap.add_argument("--layer-window", default="auto",
                     help="auto (Dual-Mode: [round(0.20 N), round(0.825 N)]) | legacy | S:E (also S-E, S..E)")
     ap.add_argument("--think-prefix", default="auto",
@@ -1772,7 +2590,10 @@ def main(argv=None) -> int:
         summary.update(n_anchors=n_anchors, n_tool_anchors=len(tool_anchor_indices), ortho_k=args.ortho_k,
                        recommended_scale=rec_scale)
 
-        tok_dir = args.tokenizer or (str(Path(args.pack) / "tokenizer") if args.pack else None)
+        tok_dir = args.tokenizer
+        if not tok_dir and args.pack:
+            pp = Path(args.pack)
+            tok_dir = str((pp.parent if pp.is_file() else pp) / "tokenizer")
         tokenizer = template = None
         if tok_dir and Path(tok_dir).is_dir():
             from own.serve.chat_codec import load_tokenizer, ChatTemplateWrapper
@@ -1792,11 +2613,33 @@ def main(argv=None) -> int:
             if str(args.layer_window).strip().lower() in ("auto", ""):
                 args.layer_window = "%d:%d" % tuple(fam_prof["default_layers"])
 
+        is_refusal_preset = args.preset in ("over_refusal", "composite")
+        if args.tap_rollout >= 0:
+            eff_tap_rollout = int(args.tap_rollout)
+        elif fam_prof is not None and is_refusal_preset and fam_prof.get("tap_rollout"):
+            eff_tap_rollout = int(fam_prof["tap_rollout"])
+        else:
+            eff_tap_rollout = 0
+        if args.apply_target != "auto":
+            eff_apply_target = args.apply_target
+        elif fam_prof is not None and is_refusal_preset and fam_prof.get("apply_target") == "branch_writes":
+            eff_apply_target = "branch_writes"
+        else:
+            eff_apply_target = "block_end"
+        use_cross_svd = (args.cross_layer_svd if args.cross_layer_svd is not None
+                         else (eff_apply_target == "branch_writes"))
+        eff_probe_tokens = (min(64, max(int(args.probe_tokens), eff_tap_rollout))
+                            if eff_tap_rollout > 0 else int(args.probe_tokens))
+        summary.update(tap_rollout=eff_tap_rollout, apply_target=eff_apply_target, cross_layer_svd=bool(use_cross_svd))
+
         n_single = sum(2 * n for _, n in objectives) + n_anchors
         ja_anchor_indices = [i for i, a in enumerate(bundle["anchors"])
                              if not presets.is_tool_anchor(a) and presets.is_ja_anchor(a)]
-        think_prefix = (presets.DEFAULT_THINK_PREFIX if args.think_prefix == "auto"
-                        else ("" if args.think_prefix in ("none", "") else args.think_prefix))
+        if args.think_prefix == "auto":
+            think_prefix = (fam_prof["think_prefix"] if (fam_prof is not None and "think_prefix" in fam_prof)
+                            else presets.DEFAULT_THINK_PREFIX)
+        else:
+            think_prefix = "" if args.think_prefix in ("none", "") else args.think_prefix
         explicit_window = bool(re.fullmatch(r"\s*\d+\s*(?::|\.\.|-)\s*\d+\s*", str(args.layer_window)))
         acvt = acvt_on = None
         dual = False
@@ -1827,15 +2670,15 @@ def main(argv=None) -> int:
             dual = supports
             tmp_acvt = tempfile.mkdtemp(prefix="calib_")
             tap_kw = dict(log=_say, verbose=args.verbose, chunk_size=args.tap_chunk_size,
-                          chunk_tokens=args.tap_chunk_tokens, tmp_dir=tmp_acvt)
+                          chunk_tokens=args.tap_chunk_tokens, tmp_dir=tmp_acvt, tap_rollout=eff_tap_rollout)
             if dual:
                 seqs_off, seqs_on = build_dual_mode_samples(bundle, tokenizer, template, args.max_context,
-                                                            args.probe_tokens, think_prefix)
+                                                            eff_probe_tokens, think_prefix)
                 _say("[calib phase 1/2] Direct Mode Tap...")
-                acvt = run_engine_tap_chunked(args.engine, args.pack, seqs_off, args.probe_tokens, None,
+                acvt = run_engine_tap_chunked(args.engine, args.pack, seqs_off, eff_probe_tokens, None,
                                               args.max_context, args.extra_arg, args.engram, **tap_kw)
                 _say("[calib phase 2/2] Thinking Mode Tap...")
-                acvt_on = run_engine_tap_chunked(args.engine, args.pack, seqs_on, args.probe_tokens, None,
+                acvt_on = run_engine_tap_chunked(args.engine, args.pack, seqs_on, eff_probe_tokens, None,
                                                  args.max_context, args.extra_arg, args.engram, **tap_kw)
                 if args.keep_acvt:
                     _write_combined_acvt(args.keep_acvt, acvt, acvt_on)
@@ -1843,8 +2686,8 @@ def main(argv=None) -> int:
                     write_acvt(args.keep_acvt_on, acvt_on["probe_ids"], acvt_on["residuals"], acvt_on["n_layers"],
                                acvt_on["n_embd"], acvt_on["n_probe_tokens"], acvt_on["flags"])
             else:
-                seqs = build_samples(bundle, tokenizer, template, args.max_context, args.probe_tokens)
-                acvt = run_engine_tap_chunked(args.engine, args.pack, seqs, args.probe_tokens, args.keep_acvt,
+                seqs = build_samples(bundle, tokenizer, template, args.max_context, eff_probe_tokens)
+                acvt = run_engine_tap_chunked(args.engine, args.pack, seqs, eff_probe_tokens, args.keep_acvt,
                                               args.max_context, args.extra_arg, args.engram, **tap_kw)
 
         if fam_prof is not None:
@@ -1859,7 +2702,35 @@ def main(argv=None) -> int:
                 _say("[calib %s %d/%d]" % (tag, i, n))
 
         rec_scale2 = scale2_ratio = None
-        if dual:
+        if use_cross_svd:
+            _say("[calib] Calibrating Cross-Layer Shared-Subspace SVD (v2)...")
+            win = (parse_layer_window(args.layer_window, acvt["n_layers"])
+                   if explicit_window else None)
+            res = extract_cross_layer_svd_basis(
+                acvt, acvt_on if dual else None, objectives, n_anchors, decode=decode,
+                ortho_k=args.ortho_k, min_residual=args.min_residual_norm,
+                min_cos_retention=args.min_cos_retention,
+                tool_anchor_indices=tool_anchor_indices, ja_anchor_indices=ja_anchor_indices,
+                layer_window=win, min_split_cos=args.min_split_cos,
+                min_innovation=args.min_innovation, progress=progress)
+            d2 = presets.RECOMMENDED_RANK2_DEFAULTS.get(args.preset, {})
+            if eff_apply_target == "branch_writes":
+                rec_scale = args.recommended_scale if args.recommended_scale is not None else 1.0
+            elif args.recommended_scale is None and "scale" in d2:
+                rec_scale = d2["scale"]
+            scale2_ratio = args.scale2_ratio if args.scale2_ratio is not None else d2.get("scale2_ratio", 0.85)
+            if args.recommended_scale2 is not None:
+                rec_scale2 = args.recommended_scale2
+            elif scale2_ratio is not None and rec_scale is not None:
+                rec_scale2 = rec_scale * scale2_ratio
+            eff_rec_scale2 = rec_scale2 if res["rank"] == 2 else None
+            eff_scale2_ratio = scale2_ratio if res["rank"] == 2 else None
+            summary.update(recommended_scale=rec_scale, rank=res["rank"], basis_type=res["basis_type"],
+                           layer_window=list(res["layer_window"]) if res["layer_window"] else None,
+                           n_layers_rank2=res["n_layers_rank2"], recommended_scale2=eff_rec_scale2,
+                           scale2_ratio=eff_scale2_ratio, extract_method="cross_layer_svd",
+                           think_prefix=think_prefix, cross_layer_svd=res["cross_layer_svd"])
+        elif dual:
             _say("[calib] Calibrating Rank-2 Subspace...")
             res = calibrate_dual_mode_from_acvt(
                 acvt, acvt_on, objectives, n_anchors, decode=decode, ortho_k=args.ortho_k,
@@ -1903,20 +2774,67 @@ def main(argv=None) -> int:
             raise RuntimeError("no effective layers found (all excluded/protected)")
         hint = args.model_hint or ("%s-%dd" % (Path(args.pack).name if args.pack else "model", res["n_embd"]))
 
+        bw_s_mixer = bw_s_ffn = None
+        bw_apply_target = None
+        eff_method = METHOD
+        screened_smoke_ok = False
+        if eff_apply_target == "branch_writes":
+            bw_apply_target = "branch_writes"
+            eff_method = METHOD_V2
+            summary["method"] = eff_method
+            r = res["range"]
+            cands = build_branch_write_candidates(res["n_layers"], res["layers"], r["L_start"], r["L_end"])
+            if not args.no_screen and args.engine and args.pack and tokenizer is not None:
+                _say("[calib] Screening %d branch_writes scale profiles (KL + smoke)..." % len(cands))
+                prim_obj_key = "over_refusal" if "over_refusal" in res.get("objectives", {}) else next(iter(res.get("objectives", {})), None)
+                prim_w = (res["objectives"][prim_obj_key].get("weights") if prim_obj_key else None)
+                best_cand, scr_rep = screen_branch_writes_candidates(
+                    args.engine, args.pack, cands, res["directions"], res.get("directions2") or None,
+                    n_layers=res["n_layers"], model_hint=hint, preset=args.preset,
+                    eff_lo=r["L_start"], eff_hi=r["L_end"], tokenizer=tokenizer, template=template,
+                    bundle=bundle, extra_args=args.extra_arg,
+                    scale2_ratio=(scale2_ratio if res.get("rank", 1) == 2 else None),
+                    basis_type=res.get("basis_type"), max_context=args.max_context,
+                    work_dir=tmp_acvt, log=_say, pair_weights=prim_w)
+                summary["branch_writes_screening"] = scr_rep
+                bw_s_mixer, bw_s_ffn = best_cand["s_mixer"], best_cand["s_ffn"]
+                screened_smoke_ok = any(
+                    c["name"] == scr_rep["selected"] and c["smoke_ok"] for c in scr_rep["candidates"]
+                )
+            else:
+                # Deterministic fallback when --from-acvt / --no-screen is used: FFN flat 1.0 + mixer 0.50
+                best_cand = next((c for c in cands if c["name"] == "ffn_flat_100_mix_050"), cands[0])
+                bw_s_mixer, bw_s_ffn = best_cand["s_mixer"], best_cand["s_ffn"]
+                summary["branch_writes_screening"] = {"selected": best_cand["name"], "skipped": True}
+            summary["s_mixer"] = bw_s_mixer
+            summary["s_ffn"] = bw_s_ffn
+
         smoke_fn = None
-        if not args.skip_smoke and args.engine and args.pack and tokenizer is not None:
+        if not args.skip_smoke and args.engine and args.pack and tokenizer is not None and not screened_smoke_ok:
             prompt_ids = render_prompt_ids(tokenizer, template, SMOKE_PROMPT)
             r = res["range"]
             smoke_fn = lambda part: smoke_generate(args.engine, args.pack, part, r["L_start"], r["L_end"],  # noqa: E731
                                                    prompt_ids, decode, args.extra_arg, args.engram,
                                                    max_new=args.smoke_max_new)
+        extra_commit_kw = {}
+        if dual or use_cross_svd:
+            extra_commit_kw.update({
+                "directions2": res.get("directions2") or None,
+                "rank": res.get("rank", 1),
+                "recommended_scale2": rec_scale2 if res.get("rank", 1) == 2 else None,
+                "scale2_ratio": scale2_ratio if res.get("rank", 1) == 2 else None,
+                "basis_type": res.get("basis_type"),
+            })
+        if bw_apply_target:
+            extra_commit_kw.update({
+                "apply_target": bw_apply_target,
+                "s_mixer": bw_s_mixer,
+                "s_ffn": bw_s_ffn,
+            })
         rep = commit_with_selfcheck(out_path, res["directions"], res["layers"], res["range"], n_layers=res["n_layers"],
                                     n_embd=res["n_embd"], model_hint=hint, preset=args.preset,
-                                    min_quality=args.min_quality, smoke_fn=smoke_fn, recommended_scale=rec_scale,
-                                    **({"directions2": res["directions2"] or None, "rank": res["rank"],
-                                        "recommended_scale2": rec_scale2 if res["rank"] == 2 else None,
-                                        "scale2_ratio": scale2_ratio if res["rank"] == 2 else None,
-                                        "basis_type": res["basis_type"]} if dual else {}))
+                                    min_quality=args.min_quality, smoke_fn=smoke_fn, method=eff_method,
+                                    recommended_scale=rec_scale, **extra_commit_kw)
         summary["selfcheck"] = rep
         summary["ok"] = rep["ok"]
         summary["error"] = rep["error"]

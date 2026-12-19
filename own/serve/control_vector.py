@@ -26,7 +26,7 @@ CVEC_FAMILIES = {
     "qwen38-2560d": {"dim": 2560, "n_layers": 48, "layers": (4, 44)},
     "qwen4-2048d": {"dim": 2048, "n_layers": 40, "layers": (4, 36)},
     "deepseek41-5120d": {"dim": 5120, "n_layers": 40, "layers": (4, 36)},
-    "m5-3072d": {"dim": 3072, "n_layers": 40, "layers": (4, 35)},
+    "m5-3072d": {"dim": 3072, "n_layers": 40, "layers": (4, 38)},
 }
 
 # Short family aliases -> CVEC_FAMILIES keys.
@@ -205,6 +205,7 @@ def inspect_cvec_gguf_header(path) -> dict:
         "recommended_scale2": None,
         "scale2_ratio": None,
         "basis_type": "",
+        "apply_target": "",
     }
     try:
         p = Path(path)
@@ -327,6 +328,8 @@ def inspect_cvec_gguf_header(path) -> dict:
                         res["recommended_scale2" if key.endswith("scale2") else "scale2_ratio"] = round(float(val), 6)
                 elif key == "controlvector.basis_type" and vtype == 8:
                     res["basis_type"] = rd_str()
+                elif key in ("cvec.apply_target", "controlvector.apply_target") and vtype == 8:
+                    res["apply_target"] = rd_str()
                 else:
                     skip_val(vtype, 0)
 

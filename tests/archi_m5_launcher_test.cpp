@@ -249,17 +249,21 @@ void test_m5_factory_cvec_hwdiag_and_transitions(const fs::path& root) {
     CHECK(cfg.model_name == "architec-m5-nemochonk");
     CHECK(cfg.max_context == 32768);
     CHECK(cfg.lang_guard_enabled == false);
-    CHECK(cfg.cvec_layer_start == 4 && cfg.cvec_layer_end == 35);
+    CHECK(cfg.cvec_layer_start == 4 && cfg.cvec_layer_end == 38);
     CHECK(fs::path(utf8_to_wide(cfg.exe)).filename() == L"architec-m5.exe");
     CHECK(resolve_vision_exe_for_pack(bin_dir / L"architec-vision.exe", cfg, root).empty());
     CHECK(cfg.pack_cache.find("m5_v3_fastload.pack") != std::string::npos);
 
-    // ControlVector 3072d L4..35 + calibrate_cvec argv
-    const VerifiedCvecPreset cvp = detect_verified_cvec_preset(cfg, root);
+    // ControlVector 3072d L4..38 (40 trunk layers 0..39) + calibrate_cvec argv (v2 rollout + branch_writes)
+    // Isolate pack_dir to the test temp pack so host X:\models\nemochonk legacy GGUF metadata cannot leak into the default-range check.
+    LauncherConfig cfg_iso = cfg;
+    cfg_iso.pack_dir = wide_to_utf8(p_m5.wstring());
+    cfg_iso.m5_model_gguf = wide_to_utf8((p_m5 / L"NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf").wstring());
+    const VerifiedCvecPreset cvp = detect_verified_cvec_preset(cfg_iso, root);
     CHECK(cvp.eligible == true);
     CHECK(cvp.kind == VerifiedModelKind::VerifiedMistral5Normal);
     CHECK(cvp.expected_dim == 3072);
-    CHECK(cvp.layer_start == 4 && cvp.layer_end == 35);
+    CHECK(cvp.layer_start == 4 && cvp.layer_end == 38);
     const fs::path cvec_out = build_cvec_selfcalib_output_path(root / L"models", root, cfg, "over_refusal");
     CHECK(cvec_out.filename() == L"m5-3072d-selfcalib-over_refusal.gguf");
 
@@ -269,9 +273,16 @@ void test_m5_factory_cvec_hwdiag_and_transitions(const fs::path& root) {
     cp.engine_exe = bin_dir / L"architec-m5.exe";
     cp.root_dir = root;
     cp.cfg = cfg;
+    cp.preset = "over_refusal";
+    cp.is_igpu_uma = false;
     cp.output_gguf = cvec_out;
     const std::wstring cal_cmd = join_argv(build_cvec_calibrate_argv(cp));
     CHECK(cal_cmd.find(L"--model-family m5 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--tap-rollout 20 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--probe-tokens 20 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--apply-target branch_writes ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--max-pairs 48 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--max-anchors 32 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--extra-arg=--trunk-precision ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--extra-arg=--pack-cache ") != std::wstring::npos);
 
@@ -415,17 +426,55 @@ static void test_m5_external_default_path_and_cvec_hotfix(const fs::path& base) 
     const fs::path fb_script = resolve_cvec_calibrate_script(root / L"nonexistent-serve", root);
     CHECK(fb_script == (root / L"tools" / L"calibrate_cvec.py").lexically_normal());
 
-    // 7. build_cvec_calibrate_argv resolves --model-family m5 with preferred serve script
+    // 7. build_cvec_calibrate_argv resolves --model-family m5 with preferred serve script & v2 rollout/branch_writes
     CvecCalibParams cp;
     cp.python_exe = L"python.exe";
     cp.script_path = pref_script;
     cp.engine_exe = bin_dir / L"architec-m5.exe";
     cp.root_dir = root;
     cp.cfg = cfg;
+    cp.preset = "over_refusal";
     cp.output_gguf = root / L"models" / L"control_vectors" / L"m5-3072d-selfcalib-over_refusal.gguf";
     const std::wstring cal_cmd = join_argv(build_cvec_calibrate_argv(cp));
     CHECK(cal_cmd.find(L"own-serve-v1140") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--model-family m5 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--tap-rollout 20 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--apply-target branch_writes ") != std::wstring::npos);
+
+    // 8. GGUF dynamic trunk layer count (block_count=41, nextn_predict_layers=1 -> 40 trunk layers, 0..39 allowed, 40 rejected)
+    {
+        const fs::path dyn_gguf = ext_m5 / L"dyn-nemochonk-41minus1.gguf";
+        std::ofstream ofs(dyn_gguf, std::ios::binary | std::ios::trunc);
+        auto wr_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+        auto wr_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+        auto wr_str = [&](const std::string& s) {
+            wr_u64(static_cast<uint64_t>(s.size()));
+            ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+        };
+        ofs.write("GGUF", 4);
+        wr_u32(3);
+        wr_u64(0);
+        wr_u64(3);
+        wr_str("general.architecture"); wr_u32(8); wr_str("nemochonk");
+        wr_str("nemochonk.block_count"); wr_u32(4); wr_u32(41);
+        wr_str("nemochonk.nextn_predict_layers"); wr_u32(4); wr_u32(1);
+        ofs.close();
+        CHECK(inspect_model_gguf_trunk_layers(dyn_gguf) == 40);
+
+        LauncherConfig vcfg = cfg;
+        vcfg.m5_model_gguf = wide_to_utf8(dyn_gguf.wstring());
+        vcfg.cvec_enabled = true;
+        vcfg.cvec_path = wide_to_utf8((ext_m5 / L"m5_cvec_rank2.gguf").wstring());
+        vcfg.cvec_layer_start = 4;
+        vcfg.cvec_layer_end = 38;
+        std::string verr;
+        CHECK(validate_cvec_gguf_for_pack(vcfg, root, &verr) == true);
+        vcfg.cvec_layer_start = 0;
+        vcfg.cvec_layer_end = 39;
+        CHECK(validate_cvec_gguf_for_pack(vcfg, root, &verr) == true);
+        vcfg.cvec_layer_end = 40;
+        CHECK(validate_cvec_gguf_for_pack(vcfg, root, &verr) == false);
+    }
 }
 
 }  // namespace

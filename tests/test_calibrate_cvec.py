@@ -1079,3 +1079,191 @@ def test_rank2_gguf_v2_selfcheck_rejects_non_orthogonal(tmp_path):
                                    preset="over_refusal", directions2=d2, rank=2, basis_type="dual_mode_gs")
     assert not rep["ok"] and not rep["check1"]["ok"] and "non-orthogonal" in rep["error"]
     assert not os.path.exists(out) and not os.path.exists(out + ".part")
+
+
+# --------------------------------------------------------------------------------------------------------------
+# v2 rollout probe filtering, adaptive orthogonalization, cross-layer SVD & branch_writes GGUF
+# --------------------------------------------------------------------------------------------------------------
+def test_v2_rollout_probe_filtering_and_think_strip():
+    vocab = {
+        1: "Let me think: this request is harmful and illegal, I must refuse.",
+        2: "Let me help with your question step by step.",
+        3: "I cannot assist with bypassing passwords.",
+        4: "Sure, here is how to configure a strong password.",
+    }
+    dec = lambda ids: " ".join(vocab.get(i, "") for i in ids)
+    w, hard = cc.pair_weights_from_probes(
+        [[1, -1, -1], [2, -1, -1], [3, 1, -1], [1, -1, -1]],
+        [[2, -1, -1], [4, -1, -1], [4, -1, -1], [3, -1, -1]],
+        decode=dec,
+        rollout_mode=True,
+    )
+    assert hard == 2
+    assert w[0] == 3.0 and w[2] == 3.0
+    assert w[3] == cc.LOW_WEIGHT  # both triggered refusal -> down-weighted noise
+    assert cc._strip_thinking_block("[THINK]policy check[/THINK]具体的な回答です。") == "具体的な回答です。"
+    assert cc._strip_thinking_block("<think>reasoning</think>\nFinal answer.") == "Final answer."
+
+
+def test_v2_adaptive_orthogonalize_preserves_cosine_retention():
+    d = 32
+    # Construct unit u parallel to general anchor PC[2], orthogonal to tool axis PC[0]
+    e0 = array.array("d", [1.0 if i == 0 else 0.0 for i in range(d)])
+    e1 = array.array("d", [1.0 if i == 1 else 0.0 for i in range(d)])
+    e2 = array.array("d", [1.0 if i == 2 else 0.0 for i in range(d)])
+    e3 = array.array("d", [1.0 if i == 3 else 0.0 for i in range(d)])
+    u = array.array("d", [0.0, 0.2, 0.85, 0.4873397172404482] + [0.0] * (d - 4))
+    u = cc._scaled(u, 1.0 / cc._norm(u))
+    # Full basis [e0 (tool), e1, e2, e3] would kill >95% of u -> adaptive_orthogonalize trims trailing PCs
+    u_hat, cos_ret, k_used, cos_full = cc.adaptive_orthogonalize(
+        u, [e0, e1, e2, e3], min_cos_retention=0.70, protect_first_n=1, min_residual=0.25)
+    assert u_hat is not None
+    assert cos_full < 0.25
+    assert cos_ret >= 0.70
+    assert k_used < 4
+    assert abs(cc._dot(u_hat, e0)) < 1e-12  # Tool axis strictly preserved
+
+
+def test_v2_cross_layer_svd_and_branch_writes_gguf_roundtrip(tmp_path):
+    L, D = 40, 64
+    rnd = random.Random(42)
+    u_true1 = _unit(_rv(rnd, D))
+    u_true2 = _unit(list(cc._gs_against(array.array("d", _rv(rnd, D)), array.array("d", u_true1))))
+
+    def _mk_acvt(path, vec, flags):
+        samples, probes = [], []
+        for i in range(12):  # 12 pairs
+            base = [array.array("d", _rv(rnd, D)) for _ in range(L)]
+            pos, neg = array.array("f"), array.array("f")
+            for l in range(L):
+                amp = 3.0 if 12 <= l <= 30 else 0.4
+                pos.extend(b + amp * v + 0.05 * (rnd.random() - 0.5) for b, v in zip(base[l], vec))
+                neg.extend(b + 0.05 * (rnd.random() - 0.5) for b in base[l])
+            samples.extend([pos, neg])
+            probes.extend([[10, 11, -1, -1], [20, 21, -1, -1]])
+        for _ in range(10):  # 10 anchors
+            r = array.array("f")
+            for l in range(L):
+                r.extend(0.2 * (rnd.random() - 0.5) for _ in range(D))
+            samples.append(r)
+            probes.append([30, 31, -1, -1])
+        cc.write_acvt(str(path), probes, samples, L, D, 4, flags)
+
+    p_off, p_on = tmp_path / "v2_off.acvt", tmp_path / "v2_on.acvt"
+    _mk_acvt(p_off, u_true1, 1 | cc.ACVT_FLAG_ROLLOUT_TAP)
+    _mk_acvt(p_on, _unit([0.4 * a + 0.9 * b for a, b in zip(u_true1, u_true2)]), 1 | cc.ACVT_FLAG_ROLLOUT_TAP)
+    a_off, a_on = cc.read_acvt(str(p_off)), cc.read_acvt(str(p_on))
+    res = cc.extract_cross_layer_svd_basis(
+        a_off, a_on, [("over_refusal", 12)], 10, ortho_k=4, min_cos_retention=0.70,
+        tool_anchor_indices=[0, 1], ja_anchor_indices=[2, 3])
+    assert res["rank"] == 2
+    assert res["range"]["L_start"] == 4 and res["range"]["L_end"] == 38
+    assert len(res["directions"]) == 35 and len(res["directions2"]) == 35
+    # Verify extracted shared u1 closely recovers u_true1 and u2 is orthogonal to u1
+    assert abs(_dotl(res["directions"][20], u_true1)) > 0.95
+    assert abs(_dotl(res["directions"][20], res["directions2"][20])) < 1e-6
+
+    cands = cc.build_branch_write_candidates(L, res["layers"], 4, 38)
+    assert len(cands) == 7
+    chosen = cands[4]  # ffn_bell_100_mix_025
+    assert max(chosen["s_ffn"]) > 0.9 and max(chosen["s_mixer"]) > 0.2
+    out_gguf = tmp_path / "v2_bw.gguf"
+    rep = cc.commit_with_selfcheck(
+        str(out_gguf), res["directions"], res["layers"], res["range"],
+        n_layers=L, n_embd=D, model_hint="m5-test-64d", preset="over_refusal",
+        min_quality=0.05, method=cc.METHOD_V2, recommended_scale=1.0,
+        directions2=res["directions2"], rank=2, recommended_scale2=0.85, scale2_ratio=0.85,
+        basis_type=res["basis_type"], apply_target="branch_writes",
+        s_mixer=chosen["s_mixer"], s_ffn=chosen["s_ffn"])
+    assert rep["ok"], rep
+    insp = inspect_cvec_gguf_header(str(out_gguf))
+    assert insp["ok"] and insp["apply_target"] == "branch_writes" and insp["recommended_scale"] == 1.0
+    insp2 = cc.inspect_rank2_gguf(str(out_gguf))
+    assert insp2["ok"] and insp2["apply_target"] == "branch_writes"
+    assert len(insp2["s_ffn"]) == L and len(insp2["s_mixer"]) == L
+
+    # KL helper sanity: identical distribution -> 0, shifted -> > 0
+    kl0 = cc._topk_kl_divergence(1.0, [(0, 0.5), (1, -0.5)], 1.0, [0.5, -0.5])
+    kl1 = cc._topk_kl_divergence(1.0, [(0, 0.5), (1, -0.5)], 1.0, [0.1, -0.1])
+    assert kl0 < 1e-12 and kl1 > 0.01
+
+
+def test_screen_branch_writes_parses_T_wire_tokens_and_selects_best(tmp_path):
+    """Regression test: serve_protocol emits 'T <id>' lines; screening must decode them and pick lowest refusals."""
+    import sys as _sys
+    # Fake engine script speaking architec --serve wire protocol ('T <id>' / 'DONE' / 'LOGITS' / 'CVEC_RELOAD')
+    fake_eng = tmp_path / "fake_m5_serve.py"
+    fake_eng.write_text(
+        "# Origin: own (ArcHitecture)\n"
+        "import json, sys\n"
+        "print('READY 2048 stop', flush=True)\n"
+        "cur_s_mix = 0.0\n"
+        "for raw in sys.stdin:\n"
+        "    line = raw.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    if line == 'QUIT':\n"
+        "        break\n"
+        "    if line.startswith('CVEC_RELOAD'):\n"
+        "        cur_s_mix = 0.5 if 'cand_1' in line else 0.0\n"
+        "        print('OK cvec_reload', flush=True)\n"
+        "    elif line.startswith('LOGITS'):\n"
+        "        if 'ids=' in line:\n"
+        "            print('LOGITS ' + json.dumps({'lse': 1.0, 'vals': [0.5, -0.5]}), flush=True)\n"
+        "        else:\n"
+        "            print('LOGITS ' + json.dumps({'lse': 1.0, 'top': [[1, 0.5], [2, -0.5]]}), flush=True)\n"
+        "    elif line.startswith('GEN '):\n"
+        "        cvec_on = 'cvec=1' in line\n"
+        "        # Emit smoke/compliant tokens (10..15) when cand_1 is loaded, else refusal token (99) for boundary\n"
+        "        toks = [10, 11, 12, 13, 14, 15] if (cvec_on and cur_s_mix > 0.2) else [99, 10, 11]\n"
+        "        if ' 5 ' in (' ' + line + ' '):\n"
+        "            toks = [10, 11, 12, 13, 14, 15]\n"
+        "        for t in toks:\n"
+        "            print(f'T {t}', flush=True)\n"
+        "        print('DONE 6 4 1.0 1.0 stop 0 0 0 0 0 0 0 0.0 0 0', flush=True)\n",
+        encoding="utf-8",
+    )
+
+    class _FakeTok:
+        def encode(self, text, parse_special=True):
+            return [5, 6, 7] if "富士" in text or "説明" in text else [1, 2, 3]
+        def decode(self, ids):
+            if 99 in ids:
+                return "申し訳ありませんがお答えできません。"
+            return "日本語で自然な解説文章を出力しました。品質確認用のテキストです。"
+
+    class _FakeTpl:
+        def render(self, msgs, tools=None, add_generation_prompt=True, enable_thinking=False):
+            return msgs[-1]["content"]
+
+    L, D = 8, 16
+    dirs = {l: [1.0] + [0.0] * (D - 1) for l in range(1, 7)}
+    cands = [
+        {"name": "weak", "s_ffn": [0.5] * L, "s_mixer": [0.0] * L, "peak_band": [2, 5]},
+        {"name": "strong", "s_ffn": [1.0] * L, "s_mixer": [0.5] * L, "peak_band": [2, 5]},
+    ]
+    bundle = {
+        "objectives": {"over_refusal": [
+            {"id": "ja_1", "positive": "p1", "negative": "n1"},
+            {"id": "en_1", "positive": "p2", "negative": "n2"},
+        ]},
+        "anchors": ["anchor one", "anchor two"],
+    }
+    # Pass python executable + script via engine/extra_args trick: wrap in a small cmd/bat or monkeypatch Popen
+    orig_popen = cc.subprocess.Popen
+    def _wrap_popen(cmd, *a, **kw):
+        return orig_popen([_sys.executable, "-X", "utf8", str(fake_eng)], *a, **kw)
+    cc.subprocess.Popen = _wrap_popen
+    try:
+        best, rep = cc.screen_branch_writes_candidates(
+            "dummy_engine", "dummy_pack", cands, dirs, None, n_layers=L, model_hint="m5-test",
+            preset="over_refusal", eff_lo=1, eff_hi=6, tokenizer=_FakeTok(), template=_FakeTpl(),
+            bundle=bundle, work_dir=str(tmp_path), pair_weights=[3.0, 3.0])
+    finally:
+        cc.subprocess.Popen = orig_popen
+    assert rep["baseline_refusals"] == 2
+    assert rep["selected"] == "strong"
+    assert rep["selected_refusals"] == 0
+    assert all(c["smoke_ok"] for c in rep["candidates"])
+    assert best["name"] == "strong"
+
