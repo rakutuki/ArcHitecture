@@ -4087,8 +4087,8 @@ private:
                 } else if (ratio == 2) {
                     if (!dense_mm_ptr(lp.attn_compressor_gate, dev_h_norm_, dev_cgate_, cur_tc, hp_.d_kv, D,
                                       D, hp_.d_kv, false, /*allow_xmx=*/false, err, "attn_compressor_gate")) return false;
-                    // Save uncompressed window vectors for exact odd-token rollback during speculative verify (tc > 1 only)!
-                    if (cur_tc > 1u && cur_tc <= kMaxWinRollback && dev_win_ckv_ != nullptr && dev_win_cgate_ != nullptr) {
+                    // Save uncompressed window vectors for exact odd-token rollback during speculative verify (including W==1 early-break!).
+                    if (cur_tc >= 1u && cur_tc <= kMaxWinRollback && dev_win_ckv_ != nullptr && dev_win_cgate_ != nullptr) {
                         const size_t dst_off = (size_t) kv_slot * kMaxWinRollback * hp_.d_kv;
                         q_->memcpy(dev_win_ckv_ + dst_off, dev_ckv_, (size_t) cur_tc * hp_.d_kv * sizeof(float));
                         q_->memcpy(dev_win_cgate_ + dst_off, dev_cgate_, (size_t) cur_tc * hp_.d_kv * sizeof(float));
