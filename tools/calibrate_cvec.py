@@ -1924,7 +1924,7 @@ def extract_per_block_qr_v4(acvt_off, acvt_on, objectives, n_anchors, *, decode=
         rec = {
             "layer": l, "u": None, "u2": None, "u3": None, "u4": None, "u5": None, "u6": None,
             "rank2": False, "rho": 0.0, "F": 0.0, "F_cv": 0.0, "Q": 0.0, "Q_cv": 0.0,
-            "residual_norm": 0.0, "valid": False, "boundary_excluded": not in_win,
+            "residual_norm": 0.0, "valid": False, "protected_excluded": False, "boundary_excluded": not in_win,
             "split_cos_u1": None, "split_cos_w2": None, "gamma": None, "innovation": None,
             "raw_refusal_mode_cosine": None,
         }

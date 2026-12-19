@@ -1479,6 +1479,8 @@ def test_v4_per_block_qr_pass2_and_rank6_roundtrip(tmp_path):
     )
     assert res["rank"] >= 3
     assert res["range"]["L_start"] == 8 and res["range"]["L_end"] == 36
+    ltab = cc._layer_table(res["layers"])
+    assert len(ltab) == L and ltab[0]["boundary_excluded"] is True and ltab[20]["protected_excluded"] is False
     # Verify per-block orthonormality across axes in surgical window
     dir_maps = [res["directions"], res["directions2"], res["directions3"], res["directions4"], res["directions5"]]
     for l in (8, 20, 36):
