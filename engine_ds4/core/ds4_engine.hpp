@@ -377,7 +377,8 @@ struct Ds4EngineConfig {
     int cpu_threads = 0;              // 0 = auto (hardware_concurrency / 2, capped at 16)
     bool cpu_single_ccd = false;      // Phase XT-8A: pin L2 CPU pool to single CCD (<= 8 physical cores on 9950X3D)
     bool enable_dspark_graph = true;  // Phase XT-8A: single SYCL command_graph for DSpark 3-layer backbone
-    bool enable_ds4_graph = true;     // Phase XT-8A: per-layer Dense Trunk Sub-Graph + Pinned USM Doorbell
+    bool enable_ds4_graph = true;     // Phase XT-8A: bounded 32-layer (max 64) Dense Trunk Sub-Graph (tc=5,6 steady)
+    bool enable_ds4_doorbell = true;  // Phase XT-8A: Pinned USM GPU->CPU Doorbell + fused [Q_a; KV] (independent of Sub-Graph)
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
     double l2_gpu_split_ratio = 0.45; // Phase DS-3.6: deterministic top-ranked L2 fraction offloaded to B70 GPU (0-ULP lossless!)
     bool enable_xmx_prefill = true;   // Use row-scaled FP16 XMX joint_matrix for T >= 16 prefill GEMMs
@@ -489,6 +490,7 @@ struct Ds4BenchDecodeResult {
     bool ds4_graph_active = false;
     bool doorbell_active = false;
     bool cpu_single_ccd = false;
+    uint32_t trunk_graph_count = 0;
     uint64_t dma_h2d_banks = 0;
     uint64_t dma_h2d_bytes = 0;
     uint64_t dma_h2d_overlapped_banks = 0;
@@ -772,7 +774,7 @@ public:
                          arena_.l3_reader().integrity_report().mirror_healthy ? 1 : 0,
                          dspark_.graph_active() ? 1 : 0,
                          (cfg_.enable_ds4_graph && ds4_graph_ok_ && doorbell_ok_) ? 1 : 0,
-                         doorbell_ok_ ? 1 : 0,
+                         (cfg_.enable_ds4_doorbell && doorbell_ok_) ? 1 : 0,
                          cpu_pool_.size(), cpu_pool_.single_ccd() ? 1 : 0,
                          cfg_.expert_profile_path.empty() ? "init" : cfg_.expert_profile_path.c_str());
         }
@@ -940,10 +942,17 @@ public:
     }
 
     // Phase XT-8A runtime controls (zero-reload A/B sweeps inside --serve)
-    void set_graph_options(bool dspark_graph, bool ds4_graph) noexcept {
+    void set_graph_options(bool dspark_graph, bool ds4_graph, bool ds4_doorbell = true) noexcept {
         cfg_.enable_dspark_graph = dspark_graph;
+        const bool was_ds4_g = cfg_.enable_ds4_graph;
         cfg_.enable_ds4_graph = ds4_graph;
+        cfg_.enable_ds4_doorbell = ds4_doorbell;
         dspark_.set_graph_enabled(dspark_graph);
+        if (was_ds4_g && !ds4_graph && open_) {
+            if (q_) { try { q_->wait(); } catch (...) {} }
+            clear_trunk_graphs();
+            init_trunk_graph_slots();
+        }
     }
     void set_cpu_single_ccd(bool single_ccd) {
         if (cfg_.cpu_single_ccd == single_ccd && cpu_pool_.single_ccd() == single_ccd) return;
@@ -964,7 +973,8 @@ public:
     }
     bool dspark_graph_active() const noexcept { return dspark_.graph_active(); }
     bool ds4_graph_active() const noexcept { return open_ && cfg_.enable_ds4_graph && ds4_graph_ok_ && doorbell_ok_; }
-    bool doorbell_active() const noexcept { return open_ && doorbell_ok_; }
+    bool doorbell_active() const noexcept { return open_ && (cfg_.enable_ds4_doorbell || cfg_.enable_ds4_graph) && doorbell_ok_; }
+    uint32_t trunk_graph_count() const noexcept { return trunk_graph_recorded_count_; }
     bool cpu_single_ccd_active() const noexcept { return cpu_pool_.single_ccd(); }
     int cpu_pool_size() const noexcept { return cpu_pool_.size(); }
 
@@ -2560,6 +2570,7 @@ public:
         out.ds4_graph_active = ds4_graph_active();
         out.doorbell_active = doorbell_active();
         out.cpu_single_ccd = cpu_single_ccd_active();
+        out.trunk_graph_count = trunk_graph_count();
         out.dma_h2d_banks = dma_h2d_banks_;
         out.dma_h2d_bytes = dma_h2d_bytes_;
         out.dma_h2d_overlapped_banks = dma_h2d_overlapped_banks_;
@@ -4046,16 +4057,19 @@ private:
         uint32_t cur_tc = tc;
         int32_t cur_pos0 = pos0;
 
-        // Phase XT-8A: Upload Device USM Ds4StepCtrl once per round for per-layer Dense Trunk Sub-Graph + Doorbell!
-        const bool use_ds4_graph_chunk =
+        // Phase XT-8A v2: Upload Device USM Ds4StepCtrl once per round for Doorbell and/or bounded Trunk Sub-Graph!
+        const bool use_ds4_doorbell_chunk =
             (tc >= 1u && tc <= archi_own::ds4_tree::kDs4MaxDoorbellTc) && (hooks == nullptr) &&
-            cfg_.enable_ds4_graph && ds4_graph_ok_ && doorbell_ok_ && (HC == 4u) &&
+            (cfg_.enable_ds4_doorbell || cfg_.enable_ds4_graph) && doorbell_ok_ &&
             (D <= archi_own::ds4_tree::kDs4MaxDoorbellD) &&
             (hp_.expert_used <= archi_own::ds4_tree::kDs4MaxDoorbellTopK) &&
             (d_step_ctrl_ != nullptr) && (h_pin_step_ctrl_ != nullptr) && (h_pin_sync_slots_ != nullptr);
+        const bool use_ds4_graph_chunk =
+            use_ds4_doorbell_chunk && cfg_.enable_ds4_graph && ds4_graph_ok_ && (HC == 4u) &&
+            (tc == 5u || tc == 6u);
         uint32_t cur_step_seq = 0u;
         const bool need_h_x_round = cfg_.enable_pcie_split && (l2_cpu_assigned_count_ > 0u);
-        if (use_ds4_graph_chunk) {
+        if (use_ds4_doorbell_chunk) {
             step_ctrl_ev_.wait();
             if (decode_step_seq_ >= 0xFFFFFF00u) {
                 q_->wait();
@@ -4239,6 +4253,8 @@ private:
             const LayerDensePtrs& lp = layer_dense_[L];
             const bool use_small_d2h = (cur_tc <= 6u);
             float* ffn_h_norm = use_small_d2h ? dev_d2h_hnorm_ : dev_h_norm_;
+            const bool use_ds4_doorbell_layer =
+                use_ds4_doorbell_chunk && (cur_tc == tc) && (cur_pos0 == pos0);
             const bool use_ds4_graph_layer =
                 use_ds4_graph_chunk && ds4_graph_ok_ && (cur_tc == tc) && (cur_pos0 == pos0);
             const size_t n_route = (size_t) cur_tc * hp_.expert_used;
@@ -4428,48 +4444,37 @@ private:
                 const bool use_global_now =
                     (ratio > 0) && !cfg_.disable_global_kv && (kv_slot >= 0) &&
                     (kv_caches_[(size_t) kv_slot].n_entries > 0u);
-                const Csa2SourceKvCache* gkv_now = use_global_now ? &kv_caches_[(size_t) kv_slot] : nullptr;
-                const uint32_t key =
-                    (cur_tc - 1u) * 4u + (attn_norm_prefused ? 2u : 0u) + (use_global_now ? 1u : 0u);
-                const bool pref_now = attn_norm_prefused;
-                if (run_or_record_trunk_graph(full_trunk_graphs_[L][key], [&]() -> bool {
-                        return enqueue_pre_trunk_graph(pref_now) &&
-                               enqueue_post_trunk_graph(use_global_now, gkv_now);
-                    })) {
-                    if (dspark_.is_open() && dev_dspark_feats_ != nullptr) {
-                        for (uint32_t tl : dspark_.hparams().target_layers) {
-                            if (L == tl) {
-                                last_dspark_feat_pos0_ = cur_pos0;
-                                last_dspark_feat_count_ = cur_tc;
-                                break;
+                // Phase XT-8A v2: Bounded cache (max 2 slots/layer = tc 5 & 6, steady-state global KV only, <= 64 graphs total)
+                // to keep Level Zero command-graph VRAM overhead <= ~90 MiB and VRAM free >= 1,350 MiB!
+                const bool steady_global_ok = (ratio <= 0 || cfg_.disable_global_kv || kv_slot < 0) || use_global_now;
+                if (steady_global_ok && (cur_tc == 5u || cur_tc == 6u)) {
+                    const uint32_t slot_idx = (cur_tc == 6u) ? 1u : 0u;
+                    auto& entry = full_trunk_graphs_[L][slot_idx];
+                    const bool pref_now = attn_norm_prefused;
+                    const Csa2SourceKvCache* gkv_now = use_global_now ? &kv_caches_[(size_t) kv_slot] : nullptr;
+                    const bool can_use_slot = !entry.graph.has_value() ||
+                                              (entry.prefused == pref_now && entry.use_global == use_global_now);
+                    if (can_use_slot) {
+                        if (run_or_record_trunk_graph(entry, pref_now, use_global_now, [&]() -> bool {
+                                return enqueue_pre_trunk_graph(pref_now) &&
+                                       enqueue_post_trunk_graph(use_global_now, gkv_now);
+                            })) {
+                            if (dspark_.is_open() && dev_dspark_feats_ != nullptr) {
+                                for (uint32_t tl : dspark_.hparams().target_layers) {
+                                    if (L == tl) {
+                                        last_dspark_feat_pos0_ = cur_pos0;
+                                        last_dspark_feat_count_ = cur_tc;
+                                        break;
+                                    }
+                                }
                             }
+                            attn_norm_prefused = false;
+                            if (!wait_layer_doorbell()) return false;
+                            layer_trunk_done = true;
+                        } else {
+                            ds4_graph_ok_ = false;
                         }
                     }
-                    attn_norm_prefused = false;
-                    if (!wait_layer_doorbell()) return false;
-                    layer_trunk_done = true;
-                } else {
-                    ds4_graph_ok_ = false;
-                }
-            } else if (use_ds4_graph_layer && (is_kv_src || is_idx_src)) {
-                const uint32_t pkey = (cur_tc - 1u) * 2u + (attn_norm_prefused ? 1u : 0u);
-                const bool pref_now = attn_norm_prefused;
-                if (run_or_record_trunk_graph(pre_trunk_graphs_[L][pkey], [&]() -> bool {
-                        return enqueue_pre_trunk_graph(pref_now);
-                    })) {
-                    if (dspark_.is_open() && dev_dspark_feats_ != nullptr) {
-                        for (uint32_t tl : dspark_.hparams().target_layers) {
-                            if (L == tl) {
-                                last_dspark_feat_pos0_ = cur_pos0;
-                                last_dspark_feat_count_ = cur_tc;
-                                break;
-                            }
-                        }
-                    }
-                    attn_norm_prefused = false;
-                    pre_trunk_done = true;
-                } else {
-                    ds4_graph_ok_ = false;
                 }
             }
 #endif
@@ -4539,7 +4544,8 @@ private:
                 const DevTensor* kvn = lp.attn_kv_a_norm;
                 if (!qan) { err = "missing attn_q_a_norm"; return false; }
                 if (!kvn) { err = "missing attn_kv_a_norm"; return false; }
-                if (cfg_.enable_ds4_graph && cur_tc <= 6u && lp.attn_qkv_fused.ptr != nullptr && dev_qkv_tmp_ != nullptr) {
+                if ((cfg_.enable_ds4_graph || cfg_.enable_ds4_doorbell) && cur_tc <= 6u &&
+                    lp.attn_qkv_fused.ptr != nullptr && dev_qkv_tmp_ != nullptr) {
                     const uint32_t qkv_n = hp_.q_lora_rank + hp_.d_kv;
                     if (!dense_mm_ptr(&lp.attn_qkv_fused, dev_h_norm_, dev_qkv_tmp_, cur_tc, qkv_n, D,
                                       D, qkv_n, false, /*allow_xmx=*/false, err, "attn_qkv_fused")) return false;
@@ -4806,23 +4812,6 @@ private:
             }
 
             // ---- (B3) Q_b + CSA2/SWA Attention + Fused De-RoPE + 8-Group Output LoRA (micro-chunked 64 tok) ----
-#if ARCHI_DS4_HAS_SYCL_GRAPH
-            if (!layer_trunk_done && use_ds4_graph_layer && ds4_graph_ok_ && (is_kv_src || is_idx_src)) {
-                const bool use_global_now =
-                    (ratio > 0) && !cfg_.disable_global_kv && (kv_slot >= 0) &&
-                    (kv_caches_[(size_t) kv_slot].n_entries > 0u);
-                const Csa2SourceKvCache* gkv_now = use_global_now ? &kv_caches_[(size_t) kv_slot] : nullptr;
-                const uint32_t post_key = (cur_tc - 1u) * 2u + (use_global_now ? 1u : 0u);
-                if (run_or_record_trunk_graph(post_trunk_graphs_[L][post_key], [&]() -> bool {
-                        return enqueue_post_trunk_graph(use_global_now, gkv_now);
-                    })) {
-                    if (!wait_layer_doorbell()) return false;
-                    layer_trunk_done = true;
-                } else {
-                    ds4_graph_ok_ = false;
-                }
-            }
-#endif
             if (!layer_trunk_done) {
             {
                 const DevTensor* w_sinks = lp.attn_sinks;
@@ -4937,18 +4926,35 @@ private:
             };
 
             if (use_small_d2h) {
-                // Phase XT-6 Track 2: Skip 120 KB/layer ffn_h_norm D2H when l2_gpu_split == 1.0 (l2_cpu_assigned == 0)!
-                const bool need_h_x = cfg_.enable_pcie_split && (l2_cpu_assigned_count_ > 0u);
-                if (!launch_router_topk()) return false;
-                const size_t xfer_bytes = need_h_x
-                                              ? (d2h_off_hnorm_ + (size_t) cur_tc * D * sizeof(float))
-                                              : (d2h_off_rwts_ + n_route * sizeof(float));
-                sycl::event router_d2h_ev = q_->memcpy(h_pin_d2h_slab_, dev_d2h_slab_, xfer_bytes);
-                if (!launch_shared_expert()) return false;
-                router_d2h_ev.wait();
-                h_rids_cur = h_pin_d2h_rids_;
-                h_rwts_cur = h_pin_d2h_rwts_;
-                h_x_cur = need_h_x ? h_pin_d2h_hnorm_ : nullptr;
+                if (use_ds4_doorbell_layer) {
+                    const DevTensor* b_txt = lp.exp_probs_b;
+                    const DevTensor* b_vl = lp.exp_probs_b_vl;
+                    if (!b_txt || !b_vl) { err = "missing router bias"; return false; }
+                    if (!dense_mm_ptr(lp.ffn_gate_inp, ffn_h_norm, dev_router_logits_, cur_tc, hp_.n_expert, D,
+                                      D, hp_.n_expert, false, /*allow_xmx=*/false, err, "ffn_gate_inp")) return false;
+                    launch_router_sqrt_softplus_topk_doorbell(
+                        *q_, dev_router_logits_,
+                        reinterpret_cast<const float*>(b_txt->ptr),
+                        reinterpret_cast<const float*>(b_vl->ptr),
+                        dev_is_dead_, ffn_h_norm,
+                        &h_pin_sync_slots_[L], &d_step_ctrl_->step_seq, &d_step_ctrl_->need_h_x,
+                        cur_tc, hp_.n_expert, hp_.expert_used, D, hp_.expert_weights_scale);
+                    if (!launch_shared_expert()) return false;
+                    if (!wait_layer_doorbell()) return false;
+                } else {
+                    // Phase XT-6 Track 2: Skip 120 KB/layer ffn_h_norm D2H when l2_gpu_split == 1.0 (l2_cpu_assigned == 0)!
+                    const bool need_h_x = cfg_.enable_pcie_split && (l2_cpu_assigned_count_ > 0u);
+                    if (!launch_router_topk()) return false;
+                    const size_t xfer_bytes = need_h_x
+                                                  ? (d2h_off_hnorm_ + (size_t) cur_tc * D * sizeof(float))
+                                                  : (d2h_off_rwts_ + n_route * sizeof(float));
+                    sycl::event router_d2h_ev = q_->memcpy(h_pin_d2h_slab_, dev_d2h_slab_, xfer_bytes);
+                    if (!launch_shared_expert()) return false;
+                    router_d2h_ev.wait();
+                    h_rids_cur = h_pin_d2h_rids_;
+                    h_rwts_cur = h_pin_d2h_rwts_;
+                    h_x_cur = need_h_x ? h_pin_d2h_hnorm_ : nullptr;
+                }
             } else {
                 if (!launch_shared_expert()) return false;
                 if (!launch_router_topk()) return false;
@@ -6882,32 +6888,33 @@ private:
     uint32_t decode_step_seq_ = 0u;
     bool ds4_graph_ok_ = false;
     bool doorbell_ok_ = false;
+    uint32_t trunk_graph_recorded_count_ = 0u;
 #if ARCHI_DS4_HAS_SYCL_GRAPH
     using ExecGraph = sycl::ext::oneapi::experimental::command_graph<
         sycl::ext::oneapi::experimental::graph_state::executable>;
-    std::vector<std::array<std::optional<ExecGraph>, 24>> full_trunk_graphs_;
-    std::vector<std::array<std::optional<ExecGraph>, 12>> pre_trunk_graphs_;
-    std::vector<std::array<std::optional<ExecGraph>, 12>> post_trunk_graphs_;
+    struct TrunkGraphSlot {
+        std::optional<ExecGraph> graph;
+        bool prefused = false;
+        bool use_global = false;
+    };
+    // Bounded to max 2 slots/layer (cur_tc == 5 and 6) on the 32 non-KV/Idx layers -> <= 64 graphs total (~<= 90 MiB VRAM).
+    std::vector<std::array<TrunkGraphSlot, 2>> full_trunk_graphs_;
 
     void init_trunk_graph_slots() {
         full_trunk_graphs_.clear();
-        pre_trunk_graphs_.clear();
-        post_trunk_graphs_.clear();
         full_trunk_graphs_.resize(hp_.n_layers);
-        pre_trunk_graphs_.resize(hp_.n_layers);
-        post_trunk_graphs_.resize(hp_.n_layers);
+        trunk_graph_recorded_count_ = 0u;
     }
 
     void clear_trunk_graphs() {
         full_trunk_graphs_.clear();
-        pre_trunk_graphs_.clear();
-        post_trunk_graphs_.clear();
+        trunk_graph_recorded_count_ = 0u;
     }
 
     template <class RecordFn>
-    bool run_or_record_trunk_graph(std::optional<ExecGraph>& slot, RecordFn&& record_fn) {
+    bool run_or_record_trunk_graph(TrunkGraphSlot& slot, bool prefused, bool use_global, RecordFn&& record_fn) {
         namespace sx = sycl::ext::oneapi::experimental;
-        if (!slot.has_value()) {
+        if (!slot.graph.has_value()) {
             bool recording = false;
             try {
                 q_->wait();
@@ -6918,10 +6925,13 @@ private:
                 g.end_recording(*q_);
                 recording = false;
                 if (!ok) {
-                    slot.reset();
+                    slot.graph.reset();
                     return false;
                 }
-                slot.emplace(g.finalize());
+                slot.graph.emplace(g.finalize());
+                slot.prefused = prefused;
+                slot.use_global = use_global;
+                ++trunk_graph_recorded_count_;
             } catch (...) {
                 if (recording) {
                     try {
@@ -6929,16 +6939,16 @@ private:
                         dummy.end_recording(*q_);
                     } catch (...) {}
                 }
-                slot.reset();
+                slot.graph.reset();
                 return false;
             }
         }
-        q_->ext_oneapi_graph(*slot);
+        q_->ext_oneapi_graph(*slot.graph);
         return true;
     }
 #else
-    void init_trunk_graph_slots() {}
-    void clear_trunk_graphs() {}
+    void init_trunk_graph_slots() { trunk_graph_recorded_count_ = 0u; }
+    void clear_trunk_graphs() { trunk_graph_recorded_count_ = 0u; }
 #endif
     int32_t* dev_d2h_rids_ = nullptr;
     float* dev_d2h_rwts_ = nullptr;

@@ -177,11 +177,11 @@ struct RouterSqrtSoftplusTopKKernel {
     }
 };
 
-/// Phase XT-8A: Single-WG (256 WI) Graph-safe Router Top-K + Pinned USM Doorbell kernel (`T <= 6`).
-/// Exact 0-ULP tie-break parity with `RouterSqrtSoftplusTopKKernel`, writes directly to Pinned USM `Ds4DecodeSyncSlot`
-/// (optionally copying `ffn_h_norm` only when `*need_h_x_ptr != 0`), then executes a system-scope release fence +
-/// `route_seq = *step_seq_ptr` so host CPU immediately launches L2 `q_copy_` H2D DMA & L3 NVMe prefetch while GPU
-/// continues executing Shared Expert inside the same SYCL Command Sub-Graph!
+/// Phase XT-8A v2: Single-WG (256 WI) T-parallel Graph-safe Router Top-K + Pinned USM Doorbell kernel (`T <= 6`).
+/// Exact 0-ULP tie-break parity with `RouterSqrtSoftplusTopKKernel`: computes all `T * n_expert` softplus+sqrt+bias
+/// in 1 parallel pass (1 barrier instead of 2*T), runs Top-K in parallel across `lid < T` lanes, writes directly to
+/// Pinned USM `Ds4DecodeSyncSlot` (optionally copying `ffn_h_norm` only when `*need_h_x_ptr != 0`), then executes a
+/// single system-scope release fence + atomic_ref release store on `route_seq`.
 struct RouterSqrtSoftplusTopKDoorbellKernel {
     const float* logits;          // [T, n_expert]
     const float* bias;            // [n_expert]
@@ -196,8 +196,8 @@ struct RouterSqrtSoftplusTopKDoorbellKernel {
     uint32_t K;
     uint32_t D;
     float weights_scale;
-    sycl::local_accessor<float, 1> sm_scores;  // [512]
-    sycl::local_accessor<float, 1> sm_biased;  // [512]
+    sycl::local_accessor<float, 1> sm_scores;  // [T * n_expert]
+    sycl::local_accessor<float, 1> sm_biased;  // [T * n_expert]
 
     void operator()(sycl::nd_item<1> it) const {
 #pragma clang fp reciprocal(off)
@@ -205,42 +205,47 @@ struct RouterSqrtSoftplusTopKDoorbellKernel {
         const uint32_t lsz = (uint32_t) it.get_local_range(0);
         auto grp = it.get_group();
 
-        for (uint32_t t = 0u; t < T; ++t) {
-            const float* lt = logits + (size_t) t * n_expert;
+        const uint32_t total_te = T * n_expert;
+        for (uint32_t idx = lid; idx < total_te; idx += lsz) {
+            const uint32_t t = idx / n_expert;
+            const uint32_t e = idx - t * n_expert;
             const bool use_vl = (is_dead != nullptr && is_dead[t] != 0u && bias_vl != nullptr);
             const float* b_sel = use_vl ? bias_vl : bias;
+            const float z = logits[idx];
+            const float sp = (z > 0.0f ? z : 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(z)));
+            const float sc = sycl::sqrt(sp > 0.0f ? sp : 0.0f);
+            sm_scores[idx] = sc;
+            sm_biased[idx] = sc + (b_sel != nullptr ? b_sel[e] : 0.0f);
+        }
+        sycl::group_barrier(grp);
 
-            for (uint32_t e = lid; e < n_expert; e += lsz) {
-                const float z = lt[e];
-                const float sp = (z > 0.0f ? z : 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(z)));
-                const float sc = sycl::sqrt(sp > 0.0f ? sp : 0.0f);
-                sm_scores[e] = sc;
-                sm_biased[e] = sc + (b_sel != nullptr ? b_sel[e] : 0.0f);
-            }
-            sycl::group_barrier(grp);
-
-            if (lid == 0u) {
-                int32_t* ids = slot->rids + (size_t) t * K;
-                float* wts = slot->rwts + (size_t) t * K;
-                for (uint32_t i = 0u; i < K; ++i) {
-                    float best_v = -1e38f;
-                    int32_t best_e = 0;
-                    for (uint32_t e = 0u; e < n_expert; ++e) {
-                        const float v = sm_biased[e];
-                        if (v > best_v) {
-                            best_v = v;
-                            best_e = (int32_t) e;
-                        }
+        if (lid < T) {
+            const uint32_t t = lid;
+            const uint32_t base = t * n_expert;
+            int32_t local_ids[archi_own::ds4_tree::kDs4MaxDoorbellTopK];
+            float local_wts[archi_own::ds4_tree::kDs4MaxDoorbellTopK];
+            for (uint32_t i = 0u; i < K; ++i) {
+                float best_v = -1e38f;
+                int32_t best_e = 0;
+                for (uint32_t e = 0u; e < n_expert; ++e) {
+                    const float v = sm_biased[base + e];
+                    if (v > best_v) {
+                        best_v = v;
+                        best_e = (int32_t) e;
                     }
-                    ids[i] = best_e;
-                    sm_biased[(uint32_t) best_e] = -1e38f;
                 }
-                float sum_s = 1e-20f;
-                for (uint32_t i = 0u; i < K; ++i) sum_s += sm_scores[(uint32_t) ids[i]];
-                const float inv_s = weights_scale / sum_s;
-                for (uint32_t i = 0u; i < K; ++i) wts[i] = sm_scores[(uint32_t) ids[i]] * inv_s;
+                local_ids[i] = best_e;
+                sm_biased[base + (uint32_t) best_e] = -1e38f;
             }
-            sycl::group_barrier(grp);
+            float sum_s = 1e-20f;
+            for (uint32_t i = 0u; i < K; ++i) sum_s += sm_scores[base + (uint32_t) local_ids[i]];
+            const float inv_s = weights_scale / sum_s;
+            for (uint32_t i = 0u; i < K; ++i) local_wts[i] = sm_scores[base + (uint32_t) local_ids[i]] * inv_s;
+
+            int32_t* ids = slot->rids + (size_t) t * K;
+            float* wts = slot->rwts + (size_t) t * K;
+            for (uint32_t i = 0u; i < K; ++i) ids[i] = local_ids[i];
+            for (uint32_t i = 0u; i < K; ++i) wts[i] = local_wts[i];
         }
 
         if (need_h_x_ptr != nullptr && *need_h_x_ptr != 0u && ffn_h_norm != nullptr) {
@@ -248,14 +253,15 @@ struct RouterSqrtSoftplusTopKDoorbellKernel {
             for (size_t idx = lid; idx < total; idx += lsz) {
                 slot->h_norm[idx] = ffn_h_norm[idx];
             }
-            sycl::group_barrier(grp);
         }
+        sycl::group_barrier(grp);
 
         if (lid == 0u) {
             slot->tc = T;
             sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
-            *reinterpret_cast<volatile uint32_t*>(&slot->route_seq) = *step_seq_ptr;
-            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system,
+                             sycl::access::address_space::global_space>(const_cast<uint32_t&>(slot->route_seq))
+                .store(*step_seq_ptr, sycl::memory_order::release);
         }
     }
 };
@@ -1884,9 +1890,10 @@ inline void launch_router_sqrt_softplus_topk_doorbell(
     uint32_t T, uint32_t n_expert, uint32_t K, uint32_t D, float weights_scale) {
     if (T == 0u) return;
     constexpr size_t wg = 256u;
+    const size_t sm_elems = (std::max<size_t>)(512u, (size_t) T * (size_t) n_expert);
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> sm_scores(512, h);
-        sycl::local_accessor<float, 1> sm_biased(512, h);
+        sycl::local_accessor<float, 1> sm_scores(sm_elems, h);
+        sycl::local_accessor<float, 1> sm_biased(sm_elems, h);
         h.parallel_for(sycl::nd_range<1>(wg, wg),
                        detail_ds4_moe::RouterSqrtSoftplusTopKDoorbellKernel{
                            logits, bias, bias_vl, is_dead, ffn_h_norm, slot, step_seq_ptr, need_h_x_ptr,

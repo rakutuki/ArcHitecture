@@ -1625,6 +1625,7 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"dspark_graph_active\": " << (br.dspark_graph_active ? "true" : "false") << ",\n"
       << "  \"ds4_graph_active\": " << (br.ds4_graph_active ? "true" : "false") << ",\n"
       << "  \"doorbell_active\": " << (br.doorbell_active ? "true" : "false") << ",\n"
+      << "  \"trunk_graph_count\": " << br.trunk_graph_count << ",\n"
       << "  \"cpu_single_ccd\": " << (br.cpu_single_ccd ? "true" : "false") << ",\n"
       << "  \"dma_h2d_banks\": " << br.dma_h2d_banks << ",\n"
       << "  \"dma_h2d_bytes\": " << br.dma_h2d_bytes << ",\n"
@@ -1781,6 +1782,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             auto tthr = ecfg.dspark_tree_thr;
             bool dspark_g = ecfg.enable_dspark_graph;
             bool ds4_g = ecfg.enable_ds4_graph;
+            bool ds4_db = ecfg.enable_ds4_doorbell;
             bool single_ccd = ecfg.cpu_single_ccd;
             bool set_l2_split = false;
             double l2_split = ecfg.l2_gpu_split_ratio;
@@ -1812,6 +1814,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "tree_extend_min") tthr.p_extend_min = (float) std::atof(v.c_str());
                 else if (k == "dspark_graph") dspark_g = (std::atoi(v.c_str()) != 0);
                 else if (k == "ds4_graph") ds4_g = (std::atoi(v.c_str()) != 0);
+                else if (k == "ds4_doorbell") ds4_db = (std::atoi(v.c_str()) != 0);
                 else if (k == "cpu_single_ccd") single_ccd = (std::atoi(v.c_str()) != 0);
                 else if (k == "l2_gpu_split") { l2_split = std::atof(v.c_str()); set_l2_split = true; }
             }
@@ -1819,14 +1822,15 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                                           pmargin, pmax_rnd, pcooldown, dt_scale, pmax_lay);
             eng.set_dspark_tree_mode(tmode);
             eng.set_dspark_tree_thresholds(tthr);
-            eng.set_graph_options(dspark_g, ds4_g);
+            eng.set_graph_options(dspark_g, ds4_g, ds4_db);
             eng.set_cpu_single_ccd(single_ccd);
             if (set_l2_split) eng.set_l2_gpu_split_ratio(l2_split);
-            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s dspark_g=%d ds4_g=%d db=%d ccd1=%d nt=%d l2split=%.2f\n",
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ccd1=%d nt=%d l2split=%.2f\n",
                         dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pmax_lay, pcooldown, dt_scale,
                         eused, cmass, astart, emin, archi_own::ds4_tree::tree_mode_name(tmode),
                         eng.dspark_graph_active() ? 1 : 0, eng.ds4_graph_active() ? 1 : 0,
-                        eng.doorbell_active() ? 1 : 0, eng.cpu_single_ccd_active() ? 1 : 0,
+                        eng.doorbell_active() ? 1 : 0, eng.trunk_graph_count(),
+                        eng.cpu_single_ccd_active() ? 1 : 0,
                         eng.cpu_pool_size(), eng.config().l2_gpu_split_ratio);
             std::fflush(stdout);
             continue;
@@ -1943,6 +1947,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                     br.dspark_graph_active = eng.dspark_graph_active();
                     br.ds4_graph_active = eng.ds4_graph_active();
                     br.doorbell_active = eng.doorbell_active();
+                    br.trunk_graph_count = eng.trunk_graph_count();
                     br.cpu_single_ccd = eng.cpu_single_ccd_active();
                     br.dspark_vram_gib = (double) eng.dspark_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
                     br.l1_vram_gib = (double) eng.l1_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
@@ -1961,7 +1966,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 write_bench_json(f, br, eng);
             }
             const double rnds = (br.dspark_rounds > 0u) ? (double) br.dspark_rounds : 1.0;
-            std::printf("OK bench_run tok_s=%.3f l1=%llu l2=%llu l3=%llu prom=%llu f128=%.3f f128_l1=%.2f tail=%.3f tail_l1=%.2f mt=%.3f draft_ms_r=%.2f gpu_lay=%.1f l2gpu=%.1f l3nvme=%.1f l3sub=%.1f t0=%llu t1=%llu t2=%llu res2=%llu dspg=%d ds4g=%d db=%d ccd1=%d\n",
+            std::printf("OK bench_run tok_s=%.3f l1=%llu l2=%llu l3=%llu prom=%llu f128=%.3f f128_l1=%.2f tail=%.3f tail_l1=%.2f mt=%.3f draft_ms_r=%.2f gpu_lay=%.1f l2gpu=%.1f l3nvme=%.1f l3sub=%.1f t0=%llu t1=%llu t2=%llu res2=%llu dspg=%d ds4g=%d db=%d gcnt=%u ccd1=%d\n",
                         br.decode_tok_s,
                         (unsigned long long) br.l1_hits, (unsigned long long) br.l2_hits, (unsigned long long) br.l3_hits,
                         (unsigned long long) br.l1_promotions,
@@ -1972,7 +1977,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                         (unsigned long long) br.tree_t0_rounds, (unsigned long long) br.tree_t1_rounds,
                         (unsigned long long) br.tree_t2_rounds, (unsigned long long) br.tree_second_branch_rescues,
                         br.dspark_graph_active ? 1 : 0, br.ds4_graph_active ? 1 : 0,
-                        br.doorbell_active ? 1 : 0, br.cpu_single_ccd ? 1 : 0);
+                        br.doorbell_active ? 1 : 0, br.trunk_graph_count, br.cpu_single_ccd ? 1 : 0);
             std::fflush(stdout);
             continue;
         }
@@ -2250,6 +2255,7 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-single-ccd") cfg.cpu_single_ccd = (std::atoi(need("--cpu-single-ccd").c_str()) != 0);
         else if (a == "--dspark-graph") cfg.enable_dspark_graph = (std::atoi(need("--dspark-graph").c_str()) != 0);
         else if (a == "--ds4-graph") cfg.enable_ds4_graph = (std::atoi(need("--ds4-graph").c_str()) != 0);
+        else if (a == "--ds4-doorbell") cfg.enable_ds4_doorbell = (std::atoi(need("--ds4-doorbell").c_str()) != 0);
         else if (a == "--pcie-split") cfg.enable_pcie_split = (std::atoi(need("--pcie-split").c_str()) != 0);
         else if (a == "--no-pcie-split") cfg.enable_pcie_split = false;
         else if (a == "--l2-gpu-ratio" || a == "--l2-gpu-split") cfg.l2_gpu_split_ratio = std::atof(need(a.c_str()).c_str());
@@ -2794,6 +2800,7 @@ int main(int argc, char** argv) {
                 br.dspark_graph_active = eng.dspark_graph_active();
                 br.ds4_graph_active = eng.ds4_graph_active();
                 br.doorbell_active = eng.doorbell_active();
+                br.trunk_graph_count = eng.trunk_graph_count();
                 br.cpu_single_ccd = eng.cpu_single_ccd_active();
                 br.l1_promotions = sres.l1_promotions;
                 br.dspark_vram_gib = (double) eng.dspark_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
