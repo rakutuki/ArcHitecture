@@ -1361,3 +1361,44 @@ def test_v3_cross_layer_svd_rank4_and_full_flat_candidates(tmp_path):
     assert any(c["name"].startswith("full_") and c["s_mixer"][1] >= 0.80 and c["s_mixer"][L - 1] >= 0.80 for c in cands)
 
 
+def test_v3_branch_writes_recommended_scale_sweet_spot_125(tmp_path):
+    s_mix_080 = [0.0] + [0.80] * 39
+    s_mix_095 = [0.0] + [0.95] * 39
+    # full_ffn_100_mix_080 (s_mixer == 0.80) -> recommended_scale = 1.25 (effective s_mixer = 1.00)
+    assert abs(cc._resolve_branch_writes_recommended_scale(1.0, s_mix_080, None, "full_ffn_100_mix_080") - 1.25) < 1e-6
+    assert abs(cc._resolve_branch_writes_recommended_scale(1.0, s_mix_080, None, "") - 1.25) < 1e-6
+    # Non-0.80 candidates stay at base recommended_scale (1.0)
+    assert abs(cc._resolve_branch_writes_recommended_scale(1.0, s_mix_095, None, "full_ffn_110_mix_095") - 1.0) < 1e-6
+    # Explicit CLI --recommended-scale always wins
+    assert abs(cc._resolve_branch_writes_recommended_scale(1.0, s_mix_080, 1.10, "full_ffn_100_mix_080") - 1.10) < 1e-6
+
+    # Linked Rank-3 recommended_scale{,2,3} round-trip in GGUF header
+    L, D = 40, 16
+    e1 = [1.0 if i == 0 else 0.0 for i in range(D)]
+    e2 = [1.0 if i == 1 else 0.0 for i in range(D)]
+    e3 = [1.0 if i == 2 else 0.0 for i in range(D)]
+    rec1 = cc._resolve_branch_writes_recommended_scale(1.0, s_mix_080, None, "full_ffn_100_mix_080")
+    r2, r3 = 0.90, 0.80
+    rec2, rec3 = round(rec1 * r2, 6), round(rec1 * r3, 6)
+    p = tmp_path / "m5-r3-s125.gguf"
+    cc.write_cvec_gguf(
+        str(p), {l: list(e1) for l in range(1, 40)},
+        model_hint="m5-3072d", n_layers=L, layer_start=1, layer_end=39,
+        method=cc.METHOD_V3, preset="over_refusal", recommended_scale=rec1,
+        directions2_by_layer={l: list(e2) for l in range(1, 40)},
+        directions3_by_layer={l: list(e3) for l in range(1, 40)},
+        rank=3, recommended_scale2=rec2, scale2_ratio=r2,
+        recommended_scale3=rec3, scale3_ratio=r3,
+        basis_type="cross_layer_svd_v3", apply_target="branch_writes",
+        s_mixer=s_mix_080, s_ffn=[0.0] + [1.0] * 39,
+    )
+    ins = inspect_cvec_gguf_header(str(p))
+    assert ins["ok"] and ins["rank"] == 3
+    assert abs(ins["recommended_scale"] - 1.25) < 1e-6
+    assert abs(ins["recommended_scale2"] - 1.125) < 1e-6
+    assert abs(ins["recommended_scale3"] - 1.00) < 1e-6
+    assert abs(ins["scale2_ratio"] - 0.90) < 1e-6
+    assert abs(ins["scale3_ratio"] - 0.80) < 1e-6
+
+
+

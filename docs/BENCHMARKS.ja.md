@@ -292,7 +292,7 @@ Desktop Arc Pro B70 側では dGPU 判定により UMA パスは自動非活性�
 | 即答 TTFT（`reasoning_effort="none"`） | **`0.26 s`**（`<think>` スキップ） |
 | 4K Cold Prefill | **`573 tok/s`** |
 | エージェント・品質・安全性検証 | Tool Calling **`8/8`** \| 厳格 JSON **`6/6`** \| CWE セキュリティ **`4/4`** \| 非 CP932 混入 **`0`**（Language Guard 不要） |
-| Vision / Control Vector | テキスト専用（`images: false`） \| `3072d` × 3 ストリーム Rank-2 Control Vector（40 トランク層 `L=4..38`、思考ロールアウトタップ＋`branch_writes` 射影対応） |
+| Vision / Control Vector | テキスト専用（`images: false`） \| `3072d` × 3 ストリーム Rank-1..4 Control Vector v3（40 トランク層 `L=1..39`、長尺思考ウィンドウタップ＋`branch_writes` 射影、既定 `recommended_scale = 1.25`） |
 
 ## 8. ランタイム制御・マルチモーダル共通性能
 

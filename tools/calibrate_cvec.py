@@ -1921,6 +1921,25 @@ def _gf32_array(vals) -> bytes:
     return struct.pack("<IQ", 6, len(arr)) + _le_bytes(array.array("f", arr))
 
 
+def _resolve_branch_writes_recommended_scale(base_rec_scale, s_mixer, explicit_rec_scale=None, cand_name=""):
+    """Derive recommended_scale for M5 branch_writes profiles.
+
+    When CLI --recommended-scale is not explicitly provided and screening selects the
+    low-KL sweet-spot profile `full_ffn_100_mix_080` (active s_mixer == 0.80), lift
+    recommended_scale to 1.25 (effective s_mixer = 1.00, s_ffn = 1.25) so GUI / Cockpit
+    default steering lands directly on the verified C2_v3_s125 sweet spot.
+    """
+    if explicit_rec_scale is not None:
+        return float(explicit_rec_scale)
+    if cand_name == "full_ffn_100_mix_080":
+        return 1.25
+    if s_mixer:
+        pos = [float(x) for x in s_mixer if float(x) > 0.0]
+        if pos and abs(max(pos) - 0.80) < 1e-4:
+            return 1.25
+    return base_rec_scale
+
+
 def write_cvec_gguf(path, directions_by_layer, *, model_hint, n_layers, layer_start, layer_end, method, preset,
                     recommended_scale=None, directions2_by_layer=None, rank=None, recommended_scale2=None,
                     scale2_ratio=None, basis_type=None, apply_target=None, s_mixer=None, s_ffn=None,
@@ -3121,6 +3140,27 @@ def main(argv=None) -> int:
                 summary["branch_writes_screening"] = {"selected": best_cand["name"], "skipped": True}
             summary["s_mixer"] = bw_s_mixer
             summary["s_ffn"] = bw_s_ffn
+            adj_rec_scale = _resolve_branch_writes_recommended_scale(
+                rec_scale, bw_s_mixer, explicit_rec_scale=args.recommended_scale,
+                cand_name=best_cand.get("name", ""),
+            )
+            if adj_rec_scale != rec_scale:
+                rec_scale = adj_rec_scale
+                if args.recommended_scale2 is None and scale2_ratio is not None and rec_scale is not None:
+                    rec_scale2 = round(rec_scale * scale2_ratio, 6)
+                if args.recommended_scale3 is None and scale3_ratio is not None and rec_scale is not None:
+                    rec_scale3 = round(rec_scale * scale3_ratio, 6)
+                if args.recommended_scale4 is None and scale4_ratio is not None and rec_scale is not None:
+                    rec_scale4 = round(rec_scale * scale4_ratio, 6)
+                eff_r_sync = int(res.get("rank", 1))
+                summary.update(
+                    recommended_scale=rec_scale,
+                    recommended_scale2=(rec_scale2 if eff_r_sync >= 2 else None),
+                    recommended_scale3=(rec_scale3 if eff_r_sync >= 3 else None),
+                    recommended_scale4=(rec_scale4 if eff_r_sync >= 4 else None),
+                )
+                _say("[calib] branch_writes sweet-spot scale sync: %s -> recommended_scale=%.4g" % (
+                    best_cand.get("name", ""), rec_scale))
 
         smoke_fn = None
         if not args.skip_smoke and args.engine and args.pack and tokenizer is not None and not screened_smoke_ok:

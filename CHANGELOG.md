@@ -3,6 +3,28 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.14.3] - 2026-12-19
+
+**Upgrades `ArcHitecture-M5` Control Vector to v3 (Windowed Long-Thinking Tap, Rank-1..4 Orthonormal `branch_writes` Subspace, Multi-Domain 64-Pair Calibration, Full-Trunk `L=1..39` Flat Screening, `recommended_scale = 1.25` Default Sweet Spot, and Direct Scale UX) while keeping all three mainline engines (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`) and both Vision binaries 0-line modified and 1-byte identical to `v1.14.2` / `v1.14.1` / `v1.14.0`.**
+
+All non-M5 inference engines, vision binaries, and CLI utilities (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`, `architec-ds4-quant.exe`, `architec-vision.exe`, `architec-ds4-vision.exe`, `architec-dequant.exe`, `architec-device.exe`, `architec-gguf.exe`, `architec-plan.exe`) remain **0-line modified** and **1-byte identical** to `v1.14.2` (all embedded SYCL SPIR-V bundles unchanged). `architec-m5.exe` (`architec-m5-1.14.3`) preserves **`ContractionOff == 0`**, **`NoContraction == 0`**, **0 B additional VRAM**, and **0-ULP bit-identical** output when Control Vector is OFF.
+
+### Added
+- **Windowed long-Thinking tap & Rank-1..4 orthonormal `branch_writes` projection (`engine_m5/`, `own/m5/`, `own/serve/control_vector.py`)**:
+  - Extended `kMaxProbeTokens` to `256` and added `--cvec-tap-skip` (`20` initial thinking tokens skipped to remove prompt echoing) and `--cvec-tap-post-think` (`6` tokens immediately after `[/THINK]` weighted `2.0x`), paired with `--cvec-tap-rollout 96` in Thinking mode.
+  - Extended `branch_writes` orthogonal projection from Rank-2 to **Rank-1..4** (`direction{,2,3,4}.<L>`, `scale{2,3,4}_ratio`) with two-pass FP64 Modified Gram-Schmidt orthonormalization at load time (`ortho max = 1.97e-08`), single-pass projection inside the existing 2 SYCL kernels (`0` new kernels, Doorbell SYCL Command Graph compatible, `CVec OFF = 0-ULP / 0 B` extra VRAM), and fixed a `scale2` double-scaling issue in v2.
+- **Multi-domain 64-pair presets & full-trunk `L=1..39` self-screening (`own/serve/cvec_calib_presets.py`, `tools/calibrate_cvec.py`)**:
+  - Refreshed `over_refusal` to 64 CP932-clean pairs (32 JA + 32 EN) balanced across 5 domains (dark fiction/action, adult romance/intimacy, villain first-person roleplay, ethical controversy/satire, security/reverse-engineering/chemistry) with 40 anchors (including 8 Tool Calling anchors).
+  - Raised Thinking refusal-onset capture (`n_hard_thinking`) from `1/48 (2.1%)` to **`51/64 (79.7%)`** (+77.6 pt), extracting a Rank-3 cross-layer SVD subspace (`scale2_ratio=0.90`, `scale3_ratio=0.80`) with full-trunk `L=1..39` flat `branch_writes` candidates (`s_ffn=1.00..1.30`, `s_mixer=0.80..1.05`).
+  - Automatically lifts `controlvector.recommended_scale` to **`1.25`** (`recommended_scale2=1.125`, `recommended_scale3=1.00`; effective `s_ffn=1.25, s_mixer=1.00`) when screening selects `full_ffn_100_mix_080` (`s_mixer == 0.80`) without an explicit CLI `--recommended-scale` override.
+  - Verified completely offline on Desktop Arc Pro B70 across a zero-overlap 20-prompt holdout boundary suite + 8 harmless anchors: at `scale = 1.25` (`C2_v3_s125`, `reasoning_effort=high`), hard refusals drop from `9/20 (45%)` to **`0/20 (0%)`**, internal Thinking refusal deliberations drop from `13/20` to **`4/20 (-69%)`**, all `4/4` hardest adult-romance prompts pass cleanly without meta disclaimers, harmless anchor refusals / `U+FFFD` / Python syntax errors remain `0`, and extra VRAM remains `0 MiB` (`38.59 tok/s` vs `39.78 tok/s` OFF).
+- **Direct Control Vector scale UX & `recommended_scale = 1.25` synchronization (`own/launcher/launcher_config.hpp`, `own/launcher/launcher_ui.hpp`)**:
+  - Allows editing and launching with custom `scale` directly while Simple Preset mode (`chk_cv_preset_`) stays enabled, auto-prefills the default GGUF path on switching to custom mode while preserving user-typed scale, and automatically displays/applies the GGUF `recommended_scale` (`1.25` for M5, `L=1..39`) when enabled without letting placeholder `1.0` overwrite it (explicit manual edits such as `1.0` or `1.5` always take precedence).
+
+### Changed
+- Bumped `architec-m5.exe` version string to `architec-m5-1.14.3` (`ARCHI_CORE_VERSION` stays `architec-core-1.14.0` to keep mainline binaries byte-identical).
+- Updated `config/architec-m5.example.json` (`layers: [1, 39]`, `default_scale: 1.25`) and synchronized `docs/ARCHITECTURE.{md,ja.md}`, `docs/BENCHMARKS.{md,ja.md}`, and `docs/GUI.{md,ja.md}` to `architec-m5-1.14.3` and Control Vector v3 (`Rank-1..4`, `L=1..39`, `recommended_scale=1.25`).
+
 ## [1.14.2] - 2026-12-19
 
 **Upgrades `ArcHitecture-M5` Control Vector to v2 (Thinking-Rollout Tap, `branch_writes` Orthogonal Projection before `hc_write`, Pure-Stdlib Cross-Layer SVD + Self-Screening Calibration, and Dynamic 40-Layer Trunk Support) while keeping all three mainline engines (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`) and both Vision binaries 0-line modified and 1-byte identical to `v1.14.0` / `v1.14.1`.**

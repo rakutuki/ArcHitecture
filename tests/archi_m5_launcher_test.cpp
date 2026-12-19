@@ -461,14 +461,85 @@ static void test_m5_external_default_path_and_cvec_hotfix(const fs::path& base) 
         const std::wstring srv_cmd = join_argv(build_server_argv(L"python.exe", L"own/serve/server.py", L"active.json", eff_sc));
         CHECK(srv_cmd.find(L"--cvec-scale 1.5 ") != std::wstring::npos);
 
-        // Unedited default (1.0, explicit=false) still falls back to preset.scale
+        // Unedited default (1.0, explicit=false) still falls back to preset.scale (1.25)
         VerifiedCvecPreset cvp_rec = cvp;
         cvp_rec.scale = 1.25;
+        cvp_rec.has_recommended_scale = true;
         sc_cfg.cvec_scale = 1.0;
         sc_cfg.cvec_scale_explicit = false;
         LauncherConfig eff_def;
         CHECK(resolve_effective_cvec_config(sc_cfg, cvp_rec, eff_def, &sc_err) == true);
         CHECK(std::fabs(eff_def.cvec_scale - 1.25) < 1e-6);
+        const std::wstring srv_def = join_argv(build_server_argv(L"python.exe", L"own/serve/server.py", L"active.json", eff_def));
+        CHECK(srv_def.find(L"--cvec-scale 1.25 ") != std::wstring::npos);
+
+        // Explicit manual override to 1.0 takes precedence over GGUF recommended_scale=1.25
+        sc_cfg.cvec_scale = 1.0;
+        sc_cfg.cvec_scale_explicit = true;
+        LauncherConfig eff_man10;
+        CHECK(resolve_effective_cvec_config(sc_cfg, cvp_rec, eff_man10, &sc_err) == true);
+        CHECK(std::fabs(eff_man10.cvec_scale - 1.0) < 1e-6);
+        const std::wstring srv_man10 = join_argv(build_server_argv(L"python.exe", L"own/serve/server.py", L"active.json", eff_man10));
+        CHECK(srv_man10.find(L"--cvec-scale 1 ") != std::wstring::npos);
+
+        // Loading a config JSON with CVec OFF + use_preset=true + placeholder default_scale=1.0
+        // keeps cvec_scale_explicit=false so enabling CVec adopts recommended_scale=1.25 (not clobbered by 1.0)
+        const std::string m5_json_placeholder = R"({
+          "exe": "bin/architec-m5.exe",
+          "protocol": "mistral5",
+          "model_name": "architec-m5-nemochonk",
+          "control_vector": {"enabled": false, "preset": "auto", "use_preset": true, "layers": [1, 39], "default_scale": 1.0}
+        })";
+        LauncherConfig loaded_m5;
+        CHECK(load_config_from_json_string(m5_json_placeholder, loaded_m5, &sc_err));
+        CHECK(loaded_m5.cvec_scale_explicit == false);
+        loaded_m5.cvec_enabled = true;
+        LauncherConfig eff_loaded;
+        CHECK(resolve_effective_cvec_config(loaded_m5, cvp_rec, eff_loaded, &sc_err) == true);
+        CHECK(std::fabs(eff_loaded.cvec_scale - 1.25) < 1e-6);
+
+        // Rank-3 GGUF with recommended_scale=1.25, scale2_ratio=0.90, scale3_ratio=0.80 is auto-detected as 1.25
+        const fs::path v3_gguf = root / L"models" / L"control_vectors" / L"m5-3072d-selfcalib-over_refusal.gguf";
+        {
+            fs::create_directories(v3_gguf.parent_path());
+            std::ofstream ofs(v3_gguf, std::ios::binary | std::ios::trunc);
+            auto wr_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+            auto wr_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+            auto wr_f32 = [&](float v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+            auto wr_str = [&](const std::string& s) {
+                wr_u64(static_cast<uint64_t>(s.size()));
+                ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+            };
+            ofs.write("GGUF", 4);
+            wr_u32(3);
+            wr_u64(39 * 3);
+            wr_u64(8);
+            wr_str("general.architecture"); wr_u32(8); wr_str("controlvector");
+            wr_str("controlvector.layer_start"); wr_u32(4); wr_u32(1);
+            wr_str("controlvector.layer_end"); wr_u32(4); wr_u32(39);
+            wr_str("controlvector.rank"); wr_u32(4); wr_u32(3);
+            wr_str("controlvector.recommended_scale"); wr_u32(6); wr_f32(1.25f);
+            wr_str("controlvector.recommended_scale2"); wr_u32(6); wr_f32(1.125f);
+            wr_str("controlvector.scale2_ratio"); wr_u32(6); wr_f32(0.90f);
+            wr_str("controlvector.scale3_ratio"); wr_u32(6); wr_f32(0.80f);
+            for (uint32_t l = 1; l <= 39; ++l) {
+                wr_str("direction." + std::to_string(l)); wr_u32(1); wr_u64(3072); wr_u32(0); wr_u64(0);
+                wr_str("direction2." + std::to_string(l)); wr_u32(1); wr_u64(3072); wr_u32(0); wr_u64(0);
+                wr_str("direction3." + std::to_string(l)); wr_u32(1); wr_u64(3072); wr_u32(0); wr_u64(0);
+            }
+            wr_u32(0);
+        }
+        // Remove legacy pack-local file so root/models/control_vectors/m5-3072d-selfcalib-over_refusal.gguf is chosen
+        std::error_code rm_ec;
+        fs::remove(ext_m5 / L"m5_cvec_rank2.gguf", rm_ec);
+        const VerifiedCvecPreset cvp_v3 = detect_verified_cvec_preset(cfg, root, root / L"models");
+        CHECK(cvp_v3.eligible && cvp_v3.has_default_gguf && cvp_v3.has_recommended_scale);
+        CHECK(cvp_v3.rank == 3 && cvp_v3.layer_start == 1 && cvp_v3.layer_end == 39);
+        CHECK(std::fabs(cvp_v3.scale - 1.25) < 1e-6);
+        CHECK(std::fabs(cvp_v3.recommended_scale2 - 1.125) < 1e-6);
+        CHECK(std::fabs(cvp_v3.scale2_ratio - 0.90) < 1e-6);
+        // Restore pack-local dummy file for downstream check #8
+        write_minimal_cvec_gguf(ext_m5 / L"m5_cvec_rank2.gguf", 3072u, 4u, 35u);
     }
 
     // 8. GGUF dynamic trunk layer count (block_count=41, nextn_predict_layers=1 -> 40 trunk layers, 0..39 allowed, 40 rejected)

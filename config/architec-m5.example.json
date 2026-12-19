@@ -48,7 +48,7 @@
     "path": "",
     "mode": "project",
     "dir": "per-layer",
-    "layers": [4, 38],
-    "default_scale": 1.0
+    "layers": [1, 39],
+    "default_scale": 1.25
   }
 }

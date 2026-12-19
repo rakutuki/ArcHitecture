@@ -1586,11 +1586,15 @@ private:
             cfg_.loop_passes = (lm == 2) ? 2 : 3;
         }
 
+        bool pack_changed = false;
         int pidx = static_cast<int>(::SendMessageW(cmb_pack_, CB_GETCURSEL, 0, 0));
         if (pidx >= 0 && static_cast<size_t>(pidx) < packs_.size()) {
             std::string new_pack = wide_to_utf8(packs_[pidx].wstring());
-            bool pack_changed = (new_pack != cfg_.pack_dir);
+            pack_changed = (new_pack != cfg_.pack_dir);
             cfg_.pack_dir = new_pack;
+            if (pack_changed) {
+                cfg_.cvec_scale_explicit = false;
+            }
             if (resolve_pack && !cfg_.pack_dir.empty()) {
                 std::vector<std::string> notes;
                 const fs::path mroot = resolve_models_root(prefs_, root_dir_);
@@ -1610,13 +1614,15 @@ private:
         cfg_.cvec_enabled = (::SendMessageW(chk_cv_en_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         cfg_.cvec_use_preset = (::SendMessageW(chk_cv_preset_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         cfg_.cvec_path = wide_to_utf8(get_ctrl_text(edt_cv_path_));
-        try {
-            double sc = std::stod(wide_to_utf8(get_ctrl_text(edt_cv_scale_)));
-            if (std::isfinite(sc) && std::fabs(sc - cfg_.cvec_scale) > 1e-9) {
-                cfg_.cvec_scale = sc;
-                cfg_.cvec_scale_explicit = true;
-            }
-        } catch (...) {}
+        if (!pack_changed) {
+            try {
+                double sc = std::stod(wide_to_utf8(get_ctrl_text(edt_cv_scale_)));
+                if (std::isfinite(sc) && std::fabs(sc - cfg_.cvec_scale) > 1e-9) {
+                    cfg_.cvec_scale = sc;
+                    cfg_.cvec_scale_explicit = true;
+                }
+            } catch (...) {}
+        }
         int cm = static_cast<int>(::SendMessageW(cmb_cv_mode_, CB_GETCURSEL, 0, 0));
         cfg_.cvec_mode = (cm == 1) ? "add" : "project";
         int cd = static_cast<int>(::SendMessageW(cmb_cv_dir_, CB_GETCURSEL, 0, 0));
@@ -1653,6 +1659,28 @@ private:
     void update_cvec_preset_display() {
         const fs::path mroot = resolve_models_root(prefs_, root_dir_);
         cvec_preset_ = detect_verified_cvec_preset(cfg_, root_dir_, mroot);
+
+        // Keep scale edit box synchronized with GGUF recommended_scale (or M5 default 1.25)
+        // whenever the user has not explicitly edited a manual scale override.
+        if (cfg_.cvec_use_preset && !cfg_.cvec_scale_explicit && cvec_preset_.eligible) {
+            const double target_sc = cvec_preset_.has_recommended_scale
+                                         ? cvec_preset_.scale
+                                         : ((cvec_preset_.kind == VerifiedModelKind::VerifiedMistral5Normal)
+                                                ? cvec_preset_.scale
+                                                : 1.0);
+            if (std::isfinite(target_sc)) {
+                const std::wstring want_txt = utf8_to_wide(format_double_compact(target_sc));
+                if (std::fabs(cfg_.cvec_scale - target_sc) > 1e-6 ||
+                    (edt_cv_scale_ && get_ctrl_text(edt_cv_scale_) != want_txt)) {
+                    cfg_.cvec_scale = target_sc;
+                    if (edt_cv_scale_) {
+                        ++ui_programmatic_depth_;
+                        set_ctrl_text(edt_cv_scale_, want_txt);
+                        --ui_programmatic_depth_;
+                    }
+                }
+            }
+        }
 
         const bool is_m5_lg = is_m5_config_hint(cfg_) ||
                               (cvec_preset_.kind == VerifiedModelKind::VerifiedMistral5Normal);

@@ -565,7 +565,11 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
             double sc = v->as_double(1.0);
             if (std::isfinite(sc)) {
                 cfg.cvec_scale = sc;
-                cfg.cvec_scale_explicit = true;
+                // Keep placeholder default_scale=1.0 non-explicit when simple preset is active and CVec is OFF,
+                // so model GGUF recommended_scale (e.g. M5 v3 1.25) is not clobbered by 1.0 when enabled.
+                const bool is_unconfigured_placeholder =
+                    cfg.cvec_use_preset && !cfg.cvec_enabled && std::fabs(sc - 1.0) <= 1e-6;
+                cfg.cvec_scale_explicit = !is_unconfigured_placeholder;
             }
         }
         if (auto* lv = cv->find("layers"); lv && lv->is_array() && lv->aval.size() == 2) {
@@ -2678,6 +2682,7 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
         out.model_label = (info.kind == ModelPackKind::Mistral5_Nano)
                               ? info.display_name
                               : std::string("Mistral 5 Nano Preview [ArcHitecture-M5]");
+        out.scale = 1.25;  // M5 v3 C2_v3_s125 sweet-spot fallback when GGUF omits recommended_scale
         out.eligible = true;
     } else if (is_ds4) {
         out.kind = VerifiedModelKind::VerifiedDeepSeek41Normal;
@@ -4513,6 +4518,8 @@ inline void apply_factory_profile(FactoryProfileKind kind,
                                   const M5DefaultAssetPaths& m5_defs = M5DefaultAssetPaths{}) {
     cfg.factory_profile = kind;
     if (kind == FactoryProfileKind::Custom) return;
+    cfg.cvec_scale = 1.0;
+    cfg.cvec_scale_explicit = false;
 
     const auto discovered = discover_model_packs(cfg, root, models_root, false, m5_defs, true);
     auto find_pack = [&](ModelPackKind want, const std::string& pref_substr = "") -> fs::path {
@@ -4637,6 +4644,8 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             cfg.has_ds4_speed_mode = false;
             cfg.cvec_layer_start = 1;
             cfg.cvec_layer_end = 39;
+            cfg.cvec_scale = 1.25;
+            cfg.cvec_scale_explicit = false;
             cfg.vision_model.clear();
             cfg.vision_mmproj.clear();
             fs::path gg = find_m5_gguf_in_dir(p);
