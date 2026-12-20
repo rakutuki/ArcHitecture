@@ -430,6 +430,125 @@ public:
 
     bool last_decode_used_graph() const noexcept { return last_decode_used_graph_; }
 
+    /// Micro-profile every Decode & Prefill operator on the real loaded 30B weights (completes in ~5 seconds).
+    bool run_profile_ops(std::string& out_report, std::string& err) {
+        if (!loaded_ || !q_) { err = "engine not loaded"; return false; }
+        const auto& hp = model_.config();
+        const uint32_t D = hp.hidden_size;
+        const uint32_t FF = hp.intermediate_size;
+        const uint32_t QD = hp.q_dim();
+        const uint32_t KVD = hp.kv_dim();
+        const auto& DL0 = dev_layers_[0]; // Local SWA
+        const auto& DL3 = dev_layers_[hp.num_hidden_layers > 3u ? 3u : 0u]; // Global
+        const auto& KV0 = kv_.layer(0);
+        const auto& KV3 = kv_.layer(hp.num_hidden_layers > 3u ? 3u : 0u);
+
+        auto bench_ms = [&](int reps, auto&& fn) -> double {
+            fn();
+            q_->wait();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) fn();
+            q_->wait();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return ms / static_cast<double>(reps);
+        };
+
+        std::string s;
+        char buf[512];
+        auto emit = [&](const char* name, double ms, double bytes_moved) {
+            const double gbps = (ms > 0.0 && bytes_moved > 0.0) ? (bytes_moved / (ms * 1e6)) : 0.0;
+            std::snprintf(buf, sizeof(buf), "  %-34s : %8.3f ms  (%6.1f GB/s)\n", name, ms, gbps);
+            s += buf;
+        };
+
+        s += "=== Decode M=1 Single-Op Breakdown (Layer 0/3 real weights) ===\n";
+        double t_rmsnorm = bench_ms(20, [&] { kernels::launch_mg_rmsnorm(*q_, d_x_, DL0.attn_norm, d_norm_, 1u, D, hp.rms_norm_eps); });
+        double t_q81_d   = bench_ms(20, [&] { kernels::launch_mg_quantize_q81(*q_, d_norm_, d_x_q81_, D); });
+        double t_q81_ff  = bench_ms(20, [&] { kernels::launch_mg_quantize_q81(*q_, d_ffn_h_, d_x_q81_, FF); });
+        double t_wq      = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.wq.ptr, DL0.wq.gtype, d_norm_, d_q_, QD, D, false, d_x_q81_); });
+        double t_wk      = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.wk.ptr, DL0.wk.gtype, d_norm_, d_k_, KVD, D, false, d_x_q81_); });
+        double t_wo      = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.wo.ptr, DL0.wo.gtype, d_attn_out_, d_proj_, D, QD, false, d_x_q81_); });
+        double t_fg_dp4a = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.ffn_gate.ptr, DL0.ffn_gate.gtype, d_norm_, d_ffn_g_, FF, D, false, d_x_q81_); });
+        double t_fg_fp32 = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.ffn_gate.ptr, DL0.ffn_gate.gtype, d_norm_, d_ffn_g_, FF, D, false, nullptr); });
+        double t_fd_dp4a = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.ffn_down.ptr, DL0.ffn_down.gtype, d_ffn_h_, d_proj_, D, FF, false, d_x_q81_); });
+        double t_fd_fp32 = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.ffn_down.ptr, DL0.ffn_down.gtype, d_ffn_h_, d_proj_, D, FF, false, nullptr); });
+        double t_lm_dp4a = bench_ms(5,  [&] { kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false, d_x_q81_); });
+        double t_lm_fp32 = bench_ms(5,  [&] { kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false, nullptr); });
+        double t_post    = bench_ms(20, [&] { kernels::launch_mg_post_rmsnorm_residual_add(*q_, d_proj_, DL0.post_attention_norm, d_x_, 1u, D, hp.post_norm_eps); });
+        double t_swiglu  = bench_ms(20, [&] { kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, FF); });
+        double t_softcap = bench_ms(10, [&] { kernels::launch_mg_logit_scale_softcap(*q_, d_logits_, hp.vocab_size, hp.logit_scale, hp.final_logit_softcapping); });
+        double t_argmax  = bench_ms(10, [&] { kernels::launch_mg_argmax_t1(*q_, d_logits_, d_argmax_, hp.vocab_size); });
+
+        uint32_t pos_swa = (std::min)(hp.sliding_window, kv_.max_ctx() - 1u);
+        uint32_t pos_32k = (std::min)(32000u, kv_.max_ctx() - 1u);
+        double t_attn_swa = bench_ms(10, [&] {
+            kernels::launch_mg_decode_attn_t1(*q_, d_q_, KV0.d_k, KV0.d_v, d_attn_out_, nullptr, pos_swa,
+                                              hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
+                                              KV0.window_size, KV0.capacity_slots, true, hp.attn_kq_scale(),
+                                              d_attn_split_m_, d_attn_split_l_, d_attn_split_o_, 8u);
+        });
+        double t_attn_32k = bench_ms(10, [&] {
+            kernels::launch_mg_decode_attn_t1(*q_, d_q_, KV3.d_k, KV3.d_v, d_attn_out_, nullptr, pos_32k,
+                                              hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
+                                              KV3.window_size, KV3.capacity_slots, false, hp.attn_kq_scale(),
+                                              d_attn_split_m_, d_attn_split_l_, d_attn_split_o_, kAttnMaxSplits);
+        });
+
+        emit("rmsnorm(D)", t_rmsnorm, D * 8.0);
+        emit("q81_quant(D)", t_q81_d, D * 4.0);
+        emit("q81_quant(FF)", t_q81_ff, FF * 4.0);
+        emit("wq(4096x6656 dp4a)", t_wq, static_cast<double>(DL0.wq.nbytes));
+        emit("wk(256x6656 dp4a)", t_wk, static_cast<double>(DL0.wk.nbytes));
+        emit("wo(6656x4096 dp4a)", t_wo, static_cast<double>(DL0.wo.nbytes));
+        emit("ffn_gate(19968x6656 dp4a)", t_fg_dp4a, static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("ffn_gate(19968x6656 fp32)", t_fg_fp32, static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("ffn_down(6656x19968 dp4a)", t_fd_dp4a, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("ffn_down(6656x19968 fp32)", t_fd_fp32, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("lm_head(202048x6656 dp4a)", t_lm_dp4a, static_cast<double>(d_output_head_.nbytes));
+        emit("lm_head(202048x6656 fp32)", t_lm_fp32, static_cast<double>(d_output_head_.nbytes));
+        emit("post_norm_res_add", t_post, D * 12.0);
+        emit("swiglu(FF)", t_swiglu, FF * 12.0);
+        emit("decode_attn SWA(2048)", t_attn_swa, 2048.0 * 2.0 * 2.0 * hp.head_dim * 2.0);
+        emit("decode_attn Global(32K)", t_attn_32k, static_cast<double>(pos_32k) * 2.0 * 2.0 * hp.head_dim * 2.0);
+        emit("logit_softcap(202K)", t_softcap, hp.vocab_size * 8.0);
+        emit("argmax(202K)", t_argmax, hp.vocab_size * 4.0);
+
+        const double est_layer_dp4a = 2.0 * t_rmsnorm + 2.0 * t_q81_d + t_q81_ff + 2.0 * t_wq + 2.0 * t_wk + t_wo +
+                                      2.0 * t_fg_dp4a + t_fd_dp4a + 2.0 * t_post + t_swiglu;
+        const double est_tok_32k = 52.0 * est_layer_dp4a + 39.0 * t_attn_swa + 13.0 * t_attn_32k + t_lm_dp4a + t_softcap + t_argmax;
+        std::snprintf(buf, sizeof(buf), "  >> Est 52-layer 32K Decode (dp4a): %.2f ms (%.2f tok/s)\n",
+                      est_tok_32k, est_tok_32k > 0.0 ? 1000.0 / est_tok_32k : 0.0);
+        s += buf;
+
+        s += "\n=== Prefill T=512 Single-Op Breakdown ===\n";
+        const uint32_t Tp = (std::min)(512u, cfg_.prefill_chunk);
+        double p_deq_fg = bench_ms(5, [&] { kernels::launch_mg_dequant_to_bf16(*q_, DL0.ffn_gate.ptr, DL0.ffn_gate.gtype, d_bf16_scratch_, FF, D); });
+        double p_xconv  = bench_ms(5, [&] { kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, Tp, D); });
+        double p_xmx_fg = bench_ms(5, [&] { kernels::launch_mg_bf16_gemm(*q_, d_bf16_scratch_, d_norm_, d_ffn_g_, Tp, FF, D, false, d_x_bf16_, d_x_bf16_); });
+        double p_attn_swa = bench_ms(3, [&] {
+            kernels::launch_mg_prefill_attn(*q_, d_q_, KV0.d_k, KV0.d_v, d_attn_out_, 2048u, Tp,
+                                            hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
+                                            KV0.window_size, KV0.capacity_slots, true, hp.attn_kq_scale());
+        });
+        double p_attn_16k = bench_ms(3, [&] {
+            kernels::launch_mg_prefill_attn(*q_, d_q_, KV3.d_k, KV3.d_v, d_attn_out_, (std::min)(16000u, kv_.max_ctx() - Tp), Tp,
+                                            hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
+                                            KV3.window_size, KV3.capacity_slots, false, hp.attn_kq_scale());
+        });
+        emit("dequant_q4k_bf16(19968x6656)", p_deq_fg, static_cast<double>(DL0.ffn_gate.nbytes) + static_cast<double>(FF) * D * 2.0);
+        emit("convert_x_bf16(512x6656)", p_xconv, static_cast<double>(Tp) * D * 6.0);
+        emit("xmx_gemm(512x19968x6656)", p_xmx_fg, static_cast<double>(FF) * D * 2.0);
+        emit("prefill_attn SWA(T=512@2K)", p_attn_swa, 0.0);
+        emit("prefill_attn Global(T=512@16K)", p_attn_16k, 0.0);
+        const double tflops = (2.0 * Tp * FF * D) / (p_xmx_fg * 1e9);
+        std::snprintf(buf, sizeof(buf), "  >> XMX GEMM achieved: %.2f TFLOPS (xmx_supported=%s)\n",
+                      tflops, kernels::detail_mg_q::mg_device_supports_bf16_xmx_cached(q_->get_device()) ? "YES" : "NO");
+        s += buf;
+
+        out_report = std::move(s);
+        return true;
+    }
+
     /// Full CPU reference forward pass on the currently loaded GGUF model (for exact parity testing on synthetic/small models).
     bool forward_cpu_reference(const std::vector<int32_t>& tokens, std::vector<float>& out_last_logits, std::string& err) const {
         if (!model_.is_loaded() || tokens.empty()) {

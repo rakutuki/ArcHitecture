@@ -443,6 +443,9 @@ int main(int argc, char** argv) {
         } else if (a == "--inspect" && i + 1 < argc) {
             mode = "inspect";
             model_path = argv[++i];
+        } else if (a == "--profile-ops" && i + 1 < argc) {
+            mode = "profile";
+            model_path = argv[++i];
         } else if (a == "--bench-decode" && i + 1 < argc) {
             mode = "bench";
             model_path = argv[++i];
@@ -474,6 +477,22 @@ int main(int argc, char** argv) {
 
     if (mode == "inspect") {
         return run_inspect(model_path);
+    }
+
+    if (mode == "profile") {
+        archi_mg::MgEngineConfig cfg{};
+        cfg.model_path = model_path;
+        cfg.max_ctx = max_ctx;
+        cfg.prefill_chunk = prefill_chunk;
+        cfg.use_graph = false;
+        archi_mg::MgEngine eng;
+        std::string err, rep;
+        if (!eng.load(cfg, err) || !eng.run_profile_ops(rep, err)) {
+            std::fprintf(stderr, "[architec-mg] FAIL profile: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("%s", rep.c_str());
+        return 0;
     }
 
     if (mode == "bench" || mode == "generate") {
