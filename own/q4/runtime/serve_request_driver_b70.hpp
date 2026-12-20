@@ -2295,12 +2295,15 @@ inline int handle_gen_request(BindT& b) {
                     const auto em = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_mode(
                         o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"));
                     const char* mstr = em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::On ? "on"
-                                     : em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::Off ? "off" : "auto";
+                                     : em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::Off ? "off"
+                                     : em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::B70 ? "b70" : "auto";
                     std::fprintf(stderr, "architec serve: mtp_adaptive_window: active=%d mode=%s uma=%d\n",
                                  evict_adaptive_on ? 1 : 0, mstr, is_uma_igpu ? 1 : 0);
                 }
             }
-            archi_own::mtp_adaptive_q4::EvictWindowConfig evict_cfg;
+            archi_own::mtp_adaptive_q4::EvictWindowConfig evict_cfg =
+                archi_own::mtp_adaptive_q4::resolve_evict_window_config(
+                    o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu);
             archi_own::mtp_adaptive_q4::apply_evict_tau_env(archi::env::get("ARCHI_MTP_EVICT_TAU"), evict_cfg);
             archi_own::mtp_adaptive_q4::EvictAdaptiveWindowController evict_ctl(evict_cfg);
             const typename O::MtpMore draft_more = [&](int n, const float* pr) {

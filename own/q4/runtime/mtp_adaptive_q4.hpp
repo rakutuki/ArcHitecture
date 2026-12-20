@@ -184,14 +184,15 @@ inline int count_unique_routed_experts(const int32_t* ids, int n_tok, int k) {
     return n_uniq;
 }
 
-enum class MtpAdaptiveWindowMode { Auto, On, Off };
+enum class MtpAdaptiveWindowMode { Auto, On, Off, B70 };
 
-/// Validate and normalize `--mtp-adaptive-window auto|on|off`.
+/// Validate and normalize `--mtp-adaptive-window auto|on|off|b70`.
 inline bool parse_mtp_adaptive_window_cli(const std::string& raw, std::string& canonical_out) {
     const std::string v = detail::lower(raw);
     if (v.empty() || v == "auto") { canonical_out = "auto"; return true; }
     if (v == "on" || v == "1" || v == "true" || v == "yes") { canonical_out = "on"; return true; }
     if (v == "off" || v == "0" || v == "false" || v == "no" || v == "none") { canonical_out = "off"; return true; }
+    if (v == "b70") { canonical_out = "b70"; return true; }
     return false;
 }
 
@@ -206,7 +207,11 @@ inline MtpAdaptiveWindowMode resolve_mtp_adaptive_window_mode(const std::string&
     auto is_on = [](const std::string& s) {
         return s == "1" || s == "on" || s == "true" || s == "yes";
     };
+    auto is_b70 = [](const std::string& s) {
+        return s == "b70";
+    };
     if (is_off(e) || is_off(c)) return MtpAdaptiveWindowMode::Off;
+    if (is_b70(e) || is_b70(c)) return MtpAdaptiveWindowMode::B70;
     if (is_on(e) || is_on(c)) return MtpAdaptiveWindowMode::On;
     return MtpAdaptiveWindowMode::Auto;
 }
@@ -214,13 +219,13 @@ inline MtpAdaptiveWindowMode resolve_mtp_adaptive_window_mode(const std::string&
 /// Effective activation predicate:
 /// - Never active when MTP is disabled (`!use_mtp`) or when per-request `min-p` rule is active (`minp_rule`).
 /// - In `Auto` mode (default), activates automatically on UMA integrated GPUs (`is_uma_igpu == true`), leaving
-///   discrete Desktop GPUs (e.g. Arc Pro B70) and MTP-OFF 0-ULP paths completely untouched.
+///   discrete Desktop GPUs (e.g. Arc Pro B70) and MTP-OFF 0-ULP paths completely untouched unless `b70` / `on` is chosen.
 inline bool resolve_mtp_adaptive_window_active(const std::string& cli_val, const char* env_val,
                                                bool is_uma_igpu, bool use_mtp, bool minp_rule) {
     if (!use_mtp || minp_rule) return false;
     const MtpAdaptiveWindowMode m = resolve_mtp_adaptive_window_mode(cli_val, env_val);
     if (m == MtpAdaptiveWindowMode::Off) return false;
-    if (m == MtpAdaptiveWindowMode::On) return true;
+    if (m == MtpAdaptiveWindowMode::On || m == MtpAdaptiveWindowMode::B70) return true;
     return is_uma_igpu;
 }
 
@@ -240,7 +245,32 @@ struct EvictWindowConfig {
     double calib_decay = 0.97;
     double gamma_min = 0.55;
     double gamma_max = 1.30;
+
+    /// Post-v1.15.1 Stage 5A: Discrete Arc Pro B70 early-break profile (100% VRAM-resident Verify).
+    /// Never discards already-drafted tokens (verify thresholds = 0.0); only skips launching the next
+    /// 417 MB MTP Head step when single-step or cumulative survival confidence is very low.
+    static EvictWindowConfig b70_early_break() {
+        EvictWindowConfig c;
+        c.tau_w2 = 0.0;
+        c.tau_draft_1 = 0.18;
+        c.tau_draft_2 = 0.15;
+        c.step_floor = 0.20;
+        c.tau_verify_3 = 0.0;
+        c.verify_3_last_floor = 0.0;
+        c.tau_verify_4 = 0.0;
+        c.verify_4_last_floor = 0.0;
+        return c;
+    }
 };
+
+inline EvictWindowConfig resolve_evict_window_config(const std::string& cli_val, const char* env_val,
+                                                     bool is_uma_igpu) {
+    const MtpAdaptiveWindowMode m = resolve_mtp_adaptive_window_mode(cli_val, env_val);
+    if (m == MtpAdaptiveWindowMode::B70 || (!is_uma_igpu && m == MtpAdaptiveWindowMode::Auto)) {
+        return EvictWindowConfig::b70_early_break();
+    }
+    return EvictWindowConfig{};
+}
 
 /// Optional diagnostic override `ARCHI_MTP_EVICT_TAU="tau_d1,tau_d2[,tau_w2,tau_v3,tau_v4]"`.
 inline void apply_evict_tau_env(const char* env_val, EvictWindowConfig& cfg) {
@@ -337,7 +367,9 @@ public:
                 if (k_avail >= 3) {
                     const double q2 = calibrated_q(probs[2]);
                     const double conf3 = conf_cum * q2;
-                    const double tau4 = std::clamp(cfg_.tau_verify_4 + moe_scatter_bias(), 0.10, 0.80);
+                    const double tau4 = (cfg_.tau_verify_4 <= 0.0)
+                                            ? 0.0
+                                            : std::clamp(cfg_.tau_verify_4 + moe_scatter_bias(), 0.10, 0.80);
                     if (q2 >= cfg_.verify_4_last_floor && conf3 >= tau4) {
                         w = 4;
                         conf_cum = conf3;

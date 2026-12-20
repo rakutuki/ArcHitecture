@@ -1114,7 +1114,8 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             if (v == "auto") o.mtp_adaptive_window = "auto";
             else if (v == "on" || v == "1" || v == "true" || v == "yes") o.mtp_adaptive_window = "on";
             else if (v == "off" || v == "0" || v == "false" || v == "no" || v == "none") o.mtp_adaptive_window = "off";
-            else return fail("architec generate: --mtp-adaptive-window takes auto, on, or off");
+            else if (v == "b70") o.mtp_adaptive_window = "b70";
+            else return fail("architec generate: --mtp-adaptive-window takes auto, on, off, or b70");
         }
         else if (a == "--cvec-tap-in") o.cvec_tap_in = next("--cvec-tap-in");
         else if (a == "--cvec-tap-out") o.cvec_tap_out = next("--cvec-tap-out");
