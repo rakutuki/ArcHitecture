@@ -42,6 +42,7 @@
 #include "kernels/iq_dequant_b70.hpp"
 #include "kernels/xmx_gemm_b70.hpp"
 #include "mxfp4_b70.hpp"
+#include "ds4_xmx_gemm_b70.hpp"
 #include "../memory/ds4_tree_spec.hpp"
 
 namespace archi_own::ds4_sycl {
@@ -1333,6 +1334,550 @@ struct BatchedExpertDeterministicReduceKernel {
     }
 };
 
+// =================================================================================================
+// Phase XT-8B-2: SLM-LUT + Shared-X Multi-Row (16 rows/WG, 1 SG/row, 0 tail barrier) Batched MoE
+// Specialized for Target IQ1_S (8 KiB SLM LUT) and DSpark IQ2_XXS (2 KiB SLM LUT).
+// =================================================================================================
+
+/// Lightweight 1-WI Pinned USM stage marker for zero-wait async GPU stage profiling (`--profile-stages 1`).
+struct Ds4StageMarkerKernel {
+    volatile uint32_t* marker_slot;
+    const uint32_t* step_seq_ptr;
+    uint32_t immediate_seq;
+
+    void operator()(sycl::id<1>) const {
+        const uint32_t seq = (step_seq_ptr != nullptr) ? *step_seq_ptr : immediate_seq;
+        sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system,
+                         sycl::access::address_space::global_space>
+            ref(*const_cast<uint32_t*>(marker_slot));
+        ref.store(seq, sycl::memory_order::release);
+    }
+};
+
+/// Optimized IQ1_S Fused Gate + Up + Asymmetric SwiGLU (16 rows/WG = 16 SG = 256 WI, 8 KiB SLM LUT + SLM X).
+template <int MAX_NT>
+struct BatchedExpertGateUpSwigluIq1sOptKernel {
+    static constexpr uint32_t kRowsPerWg = 16u;
+    static constexpr uint32_t kWg = 256u;  // 16 subgroups of 16 lanes
+
+    const Ds4ExpertTaskDesc* tasks;
+    const float* X;
+    float* batched_act;
+    uint32_t n_tasks;
+    uint32_t D;
+    uint32_t d_ff;
+    size_t gu_rb;
+    size_t up_off;
+    float clamp_val;
+    sycl::local_accessor<uint32_t, 1> s_lut;  // [2048] (8 KiB)
+    sycl::local_accessor<float, 1> s_x;       // [MAX_NT * 256] (1..6 KiB)
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<2> it) const {
+#pragma clang fp reciprocal(off)
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t task_idx = (uint32_t) it.get_group(0);
+        const uint32_t r_base = (uint32_t) it.get_group(1) * kRowsPerWg;
+        if (task_idx >= n_tasks || r_base >= d_ff) return;
+
+        const Ds4ExpertTaskDesc td = tasks[task_idx];
+        const uint32_t nt = (MAX_NT == 1) ? (td.nt > 0u ? 1u : 0u) : td.nt;
+        if (nt == 0u) return;
+
+        const uint32_t lid = (uint32_t) it.get_local_id(1);
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();  // 0..15 -> row offset
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();   // 0..15
+        const uint32_t r = r_base + sg_id;
+        const bool valid_r = (r < d_ff);
+
+        // 1. Cooperative 8 KiB IQ1_S grid load into SLM (8 words/WI, amortized across 16 rows x 20 SBs = 320x!)
+        const uint32_t lut_base = lid * 8u;
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            s_lut[lut_base + i] = own::iq_ggml::iq1s_grid_gpu[lut_base + i];
+        }
+
+        const uint8_t* wg_row = valid_r ? (td.blob + (size_t) r * gu_rb) : nullptr;
+        const uint8_t* wu_row = valid_r ? (td.blob + up_off + (size_t) r * gu_rb) : nullptr;
+
+        float g_acc[MAX_NT];
+        float u_acc[MAX_NT];
+#pragma unroll
+        for (int c = 0; c < MAX_NT; ++c) {
+            g_acc[c] = 0.0f;
+            u_acc[c] = 0.0f;
+        }
+
+        const uint32_t ib = lane >> 1;  // 0..7
+        const uint32_t h2 = lane & 1u;  // 0..1
+        const int64_t nsb = (int64_t) (D / 256u);
+
+        auto accum_sb = [&](const own::iq_ggml::block_iq1_s* blk, float* acc) {
+            const int qh = (int) blk->qh[ib];
+            const float d = (float) blk->d * (float) (2 * ((qh >> 12) & 7) + 1);
+            const float delta = (qh & 0x8000) ? (-1.0f - own::iq_ggml::IQ1S_DELTA) : (-1.0f + own::iq_ggml::IQ1S_DELTA);
+            float qd[MAX_NT];
+            float xs[MAX_NT];
+#pragma unroll
+            for (int c = 0; c < MAX_NT; ++c) { qd[c] = 0.0f; xs[c] = 0.0f; }
+
+#pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                const uint32_t il = h2 * 2u + p;
+                const uint32_t y_off = ib * 32u + il * 8u;
+                const uint32_t idx = (uint32_t) blk->qs[4u * ib + il] | (((uint32_t) ((qh >> (3u * il)) & 7u)) << 8);
+                const uint32_t g = s_lut[idx];
+                const uint32_t g0 = g & 0x0f0f0f0fu;
+                const uint32_t g1 = (g >> 4) & 0x0f0f0f0fu;
+                const float q0 = (float) (int8_t) (g0 & 0xFFu);
+                const float q1 = (float) (int8_t) ((g0 >> 8) & 0xFFu);
+                const float q2 = (float) (int8_t) ((g0 >> 16) & 0xFFu);
+                const float q3 = (float) (int8_t) ((g0 >> 24) & 0xFFu);
+                const float q4 = (float) (int8_t) (g1 & 0xFFu);
+                const float q5 = (float) (int8_t) ((g1 >> 8) & 0xFFu);
+                const float q6 = (float) (int8_t) ((g1 >> 16) & 0xFFu);
+                const float q7 = (float) (int8_t) ((g1 >> 24) & 0xFFu);
+                if constexpr (MAX_NT == 1) {
+                    const float* x0 = &s_x[y_off];
+                    const float x_0 = x0[0], x_1 = x0[1], x_2 = x0[2], x_3 = x0[3];
+                    const float x_4 = x0[4], x_5 = x0[5], x_6 = x0[6], x_7 = x0[7];
+                    qd[0] = sycl::fma(q0, x_0, qd[0]); qd[0] = sycl::fma(q1, x_1, qd[0]);
+                    qd[0] = sycl::fma(q2, x_2, qd[0]); qd[0] = sycl::fma(q3, x_3, qd[0]);
+                    qd[0] = sycl::fma(q4, x_4, qd[0]); qd[0] = sycl::fma(q5, x_5, qd[0]);
+                    qd[0] = sycl::fma(q6, x_6, qd[0]); qd[0] = sycl::fma(q7, x_7, qd[0]);
+                    xs[0] += ((x_0 + x_1) + (x_2 + x_3)) + ((x_4 + x_5) + (x_6 + x_7));
+                } else {
+                    for (uint32_t c = 0u; c < nt; ++c) {
+                        const float* x0 = &s_x[(size_t) c * 256u + y_off];
+                        const float x_0 = x0[0], x_1 = x0[1], x_2 = x0[2], x_3 = x0[3];
+                        const float x_4 = x0[4], x_5 = x0[5], x_6 = x0[6], x_7 = x0[7];
+                        qd[c] = sycl::fma(q0, x_0, qd[c]); qd[c] = sycl::fma(q1, x_1, qd[c]);
+                        qd[c] = sycl::fma(q2, x_2, qd[c]); qd[c] = sycl::fma(q3, x_3, qd[c]);
+                        qd[c] = sycl::fma(q4, x_4, qd[c]); qd[c] = sycl::fma(q5, x_5, qd[c]);
+                        qd[c] = sycl::fma(q6, x_6, qd[c]); qd[c] = sycl::fma(q7, x_7, qd[c]);
+                        xs[c] += ((x_0 + x_1) + (x_2 + x_3)) + ((x_4 + x_5) + (x_6 + x_7));
+                    }
+                }
+            }
+            if constexpr (MAX_NT == 1) {
+                acc[0] = sycl::fma(d, sycl::fma(delta, xs[0], qd[0]), acc[0]);
+            } else {
+                for (uint32_t c = 0u; c < nt; ++c) {
+                    acc[c] = sycl::fma(d, sycl::fma(delta, xs[c], qd[c]), acc[c]);
+                }
+            }
+        };
+
+        for (int64_t sb = 0; sb < nsb; ++sb) {
+            const size_t k0 = (size_t) sb * 256u;
+            if constexpr (MAX_NT == 1) {
+                s_x[lid] = X[(size_t) td.tids[0] * D + k0 + lid];
+            } else {
+                for (uint32_t c = 0u; c < nt; ++c) {
+                    s_x[(size_t) c * 256u + lid] = X[(size_t) td.tids[c] * D + k0 + lid];
+                }
+            }
+            sycl::group_barrier(grp);
+
+            if (valid_r) {
+                const auto* bg = reinterpret_cast<const own::iq_ggml::block_iq1_s*>(wg_row) + sb;
+                const auto* bu = reinterpret_cast<const own::iq_ggml::block_iq1_s*>(wu_row) + sb;
+                accum_sb(bg, g_acc);
+                accum_sb(bu, u_acc);
+            }
+            if (sb + 1 < nsb) sycl::group_barrier(grp);
+        }
+
+        if (valid_r) {
+            for (uint32_t c = 0u; c < nt; ++c) {
+                float g = sycl::reduce_over_group(sg, g_acc[c], sycl::plus<float>());
+                float u = sycl::reduce_over_group(sg, u_acc[c], sycl::plus<float>());
+                if (lane == 0u) {
+                    if (g > clamp_val) g = clamp_val;
+                    if (u > clamp_val) u = clamp_val;
+                    if (u < -clamp_val) u = -clamp_val;
+                    batched_act[(size_t) (td.out_slot_base + c) * d_ff + r] = (g / (1.0f + sycl::exp(-g))) * u;
+                }
+            }
+        }
+    }
+};
+
+/// Optimized IQ1_S Down Projection (16 rows/WG = 16 SG = 256 WI, 8 KiB SLM LUT + SLM act).
+template <int MAX_NT>
+struct BatchedExpertDownIq1sOptKernel {
+    static constexpr uint32_t kRowsPerWg = 16u;
+    static constexpr uint32_t kWg = 256u;
+
+    const Ds4ExpertTaskDesc* tasks;
+    const float* batched_act;
+    float* batched_out;
+    uint32_t n_tasks;
+    uint32_t D;
+    uint32_t d_ff;
+    size_t d_rb;
+    size_t down_off;
+    sycl::local_accessor<uint32_t, 1> s_lut;  // [2048]
+    sycl::local_accessor<float, 1> s_x;       // [MAX_NT * 256]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<2> it) const {
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t task_idx = (uint32_t) it.get_group(0);
+        const uint32_t r_base = (uint32_t) it.get_group(1) * kRowsPerWg;
+        if (task_idx >= n_tasks || r_base >= D) return;
+
+        const Ds4ExpertTaskDesc td = tasks[task_idx];
+        const uint32_t nt = (MAX_NT == 1) ? (td.nt > 0u ? 1u : 0u) : td.nt;
+        if (nt == 0u) return;
+
+        const uint32_t lid = (uint32_t) it.get_local_id(1);
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t r = r_base + sg_id;
+        const bool valid_r = (r < D);
+
+        const uint32_t lut_base = lid * 8u;
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            s_lut[lut_base + i] = own::iq_ggml::iq1s_grid_gpu[lut_base + i];
+        }
+
+        const uint8_t* wd_row = valid_r ? (td.blob + down_off + (size_t) r * d_rb) : nullptr;
+        const float* act_base = batched_act + (size_t) td.out_slot_base * d_ff;
+
+        float acc[MAX_NT];
+#pragma unroll
+        for (int c = 0; c < MAX_NT; ++c) acc[c] = 0.0f;
+
+        const uint32_t ib = lane >> 1;
+        const uint32_t h2 = lane & 1u;
+        const int64_t nsb = (int64_t) (d_ff / 256u);
+
+        for (int64_t sb = 0; sb < nsb; ++sb) {
+            const size_t k0 = (size_t) sb * 256u;
+            if constexpr (MAX_NT == 1) {
+                s_x[lid] = act_base[k0 + lid];
+            } else {
+                for (uint32_t c = 0u; c < nt; ++c) {
+                    s_x[(size_t) c * 256u + lid] = act_base[(size_t) c * d_ff + k0 + lid];
+                }
+            }
+            sycl::group_barrier(grp);
+
+            if (valid_r) {
+                const auto* blk = reinterpret_cast<const own::iq_ggml::block_iq1_s*>(wd_row) + sb;
+                const int qh = (int) blk->qh[ib];
+                const float d = (float) blk->d * (float) (2 * ((qh >> 12) & 7) + 1);
+                const float delta = (qh & 0x8000) ? (-1.0f - own::iq_ggml::IQ1S_DELTA) : (-1.0f + own::iq_ggml::IQ1S_DELTA);
+                float qd[MAX_NT];
+                float xs[MAX_NT];
+#pragma unroll
+                for (int c = 0; c < MAX_NT; ++c) { qd[c] = 0.0f; xs[c] = 0.0f; }
+
+#pragma unroll
+                for (uint32_t p = 0u; p < 2u; ++p) {
+                    const uint32_t il = h2 * 2u + p;
+                    const uint32_t y_off = ib * 32u + il * 8u;
+                    const uint32_t idx = (uint32_t) blk->qs[4u * ib + il] | (((uint32_t) ((qh >> (3u * il)) & 7u)) << 8);
+                    const uint32_t g = s_lut[idx];
+                    const uint32_t g0 = g & 0x0f0f0f0fu;
+                    const uint32_t g1 = (g >> 4) & 0x0f0f0f0fu;
+                    const float q0 = (float) (int8_t) (g0 & 0xFFu);
+                    const float q1 = (float) (int8_t) ((g0 >> 8) & 0xFFu);
+                    const float q2 = (float) (int8_t) ((g0 >> 16) & 0xFFu);
+                    const float q3 = (float) (int8_t) ((g0 >> 24) & 0xFFu);
+                    const float q4 = (float) (int8_t) (g1 & 0xFFu);
+                    const float q5 = (float) (int8_t) ((g1 >> 8) & 0xFFu);
+                    const float q6 = (float) (int8_t) ((g1 >> 16) & 0xFFu);
+                    const float q7 = (float) (int8_t) ((g1 >> 24) & 0xFFu);
+                    if constexpr (MAX_NT == 1) {
+                        const float* x0 = &s_x[y_off];
+                        const float x_0 = x0[0], x_1 = x0[1], x_2 = x0[2], x_3 = x0[3];
+                        const float x_4 = x0[4], x_5 = x0[5], x_6 = x0[6], x_7 = x0[7];
+                        qd[0] = sycl::fma(q0, x_0, qd[0]); qd[0] = sycl::fma(q1, x_1, qd[0]);
+                        qd[0] = sycl::fma(q2, x_2, qd[0]); qd[0] = sycl::fma(q3, x_3, qd[0]);
+                        qd[0] = sycl::fma(q4, x_4, qd[0]); qd[0] = sycl::fma(q5, x_5, qd[0]);
+                        qd[0] = sycl::fma(q6, x_6, qd[0]); qd[0] = sycl::fma(q7, x_7, qd[0]);
+                        xs[0] += ((x_0 + x_1) + (x_2 + x_3)) + ((x_4 + x_5) + (x_6 + x_7));
+                    } else {
+                        for (uint32_t c = 0u; c < nt; ++c) {
+                            const float* x0 = &s_x[(size_t) c * 256u + y_off];
+                            const float x_0 = x0[0], x_1 = x0[1], x_2 = x0[2], x_3 = x0[3];
+                            const float x_4 = x0[4], x_5 = x0[5], x_6 = x0[6], x_7 = x0[7];
+                            qd[c] = sycl::fma(q0, x_0, qd[c]); qd[c] = sycl::fma(q1, x_1, qd[c]);
+                            qd[c] = sycl::fma(q2, x_2, qd[c]); qd[c] = sycl::fma(q3, x_3, qd[c]);
+                            qd[c] = sycl::fma(q4, x_4, qd[c]); qd[c] = sycl::fma(q5, x_5, qd[c]);
+                            qd[c] = sycl::fma(q6, x_6, qd[c]); qd[c] = sycl::fma(q7, x_7, qd[c]);
+                            xs[c] += ((x_0 + x_1) + (x_2 + x_3)) + ((x_4 + x_5) + (x_6 + x_7));
+                        }
+                    }
+                }
+                if constexpr (MAX_NT == 1) {
+                    acc[0] = sycl::fma(d, sycl::fma(delta, xs[0], qd[0]), acc[0]);
+                } else {
+                    for (uint32_t c = 0u; c < nt; ++c) {
+                        acc[c] = sycl::fma(d, sycl::fma(delta, xs[c], qd[c]), acc[c]);
+                    }
+                }
+            }
+            if (sb + 1 < nsb) sycl::group_barrier(grp);
+        }
+
+        if (valid_r) {
+            for (uint32_t c = 0u; c < nt; ++c) {
+                const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+                if (lane == 0u) {
+                    batched_out[(size_t) (td.out_slot_base + c) * D + r] = s;
+                }
+            }
+        }
+    }
+};
+
+/// Optimized IQ2_XXS Fused Gate + Up + Asymmetric SwiGLU (16 rows/WG = 16 SG = 256 WI, 2 KiB SLM LUT + SLM X).
+/// Accelerates DSpark 3-layer Routed Experts (82.3% of DSpark GGUF bytes).
+template <int MAX_NT>
+struct BatchedExpertGateUpSwigluIq2xxsOptKernel {
+    static constexpr uint32_t kRowsPerWg = 16u;
+    static constexpr uint32_t kWg = 256u;
+
+    const Ds4ExpertTaskDesc* tasks;
+    const float* X;
+    float* batched_act;
+    uint32_t n_tasks;
+    uint32_t D;
+    uint32_t d_ff;
+    size_t gu_rb;
+    size_t up_off;
+    float clamp_val;
+    sycl::local_accessor<uint64_t, 1> s_lut;  // [256] (2 KiB)
+    sycl::local_accessor<float, 1> s_x;       // [MAX_NT * 256]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<2> it) const {
+#pragma clang fp reciprocal(off)
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t task_idx = (uint32_t) it.get_group(0);
+        const uint32_t r_base = (uint32_t) it.get_group(1) * kRowsPerWg;
+        if (task_idx >= n_tasks || r_base >= d_ff) return;
+
+        const Ds4ExpertTaskDesc td = tasks[task_idx];
+        const uint32_t nt = (MAX_NT == 1) ? (td.nt > 0u ? 1u : 0u) : td.nt;
+        if (nt == 0u) return;
+
+        const uint32_t lid = (uint32_t) it.get_local_id(1);
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t r = r_base + sg_id;
+        const bool valid_r = (r < d_ff);
+
+        s_lut[lid] = own::iq_ggml::iq2xxs_grid[lid];
+
+        const uint8_t* wg_row = valid_r ? (td.blob + (size_t) r * gu_rb) : nullptr;
+        const uint8_t* wu_row = valid_r ? (td.blob + up_off + (size_t) r * gu_rb) : nullptr;
+
+        float g_acc[MAX_NT];
+        float u_acc[MAX_NT];
+#pragma unroll
+        for (int c = 0; c < MAX_NT; ++c) { g_acc[c] = 0.0f; u_acc[c] = 0.0f; }
+
+        const uint32_t ib = lane >> 1;
+        const uint32_t h2 = lane & 1u;
+        const int64_t nsb = (int64_t) (D / 256u);
+
+        auto accum_sb = [&](const own::iq_ggml::block_iq2_xxs* blk, float* acc) {
+            const uint16_t* q2 = blk->qs + 4u * ib;
+            const uint32_t aux32 = (uint32_t) q2[2] | ((uint32_t) q2[3] << 16);
+            const float d = (float) blk->d * (0.5f + (float) (aux32 >> 28)) * 0.25f;
+            float qd[MAX_NT];
+#pragma unroll
+            for (int c = 0; c < MAX_NT; ++c) qd[c] = 0.0f;
+
+#pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                const uint32_t il = h2 * 2u + p;
+                const uint32_t y_off = ib * 32u + il * 8u;
+                const uint8_t aux8 = (uint8_t) (q2[il >> 1] >> (8u * (il & 1u)));
+                const uint64_t grid = s_lut[aux8];
+                const uint32_t signs = own::iq_prim::ksigns_byte((uint8_t) ((aux32 >> (7u * il)) & 127u));
+                float wv[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float mag = (float) (int) (uint8_t) (grid >> (8 * j));
+                    wv[j] = (signs & (1u << j)) ? -mag : mag;
+                }
+                if constexpr (MAX_NT == 1) {
+                    const float* x0 = &s_x[y_off];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) qd[0] = sycl::fma(wv[j], x0[j], qd[0]);
+                } else {
+                    for (uint32_t c = 0u; c < nt; ++c) {
+                        const float* x0 = &s_x[(size_t) c * 256u + y_off];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) qd[c] = sycl::fma(wv[j], x0[j], qd[c]);
+                    }
+                }
+            }
+            if constexpr (MAX_NT == 1) {
+                acc[0] = sycl::fma(d, qd[0], acc[0]);
+            } else {
+                for (uint32_t c = 0u; c < nt; ++c) acc[c] = sycl::fma(d, qd[c], acc[c]);
+            }
+        };
+
+        for (int64_t sb = 0; sb < nsb; ++sb) {
+            const size_t k0 = (size_t) sb * 256u;
+            if constexpr (MAX_NT == 1) {
+                s_x[lid] = X[(size_t) td.tids[0] * D + k0 + lid];
+            } else {
+                for (uint32_t c = 0u; c < nt; ++c) {
+                    s_x[(size_t) c * 256u + lid] = X[(size_t) td.tids[c] * D + k0 + lid];
+                }
+            }
+            sycl::group_barrier(grp);
+
+            if (valid_r) {
+                const auto* bg = reinterpret_cast<const own::iq_ggml::block_iq2_xxs*>(wg_row) + sb;
+                const auto* bu = reinterpret_cast<const own::iq_ggml::block_iq2_xxs*>(wu_row) + sb;
+                accum_sb(bg, g_acc);
+                accum_sb(bu, u_acc);
+            }
+            if (sb + 1 < nsb) sycl::group_barrier(grp);
+        }
+
+        if (valid_r) {
+            for (uint32_t c = 0u; c < nt; ++c) {
+                float g = sycl::reduce_over_group(sg, g_acc[c], sycl::plus<float>());
+                float u = sycl::reduce_over_group(sg, u_acc[c], sycl::plus<float>());
+                if (lane == 0u) {
+                    if (g > clamp_val) g = clamp_val;
+                    if (u > clamp_val) u = clamp_val;
+                    if (u < -clamp_val) u = -clamp_val;
+                    batched_act[(size_t) (td.out_slot_base + c) * d_ff + r] = (g / (1.0f + sycl::exp(-g))) * u;
+                }
+            }
+        }
+    }
+};
+
+/// Optimized IQ2_XXS Down Projection (16 rows/WG = 16 SG = 256 WI, 2 KiB SLM LUT + SLM act).
+template <int MAX_NT>
+struct BatchedExpertDownIq2xxsOptKernel {
+    static constexpr uint32_t kRowsPerWg = 16u;
+    static constexpr uint32_t kWg = 256u;
+
+    const Ds4ExpertTaskDesc* tasks;
+    const float* batched_act;
+    float* batched_out;
+    uint32_t n_tasks;
+    uint32_t D;
+    uint32_t d_ff;
+    size_t d_rb;
+    size_t down_off;
+    sycl::local_accessor<uint64_t, 1> s_lut;  // [256]
+    sycl::local_accessor<float, 1> s_x;       // [MAX_NT * 256]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<2> it) const {
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t task_idx = (uint32_t) it.get_group(0);
+        const uint32_t r_base = (uint32_t) it.get_group(1) * kRowsPerWg;
+        if (task_idx >= n_tasks || r_base >= D) return;
+
+        const Ds4ExpertTaskDesc td = tasks[task_idx];
+        const uint32_t nt = (MAX_NT == 1) ? (td.nt > 0u ? 1u : 0u) : td.nt;
+        if (nt == 0u) return;
+
+        const uint32_t lid = (uint32_t) it.get_local_id(1);
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t r = r_base + sg_id;
+        const bool valid_r = (r < D);
+
+        s_lut[lid] = own::iq_ggml::iq2xxs_grid[lid];
+
+        const uint8_t* wd_row = valid_r ? (td.blob + down_off + (size_t) r * d_rb) : nullptr;
+        const float* act_base = batched_act + (size_t) td.out_slot_base * d_ff;
+
+        float acc[MAX_NT];
+#pragma unroll
+        for (int c = 0; c < MAX_NT; ++c) acc[c] = 0.0f;
+
+        const uint32_t ib = lane >> 1;
+        const uint32_t h2 = lane & 1u;
+        const int64_t nsb = (int64_t) (d_ff / 256u);
+
+        for (int64_t sb = 0; sb < nsb; ++sb) {
+            const size_t k0 = (size_t) sb * 256u;
+            if constexpr (MAX_NT == 1) {
+                s_x[lid] = act_base[k0 + lid];
+            } else {
+                for (uint32_t c = 0u; c < nt; ++c) {
+                    s_x[(size_t) c * 256u + lid] = act_base[(size_t) c * d_ff + k0 + lid];
+                }
+            }
+            sycl::group_barrier(grp);
+
+            if (valid_r) {
+                const auto* blk = reinterpret_cast<const own::iq_ggml::block_iq2_xxs*>(wd_row) + sb;
+                const uint16_t* q2 = blk->qs + 4u * ib;
+                const uint32_t aux32 = (uint32_t) q2[2] | ((uint32_t) q2[3] << 16);
+                const float d = (float) blk->d * (0.5f + (float) (aux32 >> 28)) * 0.25f;
+                float qd[MAX_NT];
+#pragma unroll
+                for (int c = 0; c < MAX_NT; ++c) qd[c] = 0.0f;
+
+#pragma unroll
+                for (uint32_t p = 0u; p < 2u; ++p) {
+                    const uint32_t il = h2 * 2u + p;
+                    const uint32_t y_off = ib * 32u + il * 8u;
+                    const uint8_t aux8 = (uint8_t) (q2[il >> 1] >> (8u * (il & 1u)));
+                    const uint64_t grid = s_lut[aux8];
+                    const uint32_t signs = own::iq_prim::ksigns_byte((uint8_t) ((aux32 >> (7u * il)) & 127u));
+                    float wv[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float mag = (float) (int) (uint8_t) (grid >> (8 * j));
+                        wv[j] = (signs & (1u << j)) ? -mag : mag;
+                    }
+                    if constexpr (MAX_NT == 1) {
+                        const float* x0 = &s_x[y_off];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) qd[0] = sycl::fma(wv[j], x0[j], qd[0]);
+                    } else {
+                        for (uint32_t c = 0u; c < nt; ++c) {
+                            const float* x0 = &s_x[(size_t) c * 256u + y_off];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) qd[c] = sycl::fma(wv[j], x0[j], qd[c]);
+                        }
+                    }
+                }
+                if constexpr (MAX_NT == 1) {
+                    acc[0] = sycl::fma(d, qd[0], acc[0]);
+                } else {
+                    for (uint32_t c = 0u; c < nt; ++c) acc[c] = sycl::fma(d, qd[c], acc[c]);
+                }
+            }
+            if (sb + 1 < nsb) sycl::group_barrier(grp);
+        }
+
+        if (valid_r) {
+            for (uint32_t c = 0u; c < nt; ++c) {
+                const float s = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+                if (lane == 0u) {
+                    batched_out[(size_t) (td.out_slot_base + c) * D + r] = s;
+                }
+            }
+        }
+    }
+};
+
 /// Phase XT-6 Track 1: Scatter batched expert outputs into per-(token, ascending_expert_rank) slots (0 data races).
 /// Decouples execution tier (L1 / L2_GPU / L3 / dynamic L1 promotion) from final FP32 reduction order -> 0-ULP!
 struct BatchedExpertSlotStoreKernel {
@@ -1604,9 +2149,71 @@ inline void submit_batched_down(sycl::queue& q, const Ds4ExpertTaskDesc* tasks, 
 }
 
 template <int MAX_NT>
+inline bool dispatch_batched_gu_opt(sycl::queue& q, int32_t gu_type, const Ds4ExpertTaskDesc* tasks, const float* X,
+                                    float* batched_act, uint32_t n_tasks, uint32_t D, uint32_t d_ff, size_t gu_rb,
+                                    size_t up_off, float clamp_val) {
+    if (gu_type == 19) {
+        using Kn = BatchedExpertGateUpSwigluIq1sOptKernel<MAX_NT>;
+        const size_t n_tiles = ((size_t) d_ff + Kn::kRowsPerWg - 1u) / Kn::kRowsPerWg;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> s_lut(sycl::range<1>(2048u), h);
+            sycl::local_accessor<float, 1> s_x(sycl::range<1>((size_t) MAX_NT * 256u), h);
+            h.parallel_for(sycl::nd_range<2>({(size_t) n_tasks, n_tiles * Kn::kWg}, {1, Kn::kWg}),
+                           Kn{tasks, X, batched_act, n_tasks, D, d_ff, gu_rb, up_off, clamp_val, s_lut, s_x});
+        });
+        return true;
+    }
+    if (gu_type == 16) {
+        using Kn = BatchedExpertGateUpSwigluIq2xxsOptKernel<MAX_NT>;
+        const size_t n_tiles = ((size_t) d_ff + Kn::kRowsPerWg - 1u) / Kn::kRowsPerWg;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint64_t, 1> s_lut(sycl::range<1>(256u), h);
+            sycl::local_accessor<float, 1> s_x(sycl::range<1>((size_t) MAX_NT * 256u), h);
+            h.parallel_for(sycl::nd_range<2>({(size_t) n_tasks, n_tiles * Kn::kWg}, {1, Kn::kWg}),
+                           Kn{tasks, X, batched_act, n_tasks, D, d_ff, gu_rb, up_off, clamp_val, s_lut, s_x});
+        });
+        return true;
+    }
+    return false;
+}
+
+template <int MAX_NT>
+inline bool dispatch_batched_down_opt(sycl::queue& q, int32_t d_type, const Ds4ExpertTaskDesc* tasks,
+                                      const float* batched_act, float* batched_out, uint32_t n_tasks, uint32_t D,
+                                      uint32_t d_ff, size_t d_rb, size_t down_off) {
+    if (d_type == 19) {
+        using Kn = BatchedExpertDownIq1sOptKernel<MAX_NT>;
+        const size_t n_tiles = ((size_t) D + Kn::kRowsPerWg - 1u) / Kn::kRowsPerWg;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> s_lut(sycl::range<1>(2048u), h);
+            sycl::local_accessor<float, 1> s_x(sycl::range<1>((size_t) MAX_NT * 256u), h);
+            h.parallel_for(sycl::nd_range<2>({(size_t) n_tasks, n_tiles * Kn::kWg}, {1, Kn::kWg}),
+                           Kn{tasks, batched_act, batched_out, n_tasks, D, d_ff, d_rb, down_off, s_lut, s_x});
+        });
+        return true;
+    }
+    if (d_type == 16) {
+        using Kn = BatchedExpertDownIq2xxsOptKernel<MAX_NT>;
+        const size_t n_tiles = ((size_t) D + Kn::kRowsPerWg - 1u) / Kn::kRowsPerWg;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint64_t, 1> s_lut(sycl::range<1>(256u), h);
+            sycl::local_accessor<float, 1> s_x(sycl::range<1>((size_t) MAX_NT * 256u), h);
+            h.parallel_for(sycl::nd_range<2>({(size_t) n_tasks, n_tiles * Kn::kWg}, {1, Kn::kWg}),
+                           Kn{tasks, batched_act, batched_out, n_tasks, D, d_ff, d_rb, down_off, s_lut, s_x});
+        });
+        return true;
+    }
+    return false;
+}
+
+template <int MAX_NT>
 inline bool dispatch_batched_gu(sycl::queue& q, int32_t gu_type, const Ds4ExpertTaskDesc* tasks, const float* X,
                                 float* batched_act, uint32_t n_tasks, uint32_t D, uint32_t d_ff, size_t gu_rb,
-                                size_t up_off, float clamp_val) {
+                                size_t up_off, float clamp_val, bool use_moe_opt = false) {
+    if (use_moe_opt && dispatch_batched_gu_opt<MAX_NT>(q, gu_type, tasks, X, batched_act, n_tasks, D, d_ff,
+                                                       gu_rb, up_off, clamp_val)) {
+        return true;
+    }
     switch (gu_type) {
         case 22: submit_batched_gu<22, MAX_NT>(q, tasks, X, batched_act, n_tasks, D, d_ff, gu_rb, up_off, clamp_val); return true;
         case 16: submit_batched_gu<16, MAX_NT>(q, tasks, X, batched_act, n_tasks, D, d_ff, gu_rb, up_off, clamp_val); return true;
@@ -1622,7 +2229,11 @@ inline bool dispatch_batched_gu(sycl::queue& q, int32_t gu_type, const Ds4Expert
 template <int MAX_NT>
 inline bool dispatch_batched_down(sycl::queue& q, int32_t d_type, const Ds4ExpertTaskDesc* tasks,
                                   const float* batched_act, float* batched_out, uint32_t n_tasks, uint32_t D,
-                                  uint32_t d_ff, size_t d_rb, size_t down_off) {
+                                  uint32_t d_ff, size_t d_rb, size_t down_off, bool use_moe_opt = false) {
+    if (use_moe_opt && dispatch_batched_down_opt<MAX_NT>(q, d_type, tasks, batched_act, batched_out, n_tasks, D, d_ff,
+                                                         d_rb, down_off)) {
+        return true;
+    }
     switch (d_type) {
         case 22: submit_batched_down<22, MAX_NT>(q, tasks, batched_act, batched_out, n_tasks, D, d_ff, d_rb, down_off); return true;
         case 16: submit_batched_down<16, MAX_NT>(q, tasks, batched_act, batched_out, n_tasks, D, d_ff, d_rb, down_off); return true;
@@ -1745,24 +2356,38 @@ inline bool ds4_batched_expert_types_supported(int32_t gu_type, int32_t d_type, 
     return ok(gu_type) && ok(d_type);
 }
 
+inline void launch_stage_marker(sycl::queue& q, volatile uint32_t* marker_slot,
+                                const uint32_t* step_seq_ptr, uint32_t immediate_seq = 0u) {
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::range<1>(1),
+                       detail_ds4_moe::Ds4StageMarkerKernel{marker_slot, step_seq_ptr, immediate_seq});
+    });
+}
+
 inline bool launch_batched_experts_f32(sycl::queue& q, const Ds4ExpertTaskDesc* tasks, uint32_t n_tasks,
                                        uint32_t max_nt, uint32_t tc, const float* X_norm, float* batched_act,
                                        float* batched_out, float* sub_out, uint32_t D, uint32_t d_ff,
                                        int32_t gu_type, size_t gu_rb, size_t up_off, int32_t d_type, size_t d_rb,
-                                       size_t down_off, float clamp_val, sycl::event* out_last_ev = nullptr) {
+                                       size_t down_off, float clamp_val, sycl::event* out_last_ev = nullptr,
+                                       bool use_moe_opt = false) {
     if (n_tasks == 0u || tc == 0u) return true;
     if (!ds4_batched_expert_types_supported(gu_type, d_type, D, d_ff)) return false;
 
     if (max_nt <= 1u) {
         if (!detail_ds4_moe::dispatch_batched_gu<1>(q, gu_type, tasks, X_norm, batched_act, n_tasks, D, d_ff,
-                                                    gu_rb, up_off, clamp_val)) return false;
+                                                    gu_rb, up_off, clamp_val, use_moe_opt)) return false;
         if (!detail_ds4_moe::dispatch_batched_down<1>(q, d_type, tasks, batched_act, batched_out, n_tasks, D, d_ff,
-                                                      d_rb, down_off)) return false;
+                                                      d_rb, down_off, use_moe_opt)) return false;
+    } else if (use_moe_opt && max_nt == 2u) {
+        if (!detail_ds4_moe::dispatch_batched_gu<2>(q, gu_type, tasks, X_norm, batched_act, n_tasks, D, d_ff,
+                                                    gu_rb, up_off, clamp_val, true)) return false;
+        if (!detail_ds4_moe::dispatch_batched_down<2>(q, d_type, tasks, batched_act, batched_out, n_tasks, D, d_ff,
+                                                      d_rb, down_off, true)) return false;
     } else {
         if (!detail_ds4_moe::dispatch_batched_gu<6>(q, gu_type, tasks, X_norm, batched_act, n_tasks, D, d_ff,
-                                                    gu_rb, up_off, clamp_val)) return false;
+                                                    gu_rb, up_off, clamp_val, use_moe_opt)) return false;
         if (!detail_ds4_moe::dispatch_batched_down<6>(q, d_type, tasks, batched_act, batched_out, n_tasks, D, d_ff,
-                                                      d_rb, down_off)) return false;
+                                                      d_rb, down_off, use_moe_opt)) return false;
     }
 
     const size_t wg = 256;
@@ -1782,20 +2407,26 @@ inline bool launch_batched_experts_to_slots_f32(sycl::queue& q, const Ds4ExpertT
                                                 float* batched_act, float* batched_out, float* slot_out,
                                                 float* slot_wts, uint32_t D, uint32_t d_ff, int32_t gu_type,
                                                 size_t gu_rb, size_t up_off, int32_t d_type, size_t d_rb,
-                                                size_t down_off, float clamp_val, sycl::event* out_last_ev = nullptr) {
+                                                size_t down_off, float clamp_val, sycl::event* out_last_ev = nullptr,
+                                                bool use_moe_opt = false) {
     if (n_tasks == 0u || tc == 0u) return true;
     if (!ds4_batched_expert_types_supported(gu_type, d_type, D, d_ff)) return false;
 
     if (max_nt <= 1u) {
         if (!detail_ds4_moe::dispatch_batched_gu<1>(q, gu_type, tasks, X_norm, batched_act, n_tasks, D, d_ff,
-                                                    gu_rb, up_off, clamp_val)) return false;
+                                                    gu_rb, up_off, clamp_val, use_moe_opt)) return false;
         if (!detail_ds4_moe::dispatch_batched_down<1>(q, d_type, tasks, batched_act, batched_out, n_tasks, D, d_ff,
-                                                      d_rb, down_off)) return false;
+                                                      d_rb, down_off, use_moe_opt)) return false;
+    } else if (use_moe_opt && max_nt == 2u) {
+        if (!detail_ds4_moe::dispatch_batched_gu<2>(q, gu_type, tasks, X_norm, batched_act, n_tasks, D, d_ff,
+                                                    gu_rb, up_off, clamp_val, true)) return false;
+        if (!detail_ds4_moe::dispatch_batched_down<2>(q, d_type, tasks, batched_act, batched_out, n_tasks, D, d_ff,
+                                                      d_rb, down_off, true)) return false;
     } else {
         if (!detail_ds4_moe::dispatch_batched_gu<6>(q, gu_type, tasks, X_norm, batched_act, n_tasks, D, d_ff,
-                                                    gu_rb, up_off, clamp_val)) return false;
+                                                    gu_rb, up_off, clamp_val, use_moe_opt)) return false;
         if (!detail_ds4_moe::dispatch_batched_down<6>(q, d_type, tasks, batched_act, batched_out, n_tasks, D, d_ff,
-                                                      d_rb, down_off)) return false;
+                                                      d_rb, down_off, use_moe_opt)) return false;
     }
 
     const size_t wg = 256;
@@ -1825,8 +2456,14 @@ inline void launch_deterministic_slot_reduce(sycl::queue& q, const float* slot_o
 
 inline bool launch_grouped_ds4_gemv(sycl::queue& q, const uint8_t* W, size_t row_bytes, int32_t ggml_type,
                                     const float* X, float* Y, uint32_t T, uint32_t G, uint32_t N_g, uint32_t K_g,
-                                    uint32_t x_stride, uint32_t y_stride) {
+                                    uint32_t x_stride, uint32_t y_stride, bool use_slm_xmx = false) {
     if (T == 0u || T > 6u) return false;
+    if (use_slm_xmx && T >= 3u && T <= 8u && (K_g % 256u) == 0u) {
+        if (archi_own::ds4_xmx::launch_ds4_slm_xmx_grouped(q, W, row_bytes, ggml_type, X, Y, T, G, N_g, K_g,
+                                                           x_stride, y_stride)) {
+            return true;
+        }
+    }
     if (ggml_type != 8 && ggml_type != 14) return false;
     switch (T) {
         case 1: return detail_ds4_moe::launch_grouped_gemv_n<1>(q, W, row_bytes, ggml_type, X, Y, G, N_g, K_g, x_stride, y_stride);
@@ -1842,8 +2479,15 @@ inline bool launch_grouped_ds4_gemv(sycl::queue& q, const uint8_t* W, size_t row
 /// Phase DS-3.6: Fused Shared Expert Gate + Up + P0-4 Asymmetric SwiGLU (3 launches -> 1 launch for T <= 6).
 inline bool launch_fused_gate_up_swiglu(sycl::queue& q, const uint8_t* Wg, const uint8_t* Wu, size_t row_bytes,
                                         int32_t ggml_type, const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
-                                        uint32_t x_stride, uint32_t y_stride, float clamp_val = 10.0f) {
+                                        uint32_t x_stride, uint32_t y_stride, float clamp_val = 10.0f,
+                                        bool use_slm_xmx = false) {
     if (T == 0u || T > 6u || N == 0u || K == 0u) return false;
+    if (use_slm_xmx && T >= 3u && T <= 8u && (K % 256u) == 0u) {
+        if (archi_own::ds4_xmx::launch_ds4_slm_xmx_fused_gate_up_swiglu(
+                q, Wg, Wu, row_bytes, ggml_type, X, Y, T, N, K, x_stride, y_stride, clamp_val)) {
+            return true;
+        }
+    }
     switch (T) {
         case 1: return detail_ds4_moe::launch_fused_gu_n<1>(q, Wg, Wu, row_bytes, ggml_type, X, Y, N, K, x_stride, y_stride, clamp_val);
         case 2: return detail_ds4_moe::launch_fused_gu_n<2>(q, Wg, Wu, row_bytes, ggml_type, X, Y, N, K, x_stride, y_stride, clamp_val);
@@ -2029,11 +2673,19 @@ inline void launch_unpack_strided(sycl::queue& q, const float* src, float* dst, 
 inline void launch_ds4_matmul(sycl::queue& q, const uint8_t* W, size_t row_bytes, int32_t ggml_type,
                               const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
                               uint32_t x_stride, uint32_t y_stride, bool accumulate,
-                              Ds4XmxScratch* xmx_scratch, bool allow_xmx = true) {
+                              Ds4XmxScratch* xmx_scratch, bool allow_xmx = true, bool use_slm_xmx = false) {
     if (T == 0u || N == 0u || K == 0u) return;
 
     const bool is_dense = (ggml_type == 0 || ggml_type == 1 || ggml_type == 30);
     const bool is_mxfp4 = (ggml_type == archi_own::ds4_mxfp4::kGgmlTypeMxfp4);
+
+    // Phase XT-8B-1: Zero-global-staging SLM on-the-fly dequant -> Xe2 XMX DPAS (TM=8) for small batch T in [3..8].
+    if (use_slm_xmx && T >= 3u && T <= 8u && !is_dense && !is_mxfp4 && (K % 256u) == 0u) {
+        if (archi_own::ds4_xmx::launch_ds4_slm_xmx_gemm(q, W, row_bytes, ggml_type, X, Y, T, N, K,
+                                                        x_stride, y_stride, accumulate)) {
+            return;
+        }
+    }
     const bool xmx_elig = allow_xmx && !accumulate && (xmx_scratch != nullptr) &&
                           (T >= 16u) && (N >= 16u) && ((N % 16u) == 0u) && ((K % 32u) == 0u) &&
                           (x_stride == K) && ((y_stride % 16u) == 0u) &&

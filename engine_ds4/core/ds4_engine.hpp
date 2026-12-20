@@ -58,6 +58,7 @@
 #include "ds4/runtime/cvec_tap_ds4.hpp"
 #include "ds4/memory/ds4_arena_source.hpp"
 #include "ds4/memory/ds4_engram_reader.hpp"
+#include "ds4/memory/ds4_fast_loader.hpp"
 #include "ds4/memory/ds4_io_common.hpp"
 #include "ds4/memory/l1_hysteresis_policy.hpp"
 #include "ds4/memory/dual_nvme_expert_reader.hpp"
@@ -377,8 +378,13 @@ struct Ds4EngineConfig {
     int cpu_threads = 0;              // 0 = auto (hardware_concurrency / 2, capped at 16)
     bool cpu_single_ccd = false;      // Phase XT-8A: pin L2 CPU pool to single CCD (<= 8 physical cores on 9950X3D)
     bool enable_dspark_graph = true;  // Phase XT-8A: single SYCL command_graph for DSpark 3-layer backbone
-    bool enable_ds4_graph = true;     // Phase XT-8A: bounded 32-layer (max 64) Dense Trunk Sub-Graph (tc=5,6 steady)
+    bool enable_ds4_graph = false;    // Phase XT-8B-4: default OFF (+78.9 MiB VRAM recovered; --ds4-graph 1 & Test 21 preserved)
     bool enable_ds4_doorbell = true;  // Phase XT-8A: Pinned USM GPU->CPU Doorbell + fused [Q_a; KV] (independent of Sub-Graph)
+    bool enable_ds4_xmx = true;       // Phase XT-8B-1: SLM on-the-fly dequant -> Xe2 XMX DPAS (TM=8) for Target Trunk (T in 3..8)
+    bool enable_dspark_xmx = true;    // Phase XT-8B-1: SLM on-the-fly dequant -> Xe2 XMX DPAS (TM=8) for DSpark 3-layer drafter
+    bool enable_ds4_moe_opt = true;   // Phase XT-8B-2: SLM-LUT + Shared-X 16-row batched IQ1_S / IQ2_XXS MoE kernels
+    bool enable_ds4_fastload = true;  // Phase XT-8B-3: FILE_FLAG_NO_BUFFERING double-buffered loader (0 OS page-cache pollution)
+    bool enable_profile_stages = false;  // Phase XT-8B-2: 1-WI Pinned USM stage marker splitting prev_moe_gpu_ms vs dense_trunk_ms
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
     double l2_gpu_split_ratio = 0.45; // Phase DS-3.6: deterministic top-ranked L2 fraction offloaded to B70 GPU (0-ULP lossless!)
     bool enable_xmx_prefill = true;   // Use row-scaled FP16 XMX joint_matrix for T >= 16 prefill GEMMs
@@ -477,20 +483,36 @@ struct Ds4BenchDecodeResult {
     // Zero-overhead wall-clock phase breakdown at existing natural host sync points (sum ~= decode_ms - draft/inject)
     double prof_engram_ms = 0.0;
     double prof_gpu_layer_ms = 0.0;
+    double prof_prev_moe_gpu_ms = 0.0;
+    double prof_dense_trunk_ms = 0.0;
     double prof_l1_submit_ms = 0.0;
     double prof_l2_gpu_ms = 0.0;
     double prof_l2_cpu_ms = 0.0;
     double prof_l3_nvme_wait_ms = 0.0;
     double prof_l3_submit_ms = 0.0;
     double prof_lm_head_ms = 0.0;
+    uint64_t moe_nt_hist[6] = {};
     // Phase XT-1 Dual-Queue H2D DMA telemetry
     bool dual_queue_dma = true;
-    // Phase XT-8A: Command Graph + Pinned USM Doorbell + 1-CCD telemetry
+    // Phase XT-8A/8B: Command Graph + Pinned USM Doorbell + 1-CCD + SLM-XMX + MoE-Opt + Fast-Load telemetry
     bool dspark_graph_active = false;
     bool ds4_graph_active = false;
     bool doorbell_active = false;
+    bool ds4_xmx_active = false;
+    bool dspark_xmx_active = false;
+    bool ds4_moe_opt_active = false;
+    bool ds4_fastload_active = false;
+    bool profile_stages_active = false;
     bool cpu_single_ccd = false;
     uint32_t trunk_graph_count = 0;
+    double load_total_s = 0.0;
+    double load_dense_s = 0.0;
+    double load_dspark_s = 0.0;
+    double load_l2_s = 0.0;
+    double load_l1_s = 0.0;
+    double load_avail_ram_gib = 0.0;
+    uint32_t l2_slots = 0;
+    uint32_t l2_pinned_slots = 0;
     uint64_t dma_h2d_banks = 0;
     uint64_t dma_h2d_bytes = 0;
     uint64_t dma_h2d_overlapped_banks = 0;
@@ -517,8 +539,12 @@ public:
     Ds4Engine& operator=(const Ds4Engine&) = delete;
 
     bool open(const Ds4EngineConfig& cfg, std::string& err) {
+        const auto t_open0 = std::chrono::steady_clock::now();
         close();
         cfg_ = cfg;
+        load_total_s_ = load_dense_s_ = load_dspark_s_ = load_l2_s_ = load_l1_s_ = 0.0;
+        load_avail_ram_gib_ = load_avail_commit_gib_ = 0.0;
+        load_l2_slots_ = load_l2_pinned_slots_ = load_l1_slots_ = 0u;
         if (cfg_.cpu_threads <= 0) {
             const int hw = (int) (std::max)(1u, std::thread::hardware_concurrency());
             cfg_.cpu_threads = (std::min)(16, (std::max)(1, hw / 2));
@@ -548,12 +574,15 @@ public:
         parse_hparams(cfg_.pack_dir);
 
         // 3. Load dense.bin tensors (token_embd -> host RAM, all others -> B70 VRAM).
+        const auto t_dense0 = std::chrono::steady_clock::now();
         if (!load_dense_weights(err)) {
             close();
             return false;
         }
+        load_dense_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dense0).count();
 
-        // 3b. Open optional DSpark (dflash) 3-layer MXFP4 drafter BEFORE computing L1 VRAM budget!
+        // 3b. Open optional DSpark (dflash) 3-layer drafter BEFORE computing L1 VRAM budget!
+        const auto t_dsp0 = std::chrono::steady_clock::now();
         if (!cfg_.dspark_gguf_path.empty()) {
             const DevTensor* out_w = find_dense("output.weight");
             if (!out_w) {
@@ -564,12 +593,16 @@ public:
             const size_t out_rb = own::cpu::traits::row_size(out_w->ggml_type, (int64_t) hp_.d_model);
             if (!dspark_.open(q_.get(), cfg_.dspark_gguf_path,
                               token_embd_host_.data(), token_embd_type_, token_embd_row_bytes_,
-                              out_w->ptr, out_w->ggml_type, out_rb, hp_.vocab_size, err)) {
+                              out_w->ptr, out_w->ggml_type, out_rb, hp_.vocab_size, err,
+                              cfg_.enable_ds4_fastload)) {
                 close();
                 return false;
             }
             dspark_.set_graph_enabled(cfg_.enable_dspark_graph);
+            dspark_.set_xmx_enabled(cfg_.enable_dspark_xmx);
+            dspark_.set_moe_opt_enabled(cfg_.enable_ds4_moe_opt);
         }
+        load_dspark_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dsp0).count();
 
         // 4. Allocate KV caches (4 CSA2 sources + 40 SWA rings) and device scratch buffers.
         if (!alloc_kv_and_scratch(err)) {
@@ -604,6 +637,8 @@ public:
                 const double base_res_gb = want_direct_pin ? 3.5 : 2.8;
                 const uint64_t os_reserve = eng_lru_b + (uint64_t) (base_res_gb * 1024.0 * 1024.0 * 1024.0);
                 const uint64_t avail = (uint64_t) ms.ullAvailPhys;
+                load_avail_ram_gib_ = (double) avail / (1024.0 * 1024.0 * 1024.0);
+                load_avail_commit_gib_ = (double) ms.ullAvailPageFile / (1024.0 * 1024.0 * 1024.0);
                 const uint64_t raw_cap = (avail > os_reserve) ? (avail - os_reserve) : 0ull;
                 const uint64_t half_gib = 512ull << 20;
                 const uint64_t safe_cap = (raw_cap / half_gib) * half_gib;
@@ -680,19 +715,23 @@ public:
                 }
             };
         }
+        const auto t_l20 = std::chrono::steady_clock::now();
         if (!arena_.open(cfg_.pack_dir, cfg_.mirror_experts_path, acfg, err, cfg_.expert_profile_path)) {
             close();
             return false;
         }
+        load_l2_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_l20).count();
         build_l2_gpu_partition();
 
         // 7. Direct-load L1 hot experts into B70 VRAM slot pool.
+        const auto t_l10 = std::chrono::steady_clock::now();
         if (l1_n > 0u) {
             if (!load_l1_vram_experts(l1_n, err)) {
                 close();
                 return false;
             }
         }
+        load_l1_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_l10).count();
         build_layer_dense_cache();
 
         // 8. Open 48-head Engram Q5_K reader (P0-2 fixed) if provided.
@@ -755,12 +794,24 @@ public:
             }
         }
 
+        const auto st = arena_.stats();
+        load_total_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_open0).count();
+        load_l2_slots_ = st.l2_experts;
+        load_l2_pinned_slots_ = st.l2_direct_pinned_experts;
+        load_l1_slots_ = st.l1_experts;
         if (cfg_.verbose) {
-            const auto st = arena_.stats();
+            const double other_s = (std::max)(0.0, load_total_s_ - (load_dense_s_ + load_dspark_s_ + load_l2_s_ + load_l1_s_));
+            std::fprintf(stderr,
+                         "[DS4-LOAD] fastload=%d total_s=%.2f (dense_s=%.2f dspark_s=%.2f l2_s=%.2f l1_s=%.2f other_s=%.2f) "
+                         "avail_ram_gib=%.2f avail_commit_gib=%.2f l2_slots=%u l2_pinned_slots=%u l1_slots=%u\n",
+                         cfg_.enable_ds4_fastload ? 1 : 0, load_total_s_, load_dense_s_, load_dspark_s_,
+                         load_l2_s_, load_l1_s_, other_s, load_avail_ram_gib_, load_avail_commit_gib_,
+                         load_l2_slots_, load_l2_pinned_slots_, load_l1_slots_);
             std::fprintf(stderr,
                          "[ds4-engine] READY: dense=%.2f GiB, scratch=%.2f GiB, dspark=%.2f GiB, "
                          "L1=%u (%.2f GiB), L2=%u (%.2f GiB; pin=%.2f GiB/%u; gpu=%u/cpu=%u), L3=%u (pinned4k=%zu), "
-                         "guard=%d, mirror=%d, graph(dspark=%d,ds4=%d,doorbell=%d), cpu(nt=%d,ccd1=%d), profile=%s\n",
+                         "guard=%d, mirror=%d, graph(dspark=%d,ds4=%d,doorbell=%d), "
+                         "xt8b(ds4_xmx=%d,dspark_xmx=%d,moe_opt=%d,fastload=%d), cpu(nt=%d,ccd1=%d), profile=%s\n",
                          (double) dense_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                          (double) scratch_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                          (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0),
@@ -775,6 +826,10 @@ public:
                          dspark_.graph_active() ? 1 : 0,
                          (cfg_.enable_ds4_graph && ds4_graph_ok_ && doorbell_ok_) ? 1 : 0,
                          (cfg_.enable_ds4_doorbell && doorbell_ok_) ? 1 : 0,
+                         cfg_.enable_ds4_xmx ? 1 : 0,
+                         cfg_.enable_dspark_xmx ? 1 : 0,
+                         cfg_.enable_ds4_moe_opt ? 1 : 0,
+                         cfg_.enable_ds4_fastload ? 1 : 0,
                          cpu_pool_.size(), cpu_pool_.single_ccd() ? 1 : 0,
                          cfg_.expert_profile_path.empty() ? "init" : cfg_.expert_profile_path.c_str());
         }
@@ -971,6 +1026,35 @@ public:
             build_l2_gpu_partition();
         }
     }
+    // Phase XT-8B runtime controls (zero-reload A/B sweeps inside --serve, invalidates graphs on toggle!)
+    void set_xt8b_options(bool ds4_xmx, bool dspark_xmx, bool ds4_moe_opt, bool profile_stages) noexcept {
+        const bool ds4_changed = (cfg_.enable_ds4_xmx != ds4_xmx);
+        cfg_.enable_ds4_xmx = ds4_xmx;
+        cfg_.enable_dspark_xmx = dspark_xmx;
+        cfg_.enable_ds4_moe_opt = ds4_moe_opt;
+        cfg_.enable_profile_stages = profile_stages;
+        dspark_.set_xmx_enabled(dspark_xmx);
+        dspark_.set_moe_opt_enabled(ds4_moe_opt);
+        if (ds4_changed && open_) {
+            if (q_) { try { q_->wait(); } catch (...) {} }
+            clear_trunk_graphs();
+            init_trunk_graph_slots();
+        }
+    }
+    bool ds4_xmx_active() const noexcept { return open_ && cfg_.enable_ds4_xmx; }
+    bool dspark_xmx_active() const noexcept { return open_ && cfg_.enable_dspark_xmx; }
+    bool ds4_moe_opt_active() const noexcept { return open_ && cfg_.enable_ds4_moe_opt; }
+    bool ds4_fastload_active() const noexcept { return open_ && cfg_.enable_ds4_fastload; }
+    bool profile_stages_active() const noexcept { return open_ && cfg_.enable_profile_stages; }
+    double load_total_s() const noexcept { return load_total_s_; }
+    double load_dense_s() const noexcept { return load_dense_s_; }
+    double load_dspark_s() const noexcept { return load_dspark_s_; }
+    double load_l2_s() const noexcept { return load_l2_s_; }
+    double load_l1_s() const noexcept { return load_l1_s_; }
+    double load_avail_ram_gib() const noexcept { return load_avail_ram_gib_; }
+    uint32_t load_l2_slots() const noexcept { return load_l2_slots_; }
+    uint32_t load_l2_pinned_slots() const noexcept { return load_l2_pinned_slots_; }
+
     bool dspark_graph_active() const noexcept { return dspark_.graph_active(); }
     bool ds4_graph_active() const noexcept { return open_ && cfg_.enable_ds4_graph && ds4_graph_ok_ && doorbell_ok_; }
     bool doorbell_active() const noexcept { return open_ && (cfg_.enable_ds4_doorbell || cfg_.enable_ds4_graph) && doorbell_ok_; }
@@ -1263,12 +1347,15 @@ public:
         double dspark_inject_ms = 0.0;
         double prof_engram_ms = 0.0;
         double prof_gpu_layer_ms = 0.0;
+        double prof_prev_moe_gpu_ms = 0.0;
+        double prof_dense_trunk_ms = 0.0;
         double prof_l1_submit_ms = 0.0;
         double prof_l2_gpu_ms = 0.0;
         double prof_l2_cpu_ms = 0.0;
         double prof_l3_nvme_wait_ms = 0.0;
         double prof_l3_submit_ms = 0.0;
         double prof_lm_head_ms = 0.0;
+        uint64_t moe_nt_hist[6] = {};
         uint64_t dma_h2d_banks = 0;
         uint64_t dma_h2d_bytes = 0;
         uint64_t dma_h2d_overlapped_banks = 0;
@@ -1522,8 +1609,10 @@ public:
         const uint32_t eff_max_new = (std::min)(max_new, max_steps_ctx);
         const uint64_t dec_l1_0 = l1_hits_, dec_l2_0 = l2_hits_, dec_l3_0 = l3_hits_;
         const uint64_t dec_l1_prom_0 = l1_promotions_;
-        prof_engram_ms_ = prof_gpu_layer_ms_ = prof_l1_submit_ms_ = prof_l2_gpu_ms_ = 0.0;
+        prof_engram_ms_ = prof_gpu_layer_ms_ = prof_prev_moe_gpu_ms_ = prof_dense_trunk_ms_ = 0.0;
+        prof_l1_submit_ms_ = prof_l2_gpu_ms_ = 0.0;
         prof_l2_cpu_ms_ = prof_l3_nvme_wait_ms_ = prof_l3_submit_ms_ = prof_lm_head_ms_ = 0.0;
+        prof_moe_nt_hist_.fill(0u);
         dma_h2d_banks_ = 0;
         dma_h2d_bytes_ = 0;
         dma_h2d_overlapped_banks_ = 0;
@@ -1882,12 +1971,15 @@ public:
         out.l1_promotions = (l1_promotions_ >= dec_l1_prom_0) ? (l1_promotions_ - dec_l1_prom_0) : l1_promotions_;
         out.prof_engram_ms = prof_engram_ms_;
         out.prof_gpu_layer_ms = prof_gpu_layer_ms_;
+        out.prof_prev_moe_gpu_ms = prof_prev_moe_gpu_ms_;
+        out.prof_dense_trunk_ms = prof_dense_trunk_ms_;
         out.prof_l1_submit_ms = prof_l1_submit_ms_;
         out.prof_l2_gpu_ms = prof_l2_gpu_ms_;
         out.prof_l2_cpu_ms = prof_l2_cpu_ms_;
         out.prof_l3_nvme_wait_ms = prof_l3_nvme_wait_ms_;
         out.prof_l3_submit_ms = prof_l3_submit_ms_;
         out.prof_lm_head_ms = prof_lm_head_ms_;
+        for (size_t i = 0; i < 6u; ++i) out.moe_nt_hist[i] = prof_moe_nt_hist_[i];
         out.dma_h2d_banks = dma_h2d_banks_;
         out.dma_h2d_bytes = dma_h2d_bytes_;
         out.dma_h2d_overlapped_banks = dma_h2d_overlapped_banks_;
@@ -2366,8 +2458,10 @@ public:
         }
         l1_hits_ = l2_hits_ = l3_hits_ = 0;
         l1_promotions_ = 0;
-        prof_engram_ms_ = prof_gpu_layer_ms_ = prof_l1_submit_ms_ = prof_l2_gpu_ms_ = 0.0;
+        prof_engram_ms_ = prof_gpu_layer_ms_ = prof_prev_moe_gpu_ms_ = prof_dense_trunk_ms_ = 0.0;
+        prof_l1_submit_ms_ = prof_l2_gpu_ms_ = 0.0;
         prof_l2_cpu_ms_ = prof_l3_nvme_wait_ms_ = prof_l3_submit_ms_ = prof_lm_head_ms_ = 0.0;
+        prof_moe_nt_hist_.fill(0u);
         dma_h2d_banks_ = 0;
         dma_h2d_bytes_ = 0;
         dma_h2d_overlapped_banks_ = 0;
@@ -2559,18 +2653,34 @@ public:
                                      : 0.0;
         out.prof_engram_ms = prof_engram_ms_;
         out.prof_gpu_layer_ms = prof_gpu_layer_ms_;
+        out.prof_prev_moe_gpu_ms = prof_prev_moe_gpu_ms_;
+        out.prof_dense_trunk_ms = prof_dense_trunk_ms_;
         out.prof_l1_submit_ms = prof_l1_submit_ms_;
         out.prof_l2_gpu_ms = prof_l2_gpu_ms_;
         out.prof_l2_cpu_ms = prof_l2_cpu_ms_;
         out.prof_l3_nvme_wait_ms = prof_l3_nvme_wait_ms_;
         out.prof_l3_submit_ms = prof_l3_submit_ms_;
         out.prof_lm_head_ms = prof_lm_head_ms_;
+        for (size_t i = 0; i < 6u; ++i) out.moe_nt_hist[i] = prof_moe_nt_hist_[i];
         out.dual_queue_dma = cfg_.enable_dual_queue_dma;
         out.dspark_graph_active = dspark_graph_active();
         out.ds4_graph_active = ds4_graph_active();
         out.doorbell_active = doorbell_active();
+        out.ds4_xmx_active = ds4_xmx_active();
+        out.dspark_xmx_active = dspark_xmx_active();
+        out.ds4_moe_opt_active = ds4_moe_opt_active();
+        out.ds4_fastload_active = ds4_fastload_active();
+        out.profile_stages_active = profile_stages_active();
         out.cpu_single_ccd = cpu_single_ccd_active();
         out.trunk_graph_count = trunk_graph_count();
+        out.load_total_s = load_total_s_;
+        out.load_dense_s = load_dense_s_;
+        out.load_dspark_s = load_dspark_s_;
+        out.load_l2_s = load_l2_s_;
+        out.load_l1_s = load_l1_s_;
+        out.load_avail_ram_gib = load_avail_ram_gib_;
+        out.l2_slots = load_l2_slots_;
+        out.l2_pinned_slots = load_l2_pinned_slots_;
         out.dma_h2d_banks = dma_h2d_banks_;
         out.dma_h2d_bytes = dma_h2d_bytes_;
         out.dma_h2d_overlapped_banks = dma_h2d_overlapped_banks_;
@@ -2962,8 +3072,22 @@ private:
 
     bool load_dense_weights(std::string& err) {
         const std::string dense_path = (std::filesystem::path(cfg_.pack_dir) / "dense.bin").string();
-        std::ifstream f(dense_path, std::ios::binary);
-        if (!f) { err = "Ds4Engine: cannot open " + dense_path; return false; }
+        archi_own::ds4_io::Ds4FastFileReader fast_rd;
+        archi_own::ds4_io::Ds4FastFileReader::DoubleBufH2D fast_db;
+        bool fast_ok = false;
+        std::ifstream f;
+        if (cfg_.enable_ds4_fastload) {
+            if (fast_rd.open(dense_path, true, err) && fast_db.alloc(q_.get())) {
+                fast_ok = true;
+            } else {
+                fast_rd.close();
+                err.clear();
+            }
+        }
+        if (!fast_ok) {
+            f.open(dense_path, std::ios::binary);
+            if (!f) { err = "Ds4Engine: cannot open " + dense_path; return false; }
+        }
 
         // Allocate dense pool in 256 MiB VRAM slabs (keeps single allocation small & driver-friendly).
         constexpr uint64_t kSlabCap = 256ull << 20;
@@ -3009,18 +3133,25 @@ private:
                 const uint64_t tot = tqa->nbytes + tkv->nbytes;
                 uint8_t* ptr = alloc_in_pool(tot);
                 if (!ptr) { err = "Ds4Engine: VRAM OOM allocating fused qkv L" + std::to_string(L); return false; }
-                host_buf.resize((size_t) tot);
-                f.seekg((std::streamoff) tqa->offset, std::ios::beg);
-                if (!f.read(reinterpret_cast<char*>(host_buf.data()), (std::streamsize) tqa->nbytes)) {
-                    err = "Ds4Engine: failed reading fused attn_q_a L" + std::to_string(L);
-                    return false;
+                if (fast_ok) {
+                    if (!fast_rd.stream_range_to_device(fast_db, tqa->offset, tqa->nbytes, ptr, err) ||
+                        !fast_rd.stream_range_to_device(fast_db, tkv->offset, tkv->nbytes, ptr + tqa->nbytes, err)) {
+                        return false;
+                    }
+                } else {
+                    host_buf.resize((size_t) tot);
+                    f.seekg((std::streamoff) tqa->offset, std::ios::beg);
+                    if (!f.read(reinterpret_cast<char*>(host_buf.data()), (std::streamsize) tqa->nbytes)) {
+                        err = "Ds4Engine: failed reading fused attn_q_a L" + std::to_string(L);
+                        return false;
+                    }
+                    f.seekg((std::streamoff) tkv->offset, std::ios::beg);
+                    if (!f.read(reinterpret_cast<char*>(host_buf.data() + tqa->nbytes), (std::streamsize) tkv->nbytes)) {
+                        err = "Ds4Engine: failed reading fused attn_kv L" + std::to_string(L);
+                        return false;
+                    }
+                    q_->memcpy(ptr, host_buf.data(), (size_t) tot).wait();
                 }
-                f.seekg((std::streamoff) tkv->offset, std::ios::beg);
-                if (!f.read(reinterpret_cast<char*>(host_buf.data() + tqa->nbytes), (std::streamsize) tkv->nbytes)) {
-                    err = "Ds4Engine: failed reading fused attn_kv L" + std::to_string(L);
-                    return false;
-                }
-                q_->memcpy(ptr, host_buf.data(), (size_t) tot).wait();
 
                 DevTensor dqa{};
                 dqa.ptr = ptr;
@@ -3048,44 +3179,77 @@ private:
             }
         }
 
+        // Phase XT-8B-3: Sort remaining dense tensors by ascending file offset for sequential NVMe NO_BUFFERING streaming!
+        std::vector<const Ds4DenseTensorEntry*> rem_dense;
+        rem_dense.reserve(meta_.dense_tensors.size());
         for (const auto& t : meta_.dense_tensors) {
-            if (skip_dense.count(t.name)) continue;
-            f.seekg((std::streamoff) t.offset, std::ios::beg);
+            if (!skip_dense.count(t.name)) rem_dense.push_back(&t);
+        }
+        if (fast_ok) {
+            std::sort(rem_dense.begin(), rem_dense.end(),
+                      [](const Ds4DenseTensorEntry* a, const Ds4DenseTensorEntry* b) { return a->offset < b->offset; });
+        }
+
+        for (const Ds4DenseTensorEntry* tp : rem_dense) {
+            const auto& t = *tp;
             if (t.name == "token_embd.weight") {
                 token_embd_host_.resize((size_t) t.nbytes);
-                if (!f.read(reinterpret_cast<char*>(token_embd_host_.data()), (std::streamsize) t.nbytes)) {
-                    err = "Ds4Engine: failed reading token_embd.weight";
-                    return false;
+                if (fast_ok) {
+                    if (!fast_rd.read_exact_range(t.offset, t.nbytes, token_embd_host_.data(), err)) return false;
+                } else {
+                    f.seekg((std::streamoff) t.offset, std::ios::beg);
+                    if (!f.read(reinterpret_cast<char*>(token_embd_host_.data()), (std::streamsize) t.nbytes)) {
+                        err = "Ds4Engine: failed reading token_embd.weight";
+                        return false;
+                    }
                 }
                 token_embd_type_ = t.ggml_type;
                 token_embd_row_bytes_ = own::cpu::traits::row_size(t.ggml_type, (int64_t) hp_.d_model);
                 continue;
             }
-            host_buf.resize((size_t) t.nbytes);
-            if (!f.read(reinterpret_cast<char*>(host_buf.data()), (std::streamsize) t.nbytes)) {
-                err = "Ds4Engine: failed reading dense tensor " + t.name;
-                return false;
-            }
             DevTensor dt{};
             dt.dims = t.dims;
-            if (is_f32_small_param(t.name) && t.ggml_type != 0) {
-                uint64_t nel = 1;
-                for (uint64_t d : t.dims) nel *= d;
-                f32_buf.resize((size_t) nel);
-                own::cpu::traits::to_float(t.ggml_type, host_buf.data(), f32_buf.data(), (int64_t) nel);
-                dt.ggml_type = 0;
-                dt.nbytes = nel * sizeof(float);
-                dt.ptr = alloc_in_pool(dt.nbytes);
-                if (!dt.ptr) { err = "Ds4Engine: VRAM OOM allocating dense tensor " + t.name; return false; }
-                q_->memcpy(dt.ptr, f32_buf.data(), (size_t) dt.nbytes).wait();
-            } else {
+            const bool need_f32 = is_f32_small_param(t.name) && t.ggml_type != 0;
+            if (fast_ok && !need_f32) {
                 dt.ggml_type = t.ggml_type;
                 dt.nbytes = t.nbytes;
                 dt.ptr = alloc_in_pool(dt.nbytes);
                 if (!dt.ptr) { err = "Ds4Engine: VRAM OOM allocating dense tensor " + t.name; return false; }
-                q_->memcpy(dt.ptr, host_buf.data(), (size_t) dt.nbytes).wait();
+                if (!fast_rd.stream_range_to_device(fast_db, t.offset, dt.nbytes, dt.ptr, err)) return false;
+            } else {
+                host_buf.resize((size_t) t.nbytes);
+                if (fast_ok) {
+                    if (!fast_rd.read_exact_range(t.offset, t.nbytes, host_buf.data(), err)) return false;
+                } else {
+                    f.seekg((std::streamoff) t.offset, std::ios::beg);
+                    if (!f.read(reinterpret_cast<char*>(host_buf.data()), (std::streamsize) t.nbytes)) {
+                        err = "Ds4Engine: failed reading dense tensor " + t.name;
+                        return false;
+                    }
+                }
+                if (need_f32) {
+                    uint64_t nel = 1;
+                    for (uint64_t d : t.dims) nel *= d;
+                    f32_buf.resize((size_t) nel);
+                    own::cpu::traits::to_float(t.ggml_type, host_buf.data(), f32_buf.data(), (int64_t) nel);
+                    dt.ggml_type = 0;
+                    dt.nbytes = nel * sizeof(float);
+                    dt.ptr = alloc_in_pool(dt.nbytes);
+                    if (!dt.ptr) { err = "Ds4Engine: VRAM OOM allocating dense tensor " + t.name; return false; }
+                    q_->memcpy(dt.ptr, f32_buf.data(), (size_t) dt.nbytes).wait();
+                } else {
+                    dt.ggml_type = t.ggml_type;
+                    dt.nbytes = t.nbytes;
+                    dt.ptr = alloc_in_pool(dt.nbytes);
+                    if (!dt.ptr) { err = "Ds4Engine: VRAM OOM allocating dense tensor " + t.name; return false; }
+                    q_->memcpy(dt.ptr, host_buf.data(), (size_t) dt.nbytes).wait();
+                }
             }
             dense_dev_[t.name] = std::move(dt);
+        }
+        if (fast_ok) {
+            fast_db.flush();
+            q_->wait();
         }
         return true;
     }
@@ -3239,6 +3403,10 @@ private:
         h_pin_sync_slots_ = sycl::malloc_host<archi_own::ds4_tree::Ds4DecodeSyncSlot>(hp_.n_layers, *q_);
         if (h_pin_sync_slots_) {
             std::memset(h_pin_sync_slots_, 0, (size_t) hp_.n_layers * sizeof(archi_own::ds4_tree::Ds4DecodeSyncSlot));
+        }
+        h_pin_stage_marker_ = sycl::malloc_host<uint32_t>(hp_.n_layers, *q_);
+        if (h_pin_stage_marker_) {
+            std::memset(h_pin_stage_marker_, 0, (size_t) hp_.n_layers * sizeof(uint32_t));
         }
         if (dev_d2h_slab_) {
             dev_d2h_rids_ = reinterpret_cast<int32_t*>(dev_d2h_slab_);
@@ -3396,12 +3564,22 @@ private:
         std::sort(items.begin(), items.end(),
                   [](const L1Item& a, const L1Item& b) { return a.file_offset < b.file_offset; });
 
-        // Batch read 6 experts at a time via DualNvmeExpertReader and copy to VRAM.
-        const size_t batch = l3_host_slabs_.size();
+        // Batch read experts via DualNvmeExpertReader and copy to VRAM (ping-pong double-buffered when fastload ON).
+        const size_t total_slabs = l3_host_slabs_.size();
+        const bool ping_pong = cfg_.enable_ds4_fastload && (total_slabs >= 2u);
+        const size_t batch = ping_pong ? (total_slabs / 2u) : total_slabs;
         std::vector<ReadReq> reqs;
         reqs.reserve(batch);
+        sycl::event bank_ev[2]{};
+        bool bank_busy[2] = {false, false};
+        int cur_bank = 0;
         for (size_t i = 0; i < items.size(); i += batch) {
             const size_t nb = (std::min)(batch, items.size() - i);
+            const size_t slab_base = ping_pong ? ((size_t) cur_bank * batch) : 0u;
+            if (ping_pong && bank_busy[cur_bank]) {
+                bank_ev[cur_bank].wait();
+                bank_busy[cur_bank] = false;
+            }
             reqs.clear();
             for (size_t k = 0; k < nb; ++k) {
                 const auto& it = items[i + k];
@@ -3409,7 +3587,7 @@ private:
                 rq.file_offset = it.file_offset;
                 rq.stride_bytes = it.stride_bytes;
                 rq.blob_bytes = meta_.expert_blob(it.layer);
-                rq.dst = l3_host_slabs_[k];
+                rq.dst = l3_host_slabs_[slab_base + k];
                 rq.layer = it.layer;
                 rq.expert = it.expert;
                 reqs.push_back(rq);
@@ -3418,10 +3596,22 @@ private:
                 err = "Ds4Engine: failed loading L1 VRAM experts from DualNvmeExpertReader";
                 return false;
             }
+            sycl::event last_ev{};
             for (size_t k = 0; k < nb; ++k) {
-                q_->memcpy(items[i + k].dev_dst, l3_host_slabs_[k], items[i + k].stride_bytes);
+                last_ev = q_->memcpy(items[i + k].dev_dst, l3_host_slabs_[slab_base + k], items[i + k].stride_bytes);
             }
-            q_->wait();
+            if (ping_pong) {
+                bank_ev[cur_bank] = last_ev;
+                bank_busy[cur_bank] = true;
+                cur_bank = 1 - cur_bank;
+            } else {
+                q_->wait();
+            }
+        }
+        if (ping_pong) {
+            for (int b = 0; b < 2; ++b) {
+                if (bank_busy[b]) bank_ev[b].wait();
+            }
         }
 
         // Phase XT-6 Track 1: Initialize stride_bytes size-class pools for O(1) dynamic L1 VRAM promotion.
@@ -3514,7 +3704,7 @@ private:
         if (!dt) { err = std::string("Ds4Engine: missing cached dense tensor ") + label; return false; }
         const size_t rb = own::cpu::traits::row_size(dt->ggml_type, (int64_t) K);
         launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, x_stride, y_stride, acc,
-                          &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill);
+                          &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill, cfg_.enable_ds4_xmx);
         return true;
     }
 
@@ -3685,6 +3875,7 @@ private:
         freep(d_step_ctrl_);
         freep(h_pin_step_ctrl_);
         freep(h_pin_sync_slots_);
+        freep(h_pin_stage_marker_);
         dev_d2h_rids_ = nullptr;
         dev_d2h_rwts_ = nullptr;
         dev_d2h_hnorm_ = nullptr;
@@ -3884,7 +4075,7 @@ private:
         if (!dt) { err = "Ds4Engine: missing dense tensor " + name; return false; }
         const size_t rb = own::cpu::traits::row_size(dt->ggml_type, (int64_t) K);
         launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, x_stride, y_stride, acc,
-                          &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill);
+                          &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill, cfg_.enable_ds4_xmx);
         return true;
     }
 
@@ -4075,6 +4266,9 @@ private:
                 q_->wait();
                 std::memset(h_pin_sync_slots_, 0,
                             (size_t) hp_.n_layers * sizeof(archi_own::ds4_tree::Ds4DecodeSyncSlot));
+                if (h_pin_stage_marker_) {
+                    std::memset(h_pin_stage_marker_, 0, (size_t) hp_.n_layers * sizeof(uint32_t));
+                }
                 decode_step_seq_ = 0u;
             }
             cur_step_seq = ++decode_step_seq_;
@@ -4110,6 +4304,14 @@ private:
 
         for (uint32_t L = 0; L < hp_.n_layers; ++L) {
             const auto t_lay0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            bool stage_marker_armed = false;
+            std::chrono::steady_clock::time_point t_moe_done{};
+            bool t_moe_done_recorded = false;
+            if (prof_active_ && cfg_.enable_profile_stages && use_ds4_doorbell_chunk && (cur_tc == tc) &&
+                (cur_pos0 == pos0) && h_pin_stage_marker_ != nullptr && d_step_ctrl_ != nullptr) {
+                launch_stage_marker(*q_, &h_pin_stage_marker_[L], &d_step_ctrl_->step_seq, cur_step_seq);
+                stage_marker_armed = true;
+            }
             SyclDs4Ops::progress().beats.fetch_add(1, std::memory_order_relaxed);
             const std::string pfx = "blk." + std::to_string(L) + ".";
             const int32_t ratio = hp_.compress_ratio((int32_t) L);
@@ -4273,7 +4475,7 @@ private:
                     const size_t rb_sh = own::cpu::traits::row_size(sg->ggml_type, (int64_t) D);
                     fused_ok = launch_fused_gate_up_swiglu(*q_, sg->ptr, su->ptr, rb_sh, sg->ggml_type,
                                                            ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
-                                                           D, hp_.d_ff, hp_.swiglu_clamp);
+                                                           D, hp_.d_ff, hp_.swiglu_clamp, cfg_.enable_ds4_xmx);
                 }
                 if (!fused_ok) {
                     if (!dense_mm_ptr(sg, ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
@@ -4378,13 +4580,13 @@ private:
 
                 if (!launch_grouped_ds4_gemv(*q_, w_oa->ptr, rb_oa, w_oa->ggml_type,
                                              dev_o_micro_, dev_oa_micro_, cur_tc, hp_.output_group_count,
-                                             hp_.output_lora_rank, group_in, q_full, oa_dim)) {
+                                             hp_.output_lora_rank, group_in, q_full, oa_dim, cfg_.enable_ds4_xmx)) {
                     for (uint32_t g = 0; g < hp_.output_group_count; ++g) {
                         launch_pack_strided(*q_, dev_o_micro_, dev_grp_in_, cur_tc, group_in, q_full, g * group_in);
                         const uint8_t* wg = w_oa->ptr + (size_t) g * (size_t) hp_.output_lora_rank * rb_oa;
                         launch_ds4_matmul(*q_, wg, rb_oa, w_oa->ggml_type, dev_grp_in_, dev_grp_out_,
                                           cur_tc, hp_.output_lora_rank, group_in, group_in, hp_.output_lora_rank,
-                                          false, nullptr, false);
+                                          false, nullptr, false, cfg_.enable_ds4_xmx);
                         launch_unpack_strided(*q_, dev_grp_out_, dev_oa_micro_, cur_tc, hp_.output_lora_rank,
                                               oa_dim, g * hp_.output_lora_rank);
                     }
@@ -4423,6 +4625,13 @@ private:
                 uint32_t spin = 0u;
                 while (true) {
                     std::atomic_thread_fence(std::memory_order_acquire);
+                    if (stage_marker_armed && !t_moe_done_recorded) {
+                        const uint32_t mseq = *reinterpret_cast<const volatile uint32_t*>(&h_pin_stage_marker_[L]);
+                        if (mseq >= cur_step_seq) {
+                            t_moe_done = std::chrono::steady_clock::now();
+                            t_moe_done_recorded = true;
+                        }
+                    }
                     const uint32_t rseq = *reinterpret_cast<const volatile uint32_t*>(&slot.route_seq);
                     if (rseq >= cur_step_seq) break;
                     if ((++spin & 4095u) == 0u && std::chrono::steady_clock::now() >= deadline) {
@@ -4849,13 +5058,13 @@ private:
                     // Fast path for T <= 6: single fused 2D grouped kernel (24 launches -> 1 launch/layer!).
                     if (!launch_grouped_ds4_gemv(*q_, w_oa->ptr, rb_oa, w_oa->ggml_type,
                                                  dev_o_micro_, dev_oa_micro_, mc, hp_.output_group_count,
-                                                 hp_.output_lora_rank, group_in, q_full, oa_dim)) {
+                                                 hp_.output_lora_rank, group_in, q_full, oa_dim, cfg_.enable_ds4_xmx)) {
                         for (uint32_t g = 0; g < hp_.output_group_count; ++g) {
                             launch_pack_strided(*q_, dev_o_micro_, dev_grp_in_, mc, group_in, q_full, g * group_in);
                             const uint8_t* wg = w_oa->ptr + (size_t) g * (size_t) hp_.output_lora_rank * rb_oa;
                             launch_ds4_matmul(*q_, wg, rb_oa, w_oa->ggml_type, dev_grp_in_, dev_grp_out_,
                                               mc, hp_.output_lora_rank, group_in, group_in, hp_.output_lora_rank,
-                                              false, &xmx_scratch_, cfg_.enable_xmx_prefill);
+                                              false, &xmx_scratch_, cfg_.enable_xmx_prefill, cfg_.enable_ds4_xmx);
                             launch_unpack_strided(*q_, dev_grp_out_, dev_oa_micro_, mc, hp_.output_lora_rank,
                                                   oa_dim, g * hp_.output_lora_rank);
                         }
@@ -4966,7 +5175,19 @@ private:
             }
             }  // end if (!layer_trunk_done)
             if (prof_active_) {
-                prof_gpu_layer_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lay0).count();
+                const auto t_lay1 = std::chrono::steady_clock::now();
+                const double lay_ms = std::chrono::duration<double, std::milli>(t_lay1 - t_lay0).count();
+                prof_gpu_layer_ms_ += lay_ms;
+                if (stage_marker_armed) {
+                    if (t_moe_done_recorded) {
+                        const double prev_ms = std::chrono::duration<double, std::milli>(t_moe_done - t_lay0).count();
+                        const double trunk_ms = std::chrono::duration<double, std::milli>(t_lay1 - t_moe_done).count();
+                        prof_prev_moe_gpu_ms_ += (prev_ms > 0.0) ? prev_ms : 0.0;
+                        prof_dense_trunk_ms_ += (trunk_ms > 0.0) ? trunk_ms : 0.0;
+                    } else {
+                        prof_dense_trunk_ms_ += lay_ms;
+                    }
+                }
             }
 
             // Accumulate empirical expert routing frequencies (text vs vision separated by dead_history_).
@@ -5369,6 +5590,21 @@ private:
             if (l2_cpu_groups.size() > 1u) std::sort(l2_cpu_groups.begin(), l2_cpu_groups.end(), by_exp_asc);
             if (l3_groups.size() > 1u) std::sort(l3_groups.begin(), l3_groups.end(), by_exp_asc);
 
+            if (prof_active_) {
+                auto rec_nt = [&](const std::vector<SmallExpGroup>& gs) {
+                    for (const auto& g : gs) {
+                        if (g.nt >= 1u) {
+                            const size_t bi = (g.nt >= 6u) ? 5u : (size_t) (g.nt - 1u);
+                            ++prof_moe_nt_hist_[bi];
+                        }
+                    }
+                };
+                rec_nt(l1_groups);
+                rec_nt(l2_gpu_groups);
+                rec_nt(l2_cpu_groups);
+                rec_nt(l3_groups);
+            }
+
             // Fallback per-expert helper (only used for non-standard types outside DS4's 7 quantized formats).
             auto run_gpu_small_fallback = [&](const uint8_t* dev_blob, const SmallExpGroup& g,
                                               sycl::event* out_last_ev) {
@@ -5444,12 +5680,14 @@ private:
                                                             dev_batched_act_, dev_batched_out_, dev_slot_out_,
                                                             dev_slot_wts_, D, d_ff, lm.gu_type, gu_rb, up_off,
                                                             lm.d_type, d_rb, down_off, hp_.swiglu_clamp,
-                                                            (pos >= n_grp) ? out_last_ev : nullptr);
+                                                            (pos >= n_grp) ? out_last_ev : nullptr,
+                                                            cfg_.enable_ds4_moe_opt);
                     } else {
                         launch_batched_experts_f32(*q_, d_dst, n_tasks, max_nt, tc, dev_x_norm,
                                                    dev_batched_act_, dev_batched_out_, dev_sub_out_,
                                                    D, d_ff, lm.gu_type, gu_rb, up_off, lm.d_type, d_rb, down_off,
-                                                   hp_.swiglu_clamp, (pos >= n_grp) ? out_last_ev : nullptr);
+                                                   hp_.swiglu_clamp, (pos >= n_grp) ? out_last_ev : nullptr,
+                                                   cfg_.enable_ds4_moe_opt);
                     }
                 }
             };
@@ -6884,6 +7122,7 @@ private:
     archi_own::ds4_tree::Ds4StepCtrl* d_step_ctrl_ = nullptr;
     archi_own::ds4_tree::Ds4StepCtrl* h_pin_step_ctrl_ = nullptr;
     archi_own::ds4_tree::Ds4DecodeSyncSlot* h_pin_sync_slots_ = nullptr;
+    uint32_t* h_pin_stage_marker_ = nullptr;
     sycl::event step_ctrl_ev_{};
     uint32_t decode_step_seq_ = 0u;
     bool ds4_graph_ok_ = false;
@@ -6993,12 +7232,25 @@ private:
     bool prof_active_ = false;
     double prof_engram_ms_ = 0.0;
     double prof_gpu_layer_ms_ = 0.0;
+    double prof_prev_moe_gpu_ms_ = 0.0;
+    double prof_dense_trunk_ms_ = 0.0;
     double prof_l1_submit_ms_ = 0.0;
     double prof_l2_gpu_ms_ = 0.0;
     double prof_l2_cpu_ms_ = 0.0;
     double prof_l3_nvme_wait_ms_ = 0.0;
     double prof_l3_submit_ms_ = 0.0;
     double prof_lm_head_ms_ = 0.0;
+    std::array<uint64_t, 6> prof_moe_nt_hist_{};
+    double load_total_s_ = 0.0;
+    double load_dense_s_ = 0.0;
+    double load_dspark_s_ = 0.0;
+    double load_l2_s_ = 0.0;
+    double load_l1_s_ = 0.0;
+    double load_avail_ram_gib_ = 0.0;
+    double load_avail_commit_gib_ = 0.0;
+    uint32_t load_l2_slots_ = 0u;
+    uint32_t load_l2_pinned_slots_ = 0u;
+    uint32_t load_l1_slots_ = 0u;
     uint64_t dma_h2d_banks_ = 0;
     uint64_t dma_h2d_bytes_ = 0;
     uint64_t dma_h2d_overlapped_banks_ = 0;

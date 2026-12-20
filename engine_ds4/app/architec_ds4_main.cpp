@@ -1514,6 +1514,301 @@ int run_sycl_selftest() {
                          db_ok ? 1 : 0);
         }
 
+        // Test 22: Phase XT-8B SLM-XMX DPAS (Q8_0/Q6_K/Q5_K/IQ2_XXS/IQ1_S x M=3..6 + Grouped + FusedGU + extreme range),
+        //          IQ1_S / IQ2_XXS SLM-LUT 16-row Batched MoE parity, and FILE_FLAG_NO_BUFFERING unaligned byte-exact I/O!
+        {
+            auto check_cos_finite = [](const std::vector<float>& ref, const std::vector<float>& got,
+                                       double& out_cos, double& out_max_abs, double& out_rel_l2) -> bool {
+                double dot = 0.0, na = 0.0, nb = 0.0, diff2 = 0.0, mabs = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) return false;
+                    const double a = (double) ref[i], b = (double) got[i];
+                    dot += a * b; na += a * a; nb += b * b;
+                    const double d = std::fabs(a - b);
+                    if (d > mabs) mabs = d;
+                    diff2 += d * d;
+                }
+                out_cos = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+                out_max_abs = mabs;
+                out_rel_l2 = (na > 0.0) ? std::sqrt(diff2 / na) : std::sqrt(diff2);
+                return true;
+            };
+
+            auto make_valid_quant_weights = [](int32_t ty, size_t n_rows, uint32_t K, std::vector<uint8_t>& out, size_t& rb) {
+                rb = own::cpu::traits::row_size(ty, (int64_t) K);
+                out.assign(n_rows * rb, 0u);
+                for (size_t i = 0; i < out.size(); ++i) {
+                    out[i] = (uint8_t) ((i * 73u + 19u) & 0xFFu);
+                }
+                // Patch FP16 scale fields inside every block so scales are clean finite values (~0.05..0.15) with 0 NaN/Inf.
+                const size_t nsb = (size_t) (K / 256u);
+                for (size_t r = 0; r < n_rows; ++r) {
+                    uint8_t* row = out.data() + r * rb;
+                    if (ty == 8) {
+                        for (size_t b = 0; b < (size_t) (K / 32u); ++b) {
+                            row[b * 34u + 0u] = 0x66u; row[b * 34u + 1u] = 0x2Au;  // ~0.05
+                        }
+                    } else if (ty == 14) {
+                        for (size_t sb = 0; sb < nsb; ++sb) {
+                            uint8_t* blk = row + sb * 210u;
+                            blk[208u] = 0x66u; blk[209u] = 0x2Au;  // block_q6_K.d at tail
+                        }
+                    } else if (ty == 13) {
+                        for (size_t sb = 0; sb < nsb; ++sb) {
+                            uint8_t* blk = row + sb * 176u;
+                            blk[0u] = 0x66u; blk[1u] = 0x2Au;  // d
+                            blk[2u] = 0x33u; blk[3u] = 0x29u;  // dmin
+                        }
+                    } else if (ty == 16) {
+                        for (size_t sb = 0; sb < nsb; ++sb) {
+                            uint8_t* blk = row + sb * 66u;
+                            blk[0u] = 0x66u; blk[1u] = 0x2Au;  // d
+                        }
+                    } else if (ty == 19) {
+                        for (size_t sb = 0; sb < nsb; ++sb) {
+                            uint8_t* blk = row + sb * 50u;
+                            blk[0u] = 0x66u; blk[1u] = 0x2Au;  // d
+                        }
+                    }
+                }
+            };
+
+            // (a) SLM-XMX DPAS vs SIMT across all 5 quantized types x M in {3,4,5,6} + extreme scales + Grouped + FusedGU
+            {
+                const int32_t qtypes[5] = {8, 14, 13, 16, 19};
+                const uint32_t K = 512u, N = 144u;  // non-multiple of WN=64 to test edge tiles too
+                double worst_cos = 1.0;
+                for (int32_t ty : qtypes) {
+                    std::vector<uint8_t> wh;
+                    size_t rb = 0;
+                    make_valid_quant_weights(ty, N, K, wh, rb);
+                    uint8_t* d_w = sycl::malloc_device<uint8_t>(wh.size(), q);
+                    q.memcpy(d_w, wh.data(), wh.size());
+                    for (uint32_t M = 3u; M <= 6u; ++M) {
+                        std::vector<float> xh((size_t) M * K);
+                        for (uint32_t m = 0u; m < M; ++m) {
+                            // Mix normal, tiny (1e-5), and large (1e+4) row dynamic ranges!
+                            const float sc = (m == 1u) ? 1e-5f : ((m == 2u) ? 1e+4f : 1.0f);
+                            for (uint32_t k = 0u; k < K; ++k) {
+                                xh[(size_t) m * K + k] = sc * std::sin((float) (m * 97u + k * 13u) * 0.037f);
+                            }
+                        }
+                        float* d_x = sycl::malloc_device<float>(xh.size(), q);
+                        float* d_ref = sycl::malloc_device<float>((size_t) M * N, q);
+                        float* d_got = sycl::malloc_device<float>((size_t) M * N, q);
+                        q.memcpy(d_x, xh.data(), xh.size() * sizeof(float));
+                        launch_ds4_matmul(q, d_w, rb, ty, d_x, d_ref, M, N, K, K, N, false, nullptr, false, /*use_slm_xmx=*/false);
+                        launch_ds4_matmul(q, d_w, rb, ty, d_x, d_got, M, N, K, K, N, false, nullptr, false, /*use_slm_xmx=*/true);
+                        std::vector<float> yref((size_t) M * N), ygot((size_t) M * N);
+                        q.memcpy(yref.data(), d_ref, yref.size() * sizeof(float));
+                        q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
+                        sycl::free(d_x, q); sycl::free(d_ref, q); sycl::free(d_got, q);
+
+                        double cos_s = 0.0, mabs = 0.0, rl2 = 0.0;
+                        if (!check_cos_finite(yref, ygot, cos_s, mabs, rl2) || cos_s < 0.9999) {
+                            std::fprintf(stderr, "FAIL: XT-8B SLM-XMX parity failed (ty=%d M=%u cos=%.8f rel_l2=%.6e)\n",
+                                         ty, M, cos_s, rl2);
+                            sycl::free(d_w, q);
+                            return 1;
+                        }
+                        if (cos_s < worst_cos) worst_cos = cos_s;
+                    }
+                    sycl::free(d_w, q);
+                }
+
+                // Grouped SLM-XMX (Q6_K, Q5_K, Q8_0) & Fused Gate+Up+SwiGLU SLM-XMX (Q6_K, Q5_K, Q8_0)
+                const int32_t dense_types[3] = {14, 13, 8};
+                for (int32_t ty : dense_types) {
+                    const uint32_t M = 5u, G = 4u, N_g = 96u, K_g = 256u;
+                    std::vector<uint8_t> wg_h, wu_h;
+                    size_t rb = 0;
+                    make_valid_quant_weights(ty, (size_t) G * N_g, K_g, wg_h, rb);
+                    make_valid_quant_weights(ty, (size_t) G * N_g, K_g, wu_h, rb);
+                    for (size_t i = 0; i < wu_h.size(); ++i) wu_h[i] ^= (uint8_t) ((i % 34u >= 2u && i % 210u < 208u && i % 176u >= 4u) ? 0x5Au : 0u);
+                    std::vector<float> xh((size_t) M * G * K_g);
+                    for (size_t i = 0; i < xh.size(); ++i) xh[i] = std::cos((float) i * 0.029f) * 0.6f;
+
+                    uint8_t* d_wg = sycl::malloc_device<uint8_t>(wg_h.size(), q);
+                    uint8_t* d_wu = sycl::malloc_device<uint8_t>(wu_h.size(), q);
+                    float* d_x = sycl::malloc_device<float>(xh.size(), q);
+                    float* d_ref = sycl::malloc_device<float>((size_t) M * G * N_g, q);
+                    float* d_got = sycl::malloc_device<float>((size_t) M * G * N_g, q);
+                    q.memcpy(d_wg, wg_h.data(), wg_h.size());
+                    q.memcpy(d_wu, wu_h.data(), wu_h.size());
+                    q.memcpy(d_x, xh.data(), xh.size() * sizeof(float));
+
+                    // Reference grouped via per-group SIMT matmul
+                    for (uint32_t g = 0u; g < G; ++g) {
+                        launch_ds4_matmul(q, d_wg + (size_t) g * N_g * rb, rb, ty,
+                                          d_x + (size_t) g * K_g, d_ref + (size_t) g * N_g,
+                                          M, N_g, K_g, G * K_g, G * N_g, false, nullptr, false, false);
+                    }
+                    const bool g_ok = launch_grouped_ds4_gemv(q, d_wg, rb, ty, d_x, d_got, M, G, N_g, K_g,
+                                                              G * K_g, G * N_g, /*use_slm_xmx=*/true);
+                    std::vector<float> yref((size_t) M * G * N_g), ygot((size_t) M * G * N_g);
+                    q.memcpy(yref.data(), d_ref, yref.size() * sizeof(float));
+                    q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
+                    double cos_g = 0.0, mabs_g = 0.0, rl2_g = 0.0;
+                    if (!g_ok || !check_cos_finite(yref, ygot, cos_g, mabs_g, rl2_g) || cos_g < 0.9999) {
+                        std::fprintf(stderr, "FAIL: XT-8B Grouped SLM-XMX failed (ty=%d ok=%d cos=%.8f)\n",
+                                     ty, g_ok ? 1 : 0, cos_g);
+                        sycl::free(d_wg, q); sycl::free(d_wu, q); sycl::free(d_x, q); sycl::free(d_ref, q); sycl::free(d_got, q);
+                        return 1;
+                    }
+                    if (cos_g < worst_cos) worst_cos = cos_g;
+
+                    // Fused Gate + Up + Asymmetric SwiGLU
+                    const uint32_t Nf = N_g;
+                    const bool fref_ok = launch_fused_gate_up_swiglu(q, d_wg, d_wu, rb, ty, d_x, d_ref,
+                                                                     M, Nf, K_g, G * K_g, Nf, 10.0f, /*use_slm_xmx=*/false);
+                    const bool fgot_ok = launch_fused_gate_up_swiglu(q, d_wg, d_wu, rb, ty, d_x, d_got,
+                                                                     M, Nf, K_g, G * K_g, Nf, 10.0f, /*use_slm_xmx=*/true);
+                    yref.resize((size_t) M * Nf); ygot.resize((size_t) M * Nf);
+                    q.memcpy(yref.data(), d_ref, yref.size() * sizeof(float));
+                    q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
+                    sycl::free(d_wg, q); sycl::free(d_wu, q); sycl::free(d_x, q); sycl::free(d_ref, q); sycl::free(d_got, q);
+                    double cos_f = 0.0, mabs_f = 0.0, rl2_f = 0.0;
+                    if (!fref_ok || !fgot_ok || !check_cos_finite(yref, ygot, cos_f, mabs_f, rl2_f) || cos_f < 0.9999) {
+                        std::fprintf(stderr, "FAIL: XT-8B FusedGU SLM-XMX failed (ty=%d cos=%.8f)\n", ty, cos_f);
+                        return 1;
+                    }
+                    if (cos_f < worst_cos) worst_cos = cos_f;
+                }
+                std::fprintf(stderr, "[ds4-selftest] [PASS] Test 22a: Phase XT-8B SLM-XMX DPAS (5 qtypes x M=3..6 + extreme-range + Grouped + FusedGU, min_cos=%.7f)\n",
+                             worst_cos);
+            }
+
+            // (b) IQ1_S & IQ2_XXS SLM-LUT 16-row Batched MoE parity vs baseline Split-K (nt = 1, 2, 5)
+            {
+                const uint32_t D_m = 512u, d_ff_m = 256u, tc_m = 5u;
+                double max_err_all = 0.0;
+                for (int32_t ty : {19, 16}) {
+                    std::vector<uint8_t> g_h, u_h, d_h;
+                    size_t gu_rb = 0, d_rb = 0;
+                    make_valid_quant_weights(ty, d_ff_m, D_m, g_h, gu_rb);
+                    make_valid_quant_weights(ty, d_ff_m, D_m, u_h, gu_rb);
+                    make_valid_quant_weights(ty, D_m, d_ff_m, d_h, d_rb);
+                    const size_t up_off = g_h.size();
+                    const size_t down_off = up_off + u_h.size();
+                    std::vector<uint8_t> blob(down_off + d_h.size());
+                    std::memcpy(blob.data(), g_h.data(), g_h.size());
+                    std::memcpy(blob.data() + up_off, u_h.data(), u_h.size());
+                    std::memcpy(blob.data() + down_off, d_h.data(), d_h.size());
+
+                    uint8_t* d_blob = sycl::malloc_device<uint8_t>(blob.size(), q);
+                    q.memcpy(d_blob, blob.data(), blob.size());
+                    std::vector<float> xh((size_t) tc_m * D_m);
+                    for (size_t i = 0; i < xh.size(); ++i) xh[i] = std::sin((float) i * 0.043f) * 0.5f;
+                    float* d_x = sycl::malloc_device<float>(xh.size(), q);
+                    q.memcpy(d_x, xh.data(), xh.size() * sizeof(float));
+
+                    for (uint32_t nt_case : {1u, 2u, 5u}) {
+                        Ds4ExpertTaskDesc td{};
+                        td.blob = d_blob;
+                        td.nt = nt_case;
+                        td.out_slot_base = 0u;
+                        for (uint32_t c = 0u; c < nt_case; ++c) {
+                            td.tids[c] = (int32_t) c;
+                            td.twts[c] = 0.25f + 0.1f * (float) c;
+                            td.slot_k[c] = 0u;
+                        }
+                        Ds4ExpertTaskDesc* d_td = sycl::malloc_device<Ds4ExpertTaskDesc>(1u, q);
+                        q.memcpy(d_td, &td, sizeof(td));
+                        float* d_act = sycl::malloc_device<float>((size_t) nt_case * d_ff_m, q);
+                        float* d_bo = sycl::malloc_device<float>((size_t) nt_case * D_m, q);
+                        float* d_sub_ref = sycl::malloc_device<float>((size_t) tc_m * D_m, q);
+                        float* d_sub_opt = sycl::malloc_device<float>((size_t) tc_m * D_m, q);
+                        q.memset(d_sub_ref, 0, (size_t) tc_m * D_m * sizeof(float));
+                        q.memset(d_sub_opt, 0, (size_t) tc_m * D_m * sizeof(float));
+
+                        const bool ok1 = launch_batched_experts_f32(q, d_td, 1u, nt_case, tc_m, d_x, d_act, d_bo, d_sub_ref,
+                                                                    D_m, d_ff_m, ty, gu_rb, up_off, ty, d_rb, down_off,
+                                                                    10.0f, nullptr, /*use_moe_opt=*/false);
+                        const bool ok2 = launch_batched_experts_f32(q, d_td, 1u, nt_case, tc_m, d_x, d_act, d_bo, d_sub_opt,
+                                                                    D_m, d_ff_m, ty, gu_rb, up_off, ty, d_rb, down_off,
+                                                                    10.0f, nullptr, /*use_moe_opt=*/true);
+                        std::vector<float> yref((size_t) tc_m * D_m), yopt((size_t) tc_m * D_m);
+                        q.memcpy(yref.data(), d_sub_ref, yref.size() * sizeof(float));
+                        q.memcpy(yopt.data(), d_sub_opt, yopt.size() * sizeof(float)).wait();
+                        sycl::free(d_td, q); sycl::free(d_act, q); sycl::free(d_bo, q);
+                        sycl::free(d_sub_ref, q); sycl::free(d_sub_opt, q);
+
+                        double cos_m = 0.0, mabs_m = 0.0, rl2_m = 0.0;
+                        if (!ok1 || !ok2 || !check_cos_finite(yref, yopt, cos_m, mabs_m, rl2_m) || rl2_m > 1e-5) {
+                            std::fprintf(stderr, "FAIL: XT-8B Batched MoE opt parity failed (ty=%d nt=%u max_abs=%.6e rel_l2=%.6e cos=%.8f)\n",
+                                         ty, nt_case, mabs_m, rl2_m, cos_m);
+                            sycl::free(d_blob, q); sycl::free(d_x, q);
+                            return 1;
+                        }
+                        if (mabs_m > max_err_all) max_err_all = mabs_m;
+                    }
+                    sycl::free(d_blob, q); sycl::free(d_x, q);
+                }
+                std::fprintf(stderr, "[ds4-selftest] [PASS] Test 22b: Phase XT-8B SLM-LUT 16-row Batched MoE (IQ1_S & IQ2_XXS x nt=1,2,5, max_abs=%.3e)\n",
+                             max_err_all);
+            }
+
+            // (c) FILE_FLAG_NO_BUFFERING Ds4FastFileReader unaligned & non-sector tail byte-exact test
+            {
+                const size_t fsz = 4096u * 3u + 137u;
+                std::vector<uint8_t> orig(fsz);
+                for (size_t i = 0; i < fsz; ++i) orig[i] = (uint8_t) ((i * 131u + 7u) & 0xFFu);
+                const std::filesystem::path tmp_p = std::filesystem::temp_directory_path() / "architec_ds4_xt8b_fastload_test.bin";
+                {
+                    std::ofstream ofs(tmp_p, std::ios::binary | std::ios::trunc);
+                    ofs.write(reinterpret_cast<const char*>(orig.data()), (std::streamsize) orig.size());
+                }
+                archi_own::ds4_io::Ds4FastFileReader fr;
+                std::string ferr;
+                bool io_ok = fr.open(tmp_p.string(), true, ferr, 4096u);
+                if (io_ok) {
+                    // Full non-sector-multiple read
+                    std::vector<uint8_t> got_full(fsz, 0u);
+                    if (!fr.read_exact_range(0ull, fsz, got_full.data(), ferr) ||
+                        std::memcmp(orig.data(), got_full.data(), fsz) != 0) {
+                        io_ok = false;
+                    }
+                }
+                if (io_ok) {
+                    // Unaligned offset + unaligned length read
+                    const uint64_t off = 513ull;
+                    const size_t len = 4096u * 2u + 79u;
+                    std::vector<uint8_t> got_sub(len, 0u);
+                    if (!fr.read_exact_range(off, len, got_sub.data(), ferr) ||
+                        std::memcmp(orig.data() + off, got_sub.data(), len) != 0) {
+                        io_ok = false;
+                    }
+                }
+                if (io_ok) {
+                    // Double-buffered pinned USM H2D stream with unaligned offset & tail
+                    archi_own::ds4_io::Ds4FastFileReader::DoubleBufH2D db;
+                    const uint64_t off = 777ull;
+                    const size_t len = 4096u * 2u + 333u;
+                    uint8_t* d_dst = sycl::malloc_device<uint8_t>(len, q);
+                    if (!d_dst || !db.alloc(&q, 4096u) ||
+                        !fr.stream_range_to_device(db, off, len, d_dst, ferr)) {
+                        io_ok = false;
+                    } else {
+                        db.flush();
+                        std::vector<uint8_t> got_dev(len, 0u);
+                        q.memcpy(got_dev.data(), d_dst, len).wait();
+                        if (std::memcmp(orig.data() + off, got_dev.data(), len) != 0) io_ok = false;
+                    }
+                    if (d_dst) sycl::free(d_dst, q);
+                }
+                const bool direct_flag = fr.direct_active();
+                fr.close();
+                std::error_code ec;
+                std::filesystem::remove(tmp_p, ec);
+                if (!io_ok) {
+                    std::fprintf(stderr, "FAIL: XT-8B Ds4FastFileReader unaligned byte-exact test failed: %s\n", ferr.c_str());
+                    return 1;
+                }
+                std::fprintf(stderr, "[ds4-selftest] [PASS] Test 22c: Phase XT-8B Ds4FastFileReader NO_BUFFERING=%d unaligned/tail/H2D byte-exact (%zu B)\n",
+                             direct_flag ? 1 : 0, fsz);
+            }
+        }
+
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
         return 0;
     } catch (const std::exception& ex) {
@@ -1615,16 +1910,34 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"pagefile_delta_mib\": " << br.pagefile_delta_mib << ",\n"
       << "  \"prof_engram_ms\": " << br.prof_engram_ms << ",\n"
       << "  \"prof_gpu_layer_ms\": " << br.prof_gpu_layer_ms << ",\n"
+      << "  \"prof_prev_moe_gpu_ms\": " << br.prof_prev_moe_gpu_ms << ",\n"
+      << "  \"prof_dense_trunk_ms\": " << br.prof_dense_trunk_ms << ",\n"
       << "  \"prof_l1_submit_ms\": " << br.prof_l1_submit_ms << ",\n"
       << "  \"prof_l2_gpu_ms\": " << br.prof_l2_gpu_ms << ",\n"
       << "  \"prof_l2_cpu_ms\": " << br.prof_l2_cpu_ms << ",\n"
       << "  \"prof_l3_nvme_wait_ms\": " << br.prof_l3_nvme_wait_ms << ",\n"
       << "  \"prof_l3_submit_ms\": " << br.prof_l3_submit_ms << ",\n"
       << "  \"prof_lm_head_ms\": " << br.prof_lm_head_ms << ",\n"
+      << "  \"moe_nt_hist\": [" << br.moe_nt_hist[0] << ", " << br.moe_nt_hist[1] << ", "
+      << br.moe_nt_hist[2] << ", " << br.moe_nt_hist[3] << ", "
+      << br.moe_nt_hist[4] << ", " << br.moe_nt_hist[5] << "],\n"
       << "  \"dual_queue_dma\": " << (br.dual_queue_dma ? "true" : "false") << ",\n"
       << "  \"dspark_graph_active\": " << (br.dspark_graph_active ? "true" : "false") << ",\n"
       << "  \"ds4_graph_active\": " << (br.ds4_graph_active ? "true" : "false") << ",\n"
       << "  \"doorbell_active\": " << (br.doorbell_active ? "true" : "false") << ",\n"
+      << "  \"ds4_xmx_active\": " << (br.ds4_xmx_active ? "true" : "false") << ",\n"
+      << "  \"dspark_xmx_active\": " << (br.dspark_xmx_active ? "true" : "false") << ",\n"
+      << "  \"ds4_moe_opt_active\": " << (br.ds4_moe_opt_active ? "true" : "false") << ",\n"
+      << "  \"ds4_fastload_active\": " << (br.ds4_fastload_active ? "true" : "false") << ",\n"
+      << "  \"profile_stages_active\": " << (br.profile_stages_active ? "true" : "false") << ",\n"
+      << "  \"load_total_s\": " << br.load_total_s << ",\n"
+      << "  \"load_dense_s\": " << br.load_dense_s << ",\n"
+      << "  \"load_dspark_s\": " << br.load_dspark_s << ",\n"
+      << "  \"load_l2_s\": " << br.load_l2_s << ",\n"
+      << "  \"load_l1_s\": " << br.load_l1_s << ",\n"
+      << "  \"load_avail_ram_gib\": " << br.load_avail_ram_gib << ",\n"
+      << "  \"l2_slots\": " << br.l2_slots << ",\n"
+      << "  \"l2_pinned_slots\": " << br.l2_pinned_slots << ",\n"
       << "  \"trunk_graph_count\": " << br.trunk_graph_count << ",\n"
       << "  \"cpu_single_ccd\": " << (br.cpu_single_ccd ? "true" : "false") << ",\n"
       << "  \"dma_h2d_banks\": " << br.dma_h2d_banks << ",\n"
@@ -1783,6 +2096,10 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             bool dspark_g = ecfg.enable_dspark_graph;
             bool ds4_g = ecfg.enable_ds4_graph;
             bool ds4_db = ecfg.enable_ds4_doorbell;
+            bool ds4_xmx = ecfg.enable_ds4_xmx;
+            bool dspark_xmx = ecfg.enable_dspark_xmx;
+            bool ds4_moe_opt = ecfg.enable_ds4_moe_opt;
+            bool prof_stages = ecfg.enable_profile_stages;
             bool single_ccd = ecfg.cpu_single_ccd;
             bool set_l2_split = false;
             double l2_split = ecfg.l2_gpu_split_ratio;
@@ -1815,6 +2132,10 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "dspark_graph") dspark_g = (std::atoi(v.c_str()) != 0);
                 else if (k == "ds4_graph") ds4_g = (std::atoi(v.c_str()) != 0);
                 else if (k == "ds4_doorbell") ds4_db = (std::atoi(v.c_str()) != 0);
+                else if (k == "ds4_xmx") ds4_xmx = (std::atoi(v.c_str()) != 0);
+                else if (k == "dspark_xmx") dspark_xmx = (std::atoi(v.c_str()) != 0);
+                else if (k == "ds4_moe_opt") ds4_moe_opt = (std::atoi(v.c_str()) != 0);
+                else if (k == "profile_stages") prof_stages = (std::atoi(v.c_str()) != 0);
                 else if (k == "cpu_single_ccd") single_ccd = (std::atoi(v.c_str()) != 0);
                 else if (k == "l2_gpu_split") { l2_split = std::atof(v.c_str()); set_l2_split = true; }
             }
@@ -1823,13 +2144,16 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             eng.set_dspark_tree_mode(tmode);
             eng.set_dspark_tree_thresholds(tthr);
             eng.set_graph_options(dspark_g, ds4_g, ds4_db);
+            eng.set_xt8b_options(ds4_xmx, dspark_xmx, ds4_moe_opt, prof_stages);
             eng.set_cpu_single_ccd(single_ccd);
             if (set_l2_split) eng.set_l2_gpu_split_ratio(l2_split);
-            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ccd1=%d nt=%d l2split=%.2f\n",
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ds4_xmx=%d dspark_xmx=%d moe_opt=%d pstages=%d ccd1=%d nt=%d l2split=%.2f\n",
                         dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pmax_lay, pcooldown, dt_scale,
                         eused, cmass, astart, emin, archi_own::ds4_tree::tree_mode_name(tmode),
                         eng.dspark_graph_active() ? 1 : 0, eng.ds4_graph_active() ? 1 : 0,
                         eng.doorbell_active() ? 1 : 0, eng.trunk_graph_count(),
+                        eng.ds4_xmx_active() ? 1 : 0, eng.dspark_xmx_active() ? 1 : 0,
+                        eng.ds4_moe_opt_active() ? 1 : 0, eng.profile_stages_active() ? 1 : 0,
                         eng.cpu_single_ccd_active() ? 1 : 0,
                         eng.cpu_pool_size(), eng.config().l2_gpu_split_ratio);
             std::fflush(stdout);
@@ -1924,12 +2248,15 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                                                 : 0.0;
                     br.prof_engram_ms = sres.prof_engram_ms;
                     br.prof_gpu_layer_ms = sres.prof_gpu_layer_ms;
+                    br.prof_prev_moe_gpu_ms = sres.prof_prev_moe_gpu_ms;
+                    br.prof_dense_trunk_ms = sres.prof_dense_trunk_ms;
                     br.prof_l1_submit_ms = sres.prof_l1_submit_ms;
                     br.prof_l2_gpu_ms = sres.prof_l2_gpu_ms;
                     br.prof_l2_cpu_ms = sres.prof_l2_cpu_ms;
                     br.prof_l3_nvme_wait_ms = sres.prof_l3_nvme_wait_ms;
                     br.prof_l3_submit_ms = sres.prof_l3_submit_ms;
                     br.prof_lm_head_ms = sres.prof_lm_head_ms;
+                    for (size_t i = 0; i < 6u; ++i) br.moe_nt_hist[i] = sres.moe_nt_hist[i];
                     br.dma_h2d_banks = sres.dma_h2d_banks;
                     br.dma_h2d_bytes = sres.dma_h2d_bytes;
                     br.dma_h2d_overlapped_banks = sres.dma_h2d_overlapped_banks;
@@ -1947,8 +2274,21 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                     br.dspark_graph_active = eng.dspark_graph_active();
                     br.ds4_graph_active = eng.ds4_graph_active();
                     br.doorbell_active = eng.doorbell_active();
+                    br.ds4_xmx_active = eng.ds4_xmx_active();
+                    br.dspark_xmx_active = eng.dspark_xmx_active();
+                    br.ds4_moe_opt_active = eng.ds4_moe_opt_active();
+                    br.ds4_fastload_active = eng.ds4_fastload_active();
+                    br.profile_stages_active = eng.profile_stages_active();
                     br.trunk_graph_count = eng.trunk_graph_count();
                     br.cpu_single_ccd = eng.cpu_single_ccd_active();
+                    br.load_total_s = eng.load_total_s();
+                    br.load_dense_s = eng.load_dense_s();
+                    br.load_dspark_s = eng.load_dspark_s();
+                    br.load_l2_s = eng.load_l2_s();
+                    br.load_l1_s = eng.load_l1_s();
+                    br.load_avail_ram_gib = eng.load_avail_ram_gib();
+                    br.l2_slots = eng.load_l2_slots();
+                    br.l2_pinned_slots = eng.load_l2_pinned_slots();
                     br.dspark_vram_gib = (double) eng.dspark_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
                     br.l1_vram_gib = (double) eng.l1_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
                     br.l2_ram_gib = (double) eng.arena().stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -1966,18 +2306,21 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 write_bench_json(f, br, eng);
             }
             const double rnds = (br.dspark_rounds > 0u) ? (double) br.dspark_rounds : 1.0;
-            std::printf("OK bench_run tok_s=%.3f l1=%llu l2=%llu l3=%llu prom=%llu f128=%.3f f128_l1=%.2f tail=%.3f tail_l1=%.2f mt=%.3f draft_ms_r=%.2f gpu_lay=%.1f l2gpu=%.1f l3nvme=%.1f l3sub=%.1f t0=%llu t1=%llu t2=%llu res2=%llu dspg=%d ds4g=%d db=%d gcnt=%u ccd1=%d\n",
+            std::printf("OK bench_run tok_s=%.3f l1=%llu l2=%llu l3=%llu prom=%llu f128=%.3f f128_l1=%.2f tail=%.3f tail_l1=%.2f mt=%.3f draft_ms_r=%.2f gpu_lay=%.1f prev_moe=%.1f dense_tr=%.1f l2gpu=%.1f l3nvme=%.1f l3sub=%.1f t0=%llu t1=%llu t2=%llu res2=%llu dspg=%d ds4g=%d db=%d gcnt=%u xmx=%d dxmx=%d mopt=%d ccd1=%d\n",
                         br.decode_tok_s,
                         (unsigned long long) br.l1_hits, (unsigned long long) br.l2_hits, (unsigned long long) br.l3_hits,
                         (unsigned long long) br.l1_promotions,
                         br.first_128_tok_s, br.first_128_l1_pct, br.steady_tail_tok_s, br.steady_tail_l1_pct,
                         br.dspark_mean_tok_per_round, br.dspark_draft_ms / rnds,
-                        br.prof_gpu_layer_ms / rnds, br.prof_l2_gpu_ms / rnds,
+                        br.prof_gpu_layer_ms / rnds, br.prof_prev_moe_gpu_ms / rnds, br.prof_dense_trunk_ms / rnds,
+                        br.prof_l2_gpu_ms / rnds,
                         br.prof_l3_nvme_wait_ms / rnds, br.prof_l3_submit_ms / rnds,
                         (unsigned long long) br.tree_t0_rounds, (unsigned long long) br.tree_t1_rounds,
                         (unsigned long long) br.tree_t2_rounds, (unsigned long long) br.tree_second_branch_rescues,
                         br.dspark_graph_active ? 1 : 0, br.ds4_graph_active ? 1 : 0,
-                        br.doorbell_active ? 1 : 0, br.trunk_graph_count, br.cpu_single_ccd ? 1 : 0);
+                        br.doorbell_active ? 1 : 0, br.trunk_graph_count,
+                        br.ds4_xmx_active ? 1 : 0, br.dspark_xmx_active ? 1 : 0, br.ds4_moe_opt_active ? 1 : 0,
+                        br.cpu_single_ccd ? 1 : 0);
             std::fflush(stdout);
             continue;
         }
@@ -2256,6 +2599,11 @@ int main(int argc, char** argv) {
         else if (a == "--dspark-graph") cfg.enable_dspark_graph = (std::atoi(need("--dspark-graph").c_str()) != 0);
         else if (a == "--ds4-graph") cfg.enable_ds4_graph = (std::atoi(need("--ds4-graph").c_str()) != 0);
         else if (a == "--ds4-doorbell") cfg.enable_ds4_doorbell = (std::atoi(need("--ds4-doorbell").c_str()) != 0);
+        else if (a == "--ds4-xmx") cfg.enable_ds4_xmx = (std::atoi(need("--ds4-xmx").c_str()) != 0);
+        else if (a == "--dspark-xmx") cfg.enable_dspark_xmx = (std::atoi(need("--dspark-xmx").c_str()) != 0);
+        else if (a == "--ds4-moe-opt") cfg.enable_ds4_moe_opt = (std::atoi(need("--ds4-moe-opt").c_str()) != 0);
+        else if (a == "--ds4-fastload") cfg.enable_ds4_fastload = (std::atoi(need("--ds4-fastload").c_str()) != 0);
+        else if (a == "--profile-stages") cfg.enable_profile_stages = (std::atoi(need("--profile-stages").c_str()) != 0);
         else if (a == "--pcie-split") cfg.enable_pcie_split = (std::atoi(need("--pcie-split").c_str()) != 0);
         else if (a == "--no-pcie-split") cfg.enable_pcie_split = false;
         else if (a == "--l2-gpu-ratio" || a == "--l2-gpu-split") cfg.l2_gpu_split_ratio = std::atof(need(a.c_str()).c_str());

@@ -49,6 +49,7 @@
 #include "csa2_attn_b70.hpp"
 #include "ds4_router_moe_b70.hpp"
 #include "../oracle/ds4_math_core.hpp"
+#include "../memory/ds4_fast_loader.hpp"
 #include "../memory/ds4_tree_spec.hpp"
 
 namespace archi_own::ds4_dspark {
@@ -698,7 +699,7 @@ public:
     bool open(sycl::queue* q, const std::string& gguf_path,
               const uint8_t* shared_tok_embd_host, int32_t tok_embd_type, size_t tok_embd_row_bytes,
               const uint8_t* shared_output_dev, int32_t output_type, size_t output_row_bytes,
-              uint32_t vocab_size, std::string& err) {
+              uint32_t vocab_size, std::string& err, bool use_fastload = true) {
         close();
         q_ = q;
         tok_embd_host_ = shared_tok_embd_host;
@@ -712,7 +713,7 @@ public:
         if (!parse_dspark_gguf(gguf_path, meta_, err)) return false;
         hp_ = meta_.hp;
 
-        if (!load_weights_vram(gguf_path, err)) { close(); return false; }
+        if (!load_weights_vram(gguf_path, use_fastload, err)) { close(); return false; }
         if (!alloc_scratch(err)) { close(); return false; }
 #if ARCHI_DS4_HAS_SYCL_GRAPH
         dspark_graph_ok_ = true;
@@ -801,9 +802,33 @@ public:
     bool is_open() const noexcept { return open_; }
     const DsparkHyperParams& hparams() const noexcept { return hp_; }
     uint64_t vram_bytes() const noexcept { return vram_bytes_; }
-    void set_graph_enabled(bool enabled) noexcept { dspark_graph_enabled_ = enabled; }
+    void invalidate_graphs() noexcept {
+#if ARCHI_DS4_HAS_SYCL_GRAPH
+        for (auto& g : dspark_graphs_) g.reset();
+#endif
+    }
+    void set_graph_enabled(bool enabled) noexcept {
+        if (dspark_graph_enabled_ != enabled) {
+            dspark_graph_enabled_ = enabled;
+            invalidate_graphs();
+        }
+    }
+    void set_xmx_enabled(bool enabled) noexcept {
+        if (dspark_xmx_enabled_ != enabled) {
+            dspark_xmx_enabled_ = enabled;
+            invalidate_graphs();
+        }
+    }
+    void set_moe_opt_enabled(bool enabled) noexcept {
+        if (dspark_moe_opt_enabled_ != enabled) {
+            dspark_moe_opt_enabled_ = enabled;
+            invalidate_graphs();
+        }
+    }
     bool graph_enabled() const noexcept { return dspark_graph_enabled_; }
     bool graph_active() const noexcept { return open_ && dspark_graph_enabled_ && dspark_graph_ok_; }
+    bool xmx_enabled() const noexcept { return dspark_xmx_enabled_; }
+    bool moe_opt_enabled() const noexcept { return dspark_moe_opt_enabled_; }
 
     void reset() {
         if (!open_) return;
@@ -866,7 +891,7 @@ public:
             const float* src = dev_feats + (size_t) off * enc_in;
             const size_t fc_rb = (size_t) dspark_row_bytes(fc->ggml_type, enc_in);
             launch_ds4_matmul(*q_, fc->ptr, fc_rb, fc->ggml_type, src, dev_inj_g_, nc, D, enc_in,
-                              enc_in, D, false, nullptr, false);
+                              enc_in, D, false, nullptr, false, dspark_xmx_enabled_);
             launch_rms_norm_rows(*q_, dev_inj_g_, reinterpret_cast<const float*>(enc_norm->ptr),
                                  dev_inj_g_, nc, D, hp_.rms_eps);
             for (uint32_t il = 0; il < hp_.n_layers; ++il) {
@@ -876,7 +901,7 @@ public:
                 if (!wkv || !kvn) { err = "Dspark: missing wkv/kv_norm at L" + std::to_string(il); return false; }
                 const size_t kv_rb = (size_t) dspark_row_bytes(wkv->ggml_type, D);
                 launch_ds4_matmul(*q_, wkv->ptr, kv_rb, wkv->ggml_type, dev_inj_g_, dev_inj_kv_,
-                                  nc, hp_.d_kv, D, D, hp_.d_kv, false, nullptr, false);
+                                  nc, hp_.d_kv, D, D, hp_.d_kv, false, nullptr, false, dspark_xmx_enabled_);
                 launch_rms_norm_rows(*q_, dev_inj_kv_, reinterpret_cast<const float*>(kvn->ptr),
                                      dev_inj_kv_, nc, hp_.d_kv, hp_.rms_eps);
                 launch_tail_rope(*q_, dev_inj_kv_, dev_inv_freq_, nc, 1u, hp_.d_kv, hp_.rope_dim, p0, 1, false);
@@ -1590,7 +1615,8 @@ private:
                              uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) -> bool {
             if (!dt) { err = "Dspark: missing cached tensor"; return false; }
             const size_t rb = (size_t) dspark_row_bytes(dt->ggml_type, K);
-            launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, xs, ys, acc, nullptr, false);
+            launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, xs, ys, acc, nullptr, false,
+                              dspark_xmx_enabled_);
             return true;
         };
 
@@ -1669,12 +1695,13 @@ private:
                 // Phase XT-6 Track 2: Reuse existing fused 8-group Output LoRA GEMV (24 launches -> 1 launch!).
                 if (!launch_grouped_ds4_gemv(*q_, woa->ptr, woa_rb, woa->ggml_type,
                                              dev_o_buf_, dev_oa_buf_, n_block, hp_.o_group_count,
-                                             g_out, g_in, q_full, oa_dim)) {
+                                             g_out, g_in, q_full, oa_dim, dspark_xmx_enabled_)) {
                     const size_t woa_grp_bytes = (size_t) g_out * woa_rb;
                     for (uint32_t g = 0; g < hp_.o_group_count; ++g) {
                         launch_pack_strided(*q_, dev_o_buf_, dev_grp_in_, n_block, g_in, q_full, g * g_in);
                         launch_ds4_matmul(*q_, woa->ptr + (size_t) g * woa_grp_bytes, woa_rb, woa->ggml_type,
-                                          dev_grp_in_, dev_grp_out_, n_block, g_out, g_in, g_in, g_out, false, nullptr, false);
+                                          dev_grp_in_, dev_grp_out_, n_block, g_out, g_in, g_in, g_out, false, nullptr, false,
+                                          dspark_xmx_enabled_);
                         launch_unpack_strided(*q_, dev_grp_out_, dev_oa_buf_, n_block, g_out, oa_dim, g * g_out);
                     }
                 }
@@ -1713,7 +1740,8 @@ private:
                     const size_t sh_rb = (size_t) dspark_row_bytes(lp.ffn_gate_shexp->ggml_type, D);
                     fused_sh = launch_fused_gate_up_swiglu(*q_, lp.ffn_gate_shexp->ptr, lp.ffn_up_shexp->ptr,
                                                            sh_rb, lp.ffn_gate_shexp->ggml_type, dev_h_norm_,
-                                                           dev_exp_gate_, n_block, d_ff, D, D, d_ff, hp_.swiglu_clamp);
+                                                           dev_exp_gate_, n_block, d_ff, D, D, d_ff, hp_.swiglu_clamp,
+                                                           dspark_xmx_enabled_);
                 }
                 if (!fused_sh) {
                     if (!run_dt_mm(lp.ffn_gate_shexp, dev_h_norm_, dev_exp_gate_, n_block, d_ff, D, D, d_ff, false) ||
@@ -1758,7 +1786,8 @@ private:
                     launch_batched_experts_f32(*q_, dev_exp_tasks_, max_possible_tasks, n_block, n_block, dev_h_norm_,
                                                dev_batched_act_, dev_batched_out_, dev_sub_out_,
                                                D, d_ff, pe.gu_type, pe.gu_rb, pe.up_off,
-                                               pe.d_type, pe.d_rb, pe.down_off, hp_.swiglu_clamp);
+                                               pe.d_type, pe.d_rb, pe.down_off, hp_.swiglu_clamp,
+                                               nullptr, dspark_moe_opt_enabled_);
                 } else {
                     const size_t nr = (size_t) n_block * hp_.expert_used;
                     q_->memcpy(h_pin_rids_, dev_router_ids_, nr * sizeof(int32_t));
@@ -1815,7 +1844,8 @@ private:
                             launch_batched_experts_f32(*q_, dev_exp_tasks_, n_tasks, max_nt, n_block, dev_h_norm_,
                                                        dev_batched_act_, dev_batched_out_, dev_sub_out_,
                                                        D, d_ff, pe.gu_type, pe.gu_rb, pe.up_off,
-                                                       pe.d_type, pe.d_rb, pe.down_off, hp_.swiglu_clamp);
+                                                       pe.d_type, pe.d_rb, pe.down_off, hp_.swiglu_clamp,
+                                                       nullptr, dspark_moe_opt_enabled_);
                             if (pos < grps.size()) q_->wait();
                         }
                     } else {
@@ -1876,7 +1906,7 @@ private:
             launch_rms_norm_rows(*q_, dev_conf_inp_, reinterpret_cast<const float*>(onw->ptr),
                                  dev_x_in_, n_block, D, hp_.rms_eps);
             launch_ds4_matmul(*q_, output_dev_, output_row_bytes_, output_type_, dev_x_in_, dev_base_logits_,
-                              n_block, vocab_size_, D, D, vocab_size_, false, nullptr, false);
+                              n_block, vocab_size_, D, D, vocab_size_, false, nullptr, false, dspark_xmx_enabled_);
         }
         return true;
     }
@@ -1987,9 +2017,23 @@ private:
                name.find("conf_proj.weight") != std::string::npos;
     }
 
-    bool load_weights_vram(const std::string& gguf_path, std::string& err) {
-        std::ifstream f(gguf_path, std::ios::binary);
-        if (!f) { err = "Dspark: cannot reopen GGUF " + gguf_path; return false; }
+    bool load_weights_vram(const std::string& gguf_path, bool use_fastload, std::string& err) {
+        archi_own::ds4_io::Ds4FastFileReader fast_rd;
+        archi_own::ds4_io::Ds4FastFileReader::DoubleBufH2D fast_db;
+        bool fast_ok = false;
+        std::ifstream f;
+        if (use_fastload) {
+            if (fast_rd.open(gguf_path, true, err) && fast_db.alloc(q_)) {
+                fast_ok = true;
+            } else {
+                fast_rd.close();
+                err.clear();
+            }
+        }
+        if (!fast_ok) {
+            f.open(gguf_path, std::ios::binary);
+            if (!f) { err = "Dspark: cannot reopen GGUF " + gguf_path; return false; }
+        }
 
         // Phase XT-4 Step 2: Detect compact quantized routed expert layers (IQ2_XXS / IQ1_S / etc.) supported by
         // `launch_batched_experts_f32` and pack [gate_e | up_e | down_e] contiguously per expert (0 extra VRAM).
@@ -2028,24 +2072,58 @@ private:
 
                 const size_t g_eb = pe.up_off;
                 const size_t d_eb = (size_t) hp_.d_model * pe.d_rb;
-                std::vector<uint8_t> ebuf(pe.exp_stride, 0u);
-                for (uint32_t e = 0; e < hp_.n_expert; ++e) {
-                    f.seekg((std::streamoff) (tg->abs_off + (uint64_t) e * g_eb), std::ios::beg);
-                    if (!f.read(reinterpret_cast<char*>(ebuf.data()), (std::streamsize) g_eb)) {
-                        err = "Dspark: short read packed gate L" + std::to_string(il);
+                if (fast_ok) {
+                    // Phase XT-8B-3: Sequential NO_BUFFERING batch streaming per tensor (eliminates 1,152 random seeks!).
+                    q_->memset(pe.ptr, 0, total_b);
+                    auto stream_part = [&](uint64_t file_base, size_t exp_bytes, size_t dst_part_off) -> bool {
+                        const uint32_t max_e_per_buf = (uint32_t) (std::max<size_t>)(1u, fast_db.payload_cap / (std::max<size_t>)(1u, exp_bytes));
+                        for (uint32_t e0 = 0u; e0 < hp_.n_expert; e0 += max_e_per_buf) {
+                            const uint32_t ne = (std::min)(max_e_per_buf, hp_.n_expert - e0);
+                            const size_t chunk_b = (size_t) ne * exp_bytes;
+                            const int b = fast_db.cur;
+                            if (fast_db.ev_valid[b]) {
+                                fast_db.evs[b].wait();
+                                fast_db.ev_valid[b] = false;
+                            }
+                            if (!fast_rd.read_exact_range(file_base + (uint64_t) e0 * exp_bytes, chunk_b, fast_db.bufs[b], err)) {
+                                return false;
+                            }
+                            sycl::event last_ev{};
+                            for (uint32_t k = 0u; k < ne; ++k) {
+                                last_ev = q_->memcpy(pe.ptr + (size_t) (e0 + k) * pe.exp_stride + dst_part_off,
+                                                     fast_db.bufs[b] + (size_t) k * exp_bytes, exp_bytes);
+                            }
+                            fast_db.evs[b] = last_ev;
+                            fast_db.ev_valid[b] = true;
+                            fast_db.cur = 1 - b;
+                        }
+                        return true;
+                    };
+                    if (!stream_part(tg->abs_off, g_eb, 0u) ||
+                        !stream_part(tu->abs_off, g_eb, pe.up_off) ||
+                        !stream_part(td->abs_off, d_eb, pe.down_off)) {
                         return false;
                     }
-                    f.seekg((std::streamoff) (tu->abs_off + (uint64_t) e * g_eb), std::ios::beg);
-                    if (!f.read(reinterpret_cast<char*>(ebuf.data() + pe.up_off), (std::streamsize) g_eb)) {
-                        err = "Dspark: short read packed up L" + std::to_string(il);
-                        return false;
+                } else {
+                    std::vector<uint8_t> ebuf(pe.exp_stride, 0u);
+                    for (uint32_t e = 0; e < hp_.n_expert; ++e) {
+                        f.seekg((std::streamoff) (tg->abs_off + (uint64_t) e * g_eb), std::ios::beg);
+                        if (!f.read(reinterpret_cast<char*>(ebuf.data()), (std::streamsize) g_eb)) {
+                            err = "Dspark: short read packed gate L" + std::to_string(il);
+                            return false;
+                        }
+                        f.seekg((std::streamoff) (tu->abs_off + (uint64_t) e * g_eb), std::ios::beg);
+                        if (!f.read(reinterpret_cast<char*>(ebuf.data() + pe.up_off), (std::streamsize) g_eb)) {
+                            err = "Dspark: short read packed up L" + std::to_string(il);
+                            return false;
+                        }
+                        f.seekg((std::streamoff) (td->abs_off + (uint64_t) e * d_eb), std::ios::beg);
+                        if (!f.read(reinterpret_cast<char*>(ebuf.data() + pe.down_off), (std::streamsize) d_eb)) {
+                            err = "Dspark: short read packed down L" + std::to_string(il);
+                            return false;
+                        }
+                        q_->memcpy(pe.ptr + (size_t) e * pe.exp_stride, ebuf.data(), pe.exp_stride).wait();
                     }
-                    f.seekg((std::streamoff) (td->abs_off + (uint64_t) e * d_eb), std::ios::beg);
-                    if (!f.read(reinterpret_cast<char*>(ebuf.data() + pe.down_off), (std::streamsize) d_eb)) {
-                        err = "Dspark: short read packed down L" + std::to_string(il);
-                        return false;
-                    }
-                    q_->memcpy(pe.ptr + (size_t) e * pe.exp_stride, ebuf.data(), pe.exp_stride).wait();
                 }
                 packed_exps_[il] = pe;
                 skip_in_pool[tg->name] = true;
@@ -2072,18 +2150,25 @@ private:
                 if (!ptr) { err = "Dspark: VRAM OOM allocating fused qkv L" + std::to_string(il); return false; }
                 weight_slabs_.push_back(ptr);
                 vram_bytes_ += tot;
-                std::vector<uint8_t> buf((size_t) tot);
-                f.seekg((std::streamoff) tqa->abs_off, std::ios::beg);
-                if (!f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) tqa->nbytes)) {
-                    err = "Dspark: failed reading fused attn_q_a L" + std::to_string(il);
-                    return false;
+                if (fast_ok) {
+                    if (!fast_rd.stream_range_to_device(fast_db, tqa->abs_off, tqa->nbytes, ptr, err) ||
+                        !fast_rd.stream_range_to_device(fast_db, tkv->abs_off, tkv->nbytes, ptr + tqa->nbytes, err)) {
+                        return false;
+                    }
+                } else {
+                    std::vector<uint8_t> buf((size_t) tot);
+                    f.seekg((std::streamoff) tqa->abs_off, std::ios::beg);
+                    if (!f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) tqa->nbytes)) {
+                        err = "Dspark: failed reading fused attn_q_a L" + std::to_string(il);
+                        return false;
+                    }
+                    f.seekg((std::streamoff) tkv->abs_off, std::ios::beg);
+                    if (!f.read(reinterpret_cast<char*>(buf.data() + tqa->nbytes), (std::streamsize) tkv->nbytes)) {
+                        err = "Dspark: failed reading fused attn_kv L" + std::to_string(il);
+                        return false;
+                    }
+                    q_->memcpy(ptr, buf.data(), (size_t) tot).wait();
                 }
-                f.seekg((std::streamoff) tkv->abs_off, std::ios::beg);
-                if (!f.read(reinterpret_cast<char*>(buf.data() + tqa->nbytes), (std::streamsize) tkv->nbytes)) {
-                    err = "Dspark: failed reading fused attn_kv L" + std::to_string(il);
-                    return false;
-                }
-                q_->memcpy(ptr, buf.data(), (size_t) tot).wait();
 
                 DevTensor dqa{};
                 dqa.ptr = ptr;
@@ -2145,36 +2230,68 @@ private:
             return p;
         };
 
+        std::vector<const DsparkTensorMeta*> rem_tensors;
+        rem_tensors.reserve(meta_.tensors.size());
+        for (const auto& t : meta_.tensors) {
+            if (!skip_in_pool.count(t.name)) rem_tensors.push_back(&t);
+        }
+        if (fast_ok) {
+            std::sort(rem_tensors.begin(), rem_tensors.end(),
+                      [](const DsparkTensorMeta* a, const DsparkTensorMeta* b) { return a->abs_off < b->abs_off; });
+        }
+
         std::vector<uint8_t> hbuf;
         std::vector<float> f32buf;
-        for (const auto& t : meta_.tensors) {
-            if (skip_in_pool.count(t.name)) continue;
-            f.seekg((std::streamoff) t.abs_off, std::ios::beg);
-            hbuf.resize((size_t) t.nbytes);
-            if (t.nbytes > 0 && !f.read(reinterpret_cast<char*>(hbuf.data()), (std::streamsize) t.nbytes)) {
-                err = "Dspark: failed reading tensor " + t.name;
-                return false;
-            }
+        for (const DsparkTensorMeta* tp : rem_tensors) {
+            const auto& t = *tp;
             DevTensor dt{};
             dt.dims = t.dims;
-            if (is_f32_small_param(t.name) && t.ggml_type != 0 && t.ggml_type != archi_own::ds4_mxfp4::kGgmlTypeMxfp4) {
-                uint64_t nel = 1;
-                for (uint64_t d : t.dims) nel *= d;
-                f32buf.resize((size_t) nel);
-                own::cpu::traits::to_float(t.ggml_type, hbuf.data(), f32buf.data(), (int64_t) nel);
-                dt.ggml_type = 0;
-                dt.nbytes = nel * sizeof(float);
-                dt.ptr = alloc_in_pool(dt.nbytes);
-                if (!dt.ptr) { err = "Dspark: VRAM OOM loading " + t.name; return false; }
-                q_->memcpy(dt.ptr, f32buf.data(), (size_t) dt.nbytes).wait();
-            } else {
+            const bool need_f32 =
+                is_f32_small_param(t.name) && t.ggml_type != 0 && t.ggml_type != archi_own::ds4_mxfp4::kGgmlTypeMxfp4;
+            if (fast_ok && !need_f32) {
                 dt.ggml_type = t.ggml_type;
                 dt.nbytes = t.nbytes;
                 dt.ptr = alloc_in_pool(dt.nbytes);
                 if (!dt.ptr) { err = "Dspark: VRAM OOM loading " + t.name; return false; }
-                if (dt.nbytes > 0) q_->memcpy(dt.ptr, hbuf.data(), (size_t) dt.nbytes).wait();
+                if (dt.nbytes > 0) {
+                    if (!fast_rd.stream_range_to_device(fast_db, t.abs_off, dt.nbytes, dt.ptr, err)) return false;
+                }
+            } else {
+                hbuf.resize((size_t) t.nbytes);
+                if (t.nbytes > 0) {
+                    if (fast_ok) {
+                        if (!fast_rd.read_exact_range(t.abs_off, t.nbytes, hbuf.data(), err)) return false;
+                    } else {
+                        f.seekg((std::streamoff) t.abs_off, std::ios::beg);
+                        if (!f.read(reinterpret_cast<char*>(hbuf.data()), (std::streamsize) t.nbytes)) {
+                            err = "Dspark: failed reading tensor " + t.name;
+                            return false;
+                        }
+                    }
+                }
+                if (need_f32) {
+                    uint64_t nel = 1;
+                    for (uint64_t d : t.dims) nel *= d;
+                    f32buf.resize((size_t) nel);
+                    own::cpu::traits::to_float(t.ggml_type, hbuf.data(), f32buf.data(), (int64_t) nel);
+                    dt.ggml_type = 0;
+                    dt.nbytes = nel * sizeof(float);
+                    dt.ptr = alloc_in_pool(dt.nbytes);
+                    if (!dt.ptr) { err = "Dspark: VRAM OOM loading " + t.name; return false; }
+                    q_->memcpy(dt.ptr, f32buf.data(), (size_t) dt.nbytes).wait();
+                } else {
+                    dt.ggml_type = t.ggml_type;
+                    dt.nbytes = t.nbytes;
+                    dt.ptr = alloc_in_pool(dt.nbytes);
+                    if (!dt.ptr) { err = "Dspark: VRAM OOM loading " + t.name; return false; }
+                    if (dt.nbytes > 0) q_->memcpy(dt.ptr, hbuf.data(), (size_t) dt.nbytes).wait();
+                }
             }
             tensors_[t.name] = std::move(dt);
+        }
+        if (fast_ok) {
+            fast_db.flush();
+            q_->wait();
         }
 
         // Phase XT-6 Track 2: Cache direct DevTensor* pointers per layer to eliminate ~60 string/hash lookups per round.
@@ -2446,6 +2563,8 @@ private:
     archi_own::ds4_tree::DsparkStepCtrl* h_pin_dspark_ctrl_ = nullptr;
     bool dspark_graph_enabled_ = true;
     bool dspark_graph_ok_ = false;
+    bool dspark_xmx_enabled_ = true;
+    bool dspark_moe_opt_enabled_ = true;
     uint32_t dspark_step_seq_ = 0u;
 #if ARCHI_DS4_HAS_SYCL_GRAPH
     std::array<std::optional<sycl::ext::oneapi::experimental::command_graph<
