@@ -1109,6 +1109,16 @@ if(ARCHI_BUILD_MG)
       add_test(NAME archi_mg_vision_test COMMAND archi_mg_vision_test)
       set_tests_properties(archi_mg_vision_test PROPERTIES TIMEOUT 180)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_mg_dflash_test.cpp")
+      add_executable(archi_mg_dflash_test tests/archi_mg_dflash_test.cpp)
+      target_include_directories(archi_mg_dflash_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include_mg
+        ${CMAKE_CURRENT_SOURCE_DIR}/own
+      )
+      target_link_libraries(archi_mg_dflash_test PRIVATE archi_sycl archi_warnings Threads::Threads)
+      add_test(NAME archi_mg_dflash_test COMMAND archi_mg_dflash_test)
+      set_tests_properties(archi_mg_dflash_test PROPERTIES TIMEOUT 180)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_mg_launcher_test.cpp")
       add_executable(archi_mg_launcher_test tests/archi_mg_launcher_test.cpp)
       target_include_directories(archi_mg_launcher_test PRIVATE

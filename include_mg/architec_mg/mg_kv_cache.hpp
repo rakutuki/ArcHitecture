@@ -43,9 +43,10 @@ public:
         q_ = &q;
         max_ctx_ = max_ctx;
         sliding_window_ = cfg.sliding_window;
-        // Allocate sliding_window + prefill_chunk physical slots so a chunked prefill write never
-        // overwrites past SWA slots still needed by the earliest token in the same chunk.
-        swa_ring_cap_ = cfg.sliding_window + (prefill_chunk > 0u ? prefill_chunk : 1u);
+        // Allocate sliding_window + max(prefill_chunk, 8) physical slots so neither chunked prefill
+        // nor fixed M=8 speculative verification can overwrite past SWA slots still needed after rollback.
+        const uint32_t guard_slots = (prefill_chunk > 8u) ? prefill_chunk : 8u;
+        swa_ring_cap_ = cfg.sliding_window + guard_slots;
         n_kv_heads_ = cfg.num_key_value_heads;
         head_dim_ = cfg.head_dim;
         kv_stride_tok_ = static_cast<size_t>(n_kv_heads_) * static_cast<size_t>(head_dim_);

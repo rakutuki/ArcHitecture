@@ -79,6 +79,15 @@ int main() {
     check(rt.mg_image_max_tokens == 4096, "round-trip image_max_tokens");
     check(rt.mg_model_gguf.find("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf") != std::string::npos, "round-trip model");
     check(rt.mg_mmproj_gguf.find("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf") != std::string::npos, "round-trip mmproj");
+    check(rt.mg_dflash_gguf.find("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf") != std::string::npos, "round-trip dflash");
+    check(rt.mg_draft_gear == "auto", "round-trip draft_gear == auto");
+
+    // 4b. Custom draft_gear round-trip
+    cfg.mg_draft_gear = "k7";
+    const JsonValue j_k7 = apply_config_to_json(cfg);
+    LauncherConfig rt_k7{};
+    check(load_config_from_json_string(dump_json(j_k7, 2), rt_k7, &jerr), "load k7 JSON OK");
+    check(rt_k7.mg_draft_gear == "k7", "round-trip draft_gear == k7");
 
     // 5. Hardware diagnosis (B70 32 GB OK vs 16 GB critical)
     constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;

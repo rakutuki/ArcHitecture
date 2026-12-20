@@ -68,6 +68,7 @@ class TestMgServeE2E(unittest.TestCase):
             "model_name": "architec-mg-30b",
             "max_context": 32768,
             "mg_profile": "standard",
+            "draft_gear": "auto",
             "keepwarm": 0.0,
         }
         self.svc = srv.build_service(cfg, engine_kind="mock", tokenizer=self.tok)
@@ -230,6 +231,17 @@ class TestMgServeE2E(unittest.TestCase):
         # Invalid scale rejected with HTTP 400
         st, _ = self._req("/v1/internal/cvec", {"profile": "strict_guard", "scale": -0.5})
         self.assertEqual(st, 400)
+
+    def test_dflash_draft_gear_ipc(self) -> None:
+        # Verify MockMgEngine DFlash-2 draft_gear wiring
+        self.assertEqual(self.svc.engine.draft_gear, "auto")
+        info = self.svc.engine.set_draft_gear("k7")
+        self.assertEqual(info["draft_gear"], "k7")
+        self.assertEqual(self.svc.engine.draft_gear, "k7")
+        info2 = self.svc.engine.set_draft_gear("off")
+        self.assertEqual(info2["draft_gear"], "off")
+        info3 = self.svc.engine.set_draft_gear("auto")
+        self.assertEqual(info3["draft_gear"], "auto")
 
 
 if __name__ == "__main__":

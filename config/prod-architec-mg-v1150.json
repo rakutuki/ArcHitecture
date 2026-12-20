@@ -1,10 +1,12 @@
 {
-  "_comment_origin": "Origin: own (ArcHitecture). Side-by-side production config for ArcHitecture-MG (Muse Glimmer 1.5 30B Dense + ViT-G/14 BF16 Vision + 6656d Dual-Mode CVec).",
+  "_comment_origin": "Origin: own (ArcHitecture). Side-by-side production config for ArcHitecture-MG (Muse Glimmer 1.5 30B Dense + ViT-G/14 BF16 Vision + 6656d Dual-Mode CVec + DFlash-2 M=8 3-Gear).",
   "model_name": "architec-mg-30b",
   "protocol": "muse_glimmer",
   "exe": "engine-v1150-mg\\architec-mg.exe",
   "model": "X:\\models\\muse-glimmer-1.5\\Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
   "mmproj": "X:\\models\\muse-glimmer-1.5\\mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+  "dflash": "X:\\models\\muse-glimmer-1.5\\dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+  "draft_gear": "auto",
   "cvec_dir": "X:\\models\\muse-glimmer-1.5",
   "cvec_files": {
     "strict_guard": "X:\\models\\muse-glimmer-1.5\\mg_strict_guard_additive_rms.gguf",

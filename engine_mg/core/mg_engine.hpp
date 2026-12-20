@@ -37,10 +37,13 @@
 #include "architec_mg/mg_gguf_loader.hpp"
 #include "architec_mg/mg_kv_cache.hpp"
 #include "architec_mg/mg_cvec_io.hpp"
+#include "architec_mg/mg_dflash_config.hpp"
 #include "../kernels/mg_quant_kernels.hpp"
 #include "../kernels/mg_attn_ops.hpp"
 #include "../kernels/mg_cvec_kernels.hpp"
+#include "../kernels/mg_dflash_kernels.hpp"
 #include "../vision/mg_vision_encoder.hpp"
+#include "mg_dflash_drafter.hpp"
 #include "mg_sampler.hpp"
 #include "runtime/eviction_guard_b70.hpp"
 
@@ -163,8 +166,10 @@ public:
     void release() noexcept {
         disarm_eviction_guard();
         vision_.release();
+        dflash_.release();
 #if ARCHI_MG_HAS_SYCL_GRAPH
         decode_graph_.reset();
+        verify_m8_graph_.reset();
 #endif
         if (q_) {
             try { q_->wait(); } catch (...) {}
@@ -176,9 +181,29 @@ public:
             };
             sfree(d_touch_buf_);
             sfree(d_tap_buf_);
+            sfree(d_tap_m1_);
+            sfree(d_tap_pending_);
+            sfree(d_tap_m8_);
+            sfree(d_tap_pf_);
+            pending_tap_pos0_ = 0u;
+            pending_tap_count_ = 0u;
+            sfree(d_active_m_);
+            sfree(d_logits_m8_);
+            sfree(d_argmax_m8_);
+            sfree(d_attn_split_m8_m_);
+            sfree(d_attn_split_m8_l_);
+            sfree(d_attn_split_m8_o_);
+            sfree(h_pin_embd_m8_);
+            sfree(h_pin_logits_m8_);
+            sfree(h_pin_argmax_m8_);
+            sfree(h_pin_active_m_);
             cvec_dev_.release(*q_);
             cvec_host_ = cvec::MgCvecHostData{};
             graph_record_count_ = 0u;
+            verify_graph_record_count_ = 0u;
+            verify_graph_usable_ = true;
+            last_verify_used_graph_ = false;
+            dflash_tap_slots_.clear();
             sfree(d_embd_);
             sfree(d_x_);
             sfree(d_norm_);
@@ -232,8 +257,28 @@ public:
         loaded_ = false;
     }
 
-    void reset_kv() noexcept { kv_.reset(); }
-    bool truncate_kv(uint32_t new_past) noexcept { return kv_.truncate_to(new_past); }
+    void reset_kv() noexcept {
+        kv_.reset();
+        pending_tap_pos0_ = 0u;
+        pending_tap_count_ = 0u;
+        if (dflash_.is_loaded()) dflash_.reset_kv();
+    }
+    bool truncate_kv(uint32_t new_past) noexcept {
+        const bool ok_tgt = kv_.truncate_to(new_past);
+        if (!ok_tgt) return false;
+        if (pending_tap_count_ > 0u) {
+            if (new_past <= pending_tap_pos0_) {
+                pending_tap_pos0_ = 0u;
+                pending_tap_count_ = 0u;
+            } else if (new_past < pending_tap_pos0_ + pending_tap_count_) {
+                pending_tap_count_ = new_past - pending_tap_pos0_;
+            }
+        }
+        if (dflash_.is_loaded() && dflash_.n_past() > new_past) {
+            if (!dflash_.truncate_kv(new_past)) return false;
+        }
+        return true;
+    }
 
     bool is_loaded() const noexcept { return loaded_; }
     const MgModelConfig& config() const noexcept { return model_.config(); }
@@ -246,6 +291,42 @@ public:
     bool vision_is_resident() const noexcept { return vision_.is_resident(); }
     uint64_t vision_vram_bytes() const noexcept { return vision_.vram_bytes(); }
     const vision::MgVisionConfig& vision_config() const noexcept { return vision_.config(); }
+    bool is_dflash_loaded() const noexcept { return dflash_.is_loaded(); }
+    const MgDFlashConfig& dflash_config() const noexcept { return dflash_.config(); }
+    uint64_t dflash_vram_bytes() const noexcept { return dflash_.vram_bytes(); }
+    uint32_t dflash_kv_n_past() const noexcept {
+        const uint32_t p_end = (pending_tap_count_ > 0u) ? (pending_tap_pos0_ + pending_tap_count_) : 0u;
+        return (std::max)(dflash_.n_past(), p_end);
+    }
+    uint32_t verify_graph_record_count() const noexcept { return verify_graph_record_count_; }
+    bool last_verify_used_graph() const noexcept { return last_verify_used_graph_; }
+
+    /// Load DFlash-2 5-layer non-causal block-diffusion drafter & allocate fixed M=8 verification workspace.
+    bool load_dflash(const std::string& dflash_path, std::string& err) {
+        if (!loaded_ || !q_) { err = "engine not loaded"; return false; }
+        GuardRequestScope scope(*this);
+        if (!dflash_.load(*q_, dflash_path, model_.config(), err)) {
+            return false;
+        }
+        if (!allocate_dflash_verify_workspace(err)) {
+            dflash_.release();
+            return false;
+        }
+        const auto& hp = model_.config();
+        const auto& df = dflash_.config();
+        dflash_tap_slots_.assign(hp.num_hidden_layers, -1);
+        for (uint32_t s = 0u; s < df.n_taps(); ++s) {
+            const uint32_t lidx = df.tap_output_layers[s];
+            if (lidx < hp.num_hidden_layers) dflash_tap_slots_[lidx] = static_cast<int32_t>(s);
+        }
+#if ARCHI_MG_HAS_SYCL_GRAPH
+        // Reset M=1 graph if already recorded before DFlash-2 was attached, so Gear 0 captures M=1 taps.
+        decode_graph_.reset();
+        verify_m8_graph_.reset();
+#endif
+        verify_graph_usable_ = true;
+        return true;
+    }
 
     /// Load Muse Glimmer 1.5 BF16 mmproj ViT-G/14 encoder onto the shared in-order SYCL queue.
     bool load_mmproj(const std::string& mmproj_path, std::string& err, bool force_streaming = false) {
@@ -283,14 +364,26 @@ public:
         }
 
         GuardRequestScope scope(*this);
+        if (dflash_.is_loaded() && pending_tap_count_ > 0u) {
+            if (!flush_pending_dflash_taps(err)) return false;
+        }
         const uint32_t D = hp.hidden_size;
         const uint32_t safe_chunk = (std::max)(1u, cfg_.prefill_chunk);
+        const uint32_t seq_end_pos = kv_.n_past() + total_t;
+        const uint32_t df_keep_from = (dflash_.is_loaded() && seq_end_pos > dflash_.config().sliding_window)
+            ? (seq_end_pos - dflash_.config().sliding_window) : 0u;
         uint32_t done = 0u;
 
         while (done < total_t) {
             const uint32_t chunk = (std::min)(safe_chunk, total_t - done);
             const uint32_t pos0 = kv_.n_past();
             const bool is_last_chunk = (done + chunk == total_t);
+
+            uint32_t tap_start = 0u, tap_n = 0u;
+            if (dflash_.is_loaded() && d_tap_pf_ != nullptr && (pos0 + chunk) > df_keep_from) {
+                tap_start = (pos0 < df_keep_from) ? (df_keep_from - pos0) : 0u;
+                tap_n = chunk - tap_start;
+            }
 
             q_->memcpy(d_embd_, host_emb + static_cast<size_t>(done) * D,
                        static_cast<size_t>(chunk) * D * sizeof(float));
@@ -302,7 +395,12 @@ public:
             }
 
             for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
-                enqueue_layer(il, chunk, pos0, /*graph_t1=*/false);
+                enqueue_layer(il, chunk, pos0, /*graph_mode=*/false, nullptr,
+                              (tap_n > 0u) ? d_tap_pf_ : nullptr, tap_start, tap_n);
+            }
+
+            if (tap_n > 0u) {
+                if (!dflash_.inject_taps(d_tap_pf_, tap_n, pos0 + tap_start, err)) return false;
             }
 
             kv_.advance(chunk);
@@ -439,15 +537,27 @@ public:
         }
 
         GuardRequestScope scope(*this);
+        if (dflash_.is_loaded() && pending_tap_count_ > 0u) {
+            if (!flush_pending_dflash_taps(err)) return false;
+        }
         const uint32_t D = hp.hidden_size;
         const uint32_t total_t = static_cast<uint32_t>(tokens.size());
         const uint32_t safe_chunk = (std::max)(1u, cfg_.prefill_chunk);
+        const uint32_t seq_end_pos = kv_.n_past() + total_t;
+        const uint32_t df_keep_from = (dflash_.is_loaded() && seq_end_pos > dflash_.config().sliding_window)
+            ? (seq_end_pos - dflash_.config().sliding_window) : 0u;
         uint32_t done = 0u;
 
         while (done < total_t) {
             const uint32_t chunk = (std::min)(safe_chunk, total_t - done);
             const uint32_t pos0 = kv_.n_past();
             const bool is_last_chunk = (done + chunk == total_t);
+
+            uint32_t tap_start = 0u, tap_n = 0u;
+            if (dflash_.is_loaded() && d_tap_pf_ != nullptr && (pos0 + chunk) > df_keep_from) {
+                tap_start = (pos0 < df_keep_from) ? (df_keep_from - pos0) : 0u;
+                tap_n = chunk - tap_start;
+            }
 
             // 1. Dequantize chunk token embeddings on host and upload to device
             std::vector<float> h_emb(static_cast<size_t>(chunk) * D);
@@ -466,9 +576,14 @@ public:
                 q_->memcpy(d_x_, d_embd_, static_cast<size_t>(chunk) * D * sizeof(float));
             }
 
-            // 3. 52 transformer layers (Prefill: XMX DPAS GEMM for T >= 8)
+            // 3. 52 transformer layers (Prefill: XMX DPAS GEMM for T >= 64, direct multi-col dp4a for T < 64)
             for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
-                enqueue_layer(il, chunk, pos0, /*graph_t1=*/false);
+                enqueue_layer(il, chunk, pos0, /*graph_mode=*/false, nullptr,
+                              (tap_n > 0u) ? d_tap_pf_ : nullptr, tap_start, tap_n);
+            }
+
+            if (tap_n > 0u) {
+                if (!dflash_.inject_taps(d_tap_pf_, tap_n, pos0 + tap_start, err)) return false;
             }
 
             kv_.advance(chunk);
@@ -536,10 +651,15 @@ public:
                 q_->memcpy(d_x_, d_embd_, static_cast<size_t>(D) * sizeof(float));
             }
             for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
-                enqueue_layer(il, 1u, pos, /*graph_t1=*/false);
+                enqueue_layer(il, 1u, pos, /*graph_mode=*/false, nullptr,
+                              dflash_.is_loaded() ? d_tap_m1_ : nullptr, 0u, 1u);
             }
             enqueue_output_head_t1(d_x_);
             q_->memcpy(h_pin_logits_, d_logits_, static_cast<size_t>(hp.vocab_size) * sizeof(float)).wait();
+        }
+
+        if (dflash_.is_loaded() && d_tap_m1_ != nullptr) {
+            if (!queue_dflash_tap_m1(pos, err)) return false;
         }
 
         last_decode_used_graph_ = ran_graph;
@@ -595,10 +715,15 @@ public:
                 q_->memcpy(d_x_, d_embd_, static_cast<size_t>(D) * sizeof(float));
             }
             for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
-                enqueue_layer(il, 1u, pos, /*graph_t1=*/false);
+                enqueue_layer(il, 1u, pos, /*graph_mode=*/false, nullptr,
+                              dflash_.is_loaded() ? d_tap_m1_ : nullptr, 0u, 1u);
             }
             enqueue_output_head_t1(d_x_);
             q_->memcpy(h_pin_argmax_, d_argmax_, sizeof(int32_t)).wait();
+        }
+
+        if (dflash_.is_loaded() && d_tap_m1_ != nullptr) {
+            if (!queue_dflash_tap_m1(pos, err)) return false;
         }
 
         last_decode_used_graph_ = ran_graph;
@@ -606,6 +731,238 @@ public:
         out_next_tok = *h_pin_argmax_;
         progress_beats_.fetch_add(1u, std::memory_order_relaxed);
         if (guard_) guard_->mark_gpu_activity();
+        return true;
+    }
+
+    /// Single fixed M=8 SYCL Command Graph parallel verification step (`1 <= active_m <= 8`):
+    ///   * Reuses ONE recorded M=8 SYCL Command Graph across Gear 1 (active_m=5) and Gear 2 (active_m=8)
+    ///     by updating only device `*d_pos_` and `*d_active_m_` (zero graph re-capture, zero BF16 expansion).
+    ///   * Dual-Mode ControlVector (strict_guard / creative) remains Zero-Regraph active inside M=8 verification.
+    ///   * Writes 5-layer target residual taps into `d_tap_m8_` for immediate post-verification DFlash-2 injection.
+    ///   * Advances `kv_` by `active_m`; caller may atomically roll back via `truncate_kv(pos0 + n_accepted)`.
+    bool forward_verify_m8(const std::vector<int32_t>& tokens,
+                           std::vector<int32_t>& out_argmax,
+                           std::vector<float>* out_logits_opt,
+                           std::string& err,
+                           bool force_no_graph = false) {
+        if (!loaded_ || !q_) { err = "engine not loaded"; return false; }
+        const uint32_t active_m = static_cast<uint32_t>(tokens.size());
+        if (active_m == 0u || active_m > kMgDFlashMaxVerifyM) {
+            err = "forward_verify_m8 requires 1..8 tokens";
+            return false;
+        }
+        const auto& hp = model_.config();
+        if (kv_.n_past() + active_m > kv_.max_ctx()) {
+            err = "verify_m8 exceeds max_ctx";
+            return false;
+        }
+        if (!d_logits_m8_) {
+            if (!allocate_dflash_verify_workspace(err)) return false;
+        }
+
+        GuardRequestScope scope(*this);
+        const uint32_t pos0 = kv_.n_past();
+        const uint32_t D = hp.hidden_size;
+
+        for (uint32_t t = 0u; t < active_m; ++t) {
+            if (!lookup_token_embd(tokens[t], h_pin_embd_m8_ + static_cast<size_t>(t) * D)) {
+                err = "verify_m8 token_id out of vocab range";
+                return false;
+            }
+        }
+        *h_pin_pos_ = pos0;
+        *h_pin_active_m_ = active_m;
+
+        const bool want_graph = cfg_.use_graph && !force_no_graph && verify_graph_usable_;
+        bool ran_graph = false;
+
+#if ARCHI_MG_HAS_SYCL_GRAPH
+        if (want_graph) {
+            if (!verify_m8_graph_.has_value()) {
+                if (!record_verify_m8_graph()) {
+                    verify_graph_usable_ = false;
+                }
+            }
+            if (verify_m8_graph_.has_value()) {
+                q_->memcpy(d_embd_, h_pin_embd_m8_, static_cast<size_t>(active_m) * D * sizeof(float));
+                q_->memcpy(d_pos_, h_pin_pos_, sizeof(uint32_t));
+                q_->memcpy(d_active_m_, h_pin_active_m_, sizeof(uint32_t));
+                q_->ext_oneapi_graph(*verify_m8_graph_);
+                if (out_logits_opt != nullptr) {
+                    q_->memcpy(h_pin_logits_m8_, d_logits_m8_,
+                               static_cast<size_t>(active_m) * hp.vocab_size * sizeof(float));
+                }
+                q_->memcpy(h_pin_argmax_m8_, d_argmax_m8_, static_cast<size_t>(active_m) * sizeof(int32_t)).wait();
+                ran_graph = true;
+            }
+        }
+#else
+        (void) want_graph;
+#endif
+
+        if (!ran_graph) {
+            q_->memcpy(d_embd_, h_pin_embd_m8_, static_cast<size_t>(active_m) * D * sizeof(float));
+            q_->memcpy(d_pos_, h_pin_pos_, sizeof(uint32_t));
+            q_->memcpy(d_active_m_, h_pin_active_m_, sizeof(uint32_t));
+            if (hp.use_embedding_rmsnorm) {
+                kernels::launch_mg_rmsnorm(*q_, d_embd_, nullptr, d_x_, active_m, D, hp.rms_norm_eps);
+            } else {
+                q_->memcpy(d_x_, d_embd_, static_cast<size_t>(active_m) * D * sizeof(float));
+            }
+            for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
+                enqueue_layer(il, active_m, pos0, /*graph_mode=*/false, nullptr,
+                              dflash_.is_loaded() ? d_tap_m8_ : nullptr, 0u, active_m);
+            }
+            enqueue_output_head_m8(d_x_, active_m, nullptr);
+            if (out_logits_opt != nullptr) {
+                q_->memcpy(h_pin_logits_m8_, d_logits_m8_,
+                           static_cast<size_t>(active_m) * hp.vocab_size * sizeof(float));
+            }
+            q_->memcpy(h_pin_argmax_m8_, d_argmax_m8_, static_cast<size_t>(active_m) * sizeof(int32_t)).wait();
+        }
+
+        last_verify_used_graph_ = ran_graph;
+        kv_.advance(active_m);
+        out_argmax.assign(h_pin_argmax_m8_, h_pin_argmax_m8_ + active_m);
+        if (out_logits_opt != nullptr) {
+            out_logits_opt->assign(h_pin_logits_m8_, h_pin_logits_m8_ + static_cast<size_t>(active_m) * hp.vocab_size);
+        }
+        progress_beats_.fetch_add(1u, std::memory_order_relaxed);
+        if (guard_) guard_->mark_gpu_activity();
+        return true;
+    }
+
+    /// Executes one dynamic 3-gear DFlash-2 speculative decoding cycle from committed `anchor_tok` at `kv_.n_past()`.
+    /// Appends 1..(K+1) newly accepted tokens to `out_new_tokens` (ending with the next anchor token),
+    /// atomically truncates target + DFlash-2 KV caches to `pos0 + n_accepted`, and updates `gear_ctrl`.
+    /// At T=0.0 Greedy (pure greedy), output tokens are 100% identical to M=1 decode (DFlash-2 OFF).
+    bool forward_speculative_step(int32_t anchor_tok,
+                                  uint32_t remaining_budget,
+                                  MgTokenSampler& sampler,
+                                  MgDraftGearController& gear_ctrl,
+                                  std::vector<int32_t>& out_new_tokens,
+                                  std::string& err,
+                                  bool force_no_graph = false,
+                                  uint32_t active_parallel_reqs = 1u) {
+        out_new_tokens.clear();
+        if (!loaded_ || !q_) { err = "engine not loaded"; return false; }
+        if (remaining_budget == 0u) return true;
+
+        const uint32_t pos0 = kv_.n_past();
+        const uint32_t ctx_room = (kv_.max_ctx() > pos0) ? (kv_.max_ctx() - pos0) : 0u;
+        if (ctx_room == 0u) { err = "speculative step reached max_ctx"; return false; }
+
+        const uint32_t eff_budget = (std::min)(remaining_budget, ctx_room);
+        uint32_t k_draft = dflash_.is_loaded()
+            ? gear_ctrl.select_k(eff_budget, active_parallel_reqs)
+            : 0u;
+        if (k_draft + 1u > ctx_room) {
+            k_draft = (ctx_room > 1u) ? (ctx_room - 1u) : 0u;
+        }
+
+        const bool pure_greedy = sampler.is_pure_greedy();
+
+        // Gear 0 (M=1 single-token Graph)
+        if (k_draft == 0u) {
+            int32_t next_tok = 0;
+            if (pure_greedy) {
+                if (!forward_decode_one_greedy(anchor_tok, next_tok, err, force_no_graph)) return false;
+            } else {
+                std::vector<float> logits;
+                if (!forward_decode_one(anchor_tok, logits, err, force_no_graph)) return false;
+                next_tok = sampler.sample(logits.data());
+                sampler.observe(next_tok);
+            }
+            out_new_tokens.push_back(next_tok);
+            gear_ctrl.observe(0u, 1u);
+            return true;
+        }
+
+        // Gear 1 (K=4, active_m=5) or Gear 2 (K=7, active_m=8): flush any deferred Gear 0 taps, then DFlash-2 draft + fixed M=8 verify
+        if (pending_tap_count_ > 0u) {
+            if (!flush_pending_dflash_taps(err)) return false;
+        }
+        std::vector<int32_t> draft_ids;
+        std::vector<int32_t> cand_ids;
+        std::vector<float> cand_probs;
+        const float draft_temp = pure_greedy ? 0.0f : sampler.params().temperature;
+        const uint64_t draft_seed = pure_greedy ? 0ull : sampler.next_draft_seed();
+        auto emb_cb = [this](int32_t tok, float* dst) -> bool { return this->lookup_token_embd(tok, dst); };
+        if (!dflash_.draft_block(anchor_tok, pos0, k_draft, emb_cb,
+                                 d_output_head_.ptr, d_output_head_.gtype,
+                                 draft_ids, draft_temp, draft_seed,
+                                 pure_greedy ? nullptr : &cand_ids,
+                                 pure_greedy ? nullptr : &cand_probs,
+                                 err)) {
+            return false;
+        }
+
+        std::vector<int32_t> verify_toks;
+        verify_toks.reserve(k_draft + 1u);
+        verify_toks.push_back(anchor_tok);
+        for (uint32_t i = 0u; i < k_draft; ++i) verify_toks.push_back(draft_ids[i]);
+
+        std::vector<int32_t> verify_argmax;
+        std::vector<float> verify_logits;
+        if (!forward_verify_m8(verify_toks, verify_argmax, pure_greedy ? nullptr : &verify_logits, err, force_no_graph)) {
+            return false;
+        }
+
+        const auto& hp = model_.config();
+        const uint32_t vocab = hp.vocab_size;
+        const uint32_t top_k = dflash_.config().selector_top_k;
+        bool all_accepted = true;
+
+        if (pure_greedy) {
+            for (uint32_t i = 0u; i < k_draft; ++i) {
+                const int32_t tgt_tok = verify_argmax[i];
+                out_new_tokens.push_back(tgt_tok);
+                if (tgt_tok != draft_ids[i]) {
+                    all_accepted = false;
+                    break;
+                }
+                if (hp.is_eos_token(tgt_tok)) {
+                    all_accepted = false;
+                    break;
+                }
+            }
+            if (all_accepted && out_new_tokens.size() < eff_budget) {
+                out_new_tokens.push_back(verify_argmax[k_draft]);
+            }
+        } else {
+            for (uint32_t i = 0u; i < k_draft; ++i) {
+                const float* li = verify_logits.data() + static_cast<size_t>(i) * vocab;
+                const int32_t* ci = cand_ids.empty() ? nullptr : (cand_ids.data() + static_cast<size_t>(i) * top_k);
+                const float* cp = cand_probs.empty() ? nullptr : (cand_probs.data() + static_cast<size_t>(i) * top_k);
+                int32_t repl = 0;
+                if (sampler.verify_speculative_token(li, draft_ids[i], ci, cp, top_k, repl)) {
+                    out_new_tokens.push_back(draft_ids[i]);
+                    sampler.observe(draft_ids[i]);
+                    if (hp.is_eos_token(draft_ids[i])) {
+                        all_accepted = false;
+                        break;
+                    }
+                } else {
+                    out_new_tokens.push_back(repl);
+                    sampler.observe(repl);
+                    all_accepted = false;
+                    break;
+                }
+            }
+            if (all_accepted && out_new_tokens.size() < eff_budget) {
+                const int32_t bonus = sampler.sample(verify_logits.data() + static_cast<size_t>(k_draft) * vocab);
+                out_new_tokens.push_back(bonus);
+                sampler.observe(bonus);
+            }
+        }
+
+        // Atomic KV rollback to exact committed position (pos0 + n_emitted) + inject accepted 5-layer taps!
+        const uint32_t n_emitted = static_cast<uint32_t>(out_new_tokens.size());
+        kv_.truncate_to(pos0 + n_emitted);
+        if (!dflash_.inject_taps(d_tap_m8_, n_emitted, pos0, err)) {
+            return false;
+        }
+        gear_ctrl.observe(k_draft, n_emitted);
         return true;
     }
 
@@ -1146,7 +1503,7 @@ private:
 
     bool allocate_workspace(std::string& err) {
         const auto& hp = model_.config();
-        const uint32_t C = (std::max)(1u, cfg_.prefill_chunk);
+        const uint32_t C = (std::max)(kMgDFlashMaxVerifyM, cfg_.prefill_chunk);
         const size_t D = hp.hidden_size;
         const size_t FF = hp.intermediate_size;
         const size_t QD = hp.q_dim();
@@ -1172,7 +1529,7 @@ private:
             d_attn_split_l_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits, *q_);
             d_attn_split_o_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits * hp.head_dim, *q_);
             const size_t max_k_dim = (std::max)(D, (std::max)(FF, QD));
-            d_x_q81_ = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>((max_k_dim + 31u) / 32u, *q_);
+            d_x_q81_ = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>(kMaxQ81Tokens * ((max_k_dim + 31u) / 32u), *q_);
             d_x_bf16_ = sycl::malloc_device<uint16_t>(C * max_k_dim, *q_);
 
             h_pin_embd_   = sycl::malloc_host<float>(D, *q_);
@@ -1204,7 +1561,72 @@ private:
         }
     }
 
-    void enqueue_layer(uint32_t il, uint32_t T, uint32_t pos0_imm, bool graph_t1) {
+    bool allocate_dflash_verify_workspace(std::string& err) {
+        if (d_logits_m8_ != nullptr) return true;
+        const auto& hp = model_.config();
+        const size_t D = hp.hidden_size;
+        const uint32_t n_taps = dflash_.is_loaded() ? dflash_.config().n_taps() : kMgDFlashNumTaps;
+        const uint32_t C = (std::max)(kMgDFlashMaxVerifyM, cfg_.prefill_chunk);
+        try {
+            d_tap_m1_ = sycl::malloc_device<float>(static_cast<size_t>(n_taps) * D, *q_);
+            d_tap_pending_ = sycl::malloc_device<float>(static_cast<size_t>(kMaxPendingTaps) * n_taps * D, *q_);
+            d_tap_m8_ = sycl::malloc_device<float>(static_cast<size_t>(kMgDFlashMaxVerifyM) * n_taps * D, *q_);
+            d_tap_pf_ = sycl::malloc_device<float>(static_cast<size_t>(C) * n_taps * D, *q_);
+            d_active_m_ = sycl::malloc_device<uint32_t>(1u, *q_);
+            d_logits_m8_ = sycl::malloc_device<float>(static_cast<size_t>(kMgDFlashMaxVerifyM) * hp.vocab_size, *q_);
+            d_argmax_m8_ = sycl::malloc_device<int32_t>(kMgDFlashMaxVerifyM, *q_);
+            d_attn_split_m8_m_ = sycl::malloc_device<float>(static_cast<size_t>(kMgDFlashMaxVerifyM) * hp.num_attention_heads * kAttnMaxSplits, *q_);
+            d_attn_split_m8_l_ = sycl::malloc_device<float>(static_cast<size_t>(kMgDFlashMaxVerifyM) * hp.num_attention_heads * kAttnMaxSplits, *q_);
+            d_attn_split_m8_o_ = sycl::malloc_device<float>(static_cast<size_t>(kMgDFlashMaxVerifyM) * hp.num_attention_heads * kAttnMaxSplits * hp.head_dim, *q_);
+
+            h_pin_embd_m8_   = sycl::malloc_host<float>(static_cast<size_t>(kMgDFlashMaxVerifyM) * D, *q_);
+            h_pin_logits_m8_ = sycl::malloc_host<float>(static_cast<size_t>(kMgDFlashMaxVerifyM) * hp.vocab_size, *q_);
+            h_pin_argmax_m8_ = sycl::malloc_host<int32_t>(kMgDFlashMaxVerifyM, *q_);
+            h_pin_active_m_  = sycl::malloc_host<uint32_t>(1u, *q_);
+
+            if (!d_tap_m1_ || !d_tap_pending_ || !d_tap_m8_ || !d_tap_pf_ || !d_active_m_ || !d_logits_m8_ || !d_argmax_m8_ ||
+                !d_attn_split_m8_m_ || !d_attn_split_m8_l_ || !d_attn_split_m8_o_ ||
+                !h_pin_embd_m8_ || !h_pin_logits_m8_ || !h_pin_argmax_m8_ || !h_pin_active_m_) {
+                err = "dflash M=8 verification workspace USM allocation failed";
+                return false;
+            }
+            return true;
+        } catch (const std::exception& ex) {
+            err = std::string("dflash verify workspace exception: ") + ex.what();
+            return false;
+        }
+    }
+
+    bool flush_pending_dflash_taps(std::string& err) {
+        if (!dflash_.is_loaded() || pending_tap_count_ == 0u || !d_tap_pending_) {
+            pending_tap_count_ = 0u;
+            return true;
+        }
+        const uint32_t n = pending_tap_count_;
+        const uint32_t p0 = pending_tap_pos0_;
+        pending_tap_count_ = 0u;
+        return dflash_.inject_taps(d_tap_pending_, n, p0, err);
+    }
+
+    bool queue_dflash_tap_m1(uint32_t pos, std::string& err) {
+        if (!dflash_.is_loaded() || !d_tap_m1_ || !d_tap_pending_) return true;
+        if (pending_tap_count_ > 0u && (pending_tap_pos0_ + pending_tap_count_) != pos) {
+            if (!flush_pending_dflash_taps(err)) return false;
+        }
+        if (pending_tap_count_ == 0u) pending_tap_pos0_ = pos;
+        const size_t tap_elems = static_cast<size_t>(dflash_.config().n_taps()) * model_.config().hidden_size;
+        q_->memcpy(d_tap_pending_ + static_cast<size_t>(pending_tap_count_) * tap_elems,
+                   d_tap_m1_, tap_elems * sizeof(float));
+        ++pending_tap_count_;
+        if (pending_tap_count_ >= kMaxPendingTaps) {
+            return flush_pending_dflash_taps(err);
+        }
+        return true;
+    }
+
+    void enqueue_layer(uint32_t il, uint32_t T, uint32_t pos0_imm, bool graph_mode,
+                       const uint32_t* d_active_m = nullptr,
+                       float* tap_dst = nullptr, uint32_t tap_start = 0u, uint32_t tap_n = 0u) {
         const auto& hp = model_.config();
         const auto& DL = dev_layers_[il];
         const auto& KVB = kv_.layer(il);
@@ -1212,28 +1634,32 @@ private:
         const uint32_t FF = hp.intermediate_size;
         const uint32_t QD = hp.q_dim();
         const uint32_t KVD = hp.kv_dim();
-        const uint32_t* pos_ptr = graph_t1 ? d_pos_ : nullptr;
-        uint16_t* scratch = (T >= 8u) ? d_bf16_scratch_ : nullptr;
+        const uint32_t* pos_ptr = graph_mode ? d_pos_ : nullptr;
+        // CRITICAL (Phase MG-4): full-weight BF16 expansion is strictly reserved for chunked Prefill (T >= 64u).
+        // T = 2..8 (M=8 verification) uses single-pass direct quantized multi-column dp4a (0 B BF16 expansion!).
+        uint16_t* scratch = (T >= 64u) ? d_bf16_scratch_ : nullptr;
 
         // 1. Pre-Attention RMSNorm (eps = 1e-5)
         kernels::launch_mg_rmsnorm(*q_, d_x_, DL.attn_norm, d_norm_, T, D, hp.rms_norm_eps);
 
         // 2. Q / K / V / Attention-Gate projections from pre-attn hidden state `d_norm_`
-        //    Share 1x Q8_1 quantization (Decode dp4a) or 1x BF16 activation conversion (Prefill XMX) across all 4 projections!
         const kernels::detail_mg_q::MgQ81Block* q81_norm = nullptr;
         const uint16_t* bf16_norm = nullptr;
-        if (T == 1u && (D % 256u) == 0u &&
+        if (T <= kMaxQ81Tokens && (D % 256u) == 0u &&
             (DL.wq.gtype == kMgGgmlQ4_K || DL.wk.gtype == kMgGgmlQ4_K ||
              DL.wv.gtype == kMgGgmlQ4_K || DL.wgate.gtype == kMgGgmlQ4_K)) {
-            kernels::launch_mg_quantize_q81(*q_, d_norm_, d_x_q81_, D);
+            kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, T, D, d_active_m);
             q81_norm = d_x_q81_;
-        } else if (T >= 8u) {
+        } else if (T >= 64u) {
             kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, T, D);
             bf16_norm = d_x_bf16_;
         }
         if (T == 1u) {
             kernels::launch_mg_gemv_t1_pair(*q_, DL.wq.ptr, DL.wq.gtype, d_q_, DL.wgate.ptr, DL.wgate.gtype, d_gate_, d_norm_, QD, D, q81_norm);
             kernels::launch_mg_gemv_t1_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_, DL.wv.ptr, DL.wv.gtype, d_v_, d_norm_, KVD, D, q81_norm);
+        } else if (T <= kMgDFlashMaxVerifyM) {
+            kernels::launch_mg_gemm_multicol_pair(*q_, DL.wq.ptr, DL.wq.gtype, d_q_, DL.wgate.ptr, DL.wgate.gtype, d_gate_, d_norm_, T, QD, D, q81_norm, d_active_m);
+            kernels::launch_mg_gemm_multicol_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_, DL.wv.ptr, DL.wv.gtype, d_v_, d_norm_, T, KVD, D, q81_norm, d_active_m);
         } else {
             kernels::launch_mg_linear(*q_, DL.wq.ptr, DL.wq.gtype, d_norm_, d_q_, T, QD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
             kernels::launch_mg_linear(*q_, DL.wk.ptr, DL.wk.gtype, d_norm_, d_k_, T, KVD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
@@ -1247,7 +1673,7 @@ private:
             KVB.d_k, KVB.d_v, pos_ptr, pos0_imm,
             T, hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
             KVB.capacity_slots, KVB.is_swa, hp.layer_has_rope(il),
-            hp.rms_norm_eps, hp.rope_theta);
+            hp.rms_norm_eps, hp.rope_theta, d_active_m, /*rope_neox=*/false);
 
         // 4. Hybrid SDPA (39 Local SWA ring / 13 Global Full, GQA 16:1 KV-shared)
         if (T == 1u) {
@@ -1257,6 +1683,13 @@ private:
                 pos_ptr, pos0_imm, hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
                 KVB.window_size, KVB.capacity_slots, KVB.is_swa, hp.attn_kq_scale(),
                 d_attn_split_m_, d_attn_split_l_, d_attn_split_o_, n_splits);
+        } else if (T <= kMgDFlashMaxVerifyM && d_attn_split_m8_m_ != nullptr && (graph_mode || d_active_m != nullptr || dflash_.is_loaded())) {
+            const uint32_t n_splits = KVB.is_swa ? 32u : kAttnMaxSplits;
+            kernels::launch_mg_verify_attn_batch(
+                *q_, d_q_, KVB.d_k, KVB.d_v, d_attn_out_,
+                pos_ptr, d_active_m, pos0_imm, T, hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
+                KVB.window_size, KVB.capacity_slots, KVB.is_swa, hp.attn_kq_scale(),
+                d_attn_split_m8_m_, d_attn_split_m8_l_, d_attn_split_m8_o_, n_splits);
         } else {
             kernels::launch_mg_prefill_attn(
                 *q_, d_q_, KVB.d_k, KVB.d_v, d_attn_out_,
@@ -1264,49 +1697,57 @@ private:
                 KVB.window_size, KVB.capacity_slots, KVB.is_swa, hp.attn_kq_scale());
         }
 
-        // 5. Gated Attention (`attn_out * sigmoid(gate)`) -> O-Proj -> Post-Attention Sandwich RMSNorm (eps=1e-8) [+ Optional Branch-Write ProjectOrth] + Residual
+        // 5. Gated Attention -> O-Proj -> Post-Attention Sandwich RMSNorm [+ Optional Branch-Write ProjectOrth] + Residual
         kernels::launch_mg_gated_attn_mul(*q_, d_attn_out_, d_gate_, static_cast<size_t>(T) * QD);
         const kernels::detail_mg_q::MgQ81Block* q81_ao = nullptr;
-        if (T == 1u && (QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
-            kernels::launch_mg_quantize_q81(*q_, d_attn_out_, d_x_q81_, QD);
+        if (T <= kMaxQ81Tokens && (QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
+            kernels::launch_mg_quantize_q81_batch(*q_, d_attn_out_, d_x_q81_, T, QD, d_active_m);
             q81_ao = d_x_q81_;
         }
-        kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_out_, d_proj_, T, D, QD, scratch, bf16_scratch_elems_, false, q81_ao, nullptr, d_x_bf16_);
+        kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_out_, d_proj_, T, D, QD, scratch, bf16_scratch_elems_, false, q81_ao, nullptr, d_x_bf16_, d_active_m);
         kernels::launch_mg_post_rmsnorm_cvec_residual_add(
             *q_, d_proj_, DL.post_attention_norm, d_x_, cvec_dev_.device_ctrl(), T, D, il, /*is_ffn=*/false, hp.post_norm_eps);
 
-        // 6. Pre-FFN RMSNorm (eps = 1e-5) -> SwiGLU FFN -> Post-FFN Sandwich RMSNorm (eps = 1e-8) [+ Optional Dual-Mode CVec & Tap] + Residual
+        // 6. Pre-FFN RMSNorm -> SwiGLU FFN -> Post-FFN Sandwich RMSNorm [+ Optional Dual-Mode CVec & Tap] + Residual
         kernels::launch_mg_rmsnorm(*q_, d_x_, DL.ffn_norm, d_norm_, T, D, hp.rms_norm_eps);
         const kernels::detail_mg_q::MgQ81Block* q81_fn = nullptr;
         const uint16_t* bf16_fn = nullptr;
-        if (T == 1u && (D % 256u) == 0u && (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K)) {
-            kernels::launch_mg_quantize_q81(*q_, d_norm_, d_x_q81_, D);
+        if (T <= kMaxQ81Tokens && (D % 256u) == 0u && (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K)) {
+            kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, T, D, d_active_m);
             q81_fn = d_x_q81_;
-        } else if (T >= 8u) {
+        } else if (T >= 64u) {
             kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, T, D);
             bf16_fn = d_x_bf16_;
         }
         if (T == 1u) {
             kernels::launch_mg_gemv_t1_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_norm_, FF, D, q81_fn);
+        } else if (T <= kMgDFlashMaxVerifyM) {
+            kernels::launch_mg_gemm_multicol_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_norm_, T, FF, D, q81_fn, d_active_m);
         } else {
             kernels::launch_mg_linear(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_norm_, d_ffn_g_, T, FF, D, scratch, bf16_scratch_elems_, false, q81_fn, bf16_fn, d_x_bf16_);
             kernels::launch_mg_linear(*q_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_norm_, d_ffn_u_, T, FF, D, scratch, bf16_scratch_elems_, false, q81_fn, bf16_fn, d_x_bf16_);
         }
         kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, static_cast<size_t>(T) * FF);
         const kernels::detail_mg_q::MgQ81Block* q81_fh = nullptr;
-        if (T == 1u && (FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
-            kernels::launch_mg_quantize_q81(*q_, d_ffn_h_, d_x_q81_, FF);
+        if (T <= kMaxQ81Tokens && (FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
+            kernels::launch_mg_quantize_q81_batch(*q_, d_ffn_h_, d_x_q81_, T, FF, d_active_m);
             q81_fh = d_x_q81_;
         }
-        kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, T, D, FF, scratch, bf16_scratch_elems_, false, q81_fh, nullptr, d_x_bf16_);
+        kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, T, D, FF, scratch, bf16_scratch_elems_, false, q81_fh, nullptr, d_x_bf16_, d_active_m);
         kernels::launch_mg_post_rmsnorm_cvec_residual_add(
             *q_, d_proj_, DL.post_ffw_norm, d_x_, cvec_dev_.device_ctrl(), T, D, il, /*is_ffn=*/true, hp.post_norm_eps);
 
-        // Reserved Phase MG-4 DFlash-2 5-layer tap hook (disabled by default -> zero overhead)
-        uint32_t tap_slot = 0u;
-        if (cfg_.dflash_hook.is_tap_layer(il, tap_slot) && cfg_.dflash_hook.d_tap_ring != nullptr) {
-            q_->memcpy(cfg_.dflash_hook.d_tap_ring + static_cast<size_t>(tap_slot) * D, d_x_,
-                       static_cast<size_t>(D) * sizeof(float));
+        // Phase MG-4 DFlash-2 5-layer residual tap capture (Post-FFW Sandwich RMSNorm + CVec output!)
+        if (tap_dst != nullptr && tap_n > 0u && il < dflash_tap_slots_.size() && dflash_tap_slots_[il] >= 0) {
+            const uint32_t slot = static_cast<uint32_t>(dflash_tap_slots_[il]);
+            const uint32_t n_taps = dflash_.config().n_taps();
+            kernels::launch_mg_collect_tap_slice(*q_, d_x_, tap_dst, tap_start, tap_n, slot, n_taps, D, d_active_m);
+        } else {
+            uint32_t tap_slot = 0u;
+            if (cfg_.dflash_hook.is_tap_layer(il, tap_slot) && cfg_.dflash_hook.d_tap_ring != nullptr) {
+                q_->memcpy(cfg_.dflash_hook.d_tap_ring + static_cast<size_t>(tap_slot) * D, d_x_,
+                           static_cast<size_t>(D) * sizeof(float));
+            }
         }
     }
 
@@ -1322,6 +1763,25 @@ private:
         kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false, q81_oh);
         kernels::launch_mg_logit_scale_softcap(*q_, d_logits_, hp.vocab_size, hp.logit_scale, hp.final_logit_softcapping);
         kernels::launch_mg_argmax_t1(*q_, d_logits_, d_argmax_, hp.vocab_size);
+    }
+
+    void enqueue_output_head_m8(const float* d_hidden, uint32_t T, const uint32_t* d_active_m) {
+        const auto& hp = model_.config();
+        const uint32_t D = hp.hidden_size;
+        kernels::launch_mg_rmsnorm(*q_, d_hidden, d_output_norm_, d_norm_, T, D, hp.rms_norm_eps);
+        const kernels::detail_mg_q::MgQ81Block* q81_oh = nullptr;
+        if ((D % 256u) == 0u && d_output_head_.gtype == kMgGgmlQ4_K) {
+            kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, T, D, d_active_m);
+            q81_oh = d_x_q81_;
+        }
+        if (T == 1u) {
+            kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_m8_, hp.vocab_size, D, false, q81_oh);
+        } else {
+            kernels::launch_mg_linear(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_m8_,
+                                      T, hp.vocab_size, D, nullptr, 0u, false, q81_oh, nullptr, nullptr, d_active_m);
+        }
+        kernels::launch_mg_logit_scale_softcap_batch(*q_, d_logits_m8_, d_active_m, T, hp.vocab_size, hp.logit_scale, hp.final_logit_softcapping);
+        kernels::launch_mg_argmax_batch(*q_, d_logits_m8_, d_argmax_m8_, d_active_m, T, hp.vocab_size);
     }
 
     bool record_decode_graph() {
@@ -1342,7 +1802,8 @@ private:
                 q_->memcpy(d_x_, d_embd_, static_cast<size_t>(D) * sizeof(float));
             }
             for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
-                enqueue_layer(il, 1u, 0u, /*graph_t1=*/true);
+                enqueue_layer(il, 1u, 0u, /*graph_mode=*/true, nullptr,
+                              dflash_.is_loaded() ? d_tap_m1_ : nullptr, 0u, 1u);
             }
             enqueue_output_head_t1(d_x_);
 
@@ -1359,6 +1820,50 @@ private:
                 } catch (...) {}
             }
             decode_graph_.reset();
+            return false;
+        }
+#else
+        return false;
+#endif
+    }
+
+    bool record_verify_m8_graph() {
+#if ARCHI_MG_HAS_SYCL_GRAPH
+        namespace sx = sycl::ext::oneapi::experimental;
+        const auto& hp = model_.config();
+        const uint32_t D = hp.hidden_size;
+        constexpr uint32_t kM = kMgDFlashMaxVerifyM; // Fixed M=8 single graph
+        bool recording = false;
+        try {
+            q_->wait();
+            sx::command_graph<sx::graph_state::modifiable> graph(q_->get_context(), q_->get_device());
+            graph.begin_recording(*q_);
+            recording = true;
+
+            if (hp.use_embedding_rmsnorm) {
+                kernels::launch_mg_rmsnorm(*q_, d_embd_, nullptr, d_x_, kM, D, hp.rms_norm_eps);
+            } else {
+                q_->memcpy(d_x_, d_embd_, static_cast<size_t>(kM) * D * sizeof(float));
+            }
+            for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
+                enqueue_layer(il, kM, 0u, /*graph_mode=*/true, d_active_m_,
+                              dflash_.is_loaded() ? d_tap_m8_ : nullptr, 0u, kM);
+            }
+            enqueue_output_head_m8(d_x_, kM, d_active_m_);
+
+            graph.end_recording(*q_);
+            recording = false;
+            verify_m8_graph_.emplace(graph.finalize());
+            ++verify_graph_record_count_;
+            return true;
+        } catch (...) {
+            if (recording) {
+                try {
+                    sx::command_graph<sx::graph_state::modifiable> dummy(q_->get_context(), q_->get_device());
+                    dummy.end_recording(*q_);
+                } catch (...) {}
+            }
+            verify_m8_graph_.reset();
             return false;
         }
 #else
@@ -1443,6 +1948,7 @@ private:
     float* d_ffn_u_ = nullptr;
     float* d_ffn_h_ = nullptr;
     static constexpr uint32_t kAttnMaxSplits = 64u;
+    static constexpr uint32_t kMaxQ81Tokens = 64u;
     float* d_logits_ = nullptr;
     int32_t* d_argmax_ = nullptr;
     uint32_t* d_pos_ = nullptr;
@@ -1459,6 +1965,30 @@ private:
     float* h_pin_logits_ = nullptr;
     int32_t* h_pin_argmax_ = nullptr;
     uint32_t* h_pin_pos_ = nullptr;
+
+    // Phase MG-4 DFlash-2 & fixed M=8 Verification Graph workspace (allocated lazily when DFlash-2 / M=8 is used)
+    static constexpr uint32_t kMaxPendingTaps = 64u;
+    MgDFlashDrafter dflash_{};
+    std::vector<int32_t> dflash_tap_slots_;
+    float* d_tap_m1_ = nullptr;
+    float* d_tap_pending_ = nullptr;
+    uint32_t pending_tap_pos0_ = 0u;
+    uint32_t pending_tap_count_ = 0u;
+    float* d_tap_m8_ = nullptr;
+    float* d_tap_pf_ = nullptr;
+    uint32_t* d_active_m_ = nullptr;
+    float* d_logits_m8_ = nullptr;
+    int32_t* d_argmax_m8_ = nullptr;
+    float* d_attn_split_m8_m_ = nullptr;
+    float* d_attn_split_m8_l_ = nullptr;
+    float* d_attn_split_m8_o_ = nullptr;
+    float* h_pin_embd_m8_ = nullptr;
+    float* h_pin_logits_m8_ = nullptr;
+    int32_t* h_pin_argmax_m8_ = nullptr;
+    uint32_t* h_pin_active_m_ = nullptr;
+    uint32_t verify_graph_record_count_ = 0u;
+    bool verify_graph_usable_ = true;
+    bool last_verify_used_graph_ = false;
 
     // Phase MG-2 Dual-Mode CVec & Tap state (Zero-Regraph constant d_ctrl_ binding)
     cvec::MgCvecHostData cvec_host_{};
@@ -1479,6 +2009,8 @@ private:
 #if ARCHI_MG_HAS_SYCL_GRAPH
     std::optional<sycl::ext::oneapi::experimental::command_graph<
         sycl::ext::oneapi::experimental::graph_state::executable>> decode_graph_;
+    std::optional<sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>> verify_m8_graph_;
 #endif
 };
 

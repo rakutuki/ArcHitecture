@@ -288,9 +288,11 @@ struct LauncherConfig {
     bool has_m5_behavior_profile = false;
     bool m5_clean_system_prompt = false;
 
-    // Phase MG-3B: ArcHitecture-MG (Meta Muse Glimmer 1.5 30B Dense + ViT-G/14 BF16 Vision)
+    // Phase MG-3B..MG-4: ArcHitecture-MG (Meta Muse Glimmer 1.5 30B Dense + ViT-G/14 BF16 Vision + DFlash-2 M=8)
     std::string mg_model_gguf;
     std::string mg_mmproj_gguf;
+    std::string mg_dflash_gguf;
+    std::string mg_draft_gear = "auto";
     std::string mg_cvec_dir;
     int mg_image_max_tokens = 4096;
     MgBehaviorProfile mg_behavior_profile = MgBehaviorProfile::Standard;
@@ -572,6 +574,8 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     cfg.m5_clean_system_prompt = false;
     cfg.mg_model_gguf.clear();
     cfg.mg_mmproj_gguf.clear();
+    cfg.mg_dflash_gguf.clear();
+    cfg.mg_draft_gear = "auto";
     cfg.mg_cvec_dir.clear();
     cfg.mg_image_max_tokens = 4096;
     cfg.mg_behavior_profile = MgBehaviorProfile::Standard;
@@ -581,6 +585,11 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     }
     if (auto* v = doc.find("model"); v && v->is_string()) cfg.mg_model_gguf = v->sval;
     if (auto* v = doc.find("mmproj"); v && v->is_string()) cfg.mg_mmproj_gguf = v->sval;
+    if (auto* v = doc.find("dflash"); v && v->is_string()) cfg.mg_dflash_gguf = v->sval;
+    if (auto* v = doc.find("draft_gear"); v && v->is_string() && !v->sval.empty()) {
+        const std::string dg = to_lower_ascii(v->sval);
+        if (dg == "auto" || dg == "off" || dg == "k4" || dg == "k7") cfg.mg_draft_gear = dg;
+    }
     if (auto* v = doc.find("cvec_dir"); v && v->is_string()) cfg.mg_cvec_dir = v->sval;
     if (auto* v = doc.find("image_max_tokens"); v && v->is_number()) {
         cfg.mg_image_max_tokens = static_cast<int>(v->as_int(4096));
@@ -963,10 +972,12 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.erase("m5_behavior_profile");
         doc.erase("m5_clean_system_prompt");
     }
-    // Phase MG-3B: ArcHitecture-MG config sync (when active)
+    // Phase MG-3B..MG-4: ArcHitecture-MG config sync (when active)
     if (is_mg_cfg) {
         if (!cfg.mg_model_gguf.empty()) doc.set("model", JsonValue::make_string(cfg.mg_model_gguf));
         if (!cfg.mg_mmproj_gguf.empty()) doc.set("mmproj", JsonValue::make_string(cfg.mg_mmproj_gguf));
+        if (!cfg.mg_dflash_gguf.empty()) doc.set("dflash", JsonValue::make_string(cfg.mg_dflash_gguf));
+        doc.set("draft_gear", JsonValue::make_string(cfg.mg_draft_gear.empty() ? std::string("auto") : cfg.mg_draft_gear));
         if (!cfg.mg_cvec_dir.empty()) doc.set("cvec_dir", JsonValue::make_string(cfg.mg_cvec_dir));
         doc.set("image_max_tokens", JsonValue::make_int(cfg.mg_image_max_tokens > 0 ? cfg.mg_image_max_tokens : 4096));
         doc.set("mg_profile", JsonValue::make_string(mg_behavior_profile_id(cfg.mg_behavior_profile)));
@@ -974,6 +985,8 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.set("default_top_k", JsonValue::make_int(64));
     } else {
         doc.erase("mg_profile");
+        doc.erase("dflash");
+        doc.erase("draft_gear");
     }
 
     // v1.13.0: Default temperature & thinking budget / thinking toggle / reasoning effort
@@ -4960,6 +4973,12 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             }
             if (cfg.mg_mmproj_gguf.empty()) {
                 cfg.mg_mmproj_gguf = "X:\\models\\muse-glimmer-1.5\\mmproj-Muse-Glimmer-1.5-30B-BF16.gguf";
+            }
+            if (cfg.mg_dflash_gguf.empty()) {
+                cfg.mg_dflash_gguf = "X:\\models\\muse-glimmer-1.5\\dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
+            }
+            if (cfg.mg_draft_gear.empty()) {
+                cfg.mg_draft_gear = "auto";
             }
             if (cfg.mg_cvec_dir.empty()) {
                 cfg.mg_cvec_dir = "X:\\models\\muse-glimmer-1.5";

@@ -1642,16 +1642,26 @@ def _build_mg_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None
     cvec_files = cfg.get("cvec_files") if isinstance(cfg.get("cvec_files"), dict) else {}
 
     if engine_kind == "mock":
-        eng = mg_ipc.MockMgEngine(tok, ctx=mctx)
+        eng = mg_ipc.MockMgEngine(
+            tok,
+            ctx=mctx,
+            dflash_enabled=bool(cfg.get("dflash")),
+            draft_gear=str(cfg.get("draft_gear") or "auto"),
+        )
     else:
         exe = cfg.get("exe") or "architec-mg.exe"
         if not os.path.isabs(exe) and (cwd / exe).exists():
             exe = str(cwd / exe)
         job = WinJob()
+        dflash_path = cfg.get("dflash") or None
+        if dflash_path and not Path(str(dflash_path)).is_file():
+            dflash_path = None
         eng = mg_ipc.MgEngine(
             exe=exe,
             model_path=model_path,
             mmproj_path=cfg.get("mmproj"),
+            dflash_path=dflash_path,
+            draft_gear=str(cfg.get("draft_gear") or "auto"),
             max_ctx=mctx,
             prefill_chunk=int(cfg.get("prefill_chunk") or 512),
             image_max_tokens=int(cfg.get("image_max_tokens") or 4096),

@@ -29,7 +29,7 @@
 
 namespace {
 
-inline constexpr const char* kArchitecMgVersion = "architec-mg-1.15.0-mg3";
+inline constexpr const char* kArchitecMgVersion = "architec-mg-1.15.0";
 
 void print_usage() {
     std::fprintf(stderr,
@@ -38,10 +38,13 @@ void print_usage() {
                  "  --selftest\n"
                  "  --eviction-guard-selftest\n"
                  "  --inspect <model.gguf>\n"
-                 "  --bench-decode <model.gguf> [--ctx N] [--prompt-len N] [--gen N] [--prefill-chunk N] [--no-graph] [--json]\n"
+                 "  --bench-decode <model.gguf> [--ctx N] [--prompt-len N] [--gen N] [--prefill-chunk N] [--no-graph]\n"
+                 "      [--dflash <dflash.gguf>] [--draft-gear <auto|off|k4|k7>] [--json]\n"
                  "  --generate <model.gguf> --tokens <id,id,...> [--mmproj <mmproj-BF16.gguf>] [--image <file>]...\n"
+                 "      [--dflash <dflash.gguf>] [--draft-gear <auto|off|k4|k7>]\n"
                  "      [--image-max-tokens N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N] [--ctx N] [--no-graph] [--dump-logits <f32.bin>] [--json]\n"
-                 "  --serve --model <model.gguf> [--mmproj <mmproj-BF16.gguf>] [--image-max-tokens N] [--ctx N] [--prefill-chunk N]\n"
+                 "  --serve --model <model.gguf> [--mmproj <mmproj-BF16.gguf>] [--dflash <dflash.gguf>] [--draft-gear <auto|off|k4|k7>]\n"
+                 "      [--image-max-tokens N] [--ctx N] [--prefill-chunk N]\n"
                  "  --cvec-tap <model.gguf> --cvec-tap-in <in.acvi> --cvec-tap-out <out.acvt>\n"
                  "      [--cvec-tap-kind <prompt_end|think_end>] [--cvec-tap-with-cvec]\n"
                  "      [--cvec-tap-think-end-tok <csv>] [--cvec-tap-max-rollout N] [--ctx N]\n"
@@ -490,6 +493,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> image_paths;
     uint32_t image_max_tokens = 4096u;
     bool vision_streaming = false;
+    std::string dflash_path;
+    std::string draft_gear_str = "auto";
+    archi_mg::MgDraftGearMode draft_gear = archi_mg::MgDraftGearMode::Auto;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -518,6 +524,14 @@ int main(int argc, char** argv) {
             model_path = argv[++i];
         } else if (a == "--mmproj" && i + 1 < argc) {
             mmproj_path = argv[++i];
+        } else if (a == "--dflash" && i + 1 < argc) {
+            dflash_path = argv[++i];
+        } else if (a == "--draft-gear" && i + 1 < argc) {
+            draft_gear_str = argv[++i];
+            if (!archi_mg::parse_mg_draft_gear_mode(draft_gear_str, draft_gear)) {
+                std::fprintf(stderr, "[architec-mg] FAIL unknown --draft-gear: %s (expected auto|off|k4|k7)\n", draft_gear_str.c_str());
+                return 2;
+            }
         } else if (a == "--image" && i + 1 < argc) {
             image_paths.push_back(argv[++i]);
         } else if (a == "--image-max-tokens" && i + 1 < argc) {
@@ -635,6 +649,19 @@ int main(int argc, char** argv) {
                          static_cast<double>(eng.vision_vram_bytes()) / (1024.0 * 1024.0), vload_ms);
         }
 
+        if (!dflash_path.empty()) {
+            const auto tdf0 = std::chrono::steady_clock::now();
+            if (!eng.load_dflash(dflash_path, err)) {
+                std::fprintf(stderr, "[architec-mg] FAIL load_dflash: %s\n", err.c_str());
+                return 1;
+            }
+            const double dfload_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tdf0).count();
+            std::fprintf(stderr, "[architec-mg] dflash loaded: layers=%u swa=%u top_k=%u gear=%s vram=%.1f MiB (%.1f ms)\n",
+                         eng.dflash_config().num_layers, eng.dflash_config().sliding_window,
+                         eng.dflash_config().selector_top_k, archi_mg::mg_draft_gear_mode_name(draft_gear),
+                         static_cast<double>(eng.dflash_vram_bytes()) / (1024.0 * 1024.0), dfload_ms);
+        }
+
         // Optional Dual-Mode ControlVector setup (zero re-graph)
         if (!cvec_path.empty()) {
             archi_mg::cvec::MgCvecLoadOptions copts{};
@@ -686,9 +713,10 @@ int main(int argc, char** argv) {
 
         if (mode == "serve") {
             std::setvbuf(stdout, nullptr, _IONBF, 0);
-            std::printf("READY version=%s vocab=%u ctx=%u vision=%d cvec=%d vram_free_mib=%llu\n",
+            std::printf("READY version=%s vocab=%u ctx=%u vision=%d cvec=%d dflash=%d draft_gear=%s vram_free_mib=%llu\n",
                         kArchitecMgVersion, eng.config().vocab_size, eng.kv().max_ctx(),
                         eng.is_vision_loaded() ? 1 : 0, eng.cvec_loaded() ? 1 : 0,
+                        eng.is_dflash_loaded() ? 1 : 0, archi_mg::mg_draft_gear_mode_name(draft_gear),
                         static_cast<unsigned long long>(eng.query_free_vram_mib()));
             std::fflush(stdout);
 
@@ -717,22 +745,40 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     break;
                 } else if (cmd == "PING") {
-                    std::printf("PONG vram_free_mib=%llu graph_records=%u\n",
+                    std::printf("PONG vram_free_mib=%llu graph_records=%u verify_graph_records=%u dflash=%d draft_gear=%s\n",
                                 static_cast<unsigned long long>(eng.query_free_vram_mib()),
-                                eng.graph_record_count());
+                                eng.graph_record_count(), eng.verify_graph_record_count(),
+                                eng.is_dflash_loaded() ? 1 : 0, archi_mg::mg_draft_gear_mode_name(draft_gear));
+                    std::fflush(stdout);
+                } else if (cmd == "DRAFT_GEAR") {
+                    std::string g_s;
+                    iss >> g_s;
+                    archi_mg::MgDraftGearMode gm{};
+                    if (!archi_mg::parse_mg_draft_gear_mode(g_s, gm)) {
+                        std::printf("ERR invalid DRAFT_GEAR %s\n", g_s.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    draft_gear = gm;
+                    std::printf("OK draft_gear=%s dflash=%d verify_graph_records=%u\n",
+                                archi_mg::mg_draft_gear_mode_name(draft_gear),
+                                eng.is_dflash_loaded() ? 1 : 0, eng.verify_graph_record_count());
                     std::fflush(stdout);
                 } else if (cmd == "INFO") {
                     const auto& hc = eng.cvec_ctrl();
                     std::printf("INFO {\"version\":\"%s\",\"device\":\"%s\",\"vocab\":%u,\"ctx\":%u,"
                                 "\"vision_loaded\":%s,\"vision_resident\":%s,\"cvec_loaded\":%s,"
                                 "\"cvec_mode\":%u,\"cvec_scale\":%.4f,\"cvec_layers\":[%u,%u],"
-                                "\"cvec_rank\":%u,\"graph_records\":%u,\"eviction_guard\":%s,\"vram_free_mib\":%llu}\n",
+                                "\"cvec_rank\":%u,\"dflash_loaded\":%s,\"draft_gear\":\"%s\","
+                                "\"graph_records\":%u,\"verify_graph_records\":%u,\"eviction_guard\":%s,\"vram_free_mib\":%llu}\n",
                                 kArchitecMgVersion, eng.device_name().c_str(), eng.config().vocab_size, eng.kv().max_ctx(),
                                 eng.is_vision_loaded() ? "true" : "false",
                                 eng.vision_is_resident() ? "true" : "false",
                                 eng.cvec_loaded() ? "true" : "false",
                                 hc.mode, hc.req_scales[0], hc.first_layer, hc.last_layer, hc.rank,
-                                eng.graph_record_count(), eng.eviction_guard_armed() ? "true" : "false",
+                                eng.is_dflash_loaded() ? "true" : "false", archi_mg::mg_draft_gear_mode_name(draft_gear),
+                                eng.graph_record_count(), eng.verify_graph_record_count(),
+                                eng.eviction_guard_armed() ? "true" : "false",
                                 static_cast<unsigned long long>(eng.query_free_vram_mib()));
                     std::fflush(stdout);
                 } else if (cmd == "CVEC_LOAD") {
@@ -855,6 +901,10 @@ int main(int argc, char** argv) {
                     for (int32_t t : req_prompt) rsam.observe(t);
 
                     const bool r_greedy = (req_temp <= 0.0f);
+                    const bool r_use_dflash = eng.is_dflash_loaded() && (draft_gear != archi_mg::MgDraftGearMode::Off);
+                    archi_mg::MgDraftGearController r_gear;
+                    r_gear.reset(r_use_dflash ? draft_gear : archi_mg::MgDraftGearMode::Off);
+
                     int32_t cur_tok = rsam.sample(req_logits.data());
                     uint32_t gen_cnt = 0u;
                     const auto tdc0 = std::chrono::steady_clock::now();
@@ -862,32 +912,61 @@ int main(int argc, char** argv) {
                         std::printf("TOK %d\n", cur_tok);
                         ++gen_cnt;
                         if (!r_greedy) rsam.observe(cur_tok);
-                        for (uint32_t st = 1u; st < req_max_tok; ++st) {
-                            if (eng.config().is_eos_token(cur_tok)) break;
-                            if (r_greedy) {
-                                if (!eng.forward_decode_one_greedy(cur_tok, cur_tok, err, !use_graph)) {
+                        if (r_use_dflash) {
+                            std::vector<int32_t> step_toks;
+                            while (gen_cnt < req_max_tok && !eng.config().is_eos_token(cur_tok)) {
+                                const uint32_t rem = req_max_tok - gen_cnt;
+                                if (!eng.forward_speculative_step(cur_tok, rem, rsam, r_gear, step_toks, err, !use_graph)) {
                                     std::printf("ERR %s\n", err.c_str());
                                     break;
                                 }
-                            } else {
-                                if (!eng.forward_decode_one(cur_tok, req_logits, err, !use_graph)) {
-                                    std::printf("ERR %s\n", err.c_str());
-                                    break;
+                                bool hit_eos = false;
+                                for (int32_t nt : step_toks) {
+                                    if (gen_cnt >= req_max_tok) break;
+                                    std::printf("TOK %d\n", nt);
+                                    ++gen_cnt;
+                                    cur_tok = nt;
+                                    if (eng.config().is_eos_token(nt)) { hit_eos = true; break; }
                                 }
-                                cur_tok = rsam.sample(req_logits.data());
-                                rsam.observe(cur_tok);
+                                if (hit_eos) break;
                             }
-                            std::printf("TOK %d\n", cur_tok);
-                            ++gen_cnt;
+                        } else {
+                            for (uint32_t st = 1u; st < req_max_tok; ++st) {
+                                if (eng.config().is_eos_token(cur_tok)) break;
+                                if (r_greedy) {
+                                    if (!eng.forward_decode_one_greedy(cur_tok, cur_tok, err, !use_graph)) {
+                                        std::printf("ERR %s\n", err.c_str());
+                                        break;
+                                    }
+                                } else {
+                                    if (!eng.forward_decode_one(cur_tok, req_logits, err, !use_graph)) {
+                                        std::printf("ERR %s\n", err.c_str());
+                                        break;
+                                    }
+                                    cur_tok = rsam.sample(req_logits.data());
+                                    rsam.observe(cur_tok);
+                                }
+                                std::printf("TOK %d\n", cur_tok);
+                                ++gen_cnt;
+                            }
                         }
                     }
                     const double req_dc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tdc0).count();
                     const uint64_t v_end = eng.query_free_vram_mib();
                     if (v_end > 0u && (vmin == 0u || v_end < vmin)) vmin = v_end;
+                    const auto& gs = r_gear.stats();
                     std::printf("DONE prompt_tokens=%u generated_tokens=%u prefill_ms=%.2f decode_ms=%.2f "
-                                "vision_ms=%.2f graph_used=%d graph_records=%u vram_free_min_mib=%llu\n",
+                                "vision_ms=%.2f graph_used=%d graph_records=%u verify_graph_records=%u "
+                                "dflash_used=%d spec_cycles=%llu mean_accept_len=%.3f "
+                                "gear0_steps=%llu gear1_cycles=%llu gear2_cycles=%llu vram_free_min_mib=%llu\n",
                                 expanded_p, gen_cnt, req_pf_ms, req_dc_ms, vis_ms,
-                                eng.last_decode_used_graph() ? 1 : 0, eng.graph_record_count(),
+                                (r_use_dflash ? (eng.last_verify_used_graph() || eng.last_decode_used_graph()) : eng.last_decode_used_graph()) ? 1 : 0,
+                                eng.graph_record_count(), eng.verify_graph_record_count(),
+                                r_use_dflash ? 1 : 0,
+                                static_cast<unsigned long long>(gs.spec_cycles), gs.mean_accept_len(),
+                                static_cast<unsigned long long>(gs.gear0_steps),
+                                static_cast<unsigned long long>(gs.gear1_cycles),
+                                static_cast<unsigned long long>(gs.gear2_cycles),
                                 static_cast<unsigned long long>(vmin));
                     std::fflush(stdout);
                 } else {
@@ -999,21 +1078,38 @@ int main(int argc, char** argv) {
 
         double graph_warmup_ms = 0.0;
         const bool fast_greedy = (temp <= 0.0f);
+        const bool use_dflash = eng.is_dflash_loaded() && (draft_gear != archi_mg::MgDraftGearMode::Off);
+        archi_mg::MgDraftGearController gear_ctrl;
+        gear_ctrl.reset(use_dflash ? draft_gear : archi_mg::MgDraftGearMode::Off);
+
         if (mode == "bench") {
-            // Warm up 2 decode steps outside the steady-state timer (captures SYCL Graph compilation once!)
+            // Warm up outside the steady-state timer (captures M=1 and/or M=8 SYCL Graph compilation once!)
             const auto t_w0 = std::chrono::steady_clock::now();
-            for (uint32_t w = 0u; w < 2u; ++w) {
-                if (fast_greedy) {
-                    if (!eng.forward_decode_one_greedy(next_tok, next_tok, err, !use_graph)) {
-                        std::fprintf(stderr, "[architec-mg] FAIL warmup decode %u: %s\n", w, err.c_str());
+            if (use_dflash) {
+                std::vector<int32_t> wtoks;
+                archi_mg::MgDraftGearController w_gear;
+                w_gear.reset(draft_gear);
+                for (uint32_t w = 0u; w < 2u; ++w) {
+                    if (!eng.forward_speculative_step(next_tok, 8u, sampler, w_gear, wtoks, err, !use_graph)) {
+                        std::fprintf(stderr, "[architec-mg] FAIL warmup dflash step %u: %s\n", w, err.c_str());
                         return 1;
                     }
-                } else {
-                    if (!eng.forward_decode_one(next_tok, logits, err, !use_graph)) {
-                        std::fprintf(stderr, "[architec-mg] FAIL warmup decode %u: %s\n", w, err.c_str());
-                        return 1;
+                    if (!wtoks.empty()) next_tok = wtoks.back();
+                }
+            } else {
+                for (uint32_t w = 0u; w < 2u; ++w) {
+                    if (fast_greedy) {
+                        if (!eng.forward_decode_one_greedy(next_tok, next_tok, err, !use_graph)) {
+                            std::fprintf(stderr, "[architec-mg] FAIL warmup decode %u: %s\n", w, err.c_str());
+                            return 1;
+                        }
+                    } else {
+                        if (!eng.forward_decode_one(next_tok, logits, err, !use_graph)) {
+                            std::fprintf(stderr, "[architec-mg] FAIL warmup decode %u: %s\n", w, err.c_str());
+                            return 1;
+                        }
+                        next_tok = sampler.sample(logits.data());
                     }
-                    next_tok = sampler.sample(logits.data());
                 }
             }
             graph_warmup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_w0).count();
@@ -1022,41 +1118,73 @@ int main(int argc, char** argv) {
         const uint32_t target_steps = (mode == "bench") ? gen_tokens : ((gen_tokens > 1u) ? (gen_tokens - 1u) : 0u);
         uint32_t dec_steps = 0u;
         const auto t_dc0 = std::chrono::steady_clock::now();
-        for (uint32_t step = 0u; step < target_steps; ++step) {
-            if (mode == "generate" && eng.config().is_eos_token(next_tok)) break;
-            if (fast_greedy) {
-                if (!eng.forward_decode_one_greedy(next_tok, next_tok, err, !use_graph)) {
-                    std::fprintf(stderr, "[architec-mg] FAIL decode step %u: %s\n", step, err.c_str());
+        if (use_dflash) {
+            std::vector<int32_t> step_toks;
+            while (dec_steps < target_steps) {
+                if (mode == "generate" && eng.config().is_eos_token(next_tok)) break;
+                const uint32_t rem = target_steps - dec_steps;
+                if (!eng.forward_speculative_step(next_tok, rem, sampler, gear_ctrl, step_toks, err, !use_graph)) {
+                    std::fprintf(stderr, "[architec-mg] FAIL speculative step at %u: %s\n", dec_steps, err.c_str());
                     return 1;
                 }
-            } else {
-                if (!eng.forward_decode_one(next_tok, logits, err, !use_graph)) {
-                    std::fprintf(stderr, "[architec-mg] FAIL decode step %u: %s\n", step, err.c_str());
-                    return 1;
+                bool hit_eos = false;
+                for (int32_t nt : step_toks) {
+                    if (dec_steps >= target_steps) break;
+                    ++dec_steps;
+                    generated.push_back(nt);
+                    next_tok = nt;
+                    if (mode == "generate" && eng.config().is_eos_token(nt)) { hit_eos = true; break; }
                 }
-                next_tok = sampler.sample(logits.data());
+                if (hit_eos) break;
             }
-            ++dec_steps;
-            generated.push_back(next_tok);
-            if (!fast_greedy) sampler.observe(next_tok);
+        } else {
+            for (uint32_t step = 0u; step < target_steps; ++step) {
+                if (mode == "generate" && eng.config().is_eos_token(next_tok)) break;
+                if (fast_greedy) {
+                    if (!eng.forward_decode_one_greedy(next_tok, next_tok, err, !use_graph)) {
+                        std::fprintf(stderr, "[architec-mg] FAIL decode step %u: %s\n", step, err.c_str());
+                        return 1;
+                    }
+                } else {
+                    if (!eng.forward_decode_one(next_tok, logits, err, !use_graph)) {
+                        std::fprintf(stderr, "[architec-mg] FAIL decode step %u: %s\n", step, err.c_str());
+                        return 1;
+                    }
+                    next_tok = sampler.sample(logits.data());
+                }
+                ++dec_steps;
+                generated.push_back(next_tok);
+                if (!fast_greedy) sampler.observe(next_tok);
+            }
         }
         const double dc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dc0).count();
         const uint64_t vf_end = eng.query_free_vram_mib();
         if (vf_end > 0u && (vram_min == 0u || vf_end < vram_min)) vram_min = vf_end;
         const double pf_tps = (pf_ms > 0.0) ? (static_cast<double>(expanded_prompt_tokens) * 1000.0 / pf_ms) : 0.0;
         const double dc_tps = (dc_ms > 0.0 && dec_steps > 0u) ? (static_cast<double>(dec_steps) * 1000.0 / dc_ms) : 0.0;
+        const auto& gs = gear_ctrl.stats();
 
         if (emit_json) {
             std::printf(
                 "{\"version\":\"%s\",\"device\":\"%s\",\"load_ms\":%.2f,\"prompt_tokens\":%u,"
                 "\"vision_ms\":%.2f,\"prefill_ms\":%.2f,\"prefill_tok_s\":%.2f,\"graph_warmup_ms\":%.2f,\"decode_tokens\":%u,\"decode_ms\":%.2f,"
-                "\"decode_tok_s\":%.2f,\"graph_used\":%s,\"graph_records\":%u,\"cvec\":\"%s\",\"cvec_scale\":%.3f,"
+                "\"decode_tok_s\":%.2f,\"graph_used\":%s,\"graph_records\":%u,\"verify_graph_records\":%u,"
+                "\"dflash_used\":%s,\"draft_gear\":\"%s\",\"spec_cycles\":%llu,\"gear0_steps\":%llu,"
+                "\"gear1_cycles\":%llu,\"gear2_cycles\":%llu,\"drafted_tokens\":%llu,\"accepted_drafts\":%llu,"
+                "\"mean_accept_len\":%.3f,\"draft_accept_rate\":%.4f,\"dflash_vram_bytes\":%llu,"
+                "\"cvec\":\"%s\",\"cvec_scale\":%.3f,"
                 "\"eviction_guard\":%s,\"vram_free_min_mib\":%llu,"
                 "\"kv_bytes\":%llu,\"weight_vram_bytes\":%llu}\n",
                 kArchitecMgVersion, eng.device_name().c_str(), load_ms, expanded_prompt_tokens,
                 vision_ms, pf_ms, pf_tps, graph_warmup_ms, dec_steps, dc_ms, dc_tps,
-                eng.last_decode_used_graph() ? "true" : "false",
-                eng.graph_record_count(),
+                (use_dflash ? (eng.last_verify_used_graph() || eng.last_decode_used_graph()) : eng.last_decode_used_graph()) ? "true" : "false",
+                eng.graph_record_count(), eng.verify_graph_record_count(),
+                use_dflash ? "true" : "false", archi_mg::mg_draft_gear_mode_name(draft_gear),
+                static_cast<unsigned long long>(gs.spec_cycles), static_cast<unsigned long long>(gs.gear0_steps),
+                static_cast<unsigned long long>(gs.gear1_cycles), static_cast<unsigned long long>(gs.gear2_cycles),
+                static_cast<unsigned long long>(gs.total_drafted), static_cast<unsigned long long>(gs.total_accepted_drafts),
+                gs.mean_accept_len(), gs.draft_accept_rate(),
+                static_cast<unsigned long long>(eng.dflash_vram_bytes()),
                 eng.cvec_summary().c_str(),
                 eng.cvec_ctrl().req_scales[0],
                 eng.eviction_guard_armed() ? "true" : "false",
@@ -1064,9 +1192,10 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(eng.kv().total_bytes()),
                 static_cast<unsigned long long>(eng.weight_vram_bytes()));
         } else {
-            std::printf("[architec-mg] device=%s load=%.1fms vision=%.1fms prefill=%u tok (%.2f tok/s) decode=%u tok (%.2f tok/s) graph=%s vram_min=%llu MiB\n",
+            std::printf("[architec-mg] device=%s load=%.1fms vision=%.1fms prefill=%u tok (%.2f tok/s) decode=%u tok (%.2f tok/s) graph=%s dflash=%s(gear=%s tau=%.2f) vram_min=%llu MiB\n",
                         eng.device_name().c_str(), load_ms, vision_ms, expanded_prompt_tokens, pf_tps, dec_steps, dc_tps,
-                        eng.last_decode_used_graph() ? "ON" : "OFF",
+                        (use_dflash ? (eng.last_verify_used_graph() || eng.last_decode_used_graph()) : eng.last_decode_used_graph()) ? "ON" : "OFF",
+                        use_dflash ? "ON" : "OFF", archi_mg::mg_draft_gear_mode_name(draft_gear), gs.mean_accept_len(),
                         static_cast<unsigned long long>(vram_min));
             if (mode == "generate") {
                 std::printf("generated_tokens=");

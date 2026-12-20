@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
 //
-// engine_mg/kernels/mg_quant_kernels.hpp - Xe2 SYCL quantized GEMV (Decode M=1) and
-// XMX BF16 DPAS GEMM (Prefill M>=8) kernels for ArcHitecture-MG (Muse Glimmer 1.5 30B).
+// engine_mg/kernels/mg_quant_kernels.hpp - Xe2 SYCL quantized GEMV (Decode M=1),
+// multi-column direct quantized dp4a GEMM (Verify/Draft M=2..8), and
+// XMX BF16 DPAS GEMM (Prefill M>=64) kernels for ArcHitecture-MG (Muse Glimmer 1.5 30B).
 //
 // Supported GGML weight formats:
 //   Q4_K (primary UD-Q4_K_XL format), Q5_K, Q6_K, Q8_0, BF16, F16, F32, Q4_0, Q5_0, Q5_1, Q2_K, Q3_K.
@@ -213,6 +214,54 @@ struct MgQuantizeF32ToQ81Kernel {
     }
 };
 
+/// Batch Q8_1 quantization of X[T, K] -> dst[T, K/32] in a single launch (0-ULP identical per token to M=1).
+/// Supports optional device pointer `d_active_m` to skip inactive tail columns inside a fixed M=8 SYCL Graph.
+struct MgQuantizeF32ToQ81BatchKernel {
+    const float* X;
+    MgQ81Block* dst;
+    const uint32_t* d_active_m;
+    uint32_t T;
+    uint32_t nb_per_tok; // K / 32
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+#pragma clang fp reciprocal(off)
+        auto sg = it.get_sub_group();
+        const uint32_t lane = static_cast<uint32_t>(sg.get_local_linear_id());
+        const uint32_t gblk = static_cast<uint32_t>(it.get_global_id(0) / 16u);
+        const uint32_t total_blk = T * nb_per_tok;
+        if (gblk >= total_blk) return;
+
+        const uint32_t t = gblk / nb_per_tok;
+        if (d_active_m != nullptr && t >= *d_active_m) return;
+
+        const float* xp = X + static_cast<size_t>(gblk) * 32u;
+        const float v0 = xp[lane];
+        const float v1 = xp[lane + 16u];
+        float amax = sycl::fmax(sycl::fabs(v0), sycl::fabs(v1));
+        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 8));
+        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 4));
+        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 2));
+        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, 1));
+
+        const float d = amax / 127.0f;
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q0 = sycl::clamp(static_cast<int>(sycl::rint(v0 * inv_d)), -127, 127);
+        const int q1 = sycl::clamp(static_cast<int>(sycl::rint(v1 * inv_d)), -127, 127);
+        int qsum = q0 + q1;
+        qsum += sycl::permute_group_by_xor(sg, qsum, 8);
+        qsum += sycl::permute_group_by_xor(sg, qsum, 4);
+        qsum += sycl::permute_group_by_xor(sg, qsum, 2);
+        qsum += sycl::permute_group_by_xor(sg, qsum, 1);
+        MgQ81Block* out = dst + gblk;
+        out->qs[lane]       = static_cast<int8_t>(q0);
+        out->qs[lane + 16u] = static_cast<int8_t>(q1);
+        if (lane == 0u) {
+            out->ds = sycl::half2(static_cast<sycl::half>(d), static_cast<sycl::half>(d * static_cast<float>(qsum)));
+        }
+    }
+};
+
 inline void dev_scale_min_k4_pair(int g, const uint8_t* sc8, uint32_t& s_lo, uint32_t& m_lo, uint32_t& s_hi, uint32_t& m_hi) noexcept {
     const auto* sc16 = reinterpret_cast<const uint16_t*>(sc8);
     const int jm = g & 1;
@@ -350,6 +399,226 @@ struct Q4kGemvCoalescedDp4aKernel {
                     const uint32_t rr = r0 + static_cast<uint32_t>(k);
                     Y[rr] = accumulate ? (Y[rr] + tot) : tot;
                 }
+            }
+        }
+    }
+};
+
+/// 128B-Coalesced Multi-Column Direct Q4_K dp4a GEMM (T = 2..8, single GDDR6 weight pass!):
+/// Reads each 144-byte Q4_K weight block ONCE from GDDR6 and accumulates dot products for up to
+/// MaxT (<= 8) Q8_1 activation vectors in registers using the EXACT same 16-lane partition and
+/// FMA order as Q4kGemvCoalescedDp4aKernel (0-ULP bit-identical per token to M=1 decode!).
+/// Supports optional dual-matrix pair fusion (W2/Y2) and dynamic device `*d_active_m` masking
+/// for single fixed M=8 SYCL Command Graph reuse across Gear 1 (K=4, active=5) and Gear 2 (K=7, active=8).
+template <int MaxT, int RPerSg>
+struct Q4kGemmMultiColDp4aKernel {
+    const uint8_t* W1;     // [N, (K/256)*144]
+    const uint8_t* W2;     // optional second matrix [N, (K/256)*144]
+    const MgQ81Block* Xq;  // [T, K/32]
+    float* Y1;             // [T, N]
+    float* Y2;             // optional [T, N]
+    const uint32_t* d_active_m; // optional device active token count (<= T <= MaxT)
+    uint32_t T;
+    uint32_t N;
+    uint32_t K;
+    int32_t accumulate;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = static_cast<uint32_t>(sg.get_local_linear_id());
+        const uint32_t sg_global = static_cast<uint32_t>(it.get_global_id(0) / 16u);
+        const uint32_t sg_per_mat = (N + static_cast<uint32_t>(RPerSg) - 1u) / static_cast<uint32_t>(RPerSg);
+        const bool second = (W2 != nullptr) && (sg_global >= sg_per_mat);
+        const uint32_t sg_local = second ? (sg_global - sg_per_mat) : sg_global;
+        const uint32_t r0 = sg_local * static_cast<uint32_t>(RPerSg);
+        if (r0 >= N) return;
+
+        const uint32_t active_t = (d_active_m != nullptr)
+            ? ((*d_active_m < T) ? *d_active_m : T)
+            : T;
+        if (active_t == 0u) return;
+
+        const uint8_t* W = second ? W2 : W1;
+        float* Y = second ? Y2 : Y1;
+
+        const uint32_t g = lane >> 2;         // 0..3
+        const uint32_t sub = lane & 3u;       // 0..3
+        const uint32_t bq8 = 2u * g;
+        const uint32_t qidx = 2u * sub;       // 0, 2, 4, 6
+
+        const uint32_t nb = K >> 8;
+        const uint32_t q8_stride = K >> 5;    // K / 32 = nb * 8
+        const size_t row_bytes = static_cast<size_t>(nb) * 144u;
+
+        const uint8_t* bp[RPerSg];
+        bool valid[RPerSg];
+        float acc[RPerSg][MaxT];
+#pragma unroll
+        for (int k = 0; k < RPerSg; ++k) {
+            valid[k] = (r0 + static_cast<uint32_t>(k) < N);
+            bp[k] = valid[k] ? (W + static_cast<size_t>(r0 + static_cast<uint32_t>(k)) * row_bytes) : W;
+#pragma unroll
+            for (int t = 0; t < MaxT; ++t) acc[k][t] = 0.0f;
+        }
+
+        for (uint32_t b = 0u; b < nb; ++b) {
+            // Single GDDR6 pass: fetch 16B header + 128B payload per row once for all active_t columns
+            uint32_t hdr_lane[RPerSg];
+            sycl::uint2 qs_lane[RPerSg];
+#pragma unroll
+            for (int k = 0; k < RPerSg; ++k) {
+                const uint8_t* blk = bp[k];
+                hdr_lane[k] = (lane < 4u) ? reinterpret_cast<const uint32_t*>(blk)[lane] : 0u;
+                qs_lane[k]  = reinterpret_cast<const sycl::uint2*>(blk + 16u)[lane];
+                bp[k] += 144u;
+            }
+
+            // Decode weight nibbles and scales/mins once per row, reuse across all active_t tokens
+            float dm_x[RPerSg], dm_y[RPerSg];
+            int is_lo[RPerSg], is_hi[RPerSg];
+            float fm_lo[RPerSg], fm_hi[RPerSg];
+            int v00[RPerSg], v10[RPerSg], v01[RPerSg], v11[RPerSg];
+#pragma unroll
+            for (int k = 0; k < RPerSg; ++k) {
+                const uint32_t h0 = sycl::select_from_group(sg, hdr_lane[k], 0u);
+                const uint32_t h1 = sycl::select_from_group(sg, hdr_lane[k], 1u);
+                const uint32_t h2 = sycl::select_from_group(sg, hdr_lane[k], 2u);
+                const uint32_t h3 = sycl::select_from_group(sg, hdr_lane[k], 3u);
+                const sycl::half2 dm = sycl::bit_cast<sycl::half2>(h0);
+                dm_x[k] = static_cast<float>(dm.x());
+                dm_y[k] = static_cast<float>(dm.y());
+                uint32_t s_lo, m_lo, s_hi, m_hi;
+                dev_scale_min_k4_from_u32(g, h1, h2, h3, s_lo, m_lo, s_hi, m_hi);
+                is_lo[k] = static_cast<int>(s_lo);
+                is_hi[k] = static_cast<int>(s_hi);
+                fm_lo[k] = static_cast<float>(m_lo);
+                fm_hi[k] = static_cast<float>(m_hi);
+
+                const uint32_t ql0 = qs_lane[k].x();
+                const uint32_t ql1 = qs_lane[k].y();
+                v00[k] = static_cast<int>(ql0 & 0x0F0F0F0Fu);
+                v10[k] = static_cast<int>(ql1 & 0x0F0F0F0Fu);
+                v01[k] = static_cast<int>((ql0 >> 4) & 0x0F0F0F0Fu);
+                v11[k] = static_cast<int>((ql1 >> 4) & 0x0F0F0F0Fu);
+            }
+
+            const size_t x_blk_base = static_cast<size_t>(b) * 8u + bq8;
+#pragma unroll
+            for (int t = 0; t < MaxT; ++t) {
+                if (static_cast<uint32_t>(t) >= active_t) break;
+                const MgQ81Block* xa = Xq + static_cast<size_t>(t) * q8_stride + x_blk_base;
+                const MgQ81Block* xb = xa + 1;
+                const auto* qa = reinterpret_cast<const int*>(xa->qs);
+                const auto* qb = reinterpret_cast<const int*>(xb->qs);
+                const int u0 = qa[qidx], u1 = qa[qidx + 1u];
+                const int u2 = qb[qidx], u3 = qb[qidx + 1u];
+                const float dx0 = static_cast<float>(xa->ds.x());
+                const float dx1 = static_cast<float>(xb->ds.x());
+                const float sx0 = (sub == 0u) ? static_cast<float>(xa->ds.y()) : 0.0f;
+                const float sx1 = (sub == 0u) ? static_cast<float>(xb->ds.y()) : 0.0f;
+
+#pragma unroll
+                for (int k = 0; k < RPerSg; ++k) {
+                    const int dot1a = mg_dot4x8(v10[k], u1, mg_dot4x8(v00[k], u0, 0));
+                    const int dot1b = mg_dot4x8(v11[k], u3, mg_dot4x8(v01[k], u2, 0));
+                    const float sumf_d = sycl::fma(dx0, static_cast<float>(dot1a * is_lo[k]),
+                                                   dx1 * static_cast<float>(dot1b * is_hi[k]));
+                    const float sumf_m = sycl::fma(sx0, fm_lo[k], sx1 * fm_hi[k]);
+                    acc[k][t] = sycl::fma(dm_x[k], sumf_d, sycl::fma(-dm_y[k], sumf_m, acc[k][t]));
+                }
+            }
+        }
+
+#pragma unroll
+        for (int k = 0; k < RPerSg; ++k) {
+            if (!valid[k]) continue;
+            const uint32_t rr = r0 + static_cast<uint32_t>(k);
+#pragma unroll
+            for (int t = 0; t < MaxT; ++t) {
+                if (static_cast<uint32_t>(t) >= active_t) break;
+                const float tot = mg_reduce16(sg, acc[k][t]);
+                if (lane == 0u) {
+                    float& dst = Y[static_cast<size_t>(t) * N + rr];
+                    dst = accumulate ? (dst + tot) : tot;
+                }
+            }
+        }
+    }
+};
+
+/// Fast Multi-Column BF16 GEMM (T = 1..8, single coalesced uint4 weight pass):
+/// Used for DFlash-2 BF16 conv_proj [1664, 6656] and selector_hidden [256, 6656].
+template <int MaxT>
+struct Bf16GemmMultiColKernel {
+    const uint16_t* W; // [N, K] BF16
+    const float* X;    // [T, K] FP32
+    float* Y;          // [T, N] FP32
+    uint32_t T;
+    uint32_t N;
+    uint32_t K;
+    int32_t accumulate;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = static_cast<uint32_t>(sg.get_local_linear_id());
+        const uint32_t r = static_cast<uint32_t>(it.get_global_id(0) / 16u);
+        if (r >= N) return;
+
+        float acc[MaxT];
+#pragma unroll
+        for (int t = 0; t < MaxT; ++t) acc[t] = 0.0f;
+
+        const uint16_t* wr = W + static_cast<size_t>(r) * K;
+        if ((K & 127u) == 0u) {
+            // 16 lanes x 8 BF16 (uint4 = 16B) = 128 elements per coalesced step
+            for (uint32_t k0 = 0u; k0 < K; k0 += 128u) {
+                const uint32_t kl = k0 + lane * 8u;
+                const sycl::uint4 wraw = *reinterpret_cast<const sycl::uint4*>(wr + kl);
+                float wv[8];
+                wv[0] = dev_bf16_to_f32(static_cast<uint16_t>(wraw.x() & 0xFFFFu));
+                wv[1] = dev_bf16_to_f32(static_cast<uint16_t>(wraw.x() >> 16));
+                wv[2] = dev_bf16_to_f32(static_cast<uint16_t>(wraw.y() & 0xFFFFu));
+                wv[3] = dev_bf16_to_f32(static_cast<uint16_t>(wraw.y() >> 16));
+                wv[4] = dev_bf16_to_f32(static_cast<uint16_t>(wraw.z() & 0xFFFFu));
+                wv[5] = dev_bf16_to_f32(static_cast<uint16_t>(wraw.z() >> 16));
+                wv[6] = dev_bf16_to_f32(static_cast<uint16_t>(wraw.w() & 0xFFFFu));
+                wv[7] = dev_bf16_to_f32(static_cast<uint16_t>(wraw.w() >> 16));
+#pragma unroll
+                for (int t = 0; t < MaxT; ++t) {
+                    if (static_cast<uint32_t>(t) >= T) break;
+                    const float* xt = X + static_cast<size_t>(t) * K + kl;
+                    const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xt);
+                    const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(xt + 4u);
+                    acc[t] = sycl::fma(wv[0], x0.x(), acc[t]);
+                    acc[t] = sycl::fma(wv[1], x0.y(), acc[t]);
+                    acc[t] = sycl::fma(wv[2], x0.z(), acc[t]);
+                    acc[t] = sycl::fma(wv[3], x0.w(), acc[t]);
+                    acc[t] = sycl::fma(wv[4], x1.x(), acc[t]);
+                    acc[t] = sycl::fma(wv[5], x1.y(), acc[t]);
+                    acc[t] = sycl::fma(wv[6], x1.z(), acc[t]);
+                    acc[t] = sycl::fma(wv[7], x1.w(), acc[t]);
+                }
+            }
+        } else {
+            for (uint32_t k = lane; k < K; k += 16u) {
+                const float wv = dev_bf16_to_f32(wr[k]);
+#pragma unroll
+                for (int t = 0; t < MaxT; ++t) {
+                    if (static_cast<uint32_t>(t) >= T) break;
+                    acc[t] = sycl::fma(wv, X[static_cast<size_t>(t) * K + k], acc[t]);
+                }
+            }
+        }
+
+#pragma unroll
+        for (int t = 0; t < MaxT; ++t) {
+            if (static_cast<uint32_t>(t) >= T) break;
+            const float tot = mg_reduce16(sg, acc[t]);
+            if (lane == 0u) {
+                float& dst = Y[static_cast<size_t>(t) * N + r];
+                dst = accumulate ? (dst + tot) : tot;
             }
         }
     }
@@ -1385,6 +1654,92 @@ inline void launch_mg_quantize_q81(sycl::queue& q, const float* X, detail_mg_q::
     });
 }
 
+/// Batch quantize FP32 activations X[T, K] into MgQ81Block[T, K/32] (Graph-capture & d_active_m safe).
+inline void launch_mg_quantize_q81_batch(sycl::queue& q, const float* X, detail_mg_q::MgQ81Block* dst,
+                                         uint32_t T, uint32_t K, const uint32_t* d_active_m = nullptr) {
+    if (T == 0u || K == 0u) return;
+    if (T == 1u && d_active_m == nullptr) {
+        launch_mg_quantize_q81(q, X, dst, K);
+        return;
+    }
+    constexpr size_t wg = 256u;
+    const uint32_t nb_per_tok = K >> 5;
+    const size_t total_blk = static_cast<size_t>(T) * nb_per_tok;
+    const size_t gs = ((total_blk * 16u + wg - 1u) / wg) * wg;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gs, wg),
+                       detail_mg_q::MgQuantizeF32ToQ81BatchKernel{X, dst, d_active_m, T, nb_per_tok});
+    });
+}
+
+/// Launches 128B-Coalesced Multi-Column Q4_K dp4a GEMM (T = 2..8, optional W2/Y2 pair fusion, optional d_active_m).
+inline void launch_mg_q4k_gemm_multicol_dp4a(sycl::queue& q,
+                                             const uint8_t* W1, const uint8_t* W2,
+                                             const detail_mg_q::MgQ81Block* d_xq81,
+                                             float* Y1, float* Y2,
+                                             uint32_t T, uint32_t N, uint32_t K,
+                                             bool accumulate = false,
+                                             const uint32_t* d_active_m = nullptr) {
+    using namespace detail_mg_q;
+    const int32_t acc = accumulate ? 1 : 0;
+    const size_t n_mat = (W2 != nullptr) ? 2u : 1u;
+    const size_t rows_all = static_cast<size_t>(N) * n_mat;
+    constexpr size_t wg = 256u;
+
+    // RPerSg=2 for large matrices (ffn_gate+up, lm_head, wq+wgate), RPerSg=1 for narrow matrices (wk+wv, wo, ffn_down)
+    if (T <= 4u && d_active_m == nullptr) {
+        if (rows_all >= 16384u) {
+            const size_t sg_per_mat = (static_cast<size_t>(N) + 1u) / 2u;
+            const size_t gs = ((sg_per_mat * n_mat * 16u + wg - 1u) / wg) * wg;
+            q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(gs, wg),
+                               Q4kGemmMultiColDp4aKernel<4, 2>{W1, W2, d_xq81, Y1, Y2, nullptr, T, N, K, acc});
+            });
+        } else {
+            const size_t gs = ((rows_all * 16u + wg - 1u) / wg) * wg;
+            q.submit([&](sycl::handler& h) {
+                h.parallel_for(sycl::nd_range<1>(gs, wg),
+                               Q4kGemmMultiColDp4aKernel<4, 1>{W1, W2, d_xq81, Y1, Y2, nullptr, T, N, K, acc});
+            });
+        }
+        return;
+    }
+
+    if (rows_all >= 16384u) {
+        const size_t sg_per_mat = (static_cast<size_t>(N) + 1u) / 2u;
+        const size_t gs = ((sg_per_mat * n_mat * 16u + wg - 1u) / wg) * wg;
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(gs, wg),
+                           Q4kGemmMultiColDp4aKernel<8, 2>{W1, W2, d_xq81, Y1, Y2, d_active_m, T, N, K, acc});
+        });
+    } else {
+        const size_t gs = ((rows_all * 16u + wg - 1u) / wg) * wg;
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(gs, wg),
+                           Q4kGemmMultiColDp4aKernel<8, 1>{W1, W2, d_xq81, Y1, Y2, d_active_m, T, N, K, acc});
+        });
+    }
+}
+
+/// Launches single-pass coalesced BF16 multi-column GEMM (T = 1..8) for DFlash-2 BF16 layers.
+inline void launch_mg_bf16_gemm_multicol(sycl::queue& q, const uint16_t* W_bf16,
+                                         const float* X, float* Y,
+                                         uint32_t T, uint32_t N, uint32_t K, bool accumulate = false) {
+    using namespace detail_mg_q;
+    constexpr size_t wg = 256u;
+    const size_t gs = ((static_cast<size_t>(N) * 16u + wg - 1u) / wg) * wg;
+    const int32_t acc = accumulate ? 1 : 0;
+    if (T <= 4u) {
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(gs, wg), Bf16GemmMultiColKernel<4>{W_bf16, X, Y, T, N, K, acc});
+        });
+    } else {
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(gs, wg), Bf16GemmMultiColKernel<8>{W_bf16, X, Y, T, N, K, acc});
+        });
+    }
+}
+
 /// Convert FP32 activation matrix X[T, K] to BF16[T, K] for zero-SLM direct 2D block-load XMX GEMM.
 inline void launch_mg_convert_x_bf16(sycl::queue& q, const float* X, uint16_t* dst, uint32_t T, uint32_t K) {
     constexpr size_t wg = 256u;
@@ -1671,8 +2026,12 @@ inline void launch_mg_bf16_gemm(sycl::queue& q, const uint16_t* W_bf16, const fl
 
 /// Unified linear projection dispatch:
 ///   * T == 1: hardware dp4a Q4_K GEMV (when d_xq81 provided) or direct quantized SIMD16 GEMV
-///   * T >= 8 (and scratch fits [N, K] BF16): GPU dequant -> Zero-SLM 2D Block-Load Xe2 XMX DPAS GEMM
-///   * Small T (2..7) or huge N: per-token quantized GEMV loop
+///   * T = 2..8 (direct quantized, zero BF16 weight expansion!):
+///       - Q4_K + d_xq81 -> single-pass 128B-coalesced multi-column dp4a kernel (0-ULP identical to M=1)
+///       - BF16          -> single-pass coalesced BF16 multi-column kernel
+///   * T >= 64 (chunked Prefill only; avoids 55.7 GB/step BF16 weight expansion hazard at M=8):
+///       - GPU dequant -> Zero-SLM 2D Block-Load Xe2 XMX DPAS GEMM
+///   * Intermediate T (9..63): native BF16 uses XMX GEMM directly; Q4_K slices into 8-token direct dp4a blocks
 inline void launch_mg_linear(sycl::queue& q, const uint8_t* W, uint32_t gtype,
                              const float* X, float* Y,
                              uint32_t T, uint32_t N, uint32_t K,
@@ -1681,30 +2040,76 @@ inline void launch_mg_linear(sycl::queue& q, const uint8_t* W, uint32_t gtype,
                              bool accumulate = false,
                              const detail_mg_q::MgQ81Block* d_xq81 = nullptr,
                              const uint16_t* d_x_bf16_pre = nullptr,
-                             uint16_t* d_x_bf16_scratch = nullptr) {
+                             uint16_t* d_x_bf16_scratch = nullptr,
+                             const uint32_t* d_active_m = nullptr) {
     if (T == 0u || N == 0u || K == 0u) return;
     if (T == 1u) {
         launch_mg_gemv_t1(q, W, gtype, X, Y, N, K, accumulate, d_xq81);
         return;
     }
+    // Direct multi-column quantized path for T = 2..8 (M=8 verification & DFlash-2 drafting, zero BF16 expansion!)
+    if (T <= 8u) {
+        if (gtype == kMgGgmlQ4_K && (K % 256u) == 0u && d_xq81 != nullptr) {
+            launch_mg_q4k_gemm_multicol_dp4a(q, W, nullptr, d_xq81, Y, nullptr, T, N, K, accumulate, d_active_m);
+            return;
+        }
+        if (gtype == kMgGgmlBF16 && d_active_m == nullptr) {
+            launch_mg_bf16_gemm_multicol(q, reinterpret_cast<const uint16_t*>(W), X, Y, T, N, K, accumulate);
+            return;
+        }
+    }
+    // Native BF16 weights need zero dequant expansion -> XMX GEMM already pays off at T >= 16
+    if (gtype == kMgGgmlBF16 && T >= 16u) {
+        launch_mg_bf16_gemm(q, reinterpret_cast<const uint16_t*>(W), X, Y, T, N, K, accumulate,
+                            d_x_bf16_pre, d_x_bf16_scratch);
+        return;
+    }
+    // Quantized full-weight BF16 expansion -> XMX GEMM restricted strictly to chunked Prefill (T >= 64u)
     const size_t need_elems = static_cast<size_t>(N) * static_cast<size_t>(K);
-    if (T >= 8u) {
-        if (gtype == kMgGgmlBF16) {
-            launch_mg_bf16_gemm(q, reinterpret_cast<const uint16_t*>(W), X, Y, T, N, K, accumulate,
+    if (T >= 64u && d_bf16_scratch != nullptr && need_elems <= bf16_scratch_elems) {
+        if (launch_mg_dequant_to_bf16(q, W, gtype, d_bf16_scratch, N, K)) {
+            launch_mg_bf16_gemm(q, d_bf16_scratch, X, Y, T, N, K, accumulate,
                                 d_x_bf16_pre, d_x_bf16_scratch);
             return;
         }
-        if (d_bf16_scratch != nullptr && need_elems <= bf16_scratch_elems) {
-            if (launch_mg_dequant_to_bf16(q, W, gtype, d_bf16_scratch, N, K)) {
-                launch_mg_bf16_gemm(q, d_bf16_scratch, X, Y, T, N, K, accumulate,
-                                    d_x_bf16_pre, d_x_bf16_scratch);
-                return;
+    }
+    // Intermediate T (9..63) Q4_K with pre-quantized batch Q8_1 -> chunk into 8-token direct dp4a passes
+    if (gtype == kMgGgmlQ4_K && (K % 256u) == 0u && d_xq81 != nullptr) {
+        const size_t q8_stride = static_cast<size_t>(K >> 5);
+        for (uint32_t t0 = 0u; t0 < T; t0 += 8u) {
+            const uint32_t tc = (t0 + 8u <= T) ? 8u : (T - t0);
+            if (tc == 1u) {
+                launch_mg_gemv_t1(q, W, gtype, X + static_cast<size_t>(t0) * K, Y + static_cast<size_t>(t0) * N,
+                                  N, K, accumulate, d_xq81 + static_cast<size_t>(t0) * q8_stride);
+            } else {
+                launch_mg_q4k_gemm_multicol_dp4a(q, W, nullptr, d_xq81 + static_cast<size_t>(t0) * q8_stride,
+                                                 Y + static_cast<size_t>(t0) * N, nullptr, tc, N, K, accumulate, nullptr);
             }
         }
+        return;
     }
+    // Fallback per-token quantized GEMV (synthetic non-Q4_K / small-K models)
+    const size_t q8_stride = static_cast<size_t>(K >> 5);
     for (uint32_t t = 0u; t < T; ++t) {
-        launch_mg_gemv_t1(q, W, gtype, X + static_cast<size_t>(t) * K, Y + static_cast<size_t>(t) * N, N, K, accumulate);
+        const detail_mg_q::MgQ81Block* xqt = (d_xq81 != nullptr) ? (d_xq81 + static_cast<size_t>(t) * q8_stride) : nullptr;
+        launch_mg_gemv_t1(q, W, gtype, X + static_cast<size_t>(t) * K, Y + static_cast<size_t>(t) * N, N, K, accumulate, xqt);
     }
+}
+
+/// Fused dual-matrix Multi-Column GEMM (T = 2..8, same X/Xq, same [N, K]) -> 1 launch & single weight pass.
+inline void launch_mg_gemm_multicol_pair(sycl::queue& q,
+                                         const uint8_t* W1, uint32_t gtype1, float* Y1,
+                                         const uint8_t* W2, uint32_t gtype2, float* Y2,
+                                         const float* X, uint32_t T, uint32_t N, uint32_t K,
+                                         const detail_mg_q::MgQ81Block* d_xq81 = nullptr,
+                                         const uint32_t* d_active_m = nullptr) {
+    if (T >= 2u && T <= 8u && gtype1 == kMgGgmlQ4_K && gtype2 == kMgGgmlQ4_K &&
+        (K % 256u) == 0u && d_xq81 != nullptr) {
+        launch_mg_q4k_gemm_multicol_dp4a(q, W1, W2, d_xq81, Y1, Y2, T, N, K, false, d_active_m);
+        return;
+    }
+    launch_mg_linear(q, W1, gtype1, X, Y1, T, N, K, nullptr, 0u, false, d_xq81, nullptr, nullptr, d_active_m);
+    launch_mg_linear(q, W2, gtype2, X, Y2, T, N, K, nullptr, 0u, false, d_xq81, nullptr, nullptr, d_active_m);
 }
 
 } // namespace archi_mg::kernels

@@ -70,6 +70,8 @@ class MgEngine:
         model_path: str,
         *,
         mmproj_path: Optional[str] = None,
+        dflash_path: Optional[str] = None,
+        draft_gear: str = "auto",
         max_ctx: int = 32768,
         prefill_chunk: int = 512,
         image_max_tokens: int = 4096,
@@ -88,20 +90,25 @@ class MgEngine:
         self.exe = str(exe)
         self.model_path = str(model_path)
         self.mmproj_path = str(mmproj_path) if mmproj_path else None
+        self.dflash_path = str(dflash_path) if dflash_path else None
+        self.draft_gear = str(draft_gear or "auto").strip().lower()
         self.max_ctx = int(max_ctx)
         self.max_context = self.max_ctx
         self.known_ctx = self.max_ctx
         self.prefill_tok_s_mean = 0.0
         self.ready = threading.Event()
         self.info: Dict[str, Any] = {
-            "version": "architec-mg-1.15.0-mg3",
+            "version": "architec-mg-1.15.0",
             "model": "architec-mg-30b",
             "context": self.max_ctx,
             "max_context": self.max_ctx,
             "images": bool(self.mmproj_path),
+            "dflash": bool(self.dflash_path),
+            "draft_gear": self.draft_gear,
             "vocab": 202048,
             "vram_free_mib": 0,
             "graph_records": 0,
+            "verify_graph_records": 0,
         }
         self._lock = threading.Lock()
         self.dead: Optional[str] = None
@@ -121,6 +128,8 @@ class MgEngine:
         ]
         if self.mmproj_path:
             cmd += ["--mmproj", self.mmproj_path]
+        if self.dflash_path:
+            cmd += ["--dflash", self.dflash_path, "--draft-gear", self.draft_gear]
         if cvec_path and cvec_mode != "off":
             cmd += [
                 "--cvec", str(cvec_path),
@@ -185,6 +194,10 @@ class MgEngine:
                     pass
             elif k == "vision":
                 self.info["images"] = (v == "1")
+            elif k == "dflash":
+                self.info["dflash"] = (v == "1")
+            elif k == "draft_gear":
+                self.info["draft_gear"] = v
         self.ready.set()
         _ = time.monotonic() - t0
 
@@ -196,6 +209,14 @@ class MgEngine:
 
     def stop(self) -> None:
         self.close()
+
+    def set_draft_gear(self, gear: str) -> Dict[str, Any]:
+        g = str(gear or "auto").strip().lower()
+        if g not in ("auto", "off", "k4", "k7"):
+            raise ValueError(f"unsupported draft_gear: {gear!r}")
+        self.draft_gear = g
+        self.info["draft_gear"] = g
+        return {"ok": True, "draft_gear": g}
 
     def ping(self) -> Dict[str, Any]:
         with self._lock:
@@ -266,6 +287,23 @@ class MgEngine:
                 self.info["graph_records"] = int(m_gr.group(1))
             return {"ok": True, "raw": resp, "graph_records": self.info.get("graph_records", 0)}
 
+    def set_draft_gear(self, gear: str) -> Dict[str, Any]:
+        g = str(gear or "auto").strip().lower()
+        if g not in ("auto", "off", "k4", "k7"):
+            raise ValueError(f"unsupported draft_gear: {gear!r} (expected auto|off|k4|k7)")
+        with self._lock:
+            if not self.is_ready():
+                raise RuntimeError(self.dead or "architec-mg process exited")
+            assert self.proc.stdin and self.proc.stdout
+            self.proc.stdin.write(f"DRAFT_GEAR {g}\n")
+            self.proc.stdin.flush()
+            resp = self.proc.stdout.readline().strip()
+            if not resp.startswith("OK "):
+                raise RuntimeError(f"DRAFT_GEAR failed: {resp}")
+            self.draft_gear = g
+            self.info["draft_gear"] = g
+            return {"ok": True, "draft_gear": g, "raw": resp}
+
     def generate_stream(
         self,
         prompt_ids: Sequence[int],
@@ -315,6 +353,8 @@ class MgEngine:
                             meta[k] = v
                     if "graph_records" in meta:
                         self.info["graph_records"] = int(meta["graph_records"])
+                    if "verify_graph_records" in meta:
+                        self.info["verify_graph_records"] = int(meta["verify_graph_records"])
                     if "vram_free_min_mib" in meta:
                         self.info["vram_free_mib"] = int(meta["vram_free_min_mib"])
                     yield ("done", meta)
@@ -341,7 +381,7 @@ class MgEngine:
 class MockMgEngine:
     """Deterministic in-memory mock of MgEngine for zero-weight HTTP/SSE/Tool/Vision/CVec unit tests."""
 
-    def __init__(self, tok: Any, *, ctx: int = 32768) -> None:
+    def __init__(self, tok: Any, *, ctx: int = 32768, dflash_enabled: bool = False, draft_gear: str = "auto") -> None:
         self.tok = tok
         self.max_ctx = int(ctx)
         self.max_context = self.max_ctx
@@ -349,15 +389,19 @@ class MockMgEngine:
         self.prefill_tok_s_mean = 0.0
         self.ready = threading.Event()
         self.ready.set()
+        self.draft_gear = str(draft_gear or "auto")
         self.info: Dict[str, Any] = {
-            "version": "architec-mg-1.15.0-mg3-mock",
+            "version": "architec-mg-1.15.0-mock",
             "model": "architec-mg-30b-mock",
             "context": ctx,
             "max_context": ctx,
             "images": True,
+            "dflash": bool(dflash_enabled),
+            "draft_gear": self.draft_gear,
             "vocab": tok.vocab_size,
             "vram_free_mib": 14000,
             "graph_records": 1,
+            "verify_graph_records": 1 if dflash_enabled else 0,
         }
         self.cvec_state: Dict[str, Any] = {
             "mode": "off",
@@ -380,6 +424,14 @@ class MockMgEngine:
 
     def stop(self) -> None:
         return None
+
+    def set_draft_gear(self, gear: str) -> Dict[str, Any]:
+        g = str(gear or "auto").strip().lower()
+        if g not in ("auto", "off", "k4", "k7"):
+            raise ValueError(f"unsupported draft_gear: {gear!r}")
+        self.draft_gear = g
+        self.info["draft_gear"] = g
+        return {"ok": True, "draft_gear": g}
 
     def ping(self) -> Dict[str, Any]:
         return dict(self.info)
