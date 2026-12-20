@@ -1083,6 +1083,15 @@ if(ARCHI_BUILD_MG)
     target_link_libraries(archi_mg_parity_test PRIVATE archi_sycl archi_warnings Threads::Threads)
     add_test(NAME archi_mg_parity_test COMMAND archi_mg_parity_test)
     set_tests_properties(archi_mg_parity_test PROPERTIES TIMEOUT 180)
+
+    add_executable(archi_mg_cvec_test tests/archi_mg_cvec_test.cpp)
+    target_include_directories(archi_mg_cvec_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_mg
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(archi_mg_cvec_test PRIVATE archi_sycl archi_warnings Threads::Threads)
+    add_test(NAME archi_mg_cvec_test COMMAND archi_mg_cvec_test)
+    set_tests_properties(archi_mg_cvec_test PROPERTIES TIMEOUT 180)
   endif()
 
   if(ARCHI_BUILD_TESTS AND TARGET architec-mg)

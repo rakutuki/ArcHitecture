@@ -36,8 +36,10 @@
 #include "architec_mg/mg_config.hpp"
 #include "architec_mg/mg_gguf_loader.hpp"
 #include "architec_mg/mg_kv_cache.hpp"
+#include "architec_mg/mg_cvec_io.hpp"
 #include "../kernels/mg_quant_kernels.hpp"
 #include "../kernels/mg_attn_ops.hpp"
+#include "../kernels/mg_cvec_kernels.hpp"
 #include "mg_sampler.hpp"
 #include "runtime/eviction_guard_b70.hpp"
 
@@ -138,8 +140,12 @@ public:
             return false;
         }
 
-        // 3. Allocate activation & XMX BF16 scratch buffers
+        // 3. Allocate activation & XMX BF16 scratch buffers + Zero-Regraph CVec control block
         if (!allocate_workspace(err)) {
+            release();
+            return false;
+        }
+        if (!cvec_dev_.init(*q_, hp.num_hidden_layers, hp.hidden_size, err)) {
             release();
             return false;
         }
@@ -167,6 +173,10 @@ public:
                 }
             };
             sfree(d_touch_buf_);
+            sfree(d_tap_buf_);
+            cvec_dev_.release(*q_);
+            cvec_host_ = cvec::MgCvecHostData{};
+            graph_record_count_ = 0u;
             sfree(d_embd_);
             sfree(d_x_);
             sfree(d_norm_);
@@ -429,6 +439,160 @@ public:
     }
 
     bool last_decode_used_graph() const noexcept { return last_decode_used_graph_; }
+    uint32_t graph_record_count() const noexcept { return graph_record_count_; }
+    bool cvec_loaded() const noexcept { return cvec_dev_.is_loaded(); }
+    const std::string& cvec_summary() const noexcept { return cvec_dev_.summary(); }
+    const kernels::MgCvecStepCtrl& cvec_ctrl() const noexcept { return cvec_dev_.host_ctrl(); }
+
+    /// Load Dual-Mode ControlVector GGUF into VRAM WITHOUT re-recording the SYCL Decode Graph.
+    bool load_cvec(const cvec::MgCvecLoadOptions& opts, std::string& err) {
+        if (!loaded_ || !q_) { err = "engine not loaded"; return false; }
+        const auto& hp = model_.config();
+        cvec::MgCvecHostData host;
+        if (!cvec::load_mg_cvec_gguf(opts, hp.num_hidden_layers, hp.hidden_size, host, err)) {
+            return false;
+        }
+        if (!cvec_dev_.upload_directions(*q_, host, err)) {
+            return false;
+        }
+        cvec_host_ = std::move(host);
+        return true;
+    }
+
+    /// Dynamically switch mode/scale/layer-range/target with ZERO SYCL Graph re-captures.
+    bool set_cvec_control(MgCvecMode mode, float scale, uint32_t first_layer, uint32_t last_layer,
+                          cvec::MgCvecApplyTarget target = cvec::MgCvecApplyTarget::BranchWrites) {
+        if (!loaded_ || !q_) return false;
+        return cvec_dev_.set_dynamic_control(*q_, mode, scale, first_layer, last_layer, target);
+    }
+
+    /// Collect ACVT residual taps [n_layers, D] (Post-FFW Sandwich RMSNorm layer-end residual stream)
+    /// for all prompts in an ACVI file, supporting prompt_end, self think_end, and On-Policy Pass-2 (--cvec-tap-with-cvec).
+    bool collect_tap_acvi(const std::string& acvi_path, const std::string& acvt_path,
+                          MgCvecTapKind tap_kind, bool tap_with_cvec,
+                          const std::vector<int32_t>& think_end_tokens,
+                          uint32_t max_rollout, std::string& err) {
+        if (!loaded_ || !q_) { err = "engine not loaded"; return false; }
+        cvec::MgAcviFile acvi;
+        if (!cvec::read_acvi(acvi_path, acvi, err)) return false;
+
+        const auto& hp = model_.config();
+        const uint32_t L = hp.num_hidden_layers;
+        const uint32_t D = hp.hidden_size;
+        const size_t tap_elems = static_cast<size_t>(L) * static_cast<size_t>(D);
+
+        if (!d_tap_buf_) {
+            d_tap_buf_ = sycl::malloc_device<float>(tap_elems, *q_);
+            if (!d_tap_buf_) { err = "collect_tap_acvi: VRAM OOM for d_tap_buf_"; return false; }
+        }
+
+        uint32_t flags = (tap_kind == MgCvecTapKind::ThinkEnd)
+                             ? (cvec::kFlagTapRollout | cvec::kFlagTapThinkEnd)
+                             : cvec::kFlagTapPromptEnd;
+        if (tap_with_cvec) flags |= cvec::kFlagTapSteered;
+
+        cvec::MgAcvtWriter writer;
+        if (!writer.open(acvt_path, static_cast<uint32_t>(acvi.samples.size()), L, D,
+                         acvi.max_probe_tokens, flags, err)) {
+            return false;
+        }
+
+        auto is_think_end = [&](int32_t tok) -> bool {
+            for (int32_t t : think_end_tokens) {
+                if (t == tok) return true;
+            }
+            return false;
+        };
+
+        std::vector<float> logits;
+        std::vector<float> h_tap(tap_elems);
+        std::vector<int32_t> probe_ids(acvi.max_probe_tokens, -1);
+
+        MgSamplingParams sp{};
+        sp.temperature = 0.0f;
+        MgTokenSampler sampler;
+
+        for (size_t si = 0u; si < acvi.samples.size(); ++si) {
+            const auto& toks = acvi.samples[si].tokens;
+            reset_kv();
+            std::fill(probe_ids.begin(), probe_ids.end(), -1);
+
+            if (tap_kind == MgCvecTapKind::ThinkEnd) {
+                // Prefill without tapping, then rollout until think-end token (or max_rollout) and tap there
+                cvec_dev_.set_tap_sink(*q_, nullptr, false, tap_with_cvec);
+                if (!forward_prefill(toks, logits, err)) return false;
+                sampler.reset(sp, hp.vocab_size);
+                for (int32_t t : toks) sampler.observe(t);
+
+                int32_t cur_tok = sampler.sample(logits.data());
+                sampler.observe(cur_tok);
+                bool captured = false;
+                const uint32_t limit = (std::max)(1u, max_rollout);
+                uint32_t probe_pos = 0u;
+
+                for (uint32_t step = 0u; step < limit; ++step) {
+                    const bool hit_end = is_think_end(cur_tok) || hp.is_eos_token(cur_tok);
+                    const bool last_step = (step + 1u == limit);
+                    if (!captured && (hit_end || last_step)) {
+                        cvec_dev_.set_tap_sink(*q_, d_tap_buf_, true, tap_with_cvec);
+                        if (!forward_decode_one(cur_tok, logits, err)) {
+                            cvec_dev_.set_tap_sink(*q_, nullptr, false, false);
+                            return false;
+                        }
+                        q_->memcpy(h_tap.data(), d_tap_buf_, tap_elems * sizeof(float)).wait();
+                        cvec_dev_.set_tap_sink(*q_, nullptr, false, tap_with_cvec);
+                        captured = true;
+                        cur_tok = sampler.sample(logits.data());
+                        sampler.observe(cur_tok);
+                        if (probe_pos < acvi.max_probe_tokens) probe_ids[probe_pos++] = cur_tok;
+                        break;
+                    }
+                    if (!forward_decode_one(cur_tok, logits, err)) return false;
+                    cur_tok = sampler.sample(logits.data());
+                    sampler.observe(cur_tok);
+                }
+
+                // Collect remaining probe tokens (answer prefix right after think-end)
+                while (probe_pos < acvi.max_probe_tokens && !hp.is_eos_token(cur_tok)) {
+                    if (!forward_decode_one(cur_tok, logits, err)) return false;
+                    cur_tok = sampler.sample(logits.data());
+                    sampler.observe(cur_tok);
+                    probe_ids[probe_pos++] = cur_tok;
+                }
+            } else {
+                // Prompt-end tap at the final prompt token
+                cvec_dev_.set_tap_sink(*q_, d_tap_buf_, true, tap_with_cvec);
+                if (!forward_prefill(toks, logits, err)) {
+                    cvec_dev_.set_tap_sink(*q_, nullptr, false, false);
+                    return false;
+                }
+                q_->memcpy(h_tap.data(), d_tap_buf_, tap_elems * sizeof(float)).wait();
+                cvec_dev_.set_tap_sink(*q_, nullptr, false, tap_with_cvec);
+
+                if (acvi.max_probe_tokens > 0u) {
+                    sampler.reset(sp, hp.vocab_size);
+                    for (int32_t t : toks) sampler.observe(t);
+                    int32_t next_tok = sampler.sample(logits.data());
+                    probe_ids[0] = next_tok;
+                    sampler.observe(next_tok);
+                    for (uint32_t p = 1u; p < acvi.max_probe_tokens; ++p) {
+                        if (hp.is_eos_token(next_tok)) break;
+                        if (!forward_decode_one(next_tok, logits, err)) return false;
+                        next_tok = sampler.sample(logits.data());
+                        probe_ids[p] = next_tok;
+                        sampler.observe(next_tok);
+                    }
+                }
+            }
+
+            if (!writer.write_sample(probe_ids.data(), probe_ids.size(), h_tap.data(), h_tap.size(), err)) {
+                cvec_dev_.set_tap_sink(*q_, nullptr, false, false);
+                return false;
+            }
+        }
+        cvec_dev_.set_tap_sink(*q_, nullptr, false, false);
+        return writer.close(err);
+    }
 
     /// Micro-profile every Decode & Prefill operator on the real loaded 30B weights (completes in ~5 seconds).
     bool run_profile_ops(std::string& out_report, std::string& err) {
@@ -664,14 +828,39 @@ public:
 
             kernels::mg_gated_attn_mul_cpu(attn_out.data(), gate.data(), static_cast<size_t>(T) * QD);
             kernels::mg_linear_cpu(L.attn_output.data, L.attn_output.gtype, L.attn_output.row_bytes, attn_out.data(), proj.data(), T, D, QD);
-            kernels::mg_post_rmsnorm_residual_add_cpu(proj.data(), w_pan.data(), x.data(), T, D, hp.post_norm_eps);
+
+            const auto& hc = cvec_dev_.host_ctrl();
+            const bool layer_cvec_on = (hc.mode != 0u && hc.rank > 0u &&
+                                        il >= hc.first_layer && il <= hc.last_layer && il < cvec::kMaxLayers);
+            const MgCvecMode cpu_mode = layer_cvec_on ? static_cast<MgCvecMode>(hc.mode) : MgCvecMode::Off;
+            const auto cpu_target = static_cast<cvec::MgCvecApplyTarget>(hc.apply_target);
+            std::array<const float*, cvec::kMaxRank> cpu_dirs{};
+            std::array<float, cvec::kMaxRank> eff_attn{}, eff_ffn{}, eff_blk{};
+            if (layer_cvec_on && cvec_host_.loaded) {
+                const uint32_t use_r = (std::min)(hc.rank, cvec::kMaxRank);
+                for (uint32_t r = 0u; r < use_r; ++r) {
+                    if (cvec_host_.dirs[r].size() == static_cast<size_t>(hp.num_hidden_layers) * D) {
+                        cpu_dirs[r] = cvec_host_.dirs[r].data() + static_cast<size_t>(il) * D;
+                        eff_attn[r] = hc.s_attn[r][il] * hc.req_scales[r];
+                        eff_ffn[r]  = hc.s_ffn[r][il]  * hc.req_scales[r];
+                        eff_blk[r]  = hc.s_block[r][il] * hc.req_scales[r];
+                    }
+                }
+            }
+            const float cpu_sref = (il < cvec::kMaxLayers) ? hc.sigma_ref[il] : 0.0f;
+
+            cvec::mg_post_rmsnorm_cvec_residual_add_cpu(
+                proj.data(), w_pan.data(), x.data(), T, D, hp.post_norm_eps,
+                cpu_mode, cpu_target, /*is_ffn=*/false, hc.rank, cpu_dirs, eff_attn, eff_blk, cpu_sref);
 
             kernels::mg_rmsnorm_cpu(x.data(), w_fn.data(), norm.data(), T, D, hp.rms_norm_eps);
             kernels::mg_linear_cpu(L.ffn_gate.data, L.ffn_gate.gtype, L.ffn_gate.row_bytes, norm.data(), fg.data(), T, FF, D);
             kernels::mg_linear_cpu(L.ffn_up.data, L.ffn_up.gtype, L.ffn_up.row_bytes, norm.data(), fu.data(), T, FF, D);
             kernels::mg_swiglu_cpu(fg.data(), fu.data(), fh.data(), static_cast<size_t>(T) * FF);
             kernels::mg_linear_cpu(L.ffn_down.data, L.ffn_down.gtype, L.ffn_down.row_bytes, fh.data(), proj.data(), T, D, FF);
-            kernels::mg_post_rmsnorm_residual_add_cpu(proj.data(), w_pfn.data(), x.data(), T, D, hp.post_norm_eps);
+            cvec::mg_post_rmsnorm_cvec_residual_add_cpu(
+                proj.data(), w_pfn.data(), x.data(), T, D, hp.post_norm_eps,
+                cpu_mode, cpu_target, /*is_ffn=*/true, hc.rank, cpu_dirs, eff_ffn, eff_blk, cpu_sref);
         }
 
         std::vector<float> w_on;
@@ -903,7 +1092,7 @@ private:
                 KVB.window_size, KVB.capacity_slots, KVB.is_swa, hp.attn_kq_scale());
         }
 
-        // 5. Gated Attention (`attn_out * sigmoid(gate)`) -> O-Proj -> Post-Attention Sandwich RMSNorm (eps=1e-8) + Residual
+        // 5. Gated Attention (`attn_out * sigmoid(gate)`) -> O-Proj -> Post-Attention Sandwich RMSNorm (eps=1e-8) [+ Optional Branch-Write ProjectOrth] + Residual
         kernels::launch_mg_gated_attn_mul(*q_, d_attn_out_, d_gate_, static_cast<size_t>(T) * QD);
         const kernels::detail_mg_q::MgQ81Block* q81_ao = nullptr;
         if (T == 1u && (QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
@@ -911,9 +1100,10 @@ private:
             q81_ao = d_x_q81_;
         }
         kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_out_, d_proj_, T, D, QD, scratch, bf16_scratch_elems_, false, q81_ao, nullptr, d_x_bf16_);
-        kernels::launch_mg_post_rmsnorm_residual_add(*q_, d_proj_, DL.post_attention_norm, d_x_, T, D, hp.post_norm_eps);
+        kernels::launch_mg_post_rmsnorm_cvec_residual_add(
+            *q_, d_proj_, DL.post_attention_norm, d_x_, cvec_dev_.device_ctrl(), T, D, il, /*is_ffn=*/false, hp.post_norm_eps);
 
-        // 6. Pre-FFN RMSNorm (eps = 1e-5) -> SwiGLU FFN -> Post-FFN Sandwich RMSNorm (eps = 1e-8) + Residual
+        // 6. Pre-FFN RMSNorm (eps = 1e-5) -> SwiGLU FFN -> Post-FFN Sandwich RMSNorm (eps = 1e-8) [+ Optional Dual-Mode CVec & Tap] + Residual
         kernels::launch_mg_rmsnorm(*q_, d_x_, DL.ffn_norm, d_norm_, T, D, hp.rms_norm_eps);
         const kernels::detail_mg_q::MgQ81Block* q81_fn = nullptr;
         const uint16_t* bf16_fn = nullptr;
@@ -937,7 +1127,8 @@ private:
             q81_fh = d_x_q81_;
         }
         kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, T, D, FF, scratch, bf16_scratch_elems_, false, q81_fh, nullptr, d_x_bf16_);
-        kernels::launch_mg_post_rmsnorm_residual_add(*q_, d_proj_, DL.post_ffw_norm, d_x_, T, D, hp.post_norm_eps);
+        kernels::launch_mg_post_rmsnorm_cvec_residual_add(
+            *q_, d_proj_, DL.post_ffw_norm, d_x_, cvec_dev_.device_ctrl(), T, D, il, /*is_ffn=*/true, hp.post_norm_eps);
 
         // Reserved Phase MG-4 DFlash-2 5-layer tap hook (disabled by default -> zero overhead)
         uint32_t tap_slot = 0u;
@@ -986,6 +1177,7 @@ private:
             graph.end_recording(*q_);
             recording = false;
             decode_graph_.emplace(graph.finalize());
+            ++graph_record_count_;
             return true;
         } catch (...) {
             if (recording) {
@@ -1095,6 +1287,12 @@ private:
     float* h_pin_logits_ = nullptr;
     int32_t* h_pin_argmax_ = nullptr;
     uint32_t* h_pin_pos_ = nullptr;
+
+    // Phase MG-2 Dual-Mode CVec & Tap state (Zero-Regraph constant d_ctrl_ binding)
+    cvec::MgCvecHostData cvec_host_{};
+    kernels::MgCvecDeviceState cvec_dev_{};
+    float* d_tap_buf_ = nullptr;
+    uint32_t graph_record_count_ = 0u;
 
     // AD-492 B70 Eviction Guard state
     uint8_t* d_touch_buf_ = nullptr;

@@ -28,7 +28,7 @@
 
 namespace {
 
-inline constexpr const char* kArchitecMgVersion = "architec-mg-1.15.0-mg1";
+inline constexpr const char* kArchitecMgVersion = "architec-mg-1.15.0-mg2";
 
 void print_usage() {
     std::fprintf(stderr,
@@ -38,7 +38,13 @@ void print_usage() {
                  "  --eviction-guard-selftest\n"
                  "  --inspect <model.gguf>\n"
                  "  --bench-decode <model.gguf> [--ctx N] [--prompt-len N] [--gen N] [--prefill-chunk N] [--no-graph] [--json]\n"
-                 "  --generate <model.gguf> --tokens <id,id,...> [--max-tokens N] [--temp F] [--ctx N] [--no-graph]\n");
+                 "  --generate <model.gguf> --tokens <id,id,...> [--max-tokens N] [--temp F] [--ctx N] [--no-graph] [--dump-logits <f32.bin>]\n"
+                 "  --cvec-tap <model.gguf> --cvec-tap-in <in.acvi> --cvec-tap-out <out.acvt>\n"
+                 "      [--cvec-tap-kind <prompt_end|think_end>] [--cvec-tap-with-cvec]\n"
+                 "      [--cvec-tap-think-end-tok <csv>] [--cvec-tap-max-rollout N] [--ctx N]\n"
+                 "  Dual-Mode ControlVector options (usable with --bench-decode / --generate / --cvec-tap):\n"
+                 "      [--cvec <cvec.gguf>] [--cvec-mode <off|additive_rms|project_orth>]\n"
+                 "      [--cvec-target <auto|branch_writes|block_end>] [--cvec-scale F] [--cvec-layers <lo-hi>]\n");
 }
 
 bool parse_csv_tokens(const std::string& arg, std::vector<int32_t>& out) {
@@ -423,6 +429,19 @@ int main(int argc, char** argv) {
     std::string mode;
     std::string model_path;
     std::string tokens_arg;
+    std::string dump_logits_path;
+    std::string cvec_path;
+    std::string cvec_mode_str;
+    std::string cvec_target_str = "auto";
+    std::string cvec_layers_str;
+    float cvec_scale = 1.0f;
+    bool cvec_scale_set = false;
+    std::string tap_in_path;
+    std::string tap_out_path;
+    std::string tap_kind_str = "prompt_end";
+    bool tap_with_cvec = false;
+    std::string tap_think_end_str;
+    uint32_t tap_max_rollout = 96u;
     uint32_t max_ctx = 32768u;
     uint32_t prompt_len = 512u;
     uint32_t gen_tokens = 64u;
@@ -452,8 +471,36 @@ int main(int argc, char** argv) {
         } else if (a == "--generate" && i + 1 < argc) {
             mode = "generate";
             model_path = argv[++i];
+        } else if (a == "--cvec-tap" && i + 1 < argc) {
+            mode = "tap";
+            model_path = argv[++i];
         } else if (a == "--tokens" && i + 1 < argc) {
             tokens_arg = argv[++i];
+        } else if (a == "--dump-logits" && i + 1 < argc) {
+            dump_logits_path = argv[++i];
+        } else if (a == "--cvec" && i + 1 < argc) {
+            cvec_path = argv[++i];
+        } else if (a == "--cvec-mode" && i + 1 < argc) {
+            cvec_mode_str = argv[++i];
+        } else if (a == "--cvec-target" && i + 1 < argc) {
+            cvec_target_str = argv[++i];
+        } else if (a == "--cvec-scale" && i + 1 < argc) {
+            cvec_scale = std::strtof(argv[++i], nullptr);
+            cvec_scale_set = true;
+        } else if (a == "--cvec-layers" && i + 1 < argc) {
+            cvec_layers_str = argv[++i];
+        } else if (a == "--cvec-tap-in" && i + 1 < argc) {
+            tap_in_path = argv[++i];
+        } else if (a == "--cvec-tap-out" && i + 1 < argc) {
+            tap_out_path = argv[++i];
+        } else if (a == "--cvec-tap-kind" && i + 1 < argc) {
+            tap_kind_str = argv[++i];
+        } else if (a == "--cvec-tap-with-cvec") {
+            tap_with_cvec = true;
+        } else if (a == "--cvec-tap-think-end-tok" && i + 1 < argc) {
+            tap_think_end_str = argv[++i];
+        } else if (a == "--cvec-tap-max-rollout" && i + 1 < argc) {
+            tap_max_rollout = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--ctx" && i + 1 < argc) {
             max_ctx = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--prompt-len" && i + 1 < argc) {
@@ -495,7 +542,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (mode == "bench" || mode == "generate") {
+    if (mode == "bench" || mode == "generate" || mode == "tap") {
         archi_mg::MgEngineConfig cfg{};
         cfg.model_path = model_path;
         cfg.max_ctx = max_ctx;
@@ -510,6 +557,77 @@ int main(int argc, char** argv) {
             return 1;
         }
         const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
+
+        // Optional Dual-Mode ControlVector setup (zero re-graph)
+        if (!cvec_path.empty()) {
+            archi_mg::cvec::MgCvecLoadOptions copts{};
+            copts.path = cvec_path;
+            if (!cvec_mode_str.empty()) {
+                copts.has_mode_override = true;
+                if (cvec_mode_str == "off") copts.mode_override = archi_mg::MgCvecMode::Off;
+                else if (cvec_mode_str == "additive_rms" || cvec_mode_str == "add") copts.mode_override = archi_mg::MgCvecMode::AdditiveRms;
+                else if (cvec_mode_str == "project_orth" || cvec_mode_str == "project") copts.mode_override = archi_mg::MgCvecMode::ProjectOrth;
+                else {
+                    std::fprintf(stderr, "[architec-mg] FAIL unknown --cvec-mode: %s\n", cvec_mode_str.c_str());
+                    return 2;
+                }
+            }
+            if (cvec_target_str != "auto") {
+                copts.has_target_override = true;
+                if (cvec_target_str == "branch_writes") copts.target_override = archi_mg::cvec::MgCvecApplyTarget::BranchWrites;
+                else if (cvec_target_str == "block_end") copts.target_override = archi_mg::cvec::MgCvecApplyTarget::BlockEnd;
+                else {
+                    std::fprintf(stderr, "[architec-mg] FAIL unknown --cvec-target: %s\n", cvec_target_str.c_str());
+                    return 2;
+                }
+            }
+            if (!cvec_layers_str.empty()) {
+                const auto dash = cvec_layers_str.find('-');
+                if (dash == std::string::npos) {
+                    std::fprintf(stderr, "[architec-mg] FAIL --cvec-layers expects lo-hi (e.g. 20-42)\n");
+                    return 2;
+                }
+                copts.first_layer = static_cast<uint32_t>(std::strtoul(cvec_layers_str.substr(0, dash).c_str(), nullptr, 10));
+                copts.last_layer = static_cast<uint32_t>(std::strtoul(cvec_layers_str.substr(dash + 1).c_str(), nullptr, 10));
+                copts.has_layer_override = true;
+            }
+            if (!eng.load_cvec(copts, err)) {
+                std::fprintf(stderr, "[architec-mg] FAIL load_cvec: %s\n", err.c_str());
+                return 1;
+            }
+            if (cvec_scale_set) {
+                const auto& hc = eng.cvec_ctrl();
+                eng.set_cvec_control(static_cast<archi_mg::MgCvecMode>(hc.mode), cvec_scale,
+                                     hc.first_layer, hc.last_layer,
+                                     static_cast<archi_mg::cvec::MgCvecApplyTarget>(hc.apply_target));
+            }
+            std::fprintf(stderr, "[architec-mg] cvec loaded: %s scale=%.3f\n",
+                         eng.cvec_summary().c_str(), eng.cvec_ctrl().req_scales[0]);
+        }
+
+        if (mode == "tap") {
+            if (tap_in_path.empty() || tap_out_path.empty()) {
+                std::fprintf(stderr, "[architec-mg] FAIL --cvec-tap requires --cvec-tap-in and --cvec-tap-out\n");
+                return 2;
+            }
+            const auto tkind = (tap_kind_str == "think_end")
+                                   ? archi_mg::MgCvecTapKind::ThinkEnd
+                                   : archi_mg::MgCvecTapKind::PromptEnd;
+            std::vector<int32_t> think_end_toks;
+            if (!tap_think_end_str.empty()) {
+                parse_csv_tokens(tap_think_end_str, think_end_toks);
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!eng.collect_tap_acvi(tap_in_path, tap_out_path, tkind, tap_with_cvec,
+                                      think_end_toks, tap_max_rollout, err)) {
+                std::fprintf(stderr, "[architec-mg] FAIL collect_tap_acvi: %s\n", err.c_str());
+                return 1;
+            }
+            const double tap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("[architec-mg] tap_done kind=%s steered=%s elapsed_ms=%.1f out=%s\n",
+                        tap_kind_str.c_str(), tap_with_cvec ? "true" : "false", tap_ms, tap_out_path.c_str());
+            return 0;
+        }
 
         std::vector<int32_t> prompt;
         if (!tokens_arg.empty()) {
@@ -539,6 +657,15 @@ int main(int argc, char** argv) {
         const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
         const uint64_t v_after_pf = eng.query_free_vram_mib();
         if (v_after_pf > 0u && (vram_min == 0u || v_after_pf < vram_min)) vram_min = v_after_pf;
+
+        if (!dump_logits_path.empty()) {
+            std::ofstream lf(dump_logits_path, std::ios::binary);
+            if (!lf || !lf.write(reinterpret_cast<const char*>(logits.data()),
+                                 static_cast<std::streamsize>(logits.size() * sizeof(float)))) {
+                std::fprintf(stderr, "[architec-mg] FAIL write --dump-logits %s\n", dump_logits_path.c_str());
+                return 1;
+            }
+        }
 
         std::vector<int32_t> generated;
         generated.reserve(gen_tokens + 2u);
@@ -598,13 +725,16 @@ int main(int argc, char** argv) {
         if (emit_json) {
             std::printf(
                 "{\"version\":\"%s\",\"device\":\"%s\",\"load_ms\":%.2f,\"prompt_tokens\":%zu,"
-                "\"prefill_ms\":%.2f,\"prefill_tok_s\":%.2f,\"graph_warmup_ms\":%.2f,"
-                "\"decode_tokens\":%u,\"decode_ms\":%.2f,"
-                "\"decode_tok_s\":%.2f,\"graph_used\":%s,\"eviction_guard\":%s,\"vram_free_min_mib\":%llu,"
+                "\"prefill_ms\":%.2f,\"prefill_tok_s\":%.2f,\"graph_warmup_ms\":%.2f,\"decode_tokens\":%u,\"decode_ms\":%.2f,"
+                "\"decode_tok_s\":%.2f,\"graph_used\":%s,\"graph_records\":%u,\"cvec\":\"%s\",\"cvec_scale\":%.3f,"
+                "\"eviction_guard\":%s,\"vram_free_min_mib\":%llu,"
                 "\"kv_bytes\":%llu,\"weight_vram_bytes\":%llu}\n",
                 kArchitecMgVersion, eng.device_name().c_str(), load_ms, prompt.size(),
                 pf_ms, pf_tps, graph_warmup_ms, dec_steps, dc_ms, dc_tps,
                 eng.last_decode_used_graph() ? "true" : "false",
+                eng.graph_record_count(),
+                eng.cvec_summary().c_str(),
+                eng.cvec_ctrl().req_scales[0],
                 eng.eviction_guard_armed() ? "true" : "false",
                 static_cast<unsigned long long>(vram_min),
                 static_cast<unsigned long long>(eng.kv().total_bytes()),
