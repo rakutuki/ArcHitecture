@@ -589,7 +589,7 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
     info.cvec_loaded = eng.has_cvec() ? 1 : 0;
     info.experts_ram = "ro_map";
     info.igc_workaround = "none";
-    info.engine = "architec-m5-1.14.3";
+    info.engine = "architec-m5-1.14.4";
     std::fputs(format_info(info).c_str(), stdout);
     std::fputs(format_ready((int64_t) cfg.max_ctx).c_str(), stdout);
     std::fflush(stdout);
@@ -1016,7 +1016,7 @@ int main(int argc, char** argv) {
         } else if (a == "--out-json") {
             out_json_path = need(i, "--out-json");
         } else if (a == "--version" || a == "-V") {
-            std::printf("architec-m5-1.14.3 (ArcHitecture-M5 Mistral 5 Nano 95B-A7B MXFP4)\n");
+            std::printf("architec-m5-1.14.4 (ArcHitecture-M5 Mistral 5 Nano 95B-A7B MXFP4)\n");
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::fprintf(stderr,

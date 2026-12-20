@@ -292,7 +292,7 @@ Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5
 | Instant Reply TTFT (`reasoning_effort="none"`) | **`0.26 s`** (skips `<think>`) |
 | 4K Cold Prefill | **`573 tok/s`** |
 | Agent & Reliability Suite | Tool Calling **`8/8`** \| Strict JSON **`6/6`** \| CWE Security **`4/4`** \| Non-CP932 Leakage **`0`** (Language Guard not required) |
-| Vision / Control Vector | Text-only (`images: false`) \| `3072d` × 3-stream Rank-1..4 Control Vector v3 (`L=1..39` across 40 trunk layers, windowed thinking tap + `branch_writes` projection, default `recommended_scale = 1.25`) |
+| Vision / Control Vector | Text-only (`images: false`) \| `3072d` × 3-stream Rank-1..6 Control Vector v4 (`hc_head_read`-weighted + On-Policy steered tap, surgical `B08..B36` `branch_writes` projection, default `recommended_scale = 1.00`: Rank-5 hybrid ensemble reaches 24/24 direct compliance, 8/8 capability anchors, Harmless KL `0.0711` / max `0.1268` [`-72.9%` / `-80.0%` vs v3]) |
 
 ## 8. Runtime Controls & Multimodal Common Performance
 

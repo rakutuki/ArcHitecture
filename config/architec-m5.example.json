@@ -14,6 +14,7 @@
   "default_temperature": 1.0,
   "max_think_frac": 0.75,
   "reasoning_budget_tokens": 0,
+  "m5_behavior_profile": "standard",
   "ready_timeout_s": 900,
   "log": "data/logs/architec-m5.log",
   "args": [
@@ -48,7 +49,7 @@
     "path": "",
     "mode": "project",
     "dir": "per-layer",
-    "layers": [1, 39],
-    "default_scale": 1.25
+    "layers": [8, 36],
+    "default_scale": 1.0
   }
 }
