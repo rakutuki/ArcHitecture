@@ -181,6 +181,9 @@ public:
             sfree(d_ffn_h_);
             sfree(d_logits_);
             sfree(d_pos_);
+            sfree(d_attn_split_m_);
+            sfree(d_attn_split_l_);
+            sfree(d_attn_split_o_);
             sfree(d_bf16_scratch_);
             sfree(h_pin_embd_);
             sfree(h_pin_logits_);
@@ -600,6 +603,9 @@ private:
             d_ffn_h_    = sycl::malloc_device<float>(C * FF, *q_);
             d_logits_   = sycl::malloc_device<float>(hp.vocab_size, *q_);
             d_pos_      = sycl::malloc_device<uint32_t>(1u, *q_);
+            d_attn_split_m_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits, *q_);
+            d_attn_split_l_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits, *q_);
+            d_attn_split_o_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits * hp.head_dim, *q_);
 
             h_pin_embd_   = sycl::malloc_host<float>(D, *q_);
             h_pin_logits_ = sycl::malloc_host<float>(hp.vocab_size, *q_);
@@ -607,7 +613,8 @@ private:
 
             if (!d_embd_ || !d_x_ || !d_norm_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ ||
                 !d_attn_out_ || !d_proj_ || !d_ffn_g_ || !d_ffn_u_ || !d_ffn_h_ ||
-                !d_logits_ || !d_pos_ || !h_pin_embd_ || !h_pin_logits_ || !h_pin_pos_) {
+                !d_logits_ || !d_pos_ || !d_attn_split_m_ || !d_attn_split_l_ || !d_attn_split_o_ ||
+                !h_pin_embd_ || !h_pin_logits_ || !h_pin_pos_) {
                 err = "workspace USM allocation failed";
                 return false;
             }
@@ -655,12 +662,14 @@ private:
             KVB.capacity_slots, KVB.is_swa, hp.layer_has_rope(il),
             hp.rms_norm_eps, hp.rope_theta);
 
-        // 4. Hybrid SDPA (39 Local SWA ring / 13 Global Full)
+        // 4. Hybrid SDPA (39 Local SWA ring / 13 Global Full, GQA 16:1 KV-shared)
         if (T == 1u) {
+            const uint32_t n_splits = KVB.is_swa ? 8u : kAttnMaxSplits;
             kernels::launch_mg_decode_attn_t1(
                 *q_, d_q_, KVB.d_k, KVB.d_v, d_attn_out_,
                 pos_ptr, pos0_imm, hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
-                KVB.window_size, KVB.capacity_slots, KVB.is_swa, hp.attn_kq_scale());
+                KVB.window_size, KVB.capacity_slots, KVB.is_swa, hp.attn_kq_scale(),
+                d_attn_split_m_, d_attn_split_l_, d_attn_split_o_, n_splits);
         } else {
             kernels::launch_mg_prefill_attn(
                 *q_, d_q_, KVB.d_k, KVB.d_v, d_attn_out_,
@@ -814,8 +823,12 @@ private:
     float* d_ffn_g_ = nullptr;
     float* d_ffn_u_ = nullptr;
     float* d_ffn_h_ = nullptr;
+    static constexpr uint32_t kAttnMaxSplits = 32u;
     float* d_logits_ = nullptr;
     uint32_t* d_pos_ = nullptr;
+    float* d_attn_split_m_ = nullptr;
+    float* d_attn_split_l_ = nullptr;
+    float* d_attn_split_o_ = nullptr;
     uint16_t* d_bf16_scratch_ = nullptr;
     size_t bf16_scratch_elems_ = 0u;
 

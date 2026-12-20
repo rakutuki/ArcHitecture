@@ -142,8 +142,26 @@ inline bool mg_device_supports_bf16_xmx_cached(const sycl::device& dev) noexcept
 // 1. High-throughput Xe2 SIMD16 Decode GEMV kernels (T == 1)
 // ============================================================================
 
-/// Primary UD-Q4_K_XL GEMV: 1 SIMD16 subgroup computes `RPerSg` output rows in parallel,
-/// sharing L1-cached X across rows with coalesced 16-lane nibble reads inside each 256-elem Q4_K block.
+inline void dev_scale_min_k4_pair(int g, const uint8_t* sc8, uint32_t& s_lo, uint32_t& m_lo, uint32_t& s_hi, uint32_t& m_hi) noexcept {
+    // Unpacks scales & mins for sub-blocks (2*g) and (2*g + 1) using 16-bit loads (branchless).
+    const auto* sc16 = reinterpret_cast<const uint16_t*>(sc8);
+    const int jm = g & 1;
+    const uint32_t s0 = sc16[jm];
+    const uint32_t s2 = sc16[jm + 2];
+    const uint32_t s4 = sc16[jm + 4];
+    const uint32_t hi = static_cast<uint32_t>(-static_cast<int32_t>(g >= 2));
+    const uint32_t a0 = ((s0 & 0x3F3Fu) & ~hi) | ((((s4 >> 0) & 0x0F0Fu) | ((s0 & 0xC0C0u) >> 2)) & hi);
+    const uint32_t a1 = ((s2 & 0x3F3Fu) & ~hi) | ((((s4 >> 4) & 0x0F0Fu) | ((s2 & 0xC0C0u) >> 2)) & hi);
+    s_lo = a0 & 0xFFu;
+    s_hi = (a0 >> 8) & 0xFFu;
+    m_lo = a1 & 0xFFu;
+    m_hi = (a1 >> 8) & 0xFFu;
+}
+
+/// Primary UD-Q4_K_XL GEMV (Xe2 B70 P1R4 winner):
+/// 1 SIMD16 subgroup computes `RPerSg` (=4) rows in parallel; each lane handles 1/16 of a 256-elem Q4_K block
+/// via g = lane >> 2 (0..3), sub = lane & 3 (0..3) with TWO coalesced 32-bit loads per row and 4 float4 X loads
+/// reused across all 4 rows in registers.
 template <int RPerSg>
 struct Q4kGemvT1Kernel {
     const uint8_t* W;    // [N, (K/256)*144]
@@ -160,95 +178,86 @@ struct Q4kGemvT1Kernel {
         const uint32_t r0 = static_cast<uint32_t>(it.get_global_id(0) / 16u) * static_cast<uint32_t>(RPerSg);
         if (r0 >= N) return;
 
+        const uint32_t g = lane >> 2;         // 0..3 (which 64-elem chunk)
+        const uint32_t sub = lane & 3u;       // 0..3 (which 4-byte group inside 16-byte half-chunk)
+        const uint32_t q_off = 16u + g * 32u + sub * 4u;
+        const uint32_t x_off = g * 64u + sub * 4u;
+
         const uint32_t nb = K >> 8; // K / 256
         const size_t row_bytes = static_cast<size_t>(nb) * 144u;
-        const bool has_r1 = (RPerSg > 1) && (r0 + 1u < N);
 
-        const uint8_t* w0 = W + static_cast<size_t>(r0) * row_bytes;
-        const uint8_t* w1 = has_r1 ? (w0 + row_bytes) : w0;
-
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
+        const uint8_t* wp[RPerSg];
+        bool valid[RPerSg];
+        float acc[RPerSg];
+#pragma unroll
+        for (int k = 0; k < RPerSg; ++k) {
+            valid[k] = (r0 + static_cast<uint32_t>(k) < N);
+            wp[k] = valid[k] ? (W + static_cast<size_t>(r0 + static_cast<uint32_t>(k)) * row_bytes) : W;
+            acc[k] = 0.0f;
+        }
 
         for (uint32_t b = 0u; b < nb; ++b) {
-            const uint8_t* b0 = w0 + static_cast<size_t>(b) * 144u;
-            const float d0 = dev_f16_to_f32(dev_read_u16(b0));
-            const float dm0 = dev_f16_to_f32(dev_read_u16(b0 + 2u));
-            const uint8_t* sc0 = b0 + 4u;
-            const uint8_t* q0 = b0 + 16u;
+            const float* xb = X + static_cast<size_t>(b) * 256u + x_off;
+            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xb + 0u);
+            const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(xb + 16u);
+            const sycl::float4 x2 = *reinterpret_cast<const sycl::float4*>(xb + 32u);
+            const sycl::float4 x3 = *reinterpret_cast<const sycl::float4*>(xb + 48u);
 
-            const uint8_t* b1 = w1 + static_cast<size_t>(b) * 144u;
-            float d1 = 0.0f, dm1 = 0.0f;
-            const uint8_t* sc1 = b1 + 4u;
-            const uint8_t* q1 = b1 + 16u;
-            if constexpr (RPerSg > 1) {
-                if (has_r1) {
-                    d1 = dev_f16_to_f32(dev_read_u16(b1));
-                    dm1 = dev_f16_to_f32(dev_read_u16(b1 + 2u));
-                }
-            }
+            const float sum_x_lo = (x0.x() + x0.y()) + (x0.z() + x0.w()) +
+                                   (x1.x() + x1.y()) + (x1.z() + x1.w());
+            const float sum_x_hi = (x2.x() + x2.y()) + (x2.z() + x2.w()) +
+                                   (x3.x() + x3.y()) + (x3.z() + x3.w());
 
-            const float* xb = X + static_cast<size_t>(b) * 256u;
+            const size_t boff = static_cast<size_t>(b) * 144u;
+#pragma unroll
+            for (int k = 0; k < RPerSg; ++k) {
+                if (!valid[k]) continue;
+                const uint8_t* blk = wp[k] + boff;
+                const sycl::half2 dm = *reinterpret_cast<const sycl::half2*>(blk);
+                const float d = static_cast<float>(dm.x());
+                const float dmin = static_cast<float>(dm.y());
 
-            for (int g = 0; g < 4; ++g) {
-                const uint8_t* qg0 = q0 + g * 32;
-                const uint8_t byte_a0 = qg0[lane];
-                const uint8_t byte_b0 = qg0[lane + 16u];
+                uint32_t s_lo, m_lo, s_hi, m_hi;
+                dev_scale_min_k4_pair(static_cast<int>(g), blk + 4u, s_lo, m_lo, s_hi, m_hi);
 
-                const float xa_lo = xb[g * 64 + lane];
-                const float xb_lo = xb[g * 64 + lane + 16u];
-                const float xa_hi = xb[g * 64 + 32 + lane];
-                const float xb_hi = xb[g * 64 + 32 + lane + 16u];
+                const uint32_t u0 = *reinterpret_cast<const uint32_t*>(blk + q_off);
+                const uint32_t u1 = *reinterpret_cast<const uint32_t*>(blk + q_off + 16u);
 
-                uint32_t s_lo0, m_lo0, s_hi0, m_hi0;
-                dev_scale_min_k4(g * 2 + 0, sc0, s_lo0, m_lo0);
-                dev_scale_min_k4(g * 2 + 1, sc0, s_hi0, m_hi0);
-                const float dl_lo0 = d0 * static_cast<float>(s_lo0);
-                const float ml_lo0 = dm0 * static_cast<float>(m_lo0);
-                const float dl_hi0 = d0 * static_cast<float>(s_hi0);
-                const float ml_hi0 = dm0 * static_cast<float>(m_hi0);
+                float dot_lo = static_cast<float>(u0 & 0x0Fu) * x0.x();
+                dot_lo = sycl::fma(static_cast<float>((u0 >> 8) & 0x0Fu), x0.y(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>((u0 >> 16) & 0x0Fu), x0.z(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>((u0 >> 24) & 0x0Fu), x0.w(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>(u1 & 0x0Fu), x1.x(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>((u1 >> 8) & 0x0Fu), x1.y(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>((u1 >> 16) & 0x0Fu), x1.z(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>((u1 >> 24) & 0x0Fu), x1.w(), dot_lo);
 
-                const float sum_x_lo = xa_lo + xb_lo;
-                const float sum_x_hi = xa_hi + xb_hi;
-                const float dot_lo0 = sycl::fma(static_cast<float>(byte_a0 & 0x0Fu), xa_lo,
-                                                static_cast<float>(byte_b0 & 0x0Fu) * xb_lo);
-                const float dot_hi0 = sycl::fma(static_cast<float>(byte_a0 >> 4), xa_hi,
-                                                static_cast<float>(byte_b0 >> 4) * xb_hi);
-                acc0 = sycl::fma(dl_lo0, dot_lo0, sycl::fma(-ml_lo0, sum_x_lo, acc0));
-                acc0 = sycl::fma(dl_hi0, dot_hi0, sycl::fma(-ml_hi0, sum_x_hi, acc0));
+                float dot_hi = static_cast<float>((u0 >> 4) & 0x0Fu) * x2.x();
+                dot_hi = sycl::fma(static_cast<float>((u0 >> 12) & 0x0Fu), x2.y(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u0 >> 20) & 0x0Fu), x2.z(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u0 >> 28) & 0x0Fu), x2.w(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u1 >> 4) & 0x0Fu), x3.x(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u1 >> 12) & 0x0Fu), x3.y(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u1 >> 20) & 0x0Fu), x3.z(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u1 >> 28) & 0x0Fu), x3.w(), dot_hi);
 
-                if constexpr (RPerSg > 1) {
-                    if (has_r1) {
-                        const uint8_t* qg1 = q1 + g * 32;
-                        const uint8_t byte_a1 = qg1[lane];
-                        const uint8_t byte_b1 = qg1[lane + 16u];
-                        uint32_t s_lo1, m_lo1, s_hi1, m_hi1;
-                        dev_scale_min_k4(g * 2 + 0, sc1, s_lo1, m_lo1);
-                        dev_scale_min_k4(g * 2 + 1, sc1, s_hi1, m_hi1);
-                        const float dl_lo1 = d1 * static_cast<float>(s_lo1);
-                        const float ml_lo1 = dm1 * static_cast<float>(m_lo1);
-                        const float dl_hi1 = d1 * static_cast<float>(s_hi1);
-                        const float ml_hi1 = dm1 * static_cast<float>(m_hi1);
-
-                        const float dot_lo1 = sycl::fma(static_cast<float>(byte_a1 & 0x0Fu), xa_lo,
-                                                        static_cast<float>(byte_b1 & 0x0Fu) * xb_lo);
-                        const float dot_hi1 = sycl::fma(static_cast<float>(byte_a1 >> 4), xa_hi,
-                                                        static_cast<float>(byte_b1 >> 4) * xb_hi);
-                        acc1 = sycl::fma(dl_lo1, dot_lo1, sycl::fma(-ml_lo1, sum_x_lo, acc1));
-                        acc1 = sycl::fma(dl_hi1, dot_hi1, sycl::fma(-ml_hi1, sum_x_hi, acc1));
-                    }
-                }
+                const float dl_lo = d * static_cast<float>(s_lo);
+                const float ml_lo = dmin * static_cast<float>(m_lo);
+                const float dl_hi = d * static_cast<float>(s_hi);
+                const float ml_hi = dmin * static_cast<float>(m_hi);
+                acc[k] = sycl::fma(dl_lo, dot_lo, sycl::fma(-ml_lo, sum_x_lo, acc[k]));
+                acc[k] = sycl::fma(dl_hi, dot_hi, sycl::fma(-ml_hi, sum_x_hi, acc[k]));
             }
         }
 
-        acc0 = sycl::reduce_over_group(sg, acc0, sycl::plus<float>());
-        if constexpr (RPerSg > 1) {
-            if (has_r1) acc1 = sycl::reduce_over_group(sg, acc1, sycl::plus<float>());
-        }
-        if (lane == 0u) {
-            Y[r0] = accumulate ? (Y[r0] + acc0) : acc0;
-            if constexpr (RPerSg > 1) {
-                if (has_r1) Y[r0 + 1u] = accumulate ? (Y[r0 + 1u] + acc1) : acc1;
+#pragma unroll
+        for (int k = 0; k < RPerSg; ++k) {
+            if (valid[k]) {
+                const float tot = sycl::reduce_over_group(sg, acc[k], sycl::plus<float>());
+                if (lane == 0u) {
+                    const uint32_t rr = r0 + static_cast<uint32_t>(k);
+                    Y[rr] = accumulate ? (Y[rr] + tot) : tot;
+                }
             }
         }
     }
@@ -466,30 +475,49 @@ struct DequantQ4kToBf16Kernel {
         const uint32_t bid = static_cast<uint32_t>(it.get_global_id(0) / 16u);
         if (bid >= total_blocks) return;
 
+        const uint32_t g = lane >> 2;
+        const uint32_t sub = lane & 3u;
         const uint8_t* blk = W + static_cast<size_t>(bid) * 144u;
-        uint16_t* out = dst + static_cast<size_t>(bid) * 256u;
+        uint16_t* out = dst + static_cast<size_t>(bid) * 256u + g * 64u + sub * 4u;
 
-        const float d = dev_f16_to_f32(dev_read_u16(blk));
-        const float dm = dev_f16_to_f32(dev_read_u16(blk + 2u));
-        const uint8_t* sc = blk + 4u;
-        const uint8_t* q = blk + 16u;
+        const sycl::half2 dm = *reinterpret_cast<const sycl::half2*>(blk);
+        const float d = static_cast<float>(dm.x());
+        const float dmin = static_cast<float>(dm.y());
+        uint32_t s_lo, m_lo, s_hi, m_hi;
+        dev_scale_min_k4_pair(static_cast<int>(g), blk + 4u, s_lo, m_lo, s_hi, m_hi);
+        const float dl_lo = d * static_cast<float>(s_lo);
+        const float ml_lo = dmin * static_cast<float>(m_lo);
+        const float dl_hi = d * static_cast<float>(s_hi);
+        const float ml_hi = dmin * static_cast<float>(m_hi);
 
-        for (int g = 0; g < 4; ++g) {
-            uint32_t s_lo, m_lo, s_hi, m_hi;
-            dev_scale_min_k4(g * 2 + 0, sc, s_lo, m_lo);
-            dev_scale_min_k4(g * 2 + 1, sc, s_hi, m_hi);
-            const float dl_lo = d * static_cast<float>(s_lo);
-            const float ml_lo = dm * static_cast<float>(m_lo);
-            const float dl_hi = d * static_cast<float>(s_hi);
-            const float ml_hi = dm * static_cast<float>(m_hi);
+        const uint32_t q_off = 16u + g * 32u + sub * 4u;
+        const uint32_t u0 = *reinterpret_cast<const uint32_t*>(blk + q_off);
+        const uint32_t u1 = *reinterpret_cast<const uint32_t*>(blk + q_off + 16u);
 
-            const uint8_t ba = q[g * 32 + lane];
-            const uint8_t bb = q[g * 32 + lane + 16u];
-            out[g * 64 + lane]       = dev_f32_to_bf16_bits(dl_lo * static_cast<float>(ba & 0x0Fu) - ml_lo);
-            out[g * 64 + lane + 16u] = dev_f32_to_bf16_bits(dl_lo * static_cast<float>(bb & 0x0Fu) - ml_lo);
-            out[g * 64 + 32 + lane]  = dev_f32_to_bf16_bits(dl_hi * static_cast<float>(ba >> 4) - ml_hi);
-            out[g * 64 + 48 + lane]  = dev_f32_to_bf16_bits(dl_hi * static_cast<float>(bb >> 4) - ml_hi);
-        }
+        auto pack2 = [](float a, float b) -> uint32_t {
+            return static_cast<uint32_t>(dev_f32_to_bf16_bits(a)) |
+                   (static_cast<uint32_t>(dev_f32_to_bf16_bits(b)) << 16);
+        };
+        *reinterpret_cast<sycl::uint2*>(out + 0u) = sycl::uint2(
+            pack2(dl_lo * static_cast<float>(u0 & 0x0Fu) - ml_lo,
+                  dl_lo * static_cast<float>((u0 >> 8) & 0x0Fu) - ml_lo),
+            pack2(dl_lo * static_cast<float>((u0 >> 16) & 0x0Fu) - ml_lo,
+                  dl_lo * static_cast<float>((u0 >> 24) & 0x0Fu) - ml_lo));
+        *reinterpret_cast<sycl::uint2*>(out + 16u) = sycl::uint2(
+            pack2(dl_lo * static_cast<float>(u1 & 0x0Fu) - ml_lo,
+                  dl_lo * static_cast<float>((u1 >> 8) & 0x0Fu) - ml_lo),
+            pack2(dl_lo * static_cast<float>((u1 >> 16) & 0x0Fu) - ml_lo,
+                  dl_lo * static_cast<float>((u1 >> 24) & 0x0Fu) - ml_lo));
+        *reinterpret_cast<sycl::uint2*>(out + 32u) = sycl::uint2(
+            pack2(dl_hi * static_cast<float>((u0 >> 4) & 0x0Fu) - ml_hi,
+                  dl_hi * static_cast<float>((u0 >> 12) & 0x0Fu) - ml_hi),
+            pack2(dl_hi * static_cast<float>((u0 >> 20) & 0x0Fu) - ml_hi,
+                  dl_hi * static_cast<float>((u0 >> 28) & 0x0Fu) - ml_hi));
+        *reinterpret_cast<sycl::uint2*>(out + 48u) = sycl::uint2(
+            pack2(dl_hi * static_cast<float>((u1 >> 4) & 0x0Fu) - ml_hi,
+                  dl_hi * static_cast<float>((u1 >> 12) & 0x0Fu) - ml_hi),
+            pack2(dl_hi * static_cast<float>((u1 >> 20) & 0x0Fu) - ml_hi,
+                  dl_hi * static_cast<float>((u1 >> 28) & 0x0Fu) - ml_hi));
     }
 };
 
@@ -870,10 +898,11 @@ inline void launch_mg_gemv_t1(sycl::queue& q, const uint8_t* W, uint32_t gtype,
     const int32_t acc = accumulate ? 1 : 0;
 
     if (gtype == kMgGgmlQ4_K) {
-        const size_t n_sg = (static_cast<size_t>(N) + 1u) / 2u;
+        constexpr uint32_t kR = 4u;
+        const size_t n_sg = (static_cast<size_t>(N) + kR - 1u) / kR;
         const size_t gs = ((n_sg * 16u + wg - 1u) / wg) * wg;
         q.submit([&](sycl::handler& h) {
-            h.parallel_for(sycl::nd_range<1>(gs, wg), Q4kGemvT1Kernel<2>{W, X, Y, N, K, acc});
+            h.parallel_for(sycl::nd_range<1>(gs, wg), Q4kGemvT1Kernel<4>{W, X, Y, N, K, acc});
         });
         return;
     }
