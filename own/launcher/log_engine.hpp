@@ -341,7 +341,22 @@ inline bool parse_build_progress(std::string_view utf8_line, int& cur_out, int& 
 
 namespace calib_detail {
 
-enum class Kind { None, Tap, Analysis, Phase1, Phase2, Rank2, SelfCheck, Done };
+enum class Kind {
+    None,
+    Tap,
+    Analysis,
+    Phase1,
+    Phase2,
+    Pass1,
+    Pass2,
+    Rank2,
+    PerBlockV4,
+    CrossSvd,
+    ScreenStart,
+    ScreenStep,
+    SelfCheck,
+    Done,
+};
 
 struct Parsed {
     Kind kind = Kind::None;
@@ -386,10 +401,27 @@ inline bool classify(std::string_view utf8_line, Parsed& out) {
             out.stage = "done";
             return true;
         }
+        if (low.find("calibrating per-block") != std::string::npos ||
+            low.find("per-block hybrid qr") != std::string::npos) {
+            out.kind = Kind::PerBlockV4;
+            out.stage = "per_block_v4";
+            return true;
+        }
+        if (low.find("calibrating cross-layer") != std::string::npos ||
+            low.find("cross-layer shared-subspace") != std::string::npos) {
+            out.kind = Kind::CrossSvd;
+            out.stage = "cross_layer_svd";
+            return true;
+        }
         if (low.find("calibrating rank-2") != std::string::npos ||
             low.find("rank-2 subspace") != std::string::npos) {
             out.kind = Kind::Rank2;
             out.stage = "rank2_subspace";
+            return true;
+        }
+        if (low.find("screening ") != std::string::npos || low.find("screening\t") != std::string::npos) {
+            out.kind = Kind::ScreenStart;
+            out.stage = "screen";
             return true;
         }
         if (low.find("self-check") != std::string::npos || low.find("smoke") != std::string::npos) {
@@ -406,9 +438,25 @@ inline bool classify(std::string_view utf8_line, Parsed& out) {
     if (rb == std::string_view::npos || rb <= i) return false;
     std::string_view body = rest.substr(i, rb - i);
     while (!body.empty() && body.back() == ' ') body.remove_suffix(1);
-    if (to_lower_ascii(body) == "done") {
+    const std::string body_low = to_lower_ascii(body);
+    if (body_low == "done") {
         out.kind = Kind::Done;
         out.stage = "done";
+        return true;
+    }
+    if (body_low == "pass-1") {
+        out.kind = Kind::Pass1;
+        out.stage = "pass1_basis";
+        return true;
+    }
+    if (body_low == "pass-2") {
+        out.kind = Kind::Pass2;
+        out.stage = "pass2_on_policy";
+        return true;
+    }
+    if (body_low == "screen") {
+        out.kind = Kind::ScreenStart;
+        out.stage = "screen";
         return true;
     }
     std::string stage = "tap";
@@ -424,7 +472,13 @@ inline bool classify(std::string_view utf8_line, Parsed& out) {
     if (!parse_nonneg(frac.substr(0, sl), cur) || !parse_nonneg(frac.substr(sl + 1), tot) || tot <= 0 || cur > tot) {
         return false;
     }
-    out.kind = (stage == "tap") ? Kind::Tap : Kind::Analysis;
+    if (stage == "tap") {
+        out.kind = Kind::Tap;
+    } else if (to_lower_ascii(stage) == "screen") {
+        out.kind = Kind::ScreenStep;
+    } else {
+        out.kind = Kind::Analysis;
+    }
     out.stage = stage;
     out.cur = cur;
     out.tot = tot;
@@ -434,13 +488,17 @@ inline bool classify(std::string_view utf8_line, Parsed& out) {
 }  // namespace calib_detail
 
 // Parse tools/calibrate_cvec.py progress lines (single-phase mapping):
-//   "[calib 12/42] ..."               -> tap phase (0..75%)
+//   "[calib 12/42] ..."                          -> tap phase (0..75%)
 //   "[calib anchor 8/40]" / "[calib over_refusal 16/40]" -> analysis phase (75..92%)
-//   "[calib phase 1/2] ..."           -> 2%   (stage "phase1_direct")
-//   "[calib phase 2/2] ..."           -> 40%  (stage "phase2_thinking")
-//   "[calib] Calibrating Rank-2 Subspace..." -> 78% (stage "rank2_subspace")
-//   "[calib] self-check ..."          -> 94%
-//   "[calib] done: ..." / "[calib done] OK ..." -> 100%
+//   "[calib phase 1/2] ..."                      -> 2%   (stage "phase1_direct")
+//   "[calib phase 2/2] ..."                      -> 40%  (stage "phase2_thinking")
+//   "[calib pass-1] ..."                         -> 77%  (stage "pass1_basis")
+//   "[calib] Calibrating Rank-2 Subspace..."     -> 78%  (stage "rank2_subspace")
+//   "[calib pass-2] ..."                         -> 80%  (stage "pass2_on_policy")
+//   "[calib] Calibrating Per-Block Hybrid QR v4" -> 89%  (stage "per_block_v4")
+//   "[calib] Screening ..." / "[calib screen k/N]" -> 92..94% (stage "screen")
+//   "[calib] self-check ..."                     -> 94%
+//   "[calib] done: ..." / "[calib done] OK ..."  -> 100%
 inline bool parse_cvec_calib_progress(std::string_view utf8_line,
                                       int& pct_out,
                                       std::string* stage_out = nullptr) {
@@ -450,7 +508,15 @@ inline bool parse_cvec_calib_progress(std::string_view utf8_line,
     switch (ps.kind) {
         case Kind::Phase1: pct_out = 2; break;
         case Kind::Phase2: pct_out = 40; break;
+        case Kind::Pass1: pct_out = 77; break;
         case Kind::Rank2: pct_out = 78; break;
+        case Kind::Pass2: pct_out = 80; break;
+        case Kind::PerBlockV4: pct_out = 89; break;
+        case Kind::CrossSvd: pct_out = 89; break;
+        case Kind::ScreenStart: pct_out = 92; break;
+        case Kind::ScreenStep:
+            pct_out = std::clamp(92 + static_cast<int>((ps.cur * 2LL) / ps.tot), 92, 94);
+            break;
         case Kind::SelfCheck: pct_out = 94; break;
         case Kind::Done: pct_out = 100; break;
         case Kind::Tap:
@@ -465,8 +531,15 @@ inline bool parse_cvec_calib_progress(std::string_view utf8_line,
     return true;
 }
 
-// Phase-aware variant for the two-phase (Direct Mode / Thinking Mode) calibration run.
-// phase_io: 0 = unknown / single mode, 1 = Direct Mode tap, 2 = Thinking Mode tap (in/out).
+// Phase-aware variant for Dual-Mode (Direct / Thinking) and 2-Pass On-Policy v4 calibration runs.
+// phase_io:
+//   0 = unknown / single mode
+//   1 = Phase 1/2 Direct Mode tap (2..38%)
+//   2 = Phase 2/2 Thinking Mode tap (40..76%)
+//   3 = Pass-1 provisional basis (77..79%)
+//   4 = Pass-2 On-Policy Steered Thinking tap (80..88%)
+//   5 = Final Per-Block Hybrid QR v4 / Cross-Layer SVD calibration (89..92%)
+//   6 = branch_writes Screening (93..96%; subsequent Self-check maps to 97%)
 // label_out receives a short human-readable status string.
 inline bool parse_cvec_calib_progress_dual(std::string_view utf8_line,
                                            int& phase_io,
@@ -489,6 +562,16 @@ inline bool parse_cvec_calib_progress_dual(std::string_view utf8_line,
             pct = 40;
             label = "Phase 2/2: Thinking Mode Tap...";
             break;
+        case Kind::Pass1:
+            phase_io = 3;
+            pct = 77;
+            label = "Pass-1: Building provisional basis...";
+            break;
+        case Kind::Pass2:
+            phase_io = 4;
+            pct = 80;
+            label = "Pass-2: On-Policy Steered Tap...";
+            break;
         case Kind::Tap:
             if (phase_io == 1) {
                 pct = 2 + static_cast<int>((ps.cur * 36LL) / ps.tot);
@@ -496,6 +579,9 @@ inline bool parse_cvec_calib_progress_dual(std::string_view utf8_line,
             } else if (phase_io == 2) {
                 pct = 40 + static_cast<int>((ps.cur * 36LL) / ps.tot);
                 label = "Phase 2/2: Thinking Mode Tap...";
+            } else if (phase_io == 4) {
+                pct = 80 + static_cast<int>((ps.cur * 8LL) / ps.tot);
+                label = "Pass-2: On-Policy Steered Tap...";
             } else {
                 pct = static_cast<int>((ps.cur * 75LL) / ps.tot);
                 label = "Tap...";
@@ -505,12 +591,40 @@ inline bool parse_cvec_calib_progress_dual(std::string_view utf8_line,
             pct = 78;
             label = "Calibrating Rank-2 Subspace...";
             break;
+        case Kind::PerBlockV4:
+            phase_io = 5;
+            pct = 89;
+            label = "Calibrating Per-Block Hybrid QR v4...";
+            break;
+        case Kind::CrossSvd:
+            phase_io = 5;
+            pct = 89;
+            label = "Calibrating Cross-Layer SVD...";
+            break;
         case Kind::Analysis:
-            pct = 78 + static_cast<int>((ps.cur * 14LL) / ps.tot);
-            label = (phase_io > 0) ? "Calibrating Rank-2 Subspace..." : "Calibrating...";
+            if (phase_io == 3) {
+                pct = 77 + static_cast<int>((ps.cur * 2LL) / ps.tot);
+                label = "Pass-1: Building provisional basis...";
+            } else if (phase_io == 5) {
+                pct = 89 + static_cast<int>((ps.cur * 3LL) / ps.tot);
+                label = "Calibrating Per-Block Hybrid QR v4...";
+            } else {
+                pct = 78 + static_cast<int>((ps.cur * 14LL) / ps.tot);
+                label = (phase_io > 0) ? "Calibrating Rank-2 Subspace..." : "Calibrating...";
+            }
+            break;
+        case Kind::ScreenStart:
+            phase_io = 6;
+            pct = 93;
+            label = "Screening branch_writes profiles...";
+            break;
+        case Kind::ScreenStep:
+            phase_io = 6;
+            pct = 93 + static_cast<int>((ps.cur * 3LL) / ps.tot);
+            label = "Screening branch_writes profiles...";
             break;
         case Kind::SelfCheck:
-            pct = 94;
+            pct = (phase_io >= 6) ? 97 : 94;
             label = "Self-check...";
             break;
         case Kind::Done:

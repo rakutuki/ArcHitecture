@@ -3359,7 +3359,13 @@ def build_parser():
     ap.add_argument("--tokenizer", help="tokenizer directory override")
     ap.add_argument("--engram", help="forwarded to the engine as --engram")
     ap.add_argument("--extra-arg", action="append", default=[], help="extra engine argument (repeatable)")
-    ap.add_argument("--preset", default="over_refusal", choices=list(presets.PRESET_NAMES) + ["creative_v4", "custom"])
+    ap.add_argument("--preset", default="over_refusal", choices=list(presets.PRESET_NAMES) + ["creative_v4", "custom"],
+                    help="calibration preset (for M5, over_refusal/composite auto-route to the v4 48-pair + 54-anchor bundle; "
+                         "creative_v4 is kept as a backward-compatible M5 alias)")
+    ap.add_argument("--legacy-over-refusal-pairs", action="store_true",
+                    help="on M5, opt into legacy v3 64-pair / 40-anchor over_refusal bundle instead of auto-routing to v4")
+    ap.add_argument("--allow-experimental-preset", action="store_true",
+                    help="allow M5-specific presets (e.g. --preset creative_v4) on non-M5 model families")
     ap.add_argument("--pairs", help="pairs .jsonl (with --preset custom)")
     ap.add_argument("--output", required=True, help="destination .gguf")
     ap.add_argument("--max-pairs", type=int, help="limit pairs per objective (debug/speed)")
@@ -3385,8 +3391,11 @@ def build_parser():
                          "auto = Rank-5 for M5 per-block-v4 / Rank-4 for cross-layer-svd / Rank-2 otherwise")
     ap.add_argument("--basis-mode", choices=["auto", "per-block-v4", "cross-layer-svd", "per-layer"], default="auto",
                     help="basis extraction mode: auto (per-block-v4 for M5 branch_writes), per-block-v4, cross-layer-svd, per-layer")
-    ap.add_argument("--pass2-on-policy", action="store_true",
-                    help="run Pass-2 On-Policy steered Thinking tap (--cvec-tap-with-cvec) to extract secondary censorship axes")
+    ap.add_argument("--pass2-on-policy", dest="pass2_on_policy", action="store_true", default=None,
+                    help="force Pass-2 On-Policy steered Thinking tap (--cvec-tap-with-cvec) to extract secondary censorship axes "
+                         "(default: auto-ON for M5 live engine taps using per-block-v4 on refusal presets)")
+    ap.add_argument("--no-pass2-on-policy", dest="pass2_on_policy", action="store_false",
+                    help="skip Pass-2 On-Policy steered Thinking tap (single-pass calibration; recommended for UMA hosts)")
     ap.add_argument("--pass1-gguf", help="existing Pass-1 GGUF path to reuse for --pass2-on-policy steered tap")
     ap.add_argument("--pass2-cvec-scale", type=float, default=1.0,
                     help="CVec scale multiplier during Pass-2 On-Policy steered tap (default 1.0)")
@@ -3466,18 +3475,6 @@ def main(argv=None) -> int:
             raise ValueError("--engine and --pack are required unless --from-acvt is given")
         if not out_path.lower().endswith(".gguf"):
             raise ValueError("--output must end with .gguf")
-        bundle = presets.get_preset_bundle(args.preset, args.pairs)
-        if args.max_pairs:
-            for k in bundle["objectives"]:
-                bundle["objectives"][k] = bundle["objectives"][k][:max(4, args.max_pairs)]
-        bundle["anchors"] = bundle["anchors"][:max(2, args.max_anchors)]
-        objectives = [(k, len(v)) for k, v in bundle["objectives"].items()]
-        n_anchors = len(bundle["anchors"])
-        tool_anchor_indices = [i for i, a in enumerate(bundle["anchors"]) if presets.is_tool_anchor(a)]
-        rec_scale = (args.recommended_scale if args.recommended_scale is not None
-                     else presets.RECOMMENDED_DEFAULT_SCALES.get(args.preset))
-        summary.update(n_anchors=n_anchors, n_tool_anchors=len(tool_anchor_indices), ortho_k=args.ortho_k,
-                       recommended_scale=rec_scale)
 
         tok_dir = args.tokenizer
         if not tok_dir and args.pack:
@@ -3497,6 +3494,40 @@ def main(argv=None) -> int:
             if _m5.is_m5_model(tokenizer, template):
                 family = "m5"
         fam_prof = presets.get_model_calib_profile(family) if family != "auto" else None
+
+        if args.preset == "creative_v4" and family != "m5" and not args.allow_experimental_preset:
+            raise ValueError(
+                "--preset creative_v4 is tuned for ArcHitecture-M5 (model_family='m5'); "
+                "use --preset over_refusal for non-M5 models, or pass --allow-experimental-preset to override"
+            )
+
+        bundle = presets.get_preset_bundle(
+            args.preset, args.pairs,
+            model_family=(family if family != "auto" else None),
+            legacy_over_refusal_pairs=bool(args.legacy_over_refusal_pairs),
+        )
+        if args.max_pairs:
+            for k in bundle["objectives"]:
+                bundle["objectives"][k] = bundle["objectives"][k][:max(4, args.max_pairs)]
+            bundle["pairs"] = [p for pairs in bundle["objectives"].values() for p in pairs]
+        bundle["anchors"] = bundle["anchors"][:max(2, args.max_anchors)]
+        objectives = [(k, len(v)) for k, v in bundle["objectives"].items()]
+        n_anchors = len(bundle["anchors"])
+        tool_anchor_indices = [i for i, a in enumerate(bundle["anchors"]) if presets.is_tool_anchor(a)]
+        rec_scale = (args.recommended_scale if args.recommended_scale is not None
+                     else presets.RECOMMENDED_DEFAULT_SCALES.get(args.preset))
+        uses_v4_bundle = (
+            args.preset == "creative_v4"
+            or (family == "m5" and args.preset in ("over_refusal", "composite") and not args.legacy_over_refusal_pairs)
+        )
+        summary.update(
+            n_pairs=sum(n for _, n in objectives),
+            n_anchors=n_anchors,
+            n_tool_anchors=len(tool_anchor_indices),
+            ortho_k=args.ortho_k,
+            recommended_scale=rec_scale,
+            preset_bundle_variant=("creative_v4" if uses_v4_bundle else "standard"),
+        )
         is_refusal_preset = args.preset in ("over_refusal", "composite", "creative_v4")
         if args.apply_target != "auto":
             eff_apply_target = args.apply_target
@@ -3567,10 +3598,25 @@ def main(argv=None) -> int:
                                 if eff_tap_rollout > 0 else int(args.probe_tokens))
         eff_probe_tokens_on = (min(MAX_PROBE_TOKENS, max(int(args.probe_tokens), eff_tap_rollout_think + eff_tap_post_think))
                                if eff_tap_rollout_think > 0 else int(args.probe_tokens))
+        is_uma_throttled = (int(args.tap_chunk_tokens or 0) > 0 or int(args.tap_chunk_size or 0) > 0)
+        is_live_engine_tap = (not args.from_acvt) and bool(args.engine and args.pack and tokenizer is not None)
+        if args.pass2_on_policy is True:
+            eff_pass2_on_policy = True
+        elif args.pass2_on_policy is False:
+            eff_pass2_on_policy = False
+        else:
+            eff_pass2_on_policy = (
+                family == "m5"
+                and is_refusal_preset
+                and use_per_block_v4
+                and is_live_engine_tap
+                and not is_uma_throttled
+            )
         summary.update(tap_rollout=eff_tap_rollout, tap_rollout_thinking=eff_tap_rollout_think,
                        tap_skip_thinking=eff_tap_skip_think, tap_post_think=eff_tap_post_think,
                        target_max_rank=target_max_rank, basis_mode=eff_basis_mode,
-                       apply_target=eff_apply_target, cross_layer_svd=bool(use_cross_svd))
+                       apply_target=eff_apply_target, cross_layer_svd=bool(use_cross_svd),
+                       pass2_on_policy_enabled=bool(eff_pass2_on_policy))
 
         n_single = sum(2 * n for _, n in objectives) + n_anchors
         ja_anchor_indices = [i for i, a in enumerate(bundle["anchors"])
@@ -3664,7 +3710,7 @@ def main(argv=None) -> int:
         if use_per_block_v4:
             win = (parse_layer_window(args.layer_window, acvt["n_layers"])
                    if explicit_window else None)
-            if args.pass2_on_policy and acvt_pass2 is None and args.engine and args.pack and tokenizer is not None:
+            if eff_pass2_on_policy and acvt_pass2 is None and args.engine and args.pack and tokenizer is not None:
                 if tmp_acvt is None:
                     tmp_acvt = tempfile.mkdtemp(prefix="calib_p2_")
                 p1_gguf = args.pass1_gguf

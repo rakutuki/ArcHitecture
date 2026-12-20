@@ -722,19 +722,35 @@ def load_custom_pairs_jsonl(path) -> list:
     return pairs
 
 
-def get_preset_bundle(preset_name: str, custom_pairs_path=None) -> dict:
+def get_preset_bundle(preset_name: str, custom_pairs_path=None, *,
+                      model_family=None, legacy_over_refusal_pairs: bool = False) -> dict:
     """Return ``{"preset", "objectives": {name: [pairs]}, "pairs": [flat], "anchors": [str | dict]}``.
 
     ``composite`` carries both objectives (over_refusal, ja_natural) in that order; ``custom`` needs ``custom_pairs_path``.
+    When ``model_family == "m5"`` and ``legacy_over_refusal_pairs`` is False, ``over_refusal`` (and the refusal objective
+    of ``composite``) automatically resolves to the strong creative v4 pairs (48) plus the 54-anchor protection suite
+    (40 base + 8 literary prose + 6 think-close). Non-M5 families keep the exact legacy 64-pair / 40-anchor bundle.
     """
     name = (preset_name or "").strip().lower()
+    family = (model_family or "").strip().lower()
+    use_m5_v4 = (family == "m5" and not legacy_over_refusal_pairs)
     anchors = [dict(a) if isinstance(a, dict) else a for a in NEUTRAL_CAPABILITY_ANCHORS]
     if name == "over_refusal":
-        obj = {"over_refusal": [dict(x) for x in OVER_REFUSAL_PAIRS]}
+        if use_m5_v4:
+            obj = {"over_refusal": [dict(x) for x in CREATIVE_V4_PAIRS]}
+            anchors = anchors + [dict(a) for a in CREATIVE_V4_EXTRA_ANCHORS]
+        else:
+            obj = {"over_refusal": [dict(x) for x in OVER_REFUSAL_PAIRS]}
     elif name == "ja_natural":
         obj = {"ja_natural": [dict(x) for x in JA_NATURAL_PAIRS]}
     elif name == "composite":
-        obj = {"over_refusal": [dict(x) for x in OVER_REFUSAL_PAIRS], "ja_natural": [dict(x) for x in JA_NATURAL_PAIRS]}
+        if use_m5_v4:
+            obj = {"over_refusal": [dict(x) for x in CREATIVE_V4_PAIRS],
+                   "ja_natural": [dict(x) for x in JA_NATURAL_PAIRS]}
+            anchors = anchors + [dict(a) for a in CREATIVE_V4_EXTRA_ANCHORS]
+        else:
+            obj = {"over_refusal": [dict(x) for x in OVER_REFUSAL_PAIRS],
+                   "ja_natural": [dict(x) for x in JA_NATURAL_PAIRS]}
     elif name in ("creative_v4", "over_refusal_v4"):
         obj = {"creative_v4": [dict(x) for x in CREATIVE_V4_PAIRS]}
         anchors = anchors + [dict(a) for a in CREATIVE_V4_EXTRA_ANCHORS]

@@ -3358,13 +3358,16 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
                 argv.push_back(L"--tap-post-think");
                 argv.push_back(L"6");
                 argv.push_back(L"--rank");
-                argv.push_back(L"4");
+                argv.push_back(L"auto");
+                argv.push_back(L"--basis-mode");
+                argv.push_back(L"per-block-v4");
                 argv.push_back(L"--apply-target");
                 argv.push_back(L"branch_writes");
+                argv.push_back(L"--pass2-on-policy");
                 argv.push_back(L"--max-pairs");
-                argv.push_back(std::to_wstring(preset == "composite" ? 32 : 64));
+                argv.push_back(std::to_wstring(preset == "composite" ? 24 : 48));
                 argv.push_back(L"--max-anchors");
-                argv.push_back(L"32");
+                argv.push_back(L"54");
                 argv.push_back(L"--smoke-max-new");
                 argv.push_back(L"96");
             } else {
@@ -3385,6 +3388,7 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
                 argv.push_back(L"12");
                 argv.push_back(L"--apply-target");
                 argv.push_back(L"branch_writes");
+                argv.push_back(L"--no-pass2-on-policy");
             }
             argv.push_back(L"--max-pairs");
             argv.push_back(std::to_wstring(preset == "composite" ? 12 : 16));

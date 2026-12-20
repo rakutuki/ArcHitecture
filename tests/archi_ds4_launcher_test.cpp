@@ -796,8 +796,22 @@ void test_v1130_ds4_5120d_cvec_validation_and_calib_argv(const fs::path& root) {
     const auto argv = build_cvec_calibrate_argv(cp);
     std::wstring joined;
     for (const auto& a : argv) joined += a + L" ";
-    CHECK(joined.find(L"--preset over_refusal") != std::wstring::npos);
-    CHECK(joined.find(L"architec-ds4.exe") != std::wstring::npos);
+    CHECK(joined.find(L"--preset over_refusal ") != std::wstring::npos);
+    CHECK(joined.find(L"architec-ds4.exe ") != std::wstring::npos);
+    // Non-M5 DS4 argv must stay byte-identical to v1.14.4 (zero M5/v4 flag leakage)
+    CHECK(joined.find(L"--probe-tokens 2 ") != std::wstring::npos);
+    CHECK(joined.find(L"--max-pairs 12 ") != std::wstring::npos);
+    CHECK(joined.find(L"--max-anchors 12 ") != std::wstring::npos);
+    CHECK(joined.find(L"--smoke-max-new 24 ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--no-dspark ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--vram-reserve-gb ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=1.2 ") != std::wstring::npos);
+    CHECK(joined.find(L"--model-family") == std::wstring::npos);
+    CHECK(joined.find(L"--basis-mode") == std::wstring::npos);
+    CHECK(joined.find(L"--pass2-on-policy") == std::wstring::npos);
+    CHECK(joined.find(L"--no-pass2-on-policy") == std::wstring::npos);
+    CHECK(joined.find(L"--tap-rollout") == std::wstring::npos);
+    CHECK(joined.find(L"--rank") == std::wstring::npos);
 }
 
 }  // namespace

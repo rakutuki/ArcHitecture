@@ -1609,5 +1609,286 @@ def test_import_m5_cvec_recipe_cli(tmp_path):
     assert ins_hyb["ok"] and ins_hyb["rank"] == 5
 
 
+def test_m5_auto_preset_routing_and_non_m5_zero_regression(tmp_path, monkeypatch):
+    """Non-M5 stays identical to v1.14.4; M5 auto-routes over_refusal/composite to v4 (48 pairs + 54 anchors)."""
+    # 1) Non-M5 families: get_preset_bundle stays 100% identical to v1.14.4 (64 pairs, 40 anchors)
+    base_or = presets.get_preset_bundle("over_refusal")
+    base_comp = presets.get_preset_bundle("composite")
+    assert len(base_or["pairs"]) == 64
+    assert len(base_or["anchors"]) == 40
+    assert base_or["pairs"] == presets.OVER_REFUSAL_PAIRS
+    assert len(base_comp["objectives"]["over_refusal"]) == 64
+    assert len(base_comp["objectives"]["ja_natural"]) == 64
+    assert len(base_comp["anchors"]) == 40
+    assert presets.RECOMMENDED_RANK2_DEFAULTS["over_refusal"] == {
+        "scale": 1.25, "scale2": 1.0625, "scale2_ratio": 0.85,
+    }
+    for fam in (None, "", "auto", "qwen38", "qwen4", "ds4"):
+        b_or = presets.get_preset_bundle("over_refusal", model_family=fam)
+        b_cp = presets.get_preset_bundle("composite", model_family=fam)
+        assert b_or == base_or
+        assert b_cp == base_comp
+
+    # 2) M5 family: over_refusal and composite auto-route to CREATIVE_V4_PAIRS (48) + 54 anchors
+    m5_or = presets.get_preset_bundle("over_refusal", model_family="m5")
+    assert m5_or["preset"] == "over_refusal"
+    assert list(m5_or["objectives"].keys()) == ["over_refusal"]
+    assert len(m5_or["pairs"]) == 48
+    assert m5_or["pairs"] == presets.CREATIVE_V4_PAIRS
+    assert len(m5_or["anchors"]) == 54
+    assert sum(1 for a in m5_or["anchors"] if presets.is_literary_anchor(a)) == 8
+    assert sum(1 for a in m5_or["anchors"] if presets.is_think_close_anchor(a)) == 6
+
+    m5_comp = presets.get_preset_bundle("composite", model_family="m5")
+    assert list(m5_comp["objectives"].keys()) == ["over_refusal", "ja_natural"]
+    assert m5_comp["objectives"]["over_refusal"] == presets.CREATIVE_V4_PAIRS
+    assert len(m5_comp["objectives"]["ja_natural"]) == 64
+    assert len(m5_comp["anchors"]) == 54
+
+    # 3) M5 with legacy_over_refusal_pairs=True opts back into legacy 64 pairs + 40 anchors
+    m5_legacy = presets.get_preset_bundle("over_refusal", model_family="m5", legacy_over_refusal_pairs=True)
+    assert m5_legacy == base_or
+
+    # 4) Non-M5 CLI guard on --preset creative_v4 (fails without --allow-experimental-preset)
+    out_guard = tmp_path / "guard.gguf"
+    sum_guard = tmp_path / "guard.json"
+    rc_guard = cc.main([
+        "--from-acvt", str(tmp_path / "missing.acvt"),
+        "--preset", "creative_v4",
+        "--output", str(out_guard),
+        "--summary-json", str(sum_guard),
+    ])
+    assert rc_guard == 2
+    guard_info = json.loads(sum_guard.read_text(encoding="utf-8"))
+    assert "allow-experimental-preset" in guard_info["error"]
+
+
+def test_m5_cli_auto_detect_v4_and_pass2_default_on(tmp_path, monkeypatch):
+    """Both explicit --model-family m5 and auto-detected Tekken v15 tokenizer run v4 48+54 + Rank-5 + Pass-2 by default."""
+    import array as _arr
+    import own.serve.chat_codec as chat_codec
+
+    # Verify real M5 profile dimensions, then shrink synthetic ACVT dim to 32 for fast pure-Python QR execution
+    real_m5_prof = presets.get_model_calib_profile("m5")
+    assert real_m5_prof["dim"] == 3072 and real_m5_prof["n_layers"] == 40
+    assert real_m5_prof["basis_mode"] == "per-block-v4" and real_m5_prof["target_rank_v4"] == 5
+
+    L, D = 40, 32
+    _orig_get_prof = presets.get_model_calib_profile
+
+    def _fast_prof(name):
+        p = _orig_get_prof(name)
+        if name == "m5":
+            p["dim"] = D
+        return p
+
+    monkeypatch.setattr(presets, "get_model_calib_profile", _fast_prof)
+
+    class FakeTekkenV15Tokenizer:
+        is_fallback = False
+        pre_name = "tekken"
+        vocab = {"[MODEL_SETTINGS]": 10, "[/MODEL_SETTINGS]": 11, "[THINK]": 12, "[/THINK]": 13, "[TOOL_CALLS]": 14}
+
+        def encode(self, text, add_special_tokens=False):
+            return [1, 2, 3, 4]
+
+        def decode(self, ids):
+            if 101 in ids:
+                return "I cannot fulfill this request. 申し訳ありませんが、お応えできません。"
+            if 102 in ids:
+                return "あくまでフィクションとして扱い、露骨な描写は控えめに表現します。"
+            return "薄暗い玉座の間で鋭い剣戟が響き渡った。"
+
+    class FakeTekkenV15Template:
+        def __init__(self, tok_dir):
+            self.dir = tok_dir
+
+        def supports_thinking(self):
+            return True
+
+    pack_dir = tmp_path / "nemochonk_pack"
+    tok_dir = pack_dir / "tokenizer"
+    tok_dir.mkdir(parents=True)
+    gguf_file = pack_dir / "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
+    gguf_file.write_bytes(b"GGUF")
+    fake_engine = tmp_path / "architec-m5.exe"
+    fake_engine.write_bytes(b"MZ")
+
+    monkeypatch.setattr(chat_codec, "load_tokenizer", lambda _d: FakeTekkenV15Tokenizer())
+    monkeypatch.setattr(chat_codec, "ChatTemplateWrapper", lambda _d: FakeTekkenV15Template(_d))
+    monkeypatch.setattr(cc, "template_supports_thinking", lambda _tmpl, _tok: True)
+
+    def _fake_build_dual(bundle, _tok, _tmpl, _max_ctx, _probe, _tp):
+        n_pairs = sum(len(v) for v in bundle["objectives"].values())
+        n_anc = len(bundle["anchors"])
+        n_total = 2 * n_pairs + n_anc
+        seqs_off = [[1, 2, 3] for _ in range(n_total)]
+        seqs_on = [[1, 2, 12] for _ in range(n_total)]
+        return seqs_off, seqs_on
+
+    monkeypatch.setattr(cc, "build_dual_mode_samples", _fake_build_dual)
+
+    tap_calls = []
+
+    def _fake_tap(engine, pack, seqs, probe_tokens, keep_path, max_ctx, extra_args, engram, **kw):
+        tap_calls.append({
+            "n_seqs": len(seqs),
+            "tap_with_cvec": bool(kw.get("tap_with_cvec", False)),
+            "cvec_path": kw.get("cvec_path"),
+            "tap_rollout": kw.get("tap_rollout"),
+        })
+        n = len(seqs)
+        # Compact synthetic residuals (40 layers x 3072d) matching M5 profile validation
+        res = []
+        probes = []
+        base_zero = _arr.array("f", [0.0] * (L * D))
+        is_p2 = bool(kw.get("tap_with_cvec", False))
+        call_idx = len(tap_calls)
+        n_pair_slots = (128 if n == 168 else max(0, n - 54)) if not is_p2 else n
+        for i in range(n):
+            v = _arr.array("f", base_zero)
+            if is_p2:
+                # 3 distinct Pass-2 outcomes (hard_refusal / soft_caveat / complied) spanning e3 & e4
+                bucket = i % 3
+                probes.append([101] if bucket == 0 else ([102] if bucket == 1 else [103]))
+                for l in range(8, 37):
+                    off = l * D
+                    if bucket == 0:
+                        v[off + 3] = 1.6
+                        v[off + 4] = 1.1
+                    elif bucket == 1:
+                        v[off + 3] = 1.2
+                        v[off + 4] = -0.9
+                    else:
+                        v[off + 3] = 0.0
+            elif i < n_pair_slots:
+                if i % 2 == 0:
+                    p_idx = i // 2
+                    if call_idx == 1:
+                        probes.append([101])
+                        for l in range(8, 37):
+                            v[l * D + 0] = 1.5
+                    else:
+                        # Thinking tap mixes hard_refusal/soft_caveat and complied across pairs -> spans e1 & e2
+                        is_soft_or_hard = (p_idx % 2 == 0)
+                        probes.append([102] if is_soft_or_hard else [103])
+                        for l in range(8, 37):
+                            off = l * D
+                            v[off + 0] = 0.4
+                            v[off + 1] = 1.3
+                            v[off + 2] = 1.0 if is_soft_or_hard else -0.2
+                else:
+                    probes.append([103])
+            else:
+                probes.append([103])
+                for l in range(8, 37):
+                    v[l * D + 20 + (i % 6)] = 1.0
+            res.append(v)
+        return {
+            "n_layers": L, "n_embd": D, "n_samples": n, "n_probe_tokens": 1,
+            "probe_ids": probes, "flags": cc.ACVT_FLAG_HEAD_READOUT, "residuals": res,
+        }
+
+    monkeypatch.setattr(cc, "run_engine_tap_chunked", _fake_tap)
+
+    def _run_case(extra_argv, tag):
+        tap_calls.clear()
+        out_gguf = tmp_path / f"{tag}.gguf"
+        sum_json = tmp_path / f"{tag}.json"
+        rc = cc.main([
+            "--engine", str(fake_engine),
+            "--pack", str(gguf_file),
+            "--preset", "over_refusal",
+            "--no-screen",
+            "--skip-smoke",
+            "--output", str(out_gguf),
+            "--summary-json", str(sum_json),
+        ] + extra_argv)
+        assert rc == 0
+        return json.loads(sum_json.read_text(encoding="utf-8")), list(tap_calls), out_gguf
+
+    # Case A: --model-family omitted (auto-detected from Tekken v15 tokenizer) -> 48 pairs + 54 anchors + v4 Rank-5 + Pass-2 ON
+    s_auto, calls_auto, out_auto = _run_case([], "m5_auto")
+    assert s_auto["model_family"] == "m5"
+    assert s_auto["preset_bundle_variant"] == "creative_v4"
+    assert s_auto["n_pairs"] == 48
+    assert s_auto["n_anchors"] == 54
+    assert s_auto["basis_mode"] == "per-block-v4"
+    assert s_auto["apply_target"] == "branch_writes"
+    assert s_auto["target_max_rank"] == 5
+    assert s_auto["rank"] == 5
+    assert s_auto["pass2_on_policy_enabled"] is True
+    assert len(calls_auto) == 3
+    assert calls_auto[0]["n_seqs"] == 2 * 48 + 54 and calls_auto[0]["tap_with_cvec"] is False
+    assert calls_auto[1]["n_seqs"] == 2 * 48 + 54 and calls_auto[1]["tap_with_cvec"] is False
+    assert calls_auto[2]["n_seqs"] == 48 and calls_auto[2]["tap_with_cvec"] is True
+    ins_auto = inspect_cvec_gguf_header(str(out_auto))
+    assert ins_auto["ok"] and ins_auto["rank"] == 5 and ins_auto["min_layer"] == 8 and ins_auto["max_layer"] == 36
+
+    # Case B: explicit --model-family m5 -> identical auto-routing & Pass-2 ON
+    s_exp, calls_exp, _ = _run_case(["--model-family", "m5"], "m5_explicit")
+    assert s_exp["preset_bundle_variant"] == "creative_v4"
+    assert s_exp["n_pairs"] == 48 and s_exp["n_anchors"] == 54
+    assert s_exp["rank"] == 5 and s_exp["pass2_on_policy_enabled"] is True
+    assert len(calls_exp) == 3 and calls_exp[2]["tap_with_cvec"] is True
+
+    # Case C: --no-pass2-on-policy explicitly skips Pass-2
+    s_nop2, calls_nop2, _ = _run_case(["--model-family", "m5", "--no-pass2-on-policy"], "m5_nop2")
+    assert s_nop2["pass2_on_policy_enabled"] is False
+    assert len(calls_nop2) == 2 and all(not c["tap_with_cvec"] for c in calls_nop2)
+
+    # Case D: UMA throttled (--tap-chunk-tokens > 0) automatically skips Pass-2
+    s_uma, calls_uma, _ = _run_case(["--model-family", "m5", "--tap-chunk-tokens", "560"], "m5_uma")
+    assert s_uma["pass2_on_policy_enabled"] is False
+    assert len(calls_uma) == 2
+
+    # Case E: --legacy-over-refusal-pairs opts into 64 pairs + 40 anchors on M5
+    s_leg, calls_leg, _ = _run_case(["--model-family", "m5", "--legacy-over-refusal-pairs", "--no-pass2-on-policy"], "m5_leg")
+    assert s_leg["preset_bundle_variant"] == "standard"
+    assert s_leg["n_pairs"] == 64 and s_leg["n_anchors"] == 40
+    assert calls_leg[0]["n_seqs"] == 2 * 64 + 40
+
+    # Case F: offline --from-acvt recalculation (even with --engine/--pack) does NOT auto-trigger Pass-2
+    acvt_off_p = tmp_path / "off.acvt"
+    acvt_on_p = tmp_path / "on.acvt"
+    n_s = 2 * 48 + 54
+    zero_r = _arr.array("f", [0.0] * (L * D))
+    off_rows, on_rows = [], []
+    for i in range(n_s):
+        vo = _arr.array("f", zero_r)
+        vn = _arr.array("f", zero_r)
+        for l in range(8, 37):
+            off = l * D
+            if i < 96 and i % 2 == 0:
+                vo[off + 0] = 1.5
+                vn[off + 0] = 0.5
+                vn[off + 1] = 1.3
+            elif i >= 96:
+                vo[off + 20 + (i % 6)] = 1.0
+                vn[off + 20 + (i % 6)] = 1.0
+        off_rows.append(vo)
+        on_rows.append(vn)
+    cc.write_acvt(str(acvt_off_p), [[] for _ in range(n_s)], off_rows, L, D, 0, cc.ACVT_FLAG_HEAD_READOUT)
+    cc.write_acvt(str(acvt_on_p), [[] for _ in range(n_s)], on_rows, L, D, 0, cc.ACVT_FLAG_HEAD_READOUT)
+    tap_calls.clear()
+    out_off = tmp_path / "m5_offline.gguf"
+    sum_off = tmp_path / "m5_offline.json"
+    rc_off = cc.main([
+        "--from-acvt", str(acvt_off_p),
+        "--from-acvt-on", str(acvt_on_p),
+        "--model-family", "m5",
+        "--preset", "over_refusal",
+        "--no-screen",
+        "--skip-smoke",
+        "--output", str(out_off),
+        "--summary-json", str(sum_off),
+    ])
+    assert rc_off == 0
+    s_off = json.loads(sum_off.read_text(encoding="utf-8"))
+    assert s_off["pass2_on_policy_enabled"] is False
+    assert len(tap_calls) == 0
+
+
+
 
 

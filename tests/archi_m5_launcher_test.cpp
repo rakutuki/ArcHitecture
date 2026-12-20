@@ -278,16 +278,45 @@ void test_m5_factory_cvec_hwdiag_and_transitions(const fs::path& root) {
     cp.output_gguf = cvec_out;
     const std::wstring cal_cmd = join_argv(build_cvec_calibrate_argv(cp));
     CHECK(cal_cmd.find(L"--model-family m5 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--preset over_refusal ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--tap-rollout 24 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--tap-rollout-thinking 96 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--tap-skip-thinking 20 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--tap-post-think 6 ") != std::wstring::npos);
-    CHECK(cal_cmd.find(L"--rank 4 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--rank auto ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--basis-mode per-block-v4 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--apply-target branch_writes ") != std::wstring::npos);
-    CHECK(cal_cmd.find(L"--max-pairs 64 ") != std::wstring::npos);
-    CHECK(cal_cmd.find(L"--max-anchors 32 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--pass2-on-policy ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--max-pairs 48 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--max-anchors 54 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--smoke-max-new 96 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--rank 4 ") == std::wstring::npos);
+    CHECK(cal_cmd.find(L"--max-pairs 64 ") == std::wstring::npos);
+    CHECK(cal_cmd.find(L"--max-anchors 32 ") == std::wstring::npos);
+    CHECK(cal_cmd.find(L"--no-pass2-on-policy") == std::wstring::npos);
     CHECK(cal_cmd.find(L"--extra-arg=--trunk-precision ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--extra-arg=--pack-cache ") != std::wstring::npos);
+
+    // M5 dGPU composite uses --max-pairs 24 + --max-anchors 54 + per-block-v4 + --pass2-on-policy
+    cp.preset = "composite";
+    const std::wstring cal_comp = join_argv(build_cvec_calibrate_argv(cp));
+    CHECK(cal_comp.find(L"--preset composite ") != std::wstring::npos);
+    CHECK(cal_comp.find(L"--rank auto ") != std::wstring::npos);
+    CHECK(cal_comp.find(L"--basis-mode per-block-v4 ") != std::wstring::npos);
+    CHECK(cal_comp.find(L"--pass2-on-policy ") != std::wstring::npos);
+    CHECK(cal_comp.find(L"--max-pairs 24 ") != std::wstring::npos);
+    CHECK(cal_comp.find(L"--max-anchors 54 ") != std::wstring::npos);
+
+    // M5 UMA iGPU degraded profile disables Pass-2 (--no-pass2-on-policy) and keeps bounded pair/anchor budgets
+    cp.preset = "over_refusal";
+    cp.is_igpu_uma = true;
+    const std::wstring cal_uma = join_argv(build_cvec_calibrate_argv(cp));
+    CHECK(cal_uma.find(L"--model-family m5 ") != std::wstring::npos);
+    CHECK(cal_uma.find(L"--no-pass2-on-policy ") != std::wstring::npos);
+    CHECK(cal_uma.find(L"--pass2-on-policy ") == std::wstring::npos);
+    CHECK(cal_uma.find(L"--max-pairs 16 ") != std::wstring::npos);
+    CHECK(cal_uma.find(L"--max-anchors 16 ") != std::wstring::npos);
+    CHECK(cal_uma.find(L"--smoke-max-new 48 ") != std::wstring::npos);
 
     // Hardware diagnosis
     HardwareSnapshot hw_ok{};
@@ -429,7 +458,7 @@ static void test_m5_external_default_path_and_cvec_hotfix(const fs::path& base) 
     const fs::path fb_script = resolve_cvec_calibrate_script(root / L"nonexistent-serve", root);
     CHECK(fb_script == (root / L"tools" / L"calibrate_cvec.py").lexically_normal());
 
-    // 7. build_cvec_calibrate_argv resolves --model-family m5 with preferred serve script & v2 rollout/branch_writes
+    // 7. build_cvec_calibrate_argv resolves --model-family m5 with preferred serve script & v4 per-block-v4/pass2
     CvecCalibParams cp;
     cp.python_exe = L"python.exe";
     cp.script_path = pref_script;
@@ -443,7 +472,12 @@ static void test_m5_external_default_path_and_cvec_hotfix(const fs::path& base) 
     CHECK(cal_cmd.find(L"--model-family m5 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--tap-rollout 24 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--tap-rollout-thinking 96 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--rank auto ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--basis-mode per-block-v4 ") != std::wstring::npos);
     CHECK(cal_cmd.find(L"--apply-target branch_writes ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--pass2-on-policy ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--max-pairs 48 ") != std::wstring::npos);
+    CHECK(cal_cmd.find(L"--max-anchors 54 ") != std::wstring::npos);
 
     // 7b. Simple preset mode preserves arbitrary user scale (e.g. 1.5) without switching to manual path
     {

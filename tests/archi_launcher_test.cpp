@@ -2321,6 +2321,13 @@ void test_wave9_selfcalib_cvec_metadata_and_argv() {
         CHECK(cmd.find(L"--extra-arg=--expert-cache") != std::wstring::npos);
         CHECK(cmd.find(L"--extra-arg=1024") != std::wstring::npos);
         CHECK(cmd.find(L"--extra-arg=--ple-io") != std::wstring::npos);
+        // Non-M5 UMA Qwen4 must remain byte-identical to v1.14.4 (zero M5/v4 flag leakage)
+        CHECK(cmd.find(L"--model-family") == std::wstring::npos);
+        CHECK(cmd.find(L"--basis-mode") == std::wstring::npos);
+        CHECK(cmd.find(L"--pass2-on-policy") == std::wstring::npos);
+        CHECK(cmd.find(L"--no-pass2-on-policy") == std::wstring::npos);
+        CHECK(cmd.find(L"--tap-rollout") == std::wstring::npos);
+        CHECK(cmd.find(L"--rank") == std::wstring::npos);
 
         // UMA ja_natural & composite keep total token budget balanced for 3 chunks (<= 90 s & >= 3.0 GiB)
         p.preset = "ja_natural";
@@ -2349,6 +2356,13 @@ void test_wave9_selfcalib_cvec_metadata_and_argv() {
         CHECK(cmd_dgpu.find(L"--max-anchors 40") != std::wstring::npos);
         CHECK(cmd_dgpu.find(L"--max-pairs") == std::wstring::npos);
         CHECK(cmd_dgpu.find(L"--extra-arg=auto") != std::wstring::npos);
+        // Non-M5 dGPU Qwen3.8 must remain byte-identical to v1.14.4 (zero M5/v4 flag leakage)
+        CHECK(cmd_dgpu.find(L"--model-family") == std::wstring::npos);
+        CHECK(cmd_dgpu.find(L"--basis-mode") == std::wstring::npos);
+        CHECK(cmd_dgpu.find(L"--pass2-on-policy") == std::wstring::npos);
+        CHECK(cmd_dgpu.find(L"--no-pass2-on-policy") == std::wstring::npos);
+        CHECK(cmd_dgpu.find(L"--tap-rollout") == std::wstring::npos);
+        CHECK(cmd_dgpu.find(L"--rank") == std::wstring::npos);
 
         // Custom JSONL pairs
         p.preset = "custom";
@@ -2538,6 +2552,71 @@ void test_rank2_dual_mode_cvec_inspect_helpers_and_progress() {
         CHECK(parse_cvec_calib_progress_dual("[calib 21/42] x", ph0, pc, &st, &label) && pc == 37 && label == "Tap..." && ph0 == 0);
         CHECK(parse_cvec_calib_progress_dual("[calib over_refusal 20/40]", ph0, pc, &st, &label) && label == "Calibrating..." && pc >= 78 && pc <= 92);
         CHECK(!parse_cvec_calib_progress_dual("[engine] noise", ph0, pc, &st, &label));
+
+        // 4) M5 v4 2-Pass On-Policy Steered Tap progress (strictly monotonic 0% -> 100%, Pass-2 label visible)
+        {
+            const std::vector<std::string> v4_log = {
+                "[calib phase 1/2] Direct Mode Tap (rollout=24, post_think=6)...",
+                "[calib 0/150] engine tap start (150 samples)",
+                "[calib 75/150] sample",
+                "[calib 150/150] engine tap done",
+                "[calib phase 2/2] Thinking Mode Tap (rollout=96, skip=20, post_think=6)...",
+                "[calib 0/150] engine tap start (150 samples)",
+                "[calib 75/150] sample",
+                "[calib 150/150] engine tap done",
+                "[calib pass-1] Building Pass-1 per-block QR basis for On-Policy steered tap...",
+                "[calib per_block_qr_v4 8/40]",
+                "[calib per_block_qr_v4 24/40]",
+                "[calib per_block_qr_v4 40/40]",
+                "[calib pass-2] On-Policy Steered Thinking Tap (48 positive prompts, scale=1.00)...",
+                "[calib 0/48] engine tap start (48 samples)",
+                "[calib 24/48] sample",
+                "[calib 48/48] engine tap done",
+                "[calib] Calibrating Per-Block Hybrid QR v4 (max_rank=5, pass2=on)...",
+                "[calib per_block_qr_v4 8/40]",
+                "[calib per_block_qr_v4 24/40]",
+                "[calib per_block_qr_v4 40/40]",
+                "[calib] Screening 5 branch_writes scale profiles (KL + smoke + boundary)...",
+                "[calib screen] capturing baseline anchor logits (6 anchors) & boundary refusals (6 prompts)...",
+                "[calib screen] baseline (CVec OFF) refusals=6/6",
+                "[calib screen 1/5] v4_asym_mix100_ffn115: mean_kl=0.06 smoke=ok(w4=0.98) refusals=0/6",
+                "[calib screen 3/5] v4_asym_mix100_ffn118: mean_kl=0.07 smoke=ok(w4=0.99) refusals=0/6",
+                "[calib screen 5/5] v4_asym_mix100_ffn122: mean_kl=0.08 smoke=ok(w4=0.98) refusals=0/6",
+                "[calib] self-check running",
+                "[calib done] OK range=8..36 layers=29 rank=5",
+            };
+            int p4 = 0;
+            int prev = -1;
+            bool saw_pass1_label = false;
+            bool saw_pass2_label = false;
+            bool saw_v4_label = false;
+            bool saw_screen_label = false;
+            for (const auto& line : v4_log) {
+                int cur_pct = -1;
+                std::string cur_st, cur_lbl;
+                CHECK(parse_cvec_calib_progress_dual(line, p4, cur_pct, &cur_st, &cur_lbl));
+                CHECK(cur_pct >= prev);
+                prev = cur_pct;
+                if (cur_lbl.find("Pass-1") != std::string::npos) saw_pass1_label = true;
+                if (cur_lbl.find("Pass-2") != std::string::npos && cur_lbl.find("On-Policy") != std::string::npos) {
+                    saw_pass2_label = true;
+                }
+                if (cur_lbl.find("Per-Block Hybrid QR v4") != std::string::npos) saw_v4_label = true;
+                if (cur_lbl.find("Screening") != std::string::npos) saw_screen_label = true;
+            }
+            CHECK(prev == 100);
+            CHECK(saw_pass1_label && saw_pass2_label && saw_v4_label && saw_screen_label);
+
+            // Single-line helper also classifies v4 milestones monotonically
+            int sp1 = -1, sp2 = -1, sv4 = -1, sscr = -1, schk = -1, sdn = -1;
+            CHECK(parse_cvec_calib_progress("[calib pass-1] Building...", sp1, &st) && st == "pass1_basis");
+            CHECK(parse_cvec_calib_progress("[calib pass-2] On-Policy...", sp2, &st) && st == "pass2_on_policy");
+            CHECK(parse_cvec_calib_progress("[calib] Calibrating Per-Block Hybrid QR v4 (max_rank=5, pass2=on)...", sv4, &st) && st == "per_block_v4");
+            CHECK(parse_cvec_calib_progress("[calib] Screening 5 branch_writes scale profiles (KL + smoke + boundary)...", sscr, &st) && st == "screen");
+            CHECK(parse_cvec_calib_progress("[calib] self-check running", schk, &st) && st == "selfcheck");
+            CHECK(parse_cvec_calib_progress("[calib done] OK range=8..36 layers=29 rank=5", sdn, &st) && st == "done");
+            CHECK(sp1 < sp2 && sp2 < sv4 && sv4 < sscr && sscr <= schk && schk < sdn && sdn == 100);
+        }
     }
 
     fs::remove_all(tmp, ec);
