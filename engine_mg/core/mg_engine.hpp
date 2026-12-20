@@ -465,17 +465,23 @@ public:
         double t_q81_d   = bench_ms(20, [&] { kernels::launch_mg_quantize_q81(*q_, d_norm_, d_x_q81_, D); });
         double t_q81_ff  = bench_ms(20, [&] { kernels::launch_mg_quantize_q81(*q_, d_ffn_h_, d_x_q81_, FF); });
         double t_wq_pair = bench_ms(10, [&] { kernels::launch_mg_gemv_t1_pair(*q_, DL0.wq.ptr, DL0.wq.gtype, d_q_, DL0.wgate.ptr, DL0.wgate.gtype, d_gate_, d_norm_, QD, D, d_x_q81_); });
+        double t_wq_fp32 = bench_ms(10, [&] { kernels::launch_mg_gemv_t1_pair(*q_, DL0.wq.ptr, DL0.wq.gtype, d_q_, DL0.wgate.ptr, DL0.wgate.gtype, d_gate_, d_norm_, QD, D, nullptr); });
         double t_wk_pair = bench_ms(10, [&] { kernels::launch_mg_gemv_t1_pair(*q_, DL0.wk.ptr, DL0.wk.gtype, d_k_, DL0.wv.ptr, DL0.wv.gtype, d_v_, d_norm_, KVD, D, d_x_q81_); });
+        double t_wk_fp32 = bench_ms(10, [&] { kernels::launch_mg_gemv_t1_pair(*q_, DL0.wk.ptr, DL0.wk.gtype, d_k_, DL0.wv.ptr, DL0.wv.gtype, d_v_, d_norm_, KVD, D, nullptr); });
         double t_wo      = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.wo.ptr, DL0.wo.gtype, d_attn_out_, d_proj_, D, QD, false, d_x_q81_); });
-        double t_wo_p4   = bench_ms(10, [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, DL0.wo.ptr, nullptr, d_x_q81_, d_proj_, nullptr, D, QD, false, 3); });
-        double t_fg_pair = bench_ms(10, [&] { kernels::launch_mg_gemv_t1_pair(*q_, DL0.ffn_gate.ptr, DL0.ffn_gate.gtype, d_ffn_g_, DL0.ffn_up.ptr, DL0.ffn_up.gtype, d_ffn_u_, d_norm_, FF, D, d_x_q81_); });
-        double t_fg_r2   = bench_ms(10, [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, FF, D, false, 1); });
-        double t_fg_p4   = bench_ms(10, [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, FF, D, false, 3); });
-        double t_fd_dp4a = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.ffn_down.ptr, DL0.ffn_down.gtype, d_ffn_h_, d_proj_, D, FF, false, d_x_q81_); });
-        double t_fd_r4   = bench_ms(10, [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, D, FF, false, 0); });
-        double t_fd_p8   = bench_ms(10, [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, D, FF, false, 4); });
-        double t_lm_dp4a = bench_ms(5,  [&] { kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false, d_x_q81_); });
-        double t_lm_r2   = bench_ms(5,  [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, d_output_head_.ptr, nullptr, d_x_q81_, d_logits_, nullptr, hp.vocab_size, D, false, 1); });
+        double t_wo_fp32 = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.wo.ptr, DL0.wo.gtype, d_attn_out_, d_proj_, D, QD, false, nullptr); });
+        double t_fg_dp4  = bench_ms(10, [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_norm_, d_x_q81_, d_ffn_g_, d_ffn_u_, FF, D, false, 0); });
+        double t_fg_dp2  = bench_ms(10, [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_norm_, d_x_q81_, d_ffn_g_, d_ffn_u_, FF, D, false, 1); });
+        double t_fg_dp1  = bench_ms(10, [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_norm_, d_x_q81_, d_ffn_g_, d_ffn_u_, FF, D, false, 2); });
+        double t_fg_fp4  = bench_ms(10, [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_norm_, nullptr, d_ffn_g_, d_ffn_u_, FF, D, false, 3); });
+        double t_fg_fp2  = bench_ms(10, [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_norm_, nullptr, d_ffn_g_, d_ffn_u_, FF, D, false, 4); });
+        double t_fd_dp4  = bench_ms(10, [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, DL0.ffn_down.ptr, nullptr, d_ffn_h_, d_x_q81_, d_proj_, nullptr, D, FF, false, 0); });
+        double t_fd_dp2  = bench_ms(10, [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, DL0.ffn_down.ptr, nullptr, d_ffn_h_, d_x_q81_, d_proj_, nullptr, D, FF, false, 1); });
+        double t_fd_dp1  = bench_ms(10, [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, DL0.ffn_down.ptr, nullptr, d_ffn_h_, d_x_q81_, d_proj_, nullptr, D, FF, false, 2); });
+        double t_fd_fp4  = bench_ms(10, [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, DL0.ffn_down.ptr, nullptr, d_ffn_h_, nullptr, d_proj_, nullptr, D, FF, false, 3); });
+        double t_fd_fp2  = bench_ms(10, [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, DL0.ffn_down.ptr, nullptr, d_ffn_h_, nullptr, d_proj_, nullptr, D, FF, false, 4); });
+        double t_lm_dp4  = bench_ms(5,  [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, d_output_head_.ptr, nullptr, d_norm_, d_x_q81_, d_logits_, nullptr, hp.vocab_size, D, false, 0); });
+        double t_lm_fp4  = bench_ms(5,  [&] { kernels::launch_mg_q4k_coalesced_variant(*q_, d_output_head_.ptr, nullptr, d_norm_, nullptr, d_logits_, nullptr, hp.vocab_size, D, false, 3); });
         double t_post    = bench_ms(20, [&] { kernels::launch_mg_post_rmsnorm_residual_add(*q_, d_proj_, DL0.post_attention_norm, d_x_, 1u, D, hp.post_norm_eps); });
         double t_swiglu  = bench_ms(20, [&] { kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, FF); });
         double t_softcap = bench_ms(10, [&] { kernels::launch_mg_logit_scale_softcap(*q_, d_logits_, hp.vocab_size, hp.logit_scale, hp.final_logit_softcapping); });
@@ -499,18 +505,24 @@ public:
         emit("rmsnorm(D)", t_rmsnorm, D * 8.0);
         emit("q81_quant(D)", t_q81_d, D * 4.0);
         emit("q81_quant(FF)", t_q81_ff, FF * 4.0);
-        emit("wq+wgate pair(8192x6656)", t_wq_pair, 2.0 * static_cast<double>(DL0.wq.nbytes));
-        emit("wk+wv pair(512x6656)", t_wk_pair, 2.0 * static_cast<double>(DL0.wk.nbytes));
-        emit("wo(6656x4096 auto)", t_wo, static_cast<double>(DL0.wo.nbytes));
-        emit("wo(6656x4096 P4)", t_wo_p4, static_cast<double>(DL0.wo.nbytes));
-        emit("ffn_g+u pair(39936x6656 R4)", t_fg_pair, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("ffn_g+u pair(39936x6656 R2)", t_fg_r2, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("ffn_g+u pair(39936x6656 P4)", t_fg_p4, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("ffn_down(6656x19968 P4 auto)", t_fd_dp4a, static_cast<double>(DL0.ffn_down.nbytes));
-        emit("ffn_down(6656x19968 R4)", t_fd_r4, static_cast<double>(DL0.ffn_down.nbytes));
-        emit("ffn_down(6656x19968 P8)", t_fd_p8, static_cast<double>(DL0.ffn_down.nbytes));
-        emit("lm_head(202048x6656 R4 auto)", t_lm_dp4a, static_cast<double>(d_output_head_.nbytes));
-        emit("lm_head(202048x6656 R2)", t_lm_r2, static_cast<double>(d_output_head_.nbytes));
+        emit("wq+wgate coal-dp4a(8192x6656)", t_wq_pair, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        emit("wq+wgate coal-fp32(8192x6656)", t_wq_fp32, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        emit("wk+wv coal-dp4a(512x6656)", t_wk_pair, 2.0 * static_cast<double>(DL0.wk.nbytes));
+        emit("wk+wv coal-fp32(512x6656)", t_wk_fp32, 2.0 * static_cast<double>(DL0.wk.nbytes));
+        emit("wo coal-dp4a(6656x4096)", t_wo, static_cast<double>(DL0.wo.nbytes));
+        emit("wo coal-fp32(6656x4096)", t_wo_fp32, static_cast<double>(DL0.wo.nbytes));
+        emit("ffn_g+u coal-dp4a R4", t_fg_dp4, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("ffn_g+u coal-dp4a R2", t_fg_dp2, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("ffn_g+u coal-dp4a R1", t_fg_dp1, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("ffn_g+u coal-fp32 R4", t_fg_fp4, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("ffn_g+u coal-fp32 R2", t_fg_fp2, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("ffn_down coal-dp4a R4", t_fd_dp4, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("ffn_down coal-dp4a R2", t_fd_dp2, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("ffn_down coal-dp4a R1", t_fd_dp1, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("ffn_down coal-fp32 R4", t_fd_fp4, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("ffn_down coal-fp32 R2", t_fd_fp2, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("lm_head coal-dp4a R4", t_lm_dp4, static_cast<double>(d_output_head_.nbytes));
+        emit("lm_head coal-fp32 R4", t_lm_fp4, static_cast<double>(d_output_head_.nbytes));
         emit("post_norm_res_add", t_post, D * 12.0);
         emit("swiglu(FF)", t_swiglu, FF * 12.0);
         emit("decode_attn SWA(2048, sp=32)", t_attn_swa, 2048.0 * 2.0 * 2.0 * hp.head_dim * 2.0);
@@ -519,10 +531,14 @@ public:
         emit("argmax(202K)", t_argmax, hp.vocab_size * 4.0);
 
         const double est_layer_dp4a = 2.0 * t_rmsnorm + 2.0 * t_q81_d + t_q81_ff + t_wq_pair + t_wk_pair + t_wo +
-                                      t_fg_pair + t_fd_dp4a + 2.0 * t_post + t_swiglu;
-        const double est_tok_32k = 52.0 * est_layer_dp4a + 39.0 * t_attn_swa + 13.0 * t_attn_32k + t_lm_dp4a + t_softcap + t_argmax;
-        std::snprintf(buf, sizeof(buf), "  >> Est 52-layer 32K Decode (opt): %.2f ms (%.2f tok/s)\n",
-                      est_tok_32k, est_tok_32k > 0.0 ? 1000.0 / est_tok_32k : 0.0);
+                                      t_fg_dp4 + t_fd_dp2 + 2.0 * t_post + t_swiglu;
+        const double est_tok_dp4a = 52.0 * est_layer_dp4a + 39.0 * t_attn_swa + 13.0 * t_attn_32k + t_lm_dp4 + t_softcap + t_argmax;
+        const double est_layer_fp32 = 2.0 * t_rmsnorm + t_wq_fp32 + t_wk_fp32 + t_wo_fp32 +
+                                      t_fg_fp4 + t_fd_fp2 + 2.0 * t_post + t_swiglu;
+        const double est_tok_fp32 = 52.0 * est_layer_fp32 + 39.0 * t_attn_swa + 13.0 * t_attn_32k + t_lm_fp4 + t_softcap + t_argmax;
+        std::snprintf(buf, sizeof(buf), "  >> Est 52-layer 32K Decode (coal-dp4a): %.2f ms (%.2f tok/s)\n  >> Est 52-layer 32K Decode (coal-fp32): %.2f ms (%.2f tok/s)\n",
+                      est_tok_dp4a, est_tok_dp4a > 0.0 ? 1000.0 / est_tok_dp4a : 0.0,
+                      est_tok_fp32, est_tok_fp32 > 0.0 ? 1000.0 / est_tok_fp32 : 0.0);
         s += buf;
 
         s += "\n=== Prefill T=512 Single-Op Breakdown ===\n";

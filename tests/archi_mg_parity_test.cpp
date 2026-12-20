@@ -394,6 +394,20 @@ int main() {
                             var, me, rel, hY1[0], hYref1[0]);
                 MG_PCHECK(rel < 1e-2f, "Q4_K dp4a pair variant matches CPU Q4_K oracle within 1%");
             }
+            for (int var = 0; var <= 5; ++var) {
+                kernels::launch_mg_q4k_coalesced_variant(tq, dW1, dW2, dX, dXq81, dY1, dY2, Nq, Kq, false, var);
+                tq.memcpy(hY1.data(), dY1, Nq * sizeof(float));
+                tq.memcpy(hY2.data(), dY2, Nq * sizeof(float));
+                tq.wait();
+                float me = 0.0f;
+                for (uint32_t i = 0; i < Nq; ++i) {
+                    me = (std::max)(me, std::fabs(hY1[i] - hYref1[i]));
+                    me = (std::max)(me, std::fabs(hY2[i] - hYref2[i]));
+                }
+                const float rel = (ref_max > 0.0f) ? (me / ref_max) : me;
+                std::printf("  [PARITY] Q4_K 128B-coalesced pair variant %d: max_err=%.6f rel=%.6f\n", var, me, rel);
+                MG_PCHECK(rel < (var >= 3 ? 1e-5f : 1e-2f), "Q4_K 128B-coalesced pair variant matches CPU Q4_K oracle");
+            }
             sycl::free(dQ, tq); sycl::free(dK, tq); sycl::free(dV, tq); sycl::free(dOut, tq);
             sycl::free(dSm, tq); sycl::free(dSl, tq); sycl::free(dSo, tq);
             sycl::free(dW1, tq); sycl::free(dW2, tq); sycl::free(dX, tq); sycl::free(dY1, tq); sycl::free(dY2, tq); sycl::free(dXq81, tq);

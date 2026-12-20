@@ -228,6 +228,248 @@ inline void dev_scale_min_k4_pair(int g, const uint8_t* sc8, uint32_t& s_lo, uin
     m_hi = (a1 >> 8) & 0xFFu;
 }
 
+inline void dev_scale_min_k4_from_u32(uint32_t g, uint32_t h1, uint32_t h2, uint32_t h3,
+                                      uint32_t& s_lo, uint32_t& m_lo, uint32_t& s_hi, uint32_t& m_hi) noexcept {
+    const uint32_t sh16 = (g & 1u) ? 16u : 0u;
+    const uint32_t s0 = (h1 >> sh16) & 0xFFFFu;
+    const uint32_t s2 = (h2 >> sh16) & 0xFFFFu;
+    const uint32_t s4 = (h3 >> sh16) & 0xFFFFu;
+    const uint32_t hi = static_cast<uint32_t>(-static_cast<int32_t>(g >= 2u));
+    const uint32_t a0 = ((s0 & 0x3F3Fu) & ~hi) | ((((s4 >> 0) & 0x0F0Fu) | ((s0 & 0xC0C0u) >> 2)) & hi);
+    const uint32_t a1 = ((s2 & 0x3F3Fu) & ~hi) | ((((s4 >> 4) & 0x0F0Fu) | ((s2 & 0xC0C0u) >> 2)) & hi);
+    s_lo = a0 & 0xFFu;
+    s_hi = (a0 >> 8) & 0xFFu;
+    m_lo = a1 & 0xFFu;
+    m_hi = (a1 >> 8) & 0xFFu;
+}
+
+/// 128B-Coalesced Q4_K Decode GEMV (hardware dp4a, 0-gap uint2 weight loads + 16B header subgroup broadcast + preloaded R rows):
+/// Every 144-byte Q4_K block is fetched in exactly 2 contiguous coalesced transactions:
+///   (1) 16B header [dm + scales[12]] by lanes 0..3 -> select_from_group broadcast (zero memory gathers for scales!)
+///   (2) 128B payload qs[0..127] by lanes 0..15 via contiguous sycl::uint2[lane] (exact 2 cachelines, zero gaps!)
+template <int RPerSg>
+struct Q4kGemvCoalescedDp4aKernel {
+    const uint8_t* W1;
+    const uint8_t* W2;
+    const MgQ81Block* Xq;
+    float* Y1;
+    float* Y2;
+    uint32_t N;
+    uint32_t K;
+    int32_t accumulate;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = static_cast<uint32_t>(sg.get_local_linear_id());
+        const uint32_t sg_global = static_cast<uint32_t>(it.get_global_id(0) / 16u);
+        const uint32_t sg_per_mat = (N + static_cast<uint32_t>(RPerSg) - 1u) / static_cast<uint32_t>(RPerSg);
+        const bool second = (W2 != nullptr) && (sg_global >= sg_per_mat);
+        const uint32_t sg_local = second ? (sg_global - sg_per_mat) : sg_global;
+        const uint32_t r0 = sg_local * static_cast<uint32_t>(RPerSg);
+        if (r0 >= N) return;
+
+        const uint8_t* W = second ? W2 : W1;
+        float* Y = second ? Y2 : Y1;
+
+        const uint32_t g = lane >> 2;         // 0..3
+        const uint32_t sub = lane & 3u;       // 0..3
+        const uint32_t bq8 = 2u * g;
+        const uint32_t qidx = 2u * sub;       // 0, 2, 4, 6 (contiguous 8 bytes in Q8_1 block)
+
+        const uint32_t nb = K >> 8;
+        const size_t row_bytes = static_cast<size_t>(nb) * 144u;
+
+        const uint8_t* bp[RPerSg];
+        bool valid[RPerSg];
+        float acc[RPerSg];
+#pragma unroll
+        for (int k = 0; k < RPerSg; ++k) {
+            valid[k] = (r0 + static_cast<uint32_t>(k) < N);
+            bp[k] = valid[k] ? (W + static_cast<size_t>(r0 + static_cast<uint32_t>(k)) * row_bytes) : W;
+            acc[k] = 0.0f;
+        }
+
+        const MgQ81Block* xp = Xq;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            // Issue all RPerSg contiguous 16B header + 128B payload loads up front to maximize HBM MLP
+            uint32_t hdr_lane[RPerSg];
+            sycl::uint2 qs_lane[RPerSg];
+#pragma unroll
+            for (int k = 0; k < RPerSg; ++k) {
+                const uint8_t* blk = bp[k];
+                hdr_lane[k] = (lane < 4u) ? reinterpret_cast<const uint32_t*>(blk)[lane] : 0u;
+                qs_lane[k]  = reinterpret_cast<const sycl::uint2*>(blk + 16u)[lane];
+                bp[k] += 144u;
+            }
+
+            const MgQ81Block* xa = xp + bq8;
+            const MgQ81Block* xb = xa + 1;
+            const auto* qa = reinterpret_cast<const int*>(xa->qs);
+            const auto* qb = reinterpret_cast<const int*>(xb->qs);
+            const int u0 = qa[qidx], u1 = qa[qidx + 1u];
+            const int u2 = qb[qidx], u3 = qb[qidx + 1u];
+            const float dx0 = static_cast<float>(xa->ds.x());
+            const float dx1 = static_cast<float>(xb->ds.x());
+            const float sx0 = (sub == 0u) ? static_cast<float>(xa->ds.y()) : 0.0f;
+            const float sx1 = (sub == 0u) ? static_cast<float>(xb->ds.y()) : 0.0f;
+            xp += 8u;
+
+#pragma unroll
+            for (int k = 0; k < RPerSg; ++k) {
+                const uint32_t h0 = sycl::select_from_group(sg, hdr_lane[k], 0u);
+                const uint32_t h1 = sycl::select_from_group(sg, hdr_lane[k], 1u);
+                const uint32_t h2 = sycl::select_from_group(sg, hdr_lane[k], 2u);
+                const uint32_t h3 = sycl::select_from_group(sg, hdr_lane[k], 3u);
+                const sycl::half2 dm = sycl::bit_cast<sycl::half2>(h0);
+                uint32_t s_lo, m_lo, s_hi, m_hi;
+                dev_scale_min_k4_from_u32(g, h1, h2, h3, s_lo, m_lo, s_hi, m_hi);
+
+                const uint32_t ql0 = qs_lane[k].x();
+                const uint32_t ql1 = qs_lane[k].y();
+                const int v00 = static_cast<int>(ql0 & 0x0F0F0F0Fu);
+                const int v10 = static_cast<int>(ql1 & 0x0F0F0F0Fu);
+                const int v01 = static_cast<int>((ql0 >> 4) & 0x0F0F0F0Fu);
+                const int v11 = static_cast<int>((ql1 >> 4) & 0x0F0F0F0Fu);
+
+                const int dot1a = mg_dot4x8(v10, u1, mg_dot4x8(v00, u0, 0));
+                const int dot1b = mg_dot4x8(v11, u3, mg_dot4x8(v01, u2, 0));
+
+                const float sumf_d = sycl::fma(dx0, static_cast<float>(dot1a * static_cast<int>(s_lo)),
+                                               dx1 * static_cast<float>(dot1b * static_cast<int>(s_hi)));
+                const float sumf_m = sycl::fma(sx0, static_cast<float>(m_lo), sx1 * static_cast<float>(m_hi));
+                acc[k] = sycl::fma(static_cast<float>(dm.x()), sumf_d, sycl::fma(-static_cast<float>(dm.y()), sumf_m, acc[k]));
+            }
+        }
+
+#pragma unroll
+        for (int k = 0; k < RPerSg; ++k) {
+            if (valid[k]) {
+                const float tot = mg_reduce16(sg, acc[k]);
+                if (lane == 0u) {
+                    const uint32_t rr = r0 + static_cast<uint32_t>(k);
+                    Y[rr] = accumulate ? (Y[rr] + tot) : tot;
+                }
+            }
+        }
+    }
+};
+
+/// 128B-Coalesced Q4_K Decode GEMV (exact FP32 activation, zero Q8_1 quantization error, 0-gap uint2 weight loads + header broadcast):
+template <int RPerSg>
+struct Q4kGemvCoalescedFp32Kernel {
+    const uint8_t* W1;
+    const uint8_t* W2;
+    const float* X;
+    float* Y1;
+    float* Y2;
+    uint32_t N;
+    uint32_t K;
+    int32_t accumulate;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = static_cast<uint32_t>(sg.get_local_linear_id());
+        const uint32_t sg_global = static_cast<uint32_t>(it.get_global_id(0) / 16u);
+        const uint32_t sg_per_mat = (N + static_cast<uint32_t>(RPerSg) - 1u) / static_cast<uint32_t>(RPerSg);
+        const bool second = (W2 != nullptr) && (sg_global >= sg_per_mat);
+        const uint32_t sg_local = second ? (sg_global - sg_per_mat) : sg_global;
+        const uint32_t r0 = sg_local * static_cast<uint32_t>(RPerSg);
+        if (r0 >= N) return;
+
+        const uint8_t* W = second ? W2 : W1;
+        float* Y = second ? Y2 : Y1;
+
+        const uint32_t g = lane >> 2;
+        const uint32_t sub = lane & 3u;
+        const uint32_t x_off = g * 64u + sub * 8u;
+
+        const uint32_t nb = K >> 8;
+        const size_t row_bytes = static_cast<size_t>(nb) * 144u;
+
+        const uint8_t* bp[RPerSg];
+        bool valid[RPerSg];
+        float acc[RPerSg];
+#pragma unroll
+        for (int k = 0; k < RPerSg; ++k) {
+            valid[k] = (r0 + static_cast<uint32_t>(k) < N);
+            bp[k] = valid[k] ? (W + static_cast<size_t>(r0 + static_cast<uint32_t>(k)) * row_bytes) : W;
+            acc[k] = 0.0f;
+        }
+
+        const float* xp = X + x_off;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            uint32_t hdr_lane[RPerSg];
+            sycl::uint2 qs_lane[RPerSg];
+#pragma unroll
+            for (int k = 0; k < RPerSg; ++k) {
+                const uint8_t* blk = bp[k];
+                hdr_lane[k] = (lane < 4u) ? reinterpret_cast<const uint32_t*>(blk)[lane] : 0u;
+                qs_lane[k]  = reinterpret_cast<const sycl::uint2*>(blk + 16u)[lane];
+                bp[k] += 144u;
+            }
+
+            const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(xp + 0u);
+            const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(xp + 4u);
+            const sycl::float4 x2 = *reinterpret_cast<const sycl::float4*>(xp + 32u);
+            const sycl::float4 x3 = *reinterpret_cast<const sycl::float4*>(xp + 36u);
+            xp += 256u;
+
+            const float sum_x_lo = (x0.x() + x0.y()) + (x0.z() + x0.w()) + (x1.x() + x1.y()) + (x1.z() + x1.w());
+            const float sum_x_hi = (x2.x() + x2.y()) + (x2.z() + x2.w()) + (x3.x() + x3.y()) + (x3.z() + x3.w());
+
+#pragma unroll
+            for (int k = 0; k < RPerSg; ++k) {
+                const uint32_t h0 = sycl::select_from_group(sg, hdr_lane[k], 0u);
+                const uint32_t h1 = sycl::select_from_group(sg, hdr_lane[k], 1u);
+                const uint32_t h2 = sycl::select_from_group(sg, hdr_lane[k], 2u);
+                const uint32_t h3 = sycl::select_from_group(sg, hdr_lane[k], 3u);
+                const sycl::half2 dm = sycl::bit_cast<sycl::half2>(h0);
+                const float d = static_cast<float>(dm.x());
+                const float dmin = static_cast<float>(dm.y());
+                uint32_t s_lo, m_lo, s_hi, m_hi;
+                dev_scale_min_k4_from_u32(g, h1, h2, h3, s_lo, m_lo, s_hi, m_hi);
+
+                const uint32_t u0 = qs_lane[k].x();
+                const uint32_t u1 = qs_lane[k].y();
+
+                float dot_lo = static_cast<float>(u0 & 0x0Fu) * x0.x();
+                dot_lo = sycl::fma(static_cast<float>((u0 >> 8) & 0x0Fu), x0.y(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>((u0 >> 16) & 0x0Fu), x0.z(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>((u0 >> 24) & 0x0Fu), x0.w(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>(u1 & 0x0Fu), x1.x(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>((u1 >> 8) & 0x0Fu), x1.y(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>((u1 >> 16) & 0x0Fu), x1.z(), dot_lo);
+                dot_lo = sycl::fma(static_cast<float>((u1 >> 24) & 0x0Fu), x1.w(), dot_lo);
+
+                float dot_hi = static_cast<float>((u0 >> 4) & 0x0Fu) * x2.x();
+                dot_hi = sycl::fma(static_cast<float>((u0 >> 12) & 0x0Fu), x2.y(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u0 >> 20) & 0x0Fu), x2.z(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u0 >> 28) & 0x0Fu), x2.w(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u1 >> 4) & 0x0Fu), x3.x(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u1 >> 12) & 0x0Fu), x3.y(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u1 >> 20) & 0x0Fu), x3.z(), dot_hi);
+                dot_hi = sycl::fma(static_cast<float>((u1 >> 28) & 0x0Fu), x3.w(), dot_hi);
+
+                acc[k] = sycl::fma(d * static_cast<float>(s_lo), dot_lo, sycl::fma(-(dmin * static_cast<float>(m_lo)), sum_x_lo, acc[k]));
+                acc[k] = sycl::fma(d * static_cast<float>(s_hi), dot_hi, sycl::fma(-(dmin * static_cast<float>(m_hi)), sum_x_hi, acc[k]));
+            }
+        }
+
+#pragma unroll
+        for (int k = 0; k < RPerSg; ++k) {
+            if (valid[k]) {
+                const float tot = mg_reduce16(sg, acc[k]);
+                if (lane == 0u) {
+                    const uint32_t rr = r0 + static_cast<uint32_t>(k);
+                    Y[rr] = accumulate ? (Y[rr] + tot) : tot;
+                }
+            }
+        }
+    }
+};
+
 /// High-bandwidth Q4_K Decode GEMV (Xe2 B70, RPerSg rows/subgroup, hardware dp4a, zero dot2a/dot2b via precomputed ds.y):
 /// Supports optional dual-matrix pair fusion (W2/Y2 of identical [N, K] shape) to halve launches & double L1 X_q81 reuse.
 template <int RPerSg>
@@ -1203,7 +1445,49 @@ inline void launch_mg_q4k_dp4a_variant(sycl::queue& q,
     }
 }
 
-/// Launches Decode M=1 GEMV for one token (auto-selected high-BW dp4a Q4_K when d_xq81 is supplied, Graph-capture safe).
+/// 128B-Coalesced Q4_K GEMV variant launcher (dp4a or exact FP32, wg=256 or wg=64):
+///   var 0: Coalesced dp4a R4 WG256, 1: Coalesced dp4a R2 WG256, 2: Coalesced dp4a R1 WG256,
+///   var 3: Coalesced FP32 R4 WG256, 4: Coalesced FP32 R2 WG256, 5: Coalesced FP32 R1 WG64
+inline void launch_mg_q4k_coalesced_variant(sycl::queue& q,
+                                            const uint8_t* W1, const uint8_t* W2,
+                                            const float* X, const detail_mg_q::MgQ81Block* d_xq81,
+                                            float* Y1, float* Y2,
+                                            uint32_t N, uint32_t K, bool accumulate, int variant) {
+    using namespace detail_mg_q;
+    const int32_t acc = accumulate ? 1 : 0;
+    const size_t n_mat = (W2 != nullptr) ? 2u : 1u;
+    if (variant == 0) {
+        constexpr size_t wg = 256u;
+        const size_t sg_per_mat = (static_cast<size_t>(N) + 3u) / 4u;
+        const size_t gs = ((sg_per_mat * n_mat * 16u + wg - 1u) / wg) * wg;
+        q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(gs, wg), Q4kGemvCoalescedDp4aKernel<4>{W1, W2, d_xq81, Y1, Y2, N, K, acc}); });
+    } else if (variant == 1) {
+        constexpr size_t wg = 256u;
+        const size_t sg_per_mat = (static_cast<size_t>(N) + 1u) / 2u;
+        const size_t gs = ((sg_per_mat * n_mat * 16u + wg - 1u) / wg) * wg;
+        q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(gs, wg), Q4kGemvCoalescedDp4aKernel<2>{W1, W2, d_xq81, Y1, Y2, N, K, acc}); });
+    } else if (variant == 2) {
+        constexpr size_t wg = 256u;
+        const size_t gs = ((static_cast<size_t>(N) * n_mat * 16u + wg - 1u) / wg) * wg;
+        q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(gs, wg), Q4kGemvCoalescedDp4aKernel<1>{W1, W2, d_xq81, Y1, Y2, N, K, acc}); });
+    } else if (variant == 3) {
+        constexpr size_t wg = 256u;
+        const size_t sg_per_mat = (static_cast<size_t>(N) + 3u) / 4u;
+        const size_t gs = ((sg_per_mat * n_mat * 16u + wg - 1u) / wg) * wg;
+        q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(gs, wg), Q4kGemvCoalescedFp32Kernel<4>{W1, W2, X, Y1, Y2, N, K, acc}); });
+    } else if (variant == 4) {
+        constexpr size_t wg = 256u;
+        const size_t sg_per_mat = (static_cast<size_t>(N) + 1u) / 2u;
+        const size_t gs = ((sg_per_mat * n_mat * 16u + wg - 1u) / wg) * wg;
+        q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(gs, wg), Q4kGemvCoalescedFp32Kernel<2>{W1, W2, X, Y1, Y2, N, K, acc}); });
+    } else {
+        constexpr size_t wg = 64u;
+        const size_t gs = ((static_cast<size_t>(N) * n_mat * 16u + wg - 1u) / wg) * wg;
+        q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(gs, wg), Q4kGemvCoalescedFp32Kernel<1>{W1, W2, X, Y1, Y2, N, K, acc}); });
+    }
+}
+
+/// Launches Decode M=1 GEMV for one token (128B-coalesced Q4_K GEMV, Graph-capture safe).
 inline void launch_mg_gemv_t1(sycl::queue& q, const uint8_t* W, uint32_t gtype,
                               const float* X, float* Y,
                               uint32_t N, uint32_t K, bool accumulate = false,
@@ -1212,16 +1496,14 @@ inline void launch_mg_gemv_t1(sycl::queue& q, const uint8_t* W, uint32_t gtype,
     const int32_t acc = accumulate ? 1 : 0;
 
     if (gtype == kMgGgmlQ4_K) {
-        if (d_xq81 != nullptr && (K % 256u) == 0u) {
-            int var = 0; // default R4P1 (4 rows/SG, maximum X reuse & HBM hiding)
-            if (N <= 1024u) {
-                var = (K >= 4096u) ? 3 : 2; // Split-K P4 / P2 for small-N (wk/wv 256x6656)
-            } else if (K >= 12288u && N <= 8192u) {
-                var = 3; // Split-K P4 for long-K (ffn_down 6656x19968)
-            } else if (N <= 8192u) {
-                var = 1; // R2P1 for mid-N (wq/wgate 4096x6656, wo 6656x4096)
+        if ((K % 256u) == 0u) {
+            if (d_xq81 != nullptr) {
+                const int var = (N <= 1024u) ? 2 : ((N <= 8192u) ? 1 : 0);
+                launch_mg_q4k_coalesced_variant(q, W, nullptr, X, d_xq81, Y, nullptr, N, K, accumulate, var);
+            } else {
+                const int var = (N <= 1024u) ? 5 : ((N <= 8192u) ? 4 : 3);
+                launch_mg_q4k_coalesced_variant(q, W, nullptr, X, nullptr, Y, nullptr, N, K, accumulate, var);
             }
-            launch_mg_q4k_dp4a_variant(q, W, nullptr, d_xq81, Y, nullptr, N, K, accumulate, var);
             return;
         }
         constexpr size_t wg = 256u;
@@ -1256,15 +1538,15 @@ inline void launch_mg_gemv_t1_pair(sycl::queue& q,
                                    const uint8_t* W2, uint32_t gtype2, float* Y2,
                                    const float* X, uint32_t N, uint32_t K,
                                    const detail_mg_q::MgQ81Block* d_xq81 = nullptr) {
-    if (gtype1 == kMgGgmlQ4_K && gtype2 == kMgGgmlQ4_K && d_xq81 != nullptr && (K % 256u) == 0u) {
+    if (gtype1 == kMgGgmlQ4_K && gtype2 == kMgGgmlQ4_K && (K % 256u) == 0u) {
         const uint32_t rows_all = 2u * N;
-        int var = 0; // R4P1 for large paired matrices (ffn_gate+up 39936 rows, wq+wgate 8192 rows)
-        if (rows_all <= 2048u) {
-            var = (K >= 4096u) ? 3 : 2; // Split-K P4 for wk+wv (512x6656)
-        } else if (rows_all <= 8192u) {
-            var = 1; // R2P1 for wq+wgate (8192x6656) -> 4096 SG = 1024 WG
+        if (d_xq81 != nullptr) {
+            const int var = (rows_all <= 2048u) ? 2 : ((rows_all <= 8192u) ? 1 : 0);
+            launch_mg_q4k_coalesced_variant(q, W1, W2, X, d_xq81, Y1, Y2, N, K, false, var);
+        } else {
+            const int var = (rows_all <= 2048u) ? 5 : ((rows_all <= 8192u) ? 4 : 3);
+            launch_mg_q4k_coalesced_variant(q, W1, W2, X, nullptr, Y1, Y2, N, K, false, var);
         }
-        launch_mg_q4k_dp4a_variant(q, W1, W2, d_xq81, Y1, Y2, N, K, false, var);
         return;
     }
     launch_mg_gemv_t1(q, W1, gtype1, X, Y1, N, K, false, d_xq81);
