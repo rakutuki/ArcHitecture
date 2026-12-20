@@ -221,20 +221,24 @@ int run_mg_selftest() {
             float* dX = sycl::malloc_device<float>(X.size(), q);
             float* dY = sycl::malloc_device<float>(T_pf * N, q);
             uint16_t* dScr = sycl::malloc_device<uint16_t>(static_cast<size_t>(N) * K, q);
+            uint16_t* dXbf = sycl::malloc_device<uint16_t>(static_cast<size_t>(T_pf) * K, q);
+            auto* dXq = sycl::malloc_device<detail_mg_q::MgQ81Block>(K / 32u, q);
 
             q.memcpy(dw4, w_q4k.data(), w_q4k.size());
             q.memcpy(dw8, w_q80.data(), w_q80.size());
             q.memcpy(dX, X.data(), X.size() * sizeof(float));
 
             std::vector<float> y1_q4_gpu(N), y1_q8_gpu(N), yp_q4_gpu(T_pf * N);
-            launch_mg_linear(q, dw4, kMgGgmlQ4_K, dX, dY, 1u, N, K);
+            launch_mg_quantize_q81(q, dX, dXq, K);
+            launch_mg_linear(q, dw4, kMgGgmlQ4_K, dX, dY, 1u, N, K, nullptr, 0u, false, dXq);
             q.memcpy(y1_q4_gpu.data(), dY, N * sizeof(float)).wait();
             launch_mg_linear(q, dw8, kMgGgmlQ8_0, dX, dY, 1u, N, K);
             q.memcpy(y1_q8_gpu.data(), dY, N * sizeof(float)).wait();
-            launch_mg_linear(q, dw4, kMgGgmlQ4_K, dX, dY, T_pf, N, K, dScr, static_cast<size_t>(N) * K);
+            launch_mg_linear(q, dw4, kMgGgmlQ4_K, dX, dY, T_pf, N, K, dScr, static_cast<size_t>(N) * K, false, nullptr, nullptr, dXbf);
             q.memcpy(yp_q4_gpu.data(), dY, T_pf * N * sizeof(float)).wait();
 
-            sycl::free(dw4, q); sycl::free(dw8, q); sycl::free(dX, q); sycl::free(dY, q); sycl::free(dScr, q);
+            sycl::free(dw4, q); sycl::free(dw8, q); sycl::free(dX, q); sycl::free(dY, q);
+            sycl::free(dScr, q); sycl::free(dXbf, q); sycl::free(dXq, q);
 
             auto rel_err = [](const std::vector<float>& a, const std::vector<float>& b) {
                 double e2 = 0.0, r2 = 0.0;
@@ -247,11 +251,11 @@ int run_mg_selftest() {
             const double e_q4 = rel_err(y1_q4_cpu, y1_q4_gpu);
             const double e_q8 = rel_err(y1_q8_cpu, y1_q8_gpu);
             const double e_xmx = rel_err(yp_q4_cpu, yp_q4_gpu);
-            if (e_q4 > 1e-4 || e_q8 > 1e-4 || e_xmx > 5e-3) {
+            if (e_q4 > 8e-3 || e_q8 > 1e-4 || e_xmx > 5e-3) {
                 std::fprintf(stderr, "[mg-selftest] FAIL Quant GEMV/XMX q4=%.3e q8=%.3e xmx=%.3e\n", e_q4, e_q8, e_xmx);
                 return 1;
             }
-            std::fprintf(stderr, "[mg-selftest] [PASS] Q4_K/Q8_0 GEMV + %s Prefill GEMM (q4=%.2e q8=%.2e pf=%.2e)\n",
+            std::fprintf(stderr, "[mg-selftest] [PASS] Q4_K(dp4a)/Q8_0 GEMV + %s Direct Prefill GEMM (q4=%.2e q8=%.2e pf=%.2e)\n",
                          xmx_on ? "Xe2 XMX" : "SLM Tiled", e_q4, e_q8, e_xmx);
         }
 

@@ -184,6 +184,8 @@ public:
             sfree(d_attn_split_m_);
             sfree(d_attn_split_l_);
             sfree(d_attn_split_o_);
+            sfree(d_x_q81_);
+            sfree(d_x_bf16_);
             sfree(d_bf16_scratch_);
             sfree(h_pin_embd_);
             sfree(h_pin_logits_);
@@ -606,6 +608,9 @@ private:
             d_attn_split_m_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits, *q_);
             d_attn_split_l_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits, *q_);
             d_attn_split_o_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits * hp.head_dim, *q_);
+            const size_t max_k_dim = (std::max)(D, (std::max)(FF, QD));
+            d_x_q81_ = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>((max_k_dim + 31u) / 32u, *q_);
+            d_x_bf16_ = sycl::malloc_device<uint16_t>(C * max_k_dim, *q_);
 
             h_pin_embd_   = sycl::malloc_host<float>(D, *q_);
             h_pin_logits_ = sycl::malloc_host<float>(hp.vocab_size, *q_);
@@ -614,6 +619,7 @@ private:
             if (!d_embd_ || !d_x_ || !d_norm_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ ||
                 !d_attn_out_ || !d_proj_ || !d_ffn_g_ || !d_ffn_u_ || !d_ffn_h_ ||
                 !d_logits_ || !d_pos_ || !d_attn_split_m_ || !d_attn_split_l_ || !d_attn_split_o_ ||
+                !d_x_q81_ || !d_x_bf16_ ||
                 !h_pin_embd_ || !h_pin_logits_ || !h_pin_pos_) {
                 err = "workspace USM allocation failed";
                 return false;
@@ -649,10 +655,22 @@ private:
         kernels::launch_mg_rmsnorm(*q_, d_x_, DL.attn_norm, d_norm_, T, D, hp.rms_norm_eps);
 
         // 2. Q / K / V / Attention-Gate projections from pre-attn hidden state `d_norm_`
-        kernels::launch_mg_linear(*q_, DL.wq.ptr, DL.wq.gtype, d_norm_, d_q_, T, QD, D, scratch, bf16_scratch_elems_);
-        kernels::launch_mg_linear(*q_, DL.wk.ptr, DL.wk.gtype, d_norm_, d_k_, T, KVD, D, scratch, bf16_scratch_elems_);
-        kernels::launch_mg_linear(*q_, DL.wv.ptr, DL.wv.gtype, d_norm_, d_v_, T, KVD, D, scratch, bf16_scratch_elems_);
-        kernels::launch_mg_linear(*q_, DL.wgate.ptr, DL.wgate.gtype, d_norm_, d_gate_, T, QD, D, scratch, bf16_scratch_elems_);
+        //    Share 1x Q8_1 quantization (Decode dp4a) or 1x BF16 activation conversion (Prefill XMX) across all 4 projections!
+        const kernels::detail_mg_q::MgQ81Block* q81_norm = nullptr;
+        const uint16_t* bf16_norm = nullptr;
+        if (T == 1u && (D % 256u) == 0u &&
+            (DL.wq.gtype == kMgGgmlQ4_K || DL.wk.gtype == kMgGgmlQ4_K ||
+             DL.wv.gtype == kMgGgmlQ4_K || DL.wgate.gtype == kMgGgmlQ4_K)) {
+            kernels::launch_mg_quantize_q81(*q_, d_norm_, d_x_q81_, D);
+            q81_norm = d_x_q81_;
+        } else if (T >= 8u) {
+            kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, T, D);
+            bf16_norm = d_x_bf16_;
+        }
+        kernels::launch_mg_linear(*q_, DL.wq.ptr, DL.wq.gtype, d_norm_, d_q_, T, QD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
+        kernels::launch_mg_linear(*q_, DL.wk.ptr, DL.wk.gtype, d_norm_, d_k_, T, KVD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
+        kernels::launch_mg_linear(*q_, DL.wv.ptr, DL.wv.gtype, d_norm_, d_v_, T, KVD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
+        kernels::launch_mg_linear(*q_, DL.wgate.ptr, DL.wgate.gtype, d_norm_, d_gate_, T, QD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
 
         // 3. Fused Per-Head QK-Norm (3.87 / 1.0) + Local Normal RoPE / Global NoPE + Hybrid KV Write
         kernels::launch_mg_qk_norm_rope_kv_write(
@@ -679,15 +697,34 @@ private:
 
         // 5. Gated Attention (`attn_out * sigmoid(gate)`) -> O-Proj -> Post-Attention Sandwich RMSNorm (eps=1e-8) + Residual
         kernels::launch_mg_gated_attn_mul(*q_, d_attn_out_, d_gate_, static_cast<size_t>(T) * QD);
-        kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_out_, d_proj_, T, D, QD, scratch, bf16_scratch_elems_);
+        const kernels::detail_mg_q::MgQ81Block* q81_ao = nullptr;
+        if (T == 1u && (QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
+            kernels::launch_mg_quantize_q81(*q_, d_attn_out_, d_x_q81_, QD);
+            q81_ao = d_x_q81_;
+        }
+        kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_out_, d_proj_, T, D, QD, scratch, bf16_scratch_elems_, false, q81_ao, nullptr, d_x_bf16_);
         kernels::launch_mg_post_rmsnorm_residual_add(*q_, d_proj_, DL.post_attention_norm, d_x_, T, D, hp.post_norm_eps);
 
         // 6. Pre-FFN RMSNorm (eps = 1e-5) -> SwiGLU FFN -> Post-FFN Sandwich RMSNorm (eps = 1e-8) + Residual
         kernels::launch_mg_rmsnorm(*q_, d_x_, DL.ffn_norm, d_norm_, T, D, hp.rms_norm_eps);
-        kernels::launch_mg_linear(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_norm_, d_ffn_g_, T, FF, D, scratch, bf16_scratch_elems_);
-        kernels::launch_mg_linear(*q_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_norm_, d_ffn_u_, T, FF, D, scratch, bf16_scratch_elems_);
+        const kernels::detail_mg_q::MgQ81Block* q81_fn = nullptr;
+        const uint16_t* bf16_fn = nullptr;
+        if (T == 1u && (D % 256u) == 0u && (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K)) {
+            kernels::launch_mg_quantize_q81(*q_, d_norm_, d_x_q81_, D);
+            q81_fn = d_x_q81_;
+        } else if (T >= 8u) {
+            kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, T, D);
+            bf16_fn = d_x_bf16_;
+        }
+        kernels::launch_mg_linear(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_norm_, d_ffn_g_, T, FF, D, scratch, bf16_scratch_elems_, false, q81_fn, bf16_fn, d_x_bf16_);
+        kernels::launch_mg_linear(*q_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_norm_, d_ffn_u_, T, FF, D, scratch, bf16_scratch_elems_, false, q81_fn, bf16_fn, d_x_bf16_);
         kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, static_cast<size_t>(T) * FF);
-        kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, T, D, FF, scratch, bf16_scratch_elems_);
+        const kernels::detail_mg_q::MgQ81Block* q81_fh = nullptr;
+        if (T == 1u && (FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
+            kernels::launch_mg_quantize_q81(*q_, d_ffn_h_, d_x_q81_, FF);
+            q81_fh = d_x_q81_;
+        }
+        kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, T, D, FF, scratch, bf16_scratch_elems_, false, q81_fh, nullptr, d_x_bf16_);
         kernels::launch_mg_post_rmsnorm_residual_add(*q_, d_proj_, DL.post_ffw_norm, d_x_, T, D, hp.post_norm_eps);
 
         // Reserved Phase MG-4 DFlash-2 5-layer tap hook (disabled by default -> zero overhead)
@@ -702,7 +739,12 @@ private:
         const auto& hp = model_.config();
         const uint32_t D = hp.hidden_size;
         kernels::launch_mg_rmsnorm(*q_, d_last_hidden, d_output_norm_, d_norm_, 1u, D, hp.rms_norm_eps);
-        kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false);
+        const kernels::detail_mg_q::MgQ81Block* q81_oh = nullptr;
+        if ((D % 256u) == 0u && d_output_head_.gtype == kMgGgmlQ4_K) {
+            kernels::launch_mg_quantize_q81(*q_, d_norm_, d_x_q81_, D);
+            q81_oh = d_x_q81_;
+        }
+        kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false, q81_oh);
         kernels::launch_mg_logit_scale_softcap(*q_, d_logits_, hp.vocab_size, hp.logit_scale, hp.final_logit_softcapping);
     }
 
@@ -829,6 +871,8 @@ private:
     float* d_attn_split_m_ = nullptr;
     float* d_attn_split_l_ = nullptr;
     float* d_attn_split_o_ = nullptr;
+    kernels::detail_mg_q::MgQ81Block* d_x_q81_ = nullptr;
+    uint16_t* d_x_bf16_ = nullptr;
     uint16_t* d_bf16_scratch_ = nullptr;
     size_t bf16_scratch_elems_ = 0u;
 
