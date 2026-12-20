@@ -1807,6 +1807,95 @@ int run_sycl_selftest() {
                 std::fprintf(stderr, "[ds4-selftest] [PASS] Test 22c: Phase XT-8B Ds4FastFileReader NO_BUFFERING=%d unaligned/tail/H2D byte-exact (%zu B)\n",
                              direct_flag ? 1 : 0, fsz);
             }
+
+            // Test 22d: Dedicated Q5_K, GroupedQ5K, FusedGateUpSwigluQ6K, and Q8_0/Q6_K/Q5_K Multi-Row SLM-X SIMT parity
+            {
+                const uint32_t M = 5u, K = 512u, N = 512u;
+                std::vector<float> hx((size_t) M * K);
+                for (size_t i = 0; i < hx.size(); ++i) hx[i] = 0.05f * std::sin(0.13f * (float) i + 0.4f);
+                auto* d_x = sycl::malloc_device<float>(hx.size(), q);
+                auto* d_yref = sycl::malloc_device<float>((size_t) M * N, q);
+                auto* d_yopt = sycl::malloc_device<float>((size_t) M * N, q);
+                q.memcpy(d_x, hx.data(), hx.size() * sizeof(float)).wait();
+                double max_err_d = 0.0;
+                double max_rel_d = 0.0;
+                auto check_pair = [&](const std::vector<float>& a, const std::vector<float>& b) {
+                    double num = 0.0, den = 0.0;
+                    for (size_t i = 0; i < a.size(); ++i) {
+                        const double diff = (double) a[i] - (double) b[i];
+                        const double ad = std::fabs(diff);
+                        if (ad > max_err_d) max_err_d = ad;
+                        num += diff * diff;
+                        den += (double) a[i] * (double) a[i];
+                    }
+                    const double rel = std::sqrt(num / (den + 1e-24));
+                    if (rel > max_rel_d) max_rel_d = rel;
+                };
+                for (int32_t qt : {8, 14, 13}) {
+                    const size_t rb = own::cpu::traits::row_size(qt, (int64_t) K);
+                    std::vector<uint8_t> hw((size_t) N * rb);
+                    uint32_t rng = 0x13579BDFu ^ (uint32_t) qt;
+                    for (size_t i = 0; i < hw.size(); ++i) {
+                        rng = rng * 1664525u + 1013904223u;
+                        hw[i] = (uint8_t) (rng >> 24);
+                    }
+                    for (uint32_t r = 0; r < N; ++r) {
+                        if (qt == 8) {
+                            for (uint32_t b = 0; b < K / 32u; ++b) {
+                                hw[r * rb + b * 34u + 0u] = 0x66u; hw[r * rb + b * 34u + 1u] = 0x2Au;
+                            }
+                        } else if (qt == 14) {
+                            for (uint32_t sb = 0; sb < K / 256u; ++sb) {
+                                hw[r * rb + sb * 210u + 208u] = 0x66u; hw[r * rb + sb * 210u + 209u] = 0x2Au;
+                            }
+                        } else {
+                            for (uint32_t sb = 0; sb < K / 256u; ++sb) {
+                                hw[r * rb + sb * 176u + 0u] = 0x66u; hw[r * rb + sb * 176u + 1u] = 0x2Au;
+                                hw[r * rb + sb * 176u + 2u] = 0x33u; hw[r * rb + sb * 176u + 3u] = 0x29u;
+                            }
+                        }
+                    }
+                    auto* d_w = sycl::malloc_device<uint8_t>(hw.size(), q);
+                    q.memcpy(d_w, hw.data(), hw.size()).wait();
+                    archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_yref, M, N, K, K, N, false, nullptr, false, false, false);
+                    archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_yopt, M, N, K, K, N, false, nullptr, false, false, true);
+                    q.wait();
+                    std::vector<float> yref((size_t) M * N), yopt((size_t) M * N);
+                    q.memcpy(yref.data(), d_yref, yref.size() * sizeof(float));
+                    q.memcpy(yopt.data(), d_yopt, yopt.size() * sizeof(float)).wait();
+                    check_pair(yref, yopt);
+                    if (qt == 14 || qt == 8) {
+                        archi_own::ds4_sycl::launch_fused_gate_up_swiglu(q, d_w, d_w, rb, qt, d_x, d_yref, M, N, K, K, N, 10.0f, false, false);
+                        archi_own::ds4_sycl::launch_fused_gate_up_swiglu(q, d_w, d_w, rb, qt, d_x, d_yopt, M, N, K, K, N, 10.0f, false, true);
+                        q.wait();
+                        q.memcpy(yref.data(), d_yref, yref.size() * sizeof(float));
+                        q.memcpy(yopt.data(), d_yopt, yopt.size() * sizeof(float)).wait();
+                        check_pair(yref, yopt);
+                    }
+                    if (qt == 13) {
+                        const uint32_t G = 2u, Ng = 256u, Kg = 256u;
+                        const size_t rb_g = own::cpu::traits::row_size(13, (int64_t) Kg);
+                        archi_own::ds4_sycl::launch_grouped_ds4_gemv(q, d_w, rb_g, 13, d_x, d_yopt, M, G, Ng, Kg, K, N, false, true);
+                        for (uint32_t g = 0u; g < G; ++g) {
+                            archi_own::ds4_sycl::launch_ds4_matmul(
+                                q, d_w + (size_t) g * Ng * rb_g, rb_g, 13, d_x + (size_t) g * Kg,
+                                d_yref + (size_t) g * Ng, M, Ng, Kg, K, N, false, nullptr, false, false, false);
+                        }
+                        q.wait();
+                        q.memcpy(yref.data(), d_yref, yref.size() * sizeof(float));
+                        q.memcpy(yopt.data(), d_yopt, yopt.size() * sizeof(float)).wait();
+                        check_pair(yref, yopt);
+                    }
+                    sycl::free(d_w, q);
+                }
+                sycl::free(d_x, q); sycl::free(d_yref, q); sycl::free(d_yopt, q);
+                if (max_rel_d > 1e-5 || max_err_d > 1e-2) {
+                    std::fprintf(stderr, "FAIL: Test 22d XT-8B Dense-Opt FP32 parity failed: rel_l2=%.3e max_abs=%.3e\n", max_rel_d, max_err_d);
+                    return 1;
+                }
+                std::fprintf(stderr, "[ds4-selftest] [PASS] Test 22d: Phase XT-8B Dense-Opt (Q8_0 MR-SIMT, Q5_K SplitK/Grouped, FusedGU Q6_K/Q8_0, rel_l2=%.3e max_abs=%.3e)\n",
+                             max_rel_d, max_err_d);
+            }
         }
 
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
@@ -1928,6 +2017,7 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"ds4_xmx_active\": " << (br.ds4_xmx_active ? "true" : "false") << ",\n"
       << "  \"dspark_xmx_active\": " << (br.dspark_xmx_active ? "true" : "false") << ",\n"
       << "  \"ds4_moe_opt_active\": " << (br.ds4_moe_opt_active ? "true" : "false") << ",\n"
+      << "  \"ds4_dense_opt_active\": " << (br.ds4_dense_opt_active ? "true" : "false") << ",\n"
       << "  \"ds4_fastload_active\": " << (br.ds4_fastload_active ? "true" : "false") << ",\n"
       << "  \"profile_stages_active\": " << (br.profile_stages_active ? "true" : "false") << ",\n"
       << "  \"load_total_s\": " << br.load_total_s << ",\n"
@@ -2099,6 +2189,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             bool ds4_xmx = ecfg.enable_ds4_xmx;
             bool dspark_xmx = ecfg.enable_dspark_xmx;
             bool ds4_moe_opt = ecfg.enable_ds4_moe_opt;
+            bool ds4_dense_opt = ecfg.enable_ds4_dense_opt;
             bool prof_stages = ecfg.enable_profile_stages;
             bool single_ccd = ecfg.cpu_single_ccd;
             bool set_l2_split = false;
@@ -2135,6 +2226,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "ds4_xmx") ds4_xmx = (std::atoi(v.c_str()) != 0);
                 else if (k == "dspark_xmx") dspark_xmx = (std::atoi(v.c_str()) != 0);
                 else if (k == "ds4_moe_opt") ds4_moe_opt = (std::atoi(v.c_str()) != 0);
+                else if (k == "ds4_dense_opt") ds4_dense_opt = (std::atoi(v.c_str()) != 0);
                 else if (k == "profile_stages") prof_stages = (std::atoi(v.c_str()) != 0);
                 else if (k == "cpu_single_ccd") single_ccd = (std::atoi(v.c_str()) != 0);
                 else if (k == "l2_gpu_split") { l2_split = std::atof(v.c_str()); set_l2_split = true; }
@@ -2144,16 +2236,17 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             eng.set_dspark_tree_mode(tmode);
             eng.set_dspark_tree_thresholds(tthr);
             eng.set_graph_options(dspark_g, ds4_g, ds4_db);
-            eng.set_xt8b_options(ds4_xmx, dspark_xmx, ds4_moe_opt, prof_stages);
+            eng.set_xt8b_options(ds4_xmx, dspark_xmx, ds4_moe_opt, prof_stages, ds4_dense_opt);
             eng.set_cpu_single_ccd(single_ccd);
             if (set_l2_split) eng.set_l2_gpu_split_ratio(l2_split);
-            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ds4_xmx=%d dspark_xmx=%d moe_opt=%d pstages=%d ccd1=%d nt=%d l2split=%.2f\n",
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ds4_xmx=%d dspark_xmx=%d moe_opt=%d dense_opt=%d pstages=%d ccd1=%d nt=%d l2split=%.2f\n",
                         dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pmax_lay, pcooldown, dt_scale,
                         eused, cmass, astart, emin, archi_own::ds4_tree::tree_mode_name(tmode),
                         eng.dspark_graph_active() ? 1 : 0, eng.ds4_graph_active() ? 1 : 0,
                         eng.doorbell_active() ? 1 : 0, eng.trunk_graph_count(),
                         eng.ds4_xmx_active() ? 1 : 0, eng.dspark_xmx_active() ? 1 : 0,
-                        eng.ds4_moe_opt_active() ? 1 : 0, eng.profile_stages_active() ? 1 : 0,
+                        eng.ds4_moe_opt_active() ? 1 : 0, eng.ds4_dense_opt_active() ? 1 : 0,
+                        eng.profile_stages_active() ? 1 : 0,
                         eng.cpu_single_ccd_active() ? 1 : 0,
                         eng.cpu_pool_size(), eng.config().l2_gpu_split_ratio);
             std::fflush(stdout);
@@ -2277,6 +2370,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                     br.ds4_xmx_active = eng.ds4_xmx_active();
                     br.dspark_xmx_active = eng.dspark_xmx_active();
                     br.ds4_moe_opt_active = eng.ds4_moe_opt_active();
+                    br.ds4_dense_opt_active = eng.ds4_dense_opt_active();
                     br.ds4_fastload_active = eng.ds4_fastload_active();
                     br.profile_stages_active = eng.profile_stages_active();
                     br.trunk_graph_count = eng.trunk_graph_count();
@@ -2602,6 +2696,7 @@ int main(int argc, char** argv) {
         else if (a == "--ds4-xmx") cfg.enable_ds4_xmx = (std::atoi(need("--ds4-xmx").c_str()) != 0);
         else if (a == "--dspark-xmx") cfg.enable_dspark_xmx = (std::atoi(need("--dspark-xmx").c_str()) != 0);
         else if (a == "--ds4-moe-opt") cfg.enable_ds4_moe_opt = (std::atoi(need("--ds4-moe-opt").c_str()) != 0);
+        else if (a == "--ds4-dense-opt") cfg.enable_ds4_dense_opt = (std::atoi(need("--ds4-dense-opt").c_str()) != 0);
         else if (a == "--ds4-fastload") cfg.enable_ds4_fastload = (std::atoi(need("--ds4-fastload").c_str()) != 0);
         else if (a == "--profile-stages") cfg.enable_profile_stages = (std::atoi(need("--profile-stages").c_str()) != 0);
         else if (a == "--pcie-split") cfg.enable_pcie_split = (std::atoi(need("--pcie-split").c_str()) != 0);
