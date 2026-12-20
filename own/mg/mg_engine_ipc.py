@@ -210,14 +210,6 @@ class MgEngine:
     def stop(self) -> None:
         self.close()
 
-    def set_draft_gear(self, gear: str) -> Dict[str, Any]:
-        g = str(gear or "auto").strip().lower()
-        if g not in ("auto", "off", "k4", "k7"):
-            raise ValueError(f"unsupported draft_gear: {gear!r}")
-        self.draft_gear = g
-        self.info["draft_gear"] = g
-        return {"ok": True, "draft_gear": g}
-
     def ping(self) -> Dict[str, Any]:
         with self._lock:
             if not self.is_ready():

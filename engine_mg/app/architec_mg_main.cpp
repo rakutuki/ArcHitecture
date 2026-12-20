@@ -958,7 +958,8 @@ int main(int argc, char** argv) {
                     std::printf("DONE prompt_tokens=%u generated_tokens=%u prefill_ms=%.2f decode_ms=%.2f "
                                 "vision_ms=%.2f graph_used=%d graph_records=%u verify_graph_records=%u "
                                 "dflash_used=%d spec_cycles=%llu mean_accept_len=%.3f "
-                                "gear0_steps=%llu gear1_cycles=%llu gear2_cycles=%llu vram_free_min_mib=%llu\n",
+                                "gear0_steps=%llu gear1_cycles=%llu gear2_cycles=%llu "
+                                "draft_ms=%.2f verify_ms=%.2f inject_ms=%.2f vram_free_min_mib=%llu\n",
                                 expanded_p, gen_cnt, req_pf_ms, req_dc_ms, vis_ms,
                                 (r_use_dflash ? (eng.last_verify_used_graph() || eng.last_decode_used_graph()) : eng.last_decode_used_graph()) ? 1 : 0,
                                 eng.graph_record_count(), eng.verify_graph_record_count(),
@@ -967,6 +968,7 @@ int main(int argc, char** argv) {
                                 static_cast<unsigned long long>(gs.gear0_steps),
                                 static_cast<unsigned long long>(gs.gear1_cycles),
                                 static_cast<unsigned long long>(gs.gear2_cycles),
+                                gs.draft_ms_total, gs.verify_ms_total, gs.inject_ms_total,
                                 static_cast<unsigned long long>(vmin));
                     std::fflush(stdout);
                 } else {

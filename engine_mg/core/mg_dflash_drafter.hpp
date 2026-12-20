@@ -19,8 +19,17 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
+
+#ifndef ARCHI_MG_HAS_SYCL_GRAPH
+#  if defined(SYCL_EXT_ONEAPI_GRAPH) && SYCL_EXT_ONEAPI_GRAPH
+#    define ARCHI_MG_HAS_SYCL_GRAPH 1
+#  else
+#    define ARCHI_MG_HAS_SYCL_GRAPH 0
+#  endif
+#endif
 
 #include "architec_mg/mg_dflash_config.hpp"
 #include "../kernels/mg_quant_kernels.hpp"
@@ -190,6 +199,11 @@ public:
             d_draft_id_= sycl::malloc_device<int32_t>(kMgDFlashMaxDraftK, q);
             d_sel_sc_  = sycl::malloc_device<float>(kMgDFlashMaxDraftK * df.selector_top_k, q);
             d_q81_     = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>(C * ((max_k_dim + 31u) / 32u), q);
+            d_pos0_    = sycl::malloc_device<uint32_t>(1u, q);
+            d_ctx_len_ = sycl::malloc_device<uint32_t>(1u, q);
+            d_anchor_  = sycl::malloc_device<int32_t>(1u, q);
+            d_temp_    = sycl::malloc_device<float>(1u, q);
+            d_seed_    = sycl::malloc_device<uint64_t>(1u, q);
 
             h_pin_emb_   = sycl::malloc_host<float>(B * D, q);
             h_pin_draft_ = sycl::malloc_host<int32_t>(kMgDFlashMaxDraftK, q);
@@ -199,6 +213,7 @@ public:
             if (!d_inj_h_ || !d_inj_k_ || !d_inj_v_ || !d_x_ || !d_norm_ || !d_conv_in_ || !d_conv_dyn_ ||
                 !d_q_ || !d_k_ || !d_v_ || !d_attn_o_ || !d_proj_ || !d_ffn_g_ || !d_ffn_u_ || !d_ffn_h_ ||
                 !d_logits_ || !d_sel_gate_ || !d_cand_ids_ || !d_cand_un_ || !d_draft_id_ || !d_sel_sc_ || !d_q81_ ||
+                !d_pos0_ || !d_ctx_len_ || !d_anchor_ || !d_temp_ || !d_seed_ ||
                 !h_pin_emb_ || !h_pin_draft_ || !h_pin_cids_ || !h_pin_csc_) {
                 err = "dflash OOM allocating workspace";
                 release();
@@ -270,10 +285,21 @@ public:
             sfree(d_draft_id_);
             sfree(d_sel_sc_);
             sfree(d_q81_);
+            sfree(d_pos0_);
+            sfree(d_ctx_len_);
+            sfree(d_anchor_);
+            sfree(d_temp_);
+            sfree(d_seed_);
             sfree(h_pin_emb_);
             sfree(h_pin_draft_);
             sfree(h_pin_cids_);
             sfree(h_pin_csc_);
+#if ARCHI_MG_HAS_SYCL_GRAPH
+            draft_graph_k4_.reset();
+            draft_graph_k7_.reset();
+#endif
+            graph_lm_head_ptr_ = nullptr;
+            draft_graph_usable_ = true;
         }
         model_.close();
         q_ = nullptr;
@@ -409,110 +435,165 @@ public:
         }
         q_->memcpy(d_x_, h_pin_emb_, static_cast<size_t>(B) * D * sizeof(float));
 
-        // 2. 5-layer Non-Causal DFlash-2 Transformer with Grouped 2-Tap Dynamic Conv
-        for (uint32_t il = 0u; il < df.num_layers; ++il) {
-            const auto& DL = dev_layers_[il];
+        auto enqueue_draft_body = [&](bool graph_mode) {
+            const uint32_t* p0_ptr = graph_mode ? d_pos0_ : nullptr;
+            const uint32_t* cl_ptr = graph_mode ? d_ctx_len_ : nullptr;
+            const int32_t* an_ptr  = graph_mode ? d_anchor_ : nullptr;
+            const float* tp_ptr    = graph_mode ? d_temp_ : nullptr;
+            const uint64_t* sd_ptr = graph_mode ? d_seed_ : nullptr;
 
-            // 2a. Pre-Attn RMSNorm -> Dynamic Conv (side 0)
-            kernels::launch_mg_rmsnorm(*q_, d_x_, DL.attn_norm, d_norm_, B, D, df.rms_norm_eps);
-            kernels::launch_mg_linear(*q_, DL.attn_conv_proj.ptr, DL.attn_conv_proj.gtype,
-                                      d_norm_, d_conv_dyn_, B, df.conv_proj_dim(), D);
-            kernels::launch_mg_dflash2_conv(*q_, d_norm_, d_conv_dyn_, DL.attn_conv_base,
-                                            d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 0u);
+            for (uint32_t il = 0u; il < df.num_layers; ++il) {
+                const auto& DL = dev_layers_[il];
 
-            // 2b. Q/K/V direct multi-column Q4_K dp4a
-            const kernels::detail_mg_q::MgQ81Block* q81_c = nullptr;
-            if ((D % 256u) == 0u && DL.wq.gtype == kMgGgmlQ4_K) {
-                kernels::launch_mg_quantize_q81_batch(*q_, d_conv_in_, d_q81_, B, D);
-                q81_c = d_q81_;
+                // 2a. Pre-Attn RMSNorm -> Dynamic Conv (side 0)
+                kernels::launch_mg_rmsnorm(*q_, d_x_, DL.attn_norm, d_norm_, B, D, df.rms_norm_eps);
+                kernels::launch_mg_linear(*q_, DL.attn_conv_proj.ptr, DL.attn_conv_proj.gtype,
+                                          d_norm_, d_conv_dyn_, B, df.conv_proj_dim(), D);
+                kernels::launch_mg_dflash2_conv(*q_, d_norm_, d_conv_dyn_, DL.attn_conv_base,
+                                                d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 0u);
+
+                // 2b. Q/K/V direct multi-column Q4_K dp4a
+                const kernels::detail_mg_q::MgQ81Block* q81_c = nullptr;
+                if ((D % 256u) == 0u && DL.wq.gtype == kMgGgmlQ4_K) {
+                    kernels::launch_mg_quantize_q81_batch(*q_, d_conv_in_, d_q81_, B, D);
+                    q81_c = d_q81_;
+                }
+                kernels::launch_mg_linear(*q_, DL.wq.ptr, DL.wq.gtype, d_conv_in_, d_q_, B, QD, D, nullptr, 0u, false, q81_c);
+                kernels::launch_mg_gemm_multicol_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_,
+                                                      DL.wv.ptr, DL.wv.gtype, d_v_, d_conv_in_, B, KVD, D, q81_c);
+
+                // 2c. Per-head QK-Norm + NeoX RoPE (do NOT write ephemeral block K/V into persistent KV ring!)
+                kernels::launch_mg_qk_norm_rope_kv_write(
+                    *q_, d_q_, d_k_, d_v_, DL.attn_q_norm, DL.attn_k_norm,
+                    nullptr, nullptr, p0_ptr, pos0,
+                    B, df.num_attention_heads, df.num_key_value_heads, df.head_dim,
+                    kv_cap_, /*is_swa=*/true, /*apply_rope=*/true,
+                    df.rms_norm_eps, df.rope_theta, nullptr, /*rope_neox=*/true);
+
+                // 2d. Non-Causal SWA Attention over [injected context KV ring | current noise block K/V]
+                const sycl::half* kv_k_l = d_kv_k_ + static_cast<size_t>(il) * kv_layer_elems;
+                const sycl::half* kv_v_l = d_kv_v_ + static_cast<size_t>(il) * kv_layer_elems;
+                kernels::launch_mg_dflash2_noncausal_attn(
+                    *q_, d_q_, d_k_, d_v_, kv_k_l, kv_v_l, d_attn_o_,
+                    pos0, n_past_, B, df.num_attention_heads, df.num_key_value_heads, df.head_dim,
+                    df.sliding_window, kv_cap_, df.attn_kq_scale(), p0_ptr, cl_ptr);
+
+                // 2e. O-Proj -> Dynamic Conv (side 1) -> Residual Add
+                const kernels::detail_mg_q::MgQ81Block* q81_o = nullptr;
+                if ((QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
+                    kernels::launch_mg_quantize_q81_batch(*q_, d_attn_o_, d_q81_, B, QD);
+                    q81_o = d_q81_;
+                }
+                kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_o_, d_proj_, B, D, QD, nullptr, 0u, false, q81_o);
+                kernels::launch_mg_dflash2_conv(*q_, d_proj_, d_conv_dyn_, DL.attn_conv_base,
+                                                d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 1u);
+                kernels::launch_mg_elem_add(*q_, d_x_, d_conv_in_, static_cast<size_t>(B) * D);
+
+                // 2f. Pre-FFN RMSNorm -> Dynamic Conv (side 0) -> SwiGLU FFN -> Dynamic Conv (side 1) -> Residual Add
+                kernels::launch_mg_rmsnorm(*q_, d_x_, DL.ffn_norm, d_norm_, B, D, df.rms_norm_eps);
+                kernels::launch_mg_linear(*q_, DL.ffn_conv_proj.ptr, DL.ffn_conv_proj.gtype,
+                                          d_norm_, d_conv_dyn_, B, df.conv_proj_dim(), D);
+                kernels::launch_mg_dflash2_conv(*q_, d_norm_, d_conv_dyn_, DL.ffn_conv_base,
+                                                d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 0u);
+
+                const kernels::detail_mg_q::MgQ81Block* q81_fg = nullptr;
+                if ((D % 256u) == 0u && (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K)) {
+                    kernels::launch_mg_quantize_q81_batch(*q_, d_conv_in_, d_q81_, B, D);
+                    q81_fg = d_q81_;
+                }
+                kernels::launch_mg_gemm_multicol_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_,
+                                                      DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_conv_in_, B, FF, D, q81_fg);
+                kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, static_cast<size_t>(B) * FF);
+
+                const kernels::detail_mg_q::MgQ81Block* q81_fd = nullptr;
+                if ((FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
+                    kernels::launch_mg_quantize_q81_batch(*q_, d_ffn_h_, d_q81_, B, FF);
+                    q81_fd = d_q81_;
+                }
+                kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, B, D, FF, nullptr, 0u, false, q81_fd);
+                kernels::launch_mg_dflash2_conv(*q_, d_proj_, d_conv_dyn_, DL.ffn_conv_base,
+                                                d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 1u);
+                kernels::launch_mg_elem_add(*q_, d_x_, d_conv_in_, static_cast<size_t>(B) * D);
             }
-            kernels::launch_mg_linear(*q_, DL.wq.ptr, DL.wq.gtype, d_conv_in_, d_q_, B, QD, D, nullptr, 0u, false, q81_c);
-            kernels::launch_mg_gemm_multicol_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_,
-                                                  DL.wv.ptr, DL.wv.gtype, d_v_, d_conv_in_, B, KVD, D, q81_c);
 
-            // 2c. Per-head QK-Norm + NeoX RoPE (do NOT write ephemeral block K/V into persistent KV ring!)
-            kernels::launch_mg_qk_norm_rope_kv_write(
-                *q_, d_q_, d_k_, d_v_, DL.attn_q_norm, DL.attn_k_norm,
-                nullptr, nullptr, nullptr, pos0,
-                B, df.num_attention_heads, df.num_key_value_heads, df.head_dim,
-                kv_cap_, /*is_swa=*/true, /*apply_rope=*/true,
-                df.rms_norm_eps, df.rope_theta, nullptr, /*rope_neox=*/true);
+            // 3. Final output_norm ONLY on draft positions 1..k_draft
+            const float* d_draft_h_in = d_x_ + D;
+            kernels::launch_mg_rmsnorm(*q_, d_draft_h_in, d_output_norm_, d_norm_, k_draft, D, df.rms_norm_eps);
 
-            // 2d. Non-Causal SWA Attention over [injected context KV ring | current noise block K/V]
-            const sycl::half* kv_k_l = d_kv_k_ + static_cast<size_t>(il) * kv_layer_elems;
-            const sycl::half* kv_v_l = d_kv_v_ + static_cast<size_t>(il) * kv_layer_elems;
-            kernels::launch_mg_dflash2_noncausal_attn(
-                *q_, d_q_, d_k_, d_v_, kv_k_l, kv_v_l, d_attn_o_,
-                pos0, n_past_, B, df.num_attention_heads, df.num_key_value_heads, df.head_dim,
-                df.sliding_window, kv_cap_, df.attn_kq_scale());
-
-            // 2e. O-Proj -> Dynamic Conv (side 1) -> Residual Add
-            const kernels::detail_mg_q::MgQ81Block* q81_o = nullptr;
-            if ((QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
-                kernels::launch_mg_quantize_q81_batch(*q_, d_attn_o_, d_q81_, B, QD);
-                q81_o = d_q81_;
+            // 4. Shared Target lm_head on draft positions 1..k_draft
+            const kernels::detail_mg_q::MgQ81Block* q81_lm = nullptr;
+            if ((D % 256u) == 0u && target_lm_head_gtype == kMgGgmlQ4_K) {
+                kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_q81_, k_draft, D);
+                q81_lm = d_q81_;
             }
-            kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_o_, d_proj_, B, D, QD, nullptr, 0u, false, q81_o);
-            kernels::launch_mg_dflash2_conv(*q_, d_proj_, d_conv_dyn_, DL.attn_conv_base,
-                                            d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 1u);
-            kernels::launch_mg_elem_add(*q_, d_x_, d_conv_in_, static_cast<size_t>(B) * D);
+            kernels::launch_mg_linear(*q_, target_lm_head_ptr, target_lm_head_gtype,
+                                      d_norm_, d_logits_, k_draft, df.vocab_size, D, nullptr, 0u, false, q81_lm);
 
-            // 2f. Pre-FFN RMSNorm -> Dynamic Conv (side 0) -> SwiGLU FFN -> Dynamic Conv (side 1) -> Residual Add
-            kernels::launch_mg_rmsnorm(*q_, d_x_, DL.ffn_norm, d_norm_, B, D, df.rms_norm_eps);
-            kernels::launch_mg_linear(*q_, DL.ffn_conv_proj.ptr, DL.ffn_conv_proj.gtype,
-                                      d_norm_, d_conv_dyn_, B, df.conv_proj_dim(), D);
-            kernels::launch_mg_dflash2_conv(*q_, d_norm_, d_conv_dyn_, DL.ffn_conv_base,
-                                            d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 0u);
-
-            const kernels::detail_mg_q::MgQ81Block* q81_fg = nullptr;
-            if ((D % 256u) == 0u && (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K)) {
-                kernels::launch_mg_quantize_q81_batch(*q_, d_conv_in_, d_q81_, B, D);
-                q81_fg = d_q81_;
+            if (df.logit_scale != 0.0f || (df.final_logit_softcap > 0.0f && !df.softcap_post_selector)) {
+                const float ls = (df.logit_scale != 0.0f) ? df.logit_scale : 1.0f;
+                const float sc = (!df.softcap_post_selector) ? df.final_logit_softcap : 0.0f;
+                kernels::launch_mg_logit_scale_softcap_batch(*q_, d_logits_, nullptr, k_draft, df.vocab_size, ls, sc);
             }
-            kernels::launch_mg_gemm_multicol_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_,
-                                                  DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_conv_in_, B, FF, D, q81_fg);
-            kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, static_cast<size_t>(B) * FF);
 
-            const kernels::detail_mg_q::MgQ81Block* q81_fd = nullptr;
-            if ((FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
-                kernels::launch_mg_quantize_q81_batch(*q_, d_ffn_h_, d_q81_, B, FF);
-                q81_fd = d_q81_;
-            }
-            kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, B, D, FF, nullptr, 0u, false, q81_fd);
-            kernels::launch_mg_dflash2_conv(*q_, d_proj_, d_conv_dyn_, DL.ffn_conv_base,
-                                            d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 1u);
-            kernels::launch_mg_elem_add(*q_, d_x_, d_conv_in_, static_cast<size_t>(B) * D);
-        }
+            // 5. Selector gate -> Device Top-16 + Device Left-to-Right Walk
+            kernels::launch_mg_linear(*q_, d_sel_hidden_.ptr, d_sel_hidden_.gtype,
+                                      d_norm_, d_sel_gate_, k_draft, df.selector_rank, D);
+            const float post_sc = df.softcap_post_selector ? df.final_logit_softcap : 0.0f;
+            kernels::launch_mg_dflash2_selector(
+                *q_, d_logits_, d_sel_gate_, d_sel_prev_, d_sel_next_,
+                d_cand_ids_, d_cand_un_, d_draft_id_, d_sel_sc_,
+                anchor_tok, k_draft, df.vocab_size, df.selector_top_k, df.selector_rank, post_sc,
+                sample_temp, rng_seed, an_ptr, tp_ptr, sd_ptr);
+        };
 
-        // 3. Final output_norm ONLY on draft positions 1..k_draft (skip anchor position 0 -> saves 12.5% lm_head!)
-        const float* d_draft_h_in = d_x_ + D;
-        kernels::launch_mg_rmsnorm(*q_, d_draft_h_in, d_output_norm_, d_norm_, k_draft, D, df.rms_norm_eps);
-
-        // 4. Shared Target lm_head on draft positions 1..k_draft (single-pass Q4_K multi-col dp4a!)
-        const kernels::detail_mg_q::MgQ81Block* q81_lm = nullptr;
-        if ((D % 256u) == 0u && target_lm_head_gtype == kMgGgmlQ4_K) {
-            kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_q81_, k_draft, D);
-            q81_lm = d_q81_;
-        }
-        kernels::launch_mg_linear(*q_, target_lm_head_ptr, target_lm_head_gtype,
-                                  d_norm_, d_logits_, k_draft, df.vocab_size, D, nullptr, 0u, false, q81_lm);
-
-        if (df.logit_scale != 0.0f || (df.final_logit_softcap > 0.0f && !df.softcap_post_selector)) {
-            const float ls = (df.logit_scale != 0.0f) ? df.logit_scale : 1.0f;
-            const float sc = (!df.softcap_post_selector) ? df.final_logit_softcap : 0.0f;
-            kernels::launch_mg_logit_scale_softcap_batch(*q_, d_logits_, nullptr, k_draft, df.vocab_size, ls, sc);
-        }
-
-        // 5. Selector gate = selector_hidden @ norm[1..k_draft] -> Device Top-16 + Device Left-to-Right Walk
-        kernels::launch_mg_linear(*q_, d_sel_hidden_.ptr, d_sel_hidden_.gtype,
-                                  d_norm_, d_sel_gate_, k_draft, df.selector_rank, D);
-        const float post_sc = df.softcap_post_selector ? df.final_logit_softcap : 0.0f;
         const bool want_cand_dist = (sample_temp > 0.0f && out_cand_ids != nullptr && out_cand_probs != nullptr);
-        kernels::launch_mg_dflash2_selector(
-            *q_, d_logits_, d_sel_gate_, d_sel_prev_, d_sel_next_,
-            d_cand_ids_, d_cand_un_, d_draft_id_, d_sel_sc_,
-            anchor_tok, k_draft, df.vocab_size, df.selector_top_k, df.selector_rank, post_sc,
-            sample_temp, rng_seed);
+        bool ran_graph = false;
+
+#if ARCHI_MG_HAS_SYCL_GRAPH
+        if (draft_graph_usable_ && (k_draft == kMgDFlashGear1DraftK || k_draft == kMgDFlashMaxDraftK)) {
+            if (graph_lm_head_ptr_ != nullptr && graph_lm_head_ptr_ != target_lm_head_ptr) {
+                draft_graph_k4_.reset();
+                draft_graph_k7_.reset();
+            }
+            auto& g_slot = (k_draft == kMgDFlashMaxDraftK) ? draft_graph_k7_ : draft_graph_k4_;
+            if (!g_slot.has_value()) {
+                namespace sx = sycl::ext::oneapi::experimental;
+                bool recording = false;
+                try {
+                    q_->wait();
+                    sx::command_graph<sx::graph_state::modifiable> graph(q_->get_context(), q_->get_device());
+                    graph.begin_recording(*q_);
+                    recording = true;
+                    enqueue_draft_body(true);
+                    graph.end_recording(*q_);
+                    recording = false;
+                    g_slot.emplace(graph.finalize());
+                    graph_lm_head_ptr_ = target_lm_head_ptr;
+                } catch (...) {
+                    if (recording) {
+                        try {
+                            sx::command_graph<sx::graph_state::modifiable> dummy(q_->get_context(), q_->get_device());
+                            dummy.end_recording(*q_);
+                        } catch (...) {}
+                    }
+                    g_slot.reset();
+                    draft_graph_usable_ = false;
+                }
+            }
+            if (g_slot.has_value()) {
+                q_->memcpy(d_pos0_, &pos0, sizeof(uint32_t));
+                q_->memcpy(d_ctx_len_, &n_past_, sizeof(uint32_t));
+                q_->memcpy(d_anchor_, &anchor_tok, sizeof(int32_t));
+                q_->memcpy(d_temp_, &sample_temp, sizeof(float));
+                q_->memcpy(d_seed_, &rng_seed, sizeof(uint64_t));
+                q_->ext_oneapi_graph(*g_slot);
+                ran_graph = true;
+            }
+        }
+#endif
+        if (!ran_graph) {
+            enqueue_draft_body(false);
+        }
 
         // 6. Retrieve tiny results back to pinned host (28 B for greedy, or +448 B for T>0 rejection sampling)
         q_->memcpy(h_pin_draft_, d_draft_id_, static_cast<size_t>(k_draft) * sizeof(int32_t));
@@ -575,6 +656,19 @@ private:
     int32_t* d_draft_id_ = nullptr;
     float* d_sel_sc_ = nullptr;
     kernels::detail_mg_q::MgQ81Block* d_q81_ = nullptr;
+    uint32_t* d_pos0_ = nullptr;
+    uint32_t* d_ctx_len_ = nullptr;
+    int32_t* d_anchor_ = nullptr;
+    float* d_temp_ = nullptr;
+    uint64_t* d_seed_ = nullptr;
+    const uint8_t* graph_lm_head_ptr_ = nullptr;
+    bool draft_graph_usable_ = true;
+#if ARCHI_MG_HAS_SYCL_GRAPH
+    std::optional<sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>> draft_graph_k4_;
+    std::optional<sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>> draft_graph_k7_;
+#endif
 
     float* h_pin_emb_ = nullptr;
     int32_t* h_pin_draft_ = nullptr;

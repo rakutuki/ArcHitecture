@@ -87,6 +87,9 @@ struct MgDraftGearStats {
     uint64_t total_emitted_tokens = 0u;  // total tokens emitted (anchor/bonus + accepted drafts)
     double   ema_accept_len = 2.5;       // EMA of emitted tokens per cycle (1.0 = zero draft accepted)
     uint32_t current_gear = 2u;
+    double   draft_ms_total = 0.0;
+    double   verify_ms_total = 0.0;
+    double   inject_ms_total = 0.0;
 
     double mean_accept_len() const noexcept {
         return (spec_cycles > 0u)
@@ -102,8 +105,8 @@ struct MgDraftGearStats {
 
 class MgDraftGearController {
 public:
-    static constexpr double   kGear0ExitThreshold  = 1.38; // below -> drop to Gear 0 (M=1 protection)
-    static constexpr double   kGear2EnterThreshold = 2.25; // >= -> promote to Gear 2 (K=7)
+    static constexpr double   kGear0ExitThreshold  = 1.65; // below -> drop to Gear 0 (M=1 protection vs cycle cost)
+    static constexpr double   kGear2EnterThreshold = 2.40; // >= -> promote to Gear 2 (K=7)
     static constexpr double   kEmaAlpha            = 0.25; // ~8-cycle exponential window
     static constexpr uint32_t kProbeInterval       = 32u;  // probe Gear 1 every 32 M=1 steps while in Gear 0
     static constexpr uint32_t kMinWarmupSpecCycles = 3u;   // observe >=3 spec cycles before dropping to Gear 0
@@ -193,6 +196,12 @@ public:
                 stats_.current_gear = 1u;
             }
         }
+    }
+
+    void add_cycle_timings(double draft_ms, double verify_ms, double inject_ms) noexcept {
+        stats_.draft_ms_total += draft_ms;
+        stats_.verify_ms_total += verify_ms;
+        stats_.inject_ms_total += inject_ms;
     }
 
     MgDraftGearMode mode() const noexcept { return mode_; }

@@ -879,9 +879,12 @@ public:
         }
 
         // Gear 1 (K=4, active_m=5) or Gear 2 (K=7, active_m=8): flush any deferred Gear 0 taps, then DFlash-2 draft + fixed M=8 verify
+        const auto t_inj0 = std::chrono::steady_clock::now();
         if (pending_tap_count_ > 0u) {
             if (!flush_pending_dflash_taps(err)) return false;
         }
+        const auto t_dr0 = std::chrono::steady_clock::now();
+        const double pre_inj_ms = std::chrono::duration<double, std::milli>(t_dr0 - t_inj0).count();
         std::vector<int32_t> draft_ids;
         std::vector<int32_t> cand_ids;
         std::vector<float> cand_probs;
@@ -896,6 +899,8 @@ public:
                                  err)) {
             return false;
         }
+        const auto t_vf0 = std::chrono::steady_clock::now();
+        const double draft_ms = std::chrono::duration<double, std::milli>(t_vf0 - t_dr0).count();
 
         std::vector<int32_t> verify_toks;
         verify_toks.reserve(k_draft + 1u);
@@ -907,6 +912,8 @@ public:
         if (!forward_verify_m8(verify_toks, verify_argmax, pure_greedy ? nullptr : &verify_logits, err, force_no_graph)) {
             return false;
         }
+        const auto t_vf1 = std::chrono::steady_clock::now();
+        const double verify_ms = std::chrono::duration<double, std::milli>(t_vf1 - t_vf0).count();
 
         const auto& hp = model_.config();
         const uint32_t vocab = hp.vocab_size;
@@ -959,9 +966,12 @@ public:
         // Atomic KV rollback to exact committed position (pos0 + n_emitted) + inject accepted 5-layer taps!
         const uint32_t n_emitted = static_cast<uint32_t>(out_new_tokens.size());
         kv_.truncate_to(pos0 + n_emitted);
+        const auto t_pi0 = std::chrono::steady_clock::now();
         if (!dflash_.inject_taps(d_tap_m8_, n_emitted, pos0, err)) {
             return false;
         }
+        const double post_inj_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pi0).count();
+        gear_ctrl.add_cycle_timings(draft_ms, verify_ms, pre_inj_ms + post_inj_ms);
         gear_ctrl.observe(k_draft, n_emitted);
         return true;
     }

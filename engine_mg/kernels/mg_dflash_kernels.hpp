@@ -242,8 +242,10 @@ struct MgDFlash2NonCausalSwaAttnKernel {
     const sycl::half* ctx_k; // [kv_cap, n_kv_head, head_dim]
     const sycl::half* ctx_v; // [kv_cap, n_kv_head, head_dim]
     float* out;              // [B, n_head, head_dim]
-    uint32_t pos0;           // anchor position
-    uint32_t ctx_len;        // committed context length in DFlash KV ring (<= pos0)
+    const uint32_t* d_pos0;    // optional device anchor position (Graph-capture safe)
+    const uint32_t* d_ctx_len; // optional device context length (Graph-capture safe)
+    uint32_t pos0_imm;       // anchor position fallback
+    uint32_t ctx_len_imm;    // committed context length fallback (<= pos0)
     uint32_t B;              // block length (<= 8)
     uint32_t n_head;
     uint32_t n_kv_head;
@@ -278,6 +280,8 @@ struct MgDFlash2NonCausalSwaAttnKernel {
         const uint32_t q_local = q_valid ? (q_flat % gqa) : 0u;
         const uint32_t qh = kh * gqa + q_local;
 
+        const uint32_t pos0 = (d_pos0 != nullptr) ? *d_pos0 : pos0_imm;
+        const uint32_t ctx_len = (d_ctx_len != nullptr) ? *d_ctx_len : ctx_len_imm;
         const uint32_t pos_q = pos0 + tq;
         const uint32_t win_start_q = (pos_q + 1u > swa_window) ? (pos_q + 1u - swa_window) : 0u;
         const uint32_t ctx_end = (ctx_len < pos0) ? ctx_len : pos0;
@@ -527,13 +531,16 @@ struct MgDFlash2SelectorWalkKernel {
     const uint16_t* sel_next_bf16;  // [vocab, rank] BF16
     int32_t* out_draft_ids;         // [K_steps]
     float* out_scores;              // [K_steps, top_k]
-    int32_t anchor_tok;
+    const int32_t* d_anchor_tok;    // optional device anchor token (Graph-capture safe)
+    const float* d_sample_temp;     // optional device sampling temperature
+    const uint64_t* d_rng_seed;     // optional device RNG seed
+    int32_t anchor_tok_imm;
     uint32_t K_steps;
     uint32_t top_k;
     uint32_t rank;
     float post_softcap;
-    float sample_temp;      // <= 0.0 => greedy argmax; > 0.0 => stochastic sampling over softmax(scores / sample_temp)
-    uint64_t rng_seed;
+    float sample_temp_imm;  // <= 0.0 => greedy argmax; > 0.0 => stochastic sampling over softmax(scores / sample_temp)
+    uint64_t rng_seed_imm;
     sycl::local_accessor<float, 1> smem_cond;   // [rank] (256 floats = 1 KiB)
     sycl::local_accessor<float, 1> smem_scores; // [16]
     sycl::local_accessor<int32_t, 1> smem_prev; // [1]
@@ -553,6 +560,9 @@ struct MgDFlash2SelectorWalkKernel {
         const uint32_t lane = static_cast<uint32_t>(sg.get_local_linear_id());  // 0..15
         const uint32_t lid = static_cast<uint32_t>(it.get_local_id(0));         // 0..255
 
+        const int32_t anchor_tok = (d_anchor_tok != nullptr) ? *d_anchor_tok : anchor_tok_imm;
+        const float sample_temp = (d_sample_temp != nullptr) ? *d_sample_temp : sample_temp_imm;
+        const uint64_t rng_seed = (d_rng_seed != nullptr) ? *d_rng_seed : rng_seed_imm;
         if (lid == 0u) smem_prev[0] = anchor_tok;
         it.barrier(sycl::access::fence_space::local_space);
 
@@ -679,7 +689,9 @@ inline void launch_mg_dflash2_noncausal_attn(sycl::queue& q,
                                              const sycl::half* ctx_k, const sycl::half* ctx_v,
                                              float* out, uint32_t pos0, uint32_t ctx_len, uint32_t B,
                                              uint32_t n_head, uint32_t n_kv_head, uint32_t head_dim,
-                                             uint32_t swa_window, uint32_t kv_cap, float kq_scale) {
+                                             uint32_t swa_window, uint32_t kv_cap, float kq_scale,
+                                             const uint32_t* d_pos0 = nullptr,
+                                             const uint32_t* d_ctx_len = nullptr) {
     using Ker = detail_mg_df::MgDFlash2NonCausalSwaAttnKernel;
     const uint32_t gqa = n_head / n_kv_head;
     const uint32_t wg_per_kv = (B * gqa + Ker::kNSg - 1u) / Ker::kNSg;
@@ -689,7 +701,7 @@ inline void launch_mg_dflash2_noncausal_attn(sycl::queue& q,
         sycl::local_accessor<sycl::half, 1> smem_v(sycl::range<1>(static_cast<size_t>(Ker::kBk) * head_dim), h);
         h.parallel_for(
             sycl::nd_range<1>(n_wg * Ker::kWg, Ker::kWg),
-            Ker{Q, K_blk, V_blk, ctx_k, ctx_v, out, pos0, ctx_len, B, n_head, n_kv_head, head_dim,
+            Ker{Q, K_blk, V_blk, ctx_k, ctx_v, out, d_pos0, d_ctx_len, pos0, ctx_len, B, n_head, n_kv_head, head_dim,
                 swa_window, kv_cap, kq_scale, smem_k, smem_v});
     });
 }
@@ -701,7 +713,10 @@ inline void launch_mg_dflash2_selector(sycl::queue& q,
                                        int32_t* d_out_draft_ids, float* d_out_scores,
                                        int32_t anchor_tok, uint32_t K_steps, uint32_t vocab,
                                        uint32_t top_k, uint32_t rank, float post_softcap,
-                                       float sample_temp = 0.0f, uint64_t rng_seed = 0ull) {
+                                       float sample_temp = 0.0f, uint64_t rng_seed = 0ull,
+                                       const int32_t* d_anchor_tok = nullptr,
+                                       const float* d_sample_temp = nullptr,
+                                       const uint64_t* d_rng_seed = nullptr) {
     using TK = detail_mg_df::MgDFlash2TopK16Kernel;
     using WK = detail_mg_df::MgDFlash2SelectorWalkKernel;
     q.submit([&](sycl::handler& h) {
@@ -716,7 +731,8 @@ inline void launch_mg_dflash2_selector(sycl::queue& q,
         sycl::local_accessor<int32_t, 1> sprev(sycl::range<1>(1u), h);
         h.parallel_for(sycl::nd_range<1>(WK::kWg, WK::kWg),
                        WK{d_cand_ids, d_cand_unary, d_gate, d_sel_prev_bf16, d_sel_next_bf16,
-                          d_out_draft_ids, d_out_scores, anchor_tok, K_steps, top_k, rank, post_softcap,
+                          d_out_draft_ids, d_out_scores, d_anchor_tok, d_sample_temp, d_rng_seed,
+                          anchor_tok, K_steps, top_k, rank, post_softcap,
                           sample_temp, rng_seed, scond, ssc, sprev});
     });
 }
