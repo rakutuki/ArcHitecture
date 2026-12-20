@@ -697,7 +697,7 @@ def inspect_cvec_gguf(path: Path, expected_dim: int = 6656) -> dict[str, Any]:
 
 def inspect_mmproj_gguf(path: Path) -> dict[str, Any]:
     gguf = parse_gguf_header(path)
-    meta = gguf["meta"]
+    meta = gguf["kv"]
     tensors = gguf["tensors"]
     errors: list[str] = []
     warnings: list[str] = []
@@ -738,7 +738,8 @@ def inspect_mmproj_gguf(path: Path) -> dict[str, Any]:
     tmap = {t["name"]: t for t in tensors}
     type_counts: dict[str, int] = {}
     for t in tensors:
-        tn = GGML_TYPE_NAMES.get(t["ggml_type"], f"UNKNOWN({t['ggml_type']})")
+        tid = int(t["type_id"])
+        tn = GGML_TYPE_NAMES.get(tid, f"UNKNOWN({tid})")
         type_counts[tn] = type_counts.get(tn, 0) + 1
 
     if type_counts.get("F16", 0) > 0:
