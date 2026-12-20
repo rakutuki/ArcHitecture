@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include "runtime/env_b70.hpp"
 #include <cctype>
 #include <chrono>
@@ -103,15 +104,24 @@ struct ControlVecHostResult {
     std::vector<float> scales2;               // L per-layer 2nd-axis scales (empty if rank == 1)
     std::vector<std::vector<float>> layers2;  // L per-layer 2nd-axis vectors
     std::vector<uint8_t> active2;             // L flags (1 if 2nd axis steered on layer l)
-    int rank = 1;                             // effective rank uploaded (1 or 2)
+    // Stage 5B (v4): optional Rank-3..6 orthonormal bases (index 0..3 => direction3..6, empty when unused)
+    static constexpr int kMaxRank = 6;
+    std::array<std::vector<float>, 4> extra_dirs;
+    std::array<std::vector<float>, 4> extra_scales;
+    std::array<int, 4> steered_extra{};
+    std::array<float, 4> recommended_scales_extra{};
+    std::array<float, 4> scale_ratios_extra{1.0f, 1.0f, 1.0f, 1.0f};
+    int apply_target = 0;                     // 0 = block_end (default), 1 = branch_writes
+    std::string apply_target_str;             // KV cvec.apply_target / controlvector.apply_target
+    int rank = 1;                             // effective rank uploaded (1..6)
     int steered_rank2 = 0;                    // number of layers with active 2nd basis
-    int meta_rank = 1;                        // KV controlvector.rank (default 1)
-    int meta_layer_start = -1;                // KV controlvector.layer_start (-1 if absent)
-    int meta_layer_end = -1;                  // KV controlvector.layer_end (-1 if absent)
-    float recommended_scale = 0.0f;           // KV controlvector.recommended_scale (0 if absent)
-    float recommended_scale2 = 0.0f;          // KV controlvector.recommended_scale2 (0 if absent)
-    float scale2_ratio = 1.0f;                // KV controlvector.scale2_ratio (or rec2/rec1, default 1.0f)
-    std::string basis_type;                   // KV controlvector.basis_type (optional)
+    int meta_rank = 1;                        // KV controlvector.rank / cvec.rank (default 1)
+    int meta_layer_start = -1;                // KV controlvector.layer_start / cvec.layer_start (-1 if absent)
+    int meta_layer_end = -1;                  // KV controlvector.layer_end / cvec.layer_end (-1 if absent)
+    float recommended_scale = 0.0f;           // KV controlvector.recommended_scale / cvec.recommended_scale (0 if absent)
+    float recommended_scale2 = 0.0f;          // KV controlvector.recommended_scale2 / cvec.recommended_scale2 (0 if absent)
+    float scale2_ratio = 1.0f;                // KV controlvector.scale2_ratio / cvec.scale2_ratio (or rec2/rec1, default 1.0f)
+    std::string basis_type;                   // KV controlvector.basis_type / cvec.basis_type (optional)
 };
 
 inline bool parse_control_vector_spec(std::string_view spec, ControlVecSpec& out, std::string& err) {
@@ -185,6 +195,8 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
     std::vector<bool> have(static_cast<size_t>(L), false);
     std::vector<double> data2(static_cast<size_t>(L * N), 0.0);
     std::vector<bool> have2(static_cast<size_t>(L), false);
+    std::array<std::vector<double>, 4> extra_data;
+    std::array<std::vector<bool>, 4> extra_have;
 
     int meta_rank = 1;
     int meta_layer_start = -1;
@@ -195,7 +207,13 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
     float rec_scale2 = 0.0f;
     bool have_scale2_ratio = false;
     float scale2_ratio = 1.0f;
+    std::array<bool, 4> have_rec_extra{};
+    std::array<float, 4> rec_extra{};
+    std::array<bool, 4> have_ratio_extra{};
+    std::array<float, 4> ratio_extra{1.0f, 1.0f, 1.0f, 1.0f};
     std::string basis_type;
+    std::string apply_target_str;
+    int apply_target = 0;
 
     struct FileGuard {
         void* handle = nullptr;
@@ -228,34 +246,62 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                              path.c_str(), hint.c_str());
             }
             std::string bt;
-            if (ops.get_meta_string(fg.handle, "controlvector.basis_type", &bt, ops.ctx) && !bt.empty()) {
+            if ((ops.get_meta_string(fg.handle, "controlvector.basis_type", &bt, ops.ctx) ||
+                 ops.get_meta_string(fg.handle, "cvec.basis_type", &bt, ops.ctx)) && !bt.empty()) {
                 basis_type = bt;
             }
+            std::string at;
+            if ((ops.get_meta_string(fg.handle, "cvec.apply_target", &at, ops.ctx) ||
+                 ops.get_meta_string(fg.handle, "controlvector.apply_target", &at, ops.ctx)) && !at.empty()) {
+                apply_target_str = at;
+                apply_target = (at == "branch_writes") ? 1 : 0;
+            }
             if (ops.get_meta_num != nullptr) {
+                auto read_meta_num = [&](const char* k1, const char* k2, double& mv_out) -> bool {
+                    double mv = 0.0;
+                    if (ops.get_meta_num(fg.handle, k1, &mv, ops.ctx) && std::isfinite(mv)) { mv_out = mv; return true; }
+                    if (k2 != nullptr && ops.get_meta_num(fg.handle, k2, &mv, ops.ctx) && std::isfinite(mv)) { mv_out = mv; return true; }
+                    return false;
+                };
                 double mv = 0.0;
-                if (ops.get_meta_num(fg.handle, "controlvector.rank", &mv, ops.ctx) && std::isfinite(mv)) {
+                if (read_meta_num("controlvector.rank", "cvec.rank", mv)) {
                     const int r = static_cast<int>(std::llround(mv));
-                    if (r >= 2) meta_rank = 2;
+                    if (r >= 2) meta_rank = std::max(meta_rank, std::min(r, ControlVecHostResult::kMaxRank));
                 }
-                if (ops.get_meta_num(fg.handle, "controlvector.layer_start", &mv, ops.ctx) && std::isfinite(mv)) {
+                if (read_meta_num("controlvector.layer_start", "cvec.layer_start", mv)) {
                     const int ls = static_cast<int>(std::llround(mv));
                     if (ls >= 0) meta_layer_start = (meta_layer_start < 0) ? ls : std::min(meta_layer_start, ls);
                 }
-                if (ops.get_meta_num(fg.handle, "controlvector.layer_end", &mv, ops.ctx) && std::isfinite(mv)) {
+                if (read_meta_num("controlvector.layer_end", "cvec.layer_end", mv)) {
                     const int le = static_cast<int>(std::llround(mv));
                     if (le >= 0) meta_layer_end = (meta_layer_end < 0) ? le : std::max(meta_layer_end, le);
                 }
-                if (ops.get_meta_num(fg.handle, "controlvector.recommended_scale", &mv, ops.ctx) && std::isfinite(mv)) {
+                if (read_meta_num("controlvector.recommended_scale", "cvec.recommended_scale", mv)) {
                     rec_scale = static_cast<float>(mv);
                     have_rec_scale = true;
                 }
-                if (ops.get_meta_num(fg.handle, "controlvector.recommended_scale2", &mv, ops.ctx) && std::isfinite(mv)) {
+                if (read_meta_num("controlvector.recommended_scale2", "cvec.recommended_scale2", mv)) {
                     rec_scale2 = static_cast<float>(mv);
                     have_rec_scale2 = true;
                 }
-                if (ops.get_meta_num(fg.handle, "controlvector.scale2_ratio", &mv, ops.ctx) && std::isfinite(mv)) {
+                if (read_meta_num("controlvector.scale2_ratio", "cvec.scale2_ratio", mv)) {
                     scale2_ratio = static_cast<float>(mv);
                     have_scale2_ratio = true;
+                }
+                for (int ax = 0; ax < 4; ++ax) {
+                    const int k_idx = ax + 3;
+                    const std::string k_rec1 = "controlvector.recommended_scale" + std::to_string(k_idx);
+                    const std::string k_rec2 = "cvec.recommended_scale" + std::to_string(k_idx);
+                    if (read_meta_num(k_rec1.c_str(), k_rec2.c_str(), mv)) {
+                        rec_extra[(size_t) ax] = static_cast<float>(mv);
+                        have_rec_extra[(size_t) ax] = true;
+                    }
+                    const std::string k_rat1 = "controlvector.scale" + std::to_string(k_idx) + "_ratio";
+                    const std::string k_rat2 = "cvec.scale" + std::to_string(k_idx) + "_ratio";
+                    if (read_meta_num(k_rat1.c_str(), k_rat2.c_str(), mv)) {
+                        ratio_extra[(size_t) ax] = static_cast<float>(mv);
+                        have_ratio_extra[(size_t) ax] = true;
+                    }
                 }
             }
             int found = 0;
@@ -268,10 +314,19 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                     return false;
                 }
                 const std::string tname = t.name != nullptr ? t.name : "";
-                const bool is_dir1 = (tname.rfind("direction.", 0) == 0);
-                const bool is_dir2 = (!is_dir1 && tname.rfind("direction2.", 0) == 0);
-                if (!is_dir1 && !is_dir2) continue;
-                const char* num_str = tname.c_str() + (is_dir1 ? 10 : 11);
+                int axis_idx = -1;   // 0 = direction., 1 = direction2., 2..5 = direction3..6.
+                const char* num_str = nullptr;
+                if (tname.rfind("direction.", 0) == 0) {
+                    axis_idx = 0;
+                    num_str = tname.c_str() + 10;
+                } else if (tname.size() > 11 && tname.rfind("direction", 0) == 0 &&
+                           tname[9] >= '2' && tname[9] <= '6' && tname[10] == '.') {
+                    axis_idx = (tname[9] - '1');
+                    num_str = tname.c_str() + 11;
+                } else {
+                    continue;
+                }
+                const bool is_dir1 = (axis_idx == 0);
                 char* num_end = nullptr;
                 const long l = std::strtol(num_str, &num_end, 10);
                 if (num_end == num_str || *num_end != '\0') continue;
@@ -349,14 +404,26 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                         }
                     }
                     if (!all_finite) {
-                        std::fprintf(stderr, "architec generate: control vector warning: skipping non-finite direction2 layer %ld in %s\n",
-                                     l, path.c_str());
+                        std::fprintf(stderr, "architec generate: control vector warning: skipping non-finite direction%d layer %ld in %s\n",
+                                     axis_idx + 1, l, path.c_str());
                         continue;
                     }
-                    for (int64_t j = 0; j < N; ++j) {
-                        data2[static_cast<size_t>(l * N + j)] += tmp2[static_cast<size_t>(j)];
+                    if (axis_idx == 1) {
+                        for (int64_t j = 0; j < N; ++j) {
+                            data2[static_cast<size_t>(l * N + j)] += tmp2[static_cast<size_t>(j)];
+                        }
+                        have2[static_cast<size_t>(l)] = true;
+                    } else {
+                        const size_t ax = static_cast<size_t>(axis_idx - 2);
+                        if (extra_data[ax].empty()) {
+                            extra_data[ax].assign(static_cast<size_t>(L * N), 0.0);
+                            extra_have[ax].assign(static_cast<size_t>(L), false);
+                        }
+                        for (int64_t j = 0; j < N; ++j) {
+                            extra_data[ax][static_cast<size_t>(l * N + j)] += tmp2[static_cast<size_t>(j)];
+                        }
+                        extra_have[ax][static_cast<size_t>(l)] = true;
                     }
-                    have2[static_cast<size_t>(l)] = true;
                 }
             }
             if (found == 0) {
@@ -375,6 +442,16 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
             scale2_ratio = std::isfinite(r) ? static_cast<float>(r) : 1.0f;
         } else {
             scale2_ratio = 1.0f;
+        }
+    }
+    for (int ax = 0; ax < 4; ++ax) {
+        if (!have_ratio_extra[(size_t) ax]) {
+            if (have_rec_scale && have_rec_extra[(size_t) ax] && std::fabs(rec_scale) > 1e-12f) {
+                const double r = static_cast<double>(rec_extra[(size_t) ax]) / static_cast<double>(rec_scale);
+                ratio_extra[(size_t) ax] = std::isfinite(r) ? static_cast<float>(r) : 1.0f;
+            } else {
+                ratio_extra[(size_t) ax] = 1.0f;
+            }
         }
     }
 
@@ -420,11 +497,25 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
     std::vector<std::vector<float>> layers2(static_cast<size_t>(L));
     std::vector<uint8_t> active2(static_cast<size_t>(L), 0);
 
+    std::array<std::vector<float>, 4> extra_dirs_out;
+    std::array<std::vector<float>, 4> extra_s_out;
+    std::array<int, 4> steered_extra{};
+    bool any_extra_input = false;
+    for (int ax = 0; ax < 4; ++ax) {
+        if (!extra_data[(size_t) ax].empty()) {
+            any_extra_input = true;
+            extra_dirs_out[(size_t) ax].assign(static_cast<size_t>(L * N), 0.0f);
+            extra_s_out[(size_t) ax].assign(static_cast<size_t>(L), 0.0f);
+        }
+    }
+
     int steered = 0;
     int steered_rank2 = 0;
     constexpr double kMinNorm = 1e-6;
     std::vector<double> u1_f64(static_cast<size_t>(N));
     std::vector<double> u2_f64(static_cast<size_t>(N));
+    std::vector<double> uk_f64(any_extra_input ? static_cast<size_t>(N) : 0u);
+    std::vector<std::vector<double>> mgs_basis;
 
     for (int64_t l = first; l <= last; ++l) {
         const int64_t src = single >= 0 ? single : l;
@@ -521,6 +612,69 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
                 }
             }
         }
+
+        // Stage 5B (v4): optional Rank-3..6 orthonormalization via FP64 2-pass Modified Gram-Schmidt.
+        if (any_extra_input) {
+            mgs_basis.clear();
+            mgs_basis.push_back(u1_f64);
+            if (active2[static_cast<size_t>(l)] != 0) mgs_basis.push_back(u2_f64);
+            for (int ax = 0; ax < 4; ++ax) {
+                if (extra_have[(size_t) ax].empty() || !extra_have[(size_t) ax][static_cast<size_t>(src)]) continue;
+                const double* dk = extra_data[(size_t) ax].data() + static_cast<size_t>(src * N);
+                double raw_nrm2 = 0.0;
+                bool fink = true;
+                for (int64_t j = 0; j < N; ++j) {
+                    const double v = dk[j];
+                    if (!std::isfinite(v)) { fink = false; break; }
+                    raw_nrm2 += v * v;
+                }
+                const double raw_nrm = fink ? std::sqrt(raw_nrm2) : 0.0;
+                if (!fink || !std::isfinite(raw_nrm) || raw_nrm < kMinNorm) continue;
+                for (int64_t j = 0; j < N; ++j) uk_f64[static_cast<size_t>(j)] = dk[j] / raw_nrm;
+                // 2-pass Modified Gram-Schmidt in FP64 against all accepted earlier orthonormal axes.
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (const auto& ub : mgs_basis) {
+                        double proj = 0.0;
+                        for (int64_t j = 0; j < N; ++j) proj += ub[static_cast<size_t>(j)] * uk_f64[static_cast<size_t>(j)];
+                        for (int64_t j = 0; j < N; ++j) uk_f64[static_cast<size_t>(j)] -= proj * ub[static_cast<size_t>(j)];
+                    }
+                }
+                double orth_nrm2 = 0.0;
+                for (int64_t j = 0; j < N; ++j) {
+                    const double o = uk_f64[static_cast<size_t>(j)];
+                    orth_nrm2 += o * o;
+                }
+                const double orth_nrm = std::sqrt(orth_nrm2);
+                if (!std::isfinite(orth_nrm) || orth_nrm < kMinNorm) continue;
+                for (int64_t j = 0; j < N; ++j) uk_f64[static_cast<size_t>(j)] /= orth_nrm;
+
+                float eff_sk = 0.0f;
+                if (cvec_mode == 0) {
+                    eff_sk = static_cast<float>(nrm * static_cast<double>(ratio_extra[(size_t) ax]));
+                } else if (has_cvec_scale2 && std::isfinite(cvec_scale2) && cvec_scale2 != 0.0f) {
+                    const double denom = std::fabs(scale2_ratio) > 1e-6f ? static_cast<double>(scale2_ratio) : 1.0;
+                    eff_sk = static_cast<float>(static_cast<double>(cvec_scale2) * static_cast<double>(ratio_extra[(size_t) ax]) / denom);
+                }
+                if (std::isfinite(eff_sk) && eff_sk != 0.0f) {
+                    auto& dst_dir = extra_dirs_out[(size_t) ax];
+                    auto& dst_s = extra_s_out[(size_t) ax];
+                    if (cvec_mode == 0) {
+                        dst_s[static_cast<size_t>(l)] = eff_sk;
+                        for (int64_t j = 0; j < N; ++j) {
+                            dst_dir[static_cast<size_t>(l * N + j)] = static_cast<float>(uk_f64[static_cast<size_t>(j)]);
+                        }
+                    } else {
+                        dst_s[static_cast<size_t>(l)] = 1.0f;
+                        for (int64_t j = 0; j < N; ++j) {
+                            dst_dir[static_cast<size_t>(l * N + j)] =
+                                static_cast<float>(uk_f64[static_cast<size_t>(j)] * static_cast<double>(eff_sk));
+                        }
+                    }
+                    ++steered_extra[(size_t) ax];
+                    mgs_basis.push_back(uk_f64);
+                }
+            }
+        }
     }
 
     if (steered == 0) {
@@ -544,33 +698,51 @@ inline bool load_control_vectors_host(const std::vector<ControlVecSpec>& cvec_fi
     out.scale2_ratio = scale2_ratio;
     out.basis_type = std::move(basis_type);
     out.steered_rank2 = steered_rank2;
+    out.apply_target = apply_target;
+    out.apply_target_str = std::move(apply_target_str);
+    out.recommended_scales_extra = rec_extra;
+    out.scale_ratios_extra = ratio_extra;
+    out.steered_extra = steered_extra;
+
+    int eff_rank = (steered_rank2 > 0) ? 2 : 1;
+    for (int ax = 0; ax < 4; ++ax) {
+        if (steered_extra[(size_t) ax] > 0) {
+            out.extra_dirs[(size_t) ax] = std::move(extra_dirs_out[(size_t) ax]);
+            out.extra_scales[(size_t) ax] = std::move(extra_s_out[(size_t) ax]);
+            eff_rank = std::max(eff_rank, ax + 3);
+        } else {
+            out.extra_dirs[(size_t) ax].clear();
+            out.extra_scales[(size_t) ax].clear();
+        }
+    }
 
     if (steered_rank2 > 0) {
-        out.rank = 2;
         out.dir2 = std::move(dir2);
         out.scales2 = std::move(s2);
         out.layers2 = std::move(layers2);
         out.active2 = std::move(active2);
     } else {
-        out.rank = 1;
         out.dir2.clear();
         out.scales2.clear();
         out.layers2.clear();
         out.active2.clear();
     }
+    out.rank = eff_rank;
 
     out.summary = std::string(cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" +
                   std::to_string(last) + (single >= 0 ? ":single" + std::to_string(single) : "") +
-                  (out.rank == 2 ? ":r2" : "");
+                  (out.rank >= 2 ? (":r" + std::to_string(out.rank)) : "") +
+                  (out.apply_target == 1 ? ":bw" : "");
 
     const float log_scale = cvec_files.empty() ? 1.0f : cvec_files.front().scale;
-    if (out.rank == 2) {
+    if (out.rank >= 2) {
         const float log_scale2 = has_cvec_scale2 ? cvec_scale2 : (cvec_mode == 0 ? log_scale * scale2_ratio : 0.0f);
         std::fprintf(stderr,
-                     "architec generate: control vector mode = %s, rank = 2 (%d layers r2), dir = %s, layers %d..%d (%d steered), scale = %.3f, scale2 = %.3f\n",
-                     cvec_mode == 0 ? "project" : "add", steered_rank2,
+                     "architec generate: control vector mode = %s, rank = %d (%d layers r2), dir = %s, layers %d..%d (%d steered), scale = %.3f, scale2 = %.3f%s\n",
+                     cvec_mode == 0 ? "project" : "add", out.rank, steered_rank2,
                      cvec_single == -2 ? "shared" : (single >= 0 ? "single" : "per-layer"),
-                     first, last, steered, log_scale, log_scale2);
+                     first, last, steered, log_scale, log_scale2,
+                     out.apply_target == 1 ? ", target = branch_writes" : "");
     } else {
         // compatible with llama.cpp / Strata control-vector startup log
         std::fprintf(stderr, "architec generate: control vector mode = %s, dir = %s, layers %d..%d (%d steered), scale = %.3f\n",

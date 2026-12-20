@@ -340,17 +340,24 @@ void test_host_loader_and_cli() {
             CHECK(pr.status == archi_own::cli::ParseResult::Status::error);
         }
         {
+            // Stage 5B: On-Policy Pass-2 steered tap allows --cvec-tap-in/out + --control-vector / --cvec-scale2.
             archi_own::cli::Options o;
             o.cvec_tap_in = "in.acvi";
             o.cvec_tap_out = "out.acvt";
             o.cvec_files = {{"rank2.gguf", 1.75f}};
             bool ht = false;
             std::string tap_err;
-            CHECK(!archi_own::cvec_tap_b70::apply_tap_mode_options(o, ht, tap_err));
+            {
+                archi_own::cvec_tap_b70::ScopedTapModeGuard restore(false);
+                CHECK(archi_own::cvec_tap_b70::apply_tap_mode_options(o, ht, tap_err));
+            }
             o.cvec_files.clear();
             o.cvec_scale2_set = true;
             o.cvec_scale2 = 1.50f;
-            CHECK(!archi_own::cvec_tap_b70::apply_tap_mode_options(o, ht, tap_err));
+            {
+                archi_own::cvec_tap_b70::ScopedTapModeGuard restore(false);
+                CHECK(archi_own::cvec_tap_b70::apply_tap_mode_options(o, ht, tap_err));
+            }
         }
     }
 }
@@ -1002,11 +1009,185 @@ void test_gpu_cvec_parity_and_graph() {
                 worst_rel_apply, worst_rel_graph, worst_rel_prefill, nonfinite_total, canary_broken);
 }
 
+void test_stage5b_h_rank5_mgs_cvec_meta_and_branch() {
+    namespace kvb = archi_own::kv_grow_b70;
+    namespace gpu = archi::gpu;
+    namespace ks = archi::kernels;
+
+    constexpr int64_t kL = 48;
+    constexpr int64_t kN = 2560;
+    constexpr int64_t kHC = 4;
+    constexpr int kFirst = 8;
+    constexpr int kLast = 39;
+    constexpr int kLayer = 22;
+
+    struct MockFile {
+        std::vector<std::string> names;
+        std::vector<std::vector<float>> vecs;
+    } mf;
+    for (int l = kFirst; l <= kLast; ++l) {
+        std::vector<float> base(kN);
+        for (int64_t d = 0; d < kN; ++d) base[(size_t) d] = det_val(1700000 + l * 4096 + d);
+        for (int r = 1; r <= 5; ++r) {
+            std::vector<float> v(kN);
+            for (int64_t d = 0; d < kN; ++d) {
+                v[(size_t) d] = det_val(1800000 + r * 250000 + l * 4096 + d) + 0.30f * base[(size_t) d];
+            }
+            mf.names.push_back((r == 1 ? std::string("direction.") : ("direction" + std::to_string(r) + ".")) + std::to_string(l));
+            mf.vecs.push_back(std::move(v));
+        }
+    }
+    kvb::ControlVecFileOps fops{};
+    fops.ctx = &mf;
+    fops.open_file = [](const char*, std::string*, void* ctx) -> void* { return ctx; };
+    fops.close_file = [](void*, void*) {};
+    fops.get_meta_string = [](void*, const char* key, std::string* out, void*) -> bool {
+        if (std::strcmp(key, "general.architecture") == 0) { *out = "controlvector"; return true; }
+        if (std::strcmp(key, "cvec.apply_target") == 0) { *out = "branch_writes"; return true; }
+        return false;
+    };
+    fops.get_meta_num = [](void*, const char* key, double* out, void*) -> bool {
+        if (std::strcmp(key, "cvec.rank") == 0) { *out = 5.0; return true; }
+        if (std::strcmp(key, "cvec.layer_start") == 0) { *out = 8.0; return true; }
+        if (std::strcmp(key, "cvec.layer_end") == 0) { *out = 39.0; return true; }
+        if (std::strcmp(key, "cvec.recommended_scale") == 0) { *out = 1.4; return true; }
+        if (std::strcmp(key, "cvec.scale2_ratio") == 0) { *out = 0.85; return true; }
+        if (std::strcmp(key, "cvec.scale3_ratio") == 0) { *out = 0.70; return true; }
+        if (std::strcmp(key, "cvec.scale4_ratio") == 0) { *out = 0.55; return true; }
+        if (std::strcmp(key, "cvec.scale5_ratio") == 0) { *out = 0.40; return true; }
+        return false;
+    };
+    fops.tensor_count = [](void* h, void*) -> int64_t {
+        return static_cast<int64_t>(static_cast<MockFile*>(h)->names.size());
+    };
+    fops.get_tensor = [](void* h, int64_t idx, kvb::ControlVecTensorInfo* out, std::string*, void*) -> bool {
+        auto* m = static_cast<MockFile*>(h);
+        out->name = m->names[(size_t) idx].c_str();
+        out->type = 0;
+        out->n_elements = m->vecs[(size_t) idx].size();
+        out->data = m->vecs[(size_t) idx].data();
+        out->raw_data = out->data;
+        return true;
+    };
+
+    kvb::ControlVecHostResult res;
+    std::string err;
+    std::vector<kvb::ControlVecSpec> specs{{"mock_h_v4_r5.gguf", 1.0f}};
+    CHECK(kvb::load_control_vectors_host(specs, kL, kN, 0, -1, -1, -1, fops, res, err));
+    CHECK(res.rank == 5 && res.apply_target == 1);
+    CHECK(res.first == 8 && res.last == 39);
+
+    const float* bases[5] = {
+        res.dir.data() + (size_t) (kLayer * kN),
+        res.dir2.data() + (size_t) (kLayer * kN),
+        res.extra_dirs[0].data() + (size_t) (kLayer * kN),
+        res.extra_dirs[1].data() + (size_t) (kLayer * kN),
+        res.extra_dirs[2].data() + (size_t) (kLayer * kN),
+    };
+    for (int a = 0; a < 5; ++a) {
+        for (int b = a; b < 5; ++b) {
+            double dp = 0.0;
+            for (int64_t d = 0; d < kN; ++d) dp += (double) bases[a][d] * (double) bases[b][d];
+            CHECK(std::fabs(dp - ((a == b) ? 1.0 : 0.0)) < 1e-5);
+        }
+    }
+
+    CHECK(ks::cvec_upload(res.dir, res.scales, res.dir2, res.scales2,
+                          res.extra_dirs, res.extra_scales, res.apply_target,
+                          0, res.first, res.last, kN, kHC, err));
+    CHECK(ks::cvec().rank == 5 && ks::cvec().apply_target == 1);
+
+    void* st = gpu::stream_create();
+    CHECK(st != nullptr);
+    constexpr int64_t kT = 2;
+    const size_t nR = (size_t) (kT * kHC * kN);
+    const size_t nX = (size_t) (kT * kN);
+    std::vector<float> hR0(nR), hX0(nX);
+    for (size_t i = 0; i < nR; ++i) hR0[i] = det_val(2500000 + (int64_t) i);
+    for (size_t i = 0; i < nX; ++i) hX0[i] = det_val(2600000 + (int64_t) i);
+    float *dR = nullptr, *dX = nullptr;
+    CHECK(gpu::alloc_device(&dR, nR * sizeof(float)));
+    CHECK(gpu::alloc_device(&dX, nX * sizeof(float)));
+
+    const float sc_vals[5] = {
+        res.scales[(size_t) kLayer],
+        res.scales2[(size_t) kLayer],
+        res.extra_scales[0][(size_t) kLayer],
+        res.extra_scales[1][(size_t) kLayer],
+        res.extra_scales[2][(size_t) kLayer],
+    };
+
+    ks::cvec_set_scale(1.0f);
+    CHECK(gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+    ks::cvec_apply(dR, kLayer, kT, kHC * kN, nullptr, 0, nullptr, 0, false, st);
+    CHECK(gpu::stream_sync(st));
+    std::vector<float> gotR(nR);
+    CHECK(gpu::copy(gotR.data(), dR, nR * sizeof(float)));
+    double worst_r5 = 0.0;
+    for (int64_t t = 0; t < kT; ++t) {
+        for (int64_t c = 0; c < kHC; ++c) {
+            const size_t base_off = (size_t) ((t * kHC + c) * kN);
+            double dots[5] = {};
+            for (int a = 0; a < 5; ++a) {
+                for (int64_t d = 0; d < kN; ++d) dots[a] += (double) hR0[base_off + (size_t) d] * (double) bases[a][d];
+                dots[a] *= (double) sc_vals[a];
+            }
+            for (int64_t d = 0; d < kN; ++d) {
+                double ref = (double) hR0[base_off + (size_t) d];
+                for (int a = 0; a < 5; ++a) ref -= dots[a] * (double) bases[a][d];
+                worst_r5 = std::max(worst_r5, std::fabs((double) gotR[base_off + (size_t) d] - ref) / std::max(std::fabs(ref), 1.0));
+            }
+        }
+    }
+    CHECK(worst_r5 < 1e-5);
+
+    CHECK(gpu::copy(dX, hX0.data(), nX * sizeof(float)));
+    ks::cvec_apply_branch(dX, kLayer, kT, kN, st);
+    CHECK(gpu::stream_sync(st));
+    std::vector<float> gotX(nX);
+    CHECK(gpu::copy(gotX.data(), dX, nX * sizeof(float)));
+    double worst_br = 0.0;
+    for (int64_t t = 0; t < kT; ++t) {
+        const size_t base_off = (size_t) (t * kN);
+        double dots[5] = {};
+        for (int a = 0; a < 5; ++a) {
+            for (int64_t d = 0; d < kN; ++d) dots[a] += (double) hX0[base_off + (size_t) d] * (double) bases[a][d];
+            dots[a] *= (double) sc_vals[a];
+        }
+        for (int64_t d = 0; d < kN; ++d) {
+            double ref = (double) hX0[base_off + (size_t) d];
+            for (int a = 0; a < 5; ++a) ref -= dots[a] * (double) bases[a][d];
+            worst_br = std::max(worst_br, std::fabs((double) gotX[base_off + (size_t) d] - ref) / std::max(std::fabs(ref), 1.0));
+        }
+    }
+    CHECK(worst_br < 1e-5);
+
+    ks::cvec_set_scale(0.0f);
+    CHECK(gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+    CHECK(gpu::copy(dX, hX0.data(), nX * sizeof(float)));
+    ks::cvec_apply(dR, kLayer, kT, kHC * kN, nullptr, 0, nullptr, 0, false, st);
+    ks::cvec_apply_branch(dX, kLayer, kT, kN, st);
+    CHECK(gpu::stream_sync(st));
+    CHECK(gpu::copy(gotR.data(), dR, nR * sizeof(float)));
+    CHECK(gpu::copy(gotX.data(), dX, nX * sizeof(float)));
+    CHECK(std::memcmp(gotR.data(), hR0.data(), nR * sizeof(float)) == 0);
+    CHECK(std::memcmp(gotX.data(), hX0.data(), nX * sizeof(float)) == 0);
+
+    CHECK(ks::cvec_upload(res.dir, res.scales, 0, res.first, res.last, kN, kHC, err));
+    CHECK(ks::cvec().rank == 1 && ks::cvec().apply_target == 0);
+    for (int ax = 0; ax < 4; ++ax) CHECK(ks::cvec().dir_extra[(size_t) ax] == nullptr);
+
+    gpu::stream_destroy(st);
+    gpu::free(dR);
+    gpu::free(dX);
+}
+
 }  // namespace
 
 int main() {
     test_host_loader_and_cli();
     test_gpu_cvec_parity_and_graph();
+    test_stage5b_h_rank5_mgs_cvec_meta_and_branch();
     std::printf("archi_cvec_test: %d/%d passed\n", g_cases - g_fail, g_cases);
     return g_fail == 0 ? 0 : 1;
 }

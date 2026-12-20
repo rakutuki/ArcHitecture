@@ -993,7 +993,9 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         }
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
-        bool pending = l > 0 && !cvec().covers(l - 1);
+        const bool prev_cvec_applied = l > 0 && cvec().covers(l - 1) &&
+            !(loop_on && loop_pass > 0 && (l - 1) >= L.kCoreBegin && (l - 1) < L.kCoreEnd);
+        bool pending = l > 0 && !prev_cvec_applied;
         if (pend_ovr >= 0) pending = pend_ovr != 0;   // Wave 5b: after a flush / bridge R_ is materialized
         if (l == 1 && ple_on) {
             if (ple_late && grp == 0) {
@@ -1822,14 +1824,16 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
             if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
         }
         stamp(l, 24, grp);
+        // Post-v1.15.1 Stage 5B (NO-GO 8 guard): never re-inject ControlVector on F-loop Core layers during extra passes (loop_pass > 0).
+        const bool cvec_this_pass = cvec().covers(l) && !(loop_on && loop_pass > 0 && l >= L.kCoreBegin && l < L.kCoreEnd);
         if (l == g.n_layers - 1) {
             if (dec_batch) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-            if (cvec().covers(l)) {
+            if (cvec_this_pass) {
                 if (batch_rec_ && batch_cvec_scales != nullptr) cvec_apply_rows(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, batch_cvec_scales + tb, cs);
                 else cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
             }
-        } else if (cvec().covers(l)) {
+        } else if (cvec_this_pass) {
             if (batch_rec_ && batch_cvec_scales != nullptr) cvec_apply_rows(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, batch_cvec_scales + tb, cs);
             else cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
@@ -1863,7 +1867,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         const int core_b = L.kCoreBegin, core_e = L.kCoreEnd;
         // the deferred hyper-connection write of layer l_done, materialized into R_ (a control vector's post() already did it in place)
         auto flush_hc = [&](int64_t l_done) {
-            if (cvec().covers(l_done)) return;
+            if (cvec().covers(l_done) && !(loop_on && loop_pass > 0 && l_done >= core_b && l_done < core_e)) return;
             if (dec_batch) gr_write_multi(Rt(0), bo_, inj2_, gs, Rt(0), T, cs);
             else for (int t = 0; t < T; ++t) gr_write(Rt(t), bo_ + (size_t) t * N, inj2_ + (size_t) t * HC, gs, Rt(t), cs);
         };

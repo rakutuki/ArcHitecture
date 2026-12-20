@@ -282,10 +282,21 @@ bool load_control_vectors(const Opts& o, const Geo& g, std::string& summary, uin
         b.i64("single", res.single);
         b.bytes("dir", res.dir.data(), res.dir.size() * sizeof(float));
         b.bytes("scale", res.scales.data(), res.scales.size() * sizeof(float));
-        if (res.rank == 2 && !res.dir2.empty() && !res.scales2.empty()) {
-            b.i64("rank", 2);
+        if (res.rank >= 2 && !res.dir2.empty() && !res.scales2.empty()) {
+            b.i64("rank", res.rank);
             b.bytes("dir2", res.dir2.data(), res.dir2.size() * sizeof(float));
             b.bytes("scale2", res.scales2.data(), res.scales2.size() * sizeof(float));
+            for (int ax = 0; ax < 4; ++ax) {
+                if (!res.extra_dirs[(size_t) ax].empty() && !res.extra_scales[(size_t) ax].empty()) {
+                    const std::string dn = "dir" + std::to_string(ax + 3);
+                    const std::string sn = "scale" + std::to_string(ax + 3);
+                    b.bytes(dn.c_str(), res.extra_dirs[(size_t) ax].data(), res.extra_dirs[(size_t) ax].size() * sizeof(float));
+                    b.bytes(sn.c_str(), res.extra_scales[(size_t) ax].data(), res.extra_scales[(size_t) ax].size() * sizeof(float));
+                }
+            }
+        }
+        if (res.apply_target != 0) {
+            b.i64("apply_target", res.apply_target);
         }
         digest = b.digest();
         if (digest == 0) digest = 1;   // 0 means "none loaded"

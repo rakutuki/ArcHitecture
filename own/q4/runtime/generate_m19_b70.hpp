@@ -60,6 +60,11 @@ struct CvecOpsT {
     static archi_own::kv_grow_b70::ControlVecFileOps file_ops() { return ge::make_control_vec_file_ops<GgufFileT>(); }
     template <class M, class E, class Hc>
     static bool upload(const archi_own::kv_grow_b70::ControlVecHostResult& res, M mode, E n_embd, Hc hc, std::string& err) {
+        if (res.rank >= 3 || res.apply_target != 0) {
+            return UploadFn::upload(res.dir, res.scales, res.dir2, res.scales2,
+                                    res.extra_dirs, res.extra_scales, res.apply_target,
+                                    mode, res.first, res.last, n_embd, hc, err);
+        }
         if (res.rank == 2 && !res.dir2.empty() && !res.scales2.empty()) {
             return UploadFn::upload(res.dir, res.scales, res.dir2, res.scales2, mode, res.first, res.last, n_embd, hc, err);
         }

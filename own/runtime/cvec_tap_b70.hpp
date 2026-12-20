@@ -24,9 +24,13 @@ inline constexpr char kAcviMagic[4] = {'A', 'C', 'V', 'I'};
 inline constexpr char kAcvtMagic[4] = {'A', 'C', 'V', 'T'};
 inline constexpr uint32_t kFormatVersion = 1;
 inline constexpr uint32_t kMaxSamples = 4096;
-inline constexpr uint32_t kMaxProbeTokens = 64;
+inline constexpr uint32_t kMaxProbeTokens = 256;
 inline constexpr uint32_t kMaxPromptTokens = 8192;
 inline constexpr uint32_t kFlagStreamAveraged = 1u << 0;
+inline constexpr uint32_t kFlagRolloutTap = 1u << 1;
+inline constexpr uint32_t kFlagRolloutWindowed = 1u << 2;
+inline constexpr uint32_t kFlagHeadReadoutWeighted = 1u << 3;
+inline constexpr uint32_t kFlagSteeredTap = 1u << 4;
 
 // ------------------------------------------------------------------------------------------------ file helpers
 namespace detail {
@@ -233,16 +237,8 @@ inline bool apply_tap_mode_options(Opts& o, bool& have_tokens, std::string& err)
         err = "architec generate: --cvec-tap-in/--cvec-tap-out cannot be combined with --serve";
         return false;
     }
-    if (!o.cvec_files.empty()) {
-        err = "architec generate: --cvec-tap-in/--cvec-tap-out cannot be combined with --control-vector";
-        return false;
-    }
-    if constexpr (requires { o.cvec_scale2_set; }) {
-        if (o.cvec_scale2_set) {
-            err = "architec generate: --cvec-tap-in/--cvec-tap-out cannot be combined with --cvec-scale2";
-            return false;
-        }
-    }
+    // Post-v1.15.1 Stage 5B: On-Policy Pass-2 steered tap allows combining --cvec-tap-in/--cvec-tap-out
+    // with --control-vector / --control-vector-scaled / --cvec-scale2 (sets kFlagSteeredTap in ACVT header).
     if (!have_tokens) {
         o.tokens = {248045};
         o.max_new = 1;
@@ -301,7 +297,7 @@ struct ScopedTapGuard {
     ~ScopedTapGuard() { g_active_sink = nullptr; }
 };
 
-// ------------------------------------------------------------------------------------------------ stream average
+// ------------------------------------------------------------------------------------------------ stream average & weighted readout
 inline void average_streams_to_f32(const float* raw_hc_n, int64_t n_layers, int64_t hc, int64_t n_embd, float* out_l_n) {
     for (int64_t l = 0; l < n_layers; ++l)
         for (int64_t d = 0; d < n_embd; ++d) {
@@ -309,6 +305,40 @@ inline void average_streams_to_f32(const float* raw_hc_n, int64_t n_layers, int6
             for (int64_t c = 0; c < hc; ++c) sum += (double) raw_hc_n[(size_t) ((l * hc + c) * n_embd + d)];
             out_l_n[(size_t) (l * n_embd + d)] = (float) (sum / (double) hc);
         }
+}
+
+/// Weighted hc-stream residual readout [n_layers, hc, n_embd] -> [n_layers, n_embd] (L1-normalized in FP64).
+/// Falls back to uniform 1/hc averaging when `stream_weights` is null, non-finite, or zero-L1.
+inline void readout_weighted_streams_to_f32(const float* raw_hc_n, int64_t n_layers, int64_t hc, int64_t n_embd,
+                                            const float* stream_weights, float* out_l_n) {
+    if (hc <= 0 || n_layers <= 0 || n_embd <= 0) return;
+    std::vector<double> w((size_t) hc, 1.0 / (double) hc);
+    if (stream_weights != nullptr) {
+        double l1 = 0.0;
+        bool ok = true;
+        for (int64_t c = 0; c < hc; ++c) {
+            const double wc = (double) stream_weights[c];
+            if (!std::isfinite(wc)) { ok = false; break; }
+            l1 += std::fabs(wc);
+        }
+        if (ok && l1 > 1e-12 && std::isfinite(l1)) {
+            for (int64_t c = 0; c < hc; ++c) w[(size_t) c] = (double) stream_weights[c] / l1;
+        }
+    }
+    for (int64_t l = 0; l < n_layers; ++l) {
+        for (int64_t d = 0; d < n_embd; ++d) {
+            double acc = 0.0;
+            for (int64_t c = 0; c < hc; ++c) {
+                acc += w[(size_t) c] * (double) raw_hc_n[(size_t) ((l * hc + c) * n_embd + d)];
+            }
+            out_l_n[(size_t) (l * n_embd + d)] = (float) acc;
+        }
+    }
+}
+
+inline bool tap_readout_enabled_env() noexcept {
+    const char* v = std::getenv("ARCHI_CVEC_TAP_READOUT");
+    return !(v != nullptr && v[0] == '0' && v[1] == '\0');
 }
 
 // ------------------------------------------------------------------------------------------------ batch driver
@@ -390,10 +420,22 @@ inline int run_cvec_tap_batch(B& b) {
         return true;
     };
 
+    const bool steered_tap = !o.cvec_files.empty();
+    bool use_head_readout = false;
+    if (tap_readout_enabled_env()) {
+        if constexpr (requires { O::core_lm_head_mix(wt, g, ss.block, main_cs, err); ss.block.mixed; }) {
+            use_head_readout = (wt.find("output_hc_norm.weight") != nullptr &&
+                                wt.find("output_hc_down.weight") != nullptr &&
+                                wt.find("output_hc_up.weight") != nullptr);
+        }
+    }
+    const uint32_t acvt_flags = (use_head_readout ? kFlagHeadReadoutWeighted : kFlagStreamAveraged) |
+                                (steered_tap ? kFlagSteeredTap : 0u);
+
     AcvtWriter writer;
     const uint32_t n_samples = (uint32_t) acvi.samples.size();
     if (!writer.open(o.cvec_tap_out, n_samples, (uint32_t) g.n_layers, (uint32_t) g.n_embd, acvi.max_probe_tokens,
-                     kFlagStreamAveraged, ferr))
+                     acvt_flags, ferr))
         return fail(ferr);
 
     TapSink sink;
@@ -441,8 +483,6 @@ inline int run_cvec_tap_batch(B& b) {
         if (!O::gpu_stream_sync(main_cs)) return fail(std::string("stream sync failed: ") + O::gpu_last_error());
         if (!sink.all_captured()) return fail("not every layer was tapped in sample " + std::to_string(si));
 
-        average_streams_to_f32(sink.raw_stage.data(), g.n_layers, g.hc, g.n_embd, avg.data());
-
         if (acvi.max_probe_tokens > 0) {
             if (!sample_next((uint64_t) (cur_target_end - 1), probe_ids[0])) return 1;
             ss.ple_prev[0] = cur_target_end >= 2 ? (int32_t) toks64[(size_t) (cur_target_end - 2)] : -1;
@@ -456,6 +496,25 @@ inline int run_cvec_tap_batch(B& b) {
                 ss.ple_prev[1] = (int32_t) prev_tok;
                 if (!sample_next((uint64_t) pos, probe_ids[p])) return 1;
             }
+        }
+
+        if (use_head_readout) {
+            if constexpr (requires { O::core_lm_head_mix(wt, g, ss.block, main_cs, err); ss.block.mixed; }) {
+                const size_t layer_bytes = (size_t) (g.hc * g.n_embd) * sizeof(float);
+                const size_t out_bytes = (size_t) g.n_embd * sizeof(float);
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const float* src_l = sink.raw_stage.data() + (size_t) (l * g.hc * g.n_embd);
+                    if (!O::gpu_copy_async(ss.R, src_l, layer_bytes, main_cs)) return fail("head readout H2D failed");
+                    if (!O::core_lm_head_mix(wt, g, ss.block, main_cs, err)) return fail("head readout mix failed: " + err);
+                    if (!O::gpu_copy_async(avg.data() + (size_t) (l * g.n_embd), ss.block.mixed, out_bytes, main_cs))
+                        return fail("head readout D2H failed");
+                }
+                if (!O::gpu_stream_sync(main_cs)) return fail(std::string("head readout sync failed: ") + O::gpu_last_error());
+            } else {
+                average_streams_to_f32(sink.raw_stage.data(), g.n_layers, g.hc, g.n_embd, avg.data());
+            }
+        } else {
+            average_streams_to_f32(sink.raw_stage.data(), g.n_layers, g.hc, g.n_embd, avg.data());
         }
 
         if (!writer.write_sample(probe_ids.data(), probe_ids.size(), avg.data(), avg.size(), ferr)) return fail(ferr);

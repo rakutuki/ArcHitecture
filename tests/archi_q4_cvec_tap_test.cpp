@@ -294,7 +294,64 @@ static void test_tap_mode_and_loop_disable() {
     CHECK(!tap::apply_tap_mode_options(bad, ht, err));
     bad.serve = false;
     bad.cvec_files.push_back({"x.gguf", 1.0f});
-    CHECK(!tap::apply_tap_mode_options(bad, ht, err));
+    {
+        // Stage 5B: On-Policy Pass-2 steered tap allows --cvec-tap-in/out + --control-vector together.
+        tap::ScopedTapModeGuard restore(false);
+        CHECK(tap::apply_tap_mode_options(bad, ht, err));
+        CHECK(tap::tap_mode_active());
+    }
+    CHECK(!tap::tap_mode_active());
+}
+
+void test_stage5b_q4_readout_256_and_floop_nogo8() {
+    CHECK(tap::kMaxProbeTokens == 256u);
+    CHECK(tap::kFlagHeadReadoutWeighted == (1u << 3));
+    CHECK(tap::kFlagSteeredTap == (1u << 4));
+
+    // Verify 256 probe token ACVI roundtrip
+    const std::string p_in = (std::filesystem::temp_directory_path() / "archi_q4_cvec_tap_256.acvi").string();
+    {
+        std::ofstream f(p_in, std::ios::binary);
+        f.write(tap::kAcviMagic, 4);
+        const uint32_t hdr[3] = {tap::kFormatVersion, 1u, 256u};
+        f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        const uint32_t n_tok = 2u;
+        const int32_t toks[2] = {7, 8};
+        f.write(reinterpret_cast<const char*>(&n_tok), sizeof(n_tok));
+        f.write(reinterpret_cast<const char*>(toks), sizeof(toks));
+    }
+    tap::AcviFile acvi;
+    std::string err;
+    CHECK(tap::read_acvi(p_in, acvi, err));
+    CHECK(acvi.max_probe_tokens == 256u);
+    std::filesystem::remove(p_in);
+
+    // Verify readout_weighted_streams_to_f32
+    constexpr int64_t kL = 2, kHC = 4, kN = 4;
+    std::vector<float> raw((size_t) (kL * kHC * kN), 0.0f);
+    for (int64_t l = 0; l < kL; ++l)
+        for (int64_t c = 0; c < kHC; ++c)
+            for (int64_t d = 0; d < kN; ++d)
+                raw[(size_t) ((l * kHC + c) * kN + d)] = static_cast<float>((l + 1) * 10 + (c + 1) * 2 + d * 0.25f);
+    std::vector<float> avg((size_t) (kL * kN), 0.0f), uni((size_t) (kL * kN), 0.0f), wgt((size_t) (kL * kN), 0.0f);
+    tap::average_streams_to_f32(raw.data(), kL, kHC, kN, avg.data());
+    const float w_uni[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    const float w_non[4] = {0.70f, 0.10f, 0.10f, 0.10f};
+    tap::readout_weighted_streams_to_f32(raw.data(), kL, kHC, kN, w_uni, uni.data());
+    tap::readout_weighted_streams_to_f32(raw.data(), kL, kHC, kN, w_non, wgt.data());
+    for (size_t i = 0; i < avg.size(); ++i) CHECK(std::fabs(avg[i] - uni[i]) < 1e-6f);
+    CHECK(std::fabs(wgt[0] - 13.2f) < 1e-5f);
+
+    // NO-GO 8 mandatory guard: F-loop Core layers [12..27] must ONLY allow ControlVector on pass 0.
+    for (int64_t l = 0; l < 40; ++l) {
+        const bool is_core = (l >= 12 && l < 28);
+        CHECK(tap::floop_cvec_pass_allowed(false, 0, l, 12, 28) == true);
+        CHECK(tap::floop_cvec_pass_allowed(false, 1, l, 12, 28) == true);
+        CHECK(tap::floop_cvec_pass_allowed(false, 2, l, 12, 28) == true);
+        CHECK(tap::floop_cvec_pass_allowed(true,  0, l, 12, 28) == true);
+        CHECK(tap::floop_cvec_pass_allowed(true,  1, l, 12, 28) == !is_core);
+        CHECK(tap::floop_cvec_pass_allowed(true,  2, l, 12, 28) == !is_core);
+    }
 }
 
 int main() {
@@ -305,6 +362,7 @@ int main() {
     test_average();
     test_cli_options_cvec_tap();
     test_tap_mode_and_loop_disable();
+    test_stage5b_q4_readout_256_and_floop_nogo8();
     if (g_fail != 0) { std::fprintf(stderr, "archi_q4_cvec_tap_test: %d FAILED\n", g_fail); return 1; }
     std::printf("archi_q4_cvec_tap_test: all PASS\n");
     return 0;
