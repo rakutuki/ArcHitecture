@@ -408,22 +408,32 @@ struct MgDecodeAttnGqaSplitKernel {
             sycl::group_barrier(grp);
 
             if (q_valid) {
+                constexpr float kLog2E = 1.4426950408889634f;
+                const float kq_log2 = kq_scale * kLog2E;
+                float scores[kBk];
+                float m_blk = -1e30f;
                 for (uint32_t tk = 0u; tk < chunk; ++tk) {
                     const sycl::half* kp = &smem_k[static_cast<size_t>(tk) * head_dim];
-                    const sycl::half* vp = &smem_v[static_cast<size_t>(tk) * head_dim];
                     float dot = 0.0f;
                     for (uint32_t c = 0u; c < d_per_lane; ++c) {
                         dot = sycl::fma(q_reg[c], static_cast<float>(kp[lane + c * 16u]), dot);
                     }
                     dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
-                    const float score = dot * kq_scale;
-                    const float m_new = sycl::fmax(m_loc, score);
-                    const float alpha = (l_loc > 0.0f) ? sycl::exp(m_loc - m_new) : 0.0f;
-                    const float p = sycl::exp(score - m_new);
-                    l_loc = l_loc * alpha + p;
-                    m_loc = m_new;
+                    const float sc = dot * kq_log2;
+                    scores[tk] = sc;
+                    m_blk = sycl::fmax(m_blk, sc);
+                }
+                const float m_new = sycl::fmax(m_loc, m_blk);
+                const float alpha = (l_loc > 0.0f) ? sycl::native::exp2(m_loc - m_new) : 0.0f;
+                l_loc *= alpha;
+                for (uint32_t c = 0u; c < d_per_lane; ++c) acc[c] *= alpha;
+                m_loc = m_new;
+                for (uint32_t tk = 0u; tk < chunk; ++tk) {
+                    const float p = sycl::native::exp2(scores[tk] - m_new);
+                    l_loc += p;
+                    const sycl::half* vp = &smem_v[static_cast<size_t>(tk) * head_dim];
                     for (uint32_t c = 0u; c < d_per_lane; ++c) {
-                        acc[c] = sycl::fma(p, static_cast<float>(vp[lane + c * 16u]), acc[c] * alpha);
+                        acc[c] = sycl::fma(p, static_cast<float>(vp[lane + c * 16u]), acc[c]);
                     }
                 }
             }
@@ -478,7 +488,7 @@ struct MgDecodeAttnGqaMergeKernel {
             const size_t idx = static_cast<size_t>(qh) * n_splits + sp;
             const float ls = split_l[idx];
             if (ls <= 0.0f) continue;
-            const float w = sycl::exp(split_m[idx] - m_all);
+            const float w = sycl::native::exp2(split_m[idx] - m_all);
             l_all += w * ls;
             const float* so = split_o + idx * head_dim;
             for (uint32_t c = 0u; c < d_per_lane; ++c) {
@@ -718,31 +728,91 @@ struct MgPrefillAttnKernel {
             sycl::group_barrier(grp);
 
             if (q_valid) {
-                for (uint32_t tk = 0u; tk < chunk; ++tk) {
-                    const uint32_t abs_p = p0 + tk;
-                    const sycl::half* kp = &smem_k[static_cast<size_t>(tk) * head_dim];
-                    const sycl::half* vp = &smem_v[static_cast<size_t>(tk) * head_dim];
-                    float k_reg[kMaxDPerLane];
-                    float v_reg[kMaxDPerLane];
-                    for (uint32_t c = 0u; c < d_per_lane; ++c) {
-                        k_reg[c] = static_cast<float>(kp[lane + c * 16u]);
-                        v_reg[c] = static_cast<float>(vp[lane + c * 16u]);
+                constexpr float kLog2E = 1.4426950408889634f;
+                const float kq_log2 = kq_scale * kLog2E;
+                const bool full_unmasked = (t_cnt == kQt) && (p0 >= start_q[kQt - 1u]) && (p0 + chunk - 1u <= pos_q[0]);
+
+                float scores[kQt][kBk];
+                float m_blk[kQt];
+                for (uint32_t qt = 0u; qt < kQt; ++qt) m_blk[qt] = -1e30f;
+
+                if (full_unmasked) {
+                    for (uint32_t tk = 0u; tk < chunk; ++tk) {
+                        const sycl::half* kp = &smem_k[static_cast<size_t>(tk) * head_dim];
+                        float k_reg[kMaxDPerLane];
+                        for (uint32_t c = 0u; c < d_per_lane; ++c) k_reg[c] = static_cast<float>(kp[lane + c * 16u]);
+#pragma unroll
+                        for (uint32_t qt = 0u; qt < kQt; ++qt) {
+                            float dot = 0.0f;
+                            for (uint32_t c = 0u; c < d_per_lane; ++c) dot = sycl::fma(q_reg[qt][c], k_reg[c], dot);
+                            dot += sycl::permute_group_by_xor(sg, dot, 8);
+                            dot += sycl::permute_group_by_xor(sg, dot, 4);
+                            dot += sycl::permute_group_by_xor(sg, dot, 2);
+                            dot += sycl::permute_group_by_xor(sg, dot, 1);
+                            const float sc = dot * kq_log2;
+                            scores[qt][tk] = sc;
+                            m_blk[qt] = sycl::fmax(m_blk[qt], sc);
+                        }
+                    }
+#pragma unroll
+                    for (uint32_t qt = 0u; qt < kQt; ++qt) {
+                        const float m_new = sycl::fmax(m_loc[qt], m_blk[qt]);
+                        const float alpha = (l_loc[qt] > 0.0f) ? sycl::native::exp2(m_loc[qt] - m_new) : 0.0f;
+                        l_loc[qt] *= alpha;
+                        for (uint32_t c = 0u; c < d_per_lane; ++c) acc[qt][c] *= alpha;
+                        m_loc[qt] = m_new;
+                    }
+                    for (uint32_t tk = 0u; tk < chunk; ++tk) {
+                        const sycl::half* vp = &smem_v[static_cast<size_t>(tk) * head_dim];
+                        float v_reg[kMaxDPerLane];
+                        for (uint32_t c = 0u; c < d_per_lane; ++c) v_reg[c] = static_cast<float>(vp[lane + c * 16u]);
+#pragma unroll
+                        for (uint32_t qt = 0u; qt < kQt; ++qt) {
+                            const float p = sycl::native::exp2(scores[qt][tk] - m_loc[qt]);
+                            l_loc[qt] += p;
+                            for (uint32_t c = 0u; c < d_per_lane; ++c) acc[qt][c] = sycl::fma(p, v_reg[c], acc[qt][c]);
+                        }
+                    }
+                } else {
+                    for (uint32_t tk = 0u; tk < chunk; ++tk) {
+                        const uint32_t abs_p = p0 + tk;
+                        const sycl::half* kp = &smem_k[static_cast<size_t>(tk) * head_dim];
+                        float k_reg[kMaxDPerLane];
+                        for (uint32_t c = 0u; c < d_per_lane; ++c) k_reg[c] = static_cast<float>(kp[lane + c * 16u]);
+                        for (uint32_t qt = 0u; qt < t_cnt; ++qt) {
+                            if (abs_p < start_q[qt] || abs_p > pos_q[qt]) {
+                                scores[qt][tk] = -1e30f;
+                                continue;
+                            }
+                            float dot = 0.0f;
+                            for (uint32_t c = 0u; c < d_per_lane; ++c) dot = sycl::fma(q_reg[qt][c], k_reg[c], dot);
+                            dot += sycl::permute_group_by_xor(sg, dot, 8);
+                            dot += sycl::permute_group_by_xor(sg, dot, 4);
+                            dot += sycl::permute_group_by_xor(sg, dot, 2);
+                            dot += sycl::permute_group_by_xor(sg, dot, 1);
+                            const float sc = dot * kq_log2;
+                            scores[qt][tk] = sc;
+                            m_blk[qt] = sycl::fmax(m_blk[qt], sc);
+                        }
                     }
                     for (uint32_t qt = 0u; qt < t_cnt; ++qt) {
-                        if (abs_p < start_q[qt] || abs_p > pos_q[qt]) continue;
-                        float dot = 0.0f;
-                        for (uint32_t c = 0u; c < d_per_lane; ++c) {
-                            dot = sycl::fma(q_reg[qt][c], k_reg[c], dot);
-                        }
-                        dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
-                        const float score = dot * kq_scale;
-                        const float m_new = sycl::fmax(m_loc[qt], score);
-                        const float alpha = (l_loc[qt] > 0.0f) ? sycl::exp(m_loc[qt] - m_new) : 0.0f;
-                        const float p = sycl::exp(score - m_new);
-                        l_loc[qt] = l_loc[qt] * alpha + p;
+                        if (m_blk[qt] <= -1e29f) continue;
+                        const float m_new = sycl::fmax(m_loc[qt], m_blk[qt]);
+                        const float alpha = (l_loc[qt] > 0.0f) ? sycl::native::exp2(m_loc[qt] - m_new) : 0.0f;
+                        l_loc[qt] *= alpha;
+                        for (uint32_t c = 0u; c < d_per_lane; ++c) acc[qt][c] *= alpha;
                         m_loc[qt] = m_new;
-                        for (uint32_t c = 0u; c < d_per_lane; ++c) {
-                            acc[qt][c] = sycl::fma(p, v_reg[c], acc[qt][c] * alpha);
+                    }
+                    for (uint32_t tk = 0u; tk < chunk; ++tk) {
+                        const sycl::half* vp = &smem_v[static_cast<size_t>(tk) * head_dim];
+                        float v_reg[kMaxDPerLane];
+                        for (uint32_t c = 0u; c < d_per_lane; ++c) v_reg[c] = static_cast<float>(vp[lane + c * 16u]);
+                        for (uint32_t qt = 0u; qt < t_cnt; ++qt) {
+                            const float sc = scores[qt][tk];
+                            if (sc <= -1e29f) continue;
+                            const float p = sycl::native::exp2(sc - m_loc[qt]);
+                            l_loc[qt] += p;
+                            for (uint32_t c = 0u; c < d_per_lane; ++c) acc[qt][c] = sycl::fma(p, v_reg[c], acc[qt][c]);
                         }
                     }
                 }
@@ -807,6 +877,44 @@ struct MgLogitScaleSoftcapKernel {
             v = softcap * sycl::tanh(v / softcap);
         }
         logits[i] = v;
+    }
+};
+
+/// Single-WG deterministic GPU Argmax for Greedy (T=0.0) decode (returns 4 B int32 instead of copying 808 KB logits).
+struct MgArgmaxT1Kernel {
+    static constexpr uint32_t kWg = 256u;
+    const float* logits;
+    int32_t* out_id;
+    uint32_t vocab;
+    sycl::local_accessor<float, 1> smem_val;
+    sycl::local_accessor<int32_t, 1> smem_idx;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t lid = static_cast<uint32_t>(it.get_local_id(0));
+        float best_v = -1e38f;
+        int32_t best_i = 0;
+        for (uint32_t i = lid; i < vocab; i += kWg) {
+            const float v = logits[i];
+            if (v > best_v || (v == best_v && static_cast<int32_t>(i) < best_i)) {
+                best_v = v;
+                best_i = static_cast<int32_t>(i);
+            }
+        }
+        smem_val[lid] = best_v;
+        smem_idx[lid] = best_i;
+        sycl::group_barrier(it.get_group());
+        for (uint32_t s = kWg >> 1; s > 0u; s >>= 1) {
+            if (lid < s) {
+                const float ov = smem_val[lid + s];
+                const int32_t oi = smem_idx[lid + s];
+                if (ov > smem_val[lid] || (ov == smem_val[lid] && oi < smem_idx[lid])) {
+                    smem_val[lid] = ov;
+                    smem_idx[lid] = oi;
+                }
+            }
+            sycl::group_barrier(it.get_group());
+        }
+        if (lid == 0u) *out_id = smem_idx[0];
     }
 };
 
@@ -941,6 +1049,15 @@ inline void launch_mg_logit_scale_softcap(sycl::queue& q, float* logits, uint32_
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs, wg),
                        detail_mg_ops::MgLogitScaleSoftcapKernel{logits, vocab, logit_scale, softcap});
+    });
+}
+
+inline void launch_mg_argmax_t1(sycl::queue& q, const float* logits, int32_t* d_out_id, uint32_t vocab) {
+    using Ker = detail_mg_ops::MgArgmaxT1Kernel;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sv(sycl::range<1>(Ker::kWg), h);
+        sycl::local_accessor<int32_t, 1> si(sycl::range<1>(Ker::kWg), h);
+        h.parallel_for(sycl::nd_range<1>(Ker::kWg, Ker::kWg), Ker{logits, d_out_id, vocab, sv, si});
     });
 }
 

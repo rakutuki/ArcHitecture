@@ -522,37 +522,69 @@ int main(int argc, char** argv) {
         if (v_after_pf > 0u && (vram_min == 0u || v_after_pf < vram_min)) vram_min = v_after_pf;
 
         std::vector<int32_t> generated;
-        generated.reserve(gen_tokens);
+        generated.reserve(gen_tokens + 2u);
         int32_t next_tok = sampler.sample(logits.data());
         generated.push_back(next_tok);
         sampler.observe(next_tok);
 
-        const auto t_dc0 = std::chrono::steady_clock::now();
-        for (uint32_t step = 1u; step < gen_tokens; ++step) {
-            if (mode == "generate" && eng.config().is_eos_token(next_tok)) break;
-            if (!eng.forward_decode_one(next_tok, logits, err, !use_graph)) {
-                std::fprintf(stderr, "[architec-mg] FAIL decode step %u: %s\n", step, err.c_str());
-                return 1;
+        double graph_warmup_ms = 0.0;
+        const bool fast_greedy = (temp <= 0.0f);
+        if (mode == "bench") {
+            // Warm up 2 decode steps outside the steady-state timer (captures SYCL Graph compilation once!)
+            const auto t_w0 = std::chrono::steady_clock::now();
+            for (uint32_t w = 0u; w < 2u; ++w) {
+                if (fast_greedy) {
+                    if (!eng.forward_decode_one_greedy(next_tok, next_tok, err, !use_graph)) {
+                        std::fprintf(stderr, "[architec-mg] FAIL warmup decode %u: %s\n", w, err.c_str());
+                        return 1;
+                    }
+                } else {
+                    if (!eng.forward_decode_one(next_tok, logits, err, !use_graph)) {
+                        std::fprintf(stderr, "[architec-mg] FAIL warmup decode %u: %s\n", w, err.c_str());
+                        return 1;
+                    }
+                    next_tok = sampler.sample(logits.data());
+                }
             }
-            next_tok = sampler.sample(logits.data());
+            graph_warmup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_w0).count();
+        }
+
+        const uint32_t target_steps = (mode == "bench") ? gen_tokens : ((gen_tokens > 1u) ? (gen_tokens - 1u) : 0u);
+        uint32_t dec_steps = 0u;
+        const auto t_dc0 = std::chrono::steady_clock::now();
+        for (uint32_t step = 0u; step < target_steps; ++step) {
+            if (mode == "generate" && eng.config().is_eos_token(next_tok)) break;
+            if (fast_greedy) {
+                if (!eng.forward_decode_one_greedy(next_tok, next_tok, err, !use_graph)) {
+                    std::fprintf(stderr, "[architec-mg] FAIL decode step %u: %s\n", step, err.c_str());
+                    return 1;
+                }
+            } else {
+                if (!eng.forward_decode_one(next_tok, logits, err, !use_graph)) {
+                    std::fprintf(stderr, "[architec-mg] FAIL decode step %u: %s\n", step, err.c_str());
+                    return 1;
+                }
+                next_tok = sampler.sample(logits.data());
+            }
+            ++dec_steps;
             generated.push_back(next_tok);
-            sampler.observe(next_tok);
-            const uint64_t vf = eng.query_free_vram_mib();
-            if (vf > 0u && (vram_min == 0u || vf < vram_min)) vram_min = vf;
+            if (!fast_greedy) sampler.observe(next_tok);
         }
         const double dc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dc0).count();
-        const uint32_t dec_steps = (generated.size() > 1u) ? static_cast<uint32_t>(generated.size() - 1u) : 0u;
+        const uint64_t vf_end = eng.query_free_vram_mib();
+        if (vf_end > 0u && (vram_min == 0u || vf_end < vram_min)) vram_min = vf_end;
         const double pf_tps = (pf_ms > 0.0) ? (static_cast<double>(prompt.size()) * 1000.0 / pf_ms) : 0.0;
         const double dc_tps = (dc_ms > 0.0 && dec_steps > 0u) ? (static_cast<double>(dec_steps) * 1000.0 / dc_ms) : 0.0;
 
         if (emit_json) {
             std::printf(
                 "{\"version\":\"%s\",\"device\":\"%s\",\"load_ms\":%.2f,\"prompt_tokens\":%zu,"
-                "\"prefill_ms\":%.2f,\"prefill_tok_s\":%.2f,\"decode_tokens\":%u,\"decode_ms\":%.2f,"
+                "\"prefill_ms\":%.2f,\"prefill_tok_s\":%.2f,\"graph_warmup_ms\":%.2f,"
+                "\"decode_tokens\":%u,\"decode_ms\":%.2f,"
                 "\"decode_tok_s\":%.2f,\"graph_used\":%s,\"eviction_guard\":%s,\"vram_free_min_mib\":%llu,"
                 "\"kv_bytes\":%llu,\"weight_vram_bytes\":%llu}\n",
                 kArchitecMgVersion, eng.device_name().c_str(), load_ms, prompt.size(),
-                pf_ms, pf_tps, dec_steps, dc_ms, dc_tps,
+                pf_ms, pf_tps, graph_warmup_ms, dec_steps, dc_ms, dc_tps,
                 eng.last_decode_used_graph() ? "true" : "false",
                 eng.eviction_guard_armed() ? "true" : "false",
                 static_cast<unsigned long long>(vram_min),

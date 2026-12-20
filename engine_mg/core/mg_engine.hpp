@@ -180,6 +180,7 @@ public:
             sfree(d_ffn_u_);
             sfree(d_ffn_h_);
             sfree(d_logits_);
+            sfree(d_argmax_);
             sfree(d_pos_);
             sfree(d_attn_split_m_);
             sfree(d_attn_split_l_);
@@ -189,6 +190,7 @@ public:
             sfree(d_bf16_scratch_);
             sfree(h_pin_embd_);
             sfree(h_pin_logits_);
+            sfree(h_pin_argmax_);
             sfree(h_pin_pos_);
             sfree(d_output_norm_);
             sfree(d_output_head_.ptr);
@@ -362,6 +364,65 @@ public:
         last_decode_used_graph_ = ran_graph;
         kv_.advance(1u);
         out_logits.assign(h_pin_logits_, h_pin_logits_ + hp.vocab_size);
+        progress_beats_.fetch_add(1u, std::memory_order_relaxed);
+        if (guard_) guard_->mark_gpu_activity();
+        return true;
+    }
+
+    /// Zero-copy-logits Greedy (T=0.0) decode step: executes the recorded SYCL Decode Graph + GPU argmax
+    /// and transfers only 4 bytes (next token ID) back to host (eliminates 808 KB PCIe copy & 202K CPU loop).
+    bool forward_decode_one_greedy(int32_t token, int32_t& out_next_tok, std::string& err, bool force_no_graph = false) {
+        if (!loaded_) { err = "engine not loaded"; return false; }
+        const auto& hp = model_.config();
+        if (kv_.n_past() >= kv_.max_ctx()) { err = "decode reached max_ctx"; return false; }
+
+        GuardRequestScope scope(*this);
+        const uint32_t pos = kv_.n_past();
+        const uint32_t D = hp.hidden_size;
+
+        if (!lookup_token_embd(token, h_pin_embd_)) {
+            err = "decode token_id out of vocab range";
+            return false;
+        }
+        *h_pin_pos_ = pos;
+
+        const bool want_graph = cfg_.use_graph && !force_no_graph && graph_usable_;
+        bool ran_graph = false;
+
+#if ARCHI_MG_HAS_SYCL_GRAPH
+        if (want_graph) {
+            if (!decode_graph_.has_value()) {
+                if (!record_decode_graph()) graph_usable_ = false;
+            }
+            if (decode_graph_.has_value()) {
+                q_->memcpy(d_embd_, h_pin_embd_, static_cast<size_t>(D) * sizeof(float));
+                q_->memcpy(d_pos_, h_pin_pos_, sizeof(uint32_t));
+                q_->ext_oneapi_graph(*decode_graph_);
+                q_->memcpy(h_pin_argmax_, d_argmax_, sizeof(int32_t)).wait();
+                ran_graph = true;
+            }
+        }
+#else
+        (void) want_graph;
+#endif
+        if (!ran_graph) {
+            q_->memcpy(d_embd_, h_pin_embd_, static_cast<size_t>(D) * sizeof(float));
+            q_->memcpy(d_pos_, h_pin_pos_, sizeof(uint32_t));
+            if (hp.use_embedding_rmsnorm) {
+                kernels::launch_mg_rmsnorm(*q_, d_embd_, nullptr, d_x_, 1u, D, hp.rms_norm_eps);
+            } else {
+                q_->memcpy(d_x_, d_embd_, static_cast<size_t>(D) * sizeof(float));
+            }
+            for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
+                enqueue_layer(il, 1u, pos, /*graph_t1=*/false);
+            }
+            enqueue_output_head_t1(d_x_);
+            q_->memcpy(h_pin_argmax_, d_argmax_, sizeof(int32_t)).wait();
+        }
+
+        last_decode_used_graph_ = ran_graph;
+        kv_.advance(1u);
+        out_next_tok = *h_pin_argmax_;
         progress_beats_.fetch_add(1u, std::memory_order_relaxed);
         if (guard_) guard_->mark_gpu_activity();
         return true;
@@ -604,6 +665,7 @@ private:
             d_ffn_u_    = sycl::malloc_device<float>(C * FF, *q_);
             d_ffn_h_    = sycl::malloc_device<float>(C * FF, *q_);
             d_logits_   = sycl::malloc_device<float>(hp.vocab_size, *q_);
+            d_argmax_   = sycl::malloc_device<int32_t>(1u, *q_);
             d_pos_      = sycl::malloc_device<uint32_t>(1u, *q_);
             d_attn_split_m_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits, *q_);
             d_attn_split_l_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits, *q_);
@@ -614,13 +676,14 @@ private:
 
             h_pin_embd_   = sycl::malloc_host<float>(D, *q_);
             h_pin_logits_ = sycl::malloc_host<float>(hp.vocab_size, *q_);
+            h_pin_argmax_ = sycl::malloc_host<int32_t>(1u, *q_);
             h_pin_pos_    = sycl::malloc_host<uint32_t>(1u, *q_);
 
             if (!d_embd_ || !d_x_ || !d_norm_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ ||
                 !d_attn_out_ || !d_proj_ || !d_ffn_g_ || !d_ffn_u_ || !d_ffn_h_ ||
-                !d_logits_ || !d_pos_ || !d_attn_split_m_ || !d_attn_split_l_ || !d_attn_split_o_ ||
+                !d_logits_ || !d_argmax_ || !d_pos_ || !d_attn_split_m_ || !d_attn_split_l_ || !d_attn_split_o_ ||
                 !d_x_q81_ || !d_x_bf16_ ||
-                !h_pin_embd_ || !h_pin_logits_ || !h_pin_pos_) {
+                !h_pin_embd_ || !h_pin_logits_ || !h_pin_argmax_ || !h_pin_pos_) {
                 err = "workspace USM allocation failed";
                 return false;
             }
@@ -746,6 +809,7 @@ private:
         }
         kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false, q81_oh);
         kernels::launch_mg_logit_scale_softcap(*q_, d_logits_, hp.vocab_size, hp.logit_scale, hp.final_logit_softcapping);
+        kernels::launch_mg_argmax_t1(*q_, d_logits_, d_argmax_, hp.vocab_size);
     }
 
     bool record_decode_graph() {
@@ -867,6 +931,7 @@ private:
     float* d_ffn_h_ = nullptr;
     static constexpr uint32_t kAttnMaxSplits = 32u;
     float* d_logits_ = nullptr;
+    int32_t* d_argmax_ = nullptr;
     uint32_t* d_pos_ = nullptr;
     float* d_attn_split_m_ = nullptr;
     float* d_attn_split_l_ = nullptr;
@@ -879,6 +944,7 @@ private:
     // Pinned host USM
     float* h_pin_embd_ = nullptr;
     float* h_pin_logits_ = nullptr;
+    int32_t* h_pin_argmax_ = nullptr;
     uint32_t* h_pin_pos_ = nullptr;
 
     // AD-492 B70 Eviction Guard state
