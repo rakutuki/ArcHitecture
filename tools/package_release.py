@@ -30,12 +30,12 @@ import audit_zero_deps as azd  # noqa: E402
 
 FIXED_DATE = (2026, 12, 10, 0, 0, 0)
 REQUIRED_BINARIES = (
-    "architec.exe", "architec-q4.exe", "architec-ds4.exe", "architec-m5.exe",
+    "architec.exe", "architec-q4.exe", "architec-ds4.exe", "architec-m5.exe", "architec-mg.exe",
     "architec-vision.exe", "architec-ds4-vision.exe", "architec-launcher.exe", "architec-device.exe",
     "architec-gguf.exe", "architec-dequant.exe", "architec-plan.exe", "architec-ds4-quant.exe",
 )
 PE_CHECKED = (
-    "architec.exe", "architec-q4.exe", "architec-ds4.exe", "architec-m5.exe",
+    "architec.exe", "architec-q4.exe", "architec-ds4.exe", "architec-m5.exe", "architec-mg.exe",
     "architec-vision.exe", "architec-ds4-vision.exe", "architec-launcher.exe", "architec-device.exe",
     "architec-ds4-quant.exe",
 )
@@ -43,9 +43,10 @@ BUNDLE_FILES = (
     "own/weights/b70_pack_converter.py", "own/weights/__init__.py",
     "tools/build_pack.py", "tools/prepare_model.py", "tools/make_draft_vocab.py", "tools/audit_zero_deps.py", "tools/package_release.py",
     "tools/calibrate_cvec.py", "tools/import_m5_cvec_recipe.py", "tools/diagnose_pc.py", "tools/profile_m5_experts.py",
+    "tools/calibrate_mg_cvec.py", "tools/import_mg_cvec_recipe.py", "tools/inspect_mg_gguf.py",
     "tools/generate_launcher_icon.py",
     "assets/icon_master.svg", "assets/favicon.svg", "assets/m5-expert-profile-factory.json",
-    "config/architec.example.json", "config/architec-m5.example.json", "setup.bat", "download_model.bat", "start.bat", "requirements.txt",
+    "config/architec.example.json", "config/architec-m5.example.json", "config/prod-architec-mg-v1150.json", "setup.bat", "download_model.bat", "start.bat", "requirements.txt",
     "COPYING", "COPYING.LESSER", "LICENSE", "own/LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md",
     "README.md", "README.ja.md", "CHANGELOG.md",
     "docs/GUI.md", "docs/GUI.ja.md",
@@ -184,6 +185,21 @@ def collect_bundle(repo: pathlib.Path, build_dir: pathlib.Path) -> tuple[dict[st
         n_serve += 1
     if n_serve == 0:
         raise ReleaseError("no own/serve/*.py found")
+
+    mg_dir = repo / "own/mg"
+    if not mg_dir.is_dir():
+        raise ReleaseError("own/mg/ missing")
+    n_mg = 0
+    for p in sorted(mg_dir.rglob("*.py")):
+        rel = p.relative_to(repo).as_posix()
+        if "__pycache__" in rel.split("/"):
+            continue
+        if p.name.startswith("test_") or p.name.endswith("_test.py"):
+            continue
+        entries[rel] = p.read_bytes()
+        n_mg += 1
+    if n_mg == 0:
+        raise ReleaseError("no own/mg/*.py found")
 
     for rel in BUNDLE_FILES:
         p = repo / rel
