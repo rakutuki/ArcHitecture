@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -28,7 +29,7 @@
 
 namespace {
 
-inline constexpr const char* kArchitecMgVersion = "architec-mg-1.15.0-mg2";
+inline constexpr const char* kArchitecMgVersion = "architec-mg-1.15.0-mg3";
 
 void print_usage() {
     std::fprintf(stderr,
@@ -38,13 +39,45 @@ void print_usage() {
                  "  --eviction-guard-selftest\n"
                  "  --inspect <model.gguf>\n"
                  "  --bench-decode <model.gguf> [--ctx N] [--prompt-len N] [--gen N] [--prefill-chunk N] [--no-graph] [--json]\n"
-                 "  --generate <model.gguf> --tokens <id,id,...> [--max-tokens N] [--temp F] [--ctx N] [--no-graph] [--dump-logits <f32.bin>]\n"
+                 "  --generate <model.gguf> --tokens <id,id,...> [--mmproj <mmproj-BF16.gguf>] [--image <file>]...\n"
+                 "      [--image-max-tokens N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N] [--ctx N] [--no-graph] [--dump-logits <f32.bin>] [--json]\n"
+                 "  --serve --model <model.gguf> [--mmproj <mmproj-BF16.gguf>] [--image-max-tokens N] [--ctx N] [--prefill-chunk N]\n"
                  "  --cvec-tap <model.gguf> --cvec-tap-in <in.acvi> --cvec-tap-out <out.acvt>\n"
                  "      [--cvec-tap-kind <prompt_end|think_end>] [--cvec-tap-with-cvec]\n"
                  "      [--cvec-tap-think-end-tok <csv>] [--cvec-tap-max-rollout N] [--ctx N]\n"
-                 "  Dual-Mode ControlVector options (usable with --bench-decode / --generate / --cvec-tap):\n"
+                 "  Dual-Mode ControlVector options (usable with --bench-decode / --generate / --cvec-tap / --serve):\n"
                  "      [--cvec <cvec.gguf>] [--cvec-mode <off|additive_rms|project_orth>]\n"
-                 "      [--cvec-target <auto|branch_writes|block_end>] [--cvec-scale F] [--cvec-layers <lo-hi>]\n");
+                 "      [--cvec-target <auto|branch_writes|block_end>] [--cvec-scale F] [--cvec-layers <lo-hi>] [--cvec-max-rank N]\n");
+}
+
+bool decode_base64(const std::string& in, std::vector<uint8_t>& out) {
+    static constexpr int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63, 52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14, 15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40, 41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    out.clear();
+    out.reserve((in.size() * 3u) / 4u);
+    uint32_t val = 0u;
+    int valb = -8;
+    for (unsigned char c : in) {
+        if (c == ' ' || c == '\r' || c == '\n' || c == '\t') continue;
+        const int8_t d = kDec[c];
+        if (d == -2) break;
+        if (d < 0) return false;
+        val = (val << 6) | static_cast<uint32_t>(d);
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFFu));
+            valb -= 8;
+        }
+    }
+    return true;
 }
 
 bool parse_csv_tokens(const std::string& arg, std::vector<int32_t>& out) {
@@ -449,8 +482,14 @@ int main(int argc, char** argv) {
     uint32_t gen_tokens = 64u;
     uint32_t prefill_chunk = 512u;
     float temp = 0.0f;
+    float top_p = 0.95f;
+    uint32_t top_k = 64u;
     bool use_graph = true;
     bool emit_json = false;
+    std::string mmproj_path;
+    std::vector<std::string> image_paths;
+    uint32_t image_max_tokens = 4096u;
+    bool vision_streaming = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -473,6 +512,18 @@ int main(int argc, char** argv) {
         } else if (a == "--generate" && i + 1 < argc) {
             mode = "generate";
             model_path = argv[++i];
+        } else if (a == "--serve") {
+            mode = "serve";
+        } else if (a == "--model" && i + 1 < argc) {
+            model_path = argv[++i];
+        } else if (a == "--mmproj" && i + 1 < argc) {
+            mmproj_path = argv[++i];
+        } else if (a == "--image" && i + 1 < argc) {
+            image_paths.push_back(argv[++i]);
+        } else if (a == "--image-max-tokens" && i + 1 < argc) {
+            image_max_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--vision-streaming") {
+            vision_streaming = true;
         } else if (a == "--cvec-tap" && i + 1 < argc) {
             mode = "tap";
             model_path = argv[++i];
@@ -516,6 +567,10 @@ int main(int argc, char** argv) {
             prefill_chunk = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--temp" && i + 1 < argc) {
             temp = std::strtof(argv[++i], nullptr);
+        } else if (a == "--top-p" && i + 1 < argc) {
+            top_p = std::strtof(argv[++i], nullptr);
+        } else if (a == "--top-k" && i + 1 < argc) {
+            top_k = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--no-graph") {
             use_graph = false;
         } else if (a == "--json") {
@@ -547,7 +602,11 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (mode == "bench" || mode == "generate" || mode == "tap") {
+    if (mode == "bench" || mode == "generate" || mode == "tap" || mode == "serve") {
+        if (model_path.empty()) {
+            std::fprintf(stderr, "[architec-mg] FAIL missing --model <path>\n");
+            return 2;
+        }
         archi_mg::MgEngineConfig cfg{};
         cfg.model_path = model_path;
         cfg.max_ctx = max_ctx;
@@ -562,6 +621,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
+
+        if (!mmproj_path.empty()) {
+            const auto tv0 = std::chrono::steady_clock::now();
+            if (!eng.load_mmproj(mmproj_path, err, vision_streaming)) {
+                std::fprintf(stderr, "[architec-mg] FAIL load_mmproj: %s\n", err.c_str());
+                return 1;
+            }
+            const double vload_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            std::fprintf(stderr, "[architec-mg] vision loaded: %s resident=%s vram=%.1f MiB (%.1f ms)\n",
+                         eng.vision_config().projector_type.c_str(),
+                         eng.vision_is_resident() ? "true" : "false",
+                         static_cast<double>(eng.vision_vram_bytes()) / (1024.0 * 1024.0), vload_ms);
+        }
 
         // Optional Dual-Mode ControlVector setup (zero re-graph)
         if (!cvec_path.empty()) {
@@ -612,6 +684,220 @@ int main(int argc, char** argv) {
                          eng.cvec_summary().c_str(), eng.cvec_ctrl().req_scales[0], eng.cvec_ctrl().rank);
         }
 
+        if (mode == "serve") {
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            std::printf("READY version=%s vocab=%u ctx=%u vision=%d cvec=%d vram_free_mib=%llu\n",
+                        kArchitecMgVersion, eng.config().vocab_size, eng.kv().max_ctx(),
+                        eng.is_vision_loaded() ? 1 : 0, eng.cvec_loaded() ? 1 : 0,
+                        static_cast<unsigned long long>(eng.query_free_vram_mib()));
+            std::fflush(stdout);
+
+            auto parse_mode_s = [](const std::string& s, archi_mg::MgCvecMode& m) -> bool {
+                if (s == "off") { m = archi_mg::MgCvecMode::Off; return true; }
+                if (s == "additive_rms" || s == "add") { m = archi_mg::MgCvecMode::AdditiveRms; return true; }
+                if (s == "project_orth" || s == "project") { m = archi_mg::MgCvecMode::ProjectOrth; return true; }
+                return false;
+            };
+            auto parse_target_s = [](const std::string& s, archi_mg::cvec::MgCvecApplyTarget& t) -> bool {
+                if (s == "block_end") { t = archi_mg::cvec::MgCvecApplyTarget::BlockEnd; return true; }
+                if (s == "branch_writes") { t = archi_mg::cvec::MgCvecApplyTarget::BranchWrites; return true; }
+                return false;
+            };
+
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line.empty()) continue;
+
+                std::istringstream iss(line);
+                std::string cmd;
+                iss >> cmd;
+                if (cmd == "QUIT" || cmd == "EXIT") {
+                    std::printf("BYE\n");
+                    std::fflush(stdout);
+                    break;
+                } else if (cmd == "PING") {
+                    std::printf("PONG vram_free_mib=%llu graph_records=%u\n",
+                                static_cast<unsigned long long>(eng.query_free_vram_mib()),
+                                eng.graph_record_count());
+                    std::fflush(stdout);
+                } else if (cmd == "INFO") {
+                    const auto& hc = eng.cvec_ctrl();
+                    std::printf("INFO {\"version\":\"%s\",\"device\":\"%s\",\"vocab\":%u,\"ctx\":%u,"
+                                "\"vision_loaded\":%s,\"vision_resident\":%s,\"cvec_loaded\":%s,"
+                                "\"cvec_mode\":%u,\"cvec_scale\":%.4f,\"cvec_layers\":[%u,%u],"
+                                "\"cvec_rank\":%u,\"graph_records\":%u,\"eviction_guard\":%s,\"vram_free_mib\":%llu}\n",
+                                kArchitecMgVersion, eng.device_name().c_str(), eng.config().vocab_size, eng.kv().max_ctx(),
+                                eng.is_vision_loaded() ? "true" : "false",
+                                eng.vision_is_resident() ? "true" : "false",
+                                eng.cvec_loaded() ? "true" : "false",
+                                hc.mode, hc.req_scales[0], hc.first_layer, hc.last_layer, hc.rank,
+                                eng.graph_record_count(), eng.eviction_guard_armed() ? "true" : "false",
+                                static_cast<unsigned long long>(eng.query_free_vram_mib()));
+                    std::fflush(stdout);
+                } else if (cmd == "CVEC_LOAD") {
+                    std::string m_s, t_s;
+                    uint32_t fl = 0u, ll = 51u, mr = 1u;
+                    float sc = 0.0f;
+                    iss >> m_s >> t_s >> fl >> ll >> sc >> mr;
+                    std::string path_rest;
+                    std::getline(iss, path_rest);
+                    while (!path_rest.empty() && path_rest.front() == ' ') path_rest.erase(path_rest.begin());
+                    archi_mg::MgCvecMode cm{};
+                    archi_mg::cvec::MgCvecApplyTarget ct{};
+                    if (!parse_mode_s(m_s, cm) || !parse_target_s(t_s, ct) || path_rest.empty()) {
+                        std::printf("ERR invalid CVEC_LOAD arguments\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    archi_mg::cvec::MgCvecLoadOptions copts{};
+                    copts.path = path_rest;
+                    copts.has_mode_override = true; copts.mode_override = cm;
+                    copts.has_target_override = true; copts.target_override = ct;
+                    copts.has_layer_override = true; copts.first_layer = fl; copts.last_layer = ll;
+                    if (!eng.load_cvec(copts, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    eng.set_cvec_control(cm, sc, fl, ll, ct, mr);
+                    std::printf("OK cvec=%s scale=%.4f graph_records=%u\n",
+                                eng.cvec_summary().c_str(), sc, eng.graph_record_count());
+                    std::fflush(stdout);
+                } else if (cmd == "CVEC_SET") {
+                    std::string m_s, t_s;
+                    uint32_t fl = 0u, ll = 51u, mr = 1u;
+                    float sc = 0.0f;
+                    iss >> m_s >> t_s >> fl >> ll >> sc >> mr;
+                    archi_mg::MgCvecMode cm{};
+                    archi_mg::cvec::MgCvecApplyTarget ct{};
+                    if (!parse_mode_s(m_s, cm) || !parse_target_s(t_s, ct)) {
+                        std::printf("ERR invalid CVEC_SET arguments\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    eng.set_cvec_control(cm, sc, fl, ll, ct, mr);
+                    std::printf("OK mode=%s scale=%.4f layers=%u-%u rank=%u graph_records=%u\n",
+                                m_s.c_str(), sc, fl, ll, mr, eng.graph_record_count());
+                    std::fflush(stdout);
+                } else if (cmd == "GEN") {
+                    uint32_t req_max_tok = 512u, req_top_k = 64u, n_imgs = 0u;
+                    float req_temp = 1.0f, req_top_p = 0.95f;
+                    std::string csv_toks;
+                    iss >> req_max_tok >> req_temp >> req_top_p >> req_top_k >> n_imgs >> csv_toks;
+                    std::vector<int32_t> req_prompt;
+                    if (!parse_csv_tokens(csv_toks, req_prompt)) {
+                        std::printf("ERR invalid GEN tokens\n");
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    std::vector<archi_mg::vision::MgVisionEncodeResult> enc_imgs;
+                    enc_imgs.reserve(n_imgs);
+                    double vis_ms = 0.0;
+                    bool img_ok = true;
+                    for (uint32_t im = 0u; im < n_imgs; ++im) {
+                        std::string iline;
+                        if (!std::getline(std::cin, iline)) {
+                            err = "unexpected EOF reading image payload";
+                            img_ok = false;
+                            break;
+                        }
+                        while (!iline.empty() && (iline.back() == '\r' || iline.back() == '\n')) iline.pop_back();
+                        archi_mg::vision::MgVisionEncodeResult er{};
+                        if (iline.rfind("IMG_PATH ", 0) == 0) {
+                            const std::string ipath = iline.substr(9);
+                            if (!eng.encode_image_file(ipath, image_max_tokens, er, err)) { img_ok = false; break; }
+                        } else if (iline.rfind("IMG_B64 ", 0) == 0) {
+                            std::vector<uint8_t> raw_bytes;
+                            if (!decode_base64(iline.substr(8), raw_bytes)) {
+                                err = "invalid base64 image payload";
+                                img_ok = false;
+                                break;
+                            }
+                            if (!eng.encode_image_memory(raw_bytes.data(), raw_bytes.size(), image_max_tokens, er, err)) {
+                                img_ok = false;
+                                break;
+                            }
+                        } else {
+                            err = "expected IMG_PATH or IMG_B64 line";
+                            img_ok = false;
+                            break;
+                        }
+                        vis_ms += er.encode_ms;
+                        enc_imgs.push_back(std::move(er));
+                    }
+                    if (!img_ok) {
+                        std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+
+                    eng.reset_kv();
+                    std::vector<float> req_logits;
+                    uint32_t expanded_p = 0u;
+                    uint64_t vmin = eng.query_free_vram_mib();
+                    const auto tpf0 = std::chrono::steady_clock::now();
+                    if (!eng.forward_prefill_multimodal(req_prompt, enc_imgs, req_logits, expanded_p, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    const double req_pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tpf0).count();
+                    const uint64_t v_pf = eng.query_free_vram_mib();
+                    if (v_pf > 0u && (vmin == 0u || v_pf < vmin)) vmin = v_pf;
+
+                    archi_mg::MgSamplingParams rsp{};
+                    rsp.temperature = req_temp;
+                    rsp.top_p = req_top_p;
+                    rsp.top_k = static_cast<int32_t>(req_top_k);
+                    archi_mg::MgTokenSampler rsam;
+                    rsam.reset(rsp, eng.config().vocab_size);
+                    for (int32_t t : req_prompt) rsam.observe(t);
+
+                    const bool r_greedy = (req_temp <= 0.0f);
+                    int32_t cur_tok = rsam.sample(req_logits.data());
+                    uint32_t gen_cnt = 0u;
+                    const auto tdc0 = std::chrono::steady_clock::now();
+                    if (req_max_tok > 0u) {
+                        std::printf("TOK %d\n", cur_tok);
+                        ++gen_cnt;
+                        if (!r_greedy) rsam.observe(cur_tok);
+                        for (uint32_t st = 1u; st < req_max_tok; ++st) {
+                            if (eng.config().is_eos_token(cur_tok)) break;
+                            if (r_greedy) {
+                                if (!eng.forward_decode_one_greedy(cur_tok, cur_tok, err, !use_graph)) {
+                                    std::printf("ERR %s\n", err.c_str());
+                                    break;
+                                }
+                            } else {
+                                if (!eng.forward_decode_one(cur_tok, req_logits, err, !use_graph)) {
+                                    std::printf("ERR %s\n", err.c_str());
+                                    break;
+                                }
+                                cur_tok = rsam.sample(req_logits.data());
+                                rsam.observe(cur_tok);
+                            }
+                            std::printf("TOK %d\n", cur_tok);
+                            ++gen_cnt;
+                        }
+                    }
+                    const double req_dc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tdc0).count();
+                    const uint64_t v_end = eng.query_free_vram_mib();
+                    if (v_end > 0u && (vmin == 0u || v_end < vmin)) vmin = v_end;
+                    std::printf("DONE prompt_tokens=%u generated_tokens=%u prefill_ms=%.2f decode_ms=%.2f "
+                                "vision_ms=%.2f graph_used=%d graph_records=%u vram_free_min_mib=%llu\n",
+                                expanded_p, gen_cnt, req_pf_ms, req_dc_ms, vis_ms,
+                                eng.last_decode_used_graph() ? 1 : 0, eng.graph_record_count(),
+                                static_cast<unsigned long long>(vmin));
+                    std::fflush(stdout);
+                } else {
+                    std::printf("ERR unknown command %s\n", cmd.c_str());
+                    std::fflush(stdout);
+                }
+            }
+            return 0;
+        }
+
         if (mode == "tap") {
             if (tap_in_path.empty() || tap_out_path.empty()) {
                 std::fprintf(stderr, "[architec-mg] FAIL --cvec-tap requires --cvec-tap-in and --cvec-tap-out\n");
@@ -650,16 +936,47 @@ int main(int argc, char** argv) {
 
         archi_mg::MgSamplingParams sp{};
         sp.temperature = temp;
+        sp.top_p = top_p;
+        sp.top_k = static_cast<int32_t>(top_k);
         archi_mg::MgTokenSampler sampler;
         sampler.reset(sp, eng.config().vocab_size);
         for (int32_t t : prompt) sampler.observe(t);
 
+        std::vector<archi_mg::vision::MgVisionEncodeResult> enc_images;
+        double vision_ms = 0.0;
+        if (!image_paths.empty()) {
+            if (!eng.is_vision_loaded()) {
+                std::fprintf(stderr, "[architec-mg] FAIL --image requires --mmproj <mmproj-BF16.gguf>\n");
+                return 2;
+            }
+            enc_images.reserve(image_paths.size());
+            for (const auto& ip : image_paths) {
+                archi_mg::vision::MgVisionEncodeResult er{};
+                if (!eng.encode_image_file(ip, image_max_tokens, er, err)) {
+                    std::fprintf(stderr, "[architec-mg] FAIL encode_image_file(%s): %s\n", ip.c_str(), err.c_str());
+                    return 1;
+                }
+                vision_ms += er.encode_ms;
+                std::fprintf(stderr, "[architec-mg] encoded image %s -> %u tokens (%ux%u, %.1f ms)\n",
+                             ip.c_str(), er.n_tokens, er.out_w, er.out_h, er.encode_ms);
+                enc_images.push_back(std::move(er));
+            }
+        }
+
         std::vector<float> logits;
         uint64_t vram_min = eng.query_free_vram_mib();
+        uint32_t expanded_prompt_tokens = static_cast<uint32_t>(prompt.size());
         const auto t_pf0 = std::chrono::steady_clock::now();
-        if (!eng.forward_prefill(prompt, logits, err)) {
-            std::fprintf(stderr, "[architec-mg] FAIL prefill: %s\n", err.c_str());
-            return 1;
+        if (!enc_images.empty()) {
+            if (!eng.forward_prefill_multimodal(prompt, enc_images, logits, expanded_prompt_tokens, err)) {
+                std::fprintf(stderr, "[architec-mg] FAIL multimodal prefill: %s\n", err.c_str());
+                return 1;
+            }
+        } else {
+            if (!eng.forward_prefill(prompt, logits, err)) {
+                std::fprintf(stderr, "[architec-mg] FAIL prefill: %s\n", err.c_str());
+                return 1;
+            }
         }
         const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
         const uint64_t v_after_pf = eng.query_free_vram_mib();
@@ -726,18 +1043,18 @@ int main(int argc, char** argv) {
         const double dc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dc0).count();
         const uint64_t vf_end = eng.query_free_vram_mib();
         if (vf_end > 0u && (vram_min == 0u || vf_end < vram_min)) vram_min = vf_end;
-        const double pf_tps = (pf_ms > 0.0) ? (static_cast<double>(prompt.size()) * 1000.0 / pf_ms) : 0.0;
+        const double pf_tps = (pf_ms > 0.0) ? (static_cast<double>(expanded_prompt_tokens) * 1000.0 / pf_ms) : 0.0;
         const double dc_tps = (dc_ms > 0.0 && dec_steps > 0u) ? (static_cast<double>(dec_steps) * 1000.0 / dc_ms) : 0.0;
 
         if (emit_json) {
             std::printf(
-                "{\"version\":\"%s\",\"device\":\"%s\",\"load_ms\":%.2f,\"prompt_tokens\":%zu,"
-                "\"prefill_ms\":%.2f,\"prefill_tok_s\":%.2f,\"graph_warmup_ms\":%.2f,\"decode_tokens\":%u,\"decode_ms\":%.2f,"
+                "{\"version\":\"%s\",\"device\":\"%s\",\"load_ms\":%.2f,\"prompt_tokens\":%u,"
+                "\"vision_ms\":%.2f,\"prefill_ms\":%.2f,\"prefill_tok_s\":%.2f,\"graph_warmup_ms\":%.2f,\"decode_tokens\":%u,\"decode_ms\":%.2f,"
                 "\"decode_tok_s\":%.2f,\"graph_used\":%s,\"graph_records\":%u,\"cvec\":\"%s\",\"cvec_scale\":%.3f,"
                 "\"eviction_guard\":%s,\"vram_free_min_mib\":%llu,"
                 "\"kv_bytes\":%llu,\"weight_vram_bytes\":%llu}\n",
-                kArchitecMgVersion, eng.device_name().c_str(), load_ms, prompt.size(),
-                pf_ms, pf_tps, graph_warmup_ms, dec_steps, dc_ms, dc_tps,
+                kArchitecMgVersion, eng.device_name().c_str(), load_ms, expanded_prompt_tokens,
+                vision_ms, pf_ms, pf_tps, graph_warmup_ms, dec_steps, dc_ms, dc_tps,
                 eng.last_decode_used_graph() ? "true" : "false",
                 eng.graph_record_count(),
                 eng.cvec_summary().c_str(),
@@ -747,8 +1064,8 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(eng.kv().total_bytes()),
                 static_cast<unsigned long long>(eng.weight_vram_bytes()));
         } else {
-            std::printf("[architec-mg] device=%s load=%.1fms prefill=%zu tok (%.2f tok/s) decode=%u tok (%.2f tok/s) graph=%s vram_min=%llu MiB\n",
-                        eng.device_name().c_str(), load_ms, prompt.size(), pf_tps, dec_steps, dc_tps,
+            std::printf("[architec-mg] device=%s load=%.1fms vision=%.1fms prefill=%u tok (%.2f tok/s) decode=%u tok (%.2f tok/s) graph=%s vram_min=%llu MiB\n",
+                        eng.device_name().c_str(), load_ms, vision_ms, expanded_prompt_tokens, pf_tps, dec_steps, dc_tps,
                         eng.last_decode_used_graph() ? "ON" : "OFF",
                         static_cast<unsigned long long>(vram_min));
             if (mode == "generate") {

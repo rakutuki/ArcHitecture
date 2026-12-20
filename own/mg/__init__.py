@@ -1,0 +1,86 @@
+# Origin: own (ArcHitecture)
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+"""ArcHitecture-MG (Muse Glimmer 1.5 30B) standalone pure-stdlib codec & profile package."""
+
+from .mg_profiles import (
+    DEFAULT_PROFILE_NAME,
+    MG_PROFILES,
+    MgProfileSpec,
+    get_mg_profile,
+    list_mg_profiles,
+    resolve_cvec_payload,
+)
+from .mg_tokenizer import (
+    MG_SPECIAL_TOKENS,
+    MG_TOKEN_BOS,
+    MG_TOKEN_EOM,
+    MG_TOKEN_EOS,
+    MG_TOKEN_EOT,
+    MG_TOKEN_IMAGE,
+    MG_TOKEN_IMAGE_END,
+    MG_TOKEN_IMAGE_START,
+    MG_TOKEN_MESSAGE,
+    MG_TOKEN_PAD,
+    MG_TOKEN_PATCH,
+    MG_TOKEN_START,
+    MG_TOKEN_VIDEO,
+    MG_TOKEN_VID_END,
+    MG_TOKEN_VID_FRAME_SEP,
+    MG_TOKEN_VID_START,
+    MgBpeTokenizer,
+    MgStreamDecoder,
+)
+from .mg_chat_template import (
+    DEFAULT_MG_REASONING_EFFORT,
+    DEFAULT_MG_SAMPLING,
+    REASONING_EFFORT_MAP,
+    RenderedMgPrompt,
+    render_mg_chat_prompt,
+)
+from .mg_stream_parser import (
+    MgParsedTurn,
+    MgStreamEvent,
+    MgStreamParser,
+    MgToolCall,
+    parse_atem_function_calls,
+    parse_mg_assistant_output,
+)
+
+__all__ = [
+    "DEFAULT_MG_REASONING_EFFORT",
+    "DEFAULT_MG_SAMPLING",
+    "DEFAULT_PROFILE_NAME",
+    "MG_PROFILES",
+    "MG_SPECIAL_TOKENS",
+    "MG_TOKEN_BOS",
+    "MG_TOKEN_EOM",
+    "MG_TOKEN_EOS",
+    "MG_TOKEN_EOT",
+    "MG_TOKEN_IMAGE",
+    "MG_TOKEN_IMAGE_END",
+    "MG_TOKEN_IMAGE_START",
+    "MG_TOKEN_MESSAGE",
+    "MG_TOKEN_PAD",
+    "MG_TOKEN_PATCH",
+    "MG_TOKEN_START",
+    "MG_TOKEN_VIDEO",
+    "MG_TOKEN_VID_END",
+    "MG_TOKEN_VID_FRAME_SEP",
+    "MG_TOKEN_VID_START",
+    "MgBpeTokenizer",
+    "MgParsedTurn",
+    "MgProfileSpec",
+    "MgStreamDecoder",
+    "MgStreamEvent",
+    "MgStreamParser",
+    "MgToolCall",
+    "REASONING_EFFORT_MAP",
+    "RenderedMgPrompt",
+    "get_mg_profile",
+    "list_mg_profiles",
+    "parse_atem_function_calls",
+    "parse_mg_assistant_output",
+    "render_mg_chat_prompt",
+    "resolve_cvec_payload",
+]

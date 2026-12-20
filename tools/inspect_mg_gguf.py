@@ -695,6 +695,93 @@ def inspect_cvec_gguf(path: Path, expected_dim: int = 6656) -> dict[str, Any]:
     }
 
 
+def inspect_mmproj_gguf(path: Path) -> dict[str, Any]:
+    gguf = parse_gguf_header(path)
+    meta = gguf["meta"]
+    tensors = gguf["tensors"]
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    arch = str(meta.get("general.architecture", ""))
+    proj_type = str(meta.get("clip.vision.projector_type", meta.get("clip.projector_type", "")))
+    if arch != "clip":
+        errors.append(f"Expected general.architecture='clip', got {arch!r}")
+    if proj_type not in ("muse-glimmer-1.5", "muse-glimmer"):
+        errors.append(f"Expected clip.vision.projector_type='muse-glimmer-1.5', got {proj_type!r}")
+    elif proj_type == "muse-glimmer":
+        warnings.append("Legacy 'muse-glimmer' projector_type (use_ij_pos_encoding=false); prefer 'muse-glimmer-1.5'.")
+
+    hp = {
+        "projector_type": proj_type,
+        "block_count": int(meta.get("clip.vision.block_count", 0)),
+        "embedding_length": int(meta.get("clip.vision.embedding_length", 0)),
+        "feed_forward_length": int(meta.get("clip.vision.feed_forward_length", 0)),
+        "head_count": int(meta.get("clip.vision.attention.head_count", 0)),
+        "patch_size": int(meta.get("clip.vision.patch_size", 0)),
+        "spatial_merge_size": int(meta.get("clip.vision.spatial_merge_size", 0)),
+        "projection_dim": int(meta.get("clip.vision.projection_dim", 0)),
+        "layer_norm_epsilon": float(meta.get("clip.vision.attention.layer_norm_epsilon", 0.0)),
+    }
+    expected = {
+        "block_count": 50,
+        "embedding_length": 1536,
+        "feed_forward_length": 8960,
+        "head_count": 16,
+        "patch_size": 14,
+        "spatial_merge_size": 2,
+        "projection_dim": 6656,
+    }
+    for k, exp_v in expected.items():
+        if hp[k] != exp_v:
+            errors.append(f"mmproj {k}={hp[k]} != expected {exp_v}")
+
+    tmap = {t["name"]: t for t in tensors}
+    type_counts: dict[str, int] = {}
+    for t in tensors:
+        tn = GGML_TYPE_NAMES.get(t["ggml_type"], f"UNKNOWN({t['ggml_type']})")
+        type_counts[tn] = type_counts.get(tn, 0) + 1
+
+    if type_counts.get("F16", 0) > 0:
+        warnings.append(
+            f"mmproj contains {type_counts['F16']} F16 tensors (risk of GPU single-character repetition collapse; "
+            "use mmproj-Muse-Glimmer-1.5-30B-BF16.gguf)."
+        )
+    if type_counts.get("BF16", 0) == 0:
+        warnings.append("mmproj has 0 BF16 tensors; expected 303 BF16 weight matrices.")
+
+    for req_name in (
+        "v.patch_embd.weight",
+        "v.patch_embd.weight.1",
+        "v.position_embd.weight",
+        "v.pre_ln.weight",
+        "v.pre_ln.bias",
+        "v.post_ln.weight",
+        "v.post_ln.bias",
+        "mm.0.weight",
+        "mm.1.weight",
+        "mm.2.weight",
+    ):
+        if req_name not in tmap:
+            errors.append(f"Missing required mmproj tensor: {req_name}")
+
+    if "v.position_embd.weight" in tmap and tmap["v.position_embd.weight"]["dims"] != [1536, 1024]:
+        errors.append(f"v.position_embd.weight shape {tmap['v.position_embd.weight']['dims']} != [1536, 1024]")
+    if "mm.2.weight" in tmap and tmap["mm.2.weight"]["dims"] != [4096, 6656]:
+        errors.append(f"mm.2.weight shape {tmap['mm.2.weight']['dims']} != [4096, 6656]")
+
+    return {
+        "kind": "muse_glimmer_mmproj",
+        "path": str(path),
+        "file_size_bytes": path.stat().st_size,
+        "tensor_count": len(tensors),
+        "hparams": hp,
+        "tensor_type_counts": type_counts,
+        "errors": errors,
+        "warnings": warnings,
+        "ok": len(errors) == 0,
+    }
+
+
 def format_placement_guide() -> str:
     return (
         "=== ArcHitecture-MG Weight Placement Guide (Zero C: Copy Policy) ===\n"
@@ -731,6 +818,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("model", nargs="?", help="Path to Muse Glimmer 1.5 GGUF file")
     ap.add_argument("--strict-30b", action="store_true", help="Enforce strict 30B Muse Glimmer 1.5 parameters")
     ap.add_argument("--dflash", type=str, default=None, help="Optional path to DFlash-2 drafter GGUF")
+    ap.add_argument("--mmproj", type=str, default=None, help="Optional path to Muse Glimmer 1.5 BF16 Vision mmproj GGUF")
     ap.add_argument("--cvec", type=str, default=None, help="Optional path to 6656d ControlVector GGUF")
     ap.add_argument("--cvec-dim", type=int, default=6656, help="Expected ControlVector hidden dimension (default: 6656)")
     ap.add_argument("--sha256", action="store_true", help="Also compute full SHA-256 digest of audited files")
@@ -738,11 +826,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = ap.parse_args(argv)
 
-    if args.placement_guide and not (args.model or args.dflash or args.cvec):
+    if args.placement_guide and not (args.model or args.dflash or args.cvec or args.mmproj):
         print(format_placement_guide())
         return 0
 
-    if not (args.model or args.dflash or args.cvec):
+    if not (args.model or args.dflash or args.cvec or args.mmproj):
         ap.print_help()
         return 2
 
@@ -752,6 +840,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.model:
         p = Path(args.model)
         rep = inspect_muse_glimmer_model(p, strict_30b=args.strict_30b)
+        if args.sha256:
+            rep["sha256"] = compute_sha256(p)
+        reports.append(rep)
+        all_ok = all_ok and rep["ok"]
+
+    if args.mmproj:
+        p = Path(args.mmproj)
+        rep = inspect_mmproj_gguf(p)
         if args.sha256:
             rep["sha256"] = compute_sha256(p)
         reports.append(rep)
@@ -802,6 +898,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  types={rep['tensor_type_counts']} qat_verdict={rep['qat_lineage']['verdict']}")
                 if hp["norm_bf16_grid_ratio"] is not None:
                     print(f"  norm_bf16_grid_ratio={hp['norm_bf16_grid_ratio']:.4f}")
+            elif rep["kind"] == "muse_glimmer_mmproj":
+                print(f"  tensors={rep['tensor_count']} hparams={rep['hparams']} types={rep['tensor_type_counts']}")
             elif rep["kind"] == "dflash2_drafter":
                 print(f"  hparams={rep['hparams']} types={rep['tensor_type_counts']}")
             elif rep["kind"] == "control_vector_6656d":

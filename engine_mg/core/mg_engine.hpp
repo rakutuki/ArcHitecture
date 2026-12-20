@@ -40,6 +40,7 @@
 #include "../kernels/mg_quant_kernels.hpp"
 #include "../kernels/mg_attn_ops.hpp"
 #include "../kernels/mg_cvec_kernels.hpp"
+#include "../vision/mg_vision_encoder.hpp"
 #include "mg_sampler.hpp"
 #include "runtime/eviction_guard_b70.hpp"
 
@@ -161,6 +162,7 @@ public:
 
     void release() noexcept {
         disarm_eviction_guard();
+        vision_.release();
 #if ARCHI_MG_HAS_SYCL_GRAPH
         decode_graph_.reset();
 #endif
@@ -240,6 +242,175 @@ public:
     bool is_integrated_gpu() const noexcept { return is_integrated_gpu_; }
     uint64_t weight_vram_bytes() const noexcept { return weight_vram_bytes_; }
     bool eviction_guard_armed() const noexcept { return guard_ != nullptr; }
+    bool is_vision_loaded() const noexcept { return vision_.is_loaded(); }
+    bool vision_is_resident() const noexcept { return vision_.is_resident(); }
+    uint64_t vision_vram_bytes() const noexcept { return vision_.vram_bytes(); }
+    const vision::MgVisionConfig& vision_config() const noexcept { return vision_.config(); }
+
+    /// Load Muse Glimmer 1.5 BF16 mmproj ViT-G/14 encoder onto the shared in-order SYCL queue.
+    bool load_mmproj(const std::string& mmproj_path, std::string& err, bool force_streaming = false) {
+        if (!loaded_ || !q_) { err = "engine not loaded"; return false; }
+        GuardRequestScope scope(*this);
+        return vision_.load(*q_, mmproj_path, err, force_streaming);
+    }
+
+    bool encode_image_file(const std::string& img_path, uint32_t max_tokens,
+                           vision::MgVisionEncodeResult& out, std::string& err) {
+        if (!vision_.is_loaded()) { err = "mmproj not loaded"; return false; }
+        GuardRequestScope scope(*this);
+        return vision_.encode_image_file(img_path, max_tokens, out, err);
+    }
+
+    bool encode_image_memory(const uint8_t* data, size_t size, uint32_t max_tokens,
+                             vision::MgVisionEncodeResult& out, std::string& err) {
+        if (!vision_.is_loaded()) { err = "mmproj not loaded"; return false; }
+        GuardRequestScope scope(*this);
+        return vision_.encode_image_memory(data, size, max_tokens, out, err);
+    }
+
+    /// Prefill a pre-assembled sequence of FP32 embeddings [total_t, D] (text + vision mixed),
+    /// applying Weightless Embedding RMSNorm (eps=1e-5) uniformly across all tokens per Muse Glimmer spec.
+    bool forward_prefill_embeddings(const float* host_emb, uint32_t total_t,
+                                    std::vector<float>& out_last_logits, std::string& err) {
+        if (!loaded_ || !host_emb || total_t == 0u) {
+            err = "engine not loaded or empty embeddings";
+            return false;
+        }
+        const auto& hp = model_.config();
+        if (kv_.n_past() + total_t > kv_.max_ctx()) {
+            err = "multimodal prompt exceeds max_ctx";
+            return false;
+        }
+
+        GuardRequestScope scope(*this);
+        const uint32_t D = hp.hidden_size;
+        const uint32_t safe_chunk = (std::max)(1u, cfg_.prefill_chunk);
+        uint32_t done = 0u;
+
+        while (done < total_t) {
+            const uint32_t chunk = (std::min)(safe_chunk, total_t - done);
+            const uint32_t pos0 = kv_.n_past();
+            const bool is_last_chunk = (done + chunk == total_t);
+
+            q_->memcpy(d_embd_, host_emb + static_cast<size_t>(done) * D,
+                       static_cast<size_t>(chunk) * D * sizeof(float));
+
+            if (hp.use_embedding_rmsnorm) {
+                kernels::launch_mg_rmsnorm(*q_, d_embd_, nullptr, d_x_, chunk, D, hp.rms_norm_eps);
+            } else {
+                q_->memcpy(d_x_, d_embd_, static_cast<size_t>(chunk) * D * sizeof(float));
+            }
+
+            for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
+                enqueue_layer(il, chunk, pos0, /*graph_t1=*/false);
+            }
+
+            kv_.advance(chunk);
+            done += chunk;
+
+            if (is_last_chunk) {
+                const float* d_last = d_x_ + static_cast<size_t>(chunk - 1u) * D;
+                enqueue_output_head_t1(d_last);
+                out_last_logits.resize(hp.vocab_size);
+                q_->memcpy(out_last_logits.data(), d_logits_, static_cast<size_t>(hp.vocab_size) * sizeof(float)).wait();
+            } else {
+                q_->wait();
+            }
+            progress_beats_.fetch_add(1u, std::memory_order_relaxed);
+            if (guard_) guard_->mark_gpu_activity();
+        }
+        return true;
+    }
+
+    /// Prefill a multimodal prompt by expanding `<|patch|>` (200092) placeholders into
+    /// `[<|image_start|> (200080)] + image_embeddings + [<|image_end|> (200081)]`.
+    bool forward_prefill_multimodal(const std::vector<int32_t>& tokens,
+                                    const std::vector<vision::MgVisionEncodeResult>& images,
+                                    std::vector<float>& out_last_logits,
+                                    uint32_t& out_expanded_tokens,
+                                    std::string& err) {
+        out_expanded_tokens = 0u;
+        if (images.empty()) {
+            out_expanded_tokens = static_cast<uint32_t>(tokens.size());
+            return forward_prefill(tokens, out_last_logits, err);
+        }
+        if (!loaded_ || tokens.empty()) {
+            err = "engine not loaded or empty prompt";
+            return false;
+        }
+        constexpr int32_t kTokImageStart = 200080;
+        constexpr int32_t kTokImageEnd   = 200081;
+        constexpr int32_t kTokPatch      = 200092;
+
+        const auto& hp = model_.config();
+        const uint32_t D = hp.hidden_size;
+
+        // Estimate expanded sequence length
+        size_t total_tok = 0u;
+        size_t img_i = 0u;
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i] == kTokPatch && img_i < images.size()) {
+                if (images[img_i].proj_dim != D) {
+                    err = "multimodal: image embedding dim mismatch";
+                    return false;
+                }
+                const bool has_prev_start = (i > 0u && tokens[i - 1u] == kTokImageStart);
+                const bool has_next_end   = (i + 1u < tokens.size() && tokens[i + 1u] == kTokImageEnd);
+                if (!has_prev_start) ++total_tok;
+                total_tok += images[img_i].n_tokens;
+                if (!has_next_end) ++total_tok;
+                ++img_i;
+            } else {
+                ++total_tok;
+            }
+        }
+        if (img_i != images.size()) {
+            err = "multimodal: mismatch between <|patch|> placeholders (" + std::to_string(img_i) +
+                  ") and provided images (" + std::to_string(images.size()) + ")";
+            return false;
+        }
+        if (kv_.n_past() + total_tok > kv_.max_ctx()) {
+            err = "multimodal prompt exceeds max_ctx";
+            return false;
+        }
+
+        std::vector<float> h_emb(total_tok * static_cast<size_t>(D));
+        size_t cursor = 0u;
+        img_i = 0u;
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i] == kTokPatch && img_i < images.size()) {
+                const bool has_prev_start = (i > 0u && tokens[i - 1u] == kTokImageStart);
+                const bool has_next_end   = (i + 1u < tokens.size() && tokens[i + 1u] == kTokImageEnd);
+                if (!has_prev_start) {
+                    if (!lookup_token_embd(kTokImageStart, h_emb.data() + cursor * D)) {
+                        err = "multimodal: failed lookup <|image_start|>";
+                        return false;
+                    }
+                    ++cursor;
+                }
+                const auto& im = images[img_i];
+                std::memcpy(h_emb.data() + cursor * D, im.embeddings.data(),
+                            static_cast<size_t>(im.n_tokens) * D * sizeof(float));
+                cursor += im.n_tokens;
+                if (!has_next_end) {
+                    if (!lookup_token_embd(kTokImageEnd, h_emb.data() + cursor * D)) {
+                        err = "multimodal: failed lookup <|image_end|>";
+                        return false;
+                    }
+                    ++cursor;
+                }
+                ++img_i;
+            } else {
+                if (!lookup_token_embd(tokens[i], h_emb.data() + cursor * D)) {
+                    err = "multimodal: token_id out of vocab range";
+                    return false;
+                }
+                ++cursor;
+            }
+        }
+        out_expanded_tokens = static_cast<uint32_t>(cursor);
+        return forward_prefill_embeddings(h_emb.data(), out_expanded_tokens, out_last_logits, err);
+    }
 
     /// Query current free GPU memory in MiB (returns 0 if query extension unsupported).
     uint64_t query_free_vram_mib() const noexcept {
@@ -1294,6 +1465,9 @@ private:
     kernels::MgCvecDeviceState cvec_dev_{};
     float* d_tap_buf_ = nullptr;
     uint32_t graph_record_count_ = 0u;
+
+    // Phase MG-3 ViT-G/14 BF16 Vision encoder (in-memory, zero %TEMP%\vis-* files)
+    vision::MgVisionEncoder vision_{};
 
     // AD-492 B70 Eviction Guard state
     uint8_t* d_touch_buf_ = nullptr;
