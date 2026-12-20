@@ -134,11 +134,12 @@ struct IndexerScoreCandidatesKernel {
         const uint32_t bi = m / block_size;
         const uint32_t bo = m % block_size;
         const int32_t blk = cand_blocks[(size_t) t * cand_stride + bi];
-        const int32_t j = (blk >= 0) ? (blk * (int32_t) block_size + (int32_t) bo) : -1;
-
+        const int32_t lj = (blk >= 0) ? (blk * (int32_t) block_size + (int32_t) bo) : -1;
+        int32_t j = lj;
         bool visible = false;
         if (kv_vis.active != 0u) {
-            visible = archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, j);
+            j = archi_own::ds4_tree::tree_kv_logical_to_phys(kv_vis, t, lj);
+            visible = (j >= 0);
         } else {
             const int32_t n_vis = (pos0 + (int32_t) t + 1) / compress_ratio;
             visible = (j >= 0 && j < n_vis);
@@ -203,7 +204,7 @@ struct IndexerBlockMaxKernel {
         if (t >= T || b >= blk_stride) return;
 
         const int32_t n_vis = (kv_vis.active != 0u)
-                                  ? (archi_own::ds4_tree::tree_kv_max_visible_entry(kv_vis, t) + 1)
+                                  ? (archi_own::ds4_tree::tree_kv_max_logical_entry(kv_vis, t) + 1)
                                   : ((pos0 + (int32_t) t + 1) / compress_ratio);
         const int32_t n_blocks = (n_vis > 0) ? ((n_vis + (int32_t) block_size - 1) / (int32_t) block_size) : 0;
         if ((int32_t) b >= n_blocks) {
@@ -214,9 +215,12 @@ struct IndexerBlockMaxKernel {
         const int32_t j1 = (j0 + (int32_t) block_size < n_vis) ? (j0 + (int32_t) block_size) : n_vis;
         const float* row = entry_scores + (size_t) t * score_stride;
         float mx = -1e30f;
-        for (int32_t j = j0; j < j1; ++j) {
-            if (kv_vis.active != 0u && !archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, j)) continue;
-            const float s = row[j];
+        for (int32_t lj = j0; lj < j1; ++lj) {
+            const int32_t phys_j = (kv_vis.active != 0u)
+                                       ? archi_own::ds4_tree::tree_kv_logical_to_phys(kv_vis, t, lj)
+                                       : lj;
+            if (phys_j < 0) continue;
+            const float s = row[phys_j];
             if (s > mx) mx = s;
         }
         // P0-1: Latest block Pin (+1e30f) guarantees the newest partially filled block survives coarse pruning.
@@ -251,10 +255,12 @@ struct IndexerGatherBlockScoresKernel {
         const uint32_t bi = m / block_size;
         const uint32_t bo = m % block_size;
         const int32_t blk = cand_blocks[(size_t) t * K_blk + bi];
-        const int32_t j = (blk >= 0) ? (blk * (int32_t) block_size + (int32_t) bo) : -1;
+        const int32_t lj = (blk >= 0) ? (blk * (int32_t) block_size + (int32_t) bo) : -1;
+        int32_t j = lj;
         bool visible = false;
         if (kv_vis.active != 0u) {
-            visible = archi_own::ds4_tree::tree_kv_entry_visible(kv_vis, t, j);
+            j = archi_own::ds4_tree::tree_kv_logical_to_phys(kv_vis, t, lj);
+            visible = (j >= 0);
         } else {
             const int32_t n_vis = (pos0 + (int32_t) t + 1) / compress_ratio;
             visible = (j >= 0 && j < n_vis);
@@ -311,7 +317,7 @@ struct RadixTopKGpuKernel {
             }
         } else if (count_mode == 2) {
             const int32_t nv = (kv_vis.active != 0u)
-                                   ? (archi_own::ds4_tree::tree_kv_max_visible_entry(kv_vis, t) + 1)
+                                   ? (archi_own::ds4_tree::tree_kv_max_logical_entry(kv_vis, t) + 1)
                                    : ((pos0 + (int32_t) t + 1) / compress_ratio);
             N = (nv > 0) ? (uint32_t) ((nv + (int32_t) block_size - 1) / (int32_t) block_size) : 0u;
         }

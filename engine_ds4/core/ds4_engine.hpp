@@ -4920,7 +4920,12 @@ private:
                     const uint32_t max_n_vis = tree_active
                                                    ? (cur_vis.base_ent + cur_vis.n_tmp)
                                                    : (uint32_t) ((cur_pos0 + (int32_t) cur_tc) / ratio);
-                    const uint32_t max_n_blks = (max_n_vis > 0u) ? ((max_n_vis + hp_.cand_block_size - 1u) / hp_.cand_block_size) : 0u;
+                    const uint32_t max_n_vis_logical = tree_active
+                                                           ? archi_own::ds4_tree::tree_kv_max_logical_entries_chunk(cur_vis)
+                                                           : max_n_vis;
+                    const uint32_t max_n_blks = (max_n_vis_logical > 0u)
+                                                    ? ((max_n_vis_logical + hp_.cand_block_size - 1u) / hp_.cand_block_size)
+                                                    : 0u;
                     if (do_coarse) cand_active_l20 = (max_n_blks > hp_.cand_top_k_blocks);
 
                     // Compute micro-batch width so score buffer stays <= 64 MiB even at 256K context!

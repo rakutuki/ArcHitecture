@@ -80,6 +80,7 @@ struct Ds4TreeKvVis {
     uint32_t base_ent = 0u;
     uint32_t n_tmp = 0u;
     uint8_t  node_tmp_mask[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t  tmp_logical_off[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // logical entry offset from base_ent for tmp slot k
     uint8_t  active = 0u;  // 0 = legacy linear causal visibility, 1 = tree visibility active
 };
 
@@ -198,6 +199,7 @@ inline Ds4TreeKvPlan build_tree_kv_plan(const Ds4TreeMeta& tree, uint32_t W,
             plan.src0[k] = -1;
             plan.src1[k] = (int8_t) u;
             plan.rope_pos[k] = pos0 + (int32_t) tree.pos_off[u];
+            plan.vis.tmp_logical_off[k] = tree.pos_off[u];
             ++k;
         }
     } else {
@@ -209,6 +211,10 @@ inline Ds4TreeKvPlan build_tree_kv_plan(const Ds4TreeMeta& tree, uint32_t W,
                 plan.src0[k] = (u == 0u) ? (int8_t) -1 : tree.parent[u];
                 plan.src1[k] = (int8_t) u;
                 plan.rope_pos[k] = pu - 1;  // exact match with legacy `entry_idx * 2`!
+                const uint32_t log_ent = (uint32_t) (pu / 2);
+                plan.vis.tmp_logical_off[k] = (log_ent >= plan.vis.base_ent)
+                                                  ? (uint8_t) (log_ent - plan.vis.base_ent)
+                                                  : 0u;
                 ++k;
             }
         }
@@ -245,6 +251,49 @@ inline int32_t tree_kv_max_visible_entry(const Ds4TreeKvVis& vis, uint32_t t) no
         }
     }
     return (vis.base_ent > 0u) ? (int32_t) (vis.base_ent - 1u) : -1;
+}
+
+/// Compute exact maximum visible Global KV *logical* entry index for query node `t` (-1 if none visible).
+/// Matches the single-token linear entry index `(logical_pos + 1) / ratio - 1` so coarse block boundaries
+/// (`block_size`) and latest-block pinning are 100% lossless across branched tree paths.
+inline int32_t tree_kv_max_logical_entry(const Ds4TreeKvVis& vis, uint32_t t) noexcept {
+    int32_t best = (vis.base_ent > 0u) ? (int32_t) (vis.base_ent - 1u) : -1;
+    if (t < kMaxTreeNodes && vis.n_tmp > 0u) {
+        const uint8_t m = vis.node_tmp_mask[t];
+        for (uint32_t k = 0u; k < vis.n_tmp && k < kMaxTreeNodes; ++k) {
+            if (((m >> k) & 1u) != 0u) {
+                const int32_t le = (int32_t) (vis.base_ent + (uint32_t) vis.tmp_logical_off[k]);
+                if (le > best) best = le;
+            }
+        }
+    }
+    return best;
+}
+
+/// Compute chunk-wide maximum logical Global KV entry count under `Ds4TreeKvVis`.
+inline uint32_t tree_kv_max_logical_entries_chunk(const Ds4TreeKvVis& vis) noexcept {
+    uint32_t mx = vis.base_ent;
+    for (uint32_t k = 0u; k < vis.n_tmp && k < kMaxTreeNodes; ++k) {
+        const uint32_t n = vis.base_ent + (uint32_t) vis.tmp_logical_off[k] + 1u;
+        if (n > mx) mx = n;
+    }
+    return mx;
+}
+
+/// Map a logical Global KV entry index `logical_j` to its physical slot for query node `t` (-1 if not visible).
+/// Along any single ancestor path of `t`, every visible temporary slot has a distinct logical entry index.
+inline int32_t tree_kv_logical_to_phys(const Ds4TreeKvVis& vis, uint32_t t, int32_t logical_j) noexcept {
+    if (logical_j < 0) return -1;
+    if ((uint32_t) logical_j < vis.base_ent) return logical_j;
+    if (t >= kMaxTreeNodes || vis.n_tmp == 0u) return -1;
+    const uint32_t target_off = (uint32_t) logical_j - vis.base_ent;
+    const uint8_t m = vis.node_tmp_mask[t];
+    for (uint32_t k = 0u; k < vis.n_tmp && k < kMaxTreeNodes; ++k) {
+        if (((m >> k) & 1u) != 0u && (uint32_t) vis.tmp_logical_off[k] == target_off) {
+            return (int32_t) (vis.base_ent + k);
+        }
+    }
+    return -1;
 }
 
 /// Verify ascending in-place compaction invariant for an accepted path `path[0..n_keep-1]`:

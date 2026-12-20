@@ -1403,6 +1403,28 @@ static void test17_xt8a_step_ctrl_doorbell_and_single_ccd_mask() {
 
     // Empty / invalid inputs safely return 0
     CHECK(select_single_ccd_physical_mask(0ull, ryzen_cores, 16u, 8u, &cnt) == 0ull && cnt == 0u);
+
+    // Verify logical-to-physical Global KV block mapping on branched T1 tree (ratio==1 and ratio==2)
+    {
+        const Ds4TreeMeta t1 = make_canonical_t1_meta();
+        const Ds4TreeKvPlan p1 = build_tree_kv_plan(t1, 6u, /*pos0=*/22, /*ratio=*/1);
+        // Node 2 has logical pos 23 (pos_off=1) stored at physical slot 22+2=24; node 4 has logical pos 24 at physical slot 26.
+        CHECK(tree_kv_max_logical_entry(p1.vis, 2u) == 23);
+        CHECK(tree_kv_max_logical_entry(p1.vis, 4u) == 24);
+        CHECK(tree_kv_logical_to_phys(p1.vis, 2u, 22) == 22);
+        CHECK(tree_kv_logical_to_phys(p1.vis, 2u, 23) == 24);
+        CHECK(tree_kv_logical_to_phys(p1.vis, 2u, 24) == -1);
+        CHECK(tree_kv_logical_to_phys(p1.vis, 4u, 23) == 24);
+        CHECK(tree_kv_logical_to_phys(p1.vis, 4u, 24) == 26);
+        CHECK(tree_kv_max_logical_entries_chunk(p1.vis) == 26u);
+
+        const Ds4TreeKvPlan p2 = build_tree_kv_plan(t1, 6u, /*pos0=*/20, /*ratio=*/2);
+        // base_ent=10; node 1 (pos 21) -> tmp 0 (log 10), node 2 (pos 21) -> tmp 1 (log 10), node 5 (pos 23) -> tmp 2 (log 11)
+        CHECK(tree_kv_max_logical_entry(p2.vis, 2u) == 10);
+        CHECK(tree_kv_logical_to_phys(p2.vis, 2u, 10) == 11);
+        CHECK(tree_kv_logical_to_phys(p2.vis, 1u, 10) == 10);
+        CHECK(tree_kv_logical_to_phys(p2.vis, 5u, 11) == 12);
+    }
 }
 
 int main() {
