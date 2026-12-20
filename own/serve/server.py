@@ -28,6 +28,14 @@ from . import lang_guard as lg
 from . import m5_codec as m5
 from . import radical_fold as rf
 from . import structured_output as so
+from ..mg import (
+    DEFAULT_MG_REASONING_EFFORT,
+    DEFAULT_MG_SAMPLING,
+    MgBpeTokenizer,
+    MgStreamParser,
+    render_mg_chat_prompt,
+)
+from ..mg import mg_engine_ipc as mg_ipc
 from .engine_ipc import EngineDied, EngineStarting, ArchitecEngine
 from .env_util import get_env_layered
 from .vision_ipc import ResidentVision, VisionUnavailableError, _scrub_unlink
@@ -466,9 +474,13 @@ class Service:
             self.m5_clean_system_prompt = bool(m5_clean_system_prompt)
         self.max_think_frac = float(max_think_frac) if max_think_frac is not None else 0.75
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
-        self.is_ds41 = ds41.is_deepseek41_model(tok, tmpl, {"protocol": protocol} if protocol else None)
-        self.is_m5 = m5.is_m5_model(tok, tmpl, {"protocol": protocol} if protocol else None)
-        if self.is_m5:
+        self.is_mg = mg_ipc.is_mg_config(None, protocol) or isinstance(engine, (mg_ipc.MgEngine, mg_ipc.MockMgEngine))
+        self.is_ds41 = False if self.is_mg else ds41.is_deepseek41_model(tok, tmpl, {"protocol": protocol} if protocol else None)
+        self.is_m5 = False if self.is_mg else m5.is_m5_model(tok, tmpl, {"protocol": protocol} if protocol else None)
+        if self.is_mg:
+            # Muse Glimmer 1.5: in-engine ViT-G/14 BF16 Vision & Language Guard OFF
+            lang_guard_cfg = lg.LangGuardConfig(enabled=False, mode="off", mode_explicit=True)
+        elif self.is_m5:
             # Mistral 5 Nano: text-only & Language Guard unsupported -> force both OFF
             self.is_ds41 = False
             self.vision = None
@@ -476,11 +488,14 @@ class Service:
         self.keepwarm_s, self.default_max = float(keepwarm or 0), default_max_tokens
         self.reasoning_budget_tokens = int(reasoning_budget_tokens or 0)
         self.keep_awake = keep_awake
-        self.tok = cc.LockedTokenizer(tok)
+        self.tok = cc.LockedTokenizer(tok) if not isinstance(tok, cc.LockedTokenizer) else tok
         self.ptc = cc.PromptTokenCache(self.tok, maxsize=32)
         self.lang_guard = lg.LangGuardManager(tok, lang_guard_cfg, engine_env=engine_env, cvec_cfg=cvec_cfg)
-        self.cvec = cv.ControlVectorManager(cvec_cfg, engine_env=engine_env)
-        if not self.is_m5 and self.lang_guard.effective_mode() != "off":
+        if isinstance(cvec_cfg, mg_ipc.MgControlVectorManager):
+            self.cvec = cvec_cfg
+        else:
+            self.cvec = cv.ControlVectorManager(cvec_cfg, engine_env=engine_env)
+        if not self.is_m5 and not self.is_mg and self.lang_guard.effective_mode() != "off":
             self.lang_guard.warmup(engine)
         self.fifo, self.engine_failure = FifoLock(), None
         self.history = collections.deque(maxlen=32)
@@ -659,6 +674,9 @@ class Service:
             rc["m5_behavior_profile"] = self.m5_behavior_profile or "standard"
             rc["m5_clean_system_prompt"] = bool(self.m5_clean_system_prompt)
             rc["max_think_frac"] = float(self.max_think_frac)
+        elif self.is_mg:
+            rc["lang_guard_supported"] = False
+            rc["mg_profile"] = getattr(self.cvec, "active_profile", "standard")
         return rc
 
     def reset_conversation(self):
@@ -692,10 +710,180 @@ class Service:
                 "vision_ms_mean": (sum(vis) / len(vis)) if vis else 0.0,
                 "prefix_reuse_rate": (sum(r.get("reused_tokens") or 0 for r in h) / ptoks) if ptoks else 0.0}
 
+    def _events_mg(self, req, cancel_ev, internal_keepwarm=False):
+        """Dedicated ArcHitecture-MG (Muse Glimmer 1.5) generation path (SSE & non-stream, Tools, Vision, Zero-Regraph CVec)."""
+        t0 = time.time()
+        ka = self.keep_awake
+        if ka is not None:
+            ka.acquire()
+        held = False
+        rec = {"time": t0, "finish": "error", "prompt_tokens": 0, "reused": 0, "output_tokens": 0, "reused_tokens": 0,
+               "ttft_ms": None, "tokenize_ms": None, "vision_ms": 0.0, "prompt_cache_hit": False}
+        try:
+            stops = cc.parse_stop(req.get("stop"))
+            rf_spec = so.parse_response_format(req.get("response_format"))
+            tools = cc.resolve_tool_choice(req.get("tools") or None, req.get("tool_choice"))
+            kw = req.get("chat_template_kwargs") or {}
+            eb = req.get("extra_body") if isinstance(req.get("extra_body"), dict) else {}
+
+            req_prof = req.get("mg_profile", eb.get("mg_profile"))
+            if req_prof is not None and isinstance(self.cvec, mg_ipc.MgControlVectorManager):
+                self.cvec.update_runtime({"profile": str(req_prof)}, getattr(self.engine, "info", None))
+
+            r_effort = req.get("reasoning_effort", kw.get("reasoning_effort"))
+            if r_effort is None:
+                r_effort = (
+                    getattr(self.cvec, "active_reasoning_effort", None)
+                    or self.default_reasoning_effort
+                    or DEFAULT_MG_REASONING_EFFORT
+                )
+
+            messages = list(req.get("messages") or [])
+            if not messages:
+                raise ValueError("messages must be a non-empty list")
+            tt = time.time()
+            rendered = render_mg_chat_prompt(
+                messages,
+                tools=tools,
+                reasoning_effort=str(r_effort),
+                add_generation_prompt=True,
+                response_format=req.get("response_format"),
+            )
+            raw_tok = getattr(self.tok, "_tok", self.tok)
+            ids = raw_tok.encode(rendered.text, parse_special=True)
+            rec["tokenize_ms"] = (time.time() - tt) * 1000.0
+
+            ctx = self.reported_ctx()
+            want = req.get("max_completion_tokens") or req.get("max_tokens") or self.default_max
+            if ctx and len(ids) >= ctx:
+                raise ValueError("prompt (%d tokens) exceeds context %d" % (len(ids), ctx))
+            max_new = max(1, min(int(want), ctx - len(ids)) if ctx else int(want))
+
+            temp = req.get("temperature")
+            if temp is None:
+                temp = self.default_temperature if self.default_temperature is not None else DEFAULT_MG_SAMPLING["temperature"]
+            top_p = req.get("top_p")
+            if top_p is None:
+                top_p = DEFAULT_MG_SAMPLING["top_p"]
+            top_k = req.get("top_k")
+            if top_k is None:
+                top_k = DEFAULT_MG_SAMPLING["top_k"]
+
+            self.fifo.acquire()
+            held = True
+            with self.mu:
+                self.live.update(state="reading", prompt_read=0, prompt_total=len(ids), generated=0, tok_s=0.0)
+            yield ("start",)
+
+            dec = raw_tok.stream_decoder(skip_special=False)
+            parser = MgStreamParser(tools=tools)
+            sf = cc.StopSequenceFilter(stops)
+            stopped = False
+            gen_cnt = 0
+            tg = None
+            meta = {}
+
+            for kind, payload in self.engine.generate_stream(
+                ids,
+                max_tokens=max_new,
+                temperature=float(temp),
+                top_p=float(top_p),
+                top_k=int(top_k),
+                image_sources=rendered.image_sources,
+                cancel=cancel_ev,
+            ):
+                if kind == "tok":
+                    if tg is None:
+                        tg = time.time()
+                    gen_cnt += 1
+                    piece = dec.push(int(payload))
+                    if piece and not stopped:
+                        for ev in parser.feed(piece):
+                            if ev.kind == "reasoning" and ev.text:
+                                yield ("reasoning", ev.text)
+                            elif ev.kind in ("content", "commentary") and ev.text:
+                                if stops:
+                                    t = sf.feed(ev.text)
+                                    if t:
+                                        yield ("content", t)
+                                    if sf.hit:
+                                        stopped = True
+                                        cancel_ev.set()
+                                        break
+                                else:
+                                    yield ("content", ev.text)
+                            elif ev.kind == "tool_call" and ev.tool_call is not None:
+                                yield ("tool_call", {"id": ev.tool_call.id, "name": ev.tool_call.name,
+                                                     "arguments": ev.tool_call.arguments_dict})
+                    with self.mu:
+                        self.live.update(state="generating", generated=gen_cnt,
+                                         tok_s=gen_cnt / max(1e-6, time.time() - tg))
+                elif kind == "done":
+                    meta = dict(payload or {})
+
+            tail = dec.flush()
+            if tail and not stopped:
+                for ev in parser.feed(tail):
+                    if ev.kind == "reasoning" and ev.text:
+                        yield ("reasoning", ev.text)
+                    elif ev.kind in ("content", "commentary") and ev.text:
+                        yield ("content", ev.text)
+                    elif ev.kind == "tool_call" and ev.tool_call is not None:
+                        yield ("tool_call", {"id": ev.tool_call.id, "name": ev.tool_call.name,
+                                             "arguments": ev.tool_call.arguments_dict})
+            if stops and sf.buf and not stopped:
+                yield ("content", sf.flush())
+
+            end_evs, turn = parser.finish(hit_length_limit=(gen_cnt >= max_new))
+            for ev in end_evs:
+                if ev.kind == "tool_call" and ev.tool_call is not None:
+                    yield ("tool_call", {"id": ev.tool_call.id, "name": ev.tool_call.name,
+                                         "arguments": ev.tool_call.arguments_dict})
+
+            dur = time.time() - t0
+            p_toks = int(meta.get("prompt_tokens") or len(ids))
+            dms = float(meta.get("decode_ms") or 0.0)
+            pms = float(meta.get("prefill_ms") or 0.0)
+            vms = float(meta.get("vision_ms") or 0.0)
+            tps = (gen_cnt / (dms / 1000.0)) if dms > 0.0 else (gen_cnt / max(1e-6, time.time() - (tg or t0)))
+            rec = {"time": time.time(), "duration_s": dur, "finish": turn.finish_reason, "prompt_tokens": p_toks,
+                   "reused": 0, "reused_tokens": 0, "output_tokens": gen_cnt,
+                   "ttft_ms": ((tg - t0) * 1000.0) if tg else None, "tokenize_ms": rec["tokenize_ms"],
+                   "vision_ms": vms, "prompt_cache_hit": False, "prompt_total": p_toks, "prompt_read": p_toks,
+                   "engine_generated": gen_cnt, "prompt_ms": pms, "decode_ms": dms, "decode_tok_s": tps,
+                   "l1_hits": 0, "l1_lookups": 0, "hit_rate": 0.0, "drafts_offered": 0, "drafts_accepted": 0,
+                   "wallclock_s": dur}
+            yield ("done", {"finish": turn.finish_reason,
+                            "usage": {"prompt_tokens": p_toks, "completion_tokens": gen_cnt,
+                                      "total_tokens": p_toks + gen_cnt},
+                            "tok_s": tps, "response_format": rf_spec})
+        except Exception as e:
+            if isinstance(e, ValueError):
+                raise
+            self.engine_failure = str(e)
+            raise EngineDied(str(e))
+        finally:
+            with self.mu:
+                if not internal_keepwarm:
+                    self.history.append(rec)
+                    t = self.totals
+                    t["requests"] += 1
+                    for k in ("prompt_tokens", "reused", "output_tokens", "prompt_ms", "decode_ms"):
+                        t[k] += rec.get(k, 0)
+                self.live.update(state="idle", generated=0)
+                self.last_request_at = time.time()
+            if held:
+                self.fifo.release()
+            if ka is not None:
+                ka.release()
+
     # ---- generation ---------------------------------------------------
     def events(self, req, cancel_ev, internal_keepwarm=False, _is_structured_retry=False):
         """Generator: ('start',) then ('reasoning'|'content', str) / ('tool_call', dict) / ('tick',), then ('done', info).
         internal_keepwarm requests are accounted in the `keepwarm` section only (never in history/totals)."""
+        if self.is_mg:
+            yield from self._events_mg(req, cancel_ev, internal_keepwarm=internal_keepwarm)
+            return
         t0 = time.time()
         ka = self.keep_awake
         if ka is not None:
@@ -1425,8 +1613,93 @@ class OwnServer(ThreadingHTTPServer):
         self.svc = svc
 
 
+def _build_mg_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, api_key=None, ephemeral=None, max_context=None):
+    """Build a Service backed by ArcHitecture-MG (`architec-mg.exe --serve` or `MockMgEngine`)."""
+    eph = resolve_ephemeral(ephemeral if ephemeral is not None else cfg.get("_cli_ephemeral"), cfg)
+    mctx = int(max_context or cfg.get("_cli_max_context") or cfg.get("max_context") or 32768)
+    cwd = Path(cfg.get("cwd") or ".")
+    model_path = cfg.get("model") or ""
+    tdir = tokenizer or cfg.get("tokenizer")
+    if isinstance(tdir, MgBpeTokenizer):
+        tok = tdir
+    elif tdir and Path(str(tdir)).is_dir() and (Path(str(tdir)) / "mg_tokenizer_meta.json").exists():
+        tok = MgBpeTokenizer.from_cache(tdir)
+    elif tdir and Path(str(tdir)).is_file():
+        tok = MgBpeTokenizer.from_gguf(tdir)
+    elif model_path and Path(str(model_path)).is_file():
+        tok = MgBpeTokenizer.from_gguf(model_path)
+    else:
+        raise ValueError("ArcHitecture-MG requires a valid `model` GGUF or `tokenizer` cache")
+
+    tmpl = cc.ChatTemplateWrapper(None)
+    name = cfg.get("model_name") or "architec-mg-30b"
+    kw = cfg.get("keepwarm") if keepwarm is None else keepwarm
+    kw = 25.0 if kw is True else (float(kw) if kw else 0.0)
+    api_key = resolve_api_key(api_key, cfg)
+    ka = KeepAwake.create(cfg.get("prevent_sleep") is True)
+    init_prof = str(cfg.get("mg_profile") or "standard")
+    cvec_dir = cfg.get("cvec_dir") or (str(Path(model_path).parent) if model_path else None)
+    cvec_files = cfg.get("cvec_files") if isinstance(cfg.get("cvec_files"), dict) else {}
+
+    if engine_kind == "mock":
+        eng = mg_ipc.MockMgEngine(tok, ctx=mctx)
+    else:
+        exe = cfg.get("exe") or "architec-mg.exe"
+        if not os.path.isabs(exe) and (cwd / exe).exists():
+            exe = str(cwd / exe)
+        job = WinJob()
+        eng = mg_ipc.MgEngine(
+            exe=exe,
+            model_path=model_path,
+            mmproj_path=cfg.get("mmproj"),
+            max_ctx=mctx,
+            prefill_chunk=int(cfg.get("prefill_chunk") or 512),
+            image_max_tokens=int(cfg.get("image_max_tokens") or 4096),
+            extra_args=list(cfg.get("args") or ()),
+            env=cfg.get("env"),
+            cwd=str(cwd) if cfg.get("cwd") else None,
+            winjob=job,
+        )
+
+    cvec_mgr = mg_ipc.MgControlVectorManager(
+        eng,
+        initial_profile=init_prof,
+        cvec_dir=cvec_dir,
+        cvec_files=cvec_files,
+    )
+    if init_prof != "standard":
+        cvec_mgr.update_runtime({"profile": init_prof}, getattr(eng, "info", None))
+
+    return Service(
+        eng,
+        tok,
+        tmpl,
+        model_name=name,
+        vision=None,
+        keepwarm=kw,
+        default_max_tokens=int(cfg.get("default_max_tokens", 4096)),
+        keep_awake=ka,
+        cvec_cfg=cvec_mgr,
+        api_key=api_key,
+        ephemeral=eph,
+        protocol="muse_glimmer",
+        default_temperature=cfg.get("default_temperature", DEFAULT_MG_SAMPLING["temperature"]),
+        default_reasoning_effort=cfg.get("default_reasoning_effort", DEFAULT_MG_REASONING_EFFORT),
+    )
+
+
 def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, lang_guard_mode=None, cvec_cli=None, api_key=None, lang_guard_think=None, ephemeral=None, max_context=None):
     """engine_kind: "architec" (default; "strata" is a silently accepted legacy alias) starts ArchitecEngine; "mock" starts no child."""
+    if mg_ipc.is_mg_config(cfg):
+        return _build_mg_service(
+            cfg,
+            engine_kind=engine_kind,
+            tokenizer=tokenizer,
+            keepwarm=keepwarm,
+            api_key=api_key,
+            ephemeral=ephemeral,
+            max_context=max_context,
+        )
     eph = resolve_ephemeral(ephemeral if ephemeral is not None else cfg.get("_cli_ephemeral"), cfg)
     mctx = max_context if max_context is not None else cfg.get("_cli_max_context")
     if mctx is not None:

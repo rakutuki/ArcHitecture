@@ -44,7 +44,7 @@ MG_PROFILES: Dict[str, MgProfileSpec] = {
     "strict_guard": MgProfileSpec(
         name="strict_guard",
         label_ja="過剰抑制 (Strict Guard)",
-        description="Additive RMS over-refusal steering on L20..42 (Zero-Regraph). Default s=0.35 (KLD 0.000988); adjustable up to calibrated safe ceiling.",
+        description="Additive RMS over-refusal steering on L20..42 (Zero-Regraph). Default s=0.35 (KLD 0.000988); verified safe up to s=0.80 on B70 (Tool JSON 8/8, false_refusal=0, loops=0).",
         reasoning_effort="medium",
         cvec_mode="additive_rms",
         cvec_target="block_end",

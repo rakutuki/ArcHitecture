@@ -30,6 +30,7 @@ inline bool name_is_deepseek41_748b(std::string_view text);
 inline bool is_deepseek41_config_hint(const struct LauncherConfig& cfg);
 inline bool name_is_mistral5_nano(std::string_view text);
 inline bool is_m5_config_hint(const struct LauncherConfig& cfg);
+inline bool is_mg_config_hint(const struct LauncherConfig& cfg);
 
 // ArcHitecture-X (DeepSeek-V4.1 748B) 4-tier Speed Mode selector.
 // Raw engine CLI default remains Lossless (Top-6 + Static L1).
@@ -104,7 +105,47 @@ inline M5BehaviorProfile parse_m5_behavior_profile(std::string_view s) {
     return M5BehaviorProfile::Standard;
 }
 
-// 6 factory preset profiles (read-only protected; expanding into editable individual settings).
+// ArcHitecture-MG 4-stage behavior profiles (Phase MG-3B: strict_guard / standard / coding_agent / creative).
+enum class MgBehaviorProfile {
+    StrictGuard = 0,
+    Standard = 1,
+    CodingAgent = 2,
+    Creative = 3,
+};
+
+inline std::string mg_behavior_profile_id(MgBehaviorProfile p) {
+    switch (p) {
+        case MgBehaviorProfile::StrictGuard: return "strict_guard";
+        case MgBehaviorProfile::CodingAgent: return "coding_agent";
+        case MgBehaviorProfile::Creative: return "creative";
+        default: return "standard";
+    }
+}
+
+inline const char* mg_behavior_profile_label_ja(MgBehaviorProfile p) {
+    switch (p) {
+        case MgBehaviorProfile::StrictGuard: return "過剰抑制 (strict_guard / L20..42 s=0.35..0.80)";
+        case MgBehaviorProfile::CodingAgent: return "コーディング (coding_agent / strength=256)";
+        case MgBehaviorProfile::Creative: return "創作・抑制緩和 (creative / L08..46 s=1.00)";
+        default: return "標準 (standard / CVec OFF / strength=32)";
+    }
+}
+
+inline MgBehaviorProfile parse_mg_behavior_profile(std::string_view s) {
+    const std::string low = to_lower_ascii(s);
+    if (low == "strict_guard" || low == "strict-guard" || low == "guard" || low == "over_refusal") {
+        return MgBehaviorProfile::StrictGuard;
+    }
+    if (low == "coding_agent" || low == "coding-agent" || low == "coding" || low == "agent") {
+        return MgBehaviorProfile::CodingAgent;
+    }
+    if (low == "creative" || low == "uncensored" || low == "relax") {
+        return MgBehaviorProfile::Creative;
+    }
+    return MgBehaviorProfile::Standard;
+}
+
+// 7 factory preset profiles (read-only protected; expanding into editable individual settings).
 enum class FactoryProfileKind {
     Custom = 0,
     X = 1,  // ArcHitecture-X (DeepSeek-V4.1 748B UD-IQ1_S P320 + MXFP8 + Dual-NVMe)
@@ -113,6 +154,7 @@ enum class FactoryProfileKind {
     L = 4,  // ArcHitecture-L (Qwen3.8 Gyro-M TQ2_0, 32GB RAM, 128K default)
     S = 5,  // ArcHitecture-S (Qwen4-35B-A3B Small, low-VRAM / iGPU UMA)
     M5 = 6, // ArcHitecture-M5 (Mistral 5 Nano Preview MXFP4, 13-26GB RAM / 32GB VRAM)
+    MG = 7, // ArcHitecture-MG (Meta Muse Glimmer 1.5 30B Dense + ViT-G/14 BF16 Vision, 32GB VRAM)
 };
 
 inline std::string factory_profile_id(FactoryProfileKind k) {
@@ -123,6 +165,7 @@ inline std::string factory_profile_id(FactoryProfileKind k) {
         case FactoryProfileKind::L: return "L";
         case FactoryProfileKind::S: return "S";
         case FactoryProfileKind::M5: return "M5";
+        case FactoryProfileKind::MG: return "MG";
         default: return "custom";
     }
 }
@@ -140,6 +183,10 @@ inline FactoryProfileKind parse_factory_profile_id(std::string_view s) {
         low == "mistral5" || low == "mistral-5" || low == "nemochonk") {
         return FactoryProfileKind::M5;
     }
+    if (low == "mg" || low == "architec-mg" || low == "architecture-mg" ||
+        low == "muse-glimmer" || low == "muse_glimmer") {
+        return FactoryProfileKind::MG;
+    }
     return FactoryProfileKind::Custom;
 }
 
@@ -151,6 +198,7 @@ inline const char* factory_profile_label_ja(FactoryProfileKind k) {
         case FactoryProfileKind::M5: return "M5: ArcHitecture-M5 (Mistral 5 Nano MXFP4 / 省RAM 13-26GB / 64GB+32GB)";
         case FactoryProfileKind::L: return "L: ArcHitecture-L (Qwen3.8 Gyro-M TQ2_0 / 32GB RAM 特化)";
         case FactoryProfileKind::S: return "S: ArcHitecture-S (Qwen4-35B-A3B 省VRAM / iGPU UMA 対応)";
+        case FactoryProfileKind::MG: return "MG: ArcHitecture-MG (Muse Glimmer 1.5 30B Dense + ViT-G/14 / 32GB VRAM)";
         default: return "カスタム / 個人プロファイル";
     }
 }
@@ -240,9 +288,59 @@ struct LauncherConfig {
     bool has_m5_behavior_profile = false;
     bool m5_clean_system_prompt = false;
 
+    // Phase MG-3B: ArcHitecture-MG (Meta Muse Glimmer 1.5 30B Dense + ViT-G/14 BF16 Vision)
+    std::string mg_model_gguf;
+    std::string mg_mmproj_gguf;
+    std::string mg_cvec_dir;
+    int mg_image_max_tokens = 4096;
+    MgBehaviorProfile mg_behavior_profile = MgBehaviorProfile::Standard;
+    bool has_mg_behavior_profile = false;
+
     // Original parsed JSON document so unknown keys (env, vision, args, etc.) are preserved intact
     JsonValue raw_json = JsonValue::make_object();
 };
+
+// Apply ArcHitecture-MG 4-stage profile defaults (strict_guard / standard / coding_agent / creative).
+inline void apply_mg_behavior_profile_defaults(LauncherConfig& cfg, MgBehaviorProfile prof) {
+    cfg.mg_behavior_profile = prof;
+    cfg.has_mg_behavior_profile = true;
+    cfg.has_default_temperature = true;
+    cfg.default_temperature = 1.0;
+    switch (prof) {
+        case MgBehaviorProfile::StrictGuard:
+            cfg.default_reasoning_effort = "medium";
+            cfg.cvec_enabled = true;
+            cfg.cvec_layer_start = 20;
+            cfg.cvec_layer_end = 42;
+            cfg.cvec_scale = 0.35;
+            cfg.cvec_scale_explicit = true;
+            break;
+        case MgBehaviorProfile::CodingAgent:
+            cfg.default_reasoning_effort = "high";
+            cfg.cvec_enabled = false;
+            cfg.cvec_layer_start = 20;
+            cfg.cvec_layer_end = 42;
+            cfg.cvec_scale = 0.0;
+            cfg.cvec_scale_explicit = false;
+            break;
+        case MgBehaviorProfile::Creative:
+            cfg.default_reasoning_effort = "medium";
+            cfg.cvec_enabled = true;
+            cfg.cvec_layer_start = 8;
+            cfg.cvec_layer_end = 46;
+            cfg.cvec_scale = 1.0;
+            cfg.cvec_scale_explicit = true;
+            break;
+        default: // Standard
+            cfg.default_reasoning_effort = "medium";
+            cfg.cvec_enabled = false;
+            cfg.cvec_layer_start = 20;
+            cfg.cvec_layer_end = 42;
+            cfg.cvec_scale = 0.0;
+            cfg.cvec_scale_explicit = false;
+            break;
+    }
+}
 
 // Apply M5 3-stage behavior profile defaults in one click (individual fields remain manually overridable).
 inline void apply_m5_behavior_profile_defaults(LauncherConfig& cfg, M5BehaviorProfile prof) {
@@ -472,8 +570,24 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     cfg.m5_behavior_profile = M5BehaviorProfile::Standard;
     cfg.has_m5_behavior_profile = false;
     cfg.m5_clean_system_prompt = false;
+    cfg.mg_model_gguf.clear();
+    cfg.mg_mmproj_gguf.clear();
+    cfg.mg_cvec_dir.clear();
+    cfg.mg_image_max_tokens = 4096;
+    cfg.mg_behavior_profile = MgBehaviorProfile::Standard;
+    cfg.has_mg_behavior_profile = false;
     if (auto* v = doc.find("factory_profile"); v && v->is_string()) {
         cfg.factory_profile = parse_factory_profile_id(v->sval);
+    }
+    if (auto* v = doc.find("model"); v && v->is_string()) cfg.mg_model_gguf = v->sval;
+    if (auto* v = doc.find("mmproj"); v && v->is_string()) cfg.mg_mmproj_gguf = v->sval;
+    if (auto* v = doc.find("cvec_dir"); v && v->is_string()) cfg.mg_cvec_dir = v->sval;
+    if (auto* v = doc.find("image_max_tokens"); v && v->is_number()) {
+        cfg.mg_image_max_tokens = static_cast<int>(v->as_int(4096));
+    }
+    if (auto* v = doc.find("mg_profile"); v && v->is_string() && !v->sval.empty()) {
+        cfg.mg_behavior_profile = parse_mg_behavior_profile(v->sval);
+        cfg.has_mg_behavior_profile = true;
     }
     if (auto* v = doc.find("m5_behavior_profile"); v && v->is_string() && !v->sval.empty()) {
         const std::string low = to_lower_ascii(v->sval);
@@ -492,7 +606,7 @@ inline bool load_config_from_json_string(std::string_view json_text, LauncherCon
     }
     if (auto* v = doc.find("default_reasoning_effort"); v && v->is_string()) {
         const std::string eff = to_lower_ascii(v->sval);
-        if (eff == "none" || eff == "low" || eff == "medium" || eff == "high" || eff == "max") {
+        if (eff == "none" || eff == "low" || eff == "medium" || eff == "high" || eff == "xhigh" || eff == "max") {
             cfg.default_reasoning_effort = eff;
         }
     }
@@ -841,12 +955,25 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     }
 
     // CVec v4: ArcHitecture-M5 3-stage behavior profile sync (when active)
+    const bool is_mg_cfg = is_mg_config_hint(cfg);
     if (is_m5_cfg && cfg.has_m5_behavior_profile) {
         doc.set("m5_behavior_profile", JsonValue::make_string(m5_behavior_profile_id(cfg.m5_behavior_profile)));
         doc.set("m5_clean_system_prompt", JsonValue::make_bool(cfg.m5_clean_system_prompt));
     } else if (!is_m5_cfg) {
         doc.erase("m5_behavior_profile");
         doc.erase("m5_clean_system_prompt");
+    }
+    // Phase MG-3B: ArcHitecture-MG config sync (when active)
+    if (is_mg_cfg) {
+        if (!cfg.mg_model_gguf.empty()) doc.set("model", JsonValue::make_string(cfg.mg_model_gguf));
+        if (!cfg.mg_mmproj_gguf.empty()) doc.set("mmproj", JsonValue::make_string(cfg.mg_mmproj_gguf));
+        if (!cfg.mg_cvec_dir.empty()) doc.set("cvec_dir", JsonValue::make_string(cfg.mg_cvec_dir));
+        doc.set("image_max_tokens", JsonValue::make_int(cfg.mg_image_max_tokens > 0 ? cfg.mg_image_max_tokens : 4096));
+        doc.set("mg_profile", JsonValue::make_string(mg_behavior_profile_id(cfg.mg_behavior_profile)));
+        doc.set("default_top_p", JsonValue::make_double(0.95));
+        doc.set("default_top_k", JsonValue::make_int(64));
+    } else {
+        doc.erase("mg_profile");
     }
 
     // v1.13.0: Default temperature & thinking budget / thinking toggle / reasoning effort
@@ -1623,6 +1750,26 @@ inline bool name_is_mistral5_nano(std::string_view text) {
            low.find("architec-m5") != std::string::npos ||
            low.find("architec_m5") != std::string::npos ||
            low.find("architecture-m5") != std::string::npos;
+}
+
+inline bool name_is_muse_glimmer(std::string_view text) {
+    const std::string low = to_lower_ascii(text);
+    return low.find("muse-glimmer") != std::string::npos ||
+           low.find("muse_glimmer") != std::string::npos ||
+           low.find("architec-mg") != std::string::npos ||
+           low.find("architec_mg") != std::string::npos ||
+           low.find("architecture-mg") != std::string::npos;
+}
+
+inline bool is_mg_config_hint(const LauncherConfig& cfg) {
+    const std::string proto = to_lower_ascii(cfg.protocol);
+    if (proto == "muse_glimmer" || proto == "muse-glimmer" || proto == "mg" ||
+        proto == "architec-mg" || proto == "architec_mg") {
+        return true;
+    }
+    return name_is_muse_glimmer(cfg.exe) ||
+           name_is_muse_glimmer(cfg.model_name) ||
+           name_is_muse_glimmer(cfg.mg_model_gguf);
 }
 
 inline bool is_m5_config_hint(const LauncherConfig& cfg) {
@@ -4610,6 +4757,7 @@ inline bool delete_personal_profile(const fs::path& root,
 
 /// Infer which of the 6 factory profiles (X/H/N/M5/L/S) best matches a LauncherConfig.
 inline FactoryProfileKind infer_factory_profile_from_config(const LauncherConfig& cfg, const fs::path& root = {}) {
+    if (is_mg_config_hint(cfg)) return FactoryProfileKind::MG;
     if (is_m5_config_hint(cfg)) return FactoryProfileKind::M5;
     if (is_deepseek41_config_hint(cfg)) return FactoryProfileKind::X;
     fs::path pdir;
@@ -4784,6 +4932,38 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             const fs::path eng = resolve_engine_exe_for_pack(fs::path(utf8_to_wide(cfg.exe)), cfg, root);
             if (!eng.empty()) cfg.exe = wide_to_utf8(eng.wstring());
             sync_pack_companions(cfg, root, notes_out, models_root, m5_defs);
+            break;
+        }
+        case FactoryProfileKind::MG: {
+            cfg.protocol = "muse_glimmer";
+            cfg.model_name = "architec-mg-30b";
+            cfg.exe = "build/architec-mg.exe";
+            if (!root.empty()) {
+                std::error_code ec;
+                for (const fs::path& cand : {root / L"build" / L"architec-mg.exe", root / L"architec-mg.exe"}) {
+                    if (fs::is_regular_file(cand, ec)) {
+                        cfg.exe = wide_to_utf8(cand.wstring());
+                        break;
+                    }
+                }
+            }
+            cfg.keepwarm_s = 25.0;
+            cfg.max_context = 32768;
+            cfg.lang_guard_enabled = false;
+            cfg.lang_guard_mode = "off";
+            cfg.has_ds4_speed_mode = false;
+            cfg.has_m5_behavior_profile = false;
+            cfg.mg_image_max_tokens = 4096;
+            apply_mg_behavior_profile_defaults(cfg, MgBehaviorProfile::Standard);
+            if (cfg.mg_model_gguf.empty()) {
+                cfg.mg_model_gguf = "X:\\models\\muse-glimmer-1.5\\Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+            }
+            if (cfg.mg_mmproj_gguf.empty()) {
+                cfg.mg_mmproj_gguf = "X:\\models\\muse-glimmer-1.5\\mmproj-Muse-Glimmer-1.5-30B-BF16.gguf";
+            }
+            if (cfg.mg_cvec_dir.empty()) {
+                cfg.mg_cvec_dir = "X:\\models\\muse-glimmer-1.5";
+            }
             break;
         }
         case FactoryProfileKind::S: {

@@ -808,7 +808,7 @@ private:
         cmb_factory_   = make_combo(CBS_DROPDOWNLIST, IDC_CMB_FACTORY_PROFILE, &tab_main_ctrls_);
         for (FactoryProfileKind fk : {FactoryProfileKind::X, FactoryProfileKind::H, FactoryProfileKind::N,
                                       FactoryProfileKind::M5, FactoryProfileKind::L, FactoryProfileKind::S,
-                                      FactoryProfileKind::Custom}) {
+                                      FactoryProfileKind::MG, FactoryProfileKind::Custom}) {
             const std::wstring lbl = utf8_to_wide(factory_profile_label_ja(fk));
             ::SendMessageW(cmb_factory_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
         }
@@ -1256,7 +1256,8 @@ private:
             case FactoryProfileKind::M5: return 3;
             case FactoryProfileKind::L: return 4;
             case FactoryProfileKind::S: return 5;
-            default: return 6;
+            case FactoryProfileKind::MG: return 6;
+            default: return 7;
         }
     }
 
@@ -1268,6 +1269,7 @@ private:
             case 3: return FactoryProfileKind::M5;
             case 4: return FactoryProfileKind::L;
             case 5: return FactoryProfileKind::S;
+            case 6: return FactoryProfileKind::MG;
             default: return FactoryProfileKind::Custom;
         }
     }

@@ -842,7 +842,7 @@ inline std::wstring build_offline_compile_cmdline(
 
     script += cmake_cmd + L" --build " + quote_win_arg(bdir.wstring());
     if (preset == BuildPreset::GenericX86_64V3Release || preset == BuildPreset::Zen5B70Release) {
-        script += L" --target architec architec-q4 architec-vision architec-launcher architec-ds4 architec-m5";
+        script += L" --target architec architec-q4 architec-vision architec-launcher architec-ds4 architec-m5 architec-mg";
     } else if (preset == BuildPreset::CpuOnlyTools) {
         script += L" --target architec-vision architec-launcher";
     }
@@ -1341,6 +1341,7 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
 
     const bool is_x = (d.active_profile == FactoryProfileKind::X);
     const bool is_m5 = (d.active_profile == FactoryProfileKind::M5);
+    const bool is_mg = (d.active_profile == FactoryProfileKind::MG);
     const bool is_h_or_n = (d.active_profile == FactoryProfileKind::H || d.active_profile == FactoryProfileKind::N);
     const bool is_l = (d.active_profile == FactoryProfileKind::L);
 
@@ -1401,6 +1402,12 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
             char buf[256];
             std::snprintf(buf, sizeof(buf),
                           "専用 VRAM %.1f GiB は ArcHitecture-M5 (32 GB / Intel Arc Pro B70・B65 推奨) に不足しています。推奨: プロファイル %s。",
+                          vram, factory_profile_id(d.recommended_profile).c_str());
+            add_warn(buf, true);
+        } else if (is_mg && vram < 24.0) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "専用 VRAM %.1f GiB は ArcHitecture-MG (32 GB / B70 推奨: 本体 14.6 GiB + mmproj 3.6 GiB + KV) に不足しています。推奨: プロファイル %s。",
                           vram, factory_profile_id(d.recommended_profile).c_str());
             add_warn(buf, true);
         } else if ((is_h_or_n || is_l) && vram < 20.0) {
