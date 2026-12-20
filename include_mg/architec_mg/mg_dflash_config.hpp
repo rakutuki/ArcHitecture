@@ -105,11 +105,11 @@ struct MgDraftGearStats {
 
 class MgDraftGearController {
 public:
-    static constexpr double   kGear0ExitThreshold  = 1.65; // below -> drop to Gear 0 (M=1 protection vs cycle cost)
-    static constexpr double   kGear2EnterThreshold = 2.40; // >= -> promote to Gear 2 (K=7)
+    static constexpr double   kGear0ExitThreshold  = 1.85; // below -> drop to Gear 0 (protects T=1.0 dialogue from > -1% regression)
+    static constexpr double   kGear2EnterThreshold = 2.60; // >= -> promote to Gear 2 (K=7)
     static constexpr double   kEmaAlpha            = 0.25; // ~8-cycle exponential window
-    static constexpr uint32_t kProbeInterval       = 32u;  // probe Gear 1 every 32 M=1 steps while in Gear 0
-    static constexpr uint32_t kMinWarmupSpecCycles = 3u;   // observe >=3 spec cycles before dropping to Gear 0
+    static constexpr uint32_t kProbeInterval       = 48u;  // probe Gear 1 every 48 M=1 steps while in Gear 0
+    static constexpr uint32_t kMinWarmupSpecCycles = 2u;   // observe >=2 spec cycles before dropping to Gear 0
 
     void reset(MgDraftGearMode mode, uint32_t initial_gear_hint = 2u) noexcept {
         mode_ = mode;

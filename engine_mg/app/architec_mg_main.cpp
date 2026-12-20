@@ -903,7 +903,7 @@ int main(int argc, char** argv) {
                     const bool r_greedy = (req_temp <= 0.0f);
                     const bool r_use_dflash = eng.is_dflash_loaded() && (draft_gear != archi_mg::MgDraftGearMode::Off);
                     archi_mg::MgDraftGearController r_gear;
-                    r_gear.reset(r_use_dflash ? draft_gear : archi_mg::MgDraftGearMode::Off);
+                    r_gear.reset(r_use_dflash ? draft_gear : archi_mg::MgDraftGearMode::Off, r_greedy ? 2u : 1u);
 
                     int32_t cur_tok = rsam.sample(req_logits.data());
                     uint32_t gen_cnt = 0u;
