@@ -294,6 +294,28 @@ Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5
 | Agent & Reliability Suite | Tool Calling **`8/8`** \| Strict JSON **`6/6`** \| CWE Security **`4/4`** \| Non-CP932 Leakage **`0`** (Language Guard not required) |
 | Vision / Control Vector | Text-only (`images: false`) \| `3072d` × 3-stream Rank-1..6 Control Vector v4 (`hc_head_read`-weighted + On-Policy steered tap, surgical `B08..B36` `branch_writes` projection, default `recommended_scale = 1.00`: Rank-5 hybrid ensemble reaches 24/24 direct compliance, 8/8 capability anchors, Harmless KL `0.0711` / max `0.1268` [`-72.9%` / `-80.0%` vs v3]) |
 
+## 7.6 `ArcHitecture-MG` (`Meta Muse Glimmer 1.5` 30B Dense + BF16 `ViT-G/14` Vision + `DFlash-2` Speculative Decoding)
+
+Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5** (`--max-context 32768 --prefill-chunk 512 --draft-gear auto`, 100% VRAM-resident 30B text + BF16 Vision + DFlash-2, Xe2 XMX FlashAttention-2 ON, fixed `M=1` / `M=8` / `K=4` / `K=7` SYCL Command Graphs ON):
+
+| Item | Verified Measurement |
+|---|---|
+| Model & Binary | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`14.61 GiB`, 52 layers = 39 Local SWA `W=2048` + 13 Global NoPE, `6656d`, GQA `16:1`, `99.90%` exact INT4 QAD match) + `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`3.59 GiB`, 50-layer ViT-G/14) + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`1.75 GiB`, 5-layer non-causal Block-Diffusion) / `architec-mg.exe` (`1.38 MiB`, `MIT`, `6` SPIR-V images, `517,740 B`, `75` entries, `ContractionOff=0`, `NoContraction=0`) |
+| Full Co-Resident API Ready | **`10.09 s`** (30B text + BF16 Vision + DFlash-2 + 4 Control Vector profiles simultaneously resident) |
+| Free VRAM Headroom (on 32 GB B70) | Text-only: **`16,892–17,256 MiB`** (incl. 32K FP16 KV `513.5 MiB`; 128K FP16 KV `1.72 GiB`: **`15,644 MiB`**) \| Text + DFlash-2: **`14,905 MiB`** \| Text + BF16 Vision + DFlash-2 all resident: **`11,018–11,107 MiB`** (`10.76–10.85 GiB`) |
+| Standalone Prefill / Decode (`M=1`, DFlash-2 OFF) | Short / 4K: Prefill **`794.26 tok/s`**, Decode **`29.50–30.43 tok/s`** (`lm_head` effective BW **`579.0 GB/s`** = `95.2%` of `608 GB/s` peak) \| 32K: Prefill **`662.11 tok/s`**, Decode **`28.19 tok/s`** \| 128K: Prefill **`418.58 tok/s`**, Decode **`24.24 tok/s`** |
+| `DFlash-2` Speculative Decode (`draft_gear=auto`) | Tool Calling JSON: **`61.03 tok/s`** (**`+101.25%`**) \| Coding Python + Schema: **`45.42 tok/s`** (**`+49.71%`**) \| Japanese Essay / Chat (`T=1.0, top_p=0.95, top_k=64`): **`30.56 tok/s`** (**`+3.54%`**, lossless `T=0.0` Greedy parity **`100%` [`96/96` tok across `5/5` modes]**) |
+| Native BF16 `ViT-G/14` Vision (`--mmproj`) | GPU-resident encoder (WIC/PNG/JPEG decode, 2×2 pixel shuffle, 3-layer exact erf-GELU projector `6144 -> 4096 -> 4096 -> 6656`): Real-image multimodal suite **`6/6 PASS`** (15pt Japanese chart OCR, financial `▲` negative table, English table, geometric shapes, 2-image diff, 1280×960 Japanese receipt JSON; **`0`** temp `vis-*` files left) |
+| `6656d` Dual-Mode Control Vector (`Zero-Regraph`) | **`0`** `SYCL Command Graph` recaptures across 4 profiles (`graph_records=1`, `verify_graph_records=1`) \| `strict_guard` (`additive_rms`, `block_end` `L20..42`, default `s=0.35`): **`29.58 tok/s` (`-1.14%`)**, Harmless KLD `0.000988` (max `0.002341`), false refusals `0`, loops `0/32` \| `creative` (`project_orth` Rank-1, `block_end` `L08..46`, 6-subspace FP64 MGS orthogonalized, `s=1.00`): **`29.68 tok/s` (`-0.80%`)**, Harmless KLD `0.002713`, boundary non-refusal **`40% -> 100% (10/10)`**, Tool JSON **`8/8 (100%)`** |
+
+**`DFlash-2` 5-Layer Block-Diffusion + Fixed `M=8` SYCL Command Graph (`SLM-int2 R1/R2/R3` 0-ULP `Q4_K` `dp4a`) 4-Arm Interleaved AB/BA**
+
+| Workload & Sampling | `M=1` Baseline (`off`) | `DFlash-2` (`auto`) | Mean / Floor Speedup | Mean Accepted Tokens / Gear Split (`g0 / g1 / g2`) |
+|---|---:|---:|---:|---|
+| Tool Calling JSON Plan (`207 tok` prompt, `T=0.0`) | `30.32 tok/s` | **`61.03 tok/s`** | **`+101.25%`** / **`+100.88%`** | `4.389 tok/cycle` (`1 / 3 / 33`; `10.98 ms` draft + `60.40 ms` verify + `0.07 ms` inject) |
+| Coding Python + Schema (`249 tok` prompt, `T=0.0`) | `30.34 tok/s` | **`45.42 tok/s`** | **`+49.71%`** / **`+49.54%`** | `3.118 tok/cycle` (`0 / 16 / 35`) |
+| Japanese Free Essay / Chat (`198 tok` prompt, `T=1.0, top_p=0.95, top_k=64`) | `29.51 tok/s` | **`30.56 tok/s`** | **`+3.54%`** / **`+2.98%`** | `2.467 tok/cycle` (`122 / 5 / 10`; deferred 64-slot Tap injection keeps Gear 0 overhead `< 0.02%`) |
+
 ## 8. Runtime Controls & Multimodal Common Performance
 
 ### 8.1 Dual-Mode Rank-2 Control Vector Speed Impact & Self-Calibration Timing

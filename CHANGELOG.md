@@ -3,6 +3,30 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.15.1] - 2026-12-21
+
+**Patch release for `ArcHitecture-MG` (`v1.15.0` follow-up): completes Win32 GUI Launcher `ArcHitecture-MG` model discovery, companion synchronization, 52-layer bounds, `cvec.*` GGUF metadata inspection, one-click MG self-calibration dispatch (`tools/calibrate_mg_cvec.py --out/--preset/--pairs`), and `own/serve/server.py` / `own/mg/mg_profiles.py` startup Control Vector wiring, plus adds verified `ArcHitecture-MG` benchmark tables (`§7.6`) to `docs/BENCHMARKS.{md,ja.md}` and aligns documentation/notices — while keeping all 12 non-launcher binaries (including `architec-mg.exe`) 0-line modified and 1-byte SHA-256 identical to `v1.15.0`.**
+
+All 12 untouched binaries (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`, `architec-ds4-quant.exe`, `architec-m5.exe`, `architec-mg.exe`, `architec-vision.exe`, `architec-ds4-vision.exe`, `architec-dequant.exe`, `architec-device.exe`, `architec-gguf.exe`, `architec-plan.exe`) remain **0-line modified** and **1-byte SHA-256 identical** to `v1.15.0` (zero changes to `engine/`, `include/`, `engine_q4/`, `include_q4/`, `engine_ds4/`, `engine_m5/`, `engine_mg/`, `include_mg/`, `own/runtime/`, `own/vision/`, or `CMakeLists.txt`). Only `architec-launcher.exe` is rebuilt (`generic-x86_64-v3`, `avx512_in_generic=0`, `dll_count=0`).
+
+### Fixed
+- **Win32 GUI Launcher `ArcHitecture-MG` model discovery & companion sync (`own/launcher/launcher_config.hpp`, `own/launcher/env_detector.hpp`, `own/launcher/launcher_ui.hpp`)**:
+  - Added `ModelPackKind::MuseGlimmer_30B`, `find_mg_gguf_in_dir`, and `MgDefaultAssetPaths` so switching the GUI profile to `MG` discovers `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, resolves the sibling `architec-mg.exe`, auto-syncs `mmproj` / `dflash` / `cvec_dir` / `cvec_files`, and keeps `args` clean without leaking non-MG flags.
+  - Corrected `expected_cvec_for_pack(ModelPackKind::MuseGlimmer_30B)` from 56 layers to **52 layers (`{6656, 52, 8, 46}`)** matching `mg_config.hpp`.
+  - Extended `inspect_cvec_gguf_header()` to read `cvec.*` metadata keys (`cvec.recommended_scale`, `cvec.layer_start`, `cvec.layer_end`, `cvec.rank`, `cvec.preset`, `cvec.method`, `cvec.mode`) alongside `controlvector.*`, prioritized calibrated MG Control Vectors (`mg-6656d-selfcalib-*` -> `mg_creative_project_orth_be.gguf` -> `mg_strict_guard_additive_rms.gguf`) ahead of raw seed files (`*-refusal-direction.gguf`), and synchronized `cvec.mode` (`project` / `add`) on preset/file selection.
+  - Wired one-click GUI Control Vector auto-generation on MG models to `tools/calibrate_mg_cvec.py` (`--engine`, `--model`, `--out`, `--preset`, `--pairs`, automatic `--seed-gguf`) with `mg-6656d-selfcalib-<preset>.gguf` output naming.
+- **`own/serve/server.py` & `own/mg/mg_profiles.py` startup Control Vector wiring**:
+  - Forwarded GUI/CLI `--cvec-enabled` / `--cvec-path` / `--cvec-scale` / `--cvec-mode` / `--cvec-layers` / `--cvec-preset` flags and `control_vector` config objects into `_build_mg_service()`, resolving startup `CVEC_LOAD` immediately on boot (even when `mg_profile == "standard"`), while honoring explicit `--cvec-enabled off`.
+  - Normalized GUI/CLI mode aliases (`project` -> `project_orth`, `add` -> `additive_rms`) in `resolve_cvec_payload()` and added pure-stdlib `inspect_mg_cvec_gguf_metadata()`.
+- **MG offline self-calibration single-output GUI mode (`tools/calibrate_mg_cvec.py`)**:
+  - Added `--out` / `--output`, `--preset` (`over_refusal`, `strict_guard`, `creative`, `ja_natural`, `composite`, `custom`), `--pairs` JSONL support, automatic temporary workspace cleanup, atomic `.part` verification commit, `<|eom|>` think-end token detection, and `[calib ...]` monotonic progress markers for the Win32 GUI progress bar.
+
+### Documentation & Notices
+- Added `§7.6 ArcHitecture-MG` verified B70 benchmark results to `docs/BENCHMARKS.md` and `docs/BENCHMARKS.ja.md`.
+- Corrected the `v1.15.0` changelog layer/window notation from `56 layers / W=4096` to the actual implemented architecture (`52 layers, 6656d, 39 Local SWA W=2048 + 13 Global Full/NoPE Attention`).
+- Added user-downloaded `ArcHitecture-MG` weight license/policy notice (`Apache License 2.0` and `Meta Muse Glimmer Usage Policy`) to `THIRD_PARTY_NOTICES.md` and `NOTICE`.
+- Expanded `tests/archi_mg_launcher_test.cpp`, `tests/test_mg_serve_e2e.py`, and `tests/test_mg_cvec_tools.py`.
+
 ## [1.15.0] - 2026-12-20
 
 **Introduces `ArcHitecture-MG` (`architec-mg.exe`, `architec-mg-1.15.0`) — a brand-new standalone Intel Xe2 SYCL / Level Zero engine for Meta Muse Glimmer 1.5 30B Dense featuring full BF16 ViT-G/14 native Vision (`--mmproj`), 6656d Dual-Mode Zero-Regraph Control Vector (`additive_rms` + `project_orth` Rank-1..6), DFlash-2 5-layer non-causal Block-Diffusion speculative decoding with an M=8 fixed SYCL Command Graph (`SLM-int2 R1/R2/R3` 0-ULP Q4_K dp4a multi-column kernel) and dynamic 3-gear auto control (`Tool JSON +101.25% [61.03 tok/s]`, `Coding +49.71% [45.42 tok/s]`, `Japanese T=1.0 +3.54% [30.56 tok/s]`, `100%` Greedy lossless parity), plus full `own/mg/`, `own/serve/` OpenAI-compatible HTTP server, and Win32 GUI Launcher integration — while keeping all 11 existing sibling binaries 0-line modified and 1-byte SHA-256 identical to `v1.14.5`.**
@@ -11,7 +35,7 @@ All 11 untouched sibling binaries (`architec.exe`, `architec-q4.exe`, `architec-
 
 ### Added
 - **`ArcHitecture-MG` standalone Xe2 SYCL inference core (`engine_mg/`, `include_mg/`, `architec-mg.exe`)**:
-  - Supports Meta Muse Glimmer 1.5 30B Dense (`56` layers, `6656d`, `39` Local SWA `W=4096` + `13` Global Attention + `4` hybrid layers, Sandwich RMSNorm, QK-Norm, GQA `16:1`, RoPE, BF16/Q4_K_XL weights) with zero-copy GGUF loading and full Arc Pro B70 32 GB residency (`~10.9–11.0 GiB` free VRAM headroom with Vision + DFlash-2 resident).
+  - Supports Meta Muse Glimmer 1.5 30B Dense (`52` layers, `6656d`, `39` Local SWA `W=2048` + `13` Global Full/NoPE Attention, Sandwich RMSNorm, QK-Norm, GQA `16:1`, RoPE, BF16/Q4_K_XL weights) with zero-copy GGUF loading and full Arc Pro B70 32 GB residency (`~10.9–11.0 GiB` free VRAM headroom with Vision + DFlash-2 resident).
   - Implements 128B-coalesced `uint2` Q4_K `dp4a` (`SDotKHR`) GEMV with 16B header subgroup broadcast, `ds.y`-fused Q4_K pair/split-K kernels (`wq+wgate`, `wk+wv`, `ffn_gate+ffn_up`), Xe2 XMX FlashAttention-2 prefill (chunked `T >= 64` threshold preserving direct Q4_K paths for `T <= 8`), Hd128 zero-spill decode attention, block-softmax `native::exp2` SDPA, GPU argmax greedy decode, and single SYCL Command Graph decode (`~30.3 tok/s` standalone on Arc Pro B70).
 - **Native BF16 ViT-G/14 Multimodal Vision (`engine_mg/vision/mg_vision_encoder.hpp`, `include_mg/architec_mg/mg_vision_config.hpp`, `--mmproj`)**:
   - Loads `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` directly on GPU (`resident` mode) with WIC/PNG/JPEG decoding, dynamic grid/tile projection, and seamless multimodal prefill through both CLI (`--image`) and OpenAI `/v1/chat/completions` `image_url` payloads with zero temporary `%TEMP%\vis-*` file leakage.

@@ -18,6 +18,8 @@ engine (`engine_m5/`, `own/m5/`) is independently authored under the MIT License
 
 User-downloaded `ArcHitecture-M5` model weights (`NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`) are not part of this repository and are governed by the **Mistral 5 Ecosystem Open-Weight License** (commercial use permitted; separate agreement required if annual revenue exceeds USD 1B or for MaaS offerings).
 
+User-downloaded `ArcHitecture-MG` model weights (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`, `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`) are not part of this repository and are governed by the **Apache License 2.0** and the **Meta Muse Glimmer Usage Policy**.
+
 ## Upstream origin and attribution (3 items)
 
 1. **XeStrata** - Copyright (C) 2026 MistVVK and the XeStrata contributors. LGPL-3.0-or-later with the GNU GPL version 3 section 7 additional permission.
