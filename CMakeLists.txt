@@ -1048,3 +1048,45 @@ if(ARCHI_BUILD_M5)
     set_tests_properties(archi_m5_launcher_test PROPERTIES TIMEOUT 60)
   endif()
 endif()
+
+# ---- Dedicated Meta Muse Glimmer 1.5 30B Engine (ArcHitecture-MG / Phase MG-0..MG-1) -
+# Zero-modification isolation: engine/, include/, engine_q4/, include_q4/, engine_ds4/,
+# and engine_m5/ remain completely untouched. All MG code lives under include_mg/ and engine_mg/.
+option(ARCHI_BUILD_MG "Build Meta Muse Glimmer 1.5 standalone engine (architec-mg.exe)" ON)
+if(ARCHI_BUILD_MG)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine_mg/app/architec_mg_main.cpp")
+    add_executable(architec-mg engine_mg/app/architec_mg_main.cpp)
+    archi_utf8_manifest(architec-mg)
+    target_include_directories(architec-mg PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_mg
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    # Strict ContractionOff == 0 discipline: rely on archi_sycl (-foffload-fp32-prec-div/sqrt) + #pragma clang fp reciprocal(off).
+    # Never pass /fp:precise or -ffp-contract=off here (icx emits SPIR-V OpExecutionMode ContractionOff for those).
+    target_link_libraries(architec-mg PRIVATE archi_sycl archi_warnings Threads::Threads)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/mg_config_test.cpp")
+    add_executable(mg_config_test tests/mg_config_test.cpp)
+    target_include_directories(mg_config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include_mg)
+    target_link_libraries(mg_config_test PRIVATE archi_warnings Threads::Threads)
+    add_test(NAME mg_config_test COMMAND mg_config_test)
+    set_tests_properties(mg_config_test PROPERTIES TIMEOUT 60)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_mg_parity_test.cpp")
+    add_executable(archi_mg_parity_test tests/archi_mg_parity_test.cpp)
+    target_include_directories(archi_mg_parity_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_mg
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
+    target_link_libraries(archi_mg_parity_test PRIVATE archi_sycl archi_warnings Threads::Threads)
+    add_test(NAME archi_mg_parity_test COMMAND archi_mg_parity_test)
+    set_tests_properties(archi_mg_parity_test PROPERTIES TIMEOUT 180)
+  endif()
+
+  if(ARCHI_BUILD_TESTS AND TARGET architec-mg)
+    add_test(NAME architec_mg_selftest COMMAND architec-mg --selftest)
+    set_tests_properties(architec_mg_selftest PROPERTIES TIMEOUT 120)
+  endif()
+endif()

@@ -1,0 +1,575 @@
+// Origin: own (ArcHitecture)
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
+//
+// engine_mg/app/architec_mg_main.cpp - Standalone CLI engine `architec-mg.exe` for
+// ArcHitecture-MG (Meta Muse Glimmer 1.5 30B Dense + 39:13 Hybrid SWA/Global SYCL engine).
+//
+// Modes:
+//   * --version                                : Print engine version string
+//   * --selftest                               : Full Xe2 SYCL kernel & Hybrid SWA/Global parity smoke test
+//   * --eviction-guard-selftest                : Verify AD-492 B70 dead-man & eviction guard triggers (injectable)
+//   * --inspect <model.gguf>                   : Parse GGUF metadata, layer map, and KV cache budget
+//   * --bench-decode <model.gguf> [options]    : Benchmark Prefill + Decode throughput (Graph ON/OFF)
+//   * --generate <model.gguf> --tokens <csv>   : Deterministic (T=0.0) or sampled token generation
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "../core/mg_engine.hpp"
+
+namespace {
+
+inline constexpr const char* kArchitecMgVersion = "architec-mg-1.15.0-mg1";
+
+void print_usage() {
+    std::fprintf(stderr,
+                 "Usage: architec-mg [options]\n"
+                 "  --version\n"
+                 "  --selftest\n"
+                 "  --eviction-guard-selftest\n"
+                 "  --inspect <model.gguf>\n"
+                 "  --bench-decode <model.gguf> [--ctx N] [--prompt-len N] [--gen N] [--prefill-chunk N] [--no-graph] [--json]\n"
+                 "  --generate <model.gguf> --tokens <id,id,...> [--max-tokens N] [--temp F] [--ctx N] [--no-graph]\n");
+}
+
+bool parse_csv_tokens(const std::string& arg, std::vector<int32_t>& out) {
+    out.clear();
+    std::string s = arg;
+    std::ifstream f(arg);
+    if (f) {
+        s.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    for (char& ch : s) {
+        if (ch == ',' || ch == '[' || ch == ']' || ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+    }
+    std::istringstream iss(s);
+    int64_t v = 0;
+    while (iss >> v) out.push_back(static_cast<int32_t>(v));
+    return !out.empty();
+}
+
+uint16_t f32_to_f16_host(float f) noexcept {
+    sycl::half h = static_cast<sycl::half>(f);
+    uint16_t bits = 0u;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+void write_u16_le(uint8_t* p, uint16_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>(v >> 8);
+}
+
+/// Builds deterministic synthetic Q4_K weight rows [N, K] (K multiple of 256) for kernel parity tests.
+std::vector<uint8_t> make_synth_q4k(uint32_t N, uint32_t K, uint32_t seed) {
+    const uint32_t nb = K / 256u;
+    std::vector<uint8_t> buf(static_cast<size_t>(N) * nb * 144u, 0u);
+    uint32_t st = seed ^ 0xA5A55A5Au;
+    auto next_u32 = [&]() -> uint32_t {
+        st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+        return st;
+    };
+    for (uint32_t r = 0u; r < N; ++r) {
+        for (uint32_t b = 0u; b < nb; ++b) {
+            uint8_t* blk = buf.data() + (static_cast<size_t>(r) * nb + b) * 144u;
+            const float d = 0.01f + 0.005f * static_cast<float>(next_u32() & 7u);
+            const float dm = 0.005f + 0.002f * static_cast<float>(next_u32() & 7u);
+            write_u16_le(blk + 0u, f32_to_f16_host(d));
+            write_u16_le(blk + 2u, f32_to_f16_host(dm));
+            for (int i = 0; i < 12; ++i) blk[4 + i] = static_cast<uint8_t>(next_u32() & 0xFFu);
+            for (int i = 0; i < 128; ++i) blk[16 + i] = static_cast<uint8_t>(next_u32() & 0xFFu);
+        }
+    }
+    return buf;
+}
+
+std::vector<uint8_t> make_synth_q80(uint32_t N, uint32_t K, uint32_t seed) {
+    const uint32_t nb = K / 32u;
+    std::vector<uint8_t> buf(static_cast<size_t>(N) * nb * 34u, 0u);
+    uint32_t st = seed ^ 0x13579BDFu;
+    auto next_u32 = [&]() -> uint32_t {
+        st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+        return st;
+    };
+    for (uint32_t r = 0u; r < N; ++r) {
+        for (uint32_t b = 0u; b < nb; ++b) {
+            uint8_t* blk = buf.data() + (static_cast<size_t>(r) * nb + b) * 34u;
+            const float d = 0.008f + 0.003f * static_cast<float>(next_u32() & 7u);
+            write_u16_le(blk, f32_to_f16_host(d));
+            for (int i = 0; i < 32; ++i) blk[2 + i] = static_cast<uint8_t>(static_cast<int8_t>((next_u32() % 121u) - 60));
+        }
+    }
+    return buf;
+}
+
+int run_eviction_guard_selftest() {
+    using namespace archi_own::eviction_guard_b70;
+    struct FakeOs {
+        uint64_t now = 1000u;
+        bool terminated = false;
+        uint32_t exit_code = 0u;
+    } fake{};
+
+    EvictionGuardConfig cfg{};
+    cfg.enabled = true;
+    cfg.deadman_ms = 5000u; // 5-second dead-man switch
+    GuardOsOps ops{};
+    ops.ctx = &fake;
+    ops.now_ms = [](void* c) -> uint64_t { return static_cast<FakeOs*>(c)->now; };
+    ops.sample_mem = [](void*) -> MemSnapshot { return MemSnapshot{4ull << 30, 32ull << 30, 48ull << 30, true}; };
+    ops.terminate = [](void* c, uint32_t code) {
+        auto* f = static_cast<FakeOs*>(c);
+        f->terminated = true;
+        f->exit_code = code;
+    };
+
+    EvictionGuard guard(cfg, ops);
+    guard.arm(false);
+    fake.now = 4500u;
+    if (guard.evaluate_once() != TriggerReason::None) {
+        std::fprintf(stderr, "[mg-evict-selftest] FAIL premature trigger at 3.5s\n");
+        return 1;
+    }
+    fake.now = 6200u; // 5.2s idle -> must trigger DeadmanTimeout (0xE000004D)
+    const auto r = guard.evaluate_once();
+    if (r != TriggerReason::DeadmanTimeout) {
+        std::fprintf(stderr, "[mg-evict-selftest] FAIL expected DeadmanTimeout, got %d\n", static_cast<int>(r));
+        return 1;
+    }
+    std::fprintf(stderr, "[mg-evict-selftest] [PASS] AD-492 5s dead-man guard verified (exit_code=0x%08X)\n", cfg.exit_code);
+    return 0;
+}
+
+int run_mg_selftest() {
+    using namespace archi_mg;
+    using namespace archi_mg::kernels;
+
+    if (run_eviction_guard_selftest() != 0) return 1;
+
+    try {
+        auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+        sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
+        sycl::queue q(dev, sycl::property::queue::in_order{});
+        const bool xmx_on = detail_mg_q::mg_device_supports_bf16_xmx(dev);
+        std::fprintf(stderr, "[mg-selftest] device=%s xmx=%s\n",
+                     dev.get_info<sycl::info::device::name>().c_str(), xmx_on ? "ON" : "OFF");
+
+        // 1. Weightless Embedding RMSNorm + Sandwich Post-RMSNorm (eps=1e-8) + Residual Add parity
+        {
+            const uint32_t T = 4u, D = 256u;
+            std::vector<float> x(T * D), b(T * D), w(D);
+            for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(static_cast<float>(i) * 0.13f);
+            for (size_t i = 0; i < b.size(); ++i) b[i] = std::cos(static_cast<float>(i) * 0.17f) * 0.4f;
+            for (uint32_t d = 0; d < D; ++d) w[d] = quantize_bf16_one_plus_w(0.05f * std::sin(static_cast<float>(d)));
+
+            std::vector<float> y_cpu(T * D), r_cpu = x;
+            mg_rmsnorm_cpu(x.data(), nullptr, y_cpu.data(), T, D, kMgDefaultRmsNormEps);
+            mg_post_rmsnorm_residual_add_cpu(b.data(), w.data(), r_cpu.data(), T, D, kMgDefaultPostNormEps);
+
+            float* dx = sycl::malloc_device<float>(T * D, q);
+            float* db = sycl::malloc_device<float>(T * D, q);
+            float* dw = sycl::malloc_device<float>(D, q);
+            float* dy = sycl::malloc_device<float>(T * D, q);
+            q.memcpy(dx, x.data(), T * D * sizeof(float));
+            q.memcpy(db, b.data(), T * D * sizeof(float));
+            q.memcpy(dw, w.data(), D * sizeof(float));
+
+            launch_mg_rmsnorm(q, dx, nullptr, dy, T, D, kMgDefaultRmsNormEps);
+            launch_mg_post_rmsnorm_residual_add(q, db, dw, dx, T, D, kMgDefaultPostNormEps);
+
+            std::vector<float> y_gpu(T * D), r_gpu(T * D);
+            q.memcpy(y_gpu.data(), dy, T * D * sizeof(float));
+            q.memcpy(r_gpu.data(), dx, T * D * sizeof(float)).wait();
+            sycl::free(dx, q); sycl::free(db, q); sycl::free(dw, q); sycl::free(dy, q);
+
+            float max_err = 0.0f;
+            for (size_t i = 0; i < y_cpu.size(); ++i) {
+                max_err = (std::max)(max_err, std::fabs(y_cpu[i] - y_gpu[i]));
+                max_err = (std::max)(max_err, std::fabs(r_cpu[i] - r_gpu[i]));
+            }
+            if (max_err > 1e-5f) {
+                std::fprintf(stderr, "[mg-selftest] FAIL RMSNorm/Sandwich max_err=%.3e\n", max_err);
+                return 1;
+            }
+            std::fprintf(stderr, "[mg-selftest] [PASS] Embedding RMSNorm + Sandwich Post-RMSNorm (eps=1e-8) max_err=%.2e\n", max_err);
+        }
+
+        // 2. Q4_K & Q8_0 Decode M=1 GEMV + Prefill M=16 XMX BF16 DPAS GEMM parity
+        {
+            const uint32_t N = 192u, K = 512u, T_pf = 16u;
+            const auto w_q4k = make_synth_q4k(N, K, 42u);
+            const auto w_q80 = make_synth_q80(N, K, 99u);
+            std::vector<float> X(T_pf * K);
+            for (size_t i = 0; i < X.size(); ++i) X[i] = std::sin(static_cast<float>(i) * 0.07f);
+
+            std::vector<float> y1_q4_cpu(N), y1_q8_cpu(N), yp_q4_cpu(T_pf * N);
+            mg_linear_cpu(w_q4k.data(), kMgGgmlQ4_K, (K / 256u) * 144u, X.data(), y1_q4_cpu.data(), 1u, N, K);
+            mg_linear_cpu(w_q80.data(), kMgGgmlQ8_0, (K / 32u) * 34u, X.data(), y1_q8_cpu.data(), 1u, N, K);
+            mg_linear_cpu(w_q4k.data(), kMgGgmlQ4_K, (K / 256u) * 144u, X.data(), yp_q4_cpu.data(), T_pf, N, K);
+
+            uint8_t* dw4 = sycl::malloc_device<uint8_t>(w_q4k.size(), q);
+            uint8_t* dw8 = sycl::malloc_device<uint8_t>(w_q80.size(), q);
+            float* dX = sycl::malloc_device<float>(X.size(), q);
+            float* dY = sycl::malloc_device<float>(T_pf * N, q);
+            uint16_t* dScr = sycl::malloc_device<uint16_t>(static_cast<size_t>(N) * K, q);
+
+            q.memcpy(dw4, w_q4k.data(), w_q4k.size());
+            q.memcpy(dw8, w_q80.data(), w_q80.size());
+            q.memcpy(dX, X.data(), X.size() * sizeof(float));
+
+            std::vector<float> y1_q4_gpu(N), y1_q8_gpu(N), yp_q4_gpu(T_pf * N);
+            launch_mg_linear(q, dw4, kMgGgmlQ4_K, dX, dY, 1u, N, K);
+            q.memcpy(y1_q4_gpu.data(), dY, N * sizeof(float)).wait();
+            launch_mg_linear(q, dw8, kMgGgmlQ8_0, dX, dY, 1u, N, K);
+            q.memcpy(y1_q8_gpu.data(), dY, N * sizeof(float)).wait();
+            launch_mg_linear(q, dw4, kMgGgmlQ4_K, dX, dY, T_pf, N, K, dScr, static_cast<size_t>(N) * K);
+            q.memcpy(yp_q4_gpu.data(), dY, T_pf * N * sizeof(float)).wait();
+
+            sycl::free(dw4, q); sycl::free(dw8, q); sycl::free(dX, q); sycl::free(dY, q); sycl::free(dScr, q);
+
+            auto rel_err = [](const std::vector<float>& a, const std::vector<float>& b) {
+                double e2 = 0.0, r2 = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+                    e2 += d * d; r2 += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+                }
+                return std::sqrt(e2 / (std::max)(1e-30, r2));
+            };
+            const double e_q4 = rel_err(y1_q4_cpu, y1_q4_gpu);
+            const double e_q8 = rel_err(y1_q8_cpu, y1_q8_gpu);
+            const double e_xmx = rel_err(yp_q4_cpu, yp_q4_gpu);
+            if (e_q4 > 1e-4 || e_q8 > 1e-4 || e_xmx > 5e-3) {
+                std::fprintf(stderr, "[mg-selftest] FAIL Quant GEMV/XMX q4=%.3e q8=%.3e xmx=%.3e\n", e_q4, e_q8, e_xmx);
+                return 1;
+            }
+            std::fprintf(stderr, "[mg-selftest] [PASS] Q4_K/Q8_0 GEMV + %s Prefill GEMM (q4=%.2e q8=%.2e pf=%.2e)\n",
+                         xmx_on ? "Xe2 XMX" : "SLM Tiled", e_q4, e_q8, e_xmx);
+        }
+
+        // 3. QK-Norm (3.87) + Normal RoPE (Local SWA ring wrap past window=8) + Gated Attention + Softcap parity
+        {
+            const uint32_t T = 14u, H = 4u, HKV = 2u, HD = 128u, SWA = 8u;
+            std::vector<float> Q(T * H * HD), K(T * HKV * HD), V(T * HKV * HD), G(T * H * HD);
+            for (size_t i = 0; i < Q.size(); ++i) {
+                Q[i] = std::sin(static_cast<float>(i) * 0.11f);
+                G[i] = std::cos(static_cast<float>(i) * 0.07f);
+            }
+            for (size_t i = 0; i < K.size(); ++i) {
+                K[i] = std::cos(static_cast<float>(i) * 0.09f);
+                V[i] = std::sin(static_cast<float>(i) * 0.19f) * 0.5f;
+            }
+            std::vector<float> qnw(HD, kMgDefaultQkScaleFactor), knw(HD, 1.0f);
+
+            // CPU reference (Local SWA ring window=8, Normal RoPE)
+            std::vector<float> Q_cpu = Q, K_cpu = K;
+            mg_qk_norm_rope_cpu(Q_cpu.data(), K_cpu.data(), qnw.data(), knw.data(),
+                                T, H, HKV, HD, 0u, kMgDefaultRmsNormEps, true, kMgDefaultRopeTheta);
+            std::vector<float> out_cpu(H * HD, 0.0f);
+            const uint32_t tq = T - 1u; // pos 13 -> SWA window covers [6..13] (wraps ring buffer!)
+            const uint32_t start = tq + 1u - SWA;
+            const float kq_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+            for (uint32_t h = 0u; h < H; ++h) {
+                const uint32_t kh = h / (H / HKV);
+                const float* qp = Q_cpu.data() + (static_cast<size_t>(tq) * H + h) * HD;
+                std::vector<double> sc(SWA);
+                double mx = -1e30;
+                for (uint32_t j = 0u; j < SWA; ++j) {
+                    const uint32_t tk = start + j;
+                    const float* kp = K_cpu.data() + (static_cast<size_t>(tk) * HKV + kh) * HD;
+                    double dot = 0.0;
+                    for (uint32_t d = 0u; d < HD; ++d) dot += static_cast<double>(qp[d]) * static_cast<double>(kp[d]);
+                    sc[j] = dot * static_cast<double>(kq_scale);
+                    if (sc[j] > mx) mx = sc[j];
+                }
+                double se = 0.0;
+                for (double& s : sc) { s = std::exp(s - mx); se += s; }
+                for (uint32_t j = 0u; j < SWA; ++j) {
+                    const uint32_t tk = start + j;
+                    const float* vp = V.data() + (static_cast<size_t>(tk) * HKV + kh) * HD;
+                    for (uint32_t d = 0u; d < HD; ++d) out_cpu[h * HD + d] += static_cast<float>((sc[j] / se) * vp[d]);
+                }
+            }
+            mg_gated_attn_mul_cpu(out_cpu.data(), G.data() + static_cast<size_t>(tq) * H * HD, H * HD);
+
+            // GPU execution: prefill first T-1 tokens, then decode token T-1 with d_pos
+            float* dQ = sycl::malloc_device<float>(Q.size(), q);
+            float* dK = sycl::malloc_device<float>(K.size(), q);
+            float* dV = sycl::malloc_device<float>(V.size(), q);
+            float* dG = sycl::malloc_device<float>(G.size(), q);
+            float* dQn = sycl::malloc_device<float>(HD, q);
+            float* dKn = sycl::malloc_device<float>(HD, q);
+            float* dOut = sycl::malloc_device<float>(H * HD, q);
+            sycl::half* dKvK = sycl::malloc_device<sycl::half>(static_cast<size_t>(SWA) * HKV * HD, q);
+            sycl::half* dKvV = sycl::malloc_device<sycl::half>(static_cast<size_t>(SWA) * HKV * HD, q);
+            uint32_t* dPos = sycl::malloc_device<uint32_t>(1u, q);
+
+            q.memcpy(dQ, Q.data(), Q.size() * sizeof(float));
+            q.memcpy(dK, K.data(), K.size() * sizeof(float));
+            q.memcpy(dV, V.data(), V.size() * sizeof(float));
+            q.memcpy(dG, G.data(), G.size() * sizeof(float));
+            q.memcpy(dQn, qnw.data(), HD * sizeof(float));
+            q.memcpy(dKn, knw.data(), HD * sizeof(float));
+            q.memcpy(dPos, &tq, sizeof(uint32_t));
+
+            // Prefill 0..T-2 in chunks <= SWA so SWA ring slots never alias inside one kernel launch (wraps 8..12 -> 0..4)
+            const uint32_t pf_total = T - 1u;
+            for (uint32_t p0 = 0u; p0 < pf_total; p0 += SWA) {
+                const uint32_t tc = (std::min)(SWA, pf_total - p0);
+                launch_mg_qk_norm_rope_kv_write(q,
+                                                dQ + static_cast<size_t>(p0) * H * HD,
+                                                dK + static_cast<size_t>(p0) * HKV * HD,
+                                                dV + static_cast<size_t>(p0) * HKV * HD,
+                                                dQn, dKn, dKvK, dKvV, nullptr, p0,
+                                                tc, H, HKV, HD, SWA, true, true, kMgDefaultRmsNormEps, kMgDefaultRopeTheta);
+            }
+            // Decode token T-1 via d_pos
+            launch_mg_qk_norm_rope_kv_write(q, dQ + static_cast<size_t>(tq) * H * HD,
+                                            dK + static_cast<size_t>(tq) * HKV * HD,
+                                            dV + static_cast<size_t>(tq) * HKV * HD,
+                                            dQn, dKn, dKvK, dKvV, dPos, 0u,
+                                            1u, H, HKV, HD, SWA, true, true, kMgDefaultRmsNormEps, kMgDefaultRopeTheta);
+            launch_mg_decode_attn_t1(q, dQ + static_cast<size_t>(tq) * H * HD, dKvK, dKvV, dOut,
+                                     dPos, 0u, H, HKV, HD, SWA, SWA, true, kq_scale);
+            launch_mg_gated_attn_mul(q, dOut, dG + static_cast<size_t>(tq) * H * HD, H * HD);
+
+            std::vector<float> out_gpu(H * HD);
+            q.memcpy(out_gpu.data(), dOut, out_gpu.size() * sizeof(float)).wait();
+            sycl::free(dQ, q); sycl::free(dK, q); sycl::free(dV, q); sycl::free(dG, q);
+            sycl::free(dQn, q); sycl::free(dKn, q); sycl::free(dOut, q);
+            sycl::free(dKvK, q); sycl::free(dKvV, q); sycl::free(dPos, q);
+
+            float max_err = 0.0f;
+            for (size_t i = 0; i < out_cpu.size(); ++i) max_err = (std::max)(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
+            if (max_err > 2e-3f) {
+                std::fprintf(stderr, "[mg-selftest] FAIL SWA wrap+QK-Norm+RoPE+Gate max_err=%.3e\n", max_err);
+                return 1;
+            }
+            std::fprintf(stderr, "[mg-selftest] [PASS] QK-Norm(3.87) + Normal RoPE + SWA Ring Wrap + Gated Attn (max_err=%.2e)\n", max_err);
+        }
+
+        // 4. Final Logit Scale + Softcap(20.0) parity
+        {
+            const uint32_t V = 1024u;
+            std::vector<float> l_cpu(V);
+            for (uint32_t i = 0u; i < V; ++i) l_cpu[i] = (static_cast<float>(i) - 512.0f) * 0.8f;
+            std::vector<float> l_in = l_cpu;
+            mg_logit_scale_softcap_cpu(l_cpu.data(), V, kMgDefaultLogitScale, kMgDefaultFinalLogitSoftcapping);
+
+            float* dL = sycl::malloc_device<float>(V, q);
+            q.memcpy(dL, l_in.data(), V * sizeof(float));
+            launch_mg_logit_scale_softcap(q, dL, V, kMgDefaultLogitScale, kMgDefaultFinalLogitSoftcapping);
+            std::vector<float> l_gpu(V);
+            q.memcpy(l_gpu.data(), dL, V * sizeof(float)).wait();
+            sycl::free(dL, q);
+
+            float max_err = 0.0f;
+            for (uint32_t i = 0u; i < V; ++i) max_err = (std::max)(max_err, std::fabs(l_cpu[i] - l_gpu[i]));
+            if (max_err > 1e-5f) {
+                std::fprintf(stderr, "[mg-selftest] FAIL Logit Scale+Softcap max_err=%.3e\n", max_err);
+                return 1;
+            }
+            std::fprintf(stderr, "[mg-selftest] [PASS] Logit Scale (1/sqrt(26)) + Softcap (20.0) max_err=%.2e\n", max_err);
+        }
+
+        std::fprintf(stderr, "[mg-selftest] ALL PASS\n");
+        return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[mg-selftest] EXCEPTION: %s\n", ex.what());
+        return 1;
+    }
+}
+
+int run_inspect(const std::string& path) {
+    archi_mg::MgGgufModel m;
+    std::string err;
+    if (!m.load(path, err)) {
+        std::fprintf(stderr, "[architec-mg] FAIL load %s: %s\n", path.c_str(), err.c_str());
+        return 1;
+    }
+    const auto& hp = m.config();
+    const auto kv32 = hp.compute_kv_budget(32768u);
+    const auto kv128 = hp.compute_kv_budget(131072u);
+    std::printf("arch=%s layers=%u (local_swa=%u global=%u) hidden=%u ffn=%u heads=%u:%u hd=%u swa=%u vocab=%u\n",
+                hp.architecture.c_str(), hp.num_hidden_layers, hp.local_swa_layer_count(), hp.global_full_layer_count(),
+                hp.hidden_size, hp.intermediate_size, hp.num_attention_heads, hp.num_key_value_heads,
+                hp.head_dim, hp.sliding_window, hp.vocab_size);
+    std::printf("tensors=%zu total_weight_gib=%.3f kv_32k_mib=%.2f kv_128k_gib=%.3f\n",
+                m.tensor_count(), static_cast<double>(m.total_weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(kv32.total_kv_bytes) / (1024.0 * 1024.0), kv128.total_kv_gib());
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_usage();
+        return 2;
+    }
+
+    std::string mode;
+    std::string model_path;
+    std::string tokens_arg;
+    uint32_t max_ctx = 32768u;
+    uint32_t prompt_len = 512u;
+    uint32_t gen_tokens = 64u;
+    uint32_t prefill_chunk = 512u;
+    float temp = 0.0f;
+    bool use_graph = true;
+    bool emit_json = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--version") {
+            std::printf("%s\n", kArchitecMgVersion);
+            return 0;
+        } else if (a == "--selftest") {
+            return run_mg_selftest();
+        } else if (a == "--eviction-guard-selftest") {
+            return run_eviction_guard_selftest();
+        } else if (a == "--inspect" && i + 1 < argc) {
+            mode = "inspect";
+            model_path = argv[++i];
+        } else if (a == "--bench-decode" && i + 1 < argc) {
+            mode = "bench";
+            model_path = argv[++i];
+        } else if (a == "--generate" && i + 1 < argc) {
+            mode = "generate";
+            model_path = argv[++i];
+        } else if (a == "--tokens" && i + 1 < argc) {
+            tokens_arg = argv[++i];
+        } else if (a == "--ctx" && i + 1 < argc) {
+            max_ctx = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--prompt-len" && i + 1 < argc) {
+            prompt_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if ((a == "--gen" || a == "--max-tokens") && i + 1 < argc) {
+            gen_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--prefill-chunk" && i + 1 < argc) {
+            prefill_chunk = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--temp" && i + 1 < argc) {
+            temp = std::strtof(argv[++i], nullptr);
+        } else if (a == "--no-graph") {
+            use_graph = false;
+        } else if (a == "--json") {
+            emit_json = true;
+        } else {
+            std::fprintf(stderr, "Unknown argument: %s\n", a.c_str());
+            print_usage();
+            return 2;
+        }
+    }
+
+    if (mode == "inspect") {
+        return run_inspect(model_path);
+    }
+
+    if (mode == "bench" || mode == "generate") {
+        archi_mg::MgEngineConfig cfg{};
+        cfg.model_path = model_path;
+        cfg.max_ctx = max_ctx;
+        cfg.prefill_chunk = prefill_chunk;
+        cfg.use_graph = use_graph;
+
+        archi_mg::MgEngine eng;
+        std::string err;
+        const auto t_load0 = std::chrono::steady_clock::now();
+        if (!eng.load(cfg, err)) {
+            std::fprintf(stderr, "[architec-mg] FAIL load: %s\n", err.c_str());
+            return 1;
+        }
+        const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
+
+        std::vector<int32_t> prompt;
+        if (!tokens_arg.empty()) {
+            if (!parse_csv_tokens(tokens_arg, prompt)) {
+                std::fprintf(stderr, "[architec-mg] FAIL parse --tokens\n");
+                return 1;
+            }
+        } else {
+            prompt.resize(prompt_len);
+            prompt[0] = eng.config().bos_token_id;
+            for (uint32_t i = 1u; i < prompt_len; ++i) prompt[i] = static_cast<int32_t>(100u + (i % 1000u));
+        }
+
+        archi_mg::MgSamplingParams sp{};
+        sp.temperature = temp;
+        archi_mg::MgTokenSampler sampler;
+        sampler.reset(sp, eng.config().vocab_size);
+        for (int32_t t : prompt) sampler.observe(t);
+
+        std::vector<float> logits;
+        uint64_t vram_min = eng.query_free_vram_mib();
+        const auto t_pf0 = std::chrono::steady_clock::now();
+        if (!eng.forward_prefill(prompt, logits, err)) {
+            std::fprintf(stderr, "[architec-mg] FAIL prefill: %s\n", err.c_str());
+            return 1;
+        }
+        const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+        const uint64_t v_after_pf = eng.query_free_vram_mib();
+        if (v_after_pf > 0u && (vram_min == 0u || v_after_pf < vram_min)) vram_min = v_after_pf;
+
+        std::vector<int32_t> generated;
+        generated.reserve(gen_tokens);
+        int32_t next_tok = sampler.sample(logits.data());
+        generated.push_back(next_tok);
+        sampler.observe(next_tok);
+
+        const auto t_dc0 = std::chrono::steady_clock::now();
+        for (uint32_t step = 1u; step < gen_tokens; ++step) {
+            if (mode == "generate" && eng.config().is_eos_token(next_tok)) break;
+            if (!eng.forward_decode_one(next_tok, logits, err, !use_graph)) {
+                std::fprintf(stderr, "[architec-mg] FAIL decode step %u: %s\n", step, err.c_str());
+                return 1;
+            }
+            next_tok = sampler.sample(logits.data());
+            generated.push_back(next_tok);
+            sampler.observe(next_tok);
+            const uint64_t vf = eng.query_free_vram_mib();
+            if (vf > 0u && (vram_min == 0u || vf < vram_min)) vram_min = vf;
+        }
+        const double dc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dc0).count();
+        const uint32_t dec_steps = (generated.size() > 1u) ? static_cast<uint32_t>(generated.size() - 1u) : 0u;
+        const double pf_tps = (pf_ms > 0.0) ? (static_cast<double>(prompt.size()) * 1000.0 / pf_ms) : 0.0;
+        const double dc_tps = (dc_ms > 0.0 && dec_steps > 0u) ? (static_cast<double>(dec_steps) * 1000.0 / dc_ms) : 0.0;
+
+        if (emit_json) {
+            std::printf(
+                "{\"version\":\"%s\",\"device\":\"%s\",\"load_ms\":%.2f,\"prompt_tokens\":%zu,"
+                "\"prefill_ms\":%.2f,\"prefill_tok_s\":%.2f,\"decode_tokens\":%u,\"decode_ms\":%.2f,"
+                "\"decode_tok_s\":%.2f,\"graph_used\":%s,\"eviction_guard\":%s,\"vram_free_min_mib\":%llu,"
+                "\"kv_bytes\":%llu,\"weight_vram_bytes\":%llu}\n",
+                kArchitecMgVersion, eng.device_name().c_str(), load_ms, prompt.size(),
+                pf_ms, pf_tps, dec_steps, dc_ms, dc_tps,
+                eng.last_decode_used_graph() ? "true" : "false",
+                eng.eviction_guard_armed() ? "true" : "false",
+                static_cast<unsigned long long>(vram_min),
+                static_cast<unsigned long long>(eng.kv().total_bytes()),
+                static_cast<unsigned long long>(eng.weight_vram_bytes()));
+        } else {
+            std::printf("[architec-mg] device=%s load=%.1fms prefill=%zu tok (%.2f tok/s) decode=%u tok (%.2f tok/s) graph=%s vram_min=%llu MiB\n",
+                        eng.device_name().c_str(), load_ms, prompt.size(), pf_tps, dec_steps, dc_tps,
+                        eng.last_decode_used_graph() ? "ON" : "OFF",
+                        static_cast<unsigned long long>(vram_min));
+            if (mode == "generate") {
+                std::printf("generated_tokens=");
+                for (size_t i = 0; i < generated.size(); ++i) {
+                    std::printf("%s%d", (i ? "," : ""), generated[i]);
+                }
+                std::printf("\n");
+            }
+        }
+        return 0;
+    }
+
+    print_usage();
+    return 2;
+}
