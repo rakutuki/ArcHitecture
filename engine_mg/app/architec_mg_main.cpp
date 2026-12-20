@@ -436,6 +436,8 @@ int main(int argc, char** argv) {
     std::string cvec_layers_str;
     float cvec_scale = 1.0f;
     bool cvec_scale_set = false;
+    uint32_t cvec_max_rank = archi_mg::cvec::kMaxRank;
+    bool cvec_max_rank_set = false;
     std::string tap_in_path;
     std::string tap_out_path;
     std::string tap_kind_str = "prompt_end";
@@ -489,6 +491,9 @@ int main(int argc, char** argv) {
             cvec_scale_set = true;
         } else if (a == "--cvec-layers" && i + 1 < argc) {
             cvec_layers_str = argv[++i];
+        } else if (a == "--cvec-max-rank" && i + 1 < argc) {
+            cvec_max_rank = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            cvec_max_rank_set = true;
         } else if (a == "--cvec-tap-in" && i + 1 < argc) {
             tap_in_path = argv[++i];
         } else if (a == "--cvec-tap-out" && i + 1 < argc) {
@@ -595,14 +600,16 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[architec-mg] FAIL load_cvec: %s\n", err.c_str());
                 return 1;
             }
-            if (cvec_scale_set) {
+            if (cvec_scale_set || cvec_max_rank_set) {
                 const auto& hc = eng.cvec_ctrl();
-                eng.set_cvec_control(static_cast<archi_mg::MgCvecMode>(hc.mode), cvec_scale,
+                const float use_s = cvec_scale_set ? cvec_scale : hc.req_scales[0];
+                const uint32_t use_r = cvec_max_rank_set ? cvec_max_rank : hc.rank;
+                eng.set_cvec_control(static_cast<archi_mg::MgCvecMode>(hc.mode), use_s,
                                      hc.first_layer, hc.last_layer,
-                                     static_cast<archi_mg::cvec::MgCvecApplyTarget>(hc.apply_target));
+                                     static_cast<archi_mg::cvec::MgCvecApplyTarget>(hc.apply_target), use_r);
             }
-            std::fprintf(stderr, "[architec-mg] cvec loaded: %s scale=%.3f\n",
-                         eng.cvec_summary().c_str(), eng.cvec_ctrl().req_scales[0]);
+            std::fprintf(stderr, "[architec-mg] cvec loaded: %s scale=%.3f rank=%u\n",
+                         eng.cvec_summary().c_str(), eng.cvec_ctrl().req_scales[0], eng.cvec_ctrl().rank);
         }
 
         if (mode == "tap") {

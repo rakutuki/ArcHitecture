@@ -459,11 +459,12 @@ public:
         return true;
     }
 
-    /// Dynamically switch mode/scale/layer-range/target with ZERO SYCL Graph re-captures.
+    /// Dynamically switch mode/scale/layer-range/target/max_rank with ZERO SYCL Graph re-captures.
     bool set_cvec_control(MgCvecMode mode, float scale, uint32_t first_layer, uint32_t last_layer,
-                          cvec::MgCvecApplyTarget target = cvec::MgCvecApplyTarget::BranchWrites) {
+                          cvec::MgCvecApplyTarget target = cvec::MgCvecApplyTarget::BranchWrites,
+                          uint32_t max_rank = cvec::kMaxRank) {
         if (!loaded_ || !q_) return false;
-        return cvec_dev_.set_dynamic_control(*q_, mode, scale, first_layer, last_layer, target);
+        return cvec_dev_.set_dynamic_control(*q_, mode, scale, first_layer, last_layer, target, max_rank);
     }
 
     /// Collect ACVT residual taps [n_layers, D] (Post-FFW Sandwich RMSNorm layer-end residual stream)

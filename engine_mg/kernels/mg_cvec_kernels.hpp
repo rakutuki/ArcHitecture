@@ -131,6 +131,7 @@ public:
         h_ctrl_.first_layer = host.first_layer;
         h_ctrl_.last_layer = host.last_layer;
         h_ctrl_.rank = use_rank;
+        loaded_rank_ = use_rank;
         for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
             h_ctrl_.req_scales[r] = (r < use_rank) ? host.recommended_scale : 0.0f;
             for (uint32_t l = 0u; l < cvec::kMaxLayers; ++l) {
@@ -147,10 +148,10 @@ public:
         return sync_ctrl(q);
     }
 
-    /// Dynamically switch mode/scale/layers/target WITHOUT re-recording the SYCL Decode Command Graph.
+    /// Dynamically switch mode/scale/layers/target/max_rank WITHOUT re-recording the SYCL Decode Command Graph.
     bool set_dynamic_control(sycl::queue& q, MgCvecMode mode, float scale,
                              uint32_t first_layer, uint32_t last_layer,
-                             cvec::MgCvecApplyTarget target) {
+                             cvec::MgCvecApplyTarget target, uint32_t max_rank = cvec::kMaxRank) {
         if (!d_ctrl_) return false;
         h_ctrl_.mode = loaded_ ? static_cast<uint32_t>(mode) : 0u;
         h_ctrl_.apply_target = (mode == MgCvecMode::AdditiveRms)
@@ -158,8 +159,10 @@ public:
                                    : static_cast<uint32_t>(target);
         h_ctrl_.first_layer = (std::min)(first_layer, n_layers_ > 0u ? n_layers_ - 1u : 0u);
         h_ctrl_.last_layer = (std::min)(last_layer, n_layers_ > 0u ? n_layers_ - 1u : 0u);
+        const uint32_t eff_rank = (std::min)(loaded_rank_, (std::min)(max_rank, cvec::kMaxRank));
+        h_ctrl_.rank = eff_rank;
         for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-            h_ctrl_.req_scales[r] = (r < h_ctrl_.rank && mode != MgCvecMode::Off) ? scale : 0.0f;
+            h_ctrl_.req_scales[r] = (r < eff_rank && mode != MgCvecMode::Off) ? scale : 0.0f;
         }
         return sync_ctrl(q);
     }
@@ -212,6 +215,7 @@ private:
 
     uint32_t n_layers_ = 0u;
     uint32_t hidden_size_ = 0u;
+    uint32_t loaded_rank_ = 0u;
     bool loaded_ = false;
     std::string summary_ = "off";
     std::array<float*, cvec::kMaxRank> d_dirs_{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
@@ -295,49 +299,78 @@ struct MgPostRmsNormCvecResidualAddKernel {
         if (mode == 2u && target == 1u) {
             float eff[cvec::kMaxRank];
             const float* vp[cvec::kMaxRank];
-            bool any_bw = false;
-            for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
+            uint32_t active_n = 0u;
+            for (uint32_t r = 0u; r < rank; ++r) {
                 const float s_lay = (is_ffn != 0u) ? ctrl->s_ffn[r][layer_idx] : ctrl->s_attn[r][layer_idx];
-                const float e = (r < rank && ctrl->dir_ptrs[r] != nullptr) ? (s_lay * ctrl->req_scales[r]) : 0.0f;
-                eff[r] = e;
-                vp[r] = (e != 0.0f) ? (ctrl->dir_ptrs[r] + dir_off) : nullptr;
-                if (e != 0.0f) any_bw = true;
+                const float e = (ctrl->dir_ptrs[r] != nullptr) ? (s_lay * ctrl->req_scales[r]) : 0.0f;
+                if (e != 0.0f) {
+                    eff[active_n] = e;
+                    vp[active_n] = ctrl->dir_ptrs[r] + dir_off;
+                    ++active_n;
+                }
             }
-            if (any_bw) {
+            if (active_n > 0u) {
                 float dots[cvec::kMaxRank] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                for (uint32_t d = lid; d < D; d += lsz) {
-                    const float bw = (bt[d] * inv) * w_post[d];
-                    for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-                        if (vp[r] != nullptr) dots[r] = sycl::fma(bw, vp[r][d], dots[r]);
+                if ((D & 3u) == 0u) {
+                    const uint32_t D4 = D >> 2;
+                    const auto* bt4 = reinterpret_cast<const sycl::float4*>(bt);
+                    const auto* wp4 = reinterpret_cast<const sycl::float4*>(w_post);
+                    for (uint32_t d4 = lid; d4 < D4; d4 += lsz) {
+                        const sycl::float4 bw4 = (bt4[d4] * inv) * wp4[d4];
+                        for (uint32_t r = 0u; r < active_n; ++r) {
+                            const sycl::float4 u4 = reinterpret_cast<const sycl::float4*>(vp[r])[d4];
+                            dots[r] = sycl::fma(bw4.x(), u4.x(), sycl::fma(bw4.y(), u4.y(),
+                                      sycl::fma(bw4.z(), u4.z(), sycl::fma(bw4.w(), u4.w(), dots[r]))));
+                        }
                     }
-                }
-                for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-                    if (vp[r] != nullptr) {
-                        float v = sycl::reduce_over_group(sg, dots[r], sycl::plus<float>());
-                        if (lane == 0u) smem[16u + r * 16u + sg_id] = v;
-                    }
-                }
-                sycl::group_barrier(it.get_group());
-                if (lid == 0u) {
-                    for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-                        if (vp[r] != nullptr) {
-                            float tot = 0.0f;
-                            for (uint32_t k = 0u; k < nsg; ++k) tot += smem[16u + r * 16u + k];
-                            smem[16u + r * 16u] = -tot * eff[r];
+                } else {
+                    for (uint32_t d = lid; d < D; d += lsz) {
+                        const float bw = (bt[d] * inv) * w_post[d];
+                        for (uint32_t r = 0u; r < active_n; ++r) {
+                            dots[r] = sycl::fma(bw, vp[r][d], dots[r]);
                         }
                     }
                 }
-                sycl::group_barrier(it.get_group());
-                float coeff[cvec::kMaxRank];
-                for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-                    coeff[r] = (vp[r] != nullptr) ? smem[16u + r * 16u] : 0.0f;
+                for (uint32_t r = 0u; r < active_n; ++r) {
+                    float v = dots[r];
+                    v += sycl::permute_group_by_xor(sg, v, 8);
+                    v += sycl::permute_group_by_xor(sg, v, 4);
+                    v += sycl::permute_group_by_xor(sg, v, 2);
+                    v += sycl::permute_group_by_xor(sg, v, 1);
+                    if (lane == 0u) smem[16u + r * 16u + sg_id] = v;
                 }
-                for (uint32_t d = lid; d < D; d += lsz) {
-                    float bw = (bt[d] * inv) * w_post[d];
-                    for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-                        if (vp[r] != nullptr) bw = sycl::fma(coeff[r], vp[r][d], bw);
+                it.barrier(sycl::access::fence_space::local_space);
+                if (lid == 0u) {
+                    for (uint32_t r = 0u; r < active_n; ++r) {
+                        float tot = 0.0f;
+                        for (uint32_t k = 0u; k < nsg; ++k) tot += smem[16u + r * 16u + k];
+                        smem[16u + r * 16u] = -tot * eff[r];
                     }
-                    rt[d] += bw;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                float coeff[cvec::kMaxRank];
+                for (uint32_t r = 0u; r < active_n; ++r) coeff[r] = smem[16u + r * 16u];
+                if ((D & 3u) == 0u) {
+                    const uint32_t D4 = D >> 2;
+                    const auto* bt4 = reinterpret_cast<const sycl::float4*>(bt);
+                    const auto* wp4 = reinterpret_cast<const sycl::float4*>(w_post);
+                    auto* rt4 = reinterpret_cast<sycl::float4*>(rt);
+                    for (uint32_t d4 = lid; d4 < D4; d4 += lsz) {
+                        sycl::float4 bw4 = (bt4[d4] * inv) * wp4[d4];
+                        for (uint32_t r = 0u; r < active_n; ++r) {
+                            const sycl::float4 u4 = reinterpret_cast<const sycl::float4*>(vp[r])[d4];
+                            bw4 += u4 * coeff[r];
+                        }
+                        rt4[d4] += bw4;
+                    }
+                } else {
+                    for (uint32_t d = lid; d < D; d += lsz) {
+                        float bw = (bt[d] * inv) * w_post[d];
+                        for (uint32_t r = 0u; r < active_n; ++r) {
+                            bw = sycl::fma(coeff[r], vp[r][d], bw);
+                        }
+                        rt[d] += bw;
+                    }
                 }
             } else {
                 for (uint32_t d = lid; d < D; d += lsz) {
@@ -409,41 +442,66 @@ struct MgPostRmsNormCvecResidualAddKernel {
                     rt[d] += delta;
                 }
             } else if (mode == 2u && target == 0u) {
-                // Block-End ProjectOrth (alesha-pro layer-end compatible mode)
+                // Block-End ProjectOrth (alesha-pro layer-end compatible mode, float4 vectorized)
+                float eff_a[cvec::kMaxRank];
+                const float* vp_a[cvec::kMaxRank];
+                uint32_t active_n = 0u;
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    if (vp[r] != nullptr) { eff_a[active_n] = eff[r]; vp_a[active_n] = vp[r]; ++active_n; }
+                }
                 float dots[cvec::kMaxRank] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                for (uint32_t d = lid; d < D; d += lsz) {
-                    const float x = rt[d];
-                    for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-                        if (vp[r] != nullptr) dots[r] = sycl::fma(x, vp[r][d], dots[r]);
-                    }
-                }
-                for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-                    if (vp[r] != nullptr) {
-                        float v = sycl::reduce_over_group(sg, dots[r], sycl::plus<float>());
-                        if (lane == 0u) smem[16u + r * 16u + sg_id] = v;
-                    }
-                }
-                sycl::group_barrier(it.get_group());
-                if (lid == 0u) {
-                    for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-                        if (vp[r] != nullptr) {
-                            float tot = 0.0f;
-                            for (uint32_t k = 0u; k < nsg; ++k) tot += smem[16u + r * 16u + k];
-                            smem[16u + r * 16u] = -tot * eff[r];
+                if ((D & 3u) == 0u) {
+                    const uint32_t D4 = D >> 2;
+                    const auto* rt4 = reinterpret_cast<const sycl::float4*>(rt);
+                    for (uint32_t d4 = lid; d4 < D4; d4 += lsz) {
+                        const sycl::float4 x4 = rt4[d4];
+                        for (uint32_t r = 0u; r < active_n; ++r) {
+                            const sycl::float4 u4 = reinterpret_cast<const sycl::float4*>(vp_a[r])[d4];
+                            dots[r] = sycl::fma(x4.x(), u4.x(), sycl::fma(x4.y(), u4.y(),
+                                      sycl::fma(x4.z(), u4.z(), sycl::fma(x4.w(), u4.w(), dots[r]))));
                         }
                     }
-                }
-                sycl::group_barrier(it.get_group());
-                float coeff[cvec::kMaxRank];
-                for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-                    coeff[r] = (vp[r] != nullptr) ? smem[16u + r * 16u] : 0.0f;
-                }
-                for (uint32_t d = lid; d < D; d += lsz) {
-                    float delta = 0.0f;
-                    for (uint32_t r = 0u; r < cvec::kMaxRank; ++r) {
-                        if (vp[r] != nullptr) delta = sycl::fma(coeff[r], vp[r][d], delta);
+                } else {
+                    for (uint32_t d = lid; d < D; d += lsz) {
+                        const float x = rt[d];
+                        for (uint32_t r = 0u; r < active_n; ++r) dots[r] = sycl::fma(x, vp_a[r][d], dots[r]);
                     }
-                    rt[d] += delta;
+                }
+                for (uint32_t r = 0u; r < active_n; ++r) {
+                    float v = dots[r];
+                    v += sycl::permute_group_by_xor(sg, v, 8);
+                    v += sycl::permute_group_by_xor(sg, v, 4);
+                    v += sycl::permute_group_by_xor(sg, v, 2);
+                    v += sycl::permute_group_by_xor(sg, v, 1);
+                    if (lane == 0u) smem[16u + r * 16u + sg_id] = v;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (lid == 0u) {
+                    for (uint32_t r = 0u; r < active_n; ++r) {
+                        float tot = 0.0f;
+                        for (uint32_t k = 0u; k < nsg; ++k) tot += smem[16u + r * 16u + k];
+                        smem[16u + r * 16u] = -tot * eff_a[r];
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                float coeff[cvec::kMaxRank];
+                for (uint32_t r = 0u; r < active_n; ++r) coeff[r] = smem[16u + r * 16u];
+                if ((D & 3u) == 0u) {
+                    const uint32_t D4 = D >> 2;
+                    auto* rt4 = reinterpret_cast<sycl::float4*>(rt);
+                    for (uint32_t d4 = lid; d4 < D4; d4 += lsz) {
+                        sycl::float4 x4 = rt4[d4];
+                        for (uint32_t r = 0u; r < active_n; ++r) {
+                            x4 += reinterpret_cast<const sycl::float4*>(vp_a[r])[d4] * coeff[r];
+                        }
+                        rt4[d4] = x4;
+                    }
+                } else {
+                    for (uint32_t d = lid; d < D; d += lsz) {
+                        float delta = 0.0f;
+                        for (uint32_t r = 0u; r < active_n; ++r) delta = sycl::fma(coeff[r], vp_a[r][d], delta);
+                        rt[d] += delta;
+                    }
                 }
             }
         }
