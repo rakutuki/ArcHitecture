@@ -741,10 +741,31 @@ inline EnvironmentStatus detect_environment(
             st.has_native_gguf = true;
             st.native_gguf_path = gguf;
         }
+    } else if (cfg && is_mg_config_hint(*cfg)) {
+        fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
+        fs::path gguf;
+        if (!cfg->mg_model_gguf.empty()) {
+            fs::path cand = resolve_rel_path(base, cfg->mg_model_gguf);
+            if (fs::is_regular_file(cand, ec)) gguf = cand.lexically_normal();
+        }
+        if (gguf.empty() && !cfg->pack_dir.empty()) {
+            fs::path pk = resolve_rel_path(base, cfg->pack_dir);
+            gguf = find_mg_gguf_in_dir(pk);
+        }
+        if (gguf.empty()) {
+            const fs::path def_mg = resolve_mg_default_model_dir();
+            if (!def_mg.empty()) gguf = find_mg_gguf_in_dir(def_mg);
+        }
+        if (!gguf.empty()) {
+            st.has_model_pack = true;
+            st.model_pack_path = gguf.has_parent_path() ? gguf.parent_path() : gguf;
+            st.has_native_gguf = true;
+            st.native_gguf_path = gguf;
+        }
     } else if (cfg && !cfg->pack_dir.empty()) {
         fs::path base = cfg->cwd.empty() ? st.root_dir : resolve_rel_path(st.root_dir, cfg->cwd);
         fs::path pk = resolve_rel_path(base, cfg->pack_dir);
-        if (is_valid_model_pack_dir(pk) || is_valid_m5_model_path(pk)) {
+        if (is_valid_model_pack_dir(pk) || is_valid_m5_model_path(pk) || is_valid_mg_model_path(pk)) {
             st.has_model_pack = true;
             st.model_pack_path = pk;
         }
@@ -758,7 +779,8 @@ inline EnvironmentStatus detect_environment(
         for (const auto& packs : scan_roots) {
             if (!fs::is_directory(packs, ec)) continue;
             for (const auto& e : fs::directory_iterator(packs, ec)) {
-                if (e.is_directory(ec) && (is_valid_model_pack_dir(e.path()) || is_valid_m5_model_path(e.path()))) {
+                if (e.is_directory(ec) &&
+                    (is_valid_model_pack_dir(e.path()) || is_valid_m5_model_path(e.path()) || is_valid_mg_model_path(e.path()))) {
                     st.has_model_pack = true;
                     st.model_pack_path = e.path().lexically_normal();
                     break;
