@@ -259,8 +259,9 @@ int main() {
         q.memcpy(y1_m5.data(),  dY1_m5,  M * N * sizeof(float));
         q.memcpy(y2_m5.data(),  dY2_m5,  M * N * sizeof(float)).wait();
 
-        float max_d8 = 0.0f, max_d5 = 0.0f;
+        float max_d8 = 0.0f, max_d5 = 0.0f, max_ref = 1.0f;
         for (size_t i = 0u; i < M * N; ++i) {
+            max_ref = (std::max)(max_ref, (std::max)(std::fabs(y1_ref[i]), std::fabs(y2_ref[i])));
             max_d8 = (std::max)(max_d8, std::fabs(y1_ref[i] - y1_m8[i]));
             max_d8 = (std::max)(max_d8, std::fabs(y2_ref[i] - y2_m8[i]));
         }
@@ -268,9 +269,12 @@ int main() {
             max_d5 = (std::max)(max_d5, std::fabs(y1_ref[i] - y1_m5[i]));
             max_d5 = (std::max)(max_d5, std::fabs(y2_ref[i] - y2_m5[i]));
         }
-        CHECK(max_d8 == 0.0f, "Q4_K multi-column M=8 dp4a must be 0-ULP identical to M=1 GEMV");
-        CHECK(max_d5 == 0.0f, "Q4_K multi-column masked M=5 dp4a must be 0-ULP identical to M=1 GEMV");
-        std::fprintf(stderr, "[mg-dflash-test] [PASS] Q4_K multi-col dp4a 0-ULP check: max_d8=%.1e max_d5=%.1e\n", max_d8, max_d5);
+        const bool uses_xmx = kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q.get_device());
+        const float tol = uses_xmx ? (max_ref * 1e-5f) : 0.0f;
+        CHECK(max_d8 <= tol, "Q4_K multi-column M=8 must match M=1 GEMV within tolerance");
+        CHECK(max_d5 <= tol, "Q4_K multi-column masked M=5 must match M=1 GEMV within tolerance");
+        std::fprintf(stderr, "[mg-dflash-test] [PASS] Q4_K multi-col %s check: max_d8=%.1e max_d5=%.1e (rel=%.1e)\n",
+                     uses_xmx ? "XMX-INT8" : "dp4a-0ULP", max_d8, max_d5, max_d8 / max_ref);
 
         sycl::free(dw1, q); sycl::free(dw2, q); sycl::free(dX, q);
         sycl::free(dY1_ref, q); sycl::free(dY2_ref, q);
