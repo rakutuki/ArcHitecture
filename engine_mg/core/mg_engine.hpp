@@ -439,7 +439,6 @@ public:
         const uint32_t QD = hp.q_dim();
         const uint32_t KVD = hp.kv_dim();
         const auto& DL0 = dev_layers_[0]; // Local SWA
-        const auto& DL3 = dev_layers_[hp.num_hidden_layers > 3u ? 3u : 0u]; // Global
         const auto& KV0 = kv_.layer(0);
         const auto& KV3 = kv_.layer(hp.num_hidden_layers > 3u ? 3u : 0u);
 
@@ -465,15 +464,18 @@ public:
         double t_rmsnorm = bench_ms(20, [&] { kernels::launch_mg_rmsnorm(*q_, d_x_, DL0.attn_norm, d_norm_, 1u, D, hp.rms_norm_eps); });
         double t_q81_d   = bench_ms(20, [&] { kernels::launch_mg_quantize_q81(*q_, d_norm_, d_x_q81_, D); });
         double t_q81_ff  = bench_ms(20, [&] { kernels::launch_mg_quantize_q81(*q_, d_ffn_h_, d_x_q81_, FF); });
-        double t_wq      = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.wq.ptr, DL0.wq.gtype, d_norm_, d_q_, QD, D, false, d_x_q81_); });
-        double t_wk      = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.wk.ptr, DL0.wk.gtype, d_norm_, d_k_, KVD, D, false, d_x_q81_); });
+        double t_wq_pair = bench_ms(10, [&] { kernels::launch_mg_gemv_t1_pair(*q_, DL0.wq.ptr, DL0.wq.gtype, d_q_, DL0.wgate.ptr, DL0.wgate.gtype, d_gate_, d_norm_, QD, D, d_x_q81_); });
+        double t_wk_pair = bench_ms(10, [&] { kernels::launch_mg_gemv_t1_pair(*q_, DL0.wk.ptr, DL0.wk.gtype, d_k_, DL0.wv.ptr, DL0.wv.gtype, d_v_, d_norm_, KVD, D, d_x_q81_); });
         double t_wo      = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.wo.ptr, DL0.wo.gtype, d_attn_out_, d_proj_, D, QD, false, d_x_q81_); });
-        double t_fg_dp4a = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.ffn_gate.ptr, DL0.ffn_gate.gtype, d_norm_, d_ffn_g_, FF, D, false, d_x_q81_); });
-        double t_fg_fp32 = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.ffn_gate.ptr, DL0.ffn_gate.gtype, d_norm_, d_ffn_g_, FF, D, false, nullptr); });
+        double t_wo_p4   = bench_ms(10, [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, DL0.wo.ptr, nullptr, d_x_q81_, d_proj_, nullptr, D, QD, false, 3); });
+        double t_fg_pair = bench_ms(10, [&] { kernels::launch_mg_gemv_t1_pair(*q_, DL0.ffn_gate.ptr, DL0.ffn_gate.gtype, d_ffn_g_, DL0.ffn_up.ptr, DL0.ffn_up.gtype, d_ffn_u_, d_norm_, FF, D, d_x_q81_); });
+        double t_fg_r2   = bench_ms(10, [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, FF, D, false, 1); });
+        double t_fg_p4   = bench_ms(10, [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, FF, D, false, 3); });
         double t_fd_dp4a = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.ffn_down.ptr, DL0.ffn_down.gtype, d_ffn_h_, d_proj_, D, FF, false, d_x_q81_); });
-        double t_fd_fp32 = bench_ms(10, [&] { kernels::launch_mg_gemv_t1(*q_, DL0.ffn_down.ptr, DL0.ffn_down.gtype, d_ffn_h_, d_proj_, D, FF, false, nullptr); });
+        double t_fd_r4   = bench_ms(10, [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, D, FF, false, 0); });
+        double t_fd_p8   = bench_ms(10, [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, D, FF, false, 4); });
         double t_lm_dp4a = bench_ms(5,  [&] { kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false, d_x_q81_); });
-        double t_lm_fp32 = bench_ms(5,  [&] { kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false, nullptr); });
+        double t_lm_r2   = bench_ms(5,  [&] { kernels::launch_mg_q4k_dp4a_variant(*q_, d_output_head_.ptr, nullptr, d_x_q81_, d_logits_, nullptr, hp.vocab_size, D, false, 1); });
         double t_post    = bench_ms(20, [&] { kernels::launch_mg_post_rmsnorm_residual_add(*q_, d_proj_, DL0.post_attention_norm, d_x_, 1u, D, hp.post_norm_eps); });
         double t_swiglu  = bench_ms(20, [&] { kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, FF); });
         double t_softcap = bench_ms(10, [&] { kernels::launch_mg_logit_scale_softcap(*q_, d_logits_, hp.vocab_size, hp.logit_scale, hp.final_logit_softcapping); });
@@ -485,7 +487,7 @@ public:
             kernels::launch_mg_decode_attn_t1(*q_, d_q_, KV0.d_k, KV0.d_v, d_attn_out_, nullptr, pos_swa,
                                               hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
                                               KV0.window_size, KV0.capacity_slots, true, hp.attn_kq_scale(),
-                                              d_attn_split_m_, d_attn_split_l_, d_attn_split_o_, 8u);
+                                              d_attn_split_m_, d_attn_split_l_, d_attn_split_o_, 32u);
         });
         double t_attn_32k = bench_ms(10, [&] {
             kernels::launch_mg_decode_attn_t1(*q_, d_q_, KV3.d_k, KV3.d_v, d_attn_out_, nullptr, pos_32k,
@@ -497,26 +499,29 @@ public:
         emit("rmsnorm(D)", t_rmsnorm, D * 8.0);
         emit("q81_quant(D)", t_q81_d, D * 4.0);
         emit("q81_quant(FF)", t_q81_ff, FF * 4.0);
-        emit("wq(4096x6656 dp4a)", t_wq, static_cast<double>(DL0.wq.nbytes));
-        emit("wk(256x6656 dp4a)", t_wk, static_cast<double>(DL0.wk.nbytes));
-        emit("wo(6656x4096 dp4a)", t_wo, static_cast<double>(DL0.wo.nbytes));
-        emit("ffn_gate(19968x6656 dp4a)", t_fg_dp4a, static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("ffn_gate(19968x6656 fp32)", t_fg_fp32, static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("ffn_down(6656x19968 dp4a)", t_fd_dp4a, static_cast<double>(DL0.ffn_down.nbytes));
-        emit("ffn_down(6656x19968 fp32)", t_fd_fp32, static_cast<double>(DL0.ffn_down.nbytes));
-        emit("lm_head(202048x6656 dp4a)", t_lm_dp4a, static_cast<double>(d_output_head_.nbytes));
-        emit("lm_head(202048x6656 fp32)", t_lm_fp32, static_cast<double>(d_output_head_.nbytes));
+        emit("wq+wgate pair(8192x6656)", t_wq_pair, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        emit("wk+wv pair(512x6656)", t_wk_pair, 2.0 * static_cast<double>(DL0.wk.nbytes));
+        emit("wo(6656x4096 auto)", t_wo, static_cast<double>(DL0.wo.nbytes));
+        emit("wo(6656x4096 P4)", t_wo_p4, static_cast<double>(DL0.wo.nbytes));
+        emit("ffn_g+u pair(39936x6656 R4)", t_fg_pair, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("ffn_g+u pair(39936x6656 R2)", t_fg_r2, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("ffn_g+u pair(39936x6656 P4)", t_fg_p4, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("ffn_down(6656x19968 P4 auto)", t_fd_dp4a, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("ffn_down(6656x19968 R4)", t_fd_r4, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("ffn_down(6656x19968 P8)", t_fd_p8, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("lm_head(202048x6656 R4 auto)", t_lm_dp4a, static_cast<double>(d_output_head_.nbytes));
+        emit("lm_head(202048x6656 R2)", t_lm_r2, static_cast<double>(d_output_head_.nbytes));
         emit("post_norm_res_add", t_post, D * 12.0);
         emit("swiglu(FF)", t_swiglu, FF * 12.0);
-        emit("decode_attn SWA(2048)", t_attn_swa, 2048.0 * 2.0 * 2.0 * hp.head_dim * 2.0);
-        emit("decode_attn Global(32K)", t_attn_32k, static_cast<double>(pos_32k) * 2.0 * 2.0 * hp.head_dim * 2.0);
+        emit("decode_attn SWA(2048, sp=32)", t_attn_swa, 2048.0 * 2.0 * 2.0 * hp.head_dim * 2.0);
+        emit("decode_attn Global(32K, sp=64)", t_attn_32k, static_cast<double>(pos_32k) * 2.0 * 2.0 * hp.head_dim * 2.0);
         emit("logit_softcap(202K)", t_softcap, hp.vocab_size * 8.0);
         emit("argmax(202K)", t_argmax, hp.vocab_size * 4.0);
 
-        const double est_layer_dp4a = 2.0 * t_rmsnorm + 2.0 * t_q81_d + t_q81_ff + 2.0 * t_wq + 2.0 * t_wk + t_wo +
-                                      2.0 * t_fg_dp4a + t_fd_dp4a + 2.0 * t_post + t_swiglu;
+        const double est_layer_dp4a = 2.0 * t_rmsnorm + 2.0 * t_q81_d + t_q81_ff + t_wq_pair + t_wk_pair + t_wo +
+                                      t_fg_pair + t_fd_dp4a + 2.0 * t_post + t_swiglu;
         const double est_tok_32k = 52.0 * est_layer_dp4a + 39.0 * t_attn_swa + 13.0 * t_attn_32k + t_lm_dp4a + t_softcap + t_argmax;
-        std::snprintf(buf, sizeof(buf), "  >> Est 52-layer 32K Decode (dp4a): %.2f ms (%.2f tok/s)\n",
+        std::snprintf(buf, sizeof(buf), "  >> Est 52-layer 32K Decode (opt): %.2f ms (%.2f tok/s)\n",
                       est_tok_32k, est_tok_32k > 0.0 ? 1000.0 / est_tok_32k : 0.0);
         s += buf;
 
@@ -849,10 +854,15 @@ private:
             kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, T, D);
             bf16_norm = d_x_bf16_;
         }
-        kernels::launch_mg_linear(*q_, DL.wq.ptr, DL.wq.gtype, d_norm_, d_q_, T, QD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
-        kernels::launch_mg_linear(*q_, DL.wk.ptr, DL.wk.gtype, d_norm_, d_k_, T, KVD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
-        kernels::launch_mg_linear(*q_, DL.wv.ptr, DL.wv.gtype, d_norm_, d_v_, T, KVD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
-        kernels::launch_mg_linear(*q_, DL.wgate.ptr, DL.wgate.gtype, d_norm_, d_gate_, T, QD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
+        if (T == 1u) {
+            kernels::launch_mg_gemv_t1_pair(*q_, DL.wq.ptr, DL.wq.gtype, d_q_, DL.wgate.ptr, DL.wgate.gtype, d_gate_, d_norm_, QD, D, q81_norm);
+            kernels::launch_mg_gemv_t1_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_, DL.wv.ptr, DL.wv.gtype, d_v_, d_norm_, KVD, D, q81_norm);
+        } else {
+            kernels::launch_mg_linear(*q_, DL.wq.ptr, DL.wq.gtype, d_norm_, d_q_, T, QD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
+            kernels::launch_mg_linear(*q_, DL.wk.ptr, DL.wk.gtype, d_norm_, d_k_, T, KVD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
+            kernels::launch_mg_linear(*q_, DL.wv.ptr, DL.wv.gtype, d_norm_, d_v_, T, KVD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
+            kernels::launch_mg_linear(*q_, DL.wgate.ptr, DL.wgate.gtype, d_norm_, d_gate_, T, QD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
+        }
 
         // 3. Fused Per-Head QK-Norm (3.87 / 1.0) + Local Normal RoPE / Global NoPE + Hybrid KV Write
         kernels::launch_mg_qk_norm_rope_kv_write(
@@ -864,7 +874,7 @@ private:
 
         // 4. Hybrid SDPA (39 Local SWA ring / 13 Global Full, GQA 16:1 KV-shared)
         if (T == 1u) {
-            const uint32_t n_splits = KVB.is_swa ? 8u : kAttnMaxSplits;
+            const uint32_t n_splits = KVB.is_swa ? 32u : kAttnMaxSplits;
             kernels::launch_mg_decode_attn_t1(
                 *q_, d_q_, KVB.d_k, KVB.d_v, d_attn_out_,
                 pos_ptr, pos0_imm, hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
@@ -898,8 +908,12 @@ private:
             kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, T, D);
             bf16_fn = d_x_bf16_;
         }
-        kernels::launch_mg_linear(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_norm_, d_ffn_g_, T, FF, D, scratch, bf16_scratch_elems_, false, q81_fn, bf16_fn, d_x_bf16_);
-        kernels::launch_mg_linear(*q_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_norm_, d_ffn_u_, T, FF, D, scratch, bf16_scratch_elems_, false, q81_fn, bf16_fn, d_x_bf16_);
+        if (T == 1u) {
+            kernels::launch_mg_gemv_t1_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_norm_, FF, D, q81_fn);
+        } else {
+            kernels::launch_mg_linear(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_norm_, d_ffn_g_, T, FF, D, scratch, bf16_scratch_elems_, false, q81_fn, bf16_fn, d_x_bf16_);
+            kernels::launch_mg_linear(*q_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_norm_, d_ffn_u_, T, FF, D, scratch, bf16_scratch_elems_, false, q81_fn, bf16_fn, d_x_bf16_);
+        }
         kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, static_cast<size_t>(T) * FF);
         const kernels::detail_mg_q::MgQ81Block* q81_fh = nullptr;
         if (T == 1u && (FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
@@ -1048,7 +1062,7 @@ private:
     float* d_ffn_g_ = nullptr;
     float* d_ffn_u_ = nullptr;
     float* d_ffn_h_ = nullptr;
-    static constexpr uint32_t kAttnMaxSplits = 32u;
+    static constexpr uint32_t kAttnMaxSplits = 64u;
     float* d_logits_ = nullptr;
     int32_t* d_argmax_ = nullptr;
     uint32_t* d_pos_ = nullptr;

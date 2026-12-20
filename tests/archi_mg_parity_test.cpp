@@ -244,6 +244,163 @@ int main() {
             MG_PCHECK(max_graph_eager < 1e-4f, "SYCL Command Graph vs Eager decode exact parity");
             MG_PCHECK(arg_cpu == arg_graph && arg_graph == arg_eager, "Top-1 greedy token matches across CPU/Graph/Eager");
         }
+
+        // ---- 2. Direct parity tests for Xe2 Hd128 XMX Prefill Attn, Hd128 Split-K Decode Attn, and Q4_K dp4a variants ----
+        try {
+            using namespace archi_mg;
+            sycl::queue tq(sycl::gpu_selector_v, sycl::property::queue::in_order{});
+            constexpr uint32_t H = 32u, HKV = 2u, HD = 128u, GQA = 16u;
+            constexpr uint32_t T = 19u;      // non-multiple of 4 to test tail masking
+            constexpr uint32_t POS0 = 73u;   // exercises SWA ring wrap & causal masking
+            constexpr uint32_t WIN = 64u;
+            constexpr uint32_t CAP = 128u;
+            const float kq_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+            std::vector<float> hQ(static_cast<size_t>(T) * H * HD);
+            std::vector<sycl::half> hK(static_cast<size_t>(CAP) * HKV * HD);
+            std::vector<sycl::half> hV(static_cast<size_t>(CAP) * HKV * HD);
+            for (size_t i = 0; i < hQ.size(); ++i) hQ[i] = 0.25f * std::sin(static_cast<float>(i) * 0.013f + 0.1f);
+            for (size_t i = 0; i < hK.size(); ++i) {
+                hK[i] = static_cast<sycl::half>(0.25f * std::cos(static_cast<float>(i) * 0.017f - 0.2f));
+                hV[i] = static_cast<sycl::half>(0.30f * std::sin(static_cast<float>(i) * 0.011f + 0.3f));
+            }
+
+            float* dQ = sycl::malloc_device<float>(hQ.size(), tq);
+            sycl::half* dK = sycl::malloc_device<sycl::half>(hK.size(), tq);
+            sycl::half* dV = sycl::malloc_device<sycl::half>(hV.size(), tq);
+            float* dOut = sycl::malloc_device<float>(hQ.size(), tq);
+            float* dSm = sycl::malloc_device<float>(static_cast<size_t>(H) * 64u, tq);
+            float* dSl = sycl::malloc_device<float>(static_cast<size_t>(H) * 64u, tq);
+            float* dSo = sycl::malloc_device<float>(static_cast<size_t>(H) * 64u * HD, tq);
+            tq.memcpy(dQ, hQ.data(), hQ.size() * sizeof(float));
+            tq.memcpy(dK, hK.data(), hK.size() * sizeof(sycl::half));
+            tq.memcpy(dV, hV.data(), hV.size() * sizeof(sycl::half));
+            tq.wait();
+
+            auto cpu_attn = [&](uint32_t t_cnt, uint32_t pos_base, bool is_swa) -> std::vector<float> {
+                std::vector<float> ref(static_cast<size_t>(t_cnt) * H * HD, 0.0f);
+                for (uint32_t t = 0u; t < t_cnt; ++t) {
+                    const uint32_t pq = pos_base + t;
+                    const uint32_t tot = pq + 1u;
+                    const uint32_t start = (is_swa && tot > WIN) ? (tot - WIN) : 0u;
+                    for (uint32_t qh = 0u; qh < H; ++qh) {
+                        const uint32_t kh = qh / GQA;
+                        const float* qp = hQ.data() + (static_cast<size_t>(t) * H + qh) * HD;
+                        double mx = -1e30;
+                        std::vector<double> sc(tot - start);
+                        for (uint32_t p = start; p < tot; ++p) {
+                            const uint32_t slot = is_swa ? (p % CAP) : p;
+                            const sycl::half* kp = hK.data() + (static_cast<size_t>(slot) * HKV + kh) * HD;
+                            double dot = 0.0;
+                            for (uint32_t d = 0u; d < HD; ++d) dot += static_cast<double>(qp[d]) * static_cast<double>(static_cast<float>(kp[d]));
+                            sc[p - start] = dot * static_cast<double>(kq_scale);
+                            if (sc[p - start] > mx) mx = sc[p - start];
+                        }
+                        double lsum = 0.0;
+                        std::vector<double> acc(HD, 0.0);
+                        for (uint32_t p = start; p < tot; ++p) {
+                            const double w = std::exp(sc[p - start] - mx);
+                            lsum += w;
+                            const uint32_t slot = is_swa ? (p % CAP) : p;
+                            const sycl::half* vp = hV.data() + (static_cast<size_t>(slot) * HKV + kh) * HD;
+                            for (uint32_t d = 0u; d < HD; ++d) acc[d] += w * static_cast<double>(static_cast<float>(vp[d]));
+                        }
+                        float* dst = ref.data() + (static_cast<size_t>(t) * H + qh) * HD;
+                        for (uint32_t d = 0u; d < HD; ++d) dst[d] = static_cast<float>(acc[d] / lsum);
+                    }
+                }
+                return ref;
+            };
+
+            std::vector<float> hOut(hQ.size());
+            for (int mode = 0; mode < 2; ++mode) {
+                const bool is_swa = (mode == 0);
+                kernels::launch_mg_prefill_attn(tq, dQ, dK, dV, dOut, POS0, T, H, HKV, HD, WIN, CAP, is_swa, kq_scale);
+                tq.memcpy(hOut.data(), dOut, hOut.size() * sizeof(float)).wait();
+                auto ref = cpu_attn(T, POS0, is_swa);
+                float max_err = 0.0f;
+                for (size_t i = 0; i < ref.size(); ++i) max_err = (std::max)(max_err, std::fabs(ref[i] - hOut[i]));
+                std::printf("  [PARITY] Hd128 Prefill Attn (%s, xmx=%s): max_err=%.6f\n",
+                            is_swa ? "SWA" : "Global",
+                            kernels::mg_attn_device_supports_xmx_cached(tq.get_device()) ? "YES" : "NO",
+                            max_err);
+                MG_PCHECK(max_err < 2e-3f, is_swa ? "Hd128 Prefill Attn SWA matches CPU" : "Hd128 Prefill Attn Global matches CPU");
+
+                const uint32_t n_sp = is_swa ? 32u : 64u;
+                kernels::launch_mg_decode_attn_t1(tq, dQ, dK, dV, dOut, nullptr, POS0, H, HKV, HD, WIN, CAP, is_swa, kq_scale,
+                                                  dSm, dSl, dSo, n_sp);
+                tq.memcpy(hOut.data(), dOut, static_cast<size_t>(H) * HD * sizeof(float)).wait();
+                auto ref1 = cpu_attn(1u, POS0, is_swa);
+                float max_err1 = 0.0f;
+                for (size_t i = 0; i < ref1.size(); ++i) max_err1 = (std::max)(max_err1, std::fabs(ref1[i] - hOut[i]));
+                std::printf("  [PARITY] Hd128 Decode Split-K Attn (%s, sp=%u): max_err=%.6f\n",
+                            is_swa ? "SWA" : "Global", n_sp, max_err1);
+                MG_PCHECK(max_err1 < 1e-3f, is_swa ? "Hd128 Decode Attn SWA matches CPU" : "Hd128 Decode Attn Global matches CPU");
+            }
+
+            // Test all Q4_K dp4a variants (0..4) + pair fusion against FP32 CPU oracle
+            constexpr uint32_t Nq = 128u, Kq = 512u;
+            const size_t nblk = static_cast<size_t>(Nq) * (Kq / 256u);
+            std::vector<uint8_t> hW1(nblk * 144u), hW2(nblk * 144u);
+            auto fill_q4k = [](std::vector<uint8_t>& buf, uint32_t seed) {
+                for (size_t b = 0; b < buf.size() / 144u; ++b) {
+                    uint8_t* p = buf.data() + b * 144u;
+                    const sycl::half2 dm(static_cast<sycl::half>(0.02f), static_cast<sycl::half>(0.01f));
+                    std::memcpy(p, &dm, 4u);
+                    for (int i = 0; i < 12; ++i) p[4 + i] = static_cast<uint8_t>((b * 7u + i * 13u + seed) & 0x3Fu);
+                    for (int i = 0; i < 128; ++i) p[16 + i] = static_cast<uint8_t>((b * 11u + i * 29u + seed * 3u) & 0xFFu);
+                }
+            };
+            fill_q4k(hW1, 1u);
+            fill_q4k(hW2, 5u);
+            std::vector<float> hX(Kq), hYref1(Nq), hYref2(Nq), hY1(Nq), hY2(Nq);
+            for (uint32_t i = 0; i < Kq; ++i) hX[i] = 0.5f * std::sin(static_cast<float>(i) * 0.07f - 0.4f);
+            kernels::mg_linear_cpu(hW1.data(), kMgGgmlQ4_K, (Kq / 256u) * 144u, hX.data(), hYref1.data(), 1u, Nq, Kq, false);
+            kernels::mg_linear_cpu(hW2.data(), kMgGgmlQ4_K, (Kq / 256u) * 144u, hX.data(), hYref2.data(), 1u, Nq, Kq, false);
+
+            uint8_t* dW1 = sycl::malloc_device<uint8_t>(hW1.size(), tq);
+            uint8_t* dW2 = sycl::malloc_device<uint8_t>(hW2.size(), tq);
+            float* dX = sycl::malloc_device<float>(Kq, tq);
+            float* dY1 = sycl::malloc_device<float>(Nq, tq);
+            float* dY2 = sycl::malloc_device<float>(Nq, tq);
+            auto* dXq81 = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>(Kq / 32u, tq);
+            tq.memcpy(dW1, hW1.data(), hW1.size());
+            tq.memcpy(dW2, hW2.data(), hW2.size());
+            tq.memcpy(dX, hX.data(), Kq * sizeof(float));
+            std::vector<float> hYfp32(Nq);
+            kernels::launch_mg_gemv_t1(tq, dW1, kMgGgmlQ4_K, dX, dY1, Nq, Kq, false, nullptr);
+            tq.memcpy(hYfp32.data(), dY1, Nq * sizeof(float)).wait();
+            float me_fp32 = 0.0f, ref_max = 0.0f;
+            for (uint32_t i = 0; i < Nq; ++i) {
+                me_fp32 = (std::max)(me_fp32, std::fabs(hYfp32[i] - hYref1[i]));
+                ref_max = (std::max)(ref_max, std::fabs(hYref1[i]));
+            }
+            std::printf("  [PARITY] Q4_K fp32 vs CPU: max_err=%.6f ref_max=%.3f\n", me_fp32, ref_max);
+            MG_PCHECK(me_fp32 < 1e-4f, "Q4_K fp32 GPU matches CPU Q4_K oracle");
+
+            kernels::launch_mg_quantize_q81(tq, dX, dXq81, Kq);
+            for (int var = 0; var <= 4; ++var) {
+                kernels::launch_mg_q4k_dp4a_variant(tq, dW1, dW2, dXq81, dY1, dY2, Nq, Kq, false, var);
+                tq.memcpy(hY1.data(), dY1, Nq * sizeof(float));
+                tq.memcpy(hY2.data(), dY2, Nq * sizeof(float));
+                tq.wait();
+                float me = 0.0f;
+                for (uint32_t i = 0; i < Nq; ++i) {
+                    me = (std::max)(me, std::fabs(hY1[i] - hYref1[i]));
+                    me = (std::max)(me, std::fabs(hY2[i] - hYref2[i]));
+                }
+                const float rel = (ref_max > 0.0f) ? (me / ref_max) : me;
+                std::printf("  [PARITY] Q4_K dp4a pair variant %d: max_err=%.6f rel=%.6f (y0=%.4f ref0=%.4f)\n",
+                            var, me, rel, hY1[0], hYref1[0]);
+                MG_PCHECK(rel < 1e-2f, "Q4_K dp4a pair variant matches CPU Q4_K oracle within 1%");
+            }
+            sycl::free(dQ, tq); sycl::free(dK, tq); sycl::free(dV, tq); sycl::free(dOut, tq);
+            sycl::free(dSm, tq); sycl::free(dSl, tq); sycl::free(dSo, tq);
+            sycl::free(dW1, tq); sycl::free(dW2, tq); sycl::free(dX, tq); sycl::free(dY1, tq); sycl::free(dY2, tq); sycl::free(dXq81, tq);
+        } catch (const std::exception& ex) {
+            std::printf("  [FAIL] Direct Hd128/Q4_K parity exception: %s\n", ex.what());
+            ++g_fail;
+        }
     }
 
     std::error_code ec;

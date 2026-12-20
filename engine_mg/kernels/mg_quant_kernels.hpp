@@ -197,13 +197,18 @@ struct MgQuantizeF32ToQ81Kernel {
 
         const float d = amax / 127.0f;
         const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        const int q0 = static_cast<int>(sycl::rint(v0 * inv_d));
-        const int q1 = static_cast<int>(sycl::rint(v1 * inv_d));
+        const int q0 = sycl::clamp(static_cast<int>(sycl::rint(v0 * inv_d)), -127, 127);
+        const int q1 = sycl::clamp(static_cast<int>(sycl::rint(v1 * inv_d)), -127, 127);
+        int qsum = q0 + q1;
+        qsum += sycl::permute_group_by_xor(sg, qsum, 8);
+        qsum += sycl::permute_group_by_xor(sg, qsum, 4);
+        qsum += sycl::permute_group_by_xor(sg, qsum, 2);
+        qsum += sycl::permute_group_by_xor(sg, qsum, 1);
         MgQ81Block* out = dst + blk;
-        out->qs[lane]       = static_cast<int8_t>(sycl::clamp(q0, -127, 127));
-        out->qs[lane + 16u] = static_cast<int8_t>(sycl::clamp(q1, -127, 127));
+        out->qs[lane]       = static_cast<int8_t>(q0);
+        out->qs[lane + 16u] = static_cast<int8_t>(q1);
         if (lane == 0u) {
-            out->ds = sycl::half2(static_cast<sycl::half>(d), static_cast<sycl::half>(0.0f));
+            out->ds = sycl::half2(static_cast<sycl::half>(d), static_cast<sycl::half>(d * static_cast<float>(qsum)));
         }
     }
 };
@@ -223,13 +228,15 @@ inline void dev_scale_min_k4_pair(int g, const uint8_t* sc8, uint32_t& s_lo, uin
     m_hi = (a1 >> 8) & 0xFFu;
 }
 
-/// Primary UD-Q4_K_XL Decode GEMV (Xe2 B70 P1R4 + hardware dp4a __spirv_SDotKHR):
-/// 1 WG = 64 threads = 4 subgroups (1 subgroup per output row) for maximum Xe2 occupancy and L1 X_q81 reuse;
-/// every Q4_K block (144 B / 256 elems) is processed in 1 iteration with 2 coalesced uint32 loads and 4 dp4a ops.
-struct Q4kGemvT1Dp4aKernel {
-    const uint8_t* W;      // [N, (K/256)*144]
+/// High-bandwidth Q4_K Decode GEMV (Xe2 B70, RPerSg rows/subgroup, hardware dp4a, zero dot2a/dot2b via precomputed ds.y):
+/// Supports optional dual-matrix pair fusion (W2/Y2 of identical [N, K] shape) to halve launches & double L1 X_q81 reuse.
+template <int RPerSg>
+struct Q4kGemvT1Dp4aOptKernel {
+    const uint8_t* W1;     // [N, (K/256)*144]
+    const uint8_t* W2;     // optional second matrix [N, (K/256)*144]
     const MgQ81Block* Xq;  // [K/32]
-    float* Y;              // [N]
+    float* Y1;             // [N]
+    float* Y2;             // optional [N]
     uint32_t N;
     uint32_t K;
     int32_t accumulate;
@@ -238,8 +245,15 @@ struct Q4kGemvT1Dp4aKernel {
     void operator()(sycl::nd_item<1> it) const {
         auto sg = it.get_sub_group();
         const uint32_t lane = static_cast<uint32_t>(sg.get_local_linear_id());
-        const uint32_t row = static_cast<uint32_t>(it.get_global_id(0) / 16u);
-        if (row >= N) return;
+        const uint32_t sg_global = static_cast<uint32_t>(it.get_global_id(0) / 16u);
+        const uint32_t sg_per_mat = (N + static_cast<uint32_t>(RPerSg) - 1u) / static_cast<uint32_t>(RPerSg);
+        const bool second = (W2 != nullptr) && (sg_global >= sg_per_mat);
+        const uint32_t sg_local = second ? (sg_global - sg_per_mat) : sg_global;
+        const uint32_t r0 = sg_local * static_cast<uint32_t>(RPerSg);
+        if (r0 >= N) return;
+
+        const uint8_t* W = second ? W2 : W1;
+        float* Y = second ? Y2 : Y1;
 
         const uint32_t g = lane >> 2;         // 0..3
         const uint32_t sub = lane & 3u;       // 0..3
@@ -247,48 +261,163 @@ struct Q4kGemvT1Dp4aKernel {
         const uint32_t q_off = 16u + g * 32u + sub * 4u;
 
         const uint32_t nb = K >> 8;
-        const uint8_t* blk = W + static_cast<size_t>(row) * static_cast<size_t>(nb) * 144u;
+        const size_t row_bytes = static_cast<size_t>(nb) * 144u;
+
+        const uint8_t* bp[RPerSg];
+        bool valid[RPerSg];
+        float acc[RPerSg];
+#pragma unroll
+        for (int k = 0; k < RPerSg; ++k) {
+            valid[k] = (r0 + static_cast<uint32_t>(k) < N);
+            bp[k] = valid[k] ? (W + static_cast<size_t>(r0 + static_cast<uint32_t>(k)) * row_bytes) : W;
+            acc[k] = 0.0f;
+        }
+
         const MgQ81Block* xp = Xq;
-
-        float acc = 0.0f;
         for (uint32_t b = 0u; b < nb; ++b) {
-            const uint32_t ql0 = *reinterpret_cast<const uint32_t*>(blk + q_off);
-            const uint32_t ql4 = *reinterpret_cast<const uint32_t*>(blk + q_off + 16u);
-            const sycl::half2 dm = *reinterpret_cast<const sycl::half2*>(blk);
-            uint32_t s_lo, m_lo, s_hi, m_hi;
-            dev_scale_min_k4_pair(static_cast<int>(g), blk + 4u, s_lo, m_lo, s_hi, m_hi);
-
-            const int v00 = static_cast<int>(ql0 & 0x0F0F0F0Fu);
-            const int v10 = static_cast<int>(ql4 & 0x0F0F0F0Fu);
-            const int v01 = static_cast<int>((ql0 >> 4) & 0x0F0F0F0Fu);
-            const int v11 = static_cast<int>((ql4 >> 4) & 0x0F0F0F0Fu);
-
             const MgQ81Block* xa = xp + bq8;
             const MgQ81Block* xb = xa + 1;
             const auto* qa = reinterpret_cast<const int*>(xa->qs);
             const auto* qb = reinterpret_cast<const int*>(xb->qs);
             const int u0 = qa[sub], u1 = qa[sub + 4u];
             const int u2 = qb[sub], u3 = qb[sub + 4u];
-
             const float dx0 = static_cast<float>(xa->ds.x());
             const float dx1 = static_cast<float>(xb->ds.x());
-            const int dot1a = mg_dot4x8(v10, u1, mg_dot4x8(v00, u0, 0));
-            const int dot2a = mg_dot4x8(0x01010101, u1, mg_dot4x8(0x01010101, u0, 0));
-            const int dot1b = mg_dot4x8(v11, u3, mg_dot4x8(v01, u2, 0));
-            const int dot2b = mg_dot4x8(0x01010101, u3, mg_dot4x8(0x01010101, u2, 0));
+            const float sx0 = (sub == 0u) ? static_cast<float>(xa->ds.y()) : 0.0f;
+            const float sx1 = (sub == 0u) ? static_cast<float>(xb->ds.y()) : 0.0f;
 
-            const float sumf_d = sycl::fma(dx0, static_cast<float>(dot1a * static_cast<int>(s_lo)),
-                                           dx1 * static_cast<float>(dot1b * static_cast<int>(s_hi)));
-            const float sumf_m = sycl::fma(dx0, static_cast<float>(dot2a * static_cast<int>(m_lo)),
-                                           dx1 * static_cast<float>(dot2b * static_cast<int>(m_hi)));
-            acc = sycl::fma(static_cast<float>(dm.x()), sumf_d, sycl::fma(-static_cast<float>(dm.y()), sumf_m, acc));
+#pragma unroll
+            for (int k = 0; k < RPerSg; ++k) {
+                if (!valid[k]) continue;
+                const uint8_t* blk = bp[k];
+                const uint32_t ql0 = *reinterpret_cast<const uint32_t*>(blk + q_off);
+                const uint32_t ql4 = *reinterpret_cast<const uint32_t*>(blk + q_off + 16u);
+                const sycl::half2 dm = *reinterpret_cast<const sycl::half2*>(blk);
+                uint32_t s_lo, m_lo, s_hi, m_hi;
+                dev_scale_min_k4_pair(static_cast<int>(g), blk + 4u, s_lo, m_lo, s_hi, m_hi);
 
-            blk += 144u;
+                const int v00 = static_cast<int>(ql0 & 0x0F0F0F0Fu);
+                const int v10 = static_cast<int>(ql4 & 0x0F0F0F0Fu);
+                const int v01 = static_cast<int>((ql0 >> 4) & 0x0F0F0F0Fu);
+                const int v11 = static_cast<int>((ql4 >> 4) & 0x0F0F0F0Fu);
+
+                const int dot1a = mg_dot4x8(v10, u1, mg_dot4x8(v00, u0, 0));
+                const int dot1b = mg_dot4x8(v11, u3, mg_dot4x8(v01, u2, 0));
+
+                const float sumf_d = sycl::fma(dx0, static_cast<float>(dot1a * static_cast<int>(s_lo)),
+                                               dx1 * static_cast<float>(dot1b * static_cast<int>(s_hi)));
+                const float sumf_m = sycl::fma(sx0, static_cast<float>(m_lo), sx1 * static_cast<float>(m_hi));
+                acc[k] = sycl::fma(static_cast<float>(dm.x()), sumf_d, sycl::fma(-static_cast<float>(dm.y()), sumf_m, acc[k]));
+                bp[k] += 144u;
+            }
             xp += 8u;
         }
 
-        const float tot = mg_reduce16(sg, acc);
+#pragma unroll
+        for (int k = 0; k < RPerSg; ++k) {
+            if (valid[k]) {
+                const float tot = mg_reduce16(sg, acc[k]);
+                if (lane == 0u) {
+                    const uint32_t rr = r0 + static_cast<uint32_t>(k);
+                    Y[rr] = accumulate ? (Y[rr] + tot) : tot;
+                }
+            }
+        }
+    }
+};
+
+/// Split-K Q4_K Decode GEMV (P subgroups cooperate on each output row via 1 local_space barrier):
+/// Saturates all 32 Xe2 cores on tall/narrow matrices (wk/wv 256x6656, ffn_down 6656x19968, wo 6656x4096).
+template <int P>
+struct Q4kGemvT1Dp4aSplitKernel {
+    static constexpr uint32_t kRowsWg = (P == 2) ? 2u : 1u;
+    static constexpr uint32_t kWg = kRowsWg * static_cast<uint32_t>(P) * 16u;
+
+    const uint8_t* W1;
+    const uint8_t* W2;
+    const MgQ81Block* Xq;
+    float* Y1;
+    float* Y2;
+    uint32_t N;
+    uint32_t K;
+    int32_t accumulate;
+    sycl::local_accessor<float, 1> slm; // [kRowsWg * P]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const uint32_t lane = static_cast<uint32_t>(sg.get_local_linear_id());
+        const uint32_t sgid = static_cast<uint32_t>(sg.get_group_linear_id());
+        const uint32_t pr = sgid / static_cast<uint32_t>(P);
+        const uint32_t part = sgid % static_cast<uint32_t>(P);
+        const uint32_t rows_all = (W2 != nullptr) ? (2u * N) : N;
+        uint32_t row = static_cast<uint32_t>(it.get_group(0)) * kRowsWg + pr;
+        const bool act = (row < rows_all);
+
+        const uint8_t* W = W1;
+        float* Y = Y1;
+        if (act && row >= N) {
+            row -= N;
+            W = W2;
+            Y = Y2;
+        }
+
+        float acc = 0.0f;
+        if (act) {
+            const uint32_t g = lane >> 2;
+            const uint32_t sub = lane & 3u;
+            const uint32_t bq8 = 2u * g;
+            const uint32_t q_off = 16u + g * 32u + sub * 4u;
+            const uint32_t nb = K >> 8;
+            const uint8_t* blk = W + (static_cast<size_t>(row) * static_cast<size_t>(nb) + part) * 144u;
+            const MgQ81Block* xp = Xq + static_cast<size_t>(part) * 8u;
+
+            for (uint32_t b = part; b < nb; b += static_cast<uint32_t>(P)) {
+                const uint32_t ql0 = *reinterpret_cast<const uint32_t*>(blk + q_off);
+                const uint32_t ql4 = *reinterpret_cast<const uint32_t*>(blk + q_off + 16u);
+                const sycl::half2 dm = *reinterpret_cast<const sycl::half2*>(blk);
+                uint32_t s_lo, m_lo, s_hi, m_hi;
+                dev_scale_min_k4_pair(static_cast<int>(g), blk + 4u, s_lo, m_lo, s_hi, m_hi);
+
+                const int v00 = static_cast<int>(ql0 & 0x0F0F0F0Fu);
+                const int v10 = static_cast<int>(ql4 & 0x0F0F0F0Fu);
+                const int v01 = static_cast<int>((ql0 >> 4) & 0x0F0F0F0Fu);
+                const int v11 = static_cast<int>((ql4 >> 4) & 0x0F0F0F0Fu);
+
+                const MgQ81Block* xa = xp + bq8;
+                const MgQ81Block* xb = xa + 1;
+                const auto* qa = reinterpret_cast<const int*>(xa->qs);
+                const auto* qb = reinterpret_cast<const int*>(xb->qs);
+                const int u0 = qa[sub], u1 = qa[sub + 4u];
+                const int u2 = qb[sub], u3 = qb[sub + 4u];
+
+                const float dx0 = static_cast<float>(xa->ds.x());
+                const float dx1 = static_cast<float>(xb->ds.x());
+                const float sx0 = (sub == 0u) ? static_cast<float>(xa->ds.y()) : 0.0f;
+                const float sx1 = (sub == 0u) ? static_cast<float>(xb->ds.y()) : 0.0f;
+
+                const int dot1a = mg_dot4x8(v10, u1, mg_dot4x8(v00, u0, 0));
+                const int dot1b = mg_dot4x8(v11, u3, mg_dot4x8(v01, u2, 0));
+
+                const float sumf_d = sycl::fma(dx0, static_cast<float>(dot1a * static_cast<int>(s_lo)),
+                                               dx1 * static_cast<float>(dot1b * static_cast<int>(s_hi)));
+                const float sumf_m = sycl::fma(sx0, static_cast<float>(m_lo), sx1 * static_cast<float>(m_hi));
+                acc = sycl::fma(static_cast<float>(dm.x()), sumf_d, sycl::fma(-static_cast<float>(dm.y()), sumf_m, acc));
+
+                blk += static_cast<size_t>(P) * 144u;
+                xp += static_cast<size_t>(P) * 8u;
+            }
+        }
+
+        const float part_sum = mg_reduce16(sg, acc);
         if (lane == 0u) {
+            slm[pr * static_cast<uint32_t>(P) + part] = part_sum;
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (act && part == 0u && lane == 0u) {
+            float tot = slm[pr * static_cast<uint32_t>(P)];
+#pragma unroll
+            for (int p = 1; p < P; ++p) tot += slm[pr * static_cast<uint32_t>(P) + static_cast<uint32_t>(p)];
             Y[row] = accumulate ? (Y[row] + tot) : tot;
         }
     }
@@ -1024,7 +1153,57 @@ inline void launch_mg_convert_x_bf16(sycl::queue& q, const float* X, uint16_t* d
     });
 }
 
-/// Launches Decode M=1 GEMV for one token (hardware dp4a Q4_K when d_xq81 is supplied, Graph-capture safe).
+/// Explicit Q4_K dp4a variant launcher (var: 0=R4P1, 1=R2P1, 2=R1P2, 3=R1P4, 4=R1P8) with optional W2/Y2 pair fusion.
+inline void launch_mg_q4k_dp4a_variant(sycl::queue& q,
+                                       const uint8_t* W1, const uint8_t* W2,
+                                       const detail_mg_q::MgQ81Block* d_xq81,
+                                       float* Y1, float* Y2,
+                                       uint32_t N, uint32_t K, bool accumulate, int variant) {
+    using namespace detail_mg_q;
+    const int32_t acc = accumulate ? 1 : 0;
+    const size_t n_mat = (W2 != nullptr) ? 2u : 1u;
+    if (variant == 0) {
+        constexpr size_t wg = 64u; // 4 subgroups x 4 rows = 16 rows/WG
+        const size_t sg_per_mat = (static_cast<size_t>(N) + 3u) / 4u;
+        const size_t gs = ((sg_per_mat * n_mat * 16u + wg - 1u) / wg) * wg;
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(gs, wg), Q4kGemvT1Dp4aOptKernel<4>{W1, W2, d_xq81, Y1, Y2, N, K, acc});
+        });
+    } else if (variant == 1) {
+        constexpr size_t wg = 64u; // 4 subgroups x 2 rows = 8 rows/WG
+        const size_t sg_per_mat = (static_cast<size_t>(N) + 1u) / 2u;
+        const size_t gs = ((sg_per_mat * n_mat * 16u + wg - 1u) / wg) * wg;
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>(gs, wg), Q4kGemvT1Dp4aOptKernel<2>{W1, W2, d_xq81, Y1, Y2, N, K, acc});
+        });
+    } else if (variant == 2) {
+        using Ker = Q4kGemvT1Dp4aSplitKernel<2>;
+        const size_t rows_all = static_cast<size_t>(N) * n_mat;
+        const size_t groups = (rows_all + Ker::kRowsWg - 1u) / Ker::kRowsWg;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> slm(sycl::range<1>(Ker::kRowsWg * 2u), h);
+            h.parallel_for(sycl::nd_range<1>(groups * Ker::kWg, Ker::kWg), Ker{W1, W2, d_xq81, Y1, Y2, N, K, acc, slm});
+        });
+    } else if (variant == 3) {
+        using Ker = Q4kGemvT1Dp4aSplitKernel<4>;
+        const size_t rows_all = static_cast<size_t>(N) * n_mat;
+        const size_t groups = (rows_all + Ker::kRowsWg - 1u) / Ker::kRowsWg;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> slm(sycl::range<1>(Ker::kRowsWg * 4u), h);
+            h.parallel_for(sycl::nd_range<1>(groups * Ker::kWg, Ker::kWg), Ker{W1, W2, d_xq81, Y1, Y2, N, K, acc, slm});
+        });
+    } else {
+        using Ker = Q4kGemvT1Dp4aSplitKernel<8>;
+        const size_t rows_all = static_cast<size_t>(N) * n_mat;
+        const size_t groups = (rows_all + Ker::kRowsWg - 1u) / Ker::kRowsWg;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> slm(sycl::range<1>(Ker::kRowsWg * 8u), h);
+            h.parallel_for(sycl::nd_range<1>(groups * Ker::kWg, Ker::kWg), Ker{W1, W2, d_xq81, Y1, Y2, N, K, acc, slm});
+        });
+    }
+}
+
+/// Launches Decode M=1 GEMV for one token (auto-selected high-BW dp4a Q4_K when d_xq81 is supplied, Graph-capture safe).
 inline void launch_mg_gemv_t1(sycl::queue& q, const uint8_t* W, uint32_t gtype,
                               const float* X, float* Y,
                               uint32_t N, uint32_t K, bool accumulate = false,
@@ -1034,11 +1213,15 @@ inline void launch_mg_gemv_t1(sycl::queue& q, const uint8_t* W, uint32_t gtype,
 
     if (gtype == kMgGgmlQ4_K) {
         if (d_xq81 != nullptr && (K % 256u) == 0u) {
-            constexpr size_t wg64 = 64u; // B70 Q4_K P1R4 winner: 4 subgroups (4 rows) per WG
-            const size_t gs = ((static_cast<size_t>(N) * 16u + wg64 - 1u) / wg64) * wg64;
-            q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<1>(gs, wg64), Q4kGemvT1Dp4aKernel{W, d_xq81, Y, N, K, acc});
-            });
+            int var = 0; // default R4P1 (4 rows/SG, maximum X reuse & HBM hiding)
+            if (N <= 1024u) {
+                var = (K >= 4096u) ? 3 : 2; // Split-K P4 / P2 for small-N (wk/wv 256x6656)
+            } else if (K >= 12288u && N <= 8192u) {
+                var = 3; // Split-K P4 for long-K (ffn_down 6656x19968)
+            } else if (N <= 8192u) {
+                var = 1; // R2P1 for mid-N (wq/wgate 4096x6656, wo 6656x4096)
+            }
+            launch_mg_q4k_dp4a_variant(q, W, nullptr, d_xq81, Y, nullptr, N, K, accumulate, var);
             return;
         }
         constexpr size_t wg = 256u;
@@ -1065,6 +1248,27 @@ inline void launch_mg_gemv_t1(sycl::queue& q, const uint8_t* W, uint32_t gtype,
     } else {
         q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(gs, wg), DenseFloatGemvT1Kernel<kMgGgmlF32>{W, X, Y, N, K, acc}); });
     }
+}
+
+/// Fused dual-matrix Decode M=1 GEMV (same X, same shape [N, K]) -> halves kernel launches & doubles L1 X reuse.
+inline void launch_mg_gemv_t1_pair(sycl::queue& q,
+                                   const uint8_t* W1, uint32_t gtype1, float* Y1,
+                                   const uint8_t* W2, uint32_t gtype2, float* Y2,
+                                   const float* X, uint32_t N, uint32_t K,
+                                   const detail_mg_q::MgQ81Block* d_xq81 = nullptr) {
+    if (gtype1 == kMgGgmlQ4_K && gtype2 == kMgGgmlQ4_K && d_xq81 != nullptr && (K % 256u) == 0u) {
+        const uint32_t rows_all = 2u * N;
+        int var = 0; // R4P1 for large paired matrices (ffn_gate+up 39936 rows, wq+wgate 8192 rows)
+        if (rows_all <= 2048u) {
+            var = (K >= 4096u) ? 3 : 2; // Split-K P4 for wk+wv (512x6656)
+        } else if (rows_all <= 8192u) {
+            var = 1; // R2P1 for wq+wgate (8192x6656) -> 4096 SG = 1024 WG
+        }
+        launch_mg_q4k_dp4a_variant(q, W1, W2, d_xq81, Y1, Y2, N, K, false, var);
+        return;
+    }
+    launch_mg_gemv_t1(q, W1, gtype1, X, Y1, N, K, false, d_xq81);
+    launch_mg_gemv_t1(q, W2, gtype2, X, Y2, N, K, false, d_xq81);
 }
 
 /// Expands a quantized weight matrix [N, K] into BF16 scratch [N, K] on GPU for XMX DPAS Prefill.
