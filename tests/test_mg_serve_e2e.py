@@ -228,9 +228,118 @@ class TestMgServeE2E(unittest.TestCase):
         self.assertEqual(ca["mode"], "off")
         self.assertEqual(ca["reasoning_effort"], "high")
 
+        # GUI/CLI mode aliases ("project" -> "project_orth", "add" -> "additive_rms")
+        st, ca_alias = self._req("/v1/internal/cvec", {"profile": "strict_guard", "mode": "add", "scale": 0.4})
+        self.assertEqual(st, 200)
+        self.assertEqual(ca_alias["mode"], "additive_rms")
+        self.assertAlmostEqual(ca_alias["scale"], 0.4)
+
+        st, cp_alias = self._req("/v1/internal/cvec", {"profile": "creative", "mode": "project", "scale": 1.1})
+        self.assertEqual(st, 200)
+        self.assertEqual(cp_alias["mode"], "project_orth")
+        self.assertAlmostEqual(cp_alias["scale"], 1.1)
+
         # Invalid scale rejected with HTTP 400
         st, _ = self._req("/v1/internal/cvec", {"profile": "strict_guard", "scale": -0.5})
         self.assertEqual(st, 400)
+
+    def test_startup_cvec_cli_from_gui_launcher(self) -> None:
+        """GUI launcher passes --cvec-enabled on --cvec-path ... --cvec-mode project|add with mg_profile=standard."""
+        from tools import import_mg_cvec_recipe as imp
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cr_path = tdp / "mg_creative_project_orth_be.gguf"
+            sg_path = tdp / "mg_strict_guard_additive_rms.gguf"
+            axes4 = [{l: [1.0 if d == r else 0.0 for d in range(8)] for l in range(8, 47)} for r in range(4)]
+            imp.write_mg_cvec_gguf(
+                cr_path, axes4,
+                mode="project_orth", apply_target="block_end",
+                n_layers=52, layer_start=8, layer_end=46,
+                method="test", preset="creative", recommended_scale=1.0,
+            )
+            axes1 = [{l: [1.0 if d == 0 else 0.0 for d in range(8)] for l in range(20, 43)}]
+            imp.write_mg_cvec_gguf(
+                sg_path, axes1,
+                mode="additive_rms", apply_target="block_end",
+                n_layers=52, layer_start=20, layer_end=42,
+                method="test", preset="strict_guard", recommended_scale=0.35,
+            )
+
+            base_cfg = {
+                "protocol": "muse_glimmer",
+                "model_name": "architec-mg-30b",
+                "max_context": 32768,
+                "mg_profile": "standard",
+                "cvec_dir": str(tdp),
+                "keepwarm": 0.0,
+            }
+            # 1) GUI enables CVec with creative GGUF & standard --cvec-mode project --cvec-layers 8,46
+            svc_cr = srv.build_service(
+                base_cfg,
+                engine_kind="mock",
+                tokenizer=self.tok,
+                cvec_cli={
+                    "enabled": "on",
+                    "path": str(cr_path),
+                    "mode": "project",
+                    "default_scale": 1.0,
+                    "layers": "8,46",
+                },
+            )
+            st_cr = svc_cr.cvec.status()
+            self.assertTrue(st_cr["enabled"])
+            self.assertEqual(st_cr["mode"], "project_orth")
+            self.assertAlmostEqual(st_cr["scale"], 1.0)
+            self.assertEqual(st_cr["first_layer"], 8)
+            self.assertEqual(st_cr["last_layer"], 46)
+            self.assertEqual(st_cr["max_rank"], 4)
+            self.assertEqual(st_cr["loaded_file"], str(cr_path))
+
+            # 2) GUI enables CVec with strict_guard GGUF & --cvec-mode add
+            svc_sg = srv.build_service(
+                base_cfg,
+                engine_kind="mock",
+                tokenizer=self.tok,
+                cvec_cli={
+                    "enabled": "on",
+                    "path": str(sg_path),
+                    "mode": "add",
+                    "default_scale": 0.35,
+                    "layers": "20,42",
+                },
+            )
+            st_sg = svc_sg.cvec.status()
+            self.assertTrue(st_sg["enabled"])
+            self.assertEqual(st_sg["mode"], "additive_rms")
+            self.assertEqual(st_sg["target"], "block_end")
+            self.assertAlmostEqual(st_sg["scale"], 0.35)
+            self.assertEqual(st_sg["first_layer"], 20)
+            self.assertEqual(st_sg["last_layer"], 42)
+            self.assertEqual(st_sg["loaded_file"], str(sg_path))
+
+            # 3) Explicit --cvec-enabled off overrides mg_profile=strict_guard
+            svc_off = srv.build_service(
+                dict(base_cfg, mg_profile="strict_guard"),
+                engine_kind="mock",
+                tokenizer=self.tok,
+                cvec_cli={"enabled": "off"},
+            )
+            st_off = svc_off.cvec.status()
+            self.assertFalse(st_off["enabled"])
+            self.assertEqual(st_off["mode"], "off")
+
+            # 4) Preset auto without path discovers mg_creative_project_orth_be.gguf in cvec_dir
+            svc_auto = srv.build_service(
+                base_cfg,
+                engine_kind="mock",
+                tokenizer=self.tok,
+                cvec_cli={"enabled": "on", "preset": "auto"},
+            )
+            st_auto = svc_auto.cvec.status()
+            self.assertTrue(st_auto["enabled"])
+            self.assertEqual(st_auto["mode"], "project_orth")
+            self.assertEqual(st_auto["loaded_file"], str(cr_path))
 
     def test_dflash_draft_gear_ipc(self) -> None:
         # Verify MockMgEngine DFlash-2 draft_gear wiring

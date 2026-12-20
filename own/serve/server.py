@@ -36,6 +36,7 @@ from ..mg import (
     render_mg_chat_prompt,
 )
 from ..mg import mg_engine_ipc as mg_ipc
+from ..mg import mg_profiles as mg_prof
 from .engine_ipc import EngineDied, EngineStarting, ArchitecEngine
 from .env_util import get_env_layered
 from .vision_ipc import ResidentVision, VisionUnavailableError, _scrub_unlink
@@ -1613,7 +1614,142 @@ class OwnServer(ThreadingHTTPServer):
         self.svc = svc
 
 
-def _build_mg_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, api_key=None, ephemeral=None, max_context=None):
+def _parse_mg_cvec_layers(raw):
+    """Parse `--cvec-layers` / `control_vector.layers` (`"8,46"`, `"8-46"`, `[8, 46]`) into clamped (lo, hi) in [0, 51]."""
+    if raw is None:
+        return None
+    parts = None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        parts = (raw[0], raw[1])
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        for sep in (",", "-", ":", ".."):
+            if sep in s:
+                toks = [t.strip() for t in s.split(sep, 1)]
+                if len(toks) == 2 and toks[0] and toks[1]:
+                    parts = (toks[0], toks[1])
+                    break
+    if parts is None:
+        return None
+    try:
+        lo, hi = int(parts[0]), int(parts[1])
+    except (TypeError, ValueError):
+        return None
+    lo = max(0, min(51, lo))
+    hi = max(lo, min(51, hi))
+    return lo, hi
+
+
+def _parse_optional_bool(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low in ("on", "true", "1", "yes"):
+            return True
+        if low in ("off", "false", "0", "no"):
+            return False
+    return None
+
+
+def _resolve_mg_startup_cvec(cfg, cvec_cli, init_prof, cvec_dir, cvec_files, cwd):
+    """Merge CLI `--cvec-*`, config `control_vector`, GGUF metadata, and `mg_profile` for MG startup."""
+    cv_cli = dict(cvec_cli) if isinstance(cvec_cli, dict) else (
+        dict(cfg.get("_cli_cvec")) if isinstance(cfg.get("_cli_cvec"), dict) else {}
+    )
+    cv_cfg = cfg.get("control_vector") if isinstance(cfg.get("control_vector"), dict) else {}
+
+    en_cli = _parse_optional_bool(cv_cli.get("enabled"))
+    en_cfg = _parse_optional_bool(cv_cfg.get("enabled"))
+    if en_cli is not None:
+        enabled = en_cli
+    elif en_cfg is not None:
+        enabled = en_cfg
+    else:
+        enabled = init_prof in ("strict_guard", "creative")
+
+    if not enabled:
+        return {"enabled": False}
+
+    raw_path = str(cv_cli.get("path") or cv_cfg.get("path") or "").strip()
+    eff_path = ""
+    if raw_path:
+        p = Path(raw_path)
+        if not p.is_absolute() and (cwd / p).is_file():
+            p = (cwd / p).resolve()
+        eff_path = str(p)
+    else:
+        for key in (init_prof, "creative", "strict_guard"):
+            cand = cvec_files.get(key)
+            if cand and Path(cand).is_file():
+                eff_path = str(cand)
+                break
+        if not eff_path and cvec_dir:
+            cd = Path(cvec_dir)
+            if cd.is_dir():
+                for fname in ("mg_creative_project_orth_be.gguf", "mg_strict_guard_additive_rms.gguf"):
+                    cand = cd / fname
+                    if cand.is_file():
+                        eff_path = str(cand)
+                        break
+                if not eff_path:
+                    for cand in sorted(cd.glob("mg*.gguf")):
+                        if cand.is_file():
+                            eff_path = str(cand)
+                            break
+
+    gguf_meta = mg_prof.inspect_mg_cvec_gguf_metadata(eff_path) if eff_path else {}
+
+    raw_mode = cv_cli.get("mode") or cv_cfg.get("mode")
+    norm_mode = mg_prof.normalize_mg_cvec_mode(raw_mode) if raw_mode else None
+    if norm_mode not in ("additive_rms", "project_orth"):
+        norm_mode = gguf_meta.get("mode")
+    if norm_mode not in ("additive_rms", "project_orth"):
+        norm_mode = "additive_rms" if init_prof == "strict_guard" else "project_orth"
+
+    eff_target = gguf_meta.get("apply_target") or "block_end"
+    if norm_mode == "additive_rms":
+        eff_target = "block_end"
+
+    raw_scale = cv_cli.get("default_scale") if "default_scale" in cv_cli else (
+        cv_cli.get("scale") if "scale" in cv_cli else (
+            cv_cfg.get("default_scale") if "default_scale" in cv_cfg else cv_cfg.get("scale")
+        )
+    )
+    if raw_scale is not None:
+        eff_scale = float(raw_scale)
+    elif "recommended_scale" in gguf_meta:
+        eff_scale = float(gguf_meta["recommended_scale"])
+    else:
+        eff_scale = 0.35 if norm_mode == "additive_rms" else 1.0
+
+    layer_pair = _parse_mg_cvec_layers(cv_cli.get("layers")) or _parse_mg_cvec_layers(cv_cfg.get("layers"))
+    if layer_pair is None and "layer_start" in gguf_meta and "layer_end" in gguf_meta:
+        layer_pair = _parse_mg_cvec_layers((gguf_meta["layer_start"], gguf_meta["layer_end"]))
+    if layer_pair is None:
+        layer_pair = (20, 42) if norm_mode == "additive_rms" else (8, 46)
+
+    raw_rank = gguf_meta.get("rank")
+    eff_rank = max(1, min(6, int(raw_rank))) if isinstance(raw_rank, int) and raw_rank >= 1 else 1
+
+    payload = {
+        "enabled": True,
+        "profile": init_prof,
+        "mode": norm_mode,
+        "target": eff_target,
+        "scale": eff_scale,
+        "first_layer": layer_pair[0],
+        "last_layer": layer_pair[1],
+        "max_rank": eff_rank,
+    }
+    if eff_path:
+        payload["file"] = eff_path
+    return payload
+
+
+def _build_mg_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, cvec_cli=None, api_key=None, ephemeral=None, max_context=None):
     """Build a Service backed by ArcHitecture-MG (`architec-mg.exe --serve` or `MockMgEngine`)."""
     eph = resolve_ephemeral(ephemeral if ephemeral is not None else cfg.get("_cli_ephemeral"), cfg)
     mctx = int(max_context or cfg.get("_cli_max_context") or cfg.get("max_context") or 32768)
@@ -1677,8 +1813,24 @@ def _build_mg_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None
         cvec_dir=cvec_dir,
         cvec_files=cvec_files,
     )
-    if init_prof != "standard":
-        cvec_mgr.update_runtime({"profile": init_prof}, getattr(eng, "info", None))
+    startup_cvec = _resolve_mg_startup_cvec(cfg, cvec_cli, init_prof, cvec_dir, cvec_files, cwd)
+    if startup_cvec.get("enabled"):
+        st_cv = cvec_mgr.update_runtime(startup_cvec, getattr(eng, "info", None))
+        print(
+            "[architec-mg] startup cvec active: mode=%s target=%s scale=%.3f layers=%d..%d rank=%d file=%s"
+            % (
+                st_cv["mode"],
+                st_cv["target"],
+                st_cv["scale"],
+                st_cv["first_layer"],
+                st_cv["last_layer"],
+                st_cv["max_rank"],
+                st_cv["loaded_file"],
+            ),
+            flush=True,
+        )
+    elif cvec_mgr.status(getattr(eng, "info", None)).get("enabled"):
+        cvec_mgr.update_runtime({"enabled": False}, getattr(eng, "info", None))
 
     return Service(
         eng,
@@ -1706,6 +1858,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
             engine_kind=engine_kind,
             tokenizer=tokenizer,
             keepwarm=keepwarm,
+            cvec_cli=cvec_cli,
             api_key=api_key,
             ephemeral=ephemeral,
             max_context=max_context,

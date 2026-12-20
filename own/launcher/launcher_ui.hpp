@@ -2887,9 +2887,13 @@ private:
 
         const std::string preset_id = normalize_cvec_calib_preset(preset_raw);
         std::error_code ec;
-        const fs::path script = resolve_cvec_calibrate_script(env_.serve_pythonpath, root_dir_);
+        const bool is_mg_calib =
+            is_mg_config_hint(cfg_) ||
+            classify_model_pack(fs::path(utf8_to_wide(cfg_.pack_dir)), cfg_.native_gguf).kind == ModelPackKind::MuseGlimmer_30B;
+        const fs::path script = resolve_cvec_calibrate_script(env_.serve_pythonpath, root_dir_, is_mg_calib);
         if (!fs::is_regular_file(script, ec)) {
-            ::MessageBoxW(hwnd_, (L"tools\\calibrate_cvec.py が見つかりません。\r\n" + script.wstring()).c_str(),
+            const std::wstring sname = is_mg_calib ? L"tools\\calibrate_mg_cvec.py" : L"tools\\calibrate_cvec.py";
+            ::MessageBoxW(hwnd_, (sname + L" が見つかりません。\r\n" + script.wstring()).c_str(),
                           L"生成ツール未検出", MB_OK | MB_ICONWARNING);
             return;
         }
@@ -2900,7 +2904,9 @@ private:
                           L"Python 未検出", MB_OK | MB_ICONWARNING);
             return;
         }
-        if (!env_.has_model_pack) {
+        const bool has_mg_model =
+            is_mg_calib && !cfg_.mg_model_gguf.empty() && fs::is_regular_file(fs::path(utf8_to_wide(cfg_.mg_model_gguf)), ec);
+        if (!env_.has_model_pack && !has_mg_model) {
             ::MessageBoxW(hwnd_, L"モデルパックが未検出です。先にモデルを選択・導入してください。",
                           L"モデル未検出", MB_OK | MB_ICONWARNING);
             return;

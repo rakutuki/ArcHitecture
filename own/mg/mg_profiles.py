@@ -7,7 +7,10 @@ and `/v1/internal/cvec` Zero-Regraph dynamic profile resolution.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+import os
+import struct
+from typing import Any, Dict, List, Optional, Union
 
 
 @dataclass(frozen=True)
@@ -131,6 +134,139 @@ def list_mg_profiles() -> List[Dict[str, Any]]:
     return [p.to_dict() for p in MG_PROFILES.values()]
 
 
+def normalize_mg_cvec_mode(mode: Optional[str]) -> Optional[str]:
+    """Normalize GUI/CLI Control Vector mode aliases (`project`/`add`) to MG native modes."""
+    if mode is None:
+        return None
+    low = str(mode).strip().lower()
+    if not low:
+        return None
+    if low in ("off", "none", "disabled", "false", "0"):
+        return "off"
+    if low in ("project", "proj", "orth", "project_orth"):
+        return "project_orth"
+    if low in ("add", "additive", "additive_rms"):
+        return "additive_rms"
+    return low
+
+
+def inspect_mg_cvec_gguf_metadata(path: Union[str, Path]) -> Dict[str, Any]:
+    """Lightweight pure-stdlib reader for MG Control Vector GGUF v2/v3 metadata KV pairs."""
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return {}
+        with p.open("rb") as f:
+            if f.read(4) != b"GGUF":
+                return {}
+            ver, _nt, nkv = struct.unpack("<IQQ", f.read(20))
+            if ver not in (2, 3) or nkv > 16384:
+                return {}
+
+            def rs() -> str:
+                (ln,) = struct.unpack("<Q", f.read(8))
+                if ln > 1048576:
+                    raise ValueError("string too long")
+                return f.read(ln).decode("utf-8", errors="replace")
+
+            def skip_val(vt: int, depth: int = 0) -> None:
+                if depth > 4:
+                    raise ValueError("nesting too deep")
+                if vt in (0, 1, 7):
+                    f.seek(1, os.SEEK_CUR)
+                elif vt in (2, 3):
+                    f.seek(2, os.SEEK_CUR)
+                elif vt in (4, 5, 6):
+                    f.seek(4, os.SEEK_CUR)
+                elif vt in (10, 11, 12):
+                    f.seek(8, os.SEEK_CUR)
+                elif vt == 8:
+                    (ln,) = struct.unpack("<Q", f.read(8))
+                    if ln > 64 * 1024 * 1024:
+                        raise ValueError("string too long")
+                    f.seek(ln, os.SEEK_CUR)
+                elif vt == 9:
+                    et, cnt = struct.unpack("<IQ", f.read(12))
+                    if cnt > 1000000:
+                        raise ValueError("array too long")
+                    if et in (0, 1, 7):
+                        f.seek(cnt, os.SEEK_CUR)
+                    elif et in (2, 3):
+                        f.seek(2 * cnt, os.SEEK_CUR)
+                    elif et in (4, 5, 6):
+                        f.seek(4 * cnt, os.SEEK_CUR)
+                    elif et in (10, 11, 12):
+                        f.seek(8 * cnt, os.SEEK_CUR)
+                    else:
+                        for _ in range(cnt):
+                            skip_val(et, depth + 1)
+                else:
+                    raise ValueError(f"unsupported vt={vt}")
+
+            def read_scalar(vt: int) -> Any:
+                if vt == 4:
+                    return struct.unpack("<I", f.read(4))[0]
+                if vt == 5:
+                    return struct.unpack("<i", f.read(4))[0]
+                if vt == 6:
+                    return struct.unpack("<f", f.read(4))[0]
+                if vt == 8:
+                    return rs()
+                if vt == 10:
+                    return struct.unpack("<Q", f.read(8))[0]
+                if vt == 11:
+                    return struct.unpack("<q", f.read(8))[0]
+                if vt == 12:
+                    return struct.unpack("<d", f.read(8))[0]
+                skip_val(vt)
+                return None
+
+            want = {
+                "cvec.mode", "controlvector.mode",
+                "cvec.apply_target", "controlvector.apply_target",
+                "cvec.layer_start", "controlvector.layer_start",
+                "cvec.layer_end", "controlvector.layer_end",
+                "cvec.recommended_scale", "controlvector.recommended_scale",
+                "cvec.rank", "controlvector.rank",
+                "cvec.preset", "controlvector.preset",
+            }
+            raw: Dict[str, Any] = {}
+            for _ in range(nkv):
+                k = rs()
+                (vt,) = struct.unpack("<I", f.read(4))
+                if k in want:
+                    raw[k] = read_scalar(vt)
+                else:
+                    skip_val(vt)
+    except Exception:
+        return {}
+
+    out: Dict[str, Any] = {}
+    mode_val = raw.get("cvec.mode") or raw.get("controlvector.mode")
+    if isinstance(mode_val, str) and mode_val.strip():
+        norm_m = normalize_mg_cvec_mode(mode_val)
+        if norm_m in ("additive_rms", "project_orth"):
+            out["mode"] = norm_m
+    tgt_val = raw.get("cvec.apply_target") or raw.get("controlvector.apply_target")
+    if isinstance(tgt_val, str) and tgt_val.strip().lower() in ("block_end", "branch_writes"):
+        out["apply_target"] = tgt_val.strip().lower()
+    for out_k, k1, k2 in (
+        ("layer_start", "cvec.layer_start", "controlvector.layer_start"),
+        ("layer_end", "cvec.layer_end", "controlvector.layer_end"),
+        ("rank", "cvec.rank", "controlvector.rank"),
+    ):
+        v = raw.get(k1) if k1 in raw else raw.get(k2)
+        if isinstance(v, int) and not isinstance(v, bool):
+            out[out_k] = int(v)
+    sc = raw.get("cvec.recommended_scale") if "cvec.recommended_scale" in raw else raw.get("controlvector.recommended_scale")
+    if isinstance(sc, (int, float)) and not isinstance(sc, bool):
+        out["recommended_scale"] = round(float(sc), 6)
+    pr = raw.get("cvec.preset") or raw.get("controlvector.preset")
+    if isinstance(pr, str) and pr.strip():
+        out["preset"] = pr.strip().lower()
+    return out
+
+
 def resolve_cvec_payload(
     profile: Optional[str] = None,
     *,
@@ -143,12 +279,14 @@ def resolve_cvec_payload(
 ) -> Dict[str, Any]:
     """Validate and resolve a `/v1/internal/cvec` control payload for `architec-mg`."""
     spec = get_mg_profile(profile)
-    eff_mode = (mode or spec.cvec_mode).strip().lower()
+    eff_mode = normalize_mg_cvec_mode(mode) if mode is not None else spec.cvec_mode
     if eff_mode not in ("off", "additive_rms", "project_orth"):
         raise ValueError(f"Invalid cvec_mode: {eff_mode!r}")
 
     eff_target = (target or spec.cvec_target).strip().lower()
-    if eff_target not in ("block_end", "branch_writes"):
+    if eff_mode == "additive_rms":
+        eff_target = "block_end"
+    elif eff_target not in ("block_end", "branch_writes"):
         raise ValueError(f"Invalid cvec_target: {eff_target!r}")
 
     eff_scale = spec.cvec_scale if scale is None else float(scale)

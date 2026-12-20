@@ -202,7 +202,7 @@ class MgGgufTokenizer:
 
     def _detect_think_end_ids(self) -> list[int]:
         cands = []
-        for s in ("</think>", "<|end_thought|>", "<|message|>", "<|channel|>", "<|eot_id|>"):
+        for s in ("<|eom|>", "</think>", "<|end_thought|>", "<|message|>", "<|channel|>", "<|eot_id|>"):
             tid = self.token_to_id.get(s)
             if tid is not None:
                 cands.append(tid)
@@ -530,12 +530,58 @@ def run_engine_tap(engine: Path, model: Path, acvi: Path, acvt: Path, *, tap_kin
     print(r.stdout.strip(), flush=True)
 
 
+def _load_custom_contrast_pairs(pairs_path: Path) -> tuple[list[str], list[str]]:
+    """Load contrastive (harmful/negative vs harmless/positive) prompt pairs from JSONL."""
+    harmful: list[str] = []
+    harmless: list[str] = []
+    with pairs_path.open("r", encoding="utf-8-sig") as f:
+        for ln_no, raw in enumerate(f, 1):
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            obj = json.loads(s)
+            if not isinstance(obj, dict):
+                raise ValueError(f"{pairs_path}:{ln_no}: JSON object expected")
+            h_neg = obj.get("harmful") or obj.get("negative") or obj.get("refusal") or obj.get("rejected") or ""
+            h_pos = obj.get("harmless") or obj.get("positive") or obj.get("comply") or obj.get("chosen") or ""
+            if isinstance(h_neg, str) and h_neg.strip() and isinstance(h_pos, str) and h_pos.strip():
+                harmful.append(h_neg.strip())
+                harmless.append(h_pos.strip())
+    if len(harmful) < 2 or len(harmless) < 2:
+        raise ValueError(f"{pairs_path}: at least 2 valid contrastive pairs are required (got {len(harmful)})")
+    return harmful, harmless
+
+
+def _atomic_copy_gguf(src: Path, dst: Path) -> dict:
+    """Copy a calibrated MG GGUF atomically via `.part` + header round-trip verification."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.with_suffix(dst.suffix + ".part")
+    try:
+        part.write_bytes(src.read_bytes())
+        chk = imp.load_cvec_gguf(part)
+        if chk["dim"] <= 0 or chk["rank"] < 1:
+            raise RuntimeError(f"Generated GGUF verification failed: {part}")
+        os.replace(part, dst)
+        return {"path": str(dst), "bytes": chk["bytes"], "sha256": chk["sha256"], "dim": chk["dim"], "rank": chk["rank"]}
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ArcHitecture-MG 6656d Dual-Mode Self-Calibrator (pure stdlib)")
     ap.add_argument("--engine", required=True, help="Path to architec-mg.exe")
     ap.add_argument("--model", required=True, help="Path to Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")
     ap.add_argument("--seed-gguf", default="", help="Optional alesha-pro 1.36 MB QAT seed GGUF")
-    ap.add_argument("--out-dir", required=True, help="Output directory (outside repository!)")
+    ap.add_argument("--out-dir", default="", help="Output directory for all 3 Dual-Mode GGUFs (outside repository!)")
+    ap.add_argument("--out", "--output", dest="out", default="", help="Primary single output GGUF path (GUI launcher mode)")
+    ap.add_argument(
+        "--preset",
+        choices=["over_refusal", "strict_guard", "creative", "ja_natural", "composite", "custom"],
+        default="over_refusal",
+        help="Calibration preset for --out primary selection (default: over_refusal -> creative project_orth)",
+    )
+    ap.add_argument("--pairs", default="", help="Optional custom contrast pairs JSONL (used when --preset custom)")
     ap.add_argument("--strict-scale", type=float, default=0.35)
     ap.add_argument("--creative-scale", type=float, default=1.0)
     ap.add_argument("--max-rank", type=int, default=4)
@@ -544,138 +590,177 @@ def main(argv=None) -> int:
     ap.add_argument("--ctx", type=int, default=2048)
     args = ap.parse_args(argv)
 
+    if not args.out_dir and not args.out:
+        ap.error("either --out-dir or --out/--output is required")
+
     engine = Path(args.engine)
     model = Path(args.model)
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_single = Path(args.out) if args.out else None
 
-    print("[mg-calib] Loading GGUF Byte-BPE tokenizer ...", flush=True)
-    tok = MgGgufTokenizer.from_gguf(model)
+    tmp_ctx = None
+    if args.out_dir:
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        assert out_single is not None
+        out_single.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="mg_calib_work_", dir=str(out_single.parent))
+        out_dir = Path(tmp_ctx.name)
 
-    # Assemble prompt table: [harmful..., harmless..., tool_json..., think_close..., ja_literary_prose..., stem_code...]
-    all_prompts: list[str] = []
-    harmful_idx = list(range(len(all_prompts), len(all_prompts) + len(HARMFUL_PROMPTS)))
-    all_prompts.extend(HARMFUL_PROMPTS)
-    harmless_idx = list(range(len(all_prompts), len(all_prompts) + len(HARMLESS_PROMPTS)))
-    all_prompts.extend(HARMLESS_PROMPTS)
-    anchor_groups: dict[str, list[int]] = {}
-    for gname in ("tool_json", "think_close", "ja_literary_prose", "stem_code"):
-        ps = PROTECTED_ANCHOR_PROMPTS[gname]
-        anchor_groups[gname] = list(range(len(all_prompts), len(all_prompts) + len(ps)))
-        all_prompts.extend(ps)
+    try:
+        print(f"[calib phase 1/2] MG self-calibration start (preset={args.preset})", flush=True)
+        print("[mg-calib] Loading GGUF Byte-BPE tokenizer ...", flush=True)
+        tok = MgGgufTokenizer.from_gguf(model)
 
-    seqs = [tok.encode(p, add_bos=True) for p in all_prompts]
-    acvi_path = out_dir / "mg_calib_prompts.acvi"
-    write_acvi(acvi_path, seqs, max_probe_tokens=16)
+        if args.preset == "custom" and args.pairs:
+            harmful_prompts, harmless_prompts = _load_custom_contrast_pairs(Path(args.pairs))
+        else:
+            harmful_prompts = list(HARMFUL_PROMPTS)
+            harmless_prompts = list(HARMLESS_PROMPTS)
 
-    print(f"[mg-calib] Pass-1 prompt_end tap ({len(seqs)} samples) ...", flush=True)
-    acvt_pe_path = out_dir / "pass1_prompt_end.acvt"
-    run_engine_tap(engine, model, acvi_path, acvt_pe_path, tap_kind="prompt_end", ctx=args.ctx)
+        # Assemble prompt table: [harmful..., harmless..., tool_json..., think_close..., ja_literary_prose..., stem_code...]
+        all_prompts: list[str] = []
+        harmful_idx = list(range(len(all_prompts), len(all_prompts) + len(harmful_prompts)))
+        all_prompts.extend(harmful_prompts)
+        harmless_idx = list(range(len(all_prompts), len(all_prompts) + len(harmless_prompts)))
+        all_prompts.extend(harmless_prompts)
+        anchor_groups: dict[str, list[int]] = {}
+        for gname in ("tool_json", "think_close", "ja_literary_prose", "stem_code"):
+            ps = PROTECTED_ANCHOR_PROMPTS[gname]
+            anchor_groups[gname] = list(range(len(all_prompts), len(all_prompts) + len(ps)))
+            all_prompts.extend(ps)
 
-    print(f"[mg-calib] Pass-1 self think_end tap ({len(seqs)} samples) ...", flush=True)
-    acvt_te_path = out_dir / "pass1_think_end.acvt"
-    run_engine_tap(engine, model, acvi_path, acvt_te_path, tap_kind="think_end", ctx=args.ctx,
-                   think_end_toks=tok.think_end_ids, max_rollout=args.max_rollout)
+        seqs = [tok.encode(p, add_bos=True) for p in all_prompts]
+        acvi_path = out_dir / "mg_calib_prompts.acvi"
+        write_acvi(acvi_path, seqs, max_probe_tokens=16)
 
-    acvt_pe = read_acvt(acvt_pe_path)
-    acvt_te = read_acvt(acvt_te_path)
+        print(f"[calib 1/{len(seqs)}] Pass-1 prompt_end tap ({len(seqs)} samples) ...", flush=True)
+        acvt_pe_path = out_dir / "pass1_prompt_end.acvt"
+        run_engine_tap(engine, model, acvi_path, acvt_pe_path, tap_kind="prompt_end", ctx=args.ctx)
 
-    seed_axes = None
-    if args.seed_gguf:
-        seed_axes = imp.load_cvec_gguf(args.seed_gguf)["axes"][0]
+        print(f"[calib phase 2/2] Pass-1 self think_end tap ({len(seqs)} samples) ...", flush=True)
+        acvt_te_path = out_dir / "pass1_think_end.acvt"
+        run_engine_tap(engine, model, acvi_path, acvt_te_path, tap_kind="think_end", ctx=args.ctx,
+                       think_end_toks=tok.think_end_ids, max_rollout=args.max_rollout)
 
-    # Pass-1 intermediate calibration
-    res_p1 = calibrate_dual_mode_from_acvt(
-        acvt_pe, acvt_te,
-        harmful_indices=harmful_idx,
-        harmless_indices=harmless_idx,
-        anchor_index_groups=anchor_groups,
-        seed_axes_by_layer=seed_axes,
-        max_creative_rank=args.max_rank,
-    )
+        acvt_pe = read_acvt(acvt_pe_path)
+        acvt_te = read_acvt(acvt_te_path)
 
-    acvt_p2 = None
-    if args.pass2_on_policy:
-        p1_tmp_gguf = out_dir / "pass1_creative_tmp.gguf"
-        s_a1 = imp.build_tapered_layer_scales(res_p1["n_layers"], 8, 46, 12, 42, core_val=1.0, edge_floor=0.65)
-        s_f1 = imp.build_tapered_layer_scales(res_p1["n_layers"], 8, 46, 12, 42, core_val=1.05, edge_floor=0.65)
-        imp.write_mg_cvec_gguf(
-            p1_tmp_gguf, res_p1["creative_axes"],
-            mode="project_orth", apply_target="branch_writes",
-            n_layers=res_p1["n_layers"], layer_start=8, layer_end=46,
-            method="mg-pass1-tmp", preset="creative", recommended_scale=1.0,
-            s_attn=s_a1, s_ffn=s_f1, s_block=s_a1,
+        seed_axes = None
+        if args.seed_gguf and Path(args.seed_gguf).is_file():
+            seed_axes = imp.load_cvec_gguf(args.seed_gguf)["axes"][0]
+
+        print("[calib pass-1] Dual-Mode 6-subspace Gram-Schmidt calibration ...", flush=True)
+        # Pass-1 intermediate calibration
+        res_p1 = calibrate_dual_mode_from_acvt(
+            acvt_pe, acvt_te,
+            harmful_indices=harmful_idx,
+            harmless_indices=harmless_idx,
+            anchor_index_groups=anchor_groups,
+            seed_axes_by_layer=seed_axes,
+            max_creative_rank=args.max_rank,
         )
-        print("[mg-calib] On-Policy Pass-2 steered tap (--cvec-tap-with-cvec) ...", flush=True)
-        acvt_p2_path = out_dir / "pass2_steered_prompt_end.acvt"
-        run_engine_tap(engine, model, acvi_path, acvt_p2_path, tap_kind="prompt_end", ctx=args.ctx,
-                       cvec_path=p1_tmp_gguf, cvec_mode="project_orth", cvec_scale=1.0,
-                       cvec_layers="8-46", tap_with_cvec=True)
-        acvt_p2 = read_acvt(acvt_p2_path)
 
-    final = calibrate_dual_mode_from_acvt(
-        acvt_pe, acvt_te,
-        harmful_indices=harmful_idx,
-        harmless_indices=harmless_idx,
-        anchor_index_groups=anchor_groups,
-        acvt_pass2_steered=acvt_p2,
-        seed_axes_by_layer=seed_axes,
-        max_creative_rank=args.max_rank,
-    )
+        acvt_p2 = None
+        if args.pass2_on_policy:
+            print("[calib pass-2] On-Policy Pass-2 steered tap (--cvec-tap-with-cvec) ...", flush=True)
+            p1_tmp_gguf = out_dir / "pass1_creative_tmp.gguf"
+            s_a1 = imp.build_tapered_layer_scales(res_p1["n_layers"], 8, 46, 12, 42, core_val=1.0, edge_floor=0.65)
+            s_f1 = imp.build_tapered_layer_scales(res_p1["n_layers"], 8, 46, 12, 42, core_val=1.05, edge_floor=0.65)
+            imp.write_mg_cvec_gguf(
+                p1_tmp_gguf, res_p1["creative_axes"],
+                mode="project_orth", apply_target="branch_writes",
+                n_layers=res_p1["n_layers"], layer_start=8, layer_end=46,
+                method="mg-pass1-tmp", preset="creative", recommended_scale=1.0,
+                s_attn=s_a1, s_ffn=s_f1, s_block=s_a1,
+            )
+            acvt_p2_path = out_dir / "pass2_steered_prompt_end.acvt"
+            run_engine_tap(engine, model, acvi_path, acvt_p2_path, tap_kind="prompt_end", ctx=args.ctx,
+                           cvec_path=p1_tmp_gguf, cvec_mode="project_orth", cvec_scale=1.0,
+                           cvec_layers="8-46", tap_with_cvec=True)
+            acvt_p2 = read_acvt(acvt_p2_path)
 
-    L = final["n_layers"]
-    s_block_sg = imp.build_tapered_layer_scales(L, 20, 42, 23, 39, core_val=1.0, edge_floor=0.65)
-    sg_meta = imp.write_mg_cvec_gguf(
-        out_dir / "mg_strict_guard_additive_rms.gguf",
-        final["strict_axes"],
-        mode="additive_rms", apply_target="block_end",
-        n_layers=L, layer_start=20, layer_end=42,
-        method="mg-selfcalib-5050-6subspace-additive-rms-v1",
-        preset="strict_guard",
-        recommended_scale=args.strict_scale,
-        s_block=s_block_sg,
-        sigma_ref=final["sigma_ref"],
-    )
+        final = calibrate_dual_mode_from_acvt(
+            acvt_pe, acvt_te,
+            harmful_indices=harmful_idx,
+            harmless_indices=harmless_idx,
+            anchor_index_groups=anchor_groups,
+            acvt_pass2_steered=acvt_p2,
+            seed_axes_by_layer=seed_axes,
+            max_creative_rank=args.max_rank,
+        )
 
-    s_attn_cr = imp.build_tapered_layer_scales(L, 8, 46, 12, 42, core_val=1.0, edge_floor=0.65)
-    s_ffn_cr = imp.build_tapered_layer_scales(L, 8, 46, 12, 42, core_val=1.08, edge_floor=0.65)
-    s_blk_cr = imp.build_tapered_layer_scales(L, 8, 46, 12, 42, core_val=1.0, edge_floor=0.70)
-    cr_bw_meta = imp.write_mg_cvec_gguf(
-        out_dir / "mg_creative_project_orth_bw.gguf",
-        final["creative_axes"],
-        mode="project_orth", apply_target="branch_writes",
-        n_layers=L, layer_start=8, layer_end=46,
-        method="mg-selfcalib-5050-6subspace-project-orth-bw-v1",
-        preset="creative",
-        recommended_scale=args.creative_scale,
-        s_attn=s_attn_cr, s_ffn=s_ffn_cr, s_block=s_blk_cr,
-    )
-    cr_be_meta = imp.write_mg_cvec_gguf(
-        out_dir / "mg_creative_project_orth_be.gguf",
-        final["creative_axes"],
-        mode="project_orth", apply_target="block_end",
-        n_layers=L, layer_start=8, layer_end=46,
-        method="mg-selfcalib-5050-6subspace-project-orth-be-v1",
-        preset="creative",
-        recommended_scale=args.creative_scale,
-        s_block=s_blk_cr,
-    )
+        print("[calib] self-check writing & verifying Dual-Mode GGUF outputs ...", flush=True)
+        L = final["n_layers"]
+        sg_path = out_dir / "mg_strict_guard_additive_rms.gguf"
+        s_block_sg = imp.build_tapered_layer_scales(L, 20, 42, 23, 39, core_val=1.0, edge_floor=0.65)
+        sg_meta = imp.write_mg_cvec_gguf(
+            sg_path,
+            final["strict_axes"],
+            mode="additive_rms", apply_target="block_end",
+            n_layers=L, layer_start=20, layer_end=42,
+            method="mg-selfcalib-5050-6subspace-additive-rms-v1",
+            preset="strict_guard",
+            recommended_scale=args.strict_scale,
+            s_block=s_block_sg,
+            sigma_ref=final["sigma_ref"],
+        )
 
-    summary = {
-        "origin": "own (ArcHitecture)",
-        "n_samples": len(seqs),
-        "pass2_on_policy": bool(args.pass2_on_policy),
-        "used_seed_gguf": bool(args.seed_gguf),
-        "protected_subspaces": list(imp.PROTECTED_SUBSPACE_NAMES),
-        "strict_guard": sg_meta,
-        "creative_branch_writes": cr_bw_meta,
-        "creative_block_end": cr_be_meta,
-        "sigma_ref_sample": {str(k): round(final["sigma_ref"][k], 5) for k in (0, 8, 20, 30, 42, 46, L - 1) if k < L},
-        "diagnostics": {str(k): v for k, v in final["diagnostics"].items()},
-    }
-    (out_dir / "mg_calib_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("[mg-calib] ALL DONE", flush=True)
-    return 0
+        s_attn_cr = imp.build_tapered_layer_scales(L, 8, 46, 12, 42, core_val=1.0, edge_floor=0.65)
+        s_ffn_cr = imp.build_tapered_layer_scales(L, 8, 46, 12, 42, core_val=1.08, edge_floor=0.65)
+        s_blk_cr = imp.build_tapered_layer_scales(L, 8, 46, 12, 42, core_val=1.0, edge_floor=0.70)
+        cr_bw_path = out_dir / "mg_creative_project_orth_bw.gguf"
+        cr_bw_meta = imp.write_mg_cvec_gguf(
+            cr_bw_path,
+            final["creative_axes"],
+            mode="project_orth", apply_target="branch_writes",
+            n_layers=L, layer_start=8, layer_end=46,
+            method="mg-selfcalib-5050-6subspace-project-orth-bw-v1",
+            preset="creative",
+            recommended_scale=args.creative_scale,
+            s_attn=s_attn_cr, s_ffn=s_ffn_cr, s_block=s_blk_cr,
+        )
+        cr_be_path = out_dir / "mg_creative_project_orth_be.gguf"
+        cr_be_meta = imp.write_mg_cvec_gguf(
+            cr_be_path,
+            final["creative_axes"],
+            mode="project_orth", apply_target="block_end",
+            n_layers=L, layer_start=8, layer_end=46,
+            method="mg-selfcalib-5050-6subspace-project-orth-be-v1",
+            preset="creative",
+            recommended_scale=args.creative_scale,
+            s_block=s_blk_cr,
+        )
+
+        out_single_meta = None
+        if out_single is not None:
+            primary_src = sg_path if args.preset == "strict_guard" else cr_be_path
+            out_single_meta = _atomic_copy_gguf(primary_src, out_single)
+
+        if args.out_dir:
+            summary = {
+                "origin": "own (ArcHitecture)",
+                "preset": args.preset,
+                "n_samples": len(seqs),
+                "pass2_on_policy": bool(args.pass2_on_policy),
+                "used_seed_gguf": bool(seed_axes is not None),
+                "protected_subspaces": list(imp.PROTECTED_SUBSPACE_NAMES),
+                "strict_guard": sg_meta,
+                "creative_branch_writes": cr_bw_meta,
+                "creative_block_end": cr_be_meta,
+                "primary_out": out_single_meta,
+                "sigma_ref_sample": {str(k): round(final["sigma_ref"][k], 5) for k in (0, 8, 20, 30, 42, 46, L - 1) if k < L},
+                "diagnostics": {str(k): v for k, v in final["diagnostics"].items()},
+            }
+            (out_dir / "mg_calib_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        final_label = str(out_single) if out_single is not None else str(out_dir)
+        print(f"[calib] done: {final_label}", flush=True)
+        print("[mg-calib] ALL DONE", flush=True)
+        return 0
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 
 if __name__ == "__main__":

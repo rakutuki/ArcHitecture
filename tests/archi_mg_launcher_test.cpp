@@ -194,6 +194,134 @@ int main() {
         check(classify_model_pack(fs::path(utf8_to_wide(sw.pack_dir))).kind == ModelPackKind::UDIQ4XS,
               "MG->H restores UDIQ4XS pack_dir");
 
+        // 7. MG Control Vector discovery priority, cvec.* metadata inspection, calibration script & argv
+        {
+            auto write_mini_cvec_gguf = [](const fs::path& out_p, uint64_t dim, int lo, int hi, int rank,
+                                           const std::string& mode, const std::string& preset, float rec_scale) {
+                std::ofstream ofs(out_p, std::ios::binary | std::ios::trunc);
+                auto wr_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+                auto wr_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+                auto wr_f32 = [&](float v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+                auto wr_str = [&](const std::string& s) {
+                    wr_u64(static_cast<uint64_t>(s.size()));
+                    if (!s.empty()) ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+                };
+                const bool has_meta = !mode.empty();
+                const uint64_t n_t = static_cast<uint64_t>((hi - lo + 1) * rank);
+                const uint64_t n_kv = has_meta ? 7ull : 1ull;
+                ofs.write("GGUF", 4);
+                wr_u32(3u);
+                wr_u64(n_t);
+                wr_u64(n_kv);
+                wr_str("general.architecture"); wr_u32(8u); wr_str("controlvector");
+                if (has_meta) {
+                    wr_str("cvec.mode"); wr_u32(8u); wr_str(mode);
+                    wr_str("cvec.preset"); wr_u32(8u); wr_str(preset);
+                    wr_str("cvec.layer_start"); wr_u32(4u); wr_u32(static_cast<uint32_t>(lo));
+                    wr_str("cvec.layer_end"); wr_u32(4u); wr_u32(static_cast<uint32_t>(hi));
+                    wr_str("cvec.rank"); wr_u32(4u); wr_u32(static_cast<uint32_t>(rank));
+                    wr_str("cvec.recommended_scale"); wr_u32(6u); wr_f32(rec_scale);
+                }
+                uint64_t off = 0;
+                for (int r = 0; r < rank; ++r) {
+                    const std::string pfx = (r == 0) ? "direction." : ("direction" + std::to_string(r + 1) + ".");
+                    for (int l = lo; l <= hi; ++l) {
+                        wr_str(pfx + std::to_string(l));
+                        wr_u32(1u);
+                        wr_u64(dim);
+                        wr_u32(0u);
+                        wr_u64(off);
+                        off += dim * 4ull;
+                    }
+                }
+            };
+
+            const ModelCvecExpectation exp_mg = expected_cvec_for_pack(ModelPackKind::MuseGlimmer_30B);
+            check(exp_mg.expected_dim == 6656 && exp_mg.n_layers == 52 &&
+                      exp_mg.default_start == 8 && exp_mg.default_end == 46,
+                  "expected_cvec_for_pack(MuseGlimmer_30B) == {6656, 52, 8, 46}");
+
+            const fs::path seed_p = mg_dir / L"Muse-Glimmer-1.5-30B-refusal-direction.gguf";
+            const fs::path cr_p = mg_dir / L"mg_creative_project_orth_be.gguf";
+            const fs::path sg_p = mg_dir / L"mg_strict_guard_additive_rms.gguf";
+            write_mini_cvec_gguf(seed_p, 6656, 1, 51, 1, "", "", 0.0f);
+            write_mini_cvec_gguf(cr_p, 6656, 8, 46, 4, "project_orth", "creative", 1.0f);
+            write_mini_cvec_gguf(sg_p, 6656, 20, 42, 1, "additive_rms", "strict_guard", 0.35f);
+
+            const CvecGgufInspectResult cr_insp = inspect_cvec_gguf_header(cr_p);
+            check(cr_insp.ok && cr_insp.dim == 6656 && cr_insp.rank == 4, "inspect MG creative GGUF ok/dim/rank");
+            check(cr_insp.has_recommended_scale && std::fabs(cr_insp.recommended_scale - 1.0) < 1e-5,
+                  "inspect MG cvec.recommended_scale == 1.0");
+            check(cr_insp.meta_layer_start == 8 && cr_insp.meta_layer_end == 46, "inspect MG cvec.layer_start/end 8..46");
+            check(cr_insp.mode == "project_orth" && cr_insp.preset == "creative", "inspect MG cvec.mode/preset");
+
+            const CvecGgufInspectResult sg_insp = inspect_cvec_gguf_header(sg_p);
+            check(sg_insp.ok && sg_insp.has_recommended_scale && std::fabs(sg_insp.recommended_scale - 0.35) < 1e-5,
+                  "inspect MG strict_guard recommended_scale == 0.35");
+            check(sg_insp.mode == "additive_rms" && sg_insp.meta_layer_start == 20 && sg_insp.meta_layer_end == 42,
+                  "inspect MG strict_guard mode/layers");
+
+            // Discovery must prefer calibrated mg_creative_project_orth_be.gguf over raw refusal-direction seed
+            const fs::path def_cv = find_local_default_cvec_gguf(mg_dir, root, root / L"models", exp_mg);
+            check(def_cv.filename() == L"mg_creative_project_orth_be.gguf",
+                  "find_local_default_cvec_gguf prefers mg_creative_project_orth_be.gguf over seed");
+
+            // Switch to MG and verify detect_verified_cvec_preset & sync_cvec_metadata_to_config
+            apply_factory_profile(FactoryProfileKind::MG, sw, root, {}, nullptr, Ds4DefaultAssetPaths{}, m5_defs, mg_defs);
+            const VerifiedCvecPreset vp = detect_verified_cvec_preset(sw, root, root / L"models");
+            check(vp.eligible && vp.has_default_gguf && vp.expected_dim == 6656, "MG VerifiedCvecPreset eligible/6656d");
+            check(vp.default_gguf_path.filename() == L"mg_creative_project_orth_be.gguf", "MG preset default == creative");
+            check(vp.mode == "project" && vp.layer_start == 8 && vp.layer_end == 46 && vp.rank == 4,
+                  "MG preset mode/layers/rank");
+
+            LauncherConfig sg_cfg = sw;
+            sg_cfg.cvec_enabled = true;
+            sg_cfg.cvec_path = wide_to_utf8(sg_p.wstring());
+            check(sync_cvec_metadata_to_config(sg_cfg, sg_p, 51, false), "sync_cvec_metadata_to_config strict_guard");
+            check(sg_cfg.cvec_mode == "add" && sg_cfg.cvec_layer_start == 20 && sg_cfg.cvec_layer_end == 42 &&
+                      std::fabs(sg_cfg.cvec_scale - 0.35) < 1e-5,
+                  "sync strict_guard sets mode=add L20..42 s=0.35");
+            std::string cv_err;
+            check(validate_cvec_gguf_for_pack(sg_cfg, root, &cv_err), "validate_cvec_gguf_for_pack accepts MG 6656d GGUF");
+
+            // Calibration script resolution & argv for MG
+            const fs::path serve_pp = root / L"own-serve-v1150mg";
+            fs::create_directories(serve_pp / L"tools", ec);
+            touch(serve_pp / L"tools" / L"calibrate_mg_cvec.py", "# mg");
+            touch(serve_pp / L"tools" / L"calibrate_cvec.py", "# gen");
+            const fs::path sc_mg = resolve_cvec_calibrate_script(serve_pp, root, true);
+            const fs::path sc_gen = resolve_cvec_calibrate_script(serve_pp, root, false);
+            check(sc_mg.filename() == L"calibrate_mg_cvec.py", "resolve_cvec_calibrate_script(is_mg=true)");
+            check(sc_gen.filename() == L"calibrate_cvec.py", "resolve_cvec_calibrate_script(is_mg=false)");
+
+            const fs::path out_sc = build_cvec_selfcalib_output_path(root / L"models", root, sw, "over_refusal");
+            check(out_sc.filename() == L"mg-6656d-selfcalib-over_refusal.gguf",
+                  "build_cvec_selfcalib_output_path -> mg-6656d-selfcalib-over_refusal.gguf");
+
+            CvecCalibParams cp{};
+            cp.python_exe = L"python.exe";
+            cp.script_path = sc_mg;
+            cp.engine_exe = eng_dir / L"architec-mg.exe";
+            cp.root_dir = root;
+            cp.cfg = sw;
+            cp.preset = "over_refusal";
+            cp.output_gguf = out_sc;
+            const auto argv = build_cvec_calibrate_argv(cp);
+            const std::wstring joined = join_win_cmdline(argv);
+            check(joined.find(L"calibrate_mg_cvec.py") != std::wstring::npos, "MG calib argv uses calibrate_mg_cvec.py");
+            check(joined.find(L"--model") != std::wstring::npos &&
+                      joined.find(L"Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf") != std::wstring::npos,
+                  "MG calib argv passes --model");
+            check(joined.find(L"--out") != std::wstring::npos &&
+                      joined.find(L"mg-6656d-selfcalib-over_refusal.gguf") != std::wstring::npos,
+                  "MG calib argv passes --out");
+            check(joined.find(L"--seed-gguf") != std::wstring::npos &&
+                      joined.find(L"Muse-Glimmer-1.5-30B-refusal-direction.gguf") != std::wstring::npos,
+                  "MG calib argv auto-passes --seed-gguf when present");
+            check(joined.find(L"--pack") == std::wstring::npos && joined.find(L"--expert-cache") == std::wstring::npos,
+                  "MG calib argv omits non-MG --pack/--expert-cache flags");
+        }
+
         fs::remove_all(tmp, ec);
     }
 

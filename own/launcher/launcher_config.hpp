@@ -1077,8 +1077,8 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     cv.set("mode", JsonValue::make_string(normalize_cvec_mode(cfg.cvec_mode)));
     cv.set("dir", JsonValue::make_string(normalize_cvec_dir(cfg.cvec_dir)));
     JsonValue layers = JsonValue::make_array();
-    const int def_start = is_m5_cfg ? 1 : 4;
-    const int def_end = is_m5_cfg ? 39 : (is_ds4_cfg ? 36 : 44);
+    const int def_start = is_m5_cfg ? 1 : (is_mg_cfg ? 8 : 4);
+    const int def_end = is_m5_cfg ? 39 : (is_mg_cfg ? 46 : (is_ds4_cfg ? 36 : 44));
     layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_start >= 0 ? cfg.cvec_layer_start : def_start));
     layers.aval.push_back(JsonValue::make_int(cfg.cvec_layer_end >= cfg.cvec_layer_start ? cfg.cvec_layer_end : def_end));
     cv.set("layers", std::move(layers));
@@ -2396,7 +2396,7 @@ struct ModelCvecExpectation {
 inline ModelCvecExpectation expected_cvec_for_pack(ModelPackKind kind) {
     switch (kind) {
         case ModelPackKind::MuseGlimmer_30B:
-            return {6656, 56, 20, 42};
+            return {6656, 52, 8, 46};
         case ModelPackKind::Mistral5_Nano:
             return {3072, 40, 1, 39};
         case ModelPackKind::DeepSeek41_748B:
@@ -2556,6 +2556,7 @@ struct CvecGgufInspectResult {
     double scale6_ratio = 1.0;
     std::string basis_type;
     std::string apply_target;
+    std::string mode;
 };
 
 // Lightweight, zero-dependency GGUF v2/v3 header validator for Control Vector files.
@@ -2696,34 +2697,34 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                 res.error = "general.architecture の読取に失敗しました";
                 return res;
             }
-        } else if (key == "controlvector.recommended_scale" && (vtype == 6 || vtype == 12)) {
+        } else if ((key == "controlvector.recommended_scale" || key == "cvec.recommended_scale") && (vtype == 6 || vtype == 12)) {
             double sc = 0.0;
             bool ok_sc = (vtype == 6) ? rd_f32(sc) : rd_f64(sc);
             if (!ok_sc) {
-                res.error = "controlvector.recommended_scale の読取に失敗しました";
+                res.error = key + " の読取に失敗しました";
                 return res;
             }
             if (std::isfinite(sc) && sc >= -10.0 && sc <= 10.0) {
                 res.has_recommended_scale = true;
                 res.recommended_scale = std::round(sc * 1000000.0) / 1000000.0;
             }
-        } else if (key == "controlvector.layer_start" &&
+        } else if ((key == "controlvector.layer_start" || key == "cvec.layer_start") &&
                    (vtype == 4 || vtype == 5 || vtype == 10 || vtype == 11)) {
             if (!rd_int_meta(vtype, res.meta_layer_start)) {
-                res.error = "controlvector.layer_start の読取に失敗しました";
+                res.error = key + " の読取に失敗しました";
                 return res;
             }
-        } else if (key == "controlvector.layer_end" &&
+        } else if ((key == "controlvector.layer_end" || key == "cvec.layer_end") &&
                    (vtype == 4 || vtype == 5 || vtype == 10 || vtype == 11)) {
             if (!rd_int_meta(vtype, res.meta_layer_end)) {
-                res.error = "controlvector.layer_end の読取に失敗しました";
+                res.error = key + " の読取に失敗しました";
                 return res;
             }
-        } else if (key == "controlvector.rank" &&
+        } else if ((key == "controlvector.rank" || key == "cvec.rank") &&
                    (vtype == 4 || vtype == 5 || vtype == 10 || vtype == 11)) {
             int rv = 0;
             if (!rd_int_meta(vtype, rv)) {
-                res.error = "controlvector.rank の読取に失敗しました";
+                res.error = key + " の読取に失敗しました";
                 return res;
             }
             if (rv >= 1 && rv <= 6) res.meta_rank = rv;
@@ -2771,14 +2772,19 @@ inline CvecGgufInspectResult inspect_cvec_gguf_header(const fs::path& path) {
                 res.error = "controlvector.basis_type の読取に失敗しました";
                 return res;
             }
-        } else if (key == "controlvector.preset" && vtype == 8) {
+        } else if ((key == "controlvector.preset" || key == "cvec.preset") && vtype == 8) {
             if (!rd_str(res.preset)) {
-                res.error = "controlvector.preset の読取に失敗しました";
+                res.error = key + " の読取に失敗しました";
                 return res;
             }
-        } else if (key == "controlvector.method" && vtype == 8) {
+        } else if ((key == "controlvector.method" || key == "cvec.method") && vtype == 8) {
             if (!rd_str(res.method)) {
-                res.error = "controlvector.method の読取に失敗しました";
+                res.error = key + " の読取に失敗しました";
+                return res;
+            }
+        } else if ((key == "cvec.mode" || key == "controlvector.mode") && vtype == 8) {
+            if (!rd_str(res.mode)) {
+                res.error = key + " の読取に失敗しました";
                 return res;
             }
         } else if ((key == "cvec.apply_target" || key == "controlvector.apply_target") && vtype == 8) {
@@ -3018,7 +3024,25 @@ inline fs::path find_local_default_cvec_gguf(const fs::path& pack_dir,
             if (is_matching_cvec_gguf(e.path())) matches.push_back(e.path().lexically_normal());
         }
         if (!matches.empty()) {
-            std::sort(matches.begin(), matches.end());
+            if (exp.expected_dim == 6656) {
+                auto mg_rank_score = [](const fs::path& p) -> int {
+                    const std::string low = to_lower_ascii(wide_to_utf8(p.filename().wstring()));
+                    if (low.find("mg-6656d-selfcalib") != std::string::npos) return 0;
+                    if (low == "mg_creative_project_orth_be.gguf") return 1;
+                    if (low.find("mg_creative") != std::string::npos) return 2;
+                    if (low.find("mg_strict_guard") != std::string::npos) return 3;
+                    if (low.find("refusal-direction") != std::string::npos) return 5;
+                    return 4;
+                };
+                std::sort(matches.begin(), matches.end(), [&](const fs::path& a, const fs::path& b) {
+                    const int ra = mg_rank_score(a);
+                    const int rb = mg_rank_score(b);
+                    if (ra != rb) return ra < rb;
+                    return a < b;
+                });
+            } else {
+                std::sort(matches.begin(), matches.end());
+            }
             return matches.front();
         }
     }
@@ -3114,7 +3138,7 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
         out.model_label = (info.kind == ModelPackKind::MuseGlimmer_30B)
                               ? info.display_name
                               : std::string("Muse Glimmer 1.5 30B Dense [ArcHitecture-MG]");
-        out.scale = 0.35;
+        out.scale = 1.0;
         out.eligible = true;
     } else if (is_ds4) {
         out.kind = VerifiedModelKind::VerifiedDeepSeek41Normal;
@@ -3156,6 +3180,15 @@ inline VerifiedCvecPreset detect_verified_cvec_preset(const LauncherConfig& cfg,
             out.has_scale2_ratio = insp.has_scale2_ratio;
             out.scale2_ratio = insp.scale2_ratio;
             out.basis_type = insp.basis_type;
+            out.apply_target = insp.apply_target;
+            if (!insp.mode.empty()) {
+                const std::string ml = to_lower_ascii(insp.mode);
+                if (ml == "add" || ml == "additive" || ml == "additive_rms") {
+                    out.mode = "add";
+                } else if (ml == "project" || ml == "proj" || ml == "orth" || ml == "project_orth") {
+                    out.mode = "project";
+                }
+            }
         }
         if (insp.ok && insp.has_recommended_scale) {
             out.has_recommended_scale = true;
@@ -3195,6 +3228,20 @@ inline bool sync_cvec_metadata_to_config(LauncherConfig& cfg,
             cfg.cvec_layer_start = lo;
             cfg.cvec_layer_end = hi;
             changed = true;
+        }
+    }
+    if (!insp.mode.empty()) {
+        const std::string ml = to_lower_ascii(insp.mode);
+        if (ml == "add" || ml == "additive" || ml == "additive_rms") {
+            if (cfg.cvec_mode != "add") {
+                cfg.cvec_mode = "add";
+                changed = true;
+            }
+        } else if (ml == "project" || ml == "proj" || ml == "orth" || ml == "project_orth") {
+            if (cfg.cvec_mode != "project") {
+                cfg.cvec_mode = "project";
+                changed = true;
+            }
         }
     }
     return changed;
@@ -3299,6 +3346,9 @@ inline fs::path build_cvec_selfcalib_output_path(const fs::path& models_root,
     if (pinfo.kind == ModelPackKind::Mistral5_Nano ||
         (pinfo.kind == ModelPackKind::Unknown && is_m5_config_hint(cfg))) {
         family = "m5-3072d";
+    } else if (pinfo.kind == ModelPackKind::MuseGlimmer_30B ||
+               (pinfo.kind == ModelPackKind::Unknown && is_mg_config_hint(cfg))) {
+        family = "mg-6656d";
     } else if (pinfo.kind == ModelPackKind::DeepSeek41_748B ||
         (pinfo.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(cfg))) {
         family = "deepseek41-5120d";
@@ -3592,18 +3642,22 @@ struct CvecCalibParams {
     int max_context = 2048;
 };
 
-// Resolve tools/calibrate_cvec.py, preferring active serve_pythonpath (e.g. own-serve-v1140) over root_dir.
-inline fs::path resolve_cvec_calibrate_script(const fs::path& serve_pythonpath, const fs::path& root_dir) {
+// Resolve tools/calibrate_cvec.py (or tools/calibrate_mg_cvec.py when is_mg == true),
+// preferring active serve_pythonpath (e.g. own-serve-v1150mg) over root_dir.
+inline fs::path resolve_cvec_calibrate_script(const fs::path& serve_pythonpath,
+                                              const fs::path& root_dir,
+                                              bool is_mg = false) {
     std::error_code ec;
+    const wchar_t* script_name = is_mg ? L"calibrate_mg_cvec.py" : L"calibrate_cvec.py";
     if (!serve_pythonpath.empty()) {
-        const fs::path cand = (serve_pythonpath / L"tools" / L"calibrate_cvec.py").lexically_normal();
+        const fs::path cand = (serve_pythonpath / L"tools" / script_name).lexically_normal();
         if (fs::is_regular_file(cand, ec)) return cand;
     }
-    return (root_dir / L"tools" / L"calibrate_cvec.py").lexically_normal();
+    return (root_dir / L"tools" / script_name).lexically_normal();
 }
 
-// Build argv for tools/calibrate_cvec.py (Wave 9 Stage W9-3).
-// Automatically selects UMA vs dGPU sample budget, resolves all 5 profile companions, and uses
+// Build argv for tools/calibrate_cvec.py or tools/calibrate_mg_cvec.py (ArcHitecture-MG).
+// Automatically selects UMA vs dGPU sample budget, resolves all profile companions, and uses
 // `--extra-arg=<val>` form so hyphen-prefixed engine flags parse cleanly in argparse.
 inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams& p) {
     const std::string preset = normalize_cvec_calib_preset(p.preset);
@@ -3628,6 +3682,55 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
     const ModelPackInfo pinfo = classify_model_pack(pack_dir, p.cfg.native_gguf);
     const bool is_m5 = (pinfo.kind == ModelPackKind::Mistral5_Nano) ||
                        (pinfo.kind == ModelPackKind::Unknown && is_m5_config_hint(p.cfg));
+    const bool is_mg = !is_m5 && ((pinfo.kind == ModelPackKind::MuseGlimmer_30B) ||
+                                  (pinfo.kind == ModelPackKind::Unknown && is_mg_config_hint(p.cfg)));
+    if (is_mg) {
+        std::error_code mg_ec;
+        fs::path mg_model_p = res_path(p.cfg.mg_model_gguf);
+        if (mg_model_p.empty() || !fs::is_regular_file(mg_model_p, mg_ec)) {
+            if (!pack_dir.empty()) {
+                fs::path found = find_mg_gguf_in_dir(pack_dir);
+                if (!found.empty()) mg_model_p = found;
+            }
+            if (mg_model_p.empty() || !fs::is_regular_file(mg_model_p, mg_ec)) {
+                fs::path def_dir = resolve_mg_default_model_dir();
+                if (!def_dir.empty()) {
+                    fs::path found = find_mg_gguf_in_dir(def_dir);
+                    if (!found.empty()) mg_model_p = found;
+                }
+            }
+        }
+        std::vector<std::wstring> argv;
+        argv.push_back(p.python_exe.wstring());
+        argv.push_back(L"-X");
+        argv.push_back(L"utf8");
+        argv.push_back(L"-u");
+        argv.push_back(p.script_path.wstring());
+        argv.push_back(L"--engine");
+        argv.push_back(eng_exe.wstring());
+        argv.push_back(L"--model");
+        argv.push_back(mg_model_p.wstring());
+        argv.push_back(L"--out");
+        argv.push_back(p.output_gguf.wstring());
+        argv.push_back(L"--preset");
+        argv.push_back(utf8_to_wide(preset));
+        if (preset == "custom" && !p.custom_pairs_jsonl.empty()) {
+            argv.push_back(L"--pairs");
+            argv.push_back(p.custom_pairs_jsonl.wstring());
+        }
+        argv.push_back(L"--max-rank");
+        argv.push_back(L"4");
+        argv.push_back(L"--ctx");
+        argv.push_back(std::to_wstring(p.max_context > 0 ? p.max_context : 2048));
+        if (!mg_model_p.empty() && mg_model_p.has_parent_path()) {
+            const fs::path seed_p = (mg_model_p.parent_path() / L"Muse-Glimmer-1.5-30B-refusal-direction.gguf").lexically_normal();
+            if (fs::is_regular_file(seed_p, mg_ec)) {
+                argv.push_back(L"--seed-gguf");
+                argv.push_back(seed_p.wstring());
+            }
+        }
+        return argv;
+    }
     const bool is_ds4 = !is_m5 && ((pinfo.kind == ModelPackKind::DeepSeek41_748B) ||
                                    (pinfo.kind == ModelPackKind::Unknown && is_deepseek41_config_hint(p.cfg)));
     const bool is_q4 = !is_m5 && !is_ds4 && ((pinfo.kind == ModelPackKind::Qwen4_35B) ||
@@ -3836,6 +3939,8 @@ inline bool validate_cvec_gguf_for_pack(const LauncherConfig& cfg,
     ModelCvecExpectation exp = expected_cvec_for_pack(pinfo.kind);
     if (exp.expected_dim == 0 && is_m5_config_hint(cfg)) {
         exp = expected_cvec_for_pack(ModelPackKind::Mistral5_Nano);
+    } else if (exp.expected_dim == 0 && is_mg_config_hint(cfg)) {
+        exp = expected_cvec_for_pack(ModelPackKind::MuseGlimmer_30B);
     } else if (exp.expected_dim == 0 && is_deepseek41_config_hint(cfg)) {
         exp = expected_cvec_for_pack(ModelPackKind::DeepSeek41_748B);
     } else if (exp.expected_dim == 0 && name_is_qwen4_35b(cfg.exe + " " + cfg.model_name)) {

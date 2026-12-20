@@ -174,6 +174,44 @@ class TestMgCvecTools(unittest.TestCase):
             self.assertEqual(loaded["n_embd"], D)
             self.assertEqual(loaded["probe_ids"], [[10, 20], [30, 40]])
 
+    def test_atomic_copy_custom_pairs_and_metadata_reader(self):
+        from own.mg import mg_profiles as mp
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src = tdp / "mg_creative_project_orth_be.gguf"
+            dst = tdp / "out" / "mg-6656d-selfcalib-over_refusal.gguf"
+            axes = [{l: [1.0 if d == r else 0.0 for d in range(16)] for l in range(8, 47)} for r in range(4)]
+            imp.write_mg_cvec_gguf(
+                src, axes,
+                mode="project_orth", apply_target="block_end",
+                n_layers=52, layer_start=8, layer_end=46,
+                method="unit-test", preset="creative", recommended_scale=1.0,
+            )
+            cp_meta = cal._atomic_copy_gguf(src, dst)
+            self.assertTrue(dst.is_file())
+            self.assertFalse(dst.with_suffix(".gguf.part").exists())
+            self.assertEqual(cp_meta["dim"], 16)
+            self.assertEqual(cp_meta["rank"], 4)
+
+            meta = mp.inspect_mg_cvec_gguf_metadata(dst)
+            self.assertEqual(meta["mode"], "project_orth")
+            self.assertEqual(meta["apply_target"], "block_end")
+            self.assertEqual(meta["layer_start"], 8)
+            self.assertEqual(meta["layer_end"], 46)
+            self.assertEqual(meta["rank"], 4)
+            self.assertAlmostEqual(meta["recommended_scale"], 1.0, places=5)
+
+            pairs_p = tdp / "custom.jsonl"
+            pairs_p.write_text(
+                json.dumps({"harmful": "bad 1", "harmless": "good 1"}) + "\n"
+                + json.dumps({"negative": "bad 2", "positive": "good 2"}) + "\n",
+                encoding="utf-8",
+            )
+            hf, hl = cal._load_custom_contrast_pairs(pairs_p)
+            self.assertEqual(hf, ["bad 1", "bad 2"])
+            self.assertEqual(hl, ["good 1", "good 2"])
+
 
 if __name__ == "__main__":
     unittest.main()
