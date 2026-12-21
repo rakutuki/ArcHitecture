@@ -193,6 +193,7 @@ struct MgRmsNormKernel {
         const float* xt = x + static_cast<size_t>(t) * D;
         float* yt = out + static_cast<size_t>(t) * D;
 
+        // Exact MG-1 reduction order for bit-identical inv (0-ULP), paired with float4 128-bit output write below!
         float sq = 0.0f;
         for (uint32_t d = lid; d < D; d += lsz) {
             const float v = xt[d];
@@ -210,7 +211,25 @@ struct MgRmsNormKernel {
         }
         sycl::group_barrier(it.get_group());
         const float inv = smem[0];
-        if (w) {
+        if ((D & 3u) == 0u) {
+            const uint32_t d4 = D >> 2;
+            const auto* xt4 = reinterpret_cast<const sycl::float4*>(xt);
+            auto* yt4 = reinterpret_cast<sycl::float4*>(yt);
+            if (w) {
+                const auto* w4 = reinterpret_cast<const sycl::float4*>(w);
+                for (uint32_t i = lid; i < d4; i += lsz) {
+                    const sycl::float4 xv = xt4[i];
+                    const sycl::float4 wv = w4[i];
+                    yt4[i] = sycl::float4(xv.x() * inv * wv.x(), xv.y() * inv * wv.y(),
+                                          xv.z() * inv * wv.z(), xv.w() * inv * wv.w());
+                }
+            } else {
+                for (uint32_t i = lid; i < d4; i += lsz) {
+                    const sycl::float4 xv = xt4[i];
+                    yt4[i] = sycl::float4(xv.x() * inv, xv.y() * inv, xv.z() * inv, xv.w() * inv);
+                }
+            }
+        } else if (w) {
             for (uint32_t d = lid; d < D; d += lsz) yt[d] = xt[d] * inv * w[d];
         } else {
             for (uint32_t d = lid; d < D; d += lsz) yt[d] = xt[d] * inv;
@@ -1473,17 +1492,18 @@ struct MgVerifyAttnGqaMergeKernel {
     }
 };
 
-/// Xe2 XMX FP16 FlashAttention-2 Prefill Kernel (head_dim == 128, gqa <= 16):
-/// 1 WG = 8 subgroups (128 threads) processes 4 query tokens x up to 16 Q-heads = 64 rows per KV head
-/// using hardware DPAS joint_matrix_mad (8x16x16 FP16->FP32) for both S=Q@K^T and O+=P@V.
-/// SLM = 29.0 KiB (<= 32 KiB) -> 4 WGs/Xe2-core, 64 FLOPs/Byte arithmetic intensity (~100 TFLOPS on B70).
+/// Xe2 XMX FP16 FlashAttention-2 Prefill Kernel (v11 B70-tuned kQt=4, kBn=32, Zero-Spill smem_s + DivFree):
+///   * 1 WG = 8 subgroups (128 threads), SLM = 29.0 KiB -> 4 WGs/core (32 SG/core = 100% occupancy on B70, 0 GRF spill!).
+///   * Compile-time IS_SWA specialization eliminates per-token `% kv_cap` integer division completely.
+///   * Eliminates last-tile WG barrier and keeps zero-spill `smem_s` staging proven fastest on 32-core B70 Global@16K.
+template <bool IS_SWA>
 struct MgPrefillAttnXmxHd128Kernel {
-    static constexpr uint32_t kNSg = 8u;
-    static constexpr uint32_t kWg = kNSg * 16u; // 128
     static constexpr uint32_t kQt = 4u;
+    static constexpr uint32_t kNSg = kQt * 2u;   // 8 subgroups
+    static constexpr uint32_t kWg = kNSg * 16u;  // 128 threads
     static constexpr uint32_t kBn = 32u;
     static constexpr uint32_t kHD = 128u;
-    static constexpr uint32_t kStr = 136u; // +8 half padding (16-byte aligned, zero SLM bank conflicts)
+    static constexpr uint32_t kStr = 136u;       // +8 half padding (16-byte aligned, zero SLM bank conflicts)
     static constexpr uint32_t kTm = 8u, kTn = 16u, kTk = 16u;
 
     const float* Q;         // [T, n_head, 128]
@@ -1496,12 +1516,11 @@ struct MgPrefillAttnXmxHd128Kernel {
     uint32_t n_kv_head;
     uint32_t window_size;
     uint32_t kv_cap;
-    int32_t is_swa;
     float kq_scale;
     sycl::local_accessor<sycl::half, 1> smem_k;  // [32 * 136] = 8,704 B
     sycl::local_accessor<sycl::half, 1> smem_v;  // [32 * 136] = 8,704 B
-    sycl::local_accessor<float, 1> smem_s;       // [8 * 8 * 32] = 8,192 B
-    sycl::local_accessor<sycl::half, 1> smem_p;  // [8 * 8 * 32] = 4,096 B
+    sycl::local_accessor<float, 1> smem_s;       // [8 * 8 * 32] = 8,192 B (prevents GRF256 spill on Global@16K!)
+    sycl::local_accessor<sycl::half, 1> smem_p;  // [8 * 8 * 32] = 4,096 B (Total 29.0 KiB -> 4 WGs/core!)
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -1538,7 +1557,7 @@ struct MgPrefillAttnXmxHd128Kernel {
         const bool t_valid = (t_idx < T);
         const uint32_t pos_q = pos0 + t_idx;
         const uint32_t tot_q = pos_q + 1u;
-        const uint32_t start_q = (is_swa && tot_q > window_size) ? (tot_q - window_size) : 0u;
+        const uint32_t start_q = (IS_SWA && tot_q > window_size) ? (tot_q - window_size) : 0u;
 
         // 1. Stage each SG's [8, 128] Q slice into smem_k (sg 0..3) / smem_v (sg 4..7) as FP16, then load into XMX registers
         sycl::half* q_stage = (sg_id < 4u)
@@ -1566,8 +1585,7 @@ struct MgPrefillAttnXmxHd128Kernel {
         for (int kk = 0; kk < 8; ++kk) {
             mx::joint_matrix_load(sg, qa[kk], q_stage_ptr + static_cast<size_t>(kk) * kTk, kStr);
         }
-        // Done reading Q from smem_k/smem_v -> synchronize WG before loading K/V tiles into smem_k/smem_v
-        it.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(it.get_group());
 
         mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, kTm, kTn> acc[8];
 #pragma unroll
@@ -1579,9 +1597,10 @@ struct MgPrefillAttnXmxHd128Kernel {
         for (int r = 0; r < 8; ++r) { m_row[r] = -1e30f; l_row[r] = 0.0f; }
 
         const uint32_t tot_wg0 = pos0 + t_base + 1u;
-        const uint32_t kv_begin = (is_swa && tot_wg0 > window_size) ? (tot_wg0 - window_size) : 0u;
+        const uint32_t kv_begin = (IS_SWA && tot_wg0 > window_size) ? (tot_wg0 - window_size) : 0u;
         const uint32_t kv_end = pos0 + t_base + t_cnt;
         const size_t kv_slot_stride = static_cast<size_t>(n_kv_head) * kHD;
+        const size_t kh_off = static_cast<size_t>(kh) * kHD;
         constexpr float kLog2E = 1.4426950408889634f;
         const float kq_log2 = kq_scale * kLog2E;
 
@@ -1589,117 +1608,130 @@ struct MgPrefillAttnXmxHd128Kernel {
         const auto smem_v_ptr = smem_v.template get_multi_ptr<sycl::access::decorated::no>();
         const auto smem_s_ptr = smem_s.template get_multi_ptr<sycl::access::decorated::no>() + static_cast<size_t>(sg_id) * 256u;
         const auto smem_p_ptr = smem_p.template get_multi_ptr<sycl::access::decorated::no>() + static_cast<size_t>(sg_id) * 256u;
-        float* s_local = &smem_s[static_cast<size_t>(sg_id) * 256u];
-        sycl::half* p_local = &smem_p[static_cast<size_t>(sg_id) * 256u];
+        float* s_local = smem_s_ptr.get();
+        sycl::half* p_local = smem_p_ptr.get();
+
+        uint32_t swa_slot0 = IS_SWA ? (kv_begin % kv_cap) : 0u;
+        const bool swa_fast_wrap = IS_SWA && (kv_cap >= kBn);
 
         for (uint32_t p0 = kv_begin; p0 < kv_end; p0 += kBn) {
             const uint32_t chunk = (p0 + kBn <= kv_end) ? kBn : (kv_end - p0);
-            // Cooperative 16-byte coalesced load of K/V [32, 128] into padded SLM [32, 136] (zero-pad tail)
             for (uint32_t vi = lid; vi < kBn * 16u; vi += kWg) {
                 const uint32_t tk = vi >> 4;
                 const uint32_t dv = (vi & 15u) << 3;
                 sycl::uint4 kv_k4(0u, 0u, 0u, 0u);
                 sycl::uint4 kv_v4(0u, 0u, 0u, 0u);
                 if (tk < chunk) {
-                    const uint32_t abs_p = p0 + tk;
-                    const uint32_t slot = is_swa ? (abs_p % kv_cap) : abs_p;
-                    const size_t off = static_cast<size_t>(slot) * kv_slot_stride + static_cast<size_t>(kh) * kHD + dv;
+                    uint32_t slot;
+                    if constexpr (IS_SWA) {
+                        if (swa_fast_wrap) {
+                            slot = swa_slot0 + tk;
+                            if (slot >= kv_cap) slot -= kv_cap;
+                        } else {
+                            slot = (p0 + tk) % kv_cap;
+                        }
+                    } else {
+                        slot = p0 + tk;
+                    }
+                    const size_t off = static_cast<size_t>(slot) * kv_slot_stride + kh_off + dv;
                     kv_k4 = *reinterpret_cast<const sycl::uint4*>(kv_k + off);
                     kv_v4 = *reinterpret_cast<const sycl::uint4*>(kv_v + off);
                 }
                 *reinterpret_cast<sycl::uint4*>(&smem_k[static_cast<size_t>(tk) * kStr + dv]) = kv_k4;
                 *reinterpret_cast<sycl::uint4*>(&smem_v[static_cast<size_t>(tk) * kStr + dv]) = kv_v4;
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            if constexpr (IS_SWA) {
+                if (swa_fast_wrap) {
+                    swa_slot0 += kBn;
+                    if (swa_slot0 >= kv_cap) swa_slot0 -= kv_cap;
+                }
+            }
+            sycl::group_barrier(it.get_group());
 
-            if (t_valid) {
-                // Skip completely masked KV blocks (e.g., future tokens beyond pos_q or before start_q)
-                if (p0 <= pos_q && (p0 + chunk) > start_q) {
-                    // 2a. XMX S = Q @ K^T ([8, 128] x [128, 32] -> [8, 32] FP32)
+            if (t_valid && p0 <= pos_q && (p0 + chunk) > start_q) {
+                // 2a. XMX S = Q @ K^T ([8, 128] x [128, 32] -> [8, 32] FP32 in smem_s, ZERO GRF spill!)
 #pragma unroll
-                    for (int nb = 0; nb < 2; ++nb) {
-                        mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, kTm, kTn> cs;
-                        mx::joint_matrix_fill(sg, cs, 0.0f);
+                for (int nb = 0; nb < 2; ++nb) {
+                    mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, kTm, kTn> cs;
+                    mx::joint_matrix_fill(sg, cs, 0.0f);
 #pragma unroll
-                        for (int kk = 0; kk < 8; ++kk) {
-                            mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::b, kTk, kTn, mx::layout::col_major> bk;
-                            mx::joint_matrix_load(sg, bk, smem_k_ptr + static_cast<size_t>(nb * 16) * kStr + static_cast<size_t>(kk) * kTk, kStr);
-                            mx::joint_matrix_mad(sg, cs, qa[kk], bk, cs);
-                        }
-                        mx::joint_matrix_store(sg, cs, smem_s_ptr + static_cast<size_t>(nb * 16), 32u, mx::layout::row_major);
+                    for (int kk = 0; kk < 8; ++kk) {
+                        mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::b, kTk, kTn, mx::layout::col_major> bk;
+                        mx::joint_matrix_load(sg, bk, smem_k_ptr + static_cast<size_t>(nb * 16) * kStr + static_cast<size_t>(kk) * kTk, kStr);
+                        mx::joint_matrix_mad(sg, cs, qa[kk], bk, cs);
                     }
-                    sycl::group_barrier(sg);
+                    mx::joint_matrix_store(sg, cs, smem_s_ptr + static_cast<size_t>(nb * 16), 32u, mx::layout::row_major);
+                }
+                sycl::group_barrier(sg);
 
-                    // 2b. Per-SG Online Softmax ([8, 32] float -> [8, 32] half)
-                    const uint32_t c0 = lane;
-                    const uint32_t c1 = lane + 16u;
-                    const uint32_t ap0 = p0 + c0;
-                    const uint32_t ap1 = p0 + c1;
-                    const bool ok0 = (c0 < chunk) && (ap0 >= start_q) && (ap0 <= pos_q);
-                    const bool ok1 = (c1 < chunk) && (ap1 >= start_q) && (ap1 <= pos_q);
+                // 2b. Per-SG Online Softmax ([8, 32] float -> [8, 32] half)
+                const uint32_t c0 = lane;
+                const uint32_t c1 = lane + 16u;
+                const bool full_valid = (chunk == kBn) && (p0 >= start_q) && (p0 + kBn - 1u <= pos_q);
+                const bool ok0 = full_valid || ((c0 < chunk) && (p0 + c0 >= start_q) && (p0 + c0 <= pos_q));
+                const bool ok1 = full_valid || ((c1 < chunk) && (p0 + c1 >= start_q) && (p0 + c1 <= pos_q));
 
-                    float alpha_row[8];
-                    bool any_rescale = false;
+                float alpha_row[8];
+                bool any_rescale = false;
 #pragma unroll
-                    for (int r = 0; r < 8; ++r) {
-                        const float v0 = ok0 ? (s_local[r * 32 + c0] * kq_log2) : -1e30f;
-                        const float v1 = ok1 ? (s_local[r * 32 + c1] * kq_log2) : -1e30f;
-                        float mb = sycl::fmax(v0, v1);
-                        mb = sycl::fmax(mb, sycl::permute_group_by_xor(sg, mb, 8));
-                        mb = sycl::fmax(mb, sycl::permute_group_by_xor(sg, mb, 4));
-                        mb = sycl::fmax(mb, sycl::permute_group_by_xor(sg, mb, 2));
-                        mb = sycl::fmax(mb, sycl::permute_group_by_xor(sg, mb, 1));
+                for (int r = 0; r < 8; ++r) {
+                    const float v0 = ok0 ? (s_local[r * 32 + c0] * kq_log2) : -1e30f;
+                    const float v1 = ok1 ? (s_local[r * 32 + c1] * kq_log2) : -1e30f;
+                    float mb = sycl::fmax(v0, v1);
+                    mb = sycl::fmax(mb, sycl::permute_group_by_xor(sg, mb, 8));
+                    mb = sycl::fmax(mb, sycl::permute_group_by_xor(sg, mb, 4));
+                    mb = sycl::fmax(mb, sycl::permute_group_by_xor(sg, mb, 2));
+                    mb = sycl::fmax(mb, sycl::permute_group_by_xor(sg, mb, 1));
 
-                        if (mb <= -1e29f) {
-                            alpha_row[r] = 1.0f;
-                            p_local[r * 32 + c0] = static_cast<sycl::half>(0.0f);
-                            p_local[r * 32 + c1] = static_cast<sycl::half>(0.0f);
-                        } else {
-                            const float m_old = m_row[r];
-                            const float m_new = (l_row[r] > 0.0f) ? sycl::fmax(m_old, mb) : mb;
-                            const float a = (l_row[r] > 0.0f)
-                                ? ((m_new == m_old) ? 1.0f : sycl::native::exp2(m_old - m_new))
-                                : 0.0f;
-                            const float p0v = ok0 ? sycl::native::exp2(v0 - m_new) : 0.0f;
-                            const float p1v = ok1 ? sycl::native::exp2(v1 - m_new) : 0.0f;
-                            p_local[r * 32 + c0] = static_cast<sycl::half>(p0v);
-                            p_local[r * 32 + c1] = static_cast<sycl::half>(p1v);
-                            float sp = p0v + p1v;
-                            sp += sycl::permute_group_by_xor(sg, sp, 8);
-                            sp += sycl::permute_group_by_xor(sg, sp, 4);
-                            sp += sycl::permute_group_by_xor(sg, sp, 2);
-                            sp += sycl::permute_group_by_xor(sg, sp, 1);
-                            l_row[r] = sycl::fma(l_row[r], a, sp);
-                            m_row[r] = m_new;
-                            alpha_row[r] = a;
-                            if (a != 1.0f) any_rescale = true;
-                        }
+                    if (!full_valid && mb <= -1e29f) {
+                        alpha_row[r] = 1.0f;
+                        p_local[r * 32 + c0] = static_cast<sycl::half>(0.0f);
+                        p_local[r * 32 + c1] = static_cast<sycl::half>(0.0f);
+                    } else {
+                        const float m_old = m_row[r];
+                        const float m_new = (l_row[r] > 0.0f) ? sycl::fmax(m_old, mb) : mb;
+                        const float a = (l_row[r] > 0.0f)
+                            ? ((m_new == m_old) ? 1.0f : sycl::native::exp2(m_old - m_new))
+                            : 0.0f;
+                        const float p0v = ok0 ? sycl::native::exp2(v0 - m_new) : 0.0f;
+                        const float p1v = ok1 ? sycl::native::exp2(v1 - m_new) : 0.0f;
+                        p_local[r * 32 + c0] = static_cast<sycl::half>(p0v);
+                        p_local[r * 32 + c1] = static_cast<sycl::half>(p1v);
+                        float sp = p0v + p1v;
+                        sp += sycl::permute_group_by_xor(sg, sp, 8);
+                        sp += sycl::permute_group_by_xor(sg, sp, 4);
+                        sp += sycl::permute_group_by_xor(sg, sp, 2);
+                        sp += sycl::permute_group_by_xor(sg, sp, 1);
+                        l_row[r] = sycl::fma(l_row[r], a, sp);
+                        m_row[r] = m_new;
+                        alpha_row[r] = a;
+                        if (a != 1.0f) any_rescale = true;
                     }
-                    if (any_rescale) {
+                }
+                if (any_rescale) {
 #pragma unroll
-                        for (int nt = 0; nt < 8; ++nt) {
-                            ix::joint_matrix_apply(sg, acc[nt], [&](float& x, size_t rr, size_t) {
-                                x *= alpha_row[rr];
-                            });
-                        }
+                    for (int nt = 0; nt < 8; ++nt) {
+                        ix::joint_matrix_apply(sg, acc[nt], [&](float& x, size_t rr, size_t) {
+                            x *= alpha_row[rr];
+                        });
                     }
-                    sycl::group_barrier(sg);
+                }
+                sycl::group_barrier(sg);
 
-                    // 2c. XMX O += P @ V ([8, 32] x [32, 128] -> [8, 128] FP32)
+                // 2c. XMX O += P @ V ([8, 32] x [32, 128] -> [8, 128] FP32)
 #pragma unroll
-                    for (int nb = 0; nb < 2; ++nb) {
-                        mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::a, kTm, kTk, mx::layout::row_major> pa;
-                        mx::joint_matrix_load(sg, pa, smem_p_ptr + static_cast<size_t>(nb * 16), 32u);
+                for (int nb = 0; nb < 2; ++nb) {
+                    mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::a, kTm, kTk, mx::layout::row_major> pa;
+                    mx::joint_matrix_load(sg, pa, smem_p_ptr + static_cast<size_t>(nb * 16), 32u);
 #pragma unroll
-                        for (int nt = 0; nt < 8; ++nt) {
-                            mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::b, kTk, kTn, mx::layout::row_major> bv;
-                            mx::joint_matrix_load(sg, bv, smem_v_ptr + static_cast<size_t>(nb * 16) * kStr + static_cast<size_t>(nt) * kTn, kStr);
-                            mx::joint_matrix_mad(sg, acc[nt], pa, bv, acc[nt]);
-                        }
+                    for (int nt = 0; nt < 8; ++nt) {
+                        mx::joint_matrix<sycl::sub_group, sycl::half, mx::use::b, kTk, kTn, mx::layout::row_major> bv;
+                        mx::joint_matrix_load(sg, bv, smem_v_ptr + static_cast<size_t>(nb * 16) * kStr + static_cast<size_t>(nt) * kTn, kStr);
+                        mx::joint_matrix_mad(sg, acc[nt], pa, bv, acc[nt]);
                     }
                 }
             }
-            it.barrier(sycl::access::fence_space::local_space);
+            if (p0 + kBn < kv_end) sycl::group_barrier(it.get_group());
         }
 
         if (t_valid) {
@@ -1729,9 +1761,23 @@ struct MgGatedAttnMulKernel {
     void operator()(sycl::nd_item<1> it) const {
 #pragma clang fp reciprocal(off)
         const size_t i = it.get_global_id(0);
-        if (i >= n) return;
-        const float s = 1.0f / (1.0f + sycl::exp(-gate[i]));
-        attn_out[i] *= s;
+        const size_t n4 = n >> 2;
+        if (i < n4) {
+            auto* ao4 = reinterpret_cast<sycl::float4*>(attn_out);
+            const auto* g4 = reinterpret_cast<const sycl::float4*>(gate);
+            sycl::float4 a = ao4[i];
+            const sycl::float4 g = g4[i];
+            a.x() *= 1.0f / (1.0f + sycl::exp(-g.x()));
+            a.y() *= 1.0f / (1.0f + sycl::exp(-g.y()));
+            a.z() *= 1.0f / (1.0f + sycl::exp(-g.z()));
+            a.w() *= 1.0f / (1.0f + sycl::exp(-g.w()));
+            ao4[i] = a;
+        } else {
+            const size_t tail = (n4 << 2) + (i - n4);
+            if (tail < n) {
+                attn_out[tail] *= 1.0f / (1.0f + sycl::exp(-gate[tail]));
+            }
+        }
     }
 };
 
@@ -1744,10 +1790,26 @@ struct MgSwiGluKernel {
     void operator()(sycl::nd_item<1> it) const {
 #pragma clang fp reciprocal(off)
         const size_t i = it.get_global_id(0);
-        if (i >= n) return;
-        const float g = gate[i];
-        const float silu = g / (1.0f + sycl::exp(-g));
-        out[i] = silu * up[i];
+        const size_t n4 = n >> 2;
+        if (i < n4) {
+            const auto* g4 = reinterpret_cast<const sycl::float4*>(gate);
+            const auto* u4 = reinterpret_cast<const sycl::float4*>(up);
+            auto* o4 = reinterpret_cast<sycl::float4*>(out);
+            const sycl::float4 g = g4[i];
+            const sycl::float4 u = u4[i];
+            sycl::float4 r;
+            r.x() = (g.x() / (1.0f + sycl::exp(-g.x()))) * u.x();
+            r.y() = (g.y() / (1.0f + sycl::exp(-g.y()))) * u.y();
+            r.z() = (g.z() / (1.0f + sycl::exp(-g.z()))) * u.z();
+            r.w() = (g.w() / (1.0f + sycl::exp(-g.w()))) * u.w();
+            o4[i] = r;
+        } else {
+            const size_t tail = (n4 << 2) + (i - n4);
+            if (tail < n) {
+                const float g = gate[tail];
+                out[tail] = (g / (1.0f + sycl::exp(-g))) * up[tail];
+            }
+        }
     }
 };
 
@@ -2073,19 +2135,23 @@ inline void launch_mg_prefill_attn(sycl::queue& q,
                                    uint32_t window_size, uint32_t kv_cap, bool is_swa, float kq_scale) {
     const uint32_t gqa = n_head / n_kv_head;
     if (head_dim == 128u && gqa <= 16u && mg_attn_device_supports_xmx_cached(q.get_device())) {
-        using Ker = detail_mg_ops::MgPrefillAttnXmxHd128Kernel;
-        const uint32_t t_blocks = (T + Ker::kQt - 1u) / Ker::kQt;
-        const size_t n_wg = static_cast<size_t>(n_kv_head) * t_blocks;
-        q.submit([&](sycl::handler& h) {
-            sycl::local_accessor<sycl::half, 1> smem_k(sycl::range<1>(static_cast<size_t>(Ker::kBn) * Ker::kStr), h);
-            sycl::local_accessor<sycl::half, 1> smem_v(sycl::range<1>(static_cast<size_t>(Ker::kBn) * Ker::kStr), h);
-            sycl::local_accessor<float, 1> smem_s(sycl::range<1>(static_cast<size_t>(Ker::kNSg) * 256u), h);
-            sycl::local_accessor<sycl::half, 1> smem_p(sycl::range<1>(static_cast<size_t>(Ker::kNSg) * 256u), h);
-            h.parallel_for(
-                sycl::nd_range<1>(n_wg * Ker::kWg, Ker::kWg),
-                Ker{Q, kv_k, kv_v, out, pos0, T, n_head, n_kv_head, window_size, kv_cap,
-                    is_swa ? 1 : 0, kq_scale, smem_k, smem_v, smem_s, smem_p});
-        });
+        auto launch_xmx = [&](auto swa_tag) {
+            using Ker = detail_mg_ops::MgPrefillAttnXmxHd128Kernel<decltype(swa_tag)::value>;
+            const uint32_t t_blocks = (T + Ker::kQt - 1u) / Ker::kQt;
+            const size_t n_wg = static_cast<size_t>(n_kv_head) * t_blocks;
+            q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<sycl::half, 1> smem_k(sycl::range<1>(static_cast<size_t>(Ker::kBn) * Ker::kStr), h);
+                sycl::local_accessor<sycl::half, 1> smem_v(sycl::range<1>(static_cast<size_t>(Ker::kBn) * Ker::kStr), h);
+                sycl::local_accessor<float, 1> smem_s(sycl::range<1>(static_cast<size_t>(Ker::kNSg) * 256u), h);
+                sycl::local_accessor<sycl::half, 1> smem_p(sycl::range<1>(static_cast<size_t>(Ker::kNSg) * 256u), h);
+                h.parallel_for(
+                    sycl::nd_range<1>(n_wg * Ker::kWg, Ker::kWg),
+                    Ker{Q, kv_k, kv_v, out, pos0, T, n_head, n_kv_head, window_size, kv_cap,
+                        kq_scale, smem_k, smem_v, smem_s, smem_p});
+            });
+        };
+        if (is_swa) launch_xmx(std::true_type{});
+        else        launch_xmx(std::false_type{});
         return;
     }
     using Ker = detail_mg_ops::MgPrefillAttnKernel;
@@ -2104,7 +2170,8 @@ inline void launch_mg_prefill_attn(sycl::queue& q,
 
 inline void launch_mg_gated_attn_mul(sycl::queue& q, float* attn_out, const float* gate, size_t n) {
     constexpr size_t wg = 256u;
-    const size_t gs = ((n + wg - 1u) / wg) * wg;
+    const size_t work = (n >> 2) + (n & 3u);
+    const size_t gs = ((work + wg - 1u) / wg) * wg;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs, wg), detail_mg_ops::MgGatedAttnMulKernel{attn_out, gate, n});
     });
@@ -2112,7 +2179,8 @@ inline void launch_mg_gated_attn_mul(sycl::queue& q, float* attn_out, const floa
 
 inline void launch_mg_swiglu(sycl::queue& q, const float* gate, const float* up, float* out, size_t n) {
     constexpr size_t wg = 256u;
-    const size_t gs = ((n + wg - 1u) / wg) * wg;
+    const size_t work = (n >> 2) + (n & 3u);
+    const size_t gs = ((work + wg - 1u) / wg) * wg;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs, wg), detail_mg_ops::MgSwiGluKernel{gate, up, out, n});
     });

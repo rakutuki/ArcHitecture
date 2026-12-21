@@ -32,9 +32,12 @@
 
 namespace archi_mg {
 
-inline constexpr uint32_t kMgDFlashMaxVerifyM        = 8u;       // Single fixed M=8 SYCL Graph (1 anchor + max K=7)
-inline constexpr uint32_t kMgDFlashMaxDraftK         = 7u;       // Max draft tokens per cycle (Gear 2)
-inline constexpr uint32_t kMgDFlashGear1DraftK       = 4u;       // Mid draft tokens per cycle (Gear 1, M=5 active)
+inline constexpr uint32_t kMgDFlashVerifyM8          = 8u;       // Gear 1/2 fixed M=8 SYCL Graph (1 anchor + up to K=7)
+inline constexpr uint32_t kMgDFlashMaxVerifyM        = 16u;      // Max fixed M=16 SYCL Graph (1 anchor + max K=15)
+inline constexpr uint32_t kMgDFlashMaxDraftK         = 15u;      // Max draft tokens per cycle (Gear 3)
+inline constexpr uint32_t kMgDFlashGear1DraftK       = 4u;       // Gear 1 draft tokens per cycle (M=5 active in M=8 Graph)
+inline constexpr uint32_t kMgDFlashGear2DraftK       = 7u;       // Gear 2 draft tokens per cycle (M=8 active in M=8 Graph)
+inline constexpr uint32_t kMgDFlashGear3DraftK       = 15u;      // Gear 3 draft tokens per cycle (M=16 active in M=16 Graph)
 inline constexpr uint32_t kMgDFlashDefaultLayers     = 5u;
 inline constexpr uint32_t kMgDFlashDefaultHeads      = 32u;
 inline constexpr uint32_t kMgDFlashDefaultKvHeads    = 8u;
@@ -47,10 +50,11 @@ inline constexpr uint32_t kMgDFlashDefaultSelTopK    = 16u;
 inline constexpr int32_t  kMgDFlashDefaultMaskToken  = 201818;
 
 enum class MgDraftGearMode : uint8_t {
-    Auto = 0, // Dynamic 3-gear EMA controller (Gear 0 / Gear 1 K=4 / Gear 2 K=7)
+    Auto = 0, // Dynamic 4-gear EMA controller (Gear 0 / Gear 1 K=4 / Gear 2 K=7 / Gear 3 K=15)
     Off  = 1, // Force Gear 0 (M=1 single-token Graph, DFlash-2 bypassed)
     K4   = 2, // Force Gear 1 (K=4, M=5 active inside fixed M=8 Graph)
     K7   = 3, // Force Gear 2 (K=7, M=8 full fixed M=8 Graph)
+    K15  = 4, // Force Gear 3 (K=15, M=16 full fixed M=16 Graph)
 };
 
 inline const char* mg_draft_gear_mode_name(MgDraftGearMode m) noexcept {
@@ -58,6 +62,7 @@ inline const char* mg_draft_gear_mode_name(MgDraftGearMode m) noexcept {
         case MgDraftGearMode::Off:  return "off";
         case MgDraftGearMode::K4:   return "k4";
         case MgDraftGearMode::K7:   return "k7";
+        case MgDraftGearMode::K15:  return "k15";
         case MgDraftGearMode::Auto:
         default:                    return "auto";
     }
@@ -68,20 +73,24 @@ inline bool parse_mg_draft_gear_mode(std::string_view s, MgDraftGearMode& out) n
     if (s == "off"  || s == "OFF"  || s == "gear0" || s == "0") { out = MgDraftGearMode::Off; return true; }
     if (s == "k4"   || s == "K4"   || s == "gear1" || s == "4") { out = MgDraftGearMode::K4; return true; }
     if (s == "k7"   || s == "K7"   || s == "gear2" || s == "7") { out = MgDraftGearMode::K7; return true; }
+    if (s == "k15"  || s == "K15"  || s == "gear3" || s == "15") { out = MgDraftGearMode::K15; return true; }
     return false;
 }
 
-/// Dynamic 3-gear speculative decoding controller based on recent accepted-length EMA.
-///   * Gear 0 (K=0, M=1 Graph): EMA < 1.38 (protects Japanese T=1.0 dialogue from < -1.0% regression)
-///                              with periodic probe every 32 single-token steps.
-///   * Gear 1 (K=4, M=5 active): 1.38 <= EMA < 2.25 (reuses fixed M=8 Graph with tail mask).
-///   * Gear 2 (K=7, M=8 active): EMA >= 2.25 (full M=8 verification for coding / tool JSON).
+/// Dynamic 4-gear speculative decoding controller based on recent accepted-length EMA:
+///   * Gear 0 (K=0,  M=1 Graph):  EMA < 1.65 (protects Japanese T=1.0 dialogue from > -1.0% regression)
+///                                with periodic Gear 1 probe every 48 single-token steps.
+///   * Gear 1 (K=4,  M=5 active): reuses fixed M=8 Graph with Straight-Line zero-fill mask.
+///   * Gear 2 (K=7,  M=8 active): full M=8 VNNI XMX Graph (optimal for Python coding p~0.70).
+///   * Gear 3 (K=15, M=16 active): full M=16 VNNI XMX Graph (auto-boosted for ultra-high-accept streaks;
+///                                 enters on EMA >= 6.00 or 3 consecutive 8/8 full accepts, exits on EMA < 5.30).
 struct MgDraftGearStats {
     uint64_t total_cycles = 0u;
     uint64_t spec_cycles = 0u;
     uint64_t gear0_steps = 0u;
     uint64_t gear1_cycles = 0u;
     uint64_t gear2_cycles = 0u;
+    uint64_t gear3_cycles = 0u;
     uint64_t total_drafted = 0u;
     uint64_t total_accepted_drafts = 0u; // accepted draft tokens excluding anchor/bonus
     uint64_t total_emitted_tokens = 0u;  // total tokens emitted (anchor/bonus + accepted drafts)
@@ -105,16 +114,21 @@ struct MgDraftGearStats {
 
 class MgDraftGearController {
 public:
-    static constexpr double   kGear0ExitThreshold  = 1.85; // below -> drop to Gear 0 (protects T=1.0 dialogue from > -1% regression)
-    static constexpr double   kGear2EnterThreshold = 2.60; // >= -> promote to Gear 2 (K=7)
-    static constexpr double   kEmaAlpha            = 0.25; // ~8-cycle exponential window
-    static constexpr uint32_t kProbeInterval       = 48u;  // probe Gear 1 every 48 M=1 steps while in Gear 0
-    static constexpr uint32_t kMinWarmupSpecCycles = 2u;   // observe >=2 spec cycles before dropping to Gear 0
+    static constexpr double   kGear0ExitThreshold      = 1.65; // below -> drop to Gear 0 (protects T=1.0 dialogue)
+    static constexpr double   kGear1DemoteThreshold    = 2.15; // Gear 2 -> Gear 1 hysteresis demotion
+    static constexpr double   kGear2EnterThreshold     = 2.55; // Gear 1 -> Gear 2 promotion
+    static constexpr double   kGear3EnterThreshold     = 6.00; // Gear 2 -> Gear 3 (K=15) promotion (calibrated to B70 M16/M8 cycle ratio ~1.30-1.35)
+    static constexpr double   kGear3ExitThreshold      = 5.30; // Gear 3 -> Gear 2 immediate demotion (preserves peak K=7 speed on Tool JSON & Coding Python)
+    static constexpr uint32_t kGear2FullStreakForGear3 = 3u;   // 3 consecutive 8/8 full accepts -> fast Gear 3 boost
+    static constexpr double   kEmaAlpha                = 0.25; // ~8-cycle exponential window
+    static constexpr uint32_t kProbeInterval           = 48u;  // probe Gear 1 every 48 M=1 steps while in Gear 0
+    static constexpr uint32_t kMinWarmupSpecCycles     = 2u;   // observe >=2 spec cycles before dropping to Gear 0
 
     void reset(MgDraftGearMode mode, uint32_t initial_gear_hint = 2u) noexcept {
         mode_ = mode;
         stats_ = MgDraftGearStats{};
         gear0_cooldown_ = 0u;
+        gear2_full_streak_ = 0u;
         if (mode == MgDraftGearMode::Off) {
             stats_.current_gear = 0u;
             stats_.ema_accept_len = 1.0;
@@ -124,13 +138,17 @@ public:
         } else if (mode == MgDraftGearMode::K7) {
             stats_.current_gear = 2u;
             stats_.ema_accept_len = 3.0;
+        } else if (mode == MgDraftGearMode::K15) {
+            stats_.current_gear = 3u;
+            stats_.ema_accept_len = 5.0;
         } else {
-            stats_.current_gear = (initial_gear_hint <= 2u) ? initial_gear_hint : 2u;
-            stats_.ema_accept_len = (stats_.current_gear == 2u) ? 2.5 : ((stats_.current_gear == 1u) ? 1.8 : 1.0);
+            stats_.current_gear = (initial_gear_hint <= 3u) ? initial_gear_hint : 2u;
+            stats_.ema_accept_len = (stats_.current_gear == 3u) ? 4.5
+                : ((stats_.current_gear == 2u) ? 2.5 : ((stats_.current_gear == 1u) ? 1.8 : 1.0));
         }
     }
 
-    /// Selects the draft token count K in {0, 4, 7} for the next generation step.
+    /// Selects the draft token count K in {0, 4, 7, 15} for the next generation step.
     /// `remaining_budget` is the remaining tokens to generate; `active_parallel_reqs` > 1 forces Gear 0.
     uint32_t select_k(uint32_t remaining_budget, uint32_t active_parallel_reqs = 1u) noexcept {
         if (remaining_budget <= 1u || mode_ == MgDraftGearMode::Off || active_parallel_reqs > 1u) {
@@ -143,13 +161,16 @@ public:
         }
         if (mode_ == MgDraftGearMode::K7) {
             stats_.current_gear = 2u;
-            return (std::min)(kMgDFlashMaxDraftK, remaining_budget - 1u);
+            return (std::min)(kMgDFlashGear2DraftK, remaining_budget - 1u);
+        }
+        if (mode_ == MgDraftGearMode::K15) {
+            stats_.current_gear = 3u;
+            return (std::min)(kMgDFlashGear3DraftK, remaining_budget - 1u);
         }
 
-        // Auto 3-gear mode
+        // Auto 4-gear mode
         if (stats_.current_gear == 0u) {
             if (gear0_cooldown_ >= kProbeInterval) {
-                // Periodic probe at Gear 1 (K=4) after kProbeInterval Gear 0 steps
                 gear0_cooldown_ = 0u;
                 stats_.current_gear = 1u;
                 return (std::min)(kMgDFlashGear1DraftK, remaining_budget - 1u);
@@ -159,21 +180,26 @@ public:
         if (stats_.current_gear == 1u) {
             return (std::min)(kMgDFlashGear1DraftK, remaining_budget - 1u);
         }
-        return (std::min)(kMgDFlashMaxDraftK, remaining_budget - 1u);
+        if (stats_.current_gear == 2u) {
+            return (std::min)(kMgDFlashGear2DraftK, remaining_budget - 1u);
+        }
+        return (std::min)(kMgDFlashGear3DraftK, remaining_budget - 1u);
     }
 
-    /// Records the outcome of one cycle: `k_drafted` in {0..7}, `n_emitted` in {1..k_drafted+1}.
+    /// Records the outcome of one cycle: `k_drafted` in {0..15}, `n_emitted` in {1..k_drafted+1}.
     void observe(uint32_t k_drafted, uint32_t n_emitted) noexcept {
         ++stats_.total_cycles;
         stats_.total_emitted_tokens += n_emitted;
         if (k_drafted == 0u) {
             ++stats_.gear0_steps;
             ++gear0_cooldown_;
+            gear2_full_streak_ = 0u;
             return;
         }
         ++stats_.spec_cycles;
         if (k_drafted <= kMgDFlashGear1DraftK) ++stats_.gear1_cycles;
-        else ++stats_.gear2_cycles;
+        else if (k_drafted <= kMgDFlashGear2DraftK) ++stats_.gear2_cycles;
+        else ++stats_.gear3_cycles;
 
         stats_.total_drafted += k_drafted;
         const uint32_t acc_drafts = (n_emitted > 0u) ? (n_emitted - 1u) : 0u;
@@ -186,14 +212,36 @@ public:
             stats_.ema_accept_len = kEmaAlpha * obs + (1.0 - kEmaAlpha) * stats_.ema_accept_len;
         }
 
+        if (k_drafted == kMgDFlashGear2DraftK && n_emitted == kMgDFlashGear2DraftK + 1u) {
+            ++gear2_full_streak_;
+        } else {
+            gear2_full_streak_ = 0u;
+        }
+
         if (mode_ == MgDraftGearMode::Auto) {
             if (stats_.spec_cycles >= kMinWarmupSpecCycles && stats_.ema_accept_len < kGear0ExitThreshold) {
                 stats_.current_gear = 0u;
                 gear0_cooldown_ = 0u;
-            } else if (stats_.ema_accept_len >= kGear2EnterThreshold) {
-                stats_.current_gear = 2u;
+                gear2_full_streak_ = 0u;
+            } else if (stats_.current_gear == 3u) {
+                if (stats_.ema_accept_len < kGear3ExitThreshold) {
+                    stats_.current_gear = (stats_.ema_accept_len < kGear1DemoteThreshold) ? 1u : 2u;
+                }
+            } else if (stats_.current_gear == 2u) {
+                if (stats_.ema_accept_len >= kGear3EnterThreshold || gear2_full_streak_ >= kGear2FullStreakForGear3) {
+                    stats_.current_gear = 3u;
+                    gear2_full_streak_ = 0u;
+                } else if (stats_.ema_accept_len < kGear1DemoteThreshold) {
+                    stats_.current_gear = 1u;
+                }
             } else {
-                stats_.current_gear = 1u;
+                if (stats_.ema_accept_len >= kGear3EnterThreshold) {
+                    stats_.current_gear = 3u;
+                } else if (stats_.ema_accept_len >= kGear2EnterThreshold) {
+                    stats_.current_gear = 2u;
+                } else {
+                    stats_.current_gear = 1u;
+                }
             }
         }
     }
@@ -211,6 +259,7 @@ private:
     MgDraftGearMode mode_ = MgDraftGearMode::Auto;
     MgDraftGearStats stats_{};
     uint32_t gear0_cooldown_ = 0u;
+    uint32_t gear2_full_streak_ = 0u;
 };
 
 struct MgDFlashConfig {
