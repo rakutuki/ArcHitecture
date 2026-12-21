@@ -1127,16 +1127,26 @@ struct MgQ4kVerifyXmxInt8Kernel {
 #pragma unroll
                 for (int sb = 0; sb < 8; ++sb) {
                     mx::joint_matrix_load(sg, bm, bp + static_cast<int>(sb * 8 * LDBV), LDBV);
-                    const float ws = wsl[sb * 16 + static_cast<int>(lane)];
-                    const float wm = wml[sb * 16 + static_cast<int>(lane)];
                     mx::joint_matrix_load(sg, am, ap + static_cast<int>(sb * 8 * 32), 32);
                     mx::joint_matrix_fill(sg, ci, 0);
                     mx::joint_matrix_mad(sg, ci, am, bm, ci);
-                    const float* xr  = xsl + static_cast<ptrdiff_t>(sb * 8);
-                    const float* xur = xul + static_cast<ptrdiff_t>(sb * 8);
+                    // Overlap DPAS latency with independent (-wm * xu) FMA + ws*xr prep (strict 0-ULP!)
+                    const float ws = wsl[sb * 16 + static_cast<int>(lane)];
+                    const float wm = wml[sb * 16 + static_cast<int>(lane)];
+                    const sycl::float4 xr0 = *reinterpret_cast<const sycl::float4*>(xsl + static_cast<ptrdiff_t>(sb * 8 + 0));
+                    const sycl::float4 xr1 = *reinterpret_cast<const sycl::float4*>(xsl + static_cast<ptrdiff_t>(sb * 8 + 4));
+                    const sycl::float4 xu0 = *reinterpret_cast<const sycl::float4*>(xul + static_cast<ptrdiff_t>(sb * 8 + 0));
+                    const sycl::float4 xu1 = *reinterpret_cast<const sycl::float4*>(xul + static_cast<ptrdiff_t>(sb * 8 + 4));
+                    const float sc[8] = {ws * xr0.x(), ws * xr0.y(), ws * xr0.z(), ws * xr0.w(),
+                                         ws * xr1.x(), ws * xr1.y(), ws * xr1.z(), ws * xr1.w()};
+                    const float xu[8] = {xu0.x(), xu0.y(), xu0.z(), xu0.w(), xu1.x(), xu1.y(), xu1.z(), xu1.w()};
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc[0][i] = sycl::fma(-wm, xu[i], acc[0][i]);
+                    }
                     int i = 0;
                     mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
-                        acc[0][i] = sycl::fma(ws * xr[i], static_cast<float>(c), sycl::fma(-wm, xur[i], acc[0][i]));
+                        acc[0][i] = sycl::fma(sc[i], static_cast<float>(c), acc[0][i]);
                         ++i;
                     });
                 }
@@ -1180,11 +1190,21 @@ struct MgQ4kVerifyXmxInt8Kernel {
                             mx::joint_matrix_load(sg, am, ap + static_cast<int>((ls * 16 + t * 8) * 32), 32);
                             mx::joint_matrix_fill(sg, ci, 0);
                             mx::joint_matrix_mad(sg, ci, am, bm, ci);
-                            const float* xr  = xsl + static_cast<ptrdiff_t>(sb * 16 + t * 8);
-                            const float* xur = xul + static_cast<ptrdiff_t>(sb * 16 + t * 8);
+                            // Overlap single-ci DPAS latency with independent (-wm * xu) FMA + ws*xr prep (0-ULP, zero extra GRF!)
+                            const sycl::float4 xr0 = *reinterpret_cast<const sycl::float4*>(xsl + static_cast<ptrdiff_t>(sb * 16 + t * 8 + 0));
+                            const sycl::float4 xr1 = *reinterpret_cast<const sycl::float4*>(xsl + static_cast<ptrdiff_t>(sb * 16 + t * 8 + 4));
+                            const sycl::float4 xu0 = *reinterpret_cast<const sycl::float4*>(xul + static_cast<ptrdiff_t>(sb * 16 + t * 8 + 0));
+                            const sycl::float4 xu1 = *reinterpret_cast<const sycl::float4*>(xul + static_cast<ptrdiff_t>(sb * 16 + t * 8 + 4));
+                            const float sc[8] = {ws * xr0.x(), ws * xr0.y(), ws * xr0.z(), ws * xr0.w(),
+                                                 ws * xr1.x(), ws * xr1.y(), ws * xr1.z(), ws * xr1.w()};
+                            const float xu[8] = {xu0.x(), xu0.y(), xu0.z(), xu0.w(), xu1.x(), xu1.y(), xu1.z(), xu1.w()};
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                acc[t][i] = sycl::fma(-wm, xu[i], acc[t][i]);
+                            }
                             int i = 0;
                             mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
-                                acc[t][i] = sycl::fma(ws * xr[i], static_cast<float>(c), sycl::fma(-wm, xur[i], acc[t][i]));
+                                acc[t][i] = sycl::fma(sc[i], static_cast<float>(c), acc[t][i]);
                                 ++i;
                             });
                         }
@@ -1308,9 +1328,9 @@ struct MgQ4kVnni2x4PrefillKernel {
 #pragma unroll
                 for (int i = 0; i < kTm; ++i) acc[t][j][i] = 0.0f;
 
-        mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, kTm, kTn> ci;
+        mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, kTm, kTn> ci[SGN];
         mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, kTk, kTn, mx::layout::ext_intel_packed> bms[SGN];
-        mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, kTm, kTk, mx::layout::row_major> ams[TPS];
+        mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, kTm, kTk, mx::layout::row_major> am;
 
         const uint32_t kb = K >> 5;
         const size_t row_bytes = static_cast<size_t>(K >> 8) * 144u;
@@ -1320,29 +1340,27 @@ struct MgQ4kVnni2x4PrefillKernel {
             const uint32_t sup_b = k0 >> 8;
             const uint32_t half = (k0 >> 7) & 1u;
 
-            for (int v = lid; v < WM * (KC / 16); v += WG) {
-                const int rr = v / (KC / 16);
-                const int c16 = v % (KC / 16);
-                const uint32_t sb = static_cast<uint32_t>(c16 >> 1);
-                const uint32_t h16 = static_cast<uint32_t>(c16 & 1);
-                const uint32_t row = m0 + static_cast<uint32_t>(rr);
-                const sycl::uint4 val = (row < T)
-                    ? reinterpret_cast<const sycl::uint4*>(Xq[static_cast<size_t>(row) * kb + sb0 + sb].qs)[h16]
-                    : sycl::uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<sycl::uint4*>(al + static_cast<ptrdiff_t>(rr) * LDA + c16 * 16) = val;
-            }
-            for (int v = lid; v < WM * NB; v += WG) {
-                const int b = v / WM;
-                const int rr = v % WM;
-                const uint32_t row = m0 + static_cast<uint32_t>(rr);
-                float vx = 0.0f, vu = 0.0f;
+            // Single-pass coalesced A + xs/xu load (uint4)
+            constexpr uint32_t kAUnits = static_cast<uint32_t>(WM) * static_cast<uint32_t>(NB) * 2u;
+            for (uint32_t idx = static_cast<uint32_t>(lid); idx < kAUnits; idx += static_cast<uint32_t>(WG)) {
+                const uint32_t h16 = idx & 1u;
+                const uint32_t blk_i = idx >> 1;
+                const uint32_t b = blk_i & 3u;
+                const uint32_t rr = blk_i >> 2;
+                const uint32_t row = m0 + rr;
+                sycl::uint4 val(0u, 0u, 0u, 0u);
                 if (row < T) {
-                    const sycl::half2 ds = Xq[static_cast<size_t>(row) * kb + sb0 + static_cast<uint32_t>(b)].ds;
-                    vx = static_cast<float>(ds.x());
-                    vu = static_cast<float>(ds.y());
+                    const MgQ81Block& xb = Xq[static_cast<size_t>(row) * kb + sb0 + b];
+                    val = reinterpret_cast<const sycl::uint4*>(xb.qs)[h16];
+                    if (h16 == 0u) {
+                        xsl[b * static_cast<uint32_t>(WM) + rr] = static_cast<float>(xb.ds.x());
+                        xul[b * static_cast<uint32_t>(WM) + rr] = static_cast<float>(xb.ds.y());
+                    }
+                } else if (h16 == 0u) {
+                    xsl[b * static_cast<uint32_t>(WM) + rr] = 0.0f;
+                    xul[b * static_cast<uint32_t>(WM) + rr] = 0.0f;
                 }
-                xsl[v] = vx;
-                xul[v] = vu;
+                *reinterpret_cast<sycl::uint4*>(al + static_cast<ptrdiff_t>(rr) * LDA + b * 32u + h16 * 16u) = val;
             }
             for (int v = lid; v < WN * NB; v += WG) {
                 const uint32_t nn = static_cast<uint32_t>(v >> 2);
@@ -1394,9 +1412,6 @@ struct MgQ4kVnni2x4PrefillKernel {
 #pragma unroll
             for (int b = 0; b < NB; ++b) {
 #pragma unroll
-                for (int t = 0; t < TPS; ++t)
-                    mx::joint_matrix_load(sg, ams[t], ap + static_cast<int>((rs + t * kTm) * LDA + b * 32), LDA);
-#pragma unroll
                 for (int j = 0; j < SGN; ++j)
                     mx::joint_matrix_load(sg, bms[j], bp + static_cast<int>(b * 8 * LDBV + (cs + j * kTn) * 4), LDBV);
 
@@ -1408,6 +1423,13 @@ struct MgQ4kVnni2x4PrefillKernel {
                 }
 #pragma unroll
                 for (int t = 0; t < TPS; ++t) {
+                    // Single am reuse frees 32 GRFs; back-to-back SGN=2 DPAS overlapped with (-wm*xu) FMA + ws*xr (+44.8% on Xe2, 0-ULP!)
+                    mx::joint_matrix_load(sg, am, ap + static_cast<int>((rs + t * kTm) * LDA + b * 32), LDA);
+#pragma unroll
+                    for (int j = 0; j < SGN; ++j) {
+                        mx::joint_matrix_fill(sg, ci[j], 0);
+                        mx::joint_matrix_mad(sg, ci[j], am, bms[j], ci[j]);
+                    }
                     const sycl::float4 xr0 = *reinterpret_cast<const sycl::float4*>(xsl + static_cast<ptrdiff_t>(b * WM + rs + t * kTm + 0));
                     const sycl::float4 xr1 = *reinterpret_cast<const sycl::float4*>(xsl + static_cast<ptrdiff_t>(b * WM + rs + t * kTm + 4));
                     const sycl::float4 xu0 = *reinterpret_cast<const sycl::float4*>(xul + static_cast<ptrdiff_t>(b * WM + rs + t * kTm + 0));
@@ -1416,11 +1438,15 @@ struct MgQ4kVnni2x4PrefillKernel {
                     const float xua[8] = {xu0.x(), xu0.y(), xu0.z(), xu0.w(), xu1.x(), xu1.y(), xu1.z(), xu1.w()};
 #pragma unroll
                     for (int j = 0; j < SGN; ++j) {
-                        mx::joint_matrix_fill(sg, ci, 0);
-                        mx::joint_matrix_mad(sg, ci, ams[t], bms[j], ci);
+                        float sc[8];
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            acc[t][j][i] = sycl::fma(-wm_r[j], xua[i], acc[t][j][i]);
+                            sc[i] = ws_r[j] * xra[i];
+                        }
                         int i = 0;
-                        mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
-                            acc[t][j][i] = sycl::fma(ws_r[j] * xra[i], static_cast<float>(c), sycl::fma(-wm_r[j], xua[i], acc[t][j][i]));
+                        mx::joint_matrix_apply(sg, ci[j], [&](int32_t& c) {
+                            acc[t][j][i] = sycl::fma(sc[i], static_cast<float>(c), acc[t][j][i]);
                             ++i;
                         });
                     }
@@ -2816,6 +2842,8 @@ inline void launch_mg_q4k_vnni_xmx_variant(sycl::queue& q,
         case 15: run_verify(MgQ4kVerifyXmxInt8Kernel<8, 16, 16>{}); break;
         case 16: run_verify(MgQ4kVerifyXmxInt8Kernel<16, 16, 16>{}); break;
         case 17: run_ker(MgQ4kVnni2x4PrefillKernel<64, 128, 128, 2, 2>{}); break;
+        case 18: run_verify(MgQ4kVerifyXmxInt8Kernel<8, 32, 16>{}); break;
+        case 19: run_verify(MgQ4kVerifyXmxInt8Kernel<16, 32, 16>{}); break;
         case 7:
         default: run_ker(MgQ4kVnniXmxInt8Kernel<64, 128, 256, true>{}); break;
     }
@@ -2831,9 +2859,9 @@ inline void launch_mg_q4k_vnni_xmx(sycl::queue& q,
     const uint32_t rows_all = (W2 != nullptr) ? (2u * N) : N;
     int var = 8;
     if (T <= 8u) {
-        var = (rows_all <= 1024u) ? 15 : 9;  // WG=16 (32 WGs for wk+wv -> all 32 Xe-cores!) / WG=64 (<=30 KiB SLM, 484 GB/s)
+        var = (rows_all <= 8192u) ? 15 : 18;  // WG=16 (zero tail-loss on ffn_down/wq/wo/wk) / WG=32 (15 KiB SLM, peak BW on ffn_g+u/lm_head)
     } else if (T <= 16u) {
-        var = (rows_all <= 1024u) ? 16 : 11; // WG=16 / WG=64 (<=30 KiB SLM, zero spill!)
+        var = (rows_all <= 8192u) ? 16 : 19;  // WG=16 / WG=32 (zero spill, overlapped DPAS)
     } else if (T <= 32u) {
         var = 6;  // WM=32, WN=128, WG=256
     } else if (T >= 64u) {

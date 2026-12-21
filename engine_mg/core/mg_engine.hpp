@@ -1332,7 +1332,7 @@ public:
                       est_m16_attn, m16_lm_full);
         s += buf;
 
-        // Also benchmark real 52-layer forward_verify_m8 (Graph ON vs Graph OFF) for M=8 and M=16!
+        // Also benchmark real 52-layer forward_verify_m8 (Graph ON vs Graph OFF) AND 5-way 52-layer isolation!
         {
             std::vector<int32_t> t8(8, 100), t16(16, 100), am_out;
             auto set_pos150 = [&] { kv_.reset(); kv_.advance(150u); };
@@ -1340,14 +1340,60 @@ public:
             forward_verify_m8(t8, am_out, nullptr, v_err, false); // record M=8 graph
             double v8_gr = bench_ms(3, [&] { set_pos150(); forward_verify_m8(t8, am_out, nullptr, v_err, false); });
             double v8_ng = bench_ms(3, [&] { set_pos150(); forward_verify_m8(t8, am_out, nullptr, v_err, true); });
+            // 52-layer real-weights isolation (pinpoints any gap between Est and Real 52-layer!)
+            double v8_52mm = bench_ms(3, [&] {
+                for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
+                    const auto& DL = dev_layers_[il];
+                    kernels::launch_mg_q4k_vnni_xmx(*q_, DL.wq.ptr, DL.wgate.ptr, d_x_q81_, d_q_, d_gate_, 8u, QD, D, false, nullptr);
+                    kernels::launch_mg_q4k_vnni_xmx(*q_, DL.wk.ptr, DL.wv.ptr, d_x_q81_, d_k_, d_v_, 8u, KVD, D, false, nullptr);
+                    kernels::launch_mg_q4k_vnni_xmx(*q_, DL.wo.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, QD, false, nullptr);
+                    kernels::launch_mg_q4k_vnni_xmx(*q_, DL.ffn_gate.ptr, DL.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 8u, FF, D, false, nullptr);
+                    kernels::launch_mg_q4k_vnni_xmx(*q_, DL.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, FF, false, nullptr);
+                }
+            });
+            double v8_52nonmm = bench_ms(3, [&] {
+                for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
+                    const auto& DL = dev_layers_[il];
+                    const auto& KVB = kv_.layer(il);
+                    kernels::launch_mg_rmsnorm(*q_, d_x_, DL.attn_norm, d_norm_, 8u, D, hp.rms_norm_eps);
+                    kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, 8u, D, nullptr);
+                    kernels::launch_mg_qk_norm_rope_kv_write(*q_, d_q_, d_k_, d_v_, DL.attn_q_norm, DL.attn_k_norm,
+                        KVB.d_k, KVB.d_v, nullptr, 150u, 8u, hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
+                        KVB.capacity_slots, KVB.is_swa, hp.layer_has_rope(il), hp.rms_norm_eps, hp.rope_theta, nullptr, false);
+                    const uint32_t n_splits = KVB.is_swa ? 32u : kAttnMaxSplits;
+                    kernels::launch_mg_verify_attn_batch(*q_, d_q_, KVB.d_k, KVB.d_v, d_attn_out_, nullptr, nullptr, 150u, 8u,
+                        hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim, KVB.window_size, KVB.capacity_slots,
+                        KVB.is_swa, hp.attn_kq_scale(), d_attn_split_m8_m_, d_attn_split_m8_l_, d_attn_split_m8_o_, n_splits);
+                    kernels::launch_mg_gated_attn_mul(*q_, d_attn_out_, d_gate_, static_cast<size_t>(8u) * QD);
+                    kernels::launch_mg_quantize_q81_batch(*q_, d_attn_out_, d_x_q81_, 8u, QD, nullptr);
+                    kernels::launch_mg_post_rmsnorm_cvec_residual_add(*q_, d_proj_, DL.post_attention_norm, d_x_, cvec_dev_.device_ctrl(), 8u, D, il, false, hp.post_norm_eps);
+                    kernels::launch_mg_rmsnorm(*q_, d_x_, DL.ffn_norm, d_norm_, 8u, D, hp.rms_norm_eps);
+                    kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, 8u, D, nullptr);
+                    kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, static_cast<size_t>(8u) * FF);
+                    kernels::launch_mg_quantize_q81_batch(*q_, d_ffn_h_, d_x_q81_, 8u, FF, nullptr);
+                    kernels::launch_mg_post_rmsnorm_cvec_residual_add(*q_, d_proj_, DL.post_ffw_norm, d_x_, cvec_dev_.device_ctrl(), 8u, D, il, true, hp.post_norm_eps);
+                }
+            });
+            double v8_outhead = bench_ms(3, [&] { enqueue_output_head_m8(d_x_, 8u, nullptr); });
             set_pos150();
             forward_verify_m8(t16, am_out, nullptr, v_err, false); // record M=16 graph
             double v16_gr = bench_ms(3, [&] { set_pos150(); forward_verify_m8(t16, am_out, nullptr, v_err, false); });
             double v16_ng = bench_ms(3, [&] { set_pos150(); forward_verify_m8(t16, am_out, nullptr, v_err, true); });
+            double v16_52mm = bench_ms(3, [&] {
+                for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
+                    const auto& DL = dev_layers_[il];
+                    kernels::launch_mg_q4k_vnni_xmx(*q_, DL.wq.ptr, DL.wgate.ptr, d_x_q81_, d_q_, d_gate_, 16u, QD, D, false, nullptr);
+                    kernels::launch_mg_q4k_vnni_xmx(*q_, DL.wk.ptr, DL.wv.ptr, d_x_q81_, d_k_, d_v_, 16u, KVD, D, false, nullptr);
+                    kernels::launch_mg_q4k_vnni_xmx(*q_, DL.wo.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 16u, D, QD, false, nullptr);
+                    kernels::launch_mg_q4k_vnni_xmx(*q_, DL.ffn_gate.ptr, DL.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 16u, FF, D, false, nullptr);
+                    kernels::launch_mg_q4k_vnni_xmx(*q_, DL.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 16u, D, FF, false, nullptr);
+                }
+            });
             kv_.reset();
             std::snprintf(buf, sizeof(buf),
-                          "  >> Real 52-layer forward_verify_m8@pos150: M=8 Graph=%.2f ms / NoGraph=%.2f ms | M=16 Graph=%.2f ms / NoGraph=%.2f ms\n",
-                          v8_gr, v8_ng, v16_gr, v16_ng);
+                          "  >> Real 52-layer forward_verify_m8@pos150: M=8 Graph=%.2f ms / NoGraph=%.2f ms | M=16 Graph=%.2f ms / NoGraph=%.2f ms\n"
+                          "  >> 52L Isolation: M=8 52L_MM=%.2f ms + 52L_nonMM=%.2f ms + OutHead=%.2f ms (sum=%.2f ms) | M=16 52L_MM=%.2f ms\n",
+                          v8_gr, v8_ng, v16_gr, v16_ng, v8_52mm, v8_52nonmm, v8_outhead, v8_52mm + v8_52nonmm + v8_outhead, v16_52mm);
             s += buf;
         }
 

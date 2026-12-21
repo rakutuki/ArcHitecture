@@ -117,8 +117,8 @@ public:
     static constexpr double   kGear0ExitThreshold      = 1.65; // below -> drop to Gear 0 (protects T=1.0 dialogue)
     static constexpr double   kGear1DemoteThreshold    = 2.15; // Gear 2 -> Gear 1 hysteresis demotion
     static constexpr double   kGear2EnterThreshold     = 2.55; // Gear 1 -> Gear 2 promotion
-    static constexpr double   kGear3EnterThreshold     = 4.10; // Gear 2 -> Gear 3 (K=15) promotion
-    static constexpr double   kGear3ExitThreshold      = 3.85; // Gear 3 -> Gear 2 immediate demotion
+    static constexpr double   kGear3EnterThreshold     = 5.20; // Gear 2 -> Gear 3 (K=15) promotion (calibrated to B70 M16/M8 cycle ratio)
+    static constexpr double   kGear3ExitThreshold      = 4.60; // Gear 3 -> Gear 2 immediate demotion (prevents Coding Python inversion)
     static constexpr uint32_t kGear2FullStreakForGear3 = 2u;   // 2 consecutive 8/8 full accepts -> fast Gear 3 boost
     static constexpr double   kEmaAlpha                = 0.25; // ~8-cycle exponential window
     static constexpr uint32_t kProbeInterval           = 48u;  // probe Gear 1 every 48 M=1 steps while in Gear 0

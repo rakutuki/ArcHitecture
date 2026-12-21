@@ -569,9 +569,9 @@ int main() {
         gc.observe(7u, 8u);
         CHECK(gc.stats().current_gear == 3u, "2 consecutive 8/8 full accepts promote Gear 2 -> Gear 3");
         CHECK(gc.select_k(64u, 1u) == 15u, "Promoted Gear 3 selects K=15");
-        // Drop acceptance to ~3.0 -> EMA falls below 3.85 and immediately demotes Gear 3 -> Gear 2
+        // Drop acceptance to ~3.0 -> EMA falls below 4.60 and immediately demotes Gear 3 -> Gear 2
         for (int i = 0; i < 6; ++i) gc.observe(15u, 3u);
-        CHECK(gc.stats().current_gear == 2u, "EMA < 3.85 immediately demotes Gear 3 -> Gear 2");
+        CHECK(gc.stats().current_gear == 2u, "EMA < 4.60 immediately demotes Gear 3 -> Gear 2");
         CHECK(gc.stats().gear3_cycles == 6u, "gear3_cycles tracked accurately");
         std::fprintf(stderr, "[mg-dflash-test] [PASS] Dynamic 4-gear EMA controller verified\n");
     }
