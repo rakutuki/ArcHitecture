@@ -716,20 +716,27 @@ int main() {
             gc.observe(0u, 1u);
         }
         CHECK(gc.select_k(64u, 1u) == 4u, "Post-cooldown step triggers Gear 1 (K=4) probe");
-        // Moderate acceptance (~3.0) promotes to Gear 2 (K=7) without falsely jumping to Gear 3
+        // Moderate acceptance (~3.0-3.5, Coding Python regime) promotes to Gear 2 (K=7) without falsely jumping to Gear 3
         for (int i = 0; i < 6; ++i) gc.observe(4u, 3u);
         CHECK(gc.stats().current_gear == 2u, "Moderate acceptance (~3.0) promotes to Gear 2 (not Gear 3)");
         CHECK(gc.select_k(64u, 1u) == 7u, "Gear 2 selects K=7");
-        // 3 consecutive 8/8 full accepts immediately boost Gear 2 -> Gear 3 (K=15)
+        for (int i = 0; i < 6; ++i) gc.observe(7u, (i % 2 == 0) ? 3u : 4u);
+        CHECK(gc.stats().current_gear == 2u, "Coding Python regime (~3.5) stays in Gear 2 without false Gear 3 promotion");
+        // 2 consecutive 8/8 full accepts immediately boost Gear 2 -> Gear 3 (K=15)
         gc.observe(7u, 8u);
         gc.observe(7u, 8u);
-        gc.observe(7u, 8u);
-        CHECK(gc.stats().current_gear == 3u, "3 consecutive 8/8 full accepts promote Gear 2 -> Gear 3");
+        CHECK(gc.stats().current_gear == 3u, "2 consecutive 8/8 full accepts promote Gear 2 -> Gear 3");
         CHECK(gc.select_k(64u, 1u) == 15u, "Promoted Gear 3 selects K=15");
-        // Drop acceptance to ~3.0 -> EMA falls below 5.30 and immediately demotes Gear 3 -> Gear 2
+        // Stay in Gear 3 while acceptance remains above Gear-3 break-even (~5.0-5.3 Tool JSON regime)
+        for (int i = 0; i < 4; ++i) gc.observe(15u, 5u);
+        CHECK(gc.stats().current_gear == 3u, "Tool JSON regime (~5.0-5.3) stays in Gear 3");
+        // Drop acceptance to ~3.0 -> EMA falls below 4.45 and demotes Gear 3 -> Gear 2
         for (int i = 0; i < 6; ++i) gc.observe(15u, 3u);
-        CHECK(gc.stats().current_gear == 2u, "EMA < 5.30 immediately demotes Gear 3 -> Gear 2");
-        CHECK(gc.stats().gear3_cycles == 6u, "gear3_cycles tracked accurately");
+        CHECK(gc.stats().current_gear == 2u, "EMA < 4.45 immediately demotes Gear 3 -> Gear 2");
+        CHECK(gc.stats().gear3_cycles == 10u, "gear3_cycles tracked accurately");
+        // Pure EMA >= 4.50 promotion without 8/8 full streak (e.g. steady 6 tokens/cycle)
+        for (int i = 0; i < 8; ++i) gc.observe(7u, 6u);
+        CHECK(gc.stats().current_gear == 3u, "EMA >= 4.50 promotes Gear 2 -> Gear 3 without full streak");
         std::fprintf(stderr, "[mg-dflash-test] [PASS] Dynamic 4-gear EMA controller verified\n");
     }
 
