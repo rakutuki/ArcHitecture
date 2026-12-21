@@ -254,11 +254,23 @@ struct MgPostRmsNormCvecResidualAddKernel {
         const float* bt = branch + static_cast<size_t>(t) * D;
         float* rt = residual + static_cast<size_t>(t) * D;
 
-        // 1. Sandwich Post-RMSNorm inverse RMS (exact MG-1 instruction sequence)
+        // 1. Sandwich Post-RMSNorm inverse RMS (float4 vectorized when D % 4 == 0)
         float sq = 0.0f;
-        for (uint32_t d = lid; d < D; d += lsz) {
-            const float v = bt[d];
-            sq = sycl::fma(v, v, sq);
+        if ((D & 3u) == 0u) {
+            const uint32_t d4 = D >> 2;
+            const auto* bt4 = reinterpret_cast<const sycl::float4*>(bt);
+            for (uint32_t i = lid; i < d4; i += lsz) {
+                const sycl::float4 v = bt4[i];
+                sq = sycl::fma(v.x(), v.x(), sq);
+                sq = sycl::fma(v.y(), v.y(), sq);
+                sq = sycl::fma(v.z(), v.z(), sq);
+                sq = sycl::fma(v.w(), v.w(), sq);
+            }
+        } else {
+            for (uint32_t d = lid; d < D; d += lsz) {
+                const float v = bt[d];
+                sq = sycl::fma(v, v, sq);
+            }
         }
         sq = sycl::reduce_over_group(sg, sq, sycl::plus<float>());
         if (lane == 0u) smem[sg_id] = sq;
@@ -281,8 +293,24 @@ struct MgPostRmsNormCvecResidualAddKernel {
                                layer_idx >= ctrl->first_layer && layer_idx <= ctrl->last_layer &&
                                layer_idx < cvec::kMaxLayers);
         if (!in_range) {
-            for (uint32_t d = lid; d < D; d += lsz) {
-                rt[d] = sycl::fma(bt[d] * inv, w_post[d], rt[d]);
+            if ((D & 3u) == 0u) {
+                const uint32_t d4 = D >> 2;
+                const auto* bt4 = reinterpret_cast<const sycl::float4*>(bt);
+                const auto* wp4 = reinterpret_cast<const sycl::float4*>(w_post);
+                auto* rt4 = reinterpret_cast<sycl::float4*>(rt);
+                for (uint32_t i = lid; i < d4; i += lsz) {
+                    const sycl::float4 bv = bt4[i];
+                    const sycl::float4 wv = wp4[i];
+                    const sycl::float4 rv = rt4[i];
+                    rt4[i] = sycl::float4(sycl::fma(bv.x() * inv, wv.x(), rv.x()),
+                                          sycl::fma(bv.y() * inv, wv.y(), rv.y()),
+                                          sycl::fma(bv.z() * inv, wv.z(), rv.z()),
+                                          sycl::fma(bv.w() * inv, wv.w(), rv.w()));
+                }
+            } else {
+                for (uint32_t d = lid; d < D; d += lsz) {
+                    rt[d] = sycl::fma(bt[d] * inv, w_post[d], rt[d]);
+                }
             }
             if (tap_on != 0u) {
                 float* tap_dst = ctrl->d_tap_out + static_cast<size_t>(layer_idx) * D;
