@@ -312,14 +312,51 @@ int main() {
             launch_mg_q4k_gemm_multicol_dp4a(q, dw1, dw2, dXq, dY1_out, dY2_out, 8u, N, K, false, nullptr);
             const float d_slm = verify_range(8u);
 
+            // (g) Phase MG-5 v7 SoA Direct-2D-A GRF-128 Verify (M=5/8/11/16, ZeroSlmDp4a, DirectASlmDs) & DB-SLM Prefill (T=128)
+            float d_soa_m5 = 0.0f, d_soa_m8 = 0.0f, d_soa_m11 = 0.0f, d_soa_m16 = 0.0f, d_soa_pf = 0.0f, d_soa_zdp = 0.0f;
+            if (has_i8_xmx) {
+                auto* dXqs = sycl::malloc_device<int8_t>(static_cast<size_t>(M_BIG) * K, q);
+                auto* dXds = sycl::malloc_device<sycl::half2>(static_cast<size_t>(M_BIG) * (K / 32u), q);
+                q.memcpy(dAct, &act5, sizeof(uint32_t));
+                launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, 8u, K, dAct);
+                launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, 8u, N, K, nullptr, dAct, nullptr, 0u, nullptr, nullptr, dXqs, dXds);
+                d_soa_m5 = verify_range(5u);
+
+                q.memcpy(dAct, &act8, sizeof(uint32_t));
+                launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, 8u, K, dAct);
+                launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, 8u, N, K, nullptr, dAct, nullptr, 0u, nullptr, nullptr, dXqs, dXds);
+                d_soa_m8 = verify_range(8u);
+
+                launch_mg_q4k_vnni_xmx_soa_variant(q, dw1, dw2, dXqs, dXds, dY1_out, dY2_out, 8u, N, K, false, dAct, 2);
+                d_soa_zdp = verify_range(8u);
+
+                q.memcpy(dAct, &act11, sizeof(uint32_t));
+                launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, 16u, K, dAct);
+                launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, 16u, N, K, nullptr, dAct, nullptr, 0u, nullptr, nullptr, dXqs, dXds);
+                d_soa_m11 = verify_range(11u);
+
+                q.memcpy(dAct, &act16, sizeof(uint32_t));
+                launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, 16u, K, dAct);
+                launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, 16u, N, K, nullptr, dAct, nullptr, 0u, nullptr, nullptr, dXqs, dXds);
+                d_soa_m16 = verify_range(16u);
+
+                launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, M_BIG, K, nullptr);
+                launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, M_BIG, N, K, nullptr, nullptr, nullptr, 0u, nullptr, nullptr, dXqs, dXds);
+                d_soa_pf = (std::max)(verify_range(16u, 0u), verify_range(8u, M_BIG - 8u));
+                sycl::free(dXqs, q); sycl::free(dXds, q);
+            }
+
             CHECK(d_m5 == 0.0f && d_m8 == 0.0f, "Q4_K M=5/M=8 VNNI XMX must be 0-ULP identical to M=1 GEMV");
             CHECK(d_m11 == 0.0f && d_m16 == 0.0f, "Q4_K M=11/M=16 VNNI XMX must be 0-ULP identical to M=1 GEMV");
             CHECK(d_p512_head == 0.0f && d_p512_tail == 0.0f && d_p512_wm128 == 0.0f,
                   "Q4_K T=512 Prefill VNNI XMX (WM=64 & WM=128) must be 0-ULP identical to M=1 GEMV");
             CHECK(d_slm == 0.0f, "Q4_K Canonical SLM-int2 fallback must be 0-ULP identical to M=1 GEMV");
+            CHECK(d_soa_m5 == 0.0f && d_soa_m8 == 0.0f && d_soa_m11 == 0.0f && d_soa_m16 == 0.0f && d_soa_pf == 0.0f && d_soa_zdp == 0.0f,
+                  "Phase MG-5 v7 SoA Direct-2D-A GRF-128 & ZeroSlmDp4a must be 0-ULP identical to M=1 GEMV");
             std::fprintf(stderr,
-                         "[mg-dflash-test] [PASS] Q4_K 0-ULP (%s N=%u K=%u): m5=%.1e m8=%.1e m11=%.1e m16=%.1e p512=%.1e/%.1e wm128=%.1e slm=%.1e\n",
-                         tag, N, K, d_m5, d_m8, d_m11, d_m16, d_p512_head, d_p512_tail, d_p512_wm128, d_slm);
+                         "[mg-dflash-test] [PASS] Q4_K 0-ULP (%s N=%u K=%u): m5=%.1e m8=%.1e m11=%.1e m16=%.1e p512=%.1e/%.1e wm128=%.1e slm=%.1e soa=%.1e/%.1e/%.1e/%.1e/%.1e/%.1e\n",
+                         tag, N, K, d_m5, d_m8, d_m11, d_m16, d_p512_head, d_p512_tail, d_p512_wm128, d_slm,
+                         d_soa_m5, d_soa_m8, d_soa_m11, d_soa_m16, d_soa_pf, d_soa_zdp);
 
             sycl::free(dw1, q); sycl::free(dw2, q); sycl::free(dX, q);
             sycl::free(dY1_ref, q); sycl::free(dY2_ref, q);

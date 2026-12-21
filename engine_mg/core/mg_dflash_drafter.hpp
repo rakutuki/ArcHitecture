@@ -198,7 +198,11 @@ public:
             d_cand_un_ = sycl::malloc_device<float>(kMgDFlashMaxDraftK * df.selector_top_k, q);
             d_draft_id_= sycl::malloc_device<int32_t>(kMgDFlashMaxDraftK, q);
             d_sel_sc_  = sycl::malloc_device<float>(kMgDFlashMaxDraftK * df.selector_top_k, q);
-            d_q81_     = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>(C * ((max_k_dim + 31u) / 32u), q);
+            const bool has_i8_xmx = kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q.get_device());
+            const size_t q81_toks = has_i8_xmx ? 16u : static_cast<size_t>(C);
+            d_q81_     = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>(q81_toks * ((max_k_dim + 31u) / 32u), q);
+            d_q8_qs_   = sycl::malloc_device<int8_t>(static_cast<size_t>(C) * max_k_dim, q);
+            d_q8_ds_   = sycl::malloc_device<sycl::half2>(static_cast<size_t>(C) * ((max_k_dim + 31u) / 32u), q);
             d_x_bf16_  = sycl::malloc_device<uint16_t>(B * D, q);
             d_pos0_    = sycl::malloc_device<uint32_t>(1u, q);
             d_ctx_len_ = sycl::malloc_device<uint32_t>(1u, q);
@@ -213,7 +217,8 @@ public:
 
             if (!d_inj_h_ || !d_inj_k_ || !d_inj_v_ || !d_x_ || !d_norm_ || !d_conv_in_ || !d_conv_dyn_ ||
                 !d_q_ || !d_k_ || !d_v_ || !d_attn_o_ || !d_proj_ || !d_ffn_g_ || !d_ffn_u_ || !d_ffn_h_ ||
-                !d_logits_ || !d_sel_gate_ || !d_cand_ids_ || !d_cand_un_ || !d_draft_id_ || !d_sel_sc_ || !d_q81_ ||
+                !d_logits_ || !d_sel_gate_ || !d_cand_ids_ || !d_cand_un_ || !d_draft_id_ || !d_sel_sc_ ||
+                !d_q81_ || !d_q8_qs_ || !d_q8_ds_ ||
                 !d_x_bf16_ || !d_pos0_ || !d_ctx_len_ || !d_anchor_ || !d_temp_ || !d_seed_ ||
                 !h_pin_emb_ || !h_pin_draft_ || !h_pin_cids_ || !h_pin_csc_) {
                 err = "dflash OOM allocating workspace";
@@ -286,6 +291,10 @@ public:
             sfree(d_draft_id_);
             sfree(d_sel_sc_);
             sfree(d_q81_);
+            sfree(d_q8_qs_);
+            sfree(d_q8_ds_);
+            mask_emb_cached_ = false;
+            h_mask_emb_.clear();
             sfree(d_x_bf16_);
             sfree(d_pos0_);
             sfree(d_ctx_len_);
@@ -350,22 +359,37 @@ public:
             const uint32_t p0 = pos0 + done;
             const float* t_src = d_taps_concat + static_cast<size_t>(done) * enc_in;
 
-            // 1. fc: [tc, 5*D] -> [tc, D] (direct quantized multi-col dp4a, zero BF16 weight expansion!)
+            // 1. fc: [tc, 5*D] -> [tc, D]
+            const bool use_soa_inj = (tc >= 2u) && kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q_->get_device());
             const kernels::detail_mg_q::MgQ81Block* q81_fc = nullptr;
+            const int8_t* qs_fc = nullptr;
+            const sycl::half2* ds_fc = nullptr;
             if ((enc_in % 256u) == 0u && d_fc_.gtype == kMgGgmlQ4_K) {
-                kernels::launch_mg_quantize_q81_batch(*q_, t_src, d_q81_, tc, enc_in);
-                q81_fc = d_q81_;
+                if (use_soa_inj) {
+                    kernels::launch_mg_quantize_q81_soa(*q_, t_src, d_q8_qs_, d_q8_ds_, tc, enc_in);
+                    qs_fc = d_q8_qs_; ds_fc = d_q8_ds_;
+                } else {
+                    kernels::launch_mg_quantize_q81_batch(*q_, t_src, d_q81_, tc, enc_in);
+                    q81_fc = d_q81_;
+                }
             }
             kernels::launch_mg_linear(*q_, d_fc_.ptr, d_fc_.gtype, t_src, d_inj_h_, tc, D, enc_in,
-                                      nullptr, 0u, false, q81_fc);
+                                      nullptr, 0u, false, q81_fc, nullptr, nullptr, nullptr, qs_fc, ds_fc);
             // 2. enc.output_norm (in-place RMSNorm)
             kernels::launch_mg_rmsnorm(*q_, d_inj_h_, d_enc_output_norm_, d_inj_h_, tc, D, df.rms_norm_eps);
 
             // 3. Per-layer K/V injection into DFlash-2 5-layer SWA KV ring (NeoX RoPE!)
             const kernels::detail_mg_q::MgQ81Block* q81_h = nullptr;
+            const int8_t* qs_h = nullptr;
+            const sycl::half2* ds_h = nullptr;
             if ((D % 256u) == 0u && dev_layers_[0].wk.gtype == kMgGgmlQ4_K) {
-                kernels::launch_mg_quantize_q81_batch(*q_, d_inj_h_, d_q81_, tc, D);
-                q81_h = d_q81_;
+                if (use_soa_inj) {
+                    kernels::launch_mg_quantize_q81_soa(*q_, d_inj_h_, d_q8_qs_, d_q8_ds_, tc, D);
+                    qs_h = d_q8_qs_; ds_h = d_q8_ds_;
+                } else {
+                    kernels::launch_mg_quantize_q81_batch(*q_, d_inj_h_, d_q81_, tc, D);
+                    q81_h = d_q81_;
+                }
             }
             for (uint32_t il = 0u; il < df.num_layers; ++il) {
                 const auto& DL = dev_layers_[il];
@@ -374,7 +398,8 @@ public:
                                                     DL.wv.ptr, DL.wv.gtype, d_inj_v_, d_inj_h_, KVD, D, q81_h);
                 } else {
                     kernels::launch_mg_gemm_multicol_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_inj_k_,
-                                                          DL.wv.ptr, DL.wv.gtype, d_inj_v_, d_inj_h_, tc, KVD, D, q81_h);
+                                                          DL.wv.ptr, DL.wv.gtype, d_inj_v_, d_inj_h_, tc, KVD, D, q81_h,
+                                                          nullptr, nullptr, 0u, nullptr, nullptr, qs_h, ds_h);
                 }
                 sycl::half* kv_k_l = d_kv_k_ + static_cast<size_t>(il) * kv_layer_elems;
                 sycl::half* kv_v_l = d_kv_v_ + static_cast<size_t>(il) * kv_layer_elems;
@@ -425,16 +450,21 @@ public:
             return false;
         }
         if (k_draft > 0u) {
-            if (!lookup_target_embd(df.mask_token_id, h_pin_emb_ + D)) {
-                err = "dflash: mask token out of range";
-                return false;
-            }
-            for (uint32_t t = 2u; t < B; ++t) {
-                std::memcpy(h_pin_emb_ + static_cast<size_t>(t) * D, h_pin_emb_ + D, static_cast<size_t>(D) * sizeof(float));
+            if (!mask_emb_cached_) {
+                h_mask_emb_.resize(D);
+                if (!lookup_target_embd(df.mask_token_id, h_mask_emb_.data())) {
+                    err = "dflash: mask token out of range";
+                    return false;
+                }
+                for (uint32_t t = 1u; t < kMgDFlashMaxVerifyM; ++t) {
+                    std::memcpy(h_pin_emb_ + static_cast<size_t>(t) * D, h_mask_emb_.data(), static_cast<size_t>(D) * sizeof(float));
+                }
+                mask_emb_cached_ = true;
             }
         }
         q_->memcpy(d_x_, h_pin_emb_, static_cast<size_t>(B) * D * sizeof(float));
 
+        const bool use_soa_dr = kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q_->get_device());
         auto enqueue_draft_body = [&](bool graph_mode) {
             const uint32_t* p0_ptr = graph_mode ? d_pos0_ : nullptr;
             const uint32_t* cl_ptr = graph_mode ? d_ctx_len_ : nullptr;
@@ -453,15 +483,24 @@ public:
                 kernels::launch_mg_dflash2_conv(*q_, d_norm_, d_conv_dyn_, DL.attn_conv_base,
                                                 d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 0u);
 
-                // 2b. Q/K/V direct multi-column Q4_K dp4a
+                // 2b. Q/K/V Direct-2D-A GRF-128 SoA Q4_K VNNI XMX (ZeroSlmDp4a for narrow wk+wv!)
                 const kernels::detail_mg_q::MgQ81Block* q81_c = nullptr;
+                const int8_t* qs_c = nullptr;
+                const sycl::half2* ds_c = nullptr;
                 if ((D % 256u) == 0u && DL.wq.gtype == kMgGgmlQ4_K) {
-                    kernels::launch_mg_quantize_q81_batch(*q_, d_conv_in_, d_q81_, B, D);
-                    q81_c = d_q81_;
+                    if (use_soa_dr) {
+                        kernels::launch_mg_quantize_q81_soa(*q_, d_conv_in_, d_q8_qs_, d_q8_ds_, B, D);
+                        qs_c = d_q8_qs_; ds_c = d_q8_ds_;
+                    } else {
+                        kernels::launch_mg_quantize_q81_batch(*q_, d_conv_in_, d_q81_, B, D);
+                        q81_c = d_q81_;
+                    }
                 }
-                kernels::launch_mg_linear(*q_, DL.wq.ptr, DL.wq.gtype, d_conv_in_, d_q_, B, QD, D, nullptr, 0u, false, q81_c);
+                kernels::launch_mg_linear(*q_, DL.wq.ptr, DL.wq.gtype, d_conv_in_, d_q_, B, QD, D,
+                                          nullptr, 0u, false, q81_c, nullptr, nullptr, nullptr, qs_c, ds_c);
                 kernels::launch_mg_gemm_multicol_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_,
-                                                      DL.wv.ptr, DL.wv.gtype, d_v_, d_conv_in_, B, KVD, D, q81_c);
+                                                      DL.wv.ptr, DL.wv.gtype, d_v_, d_conv_in_, B, KVD, D, q81_c,
+                                                      nullptr, nullptr, 0u, nullptr, nullptr, qs_c, ds_c);
 
                 // 2c. Per-head QK-Norm + NeoX RoPE (do NOT write ephemeral block K/V into persistent KV ring!)
                 kernels::launch_mg_qk_norm_rope_kv_write(
@@ -481,11 +520,19 @@ public:
 
                 // 2e. O-Proj -> Dynamic Conv (side 1) -> Residual Add
                 const kernels::detail_mg_q::MgQ81Block* q81_o = nullptr;
+                const int8_t* qs_o = nullptr;
+                const sycl::half2* ds_o = nullptr;
                 if ((QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
-                    kernels::launch_mg_quantize_q81_batch(*q_, d_attn_o_, d_q81_, B, QD);
-                    q81_o = d_q81_;
+                    if (use_soa_dr) {
+                        kernels::launch_mg_quantize_q81_soa(*q_, d_attn_o_, d_q8_qs_, d_q8_ds_, B, QD);
+                        qs_o = d_q8_qs_; ds_o = d_q8_ds_;
+                    } else {
+                        kernels::launch_mg_quantize_q81_batch(*q_, d_attn_o_, d_q81_, B, QD);
+                        q81_o = d_q81_;
+                    }
                 }
-                kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_o_, d_proj_, B, D, QD, nullptr, 0u, false, q81_o);
+                kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_o_, d_proj_, B, D, QD,
+                                          nullptr, 0u, false, q81_o, nullptr, nullptr, nullptr, qs_o, ds_o);
                 kernels::launch_mg_dflash2_conv(*q_, d_proj_, d_conv_dyn_, DL.attn_conv_base,
                                                 d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 1u);
                 kernels::launch_mg_elem_add(*q_, d_x_, d_conv_in_, static_cast<size_t>(B) * D);
@@ -499,20 +546,36 @@ public:
                                                 d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 0u);
 
                 const kernels::detail_mg_q::MgQ81Block* q81_fg = nullptr;
+                const int8_t* qs_fg = nullptr;
+                const sycl::half2* ds_fg = nullptr;
                 if ((D % 256u) == 0u && (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K)) {
-                    kernels::launch_mg_quantize_q81_batch(*q_, d_conv_in_, d_q81_, B, D);
-                    q81_fg = d_q81_;
+                    if (use_soa_dr) {
+                        kernels::launch_mg_quantize_q81_soa(*q_, d_conv_in_, d_q8_qs_, d_q8_ds_, B, D);
+                        qs_fg = d_q8_qs_; ds_fg = d_q8_ds_;
+                    } else {
+                        kernels::launch_mg_quantize_q81_batch(*q_, d_conv_in_, d_q81_, B, D);
+                        q81_fg = d_q81_;
+                    }
                 }
                 kernels::launch_mg_gemm_multicol_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_,
-                                                      DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_conv_in_, B, FF, D, q81_fg);
+                                                      DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_conv_in_, B, FF, D, q81_fg,
+                                                      nullptr, nullptr, 0u, nullptr, nullptr, qs_fg, ds_fg);
                 kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, static_cast<size_t>(B) * FF);
 
                 const kernels::detail_mg_q::MgQ81Block* q81_fd = nullptr;
+                const int8_t* qs_fd = nullptr;
+                const sycl::half2* ds_fd = nullptr;
                 if ((FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
-                    kernels::launch_mg_quantize_q81_batch(*q_, d_ffn_h_, d_q81_, B, FF);
-                    q81_fd = d_q81_;
+                    if (use_soa_dr) {
+                        kernels::launch_mg_quantize_q81_soa(*q_, d_ffn_h_, d_q8_qs_, d_q8_ds_, B, FF);
+                        qs_fd = d_q8_qs_; ds_fd = d_q8_ds_;
+                    } else {
+                        kernels::launch_mg_quantize_q81_batch(*q_, d_ffn_h_, d_q81_, B, FF);
+                        q81_fd = d_q81_;
+                    }
                 }
-                kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, B, D, FF, nullptr, 0u, false, q81_fd);
+                kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, B, D, FF,
+                                          nullptr, 0u, false, q81_fd, nullptr, nullptr, nullptr, qs_fd, ds_fd);
                 kernels::launch_mg_dflash2_conv(*q_, d_proj_, d_conv_dyn_, DL.ffn_conv_base,
                                                 d_conv_in_, B, D, df.conv_kernel_size, df.conv_group_size, 1u);
                 kernels::launch_mg_elem_add(*q_, d_x_, d_conv_in_, static_cast<size_t>(B) * D);
@@ -524,12 +587,20 @@ public:
 
             // 4. Shared Target lm_head on draft positions 1..k_draft
             const kernels::detail_mg_q::MgQ81Block* q81_lm = nullptr;
+            const int8_t* qs_lm = nullptr;
+            const sycl::half2* ds_lm = nullptr;
             if ((D % 256u) == 0u && target_lm_head_gtype == kMgGgmlQ4_K) {
-                kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_q81_, k_draft, D);
-                q81_lm = d_q81_;
+                if (use_soa_dr && k_draft >= 2u) {
+                    kernels::launch_mg_quantize_q81_soa(*q_, d_norm_, d_q8_qs_, d_q8_ds_, k_draft, D);
+                    qs_lm = d_q8_qs_; ds_lm = d_q8_ds_;
+                } else {
+                    kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_q81_, k_draft, D);
+                    q81_lm = d_q81_;
+                }
             }
             kernels::launch_mg_linear(*q_, target_lm_head_ptr, target_lm_head_gtype,
-                                      d_norm_, d_logits_, k_draft, df.vocab_size, D, nullptr, 0u, false, q81_lm);
+                                      d_norm_, d_logits_, k_draft, df.vocab_size, D,
+                                      nullptr, 0u, false, q81_lm, nullptr, nullptr, nullptr, qs_lm, ds_lm);
 
             if (df.logit_scale != 0.0f || (df.final_logit_softcap > 0.0f && !df.softcap_post_selector)) {
                 const float ls = (df.logit_scale != 0.0f) ? df.logit_scale : 1.0f;
@@ -663,6 +734,10 @@ private:
     int32_t* d_draft_id_ = nullptr;
     float* d_sel_sc_ = nullptr;
     kernels::detail_mg_q::MgQ81Block* d_q81_ = nullptr;
+    int8_t* d_q8_qs_ = nullptr;
+    sycl::half2* d_q8_ds_ = nullptr;
+    bool mask_emb_cached_ = false;
+    std::vector<float> h_mask_emb_;
     uint16_t* d_x_bf16_ = nullptr;
     uint32_t* d_pos0_ = nullptr;
     uint32_t* d_ctx_len_ = nullptr;
