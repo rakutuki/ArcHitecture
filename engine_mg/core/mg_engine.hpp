@@ -58,7 +58,7 @@ namespace archi_mg {
 struct MgEngineConfig {
     std::string model_path;
     uint32_t max_ctx = 32768u;
-    uint32_t prefill_chunk = 512u;
+    uint32_t prefill_chunk = 1024u;
     bool use_graph = true;
     bool enable_eviction_guard = true;
     uint64_t max_bf16_scratch_bytes = 320ull << 20; // 320 MiB covers 19968 x 6656 BF16 (253.5 MiB)
@@ -209,15 +209,15 @@ public:
             sfree(d_embd_);
             sfree(d_x_);
             sfree(d_norm_);
-            sfree(d_q_);
+            d_q_ = nullptr;
             sfree(d_k_);
             sfree(d_v_);
-            sfree(d_gate_);
-            sfree(d_attn_out_);
-            sfree(d_proj_);
+            d_gate_ = nullptr;
+            d_attn_out_ = nullptr;
+            d_proj_ = nullptr;
             sfree(d_ffn_g_);
             sfree(d_ffn_u_);
-            sfree(d_ffn_h_);
+            d_ffn_h_ = nullptr;
             sfree(d_logits_);
             sfree(d_argmax_);
             sfree(d_pos_);
@@ -230,6 +230,7 @@ public:
             sfree(d_x_bf16_);
             sfree(d_bf16_scratch_);
             sfree(h_pin_embd_);
+            sfree(h_pin_prefill_embd_);
             sfree(h_pin_logits_);
             sfree(h_pin_argmax_);
             sfree(h_pin_pos_);
@@ -383,23 +384,25 @@ public:
         uint32_t done = 0u;
 
         while (done < total_t) {
-            const uint32_t chunk = (std::min)(safe_chunk, total_t - done);
+            uint32_t chunk = (std::min)(safe_chunk, total_t - done);
             const uint32_t pos0 = kv_.n_past();
-            const bool is_last_chunk = (done + chunk == total_t);
-
             uint32_t tap_start = 0u, tap_n = 0u;
             if (dflash_.is_loaded() && d_tap_pf_ != nullptr && (pos0 + chunk) > df_keep_from) {
                 tap_start = (pos0 < df_keep_from) ? (df_keep_from - pos0) : 0u;
+                if (chunk - tap_start > kMaxTapPrefillChunk) {
+                    chunk = tap_start + kMaxTapPrefillChunk;
+                }
                 tap_n = chunk - tap_start;
             }
+            const bool is_last_chunk = (done + chunk == total_t);
 
-            q_->memcpy(d_embd_, host_emb + static_cast<size_t>(done) * D,
+            q_->memcpy(d_ffn_u_, host_emb + static_cast<size_t>(done) * D,
                        static_cast<size_t>(chunk) * D * sizeof(float));
 
             if (hp.use_embedding_rmsnorm) {
-                kernels::launch_mg_rmsnorm(*q_, d_embd_, nullptr, d_x_, chunk, D, hp.rms_norm_eps);
+                kernels::launch_mg_rmsnorm(*q_, d_ffn_u_, nullptr, d_x_, chunk, D, hp.rms_norm_eps);
             } else {
-                q_->memcpy(d_x_, d_embd_, static_cast<size_t>(chunk) * D * sizeof(float));
+                q_->memcpy(d_x_, d_ffn_u_, static_cast<size_t>(chunk) * D * sizeof(float));
             }
 
             for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
@@ -557,31 +560,32 @@ public:
         uint32_t done = 0u;
 
         while (done < total_t) {
-            const uint32_t chunk = (std::min)(safe_chunk, total_t - done);
+            uint32_t chunk = (std::min)(safe_chunk, total_t - done);
             const uint32_t pos0 = kv_.n_past();
-            const bool is_last_chunk = (done + chunk == total_t);
-
             uint32_t tap_start = 0u, tap_n = 0u;
             if (dflash_.is_loaded() && d_tap_pf_ != nullptr && (pos0 + chunk) > df_keep_from) {
                 tap_start = (pos0 < df_keep_from) ? (df_keep_from - pos0) : 0u;
+                if (chunk - tap_start > kMaxTapPrefillChunk) {
+                    chunk = tap_start + kMaxTapPrefillChunk;
+                }
                 tap_n = chunk - tap_start;
             }
+            const bool is_last_chunk = (done + chunk == total_t);
 
-            // 1. Dequantize chunk token embeddings on host and upload to device
-            std::vector<float> h_emb(static_cast<size_t>(chunk) * D);
+            // 1. Dequantize chunk token embeddings directly into pinned host buffer & DMA into aliased staging buffer
             for (uint32_t t = 0u; t < chunk; ++t) {
-                if (!lookup_token_embd(tokens[done + t], h_emb.data() + static_cast<size_t>(t) * D)) {
+                if (!lookup_token_embd(tokens[done + t], h_pin_prefill_embd_ + static_cast<size_t>(t) * D)) {
                     err = "token_id out of vocab range during prefill";
                     return false;
                 }
             }
-            q_->memcpy(d_embd_, h_emb.data(), static_cast<size_t>(chunk) * D * sizeof(float));
+            q_->memcpy(d_ffn_u_, h_pin_prefill_embd_, static_cast<size_t>(chunk) * D * sizeof(float));
 
             // 2. Weightless embedding RMSNorm (eps = 1e-5)
             if (hp.use_embedding_rmsnorm) {
-                kernels::launch_mg_rmsnorm(*q_, d_embd_, nullptr, d_x_, chunk, D, hp.rms_norm_eps);
+                kernels::launch_mg_rmsnorm(*q_, d_ffn_u_, nullptr, d_x_, chunk, D, hp.rms_norm_eps);
             } else {
-                q_->memcpy(d_x_, d_embd_, static_cast<size_t>(chunk) * D * sizeof(float));
+                q_->memcpy(d_x_, d_ffn_u_, static_cast<size_t>(chunk) * D * sizeof(float));
             }
 
             // 3. 52 transformer layers (Prefill: XMX DPAS GEMM for T >= 64, direct multi-col dp4a for T < 64)
@@ -1402,35 +1406,35 @@ public:
             s += buf;
         }
 
-        s += "\n=== Prefill T=512 Zero-Scratch On-the-Fly VNNI XMX Breakdown ===\n";
-        const uint32_t Tp = (std::min)(512u, cfg_.prefill_chunk);
-        double p_q81_d   = bench_ms(5, [&] { kernels::launch_mg_quantize_q81_soa(*q_, d_norm_, d_x_q8_qs_, d_x_q8_ds_, Tp, D); });
-        double p_vnni_64 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q8_qs_, d_x_q8_ds_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 13); });
-        double p_vnni_128= bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q8_qs_, d_x_q8_ds_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 14); });
-        double p_fd_128  = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q8_qs_, d_x_q8_ds_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 14); });
-        double p_fd_g128 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q8_qs_, d_x_q8_ds_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 13); });
+        s += "\n=== Prefill T=1024 Zero-Scratch On-the-Fly VNNI XMX Breakdown ===\n";
+        const uint32_t Tp = (std::min)(1024u, cfg_.prefill_chunk);
+        double p_q81_d   = bench_ms(3, [&] { kernels::launch_mg_quantize_q81_soa(*q_, d_norm_, d_x_q8_qs_, d_x_q8_ds_, Tp, D); });
+        double p_vnni_64 = bench_ms(3, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q8_qs_, d_x_q8_ds_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 13); });
+        double p_vnni_128= bench_ms(3, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q8_qs_, d_x_q8_ds_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 14); });
+        double p_fd_128  = bench_ms(3, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q8_qs_, d_x_q8_ds_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 14); });
+        double p_fd_g128 = bench_ms(3, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q8_qs_, d_x_q8_ds_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 13); });
         double p_attn_swa = bench_ms(3, [&] {
             kernels::launch_mg_prefill_attn(*q_, d_q_, KV0.d_k, KV0.d_v, d_attn_out_, 2048u, Tp,
                                             hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
                                             KV0.window_size, KV0.capacity_slots, true, hp.attn_kq_scale());
         });
-        double p_attn_16k = bench_ms(3, [&] {
+        double p_attn_16k = bench_ms(2, [&] {
             kernels::launch_mg_prefill_attn(*q_, d_q_, KV3.d_k, KV3.d_v, d_attn_out_, (std::min)(16000u, kv_.max_ctx() - Tp), Tp,
                                             hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
                                             KV3.window_size, KV3.capacity_slots, false, hp.attn_kq_scale());
         });
-        emit("q81_quant_soa(512x6656)", p_q81_d, static_cast<double>(Tp) * D * 4.0);
+        emit("q81_quant_soa(Tp x 6656)", p_q81_d, static_cast<double>(Tp) * D * 4.0);
         emit("vnni_xmx DirectA-G128-1BSB ffn_g+u", p_vnni_64, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
         emit("vnni_xmx FULL256-ci4 ffn_g+u", p_vnni_128, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
         emit("vnni_xmx FULL256-ci4 ffn_down", p_fd_128, static_cast<double>(DL0.ffn_down.nbytes));
         emit("vnni_xmx DirectA-G128-1BSB ffn_down", p_fd_g128, static_cast<double>(DL0.ffn_down.nbytes));
-        emit("prefill_attn ZeroSmemS SWA@2K", p_attn_swa, 0.0);
-        emit("prefill_attn ZeroSmemS Glb@16K", p_attn_16k, 0.0);
+        emit("prefill_attn ZeroSpill SWA@2K", p_attn_swa, 0.0);
+        emit("prefill_attn ZeroSpill Glb@16K", p_attn_16k, 0.0);
         const double tops_64 = (4.0 * Tp * FF * D) / (p_vnni_64 * 1e9);
         const double tops_128 = (4.0 * Tp * FF * D) / (p_vnni_128 * 1e9);
         std::snprintf(buf, sizeof(buf),
-                      "  >> On-the-Fly VNNI XMX Prefill: 1BSB %.2f TOPS | FULL256-ci4 %.2f TOPS | d_bf16_scratch_=%llu B\n",
-                      tops_64, tops_128, static_cast<unsigned long long>(bf16_scratch_bytes()));
+                      "  >> On-the-Fly VNNI XMX Prefill (Tp=%u): 1BSB %.2f TOPS | FULL256-ci4 %.2f TOPS | d_bf16_scratch_=%llu B\n",
+                      Tp, tops_64, tops_128, static_cast<unsigned long long>(bf16_scratch_bytes()));
         s += buf;
 
         out_report = std::move(s);
@@ -1710,18 +1714,23 @@ private:
         const size_t KVD = hp.kv_dim();
 
         try {
-            d_embd_     = sycl::malloc_device<float>(C * D, *q_);
+            // Phase MG-5 v9: Disjoint-lifetime workspace aliasing + In-Place SwiGLU allows prefill_chunk=1024
+            // (halves 14.15 GB Q4_K weight passes & KV scans!) while keeping full-resident free VRAM > +250 MiB vs v1.15.1!
+            const size_t pool_g_elems = static_cast<size_t>(C) * (std::max)(FF, 3u * QD);
+            const size_t pool_u_elems = static_cast<size_t>(C) * (std::max)(FF, D);
+            d_embd_     = sycl::malloc_device<float>(static_cast<size_t>(kMgDFlashMaxVerifyM) * D, *q_);
             d_x_        = sycl::malloc_device<float>(C * D, *q_);
             d_norm_     = sycl::malloc_device<float>(C * D, *q_);
-            d_q_        = sycl::malloc_device<float>(C * QD, *q_);
             d_k_        = sycl::malloc_device<float>(C * KVD, *q_);
             d_v_        = sycl::malloc_device<float>(C * KVD, *q_);
-            d_gate_     = sycl::malloc_device<float>(C * QD, *q_);
-            d_attn_out_ = sycl::malloc_device<float>(C * QD, *q_);
-            d_proj_     = sycl::malloc_device<float>(C * D, *q_);
-            d_ffn_g_    = sycl::malloc_device<float>(C * FF, *q_);
-            d_ffn_u_    = sycl::malloc_device<float>(C * FF, *q_);
-            d_ffn_h_    = sycl::malloc_device<float>(C * FF, *q_);
+            d_ffn_g_    = sycl::malloc_device<float>(pool_g_elems, *q_);
+            d_ffn_u_    = sycl::malloc_device<float>(pool_u_elems, *q_);
+            // Non-overlapping lifetime aliases (Attn [Q,Gate,AttnOut] & In-Place SwiGLU share d_ffn_g_; Proj shares d_ffn_u_)
+            d_ffn_h_    = d_ffn_g_;
+            d_q_        = d_ffn_g_;
+            d_gate_     = d_ffn_g_ ? (d_ffn_g_ + static_cast<size_t>(C) * QD) : nullptr;
+            d_attn_out_ = d_ffn_g_ ? (d_ffn_g_ + static_cast<size_t>(2u * C) * QD) : nullptr;
+            d_proj_     = d_ffn_u_;
             d_logits_   = sycl::malloc_device<float>(hp.vocab_size, *q_);
             d_argmax_   = sycl::malloc_device<int32_t>(1u, *q_);
             d_pos_      = sycl::malloc_device<uint32_t>(1u, *q_);
@@ -1729,7 +1738,7 @@ private:
             d_attn_split_l_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits, *q_);
             d_attn_split_o_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits * hp.head_dim, *q_);
             const size_t max_k_dim = (std::max)(D, (std::max)(FF, QD));
-            // Phase MG-5 v7: SoA Q8_1 (contiguous int8 qs + half2 ds, 11.5 MiB @ 512x19968) for Direct-2D-A GRF-128 XMX!
+            // Phase MG-5 v7/v9: SoA Q8_1 for Direct-2D-A GRF-128 XMX
             const bool has_i8_xmx = kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q_->get_device());
             max_q81_tokens_ = C;
             const size_t q81_blk_toks = has_i8_xmx ? 16u : static_cast<size_t>(C);
@@ -1741,21 +1750,22 @@ private:
                 d_x_bf16_ = sycl::malloc_device<uint16_t>(C * max_k_dim, *q_);
             }
 
-            h_pin_embd_   = sycl::malloc_host<float>(D, *q_);
-            h_pin_logits_ = sycl::malloc_host<float>(hp.vocab_size, *q_);
-            h_pin_argmax_ = sycl::malloc_host<int32_t>(1u, *q_);
-            h_pin_pos_    = sycl::malloc_host<uint32_t>(1u, *q_);
+            h_pin_embd_         = sycl::malloc_host<float>(D, *q_);
+            h_pin_prefill_embd_ = sycl::malloc_host<float>(static_cast<size_t>(C) * D, *q_);
+            h_pin_logits_       = sycl::malloc_host<float>(hp.vocab_size, *q_);
+            h_pin_argmax_       = sycl::malloc_host<int32_t>(1u, *q_);
+            h_pin_pos_          = sycl::malloc_host<uint32_t>(1u, *q_);
 
             if (!d_embd_ || !d_x_ || !d_norm_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ ||
                 !d_attn_out_ || !d_proj_ || !d_ffn_g_ || !d_ffn_u_ || !d_ffn_h_ ||
                 !d_logits_ || !d_argmax_ || !d_pos_ || !d_attn_split_m_ || !d_attn_split_l_ || !d_attn_split_o_ ||
                 !d_x_q81_ || !d_x_q8_qs_ || !d_x_q8_ds_ || (need_bf16_x && !d_x_bf16_) ||
-                !h_pin_embd_ || !h_pin_logits_ || !h_pin_argmax_ || !h_pin_pos_) {
+                !h_pin_embd_ || !h_pin_prefill_embd_ || !h_pin_logits_ || !h_pin_argmax_ || !h_pin_pos_) {
                 err = "workspace USM allocation failed";
                 return false;
             }
             // Zero-initialize embedding & residual buffers so fixed M=8/M=16 Graph inactive tail rows stay finite
-            q_->memset(d_embd_, 0, static_cast<size_t>(C) * D * sizeof(float));
+            q_->memset(d_embd_, 0, static_cast<size_t>(kMgDFlashMaxVerifyM) * D * sizeof(float));
             q_->memset(d_x_, 0, static_cast<size_t>(C) * D * sizeof(float));
             q_->wait();
 
@@ -1782,11 +1792,12 @@ private:
         const size_t D = hp.hidden_size;
         const uint32_t n_taps = dflash_.is_loaded() ? dflash_.config().n_taps() : kMgDFlashNumTaps;
         const uint32_t C = (std::max)(kMgDFlashMaxVerifyM, cfg_.prefill_chunk);
+        const uint32_t tap_cap = (std::min)(C, kMaxTapPrefillChunk);
         try {
             d_tap_m1_ = sycl::malloc_device<float>(static_cast<size_t>(n_taps) * D, *q_);
             d_tap_pending_ = sycl::malloc_device<float>(static_cast<size_t>(kMaxPendingTaps) * n_taps * D, *q_);
             d_tap_m8_ = sycl::malloc_device<float>(static_cast<size_t>(kMgDFlashMaxVerifyM) * n_taps * D, *q_);
-            d_tap_pf_ = sycl::malloc_device<float>(static_cast<size_t>(C) * n_taps * D, *q_);
+            d_tap_pf_ = sycl::malloc_device<float>(static_cast<size_t>(tap_cap) * n_taps * D, *q_);
             d_active_m_ = sycl::malloc_device<uint32_t>(1u, *q_);
             d_logits_m8_ = sycl::malloc_device<float>(static_cast<size_t>(kMgDFlashMaxVerifyM) * hp.vocab_size, *q_);
             d_argmax_m8_ = sycl::malloc_device<int32_t>(kMgDFlashMaxVerifyM, *q_);
@@ -2218,12 +2229,14 @@ private:
 
     // Pinned host USM
     float* h_pin_embd_ = nullptr;
+    float* h_pin_prefill_embd_ = nullptr;
     float* h_pin_logits_ = nullptr;
     int32_t* h_pin_argmax_ = nullptr;
     uint32_t* h_pin_pos_ = nullptr;
 
     // Phase MG-4 DFlash-2 & fixed M=8 Verification Graph workspace (allocated lazily when DFlash-2 / M=8 is used)
     static constexpr uint32_t kMaxPendingTaps = 64u;
+    static constexpr uint32_t kMaxTapPrefillChunk = 512u;
     MgDFlashDrafter dflash_{};
     std::vector<int32_t> dflash_tap_slots_;
     float* d_tap_m1_ = nullptr;

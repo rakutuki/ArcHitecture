@@ -483,7 +483,7 @@ int main(int argc, char** argv) {
     uint32_t max_ctx = 32768u;
     uint32_t prompt_len = 512u;
     uint32_t gen_tokens = 64u;
-    uint32_t prefill_chunk = 512u;
+    uint32_t prefill_chunk = 1024u;
     float temp = 0.0f;
     float top_p = 0.95f;
     uint32_t top_k = 64u;
