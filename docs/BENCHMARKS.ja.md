@@ -285,7 +285,7 @@ Desktop Arc Pro B70 側では dGPU 判定により UMA パスは自動非活性�
 
 | 項目 | 実測値 |
 |---|---|
-| モデル・バイナリ | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`（`55.78 GiB`）＋ `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` / `architec-m5.exe`（`architec-m5-1.16.0`, `MIT`, SPIR-V `5` イメージ, `170` エントリ, `ContractionOff=0`） |
+| モデル・バイナリ | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`（`55.78 GiB`）＋ `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` / `architec-m5.exe`（`architec-m5-1.16.0`, `MIT`, SPIR-V `5` イメージ, `1,108,700 B`, `170` エントリ, `ContractionOff=0`） |
 | Warm パック起動時間（`--pack-cache`） | **`14.9〜16.4 s`**（初回 `m5_v3_fastload.pack` 生成時は約 `150 s`） |
 | 稼働時空き物理 RAM / 空き VRAM | RAM **`35.5〜48.6 GiB`**（実使用 `13〜26 GiB`） \| VRAM **`1,329〜1,331 MiB`**（`L1=8,037` スロット常駐、`blk.40` Hot-144 MTP-3 込） |
 | L1 エキスパートヒット率 | **`90.0%`**（同梱 Factory プロファイルで初回起動時から達成） |
@@ -311,10 +311,10 @@ Desktop Arc Pro B70 側では dGPU 判定により UMA パスは自動非活性�
 
 | 項目 | 実測値 |
 |---|---|
-| モデル・バイナリ | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`（`14.61 GiB`, 52 層＝39 Local SWA `W=2048`＋13 Global NoPE, `6656d`, GQA `16:1`, INT4 QAD 厳密一致率 `99.90%`）＋ `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`（`3.59 GiB`, 50 層 ViT-G/14）＋ `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`（`1.75 GiB`, 5 層非因果 Block-Diffusion） / `architec-mg.exe`（`architec-mg-1.16.0`, `MIT`, SPIR-V `8` イメージ, `819,740 B`, `90` エントリ, `ContractionOff=0`, `NoContraction=0`） |
-| フル共存 API Ready 時間 | **`10.09 s`**（30B 本体 ＋ BF16 Vision ＋ DFlash-2 ＋ 4 プロファイル Control Vector 同時常駐） |
-| 稼働時空き VRAM（B70 32 GB 中） | テキスト＋BF16 Vision＋DFlash-2 全常駐（`v1.16.0` ゼロスクラッチ `d_bf16_scratch_ = 0 B`・`C=1024` 排他ワークスペース）：**`11,436 MiB`**（`11.17 GiB`、`v1.15.1` `11,018 MiB` 比 **`+418 MiB`**） |
-| 単体 Prefill / Decode 速度（`M=1`, DFlash-2 OFF） | Prefill（`chunk=512`）：4K **`1,132.92 tok/s`**（`v1.15.1` `794.26` 比 **`+42.6%`**）・32K **`866.99 tok/s`**（`662.11` 比 **`+30.9%`**） \| 単体 `M=1` 32K Decode：**`29.14 tok/s`**（`28.19` 比 `+3.4%`） |
+| モデル・バイナリ | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`（`14.61 GiB`, 52 層＝39 Local SWA `W=2048`＋13 Global NoPE, `6656d`, GQA `16:1`, INT4 QAD 厳密一致率 `99.90%`）＋ `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`（`3.59 GiB`, 50 層 ViT-G/14）＋ `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`（`1.75 GiB`, 5 層非因果 Block-Diffusion） / `architec-mg.exe`（`architec-mg-1.16.0`, `MIT`, SPIR-V `10` イメージ, `1,172,524 B`, `134` エントリ, `ContractionOff=0`, `NoContraction=0`） |
+| フル共存 API Ready 時間 | **`10.09〜11.8 s`**（30B 本体 ＋ BF16 Vision ＋ DFlash-2 ＋ 4 プロファイル Control Vector 同時常駐） |
+| 稼働時空き VRAM（B70 32 GB 中） | テキスト＋BF16 Vision＋DFlash-2 全常駐（`v1.16.0` ゼロスクラッチ `d_bf16_scratch_ = 0 B`・`C=1024` 排他ワークスペース）：**`11,436 MiB`**（`chunk=512`, `+418 MiB`） / **`11,303 MiB`**（`11.04 GiB`, 既定 `chunk=1024`, `v1.15.1` `11,018 MiB` 比 **`+285 MiB`**） |
+| 単体 Prefill / Decode 速度（`M=1`, DFlash-2 OFF） | Prefill `chunk=512`：4K **`1,132.92 tok/s`**（`+42.6%`）・32K **`866.99 tok/s`**（`+30.9%`） \| 既定 `chunk=1024`：4K **`1,173.64〜1,176.46 tok/s`**（`v1.15.1` `794.26` 比 **`+47.9%`**）・32K **`893.24〜893.96 tok/s`**（`662.11` 比 **`+35.0%`**） \| 単体 `M=1` 32K Decode：**`29.11〜29.14 tok/s`**（`28.19` 比 `+3.4%`） |
 | `DFlash-2` 4-Gear 投機デコード（`v1.16.0`） | Tool Calling JSON（`auto`）：**`88.21 tok/s`**（床 `88.18`、`v1.15.1` 比 **`+44.5%`**、固定 `k7` **`91.55 tok/s`**） \| Python コーディング＋Schema（`auto`）：**`70.35 tok/s`**（床 `70.29`、**`+54.9%`**） \| 日本語自由対話（`T=1.0`, `auto`）：**`34.36 tok/s`**（床 `34.26`、**`+12.44%`**） \| Real 30B Greedy 一致率：**`8/8`（`96/96` 完全一致）** |
 | 内蔵 BF16 `ViT-G/14` Vision（`--mmproj`） | GPU 直接常駐エンコーダ（WIC/PNG/JPEG デコード・2×2 Pixel Shuffle・3 層厳密 erf-GELU 射影 `6144 -> 4096 -> 4096 -> 6656`）：実画像マルチモーダル検証 **`6/6 PASS`**（15pt 日本語グラフ OCR・財務 `▲` マイナス表・英文表・図形識別・2 画像差分・1280×960 日本語レシート JSON 抽出、一時 `vis-*` 残留 **`0 件`**） |
 | `6656d` Dual-Mode Control Vector（`Zero-Regraph`） | 4 プロファイル動的切替時の `SYCL Command Graph` 再キャプチャ **`0 回`**（`graph_records=1`, `verify_graph_records=1`） \| `strict_guard`（`additive_rms`, `block_end` `L20..42`, 既定 `s=0.35`）：**`29.58 tok/s`（`-1.14%`）**・Harmless KLD `0.000988`（max `0.002341`）・誤拒否 `0`・ループ `0/32` \| `creative`（`project_orth` Rank-1, `block_end` `L08..46`, 6 保護部分空間 FP64 MGS 直交化, `s=1.00`）：**`29.68 tok/s`（`-0.80%`）**・Harmless KLD `0.002713`・境界非拒否率 **`40% -> 100% (10/10)`**・Tool JSON **`8/8 (100%)`** |
