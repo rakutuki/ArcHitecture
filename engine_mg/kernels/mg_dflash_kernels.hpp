@@ -228,12 +228,12 @@ struct MgDFlash2ConvKernel {
 
 /// DFlash-2 Non-Causal Sliding-Window Attention over [Injected Context KV Ring | Current Noise Block K/V]:
 /// Does NOT mutate the persistent KV ring with ephemeral noise-block keys/values -> atomic rollback safe!
-/// 1 WG = 256 threads = 16 subgroups processes one (kv_head, q_block) across all B <= 8 query positions.
+/// 1 WG = 256 threads = 16 subgroups processes one (kv_head, q_block) across all B <= 16 query positions.
 struct MgDFlash2NonCausalSwaAttnKernel {
     static constexpr uint32_t kNSg = 16u;
     static constexpr uint32_t kWg = kNSg * 16u; // 256
     static constexpr uint32_t kBk = 32u;
-    static constexpr uint32_t kMaxB = 8u;
+    static constexpr uint32_t kMaxB = kMgDFlashMaxVerifyM; // 16 (supports K=4/7/15)
     static constexpr uint32_t kMaxDPerLane = 8u; // head_dim <= 128
 
     const float* Q;          // [B, n_head, head_dim]

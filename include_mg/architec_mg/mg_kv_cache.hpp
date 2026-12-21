@@ -43,9 +43,9 @@ public:
         q_ = &q;
         max_ctx_ = max_ctx;
         sliding_window_ = cfg.sliding_window;
-        // Allocate sliding_window + max(prefill_chunk, 8) physical slots so neither chunked prefill
-        // nor fixed M=8 speculative verification can overwrite past SWA slots still needed after rollback.
-        const uint32_t guard_slots = (prefill_chunk > 8u) ? prefill_chunk : 8u;
+        // Allocate sliding_window + max(prefill_chunk, 16) physical slots so neither chunked prefill
+        // nor fixed M=16 speculative verification can overwrite past SWA slots still needed after rollback.
+        const uint32_t guard_slots = (prefill_chunk > 16u) ? prefill_chunk : 16u;
         swa_ring_cap_ = cfg.sliding_window + guard_slots;
         n_kv_heads_ = cfg.num_key_value_heads;
         head_dim_ = cfg.head_dim;

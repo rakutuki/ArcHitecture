@@ -39,11 +39,11 @@ void print_usage() {
                  "  --eviction-guard-selftest\n"
                  "  --inspect <model.gguf>\n"
                  "  --bench-decode <model.gguf> [--ctx N] [--prompt-len N] [--gen N] [--prefill-chunk N] [--no-graph]\n"
-                 "      [--dflash <dflash.gguf>] [--draft-gear <auto|off|k4|k7>] [--json]\n"
+                 "      [--dflash <dflash.gguf>] [--draft-gear <auto|off|k4|k7|k15>] [--json]\n"
                  "  --generate <model.gguf> --tokens <id,id,...> [--mmproj <mmproj-BF16.gguf>] [--image <file>]...\n"
-                 "      [--dflash <dflash.gguf>] [--draft-gear <auto|off|k4|k7>]\n"
+                 "      [--dflash <dflash.gguf>] [--draft-gear <auto|off|k4|k7|k15>]\n"
                  "      [--image-max-tokens N] [--max-tokens N] [--temp F] [--top-p F] [--top-k N] [--ctx N] [--no-graph] [--dump-logits <f32.bin>] [--json]\n"
-                 "  --serve --model <model.gguf> [--mmproj <mmproj-BF16.gguf>] [--dflash <dflash.gguf>] [--draft-gear <auto|off|k4|k7>]\n"
+                 "  --serve --model <model.gguf> [--mmproj <mmproj-BF16.gguf>] [--dflash <dflash.gguf>] [--draft-gear <auto|off|k4|k7|k15>]\n"
                  "      [--image-max-tokens N] [--ctx N] [--prefill-chunk N]\n"
                  "  --cvec-tap <model.gguf> --cvec-tap-in <in.acvi> --cvec-tap-out <out.acvt>\n"
                  "      [--cvec-tap-kind <prompt_end|think_end>] [--cvec-tap-with-cvec]\n"
@@ -529,7 +529,7 @@ int main(int argc, char** argv) {
         } else if (a == "--draft-gear" && i + 1 < argc) {
             draft_gear_str = argv[++i];
             if (!archi_mg::parse_mg_draft_gear_mode(draft_gear_str, draft_gear)) {
-                std::fprintf(stderr, "[architec-mg] FAIL unknown --draft-gear: %s (expected auto|off|k4|k7)\n", draft_gear_str.c_str());
+                std::fprintf(stderr, "[architec-mg] FAIL unknown --draft-gear: %s (expected auto|off|k4|k7|k15)\n", draft_gear_str.c_str());
                 return 2;
             }
         } else if (a == "--image" && i + 1 < argc) {
@@ -956,19 +956,21 @@ int main(int argc, char** argv) {
                     if (v_end > 0u && (vmin == 0u || v_end < vmin)) vmin = v_end;
                     const auto& gs = r_gear.stats();
                     std::printf("DONE prompt_tokens=%u generated_tokens=%u prefill_ms=%.2f decode_ms=%.2f "
-                                "vision_ms=%.2f graph_used=%d graph_records=%u verify_graph_records=%u "
+                                "vision_ms=%.2f graph_used=%d graph_records=%u verify_graph_records=%u verify_m16_graph_records=%u "
                                 "dflash_used=%d spec_cycles=%llu mean_accept_len=%.3f "
-                                "gear0_steps=%llu gear1_cycles=%llu gear2_cycles=%llu "
-                                "draft_ms=%.2f verify_ms=%.2f inject_ms=%.2f vram_free_min_mib=%llu\n",
+                                "gear0_steps=%llu gear1_cycles=%llu gear2_cycles=%llu gear3_cycles=%llu "
+                                "draft_ms=%.2f verify_ms=%.2f inject_ms=%.2f bf16_scratch_bytes=%llu vram_free_min_mib=%llu\n",
                                 expanded_p, gen_cnt, req_pf_ms, req_dc_ms, vis_ms,
                                 (r_use_dflash ? (eng.last_verify_used_graph() || eng.last_decode_used_graph()) : eng.last_decode_used_graph()) ? 1 : 0,
-                                eng.graph_record_count(), eng.verify_graph_record_count(),
+                                eng.graph_record_count(), eng.verify_graph_record_count(), eng.verify_m16_graph_record_count(),
                                 r_use_dflash ? 1 : 0,
                                 static_cast<unsigned long long>(gs.spec_cycles), gs.mean_accept_len(),
                                 static_cast<unsigned long long>(gs.gear0_steps),
                                 static_cast<unsigned long long>(gs.gear1_cycles),
                                 static_cast<unsigned long long>(gs.gear2_cycles),
+                                static_cast<unsigned long long>(gs.gear3_cycles),
                                 gs.draft_ms_total, gs.verify_ms_total, gs.inject_ms_total,
+                                static_cast<unsigned long long>(eng.bf16_scratch_bytes()),
                                 static_cast<unsigned long long>(vmin));
                     std::fflush(stdout);
                 } else {
@@ -1092,7 +1094,7 @@ int main(int argc, char** argv) {
                 archi_mg::MgDraftGearController w_gear;
                 w_gear.reset(draft_gear);
                 for (uint32_t w = 0u; w < 2u; ++w) {
-                    if (!eng.forward_speculative_step(next_tok, 8u, sampler, w_gear, wtoks, err, !use_graph)) {
+                    if (!eng.forward_speculative_step(next_tok, 16u, sampler, w_gear, wtoks, err, !use_graph)) {
                         std::fprintf(stderr, "[architec-mg] FAIL warmup dflash step %u: %s\n", w, err.c_str());
                         return 1;
                     }
@@ -1170,26 +1172,29 @@ int main(int argc, char** argv) {
             std::printf(
                 "{\"version\":\"%s\",\"device\":\"%s\",\"load_ms\":%.2f,\"prompt_tokens\":%u,"
                 "\"vision_ms\":%.2f,\"prefill_ms\":%.2f,\"prefill_tok_s\":%.2f,\"graph_warmup_ms\":%.2f,\"decode_tokens\":%u,\"decode_ms\":%.2f,"
-                "\"decode_tok_s\":%.2f,\"graph_used\":%s,\"graph_records\":%u,\"verify_graph_records\":%u,"
+                "\"decode_tok_s\":%.2f,\"graph_used\":%s,\"graph_records\":%u,\"verify_graph_records\":%u,\"verify_m16_graph_records\":%u,"
                 "\"dflash_used\":%s,\"draft_gear\":\"%s\",\"spec_cycles\":%llu,\"gear0_steps\":%llu,"
-                "\"gear1_cycles\":%llu,\"gear2_cycles\":%llu,\"drafted_tokens\":%llu,\"accepted_drafts\":%llu,"
-                "\"mean_accept_len\":%.3f,\"draft_accept_rate\":%.4f,\"dflash_vram_bytes\":%llu,"
+                "\"gear1_cycles\":%llu,\"gear2_cycles\":%llu,\"gear3_cycles\":%llu,\"drafted_tokens\":%llu,\"accepted_drafts\":%llu,"
+                "\"mean_accept_len\":%.3f,\"draft_accept_rate\":%.4f,\"draft_ms\":%.2f,\"verify_ms\":%.2f,\"inject_ms\":%.2f,\"dflash_vram_bytes\":%llu,"
                 "\"cvec\":\"%s\",\"cvec_scale\":%.3f,"
-                "\"eviction_guard\":%s,\"vram_free_min_mib\":%llu,"
+                "\"eviction_guard\":%s,\"bf16_scratch_bytes\":%llu,\"vram_free_min_mib\":%llu,"
                 "\"kv_bytes\":%llu,\"weight_vram_bytes\":%llu}\n",
                 kArchitecMgVersion, eng.device_name().c_str(), load_ms, expanded_prompt_tokens,
                 vision_ms, pf_ms, pf_tps, graph_warmup_ms, dec_steps, dc_ms, dc_tps,
                 (use_dflash ? (eng.last_verify_used_graph() || eng.last_decode_used_graph()) : eng.last_decode_used_graph()) ? "true" : "false",
-                eng.graph_record_count(), eng.verify_graph_record_count(),
+                eng.graph_record_count(), eng.verify_graph_record_count(), eng.verify_m16_graph_record_count(),
                 use_dflash ? "true" : "false", archi_mg::mg_draft_gear_mode_name(draft_gear),
                 static_cast<unsigned long long>(gs.spec_cycles), static_cast<unsigned long long>(gs.gear0_steps),
                 static_cast<unsigned long long>(gs.gear1_cycles), static_cast<unsigned long long>(gs.gear2_cycles),
+                static_cast<unsigned long long>(gs.gear3_cycles),
                 static_cast<unsigned long long>(gs.total_drafted), static_cast<unsigned long long>(gs.total_accepted_drafts),
                 gs.mean_accept_len(), gs.draft_accept_rate(),
+                gs.draft_ms_total, gs.verify_ms_total, gs.inject_ms_total,
                 static_cast<unsigned long long>(eng.dflash_vram_bytes()),
                 eng.cvec_summary().c_str(),
                 eng.cvec_ctrl().req_scales[0],
                 eng.eviction_guard_armed() ? "true" : "false",
+                static_cast<unsigned long long>(eng.bf16_scratch_bytes()),
                 static_cast<unsigned long long>(vram_min),
                 static_cast<unsigned long long>(eng.kv().total_bytes()),
                 static_cast<unsigned long long>(eng.weight_vram_bytes()));

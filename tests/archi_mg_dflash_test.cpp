@@ -2,16 +2,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 ArcHitecture contributors (see own/LICENSE)
 //
-// tests/archi_mg_dflash_test.cpp - Phase MG-4 DFlash-2 & Fixed M=8 SYCL Graph Parity Test Suite:
-//   1. Multi-column direct Q4_K dp4a (T=1 vs T=5 vs T=8, single & pair-fused) -> 0-ULP bit-identical!
-//   2. Multi-column BF16 GEMM parity vs CPU oracle.
-//   3. DFlash-2 grouped 2-tap dynamic conv, non-causal SWA attention, and GPU Top-16 selector walk vs CPU.
-//   4. Synthetic 6-layer Muse Glimmer + 2-layer DFlash-2 GGUF End-to-End:
-//        - Fixed M=8 SYCL Command Graph Zero-Regraph across Gear 2 (active_m=8), Gear 1 (active_m=5), and CVec toggles
-//        - T=0.0 Greedy 100% exact token-sequence match: DFlash-2 ON == DFlash-2 OFF (CVec OFF, strict_guard ON, creative ON)
-//        - Atomic Global/SWA/DFlash KV rollback (`truncate_kv`) exact regeneration match
-//   5. Dynamic 3-gear EMA controller unit verification (Gear 2 <-> Gear 1 <-> Gear 0 + 32-step probe + parallel guard).
+// tests/archi_mg_dflash_test.cpp - Phase MG-5 On-the-Fly VNNI INT8 XMX, Zero-Scratch Prefill,
+// M=16 Fixed SYCL Graph & Dynamic 4-Gear Parity Test Suite:
+//   1. Strict 0-ULP Canonical Q4_K check: M=1 == M=5 == M=8 == M=11 == M=16 == T=128/512 VNNI XMX == SLM-int2!
+//      (Tests N=512, N=192 non-multiple-of-128 tail, and N=256 small-N + Xe2 micro-benchmark report)
+//   2. Small-M BF16 XMX GEMM parity vs CPU oracle (T=5, 8, 16 for DFlash-2 conv_proj).
+//   3. DFlash-2 grouped 2-tap dynamic conv, non-causal SWA attention (B=16), and GPU Top-16 selector walk (K=15) vs CPU.
+//   4. Dynamic 4-gear EMA controller unit verification (Gear 0 <-> 1 <-> 2 <-> 3, 2x 8/8 streak, <3.85 demotion).
+//   5. Synthetic 6-layer Muse Glimmer + 2-layer DFlash-2 GGUF End-to-End:
+//        - Zero-scratch Prefill confirmation (bf16_scratch_bytes == 0)
+//        - Fixed M=8 & M=16 SYCL Command Graphs Zero-Regraph across K4/K7/K15/Auto and CVec toggles
+//        - T=0.0 Greedy 100% exact token-sequence match: off == k4 == k7 == k15 == auto (CVec OFF/SG/CR)
+//        - Atomic Global/SWA/DFlash KV rollback (`truncate_kv`) exact regeneration match after M=16 step
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -206,85 +210,211 @@ int main() {
     std::fprintf(stderr, "[mg-dflash-test] device=%s\n", dev.get_info<sycl::info::device::name>().c_str());
 
     // =========================================================================
-    // 1. Multi-Column Direct Q4_K dp4a 0-ULP Bit-Identical Check (T=1 vs T=5 vs T=8)
+    // 1. Phase MG-5 Strict 0-ULP Q4_K Check (M=1 == M=5 == M=8 == M=11 == M=16 == T=512 VNNI XMX == SLM-int2)
     // =========================================================================
     {
-        const uint32_t N = 512u, K = 512u, M = 8u;
-        const auto w1 = make_q4k_matrix(N, K, 11u);
-        const auto w2 = make_q4k_matrix(N, K, 22u);
-        std::vector<float> X(M * K);
-        for (size_t i = 0u; i < X.size(); ++i) X[i] = std::sin(static_cast<float>(i) * 0.031f);
+        const bool has_i8_xmx = detail_mg_q::mg_device_supports_int8_xmx_cached(dev);
+        const bool has_bf16_xmx = detail_mg_q::mg_device_supports_bf16_xmx_cached(dev);
+        std::fprintf(stderr, "[mg-dflash-test] int8_xmx=%s bf16_xmx=%s\n",
+                     has_i8_xmx ? "YES" : "NO", has_bf16_xmx ? "YES" : "NO");
 
-        uint8_t* dw1 = sycl::malloc_device<uint8_t>(w1.size(), q);
-        uint8_t* dw2 = sycl::malloc_device<uint8_t>(w2.size(), q);
-        float* dX = sycl::malloc_device<float>(X.size(), q);
-        float* dY1_ref = sycl::malloc_device<float>(M * N, q);
-        float* dY2_ref = sycl::malloc_device<float>(M * N, q);
-        float* dY1_m8  = sycl::malloc_device<float>(M * N, q);
-        float* dY2_m8  = sycl::malloc_device<float>(M * N, q);
-        float* dY1_m5  = sycl::malloc_device<float>(M * N, q);
-        float* dY2_m5  = sycl::malloc_device<float>(M * N, q);
-        uint32_t* dAct = sycl::malloc_device<uint32_t>(1u, q);
-        auto* dXq = sycl::malloc_device<detail_mg_q::MgQ81Block>(M * (K / 32u), q);
+        auto check_q4k_0ulp_shape = [&](uint32_t N, uint32_t K, const char* tag) {
+            const uint32_t M_BIG = 512u;
+            const auto w1 = make_q4k_matrix(N, K, 11u + N);
+            const auto w2 = make_q4k_matrix(N, K, 22u + N);
+            std::vector<float> X(static_cast<size_t>(M_BIG) * K);
+            for (size_t i = 0u; i < X.size(); ++i) X[i] = std::sin(static_cast<float>(i) * 0.031f);
 
-        q.memcpy(dw1, w1.data(), w1.size());
-        q.memcpy(dw2, w2.data(), w2.size());
-        q.memcpy(dX, X.data(), X.size() * sizeof(float));
+            uint8_t* dw1 = sycl::malloc_device<uint8_t>(w1.size(), q);
+            uint8_t* dw2 = sycl::malloc_device<uint8_t>(w2.size(), q);
+            float* dX = sycl::malloc_device<float>(X.size(), q);
+            float* dY1_ref = sycl::malloc_device<float>(static_cast<size_t>(M_BIG) * N, q);
+            float* dY2_ref = sycl::malloc_device<float>(static_cast<size_t>(M_BIG) * N, q);
+            float* dY1_out = sycl::malloc_device<float>(static_cast<size_t>(M_BIG) * N, q);
+            float* dY2_out = sycl::malloc_device<float>(static_cast<size_t>(M_BIG) * N, q);
+            uint32_t* dAct = sycl::malloc_device<uint32_t>(1u, q);
+            auto* dXq = sycl::malloc_device<detail_mg_q::MgQ81Block>(static_cast<size_t>(M_BIG) * (K / 32u), q);
 
-        // Reference: M=1 per-token Q4kGemvCoalescedDp4aKernel
-        for (uint32_t t = 0u; t < M; ++t) {
-            launch_mg_quantize_q81(q, dX + t * K, dXq + t * (K / 32u), K);
-            launch_mg_gemv_t1_pair(q, dw1, kMgGgmlQ4_K, dY1_ref + t * N,
-                                   dw2, kMgGgmlQ4_K, dY2_ref + t * N,
-                                   dX + t * K, N, K, dXq + t * (K / 32u));
+            q.memcpy(dw1, w1.data(), w1.size());
+            q.memcpy(dw2, w2.data(), w2.size());
+            q.memcpy(dX, X.data(), X.size() * sizeof(float));
+
+            // Reference: M=1 Canonical Q4kGemvCoalescedDp4aKernel for tokens [0..15] and [504..511]
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                launch_mg_quantize_q81(q, dX + static_cast<size_t>(t) * K, dXq + static_cast<size_t>(t) * (K / 32u), K);
+                launch_mg_gemv_t1_pair(q, dw1, kMgGgmlQ4_K, dY1_ref + static_cast<size_t>(t) * N,
+                                       dw2, kMgGgmlQ4_K, dY2_ref + static_cast<size_t>(t) * N,
+                                       dX + static_cast<size_t>(t) * K, N, K, dXq + static_cast<size_t>(t) * (K / 32u));
+            }
+            for (uint32_t t = M_BIG - 8u; t < M_BIG; ++t) {
+                launch_mg_quantize_q81(q, dX + static_cast<size_t>(t) * K, dXq + static_cast<size_t>(t) * (K / 32u), K);
+                launch_mg_gemv_t1_pair(q, dw1, kMgGgmlQ4_K, dY1_ref + static_cast<size_t>(t) * N,
+                                       dw2, kMgGgmlQ4_K, dY2_ref + static_cast<size_t>(t) * N,
+                                       dX + static_cast<size_t>(t) * K, N, K, dXq + static_cast<size_t>(t) * (K / 32u));
+            }
+            std::vector<float> y1_ref(static_cast<size_t>(M_BIG) * N), y2_ref(static_cast<size_t>(M_BIG) * N);
+            q.memcpy(y1_ref.data(), dY1_ref, y1_ref.size() * sizeof(float));
+            q.memcpy(y2_ref.data(), dY2_ref, y2_ref.size() * sizeof(float)).wait();
+
+            auto verify_range = [&](uint32_t n_check_toks, uint32_t start_tok = 0u) -> float {
+                std::vector<float> y1(static_cast<size_t>(n_check_toks) * N), y2(static_cast<size_t>(n_check_toks) * N);
+                q.memcpy(y1.data(), dY1_out + static_cast<size_t>(start_tok) * N, y1.size() * sizeof(float));
+                q.memcpy(y2.data(), dY2_out + static_cast<size_t>(start_tok) * N, y2.size() * sizeof(float)).wait();
+                float md = 0.0f;
+                for (size_t i = 0u; i < y1.size(); ++i) {
+                    const size_t ri = static_cast<size_t>(start_tok) * N + i;
+                    md = (std::max)(md, std::fabs(y1_ref[ri] - y1[i]));
+                    md = (std::max)(md, std::fabs(y2_ref[ri] - y2[i]));
+                }
+                return md;
+            };
+
+            // (a) Masked Gear 1 (active_m=5 inside fixed M=8 launch)
+            const uint32_t act5 = 5u;
+            q.memcpy(dAct, &act5, sizeof(uint32_t));
+            launch_mg_quantize_q81_batch(q, dX, dXq, 8u, K, dAct);
+            launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, 8u, N, K, dXq, dAct);
+            const float d_m5 = verify_range(5u);
+
+            // (b) Full Gear 2 (active_m=8)
+            const uint32_t act8 = 8u;
+            q.memcpy(dAct, &act8, sizeof(uint32_t));
+            launch_mg_quantize_q81_batch(q, dX, dXq, 8u, K, dAct);
+            launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, 8u, N, K, dXq, dAct);
+            const float d_m8 = verify_range(8u);
+
+            // (c) Masked Gear 3 (active_m=11 inside fixed M=16 launch)
+            const uint32_t act11 = 11u;
+            q.memcpy(dAct, &act11, sizeof(uint32_t));
+            launch_mg_quantize_q81_batch(q, dX, dXq, 16u, K, dAct);
+            launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, 16u, N, K, dXq, dAct);
+            const float d_m11 = verify_range(11u);
+
+            // (d) Full Gear 3 (active_m=16)
+            const uint32_t act16 = 16u;
+            q.memcpy(dAct, &act16, sizeof(uint32_t));
+            launch_mg_quantize_q81_batch(q, dX, dXq, 16u, K, dAct);
+            launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, 16u, N, K, dXq, dAct);
+            const float d_m16 = verify_range(16u);
+
+            // (e) Zero-scratch Prefill T=512 (WM=64) and WM=128
+            launch_mg_quantize_q81_batch(q, dX, dXq, M_BIG, K, nullptr);
+            launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, M_BIG, N, K, dXq, nullptr);
+            const float d_p512_head = verify_range(16u, 0u);
+            const float d_p512_tail = verify_range(8u, M_BIG - 8u);
+            float d_p512_wm128 = 0.0f;
+            if (has_i8_xmx) {
+                launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1_out, dY2_out, M_BIG, N, K, false, nullptr, 8);
+                d_p512_wm128 = (std::max)(verify_range(16u, 0u), verify_range(8u, M_BIG - 8u));
+            }
+
+            // (f) Canonical SLM-int2 fallback check (M=8)
+            launch_mg_q4k_gemm_multicol_dp4a(q, dw1, dw2, dXq, dY1_out, dY2_out, 8u, N, K, false, nullptr);
+            const float d_slm = verify_range(8u);
+
+            CHECK(d_m5 == 0.0f && d_m8 == 0.0f, "Q4_K M=5/M=8 VNNI XMX must be 0-ULP identical to M=1 GEMV");
+            CHECK(d_m11 == 0.0f && d_m16 == 0.0f, "Q4_K M=11/M=16 VNNI XMX must be 0-ULP identical to M=1 GEMV");
+            CHECK(d_p512_head == 0.0f && d_p512_tail == 0.0f && d_p512_wm128 == 0.0f,
+                  "Q4_K T=512 Prefill VNNI XMX (WM=64 & WM=128) must be 0-ULP identical to M=1 GEMV");
+            CHECK(d_slm == 0.0f, "Q4_K Canonical SLM-int2 fallback must be 0-ULP identical to M=1 GEMV");
+            std::fprintf(stderr,
+                         "[mg-dflash-test] [PASS] Q4_K 0-ULP (%s N=%u K=%u): m5=%.1e m8=%.1e m11=%.1e m16=%.1e p512=%.1e/%.1e wm128=%.1e slm=%.1e\n",
+                         tag, N, K, d_m5, d_m8, d_m11, d_m16, d_p512_head, d_p512_tail, d_p512_wm128, d_slm);
+
+            sycl::free(dw1, q); sycl::free(dw2, q); sycl::free(dX, q);
+            sycl::free(dY1_ref, q); sycl::free(dY2_ref, q);
+            sycl::free(dY1_out, q); sycl::free(dY2_out, q);
+            sycl::free(dAct, q); sycl::free(dXq, q);
+        };
+
+        check_q4k_0ulp_shape(512u, 512u, "std-WN128");
+        check_q4k_0ulp_shape(192u, 512u, "tail-N192");
+        check_q4k_0ulp_shape(256u, 512u, "small-N256");
+
+        // 1b. Xe2 Micro-Benchmark: Old SLM-int2 vs New VNNI INT8 XMX (M=8, M=16, Prefill T=128)
+        if (has_i8_xmx) {
+            const uint32_t N_b = 4096u, K_b = 4096u, T_pf = 128u;
+            const auto w1 = make_q4k_matrix(N_b, K_b, 77u);
+            const auto w2 = make_q4k_matrix(N_b, K_b, 88u);
+            std::vector<float> X(static_cast<size_t>(T_pf) * K_b, 0.25f);
+            uint8_t* dw1 = sycl::malloc_device<uint8_t>(w1.size(), q);
+            uint8_t* dw2 = sycl::malloc_device<uint8_t>(w2.size(), q);
+            float* dX = sycl::malloc_device<float>(X.size(), q);
+            float* dY1 = sycl::malloc_device<float>(static_cast<size_t>(T_pf) * N_b, q);
+            float* dY2 = sycl::malloc_device<float>(static_cast<size_t>(T_pf) * N_b, q);
+            auto* dXq = sycl::malloc_device<detail_mg_q::MgQ81Block>(static_cast<size_t>(T_pf) * (K_b / 32u), q);
+            q.memcpy(dw1, w1.data(), w1.size());
+            q.memcpy(dw2, w2.data(), w2.size());
+            q.memcpy(dX, X.data(), X.size() * sizeof(float));
+            launch_mg_quantize_q81_batch(q, dX, dXq, T_pf, K_b, nullptr);
+            q.wait();
+
+            auto bench_ms = [&](int reps, auto&& fn) -> double {
+                fn(); q.wait();
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < reps; ++r) fn();
+                q.wait();
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+            };
+            const double wbytes = 2.0 * static_cast<double>(w1.size());
+            const double ms_m1  = bench_ms(6, [&] { launch_mg_gemv_t1_pair(q, dw1, kMgGgmlQ4_K, dY1, dw2, kMgGgmlQ4_K, dY2, dX, N_b, K_b, dXq); });
+            const double ms_old = bench_ms(6, [&] { launch_mg_q4k_gemm_multicol_dp4a(q, dw1, dw2, dXq, dY1, dY2, 8u, N_b, K_b, false, nullptr); });
+            const double ms_m8  = bench_ms(6, [&] { launch_mg_q4k_vnni_xmx(q, dw1, dw2, dXq, dY1, dY2, 8u, N_b, K_b, false, nullptr); });
+            const double ms_m16 = bench_ms(6, [&] { launch_mg_q4k_vnni_xmx(q, dw1, dw2, dXq, dY1, dY2, 16u, N_b, K_b, false, nullptr); });
+            const double ms_p64 = bench_ms(4, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, T_pf, N_b, K_b, false, nullptr, 7); });
+            const double ms_p128= bench_ms(4, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, T_pf, N_b, K_b, false, nullptr, 8); });
+            std::fprintf(stderr,
+                         "[mg-dflash-test] [BENCH-Xe2 pair 2x(4096x4096) %.2f MB] M=1 %.3f ms (%.1f GB/s) | "
+                         "M=8 SLM-int2 %.3f ms (%.1f GB/s) vs VNNI-XMX %.3f ms (%.1f GB/s, %.2fx) | "
+                         "M=16 VNNI-XMX %.3f ms (%.1f GB/s) | T=128 WM64 %.3f ms / WM128 %.3f ms\n",
+                         wbytes / 1e6,
+                         ms_m1, wbytes / (ms_m1 * 1e6),
+                         ms_old, wbytes / (ms_old * 1e6),
+                         ms_m8, wbytes / (ms_m8 * 1e6), ms_old / ms_m8,
+                         ms_m16, wbytes / (ms_m16 * 1e6),
+                         ms_p64, ms_p128);
+            sycl::free(dw1, q); sycl::free(dw2, q); sycl::free(dX, q);
+            sycl::free(dY1, q); sycl::free(dY2, q); sycl::free(dXq, q);
         }
 
-        // Test 1: Full M=8 multi-column pair dp4a
-        const uint32_t act8 = 8u;
-        q.memcpy(dAct, &act8, sizeof(uint32_t));
-        launch_mg_quantize_q81_batch(q, dX, dXq, M, K, dAct);
-        launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_m8, dw2, kMgGgmlQ4_K, dY2_m8, dX, M, N, K, dXq, dAct);
+        // 1c. Small-M BF16 XMX GEMM parity (DFlash-2 conv_proj N=1664, K=512 for T=5, 8, 16)
+        {
+            const uint32_t Nb = 1664u, Kb = 512u;
+            const auto wb = make_bf16_matrix(Nb, Kb, 333u, 0.05f);
+            uint8_t* dwb = sycl::malloc_device<uint8_t>(wb.size(), q);
+            q.memcpy(dwb, wb.data(), wb.size());
+            for (uint32_t Tb : {5u, 8u, 16u}) {
+                std::vector<float> Xb(static_cast<size_t>(Tb) * Kb);
+                for (size_t i = 0; i < Xb.size(); ++i) Xb[i] = std::cos(static_cast<float>(i) * 0.023f);
+                std::vector<float> y_cpu(static_cast<size_t>(Tb) * Nb, 0.0f), y_gpu(static_cast<size_t>(Tb) * Nb, 0.0f);
+                mg_linear_cpu(wb.data(), kMgGgmlBF16, static_cast<size_t>(Kb) * 2u, Xb.data(), y_cpu.data(), Tb, Nb, Kb);
 
-        // Test 2: Masked Gear 1 (active_m = 5 inside fixed M=8 launch)
-        const uint32_t act5 = 5u;
-        q.memcpy(dAct, &act5, sizeof(uint32_t));
-        launch_mg_quantize_q81_batch(q, dX, dXq, M, K, dAct);
-        launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_m5, dw2, kMgGgmlQ4_K, dY2_m5, dX, M, N, K, dXq, dAct);
-
-        std::vector<float> y1_ref(M * N), y2_ref(M * N), y1_m8(M * N), y2_m8(M * N), y1_m5(M * N), y2_m5(M * N);
-        q.memcpy(y1_ref.data(), dY1_ref, M * N * sizeof(float));
-        q.memcpy(y2_ref.data(), dY2_ref, M * N * sizeof(float));
-        q.memcpy(y1_m8.data(),  dY1_m8,  M * N * sizeof(float));
-        q.memcpy(y2_m8.data(),  dY2_m8,  M * N * sizeof(float));
-        q.memcpy(y1_m5.data(),  dY1_m5,  M * N * sizeof(float));
-        q.memcpy(y2_m5.data(),  dY2_m5,  M * N * sizeof(float)).wait();
-
-        float max_d8 = 0.0f, max_d5 = 0.0f;
-        for (size_t i = 0u; i < M * N; ++i) {
-            max_d8 = (std::max)(max_d8, std::fabs(y1_ref[i] - y1_m8[i]));
-            max_d8 = (std::max)(max_d8, std::fabs(y2_ref[i] - y2_m8[i]));
+                float* dXb = sycl::malloc_device<float>(Xb.size(), q);
+                float* dYb = sycl::malloc_device<float>(y_gpu.size(), q);
+                uint16_t* dXbf = sycl::malloc_device<uint16_t>(Xb.size(), q);
+                q.memcpy(dXb, Xb.data(), Xb.size() * sizeof(float));
+                launch_mg_linear(q, dwb, kMgGgmlBF16, dXb, dYb, Tb, Nb, Kb, nullptr, 0u, false, nullptr, nullptr, dXbf);
+                q.memcpy(y_gpu.data(), dYb, y_gpu.size() * sizeof(float)).wait();
+                double e2 = 0.0, r2 = 0.0;
+                for (size_t i = 0; i < y_cpu.size(); ++i) {
+                    const double d = static_cast<double>(y_cpu[i]) - static_cast<double>(y_gpu[i]);
+                    e2 += d * d; r2 += static_cast<double>(y_cpu[i]) * static_cast<double>(y_cpu[i]);
+                }
+                const double rel = std::sqrt(e2 / (std::max)(1e-30, r2));
+                CHECK(rel < 5e-3, "Small-M BF16 XMX GEMM parity vs CPU oracle (T=5/8/16)");
+                sycl::free(dXb, q); sycl::free(dYb, q); sycl::free(dXbf, q);
+            }
+            sycl::free(dwb, q);
+            std::fprintf(stderr, "[mg-dflash-test] [PASS] Small-M BF16 XMX GEMM parity (T=5/8/16, N=1664, K=512)\n");
         }
-        for (size_t i = 0u; i < 5u * N; ++i) {
-            max_d5 = (std::max)(max_d5, std::fabs(y1_ref[i] - y1_m5[i]));
-            max_d5 = (std::max)(max_d5, std::fabs(y2_ref[i] - y2_m5[i]));
-        }
-        CHECK(max_d8 == 0.0f, "Q4_K multi-column M=8 dp4a must be 0-ULP identical to M=1 GEMV");
-        CHECK(max_d5 == 0.0f, "Q4_K multi-column masked M=5 dp4a must be 0-ULP identical to M=1 GEMV");
-        std::fprintf(stderr, "[mg-dflash-test] [PASS] Q4_K multi-col SLM-int2 dp4a 0-ULP check: max_d8=%.1e max_d5=%.1e\n", max_d8, max_d5);
-
-        sycl::free(dw1, q); sycl::free(dw2, q); sycl::free(dX, q);
-        sycl::free(dY1_ref, q); sycl::free(dY2_ref, q);
-        sycl::free(dY1_m8, q); sycl::free(dY2_m8, q);
-        sycl::free(dY1_m5, q); sycl::free(dY2_m5, q);
-        sycl::free(dAct, q); sycl::free(dXq, q);
     }
 
     // =========================================================================
     // 2. DFlash-2 Conv + Non-Causal SWA Attn + Top-16 Selector GPU vs CPU Parity
     // =========================================================================
     {
-        // 2a. Grouped 2-tap Dynamic Conv (side 0 & side 1)
-        const uint32_t B = 8u, D = 256u, Ksz = 2u, Grp = 16u, Ng = D / Grp;
+        // 2a. Grouped 2-tap Dynamic Conv (side 0 & side 1, B=16 for K=15!)
+        const uint32_t B = 16u, D = 256u, Ksz = 2u, Grp = 16u, Ng = D / Grp;
         std::vector<float> x(B * D), dyn(B * 2 * Ksz * Ng), base(2 * Ksz * D);
         for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(static_cast<float>(i) * 0.07f);
         for (size_t i = 0; i < dyn.size(); ++i) dyn[i] = std::cos(static_cast<float>(i) * 0.13f) * 0.2f;
@@ -344,8 +474,8 @@ int main() {
         CHECK(me_a < 2e-3f, "DFlash-2 non-causal SWA attention GPU/CPU parity");
         sycl::free(dQ, q); sycl::free(dKb, q); sycl::free(dVb, q); sycl::free(dCk, q); sycl::free(dCv, q); sycl::free(dAo, q);
 
-        // 2c. GPU Top-16 + Left-to-Right Pairwise Path Selector Walk vs CPU
-        const uint32_t Ks = 7u, V = 1024u, Tk = 16u, Rk = 64u;
+        // 2c. GPU Top-16 + Left-to-Right Pairwise Path Selector Walk vs CPU (K=15!)
+        const uint32_t Ks = 15u, V = 1024u, Tk = 16u, Rk = 64u;
         std::vector<float> logits(Ks * V), gate(Ks * Rk);
         for (size_t i = 0; i < logits.size(); ++i) logits[i] = std::sin(static_cast<float>(i) * 0.23f) * 3.0f;
         for (size_t i = 0; i < gate.size(); ++i) gate[i] = std::cos(static_cast<float>(i) * 0.19f) * 0.5f;
@@ -397,10 +527,18 @@ int main() {
     }
 
     // =========================================================================
-    // 3. Dynamic 3-Gear Controller Unit Verification
+    // 3. Dynamic 4-Gear EMA Controller Unit Verification (Gear 0 <-> 1 <-> 2 <-> 3)
     // =========================================================================
     {
+        MgDraftGearMode parsed{};
+        CHECK(parse_mg_draft_gear_mode("k15", parsed) && parsed == MgDraftGearMode::K15, "parse k15 mode");
+        CHECK(std::string(mg_draft_gear_mode_name(MgDraftGearMode::K15)) == "k15", "k15 mode name");
+
         MgDraftGearController gc;
+        gc.reset(MgDraftGearMode::K15);
+        CHECK(gc.select_k(32u, 1u) == 15u, "Forced K15 selects K=15");
+        CHECK(gc.select_k(10u, 1u) == 9u, "Forced K15 respects remaining_budget - 1");
+
         gc.reset(MgDraftGearMode::Auto, 2u);
         CHECK(gc.select_k(32u, 1u) == 7u, "Auto initial Gear 2 selects K=7");
         CHECK(gc.select_k(32u, 2u) == 0u, "Parallel request (>1) forces Gear 0 (K=0)");
@@ -412,17 +550,26 @@ int main() {
         }
         CHECK(gc.stats().current_gear == 0u, "Low acceptance EMA drops to Gear 0");
         CHECK(gc.select_k(64u, 1u) == 0u, "Gear 0 returns K=0 during cooldown");
-        // Advance 32 Gear 0 steps -> next step triggers Gear 1 periodic probe
+        // Advance kProbeInterval Gear 0 steps -> next step triggers Gear 1 periodic probe
         for (uint32_t i = 0u; i < MgDraftGearController::kProbeInterval; ++i) {
             CHECK(gc.select_k(64u, 1u) == 0u, "Gear 0 cooldown step stays K=0");
             gc.observe(0u, 1u);
         }
         CHECK(gc.select_k(64u, 1u) == 4u, "Post-cooldown step triggers Gear 1 (K=4) probe");
-        // High acceptance promotes back to Gear 2 (K=7)
-        for (int i = 0; i < 6; ++i) gc.observe(4u, 5u);
-        CHECK(gc.stats().current_gear == 2u, "High acceptance promotes back to Gear 2");
-        CHECK(gc.select_k(64u, 1u) == 7u, "Promoted Gear 2 selects K=7");
-        std::fprintf(stderr, "[mg-dflash-test] [PASS] Dynamic 3-gear EMA controller verified\n");
+        // Moderate acceptance (~3.0) promotes to Gear 2 (K=7) without falsely jumping to Gear 3
+        for (int i = 0; i < 6; ++i) gc.observe(4u, 3u);
+        CHECK(gc.stats().current_gear == 2u, "Moderate acceptance (~3.0) promotes to Gear 2 (not Gear 3)");
+        CHECK(gc.select_k(64u, 1u) == 7u, "Gear 2 selects K=7");
+        // 2 consecutive 8/8 full accepts immediately boost Gear 2 -> Gear 3 (K=15)
+        gc.observe(7u, 8u);
+        gc.observe(7u, 8u);
+        CHECK(gc.stats().current_gear == 3u, "2 consecutive 8/8 full accepts promote Gear 2 -> Gear 3");
+        CHECK(gc.select_k(64u, 1u) == 15u, "Promoted Gear 3 selects K=15");
+        // Drop acceptance to ~3.0 -> EMA falls below 3.85 and immediately demotes Gear 3 -> Gear 2
+        for (int i = 0; i < 6; ++i) gc.observe(15u, 3u);
+        CHECK(gc.stats().current_gear == 2u, "EMA < 3.85 immediately demotes Gear 3 -> Gear 2");
+        CHECK(gc.stats().gear3_cycles == 6u, "gear3_cycles tracked accurately");
+        std::fprintf(stderr, "[mg-dflash-test] [PASS] Dynamic 4-gear EMA controller verified\n");
     }
 
     // =========================================================================
@@ -567,6 +714,7 @@ int main() {
         cfg.enable_eviction_guard = false;
         std::string err;
         CHECK(eng.load(cfg, err), "Load synthetic target engine");
+        CHECK(eng.bf16_scratch_bytes() == 0u, "Phase MG-5B: Pure Q4_K model allocates 0 B d_bf16_scratch_");
         CHECK(eng.load_dflash(df_path, err), "Load synthetic DFlash-2 drafter");
 
         cvec::MgCvecLoadOptions copts{};
@@ -609,38 +757,50 @@ int main() {
             return true;
         };
 
-        // (a) CVec OFF: DFlash-2 OFF vs K7 vs K4 vs Auto must produce 100% identical 20-token greedy sequence
+        // (a) CVec OFF: DFlash-2 OFF vs K7 vs K4 vs K15 vs Auto must produce 100% identical 20-token greedy sequence
         eng.set_cvec_control(MgCvecMode::Off, 0.0f, 1u, 4u, cvec::MgCvecApplyTarget::BlockEnd, 1u);
-        std::vector<int32_t> seq_off, seq_k7, seq_k4, seq_auto;
-        uint32_t vgr_k7 = 0u, vgr_k4 = 0u, vgr_auto = 0u;
+        std::vector<int32_t> seq_off, seq_k7, seq_k4, seq_k15, seq_auto;
+        uint32_t vgr_k7 = 0u, vgr_k4 = 0u, vgr_k15 = 0u, vgr_auto = 0u;
         CHECK(run_greedy_seq(MgDraftGearMode::Off, seq_off), "Run greedy baseline (DFlash OFF, CVec OFF)");
         CHECK(run_greedy_seq(MgDraftGearMode::K7, seq_k7, &vgr_k7), "Run greedy DFlash K7 (CVec OFF)");
         CHECK(run_greedy_seq(MgDraftGearMode::K4, seq_k4, &vgr_k4), "Run greedy DFlash K4 (CVec OFF)");
+        CHECK(run_greedy_seq(MgDraftGearMode::K15, seq_k15, &vgr_k15), "Run greedy DFlash K15 (CVec OFF)");
+        const uint32_t vgr16_k15 = eng.verify_m16_graph_record_count();
         CHECK(run_greedy_seq(MgDraftGearMode::Auto, seq_auto, &vgr_auto), "Run greedy DFlash Auto (CVec OFF)");
         CHECK(seq_off == seq_k7,   "T=0.0 Greedy CVec OFF: DFlash K7 == DFlash OFF (100% identical)");
         CHECK(seq_off == seq_k4,   "T=0.0 Greedy CVec OFF: DFlash K4 == DFlash OFF (100% identical)");
+        CHECK(seq_off == seq_k15,  "T=0.0 Greedy CVec OFF: DFlash K15 == DFlash OFF (100% identical)");
         CHECK(seq_off == seq_auto, "T=0.0 Greedy CVec OFF: DFlash Auto == DFlash OFF (100% identical)");
-        CHECK(vgr_k7 == 1u && vgr_k4 == 1u && vgr_auto == 1u, "Single fixed M=8 SYCL Graph recorded exactly once across K7/K4/Auto");
+        CHECK(vgr_k7 == 1u && vgr_k4 == 1u && vgr_k15 == 1u && vgr_auto == 1u,
+              "Fixed M=8 SYCL Graph recorded exactly once across K7/K4/K15/Auto");
+        CHECK(vgr16_k15 == 1u && eng.verify_m16_graph_record_count() == 1u,
+              "Fixed M=16 SYCL Graph recorded exactly once across K15/Auto");
 
-        // (b) CVec strict_guard (AdditiveRms) ON: DFlash-2 ON == DFlash-2 OFF & Zero-Regraph
+        // (b) CVec strict_guard (AdditiveRms) ON: DFlash-2 K7 & K15 == DFlash-2 OFF & Zero-Regraph
         eng.set_cvec_control(MgCvecMode::AdditiveRms, 0.35f, 1u, 4u, cvec::MgCvecApplyTarget::BlockEnd, 1u);
-        std::vector<int32_t> sg_off, sg_k7;
+        std::vector<int32_t> sg_off, sg_k7, sg_k15;
         uint32_t vgr_sg = 0u;
         CHECK(run_greedy_seq(MgDraftGearMode::Off, sg_off), "Run greedy baseline (strict_guard ON)");
         CHECK(run_greedy_seq(MgDraftGearMode::K7, sg_k7, &vgr_sg), "Run greedy DFlash K7 (strict_guard ON)");
-        CHECK(sg_off == sg_k7, "T=0.0 Greedy strict_guard ON: DFlash K7 == DFlash OFF (100% identical)");
-        CHECK(vgr_sg == 1u, "Zero-Regraph preserved under strict_guard inside M=8 Graph");
+        CHECK(run_greedy_seq(MgDraftGearMode::K15, sg_k15, &vgr_sg), "Run greedy DFlash K15 (strict_guard ON)");
+        CHECK(sg_off == sg_k7,  "T=0.0 Greedy strict_guard ON: DFlash K7 == DFlash OFF (100% identical)");
+        CHECK(sg_off == sg_k15, "T=0.0 Greedy strict_guard ON: DFlash K15 == DFlash OFF (100% identical)");
+        CHECK(vgr_sg == 1u && eng.verify_m16_graph_record_count() == 1u,
+              "Zero-Regraph preserved under strict_guard inside M=8 & M=16 Graphs");
 
-        // (c) CVec creative (ProjectOrth) ON: DFlash-2 ON == DFlash-2 OFF & Zero-Regraph
+        // (c) CVec creative (ProjectOrth) ON: DFlash-2 K7 & K15 == DFlash-2 OFF & Zero-Regraph
         eng.set_cvec_control(MgCvecMode::ProjectOrth, 1.0f, 1u, 4u, cvec::MgCvecApplyTarget::BlockEnd, 1u);
-        std::vector<int32_t> cr_off, cr_k7;
+        std::vector<int32_t> cr_off, cr_k7, cr_k15;
         uint32_t vgr_cr = 0u;
         CHECK(run_greedy_seq(MgDraftGearMode::Off, cr_off), "Run greedy baseline (creative ON)");
         CHECK(run_greedy_seq(MgDraftGearMode::K7, cr_k7, &vgr_cr), "Run greedy DFlash K7 (creative ON)");
-        CHECK(cr_off == cr_k7, "T=0.0 Greedy creative ON: DFlash K7 == DFlash OFF (100% identical)");
-        CHECK(vgr_cr == 1u, "Zero-Regraph preserved under creative inside M=8 Graph");
+        CHECK(run_greedy_seq(MgDraftGearMode::K15, cr_k15, &vgr_cr), "Run greedy DFlash K15 (creative ON)");
+        CHECK(cr_off == cr_k7,  "T=0.0 Greedy creative ON: DFlash K7 == DFlash OFF (100% identical)");
+        CHECK(cr_off == cr_k15, "T=0.0 Greedy creative ON: DFlash K15 == DFlash OFF (100% identical)");
+        CHECK(vgr_cr == 1u && eng.verify_m16_graph_record_count() == 1u,
+              "Zero-Regraph preserved under creative inside M=8 & M=16 Graphs");
 
-        // (d) Atomic KV rollback test (`truncate_kv` rewinds Global, SWA, and DFlash-2 KV simultaneously)
+        // (d) Atomic KV rollback test (`truncate_kv` rewinds Global, SWA, and DFlash-2 KV simultaneously after K=15!)
         eng.set_cvec_control(MgCvecMode::Off, 0.0f, 1u, 4u, cvec::MgCvecApplyTarget::BlockEnd, 1u);
         eng.reset_kv();
         std::vector<float> lg;
@@ -649,27 +809,28 @@ int main() {
         CHECK(eng.dflash_kv_n_past() == snap_pos, "DFlash KV n_past matches target KV after prefill");
         MgSamplingParams sp0{}; sp0.temperature = 0.0f;
         MgTokenSampler sam0; sam0.reset(sp0, V);
-        MgDraftGearController gc0; gc0.reset(MgDraftGearMode::K7);
+        MgDraftGearController gc0; gc0.reset(MgDraftGearMode::K15);
         const int32_t first_tok = sam0.sample(lg.data());
         std::vector<int32_t> run_a = {first_tok}, step_t;
         int32_t cur = first_tok;
-        while (run_a.size() < 12u) {
-            CHECK(eng.forward_speculative_step(cur, 12u - static_cast<uint32_t>(run_a.size()), sam0, gc0, step_t, err), "Rollback run A step");
-            for (int32_t nt : step_t) { if (run_a.size() < 12u) { run_a.push_back(nt); cur = nt; } }
+        while (run_a.size() < 20u) {
+            CHECK(eng.forward_speculative_step(cur, 20u - static_cast<uint32_t>(run_a.size()), sam0, gc0, step_t, err), "Rollback run A step (K15)");
+            for (int32_t nt : step_t) { if (run_a.size() < 20u) { run_a.push_back(nt); cur = nt; } }
         }
-        CHECK(eng.kv().n_past() == eng.dflash_kv_n_past(), "Target & DFlash KV stay synchronized after speculative steps");
+        CHECK(eng.kv().n_past() == eng.dflash_kv_n_past(), "Target & DFlash KV stay synchronized after K15 speculative steps");
         // Now atomically truncate back to `snap_pos` (prompt end) and re-run!
         CHECK(eng.truncate_kv(snap_pos), "Atomic truncate_kv back to prompt end");
         CHECK(eng.kv().n_past() == snap_pos && eng.dflash_kv_n_past() == snap_pos, "Both target and DFlash KV truncated to snap_pos");
         std::vector<int32_t> run_b = {first_tok};
         cur = first_tok;
-        gc0.reset(MgDraftGearMode::K7);
-        while (run_b.size() < 12u) {
-            CHECK(eng.forward_speculative_step(cur, 12u - static_cast<uint32_t>(run_b.size()), sam0, gc0, step_t, err), "Rollback run B step");
-            for (int32_t nt : step_t) { if (run_b.size() < 12u) { run_b.push_back(nt); cur = nt; } }
+        gc0.reset(MgDraftGearMode::K15);
+        while (run_b.size() < 20u) {
+            CHECK(eng.forward_speculative_step(cur, 20u - static_cast<uint32_t>(run_b.size()), sam0, gc0, step_t, err), "Rollback run B step (K15)");
+            for (int32_t nt : step_t) { if (run_b.size() < 20u) { run_b.push_back(nt); cur = nt; } }
         }
-        CHECK(run_a == run_b, "Regeneration after atomic truncate_kv matches original 100%");
-        std::fprintf(stderr, "[mg-dflash-test] [PASS] E2E Greedy 100%% parity (CVec OFF/SG/CR), Zero-Regraph (vgr=%u), Atomic KV Rollback\n", vgr_cr);
+        CHECK(run_a == run_b, "Regeneration after M=16 atomic truncate_kv matches original 100%");
+        std::fprintf(stderr, "[mg-dflash-test] [PASS] E2E Greedy 100%% parity (OFF/K4/K7/K15/Auto x CVec OFF/SG/CR), Zero-Regraph (m8=%u m16=%u), M=16 Rollback\n",
+                     vgr_cr, eng.verify_m16_graph_record_count());
 
         eng.release();
         std::error_code ec;

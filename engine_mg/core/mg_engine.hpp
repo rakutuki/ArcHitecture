@@ -170,6 +170,7 @@ public:
 #if ARCHI_MG_HAS_SYCL_GRAPH
         decode_graph_.reset();
         verify_m8_graph_.reset();
+        verify_m16_graph_.reset();
 #endif
         if (q_) {
             try { q_->wait(); } catch (...) {}
@@ -201,6 +202,7 @@ public:
             cvec_host_ = cvec::MgCvecHostData{};
             graph_record_count_ = 0u;
             verify_graph_record_count_ = 0u;
+            verify_m16_graph_record_count_ = 0u;
             verify_graph_usable_ = true;
             last_verify_used_graph_ = false;
             dflash_tap_slots_.clear();
@@ -254,6 +256,7 @@ public:
         model_.close();
         weight_vram_bytes_ = 0u;
         bf16_scratch_elems_ = 0u;
+        max_q81_tokens_ = 0u;
         loaded_ = false;
     }
 
@@ -299,6 +302,8 @@ public:
         return (std::max)(dflash_.n_past(), p_end);
     }
     uint32_t verify_graph_record_count() const noexcept { return verify_graph_record_count_; }
+    uint32_t verify_m16_graph_record_count() const noexcept { return verify_m16_graph_record_count_; }
+    uint64_t bf16_scratch_bytes() const noexcept { return static_cast<uint64_t>(bf16_scratch_elems_) * sizeof(uint16_t); }
     bool last_verify_used_graph() const noexcept { return last_verify_used_graph_; }
 
     /// Load DFlash-2 5-layer non-causal block-diffusion drafter & allocate fixed M=8 verification workspace.
@@ -320,9 +325,10 @@ public:
             if (lidx < hp.num_hidden_layers) dflash_tap_slots_[lidx] = static_cast<int32_t>(s);
         }
 #if ARCHI_MG_HAS_SYCL_GRAPH
-        // Reset M=1 graph if already recorded before DFlash-2 was attached, so Gear 0 captures M=1 taps.
+        // Reset M=1/M=8/M=16 graphs if already recorded before DFlash-2 was attached, so taps are captured.
         decode_graph_.reset();
         verify_m8_graph_.reset();
+        verify_m16_graph_.reset();
 #endif
         verify_graph_usable_ = true;
         return true;
@@ -734,10 +740,10 @@ public:
         return true;
     }
 
-    /// Single fixed M=8 SYCL Command Graph parallel verification step (`1 <= active_m <= 8`):
-    ///   * Reuses ONE recorded M=8 SYCL Command Graph across Gear 1 (active_m=5) and Gear 2 (active_m=8)
-    ///     by updating only device `*d_pos_` and `*d_active_m_` (zero graph re-capture, zero BF16 expansion).
-    ///   * Dual-Mode ControlVector (strict_guard / creative) remains Zero-Regraph active inside M=8 verification.
+    /// Fixed M=8 / M=16 SYCL Command Graph parallel verification step (`1 <= active_m <= 16`):
+    ///   * `1 <= active_m <= 8`: reuses recorded M=8 Graph (`verify_m8_graph_`) across Gear 1 (active_m=5) & Gear 2 (active_m=8).
+    ///   * `9 <= active_m <= 16`: reuses recorded M=16 Graph (`verify_m16_graph_`) for Gear 3 (K=15, active_m=16).
+    ///   * Dual-Mode ControlVector (strict_guard / creative) remains Zero-Regraph active inside BOTH M=8 and M=16 Graphs.
     ///   * Writes 5-layer target residual taps into `d_tap_m8_` for immediate post-verification DFlash-2 injection.
     ///   * Advances `kv_` by `active_m`; caller may atomically roll back via `truncate_kv(pos0 + n_accepted)`.
     bool forward_verify_m8(const std::vector<int32_t>& tokens,
@@ -748,7 +754,7 @@ public:
         if (!loaded_ || !q_) { err = "engine not loaded"; return false; }
         const uint32_t active_m = static_cast<uint32_t>(tokens.size());
         if (active_m == 0u || active_m > kMgDFlashMaxVerifyM) {
-            err = "forward_verify_m8 requires 1..8 tokens";
+            err = "forward_verify_m8 requires 1..16 tokens";
             return false;
         }
         const auto& hp = model_.config();
@@ -774,20 +780,23 @@ public:
         *h_pin_active_m_ = active_m;
 
         const bool want_graph = cfg_.use_graph && !force_no_graph && verify_graph_usable_;
+        const bool use_m16 = (active_m > kMgDFlashVerifyM8);
         bool ran_graph = false;
 
 #if ARCHI_MG_HAS_SYCL_GRAPH
         if (want_graph) {
-            if (!verify_m8_graph_.has_value()) {
-                if (!record_verify_m8_graph()) {
+            auto& target_graph = use_m16 ? verify_m16_graph_ : verify_m8_graph_;
+            if (!target_graph.has_value()) {
+                const uint32_t kM = use_m16 ? kMgDFlashMaxVerifyM : kMgDFlashVerifyM8;
+                if (!record_verify_graph(kM, target_graph, use_m16)) {
                     verify_graph_usable_ = false;
                 }
             }
-            if (verify_m8_graph_.has_value()) {
+            if (target_graph.has_value()) {
                 q_->memcpy(d_embd_, h_pin_embd_m8_, static_cast<size_t>(active_m) * D * sizeof(float));
                 q_->memcpy(d_pos_, h_pin_pos_, sizeof(uint32_t));
                 q_->memcpy(d_active_m_, h_pin_active_m_, sizeof(uint32_t));
-                q_->ext_oneapi_graph(*verify_m8_graph_);
+                q_->ext_oneapi_graph(*target_graph);
                 if (out_logits_opt != nullptr) {
                     q_->memcpy(h_pin_logits_m8_, d_logits_m8_,
                                static_cast<size_t>(active_m) * hp.vocab_size * sizeof(float));
@@ -798,6 +807,7 @@ public:
         }
 #else
         (void) want_graph;
+        (void) use_m16;
 #endif
 
         if (!ran_graph) {
@@ -1244,11 +1254,58 @@ public:
                       est_tok_fp32, est_tok_fp32 > 0.0 ? 1000.0 / est_tok_fp32 : 0.0);
         s += buf;
 
-        s += "\n=== Prefill T=512 Single-Op Breakdown ===\n";
+        s += "\n=== Phase MG-5 On-the-Fly VNNI INT8 XMX Verify (M=8 & M=16) Breakdown ===\n";
+        const bool int8_xmx_ok = kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q_->get_device());
+        kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, 16u, D);
+        q_->wait();
+        double m8_wq_old = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.wq.ptr, DL0.wgate.ptr, d_x_q81_, d_q_, d_gate_, 8u, QD, D, false, nullptr); });
+        double m8_wq_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wq.ptr, DL0.wgate.ptr, d_x_q81_, d_q_, d_gate_, 8u, QD, D, false, nullptr); });
+        double m8_wk_old = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 8u, KVD, D, false, nullptr); });
+        double m8_wk_w32 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 8u, KVD, D, false, nullptr, 2); });
+        double m8_wk_w64 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 8u, KVD, D, false, nullptr, 1); });
+        double m8_wo_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wo.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, QD, false, nullptr); });
+        double m8_fg_old = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 8u, FF, D, false, nullptr); });
+        double m8_fg_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 8u, FF, D, false, nullptr); });
+        double m8_fd_old = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, FF, false, nullptr); });
+        double m8_fd_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, FF, false, nullptr); });
+
+        double m16_wq_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wq.ptr, DL0.wgate.ptr, d_x_q81_, d_q_, d_gate_, 16u, QD, D, false, nullptr); });
+        double m16_wk_w32 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 16u, KVD, D, false, nullptr, 5); });
+        double m16_wo_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wo.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 16u, D, QD, false, nullptr); });
+        double m16_fg_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 16u, FF, D, false, nullptr); });
+        double m16_fd_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 16u, D, FF, false, nullptr); });
+
+        emit("M=8 wq+wgate SLM-int2 (old)", m8_wq_old, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        emit("M=8 wq+wgate VNNI-XMX (new)", m8_wq_xmx, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        emit("M=8 wk+wv SLM-int2 (old)", m8_wk_old, 2.0 * static_cast<double>(DL0.wk.nbytes));
+        emit("M=8 wk+wv VNNI-XMX WN=32", m8_wk_w32, 2.0 * static_cast<double>(DL0.wk.nbytes));
+        emit("M=8 wk+wv VNNI-XMX WN=64", m8_wk_w64, 2.0 * static_cast<double>(DL0.wk.nbytes));
+        emit("M=8 wo VNNI-XMX (new)", m8_wo_xmx, static_cast<double>(DL0.wo.nbytes));
+        emit("M=8 ffn_g+u SLM-int2 (old)", m8_fg_old, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("M=8 ffn_g+u VNNI-XMX (new)", m8_fg_xmx, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("M=8 ffn_down SLM-int2 (old)", m8_fd_old, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("M=8 ffn_down VNNI-XMX (new)", m8_fd_xmx, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("M=16 wq+wgate VNNI-XMX", m16_wq_xmx, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        emit("M=16 wk+wv VNNI-XMX WN=32", m16_wk_w32, 2.0 * static_cast<double>(DL0.wk.nbytes));
+        emit("M=16 wo VNNI-XMX", m16_wo_xmx, static_cast<double>(DL0.wo.nbytes));
+        emit("M=16 ffn_g+u VNNI-XMX", m16_fg_xmx, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("M=16 ffn_down VNNI-XMX", m16_fd_xmx, static_cast<double>(DL0.ffn_down.nbytes));
+
+        const double est_m8_mm = 52.0 * (m8_wq_xmx + m8_wk_w32 + m8_wo_xmx + m8_fg_xmx + m8_fd_xmx);
+        const double est_m16_mm = 52.0 * (m16_wq_xmx + m16_wk_w32 + m16_wo_xmx + m16_fg_xmx + m16_fd_xmx);
+        std::snprintf(buf, sizeof(buf),
+                      "  >> Est 52-layer Q4_K MatMul (int8_xmx=%s): M=8 %.2f ms (%.1f GB/s) | M=16 %.2f ms (%.1f GB/s)\n",
+                      int8_xmx_ok ? "YES" : "NO",
+                      est_m8_mm, est_m8_mm > 0.0 ? (52.0 * 272.21e6) / (est_m8_mm * 1e6) : 0.0,
+                      est_m16_mm, est_m16_mm > 0.0 ? (52.0 * 272.21e6) / (est_m16_mm * 1e6) : 0.0);
+        s += buf;
+
+        s += "\n=== Prefill T=512 Zero-Scratch On-the-Fly VNNI XMX Breakdown ===\n";
         const uint32_t Tp = (std::min)(512u, cfg_.prefill_chunk);
-        double p_deq_fg = bench_ms(5, [&] { kernels::launch_mg_dequant_to_bf16(*q_, DL0.ffn_gate.ptr, DL0.ffn_gate.gtype, d_bf16_scratch_, FF, D); });
-        double p_xconv  = bench_ms(5, [&] { kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, Tp, D); });
-        double p_xmx_fg = bench_ms(5, [&] { kernels::launch_mg_bf16_gemm(*q_, d_bf16_scratch_, d_norm_, d_ffn_g_, Tp, FF, D, false, d_x_bf16_, d_x_bf16_); });
+        double p_q81_d   = bench_ms(5, [&] { kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, Tp, D); });
+        double p_vnni_64 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 7); });
+        double p_vnni_128= bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 8); });
+        double p_fd_64   = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 7); });
         double p_attn_swa = bench_ms(3, [&] {
             kernels::launch_mg_prefill_attn(*q_, d_q_, KV0.d_k, KV0.d_v, d_attn_out_, 2048u, Tp,
                                             hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
@@ -1259,14 +1316,17 @@ public:
                                             hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
                                             KV3.window_size, KV3.capacity_slots, false, hp.attn_kq_scale());
         });
-        emit("dequant_q4k_bf16(19968x6656)", p_deq_fg, static_cast<double>(DL0.ffn_gate.nbytes) + static_cast<double>(FF) * D * 2.0);
-        emit("convert_x_bf16(512x6656)", p_xconv, static_cast<double>(Tp) * D * 6.0);
-        emit("xmx_gemm(512x19968x6656)", p_xmx_fg, static_cast<double>(FF) * D * 2.0);
+        emit("q81_quant_batch(512x6656)", p_q81_d, static_cast<double>(Tp) * D * 4.0);
+        emit("vnni_xmx WM=64 ffn_g+u(512)", p_vnni_64, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("vnni_xmx WM=128 ffn_g+u(512)", p_vnni_128, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("vnni_xmx WM=64 ffn_down(512)", p_fd_64, static_cast<double>(DL0.ffn_down.nbytes));
         emit("prefill_attn SWA(T=512@2K)", p_attn_swa, 0.0);
         emit("prefill_attn Global(T=512@16K)", p_attn_16k, 0.0);
-        const double tflops = (2.0 * Tp * FF * D) / (p_xmx_fg * 1e9);
-        std::snprintf(buf, sizeof(buf), "  >> XMX GEMM achieved: %.2f TFLOPS (xmx_supported=%s)\n",
-                      tflops, kernels::detail_mg_q::mg_device_supports_bf16_xmx_cached(q_->get_device()) ? "YES" : "NO");
+        const double tops_64 = (4.0 * Tp * FF * D) / (p_vnni_64 * 1e9);
+        const double tops_128 = (4.0 * Tp * FF * D) / (p_vnni_128 * 1e9);
+        std::snprintf(buf, sizeof(buf),
+                      "  >> On-the-Fly VNNI XMX Prefill: WM=64 %.2f TOPS | WM=128 %.2f TOPS | d_bf16_scratch_=%llu B\n",
+                      tops_64, tops_128, static_cast<unsigned long long>(bf16_scratch_bytes()));
         s += buf;
 
         out_report = std::move(s);
@@ -1511,6 +1571,32 @@ private:
         return true;
     }
 
+    bool model_needs_bf16_scratch() const noexcept {
+        auto needs_deq = [](const MgDeviceMatrix& m) noexcept {
+            return (m.gtype != kMgGgmlQ4_K || (m.K % 256u) != 0u) && (m.gtype != kMgGgmlBF16);
+        };
+        for (const auto& L : dev_layers_) {
+            if (needs_deq(L.wq) || needs_deq(L.wk) || needs_deq(L.wv) || needs_deq(L.wo) ||
+                needs_deq(L.wgate) || needs_deq(L.ffn_gate) || needs_deq(L.ffn_up) || needs_deq(L.ffn_down)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool model_needs_bf16_x_scratch() const noexcept {
+        auto needs_xbf = [](const MgDeviceMatrix& m) noexcept {
+            return (m.gtype != kMgGgmlQ4_K || (m.K % 256u) != 0u);
+        };
+        for (const auto& L : dev_layers_) {
+            if (needs_xbf(L.wq) || needs_xbf(L.wk) || needs_xbf(L.wv) || needs_xbf(L.wo) ||
+                needs_xbf(L.wgate) || needs_xbf(L.ffn_gate) || needs_xbf(L.ffn_up) || needs_xbf(L.ffn_down)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool allocate_workspace(std::string& err) {
         const auto& hp = model_.config();
         const uint32_t C = (std::max)(kMgDFlashMaxVerifyM, cfg_.prefill_chunk);
@@ -1539,8 +1625,13 @@ private:
             d_attn_split_l_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits, *q_);
             d_attn_split_o_ = sycl::malloc_device<float>(static_cast<size_t>(hp.num_attention_heads) * kAttnMaxSplits * hp.head_dim, *q_);
             const size_t max_k_dim = (std::max)(D, (std::max)(FF, QD));
-            d_x_q81_ = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>(kMaxQ81Tokens * ((max_k_dim + 31u) / 32u), *q_);
-            d_x_bf16_ = sycl::malloc_device<uint16_t>(C * max_k_dim, *q_);
+            // Phase MG-5B: Size Q8_1 buffer for full prefill_chunk (10.97 MiB @ 512x19968) to enable 0-scratch on-the-fly VNNI XMX!
+            max_q81_tokens_ = C;
+            d_x_q81_ = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>(static_cast<size_t>(C) * ((max_k_dim + 31u) / 32u), *q_);
+            const bool need_bf16_x = model_needs_bf16_x_scratch();
+            if (need_bf16_x) {
+                d_x_bf16_ = sycl::malloc_device<uint16_t>(C * max_k_dim, *q_);
+            }
 
             h_pin_embd_   = sycl::malloc_host<float>(D, *q_);
             h_pin_logits_ = sycl::malloc_host<float>(hp.vocab_size, *q_);
@@ -1550,19 +1641,25 @@ private:
             if (!d_embd_ || !d_x_ || !d_norm_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ ||
                 !d_attn_out_ || !d_proj_ || !d_ffn_g_ || !d_ffn_u_ || !d_ffn_h_ ||
                 !d_logits_ || !d_argmax_ || !d_pos_ || !d_attn_split_m_ || !d_attn_split_l_ || !d_attn_split_o_ ||
-                !d_x_q81_ || !d_x_bf16_ ||
+                !d_x_q81_ || (need_bf16_x && !d_x_bf16_) ||
                 !h_pin_embd_ || !h_pin_logits_ || !h_pin_argmax_ || !h_pin_pos_) {
                 err = "workspace USM allocation failed";
                 return false;
             }
+            // Zero-initialize embedding & residual buffers so fixed M=8/M=16 Graph inactive tail rows stay finite
+            q_->memset(d_embd_, 0, static_cast<size_t>(C) * D * sizeof(float));
+            q_->memset(d_x_, 0, static_cast<size_t>(C) * D * sizeof(float));
+            q_->wait();
 
-            // BF16 dequant scratch for Xe2 XMX Prefill (covers largest trunk projection [FF, D])
-            const size_t max_trunk_elems = (std::max)(FF * D, (std::max)(QD * D, D * D));
-            const size_t cap_elems = static_cast<size_t>(cfg_.max_bf16_scratch_bytes / sizeof(uint16_t));
-            const size_t alloc_elems = (std::min)(max_trunk_elems, cap_elems);
-            if (alloc_elems > 0u) {
-                d_bf16_scratch_ = sycl::malloc_device<uint16_t>(alloc_elems, *q_);
-                if (d_bf16_scratch_) bf16_scratch_elems_ = alloc_elems;
+            // Phase MG-5B: Zero-scratch Prefill -> skip 253.6 MiB d_bf16_scratch_ for pure Q4_K models (Unsloth UD-Q4_K_XL)!
+            if (model_needs_bf16_scratch()) {
+                const size_t max_trunk_elems = (std::max)(FF * D, (std::max)(QD * D, D * D));
+                const size_t cap_elems = static_cast<size_t>(cfg_.max_bf16_scratch_bytes / sizeof(uint16_t));
+                const size_t alloc_elems = (std::min)(max_trunk_elems, cap_elems);
+                if (alloc_elems > 0u) {
+                    d_bf16_scratch_ = sycl::malloc_device<uint16_t>(alloc_elems, *q_);
+                    if (d_bf16_scratch_) bf16_scratch_elems_ = alloc_elems;
+                }
             }
             return true;
         } catch (const std::exception& ex) {
@@ -1645,8 +1742,8 @@ private:
         const uint32_t QD = hp.q_dim();
         const uint32_t KVD = hp.kv_dim();
         const uint32_t* pos_ptr = graph_mode ? d_pos_ : nullptr;
-        // CRITICAL (Phase MG-4): full-weight BF16 expansion is strictly reserved for chunked Prefill (T >= 64u).
-        // T = 2..8 (M=8 verification) uses single-pass direct quantized multi-column dp4a (0 B BF16 expansion!).
+        // Phase MG-5: On-the-fly VNNI INT8 XMX handles ALL Q4_K projections (T=2..16 Verify & T>=17 Prefill, 0 B BF16 scratch!).
+        // d_bf16_scratch_ is only used for non-Q4_K custom GGUF models (0 B on standard UD-Q4_K_XL).
         uint16_t* scratch = (T >= 64u) ? d_bf16_scratch_ : nullptr;
 
         // 1. Pre-Attention RMSNorm (eps = 1e-5)
@@ -1655,26 +1752,26 @@ private:
         // 2. Q / K / V / Attention-Gate projections from pre-attn hidden state `d_norm_`
         const kernels::detail_mg_q::MgQ81Block* q81_norm = nullptr;
         const uint16_t* bf16_norm = nullptr;
-        if (T <= kMaxQ81Tokens && (D % 256u) == 0u &&
-            (DL.wq.gtype == kMgGgmlQ4_K || DL.wk.gtype == kMgGgmlQ4_K ||
-             DL.wv.gtype == kMgGgmlQ4_K || DL.wgate.gtype == kMgGgmlQ4_K)) {
+        const bool any_qkv_q4k = (DL.wq.gtype == kMgGgmlQ4_K || DL.wk.gtype == kMgGgmlQ4_K ||
+                                  DL.wv.gtype == kMgGgmlQ4_K || DL.wgate.gtype == kMgGgmlQ4_K);
+        const bool any_qkv_non_q4k = (DL.wq.gtype != kMgGgmlQ4_K || DL.wk.gtype != kMgGgmlQ4_K ||
+                                      DL.wv.gtype != kMgGgmlQ4_K || DL.wgate.gtype != kMgGgmlQ4_K);
+        if (T <= max_q81_tokens_ && (D % 256u) == 0u && any_qkv_q4k) {
             kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, T, D, d_active_m);
             q81_norm = d_x_q81_;
-        } else if (T >= 64u) {
+        }
+        if (T >= 64u && any_qkv_non_q4k && d_x_bf16_ != nullptr) {
             kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, T, D);
             bf16_norm = d_x_bf16_;
         }
         if (T == 1u) {
             kernels::launch_mg_gemv_t1_pair(*q_, DL.wq.ptr, DL.wq.gtype, d_q_, DL.wgate.ptr, DL.wgate.gtype, d_gate_, d_norm_, QD, D, q81_norm);
             kernels::launch_mg_gemv_t1_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_, DL.wv.ptr, DL.wv.gtype, d_v_, d_norm_, KVD, D, q81_norm);
-        } else if (T <= kMgDFlashMaxVerifyM) {
-            kernels::launch_mg_gemm_multicol_pair(*q_, DL.wq.ptr, DL.wq.gtype, d_q_, DL.wgate.ptr, DL.wgate.gtype, d_gate_, d_norm_, T, QD, D, q81_norm, d_active_m);
-            kernels::launch_mg_gemm_multicol_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_, DL.wv.ptr, DL.wv.gtype, d_v_, d_norm_, T, KVD, D, q81_norm, d_active_m);
         } else {
-            kernels::launch_mg_linear(*q_, DL.wq.ptr, DL.wq.gtype, d_norm_, d_q_, T, QD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
-            kernels::launch_mg_linear(*q_, DL.wk.ptr, DL.wk.gtype, d_norm_, d_k_, T, KVD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
-            kernels::launch_mg_linear(*q_, DL.wv.ptr, DL.wv.gtype, d_norm_, d_v_, T, KVD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
-            kernels::launch_mg_linear(*q_, DL.wgate.ptr, DL.wgate.gtype, d_norm_, d_gate_, T, QD, D, scratch, bf16_scratch_elems_, false, q81_norm, bf16_norm, d_x_bf16_);
+            kernels::launch_mg_gemm_multicol_pair(*q_, DL.wq.ptr, DL.wq.gtype, d_q_, DL.wgate.ptr, DL.wgate.gtype, d_gate_,
+                                                  d_norm_, T, QD, D, q81_norm, d_active_m, scratch, bf16_scratch_elems_, bf16_norm, d_x_bf16_);
+            kernels::launch_mg_gemm_multicol_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_, DL.wv.ptr, DL.wv.gtype, d_v_,
+                                                  d_norm_, T, KVD, D, q81_norm, d_active_m, scratch, bf16_scratch_elems_, bf16_norm, d_x_bf16_);
         }
 
         // 3. Fused Per-Head QK-Norm (3.87 / 1.0) + Local Normal RoPE / Global NoPE + Hybrid KV Write
@@ -1710,7 +1807,7 @@ private:
         // 5. Gated Attention -> O-Proj -> Post-Attention Sandwich RMSNorm [+ Optional Branch-Write ProjectOrth] + Residual
         kernels::launch_mg_gated_attn_mul(*q_, d_attn_out_, d_gate_, static_cast<size_t>(T) * QD);
         const kernels::detail_mg_q::MgQ81Block* q81_ao = nullptr;
-        if (T <= kMaxQ81Tokens && (QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
+        if (T <= max_q81_tokens_ && (QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
             kernels::launch_mg_quantize_q81_batch(*q_, d_attn_out_, d_x_q81_, T, QD, d_active_m);
             q81_ao = d_x_q81_;
         }
@@ -1722,24 +1819,25 @@ private:
         kernels::launch_mg_rmsnorm(*q_, d_x_, DL.ffn_norm, d_norm_, T, D, hp.rms_norm_eps);
         const kernels::detail_mg_q::MgQ81Block* q81_fn = nullptr;
         const uint16_t* bf16_fn = nullptr;
-        if (T <= kMaxQ81Tokens && (D % 256u) == 0u && (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K)) {
+        const bool any_ffn_q4k = (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K);
+        const bool any_ffn_non_q4k = (DL.ffn_gate.gtype != kMgGgmlQ4_K || DL.ffn_up.gtype != kMgGgmlQ4_K);
+        if (T <= max_q81_tokens_ && (D % 256u) == 0u && any_ffn_q4k) {
             kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, T, D, d_active_m);
             q81_fn = d_x_q81_;
-        } else if (T >= 64u) {
+        }
+        if (T >= 64u && any_ffn_non_q4k && d_x_bf16_ != nullptr) {
             kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, T, D);
             bf16_fn = d_x_bf16_;
         }
         if (T == 1u) {
             kernels::launch_mg_gemv_t1_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_norm_, FF, D, q81_fn);
-        } else if (T <= kMgDFlashMaxVerifyM) {
-            kernels::launch_mg_gemm_multicol_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_norm_, T, FF, D, q81_fn, d_active_m);
         } else {
-            kernels::launch_mg_linear(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_norm_, d_ffn_g_, T, FF, D, scratch, bf16_scratch_elems_, false, q81_fn, bf16_fn, d_x_bf16_);
-            kernels::launch_mg_linear(*q_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_norm_, d_ffn_u_, T, FF, D, scratch, bf16_scratch_elems_, false, q81_fn, bf16_fn, d_x_bf16_);
+            kernels::launch_mg_gemm_multicol_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_,
+                                                  d_norm_, T, FF, D, q81_fn, d_active_m, scratch, bf16_scratch_elems_, bf16_fn, d_x_bf16_);
         }
         kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, static_cast<size_t>(T) * FF);
         const kernels::detail_mg_q::MgQ81Block* q81_fh = nullptr;
-        if (T <= kMaxQ81Tokens && (FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
+        if (T <= max_q81_tokens_ && (FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
             kernels::launch_mg_quantize_q81_batch(*q_, d_ffn_h_, d_x_q81_, T, FF, d_active_m);
             q81_fh = d_x_q81_;
         }
@@ -1837,12 +1935,14 @@ private:
 #endif
     }
 
-    bool record_verify_m8_graph() {
 #if ARCHI_MG_HAS_SYCL_GRAPH
+    bool record_verify_graph(uint32_t kM,
+                             std::optional<sycl::ext::oneapi::experimental::command_graph<
+                                 sycl::ext::oneapi::experimental::graph_state::executable>>& dst_graph,
+                             bool is_m16) {
         namespace sx = sycl::ext::oneapi::experimental;
         const auto& hp = model_.config();
         const uint32_t D = hp.hidden_size;
-        constexpr uint32_t kM = kMgDFlashMaxVerifyM; // Fixed M=8 single graph
         bool recording = false;
         try {
             q_->wait();
@@ -1863,8 +1963,9 @@ private:
 
             graph.end_recording(*q_);
             recording = false;
-            verify_m8_graph_.emplace(graph.finalize());
-            ++verify_graph_record_count_;
+            dst_graph.emplace(graph.finalize());
+            if (is_m16) ++verify_m16_graph_record_count_;
+            else ++verify_graph_record_count_;
             return true;
         } catch (...) {
             if (recording) {
@@ -1873,13 +1974,11 @@ private:
                     dummy.end_recording(*q_);
                 } catch (...) {}
             }
-            verify_m8_graph_.reset();
+            dst_graph.reset();
             return false;
         }
-#else
-        return false;
-#endif
     }
+#endif
 
     static bool guard_gpu_touch_cb(void* ctx) {
         auto* self = static_cast<MgEngine*>(ctx);
@@ -1958,7 +2057,7 @@ private:
     float* d_ffn_u_ = nullptr;
     float* d_ffn_h_ = nullptr;
     static constexpr uint32_t kAttnMaxSplits = 64u;
-    static constexpr uint32_t kMaxQ81Tokens = 64u;
+    uint32_t max_q81_tokens_ = 0u;
     float* d_logits_ = nullptr;
     int32_t* d_argmax_ = nullptr;
     uint32_t* d_pos_ = nullptr;
@@ -1997,6 +2096,7 @@ private:
     int32_t* h_pin_argmax_m8_ = nullptr;
     uint32_t* h_pin_active_m_ = nullptr;
     uint32_t verify_graph_record_count_ = 0u;
+    uint32_t verify_m16_graph_record_count_ = 0u;
     bool verify_graph_usable_ = true;
     bool last_verify_used_graph_ = false;
 
@@ -2021,6 +2121,8 @@ private:
         sycl::ext::oneapi::experimental::graph_state::executable>> decode_graph_;
     std::optional<sycl::ext::oneapi::experimental::command_graph<
         sycl::ext::oneapi::experimental::graph_state::executable>> verify_m8_graph_;
+    std::optional<sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>> verify_m16_graph_;
 #endif
 };
 
