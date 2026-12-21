@@ -530,7 +530,7 @@ struct M5EngineConfig {
     uint32_t mtp_draft_k = 3u;             // --mtp-draft-k: MTP draft depth (Stage B5 default: 3 -> W=4)
     uint32_t mtp_hot_slots = 144u;         // --mtp-hot-slots: blk.40 Bias-ranked Hot MXFP4 experts in VRAM (Stage B2)
     uint32_t mtp_proxy_vocab = 0u;         // --mtp-proxy-vocab: 0 = Full-262K shared FP8 head (Stage B1)
-    float mtp_tau_stop = 0.10f;            // --mtp-conf-min / --mtp-tau-stop: Full-262K step 1..2 early-stop threshold
+    float mtp_tau_stop = 0.15f;            // --mtp-conf-min / --mtp-tau-stop: Full-262K step 1..2 early-stop threshold
     M5MtpMoeMode mtp_moe_mode = M5MtpMoeMode::Hybrid;  // --mtp-moe-mode hybrid|partial (Stage B2 default: hybrid)
     bool prefill_cold_stage = false;       // --prefill-cold-stage on|off (Stage B5 default: off)
     uint32_t prefill_cold_stage_min_toks = 48u;

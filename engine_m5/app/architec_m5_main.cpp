@@ -565,6 +565,10 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
     const auto& cfg = eng.config();
     const auto& pl = eng.placement_plan();
 
+    if (cfg.use_graph) {
+        (void) eng.prewarm_graphs(/*include_sparse=*/true);
+    }
+
     InfoFields info{};
     info.context = (long long) cfg.max_ctx;
     info.kv = "dsa_fp8_gdp";
@@ -590,7 +594,7 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
     info.cvec_loaded = eng.has_cvec() ? 1 : 0;
     info.experts_ram = "ro_map";
     info.igc_workaround = "none";
-    info.engine = "architec-m5-1.14.4";
+    info.engine = "architec-m5-1.16.0";
     std::fputs(format_info(info).c_str(), stdout);
     std::fputs(format_ready((int64_t) cfg.max_ctx).c_str(), stdout);
     std::fflush(stdout);
@@ -935,9 +939,32 @@ int main(int argc, char** argv) {
         else if (a == "--model" || a == "-m" || a == "--pack") cfg.model_path = need(i, "--model");
         else if (a == "--max-context" || a == "-c") cfg.max_ctx = (uint32_t) std::max(1, std::atoi(need(i, "--max-context").c_str()));
         else if (a == "--prefill-chunk") cfg.prefill_chunk = (uint32_t) std::max(1, std::atoi(need(i, "--prefill-chunk").c_str()));
-        else if (a == "--batch" || a == "--mtp" || a == "--prefill" || a == "--spec" ||
+        else if (a == "--batch" || a == "--prefill" ||
                  a == "--vram-reserve-mib" || a == "--engram") {
             (void) need(i, a.c_str());
+        } else if (a == "--spec" || a == "--speculative") {
+            const std::string v = need(i, a.c_str());
+            archi_own::m5_spec::M5SpecMode sm = cfg.spec_mode;
+            if (v == "0" || v == "off" || v == "false" || v == "none") {
+                cfg.spec_mode = archi_own::m5_spec::M5SpecMode::Off;
+            } else if (archi_own::m5_spec::parse_m5_spec_mode(v, sm)) {
+                cfg.spec_mode = sm;
+            }
+        } else if (a == "--mtp") {
+            const std::string v = need(i, "--mtp");
+            if (v == "0" || v == "off" || v == "false" || v == "none") {
+                cfg.mtp_model_path = "off";
+                if (cfg.spec_mode == archi_own::m5_spec::M5SpecMode::Mtp) {
+                    cfg.spec_mode = archi_own::m5_spec::M5SpecMode::Off;
+                } else if (cfg.spec_mode == archi_own::m5_spec::M5SpecMode::Auto ||
+                           cfg.spec_mode == archi_own::m5_spec::M5SpecMode::DmtpLook) {
+                    cfg.spec_mode = archi_own::m5_spec::M5SpecMode::Look;
+                }
+            } else if (v == "auto") {
+                cfg.mtp_model_path = "auto";
+            } else {
+                cfg.mtp_model_path = v;
+            }
         }
         else if (a == "--tokens-file") tokens_file = need(i, "--tokens-file");
         else if (a == "--max-new") cli_max_new = (uint32_t) std::max(1, std::atoi(need(i, "--max-new").c_str()));
@@ -1054,7 +1081,7 @@ int main(int argc, char** argv) {
         } else if (a == "--out-json") {
             out_json_path = need(i, "--out-json");
         } else if (a == "--version" || a == "-V") {
-            std::printf("architec-m5-1.14.4 (ArcHitecture-M5 Mistral 5 Nano 95B-A7B MXFP4)\n");
+            std::printf("architec-m5-1.16.0 (ArcHitecture-M5 Mistral 5 Nano 95B-A7B MXFP4)\n");
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::fprintf(stderr,

@@ -1799,7 +1799,7 @@ def _build_mg_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None
             dflash_path=dflash_path,
             draft_gear=str(cfg.get("draft_gear") or "auto"),
             max_ctx=mctx,
-            prefill_chunk=int(cfg.get("prefill_chunk") or 512),
+            prefill_chunk=int(cfg.get("prefill_chunk") or 1024),
             image_max_tokens=int(cfg.get("image_max_tokens") or 4096),
             extra_args=list(cfg.get("args") or ()),
             env=cfg.get("env"),

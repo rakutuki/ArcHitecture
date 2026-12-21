@@ -73,7 +73,7 @@ class MgEngine:
         dflash_path: Optional[str] = None,
         draft_gear: str = "auto",
         max_ctx: int = 32768,
-        prefill_chunk: int = 512,
+        prefill_chunk: int = 1024,
         image_max_tokens: int = 4096,
         cvec_path: Optional[str] = None,
         cvec_mode: str = "off",
@@ -98,7 +98,7 @@ class MgEngine:
         self.prefill_tok_s_mean = 0.0
         self.ready = threading.Event()
         self.info: Dict[str, Any] = {
-            "version": "architec-mg-1.15.0",
+            "version": "architec-mg-1.16.0",
             "model": "architec-mg-30b",
             "context": self.max_ctx,
             "max_context": self.max_ctx,
@@ -383,7 +383,7 @@ class MockMgEngine:
         self.ready.set()
         self.draft_gear = str(draft_gear or "auto")
         self.info: Dict[str, Any] = {
-            "version": "architec-mg-1.15.0-mock",
+            "version": "architec-mg-1.16.0-mock",
             "model": "architec-mg-30b-mock",
             "context": ctx,
             "max_context": ctx,

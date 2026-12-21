@@ -885,7 +885,12 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         // in own/serve/server.py (_build_mg_service); strip all non-MG CLI args so H/Q4/DS4/M5 flags never leak.
         args->aval.clear();
         doc.set("max_context", JsonValue::make_int(cfg.max_context > 0 ? cfg.max_context : 32768));
-        doc.set("prefill_chunk", JsonValue::make_int(512));
+        int64_t mg_pf_chunk = 1024;
+        if (auto* v = doc.find("prefill_chunk"); v && v->is_number()) {
+            const int64_t cur = v->as_int(1024);
+            if (cur >= 128 && cur <= 1024) mg_pf_chunk = cur;
+        }
+        doc.set("prefill_chunk", JsonValue::make_int(mg_pf_chunk));
         doc.erase("tokenizer");
         doc.erase("vision");
         doc.erase("ds4_speed_mode");

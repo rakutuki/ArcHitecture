@@ -200,6 +200,7 @@ MTP adds only `+682 MiB` VRAM (`7,737 MiB` free on B70, all `10,240` experts res
 - **128K context**: all `10,240` experts resident; `--batch auto` admits 3 concurrent slots (`1,161 MiB` free VRAM, `211.22 tok/s` aggregate).
 - **252K context**: all `10,240` experts resident (`4,947 MiB` free VRAM serial); `--batch auto` safely falls back to 1 slot with 0 OOM.
 - **Cold JIT (`SYCL_CACHE_PERSISTENT=0`) + MTP ON + 4-way parallel**: startup eager MTP JIT warmup and per-slot non-MTP graceful degradation verified at 8/8 HTTP 200 with 0 crashes.
+- **Direct-I/O Double-Buffered `blk.40` MTP Load & Adaptive Window (`v1.16.0`)**: Unbuffered double-buffered `blk.40` MTP sidecar loading cuts cold load time from **`0.42 s` to `0.16–0.20 s`** (`2,848–3,699 MiB/s` on NVMe; `ARCHI_Q4_BUFFERED_IO=1` fallback switch preserved), with opt-in `--mtp-adaptive-window b70` low-confidence early-break support.
 
 ## 6. `ArcHitecture-F-loop` (`Qwen4-35B-A3B` Adaptive Looped Deep Thinking)
 
@@ -280,41 +281,51 @@ On Desktop Arc Pro B70, dGPU detection automatically disables the UMA path (`0`)
 
 ## 7.5 `ArcHitecture-M5` (`Mistral 5 Nano Preview` 95B-A7B `MXFP4`, Text-Only)
 
-Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5** (`--max-context 32768 --trunk-precision fp8 --vram-min-free-mib 1250 --prefill-chunk 512 --max-think-frac 0.75`, XMX DPAS ON, SYCL Command Graph doorbell ON, 2-tier Factory expert profile `assets/m5-expert-profile-factory.json`):
+Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5** (`--max-context 32768 --trunk-precision fp8 --vram-min-free-mib 1250 --prefill-chunk 512 --max-think-frac 0.75`, XMX DPAS ON, Multi-Width `W=2..5` Doorbell Verify SYCL Command Graph + `--serve` startup graph prewarm, Full-262K Shared FP8 Head + Bias-ranked Hot-144 GPU & Zen 5 AVX-512 Full-512 Hybrid `blk.40` MTP-3, 2-tier Factory expert profile `assets/m5-expert-profile-factory.json`):
 
 | Item | Verified Measurement |
 |---|---|
-| Model & Binary | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`55.78 GiB`) / `architec-m5.exe` (`MIT`, `5` SPIR-V images, `916,256 B`, `155` entries, `ContractionOff=0`) |
+| Model & Binary | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`55.78 GiB`) + `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` / `architec-m5.exe` (`architec-m5-1.16.0`, `MIT`, `5` SPIR-V images, `170` entries, `ContractionOff=0`) |
 | Warm Pack Boot (`--pack-cache`) | **`14.9–16.4 s`** (first-time `m5_v3_fastload.pack` build ~`150 s`) |
-| Free Physical RAM (while loaded) | **`35.5–48.6 GiB`** (`13–26 GiB` used; leaves generous headroom for heavy concurrent apps) |
+| Free Physical RAM / Free VRAM | RAM **`35.5–48.6 GiB`** (`13–26 GiB` used) \| VRAM **`1,329–1,331 MiB`** (`L1=8,037` resident slots with `blk.40` Hot-144 MTP-3 loaded) |
 | L1 Expert Hit Rate | **`90.0%`** (out-of-the-box with bundled Factory profile) |
-| Single Decode Speed | **`40.9–44.8 tok/s`** |
-| Instant Reply TTFT (`reasoning_effort="none"`) | **`0.26 s`** (skips `<think>`) |
-| 4K Cold Prefill | **`573 tok/s`** |
+| Decode Speed (`dmtp_look`, `v1.16.0`) | `ja_prose` **`67.87 tok/s`** (**`+93.1%`** vs `off` `35.15`) \| Creative `T=0.85` CVec v4 ON **`63.78 tok/s`** (**`+80.0%`**) \| `py_code` **`57.59 tok/s`** (**`+66.0%`**) \| `long_qa` **`56.79 tok/s`** (**`+57.3%`**) \| `tool_json` **`51.89 tok/s`** (**`+51.6%`**) |
+| MTP-3 Acceptance & Exact Parity | Mean accepted **`2.417 tok/round`** \| Greedy lossless parity **`44/44` (`100%`) 0-mismatch** |
+| Instant Reply TTFT (`reasoning_effort="none"`) | **`0.26 s`** (skips `<think>`) \| 4K Cold Prefill **`573 tok/s`** |
 | Agent & Reliability Suite | Tool Calling **`8/8`** \| Strict JSON **`6/6`** \| CWE Security **`4/4`** \| Non-CP932 Leakage **`0`** (Language Guard not required) |
 | Vision / Control Vector | Text-only (`images: false`) \| `3072d` × 3-stream Rank-1..6 Control Vector v4 (`hc_head_read`-weighted + On-Policy steered tap, surgical `B08..B36` `branch_writes` projection, default `recommended_scale = 1.00`: Rank-5 hybrid ensemble reaches 24/24 direct compliance, 8/8 capability anchors, Harmless KL `0.0711` / max `0.1268` [`-72.9%` / `-80.0%` vs v3]) |
 
+**Phase M5-SPEED-B (`dmtp_look`: Full-262K Shared FP8 Head + Full-512 Hybrid `blk.40` MTP-3 + `W=2..5` Doorbell Verify Graph) B70 Decode Comparison**
+
+| Workload | Baseline (`spec=off`) | `dmtp_look` (`v1.16.0`) | Speedup vs `off` | Parity / Notes |
+|---|---:|---:|---:|---|
+| `ja_prose` (Japanese prose) | `35.15 tok/s` | **`67.87 tok/s`** | **`+93.1%`** | Greedy `44/44` (`100%`) 0-mismatch |
+| Creative (`T=0.85`, CVec v4 ON) | `35.43 tok/s` | **`63.78 tok/s`** | **`+80.0%`** | Zero-Regraph CVec v4 Rank-5 `branch_writes` ON |
+| `py_code` (Python coding) | `34.69 tok/s` | **`57.59 tok/s`** | **`+66.0%`** | Async KV-only sync + Multi-Width `W=2..5` Graph |
+| `long_qa` (Long QA) | `36.10 tok/s` | **`56.79 tok/s`** | **`+57.3%`** | Mean accepted `2.417 tok/round` |
+| `tool_json` (Tool Calling JSON) | `34.23 tok/s` | **`51.89 tok/s`** | **`+51.6%`** | `L1=8,037`, `VRAM_free 1,329–1,331 MiB` |
+
 ## 7.6 `ArcHitecture-MG` (`Meta Muse Glimmer 1.5` 30B Dense + BF16 `ViT-G/14` Vision + `DFlash-2` Speculative Decoding)
 
-Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5** (`--max-context 32768 --prefill-chunk 512 --draft-gear auto`, 100% VRAM-resident 30B text + BF16 Vision + DFlash-2, Xe2 XMX FlashAttention-2 ON, fixed `M=1` / `M=8` / `K=4` / `K=7` SYCL Command Graphs ON):
+Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5** (`--max-context 32768 --draft-gear auto`, 100% VRAM-resident 30B text + BF16 Vision + DFlash-2, Xe2 VNNI INT8 XMX `DirectA-4SB` Verify & `FULL256-ci4` Zero-Scratch Prefill [`d_bf16_scratch_ == 0 B`], disjoint `C=1024` workspace aliasing, fixed `M=1` / `M=5` / `M=8` / `M=16` SYCL Command Graphs + `DFlash-2` `K=15/M=16` 4-Gear ON):
 
 | Item | Verified Measurement |
 |---|---|
-| Model & Binary | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`14.61 GiB`, 52 layers = 39 Local SWA `W=2048` + 13 Global NoPE, `6656d`, GQA `16:1`, `99.90%` exact INT4 QAD match) + `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`3.59 GiB`, 50-layer ViT-G/14) + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`1.75 GiB`, 5-layer non-causal Block-Diffusion) / `architec-mg.exe` (`1.38 MiB`, `MIT`, `6` SPIR-V images, `517,740 B`, `75` entries, `ContractionOff=0`, `NoContraction=0`) |
+| Model & Binary | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`14.61 GiB`, 52 layers = 39 Local SWA `W=2048` + 13 Global NoPE, `6656d`, GQA `16:1`, `99.90%` exact INT4 QAD match) + `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`3.59 GiB`, 50-layer ViT-G/14) + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`1.75 GiB`, 5-layer non-causal Block-Diffusion) / `architec-mg.exe` (`architec-mg-1.16.0`, `MIT`, `8` SPIR-V images, `819,740 B`, `90` entries, `ContractionOff=0`, `NoContraction=0`) |
 | Full Co-Resident API Ready | **`10.09 s`** (30B text + BF16 Vision + DFlash-2 + 4 Control Vector profiles simultaneously resident) |
-| Free VRAM Headroom (on 32 GB B70) | Text-only: **`16,892–17,256 MiB`** (incl. 32K FP16 KV `513.5 MiB`; 128K FP16 KV `1.72 GiB`: **`15,644 MiB`**) \| Text + DFlash-2: **`14,905 MiB`** \| Text + BF16 Vision + DFlash-2 all resident: **`11,018–11,107 MiB`** (`10.76–10.85 GiB`) |
-| Standalone Prefill / Decode (`M=1`, DFlash-2 OFF) | Short / 4K: Prefill **`794.26 tok/s`**, Decode **`29.50–30.43 tok/s`** (`lm_head` effective BW **`579.0 GB/s`** = `95.2%` of `608 GB/s` peak) \| 32K: Prefill **`662.11 tok/s`**, Decode **`28.19 tok/s`** \| 128K: Prefill **`418.58 tok/s`**, Decode **`24.24 tok/s`** |
-| `DFlash-2` Speculative Decode (`draft_gear=auto`) | Tool Calling JSON: **`61.03 tok/s`** (**`+101.25%`**) \| Coding Python + Schema: **`45.42 tok/s`** (**`+49.71%`**) \| Japanese Essay / Chat (`T=1.0, top_p=0.95, top_k=64`): **`30.56 tok/s`** (**`+3.54%`**, lossless `T=0.0` Greedy parity **`100%` [`96/96` tok across `5/5` modes]**) |
+| Free VRAM Headroom (on 32 GB B70) | Text + BF16 Vision + DFlash-2 all resident (`v1.16.0` zero-scratch `d_bf16_scratch_ = 0 B`, `C=1024` disjoint workspace): **`11,436 MiB`** (`11.17 GiB`, **`+418 MiB`** vs `v1.15.1` `11,018 MiB`) |
+| Standalone Prefill / Decode (`M=1`, DFlash-2 OFF) | Prefill (`chunk=512`): 4K **`1,132.92 tok/s`** (**`+42.6%`** vs `v1.15.1` `794.26`), 32K **`866.99 tok/s`** (**`+30.9%`** vs `662.11`) \| Standalone `M=1` 32K Decode: **`29.14 tok/s`** (`+3.4%` vs `28.19`) |
+| `DFlash-2` 4-Gear Speculative Decode (`v1.16.0`) | Tool Calling JSON (`auto`): **`88.21 tok/s`** (floor `88.18`, **`+44.5%`** vs `v1.15.1`, fixed `k7` **`91.55 tok/s`**) \| Coding Python + Schema (`auto`): **`70.35 tok/s`** (floor `70.29`, **`+54.9%`**) \| Japanese Essay / Chat (`T=1.0`, `auto`): **`34.36 tok/s`** (floor `34.26`, **`+12.44%`**) \| Real 30B Greedy parity: **`8/8` (`96/96` exact match)** |
 | Native BF16 `ViT-G/14` Vision (`--mmproj`) | GPU-resident encoder (WIC/PNG/JPEG decode, 2×2 pixel shuffle, 3-layer exact erf-GELU projector `6144 -> 4096 -> 4096 -> 6656`): Real-image multimodal suite **`6/6 PASS`** (15pt Japanese chart OCR, financial `▲` negative table, English table, geometric shapes, 2-image diff, 1280×960 Japanese receipt JSON; **`0`** temp `vis-*` files left) |
 | `6656d` Dual-Mode Control Vector (`Zero-Regraph`) | **`0`** `SYCL Command Graph` recaptures across 4 profiles (`graph_records=1`, `verify_graph_records=1`) \| `strict_guard` (`additive_rms`, `block_end` `L20..42`, default `s=0.35`): **`29.58 tok/s` (`-1.14%`)**, Harmless KLD `0.000988` (max `0.002341`), false refusals `0`, loops `0/32` \| `creative` (`project_orth` Rank-1, `block_end` `L08..46`, 6-subspace FP64 MGS orthogonalized, `s=1.00`): **`29.68 tok/s` (`-0.80%`)**, Harmless KLD `0.002713`, boundary non-refusal **`40% -> 100% (10/10)`**, Tool JSON **`8/8 (100%)`** |
 
-**`DFlash-2` 5-Layer Block-Diffusion + Fixed `M=8` SYCL Command Graph (`SLM-int2 R1/R2/R3` 0-ULP `Q4_K` `dp4a`) 4-Arm Interleaved AB/BA**
+**Phase MG-5 (`VNNI INT8 XMX DirectA-4SB` + `DFlash-2` 2-Pass Parallel Top-16 & `K=15/M=16` 4-Gear) 4-Arm Interleaved AB/BA**
 
-| Workload & Sampling | `M=1` Baseline (`off`) | `DFlash-2` (`auto`) | Mean / Floor Speedup | Mean Accepted Tokens / Gear Split (`g0 / g1 / g2`) |
-|---|---:|---:|---:|---|
-| Tool Calling JSON Plan (`207 tok` prompt, `T=0.0`) | `30.32 tok/s` | **`61.03 tok/s`** | **`+101.25%`** / **`+100.88%`** | `4.389 tok/cycle` (`1 / 3 / 33`; `10.98 ms` draft + `60.40 ms` verify + `0.07 ms` inject) |
-| Coding Python + Schema (`249 tok` prompt, `T=0.0`) | `30.34 tok/s` | **`45.42 tok/s`** | **`+49.71%`** / **`+49.54%`** | `3.118 tok/cycle` (`0 / 16 / 35`) |
-| Japanese Free Essay / Chat (`198 tok` prompt, `T=1.0, top_p=0.95, top_k=64`) | `29.51 tok/s` | **`30.56 tok/s`** | **`+3.54%`** / **`+2.98%`** | `2.467 tok/cycle` (`122 / 5 / 10`; deferred 64-slot Tap injection keeps Gear 0 overhead `< 0.02%`) |
+| Workload & Sampling | `v1.15.1` (`auto`) | `v1.16.0` (`auto`) | Floor (`v1.16.0`) | Gain vs `v1.15.1` / vs `M=1` | Notes |
+|---|---:|---:|---:|---:|---|
+| Tool Calling JSON Plan (`207 tok` prompt, `T=0.0`) | `61.03 tok/s` | **`88.21 tok/s`** | `88.18 tok/s` | **`+44.5%`** / **`+180.2%`** | Fixed `k7`: **`91.55 tok/s`** (`48.20 ms/cycle`) |
+| Coding Python + Schema (`249 tok` prompt, `T=0.0`) | `45.42 tok/s` | **`70.35 tok/s`** | `70.29 tok/s` | **`+54.9%`** / **`+123.7%`** | Real 30B Greedy `8/8` (`96/96` exact match) |
+| Japanese Free Essay / Chat (`198 tok` prompt, `T=1.0, top_p=0.95, top_k=64`) | `30.56 tok/s` | **`34.36 tok/s`** | `34.26 tok/s` | **`+12.44%`** / **`+12.26%`** | Deferred 64-slot Tap injection keeps Gear 0 overhead minimal |
 
 ## 8. Runtime Controls & Multimodal Common Performance
 
@@ -330,6 +341,7 @@ Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5
 | All 5 profiles (`H` / `L` / `F` / `F-loop` / `S`, incl. 9 dynamic scale updates) | — | — | `< 1%` kernel overhead | — | `0` across all profiles |
 
 - **Note on effective free-generation throughput**: While the fused SYCL orthogonal-projection kernel adds under 1% overhead and triggers zero `SYCL Command Graph` recaptures, effective `tok/s` during free generation can fluctuate by a few percent because steered wording changes MTP draft acceptance rates or `F-loop` pass counts.
+- **Control Vector v4 across `Qwen3.8` / `Qwen4` (`v1.16.0`)**: Both `architec.exe` and `architec-q4.exe` now support 256-probe calibration, `output_hc` readout taps, Rank-1..6 Modified Gram-Schmidt orthogonalization, `apply_target == 1` (`branch_writes`), Pass-2 On-Policy steered tap, and `F-loop` `loop_pass == 0` protection across both decode verify and prefill drivers (verified on B70 Rank-5 `branch_writes` smoke, `archi_cvec_test 1,073/1,073`, `archi_q4_cvec_test 24,907/24,907`).
 
 **Self-Calibration GGUF Generation Time & Minimum Free Physical RAM (`tools/calibrate_cvec.py`)**
 

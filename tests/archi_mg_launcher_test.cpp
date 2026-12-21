@@ -320,6 +320,29 @@ int main() {
                   "MG calib argv auto-passes --seed-gguf when present");
             check(joined.find(L"--pack") == std::wstring::npos && joined.find(L"--expert-cache") == std::wstring::npos,
                   "MG calib argv omits non-MG --pack/--expert-cache flags");
+
+            // v1.16.0: MG prefill_chunk defaults to 1024, honors explicit 128..1024, falls back to 1024 when out of range
+            {
+                LauncherConfig sw_def = sw;
+                sw_def.raw_json = JsonValue::make_object();
+                const JsonValue j_def = apply_config_to_json(sw_def);
+                check(j_def.find("prefill_chunk") && j_def.find("prefill_chunk")->as_int(0) == 1024,
+                      "MG default prefill_chunk == 1024");
+
+                LauncherConfig sw_exp = sw;
+                sw_exp.raw_json = JsonValue::make_object();
+                sw_exp.raw_json.set("prefill_chunk", JsonValue::make_int(512));
+                const JsonValue j_exp = apply_config_to_json(sw_exp);
+                check(j_exp.find("prefill_chunk") && j_exp.find("prefill_chunk")->as_int(0) == 512,
+                      "MG explicit prefill_chunk=512 preserved");
+
+                LauncherConfig sw_oor = sw;
+                sw_oor.raw_json = JsonValue::make_object();
+                sw_oor.raw_json.set("prefill_chunk", JsonValue::make_int(2048));
+                const JsonValue j_oor = apply_config_to_json(sw_oor);
+                check(j_oor.find("prefill_chunk") && j_oor.find("prefill_chunk")->as_int(0) == 1024,
+                      "MG out-of-range prefill_chunk=2048 falls back to 1024");
+            }
         }
 
         fs::remove_all(tmp, ec);

@@ -2042,7 +2042,8 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                 // Stage 5B hotfix: Fix 1 (Pass-2 steered tap allowed when --control-vector loaded),
                 // Fix 2 (Rank>2 block_end falls back to gr_write + k_cvec_apply), Fix 3 (branch_writes).
                 const auto& cv = O::k_cvec();
-                const PrefillCvecPlan cp = plan_prefill_cvec(half, nl, LE, ple_on, cv.covers(l), cv.apply_target, cv.rank, cvec_fuse);
+                const bool cv_pass_ok = !(loop_prefill_active && loop_pass > 0 && l >= kLoopCoreLo && l < kLoopCoreHi);
+                const PrefillCvecPlan cp = plan_prefill_cvec(half, nl, LE, ple_on, cv_pass_ok && cv.covers(l), cv.apply_target, cv.rank, cvec_fuse);
                 const core_WeightRef* wnn = nullptr;
                 if (cp.fuse_next_norm) {
                     const core_LayerView vn(*m.wt, nl);
