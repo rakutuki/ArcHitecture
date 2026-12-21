@@ -118,6 +118,7 @@ struct LeOps {
     ARCHI_FWD_EACH(, archi::core, current_kv_runtime_cfg, elastic_registry, from_ll_qsa_shapes, make_ll_qsa_ops, make_vmm_ops, qsa_shapes, st_begin, st_end, to_ll_geom, to_ll_qsa_shapes)
     ARCHI_FWD_EACH(gpu_, archi::gpu, alloc_host, copy, copy2d_async, copy_async, device_pointer, device_sync, memset_async)
     ARCHI_FWD_EACH(k_, archi::kernels, bf16_gemv, bf16_gemv_fp32_mmvf, bf16_gemv_split, build_rope_table, copy_i32_from_mapped, cvec, cvec_apply, doorbell_publish, doorbell_ring, embedding_gather, f32_to_bf16_bulk, fused_gdn_ab)
+    ARCHI_FWD_EACH(k_, archi::kernels, cvec_apply_branch)
     ARCHI_FWD_EACH(k_, archi::kernels, fused_gdn_conv_l2, fused_gdn_step_norm, fused_gr_read, fused_gr_supported, fwht256_inplace_cuda, gdn_beta_gate, gdn_conv_step, gdn_gate, gdn_l2_norm, gdn_out_norm, gdn_step, gr_read)
     ARCHI_FWD_EACH(k_, archi::kernels, gr_write, indexer_key_append, kv_append_q4_step, kv_append_q8_step, kv_append_step, kv_block_bytes, kv_gather_q4_step, kv_gather_q8_step, kv_gather_step, kv_hybrid_k_half, kv_hybrid_v_half, kv_q4_bytes_per_head)
     ARCHI_FWD_EACH(k_, archi::kernels, kv_ring_table, kv_stream_reset, moe_combine, native_flash_attn_short_step, native_gdn_beta_gate, native_gdn_conv_silu, native_gdn_enabled, native_gdn_gate, native_gdn_l2_norm, native_gdn_out_norm, native_gdn_step, native_mmvq)

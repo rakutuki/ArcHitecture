@@ -796,7 +796,8 @@ inline bool block_layer_pre(const typename O::WeightTable& tables, const typenam
     using PleOut = typename O::PleOut;
     const bool fused = O::g_fused_gr && stage_prefix == 0 && half == 0 &&
                        O::k_fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
-    bool pending_ffn = fused && layer > 0 && !O::k_cvec().covers(layer - 1);
+    const bool prev_block_end_cvec = layer > 0 && O::k_cvec().apply_target == 0 && O::k_cvec().covers(layer - 1);
+    bool pending_ffn = fused && layer > 0 && !prev_block_end_cvec;
     if (ple != nullptr && ple->ready() && layer == 1 && (half == 0 || half == 1)) {
         if (pending_ffn) {
             const GrShapes gs0{g.n_embd, g.hc, g.hc_lr};
@@ -872,6 +873,14 @@ inline bool block_layer_pre(const typename O::WeightTable& tables, const typenam
         }
         O::st_end(layer, 1, stream);
         dump_half<O>(bb, g, layer, bb.block_out, 0, g.n_embd, stream);
+        if (O::k_cvec().apply_target == 1 && O::k_cvec().covers(layer)) {
+            try {
+                O::k_cvec_apply_branch(bb.block_out, layer, 1, g.n_embd, nullptr, stream);
+            } catch (const std::exception& e) {
+                err = std::string("block_layer_pre cvec_apply_branch: ") + e.what();
+                return false;
+            }
+        }
     }
     if (sm.run2) {
         O::st_begin(layer, 2, stream);
@@ -946,8 +955,14 @@ inline bool block_layer_post(const typename O::WeightTable& tables, const typena
     dump_half<O>(bb, g, layer, bb.block_out, (uint64_t) g.n_embd, g.n_embd, stream);
     dump_half<O>(bb, g, layer, bb.inject, (uint64_t) 2 * g.n_embd + g.hc, g.hc, stream);
     O::st_begin(layer, 6, stream);
-    const bool steer = O::k_cvec().covers(layer);
+    const auto& cv = O::k_cvec();
+    const bool covers = cv.covers(layer);
+    const bool is_bw = (cv.apply_target == 1);
+    const bool steer = covers && !is_bw;
     try {
+        if (covers && is_bw) {
+            O::k_cvec_apply_branch(bb.block_out, layer, 1, g.n_embd, nullptr, stream);
+        }
         if (!(O::g_fused_gr && O::k_fused_gr_supported(g.n_embd, g.hc, g.hc_lr))) {
             O::k_gr_write(bb.R, bb.block_out, bb.inject, gs, bb.R, stream);
             if (steer) O::k_cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);

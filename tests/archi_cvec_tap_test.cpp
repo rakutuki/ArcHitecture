@@ -3,6 +3,8 @@
 // tests/archi_cvec_tap_test.cpp - pure CPU C++20 unit tests for own/runtime/cvec_tap_b70.hpp (Stage W9-1b).
 #include "runtime/cli_options_b70.hpp"
 #include "runtime/cvec_tap_b70.hpp"
+#include "runtime/prefill_driver_b70.hpp"
+#include "runtime/verify_window_driver_b70.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -186,11 +188,116 @@ void test_stage5b_readout_and_256_probe() {
     CHECK(std::fabs(wgt[0] - 13.2f) < 1e-5f);
 }
 
+struct MockPrefillTapOps {
+    using gpu_Stream = void*;
+    static constexpr int64_t HC = 4;
+    static constexpr int64_t N = 4;
+    static constexpr int64_t D = 16;
+    static constexpr float EPS = 1e-6f;
+    static inline int n_branch = 0;
+    static inline int n_fused_cvec = 0;
+    static inline int n_fused_norm = 0;
+    static inline int n_gr_write = 0;
+    static inline int n_cvec_apply = 0;
+    static void reset() { n_branch = n_fused_cvec = n_fused_norm = n_gr_write = n_cvec_apply = 0; }
+    static void k_cvec_apply_branch(float* bo, int64_t, int64_t T, int64_t ld, void*) {
+        ++n_branch;
+        for (int64_t i = 0; i < T * ld; ++i) bo[i] -= 1.0f;
+    }
+    static void gr_write_cvec_norm_rs(float* R, const float* bo, const float*, int64_t, int64_t, const float*, float, float*, uint16_t*, int64_t T, void*, uint16_t*) {
+        ++n_fused_cvec;
+        for (int64_t i = 0; i < T * D; ++i) R[i] += bo[i % N] + 0.5f;
+    }
+    static void gr_write_norm_rs(float* R, const float* bo, const float*, int64_t, const float*, float, float*, uint16_t*, int64_t T, void*, uint16_t*) {
+        ++n_fused_norm;
+        for (int64_t i = 0; i < T * D; ++i) R[i] += bo[i % N];
+    }
+    static void gr_write(float* R, const float* bo, const float*, int64_t, int64_t T, void*) {
+        ++n_gr_write;
+        for (int64_t i = 0; i < T * D; ++i) R[i] += bo[i % N];
+    }
+    static void k_cvec_apply(float* R, int64_t, int64_t T, int64_t r_ld, const float*, int64_t, const float*, int64_t, bool, void*) {
+        ++n_cvec_apply;
+        for (int64_t i = 0; i < T * r_ld; ++i) R[i] -= 2.0f;
+    }
+};
+
+void test_stage5b_hotfix_driver_dispatch() {
+    namespace pfd = archi_own::prefill_driver_b70;
+    namespace vwd = archi_own::verify_window_driver_b70;
+
+    // Fix 1: Pass-2 On-Policy steered tap must remain active even when tap_mode_active() == true.
+    {
+        tap::ScopedTapModeGuard guard(true);
+        CHECK(tap::tap_mode_active());
+        // Pass-1 (unsteered tap, --control-vector absent -> covers == false)
+        const auto p1 = pfd::plan_prefill_cvec(/*half=*/1, /*nl=*/23, /*LE=*/48, /*ple=*/false,
+                                               /*covers=*/false, /*apply_target=*/0, /*rank=*/1, /*cvec_fuse=*/true);
+        CHECK(!p1.apply_branch && !p1.steered_block_end && p1.fuse_next_norm);
+
+        // Pass-2 (steered tap, --control-vector loaded -> covers == true)
+        const auto p2 = pfd::plan_prefill_cvec(/*half=*/1, /*nl=*/23, /*LE=*/48, /*ple=*/false,
+                                               /*covers=*/true, /*apply_target=*/0, /*rank=*/2, /*cvec_fuse=*/true);
+        CHECK(!p2.apply_branch && p2.steered_block_end && p2.fuse_next_norm);
+    }
+
+    // Fix 2: Rank>2 block_end must disable gr_write_cvec_norm_rs fusion and fall back to gr_write + k_cvec_apply.
+    using MockOps = MockPrefillTapOps;
+
+    float wnn_dummy[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float inj_dummy[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+    // Rank-5 block_end under ARCHI_CVEC_FUSE=1 -> fuse_next_norm must be false -> gr_write + k_cvec_apply
+    {
+        const auto cp = pfd::plan_prefill_cvec(1, 23, 48, false, true, /*apply_target=*/0, /*rank=*/5, /*cvec_fuse=*/true);
+        CHECK(!cp.apply_branch && cp.steered_block_end && !cp.fuse_next_norm);
+        MockOps::reset();
+        float R[16] = {}, bo[4] = {1, 2, 3, 4};
+        bool normed = false;
+        pfd::dispatch_prefill_hc_write_cvec<MockOps>(
+            cp, 22, 1, false, R, bo, inj_dummy, cp.fuse_next_norm ? wnn_dummy : nullptr,
+            nullptr, nullptr, nullptr, nullptr, normed, [](bool) {});
+        CHECK(MockOps::n_fused_cvec == 0);
+        CHECK(MockOps::n_gr_write == 1 && MockOps::n_cvec_apply == 1 && MockOps::n_branch == 0);
+        CHECK(!normed);
+        CHECK(std::fabs(R[0] - (1.0f - 2.0f)) < 1e-6f);
+    }
+
+    // Fix 3: branch_writes (apply_target=1) on both half=0 and half=1 fires k_cvec_apply_branch and preserves fused HC write.
+    for (int half = 0; half < 2; ++half) {
+        const auto cp = pfd::plan_prefill_cvec(half, half == 0 ? 22 : 23, 48, false, true, /*apply_target=*/1, /*rank=*/5, /*cvec_fuse=*/true);
+        CHECK(cp.apply_branch && !cp.steered_block_end && cp.fuse_next_norm);
+        MockOps::reset();
+        float R[16] = {}, bo[4] = {10, 20, 30, 40};
+        bool normed = false;
+        pfd::dispatch_prefill_hc_write_cvec<MockOps>(
+            cp, 22, 1, false, R, bo, inj_dummy, wnn_dummy,
+            nullptr, nullptr, nullptr, nullptr, normed, [](bool) {});
+        CHECK(MockOps::n_branch == 1 && MockOps::n_fused_norm == 1);
+        CHECK(MockOps::n_fused_cvec == 0 && MockOps::n_cvec_apply == 0);
+        CHECK(normed);
+        CHECK(std::fabs(R[0] - 9.0f) < 1e-6f);
+    }
+
+    // Verify Window helpers: pending stays true under branch_writes, half0 branch fires only when apply_target==1.
+    CHECK(vwd::cvec_prev_block_end_applied(10, true, /*apply_target=*/0) == true);
+    CHECK(vwd::cvec_prev_block_end_applied(10, true, /*apply_target=*/1) == false);
+    int vw_branch_calls = 0;
+    float vw_bo[4] = {1, 2, 3, 4};
+    CHECK(!vwd::cvec_apply_half0_branch_if_needed(true, 0, vw_bo, 10, 1, 4, nullptr,
+        [&](float*, int64_t, int, int64_t, void*) { ++vw_branch_calls; }));
+    CHECK(vw_branch_calls == 0);
+    CHECK(vwd::cvec_apply_half0_branch_if_needed(true, 1, vw_bo, 10, 1, 4, nullptr,
+        [&](float*, int64_t, int, int64_t, void*) { ++vw_branch_calls; }));
+    CHECK(vw_branch_calls == 1);
+}
+
 int main() {
     test_acvi_acvt_48x2560();
     test_tapsink_and_mode();
     test_cli_and_apply_options();
     test_stage5b_readout_and_256_probe();
+    test_stage5b_hotfix_driver_dispatch();
     if (g_fail != 0) { std::fprintf(stderr, "archi_cvec_tap_test: %d FAILED\n", g_fail); return 1; }
     std::printf("archi_cvec_tap_test: all PASS\n");
     return 0;

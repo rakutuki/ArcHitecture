@@ -190,7 +190,7 @@ struct Ops {
     ARCHI_FE_EACH(ARCHI_VWO_FS, ex_, archi::core, lm_head, moe_route, moe_finish)
     ARCHI_FE_EACH(ARCHI_VWO_FS, ex_, archi::kernels, sample_greedy_nonfinite, logits_nonfinite_rows)
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, bf16_gemv_fp32_mmvf, bf16_gemv_fp32_mmvf_multi, bf16_gemv_fp32_mmvf_multi_aux, broadcast_streams, copy_from_mapped, copy_i32_from_mapped)
-    ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, copy_i32_from_mapped_unless, copy_indexed, copy_or_zero_from_mapped, copy_rows_from_mapped, cvec, cvec_apply)
+    ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, copy_i32_from_mapped_unless, copy_indexed, copy_or_zero_from_mapped, copy_rows_from_mapped, cvec, cvec_apply, cvec_apply_branch)
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, doorbell_publish, embedding_gather_dev, f32_to_bf16_bulk, fetch_blobs, fused_gr_q8_fuse, fused_gr_read_multi)
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, fwht256_inplace_cuda, gdn_ab_multi, gdn_commit_layers, gdn_conv_commit, gdn_conv_l2_multi, gdn_step_norm_multi)
     ARCHI_FE_EACH(ARCHI_VWO_FS, kn_, archi::kernels, gpu_stamp, gr_write, gr_write_multi, hadamard_rows, kv_append_q4_step, kv_append_q4_steps)

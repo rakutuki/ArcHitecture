@@ -214,6 +214,17 @@ struct PfdOps : pm::PfIndexConstants, PG {
     ARCHI_FWD_EACH(own_, archi_own, hc_expand_mix, hc_mix, hc_silu)
     ARCHI_FWD_EACH(u_, archi::prefill, gpu_group_own_on, mmq_group_rows_cap, mmq_plan, mmq_tab_on)
 
+    // Stage 5B hotfix (Fix 3): transparent dispatch between main (5-arg) and Q4 overlay (6-arg with row_scales=nullptr).
+    static void k_cvec_apply_branch(float* X, int64_t layer, int64_t T, int64_t x_ld, void* stream) {
+        auto call = [](auto fn, float* x, int64_t l, int64_t t, int64_t ld, void* s) {
+            if constexpr (std::is_invocable_v<decltype(fn), float*, int64_t, int64_t, int64_t, const float*, void*>) {
+                fn(x, l, t, ld, nullptr, s);
+            } else {
+                fn(x, l, t, ld, s);
+            }
+        };
+        call(&archi::kernels::cvec_apply_branch, X, layer, T, x_ld, stream);
+    }
     template <class... A> static bool bf16_proj(A&&... a) { return drv::bf16_proj<PfdOps>(std::forward<A>(a)...); }
     template <class... A> static bool native_proj(A&&... a) { return drv::native_proj<PfdOps>(std::forward<A>(a)...); }
     template <class... A> static auto need(A&&... a) { return drv::need<PfdOps>(std::forward<A>(a)...); }

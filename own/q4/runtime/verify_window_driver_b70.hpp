@@ -42,6 +42,33 @@
 namespace archi_own::verify_window_driver_b70 {
 namespace vp = archi_own::verify_planner_b70;
 namespace vd = archi_own::verify_driver_b70;
+
+// Stage 5B hotfix (Fix 3): Q4 verify-window branch_writes + F-loop NO-GO 8 + Wave 3c row_scales helpers.
+inline bool cvec_q4_pass_allowed(bool covers, bool loop_on, int loop_pass, int64_t layer, int core_begin, int core_end) {
+    return covers && !(loop_on && loop_pass > 0 && layer >= core_begin && layer < core_end);
+}
+
+inline bool cvec_q4_block_end_applied(bool covers, int apply_target, bool loop_on, int loop_pass,
+                                      int64_t layer, int core_begin, int core_end) {
+    return apply_target == 0 && cvec_q4_pass_allowed(covers, loop_on, loop_pass, layer, core_begin, core_end);
+}
+
+inline const float* cvec_q4_row_scales_slice(bool batch_rec, const float* batch_cvec_scales, int tb) {
+    return (batch_rec && batch_cvec_scales != nullptr) ? (batch_cvec_scales + tb) : nullptr;
+}
+
+template <class CvecApplyBranchFn>
+inline bool cvec_q4_apply_branch_if_needed(bool covers, int apply_target, bool loop_on, int loop_pass,
+                                           int64_t layer, int core_begin, int core_end,
+                                           bool batch_rec, const float* batch_cvec_scales, int tb,
+                                           float* bo, int n, int64_t N, void* cs, CvecApplyBranchFn&& fn) {
+    if (apply_target == 1 && cvec_q4_pass_allowed(covers, loop_on, loop_pass, layer, core_begin, core_end)) {
+        const float* rsc = cvec_q4_row_scales_slice(batch_rec, batch_cvec_scales, tb);
+        fn(bo, layer, n, N, rsc, cs);
+        return true;
+    }
+    return false;
+}
 namespace ss4 = archi_own::state_slot_q4;
 
 /// Wave 4a, looped-pass readiness: the GDN recurrent state, the verify snapshots and the QSA idx_tail save / restore are addressed by
@@ -169,6 +196,7 @@ inline double now_ms() { return std::chrono::duration<double, std::milli>(std::c
     [[maybe_unused]] static constexpr auto cvec = O::f_kn_cvec; \
     [[maybe_unused]] static constexpr auto cvec_apply = O::f_kn_cvec_apply; \
     [[maybe_unused]] static constexpr auto cvec_apply_rows = O::f_kn_cvec_apply_rows; \
+    [[maybe_unused]] static constexpr auto cvec_apply_branch = O::f_kn_cvec_apply_branch; \
     [[maybe_unused]] static constexpr auto doorbell_publish = O::f_kn_doorbell_publish; \
     [[maybe_unused]] static constexpr auto embedding_gather_dev = O::f_kn_embedding_gather_dev; \
     [[maybe_unused]] static constexpr auto f32_to_bf16_bulk = O::f_kn_f32_to_bf16_bulk; \
@@ -993,8 +1021,8 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         }
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
-        const bool prev_cvec_applied = l > 0 && cvec().covers(l - 1) &&
-            !(loop_on && loop_pass > 0 && (l - 1) >= L.kCoreBegin && (l - 1) < L.kCoreEnd);
+        const bool prev_cvec_applied = l > 0 && cvec_q4_block_end_applied(
+            cvec().covers(l - 1), cvec().apply_target, loop_on, loop_pass, l - 1, L.kCoreBegin, L.kCoreEnd);
         bool pending = l > 0 && !prev_cvec_applied;
         if (pend_ovr >= 0) pending = pend_ovr != 0;   // Wave 5b: after a flush / bridge R_ is materialized
         if (l == 1 && ple_on) {
@@ -1532,6 +1560,9 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 native_quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, cs);
                 native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
             }
+            cvec_q4_apply_branch_if_needed(
+                cvec().covers(l), cvec().apply_target, loop_on, loop_pass, l, L.kCoreBegin, L.kCoreEnd,
+                batch_rec_, batch_cvec_scales, tb, bo_ + tb * N, n, N, cs, cvec_apply_branch);
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
             return false;
@@ -1824,16 +1855,22 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
             if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
         }
         stamp(l, 24, grp);
-        // Post-v1.15.1 Stage 5B (NO-GO 8 guard): never re-inject ControlVector on F-loop Core layers during extra passes (loop_pass > 0).
-        const bool cvec_this_pass = cvec().covers(l) && !(loop_on && loop_pass > 0 && l >= L.kCoreBegin && l < L.kCoreEnd);
+        // Post-v1.15.1 Stage 5B (NO-GO 8 guard + Fix 3 branch_writes + Wave 3c row_scales).
+        const auto& cv = cvec();
+        const bool cvec_this_pass = cvec_q4_pass_allowed(cv.covers(l), loop_on, loop_pass, l, L.kCoreBegin, L.kCoreEnd);
+        const bool is_bw = (cv.apply_target == 1);
+        const bool steer_be = cvec_this_pass && !is_bw;
+        cvec_q4_apply_branch_if_needed(
+            cv.covers(l), cv.apply_target, loop_on, loop_pass, l, L.kCoreBegin, L.kCoreEnd,
+            batch_rec_, batch_cvec_scales, tb, bo_ + tb * N, n, N, cs, cvec_apply_branch);
         if (l == g.n_layers - 1) {
             if (dec_batch) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-            if (cvec_this_pass) {
+            if (steer_be) {
                 if (batch_rec_ && batch_cvec_scales != nullptr) cvec_apply_rows(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, batch_cvec_scales + tb, cs);
                 else cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
             }
-        } else if (cvec_this_pass) {
+        } else if (steer_be) {
             if (batch_rec_ && batch_cvec_scales != nullptr) cvec_apply_rows(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, batch_cvec_scales + tb, cs);
             else cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
@@ -1867,7 +1904,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         const int core_b = L.kCoreBegin, core_e = L.kCoreEnd;
         // the deferred hyper-connection write of layer l_done, materialized into R_ (a control vector's post() already did it in place)
         auto flush_hc = [&](int64_t l_done) {
-            if (cvec().covers(l_done) && !(loop_on && loop_pass > 0 && l_done >= core_b && l_done < core_e)) return;
+            if (cvec_q4_block_end_applied(cvec().covers(l_done), cvec().apply_target, loop_on, loop_pass, l_done, core_b, core_e)) return;
             if (dec_batch) gr_write_multi(Rt(0), bo_, inj2_, gs, Rt(0), T, cs);
             else for (int t = 0; t < T; ++t) gr_write(Rt(t), bo_ + (size_t) t * N, inj2_ + (size_t) t * HC, gs, Rt(t), cs);
         };
