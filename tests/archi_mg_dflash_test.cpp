@@ -346,6 +346,35 @@ int main() {
 
                 launch_mg_q4k_vnni_xmx_soa_variant(q, dw1, dw2, dXqs, dXds, dY1_out, dY2_out, M_BIG, N, K, false, nullptr, 14);
                 d_soa_pf256 = (std::max)(verify_range(16u, 0u), verify_range(8u, M_BIG - 8u));
+
+                // (h) Phase MG-5.1: Verify all candidate M=16 (var 15..19) & M=8 (var 20..22) kernels across boundary T=9..16 active_m!
+                float d_mg51_m16 = 0.0f, d_mg51_m8 = 0.0f;
+                for (uint32_t act_m : {9u, 11u, 15u, 16u}) {
+                    q.memcpy(dAct, &act_m, sizeof(uint32_t));
+                    launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, 16u, K, dAct);
+                    for (int var : {15, 16, 17, 18, 19, 23, 24, 25}) {
+                        q.memset(dY1_out, 0, static_cast<size_t>(16u) * N * sizeof(float));
+                        q.memset(dY2_out, 0, static_cast<size_t>(16u) * N * sizeof(float));
+                        launch_mg_q4k_vnni_xmx_soa_variant(q, dw1, dw2, dXqs, dXds, dY1_out, dY2_out, 16u, N, K, false, dAct, var);
+                        d_mg51_m16 = (std::max)(d_mg51_m16, verify_range(act_m));
+                    }
+                    // Also check unmasked exact T = act_m (e.g., DFlash-2 lm_head T=15!)
+                    launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, act_m, K, nullptr);
+                    for (int var : {15, 16, 17, 18, 19, 23, 24, 25}) {
+                        launch_mg_q4k_vnni_xmx_soa_variant(q, dw1, dw2, dXqs, dXds, dY1_out, dY2_out, act_m, N, K, false, nullptr, var);
+                        d_mg51_m16 = (std::max)(d_mg51_m16, verify_range(act_m));
+                    }
+                }
+                for (uint32_t act_m : {5u, 8u}) {
+                    q.memcpy(dAct, &act_m, sizeof(uint32_t));
+                    launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, 8u, K, dAct);
+                    for (int var : {20, 21, 22, 26, 27}) {
+                        launch_mg_q4k_vnni_xmx_soa_variant(q, dw1, dw2, dXqs, dXds, dY1_out, dY2_out, 8u, N, K, false, dAct, var);
+                        d_mg51_m8 = (std::max)(d_mg51_m8, verify_range(act_m));
+                    }
+                }
+                CHECK(d_mg51_m16 == 0.0f && d_mg51_m8 == 0.0f,
+                      "Phase MG-5.1 M=16 (var 15..19, T=9..16) & M=8 (var 20..22, T=5/8) must be 0-ULP identical to M=1 GEMV");
                 sycl::free(dXqs, q); sycl::free(dXds, q);
             }
 
@@ -370,6 +399,55 @@ int main() {
         check_q4k_0ulp_shape(512u, 512u, "std-WN128");
         check_q4k_0ulp_shape(192u, 512u, "tail-N192");
         check_q4k_0ulp_shape(256u, 512u, "small-N256");
+
+        // Phase MG-5.1 Medium-N (N=6656, K=1024) single-matrix 0-ULP parity & Xe2 micro-benchmark (ffn_down / wo geometry!)
+        if (has_i8_xmx) {
+            const uint32_t N_m = 6656u, K_m = 1024u;
+            const auto wm = make_q4k_matrix(N_m, K_m, 6656u);
+            std::vector<float> Xm(16u * K_m);
+            for (size_t i = 0u; i < Xm.size(); ++i) Xm[i] = std::sin(static_cast<float>(i) * 0.019f);
+            uint8_t* dwm = sycl::malloc_device<uint8_t>(wm.size(), q);
+            float* dXm = sycl::malloc_device<float>(Xm.size(), q);
+            float* dYm_ref = sycl::malloc_device<float>(16u * N_m, q);
+            float* dYm_out = sycl::malloc_device<float>(16u * N_m, q);
+            auto* dXqm = sycl::malloc_device<detail_mg_q::MgQ81Block>(16u * (K_m / 32u), q);
+            auto* dXqs = sycl::malloc_device<int8_t>(16u * K_m, q);
+            auto* dXds = sycl::malloc_device<sycl::half2>(16u * (K_m / 32u), q);
+            uint32_t* dAct = sycl::malloc_device<uint32_t>(1u, q);
+            q.memcpy(dwm, wm.data(), wm.size());
+            q.memcpy(dXm, Xm.data(), Xm.size() * sizeof(float));
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                launch_mg_quantize_q81(q, dXm + static_cast<size_t>(t) * K_m, dXqm + static_cast<size_t>(t) * (K_m / 32u), K_m);
+                launch_mg_gemv_t1(q, dwm, kMgGgmlQ4_K, dXm + static_cast<size_t>(t) * K_m, dYm_ref + static_cast<size_t>(t) * N_m,
+                                  N_m, K_m, false, dXqm + static_cast<size_t>(t) * (K_m / 32u));
+            }
+            std::vector<float> yref(16u * N_m), yout(16u * N_m);
+            q.memcpy(yref.data(), dYm_ref, yref.size() * sizeof(float)).wait();
+            float max_d16 = 0.0f, max_d8 = 0.0f;
+            for (uint32_t act_m : {9u, 13u, 16u}) {
+                q.memcpy(dAct, &act_m, sizeof(uint32_t));
+                launch_mg_quantize_q81_soa(q, dXm, dXqs, dXds, 16u, K_m, dAct);
+                for (int var : {8, 15, 16, 17, 18, 19, 23, 24, 25}) {
+                    launch_mg_q4k_vnni_xmx_soa_variant(q, dwm, nullptr, dXqs, dXds, dYm_out, nullptr, 16u, N_m, K_m, false, dAct, var);
+                    q.memcpy(yout.data(), dYm_out, static_cast<size_t>(act_m) * N_m * sizeof(float)).wait();
+                    for (size_t i = 0u; i < static_cast<size_t>(act_m) * N_m; ++i)
+                        max_d16 = (std::max)(max_d16, std::fabs(yref[i] - yout[i]));
+                }
+            }
+            const uint32_t act8 = 8u;
+            q.memcpy(dAct, &act8, sizeof(uint32_t));
+            launch_mg_quantize_q81_soa(q, dXm, dXqs, dXds, 8u, K_m, dAct);
+            for (int var : {6, 20, 21, 22, 26, 27}) {
+                launch_mg_q4k_vnni_xmx_soa_variant(q, dwm, nullptr, dXqs, dXds, dYm_out, nullptr, 8u, N_m, K_m, false, dAct, var);
+                q.memcpy(yout.data(), dYm_out, static_cast<size_t>(8u) * N_m * sizeof(float)).wait();
+                for (size_t i = 0u; i < static_cast<size_t>(8u) * N_m; ++i)
+                    max_d8 = (std::max)(max_d8, std::fabs(yref[i] - yout[i]));
+            }
+            CHECK(max_d16 == 0.0f && max_d8 == 0.0f, "Phase MG-5.1 N=6656 medium-N M=16(var 15..19) & M=8(var 20..22) strict 0-ULP");
+            std::fprintf(stderr, "[mg-dflash-test] [PASS] Phase MG-5.1 N=6656x1024 0-ULP: m16=%.1e m8=%.1e\n", max_d16, max_d8);
+            sycl::free(dwm, q); sycl::free(dXm, q); sycl::free(dYm_ref, q); sycl::free(dYm_out, q);
+            sycl::free(dXqm, q); sycl::free(dXqs, q); sycl::free(dXds, q); sycl::free(dAct, q);
+        }
 
         // 1b. Xe2 Micro-Benchmark: Old SLM-int2 vs New VNNI INT8 XMX (M=8, M=16, Prefill T=128)
         if (has_i8_xmx) {
@@ -638,20 +716,27 @@ int main() {
             gc.observe(0u, 1u);
         }
         CHECK(gc.select_k(64u, 1u) == 4u, "Post-cooldown step triggers Gear 1 (K=4) probe");
-        // Moderate acceptance (~3.0) promotes to Gear 2 (K=7) without falsely jumping to Gear 3
+        // Moderate acceptance (~3.0-3.5, Coding Python regime) promotes to Gear 2 (K=7) without falsely jumping to Gear 3
         for (int i = 0; i < 6; ++i) gc.observe(4u, 3u);
         CHECK(gc.stats().current_gear == 2u, "Moderate acceptance (~3.0) promotes to Gear 2 (not Gear 3)");
         CHECK(gc.select_k(64u, 1u) == 7u, "Gear 2 selects K=7");
-        // 3 consecutive 8/8 full accepts immediately boost Gear 2 -> Gear 3 (K=15)
+        for (int i = 0; i < 6; ++i) gc.observe(7u, (i % 2 == 0) ? 3u : 4u);
+        CHECK(gc.stats().current_gear == 2u, "Coding Python regime (~3.5) stays in Gear 2 without false Gear 3 promotion");
+        // 2 consecutive 8/8 full accepts immediately boost Gear 2 -> Gear 3 (K=15)
         gc.observe(7u, 8u);
         gc.observe(7u, 8u);
-        gc.observe(7u, 8u);
-        CHECK(gc.stats().current_gear == 3u, "3 consecutive 8/8 full accepts promote Gear 2 -> Gear 3");
+        CHECK(gc.stats().current_gear == 3u, "2 consecutive 8/8 full accepts promote Gear 2 -> Gear 3");
         CHECK(gc.select_k(64u, 1u) == 15u, "Promoted Gear 3 selects K=15");
-        // Drop acceptance to ~3.0 -> EMA falls below 5.30 and immediately demotes Gear 3 -> Gear 2
+        // Stay in Gear 3 while acceptance remains above Gear-3 break-even (~5.0-5.3 Tool JSON regime)
+        for (int i = 0; i < 4; ++i) gc.observe(15u, 5u);
+        CHECK(gc.stats().current_gear == 3u, "Tool JSON regime (~5.0-5.3) stays in Gear 3");
+        // Drop acceptance to ~3.0 -> EMA falls below 4.45 and demotes Gear 3 -> Gear 2
         for (int i = 0; i < 6; ++i) gc.observe(15u, 3u);
-        CHECK(gc.stats().current_gear == 2u, "EMA < 5.30 immediately demotes Gear 3 -> Gear 2");
-        CHECK(gc.stats().gear3_cycles == 6u, "gear3_cycles tracked accurately");
+        CHECK(gc.stats().current_gear == 2u, "EMA < 4.45 immediately demotes Gear 3 -> Gear 2");
+        CHECK(gc.stats().gear3_cycles == 10u, "gear3_cycles tracked accurately");
+        // Pure EMA >= 4.50 promotion without 8/8 full streak (e.g. steady 6 tokens/cycle)
+        for (int i = 0; i < 8; ++i) gc.observe(7u, 6u);
+        CHECK(gc.stats().current_gear == 3u, "EMA >= 4.50 promotes Gear 2 -> Gear 3 without full streak");
         std::fprintf(stderr, "[mg-dflash-test] [PASS] Dynamic 4-gear EMA controller verified\n");
     }
 
