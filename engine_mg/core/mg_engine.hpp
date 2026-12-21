@@ -1328,6 +1328,50 @@ public:
         emit("M=16 verify_attn SWA@150 (sp=32)", m16_attn_swa, 0.0);
         emit("M=16 verify_attn Global@150 (sp=64)", m16_attn_glb, 0.0);
 
+        // Phase MG-5.1 Candidate Showdown (M=16 var=8 vs 15..19; M=8 var=6 vs 20..22) on real Layer-0 weights
+        s += "\n=== Phase MG-5.1 M=16 & M=8 Medium-N Candidate Showdown (Real 30B Layer-0) ===\n";
+        auto prof_m16_vars = [&](const char* label, const uint8_t* w1, const uint8_t* w2, float* y1, float* y2, uint32_t n_rows, uint32_t k_dim, double bytes) {
+            const struct { int var; const char* tag; } cands[] = {
+                {8,  "var8  DirectA-4SB-WG64(base)"},
+                {15, "var15 SharedB-SGN1-FULL256"},
+                {16, "var16 SharedB-SGN2-FULL256"},
+                {17, "var17 SharedB-SGN1-HALF128"},
+                {18, "var18 GRF256-4CI-WG16"},
+                {19, "var19 GRF256-4CI-WG32"},
+            };
+            for (const auto& c : cands) {
+                double ms = bench_ms(5, [&] {
+                    kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, w1, w2, d_x_q8_qs_, d_x_q8_ds_, y1, y2, 16u, n_rows, k_dim, false, nullptr, c.var);
+                });
+                char nm[64];
+                std::snprintf(nm, sizeof(nm), "M16 %-8s %s", label, c.tag);
+                emit(nm, ms, bytes);
+            }
+        };
+        prof_m16_vars("ffn_down", DL0.ffn_down.ptr, nullptr, d_proj_, nullptr, D, FF, static_cast<double>(DL0.ffn_down.nbytes));
+        prof_m16_vars("wq+wgate", DL0.wq.ptr, DL0.wgate.ptr, d_q_, d_gate_, QD, D, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        prof_m16_vars("wo",       DL0.wo.ptr, nullptr, d_proj_, nullptr, D, QD, static_cast<double>(DL0.wo.nbytes));
+
+        auto prof_m8_vars = [&](const char* label, const uint8_t* w1, const uint8_t* w2, float* y1, float* y2, uint32_t n_rows, uint32_t k_dim, double bytes) {
+            const struct { int var; const char* tag; } cands[] = {
+                {6,  "var6  DirectA-4SB-WG64(base)"},
+                {20, "var20 M8Opt-WG16-FULL256"},
+                {21, "var21 M8Opt-WG16-HALF128"},
+                {22, "var22 M8Opt-WG32-FULL256"},
+            };
+            for (const auto& c : cands) {
+                double ms = bench_ms(5, [&] {
+                    kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, w1, w2, d_x_q8_qs_, d_x_q8_ds_, y1, y2, 8u, n_rows, k_dim, false, nullptr, c.var);
+                });
+                char nm[64];
+                std::snprintf(nm, sizeof(nm), "M8  %-8s %s", label, c.tag);
+                emit(nm, ms, bytes);
+            }
+        };
+        prof_m8_vars("ffn_down", DL0.ffn_down.ptr, nullptr, d_proj_, nullptr, D, FF, static_cast<double>(DL0.ffn_down.nbytes));
+        prof_m8_vars("wq+wgate", DL0.wq.ptr, DL0.wgate.ptr, d_q_, d_gate_, QD, D, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        prof_m8_vars("wo",       DL0.wo.ptr, nullptr, d_proj_, nullptr, D, QD, static_cast<double>(DL0.wo.nbytes));
+
         const double est_m8_mm = 52.0 * (m8_wq_xmx + m8_wk_1sg + m8_wo_xmx + m8_fg_xmx + m8_fd_xmx);
         const double est_m8_nonmm = 52.0 * (2.0 * m8_rms + 2.0 * m8_post + 3.0 * m8_q81_d + m8_q81_ff + m8_qk + m8_swiglu) + 39.0 * m8_attn_swa + 13.0 * m8_attn_glb + m8_lm_full + m8_argmax;
         const double est_m16_mm = 52.0 * (m16_wq_xmx + m16_wk_1sg + m16_wo_xmx + m16_fg_xmx + m16_fd_xmx);
