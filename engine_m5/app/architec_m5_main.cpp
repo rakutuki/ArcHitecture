@@ -245,9 +245,9 @@ int run_m5_selftest() {
             std::fprintf(stderr, "[m5-selftest] [PASS] GPU Router Top-10 & L1 dispatch (max_werr=%.2e)\n", max_werr);
         }
 
-        // 5. Pure-SYCL Xe2 XMX DPAS / SLM Tiled GEMM parity (T=16,33,64,256; BF16 & Per-Row FP8) + Grouped L1 MXFP4 XMX
+        // 5. Pure-SYCL Xe2 XMX DPAS / SLM Tiled GEMM parity (T=2,4,6,15,16,33,64,256; BF16 & Per-Row FP8) + Grouped L1 MXFP4 XMX
         {
-            const uint32_t Ts[] = {16u, 33u, 64u, 256u};
+            const uint32_t Ts[] = {2u, 4u, 6u, 15u, 16u, 33u, 64u, 256u};
             const bool xmx_on = detail_m5_wr::m5_device_supports_bf16_xmx(dev);
             for (uint32_t T : Ts) {
                 const uint32_t N = 192u, K = 256u;
@@ -571,17 +571,18 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
     info.kv_resident = (long long) cfg.max_ctx;
     info.expert_slots = (long long) pl.l1_expert_slots;
     info.expert_cache_mib = (long long) (pl.l1_vram_bytes / (1024ull * 1024ull));
-    info.spec = 0;
-    info.mtp_max = 0;
-    info.lookup = 0;
+    info.spec = (eng.effective_spec_mode() != archi_own::m5_spec::M5SpecMode::Off) ? 1 : 0;
+    info.mtp_max = eng.has_mtp() ? (int) cfg.spec_max_k : 0;
+    info.lookup = (eng.effective_spec_mode() == archi_own::m5_spec::M5SpecMode::Look ||
+                   eng.effective_spec_mode() == archi_own::m5_spec::M5SpecMode::DmtpLook) ? 1 : 0;
     info.vram_free_mib = (long long) eng.query_vram_free_mib();
     const std::string cvec_sum = eng.cvec_info_summary();
     info.cvec = cvec_sum.c_str();
     info.arena_mib = (long long) (pl.host_cold_bytes / (1024ull * 1024ull));
     info.pool_workers = cfg.cpu_threads;
     info.pcie_frac = 0.0;
-    info.spec_min_p = 0.0;
-    info.spec_window = "off";
+    info.spec_min_p = (double) cfg.mtp_tau_stop;
+    info.spec_window = archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode());
     info.vram_elastic = 0;
     info.batch_slots = 1;
     info.rt_ctl = 1;
@@ -911,6 +912,12 @@ int main(int argc, char** argv) {
     uint32_t cli_max_new = 32u;
     bool cli_greedy = false;
     uint32_t bench_steps = 128u;
+    float bench_temp = 0.0f;
+    float bench_top_p = 1.0f;
+    float bench_min_p = 0.005f;
+    uint64_t bench_seed = 42ull;
+    std::string bench_dump_tokens_path;
+    std::string bench_multi_path;
     archi_m5::M5EngineConfig cfg{};
 
     auto need = [&](int& i, const char* flag) -> std::string {
@@ -957,6 +964,37 @@ int main(int argc, char** argv) {
         else if (a == "--no-graph") cfg.use_graph = false;
         else if (a == "--profile-stages") cfg.profile_stages = true;
         else if (a == "--pack-cache") cfg.pack_cache_path = need(i, "--pack-cache");
+        else if (a == "--dynamic-l1") {
+            const std::string v = need(i, "--dynamic-l1");
+            cfg.dynamic_l1 = (v != "0" && v != "off" && v != "false");
+        } else if (a == "--spec-mode") {
+            const std::string v = need(i, "--spec-mode");
+            if (!archi_own::m5_spec::parse_m5_spec_mode(v, cfg.spec_mode)) {
+                std::fprintf(stderr, "architec-m5: --spec-mode must be auto|dmtp_look|mtp|look|off (got '%s')\n", v.c_str());
+                return 2;
+            }
+        } else if (a == "--mtp-model") cfg.mtp_model_path = need(i, "--mtp-model");
+        else if (a == "--spec-max-k") cfg.spec_max_k = (uint32_t) std::max(1, std::min(5, std::atoi(need(i, "--spec-max-k").c_str())));
+        else if (a == "--mtp-draft-k") cfg.mtp_draft_k = (uint32_t) std::max(1, std::min(4, std::atoi(need(i, "--mtp-draft-k").c_str())));
+        else if (a == "--mtp-conf-min" || a == "--mtp-tau-stop") cfg.mtp_tau_stop = (float) std::max(0.0, std::min(1.0, std::atof(need(i, a.c_str()).c_str())));
+        else if (a == "--mtp-moe-mode") {
+            const std::string v = need(i, "--mtp-moe-mode");
+            if (!archi_own::m5_mtp::parse_m5_mtp_moe_mode(v, cfg.mtp_moe_mode)) {
+                std::fprintf(stderr, "architec-m5: --mtp-moe-mode must be hybrid|partial (got '%s')\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--mtp-hot-slots") cfg.mtp_hot_slots = (uint32_t) std::max(0, std::atoi(need(i, "--mtp-hot-slots").c_str()));
+        else if (a == "--mtp-proxy-vocab") cfg.mtp_proxy_vocab = (uint32_t) std::max(0, std::atoi(need(i, "--mtp-proxy-vocab").c_str()));
+        else if (a == "--prefill-cold-stage") {
+            const std::string v = need(i, "--prefill-cold-stage");
+            cfg.prefill_cold_stage = (v != "0" && v != "off" && v != "false");
+        } else if (a == "--bench-temp") bench_temp = (float) std::atof(need(i, "--bench-temp").c_str());
+        else if (a == "--bench-top-p") bench_top_p = (float) std::atof(need(i, "--bench-top-p").c_str());
+        else if (a == "--bench-min-p") bench_min_p = (float) std::atof(need(i, "--bench-min-p").c_str());
+        else if (a == "--bench-seed") bench_seed = (uint64_t) std::strtoull(need(i, "--bench-seed").c_str(), nullptr, 10);
+        else if (a == "--dump-tokens") bench_dump_tokens_path = need(i, "--dump-tokens");
+        else if (a == "--bench-multi") bench_multi_path = need(i, "--bench-multi");
         else if (a == "--lang-guard") {
             const std::string lg = need(i, "--lang-guard");
             if (lg != "off" && lg != "0" && lg != "none") {
@@ -1065,9 +1103,14 @@ int main(int argc, char** argv) {
     const auto& pl = eng.placement_plan();
     const char* graph_str = eng.use_graph() ? (eng.doorbell_enabled() ? "on(doorbell)" : "on") : "off";
     std::fprintf(stderr,
-        "[architec-m5] loaded in %.1f ms | dev=%s | xmx=%s | graph=%s | pack_cache=%s | trunk=%s(out=%s) | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
+        "[architec-m5] loaded in %.1f ms | dev=%s | xmx=%s | graph=%s | dyn_l1=%s | spec=%s | mtp=%s | pf_stage=%s | ccd_cores=%d | pack_cache=%s | trunk=%s(out=%s) | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
         "HostEmbd=%.2f GiB | VRAM_free=%llu MiB | profile=%s | cvec=%s\n",
         load_ms, eng.device_name().c_str(), eng.xmx_enabled() ? "on" : "off", graph_str,
+        eng.dynamic_l1_enabled() ? "on" : "off",
+        archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()),
+        eng.mtp_status().c_str(),
+        eng.prefill_cold_stage_active() ? "on" : "off",
+        eng.cpu_primary_l3_cores(),
         eng.pack_cache_status().c_str(), cfg.trunk_fp8 ? "fp8" : "bf16",
         (cfg.trunk_fp8 && cfg.trunk_fp8_output) ? "fp8" : "bf16",
         pl.l1_expert_slots, pl.total_expert_slots, (double) pl.l1_vram_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -1126,24 +1169,47 @@ int main(int argc, char** argv) {
             return 1;
         }
         archi_m5::M5SamplingParams sp{};
-        sp.temperature = 0.0f;
+        sp.temperature = bench_temp;
+        sp.top_p = bench_top_p;
+        sp.min_p = bench_min_p;
+        sp.seed = bench_seed;
         std::atomic<bool> stop_flag{false};
         archi_m5::M5GenStats st{};
+        std::vector<int32_t> gen_toks;
+        gen_toks.reserve(bench_steps);
         eng.set_turn_checkpoint(false);
-        if (!eng.run_serve_generation(toks, bench_steps, sp, {}, stop_flag, nullptr, nullptr, st, err)) {
+        if (!eng.run_serve_generation(toks, bench_steps, sp, {}, stop_flag, nullptr,
+                                      [&](int32_t tid) { gen_toks.push_back(tid); }, st, err)) {
             std::fprintf(stderr, "architec-m5 bench failed: %s\n", err.c_str());
             return 1;
+        }
+        if (!bench_dump_tokens_path.empty()) {
+            std::ofstream tf(bench_dump_tokens_path);
+            for (size_t ti = 0; ti < gen_toks.size(); ++ti) {
+                if (ti > 0u) tf << ' ';
+                tf << gen_toks[ti];
+            }
+            tf << '\n';
         }
         const double pp_ts = (st.prefill_ms > 0.0) ? ((double) st.prompt_tokens * 1000.0 / st.prefill_ms) : 0.0;
         const uint32_t dec_n = (st.generated_tokens > 1u) ? (st.generated_tokens - 1u) : 1u;
         const double dec_ts = (st.decode_ms > 0.0) ? ((double) dec_n * 1000.0 / st.decode_ms) : 0.0;
         const uint64_t tot_lookups = st.l1_hits + st.cpu_cold_hits;
         const double l1_hr = (tot_lookups > 0u) ? ((double) st.l1_hits / (double) tot_lookups) : 0.0;
+        const double mean_acc = (st.spec_rounds > 0u) ? ((double) (st.spec_accepted + st.spec_rounds) / (double) st.spec_rounds) : 1.0;
         std::fprintf(stderr,
             "[architec-m5 bench] prompt=%u (%.1f ms, %.2f tok/s) | decode=%u (%.1f ms, %.2f tok/s) | "
-            "L1_hits=%llu Cold_hits=%llu (l1_hit_rate=%.4f)\n",
+            "L1_hits=%llu Cold_hits=%llu (l1_hit_rate=%.4f, dyn_swaps=%llu, pf_staged=%llu) | "
+            "spec=%s rounds=%llu drafted=%llu acc=%llu mean_len=%.2f look=%llu/%llu mtp=%llu/%llu geardown=%llu\n",
             st.prompt_tokens, st.prefill_ms, pp_ts, st.generated_tokens, st.decode_ms, dec_ts,
-            (unsigned long long) st.l1_hits, (unsigned long long) st.cpu_cold_hits, l1_hr);
+            (unsigned long long) st.l1_hits, (unsigned long long) st.cpu_cold_hits, l1_hr,
+            (unsigned long long) st.dyn_l1_swaps, (unsigned long long) st.prefill_cold_staged_experts,
+            archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()),
+            (unsigned long long) st.spec_rounds, (unsigned long long) st.spec_drafted,
+            (unsigned long long) st.spec_accepted, mean_acc,
+            (unsigned long long) st.spec_look_accepted, (unsigned long long) st.spec_look_rounds,
+            (unsigned long long) st.spec_mtp_accepted, (unsigned long long) st.spec_mtp_rounds,
+            (unsigned long long) st.spec_geardown_steps);
         if (cfg.profile_stages) {
             const auto& spf = eng.stage_profile();
             const double p_den = spf.prefill_calls ? 1.0 : 1.0;
@@ -1171,6 +1237,10 @@ int main(int argc, char** argv) {
                 spf.dc_tail_ms / d_den, spf.dc_cvec_ms / d_den, spf.dc_head_ms / d_den);
         }
         if (!out_json_path.empty()) {
+            const double vf_avg_ms = (st.verify_graph_rounds > 0u) ? (st.verify_graph_ms / (double) st.verify_graph_rounds) : 0.0;
+            const double p0_cr = (st.spec_mtp_pos_cond_trials[0] > 0u) ? ((double) st.spec_mtp_pos_accepted[0] / (double) st.spec_mtp_pos_cond_trials[0]) : 0.0;
+            const double p1_cr = (st.spec_mtp_pos_cond_trials[1] > 0u) ? ((double) st.spec_mtp_pos_accepted[1] / (double) st.spec_mtp_pos_cond_trials[1]) : 0.0;
+            const double p2_cr = (st.spec_mtp_pos_cond_trials[2] > 0u) ? ((double) st.spec_mtp_pos_accepted[2] / (double) st.spec_mtp_pos_cond_trials[2]) : 0.0;
             std::ofstream jf(out_json_path);
             jf << "{\n"
                << "  \"load_ms\": " << load_ms << ",\n"
@@ -1186,6 +1256,191 @@ int main(int argc, char** argv) {
                << "  \"l1_hits\": " << st.l1_hits << ",\n"
                << "  \"cpu_cold_hits\": " << st.cpu_cold_hits << ",\n"
                << "  \"l1_hit_rate\": " << l1_hr << ",\n"
+               << "  \"dyn_l1\": " << (eng.dynamic_l1_enabled() ? "true" : "false") << ",\n"
+               << "  \"dyn_l1_swaps\": " << st.dyn_l1_swaps << ",\n"
+               << "  \"prefill_cold_staged_experts\": " << st.prefill_cold_staged_experts << ",\n"
+               << "  \"spec_mode\": \"" << archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()) << "\",\n"
+               << "  \"mtp_status\": \"" << eng.mtp_status() << "\",\n"
+               << "  \"mtp_moe_mode\": \"" << archi_own::m5_mtp::m5_mtp_moe_mode_name(eng.mtp_moe_mode()) << "\",\n"
+               << "  \"spec_rounds\": " << st.spec_rounds << ",\n"
+               << "  \"spec_drafted\": " << st.spec_drafted << ",\n"
+               << "  \"spec_accepted\": " << st.spec_accepted << ",\n"
+               << "  \"spec_look_rounds\": " << st.spec_look_rounds << ",\n"
+               << "  \"spec_look_accepted\": " << st.spec_look_accepted << ",\n"
+               << "  \"spec_mtp_rounds\": " << st.spec_mtp_rounds << ",\n"
+               << "  \"spec_mtp_accepted\": " << st.spec_mtp_accepted << ",\n"
+               << "  \"mtp_pos_drafted\": [" << st.spec_mtp_pos_drafted[0] << ", " << st.spec_mtp_pos_drafted[1] << ", " << st.spec_mtp_pos_drafted[2] << "],\n"
+               << "  \"mtp_pos_cond_trials\": [" << st.spec_mtp_pos_cond_trials[0] << ", " << st.spec_mtp_pos_cond_trials[1] << ", " << st.spec_mtp_pos_cond_trials[2] << "],\n"
+               << "  \"mtp_pos_accepted\": [" << st.spec_mtp_pos_accepted[0] << ", " << st.spec_mtp_pos_accepted[1] << ", " << st.spec_mtp_pos_accepted[2] << "],\n"
+               << "  \"mtp_pos_cond_rates\": [" << p0_cr << ", " << p1_cr << ", " << p2_cr << "],\n"
+               << "  \"verify_graph_rounds\": " << st.verify_graph_rounds << ",\n"
+               << "  \"verify_graph_ms\": " << st.verify_graph_ms << ",\n"
+               << "  \"verify_graph_avg_ms\": " << vf_avg_ms << ",\n"
+               << "  \"mean_accepted_len\": " << mean_acc << ",\n"
+               << "  \"spec_geardown_steps\": " << st.spec_geardown_steps << ",\n"
+               << "  \"temperature\": " << bench_temp << ",\n"
+               << "  \"vram_free_mib\": " << eng.query_vram_free_mib() << "\n"
+               << "}\n";
+        }
+        return 0;
+    }
+
+    if (!bench_multi_path.empty()) {
+        std::ifstream mf(bench_multi_path);
+        if (!mf) {
+            std::fprintf(stderr, "architec-m5: cannot open --bench-multi manifest: %s\n", bench_multi_path.c_str());
+            return 1;
+        }
+        {
+            const auto t_pw0 = std::chrono::steady_clock::now();
+            const uint32_t n_pw = eng.prewarm_graphs(/*include_sparse=*/true);
+            const double pw_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pw0).count();
+            std::fprintf(stderr, "[architec-m5 multi:prewarm] recorded %u SYCL graphs (T=1 & W=2..5) in %.1f ms\n", n_pw, pw_ms);
+        }
+        std::string line;
+        while (std::getline(mf, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty() || line[0] == '#') continue;
+            std::vector<std::string> cols;
+            size_t p0 = 0u;
+            while (true) {
+                const size_t tab = line.find('\t', p0);
+                if (tab == std::string::npos) { cols.push_back(line.substr(p0)); break; }
+                cols.push_back(line.substr(p0, tab - p0));
+                p0 = tab + 1u;
+            }
+            if (cols.size() < 13u) {
+                std::fprintf(stderr, "architec-m5: malformed --bench-multi row (need 13 tab cols): %s\n", line.c_str());
+                return 2;
+            }
+            const std::string& rname = cols[0];
+            const std::string& tok_p = cols[1];
+            const uint32_t rsteps = (uint32_t) std::max(1, std::atoi(cols[2].c_str()));
+            archi_own::m5_spec::M5SpecMode rspec = archi_own::m5_spec::M5SpecMode::Off;
+            if (!archi_own::m5_spec::parse_m5_spec_mode(cols[3], rspec)) {
+                std::fprintf(stderr, "architec-m5: invalid spec_mode '%s' in %s\n", cols[3].c_str(), rname.c_str());
+                return 2;
+            }
+            const bool rdyn = (cols[4] != "0" && cols[4] != "off" && cols[4] != "false");
+            const bool rpf  = (cols[5] != "0" && cols[5] != "off" && cols[5] != "false");
+            const bool rcv  = (cols[6] != "0" && cols[6] != "off" && cols[6] != "false");
+            const float rtemp = (float) std::atof(cols[7].c_str());
+            const float rtopp = (float) std::atof(cols[8].c_str());
+            const float rminp = (float) std::atof(cols[9].c_str());
+            const uint64_t rseed = (uint64_t) std::strtoull(cols[10].c_str(), nullptr, 10);
+            const std::string& rjson = cols[11];
+            const std::string& rdump = cols[12];
+            archi_own::m5_mtp::M5MtpMoeMode rmoe = cfg.mtp_moe_mode;
+            if (cols.size() >= 14u && !cols[13].empty() && cols[13] != "-") {
+                if (!archi_own::m5_mtp::parse_m5_mtp_moe_mode(cols[13], rmoe)) {
+                    std::fprintf(stderr, "architec-m5: invalid mtp_moe_mode '%s' in %s\n", cols[13].c_str(), rname.c_str());
+                    return 2;
+                }
+            }
+            const uint32_t rdraft_k = (cols.size() >= 15u && !cols[14].empty() && cols[14] != "-")
+                                          ? (uint32_t) std::max(1, std::min(4, std::atoi(cols[14].c_str())))
+                                          : cfg.mtp_draft_k;
+            const float rconf_min = (cols.size() >= 16u && !cols[15].empty() && cols[15] != "-")
+                                        ? (float) std::max(0.0, std::min(1.0, std::atof(cols[15].c_str())))
+                                        : cfg.mtp_tau_stop;
+
+            std::vector<int32_t> toks;
+            if (!load_int_list(tok_p, toks, err)) {
+                std::fprintf(stderr, "architec-m5: %s: %s\n", rname.c_str(), err.c_str());
+                return 1;
+            }
+            eng.set_spec_mode_runtime(rspec);
+            eng.set_mtp_moe_mode(rmoe);
+            eng.set_mtp_draft_k(rdraft_k);
+            eng.set_mtp_conf_min(rconf_min);
+            eng.set_dynamic_l1_runtime(rdyn);
+            eng.set_prefill_cold_stage_runtime(rpf);
+            eng.set_cvec_request(rcv && eng.has_cvec(), 1.0f, 1.0f);
+            eng.set_turn_checkpoint(false);
+            eng.reset_state();
+
+            archi_m5::M5SamplingParams sp{};
+            sp.temperature = rtemp;
+            sp.top_p = rtopp;
+            sp.min_p = rminp;
+            sp.seed = rseed;
+            std::atomic<bool> stop_flag{false};
+            archi_m5::M5GenStats st{};
+            std::vector<int32_t> gen_toks;
+            gen_toks.reserve(rsteps);
+            if (!eng.run_serve_generation(toks, rsteps, sp, {}, stop_flag, nullptr,
+                                          [&](int32_t tid) { gen_toks.push_back(tid); }, st, err)) {
+                std::fprintf(stderr, "architec-m5 bench-multi [%s] failed: %s\n", rname.c_str(), err.c_str());
+                return 1;
+            }
+            if (!rdump.empty() && rdump != "-") {
+                std::ofstream tf(rdump);
+                for (size_t ti = 0; ti < gen_toks.size(); ++ti) {
+                    if (ti > 0u) tf << ' ';
+                    tf << gen_toks[ti];
+                }
+                tf << '\n';
+            }
+            const double pp_ts = (st.prefill_ms > 0.0) ? ((double) st.prompt_tokens * 1000.0 / st.prefill_ms) : 0.0;
+            const uint32_t dec_n = (st.generated_tokens > 1u) ? (st.generated_tokens - 1u) : 1u;
+            const double dec_ts = (st.decode_ms > 0.0) ? ((double) dec_n * 1000.0 / st.decode_ms) : 0.0;
+            const uint64_t tot_lookups = st.l1_hits + st.cpu_cold_hits;
+            const double l1_hr = (tot_lookups > 0u) ? ((double) st.l1_hits / (double) tot_lookups) : 0.0;
+            const double mean_acc = (st.spec_rounds > 0u) ? ((double) (st.spec_accepted + st.spec_rounds) / (double) st.spec_rounds) : 1.0;
+            const double vf_avg_ms = (st.verify_graph_rounds > 0u) ? (st.verify_graph_ms / (double) st.verify_graph_rounds) : 0.0;
+            const double p0_cr = (st.spec_mtp_pos_cond_trials[0] > 0u) ? ((double) st.spec_mtp_pos_accepted[0] / (double) st.spec_mtp_pos_cond_trials[0]) : 0.0;
+            const double p1_cr = (st.spec_mtp_pos_cond_trials[1] > 0u) ? ((double) st.spec_mtp_pos_accepted[1] / (double) st.spec_mtp_pos_cond_trials[1]) : 0.0;
+            const double p2_cr = (st.spec_mtp_pos_cond_trials[2] > 0u) ? ((double) st.spec_mtp_pos_accepted[2] / (double) st.spec_mtp_pos_cond_trials[2]) : 0.0;
+            std::fprintf(stderr,
+                "[architec-m5 multi:%s] pf=%u(%.1f tok/s) dec=%u(%.2f tok/s) l1_hr=%.4f "
+                "spec=%s(%s) acc=%.2f look=%llu/%llu mtp=%llu/%llu pos=(%.2f/%.2f/%.2f) vf=%.2fms(%llu) gd=%llu vram=%lluMiB\n",
+                rname.c_str(), st.prompt_tokens, pp_ts, st.generated_tokens, dec_ts, l1_hr,
+                archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()),
+                archi_own::m5_mtp::m5_mtp_moe_mode_name(eng.mtp_moe_mode()), mean_acc,
+                (unsigned long long) st.spec_look_accepted, (unsigned long long) st.spec_look_rounds,
+                (unsigned long long) st.spec_mtp_accepted, (unsigned long long) st.spec_mtp_rounds,
+                p0_cr, p1_cr, p2_cr, vf_avg_ms, (unsigned long long) st.verify_graph_rounds,
+                (unsigned long long) st.spec_geardown_steps, (unsigned long long) eng.query_vram_free_mib());
+            std::ofstream jf(rjson);
+            jf << "{\n"
+               << "  \"name\": \"" << rname << "\",\n"
+               << "  \"load_ms\": " << load_ms << ",\n"
+               << "  \"trunk_precision\": \"" << (cfg.trunk_fp8 ? "fp8" : "bf16") << "\",\n"
+               << "  \"prompt_tokens\": " << st.prompt_tokens << ",\n"
+               << "  \"prefill_ms\": " << st.prefill_ms << ",\n"
+               << "  \"prefill_tok_s\": " << pp_ts << ",\n"
+               << "  \"generated_tokens\": " << st.generated_tokens << ",\n"
+               << "  \"decode_ms\": " << st.decode_ms << ",\n"
+               << "  \"decode_tok_s\": " << dec_ts << ",\n"
+               << "  \"l1_slots\": " << pl.l1_expert_slots << ",\n"
+               << "  \"total_slots\": " << pl.total_expert_slots << ",\n"
+               << "  \"l1_hits\": " << st.l1_hits << ",\n"
+               << "  \"cpu_cold_hits\": " << st.cpu_cold_hits << ",\n"
+               << "  \"l1_hit_rate\": " << l1_hr << ",\n"
+               << "  \"dyn_l1\": " << (eng.dynamic_l1_enabled() ? "true" : "false") << ",\n"
+               << "  \"dyn_l1_swaps\": " << st.dyn_l1_swaps << ",\n"
+               << "  \"prefill_cold_staged_experts\": " << st.prefill_cold_staged_experts << ",\n"
+               << "  \"spec_mode\": \"" << archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()) << "\",\n"
+               << "  \"mtp_status\": \"" << eng.mtp_status() << "\",\n"
+               << "  \"mtp_moe_mode\": \"" << archi_own::m5_mtp::m5_mtp_moe_mode_name(eng.mtp_moe_mode()) << "\",\n"
+               << "  \"spec_rounds\": " << st.spec_rounds << ",\n"
+               << "  \"spec_drafted\": " << st.spec_drafted << ",\n"
+               << "  \"spec_accepted\": " << st.spec_accepted << ",\n"
+               << "  \"spec_look_rounds\": " << st.spec_look_rounds << ",\n"
+               << "  \"spec_look_accepted\": " << st.spec_look_accepted << ",\n"
+               << "  \"spec_mtp_rounds\": " << st.spec_mtp_rounds << ",\n"
+               << "  \"spec_mtp_accepted\": " << st.spec_mtp_accepted << ",\n"
+               << "  \"mtp_pos_drafted\": [" << st.spec_mtp_pos_drafted[0] << ", " << st.spec_mtp_pos_drafted[1] << ", " << st.spec_mtp_pos_drafted[2] << "],\n"
+               << "  \"mtp_pos_cond_trials\": [" << st.spec_mtp_pos_cond_trials[0] << ", " << st.spec_mtp_pos_cond_trials[1] << ", " << st.spec_mtp_pos_cond_trials[2] << "],\n"
+               << "  \"mtp_pos_accepted\": [" << st.spec_mtp_pos_accepted[0] << ", " << st.spec_mtp_pos_accepted[1] << ", " << st.spec_mtp_pos_accepted[2] << "],\n"
+               << "  \"mtp_pos_cond_rates\": [" << p0_cr << ", " << p1_cr << ", " << p2_cr << "],\n"
+               << "  \"verify_graph_rounds\": " << st.verify_graph_rounds << ",\n"
+               << "  \"verify_graph_ms\": " << st.verify_graph_ms << ",\n"
+               << "  \"verify_graph_avg_ms\": " << vf_avg_ms << ",\n"
+               << "  \"mean_accepted_len\": " << mean_acc << ",\n"
+               << "  \"spec_geardown_steps\": " << st.spec_geardown_steps << ",\n"
+               << "  \"cvec_on\": " << ((rcv && eng.has_cvec()) ? "true" : "false") << ",\n"
+               << "  \"temperature\": " << rtemp << ",\n"
                << "  \"vram_free_mib\": " << eng.query_vram_free_mib() << "\n"
                << "}\n";
         }

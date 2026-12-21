@@ -174,6 +174,8 @@ struct GdpConv1dSiluKernel {
     uint32_t T;
     uint32_t C;
     uint32_t qkv_stride;
+    float* conv_ring_base;    // Optional verify snapshot ring: step s in [0..T-2] -> conv_ring_base + s * conv_ring_stride
+    size_t conv_ring_stride;  // Float stride between steps in ring
 
     void operator()(sycl::nd_item<1> it) const {
         const uint32_t c = (uint32_t) it.get_global_id(0);
@@ -193,6 +195,12 @@ struct GdpConv1dSiluKernel {
             h0 = h1;
             h1 = h2;
             h2 = x;
+            if (conv_ring_base != nullptr && (t + 1u) < T) {
+                float* dst = conv_ring_base + (size_t) t * conv_ring_stride;
+                dst[0u * C + c] = h0;
+                dst[1u * C + c] = h1;
+                dst[2u * C + c] = h2;
+            }
         }
         conv_state[0u * C + c] = h0;
         conv_state[1u * C + c] = h1;
@@ -295,6 +303,8 @@ struct Gdp3StepRecurrenceKernel {
     uint32_t D_qk;
     uint32_t D_v;
     uint32_t R;
+    float* state_ring_base;    // Optional verify snapshot ring: step s in [0..T-2] -> state_ring_base + s * state_ring_stride
+    size_t state_ring_stride;  // Float stride between steps in ring
 
     [[sycl::reqd_sub_group_size(16)]]
     void operator()(sycl::nd_item<1> it) const {
@@ -354,6 +364,15 @@ struct Gdp3StepRecurrenceKernel {
             const float acc = sycl::reduce_over_group(sg, acc_part, sycl::plus<float>());
             if (lane == 0u) {
                 out_o[((size_t) t * H + hd) * D_v + j] = acc * q_scale;
+            }
+
+            // Optional 0-ULP per-step state snapshot for speculative verify rollback (steps 0..T-2)
+            if (state_ring_base != nullptr && (t + 1u) < T) {
+                float* S_snap = state_ring_base + (size_t) t * state_ring_stride + (size_t) hd * D_qk * D_v;
+                for (uint32_t c = 0; c < n_el; ++c) {
+                    const uint32_t i = lane + c * 16u;
+                    if (i < D_qk) S_snap[(size_t) i * D_v + j] = s[c];
+                }
             }
         }
 
@@ -419,14 +438,16 @@ struct GdpGateRmsNormKernel {
 
 inline void launch_m5_gdp_conv1d_silu(sycl::queue& q, const float* qkv_in, float* conv_state,
                                       const float* conv_w, float* mixed_out, uint32_t T, uint32_t C,
-                                      uint32_t qkv_stride = 0u) {
+                                      uint32_t qkv_stride = 0u,
+                                      float* conv_ring_base = nullptr, size_t conv_ring_stride = 0u) {
     if (T == 0u || C == 0u) return;
     const uint32_t qs = (qkv_stride > 0u) ? qkv_stride : C;
     constexpr size_t wg = 256u;
     const size_t gs = ((size_t) C + wg - 1u) / wg * wg;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs, wg),
-                       detail_m5_gdp::GdpConv1dSiluKernel{qkv_in, conv_state, conv_w, mixed_out, T, C, qs});
+                       detail_m5_gdp::GdpConv1dSiluKernel{
+                           qkv_in, conv_state, conv_w, mixed_out, T, C, qs, conv_ring_base, conv_ring_stride});
     });
 }
 
@@ -450,7 +471,8 @@ inline void launch_m5_gdp_decay_beta(sycl::queue& q, const float* alpha_in, cons
 
 inline void launch_m5_gdp_3step_recurrence(sycl::queue& q, float* mixed, const float* g_in,
                                            const float* beta_in, float* state, float* out_o,
-                                           uint32_t T, uint32_t H, uint32_t D_qk, uint32_t D_v, uint32_t R) {
+                                           uint32_t T, uint32_t H, uint32_t D_qk, uint32_t D_v, uint32_t R,
+                                           float* state_ring_base = nullptr, size_t state_ring_stride = 0u) {
     if (T == 0u || H == 0u || D_qk == 0u || D_v == 0u) return;
     constexpr size_t wg = 256u;
     const uint32_t C = H * (D_qk + R * (D_qk + D_v));
@@ -463,7 +485,8 @@ inline void launch_m5_gdp_3step_recurrence(sycl::queue& q, float* mixed, const f
     const size_t gs_rec = (((size_t) H * D_v * 16u + wg - 1u) / wg) * wg;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(gs_rec, wg),
-                       detail_m5_gdp::Gdp3StepRecurrenceKernel{mixed, g_in, beta_in, state, out_o, T, H, D_qk, D_v, R});
+                       detail_m5_gdp::Gdp3StepRecurrenceKernel{
+                           mixed, g_in, beta_in, state, out_o, T, H, D_qk, D_v, R, state_ring_base, state_ring_stride});
     });
 }
 

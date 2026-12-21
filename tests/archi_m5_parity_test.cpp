@@ -19,6 +19,7 @@
 //       4. ACVI -> run_cvec_tap -> ACVT roundtrip (3-stream average + probe tokens).
 //       5. TurnCheckpoint state-key guard (cvec_on, cvec_mode, cvec_scale1, cvec_scale2) prevents stale reuse.
 #include <cmath>
+#include <random>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -120,6 +121,42 @@ struct GgufWriter {
         for (uint64_t r = 0; r < N * E; ++r) {
             archi_own::ds4_mxfp4::quantize_row_mxfp4_cpu(
                 vals.data() + (size_t) r * K, t.data.data() + (size_t) r * rb, (uint32_t) K);
+        }
+        tensors.push_back(std::move(t));
+    }
+    void add_tensor_q8_0(const std::string& name, uint64_t K, uint64_t N, const std::vector<float>& vals) {
+        const size_t rb = archi_own::m5_io::ggml_type_row_bytes(archi_own::m5_io::kGgmlTypeQ8_0, K);
+        Tensor t{name, {K, N}, archi_own::m5_io::kGgmlTypeQ8_0, {}};
+        t.data.resize((size_t) N * rb);
+        const uint64_t nb = K / 32u;
+        auto f32_to_f16 = [](float f) -> uint16_t {
+            uint32_t x = 0u;
+            std::memcpy(&x, &f, 4);
+            const uint32_t sign = (x >> 16) & 0x8000u;
+            int32_t exp = (int32_t) ((x >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = x & 0x007FFFFFu;
+            if (exp <= 0) return (uint16_t) sign;
+            if (exp >= 31) return (uint16_t) (sign | 0x7C00u);
+            return (uint16_t) (sign | ((uint32_t) exp << 10) | (mant >> 13));
+        };
+        for (uint64_t r = 0; r < N; ++r) {
+            for (uint64_t b = 0; b < nb; ++b) {
+                const float* src = vals.data() + (size_t) r * K + (size_t) b * 32u;
+                float amax = 0.0f;
+                for (uint32_t j = 0; j < 32u; ++j) amax = std::max(amax, std::fabs(src[j]));
+                const float d = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+                const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                uint8_t* blk = t.data.data() + (size_t) r * rb + (size_t) b * 34u;
+                const uint16_t d16 = f32_to_f16(d);
+                std::memcpy(blk, &d16, 2);
+                auto* qs = reinterpret_cast<int8_t*>(blk + 2u);
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    int v = (int) std::lround(src[j] * id);
+                    if (v > 127) v = 127;
+                    if (v < -127) v = -127;
+                    qs[j] = (int8_t) v;
+                }
+            }
         }
         tensors.push_back(std::move(t));
     }
@@ -601,6 +638,7 @@ int main() {
     namespace fs = std::filesystem;
     const fs::path tmp = fs::temp_directory_path() / "archi_m5_parity_test_dir";
     std::error_code ec;
+    fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
 
     const std::string shard1 = (tmp / "mini-nemochonk-00001-of-00002.gguf").string();
@@ -1486,6 +1524,761 @@ int main() {
         }
         std::fprintf(stderr, "[m5-parity] [PASS] v4 Rank-6 branch_writes (ortho=%.2e pf=%.2e dc=%.2e) + hc_head_read + steered tap (diff=%.2e)\n",
                      max_ortho6, max_r6_pf, max_r6_dc, max_steer_diff);
+    }
+
+    // =========================================================================
+    // Phase M5-SPEED (Stage M5-S1 .. M5-S4) Unit & Parity Tests
+    // =========================================================================
+
+    // 11. Stage M5-S1: M5CpuPool 1-CCD L3 affinity + ScopedSpinEpoch + Zero-Regraph dynamic L1 promotion
+    {
+        archi_m5::M5CpuPool pool;
+        pool.start(4);
+        std::vector<int> seen(4, 0);
+        {
+            archi_m5::M5CpuPool::ScopedSpinEpoch ep(pool);
+            for (int iter = 0; iter < 8; ++iter) {
+                pool.run_sync_n(4, [&](int tid, int nt) {
+                    if (tid >= 0 && tid < nt) seen[(size_t) tid] += 1;
+                });
+            }
+        }
+        pool.stop();
+        for (int i = 0; i < 4; ++i) {
+            if (seen[(size_t) i] != 8) {
+                std::fprintf(stderr, "FAIL: M5CpuPool ScopedSpinEpoch worker %d ran %d != 8\n", i, seen[(size_t) i]);
+                return 1;
+            }
+        }
+
+        // Dynamic L1 promotion test: l1_slots = 4 (out of 16), threshold = 1 -> Cold hits trigger Zero-Regraph swap!
+        archi_m5::M5EngineConfig dcfg = cfg;
+        dcfg.l1_slots = 4;
+        dcfg.min_slots_per_moe_layer = 2;
+        dcfg.dynamic_l1 = true;
+        dcfg.dynamic_l1_threshold = 1u;
+        dcfg.dynamic_l1_max_swaps = 2u;
+        dcfg.spec_mode = archi_own::m5_spec::M5SpecMode::Off;
+        dcfg.use_graph = true;
+        archi_m5::M5Engine eng_dyn;
+        if (!eng_dyn.init(dcfg, err)) {
+            std::fprintf(stderr, "FAIL: dynamic L1 engine init: %s\n", err.c_str()); return 1;
+        }
+        std::vector<float> dyn_logits;
+        if (!eng_dyn.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, dyn_logits, err)) {
+            std::fprintf(stderr, "FAIL: dynamic L1 prefill: %s\n", err.c_str()); return 1;
+        }
+        for (int s = 0; s < 16; ++s) {
+            const int32_t tk = (int32_t) ((decode_tok + (s % 3)) % 256);
+            if (!eng_dyn.forward_tokens(&tk, 1u, (uint32_t) prefill_toks.size() + (uint32_t) s, dyn_logits, err)) {
+                std::fprintf(stderr, "FAIL: dynamic L1 decode step %d: %s\n", s, err.c_str()); return 1;
+            }
+            for (float v : dyn_logits) {
+                if (!std::isfinite(v)) {
+                    std::fprintf(stderr, "FAIL: dynamic L1 produced non-finite logit\n"); return 1;
+                }
+            }
+        }
+        if (eng_dyn.dynamic_l1_swaps() == 0u) {
+            std::fprintf(stderr, "FAIL: dynamic L1 did not perform any swap under threshold=1\n"); return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] Stage S1 M5CpuPool SpinEpoch + Zero-Regraph Dynamic L1 (swaps=%llu, ccd_cores=%d)\n",
+                     (unsigned long long) eng_dyn.dynamic_l1_swaps(), eng_dyn.cpu_primary_l3_cores());
+    }
+
+    // 12. Stage M5-S2: Small-batch W=2..15 SLM-XMX linear parity (BF16 & Per-Row FP8)
+    {
+        auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+        sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
+        sycl::queue q(dev, sycl::property::queue::in_order{});
+        const uint32_t Ws[] = {2u, 3u, 4u, 5u, 6u, 9u, 15u};
+        const uint32_t N = 160u, K = 256u;
+        double worst_b = 0.0, worst_f = 0.0;
+        for (uint32_t W : Ws) {
+            auto X = det_vec((size_t) W * K, 3100u + W, 0.8f);
+            auto Wf = det_vec((size_t) N * K, 3200u + W, 0.4f);
+            std::vector<uint16_t> Wb((size_t) N * K);
+            for (size_t i = 0; i < Wf.size(); ++i) Wb[i] = archi_own::m5_io::f32_to_bf16(Wf[i]);
+            std::vector<uint8_t> Wfp8((size_t) N * K);
+            std::vector<float> Wsc(N);
+            archi_own::m5_io::convert_weight_to_fp8_row_parallel(
+                reinterpret_cast<const uint8_t*>(Wb.data()), archi_own::m5_io::kGgmlTypeBf16,
+                N, K, Wfp8.data(), Wsc.data(), 2);
+
+            std::vector<float> yb_ref((size_t) W * N), yf_ref((size_t) W * N);
+            archi_own::m5_sycl::m5_linear_cpu(reinterpret_cast<const uint8_t*>(Wb.data()), archi_own::m5_io::kGgmlTypeBf16,
+                                              (size_t) K * 2u, X.data(), yb_ref.data(), W, N, K, K, N, false);
+            archi_own::m5_sycl::m5_linear_fp8_row_cpu(Wfp8.data(), Wsc.data(), X.data(), yf_ref.data(), W, N, K, K, N, false);
+
+            float* d_x = sycl::malloc_device<float>(X.size(), q);
+            uint16_t* d_wb = sycl::malloc_device<uint16_t>(Wb.size(), q);
+            uint8_t* d_w8 = sycl::malloc_device<uint8_t>(Wfp8.size(), q);
+            float* d_sc = sycl::malloc_device<float>(Wsc.size(), q);
+            float* d_y = sycl::malloc_device<float>((size_t) W * N, q);
+            q.memcpy(d_x, X.data(), X.size() * sizeof(float));
+            q.memcpy(d_wb, Wb.data(), Wb.size() * sizeof(uint16_t));
+            q.memcpy(d_w8, Wfp8.data(), Wfp8.size());
+            q.memcpy(d_sc, Wsc.data(), Wsc.size() * sizeof(float));
+
+            std::vector<float> yb_gpu((size_t) W * N), yf_gpu((size_t) W * N);
+            if (archi_own::m5_sycl::detail_m5_wr::m5_device_supports_bf16_xmx_cached(dev)) {
+                archi_own::m5_sycl::detail_m5_wr::launch_m5_slm_xmx_small_batch<1>(q, d_wb, nullptr, d_x, d_y, W, N, K, K, N, false);
+                q.memcpy(yb_gpu.data(), d_y, yb_gpu.size() * sizeof(float)).wait();
+                archi_own::m5_sycl::detail_m5_wr::launch_m5_slm_xmx_small_batch<0>(q, d_w8, d_sc, d_x, d_y, W, N, K, K, N, false);
+                q.memcpy(yf_gpu.data(), d_y, yf_gpu.size() * sizeof(float)).wait();
+            } else {
+                archi_own::m5_sycl::launch_m5_linear(q, d_wb, archi_own::m5_io::kGgmlTypeBf16, d_x, d_y, W, N, K, K, N, false);
+                q.memcpy(yb_gpu.data(), d_y, yb_gpu.size() * sizeof(float)).wait();
+                archi_own::m5_sycl::launch_m5_linear(q, d_w8, archi_own::m5_io::kM5DevTypeFp8Row, d_x, d_y, W, N, K, K, N, false, d_sc);
+                q.memcpy(yf_gpu.data(), d_y, yf_gpu.size() * sizeof(float)).wait();
+            }
+            sycl::free(d_x, q); sycl::free(d_wb, q); sycl::free(d_w8, q); sycl::free(d_sc, q); sycl::free(d_y, q);
+
+            auto rel_err = [](const std::vector<float>& a, const std::vector<float>& b) {
+                double e2 = 0.0, r2 = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const double d = (double) a[i] - (double) b[i];
+                    e2 += d * d;
+                    r2 += (double) a[i] * (double) a[i];
+                }
+                return std::sqrt(e2 / std::max(1e-30, r2));
+            };
+            worst_b = std::max(worst_b, rel_err(yb_ref, yb_gpu));
+            worst_f = std::max(worst_f, rel_err(yf_ref, yf_gpu));
+        }
+        if (worst_b > 5e-3 || worst_f > 5e-3) {
+            std::fprintf(stderr, "FAIL: Stage S2 small-batch W=2..15 SLM-XMX rel bf16=%.3e fp8=%.3e\n", worst_b, worst_f);
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] Stage S2 small-batch W=2..15 SLM-XMX linear (BF16 rel=%.2e, FP8 rel=%.2e)\n",
+                     worst_b, worst_f);
+    }
+
+    // 13. Stage M5-S2: GDP+Conv state ring 0-ULP rollback exactness (T=1 sequential k steps vs Verify W=5 + rollback(k-1))
+    {
+        archi_m5::M5EngineConfig rcfg = cfg;
+        rcfg.dynamic_l1 = false;
+        rcfg.use_graph = false;
+        rcfg.spec_mode = archi_own::m5_spec::M5SpecMode::Look;
+        archi_m5::M5Engine eng_seq, eng_ver;
+        if (!eng_seq.init(rcfg, err) || !eng_ver.init(rcfg, err)) {
+            std::fprintf(stderr, "FAIL: ring rollback engines init: %s\n", err.c_str()); return 1;
+        }
+        const std::vector<int32_t> verify_seq = {11, 22, 33, 44, 55};
+        const int32_t probe_next = 77;
+        for (uint32_t k_keep : {1u, 2u, 3u, 4u}) {
+            eng_seq.reset_state();
+            eng_ver.reset_state();
+            std::vector<float> tmp_l, seq_next, ver_all, ver_next;
+            if (!eng_seq.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, tmp_l, err) ||
+                !eng_ver.forward_tokens(prefill_toks.data(), (uint32_t) prefill_toks.size(), 0u, tmp_l, err)) {
+                std::fprintf(stderr, "FAIL: ring rollback prefill: %s\n", err.c_str()); return 1;
+            }
+            const uint32_t p0 = (uint32_t) prefill_toks.size();
+            for (uint32_t s = 0; s < k_keep; ++s) {
+                if (!eng_seq.forward_tokens(&verify_seq[s], 1u, p0 + s, tmp_l, err)) {
+                    std::fprintf(stderr, "FAIL: ring rollback seq step: %s\n", err.c_str()); return 1;
+                }
+            }
+            if (!eng_seq.forward_tokens(&probe_next, 1u, p0 + k_keep, seq_next, err)) {
+                std::fprintf(stderr, "FAIL: ring rollback seq probe: %s\n", err.c_str()); return 1;
+            }
+
+            if (!eng_ver.forward_verify_tokens(verify_seq.data(), (uint32_t) verify_seq.size(), p0, ver_all, err) ||
+                !eng_ver.rollback_verify_state(k_keep - 1u) ||
+                !eng_ver.forward_tokens(&probe_next, 1u, p0 + k_keep, ver_next, err)) {
+                std::fprintf(stderr, "FAIL: ring rollback verify/probe: %s\n", err.c_str()); return 1;
+            }
+
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < seq_next.size(); ++i) {
+                max_diff = std::max(max_diff, std::fabs(seq_next[i] - ver_next[i]));
+            }
+            // Note: on non-XMX AVX2/CPU, T=1 vs T=5 GEMM summation order differs by <= 1e-5; on XMX BF16 <= 5e-3.
+            // Most importantly, greedy argmax must match 100%, and direct kernel-level GDP+Conv ring must be 0-ULP!
+            const int32_t arg_seq = (int32_t) (std::max_element(seq_next.begin(), seq_next.end()) - seq_next.begin());
+            const int32_t arg_ver = (int32_t) (std::max_element(ver_next.begin(), ver_next.end()) - ver_next.begin());
+            if (max_diff > 5e-3f || arg_seq != arg_ver) {
+                std::fprintf(stderr, "FAIL: ring rollback k=%u max_diff=%.3e arg_seq=%d arg_ver=%d\n",
+                             k_keep, max_diff, arg_seq, arg_ver);
+                return 1;
+            }
+        }
+        // Pure kernel-level 0-ULP bit-exact GDP+Conv ring test (identical input -> memcmp == 0!)
+        {
+            auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+            sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
+            sycl::queue q(dev, sycl::property::queue::in_order{});
+            const uint32_t W = 5u, H = 4u, D_qk = 32u, D_v = 16u, R = 3u;
+            const uint32_t C = H * (D_qk + R * (D_qk + D_v));
+            const size_t s_el = (size_t) H * D_qk * D_v, c_el = (size_t) 3u * C;
+            auto qkv = det_vec((size_t) W * C, 4001u, 0.5f);
+            auto cw = det_vec((size_t) C * 4u, 4002u, 0.25f);
+            auto g_in = det_vec((size_t) W * H, 4003u, 0.1f);
+            for (auto& v : g_in) v = -std::fabs(v) - 0.05f;
+            auto b_in = det_vec((size_t) W * H * R, 4004u, 0.2f);
+            for (auto& v : b_in) v = 0.2f + std::fabs(v);
+
+            float *d_qkv = sycl::malloc_device<float>(qkv.size(), q);
+            float *d_cw = sycl::malloc_device<float>(cw.size(), q);
+            float *d_g = sycl::malloc_device<float>(g_in.size(), q);
+            float *d_b = sycl::malloc_device<float>(b_in.size(), q);
+            float *d_mix = sycl::malloc_device<float>(qkv.size(), q);
+            float *d_o = sycl::malloc_device<float>((size_t) W * H * D_v, q);
+            float *d_s1 = sycl::malloc_device<float>(s_el, q);
+            float *d_c1 = sycl::malloc_device<float>(c_el, q);
+            float *d_sw = sycl::malloc_device<float>(s_el, q);
+            float *d_cw_st = sycl::malloc_device<float>(c_el, q);
+            float *d_sring = sycl::malloc_device<float>((size_t) (W - 1u) * s_el, q);
+            float *d_cring = sycl::malloc_device<float>((size_t) (W - 1u) * c_el, q);
+            q.memcpy(d_qkv, qkv.data(), qkv.size() * sizeof(float));
+            q.memcpy(d_cw, cw.data(), cw.size() * sizeof(float));
+            q.memcpy(d_g, g_in.data(), g_in.size() * sizeof(float));
+            q.memcpy(d_b, b_in.data(), b_in.size() * sizeof(float));
+            q.memset(d_sw, 0, s_el * sizeof(float));
+            q.memset(d_cw_st, 0, c_el * sizeof(float));
+
+            archi_own::m5_sycl::launch_m5_gdp_conv1d_silu(q, d_qkv, d_cw_st, d_cw, d_mix, W, C, C, d_cring, c_el);
+            archi_own::m5_sycl::launch_m5_gdp_3step_recurrence(q, d_mix, d_g, d_b, d_sw, d_o, W, H, D_qk, D_v, R, d_sring, s_el);
+            q.wait();
+
+            std::vector<float> s_seq(s_el), s_ring_k(s_el), c_seq(c_el), c_ring_k(c_el);
+            for (uint32_t k = 1u; k < W; ++k) {
+                q.memset(d_s1, 0, s_el * sizeof(float));
+                q.memset(d_c1, 0, c_el * sizeof(float));
+                for (uint32_t t = 0; t < k; ++t) {
+                    archi_own::m5_sycl::launch_m5_gdp_conv1d_silu(q, d_qkv + (size_t) t * C, d_c1, d_cw, d_mix + (size_t) t * C, 1u, C);
+                    archi_own::m5_sycl::launch_m5_gdp_3step_recurrence(
+                        q, d_mix + (size_t) t * C, d_g + (size_t) t * H, d_b + (size_t) t * H * R,
+                        d_s1, d_o + (size_t) t * H * D_v, 1u, H, D_qk, D_v, R);
+                }
+                q.memcpy(s_seq.data(), d_s1, s_el * sizeof(float));
+                q.memcpy(c_seq.data(), d_c1, c_el * sizeof(float));
+                q.memcpy(s_ring_k.data(), d_sring + (size_t) (k - 1u) * s_el, s_el * sizeof(float));
+                q.memcpy(c_ring_k.data(), d_cring + (size_t) (k - 1u) * c_el, c_el * sizeof(float)).wait();
+                if (std::memcmp(s_seq.data(), s_ring_k.data(), s_el * sizeof(float)) != 0 ||
+                    std::memcmp(c_seq.data(), c_ring_k.data(), c_el * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL: GDP+Conv ring snapshot k=%u is NOT 0-ULP bit-identical to T=1 sequential!\n", k);
+                    return 1;
+                }
+            }
+            sycl::free(d_qkv, q); sycl::free(d_cw, q); sycl::free(d_g, q); sycl::free(d_b, q);
+            sycl::free(d_mix, q); sycl::free(d_o, q); sycl::free(d_s1, q); sycl::free(d_c1, q);
+            sycl::free(d_sw, q); sycl::free(d_cw_st, q); sycl::free(d_sring, q); sycl::free(d_cring, q);
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] Stage S2 GDP+Conv Verify Ring 0-ULP bit-exact rollback (k=1..4)\n");
+    }
+
+    // 14. Stage M5-S2: Lossless Rejection Sampling statistical & greedy exactness
+    {
+        const std::vector<float> logits = {2.1f, 1.4f, 0.6f, -0.2f, -1.5f, 0.9f, 1.8f, -0.8f};
+        // 14a. Greedy exactness
+        archi_m5::M5SamplingParams gp{};
+        gp.temperature = 0.0f;
+        archi_m5::M5TokenSampler gs;
+        gs.reset(gp, (uint32_t) logits.size());
+        int32_t out_tok = -1;
+        archi_m5::M5DraftProposal p_hit{0, 1.0f, {}}, p_miss{3, 1.0f, {}};
+        if (!gs.verify_draft_step(logits.data(), p_hit, out_tok) || out_tok != 0 ||
+            gs.verify_draft_step(logits.data(), p_miss, out_tok) || out_tok != 0) {
+            std::fprintf(stderr, "FAIL: greedy verify_draft_step mismatch\n"); return 1;
+        }
+        // 14b. Stochastic lossless distribution preservation (T=0.85, deterministic one-hot & stochastic draft dist)
+        archi_m5::M5SamplingParams sp{};
+        sp.temperature = 0.85f;
+        sp.top_p = 0.95f;
+        sp.min_p = 0.005f;
+        sp.seed = 20261221ull;
+        archi_m5::M5TokenSampler ss;
+        ss.reset(sp, (uint32_t) logits.size());
+        double ref_sum = 0.0;
+        // Build exact reference target probabilities
+        std::vector<double> p_ref(logits.size(), 0.0);
+        {
+            const double max_l = 2.1;
+            std::vector<std::pair<double, int>> cv;
+            double se = 0.0;
+            for (size_t i = 0; i < logits.size(); ++i) {
+                const double e = std::exp(((double) logits[i] - max_l) / 0.85);
+                if (e >= 0.005) { cv.push_back({e, (int) i}); se += e; }
+            }
+            std::sort(cv.begin(), cv.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            double cum = 0.0;
+            for (auto& kv : cv) {
+                cum += kv.first;
+                p_ref[(size_t) kv.second] = kv.first;
+                if (cum >= 0.95 * se) break;
+            }
+            ref_sum = cum;
+            for (double& x : p_ref) x /= ref_sum;
+        }
+        constexpr int kTrials = 40000;
+        std::vector<int> cnt_det(logits.size(), 0), cnt_sto(logits.size(), 0);
+        archi_m5::M5DraftProposal det_prop{6, 1.0f, {}};
+        const std::vector<std::pair<int32_t, float>> q_dist = {{0, 0.35f}, {6, 0.30f}, {1, 0.20f}, {5, 0.15f}};
+        std::mt19937_64 q_rng(2026122101ull);
+        std::uniform_real_distribution<double> q_uni(0.0, 1.0);
+        for (int t = 0; t < kTrials; ++t) {
+            int32_t tk = 0;
+            (void) ss.verify_draft_step(logits.data(), det_prop, tk);
+            ++cnt_det[(size_t) tk];
+            // Draw draft token x_d ~ q_dist per trial (required by speculative rejection sampling theorem)
+            const double uq = q_uni(q_rng);
+            double acc_q = 0.0;
+            int32_t d_tok = q_dist.back().first;
+            float d_prob = q_dist.back().second;
+            for (const auto& qp : q_dist) {
+                acc_q += (double) qp.second;
+                if (uq <= acc_q) { d_tok = qp.first; d_prob = qp.second; break; }
+            }
+            archi_m5::M5DraftProposal sto_prop{d_tok, d_prob, q_dist};
+            (void) ss.verify_draft_step(logits.data(), sto_prop, tk);
+            ++cnt_sto[(size_t) tk];
+        }
+        double max_tv_det = 0.0, max_tv_sto = 0.0;
+        for (size_t i = 0; i < logits.size(); ++i) {
+            max_tv_det = std::max(max_tv_det, std::fabs((double) cnt_det[i] / kTrials - p_ref[i]));
+            max_tv_sto = std::max(max_tv_sto, std::fabs((double) cnt_sto[i] / kTrials - p_ref[i]));
+        }
+        if (max_tv_det > 0.012 || max_tv_sto > 0.012) {
+            std::fprintf(stderr, "FAIL: stochastic rejection sampling bias det=%.4f sto=%.4f\n", max_tv_det, max_tv_sto);
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] Stage S2 Lossless Rejection Sampling (greedy=exact, T=0.85 max|dp| det=%.4f sto=%.4f)\n",
+                     max_tv_det, max_tv_sto);
+    }
+
+    // 15. Stage M5-S3: Dual-Order LOOK drafter + blk.40 16x256 Partial-MTP (Q8_0+MXFP4) CPU==GPU parity + Spec Greedy 100% match
+    {
+        // 15a. LOOK 5/4/3-gram unit test
+        archi_own::m5_spec::M5LookDrafter look;
+        const std::vector<int32_t> seq = {10, 20, 30, 40, 50, 60, 70, 80, 90, 20, 30, 40, 50};
+        look.observe_span(seq.data(), seq.size());
+        std::vector<int32_t> prop;
+        const uint32_t ord = look.propose(4u, prop);
+        if (ord != 4u || prop.size() != 4u || prop[0] != 60 || prop[1] != 70 || prop[2] != 80 || prop[3] != 90) {
+            std::fprintf(stderr, "FAIL: LOOK 4-gram proposal mismatch ord=%u size=%zu\n", ord, prop.size());
+            return 1;
+        }
+
+        // 15b. Build synthetic blk.40 MTP sidecar GGUF with Q8_0 + MXFP4 + 16x256 DSA geometry (DIFFERENT from trunk 4x32!)
+        const std::string mtp_p = (tmp / "mtp-mini-nemochonk-MXFP4.gguf").string();
+        {
+            const uint32_t D = 128u, NH_mtp = 16u, HD_mtp = 256u, Qdim = NH_mtp * HD_mtp;
+            const uint32_t IH = 4u, ID = 64u, Fsh = 128u, Dlat = 64u, Fexp = 64u, NE = 16u;
+            GgufWriter mw;
+            mw.add_str("general.architecture", "nemochonk");
+            const std::string bp = "blk.40.";
+            mw.add_tensor_f32(bp + "nextn.enorm.weight", {D}, std::vector<float>(D, 1.0f));
+            mw.add_tensor_f32(bp + "nextn.hnorm.weight", {D}, std::vector<float>(D, 1.0f));
+            mw.add_tensor_q8_0(bp + "nextn.eh_proj.weight", 2u * D, D, det_vec((size_t) 2u * D * D, 5001u, 0.08f));
+            mw.add_tensor_f32(bp + "nextn.shared_head_norm.weight", {D}, std::vector<float>(D, 1.0f));
+            mw.add_tensor_f32(bp + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f));
+            mw.add_tensor_q8_0(bp + "attn_q.weight", D, Qdim, det_vec((size_t) D * Qdim, 5002u, 0.05f));
+            mw.add_tensor_q8_0(bp + "attn_k.weight", D, HD_mtp, det_vec((size_t) D * HD_mtp, 5003u, 0.05f));
+            mw.add_tensor_q8_0(bp + "attn_v.weight", D, HD_mtp, det_vec((size_t) D * HD_mtp, 5004u, 0.05f));
+            mw.add_tensor_q8_0(bp + "attn_output.weight", Qdim, D, det_vec((size_t) Qdim * D, 5005u, 0.02f));
+            mw.add_tensor_f32(bp + "indexer.q_norm.weight", {D}, std::vector<float>(D, 1.0f));
+            mw.add_tensor_f32(bp + "indexer.q_norm.bias", {D}, std::vector<float>(D, 0.0f));
+            mw.add_tensor_f32(bp + "indexer.k_norm.weight", {ID}, std::vector<float>(ID, 1.0f));
+            mw.add_tensor_f32(bp + "indexer.k_norm.bias", {ID}, std::vector<float>(ID, 0.0f));
+            mw.add_tensor_q8_0(bp + "indexer.attn_q_b.weight", D, IH * ID, det_vec((size_t) D * IH * ID, 5006u, 0.05f));
+            mw.add_tensor_q8_0(bp + "indexer.attn_k.weight", D, ID, det_vec((size_t) D * ID, 5007u, 0.05f));
+            mw.add_tensor_f32(bp + "indexer.proj.weight", {D, IH}, det_vec((size_t) D * IH, 5008u, 0.05f));
+            mw.add_tensor_f32(bp + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f));
+            mw.add_tensor_f32(bp + "ffn_pre_exp_norm.weight", {D}, std::vector<float>(D, 1.0f));
+            mw.add_tensor_q8_0(bp + "ffn_up_shexp.weight", D, Fsh, det_vec((size_t) D * Fsh, 5009u, 0.08f));
+            mw.add_tensor_q8_0(bp + "ffn_down_shexp.weight", Fsh, D, det_vec((size_t) Fsh * D, 5010u, 0.08f));
+            mw.add_tensor_f32(bp + "ffn_gate_inp.weight", {D, NE}, det_vec((size_t) D * NE, 5011u, 0.2f));
+            mw.add_tensor_f32(bp + "exp_probs_b.bias", {NE}, det_vec(NE, 5012u, 0.05f));
+            mw.add_tensor_f32(bp + "ffn_routed_norm.weight", {Dlat}, std::vector<float>(Dlat, 1.0f));
+            mw.add_tensor_q8_0(bp + "ffn_latent_down.weight", D, Dlat, det_vec((size_t) D * Dlat, 5013u, 0.08f));
+            mw.add_tensor_q8_0(bp + "ffn_latent_up.weight", Dlat, D, det_vec((size_t) Dlat * D, 5014u, 0.08f));
+            mw.add_tensor_mxfp4(bp + "ffn_up_exps.weight", Dlat, Fexp, NE, det_vec((size_t) Dlat * Fexp * NE, 5015u, 0.1f));
+            mw.add_tensor_mxfp4(bp + "ffn_down_exps.weight", Fexp, Dlat, NE, det_vec((size_t) Fexp * Dlat * NE, 5016u, 0.1f));
+            if (!mw.write(mtp_p)) {
+                std::fprintf(stderr, "FAIL: could not write synthetic MTP GGUF\n"); return 1;
+            }
+        }
+
+        // 15b. Stage B1/B2/B3: blk.40 16x256 Hybrid (Full-NE) & Bias-Ranked Partial Renorm & 2-Stage 262K Argmax & KV-Only Sync parity
+        {
+            archi_own::m5_mtp::M5MtpGgufModel mtp_mod;
+            if (!mtp_mod.load(mtp_p, cpu_model.hparams(), err)) {
+                std::fprintf(stderr, "FAIL: M5MtpGgufModel::load: %s\n", err.c_str()); return 1;
+            }
+            if (mtp_mod.params().n_head != 16u || mtp_mod.params().head_dim != 256u) {
+                std::fprintf(stderr, "FAIL: blk.40 16x256 geometry not auto-detected (%ux%u)\n",
+                             mtp_mod.params().n_head, mtp_mod.params().head_dim);
+                return 1;
+            }
+            auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+            sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
+            sycl::queue q(dev, sycl::property::queue::in_order{});
+
+            const uint32_t D = 128u, V = 256u, NE = mtp_mod.params().n_expert, hot = 8u;
+            std::vector<float> out_w_f = det_vec((size_t) V * D, 5099u, 0.1f);
+            float* d_out_w = sycl::malloc_device<float>(out_w_f.size(), q);
+            q.memcpy(d_out_w, out_w_f.data(), out_w_f.size() * sizeof(float)).wait();
+
+            auto emb0 = det_vec(D, 5101u, 0.6f);
+            auto h0 = det_vec(D, 5102u, 0.6f);
+            float* d_h0 = sycl::malloc_device<float>(D, q);
+            q.memcpy(d_h0, h0.data(), D * sizeof(float)).wait();
+
+            // (1) Stage B2 Hybrid Full-NE CPU==GPU exact parity (proxy_vocab=0 -> Full-V)
+            archi_own::m5_mtp::M5MtpEngine mtp_hyb;
+            if (!mtp_hyb.init(q, mtp_mod, 32u, d_out_w, nullptr, archi_own::m5_io::kGgmlTypeF32,
+                              V, hot, /*proxy_vocab=*/0u, /*use_fp8=*/false, /*use_graph=*/false, 2, err,
+                              archi_own::m5_mtp::M5MtpMoeMode::Hybrid, /*doorbell_ok=*/false)) {
+                std::fprintf(stderr, "FAIL: M5MtpEngine(Hybrid)::init: %s\n", err.c_str()); return 1;
+            }
+            // Verify bias-descending Hot-slot ranking
+            {
+                std::vector<float> bf;
+                archi_own::m5_io::tensor_to_f32_vec(mtp_mod.raw().ffn_exp_probs_b.data,
+                                                    mtp_mod.raw().ffn_exp_probs_b.gtype, NE, bf);
+                const auto& ord = mtp_hyb.hot_rank_order();
+                for (uint32_t i = 1u; i < NE; ++i) {
+                    if (bf[ord[i - 1u]] < bf[ord[i]]) {
+                        std::fprintf(stderr, "FAIL: blk.40 hot_rank_order not bias-descending at %u\n", i); return 1;
+                    }
+                }
+            }
+            archi_own::m5_mtp::M5MtpCpuState cpu_kv_full;
+            cpu_kv_full.init(32u, 256u, 64u);
+            std::vector<float> z_cpu_full;
+            archi_own::m5_mtp::m5_mtp_forward_step_cpu(mtp_mod, emb0.data(), h0.data(), 0u, NE, cpu_kv_full, z_cpu_full);
+
+            int32_t dtok = -1;
+            float qmax = -1.0f;
+            if (!mtp_hyb.step_t1(emb0.data(), d_h0, 0u, true, dtok, qmax)) {
+                std::fprintf(stderr, "FAIL: M5MtpEngine(Hybrid)::step_t1 failed\n"); return 1;
+            }
+            std::vector<float> z_gpu_hyb(D);
+            q.memcpy(z_gpu_hyb.data(), mtp_hyb.d_z_ptr(), D * sizeof(float)).wait();
+
+            float max_z_hyb = 0.0f;
+            for (uint32_t d = 0; d < D; ++d) max_z_hyb = std::max(max_z_hyb, std::fabs(z_cpu_full[d] - z_gpu_hyb[d]));
+            if (max_z_hyb > 1.5e-3f || dtok < 0 || dtok >= (int32_t) V || !(qmax >= 0.0f && qmax <= 1.001f)) {
+                std::fprintf(stderr, "FAIL: Stage B2 Hybrid Full-NE CPU==GPU z_err=%.3e dtok=%d qmax=%.4f\n",
+                             max_z_hyb, dtok, qmax);
+                return 1;
+            }
+            std::fprintf(stderr, "[m5-parity] [PASS] Stage B2 blk.40 Hybrid Full-NE (Bias-Ranked Hot+Cold) CPU==GPU (max_z_err=%.2e, tok=%d, qmax=%.3f)\n",
+                         max_z_hyb, dtok, qmax);
+
+            // (2) Stage B2 Partial Renorm CPU==GPU parity
+            archi_own::m5_mtp::M5MtpEngine mtp_part;
+            if (!mtp_part.init(q, mtp_mod, 32u, d_out_w, nullptr, archi_own::m5_io::kGgmlTypeF32,
+                               V, hot, /*proxy_vocab=*/0u, /*use_fp8=*/false, /*use_graph=*/false, 2, err,
+                               archi_own::m5_mtp::M5MtpMoeMode::Partial, /*doorbell_ok=*/false)) {
+                std::fprintf(stderr, "FAIL: M5MtpEngine(Partial)::init: %s\n", err.c_str()); return 1;
+            }
+            archi_own::m5_mtp::M5MtpCpuState cpu_kv_part;
+            cpu_kv_part.init(32u, 256u, 64u);
+            std::vector<float> z_cpu_part;
+            archi_own::m5_mtp::m5_mtp_forward_step_cpu_masked(
+                mtp_mod, emb0.data(), h0.data(), 0u, mtp_part.slot_table_host().data(), /*renorm_hits=*/true,
+                cpu_kv_part, z_cpu_part);
+            int32_t dtok_p = -1;
+            float qmax_p = -1.0f;
+            if (!mtp_part.step_t1(emb0.data(), d_h0, 0u, true, dtok_p, qmax_p)) {
+                std::fprintf(stderr, "FAIL: M5MtpEngine(Partial)::step_t1 failed\n"); return 1;
+            }
+            std::vector<float> z_gpu_part(D);
+            q.memcpy(z_gpu_part.data(), mtp_part.d_z_ptr(), D * sizeof(float)).wait();
+            float max_z_part = 0.0f;
+            for (uint32_t d = 0; d < D; ++d) max_z_part = std::max(max_z_part, std::fabs(z_cpu_part[d] - z_gpu_part[d]));
+            if (max_z_part > 1.5e-3f) {
+                std::fprintf(stderr, "FAIL: Stage B2 Partial Renorm CPU==GPU z_err=%.3e\n", max_z_part); return 1;
+            }
+            std::fprintf(stderr, "[m5-parity] [PASS] Stage B2 blk.40 Partial Bias-Ranked Renorm CPU==GPU (max_z_err=%.2e)\n",
+                         max_z_part);
+
+            // (3) Stage B3: enqueue_kv_only_sync 0-ULP bit-exact KV match vs full step_t1
+            {
+                const uint32_t hd = mtp_mod.params().head_dim;
+                const uint32_t id = mtp_mod.params().idx_head_dim;
+                std::vector<uint8_t> k_full(hd), v_full(hd), ik_full(id);
+                float ks_full = 0.0f, vs_full = 0.0f, iks_full = 0.0f;
+                q.memcpy(k_full.data(), mtp_hyb.kv_cache().k_fp8, hd);
+                q.memcpy(v_full.data(), mtp_hyb.kv_cache().v_fp8, hd);
+                q.memcpy(ik_full.data(), mtp_hyb.kv_cache().ik_fp8, id);
+                q.memcpy(&ks_full, mtp_hyb.kv_cache().k_scale, sizeof(float));
+                q.memcpy(&vs_full, mtp_hyb.kv_cache().v_scale, sizeof(float));
+                q.memcpy(&iks_full, mtp_hyb.kv_cache().ik_scale, sizeof(float)).wait();
+
+                // Overwrite pos=1 via async enqueue_kv_only_sync and compare bit-for-bit to pos=0 from full step_t1
+                mtp_hyb.enqueue_kv_only_sync(emb0.data(), d_h0, 1u, 1u);
+                q.wait();
+                std::vector<uint8_t> k_sync(hd), v_sync(hd), ik_sync(id);
+                float ks_sync = 0.0f, vs_sync = 0.0f, iks_sync = 0.0f;
+                q.memcpy(k_sync.data(), mtp_hyb.kv_cache().k_fp8 + hd, hd);
+                q.memcpy(v_sync.data(), mtp_hyb.kv_cache().v_fp8 + hd, hd);
+                q.memcpy(ik_sync.data(), mtp_hyb.kv_cache().ik_fp8 + id, id);
+                q.memcpy(&ks_sync, mtp_hyb.kv_cache().k_scale + 1u, sizeof(float));
+                q.memcpy(&vs_sync, mtp_hyb.kv_cache().v_scale + 1u, sizeof(float));
+                q.memcpy(&iks_sync, mtp_hyb.kv_cache().ik_scale + 1u, sizeof(float)).wait();
+
+                if (k_full != k_sync || v_full != v_sync || ik_full != ik_sync ||
+                    ks_full != ks_sync || vs_full != vs_sync || iks_full != iks_sync) {
+                    std::fprintf(stderr, "FAIL: Stage B3 enqueue_kv_only_sync KV mismatch vs full step_t1!\n");
+                    return 1;
+                }
+                std::fprintf(stderr, "[m5-parity] [PASS] Stage B3 enqueue_kv_only_sync 0-ULP bit-exact KV parity\n");
+            }
+
+            // (4) Stage B1: 2-Stage 262,144-vocab Parallel Argmax/Softmax exactness & min-index tie-break
+            {
+                const uint32_t Vbig = 262144u;
+                std::vector<float> h_log(Vbig);
+                for (uint32_t i = 0; i < Vbig; ++i) {
+                    h_log[i] = -6.0f + 4.0f * std::sin((float) (i % 997u) * 0.013f);
+                }
+                // Deliberate exact tie across two distant chunks -> must select lowest index (131073 < 250000)!
+                h_log[131073] = 9.25f;
+                h_log[250000] = 9.25f;
+                h_log[42]     = 8.75f;
+
+                double ref_sum = 0.0;
+                for (uint32_t i = 0; i < Vbig; ++i) {
+                    const float d = h_log[i] - 9.25f;
+                    if (d > -20.0f) ref_sum += std::exp((double) d);
+                }
+                const float ref_qmax = (float) (1.0 / ref_sum);
+
+                float* d_big = sycl::malloc_device<float>(Vbig, q);
+                auto* d_part = sycl::malloc_device<archi_own::m5_mtp::detail_m5_mtp::MtpArgmaxPartRes>(64u, q);
+                auto* h_res = sycl::malloc_host<archi_own::m5_mtp::detail_m5_mtp::MtpDraftArgmaxRes>(1u, q);
+                q.memcpy(d_big, h_log.data(), (size_t) Vbig * sizeof(float));
+                q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> sm_val(sycl::range<1>(16u), h);
+                    sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(16u), h);
+                    h.parallel_for(sycl::nd_range<1>(64u * 256u, 256u),
+                                   archi_own::m5_mtp::detail_m5_mtp::MtpArgmaxSoftmaxPartKernel{
+                                       d_big, Vbig, 64u, d_part, sm_val, sm_id});
+                });
+                q.submit([&](sycl::handler& h) {
+                    sycl::local_accessor<float, 1> sm_val(sycl::range<1>(4u), h);
+                    sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(4u), h);
+                    h.parallel_for(sycl::nd_range<1>(64u, 64u),
+                                   archi_own::m5_mtp::detail_m5_mtp::MtpArgmaxSoftmaxFinalKernel{
+                                       d_part, 64u, nullptr, h_res, sm_val, sm_id});
+                });
+                q.wait();
+                const int32_t got_tok = h_res->tok;
+                const float got_q = h_res->q_max;
+                sycl::free(d_big, q);
+                sycl::free(d_part, q);
+                sycl::free(h_res, q);
+
+                if (got_tok != 131073 || std::fabs(got_q - ref_qmax) > 1e-4f) {
+                    std::fprintf(stderr, "FAIL: Stage B1 2-Stage 262K Argmax tok=%d (exp 131073) qmax=%.6f (exp %.6f)\n",
+                                 got_tok, got_q, ref_qmax);
+                    return 1;
+                }
+                std::fprintf(stderr, "[m5-parity] [PASS] Stage B1 2-Stage 262,144-vocab Argmax/Softmax (tok=%d, q_err=%.2e)\n",
+                             got_tok, std::fabs(got_q - ref_qmax));
+            }
+
+            sycl::free(d_h0, q);
+            mtp_hyb.shutdown();
+            mtp_part.shutdown();
+            sycl::free(d_out_w, q);
+        }
+
+        // 15c. End-to-end Greedy 100% token match: spec-mode off vs look vs mtp vs dmtp_look (with blk.40 sidecar!)
+        {
+            const std::vector<int32_t> p_rep = {1, 7, 19, 42, 83, 1, 7, 19, 42};
+            auto run_greedy = [&](archi_own::m5_spec::M5SpecMode mode, bool use_g,
+                                  std::vector<int32_t>& out_ids, archi_m5::M5GenStats& st) -> bool {
+                archi_m5::M5EngineConfig sc = cfg;
+                sc.dynamic_l1 = false;
+                sc.prefill_cold_stage = false;
+                sc.use_graph = use_g;
+                sc.spec_mode = mode;
+                sc.mtp_model_path = (mode == archi_own::m5_spec::M5SpecMode::DmtpLook ||
+                                     mode == archi_own::m5_spec::M5SpecMode::Mtp) ? mtp_p : "off";
+                sc.mtp_hot_slots = 8u;
+                sc.mtp_proxy_vocab = 0u;  // Full vocab
+                sc.mtp_draft_k = 3u;
+                sc.mtp_tau_stop = 0.0f;   // Force actual MTP-3 speculative verify + rollback rounds
+                sc.spec_max_k = 4u;
+                archi_m5::M5Engine e;
+                if (!e.init(sc, err)) return false;
+                archi_m5::M5SamplingParams gp{};
+                gp.temperature = 0.0f;
+                std::atomic<bool> stop_f{false};
+                out_ids.clear();
+                return e.run_serve_generation(p_rep, 16u, gp, {}, stop_f, nullptr,
+                                              [&](int32_t tk) { out_ids.push_back(tk); }, st, err);
+            };
+            std::vector<int32_t> ids_off, ids_look, ids_mtp, ids_dmtp, ids_dmtp_g;
+            archi_m5::M5GenStats st_off{}, st_look{}, st_mtp{}, st_dmtp{}, st_dmtp_g{};
+            if (!run_greedy(archi_own::m5_spec::M5SpecMode::Off, false, ids_off, st_off) ||
+                !run_greedy(archi_own::m5_spec::M5SpecMode::Look, false, ids_look, st_look) ||
+                !run_greedy(archi_own::m5_spec::M5SpecMode::Mtp, false, ids_mtp, st_mtp) ||
+                !run_greedy(archi_own::m5_spec::M5SpecMode::DmtpLook, false, ids_dmtp, st_dmtp) ||
+                !run_greedy(archi_own::m5_spec::M5SpecMode::DmtpLook, true, ids_dmtp_g, st_dmtp_g)) {
+                std::fprintf(stderr, "FAIL: spec-mode greedy generation failed: %s\n", err.c_str()); return 1;
+            }
+            if (ids_off != ids_look || ids_off != ids_mtp || ids_off != ids_dmtp || ids_off != ids_dmtp_g ||
+                st_mtp.spec_mtp_rounds == 0u || st_dmtp.spec_mtp_rounds == 0u) {
+                std::fprintf(stderr, "FAIL: Greedy token mismatch or 0 MTP rounds! (mtp=%llu dmtp=%llu)\n",
+                             (unsigned long long) st_mtp.spec_mtp_rounds, (unsigned long long) st_dmtp.spec_mtp_rounds);
+                return 1;
+            }
+            std::fprintf(stderr, "[m5-parity] [PASS] Stage B1-B5 Greedy 16-tok 100%% exact match (off==look==mtp==dmtp_look==graph, mtp_rounds=%llu, vf_graph=%llu)\n",
+                         (unsigned long long) st_mtp.spec_mtp_rounds, (unsigned long long) st_dmtp_g.verify_graph_rounds);
+        }
+
+        // 15d. Stage B4: Multi-Width (W=2,3,4,5) Doorbell Verify Graph + BatchArgmax vs Eager forward_chunk parity
+        {
+            const std::vector<int32_t> pref = {3, 11, 29, 47};
+            const int32_t cand[5] = {53, 61, 71, 89, 97};
+            archi_m5::M5EngineConfig c_eager = cfg;
+            c_eager.dynamic_l1 = false;
+            c_eager.prefill_cold_stage = false;
+            c_eager.use_graph = false;
+            c_eager.spec_mode = archi_own::m5_spec::M5SpecMode::Look;
+            c_eager.l1_slots = 8;  // Mix of L1 hot + CPU cold to test Verify Doorbell + Expert-ID bucketing!
+
+            archi_m5::M5EngineConfig c_graph = c_eager;
+            c_graph.use_graph = true;
+
+            archi_m5::M5Engine e_eager, e_graph;
+            if (!e_eager.init(c_eager, err) || !e_graph.init(c_graph, err)) {
+                std::fprintf(stderr, "FAIL: Stage B4 verify graph init failed: %s\n", err.c_str()); return 1;
+            }
+            for (uint32_t W = 2u; W <= 5u; ++W) {
+                e_eager.reset_state();
+                e_graph.reset_state();
+                std::vector<float> lp1, lp2, lv_eager, lv_graph;
+                std::vector<int32_t> gids_eager, gids_graph;
+                bool used_g_full = false, used_g_greedy = false;
+                if (!e_eager.forward_tokens(pref.data(), (uint32_t) pref.size(), 0u, lp1, err) ||
+                    !e_graph.forward_tokens(pref.data(), (uint32_t) pref.size(), 0u, lp2, err) ||
+                    !e_eager.forward_verify_tokens(cand, W, (uint32_t) pref.size(), lv_eager, err) ||
+                    !e_graph.forward_verify_tokens(cand, W, (uint32_t) pref.size(), lv_graph, err, nullptr, nullptr, &used_g_full)) {
+                    std::fprintf(stderr, "FAIL: Stage B4 W=%u verify forward failed: %s\n", W, err.c_str()); return 1;
+                }
+                float max_d = 0.0f;
+                for (size_t i = 0; i < lv_eager.size(); ++i) max_d = std::max(max_d, std::fabs(lv_eager[i] - lv_graph[i]));
+
+                // Also test zero-logit-D2H Greedy Verify path against exact argmax of Eager logits
+                e_graph.reset_state();
+                if (!e_graph.forward_tokens(pref.data(), (uint32_t) pref.size(), 0u, lp2, err) ||
+                    !e_graph.forward_verify_tokens_greedy(cand, W, (uint32_t) pref.size(), gids_graph, err, nullptr, nullptr, &used_g_greedy)) {
+                    std::fprintf(stderr, "FAIL: Stage B4 W=%u greedy verify failed: %s\n", W, err.c_str()); return 1;
+                }
+                const uint32_t V = (uint32_t) (lv_eager.size() / W);
+                gids_eager.resize(W);
+                for (uint32_t s = 0u; s < W; ++s) {
+                    const float* ls = lv_eager.data() + (size_t) s * V;
+                    float bv = -3.402823466e+38f;
+                    int32_t bi = 0;
+                    for (uint32_t i = 0u; i < V; ++i) {
+                        if (std::isfinite(ls[i]) && ls[i] > bv) { bv = ls[i]; bi = (int32_t) i; }
+                    }
+                    gids_eager[s] = bi;
+                }
+                if (max_d > 5e-3f || gids_eager != gids_graph) {
+                    std::fprintf(stderr, "FAIL: Stage B4 W=%u Verify Graph vs Eager mismatch! max_d=%.3e used_g=%d/%d\n",
+                                 W, max_d, used_g_full ? 1 : 0, used_g_greedy ? 1 : 0);
+                    return 1;
+                }
+            }
+            std::fprintf(stderr, "[m5-parity] [PASS] Stage B4 Multi-Width (W=2..5) Verify Graph + BatchArgmax == Eager (doorbell=%d)\n",
+                         e_graph.doorbell_enabled() ? 1 : 0);
+
+            // 15e. Stage B4 CVec ON: Verify Graph (W=2..5) + prewarm_graphs() vs T=1 sequential Doorbell Graph (0-ULP / exact Greedy)
+            {
+                archi_m5::M5EngineConfig c_cv_g = c_graph;
+                c_cv_g.cvec_opts.files.push_back({cvec_p, 1.0f});
+                c_cv_g.cvec_opts.layer_start = 1;
+                c_cv_g.cvec_opts.layer_end = 3;
+                c_cv_g.cvec_opts.mode = 0;
+
+                archi_m5::M5Engine e_t1, e_vf;
+                if (!e_t1.init(c_cv_g, err) || !e_vf.init(c_cv_g, err)) {
+                    std::fprintf(stderr, "FAIL: Stage B4 CVec ON init failed: %s\n", err.c_str()); return 1;
+                }
+                const uint32_t n_pw = e_vf.prewarm_graphs(/*include_sparse=*/false);
+                e_t1.set_cvec_request(true, 1.0f, 1.0f);
+                e_vf.set_cvec_request(true, 1.0f, 1.0f);
+                for (uint32_t W = 2u; W <= 5u; ++W) {
+                    e_t1.reset_state();
+                    e_vf.reset_state();
+                    std::vector<float> lp1, lp2, lv_vf;
+                    if (!e_t1.forward_tokens(pref.data(), (uint32_t) pref.size(), 0u, lp1, err) ||
+                        !e_vf.forward_tokens(pref.data(), (uint32_t) pref.size(), 0u, lp2, err)) {
+                        std::fprintf(stderr, "FAIL: Stage B4 CVec ON prefill failed: %s\n", err.c_str()); return 1;
+                    }
+                    std::vector<float> lv_t1;
+                    for (uint32_t s = 0u; s < W; ++s) {
+                        std::vector<float> l_step;
+                        if (!e_t1.forward_tokens(&cand[s], 1u, (uint32_t) pref.size() + s, l_step, err)) {
+                            std::fprintf(stderr, "FAIL: Stage B4 CVec ON T=1 step failed: %s\n", err.c_str()); return 1;
+                        }
+                        lv_t1.insert(lv_t1.end(), l_step.begin(), l_step.end());
+                    }
+                    bool used_g_cv = false;
+                    if (!e_vf.forward_verify_tokens(cand, W, (uint32_t) pref.size(), lv_vf, err, nullptr, nullptr, &used_g_cv)) {
+                        std::fprintf(stderr, "FAIL: Stage B4 CVec ON W=%u verify failed: %s\n", W, err.c_str()); return 1;
+                    }
+                    float max_d_cv = 0.0f;
+                    for (size_t i = 0; i < lv_t1.size(); ++i) max_d_cv = std::max(max_d_cv, std::fabs(lv_t1[i] - lv_vf[i]));
+                    if (max_d_cv > 1e-4f) {
+                        std::fprintf(stderr, "FAIL: Stage B4 CVec ON W=%u Verify Graph vs T=1 mismatch! max_d=%.3e\n", W, max_d_cv);
+                        return 1;
+                    }
+                }
+                std::fprintf(stderr, "[m5-parity] [PASS] Stage B4 CVec ON W=2..5 Verify Graph == T=1 sequential (prewarmed=%u, max_d<=1e-4)\n", n_pw);
+            }
+        }
+    }
+
+    // 16. Stage M5-S4: Prefill T=64 Cold-Expert GPU XMX staging parity (prefill_cold_stage=on vs off)
+    {
+        std::vector<int32_t> pf64(64u);
+        for (uint32_t i = 0; i < 64u; ++i) pf64[i] = (int32_t) ((i * 17u + 3u) % 256u);
+        archi_m5::M5EngineConfig c_off = cfg;
+        c_off.max_ctx = 128u;
+        c_off.l1_slots = 4;  // Force 12/16 experts cold -> triggers cold staging on T=64!
+        c_off.dynamic_l1 = false;
+        c_off.spec_mode = archi_own::m5_spec::M5SpecMode::Off;
+        c_off.prefill_cold_stage = false;
+        archi_m5::M5EngineConfig c_on = c_off;
+        c_on.prefill_cold_stage = true;
+        c_on.prefill_cold_stage_min_toks = 4u;
+
+        archi_m5::M5Engine e_off, e_on;
+        std::vector<float> l_off, l_on;
+        if (!e_off.init(c_off, err) || !e_on.init(c_on, err) ||
+            !e_off.forward_tokens(pf64.data(), 64u, 0u, l_off, err) ||
+            !e_on.forward_tokens(pf64.data(), 64u, 0u, l_on, err)) {
+            std::fprintf(stderr, "FAIL: Stage S4 prefill_cold_stage forward failed: %s\n", err.c_str()); return 1;
+        }
+        float max_s4 = 0.0f;
+        double dot_s4 = 0.0, na_s4 = 0.0, nb_s4 = 0.0;
+        size_t tp_off = 0, tp_on = 0;
+        for (size_t i = 0; i < l_off.size(); ++i) {
+            max_s4 = std::max(max_s4, std::fabs(l_off[i] - l_on[i]));
+            dot_s4 += (double) l_off[i] * l_on[i];
+            na_s4 += (double) l_off[i] * l_off[i];
+            nb_s4 += (double) l_on[i] * l_on[i];
+            if (l_off[i] > l_off[tp_off]) tp_off = i;
+            if (l_on[i] > l_on[tp_on]) tp_on = i;
+        }
+        const double cs_s4 = dot_s4 / (std::sqrt(na_s4 * nb_s4) + 1e-30);
+        if (!e_on.prefill_cold_stage_active() || cs_s4 < 0.9995 || tp_off != tp_on || max_s4 > 2.5e-2f) {
+            std::fprintf(stderr, "FAIL: Stage S4 prefill_cold_stage cos=%.6f top1=%zu/%zu max_diff=%.3e active=%d\n",
+                         cs_s4, tp_off, tp_on, max_s4, e_on.prefill_cold_stage_active() ? 1 : 0);
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] Stage S4 Prefill T=64 Cold-Expert GPU XMX staging parity (cos=%.6f, top1=%zu, max_diff=%.2e)\n",
+                     cs_s4, tp_on, max_s4);
     }
 
     fs::remove_all(tmp, ec);

@@ -50,14 +50,17 @@ namespace archi_own::m5_io {
 
 static_assert(std::endian::native == std::endian::little, "GGUF loader requires little-endian host");
 
-// GGML tensor type IDs used by NemoChonk BF16-MXFP4 GGUFs
+// GGML tensor type IDs used by NemoChonk BF16-MXFP4 & MTP Q8_0 GGUFs
 inline constexpr uint32_t kGgmlTypeF32   = 0u;
 inline constexpr uint32_t kGgmlTypeF16   = 1u;
+inline constexpr uint32_t kGgmlTypeQ8_0  = 8u;
 inline constexpr uint32_t kGgmlTypeBf16  = 30u;
 inline constexpr uint32_t kGgmlTypeMxfp4 = 39u;
 // Internal device-only tensor format: Per-Row Scaled FP8 E4M3FN (1 byte/elem + FP32 scale per output row)
 inline constexpr uint32_t kM5DevTypeFp8Row = 0x1001u;
 
+inline constexpr uint32_t kQ8_0Qk     = 32u;
+inline constexpr uint32_t kQ8_0Bytes  = 34u;  // fp16 d (2 B) + int8 qs[32] (32 B)
 inline constexpr uint32_t kMxfp4Qk    = 32u;
 inline constexpr uint32_t kMxfp4Bytes = 17u;
 
@@ -65,6 +68,7 @@ inline size_t ggml_type_row_bytes(uint32_t gtype, uint64_t ne0) noexcept {
     switch (gtype) {
         case kGgmlTypeF32:   return (size_t) ne0 * 4u;
         case kGgmlTypeF16:   return (size_t) ne0 * 2u;
+        case kGgmlTypeQ8_0:  return (size_t) ((ne0 + kQ8_0Qk - 1u) / kQ8_0Qk) * kQ8_0Bytes;
         case kGgmlTypeBf16:  return (size_t) ne0 * 2u;
         case kGgmlTypeMxfp4: return (size_t) ((ne0 + kMxfp4Qk - 1u) / kMxfp4Qk) * kMxfp4Bytes;
         default:             return 0u;
@@ -116,7 +120,23 @@ inline uint16_t f32_to_bf16(float f) noexcept {
     return (uint16_t) ((bits + rounding_bias) >> 16);
 }
 
-/// Convert any small 1D/2D tensor (F32/F16/BF16) to contiguous FP32 vector.
+/// Dequantize a single Q8_0 row of K elements (K % 32 == 0) into FP32.
+inline void dequant_q8_0_row(const uint8_t* src, float* dst, size_t K) noexcept {
+    const size_t nb = K / kQ8_0Qk;
+    for (size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + b * kQ8_0Bytes;
+        uint16_t d16 = 0u;
+        std::memcpy(&d16, blk, sizeof(d16));
+        const float d = fp16_to_f32(d16);
+        const auto* qs = reinterpret_cast<const int8_t*>(blk + 2u);
+        float* out = dst + b * kQ8_0Qk;
+        for (size_t j = 0; j < kQ8_0Qk; ++j) {
+            out[j] = (float) qs[j] * d;
+        }
+    }
+}
+
+/// Convert any small 1D/2D tensor (F32/F16/BF16/Q8_0) to contiguous FP32 vector.
 inline bool tensor_to_f32_vec(const uint8_t* data, uint32_t gtype, size_t n_elems, std::vector<float>& out) {
     if (!data && n_elems > 0u) return false;
     out.resize(n_elems);
@@ -134,18 +154,43 @@ inline bool tensor_to_f32_vec(const uint8_t* data, uint32_t gtype, size_t n_elem
         for (size_t i = 0; i < n_elems; ++i) out[i] = fp16_to_f32(src[i]);
         return true;
     }
+    if (gtype == kGgmlTypeQ8_0 && (n_elems % kQ8_0Qk) == 0u) {
+        dequant_q8_0_row(data, out.data(), n_elems);
+        return true;
+    }
     return false;
 }
 
-/// Parallel load-time conversion of a 2D BF16/F16/F32 weight matrix [N, K] into Per-Row Scaled FP8 E4M3FN.
+/// Parallel load-time conversion of a 2D BF16/F16/F32/Q8_0 weight matrix [N, K] into Per-Row Scaled FP8 E4M3FN.
 /// Each output row r in [0, N) gets scale[r] = max(|row|) / 448.0f (or 1.0f if near zero).
 inline bool convert_weight_to_fp8_row_parallel(
     const uint8_t* src, uint32_t gtype, uint32_t N, uint32_t K,
     uint8_t* dst_fp8, float* dst_scales, int n_threads = 16) {
     if (!src || !dst_fp8 || !dst_scales || N == 0u || K == 0u) return false;
-    if (gtype != kGgmlTypeBf16 && gtype != kGgmlTypeF16 && gtype != kGgmlTypeF32) return false;
+    if (gtype != kGgmlTypeBf16 && gtype != kGgmlTypeF16 && gtype != kGgmlTypeF32 && gtype != kGgmlTypeQ8_0) return false;
+    if (gtype == kGgmlTypeQ8_0 && (K % kQ8_0Qk) != 0u) return false;
 
     auto convert_range = [&](uint32_t r0, uint32_t r1) {
+        if (gtype == kGgmlTypeQ8_0) {
+            const size_t rb = ggml_type_row_bytes(kGgmlTypeQ8_0, K);
+            std::vector<float> tmp(K);
+            for (uint32_t r = r0; r < r1; ++r) {
+                dequant_q8_0_row(src + (size_t) r * rb, tmp.data(), K);
+                float amax = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const float a = std::fabs(tmp[k]);
+                    if (a > amax) amax = a;
+                }
+                const float sc = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+                const float inv = 1.0f / sc;
+                dst_scales[r] = sc;
+                uint8_t* out = dst_fp8 + (size_t) r * K;
+                for (uint32_t k = 0; k < K; ++k) {
+                    out[k] = archi_own::ds4_fp4::f32_to_fp8_e4m3(tmp[k] * inv);
+                }
+            }
+            return;
+        }
         if (gtype == kGgmlTypeBf16) {
             const auto* w = reinterpret_cast<const uint16_t*>(src);
             for (uint32_t r = r0; r < r1; ++r) {

@@ -29,6 +29,13 @@ struct M5SamplingParams {
     uint64_t seed = 0ull;
 };
 
+struct M5DraftProposal {
+    int32_t token = 0;
+    float q_prob = 1.0f;  // Probability of `token` under drafter (1.0f for deterministic LOOK / greedy MTP)
+    // Optional sparse draft distribution for stochastic MTP (empty => one-hot delta at `token`).
+    std::vector<std::pair<int32_t, float>> q_dist;
+};
+
 class M5TokenSampler {
 public:
     void reset(const M5SamplingParams& p, uint32_t vocab_size) {
@@ -41,6 +48,8 @@ public:
         cand_.reserve(vocab_size);
     }
 
+    const M5SamplingParams& params() const noexcept { return p_; }
+
     void observe(int32_t tok) {
         if (p_.penalty_last_n <= 0) return;
         history_.push_back(tok);
@@ -49,63 +58,53 @@ public:
         }
     }
 
-    int32_t sample(const float* logits_in) {
-        if (vocab_ == 0u || !logits_in) return 0;
-        std::vector<float> logits(logits_in, logits_in + vocab_);
-
-        // 1. Repetition / frequency / presence penalties over last penalty_last_n tokens
+    /// Apply active repetition / frequency / presence penalties to a scratch copy of logits.
+    void apply_penalties(const float* logits_in, std::vector<float>& logits) const {
+        logits.assign(logits_in, logits_in + vocab_);
         const bool use_pen = (p_.penalty_last_n > 0) &&
                              (p_.penalty_repeat != 1.0f || p_.penalty_freq != 0.0f || p_.penalty_present != 0.0f);
-        if (use_pen && !history_.empty()) {
-            const size_t n = history_.size();
-            const size_t start = (n > (size_t) p_.penalty_last_n) ? (n - (size_t) p_.penalty_last_n) : 0u;
-            std::vector<std::pair<int32_t, int32_t>> counts;
-            counts.reserve(n - start);
-            for (size_t i = start; i < n; ++i) {
-                const int32_t tid = history_[i];
-                if (tid < 0 || (uint32_t) tid >= vocab_) continue;
-                bool found = false;
-                for (auto& kv : counts) {
-                    if (kv.first == tid) { ++kv.second; found = true; break; }
-                }
-                if (!found) counts.push_back({tid, 1});
+        if (!use_pen || history_.empty()) return;
+        const size_t n = history_.size();
+        const size_t start = (n > (size_t) p_.penalty_last_n) ? (n - (size_t) p_.penalty_last_n) : 0u;
+        std::vector<std::pair<int32_t, int32_t>> counts;
+        counts.reserve(n - start);
+        for (size_t i = start; i < n; ++i) {
+            const int32_t tid = history_[i];
+            if (tid < 0 || (uint32_t) tid >= vocab_) continue;
+            bool found = false;
+            for (auto& kv : counts) {
+                if (kv.first == tid) { ++kv.second; found = true; break; }
             }
-            for (const auto& kv : counts) {
-                float& lv = logits[(size_t) kv.first];
-                if (p_.penalty_repeat != 1.0f) {
-                    lv = (lv > 0.0f) ? (lv / p_.penalty_repeat) : (lv * p_.penalty_repeat);
-                }
-                lv -= (float) kv.second * p_.penalty_freq + p_.penalty_present;
-            }
+            if (!found) counts.push_back({tid, 1});
         }
-
-        // 2. Greedy fast path
-        if (p_.temperature <= 0.0f) {
-            uint32_t best = 0u;
-            float best_v = -1e38f;
-            for (uint32_t i = 0; i < vocab_; ++i) {
-                const float v = logits[i];
-                if (std::isfinite(v) && v > best_v) {
-                    best_v = v;
-                    best = i;
-                }
+        for (const auto& kv : counts) {
+            float& lv = logits[(size_t) kv.first];
+            if (p_.penalty_repeat != 1.0f) {
+                lv = (lv > 0.0f) ? (lv / p_.penalty_repeat) : (lv * p_.penalty_repeat);
             }
-            return (int32_t) best;
+            lv -= (float) kv.second * p_.penalty_freq + p_.penalty_present;
         }
+    }
 
-        // 3. Find max logit & optional top_nsigma raw-logit std filter
+    /// Build normalized post-filter target probability distribution `(prob, tok_id)` matching `sample()` exactly.
+    /// Returns number of active entries `keep` in `cand_[0..keep-1]` with probabilities normalized to sum to 1.0.
+    size_t build_filtered_distribution(const float* logits_in, double& out_sum_p) {
+        out_sum_p = 0.0;
+        if (vocab_ == 0u || !logits_in) return 0u;
+        apply_penalties(logits_in, logits_buf_);
+
         float max_l = -1e38f;
         for (uint32_t i = 0; i < vocab_; ++i) {
-            if (std::isfinite(logits[i]) && logits[i] > max_l) max_l = logits[i];
+            if (std::isfinite(logits_buf_[i]) && logits_buf_[i] > max_l) max_l = logits_buf_[i];
         }
         float nsigma_thresh = -1e38f;
         if (p_.top_nsigma > 0.0f) {
             double sum = 0.0, sq = 0.0;
             uint32_t cnt = 0u;
             for (uint32_t i = 0; i < vocab_; ++i) {
-                if (std::isfinite(logits[i])) {
-                    sum += (double) logits[i];
-                    sq += (double) logits[i] * (double) logits[i];
+                if (std::isfinite(logits_buf_[i])) {
+                    sum += (double) logits_buf_[i];
+                    sq += (double) logits_buf_[i] * (double) logits_buf_[i];
                     ++cnt;
                 }
             }
@@ -116,7 +115,6 @@ public:
             }
         }
 
-        // 4. Temperature + min_p pre-filter (in logit space: exp((l - max_l)/T) >= min_p)
         const float inv_t = 1.0f / p_.temperature;
         float minp_logit_thresh = -1e38f;
         if (p_.min_p > 0.0f && p_.min_p < 1.0f) {
@@ -126,21 +124,21 @@ public:
 
         cand_.clear();
         for (uint32_t i = 0; i < vocab_; ++i) {
-            const float l = logits[i];
+            const float l = logits_buf_[i];
             if (std::isfinite(l) && l >= cutoff) {
                 cand_.push_back({l, (int32_t) i});
             }
         }
         if (cand_.empty()) {
-            // Fallback to argmax
             uint32_t best = 0u;
             for (uint32_t i = 1; i < vocab_; ++i) {
-                if (std::isfinite(logits[i]) && logits[i] > logits[best]) best = i;
+                if (std::isfinite(logits_buf_[i]) && logits_buf_[i] > logits_buf_[best]) best = i;
             }
-            return (int32_t) best;
+            cand_.push_back({1.0f, (int32_t) best});
+            out_sum_p = 1.0;
+            return 1u;
         }
 
-        // 5. Optional top_k
         if (p_.top_k > 0 && (size_t) p_.top_k < cand_.size()) {
             std::partial_sort(cand_.begin(), cand_.begin() + p_.top_k, cand_.end(),
                               [](const auto& a, const auto& b) {
@@ -156,16 +154,18 @@ public:
                       });
         }
 
-        // 6. Softmax probabilities
         double sum_p = 0.0;
         for (auto& c : cand_) {
             const float p = std::exp((c.first - max_l) * inv_t);
             c.first = p;
             sum_p += (double) p;
         }
-        if (!(sum_p > 0.0)) return cand_[0].second;
+        if (!(sum_p > 0.0)) {
+            cand_[0].first = 1.0f;
+            out_sum_p = 1.0;
+            return 1u;
+        }
 
-        // 7. Optional top_p nucleus truncation
         size_t keep = cand_.size();
         if (p_.top_p > 0.0f && p_.top_p < 1.0f) {
             double cum = 0.0;
@@ -178,8 +178,33 @@ public:
             }
             sum_p = cum;
         }
+        out_sum_p = sum_p;
+        return keep;
+    }
 
-        // 8. Categorical draw
+    int32_t sample(const float* logits_in) {
+        if (vocab_ == 0u || !logits_in) return 0;
+
+        // Greedy fast path (exact argmax after penalties)
+        if (p_.temperature <= 0.0f) {
+            apply_penalties(logits_in, logits_buf_);
+            uint32_t best = 0u;
+            float best_v = -1e38f;
+            for (uint32_t i = 0; i < vocab_; ++i) {
+                const float v = logits_buf_[i];
+                if (std::isfinite(v) && v > best_v) {
+                    best_v = v;
+                    best = i;
+                }
+            }
+            return (int32_t) best;
+        }
+
+        double sum_p = 0.0;
+        const size_t keep = build_filtered_distribution(logits_in, sum_p);
+        if (keep == 0u) return 0;
+        if (keep == 1u) return cand_[0].second;
+
         const double u = next_uniform() * sum_p;
         double acc = 0.0;
         for (size_t i = 0; i < keep; ++i) {
@@ -187,6 +212,100 @@ public:
             if (u <= acc) return cand_[i].second;
         }
         return cand_[keep - 1u].second;
+    }
+
+    /// Lossless speculative verification for a single draft token against `logits_in`:
+    ///   * T <= 0 (Greedy): accepts iff argmax(logits_in) == draft.token; returns argmax on reject (100% exact).
+    ///   * T > 0  (Stochastic): exact rejection sampling u < min(1, p(x_d)/q(x_d)), with residual draw
+    ///     from norm(max(0, p - q)) on reject. Deterministic drafters (LOOK / greedy-MTP) set q_dist empty
+    ///     (one-hot q(x_d) = 1.0), which is mathematically 100% lossless!
+    bool verify_draft_step(const float* logits_in, const M5DraftProposal& draft, int32_t& out_tok) {
+        if (vocab_ == 0u || !logits_in) {
+            out_tok = 0;
+            return false;
+        }
+        if (p_.temperature <= 0.0f) {
+            const int32_t best = sample(logits_in);
+            out_tok = best;
+            return (best == draft.token);
+        }
+
+        double sum_p = 0.0;
+        const size_t keep = build_filtered_distribution(logits_in, sum_p);
+        if (keep == 0u || !(sum_p > 0.0)) {
+            out_tok = 0;
+            return false;
+        }
+
+        const double inv_sum = 1.0 / sum_p;
+        double p_draft = 0.0;
+        for (size_t i = 0; i < keep; ++i) {
+            if (cand_[i].second == draft.token) {
+                p_draft = (double) cand_[i].first * inv_sum;
+                break;
+            }
+        }
+        const double q_draft = draft.q_dist.empty() ? 1.0 : (double) draft.q_prob;
+        const double alpha = (q_draft > 0.0) ? std::min(1.0, p_draft / q_draft) : 0.0;
+
+        if (next_uniform() < alpha) {
+            out_tok = draft.token;
+            return true;
+        }
+
+        // Rejected: draw from normalized residual distribution r(x) = max(0, p(x) - q(x))
+        double res_sum = 0.0;
+        res_buf_.clear();
+        res_buf_.reserve(keep);
+        if (draft.q_dist.empty()) {
+            // One-hot q(x) = 1{x == draft.token}: residual is p(x) for x != draft.token
+            for (size_t i = 0; i < keep; ++i) {
+                if (cand_[i].second == draft.token) continue;
+                const double pv = (double) cand_[i].first * inv_sum;
+                if (pv > 0.0) {
+                    res_buf_.push_back({pv, cand_[i].second});
+                    res_sum += pv;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < keep; ++i) {
+                const int32_t tid = cand_[i].second;
+                const double pv = (double) cand_[i].first * inv_sum;
+                double qv = 0.0;
+                for (const auto& qp : draft.q_dist) {
+                    if (qp.first == tid) { qv = (double) qp.second; break; }
+                }
+                const double rv = pv - qv;
+                if (rv > 0.0) {
+                    res_buf_.push_back({rv, tid});
+                    res_sum += rv;
+                }
+            }
+        }
+
+        if (!(res_sum > 0.0) || res_buf_.empty()) {
+            // Degenerate fallback (e.g. p == q identically): sample from p directly
+            const double u = next_uniform() * sum_p;
+            double acc = 0.0;
+            for (size_t i = 0; i < keep; ++i) {
+                acc += (double) cand_[i].first;
+                if (u <= acc) { out_tok = cand_[i].second; return false; }
+            }
+            out_tok = cand_[keep - 1u].second;
+            return false;
+        }
+
+        const double u = next_uniform() * res_sum;
+        double acc = 0.0;
+        for (const auto& rv : res_buf_) {
+            acc += rv.first;
+            if (u <= acc) {
+                out_tok = rv.second;
+                return false;
+            }
+        }
+        out_tok = res_buf_.back().second;
+        return false;
     }
 
 private:
@@ -206,7 +325,9 @@ private:
     uint32_t vocab_ = 0u;
     uint64_t rng_state_ = 0x123456789ABCDEF0ull;
     std::vector<int32_t> history_;
+    std::vector<float> logits_buf_;
     std::vector<std::pair<float, int32_t>> cand_;
+    std::vector<std::pair<double, int32_t>> res_buf_;
 };
 
 }  // namespace archi_m5

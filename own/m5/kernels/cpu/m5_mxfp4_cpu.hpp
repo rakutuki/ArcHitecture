@@ -56,6 +56,9 @@ float m5_mxfp4_dot_f32_avx512(const uint8_t* row, const float* x, uint32_t K) no
 void m5_mxfp4_gemv_rows_avx512(const uint8_t* w, size_t row_bytes, const float* x, float* y,
                                uint32_t r0, uint32_t r1, uint32_t K) noexcept;
 
+void m5_fast_tanh_vec_avx512(const float* in, float* out, uint32_t n) noexcept;
+void m5_csrelu_vec_avx512(float* x, uint32_t n, float clamp_scale) noexcept;
+
 void m5_mxfp4_expert_ffn_avx512(const uint8_t* up_w, size_t up_row_bytes, const uint8_t* down_w, size_t down_row_bytes,
                                 const float* x_lat, float* hid_buf, float* out_lat, uint32_t D_lat, uint32_t F_exp,
                                 float weight, float clamp_scale, bool accumulate) noexcept;
@@ -77,6 +80,92 @@ inline float m5_clamped_squared_relu(float x, float clamp_scale = kM5DefaultClam
     if (!(clamp_scale > 0.0f)) return x * x;
     const float y = clamp_scale * std::tanh(x / clamp_scale);
     return y * y;
+}
+
+#if defined(__AVX2__) && defined(__FMA__)
+/// AVX2/FMA 8-wide vectorized tanh approximation (max |err| < 2e-7 vs double std::tanh).
+inline __m256 m5_fast_tanh_avx2_reg(__m256 x) noexcept {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 sign = _mm256_and_ps(x, sign_mask);
+    const __m256 ax = _mm256_andnot_ps(sign_mask, x);
+    const __m256 v_clamp = _mm256_set1_ps(9.5f);
+    const __m256 ax_c = _mm256_min_ps(ax, v_clamp);
+
+    const __m256 z = _mm256_add_ps(ax_c, ax_c);
+    const __m256 inv_ln2 = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
+    const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187e-6f);
+    const __m256 kf = _mm256_round_ps(_mm256_mul_ps(z, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256i ki = _mm256_cvtps_epi32(kf);
+    const __m256 r = _mm256_fnmadd_ps(kf, ln2_lo, _mm256_fnmadd_ps(kf, ln2_hi, z));
+    const __m256 nr = _mm256_xor_ps(r, sign_mask);
+
+    __m256 p = _mm256_set1_ps(1.0f / 720.0f);
+    p = _mm256_fmadd_ps(p, nr, _mm256_set1_ps(1.0f / 120.0f));
+    p = _mm256_fmadd_ps(p, nr, _mm256_set1_ps(1.0f / 24.0f));
+    p = _mm256_fmadd_ps(p, nr, _mm256_set1_ps(1.0f / 6.0f));
+    p = _mm256_fmadd_ps(p, nr, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, nr, _mm256_set1_ps(1.0f));
+    const __m256 expmr = _mm256_fmadd_ps(p, nr, _mm256_set1_ps(1.0f));
+
+    const __m256i scale_bits = _mm256_slli_epi32(_mm256_sub_epi32(_mm256_set1_epi32(127), ki), 23);
+    const __m256 em2x = _mm256_mul_ps(expmr, _mm256_castsi256_ps(scale_bits));
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 t_exp = _mm256_div_ps(_mm256_sub_ps(one, em2x), _mm256_add_ps(one, em2x));
+
+    const __m256 x2 = _mm256_mul_ps(ax_c, ax_c);
+    const __m256 num = _mm256_mul_ps(ax_c, _mm256_fmadd_ps(x2, _mm256_add_ps(_mm256_set1_ps(105.0f), x2), _mm256_set1_ps(945.0f)));
+    const __m256 den = _mm256_fmadd_ps(x2, _mm256_fmadd_ps(_mm256_set1_ps(15.0f), x2, _mm256_set1_ps(420.0f)), _mm256_set1_ps(945.0f));
+    const __m256 t_small = _mm256_div_ps(num, den);
+
+    const __m256 m_small = _mm256_cmp_ps(ax_c, _mm256_set1_ps(0.35f), _CMP_LT_OQ);
+    const __m256 m_sat = _mm256_cmp_ps(ax, v_clamp, _CMP_GE_OQ);
+    __m256 t = _mm256_blendv_ps(t_exp, t_small, m_small);
+    t = _mm256_blendv_ps(t, one, m_sat);
+    return _mm256_or_ps(t, sign);
+}
+#endif
+
+inline void m5_fast_tanh_vec_avx2(const float* in, float* out, uint32_t n) noexcept {
+    if (in == nullptr || out == nullptr || n == 0u) return;
+    uint32_t i = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; i + 8u <= n; i += 8u) {
+        _mm256_storeu_ps(out + i, m5_fast_tanh_avx2_reg(_mm256_loadu_ps(in + i)));
+    }
+#endif
+    for (; i < n; ++i) out[i] = std::tanh(in[i]);
+}
+
+inline void m5_csrelu_vec_avx2(float* x, uint32_t n, float clamp_scale = kM5DefaultClampScale) noexcept {
+    if (x == nullptr || n == 0u) return;
+    uint32_t i = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 zero = _mm256_setzero_ps();
+    if (!(clamp_scale > 0.0f)) {
+        for (; i + 8u <= n; i += 8u) {
+            const __m256 v = _mm256_loadu_ps(x + i);
+            const __m256 pos = _mm256_cmp_ps(v, zero, _CMP_GT_OQ);
+            _mm256_storeu_ps(x + i, _mm256_and_ps(pos, _mm256_mul_ps(v, v)));
+        }
+    } else {
+        const __m256 c_vec = _mm256_set1_ps(clamp_scale);
+        const __m256 inv_c = _mm256_set1_ps(1.0f / clamp_scale);
+        for (; i + 8u <= n; i += 8u) {
+            const __m256 v = _mm256_loadu_ps(x + i);
+            const __m256 pos = _mm256_cmp_ps(v, zero, _CMP_GT_OQ);
+            if (_mm256_movemask_ps(pos) == 0) {
+                _mm256_storeu_ps(x + i, zero);
+                continue;
+            }
+            const __m256 vp = _mm256_and_ps(pos, v);
+            const __m256 t = m5_fast_tanh_avx2_reg(_mm256_mul_ps(vp, inv_c));
+            const __m256 y = _mm256_mul_ps(c_vec, t);
+            _mm256_storeu_ps(x + i, _mm256_and_ps(pos, _mm256_mul_ps(y, y)));
+        }
+    }
+#endif
+    for (; i < n; ++i) x[i] = m5_clamped_squared_relu(x[i], clamp_scale);
 }
 
 /// Runtime CPUID + XCR0 probe for AVX-512 (F, BW, VL, DQ, VBMI), honoring
@@ -197,6 +286,24 @@ inline float m5_mxfp4_dot_f32_avx2(const uint8_t* row, const float* x, uint32_t 
 
 // ---- Runtime-dispatched entry points --------------------------------------------------------------------------------
 
+inline void m5_fast_tanh_vec(const float* in, float* out, uint32_t n) noexcept {
+    if (in == nullptr || out == nullptr || n == 0u) return;
+    if (cpu_has_avx512_m5()) {
+        m5_fast_tanh_vec_avx512(in, out, n);
+        return;
+    }
+    m5_fast_tanh_vec_avx2(in, out, n);
+}
+
+inline void m5_csrelu_vec(float* x, uint32_t n, float clamp_scale = kM5DefaultClampScale) noexcept {
+    if (x == nullptr || n == 0u) return;
+    if (cpu_has_avx512_m5()) {
+        m5_csrelu_vec_avx512(x, n, clamp_scale);
+        return;
+    }
+    m5_csrelu_vec_avx2(x, n, clamp_scale);
+}
+
 /// Single-row MXFP4 x FP32 dot product (K elements, K % 32 == 0).
 inline float m5_mxfp4_dot_f32(const uint8_t* row, const float* x, uint32_t K) noexcept {
     if (row == nullptr || x == nullptr || K < kQkMxfp4) return 0.0f;
@@ -235,9 +342,9 @@ inline void m5_mxfp4_expert_ffn(const uint8_t* up_w, size_t up_row_bytes, const 
         return;
     }
     for (uint32_t f = 0; f < F_exp; ++f) {
-        hid_buf[f] = m5_clamped_squared_relu(m5_mxfp4_dot_f32_avx2(up_w + (size_t) f * up_row_bytes, x_lat, D_lat),
-                                             clamp_scale);
+        hid_buf[f] = m5_mxfp4_dot_f32_avx2(up_w + (size_t) f * up_row_bytes, x_lat, D_lat);
     }
+    m5_csrelu_vec_avx2(hid_buf, F_exp, clamp_scale);
     for (uint32_t d = 0; d < D_lat; ++d) {
         const float v = weight * m5_mxfp4_dot_f32_avx2(down_w + (size_t) d * down_row_bytes, hid_buf, F_exp);
         out_lat[d] = accumulate ? (out_lat[d] + v) : v;
@@ -309,8 +416,11 @@ inline void m5_mxfp4_expert_ffn_batch_avx2(
                 float o[B];
                 m5_mxfp4_dot_batch_avx2<B>(up_w + (size_t) f * up_row_bytes, xp, D_lat, o);
                 for (uint32_t i = 0; i < B; ++i) {
-                    hid_buf[(size_t) i * F_exp + f] = m5_clamped_squared_relu(o[i], clamp_scale);
+                    hid_buf[(size_t) i * F_exp + f] = o[i];
                 }
+            }
+            for (uint32_t i = 0; i < B; ++i) {
+                m5_csrelu_vec_avx2(hid_buf + (size_t) i * F_exp, F_exp, clamp_scale);
             }
             for (uint32_t d = 0; d < D_lat; ++d) {
                 float o[B];

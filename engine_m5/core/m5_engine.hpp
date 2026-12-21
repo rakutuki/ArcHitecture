@@ -53,6 +53,8 @@
 #include "m5/kernels/moe_latent_m5_b70.hpp"
 #include "m5/kernels/cvec_m5_b70.hpp"
 #include "m5/runtime/cvec_tap_m5.hpp"
+#include "m5/runtime/m5_spec_drafter.hpp"
+#include "m5/runtime/m5_mtp_engine.hpp"
 #include "m5_sampler.hpp"
 
 namespace archi_m5 {
@@ -61,10 +63,115 @@ using namespace archi_own::m5_io;
 using namespace archi_own::m5_mem;
 using namespace archi_own::m5_sycl;
 using namespace archi_own::m5_cvec;
+using namespace archi_own::m5_spec;
+using namespace archi_own::m5_mtp;
 
-/// Lightweight persistent CPU thread pool supporting asynchronous cold-MoE execution overlapped with GPU work.
+/// Physical-core topology helper: detects largest L3 cache domain (e.g. Ryzen 9 9950X3D CCD0 96 MB 3D V-Cache)
+/// via Win32 GetLogicalProcessorInformationEx(RelationCache / RelationProcessorCore) and lists physical cores
+/// (excluding SMT siblings) first in that L3 domain, then remaining physical cores. Disabled via ARCHI_M5_NO_PIN=1.
+struct M5CoreAffinityEntry {
+    uint16_t group = 0u;
+    uint64_t mask = 0u;
+    bool primary_l3 = false;
+};
+
+inline std::vector<M5CoreAffinityEntry> detect_m5_physical_cores_l3_ordered() {
+    std::vector<M5CoreAffinityEntry> out;
+#if defined(_WIN32)
+    const char* no_pin = archi::env::get("ARCHI_M5_NO_PIN");
+    if (no_pin != nullptr && no_pin[0] == '1') return out;
+
+    auto query_info = [](LOGICAL_PROCESSOR_RELATIONSHIP rel, std::vector<uint8_t>& buf) -> bool {
+        DWORD len = 0;
+        if (!GetLogicalProcessorInformationEx(rel, nullptr, &len) && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return false;
+        }
+        if (len == 0) return false;
+        buf.resize(len);
+        return GetLogicalProcessorInformationEx(
+                   rel, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len) != 0;
+    };
+
+    // 1. Collect all L3 caches and select the largest L3 domain (9950X3D CCD0 = 96 MB > CCD1 = 32 MB)
+    struct L3Dom { uint16_t group = 0u; uint64_t mask = 0u; uint32_t size = 0u; };
+    std::vector<L3Dom> l3s;
+    std::vector<uint8_t> buf_cache;
+    if (query_info(RelationCache, buf_cache)) {
+        size_t off = 0u;
+        while (off < buf_cache.size()) {
+            const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf_cache.data() + off);
+            if (info->Size == 0u) break;
+            if (info->Relationship == RelationCache && info->Cache.Level == 3 &&
+                (info->Cache.Type == CacheUnified || info->Cache.Type == CacheData)) {
+                l3s.push_back(L3Dom{(uint16_t) info->Cache.GroupMask.Group,
+                                    (uint64_t) info->Cache.GroupMask.Mask,
+                                    (uint32_t) info->Cache.CacheSize});
+            }
+            off += info->Size;
+        }
+    }
+    L3Dom best_l3{};
+    for (const auto& d : l3s) {
+        if (d.size > best_l3.size) best_l3 = d;
+    }
+
+    // 2. Collect physical cores (first logical thread bit of each RelationProcessorCore mask -> excludes SMT)
+    std::vector<M5CoreAffinityEntry> primary_cores, secondary_cores;
+    std::vector<uint8_t> buf_core;
+    if (query_info(RelationProcessorCore, buf_core)) {
+        size_t off = 0u;
+        while (off < buf_core.size()) {
+            const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf_core.data() + off);
+            if (info->Size == 0u) break;
+            if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0) {
+                const auto& gm = info->Processor.GroupMask[0];
+                const uint64_t m = (uint64_t) gm.Mask;
+                if (m != 0ull) {
+                    const uint64_t first_bit = m & (~m + 1ull);
+                    const bool in_best_l3 = (best_l3.mask != 0ull) &&
+                                            ((uint16_t) gm.Group == best_l3.group) &&
+                                            ((first_bit & best_l3.mask) != 0ull);
+                    M5CoreAffinityEntry ent{(uint16_t) gm.Group, first_bit, in_best_l3};
+                    if (in_best_l3) primary_cores.push_back(ent);
+                    else secondary_cores.push_back(ent);
+                }
+            }
+            off += info->Size;
+        }
+    }
+    out.reserve(primary_cores.size() + secondary_cores.size());
+    for (const auto& e : primary_cores) out.push_back(e);
+    for (const auto& e : secondary_cores) out.push_back(e);
+#endif
+    return out;
+}
+
+inline void pin_current_thread_to_core(const M5CoreAffinityEntry& ent) noexcept {
+#if defined(_WIN32)
+    if (ent.mask == 0ull) return;
+    GROUP_AFFINITY ga{};
+    ga.Mask = (KAFFINITY) ent.mask;
+    ga.Group = ent.group;
+    (void) SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
+#else
+    (void) ent;
+#endif
+}
+
+/// Lightweight persistent CPU thread pool with 1-CCD L3 physical-core pinning and lock-free Decode Spin-Epoch.
+/// Inside `ScopedSpinEpoch`, workers spin via `_mm_pause()` with ZERO `cv_.wait` / `std::mutex` / `cv_.notify_all()`!
 class M5CpuPool {
 public:
+    class ScopedSpinEpoch {
+    public:
+        explicit ScopedSpinEpoch(M5CpuPool& pool) noexcept : pool_(&pool) { pool_->enter_spin_epoch(); }
+        ~ScopedSpinEpoch() noexcept { if (pool_) pool_->leave_spin_epoch(); }
+        ScopedSpinEpoch(const ScopedSpinEpoch&) = delete;
+        ScopedSpinEpoch& operator=(const ScopedSpinEpoch&) = delete;
+    private:
+        M5CpuPool* pool_ = nullptr;
+    };
+
     M5CpuPool() = default;
     ~M5CpuPool() { stop(); }
     M5CpuPool(const M5CpuPool&) = delete;
@@ -82,13 +189,23 @@ public:
         stop();
         const int nt = (std::max)(1, n_threads);
         n_threads_ = nt;
+        affinities_ = detect_m5_physical_cores_l3_ordered();
+        primary_l3_cores_ = 0;
+        for (const auto& e : affinities_) if (e.primary_l3) ++primary_l3_cores_;
         if (nt <= 1) return;
         stop_.store(false, std::memory_order_relaxed);
         gen_.store(0, std::memory_order_relaxed);
         pending_.store(0, std::memory_order_relaxed);
+        spin_epoch_depth_.store(0, std::memory_order_relaxed);
+        sleeping_workers_.store(0, std::memory_order_relaxed);
         workers_.reserve((size_t) nt);
         for (int tid = 0; tid < nt; ++tid) {
-            workers_.emplace_back([this, tid]() { worker_loop(tid); });
+            workers_.emplace_back([this, tid]() {
+                if ((size_t) tid < affinities_.size()) {
+                    pin_current_thread_to_core(affinities_[(size_t) tid]);
+                }
+                worker_loop(tid);
+            });
         }
     }
 
@@ -105,11 +222,35 @@ public:
             workers_.clear();
         }
         n_threads_ = 1;
+        spin_epoch_depth_.store(0, std::memory_order_relaxed);
+        sleeping_workers_.store(0, std::memory_order_relaxed);
     }
 
     int size() const noexcept { return n_threads_; }
+    int primary_l3_cores() const noexcept { return primary_l3_cores_; }
+    int decode_ccd_threads() const noexcept {
+        const int cap = (primary_l3_cores_ > 0) ? primary_l3_cores_ : 8;
+        return (std::max)(1, (std::min)(n_threads_, cap));
+    }
+
+    void enter_spin_epoch() noexcept {
+        if (workers_.empty()) return;
+        const int prev = spin_epoch_depth_.fetch_add(1, std::memory_order_acq_rel);
+        if (prev == 0 && sleeping_workers_.load(std::memory_order_acquire) > 0) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+            }
+            cv_.notify_all();
+        }
+    }
+
+    void leave_spin_epoch() noexcept {
+        if (workers_.empty()) return;
+        spin_epoch_depth_.fetch_sub(1, std::memory_order_acq_rel);
+    }
 
     /// Launch `fn(tid, n_active)` asynchronously across `active_threads` workers (1..size(), non-blocking!).
+    /// Inside ScopedSpinEpoch with all workers awake, performs ZERO mutex locks and ZERO cv_.notify_all()!
     void launch_async_n(int active_threads, std::function<void(int, int)> fn) {
         wait();
         const int max_w = (int) workers_.size();
@@ -122,11 +263,22 @@ public:
         active_workers_.store(use_w, std::memory_order_relaxed);
         pending_.store(use_w, std::memory_order_relaxed);
         async_active_ = true;
+        if (spin_epoch_depth_.load(std::memory_order_acquire) > 0 &&
+            sleeping_workers_.load(std::memory_order_acquire) == 0) {
+            gen_.fetch_add(1, std::memory_order_release);
+            return;
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             gen_.fetch_add(1, std::memory_order_release);
         }
         cv_.notify_all();
+    }
+
+    /// Synchronous lock-free parallel dispatch: executes `fn(tid, use_w)` across `use_w` threads and waits.
+    void run_sync_n(int active_threads, std::function<void(int, int)> fn) {
+        launch_async_n(active_threads, std::move(fn));
+        wait();
     }
 
     /// Launch `fn(tid, n_workers)` asynchronously across all worker threads (non-blocking!).
@@ -149,20 +301,36 @@ private:
         for (;;) {
             uint64_t g = gen_.load(std::memory_order_acquire);
             if (g == my_gen) {
-                for (int s = 0; s < kSpinIters; ++s) {
+                while (spin_epoch_depth_.load(std::memory_order_acquire) > 0) {
                     cpu_pause();
                     g = gen_.load(std::memory_order_acquire);
                     if (g != my_gen || stop_.load(std::memory_order_acquire)) break;
                 }
             }
             if (g == my_gen && !stop_.load(std::memory_order_acquire)) {
+                for (int s = 0; s < kSpinIters; ++s) {
+                    cpu_pause();
+                    g = gen_.load(std::memory_order_acquire);
+                    if (g != my_gen || stop_.load(std::memory_order_acquire) ||
+                        spin_epoch_depth_.load(std::memory_order_acquire) > 0) {
+                        break;
+                    }
+                }
+            }
+            if (g == my_gen && !stop_.load(std::memory_order_acquire) &&
+                spin_epoch_depth_.load(std::memory_order_acquire) == 0) {
                 std::unique_lock<std::mutex> lk(mu_);
+                sleeping_workers_.fetch_add(1, std::memory_order_acq_rel);
                 cv_.wait(lk, [&]() {
-                    return stop_.load(std::memory_order_acquire) || gen_.load(std::memory_order_acquire) != my_gen;
+                    return stop_.load(std::memory_order_acquire) ||
+                           gen_.load(std::memory_order_acquire) != my_gen ||
+                           spin_epoch_depth_.load(std::memory_order_acquire) > 0;
                 });
+                sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
                 g = gen_.load(std::memory_order_acquire);
             }
             if (stop_.load(std::memory_order_acquire)) return;
+            if (g == my_gen) continue;
             my_gen = g;
             const int aw = active_workers_.load(std::memory_order_acquire);
             if (tid < aw) {
@@ -173,6 +341,8 @@ private:
     }
 
     int n_threads_ = 1;
+    int primary_l3_cores_ = 0;
+    std::vector<M5CoreAffinityEntry> affinities_;
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -180,6 +350,8 @@ private:
     alignas(64) std::atomic<uint64_t> gen_{0};
     alignas(64) std::atomic<int> active_workers_{0};
     alignas(64) std::atomic<int> pending_{0};
+    alignas(64) std::atomic<int> spin_epoch_depth_{0};
+    alignas(64) std::atomic<int> sleeping_workers_{0};
     bool async_active_ = false;
     std::function<void(int, int)> task_fn_;
 };
@@ -196,6 +368,136 @@ inline void m5_vec_add_f32(float* dst, const float* src, size_t n) noexcept {
 #endif
     for (; i < n; ++i) dst[i] += src[i];
 }
+
+namespace detail_m5_verify {
+
+struct alignas(8) VerifyArgmaxPart {
+    float max_v;
+    int32_t argm;
+};
+
+/// Stage B4 Pass 1: Parallel chunk argmax over [W, V] (W * 64 WGs x 256 threads).
+/// Strictly ignores non-finite logits and breaks ties by lowest token index (100% identical to M5TokenSampler::sample).
+struct VerifyBatchArgmaxPartKernel {
+    const float* logits;         // [W, V]
+    uint32_t W;
+    uint32_t V;
+    uint32_t n_parts;            // 64
+    VerifyArgmaxPart* parts;     // [W, n_parts]
+    sycl::local_accessor<float, 1> sm_val;   // [16]
+    sycl::local_accessor<int32_t, 1> sm_id;  // [16]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t wg = (uint32_t) it.get_group(0);
+        const uint32_t t = wg / n_parts;
+        const uint32_t g = wg % n_parts;
+        if (t >= W) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t nsg = lsz / 16u;
+
+        const uint32_t chunk = (V + n_parts - 1u) / n_parts;
+        const uint32_t beg = g * chunk;
+        const uint32_t end = (beg + chunk < V) ? (beg + chunk) : V;
+
+        const float* lt = logits + (size_t) t * V;
+        float best_v = -3.402823466e+38f;
+        int32_t best_i = 0x7FFFFFFF;
+        for (uint32_t i = beg + lid; i < end; i += lsz) {
+            const float v = lt[i];
+            if (sycl::isfinite(v) && (v > best_v || (v == best_v && (int32_t) i < best_i))) {
+                best_v = v;
+                best_i = (int32_t) i;
+            }
+        }
+        for (uint32_t off = 8u; off > 0u; off >>= 1) {
+            const float ov = sycl::shift_group_left(sg, best_v, off);
+            const int32_t oi = sycl::shift_group_left(sg, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            sm_val[sg_id] = best_v;
+            sm_id[sg_id] = best_i;
+        }
+        sycl::group_barrier(grp);
+        if (lid == 0u) {
+            float gv = sm_val[0];
+            int32_t gi = sm_id[0];
+            for (uint32_t s = 1u; s < nsg; ++s) {
+                if (sm_val[s] > gv || (sm_val[s] == gv && sm_id[s] < gi)) {
+                    gv = sm_val[s];
+                    gi = sm_id[s];
+                }
+            }
+            parts[(size_t) t * n_parts + g] = VerifyArgmaxPart{gv, gi};
+        }
+    }
+};
+
+/// Stage B4 Pass 2: Final 1 WG x 64 threads merge per verify token -> writes <= 20 B to Pinned Host USM!
+struct VerifyBatchArgmaxFinalKernel {
+    const VerifyArgmaxPart* parts;  // [W, n_parts]
+    uint32_t W;
+    uint32_t n_parts;               // <= 64
+    int32_t* out_ids;               // Pinned [W]
+    sycl::local_accessor<float, 1> sm_val;   // [4]
+    sycl::local_accessor<int32_t, 1> sm_id;  // [4]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= W) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 64
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t nsg = lsz / 16u;
+
+        float best_v = -3.402823466e+38f;
+        int32_t best_i = 0x7FFFFFFF;
+        if (lid < n_parts) {
+            const VerifyArgmaxPart pr = parts[(size_t) t * n_parts + lid];
+            best_v = pr.max_v;
+            best_i = pr.argm;
+        }
+        for (uint32_t off = 8u; off > 0u; off >>= 1) {
+            const float ov = sycl::shift_group_left(sg, best_v, off);
+            const int32_t oi = sycl::shift_group_left(sg, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            sm_val[sg_id] = best_v;
+            sm_id[sg_id] = best_i;
+        }
+        sycl::group_barrier(grp);
+        if (lid == 0u) {
+            float gv = sm_val[0];
+            int32_t gi = sm_id[0];
+            for (uint32_t s = 1u; s < nsg; ++s) {
+                if (sm_val[s] > gv || (sm_val[s] == gv && sm_id[s] < gi)) {
+                    gv = sm_val[s];
+                    gi = sm_id[s];
+                }
+            }
+            out_ids[t] = (gi == 0x7FFFFFFF) ? 0 : gi;
+        }
+    }
+};
+
+}  // namespace detail_m5_verify
 
 struct M5EngineConfig {
     std::string model_path;
@@ -218,6 +520,20 @@ struct M5EngineConfig {
     bool profile_stages = false;           // --profile-stages: per-stage q_->wait() timing
     std::string pack_cache_path;           // Optional --pack-cache <path> fast-load binary cache
     M5CvecLoadOptions cvec_opts{};
+    // Phase M5-SPEED / Plan B options (Stages S1..S4 & B1..B5)
+    bool dynamic_l1 = false;               // --dynamic-l1 on|off (Stage B5 default: off)
+    uint32_t dynamic_l1_threshold = 24u;   // Cold-hit threshold before promoting to L1
+    uint32_t dynamic_l1_max_swaps = 1u;    // Max L1 slot swaps per decode step (<= 0.4 ms)
+    M5SpecMode spec_mode = M5SpecMode::Auto;  // --spec-mode auto|dmtp_look|mtp|look|off
+    std::string mtp_model_path = "auto";   // --mtp-model auto|<path>
+    uint32_t spec_max_k = 4u;              // Max LOOK speculative draft tokens per round (W = K + 1 <= 5)
+    uint32_t mtp_draft_k = 3u;             // --mtp-draft-k: MTP draft depth (Stage B5 default: 3 -> W=4)
+    uint32_t mtp_hot_slots = 144u;         // --mtp-hot-slots: blk.40 Bias-ranked Hot MXFP4 experts in VRAM (Stage B2)
+    uint32_t mtp_proxy_vocab = 0u;         // --mtp-proxy-vocab: 0 = Full-262K shared FP8 head (Stage B1)
+    float mtp_tau_stop = 0.10f;            // --mtp-conf-min / --mtp-tau-stop: Full-262K step 1..2 early-stop threshold
+    M5MtpMoeMode mtp_moe_mode = M5MtpMoeMode::Hybrid;  // --mtp-moe-mode hybrid|partial (Stage B2 default: hybrid)
+    bool prefill_cold_stage = false;       // --prefill-cold-stage on|off (Stage B5 default: off)
+    uint32_t prefill_cold_stage_min_toks = 48u;
 };
 
 struct M5StageProfile {
@@ -346,11 +662,28 @@ struct M5GenStats {
     uint64_t cpu_cold_hits = 0u;
     bool checkpoint_hit = false;
     bool think_budget_triggered = false;
+    // Phase M5-SPEED telemetry
+    uint64_t dyn_l1_swaps = 0u;
+    uint64_t spec_rounds = 0u;
+    uint64_t spec_drafted = 0u;
+    uint64_t spec_accepted = 0u;
+    uint64_t spec_look_rounds = 0u;
+    uint64_t spec_look_accepted = 0u;
+    uint64_t spec_mtp_rounds = 0u;
+    uint64_t spec_mtp_accepted = 0u;
+    uint64_t spec_mtp_pos_drafted[3] = {0u, 0u, 0u};
+    uint64_t spec_mtp_pos_cond_trials[3] = {0u, 0u, 0u};
+    uint64_t spec_mtp_pos_accepted[3] = {0u, 0u, 0u};
+    uint64_t verify_graph_rounds = 0u;
+    double verify_graph_ms = 0.0;
+    uint64_t spec_geardown_steps = 0u;
+    uint64_t prefill_cold_staged_experts = 0u;
 };
 
 class M5Engine {
 public:
     static constexpr uint32_t kMaxChunkT = 512u;
+    static constexpr uint32_t kVerifyMaxW = 6u;  // Max verify batch W = K + 1 (K <= 5)
 
     M5Engine() = default;
     ~M5Engine() { shutdown(); }
@@ -433,10 +766,67 @@ public:
             return false;
         }
 
-        // Allocate DSA FP8 KV caches & GDP recurrent/conv states + scratch buffers.
+        // Allocate DSA FP8 KV caches & GDP recurrent/conv states + scratch buffers (incl. Verify Ring & Prefill Cold Stage).
         if (!alloc_states_and_scratch(err)) {
             shutdown();
             return false;
+        }
+
+        // Resolve & load optional blk.40 Fast Partial-MTP sidecar BEFORE live_free_after_fixed so L1 auto-sizing
+        // preserves >= 1,250 MiB WDDM headroom automatically!
+        effective_spec_mode_ = cfg_.spec_mode;
+        mtp_status_ = "off";
+        if (cfg_.spec_mode == M5SpecMode::Auto || cfg_.spec_mode == M5SpecMode::DmtpLook ||
+            cfg_.spec_mode == M5SpecMode::Mtp) {
+            std::string mtp_path = resolve_mtp_sidecar_path(cfg_.model_path, cfg_.mtp_model_path);
+            if (!mtp_path.empty()) {
+                auto mtp_gguf = std::make_unique<M5MtpGgufModel>();
+                std::string merr;
+                if (mtp_gguf->load(mtp_path, hp, merr)) {
+                    uint32_t eff_hot = (std::min)(cfg_.mtp_hot_slots, mtp_gguf->params().n_expert);
+                    const uint64_t free_now = query_vram_free_bytes();
+                    const uint64_t min_keep = (std::max)(1024ull, cfg_.wddm_reserve_mib) * 1024ull * 1024ull + (128ull << 20);
+                    if (free_now > 0u) {
+                        const uint64_t base_bytes = M5MtpEngine::estimate_vram_bytes(*mtp_gguf, cfg_.max_ctx, 0u);
+                        const uint64_t up_b = (mtp_gguf->raw().expert_up_bytes() + 255ull) & ~255ull;
+                        const uint64_t dn_b = (mtp_gguf->raw().expert_down_bytes() + 255ull) & ~255ull;
+                        const uint64_t per_slot = up_b + dn_b;
+                        if (free_now <= min_keep + base_bytes) {
+                            eff_hot = 0u;
+                        } else if (per_slot > 0u) {
+                            const uint32_t max_fit = (uint32_t) ((free_now - min_keep - base_bytes) / per_slot);
+                            if (eff_hot > max_fit) eff_hot = max_fit;
+                        }
+                    }
+                    const uint64_t est_bytes = M5MtpEngine::estimate_vram_bytes(*mtp_gguf, cfg_.max_ctx, eff_hot);
+                    const bool vram_ok = (free_now == 0u) || (free_now > est_bytes + min_keep);
+                    if (vram_ok && mtp_.init(*q_, *mtp_gguf, cfg_.max_ctx,
+                                             d_output_.ptr, d_output_.row_scales, d_output_.gtype,
+                                             hp.vocab_size, eff_hot, cfg_.mtp_proxy_vocab,
+                                             cfg_.trunk_fp8, cfg_.use_graph, cfg_.cpu_threads, merr,
+                                             cfg_.mtp_moe_mode, /*doorbell_ok=*/false)) {
+                        mtp_.adopt_model(std::move(mtp_gguf));
+                        mtp_status_ = "loaded(" + std::to_string(mtp_.hot_slots()) + "hot," +
+                                      std::to_string(mtp_.proxy_vocab()) + "v," +
+                                      m5_mtp_moe_mode_name(mtp_.moe_mode()) + ")";
+                        if (effective_spec_mode_ == M5SpecMode::Auto) {
+                            effective_spec_mode_ = M5SpecMode::DmtpLook;
+                        }
+                    } else {
+                        std::fprintf(stderr, "[architec-m5] note: MTP sidecar fallback to LOOK (%s)\n",
+                                     vram_ok ? merr.c_str() : "insufficient VRAM headroom");
+                        mtp_status_ = "fallback_look";
+                        effective_spec_mode_ = (cfg_.spec_mode == M5SpecMode::Mtp) ? M5SpecMode::Off : M5SpecMode::Look;
+                    }
+                } else {
+                    std::fprintf(stderr, "[architec-m5] note: MTP sidecar load skipped (%s) -> fallback LOOK\n", merr.c_str());
+                    mtp_status_ = "fallback_look";
+                    effective_spec_mode_ = (cfg_.spec_mode == M5SpecMode::Mtp) ? M5SpecMode::Off : M5SpecMode::Look;
+                }
+            } else {
+                mtp_status_ = "not_found";
+                effective_spec_mode_ = (cfg_.spec_mode == M5SpecMode::Mtp) ? M5SpecMode::Off : M5SpecMode::Look;
+            }
         }
 
         // Upload ControlVector to VRAM before sizing L1 pool (0 B when disabled).
@@ -482,8 +872,12 @@ public:
         uint32_t live_fit = 0u;
         uint32_t target_slots = 0u;
         if (live_free_after_fixed > 0u && l1_slot_stride_ > 0u) {
-            const uint64_t avail_l1 = (live_free_after_fixed > bcfg.wddm_reserve_bytes)
-                                          ? (live_free_after_fixed - bcfg.wddm_reserve_bytes)
+            // Reserve extra headroom for post-L1 SYCL Command Graph capture (T=1 + Multi-Width Verify + MTP Hybrid)
+            // so runtime free VRAM reliably stays >= 1,024 MiB (target >= wddm_reserve_mib)!
+            const uint64_t graph_headroom = cfg_.use_graph ? (224ull << 20) : (64ull << 20);
+            const uint64_t total_keep = bcfg.wddm_reserve_bytes + graph_headroom;
+            const uint64_t avail_l1 = (live_free_after_fixed > total_keep)
+                                          ? (live_free_after_fixed - total_keep)
                                           : 0u;
             live_fit = (uint32_t) (avail_l1 / l1_slot_stride_);
             target_slots = (cfg_.l1_slots >= 0)
@@ -636,6 +1030,21 @@ public:
 
         expert_freq_.assign((size_t) hp.n_layer * hp.n_expert, 0u);
         total_expert_selections_ = 0u;
+        // Initialize Zero-Regraph dynamic L1 promotion tracking (Stage M5-S1)
+        dyn_l1_hotness_.assign((size_t) hp.n_layer * hp.n_expert, 0u);
+        dyn_cold_streak_.assign((size_t) hp.n_layer * hp.n_expert, 0u);
+        dyn_cold_ptr_override_.assign((size_t) hp.n_layer * hp.n_expert, nullptr);
+        dyn_cold_arena_.clear();
+        l1_layer_counts_.assign(hp.n_layer, 0u);
+        for (const auto& own : plan_.l1_slot_owners) {
+            if (own.layer < hp.n_layer) ++l1_layer_counts_[own.layer];
+        }
+        // Seed initial L1 slot hotness above 0 so untouched profiled experts resist premature eviction
+        for (size_t s = 0; s < plan_.l1_slot_owners.size(); ++s) {
+            const auto& own = plan_.l1_slot_owners[s];
+            dyn_l1_hotness_[(size_t) own.layer * hp.n_expert + own.expert] = 4u;
+        }
+        dyn_l1_total_swaps_ = 0u;
         turn_checkpoints_.resize(cfg_.max_turn_checkpoints);
         pool_.start(cfg_.cpu_threads);
 #if ARCHI_M5_HAS_SYCL_GRAPH
@@ -645,6 +1054,9 @@ public:
         graph_ok_ = false;
         doorbell_ok_ = false;
 #endif
+        if (mtp_.initialized()) {
+            mtp_.set_doorbell_ok(doorbell_ok_);
+        }
         reset_state();
         initialized_ = true;
         return true;
@@ -660,8 +1072,12 @@ public:
             try { q_->wait(); } catch (...) {}
 #if ARCHI_M5_HAS_SYCL_GRAPH
             for (auto& g : decode_graphs_) g.reset();
+            for (auto& row : verify_graphs_) {
+                for (auto& g : row) g.reset();
+            }
 #endif
             cvec_.release(*q_);
+            mtp_.shutdown();
             dsa_split_scratch_.free(*q_);
             for (auto& kc : dsa_kv_) kc.free(*q_);
             dsa_kv_.clear();
@@ -691,8 +1107,32 @@ public:
         h_pin_embd_ = nullptr;
         h_pin_step_ctrl_ = nullptr;
         h_pin_sync_slots_ = nullptr;
+        h_pin_verify_sync_slots_ = nullptr;
+        h_pin_verify_argmax_ = nullptr;
+        h_pin_dyn_stage_ = nullptr;
+        h_pin_prefill_cold_stage_ = nullptr;
+        h_pin_stage_tasks_ = nullptr;
         d_step_ctrl_ = nullptr;
         d_layer_n_cold_ = nullptr;
+        d_gdp_all_state_ = nullptr;
+        d_verify_state_ring_ = nullptr;
+        d_verify_logits_ = nullptr;
+        d_verify_argmax_part_ = nullptr;
+        d_l1_shared_ = nullptr;
+        d_last_h_ = nullptr;
+        d_prefill_cold_stage_ = nullptr;
+        d_stage_tasks_ = nullptr;
+        gdp_layer_stride_elems_ = 0u;
+        gdp_all_state_elems_ = 0u;
+        prefill_cold_stage_slots_ = 0u;
+        dyn_l1_hotness_.clear();
+        dyn_cold_streak_.clear();
+        dyn_cold_ptr_override_.clear();
+        dyn_cold_arena_.clear();
+        l1_layer_counts_.clear();
+        dyn_l1_total_swaps_ = 0u;
+        effective_spec_mode_ = M5SpecMode::Off;
+        mtp_status_ = "off";
         moe_layer_indices_.clear();
         graph_ok_ = false;
         doorbell_ok_ = false;
@@ -734,6 +1174,40 @@ public:
     bool xmx_enabled() const noexcept { return xmx_enabled_; }
     bool use_graph() const noexcept { return graph_ok_ && doorbell_ok_; }
     bool doorbell_enabled() const noexcept { return doorbell_ok_; }
+    bool dynamic_l1_enabled() const noexcept { return cfg_.dynamic_l1 && d_l1_pool_ != nullptr && d_slot_table_ != nullptr; }
+    uint64_t dynamic_l1_swaps() const noexcept { return dyn_l1_total_swaps_; }
+    M5SpecMode effective_spec_mode() const noexcept { return effective_spec_mode_; }
+    void set_spec_mode_runtime(M5SpecMode m) noexcept {
+        if (m == M5SpecMode::Off) {
+            effective_spec_mode_ = M5SpecMode::Off;
+        } else if (m == M5SpecMode::Look) {
+            effective_spec_mode_ = (d_verify_state_ring_ != nullptr) ? M5SpecMode::Look : M5SpecMode::Off;
+        } else if (m == M5SpecMode::Mtp) {
+            effective_spec_mode_ = (d_verify_state_ring_ != nullptr && mtp_.initialized()) ? M5SpecMode::Mtp : M5SpecMode::Off;
+        } else {
+            effective_spec_mode_ = (d_verify_state_ring_ != nullptr)
+                                       ? (mtp_.initialized() ? M5SpecMode::DmtpLook : M5SpecMode::Look)
+                                       : M5SpecMode::Off;
+        }
+    }
+    void set_dynamic_l1_runtime(bool on) noexcept { cfg_.dynamic_l1 = on; }
+    void set_prefill_cold_stage_runtime(bool on) noexcept { cfg_.prefill_cold_stage = on; }
+    void set_mtp_moe_mode(M5MtpMoeMode mode) noexcept {
+        cfg_.mtp_moe_mode = mode;
+        if (mtp_.initialized()) {
+            mtp_.set_moe_mode(mode);
+            mtp_status_ = "loaded(" + std::to_string(mtp_.hot_slots()) + "hot," +
+                          std::to_string(mtp_.proxy_vocab()) + "v," +
+                          m5_mtp_moe_mode_name(mtp_.moe_mode()) + ")";
+        }
+    }
+    M5MtpMoeMode mtp_moe_mode() const noexcept { return mtp_.initialized() ? mtp_.moe_mode() : cfg_.mtp_moe_mode; }
+    void set_mtp_draft_k(uint32_t k) noexcept { cfg_.mtp_draft_k = (std::max)(1u, (std::min)(k, 4u)); }
+    void set_mtp_conf_min(float c) noexcept { cfg_.mtp_tau_stop = c; }
+    bool has_mtp() const noexcept { return mtp_.initialized(); }
+    const std::string& mtp_status() const noexcept { return mtp_status_; }
+    int cpu_primary_l3_cores() const noexcept { return pool_.primary_l3_cores(); }
+    bool prefill_cold_stage_active() const noexcept { return prefill_cold_stage_slots_ > 0u; }
     const std::string& pack_cache_status() const noexcept { return pack_cache_status_; }
     const M5StageProfile& stage_profile() const noexcept { return stage_prof_; }
     void reset_stage_profile() noexcept { stage_prof_ = M5StageProfile{}; }
@@ -824,6 +1298,10 @@ public:
 #if ARCHI_M5_HAS_SYCL_GRAPH
         decode_graphs_[1].reset();
         decode_graphs_[3].reset();
+        for (auto& row : verify_graphs_) {
+            row[1].reset();
+            row[3].reset();
+        }
 #endif
         cvec_.release(*q_);
         ++cvec_epoch_;
@@ -891,15 +1369,185 @@ public:
     void reset_state() {
         cur_pos_ = 0u;
         cur_tokens_.clear();
+        if (!dyn_cold_streak_.empty()) {
+            std::fill(dyn_cold_streak_.begin(), dyn_cold_streak_.end(), 0u);
+        }
         if (!q_) return;
-        const auto& hp = model_.hparams();
-        const size_t s_bytes = (size_t) hp.ssm_n_group * hp.ssm_d_state * hp.d_v() * sizeof(float);
-        const size_t c_bytes = (size_t) (hp.ssm_conv_k - 1u) * hp.gdp_qkv_channels() * sizeof(float);
-        for (size_t i = 0; i < gdp_state_ptrs_.size(); ++i) {
-            q_->memset(gdp_state_ptrs_[i], 0, s_bytes);
-            q_->memset(gdp_conv_ptrs_[i], 0, c_bytes);
+        if (d_gdp_all_state_ && gdp_all_state_elems_ > 0u) {
+            q_->memset(d_gdp_all_state_, 0, gdp_all_state_elems_ * sizeof(float));
+        } else {
+            const auto& hp = model_.hparams();
+            const size_t s_bytes = (size_t) hp.ssm_n_group * hp.ssm_d_state * hp.d_v() * sizeof(float);
+            const size_t c_bytes = (size_t) (hp.ssm_conv_k - 1u) * hp.gdp_qkv_channels() * sizeof(float);
+            for (size_t i = 0; i < gdp_state_ptrs_.size(); ++i) {
+                q_->memset(gdp_state_ptrs_[i], 0, s_bytes);
+                q_->memset(gdp_conv_ptrs_[i], 0, c_bytes);
+            }
         }
         q_->wait();
+    }
+
+    /// Stage M5-S2 / Stage B4: Speculative verify batch forward for `W in [2..kVerifyMaxW]` tokens starting at `pos0`.
+    /// Uses Multi-Width (`W in {2,3,4,5}`) Doorbell Verify SYCL Command Graph when available; falls back to Eager otherwise.
+    /// Records 32-layer GDP+Conv snapshots after steps `0..W-2` into `d_verify_state_ring_` for 0.05 ms 0-ULP rollback,
+    /// and outputs all `W` logits rows (`[W * vocab_size]`) into `out_logits_all`.
+    bool forward_verify_tokens(const int32_t* tokens, uint32_t W, uint32_t pos0,
+                               std::vector<float>& out_logits_all,
+                               std::string& err,
+                               uint64_t* out_l1_hits = nullptr,
+                               uint64_t* out_cold_hits = nullptr,
+                               bool* out_used_graph = nullptr) {
+        if (out_used_graph) *out_used_graph = false;
+        if (!initialized_ || W == 0u || W > kVerifyMaxW || d_verify_logits_ == nullptr) {
+            err = "M5Engine::forward_verify_tokens: invalid W or verify buffers not allocated";
+            return false;
+        }
+        if (pos0 + W > cfg_.max_ctx) {
+            err = "M5Engine::forward_verify_tokens: sequence length exceeds max_ctx";
+            return false;
+        }
+        M5CpuPool::ScopedSpinEpoch spin_guard(pool_);
+        if (W >= 2u && W <= kM5VerifyGraphMaxW && !cfg_.profile_stages &&
+            cfg_.use_graph && graph_ok_ && doorbell_ok_ && h_pin_verify_sync_slots_ != nullptr) {
+            bool fatal_err = false;
+            if (try_forward_verify_graph(tokens, W, pos0, /*greedy_only=*/false, nullptr, &out_logits_all,
+                                         out_l1_hits, out_cold_hits, fatal_err, err)) {
+                if (out_used_graph) *out_used_graph = true;
+                cur_pos_ = pos0 + W;
+                return true;
+            }
+            if (fatal_err) return false;
+        }
+        if (!forward_chunk(tokens, W, pos0, /*compute_logits=*/true, &out_logits_all, nullptr,
+                           out_l1_hits, out_cold_hits, err, /*verify_multi_logits=*/true)) {
+            return false;
+        }
+        cur_pos_ = pos0 + W;
+        return true;
+    }
+
+    /// Stage B4: Zero-Logit-D2H Greedy Verify forward for `W in [2..kVerifyMaxW]` tokens.
+    /// Executes Multi-Width Doorbell Verify Command Graph + GPU `BatchArgmaxKernel(W, V)` and transfers ONLY
+    /// `W * 4 B <= 20 B` of exact argmax token IDs over PCIe (eliminates 5.24 MB/round full logits D2H!).
+    bool forward_verify_tokens_greedy(const int32_t* tokens, uint32_t W, uint32_t pos0,
+                                      std::vector<int32_t>& out_greedy_ids,
+                                      std::string& err,
+                                      uint64_t* out_l1_hits = nullptr,
+                                      uint64_t* out_cold_hits = nullptr,
+                                      bool* out_used_graph = nullptr) {
+        if (out_used_graph) *out_used_graph = false;
+        if (!initialized_ || W == 0u || W > kVerifyMaxW || d_verify_logits_ == nullptr) {
+            err = "M5Engine::forward_verify_tokens_greedy: invalid W or verify buffers not allocated";
+            return false;
+        }
+        if (pos0 + W > cfg_.max_ctx) {
+            err = "M5Engine::forward_verify_tokens_greedy: sequence length exceeds max_ctx";
+            return false;
+        }
+        M5CpuPool::ScopedSpinEpoch spin_guard(pool_);
+        if (W >= 2u && W <= kM5VerifyGraphMaxW && !cfg_.profile_stages &&
+            cfg_.use_graph && graph_ok_ && doorbell_ok_ &&
+            h_pin_verify_sync_slots_ != nullptr && h_pin_verify_argmax_ != nullptr) {
+            bool fatal_err = false;
+            if (try_forward_verify_graph(tokens, W, pos0, /*greedy_only=*/true, &out_greedy_ids, nullptr,
+                                         out_l1_hits, out_cold_hits, fatal_err, err)) {
+                if (out_used_graph) *out_used_graph = true;
+                cur_pos_ = pos0 + W;
+                return true;
+            }
+            if (fatal_err) return false;
+        }
+        // Eager fallback: compute logits then GPU BatchArgmax (still avoids 5.24 MB D2H when buffers exist)
+        std::vector<float> tmp_logits;
+        if (h_pin_verify_argmax_ != nullptr && d_verify_argmax_part_ != nullptr) {
+            if (!forward_chunk(tokens, W, pos0, /*compute_logits=*/true, nullptr, nullptr,
+                               out_l1_hits, out_cold_hits, err, /*verify_multi_logits=*/true)) {
+                return false;
+            }
+            enqueue_verify_batch_argmax(W);
+            q_->wait();
+            out_greedy_ids.assign(h_pin_verify_argmax_, h_pin_verify_argmax_ + W);
+        } else {
+            if (!forward_chunk(tokens, W, pos0, /*compute_logits=*/true, &tmp_logits, nullptr,
+                               out_l1_hits, out_cold_hits, err, /*verify_multi_logits=*/true)) {
+                return false;
+            }
+            const uint32_t V = model_.hparams().vocab_size;
+            out_greedy_ids.resize(W);
+            for (uint32_t s = 0u; s < W; ++s) {
+                const float* ls = tmp_logits.data() + (size_t) s * V;
+                float best_v = -3.402823466e+38f;
+                int32_t best_i = 0;
+                for (uint32_t i = 0u; i < V; ++i) {
+                    if (std::isfinite(ls[i]) && ls[i] > best_v) {
+                        best_v = ls[i];
+                        best_i = (int32_t) i;
+                    }
+                }
+                out_greedy_ids[s] = best_i;
+            }
+        }
+        cur_pos_ = pos0 + W;
+        return true;
+    }
+
+    /// Stage M5-S2: Pre-record SYCL Command Graphs for T=1 and W in [2..5] (dense, and optionally sparse)
+    /// and optionally run one dummy execution per width to finish Level Zero Xe2 ISA JIT before steady-state decode.
+    uint32_t prewarm_graphs(bool include_sparse = false, bool warmup_exec = true) {
+#if ARCHI_M5_HAS_SYCL_GRAPH
+        if (!initialized_ || !cfg_.use_graph || !graph_ok_ || !doorbell_ok_) return 0u;
+        uint32_t n_rec = 0u;
+        const bool can_sparse = include_sparse && (cfg_.max_ctx > model_.hparams().indexer_top_k);
+        const bool can_cvec = cvec_.loaded;
+        for (int sp = 0; sp <= (can_sparse ? 1 : 0); ++sp) {
+            for (int cv = 0; cv <= (can_cvec ? 1 : 0); ++cv) {
+                const uint32_t g_idx = (sp ? 2u : 0u) | (cv ? 1u : 0u);
+                if (!decode_graphs_[g_idx].has_value()) {
+                    if (record_decode_graph(g_idx, sp != 0, cv != 0)) ++n_rec;
+                }
+                if (h_pin_verify_sync_slots_ != nullptr && d_verify_logits_ != nullptr) {
+                    for (uint32_t W = 2u; W <= kM5VerifyGraphMaxW; ++W) {
+                        const uint32_t w_idx = W - 2u;
+                        if (!verify_graphs_[w_idx][g_idx].has_value()) {
+                            if (record_verify_graph(W, g_idx, sp != 0, cv != 0)) ++n_rec;
+                        }
+                    }
+                }
+            }
+        }
+        if (warmup_exec && h_pin_verify_sync_slots_ != nullptr && d_verify_logits_ != nullptr) {
+            const bool saved_cv = req_cvec_on_;
+            const float s1 = req_cvec_scale1_, s2 = req_cvec_scale2_, s3 = req_cvec_scale3_;
+            const float s4 = req_cvec_scale4_, s5 = req_cvec_scale5_, s6 = req_cvec_scale6_;
+            const int32_t dummy_toks[kM5VerifyGraphMaxW] = {1, 2, 3, 4, 5};
+            std::vector<int32_t> dummy_ids;
+            std::string dummy_err;
+            for (int cv = 0; cv <= (can_cvec ? 1 : 0); ++cv) {
+                set_cvec_request(cv != 0, 1.0f, 1.0f);
+                for (uint32_t W = 2u; W <= kM5VerifyGraphMaxW; ++W) {
+                    reset_state();
+                    (void) forward_verify_tokens_greedy(dummy_toks, W, 0u, dummy_ids, dummy_err);
+                }
+            }
+            set_cvec_request(saved_cv, s1, s2, s3, s4, s5, s6);
+            reset_state();
+        }
+        return n_rec;
+#else
+        (void) include_sparse; (void) warmup_exec;
+        return 0u;
+#endif
+    }
+
+    /// Stage M5-S2: Roll back all 32 GDP+Conv layers to snapshot `step_idx` (`0 <= step_idx <= kVerifyMaxW - 2`)
+    /// from the immediately preceding `forward_verify_tokens` call via a single 30.19 MiB D2D memcpy (0.05 ms, 0-ULP).
+    bool rollback_verify_state(uint32_t step_idx, bool async = false) noexcept {
+        if (!q_ || !d_gdp_all_state_ || !d_verify_state_ring_ || gdp_all_state_elems_ == 0u) return false;
+        if (step_idx >= kVerifyMaxW - 1u) return false;
+        const float* src = d_verify_state_ring_ + (size_t) step_idx * gdp_all_state_elems_;
+        auto ev = q_->memcpy(d_gdp_all_state_, src, gdp_all_state_elems_ * sizeof(float));
+        if (!async) ev.wait();
+        return true;
     }
 
     /// Forward `tokens[0..T-1]` starting at sequence position `pos0`, returning logits of the last token.
@@ -1183,10 +1831,18 @@ public:
         }
 
         // 2. Delta Prefill
+        const uint64_t staged_before = prefill_cold_staged_experts_;
         const auto t_pp0 = std::chrono::steady_clock::now();
         std::vector<float> logits;
         const uint32_t delta = T - pos0;
         uint32_t done = 0u;
+        const bool sync_mtp_prefill = mtp_.initialized() && d_last_h_ != nullptr && d_cur_ != nullptr &&
+                                      (effective_spec_mode_ == M5SpecMode::Mtp ||
+                                       effective_spec_mode_ == M5SpecMode::DmtpLook ||
+                                       effective_spec_mode_ == M5SpecMode::Auto);
+        const uint32_t D_pp = model_.hparams().n_embd;
+        std::vector<float> mtp_pf_embd;
+        bool mtp_pf_synced_last_h = false;
         while (done < delta) {
             if (stop_flag.load(std::memory_order_acquire)) break;
             const uint32_t take = (std::min)(active_chunk_t_, delta - done);
@@ -1195,6 +1851,23 @@ public:
                                is_last ? &logits : nullptr, nullptr,
                                &stats.l1_hits, &stats.cpu_cold_hits, err)) {
                 return false;
+            }
+            if (sync_mtp_prefill && take > 0u) {
+                const uint32_t c_pos0 = pos0 + done;
+                launch_m5_hc_read_rmsnorm(*q_, d_streams_, d_hc_head_read_, d_output_norm_, d_cur_, take, D_pp,
+                                          model_.hparams().rms_eps);
+                if (c_pos0 > 0u && mtp_pf_synced_last_h) {
+                    mtp_pf_embd.resize(D_pp);
+                    lookup_token_embd_into(&prompt_tokens[c_pos0], 1u, mtp_pf_embd.data());
+                    mtp_.enqueue_kv_only_sync(mtp_pf_embd.data(), d_last_h_, c_pos0 - 1u, 1u);
+                }
+                if (take >= 2u) {
+                    mtp_pf_embd.resize((size_t) (take - 1u) * D_pp);
+                    lookup_token_embd_into(prompt_tokens.data() + c_pos0 + 1u, take - 1u, mtp_pf_embd.data());
+                    mtp_.enqueue_kv_only_sync(mtp_pf_embd.data(), d_cur_, c_pos0, take - 1u);
+                }
+                q_->memcpy(d_last_h_, d_cur_ + (size_t) (take - 1u) * D_pp, (size_t) D_pp * sizeof(float));
+                mtp_pf_synced_last_h = true;
             }
             done += take;
             const double el = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pp0).count();
@@ -1241,37 +1914,327 @@ public:
         uint32_t think_toks = 0u;
 
         const auto t_dec0 = std::chrono::steady_clock::now();
-        for (uint32_t step = 0; step < max_new_tokens; ++step) {
-            if (stop_flag.load(std::memory_order_acquire)) break;
-            int32_t next_tok = 0;
-            if (eff_max_think > 0u && eff_think_end >= 0 && in_think && think_toks >= eff_max_think) {
-                next_tok = eff_think_end;
-                in_think = false;
-                stats.think_budget_triggered = true;
-            } else {
-                next_tok = sampler.sample(logits.data());
-                if (eff_think_start >= 0 && next_tok == eff_think_start) {
-                    in_think = true;
-                    think_toks = 0u;
-                } else if (eff_think_end >= 0 && next_tok == eff_think_end) {
+        const uint64_t swaps_before = dyn_l1_total_swaps_;
+        const bool spec_enabled = (effective_spec_mode_ != M5SpecMode::Off) &&
+                                  (d_verify_state_ring_ != nullptr) &&
+                                  (d_verify_logits_ != nullptr) &&
+                                  !cfg_.profile_stages &&
+                                  (max_new_tokens >= 2u);
+
+        if (!spec_enabled) {
+            for (uint32_t step = 0; step < max_new_tokens; ++step) {
+                if (stop_flag.load(std::memory_order_acquire)) break;
+                int32_t next_tok = 0;
+                if (eff_max_think > 0u && eff_think_end >= 0 && in_think && think_toks >= eff_max_think) {
+                    next_tok = eff_think_end;
                     in_think = false;
-                } else if (in_think) {
-                    ++think_toks;
+                    stats.think_budget_triggered = true;
+                } else {
+                    next_tok = sampler.sample(logits.data());
+                    if (eff_think_start >= 0 && next_tok == eff_think_start) {
+                        in_think = true;
+                        think_toks = 0u;
+                    } else if (eff_think_end >= 0 && next_tok == eff_think_end) {
+                        in_think = false;
+                    } else if (in_think) {
+                        ++think_toks;
+                    }
                 }
+                sampler.observe(next_tok);
+                ++stats.generated_tokens;
+                if (on_tok) on_tok(next_tok);
+                if (is_eos(next_tok)) break;
+                if (cur_pos_ >= cfg_.max_ctx) break;
+                if (step + 1u >= max_new_tokens) break;
+                if (!forward_chunk(&next_tok, 1u, cur_pos_, true, &logits, nullptr,
+                                   &stats.l1_hits, &stats.cpu_cold_hits, err)) {
+                    return false;
+                }
+                ++cur_pos_;
+                cur_tokens_.push_back(next_tok);
             }
-            sampler.observe(next_tok);
-            ++stats.generated_tokens;
-            if (on_tok) on_tok(next_tok);
-            if (is_eos(next_tok)) break;
-            if (cur_pos_ >= cfg_.max_ctx) break;
-            if (step + 1u >= max_new_tokens) break;
-            if (!forward_chunk(&next_tok, 1u, cur_pos_, true, &logits, nullptr,
-                               &stats.l1_hits, &stats.cpu_cold_hits, err)) {
-                return false;
+        } else {
+            // Stage M5-S2/S3: Lossless Speculative Decoding loop (LOOK 5/4/3-gram + blk.40 Fast Partial-MTP + Adaptive Gear)
+            const uint32_t D = hp_gen.n_embd;
+            const uint32_t V = hp_gen.vocab_size;
+            const bool allow_look_mode = (effective_spec_mode_ == M5SpecMode::Look ||
+                                          effective_spec_mode_ == M5SpecMode::DmtpLook ||
+                                          effective_spec_mode_ == M5SpecMode::Auto);
+            const bool allow_mtp_mode = mtp_.initialized() &&
+                                         (effective_spec_mode_ == M5SpecMode::Mtp ||
+                                          effective_spec_mode_ == M5SpecMode::DmtpLook ||
+                                          effective_spec_mode_ == M5SpecMode::Auto);
+
+            look_drafter_.reset();
+            look_drafter_.observe_span(prompt_tokens.data(), cur_tokens_.size());
+            spec_ctl_.reset(cfg_.spec_max_k, cfg_.mtp_tau_stop, cfg_.mtp_draft_k);
+
+            const bool is_pure_greedy = (sampling.temperature <= 0.0f) &&
+                                        (sampling.penalty_last_n <= 0 ||
+                                         (sampling.penalty_repeat == 1.0f &&
+                                          sampling.penalty_freq == 0.0f &&
+                                          sampling.penalty_present == 0.0f));
+
+            // Preserve last hidden state h_{T-1} (already in d_last_h_ if synced during Prefill, else in d_cur_[0..D-1])
+            if (d_last_h_ && d_cur_ && !mtp_pf_synced_last_h) {
+                q_->memcpy(d_last_h_, d_cur_, (size_t) D * sizeof(float));
             }
-            ++cur_pos_;
-            cur_tokens_.push_back(next_tok);
+
+            auto commit_one_token = [&](int32_t tok, bool forced_think) -> bool {
+                if (forced_think) {
+                    in_think = false;
+                    stats.think_budget_triggered = true;
+                } else {
+                    if (eff_think_start >= 0 && tok == eff_think_start) {
+                        in_think = true;
+                        think_toks = 0u;
+                    } else if (eff_think_end >= 0 && tok == eff_think_end) {
+                        in_think = false;
+                    } else if (in_think) {
+                        ++think_toks;
+                    }
+                }
+                sampler.observe(tok);
+                look_drafter_.observe(tok);
+                ++stats.generated_tokens;
+                if (on_tok) on_tok(tok);
+                return is_eos(tok) || (stats.generated_tokens >= max_new_tokens);
+            };
+
+            // Sample first token t_0 from prefill logits
+            int32_t pending_tok = 0;
+            bool forced0 = false;
+            if (eff_max_think > 0u && eff_think_end >= 0 && in_think && think_toks >= eff_max_think) {
+                pending_tok = eff_think_end;
+                forced0 = true;
+            } else {
+                pending_tok = sampler.sample(logits.data());
+            }
+            bool finished = commit_one_token(pending_tok, forced0);
+
+            std::vector<int32_t> draft_toks;
+            std::vector<int32_t> verify_in;
+            std::vector<int32_t> verify_greedy_ids;
+            std::vector<float> verify_logits;
+            std::vector<float> mtp_embd_tmp(D);
+            std::vector<float> mtp_sync_embd;
+            draft_toks.reserve(kVerifyMaxW);
+            verify_in.reserve(kVerifyMaxW);
+            verify_greedy_ids.reserve(kVerifyMaxW);
+            mtp_sync_embd.reserve((size_t) kVerifyMaxW * D);
+
+            M5MtpEngine::ColdParallelFn mtp_cold_dispatch = [this](uint32_t n_cold, const std::function<void(int, int)>& fn) {
+                const int active_w = (std::min)(pool_.decode_ccd_threads(), (int) n_cold);
+                pool_.run_sync_n(active_w, fn);
+            };
+
+            M5CpuPool::ScopedSpinEpoch decode_spin_guard(pool_);
+            while (!finished && !stop_flag.load(std::memory_order_acquire) && cur_pos_ < cfg_.max_ctx) {
+                const uint32_t rem_gen = max_new_tokens - stats.generated_tokens;
+                const uint32_t rem_ctx = cfg_.max_ctx - cur_pos_;
+                const uint32_t k_max_here = (std::min)({
+                    spec_ctl_.max_k(),
+                    kVerifyMaxW - 1u,
+                    (rem_gen > 1u) ? (rem_gen - 1u) : 0u,
+                    (rem_ctx > 1u) ? (rem_ctx - 1u) : 0u
+                });
+
+                // Avoid drafting across imminent Thinking Budget Cap forced transition
+                const bool near_think_cap = (eff_max_think > 0u && eff_think_end >= 0 && in_think &&
+                                             (think_toks + k_max_here >= eff_max_think));
+
+                draft_toks.clear();
+                bool used_look = false;
+
+                if (k_max_here >= 1u && !near_think_cap) {
+                    if (allow_look_mode && spec_ctl_.allow_look()) {
+                        const uint32_t ord = look_drafter_.propose(k_max_here, draft_toks);
+                        if (ord > 0u && !draft_toks.empty()) {
+                            used_look = true;
+                        }
+                    }
+                    // Priority 2: Full-262K / Full-512 Hybrid blk.40 MTP-3 drafter (step 0 always kept, early-stop on conf_min)
+                    if (draft_toks.empty() && allow_mtp_mode && spec_ctl_.allow_mtp() && cur_pos_ >= 1u && d_last_h_) {
+                        const uint32_t mtp_k = (std::min)(k_max_here, spec_ctl_.mtp_target_k());
+                        const float* h_in = d_last_h_;
+                        int32_t tok_in = pending_tok;
+                        const uint32_t mtp_pos0 = cur_pos_ - 1u;
+                        for (uint32_t j = 0u; j < mtp_k; ++j) {
+                            lookup_token_embd_into(&tok_in, 1u, mtp_embd_tmp.data());
+                            int32_t dtok = 0;
+                            float qmax = 0.0f;
+                            if (!mtp_.step_t1(mtp_embd_tmp.data(), h_in, mtp_pos0 + j, true, dtok, qmax, mtp_cold_dispatch)) {
+                                break;
+                            }
+                            draft_toks.push_back(dtok);
+                            if (qmax < spec_ctl_.tau_stop()) break;
+                            h_in = mtp_.d_z_ptr();
+                            tok_in = dtok;
+                        }
+                    }
+                }
+
+                if (draft_toks.empty()) {
+                    // Fast Stage S1 T=1 Doorbell Graph fallback (0% worst-case degradation!)
+                    if (!forward_chunk(&pending_tok, 1u, cur_pos_, true, &logits, nullptr,
+                                       &stats.l1_hits, &stats.cpu_cold_hits, err)) {
+                        return false;
+                    }
+                    const uint32_t prev_pos = cur_pos_;
+                    cur_tokens_.push_back(pending_tok);
+                    ++cur_pos_;
+                    // Stage B3/B5: Keep blk.40 KV and d_last_h_ continuously synced asynchronously during T=1 steps
+                    if (allow_mtp_mode && d_last_h_ && d_cur_) {
+                        if (prev_pos >= 1u) {
+                            lookup_token_embd_into(&pending_tok, 1u, mtp_embd_tmp.data());
+                            mtp_.enqueue_kv_only_sync(mtp_embd_tmp.data(), d_last_h_, prev_pos - 1u, 1u);
+                        }
+                        q_->memcpy(d_last_h_, d_cur_, (size_t) D * sizeof(float));
+                    }
+                    if (stop_flag.load(std::memory_order_acquire)) break;
+                    bool forced = false;
+                    if (eff_max_think > 0u && eff_think_end >= 0 && in_think && think_toks >= eff_max_think) {
+                        pending_tok = eff_think_end;
+                        forced = true;
+                    } else {
+                        pending_tok = sampler.sample(logits.data());
+                    }
+                    finished = commit_one_token(pending_tok, forced);
+                    continue;
+                }
+
+                // Speculative Verify batch W = K + 1: [pending_tok, d_0, d_1, ..., d_{K-1}]
+                const uint32_t K = (uint32_t) draft_toks.size();
+                const uint32_t W = K + 1u;
+                verify_in.resize(W);
+                verify_in[0] = pending_tok;
+                for (uint32_t j = 0u; j < K; ++j) verify_in[j + 1u] = draft_toks[j];
+
+                const uint32_t verify_pos0 = cur_pos_;
+                bool used_verify_graph = false;
+                const auto t_vf0 = std::chrono::steady_clock::now();
+                if (is_pure_greedy) {
+                    if (!forward_verify_tokens_greedy(verify_in.data(), W, verify_pos0, verify_greedy_ids, err,
+                                                      &stats.l1_hits, &stats.cpu_cold_hits, &used_verify_graph)) {
+                        return false;
+                    }
+                } else {
+                    if (!forward_verify_tokens(verify_in.data(), W, verify_pos0, verify_logits, err,
+                                               &stats.l1_hits, &stats.cpu_cold_hits, &used_verify_graph)) {
+                        return false;
+                    }
+                }
+                const double vf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vf0).count();
+                if (used_verify_graph) {
+                    ++stats.verify_graph_rounds;
+                    stats.verify_graph_ms += vf_ms;
+                }
+
+                // Lossless sequential verification across draft positions 0..K-1
+                uint32_t n_acc = 0u;
+                int32_t next_pending = 0;
+                bool all_accepted = true;
+                for (uint32_t s = 0u; s < K; ++s) {
+                    if (eff_max_think > 0u && eff_think_end >= 0 && in_think && think_toks >= eff_max_think) {
+                        all_accepted = false;
+                        next_pending = eff_think_end;
+                        finished = commit_one_token(next_pending, true);
+                        break;
+                    }
+                    int32_t chosen = 0;
+                    bool ok_acc = false;
+                    if (is_pure_greedy) {
+                        chosen = verify_greedy_ids[s];
+                        ok_acc = (chosen == draft_toks[s]);
+                    } else {
+                        const float* ls = verify_logits.data() + (size_t) s * V;
+                        M5DraftProposal prop{};
+                        prop.token = draft_toks[s];
+                        prop.q_prob = 1.0f;  // Deterministic LOOK / greedy MTP -> exact one-hot lossless verification
+                        ok_acc = sampler.verify_draft_step(ls, prop, chosen);
+                    }
+                    if (ok_acc) {
+                        ++n_acc;
+                        finished = commit_one_token(chosen, false);
+                        if (finished) {
+                            all_accepted = false;
+                            next_pending = chosen;
+                            break;
+                        }
+                    } else {
+                        all_accepted = false;
+                        next_pending = chosen;
+                        finished = commit_one_token(chosen, false);
+                        break;
+                    }
+                }
+
+                spec_ctl_.record_round(used_look, K, n_acc);
+
+                uint32_t k_keep = 0u;
+                if (all_accepted && !finished) {
+                    // All K drafts accepted! Sample bonus token from verify position K, ZERO GDP rollback copy!
+                    k_keep = W;
+                    bool forced_b = false;
+                    if (eff_max_think > 0u && eff_think_end >= 0 && in_think && think_toks >= eff_max_think) {
+                        next_pending = eff_think_end;
+                        forced_b = true;
+                    } else if (is_pure_greedy) {
+                        next_pending = verify_greedy_ids[K];
+                    } else {
+                        const float* l_bonus = verify_logits.data() + (size_t) K * V;
+                        next_pending = sampler.sample(l_bonus);
+                    }
+                    finished = commit_one_token(next_pending, forced_b);
+                } else {
+                    // Partial acceptance: keep [verify_in[0..n_acc]] -> k_keep = n_acc + 1 < W (or == W if finished on last)
+                    k_keep = n_acc + 1u;
+                    if (k_keep < W) {
+                        (void) rollback_verify_state(k_keep - 1u, /*async=*/true);
+                    }
+                }
+
+                // Advance logical sequence position & token history to match committed GPU state
+                for (uint32_t j = 0u; j < k_keep; ++j) {
+                    cur_tokens_.push_back(verify_in[j]);
+                }
+                cur_pos_ = verify_pos0 + k_keep;
+
+                // Stage B3: Async in-order update of d_last_h_ and blk.40 KV-only sync (ZERO intermediate .wait()!)
+                if (allow_mtp_mode && d_last_h_ && d_cur_) {
+                    if (used_look && verify_pos0 >= 1u && !finished) {
+                        // LOOK skipped mtp_.step_t1 at (verify_pos0 - 1), so sync that boundary position first!
+                        lookup_token_embd_into(&verify_in[0], 1u, mtp_embd_tmp.data());
+                        mtp_.enqueue_kv_only_sync(mtp_embd_tmp.data(), d_last_h_, verify_pos0 - 1u, 1u);
+                    }
+                    q_->memcpy(d_last_h_, d_cur_ + (size_t) (k_keep - 1u) * D, (size_t) D * sizeof(float));
+                    if (k_keep >= 2u && !finished) {
+                        // Pair (h_verify[j], verify_in[j+1]) sits at MTP pos = verify_pos0 + j
+                        mtp_sync_embd.resize((size_t) (k_keep - 1u) * D);
+                        lookup_token_embd_into(verify_in.data() + 1u, k_keep - 1u, mtp_sync_embd.data());
+                        mtp_.enqueue_kv_only_sync(mtp_sync_embd.data(), d_cur_, verify_pos0, k_keep - 1u);
+                    }
+                }
+
+                pending_tok = next_pending;
+            }
+
+            stats.spec_rounds = spec_ctl_.rounds();
+            stats.spec_drafted = spec_ctl_.drafted();
+            stats.spec_accepted = spec_ctl_.accepted();
+            stats.spec_look_rounds = spec_ctl_.look_rounds();
+            stats.spec_look_accepted = spec_ctl_.look_accepted();
+            stats.spec_mtp_rounds = spec_ctl_.mtp_rounds();
+            stats.spec_mtp_accepted = spec_ctl_.mtp_accepted();
+            for (uint32_t p = 0u; p < 3u; ++p) {
+                stats.spec_mtp_pos_drafted[p] = spec_ctl_.mtp_pos_drafted(p);
+                stats.spec_mtp_pos_cond_trials[p] = spec_ctl_.mtp_pos_cond_trials(p);
+                stats.spec_mtp_pos_accepted[p] = spec_ctl_.mtp_pos_accepted(p);
+            }
+            stats.spec_geardown_steps = spec_ctl_.geardown_steps();
         }
+        stats.dyn_l1_swaps = dyn_l1_total_swaps_ - swaps_before;
+        stats.prefill_cold_staged_experts = prefill_cold_staged_experts_ - staged_before;
         stats.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
 
         if (cfg_.enable_turn_checkpoint && !stop_flag.load(std::memory_order_acquire) && cur_pos_ > 0u) {
@@ -2037,7 +3000,7 @@ private:
             }
         }
         if (n_dsa > 0u) {
-            if (!dsa_split_scratch_.alloc(*q_, 4u, (std::max)(hp.n_head, 32u), 16u, hp.head_dim)) {
+            if (!dsa_split_scratch_.alloc(*q_, kVerifyMaxW, (std::max)(hp.n_head, 32u), 16u, hp.head_dim)) {
                 err = "M5Engine: VRAM OOM allocating DSA Split-K scratch";
                 return false;
             }
@@ -2045,12 +3008,32 @@ private:
 
         const size_t s_elems = (size_t) hp.ssm_n_group * hp.ssm_d_state * hp.d_v();
         const size_t c_elems = (size_t) (hp.ssm_conv_k - 1u) * hp.gdp_qkv_channels();
+        gdp_layer_stride_elems_ = s_elems + c_elems;
+        gdp_all_state_elems_ = (size_t) n_gdp * gdp_layer_stride_elems_;
         gdp_state_ptrs_.resize(n_gdp, nullptr);
         gdp_conv_ptrs_.resize(n_gdp, nullptr);
-        for (uint32_t i = 0; i < n_gdp; ++i) {
-            gdp_state_ptrs_[i] = alloc_dev<float>(s_elems, err, "gdp_state");
-            gdp_conv_ptrs_[i]  = alloc_dev<float>(c_elems, err, "gdp_conv");
-            if (!gdp_state_ptrs_[i] || !gdp_conv_ptrs_[i]) return false;
+        if (n_gdp > 0u && gdp_all_state_elems_ > 0u) {
+            d_gdp_all_state_ = alloc_dev<float>(gdp_all_state_elems_, err, "d_gdp_all_state");
+            if (!d_gdp_all_state_) return false;
+            for (uint32_t i = 0; i < n_gdp; ++i) {
+                gdp_state_ptrs_[i] = d_gdp_all_state_ + (size_t) i * gdp_layer_stride_elems_;
+                gdp_conv_ptrs_[i]  = gdp_state_ptrs_[i] + s_elems;
+            }
+        }
+        // Stage M5-S2: Allocate 32-layer GDP+Conv rollback ring (5 x 30.19 MiB = 151 MiB) & multi-token verify logits
+        // only when speculative decoding is enabled (0 B overhead when --spec-mode off).
+        if (cfg_.spec_mode != M5SpecMode::Off) {
+            if (n_gdp > 0u && gdp_all_state_elems_ > 0u) {
+                d_verify_state_ring_ = alloc_dev<float>((size_t) (kVerifyMaxW - 1u) * gdp_all_state_elems_, err, "d_verify_state_ring");
+                if (!d_verify_state_ring_) return false;
+            }
+            d_verify_logits_ = alloc_dev<float>((size_t) kVerifyMaxW * hp.vocab_size, err, "d_verify_logits");
+            d_verify_argmax_part_ = alloc_dev<detail_m5_verify::VerifyArgmaxPart>((size_t) kVerifyMaxW * 64u, err, "d_verify_argmax_part");
+            d_l1_shared_ = alloc_dev<M5L1SharedGroup>((size_t) kVerifyMaxW * hp.n_expert_used, err, "d_l1_shared");
+            h_pin_verify_argmax_ = alloc_host_pinned<int32_t>(kVerifyMaxW, err, "h_pin_verify_argmax");
+            d_last_h_ = alloc_dev<float>(hp.n_embd, err, "d_last_h");
+            if (!d_verify_logits_ || !d_verify_argmax_part_ || !d_l1_shared_ || !h_pin_verify_argmax_ || !d_last_h_) return false;
+            h_verify_cold_out_.assign((size_t) kM5VerifyMaxTasks * hp.moe_latent_size, 0.0f);
         }
 
         // Reusable device scratch buffers sized for active_chunk_t_ (up to kMaxChunkT=256)
@@ -2145,13 +3128,40 @@ private:
         h_pin_l1_csr_tok_   = alloc_host_pinned<uint32_t>(max_tasks, err, "h_pin_l1_csr_tok");
         h_pin_l1_csr_task_  = alloc_host_pinned<uint32_t>(max_tasks, err, "h_pin_l1_csr_task");
         h_pin_l1_csr_w_     = alloc_host_pinned<float>(max_tasks, err, "h_pin_l1_csr_w");
-        h_pin_embd_         = alloc_host_pinned<float>(D, err, "h_pin_embd");
+        h_pin_embd_         = alloc_host_pinned<float>((size_t) kVerifyMaxW * D, err, "h_pin_embd");
         d_step_ctrl_        = alloc_dev<M5StepCtrl>(1u, err, "d_step_ctrl");
         h_pin_step_ctrl_    = alloc_host_pinned<M5StepCtrl>(1u, err, "h_pin_step_ctrl");
         if (!h_pin_route_ids_ || !h_pin_route_w_ || !h_pin_lat_in_ || !h_pin_lat_cold_ || !h_pin_l1_groups_ ||
             !h_pin_l1_xmx_tiles_ || !h_pin_l1_csr_tok_ || !h_pin_l1_csr_task_ || !h_pin_l1_csr_w_ ||
             !h_pin_embd_ || !d_step_ctrl_ || !h_pin_step_ctrl_) {
             return false;
+        }
+        // Stage M5-S1: 1-slot pinned staging buffer for Zero-Regraph dynamic L1 promotion (3.34 MiB host pinned)
+        if (cfg_.dynamic_l1 && l1_slot_stride_ > 0u) {
+            h_pin_dyn_stage_ = alloc_host_pinned<uint8_t>(l1_slot_stride_, err, "h_pin_dyn_stage");
+            if (!h_pin_dyn_stage_) return false;
+        }
+        // Stage M5-S4: 64 MiB Prefill Cold-Expert GPU XMX staging ring (up to 19 slots, auto-capped by VRAM headroom)
+        prefill_cold_stage_slots_ = 0u;
+        if (cfg_.prefill_cold_stage && xmx_enabled_ && l1_slot_stride_ > 0u) {
+            constexpr uint64_t kMaxStageBytes = 64ull * 1024ull * 1024ull;
+            uint32_t want_slots = (uint32_t) (kMaxStageBytes / l1_slot_stride_);
+            if (want_slots > 19u) want_slots = 19u;
+            const uint64_t free_now = query_vram_free_bytes();
+            const uint64_t min_keep = cfg_.wddm_reserve_mib * 1024ull * 1024ull + (128ull << 20);
+            if (free_now > 0u && free_now <= min_keep + (uint64_t) want_slots * l1_slot_stride_) {
+                want_slots = (free_now > min_keep) ? (uint32_t) ((free_now - min_keep) / l1_slot_stride_) : 0u;
+            }
+            if (want_slots >= 1u) {
+                d_prefill_cold_stage_ = alloc_dev<uint8_t>((size_t) want_slots * l1_slot_stride_, err, "d_prefill_cold_stage");
+                h_pin_prefill_cold_stage_ = alloc_host_pinned<uint8_t>((size_t) want_slots * l1_slot_stride_, err, "h_pin_prefill_cold_stage");
+                d_stage_tasks_ = alloc_dev<M5L1Task>(max_tasks, err, "d_stage_tasks");
+                h_pin_stage_tasks_ = alloc_host_pinned<M5L1Task>(max_tasks, err, "h_pin_stage_tasks");
+                if (!d_prefill_cold_stage_ || !h_pin_prefill_cold_stage_ || !d_stage_tasks_ || !h_pin_stage_tasks_) {
+                    return false;
+                }
+                prefill_cold_stage_slots_ = want_slots;
+            }
         }
         moe_layer_indices_.clear();
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
@@ -2165,6 +3175,11 @@ private:
             h_pin_sync_slots_ = alloc_host_pinned<M5DecodeSyncSlot>(n_moe, err, "h_pin_sync_slots");
             if (!d_layer_n_cold_ || !h_pin_sync_slots_) return false;
             std::memset(h_pin_sync_slots_, 0, (size_t) n_moe * sizeof(M5DecodeSyncSlot));
+            if (cfg_.spec_mode != M5SpecMode::Off) {
+                h_pin_verify_sync_slots_ = alloc_host_pinned<M5VerifySyncSlot>(n_moe, err, "h_pin_verify_sync_slots");
+                if (!h_pin_verify_sync_slots_) return false;
+                std::memset(h_pin_verify_sync_slots_, 0, (size_t) n_moe * sizeof(M5VerifySyncSlot));
+            }
         }
 
         // Pre-allocate fixed 64B-aligned host scratch (zero per-layer allocations during inference!)
@@ -2177,6 +3192,7 @@ private:
         h_worker_accum_flat_.assign((size_t) nw * worker_accum_stride_, 0.0f);
         h_worker_hid_flat_.assign((size_t) nw * worker_hid_stride_, 0.0f);
         h_shared_hid_.assign(((size_t) (std::max)(1u, moe_f_exp_) + 15u) & ~15u, 0.0f);
+        h_verify_cold_out_.assign((size_t) kM5VerifyMaxTasks * (size_t) (std::max)(1u, hp.moe_latent_size), 0.0f);
         // Pre-allocate CSR bucket scratch for expert_id grouping (T >= 2)
         h_exp_bucket_cnt_.assign(hp.n_expert, 0u);
         h_exp_bucket_off_.assign(hp.n_expert + 1u, 0u);
@@ -2226,7 +3242,8 @@ private:
         }
     }
 
-    void enqueue_attention_subblock(uint32_t il, uint32_t T, uint32_t pos0, bool use_sparse, bool graph_t1) {
+    void enqueue_attention_subblock(uint32_t il, uint32_t T, uint32_t pos0, bool use_sparse, bool graph_t1,
+                                    bool record_verify_ring = false) {
         const auto& hp = model_.hparams();
         const auto& dl = dev_layers_[il];
         const uint32_t D = hp.n_embd;
@@ -2239,16 +3256,23 @@ private:
             const uint32_t qkvg_dim = C + H * D_v;
             const uint32_t ab_dim = H + H * R;
 
+            const bool use_ring = record_verify_ring && (T >= 2u) && (T <= kVerifyMaxW) &&
+                                  (d_verify_state_ring_ != nullptr) && (dl.gdp_idx >= 0);
+            const size_t s_elems = (size_t) H * D_qk * D_v;
+            float* s_ring = use_ring ? (d_verify_state_ring_ + (size_t) dl.gdp_idx * gdp_layer_stride_elems_) : nullptr;
+            float* c_ring = use_ring ? (s_ring + s_elems) : nullptr;
+            const size_t r_stride = use_ring ? gdp_all_state_elems_ : 0u;
+
             if (dl.gdp_fused_qkvg) {
                 launch_m5_linear_t(dl.w_gdp_qkvg, d_cur_, d_qkv_, T, qkvg_dim, D, D, qkvg_dim, false);
-                launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C, qkvg_dim);
+                launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C, qkvg_dim, c_ring, r_stride);
             } else {
                 const uint32_t off_k = H * D_qk;
                 const uint32_t off_v = H * D_qk * (1u + R);
                 launch_m5_linear_t(dl.wq, d_cur_, d_qkv_, T, H * D_qk, D, D, C, false);
                 launch_m5_linear_t(dl.wk, d_cur_, d_qkv_ + off_k, T, H * D_qk * R, D, D, C, false);
                 launch_m5_linear_t(dl.wv, d_cur_, d_qkv_ + off_v, T, H * D_v * R, D, D, C, false);
-                launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C);
+                launch_m5_gdp_conv1d_silu(*q_, d_qkv_, gdp_conv_ptrs_[(size_t) dl.gdp_idx], dl.ssm_conv1d, d_mixed_, T, C, 0u, c_ring, r_stride);
             }
 
             if (dl.gdp_fused_ab) {
@@ -2256,14 +3280,14 @@ private:
                 launch_m5_gdp_decay_beta(*q_, d_gdp_ab_, dl.ssm_dt_b, dl.ssm_a, d_gdp_ab_ + H,
                                          d_gdp_g_, d_gdp_beta_, T, H, R, hp.ssm_decay_min, ab_dim, ab_dim);
                 launch_m5_gdp_3step_recurrence(*q_, d_mixed_, d_gdp_g_, d_gdp_beta_,
-                                               gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R);
+                                               gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R, s_ring, r_stride);
             } else {
                 launch_m5_linear_t(dl.ssm_alpha, d_cur_, d_gdp_alpha_, T, H, D, D, H, false);
                 launch_m5_linear_t(dl.ssm_beta, d_cur_, d_gdp_beta_, T, H * R, D, D, H * R, false);
                 launch_m5_gdp_decay_beta(*q_, d_gdp_alpha_, dl.ssm_dt_b, dl.ssm_a, d_gdp_beta_,
                                          d_gdp_g_, d_gdp_beta_, T, H, R, hp.ssm_decay_min);
                 launch_m5_gdp_3step_recurrence(*q_, d_mixed_, d_gdp_g_, d_gdp_beta_,
-                                               gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R);
+                                               gdp_state_ptrs_[(size_t) dl.gdp_idx], d_gdp_o_, T, H, D_qk, D_v, R, s_ring, r_stride);
             }
 
             if (dl.gdp_fused_qkvg) {
@@ -2302,7 +3326,13 @@ private:
             }
 
             if (graph_t1) {
-                launch_m5_dsa_store_kv_t1_pos(*q_, k_src, v_src, d_idx_k_, kv, &d_step_ctrl_->pos);
+                if (T == 1u) {
+                    launch_m5_dsa_store_kv_t1_pos(*q_, k_src, v_src, d_idx_k_, kv, &d_step_ctrl_->pos);
+                } else if (dl.dsa_fused_qkvk) {
+                    launch_m5_dsa_store_kv_multi_pos(*q_, k_src, v_src, d_idx_k_, kv, &d_step_ctrl_->pos, T, dsa_qkvk_dim, idx_d);
+                } else {
+                    launch_m5_dsa_store_kv_multi_pos(*q_, k_src, v_src, d_idx_k_, kv, &d_step_ctrl_->pos, T);
+                }
             } else if (dl.dsa_fused_qkvk) {
                 launch_m5_dsa_store_kv(*q_, k_src, v_src, d_idx_k_, kv, pos0, T, dsa_qkvk_dim, idx_d);
             } else {
@@ -2316,9 +3346,15 @@ private:
                 launch_m5_linear_t(dl.idx_proj, d_cur_, d_idx_w_,
                                    T, idx_h, D, D, idx_h, false);
                 if (graph_t1) {
-                    launch_m5_dsa_indexer_topk_t1_pos(*q_, d_idx_q_, d_idx_w_, kv, d_idx_scores_,
-                                                      d_idx_topk_, d_idx_cnt_, &d_step_ctrl_->pos,
-                                                      cfg_.max_ctx, idx_h, hp.indexer_top_k);
+                    if (T == 1u) {
+                        launch_m5_dsa_indexer_topk_t1_pos(*q_, d_idx_q_, d_idx_w_, kv, d_idx_scores_,
+                                                          d_idx_topk_, d_idx_cnt_, &d_step_ctrl_->pos,
+                                                          cfg_.max_ctx, idx_h, hp.indexer_top_k);
+                    } else {
+                        launch_m5_dsa_indexer_topk_multi_pos(*q_, d_idx_q_, d_idx_w_, kv, d_idx_scores_,
+                                                             d_idx_topk_, d_idx_cnt_, &d_step_ctrl_->pos,
+                                                             cfg_.max_ctx, T, idx_h, hp.indexer_top_k);
+                    }
                 } else {
                     launch_m5_dsa_indexer_topk(*q_, d_idx_q_, d_idx_w_, kv, d_idx_scores_,
                                                d_idx_topk_, d_idx_cnt_, pos0, T, idx_h, hp.indexer_top_k);
@@ -2326,10 +3362,18 @@ private:
             }
 
             if (graph_t1) {
-                launch_m5_dsa_attn_t1_pos(*q_, q_ptr, kv,
-                                          use_sparse ? d_idx_topk_ : nullptr,
-                                          use_sparse ? d_idx_cnt_ : nullptr,
-                                          d_gdp_o_, &d_step_ctrl_->pos, n_h, &dsa_split_scratch_);
+                if (T == 1u) {
+                    launch_m5_dsa_attn_t1_pos(*q_, q_ptr, kv,
+                                              use_sparse ? d_idx_topk_ : nullptr,
+                                              use_sparse ? d_idx_cnt_ : nullptr,
+                                              d_gdp_o_, &d_step_ctrl_->pos, n_h, &dsa_split_scratch_);
+                } else {
+                    launch_m5_dsa_attn_multi_pos(*q_, q_ptr, kv,
+                                                 use_sparse ? d_idx_topk_ : nullptr,
+                                                 use_sparse ? d_idx_cnt_ : nullptr,
+                                                 d_gdp_o_, &d_step_ctrl_->pos, T, n_h, hp.indexer_top_k,
+                                                 &dsa_split_scratch_, q_str);
+                }
             } else {
                 launch_m5_dsa_attn(*q_, q_ptr, kv,
                                    use_sparse ? d_idx_topk_ : nullptr,
@@ -2424,6 +3468,173 @@ private:
         launch_m5_linear_t(d_output_, d_cur_, d_logits_, 1u, hp.vocab_size, D, D, hp.vocab_size, false);
     }
 
+    void enqueue_output_head_multi(uint32_t T) {
+        const auto& hp = model_.hparams();
+        const uint32_t D = hp.n_embd;
+        launch_m5_hc_read_rmsnorm(*q_, d_streams_, d_hc_head_read_, d_output_norm_, d_cur_, T, D, hp.rms_eps);
+        launch_m5_linear_t(d_output_, d_cur_, d_verify_logits_, T, hp.vocab_size, D, D, hp.vocab_size, false);
+    }
+
+    void enqueue_verify_batch_argmax(uint32_t W) {
+        if (W == 0u || !d_verify_logits_ || !d_verify_argmax_part_ || !h_pin_verify_argmax_) return;
+        const uint32_t V = model_.hparams().vocab_size;
+        constexpr uint32_t kParts = 64u;
+        constexpr size_t wg1 = 256u;
+        q_->submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sm_val(sycl::range<1>(16u), h);
+            sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(16u), h);
+            h.parallel_for(sycl::nd_range<1>((size_t) W * kParts * wg1, wg1),
+                           detail_m5_verify::VerifyBatchArgmaxPartKernel{
+                               d_verify_logits_, W, V, kParts, d_verify_argmax_part_, sm_val, sm_id});
+        });
+        constexpr size_t wg2 = 64u;
+        q_->submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> sm_val(sycl::range<1>(4u), h);
+            sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(4u), h);
+            h.parallel_for(sycl::nd_range<1>((size_t) W * wg2, wg2),
+                           detail_m5_verify::VerifyBatchArgmaxFinalKernel{
+                               d_verify_argmax_part_, W, kParts, h_pin_verify_argmax_, sm_val, sm_id});
+        });
+    }
+
+    static std::string resolve_mtp_sidecar_path(const std::string& model_path, const std::string& mtp_arg) {
+        if (mtp_arg.empty() || mtp_arg == "off" || mtp_arg == "none" || mtp_arg == "0") return "";
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (mtp_arg != "auto") {
+            const fs::path p(reinterpret_cast<const char8_t*>(mtp_arg.c_str()));
+            return fs::exists(p, ec) ? mtp_arg : "";
+        }
+        const fs::path mp(reinterpret_cast<const char8_t*>(model_path.c_str()));
+        const fs::path dir = mp.parent_path();
+        if (dir.empty()) return "";
+        const fs::path exact = dir / "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
+        if (fs::exists(exact, ec) && fs::is_regular_file(exact, ec)) return exact.string();
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string fn = entry.path().filename().string();
+            if (fn.rfind("mtp-", 0) == 0 && fn.size() > 5u && fn.substr(fn.size() - 5u) == ".gguf") {
+                return entry.path().string();
+            }
+        }
+        return "";
+    }
+
+    inline const uint8_t* get_cold_expert_ptr(uint32_t il, uint32_t eid) const noexcept {
+        const uint32_t n_exp = model_.hparams().n_expert;
+        const size_t key = (size_t) il * n_exp + eid;
+        if (key < dyn_cold_ptr_override_.size() && dyn_cold_ptr_override_[key] != nullptr) {
+            return dyn_cold_ptr_override_[key];
+        }
+        if (key < cold_slot_table_.size()) {
+            const int32_t cslot = cold_slot_table_[key];
+            if (cslot >= 0 && h_cold_pool_.get() != nullptr) {
+                return h_cold_pool_.get() + (size_t) cslot * l1_slot_stride_;
+            }
+        }
+        return nullptr;
+    }
+
+    /// Stage M5-S1: Zero-Regraph dynamic L1 expert promotion.
+    /// Executes strictly OUTSIDE Command Graph replay (after q_->wait()), updating `d_l1_pool_[slot]` and 2 int32s in
+    /// `d_slot_table_` with ZERO pointer changes (0 Command Graph recaptures!) and protecting min_slots_per_moe_layer.
+    void promote_cold_candidates_dynamic_l1(const std::vector<M5ExpertSlotId>& cands) {
+        if (!cfg_.dynamic_l1 || cands.empty() || !d_l1_pool_ || !d_slot_table_ || !h_pin_dyn_stage_ || l1_slot_stride_ == 0u) {
+            return;
+        }
+        const auto& hp = model_.hparams();
+        const uint32_t n_exp = hp.n_expert;
+        const uint32_t d_lat = hp.moe_latent_size;
+        uint32_t swapped = 0u;
+
+        for (const auto& cand : cands) {
+            if (swapped >= cfg_.dynamic_l1_max_swaps) break;
+            if (cand.layer >= hp.n_layer || cand.expert >= n_exp) continue;
+            const size_t c_key = (size_t) cand.layer * n_exp + cand.expert;
+            if (plan_.slot_table[c_key] >= 0) continue;  // already in L1
+            if (dyn_cold_streak_[c_key] < cfg_.dynamic_l1_threshold) continue;
+            const uint8_t* cand_aos = get_cold_expert_ptr(cand.layer, cand.expert);
+            if (!cand_aos) continue;
+
+            // Prefer already-backed-up cold victims (0 D2H cost!) in the same layer to avoid synchronous D2H stalls.
+            int32_t best_slot = -1;
+            uint32_t best_hot = 0xFFFFFFFFu;
+            uint32_t best_score = 0xFFFFFFFFu;
+            for (size_t s = 0; s < plan_.l1_slot_owners.size(); ++s) {
+                const auto& own = plan_.l1_slot_owners[s];
+                if (own.layer != cand.layer) continue;
+                const size_t ok = (size_t) own.layer * n_exp + own.expert;
+                const uint32_t h = dyn_l1_hotness_[ok];
+                const bool needs_d2h = (cold_slot_table_[ok] < 0 && dyn_cold_ptr_override_[ok] == nullptr);
+                const uint32_t sc = h + (needs_d2h ? 8u : 0u);
+                if (sc < best_score) {
+                    best_score = sc;
+                    best_hot = h;
+                    best_slot = (int32_t) s;
+                    if (sc == 0u) break;
+                }
+            }
+            if (best_slot < 0) {
+                for (size_t s = 0; s < plan_.l1_slot_owners.size(); ++s) {
+                    const auto& own = plan_.l1_slot_owners[s];
+                    if (l1_layer_counts_[own.layer] <= cfg_.min_slots_per_moe_layer) continue;
+                    const size_t ok = (size_t) own.layer * n_exp + own.expert;
+                    const uint32_t h = dyn_l1_hotness_[ok];
+                    const bool needs_d2h = (cold_slot_table_[ok] < 0 && dyn_cold_ptr_override_[ok] == nullptr);
+                    const uint32_t sc = h + (needs_d2h ? 8u : 0u);
+                    if (sc < best_score) {
+                        best_score = sc;
+                        best_hot = h;
+                        best_slot = (int32_t) s;
+                        if (sc == 0u) break;
+                    }
+                }
+            }
+            if (best_slot < 0) continue;
+
+            const auto victim = plan_.l1_slot_owners[(size_t) best_slot];
+            const size_t v_key = (size_t) victim.layer * n_exp + victim.expert;
+            // Require candidate hotness strictly exceeds victim hotness + hysteresis margin to prevent thrashing
+            const uint32_t hyst = (cfg_.dynamic_l1_threshold <= 2u) ? 1u : 12u;
+            if (dyn_l1_hotness_[c_key] < best_hot + hyst) continue;
+
+            // 1. If victim originated in initial L1 (no Host AoS copy yet), save it ONCE via D2H + SoA->AoS unpack
+            if (cold_slot_table_[v_key] < 0 && dyn_cold_ptr_override_[v_key] == nullptr) {
+                if (dyn_cold_arena_.size() >= 512u) continue;  // Cap host backup RAM (~1.7 GiB max)
+                q_->memcpy(h_pin_dyn_stage_, d_l1_pool_ + (size_t) best_slot * l1_slot_stride_, l1_slot_stride_).wait();
+                auto blob = std::make_unique<uint8_t[]>(l1_slot_stride_);
+                m5_mxfp4_unpack_soa_to_aos(h_pin_dyn_stage_, blob.get(), moe_up_row_bytes_, moe_f_exp_, d_lat);
+                m5_mxfp4_unpack_soa_to_aos(h_pin_dyn_stage_ + l1_down_offset_, blob.get() + l1_down_offset_,
+                                           moe_down_row_bytes_, d_lat, moe_f_exp_);
+                dyn_cold_ptr_override_[v_key] = blob.get();
+                dyn_cold_arena_.push_back(std::move(blob));
+            }
+
+            // 2. Pack candidate AoS -> SoA into pinned buffer & upload to d_l1_pool_[best_slot]
+            m5_mxfp4_pack_aos_to_soa(cand_aos, moe_up_row_bytes_, h_pin_dyn_stage_, moe_f_exp_, d_lat);
+            m5_mxfp4_pack_aos_to_soa(cand_aos + l1_down_offset_, moe_down_row_bytes_,
+                                     h_pin_dyn_stage_ + l1_down_offset_, d_lat, moe_f_exp_);
+            q_->memcpy(d_l1_pool_ + (size_t) best_slot * l1_slot_stride_, h_pin_dyn_stage_, l1_slot_stride_);
+
+            // 3. Atomically swap host & device slot tables (2 int32 updates, 0 Graph recaptures!)
+            plan_.slot_table[v_key] = -1;
+            plan_.slot_table[c_key] = best_slot;
+            plan_.l1_slot_owners[(size_t) best_slot] = cand;
+            if (victim.layer != cand.layer) {
+                --l1_layer_counts_[victim.layer];
+                ++l1_layer_counts_[cand.layer];
+            }
+            const int32_t neg_one = -1;
+            q_->memcpy(d_slot_table_ + v_key, &neg_one, sizeof(int32_t));
+            q_->memcpy(d_slot_table_ + c_key, &best_slot, sizeof(int32_t)).wait();
+
+            dyn_cold_streak_[c_key] = 0u;
+            dyn_l1_hotness_[c_key] += 4u;  // hysteresis against immediate re-eviction
+            ++dyn_l1_total_swaps_;
+            ++swapped;
+        }
+    }
+
     void run_cpu_cold_t1(uint32_t il, const int32_t* cold_ids, const float* cold_w, uint32_t n_cold,
                          const float* lat_in, float* lat_cold_out) {
         if (n_cold == 0u) return;
@@ -2434,75 +3645,420 @@ private:
         const size_t up_rb = moe_up_row_bytes_;
         const size_t dn_rb = moe_down_row_bytes_;
         const float cscale = hp.relu_clamp;
-        const int32_t* cold_slots_layer = cold_slot_table_.data() + (size_t) il * n_exp;
-        const size_t c_stride = l1_slot_stride_;
         const size_t c_dn_off = l1_down_offset_;
         const size_t n_tot = (size_t) D_lat;
 
         if (n_cold <= 2u && pool_.size() > 1) {
             std::memset(lat_cold_out, 0, n_tot * sizeof(float));
-            // 16コア環境でのスレッド過剰割当とCCD間コヒーレンシ遅延を防ぐため1CCD(最大8コア)へ上限設定
-            const int nw = (std::min)(pool_.size(), 8);
+            // Stage M5-S1: Single-dispatch Fused Up + VecTanh(csrelu) + Down on 1-CCD physical cores (<= 8),
+            // synchronized via lightweight in-spin atomic phase barrier (0 OS wakeups, 0 scalar std::tanh calls!).
+            const int nw = pool_.decode_ccd_threads();
+            const uint8_t* up_ptrs[2] = {nullptr, nullptr};
+            const uint8_t* dn_ptrs[2] = {nullptr, nullptr};
+            float wts[2] = {0.0f, 0.0f};
+            uint32_t valid_n = 0u;
             for (uint32_t ci = 0; ci < n_cold; ++ci) {
                 const int32_t eid = cold_ids[ci];
-                const float wt = cold_w[ci];
-                const int32_t cslot = (eid >= 0 && (uint32_t) eid < n_exp) ? cold_slots_layer[eid] : -1;
-                if (cslot < 0) continue;
-                const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
-                const uint8_t* up_w = cbase;
-                const uint8_t* dn_w = cbase + c_dn_off;
-                float* shid = h_shared_hid_.data();
-                const bool acc = (ci > 0u);
-                pool_.launch_async_n(nw, [up_w, up_rb, lat_in, shid, D_lat, f_exp, cscale](int tid, int nt) {
-                    const uint32_t r0 = (uint32_t) ((uint64_t) tid * f_exp / (uint64_t) nt);
-                    const uint32_t r1 = (uint32_t) ((uint64_t) (tid + 1) * f_exp / (uint64_t) nt);
-                    archi_own::m5_cpu::m5_mxfp4_gemv_rows(up_w, up_rb, lat_in, shid, r0, r1, D_lat);
-                    for (uint32_t f = r0; f < r1; ++f) {
-                        shid[f] = archi_own::m5_cpu::m5_clamped_squared_relu(shid[f], cscale);
+                if (eid < 0 || (uint32_t) eid >= n_exp) continue;
+                const uint8_t* cbase = get_cold_expert_ptr(il, (uint32_t) eid);
+                if (!cbase) continue;
+                up_ptrs[valid_n] = cbase;
+                dn_ptrs[valid_n] = cbase + c_dn_off;
+                wts[valid_n] = cold_w[ci];
+                ++valid_n;
+            }
+            if (valid_n == 0u) return;
+
+            float* shid = h_shared_hid_.data();
+            std::atomic<uint32_t> bar_cnt{0u};
+            std::atomic<uint32_t> bar_sense{0u};
+            pool_.run_sync_n(nw, [this, &bar_cnt, &bar_sense, up_ptrs, dn_ptrs, wts, valid_n, up_rb, dn_rb,
+                                  lat_in, shid, lat_cold_out, D_lat, f_exp, cscale](int tid, int nt) {
+                uint32_t local_sense = 0u;
+                auto spin_barrier = [&]() noexcept {
+                    const uint32_t next_sense = local_sense ^ 1u;
+                    if (bar_cnt.fetch_add(1u, std::memory_order_acq_rel) + 1u == (uint32_t) nt) {
+                        bar_cnt.store(0u, std::memory_order_relaxed);
+                        bar_sense.store(next_sense, std::memory_order_release);
+                    } else {
+                        while (bar_sense.load(std::memory_order_acquire) != next_sense) {
+                            M5CpuPool::cpu_pause();
+                        }
                     }
-                });
-                pool_.wait();
-                pool_.launch_async_n(nw, [this, dn_w, dn_rb, shid, lat_cold_out, D_lat, f_exp, wt, acc](int tid, int nt) {
-                    const uint32_t d0 = (uint32_t) ((uint64_t) tid * D_lat / (uint64_t) nt);
-                    const uint32_t d1 = (uint32_t) ((uint64_t) (tid + 1) * D_lat / (uint64_t) nt);
-                    if (!acc) {
-                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, lat_cold_out, d0, d1, f_exp);
+                    local_sense = next_sense;
+                };
+
+                const uint32_t r0 = (uint32_t) ((uint64_t) tid * f_exp / (uint64_t) nt);
+                const uint32_t r1 = (uint32_t) ((uint64_t) (tid + 1) * f_exp / (uint64_t) nt);
+                const uint32_t d0 = (uint32_t) ((uint64_t) tid * D_lat / (uint64_t) nt);
+                const uint32_t d1 = (uint32_t) ((uint64_t) (tid + 1) * D_lat / (uint64_t) nt);
+                float* tmp = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
+
+                for (uint32_t ci = 0; ci < valid_n; ++ci) {
+                    archi_own::m5_cpu::m5_mxfp4_gemv_rows(up_ptrs[ci], up_rb, lat_in, shid, r0, r1, D_lat);
+                    archi_own::m5_cpu::m5_csrelu_vec(shid + r0, r1 - r0, cscale);
+                    spin_barrier();
+                    const float wt = wts[ci];
+                    if (ci == 0u) {
+                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_ptrs[ci], dn_rb, shid, lat_cold_out, d0, d1, f_exp);
                         for (uint32_t d = d0; d < d1; ++d) lat_cold_out[d] *= wt;
                     } else {
-                        float* tmp = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
-                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_w, dn_rb, shid, tmp, d0, d1, f_exp);
-                        for (uint32_t d = d0; d < d1; ++d) lat_cold_out[d] += wt * tmp[d];
+                        archi_own::m5_cpu::m5_mxfp4_gemv_rows(dn_ptrs[ci], dn_rb, shid, tmp, d0, d1, f_exp);
+                        for (uint32_t d = d0; d < d1; ++d) tmp[d] *= wt;
+                        m5_vec_add_f32(lat_cold_out + d0, tmp + d0, d1 - d0);
                     }
-                });
-                pool_.wait();
-            }
+                    if (ci + 1u < valid_n) spin_barrier();
+                }
+            });
         } else {
-            const int active_w = (std::min)(pool_.size(), (int) n_cold);
-            pool_.launch_async_n(active_w, [this, cold_slots_layer, c_stride, c_dn_off, cold_ids, cold_w, n_cold, n_exp, lat_in, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int nt) {
-                float* local_out = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
-                std::memset(local_out, 0, n_tot * sizeof(float));
+            const uint32_t nc = (std::min)(n_cold, kM5VerifyMaxTasks);
+            const int active_w = (std::min)(pool_.decode_ccd_threads(), (int) nc);
+            float* task_out_base = h_verify_cold_out_.data();
+            pool_.run_sync_n(active_w, [this, il, c_dn_off, cold_ids, cold_w, nc, n_exp, lat_in, task_out_base, D_lat, f_exp, up_rb, dn_rb, cscale](int tid, int nt) {
                 float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
-                for (uint32_t idx = (uint32_t) tid; idx < n_cold; idx += (uint32_t) nt) {
+                for (uint32_t idx = (uint32_t) tid; idx < nc; idx += (uint32_t) nt) {
                     const int32_t eid = cold_ids[idx];
-                    const int32_t cslot = (eid >= 0 && (uint32_t) eid < n_exp) ? cold_slots_layer[eid] : -1;
-                    if (cslot < 0) continue;
-                    const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
+                    float* dst = task_out_base + (size_t) idx * D_lat;
+                    if (eid < 0 || (uint32_t) eid >= n_exp) {
+                        std::memset(dst, 0, (size_t) D_lat * sizeof(float));
+                        continue;
+                    }
+                    const uint8_t* cbase = get_cold_expert_ptr(il, (uint32_t) eid);
+                    if (!cbase) {
+                        std::memset(dst, 0, (size_t) D_lat * sizeof(float));
+                        continue;
+                    }
                     archi_own::m5_cpu::m5_mxfp4_expert_ffn(
                         cbase, up_rb,
                         cbase + c_dn_off, dn_rb,
                         lat_in,
-                        hid, local_out,
-                        D_lat, f_exp, cold_w[idx], cscale, /*accumulate=*/true);
+                        hid, dst,
+                        D_lat, f_exp, cold_w[idx], cscale, /*accumulate=*/false);
                 }
             });
-            pool_.wait();
-            std::memcpy(lat_cold_out, h_worker_accum_flat_.data(), n_tot * sizeof(float));
-            for (int wi = 1; wi < active_w; ++wi) {
-                m5_vec_add_f32(lat_cold_out,
-                               h_worker_accum_flat_.data() + (size_t) wi * worker_accum_stride_,
-                               n_tot);
+            // Strict Top-K order accumulation -> 0-ULP bit-identical to run_cpu_cold_verify!
+            std::memset(lat_cold_out, 0, n_tot * sizeof(float));
+            for (uint32_t idx = 0u; idx < nc; ++idx) {
+                m5_vec_add_f32(lat_cold_out, task_out_base + (size_t) idx * D_lat, D_lat);
             }
         }
+    }
+
+    /// Stage B4: Expert-ID bucketed AVX-512 Batched Cold MoE with 0-ULP T=1-order reduction.
+    /// Groups up to W*top_k cold tasks by unique `expert_id` on stack (< 0.3 us, 0 heap allocs), evaluates
+    /// multi-token buckets via `m5_mxfp4_expert_ffn_batch` (1x MXFP4 decode in AVX-512 across all sharing tokens!),
+    /// writes each task independently to `h_verify_cold_out_`, then sums in exact original `(t, k)` Top-K order
+    /// to guarantee 0-ULP bit-identical floating-point accumulation vs T=1!
+    void run_cpu_cold_verify(uint32_t il, M5VerifySyncSlot& slot, uint32_t W) {
+        const auto& hp = model_.hparams();
+        const uint32_t D_lat = hp.moe_latent_size;
+        const uint32_t f_exp = moe_f_exp_;
+        const uint32_t n_exp = hp.n_expert;
+        const size_t up_rb = moe_up_row_bytes_;
+        const size_t dn_rb = moe_down_row_bytes_;
+        const size_t c_dn_off = l1_down_offset_;
+        const float cscale = hp.relu_clamp;
+        const uint32_t n_tot = W * D_lat;
+        const uint32_t nc = (std::min)((uint32_t) slot.n_cold, kM5VerifyMaxTasks);
+
+        std::memset(slot.lat_cold, 0, (size_t) n_tot * sizeof(float));
+        if (nc == 0u) return;
+
+        struct VerifyExpBucket {
+            int32_t eid;
+            uint8_t cnt;
+            uint8_t toks[kM5VerifyGraphMaxW];
+            uint8_t task_ids[kM5VerifyGraphMaxW];
+            float ws[kM5VerifyGraphMaxW];
+        };
+        VerifyExpBucket buckets[kM5VerifyMaxTasks];
+        uint32_t n_buckets = 0u;
+
+        for (uint32_t i = 0u; i < nc; ++i) {
+            const int32_t eid = slot.cold_ids[i];
+            const uint32_t tok = slot.cold_tok[i];
+            const float wt = slot.cold_w[i];
+            if (eid < 0 || (uint32_t) eid >= n_exp || tok >= W) continue;
+            uint32_t found = n_buckets;
+            for (uint32_t b = 0u; b < n_buckets; ++b) {
+                if (buckets[b].eid == eid) { found = b; break; }
+            }
+            if (found == n_buckets) {
+                buckets[n_buckets].eid = eid;
+                buckets[n_buckets].cnt = 1u;
+                buckets[n_buckets].toks[0] = (uint8_t) tok;
+                buckets[n_buckets].task_ids[0] = (uint8_t) i;
+                buckets[n_buckets].ws[0] = wt;
+                ++n_buckets;
+            } else if (buckets[found].cnt < kM5VerifyGraphMaxW) {
+                const uint8_t m = buckets[found].cnt++;
+                buckets[found].toks[m] = (uint8_t) tok;
+                buckets[found].task_ids[m] = (uint8_t) i;
+                buckets[found].ws[m] = wt;
+            }
+        }
+        if (n_buckets == 0u) return;
+
+        if (n_buckets == 1u && buckets[0].cnt == 1u) {
+            const uint32_t t = buckets[0].toks[0];
+            run_cpu_cold_t1(il, &buckets[0].eid, &buckets[0].ws[0], 1u,
+                            slot.lat_in + (size_t) t * D_lat,
+                            slot.lat_cold + (size_t) t * D_lat);
+            return;
+        }
+
+        const float* lat_in_base = slot.lat_in;
+        float* task_out_base = h_verify_cold_out_.data();
+
+        // Dispatch unique expert buckets across available CPU cores (1-CCD 8C preferred when n_buckets <= 8, up to 16C)
+        // with zero inter-thread barriers and batched 1x MXFP4 weight streaming via m5_mxfp4_expert_ffn_batch!
+        const int active_w = (std::max)(1, (std::min)(pool_.size(), (int) n_buckets));
+        pool_.run_sync_n(active_w, [this, il, c_dn_off, &buckets, n_buckets, lat_in_base, task_out_base, D_lat, f_exp, up_rb, dn_rb, cscale](int tid, int nt) {
+            float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
+            for (uint32_t bi = (uint32_t) tid; bi < n_buckets; bi += (uint32_t) nt) {
+                const auto& bk = buckets[bi];
+                const uint8_t* cbase = get_cold_expert_ptr(il, (uint32_t) bk.eid);
+                if (!cbase) {
+                    for (uint8_t m = 0u; m < bk.cnt; ++m) {
+                        std::memset(task_out_base + (size_t) bk.task_ids[m] * D_lat, 0, (size_t) D_lat * sizeof(float));
+                    }
+                    continue;
+                }
+                if (bk.cnt == 1u) {
+                    archi_own::m5_cpu::m5_mxfp4_expert_ffn(
+                        cbase, up_rb,
+                        cbase + c_dn_off, dn_rb,
+                        lat_in_base + (size_t) bk.toks[0] * D_lat,
+                        hid, task_out_base + (size_t) bk.task_ids[0] * D_lat,
+                        D_lat, f_exp, bk.ws[0], cscale, /*accumulate=*/false);
+                } else {
+                    const float* x_ptrs[kM5VerifyGraphMaxW];
+                    float* o_ptrs[kM5VerifyGraphMaxW];
+                    for (uint8_t m = 0u; m < bk.cnt; ++m) {
+                        x_ptrs[m] = lat_in_base + (size_t) bk.toks[m] * D_lat;
+                        o_ptrs[m] = task_out_base + (size_t) bk.task_ids[m] * D_lat;
+                    }
+                    archi_own::m5_cpu::m5_mxfp4_expert_ffn_batch(
+                        cbase, up_rb,
+                        cbase + c_dn_off, dn_rb,
+                        x_ptrs, bk.ws, o_ptrs, hid, bk.cnt,
+                        D_lat, f_exp, cscale, /*accumulate=*/false);
+                }
+            }
+        });
+        // Reduce task outputs into slot.lat_cold in exact original Top-K order (0-ULP identical to T=1!)
+        for (uint32_t i = 0u; i < nc; ++i) {
+            const int32_t eid = slot.cold_ids[i];
+            const uint32_t tok = slot.cold_tok[i];
+            if (eid < 0 || (uint32_t) eid >= n_exp || tok >= W) continue;
+            m5_vec_add_f32(slot.lat_cold + (size_t) tok * D_lat,
+                           task_out_base + (size_t) i * D_lat,
+                           D_lat);
+        }
+    }
+
+    /// Stage B4: Record Multi-Width (W in {2,3,4,5}) Doorbell Verify Executable SYCL Command Graph.
+    /// Shares the single W_MAX=5 scratch set (0 B extra scratch VRAM), records exact GDP+Conv rollback ring
+    /// snapshots, full CVec v4, and tail GPU BatchArgmaxKernel (20 B greedy D2H).
+    bool record_verify_graph(uint32_t W, uint32_t g_idx, bool use_sparse, bool cvec_on) {
+#if ARCHI_M5_HAS_SYCL_GRAPH
+        if (W < 2u || W > kM5VerifyGraphMaxW || !h_pin_verify_sync_slots_ || !d_verify_logits_) return false;
+        namespace sx = sycl::ext::oneapi::experimental;
+        const auto& hp = model_.hparams();
+        const uint32_t D = hp.n_embd;
+        const uint32_t D_lat = hp.moe_latent_size;
+        const uint32_t w_idx = W - 2u;
+        bool recording = false;
+        try {
+            q_->wait();
+            sx::command_graph<sx::graph_state::modifiable> graph(q_->get_context(), q_->get_device());
+            graph.begin_recording(*q_);
+            recording = true;
+
+            launch_m5_init_streams(*q_, d_embd_, d_streams_, W, D);
+            uint32_t moe_ord = 0u;
+            for (uint32_t il = 0u; il < hp.n_layer; ++il) {
+                const auto& dl = dev_layers_[il];
+                const bool is_moe = (dl.kind == M5BlockKind::GdpMoe || dl.kind == M5BlockKind::DsaMoe);
+                launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_attn_read, dl.attn_norm, d_cur_, W, D, hp.rms_eps);
+
+                uint32_t top_k_layer = 0u;
+                if (is_moe) {
+                    top_k_layer = hp.n_expert_used_arr[il];
+                    const int32_t* d_lslots = d_slot_table_ ? (d_slot_table_ + (size_t) il * hp.n_expert) : nullptr;
+                    launch_m5_hc_read_rmsnorm(*q_, d_streams_, dl.hc_moe_read, dl.ffn_pre_exp_norm, d_shortcut_, W, D, hp.rms_eps);
+                    launch_m5_linear_t(dl.ffn_gate_inp, d_shortcut_, d_router_log_, W, hp.n_expert, D, D, hp.n_expert, false);
+                    launch_m5_linear_t(dl.ffn_latent_down, d_shortcut_, d_lat_in_, W, D_lat, D, D, D_lat, false);
+                    launch_m5_router_topk_doorbell_multi(
+                        *q_, d_router_log_, dl.ffn_exp_probs_b, d_lslots,
+                        d_lat_in_, d_l1_tasks_, d_l1_shared_,
+                        &h_pin_verify_sync_slots_[moe_ord], &d_layer_n_cold_[moe_ord], &d_step_ctrl_->seq,
+                        W, hp.n_expert, top_k_layer, D_lat,
+                        hp.router_bias_on_logits, hp.expert_weights_norm, hp.expert_weights_scale);
+                }
+
+                enqueue_attention_subblock(il, W, 0u, use_sparse, /*graph_t1=*/true, /*record_verify_ring=*/true);
+                if (cvec_on && cvec_.apply_target == kCvecTargetBranchWrites &&
+                    cvec_.mixer_active(il, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f)) {
+                    launch_m5_cvec_apply_branch_ptr(*q_, d_attn_out_, il, W, D, cvec_, /*is_ffn=*/false,
+                                                    &d_step_ctrl_->cvec_s1);
+                }
+                launch_m5_hc_write(*q_, d_streams_, dl.hc_attn_mix, dl.hc_attn_write, d_attn_out_, W, D);
+
+                if (dl.kind == M5BlockKind::GdpDense) {
+                    enqueue_dense_ffn(il, W, cvec_on, /*graph_t1=*/true);
+                } else if (is_moe) {
+                    if (d_l1_pool_ && d_l1_shared_) {
+                        // SharedFFN + Unique-L1-Slot Shared Multi-Token MXFP4 (loads each L1 expert ONCE across W tokens!)
+                        enqueue_moe_shared_and_l1(il, W, top_k_layer, /*dispatch_l1=*/false, /*graph_mode=*/true);
+                        launch_m5_l1_experts_shared_verify(*q_, d_l1_pool_, l1_slot_stride_,
+                                                           l1_down_offset_, d_l1_tasks_, d_l1_shared_,
+                                                           W, top_k_layer, d_lat_in_, d_l1_hid_, d_l1_tout_,
+                                                           d_lat_out_, D_lat, moe_f_exp_, hp.relu_clamp);
+                    } else {
+                        enqueue_moe_shared_and_l1(il, W, top_k_layer, /*dispatch_l1=*/true, /*graph_mode=*/true);
+                    }
+                    launch_m5_wait_and_add_cold_multi(*q_, &h_pin_verify_sync_slots_[moe_ord], &d_layer_n_cold_[moe_ord],
+                                                      &d_step_ctrl_->seq, d_lat_out_, W, D_lat);
+                    enqueue_moe_routed_tail(il, W, cvec_on, /*graph_t1=*/true);
+                    ++moe_ord;
+                }
+
+                if (cvec_on && cvec_.apply_target == kCvecTargetBlockEnd &&
+                    cvec_.layer_active(il, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f)) {
+                    launch_m5_cvec_apply_ptr(*q_, d_streams_, il, W, hp.n_stream, D, cvec_,
+                                             &d_step_ctrl_->cvec_s1);
+                }
+            }
+            enqueue_output_head_multi(W);
+            enqueue_verify_batch_argmax(W);
+
+            graph.end_recording(*q_);
+            recording = false;
+            verify_graphs_[w_idx][g_idx].emplace(graph.finalize());
+            return true;
+        } catch (...) {
+            if (recording) {
+                try {
+                    sx::command_graph<sx::graph_state::modifiable> dummy(q_->get_context(), q_->get_device());
+                    dummy.end_recording(*q_);
+                } catch (...) {}
+            }
+            verify_graphs_[w_idx][g_idx].reset();
+            return false;
+        }
+#else
+        (void) W; (void) g_idx; (void) use_sparse; (void) cvec_on;
+        return false;
+#endif
+    }
+
+    bool try_forward_verify_graph(const int32_t* tokens, uint32_t W, uint32_t pos0,
+                                  bool greedy_only,
+                                  std::vector<int32_t>* out_greedy_ids,
+                                  std::vector<float>* out_logits_all,
+                                  uint64_t* out_l1_hits, uint64_t* out_cold_hits,
+                                  bool& out_fatal_err, std::string& err) {
+        out_fatal_err = false;
+#if ARCHI_M5_HAS_SYCL_GRAPH
+        if (W < 2u || W > kM5VerifyGraphMaxW || !h_pin_verify_sync_slots_) return false;
+        const auto& hp = model_.hparams();
+        const uint32_t D = hp.n_embd;
+        const bool use_sparse = (pos0 + W > hp.indexer_top_k);
+        const bool cvec_on = req_cvec_on_ && cvec_.loaded &&
+                             (req_cvec_scale1_ != 0.0f || req_cvec_scale2_ != 0.0f ||
+                              req_cvec_scale3_ != 0.0f || req_cvec_scale4_ != 0.0f ||
+                              req_cvec_scale5_ != 0.0f || req_cvec_scale6_ != 0.0f);
+        const uint32_t w_idx = W - 2u;
+        const uint32_t g_idx = (use_sparse ? 2u : 0u) | (cvec_on ? 1u : 0u);
+        if (!verify_graphs_[w_idx][g_idx].has_value()) {
+            if (!record_verify_graph(W, g_idx, use_sparse, cvec_on)) {
+                return false;
+            }
+        }
+
+        lookup_token_embd_into(tokens, W, h_pin_embd_);
+        ++decode_step_seq_;
+        const uint32_t seq = decode_step_seq_;
+        *h_pin_step_ctrl_ = M5StepCtrl{pos0, seq, req_cvec_scale1_, req_cvec_scale2_, req_cvec_scale3_,
+                                       req_cvec_scale4_, req_cvec_scale5_, req_cvec_scale6_};
+
+        q_->memcpy(d_embd_, h_pin_embd_, (size_t) W * D * sizeof(float));
+        q_->memcpy(d_step_ctrl_, h_pin_step_ctrl_, sizeof(M5StepCtrl));
+        q_->ext_oneapi_graph(*verify_graphs_[w_idx][g_idx]);
+
+        const uint32_t n_moe = (uint32_t) moe_layer_indices_.size();
+        const bool record_freq = !cfg_.dump_expert_freq_path.empty();
+        const uint32_t n_exp = hp.n_expert;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+
+        {
+            M5CpuPool::ScopedSpinEpoch spin_guard(pool_);
+            for (uint32_t moe_ord = 0u; moe_ord < n_moe; ++moe_ord) {
+                const uint32_t il = moe_layer_indices_[moe_ord];
+                const uint32_t top_k_layer = hp.n_expert_used_arr[il];
+                const uint32_t tot_k = W * top_k_layer;
+                auto& slot = h_pin_verify_sync_slots_[moe_ord];
+
+                uint32_t spin = 0u;
+                while (true) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    const uint32_t rseq = *reinterpret_cast<const volatile uint32_t*>(&slot.route_seq);
+                    if (rseq >= seq) break;
+                    if ((++spin & 4095u) == 0u && std::chrono::steady_clock::now() >= deadline) {
+                        try { q_->wait(); } catch (...) {}
+                        err = "M5Engine: GPU->CPU doorbell timeout during Verify Graph (W=" +
+                              std::to_string(W) + ") at layer " + std::to_string(il);
+                        out_fatal_err = true;
+                        return false;
+                    }
+#if defined(_M_X64) || defined(__x86_64__)
+                    _mm_pause();
+#else
+                    std::this_thread::yield();
+#endif
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint32_t nc = *reinterpret_cast<const volatile uint32_t*>(&slot.n_cold);
+
+                if (record_freq) {
+                    const uint32_t lim = (std::min)(tot_k, kM5VerifyMaxTasks);
+                    for (uint32_t k = 0u; k < lim; ++k) {
+                        const int32_t eid = slot.all_ids[k];
+                        if (eid >= 0 && (uint32_t) eid < n_exp) {
+                            ++expert_freq_[(size_t) il * n_exp + (uint32_t) eid];
+                            ++total_expert_selections_;
+                        }
+                    }
+                }
+                if (out_l1_hits) *out_l1_hits += (tot_k > nc) ? (tot_k - nc) : 0u;
+                if (out_cold_hits) *out_cold_hits += nc;
+
+                if (nc > 0u) {
+                    run_cpu_cold_verify(il, slot, W);
+                    std::atomic_thread_fence(std::memory_order_release);
+                    *reinterpret_cast<volatile uint32_t*>(&slot.done_seq) = seq;
+                    std::atomic_thread_fence(std::memory_order_release);
+                }
+            }
+        }
+
+        if (greedy_only && out_greedy_ids != nullptr && h_pin_verify_argmax_ != nullptr) {
+            q_->wait();
+            out_greedy_ids->assign(h_pin_verify_argmax_, h_pin_verify_argmax_ + W);
+        } else if (out_logits_all != nullptr) {
+            out_logits_all->resize((size_t) W * hp.vocab_size);
+            q_->memcpy(out_logits_all->data(), d_verify_logits_, (size_t) W * hp.vocab_size * sizeof(float)).wait();
+        } else {
+            q_->wait();
+        }
+        return true;
+#else
+        (void) tokens; (void) W; (void) pos0; (void) greedy_only;
+        (void) out_greedy_ids; (void) out_logits_all;
+        (void) out_l1_hits; (void) out_cold_hits; (void) err;
+        return false;
+#endif
     }
 
     bool record_decode_graph(uint32_t g_idx, bool use_sparse, bool cvec_on) {
@@ -2619,57 +4175,78 @@ private:
 
         const uint32_t n_moe = (uint32_t) moe_layer_indices_.size();
         const bool record_freq = !cfg_.dump_expert_freq_path.empty();
+        const bool track_dyn_l1 = cfg_.dynamic_l1 && (d_l1_pool_ != nullptr) && (d_slot_table_ != nullptr);
         const uint32_t n_exp = hp.n_expert;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        std::vector<M5ExpertSlotId> dyn_cands;
+        if (track_dyn_l1) dyn_cands.reserve(32u);
 
-        for (uint32_t moe_ord = 0u; moe_ord < n_moe; ++moe_ord) {
-            const uint32_t il = moe_layer_indices_[moe_ord];
-            const uint32_t top_k_layer = hp.n_expert_used_arr[il];
-            auto& slot = h_pin_sync_slots_[moe_ord];
+        {
+            M5CpuPool::ScopedSpinEpoch spin_guard(pool_);
+            for (uint32_t moe_ord = 0u; moe_ord < n_moe; ++moe_ord) {
+                const uint32_t il = moe_layer_indices_[moe_ord];
+                const uint32_t top_k_layer = hp.n_expert_used_arr[il];
+                auto& slot = h_pin_sync_slots_[moe_ord];
 
-            uint32_t spin = 0u;
-            while (true) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                const uint32_t rseq = *reinterpret_cast<const volatile uint32_t*>(&slot.route_seq);
-                if (rseq >= seq) break;
-                if ((++spin & 4095u) == 0u && std::chrono::steady_clock::now() >= deadline) {
-                    try { q_->wait(); } catch (...) {}
-                    err = "M5Engine: GPU->CPU doorbell timeout during Command Graph decode at layer " +
-                          std::to_string(il);
-                    out_fatal_err = true;
-                    return false;
-                }
+                uint32_t spin = 0u;
+                while (true) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    const uint32_t rseq = *reinterpret_cast<const volatile uint32_t*>(&slot.route_seq);
+                    if (rseq >= seq) break;
+                    if ((++spin & 4095u) == 0u && std::chrono::steady_clock::now() >= deadline) {
+                        try { q_->wait(); } catch (...) {}
+                        err = "M5Engine: GPU->CPU doorbell timeout during Command Graph decode at layer " +
+                              std::to_string(il);
+                        out_fatal_err = true;
+                        return false;
+                    }
 #if defined(_M_X64) || defined(__x86_64__)
-                _mm_pause();
+                    _mm_pause();
 #else
-                std::this_thread::yield();
+                    std::this_thread::yield();
 #endif
-            }
-            std::atomic_thread_fence(std::memory_order_acquire);
-            const uint32_t nc = *reinterpret_cast<const volatile uint32_t*>(&slot.n_cold);
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint32_t nc = *reinterpret_cast<const volatile uint32_t*>(&slot.n_cold);
 
-            if (record_freq) {
-                for (uint32_t k = 0; k < top_k_layer; ++k) {
-                    const int32_t eid = slot.all_ids[k];
-                    if (eid >= 0 && (uint32_t) eid < n_exp) {
-                        ++expert_freq_[(size_t) il * n_exp + (uint32_t) eid];
-                        ++total_expert_selections_;
+                if (record_freq || track_dyn_l1) {
+                    for (uint32_t k = 0; k < top_k_layer; ++k) {
+                        const int32_t eid = slot.all_ids[k];
+                        if (eid >= 0 && (uint32_t) eid < n_exp) {
+                            const size_t key = (size_t) il * n_exp + (uint32_t) eid;
+                            if (record_freq) {
+                                ++expert_freq_[key];
+                                ++total_expert_selections_;
+                            }
+                            if (track_dyn_l1) {
+                                ++dyn_l1_hotness_[key];
+                                if (plan_.slot_table[key] < 0) {
+                                    ++dyn_cold_streak_[key];
+                                    if (dyn_cold_streak_[key] >= cfg_.dynamic_l1_threshold) {
+                                        dyn_cands.push_back(M5ExpertSlotId{il, (uint32_t) eid});
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            }
-            if (out_l1_hits) *out_l1_hits += (top_k_layer > nc) ? (top_k_layer - nc) : 0u;
-            if (out_cold_hits) *out_cold_hits += nc;
+                if (out_l1_hits) *out_l1_hits += (top_k_layer > nc) ? (top_k_layer - nc) : 0u;
+                if (out_cold_hits) *out_cold_hits += nc;
 
-            if (nc > 0u) {
-                run_cpu_cold_t1(il, slot.cold_ids, slot.cold_w, nc, slot.lat_in, slot.lat_cold);
-                std::atomic_thread_fence(std::memory_order_release);
-                *reinterpret_cast<volatile uint32_t*>(&slot.done_seq) = seq;
-                std::atomic_thread_fence(std::memory_order_release);
+                if (nc > 0u) {
+                    run_cpu_cold_t1(il, slot.cold_ids, slot.cold_w, nc, slot.lat_in, slot.lat_cold);
+                    std::atomic_thread_fence(std::memory_order_release);
+                    *reinterpret_cast<volatile uint32_t*>(&slot.done_seq) = seq;
+                    std::atomic_thread_fence(std::memory_order_release);
+                }
             }
         }
 
         out_logits_last->resize(hp.vocab_size);
         q_->memcpy(out_logits_last->data(), d_logits_, (size_t) hp.vocab_size * sizeof(float)).wait();
+        if (track_dyn_l1 && !dyn_cands.empty()) {
+            promote_cold_candidates_dynamic_l1(dyn_cands);
+        }
         return true;
 #else
         (void) token; (void) pos0; (void) out_logits_last;
@@ -2680,8 +4257,9 @@ private:
 
     bool forward_chunk(const int32_t* tokens, uint32_t T, uint32_t pos0, bool compute_logits,
                        std::vector<float>* out_logits_last, M5TapSink* tap_sink,
-                       uint64_t* out_l1_hits, uint64_t* out_cold_hits, std::string& err) {
-        if (T == 1u && compute_logits && out_logits_last != nullptr && tap_sink == nullptr &&
+                       uint64_t* out_l1_hits, uint64_t* out_cold_hits, std::string& err,
+                       bool verify_multi_logits = false) {
+        if (T == 1u && !verify_multi_logits && compute_logits && out_logits_last != nullptr && tap_sink == nullptr &&
             !cfg_.profile_stages && cfg_.use_graph && graph_ok_ && doorbell_ok_) {
             bool fatal_err = false;
             if (try_forward_decode_t1_graph(tokens[0], pos0, out_logits_last,
@@ -2696,6 +4274,10 @@ private:
         const uint32_t D_lat = hp.moe_latent_size;
         const bool prof = cfg_.profile_stages;
         const bool is_dc = (T == 1u);
+        const bool track_dyn_l1 = cfg_.dynamic_l1 && (T == 1u || verify_multi_logits) && (d_l1_pool_ != nullptr) && (d_slot_table_ != nullptr);
+        std::vector<M5ExpertSlotId> dyn_cands;
+        if (track_dyn_l1) dyn_cands.reserve(32u);
+        M5CpuPool::ScopedSpinEpoch spin_guard(pool_);
         auto sync_now_ms = [&]() -> double {
             q_->wait();
             return std::chrono::duration<double, std::milli>(
@@ -2755,7 +4337,7 @@ private:
 
             // 2c. GPU Attention (GDP 3-Householder OR DSA NoPE) — runs in parallel with CPU cold experts!
             const bool use_sparse = (pos0 + T > hp.indexer_top_k);
-            enqueue_attention_subblock(il, T, pos0, use_sparse, /*graph_t1=*/false);
+            enqueue_attention_subblock(il, T, pos0, use_sparse, /*graph_t1=*/false, /*record_verify_ring=*/verify_multi_logits);
 
             // 2d. Optional branch_writes Mixer projection + Write Attention update into 3-stream Wide Residual
             if (req_cvec_on_ && cvec_.apply_target == kCvecTargetBranchWrites &&
@@ -2785,11 +4367,13 @@ private:
                     t_st = now;
                 }
             } else if (is_moe) {
-                const bool use_grouped_prefill = (T >= 16u);
-                enqueue_moe_shared_and_l1(il, T, top_k_layer, /*dispatch_l1=*/!use_grouped_prefill, /*graph_mode=*/false);
+                // Stage M5-S2: Group L1 experts for ALL T >= 2 (verify W=2..6 AND prefill T>=16) so duplicate
+                // expert selections across draft tokens share a single MXFP4 weight read from VRAM!
+                const bool use_grouped_l1 = (T >= 2u);
+                enqueue_moe_shared_and_l1(il, T, top_k_layer, /*dispatch_l1=*/!use_grouped_l1, /*graph_mode=*/false);
                 if (prof) {
                     const double now = sync_now_ms();
-                    (is_dc ? (use_grouped_prefill ? stage_prof_.dc_shared_ms : stage_prof_.dc_l1_ms)
+                    (is_dc ? (use_grouped_l1 ? stage_prof_.dc_shared_ms : stage_prof_.dc_l1_ms)
                            : stage_prof_.pf_shared_ms) += (now - t_st);
                     t_st = now;
                 }
@@ -2809,14 +4393,24 @@ private:
                             const int32_t eid = h_pin_route_ids_[(size_t) t * top_k_layer + k];
                             if (eid < 0 || (uint32_t) eid >= n_exp) continue;
                             ++h_exp_bucket_cnt_[(uint32_t) eid];
+                            const size_t key = (size_t) il * n_exp + (uint32_t) eid;
                             if (record_freq) {
-                                ++expert_freq_[(size_t) il * n_exp + (uint32_t) eid];
+                                ++expert_freq_[key];
                                 ++total_expert_selections_;
+                            }
+                            if (track_dyn_l1) {
+                                ++dyn_l1_hotness_[key];
                             }
                             if (lslots[eid] >= 0) {
                                 if (out_l1_hits) ++(*out_l1_hits);
                             } else {
                                 if (out_cold_hits) ++(*out_cold_hits);
+                                if (track_dyn_l1) {
+                                    ++dyn_cold_streak_[key];
+                                    if (dyn_cold_streak_[key] >= cfg_.dynamic_l1_threshold) {
+                                        dyn_cands.push_back(M5ExpertSlotId{il, (uint32_t) eid});
+                                    }
+                                }
                             }
                         }
                     }
@@ -2839,9 +4433,10 @@ private:
                         }
                     }
 
-                    // For Prefill (T >= 16), partition L1 buckets into Xe2 XMX tiles (8..32 tokens) + tail M5L1Group (1..7)
-                    if (use_grouped_prefill) {
-                        const bool use_l1_xmx = xmx_enabled_ && ((D_lat & 31u) == 0u) && ((moe_f_exp_ & 31u) == 0u);
+                    bool csr_uploaded = false;
+                    // Grouped L1 dispatch for T >= 2 (small-batch Verify W=2..6 shares expert reads in FP32; Prefill T>=16 uses XMX tiles)
+                    if (use_grouped_l1) {
+                        const bool use_l1_xmx = (T >= 16u) && xmx_enabled_ && ((D_lat & 31u) == 0u) && ((moe_f_exp_ & 31u) == 0u);
                         uint32_t n_xmx_tiles = 0u;
                         uint32_t n_groups = 0u;
                         if (d_l1_pool_) {
@@ -2879,6 +4474,7 @@ private:
                             q_->memcpy(d_l1_csr_tok_, h_pin_l1_csr_tok_, (size_t) running * sizeof(uint32_t));
                             q_->memcpy(d_l1_csr_task_, h_pin_l1_csr_task_, (size_t) running * sizeof(uint32_t));
                             q_->memcpy(d_l1_csr_w_, h_pin_l1_csr_w_, (size_t) running * sizeof(float));
+                            csr_uploaded = true;
                         }
                         if (n_groups > 0u) {
                             q_->memcpy(d_l1_groups_, h_pin_l1_groups_, (size_t) n_groups * sizeof(M5L1Group));
@@ -2907,59 +4503,175 @@ private:
                         }
                     }
 
-                    // Collect active Cold expert buckets and execute via batched AVX-512/AVX2 FFN (1 weight stream/expert!)
+                    // Stage M5-S4: For Prefill (T >= 64), partition Cold experts into frequent (count >= 8 -> GPU 64 MiB
+                    // XMX staging ring) and sparse tail (count < 8 -> Stage S1 fast CPU AVX-512/AVX2 pool).
+                    const bool allow_cold_gpu_stage =
+                        cfg_.prefill_cold_stage && (T >= 64u) && xmx_enabled_ &&
+                        (d_prefill_cold_stage_ != nullptr) && (prefill_cold_stage_slots_ > 0u) &&
+                        ((D_lat & 31u) == 0u) && ((moe_f_exp_ & 31u) == 0u);
                     h_cold_bucket_eids_.clear();
+                    std::vector<uint32_t> gpu_stage_eids;
+                    if (allow_cold_gpu_stage) gpu_stage_eids.reserve(64u);
                     for (uint32_t e = 0; e < n_exp; ++e) {
                         if (lslots[e] < 0 && h_exp_bucket_cnt_[e] > 0u) {
-                            h_cold_bucket_eids_.push_back(e);
+                            if (allow_cold_gpu_stage && h_exp_bucket_cnt_[e] >= cfg_.prefill_cold_stage_min_toks &&
+                                get_cold_expert_ptr(il, e) != nullptr) {
+                                gpu_stage_eids.push_back(e);
+                            } else {
+                                h_cold_bucket_eids_.push_back(e);
+                            }
                         }
                     }
+
+                    // Execute Stage M5-S4 GPU-staged Cold experts in waves of `prefill_cold_stage_slots_` (<= 19)
+                    if (!gpu_stage_eids.empty()) {
+                        if (!csr_uploaded && running > 0u) {
+                            std::memcpy(h_pin_l1_csr_tok_, h_exp_bucket_tok_.data(), (size_t) running * sizeof(uint32_t));
+                            std::memcpy(h_pin_l1_csr_task_, h_exp_bucket_task_.data(), (size_t) running * sizeof(uint32_t));
+                            std::memcpy(h_pin_l1_csr_w_, h_exp_bucket_w_.data(), (size_t) running * sizeof(float));
+                            q_->memcpy(d_l1_csr_tok_, h_pin_l1_csr_tok_, (size_t) running * sizeof(uint32_t));
+                            q_->memcpy(d_l1_csr_task_, h_pin_l1_csr_task_, (size_t) running * sizeof(uint32_t));
+                            q_->memcpy(d_l1_csr_w_, h_pin_l1_csr_w_, (size_t) running * sizeof(float));
+                            csr_uploaded = true;
+                        }
+                        const size_t n_tasks_layer = (size_t) T * top_k_layer;
+                        for (size_t w0 = 0; w0 < gpu_stage_eids.size(); w0 += prefill_cold_stage_slots_) {
+                            const uint32_t wave_n = (uint32_t) (std::min)((size_t) prefill_cold_stage_slots_,
+                                                                          gpu_stage_eids.size() - w0);
+                            // Wait before overwriting pinned staging buffer if previous wave is still transferring
+                            if (w0 > 0u) q_->wait();
+
+                            // Parallel AoS -> SoA pack into pinned staging buffer (overlaps with L1 GPU work on w0 == 0!)
+                            const int pack_w = (std::min)(pool_.size(), (int) wave_n);
+                            pool_.run_sync_n(pack_w, [this, &gpu_stage_eids, il, w0, wave_n, D_lat](int tid, int nt) {
+                                for (uint32_t s = (uint32_t) tid; s < wave_n; s += (uint32_t) nt) {
+                                    const uint32_t eid = gpu_stage_eids[w0 + s];
+                                    const uint8_t* src = get_cold_expert_ptr(il, eid);
+                                    uint8_t* dst = h_pin_prefill_cold_stage_ + (size_t) s * l1_slot_stride_;
+                                    m5_mxfp4_pack_aos_to_soa(src, moe_up_row_bytes_, dst, moe_f_exp_, D_lat);
+                                    m5_mxfp4_pack_aos_to_soa(src + l1_down_offset_, moe_down_row_bytes_,
+                                                             dst + l1_down_offset_, D_lat, moe_f_exp_);
+                                }
+                            });
+                            // Ensure prior L1 kernel finished reading shared pinned tile/group buffers before overwriting
+                            if (w0 == 0u) q_->wait();
+
+                            // Build wave-local task descriptors & XMX tiles (count >= 8 -> all XMX tiles + small tail)
+                            for (size_t ti = 0; ti < n_tasks_layer; ++ti) {
+                                h_pin_stage_tasks_[ti] = M5L1Task{0u, kM5ColdSlotSentinel, 0.0f};
+                            }
+                            uint32_t n_xmx = 0u, n_grp = 0u;
+                            for (uint32_t s = 0u; s < wave_n; ++s) {
+                                const uint32_t eid = gpu_stage_eids[w0 + s];
+                                const uint32_t beg = h_exp_bucket_off_[eid];
+                                const uint32_t end = h_exp_bucket_off_[eid + 1u];
+                                for (uint32_t p = beg; p < end; ++p) {
+                                    const uint32_t tidx = h_exp_bucket_task_[p];
+                                    h_pin_stage_tasks_[tidx] = M5L1Task{h_exp_bucket_tok_[p], s, h_exp_bucket_w_[p]};
+                                }
+                                uint32_t p = beg;
+                                while (end - p >= 4u) {
+                                    const uint32_t take = (end - p >= 32u) ? 32u : (end - p);
+                                    h_pin_l1_xmx_tiles_[n_xmx++] = M5L1XmxTile{s, p, take};
+                                    p += take;
+                                }
+                                for (; p < end; p += 8u) {
+                                    M5L1Group& g = h_pin_l1_groups_[n_grp++];
+                                    g.l1_slot = s;
+                                    const uint32_t cnt = (end - p >= 8u) ? 8u : (end - p);
+                                    g.count = cnt;
+                                    for (uint32_t c = 0; c < cnt; ++c) {
+                                        g.tok_idx[c] = h_exp_bucket_tok_[p + c];
+                                        g.task_idx[c] = h_exp_bucket_task_[p + c];
+                                        g.weight[c] = h_exp_bucket_w_[p + c];
+                                    }
+                                }
+                            }
+                            q_->memcpy(d_prefill_cold_stage_, h_pin_prefill_cold_stage_, (size_t) wave_n * l1_slot_stride_);
+                            q_->memcpy(d_stage_tasks_, h_pin_stage_tasks_, n_tasks_layer * sizeof(M5L1Task));
+                            if (n_xmx > 0u) q_->memcpy(d_l1_xmx_tiles_, h_pin_l1_xmx_tiles_, (size_t) n_xmx * sizeof(M5L1XmxTile));
+                            if (n_grp > 0u) q_->memcpy(d_l1_groups_, h_pin_l1_groups_, (size_t) n_grp * sizeof(M5L1Group));
+                            launch_m5_l1_experts_grouped_xmx(*q_, d_prefill_cold_stage_, l1_slot_stride_,
+                                                             moe_up_row_bytes_, l1_down_offset_, moe_down_row_bytes_,
+                                                             d_l1_xmx_tiles_, n_xmx,
+                                                             d_l1_csr_tok_, d_l1_csr_task_, d_l1_csr_w_,
+                                                             d_l1_groups_, n_grp,
+                                                             d_stage_tasks_, T, top_k_layer,
+                                                             d_lat_in_, d_l1_hid_, d_l1_tout_, d_lat_cold_,
+                                                             D_lat, moe_f_exp_, hp.relu_clamp);
+                            launch_m5_add(*q_, d_lat_out_, d_lat_cold_, T * D_lat);
+                            prefill_cold_staged_experts_ += wave_n;
+                        }
+                    }
+
                     if (!h_cold_bucket_eids_.empty()) {
                         const uint32_t f_exp = moe_f_exp_;
                         const size_t up_rb = moe_up_row_bytes_;
                         const size_t dn_rb = moe_down_row_bytes_;
                         const float cscale = hp.relu_clamp;
-                        const uint32_t n_buckets = (uint32_t) h_cold_bucket_eids_.size();
-                        const int32_t* cold_slots_layer = cold_slot_table_.data() + (size_t) il * n_exp;
-                        const size_t c_stride = l1_slot_stride_;
                         const size_t c_dn_off = l1_down_offset_;
                         const size_t n_tot = (size_t) T * D_lat;
-                        const int active_w = (std::min)(pool_.size(), (int) n_buckets);
 
-                        // Deterministic static round-robin assignment across buckets guarantees 0-ULP bit-identical
-                        // FP32 reduction order across runs (e.g., ControlVector OFF == baseline on 16-core Zen 5).
-                        pool_.launch_async_n(active_w, [this, cold_slots_layer, c_stride, c_dn_off, n_buckets, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int nt) {
-                            float* local_out = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
-                            std::memset(local_out, 0, n_tot * sizeof(float));
-                            float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
-                            const float* xp_buf[kMaxChunkT];
-                            float* op_buf[kMaxChunkT];
-                            for (uint32_t bi = (uint32_t) tid; bi < n_buckets; bi += (uint32_t) nt) {
-                                const uint32_t eid = h_cold_bucket_eids_[bi];
-                                const int32_t cslot = cold_slots_layer[eid];
-                                if (cslot < 0) continue;
-                                const uint32_t beg = h_exp_bucket_off_[eid];
-                                const uint32_t end = h_exp_bucket_off_[eid + 1u];
-                                const uint32_t M_e = end - beg;
-                                for (uint32_t m = 0; m < M_e; ++m) {
-                                    const uint32_t tok = h_exp_bucket_tok_[beg + m];
-                                    xp_buf[m] = h_pin_lat_in_ + (size_t) tok * D_lat;
-                                    op_buf[m] = local_out + (size_t) tok * D_lat;
+                        if (verify_multi_logits && T <= kVerifyMaxW) {
+                            // Speculative verify path (W <= 6): evaluate each token's Cold experts in exact router top_k
+                            // order with single-token AVX-512/AVX2 kernel (0-ULP bit-identical to T==1 Doorbell Graph!).
+                            std::memset(h_pin_lat_cold_, 0, n_tot * sizeof(float));
+                            const int active_w = (std::min)(pool_.decode_ccd_threads(), (int) T);
+                            pool_.run_sync_n(active_w, [this, il, T, top_k_layer, lslots, c_dn_off, D_lat, f_exp, up_rb, dn_rb, cscale](int tid, int nt) {
+                                float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
+                                for (uint32_t t = (uint32_t) tid; t < T; t += (uint32_t) nt) {
+                                    const float* xt = h_pin_lat_in_ + (size_t) t * D_lat;
+                                    float* yt = h_pin_lat_cold_ + (size_t) t * D_lat;
+                                    for (uint32_t k = 0; k < top_k_layer; ++k) {
+                                        const int32_t eid = h_pin_route_ids_[(size_t) t * top_k_layer + k];
+                                        const float w = h_pin_route_w_[(size_t) t * top_k_layer + k];
+                                        if (eid < 0 || lslots[(uint32_t) eid] >= 0) continue;
+                                        const uint8_t* cbase = get_cold_expert_ptr(il, (uint32_t) eid);
+                                        if (!cbase) continue;
+                                        archi_own::m5_cpu::m5_mxfp4_expert_ffn(
+                                            cbase, up_rb, cbase + c_dn_off, dn_rb,
+                                            xt, hid, yt, D_lat, f_exp, w, cscale, /*accumulate=*/true);
+                                    }
                                 }
-                                const uint8_t* cbase = h_cold_pool_.get() + (size_t) cslot * c_stride;
-                                archi_own::m5_cpu::m5_mxfp4_expert_ffn_batch(
-                                    cbase, up_rb,
-                                    cbase + c_dn_off, dn_rb,
-                                    xp_buf, h_exp_bucket_w_.data() + beg, op_buf,
-                                    hid, M_e, D_lat, f_exp, cscale, /*accumulate=*/true);
+                            });
+                        } else {
+                            const uint32_t n_buckets = (uint32_t) h_cold_bucket_eids_.size();
+                            const int max_pool = (T <= kVerifyMaxW) ? pool_.decode_ccd_threads() : pool_.size();
+                            const int active_w = (std::min)(max_pool, (int) n_buckets);
+
+                            // Deterministic static round-robin assignment across buckets guarantees 0-ULP bit-identical
+                            // FP32 reduction order across runs (e.g., ControlVector OFF == baseline on 16-core Zen 5).
+                            pool_.run_sync_n(active_w, [this, il, c_dn_off, n_buckets, D_lat, f_exp, up_rb, dn_rb, cscale, n_tot](int tid, int nt) {
+                                float* local_out = h_worker_accum_flat_.data() + (size_t) tid * worker_accum_stride_;
+                                std::memset(local_out, 0, n_tot * sizeof(float));
+                                float* hid = h_worker_hid_flat_.data() + (size_t) tid * worker_hid_stride_;
+                                const float* xp_buf[kMaxChunkT];
+                                float* op_buf[kMaxChunkT];
+                                for (uint32_t bi = (uint32_t) tid; bi < n_buckets; bi += (uint32_t) nt) {
+                                    const uint32_t eid = h_cold_bucket_eids_[bi];
+                                    const uint8_t* cbase = get_cold_expert_ptr(il, eid);
+                                    if (!cbase) continue;
+                                    const uint32_t beg = h_exp_bucket_off_[eid];
+                                    const uint32_t end = h_exp_bucket_off_[eid + 1u];
+                                    const uint32_t M_e = end - beg;
+                                    for (uint32_t m = 0; m < M_e; ++m) {
+                                        const uint32_t tok = h_exp_bucket_tok_[beg + m];
+                                        xp_buf[m] = h_pin_lat_in_ + (size_t) tok * D_lat;
+                                        op_buf[m] = local_out + (size_t) tok * D_lat;
+                                    }
+                                    archi_own::m5_cpu::m5_mxfp4_expert_ffn_batch(
+                                        cbase, up_rb,
+                                        cbase + c_dn_off, dn_rb,
+                                        xp_buf, h_exp_bucket_w_.data() + beg, op_buf,
+                                        hid, M_e, D_lat, f_exp, cscale, /*accumulate=*/true);
+                                }
+                            });
+                            std::memcpy(h_pin_lat_cold_, h_worker_accum_flat_.data(), n_tot * sizeof(float));
+                            for (int wi = 1; wi < active_w; ++wi) {
+                                m5_vec_add_f32(h_pin_lat_cold_,
+                                               h_worker_accum_flat_.data() + (size_t) wi * worker_accum_stride_,
+                                               n_tot);
                             }
-                        });
-                        pool_.wait();
-                        std::memcpy(h_pin_lat_cold_, h_worker_accum_flat_.data(), n_tot * sizeof(float));
-                        for (int wi = 1; wi < active_w; ++wi) {
-                            m5_vec_add_f32(h_pin_lat_cold_,
-                                           h_worker_accum_flat_.data() + (size_t) wi * worker_accum_stride_,
-                                           n_tot);
                         }
                         q_->memcpy(d_lat_cold_, h_pin_lat_cold_, n_tot * sizeof(float));
                         launch_m5_add(*q_, d_lat_out_, d_lat_cold_, (uint32_t) n_tot);
@@ -2978,10 +4690,12 @@ private:
                         const int32_t eid = h_pin_route_ids_[k];
                         const float w = h_pin_route_w_[k];
                         if (eid < 0) continue;
+                        const size_t key = (size_t) il * n_exp + (uint32_t) eid;
                         if (record_freq) {
-                            ++expert_freq_[(size_t) il * n_exp + (uint32_t) eid];
+                            ++expert_freq_[key];
                             ++total_expert_selections_;
                         }
+                        if (track_dyn_l1) ++dyn_l1_hotness_[key];
                         if (lslots[eid] >= 0) {
                             if (out_l1_hits) ++(*out_l1_hits);
                         } else {
@@ -2991,6 +4705,12 @@ private:
                                 ++n_cold;
                             }
                             if (out_cold_hits) ++(*out_cold_hits);
+                            if (track_dyn_l1) {
+                                ++dyn_cold_streak_[key];
+                                if (dyn_cold_streak_[key] >= cfg_.dynamic_l1_threshold) {
+                                    dyn_cands.push_back(M5ExpertSlotId{il, (uint32_t) eid});
+                                }
+                            }
                         }
                     }
 
@@ -3037,17 +4757,28 @@ private:
             }
         }
 
-        // 3. Final output head (only on the last token of the final chunk)
-        if (compute_logits && out_logits_last != nullptr) {
-            enqueue_output_head(T);
-            out_logits_last->resize(hp.vocab_size);
-            q_->memcpy(out_logits_last->data(), d_logits_, (size_t) hp.vocab_size * sizeof(float)).wait();
+        // 3. Final output head (last token only, or all T tokens in verify_multi_logits mode)
+        if (compute_logits && (out_logits_last != nullptr || (verify_multi_logits && d_verify_logits_ != nullptr))) {
+            if (verify_multi_logits && d_verify_logits_ != nullptr && T <= kVerifyMaxW) {
+                enqueue_output_head_multi(T);
+                if (out_logits_last != nullptr) {
+                    out_logits_last->resize((size_t) T * hp.vocab_size);
+                    q_->memcpy(out_logits_last->data(), d_verify_logits_, (size_t) T * hp.vocab_size * sizeof(float)).wait();
+                }
+            } else if (out_logits_last != nullptr) {
+                enqueue_output_head(T);
+                out_logits_last->resize(hp.vocab_size);
+                q_->memcpy(out_logits_last->data(), d_logits_, (size_t) hp.vocab_size * sizeof(float)).wait();
+            }
             if (prof) {
                 const double now = sync_now_ms();
                 (is_dc ? stage_prof_.dc_head_ms : stage_prof_.pf_head_ms) += (now - t_st);
             }
         } else {
             q_->wait();
+        }
+        if (track_dyn_l1 && !dyn_cands.empty()) {
+            promote_cold_candidates_dynamic_l1(dyn_cands);
         }
         (void) err;
         return true;
@@ -3200,11 +4931,39 @@ private:
     size_t l1_down_offset_ = 0u;
     size_t l1_slot_stride_ = 0u;
 
-    // Recurrent & KV states
+    // Recurrent & KV states (contiguous d_gdp_all_state_ enables single 0.05 ms D2D verify rollback)
     std::vector<M5DsaLayerKvCache> dsa_kv_;
     M5DsaSplitScratch dsa_split_scratch_{};
+    float* d_gdp_all_state_ = nullptr;
+    float* d_verify_state_ring_ = nullptr;
+    float* d_verify_logits_ = nullptr;
+    float* d_last_h_ = nullptr;
+    size_t gdp_layer_stride_elems_ = 0u;
+    size_t gdp_all_state_elems_ = 0u;
     std::vector<float*> gdp_state_ptrs_;
     std::vector<float*> gdp_conv_ptrs_;
+
+    // Phase M5-SPEED: Dynamic L1 promotion, Prefill 64 MiB Cold-XMX staging, LOOK + blk.40 Partial-MTP
+    uint8_t* h_pin_dyn_stage_ = nullptr;
+    std::vector<uint32_t> dyn_l1_hotness_;
+    std::vector<uint32_t> dyn_cold_streak_;
+    std::vector<const uint8_t*> dyn_cold_ptr_override_;
+    std::vector<std::unique_ptr<uint8_t[]>> dyn_cold_arena_;
+    std::vector<uint32_t> l1_layer_counts_;
+    uint64_t dyn_l1_total_swaps_ = 0u;
+
+    uint8_t* d_prefill_cold_stage_ = nullptr;
+    uint8_t* h_pin_prefill_cold_stage_ = nullptr;
+    M5L1Task* d_stage_tasks_ = nullptr;
+    M5L1Task* h_pin_stage_tasks_ = nullptr;
+    uint32_t prefill_cold_stage_slots_ = 0u;
+    uint64_t prefill_cold_staged_experts_ = 0u;
+
+    M5SpecMode effective_spec_mode_ = M5SpecMode::Off;
+    std::string mtp_status_ = "off";
+    M5LookDrafter look_drafter_{};
+    M5SpecController spec_ctl_{};
+    M5MtpEngine mtp_{};
 
     // ControlVector
     M5CvecDeviceState cvec_{};
@@ -3255,6 +5014,11 @@ private:
     M5StepCtrl* h_pin_step_ctrl_ = nullptr;
     uint32_t* d_layer_n_cold_ = nullptr;
     M5DecodeSyncSlot* h_pin_sync_slots_ = nullptr;
+    M5VerifySyncSlot* h_pin_verify_sync_slots_ = nullptr;
+    detail_m5_verify::VerifyArgmaxPart* d_verify_argmax_part_ = nullptr;
+    M5L1SharedGroup* d_l1_shared_ = nullptr;
+    int32_t* h_pin_verify_argmax_ = nullptr;
+    std::vector<float> h_verify_cold_out_;
     std::vector<uint32_t> moe_layer_indices_;
     bool graph_ok_ = false;
     bool doorbell_ok_ = false;
@@ -3262,6 +5026,8 @@ private:
 #if ARCHI_M5_HAS_SYCL_GRAPH
     std::optional<sycl::ext::oneapi::experimental::command_graph<
         sycl::ext::oneapi::experimental::graph_state::executable>> decode_graphs_[4];
+    std::optional<sycl::ext::oneapi::experimental::command_graph<
+        sycl::ext::oneapi::experimental::graph_state::executable>> verify_graphs_[4][4];
 #endif
     std::vector<float> h_embd_;
     std::vector<ColdTask> h_cold_tasks_;

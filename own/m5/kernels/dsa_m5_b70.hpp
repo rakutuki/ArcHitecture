@@ -233,6 +233,7 @@ struct StoreFp8VecKernel {
     uint8_t* dst_fp8;    // [max_ctx, D]
     float* dst_scale;    // [max_ctx]
     uint32_t pos0;
+    const uint32_t* d_pos0;  // Optional device USM base pos (non-null => graph-invariant)
     uint32_t T;
     uint32_t D;
     uint32_t src_stride;
@@ -242,6 +243,7 @@ struct StoreFp8VecKernel {
     void operator()(sycl::nd_item<1> it) const {
         const uint32_t t = (uint32_t) it.get_group(0);
         if (t >= T) return;
+        const uint32_t base_pos = (d_pos0 != nullptr) ? *d_pos0 : pos0;
         const uint32_t lid = (uint32_t) it.get_local_id(0);
         const uint32_t lsz = (uint32_t) it.get_local_range(0);
         auto sg = it.get_sub_group();
@@ -263,11 +265,11 @@ struct StoreFp8VecKernel {
             for (uint32_t k = 0; k < nsg; ++k) mx = sycl::fmax(mx, smem[k]);
             const float sc = (mx > 1e-12f) ? (mx / 448.0f) : 1.0f;
             smem[0] = sc;
-            dst_scale[pos0 + t] = sc;
+            dst_scale[base_pos + t] = sc;
         }
         sycl::group_barrier(it.get_group());
         const float inv = 1.0f / smem[0];
-        uint8_t* out = dst_fp8 + (size_t) (pos0 + t) * D;
+        uint8_t* out = dst_fp8 + (size_t) (base_pos + t) * D;
         for (uint32_t d = lid; d < D; d += lsz) {
             out[d] = ds4_fp4::f32_to_fp8_e4m3(x[d] * inv);
         }
@@ -556,6 +558,7 @@ struct M5DsaSharedGqaKernel {
     uint32_t head_dim;       // <= 256 (NemoChonk uses 256)
     uint32_t top_k;
     uint32_t pos0;
+    const uint32_t* d_pos0;  // Optional device USM base pos (non-null => graph-invariant)
     uint32_t n_splits;
     uint32_t q_stride;
     sycl::local_accessor<float, 1> slm_k;  // [16 * head_dim]
@@ -576,9 +579,10 @@ struct M5DsaSharedGqaKernel {
         const uint32_t sg_id = (uint32_t) sg.get_group_linear_id();  // 0..15
         const uint32_t lane = (uint32_t) sg.get_local_linear_id();   // 0..15
 
+        const uint32_t base_pos = (d_pos0 != nullptr) ? *d_pos0 : pos0;
         const uint32_t M = (topk_ids != nullptr && topk_cnt != nullptr)
                                ? (uint32_t) topk_cnt[t]
-                               : (pos0 + t + 1u);
+                               : (base_pos + t + 1u);
         const int32_t* ids_t = (topk_ids != nullptr) ? (topk_ids + (size_t) t * top_k) : nullptr;
         const uint32_t beg = (uint32_t) ((uint64_t) sp * M / (uint64_t) n_splits);
         const uint32_t end = (uint32_t) ((uint64_t) (sp + 1u) * M / (uint64_t) n_splits);
@@ -1094,6 +1098,194 @@ struct M5DsaSharedGqaT1PosKernel {
     }
 };
 
+/// Multi-token (T=W) Graph-invariant Lightning Indexer scorer reading base pos from `d_pos0`.
+struct M5IndexerScoreFp8MultiPosKernel {
+    const float* q_idx;     // [T, idx_h, idx_d]
+    const float* w_idx;     // [T, idx_h]
+    const uint8_t* ik_fp8;  // [max_ctx, idx_d]
+    const float* ik_scale;  // [max_ctx]
+    float* out_scores;      // [T, score_stride]
+    uint32_t T;
+    uint32_t idx_h;
+    uint32_t idx_d;
+    uint32_t score_stride;
+    const uint32_t* d_pos0;
+    sycl::local_accessor<float, 1> q_slm;  // [idx_h * idx_d]
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<2> it) const {
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const uint32_t t = (uint32_t) it.get_global_id(0);
+        if (t >= T) return;
+        const uint32_t lane = (uint32_t) sg.get_local_linear_id();
+        const uint32_t lid = (uint32_t) it.get_local_id(1);
+        const uint32_t lsz = (uint32_t) it.get_local_range(1);  // 256
+        const uint32_t sg_global = (uint32_t) (it.get_global_id(1) / 16u);
+        const uint32_t n_sg_tot = (uint32_t) (it.get_global_range(1) / 16u);
+
+        const float* qt = q_idx + (size_t) t * idx_h * idx_d;
+        const float* wt = w_idx + (size_t) t * idx_h;
+        float* os = out_scores + (size_t) t * score_stride;
+        const uint32_t q_tot = idx_h * idx_d;
+        for (uint32_t idx = lid; idx < q_tot; idx += lsz) q_slm[idx] = qt[idx];
+        sycl::group_barrier(grp);
+
+        uint32_t n_vis = *d_pos0 + t + 1u;
+        if (n_vis > score_stride) n_vis = score_stride;
+        const float w_scale = sycl::rsqrt((float) (idx_h * idx_d));
+        const uint32_t n_el = (idx_d + 15u) / 16u;
+
+        for (uint32_t j = sg_global; j < n_vis; j += n_sg_tot) {
+            const uint8_t* kj = ik_fp8 + (size_t) j * idx_d;
+            const float ks = ik_scale[j];
+            float k_reg[16];
+            for (uint32_t c = 0u; c < n_el; ++c) {
+                const uint32_t d = lane + c * 16u;
+                k_reg[c] = (d < idx_d) ? (m5_dsa_fp8_to_f32_fast(kj[d]) * ks) : 0.0f;
+            }
+            float total = 0.0f;
+            for (uint32_t h = 0u; h < idx_h; ++h) {
+                const uint32_t qoff = h * idx_d;
+                float part = 0.0f;
+                for (uint32_t c = 0u; c < n_el; ++c) {
+                    const uint32_t d = lane + c * 16u;
+                    if (d < idx_d) part = sycl::fma(q_slm[qoff + d], k_reg[c], part);
+                }
+                const float dot = sycl::reduce_over_group(sg, part, sycl::plus<float>());
+                if (dot > 0.0f) total = sycl::fma(dot, wt[h] * w_scale, total);
+            }
+            if (lane == 0u) os[j] = total;
+        }
+    }
+};
+
+/// Multi-token (T=W) Graph-invariant 2-pass Radix Top-K reading base pos from `d_pos0`.
+struct M5DsaRadixTopK2PassMultiPosKernel {
+    const float* scores;     // [T, score_stride]
+    int32_t* out_ids;        // [T, K]
+    int32_t* out_counts;     // [T]
+    uint32_t T;
+    uint32_t score_stride;
+    uint32_t K;
+    const uint32_t* d_pos0;
+    sycl::local_accessor<uint32_t, 1> hist;
+    sycl::local_accessor<uint32_t, 1> meta;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const uint32_t t = (uint32_t) it.get_group(0);
+        if (t >= T) return;
+        const uint32_t lid = (uint32_t) it.get_local_id(0);
+        const uint32_t lsz = (uint32_t) it.get_local_range(0);  // 256
+        auto grp = it.get_group();
+
+        const float* sc = scores + (size_t) t * score_stride;
+        int32_t* oids = out_ids + (size_t) t * K;
+
+        uint32_t N = *d_pos0 + t + 1u;
+        if (N > score_stride) N = score_stride;
+
+        if (N <= K) {
+            for (uint32_t i = lid; i < N; i += lsz) oids[i] = (int32_t) i;
+            for (uint32_t i = N + lid; i < K; i += lsz) oids[i] = -1;
+            if (lid == 0u) out_counts[t] = (int32_t) N;
+            return;
+        }
+
+        for (uint32_t b = lid; b < 2048u; b += lsz) hist[b] = 0u;
+        if (lid < 16u) meta[lid] = 0u;
+        sycl::group_barrier(grp);
+
+        for (uint32_t i = lid; i < N; i += lsz) {
+            const uint32_t u = m5_f32_to_sortable_u32(sc[i]);
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                             sycl::access::address_space::local_space> ah(hist[u >> 21]);
+            ah.fetch_add(1u);
+        }
+        sycl::group_barrier(grp);
+
+        if (lid == 0u) out_counts[t] = (int32_t) K;
+        detail_m5_dsa::m5_find_radix_bucket_desc<2048u>(it, hist, meta, K);
+        const uint32_t b1 = meta[14];
+        const uint32_t rem1 = meta[15];
+
+        for (uint32_t b = lid; b < 2048u; b += lsz) hist[b] = 0u;
+        if (lid == 0u) meta[8] = 0u;
+        sycl::group_barrier(grp);
+
+        for (uint32_t i = lid; i < N; i += lsz) {
+            const uint32_t u = m5_f32_to_sortable_u32(sc[i]);
+            if ((u >> 21) == b1) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space> ah(hist[(u >> 10) & 0x7FFu]);
+                ah.fetch_add(1u);
+            }
+        }
+        sycl::group_barrier(grp);
+
+        detail_m5_dsa::m5_find_radix_bucket_desc<2048u>(it, hist, meta, rem1);
+        const uint32_t b2 = meta[14];
+        const uint32_t rem2 = meta[15];
+        const uint32_t cnt22 = hist[b2];
+        const uint32_t prefix22 = (b1 << 11) | b2;
+
+        if (cnt22 == rem2) {
+            for (uint32_t i = lid; i < N; i += lsz) {
+                const uint32_t u = m5_f32_to_sortable_u32(sc[i]);
+                if ((u >> 10) >= prefix22) {
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                     sycl::access::address_space::local_space> aw(meta[8]);
+                    const uint32_t slot = aw.fetch_add(1u);
+                    if (slot < K) oids[slot] = (int32_t) i;
+                }
+            }
+            return;
+        }
+
+        for (uint32_t b = lid; b < 1024u; b += lsz) hist[b] = 0u;
+        if (lid == 0u) meta[8] = 0u;
+        sycl::group_barrier(grp);
+
+        for (uint32_t i = lid; i < N; i += lsz) {
+            const uint32_t u = m5_f32_to_sortable_u32(sc[i]);
+            if ((u >> 10) == prefix22) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space> ah(hist[u & 0x3FFu]);
+                ah.fetch_add(1u);
+            }
+        }
+        sycl::group_barrier(grp);
+
+        detail_m5_dsa::m5_find_radix_bucket_desc<1024u>(it, hist, meta, rem2);
+        const uint32_t b3 = meta[14];
+        const uint32_t eq_need = meta[15];
+        const uint32_t thresh = (prefix22 << 10) | b3;
+        const uint32_t gt_cnt = K - eq_need;
+
+        for (uint32_t i = lid; i < N; i += lsz) {
+            const uint32_t u = m5_f32_to_sortable_u32(sc[i]);
+            if (u > thresh) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space> aw(meta[8]);
+                const uint32_t slot = aw.fetch_add(1u);
+                if (slot < K) oids[slot] = (int32_t) i;
+            }
+        }
+        sycl::group_barrier(grp);
+
+        if (lid == 0u && eq_need > 0u) {
+            uint32_t wp = gt_cnt, taken = 0u;
+            for (uint32_t i = 0u; i < N && taken < eq_need; ++i) {
+                if (m5_f32_to_sortable_u32(sc[i]) == thresh) {
+                    if (wp < K) oids[wp++] = (int32_t) i;
+                    ++taken;
+                }
+            }
+        }
+    }
+};
+
 }  // namespace detail_m5_dsa
 
 inline void launch_m5_dsa_store_kv(sycl::queue& q, const float* k_in, const float* v_in, const float* ik_in,
@@ -1106,7 +1298,7 @@ inline void launch_m5_dsa_store_kv(sycl::queue& q, const float* k_in, const floa
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> smem(sycl::range<1>(16u), h);
             h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
-                           detail_m5_dsa::StoreFp8VecKernel{src, dst_fp8, dst_scale, pos0, T, D, eff_stride, smem});
+                           detail_m5_dsa::StoreFp8VecKernel{src, dst_fp8, dst_scale, pos0, nullptr, T, D, eff_stride, smem});
         });
     };
     launch_vec(k_in, cache.k_fp8, cache.k_scale, cache.head_dim, kv_stride);
@@ -1153,7 +1345,7 @@ inline void launch_m5_dsa_attn(sycl::queue& q, const float* q_in, const M5DsaLay
     if (split_scratch != nullptr && split_scratch->m != nullptr &&
         T <= split_scratch->max_t && n_heads <= split_scratch->max_heads &&
         cache.head_dim <= split_scratch->head_dim && max_m >= 256u) {
-        n_splits = (T == 1u) ? (std::min)(16u, split_scratch->max_splits) : (std::min)(8u, split_scratch->max_splits);
+        n_splits = (T <= 6u) ? (std::min)(16u, split_scratch->max_splits) : (std::min)(8u, split_scratch->max_splits);
         if (n_splits < 1u) n_splits = 1u;
     }
 
@@ -1167,7 +1359,7 @@ inline void launch_m5_dsa_attn(sycl::queue& q, const float* q_in, const M5DsaLay
                            (n_splits > 1u) ? split_scratch->m : nullptr,
                            (n_splits > 1u) ? split_scratch->l : nullptr,
                            (n_splits > 1u) ? split_scratch->acc : nullptr,
-                           T, n_heads, cache.head_dim, top_k, pos0, n_splits, eff_q_stride, slm_k, slm_v});
+                           T, n_heads, cache.head_dim, top_k, pos0, nullptr, n_splits, eff_q_stride, slm_k, slm_v});
     });
 
     if (n_splits > 1u) {
@@ -1243,6 +1435,86 @@ inline void launch_m5_dsa_attn_t1_pos(sycl::queue& q, const float* q_in, const M
                            split_scratch->m, split_scratch->l, split_scratch->acc,
                            out, 1u, n_heads, cache.head_dim, n_splits});
     });
+}
+
+/// Multi-token (W in [2..5]) Graph-invariant DSA wrappers reading base sequence pos from `d_pos0`.
+inline void launch_m5_dsa_store_kv_multi_pos(sycl::queue& q, const float* k_in, const float* v_in, const float* ik_in,
+                                             M5DsaLayerKvCache& cache, const uint32_t* d_pos0, uint32_t T,
+                                             uint32_t kv_stride = 0u, uint32_t ik_stride = 0u) {
+    if (T == 0u) return;
+    auto launch_vec = [&](const float* src, uint8_t* dst_fp8, float* dst_scale, uint32_t D, uint32_t stride) {
+        const uint32_t eff_stride = (stride > 0u) ? stride : D;
+        const size_t wg = (D <= 128u) ? 128u : 256u;
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> smem(sycl::range<1>(16u), h);
+            h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
+                           detail_m5_dsa::StoreFp8VecKernel{src, dst_fp8, dst_scale, 0u, d_pos0, T, D, eff_stride, smem});
+        });
+    };
+    launch_vec(k_in, cache.k_fp8, cache.k_scale, cache.head_dim, kv_stride);
+    launch_vec(v_in, cache.v_fp8, cache.v_scale, cache.head_dim, kv_stride);
+    launch_vec(ik_in, cache.ik_fp8, cache.ik_scale, cache.idx_dim, ik_stride);
+}
+
+inline void launch_m5_dsa_indexer_topk_multi_pos(sycl::queue& q, const float* q_idx, const float* w_idx,
+                                                 const M5DsaLayerKvCache& cache,
+                                                 float* scratch_scores, int32_t* out_ids, int32_t* out_counts,
+                                                 const uint32_t* d_pos0, uint32_t score_stride,
+                                                 uint32_t T, uint32_t idx_h, uint32_t top_k) {
+    if (T == 0u) return;
+    constexpr size_t wg = 256u;
+    constexpr size_t n_sg_fixed = 512u;  // 32 WGs x 16 sub-groups fixed grid per token
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> q_slm(sycl::range<1>((size_t) idx_h * cache.idx_dim), h);
+        h.parallel_for(sycl::nd_range<2>({(size_t) T, n_sg_fixed * 16u}, {1u, wg}),
+                       detail_m5_dsa::M5IndexerScoreFp8MultiPosKernel{
+                           q_idx, w_idx, cache.ik_fp8, cache.ik_scale,
+                           scratch_scores, T, idx_h, cache.idx_dim, score_stride, d_pos0, q_slm});
+    });
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(2048u), h);
+        sycl::local_accessor<uint32_t, 1> meta(sycl::range<1>(32u), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
+                       detail_m5_dsa::M5DsaRadixTopK2PassMultiPosKernel{
+                           scratch_scores, out_ids, out_counts, T, score_stride, top_k, d_pos0, hist, meta});
+    });
+}
+
+inline void launch_m5_dsa_attn_multi_pos(sycl::queue& q, const float* q_in, const M5DsaLayerKvCache& cache,
+                                         const int32_t* topk_ids, const int32_t* topk_cnt,
+                                         float* out, const uint32_t* d_pos0, uint32_t T,
+                                         uint32_t n_heads, uint32_t top_k,
+                                         M5DsaSplitScratch* split_scratch,
+                                         uint32_t q_stride = 0u) {
+    if (T == 0u || n_heads == 0u) return;
+    const uint32_t eff_q_stride = (q_stride > 0u) ? q_stride : (n_heads * cache.head_dim);
+    constexpr size_t wg = 256u;
+    const uint32_t n_splits = (split_scratch != nullptr && split_scratch->m != nullptr &&
+                               T <= split_scratch->max_t && n_heads <= split_scratch->max_heads &&
+                               cache.head_dim <= split_scratch->head_dim)
+                                  ? (std::max)(1u, (std::min)(16u, split_scratch->max_splits))
+                                  : 1u;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> slm_k(sycl::range<1>(16u * cache.head_dim), h);
+        sycl::local_accessor<float, 1> slm_v(sycl::range<1>(16u * cache.head_dim), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * n_splits * wg, wg),
+                       detail_m5_dsa::M5DsaSharedGqaKernel{
+                           q_in, cache.k_fp8, cache.k_scale, cache.v_fp8, cache.v_scale,
+                           topk_ids, topk_cnt, out,
+                           (n_splits > 1u) ? split_scratch->m : nullptr,
+                           (n_splits > 1u) ? split_scratch->l : nullptr,
+                           (n_splits > 1u) ? split_scratch->acc : nullptr,
+                           T, n_heads, cache.head_dim, top_k, 0u, d_pos0, n_splits, eff_q_stride, slm_k, slm_v});
+    });
+    if (n_splits > 1u) {
+        const size_t red_wg = ((size_t) cache.head_dim + 15u) / 16u * 16u;
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<1>((size_t) T * n_heads * red_wg, red_wg),
+                           detail_m5_dsa::M5DsaSplitReduceKernel{
+                               split_scratch->m, split_scratch->l, split_scratch->acc,
+                               out, T, n_heads, cache.head_dim, n_splits});
+        });
+    }
 }
 
 #endif  // SYCL_LANGUAGE_VERSION

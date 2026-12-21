@@ -372,6 +372,58 @@ void test_expert_ffn_batch(bool has512) {
     if (has512) run_mode("avx512", false);
 }
 
+void test_vec_tanh_and_csrelu(bool has512) {
+    // Test vectorized tanh (max |err| < 5e-7 vs double std::tanh) and vectorized csrelu (< 1e-6 rel)
+    // across [-12, 12], saturation +/-100, and non-multiple-of-16 lengths (n = 1, 7, 15, 16, 17, 63, 4096).
+    const uint32_t Ns[] = {1u, 7u, 15u, 16u, 17u, 63u, 4096u};
+    double worst_tanh_a2 = 0.0, worst_tanh_a5 = 0.0;
+    double worst_cs_a2 = 0.0, worst_cs_a5 = 0.0;
+    for (uint32_t n : Ns) {
+        std::vector<float> in(n), out_a2(n, NAN), out_a5(n, NAN);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (i == 0u) in[i] = 0.0f;
+            else if (i == 1u) in[i] = -0.0f;
+            else if (i == 2u) in[i] = 100.0f;
+            else if (i == 3u) in[i] = -100.0f;
+            else in[i] = -12.0f + 24.0f * (float) i / (float) std::max(n, 4u);
+        }
+        m5::m5_fast_tanh_vec_avx2(in.data(), out_a2.data(), n);
+        if (has512) m5::m5_fast_tanh_vec_avx512(in.data(), out_a5.data(), n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const double ref = std::tanh((double) in[i]);
+            worst_tanh_a2 = std::max(worst_tanh_a2, std::fabs((double) out_a2[i] - ref));
+            if (has512) worst_tanh_a5 = std::max(worst_tanh_a5, std::fabs((double) out_a5[i] - ref));
+        }
+
+        // Vectorized csrelu (clamp_scale = 16.0f) across [-20, 200]
+        std::vector<float> cs_a2(n), cs_a5(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const float x = -20.0f + 220.0f * (float) i / (float) std::max(n, 2u);
+            cs_a2[i] = x;
+            cs_a5[i] = x;
+        }
+        m5::m5_csrelu_vec_avx2(cs_a2.data(), n, 16.0f);
+        if (has512) m5::m5_csrelu_vec_avx512(cs_a5.data(), n, 16.0f);
+        for (uint32_t i = 0; i < n; ++i) {
+            const float x = -20.0f + 220.0f * (float) i / (float) std::max(n, 2u);
+            const double r = (x <= 0.0f) ? 0.0 : std::pow(16.0 * std::tanh((double) x / 16.0), 2.0);
+            const double d2 = (r == 0.0) ? std::fabs((double) cs_a2[i]) : std::fabs((double) cs_a2[i] - r) / r;
+            worst_cs_a2 = std::max(worst_cs_a2, d2);
+            if (has512) {
+                const double d5 = (r == 0.0) ? std::fabs((double) cs_a5[i]) : std::fabs((double) cs_a5[i] - r) / r;
+                worst_cs_a5 = std::max(worst_cs_a5, d5);
+            }
+        }
+    }
+    std::printf("  vec_tanh max abs_err: avx2=%.3g avx512=%s%.3g | vec_csrelu max rel: avx2=%.3g avx512=%s%.3g\n",
+                worst_tanh_a2, has512 ? "" : "(skip)", worst_tanh_a5,
+                worst_cs_a2, has512 ? "" : "(skip)", worst_cs_a5);
+    CHECK(worst_tanh_a2 < 5e-7, "vec_tanh avx2 err=%.3g >= 5e-7", worst_tanh_a2);
+    CHECK(worst_tanh_a5 < 5e-7, "vec_tanh avx512 err=%.3g >= 5e-7", worst_tanh_a5);
+    CHECK(worst_cs_a2 < 1e-6, "vec_csrelu avx2 rel=%.3g >= 1e-6", worst_cs_a2);
+    CHECK(worst_cs_a5 < 1e-6, "vec_csrelu avx512 rel=%.3g >= 1e-6", worst_cs_a5);
+}
+
 void test_force_avx2(bool has512) {
     EnvSaver s1("ARCHI_FORCE_AVX2"), s2("ARCHI_CPU_FORCE_ISA"), s3("ARCHI_FORCE_CPU_ISA");
     std::mt19937 rng(555);
@@ -421,6 +473,7 @@ int main() {
     test_e8m0_boundaries(has512);
     test_gemv(has512);
     test_csrelu();
+    test_vec_tanh_and_csrelu(has512);
     test_expert_ffn(has512);
     test_expert_ffn_batch(has512);
     test_force_avx2(has512);
