@@ -352,7 +352,7 @@ int main() {
                 for (uint32_t act_m : {9u, 11u, 15u, 16u}) {
                     q.memcpy(dAct, &act_m, sizeof(uint32_t));
                     launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, 16u, K, dAct);
-                    for (int var : {15, 16, 17, 18, 19}) {
+                    for (int var : {15, 16, 17, 18, 19, 23, 24, 25}) {
                         q.memset(dY1_out, 0, static_cast<size_t>(16u) * N * sizeof(float));
                         q.memset(dY2_out, 0, static_cast<size_t>(16u) * N * sizeof(float));
                         launch_mg_q4k_vnni_xmx_soa_variant(q, dw1, dw2, dXqs, dXds, dY1_out, dY2_out, 16u, N, K, false, dAct, var);
@@ -360,7 +360,7 @@ int main() {
                     }
                     // Also check unmasked exact T = act_m (e.g., DFlash-2 lm_head T=15!)
                     launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, act_m, K, nullptr);
-                    for (int var : {15, 16, 17, 18, 19}) {
+                    for (int var : {15, 16, 17, 18, 19, 23, 24, 25}) {
                         launch_mg_q4k_vnni_xmx_soa_variant(q, dw1, dw2, dXqs, dXds, dY1_out, dY2_out, act_m, N, K, false, nullptr, var);
                         d_mg51_m16 = (std::max)(d_mg51_m16, verify_range(act_m));
                     }
@@ -368,7 +368,7 @@ int main() {
                 for (uint32_t act_m : {5u, 8u}) {
                     q.memcpy(dAct, &act_m, sizeof(uint32_t));
                     launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, 8u, K, dAct);
-                    for (int var : {20, 21, 22}) {
+                    for (int var : {20, 21, 22, 26, 27}) {
                         launch_mg_q4k_vnni_xmx_soa_variant(q, dw1, dw2, dXqs, dXds, dY1_out, dY2_out, 8u, N, K, false, dAct, var);
                         d_mg51_m8 = (std::max)(d_mg51_m8, verify_range(act_m));
                     }
@@ -427,7 +427,7 @@ int main() {
             for (uint32_t act_m : {9u, 13u, 16u}) {
                 q.memcpy(dAct, &act_m, sizeof(uint32_t));
                 launch_mg_quantize_q81_soa(q, dXm, dXqs, dXds, 16u, K_m, dAct);
-                for (int var : {8, 15, 16, 17, 18, 19}) {
+                for (int var : {8, 15, 16, 17, 18, 19, 23, 24, 25}) {
                     launch_mg_q4k_vnni_xmx_soa_variant(q, dwm, nullptr, dXqs, dXds, dYm_out, nullptr, 16u, N_m, K_m, false, dAct, var);
                     q.memcpy(yout.data(), dYm_out, static_cast<size_t>(act_m) * N_m * sizeof(float)).wait();
                     for (size_t i = 0u; i < static_cast<size_t>(act_m) * N_m; ++i)
@@ -437,7 +437,7 @@ int main() {
             const uint32_t act8 = 8u;
             q.memcpy(dAct, &act8, sizeof(uint32_t));
             launch_mg_quantize_q81_soa(q, dXm, dXqs, dXds, 8u, K_m, dAct);
-            for (int var : {6, 20, 21, 22}) {
+            for (int var : {6, 20, 21, 22, 26, 27}) {
                 launch_mg_q4k_vnni_xmx_soa_variant(q, dwm, nullptr, dXqs, dXds, dYm_out, nullptr, 8u, N_m, K_m, false, dAct, var);
                 q.memcpy(yout.data(), dYm_out, static_cast<size_t>(8u) * N_m * sizeof(float)).wait();
                 for (size_t i = 0u; i < static_cast<size_t>(8u) * N_m; ++i)

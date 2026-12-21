@@ -1336,6 +1336,9 @@ public:
                 {15, "var15 SharedB-SGN1-FULL256"},
                 {16, "var16 SharedB-SGN2-FULL256"},
                 {17, "var17 SharedB-SGN1-HALF128"},
+                {23, "var23 SharedB-SGN2-HALF128"},
+                {24, "var24 SharedB-SGN4-HALF128"},
+                {25, "var25 SharedB-SGN2-HALF128-DB"},
                 {18, "var18 GRF256-4CI-WG16"},
                 {19, "var19 GRF256-4CI-WG32"},
             };
@@ -1357,6 +1360,8 @@ public:
                 {6,  "var6  DirectA-4SB-WG64(base)"},
                 {20, "var20 M8Opt-WG16-FULL256"},
                 {21, "var21 M8Opt-WG16-HALF128"},
+                {26, "var26 M8Opt-WG32-HALF128"},
+                {27, "var27 M8Opt-WG64-HALF128"},
                 {22, "var22 M8Opt-WG32-FULL256"},
             };
             for (const auto& c : cands) {
