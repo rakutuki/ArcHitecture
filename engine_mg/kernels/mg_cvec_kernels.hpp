@@ -254,23 +254,11 @@ struct MgPostRmsNormCvecResidualAddKernel {
         const float* bt = branch + static_cast<size_t>(t) * D;
         float* rt = residual + static_cast<size_t>(t) * D;
 
-        // 1. Sandwich Post-RMSNorm inverse RMS (float4 vectorized when D % 4 == 0)
+        // 1. Sandwich Post-RMSNorm inverse RMS (exact MG-1 reduction order for 0-ULP inv; float4 128-bit output write below)
         float sq = 0.0f;
-        if ((D & 3u) == 0u) {
-            const uint32_t d4 = D >> 2;
-            const auto* bt4 = reinterpret_cast<const sycl::float4*>(bt);
-            for (uint32_t i = lid; i < d4; i += lsz) {
-                const sycl::float4 v = bt4[i];
-                sq = sycl::fma(v.x(), v.x(), sq);
-                sq = sycl::fma(v.y(), v.y(), sq);
-                sq = sycl::fma(v.z(), v.z(), sq);
-                sq = sycl::fma(v.w(), v.w(), sq);
-            }
-        } else {
-            for (uint32_t d = lid; d < D; d += lsz) {
-                const float v = bt[d];
-                sq = sycl::fma(v, v, sq);
-            }
+        for (uint32_t d = lid; d < D; d += lsz) {
+            const float v = bt[d];
+            sq = sycl::fma(v, v, sq);
         }
         sq = sycl::reduce_over_group(sg, sq, sycl::plus<float>());
         if (lane == 0u) smem[sg_id] = sq;
