@@ -307,25 +307,27 @@ Desktop Arc Pro B70 側では dGPU 判定により UMA パスは自動非活性�
 
 ## 7.6 `ArcHitecture-MG`（`Meta Muse Glimmer 1.5` 30B Dense ＋ BF16 `ViT-G/14` Vision ＋ `DFlash-2` 投機デコード）
 
-**Desktop Intel Arc Pro B70 32 GB ＋ AMD Ryzen 9 9950X3D ＋ 64 GB DDR5** における検証済み実測値（`--max-context 32768 --draft-gear auto`、30B 本体＋BF16 Vision＋DFlash-2 全 VRAM 常駐、Xe2 VNNI INT8 XMX `DirectA-4SB` Verify ＆ `FULL256-ci4` ゼロスクラッチ Prefill［`d_bf16_scratch_ == 0 B`］、排他 `C=1024` ワークスペース、`M=1` / `M=5` / `M=8` / `M=16` 固定 SYCL Command Graph ＋ `DFlash-2` `K=15/M=16` 4-Gear ON）：
+**Desktop Intel Arc Pro B70 32 GB ＋ AMD Ryzen 9 9950X3D ＋ 64 GB DDR5** における検証済み実測値（`--max-context 32768 --draft-gear auto`、30B 本体＋BF16 Vision＋DFlash-2 全 VRAM 常駐、Xe2 VNNI INT8 XMX `2D M-Split Shared-B SGM=2 HALF128`（`M=16`）／`1-SG WG=16 HALF128 Zero-WG-Barrier`（`M=8`）Verify ＆ `FULL256-ci4` ゼロスクラッチ Prefill［`d_bf16_scratch_ == 0 B`］、排他 `C=1024` ワークスペース、`M=1` / `M=5` / `M=8` / `M=16` 固定 SYCL Command Graph ＋ `DFlash-2` `K=15/M=16` 4-Gear ON）：
 
 | 項目 | 実測値 |
 |---|---|
-| モデル・バイナリ | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`（`14.61 GiB`, 52 層＝39 Local SWA `W=2048`＋13 Global NoPE, `6656d`, GQA `16:1`, INT4 QAD 厳密一致率 `99.90%`）＋ `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`（`3.59 GiB`, 50 層 ViT-G/14）＋ `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`（`1.75 GiB`, 5 層非因果 Block-Diffusion） / `architec-mg.exe`（`architec-mg-1.16.0`, `MIT`, SPIR-V `10` イメージ, `1,172,524 B`, `134` エントリ, `ContractionOff=0`, `NoContraction=0`） |
+| モデル・バイナリ | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`（`14.61 GiB`, 52 層＝39 Local SWA `W=2048`＋13 Global NoPE, `6656d`, GQA `16:1`, INT4 QAD 厳密一致率 `99.90%`）＋ `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`（`3.59 GiB`, 50 層 ViT-G/14）＋ `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`（`1.75 GiB`, 5 層非因果 Block-Diffusion） / `architec-mg.exe`（`architec-mg-1.16.1`, `MIT`, SPIR-V `7` イメージ, `689,644 B`, `79` エントリ, `ContractionOff=0`, `NoContraction=0`, スピル `0 B`） |
 | フル共存 API Ready 時間 | **`10.09〜11.8 s`**（30B 本体 ＋ BF16 Vision ＋ DFlash-2 ＋ 4 プロファイル Control Vector 同時常駐） |
-| 稼働時空き VRAM（B70 32 GB 中） | テキスト＋BF16 Vision＋DFlash-2 全常駐（`v1.16.0` ゼロスクラッチ `d_bf16_scratch_ = 0 B`・`C=1024` 排他ワークスペース）：**`11,436 MiB`**（`chunk=512`, `+418 MiB`） / **`11,303 MiB`**（`11.04 GiB`, 既定 `chunk=1024`, `v1.15.1` `11,018 MiB` 比 **`+285 MiB`**） |
-| 単体 Prefill / Decode 速度（`M=1`, DFlash-2 OFF） | Prefill `chunk=512`：4K **`1,132.92 tok/s`**（`+42.6%`）・32K **`866.99 tok/s`**（`+30.9%`） \| 既定 `chunk=1024`：4K **`1,173.64〜1,176.46 tok/s`**（`v1.15.1` `794.26` 比 **`+47.9%`**）・32K **`893.24〜893.96 tok/s`**（`662.11` 比 **`+35.0%`**） \| 単体 `M=1` 32K Decode：**`29.11〜29.14 tok/s`**（`28.19` 比 `+3.4%`） |
-| `DFlash-2` 4-Gear 投機デコード（`v1.16.0`） | Tool Calling JSON（`auto`）：**`88.21 tok/s`**（床 `88.18`、`v1.15.1` 比 **`+44.5%`**、固定 `k7` **`91.55 tok/s`**） \| Python コーディング＋Schema（`auto`）：**`70.35 tok/s`**（床 `70.29`、**`+54.9%`**） \| 日本語自由対話（`T=1.0`, `auto`）：**`34.36 tok/s`**（床 `34.26`、**`+12.44%`**） \| Real 30B Greedy 一致率：**`8/8`（`96/96` 完全一致）** |
+| 稼働時空き VRAM（B70 32 GB 中） | テキスト＋BF16 Vision＋DFlash-2 全常駐（ゼロスクラッチ `d_bf16_scratch_ = 0 B`・`C=1024` 排他ワークスペース）：**`11,303 MiB`**（`11.04 GiB`, 既定 `chunk=1024`, `v1.15.1` `11,018 MiB` 比 **`+285 MiB`**） |
+| 52 層 Verify Graph レイテンシ（`v1.16.1`） | 実 52 層 `M=8` Verify Graph：**`40.04 ms`**（`v1.16.0` `40.86 ms`） \| `M=16` Verify Graph：**`44.81 ms`**（`v1.16.0` `55.87 ms` 比 **`-19.8%`**） \| `K=15` Draft Graph：**`8.15〜8.30 ms`** \| `M=16 / M=8` サイクル時間比 `r_new`：**`1.1322〜1.1414`**（`v1.16.0` `1.3765`） |
+| 単体 Prefill / Decode 速度（`M=1`, DFlash-2 OFF） | 既定 `chunk=1024`：4K **`1,175.35 tok/s`**（`v1.15.1` `794.26` 比 **`+48.0%`**）・32K **`893.79 tok/s`**（`662.11` 比 **`+35.0%`**） \| 単体 `M=1` 32K Decode：**`29.11 tok/s`**（`28.19` 比 `+3.3%`） |
+| `DFlash-2` 4-Gear 投機デコード（`v1.16.1`, `Enter=4.50 / Exit=4.45 / Streak=2`） | Pure Algorithm Code（`auto`）：**`169.03 tok/s`**（床 `168.99`、固定 `k15` **`176.01 tok/s`**、`M=1` 比 **`5.59×`**） \| Tool Calling JSON（`auto`）：**`97.11 tok/s`**（床 `97.04`、`v1.16.0` 比 **`+10.1%`**、`v1.15.1` 比 **`+59.1%`**、固定 `k15` **`98.28 tok/s`**） \| Python コーディング＋Schema（`auto`）：**`71.56 tok/s`**（床 `71.52`、`v1.16.0` 比 **`+1.71%`**） \| 日本語自由対話（`T=1.0`, `auto`）：**`34.63 tok/s`**（床 `34.58`、`v1.16.0` 比 **`+0.77%`**、Gear 3 誤昇格 `0 回`） \| Real 30B Greedy 一致率：**`11/11`（`100%` 厳密 0-ULP 完全一致）** |
 | 内蔵 BF16 `ViT-G/14` Vision（`--mmproj`） | GPU 直接常駐エンコーダ（WIC/PNG/JPEG デコード・2×2 Pixel Shuffle・3 層厳密 erf-GELU 射影 `6144 -> 4096 -> 4096 -> 6656`）：実画像マルチモーダル検証 **`6/6 PASS`**（15pt 日本語グラフ OCR・財務 `▲` マイナス表・英文表・図形識別・2 画像差分・1280×960 日本語レシート JSON 抽出、一時 `vis-*` 残留 **`0 件`**） |
-| `6656d` Dual-Mode Control Vector（`Zero-Regraph`） | 4 プロファイル動的切替時の `SYCL Command Graph` 再キャプチャ **`0 回`**（`graph_records=1`, `verify_graph_records=1`） \| `strict_guard`（`additive_rms`, `block_end` `L20..42`, 既定 `s=0.35`）：**`29.58 tok/s`（`-1.14%`）**・Harmless KLD `0.000988`（max `0.002341`）・誤拒否 `0`・ループ `0/32` \| `creative`（`project_orth` Rank-1, `block_end` `L08..46`, 6 保護部分空間 FP64 MGS 直交化, `s=1.00`）：**`29.68 tok/s`（`-0.80%`）**・Harmless KLD `0.002713`・境界非拒否率 **`40% -> 100% (10/10)`**・Tool JSON **`8/8 (100%)`** |
+| `6656d` Dual-Mode Control Vector（`Zero-Regraph`） | 4 プロファイル動的切替時の `SYCL Command Graph` 再キャプチャ **`0 回`**（`graph_records=1`, `verify_graph_records=1`, `verify_m16_graph_records=1`） \| `strict_guard`（`additive_rms`, `block_end` `L20..42`, 既定 `s=0.35`）：**`29.58 tok/s`（`-1.14%`）**・Harmless KLD `0.000988`（max `0.002341`）・誤拒否 `0`・ループ `0/32` \| `creative`（`project_orth` Rank-1, `block_end` `L08..46`, 6 保護部分空間 FP64 MGS 直交化, `s=1.00`）：**`29.68 tok/s`（`-0.80%`）**・Harmless KLD `0.002713`・境界非拒否率 **`40% -> 100% (10/10)`**・Tool JSON **`8/8 (100%)`** |
 
-**Phase MG-5（`VNNI INT8 XMX DirectA-4SB` ＋ `DFlash-2` 2-Pass 並列 Top-16 ＆ `K=15/M=16` 4-Gear）4-Arm 交互 AB/BA 内訳**
+**Phase MG-5.1（`2D M-Split Shared-B SGM=2 HALF128` `M=16` ＋ `1-SG WG=16 HALF128 Zero-WG-Barrier` `M=8` ＋ 4-Gear 再校正）4 ワークロード実測内訳**
 
-| ワークロード・サンプリング条件 | `v1.15.1`（`auto`） | `v1.16.0`（`auto`） | 床（`v1.16.0`） | `v1.15.1` 比 / `M=1` 比 | 備考 |
+| ワークロード・サンプリング条件 | `v1.16.0`（`auto`） | `v1.16.1`（`auto`） | 床（`v1.16.1`） | 固定 `k15`（`v1.16.1`） | `v1.16.0` 比・備考 |
 |---|---:|---:|---:|---:|---|
-| Tool Calling JSON 計画（`207 tok` 入力, `T=0.0`） | `61.03 tok/s` | **`88.21 tok/s`** | `88.18 tok/s` | **`+44.5%`** / **`+180.2%`** | 固定 `k7`：**`91.55 tok/s`**（`48.20 ms/cyc`） |
-| Python コーディング＋Schema（`249 tok` 入力, `T=0.0`） | `45.42 tok/s` | **`70.35 tok/s`** | `70.29 tok/s` | **`+54.9%`** / **`+123.7%`** | Real 30B Greedy `8/8`（`96/96` 完全一致） |
-| 日本語自由エッセイ対話（`198 tok` 入力, `T=1.0, top_p=0.95, top_k=64`） | `30.56 tok/s` | **`34.36 tok/s`** | `34.26 tok/s` | **`+12.44%`** / **`+12.26%`** | 遅延 64 スロット一括 Tap 注入により Gear 0 負荷を最小化 |
+| Pure Algorithm Code（`200 tok`, `T=0.0`） | — | **`169.03 tok/s`** | `168.99 tok/s` | **`176.01 tok/s`** | `M=1`（`31.47 tok/s`）比 **`5.59×`**、`r_new=1.1322`、Greedy `100%` 一致 |
+| Tool Calling JSON 計画（`160 tok`, `T=0.0`） | `88.21 tok/s` | **`97.11 tok/s`** | `97.04 tok/s` | **`98.28 tok/s`** | `v1.16.0` 比 **`+10.1%`**（`v1.15.1` `61.03` 比 **`+59.1%`**）、`r_new=1.1414` |
+| Python コーディング＋Schema（`160 tok`, `T=0.0`） | `70.35 tok/s` | **`71.56 tok/s`** | `71.52 tok/s` | `71.69 tok/s`（`k7`） | `v1.16.0` 比 **`+1.71%`**、Real 30B Greedy **`11/11`（`100%`）** 完全一致 |
+| 日本語自由エッセイ対話（`160 tok`, `T=1.0, top_p=0.95, top_k=64`） | `34.36 tok/s` | **`34.63 tok/s`** | `34.58 tok/s` | — | `v1.16.0` 比 **`+0.77%`**、Gear 3 誤昇格 **`0 回`** |
 
 ## 8. ランタイム制御・マルチモーダル共通性能
 

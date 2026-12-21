@@ -3,6 +3,23 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.16.1] - 2026-12-22
+
+**Single-binary patch release for `ArcHitecture-MG` (`architec-mg.exe`, `architec-mg-1.16.1`): introduces Xe2 Phase MG-5.1 2D M-Split Shared-B `SGM=2 HALF128` (`M=16`, WG=64, 5 KiB SLM, GRF-128, 0 B spill) and 1-SG `WG=16 HALF128` Zero-WG-Barrier (`M=8`, tail-wave-free, 0 WG barriers) Q4_K kernels plus B70 `r_new=1.132-1.141` 4-Gear hysteresis recalibration (`Enter=4.50`, `Exit=4.45`, `FullStreak=2`) — lifting Pure Algorithm Code to `169.03 tok/s` `auto` / `176.01 tok/s` `k15` (`5.59x` vs `M=1`) and Tool Calling JSON to `97.11 tok/s` `auto` (`+10.1%` vs `v1.16.0`, `+59.1%` vs `v1.15.1`) / `98.28 tok/s` `k15` with `11/11` (`100%`) strict 0-ULP Greedy parity — while keeping all 12 other binaries 0-line modified and 1-byte SHA-256 identical to `v1.16.0`.**
+
+All 12 untouched binaries (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`, `architec-ds4-quant.exe`, `architec-m5.exe`, `architec-vision.exe`, `architec-ds4-vision.exe`, `architec-launcher.exe`, `architec-dequant.exe`, `architec-device.exe`, `architec-gguf.exe`, `architec-plan.exe`) remain **0-line modified** and **1-byte SHA-256 identical** to `v1.16.0` (zero changes to `CMakeLists.txt`, `engine/`, `include/`, `engine_q4/`, `include_q4/`, `engine_ds4/`, `engine_m5/`, `own/runtime/`, `own/vision/`, or `own/launcher/`). Only `architec-mg.exe` (`architec-mg-1.16.1`) is rebuilt (`generic-x86_64-v3`, `avx512_in_generic == 0`, `dll_count == 0`, `20/20` zero-deps audit PASS).
+
+### Improved
+- **`ArcHitecture-MG` Phase MG-5.1 (`architec-mg-1.16.1`, `engine_mg/`, `include_mg/`, `own/mg/`)**:
+  - Replaced medium-N (`rows_all <= 8,192`) `M=16` verify GEMM with a 2D M-Split Shared-B `SGM=2 HALF128` kernel (`WG=64`, `5 KiB` SLM, GRF-128, `0 B` register spill) and `M=8` verify GEMM with a 1-SG `WG=16 HALF128` Zero-WG-Barrier kernel (zero tail waves, `0` work-group barriers), reducing real 52-layer `M=16` Verify Graph latency from `55.87 -> 44.81 ms` (**`-19.8%`**), `M=8` Verify Graph from `40.86 -> 40.04 ms`, `K=15` Draft Graph from `9.55 -> 8.15-8.30 ms`, and `M=16 / M=8` cycle-time ratio `r_new` from `1.3765 -> 1.1322-1.1414`.
+  - Recalibrated 4-Gear dynamic switching thresholds for `r_new = 1.132-1.141` (`Enter=4.50`, `Exit=4.45`, `FullStreak=2u`) and expanded unit test coverage in `tests/archi_mg_dflash_test.cpp` (`131/131` 0-ULP PASS).
+  - Verified Arc Pro B70 32 GB results:
+    - **Pure Algorithm Code (`200 tok`, `T=0.0`)**: `auto` **`169.03 tok/s`** (floor `168.99`), fixed `k15` **`176.01 tok/s`** (**`5.59x`** vs `M=1` `31.47 tok/s`).
+    - **Tool Calling JSON (`160 tok`, `T=0.0`)**: `auto` **`97.11 tok/s`** (floor `97.04`, **`+10.1%`** vs `v1.16.0` `88.21`, **`+59.1%`** vs `v1.15.1` `61.03`), fixed `k15` **`98.28 tok/s`**.
+    - **Coding Python + Schema (`160 tok`, `T=0.0`)**: `auto` **`71.56 tok/s`** (floor `71.52`, **`+1.71%`** vs `v1.16.0` `70.35`).
+    - **Japanese Free Essay (`160 tok`, `T=1.0, top_p=0.95, top_k=64`)**: `auto` **`34.63 tok/s`** (floor `34.58`, **`+0.77%`** vs `v1.16.0` `34.36`, `0` Gear 3 false escalations).
+    - **Prefill & Footprint**: 4K / 32K Prefill (`chunk=1024`) **`1,175.35` / `893.79 tok/s`**, full co-resident free VRAM **`11,303 MiB`** (`d_bf16_scratch_ == 0 B`), strict 0-ULP Greedy parity **`11/11` (`100%`)** (`gr=1, vgr=1, vm16=1`), SPIR-V **`7` images / `689,644 B` / `79` entries / `ContractionOff=0` / `NoContraction=0` / `depends_on=0` / `spill=0 B`**.
+
 ## [1.16.0] - 2026-12-21
 
 **Major unified performance and capability upgrade across all three primary Arc Pro B70 inference families: `ArcHitecture-MG` (`architec-mg-1.16.0`, Phase MG-5 VNNI INT8 XMX + Zero-Scratch `C=1024` Prefill + DFlash-2 `K=15/M=16` 4-Gear up to `88.21 tok/s` [`+44.5%` vs `v1.15.1`; fixed `k7` `91.55 tok/s`]), `ArcHitecture-M5` (`architec-m5-1.16.0`, Phase M5-SPEED-B Full-262K Shared FP8 Head + Hybrid `blk.40` MTP-3 + Multi-Width `W=2..5` Doorbell Verify SYCL Command Graph up to `67.87 tok/s` [`+93.1%` vs `off`], `44/44` lossless Greedy parity), and `Qwen3.8` / `Qwen4` (`architec.exe` / `architec-q4.exe` ControlVector v4 Rank-1..6 `branch_writes` + Direct-I/O double-buffered `blk.40` MTP fast load `0.42 s -> 0.16-0.20 s` + `--mtp-adaptive-window b70`) — while keeping all 8 untouched binaries (`architec-ds4.exe`, `architec-ds4-quant.exe`, `architec-vision.exe`, `architec-ds4-vision.exe`, `architec-dequant.exe`, `architec-device.exe`, `architec-gguf.exe`, `architec-plan.exe`) 1-byte SHA-256 identical to `v1.15.1`.**
