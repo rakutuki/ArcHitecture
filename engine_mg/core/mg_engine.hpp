@@ -1258,41 +1258,45 @@ public:
         const bool int8_xmx_ok = kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q_->get_device());
         kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, 16u, D);
         q_->wait();
-        double m8_wq_old = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.wq.ptr, DL0.wgate.ptr, d_x_q81_, d_q_, d_gate_, 8u, QD, D, false, nullptr); });
-        double m8_wq_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wq.ptr, DL0.wgate.ptr, d_x_q81_, d_q_, d_gate_, 8u, QD, D, false, nullptr); });
-        double m8_wk_old = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 8u, KVD, D, false, nullptr); });
-        double m8_wk_w32 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 8u, KVD, D, false, nullptr, 2); });
-        double m8_wk_w64 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 8u, KVD, D, false, nullptr, 1); });
-        double m8_wo_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wo.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, QD, false, nullptr); });
-        double m8_fg_old = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 8u, FF, D, false, nullptr); });
-        double m8_fg_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 8u, FF, D, false, nullptr); });
-        double m8_fd_old = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, FF, false, nullptr); });
-        double m8_fd_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, FF, false, nullptr); });
+        double m8_wq_old  = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.wq.ptr, DL0.wgate.ptr, d_x_q81_, d_q_, d_gate_, 8u, QD, D, false, nullptr); });
+        double m8_wq_w128 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.wq.ptr, DL0.wgate.ptr, d_x_q81_, d_q_, d_gate_, 8u, QD, D, false, nullptr, 0); });
+        double m8_wq_xmx  = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wq.ptr, DL0.wgate.ptr, d_x_q81_, d_q_, d_gate_, 8u, QD, D, false, nullptr); });
+        double m8_wk_old  = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 8u, KVD, D, false, nullptr); });
+        double m8_wk_1sg  = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 8u, KVD, D, false, nullptr); });
+        double m8_wo_xmx  = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wo.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, QD, false, nullptr); });
+        double m8_fg_old  = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 8u, FF, D, false, nullptr); });
+        double m8_fg_w128 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 8u, FF, D, false, nullptr, 0); });
+        double m8_fg_xmx  = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 8u, FF, D, false, nullptr); });
+        double m8_fd_old  = bench_ms(5, [&] { kernels::launch_mg_q4k_gemm_multicol_dp4a(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, FF, false, nullptr); });
+        double m8_fd_w128 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, FF, false, nullptr, 0); });
+        double m8_fd_xmx  = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 8u, D, FF, false, nullptr); });
 
         double m16_wq_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wq.ptr, DL0.wgate.ptr, d_x_q81_, d_q_, d_gate_, 16u, QD, D, false, nullptr); });
-        double m16_wk_w32 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 16u, KVD, D, false, nullptr, 5); });
+        double m16_wk_1sg = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wk.ptr, DL0.wv.ptr, d_x_q81_, d_k_, d_v_, 16u, KVD, D, false, nullptr); });
         double m16_wo_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.wo.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 16u, D, QD, false, nullptr); });
         double m16_fg_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, 16u, FF, D, false, nullptr); });
         double m16_fd_xmx = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, 16u, D, FF, false, nullptr); });
 
         emit("M=8 wq+wgate SLM-int2 (old)", m8_wq_old, 2.0 * static_cast<double>(DL0.wq.nbytes));
-        emit("M=8 wq+wgate VNNI-XMX (new)", m8_wq_xmx, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        emit("M=8 wq+wgate VNNI W128", m8_wq_w128, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        emit("M=8 wq+wgate VNNI 1SG-20", m8_wq_xmx, 2.0 * static_cast<double>(DL0.wq.nbytes));
         emit("M=8 wk+wv SLM-int2 (old)", m8_wk_old, 2.0 * static_cast<double>(DL0.wk.nbytes));
-        emit("M=8 wk+wv VNNI-XMX WN=32", m8_wk_w32, 2.0 * static_cast<double>(DL0.wk.nbytes));
-        emit("M=8 wk+wv VNNI-XMX WN=64", m8_wk_w64, 2.0 * static_cast<double>(DL0.wk.nbytes));
-        emit("M=8 wo VNNI-XMX (new)", m8_wo_xmx, static_cast<double>(DL0.wo.nbytes));
+        emit("M=8 wk+wv VNNI 1SG-20", m8_wk_1sg, 2.0 * static_cast<double>(DL0.wk.nbytes));
+        emit("M=8 wo VNNI 1SG-20", m8_wo_xmx, static_cast<double>(DL0.wo.nbytes));
         emit("M=8 ffn_g+u SLM-int2 (old)", m8_fg_old, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("M=8 ffn_g+u VNNI-XMX (new)", m8_fg_xmx, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("M=8 ffn_g+u VNNI W128", m8_fg_w128, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("M=8 ffn_g+u VNNI 1SG-20", m8_fg_xmx, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
         emit("M=8 ffn_down SLM-int2 (old)", m8_fd_old, static_cast<double>(DL0.ffn_down.nbytes));
-        emit("M=8 ffn_down VNNI-XMX (new)", m8_fd_xmx, static_cast<double>(DL0.ffn_down.nbytes));
-        emit("M=16 wq+wgate VNNI-XMX", m16_wq_xmx, 2.0 * static_cast<double>(DL0.wq.nbytes));
-        emit("M=16 wk+wv VNNI-XMX WN=32", m16_wk_w32, 2.0 * static_cast<double>(DL0.wk.nbytes));
-        emit("M=16 wo VNNI-XMX", m16_wo_xmx, static_cast<double>(DL0.wo.nbytes));
-        emit("M=16 ffn_g+u VNNI-XMX", m16_fg_xmx, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("M=16 ffn_down VNNI-XMX", m16_fd_xmx, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("M=8 ffn_down VNNI W128", m8_fd_w128, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("M=8 ffn_down VNNI 1SG-20", m8_fd_xmx, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("M=16 wq+wgate VNNI 1SG-20", m16_wq_xmx, 2.0 * static_cast<double>(DL0.wq.nbytes));
+        emit("M=16 wk+wv VNNI 1SG-20", m16_wk_1sg, 2.0 * static_cast<double>(DL0.wk.nbytes));
+        emit("M=16 wo VNNI 1SG-20", m16_wo_xmx, static_cast<double>(DL0.wo.nbytes));
+        emit("M=16 ffn_g+u VNNI 1SG-20", m16_fg_xmx, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("M=16 ffn_down VNNI 1SG-20", m16_fd_xmx, static_cast<double>(DL0.ffn_down.nbytes));
 
-        const double est_m8_mm = 52.0 * (m8_wq_xmx + m8_wk_w32 + m8_wo_xmx + m8_fg_xmx + m8_fd_xmx);
-        const double est_m16_mm = 52.0 * (m16_wq_xmx + m16_wk_w32 + m16_wo_xmx + m16_fg_xmx + m16_fd_xmx);
+        const double est_m8_mm = 52.0 * (m8_wq_xmx + m8_wk_1sg + m8_wo_xmx + m8_fg_xmx + m8_fd_xmx);
+        const double est_m16_mm = 52.0 * (m16_wq_xmx + m16_wk_1sg + m16_wo_xmx + m16_fg_xmx + m16_fd_xmx);
         std::snprintf(buf, sizeof(buf),
                       "  >> Est 52-layer Q4_K MatMul (int8_xmx=%s): M=8 %.2f ms (%.1f GB/s) | M=16 %.2f ms (%.1f GB/s)\n",
                       int8_xmx_ok ? "YES" : "NO",

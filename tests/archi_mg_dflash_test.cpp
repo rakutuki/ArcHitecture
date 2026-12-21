@@ -357,21 +357,25 @@ int main() {
                 return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
             };
             const double wbytes = 2.0 * static_cast<double>(w1.size());
-            const double ms_m1  = bench_ms(6, [&] { launch_mg_gemv_t1_pair(q, dw1, kMgGgmlQ4_K, dY1, dw2, kMgGgmlQ4_K, dY2, dX, N_b, K_b, dXq); });
-            const double ms_old = bench_ms(6, [&] { launch_mg_q4k_gemm_multicol_dp4a(q, dw1, dw2, dXq, dY1, dY2, 8u, N_b, K_b, false, nullptr); });
-            const double ms_m8  = bench_ms(6, [&] { launch_mg_q4k_vnni_xmx(q, dw1, dw2, dXq, dY1, dY2, 8u, N_b, K_b, false, nullptr); });
-            const double ms_m16 = bench_ms(6, [&] { launch_mg_q4k_vnni_xmx(q, dw1, dw2, dXq, dY1, dY2, 16u, N_b, K_b, false, nullptr); });
-            const double ms_p64 = bench_ms(4, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, T_pf, N_b, K_b, false, nullptr, 7); });
-            const double ms_p128= bench_ms(4, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, T_pf, N_b, K_b, false, nullptr, 8); });
+            const double ms_m1    = bench_ms(6, [&] { launch_mg_gemv_t1_pair(q, dw1, kMgGgmlQ4_K, dY1, dw2, kMgGgmlQ4_K, dY2, dX, N_b, K_b, dXq); });
+            const double ms_old   = bench_ms(6, [&] { launch_mg_q4k_gemm_multicol_dp4a(q, dw1, dw2, dXq, dY1, dY2, 8u, N_b, K_b, false, nullptr); });
+            const double ms_m8_w128 = bench_ms(6, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, 8u, N_b, K_b, false, nullptr, 0); });
+            const double ms_m8_s16  = bench_ms(6, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, 8u, N_b, K_b, false, nullptr, 9); });
+            const double ms_m8_s20  = bench_ms(6, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, 8u, N_b, K_b, false, nullptr, 10); });
+            const double ms_m8_g128 = bench_ms(6, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, 8u, N_b, K_b, false, nullptr, 13); });
+            const double ms_m16_w128= bench_ms(6, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, 16u, N_b, K_b, false, nullptr, 3); });
+            const double ms_m16_s16 = bench_ms(6, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, 16u, N_b, K_b, false, nullptr, 11); });
+            const double ms_m16_s20 = bench_ms(6, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, 16u, N_b, K_b, false, nullptr, 12); });
+            const double ms_p64   = bench_ms(4, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, T_pf, N_b, K_b, false, nullptr, 7); });
+            const double ms_p128  = bench_ms(4, [&] { launch_mg_q4k_vnni_xmx_variant(q, dw1, dw2, dXq, dY1, dY2, T_pf, N_b, K_b, false, nullptr, 8); });
             std::fprintf(stderr,
                          "[mg-dflash-test] [BENCH-Xe2 pair 2x(4096x4096) %.2f MB] M=1 %.3f ms (%.1f GB/s) | "
-                         "M=8 SLM-int2 %.3f ms (%.1f GB/s) vs VNNI-XMX %.3f ms (%.1f GB/s, %.2fx) | "
-                         "M=16 VNNI-XMX %.3f ms (%.1f GB/s) | T=128 WM64 %.3f ms / WM128 %.3f ms\n",
+                         "M=8 SLM %.3f / W128 %.3f / 1SG-16 %.3f / 1SG-20 %.3f (%.1f GB/s) / 1SG-WG128 %.3f ms | "
+                         "M=16 W128 %.3f / 1SG-16 %.3f / 1SG-20 %.3f (%.1f GB/s) | T=128 WM64 %.3f / WM128 %.3f ms\n",
                          wbytes / 1e6,
                          ms_m1, wbytes / (ms_m1 * 1e6),
-                         ms_old, wbytes / (ms_old * 1e6),
-                         ms_m8, wbytes / (ms_m8 * 1e6), ms_old / ms_m8,
-                         ms_m16, wbytes / (ms_m16 * 1e6),
+                         ms_old, ms_m8_w128, ms_m8_s16, ms_m8_s20, wbytes / (ms_m8_s20 * 1e6), ms_m8_g128,
+                         ms_m16_w128, ms_m16_s16, ms_m16_s20, wbytes / (ms_m16_s20 * 1e6),
                          ms_p64, ms_p128);
             sycl::free(dw1, q); sycl::free(dw2, q); sycl::free(dX, q);
             sycl::free(dY1, q); sycl::free(dY2, q); sycl::free(dXq, q);
