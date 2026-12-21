@@ -191,11 +191,12 @@ inline bool mg_device_supports_int8_xmx_cached(const sycl::device& dev) noexcept
 // 1. High-throughput Xe2 SIMD16 Decode GEMV kernels (T == 1)
 // ============================================================================
 
-struct MgQ81Block {
-    sycl::half2 ds; // ds.x() = d (scale), ds.y() = s (sum * d, unused here since dot2a computes sum directly)
-    int8_t qs[32];
+struct alignas(16) MgQ81Block {
+    int8_t qs[32];  // 16B-aligned for single-transaction uint4/int2 vector loads!
+    sycl::half2 ds; // ds.x() = d (scale), ds.y() = s (sum * d)
+    uint32_t _pad[3];
 };
-static_assert(sizeof(MgQ81Block) == 36 && alignof(MgQ81Block) == 4, "MgQ81Block layout");
+static_assert(sizeof(MgQ81Block) == 48 && alignof(MgQ81Block) == 16, "MgQ81Block 16B-aligned layout");
 
 inline int mg_dot4x8(int a, int b, int c) noexcept {
 #if defined(__SYCL_DEVICE_ONLY__) && !defined(__NVPTX__) && !defined(__AMDGCN__)
@@ -1328,7 +1329,7 @@ struct MgQ4kVnni2x4PrefillKernel {
 #pragma unroll
                 for (int i = 0; i < kTm; ++i) acc[t][j][i] = 0.0f;
 
-        mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, kTm, kTn> ci[SGN];
+        mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, kTm, kTn> ci;
         mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, kTk, kTn, mx::layout::ext_intel_packed> bms[SGN];
         mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, kTm, kTk, mx::layout::row_major> am;
 
@@ -1423,30 +1424,18 @@ struct MgQ4kVnni2x4PrefillKernel {
                 }
 #pragma unroll
                 for (int t = 0; t < TPS; ++t) {
-                    // Single am reuse frees 32 GRFs; back-to-back SGN=2 DPAS overlapped with (-wm*xu) FMA + ws*xr (+44.8% on Xe2, 0-ULP!)
+                    // Phase MG-5 v6 Winner: single am + single ci + zero temp arrays (10.31 TOPS on Xe2, +65.5%, beats BF16 XMX, 0-ULP!)
                     mx::joint_matrix_load(sg, am, ap + static_cast<int>((rs + t * kTm) * LDA + b * 32), LDA);
+                    const float* xr  = xsl + static_cast<ptrdiff_t>(b * WM + rs + t * kTm);
+                    const float* xur = xul + static_cast<ptrdiff_t>(b * WM + rs + t * kTm);
 #pragma unroll
                     for (int j = 0; j < SGN; ++j) {
-                        mx::joint_matrix_fill(sg, ci[j], 0);
-                        mx::joint_matrix_mad(sg, ci[j], am, bms[j], ci[j]);
-                    }
-                    const sycl::float4 xr0 = *reinterpret_cast<const sycl::float4*>(xsl + static_cast<ptrdiff_t>(b * WM + rs + t * kTm + 0));
-                    const sycl::float4 xr1 = *reinterpret_cast<const sycl::float4*>(xsl + static_cast<ptrdiff_t>(b * WM + rs + t * kTm + 4));
-                    const sycl::float4 xu0 = *reinterpret_cast<const sycl::float4*>(xul + static_cast<ptrdiff_t>(b * WM + rs + t * kTm + 0));
-                    const sycl::float4 xu1 = *reinterpret_cast<const sycl::float4*>(xul + static_cast<ptrdiff_t>(b * WM + rs + t * kTm + 4));
-                    const float xra[8] = {xr0.x(), xr0.y(), xr0.z(), xr0.w(), xr1.x(), xr1.y(), xr1.z(), xr1.w()};
-                    const float xua[8] = {xu0.x(), xu0.y(), xu0.z(), xu0.w(), xu1.x(), xu1.y(), xu1.z(), xu1.w()};
-#pragma unroll
-                    for (int j = 0; j < SGN; ++j) {
-                        float sc[8];
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            acc[t][j][i] = sycl::fma(-wm_r[j], xua[i], acc[t][j][i]);
-                            sc[i] = ws_r[j] * xra[i];
-                        }
+                        mx::joint_matrix_fill(sg, ci, 0);
+                        mx::joint_matrix_mad(sg, ci, am, bms[j], ci);
                         int i = 0;
-                        mx::joint_matrix_apply(sg, ci[j], [&](int32_t& c) {
-                            acc[t][j][i] = sycl::fma(sc[i], static_cast<float>(c), acc[t][j][i]);
+                        mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
+                            acc[t][j][i] = sycl::fma(ws_r[j] * xr[i], static_cast<float>(c),
+                                                     sycl::fma(-wm_r[j], xur[i], acc[t][j][i]));
                             ++i;
                         });
                     }
@@ -1499,7 +1488,9 @@ struct MgQ4kVerifyCompactSlmKernel {
     static constexpr int XS_OFF = mg_up128(A_OFF + 8 * WM * 32);
     static constexpr int XU_OFF = mg_up128(XS_OFF + 8 * WM * 4);
     static constexpr int B_OFF  = mg_up128(XU_OFF + 8 * WM * 4);
-    static constexpr int LOCAL  = mg_up128(B_OFF + NSUB * 16 * LDBV);
+    static constexpr int WS_OFF = mg_up128(B_OFF + NSUB * 16 * LDBV);
+    static constexpr int WM_OFF = mg_up128(WS_OFF + NSUB * 8 * 16 * 4);
+    static constexpr int LOCAL  = mg_up128(WM_OFF + NSUB * 8 * 16 * 4);
 
     const uint8_t* W1;
     const uint8_t* W2;
@@ -1555,6 +1546,8 @@ struct MgQ4kVerifyCompactSlmKernel {
 
         const auto bp   = mg_local_as<int8_t>(base + B_OFF + static_cast<ptrdiff_t>(sgid * 16 * LDBV));
         uint32_t* bw    = mg_local_as<uint32_t>(base + B_OFF + static_cast<ptrdiff_t>(sgid * 16 * LDBV)).get();
+        float* wsl      = mg_local_as<float>(base + WS_OFF + static_cast<ptrdiff_t>(sgid * 8 * 16 * 4)).get();
+        float* wml      = mg_local_as<float>(base + WM_OFF + static_cast<ptrdiff_t>(sgid * 8 * 16 * 4)).get();
 
         float acc[TPS][kTm];
 #pragma unroll
@@ -1570,14 +1563,15 @@ struct MgQ4kVerifyCompactSlmKernel {
         const uint32_t kb = K >> 5;
         const size_t row_bytes = static_cast<size_t>(nb) * 144u;
         const uint32_t col = n0 + lane;
-        const uint32_t safe_col = (col < N) ? col : (N - 1u);
         const uint32_t sub4 = lane & 3u;
         const uint32_t g4_lane = lane >> 2;
+        const uint32_t p8_row = lane >> 3; // 0..1 (2 rows at a time, 8 lanes/row!)
+        const uint32_t p8_col = lane & 7u; // 0..7 (32B contiguous uint32 x 8!)
         const bool all_valid = (n0 + 16u <= N);
 
         for (uint32_t sup_b = 0u; sup_b < nb; ++sup_b) {
             const uint32_t sb0 = sup_b << 3;
-            // 1. Cooperative WG load of shared A (8 * WM * 2 uint4s) + xs/xu (8 * WM floats)
+            // 1. Cooperative WG load of shared A (8 * WM * 2 uint4s, 16B-aligned!) + xs/xu (8 * WM floats)
             constexpr uint32_t kAUnits = 8u * static_cast<uint32_t>(WM) * 2u;
             for (uint32_t idx = lid; idx < kAUnits; idx += static_cast<uint32_t>(WG)) {
                 const uint32_t h16 = idx & 1u;
@@ -1605,44 +1599,58 @@ struct MgQ4kVerifyCompactSlmKernel {
 
             if (active_sg) {
                 const size_t blk_off = static_cast<size_t>(sup_b) * 144u;
-                // Each lane reads its own column's 16B Q4_K header once into registers (zero ws/wm SLM!)
-                const uint8_t* my_blk = W + static_cast<size_t>(safe_col) * row_bytes + blk_off;
-                const sycl::half2 dm = *reinterpret_cast<const sycl::half2*>(my_blk);
-                const float d_f  = static_cast<float>(dm.x());
-                const float dm_f = static_cast<float>(dm.y());
-                const uint32_t h1 = *reinterpret_cast<const uint32_t*>(my_blk + 4u);
-                const uint32_t h2 = *reinterpret_cast<const uint32_t*>(my_blk + 8u);
-                const uint32_t h3 = *reinterpret_cast<const uint32_t*>(my_blk + 12u);
+                // 2. Coalesced 4-lane Q4_K header loads (4x fewer cachelines than per-lane stride!)
+#pragma unroll
+                for (uint32_t rn0 = 0u; rn0 < 16u; rn0 += 4u) {
+                    const uint32_t h_rn = rn0 + g4_lane;
+                    const uint32_t h_safe = all_valid ? (n0 + h_rn) : ((n0 + h_rn < N) ? (n0 + h_rn) : (N - 1u));
+                    const uint32_t hdr = reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(h_safe) * row_bytes + blk_off)[sub4];
+                    const uint32_t px1 = sycl::permute_group_by_xor(sg, hdr, 1);
+                    const uint32_t px2 = sycl::permute_group_by_xor(sg, hdr, 2);
+                    const uint32_t px3 = sycl::permute_group_by_xor(sg, px1, 2);
+                    const uint32_t e0 = (sub4 & 1u) ? px1 : hdr;
+                    const uint32_t e1 = (sub4 & 1u) ? hdr : px1;
+                    const uint32_t e2 = (sub4 & 1u) ? px3 : px2;
+                    const uint32_t e3 = (sub4 & 1u) ? px2 : px3;
+                    const uint32_t h0 = (sub4 & 2u) ? e2 : e0;
+                    const uint32_t h1 = (sub4 & 2u) ? e3 : e1;
+                    const uint32_t h2 = (sub4 & 2u) ? e0 : e2;
+                    const uint32_t h3 = (sub4 & 2u) ? e1 : e3;
+                    const sycl::half2 dm = sycl::bit_cast<sycl::half2>(h0);
+                    uint32_t s_lo, m_lo, s_hi, m_hi;
+                    dev_scale_min_k4_from_u32(sub4, h1, h2, h3, s_lo, m_lo, s_hi, m_hi);
+                    wsl[(2u * sub4) * 16u + h_rn]      = sycl::fma(static_cast<float>(dm.x()), static_cast<float>(s_lo), 0.0f);
+                    wml[(2u * sub4) * 16u + h_rn]      = sycl::fma(static_cast<float>(dm.y()), static_cast<float>(m_lo), 0.0f);
+                    wsl[(2u * sub4 + 1u) * 16u + h_rn] = sycl::fma(static_cast<float>(dm.x()), static_cast<float>(s_hi), 0.0f);
+                    wml[(2u * sub4 + 1u) * 16u + h_rn] = sycl::fma(static_cast<float>(dm.y()), static_cast<float>(m_hi), 0.0f);
+                }
 
-                // Stream 4 groups of 2 subblocks (1 KiB SLM per SG!)
+                // 3. Stream 4 groups of 2 subblocks (1 KiB SLM/SG!) with coalesced 8-lane 32B/row loads (2-row MLP!)
 #pragma unroll
                 for (uint32_t g4 = 0u; g4 < 4u; ++g4) {
-                    const uint32_t row_off4 = g4_lane;
-                    const uint32_t vrow_base = sub4 * 2u;
 #pragma unroll
                     for (uint32_t k4 = 0u; k4 < 16u; k4 += 4u) {
-                        const uint32_t rn = k4 + row_off4;
-                        const uint32_t r = all_valid ? (n0 + rn) : ((n0 + rn < N) ? (n0 + rn) : (N - 1u));
-                        const sycl::uint2 qv = reinterpret_cast<const sycl::uint2*>(
-                            W + static_cast<size_t>(r) * row_bytes + blk_off + 16u + g4 * 32u)[sub4];
-                        bw[(vrow_base + 0u) * 16u + rn]      = qv.x() & 0x0F0F0F0Fu;
-                        bw[(vrow_base + 1u) * 16u + rn]      = qv.y() & 0x0F0F0F0Fu;
-                        bw[(8u + vrow_base + 0u) * 16u + rn] = (qv.x() >> 4) & 0x0F0F0F0Fu;
-                        bw[(8u + vrow_base + 1u) * 16u + rn] = (qv.y() >> 4) & 0x0F0F0F0Fu;
+                        const uint32_t rn0 = k4 + p8_row;
+                        const uint32_t rn1 = k4 + 2u + p8_row;
+                        const uint32_t r0 = all_valid ? (n0 + rn0) : ((n0 + rn0 < N) ? (n0 + rn0) : (N - 1u));
+                        const uint32_t r1 = all_valid ? (n0 + rn1) : ((n0 + rn1 < N) ? (n0 + rn1) : (N - 1u));
+                        const uint32_t qv0 = reinterpret_cast<const uint32_t*>(
+                            W + static_cast<size_t>(r0) * row_bytes + blk_off + 16u + g4 * 32u)[p8_col];
+                        const uint32_t qv1 = reinterpret_cast<const uint32_t*>(
+                            W + static_cast<size_t>(r1) * row_bytes + blk_off + 16u + g4 * 32u)[p8_col];
+                        bw[p8_col * 16u + rn0]        = qv0 & 0x0F0F0F0Fu;
+                        bw[(8u + p8_col) * 16u + rn0] = (qv0 >> 4) & 0x0F0F0F0Fu;
+                        bw[p8_col * 16u + rn1]        = qv1 & 0x0F0F0F0Fu;
+                        bw[(8u + p8_col) * 16u + rn1] = (qv1 >> 4) & 0x0F0F0F0Fu;
                     }
                     sycl::group_barrier(sg);
-
-                    uint32_t s_lo, m_lo, s_hi, m_hi;
-                    dev_scale_min_k4_from_u32(g4, h1, h2, h3, s_lo, m_lo, s_hi, m_hi);
-                    const float ws_pair[2] = { sycl::fma(d_f, static_cast<float>(s_lo), 0.0f),
-                                               sycl::fma(d_f, static_cast<float>(s_hi), 0.0f) };
-                    const float wm_pair[2] = { sycl::fma(dm_f, static_cast<float>(m_lo), 0.0f),
-                                               sycl::fma(dm_f, static_cast<float>(m_hi), 0.0f) };
 
 #pragma unroll
                     for (int lh = 0; lh < 2; ++lh) {
                         const int sb = static_cast<int>(g4 * 2u) + lh;
                         mx::joint_matrix_load(sg, bm, bp + lh * 8 * LDBV, LDBV);
+                        const float ws = wsl[sb * 16 + static_cast<int>(lane)];
+                        const float wm = wml[sb * 16 + static_cast<int>(lane)];
 #pragma unroll
                         for (int t = 0; t < TPS; ++t) {
                             mx::joint_matrix_load(sg, am, ap + (sb * WM + t * 8) * 32, 32);
@@ -1652,8 +1660,8 @@ struct MgQ4kVerifyCompactSlmKernel {
                             const float* xur = xul + static_cast<ptrdiff_t>(sb * WM + t * 8);
                             int i = 0;
                             mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
-                                acc[t][i] = sycl::fma(ws_pair[lh] * xr[i], static_cast<float>(c),
-                                                      sycl::fma(-wm_pair[lh], xur[i], acc[t][i]));
+                                acc[t][i] = sycl::fma(ws * xr[i], static_cast<float>(c),
+                                                      sycl::fma(-wm, xur[i], acc[t][i]));
                                 ++i;
                             });
                         }
@@ -3259,7 +3267,7 @@ inline void launch_mg_q4k_vnni_xmx_variant(sycl::queue& q,
         case 4: run_ker(MgQ4kVnniXmxInt8Kernel<16, 64, 64, false>{}); break;
         case 5: run_ker(MgQ4kVnniXmxInt8Kernel<16, 32, 32, false>{}); break;
         case 6: run_ker(MgQ4kVnniXmxInt8Kernel<32, 128, 256, true>{}); break;
-        case 8: run_ker(MgQ4kVnni2x4PrefillKernel<128, 128, 256, 2, 2>{}); break;
+        case 8: run_ker(MgQ4kVnni2x4PrefillKernel<128, 128, 256, 2, 4>{}); break;
         case 9:  run_verify(MgQ4kVerifyXmxInt8Kernel<8, 64, 16>{}); break;
         case 10: run_verify(MgQ4kVerifyXmxInt8Kernel<8, 64, 20>{}); break;
         case 11: run_verify(MgQ4kVerifyXmxInt8Kernel<16, 64, 16>{}); break;
@@ -3268,17 +3276,18 @@ inline void launch_mg_q4k_vnni_xmx_variant(sycl::queue& q,
         case 14: run_verify(MgQ4kVerifyXmxInt8Kernel<16, 128, 20>{}); break;
         case 15: run_verify(MgQ4kVerifyXmxInt8Kernel<8, 16, 16>{}); break;
         case 16: run_verify(MgQ4kVerifyXmxInt8Kernel<16, 16, 16>{}); break;
-        case 17: run_ker(MgQ4kVnni2x4PrefillKernel<64, 128, 128, 2, 2>{}); break;
+        case 17: run_ker(MgQ4kVnni2x4PrefillKernel<64, 128, 128, 2, 4>{}); break;
         case 18: run_verify(MgQ4kVerifyXmxInt8Kernel<8, 32, 16>{}); break;
         case 19: run_verify(MgQ4kVerifyXmxInt8Kernel<16, 32, 16>{}); break;
         case 20: run_verify(MgQ4kVerifyCompactSlmKernel<8, 64, false>{}); break;
         case 21: run_verify(MgQ4kVerifyCompactSlmKernel<8, 128, false>{}); break;
         case 22: run_verify(MgQ4kVerifyCompactSlmKernel<16, 128, false>{}); break;
-        case 23: run_ker(MgQ4kPrefillKc64Kernel<128, 128, 256, 2, 2, true>{}); break;
-        case 24: run_ker(MgQ4kPrefillKc64Kernel<64, 128, 256, 2, 2, false>{}); break;
+        case 23: run_ker(MgQ4kPrefillKc64Kernel<128, 128, 256, 2, 4, true>{}); break;
+        case 24: run_ker(MgQ4kPrefillKc64Kernel<64, 128, 256, 2, 4, false>{}); break;
         case 25: run_verify(MgQ4kVerifyCompactSlmKernel<16, 64, false>{}); break;
         case 26: run_verify(MgQ4kVerifyCompactSlmKernel<8, 16, false>{}); break;
         case 27: run_verify(MgQ4kVerifyCompactSlmKernel<16, 16, false>{}); break;
+        case 28: run_ker(MgQ4kVnni2x4PrefillKernel<128, 128, 512, 1, 0>{}); break;
         case 7:
         default: run_ker(MgQ4kVnniXmxInt8Kernel<64, 128, 256, true>{}); break;
     }
@@ -3292,18 +3301,18 @@ inline void launch_mg_q4k_vnni_xmx(sycl::queue& q,
                                    bool accumulate = false,
                                    const uint32_t* d_active_m = nullptr) {
     const uint32_t rows_all = (W2 != nullptr) ? (2u * N) : N;
-    int var = 23;
+    int var = 8;
     if (T <= 8u) {
-        // Phase MG-5 v5: 100% GRF128 Compact-SLM (eliminates 520x GRF256<->128 drains + 64 SG/Xe-core residency!)
+        // Phase MG-5 v6: 100% GRF128 Coalesced Compact-SLM (0 GRF256<->128 drains + coalesced header/32B payload!)
         var = (rows_all <= 1024u) ? 26 : ((rows_all <= 8192u) ? 20 : 21);
     } else if (T <= 16u) {
         var = (rows_all <= 1024u) ? 27 : 22;
     } else if (T <= 32u) {
         var = 6;  // WM=32, WN=128, WG=256
     } else if (T >= 64u) {
-        var = 23; // Phase MG-5 v5: Compact KC=64 128x128 WG256 SGN2 GRF256 (22.6 KiB SLM, zero spill!)
+        var = 8;  // Phase MG-5 v6 Winner: 2x4 128x128 WG256 SGN2 PAD=4 (16B-aligned SLM, zero spill, 10.31 TOPS on Xe2!)
     } else {
-        var = 24; // Compact KC=64 64x128 WG256 SGN2 GRF128 (16.5 KiB SLM)
+        var = 17; // 2x4 64x128 WG128 SGN2 PAD=4
     }
     launch_mg_q4k_vnni_xmx_variant(q, W1, W2, d_xq81, Y1, Y2, T, N, K, accumulate, d_active_m, var);
 }

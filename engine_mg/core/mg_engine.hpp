@@ -1402,10 +1402,10 @@ public:
         s += "\n=== Prefill T=512 Zero-Scratch On-the-Fly VNNI XMX Breakdown ===\n";
         const uint32_t Tp = (std::min)(512u, cfg_.prefill_chunk);
         double p_q81_d   = bench_ms(5, [&] { kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, Tp, D); });
-        double p_vnni_64 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 24); });
-        double p_vnni_128= bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 23); });
-        double p_fd_128  = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 23); });
-        double p_fd_g128 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 24); });
+        double p_vnni_64 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 28); });
+        double p_vnni_128= bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q81_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 8); });
+        double p_fd_128  = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 8); });
+        double p_fd_g128 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q81_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 28); });
         double p_attn_swa = bench_ms(3, [&] {
             kernels::launch_mg_prefill_attn(*q_, d_q_, KV0.d_k, KV0.d_v, d_attn_out_, 2048u, Tp,
                                             hp.num_attention_heads, hp.num_key_value_heads, hp.head_dim,
@@ -1417,10 +1417,10 @@ public:
                                             KV3.window_size, KV3.capacity_slots, false, hp.attn_kq_scale());
         });
         emit("q81_quant_batch(512x6656)", p_q81_d, static_cast<double>(Tp) * D * 4.0);
-        emit("vnni_xmx KC64-64-G128 ffn_g+u", p_vnni_64, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("vnni_xmx KC64-128-G256 ffn_g+u", p_vnni_128, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("vnni_xmx KC64-128-G256 ffn_down", p_fd_128, static_cast<double>(DL0.ffn_down.nbytes));
-        emit("vnni_xmx KC64-64-G128 ffn_down", p_fd_g128, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("vnni_xmx iq-WG512-PAD0 ffn_g+u", p_vnni_64, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("vnni_xmx 2x4-PAD4 ffn_g+u(512)", p_vnni_128, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("vnni_xmx 2x4-PAD4 ffn_down(512)", p_fd_128, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("vnni_xmx iq-WG512-PAD0 ffn_down", p_fd_g128, static_cast<double>(DL0.ffn_down.nbytes));
         emit("prefill_attn SWA(T=512@2K)", p_attn_swa, 0.0);
         emit("prefill_attn Global(T=512@16K)", p_attn_16k, 0.0);
         const double tops_64 = (4.0 * Tp * FF * D) / (p_vnni_64 * 1e9);
