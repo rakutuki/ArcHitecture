@@ -1406,8 +1406,8 @@ public:
         const uint32_t Tp = (std::min)(512u, cfg_.prefill_chunk);
         double p_q81_d   = bench_ms(5, [&] { kernels::launch_mg_quantize_q81_soa(*q_, d_norm_, d_x_q8_qs_, d_x_q8_ds_, Tp, D); });
         double p_vnni_64 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q8_qs_, d_x_q8_ds_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 13); });
-        double p_vnni_128= bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q8_qs_, d_x_q8_ds_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 12); });
-        double p_fd_128  = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q8_qs_, d_x_q8_ds_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 12); });
+        double p_vnni_128= bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_gate.ptr, DL0.ffn_up.ptr, d_x_q8_qs_, d_x_q8_ds_, d_ffn_g_, d_ffn_u_, Tp, FF, D, false, nullptr, 14); });
+        double p_fd_128  = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q8_qs_, d_x_q8_ds_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 14); });
         double p_fd_g128 = bench_ms(5, [&] { kernels::launch_mg_q4k_vnni_xmx_soa_variant(*q_, DL0.ffn_down.ptr, nullptr, d_x_q8_qs_, d_x_q8_ds_, d_proj_, nullptr, Tp, D, FF, false, nullptr, 13); });
         double p_attn_swa = bench_ms(3, [&] {
             kernels::launch_mg_prefill_attn(*q_, d_q_, KV0.d_k, KV0.d_v, d_attn_out_, 2048u, Tp,
@@ -1421,15 +1421,15 @@ public:
         });
         emit("q81_quant_soa(512x6656)", p_q81_d, static_cast<double>(Tp) * D * 4.0);
         emit("vnni_xmx DirectA-G128-1BSB ffn_g+u", p_vnni_64, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("vnni_xmx DirectA-G128-DB ffn_g+u", p_vnni_128, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
-        emit("vnni_xmx DirectA-G128-DB ffn_down", p_fd_128, static_cast<double>(DL0.ffn_down.nbytes));
+        emit("vnni_xmx FULL256-ci4 ffn_g+u", p_vnni_128, 2.0 * static_cast<double>(DL0.ffn_gate.nbytes));
+        emit("vnni_xmx FULL256-ci4 ffn_down", p_fd_128, static_cast<double>(DL0.ffn_down.nbytes));
         emit("vnni_xmx DirectA-G128-1BSB ffn_down", p_fd_g128, static_cast<double>(DL0.ffn_down.nbytes));
-        emit("prefill_attn SWA(T=512@2K)", p_attn_swa, 0.0);
-        emit("prefill_attn Global(T=512@16K)", p_attn_16k, 0.0);
+        emit("prefill_attn ZeroSmemS SWA@2K", p_attn_swa, 0.0);
+        emit("prefill_attn ZeroSmemS Glb@16K", p_attn_16k, 0.0);
         const double tops_64 = (4.0 * Tp * FF * D) / (p_vnni_64 * 1e9);
         const double tops_128 = (4.0 * Tp * FF * D) / (p_vnni_128 * 1e9);
         std::snprintf(buf, sizeof(buf),
-                      "  >> On-the-Fly VNNI XMX Prefill: 1BSB %.2f TOPS | DB-SLM %.2f TOPS | d_bf16_scratch_=%llu B\n",
+                      "  >> On-the-Fly VNNI XMX Prefill: 1BSB %.2f TOPS | FULL256-ci4 %.2f TOPS | d_bf16_scratch_=%llu B\n",
                       tops_64, tops_128, static_cast<unsigned long long>(bf16_scratch_bytes()));
         s += buf;
 

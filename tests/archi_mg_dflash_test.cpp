@@ -312,8 +312,8 @@ int main() {
             launch_mg_q4k_gemm_multicol_dp4a(q, dw1, dw2, dXq, dY1_out, dY2_out, 8u, N, K, false, nullptr);
             const float d_slm = verify_range(8u);
 
-            // (g) Phase MG-5 v7 SoA Direct-2D-A GRF-128 Verify (M=5/8/11/16, ZeroSlmDp4a, DirectASlmDs) & DB-SLM Prefill (T=128)
-            float d_soa_m5 = 0.0f, d_soa_m8 = 0.0f, d_soa_m11 = 0.0f, d_soa_m16 = 0.0f, d_soa_pf = 0.0f, d_soa_zdp = 0.0f;
+            // (g) Phase MG-5 v7/v8 SoA Direct-2D-A GRF-128 Verify (M=5/8/11/16, 4SB, ZeroSlmDp4a) & FULL_256 ci[4] / 1BSB Prefill (T=128)
+            float d_soa_m5 = 0.0f, d_soa_m8 = 0.0f, d_soa_m11 = 0.0f, d_soa_m16 = 0.0f, d_soa_pf = 0.0f, d_soa_zdp = 0.0f, d_soa_pf256 = 0.0f;
             if (has_i8_xmx) {
                 auto* dXqs = sycl::malloc_device<int8_t>(static_cast<size_t>(M_BIG) * K, q);
                 auto* dXds = sycl::malloc_device<sycl::half2>(static_cast<size_t>(M_BIG) * (K / 32u), q);
@@ -343,6 +343,9 @@ int main() {
                 launch_mg_quantize_q81_soa(q, dX, dXqs, dXds, M_BIG, K, nullptr);
                 launch_mg_gemm_multicol_pair(q, dw1, kMgGgmlQ4_K, dY1_out, dw2, kMgGgmlQ4_K, dY2_out, dX, M_BIG, N, K, nullptr, nullptr, nullptr, 0u, nullptr, nullptr, dXqs, dXds);
                 d_soa_pf = (std::max)(verify_range(16u, 0u), verify_range(8u, M_BIG - 8u));
+
+                launch_mg_q4k_vnni_xmx_soa_variant(q, dw1, dw2, dXqs, dXds, dY1_out, dY2_out, M_BIG, N, K, false, nullptr, 14);
+                d_soa_pf256 = (std::max)(verify_range(16u, 0u), verify_range(8u, M_BIG - 8u));
                 sycl::free(dXqs, q); sycl::free(dXds, q);
             }
 
@@ -351,12 +354,12 @@ int main() {
             CHECK(d_p512_head == 0.0f && d_p512_tail == 0.0f && d_p512_wm128 == 0.0f,
                   "Q4_K T=512 Prefill VNNI XMX (WM=64 & WM=128) must be 0-ULP identical to M=1 GEMV");
             CHECK(d_slm == 0.0f, "Q4_K Canonical SLM-int2 fallback must be 0-ULP identical to M=1 GEMV");
-            CHECK(d_soa_m5 == 0.0f && d_soa_m8 == 0.0f && d_soa_m11 == 0.0f && d_soa_m16 == 0.0f && d_soa_pf == 0.0f && d_soa_zdp == 0.0f,
-                  "Phase MG-5 v7 SoA Direct-2D-A GRF-128 & ZeroSlmDp4a must be 0-ULP identical to M=1 GEMV");
+            CHECK(d_soa_m5 == 0.0f && d_soa_m8 == 0.0f && d_soa_m11 == 0.0f && d_soa_m16 == 0.0f && d_soa_pf == 0.0f && d_soa_zdp == 0.0f && d_soa_pf256 == 0.0f,
+                  "Phase MG-5 v8 SoA DirectA-4SB, ZeroSlmDp4a & FULL_256 ci[4] must be 0-ULP identical to M=1 GEMV");
             std::fprintf(stderr,
-                         "[mg-dflash-test] [PASS] Q4_K 0-ULP (%s N=%u K=%u): m5=%.1e m8=%.1e m11=%.1e m16=%.1e p512=%.1e/%.1e wm128=%.1e slm=%.1e soa=%.1e/%.1e/%.1e/%.1e/%.1e/%.1e\n",
+                         "[mg-dflash-test] [PASS] Q4_K 0-ULP (%s N=%u K=%u): m5=%.1e m8=%.1e m11=%.1e m16=%.1e p512=%.1e/%.1e wm128=%.1e slm=%.1e soa=%.1e/%.1e/%.1e/%.1e/%.1e/%.1e/%.1e\n",
                          tag, N, K, d_m5, d_m8, d_m11, d_m16, d_p512_head, d_p512_tail, d_p512_wm128, d_slm,
-                         d_soa_m5, d_soa_m8, d_soa_m11, d_soa_m16, d_soa_pf, d_soa_zdp);
+                         d_soa_m5, d_soa_m8, d_soa_m11, d_soa_m16, d_soa_pf, d_soa_zdp, d_soa_pf256);
 
             sycl::free(dw1, q); sycl::free(dw2, q); sycl::free(dX, q);
             sycl::free(dY1_ref, q); sycl::free(dY2_ref, q);
@@ -562,7 +565,45 @@ int main() {
         float me_s = 0.0f;
         for (size_t i = 0; i < sc_cpu.size(); ++i) me_s = (std::max)(me_s, std::fabs(sc_cpu[i] - sc_gpu[i]));
         CHECK(me_s < 1e-4f, "DFlash-2 GPU selector transition scores match CPU");
-        std::fprintf(stderr, "[mg-dflash-test] [PASS] DFlash-2 Conv/NonCausalAttn/Selector parity (attn=%.2e sel=%.2e)\n", me_a, me_s);
+
+        // Also verify v8 2-Pass Parallel TopK-16 (P=16, vocab=8192) exact 100% match against CPU
+        {
+            const uint32_t V2 = 8192u, P2 = 16u;
+            std::vector<float> l2(Ks * V2);
+            uint32_t s2 = 314159u;
+            for (auto& v : l2) { s2 = s2 * 1664525u + 1013904223u; v = (static_cast<float>(s2 & 0xFFFFu) / 32768.0f - 1.0f) * 8.0f; }
+            std::vector<int32_t> ci_ref(Ks * Tk);
+            for (uint32_t st = 0; st < Ks; ++st) {
+                std::vector<std::pair<float, int32_t>> pr(V2);
+                for (uint32_t v = 0; v < V2; ++v) pr[v] = {l2[st * V2 + v], static_cast<int32_t>(v)};
+                std::partial_sort(pr.begin(), pr.begin() + Tk, pr.end(),
+                    [](const auto& a, const auto& b) { return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second); });
+                for (uint32_t c = 0; c < Tk; ++c) ci_ref[st * Tk + c] = pr[c].second;
+            }
+            float* dL2 = sycl::malloc_device<float>(l2.size(), q);
+            int32_t* dPi = sycl::malloc_device<int32_t>(Ks * P2 * Tk, q);
+            float* dPv = sycl::malloc_device<float>(Ks * P2 * Tk, q);
+            int32_t* dCi2 = sycl::malloc_device<int32_t>(Ks * Tk, q);
+            float* dCu2 = sycl::malloc_device<float>(Ks * Tk, q);
+            q.memcpy(dL2, l2.data(), l2.size() * 4);
+            q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> sv(sycl::range<1>(256u), h);
+                sycl::local_accessor<int32_t, 1> si(sycl::range<1>(256u), h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(Ks) * P2 * 256u, 256u),
+                               detail_mg_df::MgDFlash2TopK16PartKernel{dL2, dPi, dPv, Ks, V2, Tk, P2, sv, si});
+            });
+            q.submit([&](sycl::handler& h) {
+                sycl::local_accessor<float, 1> sv(sycl::range<1>(256u), h);
+                sycl::local_accessor<int32_t, 1> si(sycl::range<1>(256u), h);
+                h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(Ks) * 256u, 256u),
+                               detail_mg_df::MgDFlash2TopK16MergeKernel{dPi, dPv, dCi2, dCu2, Ks, Tk, P2, sv, si});
+            });
+            std::vector<int32_t> ci_gpu(Ks * Tk);
+            q.memcpy(ci_gpu.data(), dCi2, ci_gpu.size() * 4).wait();
+            CHECK(ci_ref == ci_gpu, "DFlash-2 v8 2-Pass Parallel TopK-16 must match CPU 100%");
+            sycl::free(dL2, q); sycl::free(dPi, q); sycl::free(dPv, q); sycl::free(dCi2, q); sycl::free(dCu2, q);
+        }
+        std::fprintf(stderr, "[mg-dflash-test] [PASS] DFlash-2 Conv/NonCausalAttn/Selector(1-pass & 2-pass) parity (attn=%.2e sel=%.2e)\n", me_a, me_s);
         sycl::free(dL, q); sycl::free(dG, q); sycl::free(dP, q); sycl::free(dN, q);
         sycl::free(dCi, q); sycl::free(dCu, q); sycl::free(dDr, q); sycl::free(dSc, q);
     }
@@ -601,14 +642,15 @@ int main() {
         for (int i = 0; i < 6; ++i) gc.observe(4u, 3u);
         CHECK(gc.stats().current_gear == 2u, "Moderate acceptance (~3.0) promotes to Gear 2 (not Gear 3)");
         CHECK(gc.select_k(64u, 1u) == 7u, "Gear 2 selects K=7");
-        // 2 consecutive 8/8 full accepts immediately boost Gear 2 -> Gear 3 (K=15)
+        // 3 consecutive 8/8 full accepts immediately boost Gear 2 -> Gear 3 (K=15)
         gc.observe(7u, 8u);
         gc.observe(7u, 8u);
-        CHECK(gc.stats().current_gear == 3u, "2 consecutive 8/8 full accepts promote Gear 2 -> Gear 3");
+        gc.observe(7u, 8u);
+        CHECK(gc.stats().current_gear == 3u, "3 consecutive 8/8 full accepts promote Gear 2 -> Gear 3");
         CHECK(gc.select_k(64u, 1u) == 15u, "Promoted Gear 3 selects K=15");
-        // Drop acceptance to ~3.0 -> EMA falls below 4.60 and immediately demotes Gear 3 -> Gear 2
+        // Drop acceptance to ~3.0 -> EMA falls below 5.30 and immediately demotes Gear 3 -> Gear 2
         for (int i = 0; i < 6; ++i) gc.observe(15u, 3u);
-        CHECK(gc.stats().current_gear == 2u, "EMA < 4.60 immediately demotes Gear 3 -> Gear 2");
+        CHECK(gc.stats().current_gear == 2u, "EMA < 5.30 immediately demotes Gear 3 -> Gear 2");
         CHECK(gc.stats().gear3_cycles == 6u, "gear3_cycles tracked accurately");
         std::fprintf(stderr, "[mg-dflash-test] [PASS] Dynamic 4-gear EMA controller verified\n");
     }

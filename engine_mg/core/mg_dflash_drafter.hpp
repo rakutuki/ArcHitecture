@@ -198,6 +198,8 @@ public:
             d_cand_un_ = sycl::malloc_device<float>(kMgDFlashMaxDraftK * df.selector_top_k, q);
             d_draft_id_= sycl::malloc_device<int32_t>(kMgDFlashMaxDraftK, q);
             d_sel_sc_  = sycl::malloc_device<float>(kMgDFlashMaxDraftK * df.selector_top_k, q);
+            d_topk_part_ids_  = sycl::malloc_device<int32_t>(kMgDFlashMaxDraftK * kTopKParts * df.selector_top_k, q);
+            d_topk_part_vals_ = sycl::malloc_device<float>(kMgDFlashMaxDraftK * kTopKParts * df.selector_top_k, q);
             const bool has_i8_xmx = kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q.get_device());
             const size_t q81_toks = has_i8_xmx ? 16u : static_cast<size_t>(C);
             d_q81_     = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>(q81_toks * ((max_k_dim + 31u) / 32u), q);
@@ -218,6 +220,7 @@ public:
             if (!d_inj_h_ || !d_inj_k_ || !d_inj_v_ || !d_x_ || !d_norm_ || !d_conv_in_ || !d_conv_dyn_ ||
                 !d_q_ || !d_k_ || !d_v_ || !d_attn_o_ || !d_proj_ || !d_ffn_g_ || !d_ffn_u_ || !d_ffn_h_ ||
                 !d_logits_ || !d_sel_gate_ || !d_cand_ids_ || !d_cand_un_ || !d_draft_id_ || !d_sel_sc_ ||
+                !d_topk_part_ids_ || !d_topk_part_vals_ ||
                 !d_q81_ || !d_q8_qs_ || !d_q8_ds_ ||
                 !d_x_bf16_ || !d_pos0_ || !d_ctx_len_ || !d_anchor_ || !d_temp_ || !d_seed_ ||
                 !h_pin_emb_ || !h_pin_draft_ || !h_pin_cids_ || !h_pin_csc_) {
@@ -290,6 +293,8 @@ public:
             sfree(d_cand_un_);
             sfree(d_draft_id_);
             sfree(d_sel_sc_);
+            sfree(d_topk_part_ids_);
+            sfree(d_topk_part_vals_);
             sfree(d_q81_);
             sfree(d_q8_qs_);
             sfree(d_q8_ds_);
@@ -617,7 +622,8 @@ public:
                 *q_, d_logits_, d_sel_gate_, d_sel_prev_, d_sel_next_,
                 d_cand_ids_, d_cand_un_, d_draft_id_, d_sel_sc_,
                 anchor_tok, k_draft, df.vocab_size, df.selector_top_k, df.selector_rank, post_sc,
-                sample_temp, rng_seed, an_ptr, tp_ptr, sd_ptr);
+                sample_temp, rng_seed, an_ptr, tp_ptr, sd_ptr,
+                d_topk_part_ids_, d_topk_part_vals_, kTopKParts);
         };
 
         const bool want_cand_dist = (sample_temp > 0.0f && out_cand_ids != nullptr && out_cand_probs != nullptr);
@@ -731,8 +737,11 @@ private:
     float* d_sel_gate_ = nullptr;
     int32_t* d_cand_ids_ = nullptr;
     float* d_cand_un_ = nullptr;
+    static constexpr uint32_t kTopKParts = 16u;
     int32_t* d_draft_id_ = nullptr;
     float* d_sel_sc_ = nullptr;
+    int32_t* d_topk_part_ids_ = nullptr;
+    float* d_topk_part_vals_ = nullptr;
     kernels::detail_mg_q::MgQ81Block* d_q81_ = nullptr;
     int8_t* d_q8_qs_ = nullptr;
     sycl::half2* d_q8_ds_ = nullptr;

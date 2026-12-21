@@ -82,8 +82,8 @@ inline bool parse_mg_draft_gear_mode(std::string_view s, MgDraftGearMode& out) n
 ///                                with periodic Gear 1 probe every 48 single-token steps.
 ///   * Gear 1 (K=4,  M=5 active): reuses fixed M=8 Graph with Straight-Line zero-fill mask.
 ///   * Gear 2 (K=7,  M=8 active): full M=8 VNNI XMX Graph (optimal for Python coding p~0.70).
-///   * Gear 3 (K=15, M=16 active): full M=16 VNNI XMX Graph (auto-boosted for high-accept Tool JSON p>=0.80;
-///                                 enters on EMA >= 4.10 or 2 consecutive 8/8 full accepts, exits on EMA < 3.85).
+///   * Gear 3 (K=15, M=16 active): full M=16 VNNI XMX Graph (auto-boosted for ultra-high-accept streaks;
+///                                 enters on EMA >= 6.00 or 3 consecutive 8/8 full accepts, exits on EMA < 5.30).
 struct MgDraftGearStats {
     uint64_t total_cycles = 0u;
     uint64_t spec_cycles = 0u;
@@ -117,9 +117,9 @@ public:
     static constexpr double   kGear0ExitThreshold      = 1.65; // below -> drop to Gear 0 (protects T=1.0 dialogue)
     static constexpr double   kGear1DemoteThreshold    = 2.15; // Gear 2 -> Gear 1 hysteresis demotion
     static constexpr double   kGear2EnterThreshold     = 2.55; // Gear 1 -> Gear 2 promotion
-    static constexpr double   kGear3EnterThreshold     = 5.20; // Gear 2 -> Gear 3 (K=15) promotion (calibrated to B70 M16/M8 cycle ratio)
-    static constexpr double   kGear3ExitThreshold      = 4.60; // Gear 3 -> Gear 2 immediate demotion (prevents Coding Python inversion)
-    static constexpr uint32_t kGear2FullStreakForGear3 = 2u;   // 2 consecutive 8/8 full accepts -> fast Gear 3 boost
+    static constexpr double   kGear3EnterThreshold     = 6.00; // Gear 2 -> Gear 3 (K=15) promotion (calibrated to B70 M16/M8 cycle ratio ~1.30-1.35)
+    static constexpr double   kGear3ExitThreshold      = 5.30; // Gear 3 -> Gear 2 immediate demotion (preserves peak K=7 speed on Tool JSON & Coding Python)
+    static constexpr uint32_t kGear2FullStreakForGear3 = 3u;   // 3 consecutive 8/8 full accepts -> fast Gear 3 boost
     static constexpr double   kEmaAlpha                = 0.25; // ~8-cycle exponential window
     static constexpr uint32_t kProbeInterval           = 48u;  // probe Gear 1 every 48 M=1 steps while in Gear 0
     static constexpr uint32_t kMinWarmupSpecCycles     = 2u;   // observe >=2 spec cycles before dropping to Gear 0
