@@ -1672,5 +1672,38 @@ class TestV1130TempReasoningConvResetAndDs4Cvec(unittest.TestCase):
             svc.close()
 
 
+class TestEngineExitCodeFormatting(unittest.TestCase):
+    def test_exit_code_waits_for_delayed_process_and_labels_eviction_guard(self):
+        from own.serve.engine_ipc import ArchitecEngine
+
+        class _DelayedProc:
+            def __init__(self, rc):
+                self._rc = rc
+                self._polled = 0
+                self.waited = False
+
+            def poll(self):
+                self._polled += 1
+                return None if not self.waited else self._rc
+
+            def wait(self, timeout=None):
+                self.waited = True
+                return self._rc
+
+        dummy = object.__new__(ArchitecEngine)
+        dummy.proc = None
+
+        p_evict_u = _DelayedProc(0xE000004D)
+        self.assertEqual(dummy._exit_code_str(p_evict_u), "0xE000004D (eviction_guard)")
+        self.assertTrue(p_evict_u.waited)
+
+        p_evict_s = _DelayedProc(-536870835)  # signed 32-bit representation of 0xE000004D
+        self.assertEqual(dummy._exit_code_str(p_evict_s), "0xE000004D (eviction_guard)")
+
+        p_other = _DelayedProc(42)
+        self.assertEqual(dummy._exit_code_str(p_other), "42")
+        self.assertEqual(dummy._exit_code_str(None), "None")
+
+
 if __name__ == "__main__":
     unittest.main()

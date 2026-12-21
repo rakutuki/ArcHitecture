@@ -303,7 +303,7 @@ class ArchitecEngine:
                     return
                 continue
             if line is None:
-                self.error = "engine exited before READY (rc=%s)" % proc.poll()
+                self.error = "engine exited before READY (rc=%s)" % self._exit_code_str(proc)
                 return
             tok = line.split()
             if not tok:
@@ -341,6 +341,21 @@ class ArchitecEngine:
             time.sleep(0.02)
         return self
 
+    def _exit_code_str(self, proc=None):
+        """Return exit code string after a brief wait so pipe-EOF never masks Windows exit codes as None."""
+        p = proc if proc is not None else self.proc
+        if p is None:
+            return "None"
+        rc = p.poll()
+        if rc is None:
+            try:
+                rc = p.wait(timeout=1.5)
+            except Exception:
+                rc = p.poll()
+        if isinstance(rc, int) and (rc == 0xE000004D or (rc < 0 and (rc & 0xFFFFFFFF) == 0xE000004D)):
+            return "0xE000004D (eviction_guard)"
+        return str(rc)
+
     def alive(self):
         return bool(self.proc and self.proc.poll() is None)
 
@@ -373,7 +388,7 @@ class ArchitecEngine:
                 except queue.Empty:
                     continue
                 if line is None:
-                    self.error = "engine exited (rc=%s)" % self.proc.poll()
+                    self.error = "engine exited (rc=%s)" % self._exit_code_str()
                     raise EngineDied(self.error)
                 t = line.split()
                 if not t:
@@ -434,7 +449,7 @@ class ArchitecEngine:
                         yield None
                     continue
                 if line is None:
-                    self.error = "engine exited (rc=%s)" % self.proc.poll()
+                    self.error = "engine exited (rc=%s)" % self._exit_code_str()
                     raise EngineDied(self.error)
                 t = line.split()
                 if not t:
@@ -545,7 +560,7 @@ class ArchitecEngine:
                             continue
                         if line is None:
                             admitted = True
-                            self.error = "engine exited (rc=%s)" % self.proc.poll()
+                            self.error = "engine exited (rc=%s)" % self._exit_code_str()
                             raise EngineDied(self.error)
                         t = line.split()
                         if not t:
@@ -607,14 +622,14 @@ class ArchitecEngine:
                         except queue.Empty:
                             if self.proc.poll() is not None:
                                 bdone = True
-                                raise EngineDied(self.error or "engine exited (rc=%s)" % self.proc.poll())
+                                raise EngineDied(self.error or "engine exited (rc=%s)" % self._exit_code_str())
                             if time.time() - last_tick >= 10.0:
                                 last_tick = time.time()
                                 yield None
                             continue
                         if item is None:
                             bdone = True
-                            self.error = "engine exited (rc=%s)" % self.proc.poll()
+                            self.error = "engine exited (rc=%s)" % self._exit_code_str()
                             raise EngineDied(self.error)
                         last_tick = time.time()
                         if item[0] == "BT":

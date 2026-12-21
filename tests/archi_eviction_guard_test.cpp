@@ -37,8 +37,12 @@ struct Fake {
     std::atomic<int> terminated{0};
     std::atomic<uint32_t> term_code{0};
     std::atomic<int> yields{0};
+    std::atomic<int> trims{0};
     uint64_t yield_ret = 0;      // bytes the fake stage-1 reports
     uint64_t yield_avail_gain = 0;  // how much free RAM the fake yield returns to the OS
+    uint64_t trim_ws_drop = 0;      // clean mapped WS bytes returned to standby by fake trim_working_set
+    uint64_t trim_avail_gain = 0;   // avail_phys gained from fake trim_working_set
+    bool trim_ok = true;
     std::atomic<uint64_t> terminate_ms{0};
     std::atomic<int> touches{0};
     int touch_block_ms = 0;
@@ -63,6 +67,16 @@ static GuardOsOps make_ops(Fake& f, bool with_yield = false) {
     };
     o.intentional_pin_bytes = [](void* c) { return static_cast<Fake*>(c)->pin.load(); };
     o.progress_beats = [](void* c) { return static_cast<Fake*>(c)->beats.load(); };
+    o.trim_working_set = [](void* c) -> bool {
+        auto* f = static_cast<Fake*>(c);
+        f->trims.fetch_add(1);
+        if (!f->trim_ok) return false;
+        const uint64_t cur_ws = f->ws.load();
+        const uint64_t drop = std::min(cur_ws, f->trim_ws_drop);
+        f->ws.store(cur_ws - drop);
+        f->avail.fetch_add(f->trim_avail_gain);
+        return true;
+    };
     if (with_yield) {
         o.stage1_yield = [](void* c, uint64_t) -> uint64_t {
             auto* f = static_cast<Fake*>(c);
@@ -521,6 +535,110 @@ static void test12_batch_and_aux_gpu_sync() {
     }
 }
 
+static void test13_stage1_ws_trim_recovery() {
+    std::puts("[13] Stage 1 WS trim reclaims clean mapped pages even with 0 locked pins");
+    Fake f;
+    f.ws.store(47 * GiB);
+    f.avail.store(1500 * MiB);   // below 2.5 GiB soft threshold (long prefill MapViewOfFile expansion)
+    f.pagefile.store(31 * GiB);  // commit healthy
+    f.yield_ret = 0;             // no locked pins left to yield
+    f.trim_ws_drop = 30 * GiB;
+    f.trim_avail_gain = 30 * GiB;
+    EvictionGuard g(EvictionGuardConfig{}, make_ops(f, true));
+    g.arm(false);
+    g.mark_request_begin();
+    f.now += 1000;
+    CHECK(g.evaluate_once() == TriggerReason::None);
+    CHECK(f.trims.load() == 1);
+    CHECK(g.stage1_ws_trim_count() == 1);
+    CHECK(g.commit_streak() == 0);
+    CHECK(f.ws.load() == 17 * GiB);
+    CHECK(g.expected_proc_ws() == 17 * GiB);
+    CHECK(f.avail.load() >= 31 * GiB);
+    CHECK(f.terminated.load() == 0);
+}
+
+static void test14_hard_bypass_emergency_trim_and_true_oom() {
+    std::puts("[14] Hard-threshold emergency WS trim prevents clean-map false positive while keeping true OOM kill");
+    {
+        // Clean mapped WS spikes below 768 MiB during Stage-1 cooldown -> emergency trim at 3rd sample recovers it
+        Fake f;
+        f.ws.store(48 * GiB);
+        f.avail.store(3 * GiB);
+        f.pagefile.store(31 * GiB);
+        EvictionGuard g(EvictionGuardConfig{}, make_ops(f, true));
+        g.arm(false);
+        // Trigger initial Stage 1 (starts 2000 ms cooldown) without dropping WS yet
+        f.now += 100;
+        f.avail.store(2000 * MiB);
+        CHECK(g.evaluate_once() == TriggerReason::None);
+        CHECK(f.trims.load() == 1);
+        // 500 ms later (still inside 2000 ms Stage-1 cooldown!), rapid prefill pushes avail_phys to 600 MiB
+        f.now += 500;
+        f.avail.store(600 * MiB);
+        f.trim_ws_drop = 25 * GiB;
+        f.trim_avail_gain = 25 * GiB;
+        CHECK(g.evaluate_once() == TriggerReason::None);   // streak 1
+        f.now += 100;
+        CHECK(g.evaluate_once() == TriggerReason::None);   // streak 2
+        f.now += 100;
+        // streak 3 -> bypasses cooldown ONCE, trims clean WS, recovers > 768 MiB -> stays alive!
+        CHECK(g.evaluate_once() == TriggerReason::None);
+        CHECK(f.trims.load() == 2);
+        CHECK(g.stage1_ws_trim_count() == 2);
+        CHECK(g.commit_streak() == 0);
+        CHECK(f.ws.load() == 23 * GiB);
+        CHECK(f.avail.load() >= 25 * GiB);
+    }
+    {
+        // True OOM (dirty / driver eviction): emergency trim reclaims 0 bytes -> kills on 3rd sample immediately
+        Fake f;
+        f.ws.store(48 * GiB);
+        f.avail.store(600 * MiB);
+        f.pagefile.store(31 * GiB);
+        f.trim_ws_drop = 0;
+        f.trim_avail_gain = 0;
+        EvictionGuard g(EvictionGuardConfig{}, make_ops(f, true));
+        g.arm(false);
+        f.now += 100;
+        CHECK(g.evaluate_once() == TriggerReason::None);   // Stage-1 trim fails to recover -> streak 1
+        f.now += 100;
+        CHECK(g.evaluate_once() == TriggerReason::None);   // streak 2
+        f.now += 100;
+        CHECK(g.evaluate_once() == TriggerReason::SystemCommitExhausted);   // emergency trim fails -> kill!
+    }
+    {
+        // True pagefile exhaustion (< 4 GiB): never bypassed by WS trim, kills cleanly on 3rd sample
+        Fake f;
+        f.avail.store(10 * GiB);
+        f.pagefile.store(2 * GiB);
+        f.trim_avail_gain = 20 * GiB;
+        EvictionGuard g(EvictionGuardConfig{}, make_ops(f, true));
+        g.arm(false);
+        CHECK(g.evaluate_once() == TriggerReason::None);
+        f.now += 100; CHECK(g.evaluate_once() == TriggerReason::None);
+        f.now += 100; CHECK(g.evaluate_once() == TriggerReason::SystemCommitExhausted);
+        CHECK(f.trims.load() == 0);
+    }
+}
+
+static void test15_trigger_diag_format() {
+    std::puts("[15] Lock-free diagnostic line formatting");
+    char buf[256] = {};
+    const size_t n = format_trigger_diag(buf, sizeof buf, TriggerReason::SystemCommitExhausted, 0xE000004Du,
+                                         47966ULL * MiB, 612ULL * MiB, 31060ULL * MiB, 3, 2, true);
+    CHECK(n > 0 && n < sizeof buf);
+    const std::string s(buf, n);
+    CHECK(s.find("reason=SystemCommitExhausted") != std::string::npos);
+    CHECK(s.find("code=0xE000004D") != std::string::npos);
+    CHECK(s.find("proc_ws_mib=47966") != std::string::npos);
+    CHECK(s.find("avail_phys_mib=612") != std::string::npos);
+    CHECK(s.find("avail_pf_mib=31060") != std::string::npos);
+    CHECK(s.find("stage1_yields=3") != std::string::npos);
+    CHECK(s.find("ws_trims=2") != std::string::npos);
+    CHECK(s.find("busy=1\n") != std::string::npos);
+}
+
 int main(int argc, char** argv) {
 #if defined(_WIN32)
     if (argc >= 3 && std::strcmp(argv[1], "--child-deadman") == 0) return child_deadman(argv[2]);
@@ -539,7 +657,10 @@ int main(int argc, char** argv) {
     test10_pager_yield();
     test11_busy_ws_growth_and_active_guards();
     test12_batch_and_aux_gpu_sync();
+    test13_stage1_ws_trim_recovery();
+    test14_hard_bypass_emergency_trim_and_true_oom();
+    test15_trigger_diag_format();
     if (g_fail != 0) { std::printf("archi_eviction_guard_test: %d FAILED\n", g_fail); return 1; }
-    std::puts("archi_eviction_guard_test: all 12 tests passed");
+    std::puts("archi_eviction_guard_test: all 15 tests passed");
     return 0;
 }
