@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -29,7 +30,30 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef NOGDI
+#    define NOGDI
+#  endif
+#  include <windows.h>
+#  ifdef near
+#    undef near
+#  endif
+#  ifdef far
+#    undef far
+#  endif
+#  ifdef ERROR
+#    undef ERROR
+#  endif
+#endif
+
 #include "../kernels/cpu/gguf_cpu_traits_b70.hpp"
+#include "../../runtime/env_b70.hpp"
 #include "gguf_reader_q4.hpp"
 
 namespace archi_own::mtp_gguf_q4 {
@@ -235,7 +259,101 @@ inline int seek64(FILE* f, uint64_t off) {
 #endif
 }
 
+inline constexpr size_t kDirectSector = 4096;
+
+inline bool q4_direct_io_enabled() {
+    const char* v = archi::env::get("ARCHI_Q4_BUFFERED_IO");
+    if (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    return true;
+}
+
+#ifdef _WIN32
+inline std::wstring widen_utf8_strict(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w((size_t) n, L'\0');
+    if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int) s.size(), w.data(), n) != n) return {};
+    return w;
+}
+
+struct DirectWinFile {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DirectWinFile() = default;
+    ~DirectWinFile() { close(); }
+    DirectWinFile(const DirectWinFile&) = delete;
+    DirectWinFile& operator=(const DirectWinFile&) = delete;
+    bool open(const std::string& path) {
+        close();
+        const std::wstring w = widen_utf8_strict(path);
+        if (w.empty()) return false;
+        h = ::CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          nullptr, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        return h != INVALID_HANDLE_VALUE;
+    }
+    void close() {
+        if (h != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+        }
+    }
+    bool valid() const { return h != INVALID_HANDLE_VALUE; }
+    /// Read [offset, offset + len) into 4 KiB-aligned `dst` (capacity >= ((offset & 4095) + len + 4095) & ~4095).
+    /// Returns true if all `len` bytes were read; `out_head` is the byte offset inside `dst`.
+    bool read_aligned(uint64_t offset, uint8_t* dst, size_t len, size_t& out_head) const {
+        if (h == INVALID_HANDLE_VALUE || dst == nullptr) return false;
+        if (len == 0) { out_head = 0; return true; }
+        const uint64_t aoff = offset & ~uint64_t{kDirectSector - 1};
+        out_head = (size_t) (offset - aoff);
+        const size_t need = out_head + len;
+        const size_t alen = (need + kDirectSector - 1) & ~size_t{kDirectSector - 1};
+        LARGE_INTEGER pos;
+        pos.QuadPart = (LONGLONG) aoff;
+        if (!::SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) return false;
+        size_t done = 0;
+        while (done < alen) {
+            const DWORD want = (DWORD) (std::min<size_t>)(alen - done, (size_t) 32 << 20);
+            DWORD got = 0;
+            if (!::ReadFile(h, dst + done, want, &got, nullptr)) return false;
+            if (got == 0) return done >= need;
+            done += got;
+            if (got < want) break;
+        }
+        return done >= need;
+    }
+};
+
+struct AlignedHostBuf {
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+    AlignedHostBuf() = default;
+    ~AlignedHostBuf() { release(); }
+    AlignedHostBuf(const AlignedHostBuf&) = delete;
+    AlignedHostBuf& operator=(const AlignedHostBuf&) = delete;
+    bool ensure(size_t bytes) {
+        if (bytes <= cap && ptr != nullptr) return true;
+        release();
+        const size_t alloc_sz = (bytes + kDirectSector - 1) & ~size_t{kDirectSector - 1};
+        void* p = ::VirtualAlloc(nullptr, alloc_sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!p) return false;
+        ptr = static_cast<uint8_t*>(p);
+        cap = alloc_sz;
+        return true;
+    }
+    void release() {
+        if (ptr != nullptr) {
+            ::VirtualFree(ptr, 0, MEM_RELEASE);
+            ptr = nullptr;
+            cap = 0;
+        }
+    }
+};
+#endif
+
 }  // namespace detail
+
+inline bool direct_io_enabled() { return detail::q4_direct_io_enabled(); }
 
 /// Read the header of `gguf_path` (one shard is enough) and describe blk.<mtp_layer>.  Nothing of the payload is read.
 inline bool probe_embedded_mtp_gguf(const std::string& gguf_path, EmbeddedMtpPlan* out_plan, std::string* err = nullptr) {
@@ -339,6 +457,15 @@ inline bool load_embedded_mtp_dense_host(const std::string& gguf_path, const Emb
     try {
         archi::weights::GgufFile g(gguf_path);
         dense_host.assign((size_t) plan.dense_bytes, 0);
+
+        struct ResolvedItem {
+            const detail::MapEntry* m = nullptr;
+            const EmbeddedMtpTensorDesc* d = nullptr;
+            detail::Src s{};
+            uint64_t src_bytes = 0;
+        };
+        std::vector<ResolvedItem> items;
+        items.reserve(detail::map_table().size());
         for (const auto& m : detail::map_table()) {
             const EmbeddedMtpTensorDesc* d = nullptr;
             for (const auto& c : plan.tensors)
@@ -347,26 +474,37 @@ inline bool load_embedded_mtp_dense_host(const std::string& gguf_path, const Emb
             if (d->off + d->bytes > dense_host.size()) { err = d->name + ": outside dense_host"; return false; }
             detail::Src s;
             if (!detail::resolve(g, plan.mtp_layer, m, s, err)) return false;
-            const uint8_t* base = g.tensor_data(*s.t);
+            items.push_back(ResolvedItem{&m, d, s, s.row_bytes * (uint64_t) s.ne1});
+        }
+
+        // Sort by ascending file offset so sequential Direct-I/O reads monotonically and shares one read per source tensor.
+        std::stable_sort(items.begin(), items.end(), [](const ResolvedItem& a, const ResolvedItem& b) {
+            return a.s.file_off < b.s.file_off;
+        });
+
+        auto copy_from_base = [&](const ResolvedItem& it, const uint8_t* base) -> bool {
+            const auto& m = *it.m;
+            const auto* d = it.d;
+            const auto& s = it.s;
             uint8_t* dst = dense_host.data() + d->off;
             switch (m.role) {
                 case detail::Role::F32Copy:
                     if (d->bytes != (uint64_t) m.cols * 4) { err = d->name + ": plan size mismatch"; return false; }
                     std::memcpy(dst, base, (size_t) d->bytes);
-                    break;
+                    return true;
                 case detail::Role::QuantCopy:
                     if (d->bytes != detail::rows_bytes(s.type, m.rows, m.cols) || d->ggml_type != s.type) {
                         err = d->name + ": plan mismatch"; return false;
                     }
                     std::memcpy(dst, base, (size_t) d->bytes);
-                    break;
+                    return true;
                 case detail::Role::EhHalf0: case detail::Role::EhHalf1: {
                     const uint64_t half = (uint64_t) tr::row_size(s.type, s.ne0 / 2);
                     if (d->bytes != half * (uint64_t) m.rows || d->ggml_type != s.type) { err = d->name + ": plan mismatch"; return false; }
                     const int which = (m.role == detail::Role::EhHalf1 ? 1 : 0) ^ (eh_swap ? 1 : 0);
                     for (int64_t r = 0; r < s.ne1; ++r)
                         std::memcpy(dst + (size_t) r * half, base + (size_t) r * s.row_bytes + (size_t) which * half, (size_t) half);
-                    break;
+                    return true;
                 }
                 case detail::Role::Bf16Rows: {
                     if (d->bytes != (uint64_t) m.rows * (uint64_t) m.cols * 2) { err = d->name + ": plan mismatch"; return false; }
@@ -377,9 +515,42 @@ inline bool load_embedded_mtp_dense_host(const std::string& gguf_path, const Emb
                             err = d->name + ": row dequantization failed"; return false;
                         }
                     }
-                    break;
+                    return true;
                 }
             }
+            return false;
+        };
+
+#ifdef _WIN32
+        if (detail::q4_direct_io_enabled()) {
+            detail::DirectWinFile df;
+            detail::AlignedHostBuf abuf;
+            if (df.open(gguf_path)) {
+                bool io_ok = true;
+                uint64_t cached_off = UINT64_MAX;
+                uint64_t cached_len = 0;
+                size_t cached_head = 0;
+                for (const auto& it : items) {
+                    if (it.s.file_off != cached_off || it.src_bytes != cached_len) {
+                        const size_t need = (size_t) it.src_bytes + 2 * detail::kDirectSector;
+                        if (!abuf.ensure(need) || !df.read_aligned(it.s.file_off, abuf.ptr, (size_t) it.src_bytes, cached_head)) {
+                            io_ok = false;
+                            break;
+                        }
+                        cached_off = it.s.file_off;
+                        cached_len = it.src_bytes;
+                    }
+                    if (!copy_from_base(it, abuf.ptr + cached_head)) return false;
+                }
+                if (io_ok) return true;
+            }
+        }
+#endif
+
+        // Fallback: mmap payload read
+        for (const auto& it : items) {
+            const uint8_t* base = g.tensor_data(*it.s.t);
+            if (!copy_from_base(it, base)) return false;
         }
     } catch (const std::exception& ex) {
         err = std::string("GGUF: ") + ex.what();
@@ -389,7 +560,8 @@ inline bool load_embedded_mtp_dense_host(const std::string& gguf_path, const Emb
 }
 
 /// Stream the experts 0..n_expert-1 in the native layout [gate | up | down] (blob_bytes each) to `on_expert`.  The three
-/// stacked tensors are read 32 experts at a time with 64-bit seeks.  `on_expert` returns false to stop (an error is set).
+/// stacked tensors are read 32 experts at a time.  Uses Win32 FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN by default
+/// (ARCHI_Q4_BUFFERED_IO=1 restores buffered fread).  `on_expert` returns false to stop (an error is set).
 inline bool stream_embedded_mtp_experts(const std::string& gguf_path, const EmbeddedMtpPlan& plan,
                                         const std::function<bool(int64_t exp_idx, const uint8_t* blob, size_t blob_bytes)>& on_expert,
                                         std::string& err) {
@@ -399,6 +571,46 @@ inline bool stream_embedded_mtp_experts(const std::string& gguf_path, const Embe
         return false;
     }
     const uint64_t gb = x.gate_bytes, db = x.blob_bytes - x.down_off;
+
+#ifdef _WIN32
+    if (detail::q4_direct_io_enabled()) {
+        detail::DirectWinFile df;
+        if (df.open(gguf_path)) {
+            detail::AlignedHostBuf ag, au, ad;
+            const size_t max_g = (size_t) (gb * (uint64_t) std::min<int64_t>(kExpertChunk, x.n_expert)) + 2 * detail::kDirectSector;
+            const size_t max_d = (size_t) (db * (uint64_t) std::min<int64_t>(kExpertChunk, x.n_expert)) + 2 * detail::kDirectSector;
+            if (ag.ensure(max_g) && au.ensure(max_g) && ad.ensure(max_d)) {
+                std::vector<uint8_t> blob((size_t) x.blob_bytes);
+                bool direct_ok = true;
+                for (int64_t e0 = 0; e0 < x.n_expert; e0 += kExpertChunk) {
+                    const int64_t n = std::min<int64_t>(kExpertChunk, x.n_expert - e0);
+                    size_t hg = 0, hu = 0, hd = 0;
+                    if (!df.read_aligned(x.gate_file_off + (uint64_t) e0 * gb, ag.ptr, (size_t) (gb * (uint64_t) n), hg) ||
+                        !df.read_aligned(x.up_file_off + (uint64_t) e0 * gb, au.ptr, (size_t) (gb * (uint64_t) n), hu) ||
+                        !df.read_aligned(x.down_file_off + (uint64_t) e0 * db, ad.ptr, (size_t) (db * (uint64_t) n), hd)) {
+                        if (e0 == 0) { direct_ok = false; break; }
+                        err = "direct read failed at expert " + std::to_string(e0) + " of " + gguf_path;
+                        return false;
+                    }
+                    const uint8_t* pg = ag.ptr + hg;
+                    const uint8_t* pu = au.ptr + hu;
+                    const uint8_t* pd = ad.ptr + hd;
+                    for (int64_t i = 0; i < n; ++i) {
+                        std::memcpy(blob.data(), pg + (size_t) (i * (int64_t) gb), (size_t) gb);
+                        std::memcpy(blob.data() + x.up_off, pu + (size_t) (i * (int64_t) gb), (size_t) gb);
+                        std::memcpy(blob.data() + x.down_off, pd + (size_t) (i * (int64_t) db), (size_t) db);
+                        if (!on_expert(e0 + i, blob.data(), blob.size())) {
+                            err = "stopped by the callback at expert " + std::to_string(e0 + i);
+                            return false;
+                        }
+                    }
+                }
+                if (direct_ok) return true;
+            }
+        }
+    }
+#endif
+
     detail::FilePtr f(std::fopen(gguf_path.c_str(), "rb"));
     if (!f) { err = "cannot open " + gguf_path; return false; }
     std::vector<uint8_t> bg((size_t) (gb * kExpertChunk)), bu((size_t) (gb * kExpertChunk)), bd((size_t) (db * kExpertChunk));

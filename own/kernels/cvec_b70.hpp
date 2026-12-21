@@ -60,7 +60,38 @@ struct Tables {
     float* dir2 = nullptr;
     float* s2 = nullptr;
     float* req_scale2 = nullptr;
+    // Stage 5B (v4): optional Rank-3..6 orthonormal bases (all nullptr => 0 extra VRAM, Rank-1/2 fast paths unchanged)
+    static constexpr int kMaxExtraAxes = 4;
+    static constexpr int kMaxRank = 6;
+    std::array<float*, 4> dir_extra{};
+    std::array<float*, 4> s_extra{};
+    int apply_target = 0;   // 0 = block_end, 1 = branch_writes
 };
+
+struct Rank6Ptrs {
+    const float* dir[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    const float* s[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+};
+
+inline Rank6Ptrs make_rank6_ptrs(const Tables& t) {
+    Rank6Ptrs p{};
+    p.dir[0] = t.dir;
+    p.s[0] = t.s;
+    p.dir[1] = t.dir2;
+    p.s[1] = t.s2;
+    for (int ax = 0; ax < 4; ++ax) {
+        p.dir[ax + 2] = t.dir_extra[(size_t) ax];
+        p.s[ax + 2] = t.s_extra[(size_t) ax];
+    }
+    return p;
+}
+
+inline bool has_extra_axes(const Tables& t) {
+    for (int ax = 0; ax < 4; ++ax) {
+        if (t.dir_extra[(size_t) ax] != nullptr && t.s_extra[(size_t) ax] != nullptr) return true;
+    }
+    return false;
+}
 
 // the fused hyper-connection read's gate (fused_gr), so a write done here is bitwise the one it would have folded
 inline float sigmoidf_(float x) {
@@ -362,9 +393,201 @@ inline sycl::event apply_rank2(sycl::queue& q, float* R, int64_t layer, int64_t 
     });
 }
 
+/// Stage 5B (v4): single-pass fused Rank-3..6 generic path (arbitrary n <= 4096, 6x8 SLM = 192 B, 2 barriers).
+inline sycl::event apply_rank_n(sycl::queue& q, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld,
+                                const float* inj, int64_t inj_ld, bool write, const Tables& t, int mode, int n, int hc) {
+    const Rank6Ptrs ptrs = make_rank6_ptrs(t);
+    const int* on = t.on;
+    const float* req_scale = t.req_scale;
+    const float* req_scale2 = t.req_scale2;
+    const int wr = write ? 1 : 0;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> part(sycl::range<1>(6 * (kThreads / kWarp)), h);
+        h.parallel_for(sycl::nd_range<2>({(size_t) T, (size_t) hc * kThreads}, {1, kThreads}),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int c = (int) it.get_group(1);
+            const int64_t tok = (int64_t) it.get_group(0);
+            const int tid = (int) it.get_local_id(1);
+            float* r = R + tok * r_ld + (int64_t) c * n;
+            const bool is_on = (*on != 0);
+            const float rs1 = (req_scale != nullptr) ? *req_scale : 1.0f;
+            const float rs2 = (req_scale2 != nullptr) ? *req_scale2 : rs1;
+            float sv[6];
+            float rsm[6];
+            bool st[6];
+            bool any_steer = false;
+            #pragma unroll
+            for (int a = 0; a < 6; ++a) {
+                const bool has_a = (ptrs.dir[a] != nullptr && ptrs.s[a] != nullptr);
+                sv[a] = has_a ? ptrs.s[a][layer] : 0.0f;
+                rsm[a] = (a == 1) ? rs2 : rs1;
+                st[a] = is_on && has_a && (sv[a] != 0.0f) && (rsm[a] != 0.0f);
+                any_steer = any_steer || st[a];
+            }
+            if (!any_steer && !wr) return;
+            const float w = wr ? 2.0f * sigmoidf_(inj[tok * inj_ld + c] / (float) hc) : 0.0f;
+            const float* b = wr ? bo + tok * bo_ld : nullptr;
+            float x[kMaxK];
+            float dot[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (int k = 0; k < kMaxK; ++k) {
+                const int d = tid + k * kThreads;
+                if (d < n) {
+                    float xv = r[d];
+                    if (wr) xv = sycl::fma(b[d], w, xv);
+                    x[k] = xv;
+                    if (mode == 0 && any_steer) {
+                        #pragma unroll
+                        for (int a = 0; a < 6; ++a) {
+                            if (st[a]) dot[a] = sycl::fma(xv, ptrs.dir[a][layer * n + d], dot[a]);
+                        }
+                    }
+                }
+            }
+            if (mode == 0 && any_steer) {
+                constexpr int kWarps = kThreads / kWarp;
+                #pragma unroll
+                for (int a = 0; a < 6; ++a) {
+                    if (st[a]) {
+                        float da = dot[a];
+                        for (int o = 16; o > 0; o >>= 1) da += sycl::permute_group_by_xor(sg, da, o);
+                        if ((tid & 31) == 0) part[a * kWarps + (tid >> 5)] = da;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (tid < 32) {
+                    #pragma unroll
+                    for (int a = 0; a < 6; ++a) {
+                        if (st[a]) {
+                            float p = tid < kWarps ? part[a * kWarps + tid] : 0.0f;
+                            for (int o = 16; o > 0; o >>= 1) p += sycl::permute_group_by_xor(sg, p, o);
+                            if (tid == 0) part[a * kWarps] = p;
+                        }
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                #pragma unroll
+                for (int a = 0; a < 6; ++a) {
+                    if (st[a]) dot[a] = part[a * kWarps] * (sv[a] * rsm[a]);
+                }
+            }
+            for (int k = 0; k < kMaxK; ++k) {
+                const int d = tid + k * kThreads;
+                if (d < n) {
+                    float xv = x[k];
+                    #pragma unroll
+                    for (int a = 0; a < 6; ++a) {
+                        if (st[a]) {
+                            const float vd = ptrs.dir[a][layer * n + d];
+                            xv = mode == 0 ? sycl::fma(-dot[a], vd, xv)
+                                           : (rsm[a] == 1.0f ? (xv + vd) : sycl::fma(rsm[a], vd, xv));
+                        }
+                    }
+                    r[d] = xv;
+                }
+            }
+        });
+    });
+}
+
+/// Stage 5B (v4): 1-stream branch_writes apply kernel (Rank-1..6, no hyper-connection pending write).
+inline sycl::event apply_branch_1stream(sycl::queue& q, float* X, int64_t layer, int64_t T, int64_t x_ld,
+                                        const Tables& t, int mode, int n) {
+    const Rank6Ptrs ptrs = make_rank6_ptrs(t);
+    const int* on = t.on;
+    const float* req_scale = t.req_scale;
+    const float* req_scale2 = t.req_scale2;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> part(sycl::range<1>(6 * (kThreads / kWarp)), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) T * kThreads, kThreads),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kWarp)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t tok = (int64_t) it.get_group(0);
+            const int tid = (int) it.get_local_id(0);
+            float* r = X + tok * x_ld;
+            const bool is_on = (*on != 0);
+            const float rs1 = (req_scale != nullptr) ? *req_scale : 1.0f;
+            const float rs2 = (req_scale2 != nullptr) ? *req_scale2 : rs1;
+            float sv[6];
+            float rsm[6];
+            bool st[6];
+            bool any_steer = false;
+            #pragma unroll
+            for (int a = 0; a < 6; ++a) {
+                const bool has_a = (ptrs.dir[a] != nullptr && ptrs.s[a] != nullptr);
+                sv[a] = has_a ? ptrs.s[a][layer] : 0.0f;
+                rsm[a] = (a == 1) ? rs2 : rs1;
+                st[a] = is_on && has_a && (sv[a] != 0.0f) && (rsm[a] != 0.0f);
+                any_steer = any_steer || st[a];
+            }
+            if (!any_steer) return;
+            float x[kMaxK];
+            float dot[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (int k = 0; k < kMaxK; ++k) {
+                const int d = tid + k * kThreads;
+                if (d < n) {
+                    const float xv = r[d];
+                    x[k] = xv;
+                    if (mode == 0) {
+                        #pragma unroll
+                        for (int a = 0; a < 6; ++a) {
+                            if (st[a]) dot[a] = sycl::fma(xv, ptrs.dir[a][layer * n + d], dot[a]);
+                        }
+                    }
+                }
+            }
+            if (mode == 0) {
+                constexpr int kWarps = kThreads / kWarp;
+                #pragma unroll
+                for (int a = 0; a < 6; ++a) {
+                    if (st[a]) {
+                        float da = dot[a];
+                        for (int o = 16; o > 0; o >>= 1) da += sycl::permute_group_by_xor(sg, da, o);
+                        if ((tid & 31) == 0) part[a * kWarps + (tid >> 5)] = da;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (tid < 32) {
+                    #pragma unroll
+                    for (int a = 0; a < 6; ++a) {
+                        if (st[a]) {
+                            float p = tid < kWarps ? part[a * kWarps + tid] : 0.0f;
+                            for (int o = 16; o > 0; o >>= 1) p += sycl::permute_group_by_xor(sg, p, o);
+                            if (tid == 0) part[a * kWarps] = p;
+                        }
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                #pragma unroll
+                for (int a = 0; a < 6; ++a) {
+                    if (st[a]) dot[a] = part[a * kWarps] * (sv[a] * rsm[a]);
+                }
+            }
+            for (int k = 0; k < kMaxK; ++k) {
+                const int d = tid + k * kThreads;
+                if (d < n) {
+                    float xv = x[k];
+                    #pragma unroll
+                    for (int a = 0; a < 6; ++a) {
+                        if (st[a]) {
+                            const float vd = ptrs.dir[a][layer * n + d];
+                            xv = mode == 0 ? sycl::fma(-dot[a], vd, xv)
+                                           : (rsm[a] == 1.0f ? (xv + vd) : sycl::fma(rsm[a], vd, xv));
+                        }
+                    }
+                    r[d] = xv;
+                }
+            }
+        });
+    });
+}
+
 /// Layer `layer`'s vector on T tokens' residual stacks (`R + t * r_ld`, hc streams of n).  `t` is the calling device's tables.
 inline sycl::event apply(sycl::queue& q, float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld,
                          const float* inj, int64_t inj_ld, bool write, const Tables& t, int mode, int n, int hc) {
+    if (has_extra_axes(t)) {
+        return apply_rank_n(q, R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, t, mode, n, hc);
+    }
     const bool rank2 = (t.dir2 != nullptr && t.s2 != nullptr);
     const bool aligned_2560 =
         (n == 2560) && ((r_ld & 3) == 0) &&
@@ -446,18 +669,20 @@ struct Meta {
     int mode = 0;                 // 0 = project, 1 = add
     int first = 0, last = -1;     // the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
-    int rank = 1;                 // Wave 10: 1 or 2
-    std::vector<bool> steered;    // host copy of (s_l != 0 || s2_l != 0)
+    int rank = 1;                 // 1..6
+    int apply_target = 0;         // 0 = block_end, 1 = branch_writes
+    std::vector<bool> steered;    // host copy of (any axis scale != 0)
     Tables home;                  // the tables of the device that uploaded
 };
 
 class State {
 public:
     bool loaded() const { return meta.home.dir != nullptr; }
-    bool enabled() const { return loaded() && on_host && (scale_host != 0.0f || (rank() == 2 && scale2_host != 0.0f)); }
+    bool enabled() const { return loaded() && on_host && (scale_host != 0.0f || (rank() >= 2 && scale2_host != 0.0f)); }
     float scale() const { return loaded() && on_host ? scale_host : 0.0f; }
     float scale2() const { return loaded() && on_host ? scale2_host : 0.0f; }
     int rank() const { return loaded() ? meta.rank : 0; }
+    int apply_target() const { return loaded() ? meta.apply_target : 0; }
 
     Meta meta;
     bool on_host = false;
@@ -469,6 +694,8 @@ public:
     std::array<bool, kMaxDevices> ext_scale2_explicit{};
     std::vector<float> dir_host, s_host;
     std::vector<float> dir2_host, s2_host;
+    std::array<std::vector<float>, 4> extra_dirs_host;
+    std::array<std::vector<float>, 4> extra_s_host;
 };
 
 namespace detail {
@@ -486,8 +713,12 @@ inline void free_tables(State& st, Ops& ops) {
         float*& owned_sc = st.owned_req_scale[(size_t) d];
         float*& owned_sc2 = st.owned_req_scale2[(size_t) d];
         st.ext_scale2_explicit[(size_t) d] = false;
+        bool any_extra = false;
+        for (int ax = 0; ax < 4; ++ax) {
+            if (t.dir_extra[(size_t) ax] != nullptr || t.s_extra[(size_t) ax] != nullptr) any_extra = true;
+        }
         if (t.dir == nullptr && t.s == nullptr && t.on == nullptr && owned_sc == nullptr &&
-            t.dir2 == nullptr && t.s2 == nullptr && owned_sc2 == nullptr) {
+            t.dir2 == nullptr && t.s2 == nullptr && owned_sc2 == nullptr && !any_extra) {
             t = Tables{};
             continue;
         }
@@ -498,6 +729,10 @@ inline void free_tables(State& st, Ops& ops) {
         ops.free(d, t.dir2);
         ops.free(d, t.s2);
         ops.free(d, owned_sc2);
+        for (int ax = 0; ax < 4; ++ax) {
+            ops.free(d, t.dir_extra[(size_t) ax]);
+            ops.free(d, t.s_extra[(size_t) ax]);
+        }
         owned_sc = nullptr;
         owned_sc2 = nullptr;
         t = Tables{};
@@ -523,7 +758,15 @@ inline bool upload_here(State& st, Ops& ops, std::string& err) {
         t.s2 = sycl::malloc_device<float>(st.s2_host.size(), q.get_device(), q.get_context());
         t.req_scale2 = sycl::malloc_device<float>(1, q.get_device(), q.get_context());
     }
-    if (!t.dir || !t.s || !t.on || !t.req_scale || (has_r2 && (!t.dir2 || !t.s2 || !t.req_scale2))) {
+    bool extra_alloc_ok = true;
+    for (int ax = 0; ax < 4; ++ax) {
+        if (!st.extra_dirs_host[(size_t) ax].empty() && !st.extra_s_host[(size_t) ax].empty()) {
+            t.dir_extra[(size_t) ax] = sycl::malloc_device<float>(st.extra_dirs_host[(size_t) ax].size(), q.get_device(), q.get_context());
+            t.s_extra[(size_t) ax] = sycl::malloc_device<float>(st.extra_s_host[(size_t) ax].size(), q.get_device(), q.get_context());
+            if (!t.dir_extra[(size_t) ax] || !t.s_extra[(size_t) ax]) extra_alloc_ok = false;
+        }
+    }
+    if (!t.dir || !t.s || !t.on || !t.req_scale || (has_r2 && (!t.dir2 || !t.s2 || !t.req_scale2)) || !extra_alloc_ok) {
         err = "control vector: device allocation failed";
         ops.free(d, t.dir);
         ops.free(d, t.s);
@@ -532,12 +775,17 @@ inline bool upload_here(State& st, Ops& ops, std::string& err) {
         ops.free(d, t.dir2);
         ops.free(d, t.s2);
         ops.free(d, t.req_scale2);
+        for (int ax = 0; ax < 4; ++ax) {
+            ops.free(d, t.dir_extra[(size_t) ax]);
+            ops.free(d, t.s_extra[(size_t) ax]);
+        }
         t = Tables{};
         st.owned_req_scale[(size_t) d] = nullptr;
         st.owned_req_scale2[(size_t) d] = nullptr;
         st.ext_scale2_explicit[(size_t) d] = false;
         return false;
     }
+    t.apply_target = st.meta.apply_target;
     st.owned_req_scale[(size_t) d] = t.req_scale;
     st.owned_req_scale2[(size_t) d] = t.req_scale2;
     st.ext_scale2_explicit[(size_t) d] = false;
@@ -549,6 +797,14 @@ inline bool upload_here(State& st, Ops& ops, std::string& err) {
         q.memcpy(t.dir2, st.dir2_host.data(), st.dir2_host.size() * sizeof(float));
         q.memcpy(t.s2, st.s2_host.data(), st.s2_host.size() * sizeof(float));
         q.memcpy(t.req_scale2, &sc2, sizeof(float));
+    }
+    for (int ax = 0; ax < 4; ++ax) {
+        if (t.dir_extra[(size_t) ax] != nullptr && t.s_extra[(size_t) ax] != nullptr) {
+            q.memcpy(t.dir_extra[(size_t) ax], st.extra_dirs_host[(size_t) ax].data(),
+                     st.extra_dirs_host[(size_t) ax].size() * sizeof(float));
+            q.memcpy(t.s_extra[(size_t) ax], st.extra_s_host[(size_t) ax].data(),
+                     st.extra_s_host[(size_t) ax].size() * sizeof(float));
+        }
     }
     ops.finish_queue(d, q);
     return true;
@@ -565,10 +821,13 @@ inline Tables tables(State& st, Ops& ops) {
     return t;
 }
 
-/// Upload a Rank-1 or Rank-2 vector built by the loader (`dir` n_layers * n_embd, `s` n_layers, optional `dir2`/`s2`). Starts ON.
+/// Stage 5B (v4): Upload a Rank-1..6 vector with optional apply_target (0 = block_end, 1 = branch_writes). Starts ON.
 template <class Ops>
 inline bool upload(State& st, Ops& ops, const std::vector<float>& dir, const std::vector<float>& s,
                    const std::vector<float>& dir2, const std::vector<float>& s2,
+                   const std::array<std::vector<float>, 4>& extra_dirs,
+                   const std::array<std::vector<float>, 4>& extra_scales,
+                   int apply_target,
                    int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
     if (n_embd < 1 || n_embd > (int64_t) kThreads * kMaxK) { err = "control vector: unsupported n_embd"; return false; }
     if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
@@ -577,11 +836,32 @@ inline bool upload(State& st, Ops& ops, const std::vector<float>& dir, const std
         err = "control vector: bad rank-2 table sizes";
         return false;
     }
+    int eff_rank = has_r2 ? 2 : 1;
+    for (int ax = 0; ax < 4; ++ax) {
+        const bool has_ex = !extra_dirs[(size_t) ax].empty() || !extra_scales[(size_t) ax].empty();
+        if (has_ex) {
+            if (extra_scales[(size_t) ax].size() != s.size() || extra_dirs[(size_t) ax].size() != dir.size()) {
+                err = "control vector: bad extra axis table sizes";
+                return false;
+            }
+            eff_rank = std::max(eff_rank, ax + 3);
+        }
+    }
     detail::free_tables(st, ops);   // a new vector replaces the old one (free drains the queues first)
     st.dir_host = dir;
     st.s_host = s;
     st.dir2_host = has_r2 ? dir2 : std::vector<float>{};
     st.s2_host = has_r2 ? s2 : std::vector<float>{};
+    for (int ax = 0; ax < 4; ++ax) {
+        if (!extra_dirs[(size_t) ax].empty() && !extra_scales[(size_t) ax].empty()) {
+            st.extra_dirs_host[(size_t) ax] = extra_dirs[(size_t) ax];
+            st.extra_s_host[(size_t) ax] = extra_scales[(size_t) ax];
+        } else {
+            st.extra_dirs_host[(size_t) ax].clear();
+            st.extra_s_host[(size_t) ax].clear();
+        }
+    }
+    st.meta.apply_target = apply_target;
     st.on_host = true;
     st.scale_host = 1.0f;
     st.scale2_host = 1.0f;
@@ -593,10 +873,25 @@ inline bool upload(State& st, Ops& ops, const std::vector<float>& dir, const std
     st.meta.last = last;
     st.meta.n_embd = n_embd;
     st.meta.hc = hc;
-    st.meta.rank = has_r2 ? 2 : 1;
+    st.meta.rank = eff_rank;
     st.meta.steered.assign(s.size(), false);
-    for (size_t l = 0; l < s.size(); ++l) st.meta.steered[l] = (s[l] != 0.0f) || (has_r2 && s2[l] != 0.0f);
+    for (size_t l = 0; l < s.size(); ++l) {
+        bool st_l = (s[l] != 0.0f) || (has_r2 && s2[l] != 0.0f);
+        for (int ax = 0; ax < 4; ++ax) {
+            if (!st.extra_s_host[(size_t) ax].empty() && st.extra_s_host[(size_t) ax][l] != 0.0f) st_l = true;
+        }
+        st.meta.steered[l] = st_l;
+    }
     return true;
+}
+
+/// Upload a Rank-1 or Rank-2 vector built by the loader (`dir` n_layers * n_embd, `s` n_layers, optional `dir2`/`s2`). Starts ON.
+template <class Ops>
+inline bool upload(State& st, Ops& ops, const std::vector<float>& dir, const std::vector<float>& s,
+                   const std::vector<float>& dir2, const std::vector<float>& s2,
+                   int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
+    static const std::array<std::vector<float>, 4> kEmptyExtra{};
+    return upload(st, ops, dir, s, dir2, s2, kEmptyExtra, kEmptyExtra, 0, mode, first, last, n_embd, hc, err);
 }
 
 /// Backward-compatible Rank-1 upload overload (`dir2 == nullptr` fast path).

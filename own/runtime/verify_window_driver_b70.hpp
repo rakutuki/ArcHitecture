@@ -36,6 +36,21 @@ namespace archi_own::verify_window_driver_b70 {
 namespace vp = archi_own::verify_planner_b70;
 namespace vd = archi_own::verify_driver_b70;
 
+// Stage 5B hotfix (Fix 3): verify-window branch_writes / block_end dispatch helpers.
+inline bool cvec_prev_block_end_applied(int64_t l, bool prev_covers, int apply_target) {
+    return l > 0 && apply_target == 0 && prev_covers;
+}
+
+template <class CvecApplyBranchFn>
+inline bool cvec_apply_half0_branch_if_needed(bool covers, int apply_target, float* bo, int64_t l, int n,
+                                              int64_t N, void* cs, CvecApplyBranchFn&& fn) {
+    if (apply_target == 1 && covers) {
+        fn(bo, l, n, N, cs);
+        return true;
+    }
+    return false;
+}
+
 // Origin: own (ArcHitecture) - M9-1: opt-in switches of this file (default off: unset, empty or "0" = off), each read once per process.
 // With all of them unset the verify window is the AD-431 (archi/m8-1) path, bit for bit.
 inline bool m9_env_flag_default_on(const char* name) {
@@ -148,6 +163,7 @@ inline double now_ms() { return std::chrono::duration<double, std::milli>(std::c
     [[maybe_unused]] static constexpr auto copy_rows_from_mapped = O::f_kn_copy_rows_from_mapped; \
     [[maybe_unused]] static constexpr auto cvec = O::f_kn_cvec; \
     [[maybe_unused]] static constexpr auto cvec_apply = O::f_kn_cvec_apply; \
+    [[maybe_unused]] static constexpr auto cvec_apply_branch = O::f_kn_cvec_apply_branch; \
     [[maybe_unused]] static constexpr auto doorbell_publish = O::f_kn_doorbell_publish; \
     [[maybe_unused]] static constexpr auto embedding_gather_dev = O::f_kn_embedding_gather_dev; \
     [[maybe_unused]] static constexpr auto f32_to_bf16_bulk = O::f_kn_f32_to_bf16_bulk; \
@@ -844,7 +860,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
         }
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
-        bool pending = l > 0 && !cvec().covers(l - 1);
+        bool pending = l > 0 && !cvec_prev_block_end_applied(l, l > 0 && cvec().covers(l - 1), cvec().apply_target);
         if (l == 1 && ple_on) {
             if (ple_late && grp == 0) {
                 wait_flag_ge(m_flag_, 1, cs);
@@ -1281,6 +1297,7 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
                 native_quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, cs);
                 native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
             }
+            cvec_apply_half0_branch_if_needed(cvec().covers(l), cvec().apply_target, bo_ + tb * N, l, n, N, cs, cvec_apply_branch);
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
             return false;
@@ -1566,11 +1583,18 @@ inline bool record_window(Bind& vwb, int T, typename O::t_gpu_Stream cs, std::st
             if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
         }
         stamp(l, 24, grp);
+        const auto& cv = cvec();
+        const bool covers = cv.covers(l);
+        const bool is_bw = (cv.apply_target == 1);
+        const bool steer_be = covers && !is_bw;
+        if (covers && is_bw) {
+            cvec_apply_branch(bo_ + tb * N, l, n, N, cs);
+        }
         if (l == g.n_layers - 1) {
             if (dec_batch) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-            if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
-        } else if (cvec().covers(l)) {
+            if (steer_be) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+        } else if (steer_be) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
         return true;

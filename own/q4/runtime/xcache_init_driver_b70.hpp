@@ -711,9 +711,14 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     // M7-8 (A3): while xcache.open_sized commits 21.68 GiB VRAM (~426 ms), prefill leading 48 slots straight into the
     // borrowed startup_pool slab and warm subsequent experts.bin pages (pure Win32 ReadFile, zero SYCL/L0 calls).
     {
+        const char* q4_buf_env = archi::env::get("ARCHI_Q4_BUFFERED_IO");
+        const bool q4_direct_io = (q4_buf_env == nullptr || q4_buf_env[0] == '\0' || std::strcmp(q4_buf_env, "0") == 0);
         const bool xcache_is_crf = (cl_io_env == nullptr || *cl_io_env == 0 ||
                                     std::string_view(cl_io_env) == "cached_rf" || std::string_view(cl_io_env) == "rf");
-        if (xcache_is_crf && !auto_cache && o.expert_cache > 0 && sview.slab != nullptr &&
+        const int64_t total_exp = (int64_t) g.n_layers * (int64_t) g.n_expert;
+        const bool will_all_resident = (o.expert_cache > 0 && total_exp > 0 && o.expert_cache >= total_exp);
+        if (xcache_is_crf && !(q4_direct_io && will_all_resident && cl_io_env == nullptr) &&
+            !auto_cache && o.expert_cache > 0 && sview.slab != nullptr &&
             srcp == &arena_src && !arena_src.arena_file_path().empty() && !profile.empty() &&
             archi_own::startup_prewarm_b70::xcache_preload_enabled()) {
             const auto& elay = O::kernels_cpu_expert_layout();
@@ -993,6 +998,16 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
                 lcfg.overlapped_qd = 16;
                 lcfg.overlapped_slots = 32;
                 lcfg.overlapped_inflight = 8;
+            } else if (!uma_mode && !lcfg.file_path.empty() && archi::env::get("ARCHI_OWN_CACHE_LOADER_IO") == nullptr) {
+                // Post-v1.15.1 Stage 1: when Q4 is 100% VRAM-resident (slots >= total_experts), caching experts.bin in
+                // Windows Standby List has zero reuse value and evicts H's warm cache on Cockpit switches.
+                const char* q4_buf_env = archi::env::get("ARCHI_Q4_BUFFERED_IO");
+                const bool q4_direct_io = (q4_buf_env == nullptr || q4_buf_env[0] == '\0' || std::strcmp(q4_buf_env, "0") == 0);
+                const int64_t total_exp = (int64_t) g.n_layers * (int64_t) g.n_expert;
+                if (q4_direct_io && total_exp > 0 && want >= total_exp) {
+                    lcfg.io_mode = cl::IoMode::Overlapped;
+                    lcfg.use_direct_io = true;
+                }
             }
             lcfg.prewarmed_upto_offset = startup_prewarmed_upto;   // M7-6 (A1): the pre-warm asked for these already
             lcfg.borrowed_slab = sview.slab;   // M7-7: the startup pool's pinned slab + events (never freed / destroyed there)

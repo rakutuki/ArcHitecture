@@ -40,6 +40,16 @@ inline bool upload(Ops& ops, const std::vector<float>& dir, const std::vector<fl
 }
 
 template <class Ops>
+inline bool upload(Ops& ops, const std::vector<float>& dir, const std::vector<float>& s,
+                   const std::vector<float>& dir2, const std::vector<float>& s2,
+                   const std::array<std::vector<float>, 4>& extra_dirs,
+                   const std::array<std::vector<float>, 4>& extra_scales,
+                   int apply_target,
+                   int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
+    return own_cv::upload(g_state, ops, dir, s, dir2, s2, extra_dirs, extra_scales, apply_target, mode, first, last, n_embd, hc, err);
+}
+
+template <class Ops>
 inline bool replicate(Ops& ops, std::string& err) { return own_cv::replicate(g_state, ops, err); }
 
 template <class Ops>
@@ -73,6 +83,13 @@ inline void fill_view(V& v) {
     if constexpr (requires { v.dir2; }) v.dir2 = m.home.dir2;
     if constexpr (requires { v.s2; }) v.s2 = m.home.s2;
     if constexpr (requires { v.req_scale2; }) v.req_scale2 = m.home.req_scale2;
+    if constexpr (requires { v.dir_extra; }) {
+        for (size_t ax = 0; ax < 4; ++ax) v.dir_extra[ax] = m.home.dir_extra[ax];
+    }
+    if constexpr (requires { v.s_extra; }) {
+        for (size_t ax = 0; ax < 4; ++ax) v.s_extra[ax] = m.home.s_extra[ax];
+    }
+    if constexpr (requires { v.apply_target; }) v.apply_target = m.apply_target;
     if constexpr (requires { v.rank; }) v.rank = m.rank;
     v.mode = m.mode;
     v.first = m.first;
@@ -92,6 +109,15 @@ inline void apply(Ops& ops, float* R, int64_t layer, int64_t T, int64_t r_ld, co
                                              (int) g_state.meta.n_embd, (int) g_state.meta.hc));
 }
 
+template <class Ops>
+inline void apply_branch(Ops& ops, float* X, int64_t layer, int64_t T, int64_t x_ld, void* stream) {
+    if (!g_state.loaded() || T < 1) return;
+    const auto t = own_cv::tables(g_state, ops);
+    if (t.dir == nullptr) throw std::runtime_error("cvec_apply_branch: the control vector is not on this device (cvec_replicate)");
+    sh::finish_if_sync(stream, own_cv::apply_branch_1stream(ops.stream(stream), X, layer, T, x_ld, t, g_state.meta.mode,
+                                                            (int) g_state.meta.n_embd));
+}
+
 /// Phase 20 (Track 2 round 2): upload, then (when it succeeded) fill the engine's public view `view`; false with `err` set when the upload failed.
 template <class Ops, class V>
 inline bool upload(Ops& ops, V& view, const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
@@ -106,6 +132,18 @@ inline bool upload(Ops& ops, V& view, const std::vector<float>& dir, const std::
                    const std::vector<float>& dir2, const std::vector<float>& s2,
                    int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
     if (!upload(ops, dir, s, dir2, s2, mode, first, last, n_embd, hc, err)) return false;
+    fill_view(view);
+    return true;
+}
+
+template <class Ops, class V>
+inline bool upload(Ops& ops, V& view, const std::vector<float>& dir, const std::vector<float>& s,
+                   const std::vector<float>& dir2, const std::vector<float>& s2,
+                   const std::array<std::vector<float>, 4>& extra_dirs,
+                   const std::array<std::vector<float>, 4>& extra_scales,
+                   int apply_target,
+                   int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
+    if (!upload(ops, dir, s, dir2, s2, extra_dirs, extra_scales, apply_target, mode, first, last, n_embd, hc, err)) return false;
     fill_view(view);
     return true;
 }

@@ -3,6 +3,8 @@
 // CPU-only tests for own/q4/runtime/cvec_tap_q4.hpp (ACVI/ACVT contract, TapSink, stream averaging).
 #include "../own/q4/runtime/cvec_tap_q4.hpp"
 #include "../own/q4/runtime/cli_options_b70.hpp"
+#include "../own/q4/runtime/prefill_driver_b70.hpp"
+#include "../own/q4/runtime/verify_window_driver_b70.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -294,7 +296,114 @@ static void test_tap_mode_and_loop_disable() {
     CHECK(!tap::apply_tap_mode_options(bad, ht, err));
     bad.serve = false;
     bad.cvec_files.push_back({"x.gguf", 1.0f});
-    CHECK(!tap::apply_tap_mode_options(bad, ht, err));
+    {
+        // Stage 5B: On-Policy Pass-2 steered tap allows --cvec-tap-in/out + --control-vector together.
+        tap::ScopedTapModeGuard restore(false);
+        CHECK(tap::apply_tap_mode_options(bad, ht, err));
+        CHECK(tap::tap_mode_active());
+    }
+    CHECK(!tap::tap_mode_active());
+}
+
+void test_stage5b_q4_readout_256_and_floop_nogo8() {
+    CHECK(tap::kMaxProbeTokens == 256u);
+    CHECK(tap::kFlagHeadReadoutWeighted == (1u << 3));
+    CHECK(tap::kFlagSteeredTap == (1u << 4));
+
+    // Verify 256 probe token ACVI roundtrip
+    const std::string p_in = (std::filesystem::temp_directory_path() / "archi_q4_cvec_tap_256.acvi").string();
+    {
+        std::ofstream f(p_in, std::ios::binary);
+        f.write(tap::kAcviMagic, 4);
+        const uint32_t hdr[3] = {tap::kFormatVersion, 1u, 256u};
+        f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        const uint32_t n_tok = 2u;
+        const int32_t toks[2] = {7, 8};
+        f.write(reinterpret_cast<const char*>(&n_tok), sizeof(n_tok));
+        f.write(reinterpret_cast<const char*>(toks), sizeof(toks));
+    }
+    tap::AcviFile acvi;
+    std::string err;
+    CHECK(tap::read_acvi(p_in, acvi, err));
+    CHECK(acvi.max_probe_tokens == 256u);
+    std::filesystem::remove(p_in);
+
+    // Verify readout_weighted_streams_to_f32
+    constexpr int64_t kL = 2, kHC = 4, kN = 4;
+    std::vector<float> raw((size_t) (kL * kHC * kN), 0.0f);
+    for (int64_t l = 0; l < kL; ++l)
+        for (int64_t c = 0; c < kHC; ++c)
+            for (int64_t d = 0; d < kN; ++d)
+                raw[(size_t) ((l * kHC + c) * kN + d)] = static_cast<float>((l + 1) * 10 + (c + 1) * 2 + d * 0.25f);
+    std::vector<float> avg((size_t) (kL * kN), 0.0f), uni((size_t) (kL * kN), 0.0f), wgt((size_t) (kL * kN), 0.0f);
+    tap::average_streams_to_f32(raw.data(), kL, kHC, kN, avg.data());
+    const float w_uni[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    const float w_non[4] = {0.70f, 0.10f, 0.10f, 0.10f};
+    tap::readout_weighted_streams_to_f32(raw.data(), kL, kHC, kN, w_uni, uni.data());
+    tap::readout_weighted_streams_to_f32(raw.data(), kL, kHC, kN, w_non, wgt.data());
+    for (size_t i = 0; i < avg.size(); ++i) CHECK(std::fabs(avg[i] - uni[i]) < 1e-6f);
+    CHECK(std::fabs(wgt[0] - 13.2f) < 1e-5f);
+
+    // NO-GO 8 mandatory guard: F-loop Core layers [12..27] must ONLY allow ControlVector on pass 0.
+    for (int64_t l = 0; l < 40; ++l) {
+        const bool is_core = (l >= 12 && l < 28);
+        CHECK(tap::floop_cvec_pass_allowed(false, 0, l, 12, 28) == true);
+        CHECK(tap::floop_cvec_pass_allowed(false, 1, l, 12, 28) == true);
+        CHECK(tap::floop_cvec_pass_allowed(false, 2, l, 12, 28) == true);
+        CHECK(tap::floop_cvec_pass_allowed(true,  0, l, 12, 28) == true);
+        CHECK(tap::floop_cvec_pass_allowed(true,  1, l, 12, 28) == !is_core);
+        CHECK(tap::floop_cvec_pass_allowed(true,  2, l, 12, 28) == !is_core);
+    }
+}
+
+void test_stage5b_hotfix_q4_driver_dispatch() {
+    namespace pfd = archi_own::prefill_driver_b70;
+    namespace vwd = archi_own::verify_window_driver_b70;
+
+    // Fix 1: Pass-2 On-Policy steered tap stays active under tap_mode_active() == true.
+    {
+        tap::ScopedTapModeGuard guard(true);
+        CHECK(tap::tap_mode_active());
+        const auto p1 = pfd::plan_prefill_cvec(1, 21, 40, false, /*covers=*/false, 0, 1, true);
+        const auto p2 = pfd::plan_prefill_cvec(1, 21, 40, false, /*covers=*/true, 0, 2, true);
+        CHECK(!p1.steered_block_end && p2.steered_block_end && p2.fuse_next_norm);
+    }
+
+    // Fix 2: Rank-5 block_end disables gr_write_cvec_norm_rs fusion.
+    {
+        const auto r2 = pfd::plan_prefill_cvec(1, 21, 40, false, true, 0, 2, true);
+        const auto r5 = pfd::plan_prefill_cvec(1, 21, 40, false, true, 0, 5, true);
+        CHECK(r2.steered_block_end && r2.fuse_next_norm);
+        CHECK(r5.steered_block_end && !r5.fuse_next_norm);
+    }
+
+    // Fix 3: branch_writes in Q4 Verify Window + F-loop NO-GO 8 + flush_hc + Wave 3c row_scales slice.
+    CHECK(vwd::cvec_q4_block_end_applied(true, /*apply_target=*/0, /*loop_on=*/true, /*pass=*/0, 16, 12, 28) == true);
+    CHECK(vwd::cvec_q4_block_end_applied(true, /*apply_target=*/0, /*loop_on=*/true, /*pass=*/1, 16, 12, 28) == false);
+    // Under branch_writes (apply_target==1), post() never writes R_ via block_end cvec_apply, so flush_hc must NOT skip!
+    CHECK(vwd::cvec_q4_block_end_applied(true, /*apply_target=*/1, /*loop_on=*/true, /*pass=*/0, 16, 12, 28) == false);
+    CHECK(vwd::cvec_q4_block_end_applied(true, /*apply_target=*/1, /*loop_on=*/false, /*pass=*/0, 20, 12, 28) == false);
+
+    float scales[4] = {1.0f, 0.0f, 0.5f, 0.0f};
+    CHECK(vwd::cvec_q4_row_scales_slice(false, scales, 1) == nullptr);
+    CHECK(vwd::cvec_q4_row_scales_slice(true, nullptr, 1) == nullptr);
+    CHECK(vwd::cvec_q4_row_scales_slice(true, scales, 1) == scales + 1);
+
+    int calls = 0;
+    const float* got_rsc = nullptr;
+    float dummy_bo[4] = {};
+    // F-loop pass=0 on Core layer 16 -> fires with row_scales slice
+    CHECK(vwd::cvec_q4_apply_branch_if_needed(true, 1, true, 0, 16, 12, 28, true, scales, 1, dummy_bo, 3, 2048, nullptr,
+        [&](float*, int64_t, int, int64_t, const float* rsc, void*) { ++calls; got_rsc = rsc; }));
+    CHECK(calls == 1 && got_rsc == scales + 1);
+    // F-loop pass=1 on Core layer 16 -> blocked by NO-GO 8
+    CHECK(!vwd::cvec_q4_apply_branch_if_needed(true, 1, true, 1, 16, 12, 28, true, scales, 1, dummy_bo, 3, 2048, nullptr,
+        [&](float*, int64_t, int, int64_t, const float*, void*) { ++calls; }));
+    CHECK(calls == 1);
+    // F-loop pass=1 on Prelude layer 8 -> allowed
+    CHECK(vwd::cvec_q4_apply_branch_if_needed(true, 1, true, 1, 8, 12, 28, false, scales, 0, dummy_bo, 2, 2048, nullptr,
+        [&](float*, int64_t, int, int64_t, const float* rsc, void*) { ++calls; got_rsc = rsc; }));
+    CHECK(calls == 2 && got_rsc == nullptr);
 }
 
 int main() {
@@ -305,6 +414,8 @@ int main() {
     test_average();
     test_cli_options_cvec_tap();
     test_tap_mode_and_loop_disable();
+    test_stage5b_q4_readout_256_and_floop_nogo8();
+    test_stage5b_hotfix_q4_driver_dispatch();
     if (g_fail != 0) { std::fprintf(stderr, "archi_q4_cvec_tap_test: %d FAILED\n", g_fail); return 1; }
     std::printf("archi_q4_cvec_tap_test: all PASS\n");
     return 0;

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -18,6 +19,9 @@ struct Cvec {
     const float* dir2 = nullptr;
     const float* s2 = nullptr;
     const float* req_scale2 = nullptr;
+    std::array<const float*, 4> dir_extra{};
+    std::array<const float*, 4> s_extra{};
+    int apply_target = 0;   // 0 = block_end, 1 = branch_writes
     int mode = 0;
     int first = 0, last = -1;
     int64_t n_embd = 0, hc = 0;
@@ -38,6 +42,9 @@ struct CvecTables {
     const float* dir2 = nullptr;
     const float* s2 = nullptr;
     const float* req_scale2 = nullptr;
+    std::array<const float*, 4> dir_extra{};
+    std::array<const float*, 4> s_extra{};
+    int apply_target = 0;
 };
 CvecTables cvec_tables();
 
@@ -45,6 +52,12 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
                  int64_t n_embd, int64_t hc, std::string& err);
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s,
                  const std::vector<float>& dir2, const std::vector<float>& s2,
+                 int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err);
+bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s,
+                 const std::vector<float>& dir2, const std::vector<float>& s2,
+                 const std::array<std::vector<float>, 4>& extra_dirs,
+                 const std::array<std::vector<float>, 4>& extra_scales,
+                 int apply_target,
                  int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err);
 
 bool cvec_replicate(std::string& err);
@@ -60,5 +73,6 @@ void cvec_bind_scale2_ptr(float* dev_scale2_ptr);
 
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream);
+void cvec_apply_branch(float* X, int64_t layer, int64_t T, int64_t x_ld, void* stream);
 
 }

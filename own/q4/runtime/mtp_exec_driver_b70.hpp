@@ -451,13 +451,105 @@ template <class Ops, class Tensors> int64_t first_needed(Self<Ops, Tensors>& sel
 
 // ---- Wave 4a: the draft layer from the body GGUF's own blk.40 ----
 
-/// The upload of the 256 experts in the native [gate|up|down] layout: a ring of pinned slots (an expert blob each), the copy
-/// of one overlapping the host fill of the next; without pinned memory or events, the synchronous copy.
+/// The upload of the 256 experts in the native [gate|up|down] layout.
+/// Fast path (Windows, ARCHI_Q4_BUFFERED_IO!=1): 2x16 MiB 4 KiB-aligned pinned USM double-buffer reading the three
+/// stacked tensors (gate, up, down) in ascending file-offset order with FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN
+/// and zero host memcpy, overlapping each 16 MiB ReadFile with async H2D DMAs straight into experts_dev[e].{gate,up,down}.
+/// Fallback: legacy stream_embedded_mtp_experts + 8-slot pinned ring.
 template <class Ops>
 bool upload_embedded_experts(const std::string& gguf, const mg::EmbeddedMtpPlan& plan, uint8_t* experts_dev, std::string& err) {
-    constexpr int kSlots = 8;
     using Event = typename Ops::Event;
-    const uint64_t blob = plan.experts.blob_bytes;
+    const auto& x = plan.experts;
+    const uint64_t blob = x.blob_bytes;
+
+#ifdef _WIN32
+    if (mg::direct_io_enabled() && x.n_expert > 0 && blob > 0 && x.gate_bytes > 0 && x.blob_bytes > x.down_off) {
+        const uint64_t gb = x.gate_bytes;
+        const uint64_t db = x.blob_bytes - x.down_off;
+        const size_t kChunkCap = 16ull << 20;
+        const size_t kSector = mg::detail::kDirectSector;
+        const size_t max_part = (size_t) std::max<uint64_t>(gb, db);
+        const size_t slot_payload = std::max<size_t>(kChunkCap, max_part);
+        const size_t slot_alloc = slot_payload + 3 * kSector;
+
+        mg::detail::DirectWinFile df;
+        if (df.open(gguf)) {
+            void* raw[2] = {};
+            uint8_t* buf[2] = {};
+            Event* ev[2] = {};
+            bool ok_alloc = true;
+            for (int k = 0; k < 2 && ok_alloc; ++k) {
+                ok_alloc = Ops::alloc_host(&raw[k], slot_alloc) && Ops::event_create(&ev[k]);
+                if (ok_alloc) {
+                    const uintptr_t a = (reinterpret_cast<uintptr_t>(raw[k]) + (kSector - 1)) & ~uintptr_t{kSector - 1};
+                    buf[k] = reinterpret_cast<uint8_t*>(a);
+                }
+            }
+            bool rec[2] = {};
+            auto cleanup_fast = [&] {
+                Ops::stream_sync(nullptr);
+                for (int k = 0; k < 2; ++k) {
+                    if (ev[k]) Ops::event_destroy(ev[k]);
+                    if (raw[k]) Ops::free(raw[k]);
+                    ev[k] = nullptr;
+                    raw[k] = nullptr;
+                }
+            };
+            if (ok_alloc) {
+                struct TensorSpan { uint64_t file_off; uint64_t field_off; uint64_t stride; };
+                TensorSpan spans[3] = {
+                    {x.gate_file_off, 0, gb},
+                    {x.up_file_off, x.up_off, gb},
+                    {x.down_file_off, x.down_off, db},
+                };
+                std::sort(spans, spans + 3, [](const TensorSpan& a, const TensorSpan& b) {
+                    return a.file_off < b.file_off;
+                });
+
+                int cur = 0;
+                bool io_ok = true;
+                bool dma_ok = true;
+                bool any_dma = false;
+                for (const auto& sp : spans) {
+                    const int64_t per_chunk = std::max<int64_t>(1, (int64_t) (slot_payload / (size_t) sp.stride));
+                    for (int64_t e0 = 0; e0 < x.n_expert; e0 += per_chunk) {
+                        const int64_t n = std::min<int64_t>(per_chunk, x.n_expert - e0);
+                        if (rec[cur] && !Ops::event_sync(ev[cur])) { dma_ok = false; break; }
+                        size_t head = 0;
+                        if (!df.read_aligned(sp.file_off + (uint64_t) e0 * sp.stride, buf[cur], (size_t) (sp.stride * (uint64_t) n), head)) {
+                            io_ok = false;
+                            break;
+                        }
+                        const uint8_t* src_base = buf[cur] + head;
+                        for (int64_t i = 0; i < n; ++i) {
+                            uint8_t* dst = experts_dev + (size_t) (e0 + i) * (size_t) blob + (size_t) sp.field_off;
+                            if (!Ops::copy_async(dst, src_base + (size_t) (i * (int64_t) sp.stride), (size_t) sp.stride, nullptr)) {
+                                dma_ok = false;
+                                break;
+                            }
+                            any_dma = true;
+                        }
+                        if (!dma_ok || !Ops::event_record(ev[cur], nullptr)) { dma_ok = false; break; }
+                        rec[cur] = true;
+                        cur ^= 1;
+                    }
+                    if (!io_ok || !dma_ok) break;
+                }
+                cleanup_fast();
+                if (io_ok && dma_ok) return true;
+                if (any_dma && !dma_ok) {
+                    err = std::string("mtp: embedded experts direct double-buffer DMA failed: ") + Ops::last_error();
+                    return false;
+                }
+                // If direct I/O failed before/mid stream without DMA error, fall through to legacy path cleanly.
+            } else {
+                cleanup_fast();
+            }
+        }
+    }
+#endif
+
+    constexpr int kSlots = 8;
     void* slot[kSlots] = {};
     Event* ev[kSlots] = {};
     bool pinned = true;

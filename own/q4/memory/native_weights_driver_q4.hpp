@@ -386,6 +386,7 @@ bool load_dense_q4(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::
             lcfg.contiguous_slab = true;
             lcfg.max_inflight = 12;   // M7-8: F + B + W = 12 + 2 + 16 = 30 <= S = 32: no worker stall; 32 x 4 MiB = 128 MiB <= 132 MiB pool
             lcfg.sync_batch = 2;
+            lcfg.unbuffered = !env_on("ARCHI_Q4_BUFFERED_IO", false);   // Post-v1.15.1 Stage 1: zero OS Standby pollution
             lcfg.borrowed_slab = mem.staging_slab;
             lcfg.borrowed_slab_bytes = mem.staging_slab_bytes;
             lcfg.borrowed_events = mem.staging_events;

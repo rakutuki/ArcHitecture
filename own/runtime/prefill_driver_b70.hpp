@@ -36,6 +36,53 @@ namespace archi_own::prefill_driver_b70 {
 namespace psb = archi_own::prefill_stager_b70;
 namespace ppl = archi_own::prefill_planner_b70;
 
+// Stage 5B hotfix: unified Prefill ControlVector dispatch plan (Fix 1: Pass-2 steered tap,
+// Fix 2: Rank>2 fallback from gr_write_cvec_norm_rs, Fix 3: apply_target==1 branch_writes).
+struct PrefillCvecPlan {
+    bool apply_branch = false;
+    bool steered_block_end = false;
+    bool fuse_next_norm = false;
+};
+
+inline PrefillCvecPlan plan_prefill_cvec(int half, int64_t nl, int64_t LE, bool ple_on,
+                                         bool covers, int apply_target, int rank, bool cvec_fuse) {
+    PrefillCvecPlan p;
+    const bool is_bw = (apply_target == 1);
+    p.apply_branch = covers && is_bw;
+    p.steered_block_end = (half == 1) && covers && !is_bw;
+    p.fuse_next_norm = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+                       (!p.steered_block_end || (cvec_fuse && rank <= 2));
+    return p;
+}
+
+template <class O, class HcwWriteFn>
+inline void dispatch_prefill_hc_write_cvec(const PrefillCvecPlan& cp, int64_t l, int64_t T,
+                                           bool hcw_own, float* R, float* bo, const float* inj,
+                                           const float* wnn_data, float* xn, uint16_t* xn16, uint16_t* xn16_lo,
+                                           typename O::gpu_Stream cs, bool& normed, HcwWriteFn&& hcw_fn) {
+    if (cp.apply_branch) {
+        O::k_cvec_apply_branch(bo, l, T, O::N, cs);
+    }
+    const bool steered = cp.steered_block_end;
+    if (wnn_data && steered) {
+        O::gr_write_cvec_norm_rs(R, bo, inj, O::HC, l, wnn_data, O::EPS, xn, xn16, T, cs, xn16_lo);
+        normed = true;
+    } else if (wnn_data) {
+        if (hcw_own) {
+            hcw_fn(true);
+        } else {
+            O::gr_write_norm_rs(R, bo, inj, O::HC, wnn_data, O::EPS, xn, xn16, T, cs, xn16_lo);
+        }
+        normed = true;
+    } else if (hcw_own && !steered) {
+        hcw_fn(false);
+    } else {
+        O::gr_write(R, bo, inj, O::HC, T, cs);
+        if (steered)   // --control-vector-scaled
+            O::k_cvec_apply(R, l, T, O::D, nullptr, 0, nullptr, 0, false, cs);
+    }
+}
+
 // Origin: own (ArcHitecture) - M9-1: opt-in switches of this file (default off: unset, empty or "0" = off), each read once per process.
 // With all of them unset the prompt path is the AD-431 (archi/m8-1) path, bit for bit.
 // M9-2 P1: ARCHI_M9_SEL_BATCH (default 512; =256 restores AD-431).  Clamped by ppl::m9_clamp_sel_batch (+0 bytes of VRAM).
@@ -1897,37 +1944,30 @@ const int64_t cap = O::u_mmq_group_rows_cap(T);
                     const char* e = archi::env::get("ARCHI_CVEC_FUSE");
                     return e == nullptr || std::strtol(e, nullptr, 10) != 0;
                 }();
-                const bool steered = half == 1 && !archi_own::cvec_tap_b70::tap_mode_active() && O::k_cvec().covers(l);
-                const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) && (!steered || cvec_fuse);
+                // Stage 5B hotfix: Fix 1 (Pass-2 steered tap allowed when --control-vector loaded),
+                // Fix 2 (Rank>2 block_end falls back to gr_write + k_cvec_apply), Fix 3 (branch_writes).
+                const auto& cv = O::k_cvec();
+                const PrefillCvecPlan cp = plan_prefill_cvec(half, nl, LE, ple_on, cv.covers(l), cv.apply_target, cv.rank, cvec_fuse);
                 const core_WeightRef* wnn = nullptr;
-                if (fuse) {
+                if (cp.fuse_next_norm) {
                     const core_LayerView vn(*m.wt, nl);
                     wnn = O::need(vn, half == 0 ? "hc_ffn_norm.weight" : "hc_attn_norm.weight", err);
                     if (!wnn) return false;
                 }
-                if (wnn && steered) {
-                    O::gr_write_cvec_norm_rs(m.R, m.bo, m.inj, O::HC, l, (const float*) wnn->data, O::EPS, m.xn, m.xn16, T, m.cs,
-                                          m.xn16_lo);
-                    normed = true;
-                } else if (wnn) {
-                    if (hcw_own) {
-                        if (hcw_write(hcw_sc, hcw_check, m.cs, (int) l, half, true, m.R, m.bo, m.inj, O::HC, (const float*) wnn->data,
-                                      O::EPS, m.xn, m.xn16, T, m.xn16_lo) && l < O::kHcfMaxLayers)
-                            hcw_seen[(size_t) l * 2 + (size_t) half] = 1 | 2 | (m.xn16_lo != nullptr ? 4 : 0);
-                    } else {
-                        O::gr_write_norm_rs(m.R, m.bo, m.inj, O::HC, (const float*) wnn->data, O::EPS, m.xn, m.xn16, T, m.cs,
-                                         m.xn16_lo);
-                    }
-                    normed = true;
-                } else if (hcw_own && !steered) {
-                    if (hcw_write(hcw_sc, hcw_check, m.cs, (int) l, half, false, m.R, m.bo, m.inj, O::HC, nullptr, 0.0f, nullptr,
-                                  nullptr, T, nullptr) && l < O::kHcfMaxLayers)
-                        hcw_seen[(size_t) l * 2 + (size_t) half] = 1;
-                } else {
-                    O::gr_write(m.R, m.bo, m.inj, O::HC, T, m.cs);
-                    if (steered)   // --control-vector-scaled
-                        O::k_cvec_apply(m.R, l, T, O::D, nullptr, 0, nullptr, 0, false, m.cs);
-                }
+                dispatch_prefill_hc_write_cvec<O>(
+                    cp, l, T, hcw_own, m.R, m.bo, m.inj,
+                    wnn ? (const float*) wnn->data : nullptr, m.xn, m.xn16, m.xn16_lo, m.cs, normed,
+                    [&](bool with_norm) {
+                        if (with_norm) {
+                            if (hcw_write(hcw_sc, hcw_check, m.cs, (int) l, half, true, m.R, m.bo, m.inj, O::HC, (const float*) wnn->data,
+                                          O::EPS, m.xn, m.xn16, T, m.xn16_lo) && l < O::kHcfMaxLayers)
+                                hcw_seen[(size_t) l * 2 + (size_t) half] = 1 | 2 | (m.xn16_lo != nullptr ? 4 : 0);
+                        } else {
+                            if (hcw_write(hcw_sc, hcw_check, m.cs, (int) l, half, false, m.R, m.bo, m.inj, O::HC, nullptr, 0.0f, nullptr,
+                                          nullptr, T, nullptr) && l < O::kHcfMaxLayers)
+                                hcw_seen[(size_t) l * 2 + (size_t) half] = 1;
+                        }
+                    });
                 // Wave 9 Stage W9-1b: zero-cost prefill residual tap (SPIR-V 0 B change; inactive in normal inference)
                 if (half == 1 && archi_own::cvec_tap_b70::tap_active() && c0 + T == n) {
                     if (float* tap_dst = archi_own::cvec_tap_b70::tap_layer_dst(l, (size_t) O::D)) {

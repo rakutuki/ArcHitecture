@@ -12,6 +12,8 @@
 #include "archi/prefill/kernels.hpp"
 #include "runtime/cli_options_b70.hpp"
 #include "runtime/cvec_tap_b70.hpp"
+#include "runtime/prefill_driver_b70.hpp"
+#include "runtime/verify_window_driver_b70.hpp"
 #include "runtime/kv_grow_b70.hpp"
 #include "runtime/runtime_control_b70.hpp"
 
@@ -340,17 +342,24 @@ void test_host_loader_and_cli() {
             CHECK(pr.status == archi_own::cli::ParseResult::Status::error);
         }
         {
+            // Stage 5B: On-Policy Pass-2 steered tap allows --cvec-tap-in/out + --control-vector / --cvec-scale2.
             archi_own::cli::Options o;
             o.cvec_tap_in = "in.acvi";
             o.cvec_tap_out = "out.acvt";
             o.cvec_files = {{"rank2.gguf", 1.75f}};
             bool ht = false;
             std::string tap_err;
-            CHECK(!archi_own::cvec_tap_b70::apply_tap_mode_options(o, ht, tap_err));
+            {
+                archi_own::cvec_tap_b70::ScopedTapModeGuard restore(false);
+                CHECK(archi_own::cvec_tap_b70::apply_tap_mode_options(o, ht, tap_err));
+            }
             o.cvec_files.clear();
             o.cvec_scale2_set = true;
             o.cvec_scale2 = 1.50f;
-            CHECK(!archi_own::cvec_tap_b70::apply_tap_mode_options(o, ht, tap_err));
+            {
+                archi_own::cvec_tap_b70::ScopedTapModeGuard restore(false);
+                CHECK(archi_own::cvec_tap_b70::apply_tap_mode_options(o, ht, tap_err));
+            }
         }
     }
 }
@@ -1002,11 +1011,428 @@ void test_gpu_cvec_parity_and_graph() {
                 worst_rel_apply, worst_rel_graph, worst_rel_prefill, nonfinite_total, canary_broken);
 }
 
+void test_stage5b_h_rank5_mgs_cvec_meta_and_branch() {
+    namespace kvb = archi_own::kv_grow_b70;
+    namespace gpu = archi::gpu;
+    namespace ks = archi::kernels;
+
+    constexpr int64_t kL = 48;
+    constexpr int64_t kN = 2560;
+    constexpr int64_t kHC = 4;
+    constexpr int kFirst = 8;
+    constexpr int kLast = 39;
+    constexpr int kLayer = 22;
+
+    struct MockFile {
+        std::vector<std::string> names;
+        std::vector<std::vector<float>> vecs;
+    } mf;
+    for (int l = kFirst; l <= kLast; ++l) {
+        std::vector<float> base(kN);
+        for (int64_t d = 0; d < kN; ++d) base[(size_t) d] = det_val(1700000 + l * 4096 + d);
+        for (int r = 1; r <= 5; ++r) {
+            std::vector<float> v(kN);
+            for (int64_t d = 0; d < kN; ++d) {
+                v[(size_t) d] = det_val(1800000 + r * 250000 + l * 4096 + d) + 0.30f * base[(size_t) d];
+            }
+            mf.names.push_back((r == 1 ? std::string("direction.") : ("direction" + std::to_string(r) + ".")) + std::to_string(l));
+            mf.vecs.push_back(std::move(v));
+        }
+    }
+    kvb::ControlVecFileOps fops{};
+    fops.ctx = &mf;
+    fops.open_file = [](const char*, std::string*, void* ctx) -> void* { return ctx; };
+    fops.close_file = [](void*, void*) {};
+    fops.get_meta_string = [](void*, const char* key, std::string* out, void*) -> bool {
+        if (std::strcmp(key, "general.architecture") == 0) { *out = "controlvector"; return true; }
+        if (std::strcmp(key, "cvec.apply_target") == 0) { *out = "branch_writes"; return true; }
+        return false;
+    };
+    fops.get_meta_num = [](void*, const char* key, double* out, void*) -> bool {
+        if (std::strcmp(key, "cvec.rank") == 0) { *out = 5.0; return true; }
+        if (std::strcmp(key, "cvec.layer_start") == 0) { *out = 8.0; return true; }
+        if (std::strcmp(key, "cvec.layer_end") == 0) { *out = 39.0; return true; }
+        if (std::strcmp(key, "cvec.recommended_scale") == 0) { *out = 1.4; return true; }
+        if (std::strcmp(key, "cvec.scale2_ratio") == 0) { *out = 0.85; return true; }
+        if (std::strcmp(key, "cvec.scale3_ratio") == 0) { *out = 0.70; return true; }
+        if (std::strcmp(key, "cvec.scale4_ratio") == 0) { *out = 0.55; return true; }
+        if (std::strcmp(key, "cvec.scale5_ratio") == 0) { *out = 0.40; return true; }
+        return false;
+    };
+    fops.tensor_count = [](void* h, void*) -> int64_t {
+        return static_cast<int64_t>(static_cast<MockFile*>(h)->names.size());
+    };
+    fops.get_tensor = [](void* h, int64_t idx, kvb::ControlVecTensorInfo* out, std::string*, void*) -> bool {
+        auto* m = static_cast<MockFile*>(h);
+        out->name = m->names[(size_t) idx].c_str();
+        out->type = 0;
+        out->n_elements = m->vecs[(size_t) idx].size();
+        out->data = m->vecs[(size_t) idx].data();
+        out->raw_data = out->data;
+        return true;
+    };
+
+    kvb::ControlVecHostResult res;
+    std::string err;
+    std::vector<kvb::ControlVecSpec> specs{{"mock_h_v4_r5.gguf", 1.0f}};
+    CHECK(kvb::load_control_vectors_host(specs, kL, kN, 0, -1, -1, -1, fops, res, err));
+    CHECK(res.rank == 5 && res.apply_target == 1);
+    CHECK(res.first == 8 && res.last == 39);
+
+    const float* bases[5] = {
+        res.dir.data() + (size_t) (kLayer * kN),
+        res.dir2.data() + (size_t) (kLayer * kN),
+        res.extra_dirs[0].data() + (size_t) (kLayer * kN),
+        res.extra_dirs[1].data() + (size_t) (kLayer * kN),
+        res.extra_dirs[2].data() + (size_t) (kLayer * kN),
+    };
+    for (int a = 0; a < 5; ++a) {
+        for (int b = a; b < 5; ++b) {
+            double dp = 0.0;
+            for (int64_t d = 0; d < kN; ++d) dp += (double) bases[a][d] * (double) bases[b][d];
+            CHECK(std::fabs(dp - ((a == b) ? 1.0 : 0.0)) < 1e-5);
+        }
+    }
+
+    CHECK(ks::cvec_upload(res.dir, res.scales, res.dir2, res.scales2,
+                          res.extra_dirs, res.extra_scales, res.apply_target,
+                          0, res.first, res.last, kN, kHC, err));
+    CHECK(ks::cvec().rank == 5 && ks::cvec().apply_target == 1);
+
+    void* st = gpu::stream_create();
+    CHECK(st != nullptr);
+    constexpr int64_t kT = 2;
+    const size_t nR = (size_t) (kT * kHC * kN);
+    const size_t nX = (size_t) (kT * kN);
+    std::vector<float> hR0(nR), hX0(nX);
+    for (size_t i = 0; i < nR; ++i) hR0[i] = det_val(2500000 + (int64_t) i);
+    for (size_t i = 0; i < nX; ++i) hX0[i] = det_val(2600000 + (int64_t) i);
+    float *dR = nullptr, *dX = nullptr;
+    CHECK(gpu::alloc_device(&dR, nR * sizeof(float)));
+    CHECK(gpu::alloc_device(&dX, nX * sizeof(float)));
+
+    const float sc_vals[5] = {
+        res.scales[(size_t) kLayer],
+        res.scales2[(size_t) kLayer],
+        res.extra_scales[0][(size_t) kLayer],
+        res.extra_scales[1][(size_t) kLayer],
+        res.extra_scales[2][(size_t) kLayer],
+    };
+
+    ks::cvec_set_scale(1.0f);
+    CHECK(gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+    ks::cvec_apply(dR, kLayer, kT, kHC * kN, nullptr, 0, nullptr, 0, false, st);
+    CHECK(gpu::stream_sync(st));
+    std::vector<float> gotR(nR);
+    CHECK(gpu::copy(gotR.data(), dR, nR * sizeof(float)));
+    double worst_r5 = 0.0;
+    for (int64_t t = 0; t < kT; ++t) {
+        for (int64_t c = 0; c < kHC; ++c) {
+            const size_t base_off = (size_t) ((t * kHC + c) * kN);
+            double dots[5] = {};
+            for (int a = 0; a < 5; ++a) {
+                for (int64_t d = 0; d < kN; ++d) dots[a] += (double) hR0[base_off + (size_t) d] * (double) bases[a][d];
+                dots[a] *= (double) sc_vals[a];
+            }
+            for (int64_t d = 0; d < kN; ++d) {
+                double ref = (double) hR0[base_off + (size_t) d];
+                for (int a = 0; a < 5; ++a) ref -= dots[a] * (double) bases[a][d];
+                worst_r5 = std::max(worst_r5, std::fabs((double) gotR[base_off + (size_t) d] - ref) / std::max(std::fabs(ref), 1.0));
+            }
+        }
+    }
+    CHECK(worst_r5 < 1e-5);
+
+    CHECK(gpu::copy(dX, hX0.data(), nX * sizeof(float)));
+    ks::cvec_apply_branch(dX, kLayer, kT, kN, st);
+    CHECK(gpu::stream_sync(st));
+    std::vector<float> gotX(nX);
+    CHECK(gpu::copy(gotX.data(), dX, nX * sizeof(float)));
+    double worst_br = 0.0;
+    for (int64_t t = 0; t < kT; ++t) {
+        const size_t base_off = (size_t) (t * kN);
+        double dots[5] = {};
+        for (int a = 0; a < 5; ++a) {
+            for (int64_t d = 0; d < kN; ++d) dots[a] += (double) hX0[base_off + (size_t) d] * (double) bases[a][d];
+            dots[a] *= (double) sc_vals[a];
+        }
+        for (int64_t d = 0; d < kN; ++d) {
+            double ref = (double) hX0[base_off + (size_t) d];
+            for (int a = 0; a < 5; ++a) ref -= dots[a] * (double) bases[a][d];
+            worst_br = std::max(worst_br, std::fabs((double) gotX[base_off + (size_t) d] - ref) / std::max(std::fabs(ref), 1.0));
+        }
+    }
+    CHECK(worst_br < 1e-5);
+
+    ks::cvec_set_scale(0.0f);
+    CHECK(gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+    CHECK(gpu::copy(dX, hX0.data(), nX * sizeof(float)));
+    ks::cvec_apply(dR, kLayer, kT, kHC * kN, nullptr, 0, nullptr, 0, false, st);
+    ks::cvec_apply_branch(dX, kLayer, kT, kN, st);
+    CHECK(gpu::stream_sync(st));
+    CHECK(gpu::copy(gotR.data(), dR, nR * sizeof(float)));
+    CHECK(gpu::copy(gotX.data(), dX, nX * sizeof(float)));
+    CHECK(std::memcmp(gotR.data(), hR0.data(), nR * sizeof(float)) == 0);
+    CHECK(std::memcmp(gotX.data(), hX0.data(), nX * sizeof(float)) == 0);
+
+    CHECK(ks::cvec_upload(res.dir, res.scales, 0, res.first, res.last, kN, kHC, err));
+    CHECK(ks::cvec().rank == 1 && ks::cvec().apply_target == 0);
+    for (int ax = 0; ax < 4; ++ax) CHECK(ks::cvec().dir_extra[(size_t) ax] == nullptr);
+
+    gpu::stream_destroy(st);
+    gpu::free(dR);
+    gpu::free(dX);
+}
+
 }  // namespace
+
+struct HotfixPrefillGpuOps {
+    using gpu_Stream = void*;
+    static constexpr int64_t HC = 4;
+    static constexpr int64_t N = 2560;
+    static constexpr int64_t D = 4 * 2560;
+    static constexpr float EPS = 1e-6f;
+    static inline int n_branch = 0;
+    static inline int n_fused_cvec = 0;
+    static inline int n_fused_norm = 0;
+    static inline int n_gr_write = 0;
+    static inline int n_cvec_apply = 0;
+    static void reset() { n_branch = n_fused_cvec = n_fused_norm = n_gr_write = n_cvec_apply = 0; }
+    static void k_cvec_apply_branch(float* bo, int64_t l, int64_t T, int64_t ld, void* cs) {
+        ++n_branch;
+        ks::cvec_apply_branch(bo, l, T, ld, cs);
+    }
+    static void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t hc, int64_t l,
+                                      const float* wnn, float eps, float* xn, uint16_t* xn16, int64_t T, void* cs, uint16_t* xn16_lo) {
+        ++n_fused_cvec;
+        pf::gr_write_cvec_norm_rs(R, bo, inj, hc, l, wnn, eps, xn, xn16, T, cs, xn16_lo);
+    }
+    static void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t hc,
+                                 const float* wnn, float eps, float* xn, uint16_t* xn16, int64_t T, void* cs, uint16_t* xn16_lo) {
+        ++n_fused_norm;
+        pf::gr_write_norm_rs(R, bo, inj, hc, wnn, eps, xn, xn16, T, cs, xn16_lo);
+    }
+    static void gr_write(float* R, const float* bo, const float* inj, int64_t hc, int64_t T, void* cs) {
+        ++n_gr_write;
+        pf::gr_write(R, bo, inj, hc, T, cs);
+    }
+    static void k_cvec_apply(float* R, int64_t l, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld,
+                             const float* inj, int64_t inj_ld, bool write, void* cs) {
+        ++n_cvec_apply;
+        ks::cvec_apply(R, l, T, r_ld, bo, bo_ld, inj, inj_ld, write, cs);
+    }
+};
+
+void test_stage5b_hotfix_driver_wiring_gpu() {
+    namespace pfd = archi_own::prefill_driver_b70;
+    namespace vwd = archi_own::verify_window_driver_b70;
+    namespace tap = archi_own::cvec_tap_b70;
+
+    constexpr int64_t kL = 48;
+    constexpr int64_t kN = 2560;
+    constexpr int64_t kHC = 4;
+    constexpr int64_t kD = kHC * kN;
+    constexpr int64_t kT = 2;
+    constexpr int kFirst = 8, kLast = 39, kLayer = 22;
+
+    // Build 5 orthonormal basis vectors for kLayer
+    std::array<std::vector<float>, 5> dirs;
+    for (int a = 0; a < 5; ++a) {
+        dirs[(size_t) a].assign((size_t) (kL * kN), 0.0f);
+        std::vector<double> v((size_t) kN, 0.0);
+        for (int64_t d = 0; d < kN; ++d) v[(size_t) d] = (double) det_val(3100000 + a * 8192 + d);
+        for (int b = 0; b < a; ++b) {
+            double dp = 0.0;
+            const float* ub = dirs[(size_t) b].data() + (size_t) (kLayer * kN);
+            for (int64_t d = 0; d < kN; ++d) dp += v[(size_t) d] * (double) ub[d];
+            for (int64_t d = 0; d < kN; ++d) v[(size_t) d] -= dp * (double) ub[d];
+        }
+        double nrm = 0.0;
+        for (double x : v) nrm += x * x;
+        nrm = std::sqrt(nrm);
+        float* dst = dirs[(size_t) a].data() + (size_t) (kLayer * kN);
+        for (int64_t d = 0; d < kN; ++d) dst[d] = (float) (v[(size_t) d] / nrm);
+    }
+
+    std::vector<float> s1((size_t) kL, 0.0f), s2((size_t) kL, 0.0f);
+    std::array<std::vector<float>, 4> ex_d, ex_s;
+    for (int i = 0; i < 3; ++i) ex_s[(size_t) i].assign((size_t) kL, 0.0f);
+    // Deliberately put strong scales on axes 3..5 (and also non-zero on 1..2) to verify no Rank>2 drop.
+    s1[(size_t) kLayer] = 0.25f;
+    s2[(size_t) kLayer] = 0.30f;
+    ex_d[0] = dirs[2]; ex_s[0][(size_t) kLayer] = 0.70f;
+    ex_d[1] = dirs[3]; ex_s[1][(size_t) kLayer] = 0.65f;
+    ex_d[2] = dirs[4]; ex_s[2][(size_t) kLayer] = 0.60f;
+
+    void* st = gpu::stream_create();
+    CHECK(st != nullptr);
+    const size_t nR = (size_t) (kT * kD);
+    const size_t nBo = (size_t) (kT * kN);
+    const size_t nInj = (size_t) (kT * kHC);
+    std::vector<float> hR0(nR), hBo0(nBo), hInj(nInj), hWnn((size_t) kD, 1.0f);
+    for (size_t i = 0; i < nR; ++i) hR0[i] = det_val(3200000 + (int64_t) i);
+    for (size_t i = 0; i < nBo; ++i) hBo0[i] = det_val(3300000 + (int64_t) i);
+    for (size_t i = 0; i < nInj; ++i) hInj[i] = 0.35f + 0.1f * (float) (i % kHC);
+
+    float *dR = nullptr, *dBo = nullptr, *dInj = nullptr, *dWnn = nullptr, *dXn = nullptr;
+    uint16_t* dXn16 = nullptr;
+    CHECK(gpu::alloc_device(&dR, nR * sizeof(float)));
+    CHECK(gpu::alloc_device(&dBo, nBo * sizeof(float)));
+    CHECK(gpu::alloc_device(&dInj, nInj * sizeof(float)));
+    CHECK(gpu::alloc_device(&dWnn, (size_t) kD * sizeof(float)));
+    CHECK(gpu::alloc_device(&dXn, (size_t) (kT * kHC) * sizeof(float)));
+    CHECK(gpu::alloc_device(&dXn16, nR * sizeof(uint16_t)));
+    CHECK(gpu::copy(dInj, hInj.data(), nInj * sizeof(float)));
+    CHECK(gpu::copy(dWnn, hWnn.data(), (size_t) kD * sizeof(float)));
+
+    std::string err;
+
+    // -----------------------------------------------------------------------
+    // E2E Test 1: Pass-2 Steered Tap efficacy under tap_mode_active() == true
+    // -----------------------------------------------------------------------
+    {
+        CHECK(ks::cvec_upload(dirs[0], s1, dirs[1], s2, 0, kFirst, kLast, kN, kHC, err));
+        ks::cvec_set_enabled(true);
+        ks::cvec_set_scale(1.0f);
+        ks::cvec_set_scale2(1.0f);
+        tap::ScopedTapModeGuard tap_guard(true);
+        CHECK(tap::tap_mode_active());
+
+        // Pass-1 (unsteered: covers == false)
+        CHECK(gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+        CHECK(gpu::copy(dBo, hBo0.data(), nBo * sizeof(float)));
+        HotfixPrefillGpuOps::reset();
+        bool normed1 = false;
+        const auto cp1 = pfd::plan_prefill_cvec(1, kLayer + 1, kL, false, /*covers=*/false, 0, 2, true);
+        pfd::dispatch_prefill_hc_write_cvec<HotfixPrefillGpuOps>(
+            cp1, kLayer, kT, false, dR, dBo, dInj, cp1.fuse_next_norm ? dWnn : nullptr, dXn, dXn16, nullptr, st, normed1, [](bool) {});
+        CHECK(gpu::stream_sync(st));
+        std::vector<float> r_pass1(nR);
+        CHECK(gpu::copy(r_pass1.data(), dR, nR * sizeof(float)));
+        CHECK(HotfixPrefillGpuOps::n_fused_norm == 1 && HotfixPrefillGpuOps::n_fused_cvec == 0);
+
+        // Pass-2 (steered: covers == true, tap_mode_active() == true -> must still steer!)
+        CHECK(gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+        CHECK(gpu::copy(dBo, hBo0.data(), nBo * sizeof(float)));
+        HotfixPrefillGpuOps::reset();
+        bool normed2 = false;
+        const auto cp2 = pfd::plan_prefill_cvec(1, kLayer + 1, kL, false, ks::cvec().covers(kLayer), ks::cvec().apply_target, ks::cvec().rank, true);
+        CHECK(cp2.steered_block_end && cp2.fuse_next_norm);
+        pfd::dispatch_prefill_hc_write_cvec<HotfixPrefillGpuOps>(
+            cp2, kLayer, kT, false, dR, dBo, dInj, cp2.fuse_next_norm ? dWnn : nullptr, dXn, dXn16, nullptr, st, normed2, [](bool) {});
+        CHECK(gpu::stream_sync(st));
+        std::vector<float> r_pass2(nR);
+        CHECK(gpu::copy(r_pass2.data(), dR, nR * sizeof(float)));
+        CHECK(HotfixPrefillGpuOps::n_fused_cvec == 1);
+        double max_diff = 0.0;
+        for (size_t i = 0; i < nR; ++i) max_diff = std::max(max_diff, std::fabs((double) r_pass2[i] - (double) r_pass1[i]));
+        CHECK(max_diff > 1e-2);
+    }
+
+    // -----------------------------------------------------------------------
+    // E2E Test 2: Rank-5 block_end Prefill (ARCHI_CVEC_FUSE=1) == Decode (unfused cvec_apply)
+    // -----------------------------------------------------------------------
+    {
+        CHECK(ks::cvec_upload(dirs[0], s1, dirs[1], s2, ex_d, ex_s, /*apply_target=*/0, 0, kFirst, kLast, kN, kHC, err));
+        CHECK(ks::cvec().rank == 5 && ks::cvec().apply_target == 0);
+        ks::cvec_set_enabled(true);
+        ks::cvec_set_scale(1.0f);
+        ks::cvec_set_scale2(1.0f);
+
+        // Prefill driver path with cvec_fuse=true
+        CHECK(gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+        CHECK(gpu::copy(dBo, hBo0.data(), nBo * sizeof(float)));
+        HotfixPrefillGpuOps::reset();
+        bool normed = false;
+        const auto cp = pfd::plan_prefill_cvec(1, kLayer + 1, kL, false, ks::cvec().covers(kLayer), ks::cvec().apply_target, ks::cvec().rank, /*cvec_fuse=*/true);
+        CHECK(cp.steered_block_end && !cp.fuse_next_norm);
+        pfd::dispatch_prefill_hc_write_cvec<HotfixPrefillGpuOps>(
+            cp, kLayer, kT, false, dR, dBo, dInj, cp.fuse_next_norm ? dWnn : nullptr, dXn, dXn16, nullptr, st, normed, [](bool) {});
+        CHECK(gpu::stream_sync(st));
+        CHECK(HotfixPrefillGpuOps::n_fused_cvec == 0 && HotfixPrefillGpuOps::n_gr_write == 1 && HotfixPrefillGpuOps::n_cvec_apply == 1);
+        std::vector<float> r_prefill(nR);
+        CHECK(gpu::copy(r_prefill.data(), dR, nR * sizeof(float)));
+
+        // Reference Decode / unfused path: gr_write + cvec_apply
+        CHECK(gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+        pf::gr_write(dR, dBo, dInj, kHC, kT, st);
+        ks::cvec_apply(dR, kLayer, kT, kD, nullptr, 0, nullptr, 0, false, st);
+        CHECK(gpu::stream_sync(st));
+        std::vector<float> r_decode(nR);
+        CHECK(gpu::copy(r_decode.data(), dR, nR * sizeof(float)));
+        CHECK(std::memcmp(r_prefill.data(), r_decode.data(), nR * sizeof(float)) == 0);
+
+        // Also prove axes 3..5 actually changed R vs Rank-2-only fused kernel
+        CHECK(gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+        pf::gr_write_cvec_norm_rs(dR, dBo, dInj, kHC, kLayer, dWnn, 1e-6f, dXn, dXn16, kT, st, nullptr);
+        CHECK(gpu::stream_sync(st));
+        std::vector<float> r_rank2_only(nR);
+        CHECK(gpu::copy(r_rank2_only.data(), dR, nR * sizeof(float)));
+        double diff_axes35 = 0.0;
+        for (size_t i = 0; i < nR; ++i) diff_axes35 = std::max(diff_axes35, std::fabs((double) r_prefill[i] - (double) r_rank2_only[i]));
+        CHECK(diff_axes35 > 1e-2);
+    }
+
+    // -----------------------------------------------------------------------
+    // E2E Test 3: apply_target=1 (branch_writes) across Prefill + Verify Window drivers
+    // -----------------------------------------------------------------------
+    {
+        CHECK(ks::cvec_upload(dirs[0], s1, dirs[1], s2, ex_d, ex_s, /*apply_target=*/1, 0, kFirst, kLast, kN, kHC, err));
+        CHECK(ks::cvec().rank == 5 && ks::cvec().apply_target == 1);
+        ks::cvec_set_enabled(true);
+        ks::cvec_set_scale(1.0f);
+        ks::cvec_set_scale2(1.0f);
+
+        // Prefill half=0 and half=1: branch_writes steers dBo, leaves gr_write_norm_rs intact, never calls block_end cvec
+        for (int half = 0; half < 2; ++half) {
+            CHECK(gpu::copy(dR, hR0.data(), nR * sizeof(float)));
+            CHECK(gpu::copy(dBo, hBo0.data(), nBo * sizeof(float)));
+            HotfixPrefillGpuOps::reset();
+            bool normed = false;
+            const auto cp = pfd::plan_prefill_cvec(half, half == 0 ? kLayer : kLayer + 1, kL, false,
+                                                   ks::cvec().covers(kLayer), ks::cvec().apply_target, ks::cvec().rank, true);
+            CHECK(cp.apply_branch && !cp.steered_block_end && cp.fuse_next_norm);
+            pfd::dispatch_prefill_hc_write_cvec<HotfixPrefillGpuOps>(
+                cp, kLayer, kT, false, dR, dBo, dInj, dWnn, dXn, dXn16, nullptr, st, normed, [](bool) {});
+            CHECK(gpu::stream_sync(st));
+            CHECK(HotfixPrefillGpuOps::n_branch == 1 && HotfixPrefillGpuOps::n_fused_norm == 1);
+            CHECK(HotfixPrefillGpuOps::n_fused_cvec == 0 && HotfixPrefillGpuOps::n_cvec_apply == 0);
+            std::vector<float> got_bo(nBo);
+            CHECK(gpu::copy(got_bo.data(), dBo, nBo * sizeof(float)));
+            double bo_diff = 0.0;
+            for (size_t i = 0; i < nBo; ++i) bo_diff = std::max(bo_diff, std::fabs((double) got_bo[i] - (double) hBo0[i]));
+            CHECK(bo_diff > 1e-2);
+        }
+
+        // Verify Window half=0 branch_writes helper + real GPU cvec_apply_branch
+        CHECK(vwd::cvec_prev_block_end_applied(kLayer + 1, ks::cvec().covers(kLayer), ks::cvec().apply_target) == false);
+        CHECK(gpu::copy(dBo, hBo0.data(), nBo * sizeof(float)));
+        const bool fired = vwd::cvec_apply_half0_branch_if_needed(
+            ks::cvec().covers(kLayer), ks::cvec().apply_target, dBo, kLayer, (int) kT, kN, st,
+            [](float* x, int64_t l, int t, int64_t ld, void* s) { ks::cvec_apply_branch(x, l, t, ld, s); });
+        CHECK(fired);
+        CHECK(gpu::stream_sync(st));
+        std::vector<float> vw_bo(nBo);
+        CHECK(gpu::copy(vw_bo.data(), dBo, nBo * sizeof(float)));
+        double vw_diff = 0.0;
+        for (size_t i = 0; i < nBo; ++i) vw_diff = std::max(vw_diff, std::fabs((double) vw_bo[i] - (double) hBo0[i]));
+        CHECK(vw_diff > 1e-2);
+    }
+
+    gpu::stream_destroy(st);
+    gpu::free(dR);
+    gpu::free(dBo);
+    gpu::free(dInj);
+    gpu::free(dWnn);
+    gpu::free(dXn);
+    gpu::free(dXn16);
+}
 
 int main() {
     test_host_loader_and_cli();
     test_gpu_cvec_parity_and_graph();
+    test_stage5b_h_rank5_mgs_cvec_meta_and_branch();
+    test_stage5b_hotfix_driver_wiring_gpu();
     std::printf("archi_cvec_test: %d/%d passed\n", g_cases - g_fail, g_cases);
     return g_fail == 0 ? 0 : 1;
 }

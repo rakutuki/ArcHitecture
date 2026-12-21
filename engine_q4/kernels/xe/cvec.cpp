@@ -24,7 +24,17 @@ struct XeOps {
 Cvec g_cvec;
 }
 const Cvec& cvec() { return g_cvec; }
-CvecTables cvec_tables() { XeOps ops; const auto t = ox::tables(ops); return CvecTables{t.dir, t.s, t.on, t.req_scale, t.dir2, t.s2, t.req_scale2}; }
+CvecTables cvec_tables() {
+    XeOps ops;
+    const auto t = ox::tables(ops);
+    CvecTables out{t.dir, t.s, t.on, t.req_scale, t.dir2, t.s2, t.req_scale2};
+    for (size_t ax = 0; ax < 4; ++ax) {
+        out.dir_extra[ax] = t.dir_extra[ax];
+        out.s_extra[ax] = t.s_extra[ax];
+    }
+    out.apply_target = t.apply_target;
+    return out;
+}
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
     XeOps ops;
     return ox::upload(ops, g_cvec, dir, s, mode, first, last, n_embd, hc, err);
@@ -34,6 +44,15 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s,
                  int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
     XeOps ops;
     return ox::upload(ops, g_cvec, dir, s, dir2, s2, mode, first, last, n_embd, hc, err);
+}
+bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s,
+                 const std::vector<float>& dir2, const std::vector<float>& s2,
+                 const std::array<std::vector<float>, 4>& extra_dirs,
+                 const std::array<std::vector<float>, 4>& extra_scales,
+                 int apply_target,
+                 int mode, int first, int last, int64_t n_embd, int64_t hc, std::string& err) {
+    XeOps ops;
+    return ox::upload(ops, g_cvec, dir, s, dir2, s2, extra_dirs, extra_scales, apply_target, mode, first, last, n_embd, hc, err);
 }
 bool cvec_replicate(std::string& err) { XeOps ops; return ox::replicate(ops, err); }
 void cvec_set_enabled(bool on) { XeOps ops; ox::set_enabled(ops, on); }
@@ -51,5 +70,9 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
 void cvec_apply_rows(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj, int64_t inj_ld, bool write, const float* row_scales, void* stream) {
     XeOps ops;
     ox::apply_rows(ops, R, layer, T, r_ld, bo, bo_ld, inj, inj_ld, write, row_scales, stream);
+}
+void cvec_apply_branch(float* X, int64_t layer, int64_t T, int64_t x_ld, const float* row_scales, void* stream) {
+    XeOps ops;
+    ox::apply_branch(ops, X, layer, T, x_ld, row_scales, stream);
 }
 }

@@ -693,7 +693,9 @@ inline int run_cli_exec(B& b) {
         const bool is_uma_igpu_cli = archi_own::mtp_adaptive_q4::is_process_uma_igpu() || ver.uma_cold_reader_active();
         const bool evict_adaptive_on = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_active(
             o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu_cli, use_mtp, minp_rule);
-        archi_own::mtp_adaptive_q4::EvictWindowConfig evict_cfg;
+        archi_own::mtp_adaptive_q4::EvictWindowConfig evict_cfg =
+            archi_own::mtp_adaptive_q4::resolve_evict_window_config(
+                o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu_cli);
         archi_own::mtp_adaptive_q4::apply_evict_tau_env(archi::env::get("ARCHI_MTP_EVICT_TAU"), evict_cfg);
         archi_own::mtp_adaptive_q4::EvictAdaptiveWindowController evict_ctl(evict_cfg);
         int n_drafts_made = 0;

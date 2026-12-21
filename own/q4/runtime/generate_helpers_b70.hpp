@@ -285,8 +285,11 @@ inline bool validate_control_vector_inputs_q4(const std::vector<archi_own::kv_gr
             archi::weights::GgufFile f(sp.path);
             for (const auto& t : f.tensors()) {
                 const bool is_d1 = (t.name.rfind("direction.", 0) == 0);
-                const bool is_d2 = (!is_d1 && t.name.rfind("direction2.", 0) == 0);
-                if (!is_d1 && !is_d2) continue;
+                const bool is_dk = (!is_d1 && t.name.size() > 11 &&
+                                    t.name.rfind("direction", 0) == 0 &&
+                                    t.name[9] >= '2' && t.name[9] <= '6' &&
+                                    t.name[10] == '.');
+                if (!is_d1 && !is_dk) continue;
                 const std::string suffix = t.name.substr(is_d1 ? 10 : 11);
                 if (suffix.empty()) {
                     err = sp.path + ": invalid control vector tensor name '" + t.name + "' (empty layer index)";
@@ -343,10 +346,21 @@ bool load_control_vectors(const Opts& o, const Geo& g, std::string& summary, uin
         b.i64("single", res.single);
         b.bytes("dir", res.dir.data(), res.dir.size() * sizeof(float));
         b.bytes("scale", res.scales.data(), res.scales.size() * sizeof(float));
-        if (res.rank == 2 && !res.dir2.empty() && !res.scales2.empty()) {
-            b.i64("rank", 2);
+        if (res.rank >= 2 && !res.dir2.empty() && !res.scales2.empty()) {
+            b.i64("rank", res.rank);
             b.bytes("dir2", res.dir2.data(), res.dir2.size() * sizeof(float));
             b.bytes("scale2", res.scales2.data(), res.scales2.size() * sizeof(float));
+            for (int ax = 0; ax < 4; ++ax) {
+                if (!res.extra_dirs[(size_t) ax].empty() && !res.extra_scales[(size_t) ax].empty()) {
+                    const std::string dn = "dir" + std::to_string(ax + 3);
+                    const std::string sn = "scale" + std::to_string(ax + 3);
+                    b.bytes(dn.c_str(), res.extra_dirs[(size_t) ax].data(), res.extra_dirs[(size_t) ax].size() * sizeof(float));
+                    b.bytes(sn.c_str(), res.extra_scales[(size_t) ax].data(), res.extra_scales[(size_t) ax].size() * sizeof(float));
+                }
+            }
+        }
+        if (res.apply_target != 0) {
+            b.i64("apply_target", res.apply_target);
         }
         digest = b.digest();
         if (digest == 0) digest = 1;   // 0 means "none loaded"

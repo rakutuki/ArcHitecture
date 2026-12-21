@@ -519,12 +519,30 @@ void test_wave65_step_c_evict_adaptive_window() {
     CHECK(ma::parse_mtp_adaptive_window_cli("auto", canon) && canon == "auto");
     CHECK(ma::parse_mtp_adaptive_window_cli("ON", canon) && canon == "on");
     CHECK(ma::parse_mtp_adaptive_window_cli("off", canon) && canon == "off");
+    CHECK(ma::parse_mtp_adaptive_window_cli("b70", canon) && canon == "b70");
     CHECK(!ma::parse_mtp_adaptive_window_cli("bogus", canon));
 
     CHECK(ma::resolve_mtp_adaptive_window_active("auto", nullptr, /*uma=*/true, /*mtp=*/true, /*minp=*/false));
     CHECK(!ma::resolve_mtp_adaptive_window_active("auto", nullptr, /*uma=*/false, /*mtp=*/true, /*minp=*/false));
+    CHECK(ma::resolve_mtp_adaptive_window_active("b70", nullptr, /*uma=*/false, /*mtp=*/true, /*minp=*/false));
+    CHECK(!ma::resolve_mtp_adaptive_window_active("b70", "0", /*uma=*/false, /*mtp=*/true, /*minp=*/false));
     CHECK(!ma::resolve_mtp_adaptive_window_active("auto", nullptr, /*uma=*/true, /*mtp=*/false, /*minp=*/false));
     CHECK(!ma::resolve_mtp_adaptive_window_active("auto", nullptr, /*uma=*/true, /*mtp=*/true, /*minp=*/true));
+
+    {
+        const auto bcfg = ma::resolve_evict_window_config("b70", nullptr, /*uma=*/false);
+        CHECK(bcfg.tau_w2 == 0.0 && bcfg.tau_verify_3 == 0.0 && bcfg.tau_verify_4 == 0.0);
+        CHECK(bcfg.tau_draft_1 > 0.10 && bcfg.tau_draft_1 <= 0.25);
+        ma::EvictAdaptiveWindowController bctl(bcfg);
+        const float p_med[3] = {0.45f, 0.45f, 0.45f};
+        CHECK(bctl.should_extend_draft(1, p_med, 3));
+        CHECK(bctl.should_extend_draft(2, p_med, 3));
+        CHECK(bctl.select_verify_window(3, p_med, 4) == 4);
+        const float p_low[3] = {0.30f, 0.30f, 0.30f};
+        CHECK(bctl.should_extend_draft(1, p_low, 3));
+        CHECK(!bctl.should_extend_draft(2, p_low, 3));   // 0.30*0.30 = 0.09 < 0.15 early break
+        CHECK(bctl.select_verify_window(2, p_low, 4) == 3);   // never discards already-drafted tokens
+    }
 
     CHECK(!ma::resolve_mtp_adaptive_window_active("auto", "0", /*uma=*/true, /*mtp=*/true, /*minp=*/false));
     CHECK(!ma::resolve_mtp_adaptive_window_active("on", "0", /*uma=*/true, /*mtp=*/true, /*minp=*/false));
