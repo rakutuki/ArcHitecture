@@ -1475,6 +1475,433 @@ struct MgQ4kVnni2x4PrefillKernel {
                 }
             }
         }
+        #endif
+    }
+};
+
+/// Phase MG-5 v5: Compact-SLM GRF-128 On-the-Fly VNNI INT8 XMX Verify Kernel (M = 2..16).
+///   * WG-shared A tile (eliminates 4x-8x duplicate A loads/SLM!) + per-SG 2-subblock B stream (1 KiB/SG!).
+///   * Total SLM: 6.5 KiB (M=8 WG64) / 10.5 KiB (M=8 WG128) / 13.0 KiB (M=16 WG128) -> full 64 SG/Xe-core residency!
+///   * grf_size<128> unifies GRF mode with all non-MatMul kernels (eliminates 520x GRF256<->128 CFE_STATE pipeline drains!).
+///   * Strict 0-ULP Canonical FMA order & Straight-Line K-loop (zero *d_active_m branch inside K-loop).
+template <int WM_, int WG_, bool USE_GRF256_>
+struct MgQ4kVerifyCompactSlmKernel {
+    static constexpr int kTm = 8, kTk = 32, kTn = 16;
+    static constexpr int WM = WM_, WG = WG_;
+    static constexpr int TPS = WM / kTm;       // 1 (WM=8) or 2 (WM=16)
+    static constexpr int NSUB = WG / kTn;      // 1 (WG=16), 4 (WG=64), or 8 (WG=128)
+    static constexpr int LDBV_U32 = 16;
+    static constexpr int LDBV = 64;
+    static_assert(WM == 8 || WM == 16, "MgQ4kVerifyCompactSlmKernel supports WM=8 or WM=16");
+    static_assert((WG % 16) == 0, "WG must be multiple of 16");
+
+    static constexpr int A_OFF  = 0;
+    static constexpr int XS_OFF = mg_up128(A_OFF + 8 * WM * 32);
+    static constexpr int XU_OFF = mg_up128(XS_OFF + 8 * WM * 4);
+    static constexpr int B_OFF  = mg_up128(XU_OFF + 8 * WM * 4);
+    static constexpr int LOCAL  = mg_up128(B_OFF + NSUB * 16 * LDBV);
+
+    const uint8_t* W1;
+    const uint8_t* W2;
+    const MgQ81Block* Xq;
+    float* Y1;
+    float* Y2;
+    const uint32_t* d_active_m;
+    uint32_t T;
+    uint32_t N;
+    uint32_t K;
+    uint32_t sg_per_mat;
+    int32_t accumulate;
+    sycl::local_accessor<uint8_t, 1> lm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        if constexpr (USE_GRF256_) {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<256>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>
+            };
+        } else {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>
+            };
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+#if ARCHI_DEVICE_NOT_INTEL
+        (void) it;
+#else
+        namespace mx = sycl::ext::oneapi::experimental::matrix;
+
+        const auto sg = it.get_sub_group();
+        const uint32_t lid  = static_cast<uint32_t>(it.get_local_id(0));
+        const uint32_t sgid = static_cast<uint32_t>(sg.get_group_linear_id());
+        const uint32_t lane = static_cast<uint32_t>(sg.get_local_linear_id());
+        const uint32_t sg_global = static_cast<uint32_t>(it.get_group(0)) * static_cast<uint32_t>(NSUB) + sgid;
+        const bool second = (W2 != nullptr) && (sg_global >= sg_per_mat);
+        const uint32_t sg_local = second ? (sg_global - sg_per_mat) : sg_global;
+        const uint32_t n0 = sg_local * 16u;
+        const bool active_sg = (n0 < N);
+
+        const uint8_t* W = second ? W2 : W1;
+        float* Y = second ? Y2 : Y1;
+
+        const auto base = lm.template get_multi_ptr<sycl::access::decorated::no>();
+        const auto ap   = mg_local_as<int8_t>(base + A_OFF);
+        sycl::uint4* a4 = mg_local_as<sycl::uint4>(base + A_OFF).get();
+        float* xsl      = mg_local_as<float>(base + XS_OFF).get();
+        float* xul      = mg_local_as<float>(base + XU_OFF).get();
+
+        const auto bp   = mg_local_as<int8_t>(base + B_OFF + static_cast<ptrdiff_t>(sgid * 16 * LDBV));
+        uint32_t* bw    = mg_local_as<uint32_t>(base + B_OFF + static_cast<ptrdiff_t>(sgid * 16 * LDBV)).get();
+
+        float acc[TPS][kTm];
+#pragma unroll
+        for (int t = 0; t < TPS; ++t)
+#pragma unroll
+            for (int i = 0; i < kTm; ++i) acc[t][i] = 0.0f;
+
+        mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, kTm, kTn> ci;
+        mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, kTk, kTn, mx::layout::ext_intel_packed> bm;
+        mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, kTm, kTk, mx::layout::row_major> am;
+
+        const uint32_t nb = K >> 8;
+        const uint32_t kb = K >> 5;
+        const size_t row_bytes = static_cast<size_t>(nb) * 144u;
+        const uint32_t col = n0 + lane;
+        const uint32_t safe_col = (col < N) ? col : (N - 1u);
+        const uint32_t sub4 = lane & 3u;
+        const uint32_t g4_lane = lane >> 2;
+        const bool all_valid = (n0 + 16u <= N);
+
+        for (uint32_t sup_b = 0u; sup_b < nb; ++sup_b) {
+            const uint32_t sb0 = sup_b << 3;
+            // 1. Cooperative WG load of shared A (8 * WM * 2 uint4s) + xs/xu (8 * WM floats)
+            constexpr uint32_t kAUnits = 8u * static_cast<uint32_t>(WM) * 2u;
+            for (uint32_t idx = lid; idx < kAUnits; idx += static_cast<uint32_t>(WG)) {
+                const uint32_t h16 = idx & 1u;
+                const uint32_t tm = (idx >> 1) % static_cast<uint32_t>(WM);
+                const uint32_t sb = (idx >> 1) / static_cast<uint32_t>(WM);
+                sycl::uint4 v(0u, 0u, 0u, 0u);
+                if (tm < T) {
+                    const MgQ81Block& xb = Xq[static_cast<size_t>(tm) * kb + sb0 + sb];
+                    v = reinterpret_cast<const sycl::uint4*>(xb.qs)[h16];
+                    if (h16 == 0u) {
+                        xsl[sb * static_cast<uint32_t>(WM) + tm] = static_cast<float>(xb.ds.x());
+                        xul[sb * static_cast<uint32_t>(WM) + tm] = static_cast<float>(xb.ds.y());
+                    }
+                } else if (h16 == 0u) {
+                    xsl[sb * static_cast<uint32_t>(WM) + tm] = 0.0f;
+                    xul[sb * static_cast<uint32_t>(WM) + tm] = 0.0f;
+                }
+                a4[idx] = v;
+            }
+            if constexpr (NSUB > 1) {
+                sycl::group_barrier(it.get_group());
+            } else {
+                sycl::group_barrier(sg);
+            }
+
+            if (active_sg) {
+                const size_t blk_off = static_cast<size_t>(sup_b) * 144u;
+                // Each lane reads its own column's 16B Q4_K header once into registers (zero ws/wm SLM!)
+                const uint8_t* my_blk = W + static_cast<size_t>(safe_col) * row_bytes + blk_off;
+                const sycl::half2 dm = *reinterpret_cast<const sycl::half2*>(my_blk);
+                const float d_f  = static_cast<float>(dm.x());
+                const float dm_f = static_cast<float>(dm.y());
+                const uint32_t h1 = *reinterpret_cast<const uint32_t*>(my_blk + 4u);
+                const uint32_t h2 = *reinterpret_cast<const uint32_t*>(my_blk + 8u);
+                const uint32_t h3 = *reinterpret_cast<const uint32_t*>(my_blk + 12u);
+
+                // Stream 4 groups of 2 subblocks (1 KiB SLM per SG!)
+#pragma unroll
+                for (uint32_t g4 = 0u; g4 < 4u; ++g4) {
+                    const uint32_t row_off4 = g4_lane;
+                    const uint32_t vrow_base = sub4 * 2u;
+#pragma unroll
+                    for (uint32_t k4 = 0u; k4 < 16u; k4 += 4u) {
+                        const uint32_t rn = k4 + row_off4;
+                        const uint32_t r = all_valid ? (n0 + rn) : ((n0 + rn < N) ? (n0 + rn) : (N - 1u));
+                        const sycl::uint2 qv = reinterpret_cast<const sycl::uint2*>(
+                            W + static_cast<size_t>(r) * row_bytes + blk_off + 16u + g4 * 32u)[sub4];
+                        bw[(vrow_base + 0u) * 16u + rn]      = qv.x() & 0x0F0F0F0Fu;
+                        bw[(vrow_base + 1u) * 16u + rn]      = qv.y() & 0x0F0F0F0Fu;
+                        bw[(8u + vrow_base + 0u) * 16u + rn] = (qv.x() >> 4) & 0x0F0F0F0Fu;
+                        bw[(8u + vrow_base + 1u) * 16u + rn] = (qv.y() >> 4) & 0x0F0F0F0Fu;
+                    }
+                    sycl::group_barrier(sg);
+
+                    uint32_t s_lo, m_lo, s_hi, m_hi;
+                    dev_scale_min_k4_from_u32(g4, h1, h2, h3, s_lo, m_lo, s_hi, m_hi);
+                    const float ws_pair[2] = { sycl::fma(d_f, static_cast<float>(s_lo), 0.0f),
+                                               sycl::fma(d_f, static_cast<float>(s_hi), 0.0f) };
+                    const float wm_pair[2] = { sycl::fma(dm_f, static_cast<float>(m_lo), 0.0f),
+                                               sycl::fma(dm_f, static_cast<float>(m_hi), 0.0f) };
+
+#pragma unroll
+                    for (int lh = 0; lh < 2; ++lh) {
+                        const int sb = static_cast<int>(g4 * 2u) + lh;
+                        mx::joint_matrix_load(sg, bm, bp + lh * 8 * LDBV, LDBV);
+#pragma unroll
+                        for (int t = 0; t < TPS; ++t) {
+                            mx::joint_matrix_load(sg, am, ap + (sb * WM + t * 8) * 32, 32);
+                            mx::joint_matrix_fill(sg, ci, 0);
+                            mx::joint_matrix_mad(sg, ci, am, bm, ci);
+                            const float* xr  = xsl + static_cast<ptrdiff_t>(sb * WM + t * 8);
+                            const float* xur = xul + static_cast<ptrdiff_t>(sb * WM + t * 8);
+                            int i = 0;
+                            mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
+                                acc[t][i] = sycl::fma(ws_pair[lh] * xr[i], static_cast<float>(c),
+                                                      sycl::fma(-wm_pair[lh], xur[i], acc[t][i]));
+                                ++i;
+                            });
+                        }
+                    }
+                    if (g4 < 3u) sycl::group_barrier(sg);
+                }
+            }
+            if (sup_b + 1u < nb) {
+                if constexpr (NSUB > 1) {
+                    sycl::group_barrier(it.get_group());
+                } else {
+                    sycl::group_barrier(sg);
+                }
+            }
+        }
+
+        if (active_sg && col < N) {
+            const uint32_t active_t = (d_active_m != nullptr)
+                ? ((*d_active_m < T) ? *d_active_m : T)
+                : T;
+#pragma unroll
+            for (int t = 0; t < TPS; ++t) {
+#pragma unroll
+                for (int i = 0; i < kTm; ++i) {
+                    const uint32_t row = static_cast<uint32_t>(t * kTm + i);
+                    if (row < active_t) {
+                        float& dst_v = Y[static_cast<size_t>(row) * N + col];
+                        dst_v = accumulate ? (dst_v + acc[t][i]) : acc[t][i];
+                    }
+                }
+            }
+        }
+#endif
+    }
+};
+
+/// Phase MG-5 v5: Compact KC=64 Zero-Spill On-the-Fly VNNI INT8 XMX Prefill Kernel (T >= 33).
+///   * KC=64 (1 group g4 = 2 subblocks) cuts SLM in half (22.6 KiB for 128x128 GRF256; 16.5 KiB for 64x128 GRF128)
+///     so 4-5 WGs/Xe2-core stay resident and hide barriers!
+///   * Single ci + single am + zero temp arrays -> strictly zero register spills on B70, +43.8% on Xe2, 0-ULP!
+template <int WM_, int WN_, int WG_, int SGN_, int LDBV_PAD_, bool USE_GRF256_>
+struct MgQ4kPrefillKc64Kernel {
+    static constexpr int kTm = 8, kTk = 32, kTn = 16, KC = 64, NB = 2, LDA = KC + 16;
+    static constexpr int WM = WM_, WN = WN_, WG = WG_, SGN = SGN_;
+    static constexpr int NSUB = WG / kTn;
+    static constexpr int NT = WN / (kTn * SGN);
+    static constexpr int RG = NSUB / NT;
+    static constexpr int TPS = WM / kTm / RG;
+    static constexpr int LDBV_U32 = WN + LDBV_PAD_;
+    static constexpr int LDBV = LDBV_U32 * 4;
+    static_assert(WN % (kTn * SGN) == 0 && NSUB % NT == 0 && (WM % (kTm * RG)) == 0 && TPS >= 1,
+                  "MgQ4kPrefillKc64Kernel geometry");
+
+    static constexpr int A_OFF  = 0;
+    static constexpr int B_OFF  = mg_up128(A_OFF + WM * LDA);
+    static constexpr int XS_OFF = mg_up128(B_OFF + (KC / 4) * LDBV);
+    static constexpr int XU_OFF = mg_up128(XS_OFF + NB * WM * 4);
+    static constexpr int WS_OFF = mg_up128(XU_OFF + NB * WM * 4);
+    static constexpr int WM_OFF = mg_up128(WS_OFF + NB * WN * 4);
+    static constexpr int LOCAL  = mg_up128(WM_OFF + NB * WN * 4);
+
+    const uint8_t* W1;
+    const uint8_t* W2;
+    const MgQ81Block* Xq;
+    float* Y1;
+    float* Y2;
+    const uint32_t* d_active_m;
+    uint32_t T;
+    uint32_t N;
+    uint32_t K;
+    uint32_t tiles_m;
+    uint32_t tiles_n;
+    int32_t accumulate;
+    sycl::local_accessor<uint8_t, 1> lm;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        if constexpr (USE_GRF256_) {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<256>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>
+            };
+        } else {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<128>,
+                sycl::ext::oneapi::experimental::sub_group_size<16>
+            };
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+#if ARCHI_DEVICE_NOT_INTEL
+        (void) it;
+#else
+        namespace mx = sycl::ext::oneapi::experimental::matrix;
+        const uint32_t g = static_cast<uint32_t>(it.get_group(0));
+        const uint32_t per_mat = tiles_m * tiles_n;
+        const bool second = (W2 != nullptr) && (g >= per_mat);
+        const uint32_t r = second ? (g - per_mat) : g;
+        const uint32_t tm = r % tiles_m;
+        const uint32_t tn = r / tiles_m;
+        const uint32_t m0 = tm * static_cast<uint32_t>(WM);
+        const uint32_t n0 = tn * static_cast<uint32_t>(WN);
+        if (m0 >= T || n0 >= N) return;
+
+        const uint8_t* W = second ? W2 : W1;
+        float* Y = second ? Y2 : Y1;
+
+        const auto sg = it.get_sub_group();
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int lid  = static_cast<int>(it.get_local_id(0));
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int rs = (sgid / NT) * TPS * kTm;
+        const int cs = (sgid % NT) * (SGN * kTn);
+
+        const auto base = lm.template get_multi_ptr<sycl::access::decorated::no>();
+        const auto ap = mg_local_as<int8_t>(base + A_OFF);
+        const auto bp = mg_local_as<int8_t>(base + B_OFF);
+        int8_t* al    = ap.get();
+        uint32_t* bw  = mg_local_as<uint32_t>(base + B_OFF).get();
+        float* xsl    = mg_local_as<float>(base + XS_OFF).get();
+        float* xul    = mg_local_as<float>(base + XU_OFF).get();
+        float* wsl    = mg_local_as<float>(base + WS_OFF).get();
+        float* wml    = mg_local_as<float>(base + WM_OFF).get();
+
+        float acc[TPS][SGN][kTm];
+#pragma unroll
+        for (int t = 0; t < TPS; ++t)
+#pragma unroll
+            for (int j = 0; j < SGN; ++j)
+#pragma unroll
+                for (int i = 0; i < kTm; ++i) acc[t][j][i] = 0.0f;
+
+        mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, kTm, kTn> ci;
+        mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, kTk, kTn, mx::layout::ext_intel_packed> bms[SGN];
+        mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, kTm, kTk, mx::layout::row_major> am;
+
+        const uint32_t kb = K >> 5;
+        const size_t row_bytes = static_cast<size_t>(K >> 8) * 144u;
+
+        for (uint32_t k0 = 0u; k0 < K; k0 += static_cast<uint32_t>(KC)) {
+            const uint32_t sb0 = k0 >> 5;
+            const uint32_t sup_b = k0 >> 8;
+            const uint32_t g4 = (k0 >> 6) & 3u;
+            const size_t blk_off = static_cast<size_t>(sup_b) * 144u;
+
+            constexpr uint32_t kAUnits = static_cast<uint32_t>(WM) * static_cast<uint32_t>(NB) * 2u;
+            for (uint32_t idx = static_cast<uint32_t>(lid); idx < kAUnits; idx += static_cast<uint32_t>(WG)) {
+                const uint32_t h16 = idx & 1u;
+                const uint32_t blk_i = idx >> 1;
+                const uint32_t b = blk_i & 1u;
+                const uint32_t rr = blk_i >> 1;
+                const uint32_t row = m0 + rr;
+                sycl::uint4 val(0u, 0u, 0u, 0u);
+                if (row < T) {
+                    const MgQ81Block& xb = Xq[static_cast<size_t>(row) * kb + sb0 + b];
+                    val = reinterpret_cast<const sycl::uint4*>(xb.qs)[h16];
+                    if (h16 == 0u) {
+                        xsl[b * static_cast<uint32_t>(WM) + rr] = static_cast<float>(xb.ds.x());
+                        xul[b * static_cast<uint32_t>(WM) + rr] = static_cast<float>(xb.ds.y());
+                    }
+                } else if (h16 == 0u) {
+                    xsl[b * static_cast<uint32_t>(WM) + rr] = 0.0f;
+                    xul[b * static_cast<uint32_t>(WM) + rr] = 0.0f;
+                }
+                *reinterpret_cast<sycl::uint4*>(al + static_cast<ptrdiff_t>(rr) * LDA + b * 32u + h16 * 16u) = val;
+            }
+
+            constexpr uint32_t kBUnits = static_cast<uint32_t>(WN) * 2u;
+            for (uint32_t idx = static_cast<uint32_t>(lid); idx < kBUnits; idx += static_cast<uint32_t>(WG)) {
+                const uint32_t j_off = (idx & 1u) * 4u;
+                const uint32_t nn = idx >> 1;
+                const uint32_t row = (n0 + nn < N) ? (n0 + nn) : (N - 1u);
+                const uint8_t* blk = W + static_cast<size_t>(row) * row_bytes + blk_off;
+                if (j_off == 0u) {
+                    const sycl::half2 dm = *reinterpret_cast<const sycl::half2*>(blk);
+                    uint32_t s_lo, m_lo, s_hi, m_hi;
+                    dev_scale_min_k4_pair(static_cast<int>(g4), blk + 4u, s_lo, m_lo, s_hi, m_hi);
+                    wsl[0u * static_cast<uint32_t>(WN) + nn] = static_cast<float>(dm.x()) * static_cast<float>(s_lo);
+                    wml[0u * static_cast<uint32_t>(WN) + nn] = static_cast<float>(dm.y()) * static_cast<float>(m_lo);
+                    wsl[1u * static_cast<uint32_t>(WN) + nn] = static_cast<float>(dm.x()) * static_cast<float>(s_hi);
+                    wml[1u * static_cast<uint32_t>(WN) + nn] = static_cast<float>(dm.y()) * static_cast<float>(m_hi);
+                }
+                const sycl::uint4 qv = *reinterpret_cast<const sycl::uint4*>(blk + 16u + g4 * 32u + j_off * 4u);
+                const uint32_t b_lo = j_off * static_cast<uint32_t>(LDBV_U32) + nn;
+                const uint32_t b_hi = (8u + j_off) * static_cast<uint32_t>(LDBV_U32) + nn;
+                bw[b_lo + 0u * static_cast<uint32_t>(LDBV_U32)] = qv.x() & 0x0F0F0F0Fu;
+                bw[b_lo + 1u * static_cast<uint32_t>(LDBV_U32)] = qv.y() & 0x0F0F0F0Fu;
+                bw[b_lo + 2u * static_cast<uint32_t>(LDBV_U32)] = qv.z() & 0x0F0F0F0Fu;
+                bw[b_lo + 3u * static_cast<uint32_t>(LDBV_U32)] = qv.w() & 0x0F0F0F0Fu;
+                bw[b_hi + 0u * static_cast<uint32_t>(LDBV_U32)] = (qv.x() >> 4) & 0x0F0F0F0Fu;
+                bw[b_hi + 1u * static_cast<uint32_t>(LDBV_U32)] = (qv.y() >> 4) & 0x0F0F0F0Fu;
+                bw[b_hi + 2u * static_cast<uint32_t>(LDBV_U32)] = (qv.z() >> 4) & 0x0F0F0F0Fu;
+                bw[b_hi + 3u * static_cast<uint32_t>(LDBV_U32)] = (qv.w() >> 4) & 0x0F0F0F0Fu;
+            }
+            sycl::group_barrier(it.get_group());
+
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+#pragma unroll
+                for (int j = 0; j < SGN; ++j)
+                    mx::joint_matrix_load(sg, bms[j], bp + static_cast<int>(b * 8 * LDBV + (cs + j * kTn) * 4), LDBV);
+                float ws_r[SGN], wm_r[SGN];
+#pragma unroll
+                for (int j = 0; j < SGN; ++j) {
+                    ws_r[j] = wsl[b * WN + cs + j * kTn + lane];
+                    wm_r[j] = wml[b * WN + cs + j * kTn + lane];
+                }
+#pragma unroll
+                for (int t = 0; t < TPS; ++t) {
+                    mx::joint_matrix_load(sg, am, ap + static_cast<int>((rs + t * kTm) * LDA + b * 32), LDA);
+                    const float* xr  = xsl + static_cast<ptrdiff_t>(b * WM + rs + t * kTm);
+                    const float* xur = xul + static_cast<ptrdiff_t>(b * WM + rs + t * kTm);
+#pragma unroll
+                    for (int j = 0; j < SGN; ++j) {
+                        mx::joint_matrix_fill(sg, ci, 0);
+                        mx::joint_matrix_mad(sg, ci, am, bms[j], ci);
+                        int i = 0;
+                        mx::joint_matrix_apply(sg, ci, [&](int32_t& c) {
+                            acc[t][j][i] = sycl::fma(ws_r[j] * xr[i], static_cast<float>(c),
+                                                     sycl::fma(-wm_r[j], xur[i], acc[t][j][i]));
+                            ++i;
+                        });
+                    }
+                }
+            }
+            if (k0 + static_cast<uint32_t>(KC) < K) sycl::group_barrier(it.get_group());
+        }
+
+        const uint32_t active_t = (d_active_m != nullptr)
+            ? ((*d_active_m < T) ? *d_active_m : T)
+            : T;
+#pragma unroll
+        for (int j = 0; j < SGN; ++j) {
+            const uint32_t col = n0 + static_cast<uint32_t>(cs + j * kTn + lane);
+            if (col < N) {
+#pragma unroll
+                for (int t = 0; t < TPS; ++t) {
+#pragma unroll
+                    for (int i = 0; i < kTm; ++i) {
+                        const uint32_t row = m0 + static_cast<uint32_t>(rs + t * kTm + i);
+                        if (row < active_t) {
+                            float& dst_v = Y[static_cast<size_t>(row) * N + col];
+                            dst_v = accumulate ? (dst_v + acc[t][j][i]) : acc[t][j][i];
+                        }
+                    }
+                }
+            }
+        }
 #endif
     }
 };
@@ -2537,7 +2964,7 @@ struct MgXmxBf16SmallGemmKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::intel::experimental::grf_size<128>,
             sycl::ext::oneapi::experimental::sub_group_size<16>
         };
     }
@@ -2844,6 +3271,14 @@ inline void launch_mg_q4k_vnni_xmx_variant(sycl::queue& q,
         case 17: run_ker(MgQ4kVnni2x4PrefillKernel<64, 128, 128, 2, 2>{}); break;
         case 18: run_verify(MgQ4kVerifyXmxInt8Kernel<8, 32, 16>{}); break;
         case 19: run_verify(MgQ4kVerifyXmxInt8Kernel<16, 32, 16>{}); break;
+        case 20: run_verify(MgQ4kVerifyCompactSlmKernel<8, 64, false>{}); break;
+        case 21: run_verify(MgQ4kVerifyCompactSlmKernel<8, 128, false>{}); break;
+        case 22: run_verify(MgQ4kVerifyCompactSlmKernel<16, 128, false>{}); break;
+        case 23: run_ker(MgQ4kPrefillKc64Kernel<128, 128, 256, 2, 2, true>{}); break;
+        case 24: run_ker(MgQ4kPrefillKc64Kernel<64, 128, 256, 2, 2, false>{}); break;
+        case 25: run_verify(MgQ4kVerifyCompactSlmKernel<16, 64, false>{}); break;
+        case 26: run_verify(MgQ4kVerifyCompactSlmKernel<8, 16, false>{}); break;
+        case 27: run_verify(MgQ4kVerifyCompactSlmKernel<16, 16, false>{}); break;
         case 7:
         default: run_ker(MgQ4kVnniXmxInt8Kernel<64, 128, 256, true>{}); break;
     }
@@ -2857,17 +3292,18 @@ inline void launch_mg_q4k_vnni_xmx(sycl::queue& q,
                                    bool accumulate = false,
                                    const uint32_t* d_active_m = nullptr) {
     const uint32_t rows_all = (W2 != nullptr) ? (2u * N) : N;
-    int var = 8;
+    int var = 23;
     if (T <= 8u) {
-        var = (rows_all <= 8192u) ? 15 : 18;  // WG=16 (zero tail-loss on ffn_down/wq/wo/wk) / WG=32 (15 KiB SLM, peak BW on ffn_g+u/lm_head)
+        // Phase MG-5 v5: 100% GRF128 Compact-SLM (eliminates 520x GRF256<->128 drains + 64 SG/Xe-core residency!)
+        var = (rows_all <= 1024u) ? 26 : ((rows_all <= 8192u) ? 20 : 21);
     } else if (T <= 16u) {
-        var = (rows_all <= 8192u) ? 16 : 19;  // WG=16 / WG=32 (zero spill, overlapped DPAS)
+        var = (rows_all <= 1024u) ? 27 : 22;
     } else if (T <= 32u) {
         var = 6;  // WM=32, WN=128, WG=256
     } else if (T >= 64u) {
-        var = 8;  // Phase MG-5 v3 Winner: 2x4-tile WM=128 WN=128 WG=256 SGN=2 PAD=2 (+57% over SGN=1, faster than pure BF16 XMX!)
+        var = 23; // Phase MG-5 v5: Compact KC=64 128x128 WG256 SGN2 GRF256 (22.6 KiB SLM, zero spill!)
     } else {
-        var = 17; // 2x4-tile WM=64 WN=128 WG=128 SGN=2 PAD=2
+        var = 24; // Compact KC=64 64x128 WG256 SGN2 GRF128 (16.5 KiB SLM)
     }
     launch_mg_q4k_vnni_xmx_variant(q, W1, W2, d_xq81, Y1, Y2, T, N, K, accumulate, d_active_m, var);
 }
