@@ -2243,6 +2243,11 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"dspark_xmx_active\": " << (br.dspark_xmx_active ? "true" : "false") << ",\n"
       << "  \"ds4_moe_opt_active\": " << (br.ds4_moe_opt_active ? "true" : "false") << ",\n"
       << "  \"ds4_dense_opt_active\": " << (br.ds4_dense_opt_active ? "true" : "false") << ",\n"
+      << "  \"ds4_verify_dp4a_active\": " << (eng.ds4_verify_dp4a_active() ? "true" : "false") << ",\n"
+      << "  \"ds4_lmhead_fp32_active\": " << (eng.ds4_lmhead_fp32_active() ? "true" : "false") << ",\n"
+      << "  \"ds4_verify_fp32_sg16_active\": " << (eng.ds4_verify_fp32_sg16_active() ? "true" : "false") << ",\n"
+      << "  \"scratch_vram_mib\": " << ((double) eng.scratch_vram_bytes() / (1024.0 * 1024.0)) << ",\n"
+      << "  \"xmx_scratch_mib\": " << ((double) eng.xmx_scratch_bytes() / (1024.0 * 1024.0)) << ",\n"
       << "  \"ds4_fastload_active\": " << (br.ds4_fastload_active ? "true" : "false") << ",\n"
       << "  \"profile_stages_active\": " << (br.profile_stages_active ? "true" : "false") << ",\n"
       << "  \"load_total_s\": " << br.load_total_s << ",\n"
@@ -2407,6 +2412,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             uint32_t astart = ecfg.expert_adapt_start_layer;
             uint32_t emin = ecfg.expert_min_used;
             auto tmode = ecfg.dspark_tree_mode;
+            auto tgear = ecfg.dspark_tree_gear_policy;
             auto tthr = ecfg.dspark_tree_thr;
             bool dspark_g = ecfg.enable_dspark_graph;
             bool ds4_g = ecfg.enable_ds4_graph;
@@ -2415,6 +2421,9 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             bool dspark_xmx = ecfg.enable_dspark_xmx;
             bool ds4_moe_opt = ecfg.enable_ds4_moe_opt;
             bool ds4_dense_opt = ecfg.enable_ds4_dense_opt;
+            bool ds4_vdp4a = ecfg.enable_ds4_verify_dp4a;
+            bool ds4_lm_fp32 = ecfg.ds4_lmhead_fp32;
+            bool ds4_vfp32 = ecfg.ds4_verify_fp32_sg16;
             bool prof_stages = ecfg.enable_profile_stages;
             bool single_ccd = ecfg.cpu_single_ccd;
             bool set_l2_split = false;
@@ -2439,6 +2448,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "adapt_start") astart = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
                 else if (k == "min_used") emin = (uint32_t) (std::max)(1, std::atoi(v.c_str()));
                 else if (k == "tree_mode") tmode = archi_own::ds4_tree::parse_tree_mode(v);
+                else if (k == "tree_gear_policy") tgear = archi_own::ds4_tree::parse_tree_gear_policy(v);
                 else if (k == "tree_conf_hi") tthr.conf_linear_hi = (float) std::atof(v.c_str());
                 else if (k == "tree_conf_d1") tthr.conf_depth1_hi = (float) std::atof(v.c_str());
                 else if (k == "tree_conf_lo") tthr.conf_branch_lo = (float) std::atof(v.c_str());
@@ -2452,6 +2462,9 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "dspark_xmx") dspark_xmx = (std::atoi(v.c_str()) != 0);
                 else if (k == "ds4_moe_opt") ds4_moe_opt = (std::atoi(v.c_str()) != 0);
                 else if (k == "ds4_dense_opt") ds4_dense_opt = (std::atoi(v.c_str()) != 0);
+                else if (k == "ds4_verify_dp4a") ds4_vdp4a = (std::atoi(v.c_str()) != 0);
+                else if (k == "ds4_lmhead_fp32") ds4_lm_fp32 = (std::atoi(v.c_str()) != 0);
+                else if (k == "ds4_verify_fp32_sg16") ds4_vfp32 = (std::atoi(v.c_str()) != 0);
                 else if (k == "profile_stages") prof_stages = (std::atoi(v.c_str()) != 0);
                 else if (k == "cpu_single_ccd") single_ccd = (std::atoi(v.c_str()) != 0);
                 else if (k == "l2_gpu_split") { l2_split = std::atof(v.c_str()); set_l2_split = true; }
@@ -2459,21 +2472,27 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             eng.set_runtime_turbo_options(dyn_l1, phits, pl3, eused, cmass, astart, emin,
                                           pmargin, pmax_rnd, pcooldown, dt_scale, pmax_lay);
             eng.set_dspark_tree_mode(tmode);
+            eng.set_dspark_tree_gear_policy(tgear);
             eng.set_dspark_tree_thresholds(tthr);
             eng.set_graph_options(dspark_g, ds4_g, ds4_db);
             eng.set_xt8b_options(ds4_xmx, dspark_xmx, ds4_moe_opt, prof_stages, ds4_dense_opt);
+            eng.set_xt9b_options(ds4_vdp4a, ds4_lm_fp32, ds4_vfp32);
             eng.set_cpu_single_ccd(single_ccd);
             if (set_l2_split) eng.set_l2_gpu_split_ratio(l2_split);
-            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ds4_xmx=%d dspark_xmx=%d moe_opt=%d dense_opt=%d pstages=%d ccd1=%d nt=%d l2split=%.2f\n",
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s tree_gear=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ds4_xmx=%d dspark_xmx=%d moe_opt=%d dense_opt=%d vdp4a=%d lmfp32=%d vfp32=%d pstages=%d ccd1=%d nt=%d l2split=%.2f scratch_mib=%.2f\n",
                         dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pmax_lay, pcooldown, dt_scale,
                         eused, cmass, astart, emin, archi_own::ds4_tree::tree_mode_name(tmode),
+                        archi_own::ds4_tree::tree_gear_policy_name(tgear),
                         eng.dspark_graph_active() ? 1 : 0, eng.ds4_graph_active() ? 1 : 0,
                         eng.doorbell_active() ? 1 : 0, eng.trunk_graph_count(),
                         eng.ds4_xmx_active() ? 1 : 0, eng.dspark_xmx_active() ? 1 : 0,
                         eng.ds4_moe_opt_active() ? 1 : 0, eng.ds4_dense_opt_active() ? 1 : 0,
+                        eng.ds4_verify_dp4a_active() ? 1 : 0, eng.ds4_lmhead_fp32_active() ? 1 : 0,
+                        eng.ds4_verify_fp32_sg16_active() ? 1 : 0,
                         eng.profile_stages_active() ? 1 : 0,
                         eng.cpu_single_ccd_active() ? 1 : 0,
-                        eng.cpu_pool_size(), eng.config().l2_gpu_split_ratio);
+                        eng.cpu_pool_size(), eng.config().l2_gpu_split_ratio,
+                        (double) eng.scratch_vram_bytes() / (1024.0 * 1024.0));
             std::fflush(stdout);
             continue;
         }

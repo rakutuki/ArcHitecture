@@ -1058,6 +1058,25 @@ public:
             init_trunk_graph_slots();
         }
     }
+    // Phase XT-9B runtime controls (zero-reload A/B sweeps inside --serve, invalidates graphs on toggle!)
+    void set_xt9b_options(bool verify_dp4a, bool lmhead_fp32, bool verify_fp32_sg16) noexcept {
+        const bool changed = (cfg_.enable_ds4_verify_dp4a != verify_dp4a) ||
+                             (cfg_.ds4_lmhead_fp32 != lmhead_fp32) ||
+                             (cfg_.ds4_verify_fp32_sg16 != verify_fp32_sg16);
+        cfg_.enable_ds4_verify_dp4a = verify_dp4a;
+        cfg_.ds4_lmhead_fp32 = lmhead_fp32;
+        cfg_.ds4_verify_fp32_sg16 = verify_fp32_sg16;
+        dspark_.set_verify_dp4a_enabled(verify_dp4a && !verify_fp32_sg16);
+        if (changed && open_) {
+            if (q_) { try { q_->wait(); } catch (...) {} }
+            clear_trunk_graphs();
+            init_trunk_graph_slots();
+        }
+    }
+    bool ds4_verify_dp4a_active() const noexcept { return open_ && cfg_.enable_ds4_verify_dp4a; }
+    bool ds4_lmhead_fp32_active() const noexcept { return open_ && cfg_.ds4_lmhead_fp32; }
+    bool ds4_verify_fp32_sg16_active() const noexcept { return open_ && cfg_.ds4_verify_fp32_sg16; }
+    uint64_t xmx_scratch_bytes() const noexcept { return xmx_scratch_.bytes_allocated(); }
     bool ds4_xmx_active() const noexcept { return open_ && cfg_.enable_ds4_xmx; }
     bool dspark_xmx_active() const noexcept { return open_ && cfg_.enable_dspark_xmx; }
     bool ds4_moe_opt_active() const noexcept { return open_ && cfg_.enable_ds4_moe_opt; }
