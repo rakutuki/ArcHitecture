@@ -365,10 +365,11 @@ public:
         float    enter_gain_ratio = 1.06f;   // +6% throughput gain required to promote
         float    exit_loss_ratio = 0.95f;    // -5% throughput drop triggers immediate demotion
         uint32_t promote_confirm = 2u;       // Consecutive qualifying rounds needed for promotion
-        uint32_t zero_accept_demote = 2u;    // Consecutive 0-accept rounds triggering immediate demotion
-        float    bypass_alpha_thr = 0.18f;   // Acceptance EMA threshold to drop Gear 1 -> Gear 0
-        uint32_t bypass_low_streak = 4u;     // Consecutive low-alpha rounds before Gear 0 bypass
-        uint32_t gear0_probe_interval = 8u;  // Probe Gear 1 every N bypass rounds
+        uint32_t zero_accept_demote = 3u;    // Consecutive 0-accept rounds triggering demotion (Gear 2/3 -> lower)
+        uint32_t gear0_zero_demote = 4u;     // Consecutive 0-accept rounds required to drop Gear 1 -> Gear 0 bypass
+        float    bypass_alpha_thr = 0.14f;   // Acceptance EMA threshold to drop Gear 1 -> Gear 0 (B70 r_2/r_0 ~= 1.52 -> breakeven ~0.12)
+        uint32_t bypass_low_streak = 6u;     // Consecutive low-alpha rounds before Gear 0 bypass
+        uint32_t gear0_probe_interval = 4u;  // Probe Gear 1 every N bypass rounds for fast recovery
         uint32_t max_draft_cap = 7u;         // Upper bound from runtime (e.g., min(cfg.dspark_draft_max, block_size))
     };
 
@@ -389,15 +390,15 @@ public:
                   : (cfg_.max_draft_cap >= 1u) ? 1u
                                                : 0u;
         gear_ = (max_gear_ >= 2u) ? 2u : max_gear_;
-        // Priors calibrated from B70 320-Expert MoE wall-clock profile (overwritten immediately on first real sample).
-        cycle_ms_ema_[0] = 125.0;
-        cycle_ms_ema_[1] = 170.0;
-        cycle_ms_ema_[2] = 215.0;
-        cycle_ms_ema_[3] = 260.0;
+        // Priors calibrated from B70 320-Expert MoE real wall-clock profile (M=1 138ms, M=4 185ms, M=6 210ms, M=8 242ms).
+        cycle_ms_ema_[0] = 138.0;
+        cycle_ms_ema_[1] = 185.0;
+        cycle_ms_ema_[2] = 210.0;
+        cycle_ms_ema_[3] = 242.0;
         emitted_ema_[0] = 1.0;
-        emitted_ema_[1] = 2.30;
-        emitted_ema_[2] = 3.10;
-        emitted_ema_[3] = 3.85;
+        emitted_ema_[1] = 2.15;
+        emitted_ema_[2] = 2.85;
+        emitted_ema_[3] = 3.60;
         for (uint32_t g = 0u; g < kNumGears; ++g) {
             gear_samples_[g] = 0u;
             gear_rounds_[g] = 0u;
@@ -467,7 +468,7 @@ public:
         ++gear_samples_[g];
         // Keep unobserved gears anchored proportionally to the observed wall-clock regime so faster
         // kernels (e.g., XT-9B) never leave unobserved upper/lower gears stuck at stale static priors.
-        static constexpr double kPriorRatio[kNumGears] = {0.72, 1.00, 1.15, 1.28};
+        static constexpr double kPriorRatio[kNumGears] = {0.75, 1.00, 1.14, 1.31};
         const double base_t1 = cycle_ms_ema_[g] / kPriorRatio[g];
         for (uint32_t k = 0u; k < kNumGears; ++k) {
             if (gear_samples_[k] == 0u) {
@@ -520,16 +521,20 @@ public:
             zero_accept_streak_ = 0u;
         }
 
-        // ---- Immediate Demotion (Exit Hysteresis) ----
+        // ---- Immediate Demotion (Exit Hysteresis, B70-calibrated against Gear 0 false-bypass) ----
         bool demote = false;
-        if (zero_accept_streak_ >= cfg_.zero_accept_demote && gear_ > 0u) {
+        if (gear_ >= 2u && zero_accept_streak_ >= cfg_.zero_accept_demote) {
             demote = true;
-        } else if (gear_ == 1u && low_alpha_streak_ >= cfg_.bypass_low_streak) {
+        } else if (gear_ == 1u &&
+                   ((zero_accept_streak_ >= cfg_.gear0_zero_demote) ||
+                    (low_alpha_streak_ >= cfg_.bypass_low_streak &&
+                     effective_score(1u) < effective_score(0u) * (double) cfg_.exit_loss_ratio))) {
             demote = true;
-        } else if (gear_ >= 1u && gear_samples_[gear_] >= 2u) {
+        } else if (gear_ >= 2u && gear_samples_[gear_] >= 2u) {
             const double cur_score = effective_score(gear_);
             const double low_score = effective_score((uint8_t) (gear_ - 1u));
-            if (cur_score < low_score * (double) cfg_.exit_loss_ratio) {
+            const double exit_r = (gear_ == 3u) ? 0.98 : (double) cfg_.exit_loss_ratio;
+            if (cur_score < low_score * exit_r) {
                 demote = true;
             }
         }
@@ -552,7 +557,7 @@ public:
             const double cand_emitted = candidate_emitted(next_g);
             const double cand_ratio = cycle_ratio(next_g);
             const double cand_score = (cand_ratio > 1e-6) ? (cand_emitted / cand_ratio) : 0.0;
-            const double min_alpha = (next_g == 3u) ? 0.52 : (next_g == 2u ? 0.35 : 0.22);
+            const double min_alpha = (next_g == 3u) ? 0.72 : (next_g == 2u ? 0.35 : 0.20);
             if (alpha_ema_ >= min_alpha && cand_score > cur_score * (double) cfg_.enter_gain_ratio) {
                 ++promote_streak_;
                 if (promote_streak_ >= cfg_.promote_confirm) {

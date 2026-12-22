@@ -385,9 +385,9 @@ struct Ds4EngineConfig {
     bool enable_dspark_xmx = false;   // Phase XT-8B-1: SLM on-the-fly dequant -> Xe2 XMX DPAS (TM=8) for DSpark 3-layer drafter
     bool enable_ds4_moe_opt = true;   // Phase XT-8B-2: SLM-LUT + Shared-X 16-row batched IQ1_S / IQ2_XXS MoE kernels
     bool enable_ds4_dense_opt = true; // Phase XT-8B-1/2: Xe2 SLM-X Multi-Row Q8_0/Q6_K/Q5_K + Dedicated Q5_K/GroupedQ5K/FusedQ6K
-    bool enable_ds4_verify_dp4a = true; // Phase XT-9B: Zero-W-SLM Q8_1 SoA INT8 dp4a 1-SG WG=16 / 2D M-Split Verify
-    bool ds4_lmhead_fp32 = false;     // Phase XT-9B safety switch: use zero-quant-error FP32 1-SG WG=16 for LM head if needed
-    bool ds4_verify_fp32_sg16 = false; // Phase XT-9B A/B mode: zero-quant-error FP32 1-SG WG=16 for all large-N projections
+    bool enable_ds4_verify_dp4a = false; // Phase XT-9B opt-in A/B switch: Q8_1 SoA INT8 dp4a Verify (40L quant drift vs FP32 baseline -> opt-in)
+    bool ds4_lmhead_fp32 = false;        // Phase XT-9B opt-in: force FP32 1-SG WG=16 on LM head (default false uses faster dense_opt SIMT)
+    bool ds4_verify_fp32_sg16 = true;    // Phase XT-9B default winner: zero-quant-error FP32 1-SG WG=16 Zero-WG-Barrier (320/320 exact + faster verify)
     bool enable_ds4_fastload = true;  // Phase XT-8B-3: FILE_FLAG_NO_BUFFERING double-buffered loader (0 OS page-cache pollution)
     bool enable_profile_stages = false;  // Phase XT-8B-2: 1-WI Pinned USM stage marker splitting prev_moe_gpu_ms vs dense_trunk_ms
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
@@ -2066,6 +2066,8 @@ public:
     bool ced_prune() const noexcept { return cfg_.enable_ced_prune; }
 
     void reset_kv_state() {
+        end_speculative_verify_l1_tracking();
+        l1_gear_demoted_ = false;
         cur_seq_pos_ = 0;
         last_dspark_feat_pos0_ = 0;
         last_dspark_feat_count_ = 0;
@@ -3805,7 +3807,7 @@ private:
         if (!dt) { err = std::string("Ds4Engine: missing cached dense tensor ") + label; return false; }
         const size_t rb = own::cpu::traits::row_size(dt->ggml_type, (int64_t) K);
         const bool is_lm_head = (label != nullptr && std::strcmp(label, "output.weight") == 0);
-        const bool use_fp32_sg = cfg_.ds4_verify_fp32_sg16 || (is_lm_head && cfg_.ds4_lmhead_fp32);
+        const bool use_fp32_sg = (cfg_.ds4_verify_fp32_sg16 && !is_lm_head) || (is_lm_head && cfg_.ds4_lmhead_fp32);
         const bool use_dp4a = cfg_.enable_ds4_verify_dp4a && !use_fp32_sg;
         launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, x_stride, y_stride, acc,
                           &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill, cfg_.enable_ds4_xmx,
@@ -4181,7 +4183,7 @@ private:
         if (!dt) { err = "Ds4Engine: missing dense tensor " + name; return false; }
         const size_t rb = own::cpu::traits::row_size(dt->ggml_type, (int64_t) K);
         const bool is_lm_head = (name == "output.weight");
-        const bool use_fp32_sg = cfg_.ds4_verify_fp32_sg16 || (is_lm_head && cfg_.ds4_lmhead_fp32);
+        const bool use_fp32_sg = (cfg_.ds4_verify_fp32_sg16 && !is_lm_head) || (is_lm_head && cfg_.ds4_lmhead_fp32);
         const bool use_dp4a = cfg_.enable_ds4_verify_dp4a && !use_fp32_sg;
         launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, x_stride, y_stride, acc,
                           &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill, cfg_.enable_ds4_xmx,
@@ -5651,13 +5653,20 @@ private:
                             g.e = e;
                             g.l1_ptr = l1p;
                             l1_groups.push_back(g);
-                            if (cfg_.enable_l1_dynamic_promote && !record_accepted_only && ge_idx < l1_slot_of_exp_.size()) {
+                            if (cfg_.enable_l1_dynamic_promote && ge_idx < l1_slot_of_exp_.size()) {
                                 const int32_t sid = l1_slot_of_exp_[ge_idx];
+                                // CRITICAL: ALWAYS mark active-round protection (`last_round = l1_round_seq_`)
+                                // even when hit-score counting is deferred to accepted-path commit, so Copy Engine
+                                // dynamic promotion NEVER overwrites an L1 slot currently read by q_compute in this layer!
                                 if (sid >= 0) {
                                     l1_slots_[(size_t) sid].last_round = l1_round_seq_;
-                                    ++l1_slots_[(size_t) sid].session_hits;
+                                    if (!record_accepted_only) {
+                                        ++l1_slots_[(size_t) sid].session_hits;
+                                    }
                                 }
-                                if (ge_idx < exp_session_hits_.size()) ++exp_session_hits_[ge_idx];
+                                if (!record_accepted_only && ge_idx < exp_session_hits_.size()) {
+                                    ++exp_session_hits_[ge_idx];
+                                }
                             }
                         } else if (arena_.locate_tier((int32_t) L, e) == ExpertTier::L2) {
                             const bool to_gpu = !can_cpu_l2 ||
