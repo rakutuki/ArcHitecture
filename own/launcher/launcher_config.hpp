@@ -802,6 +802,41 @@ inline std::string format_double_compact(double v) {
     return std::string(buf);
 }
 
+// Forward declarations for DS4 asset resolution & expert-profile dimension validation used in apply_config_to_json().
+struct Ds4AssetStatus {
+    bool has_pack_dir = false;
+    bool has_mirror_experts = false;
+    bool has_engram_gguf = false;
+    bool has_dspark_gguf = false;
+    bool has_mmproj_q8 = false;
+    bool ram_ok_64gb = false;
+    fs::path pack_dir;
+    fs::path mirror_experts;
+    fs::path engram_gguf;
+    fs::path dspark_gguf;
+    fs::path mmproj_q8;
+
+    bool ready() const {
+        return has_pack_dir && has_mirror_experts && has_engram_gguf && has_dspark_gguf && has_mmproj_q8;
+    }
+};
+
+struct Ds4DefaultAssetPaths {
+    fs::path pack_p320 = fs::path(L"C:\\ArcHitecture-ds4\\pack_iq1s_p320");
+    fs::path pack_legacy = fs::path(L"C:\\ArcHitecture-ds4\\pack");
+    fs::path mirror_p320 = fs::path(L"X:\\ArcHitecture-ds4\\mirror_iq1s_p320\\experts.bin");
+    fs::path mirror_legacy = fs::path(L"X:\\ArcHitecture-ds4\\experts.bin");
+    fs::path engram_mxfp8 = fs::path(L"X:\\ArcHitecture-ds4\\engram_mxfp8.bin");
+    fs::path engram_legacy = fs::path(L"X:\\ArcHitecture-ds4\\engram_q5_k.gguf");
+    fs::path dspark_compact = fs::path(L"E:\\models_pack\\dspark_compact\\dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf");
+};
+
+inline bool inspect_expert_profile_dims(const fs::path& path, uint32_t& n_layers_out, uint32_t& n_expert_out);
+inline Ds4AssetStatus inspect_ds4_pack_assets(const LauncherConfig* cfg,
+                                              const fs::path& root,
+                                              double total_phys_gib = 64.0,
+                                              const Ds4DefaultAssetPaths& defs = Ds4DefaultAssetPaths{});
+
 inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
     JsonValue doc = cfg.raw_json.is_object() ? cfg.raw_json : JsonValue::make_object();
     doc.set("exe", JsonValue::make_string(cfg.exe));
@@ -897,6 +932,87 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.erase("expert_profile_save");
         doc.erase("conversation_save");
         doc.erase("m5_pack_cache_disabled");
+    } else if (is_ds4_cfg) {
+        // Phase XT-9: Strip all H / Q4 / M5 / MG-only flags so architec-ds4.exe never receives unsupported options.
+        for (const char* non_ds4 : {
+                 "--model", "--pack-cache", "--trunk-precision", "--vram-min-free-mib",
+                 "--max-think-frac", "--pack", "--native", "--ple-gguf", "--ple-io",
+                 "--kv", "--mtp", "--spec", "--spec-min-p", "--spec-window",
+                 "--suffix-draft", "--adapt-every", "--draft-vocab", "--pcie-frac",
+                 "--prefill", "--batch", "--expert-cache",
+                 "--loop-adapter", "--loop-mode", "--loop-passes",
+                 "--conversation-cache-mib", "--prompt-cache-tail"}) {
+            remove_arg_flag(*args, non_ds4);
+        }
+        std::error_code ds4_ec;
+        fs::path ds4_base;
+        if (!cfg.cwd.empty() && cfg.cwd != ".") {
+            ds4_base = fs::path(utf8_to_wide(cfg.cwd));
+        } else if (!cfg.config_path.empty()) {
+            ds4_base = fs::path(utf8_to_wide(cfg.config_path)).parent_path();
+        }
+        auto ds4_resolve = [&](const std::string& raw) -> fs::path {
+            if (raw.empty()) return {};
+            fs::path fp(utf8_to_wide(raw));
+            if (fp.is_absolute() || ds4_base.empty()) return fp.lexically_normal();
+            return (ds4_base / fp).lexically_normal();
+        };
+        const Ds4AssetStatus ds4_st = inspect_ds4_pack_assets(&cfg, ds4_base);
+        const std::string eff_pack = !cfg.pack_dir.empty()
+                                         ? cfg.pack_dir
+                                         : (ds4_st.has_pack_dir ? wide_to_utf8(ds4_st.pack_dir.wstring()) : std::string());
+        const std::string eff_mirror = !cfg.mirror_experts.empty()
+                                           ? cfg.mirror_experts
+                                           : (ds4_st.has_mirror_experts ? wide_to_utf8(ds4_st.mirror_experts.wstring()) : std::string());
+        const std::string eff_engram = !cfg.engram_gguf.empty()
+                                           ? cfg.engram_gguf
+                                           : (ds4_st.has_engram_gguf ? wide_to_utf8(ds4_st.engram_gguf.wstring()) : std::string());
+        const std::string eff_dspark = !cfg.dspark_gguf.empty()
+                                           ? cfg.dspark_gguf
+                                           : (ds4_st.has_dspark_gguf ? wide_to_utf8(ds4_st.dspark_gguf.wstring()) : std::string());
+        if (!eff_pack.empty()) {
+            set_arg_flag(*args, "--pack-dir", eff_pack);
+        }
+        if (!eff_mirror.empty()) {
+            set_arg_flag(*args, "--mirror-experts", eff_mirror);
+        }
+        if (!eff_engram.empty()) {
+            set_arg_flag(*args, "--engram-gguf", eff_engram);
+        }
+        if (!eff_dspark.empty()) {
+            set_arg_flag(*args, "--dspark-gguf", eff_dspark);
+        }
+        if (!cfg.expert_profile.empty()) {
+            const fs::path prof_p = ds4_resolve(cfg.expert_profile);
+            bool allow_prof = true;
+            if (fs::is_regular_file(prof_p, ds4_ec)) {
+                uint32_t nl = 0, ne = 0;
+                if (!inspect_expert_profile_dims(prof_p, nl, ne) || nl != 40u || ne != 320u) {
+                    allow_prof = false;
+                }
+            }
+            if (allow_prof) {
+                set_arg_flag(*args, "--expert-profile", cfg.expert_profile);
+            } else {
+                remove_arg_flag(*args, "--expert-profile");
+            }
+        } else if (cfg.expert_profile_cleared) {
+            remove_arg_flag(*args, "--expert-profile");
+        }
+        if (cfg.max_context > 0) {
+            set_arg_flag(*args, cfg.ctx_flag_uses_max_ctx ? "--max-ctx" : "--max-context", std::to_string(cfg.max_context));
+        }
+        doc.erase("m5_pack_cache_disabled");
+        doc.erase("conversation_save");
+        if (cfg.ready_timeout_s > 0) {
+            doc.set("ready_timeout_s", JsonValue::make_int(cfg.ready_timeout_s));
+        }
+        if (!cfg.expert_profile_save.empty()) {
+            doc.set("expert_profile_save", JsonValue::make_string(cfg.expert_profile_save));
+        } else if (cfg.expert_profile_save_cleared) {
+            doc.erase("expert_profile_save");
+        }
+        args = doc.find_mut("args");
     } else {
         remove_arg_flag(*args, "--model");
         remove_arg_flag(*args, "--pack-cache");
@@ -3504,38 +3620,11 @@ inline fs::path resolve_vision_exe_for_pack(const fs::path& detected_vision_exe,
 }
 
 // Asset readiness check for ArcHitecture-X (DeepSeek-V4.1-Flash-1214 748B Dual-NVMe pack).
-struct Ds4AssetStatus {
-    bool has_pack_dir = false;
-    bool has_mirror_experts = false;
-    bool has_engram_gguf = false;
-    bool has_dspark_gguf = false;
-    bool has_mmproj_q8 = false;
-    bool ram_ok_64gb = false;
-    fs::path pack_dir;
-    fs::path mirror_experts;
-    fs::path engram_gguf;
-    fs::path dspark_gguf;
-    fs::path mmproj_q8;
-
-    bool ready() const {
-        return has_pack_dir && has_mirror_experts && has_engram_gguf && has_dspark_gguf && has_mmproj_q8;
-    }
-};
-
-struct Ds4DefaultAssetPaths {
-    fs::path pack_p320 = fs::path(L"C:\\ArcHitecture-ds4\\pack_iq1s_p320");
-    fs::path pack_legacy = fs::path(L"C:\\ArcHitecture-ds4\\pack");
-    fs::path mirror_p320 = fs::path(L"X:\\ArcHitecture-ds4\\mirror_iq1s_p320\\experts.bin");
-    fs::path mirror_legacy = fs::path(L"X:\\ArcHitecture-ds4\\experts.bin");
-    fs::path engram_mxfp8 = fs::path(L"X:\\ArcHitecture-ds4\\engram_mxfp8.bin");
-    fs::path engram_legacy = fs::path(L"X:\\ArcHitecture-ds4\\engram_q5_k.gguf");
-    fs::path dspark_compact = fs::path(L"E:\\models_pack\\dspark_compact\\dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf");
-};
-
+// (Ds4AssetStatus and Ds4DefaultAssetPaths are defined above apply_config_to_json.)
 inline Ds4AssetStatus inspect_ds4_pack_assets(const LauncherConfig* cfg,
                                               const fs::path& root,
-                                              double total_phys_gib = 64.0,
-                                              const Ds4DefaultAssetPaths& defs = Ds4DefaultAssetPaths{}) {
+                                              double total_phys_gib,
+                                              const Ds4DefaultAssetPaths& defs) {
     Ds4AssetStatus st;
     std::error_code ec;
     st.ram_ok_64gb = (total_phys_gib >= 56.0);
@@ -3645,6 +3734,8 @@ struct CvecCalibParams {
     int uma_smoke_max_new = 16;
     int dgpu_max_anchors = 40;
     int max_context = 2048;
+    std::vector<std::string> extra_engine_args;  // optional explicit engine args (take precedence over DS4 defaults)
+    Ds4DefaultAssetPaths ds4_defaults{};         // default DS4 asset paths (overridable in unit tests)
 };
 
 // Resolve tools/calibrate_cvec.py (or tools/calibrate_mg_cvec.py when is_mg == true),
@@ -3741,7 +3832,30 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
     const bool is_q4 = !is_m5 && !is_ds4 && ((pinfo.kind == ModelPackKind::Qwen4_35B) ||
                                              (pinfo.kind == ModelPackKind::Unknown && name_is_qwen4_35b(p.cfg.exe + " " + p.cfg.model_name)));
 
-    const fs::path target_pack_arg = (is_m5 && !m5_gguf_p.empty()) ? m5_gguf_p : pack_dir;
+    // Phase XT-9: Resolve missing DS4 pack/mirror/engram paths via inspect_ds4_pack_assets()
+    // so GUI folder selection without an explicit prod-architec-x JSON still receives valid companions.
+    Ds4AssetStatus ds4_st{};
+    fs::path ds4_eff_pack = pack_dir;
+    fs::path ds4_eff_mirror = res_path(p.cfg.mirror_experts);
+    fs::path ds4_eff_engram = res_path(p.cfg.engram_gguf);
+    if (is_ds4) {
+        LauncherConfig ds4_cfg = p.cfg;
+        ds4_st = inspect_ds4_pack_assets(&ds4_cfg, p.root_dir, 64.0, p.ds4_defaults);
+        std::error_code ds4_ec;
+        if ((ds4_eff_pack.empty() || !fs::is_directory(ds4_eff_pack, ds4_ec)) && ds4_st.has_pack_dir) {
+            ds4_eff_pack = ds4_st.pack_dir;
+        }
+        if ((ds4_eff_mirror.empty() || !fs::is_regular_file(ds4_eff_mirror, ds4_ec)) && ds4_st.has_mirror_experts) {
+            ds4_eff_mirror = ds4_st.mirror_experts;
+        }
+        if ((ds4_eff_engram.empty() || !fs::is_regular_file(ds4_eff_engram, ds4_ec)) && ds4_st.has_engram_gguf) {
+            ds4_eff_engram = ds4_st.engram_gguf;
+        }
+    }
+
+    const fs::path target_pack_arg = (is_m5 && !m5_gguf_p.empty())
+                                         ? m5_gguf_p
+                                         : (is_ds4 ? ds4_eff_pack : pack_dir);
 
     std::vector<std::wstring> argv;
     argv.push_back(p.python_exe.wstring());
@@ -3760,6 +3874,9 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
     if (is_m5) {
         argv.push_back(L"--model-family");
         argv.push_back(L"m5");
+    } else if (is_ds4) {
+        argv.push_back(L"--model-family");
+        argv.push_back(L"ds4");
     }
     argv.push_back(L"--preset");
     argv.push_back(utf8_to_wide(preset));
@@ -3835,6 +3952,15 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
             argv.push_back(L"--extra-arg=" + pc_p.wstring());
         }
     } else if (is_ds4) {
+        auto has_user_extra = [&](std::string_view flag) -> bool {
+            for (const auto& a : p.extra_engine_args) {
+                if (a == flag) return true;
+                if (a.size() > flag.size() && a.compare(0, flag.size(), flag) == 0 && a[flag.size()] == '=') {
+                    return true;
+                }
+            }
+            return false;
+        };
         argv.push_back(L"--probe-tokens");
         argv.push_back(L"2");
         argv.push_back(L"--max-pairs");
@@ -3843,19 +3969,37 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
         argv.push_back(L"12");
         argv.push_back(L"--smoke-max-new");
         argv.push_back(L"24");
-        const fs::path mir_p = res_path(p.cfg.mirror_experts);
-        const fs::path eng_p = res_path(p.cfg.engram_gguf);
-        if (!mir_p.empty()) {
+        if (!ds4_eff_mirror.empty() && !has_user_extra("--mirror-experts")) {
             argv.push_back(L"--extra-arg=--mirror-experts");
-            argv.push_back(L"--extra-arg=" + mir_p.wstring());
+            argv.push_back(L"--extra-arg=" + ds4_eff_mirror.wstring());
         }
-        if (!eng_p.empty()) {
+        if (!ds4_eff_engram.empty() && !has_user_extra("--engram-gguf") && !has_user_extra("--engram")) {
             argv.push_back(L"--extra-arg=--engram-gguf");
-            argv.push_back(L"--extra-arg=" + eng_p.wstring());
+            argv.push_back(L"--extra-arg=" + ds4_eff_engram.wstring());
         }
-        argv.push_back(L"--extra-arg=--no-dspark");
-        argv.push_back(L"--extra-arg=--vram-reserve-gb");
-        argv.push_back(L"--extra-arg=1.2");
+        if (!has_user_extra("--l2-gb")) {
+            argv.push_back(L"--extra-arg=--l2-gb");
+            argv.push_back(L"--extra-arg=12.0");
+        }
+        if (!has_user_extra("--engram-lru-mb")) {
+            argv.push_back(L"--extra-arg=--engram-lru-mb");
+            argv.push_back(L"--extra-arg=256");
+        }
+        if (!has_user_extra("--no-l1-dynamic-promote") && !has_user_extra("--l1-dynamic-promote")) {
+            argv.push_back(L"--extra-arg=--no-l1-dynamic-promote");
+        }
+        if (!has_user_extra("--no-dspark") && !has_user_extra("--dspark") && !has_user_extra("--dspark-gguf")) {
+            argv.push_back(L"--extra-arg=--no-dspark");
+        }
+        if (!has_user_extra("--vram-reserve-gb") && !has_user_extra("--vram-reserve-mib")) {
+            argv.push_back(L"--extra-arg=--vram-reserve-gb");
+            argv.push_back(L"--extra-arg=1.2");
+        }
+        for (const auto& ea : p.extra_engine_args) {
+            if (!ea.empty()) {
+                argv.push_back(L"--extra-arg=" + utf8_to_wide(ea));
+            }
+        }
     } else if (p.is_igpu_uma) {
         int mp = p.uma_single_max_pairs;
         if (preset == "composite") mp = p.uma_composite_max_pairs;
@@ -3894,11 +4038,11 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
         argv.push_back(L"--extra-arg=0.00");
     }
 
-    if (!is_m5 && !native_p.empty()) {
+    if (!is_m5 && !is_ds4 && !is_mg && !native_p.empty()) {
         argv.push_back(L"--extra-arg=--native");
         argv.push_back(L"--extra-arg=" + native_p.wstring());
     }
-    if (!is_m5 && !ple_p.empty()) {
+    if (!is_m5 && !is_ds4 && !is_mg && !ple_p.empty()) {
         argv.push_back(L"--extra-arg=--ple-gguf");
         argv.push_back(L"--extra-arg=" + ple_p.wstring());
     }
@@ -3907,7 +4051,27 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
         argv.push_back(L"--extra-arg=direct");
     }
     std::error_code ec;
-    if (!prof_p.empty() && fs::is_regular_file(prof_p, ec)) {
+    if (is_ds4) {
+        fs::path chosen_prof;
+        if (!prof_p.empty() && fs::is_regular_file(prof_p, ec)) {
+            uint32_t nl = 0, ne = 0;
+            if (inspect_expert_profile_dims(prof_p, nl, ne) && nl == 40u && ne == 320u) {
+                chosen_prof = prof_p;
+            }
+        }
+        if (chosen_prof.empty() && !ds4_eff_pack.empty()) {
+            const fs::path init_prof = (ds4_eff_pack / L"expert-profile-init.bin").lexically_normal();
+            uint32_t nl = 0, ne = 0;
+            if (fs::is_regular_file(init_prof, ec) &&
+                inspect_expert_profile_dims(init_prof, nl, ne) && nl == 40u && ne == 320u) {
+                chosen_prof = init_prof;
+            }
+        }
+        if (!chosen_prof.empty()) {
+            argv.push_back(L"--extra-arg=--expert-profile");
+            argv.push_back(L"--extra-arg=" + chosen_prof.wstring());
+        }
+    } else if (!prof_p.empty() && fs::is_regular_file(prof_p, ec)) {
         argv.push_back(L"--extra-arg=--expert-profile");
         argv.push_back(L"--extra-arg=" + prof_p.wstring());
     }

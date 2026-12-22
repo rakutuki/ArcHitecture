@@ -2852,26 +2852,81 @@ def _is_engine_error_line(line: str) -> bool:
     return any(tok in low for tok in ("error:", "fatal", "sigsegv", "exception", "abort", "failed", "cannot ", "refused"))
 
 
+def _has_cli_flag(extra_list, *flags) -> bool:
+    for item in extra_list:
+        s = str(item)
+        for fl in flags:
+            if s == fl or s.startswith(fl + "="):
+                return True
+    return False
+
+
+def _detect_ds4_family(engine=None, pack=None, tokenizer=None, template=None) -> bool:
+    """Detect ArcHitecture-X (DeepSeek-V4.1 40L x 5120d 320-expert MoE) from engine/pack/tokenizer."""
+    if engine:
+        eng_name = Path(str(engine)).name.lower()
+        if "architec-ds4" in eng_name or "architec_ds4" in eng_name:
+            return True
+    if pack:
+        pp = Path(str(pack))
+        pdir = pp.parent if pp.is_file() else pp
+        if pdir.is_dir():
+            if (pdir / "ds4_pack_manifest.json").is_file():
+                return True
+            for mf_name in ("pack_manifest.json", "manifest.json", "model_config.json", "experts.bin.src.json"):
+                mf = pdir / mf_name
+                if not mf.is_file():
+                    continue
+                try:
+                    data = json.loads(mf.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if isinstance(data, dict):
+                    arch = str(data.get("architecture") or data.get("model_type") or "").lower()
+                    if "deepseek" in arch or "ds4" in arch:
+                        return True
+                    nl = data.get("n_layers") or data.get("num_hidden_layers")
+                    dm = data.get("d_model") or data.get("n_embd") or data.get("hidden_size")
+                    ne = data.get("n_experts") or data.get("n_routed_experts") or data.get("expert_count")
+                    if nl == 40 and dm == 5120 and (ne is None or int(ne) in (256, 320, 384)):
+                        return True
+    if tokenizer is not None or template is not None:
+        try:
+            from own.serve import ds41_codec as _ds41
+            if _ds41.is_deepseek41_model(tokenizer, template):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def smoke_generate(engine, pack, part_path, l_start, l_end, prompt_ids, decode, extra_args=(), engram=None,
-                   timeout=600, work_dir=None, max_new=32, cvec_scale2=None):
+                   timeout=600, work_dir=None, max_new=32, cvec_scale2=None, model_family=None):
     """Run the engine once with the candidate vector applied (scale 1.0, project, per-layer, greedy) -> decoded text."""
     with tempfile.TemporaryDirectory(prefix="calib_smoke_", dir=work_dir) as td:
         tf = Path(td) / "prompt.tokens"
         tf.write_text(",".join(str(int(x)) for x in prompt_ids), encoding="ascii")
         extra_list = list(extra_args)
+        is_ds4 = (str(model_family or "").strip().lower() == "ds4") or (
+            engine is not None and "architec-ds4" in Path(str(engine)).name.lower()
+        )
         cmd = [str(engine), "--pack", str(pack), "--tokens-file", str(tf),
                "--control-vector-scaled", "%s:1.0" % part_path,
                "--control-vector-layer-range", str(l_start), str(l_end),
                "--cvec-mode", "project", "--cvec-dir", "per-layer",
-               "--max-context", "2048", "--batch", "0", "--mtp", "off",
-               "--max-new", str(max(8, int(max_new))), "--greedy"]
+               "--max-context", "2048"]
+        if not is_ds4:
+            cmd += ["--batch", "0", "--mtp", "off"]
+        cmd += ["--max-new", str(max(8, int(max_new))), "--greedy"]
         if cvec_scale2 is not None:
             cmd += ["--cvec-scale2", str(float(cvec_scale2))]
-        if "--prefill" not in extra_list:
+        if not _has_cli_flag(extra_list, "--prefill"):
             cmd += ["--prefill", "256"]
-        if "--spec" not in extra_list:
+        if not is_ds4 and not _has_cli_flag(extra_list, "--spec"):
             cmd += ["--spec", "4"]
-        if "--vram-reserve-mib" not in extra_list:
+        if is_ds4 and not _has_cli_flag(extra_list, "--no-dspark", "--dspark", "--dspark-gguf"):
+            cmd += ["--no-dspark"]
+        if not _has_cli_flag(extra_list, "--vram-reserve-mib", "--vram-reserve-gb"):
             cmd += ["--vram-reserve-mib", "1536"]
         if engram:
             cmd += ["--engram", str(engram)]
@@ -3402,8 +3457,8 @@ def build_parser():
     ap.add_argument("--from-acvt-pass2", help="existing Pass-2 On-Policy steered ACVT to combine in per-block-v4")
     ap.add_argument("--keep-acvt-pass2", help="save Pass-2 On-Policy steered ACVT to this path")
     ap.add_argument("--model-family", choices=["auto"] + sorted(presets.MODEL_CALIB_PROFILES), default="auto",
-                    help="auto = detect from tokenizer/template; m5 = Mistral 5 Nano (3072d, 40 layers, default "
-                         "layer window 1:39, Tekken v15 [MODEL_SETTINGS] + [THINK] Dual-Mode)")
+                    help="auto = detect from engine/pack/tokenizer; m5 = Mistral 5 Nano (3072d, 40L); "
+                         "ds4 = DeepSeek-V4.1 ArcHitecture-X (5120d, 40L, Dual-Mode Rank-2, per-layer, block_end)")
     ap.add_argument("--tap-rollout", type=int, default=-1,
                     help="greedy rollout tokens during direct tap (-1 = auto: 24 for m5 over_refusal/composite, 0 otherwise)")
     ap.add_argument("--tap-rollout-thinking", type=int, default=-1,
@@ -3489,10 +3544,13 @@ def main(argv=None) -> int:
                 tokenizer = template = None
         decode = (lambda ids: tokenizer.decode(ids)) if tokenizer is not None else None
         family = args.model_family
-        if family == "auto" and tokenizer is not None:
-            from own.serve import m5_codec as _m5
-            if _m5.is_m5_model(tokenizer, template):
-                family = "m5"
+        if family == "auto":
+            if tokenizer is not None:
+                from own.serve import m5_codec as _m5
+                if _m5.is_m5_model(tokenizer, template):
+                    family = "m5"
+            if family == "auto" and _detect_ds4_family(args.engine, args.pack, tokenizer, template):
+                family = "ds4"
         fam_prof = presets.get_model_calib_profile(family) if family != "auto" else None
 
         if args.preset == "creative_v4" and family != "m5" and not args.allow_experimental_preset:
@@ -3548,6 +3606,12 @@ def main(argv=None) -> int:
             eff_basis_mode = "cross-layer-svd"
         else:
             eff_basis_mode = "per-layer"
+        if family == "ds4":
+            # Phase XT-9: architec-ds4.exe supports Dual-Mode Rank-2 per-layer block_end only.
+            # Never emit M5-only per-block-v4 / branch_writes / --cvec-tap-rollout flags.
+            eff_apply_target = "block_end"
+            if eff_basis_mode == "per-block-v4":
+                eff_basis_mode = "per-layer"
         use_per_block_v4 = (eff_basis_mode == "per-block-v4")
         use_cross_svd = (eff_basis_mode == "cross-layer-svd")
 
@@ -3584,6 +3648,11 @@ def main(argv=None) -> int:
         else:
             eff_tap_post_think = 0
 
+        if family == "ds4":
+            eff_tap_rollout = 0
+            eff_tap_rollout_think = 0
+            eff_tap_skip_think = 0
+            eff_tap_post_think = 0
         if args.rank != "auto":
             target_max_rank = int(args.rank)
         elif use_per_block_v4:
@@ -3612,6 +3681,8 @@ def main(argv=None) -> int:
                 and is_live_engine_tap
                 and not is_uma_throttled
             )
+        if family == "ds4":
+            eff_pass2_on_policy = False
         summary.update(tap_rollout=eff_tap_rollout, tap_rollout_thinking=eff_tap_rollout_think,
                        tap_skip_thinking=eff_tap_skip_think, tap_post_think=eff_tap_post_think,
                        target_max_rank=target_max_rank, basis_mode=eff_basis_mode,
@@ -3974,7 +4045,8 @@ def main(argv=None) -> int:
             r = res["range"]
             smoke_fn = lambda part: smoke_generate(args.engine, args.pack, part, r["L_start"], r["L_end"],  # noqa: E731
                                                    prompt_ids, decode, args.extra_arg, args.engram,
-                                                   max_new=args.smoke_max_new)
+                                                   max_new=args.smoke_max_new,
+                                                   model_family=(family if family != "auto" else None))
         extra_commit_kw = {}
         if dual or use_cross_svd or use_per_block_v4:
             eff_r = int(res.get("rank", 1))

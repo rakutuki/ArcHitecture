@@ -806,12 +806,145 @@ void test_v1130_ds4_5120d_cvec_validation_and_calib_argv(const fs::path& root) {
     CHECK(joined.find(L"--extra-arg=--no-dspark ") != std::wstring::npos);
     CHECK(joined.find(L"--extra-arg=--vram-reserve-gb ") != std::wstring::npos);
     CHECK(joined.find(L"--extra-arg=1.2 ") != std::wstring::npos);
-    CHECK(joined.find(L"--model-family") == std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--l2-gb ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=12.0 ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--engram-lru-mb ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=256 ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--no-l1-dynamic-promote ") != std::wstring::npos);
+    CHECK(joined.find(L"--model-family ds4 ") != std::wstring::npos);
     CHECK(joined.find(L"--basis-mode") == std::wstring::npos);
     CHECK(joined.find(L"--pass2-on-policy") == std::wstring::npos);
     CHECK(joined.find(L"--no-pass2-on-policy") == std::wstring::npos);
     CHECK(joined.find(L"--tap-rollout") == std::wstring::npos);
     CHECK(joined.find(L"--rank") == std::wstring::npos);
+}
+
+void write_dummy_expert_profile(const fs::path& path, uint32_t n_layers, uint32_t n_experts) {
+    std::error_code ec;
+    if (path.has_parent_path()) fs::create_directories(path.parent_path(), ec);
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    const char magic[4] = {'S', 'T', 'R', 'P'};
+    const uint32_t ver = 1u;
+    ofs.write(magic, 4);
+    ofs.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
+    ofs.write(reinterpret_cast<const char*>(&n_layers), sizeof(n_layers));
+    ofs.write(reinterpret_cast<const char*>(&n_experts), sizeof(n_experts));
+    std::vector<uint32_t> counts(static_cast<size_t>(n_layers) * n_experts, 1u);
+    ofs.write(reinterpret_cast<const char*>(counts.data()), static_cast<std::streamsize>(counts.size() * sizeof(uint32_t)));
+}
+
+void test_xt9_ds4_cvec_isolation_and_asset_autofill(const fs::path& root) {
+    const fs::path work = root / L"xt9_cvec_iso";
+    const fs::path p320 = work / L"pack_iq1s_p320";
+    write_dummy_pack(p320, "DeepSeek-V4.1-Flash-1214-IQ1_S-00001-of-00006.gguf", "deepseek41");
+    const fs::path def_mir = work / L"mirror_iq1s_p320" / L"experts.bin";
+    const fs::path def_eng = work / L"engram_mxfp8.bin";
+    write_text(def_mir, "EXPERTS");
+    write_text(def_eng, "ENGRAM");
+
+    const fs::path bad_h_prof = work / L"data" / L"expert-profile-ud-iq4-xs-learned.bin";
+    write_dummy_expert_profile(bad_h_prof, 48u, 512u);
+    const fs::path good_ds4_init = p320 / L"expert-profile-init.bin";
+    write_dummy_expert_profile(good_ds4_init, 40u, 320u);
+
+    // 1. Simulate H -> X switch with leftover H/Q4/M5 flags in raw_json & struct fields.
+    const std::string dirty_h_json = R"({
+  "exe": "bin/architec-ds4.exe",
+  "cwd": ".",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "model_name": "architec-x-deepseek41",
+  "protocol": "deepseek41",
+  "conversation_save": "data/conv.bin",
+  "args": [
+    "--pack", "data/packs/ud-iq4-xs",
+    "--native", "data/native.gguf",
+    "--ple-gguf", "data/ple.gguf",
+    "--kv", "int8",
+    "--mtp", "blk.40",
+    "--spec-min-p", "0.05",
+    "--conversation-cache-mib", "1024",
+    "--prompt-cache-tail", "128",
+    "--l2-gb", "42.5"
+  ]
+})";
+    LauncherConfig cfg;
+    std::string err;
+    CHECK(load_config_from_json_string(dirty_h_json, cfg, &err));
+    cfg.pack_dir = wide_to_utf8(p320.wstring());
+    cfg.native_gguf = wide_to_utf8((work / L"leftover_native.gguf").wstring());
+    cfg.ple_gguf = wide_to_utf8((work / L"leftover_ple.gguf").wstring());
+    cfg.expert_profile = wide_to_utf8(bad_h_prof.wstring());
+    cfg.conversation_save = "data/conv.bin";
+    cfg.mtp_spec = "blk.40";
+    cfg.mirror_experts.clear();
+    cfg.engram_gguf.clear();
+
+    // save_launcher_config must strip all non-DS4 flags, conversation_save, and mismatched (48, 512) expert profile.
+    const fs::path saved = work / L"saved-ds4.json";
+    CHECK(save_config_file(saved, cfg, &err));
+    LauncherConfig rt;
+    CHECK(load_config_file(saved, rt, &err));
+    const JsonValue* rt_args = rt.raw_json.find("args");
+    CHECK(rt_args && rt_args->is_array());
+    if (rt_args) {
+        CHECK(get_arg_flag(*rt_args, "--pack-dir") == wide_to_utf8(p320.wstring()));
+        CHECK(get_arg_flag(*rt_args, "--pack").empty());
+        CHECK(get_arg_flag(*rt_args, "--native").empty());
+        CHECK(get_arg_flag(*rt_args, "--ple-gguf").empty());
+        CHECK(get_arg_flag(*rt_args, "--kv").empty());
+        CHECK(get_arg_flag(*rt_args, "--mtp").empty());
+        CHECK(get_arg_flag(*rt_args, "--spec-min-p").empty());
+        CHECK(get_arg_flag(*rt_args, "--conversation-cache-mib").empty());
+        CHECK(get_arg_flag(*rt_args, "--prompt-cache-tail").empty());
+        CHECK(get_arg_flag(*rt_args, "--expert-profile").empty());
+        CHECK(get_arg_flag(*rt_args, "--l2-gb") == "42.5");
+    }
+    CHECK(rt.raw_json.find("conversation_save") == nullptr);
+
+    // 2. build_cvec_calibrate_argv after H -> X switch with missing mirror/engram and leftover native/ple/H-profile.
+    CvecCalibParams cp;
+    cp.python_exe = L"python.exe";
+    cp.script_path = work / L"tools" / L"calibrate_cvec.py";
+    cp.engine_exe = work / L"bin" / L"architec-ds4.exe";
+    cp.root_dir = work;
+    cp.cfg = cfg;
+    cp.preset = "ja_natural";
+    cp.output_gguf = work / L"models" / L"control_vectors" / L"ds4-ja_natural.gguf";
+    cp.ds4_defaults.pack_p320 = p320;
+    cp.ds4_defaults.mirror_p320 = def_mir;
+    cp.ds4_defaults.engram_mxfp8 = def_eng;
+
+    const auto argv = build_cvec_calibrate_argv(cp);
+    std::wstring joined;
+    for (const auto& a : argv) joined += a + L" ";
+    CHECK(joined.find(L"--model-family ds4 ") != std::wstring::npos);
+    CHECK(joined.find(L"--native") == std::wstring::npos);
+    CHECK(joined.find(L"--ple-gguf") == std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--mirror-experts ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=" + def_mir.wstring() + L" ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--engram-gguf ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=" + def_eng.wstring() + L" ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--l2-gb ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=12.0 ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--engram-lru-mb ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=256 ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--no-l1-dynamic-promote ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--no-dspark ") != std::wstring::npos);
+    // Bad (48, 512) H profile rejected; fallback to valid (40, 320) pack_dir/expert-profile-init.bin
+    CHECK(joined.find(bad_h_prof.wstring()) == std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=--expert-profile ") != std::wstring::npos);
+    CHECK(joined.find(L"--extra-arg=" + good_ds4_init.wstring() + L" ") != std::wstring::npos);
+
+    // 3. Explicit extra_engine_args override prevents duplicate --l2-gb / --engram-lru-mb injection.
+    cp.extra_engine_args = {"--l2-gb", "16.0", "--engram-lru-mb", "512"};
+    const auto argv_ov = build_cvec_calibrate_argv(cp);
+    std::wstring joined_ov;
+    for (const auto& a : argv_ov) joined_ov += a + L" ";
+    CHECK(joined_ov.find(L"--extra-arg=12.0 ") == std::wstring::npos);
+    CHECK(joined_ov.find(L"--extra-arg=16.0 ") != std::wstring::npos);
+    CHECK(joined_ov.find(L"--extra-arg=256 ") == std::wstring::npos);
+    CHECK(joined_ov.find(L"--extra-arg=512 ") != std::wstring::npos);
 }
 
 }  // namespace
@@ -827,6 +960,7 @@ int main() {
     test_v1130_speed_modes_temp_and_reasoning(tmp);
     test_v1130_hw_diagnosis_and_ds4_guide(tmp);
     test_v1130_ds4_5120d_cvec_validation_and_calib_argv(tmp);
+    test_xt9_ds4_cvec_isolation_and_asset_autofill(tmp);
     std::error_code ec;
     fs::remove_all(tmp, ec);
     std::printf("[archi_ds4_launcher_test] PASS=%d FAIL=%d\n", g_pass, g_fail);

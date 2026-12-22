@@ -59,17 +59,31 @@ MODEL_CALIB_PROFILES = {
         "basis_mode": "per-block-v4",
         "apply_target": "branch_writes",
     },
+    "ds4": {
+        "family": "ds4-5120d",
+        "dim": 5120,
+        "d_model": 5120,
+        "n_layers": 40,
+        "default_layers": (8, 33),
+        "protocol": "deepseek41",
+        "dual_mode": True,
+        "target_rank": 2,
+        "basis_mode": "per-layer",
+        "apply_target": "block_end",
+        "tap_rollout": 0,
+    },
 }
 
 
 def get_model_calib_profile(name: str) -> dict:
-    """Copy of a MODEL_CALIB_PROFILES entry (e.g. 'm5'); ValueError for unknown names."""
+    """Copy of a MODEL_CALIB_PROFILES entry (e.g. 'm5', 'ds4'); ValueError for unknown names."""
     key = (name or "").strip().lower()
     if key not in MODEL_CALIB_PROFILES:
         raise ValueError("unknown model calibration profile %r (expected one of %s)"
                          % (name, ", ".join(sorted(MODEL_CALIB_PROFILES))))
     prof = dict(MODEL_CALIB_PROFILES[key])
-    prof["reasoning_effort"] = dict(prof["reasoning_effort"])
+    if "reasoning_effort" in prof and isinstance(prof["reasoning_effort"], dict):
+        prof["reasoning_effort"] = dict(prof["reasoning_effort"])
     return prof
 
 # --------------------------------------------------------------------------------------------------------------
