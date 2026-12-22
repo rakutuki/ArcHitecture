@@ -28,6 +28,8 @@
 #include "ds4/kernels/cpu/ds4_iq1s_cpu.hpp"
 #include "ds4/oracle/ds4_gold_format.hpp"
 #include "ds4/oracle/ds4_math_core.hpp"
+#include "ds4/memory/ds4_tree_spec.hpp"
+#include "ds4/memory/l1_hysteresis_policy.hpp"
 #include "kernels/cpu/gguf_cpu_traits_b70.hpp"
 
 using namespace archi_own::ds4_fp4;
@@ -838,6 +840,77 @@ void test7_mixed_cpu_pcie_split() {
     CHECK(std::fabs(ds4_swiglu_asym(-20.0f, 2.0f, 10.0f) - (-20.0f / (1.0f + std::exp(20.0f))) * 2.0f) < 1e-12f);
 }
 
+void test8_xt9c_tree_gear_controller_and_l1_policy() {
+    using namespace archi_own::ds4_tree;
+    using namespace archi_own::ds4_l1_policy;
+
+    CHECK(parse_tree_gear_policy("dynamic") == Ds4TreeGearPolicy::Dynamic);
+    CHECK(parse_tree_gear_policy("legacy") == Ds4TreeGearPolicy::Legacy);
+    CHECK(std::string(tree_gear_policy_name(Ds4TreeGearPolicy::Dynamic)) == "dynamic");
+    CHECK(std::string(tree_gear_policy_name(Ds4TreeGearPolicy::Legacy)) == "legacy");
+
+    // 1. High-acceptance code regime (full-draft accept) promotes Gear 2 -> Gear 3 after 2 consecutive +6% rounds.
+    Ds4TreeGearController ctrl(7u);
+    CHECK(ctrl.current_gear() == 2u);
+    CHECK(ctrl.max_gear() == 3u);
+    // Moderate acceptance (2/5) must NOT over-promote into Gear 3.
+    for (int r = 0; r < 3; ++r) {
+        const auto d = ctrl.decide();
+        ctrl.observe_round(d.gear, d.max_draft, 2u, 200.0);
+    }
+    CHECK(ctrl.current_gear() == 2u);
+    // High acceptance (5/5 -> 7/7) promotes Gear 2 -> Gear 3 cleanly.
+    for (int r = 0; r < 6; ++r) {
+        const auto d = ctrl.decide();
+        CHECK(!d.bypass_dspark);
+        const uint32_t drafted = d.max_draft;
+        const uint32_t acc = drafted;
+        const double ms = (d.gear == 3u) ? 215.0 : 190.0;
+        ctrl.observe_round(d.gear, drafted, acc, ms);
+    }
+    CHECK(ctrl.current_gear() == 3u);
+    CHECK(!ctrl.is_demoted());
+
+    // 2. Two consecutive 0-accept rounds trigger immediate demotion (Gear 3 -> Gear 2 -> Gear 1 -> Gear 0).
+    ctrl.observe_round(3u, 7u, 0u, 270.0);
+    CHECK(ctrl.current_gear() == 3u);
+    ctrl.observe_round(3u, 7u, 0u, 270.0);
+    CHECK(ctrl.current_gear() == 2u);
+    CHECK(ctrl.is_demoted());
+
+    ctrl.observe_round(2u, 5u, 0u, 220.0);
+    ctrl.observe_round(2u, 5u, 0u, 220.0);
+    CHECK(ctrl.current_gear() == 1u);
+
+    ctrl.observe_round(1u, 3u, 0u, 175.0);
+    ctrl.observe_round(1u, 3u, 0u, 175.0);
+    CHECK(ctrl.current_gear() == 0u);
+
+    // 3. Gear 0 bypass skips DSpark for 8 rounds, then probes Gear 1 on round 9 and recovers on high accept.
+    for (int r = 0; r < 8; ++r) {
+        const auto d = ctrl.decide();
+        CHECK(d.gear == 0u);
+        CHECK(d.bypass_dspark);
+        CHECK(d.max_draft == 0u);
+        ctrl.observe_round(0u, 0u, 0u, 120.0);
+    }
+    const auto d_probe = ctrl.decide();
+    CHECK(d_probe.gear == 1u);
+    CHECK(!d_probe.bypass_dspark);
+    ctrl.observe_round(1u, 3u, 3u, 165.0);
+    CHECK(ctrl.current_gear() == 1u);
+
+    // 4. L1 accepted-path filtering & demoted hysteresis helpers (output-invariant).
+    const uint32_t acc_path[3] = {0u, 2u, 4u};
+    CHECK(is_token_on_accepted_path(0u, acc_path, 3u));
+    CHECK(!is_token_on_accepted_path(1u, acc_path, 3u));
+    CHECK(is_token_on_accepted_path(2u, acc_path, 3u));
+    CHECK(!is_token_on_accepted_path(3u, acc_path, 3u));
+    CHECK(is_token_on_accepted_path(4u, acc_path, 3u));
+    CHECK(effective_promote_hits(2u, false) == 2u);
+    CHECK(effective_promote_hits(2u, true) == 3u);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -852,6 +925,7 @@ int main(int argc, char** argv) {
     test5_indexer_pin_and_group_lora();
     test6_shrunk_model_and_gold_roundtrip(dump_dir);
     test7_mixed_cpu_pcie_split();
-    std::puts("archi_ds4_math_test: ALL 7 TEST GROUPS PASSED");
+    test8_xt9c_tree_gear_controller_and_l1_policy();
+    std::puts("archi_ds4_math_test: ALL 8 TEST GROUPS PASSED");
     return 0;
 }

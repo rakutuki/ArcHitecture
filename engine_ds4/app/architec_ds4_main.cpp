@@ -2184,6 +2184,9 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"dspark_p_min_decay\": " << br.dspark_p_min_decay << ",\n"
       << "  \"dspark_draft_temp_scale\": " << br.dspark_draft_temp_scale << ",\n"
       << "  \"dspark_tree_mode\": \"" << br.dspark_tree_mode << "\",\n"
+      << "  \"dspark_tree_gear_policy\": \"" << br.dspark_tree_gear_policy << "\",\n"
+      << "  \"tree_gear_rounds\": [" << br.tree_gear_rounds[0] << ", " << br.tree_gear_rounds[1]
+      << ", " << br.tree_gear_rounds[2] << ", " << br.tree_gear_rounds[3] << "],\n"
       << "  \"tree_t0_rounds\": " << br.tree_t0_rounds << ",\n"
       << "  \"tree_t1_rounds\": " << br.tree_t1_rounds << ",\n"
       << "  \"tree_t2_rounds\": " << br.tree_t2_rounds << ",\n"
@@ -2861,6 +2864,7 @@ int main(int argc, char** argv) {
         else if (a == "--dspark-p-min-decay") cfg.dspark_p_min_decay = (float) std::atof(need("--dspark-p-min-decay").c_str());
         else if (a == "--dspark-draft-temp-scale") cfg.dspark_draft_temp_scale = (float) std::atof(need("--dspark-draft-temp-scale").c_str());
         else if (a == "--dspark-tree-mode") cfg.dspark_tree_mode = archi_own::ds4_tree::parse_tree_mode(need("--dspark-tree-mode"));
+        else if (a == "--dspark-tree-gear-policy") cfg.dspark_tree_gear_policy = archi_own::ds4_tree::parse_tree_gear_policy(need("--dspark-tree-gear-policy"));
         else if (a == "--dspark-tree-conf-hi") cfg.dspark_tree_thr.conf_linear_hi = (float) std::atof(need("--dspark-tree-conf-hi").c_str());
         else if (a == "--dspark-tree-conf-d1") cfg.dspark_tree_thr.conf_depth1_hi = (float) std::atof(need("--dspark-tree-conf-d1").c_str());
         else if (a == "--dspark-tree-conf-lo") cfg.dspark_tree_thr.conf_branch_lo = (float) std::atof(need("--dspark-tree-conf-lo").c_str());

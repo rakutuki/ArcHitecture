@@ -374,6 +374,7 @@ struct Ds4EngineConfig {
     float dspark_draft_temp_scale = 1.0f; // Phase XT-7A: draft proposal temp multiplier for T>0 lossless rejection sampling
     // Phase XT-7B: Adaptive Hybrid Chain/Tree Speculative Decoding (W <= 6, 100% lossless, 0 B extra VRAM)
     archi_own::ds4_tree::Ds4TreeMode dspark_tree_mode = archi_own::ds4_tree::Ds4TreeMode::Auto;
+    archi_own::ds4_tree::Ds4TreeGearPolicy dspark_tree_gear_policy = archi_own::ds4_tree::Ds4TreeGearPolicy::Dynamic;
     archi_own::ds4_tree::Ds4TreeThresholds dspark_tree_thr{};
     int cpu_threads = 0;              // 0 = auto (hardware_concurrency / 2, capped at 16)
     bool cpu_single_ccd = false;      // Phase XT-8A: pin L2 CPU pool to single CCD (<= 8 physical cores on 9950X3D)
@@ -456,6 +457,8 @@ struct Ds4BenchDecodeResult {
     float dspark_p_min_decay = 1.0f;
     float dspark_draft_temp_scale = 1.0f;
     std::string dspark_tree_mode = "auto";
+    std::string dspark_tree_gear_policy = "dynamic";
+    std::array<uint64_t, 4> tree_gear_rounds = {0, 0, 0, 0};
     uint64_t tree_t0_rounds = 0;
     uint64_t tree_t1_rounds = 0;
     uint64_t tree_t2_rounds = 0;
@@ -997,6 +1000,10 @@ public:
 
     void set_dspark_tree_mode(archi_own::ds4_tree::Ds4TreeMode mode) noexcept {
         cfg_.dspark_tree_mode = mode;
+    }
+
+    void set_dspark_tree_gear_policy(archi_own::ds4_tree::Ds4TreeGearPolicy policy) noexcept {
+        cfg_.dspark_tree_gear_policy = policy;
     }
 
     void set_dspark_tree_thresholds(const archi_own::ds4_tree::Ds4TreeThresholds& thr) noexcept {
@@ -1718,20 +1725,32 @@ public:
             const bool greedy_mode = sampler.is_greedy();
             const bool fast_greedy_tree = greedy_mode && !sampler.has_active_modifiers();
 
+            const uint32_t dyn_gear_cap = (cfg_.dspark_draft_max >= 4u) ? 7u : cfg_.dspark_draft_max;
+            archi_own::ds4_tree::Ds4TreeGearController gear_ctrl(dyn_gear_cap);
             while ((uint32_t) out.generated < eff_max_new) {
                 if (stop_flag.load(std::memory_order_acquire)) {
                     out.finish = "stop";
                     break;
                 }
+                const auto t_round0 = std::chrono::steady_clock::now();
                 const uint32_t rem = eff_max_new - (uint32_t) out.generated;
                 const int32_t pos0_cur = cur_seq_pos_;
-                const uint32_t n_draft_req = (rem > 1u)
-                                                 ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
-                                                 : 0u;
                 const bool ctx_ok_for_tree = ((uint32_t) pos0_cur + 8u <= cfg_.max_ctx);
-                const auto eff_tree_mode = ctx_ok_for_tree
-                                               ? cfg_.dspark_tree_mode
-                                               : archi_own::ds4_tree::Ds4TreeMode::Off;
+                const bool use_dyn_gear = ctx_ok_for_tree &&
+                    (cfg_.dspark_tree_mode == archi_own::ds4_tree::Ds4TreeMode::Auto) &&
+                    (cfg_.dspark_tree_gear_policy == archi_own::ds4_tree::Ds4TreeGearPolicy::Dynamic);
+                archi_own::ds4_tree::Ds4TreeGearDecision gear_dec{};
+                uint32_t n_draft_req = (rem > 1u)
+                                           ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
+                                           : 0u;
+                auto eff_tree_mode = ctx_ok_for_tree
+                                         ? cfg_.dspark_tree_mode
+                                         : archi_own::ds4_tree::Ds4TreeMode::Off;
+                if (use_dyn_gear && rem > 1u) {
+                    gear_dec = gear_ctrl.decide();
+                    n_draft_req = gear_dec.bypass_dspark ? 0u : (std::min)(gear_dec.max_draft, rem - 1u);
+                    eff_tree_mode = gear_dec.mode;
+                }
 
                 archi_own::ds4_dspark::DsparkSyclDrafter::DsparkTreeDraftResult tree_res{};
                 tree_res.W = 1u;
@@ -1857,8 +1876,10 @@ public:
                 for (uint32_t j = 0u; j < W; ++j) eval_local[j] = (int32_t) j;
 
                 const auto tv0 = std::chrono::steady_clock::now();
+                begin_speculative_verify_l1_tracking(use_dyn_gear && W > 1u, W, use_dyn_gear && gear_dec.demoted_l1_guard);
                 if (!forward_chunk(tree_res.win_toks, nullptr, W, pos0_cur, false, 0, eval_local, win_logits,
                                    nullptr, err, nullptr, &tree_res.meta)) {
+                    end_speculative_verify_l1_tracking();
                     return false;
                 }
                 out.dspark_verify_ms += std::chrono::duration<double, std::milli>(
@@ -1964,6 +1985,12 @@ public:
                 out.dspark_inject_ms += std::chrono::duration<double, std::milli>(
                                             std::chrono::steady_clock::now() - ti0)
                                             .count();
+                if (use_dyn_gear) {
+                    const double round_ms = std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - t_round0)
+                                                .count();
+                    gear_ctrl.observe_round(gear_dec.gear, m, n_accept, round_ms);
+                }
                 anchor_tok = bonus_tok;
             }
         }
@@ -2427,6 +2454,7 @@ public:
         out.dspark_p_min_decay = active_dspark ? cfg_.dspark_p_min_decay : 1.0f;
         out.dspark_draft_temp_scale = active_dspark ? cfg_.dspark_draft_temp_scale : 1.0f;
         out.dspark_tree_mode = archi_own::ds4_tree::tree_mode_name(cfg_.dspark_tree_mode);
+        out.dspark_tree_gear_policy = archi_own::ds4_tree::tree_gear_policy_name(cfg_.dspark_tree_gear_policy);
         out.dspark_vram_gib = (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
         out.l1_vram_gib = (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0);
         out.l2_ram_gib = (double) arena_.stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -2519,15 +2547,26 @@ public:
             std::vector<int32_t> eval_local;
             std::vector<float> win_logits;
 
+            const uint32_t dyn_gear_cap = (cfg_.dspark_draft_max >= 4u) ? 7u : cfg_.dspark_draft_max;
+            archi_own::ds4_tree::Ds4TreeGearController gear_ctrl(dyn_gear_cap);
             while (out.generated_tokens.size() < decode_steps) {
+                const auto t_round0 = std::chrono::steady_clock::now();
                 const uint32_t rem = decode_steps - (uint32_t) out.generated_tokens.size();
                 const int32_t pos0 = cur_seq_pos_;
-                const uint32_t n_draft_req = (rem > 1u)
-                                                 ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
-                                                 : 0u;
-                const auto eff_tree_mode = ((uint32_t) pos0 + 8u <= cfg_.max_ctx)
-                                               ? cfg_.dspark_tree_mode
-                                               : archi_own::ds4_tree::Ds4TreeMode::Off;
+                const bool ctx_ok = ((uint32_t) pos0 + 8u <= cfg_.max_ctx);
+                const bool use_dyn_gear = ctx_ok &&
+                    (cfg_.dspark_tree_mode == archi_own::ds4_tree::Ds4TreeMode::Auto) &&
+                    (cfg_.dspark_tree_gear_policy == archi_own::ds4_tree::Ds4TreeGearPolicy::Dynamic);
+                archi_own::ds4_tree::Ds4TreeGearDecision gear_dec{};
+                uint32_t n_draft_req = (rem > 1u)
+                                           ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
+                                           : 0u;
+                auto eff_tree_mode = ctx_ok ? cfg_.dspark_tree_mode : archi_own::ds4_tree::Ds4TreeMode::Off;
+                if (use_dyn_gear && rem > 1u) {
+                    gear_dec = gear_ctrl.decide();
+                    n_draft_req = gear_dec.bypass_dspark ? 0u : (std::min)(gear_dec.max_draft, rem - 1u);
+                    eff_tree_mode = gear_dec.mode;
+                }
                 archi_own::ds4_dspark::DsparkSyclDrafter::DsparkTreeDraftResult tree_res{};
                 tree_res.W = 1u;
                 tree_res.win_toks[0] = anchor_tok;
@@ -2553,9 +2592,11 @@ public:
                 eval_local.resize(W);
                 for (uint32_t j = 0u; j < W; ++j) eval_local[j] = (int32_t) j;
 
+                begin_speculative_verify_l1_tracking(use_dyn_gear && W > 1u, W, use_dyn_gear && gear_dec.demoted_l1_guard);
                 const auto tv0 = std::chrono::steady_clock::now();
                 if (!forward_chunk(tree_res.win_toks, nullptr, W, pos0, false, 0, eval_local, win_logits,
                                    nullptr, err, nullptr, &tree_res.meta)) {
+                    end_speculative_verify_l1_tracking();
                     SyclDs4Ops::progress().busy.store(false);
                     eviction_guard_->request_end();
                     return false;
@@ -2616,9 +2657,16 @@ public:
                 if (tree_res.topology == archi_own::ds4_tree::Ds4TreeTopology::T1_RootBranch) ++out.tree_t1_rounds;
                 else if (tree_res.topology == archi_own::ds4_tree::Ds4TreeTopology::T2_Depth1Branch) ++out.tree_t2_rounds;
                 else ++out.tree_t0_rounds;
+                if (use_dyn_gear) {
+                    const double round_ms = std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - t_round0)
+                                                .count();
+                    gear_ctrl.observe_round(gear_dec.gear, m, n_accept, round_ms);
+                }
                 anchor_tok = bonus_tok;
                 maybe_take_128_snap();
             }
+            for (uint8_t gi = 0u; gi < 4u; ++gi) out.tree_gear_rounds[gi] = gear_ctrl.gear_rounds(gi);
         }
         q_->wait();
         const auto t_d1 = std::chrono::steady_clock::now();
@@ -2788,6 +2836,7 @@ public:
         out.dspark_p_min_decay = active_dspark ? cfg_.dspark_p_min_decay : 1.0f;
         out.dspark_draft_temp_scale = active_dspark ? cfg_.dspark_draft_temp_scale : 1.0f;
         out.dspark_tree_mode = archi_own::ds4_tree::tree_mode_name(cfg_.dspark_tree_mode);
+        out.dspark_tree_gear_policy = archi_own::ds4_tree::tree_gear_policy_name(cfg_.dspark_tree_gear_policy);
         out.dspark_vram_gib = (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0);
         out.l1_vram_gib = (double) l1_vram_bytes_ / (1024.0 * 1024.0 * 1024.0);
         out.l2_ram_gib = (double) arena_.stats().l2_committed_bytes / (1024.0 * 1024.0 * 1024.0);
@@ -2827,15 +2876,26 @@ public:
             int32_t anchor_tok = next_tok;
             std::vector<int32_t> eval_local;
             std::vector<float> win_logits;
+            const uint32_t dyn_gear_cap = (cfg_.dspark_draft_max >= 4u) ? 7u : cfg_.dspark_draft_max;
+            archi_own::ds4_tree::Ds4TreeGearController gear_ctrl(dyn_gear_cap);
             while (out.generated_tokens.size() < decode_steps) {
+                const auto t_round0 = std::chrono::steady_clock::now();
                 const uint32_t rem = decode_steps - (uint32_t) out.generated_tokens.size();
                 const int32_t pos0 = cur_seq_pos_;
-                const uint32_t n_draft_req = (rem > 1u)
-                                                 ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
-                                                 : 0u;
-                const auto eff_tree_mode = ((uint32_t) pos0 + 8u <= cfg_.max_ctx)
-                                               ? cfg_.dspark_tree_mode
-                                               : archi_own::ds4_tree::Ds4TreeMode::Off;
+                const bool ctx_ok = ((uint32_t) pos0 + 8u <= cfg_.max_ctx);
+                const bool use_dyn_gear = ctx_ok &&
+                    (cfg_.dspark_tree_mode == archi_own::ds4_tree::Ds4TreeMode::Auto) &&
+                    (cfg_.dspark_tree_gear_policy == archi_own::ds4_tree::Ds4TreeGearPolicy::Dynamic);
+                archi_own::ds4_tree::Ds4TreeGearDecision gear_dec{};
+                uint32_t n_draft_req = (rem > 1u)
+                                           ? (std::min)({cfg_.dspark_draft_max, dspark_.hparams().block_size, rem - 1u})
+                                           : 0u;
+                auto eff_tree_mode = ctx_ok ? cfg_.dspark_tree_mode : archi_own::ds4_tree::Ds4TreeMode::Off;
+                if (use_dyn_gear && rem > 1u) {
+                    gear_dec = gear_ctrl.decide();
+                    n_draft_req = gear_dec.bypass_dspark ? 0u : (std::min)(gear_dec.max_draft, rem - 1u);
+                    eff_tree_mode = gear_dec.mode;
+                }
                 archi_own::ds4_dspark::DsparkSyclDrafter::DsparkTreeDraftResult tree_res{};
                 tree_res.W = 1u;
                 tree_res.win_toks[0] = anchor_tok;
@@ -2857,9 +2917,11 @@ public:
                 const uint32_t m = (W > 0u) ? (W - 1u) : 0u;
                 eval_local.resize(W);
                 for (uint32_t j = 0u; j < W; ++j) eval_local[j] = (int32_t) j;
+                begin_speculative_verify_l1_tracking(use_dyn_gear && W > 1u, W, use_dyn_gear && gear_dec.demoted_l1_guard);
                 const auto tv0 = std::chrono::steady_clock::now();
                 if (!forward_chunk(tree_res.win_toks, nullptr, W, pos0, false, 0, eval_local, win_logits,
                                    nullptr, err, nullptr, &tree_res.meta)) {
+                    end_speculative_verify_l1_tracking();
                     SyclDs4Ops::progress().busy.store(false);
                     eviction_guard_->request_end();
                     return false;
@@ -2910,8 +2972,15 @@ public:
                 if (tree_res.topology == archi_own::ds4_tree::Ds4TreeTopology::T1_RootBranch) ++out.tree_t1_rounds;
                 else if (tree_res.topology == archi_own::ds4_tree::Ds4TreeTopology::T2_Depth1Branch) ++out.tree_t2_rounds;
                 else ++out.tree_t0_rounds;
+                if (use_dyn_gear) {
+                    const double round_ms = std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - t_round0)
+                                                .count();
+                    gear_ctrl.observe_round(gear_dec.gear, m, n_accept, round_ms);
+                }
                 anchor_tok = bonus_tok;
             }
+            for (uint8_t gi = 0u; gi < 4u; ++gi) out.tree_gear_rounds[gi] = gear_ctrl.gear_rounds(gi);
         }
         q_->wait();
         const double d_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
@@ -3954,6 +4023,7 @@ private:
     ///   4. All 4 `kv_caches_[slot]` (`ratio == 1` L20 & `ratio == 2` L02/L08/L14 + odd-token staging)
     void commit_verified_prefix_tree(int32_t pos0, const uint32_t* path, uint32_t n_keep,
                                      const archi_own::ds4_tree::Ds4TreeMeta& tree) {
+        commit_speculative_verify_l1_hits(path, n_keep);
         bool identity = (tree.is_tree == 0u);
         if (identity) {
             for (uint32_t d = 0u; d < n_keep; ++d) {
@@ -4682,14 +4752,15 @@ private:
                 // Phase XT-8A v2: Bounded cache (max 2 slots/layer = tc 5 & 6, steady-state global KV only, <= 64 graphs total)
                 // to keep Level Zero command-graph VRAM overhead <= ~90 MiB and VRAM free >= 1,350 MiB!
                 const bool steady_global_ok = (ratio <= 0 || cfg_.disable_global_kv || kv_slot < 0) || use_global_now;
-                if (steady_global_ok && (cur_tc == 5u || cur_tc == 6u)) {
-                    const uint32_t slot_idx = (cur_tc == 6u) ? 1u : 0u;
+                if (steady_global_ok && (cur_tc >= 4u && cur_tc <= 8u)) {
+                    const uint32_t slot_idx = (cur_tc >= 6u) ? 1u : 0u;
                     auto& entry = full_trunk_graphs_[L][slot_idx];
                     const bool pref_now = attn_norm_prefused;
                     const Csa2SourceKvCache* gkv_now = use_global_now ? &kv_caches_[(size_t) kv_slot] : nullptr;
                     const bool can_use_slot = !entry.graph.has_value() ||
-                                              (entry.prefused == pref_now && entry.use_global == use_global_now);
+                                              (entry.tc == cur_tc && entry.prefused == pref_now && entry.use_global == use_global_now);
                     if (can_use_slot) {
+                        entry.tc = cur_tc;
                         if (run_or_record_trunk_graph(entry, pref_now, use_global_now, [&]() -> bool {
                                 return enqueue_pre_trunk_graph(pref_now) &&
                                        enqueue_post_trunk_graph(use_global_now, gkv_now);
@@ -5539,10 +5610,15 @@ private:
                 tok_k_cnt.n[t] = (uint8_t) cnt;
             }
 
+            const bool record_accepted_only = defer_l1_hit_count_ && cfg_.enable_l1_dynamic_promote && (tc <= 8u) &&
+                                              (pending_verify_rids_.size() >= (size_t) hp_.n_layers * 8u * 8u);
             for (uint32_t t = 0; t < tc; ++t) {
                 for (uint32_t k = 0; k < hp_.expert_used; ++k) {
                     const int32_t e = h_rids[(size_t) t * hp_.expert_used + k];
                     const float w = h_rwts[(size_t) t * hp_.expert_used + k];
+                    if (record_accepted_only && k < 8u) {
+                        pending_verify_rids_[((size_t) L * 8u + (size_t) t) * 8u + (size_t) k] = e;
+                    }
                     if (e < 0 || (uint32_t) e >= n_exp_cap) continue;
                     int16_t bkt = exp_bucket[e];
                     if (bkt < 0) {
@@ -5556,7 +5632,7 @@ private:
                             g.e = e;
                             g.l1_ptr = l1p;
                             l1_groups.push_back(g);
-                            if (cfg_.enable_l1_dynamic_promote && ge_idx < l1_slot_of_exp_.size()) {
+                            if (cfg_.enable_l1_dynamic_promote && !record_accepted_only && ge_idx < l1_slot_of_exp_.size()) {
                                 const int32_t sid = l1_slot_of_exp_[ge_idx];
                                 if (sid >= 0) {
                                     l1_slots_[(size_t) sid].last_round = l1_round_seq_;
@@ -5574,7 +5650,7 @@ private:
                                 SmallExpGroup g{};
                                 g.e = e;
                                 l2_gpu_groups.push_back(g);
-                                if (cfg_.enable_l1_dynamic_promote && ge_idx < exp_session_hits_.size()) {
+                                if (cfg_.enable_l1_dynamic_promote && !record_accepted_only && ge_idx < exp_session_hits_.size()) {
                                     ++exp_session_hits_[ge_idx];
                                 }
                             } else {
@@ -5592,7 +5668,7 @@ private:
                             SmallExpGroup g{};
                             g.e = e;
                             l3_groups.push_back(g);
-                            if (cfg_.enable_l1_dynamic_promote && cfg_.l1_promote_from_l3 &&
+                            if (cfg_.enable_l1_dynamic_promote && !record_accepted_only && cfg_.l1_promote_from_l3 &&
                                 ge_idx < exp_session_hits_.size()) {
                                 ++exp_session_hits_[ge_idx];
                             }
@@ -5740,12 +5816,14 @@ private:
                 layer_promote_budget = archi_own::ds4_l1_policy::compute_layer_promote_budget(
                     L, hp_.n_layers, l1_round_seq_, round_l1_promotions_,
                     cfg_.l1_max_promotes_per_round, cfg_.l1_max_promotes_per_layer);
+                const uint32_t eff_prom_hits = archi_own::ds4_l1_policy::effective_promote_hits(
+                    cfg_.l1_promote_hits, l1_gear_demoted_);
                 if (layer_promote_budget > 0u) {
                     std::vector<archi_own::ds4_l1_policy::PromoteCandidate> cands;
                     cands.reserve(l2_gpu_groups.size() + (cfg_.l1_promote_from_l3 ? l3_groups.size() : 0u));
                     for (const auto& g : l2_gpu_groups) {
                         const size_t ge = (size_t) L * meta_.n_expert + (size_t) g.e;
-                        if (ge < exp_session_hits_.size() && exp_session_hits_[ge] >= cfg_.l1_promote_hits &&
+                        if (ge < exp_session_hits_.size() && exp_session_hits_[ge] >= eff_prom_hits &&
                             ge < l1_dev_ptrs_.size() && l1_dev_ptrs_[ge] == nullptr) {
                             cands.push_back({g.e, exp_session_hits_[ge], false});
                         }
@@ -5753,7 +5831,7 @@ private:
                     if (cfg_.l1_promote_from_l3) {
                         for (const auto& g : l3_groups) {
                             const size_t ge = (size_t) L * meta_.n_expert + (size_t) g.e;
-                            if (ge < exp_session_hits_.size() && exp_session_hits_[ge] >= cfg_.l1_promote_hits &&
+                            if (ge < exp_session_hits_.size() && exp_session_hits_[ge] >= eff_prom_hits &&
                                 ge < l1_dev_ptrs_.size() && l1_dev_ptrs_[ge] == nullptr) {
                                 cands.push_back({g.e, exp_session_hits_[ge], true});
                             }
@@ -5780,7 +5858,9 @@ private:
                     }
                 }
                 const size_t ge = (size_t) L * meta_.n_expert + (size_t) eid;
-                if (ge >= exp_session_hits_.size() || exp_session_hits_[ge] < cfg_.l1_promote_hits) return nullptr;
+                const uint32_t eff_prom_hits_dma = archi_own::ds4_l1_policy::effective_promote_hits(
+                    cfg_.l1_promote_hits, l1_gear_demoted_);
+                if (ge >= exp_session_hits_.size() || exp_session_hits_[ge] < eff_prom_hits_dma) return nullptr;
                 if (ge >= l1_dev_ptrs_.size() || l1_dev_ptrs_[ge] != nullptr) return nullptr;
                 const int32_t vsid = pick_l1_victim_slot(L, exp_session_hits_[ge]);
                 if (vsid < 0) return nullptr;
@@ -7055,6 +7135,68 @@ private:
     std::vector<size_t> l1_class_hand_;
     std::vector<uint32_t> layer_size_class_;
     std::vector<uint32_t> exp_session_hits_;
+    bool defer_l1_hit_count_ = false;
+    bool l1_gear_demoted_ = false;
+    uint32_t pending_verify_tc_ = 0u;
+    std::vector<int32_t> pending_verify_rids_;
+    void begin_speculative_verify_l1_tracking(bool active, uint32_t tc, bool gear_demoted) {
+        l1_gear_demoted_ = gear_demoted;
+        if (!active || !cfg_.enable_l1_dynamic_promote || tc <= 1u || tc > 8u) {
+            defer_l1_hit_count_ = false;
+            pending_verify_tc_ = 0u;
+            return;
+        }
+        const size_t need = (size_t) hp_.n_layers * 8u * 8u;
+        if (pending_verify_rids_.size() < need) pending_verify_rids_.assign(need, -1);
+        else std::fill(pending_verify_rids_.begin(), pending_verify_rids_.end(), -1);
+        defer_l1_hit_count_ = true;
+        pending_verify_tc_ = tc;
+    }
+    void end_speculative_verify_l1_tracking() noexcept {
+        defer_l1_hit_count_ = false;
+        pending_verify_tc_ = 0u;
+    }
+    void commit_speculative_verify_l1_hits(const uint32_t* path, uint32_t n_keep) {
+        if (!defer_l1_hit_count_) return;
+        const uint32_t tc = pending_verify_tc_;
+        defer_l1_hit_count_ = false;
+        pending_verify_tc_ = 0u;
+        if (!cfg_.enable_l1_dynamic_promote || tc == 0u || n_keep == 0u || path == nullptr) return;
+        const uint32_t n_exp_cap = (uint32_t) meta_.n_expert;
+        const uint32_t k_lim = (hp_.expert_used < 8u) ? hp_.expert_used : 8u;
+        std::vector<uint8_t> seen(n_exp_cap, 0u);
+        for (uint32_t L = 0u; L < hp_.n_layers; ++L) {
+            std::fill(seen.begin(), seen.end(), 0u);
+            for (uint32_t d = 0u; d < n_keep; ++d) {
+                const uint32_t t = path[d];
+                if (t >= tc || t >= 8u) continue;
+                const size_t base = ((size_t) L * 8u + (size_t) t) * 8u;
+                for (uint32_t k = 0u; k < k_lim; ++k) {
+                    const int32_t e = pending_verify_rids_[base + k];
+                    if (e < 0 || (uint32_t) e >= n_exp_cap || seen[(size_t) e] != 0u) continue;
+                    seen[(size_t) e] = 1u;
+                    const size_t ge = (size_t) L * meta_.n_expert + (size_t) e;
+                    if (ge >= exp_session_hits_.size()) continue;
+                    const bool in_l1 = (ge < l1_dev_ptrs_.size() && l1_dev_ptrs_[ge] != nullptr);
+                    if (in_l1) {
+                        if (ge < l1_slot_of_exp_.size()) {
+                            const int32_t sid = l1_slot_of_exp_[ge];
+                            if (sid >= 0) {
+                                l1_slots_[(size_t) sid].last_round = l1_round_seq_;
+                                ++l1_slots_[(size_t) sid].session_hits;
+                            }
+                        }
+                        ++exp_session_hits_[ge];
+                    } else {
+                        const ExpertTier tier = arena_.locate_tier((int32_t) L, e);
+                        if (tier == ExpertTier::L2 || (tier == ExpertTier::L3 && cfg_.l1_promote_from_l3)) {
+                            ++exp_session_hits_[ge];
+                        }
+                    }
+                }
+            }
+        }
+    }
     uint64_t l1_round_seq_ = 0;
     uint32_t round_l1_promotions_ = 0;
     uint64_t l1_promotions_ = 0;
@@ -7167,6 +7309,7 @@ private:
         sycl::ext::oneapi::experimental::graph_state::executable>;
     struct TrunkGraphSlot {
         std::optional<ExecGraph> graph;
+        uint32_t tc = 0u;
         bool prefused = false;
         bool use_global = false;
     };

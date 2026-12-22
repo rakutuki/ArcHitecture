@@ -1124,8 +1124,9 @@ public:
         out.topology = Ds4TreeTopology::T0_Linear;
         if (!open_ || max_drafts == 0u) return true;
 
-        const uint32_t budget = (std::min)({max_drafts, hp_.block_size, kMaxVerifyWindow - 1u});
-        if (budget == 0u) return true;
+        const uint32_t max_budget = (std::min)(max_drafts, kMaxVerifyWindow - 1u);
+        const uint32_t budget = (std::min)(max_budget, hp_.block_size);
+        if (budget == 0u || hp_.block_size == 0u) return true;
 
         // If mode==Off or budget < 2, run the exact legacy single-D2H linear fast path.
         if (mode == Ds4TreeMode::Off || budget < 2u || !hp_.sample_from_anchor) {
@@ -1204,7 +1205,7 @@ public:
 
         int8_t parents[8] = {-1, 0, 1, 2, 3, 4, 5, 6};
         uint32_t W = 1u;
-        const uint32_t max_W = 1u + budget;
+        const uint32_t max_W = 1u + max_budget;
         auto push_node = [&](int8_t parent, int32_t tok, float conf) -> uint32_t {
             const uint32_t idx = W++;
             parents[idx] = parent;
@@ -1243,7 +1244,11 @@ public:
             const float e_n1 = conf0;
             const float e_n2 = e_b1_0;
             uint32_t n3 = 0u;
+            uint32_t n4 = 0u;
+            uint32_t n5 = 0u;
             float e_n3 = 0.0f;
+            float e_n4 = 0.0f;
+            float e_n5 = 0.0f;
             if (W < max_W && 1u < n_block && (force || e_n1 >= thr.p_extend_min)) {
                 const float c_a2 = eval_conf(1u, r0.id1);
                 if (force || (e_n1 * c_a2) >= thr.p_extend_min) {
@@ -1256,14 +1261,31 @@ public:
                 const float c_b2 = eval_conf(1u, r0.id2);
                 if (force || (e_n2 * c_b2) >= thr.p_extend_min) {
                     const Top2Out r1b = eval_top2(1u);
-                    (void) push_node((int8_t) n2, r1b.id1, c_b2);
+                    n4 = push_node((int8_t) n2, r1b.id1, c_b2);
+                    e_n4 = e_n2 * c_b2;
                 }
             }
             if (W < max_W && n3 > 0u && 2u < n_block && (force || e_n3 >= thr.p_extend_min)) {
                 const float c_a3 = eval_conf(2u, out.win_toks[n3]);
                 if (force || (e_n3 * c_a3) >= thr.p_extend_min) {
                     const Top2Out r2a = eval_top2(2u);
-                    (void) push_node((int8_t) n3, r2a.id1, c_a3);
+                    n5 = push_node((int8_t) n3, r2a.id1, c_a3);
+                    e_n5 = e_n3 * c_a3;
+                }
+            }
+            // Phase XT-9C Gear 3 (M=7..8): extend secondary & depth-3 leaves when unconditional gain clears ROI.
+            if (W < max_W && n4 > 0u && 2u < n_block && (force || e_n4 >= thr.p_extend_min)) {
+                const float c_b3 = eval_conf(2u, out.win_toks[n4]);
+                if (force || (e_n4 * c_b3) >= thr.p_extend_min) {
+                    const Top2Out r2b = eval_top2(2u);
+                    (void) push_node((int8_t) n4, r2b.id1, c_b3);
+                }
+            }
+            if (W < max_W && n5 > 0u && 3u < n_block && (force || e_n5 >= thr.p_extend_min)) {
+                const float c_a4 = eval_conf(3u, out.win_toks[n5]);
+                if (force || (e_n5 * c_a4) >= thr.p_extend_min) {
+                    const Top2Out r3a = eval_top2(3u);
+                    (void) push_node((int8_t) n5, r3a.id1, c_a4);
                 }
             }
             out.W = W;
@@ -1302,18 +1324,39 @@ public:
                 const uint32_t n3 = push_node((int8_t) n1, r1.id2, conf1);
                 const float e_n2 = e_n1 * conf1;
                 const float e_n3 = e_b2;
+                uint32_t n4 = 0u;
+                uint32_t n5 = 0u;
+                float e_n4 = 0.0f;
+                float e_n5 = 0.0f;
                 if (W < max_W && 2u < n_block && (force || e_n2 >= thr.p_extend_min)) {
                     const float c_a3 = eval_conf(2u, r1.id1);
                     if (force || (e_n2 * c_a3) >= thr.p_extend_min) {
                         const Top2Out r2a = eval_top2(2u);
-                        (void) push_node((int8_t) n2, r2a.id1, c_a3);
+                        n4 = push_node((int8_t) n2, r2a.id1, c_a3);
+                        e_n4 = e_n2 * c_a3;
                     }
                 }
                 if (W < max_W && 2u < n_block && (force || e_n3 >= thr.p_extend_min)) {
                     const float c_b3 = eval_conf(2u, r1.id2);
                     if (force || (e_n3 * c_b3) >= thr.p_extend_min) {
                         const Top2Out r2b = eval_top2(2u);
-                        (void) push_node((int8_t) n3, r2b.id1, c_b3);
+                        n5 = push_node((int8_t) n3, r2b.id1, c_b3);
+                        e_n5 = e_n3 * c_b3;
+                    }
+                }
+                // Phase XT-9C Gear 3 (M=7..8): extend depth-3 leaves on T2 branches when ROI holds.
+                if (W < max_W && n4 > 0u && 3u < n_block && (force || e_n4 >= thr.p_extend_min)) {
+                    const float c_a4 = eval_conf(3u, out.win_toks[n4]);
+                    if (force || (e_n4 * c_a4) >= thr.p_extend_min) {
+                        const Top2Out r3a = eval_top2(3u);
+                        (void) push_node((int8_t) n4, r3a.id1, c_a4);
+                    }
+                }
+                if (W < max_W && n5 > 0u && 3u < n_block && (force || e_n5 >= thr.p_extend_min)) {
+                    const float c_b4 = eval_conf(3u, out.win_toks[n5]);
+                    if (force || (e_n5 * c_b4) >= thr.p_extend_min) {
+                        const Top2Out r3b = eval_top2(3u);
+                        (void) push_node((int8_t) n5, r3b.id1, c_b4);
                     }
                 }
                 out.W = W;
@@ -1368,8 +1411,9 @@ public:
         out.topology = Ds4TreeTopology::T0_Linear;
         if (!open_ || max_drafts == 0u) return true;
 
-        const uint32_t budget = (std::min)({max_drafts, hp_.block_size, kMaxVerifyWindow - 1u});
-        if (budget == 0u) return true;
+        const uint32_t max_budget = (std::min)(max_drafts, kMaxVerifyWindow - 1u);
+        const uint32_t budget = (std::min)(max_budget, hp_.block_size);
+        if (budget == 0u || hp_.block_size == 0u) return true;
 
         const uint32_t n_block = budget;
         if (!run_dspark_backbone(anchor_tok, pos0, n_block, err)) return false;
@@ -1426,7 +1470,7 @@ public:
 
         int8_t parents[8] = {-1, 0, 1, 2, 3, 4, 5, 6};
         uint32_t W = 1u;
-        const uint32_t max_W = 1u + budget;
+        const uint32_t max_W = 1u + max_budget;
         auto push_node = [&](int8_t parent, int32_t tok, float conf) -> uint32_t {
             const uint32_t idx = W++;
             parents[idx] = parent;

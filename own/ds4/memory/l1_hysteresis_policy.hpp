@@ -122,4 +122,23 @@ inline std::vector<int32_t> select_top_candidates_for_layer(std::vector<PromoteC
     return selected;
 }
 
+/// Phase XT-9C: Effective promotion hit threshold when the speculative gear controller has demoted
+/// due to low acceptance / cold-expert thrashing. Raises the threshold by +1 while demoted so transient
+/// cold experts cannot displace stable hot L1 residents (100% output-invariant).
+inline uint32_t effective_promote_hits(uint32_t base_hits, bool gear_demoted) noexcept {
+    if (!gear_demoted) return base_hits;
+    return (base_hits < 0xFFFFFFFFu) ? (base_hits + 1u) : base_hits;
+}
+
+/// Phase XT-9C: Check whether speculative verify token index `tok_idx` lies on the committed accepted
+/// prefix path `accepted_path[0..n_keep-1]` so rejected speculative branches never pollute L1 hit counts.
+inline bool is_token_on_accepted_path(uint32_t tok_idx, const uint32_t* accepted_path,
+                                      uint32_t n_keep) noexcept {
+    if (accepted_path == nullptr || n_keep == 0u) return (tok_idx == 0u);
+    for (uint32_t d = 0u; d < n_keep; ++d) {
+        if (accepted_path[d] == tok_idx) return true;
+    }
+    return false;
+}
+
 }  // namespace archi_own::ds4_l1_policy

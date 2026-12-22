@@ -17,7 +17,7 @@
 namespace archi_own::ds4_tree {
 
 static constexpr uint32_t kMaxTreeNodes = 8u;
-static constexpr uint32_t kMaxVerifyWindow = 6u;
+static constexpr uint32_t kMaxVerifyWindow = 8u;
 
 /// Runtime speculative tree mode (CLI `--dspark-tree-mode`, `--serve SET_OPT tree_mode=...`).
 enum class Ds4TreeMode : uint8_t {
@@ -25,6 +25,21 @@ enum class Ds4TreeMode : uint8_t {
     Off = 1u,
     ForceTree = 2u,
 };
+
+/// Runtime multi-gear hysteresis policy (Phase XT-9C: CLI `--dspark-tree-gear-policy dynamic|legacy`).
+enum class Ds4TreeGearPolicy : uint8_t {
+    Dynamic = 0u,
+    Legacy = 1u,
+};
+
+inline Ds4TreeGearPolicy parse_tree_gear_policy(std::string_view s) noexcept {
+    if (s == "legacy" || s == "LEGACY" || s == "off" || s == "0") return Ds4TreeGearPolicy::Legacy;
+    return Ds4TreeGearPolicy::Dynamic;
+}
+
+inline const char* tree_gear_policy_name(Ds4TreeGearPolicy p) noexcept {
+    return (p == Ds4TreeGearPolicy::Legacy) ? "legacy" : "dynamic";
+}
 
 /// Selected topology for a speculative verify round (W <= 6).
 enum class Ds4TreeTopology : uint8_t {
@@ -317,9 +332,312 @@ inline bool check_in_place_compaction_invariant(const uint32_t* path, uint32_t n
 // Phase XT-8A: Device USM Indirect Control Blocks & Pinned USM Doorbell Slot (Pure C++20 POD)
 // =================================================================================================
 
-inline constexpr uint32_t kDs4MaxDoorbellTc   = 6u;
+inline constexpr uint32_t kDs4MaxDoorbellTc   = 8u;
 inline constexpr uint32_t kDs4MaxDoorbellTopK = 8u;
 inline constexpr uint32_t kDs4MaxDoorbellD    = 5120u;
+
+// =================================================================================================
+// Phase XT-9C: Wall-Clock Cycle-Ratio (`r_g = T_g / T_1`) Multi-Gear Hybrid Tree Hysteresis Controller
+// =================================================================================================
+
+/// Decision produced by `Ds4TreeGearController` for the upcoming speculative decode round.
+struct Ds4TreeGearDecision {
+    uint8_t     gear = 2u;                  // 0=Bypass(M=1), 1=ShortLinear(M=3..4), 2=MidAuto(M=5..6), 3=FullTree(M=7..8)
+    uint32_t    max_draft = 5u;             // Max draft tokens requested (window W <= 1 + max_draft)
+    Ds4TreeMode mode = Ds4TreeMode::Auto;   // Off for Gear 0/1, Auto for Gear 2/3
+    bool        bypass_dspark = false;      // True only on Gear 0 (skip DSpark draft completely, M=1 verify)
+    bool        demoted_l1_guard = false;   // True when operating in demoted state (tightens dynamic L1 promotion)
+};
+
+/// 4-Gear adaptive speculative tree controller incorporating 320-Expert MoE cold-expert wall-clock cost.
+/// Tracks per-gear wall-clock cycle time EMA `T_g` (`T_draft + T_verify + T_inject`) and emitted tokens EMA `E_g`,
+/// computes relative cycle cost ratio `r_g = T_g / T_1`, and applies asymmetric hysteresis:
+///   - Promote (`g -> g+1`): `E_cand / r_{g+1} > E_g / r_g * 1.06` for 2 consecutive rounds.
+///   - Demote  (`g -> g-1`): immediate on `E_g / r_g < E_{g-1} / r_{g-1} * 0.95` or 2 consecutive 0-accept rounds.
+///   - Gear 0 bypass: entered when Gear 1 sees sustained low acceptance (`alpha_ema < 0.18` for 4 rounds or 2 zero-accepts),
+///     with periodic Gear 1 probe every `probe_interval` rounds so predictable segments recover rapidly.
+class Ds4TreeGearController {
+public:
+    static constexpr uint8_t kNumGears = 4u;
+
+    struct Config {
+        float    ema_alpha = 0.25f;          // EMA smoothing factor for cycle_ms, emitted, and acceptance rate
+        float    enter_gain_ratio = 1.06f;   // +6% throughput gain required to promote
+        float    exit_loss_ratio = 0.95f;    // -5% throughput drop triggers immediate demotion
+        uint32_t promote_confirm = 2u;       // Consecutive qualifying rounds needed for promotion
+        uint32_t zero_accept_demote = 2u;    // Consecutive 0-accept rounds triggering immediate demotion
+        float    bypass_alpha_thr = 0.18f;   // Acceptance EMA threshold to drop Gear 1 -> Gear 0
+        uint32_t bypass_low_streak = 4u;     // Consecutive low-alpha rounds before Gear 0 bypass
+        uint32_t gear0_probe_interval = 8u;  // Probe Gear 1 every N bypass rounds
+        uint32_t max_draft_cap = 7u;         // Upper bound from runtime (e.g., min(cfg.dspark_draft_max, block_size))
+    };
+
+    explicit Ds4TreeGearController(uint32_t max_draft_cap = 7u) noexcept {
+        cfg_.max_draft_cap = (max_draft_cap > 7u) ? 7u : max_draft_cap;
+        reset();
+    }
+
+    explicit Ds4TreeGearController(const Config& cfg) noexcept : cfg_(cfg) {
+        if (cfg_.max_draft_cap > 7u) cfg_.max_draft_cap = 7u;
+        reset();
+    }
+
+    void reset() noexcept {
+        // Max reachable gear respects runtime `max_draft_cap`.
+        max_gear_ = (cfg_.max_draft_cap >= 6u) ? 3u
+                  : (cfg_.max_draft_cap >= 4u) ? 2u
+                  : (cfg_.max_draft_cap >= 1u) ? 1u
+                                               : 0u;
+        gear_ = (max_gear_ >= 2u) ? 2u : max_gear_;
+        // Priors calibrated from B70 320-Expert MoE wall-clock profile (overwritten immediately on first real sample).
+        cycle_ms_ema_[0] = 125.0;
+        cycle_ms_ema_[1] = 170.0;
+        cycle_ms_ema_[2] = 215.0;
+        cycle_ms_ema_[3] = 260.0;
+        emitted_ema_[0] = 1.0;
+        emitted_ema_[1] = 2.30;
+        emitted_ema_[2] = 3.10;
+        emitted_ema_[3] = 3.85;
+        for (uint32_t g = 0u; g < kNumGears; ++g) {
+            gear_samples_[g] = 0u;
+            gear_rounds_[g] = 0u;
+        }
+        alpha_ema_ = 0.55;
+        promote_streak_ = 0u;
+        zero_accept_streak_ = 0u;
+        low_alpha_streak_ = 0u;
+        gear0_rounds_since_probe_ = 0u;
+        demote_cooldown_ = 0u;
+        probing_from_gear0_ = false;
+    }
+
+    static uint32_t gear_draft_width(uint8_t gear, uint32_t cap) noexcept {
+        uint32_t w = 0u;
+        switch (gear) {
+            case 0u: w = 0u; break;
+            case 1u: w = 3u; break;  // M = 4 (1 anchor + 3 short linear)
+            case 2u: w = 5u; break;  // M = 6 (1 anchor + 5 mid linear/depth-1 tree)
+            case 3u:
+            default: w = 7u; break;  // M = 8 (1 anchor + 7 full hybrid tree)
+        }
+        return (w < cap) ? w : cap;
+    }
+
+    /// Query the active gear and draft parameters for the next round.
+    Ds4TreeGearDecision decide() noexcept {
+        Ds4TreeGearDecision d{};
+        if (gear_ == 0u && max_gear_ >= 1u &&
+            cfg_.gear0_probe_interval > 0u &&
+            gear0_rounds_since_probe_ >= cfg_.gear0_probe_interval) {
+            // Periodic Gear 1 probe to exit bypass once context becomes predictable again.
+            probing_from_gear0_ = true;
+            d.gear = 1u;
+            d.max_draft = gear_draft_width(1u, cfg_.max_draft_cap);
+            d.mode = Ds4TreeMode::Off;
+            d.bypass_dspark = (d.max_draft == 0u);
+            d.demoted_l1_guard = true;
+            return d;
+        }
+        probing_from_gear0_ = false;
+        d.gear = gear_;
+        d.max_draft = gear_draft_width(gear_, cfg_.max_draft_cap);
+        d.bypass_dspark = (gear_ == 0u || d.max_draft == 0u);
+        d.mode = (gear_ >= 2u && !d.bypass_dspark) ? Ds4TreeMode::Auto : Ds4TreeMode::Off;
+        d.demoted_l1_guard = is_demoted();
+        return d;
+    }
+
+    /// Record completed round telemetry and update gear state via real wall-clock cycle ratio `r_g`.
+    void observe_round(uint8_t used_gear, uint32_t n_drafted, uint32_t n_accept, double cycle_ms) noexcept {
+        const uint8_t g = (used_gear < kNumGears) ? used_gear : (kNumGears - 1u);
+        ++gear_rounds_[g];
+        if (demote_cooldown_ > 0u) --demote_cooldown_;
+
+        const double clamped_ms = (cycle_ms > 0.5) ? cycle_ms : 0.5;
+        const double emitted = 1.0 + (double) n_accept;
+        const double a = (double) cfg_.ema_alpha;
+
+        if (gear_samples_[g] == 0u) {
+            cycle_ms_ema_[g] = clamped_ms;
+            emitted_ema_[g] = emitted;
+        } else {
+            cycle_ms_ema_[g] = (1.0 - a) * cycle_ms_ema_[g] + a * clamped_ms;
+            emitted_ema_[g] = (1.0 - a) * emitted_ema_[g] + a * emitted;
+        }
+        ++gear_samples_[g];
+        // Keep unobserved gears anchored proportionally to the observed wall-clock regime so faster
+        // kernels (e.g., XT-9B) never leave unobserved upper/lower gears stuck at stale static priors.
+        static constexpr double kPriorRatio[kNumGears] = {0.72, 1.00, 1.15, 1.28};
+        const double base_t1 = cycle_ms_ema_[g] / kPriorRatio[g];
+        for (uint32_t k = 0u; k < kNumGears; ++k) {
+            if (gear_samples_[k] == 0u) {
+                cycle_ms_ema_[k] = base_t1 * kPriorRatio[k];
+            }
+        }
+
+        // Handle Gear 0 bypass & periodic probe transitions cleanly.
+        if (g == 0u) {
+            ++gear0_rounds_since_probe_;
+            promote_streak_ = 0u;
+            return;
+        }
+
+        if (n_drafted > 0u) {
+            const double round_alpha = (double) n_accept / (double) n_drafted;
+            alpha_ema_ = (1.0 - a) * alpha_ema_ + a * round_alpha;
+            if (alpha_ema_ < (double) cfg_.bypass_alpha_thr) {
+                ++low_alpha_streak_;
+            } else {
+                low_alpha_streak_ = 0u;
+            }
+        }
+
+        if (probing_from_gear0_) {
+            probing_from_gear0_ = false;
+            gear0_rounds_since_probe_ = 0u;
+            // Exit Gear 0 only if Gear 1 beats Gear 0 wall-clock tok/s with enter hysteresis (or >= 1 accept).
+            if (n_accept >= 1u &&
+                effective_score(1u) >= effective_score(0u) * (double) cfg_.enter_gain_ratio) {
+                gear_ = 1u;
+                zero_accept_streak_ = 0u;
+                low_alpha_streak_ = 0u;
+                promote_streak_ = 0u;
+            } else if (n_accept >= 2u) {
+                gear_ = 1u;
+                zero_accept_streak_ = 0u;
+                low_alpha_streak_ = 0u;
+                promote_streak_ = 0u;
+            } else {
+                gear_ = 0u;
+            }
+            return;
+        }
+
+        if (n_accept == 0u) {
+            ++zero_accept_streak_;
+            promote_streak_ = 0u;
+        } else {
+            zero_accept_streak_ = 0u;
+        }
+
+        // ---- Immediate Demotion (Exit Hysteresis) ----
+        bool demote = false;
+        if (zero_accept_streak_ >= cfg_.zero_accept_demote && gear_ > 0u) {
+            demote = true;
+        } else if (gear_ == 1u && low_alpha_streak_ >= cfg_.bypass_low_streak) {
+            demote = true;
+        } else if (gear_ >= 1u && gear_samples_[gear_] >= 2u) {
+            const double cur_score = effective_score(gear_);
+            const double low_score = effective_score((uint8_t) (gear_ - 1u));
+            if (cur_score < low_score * (double) cfg_.exit_loss_ratio) {
+                demote = true;
+            }
+        }
+
+        if (demote) {
+            if (gear_ > 0u) --gear_;
+            zero_accept_streak_ = 0u;
+            promote_streak_ = 0u;
+            demote_cooldown_ = 4u;
+            if (gear_ == 0u) {
+                gear0_rounds_since_probe_ = 0u;
+            }
+            return;
+        }
+
+        // ---- Conservative Promotion (Enter +6% x 2 Consecutive Hysteresis) ----
+        if (gear_ < max_gear_ && n_accept > 0u) {
+            const uint8_t next_g = (uint8_t) (gear_ + 1u);
+            const double cur_score = effective_score(gear_);
+            const double cand_emitted = candidate_emitted(next_g);
+            const double cand_ratio = cycle_ratio(next_g);
+            const double cand_score = (cand_ratio > 1e-6) ? (cand_emitted / cand_ratio) : 0.0;
+            const double min_alpha = (next_g == 3u) ? 0.52 : (next_g == 2u ? 0.35 : 0.22);
+            if (alpha_ema_ >= min_alpha && cand_score > cur_score * (double) cfg_.enter_gain_ratio) {
+                ++promote_streak_;
+                if (promote_streak_ >= cfg_.promote_confirm) {
+                    gear_ = next_g;
+                    promote_streak_ = 0u;
+                }
+            } else {
+                promote_streak_ = 0u;
+            }
+        } else {
+            promote_streak_ = 0u;
+        }
+    }
+
+    uint8_t current_gear() const noexcept { return gear_; }
+    uint8_t max_gear() const noexcept { return max_gear_; }
+    bool is_demoted() const noexcept { return (gear_ <= 1u) || (demote_cooldown_ > 0u); }
+    double alpha_ema() const noexcept { return alpha_ema_; }
+
+    /// Real measured cycle cost ratio `r_g = T_g / T_1` relative to Gear 1 baseline.
+    double cycle_ratio(uint8_t g) const noexcept {
+        const uint8_t idx = (g < kNumGears) ? g : (kNumGears - 1u);
+        const double t1 = (cycle_ms_ema_[1] > 1.0) ? cycle_ms_ema_[1] : 1.0;
+        return cycle_ms_ema_[idx] / t1;
+    }
+
+    double cycle_ms_ema(uint8_t g) const noexcept {
+        return cycle_ms_ema_[(g < kNumGears) ? g : (kNumGears - 1u)];
+    }
+
+    double emitted_ema(uint8_t g) const noexcept {
+        return emitted_ema_[(g < kNumGears) ? g : (kNumGears - 1u)];
+    }
+
+    /// Throughput proxy `E_g / r_g` (strictly proportional to real wall-clock tok/s).
+    double effective_score(uint8_t g) const noexcept {
+        const uint8_t idx = (g < kNumGears) ? g : (kNumGears - 1u);
+        const double r = cycle_ratio(idx);
+        return (r > 1e-6) ? (emitted_ema_[idx] / r) : 0.0;
+    }
+
+    uint64_t gear_rounds(uint8_t g) const noexcept {
+        return gear_rounds_[(g < kNumGears) ? g : (kNumGears - 1u)];
+    }
+
+private:
+    /// Expected emitted tokens `E_cand` for upper gear `next_g`: anchors on empirical `emitted_ema_[gear_]`
+    /// plus marginal geometric gain for the additional draft width, blended with empirical `emitted_ema_[next_g]` once observed.
+    double candidate_emitted(uint8_t next_g) const noexcept {
+        const uint32_t k_cur = gear_draft_width(gear_, cfg_.max_draft_cap);
+        const uint32_t k_nxt = gear_draft_width(next_g, cfg_.max_draft_cap);
+        const double al = (std::max)(0.0, (std::min)(0.98, alpha_ema_));
+        auto geom_k = [&](uint32_t k) -> double {
+            double g = 1.0;
+            double p = 1.0;
+            for (uint32_t i = 0u; i < k; ++i) {
+                p *= al;
+                g += p;
+            }
+            return g;
+        };
+        const double delta_g = (k_nxt > k_cur) ? (geom_k(k_nxt) - geom_k(k_cur)) : 0.0;
+        const double tree_bonus = (next_g >= 2u && al >= 0.35) ? (0.20 * al) : 0.0;
+        double est = emitted_ema_[gear_] + delta_g + tree_bonus;
+        const double cap_e = 1.0 + (double) k_nxt;
+        if (est > cap_e) est = cap_e;
+        if (gear_samples_[next_g] == 0u) return est;
+        return 0.5 * emitted_ema_[next_g] + 0.5 * est;
+    }
+
+    Config cfg_{};
+    uint8_t max_gear_ = 3u;
+    uint8_t gear_ = 2u;
+    double cycle_ms_ema_[kNumGears] = {};
+    double emitted_ema_[kNumGears] = {};
+    uint64_t gear_samples_[kNumGears] = {};
+    uint64_t gear_rounds_[kNumGears] = {};
+    double alpha_ema_ = 0.55;
+    uint32_t promote_streak_ = 0u;
+    uint32_t zero_accept_streak_ = 0u;
+    uint32_t low_alpha_streak_ = 0u;
+    uint32_t gear0_rounds_since_probe_ = 0u;
+    uint32_t demote_cooldown_ = 0u;
+    bool probing_from_gear0_ = false;
+};
 
 /// Device USM per-round indirect control block for DSpark single Command Graph replay.
 struct alignas(64) DsparkStepCtrl {
