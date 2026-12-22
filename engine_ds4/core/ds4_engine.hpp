@@ -3480,14 +3480,15 @@ private:
             if (!dev_dspark_feats_) { err = "VRAM OOM for DSpark feature capture buffer"; return false; }
         }
 
-        // XMX FP16 scratch (w_f16: 16384 * 5120 * 2 B = 160 MiB; x_f16: C * 8192 * 2 B = 16 MiB)
-        const size_t xmx_w_elems = 16384ull * 5120ull;
-        const size_t xmx_x_elems = (size_t) C * (std::max<uint32_t>)(8192u, hp_.d_model);
-        if (!xmx_scratch_.alloc(*q_, xmx_w_elems, xmx_x_elems, C)) {
-            err = "VRAM OOM for XMX FP16 scratch";
+        // Phase XT-9A: Zero-weight-scratch XMX prefill buffer (T_chunk=256 streaming: 256 * 8192 * 2 B = 4.0 MiB + 1 KiB).
+        // Eliminates the legacy 160 MiB w_f16 + 16 MiB x_f16 allocation (-172.0 MiB scratch -> +21..22 L1 VRAM slots).
+        const uint32_t xmx_max_t = (std::min<uint32_t>)(C, 256u);
+        const size_t xmx_x_elems = (size_t) xmx_max_t * (std::max<uint32_t>)(8192u, hp_.d_model);
+        if (!xmx_scratch_.alloc(*q_, xmx_x_elems, xmx_max_t)) {
+            err = "VRAM OOM for XT-9A lightweight XMX scratch";
             return false;
         }
-        scratch_vram_bytes_ += (xmx_w_elems + xmx_x_elems) * sizeof(sycl::half) + (size_t) C * sizeof(float);
+        scratch_vram_bytes_ += xmx_scratch_.bytes_allocated();
 
         bool stages_ok = true;
         for (uint32_t sb = 0; sb < kDevStageBanks; ++sb) {

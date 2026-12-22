@@ -3016,31 +3016,49 @@ inline bool launch_fused_gu_n(sycl::queue& q, const uint8_t* Wg, const uint8_t* 
 
 }  // namespace detail_ds4_moe
 
-/// Scratch device buffers for XMX FP16 prefill GEMM (allocated once per engine).
+/// Phase XT-9A: Lightweight zero-weight-scratch buffer for on-the-fly XMX prefill & Q8_1 SoA verify.
+/// Eliminates the 160 MiB global `w_f16` buffer (176 MiB -> ~4.0 MiB, returning +172 MiB to L1 VRAM experts).
 struct Ds4XmxScratch {
-    sycl::half* w_f16 = nullptr;
-    sycl::half* x_f16 = nullptr;
-    float* row_scales = nullptr;
-    size_t max_w_elems = 0;
+    sycl::half* x_f16 = nullptr;   // [max_x_elems] half (e.g. 256 * 8192 * 2 B = 4.0 MiB), also aliased for Q8_1 SoA
+    float* row_scales = nullptr;   // [max_T] float (e.g. 256 * 4 B = 1 KiB)
     size_t max_x_elems = 0;
     uint32_t max_T = 0;
 
-    bool alloc(sycl::queue& q, size_t w_elems, size_t x_elems, uint32_t max_t) {
+    bool alloc(sycl::queue& q, size_t x_elems, uint32_t max_t) {
         free(q);
-        max_w_elems = w_elems;
         max_x_elems = x_elems;
         max_T = max_t;
-        w_f16 = sycl::malloc_device<sycl::half>(w_elems, q);
         x_f16 = sycl::malloc_device<sycl::half>(x_elems, q);
         row_scales = sycl::malloc_device<float>(max_t, q);
-        return w_f16 && x_f16 && row_scales;
+        return x_f16 && row_scales;
+    }
+
+    size_t bytes_allocated() const noexcept {
+        return max_x_elems * sizeof(sycl::half) + (size_t) max_T * sizeof(float);
+    }
+
+    /// Alias first region of `x_f16` as int8 Q8_1 SoA `qs` buffer (in-order queue exclusive with FP16 prefill).
+    int8_t* q81_qs() const noexcept {
+        return reinterpret_cast<int8_t*>(x_f16);
+    }
+
+    /// Alias tail region of `x_f16` as half2 Q8_1 SoA `ds` buffer (64-byte aligned, >= 256 KiB available at 4 MiB).
+    sycl::half2* q81_ds(size_t qs_bytes_needed) const noexcept {
+        const size_t off = (qs_bytes_needed + 63u) & ~size_t(63u);
+        return reinterpret_cast<sycl::half2*>(reinterpret_cast<uint8_t*>(x_f16) + off);
+    }
+
+    bool can_fit_q81(uint32_t T_pad, uint32_t K) const noexcept {
+        if (!x_f16 || K == 0u || (K % 32u) != 0u) return false;
+        const size_t qs_bytes = (size_t) T_pad * K;
+        const size_t ds_off = (qs_bytes + 63u) & ~size_t(63u);
+        const size_t ds_bytes = (size_t) T_pad * (K / 32u) * sizeof(sycl::half2);
+        return (ds_off + ds_bytes) <= max_x_elems * sizeof(sycl::half);
     }
 
     void free(sycl::queue& q) {
-        if (w_f16) { sycl::free(w_f16, q); w_f16 = nullptr; }
         if (x_f16) { sycl::free(x_f16, q); x_f16 = nullptr; }
         if (row_scales) { sycl::free(row_scales, q); row_scales = nullptr; }
-        max_w_elems = 0;
         max_x_elems = 0;
         max_T = 0;
     }
@@ -3386,67 +3404,56 @@ inline void launch_ds4_matmul(sycl::queue& q, const uint8_t* W, size_t row_bytes
             return;
         }
     }
-    const bool xmx_elig = allow_xmx && !accumulate && (xmx_scratch != nullptr) &&
-                          (T >= 16u) && (N >= 16u) && ((N % 16u) == 0u) && ((K % 32u) == 0u) &&
-                          (x_stride == K) && ((y_stride % 16u) == 0u) &&
-                          (T <= xmx_scratch->max_T) && ((size_t) T * K <= xmx_scratch->max_x_elems) &&
-                          (is_dense || is_mxfp4 || ((K % 256u) == 0u));
+    // Phase XT-9A: Zero-global-weight-scratch on-the-fly XMX Prefill (T_chunk <= 256 streaming).
+    const bool xmx_elig = allow_xmx && (xmx_scratch != nullptr) && (xmx_scratch->x_f16 != nullptr) &&
+                          (T >= 16u) && (N >= 16u) && ((K % 32u) == 0u) &&
+                          (x_stride == K) &&
+                          (is_dense || is_mxfp4 || ggml_type == 8 || ggml_type == 2 || ((K % 256u) == 0u));
 
+    uint32_t t_done = 0u;
     if (xmx_elig) {
-        {
-            const size_t wg = 256;
-            q.submit([&](sycl::handler& h) {
-                sycl::local_accessor<float, 1> smem(16, h);
-                h.parallel_for(sycl::nd_range<1>((size_t) T * wg, wg),
-                               detail_ds4_moe::F32ToScaledF16Kernel{X, xmx_scratch->x_f16, xmx_scratch->row_scales, T, K, smem});
-            });
-        }
-        uint32_t max_rows = (uint32_t) (xmx_scratch->max_w_elems / (size_t) K);
-        max_rows = (max_rows / 16u) * 16u;
-        if (max_rows == 0u) max_rows = 16u;
-
-        for (uint32_t n0 = 0; n0 < N; n0 += max_rows) {
-            const uint32_t nc = (N - n0 < max_rows) ? (N - n0) : max_rows;
-            const uint8_t* w_sub = W + (size_t) n0 * row_bytes;
-            const size_t n_elems = (size_t) nc * K;
-            if (is_dense) {
-                q.submit([&](sycl::handler& h) {
-                    h.parallel_for(sycl::range<1>(n_elems),
-                                   detail_ds4_moe::FlatToF16Kernel{w_sub, xmx_scratch->w_f16, n_elems, ggml_type});
-                });
-            } else if (is_mxfp4) {
-                archi_own::ds4_mxfp4::launch_mxfp4_dequant_f16(q, w_sub, xmx_scratch->w_f16, n_elems);
-            } else {
-                own::iq_dequant_b70::launch_dequant_flat<sycl::half>(q, ggml_type, w_sub, (int64_t) n_elems,
-                                                                     xmx_scratch->w_f16);
+        const uint32_t cap_t = (uint32_t) (xmx_scratch->max_x_elems / (size_t) K);
+        uint32_t chunk_t = (std::min)(xmx_scratch->max_T, cap_t);
+        if (chunk_t >= 16u) {
+            chunk_t = (chunk_t / 16u) * 16u;
+            while (t_done + 16u <= T) {
+                const uint32_t tc = ((T - t_done) < chunk_t) ? (T - t_done) : chunk_t;
+                const float* x_sub = X + (size_t) t_done * x_stride;
+                float* y_sub = Y + (size_t) t_done * y_stride;
+                {
+                    const size_t wg = 256;
+                    q.submit([&](sycl::handler& h) {
+                        sycl::local_accessor<float, 1> smem(16, h);
+                        h.parallel_for(sycl::nd_range<1>((size_t) tc * wg, wg),
+                                       detail_ds4_moe::F32ToScaledF16Kernel{
+                                           x_sub, xmx_scratch->x_f16, xmx_scratch->row_scales, tc, K, smem});
+                    });
+                }
+                if (!archi_own::ds4_xmx::launch_ds4_onthefly_prefill_xmx(
+                        q, W, row_bytes, ggml_type, xmx_scratch->x_f16, xmx_scratch->row_scales,
+                        y_sub, tc, N, K, y_stride, accumulate)) {
+                    break;
+                }
+                t_done += tc;
             }
-            own::xmx_gemm_b70::launch_gemm(q, /*is_bf16=*/false,
-                                           reinterpret_cast<const uint16_t*>(xmx_scratch->x_f16),
-                                           reinterpret_cast<const uint16_t*>(xmx_scratch->w_f16),
-                                           Y + n0, (int64_t) T, (int64_t) nc, (int64_t) K, (int64_t) y_stride,
-                                           /*accumulate=*/false, /*var=*/0, /*fill_many=*/4096, /*fill_few=*/1024);
+            if (t_done == T) return;
         }
-        {
-            const size_t wg = 256;
-            const size_t gs = ((size_t) N + wg - 1u) / wg * wg;
-            q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<2>({(size_t) T, gs}, {1, wg}),
-                               detail_ds4_moe::RescaleRowsKernel{Y, xmx_scratch->row_scales, T, N, y_stride});
-            });
-        }
-        return;
     }
+
+    const float* X_rem = X + (size_t) t_done * x_stride;
+    float* Y_rem = Y + (size_t) t_done * y_stride;
+    const uint32_t T_rem = T - t_done;
 
     if (is_mxfp4) {
-        archi_own::ds4_mxfp4::launch_mxfp4_gemv(q, W, row_bytes, X, Y, T, N, K, x_stride, y_stride, accumulate);
+        archi_own::ds4_mxfp4::launch_mxfp4_gemv(q, W, row_bytes, X_rem, Y_rem, T_rem, N, K, x_stride, y_stride, accumulate);
         return;
     }
 
-    for (uint32_t t0 = 0; t0 < T;) {
-        const uint32_t rem = T - t0;
+    for (uint32_t t0 = 0; t0 < T_rem;) {
+        const uint32_t rem = T_rem - t0;
         const uint32_t take = (rem >= 6u) ? 6u : rem;
-        const float* xt = X + (size_t) t0 * x_stride;
-        float* yt = Y + (size_t) t0 * y_stride;
+        const float* xt = X_rem + (size_t) t0 * x_stride;
+        float* yt = Y_rem + (size_t) t0 * y_stride;
         if (is_dense) {
             switch (take) {
                 case 6: detail_ds4_moe::launch_dense_gemv_n<6>(q, W, ggml_type, xt, yt, N, K, x_stride, y_stride, accumulate); break;

@@ -1896,6 +1896,105 @@ int run_sycl_selftest() {
                 std::fprintf(stderr, "[ds4-selftest] [PASS] Test 22d: Phase XT-8B Dense-Opt (Q8_0 MR-SIMT, Q5_K SplitK/Grouped, FusedGU Q6_K/Q8_0, rel_l2=%.3e max_abs=%.3e)\n",
                              max_rel_d, max_err_d);
             }
+
+            // Test 23a: Phase XT-9A Zero-Scratch On-the-Fly XMX Prefill parity (Q6_K, Q5_K, Q8_0, MXFP4, IQ2_XXS, IQ1_S, F16, BF16, F32)
+            {
+                archi_own::ds4_sycl::Ds4XmxScratch xsc{};
+                if (!xsc.alloc(q, 256ull * 8192ull, 256u) || xsc.bytes_allocated() > 4500000ull) {
+                    std::fprintf(stderr, "FAIL: Test 23a XT-9A scratch alloc failed or exceeded 4.5 MiB (%zu B)\n",
+                                 xsc.bytes_allocated());
+                    return 1;
+                }
+                // Test T=272 (>256 streaming chunk + 16 remainder) and non-multiple-of-64 N=80
+                const uint32_t T = 272u, N = 80u, K = 512u;
+                std::vector<float> hx((size_t) T * K);
+                for (size_t i = 0; i < hx.size(); ++i) {
+                    hx[i] = std::sin((float) (i * 0.017f + 0.3f)) * 0.5f;
+                }
+                auto* d_x = sycl::malloc_device<float>(hx.size(), q);
+                auto* d_ref = sycl::malloc_device<float>((size_t) T * N, q);
+                auto* d_got = sycl::malloc_device<float>((size_t) T * N, q);
+                q.memcpy(d_x, hx.data(), hx.size() * sizeof(float)).wait();
+
+                double max_rel = 0.0;
+                const int32_t types[] = {14, 13, 8, 39, 16, 19, 1, 30, 0};
+                for (int32_t qt : types) {
+                    const size_t rb = (qt == 39) ? archi_own::ds4_mxfp4::mxfp4_row_bytes(K)
+                                                 : own::cpu::traits::row_size(qt, (int64_t) K);
+                    std::vector<uint8_t> hw((size_t) N * rb, 0u);
+                    if (qt == 0) {
+                        auto* fp = reinterpret_cast<float*>(hw.data());
+                        for (size_t i = 0; i < (size_t) N * K; ++i) fp[i] = std::cos((float) (i * 0.013f)) * 0.125f;
+                    } else if (qt == 1) {
+                        auto* hp = reinterpret_cast<sycl::half*>(hw.data());
+                        for (size_t i = 0; i < (size_t) N * K; ++i) hp[i] = sycl::half(std::cos((float) (i * 0.013f)) * 0.125f);
+                    } else if (qt == 30) {
+                        auto* bp = reinterpret_cast<uint16_t*>(hw.data());
+                        for (size_t i = 0; i < (size_t) N * K; ++i) {
+                            float v = std::cos((float) (i * 0.013f)) * 0.125f;
+                            uint32_t u = 0; std::memcpy(&u, &v, 4);
+                            bp[i] = (uint16_t) (u >> 16);
+                        }
+                    } else if (qt == 39) {
+                        std::vector<float> tmp(K);
+                        for (uint32_t r = 0; r < N; ++r) {
+                            for (uint32_t k = 0; k < K; ++k) tmp[k] = std::sin((float) (r * 0.19f + k * 0.031f)) * 0.25f;
+                            archi_own::ds4_mxfp4::quantize_row_mxfp4_cpu(tmp.data(), hw.data() + (size_t) r * rb, K);
+                        }
+                    } else {
+                        for (size_t i = 0; i < hw.size(); ++i) hw[i] = (uint8_t) ((i * 37u + (size_t) qt * 13u + 7u) & 0xFFu);
+                        for (uint32_t r = 0; r < N; ++r) {
+                            if (qt == 8) {
+                                for (uint32_t b = 0; b < K / 32u; ++b) {
+                                    hw[r * rb + b * 34u + 0u] = 0x66u; hw[r * rb + b * 34u + 1u] = 0x2Au;
+                                }
+                            } else if (qt == 14) {
+                                for (uint32_t sb = 0; sb < K / 256u; ++sb) {
+                                    hw[r * rb + sb * 210u + 208u] = 0x66u; hw[r * rb + sb * 210u + 209u] = 0x2Au;
+                                }
+                            } else if (qt == 13) {
+                                for (uint32_t sb = 0; sb < K / 256u; ++sb) {
+                                    hw[r * rb + sb * 176u + 0u] = 0x66u; hw[r * rb + sb * 176u + 1u] = 0x2Au;
+                                    hw[r * rb + sb * 176u + 2u] = 0x33u; hw[r * rb + sb * 176u + 3u] = 0x29u;
+                                }
+                            } else if (qt == 16) {
+                                for (uint32_t sb = 0; sb < K / 256u; ++sb) {
+                                    hw[r * rb + sb * 66u + 0u] = 0x66u; hw[r * rb + sb * 66u + 1u] = 0x2Au;
+                                }
+                            } else if (qt == 19) {
+                                for (uint32_t sb = 0; sb < K / 256u; ++sb) {
+                                    hw[r * rb + sb * 50u + 0u] = 0x66u; hw[r * rb + sb * 50u + 1u] = 0x2Au;
+                                }
+                            }
+                        }
+                    }
+                    auto* d_w = sycl::malloc_device<uint8_t>(hw.size(), q);
+                    q.memcpy(d_w, hw.data(), hw.size()).wait();
+                    archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_ref, T, N, K, K, N, false, nullptr, false, false, false);
+                    archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_got, T, N, K, K, N, false, &xsc, true, false, false);
+                    q.wait();
+                    std::vector<float> yref((size_t) T * N), ygot((size_t) T * N);
+                    q.memcpy(yref.data(), d_ref, yref.size() * sizeof(float));
+                    q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
+                    double nd = 0.0, nr = 0.0;
+                    for (size_t i = 0; i < yref.size(); ++i) {
+                        const double d = (double) ygot[i] - (double) yref[i];
+                        nd += d * d;
+                        nr += (double) yref[i] * (double) yref[i];
+                    }
+                    const double rel = std::sqrt(nd) / (std::sqrt(nr) + 1e-12);
+                    if (rel > max_rel) max_rel = rel;
+                    sycl::free(d_w, q);
+                    if (rel > 2e-3) {
+                        std::fprintf(stderr, "FAIL: Test 23a XT-9A Prefill XMX qt=%d rel_l2=%.3e\n", qt, rel);
+                        return 1;
+                    }
+                }
+                sycl::free(d_x, q); sycl::free(d_ref, q); sycl::free(d_got, q);
+                xsc.free(q);
+                std::fprintf(stderr, "[ds4-selftest] [PASS] Test 23a: Phase XT-9A Zero-Scratch On-the-Fly XMX Prefill (9 types, T=272 stream, scratch=%.2f MiB, max_rel_l2=%.3e)\n",
+                             (256.0 * 8192.0 * 2.0 + 256.0 * 4.0) / (1024.0 * 1024.0), max_rel);
+            }
         }
 
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
