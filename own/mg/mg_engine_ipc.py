@@ -98,7 +98,7 @@ class MgEngine:
         self.prefill_tok_s_mean = 0.0
         self.ready = threading.Event()
         self.info: Dict[str, Any] = {
-            "version": "architec-mg-1.16.1",
+            "version": "architec-mg-1.16.2",
             "model": "architec-mg-30b",
             "context": self.max_ctx,
             "max_context": self.max_ctx,
@@ -383,7 +383,7 @@ class MockMgEngine:
         self.ready.set()
         self.draft_gear = str(draft_gear or "auto")
         self.info: Dict[str, Any] = {
-            "version": "architec-mg-1.16.1-mock",
+            "version": "architec-mg-1.16.2-mock",
             "model": "architec-mg-30b-mock",
             "context": ctx,
             "max_context": ctx,

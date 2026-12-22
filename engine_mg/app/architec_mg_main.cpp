@@ -29,7 +29,7 @@
 
 namespace {
 
-inline constexpr const char* kArchitecMgVersion = "architec-mg-1.16.1";
+inline constexpr const char* kArchitecMgVersion = "architec-mg-1.16.2";
 
 void print_usage() {
     std::fprintf(stderr,

@@ -3,6 +3,22 @@
 
 All notable changes to ArcHitecture-core are recorded here. The format follows Keep a Changelog; versions follow Semantic Versioning.
 
+## [1.16.2] - 2026-12-22
+
+**Patch release integrating `EvictionGuard` clean WorkingSet trimming & false-termination prevention for long-context Prefill (`29K-70K` + conversation cache park), lock-free stderr diagnostics on termination, and Windows engine exit-code preservation (`own/serve/engine_ipc.py`), rebuilding all 4 inference engines that include `own/runtime/eviction_guard_b70.hpp` (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`, `architec-mg.exe` [`architec-mg-1.16.2`]) with 1-byte identical embedded SYCL SPIR-V to `v1.16.1`, while keeping all 9 other binaries 0-line modified and 1-byte SHA-256 identical to `v1.16.1`.**
+
+All 9 untouched binaries (`architec-m5.exe`, `architec-ds4-quant.exe`, `architec-vision.exe`, `architec-ds4-vision.exe`, `architec-launcher.exe`, `architec-dequant.exe`, `architec-device.exe`, `architec-gguf.exe`, `architec-plan.exe`) remain **0-line modified** and **1-byte SHA-256 identical** to `v1.16.1`. Zero lines changed in `CMakeLists.txt`, `engine/`, `include/`, `engine_q4/`, `include_q4/`, `engine_ds4/`, `engine_m5/`, `engine_mg/core/`, `engine_mg/kernels/`, `include_mg/`, `own/vision/`, or `own/launcher/` (only `engine_mg/app/architec_mg_main.cpp` version bumped to `architec-mg-1.16.2`). All 4 rebuilt engines retain **1-byte SHA-256 identical embedded SYCL SPIR-V** (`generic-x86_64-v3`, `avx512_in_generic == 0`, `dll_count == 0`, `20/20` zero-deps audit PASS).
+
+### Fixed
+- **`EvictionGuard` clean WorkingSet reclaim & lock-free diagnostics (`own/runtime/eviction_guard_b70.hpp`, `tests/archi_eviction_guard_test.cpp`)**:
+  - **Stage 1 (`avail_phys < 2.5 GiB`)**: in addition to cold L2 `VirtualUnlock` release, invokes pure Win32 `SetProcessWorkingSetSizeEx(-1, -1, 0)` (no GPU API calls; preserves `VirtualLock`-pinned hot pages) to return unlocked clean file-mapped pages (e.g., `experts.bin` mapped during `29K-70K` Prefill + conversation cache park) to the OS Standby List before `avail_phys` drops into hard termination range.
+  - **Trigger 2 (`avail_phys < 768 MiB`)**: when the pagefile remains healthy (`avail_pagefile >= 4 GiB`), performs a single cooldown-bypass emergency WorkingSet trim immediately before termination; if clean mapped pages are reclaimed and RAM recovers, execution continues uninterrupted, while unrecoverable VRAM-eviction OOM or pagefile exhaustion (`< 4 GiB`) still terminates immediately with `0xE000004D` to protect host stability.
+  - **Lock-free termination diagnostic**: immediately before `TerminateProcess`, emits a single line via `WriteFile(STD_ERROR_HANDLE)` without heap allocation or CRT locks (`architec eviction_guard: TERMINATE reason=... code=0xE000004D proc_ws_mib=... avail_phys_mib=... avail_pf_mib=... stage1_yields=... ws_trims=... busy=...`).
+  - Added 3 unit tests to `tests/archi_eviction_guard_test.cpp` (`15/15 PASS`).
+- **Engine IPC Windows exit-code preservation (`own/serve/engine_ipc.py`, `own/serve/test_own_serve.py`)**:
+  - Added `_exit_code_str()` and up to `1.5 s` `wait()` on stdout EOF instead of immediate `poll()`, preventing `engine exited (rc=None)` and explicitly reporting `0xE000004D (eviction_guard)` in `/metrics` `engine_failure`.
+  - Added `TestEngineExitCodeFormatting` unit test suite in `own/serve/test_own_serve.py`.
+
 ## [1.16.1] - 2026-12-22
 
 **Single-binary patch release for `ArcHitecture-MG` (`architec-mg.exe`, `architec-mg-1.16.1`): introduces Xe2 Phase MG-5.1 2D M-Split Shared-B `SGM=2 HALF128` (`M=16`, WG=64, 5 KiB SLM, GRF-128, 0 B spill) and 1-SG `WG=16 HALF128` Zero-WG-Barrier (`M=8`, tail-wave-free, 0 WG barriers) Q4_K kernels plus B70 `r_new=1.132-1.141` 4-Gear hysteresis recalibration (`Enter=4.50`, `Exit=4.45`, `FullStreak=2`) — lifting Pure Algorithm Code to `169.03 tok/s` `auto` / `176.01 tok/s` `k15` (`5.59x` vs `M=1`) and Tool Calling JSON to `97.11 tok/s` `auto` (`+10.1%` vs `v1.16.0`, `+59.1%` vs `v1.15.1`) / `98.28 tok/s` `k15` with `11/11` (`100%`) strict 0-ULP Greedy parity — while keeping all 12 other binaries 0-line modified and 1-byte SHA-256 identical to `v1.16.0`.**
