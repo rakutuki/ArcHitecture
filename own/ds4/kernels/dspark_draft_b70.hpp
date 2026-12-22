@@ -750,6 +750,7 @@ public:
             fr(dev_h_norm_);
             fr(dev_sub_out_);
             fr(dev_qkv_tmp_);
+            dspark_q81_scratch_.free(*q_);
             fr(dev_qa_norm_);
             fr(dev_swa_chunk_);
             fr(dev_q_buf_);
@@ -837,6 +838,14 @@ public:
     bool moe_opt_enabled() const noexcept { return dspark_moe_opt_enabled_; }
     bool dense_opt_enabled() const noexcept { return dspark_dense_opt_enabled_; }
 
+    void set_verify_dp4a_enabled(bool enabled) {
+        if (dspark_verify_dp4a_enabled_ != enabled) {
+            dspark_verify_dp4a_enabled_ = enabled;
+            invalidate_graphs();
+        }
+    }
+    bool verify_dp4a_enabled() const noexcept { return dspark_verify_dp4a_enabled_; }
+
     void reset() {
         if (!open_) return;
         for (auto& r : swa_rings_) {
@@ -898,7 +907,8 @@ public:
             const float* src = dev_feats + (size_t) off * enc_in;
             const size_t fc_rb = (size_t) dspark_row_bytes(fc->ggml_type, enc_in);
             launch_ds4_matmul(*q_, fc->ptr, fc_rb, fc->ggml_type, src, dev_inj_g_, nc, D, enc_in,
-                              enc_in, D, false, nullptr, false, dspark_xmx_enabled_, dspark_dense_opt_enabled_);
+                              enc_in, D, false, &dspark_q81_scratch_, false, dspark_xmx_enabled_,
+                              dspark_dense_opt_enabled_, dspark_verify_dp4a_enabled_);
             launch_rms_norm_rows(*q_, dev_inj_g_, reinterpret_cast<const float*>(enc_norm->ptr),
                                  dev_inj_g_, nc, D, hp_.rms_eps);
             for (uint32_t il = 0; il < hp_.n_layers; ++il) {
@@ -908,7 +918,8 @@ public:
                 if (!wkv || !kvn) { err = "Dspark: missing wkv/kv_norm at L" + std::to_string(il); return false; }
                 const size_t kv_rb = (size_t) dspark_row_bytes(wkv->ggml_type, D);
                 launch_ds4_matmul(*q_, wkv->ptr, kv_rb, wkv->ggml_type, dev_inj_g_, dev_inj_kv_,
-                                  nc, hp_.d_kv, D, D, hp_.d_kv, false, nullptr, false, dspark_xmx_enabled_, dspark_dense_opt_enabled_);
+                                  nc, hp_.d_kv, D, D, hp_.d_kv, false, &dspark_q81_scratch_, false,
+                                  dspark_xmx_enabled_, dspark_dense_opt_enabled_, dspark_verify_dp4a_enabled_);
                 launch_rms_norm_rows(*q_, dev_inj_kv_, reinterpret_cast<const float*>(kvn->ptr),
                                      dev_inj_kv_, nc, hp_.d_kv, hp_.rms_eps);
                 launch_tail_rope(*q_, dev_inj_kv_, dev_inv_freq_, nc, 1u, hp_.d_kv, hp_.rope_dim, p0, 1, false);
@@ -1622,8 +1633,8 @@ private:
                              uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool acc) -> bool {
             if (!dt) { err = "Dspark: missing cached tensor"; return false; }
             const size_t rb = (size_t) dspark_row_bytes(dt->ggml_type, K);
-            launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, xs, ys, acc, nullptr, false,
-                              dspark_xmx_enabled_, dspark_dense_opt_enabled_);
+            launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, xs, ys, acc, &dspark_q81_scratch_, false,
+                              dspark_xmx_enabled_, dspark_dense_opt_enabled_, dspark_verify_dp4a_enabled_);
             return true;
         };
 
@@ -1702,13 +1713,16 @@ private:
                 // Phase XT-6 Track 2: Reuse existing fused 8-group Output LoRA GEMV (24 launches -> 1 launch!).
                 if (!launch_grouped_ds4_gemv(*q_, woa->ptr, woa_rb, woa->ggml_type,
                                              dev_o_buf_, dev_oa_buf_, n_block, hp_.o_group_count,
-                                             g_out, g_in, q_full, oa_dim, dspark_xmx_enabled_, dspark_dense_opt_enabled_)) {
+                                             g_out, g_in, q_full, oa_dim, dspark_xmx_enabled_,
+                                             dspark_dense_opt_enabled_, &dspark_q81_scratch_,
+                                             dspark_verify_dp4a_enabled_)) {
                     const size_t woa_grp_bytes = (size_t) g_out * woa_rb;
                     for (uint32_t g = 0; g < hp_.o_group_count; ++g) {
                         launch_pack_strided(*q_, dev_o_buf_, dev_grp_in_, n_block, g_in, q_full, g * g_in);
                         launch_ds4_matmul(*q_, woa->ptr + (size_t) g * woa_grp_bytes, woa_rb, woa->ggml_type,
-                                          dev_grp_in_, dev_grp_out_, n_block, g_out, g_in, g_in, g_out, false, nullptr, false,
-                                          dspark_xmx_enabled_, dspark_dense_opt_enabled_);
+                                          dev_grp_in_, dev_grp_out_, n_block, g_out, g_in, g_in, g_out, false,
+                                          &dspark_q81_scratch_, false, dspark_xmx_enabled_,
+                                          dspark_dense_opt_enabled_, dspark_verify_dp4a_enabled_);
                         launch_unpack_strided(*q_, dev_grp_out_, dev_oa_buf_, n_block, g_out, oa_dim, g * g_out);
                     }
                 }
@@ -1742,13 +1756,14 @@ private:
             // Phase XT-6 Track 2: Reuse existing fused Shared Expert Gate+Up+SwiGLU (3 launches -> 1 launch!).
             {
                 bool fused_sh = false;
-                if (n_block <= 6u && lp.ffn_gate_shexp && lp.ffn_up_shexp &&
+                if (n_block <= 8u && lp.ffn_gate_shexp && lp.ffn_up_shexp &&
                     lp.ffn_gate_shexp->ggml_type == lp.ffn_up_shexp->ggml_type) {
                     const size_t sh_rb = (size_t) dspark_row_bytes(lp.ffn_gate_shexp->ggml_type, D);
                     fused_sh = launch_fused_gate_up_swiglu(*q_, lp.ffn_gate_shexp->ptr, lp.ffn_up_shexp->ptr,
                                                            sh_rb, lp.ffn_gate_shexp->ggml_type, dev_h_norm_,
                                                            dev_exp_gate_, n_block, d_ff, D, D, d_ff, hp_.swiglu_clamp,
-                                                           dspark_xmx_enabled_, dspark_dense_opt_enabled_);
+                                                           dspark_xmx_enabled_, dspark_dense_opt_enabled_,
+                                                           &dspark_q81_scratch_, dspark_verify_dp4a_enabled_);
                 }
                 if (!fused_sh) {
                     if (!run_dt_mm(lp.ffn_gate_shexp, dev_h_norm_, dev_exp_gate_, n_block, d_ff, D, D, d_ff, false) ||
@@ -1913,7 +1928,8 @@ private:
             launch_rms_norm_rows(*q_, dev_conf_inp_, reinterpret_cast<const float*>(onw->ptr),
                                  dev_x_in_, n_block, D, hp_.rms_eps);
             launch_ds4_matmul(*q_, output_dev_, output_row_bytes_, output_type_, dev_x_in_, dev_base_logits_,
-                              n_block, vocab_size_, D, D, vocab_size_, false, nullptr, false, dspark_xmx_enabled_, dspark_dense_opt_enabled_);
+                              n_block, vocab_size_, D, D, vocab_size_, false, &dspark_q81_scratch_, false,
+                              dspark_xmx_enabled_, dspark_dense_opt_enabled_, dspark_verify_dp4a_enabled_);
         }
         return true;
     }
@@ -2388,6 +2404,11 @@ private:
         dev_h_norm_ = alloc_f((size_t) B * D);
         dev_sub_out_ = alloc_f((size_t) B * D);
         dev_qkv_tmp_ = alloc_f((size_t) B * (hp_.q_lora_rank + hp_.d_kv));
+        // Phase XT-9B: Tiny Q8_1 SoA scratch for DSpark 3-layer drafter (8 * 16384 * 2 B = 256 KiB).
+        const size_t dsp_q81_halfs = 8ull * 16384ull;
+        if (dspark_q81_scratch_.alloc(*q_, dsp_q81_halfs, 8u)) {
+            vram_bytes_ += dspark_q81_scratch_.bytes_allocated();
+        }
         dev_qa_norm_ = alloc_f((size_t) B * hp_.q_lora_rank);
         dev_swa_chunk_ = alloc_f((size_t) B * hp_.d_kv);
         dev_q_buf_ = alloc_f((size_t) B * hp_.n_head * hp_.d_kv);
@@ -2573,6 +2594,8 @@ private:
     bool dspark_xmx_enabled_ = false;
     bool dspark_moe_opt_enabled_ = true;
     bool dspark_dense_opt_enabled_ = true;
+    bool dspark_verify_dp4a_enabled_ = true;
+    archi_own::ds4_sycl::Ds4XmxScratch dspark_q81_scratch_{};
     uint32_t dspark_step_seq_ = 0u;
 #if ARCHI_DS4_HAS_SYCL_GRAPH
     std::array<std::optional<sycl::ext::oneapi::experimental::command_graph<

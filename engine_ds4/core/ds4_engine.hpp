@@ -384,6 +384,9 @@ struct Ds4EngineConfig {
     bool enable_dspark_xmx = false;   // Phase XT-8B-1: SLM on-the-fly dequant -> Xe2 XMX DPAS (TM=8) for DSpark 3-layer drafter
     bool enable_ds4_moe_opt = true;   // Phase XT-8B-2: SLM-LUT + Shared-X 16-row batched IQ1_S / IQ2_XXS MoE kernels
     bool enable_ds4_dense_opt = true; // Phase XT-8B-1/2: Xe2 SLM-X Multi-Row Q8_0/Q6_K/Q5_K + Dedicated Q5_K/GroupedQ5K/FusedQ6K
+    bool enable_ds4_verify_dp4a = true; // Phase XT-9B: Zero-W-SLM Q8_1 SoA INT8 dp4a 1-SG WG=16 / 2D M-Split Verify
+    bool ds4_lmhead_fp32 = false;     // Phase XT-9B safety switch: use zero-quant-error FP32 1-SG WG=16 for LM head if needed
+    bool ds4_verify_fp32_sg16 = false; // Phase XT-9B A/B mode: zero-quant-error FP32 1-SG WG=16 for all large-N projections
     bool enable_ds4_fastload = true;  // Phase XT-8B-3: FILE_FLAG_NO_BUFFERING double-buffered loader (0 OS page-cache pollution)
     bool enable_profile_stages = false;  // Phase XT-8B-2: 1-WI Pinned USM stage marker splitting prev_moe_gpu_ms vs dense_trunk_ms
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
@@ -604,6 +607,7 @@ public:
             dspark_.set_xmx_enabled(cfg_.enable_dspark_xmx);
             dspark_.set_moe_opt_enabled(cfg_.enable_ds4_moe_opt);
             dspark_.set_dense_opt_enabled(cfg_.enable_ds4_dense_opt);
+            dspark_.set_verify_dp4a_enabled(cfg_.enable_ds4_verify_dp4a);
         }
         load_dspark_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dsp0).count();
 
@@ -3712,9 +3716,12 @@ private:
                       const char* label = "dense") {
         if (!dt) { err = std::string("Ds4Engine: missing cached dense tensor ") + label; return false; }
         const size_t rb = own::cpu::traits::row_size(dt->ggml_type, (int64_t) K);
+        const bool is_lm_head = (label != nullptr && std::strcmp(label, "output.weight") == 0);
+        const bool use_fp32_sg = cfg_.ds4_verify_fp32_sg16 || (is_lm_head && cfg_.ds4_lmhead_fp32);
+        const bool use_dp4a = cfg_.enable_ds4_verify_dp4a && !use_fp32_sg;
         launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, x_stride, y_stride, acc,
                           &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill, cfg_.enable_ds4_xmx,
-                          cfg_.enable_ds4_dense_opt);
+                          cfg_.enable_ds4_dense_opt, use_dp4a, use_fp32_sg);
         return true;
     }
 
@@ -4084,9 +4091,12 @@ private:
         const DevTensor* dt = find_dense(name);
         if (!dt) { err = "Ds4Engine: missing dense tensor " + name; return false; }
         const size_t rb = own::cpu::traits::row_size(dt->ggml_type, (int64_t) K);
+        const bool is_lm_head = (name == "output.weight");
+        const bool use_fp32_sg = cfg_.ds4_verify_fp32_sg16 || (is_lm_head && cfg_.ds4_lmhead_fp32);
+        const bool use_dp4a = cfg_.enable_ds4_verify_dp4a && !use_fp32_sg;
         launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, x_stride, y_stride, acc,
                           &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill, cfg_.enable_ds4_xmx,
-                          cfg_.enable_ds4_dense_opt);
+                          cfg_.enable_ds4_dense_opt, use_dp4a, use_fp32_sg);
         return true;
     }
 
@@ -4482,12 +4492,13 @@ private:
                 const DevTensor* su = lp.ffn_up_shexp;
                 if (!sg || !su) { err = "missing shared expert gate/up"; return false; }
                 bool fused_ok = false;
-                if (cur_tc <= 6u && sg->ggml_type == su->ggml_type) {
+                if (cur_tc <= 8u && sg->ggml_type == su->ggml_type) {
                     const size_t rb_sh = own::cpu::traits::row_size(sg->ggml_type, (int64_t) D);
                     fused_ok = launch_fused_gate_up_swiglu(*q_, sg->ptr, su->ptr, rb_sh, sg->ggml_type,
                                                            ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
                                                            D, hp_.d_ff, hp_.swiglu_clamp, cfg_.enable_ds4_xmx,
-                                                           cfg_.enable_ds4_dense_opt);
+                                                           cfg_.enable_ds4_dense_opt, &xmx_scratch_,
+                                                           cfg_.enable_ds4_verify_dp4a);
                 }
                 if (!fused_ok) {
                     if (!dense_mm_ptr(sg, ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
@@ -4593,13 +4604,15 @@ private:
                 if (!launch_grouped_ds4_gemv(*q_, w_oa->ptr, rb_oa, w_oa->ggml_type,
                                              dev_o_micro_, dev_oa_micro_, cur_tc, hp_.output_group_count,
                                              hp_.output_lora_rank, group_in, q_full, oa_dim, cfg_.enable_ds4_xmx,
-                                             cfg_.enable_ds4_dense_opt)) {
+                                             cfg_.enable_ds4_dense_opt, &xmx_scratch_,
+                                             cfg_.enable_ds4_verify_dp4a)) {
                     for (uint32_t g = 0; g < hp_.output_group_count; ++g) {
                         launch_pack_strided(*q_, dev_o_micro_, dev_grp_in_, cur_tc, group_in, q_full, g * group_in);
                         const uint8_t* wg = w_oa->ptr + (size_t) g * (size_t) hp_.output_lora_rank * rb_oa;
                         launch_ds4_matmul(*q_, wg, rb_oa, w_oa->ggml_type, dev_grp_in_, dev_grp_out_,
                                           cur_tc, hp_.output_lora_rank, group_in, group_in, hp_.output_lora_rank,
-                                          false, nullptr, false, cfg_.enable_ds4_xmx, cfg_.enable_ds4_dense_opt);
+                                          false, &xmx_scratch_, false, cfg_.enable_ds4_xmx,
+                                          cfg_.enable_ds4_dense_opt, cfg_.enable_ds4_verify_dp4a);
                         launch_unpack_strided(*q_, dev_grp_out_, dev_oa_micro_, cur_tc, hp_.output_lora_rank,
                                               oa_dim, g * hp_.output_lora_rank);
                     }
@@ -5077,14 +5090,15 @@ private:
                     if (!launch_grouped_ds4_gemv(*q_, w_oa->ptr, rb_oa, w_oa->ggml_type,
                                                  dev_o_micro_, dev_oa_micro_, mc, hp_.output_group_count,
                                                  hp_.output_lora_rank, group_in, q_full, oa_dim, cfg_.enable_ds4_xmx,
-                                                 cfg_.enable_ds4_dense_opt)) {
+                                                 cfg_.enable_ds4_dense_opt, &xmx_scratch_,
+                                                 cfg_.enable_ds4_verify_dp4a)) {
                         for (uint32_t g = 0; g < hp_.output_group_count; ++g) {
                             launch_pack_strided(*q_, dev_o_micro_, dev_grp_in_, mc, group_in, q_full, g * group_in);
                             const uint8_t* wg = w_oa->ptr + (size_t) g * (size_t) hp_.output_lora_rank * rb_oa;
                             launch_ds4_matmul(*q_, wg, rb_oa, w_oa->ggml_type, dev_grp_in_, dev_grp_out_,
                                               mc, hp_.output_lora_rank, group_in, group_in, hp_.output_lora_rank,
                                               false, &xmx_scratch_, cfg_.enable_xmx_prefill, cfg_.enable_ds4_xmx,
-                                              cfg_.enable_ds4_dense_opt);
+                                              cfg_.enable_ds4_dense_opt, cfg_.enable_ds4_verify_dp4a);
                             launch_unpack_strided(*q_, dev_grp_out_, dev_oa_micro_, mc, hp_.output_lora_rank,
                                                   oa_dim, g * hp_.output_lora_rank);
                         }

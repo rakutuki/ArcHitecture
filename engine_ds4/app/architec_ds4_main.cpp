@@ -1995,6 +1995,129 @@ int run_sycl_selftest() {
                 std::fprintf(stderr, "[ds4-selftest] [PASS] Test 23a: Phase XT-9A Zero-Scratch On-the-Fly XMX Prefill (9 types, T=272 stream, scratch=%.2f MiB, max_rel_l2=%.3e)\n",
                              (256.0 * 8192.0 * 2.0 + 256.0 * 4.0) / (1024.0 * 1024.0), max_rel);
             }
+
+            // Test 23b: Phase XT-9B Zero-W-SLM Q8_1 SoA INT8 dp4a Verify (Single + FusedGU + Grouped + FP32 SG16 fallback)
+            {
+                archi_own::ds4_sycl::Ds4XmxScratch xsc{};
+                if (!xsc.alloc(q, 16ull * 16384ull, 16u)) {
+                    std::fprintf(stderr, "FAIL: Test 23b scratch alloc failed\n");
+                    return 1;
+                }
+                double min_cos = 1.0, min_cos_fg = 1.0;
+                auto check_cos = [&](const std::vector<float>& ref, const std::vector<float>& got,
+                                     double thr, double& track_min, const char* tag) -> bool {
+                    double dot = 0.0, nr = 0.0, ng = 0.0;
+                    for (size_t i = 0; i < ref.size(); ++i) {
+                        dot += (double) ref[i] * (double) got[i];
+                        nr  += (double) ref[i] * (double) ref[i];
+                        ng  += (double) got[i] * (double) got[i];
+                    }
+                    const double cos_v = dot / (std::sqrt(nr * ng) + 1e-18);
+                    if (cos_v < track_min) track_min = cos_v;
+                    if (cos_v < thr) {
+                        std::fprintf(stderr, "FAIL: Test 23b %s cos=%.7f (< %.4f)\n", tag, cos_v, thr);
+                        return false;
+                    }
+                    return true;
+                };
+                const uint32_t K = 1024u;
+                const uint32_t ms[] = {2u, 4u, 6u, 8u};
+                const uint32_t ns[] = {512u, 4096u};
+                const int32_t qts[] = {14, 13, 8};
+                for (uint32_t N : ns) {
+                    for (int32_t qt : qts) {
+                        const size_t rb = own::cpu::traits::row_size(qt, (int64_t) K);
+                        std::vector<uint8_t> hw((size_t) N * rb, 0u);
+                        for (size_t i = 0; i < hw.size(); ++i) hw[i] = (uint8_t) ((i * 53u + (size_t) qt * 17u + 11u) & 0xFFu);
+                        for (uint32_t r = 0; r < N; ++r) {
+                            if (qt == 8) {
+                                for (uint32_t b = 0; b < K / 32u; ++b) {
+                                    hw[r * rb + b * 34u + 0u] = 0x66u; hw[r * rb + b * 34u + 1u] = 0x2Au;
+                                }
+                            } else if (qt == 14) {
+                                for (uint32_t sb = 0; sb < K / 256u; ++sb) {
+                                    hw[r * rb + sb * 210u + 208u] = 0x66u; hw[r * rb + sb * 210u + 209u] = 0x2Au;
+                                }
+                            } else {
+                                for (uint32_t sb = 0; sb < K / 256u; ++sb) {
+                                    hw[r * rb + sb * 176u + 0u] = 0x66u; hw[r * rb + sb * 176u + 1u] = 0x2Au;
+                                    hw[r * rb + sb * 176u + 2u] = 0x33u; hw[r * rb + sb * 176u + 3u] = 0x29u;
+                                }
+                            }
+                        }
+                        auto* d_w = sycl::malloc_device<uint8_t>(hw.size(), q);
+                        q.memcpy(d_w, hw.data(), hw.size()).wait();
+                        for (uint32_t M : ms) {
+                            std::vector<float> hx((size_t) M * K);
+                            for (size_t i = 0; i < hx.size(); ++i) hx[i] = std::sin((float) (i * 0.029f + M)) * 0.6f;
+                            auto* d_x = sycl::malloc_device<float>(hx.size(), q);
+                            auto* d_ref = sycl::malloc_device<float>((size_t) M * N, q);
+                            auto* d_got = sycl::malloc_device<float>((size_t) M * N, q);
+                            q.memcpy(d_x, hx.data(), hx.size() * sizeof(float)).wait();
+                            std::vector<float> yref((size_t) M * N), ygot((size_t) M * N);
+
+                            // Single GEMM (Split-K for N=512, 1-SG WG=16 Zero-Barrier for N=4096)
+                            archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_ref, M, N, K, K, N, false, nullptr, false, false, false, false);
+                            archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_got, M, N, K, K, N, false, &xsc, false, false, true, true);
+                            q.wait();
+                            q.memcpy(yref.data(), d_ref, yref.size() * sizeof(float));
+                            q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
+                            if (!check_cos(yref, ygot, 0.9995, min_cos, "single_dp4a")) return 1;
+
+                            // Fused Gate+Up+SwiGLU (M=2..6 vs FP32 ref; nonlinear SwiGLU squares input error)
+                            if (M <= 6u) {
+                                archi_own::ds4_sycl::launch_fused_gate_up_swiglu(q, d_w, d_w, rb, qt, d_x, d_ref, M, N, K, K, N, 10.0f, false, false, nullptr, false);
+                                archi_own::ds4_sycl::launch_fused_gate_up_swiglu(q, d_w, d_w, rb, qt, d_x, d_got, M, N, K, K, N, 10.0f, false, true, &xsc, true);
+                                q.wait();
+                                q.memcpy(yref.data(), d_ref, yref.size() * sizeof(float));
+                                q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
+                                if (!check_cos(yref, ygot, 0.9985, min_cos_fg, "fused_gu_dp4a")) return 1;
+                            }
+
+                            // Grouped GEMM (G=2, N_g=256, K_g=512)
+                            if (N == 512u) {
+                                const uint32_t G = 2u, Ng = 256u, Kg = 512u;
+                                const size_t rbg = own::cpu::traits::row_size(qt, (int64_t) Kg);
+                                archi_own::ds4_sycl::launch_grouped_ds4_gemv(q, d_w, rbg, qt, d_x, d_got, M, G, Ng, Kg, K, N, false, true, &xsc, true);
+                                for (uint32_t g = 0u; g < G; ++g) {
+                                    archi_own::ds4_sycl::launch_ds4_matmul(
+                                        q, d_w + (size_t) g * Ng * rbg, rbg, qt, d_x + (size_t) g * Kg,
+                                        d_ref + (size_t) g * Ng, M, Ng, Kg, K, N, false, nullptr, false, false, false, false);
+                                }
+                                q.wait();
+                                q.memcpy(yref.data(), d_ref, yref.size() * sizeof(float));
+                                q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
+                                if (!check_cos(yref, ygot, 0.9995, min_cos, "grouped_dp4a")) return 1;
+                            }
+
+                            // Zero-quant-error FP32 1-SG WG=16 fallback check (Q6_K, Q5_K, Q8_0)
+                            if (N == 4096u && M == 6u) {
+                                archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_ref, M, N, K, K, N, false, nullptr, false, false, false, false, false);
+                                archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_got, M, N, K, K, N, false, nullptr, false, false, false, false, true);
+                                q.wait();
+                                q.memcpy(yref.data(), d_ref, yref.size() * sizeof(float));
+                                q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
+                                double nd = 0.0, nr = 0.0;
+                                for (size_t i = 0; i < yref.size(); ++i) {
+                                    const double d = (double) ygot[i] - (double) yref[i];
+                                    nd += d * d; nr += (double) yref[i] * (double) yref[i];
+                                }
+                                const double rel = std::sqrt(nd) / (std::sqrt(nr) + 1e-12);
+                                if (rel > 1e-5) {
+                                    std::fprintf(stderr, "FAIL: Test 23b FP32 SG16 qt=%d fallback rel=%.3e\n", qt, rel);
+                                    return 1;
+                                }
+                            }
+
+                            sycl::free(d_x, q); sycl::free(d_ref, q); sycl::free(d_got, q);
+                        }
+                        sycl::free(d_w, q);
+                    }
+                }
+                xsc.free(q);
+                std::fprintf(stderr, "[ds4-selftest] [PASS] Test 23b: Phase XT-9B Zero-W-SLM dp4a Verify (Q6_K/Q5_K/Q8_0 x M=2..8 x N=512/4096 + FusedGU + Grouped + FP32 SG16, min_cos=%.7f fused_min_cos=%.7f)\n",
+                             min_cos, min_cos_fg);
+            }
         }
 
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
@@ -2796,6 +2919,9 @@ int main(int argc, char** argv) {
         else if (a == "--dspark-xmx") cfg.enable_dspark_xmx = (std::atoi(need("--dspark-xmx").c_str()) != 0);
         else if (a == "--ds4-moe-opt") cfg.enable_ds4_moe_opt = (std::atoi(need("--ds4-moe-opt").c_str()) != 0);
         else if (a == "--ds4-dense-opt") cfg.enable_ds4_dense_opt = (std::atoi(need("--ds4-dense-opt").c_str()) != 0);
+        else if (a == "--ds4-verify-dp4a") cfg.enable_ds4_verify_dp4a = (std::atoi(need("--ds4-verify-dp4a").c_str()) != 0);
+        else if (a == "--ds4-lmhead-fp32") cfg.ds4_lmhead_fp32 = (std::atoi(need("--ds4-lmhead-fp32").c_str()) != 0);
+        else if (a == "--ds4-verify-fp32-sg16") cfg.ds4_verify_fp32_sg16 = (std::atoi(need("--ds4-verify-fp32-sg16").c_str()) != 0);
         else if (a == "--ds4-fastload") cfg.enable_ds4_fastload = (std::atoi(need("--ds4-fastload").c_str()) != 0);
         else if (a == "--profile-stages") cfg.enable_profile_stages = (std::atoi(need("--profile-stages").c_str()) != 0);
         else if (a == "--pcie-split") cfg.enable_pcie_split = (std::atoi(need("--pcie-split").c_str()) != 0);
