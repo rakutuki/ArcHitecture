@@ -5552,14 +5552,17 @@ inline void launch_mg_gemv_t1_pair(sycl::queue& q,
         launch_mg_q80_gemv_t1_pair(q, W1, Y1, W2, Y2, d_ggml_q81, N, K);
         return;
     }
-    // Phase MG-6B: Homogeneous IQ4_XS + IQ4_XS split-K pair fusion (direct FmtIQ4XS<1> -> zero unused SPIR-V!)
-    if (gtype1 == kMgGgmlIQ4_XS && gtype2 == kMgGgmlIQ4_XS && (K % 256u) == 0u && d_ggml_q81 != nullptr) {
-        const int cfg = own::mmvq_b70::pick_cfg(static_cast<int>(kMgGgmlIQ4_XS), 0, static_cast<int>(K), static_cast<int>(N));
-        own::mmvq_b70::launch_var<own::mmvq_b70::FmtIQ4XS, 1>(q, W1, d_ggml_q81, Y1, static_cast<int>(K), static_cast<int>(N), cfg, W2, Y2);
-        return;
+    // Phase MG-6.1C: Homogeneous IQ/K-Quant pair fusion (SIMD16 + SLM codebook, 1 launch & shared L1/L2 Xq)
+    if (gtype1 == gtype2 && gtype1 != kMgGgmlQ4_K && d_ggml_q81 != nullptr &&
+        mg_gtype_has_zero_scratch_xmx(gtype1, K)) {
+        if (launch_mg_iq_gemv_t1(q, W1, gtype1, d_ggml_q81, Y1, N, K, false, W2, Y2)) {
+            return;
+        }
     }
-    // Phase MG-6B: Optional WG-partitioned heterogeneous pair fusion (A/B controlled via ARCHI_MG_MIXED_PAIR)
-    if (d_ggml_q81 != nullptr && detail_mg_iq::mg_mixed_pair_mode() >= 1 &&
+    // Phase MG-6.1C: WG-partitioned heterogeneous pair fusion (default ON via ARCHI_MG_MIXED_PAIR=1; 0=kill-switch)
+    // Guard: if either side is IQ4_XS at small N (<= 2048), fall through to Split-K `FmtIQ4XS` single launches.
+    const bool iq4xs_small_n_guard = (gtype1 == kMgGgmlIQ4_XS || gtype2 == kMgGgmlIQ4_XS) && (N <= 2048u);
+    if (!iq4xs_small_n_guard && d_ggml_q81 != nullptr && detail_mg_iq::mg_mixed_pair_mode() >= 1 &&
         mg_gtype_uses_q81(gtype1) && mg_gtype_uses_q81(gtype2)) {
         if (launch_mg_iq_gemv_t1_mixed_pair(q, W1, gtype1, Y1, W2, gtype2, Y2, d_ggml_q81, N, K)) {
             return;
@@ -5847,6 +5850,15 @@ inline void launch_mg_gemm_multicol_pair(sycl::queue& q,
         d_x_qs != nullptr && d_x_ds != nullptr && mg_gtype_has_zero_scratch_xmx(gtype1, K) &&
         detail_mg_q::mg_device_supports_int8_xmx_cached(q.get_device())) {
         if (launch_mg_iq_vnni_xmx_soa(q, W1, W2, gtype1, d_x_qs, d_x_ds, Y1, Y2, T, N, K, false, d_active_m)) {
+            return;
+        }
+    }
+    // Phase MG-6.1B: WG-uniform heterogeneous pair fusion on Zero-Scratch INT8 XMX (A/B controlled via ARCHI_MG_MIXED_PAIR >= 2)
+    if (T >= 2u && gtype1 != gtype2 && detail_mg_iq::mg_mixed_pair_mode() >= 2 &&
+        d_x_qs != nullptr && d_x_ds != nullptr &&
+        mg_gtype_has_zero_scratch_xmx(gtype1, K) && mg_gtype_has_zero_scratch_xmx(gtype2, K) &&
+        detail_mg_q::mg_device_supports_int8_xmx_cached(q.get_device())) {
+        if (launch_mg_iq_vnni_xmx_mixed_pair_soa(q, W1, gtype1, Y1, W2, gtype2, Y2, d_x_qs, d_x_ds, T, N, K, d_active_m)) {
             return;
         }
     }

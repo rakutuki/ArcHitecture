@@ -508,6 +508,40 @@ int main() {
                            archi_mg::mg_ggml_type_name(t2)).c_str());
             }
 
+            // Phase MG-6.1B: Direct WG-uniform heterogeneous Multi-Col pair test (M=8 active=5, M=16 active=11)
+            if (has_i8_xmx && t1 != t2) {
+                for (auto [Tp, act_m] : std::vector<std::pair<uint32_t, uint32_t>>{{8u, 5u}, {16u, 11u}}) {
+                    std::vector<float> rm1, rm2;
+                    std::vector<float> gm1(static_cast<size_t>(Tp) * N, -555.0f);
+                    std::vector<float> gm2(static_cast<size_t>(Tp) * N, -555.0f);
+                    cpu_matmul_ref(h_w1, t1, h_x, rm1, act_m, N, K);
+                    cpu_matmul_ref(h_w2, t2, h_x, rm2, act_m, N, K);
+                    q.memcpy(d_y, gm1.data(), gm1.size() * sizeof(float));
+                    q.memcpy(d_y2, gm2.data(), gm2.size() * sizeof(float));
+                    const uint32_t* act_ptr = (act_m < Tp) ? d_active_m : nullptr;
+                    if (act_ptr) q.memcpy(d_active_m, &act_m, sizeof(uint32_t));
+                    archi_mg::kernels::launch_mg_quantize_q81_soa(q, d_x, d_qs, d_ds, Tp, K, act_ptr);
+                    const bool ok_mx = archi_mg::kernels::launch_mg_iq_vnni_xmx_mixed_pair_soa(
+                        q, d_w1, t1, d_y, d_w2, t2, d_y2, d_qs, d_ds, Tp, N, K, act_ptr);
+                    MG6_CHECK(ok_mx, "launch_mg_iq_vnni_xmx_mixed_pair_soa returned true");
+                    q.memcpy(gm1.data(), d_y, gm1.size() * sizeof(float));
+                    q.memcpy(gm2.data(), d_y2, gm2.size() * sizeof(float)).wait();
+                    const double em1 = rel_l2_err(gm1.data(), rm1.data(), static_cast<size_t>(act_m) * N, ma1);
+                    const double em2 = rel_l2_err(gm2.data(), rm2.data(), static_cast<size_t>(act_m) * N, ma2);
+                    MG6_CHECK(em1 < 0.025 && em2 < 0.025,
+                              (std::string("MixedXMX T=") + std::to_string(Tp) + " act=" + std::to_string(act_m) + " " +
+                               archi_mg::mg_ggml_type_name(t1) + "+" + archi_mg::mg_ggml_type_name(t2) +
+                               " e1=" + std::to_string(em1) + " e2=" + std::to_string(em2)).c_str());
+                    if (act_m < Tp) {
+                        bool tail_ok = true;
+                        for (size_t i = static_cast<size_t>(act_m) * N; i < gm1.size(); ++i) {
+                            if (gm1[i] != -555.0f || gm2[i] != -555.0f) { tail_ok = false; break; }
+                        }
+                        MG6_CHECK(tail_ok, "MixedXMX d_active_m tail preserved");
+                    }
+                }
+            }
+
             sycl::free(d_w1, q);
             sycl::free(d_w2, q);
         }
@@ -614,6 +648,44 @@ int main() {
         MG6_CHECK(c_258v.gear3_enter_threshold() > c_b70.gear3_enter_threshold(), "258V higher ratio raises Gear3 enter");
         MG6_CHECK(c_258v.gear3_exit_threshold() > c_b70.gear3_exit_threshold(), "258V higher ratio raises Gear3 exit");
         MG6_CHECK(c_258v.gear2_full_streak_for_gear3() == 3u, "258V requires 3 consecutive 8/8 accepts for Gear3");
+    }
+
+    // 3d. Phase MG-6.1A/C ALU parity (ksigns odd-parity & IQ4_NL SWAR) + default MIXED_PAIR=1 check
+    {
+        bool ksigns_ok = true;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            if (archi_mg::kernels::detail_mg_iq::mg_ksigns_byte(i) != own::iq_ggml::ksigns_iq2xs[i]) {
+                ksigns_ok = false;
+                break;
+            }
+            // Also verify high bit ignored when raw >= 128
+            if (archi_mg::kernels::detail_mg_iq::mg_ksigns_byte(i | 0x80u) != own::iq_ggml::ksigns_iq2xs[i]) {
+                ksigns_ok = false;
+                break;
+            }
+        }
+        MG6_CHECK(ksigns_ok, "mg_ksigns_byte 128/128 bit-exact vs ksigns_iq2xs");
+
+        bool iq4_swar_ok = true;
+        for (uint32_t a = 0u; a < 16u; ++a) {
+            const uint32_t b = (a + 3u) & 15u, c = (a + 7u) & 15u, d = (a + 11u) & 15u;
+            const uint32_t packed_lo = a | (b << 8) | (c << 16) | (d << 24);
+            const uint32_t got = archi_mg::kernels::detail_mg_iq::mg_iq4_lut4_swar(packed_lo);
+            const uint8_t e0 = static_cast<uint8_t>(own::iq_ggml::kvalues_iq4nl[a]);
+            const uint8_t e1 = static_cast<uint8_t>(own::iq_ggml::kvalues_iq4nl[b]);
+            const uint8_t e2 = static_cast<uint8_t>(own::iq_ggml::kvalues_iq4nl[c]);
+            const uint8_t e3 = static_cast<uint8_t>(own::iq_ggml::kvalues_iq4nl[d]);
+            const uint32_t exp = static_cast<uint32_t>(e0) | (static_cast<uint32_t>(e1) << 8) |
+                                 (static_cast<uint32_t>(e2) << 16) | (static_cast<uint32_t>(e3) << 24);
+            if (got != exp) { iq4_swar_ok = false; break; }
+        }
+        MG6_CHECK(iq4_swar_ok, "mg_iq4_lut4_swar 16/16 bit-exact vs kvalues_iq4nl");
+
+        const char* env_mp = std::getenv("ARCHI_MG_MIXED_PAIR");
+        if (!env_mp || !env_mp[0]) {
+            MG6_CHECK(archi_mg::kernels::detail_mg_iq::mg_mixed_pair_mode() >= 1,
+                      "mg_mixed_pair_mode defaults to >= 1 in Phase MG-6.1C");
+        }
     }
 
     std::error_code ec;
