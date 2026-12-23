@@ -866,15 +866,23 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         for (const char* non_m5 : {
                  "--pack", "--pack-dir", "--native", "--ple-gguf", "--ple-io", "--mirror-experts",
                  "--engram-gguf", "--dspark-gguf", "--dspark", "--expert-cache", "--mtp",
-                 "--loop-adapter", "--loop-mode", "--loop-passes", "--spec", "--kv",
-                 "--pcie-frac", "--prefill", "--draft-vocab", "--batch", "--vision",
+                 "--loop-adapter", "--loop-mode", "--loop-passes", "--spec", "--spec-min-p",
+                 "--spec-window", "--suffix-draft", "--adapt-every", "--kv",
+                 "--pcie-frac", "--prefill", "--draft-vocab", "--batch",
                  "--expert-used", "--expert-cum-mass", "--expert-adapt-start-layer",
                  "--expert-min-used", "--l1-dynamic-promote", "--l1-promote-hits",
-                 "--conversation-cache-mib"}) {
+                 "--conversation-cache-mib", "--conversation-cache-min-free-mib",
+                 "--conversation-cache-park-gain", "--conversation-cache-min-tokens",
+                 "--conversation-save", "--conversation-save-checkpoints",
+                 "--conversation-save-mib", "--conversation-save-hours",
+                 "--expert-profile-save", "--expert-profile-save-every"}) {
             remove_arg_flag(*args, non_m5);
         }
         set_arg_switch(*args, "--vision", false);
         set_arg_switch(*args, "--no-l1-dynamic-promote", false);
+        set_arg_switch(*args, "--prompt-cache-tail", false);
+        set_arg_switch(*args, "--prompt-cache-spread", false);
+        set_arg_switch(*args, "--conversation-save-compress", false);
         if (!cfg.m5_model_gguf.empty()) {
             set_arg_flag(*args, "--model", cfg.m5_model_gguf);
         }
@@ -915,6 +923,7 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.erase("ds4_speed_mode");
         doc.erase("expert_profile_save");
         doc.erase("conversation_save");
+        doc.erase("conversation_save_compress");
     } else if (is_mg_cfg) {
         // ArcHitecture-MG reads top-level model/mmproj/dflash/draft_gear/max_context/prefill_chunk keys
         // in own/serve/server.py (_build_mg_service); strip all non-MG CLI args so H/Q4/DS4/M5 flags never leak.
@@ -931,9 +940,12 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         doc.erase("ds4_speed_mode");
         doc.erase("expert_profile_save");
         doc.erase("conversation_save");
+        doc.erase("conversation_save_compress");
         doc.erase("m5_pack_cache_disabled");
     } else if (is_ds4_cfg) {
-        // Phase XT-9: Strip all H / Q4 / M5 / MG-only flags so architec-ds4.exe never receives unsupported options.
+        // Phase XT-9 / v1.17.1: Strip all H / Q4 / M5 / MG-only flags so architec-ds4.exe never receives unsupported options.
+        // Value-taking flags use remove_arg_flag(); standalone boolean switches MUST use set_arg_switch(..., false)
+        // so they never consume the following flag token.
         for (const char* non_ds4 : {
                  "--model", "--pack-cache", "--trunk-precision", "--vram-min-free-mib",
                  "--max-think-frac", "--pack", "--native", "--ple-gguf", "--ple-io",
@@ -941,8 +953,16 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
                  "--suffix-draft", "--adapt-every", "--draft-vocab", "--pcie-frac",
                  "--prefill", "--batch", "--expert-cache",
                  "--loop-adapter", "--loop-mode", "--loop-passes",
-                 "--conversation-cache-mib", "--prompt-cache-tail"}) {
+                 "--conversation-cache-mib", "--conversation-cache-min-free-mib",
+                 "--conversation-cache-park-gain", "--conversation-cache-min-tokens",
+                 "--conversation-save", "--conversation-save-checkpoints",
+                 "--conversation-save-mib", "--conversation-save-hours",
+                 "--expert-profile-save", "--expert-profile-save-every"}) {
             remove_arg_flag(*args, non_ds4);
+        }
+        for (const char* non_ds4_sw : {
+                 "--prompt-cache-tail", "--prompt-cache-spread", "--conversation-save-compress"}) {
+            set_arg_switch(*args, non_ds4_sw, false);
         }
         std::error_code ds4_ec;
         fs::path ds4_base;
@@ -999,18 +1019,82 @@ inline JsonValue apply_config_to_json(const LauncherConfig& cfg) {
         } else if (cfg.expert_profile_cleared) {
             remove_arg_flag(*args, "--expert-profile");
         }
+        // Supply safe DS4 production defaults when switching from H/Q4/M5/MG without DS4-specific runtime flags.
+        if (get_arg_flag(*args, "--threads").empty()) {
+            set_arg_flag(*args, "--threads", "16");
+        }
+        if (get_arg_flag(*args, "--pcie-split").empty() && !has_arg_switch(*args, "--no-pcie-split")) {
+            set_arg_flag(*args, "--pcie-split", "1");
+        }
+        if (get_arg_flag(*args, "--l2-gpu-split").empty() && get_arg_flag(*args, "--l2-gpu-ratio").empty()) {
+            set_arg_flag(*args, "--l2-gpu-split", "1.0");
+        }
+        if (get_arg_flag(*args, "--l2-gb").empty()) {
+            set_arg_flag(*args, "--l2-gb", "42.5");
+        }
+        if (get_arg_flag(*args, "--vram-reserve-gb").empty() && get_arg_flag(*args, "--vram-reserve-mib").empty()) {
+            set_arg_flag(*args, "--vram-reserve-gb", "1.2");
+        }
+        if (get_arg_flag(*args, "--engram-lru-mb").empty()) {
+            set_arg_flag(*args, "--engram-lru-mb", "1024");
+        }
+        if (!eff_dspark.empty() && !has_arg_switch(*args, "--no-dspark")) {
+            if (get_arg_flag(*args, "--dspark-draft-max").empty()) {
+                set_arg_flag(*args, "--dspark-draft-max", "5");
+            }
+            if (get_arg_flag(*args, "--dspark-p-min").empty()) {
+                set_arg_flag(*args, "--dspark-p-min", "0.45");
+            }
+        }
         if (cfg.max_context > 0) {
             set_arg_flag(*args, cfg.ctx_flag_uses_max_ctx ? "--max-ctx" : "--max-context", std::to_string(cfg.max_context));
         }
         doc.erase("m5_pack_cache_disabled");
         doc.erase("conversation_save");
+        doc.erase("conversation_save_compress");
+        doc.erase("conversation_save_checkpoints");
+        doc.erase("conversation_save_mib");
+        doc.erase("conversation_save_hours");
         if (cfg.ready_timeout_s > 0) {
             doc.set("ready_timeout_s", JsonValue::make_int(cfg.ready_timeout_s));
         }
         if (!cfg.expert_profile_save.empty()) {
-            doc.set("expert_profile_save", JsonValue::make_string(cfg.expert_profile_save));
+            const std::string low_save = to_lower_ascii(cfg.expert_profile_save);
+            bool allow_save = (low_save.find("ud-iq4-xs") == std::string::npos &&
+                               low_save.find("ud_iq4_xs") == std::string::npos &&
+                               low_save.find("iq3") == std::string::npos &&
+                               low_save.find("qwen") == std::string::npos &&
+                               low_save.find("gyro") == std::string::npos);
+            const fs::path save_p = ds4_resolve(cfg.expert_profile_save);
+            if (allow_save && fs::is_regular_file(save_p, ds4_ec)) {
+                uint32_t nl = 0, ne = 0;
+                if (!inspect_expert_profile_dims(save_p, nl, ne) || nl != 40u || ne != 320u) {
+                    allow_save = false;
+                }
+            }
+            if (allow_save) {
+                doc.set("expert_profile_save", JsonValue::make_string(cfg.expert_profile_save));
+            } else {
+                doc.erase("expert_profile_save");
+            }
         } else if (cfg.expert_profile_save_cleared) {
             doc.erase("expert_profile_save");
+        }
+        if (auto* env_obj = doc.find_mut("env"); env_obj && env_obj->is_object()) {
+            for (const char* non_ds4_env : {
+                     "ARCHI_ARENA_LOW_RAM", "ARCHI_ARENA_LARGE_PAGES", "ARCHI_ROUTE_PRIOR",
+                     "ARCHI_KVA", "ARCHI_SERVE_SKIP_CAPTURE", "ARCHI_DRAFT_COST_LOG",
+                     "ARCHI_DRAFT_COST_ROBUST", "ARCHI_ATTN_MERGE_ACTIVE", "ARCHI_GR_UP_V2",
+                     "ARCHI_GR_UP_OWN", "ARCHI_HC_DOWN_OWN", "ARCHI_ROUTER_OWN",
+                     "ARCHI_POLICY_OWN", "ARCHI_EXPERT_OWN", "ARCHI_ROUTE_TOP10_SKIP"}) {
+                env_obj->erase(non_ds4_env);
+            }
+            if (!env_obj->find("ZES_ENABLE_SYSMAN")) {
+                env_obj->set("ZES_ENABLE_SYSMAN", JsonValue::make_string("1"));
+            }
+            if (!env_obj->find("SYCL_CACHE_PERSISTENT")) {
+                env_obj->set("SYCL_CACHE_PERSISTENT", JsonValue::make_string("0"));
+            }
         }
         args = doc.find_mut("args");
     } else {
@@ -5425,6 +5509,13 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             cfg.has_ds4_speed_mode = true;
             cfg.cvec_layer_start = 4;
             cfg.cvec_layer_end = 36;
+            cfg.native_gguf.clear();
+            cfg.ple_gguf.clear();
+            cfg.mtp_spec.clear();
+            cfg.expert_cache.clear();
+            cfg.conversation_save.clear();
+            cfg.expert_profile_save.clear();
+            cfg.expert_profile_save_cleared = true;
             if (st.has_mirror_experts) cfg.mirror_experts = wide_to_utf8(st.mirror_experts.wstring());
             if (st.has_engram_gguf) cfg.engram_gguf = wide_to_utf8(st.engram_gguf.wstring());
             if (st.has_dspark_gguf) cfg.dspark_gguf = wide_to_utf8(st.dspark_gguf.wstring());

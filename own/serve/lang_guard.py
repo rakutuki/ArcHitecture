@@ -928,7 +928,7 @@ class LangGuardManager:
                 r = m.get("role")
                 if r == "user":
                     last_user_txt = _msg_text(m)
-                elif r == "system":
+                elif r in ("system", "developer"):
                     sys_texts.append(_msg_text(m))
             # Not a Japanese-expecting request (no kana): pure English / Chinese / Korean / code pass untouched.
             if not _has_kana(last_user_txt):
@@ -993,7 +993,7 @@ class LangGuardManager:
             for m in messages:
                 if not isinstance(m, dict):
                     continue
-                if m.get("role") in ("system", "user", "tool"):
+                if m.get("role") in ("system", "developer", "user", "tool"):
                     for ch in _msg_text(m):
                         if include_zh and is_non_jis_hanzi(ch):
                             conv_zh.add(ch)

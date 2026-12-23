@@ -947,6 +947,164 @@ void test_xt9_ds4_cvec_isolation_and_asset_autofill(const fs::path& root) {
     CHECK(joined_ov.find(L"--extra-arg=512 ") != std::wstring::npos);
 }
 
+void test_h_to_x_and_m5_switch_strips_all_conv_cache_flags_and_restores_ds4_defaults(const fs::path& root) {
+    const fs::path work = root / L"h_to_x_switch_clean";
+    const fs::path bin_dir = work / L"bin";
+    write_text(bin_dir / L"architec.exe", "MZ");
+    write_text(bin_dir / L"architec-ds4.exe", "MZ");
+    write_text(bin_dir / L"architec-m5.exe", "MZ");
+    write_text(bin_dir / L"architec-vision.exe", "MZ");
+    write_text(bin_dir / L"architec-ds4-vision.exe", "MZ");
+
+    const fs::path p320 = work / L"ds4_pack" / L"pack_iq1s_p320";
+    write_dummy_pack(p320, "DeepSeek-V4.1-Flash-1214-IQ1_S-00001-of-00006.gguf", "deepseek41");
+    write_text(p320 / L"dense.bin", "DENSE");
+    write_text(p320 / L"experts.bin", "EXP");
+    write_text(p320 / L"mmproj-Q8_0.gguf", "GGUF");
+    write_text(p320 / L"header_shard1.gguf", "GGUF");
+    {
+        std::ofstream ofs(p320 / L"expert-profile-init.bin", std::ios::binary);
+        const uint32_t hdr[6] = {0x50525453u, 1u, 40u, 320u, 100u, 0u};
+        ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    }
+    const fs::path def_mir = work / L"mirror" / L"experts.bin";
+    const fs::path def_eng = work / L"mirror" / L"engram_mxfp8.bin";
+    const fs::path def_dsp = work / L"dspark" / L"dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf";
+    write_text(def_mir, "MIR");
+    write_text(def_eng, "ENG");
+    write_text(def_dsp, "DSP");
+
+    auto jesc = [](const std::string& s) {
+        std::string out;
+        out.reserve(s.size() + 16);
+        for (char c : s) {
+            if (c == '\\') out += "\\\\";
+            else if (c == '"') out += "\\\"";
+            else out.push_back(c);
+        }
+        return out;
+    };
+
+    // Exact H prod-architec-v1170.json structure including standalone switches --prompt-cache-tail / --prompt-cache-spread
+    // and value-taking --conversation-cache-* flags + H-only expert_profile_save / env.
+    const std::string h_prod_json =
+        "{"
+        "\"exe\":\"" + jesc(wide_to_utf8((bin_dir / L"architec.exe").wstring())) + "\","
+        "\"args\":["
+        "\"--pack\",\"models/packs/ud_iq4_xs\","
+        "\"--native\",\"models/gguf/ud_iq4_xs/Qwen3.8-00001.gguf\","
+        "\"--ple-gguf\",\"models/gguf/ud_iq4_xs/Qwen3.8-00004.gguf\","
+        "\"--expert-profile\",\"data/expert-profile.bin\","
+        "\"--expert-cache\",\"auto\","
+        "\"--pcie-frac\",\"0.00\","
+        "\"--prefill\",\"auto\","
+        "\"--spec\",\"4\","
+        "\"--mtp\",\"models/mtp/rt\","
+        "\"--max-context\",\"262144\","
+        "\"--kv\",\"int8\","
+        "\"--spec-min-p\",\"0.70\","
+        "\"--conversation-cache-mib\",\"3072\","
+        "\"--conversation-cache-min-free-mib\",\"512\","
+        "\"--prompt-cache-tail\","
+        "\"--conversation-cache-park-gain\",\"2048\","
+        "\"--prompt-cache-spread\","
+        "\"--conversation-cache-min-tokens\",\"8192\""
+        "],"
+        "\"cwd\":\"" + jesc(wide_to_utf8(work.wstring())) + "\","
+        "\"model_name\":\"architec-ud-iq4-xs\","
+        "\"env\":{\"ZES_ENABLE_SYSMAN\":\"1\",\"ARCHI_ROUTE_PRIOR\":\"1.5\",\"ARCHI_KVA\":\"1\",\"ARCHI_POLICY_OWN\":\"2\"},"
+        "\"conversation_save\":\"data/conv-sessions-ud-iq4-xs\","
+        "\"conversation_save_compress\":true,"
+        "\"expert_profile_save\":\"data/expert-profile-ud-iq4-xs-learned.bin\","
+        "\"keepwarm\":25,"
+        "\"vision\":{\"exe\":\"" + jesc(wide_to_utf8((bin_dir / L"architec-vision.exe").wstring())) + "\"}"
+        "}";
+
+    LauncherConfig cfg;
+    CHECK(load_config_from_json_string(h_prod_json, cfg));
+    Ds4DefaultAssetPaths ddefs;
+    ddefs.pack_p320 = p320;
+    ddefs.mirror_p320 = def_mir;
+    ddefs.engram_mxfp8 = def_eng;
+    ddefs.dspark_compact = def_dsp;
+    apply_factory_profile(FactoryProfileKind::X, cfg, work, work / L"models", nullptr, ddefs);
+
+    const fs::path out_x = work / L"launcher-active-x.json";
+    CHECK(save_config_file(out_x, cfg));
+    LauncherConfig rt;
+    CHECK(load_config_file(out_x, rt));
+    const JsonValue* rt_args = rt.raw_json.find("args");
+    CHECK(rt_args != nullptr && rt_args->is_array());
+    if (rt_args && rt_args->is_array()) {
+        // Zero leftover H flags or orphan numeric tokens (like "2048" from --prompt-cache-tail bug).
+        for (const auto& item : rt_args->aval) {
+            CHECK(item.is_string());
+            CHECK(item.sval != "2048");
+            CHECK(item.sval != "--conversation-cache-mib");
+            CHECK(item.sval != "--conversation-cache-min-free-mib");
+            CHECK(item.sval != "--prompt-cache-tail");
+            CHECK(item.sval != "--conversation-cache-park-gain");
+            CHECK(item.sval != "--prompt-cache-spread");
+            CHECK(item.sval != "--conversation-cache-min-tokens");
+            CHECK(item.sval != "--native");
+            CHECK(item.sval != "--ple-gguf");
+            CHECK(item.sval != "--kv");
+            CHECK(item.sval != "--mtp");
+            CHECK(item.sval != "--spec");
+        }
+        // DS4 safe production defaults auto-populated.
+        CHECK(get_arg_flag(*rt_args, "--pack-dir") == wide_to_utf8(p320.wstring()));
+        CHECK(get_arg_flag(*rt_args, "--mirror-experts") == wide_to_utf8(def_mir.wstring()));
+        CHECK(get_arg_flag(*rt_args, "--engram-gguf") == wide_to_utf8(def_eng.wstring()));
+        CHECK(get_arg_flag(*rt_args, "--dspark-gguf") == wide_to_utf8(def_dsp.wstring()));
+        CHECK(get_arg_flag(*rt_args, "--l2-gb") == "42.5");
+        CHECK(get_arg_flag(*rt_args, "--vram-reserve-gb") == "1.2");
+        CHECK(get_arg_flag(*rt_args, "--threads") == "16");
+        CHECK(get_arg_flag(*rt_args, "--pcie-split") == "1");
+        CHECK(get_arg_flag(*rt_args, "--l2-gpu-split") == "1.0");
+        CHECK(get_arg_flag(*rt_args, "--engram-lru-mb") == "1024");
+        CHECK(get_arg_flag(*rt_args, "--dspark-draft-max") == "5");
+        CHECK(get_arg_flag(*rt_args, "--dspark-p-min") == "0.45");
+    }
+    // Top-level H artifacts stripped.
+    CHECK(rt.raw_json.find("conversation_save") == nullptr);
+    CHECK(rt.raw_json.find("conversation_save_compress") == nullptr);
+    CHECK(rt.raw_json.find("expert_profile_save") == nullptr);
+    const JsonValue* env_obj = rt.raw_json.find("env");
+    CHECK(env_obj != nullptr && env_obj->is_object());
+    if (env_obj && env_obj->is_object()) {
+        CHECK(env_obj->find("ARCHI_ROUTE_PRIOR") == nullptr);
+        CHECK(env_obj->find("ARCHI_KVA") == nullptr);
+        CHECK(env_obj->find("ARCHI_POLICY_OWN") == nullptr);
+        CHECK(env_obj->find("ZES_ENABLE_SYSMAN") != nullptr);
+        CHECK(env_obj->find("SYCL_CACHE_PERSISTENT") != nullptr);
+    }
+
+    // Also verify H -> M5 strips all conversation/prompt-cache flags without leaving orphan "2048".
+    LauncherConfig cfg_m5;
+    CHECK(load_config_from_json_string(h_prod_json, cfg_m5));
+    cfg_m5.exe = wide_to_utf8((bin_dir / L"architec-m5.exe").wstring());
+    cfg_m5.protocol = "mistral5";
+    cfg_m5.m5_model_gguf = "X:\\models\\nemochonk\\model.gguf";
+    const fs::path out_m5 = work / L"launcher-active-m5.json";
+    CHECK(save_config_file(out_m5, cfg_m5));
+    LauncherConfig rt_m5;
+    CHECK(load_config_file(out_m5, rt_m5));
+    const JsonValue* m5_args = rt_m5.raw_json.find("args");
+    CHECK(m5_args != nullptr && m5_args->is_array());
+    if (m5_args && m5_args->is_array()) {
+        for (const auto& item : m5_args->aval) {
+            CHECK(item.sval != "2048");
+            CHECK(item.sval != "--conversation-cache-min-free-mib");
+            CHECK(item.sval != "--prompt-cache-tail");
+            CHECK(item.sval != "--conversation-cache-park-gain");
+            CHECK(item.sval != "--prompt-cache-spread");
+            CHECK(item.sval != "--conversation-cache-min-tokens");
+        }
+    }
+    CHECK(rt_m5.raw_json.find("conversation_save_compress") == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -961,6 +1119,7 @@ int main() {
     test_v1130_hw_diagnosis_and_ds4_guide(tmp);
     test_v1130_ds4_5120d_cvec_validation_and_calib_argv(tmp);
     test_xt9_ds4_cvec_isolation_and_asset_autofill(tmp);
+    test_h_to_x_and_m5_switch_strips_all_conv_cache_flags_and_restores_ds4_defaults(tmp);
     std::error_code ec;
     fs::remove_all(tmp, ec);
     std::printf("[archi_ds4_launcher_test] PASS=%d FAIL=%d\n", g_pass, g_fail);

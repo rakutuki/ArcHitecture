@@ -81,7 +81,7 @@ def apply_response_format_messages(messages, spec):
         return out
     text = _contract(spec)
     for i, m in enumerate(out):
-        if isinstance(m, dict) and m.get("role") == "system":
+        if isinstance(m, dict) and m.get("role") in ("system", "developer"):
             nm = dict(m)
             c = m.get("content")
             if isinstance(c, str):

@@ -447,6 +447,79 @@ class TestServerDs41Integration(unittest.TestCase):
             httpd.server_close()
             svc.close()
 
+    def test_developer_role_ds41_chatml_lang_guard_and_http(self):
+        # 1. Direct DS4.1 rendering with standalone developer role and system+developer merging
+        p1, _, _, _ = ds41.render_ds41_messages(
+            [
+                {"role": "developer", "content": "あなたは日本語アシスタントです。"},
+                {"role": "user", "content": "あなたについて教えて"},
+            ],
+            tools=[{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+        )
+        self.assertIn("あなたは日本語アシスタントです。", p1)
+        self.assertIn("あなたについて教えて", p1)
+        self.assertEqual(p1.count(ds41.SYSTEM_SP), 1)
+        self.assertIn("## Tools", p1)
+
+        p2, _, _, _ = ds41.render_ds41_messages(
+            [
+                {"role": "system", "content": "Base sys."},
+                {"role": "developer", "content": "Dev override."},
+                {"role": "user", "content": "Hello"},
+            ]
+        )
+        self.assertEqual(p2.count(ds41.SYSTEM_SP), 1)
+        self.assertIn("Base sys.\n\nDev override.", p2)
+
+        # 2. HTTP /v1/chat/completions (non-stream & SSE) with developer role on deepseek41 + LangGuard auto
+        reply = "思考中" + ds41.THINK_END + "私はArcHitecture-Xです。"
+        httpd, eng, svc = self._start_mock_ds41_server(reply)
+        port = httpd.server_address[1]
+        try:
+            payload = {
+                "model": "architec-ds4",
+                "messages": [
+                    {"role": "developer", "content": "簡潔に日本語で答えてください。"},
+                    {"role": "user", "content": "あなたについて教えて"},
+                ],
+            }
+            code, raw = self._post_json(port, payload)
+            self.assertEqual(code, 200)
+            resp = json.loads(raw)
+            self.assertEqual(resp["choices"][0]["message"]["content"], "私はArcHitecture-Xです。")
+            self.assertIn("bias_groups", eng.last_sampling)
+
+            code_s, sse = self._post_json(port, dict(payload, stream=True))
+            self.assertEqual(code_s, 200)
+            self.assertIn("[DONE]", sse)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            svc.close()
+
+        # 3. ChatML (H/Q4) & structured_output developer role support
+        from own.serve import chat_codec, structured_output
+        rendered = chat_codec.ChatTemplateWrapper._chatml(
+            [
+                {"role": "developer", "content": "Dev prompt."},
+                {"role": "user", "content": "Hi"},
+            ],
+            tools=None,
+            gen=True,
+            thinking=False,
+        )
+        self.assertIn("<|im_start|>system\nDev prompt.<|im_end|>\n", rendered)
+        self.assertNotIn("<|im_start|>developer", rendered)
+
+        spec = {"type": "json_object", "name": "obj", "schema": None}
+        so_msgs = structured_output.apply_response_format_messages(
+            [{"role": "developer", "content": "Dev rules."}, {"role": "user", "content": "Go"}],
+            spec,
+        )
+        self.assertEqual(len(so_msgs), 2)
+        self.assertEqual(so_msgs[0]["role"], "developer")
+        self.assertIn("JSON", so_msgs[0]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

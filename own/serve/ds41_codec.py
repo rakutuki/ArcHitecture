@@ -313,6 +313,10 @@ def _preprocess_messages(raw_messages, tools=None, response_format=None):
             raise ValueError("each message needs a role")
         msg = copy.deepcopy(raw)
         role = msg["role"]
+        # OpenAI-compatible "developer" role maps to DS4.1 "system" role.
+        if role == "developer":
+            role = "system"
+            msg["role"] = "system"
         content = msg.get("content")
         if role == "user" and msg.get("content_blocks") is not None:
             content = msg["content_blocks"]
@@ -343,6 +347,27 @@ def _preprocess_messages(raw_messages, tools=None, response_format=None):
                 prev["content_blocks"].extend(blocks)
             else:
                 msg["content_blocks"] = blocks
+                merged.append(msg)
+        elif role == "system":
+            # Merge consecutive plain-text system/developer messages (e.g. [system, developer, user])
+            # into one system block so tools/response_format attach cleanly without duplicate SYSTEM_SP.
+            if (
+                prev is not None
+                and prev["role"] == "system"
+                and prev.get("task") is None
+                and msg.get("task") is None
+                and not isinstance(prev.get("content"), list)
+                and not is_blocks
+                and not msg.get("tools")
+                and not msg.get("response_format")
+            ):
+                p_txt = "" if prev.get("content") is None else str(prev.get("content"))
+                m_txt = "" if content is None else str(content)
+                if p_txt and m_txt:
+                    prev["content"] = p_txt + "\n\n" + m_txt
+                elif m_txt:
+                    prev["content"] = m_txt
+            else:
                 merged.append(msg)
         else:
             merged.append(msg)

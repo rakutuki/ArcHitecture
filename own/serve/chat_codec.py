@@ -231,6 +231,11 @@ class ChatTemplateWrapper:
 
     def render(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None, **kw):
         tools = normalize_tools(tools)
+        if messages and any(isinstance(m, dict) and m.get("role") == "developer" for m in messages):
+            messages = [
+                (dict(m, role="system") if isinstance(m, dict) and m.get("role") == "developer" else m)
+                for m in messages
+            ]
         if self.template is not None:
             effort = kw.pop("reasoning_effort", None)
             preserve = kw.pop("preserve_thinking", None)
@@ -269,11 +274,17 @@ class ChatTemplateWrapper:
     @staticmethod
     def _chatml(messages, tools, gen, thinking, empty_think="", effort_header=None):
         out = []
+        # Consume one or more leading system/developer messages into a single leading system block.
+        lead_sys_parts = []
+        idx = 0
+        while idx < len(messages) and messages[idx]["role"] in ("system", "developer"):
+            lead_sys_parts.append(messages[idx].get("content") or "")
+            idx += 1
+        has_lead_sys = idx > 0
+        sysmsg = "\n\n".join(p for p in lead_sys_parts if p)
+        rest = messages[idx:] if has_lead_sys else messages
         if effort_header is not None:
             hdr = "Reasoning effort is set to %s." % effort_header
-            sysmsg = ""
-            if messages and messages[0]["role"] == "system":
-                sysmsg, messages = messages[0].get("content") or "", messages[1:]
             body = (hdr + "\n\n" + sysmsg) if sysmsg else hdr
             if tools:
                 spec = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
@@ -281,15 +292,19 @@ class ChatTemplateWrapper:
                            % (IM_START, body, spec, IM_END))
             else:
                 out.append("%ssystem\n%s%s\n" % (IM_START, body, IM_END))
+            messages = rest
         elif tools:
             spec = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools)
-            sysmsg = ""
-            if messages and messages[0]["role"] == "system":
-                sysmsg, messages = messages[0]["content"], messages[1:]
             out.append("%ssystem\n%s\n\n# Tools\n<tools>\n%s\n</tools>\nCall a tool with <tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call>%s\n"
                        % (IM_START, sysmsg, spec, IM_END))
+            messages = rest
+        elif has_lead_sys:
+            out.append("%ssystem\n%s%s\n" % (IM_START, sysmsg, IM_END))
+            messages = rest
         for m in messages:
             role, content = m["role"], m.get("content") or ""
+            if role == "developer":
+                role = "system"
             if role == "tool":
                 out.append("%suser\n<tool_response>\n%s\n</tool_response>%s\n" % (IM_START, content, IM_END))
                 continue
