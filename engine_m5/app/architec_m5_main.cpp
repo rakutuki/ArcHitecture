@@ -689,32 +689,35 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
     }
     std::fflush(stdout);
 
-    std::mutex q_mu;
-    std::condition_variable q_cv;
-    std::deque<std::string> cmd_queue;
-    std::atomic<bool> stop_flag{false};
-    bool eof_reached = false;
+    struct ServeReaderState {
+        std::mutex q_mu;
+        std::condition_variable q_cv;
+        std::deque<std::string> cmd_queue;
+        std::atomic<bool> stop_flag{false};
+        bool eof_reached = false;
+    };
+    auto rstate = std::make_shared<ServeReaderState>();
 
-    std::thread reader([&]() {
+    std::thread reader([rstate]() {
         std::string line;
         while (std::getline(std::cin, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line == "STOP") {
-                stop_flag.store(true, std::memory_order_release);
+                rstate->stop_flag.store(true, std::memory_order_release);
                 continue;
             }
             {
-                std::lock_guard<std::mutex> lk(q_mu);
-                cmd_queue.push_back(std::move(line));
+                std::lock_guard<std::mutex> lk(rstate->q_mu);
+                rstate->cmd_queue.push_back(std::move(line));
             }
-            q_cv.notify_one();
+            rstate->q_cv.notify_one();
         }
-        stop_flag.store(true, std::memory_order_release);
+        rstate->stop_flag.store(true, std::memory_order_release);
         {
-            std::lock_guard<std::mutex> lk(q_mu);
-            eof_reached = true;
+            std::lock_guard<std::mutex> lk(rstate->q_mu);
+            rstate->eof_reached = true;
         }
-        q_cv.notify_one();
+        rstate->q_cv.notify_one();
     });
 
     const std::vector<int32_t> eos_ids = {hp.eos_token_id};
@@ -722,11 +725,11 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
     while (true) {
         std::string line;
         {
-            std::unique_lock<std::mutex> lk(q_mu);
-            q_cv.wait(lk, [&]() { return !cmd_queue.empty() || eof_reached; });
-            if (cmd_queue.empty()) break;
-            line = std::move(cmd_queue.front());
-            cmd_queue.pop_front();
+            std::unique_lock<std::mutex> lk(rstate->q_mu);
+            rstate->q_cv.wait(lk, [&]() { return !rstate->cmd_queue.empty() || rstate->eof_reached; });
+            if (rstate->cmd_queue.empty()) break;
+            line = std::move(rstate->cmd_queue.front());
+            rstate->cmd_queue.pop_front();
         }
         const ServeCommand cmd = parse_serve_command(line);
         if (cmd.kind == CommandKind::Empty) continue;
@@ -960,7 +963,7 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
             continue;
         }
         if (cmd.kind == CommandKind::Gen) {
-            stop_flag.store(false, std::memory_order_release);
+            rstate->stop_flag.store(false, std::memory_order_release);
             const auto gh = parse_m5_gen_line(line);
             std::vector<int32_t> prompt_ids;
             std::string perr;
@@ -1001,7 +1004,7 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
             archi_m5::M5GenStats st{};
             std::string gerr;
             const bool ok = eng.run_serve_generation(
-                prompt_ids, max_new, sp, eos_ids, stop_flag,
+                prompt_ids, max_new, sp, eos_ids, rstate->stop_flag,
                 [&](int64_t done, int64_t total, double ms) {
                     std::fputs(format_pp(done, total, ms, 0).c_str(), stdout);
                     std::fflush(stdout);
@@ -1045,8 +1048,20 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
         std::fflush(stdout);
     }
 
-    stop_flag.store(true, std::memory_order_release);
-    if (reader.joinable()) reader.join();
+    rstate->stop_flag.store(true, std::memory_order_release);
+    bool reader_eof = false;
+    {
+        std::lock_guard<std::mutex> lk(rstate->q_mu);
+        reader_eof = rstate->eof_reached;
+    }
+    if (reader.joinable()) {
+        if (reader_eof) {
+            reader.join();
+        } else {
+            // Client sent QUIT while keeping stdin open; detach safely (reader only owns rstate).
+            reader.detach();
+        }
+    }
     return 0;
 }
 
