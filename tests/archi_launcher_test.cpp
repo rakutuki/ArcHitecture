@@ -2700,6 +2700,87 @@ static void test_qgui3_uma_mg_priority_and_shared_cap_diag() {
     fs::remove_all(tmp, ec);
 }
 
+void test_fleet1180_mg_uma_ctx_dflash_and_dual_flagship() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    // 1. MG profile labels (JA & EN) explicitly advertise 32GB VRAM + UMA support
+    const std::string lbl_ja = factory_profile_label_ja(FactoryProfileKind::MG);
+    const std::string lbl_en = factory_profile_label_en(FactoryProfileKind::MG);
+    CHECK(lbl_ja.find("Muse Glimmer 1.5 30B") != std::string::npos);
+    CHECK(lbl_ja.find("UMA") != std::string::npos);
+    CHECK(lbl_en.find("Muse Glimmer 1.5 30B") != std::string::npos);
+    CHECK(lbl_en.find("UMA") != std::string::npos);
+
+    // 2. Cold-path DFlash fallback filename matches real dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf
+    //    and UMA MG context defaults to 16384 (< 22.0 GiB) vs 32768 (>= 22.0 GiB or dGPU)
+    const fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_fleet1180_test";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / L"config", ec);
+    MgDefaultAssetPaths cold_mg{tmp / L"nonexistent_mg"};
+    M5DefaultAssetPaths cold_m5{tmp / L"nonexistent_m5"};
+    Ds4DefaultAssetPaths cold_ds4{};
+
+    LauncherConfig cfg_uma18{};
+    apply_factory_profile(FactoryProfileKind::MG, cfg_uma18, tmp, tmp / L"models", nullptr,
+                          cold_ds4, cold_m5, cold_mg, /*prefer_uma_compact=*/true, /*shared_gpu_mem_gib=*/15.8);
+    CHECK(cfg_uma18.max_context == 16384);
+    CHECK(cfg_uma18.mg_model_gguf.find("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf") != std::string::npos);
+    CHECK(cfg_uma18.mg_dflash_gguf.find("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf") != std::string::npos);
+    CHECK(cfg_uma18.mg_dflash_gguf.find("Q4_K_M") == std::string::npos);
+
+    LauncherConfig cfg_uma24{};
+    apply_factory_profile(FactoryProfileKind::MG, cfg_uma24, tmp, tmp / L"models", nullptr,
+                          cold_ds4, cold_m5, cold_mg, /*prefer_uma_compact=*/true, /*shared_gpu_mem_gib=*/24.0);
+    CHECK(cfg_uma24.max_context == 32768);
+    CHECK(cfg_uma24.mg_model_gguf.find("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf") != std::string::npos);
+    CHECK(cfg_uma24.mg_dflash_gguf.find("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf") != std::string::npos);
+
+    LauncherConfig cfg_dgpu{};
+    apply_factory_profile(FactoryProfileKind::MG, cfg_dgpu, tmp, tmp / L"models", nullptr,
+                          cold_ds4, cold_m5, cold_mg, /*prefer_uma_compact=*/false, /*shared_gpu_mem_gib=*/0.0);
+    CHECK(cfg_dgpu.max_context == 32768);
+    CHECK(cfg_dgpu.mg_model_gguf.find("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf") != std::string::npos);
+    CHECK(cfg_dgpu.mg_dflash_gguf.find("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf") != std::string::npos);
+
+    // 3. 32GB UMA dual-flagship guide & hardware diagnosis summary (S + MG)
+    GpuHardwareInfo g24{};
+    g24.is_igpu_uma = true;
+    g24.detected_via_dxgi = true;
+    g24.adapter_name = "Intel(R) Arc(TM) 140V GPU (16GB)";
+    g24.shared_sys_mem_gib = 24.0;
+    const std::string guide24 = format_uma_dual_flagship_guide_ja(g24, 31.5);
+    CHECK(guide24.find("exec_res_") != std::string::npos && guide24.find("GSQ-RCO-IQ3_XXS") != std::string::npos);
+
+    GpuHardwareInfo g18 = g24;
+    g18.shared_sys_mem_gib = 15.8;
+    const std::string guide18 = format_uma_dual_flagship_guide_ja(g18, 31.5);
+    CHECK(guide18.find("16K") != std::string::npos && guide18.find("GSQ-RCO-IQ3_XXS") != std::string::npos);
+
+    HardwareSnapshot hw{};
+    hw.cpu_isa = "avx2";
+    hw.ram.total_phys = 32ull * kGiB;
+    hw.ram.avail_phys = 22ull * kGiB;
+    hw.ram.total_page_file = 64ull * kGiB;
+    hw.gpu = g24;
+    const auto d24 = evaluate_hardware_diagnosis(hw, cfg_uma24, FactoryProfileKind::MG);
+    CHECK(d24.severity == "ok");
+    CHECK(d24.summary_ja.find("S / MG") != std::string::npos);
+    CHECK(d24.summary_ja.find("IQ3_XXS") != std::string::npos);
+
+    // 4. All *.example.json templates rank below real architec.json
+    std::ofstream(tmp / L"config" / L"architec.json") << "{}";
+    std::ofstream(tmp / L"config" / L"architec-258v-s-24gb.example.json") << "{}";
+    std::ofstream(tmp / L"config" / L"architec-258v-mg-iq3xxs.example.json") << "{}";
+    const auto profs = discover_config_profiles(tmp);
+    CHECK(profs.size() == 3);
+    if (profs.size() == 3) {
+        CHECK(profs[0].filename() == L"architec.json");
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     test_json_roundtrip_and_unknown_preservation();
     test_cli_generation_and_quoting();
@@ -2727,6 +2808,7 @@ int main() {
     test_wave9_selfcalib_cvec_metadata_and_argv();
     test_rank2_dual_mode_cvec_inspect_helpers_and_progress();
     test_qgui3_uma_mg_priority_and_shared_cap_diag();
+    test_fleet1180_mg_uma_ctx_dflash_and_dual_flagship();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

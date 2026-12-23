@@ -79,7 +79,7 @@ int main() {
     check(rt.mg_image_max_tokens == 4096, "round-trip image_max_tokens");
     check(rt.mg_model_gguf.find("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf") != std::string::npos, "round-trip model");
     check(rt.mg_mmproj_gguf.find("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf") != std::string::npos, "round-trip mmproj");
-    check(rt.mg_dflash_gguf.find("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf") != std::string::npos, "round-trip dflash");
+    check(rt.mg_dflash_gguf.find("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf") != std::string::npos, "round-trip dflash");
     check(rt.mg_draft_gear == "auto", "round-trip draft_gear == auto");
 
     // 4b. Custom draft_gear round-trip

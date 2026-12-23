@@ -3202,7 +3202,8 @@ private:
             env_.ram.total_phys > 0 ? (static_cast<double>(env_.ram.total_phys) / static_cast<double>(kGiB)) : 0.0;
         const bool uma_compact = prefer_uma_compact_mg(hw_snap_.gpu.is_igpu_uma || env_.is_igpu_uma, phys_gib);
         apply_factory_profile(fk, cfg_, root_dir_, resolve_models_root(prefs_, root_dir_), &notes,
-                              Ds4DefaultAssetPaths{}, M5DefaultAssetPaths{}, MgDefaultAssetPaths{}, uma_compact);
+                              Ds4DefaultAssetPaths{}, M5DefaultAssetPaths{}, MgDefaultAssetPaths{}, uma_compact,
+                              hw_snap_.gpu.shared_sys_mem_gib);
         // Factory presets are read-only templates: detach from any personal/prod file path until explicitly saved.
         cfg_.config_path.clear();
         sync_ui_from_config();

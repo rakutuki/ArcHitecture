@@ -1337,6 +1337,15 @@ inline std::string format_gpu_shared_cap_label(const GpuHardwareInfo& gpu) {
     return buf;
 }
 
+/// Phase FLEET-1: Format human-readable 258V / 32 GB UMA dual-flagship (S + MG) recommendation guide.
+inline std::string format_uma_dual_flagship_guide_ja(const GpuHardwareInfo& gpu, double phys_gib) {
+    if (!gpu.is_igpu_uma || phys_gib < 28.0) return {};
+    if (gpu.shared_sys_mem_gib >= 22.0) {
+        return "32GB UMA デュアル主力 (24GB拡張済): S (高速テキスト全常駐 exec_res_) + MG (GSQ-RCO-IQ3_XXS マルチモーダル Vision・30B Dense)";
+    }
+    return "32GB UMA デュアル主力 (18GB既定枠): S (4層安全ガード部分常駐) + MG (GSQ-RCO-IQ3_XXS / 既定16K + オンデマンドVision)";
+}
+
 /// Pure, unit-testable hardware scale diagnosis & over-spec warning evaluator.
 inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
                                                      const LauncherConfig& cfg,
@@ -1528,15 +1537,20 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
     char sbuf[512];
     if (hw.gpu.is_igpu_uma) {
         const std::string cap_lbl = format_gpu_shared_cap_label(hw.gpu);
+        const std::string rec_str =
+            (d.ram_diag.valid && phys >= 28.0 && hw.gpu.shared_sys_mem_gib >= 22.0)
+                ? "S / MG デュアル主力 (S: 全常駐テキスト, MG: IQ3_XXS+Vision)"
+                : ((d.ram_diag.valid && phys >= 28.0) ? "S / MG (IQ3_XXS)"
+                                                      : factory_profile_id(d.recommended_profile));
         if (!cap_lbl.empty()) {
             std::snprintf(sbuf, sizeof(sbuf),
                           "CPU: %s | GPU: %s (iGPU UMA, %s) | RAM: %.1f GiB (コミット %.1f GiB) | 推奨: %s",
                           hw.cpu_isa.c_str(), hw.gpu.adapter_name.empty() ? "Unknown" : hw.gpu.adapter_name.c_str(),
-                          cap_lbl.c_str(), phys, commit, factory_profile_id(d.recommended_profile).c_str());
+                          cap_lbl.c_str(), phys, commit, rec_str.c_str());
         } else {
             std::snprintf(sbuf, sizeof(sbuf), "CPU: %s | GPU: %s (iGPU UMA) | RAM: %.1f GiB (コミット %.1f GiB) | 推奨: %s",
                           hw.cpu_isa.c_str(), hw.gpu.adapter_name.empty() ? "Unknown" : hw.gpu.adapter_name.c_str(),
-                          phys, commit, factory_profile_id(d.recommended_profile).c_str());
+                          phys, commit, rec_str.c_str());
         }
     } else if (has_vram_val) {
         std::snprintf(sbuf, sizeof(sbuf), "CPU: %s | GPU: %s (VRAM %.1f GiB) | RAM: %.1f GiB (コミット %.1f GiB) | 推奨: %s",

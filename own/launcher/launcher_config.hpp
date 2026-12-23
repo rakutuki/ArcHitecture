@@ -198,8 +198,21 @@ inline const char* factory_profile_label_ja(FactoryProfileKind k) {
         case FactoryProfileKind::M5: return "M5: ArcHitecture-M5 (Mistral 5 Nano MXFP4 / 省RAM 13-26GB / 64GB+32GB)";
         case FactoryProfileKind::L: return "L: ArcHitecture-L (Qwen3.8 Gyro-M TQ2_0 / 32GB RAM 特化)";
         case FactoryProfileKind::S: return "S: ArcHitecture-S (Qwen4-35B-A3B 省VRAM / iGPU UMA 対応)";
-        case FactoryProfileKind::MG: return "MG: ArcHitecture-MG (Muse Glimmer 1.5 30B Dense + ViT-G/14 / 32GB VRAM)";
+        case FactoryProfileKind::MG: return "MG: ArcHitecture-MG (Muse Glimmer 1.5 30B + ViT-G/14 / 32GB VRAM・UMA対応)";
         default: return "カスタム / 個人プロファイル";
+    }
+}
+
+inline const char* factory_profile_label_en(FactoryProfileKind k) {
+    switch (k) {
+        case FactoryProfileKind::X: return "X: ArcHitecture-X (DeepSeek-V4.1 748B / Dual-NVMe / 64GB+32GB)";
+        case FactoryProfileKind::H: return "H: ArcHitecture-H (Qwen3.8 UD-IQ4_XS High-Accuracy / 64GB+32GB)";
+        case FactoryProfileKind::N: return "N: ArcHitecture-N (Qwen3.8 GSQ-RCO-IQ3_S Standard / 64GB+32GB)";
+        case FactoryProfileKind::M5: return "M5: ArcHitecture-M5 (Mistral 5 Nano MXFP4 / Low-RAM 13-26GB / 64GB+32GB)";
+        case FactoryProfileKind::L: return "L: ArcHitecture-L (Qwen3.8 Gyro-M TQ2_0 / 32GB RAM)";
+        case FactoryProfileKind::S: return "S: ArcHitecture-S (Qwen4-35B-A3B Low-VRAM / iGPU UMA)";
+        case FactoryProfileKind::MG: return "MG: ArcHitecture-MG (Muse Glimmer 1.5 30B + ViT-G/14 / 32GB VRAM & UMA)";
+        default: return "Custom / Personal Profile";
     }
 }
 
@@ -1880,7 +1893,7 @@ inline std::vector<fs::path> discover_config_profiles(const fs::path& root) {
             if (n.compare(0, 14, L"prod-architec-") == 0) return 6;
             if (n == L"prod-architec.json") return 7;
             if (n == L"architec.json") return 8;
-            if (n == L"architec.example.json" || n == L"architec-m5.example.json") return 10;
+            if (n.size() >= 13 && n.compare(n.size() - 13, 13, L".example.json") == 0) return 10;
             return 9;
         };
         const std::wstring la = lower(a), lb = lower(b);
@@ -5459,7 +5472,7 @@ inline FactoryProfileKind infer_factory_profile_from_config(const LauncherConfig
     return cfg.factory_profile;
 }
 
-/// Expand one of the 6 read-only factory profiles (X/H/N/M5/L/S) into `cfg` with recommended defaults.
+/// Expand one of the 7 read-only factory profiles (X/H/N/M5/L/S/MG) into `cfg` with recommended defaults.
 inline void apply_factory_profile(FactoryProfileKind kind,
                                   LauncherConfig& cfg,
                                   const fs::path& root,
@@ -5468,7 +5481,8 @@ inline void apply_factory_profile(FactoryProfileKind kind,
                                   const Ds4DefaultAssetPaths& ds4_defs = Ds4DefaultAssetPaths{},
                                   const M5DefaultAssetPaths& m5_defs = M5DefaultAssetPaths{},
                                   const MgDefaultAssetPaths& mg_defs = MgDefaultAssetPaths{},
-                                  bool prefer_uma_compact = false) {
+                                  bool prefer_uma_compact = false,
+                                  double shared_gpu_mem_gib = 0.0) {
     cfg.factory_profile = kind;
     if (kind == FactoryProfileKind::Custom) return;
     cfg.cvec_scale = 1.0;
@@ -5600,7 +5614,9 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             cfg.protocol = "mistral5";
             cfg.model_name = "architec-m5-nemochonk";
             cfg.keepwarm_s = 25.0;
-            cfg.max_context = 32768;
+            // Phase FLEET-1: On 32 GB UMA with < 22.0 GiB shared cap (18 GB default), cap default context to 16384;
+            // on 24 GB expanded UMA (>= 22.0 GiB) or dGPU, default to 32768.
+            cfg.max_context = (prefer_uma_compact && shared_gpu_mem_gib < 22.0) ? 16384 : 32768;
             cfg.has_default_temperature = true;
             cfg.default_temperature = 1.0;
             cfg.max_think_frac = 0.75;
@@ -5641,7 +5657,9 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             cfg.protocol = "muse_glimmer";
             cfg.model_name = "architec-mg-30b";
             cfg.keepwarm_s = 25.0;
-            cfg.max_context = 32768;
+            // Phase FLEET-1: On 32 GB UMA with < 22.0 GiB shared cap (18 GB default), cap default context to 16384;
+            // on 24 GB expanded UMA (>= 22.0 GiB) or dGPU, default to 32768.
+            cfg.max_context = (prefer_uma_compact && shared_gpu_mem_gib < 22.0) ? 16384 : 32768;
             cfg.lang_guard_enabled = false;
             cfg.lang_guard_mode = "off";
             cfg.has_ds4_speed_mode = false;
@@ -5672,7 +5690,7 @@ inline void apply_factory_profile(FactoryProfileKind kind,
                 if (!df.empty()) {
                     cfg.mg_dflash_gguf = wide_to_utf8(df.wstring());
                 } else if (cfg.mg_dflash_gguf.empty()) {
-                    cfg.mg_dflash_gguf = wide_to_utf8((p / L"dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf").wstring());
+                    cfg.mg_dflash_gguf = wide_to_utf8((p / L"dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf").wstring());
                 }
                 if (cfg.mg_draft_gear.empty()) cfg.mg_draft_gear = "auto";
                 cfg.mg_cvec_dir = wide_to_utf8(p.wstring());
