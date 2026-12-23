@@ -1,23 +1,23 @@
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: MIT -->
-# ArcHitecture-core — Verified Benchmarks (v1.11.0)
+# ArcHitecture-core — Verified Benchmarks (v1.18.0)
 
 **English** | [日本語](BENCHMARKS.ja.md)
 
-All numbers in this document are primary hardware measurements obtained under unified protocols and interleaved cross-comparison runs (floor-mean comparison). All five profiles (`ArcHitecture-H`, `ArcHitecture-L`, `ArcHitecture-F`, `ArcHitecture-F-loop`, and `ArcHitecture-S`) are presented across a common 12-item scorecard covering startup speed, memory footprint, inference throughput, quality, runtime controls, and multimodal Vision performance.
+All numbers in this document are primary hardware measurements obtained under unified protocols and interleaved cross-comparison runs (floor-mean comparison). All five inference engines and all model families (`ArcHitecture-H`, `L`, `F`, `F-loop`, `S`, `M5`, `MG`, and `X`) are documented across startup speed, memory footprint, inference throughput, quality, runtime controls, and multimodal Vision performance.
 
 ## 1. Reference Platforms & Methodology
 
 ### 1.1 Reference Hardware
 
-| Item | Desktop dGPU Reference (`H` / `L` / `F` / `F-loop`) | Laptop 32 GB UMA Reference (`S`) |
+| Item | Desktop dGPU Reference (`H` / `L` / `F` / `F-loop` / `M5` / `MG` / `X`) | Laptop 32 GB UMA Reference (Dual-Flagship `S` & `MG`) |
 |---|---|---|
 | OS | Windows 11 24H2 (x64) | Windows 11 24H2 (x64) |
 | CPU | AMD Zen 5 (16C/32T, runtime AVX-512 auto-dispatch) | Intel Core Ultra 7 258V (8C/8T, AVX2 + AVX-VNNI) |
 | Memory | 64 GB DDR5-5600 (61.6 GiB usable) | 32 GB LPDDR5X-8533 unified memory (31.52 GiB usable UMA) |
-| GPU | Intel Arc Pro B70 32 GB (Xe2 BMG-G31) | Intel Arc 140V integrated GPU (16 GB shared budget, Driver `32.0.101.9150`) |
+| GPU | Intel Arc Pro B70 32 GB (Xe2 BMG-G31) | Intel Arc 140V integrated GPU (18 GB default / **24 GB expanded shared cap**) |
 | Power Envelope | Desktop workstation (unconstrained) | PL1 17W sustained / PL2 burst |
-| Release Binary | Portable single binary (`generic-x86_64-v3`, 0 bundled DLLs, 0 AVX-512 instructions in generic `.obj` units) | Identical portable single binary (`generic-x86_64-v3`) |
+| Release Binary | Portable single binary (`generic-x86_64-v3`, 0 bundled DLLs, `static_dxgi=False`, 0 AVX-512 instructions in generic `.obj` units) | Identical portable single binary (`generic-x86_64-v3`) |
 
 Low-RAM (32 GB) scaling uses controlled host memory ballooning, and 10–24 GB VRAM scaling uses `--vram-budget-mib` hard ceilings simulating Intel Arc B570 (10 GB) through Arc Pro B60 (24 GB).
 
@@ -32,9 +32,24 @@ Low-RAM (32 GB) scaling uses controlled host memory ballooning, and 10–24 GB V
   - For long-horizon and multi-question benchmarks (64K–252K long context, 300-prompt Japanese purity, 24-question reasoning, 6,000–6,400-token endurance, and 4-way parallel throughput) where inference-kernel equivalence has been verified, primary measurements from the same profile are carried forward directly into the tables.
   - Only where a profile has no standalone measurement for a specific cell is a measurement from a closely related profile (same engine/model family) shown explicitly as `Ref. (F measured: ...)` so it is never confused with a native measurement of that profile.
 
-## 2. Executive Cross-Profile Comparison (All 5 Profiles)
+## 2. Executive Cross-Engine & Cross-Profile Comparison (`v1.18.0` Verified)
 
-### 2.1 Core Specifications, Startup Speed, Memory & Headline Throughput (`v1.11.0` Unified Conditions)
+### 2.0 `v1.18.0` Full-Fleet Headline Summary (Desktop B70 & Laptop 258V 32 GB UMA)
+
+| Profile | Model & Quant | Binary (Frozen Version) | Reference Hardware | Residency / Memory | Headline Decode Throughput (Primary Measured) | Key Advances (`v1.16.3–v1.18.0`) |
+|---|---|---|---|---|---|---|
+| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next` (`UD-IQ4_XS`) | `architec.exe` (`core-1.14.0`) | B70 32 GB + 64 GB | `9,332–9,355` slots / `1,103 MiB` free | Weighted **`80.88 tok/s`** (`+33.60%` vs prior `60.54`; 32K `81.8` / 252K `76.8`) | `partial_resident_cold` adaptive window (CPU wait `49%→30%`), `EvictionGuard` |
+| **`ArcHitecture-L`** | `Qwen3.8 Gyro-M` (`TQ2_0`) | `architec.exe` (`core-1.14.0`) | B70 32 GB + 32 GB | `18,966` slots / `980 MiB` free | 4K `80.4` / 83K **`74.0 tok/s`** | `low-ram-32g` 128K low-DRAM profile, `EvictionGuard` |
+| **`ArcHitecture-F`** | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | `architec-q4.exe` (`q4-1.12.0`) | B70 32 GB (10–24 GB supported) | `10,240/10,240` all-resident / `7.4 GiB` free | Weighted **`142.05 tok/s`** (4-way 64K `209.20` / 3-way 128K `211.22`) | `dgpu_all_resident` adaptive window default, Direct-I/O `blk.40` MTP, `EvictionGuard` |
+| **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` + Loop | `architec-q4.exe` (`q4-1.12.0`) | B70 32 GB | `10,240/10,240` all-resident / 1× KV | Solo **`102.6`** / 4-way **`138.1 tok/s`** | `Auto` Gear 1–3 pass deep thinking, CVec `loop_pass==0` guard |
+| **`ArcHitecture-S` (24GB All-Res)** | `Qwen4-35B-A3B` (`UD-IQ4_XS`) | `architec-q4.exe` (`q4-1.12.0`) | 258V 32 GB UMA (24 GB cap) | **`10,240/10,240`** `exec_res_` | Zero-env **`22.50 tok/s`** (`+14.97%` vs `off 19.57`) | Dynamic DXGI 24 GB auto-detect + auto `ARCHI_HC_Q8` + `uma_all_resident` |
+| **`ArcHitecture-S` (Guarded Partial)** | `Qwen4-35B-A3B` (`UD-IQ4_XS`) | `architec-q4.exe` (`q4-1.12.0`) | 258V 32 GB UMA (desktop load) | `7,025–7,413` slots / `min avail >= 3.11 GiB` | **`17.47–18.48 tok/s`** (**`+114% to +126%`** vs prior `8.17`; PL2 peak `31.2`) | 4-layer UMA RAM safety guards (`0` freezes, `graph_res=3,072 MiB`) |
+| **`ArcHitecture-M5`** | `Mistral 5 Nano` (`95B-A7B MXFP4`) | `architec-m5.exe` (`m5-1.17.0`) | B70 32 GB + 64 GB (13–26 GB used) | `L1=8,038` / `1,363 MiB` free / `w_bf16=0 B` | `ja_prose` **`82.32`** / Creative **`74.12`** / `tool_json` **`66.08`** / 8-cond mean **`66.00 tok/s`** (`+11.80%`) | Phase M5-XT: Zero-Scratch FP8 XMX Prefill, `WG=16 R2` Verify, 4-Gear, Greedy `52/52`, `EvictionGuard` |
+| **`ArcHitecture-MG` (B70)** | `Muse Glimmer 1.5 30B` (`UD-Q4_K_XL` / `IQ3_XXS`) | `architec-mg.exe` (`mg-1.16.4`) | B70 32 GB | `11,303 MiB` (`Q4`) / `21,902 MiB` (`IQ3`) free | `Q4_K_XL`: W2 **`169.03`** / W1 **`97.11`**<br/>`IQ3_XXS`: W2 **`79.21`** / W1 **`44.67 tok/s`** | Phase MG-6/6.1: Pure-MIT GSQ-RCO all 15 types SLM `KC=128 GRF-128` XMX + DFlash `Q6_K` XMX, `0 B` spill |
+| **`ArcHitecture-MG` (258V UMA)** | `Muse Glimmer 1.5 30B` (`GSQ-RCO-IQ3_XXS`) | `architec-mg.exe` (`mg-1.16.4`) | 258V 32 GB UMA (18/24 GB cap) | WorkingSet **`11.791 GiB`** (`-9.2 GiB`) / On-demand Vision `0 B` release | PL1 W2 **`17.83`** / W1 **`9.57`** / 4K Prefill **`51.80 tok/s`** | Partial `MapViewOfFile` eliminating double residency, on-demand Vision, `S ⇄ MG` dual flagship |
+| **`ArcHitecture-X`** | `DeepSeek-V4.1` (`748B UD-IQ1_S + MXFP8`) | `architec-ds4.exe` (`ds4-1.16.3`) | B70 32 GB + 64 GB + Dual-NVMe | `L1=2,607–2,629` slots / `Ds4XmxScratch=4 MiB` (`-172 MiB`) | Fixed-L1 4-Gear: `json 19.06` / `cpp 18.73` / `ja_en 9.28` (mean `15.69`); Dynamic-L1: `json 20.67` / `cpp 19.47` / `ja_en 11.52 tok/s` | Phase XT-9: Zero-Scratch XMX Prefill, FP32 `WG=16` Verify `320/320`, 4-Gear `480/480`, 5120d CVec, `developer` role |
+
+### 2.1 Qwen 5-Profile Unified Comparison (Baseline Reference)
 
 | Metric | `ArcHitecture-H` | `ArcHitecture-L` | `ArcHitecture-F` | `ArcHitecture-F-loop` | `ArcHitecture-S` |
 |---|---|---|---|---|---|
@@ -89,11 +104,16 @@ Normalized 7-axis symmetric comparison scores on Desktop B70 (`H` vs `F` vs `F-l
 
 **Workload Selection Guide**
 
-- **Best Japanese fluency, 100% agent reliability, and 252K context (64 GB RAM + 32 GB VRAM)**: **`ArcHitecture-H`** (default production profile)
+- **Best Japanese fluency, 100% agent reliability, and 252K context (64 GB RAM + 32 GB VRAM)**: **`ArcHitecture-H`** (default production profile; `80.88 tok/s` weighted in `v1.17.1`)
+- **Flagship 748B knowledge & complex reasoning (64 GB RAM + 32 GB VRAM + Dual-NVMe)**: **`ArcHitecture-X`** (Phase XT-9, `architec-ds4-1.16.3`)
+- **High-efficiency 95B-A7B reasoning & creative writing with low RAM usage (text-only)**: **`ArcHitecture-M5`** (Phase M5-XT, `ja_prose 82.32` / Creative `74.12 tok/s`)
+- **30B Dense + native `ViT-G/14` Vision + ultra-fast DFlash-2 (B70 32 GB)**: **`ArcHitecture-MG`** (`UD-Q4_K_XL` W2 `169.03` / W1 `97.11 tok/s`)
 - **Running Qwen3.8 at 128K context on 32 GB RAM (32 GB VRAM)**: **`ArcHitecture-L`** (Windows page file ≥ 32 GB)
-- **Peak single-stream speed, multi-slot concurrency, and 10–24 GB VRAM GPUs**: **`ArcHitecture-F`** (`7.07×` over `H` at 64K 4-way)
+- **Peak single-stream speed, multi-slot concurrency, and 10–24 GB VRAM GPUs**: **`ArcHitecture-F`** (`142.05 tok/s` weighted solo, `209.20 tok/s` 4-way at 64K)
 - **Deep multi-pass reasoning for hard math and algorithms (1× KV memory)**: **`ArcHitecture-F-loop`** (`50.00%` on `high` reasoning, `92.3%` on completed answers)
-- **32 GB UMA laptops (Core Ultra 200V / Arc 140V) and zero-disk confidential sessions**: **`ArcHitecture-S`** (supports `--ephemeral`)
+- **32 GB UMA laptops (Core Ultra 7 258V / Arc 140V) Dual-Flagship Setup**:
+  - Fast text, 64K context & `--ephemeral` zero-disk mode: **`ArcHitecture-S`** (`22.50 tok/s` all-resident on 24 GB cap with zero env vars + 4-layer safety guards)
+  - Multimodal Vision + 30B Dense: **`ArcHitecture-MG` (`GSQ-RCO-IQ3_XXS`)** (`11.79 GiB` WorkingSet, `17.83 tok/s` W2, on-demand Vision `0 B` VRAM release)
 
 ## 3. `ArcHitecture-H` (`Qwen3.8-Flash-Next`, 64 GB RAM + B70 32 GB)
 
@@ -123,6 +143,16 @@ Normalized 7-axis symmetric comparison scores on Desktop B70 (`H` vs `F` vs `F-l
 | Own-Kernel GPU Share (`R_all`) | `97.0%` / `98.3%` | `97.0%` / `98.4%` |
 | Resident Expert Slots / Free VRAM | `9,330–9,355` slots / ~`1,101 MiB` | `11,513` slots / ~`1,030 MiB` |
 | 32K / 252K Teacher-Forced Parity | 0-ULP exact match | 0-ULP exact match |
+
+### 3.3 `v1.17.1` `partial_resident_cold` MTP Adaptive Window Hysteresis (B70 32 GB, `UD-IQ4_XS`, 252K)
+
+Measured A/B on Desktop B70 (`--spec 4 --mtp rt --max-context 262144 --spec-min-p 0.70`, L1 `9,332` slots, 4 prompts × 192 tok = 768 tok; exact 2/2 deterministic parity verified with MTP OFF vs `v1.17.0`):
+
+| Arm | Profile / State | `ja_tech` | `py_algo` | `cpp_design` | `json_spec` | Mean `tok/s` | **Weighted `tok/s`** | vs `v1.17.0` | CPU Pool (Cold-Wait) Share |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v1.17.0` legacy fixed window | Fixed window | `57.61` | `51.47` | `60.18` | `78.95` | `62.05` | **`60.54`** | baseline | **`49%`** |
+| `v1.17.1` (`--mtp-adaptive-window off`) | `partial_resident_cold` (`active=0`) | `67.57` | `50.23` | `68.91` | `71.57` | `64.57` | **`63.30`** | `+4.56%` | `31%` |
+| **`v1.17.1` (`--mtp-adaptive-window auto`, default)** | **`partial_resident_cold` (`active=1`)** | **`71.75`** | **`72.67`** | **`89.03`** | **`94.97`** | **`82.11`** | **`80.88`** | **`+33.60%`** (vs `off`: **`+27.77%`**) | **`30%`** |
 
 ## 4. `ArcHitecture-L` (`Qwen3.8-Flash-Next Gyro-M`, 32 GB RAM + B70 32 GB)
 
@@ -200,7 +230,7 @@ MTP adds only `+682 MiB` VRAM (`7,737 MiB` free on B70, all `10,240` experts res
 - **128K context**: all `10,240` experts resident; `--batch auto` admits 3 concurrent slots (`1,161 MiB` free VRAM, `211.22 tok/s` aggregate).
 - **252K context**: all `10,240` experts resident (`4,947 MiB` free VRAM serial); `--batch auto` safely falls back to 1 slot with 0 OOM.
 - **Cold JIT (`SYCL_CACHE_PERSISTENT=0`) + MTP ON + 4-way parallel**: startup eager MTP JIT warmup and per-slot non-MTP graceful degradation verified at 8/8 HTTP 200 with 0 crashes.
-- **Direct-I/O Double-Buffered `blk.40` MTP Load & Adaptive Window (`v1.16.0`)**: Unbuffered double-buffered `blk.40` MTP sidecar loading cuts cold load time from **`0.42 s` to `0.16–0.20 s`** (`2,848–3,699 MiB/s` on NVMe; `ARCHI_Q4_BUFFERED_IO=1` fallback switch preserved), with opt-in `--mtp-adaptive-window b70` low-confidence early-break support.
+- **Direct-I/O Double-Buffered `blk.40` MTP Load & `dgpu_all_resident` Adaptive Window Default (`v1.16.0` → `v1.17.1`)**: Unbuffered double-buffered `blk.40` MTP sidecar loading cuts cold load time from **`0.42 s` to `0.16–0.20 s`** (`2,848–3,699 MiB/s` on NVMe; `ARCHI_Q4_BUFFERED_IO=1` fallback switch preserved). In `v1.17.1`, `dgpu_all_resident` adaptive windowing activates automatically by default on all-resident B70 (`10,240/10,240`, `hit=100.0%`), delivering **`139.62 → 142.05 tok/s` weighted (`+1.74%` vs `v1.17.0`; `ja_tech 103.29`, `py_algo 156.21`, `cpp_design 164.59`, `json_spec 166.64 tok/s`)**.
 
 ## 6. `ArcHitecture-F-loop` (`Qwen4-35B-A3B` Adaptive Looped Deep Thinking)
 
@@ -279,55 +309,93 @@ MTP adds only `+682 MiB` VRAM (`7,737 MiB` free on B70, all `10,240` experts res
 
 On Desktop Arc Pro B70, dGPU detection automatically disables the UMA path (`0`), preserving 3/3 0-ULP parity when MTP is OFF and zero regression on discrete GPUs.
 
-## 7.5 `ArcHitecture-M5` (`Mistral 5 Nano Preview` 95B-A7B `MXFP4`, Text-Only)
+### 7.3 `v1.17.1` Dynamic DXGI 24 GB All-Resident `exec_res_` & 4-Layer UMA RAM Safety Guards (258V 32 GB UMA)
 
-Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5** (`--max-context 32768 --trunk-precision fp8 --vram-min-free-mib 1250 --prefill-chunk 512 --max-think-frac 0.75`, XMX DPAS ON, Multi-Width `W=2..5` Doorbell Verify SYCL Command Graph + `--serve` startup graph prewarm, Full-262K Shared FP8 Head + Bias-ranked Hot-144 GPU & Zen 5 AVX-512 Full-512 Hybrid `blk.40` MTP-3, 2-tier Factory expert profile `assets/m5-expert-profile-factory.json`):
+`v1.17.1` adds dynamically loaded `dxgi.dll` (`static_dxgi=False`) shared GPU cap detection, automatic `ARCHI_HC_Q8` (`+0.62 GiB` reclaimed), all-resident single-graph `exec_res_`, and 4-layer UMA RAM safety guards verified with zero manual environment variables:
 
-| Item | Verified Measurement |
+| Condition (258V 32 GB UMA, `Qwen4-35B-A3B UD-IQ4_XS`) | Resident Slots / `exec_res_` | Profile / Guard Behavior | Min `avail_phys` During Inference | Mean `tok/s` | Freezes / OOM |
+|---|---|---|---:|---:|---|
+| `v1.17.0` default (baseline) | `2,781` slots / none | Legacy partial | — | `8.17` | — |
+| **Q-UMA1 24 GB All-Resident (`auto`, zero env)** | **`10,240/10,240`** / **`exec_res_[4,2,1,3]`** | **`uma_all_resident`**, `L2=0`, `hotswap=off` | `2.042 GiB` (post-run) | **`22.50`** (`+14.97%` vs `off 19.57`) | **0** |
+| **4-Layer Guarded `safe_zero_env_24gb_auto`** (`avail=21.69 GiB` desktop load) | `7,025` slots (`wddm=17,163 MiB`, `graph_res=3,072 MiB`) | Layer 1/2 safe partial fallback + auto `ARCHI_HC_Q8` (`+0.62 GiB`) | **`3.502 GiB`** (1.0 s recovery → `21.82 GiB`) | **`17.47`** (`+114%` vs `v1.17.0`) | **0** |
+| **4-Layer Guarded `safe_zero_env_24gb_off`** (`--mtp-adaptive-window off`) | `7,413` slots (`graph_res=3,072 MiB`) | Layer 1/2 safe partial fallback + auto `ARCHI_HC_Q8` | **`3.110 GiB`** (1.0 s recovery → `21.67 GiB`) | **`18.48`** (`+126%` vs `v1.17.0`) | **0** |
+| **4-Layer Guarded `safe_cap_18gb_auto`** (18 GB default cap sim `17,408 MiB`) | `7,316` slots (`graph_res=3,072 MiB`) | Safe 18 GB cap + auto `ARCHI_HC_Q8` | **`3.112 GiB`** (1.0 s recovery → `21.68 GiB`) | **`17.81`** (`+118%` vs `v1.17.0`) | **0** |
+
+## 7.5 `ArcHitecture-M5` (`Mistral 5 Nano Preview` 95B-A7B `MXFP4`, Text-Only / Phase M5-XT)
+
+Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5** with `v1.17.0` (Phase M5-XT, `architec-m5-1.17.0`: `--max-context 32768 --trunk-precision fp8 --vram-min-free-mib 1250 --prefill-chunk 512 --m5-gear-policy dynamic --eviction-guard --max-think-frac 0.75`, Zero-Weight-Scratch FP8 XMX Prefill `w_bf16=0 B`, committed-only `dynamic_l1`, `1-SG WG=16 RPerSg=2` Verify GEMV, B70-calibrated 4-Gear asymmetric hysteresis, and `EvictionGuard`):
+
+| Item | Verified Measurement (Phase M5-XT / `architec-m5-1.17.0`) |
 |---|---|
-| Model & Binary | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`55.78 GiB`) + `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` / `architec-m5.exe` (`architec-m5-1.16.0`, `MIT`, `5` SPIR-V images, `1,108,700 B`, `170` entries, `ContractionOff=0`) |
+| Model & Binary | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`55.78 GiB`) + `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` / `architec-m5.exe` (`architec-m5-1.17.0`, `2,806,784 B`, `MIT`, `6` SPIR-V images, `1,270,156 B`, `174` entries, `CO=0, NC=0`, `ocloc` spill `bmg/lnl 0 B`) |
 | Warm Pack Boot (`--pack-cache`) | **`14.9–16.4 s`** (first-time `m5_v3_fastload.pack` build ~`150 s`) |
-| Free Physical RAM / Free VRAM | RAM **`35.5–48.6 GiB`** (`13–26 GiB` used) \| VRAM **`1,329–1,331 MiB`** (`L1=8,037` resident slots with `blk.40` Hot-144 MTP-3 loaded) |
-| L1 Expert Hit Rate | **`90.0%`** (out-of-the-box with bundled Factory profile) |
-| Decode Speed (`dmtp_look`, `v1.16.0`) | `ja_prose` **`67.87 tok/s`** (**`+93.1%`** vs `off` `35.15`) \| Creative `T=0.85` CVec v4 ON **`63.78 tok/s`** (**`+80.0%`**) \| `py_code` **`57.59 tok/s`** (**`+66.0%`**) \| `long_qa` **`56.79 tok/s`** (**`+57.3%`**) \| `tool_json` **`51.89 tok/s`** (**`+51.6%`**) |
-| MTP-3 Acceptance & Exact Parity | Mean accepted **`2.417 tok/round`** \| Greedy lossless parity **`44/44` (`100%`) 0-mismatch** |
-| Instant Reply TTFT (`reasoning_effort="none"`) | **`0.26 s`** (skips `<think>`) \| 4K Cold Prefill **`573 tok/s`** |
-| Agent & Reliability Suite | Tool Calling **`8/8`** \| Strict JSON **`6/6`** \| CWE Security **`4/4`** \| Non-CP932 Leakage **`0`** (Language Guard not required) |
-| Vision / Control Vector | Text-only (`images: false`) \| `3072d` × 3-stream Rank-1..6 Control Vector v4 (`hc_head_read`-weighted + On-Policy steered tap, surgical `B08..B36` `branch_writes` projection, default `recommended_scale = 1.00`: Rank-5 hybrid ensemble reaches 24/24 direct compliance, 8/8 capability anchors, Harmless KL `0.0711` / max `0.1268` [`-72.9%` / `-80.0%` vs v3]) |
+| Free Physical RAM / Free VRAM | RAM **`35.5–48.6 GiB`** (`13–26 GiB` used) \| VRAM **`1,363 MiB`** (**`+31 MiB`** vs `v1.16.4` `1,332 MiB`, `L1=8,038` slots, `xmx_w_bf16_bytes=0 B`) |
+| Zero-Scratch FP8 XMX Prefill | `T=512`: **`661.54 tok/s`** (`+5.49%`) \| `T=1024`: **`647.77 tok/s`** (`+4.21%`) \| `T=4096`: **`572.78 tok/s`** (`+3.99%`) \| Numerical parity **`kl16 = 0.000000`** (`100%` Top-1 match) |
+| Decode Speed (4-Gear `dynamic`, 8/8 Wins) | `ja_prose` **`82.32 tok/s`** (`+27.77%` vs `legacy`, `2.72×` vs `OFF`) \| Creative `T=0.85` CVec v4 ON **`74.12 tok/s`** (`+26.21%`, `2.11×`) \| `tool_json` (CVec ON) **`66.08 tok/s`** (`+13.84%`) \| `long_qa` (CVec ON) **`66.04 tok/s`** \| `py_code` **`65.07 tok/s`** \| **8-Condition Mean `66.00 tok/s` (`+11.80%` vs `legacy 59.04`, `1.96×` vs `OFF 33.72`)** |
+| Lossless Greedy Parity | Dynamic `44/44` + Legacy `8/8` = **`52/52` (`100.0%`) 0-mismatch** |
+| Instant TTFT / Safety | `reasoning_effort="none"` **`0.26 s`** \| `EvictionGuard` Stage-1 WS trim + 5 s dead-man (`0xE000004D`) + `1.36 s` clean `QUIT` verified |
+| Agent Suite & Control Vector | Tool Calling **`8/8`** \| Strict JSON **`6/6`** \| CWE Security **`4/4`** \| Non-CP932 Leakage **`0`** \| Text-only (`images: false`) \| `3072d` × 3-stream Rank-1..6 Control Vector v4 (Harmless KL `0.0711` / max `0.1268`) |
 
-**Phase M5-SPEED-B (`dmtp_look`: Full-262K Shared FP8 Head + Full-512 Hybrid `blk.40` MTP-3 + `W=2..5` Doorbell Verify Graph) B70 Decode Comparison**
+**Phase M5-XT (`M5-XT Legacy` vs `M5-XT Dynamic` 4-Gear Hysteresis, Same-Load B70 Measured)**
 
-| Workload | Baseline (`spec=off`) | `dmtp_look` (`v1.16.0`) | Speedup vs `off` | Parity / Notes |
-|---|---:|---:|---:|---|
-| `ja_prose` (Japanese prose) | `35.15 tok/s` | **`67.87 tok/s`** | **`+93.1%`** | Greedy `44/44` (`100%`) 0-mismatch |
-| Creative (`T=0.85`, CVec v4 ON) | `35.43 tok/s` | **`63.78 tok/s`** | **`+80.0%`** | Zero-Regraph CVec v4 Rank-5 `branch_writes` ON |
-| `py_code` (Python coding) | `34.69 tok/s` | **`57.59 tok/s`** | **`+66.0%`** | Async KV-only sync + Multi-Width `W=2..5` Graph |
-| `long_qa` (Long QA) | `36.10 tok/s` | **`56.79 tok/s`** | **`+57.3%`** | Mean accepted `2.417 tok/round` |
-| `tool_json` (Tool Calling JSON) | `34.23 tok/s` | **`51.89 tok/s`** | **`+51.6%`** | `L1=8,037`, `VRAM_free 1,329–1,331 MiB` |
+| Condition (`dmtp_look`, hybrid) | `OFF` | `M5-XT Legacy` | **`M5-XT Dynamic`** | `Dyn` vs `Legacy` | `Dyn / OFF` | `Dynamic` Gears `[G0,G1,G2,G3]` |
+|---|---:|---:|---:|---:|---:|---|
+| `cvec_off / ja_prose` | `30.26` | `64.42` | **`82.32 tok/s`** | **`+27.77%`** | `2.72×` | `[1, 14, 11, 18]` |
+| `cvec_off / long_qa` | `36.23` | `61.18` | **`62.60 tok/s`** | **`+2.33%`** | `1.73×` | `[0, 14, 26, 14]` |
+| `cvec_off / py_code` | `31.71` | `61.02` | **`65.07 tok/s`** | **`+6.65%`** | `2.05×` | `[1, 4, 21, 26]` |
+| `cvec_off / tool_json` | `32.76` | `57.02` | **`62.39 tok/s`** | **`+9.42%`** | `1.90×` | `[0, 17, 29, 12]` |
+| `cvec_on / ja_prose` | `35.22` | `54.57` | **`64.58 tok/s`** | **`+18.33%`** | `1.83×` | `[1, 29, 18, 11]` |
+| `cvec_on / long_qa` | `34.98` | `61.62` | **`66.04 tok/s`** | **`+7.18%`** | `1.89×` | `[0, 5, 21, 20]` |
+| `cvec_on / py_code` | `34.57` | `54.42` | **`58.95 tok/s`** | **`+8.33%`** | `1.71×` | `[0, 7, 29, 21]` |
+| `cvec_on / tool_json` | `34.01` | `58.04` | **`66.08 tok/s`** | **`+13.84%`** | `1.94×` | `[1, 11, 28, 13]` |
+| **8-Condition Mean** | **`33.72`** | **`59.04`** | **`66.00 tok/s`** | **`+11.80%`** | **`1.96×`** | **8/8 Wins (0 Regressions)** |
+| **`Creative T=0.85` (CVec v4 ON)** | `35.08` | `58.73` | **`74.12 tok/s`** | **`+26.21%`** | **`2.11×`** | `[1, 12, 21, 14]` |
+| `len256 / ja_prose` | `33.65` | `59.19` | **`64.08 tok/s`** | **`+8.26%`** | `1.90×` | `[7, 59, 34, 22]` |
+| `len256 / py_code` | `34.40` | `50.45` | **`60.28 tok/s`** | **`+19.50%`** | `1.75×` | `[5, 24, 50, 37]` |
 
-## 7.6 `ArcHitecture-MG` (`Meta Muse Glimmer 1.5` 30B Dense + BF16 `ViT-G/14` Vision + `DFlash-2` Speculative Decoding)
+## 7.6 `ArcHitecture-MG` (`Meta Muse Glimmer 1.5` 30B Dense + BF16 `ViT-G/14` Vision + `DFlash-2` / Phase MG-5.1–MG-6.1)
 
-Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5** (`--max-context 32768 --draft-gear auto`, 100% VRAM-resident 30B text + BF16 Vision + DFlash-2, Xe2 VNNI INT8 XMX `2D M-Split Shared-B SGM=2 HALF128` (`M=16`) / `1-SG WG=16 HALF128 Zero-WG-Barrier` (`M=8`) Verify & `FULL256-ci4` Zero-Scratch Prefill [`d_bf16_scratch_ == 0 B`], disjoint `C=1024` workspace aliasing, fixed `M=1` / `M=5` / `M=8` / `M=16` SYCL Command Graphs + `DFlash-2` `K=15/M=16` 4-Gear ON):
+Verified on **Desktop Intel Arc Pro B70 32 GB** and **Laptop Core Ultra 7 258V (32 GB UMA)** with `v1.16.4` (Phase MG-6 & MG-6.1, `architec-mg-1.16.4`: pure-MIT GSQ-RCO all 15 quant types, SLM codebooks & zero-bank-conflict `KC=128 GRF-128` XMX, DFlash `Q6_K` XMX, 258V UMA partial `MapViewOfFile` & on-demand Vision, `EvictionGuard`):
 
-| Item | Verified Measurement |
+| Item | Verified Measurement (`architec-mg-1.16.4`) |
 |---|---|
-| Model & Binary | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`14.61 GiB`, 52 layers = 39 Local SWA `W=2048` + 13 Global NoPE, `6656d`, GQA `16:1`, `99.90%` exact INT4 QAD match) + `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`3.59 GiB`, 50-layer ViT-G/14) + `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`1.75 GiB`, 5-layer non-causal Block-Diffusion) / `architec-mg.exe` (`architec-mg-1.16.1`, `MIT`, `7` SPIR-V images, `689,644 B`, `79` entries, `ContractionOff=0`, `NoContraction=0`, `0 B` spill) |
-| Full Co-Resident API Ready | **`10.09–11.8 s`** (30B text + BF16 Vision + DFlash-2 + 4 Control Vector profiles simultaneously resident) |
-| Free VRAM Headroom (on 32 GB B70) | Text + BF16 Vision + DFlash-2 all resident (zero-scratch `d_bf16_scratch_ = 0 B`, `C=1024` disjoint workspace): **`11,303 MiB`** (`11.04 GiB`, default `chunk=1024`, **`+285 MiB`** vs `v1.15.1` `11,018 MiB`) |
-| 52-Layer Verify Graph Latency (`v1.16.1`) | Real 52-layer `M=8` Verify Graph: **`40.04 ms`** (`v1.16.0` `40.86 ms`) \| `M=16` Verify Graph: **`44.81 ms`** (`v1.16.0` `55.87 ms`, **`-19.8%`**) \| `K=15` Draft Graph: **`8.15–8.30 ms`** \| `M=16 / M=8` cycle-time ratio `r_new`: **`1.1322–1.1414`** (`v1.16.0` `1.3765`) |
-| Standalone Prefill / Decode (`M=1`, DFlash-2 OFF) | Default `chunk=1024`: 4K **`1,175.35 tok/s`** (**`+48.0%`** vs `v1.15.1` `794.26`), 32K **`893.79 tok/s`** (**`+35.0%`** vs `662.11`) \| Standalone `M=1` 32K Decode: **`29.11 tok/s`** (`+3.3%` vs `28.19`) |
-| `DFlash-2` 4-Gear Speculative Decode (`v1.16.1`, `Enter=4.50 / Exit=4.45 / Streak=2`) | Pure Algorithm Code (`auto`): **`169.03 tok/s`** (floor `168.99`, fixed `k15` **`176.01 tok/s`**, **`5.59×`** vs `M=1`) \| Tool Calling JSON (`auto`): **`97.11 tok/s`** (floor `97.04`, **`+10.1%`** vs `v1.16.0`, **`+59.1%`** vs `v1.15.1`, fixed `k15` **`98.28 tok/s`**) \| Coding Python + Schema (`auto`): **`71.56 tok/s`** (floor `71.52`, **`+1.71%`** vs `v1.16.0`) \| Japanese Essay / Chat (`T=1.0`, `auto`): **`34.63 tok/s`** (floor `34.58`, **`+0.77%`** vs `v1.16.0`, `0` Gear 3 false escalations) \| Real 30B Greedy parity: **`11/11` (`100%` strict 0-ULP match)** |
-| Native BF16 `ViT-G/14` Vision (`--mmproj`) | GPU-resident encoder (WIC/PNG/JPEG decode, 2×2 pixel shuffle, 3-layer exact erf-GELU projector `6144 -> 4096 -> 4096 -> 6656`): Real-image multimodal suite **`6/6 PASS`** (15pt Japanese chart OCR, financial `▲` negative table, English table, geometric shapes, 2-image diff, 1280×960 Japanese receipt JSON; **`0`** temp `vis-*` files left) |
-| `6656d` Dual-Mode Control Vector (`Zero-Regraph`) | **`0`** `SYCL Command Graph` recaptures across 4 profiles (`graph_records=1`, `verify_graph_records=1`, `verify_m16_graph_records=1`) \| `strict_guard` (`additive_rms`, `block_end` `L20..42`, default `s=0.35`): **`29.58 tok/s` (`-1.14%`)**, Harmless KLD `0.000988` (max `0.002341`), false refusals `0`, loops `0/32` \| `creative` (`project_orth` Rank-1, `block_end` `L08..46`, 6-subspace FP64 MGS orthogonalized, `s=1.00`): **`29.68 tok/s` (`-0.80%`)**, Harmless KLD `0.002713`, boundary non-refusal **`40% -> 100% (10/10)`**, Tool JSON **`8/8 (100%)`** |
+| Model & Binary | B70 flagship: `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`14.61 GiB`, 52 layers = 39 Local SWA `W=2048` + 13 Global NoPE, `6656d`, GQA `16:1`, `99.90%` exact INT4 QAD match) + `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`3.59 GiB`, 50-layer ViT-G/14) + `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (`1.53 GiB`, 5-layer non-causal Block-Diffusion)<br/>258V UMA / Compact: `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` (`11.76 GiB`) + `mmproj-Q8_0` / `BF16` + `dflash-Q4_K`<br/>Binary: `architec-mg.exe` (`architec-mg-1.16.4`, `4,371,456 B`, `MIT`, `7/10` SPIR-V images, `2.41–2.81 MB`, `CO=0, NC=0`, `ocloc` spill `bmg/lnl 489/489 = 0 B`) |
+| Full Co-Resident Ready / Free VRAM (B70) | Ready **`10.09–11.8 s`** \| Free VRAM: `UD-Q4_K_XL` **`11,303 MiB`** (`11.04 GiB`, `d_bf16_scratch_=0 B`) / `GSQ-RCO-IQ3_XXS` **`21,902 MiB`** (`21.39 GiB`) |
+| B70 `UD-Q4_K_XL` Performance (`C=1024`, 4-Gear) | 4K / 32K Prefill: **`1,175.35` / `893.79 tok/s`** \| W2 Algo Code (`auto`): **`169.03 tok/s`** (`k15` **`176.01`**, `5.59×` vs `M=1`) \| W1 Tool JSON: **`97.11 tok/s`** (`k15` `98.28`) \| W3 Coding: **`71.56 tok/s`** \| W4 Japanese `T=1.0`: **`34.63 tok/s`** (`99.8–100.5%` & 0-ULP non-regression verified in `v1.16.4`) |
+| B70 `GSQ-RCO-IQ3_XXS` Performance (Phase MG-6.1) | 4K / 32K Prefill: **`464.15` / `412.45 tok/s`** \| Verify `M=8 / M=16`: **`117.15 / 118.38 ms`** (`-43.8% / -51.3%`) \| Draft `K=7 / K=15`: **`12.70 / 13.74 ms`** (`-41.1% / -60.8%`) \| W2 Algo Code: **`79.21 tok/s`** (**`+108.4%`**, 2.08×) \| W1 Tool JSON: **`44.67 tok/s`** (**`+100.5%`**, 2.00×) \| W3 Coding: **`23.48 tok/s`** (`+75.5%`) \| W4 Japanese `T=1.0`: **`15.83 tok/s`** (`+22.0%`, `g3=0`) \| All 7 Greedy modes `100%` exact match |
+| **258V 32 GB UMA `GSQ-RCO-IQ3_XXS` Performance** | Process WorkingSet **`11.791 GiB`** (**`-9.2 GiB`** double-residency eliminated; `token_embd` partial map `2.50 GiB`, DFlash map `0 B`) \| 4K Prefill (`chunk=512`): **`51.80 tok/s`** (**`+142.1%`**, 2.42×) \| PL1 17W W2 Algo Code: **`17.83 tok/s`** (**`+83.1%`**) \| W1 Tool JSON: **`9.57 tok/s`** (`+37.5%`) \| W3 Coding: **`5.48 tok/s`** (`+36.0%`) \| W4 Japanese `T=1.0`: PL2 **`4.52`** / PL1 **`4.07 tok/s`** (`g3=0`) \| On-demand Vision real-image E2E: **PASS (`0 B` VRAM after release)** |
+| Native `ViT-G/14` Vision & `6656d` CVec | B70 real-image Vision **`6/6 PASS`** (`0` temp `vis-*` files) \| `6656d` Dual-Mode Zero-Regraph CVec: **`0`** Graph recaptures across 4 profiles (`strict_guard` KLD `0.000988`, `creative` boundary non-refusal `40%→100%`, Tool JSON `8/8`) |
 
-**Phase MG-5.1 (`2D M-Split Shared-B SGM=2 HALF128` `M=16` + `1-SG WG=16 HALF128 Zero-WG-Barrier` `M=8` + Recalibrated 4-Gear) 4-Workload Verified Results**
+**`GSQ-RCO-IQ3_XXS` Phase MG-6 → MG-6.1 Speedup (Desktop B70 & Laptop 258V 32 GB UMA)**
 
-| Workload & Sampling | `v1.16.0` (`auto`) | `v1.16.1` (`auto`) | Floor (`v1.16.1`) | Fixed `k15` (`v1.16.1`) | Gain vs `v1.16.0` / Notes |
-|---|---:|---:|---:|---:|---|
-| Pure Algorithm Code (`200 tok`, `T=0.0`) | — | **`169.03 tok/s`** | `168.99 tok/s` | **`176.01 tok/s`** | **`5.59×`** vs `M=1` (`31.47 tok/s`), `r_new=1.1322`, `100%` Greedy parity |
-| Tool Calling JSON Plan (`160 tok`, `T=0.0`) | `88.21 tok/s` | **`97.11 tok/s`** | `97.04 tok/s` | **`98.28 tok/s`** | **`+10.1%`** vs `v1.16.0` (**`+59.1%`** vs `v1.15.1` `61.03`), `r_new=1.1414` |
-| Coding Python + Schema (`160 tok`, `T=0.0`) | `70.35 tok/s` | **`71.56 tok/s`** | `71.52 tok/s` | `71.69 tok/s` (`k7`) | **`+1.71%`** vs `v1.16.0`, Real 30B Greedy **`11/11` (`100%`)** exact match |
-| Japanese Free Essay / Chat (`160 tok`, `T=1.0, top_p=0.95, top_k=64`) | `34.36 tok/s` | **`34.63 tok/s`** | `34.58 tok/s` | — | **`+0.77%`** vs `v1.16.0`, **`0`** Gear 3 false escalations |
+| Workload (`auto`) | B70 MG-6 | **B70 MG-6.1 (`v1.16.4`)** | B70 Gain | 258V PL1 MG-6 | **258V PL1 MG-6.1 (`v1.16.4`)** | 258V Gain |
+|---|---:|---:|---:|---:|---:|---:|
+| W2 Pure Algorithm Code | `38.01` | **`79.21 tok/s`** | **`+108.4%`** | `9.74` | **`17.83 tok/s`** | **`+83.1%`** |
+| W1 Tool Calling JSON | `22.28` | **`44.67 tok/s`** | **`+100.5%`** | `6.96` | **`9.57 tok/s`** | **`+37.5%`** |
+| W3 Coding Python | `13.38` | **`23.48 tok/s`** | **`+75.5%`** | `4.03` | **`5.48 tok/s`** | **`+36.0%`** |
+| W4 Japanese Free Chat (`T=1.0`, `g3=0`) | `12.98` | **`15.83 tok/s`** | **`+22.0%`** | `3.29` | **`4.07 tok/s`** (PL2 `4.52`) | **`+23.7%`** (PL2 `+38.7%`) |
+| 4K Prefill | `429.10` | **`464.15 tok/s`** | `+8.2%` | `21.40` | **`51.80 tok/s`** | **`+142.1%`** |
+
+## 7.7 `ArcHitecture-X` (`DeepSeek-V4.1-Flash-1214` 748B `UD-IQ1_S + MXFP8` Dual-NVMe / Phase XT-9)
+
+Verified on **Desktop Intel Arc Pro B70 32 GB + AMD Ryzen 9 9950X3D + 64 GB DDR5 + Dual Physical NVMe** with `v1.16.3` (Phase XT-9, `architec-ds4-1.16.3`) and `v1.17.1` (OpenAI `role: "developer"` support + Launcher CLI argument cleanup):
+
+| Item | Verified Measurement (Phase XT-9 / `architec-ds4-1.16.3`) |
+|---|---|
+| Model & Binary | `DeepSeek-V4.1-Flash-1214` (748B `UD-IQ1_S` P320 + `MXFP8` + Engram + Compact DSpark) / `architec-ds4.exe` (`architec-ds4-1.16.3`, `6,694,400 B`, `MIT`, `9` SPIR-V images, `3,649,228 B`, `423` entries, `CO=0, NC=0`) + pure-CPU `architec-ds4-vision.exe` (`0 B` VRAM) |
+| Zero-Scratch XMX Prefill (XT-9A) | `Ds4XmxScratch` **`176.00 → 4.00 MiB` (`-172.00 MiB`)** \| Resident L1 expert slots **`2,607–2,629`** (`+22` slots, free VRAM `1,246–1,469.5 MiB`) \| Prefill `T=256 / 512 / 1024`: **`29.54 / 65.25 / 116.34 tok/s`** (Slot 1: `117.16 tok/s`) |
+| Zero-Error FP32 `1-SG WG=16` Verify (XT-9B) | Promoted `fp32_sg16=1` (large-N trunk) + `dense_opt` LM head as default: **`320/320` (`100.0%`) exact Greedy parity**, `eval_ja_en` **`+2.92% to +4.22%`** (Verify `-7.94 to -11.26 ms/r`) |
+| 4-Gear Asymmetric Hysteresis (XT-9C) | Fixed-L1 strict invariance (3 categories × 160 tok = **480 tok**): **`480/480` (`100.0%`) exact output match**, `eval_json` **`19.06 tok/s` (`+3.70%`)**, `eval_ja_en` **`9.28 tok/s` (`+5.57%`)**, `eval_cpp` **`18.73 tok/s`** (3-category mean **`15.69 tok/s` [`+2.42%`]**) \| Dynamic-L1 practical runs: `eval_json` **`20.67`**, `eval_cpp` **`19.47`**, `eval_ja_en` **`11.52 tok/s`** |
+| `5120d` `mHC` ControlVector & Agent Contract | One-click Win32 GUI 5120d self-calibration E2E (64 pairs / 40 anchors, `word4=1.000`, `project:8-33:r2`) + `--serve` inference PASS \| OpenAI **`role: "developer"`** HTTP 200 (SSE & Japanese), parallel Tool Calling, strict `json_schema`, real-image Vision, and `EvictionGuard` all PASS |
+
+**Phase XT-9C Fixed-L1 Strict Invariance & 4-Gear Comparison (`dyn_l1=0`, 480 tok, B70 Measured)**
+
+| Category | `legacy` (`tok/s`, `ver ms/r`) | **`dynamic` (`tok/s`, `ver ms/r`, `gears [g0,g1,g2,g3]`)** | Speed Ratio | Output Invariance |
+|---|---|---|---|---|
+| `eval_cpp` (C++ Algorithms) | `18.80` (`252.83 ms`) | **`18.73 tok/s`** (`253.96 ms`, `[0, 0, 24, 8]`) | `-0.37%` | **`160/160` (100.0%)** |
+| `eval_json` (Structured JSON) | `18.38` (`259.02 ms`) | **`19.06 tok/s`** (`241.67 ms`, `[0, 3, 24, 6]`) | **`+3.70%`** | **`160/160` (100.0%)** |
+| `eval_ja_en` (JA/EN Hard Reasoning) | `8.79` (`255.05 ms`) | **`9.28 tok/s`** (`224.39 ms`, `[0, 47, 26, 0]`) | **`+5.57%`** | **`160/160` (100.0%)** |
+| **3-Category Mean / Total** | `15.32 tok/s` | **`15.69 tok/s`** | **`+2.42%`** | **`480/480` (100.0%)** |
 
 ## 8. Runtime Controls & Multimodal Common Performance
 

@@ -1,82 +1,108 @@
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: MIT -->
-# ArcHitecture-core — アーキテクチャ・技術詳細
+# ArcHitecture-core — アーキテクチャ・技術詳細（v1.18.0）
 
 [English](ARCHITECTURE.md) | **日本語**
 
-本ドキュメントでは、**ArcHitecture-core v1.14.0** の内部アーキテクチャ、実行バイナリ構成、省メモリ／省 VRAM スケーリング機構、ランタイム制御、およびリポジトリ構造を解説します。基本的な使い方や導入手順はトップページの [README.ja.md](../README.ja.md) を参照してください。
+本ドキュメントでは、**ArcHitecture-core v1.18.0** の内部アーキテクチャ、全 13 バイナリ構成、全 5 推論エンジン共通の `EvictionGuard`・Zero-Scratch XMX Prefill・実測サイクル比マルチギア／3 プロファイル適応窓、258V 32 GB UMA デュアル主力（`S` ＋ `MG`）省メモリ／4 層安全ガード機構、ランタイム制御、およびリポジトリ構造を解説します。基本的な使い方や導入手順はトップページの [README.ja.md](../README.ja.md) を参照してください。
 
-## 1. エンジンスイートとバイナリ構成
+## 1. エンジンスイートと全 13 バイナリ構成
 
-ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0**・**`third_party/` 0**・**外部同梱 DLL 0**・**モデル重み同梱 0**（`.gguf` / `.safetensors` 各 0）の完全自己完結・オフラインビルド構成です。
+ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0**・**`third_party/` 0**・**外部同梱 DLL 0**・**`dxgi.lib` 静的リンク 0**（動的ロードのみ）・**モデル重み同梱 0**（`.gguf` / `.safetensors` 各 0）の完全自己完結・オフラインビルド構成です。
 
 | バイナリ | 埋め込みバージョン | サイズ目安 | ライセンス | 役割と技術仕様 |
 |---|---|---:|---|---|
-| `architec.exe` | `architec-core-1.14.0` | 約 28.52 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 本線 `Qwen3.8-Flash-Next` エンジン（`UD-IQ4_XS` / `IQ3_S` / `Gyro-M`）。SPIR-V 92 個（`13,315,068 B`, `ContractionOff 13/275`）、クリーンビルド約 89.9 秒。 |
-| `architec-q4.exe` | `architec-q4-1.12.0` | 約 29.33 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 専用 `Qwen4-35B-A3B` エンジン（`ArcHitecture-F` / `F-loop` / `S`）。`engine_q4/` 分離構成（SPIR-V 96 個、`ContractionOff 13/275`）、内蔵 MTP・4 並列・Adaptive Looped・3 層 UMA 対応。 |
-| `architec-m5.exe` | `architec-m5-1.14.4` | 約 2.1 MiB | `MIT` | 独立 `Mistral 5 Nano Preview`（`95B-A7B MXFP4`・テキスト専用）エンジン。`engine_m5/` ＋ `own/m5/` 分離構成（SPIR-V 5 個、`ContractionOff=0`）、Xe2 XMX DPAS・Doorbell SYCL Command Graph・ゼロコミット `ro_map` パックキャッシュ・`hc_head_read` 重み付け 3-stream タップ＆On-Policy Steered Tap・Rank-1..6 `branch_writes` 外科的ウィンドウ（`B08..B36`）Control Vector v4 射影＆3 段階動作プロファイル（`standard`/`creative`/`reasoning`）対応。 |
-| `architec-vision.exe` | `architec-vision-core-1.3.0` | 約 298.0 KiB | `MIT` | 純 CPU マルチモーダル Vision エンコーダ。3 ISA 自動選択（`avx512` / `avxvnni` / `avx2`）、GPU DLL 0、常駐 VRAM 0（Qwen3.8 / Qwen4 両 `mmproj` 対応）。 |
-| `architec-launcher.exe` | `architec-launcher-1.3.0` | 約 0.92 MiB | `MIT` | 純 C++20＋Win32 ネイティブ GUI ランチャー。マルチサイズアイコン（`16/32/48/256 px`）内蔵、ライブメトリクス、5 モデル導入、会話管理、起動前 GGUF/アダプタ検証。 |
-| `architec-device.exe`, `architec-gguf.exe`, `architec-dequant.exe`, `architec-plan.exe` | — | 約 74〜871 KiB | `LGPL-3.0+` / `MIT` | SYCL/CPU 機能診断、オフライン GGUF ヘッダ検査、逆量子化単体検証、VRAM 配置計画試算用の独立 CLI ツール群。 |
+| `architec.exe` | `architec-core-1.14.0` | 約 28.86 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 本線 `Qwen3.8-Flash-Next` エンジン（`ArcHitecture-H` / `N` / `L`）。SPIR-V 92 個（`13,358,940 B`）、`partial_resident_cold` MTP 適応窓ヒステリシス（加重 `+33.60%`）、`EvictionGuard`、Control Vector v4 対応。 |
+| `architec-q4.exe` | `architec-q4-1.12.0` | 約 29.74 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 専用 `Qwen4-35B-A3B` エンジン（`ArcHitecture-F` / `F-loop` / `S`）。`engine_q4/` 分離構成（SPIR-V 96 個、`13,458,524 B`）、動的 DXGI 共有 GPU 上限検出＋4 層 UMA RAM 安全ガード＋3 プロファイル適応窓（`uma_all_resident` / `dgpu_all_resident` / `partial_resident_cold`）、Direct-I/O `blk.40` MTP、4 並列、Adaptive Looped、`EvictionGuard` 対応。 |
+| `architec-ds4.exe` | `architec-ds4-1.16.3` | 約 6.38 MiB | `MIT` | 独立 3 階層 `DeepSeek-V4.1-Flash-1214`（748B `UD-IQ1_S + MXFP8` Dual-NVMe）エンジン（`ArcHitecture-X`）。SPIR-V 9 個（`3,649,228 B`, `CO=0`, `NC=0`）、Phase XT-9 Zero-Scratch XMX Prefill（`-172 MiB`）・ゼロ誤差 FP32 `1-SG WG=16` Verify・4-Gear ヒステリシス・`5120d` `mHC` ControlVector・`EvictionGuard` 対応。 |
+| `architec-m5.exe` | `architec-m5-1.17.0` | 約 2.68 MiB | `MIT` | 独立 `Mistral 5 Nano Preview`（`95B-A7B MXFP4`・テキスト専用）エンジン（`ArcHitecture-M5`）。SPIR-V 6 個（`1,270,156 B`, `CO=0`, スピル `0 B`）、Phase M5-XT ゼロ重みスクラッチ FP8 XMX Prefill（`w_bf16=0 B`）・受理限定 `dynamic_l1`・`1-SG WG=16 RPerSg=2` Verify・B70 校正 4-Gear ヒステリシス・Hybrid `blk.40` MTP-3・`3072d` ControlVector v4・`EvictionGuard` 対応。 |
+| `architec-mg.exe` | `architec-mg-1.16.4` | 約 4.17 MiB | `MIT` | 独立 `Meta Muse Glimmer 1.5`（`30B` Dense 52 層＋内蔵 BF16 `ViT-G/14` Vision＋`DFlash-2`）エンジン（`ArcHitecture-MG`）。SPIR-V 7/10 個（`2.41〜2.81 MB`, `CO=0`, スピル `0 B`）、純 MIT GSQ-RCO 全 15 量子化型・SLM コードブック＆ゼロバンク衝突 `KC=128 GRF-128` XMX・DFlash `Q6_K` XMX 4-Gear・258V UMA 部分 `MapViewOfFile`（`-9.2 GiB`）＆オンデマンド Vision（解放後 VRAM `0 B`）・`6656d` Dual-Mode Zero-Regraph CVec・`EvictionGuard` 対応。 |
+| `architec-vision.exe` | `architec-vision-core-1.3.0` | 約 298.0 KiB | `MIT` | 純 CPU マルチモーダル Vision エンコーダ（Qwen3.8 / Qwen4 両 `mmproj` 対応）。3 ISA 自動選択（`avx512` / `avxvnni` / `avx2`）、GPU DLL 0、常駐 VRAM 0。 |
+| `architec-ds4-vision.exe` | `architec-ds4-vision-1.12.0` | 約 331.0 KiB | `MIT` | `ArcHitecture-X` 専用純 CPU `DeepSeek-ViT` マルチモーダル画像エンコーダ（`Q8_0` 重み × `FP32` 活性、常駐 VRAM `0 B`）。 |
+| `architec-ds4-quant.exe` | `architec-ds4-quant-1.12.0` | 約 190 KiB | `MIT` | `ArcHitecture-X` 専用純 CPU 量子化・変換補助ツール（GPU DLL 0）。 |
+| `architec-launcher.exe` | `architec-launcher-1.3.0` | 約 1.46 MiB | `MIT` | 純 C++20＋Win32 ネイティブ GUI ランチャー（全 7 初期プロファイル `X/H/N/M5/L/S/MG`、258V デュアル主力診断＆DXGI `Shared GPU Cap` 表示、UMA `GSQ-RCO-IQ3_XXS` 自動優先、5120d/6656d/3072d/2560d/2048d CVec 較正、GPU DLL 0）。 |
+| `architec-device.exe`, `architec-gguf.exe`, `architec-dequant.exe`, `architec-plan.exe` | — | 約 74〜871 KiB | `LGPL-3.0+` / `MIT` | SYCL/CPU 機能診断、オフライン GGUF ヘッダ検査、逆量子化単体検証、VRAM 配置計画試算用の独立 CLI ツール群（計 4 個）。 |
 
 ### ホスト CPU ポータビリティ（`generic-x86_64-v3`）
-既定ビルド（`generic-x86_64-v3`）は汎用翻訳単位を `x86-64-v3`（`AVX2 + FMA + F16C`）でコンパイルし、AVX-512 命令を専用 5 TU（`expert.cpp`, `iq_avx512.cpp`, `tq_avx512.cpp`, `pinned_copy_avx512.cpp`, `vision_kernels_avx512.cpp`）のみへ完全隔離しています。実行時の CPUID/XCR0 判定により **AMD Zen 5 AVX-512 / VNNI / VBMI**・**AVX-VNNI**・**純 AVX2** を自動選択し、`tools/audit_avx512_isa.py`（汎用オブジェクトへの AVX-512 混入 `0 件`）と `44/44` CTest で機械検証しています。
+既定ビルド（`generic-x86_64-v3`）は汎用翻訳単位を `x86-64-v3`（`AVX2 + FMA + F16C`）でコンパイルし、AVX-512 命令を許可リスト 7 TU（`expert.cpp`, `iq_avx512.cpp`, `tq_avx512.cpp`, `pinned_copy_avx512.cpp`, `vision_kernels_avx512.cpp`, `ds4_iq1s_avx512.cpp`, `m5_mxfp4_avx512.cpp`）のみへ完全隔離しています。実行時の CPUID/XCR0 判定により **AMD Zen 5 AVX-512 / VNNI / VBMI**・**AVX-VNNI**・**純 AVX2** を自動選択し、`tools/audit_avx512_isa.py`（汎用オブジェクトへの AVX-512 混入 `0 件`）と `69/69 × 2`（既定・`ARCHI_FORCE_AVX2=1`）CTest で機械検証しています。
 
 ## 2. 各プロファイル・エンジンの内部機構
 
 ### 2.1 `ArcHitecture-H`（本線 `Qwen3.8-Flash-Next`：64 GB RAM + 32 GB VRAM）
-- 64 GB RAM ＋ Intel Arc Pro B70 / B65（32 GB）環境で、`UD-IQ4_XS`（4 シャード＋同梱 51B Engram `IQ4_NL`、常駐 `9,330` スロット）または `IQ3_S`（`11,513` スロット）を最大 **252K コンテキスト** で稼働させます。
-- 独自 SYCL/Xe2 GPU カーネル（GPU 実行時間自作率 `R_all`：32K `97.0%` / 252K `98.3%`）、`HostArenaPager`、動的 `ExpertCache`、投機デコード（`spec=4`）、および `ACZ1` 圧縮による会話 KV チェックポイントを備えます。
+- 64 GB RAM ＋ Intel Arc Pro B70 / B65（32 GB）環境で、`UD-IQ4_XS`（4 シャード＋同梱 51B Engram `IQ4_NL`、常駐 `9,330〜9,355` スロット）または `IQ3_S`（`11,513` スロット）を最大 **252K コンテキスト** で稼働させます。
+- 独自 SYCL/Xe2 GPU カーネル（GPU 実行時間自作率 `R_all`：32K `97.0%` / 252K `98.3%`）、`HostArenaPager`、動的 `ExpertCache`、**`partial_resident_cold` MTP 適応窓ヒステリシス**（`--mtp-adaptive-window auto`：低確信ドラフトによる無駄なコールドエキスパート読み出しを抑止し、B70 加重速度を `60.54 → 80.88 tok/s [+33.60%]` へ引き上げ、CPU コールド待ち占有率を `49% → 30%` へ低減；MTP-OFF 時は 0-ULP 完全一致）、および `ACZ1` 圧縮会話 KV チェックポイントを備えます。
 
 ### 2.2 `ArcHitecture-L`（32 GB RAM 省 DRAM プロファイル）
 - 物理 RAM `<= 40 GiB` のホスト（**Windows ページファイル 32 GB 以上**・コミット上限 56 GiB 以上が必要）では、`architec.exe` が自動的に `memory profile=low-ram-32g`（`pin_budget_gib=0.0`, `os_headroom_gib=6.5`, `trim_ws=true`）を有効化し、`architec-launcher.exe` は既定コンテキストを **128K** に設定します。
-- `Gyro-M` パック（`TQ2_T`＋Hadamard＋51B Engram `Q8_0`）との組み合わせにより、VRAM に `18,966` スロットを常駐させたまま 83K コンテキストで **74.01 tok/s**（64 GB 本線比 `90.5%`、最小空き物理 RAM `2.62 GiB`）を達成します。
+- `Gyro-M` パック（`TQ2_T`＋Hadamard＋51B Engram `Q8_0`）との組み合わせにより、VRAM に `18,966` スロットを常駐させたまま 83K コンテキストで **74.01 tok/s**（64 GB 本線比 `90.5%`）を達成します。
 
 ### 2.3 `ArcHitecture-F`（`Qwen4-35B-A3B` 専用派生エンジン：10 GB〜32 GB VRAM）
 `architec-q4.exe` は `unsloth/Qwen4-35B-A3B-GGUF`（`UD-Q4_K_XL` Shard 1 ＋単独 `engram-Q8_0.gguf_file`、40 層＝30 GDN＋10 QSA、256 エキスパート / Top-8、`--ple-io direct`、`--kv int8`）専用に設計されています：
 - **選択的クリーン分離**: `engine_q4/core/{layer_q4,session_q4,native_head_q4}.cpp` により、本線 `engine/` を **0 行改変** に保ったまま Qwen4 専用のホットパス融合（`D1-2` K/Q norm+RoPE 融合等）を適用しています。
-- **連続 VRAM 予算制御（`--vram-budget-mib`）**: **10 GB VRAM / 32 GB RAM**（`--vram-budget-mib 9728`、Intel Arc B570 模擬：MTP ON **100.51 tok/s**、実消費 VRAM `8.46 GiB`、`2,457` スロット、OOM 0）から **12〜24 GB** プリセット（`b580-12gb`, `pro-b50-16gb`, `pro-b60-24gb`）まで単一バイナリでスケールします。極端な低 VRAM 下では `plan_mtp_admission` が自動で MTP を安全無効化します。
-- **内蔵 `blk.40 Q5_K` MTP**: 本体 GGUF 内の `blk.40` を直接読み込み（追加ダウンロード不要・VRAM 増分 `+682 MiB`）、EMA 適応ドラフト鎖（`K=2..4`）と Suffix Drafter 協調により B70 で全体 **+50.29%**（**140.57 tok/s**、コード **166.09 tok/s**、長文 8K **181.82 tok/s**）の高速化を実現します。
-- **マルチスロット並列（`--batch auto`）**: 全常駐ゼロドアベル並列グラフにより、B70 32 GB（全 `10,240` エキスパート常駐）で **64K 時 4 並列（合計 209.20 tok/s）**・**128K 時 3 並列（合計 211.22 tok/s）** を自動承認します。冷 JIT 時の起動ウォームアップとスロット単位の非 MTP 無停止フォールバックを備えます。
+- **連続 VRAM 予算制御（`--vram-budget-mib`）**: **10 GB VRAM / 32 GB RAM**（Intel Arc B570 模擬：MTP ON **100.51 tok/s**、`2,457` 枠）から **12〜24 GB** プリセットまで単一バイナリでスケールします。
+- **Direct-I/O ダブルバッファ内蔵 `blk.40 Q5_K` MTP ＆ `dgpu_all_resident` 適応窓**: 非バッファ読込により `blk.40` MTP ロード時間を `0.42 s → 0.16〜0.20 s` へ短縮。全 `10,240` 枠常駐の離散 GPU では **`dgpu_all_resident`** 適応窓（低信頼早期打切りヒステリシス）を `Auto` 既定で自動発火し、B70 加重 **142.05 tok/s**（4 並列 64K **209.20 tok/s**、3 並列 128K **211.22 tok/s**）を達成します。
 
 ### 2.4 `ArcHitecture-F-loop`（Adaptive Looped Core）
 任意の `loop_sidecar.safetensors` アダプタ（`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`）を `--loop-adapter` で指定した場合に有効化されます：
-- **3 区間反復構造**: 全 40 層を Prelude `L0..11`・反復 Core `L12..27`（12 GDN＋4 QSA、最大 3 パス）・Coda `L28..39` に分割し、ロード時事前畳み込み済みの 4 ストリーム Entry / Cross-Pass Mixer（`L15, 19, 23, 27`）、コアレス `uint32` BF16 ペア `lowrank_delta`、および単一パス融合 `rms_blend` エピローグを実行します。
-- **`commit_p1` 1×KV/GDN キャッシュ**: Pass 1（`pass=0`）のアンカー状態のみを確定させることで、文脈長に対する KV/GDN メモリ成長を **1.00×（32K→128K/252K の追加 KV 増加 `0 MiB`）** に抑え、B70 32 GB 上で 128K 時 `6,698 MiB`・252K 時 `4,944 MiB` の空き VRAM を確保します。
-- **動的 `Auto` Gear と MTP 並列検証窓の等価統合**: L27 の 4 ストリーム HC シンドローム閾値（`tau_p1=2.536153`, `tau_p2=2.607781`）に基づく 5 静的 SYCL サブグラフにより、平易なトークンは早期終了しつつ難問の思考ステップに計算量を集中させます（単発 **102.22 tok/s**・4 並列 **138.59 tok/s**・`high` 推論正答率 **50.0%** / 完答正答率 **92.3%**）。アンカー GDN/QSA 復元により MTP 並列検証窓（`W=1..8`）でも 1 トークン逐次デコードと数学的等価性を保ちます。
+- **3 区間反復構造 ＆ `commit_p1` 1×KV/GDN キャッシュ**: 全 40 層を Prelude `L0..11`・反復 Core `L12..27`（最大 3 パス）・Coda `L28..39` に分割し、Pass 1（`pass=0`）アンカーのみを確定させることで 32K→128K/252K の追加 KV 増分を **`0 MiB`** に抑えます。
+- **動的 `Auto` Gear ＆ Control Vector `loop_pass == 0` 保護**: L27 シンドローム閾値（`tau_p1=2.536153`, `tau_p2=2.607781`）による 5 静的サブグラフで単発 **102.22 tok/s**・4 並列 **138.59 tok/s**・`high` 推論完答正答率 **92.3%** を達成し、Control Vector v4 適用時も `loop_pass == 0` のみへ整合適用します。
 
-### 2.5 `ArcHitecture-S`（`ArcHitecture-Small`：Core Ultra 200V / 32 GB UMA 向け 3 層ゼロコピー 1× 経路）
-`architec-q4.exe` が `ext_oneapi_is_integrated_gpu` により統合 GPU を自動検出すると（`own/q4/runtime/q4_uma_policy_q4.hpp`、Kill-Switch `ARCHI_UMA_DISABLE=1`、離散 GPU では 100% 非活性）、32 GB LPDDR5X UMA 機（Intel Core Ultra 7 258V / Arc 140V 16 GB）向けの 3 層ゼロページキャッシュ階層を有効化します：
-- **Windows WDDM 実効レジデンシ予算制御と自動ポリシー**: Windows WDDM の合計 GPU USM 天井（`total_phys/2 + 1024 MiB`、オーバーライド `ARCHI_UMA_WDDM_CAP_MIB`）と OS 空き物理 RAM `>= 3.0 GiB` の双方を厳守し、SYCL Graph 窓最小化（`--spec 4 --suffix-draft 0 --lookup-chain 0`）、CPU スレッド上限（`--pool-workers 3` による GPU 帯域餓死防止）、および `--pcie-frac 1.00` を自動適用します。
-- **L1（`usm_host` Direct I/O 1× スラブ）**: 2 GiB 分割・4 KiB アラインの `usm_host` スラブ（`engine_q4/core/expert_cache_q4.cpp`）へ 4 スレッド `FILE_FLAG_NO_BUFFERING` で `experts.bin` を直接ロードし（`own/q4/memory/q4_uma_direct_loader.hpp`, `2,980–3,006 MB/s`, OS ファイルキャッシュ二重保持 0 B）、ゼロコピースラブ有効時は `trim_ws` を抑止して Standby 退避を防ぎます。
-- **L2（WDDM 枠外・有界 Victim/LRU RAM キャッシュ）**: WDDM GPU 上限を消費しない通常プロセス RAM 内に最大 `2,048 MiB`（OS 空き `>= 3.5 GiB` 維持で動的縮小、`ARCHI_UMA_L2_MIB` 調整可）の Victim/LRU キャッシュを保持し、L1 退避エキスパートを即座に保護します。
-- **L3（`OVERLAPPED` NVMe Direct I/O ＋ `MapViewOfFile` ゼロ化ラッパー）**: 一括事前引数検証および `CancelIoEx`＋`GetOverlappedResult` 完全ドレインを備えた `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` 並列読込と `UmaDirectPrefillSource` / `UmaDirectDecodeSource` により、本線 `engine/` に 1 行も触れず推論中 WorkingSet 膨張を **`0.00 GiB`** に抑えます。
-- **頻度校正 `draft_vocab`（`tools/make_draft_vocab.py` ＋ `--draft-vocab PATH|off`）**: 純 Python 標準ライブラリで GGUF の GPT-2 バイトレベル BPE を逆変換し、特殊トークン・バイト断片・日本語かな/句読点（`5,684/5,684`）・JIS CP932 単漢字（`3,773/3,773`）を 100% 保護した 32K サブセット（`52.5 MiB`, `7.58×` 圧縮）を生成します。GPU `gather_rows` 実行前にホスト側で `O(N)` の範囲・重複検証を行い、無効時は 0-ULP・追加 VRAM 0 B を維持します。
+### 2.5 `ArcHitecture-S`（`ArcHitecture-Small`：Core Ultra 200V / 32 GB UMA 動的 DXGI 全常駐 ＆ 4 層 RAM 安全ガード）
+`architec-q4.exe` が統合 GPU（Intel Core Ultra 7 258V / Arc 140V 32 GB UMA 等）を自動検出すると（`own/q4/runtime/q4_uma_policy_q4.hpp`, Kill-Switch `ARCHI_UMA_DISABLE=1`）、手動環境変数ゼロで以下を自律構成します：
+- **動的 DXGI 共有 GPU 上限プローブ（`static_dxgi == False`）＆ 自動 `ARCHI_HC_Q8`**: `LoadLibraryW(L"dxgi.dll")` 動的ロードにより Windows の共有 GPU メモリ上限（既定 18 GB 枠 vs Intel グラフィックスセンター 24 GB 拡張枠）を `LOCAL` / `NON_LOCAL` 両セグメントから自動検出し、UMA 時は `ARCHI_HC_Q8` を自動有効化して BF16 HC 射影 **`0.62 GiB`** をキャッシュ枠へ還元します。
+- **24 GB 拡張枠 全常駐 `exec_res_` ＆ `uma_all_resident` 適応窓**: キャッシュ確保直前に厳格な物理空き RAM 余裕（`16.25 GiB + mtp_bind + 3,072 MiB`）を満たす場合、全 `10,240/10,240` エキスパートを `usm_host` スラブへ全常駐させ、L2 キャッシュ・非同期 L1 ホットスワップを自動停止して単一ゼロドアベル SYCL グラフ `exec_res_[T]` と **`uma_all_resident`** 適応窓を起動します（258V 実測 **`22.50 tok/s`**, `off` 比 `+14.97%`）。
+- **4 層 UMA RAM 安全ガード（仮想メモリ溢れ・フリーズ 0 件）**:
+  1. **Layer 1（部分常駐フォールバック保護）**: 部分常駐（segmented グラフ）時は `graph_reserve(W=4)` を `3,072 MiB` へ拡張し、24 GB DXGI 上限を流用せず安全な従来上限（`total_phys/2 + 1024 MiB = 17,163 MiB`）でキャップ。
+  2. **Layer 2（全常駐解禁の厳格マージン）**: 物理空き RAM 不足時は自動的に部分常駐へ安全縮退（`7,025〜7,413` 枠, `17.47〜18.48 tok/s`、`v1.17.0` 既定 `8.17 tok/s` 比 `+114%〜+126%`）し、必要空き RAM 目安を 1 行ログで提示。
+  3. **Layer 3（3 段階ランタイム RAM ガード）**: 起動時 `avail_phys < 3.0 GiB` で安全停止、新規 `T > 1` グラフ録画前 `< 2.0 GiB` で窓幅縮退、デコード中 `< 1.5 GiB` で L2 即時解放・`< 768 MiB` で `finish="oom_guard"` 安全中断（258V 連続負荷実測：最小 `avail_phys >= 3.11 GiB`・フリーズ 0）。
+  4. **L1/L2/L3 ゼロコピー 1× 階層 ＆ 頻度校正 `draft_vocab`**: `FILE_FLAG_NO_BUFFERING` Direct I/O スラブ・WDDM 枠外 L2 Victim/LRU・32K `draft_vocab`（`52.5 MiB`）により WorkingSet 膨張 `0.00 GiB` を維持します。
 
-### 2.6 `ArcHitecture-M5`（`Mistral 5 Nano Preview`：`engine_m5/` ＆ `own/m5/`）
-`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`（`MXFP4`・40 層・512 エキスパート・隠れ次元 `3072d`・32K コンテキスト・テキスト専用）向けの独立 MIT エンジンです：
-- **3 ストリーム Wide Residual ＆ 32 層 GDP 3-Householder**: 3 ストリーム残差結合と 32 層の 3-Householder 直交混合（GDP）を統合実装。
-- **8 層 DSA SLM Radix Top-2048 ＋ 32-Head Split-K GQA**: SLM 上の Radix Top-2048 動的スパース注意選択と 32 ヘッド Split-K GQA を採用。
-- **Per-Row FP8→BF16 無誤差 Xe2 XMX DPAS**: 密行列トランクを Per-Row FP8 化し、Intel Xe2 XMX DPAS 演算器内で BF16 へ無誤差展開して高速実行。
-- **Doorbell SYCL Command Graph**: デコードラウンドを単一の軽量ドアベル投入で実行（全 5 SPIR-V モジュールで `ContractionOff == 0`）。
-- **ゼロコミット `ro_map` パックキャッシュ（`m5_v3_fastload.pack`）＆ 2 層エキスパートプロファイル**: 事前パック済みエキスパートをコミット肥大ゼロの読取専用マップで高速展開し（Warm 起動 `14.9〜16.4 s`、容量不足時はダイレクトロードへ安全フォールバック）、Personal 優先または同梱 Factory（`assets/m5-expert-profile-factory.json`）プロファイルにより初回から L1 ヒット率 `90.0%` を達成します。
+### 2.6 `ArcHitecture-M5`（`Mistral 5 Nano Preview`：`engine_m5/` ＆ `own/m5/` / Phase M5-XT）
+`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF`（`MXFP4`・40 層・512 エキスパート・`3072d`・32K 推奨・最大 262K 構造対応・テキスト専用）向けの独立 MIT エンジン（`architec-m5-1.17.0`）：
+- **Zero-Weight-Scratch On-the-Fly Per-Row FP8 XMX Prefill（`w_bf16 == 0 B`）**: 従来の BF16 重みスクラッチ（`4 MiB`）と分割ストリップ実行を廃止し、`Fp8RowOnTheFlyXmxGemmKernel`（合体 `uint4`＋純 ALU FP8→BF16＋ゼロバンク衝突 `LDN=WN+8`＋ピンポン `slm_w` エピローグ）へ単一融合。Prefill `+4.0%〜+5.5%`・`kl16 = 0.000000`（Top-1 完全一致）・L1 枠 `8,038` ＆ `VRAM_free +31 MiB` を達成。
+- **受理限定 `dynamic_l1` ＆ `1-SG WG=16 RPerSg=2` Verify GEMV**: 投機検証で実際にコミットされたトークン分のみをルーティング統計へ反映し、0-ULP 一致の `Fp8RowGemvMultiRowKernel<NC, 2>`（`W=2..5`）を既定化。
+- **B70 実測校正 4-Gear 非対称ヒステリシス（`--m5-gear-policy dynamic|legacy`）**: `W=3 → W=4` の Cold MoE 崖を回避する累積生存確率 $q_{\text{cum}}$ ゲート＋高 Cold ペナルティ＋LOOK 5-gram クールダウン上書きにより、8 条件平均 **`66.00 tok/s`（`+11.80%` vs `legacy`, `1.96×` vs `OFF`）**、`ja_prose` **`82.32 tok/s`**、Creative `T=0.85` CVec v4 ON **`74.12 tok/s`**、Greedy **`52/52`（`100%`）0-mismatch** を達成。
+- **Hybrid `blk.40` MTP-3 ＋ ゼロコミット `ro_map` パックキャッシュ ＋ `EvictionGuard`**: Warm 起動 `14.9〜16.4 s`・Factory プロファイル L1 ヒット率 `90.0%`・`--serve` 起動時 Graph Prewarm により初回 TTFT `0.26〜0.30 s` を実現。
 
-## 3. 任意のランタイム制御（OFF 時オーバーヘッド 0）
+### 2.7 `ArcHitecture-MG`（`Meta Muse Glimmer 1.5` 30B Dense：`engine_mg/` ＆ `own/mg/` / Phase MG-6 & MG-6.1）
+`Meta Muse Glimmer 1.5`（30B Dense・52 層＝39 Local SWA `W=2048`＋13 Global NoPE・`6656d`・GQA `16:1`＋内蔵 50 層 BF16 `ViT-G/14` Vision＋5 層非因果 Block-Diffusion `DFlash-2`）向けの独立 MIT エンジン（`architec-mg-1.16.4`）：
+- **純 MIT GSQ-RCO 全 15 量子化型 ＆ ゼロバンク衝突 `KC=128 GRF-128` XMX**: `Q8_0, Q2_K, Q3_K, Q4_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_0` の全 15 型を `MgCodebookTraits`（SLM コードブックプリロード＋レジスタ SWAR `bitselect`＋2 命令 `popcount` パリティ ALU）とゼロバンク衝突 `KC=128 GRF-128` 黄金 3 階建て XMX でゼロスクラッチ実行（`d_bf16_scratch_ == 0 B`、`ocloc` スピル `bmg/lnl 0 B`、SPIR-V `-74.3%`）。
+- **VNNI INT8 XMX ＆ `DFlash-2` `K=15/M=16` 4-Gear（`Q6_K` XMX 統合）**: `UD-Q4_K_XL`（B70）では `2D M-Split Shared-B SGM=2 HALF128` により Pure Algorithm Code **`169.03 tok/s`**（`k15` `176.01`, `5.59×`）・Tool JSON **`97.11 tok/s`**・4K Prefill **`1,175.35 tok/s`**（`C=1024`）・空き VRAM **`11,303 MiB`** を達成。DFlash `Q4_K` 内の 4 つの `Q6_K` テンソルも Zero-Scratch XMX へ統合し、`GSQ-RCO-IQ3_XXS` で B70 W2 **`79.21 tok/s`**（`+108.4%`）・W1 **`44.67 tok/s`**（`+100.5%`）、258V PL1 17W W2 **`17.83 tok/s`**（`+83.1%`）・4K Prefill **`51.80 tok/s`**（`+142.1%`）を達成。
+- **258V 32 GB UMA 部分 `MapViewOfFile` ＆ オンデマンド Vision**: UMA 検出時は GGUF 全ファイル常駐を解除し、64 KiB アラインの `token_embd` のみ部分再マップ（`2.50 GiB`, DFlash マップ `0 B`）することで WorkingSet を **`11.791 GiB`（`-9.2 GiB` 削減）** へ圧縮。Vision（`--mmproj`）は画像入力時のみオンデマンド展開して推論終了後に VRAM を **`0 B`** へ即時解放するため、258V 上で `ArcHitecture-S` と並ぶ **デュアル主力（高速テキスト `S` ⇄ マルチモーダル 30B Dense `MG`）** として稼働します。
+- **`6656d` Dual-Mode Zero-Regraph Control Vector**: `strict_guard`（`additive_rms`, `L20..42`, `s=0.35`）と `creative`（`project_orth`, `L08..46`, `s=1.00`）の 4 プロファイル動的切替を SYCL Command Graph 再録画 **`0 回`** で実行します。
 
-すべてのランタイム制御は **既定 OFF** であり、無効時は **0-ULP 完全一致** および **追加常駐 VRAM `0 B`** を保証します：
+### 2.8 `ArcHitecture-X`（`DeepSeek-V4.1-Flash-1214` 748B：`engine_ds4/` ＆ `own/ds4/` / Phase XT-9）
+748B MoE（`UD-IQ1_S` P320 + `MXFP8` + Engram + Compact DSpark・Dual-NVMe 3 階層・64 GB RAM + B70 32 GB）向けの独立 MIT エンジン（`architec-ds4-1.16.3`）：
+- **Zero-Scratch XMX Prefill（`-172 MiB`）＆ L1 増枠**: `Ds4XmxScratch` の `w_f16`（`160 MiB`）等を廃止し `4.00 MiB` へ圧縮（`-172.00 MiB`）、L1 常駐エキスパート枠を `2,607〜2,629` スロットへ還元（`T=1024` Prefill `116.34〜117.16 tok/s`）。
+- **ゼロ誤差 FP32 `1-SG WG=16` Verify ＆ 4-Gear 非対称ヒステリシス**: 40 層累積誤差を完全に排除するゼロ誤差 FP32 `1-SG WG=16 Zero-WG-Barrier` Verify（Trunk 大 N）＋ LM Head `dense_opt`（Greedy **`320/320` 100% 一致**）と、壁時計サイクル比ベースの 4-Gear 非対称ヒステリシス（`--dspark-tree-gear-policy dynamic|legacy`, 固定 L1 **`480/480` 100% 一致**, 3 カテゴリ平均 `+2.42%`, `eval_ja_en +5.57%`, `eval_json +3.70%`）を実装。
+- **`5120d` `mHC` 4 ストリーム ControlVector ＆ 純 CPU `DeepSeek-ViT` Vision**: Win32 GUI からのワンクリック 5120d 自己校正 E2E と `architec-ds4-vision.exe`（VRAM `0 B`）を統合。
 
-- **日本語 Language Guard（`--lang-guard auto|ja`、Kill-Switch `ARCHI_LANG_GUARD=0`）**: JIS X 0213:2004 文字集合・コードブロック・引用符を保護しつつ、外国語プロンプトでは自動解除します（27/27 検証済み）。`architec-q4.exe` では Layer 0 の 328 字部首正規化（`own/serve/radical_fold.py`）・Jinja 思考分離・30.3 KiB USM 文脈連動ソフト減算（追加 VRAM `0 MiB`）を組み合わせ、日本語 300 問の混入率を `50.33%` から `1.67%`（ベースライン純異言語 `0/300`）へ低減します。
-- **Top-$n\sigma$ サンプリング（`--top-nsigma <n>` / `ARCHI_TOP_NSIGMA`、Q4 専用）**: 生ロジット母標準偏差カーネル（追加 VRAM `0 B`、MTP・マルチスロット同期）により $M' - n\sigma_{\text{raw}}$ 未満の裾候補を切り捨てます。高温思考（`T=1.0`）時は `1.2` を推奨します。
-- **Runtime Control Vector（`--cvec-enabled on|off`、Kill-Switch `ARCHI_CVEC_ENABLE=0`）**: 利用者用意の `.gguf` ベクトル（Qwen3.8: `[2560]` / 推奨 `4..44` 層、Qwen4: `[2048]` / 推奨 `4..36` 層）を用い、直交射影（`project`）または加算（`add`）でリクエスト別 `cvec_scale` を連続制御します（`--batch auto` 時はスロット間で完全分離）。単一ベースモデルから Dual-Mode（Direct / Thinking）Rank-2 自己校正 GGUF（`direction.<L>` ＋ 任意 `direction2.<L>`、因果中盤層限定・モード別無害平均引き・Gram-Schmidt 能力保護）を生成できます。Rank-2 は単一パス融合 SYCL 直交射影 `h' = h - s1(h·u1)u1 - s2(h·u2)u2` で実行され、スケールはホストマップ USM の固定アドレスに置かれるため動的変更でも SYCL Command Graph の再録画は `0` 回、Rank-1 GGUF とは `0-ULP` の後方互換です。
+## 3. 全 5 推論エンジン共通の安全基盤・API 契約・任意ランタイム制御
+
+### 3.1 全 5 推論エンジン統一 `EvictionGuard`（B70 アイドル VRAM 退避防衛）
+`own/runtime/eviction_guard_b70.hpp` を全 5 推論エンジン（`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`, `architec-m5.exe`, `architec-mg.exe`）へ統一統合しています：
+- **コンソール QuickEdit 防止**（`disable_console_quick_edit()`）による出力ハング遮断。
+- **Stage 1 WorkingSet クリーン・トリム**＋ `64 B` GPU タッチバッファによる Windows WDDM アイドル退避（60 秒問題）防衛。
+- **Trigger 2 ロックフリー 5 秒デッドマン監視（`0xE000004D`）**によるハング検知・即時 VRAM 返却。
+
+### 3.2 OpenAI 互換 API 契約（`role: "developer"` 対応）
+`own/serve/` は OpenAI 標準の `role: "developer"` メッセージを全系統（`DeepSeek-V4.1` コーデック・ChatML・Qwen3.8 / Qwen4・Mistral 5・Muse Glimmer 1.5）で正規システム命令へ安全にマッピングし、最新コーディングエージェントや OpenAI SDK とそのまま連携できます。
+
+### 3.3 任意のランタイム制御（OFF 時オーバーヘッド 0・0-ULP 一致）
+- **日本語 Language Guard v2（`--lang-guard auto|ja|ja-hard`, Kill-Switch `ARCHI_LANG_GUARD=0`）**: JIS X 0213:2004 保護・話題言及誤解除 `0/30`・`<think>` 内 Think-Lite `0.5x`・外国語自動解除 `27/27`。
+- **Top-$n\sigma$ サンプリング（`--top-nsigma <n>` / `ARCHI_TOP_NSIGMA`, Q4 専用）**: 追加 VRAM `0 B`、高温思考時 `1.2` 推奨。
+- **Runtime Control Vector v2 / v4（`--cvec-enabled on|off`, Kill-Switch `ARCHI_CVEC_ENABLE=0`）**: Qwen3.8 (`2560d`), Qwen4 (`2048d`), `ArcHitecture-X` (`5120d`), `ArcHitecture-M5` (`3072d` v4 Rank-1..6 `branch_writes`), `ArcHitecture-MG` (`6656d` Dual-Mode Zero-Regraph) に対応し、すべて動的スケール変更時の SYCL Command Graph 再録画 `0 回` を保証します。
 
 ## 4. リポジトリディレクトリ構成
 
-- `own/`: MIT 自作層。SYCL/Xe2 GPU カーネル、`x86-64-v3` / Zen 5 CPU カーネル、`HostArenaPager`、省 RAM 自動プロファイル、`ExpertCache`、Prefill/Decode ランタイム、投機デコード、Language Guard、Control Vector、純 Win32 GUI ランチャー（`own/launcher/`）、GGUF リーダ/逆量子化、`ACZ1` コーデック、および `:8080` API サーバー（`own/serve/`）。仕様固定の量子化定数表のみ `own/kernels/iq_ggml_grids_mit.hpp`（ggml 由来 MIT、データ定義のみ）へ隔離しています。
-- `include/archi/` ＆ `engine/`: `architec.exe`・`architec-vision.exe`・`architec-launcher.exe` および補助 CLI バイナリのインターフェースと翻訳単位。
-- `include_q4/`, `own/q4/`, `engine_q4/`: `Qwen4-35B-A3B`（`architec-q4.exe`）専用オーバーレイ（ソースツリー内の `docs/Q4_ISOLATION_INVENTORY.md` 参照）。
-- `assets/`: 100% 自作 MIT のベクターアイコンマスター（`icon_master.svg`, `favicon.svg`）。
-- `docs/`: 日英ユーザーガイド、CLI リファレンス、ビルド手順、実測ベンチマーク、技術詳細ドキュメント。
-- `tests/`: 自己完結型 C++/SYCL（CTest `44` 件）および Python（`pytest` `135` 件以上）テストスイート。
-- `tools/`: 20 ゲート準拠・ISA 監査（`audit_zero_deps.py`, `audit_avx512_isa.py`）、モデル変換・導入（`build_pack.py`, `prepare_model.py`）、頻度校正 `draft_vocab` 生成（`make_draft_vocab.py`）、決定論 `.ico` 生成（`generate_launcher_icon.py`）、再現可能リリース梱包（`package_release.py`）。
+- `own/`: MIT 自作層。SYCL/Xe2 GPU カーネル、`x86-64-v3` / Zen 5 CPU カーネル、`HostArenaPager`、`EvictionGuard`（`own/runtime/eviction_guard_b70.hpp`）、`ExpertCache`、純 Win32 GUI ランチャー（`own/launcher/`）、`:8080` OpenAI API サーバー（`own/serve/`）、および独立エンジン補助層（`own/q4/`, `own/ds4/`, `own/m5/`, `own/mg/`, `own/vision/`）。仕様固定の量子化定数表のみ `own/kernels/iq_ggml_grids_mit.hpp`（ggml 由来 MIT、データ定義のみ）へ隔離。
+- `include/archi/` ＆ `engine/`: 本線 `architec.exe`・`architec-vision.exe`・補助 CLI のインターフェースと翻訳単位。
+- `include_q4/`, `engine_q4/`: `Qwen4-35B-A3B`（`architec-q4.exe`）専用分離オーバーレイ（`docs/Q4_ISOLATION_INVENTORY.md` 参照）。
+- `engine_ds4/`, `engine_m5/`, `include_mg/`, `engine_mg/`: 独立 MIT 推論エンジン群（`architec-ds4.exe`, `architec-m5.exe`, `architec-mg.exe`）。
+- `config/`: 個人パスを含まない規範設定テンプレート 6 種（`architec.example.json`, `architec-x.example.json`, `architec-m5.example.json`, `architec-mg.example.json`, `architec-258v-s-24gb.example.json`, `architec-258v-mg-iq3xxs.example.json`）。
+- `assets/`: 自作 MIT ベクターアイコンマスター（`icon_master.svg`, `favicon.svg`）および `m5-expert-profile-factory.json`。
+- `docs/`: 日英ユーザーガイド、CLI リファレンス、ビルド手順、実測ベンチマーク（`v1.18.0`）、技術詳細ドキュメント、AI エージェント最適化マニュアル。
+- `tests/`: 自己完結型 C++/SYCL（CTest `69` ターゲット）および Python（`pytest` `557` 件以上）テストスイート。
+- `tools/`: 20 ゲート準拠・ISA 監査（`audit_zero_deps.py`, `audit_avx512_isa.py`）、モデル導入（`prepare_model.py`, `build_pack.py`）、Control Vector 自己校正・検査（`calibrate_cvec.py`, `calibrate_mg_cvec.py`, `import_m5_cvec_recipe.py`, `import_mg_cvec_recipe.py`, `inspect_mg_gguf.py`）、`draft_vocab` 生成（`make_draft_vocab.py`）、再現可能リリース梱包（`package_release.py`）。
 
 関連ドキュメント：[README.ja.md](../README.ja.md) | [GUI 説明書](GUI.ja.md) | [CLI 説明書・コマンドリスト](CLI.ja.md) | [ビルド手順](BUILD.ja.md) | [ベンチマーク結果](BENCHMARKS.ja.md)

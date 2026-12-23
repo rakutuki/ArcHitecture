@@ -1,23 +1,23 @@
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: MIT -->
-# ArcHitecture-core — 実測ベンチマーク結果（v1.11.0）
+# ArcHitecture-core — 実測ベンチマーク結果（v1.18.0）
 
 [English](BENCHMARKS.md) | **日本語**
 
-本ドキュメントに掲載するすべての数値は、実機上での統一計測および交互交差測定（床平均比較）による一次実測データです。全 5 プリセット（`ArcHitecture-H` / `ArcHitecture-L` / `ArcHitecture-F` / `ArcHitecture-F-loop` / `ArcHitecture-S`）を共通 12 項目で整理し、起動速度・メモリ常駐・推論速度・品質・ランタイム制御・マルチモーダル性能を一覧できます。
+本ドキュメントに掲載するすべての数値は、実機上での統一計測および交互交差測定（床平均比較）による一次実測データです。全 5 推論エンジン・全系統（`ArcHitecture-H` / `L` / `F` / `F-loop` / `S` / `M5` / `MG` / `X`）の起動速度・メモリ常駐・推論速度・品質・ランタイム制御・マルチモーダル性能を網羅しています。
 
 ## 1. 計測環境と計測規律
 
 ### 1.1 基準実機
 
-| 項目 | Desktop dGPU 基準機（`H` / `L` / `F` / `F-loop`） | Laptop 32 GB UMA 基準機（`S`） |
+| 項目 | Desktop dGPU 基準機（`H` / `L` / `F` / `F-loop` / `M5` / `MG` / `X`） | Laptop 32 GB UMA 基準機（デュアル主力 `S` ＆ `MG`） |
 |---|---|---|
 | OS | Windows 11 24H2（x64） | Windows 11 24H2（x64） |
 | CPU | AMD Zen 5（16C/32T、実行時 AVX-512 自動選択） | Intel Core Ultra 7 258V（8C/8T、AVX2 + AVX-VNNI） |
 | メモリ | 64 GB DDR5-5600（実効 61.6 GiB） | 32 GB LPDDR5X-8533 統合メモリ（実効 31.52 GiB UMA） |
-| GPU | Intel Arc Pro B70 32 GB（Xe2 BMG-G31） | Intel Arc 140V 統合 GPU（共有上限 16 GB、Driver `32.0.101.9150`） |
+| GPU | Intel Arc Pro B70 32 GB（Xe2 BMG-G31） | Intel Arc 140V 統合 GPU（共有上限 18 GB 既定 ／ **24 GB 拡張設定対応**） |
 | 電力枠 | 据え置きデスクトップ（電力上限なし） | PL1 17W 定常 / PL2 バースト |
-| 配布バイナリ | 汎用単一バイナリ（`generic-x86_64-v3`、同梱 DLL 0、汎用 `.obj` への AVX-512 混入 0 件） | 同一の汎用単一バイナリ（`generic-x86_64-v3`） |
+| 配布バイナリ | 汎用単一バイナリ（`generic-x86_64-v3`、同梱 DLL 0、`static_dxgi=False`、汎用 `.obj` への AVX-512 混入 0 件） | 同一の汎用単一バイナリ（`generic-x86_64-v3`） |
 
 省 RAM・省 VRAM スケーリングの検証では、32 GB RAM 構成は制御されたホスト RAM バルーン実測、10〜24 GB VRAM 構成は `--vram-budget-mib` ハード上限による Intel Arc B570（10 GB）〜Arc Pro B60（24 GB）模擬実測を用いています。
 
@@ -32,9 +32,24 @@
   - 推論カーネル同一性が検証された長尺・多問ベンチマーク（64K〜252K 長文脈、300 問日本語純度、24 問推論、6,000〜6,400 トークン耐久、4 並列スループット等）は、同一プリセットの既存一次実測値を本表へ継承しています。
   - 当該プリセット単体での実測が存在しない項目に限り、同系エンジン・同系モデルの他プリセット実測値をセル内に `参考（同系 F 実測: ...）` のように明示して併記しています（当該プリセット実測とは厳密に区別しています）。
 
-## 2. 全 5 プリセット横断総括比較
+## 2. 全系統・全 5 推論エンジン横断総括比較（`v1.18.0` 確定実測）
 
-### 2.1 基本諸元・起動速度・メモリ・代表速度一覧（`v1.11.0` 統一条件）
+### 2.0 `v1.18.0` 全系統最新ヘッドライン比較（Desktop B70 ＆ Laptop 258V 32 GB UMA）
+
+| 系統 / プロファイル | 対象モデル・量子化 | バイナリ（確定版） | 基準環境 | 常駐枠 / メモリ指標 | 最新代表 Decode 速度（一次実測） | 主な強化（`v1.16.3〜v1.18.0`） |
+|---|---|---|---|---|---|---|
+| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next` (`UD-IQ4_XS`) | `architec.exe` (`core-1.14.0`) | B70 32 GB + 64 GB | `9,332〜9,355` 枠 / 空き `1,103 MiB` | 加重 **`80.88 tok/s`**（`+33.60%` vs 旧 `60.54`；32K 交差 `81.8` / 252K `76.8`） | `partial_resident_cold` 適応窓（CPU 待ち `49%→30%`）、`EvictionGuard` |
+| **`ArcHitecture-L`** | `Qwen3.8 Gyro-M` (`TQ2_0`) | `architec.exe` (`core-1.14.0`) | B70 32 GB + 32 GB | `18,966` 枠 / 空き `980 MiB` | 4K `80.4` / 83K **`74.0 tok/s`** | `low-ram-32g` 128K 省 DRAM 安定運用、`EvictionGuard` |
+| **`ArcHitecture-F`** | `Qwen4-35B-A3B` (`UD-Q4_K_XL`) | `architec-q4.exe` (`q4-1.12.0`) | B70 32 GB（10〜24 GB 可） | `10,240/10,240` 全常駐 / 空き `7.4 GiB` | 加重 **`142.05 tok/s`**（4 並列 64K `209.20` / 3 並列 128K `211.22`） | `dgpu_all_resident` 適応窓既定化、Direct-I/O `blk.40` MTP、`EvictionGuard` |
+| **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` + Loop | `architec-q4.exe` (`q4-1.12.0`) | B70 32 GB | `10,240/10,240` 全常駐 / 1×KV | 単発 **`102.6`** / 4 並列 **`138.1 tok/s`** | `Auto` Gear 1〜3 パス深思考、CVec `loop_pass==0` 保護 |
+| **`ArcHitecture-S`（24GB 全常駐）** | `Qwen4-35B-A3B` (`UD-IQ4_XS`) | `architec-q4.exe` (`q4-1.12.0`) | 258V 32 GB UMA（24 GB 枠） | **`10,240/10,240`** `exec_res_` | ゼロ環境変数 **`22.50 tok/s`**（`+14.97%` vs `off 19.57`） | 動的 DXGI 24 GB 自動検出＋`ARCHI_HC_Q8` 自動還元＋`uma_all_resident` |
+| **`ArcHitecture-S`（安全部分常駐）** | `Qwen4-35B-A3B` (`UD-IQ4_XS`) | `architec-q4.exe` (`q4-1.12.0`) | 258V 32 GB UMA（アプリ稼働中） | `7,025〜7,413` 枠 / `min avail >= 3.11 GiB` | **`17.47〜18.48 tok/s`**（旧既定 `8.17` 比 **`+114%〜+126%`**、PL2 最大 `31.2`） | 4 層 UMA RAM 安全ガード（フリーズ 0、`graph_res=3,072 MiB`） |
+| **`ArcHitecture-M5`** | `Mistral 5 Nano` (`95B-A7B MXFP4`) | `architec-m5.exe` (`m5-1.17.0`) | B70 32 GB + 64 GB（実使用 13–26 GB） | `L1=8,038` / 空き `1,363 MiB` / `w_bf16=0 B` | `ja_prose` **`82.32`** / Creative **`74.12`** / `tool_json` **`66.08`** / 8 条件平均 **`66.00 tok/s`**（`+11.80%`） | Phase M5-XT：ゼロスクラッチ FP8 XMX Prefill、`WG=16 R2` Verify、4-Gear、Greedy `52/52`、`EvictionGuard` |
+| **`ArcHitecture-MG`（B70）** | `Muse Glimmer 1.5 30B`（`UD-Q4_K_XL` / `IQ3_XXS`） | `architec-mg.exe` (`mg-1.16.4`) | B70 32 GB | 空き `11,303 MiB` (`Q4`) / `21,902 MiB` (`IQ3`) | `Q4_K_XL`: W2 **`169.03`** / W1 **`97.11`**<br/>`IQ3_XXS`: W2 **`79.21`** / W1 **`44.67 tok/s`** | Phase MG-6/6.1：純 MIT GSQ-RCO 全 15 型 SLM `KC=128 GRF-128` XMX＋DFlash `Q6_K` XMX、スピル `0 B` |
+| **`ArcHitecture-MG`（258V UMA）** | `Muse Glimmer 1.5 30B` (`GSQ-RCO-IQ3_XXS`) | `architec-mg.exe` (`mg-1.16.4`) | 258V 32 GB UMA（18/24 GB 枠） | WorkingSet **`11.791 GiB`**（`-9.2 GiB`） / オンデマンド Vision `0 B` 解放 | PL1 W2 **`17.83`** / W1 **`9.57`** / 4K Prefill **`51.80 tok/s`** | 258V 部分 `MapViewOfFile` 二重常駐解消、オンデマンド Vision、`S ⇄ MG` デュアル主力 |
+| **`ArcHitecture-X`** | `DeepSeek-V4.1` (`748B UD-IQ1_S + MXFP8`) | `architec-ds4.exe` (`ds4-1.16.3`) | B70 32 GB + 64 GB + Dual-NVMe | `L1=2,607〜2,629` 枠 / `Ds4XmxScratch=4 MiB`（`-172 MiB`） | 固定 L1 4-Gear：`json 19.06` / `cpp 18.73` / `ja_en 9.28`（平均 `15.69`）；動的 L1：`json 20.67` / `cpp 19.47` / `ja_en 11.52 tok/s` | Phase XT-9：Zero-Scratch XMX Prefill、FP32 `WG=16` Verify `320/320`、4-Gear `480/480`、5120d CVec、`developer` ロール |
+
+### 2.1 Qwen 系 5 プリセット統一比較（基準条件）
 
 | 項目 | `ArcHitecture-H` | `ArcHitecture-L` | `ArcHitecture-F` | `ArcHitecture-F-loop` | `ArcHitecture-S` |
 |---|---|---|---|---|---|
@@ -89,11 +104,16 @@ Desktop B70 上で `H` / `F` / `F-loop` を同一プロンプト・シード・M
 
 **用途別選定ガイド**
 
-- **日本語の自然さ・エージェント信頼性・252K 長文を最優先（64 GB RAM + 32 GB VRAM）**: **`ArcHitecture-H`**（既定プロファイル）
+- **日本語の自然さ・エージェント信頼性・252K 長文を最優先（64 GB RAM + 32 GB VRAM）**: **`ArcHitecture-H`**（既定プロファイル；`v1.17.1` 適応窓で加重 `80.88 tok/s`）
+- **最大級 748B 知識量・難問推論（64 GB RAM + 32 GB VRAM + Dual-NVMe）**: **`ArcHitecture-X`**（Phase XT-9、`architec-ds4-1.16.3`）
+- **省 RAM 64 GB 機での高効率 95B-A7B 思考・創作（テキスト専用）**: **`ArcHitecture-M5`**（Phase M5-XT、`ja_prose 82.32` / Creative `74.12 tok/s`）
+- **30B Dense ＋ 高精度内蔵 Vision（`ViT-G/14`）＋ 超高速 DFlash-2（B70 32 GB）**: **`ArcHitecture-MG`**（`UD-Q4_K_XL` W2 `169.03` / W1 `97.11 tok/s`）
 - **32 GB RAM 環境で Qwen3.8 を 128K 運用（32 GB VRAM）**: **`ArcHitecture-L`**（Windows ページファイル 32 GB 以上）
-- **最高速度・複数同時リクエスト並列処理・10〜24 GB VRAM 機**: **`ArcHitecture-F`**（64K 4 並列で `H` 比 `7.07×`）
+- **最高速度・複数同時リクエスト並列処理・10〜24 GB VRAM 機**: **`ArcHitecture-F`**（加重 `142.05 tok/s`、64K 4 並列 `209.20 tok/s`）
 - **数学・アルゴリズムなど難問での深い思考（1×KV 省メモリ）**: **`ArcHitecture-F-loop`**（`high` 推論 `50.00%`、完答正答率 `92.3%`）
-- **32 GB 統合メモリノート PC（Core Ultra 200V / Arc 140V）・ディスク書込 0 の機密運用**: **`ArcHitecture-S`**（`--ephemeral` 対応）
+- **32 GB 統合メモリノート PC（Core Ultra 7 258V / Arc 140V）デュアル主力運用**:
+  - 高速テキスト・64K・`--ephemeral` 機密運用：**`ArcHitecture-S`**（24 GB 枠ゼロ環境変数全常駐 `22.50 tok/s`・4 層安全ガード）
+  - マルチモーダル Vision＋30B Dense：**`ArcHitecture-MG`（`GSQ-RCO-IQ3_XXS`）**（WorkingSet `11.79 GiB`・W2 `17.83 tok/s`・オンデマンド Vision `0 B` 解放）
 
 ## 3. `ArcHitecture-H`（`Qwen3.8-Flash-Next`, 64 GB RAM + B70 32 GB）
 
@@ -123,6 +143,16 @@ Desktop B70 上で `H` / `F` / `F-loop` を同一プロンプト・シード・M
 | 自作 GPU カーネル比率（`R_all`） | `97.0%` / `98.3%` | `97.0%` / `98.4%` |
 | 常駐エキスパート枠 / 空き VRAM | `9,330〜9,355` 枠 / 約 `1,101 MiB` | `11,513` 枠 / 約 `1,030 MiB` |
 | 32K / 252K 教師強制パリティ | 0-ULP 完全一致 | 0-ULP 完全一致 |
+
+### 3.3 `v1.17.1` `partial_resident_cold` MTP 適応窓ヒステリシス実測（B70 32 GB, `UD-IQ4_XS`, 252K）
+
+`--spec 4 --mtp rt --max-context 262144 --spec-min-p 0.70`（L1 `9,332` 枠, 4 プロンプト × 192 tok = 768 tok）での B70 実機 A/B 比較（MTP-OFF 時は `v1.17.0` 比 2/2 決定論完全一致を確認済み）：
+
+| Arm | プロファイル / 状態 | `ja_tech` | `py_algo` | `cpp_design` | `json_spec` | 平均 `tok/s` | **加重 `tok/s`** | vs `v1.17.0` | CPU プール（コールド待ち）占有率 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v1.17.0` 既存固定窓 | 固定窓 | `57.61` | `51.47` | `60.18` | `78.95` | `62.05` | **`60.54`** | 基準 | **`49%`** |
+| `v1.17.1` (`--mtp-adaptive-window off`) | `partial_resident_cold` (`active=0`) | `67.57` | `50.23` | `68.91` | `71.57` | `64.57` | **`63.30`** | `+4.56%` | `31%` |
+| **`v1.17.1` (`--mtp-adaptive-window auto`, 既定)** | **`partial_resident_cold` (`active=1`)** | **`71.75`** | **`72.67`** | **`89.03`** | **`94.97`** | **`82.11`** | **`80.88`** | **`+33.60%`**（vs `off`: **`+27.77%`**） | **`30%`** |
 
 ## 4. `ArcHitecture-L`（`Qwen3.8-Flash-Next Gyro-M`, 32 GB RAM + B70 32 GB）
 
@@ -200,7 +230,7 @@ MTP による VRAM 増分は `+682 MiB` にとどまり（B70 で空き `7,737 M
 - **128K コンテキスト**: 全 `10,240` 枠常駐、`--batch auto` で 3 並列同時収容（空き VRAM `1,161 MiB`、合計 `211.22 tok/s`）。
 - **252K コンテキスト**: 全 `10,240` 枠常駐（単スロット空き VRAM `4,947 MiB`）、`--batch auto` は自動で 1 枠へ安全縮退（OOM 0）。
 - **冷間 JIT（`SYCL_CACHE_PERSISTENT=0`）+ MTP ON + 4 並列**: 起動時 MTP JIT 事前ウォームアップおよびスロット別非 MTP 安全縮退により 8/8 HTTP 200・クラッシュ 0 件を検証済み。
-- **Direct-I/O ダブルバッファ `blk.40` MTP 高速ロード＆適応窓（`v1.16.0`）**: 非バッファ・ダブルバッファ読込により `blk.40` MTP ロード時間を **`0.42 s -> 0.16〜0.20 s`**（NVMe 実測 `2,848〜3,699 MiB/s`、`ARCHI_Q4_BUFFERED_IO=1` 退避スイッチ維持）へ短縮し、オプトイン `--mtp-adaptive-window b70` 低確信早期打切りプロファイルを追加。
+- **Direct-I/O ダブルバッファ `blk.40` MTP 高速ロード ＆ `dgpu_all_resident` 適応窓既定化（`v1.16.0` → `v1.17.1`）**: 非バッファ・ダブルバッファ読込により `blk.40` MTP ロード時間を **`0.42 s -> 0.16〜0.20 s`**（NVMe 実測 `2,848〜3,699 MiB/s`）へ短縮。さらに `v1.17.1` では全 `10,240/10,240` 枠常駐（`hit=100.0%`）の B70 において **`dgpu_all_resident`** 適応窓を `Auto` 既定有効化し、4 プロンプト × 192 tok（`--spec 4 --mtp auto --max-context 65536 --kv int8`）で加重 **`139.62 → 142.05 tok/s`（`+1.74%` vs `v1.17.0`、`ja_tech 103.29` / `py_algo 156.21` / `cpp_design 164.59` / `json_spec 166.64 tok/s`）** を達成しています。
 
 ## 6. `ArcHitecture-F-loop`（`Qwen4-35B-A3B` Adaptive Looped 深思考）
 
@@ -279,55 +309,93 @@ MTP による VRAM 増分は `+682 MiB` にとどまり（B70 で空き `7,737 M
 
 Desktop Arc Pro B70 側では dGPU 判定により UMA パスは自動非活性（`0`）となり、MTP OFF 時の 3/3 0-ULP 完全一致と非退行が確認されています。
 
-## 7.5 `ArcHitecture-M5`（`Mistral 5 Nano Preview` 95B-A7B `MXFP4`・テキスト専用）
+### 7.3 `v1.17.1` 動的 DXGI 24 GB 全常駐 `exec_res_` ＆ 4 層 UMA RAM 安全ガード実測（258V 32 GB UMA）
 
-**Desktop Intel Arc Pro B70 32 GB ＋ AMD Ryzen 9 9950X3D ＋ 64 GB DDR5** における検証済み実測値（`--max-context 32768 --trunk-precision fp8 --vram-min-free-mib 1250 --prefill-chunk 512 --max-think-frac 0.75`、XMX DPAS ON、Multi-Width `W=2..5` Doorbell Verify SYCL Command Graph ＋ `--serve` 起動時 Graph Prewarm、Full-262K 共有 FP8 Head ＋ Bias 順位 Hot-144 GPU ＆ Zen 5 AVX-512 Full-512 Hybrid `blk.40` MTP-3、Factory プロファイル `assets/m5-expert-profile-factory.json` 同梱時）：
+`v1.17.1` では `dxgi.dll` 動的ロード（`static_dxgi=False`）による共有 GPU 上限自動検出・自動 `ARCHI_HC_Q8`（`+0.62 GiB` 還元）・全常駐単一グラフ `exec_res_` および 4 層 UMA RAM 安全ガードを実装し、手動環境変数ゼロで以下を実測検証しています：
 
-| 項目 | 実測値 |
+| 検証条件（258V 32 GB UMA, `Qwen4-35B-A3B UD-IQ4_XS`） | 常駐スロット / `exec_res_` | プロファイル / ガード動作 | 推論中最小 `avail_phys` | 平均 `tok/s` | フリーズ / OOM |
+|---|---|---|---:|---:|---|
+| `v1.17.0` 既定（比較基準） | `2,781` 枠 / なし | 旧部分常駐 | — | `8.17` | — |
+| **Q-UMA1 24 GB 全常駐（`auto`, 手動 env ゼロ）** | **`10,240/10,240`** / **`exec_res_[4,2,1,3]`** | **`uma_all_resident`**, `L2=0`, `hotswap=off` | `2.042 GiB`（終了時） | **`22.50`**（`+14.97%` vs `off 19.57`） | **0 件** |
+| **4 層安全ガード連続実行 `safe_zero_env_24gb_auto`**（アプリ稼働中 `avail=21.69 GiB`） | `7,025` 枠（`wddm=17,163 MiB`, `graph_res=3,072 MiB`） | Layer 1/2 安全部分縮退＋`ARCHI_HC_Q8` 自動 (`+0.62 GiB`) | **`3.502 GiB`**（回復 1.0 s → `21.82 GiB`） | **`17.47`**（`+114%` vs `v1.17.0`） | **0 件** |
+| **4 層安全ガード連続実行 `safe_zero_env_24gb_off`**（`--mtp-adaptive-window off`） | `7,413` 枠（`graph_res=3,072 MiB`） | Layer 1/2 安全部分縮退＋`ARCHI_HC_Q8` 自動 | **`3.110 GiB`**（回復 1.0 s → `21.67 GiB`） | **`18.48`**（`+126%` vs `v1.17.0`） | **0 件** |
+| **4 層安全ガード連続実行 `safe_cap_18gb_auto`**（18 GB 既定枠模擬 `17,408 MiB`） | `7,316` 枠（`graph_res=3,072 MiB`） | 18 GB 既定枠安全動作＋`ARCHI_HC_Q8` 自動 | **`3.112 GiB`**（回復 1.0 s → `21.68 GiB`） | **`17.81`**（`+118%` vs `v1.17.0`） | **0 件** |
+
+## 7.5 `ArcHitecture-M5`（`Mistral 5 Nano Preview` 95B-A7B `MXFP4`・テキスト専用 / Phase M5-XT）
+
+**Desktop Intel Arc Pro B70 32 GB ＋ AMD Ryzen 9 9950X3D ＋ 64 GB DDR5** における `v1.17.0`（Phase M5-XT, `architec-m5-1.17.0`）検証済み実測値（`--max-context 32768 --trunk-precision fp8 --vram-min-free-mib 1250 --prefill-chunk 512 --m5-gear-policy dynamic --eviction-guard --max-think-frac 0.75`、ゼロ重みスクラッチ FP8 XMX Prefill `w_bf16=0 B`、受理限定 `dynamic_l1`、`1-SG WG=16 RPerSg=2` Verify GEMV、B70 実測校正 4-Gear 非対称ヒステリシス、`EvictionGuard` 統合）：
+
+| 項目 | 実測値（Phase M5-XT / `architec-m5-1.17.0`） |
 |---|---|
-| モデル・バイナリ | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`（`55.78 GiB`）＋ `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` / `architec-m5.exe`（`architec-m5-1.16.0`, `MIT`, SPIR-V `5` イメージ, `1,108,700 B`, `170` エントリ, `ContractionOff=0`） |
+| モデル・バイナリ | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`（`55.78 GiB`）＋ `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` / `architec-m5.exe`（`architec-m5-1.17.0`, `2,806,784 B`, `MIT`, SPIR-V `6` イメージ, `1,270,156 B`, `174` エントリ, `CO=0, NC=0`, `ocloc` スピル `bmg/lnl 0 B`） |
 | Warm パック起動時間（`--pack-cache`） | **`14.9〜16.4 s`**（初回 `m5_v3_fastload.pack` 生成時は約 `150 s`） |
-| 稼働時空き物理 RAM / 空き VRAM | RAM **`35.5〜48.6 GiB`**（実使用 `13〜26 GiB`） \| VRAM **`1,329〜1,331 MiB`**（`L1=8,037` スロット常駐、`blk.40` Hot-144 MTP-3 込） |
-| L1 エキスパートヒット率 | **`90.0%`**（同梱 Factory プロファイルで初回起動時から達成） |
-| Decode 速度（`dmtp_look`, `v1.16.0`） | `ja_prose` **`67.87 tok/s`**（`off` `35.15` 比 **`+93.1%`**） \| Creative `T=0.85` CVec v4 ON **`63.78 tok/s`**（**`+80.0%`**） \| `py_code` **`57.59 tok/s`**（**`+66.0%`**） \| `long_qa` **`56.79 tok/s`**（**`+57.3%`**） \| `tool_json` **`51.89 tok/s`**（**`+51.6%`**） |
-| MTP-3 採択長・厳密一致率 | 平均採択長 **`2.417 tok/round`** \| Greedy 無損失一致 **`44/44`（`100%`）0-mismatch** |
-| 即答 TTFT（`reasoning_effort="none"`） | **`0.26 s`**（`<think>` スキップ） \| 4K Cold Prefill **`573 tok/s`** |
-| エージェント・品質・安全性検証 | Tool Calling **`8/8`** \| 厳格 JSON **`6/6`** \| CWE セキュリティ **`4/4`** \| 非 CP932 混入 **`0`**（Language Guard 不要） |
-| Vision / Control Vector | テキスト専用（`images: false`） \| `3072d` × 3 ストリーム Rank-1..6 Control Vector v4（`hc_head_read` 重み付け＋On-Policy Steered Tap・外科的 `B08..B36` `branch_writes` 射影・既定 `recommended_scale = 1.00`：ハイブリッド Rank-5 にて創作 24/24 直接達成・基礎能力 8/8・Harmless KL `0.0711` / max `0.1268`［v3 比 `-72.9%` / `-80.0%`］） |
+| 稼働時空き物理 RAM / 空き VRAM | RAM **`35.5〜48.6 GiB`**（実使用 `13〜26 GiB`） \| VRAM **`1,363 MiB`**（`v1.16.4` `1,332 MiB` 比 **`+31 MiB`**、`L1=8,038` スロット、`xmx_w_bf16_bytes=0 B`） |
+| Zero-Scratch FP8 XMX Prefill | `T=512`: **`661.54 tok/s`**（`+5.49%`） \| `T=1024`: **`647.77 tok/s`**（`+4.21%`） \| `T=4096`: **`572.78 tok/s`**（`+3.99%`） \| 数値整合 **`kl16 = 0.000000`**（Top-1 100% 一致） |
+| Decode 速度（4-Gear `dynamic`, 8 条件全勝） | `ja_prose` **`82.32 tok/s`**（`+27.77%` vs `legacy`, `2.72×` vs `OFF`） \| Creative `T=0.85` CVec v4 ON **`74.12 tok/s`**（`+26.21%`, `2.11×`） \| `tool_json`（CVec ON） **`66.08 tok/s`**（`+13.84%`） \| `long_qa`（CVec ON） **`66.04 tok/s`** \| `py_code` **`65.07 tok/s`** \| **8 条件平均 `66.00 tok/s`（`+11.80%` vs `legacy 59.04`, `1.96×` vs `OFF 33.72`）** |
+| Greedy 無劣化パリティ | Dynamic `44/44` ＋ Legacy `8/8` ＝ 計 **`52/52`（`100.0%`）0-mismatch** |
+| 即答 TTFT / 安全機構 | `reasoning_effort="none"` **`0.26 s`** \| `EvictionGuard` Stage-1 WS トリム＋5 s デッドマン（`0xE000004D`）＋`QUIT` `1.36 s` クリーン終了実証 |
+| エージェント・品質・Control Vector | Tool Calling **`8/8`** \| 厳格 JSON **`6/6`** \| CWE セキュリティ **`4/4`** \| 非 CP932 混入 **`0`** \| テキスト専用（`images: false`） \| `3072d` × 3 ストリーム Rank-1..6 Control Vector v4（Harmless KL `0.0711` / max `0.1268`） |
 
-**Phase M5-SPEED-B（`dmtp_look`: Full-262K 共有 FP8 Head ＋ Full-512 Hybrid `blk.40` MTP-3 ＋ `W=2..5` Doorbell Verify Graph）B70 実測 Decode 比較**
+**Phase M5-XT（`M5-XT Legacy` vs `M5-XT Dynamic` 4-Gear ヒステリシス, B70 同一ロード実測）**
 
-| ワークロード | 基準（`spec=off`） | `dmtp_look`（`v1.16.0`） | `off` 比高速化 | 一致率・備考 |
-|---|---:|---:|---:|---|
-| `ja_prose`（日本語散文） | `35.15 tok/s` | **`67.87 tok/s`** | **`+93.1%`** | Greedy `44/44`（`100%`）0-mismatch 完全一致 |
-| Creative（`T=0.85`, CVec v4 ON） | `35.43 tok/s` | **`63.78 tok/s`** | **`+80.0%`** | Zero-Regraph CVec v4 Rank-5 `branch_writes` ON |
-| `py_code`（Python コーディング） | `34.69 tok/s` | **`57.59 tok/s`** | **`+66.0%`** | 非同期 KV-Only Sync ＋ Multi-Width `W=2..5` Graph |
-| `long_qa`（長文 QA） | `36.10 tok/s` | **`56.79 tok/s`** | **`+57.3%`** | MTP-3 平均採択長 `2.417 tok/round` |
-| `tool_json`（Tool Calling JSON） | `34.23 tok/s` | **`51.89 tok/s`** | **`+51.6%`** | `L1=8,037`, `VRAM_free 1,329〜1,331 MiB` |
+| 条件（`dmtp_look`, hybrid） | `OFF` | `M5-XT Legacy` | **`M5-XT Dynamic`** | `Dyn` vs `Legacy` | `Dyn / OFF` | `Dynamic` ギア分布 `[G0,G1,G2,G3]` |
+|---|---:|---:|---:|---:|---:|---|
+| `cvec_off / ja_prose` | `30.26` | `64.42` | **`82.32 tok/s`** | **`+27.77%`** | `2.72×` | `[1, 14, 11, 18]` |
+| `cvec_off / long_qa` | `36.23` | `61.18` | **`62.60 tok/s`** | **`+2.33%`** | `1.73×` | `[0, 14, 26, 14]` |
+| `cvec_off / py_code` | `31.71` | `61.02` | **`65.07 tok/s`** | **`+6.65%`** | `2.05×` | `[1, 4, 21, 26]` |
+| `cvec_off / tool_json` | `32.76` | `57.02` | **`62.39 tok/s`** | **`+9.42%`** | `1.90×` | `[0, 17, 29, 12]` |
+| `cvec_on / ja_prose` | `35.22` | `54.57` | **`64.58 tok/s`** | **`+18.33%`** | `1.83×` | `[1, 29, 18, 11]` |
+| `cvec_on / long_qa` | `34.98` | `61.62` | **`66.04 tok/s`** | **`+7.18%`** | `1.89×` | `[0, 5, 21, 20]` |
+| `cvec_on / py_code` | `34.57` | `54.42` | **`58.95 tok/s`** | **`+8.33%`** | `1.71×` | `[0, 7, 29, 21]` |
+| `cvec_on / tool_json` | `34.01` | `58.04` | **`66.08 tok/s`** | **`+13.84%`** | `1.94×` | `[1, 11, 28, 13]` |
+| **8 条件平均** | **`33.72`** | **`59.04`** | **`66.00 tok/s`** | **`+11.80%`** | **`1.96×`** | **8/8 全勝（回帰 0）** |
+| **`Creative T=0.85` (CVec v4 ON)** | `35.08` | `58.73` | **`74.12 tok/s`** | **`+26.21%`** | **`2.11×`** | `[1, 12, 21, 14]` |
+| `len256 / ja_prose` | `33.65` | `59.19` | **`64.08 tok/s`** | **`+8.26%`** | `1.90×` | `[7, 59, 34, 22]` |
+| `len256 / py_code` | `34.40` | `50.45` | **`60.28 tok/s`** | **`+19.50%`** | `1.75×` | `[5, 24, 50, 37]` |
 
-## 7.6 `ArcHitecture-MG`（`Meta Muse Glimmer 1.5` 30B Dense ＋ BF16 `ViT-G/14` Vision ＋ `DFlash-2` 投機デコード）
+## 7.6 `ArcHitecture-MG`（`Meta Muse Glimmer 1.5` 30B Dense ＋ BF16 `ViT-G/14` Vision ＋ `DFlash-2` / Phase MG-5.1〜MG-6.1）
 
-**Desktop Intel Arc Pro B70 32 GB ＋ AMD Ryzen 9 9950X3D ＋ 64 GB DDR5** における検証済み実測値（`--max-context 32768 --draft-gear auto`、30B 本体＋BF16 Vision＋DFlash-2 全 VRAM 常駐、Xe2 VNNI INT8 XMX `2D M-Split Shared-B SGM=2 HALF128`（`M=16`）／`1-SG WG=16 HALF128 Zero-WG-Barrier`（`M=8`）Verify ＆ `FULL256-ci4` ゼロスクラッチ Prefill［`d_bf16_scratch_ == 0 B`］、排他 `C=1024` ワークスペース、`M=1` / `M=5` / `M=8` / `M=16` 固定 SYCL Command Graph ＋ `DFlash-2` `K=15/M=16` 4-Gear ON）：
+**Desktop Intel Arc Pro B70 32 GB** および **Laptop Core Ultra 7 258V（32 GB UMA）** における `v1.16.4`（Phase MG-6 & MG-6.1, `architec-mg-1.16.4`）検証済み実測値（純 MIT GSQ-RCO 全 15 量子化型・SLM コードブック＆ゼロバンク衝突 `KC=128 GRF-128` XMX・DFlash `Q6_K` XMX 化・258V UMA 部分 `MapViewOfFile` ＆ オンデマンド Vision・`EvictionGuard`）：
 
-| 項目 | 実測値 |
+| 項目 | 実測値（`architec-mg-1.16.4`） |
 |---|---|
-| モデル・バイナリ | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`（`14.61 GiB`, 52 層＝39 Local SWA `W=2048`＋13 Global NoPE, `6656d`, GQA `16:1`, INT4 QAD 厳密一致率 `99.90%`）＋ `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`（`3.59 GiB`, 50 層 ViT-G/14）＋ `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`（`1.75 GiB`, 5 層非因果 Block-Diffusion） / `architec-mg.exe`（`architec-mg-1.16.1`, `MIT`, SPIR-V `7` イメージ, `689,644 B`, `79` エントリ, `ContractionOff=0`, `NoContraction=0`, スピル `0 B`） |
-| フル共存 API Ready 時間 | **`10.09〜11.8 s`**（30B 本体 ＋ BF16 Vision ＋ DFlash-2 ＋ 4 プロファイル Control Vector 同時常駐） |
-| 稼働時空き VRAM（B70 32 GB 中） | テキスト＋BF16 Vision＋DFlash-2 全常駐（ゼロスクラッチ `d_bf16_scratch_ = 0 B`・`C=1024` 排他ワークスペース）：**`11,303 MiB`**（`11.04 GiB`, 既定 `chunk=1024`, `v1.15.1` `11,018 MiB` 比 **`+285 MiB`**） |
-| 52 層 Verify Graph レイテンシ（`v1.16.1`） | 実 52 層 `M=8` Verify Graph：**`40.04 ms`**（`v1.16.0` `40.86 ms`） \| `M=16` Verify Graph：**`44.81 ms`**（`v1.16.0` `55.87 ms` 比 **`-19.8%`**） \| `K=15` Draft Graph：**`8.15〜8.30 ms`** \| `M=16 / M=8` サイクル時間比 `r_new`：**`1.1322〜1.1414`**（`v1.16.0` `1.3765`） |
-| 単体 Prefill / Decode 速度（`M=1`, DFlash-2 OFF） | 既定 `chunk=1024`：4K **`1,175.35 tok/s`**（`v1.15.1` `794.26` 比 **`+48.0%`**）・32K **`893.79 tok/s`**（`662.11` 比 **`+35.0%`**） \| 単体 `M=1` 32K Decode：**`29.11 tok/s`**（`28.19` 比 `+3.3%`） |
-| `DFlash-2` 4-Gear 投機デコード（`v1.16.1`, `Enter=4.50 / Exit=4.45 / Streak=2`） | Pure Algorithm Code（`auto`）：**`169.03 tok/s`**（床 `168.99`、固定 `k15` **`176.01 tok/s`**、`M=1` 比 **`5.59×`**） \| Tool Calling JSON（`auto`）：**`97.11 tok/s`**（床 `97.04`、`v1.16.0` 比 **`+10.1%`**、`v1.15.1` 比 **`+59.1%`**、固定 `k15` **`98.28 tok/s`**） \| Python コーディング＋Schema（`auto`）：**`71.56 tok/s`**（床 `71.52`、`v1.16.0` 比 **`+1.71%`**） \| 日本語自由対話（`T=1.0`, `auto`）：**`34.63 tok/s`**（床 `34.58`、`v1.16.0` 比 **`+0.77%`**、Gear 3 誤昇格 `0 回`） \| Real 30B Greedy 一致率：**`11/11`（`100%` 厳密 0-ULP 完全一致）** |
-| 内蔵 BF16 `ViT-G/14` Vision（`--mmproj`） | GPU 直接常駐エンコーダ（WIC/PNG/JPEG デコード・2×2 Pixel Shuffle・3 層厳密 erf-GELU 射影 `6144 -> 4096 -> 4096 -> 6656`）：実画像マルチモーダル検証 **`6/6 PASS`**（15pt 日本語グラフ OCR・財務 `▲` マイナス表・英文表・図形識別・2 画像差分・1280×960 日本語レシート JSON 抽出、一時 `vis-*` 残留 **`0 件`**） |
-| `6656d` Dual-Mode Control Vector（`Zero-Regraph`） | 4 プロファイル動的切替時の `SYCL Command Graph` 再キャプチャ **`0 回`**（`graph_records=1`, `verify_graph_records=1`, `verify_m16_graph_records=1`） \| `strict_guard`（`additive_rms`, `block_end` `L20..42`, 既定 `s=0.35`）：**`29.58 tok/s`（`-1.14%`）**・Harmless KLD `0.000988`（max `0.002341`）・誤拒否 `0`・ループ `0/32` \| `creative`（`project_orth` Rank-1, `block_end` `L08..46`, 6 保護部分空間 FP64 MGS 直交化, `s=1.00`）：**`29.68 tok/s`（`-0.80%`）**・Harmless KLD `0.002713`・境界非拒否率 **`40% -> 100% (10/10)`**・Tool JSON **`8/8 (100%)`** |
+| モデル・バイナリ | B70 主力：`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`（`14.61 GiB`, 52 層＝39 Local SWA `W=2048`＋13 Global NoPE, `6656d`, GQA `16:1`, INT4 QAD 厳密一致率 `99.90%`）＋ `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`（`3.59 GiB`, 50 層 ViT-G/14）＋ `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`（`1.53 GiB`, 5 層非因果 Block-Diffusion）<br/>258V UMA / 省 VRAM：`Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf`（`11.76 GiB`）＋ `mmproj-Q8_0` / `BF16` ＋ `dflash-Q4_K`<br/>バイナリ：`architec-mg.exe`（`architec-mg-1.16.4`, `4,371,456 B`, `MIT`, SPIR-V `7/10` イメージ, `2.41〜2.81 MB`, `CO=0, NC=0`, `ocloc` スピル `bmg/lnl 489/489 = 0 B`） |
+| フル共存 API Ready / 空き VRAM（B70） | Ready **`10.09〜11.8 s`** \| 空き VRAM：`UD-Q4_K_XL` **`11,303 MiB`**（`11.04 GiB`、`d_bf16_scratch_=0 B`） / `GSQ-RCO-IQ3_XXS` **`21,902 MiB`**（`21.39 GiB`） |
+| B70 `UD-Q4_K_XL` 性能（`C=1024`, 4-Gear） | 4K / 32K Prefill：**`1,175.35` / `893.79 tok/s`** \| W2 Algo Code（`auto`）：**`169.03 tok/s`**（`k15` **`176.01`**, `5.59×` vs `M=1`） \| W1 Tool JSON：**`97.11 tok/s`**（`k15` `98.28`） \| W3 Coding：**`71.56 tok/s`** \| W4 日本語 `T=1.0`：**`34.63 tok/s`**（`v1.16.4` でも `99.8%〜100.5%` ＆ 0-ULP 非退行確認済） |
+| B70 `GSQ-RCO-IQ3_XXS` 性能（Phase MG-6.1） | 4K / 32K Prefill：**`464.15` / `412.45 tok/s`** \| Verify `M=8 / M=16`：**`117.15 / 118.38 ms`**（`-43.8% / -51.3%`） \| Draft `K=7 / K=15`：**`12.70 / 13.74 ms`**（`-41.1% / -60.8%`） \| W2 Algo Code：**`79.21 tok/s`**（**`+108.4%`**, 2.08×） \| W1 Tool JSON：**`44.67 tok/s`**（**`+100.5%`**, 2.00×） \| W3 Coding：**`23.48 tok/s`**（`+75.5%`） \| W4 日本語 `T=1.0`：**`15.83 tok/s`**（`+22.0%`, `g3=0`） \| Greedy 全 7 通り 100% 一致 |
+| **258V 32 GB UMA `GSQ-RCO-IQ3_XXS` 性能** | プロセス WorkingSet **`11.791 GiB`**（二重常駐解消 **`-9.2 GiB`**, `token_embd` 部分マップ `2.50 GiB`, DFlash マップ `0 B`） \| 4K Prefill（`chunk=512`）：**`51.80 tok/s`**（**`+142.1%`**, 2.42×） \| PL1 17W 定常 W2 Algo Code：**`17.83 tok/s`**（**`+83.1%`**） \| W1 Tool JSON：**`9.57 tok/s`**（`+37.5%`） \| W3 Coding：**`5.48 tok/s`**（`+36.0%`） \| W4 日本語 `T=1.0`：PL2 **`4.52`** / PL1 **`4.07 tok/s`**（`g3=0`） \| オンデマンド Vision 実画像 E2E：**PASS（解放後 VRAM `0 B`）** |
+| 内蔵 `ViT-G/14` Vision ＆ `6656d` CVec | B70 実画像 Vision **`6/6 PASS`**（一時 `vis-*` `0 件`） \| `6656d` Dual-Mode Zero-Regraph CVec：4 プロファイル動的切替時の Graph 再録画 **`0 回`**（`strict_guard` KLD `0.000988`, `creative` 境界非拒否 `40%→100%`・Tool JSON `8/8`） |
 
-**Phase MG-5.1（`2D M-Split Shared-B SGM=2 HALF128` `M=16` ＋ `1-SG WG=16 HALF128 Zero-WG-Barrier` `M=8` ＋ 4-Gear 再校正）4 ワークロード実測内訳**
+**`GSQ-RCO-IQ3_XXS` Phase MG-6 → MG-6.1 改善比較（Desktop B70 ＆ Laptop 258V 32 GB UMA）**
 
-| ワークロード・サンプリング条件 | `v1.16.0`（`auto`） | `v1.16.1`（`auto`） | 床（`v1.16.1`） | 固定 `k15`（`v1.16.1`） | `v1.16.0` 比・備考 |
-|---|---:|---:|---:|---:|---|
-| Pure Algorithm Code（`200 tok`, `T=0.0`） | — | **`169.03 tok/s`** | `168.99 tok/s` | **`176.01 tok/s`** | `M=1`（`31.47 tok/s`）比 **`5.59×`**、`r_new=1.1322`、Greedy `100%` 一致 |
-| Tool Calling JSON 計画（`160 tok`, `T=0.0`） | `88.21 tok/s` | **`97.11 tok/s`** | `97.04 tok/s` | **`98.28 tok/s`** | `v1.16.0` 比 **`+10.1%`**（`v1.15.1` `61.03` 比 **`+59.1%`**）、`r_new=1.1414` |
-| Python コーディング＋Schema（`160 tok`, `T=0.0`） | `70.35 tok/s` | **`71.56 tok/s`** | `71.52 tok/s` | `71.69 tok/s`（`k7`） | `v1.16.0` 比 **`+1.71%`**、Real 30B Greedy **`11/11`（`100%`）** 完全一致 |
-| 日本語自由エッセイ対話（`160 tok`, `T=1.0, top_p=0.95, top_k=64`） | `34.36 tok/s` | **`34.63 tok/s`** | `34.58 tok/s` | — | `v1.16.0` 比 **`+0.77%`**、Gear 3 誤昇格 **`0 回`** |
+| ワークロード（`auto`） | B70 MG-6 | **B70 MG-6.1 (`v1.16.4`)** | B70 改善 | 258V PL1 MG-6 | **258V PL1 MG-6.1 (`v1.16.4`)** | 258V 改善 |
+|---|---:|---:|---:|---:|---:|---:|
+| W2 Pure Algorithm Code | `38.01` | **`79.21 tok/s`** | **`+108.4%`** | `9.74` | **`17.83 tok/s`** | **`+83.1%`** |
+| W1 Tool Calling JSON | `22.28` | **`44.67 tok/s`** | **`+100.5%`** | `6.96` | **`9.57 tok/s`** | **`+37.5%`** |
+| W3 Coding Python | `13.38` | **`23.48 tok/s`** | **`+75.5%`** | `4.03` | **`5.48 tok/s`** | **`+36.0%`** |
+| W4 日本語自由対話（`T=1.0`, `g3=0`） | `12.98` | **`15.83 tok/s`** | **`+22.0%`** | `3.29` | **`4.07 tok/s`**（PL2 `4.52`） | **`+23.7%`**（PL2 `+38.7%`） |
+| 4K Prefill | `429.10` | **`464.15 tok/s`** | `+8.2%` | `21.40` | **`51.80 tok/s`** | **`+142.1%`** |
+
+## 7.7 `ArcHitecture-X`（`DeepSeek-V4.1-Flash-1214` 748B `UD-IQ1_S + MXFP8` Dual-NVMe / Phase XT-9）
+
+**Desktop Intel Arc Pro B70 32 GB ＋ AMD Ryzen 9 9950X3D ＋ 64 GB DDR5 ＋ 別物理 Dual-NVMe** における `v1.16.3`（Phase XT-9, `architec-ds4-1.16.3`）および `v1.17.1`（OpenAI `role: "developer"` 対応＋Launcher 引数浄化）検証済み実測値：
+
+| 項目 | 実測値（Phase XT-9 / `architec-ds4-1.16.3`） |
+|---|---|
+| モデル・バイナリ | `DeepSeek-V4.1-Flash-1214`（748B `UD-IQ1_S` P320 + `MXFP8` + Engram + Compact DSpark） / `architec-ds4.exe`（`architec-ds4-1.16.3`, `6,694,400 B`, `MIT`, SPIR-V `9` イメージ, `3,649,228 B`, `423` エントリ, `CO=0, NC=0`）＋ 純 CPU `architec-ds4-vision.exe`（VRAM `0 B`） |
+| Zero-Scratch XMX Prefill（XT-9A） | `Ds4XmxScratch` **`176.00 → 4.00 MiB`（`-172.00 MiB` 削減）** \| L1 常駐エキスパート枠 **`2,607〜2,629` スロット**（`+22` 増枠、空き VRAM `1,246〜1,469.5 MiB`） \| Prefill `T=256 / 512 / 1024`：**`29.54 / 65.25 / 116.34 tok/s`**（Slot 1: `117.16 tok/s`） |
+| ゼロ誤差 FP32 `1-SG WG=16` Verify（XT-9B） | Trunk 大 N 射影へ `fp32_sg16=1` ＋ LM Head `dense_opt` を既定採択：Greedy **`320/320`（`100.0%`）完全一致**、`eval_ja_en` **`+2.92%〜+4.22%`**（Verify `-7.94〜-11.26 ms/r`） |
+| 4-Gear 非対称ヒステリシス（XT-9C） | 固定 L1 厳密比較（3 カテゴリ × 160 tok = **480 tok**）：**`480/480`（`100.0%`）出力完全一致**、`eval_json` **`19.06 tok/s`（`+3.70%`）**・`eval_ja_en` **`9.28 tok/s`（`+5.57%`）**・`eval_cpp` **`18.73 tok/s`**（3 カテゴリ平均 **`15.69 tok/s` [`+2.42%`]**） \| 動的 L1 併用時：`eval_json` **`20.67`** / `eval_cpp` **`19.47`** / `eval_ja_en` **`11.52 tok/s`** |
+| `5120d` `mHC` ControlVector ＆ エージェント契約 | Win32 GUI ワンクリック 5120d 自己校正 E2E（64 ペア/40 アンカー、`word4=1.000`, `project:8-33:r2`）＋ `--serve` 推論 PASS \| OpenAI **`role: "developer"`** HTTP 200（SSE・日本語応答）・並列 Tool Calling・厳格 `json_schema`・実画像 Vision・`EvictionGuard` 全 PASS |
+
+**Phase XT-9C 固定 L1 厳密出力不変性 ＆ 4-Gear 比較（`dyn_l1=0`, 480 tok, B70 実測）**
+
+| カテゴリ | `legacy` (`tok/s`, `ver ms/r`) | **`dynamic` (`tok/s`, `ver ms/r`, `gears [g0,g1,g2,g3]`)** | 速度比 | 出力不変性 |
+|---|---|---|---|---|
+| `eval_cpp`（C++ アルゴリズム） | `18.80` (`252.83 ms`) | **`18.73 tok/s`** (`253.96 ms`, `[0, 0, 24, 8]`) | `-0.37%` | **`160/160` (100.0%)** |
+| `eval_json`（構造化 JSON） | `18.38` (`259.02 ms`) | **`19.06 tok/s`** (`241.67 ms`, `[0, 3, 24, 6]`) | **`+3.70%`** | **`160/160` (100.0%)** |
+| `eval_ja_en`（日英難問推論） | `8.79` (`255.05 ms`) | **`9.28 tok/s`** (`224.39 ms`, `[0, 47, 26, 0]`) | **`+5.57%`** | **`160/160` (100.0%)** |
+| **3 カテゴリ平均 / 合計** | `15.32 tok/s` | **`15.69 tok/s`** | **`+2.42%`** | **`480/480` (100.0%)** |
 
 ## 8. ランタイム制御・マルチモーダル共通性能
 
