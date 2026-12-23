@@ -1028,8 +1028,8 @@ struct Fp8RowGemvMultiRowKernel {
 
 inline int m5_verify_gemv_mode() noexcept {
     const char* v = archi::env::get("ARCHI_M5_VERIFY_GEMV_MODE");
-    if (v != nullptr && v[0] >= '0' && v[0] <= '3') return (int) (v[0] - '0');
-    return 0;  // 0: WG=256 R=1 (baseline), 1: WG=16 R=1, 2: WG=16 R=2, 3: WG=256 R=2
+    if (v != nullptr && v[0] == '0') return 0;  // 0: legacy WG=256 R=1 fallback (diagnostic only)
+    return 2;  // Phase M5-XT4 B70 empirical winner: 1-SG WG=16 RPerSg=2 (-3.6%..-8.2% Verify Graph, 0-ULP exact)
 }
 
 template <int NC>
@@ -1061,29 +1061,11 @@ inline void launch_fp8_row_n(sycl::queue& q, const uint8_t* W, const float* row_
         return;
     }
     if constexpr (NC >= 2 && NC <= 5) {
-        const int mode = m5_verify_gemv_mode();
-        if (mode == 1) {
-            const size_t gs = (size_t) N * 16u;
-            q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<1>(gs, 16u),
-                               Fp8RowGemvKernel<NC>{W, row_scales, X, Y, N, K, xs, ys, acc ? 1 : 0});
-            });
-            return;
-        }
-        if (mode == 2 && N >= 2u) {
+        if (m5_verify_gemv_mode() == 2 && N >= 2u) {
             const size_t n_groups2 = ((size_t) N + 1u) / 2u;
             const size_t gs = n_groups2 * 16u;
             q.submit([&](sycl::handler& h) {
                 h.parallel_for(sycl::nd_range<1>(gs, 16u),
-                               Fp8RowGemvMultiRowKernel<NC, 2>{W, row_scales, X, Y, N, K, xs, ys, acc ? 1 : 0});
-            });
-            return;
-        }
-        if (mode == 3 && N >= 2u) {
-            const size_t n_groups2 = ((size_t) N + 1u) / 2u;
-            const size_t gs = (n_groups2 * 16u + wg - 1u) / wg * wg;
-            q.submit([&](sycl::handler& h) {
-                h.parallel_for(sycl::nd_range<1>(gs, wg),
                                Fp8RowGemvMultiRowKernel<NC, 2>{W, row_scales, X, Y, N, K, xs, ys, acc ? 1 : 0});
             });
             return;

@@ -666,10 +666,11 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
     {
         std::string info_line = format_info(info);
         if (!info_line.empty() && info_line.back() == '\n') info_line.pop_back();
-        char extra[128];
-        std::snprintf(extra, sizeof(extra), " eviction_guard=%d vram_free_min_mib=%llu\n",
+        char extra[192];
+        std::snprintf(extra, sizeof(extra), " eviction_guard=%d vram_free_min_mib=%llu gear_policy=%s\n",
                       eng.eviction_guard_armed() ? 1 : 0,
-                      (unsigned long long) eng.vram_free_min_mib());
+                      (unsigned long long) eng.vram_free_min_mib(),
+                      archi_own::m5_spec::m5_gear_policy_name(eng.gear_policy()));
         info_line += extra;
         std::fputs(info_line.c_str(), stdout);
     }
@@ -742,14 +743,63 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
             std::printf(
                 "STATS {\"version\":\"%s\",\"eviction_guard\":%s,\"vram_free_mib\":%llu,"
                 "\"vram_free_min_mib\":%llu,\"xmx_w_bf16_bytes\":%llu,\"l1_slots\":%u,"
-                "\"spec_mode\":\"%s\"}\n",
+                "\"spec_mode\":\"%s\",\"gear_policy\":\"%s\","
+                "\"gear_rounds\":[%llu,%llu,%llu,%llu]}\n",
                 kArchitecM5Version,
                 eng.eviction_guard_armed() ? "true" : "false",
                 (unsigned long long) eng.query_vram_free_mib(),
                 (unsigned long long) eng.vram_free_min_mib(),
                 (unsigned long long) eng.xmx_w_bf16_bytes(),
                 pl.l1_expert_slots,
-                archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()));
+                archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()),
+                archi_own::m5_spec::m5_gear_policy_name(eng.gear_policy()),
+                (unsigned long long) eng.last_gear_rounds(0u),
+                (unsigned long long) eng.last_gear_rounds(1u),
+                (unsigned long long) eng.last_gear_rounds(2u),
+                (unsigned long long) eng.last_gear_rounds(3u));
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("SET_OPT ", 0) == 0) {
+            std::istringstream iss(line.substr(8));
+            std::string tok;
+            bool ok_opt = true;
+            std::string oerr;
+            while (iss >> tok) {
+                const size_t eq = tok.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = tok.substr(0, eq);
+                const std::string v = tok.substr(eq + 1);
+                if (k == "m5_gear_policy" || k == "gear_policy") {
+                    archi_own::m5_spec::M5GearPolicy gp{};
+                    if (!archi_own::m5_spec::parse_m5_gear_policy(v, gp)) {
+                        ok_opt = false; oerr = "invalid m5_gear_policy: " + v; break;
+                    }
+                    eng.set_gear_policy_runtime(gp);
+                } else if (k == "spec_mode") {
+                    archi_own::m5_spec::M5SpecMode sm{};
+                    if (!archi_own::m5_spec::parse_m5_spec_mode(v, sm)) {
+                        ok_opt = false; oerr = "invalid spec_mode: " + v; break;
+                    }
+                    eng.set_spec_mode_runtime(sm);
+                } else if (k == "dynamic_l1") {
+                    eng.set_dynamic_l1_runtime(v != "0" && v != "off" && v != "false");
+                } else if (k == "mtp_draft_k") {
+                    eng.set_mtp_draft_k((uint32_t) std::max(1, std::min(4, std::atoi(v.c_str()))));
+                } else if (k == "mtp_conf_min" || k == "mtp_tau_stop") {
+                    eng.set_mtp_conf_min(std::strtof(v.c_str(), nullptr));
+                } else {
+                    ok_opt = false; oerr = "unknown SET_OPT key: " + k; break;
+                }
+            }
+            if (!ok_opt) {
+                std::printf("ERR %s\n", oerr.c_str());
+            } else {
+                std::printf("OK set_opt m5_gear_policy=%s spec_mode=%s dynamic_l1=%d\n",
+                            archi_own::m5_spec::m5_gear_policy_name(eng.gear_policy()),
+                            archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()),
+                            eng.dynamic_l1_enabled() ? 1 : 0);
+            }
             std::fflush(stdout);
             continue;
         }
@@ -1121,6 +1171,13 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (a == "--mtp-model") cfg.mtp_model_path = need(i, "--mtp-model");
+        else if (a == "--m5-gear-policy") {
+            const std::string v = need(i, "--m5-gear-policy");
+            if (!archi_own::m5_spec::parse_m5_gear_policy(v, cfg.gear_policy)) {
+                std::fprintf(stderr, "architec-m5: --m5-gear-policy must be dynamic or legacy (got '%s')\n", v.c_str());
+                return 2;
+            }
+        }
         else if (a == "--spec-max-k") cfg.spec_max_k = (uint32_t) std::max(1, std::min(5, std::atoi(need(i, "--spec-max-k").c_str())));
         else if (a == "--mtp-draft-k") cfg.mtp_draft_k = (uint32_t) std::max(1, std::min(4, std::atoi(need(i, "--mtp-draft-k").c_str())));
         else if (a == "--mtp-conf-min" || a == "--mtp-tau-stop") cfg.mtp_tau_stop = (float) std::max(0.0, std::min(1.0, std::atof(need(i, a.c_str()).c_str())));
@@ -1214,6 +1271,7 @@ int main(int argc, char** argv) {
                 "  --vram-min-free-mib N  Target free VRAM headroom in MiB (default 1250)\n"
                 "  --eviction-guard on|off Enable/disable B70 VRAM eviction guard & WS trim (default on)\n"
                 "  --no-eviction-guard    Alias for --eviction-guard off\n"
+                "  --m5-gear-policy <p>   Speculative 4-Gear hysteresis policy: dynamic (default) or legacy\n"
                 "  --expert-profile <p>   Load non-uniform MoE activation frequency JSON\n"
                 "  --dump-expert-freq <p> Dump per-layer MoE activation counts JSON\n"
                 "  --max-think-frac <f>   Thinking budget cap fraction of max_tokens (default 0.75, 0=off)\n"
@@ -1428,6 +1486,8 @@ int main(int argc, char** argv) {
                << "  \"verify_graph_avg_ms\": " << vf_avg_ms << ",\n"
                << "  \"mean_accepted_len\": " << mean_acc << ",\n"
                << "  \"spec_geardown_steps\": " << st.spec_geardown_steps << ",\n"
+               << "  \"gear_policy\": \"" << archi_own::m5_spec::m5_gear_policy_name(eng.gear_policy()) << "\",\n"
+               << "  \"gear_rounds\": [" << st.gear_rounds[0] << ", " << st.gear_rounds[1] << ", " << st.gear_rounds[2] << ", " << st.gear_rounds[3] << "],\n"
                << "  \"temperature\": " << bench_temp << ",\n"
                << "  \"eviction_guard\": " << (eng.eviction_guard_armed() ? "true" : "false") << ",\n"
                << "  \"xmx_w_bf16_bytes\": " << eng.xmx_w_bf16_bytes() << ",\n"
@@ -1496,6 +1556,13 @@ int main(int argc, char** argv) {
             const float rconf_min = (cols.size() >= 16u && !cols[15].empty() && cols[15] != "-")
                                         ? (float) std::max(0.0, std::min(1.0, std::atof(cols[15].c_str())))
                                         : cfg.mtp_tau_stop;
+            archi_own::m5_spec::M5GearPolicy rgear = cfg.gear_policy;
+            if (cols.size() >= 17u && !cols[16].empty() && cols[16] != "-") {
+                if (!archi_own::m5_spec::parse_m5_gear_policy(cols[16], rgear)) {
+                    std::fprintf(stderr, "architec-m5: invalid gear_policy '%s' in %s\n", cols[16].c_str(), rname.c_str());
+                    return 2;
+                }
+            }
 
             std::vector<int32_t> toks;
             if (!load_int_list(tok_p, toks, err)) {
@@ -1506,6 +1573,7 @@ int main(int argc, char** argv) {
             eng.set_mtp_moe_mode(rmoe);
             eng.set_mtp_draft_k(rdraft_k);
             eng.set_mtp_conf_min(rconf_min);
+            eng.set_gear_policy_runtime(rgear);
             eng.set_dynamic_l1_runtime(rdyn);
             eng.set_prefill_cold_stage_runtime(rpf);
             eng.set_cvec_request(rcv && eng.has_cvec(), 1.0f, 1.0f);
@@ -1546,10 +1614,13 @@ int main(int argc, char** argv) {
             const double p2_cr = (st.spec_mtp_pos_cond_trials[2] > 0u) ? ((double) st.spec_mtp_pos_accepted[2] / (double) st.spec_mtp_pos_cond_trials[2]) : 0.0;
             std::fprintf(stderr,
                 "[architec-m5 multi:%s] pf=%u(%.1f tok/s) dec=%u(%.2f tok/s) l1_hr=%.4f "
-                "spec=%s(%s) acc=%.2f look=%llu/%llu mtp=%llu/%llu pos=(%.2f/%.2f/%.2f) vf=%.2fms(%llu) gd=%llu vram=%lluMiB\n",
+                "spec=%s(%s,%s) acc=%.2f g=(%llu/%llu/%llu/%llu) look=%llu/%llu mtp=%llu/%llu pos=(%.2f/%.2f/%.2f) vf=%.2fms(%llu) gd=%llu vram=%lluMiB\n",
                 rname.c_str(), st.prompt_tokens, pp_ts, st.generated_tokens, dec_ts, l1_hr,
                 archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()),
-                archi_own::m5_mtp::m5_mtp_moe_mode_name(eng.mtp_moe_mode()), mean_acc,
+                archi_own::m5_mtp::m5_mtp_moe_mode_name(eng.mtp_moe_mode()),
+                archi_own::m5_spec::m5_gear_policy_name(eng.gear_policy()), mean_acc,
+                (unsigned long long) st.gear_rounds[0], (unsigned long long) st.gear_rounds[1],
+                (unsigned long long) st.gear_rounds[2], (unsigned long long) st.gear_rounds[3],
                 (unsigned long long) st.spec_look_accepted, (unsigned long long) st.spec_look_rounds,
                 (unsigned long long) st.spec_mtp_accepted, (unsigned long long) st.spec_mtp_rounds,
                 p0_cr, p1_cr, p2_cr, vf_avg_ms, (unsigned long long) st.verify_graph_rounds,
@@ -1592,6 +1663,8 @@ int main(int argc, char** argv) {
                << "  \"verify_graph_avg_ms\": " << vf_avg_ms << ",\n"
                << "  \"mean_accepted_len\": " << mean_acc << ",\n"
                << "  \"spec_geardown_steps\": " << st.spec_geardown_steps << ",\n"
+               << "  \"gear_policy\": \"" << archi_own::m5_spec::m5_gear_policy_name(eng.gear_policy()) << "\",\n"
+               << "  \"gear_rounds\": [" << st.gear_rounds[0] << ", " << st.gear_rounds[1] << ", " << st.gear_rounds[2] << ", " << st.gear_rounds[3] << "],\n"
                << "  \"cvec_on\": " << ((rcv && eng.has_cvec()) ? "true" : "false") << ",\n"
                << "  \"temperature\": " << rtemp << ",\n"
                << "  \"eviction_guard\": " << (eng.eviction_guard_armed() ? "true" : "false") << ",\n"

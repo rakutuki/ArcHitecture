@@ -21,6 +21,7 @@
 
 #include "launcher/env_detector.hpp"
 #include "launcher/launcher_config.hpp"
+#include "m5/runtime/m5_spec_drafter.hpp"
 
 using namespace archi::launcher;
 namespace fs = std::filesystem;
@@ -694,6 +695,67 @@ void test_m5_behavior_profile_and_rank6_cvec(const fs::path& root) {
     CHECK(info.min_layer == 12 && info.max_layer == 12);
 }
 
+void test_m5xt_gear_policy_and_config_preservation(const fs::path& root) {
+    // 1. Phase M5-XT CLI flags (--eviction-guard, --m5-gear-policy) survive LauncherConfig JSON round-trip intact.
+    const std::string raw = R"({
+  "exe": "bin/architec-m5.exe",
+  "cwd": ".",
+  "protocol": "mistral5",
+  "tokenizer": "data/models/nemochonk_mxfp4/tokenizer",
+  "model_name": "architec-m5-nemochonk",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "args": [
+    "--model", "data/models/nemochonk_mxfp4/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+    "--max-context", "32768",
+    "--trunk-precision", "fp8",
+    "--eviction-guard", "on",
+    "--m5-gear-policy", "dynamic"
+  ]
+})";
+    LauncherConfig cfg;
+    std::string err;
+    CHECK(load_config_from_json_string(raw, cfg, &err));
+    const fs::path saved = root / L"m5xt-rt.json";
+    CHECK(save_config_file(saved, cfg, &err));
+    LauncherConfig rt;
+    CHECK(load_config_file(saved, rt, &err));
+    const JsonValue* rt_args = rt.raw_json.find("args");
+    CHECK(rt_args && rt_args->is_array());
+    if (rt_args) {
+        CHECK(get_arg_flag(*rt_args, "--eviction-guard") == "on");
+        CHECK(get_arg_flag(*rt_args, "--m5-gear-policy") == "dynamic");
+    }
+
+    // 2. M5GearPolicy parsing & 4-Gear asymmetric hysteresis contract
+    using namespace archi_own::m5_spec;
+    M5GearPolicy gp = M5GearPolicy::Legacy;
+    CHECK(parse_m5_gear_policy("dynamic", gp) && gp == M5GearPolicy::Dynamic);
+    CHECK(parse_m5_gear_policy("legacy", gp) && gp == M5GearPolicy::Legacy);
+    CHECK(!parse_m5_gear_policy("bogus_mode", gp));
+    CHECK(std::string(m5_gear_policy_name(M5GearPolicy::Dynamic)) == "dynamic");
+    CHECK(std::string(m5_gear_policy_name(M5GearPolicy::Legacy)) == "legacy");
+
+    M5SpecController ctl;
+    ctl.reset(4u, 0.15f, 3u, M5GearPolicy::Dynamic);
+    CHECK(ctl.current_gear() == 3u && ctl.mtp_target_k() == 3u);
+    for (int i = 0; i < 16; ++i) ctl.record_round(false, 2u, 0u, 0u, 0.35f);
+    CHECK(ctl.current_gear() == 0u && ctl.in_mtp_cooldown());
+    // LOOK 5-gram hit overrides cooldown immediately
+    ctl.record_round(true, 4u, 4u, 5u, 0.05f);
+    CHECK(!ctl.in_mtp_cooldown() && ctl.current_gear() >= 2u);
+    // LOOK 3-gram cap tightens to 2 under high cold ratio
+    for (int i = 0; i < 8; ++i) ctl.record_t1_fallback(0.45f);
+    CHECK(ctl.look_ord3_cap() == 2u);
+    // Verify M5LookDrafter respects ord3_cap=2
+    M5LookDrafter lk;
+    const int32_t seq[] = {10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
+    lk.observe_span(seq, sizeof(seq) / sizeof(seq[0]));
+    std::vector<int32_t> prop;
+    CHECK(lk.propose(4u, prop, 4u, 2u) == 3u && prop.size() == 2u);
+    CHECK(lk.propose(4u, prop, 4u, 3u) == 3u && prop.size() == 3u);
+}
+
 }  // namespace
 
 int main() {
@@ -703,6 +765,7 @@ int main() {
     test_m5_factory_cvec_hwdiag_and_transitions(root);
     test_m5_external_default_path_and_cvec_hotfix(root);
     test_m5_behavior_profile_and_rank6_cvec(root);
+    test_m5xt_gear_policy_and_config_preservation(root);
     std::error_code ec;
     fs::remove_all(root, ec);
     std::printf("archi_m5_launcher_test: %d passed, %d failed\n", g_pass, g_fail);

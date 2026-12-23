@@ -2411,19 +2411,17 @@ int main() {
             };
             std::vector<float> y_ref, y_cmp;
             run_mode(0, d_y0, y_ref);
-            for (int mode = 1; mode <= 3; ++mode) {
-                run_mode(mode, d_y1, y_cmp);
-                if (std::memcmp(y_ref.data(), y_cmp.data(), y_ref.size() * sizeof(float)) != 0) {
-                    std::fprintf(stderr, "FAIL: M5-XT4 W=%u verify GEMV mode=%d not 0-ULP bit-identical to mode=0!\n", W, mode);
-                    sycl::free(d_x, q); sycl::free(d_y0, q); sycl::free(d_y1, q);
-                    sycl::free(d_w8, q); sycl::free(d_sc, q);
-                    return 1;
-                }
+            run_mode(2, d_y1, y_cmp);
+            if (std::memcmp(y_ref.data(), y_cmp.data(), y_ref.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL: M5-XT4 W=%u verify GEMV default (WG=16 R=2) not 0-ULP bit-identical to mode=0!\n", W);
+                sycl::free(d_x, q); sycl::free(d_y0, q); sycl::free(d_y1, q);
+                sycl::free(d_w8, q); sycl::free(d_sc, q);
+                return 1;
             }
             sycl::free(d_x, q); sycl::free(d_y0, q); sycl::free(d_y1, q);
         }
 #if defined(_WIN32)
-        _putenv_s("ARCHI_M5_VERIFY_GEMV_MODE", "0");
+        _putenv_s("ARCHI_M5_VERIFY_GEMV_MODE", "");
 #endif
         sycl::free(d_w8, q); sycl::free(d_sc, q);
 
@@ -2479,6 +2477,90 @@ int main() {
         }
         std::fprintf(stderr, "[m5-parity] [PASS] M5-XT4 Verify GEMV W=2..5 mode 1..3 0-ULP bit-exact + Committed-only dynamic_l1 (pre=0, post_streak=%llu, swaps=%llu)\n",
                      (unsigned long long) sum_streak_post, (unsigned long long) st_dl.dyn_l1_swaps);
+    }
+
+    // 19. Phase M5-XT3: 4-Gear asymmetric hysteresis state machine (M5SpecController) + Dynamic vs Legacy exact Greedy parity
+    {
+        using namespace archi_own::m5_spec;
+        M5SpecController ctl;
+        ctl.reset(4u, 0.15f, 3u, M5GearPolicy::Dynamic);
+        if (ctl.current_gear() != 3u || ctl.mtp_target_k() != 3u) {
+            std::fprintf(stderr, "FAIL: M5-XT3 initial gear expected 3, got %u\n", ctl.current_gear()); return 1;
+        }
+        // Sustained low acceptance -> downshift Gear 3 -> 2 -> 1 -> 0 cooldown
+        for (int i = 0; i < 6; ++i) ctl.record_round(false, 3u, 0u, 0u, 0.25f);
+        if (ctl.current_gear() > 2u) {
+            std::fprintf(stderr, "FAIL: M5-XT3 did not downshift from Gear 3 under 0-accept streak (g=%u)\n", ctl.current_gear()); return 1;
+        }
+        for (int i = 0; i < 10; ++i) ctl.record_round(false, 1u, 0u, 0u, 0.30f);
+        if (ctl.current_gear() != 0u || !ctl.in_mtp_cooldown()) {
+            std::fprintf(stderr, "FAIL: M5-XT3 expected Gear 0 cooldown under prolonged 0-accept (g=%u cd=%d)\n",
+                         ctl.current_gear(), ctl.in_mtp_cooldown() ? 1 : 0);
+            return 1;
+        }
+        // LOOK 5-gram exact match hit immediately clears Gear 0 cooldown and restores Gear >= 2
+        ctl.record_round(true, 4u, 4u, 5u, 0.05f);
+        if (ctl.in_mtp_cooldown() || ctl.current_gear() < 2u) {
+            std::fprintf(stderr, "FAIL: M5-XT3 LOOK 5-gram hit did not override Gear 0 cooldown (g=%u)\n", ctl.current_gear()); return 1;
+        }
+        // High-acceptance streak promotes back to Gear 3
+        for (int i = 0; i < 16; ++i) ctl.record_round(false, 2u, 2u, 0u, 0.05f);
+        if (ctl.current_gear() != 3u) {
+            std::fprintf(stderr, "FAIL: M5-XT3 high-accept streak did not recover Gear 3 (g=%u ema=%.2f)\n",
+                         ctl.current_gear(), ctl.ema_acc_len());
+            return 1;
+        }
+        // Cumulative survival probability gate check (B70 calibrated: W=3 cum>=0.22, W=4 cum>=0.34)
+        if (ctl.should_keep_mtp_step(1u, 0.25f, 0.15f) || !ctl.should_keep_mtp_step(1u, 0.55f, 0.45f) ||
+            ctl.should_keep_mtp_step(2u, 0.30f, 0.25f) || !ctl.should_keep_mtp_step(2u, 0.75f, 0.50f)) {
+            std::fprintf(stderr, "FAIL: M5-XT3 cumulative q_cum gate mismatch\n"); return 1;
+        }
+        // High cold MoE ratio tightens LOOK 3-gram cap to 2
+        for (int i = 0; i < 10; ++i) ctl.record_t1_fallback(0.45f);
+        if (ctl.look_ord3_cap() != 2u) {
+            std::fprintf(stderr, "FAIL: M5-XT3 expected look_ord3_cap=2 under high cold ratio, got %u\n", ctl.look_ord3_cap()); return 1;
+        }
+        // Legacy policy must keep fixed mtp_target_k == 3 and ord3_cap == 3
+        M5SpecController leg;
+        leg.reset(4u, 0.15f, 3u, M5GearPolicy::Legacy);
+        for (int i = 0; i < 5; ++i) leg.record_round(false, 3u, 0u, 0u, 0.50f);
+        if (leg.mtp_target_k() != 3u || leg.look_ord3_cap() != 3u) {
+            std::fprintf(stderr, "FAIL: M5-XT3 legacy compatibility broken\n"); return 1;
+        }
+        // Real synthetic 5-layer engine: Dynamic vs Legacy vs Off Greedy exact token parity
+        archi_m5::M5EngineConfig c_g = cfg;
+        c_g.max_ctx = 128u;
+        c_g.use_graph = true;
+        c_g.spec_mode = M5SpecMode::Look;
+        archi_m5::M5Engine e_g;
+        if (!e_g.init(c_g, err)) {
+            std::fprintf(stderr, "FAIL: M5-XT3 engine init failed: %s\n", err.c_str()); return 1;
+        }
+        std::vector<int32_t> gp = {1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6};
+        archi_m5::M5SamplingParams sp_z{};
+        sp_z.temperature = 0.0f;
+        std::atomic<bool> sf{false};
+        auto run_pol = [&](M5SpecMode sm, M5GearPolicy pol, std::vector<int32_t>& out, archi_m5::M5GenStats& st) -> bool {
+            out.clear();
+            e_g.reset_state();
+            e_g.set_spec_mode_runtime(sm);
+            e_g.set_gear_policy_runtime(pol);
+            return e_g.run_serve_generation(gp, 16u, sp_z, {}, sf, nullptr,
+                                            [&](int32_t t) { out.push_back(t); }, st, err);
+        };
+        std::vector<int32_t> t_off, t_leg, t_dyn;
+        archi_m5::M5GenStats s_off{}, s_leg{}, s_dyn{};
+        if (!run_pol(M5SpecMode::Off, M5GearPolicy::Legacy, t_off, s_off) ||
+            !run_pol(M5SpecMode::Look, M5GearPolicy::Legacy, t_leg, s_leg) ||
+            !run_pol(M5SpecMode::Look, M5GearPolicy::Dynamic, t_dyn, s_dyn)) {
+            std::fprintf(stderr, "FAIL: M5-XT3 generation failed: %s\n", err.c_str()); return 1;
+        }
+        if (t_off != t_leg || t_off != t_dyn) {
+            std::fprintf(stderr, "FAIL: M5-XT3 Dynamic vs Legacy vs Off greedy token mismatch!\n"); return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] M5-XT3 4-Gear asymmetric hysteresis + LOOK 5-gram override + Legacy/Dynamic 16-tok exact parity (g=%llu/%llu/%llu/%llu)\n",
+                     (unsigned long long) s_dyn.gear_rounds[0], (unsigned long long) s_dyn.gear_rounds[1],
+                     (unsigned long long) s_dyn.gear_rounds[2], (unsigned long long) s_dyn.gear_rounds[3]);
     }
 
     fs::remove_all(tmp, ec);

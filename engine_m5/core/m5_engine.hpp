@@ -536,6 +536,7 @@ struct M5EngineConfig {
     bool prefill_cold_stage = false;       // --prefill-cold-stage on|off (Stage B5 default: off)
     uint32_t prefill_cold_stage_min_toks = 48u;
     bool enable_eviction_guard = true;     // --eviction-guard on|off / --no-eviction-guard (Phase M5-XT1)
+    M5GearPolicy gear_policy = M5GearPolicy::Dynamic;  // --m5-gear-policy dynamic|legacy (Phase M5-XT3)
 };
 
 struct M5StageProfile {
@@ -681,6 +682,7 @@ struct M5GenStats {
     uint64_t spec_geardown_steps = 0u;
     uint64_t prefill_cold_staged_experts = 0u;
     uint64_t vram_free_min_mib = 0u;
+    uint64_t gear_rounds[4] = {0u, 0u, 0u, 0u};
 };
 
 class M5Engine {
@@ -1220,6 +1222,9 @@ public:
     M5MtpMoeMode mtp_moe_mode() const noexcept { return mtp_.initialized() ? mtp_.moe_mode() : cfg_.mtp_moe_mode; }
     void set_mtp_draft_k(uint32_t k) noexcept { cfg_.mtp_draft_k = (std::max)(1u, (std::min)(k, 4u)); }
     void set_mtp_conf_min(float c) noexcept { cfg_.mtp_tau_stop = c; }
+    void set_gear_policy_runtime(M5GearPolicy p) noexcept { cfg_.gear_policy = p; spec_ctl_.set_policy(p); }
+    M5GearPolicy gear_policy() const noexcept { return cfg_.gear_policy; }
+    uint64_t last_gear_rounds(uint32_t g) const noexcept { return (g < 4u) ? last_gear_rounds_[g] : 0u; }
     bool has_mtp() const noexcept { return mtp_.initialized(); }
     const std::string& mtp_status() const noexcept { return mtp_status_; }
     int cpu_primary_l3_cores() const noexcept { return pool_.primary_l3_cores(); }
@@ -2011,7 +2016,7 @@ public:
 
             look_drafter_.reset();
             look_drafter_.observe_span(prompt_tokens.data(), cur_tokens_.size());
-            spec_ctl_.reset(cfg_.spec_max_k, cfg_.mtp_tau_stop, cfg_.mtp_draft_k);
+            spec_ctl_.reset(cfg_.spec_max_k, cfg_.mtp_tau_stop, cfg_.mtp_draft_k, cfg_.gear_policy);
 
             const bool is_pure_greedy = (sampling.temperature <= 0.0f) &&
                                         (sampling.penalty_last_n <= 0 ||
@@ -2089,20 +2094,36 @@ public:
 
                 draft_toks.clear();
                 bool used_look = false;
+                uint32_t look_ord = 0u;
+                bool mtp_step0_synced_kv = false;
 
                 if (k_max_here >= 1u && !near_think_cap) {
-                    if (allow_look_mode && spec_ctl_.allow_look()) {
-                        const uint32_t ord = look_drafter_.propose(k_max_here, draft_toks);
-                        if (ord > 0u && !draft_toks.empty()) {
-                            used_look = true;
+                    if (allow_look_mode) {
+                        const bool look_ok = spec_ctl_.allow_look();
+                        if (look_ok) {
+                            look_ord = look_drafter_.propose(k_max_here, draft_toks,
+                                                             spec_ctl_.look_ord4_cap(), spec_ctl_.look_ord3_cap());
+                            if (look_ord > 0u && !draft_toks.empty()) {
+                                used_look = true;
+                            }
+                        } else if (cfg_.gear_policy == M5GearPolicy::Dynamic) {
+                            // 5-gram exact match overrides cooldown immediately
+                            look_ord = look_drafter_.propose(k_max_here, draft_toks, 0u, 0u);
+                            if (look_ord == 5u && !draft_toks.empty()) {
+                                used_look = true;
+                            } else {
+                                draft_toks.clear();
+                                look_ord = 0u;
+                            }
                         }
                     }
-                    // Priority 2: Full-262K / Full-512 Hybrid blk.40 MTP-3 drafter (step 0 always kept, early-stop on conf_min)
+                    // Priority 2: Full-262K / Full-512 Hybrid blk.40 MTP-3 drafter with 4-Gear survival-prob hysteresis
                     if (draft_toks.empty() && allow_mtp_mode && spec_ctl_.allow_mtp() && cur_pos_ >= 1u && d_last_h_) {
                         const uint32_t mtp_k = (std::min)(k_max_here, spec_ctl_.mtp_target_k());
                         const float* h_in = d_last_h_;
                         int32_t tok_in = pending_tok;
                         const uint32_t mtp_pos0 = cur_pos_ - 1u;
+                        float q_cum = 1.0f;
                         for (uint32_t j = 0u; j < mtp_k; ++j) {
                             lookup_token_embd_into(&tok_in, 1u, mtp_embd_tmp.data());
                             int32_t dtok = 0;
@@ -2110,9 +2131,14 @@ public:
                             if (!mtp_.step_t1(mtp_embd_tmp.data(), h_in, mtp_pos0 + j, true, dtok, qmax, mtp_cold_dispatch)) {
                                 break;
                             }
+                            if (j == 0u) mtp_step0_synced_kv = true;
                             beat_progress();
+                            q_cum *= qmax;
+                            if (!spec_ctl_.should_keep_mtp_step(j, qmax, q_cum)) {
+                                break;
+                            }
                             draft_toks.push_back(dtok);
-                            if (qmax < spec_ctl_.tau_stop()) break;
+                            if (!spec_ctl_.should_continue_mtp_after(j, qmax, q_cum)) break;
                             h_in = mtp_.d_z_ptr();
                             tok_in = dtok;
                         }
@@ -2121,16 +2147,23 @@ public:
 
                 if (draft_toks.empty()) {
                     // Fast Stage S1 T=1 Doorbell Graph fallback (0% worst-case degradation!)
+                    const uint64_t l1_b0 = stats.l1_hits;
+                    const uint64_t cold_b0 = stats.cpu_cold_hits;
                     if (!forward_chunk(&pending_tok, 1u, cur_pos_, true, &logits, nullptr,
                                        &stats.l1_hits, &stats.cpu_cold_hits, err)) {
                         return false;
                     }
+                    const uint64_t dl1 = stats.l1_hits - l1_b0;
+                    const uint64_t dcold = stats.cpu_cold_hits - cold_b0;
+                    const float cr = (dl1 + dcold > 0u) ? ((float) dcold / (float) (dl1 + dcold)) : 0.0f;
+                    spec_ctl_.record_t1_fallback(cr);
                     const uint32_t prev_pos = cur_pos_;
                     cur_tokens_.push_back(pending_tok);
                     ++cur_pos_;
                     // Stage B3/B5: Keep blk.40 KV and d_last_h_ continuously synced asynchronously during T=1 steps
+                    // Guard against duplicate KV sync at (prev_pos - 1) if step-0 MTP already ran and aborted to T=1.
                     if (allow_mtp_mode && d_last_h_ && d_cur_) {
-                        if (prev_pos >= 1u) {
+                        if (prev_pos >= 1u && !mtp_step0_synced_kv) {
                             lookup_token_embd_into(&pending_tok, 1u, mtp_embd_tmp.data());
                             mtp_.enqueue_kv_only_sync(mtp_embd_tmp.data(), d_last_h_, prev_pos - 1u, 1u);
                         }
@@ -2157,6 +2190,8 @@ public:
 
                 const uint32_t verify_pos0 = cur_pos_;
                 bool used_verify_graph = false;
+                const uint64_t l1_vf0 = stats.l1_hits;
+                const uint64_t cold_vf0 = stats.cpu_cold_hits;
                 const auto t_vf0 = std::chrono::steady_clock::now();
                 if (is_pure_greedy) {
                     if (!forward_verify_tokens_greedy(verify_in.data(), W, verify_pos0, verify_greedy_ids, err,
@@ -2214,7 +2249,12 @@ public:
                     }
                 }
 
-                spec_ctl_.record_round(used_look, K, n_acc);
+                const uint64_t dl1_vf = stats.l1_hits - l1_vf0;
+                const uint64_t dcold_vf = stats.cpu_cold_hits - cold_vf0;
+                const float round_cold_ratio = (dl1_vf + dcold_vf > 0u)
+                    ? ((float) dcold_vf / (float) (dl1_vf + dcold_vf))
+                    : 0.0f;
+                spec_ctl_.record_round(used_look, K, n_acc, look_ord, round_cold_ratio);
 
                 uint32_t k_keep = 0u;
                 if (all_accepted && !finished) {
@@ -2281,6 +2321,10 @@ public:
                 stats.spec_mtp_pos_accepted[p] = spec_ctl_.mtp_pos_accepted(p);
             }
             stats.spec_geardown_steps = spec_ctl_.geardown_steps();
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                stats.gear_rounds[g] = spec_ctl_.gear_rounds(g);
+                last_gear_rounds_[g] = stats.gear_rounds[g];
+            }
         }
         stats.dyn_l1_swaps = dyn_l1_total_swaps_ - swaps_before;
         stats.prefill_cold_staged_experts = prefill_cold_staged_experts_ - staged_before;
@@ -5066,6 +5110,7 @@ private:
     std::string mtp_status_ = "off";
     M5LookDrafter look_drafter_{};
     M5SpecController spec_ctl_{};
+    std::array<uint64_t, 4u> last_gear_rounds_{};
     M5MtpEngine mtp_{};
 
     // ControlVector
