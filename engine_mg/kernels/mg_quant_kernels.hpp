@@ -5560,10 +5560,10 @@ inline void launch_mg_gemv_t1_pair(sycl::queue& q,
         }
     }
     // Phase MG-6.1C: WG-partitioned heterogeneous pair fusion (default ON via ARCHI_MG_MIXED_PAIR=1; 0=kill-switch)
-    // Guard: if either side is IQ4_XS at small N (<= 2048), fall through to Split-K `FmtIQ4XS` single launches.
+    // Guard: if either side is IQ4_XS at small N (<= 2048), fall through to Split-K single launches.
     const bool iq4xs_small_n_guard = (gtype1 == kMgGgmlIQ4_XS || gtype2 == kMgGgmlIQ4_XS) && (N <= 2048u);
     if (!iq4xs_small_n_guard && d_ggml_q81 != nullptr && detail_mg_iq::mg_mixed_pair_mode() >= 1 &&
-        mg_gtype_uses_q81(gtype1) && mg_gtype_uses_q81(gtype2)) {
+        mg_gtype_has_zero_scratch_xmx(gtype1, K) && mg_gtype_has_zero_scratch_xmx(gtype2, K)) {
         if (launch_mg_iq_gemv_t1_mixed_pair(q, W1, gtype1, Y1, W2, gtype2, Y2, d_ggml_q81, N, K)) {
             return;
         }

@@ -96,6 +96,7 @@ inline constexpr bool mg_gtype_uses_ggml_q81(uint32_t gtype) noexcept {
 inline constexpr bool mg_gtype_has_zero_scratch_xmx(uint32_t gtype, uint32_t K) noexcept {
     switch (gtype) {
         case kMgGgmlQ4_K:
+        case kMgGgmlQ6_K:
         case kMgGgmlQ2_K:
         case kMgGgmlQ3_K:
         case kMgGgmlIQ2_XXS:
@@ -735,18 +736,47 @@ struct MgDecSlm<12> { // Q4_K (used inside heterogeneous mixed-type pairs only; 
     }
 };
 
-/// Evaluate one 32-element sub-block dot product between decoded `MgSub` and 32 int8 + half2 `ds`.
+template <>
+struct MgDecSlm<14> { // Q6_K: d * scale * (6-bit - 32), per-16 scale (accelerates DFlash-2 Q4_K's Q6_K ffn_down/attn_v!)
+    static constexpr int QK = 256;
+    static constexpr int BSZ = static_cast<int>(sizeof(own::iq_ggml::block_q6_K));
+    static constexpr bool HALF = true;
+    static constexpr bool MIN = false;
+    static constexpr bool HALF_MIN = false;
+
+    static inline MgSub get(const uint8_t* row, int sb, const uint32_t* /*cb_u32*/) {
+        const auto* b = reinterpret_cast<const own::iq_ggml::block_q6_K*>(row) + (sb >> 3);
+        const int ib = sb & 7;
+        const int n = ib >> 2;
+        const int j = ib & 3;
+        MgSub r;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t ql = static_cast<uint32_t>(own::iq_prim::get_int_b2(b->ql, 16 * n + 8 * (j & 1) + k));
+            const uint32_t qh = static_cast<uint32_t>(own::iq_prim::get_int_b2(b->qh, 8 * n + k));
+            const uint32_t v  = ((ql >> (4 * (j >> 1))) & 0x0F0F0F0Fu) | (((qh >> (2 * j)) & 0x03030303u) << 4);
+            r.v[k] = ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        }
+        const float d = static_cast<float>(b->d);
+        r.s0 = d * static_cast<float>(b->scales[8 * n + 2 * j]);
+        r.s1 = d * static_cast<float>(b->scales[8 * n + 2 * j + 1]);
+        r.m0 = r.m1 = 0.0f;
+        return r;
+    }
+};
+
+/// Evaluate one 32-element sub-block dot product from pre-loaded activation words `xq32[8]` and `ds` (reused across 4 rows!).
 template <bool HALF, bool MIN, bool HALF_MIN>
-inline float mg_eval_sub_dot_raw(const MgSub& d, const int* xq32, const sycl::half2& ds) noexcept {
+inline float mg_eval_sub_dot_reg(const MgSub& d, const int (&xq32)[8], float dx, float sx) noexcept {
     if constexpr (!HALF) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             sumi = mg_iq_dot4x8(static_cast<int>(d.v[j]), xq32[j], sumi);
         }
-        float term = d.s0 * static_cast<float>(ds[0]) * static_cast<float>(sumi);
+        float term = d.s0 * dx * static_cast<float>(sumi);
         if constexpr (MIN) {
-            term = sycl::fma(-d.m0, static_cast<float>(ds[1]), term);
+            term = sycl::fma(-d.m0, sx, term);
         }
         return term;
     } else {
@@ -759,7 +789,6 @@ inline float mg_eval_sub_dot_raw(const MgSub& d, const int* xq32, const sycl::ha
         for (int j = 4; j < 8; ++j) {
             sum1 = mg_iq_dot4x8(static_cast<int>(d.v[j]), xq32[j], sum1);
         }
-        const float dx = static_cast<float>(ds[0]);
         float term = sycl::fma(d.s0 * dx, static_cast<float>(sum0), d.s1 * dx * static_cast<float>(sum1));
         if constexpr (HALF_MIN) {
             int u0 = 0, u1 = 0;
@@ -770,6 +799,27 @@ inline float mg_eval_sub_dot_raw(const MgSub& d, const int* xq32, const sycl::ha
             term = sycl::fma(-d.m0 * dx, static_cast<float>(u0), sycl::fma(-d.m1 * dx, static_cast<float>(u1), term));
         }
         return term;
+    }
+}
+
+template <bool HALF, bool MIN, bool HALF_MIN>
+inline float mg_eval_sub_dot_raw(const MgSub& d, const int* xq32, const sycl::half2& ds) noexcept {
+    int xr[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) xr[j] = xq32[j];
+    return mg_eval_sub_dot_reg<HALF, MIN, HALF_MIN>(d, xr, static_cast<float>(ds[0]), static_cast<float>(ds[1]));
+}
+
+inline constexpr int mg_gtype_codebook_bytes(uint32_t gtype) noexcept {
+    switch (gtype) {
+        case kMgGgmlIQ2_XXS: return MgCodebookTraits<16>::kBytes;
+        case kMgGgmlIQ2_XS:  return MgCodebookTraits<17>::kBytes;
+        case kMgGgmlIQ3_XXS: return MgCodebookTraits<18>::kBytes;
+        case kMgGgmlIQ1_S:   return MgCodebookTraits<19>::kBytes;
+        case kMgGgmlIQ3_S:   return MgCodebookTraits<21>::kBytes;
+        case kMgGgmlIQ2_S:   return MgCodebookTraits<22>::kBytes;
+        case kMgGgmlIQ1_M:   return MgCodebookTraits<29>::kBytes;
+        default:             return 0;
     }
 }
 
@@ -843,16 +893,21 @@ constexpr int mg_up128(int b) { return ((b + 127) / 128) * 128; }
 
 // ============================================================================
 // Phase MG-6.1C: Xe2 Native SIMD16 + GRF-128 + SLM Codebook T=1 GEMV Kernels
+//   * ROWS_PER_SG = 4 (32 rows/WG for large N >= 2048): amortizes WG SLM codebook
+//     preload & barrier by 4x AND shares each loaded activation `X[sb]` across
+//     4 rows in registers -> eliminates B70 M=1 codebook/X gather bottleneck!
 // ============================================================================
 
-template <int TY, int NSG_WG, int SPLIT_K>
+template <int TY, int NSG_WG, int SPLIT_K, int ROWS_PER_SG = 1>
 struct MgIqSimd16GemvT1Kernel {
     static constexpr int WG = NSG_WG * 16;
-    static constexpr int ROWS_WG = NSG_WG / SPLIT_K;
-    static_assert(NSG_WG % SPLIT_K == 0 && ROWS_WG >= 1, "MgIqSimd16GemvT1Kernel geometry");
+    static constexpr int ROW_GROUPS_WG = NSG_WG / SPLIT_K;
+    static constexpr int ROWS_WG = ROW_GROUPS_WG * ROWS_PER_SG;
+    static_assert(NSG_WG % SPLIT_K == 0 && ROW_GROUPS_WG >= 1 && (SPLIT_K == 1 || ROWS_PER_SG == 1),
+                  "MgIqSimd16GemvT1Kernel geometry");
     static constexpr int CB_BYTES = MgCodebookTraits<TY>::kBytes;
     static constexpr int RED_OFF  = mg_up128(CB_BYTES);
-    static constexpr int RED_BYTES = (SPLIT_K > 1) ? mg_up128(ROWS_WG * SPLIT_K * static_cast<int>(sizeof(float))) : 0;
+    static constexpr int RED_BYTES = (SPLIT_K > 1) ? mg_up128(ROW_GROUPS_WG * SPLIT_K * static_cast<int>(sizeof(float))) : 0;
     static constexpr int LOCAL = (RED_OFF + RED_BYTES > 0) ? (RED_OFF + RED_BYTES) : 16;
 
     const uint8_t* W1;
@@ -884,48 +939,90 @@ struct MgIqSimd16GemvT1Kernel {
             sycl::group_barrier(it.get_group());
         }
 
-        const int local_row = sgid / SPLIT_K;
-        const int part      = sgid % SPLIT_K;
+        const int local_rg = sgid / SPLIT_K;
+        const int part     = sgid % SPLIT_K;
         const uint32_t total_rows = (W2 != nullptr) ? (2u * N) : N;
-        const uint32_t r_glob = static_cast<uint32_t>(it.get_group(0)) * static_cast<uint32_t>(ROWS_WG) +
-                                static_cast<uint32_t>(local_row);
-        const bool active = (r_glob < total_rows);
+        const uint32_t r0 = static_cast<uint32_t>(it.get_group(0)) * static_cast<uint32_t>(ROWS_WG) +
+                            static_cast<uint32_t>(local_rg * ROWS_PER_SG);
 
-        float acc = 0.0f;
-        if (active) {
-            const bool second = (W2 != nullptr) && (r_glob >= N);
-            const uint32_t row = second ? (r_glob - N) : r_glob;
-            const uint8_t* wr = (second ? W2 : W1) + static_cast<size_t>(row) * row_bytes;
-            const int nb_sub = static_cast<int>(K >> 5);
-            constexpr int kStep = 16 * SPLIT_K;
-            for (int sb = part * 16 + lane; sb < nb_sub; sb += kStep) {
-                const MgSub d = MgDecSlm<TY>::get(wr, sb, cb_u32);
-                acc += mg_eval_sub_dot_q81<MgDecSlm<TY>::HALF, MgDecSlm<TY>::MIN, MgDecSlm<TY>::HALF_MIN>(d, X + sb);
+        const int nb_sub = static_cast<int>(K >> 5);
+        constexpr int kStep = 16 * SPLIT_K;
+
+        if constexpr (ROWS_PER_SG == 1) {
+            const bool active = (r0 < total_rows);
+            float acc = 0.0f;
+            if (active) {
+                const bool second = (W2 != nullptr) && (r0 >= N);
+                const uint32_t row = second ? (r0 - N) : r0;
+                const uint8_t* wr = (second ? W2 : W1) + static_cast<size_t>(row) * row_bytes;
+                for (int sb = part * 16 + lane; sb < nb_sub; sb += kStep) {
+                    const MgSub d = MgDecSlm<TY>::get(wr, sb, cb_u32);
+                    acc += mg_eval_sub_dot_q81<MgDecSlm<TY>::HALF, MgDecSlm<TY>::MIN, MgDecSlm<TY>::HALF_MIN>(d, X + sb);
+                }
+                acc = mg_reduce16(sg, acc);
             }
-            acc = mg_reduce16(sg, acc);
-        }
-
-        if constexpr (SPLIT_K == 1) {
-            if (active && lane == 0) {
-                const bool second = (W2 != nullptr) && (r_glob >= N);
-                const uint32_t row = second ? (r_glob - N) : r_glob;
-                float* Y = second ? Y2 : Y1;
-                Y[row] = acc_flag ? (Y[row] + acc) : acc;
+            if constexpr (SPLIT_K == 1) {
+                if (active && lane == 0) {
+                    const bool second = (W2 != nullptr) && (r0 >= N);
+                    const uint32_t row = second ? (r0 - N) : r0;
+                    float* Y = second ? Y2 : Y1;
+                    Y[row] = acc_flag ? (Y[row] + acc) : acc;
+                }
+            } else {
+                float* red = mg_local_as<float>(base + RED_OFF).get();
+                if (lane == 0) red[local_rg * SPLIT_K + part] = acc;
+                sycl::group_barrier(it.get_group());
+                if (active && part == 0 && lane == 0) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int p = 0; p < SPLIT_K; ++p) sum += red[local_rg * SPLIT_K + p];
+                    const bool second = (W2 != nullptr) && (r0 >= N);
+                    const uint32_t row = second ? (r0 - N) : r0;
+                    float* Y = second ? Y2 : Y1;
+                    Y[row] = acc_flag ? (Y[row] + sum) : sum;
+                }
             }
         } else {
-            float* red = mg_local_as<float>(base + RED_OFF).get();
-            if (lane == 0) {
-                red[local_row * SPLIT_K + part] = acc;
-            }
-            sycl::group_barrier(it.get_group());
-            if (active && part == 0 && lane == 0) {
-                float sum = 0.0f;
+            if (r0 >= total_rows) return;
+            const uint8_t* wr[ROWS_PER_SG];
+            bool valid[ROWS_PER_SG];
 #pragma unroll
-                for (int p = 0; p < SPLIT_K; ++p) sum += red[local_row * SPLIT_K + p];
-                const bool second = (W2 != nullptr) && (r_glob >= N);
-                const uint32_t row = second ? (r_glob - N) : r_glob;
-                float* Y = second ? Y2 : Y1;
-                Y[row] = acc_flag ? (Y[row] + sum) : sum;
+            for (int r = 0; r < ROWS_PER_SG; ++r) {
+                const uint32_t rg = r0 + static_cast<uint32_t>(r);
+                valid[r] = (rg < total_rows);
+                const uint32_t safe_rg = valid[r] ? rg : (total_rows - 1u);
+                const bool sec = (W2 != nullptr) && (safe_rg >= N);
+                const uint32_t rr = sec ? (safe_rg - N) : safe_rg;
+                wr[r] = (sec ? W2 : W1) + static_cast<size_t>(rr) * row_bytes;
+            }
+            float acc[ROWS_PER_SG];
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_SG; ++r) acc[r] = 0.0f;
+
+            for (int sb = lane; sb < nb_sub; sb += 16) {
+                const auto& xb = X[sb];
+                int xq32[8];
+                const int* xp = reinterpret_cast<const int*>(xb.qs);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) xq32[j] = xp[j];
+                const float dx = static_cast<float>(xb.ds[0]);
+                const float sx = static_cast<float>(xb.ds[1]);
+#pragma unroll
+                for (int r = 0; r < ROWS_PER_SG; ++r) {
+                    const MgSub d = MgDecSlm<TY>::get(wr[r], sb, cb_u32);
+                    acc[r] += mg_eval_sub_dot_reg<MgDecSlm<TY>::HALF, MgDecSlm<TY>::MIN, MgDecSlm<TY>::HALF_MIN>(d, xq32, dx, sx);
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_SG; ++r) {
+                const float s = mg_reduce16(sg, acc[r]);
+                if (valid[r] && lane == 0) {
+                    const uint32_t rg = r0 + static_cast<uint32_t>(r);
+                    const bool sec = (W2 != nullptr) && (rg >= N);
+                    const uint32_t rr = sec ? (rg - N) : rg;
+                    float* Y = sec ? Y2 : Y1;
+                    Y[rr] = acc_flag ? (Y[rr] + s) : s;
+                }
             }
         }
     }
@@ -978,10 +1075,12 @@ struct MgQ80GemvT1PairKernel {
 };
 
 /// Phase MG-6.1C: Xe2 Native SIMD16 + GRF-128 + SLM Codebook WG-partitioned heterogeneous T=1 pair GEMV.
+/// Uses 4 rows/SG (= 32 rows/WG) with shared activation `X[sb]` in registers & dynamic minimal SLM size!
 struct MgMixedPairSimd16GemvT1Kernel {
     static constexpr int NSG_WG = 8;
+    static constexpr int ROWS_PER_SG = 4;
+    static constexpr int ROWS_WG = NSG_WG * ROWS_PER_SG; // 32 rows/WG -> 4x fewer codebook loads & barriers!
     static constexpr int WG = NSG_WG * 16;
-    static constexpr int LOCAL = mg_up128(kMgMaxCodebookBytes);
 
     const uint8_t* W1;
     const uint8_t* W2;
@@ -1003,14 +1102,22 @@ struct MgMixedPairSimd16GemvT1Kernel {
     }
 
     template <int TY>
-    static inline float run_row_typed(const uint8_t* wr, const own::iq_ggml::block_q8_1* x, int nb_sub,
-                                      int lane, const uint32_t* cb_u32) {
-        float acc = 0.0f;
+    static inline void run_rows4_typed(const uint8_t* const (&wr)[ROWS_PER_SG], const own::iq_ggml::block_q8_1* x,
+                                       int nb_sub, int lane, const uint32_t* cb_u32, float (&acc)[ROWS_PER_SG]) {
         for (int sb = lane; sb < nb_sub; sb += 16) {
-            const MgSub d = MgDecSlm<TY>::get(wr, sb, cb_u32);
-            acc += mg_eval_sub_dot_q81<MgDecSlm<TY>::HALF, MgDecSlm<TY>::MIN, MgDecSlm<TY>::HALF_MIN>(d, x + sb);
+            const auto& xb = x[sb];
+            int xq32[8];
+            const int* xp = reinterpret_cast<const int*>(xb.qs);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) xq32[j] = xp[j];
+            const float dx = static_cast<float>(xb.ds[0]);
+            const float sx = static_cast<float>(xb.ds[1]);
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_SG; ++r) {
+                const MgSub d = MgDecSlm<TY>::get(wr[r], sb, cb_u32);
+                acc[r] += mg_eval_sub_dot_reg<MgDecSlm<TY>::HALF, MgDecSlm<TY>::MIN, MgDecSlm<TY>::HALF_MIN>(d, xq32, dx, sx);
+            }
         }
-        return acc;
     }
 
     void operator()(sycl::nd_item<1> it) const {
@@ -1027,34 +1134,49 @@ struct MgMixedPairSimd16GemvT1Kernel {
             sycl::group_barrier(it.get_group());
         }
 
-        const uint32_t row = local_gid * static_cast<uint32_t>(NSG_WG) + static_cast<uint32_t>(sg.get_group_linear_id());
-        if (row >= N) return;
+        const uint32_t r0 = local_gid * static_cast<uint32_t>(ROWS_WG) +
+                            static_cast<uint32_t>(sg.get_group_linear_id()) * static_cast<uint32_t>(ROWS_PER_SG);
+        if (r0 >= N) return;
 
-        const uint8_t* wr = (second ? W2 : W1) + static_cast<size_t>(row) * (second ? rb2 : rb1);
+        const uint8_t* W = second ? W2 : W1;
+        const size_t rb = second ? rb2 : rb1;
         float* Y = second ? Y2 : Y1;
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int nb_sub = static_cast<int>(K >> 5);
 
-        float acc = 0.0f;
+        const uint8_t* wr[ROWS_PER_SG];
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_SG; ++r) {
+            const uint32_t rr = (r0 + static_cast<uint32_t>(r) < N) ? (r0 + static_cast<uint32_t>(r)) : (N - 1u);
+            wr[r] = W + static_cast<size_t>(rr) * rb;
+        }
+        float acc[ROWS_PER_SG];
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_SG; ++r) acc[r] = 0.0f;
+
         switch (gtype) {
-            case kMgGgmlIQ2_XXS: acc = run_row_typed<16>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlIQ2_XS:  acc = run_row_typed<17>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlIQ3_XXS: acc = run_row_typed<18>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlIQ1_S:   acc = run_row_typed<19>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlIQ4_NL:  acc = run_row_typed<20>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlIQ3_S:   acc = run_row_typed<21>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlIQ2_S:   acc = run_row_typed<22>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlIQ4_XS:  acc = run_row_typed<23>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlIQ1_M:   acc = run_row_typed<29>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlQ2_0:    acc = run_row_typed<42>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlQ8_0:    acc = run_row_typed<8>(wr, X, nb_sub, lane, cb_u32);  break;
-            case kMgGgmlQ2_K:    acc = run_row_typed<10>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlQ3_K:    acc = run_row_typed<11>(wr, X, nb_sub, lane, cb_u32); break;
-            case kMgGgmlQ4_K:    acc = run_row_typed<12>(wr, X, nb_sub, lane, cb_u32); break;
+            case kMgGgmlIQ2_XXS: run_rows4_typed<16>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlIQ2_XS:  run_rows4_typed<17>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlIQ3_XXS: run_rows4_typed<18>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlIQ1_S:   run_rows4_typed<19>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlIQ4_NL:  run_rows4_typed<20>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlIQ3_S:   run_rows4_typed<21>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlIQ2_S:   run_rows4_typed<22>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlIQ4_XS:  run_rows4_typed<23>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlIQ1_M:   run_rows4_typed<29>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlQ2_0:    run_rows4_typed<42>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlQ8_0:    run_rows4_typed<8>(wr, X, nb_sub, lane, cb_u32, acc);  break;
+            case kMgGgmlQ2_K:    run_rows4_typed<10>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlQ3_K:    run_rows4_typed<11>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlQ4_K:    run_rows4_typed<12>(wr, X, nb_sub, lane, cb_u32, acc); break;
+            case kMgGgmlQ6_K:    run_rows4_typed<14>(wr, X, nb_sub, lane, cb_u32, acc); break;
             default: break;
         }
-        acc = mg_reduce16(sg, acc);
-        if (lane == 0) Y[row] = acc;
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_SG; ++r) {
+            const float s = mg_reduce16(sg, acc[r]);
+            if (r0 + static_cast<uint32_t>(r) < N && lane == 0) Y[r0 + static_cast<uint32_t>(r)] = s;
+        }
     }
 };
 
@@ -1153,6 +1275,7 @@ struct MgMixedPairSimd16MultiColKernel {
             case kMgGgmlQ2_K:    run_row_typed<10>(wr, xq, xds, K, kb, eff_T, lane, cb_u32, acc); break;
             case kMgGgmlQ3_K:    run_row_typed<11>(wr, xq, xds, K, kb, eff_T, lane, cb_u32, acc); break;
             case kMgGgmlQ4_K:    run_row_typed<12>(wr, xq, xds, K, kb, eff_T, lane, cb_u32, acc); break;
+            case kMgGgmlQ6_K:    run_row_typed<14>(wr, xq, xds, K, kb, eff_T, lane, cb_u32, acc); break;
             default: break;
         }
 
@@ -1496,7 +1619,7 @@ inline void launch_iq_simd16_t1_typed(sycl::queue& q, const uint8_t* W1, const u
     const int32_t acc_flag = accumulate ? 1 : 0;
     const uint32_t total_rows = (W2 != nullptr) ? (2u * N) : N;
     if (total_rows <= 512u && K >= 2048u) {
-        using Ker = MgIqSimd16GemvT1Kernel<TY, 8, 4>;
+        using Ker = MgIqSimd16GemvT1Kernel<TY, 8, 4, 1>;
         const size_t n_wg = (static_cast<size_t>(total_rows) + Ker::ROWS_WG - 1u) / Ker::ROWS_WG;
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(Ker::LOCAL)), h);
@@ -1504,7 +1627,7 @@ inline void launch_iq_simd16_t1_typed(sycl::queue& q, const uint8_t* W1, const u
                            Ker{W1, W2, rb, d_ggml_q81, Y1, Y2, N, K, acc_flag, lm});
         });
     } else if (total_rows <= 2048u && K >= 1024u) {
-        using Ker = MgIqSimd16GemvT1Kernel<TY, 8, 2>;
+        using Ker = MgIqSimd16GemvT1Kernel<TY, 8, 2, 1>;
         const size_t n_wg = (static_cast<size_t>(total_rows) + Ker::ROWS_WG - 1u) / Ker::ROWS_WG;
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(Ker::LOCAL)), h);
@@ -1512,7 +1635,8 @@ inline void launch_iq_simd16_t1_typed(sycl::queue& q, const uint8_t* W1, const u
                            Ker{W1, W2, rb, d_ggml_q81, Y1, Y2, N, K, acc_flag, lm});
         });
     } else {
-        using Ker = MgIqSimd16GemvT1Kernel<TY, 8, 1>;
+        // 4 rows/SG (= 32 rows/WG): 4x codebook/barrier amortization & 4x activation X reuse in registers!
+        using Ker = MgIqSimd16GemvT1Kernel<TY, 8, 1, 4>;
         const size_t n_wg = (static_cast<size_t>(total_rows) + Ker::ROWS_WG - 1u) / Ker::ROWS_WG;
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(Ker::LOCAL)), h);
@@ -1601,6 +1725,7 @@ inline bool launch_mg_iq_gemv_t1(sycl::queue& q, const uint8_t* W, uint32_t gtyp
         case kMgGgmlQ8_0:    detail_mg_iq::launch_iq_simd16_t1_typed<8>(q, W, W2, d_ggml_q81, Y, Y2, N, K, accumulate);  return true;
         case kMgGgmlQ2_K:    if ((K % 256u) != 0u) return false; detail_mg_iq::launch_iq_simd16_t1_typed<10>(q, W, W2, d_ggml_q81, Y, Y2, N, K, accumulate); return true;
         case kMgGgmlQ3_K:    if ((K % 256u) != 0u) return false; detail_mg_iq::launch_iq_simd16_t1_typed<11>(q, W, W2, d_ggml_q81, Y, Y2, N, K, accumulate); return true;
+        case kMgGgmlQ6_K:    if ((K % 256u) != 0u) return false; detail_mg_iq::launch_iq_simd16_t1_typed<14>(q, W, W2, d_ggml_q81, Y, Y2, N, K, accumulate); return true;
         case kMgGgmlIQ2_XXS: if ((K % 256u) != 0u) return false; detail_mg_iq::launch_iq_simd16_t1_typed<16>(q, W, W2, d_ggml_q81, Y, Y2, N, K, accumulate); return true;
         case kMgGgmlIQ2_XS:  if ((K % 256u) != 0u) return false; detail_mg_iq::launch_iq_simd16_t1_typed<17>(q, W, W2, d_ggml_q81, Y, Y2, N, K, accumulate); return true;
         case kMgGgmlIQ3_XXS: if ((K % 256u) != 0u) return false; detail_mg_iq::launch_iq_simd16_t1_typed<18>(q, W, W2, d_ggml_q81, Y, Y2, N, K, accumulate); return true;
@@ -1644,10 +1769,13 @@ inline bool launch_mg_iq_gemv_t1_mixed_pair(sycl::queue& q,
     if (rb1 == 0u || rb2 == 0u) return false;
 
     using Ker = detail_mg_iq::MgMixedPairSimd16GemvT1Kernel;
-    const uint32_t wg_per_mat = (N + static_cast<uint32_t>(Ker::NSG_WG) - 1u) / static_cast<uint32_t>(Ker::NSG_WG);
+    const uint32_t wg_per_mat = (N + static_cast<uint32_t>(Ker::ROWS_WG) - 1u) / static_cast<uint32_t>(Ker::ROWS_WG);
     const size_t total_wg = static_cast<size_t>(wg_per_mat) * 2u;
+    const int cb_need = (std::max)(detail_mg_iq::mg_gtype_codebook_bytes(gtype1),
+                                   detail_mg_iq::mg_gtype_codebook_bytes(gtype2));
+    const size_t slm_bytes = (cb_need > 0) ? static_cast<size_t>(detail_mg_iq::mg_up128(cb_need)) : 16u;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(static_cast<size_t>(Ker::LOCAL)), h);
+        sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(slm_bytes), h);
         h.parallel_for(sycl::nd_range<1>(total_wg * Ker::WG, Ker::WG),
                        Ker{W1, W2, gtype1, gtype2, rb1, rb2, d_ggml_q81, Y1, Y2, N, K, wg_per_mat, lm});
     });
@@ -1670,6 +1798,7 @@ inline bool launch_mg_iq_vnni_xmx_soa(sycl::queue& q,
         case kMgGgmlQ8_0:    detail_mg_iq::launch_iq_xmx_typed<8>(q, W1, W2, d_x_qs, d_x_ds, Y1, Y2, T, N, K, accumulate, d_active_m); return true;
         case kMgGgmlQ2_K:    detail_mg_iq::launch_iq_xmx_typed<10>(q, W1, W2, d_x_qs, d_x_ds, Y1, Y2, T, N, K, accumulate, d_active_m); return true;
         case kMgGgmlQ3_K:    detail_mg_iq::launch_iq_xmx_typed<11>(q, W1, W2, d_x_qs, d_x_ds, Y1, Y2, T, N, K, accumulate, d_active_m); return true;
+        case kMgGgmlQ6_K:    detail_mg_iq::launch_iq_xmx_typed<14>(q, W1, W2, d_x_qs, d_x_ds, Y1, Y2, T, N, K, accumulate, d_active_m); return true;
         case kMgGgmlIQ2_XXS: detail_mg_iq::launch_iq_xmx_typed<16>(q, W1, W2, d_x_qs, d_x_ds, Y1, Y2, T, N, K, accumulate, d_active_m); return true;
         case kMgGgmlIQ2_XS:  detail_mg_iq::launch_iq_xmx_typed<17>(q, W1, W2, d_x_qs, d_x_ds, Y1, Y2, T, N, K, accumulate, d_active_m); return true;
         case kMgGgmlIQ3_XXS: detail_mg_iq::launch_iq_xmx_typed<18>(q, W1, W2, d_x_qs, d_x_ds, Y1, Y2, T, N, K, accumulate, d_active_m); return true;

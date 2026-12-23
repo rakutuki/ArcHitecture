@@ -499,11 +499,14 @@ public:
                 const kernels::detail_mg_q::MgQ81Block* q81_c = nullptr;
                 const int8_t* qs_c = nullptr;
                 const sycl::half2* ds_c = nullptr;
-                if ((D % 256u) == 0u && DL.wq.gtype == kMgGgmlQ4_K) {
+                if ((D % 256u) == 0u &&
+                    (kernels::mg_gtype_has_zero_scratch_xmx(DL.wq.gtype, D) ||
+                     kernels::mg_gtype_has_zero_scratch_xmx(DL.wk.gtype, D) ||
+                     kernels::mg_gtype_has_zero_scratch_xmx(DL.wv.gtype, D))) {
                     if (use_soa_dr) {
                         kernels::launch_mg_quantize_q81_soa(*q_, d_conv_in_, d_q8_qs_, d_q8_ds_, B, D);
                         qs_c = d_q8_qs_; ds_c = d_q8_ds_;
-                    } else {
+                    } else if (DL.wq.gtype == kMgGgmlQ4_K) {
                         kernels::launch_mg_quantize_q81_batch(*q_, d_conv_in_, d_q81_, B, D);
                         q81_c = d_q81_;
                     }
@@ -534,11 +537,11 @@ public:
                 const kernels::detail_mg_q::MgQ81Block* q81_o = nullptr;
                 const int8_t* qs_o = nullptr;
                 const sycl::half2* ds_o = nullptr;
-                if ((QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
+                if ((QD % 256u) == 0u && kernels::mg_gtype_has_zero_scratch_xmx(DL.wo.gtype, QD)) {
                     if (use_soa_dr) {
                         kernels::launch_mg_quantize_q81_soa(*q_, d_attn_o_, d_q8_qs_, d_q8_ds_, B, QD);
                         qs_o = d_q8_qs_; ds_o = d_q8_ds_;
-                    } else {
+                    } else if (DL.wo.gtype == kMgGgmlQ4_K) {
                         kernels::launch_mg_quantize_q81_batch(*q_, d_attn_o_, d_q81_, B, QD);
                         q81_o = d_q81_;
                     }
@@ -560,11 +563,13 @@ public:
                 const kernels::detail_mg_q::MgQ81Block* q81_fg = nullptr;
                 const int8_t* qs_fg = nullptr;
                 const sycl::half2* ds_fg = nullptr;
-                if ((D % 256u) == 0u && (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K)) {
+                if ((D % 256u) == 0u &&
+                    (kernels::mg_gtype_has_zero_scratch_xmx(DL.ffn_gate.gtype, D) ||
+                     kernels::mg_gtype_has_zero_scratch_xmx(DL.ffn_up.gtype, D))) {
                     if (use_soa_dr) {
                         kernels::launch_mg_quantize_q81_soa(*q_, d_conv_in_, d_q8_qs_, d_q8_ds_, B, D);
                         qs_fg = d_q8_qs_; ds_fg = d_q8_ds_;
-                    } else {
+                    } else if (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K) {
                         kernels::launch_mg_quantize_q81_batch(*q_, d_conv_in_, d_q81_, B, D);
                         q81_fg = d_q81_;
                     }
@@ -577,11 +582,11 @@ public:
                 const kernels::detail_mg_q::MgQ81Block* q81_fd = nullptr;
                 const int8_t* qs_fd = nullptr;
                 const sycl::half2* ds_fd = nullptr;
-                if ((FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
+                if ((FF % 256u) == 0u && kernels::mg_gtype_has_zero_scratch_xmx(DL.ffn_down.gtype, FF)) {
                     if (use_soa_dr) {
                         kernels::launch_mg_quantize_q81_soa(*q_, d_ffn_h_, d_q8_qs_, d_q8_ds_, B, FF);
                         qs_fd = d_q8_qs_; ds_fd = d_q8_ds_;
-                    } else {
+                    } else if (DL.ffn_down.gtype == kMgGgmlQ4_K) {
                         kernels::launch_mg_quantize_q81_batch(*q_, d_ffn_h_, d_q81_, B, FF);
                         q81_fd = d_q81_;
                     }

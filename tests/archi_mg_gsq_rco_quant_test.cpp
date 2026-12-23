@@ -103,6 +103,9 @@ std::vector<uint8_t> make_quant_matrix(uint32_t gtype, uint32_t N, uint32_t K, u
                     write_u16_le(blk + 0u, rand_scale(0.008f));
                     write_u16_le(blk + 2u, rand_scale(0.004f));
                     break;
+                case archi_mg::kMgGgmlQ6_K:
+                    write_u16_le(blk + 208u, rand_scale(0.004f));
+                    break;
                 case archi_mg::kMgGgmlIQ2_XXS:
                 case archi_mg::kMgGgmlIQ2_XS:
                 case archi_mg::kMgGgmlIQ2_S:
@@ -322,6 +325,7 @@ int main() {
         archi_mg::kMgGgmlQ2_K,
         archi_mg::kMgGgmlQ3_K,
         archi_mg::kMgGgmlQ4_K,
+        archi_mg::kMgGgmlQ6_K,
         archi_mg::kMgGgmlIQ2_XXS,
         archi_mg::kMgGgmlIQ2_XS,
         archi_mg::kMgGgmlIQ3_XXS,
@@ -685,6 +689,45 @@ int main() {
         if (!env_mp || !env_mp[0]) {
             MG6_CHECK(archi_mg::kernels::detail_mg_iq::mg_mixed_pair_mode() >= 1,
                       "mg_mixed_pair_mode defaults to >= 1 in Phase MG-6.1C");
+        }
+
+        // Large-N (N=2112 > 2048) ROWS_PER_SG=4 T=1 single & mixed-pair parity check
+        {
+            const uint32_t N_big = 2112u;
+            const auto h_w1 = make_quant_matrix(archi_mg::kMgGgmlIQ3_XXS, N_big, K, rng);
+            const auto h_w2 = make_quant_matrix(archi_mg::kMgGgmlIQ2_S, N_big, K, rng);
+            float* dx = sycl::malloc_device<float>(K, q);
+            auto* dgq81 = sycl::malloc_device<own::iq_ggml::block_q8_1>(K / 32u, q);
+            uint8_t* dw1 = sycl::malloc_device<uint8_t>(h_w1.size(), q);
+            uint8_t* dw2 = sycl::malloc_device<uint8_t>(h_w2.size(), q);
+            float* dy1 = sycl::malloc_device<float>(N_big, q);
+            float* dy2 = sycl::malloc_device<float>(N_big, q);
+            q.memcpy(dx, h_x.data(), K * sizeof(float));
+            q.memcpy(dw1, h_w1.data(), h_w1.size());
+            q.memcpy(dw2, h_w2.data(), h_w2.size()).wait();
+            archi_mg::kernels::launch_mg_quantize_ggml_q81(q, dx, dgq81, 1u, K);
+
+            std::vector<float> r1, r2, g1(N_big), g2(N_big);
+            cpu_matmul_ref(h_w1, archi_mg::kMgGgmlIQ3_XXS, h_x, r1, 1u, N_big, K);
+            cpu_matmul_ref(h_w2, archi_mg::kMgGgmlIQ2_S, h_x, r2, 1u, N_big, K);
+
+            archi_mg::kernels::launch_mg_iq_gemv_t1(q, dw1, archi_mg::kMgGgmlIQ3_XXS, dgq81, dy1, N_big, K, false);
+            q.memcpy(g1.data(), dy1, N_big * sizeof(float)).wait();
+            double ma1 = 0.0, ma2 = 0.0;
+            const double es1 = rel_l2_err(g1.data(), r1.data(), N_big, ma1);
+            MG6_CHECK(es1 < 0.025, ("Large-N ROWS_PER_SG=4 single IQ3_XXS rel=" + std::to_string(es1)).c_str());
+
+            const bool okp = archi_mg::kernels::launch_mg_iq_gemv_t1_mixed_pair(
+                q, dw1, archi_mg::kMgGgmlIQ3_XXS, dy1, dw2, archi_mg::kMgGgmlIQ2_S, dy2, dgq81, N_big, K);
+            MG6_CHECK(okp, "Large-N mixed pair returned true");
+            q.memcpy(g1.data(), dy1, N_big * sizeof(float));
+            q.memcpy(g2.data(), dy2, N_big * sizeof(float)).wait();
+            const double ep1 = rel_l2_err(g1.data(), r1.data(), N_big, ma1);
+            const double ep2 = rel_l2_err(g2.data(), r2.data(), N_big, ma2);
+            MG6_CHECK(ep1 < 0.025 && ep2 < 0.025, ("Large-N mixed pair IQ3_XXS+IQ2_S ep1=" + std::to_string(ep1) + " ep2=" + std::to_string(ep2)).c_str());
+
+            sycl::free(dx, q); sycl::free(dgq81, q);
+            sycl::free(dw1, q); sycl::free(dw2, q); sycl::free(dy1, q); sycl::free(dy2, q);
         }
     }
 
