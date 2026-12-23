@@ -42,6 +42,7 @@
 #include "runtime/runtime_control_b70.hpp"
 #include "runtime/serve_loop_b70.hpp"
 #include "runtime/serve_protocol_b70.hpp"
+#include "../q4/runtime/mtp_adaptive_q4.hpp"
 
 namespace archi_own::serve_request_driver_b70 {
 
@@ -2152,13 +2153,45 @@ inline int handle_gen_request(BindT& b) {
                 pcie_move_decided = O::call_pcie_move_if_pays(drive.d, ver.fetch_branch(), sp.stats(), host_res, o.spec);
             O::call_seed_usage_from_prompt(drive.d.usage, sp.stats(), routed_seen, g.n_expert, 4 * (int64_t) o.adapt_every, o.adapt_decay);
             // the window rule, as the chain drafts: another draft after n when the rule would keep it (--spec-window)
+            const bool all_res_srv = !host_res.empty() &&
+                                     std::all_of(host_res.begin(), host_res.end(), [](int32_t s) { return s >= 0; });
+            const bool evict_adaptive_on = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_active_v2(
+                o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"),
+                /*is_uma_igpu=*/false, all_res_srv, use_mtp, req_minp_rule);
+            const auto evict_prof = archi_own::mtp_adaptive_q4::resolve_evict_window_profile(
+                o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), /*is_uma_igpu=*/false, all_res_srv);
+            if (use_mtp) {
+                static bool s_logged_evict = false;
+                if (!s_logged_evict) {
+                    s_logged_evict = true;
+                    const auto em = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_mode(
+                        o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"));
+                    const char* mstr = em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::On ? "on"
+                                     : em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::Off ? "off"
+                                     : em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::B70 ? "b70" : "auto";
+                    std::fprintf(stderr, "architec serve: mtp_adaptive_window: active=%d mode=%s all_res=%d profile=%s\n",
+                                 evict_adaptive_on ? 1 : 0, mstr, all_res_srv ? 1 : 0,
+                                 archi_own::mtp_adaptive_q4::evict_window_profile_name(evict_prof));
+                }
+            }
+            archi_own::mtp_adaptive_q4::EvictWindowConfig evict_cfg =
+                archi_own::mtp_adaptive_q4::resolve_evict_window_config_v2(
+                    o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), /*is_uma_igpu=*/false, all_res_srv);
+            archi_own::mtp_adaptive_q4::apply_evict_tau_env(archi::env::get("ARCHI_MTP_EVICT_TAU"), evict_cfg);
+            archi_own::mtp_adaptive_q4::EvictAdaptiveWindowController evict_ctl(evict_cfg);
             const typename O::MtpMore draft_more = [&](int n, const float* pr) {
-                return req_minp_rule ? pr[n - 1] >= (float) req_spec_min_p : policy.mtp_extend(pr, n, S_mtp);
+                if (req_minp_rule) return pr[n - 1] >= (float) req_spec_min_p;
+                const bool policy_ok = policy.mtp_extend(pr, n, S_mtp);
+                return evict_adaptive_on ? (policy_ok && evict_ctl.should_extend_draft(n, pr, S_mtp - 1)) : policy_ok;
             };
             policy.set_scale_all(req_minp_rule);
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 int T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
-                if (use_mtp && !req_minp_rule) T = policy.mtp_window(dprob.data(), S_mtp);
+                if (use_mtp && !req_minp_rule) {
+                    const int pol_t = policy.mtp_window(dprob.data(), S_mtp);
+                    T = evict_adaptive_on ? std::min(pol_t, evict_ctl.select_verify_window(n_drafts_made, dprob.data(), S_mtp))
+                                          : pol_t;
+                }
                 else if (use_mtp && req_spec_min_p > 0.0) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
@@ -2309,11 +2342,14 @@ inline int handle_gen_request(BindT& b) {
                 tr("window", p, T);
                 const Clock::time_point tw0 = Clock::now();
                 dt_pre += std::chrono::duration<double, std::milli>(tw0 - round0).count();
+                const double wait_before_srv = ver.ms_wait;
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     std::fputs(archi_own::serve_proto::format_err(
                                    drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str()).c_str(), stdout);
                     return 1;
                 }
+                const double wait_delta_srv = std::max(0.0, ver.ms_wait - wait_before_srv);
+                const double ver_elapsed_srv = std::max(0.1, std::chrono::duration<double, std::milli>(Clock::now() - tw0).count());
                 // Diagnostics (as in generate): ARCHI_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
                 if (first_window) {
@@ -2334,6 +2370,9 @@ inline int handle_gen_request(BindT& b) {
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window) {
                     policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // this round's drafts, before the next are made
+                    if (evict_adaptive_on && T_mtp > 1)
+                        evict_ctl.observe_round(dprob.data(), T_mtp, std::min(a, T_mtp - 1), 0, (int) K,
+                                                all_res_srv ? -1.0 : (wait_delta_srv / ver_elapsed_srv));
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
                 }
                 if (O::mtp_top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {

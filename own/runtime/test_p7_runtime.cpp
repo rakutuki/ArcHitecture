@@ -9,8 +9,10 @@
 #include "memory/expert_cache_loader_b70.hpp"
 #include "runtime/b70_startup_policy.hpp"
 #include "runtime/conversation_memory_win.hpp"
+#include "runtime/cli_options_b70.hpp"
 #include "runtime/expert_profile_io.hpp"
 #include "runtime/serve_protocol_b70.hpp"
+#include "runtime/verify_planner_b70.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -659,6 +661,60 @@ void test_serve_protocol() {
     }
 }
 
+void test_qgear2_h_cli_and_committed_routing() {
+    // 1. ArcHitecture-H CLI `--mtp-adaptive-window auto|on|off|b70` parsing & rejection
+    namespace cli = archi_own::cli;
+    {
+        cli::Options o;
+        bool ht = false, hl = false;
+        const char* argv_def[] = {"architec", "--serve"};
+        CHECK(cli::parse_cli_args(2, argv_def, o, ht, hl).status == cli::ParseResult::Status::ok);
+        CHECK(o.mtp_adaptive_window == "auto");
+    }
+    for (const auto& [arg, exp] : std::vector<std::pair<const char*, const char*>>{
+             {"auto", "auto"}, {"on", "on"}, {"1", "on"}, {"off", "off"}, {"0", "off"}, {"b70", "b70"}}) {
+        cli::Options o;
+        bool ht = false, hl = false;
+        const char* argv[] = {"architec", "--mtp-adaptive-window", arg};
+        CHECK(cli::parse_cli_args(3, argv, o, ht, hl).status == cli::ParseResult::Status::ok);
+        CHECK(o.mtp_adaptive_window == exp);
+    }
+    {
+        cli::Options o;
+        bool ht = false, hl = false;
+        const char* argv_bad[] = {"architec", "--mtp-adaptive-window", "invalid_mode"};
+        CHECK(cli::parse_cli_args(3, argv_bad, o, ht, hl).status == cli::ParseResult::Status::error);
+    }
+
+    // 2. Committed-only L1 routing invariance: `add_routing_counts(..., rows = a + 1)` must never count rejected drafts
+    namespace vp = archi_own::verify_planner_b70;
+    constexpr int64_t kNL = 2, kNE = 16, kK = 2;
+    constexpr int kMaxT = 4, kLastT = 4;
+    std::vector<int32_t> h_route((size_t) (kNL * kMaxT * kK), 0);
+    // Layer 0: committed rows 0,1 route experts {1,2} & {3,4}; rejected rows 2,3 route {10,11} & {12,13}
+    auto set_row = [&](int64_t l, int t, int32_t e0, int32_t e1) {
+        const size_t base = ((size_t) l * (size_t) kMaxT + (size_t) t) * (size_t) kK;
+        h_route[base + 0] = e0;
+        h_route[base + 1] = e1;
+    };
+    set_row(0, 0, 1, 2);
+    set_row(0, 1, 3, 4);
+    set_row(0, 2, 10, 11);
+    set_row(0, 3, 12, 13);
+    set_row(1, 0, 5, 6);
+    set_row(1, 1, 5, 7);
+    set_row(1, 2, 14, 15);
+    set_row(1, 3, 14, 15);
+
+    std::vector<float> usage((size_t) (kNL * kNE), 0.0f);
+    const int accepted = 1;  // a = 1 -> committed rows = a + 1 = 2 (rows 0 and 1 only)
+    vp::add_routing_counts(h_route.data(), true, 0, kNL, kMaxT, kK, kLastT, usage.data(), kNE, accepted + 1);
+    CHECK(usage[1] == 1.0f && usage[2] == 1.0f && usage[3] == 1.0f && usage[4] == 1.0f);
+    CHECK(usage[10] == 0.0f && usage[11] == 0.0f && usage[12] == 0.0f && usage[13] == 0.0f);
+    CHECK(usage[kNE + 5] == 2.0f && usage[kNE + 6] == 1.0f && usage[kNE + 7] == 1.0f);
+    CHECK(usage[kNE + 14] == 0.0f && usage[kNE + 15] == 0.0f);
+}
+
 }  // namespace
 
 int main() {
@@ -667,6 +723,7 @@ int main() {
     test_profile_io();
     test_conversation_memory();
     test_serve_protocol();
+    test_qgear2_h_cli_and_committed_routing();
     std::printf("p7_runtime_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

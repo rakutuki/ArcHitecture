@@ -1209,6 +1209,69 @@ void test_gpu_draft_samplers() {
     }
 }
 
+void test_qgear2_three_profile_hysteresis() {
+    using P = ma::EvictWindowProfile;
+    // 1. Activation & kill-switch invariance (MTP OFF / min-p / ARCHI_MTP_ADAPTIVE_WINDOW=0 always OFF)
+    CHECK(ma::resolve_mtp_adaptive_window_active_v2("auto", nullptr, true, true, true, false));
+    CHECK(ma::resolve_mtp_adaptive_window_active_v2("auto", nullptr, false, true, true, false));
+    CHECK(ma::resolve_mtp_adaptive_window_active_v2("auto", nullptr, false, false, true, false));
+    CHECK(!ma::resolve_mtp_adaptive_window_active_v2("auto", nullptr, false, false, /*use_mtp=*/false, false));
+    CHECK(!ma::resolve_mtp_adaptive_window_active_v2("auto", nullptr, true, true, true, /*minp=*/true));
+    CHECK(!ma::resolve_mtp_adaptive_window_active_v2("auto", "0", false, false, true, false));
+    CHECK(!ma::resolve_mtp_adaptive_window_active_v2("off", nullptr, true, true, true, false));
+
+    // 2. 3-Profile automatic resolution
+    CHECK(ma::resolve_evict_window_profile("auto", nullptr, /*uma=*/false, /*all_res=*/true) == P::DgpuAllResident);
+    CHECK(ma::resolve_evict_window_profile("auto", nullptr, /*uma=*/true, /*all_res=*/true) == P::UmaAllResident);
+    CHECK(ma::resolve_evict_window_profile("auto", nullptr, /*uma=*/false, /*all_res=*/false) == P::PartialResidentCold);
+    CHECK(ma::resolve_evict_window_profile("auto", nullptr, /*uma=*/true, /*all_res=*/false) == P::PartialResidentCold);
+    CHECK(ma::resolve_evict_window_profile("b70", nullptr, /*uma=*/true, /*all_res=*/false) == P::DgpuAllResident);
+    CHECK(std::strcmp(ma::evict_window_profile_name(P::DgpuAllResident), "dgpu_all_resident") == 0);
+    CHECK(std::strcmp(ma::evict_window_profile_name(P::UmaAllResident), "uma_all_resident") == 0);
+    CHECK(std::strcmp(ma::evict_window_profile_name(P::PartialResidentCold), "partial_resident_cold") == 0);
+
+    // 3. Profile B (258V 24GB all-resident): lifts legacy 0.42/0.40 over-trimming while gating ultra-low W=4 tail
+    {
+        const auto cfg = ma::resolve_evict_window_config_v2("auto", nullptr, /*uma=*/true, /*all_res=*/true);
+        CHECK(cfg.tau_draft_1 < 0.30 && cfg.tau_verify_3 == 0.0 && cfg.tau_verify_4 <= 0.15 && cfg.hysteresis_enabled);
+        ma::EvictAdaptiveWindowController ctl(cfg);
+        const float mid[3] = {0.35f, 0.35f, 0.35f};
+        CHECK(ctl.should_extend_draft(1, mid, 3));
+        CHECK(ctl.select_verify_window(3, mid, 4) == 3 || ctl.select_verify_window(3, mid, 4) == 4);
+        const float good3[3] = {0.60f, 0.55f, 0.50f};
+        CHECK(ctl.select_verify_window(3, good3, 4) == 4);
+        const float bad_tail[3] = {0.80f, 0.70f, 0.05f};
+        CHECK(ctl.select_verify_window(3, bad_tail, 4) == 3);
+    }
+
+    // 4. Profile A (B70 all-resident F/F-loop): never discards already-drafted tokens (tau_verify == 0)
+    {
+        const auto cfg = ma::resolve_evict_window_config_v2("auto", nullptr, /*uma=*/false, /*all_res=*/true);
+        CHECK(cfg.tau_w2 == 0.0 && cfg.tau_verify_3 == 0.0 && cfg.tau_verify_4 == 0.0 && cfg.hysteresis_enabled);
+        ma::EvictAdaptiveWindowController ctl(cfg);
+        const float weak[3] = {0.10f, 0.08f, 0.05f};
+        CHECK(!ctl.should_extend_draft(1, weak, 3));
+        CHECK(ctl.select_verify_window(3, weak, 4) == 4);
+    }
+
+    // 5. Profile C (B70 partial-resident H): asymmetric hysteresis + PCIe cold-wait ratio modulation
+    {
+        const auto cfg = ma::resolve_evict_window_config_v2("auto", nullptr, /*uma=*/false, /*all_res=*/false);
+        CHECK(cfg.hysteresis_enabled && cfg.cold_wait_gain > 0.0 && cfg.tau_verify_4 > 0.0);
+        ma::EvictAdaptiveWindowController ctl(cfg);
+        const float hi[3] = {0.90f, 0.90f, 0.90f};
+        ctl.observe_round(hi, 4, 3, 0, 10, 0.05);
+        ctl.observe_round(hi, 4, 3, 0, 10, 0.05);
+        CHECK(ctl.accept_streak() == 2 && ctl.hysteresis_bias() < 0.0);
+
+        const float lo[3] = {0.50f, 0.45f, 0.40f};
+        for (int i = 0; i < 6; ++i) ctl.observe_round(lo, 4, 0, 0, 10, 0.65);
+        CHECK(ctl.reject_streak() >= 2 && ctl.cold_wait_ema() > 0.30 && ctl.hysteresis_bias() > 0.08);
+        const float borderline[3] = {0.55f, 0.48f, 0.30f};
+        CHECK(ctl.select_verify_window(3, borderline, 4) < 4);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1217,6 +1280,7 @@ int main() {
         test_state_slot_key();
         test_vram_budget_mtp();
         test_mtp_adaptive();
+        test_qgear2_three_profile_hysteresis();
         test_gpu_draft_samplers();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "EXCEPTION: %s\n", e.what());

@@ -293,6 +293,9 @@ struct Options {
     /// spec_min_p (setup's calibration) takes the min-p rule for that request.
     std::string spec_window = "auto";
     bool spec_window_given = false;   ///< --spec-window was given (else the file tier takes min-p, below)
+    /// Phase Q-GEAR2: --mtp-adaptive-window auto|on|off|b70 (default auto; kill-switch ARCHI_MTP_ADAPTIVE_WINDOW=0).
+    /// Controls residency-aware Stage 1 early-break + Stage 2 Verify window trimming with asymmetric hysteresis.
+    std::string mtp_adaptive_window = "auto";
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
@@ -521,6 +524,8 @@ inline void print_usage(std::FILE* out = stderr) {
                  "  --spec-min-p P       --spec-window min-p: how sure the draft layer must be to extend a verify window\n"
                  "                       by another guess (setup writes 0.5; --calibrate measures it on this PC, see\n"
                  "                       docs/DETAILS.md)\n"
+                 "  --mtp-adaptive-window auto|on|off|b70  residency-aware adaptive Verify window + hysteresis (default auto;\n"
+                 "                       kill-switch ARCHI_MTP_ADAPTIVE_WINDOW=0)\n"
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
@@ -943,6 +948,16 @@ inline ParseResult parse_cli_args(int argc, const char* const* argv, Options& o,
             o.spec_window_given = true;
             if (o.spec_window != "auto" && o.spec_window != "min-p")
                 return fail("architec generate: --spec-window takes auto or min-p, not " + o.spec_window);
+        }
+        else if (a == "--mtp-adaptive-window") {
+            std::string v = next("--mtp-adaptive-window");
+            if (missing) return missing_error();
+            for (char& ch : v) ch = (char) std::tolower((unsigned char) ch);
+            if (v == "auto") o.mtp_adaptive_window = "auto";
+            else if (v == "on" || v == "1" || v == "true" || v == "yes") o.mtp_adaptive_window = "on";
+            else if (v == "off" || v == "0" || v == "false" || v == "no" || v == "none") o.mtp_adaptive_window = "off";
+            else if (v == "b70") o.mtp_adaptive_window = "b70";
+            else return fail("architec generate: --mtp-adaptive-window takes auto, on, off, or b70");
         }
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;

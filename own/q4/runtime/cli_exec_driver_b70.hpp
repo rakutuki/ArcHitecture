@@ -40,6 +40,7 @@
 #include "cli_options_b70.hpp"
 #include "cvec_tap_q4.hpp"
 #include "mtp_adaptive_q4.hpp"
+#include "q4_uma_policy_q4.hpp"
 #include "../../runtime/cli_runner_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
 #include "../../runtime/serve_loop_b70.hpp"
@@ -691,13 +692,23 @@ inline int run_cli_exec(B& b) {
         // the window rule, as the chain drafts: another draft after n when the rule would keep it (--spec-window)
         const bool minp_rule = o.spec_window == "min-p";
         const bool is_uma_igpu_cli = archi_own::mtp_adaptive_q4::is_process_uma_igpu() || ver.uma_cold_reader_active();
-        const bool evict_adaptive_on = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_active(
-            o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu_cli, use_mtp, minp_rule);
+        const bool all_res_cli = !host_res.empty() &&
+                                 std::all_of(host_res.begin(), host_res.end(), [](int32_t s) { return s >= 0; });
+        const bool evict_adaptive_on = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_active_v2(
+            o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"),
+            is_uma_igpu_cli, all_res_cli, use_mtp, minp_rule);
+        const auto evict_prof = archi_own::mtp_adaptive_q4::resolve_evict_window_profile(
+            o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu_cli, all_res_cli);
         archi_own::mtp_adaptive_q4::EvictWindowConfig evict_cfg =
-            archi_own::mtp_adaptive_q4::resolve_evict_window_config(
-                o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu_cli);
+            archi_own::mtp_adaptive_q4::resolve_evict_window_config_v2(
+                o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu_cli, all_res_cli);
         archi_own::mtp_adaptive_q4::apply_evict_tau_env(archi::env::get("ARCHI_MTP_EVICT_TAU"), evict_cfg);
         archi_own::mtp_adaptive_q4::EvictAdaptiveWindowController evict_ctl(evict_cfg);
+        if (use_mtp) {
+            std::fprintf(stderr, "architec generate: mtp_adaptive_window: active=%d uma=%d all_res=%d profile=%s\n",
+                         evict_adaptive_on ? 1 : 0, is_uma_igpu_cli ? 1 : 0, all_res_cli ? 1 : 0,
+                         archi_own::mtp_adaptive_q4::evict_window_profile_name(evict_prof));
+        }
         int n_drafts_made = 0;
         policy.set_scale_all(minp_rule);
         const typename O::MtpMore draft_more = [&](int n, const float* pr) {
@@ -778,6 +789,28 @@ inline int run_cli_exec(B& b) {
             }).detach();
         }
         while ((int64_t) produced.size() < max_new) {
+            // Phase Q-UMA1 (4-Layer Safety Layer 3C): runtime physical RAM pressure guard on UMA.
+            if (is_uma_igpu_cli) {
+                const auto osm_rt = archi_own::q4_uma::query_os_memory();
+                const auto press = archi_own::q4_uma::evaluate_uma_ram_pressure(osm_rt.avail_phys_bytes, osm_rt.valid);
+                if (press != archi_own::q4_uma::UmaRamPressure::Ok && ver.uma_cold_reader_active() &&
+                    ver.uma_cold_reader().l2_capacity_bytes() > 0) {
+                    const size_t freed_mib = ver.uma_cold_reader().l2_used_bytes() >> 20;
+                    ver.uma_cold_reader().enable_l2_cache(0);
+                    ver.uma_cold_reader().clear_l2_cache();
+                    std::fprintf(stderr,
+                                 "architec generate: uma_safety_guard: avail_phys=%.2f GiB < 1.50 GiB -> released L2 "
+                                 "cache (%zu MiB)\n",
+                                 (double) osm_rt.avail_phys_bytes / 1073741824.0, freed_mib);
+                }
+                if (press == archi_own::q4_uma::UmaRamPressure::AbortRequest) {
+                    std::fprintf(stderr,
+                                 "architec generate: uma_safety_guard: avail_phys=%.2f GiB < 0.75 GiB -> aborting "
+                                 "generation safely to prevent system freeze\n",
+                                 (double) osm_rt.avail_phys_bytes / 1073741824.0);
+                    break;
+                }
+            }
             const Clock::time_point t0 = Clock::now();
             O::progress_at("spec loop: choosing the window", (int64_t) produced.size());
             int T = S_mtp;
@@ -813,7 +846,18 @@ inline int run_cli_exec(B& b) {
             // expert cache fills the card, the reserve held the smaller windows' graphs) the largest size that fits
             // runs instead: the B70 at 262K had 22 MiB left when its 6-token window was captured, and the capture
             // ran it out of memory.
+            const int T_before_fit = T;
             while (T > 1 && !ver.window_fits(T)) --T;
+            if (is_uma_igpu_cli && T < T_before_fit) {
+                static bool s_logged_uma_deg_cli = false;
+                if (!s_logged_uma_deg_cli) {
+                    s_logged_uma_deg_cli = true;
+                    std::fprintf(stderr,
+                                 "architec generate: uma_safety_guard: degraded new graph capture window %d -> %d "
+                                 "(avail_phys < 2.00 GiB or VRAM headroom tight)\n",
+                                 T_before_fit, T);
+                }
+            }
             // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
             int chain_n = 0, cm = 0;
             if (o.lookup_chain > 0 && use_mtp && !first_window && !from_sfx && T < room) {
@@ -853,10 +897,13 @@ inline int run_cli_exec(B& b) {
             // (ARCHI_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
             if (O::call_adapt_nowait()) apply_pending(false);
             else if (pending.empty() || ++pending_age >= O::call_adapt_lag()) apply_pending(true);
+            const double wait_before_cli = ver.ms_wait;
             if (!ver.run(T, window.data(), p, O::call_drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
+            const double wait_delta_cli = std::max(0.0, ver.ms_wait - wait_before_cli);
+            const double run_elapsed_cli = std::max(0.1, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
             if (drive.d.failed) {
                 std::fprintf(stderr, "architec generate: the expert pool failed at layer %lld expert %lld: %s\n",
                              (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
@@ -890,7 +937,8 @@ inline int run_cli_exec(B& b) {
                 policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // before the next drafts
                 if (evict_adaptive_on && T_mtp > 1)
                     evict_ctl.observe_round(dprob.data(), T_mtp, std::min(a, T_mtp - 1),
-                                            archi_own::mtp_adaptive_q4::last_verify_unique_experts(), (int) ss.k);
+                                            archi_own::mtp_adaptive_q4::last_verify_unique_experts(), (int) ss.k,
+                                            all_res_cli ? -1.0 : (wait_delta_cli / run_elapsed_cli));
             }
             if (first_window) {
                 first_window = false;

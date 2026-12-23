@@ -40,6 +40,7 @@
 #include "../../runtime/batch_scheduler_b70.hpp"
 #include "cli_options_b70.hpp"
 #include "mtp_adaptive_q4.hpp"
+#include "q4_uma_policy_q4.hpp"
 #include "../../runtime/cli_runner_b70.hpp"
 #include "../../runtime/conv_checkpoint_b70.hpp"
 #include "lang_guard_b70.hpp"
@@ -2286,8 +2287,13 @@ inline int handle_gen_request(BindT& b) {
             const char* adaptive_env = archi::env::get("ARCHI_Q4_ADAPTIVE_MTP");
             const bool adaptive_on = use_mtp && !req_minp_rule && !(adaptive_env != nullptr && std::strcmp(adaptive_env, "0") == 0);
             const bool is_uma_igpu = archi_own::mtp_adaptive_q4::is_process_uma_igpu() || (!multi_gpu && uma_slab_io.is_open());
-            const bool evict_adaptive_on = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_active(
-                o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu, use_mtp, req_minp_rule);
+            const bool all_res_srv = !host_res.empty() &&
+                                     std::all_of(host_res.begin(), host_res.end(), [](int32_t s) { return s >= 0; });
+            const bool evict_adaptive_on = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_active_v2(
+                o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"),
+                is_uma_igpu, all_res_srv, use_mtp, req_minp_rule);
+            const auto evict_prof = archi_own::mtp_adaptive_q4::resolve_evict_window_profile(
+                o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu, all_res_srv);
             if (use_mtp) {
                 static bool s_logged_evict = false;
                 if (!s_logged_evict) {
@@ -2297,13 +2303,14 @@ inline int handle_gen_request(BindT& b) {
                     const char* mstr = em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::On ? "on"
                                      : em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::Off ? "off"
                                      : em == archi_own::mtp_adaptive_q4::MtpAdaptiveWindowMode::B70 ? "b70" : "auto";
-                    std::fprintf(stderr, "architec serve: mtp_adaptive_window: active=%d mode=%s uma=%d\n",
-                                 evict_adaptive_on ? 1 : 0, mstr, is_uma_igpu ? 1 : 0);
+                    std::fprintf(stderr, "architec serve: mtp_adaptive_window: active=%d mode=%s uma=%d all_res=%d profile=%s\n",
+                                 evict_adaptive_on ? 1 : 0, mstr, is_uma_igpu ? 1 : 0, all_res_srv ? 1 : 0,
+                                 archi_own::mtp_adaptive_q4::evict_window_profile_name(evict_prof));
                 }
             }
             archi_own::mtp_adaptive_q4::EvictWindowConfig evict_cfg =
-                archi_own::mtp_adaptive_q4::resolve_evict_window_config(
-                    o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu);
+                archi_own::mtp_adaptive_q4::resolve_evict_window_config_v2(
+                    o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), is_uma_igpu, all_res_srv);
             archi_own::mtp_adaptive_q4::apply_evict_tau_env(archi::env::get("ARCHI_MTP_EVICT_TAU"), evict_cfg);
             archi_own::mtp_adaptive_q4::EvictAdaptiveWindowController evict_ctl(evict_cfg);
             const typename O::MtpMore draft_more = [&](int n, const float* pr) {
@@ -2314,6 +2321,29 @@ inline int handle_gen_request(BindT& b) {
             };
             policy.set_scale_all(req_minp_rule);
             while (!pl_ran && !cancelled && produced_n < max_new) {
+                // Phase Q-UMA1 (4-Layer Safety Layer 3C): runtime physical RAM pressure guard on UMA.
+                if (is_uma_igpu) {
+                    const auto osm_rt = archi_own::q4_uma::query_os_memory();
+                    const auto press = archi_own::q4_uma::evaluate_uma_ram_pressure(osm_rt.avail_phys_bytes, osm_rt.valid);
+                    if (press != archi_own::q4_uma::UmaRamPressure::Ok && uma_slab_io.is_open() &&
+                        uma_slab_io.l2_capacity_bytes() > 0) {
+                        const size_t freed_mib = uma_slab_io.l2_used_bytes() >> 20;
+                        uma_slab_io.enable_l2_cache(0);
+                        uma_slab_io.clear_l2_cache();
+                        std::fprintf(stderr,
+                                     "architec serve: uma_safety_guard: avail_phys=%.2f GiB < 1.50 GiB -> released L2 "
+                                     "cache (%zu MiB)\n",
+                                     (double) osm_rt.avail_phys_bytes / 1073741824.0, freed_mib);
+                    }
+                    if (press == archi_own::q4_uma::UmaRamPressure::AbortRequest) {
+                        std::fprintf(stderr,
+                                     "architec serve: uma_safety_guard: avail_phys=%.2f GiB < 0.75 GiB -> aborting "
+                                     "request safely (finish=oom_guard) to prevent system freeze\n",
+                                     (double) osm_rt.avail_phys_bytes / 1073741824.0);
+                        finish = "oom_guard";
+                        break;
+                    }
+                }
                 int T = req_mtp_active ? S_mtp : 1;   // no --mtp (or degraded): one token a round unless a lookup draft fires
                 if (req_mtp_active && !req_minp_rule) {
                     const int pol_t = policy.mtp_window(dprob.data(), S_mtp);
@@ -2394,6 +2424,25 @@ inline int handle_gen_request(BindT& b) {
                         T = wset.fit(T, std::min(cap, mtp_rows));
                     }
                 }
+                // Phase Q-UMA1 (4-Layer Safety Layer 3B): degrade uncaptured window width before launch when OS
+                // avail_phys < 2.0 GiB on UMA (or VRAM headroom is tight), preventing virtual-memory exhaustion.
+                if (is_uma_igpu) {
+                    const int T_before_fit = T + chain_n;
+                    while (T + chain_n > 1 && !ver.window_fits(T + chain_n)) {
+                        if (chain_n > 0) --chain_n;
+                        else --T;
+                    }
+                    if (T + chain_n < T_before_fit) {
+                        static bool s_logged_uma_deg_srv = false;
+                        if (!s_logged_uma_deg_srv) {
+                            s_logged_uma_deg_srv = true;
+                            std::fprintf(stderr,
+                                         "architec serve: uma_safety_guard: degraded new graph capture window %d -> %d "
+                                         "(avail_phys < 2.00 GiB)\n",
+                                         T_before_fit, T + chain_n);
+                        }
+                    }
+                }
                 const int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
@@ -2472,11 +2521,14 @@ inline int handle_gen_request(BindT& b) {
                 const Clock::time_point tw0 = Clock::now();
                 dt_pre += std::chrono::duration<double, std::milli>(tw0 - round0).count();
                 ctx_sync(window.data(), T);
+                const double wait_before_srv = ver.ms_wait;
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     std::fputs(archi_own::serve_proto::format_err(
                                    drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str()).c_str(), stdout);
                     return 1;
                 }
+                const double wait_delta_srv = std::max(0.0, ver.ms_wait - wait_before_srv);
+                const double ver_elapsed_srv = std::max(0.1, std::chrono::duration<double, std::milli>(Clock::now() - tw0).count());
                 // Diagnostics (as in generate): ARCHI_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
                 if (first_window) {
@@ -2499,7 +2551,8 @@ inline int handle_gen_request(BindT& b) {
                     policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // this round's drafts, before the next are made
                     if (evict_adaptive_on && T_mtp > 1)
                         evict_ctl.observe_round(dprob.data(), T_mtp, std::min(a, T_mtp - 1),
-                                                archi_own::mtp_adaptive_q4::last_verify_unique_experts(), (int) K);
+                                                archi_own::mtp_adaptive_q4::last_verify_unique_experts(), (int) K,
+                                                all_res_srv ? -1.0 : (wait_delta_srv / ver_elapsed_srv));
                     if (adaptive_on && T_mtp > 1) adaptive_ctl.observe(T_mtp - 1, std::min(a, T_mtp - 1));
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
                 }

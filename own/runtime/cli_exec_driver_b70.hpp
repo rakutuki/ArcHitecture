@@ -40,6 +40,7 @@
 #include "runtime/conv_checkpoint_b70.hpp"
 #include "runtime/serve_loop_b70.hpp"
 #include "runtime/serve_protocol_b70.hpp"
+#include "../q4/runtime/mtp_adaptive_q4.hpp"
 
 namespace archi_own::cli_exec_driver_b70 {
 
@@ -665,12 +666,32 @@ inline int run_cli_exec(B& b) {
         typename O::DraftPolicyT policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         // the window rule, as the chain drafts: another draft after n when the rule would keep it (--spec-window)
         const bool minp_rule = o.spec_window == "min-p";
+        const bool all_res_cli = !host_res.empty() &&
+                                 std::all_of(host_res.begin(), host_res.end(), [](int32_t s) { return s >= 0; });
+        const bool evict_adaptive_on = archi_own::mtp_adaptive_q4::resolve_mtp_adaptive_window_active_v2(
+            o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"),
+            /*is_uma_igpu=*/false, all_res_cli, use_mtp, minp_rule);
+        const auto evict_prof = archi_own::mtp_adaptive_q4::resolve_evict_window_profile(
+            o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), /*is_uma_igpu=*/false, all_res_cli);
+        archi_own::mtp_adaptive_q4::EvictWindowConfig evict_cfg =
+            archi_own::mtp_adaptive_q4::resolve_evict_window_config_v2(
+                o.mtp_adaptive_window, archi::env::get("ARCHI_MTP_ADAPTIVE_WINDOW"), /*is_uma_igpu=*/false, all_res_cli);
+        archi_own::mtp_adaptive_q4::apply_evict_tau_env(archi::env::get("ARCHI_MTP_EVICT_TAU"), evict_cfg);
+        archi_own::mtp_adaptive_q4::EvictAdaptiveWindowController evict_ctl(evict_cfg);
+        if (use_mtp) {
+            std::fprintf(stderr, "architec generate: mtp_adaptive_window: active=%d all_res=%d profile=%s\n",
+                         evict_adaptive_on ? 1 : 0, all_res_cli ? 1 : 0,
+                         archi_own::mtp_adaptive_q4::evict_window_profile_name(evict_prof));
+        }
+        int n_drafts_made = 0;
         policy.set_scale_all(minp_rule);
         const typename O::MtpMore draft_more = [&](int n, const float* pr) {
-            return minp_rule ? pr[n - 1] >= (float) o.spec_min_p : policy.mtp_extend(pr, n, S_mtp);
+            if (minp_rule) return pr[n - 1] >= (float) o.spec_min_p;
+            const bool policy_ok = policy.mtp_extend(pr, n, S_mtp);
+            return evict_adaptive_on ? (policy_ok && evict_ctl.should_extend_draft(n, pr, S_mtp - 1)) : policy_ok;
         };
         if (use_mtp && !first_window &&
-            !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), draft_more)) {
+            !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), draft_more, &n_drafts_made)) {
             std::fprintf(stderr, "architec generate: %s\n", err.c_str());
             return 1;
         }
@@ -745,7 +766,11 @@ inline int run_cli_exec(B& b) {
             const Clock::time_point t0 = Clock::now();
             O::progress_at("spec loop: choosing the window", (int64_t) produced.size());
             int T = S_mtp;
-            if (use_mtp && !minp_rule) T = policy.mtp_window(dprob.data(), S_mtp);
+            if (use_mtp && !minp_rule) {
+                const int pol_t = policy.mtp_window(dprob.data(), S_mtp);
+                T = evict_adaptive_on ? std::min(pol_t, evict_ctl.select_verify_window(n_drafts_made, dprob.data(), S_mtp))
+                                      : pol_t;
+            }
             else if (use_mtp && o.spec_min_p > 0.0) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
@@ -812,10 +837,13 @@ inline int run_cli_exec(B& b) {
             // (ARCHI_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
             if (O::call_adapt_nowait()) apply_pending(false);
             else if (pending.empty() || ++pending_age >= O::call_adapt_lag()) apply_pending(true);
+            const double wait_before_cli = ver.ms_wait;
             if (!ver.run(T, window.data(), p, O::call_drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "architec generate: %s\n", err.c_str());
                 return 1;
             }
+            const double wait_delta_cli = std::max(0.0, ver.ms_wait - wait_before_cli);
+            const double run_elapsed_cli = std::max(0.1, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
             if (drive.d.failed) {
                 std::fprintf(stderr, "architec generate: the expert pool failed at layer %lld expert %lld: %s\n",
                              (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
@@ -845,7 +873,12 @@ inline int run_cli_exec(B& b) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
-            if (!from_sfx && !first_window) policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // before the next drafts
+            if (!from_sfx && !first_window) {
+                policy.observe_mtp_drafts(dprob.data(), T_mtp, a);   // before the next drafts
+                if (evict_adaptive_on && T_mtp > 1)
+                    evict_ctl.observe_round(dprob.data(), T_mtp, std::min(a, T_mtp - 1), 0, (int) K,
+                                            all_res_cli ? -1.0 : (wait_delta_cli / run_elapsed_cli));
+            }
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
@@ -910,7 +943,7 @@ inline int run_cli_exec(B& b) {
                 break;
             }
             const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new ||
-                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more);
+                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), draft_more, &n_drafts_made);
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
