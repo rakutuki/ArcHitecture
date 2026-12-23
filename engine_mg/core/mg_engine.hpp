@@ -308,7 +308,7 @@ public:
     size_t host_mapped_bytes() const noexcept { return model_.mapped_bytes(); }
     uint32_t prefill_chunk() const noexcept { return cfg_.prefill_chunk; }
     /// Recommended initial M=16/M=8 verify ratio for 4-Gear hysteresis (B70 dGPU: 1.135, 258V UMA: 1.21).
-    double recommended_verify_ratio() const noexcept { return uma_mode_ ? 1.21 : 1.135; }
+    double recommended_verify_ratio() const noexcept { return uma_mode_ ? 1.26 : 1.135; }
     uint64_t weight_vram_bytes() const noexcept { return weight_vram_bytes_; }
     bool eviction_guard_armed() const noexcept { return guard_ != nullptr; }
     bool is_vision_loaded() const noexcept { return vision_.is_loaded(); }

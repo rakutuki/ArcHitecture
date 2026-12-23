@@ -359,6 +359,36 @@ struct MgDec {
     }
 };
 
+/// Exact Q8_1-matched IQ1_S (enum=19) decoder: computes grid {-1,0,+1} via XMX and +-0.125 delta via MIN
+/// (`xul = ds[1]`) so T=1 MMVQ and M>=2 XMX agree to ~1e-7 (eliminating 2.2e-4 half-rounding drift).
+template <>
+struct MgDec<19> {
+    static constexpr int QK = 256;
+    static constexpr int BSZ = static_cast<int>(sizeof(own::iq_ggml::block_iq1_s));
+    static constexpr bool HALF = false;
+    static constexpr bool MIN = true;
+    static constexpr bool HALF_MIN = false;
+
+    static MgSub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+        const auto* b = reinterpret_cast<const own::iq_ggml::block_iq1_s*>(row) + (sb / 8);
+        const int ib = sb % 8;
+        const int qh = b->qh[ib];
+        MgSub r;
+        for (int k = 0; k < 8; k += 2) {
+            const int l = k / 2;
+            const uint32_t g = own::iq_ggml::iq1s_grid_gpu[b->qs[4 * ib + l] | (((qh >> (3 * l)) & 0x07) << 8)];
+            r.v[k]     = ((((g & 0x0F0F0F0Fu) | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+            r.v[k + 1] = (((((g >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+        }
+        const float dl = static_cast<float>(b->d) * static_cast<float>(2 * ((qh >> 12) & 0x07) + 1);
+        r.s0 = r.s1 = dl;
+        // Kernel subtracts `wml * xul`, so +0.125*dl adds -0.125*dl*xul (bit 15 set) and vice versa.
+        const float m = (qh & 0x8000) ? (0.125f * dl) : (-0.125f * dl);
+        r.m0 = r.m1 = m;
+        return r;
+    }
+};
+
 /// Single-pass Q2_K (enum=10) decoder: decodes 32 values with independent per-16 scales (s0, s1)
 /// AND per-16 min terms (m0, m1), so Q2_K shares the exact same non-duplicated SoA activation buffer
 /// `d_x_q8_qs_ / d_x_q8_ds_` as every other quantization type!
@@ -548,7 +578,7 @@ struct MgIqVnniXmxKernel {
                 }
             }
 
-            // 3. On-the-fly weight decode [WN, NB] into VNNI SLM tile
+            // 3. On-the-fly weight decode [WN, NB] into VNNI SLM tile (contiguous b within same row -> coalesced global loads!)
             for (int v = lid; v < WN * NB; v += WG) {
                 const int nn = v / NB;
                 const int b = v % NB;

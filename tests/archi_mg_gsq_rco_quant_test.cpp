@@ -374,6 +374,24 @@ int main() {
             const double rel = rel_l2_err(y_gpu.data(), y_ref.data(), N, ma);
             MG6_CHECK(rel < 0.025, (std::string("T=1 GEMV parity ") + tname + " rel=" + std::to_string(rel)).c_str());
 
+            // Also save T=1 output for strict T=1 vs T=8 row-0 comparison
+            const std::vector<float> y_t1_saved = y_gpu;
+            {
+                std::vector<float> y_m8(static_cast<size_t>(8u) * N, 0.0f);
+                const uint32_t act8 = 8u;
+                q.memcpy(d_active_m, &act8, sizeof(uint32_t));
+                archi_mg::kernels::launch_mg_quantize_q81_soa(q, d_x, d_qs, d_ds, 8u, K, d_active_m);
+                archi_mg::kernels::launch_mg_quantize_q81_batch(q, d_x, d_xq81, 8u, K, d_active_m);
+                archi_mg::kernels::launch_mg_quantize_ggml_q81(q, d_x, d_gq81, 8u, K, d_active_m);
+                archi_mg::kernels::launch_mg_linear(q, d_w, gtype, d_x, d_y, 8u, N, K,
+                                                    nullptr, 0u, false, d_xq81, nullptr, nullptr, d_active_m, d_qs, d_ds, d_gq81);
+                q.memcpy(y_m8.data(), d_y, y_m8.size() * sizeof(float)).wait();
+                double ma18 = 0.0;
+                const double rel18 = rel_l2_err(y_t1_saved.data(), y_m8.data(), N, ma18);
+                std::printf("  [t1_vs_m8] %-8s rel_cpu=%.5f rel_1v8=%.6e max_abs_1v8=%.6e\n", tname, rel, rel18, ma18);
+                MG6_CHECK(rel18 < 1e-3, (std::string("T=1 vs M=8 consistency ") + tname + " rel18=" + std::to_string(rel18)).c_str());
+            }
+
             // Accumulate mode (Y starts at 1.5 -> expect 1.5 + y_ref)
             std::vector<float> y_init(N, 1.5f), y_acc(N, 0.0f);
             q.memcpy(d_y, y_init.data(), N * sizeof(float)).wait();

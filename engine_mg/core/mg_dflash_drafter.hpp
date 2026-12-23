@@ -204,6 +204,7 @@ public:
             const bool has_i8_xmx = kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q.get_device());
             const size_t q81_toks = has_i8_xmx ? 16u : static_cast<size_t>(C);
             d_q81_     = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>(q81_toks * ((max_k_dim + 31u) / 32u), q);
+            d_ggml_q81_= sycl::malloc_device<own::iq_ggml::block_q8_1>(static_cast<size_t>(kMgDFlashMaxDraftK) * ((D + 31u) / 32u), q);
             d_q8_qs_   = sycl::malloc_device<int8_t>(static_cast<size_t>(C) * max_k_dim, q);
             d_q8_ds_   = sycl::malloc_device<sycl::half2>(static_cast<size_t>(C) * ((max_k_dim + 31u) / 32u), q);
             d_x_bf16_  = sycl::malloc_device<uint16_t>(B * D, q);
@@ -222,7 +223,7 @@ public:
                 !d_q_ || !d_k_ || !d_v_ || !d_attn_o_ || !d_proj_ || !d_ffn_g_ || !d_ffn_u_ || !d_ffn_h_ ||
                 !d_logits_ || !d_sel_gate_ || !d_cand_ids_ || !d_cand_un_ || !d_draft_id_ || !d_sel_sc_ ||
                 !d_topk_part_ids_ || !d_topk_part_vals_ ||
-                !d_q81_ || !d_q8_qs_ || !d_q8_ds_ ||
+                !d_q81_ || !d_ggml_q81_ || !d_q8_qs_ || !d_q8_ds_ ||
                 !d_x_bf16_ || !d_pos0_ || !d_ctx_len_ || !d_anchor_ || !d_temp_ || !d_seed_ ||
                 !h_pin_emb_ || !h_pin_draft_ || !h_pin_cids_ || !h_pin_csc_) {
                 err = "dflash OOM allocating workspace";
@@ -300,6 +301,7 @@ public:
             sfree(d_topk_part_ids_);
             sfree(d_topk_part_vals_);
             sfree(d_q81_);
+            sfree(d_ggml_q81_);
             sfree(d_q8_qs_);
             sfree(d_q8_ds_);
             mask_emb_cached_ = false;
@@ -597,20 +599,23 @@ public:
 
             // 4. Shared Target lm_head on draft positions 1..k_draft
             const kernels::detail_mg_q::MgQ81Block* q81_lm = nullptr;
+            const own::iq_ggml::block_q8_1* gq81_lm = nullptr;
             const int8_t* qs_lm = nullptr;
             const sycl::half2* ds_lm = nullptr;
-            if ((D % 256u) == 0u && target_lm_head_gtype == kMgGgmlQ4_K) {
-                if (use_soa_dr && k_draft >= 2u) {
-                    kernels::launch_mg_quantize_q81_soa(*q_, d_norm_, d_q8_qs_, d_q8_ds_, k_draft, D);
-                    qs_lm = d_q8_qs_; ds_lm = d_q8_ds_;
-                } else {
-                    kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_q81_, k_draft, D);
-                    q81_lm = d_q81_;
-                }
+            if (use_soa_dr && k_draft >= 2u && (D % 32u) == 0u &&
+                kernels::mg_gtype_has_zero_scratch_xmx(target_lm_head_gtype, D)) {
+                kernels::launch_mg_quantize_q81_soa(*q_, d_norm_, d_q8_qs_, d_q8_ds_, k_draft, D);
+                qs_lm = d_q8_qs_; ds_lm = d_q8_ds_;
+            } else if ((D % 256u) == 0u && target_lm_head_gtype == kMgGgmlQ4_K) {
+                kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_q81_, k_draft, D);
+                q81_lm = d_q81_;
+            } else if ((D % 32u) == 0u && kernels::mg_gtype_uses_ggml_q81(target_lm_head_gtype) && d_ggml_q81_ != nullptr) {
+                kernels::launch_mg_quantize_ggml_q81(*q_, d_norm_, d_ggml_q81_, k_draft, D);
+                gq81_lm = d_ggml_q81_;
             }
             kernels::launch_mg_linear(*q_, target_lm_head_ptr, target_lm_head_gtype,
                                       d_norm_, d_logits_, k_draft, df.vocab_size, D,
-                                      nullptr, 0u, false, q81_lm, nullptr, nullptr, nullptr, qs_lm, ds_lm);
+                                      nullptr, 0u, false, q81_lm, nullptr, nullptr, nullptr, qs_lm, ds_lm, gq81_lm);
 
             if (df.logit_scale != 0.0f || (df.final_logit_softcap > 0.0f && !df.softcap_post_selector)) {
                 const float ls = (df.logit_scale != 0.0f) ? df.logit_scale : 1.0f;
@@ -748,6 +753,7 @@ private:
     int32_t* d_topk_part_ids_ = nullptr;
     float* d_topk_part_vals_ = nullptr;
     kernels::detail_mg_q::MgQ81Block* d_q81_ = nullptr;
+    own::iq_ggml::block_q8_1* d_ggml_q81_ = nullptr;
     int8_t* d_q8_qs_ = nullptr;
     sycl::half2* d_q8_ds_ = nullptr;
     bool mask_emb_cached_ = false;
