@@ -1,0 +1,44 @@
+{
+  "_comment_origin": "Origin: own (ArcHitecture). Template config (v1.18.0) for Core Ultra 7 258V / 32 GB UMA (24 GB shared GPU cap) ArcHitecture-S (Qwen4-35B-A3B UD-IQ4_XS, zero manual env vars: automatic DXGI 24 GB detection, automatic ARCHI_HC_Q8 +0.62 GiB savings, all-resident exec_res_ single graph, and 4-layer UMA RAM safety guards). All paths are relative to the repository root.",
+  "exe": "bin/architec-q4.exe",
+  "cwd": ".",
+  "tokenizer": "data/packs/qwen4_35b_a3b_ud_iq4_xs/tokenizer",
+  "model_name": "architec-qwen4-35b-a3b-small",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "keepwarm": 25,
+  "prevent_sleep": false,
+  "default_max_tokens": 4096,
+  "reasoning_budget_tokens": 0,
+  "ready_timeout_s": 600,
+  "log": "data/logs/architec-258v-s.log",
+  "args": [
+    "--pack",
+    "data/packs/qwen4_35b_a3b_ud_iq4_xs",
+    "--expert-cache",
+    "auto",
+    "--mtp",
+    "auto",
+    "--mtp-adaptive-window",
+    "auto",
+    "--spec",
+    "4",
+    "--max-context",
+    "65536",
+    "--kv",
+    "int8"
+  ],
+  "env": {},
+  "lang_guard": {
+    "enabled": false,
+    "mode": "off"
+  },
+  "control_vector": {
+    "enabled": false,
+    "path": "",
+    "mode": "project",
+    "dir": "per-layer",
+    "layers": [4, 36],
+    "default_scale": 1.0
+  }
+}

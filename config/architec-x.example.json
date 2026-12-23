@@ -1,0 +1,57 @@
+{
+  "_comment_origin": "Origin: own (ArcHitecture). Template config (v1.18.0 / architec-ds4-1.16.3) for ArcHitecture-X (DeepSeek-V4.1 748B UD-IQ1_S + MXFP8 Dual-NVMe, Phase XT-9 Zero-Scratch XMX Prefill + FP32 SG16 Verify + 4-Gear + EvictionGuard + OpenAI developer role). All paths are relative to the repository root.",
+  "exe": "bin/architec-ds4.exe",
+  "cwd": ".",
+  "protocol": "deepseek41",
+  "tokenizer": "data/packs/ds41_748b_p320/tokenizer",
+  "model_name": "architec-x-deepseek41",
+  "host": "127.0.0.1",
+  "port": 8080,
+  "keepwarm": 0,
+  "prevent_sleep": false,
+  "default_max_tokens": 4096,
+  "reasoning_budget_tokens": 0,
+  "ready_timeout_s": 900,
+  "log": "data/logs/architec-x.log",
+  "args": [
+    "--pack-dir",
+    "data/packs/ds41_748b_p320",
+    "--mirror-experts",
+    "data/mirror/ds41_748b_p320/experts.bin",
+    "--engram-gguf",
+    "data/models/deepseek-v4.1/engram-table.gguf",
+    "--dspark-gguf",
+    "data/models/deepseek-v4.1/dspark-drafter.gguf",
+    "--dspark-tree-gear-policy",
+    "dynamic",
+    "--max-ctx",
+    "262144",
+    "--l2-gb",
+    "12.0",
+    "--vram-reserve-gb",
+    "1.2"
+  ],
+  "env": {
+    "ZES_ENABLE_SYSMAN": "1"
+  },
+  "lang_guard": {
+    "enabled": false,
+    "mode": "off"
+  },
+  "control_vector": {
+    "enabled": false,
+    "path": "",
+    "mode": "project",
+    "dir": "per-layer",
+    "layers": [8, 33],
+    "default_scale": 1.0
+  },
+  "vision": {
+    "exe": "bin/architec-ds4-vision.exe",
+    "mmproj": "data/models/deepseek-v4.1/mmproj-DeepSeek-V4.1-Q8_0.gguf",
+    "gpu": false,
+    "max_tokens": 1024,
+    "threads": 8,
+    "cache_max": 64
+  }
+}

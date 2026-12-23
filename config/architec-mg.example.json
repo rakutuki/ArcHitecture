@@ -1,0 +1,32 @@
+{
+  "_comment_origin": "Origin: own (ArcHitecture). Template config (v1.18.0 / architec-mg-1.16.4) for Desktop B70 ArcHitecture-MG (Muse Glimmer 1.5 30B Dense UD-Q4_K_XL + ViT-G/14 BF16 Vision + 6656d Dual-Mode CVec + DFlash-2 4-Gear + VNNI INT8 XMX). All paths are relative to the repository root.",
+  "model_name": "architec-mg-30b",
+  "protocol": "muse_glimmer",
+  "exe": "bin/architec-mg.exe",
+  "cwd": ".",
+  "model": "data/models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+  "mmproj": "data/models/muse-glimmer-1.5/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+  "dflash": "data/models/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+  "draft_gear": "auto",
+  "cvec_dir": "data/models/muse-glimmer-1.5",
+  "cvec_files": {
+    "strict_guard": "data/models/muse-glimmer-1.5/mg_strict_guard_additive_rms.gguf",
+    "creative": "data/models/muse-glimmer-1.5/mg_creative_project_orth_be.gguf"
+  },
+  "mg_profile": "standard",
+  "default_reasoning_effort": "medium",
+  "default_temperature": 1.0,
+  "default_top_p": 0.95,
+  "default_top_k": 64,
+  "max_context": 32768,
+  "prefill_chunk": 1024,
+  "image_max_tokens": 4096,
+  "default_max_tokens": 4096,
+  "keepwarm": 25.0,
+  "port": 8080,
+  "host": "127.0.0.1",
+  "lang_guard": {
+    "enabled": false,
+    "mode": "off"
+  }
+}

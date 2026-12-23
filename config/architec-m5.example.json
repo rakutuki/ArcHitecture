@@ -1,5 +1,5 @@
 {
-  "_comment_origin": "Origin: own (ArcHitecture). Template config for ArcHitecture-M5 (Mistral 5 Nano Preview MXFP4, text-only). All paths are relative to the repository root.",
+  "_comment_origin": "Origin: own (ArcHitecture). Template config (v1.18.0 / architec-m5-1.17.0) for ArcHitecture-M5 (Mistral 5 Nano Preview 95B-A7B MXFP4, text-only, Phase M5-XT 4-Gear + EvictionGuard). All paths are relative to the repository root.",
   "_comment_license": "Model weights (downloaded separately): Mistral 5 Ecosystem Open-Weight License (commercial use permitted; separate license required if annual revenue > $1B or offering MaaS).",
   "exe": "bin/architec-m5.exe",
   "cwd": ".",
@@ -28,6 +28,9 @@
     "1250",
     "--prefill-chunk",
     "512",
+    "--m5-gear-policy",
+    "dynamic",
+    "--eviction-guard",
     "--max-think-frac",
     "0.75",
     "--expert-profile",

@@ -1030,8 +1030,15 @@ def test_package_requires_ds4_quant_pure_cpu_tool():
     assert "architec-mg.exe" in pr.REQUIRED_BINARIES
     assert "architec-mg.exe" in pr.PE_CHECKED
     assert "assets/m5-expert-profile-factory.json" in pr.BUNDLE_FILES
-    assert "config/architec-m5.example.json" in pr.BUNDLE_FILES
-    assert "config/prod-architec-mg-v1150.json" in pr.BUNDLE_FILES
+    for ex_cfg in (
+        "config/architec.example.json",
+        "config/architec-x.example.json",
+        "config/architec-m5.example.json",
+        "config/architec-mg.example.json",
+        "config/architec-258v-s-24gb.example.json",
+        "config/architec-258v-mg-iq3xxs.example.json",
+    ):
+        assert ex_cfg in pr.BUNDLE_FILES
     for mg_tool in ("tools/calibrate_mg_cvec.py", "tools/import_mg_cvec_recipe.py", "tools/inspect_mg_gguf.py"):
         assert mg_tool in pr.BUNDLE_FILES
     m5_cfg = pm.make_config(str(Path(__file__).resolve().parent.parent), True, "m5-nano")

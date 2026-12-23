@@ -1,16 +1,17 @@
 {
-  "_comment_origin": "Origin: own (ArcHitecture). Side-by-side production config for ArcHitecture-MG (Muse Glimmer 1.5 30B Dense + ViT-G/14 BF16 Vision + 6656d Dual-Mode CVec + DFlash-2 M=8/M=16 4-Gear + VNNI INT8 XMX).",
+  "_comment_origin": "Origin: own (ArcHitecture). Legacy compatibility alias (v1.18.0 / architec-mg-1.16.4); superseded by config/architec-mg.example.json and config/architec-258v-mg-iq3xxs.example.json. All paths are relative to the repository root.",
   "model_name": "architec-mg-30b",
   "protocol": "muse_glimmer",
-  "exe": "engine-v1150-mg\\architec-mg.exe",
-  "model": "X:\\models\\muse-glimmer-1.5\\Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
-  "mmproj": "X:\\models\\muse-glimmer-1.5\\mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
-  "dflash": "X:\\models\\muse-glimmer-1.5\\dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+  "exe": "bin/architec-mg.exe",
+  "cwd": ".",
+  "model": "data/models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+  "mmproj": "data/models/muse-glimmer-1.5/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+  "dflash": "data/models/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
   "draft_gear": "auto",
-  "cvec_dir": "X:\\models\\muse-glimmer-1.5",
+  "cvec_dir": "data/models/muse-glimmer-1.5",
   "cvec_files": {
-    "strict_guard": "X:\\models\\muse-glimmer-1.5\\mg_strict_guard_additive_rms.gguf",
-    "creative": "X:\\models\\muse-glimmer-1.5\\mg_creative_project_orth_be.gguf"
+    "strict_guard": "data/models/muse-glimmer-1.5/mg_strict_guard_additive_rms.gguf",
+    "creative": "data/models/muse-glimmer-1.5/mg_creative_project_orth_be.gguf"
   },
   "mg_profile": "standard",
   "default_reasoning_effort": "medium",
@@ -27,6 +28,5 @@
   "lang_guard": {
     "enabled": false,
     "mode": "off"
-  },
-  "notes": "ArcHitecture-MG (Meta Muse Glimmer 1.5 30B Dense + ViT-G/14 BF16 Vision) side-by-side config. Zero C: weight copies; reads directly from X:\\models\\muse-glimmer-1.5\\."
+  }
 }

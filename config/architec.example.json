@@ -1,5 +1,5 @@
 {
-  "_comment_origin": "Origin: own (ArcHitecture). Template: download_model.bat generates config/architec.json from this shape. All paths are relative to the repository root.",
+  "_comment_origin": "Origin: own (ArcHitecture). Template (v1.18.0): download_model.bat generates config/architec.json from this shape (ArcHitecture-H/N 397B on Desktop B70). All paths are relative to the repository root.",
   "_comment_args": "args are engine CLI flags written by tools/prepare_model.py (model pack, expert profile, speculation, KV type). Leave empty only for the mock engine.",
   "exe": "build/architec.exe",
   "cwd": ".",
@@ -30,6 +30,8 @@
     "auto",
     "--spec",
     "4",
+    "--mtp-adaptive-window",
+    "auto",
     "--max-context",
     "262144",
     "--kv",
