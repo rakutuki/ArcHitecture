@@ -748,13 +748,16 @@ inline EnvironmentStatus detect_environment(
             fs::path cand = resolve_rel_path(base, cfg->mg_model_gguf);
             if (fs::is_regular_file(cand, ec)) gguf = cand.lexically_normal();
         }
+        const double env_phys_gib =
+            st.ram.total_phys > 0 ? (static_cast<double>(st.ram.total_phys) / static_cast<double>(kGiB)) : 0.0;
+        const bool uma_compact_mg = prefer_uma_compact_mg(st.is_igpu_uma, env_phys_gib);
         if (gguf.empty() && !cfg->pack_dir.empty()) {
             fs::path pk = resolve_rel_path(base, cfg->pack_dir);
-            gguf = find_mg_gguf_in_dir(pk);
+            gguf = find_mg_gguf_in_dir(pk, uma_compact_mg);
         }
         if (gguf.empty()) {
             const fs::path def_mg = resolve_mg_default_model_dir();
-            if (!def_mg.empty()) gguf = find_mg_gguf_in_dir(def_mg);
+            if (!def_mg.empty()) gguf = find_mg_gguf_in_dir(def_mg, uma_compact_mg);
         }
         if (!gguf.empty()) {
             st.has_model_pack = true;
@@ -1320,6 +1323,20 @@ inline HardwareSnapshot collect_hardware_snapshot(const LauncherConfig* cfg, con
     return hw;
 }
 
+/// Phase Q-GUI3: Format human-readable Shared GPU Memory Cap label for iGPU UMA environments.
+inline std::string format_gpu_shared_cap_label(const GpuHardwareInfo& gpu) {
+    if (!gpu.is_igpu_uma || gpu.shared_sys_mem_gib <= 0.1) return {};
+    char buf[128];
+    if (gpu.shared_sys_mem_gib >= 22.0) {
+        std::snprintf(buf, sizeof(buf), "Shared GPU Cap: %.1f GiB (All-Resident Ready)", gpu.shared_sys_mem_gib);
+    } else if (gpu.shared_sys_mem_gib <= 16.5) {
+        std::snprintf(buf, sizeof(buf), "Shared GPU Cap: %.1f GiB (Default 50%%)", gpu.shared_sys_mem_gib);
+    } else {
+        std::snprintf(buf, sizeof(buf), "Shared GPU Cap: %.1f GiB", gpu.shared_sys_mem_gib);
+    }
+    return buf;
+}
+
 /// Pure, unit-testable hardware scale diagnosis & over-spec warning evaluator.
 inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
                                                      const LauncherConfig& cfg,
@@ -1364,6 +1381,7 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
     const bool is_x = (d.active_profile == FactoryProfileKind::X);
     const bool is_m5 = (d.active_profile == FactoryProfileKind::M5);
     const bool is_mg = (d.active_profile == FactoryProfileKind::MG);
+    const bool is_s = (d.active_profile == FactoryProfileKind::S);
     const bool is_h_or_n = (d.active_profile == FactoryProfileKind::H || d.active_profile == FactoryProfileKind::N);
     const bool is_l = (d.active_profile == FactoryProfileKind::L);
 
@@ -1413,6 +1431,29 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
         add_warn("iGPU UMA 環境 (" + hw.gpu.adapter_name + ") で大型 dGPU プロファイル " +
                      factory_profile_id(d.active_profile) + " が選択されています。推奨: プロファイル S (ArcHitecture-S)。",
                  true);
+    } else if (hw.gpu.is_igpu_uma && hw.gpu.shared_sys_mem_gib > 0.1 && hw.gpu.shared_sys_mem_gib < 22.0) {
+        // Phase Q-GUI3: Non-blocking advisory when UMA Shared GPU Cap is below 22.0 GiB (default 50% / 18 GB).
+        if (is_s) {
+            char buf[384];
+            std::snprintf(buf, sizeof(buf),
+                          "共有 GPU メモリ上限が %.1f GiB (< 22.0 GiB) のため部分常駐で動作します。"
+                          "Intel グラフィックスセンターで共有 GPU メモリを 24 GB に拡張すると全常駐高速モード (exec_res_) が自動有効になります。",
+                          hw.gpu.shared_sys_mem_gib);
+            add_warn(buf, false);
+        } else if (is_mg) {
+            const std::string mg_low = to_lower_ascii(cfg.mg_model_gguf);
+            const bool compact_selected =
+                (mg_low.find("iq3_xxs") != std::string::npos || mg_low.find("iq3-xxs") != std::string::npos ||
+                 mg_low.find("iq2_s") != std::string::npos || mg_low.find("iq2-s") != std::string::npos);
+            if (!compact_selected) {
+                char buf[416];
+                std::snprintf(buf, sizeof(buf),
+                              "iGPU UMA 環境で共有 GPU メモリ上限 %.1f GiB (< 22.0 GiB) のまま大容量 MG モデルが選択されています。"
+                              "軽量高精度な GSQ-RCO-IQ3_XXS (9.24 GiB) の利用、または Intel グラフィックスセンターでの共有 GPU メモリ 24 GB 拡張を推奨します。",
+                              hw.gpu.shared_sys_mem_gib);
+                add_warn(buf, false);
+            }
+        }
     } else if (has_vram_val) {
         if (is_x && vram < 24.0) {
             char buf[256];
@@ -1486,9 +1527,17 @@ inline HardwareDiagnosis evaluate_hardware_diagnosis(const HardwareSnapshot& hw,
     // Summary & Banner text
     char sbuf[512];
     if (hw.gpu.is_igpu_uma) {
-        std::snprintf(sbuf, sizeof(sbuf), "CPU: %s | GPU: %s (iGPU UMA) | RAM: %.1f GiB (コミット %.1f GiB) | 推奨: %s",
-                      hw.cpu_isa.c_str(), hw.gpu.adapter_name.empty() ? "Unknown" : hw.gpu.adapter_name.c_str(),
-                      phys, commit, factory_profile_id(d.recommended_profile).c_str());
+        const std::string cap_lbl = format_gpu_shared_cap_label(hw.gpu);
+        if (!cap_lbl.empty()) {
+            std::snprintf(sbuf, sizeof(sbuf),
+                          "CPU: %s | GPU: %s (iGPU UMA, %s) | RAM: %.1f GiB (コミット %.1f GiB) | 推奨: %s",
+                          hw.cpu_isa.c_str(), hw.gpu.adapter_name.empty() ? "Unknown" : hw.gpu.adapter_name.c_str(),
+                          cap_lbl.c_str(), phys, commit, factory_profile_id(d.recommended_profile).c_str());
+        } else {
+            std::snprintf(sbuf, sizeof(sbuf), "CPU: %s | GPU: %s (iGPU UMA) | RAM: %.1f GiB (コミット %.1f GiB) | 推奨: %s",
+                          hw.cpu_isa.c_str(), hw.gpu.adapter_name.empty() ? "Unknown" : hw.gpu.adapter_name.c_str(),
+                          phys, commit, factory_profile_id(d.recommended_profile).c_str());
+        }
     } else if (has_vram_val) {
         std::snprintf(sbuf, sizeof(sbuf), "CPU: %s | GPU: %s (VRAM %.1f GiB) | RAM: %.1f GiB (コミット %.1f GiB) | 推奨: %s",
                       hw.cpu_isa.c_str(), hw.gpu.adapter_name.c_str(), vram, phys, commit,

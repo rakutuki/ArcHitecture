@@ -2622,6 +2622,84 @@ void test_rank2_dual_mode_cvec_inspect_helpers_and_progress() {
     fs::remove_all(tmp, ec);
 }
 
+static void test_qgui3_uma_mg_priority_and_shared_cap_diag() {
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path(ec) / L"archi_launcher_test_qgui3";
+    fs::remove_all(tmp, ec);
+    const fs::path mg_dir = tmp / L"muse-glimmer-1.5";
+    fs::create_directories(mg_dir, ec);
+
+    // Put both UD-Q4_K_XL and GSQ-RCO-IQ3_XXS in the same directory
+    const fs::path f_q4 = mg_dir / L"Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+    const fs::path f_iq3 = mg_dir / L"Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf";
+    const fs::path f_mm = mg_dir / L"mmproj-Muse-Glimmer-1.5-30B-BF16.gguf";
+    {
+        std::ofstream(f_q4) << "q4";
+        std::ofstream(f_iq3) << "iq3";
+        std::ofstream(f_mm) << "mm";
+    }
+
+    // 1. prefer_uma_compact_mg predicate
+    CHECK(prefer_uma_compact_mg(true, 31.5));
+    CHECK(prefer_uma_compact_mg(true, 36.0));
+    CHECK(!prefer_uma_compact_mg(true, 64.0));
+    CHECK(!prefer_uma_compact_mg(false, 31.5));
+
+    // 2. find_mg_gguf_in_dir priority: UMA <= 36 GiB prefers GSQ-RCO-IQ3_XXS; dGPU prefers UD-Q4_K_XL
+    CHECK(find_mg_gguf_in_dir(mg_dir, /*prefer_uma_compact=*/true).filename() == f_iq3.filename());
+    CHECK(find_mg_gguf_in_dir(mg_dir, /*prefer_uma_compact=*/false).filename() == f_q4.filename());
+
+    // 3. format_gpu_shared_cap_label
+    GpuHardwareInfo g24{};
+    g24.is_igpu_uma = true;
+    g24.detected_via_dxgi = true;
+    g24.adapter_name = "Intel(R) Arc(TM) 140V GPU (16GB)";
+    g24.shared_sys_mem_gib = 24.0;
+    const std::string l24 = format_gpu_shared_cap_label(g24);
+    CHECK(l24.find("24.0 GiB") != std::string::npos && l24.find("All-Resident Ready") != std::string::npos);
+
+    GpuHardwareInfo g15{};
+    g15 = g24;
+    g15.shared_sys_mem_gib = 15.8;
+    const std::string l15 = format_gpu_shared_cap_label(g15);
+    CHECK(l15.find("15.8 GiB") != std::string::npos && l15.find("Default 50%") != std::string::npos);
+
+    // 4. evaluate_hardware_diagnosis on 258V 24 GB vs 15.8 GB (non-blocking warning, never critical)
+    HardwareSnapshot hw{};
+    hw.cpu_isa = "avx2";
+    hw.ram.total_phys = 32ull * kGiB;
+    hw.ram.avail_phys = 22ull * kGiB;
+    hw.ram.total_page_file = 64ull * kGiB;
+    hw.gpu = g24;
+
+    LauncherConfig cfg_s{};
+    cfg_s.factory_profile = FactoryProfileKind::S;
+    cfg_s.max_context = 32768;
+    const auto d24_s = evaluate_hardware_diagnosis(hw, cfg_s, FactoryProfileKind::S);
+    CHECK(d24_s.severity == "ok");
+    CHECK(d24_s.summary_ja.find("All-Resident Ready") != std::string::npos);
+
+    hw.gpu = g15;
+    const auto d15_s = evaluate_hardware_diagnosis(hw, cfg_s, FactoryProfileKind::S);
+    CHECK(d15_s.severity == "warning");
+    CHECK(!d15_s.warnings.empty() && d15_s.warnings.front().find("24 GB") != std::string::npos);
+
+    LauncherConfig cfg_mg_q4{};
+    cfg_mg_q4.factory_profile = FactoryProfileKind::MG;
+    cfg_mg_q4.max_context = 32768;
+    cfg_mg_q4.mg_model_gguf = wide_to_utf8(f_q4.wstring());
+    const auto d15_mg_q4 = evaluate_hardware_diagnosis(hw, cfg_mg_q4, FactoryProfileKind::MG);
+    CHECK(d15_mg_q4.severity == "warning");
+    CHECK(!d15_mg_q4.warnings.empty() && d15_mg_q4.warnings.front().find("GSQ-RCO-IQ3_XXS") != std::string::npos);
+
+    LauncherConfig cfg_mg_iq3 = cfg_mg_q4;
+    cfg_mg_iq3.mg_model_gguf = wide_to_utf8(f_iq3.wstring());
+    const auto d15_mg_iq3 = evaluate_hardware_diagnosis(hw, cfg_mg_iq3, FactoryProfileKind::MG);
+    CHECK(d15_mg_iq3.severity == "ok");
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     test_json_roundtrip_and_unknown_preservation();
     test_cli_generation_and_quoting();
@@ -2648,6 +2726,7 @@ int main() {
     test_aq1a_top_nsigma_and_relax_default();
     test_wave9_selfcalib_cvec_metadata_and_argv();
     test_rank2_dual_mode_cvec_inspect_helpers_and_progress();
+    test_qgui3_uma_mg_priority_and_shared_cap_diag();
 #ifdef _WIN32
     test_win32_managed_process_and_job_cleanup();
 #endif

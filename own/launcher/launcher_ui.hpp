@@ -1643,7 +1643,12 @@ private:
             if (resolve_pack && !cfg_.pack_dir.empty()) {
                 std::vector<std::string> notes;
                 const fs::path mroot = resolve_models_root(prefs_, root_dir_);
-                if (sync_pack_companions(cfg_, root_dir_, &notes, mroot) && pack_changed) {
+                const double phys_gib =
+                    env_.ram.total_phys > 0 ? (static_cast<double>(env_.ram.total_phys) / static_cast<double>(kGiB)) : 0.0;
+                const bool uma_compact = prefer_uma_compact_mg(hw_snap_.gpu.is_igpu_uma || env_.is_igpu_uma, phys_gib);
+                if (sync_pack_companions(cfg_, root_dir_, &notes, mroot, M5DefaultAssetPaths{}, MgDefaultAssetPaths{},
+                                         uma_compact) &&
+                    pack_changed) {
                     for (const auto& n : notes) {
                         append_log_ui(L"[launcher] モデル連動同期: " + utf8_to_wide(n));
                     }
@@ -2121,6 +2126,10 @@ private:
             std::swprintf(gb, sizeof(gb) / sizeof(gb[0]), L"%.1f GiB 専用VRAM (%s)",
                           hw_snap_.gpu.dedicated_vram_gib, hw_snap_.gpu.is_igpu_uma ? L"iGPU UMA" : L"dGPU");
             detail += L"\r\nGPU (DXGI)  : " + utf8_to_wide(hw_snap_.gpu.adapter_name) + L" / " + gb;
+            const std::string cap_lbl = format_gpu_shared_cap_label(hw_snap_.gpu);
+            if (!cap_lbl.empty()) {
+                detail += L" / " + utf8_to_wide(cap_lbl);
+            }
         }
         if (hw_snap_.primary_drive.valid) {
             wchar_t db[160];
@@ -3167,7 +3176,11 @@ private:
         if (!browse_folder_dialog(L"単発モデルパックディレクトリを選択（dense.bin / experts.bin を含むフォルダ）", chosen)) return;
         cfg_.pack_dir = wide_to_utf8(chosen.wstring());
         std::vector<std::string> notes;
-        sync_pack_companions(cfg_, root_dir_, &notes, resolve_models_root(prefs_, root_dir_));
+        const double phys_gib =
+            env_.ram.total_phys > 0 ? (static_cast<double>(env_.ram.total_phys) / static_cast<double>(kGiB)) : 0.0;
+        const bool uma_compact = prefer_uma_compact_mg(hw_snap_.gpu.is_igpu_uma || env_.is_igpu_uma, phys_gib);
+        sync_pack_companions(cfg_, root_dir_, &notes, resolve_models_root(prefs_, root_dir_),
+                             M5DefaultAssetPaths{}, MgDefaultAssetPaths{}, uma_compact);
         for (const auto& n : notes) append_log_ui(L"[launcher] モデル連動同期: " + utf8_to_wide(n));
         repopulate_pack_combo();
         refresh_environment(false, true);
@@ -3185,7 +3198,11 @@ private:
         }
         sync_config_from_ui(false);
         std::vector<std::string> notes;
-        apply_factory_profile(fk, cfg_, root_dir_, resolve_models_root(prefs_, root_dir_), &notes);
+        const double phys_gib =
+            env_.ram.total_phys > 0 ? (static_cast<double>(env_.ram.total_phys) / static_cast<double>(kGiB)) : 0.0;
+        const bool uma_compact = prefer_uma_compact_mg(hw_snap_.gpu.is_igpu_uma || env_.is_igpu_uma, phys_gib);
+        apply_factory_profile(fk, cfg_, root_dir_, resolve_models_root(prefs_, root_dir_), &notes,
+                              Ds4DefaultAssetPaths{}, M5DefaultAssetPaths{}, MgDefaultAssetPaths{}, uma_compact);
         // Factory presets are read-only templates: detach from any personal/prod file path until explicitly saved.
         cfg_.config_path.clear();
         sync_ui_from_config();

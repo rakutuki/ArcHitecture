@@ -1983,8 +1983,17 @@ inline bool is_valid_m5_model_path(const fs::path& p) {
     return !find_m5_gguf_in_dir(p).empty();
 }
 
+/// Phase Q-GUI3: Decide whether compact UMA Muse Glimmer quantization (`GSQ-RCO-IQ3_XXS`, 9.24 GiB) should
+/// take priority over `UD-Q4_K_XL` (14.7 GiB). True on UMA iGPU hosts with <= 36 GiB physical RAM (e.g. 258V 32 GB).
+inline bool prefer_uma_compact_mg(bool is_igpu_uma, double phys_ram_gib) {
+    return is_igpu_uma && (phys_ram_gib <= 0.0 || phys_ram_gib <= 36.0);
+}
+
 // Find a Meta Muse Glimmer 1.5 30B (ArcHitecture-MG) main GGUF file in `dir`, excluding mmproj/dflash/cvec files.
-inline fs::path find_mg_gguf_in_dir(const fs::path& dir) {
+// Phase Q-GUI3:
+//   - When `prefer_uma_compact == true` (UMA <= 36 GiB): GSQ-RCO-IQ3_XXS > GSQ-RCO-IQ2_S/IQ3_S > UD-Q4_K_XL.
+//   - When `prefer_uma_compact == false` (dGPU >= 24 GiB): UD-Q4_K_XL > GSQ-RCO-IQ3_S/IQ3_XXS > first match.
+inline fs::path find_mg_gguf_in_dir(const fs::path& dir, bool prefer_uma_compact = false) {
     if (dir.empty()) return {};
     std::error_code ec;
     auto is_mg_main_gguf = [&](const fs::path& p) -> bool {
@@ -2010,11 +2019,24 @@ inline fs::path find_mg_gguf_in_dir(const fs::path& dir) {
     }
     if (matches.empty()) return {};
     std::sort(matches.begin(), matches.end());
-    for (const auto& m : matches) {
-        const std::string fn = to_lower_ascii(wide_to_utf8(m.filename().wstring()));
-        if (fn.find("ud-q4_k_xl") != std::string::npos || fn.find("ud_q4_k_xl") != std::string::npos) {
-            return m;
+    auto find_any = [&](std::initializer_list<const char*> keys) -> fs::path {
+        for (const auto& m : matches) {
+            const std::string fn = to_lower_ascii(wide_to_utf8(m.filename().wstring()));
+            for (const char* k : keys) {
+                if (fn.find(k) != std::string::npos) return m;
+            }
         }
+        return {};
+    };
+    if (prefer_uma_compact) {
+        if (auto hit = find_any({"gsq-rco-iq3_xxs", "gsq_rco_iq3_xxs", "iq3_xxs", "iq3-xxs"}); !hit.empty()) return hit;
+        if (auto hit = find_any({"gsq-rco-iq2_s", "gsq_rco_iq2_s", "iq2_s", "iq2-s",
+                                 "gsq-rco-iq3_s", "gsq_rco_iq3_s", "iq3_s", "iq3-s"}); !hit.empty()) return hit;
+        if (auto hit = find_any({"ud-q4_k_xl", "ud_q4_k_xl"}); !hit.empty()) return hit;
+    } else {
+        if (auto hit = find_any({"ud-q4_k_xl", "ud_q4_k_xl"}); !hit.empty()) return hit;
+        if (auto hit = find_any({"gsq-rco-iq3_s", "gsq_rco_iq3_s", "iq3_s", "iq3-s",
+                                 "gsq-rco-iq3_xxs", "gsq_rco_iq3_xxs", "iq3_xxs", "iq3-xxs"}); !hit.empty()) return hit;
     }
     return matches.front();
 }
@@ -3785,13 +3807,13 @@ inline std::vector<std::wstring> build_cvec_calibrate_argv(const CvecCalibParams
         fs::path mg_model_p = res_path(p.cfg.mg_model_gguf);
         if (mg_model_p.empty() || !fs::is_regular_file(mg_model_p, mg_ec)) {
             if (!pack_dir.empty()) {
-                fs::path found = find_mg_gguf_in_dir(pack_dir);
+                fs::path found = find_mg_gguf_in_dir(pack_dir, p.is_igpu_uma);
                 if (!found.empty()) mg_model_p = found;
             }
             if (mg_model_p.empty() || !fs::is_regular_file(mg_model_p, mg_ec)) {
                 fs::path def_dir = resolve_mg_default_model_dir();
                 if (!def_dir.empty()) {
-                    fs::path found = find_mg_gguf_in_dir(def_dir);
+                    fs::path found = find_mg_gguf_in_dir(def_dir, p.is_igpu_uma);
                     if (!found.empty()) mg_model_p = found;
                 }
             }
@@ -4312,7 +4334,8 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                                  std::vector<std::string>* notes_out = nullptr,
                                  const fs::path& models_root = {},
                                  const M5DefaultAssetPaths& m5_defs = M5DefaultAssetPaths{},
-                                 const MgDefaultAssetPaths& mg_defs = MgDefaultAssetPaths{}) {
+                                 const MgDefaultAssetPaths& mg_defs = MgDefaultAssetPaths{},
+                                 bool prefer_uma_compact = false) {
     if (cfg.pack_dir.empty()) {
         if (is_m5_config_hint(cfg)) {
             const fs::path def_m5 = resolve_m5_default_model_dir(m5_defs);
@@ -4761,7 +4784,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                     }
                 }
             }
-            fs::path mg_gguf = find_mg_gguf_in_dir(pdir);
+            fs::path mg_gguf = find_mg_gguf_in_dir(pdir, prefer_uma_compact);
             if (mg_gguf.empty()) {
                 const fs::path def_mg = resolve_mg_default_model_dir(mg_defs);
                 if (!def_mg.empty()) {
@@ -4771,7 +4794,7 @@ inline bool sync_pack_companions(LauncherConfig& cfg,
                         cfg.pack_dir = pdir_u8;
                         changed = true;
                     }
-                    mg_gguf = find_mg_gguf_in_dir(pdir);
+                    mg_gguf = find_mg_gguf_in_dir(pdir, prefer_uma_compact);
                 }
             }
             if (!mg_gguf.empty()) {
@@ -5360,7 +5383,8 @@ inline void apply_factory_profile(FactoryProfileKind kind,
                                   std::vector<std::string>* notes_out = nullptr,
                                   const Ds4DefaultAssetPaths& ds4_defs = Ds4DefaultAssetPaths{},
                                   const M5DefaultAssetPaths& m5_defs = M5DefaultAssetPaths{},
-                                  const MgDefaultAssetPaths& mg_defs = MgDefaultAssetPaths{}) {
+                                  const MgDefaultAssetPaths& mg_defs = MgDefaultAssetPaths{},
+                                  bool prefer_uma_compact = false) {
     cfg.factory_profile = kind;
     if (kind == FactoryProfileKind::Custom) return;
     cfg.cvec_scale = 1.0;
@@ -5538,11 +5562,14 @@ inline void apply_factory_profile(FactoryProfileKind kind,
             cfg.tokenizer_dir.clear();
             apply_mg_behavior_profile_defaults(cfg, MgBehaviorProfile::Standard);
             {
-                const fs::path gg = find_mg_gguf_in_dir(p);
+                const fs::path gg = find_mg_gguf_in_dir(p, prefer_uma_compact);
                 if (!gg.empty()) {
                     cfg.mg_model_gguf = wide_to_utf8(gg.wstring());
                 } else if (cfg.mg_model_gguf.empty()) {
-                    cfg.mg_model_gguf = wide_to_utf8((p / L"Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf").wstring());
+                    cfg.mg_model_gguf = wide_to_utf8(
+                        (p / (prefer_uma_compact ? L"Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"
+                                                 : L"Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"))
+                            .wstring());
                 }
                 const fs::path mm = find_mg_companion_gguf_in_dir(p, "mmproj");
                 if (!mm.empty()) {
@@ -5574,7 +5601,7 @@ inline void apply_factory_profile(FactoryProfileKind kind,
                     }
                 }
             }
-            sync_pack_companions(cfg, root, notes_out, models_root, m5_defs, mg_defs);
+            sync_pack_companions(cfg, root, notes_out, models_root, m5_defs, mg_defs, prefer_uma_compact);
             break;
         }
         case FactoryProfileKind::S: {
