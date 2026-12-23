@@ -2281,6 +2281,206 @@ int main() {
                      cs_s4, tp_on, max_s4);
     }
 
+    // 17. Phase M5-XT2: Zero-Weight-Scratch (w_bf16 == 0 B) On-the-Fly FP8 XMX Prefill arbitrary (T, N, K) + accumulate
+    {
+        auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+        sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
+        sycl::queue q(dev, sycl::property::queue::in_order{});
+
+        struct ShapeCase { uint32_t T, N, K; };
+        const ShapeCase cases[] = {
+            {17u, 19u, 48u},
+            {33u, 137u, 80u},
+            {50u, 131u, 67u},
+            {65u, 192u, 128u},
+            {128u, 256u, 256u},
+        };
+        const size_t max_x = 128u * 256u;
+        uint16_t* d_x_bf16 = sycl::malloc_device<uint16_t>(max_x, q);
+        archi_own::m5_sycl::M5XmxScratch scr{};
+        scr.x_bf16 = d_x_bf16;
+        scr.w_bf16 = nullptr;
+        scr.max_x_elems = max_x;
+        scr.max_w_elems = 0u;
+
+        double worst_rel = 0.0, worst_cos = 1.0;
+        for (const auto& sc : cases) {
+            const uint32_t T = sc.T, N = sc.N, K = sc.K;
+            std::vector<float> X(T * K), Wf(N * K);
+            std::vector<uint16_t> Wb(N * K);
+            for (size_t i = 0; i < X.size(); ++i) X[i] = std::sin((float) i * 0.131f + (float) T * 0.07f);
+            for (size_t i = 0; i < Wf.size(); ++i) {
+                Wf[i] = std::cos((float) i * 0.089f + (float) N * 0.03f) * 0.5f;
+                Wb[i] = archi_own::m5_io::f32_to_bf16(Wf[i]);
+            }
+            std::vector<uint8_t> Wfp8(N * K);
+            std::vector<float> Wsc(N);
+            archi_own::m5_io::convert_weight_to_fp8_row_parallel(
+                reinterpret_cast<const uint8_t*>(Wb.data()), archi_own::m5_io::kGgmlTypeBf16,
+                N, K, Wfp8.data(), Wsc.data(), 4);
+
+            float* d_x = sycl::malloc_device<float>(X.size(), q);
+            uint8_t* d_w8 = sycl::malloc_device<uint8_t>(Wfp8.size(), q);
+            float* d_sc = sycl::malloc_device<float>(Wsc.size(), q);
+            float* d_y = sycl::malloc_device<float>((size_t) T * N, q);
+            q.memcpy(d_x, X.data(), X.size() * sizeof(float));
+            q.memcpy(d_w8, Wfp8.data(), Wfp8.size());
+            q.memcpy(d_sc, Wsc.data(), Wsc.size() * sizeof(float));
+
+            for (int acc_i = 0; acc_i < 2; ++acc_i) {
+                const bool acc = (acc_i != 0);
+                std::vector<float> y_cpu((size_t) T * N), y_gpu((size_t) T * N);
+                for (size_t i = 0; i < y_cpu.size(); ++i) y_cpu[i] = acc ? (std::sin((float) i * 0.21f) * 0.7f) : 0.0f;
+                q.memcpy(d_y, y_cpu.data(), y_cpu.size() * sizeof(float));
+                archi_own::m5_sycl::m5_linear_fp8_row_cpu(Wfp8.data(), Wsc.data(), X.data(), y_cpu.data(), T, N, K, K, N, acc);
+                archi_own::m5_sycl::launch_m5_linear(q, d_w8, archi_own::m5_io::kM5DevTypeFp8Row,
+                                                     d_x, d_y, T, N, K, K, N, acc, d_sc, &scr);
+                q.memcpy(y_gpu.data(), d_y, y_gpu.size() * sizeof(float)).wait();
+
+                double err2 = 0.0, ref2 = 0.0, got2 = 0.0, dot = 0.0;
+                for (size_t i = 0; i < y_cpu.size(); ++i) {
+                    const double d = (double) y_cpu[i] - (double) y_gpu[i];
+                    err2 += d * d;
+                    ref2 += (double) y_cpu[i] * y_cpu[i];
+                    got2 += (double) y_gpu[i] * y_gpu[i];
+                    dot += (double) y_cpu[i] * y_gpu[i];
+                }
+                const double rel = std::sqrt(err2 / std::max(1e-30, ref2));
+                const double cs = dot / std::sqrt(std::max(1e-30, ref2 * got2));
+                worst_rel = std::max(worst_rel, rel);
+                worst_cos = std::min(worst_cos, cs);
+                if (rel > 5e-3 || cs < 0.9995) {
+                    std::fprintf(stderr, "FAIL: M5-XT2 On-the-Fly FP8 XMX (%u,%u,%u) acc=%d rel=%.3e cos=%.6f\n",
+                                 T, N, K, acc_i, rel, cs);
+                    sycl::free(d_x, q); sycl::free(d_w8, q); sycl::free(d_sc, q); sycl::free(d_y, q); sycl::free(d_x_bf16, q);
+                    return 1;
+                }
+            }
+            sycl::free(d_x, q); sycl::free(d_w8, q); sycl::free(d_sc, q); sycl::free(d_y, q);
+        }
+        sycl::free(d_x_bf16, q);
+
+        // Verify M5Engine allocates 0 B for xmx_scratch_.w_bf16
+        archi_m5::M5Engine e_chk;
+        if (!e_chk.init(cfg, err) || e_chk.xmx_w_bf16_bytes() != 0u) {
+            std::fprintf(stderr, "FAIL: M5-XT2 expected xmx_w_bf16_bytes()==0, got %llu (err=%s)\n",
+                         (unsigned long long) e_chk.xmx_w_bf16_bytes(), err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] M5-XT2 Zero-Scratch On-the-Fly FP8 XMX (5 shapes x acc=0/1, worst_rel=%.2e, min_cos=%.6f, w_bf16=0 B)\n",
+                     worst_rel, worst_cos);
+    }
+
+    // 18. Phase M5-XT4: (a) W=2..5 Fp8RowGemvMultiRowKernel<NC,2> & WG=16 0-ULP bit-exact parity vs Fp8RowGemvKernel<NC>
+    //                   (b) Verify Graph committed-only dynamic_l1 (no pre-verify pollution, zero rejected-draft swaps)
+    {
+        auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+        sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
+        sycl::queue q(dev, sycl::property::queue::in_order{});
+
+        const uint32_t N = 257u, K = 256u;
+        std::vector<uint16_t> Wb(N * K);
+        for (size_t i = 0; i < Wb.size(); ++i) Wb[i] = archi_own::m5_io::f32_to_bf16(std::cos((float) i * 0.073f) * 0.5f);
+        std::vector<uint8_t> Wfp8(N * K);
+        std::vector<float> Wsc(N);
+        archi_own::m5_io::convert_weight_to_fp8_row_parallel(
+            reinterpret_cast<const uint8_t*>(Wb.data()), archi_own::m5_io::kGgmlTypeBf16,
+            N, K, Wfp8.data(), Wsc.data(), 4);
+        uint8_t* d_w8 = sycl::malloc_device<uint8_t>(Wfp8.size(), q);
+        float* d_sc = sycl::malloc_device<float>(Wsc.size(), q);
+        q.memcpy(d_w8, Wfp8.data(), Wfp8.size());
+        q.memcpy(d_sc, Wsc.data(), Wsc.size() * sizeof(float));
+
+        for (uint32_t W = 2u; W <= 5u; ++W) {
+            std::vector<float> X((size_t) W * K);
+            for (size_t i = 0; i < X.size(); ++i) X[i] = std::sin((float) i * 0.19f + (float) W);
+            float* d_x = sycl::malloc_device<float>(X.size(), q);
+            float* d_y0 = sycl::malloc_device<float>((size_t) W * N, q);
+            float* d_y1 = sycl::malloc_device<float>((size_t) W * N, q);
+            q.memcpy(d_x, X.data(), X.size() * sizeof(float));
+
+            auto run_mode = [&](int mode, float* dst, std::vector<float>& out) {
+#if defined(_WIN32)
+                char buf[2] = {(char) ('0' + mode), '\0'};
+                _putenv_s("ARCHI_M5_VERIFY_GEMV_MODE", buf);
+#endif
+                archi_own::m5_sycl::launch_m5_linear(q, d_w8, archi_own::m5_io::kM5DevTypeFp8Row,
+                                                     d_x, dst, W, N, K, K, N, false, d_sc, nullptr);
+                out.resize((size_t) W * N);
+                q.memcpy(out.data(), dst, out.size() * sizeof(float)).wait();
+            };
+            std::vector<float> y_ref, y_cmp;
+            run_mode(0, d_y0, y_ref);
+            for (int mode = 1; mode <= 3; ++mode) {
+                run_mode(mode, d_y1, y_cmp);
+                if (std::memcmp(y_ref.data(), y_cmp.data(), y_ref.size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL: M5-XT4 W=%u verify GEMV mode=%d not 0-ULP bit-identical to mode=0!\n", W, mode);
+                    sycl::free(d_x, q); sycl::free(d_y0, q); sycl::free(d_y1, q);
+                    sycl::free(d_w8, q); sycl::free(d_sc, q);
+                    return 1;
+                }
+            }
+            sycl::free(d_x, q); sycl::free(d_y0, q); sycl::free(d_y1, q);
+        }
+#if defined(_WIN32)
+        _putenv_s("ARCHI_M5_VERIFY_GEMV_MODE", "0");
+#endif
+        sycl::free(d_w8, q); sycl::free(d_sc, q);
+
+        // (b) Committed-only dynamic_l1 in Verify Graph + Eager paths:
+        // Calling forward_verify_tokens directly must NOT mutate dyn_cold_streak_ (pre-verify zero pollution),
+        // while run_serve_generation with spec_mode=Look + dynamic_l1=true promotes ONLY committed cold experts.
+        archi_m5::M5EngineConfig c_dl = cfg;
+        c_dl.max_ctx = 128u;
+        c_dl.l1_slots = 4;  // Force half experts cold
+        c_dl.dynamic_l1 = true;
+        c_dl.dynamic_l1_threshold = 2u;
+        c_dl.dynamic_l1_max_swaps = 2u;
+        c_dl.use_graph = true;
+        c_dl.spec_mode = archi_own::m5_spec::M5SpecMode::Look;
+
+        archi_m5::M5Engine e_dl;
+        if (!e_dl.init(c_dl, err)) {
+            std::fprintf(stderr, "FAIL: M5-XT4 dynamic_l1 init failed: %s\n", err.c_str()); return 1;
+        }
+        std::vector<int32_t> pr = {1, 2, 3, 4, 5, 6, 7, 8};
+        std::vector<float> lp, lv;
+        const int32_t cand4[4] = {9, 10, 11, 12};
+        if (!e_dl.forward_tokens(pr.data(), (uint32_t) pr.size(), 0u, lp, err) ||
+            !e_dl.forward_verify_tokens(cand4, 4u, (uint32_t) pr.size(), lv, err)) {
+            std::fprintf(stderr, "FAIL: M5-XT4 pre-verify check failed: %s\n", err.c_str()); return 1;
+        }
+        uint64_t sum_streak_pre = 0u;
+        for (uint32_t il = 0u; il < 5u; ++il)
+            for (uint32_t e = 0u; e < 8u; ++e)
+                sum_streak_pre += e_dl.debug_dyn_cold_streak(il, e);
+        if (sum_streak_pre != 0u) {
+            std::fprintf(stderr, "FAIL: M5-XT4 pre-verify forward polluted dyn_cold_streak (sum=%llu != 0)\n",
+                         (unsigned long long) sum_streak_pre);
+            return 1;
+        }
+        // Now run actual speculative generation with repeating prompt so LOOK drafts & commits -> streaks advance!
+        e_dl.reset_state();
+        std::vector<int32_t> rep_pr = {1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6};
+        archi_m5::M5SamplingParams sp_g{};
+        sp_g.temperature = 0.0f;
+        std::atomic<bool> stop_f{false};
+        archi_m5::M5GenStats st_dl{};
+        if (!e_dl.run_serve_generation(rep_pr, 12u, sp_g, {}, stop_f, nullptr, nullptr, st_dl, err)) {
+            std::fprintf(stderr, "FAIL: M5-XT4 committed dynamic_l1 gen failed: %s\n", err.c_str()); return 1;
+        }
+        uint64_t sum_streak_post = 0u;
+        for (uint32_t il = 0u; il < 5u; ++il)
+            for (uint32_t e = 0u; e < 8u; ++e)
+                sum_streak_post += e_dl.debug_dyn_cold_streak(il, e);
+        if (sum_streak_post == 0u && st_dl.dyn_l1_swaps == 0u) {
+            std::fprintf(stderr, "FAIL: M5-XT4 committed dynamic_l1 did not observe any cold experts!\n");
+            return 1;
+        }
+        std::fprintf(stderr, "[m5-parity] [PASS] M5-XT4 Verify GEMV W=2..5 mode 1..3 0-ULP bit-exact + Committed-only dynamic_l1 (pre=0, post_streak=%llu, swaps=%llu)\n",
+                     (unsigned long long) sum_streak_post, (unsigned long long) st_dl.dyn_l1_swaps);
+    }
+
     fs::remove_all(tmp, ec);
     std::fprintf(stderr, "[m5-parity] ALL PASS\n");
     return 0;

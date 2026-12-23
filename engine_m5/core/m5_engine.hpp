@@ -55,6 +55,7 @@
 #include "m5/runtime/cvec_tap_m5.hpp"
 #include "m5/runtime/m5_spec_drafter.hpp"
 #include "m5/runtime/m5_mtp_engine.hpp"
+#include "runtime/eviction_guard_b70.hpp"
 #include "m5_sampler.hpp"
 
 namespace archi_m5 {
@@ -534,6 +535,7 @@ struct M5EngineConfig {
     M5MtpMoeMode mtp_moe_mode = M5MtpMoeMode::Hybrid;  // --mtp-moe-mode hybrid|partial (Stage B2 default: hybrid)
     bool prefill_cold_stage = false;       // --prefill-cold-stage on|off (Stage B5 default: off)
     uint32_t prefill_cold_stage_min_toks = 48u;
+    bool enable_eviction_guard = true;     // --eviction-guard on|off / --no-eviction-guard (Phase M5-XT1)
 };
 
 struct M5StageProfile {
@@ -678,6 +680,7 @@ struct M5GenStats {
     double verify_graph_ms = 0.0;
     uint64_t spec_geardown_steps = 0u;
     uint64_t prefill_cold_staged_experts = 0u;
+    uint64_t vram_free_min_mib = 0u;
 };
 
 class M5Engine {
@@ -691,6 +694,7 @@ public:
     M5Engine& operator=(const M5Engine&) = delete;
 
     bool init(const M5EngineConfig& cfg, std::string& err) {
+        archi_own::eviction_guard_b70::disable_console_quick_edit();
         shutdown();
         cfg_ = cfg;
 
@@ -712,6 +716,7 @@ public:
             sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
             q_ = std::make_unique<sycl::queue>(dev, sycl::property::queue::in_order{});
             device_name_ = dev.get_info<sycl::info::device::name>();
+            is_integrated_gpu_ = dev.get_info<sycl::info::device::host_unified_memory>();
             total_vram_bytes_ = dev.get_info<sycl::info::device::global_mem_size>();
             xmx_enabled_ = archi_own::m5_sycl::detail_m5_wr::m5_device_supports_bf16_xmx(dev);
         } catch (const std::exception& ex) {
@@ -1058,11 +1063,16 @@ public:
             mtp_.set_doorbell_ok(doorbell_ok_);
         }
         reset_state();
+        vram_free_min_mib_ = query_vram_free_mib();
         initialized_ = true;
+        if (cfg_.enable_eviction_guard) {
+            arm_eviction_guard();
+        }
         return true;
     }
 
     void shutdown() noexcept {
+        disarm_eviction_guard();
         if (initialized_ && !cfg_.dump_expert_freq_path.empty() && total_expert_selections_ > 0u) {
             std::string ign;
             (void) dump_expert_freq(cfg_.dump_expert_freq_path, ign);
@@ -1081,6 +1091,10 @@ public:
             dsa_split_scratch_.free(*q_);
             for (auto& kc : dsa_kv_) kc.free(*q_);
             dsa_kv_.clear();
+            if (d_touch_buf_) {
+                try { sycl::free(d_touch_buf_, *q_); } catch (...) {}
+                d_touch_buf_ = nullptr;
+            }
             for (void* p : dev_allocs_) {
                 if (p) {
                     try { sycl::free(p, *q_); } catch (...) {}
@@ -1133,6 +1147,8 @@ public:
         dyn_l1_total_swaps_ = 0u;
         effective_spec_mode_ = M5SpecMode::Off;
         mtp_status_ = "off";
+        h_eager_verify_route_ids_.clear();
+        moe_ord_of_layer_.clear();
         moe_layer_indices_.clear();
         graph_ok_ = false;
         doorbell_ok_ = false;
@@ -1366,6 +1382,28 @@ public:
         return query_vram_free_bytes() / (1024ull * 1024ull);
     }
 
+    bool eviction_guard_armed() const noexcept { return guard_ != nullptr; }
+    bool is_integrated_gpu() const noexcept { return is_integrated_gpu_; }
+    uint64_t vram_free_min_mib() const noexcept { return vram_free_min_mib_; }
+    size_t xmx_w_bf16_bytes() const noexcept { return xmx_scratch_.max_w_elems * sizeof(uint16_t); }
+    uint32_t debug_dyn_l1_hotness(uint32_t il, uint32_t eid) const noexcept {
+        if (!initialized_) return 0u;
+        const size_t key = (size_t) il * model_.hparams().n_expert + eid;
+        return (key < dyn_l1_hotness_.size()) ? dyn_l1_hotness_[key] : 0u;
+    }
+    uint32_t debug_dyn_cold_streak(uint32_t il, uint32_t eid) const noexcept {
+        if (!initialized_) return 0u;
+        const size_t key = (size_t) il * model_.hparams().n_expert + eid;
+        return (key < dyn_cold_streak_.size()) ? dyn_cold_streak_[key] : 0u;
+    }
+
+    void sample_vram_free_min() noexcept {
+        const uint64_t cur = query_vram_free_mib();
+        if (cur > 0u && (vram_free_min_mib_ == 0u || cur < vram_free_min_mib_)) {
+            vram_free_min_mib_ = cur;
+        }
+    }
+
     void reset_state() {
         cur_pos_ = 0u;
         cur_tokens_.clear();
@@ -1406,6 +1444,7 @@ public:
             err = "M5Engine::forward_verify_tokens: sequence length exceeds max_ctx";
             return false;
         }
+        ScopedRequestGuard req_guard(*this);
         M5CpuPool::ScopedSpinEpoch spin_guard(pool_);
         if (W >= 2u && W <= kM5VerifyGraphMaxW && !cfg_.profile_stages &&
             cfg_.use_graph && graph_ok_ && doorbell_ok_ && h_pin_verify_sync_slots_ != nullptr) {
@@ -1444,6 +1483,7 @@ public:
             err = "M5Engine::forward_verify_tokens_greedy: sequence length exceeds max_ctx";
             return false;
         }
+        ScopedRequestGuard req_guard(*this);
         M5CpuPool::ScopedSpinEpoch spin_guard(pool_);
         if (W >= 2u && W <= kM5VerifyGraphMaxW && !cfg_.profile_stages &&
             cfg_.use_graph && graph_ok_ && doorbell_ok_ &&
@@ -1496,6 +1536,7 @@ public:
     uint32_t prewarm_graphs(bool include_sparse = false, bool warmup_exec = true) {
 #if ARCHI_M5_HAS_SYCL_GRAPH
         if (!initialized_ || !cfg_.use_graph || !graph_ok_ || !doorbell_ok_) return 0u;
+        ScopedRequestGuard req_guard(*this);
         uint32_t n_rec = 0u;
         const bool can_sparse = include_sparse && (cfg_.max_ctx > model_.hparams().indexer_top_k);
         const bool can_cvec = cvec_.loaded;
@@ -1566,6 +1607,7 @@ public:
             err = "M5Engine::forward_tokens: sequence length exceeds max_ctx";
             return false;
         }
+        ScopedRequestGuard req_guard(*this);
         uint32_t offset = 0u;
         while (offset < T) {
             const uint32_t chunk = (std::min)(active_chunk_t_, T - offset);
@@ -1590,6 +1632,7 @@ public:
     bool run_cvec_tap(const std::string& acvi_path, const std::string& acvt_path, std::string& err,
                       uint32_t rollout_k = 0u, uint32_t rollout_skip = 0u, uint32_t post_think_tokens = 0u,
                       bool tap_with_cvec = false, float tap_cvec_scale = 1.0f) {
+        ScopedRequestGuard req_guard(*this);
         AcviFile in{};
         if (!archi_own::m5_cvec::read_acvi(acvi_path, in, err)) return false;
 
@@ -1809,6 +1852,7 @@ public:
             err = "M5Engine: prompt length exceeds max_ctx";
             return false;
         }
+        ScopedRequestGuard req_guard(*this);
         stats.prompt_tokens = T;
 
         // 1. TurnCheckpoint lookup with strict (cvec_on, cvec_mode, cvec_apply_target, cvec_epoch, scale1, scale2) match
@@ -2066,6 +2110,7 @@ public:
                             if (!mtp_.step_t1(mtp_embd_tmp.data(), h_in, mtp_pos0 + j, true, dtok, qmax, mtp_cold_dispatch)) {
                                 break;
                             }
+                            beat_progress();
                             draft_toks.push_back(dtok);
                             if (qmax < spec_ctl_.tau_stop()) break;
                             h_in = mtp_.d_z_ptr();
@@ -2200,6 +2245,10 @@ public:
                 }
                 cur_pos_ = verify_pos0 + k_keep;
 
+                // Phase M5-XT4: Observe committed-only routing (0..k_keep-1) for dynamic_l1 & expert_freq
+                // Eliminates rejected-draft L1 cache pollution and enables Zero-Stall Verify Graph dynamic_l1!
+                observe_committed_verify_routing(k_keep, used_verify_graph);
+
                 // Stage B3: Async in-order update of d_last_h_ and blk.40 KV-only sync (ZERO intermediate .wait()!)
                 if (allow_mtp_mode && d_last_h_ && d_cur_) {
                     if (used_look && verify_pos0 >= 1u && !finished) {
@@ -2236,6 +2285,8 @@ public:
         stats.dyn_l1_swaps = dyn_l1_total_swaps_ - swaps_before;
         stats.prefill_cold_staged_experts = prefill_cold_staged_experts_ - staged_before;
         stats.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
+        sample_vram_free_min();
+        stats.vram_free_min_mib = vram_free_min_mib_;
 
         if (cfg_.enable_turn_checkpoint && !stop_flag.load(std::memory_order_acquire) && cur_pos_ > 0u) {
             (void) save_turn_checkpoint();
@@ -3110,12 +3161,11 @@ private:
         if (xmx_enabled_) {
             const uint32_t max_xmx_k = (std::max)({D, max_ff, D_lat, dsa_q_dim});
             const size_t x_elems = (size_t) T * max_xmx_k;
-            const size_t w_elems = (size_t) 512u * 4096u;
             xmx_scratch_.x_bf16 = alloc_dev<uint16_t>(x_elems, err, "d_xmx_x_bf16");
-            xmx_scratch_.w_bf16 = alloc_dev<uint16_t>(w_elems, err, "d_xmx_w_bf16");
-            if (!xmx_scratch_.x_bf16 || !xmx_scratch_.w_bf16) return false;
+            xmx_scratch_.w_bf16 = nullptr;
+            if (!xmx_scratch_.x_bf16) return false;
             xmx_scratch_.max_x_elems = x_elems;
-            xmx_scratch_.max_w_elems = w_elems;
+            xmx_scratch_.max_w_elems = 0u;
         }
 
         // Pinned USM host buffers for async zero-stall D2H/H2D cold-MoE & grouped L1 handoff
@@ -3164,12 +3214,15 @@ private:
             }
         }
         moe_layer_indices_.clear();
+        moe_ord_of_layer_.assign(hp.n_layer, -1);
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             if (hp.block_kind[il] == M5BlockKind::GdpMoe || hp.block_kind[il] == M5BlockKind::DsaMoe) {
+                moe_ord_of_layer_[il] = (int32_t) moe_layer_indices_.size();
                 moe_layer_indices_.push_back(il);
             }
         }
         const uint32_t n_moe = (uint32_t) moe_layer_indices_.size();
+        h_eager_verify_route_ids_.assign(n_moe, {});
         if (n_moe > 0u) {
             d_layer_n_cold_ = alloc_dev<uint32_t>(n_moe, err, "d_layer_n_cold");
             h_pin_sync_slots_ = alloc_host_pinned<M5DecodeSyncSlot>(n_moe, err, "h_pin_sync_slots");
@@ -3635,6 +3688,55 @@ private:
         }
     }
 
+    /// Phase M5-XT4: Post-verification committed-only routing observer for Verify Graph & Eager paths.
+    /// Scans ONLY `0 .. n_committed * top_k_layer - 1` so rejected draft tokens never pollute L1 hotness/streaks
+    /// or expert_freq_, and safely promotes hot cold experts at round end with zero Verify Graph stall.
+    void observe_committed_verify_routing(uint32_t n_committed, bool used_verify_graph) {
+        if (n_committed == 0u || moe_layer_indices_.empty()) return;
+        const bool record_freq = !cfg_.dump_expert_freq_path.empty();
+        const bool track_dyn_l1 = cfg_.dynamic_l1 && (d_l1_pool_ != nullptr) && (d_slot_table_ != nullptr);
+        if (!record_freq && !track_dyn_l1) return;
+        if (used_verify_graph && !h_pin_verify_sync_slots_) return;
+
+        const auto& hp = model_.hparams();
+        const uint32_t n_exp = hp.n_expert;
+        const uint32_t n_moe = (uint32_t) moe_layer_indices_.size();
+        std::vector<M5ExpertSlotId> dyn_cands;
+        if (track_dyn_l1) dyn_cands.reserve(32u);
+
+        for (uint32_t moe_ord = 0u; moe_ord < n_moe; ++moe_ord) {
+            const uint32_t il = moe_layer_indices_[moe_ord];
+            const uint32_t top_k_layer = hp.n_expert_used_arr[il];
+            const uint32_t lim = (std::min)(n_committed * top_k_layer, kM5VerifyMaxTasks);
+            const int32_t* ids = used_verify_graph
+                ? h_pin_verify_sync_slots_[moe_ord].all_ids
+                : ((moe_ord < h_eager_verify_route_ids_.size()) ? h_eager_verify_route_ids_[moe_ord].data() : nullptr);
+            if (!ids) continue;
+            const int32_t* lslots = plan_.slot_table.data() + (size_t) il * n_exp;
+            for (uint32_t k = 0u; k < lim; ++k) {
+                const int32_t eid = ids[k];
+                if (eid < 0 || (uint32_t) eid >= n_exp) continue;
+                const size_t key = (size_t) il * n_exp + (uint32_t) eid;
+                if (record_freq) {
+                    ++expert_freq_[key];
+                    ++total_expert_selections_;
+                }
+                if (track_dyn_l1) {
+                    ++dyn_l1_hotness_[key];
+                    if (lslots[eid] < 0) {
+                        ++dyn_cold_streak_[key];
+                        if (dyn_cold_streak_[key] >= cfg_.dynamic_l1_threshold) {
+                            dyn_cands.push_back(M5ExpertSlotId{il, (uint32_t) eid});
+                        }
+                    }
+                }
+            }
+        }
+        if (track_dyn_l1 && !dyn_cands.empty()) {
+            promote_cold_candidates_dynamic_l1(dyn_cands);
+        }
+    }
+
     void run_cpu_cold_t1(uint32_t il, const int32_t* cold_ids, const float* cold_w, uint32_t n_cold,
                          const float* lat_in, float* lat_cold_out) {
         if (n_cold == 0u) return;
@@ -3988,8 +4090,6 @@ private:
         q_->ext_oneapi_graph(*verify_graphs_[w_idx][g_idx]);
 
         const uint32_t n_moe = (uint32_t) moe_layer_indices_.size();
-        const bool record_freq = !cfg_.dump_expert_freq_path.empty();
-        const uint32_t n_exp = hp.n_expert;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 
         {
@@ -4021,16 +4121,7 @@ private:
                 std::atomic_thread_fence(std::memory_order_acquire);
                 const uint32_t nc = *reinterpret_cast<const volatile uint32_t*>(&slot.n_cold);
 
-                if (record_freq) {
-                    const uint32_t lim = (std::min)(tot_k, kM5VerifyMaxTasks);
-                    for (uint32_t k = 0u; k < lim; ++k) {
-                        const int32_t eid = slot.all_ids[k];
-                        if (eid >= 0 && (uint32_t) eid < n_exp) {
-                            ++expert_freq_[(size_t) il * n_exp + (uint32_t) eid];
-                            ++total_expert_selections_;
-                        }
-                    }
-                }
+                // Phase M5-XT4: expert_freq_ and dynamic_l1 are recorded post-verification ONLY for committed tokens
                 if (out_l1_hits) *out_l1_hits += (tot_k > nc) ? (tot_k - nc) : 0u;
                 if (out_cold_hits) *out_cold_hits += nc;
 
@@ -4052,6 +4143,7 @@ private:
         } else {
             q_->wait();
         }
+        beat_progress();
         return true;
 #else
         (void) tokens; (void) W; (void) pos0; (void) greedy_only;
@@ -4247,6 +4339,7 @@ private:
         if (track_dyn_l1 && !dyn_cands.empty()) {
             promote_cold_candidates_dynamic_l1(dyn_cands);
         }
+        beat_progress();
         return true;
 #else
         (void) token; (void) pos0; (void) out_logits_last;
@@ -4274,7 +4367,8 @@ private:
         const uint32_t D_lat = hp.moe_latent_size;
         const bool prof = cfg_.profile_stages;
         const bool is_dc = (T == 1u);
-        const bool track_dyn_l1 = cfg_.dynamic_l1 && (T == 1u || verify_multi_logits) && (d_l1_pool_ != nullptr) && (d_slot_table_ != nullptr);
+        // Phase M5-XT4: Do NOT pre-count verify_multi_logits tokens before acceptance; committed tokens are observed post-verify.
+        const bool track_dyn_l1 = cfg_.dynamic_l1 && (T == 1u) && !verify_multi_logits && (d_l1_pool_ != nullptr) && (d_slot_table_ != nullptr);
         std::vector<M5ExpertSlotId> dyn_cands;
         if (track_dyn_l1) dyn_cands.reserve(32u);
         M5CpuPool::ScopedSpinEpoch spin_guard(pool_);
@@ -4382,10 +4476,18 @@ private:
                 ev_route.wait();
 
                 const int32_t* lslots = plan_.slot_table.data() + (size_t) il * hp.n_expert;
-                const bool record_freq = !cfg_.dump_expert_freq_path.empty();
+                const bool record_freq = !cfg_.dump_expert_freq_path.empty() && !verify_multi_logits;
                 const uint32_t n_exp = hp.n_expert;
 
                 if (T >= 2u) {
+                    if (verify_multi_logits && il < moe_ord_of_layer_.size()) {
+                        const int32_t mord = moe_ord_of_layer_[il];
+                        if (mord >= 0 && (size_t) mord < h_eager_verify_route_ids_.size()) {
+                            const uint32_t n_save = (std::min)(T * top_k_layer, kM5VerifyMaxTasks);
+                            std::memcpy(h_eager_verify_route_ids_[(size_t) mord].data(), h_pin_route_ids_,
+                                        (size_t) n_save * sizeof(int32_t));
+                        }
+                    }
                     // Build CSR buckets by expert_id (0..n_expert-1) in O(T * top_k + n_expert) time (~15 us at T=256!)
                     std::memset(h_exp_bucket_cnt_.data(), 0, (size_t) n_exp * sizeof(uint32_t));
                     for (uint32_t t = 0; t < T; ++t) {
@@ -4780,6 +4882,7 @@ private:
         if (track_dyn_l1 && !dyn_cands.empty()) {
             promote_cold_candidates_dynamic_l1(dyn_cands);
         }
+        beat_progress();
         (void) err;
         return true;
     }
@@ -5019,6 +5122,8 @@ private:
     M5L1SharedGroup* d_l1_shared_ = nullptr;
     int32_t* h_pin_verify_argmax_ = nullptr;
     std::vector<float> h_verify_cold_out_;
+    std::vector<std::array<int32_t, kM5VerifyMaxTasks>> h_eager_verify_route_ids_;
+    std::vector<int32_t> moe_ord_of_layer_;
     std::vector<uint32_t> moe_layer_indices_;
     bool graph_ok_ = false;
     bool doorbell_ok_ = false;
@@ -5051,6 +5156,89 @@ private:
     M5StageProfile stage_prof_{};
     std::vector<uint64_t> expert_freq_;
     uint64_t total_expert_selections_ = 0u;
+
+    // Phase M5-XT1: EvictionGuard integration (mirrors engine_mg/core/mg_engine.hpp)
+    struct ScopedRequestGuard {
+        M5Engine& eng;
+        explicit ScopedRequestGuard(M5Engine& e) noexcept : eng(e) {
+            if (eng.request_depth_++ == 0u) {
+                eng.engine_busy_.store(true, std::memory_order_release);
+                if (eng.guard_) eng.guard_->mark_request_begin();
+            }
+        }
+        ~ScopedRequestGuard() noexcept {
+            if (eng.request_depth_ > 0u && --eng.request_depth_ == 0u) {
+                if (eng.guard_) eng.guard_->mark_request_end();
+                eng.engine_busy_.store(false, std::memory_order_release);
+            }
+        }
+        ScopedRequestGuard(const ScopedRequestGuard&) = delete;
+        ScopedRequestGuard& operator=(const ScopedRequestGuard&) = delete;
+    };
+
+    void beat_progress() noexcept {
+        progress_beats_.fetch_add(1u, std::memory_order_relaxed);
+        if (guard_) guard_->mark_gpu_activity();
+    }
+
+    static bool guard_gpu_touch_cb(void* ctx) {
+        auto* self = static_cast<M5Engine*>(ctx);
+        if (!self || !self->q_ || !self->d_touch_buf_) return false;
+        if (self->engine_busy_.load(std::memory_order_acquire)) return true;
+        try {
+            std::lock_guard<std::mutex> lk(self->touch_mu_);
+            if (self->engine_busy_.load(std::memory_order_acquire)) return true;
+            self->q_->memset(self->d_touch_buf_, 0, 64u).wait();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static uint64_t guard_progress_cb(void* ctx) {
+        auto* self = static_cast<M5Engine*>(ctx);
+        return self ? self->progress_beats_.load(std::memory_order_relaxed) : 0u;
+    }
+
+    static bool guard_busy_cb(void* ctx) {
+        auto* self = static_cast<M5Engine*>(ctx);
+        return self ? self->engine_busy_.load(std::memory_order_acquire) : false;
+    }
+
+    void arm_eviction_guard() {
+        using namespace archi_own::eviction_guard_b70;
+        const auto gcfg = EvictionGuardConfig::from_env(is_integrated_gpu_);
+        if (!gcfg.enabled) return;
+        try {
+            d_touch_buf_ = sycl::malloc_device<uint8_t>(64u, *q_);
+            if (!d_touch_buf_) return;
+            GuardOsOps ops{};
+            ops.gpu_touch = &M5Engine::guard_gpu_touch_cb;
+            ops.progress_beats = &M5Engine::guard_progress_cb;
+            ops.engine_busy = &M5Engine::guard_busy_cb;
+            ops.ctx = this;
+            guard_ = std::make_unique<EvictionGuard>(gcfg, ops);
+            guard_->arm(true);
+        } catch (...) {
+            guard_.reset();
+        }
+    }
+
+    void disarm_eviction_guard() noexcept {
+        if (guard_) {
+            guard_->disarm_and_stop();
+            guard_.reset();
+        }
+    }
+
+    bool is_integrated_gpu_ = false;
+    uint64_t vram_free_min_mib_ = 0u;
+    uint8_t* d_touch_buf_ = nullptr;
+    std::mutex touch_mu_;
+    std::atomic<uint64_t> progress_beats_{0u};
+    std::atomic<bool> engine_busy_{false};
+    uint32_t request_depth_ = 0u;
+    std::unique_ptr<archi_own::eviction_guard_b70::EvictionGuard> guard_;
 };
 
 }  // namespace archi_m5

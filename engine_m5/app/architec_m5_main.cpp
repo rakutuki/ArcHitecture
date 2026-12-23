@@ -32,6 +32,72 @@
 
 namespace {
 
+static constexpr const char* kArchitecM5Version = "architec-m5-1.17.0";
+
+int run_eviction_guard_selftest() {
+    using namespace archi_own::eviction_guard_b70;
+    struct FakeOs {
+        uint64_t now = 1000u;
+        uint64_t proc_ws = 4ull << 30;
+        uint64_t avail_phys = 32ull << 30;
+        uint64_t avail_pf = 48ull << 30;
+        uint64_t ws_trims = 0u;
+        bool terminated = false;
+        uint32_t exit_code = 0u;
+    } fake{};
+
+    EvictionGuardConfig cfg{};
+    cfg.enabled = true;
+    cfg.deadman_ms = 5000u;
+    GuardOsOps ops{};
+    ops.ctx = &fake;
+    ops.now_ms = [](void* c) -> uint64_t { return static_cast<FakeOs*>(c)->now; };
+    ops.sample_mem = [](void* c) -> MemSnapshot {
+        const auto* f = static_cast<FakeOs*>(c);
+        return MemSnapshot{f->proc_ws, f->avail_phys, f->avail_pf, true};
+    };
+    ops.trim_working_set = [](void* c) -> bool {
+        auto* f = static_cast<FakeOs*>(c);
+        ++f->ws_trims;
+        f->avail_phys += (2048ull << 20);
+        return true;
+    };
+    ops.terminate = [](void* c, uint32_t code) {
+        auto* f = static_cast<FakeOs*>(c);
+        f->terminated = true;
+        f->exit_code = code;
+    };
+
+    EvictionGuard guard(cfg, ops);
+    guard.arm(false);
+    // 1. Stage 1 soft pressure (< 2.5 GiB avail_phys) -> clean WorkingSet trim fires without terminating
+    fake.now = 2500u;
+    fake.avail_phys = 1800ull << 20;
+    if (guard.evaluate_once() != TriggerReason::None || fake.ws_trims == 0u || fake.terminated) {
+        std::fprintf(stderr, "[m5-evict-selftest] FAIL Stage 1 WS trim check (trims=%llu term=%d)\n",
+                     (unsigned long long) fake.ws_trims, fake.terminated ? 1 : 0);
+        return 1;
+    }
+    // 2. Keepalive within deadman window -> no trigger
+    guard.mark_gpu_activity();
+    fake.now = 6000u;
+    if (guard.evaluate_once() != TriggerReason::None) {
+        std::fprintf(stderr, "[m5-evict-selftest] FAIL premature trigger at 3.5s\n");
+        return 1;
+    }
+    // 3. Deadman expiry (> 5.0s idle) -> DeadmanTimeout (0xE000004D)
+    fake.now = 7700u;
+    const auto r = guard.evaluate_once();
+    if (r != TriggerReason::DeadmanTimeout) {
+        std::fprintf(stderr, "[m5-evict-selftest] FAIL expected DeadmanTimeout, got %d\n", (int) r);
+        return 1;
+    }
+    guard.disarm_and_stop();
+    std::fprintf(stderr, "[m5-evict-selftest] [PASS] EvictionGuard Stage-1 WS trim (%llu) + 5s dead-man (0x%08X)\n",
+                 (unsigned long long) fake.ws_trims, cfg.exit_code);
+    return 0;
+}
+
 bool load_int_list(const std::string& path, std::vector<int32_t>& out, std::string& err) {
     std::ifstream f(path);
     if (!f) { err = "cannot open token file: " + path; return false; }
@@ -50,6 +116,7 @@ bool load_int_list(const std::string& path, std::vector<int32_t>& out, std::stri
 int run_m5_selftest() {
     using namespace archi_own::m5_sycl;
     using namespace archi_own::m5_cvec;
+    if (run_eviction_guard_selftest() != 0) return 1;
     try {
         auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
         sycl::device dev = gpus.empty() ? sycl::device(sycl::default_selector_v) : gpus[0];
@@ -594,9 +661,31 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
     info.cvec_loaded = eng.has_cvec() ? 1 : 0;
     info.experts_ram = "ro_map";
     info.igc_workaround = "none";
-    info.engine = "architec-m5-1.16.0";
-    std::fputs(format_info(info).c_str(), stdout);
-    std::fputs(format_ready((int64_t) cfg.max_ctx).c_str(), stdout);
+    info.engine = kArchitecM5Version;
+    eng.sample_vram_free_min();
+    {
+        std::string info_line = format_info(info);
+        if (!info_line.empty() && info_line.back() == '\n') info_line.pop_back();
+        char extra[128];
+        std::snprintf(extra, sizeof(extra), " eviction_guard=%d vram_free_min_mib=%llu\n",
+                      eng.eviction_guard_armed() ? 1 : 0,
+                      (unsigned long long) eng.vram_free_min_mib());
+        info_line += extra;
+        std::fputs(info_line.c_str(), stdout);
+    }
+    {
+        std::string ready_line = format_ready((int64_t) cfg.max_ctx);
+        if (!ready_line.empty() && ready_line.back() == '\n') ready_line.pop_back();
+        char rmeta[192];
+        std::snprintf(rmeta, sizeof(rmeta),
+                      " {\"version\":\"%s\",\"eviction_guard\":%s,\"vram_free_min_mib\":%llu,\"xmx_w_bf16_bytes\":%llu}\n",
+                      kArchitecM5Version,
+                      eng.eviction_guard_armed() ? "true" : "false",
+                      (unsigned long long) eng.vram_free_min_mib(),
+                      (unsigned long long) eng.xmx_w_bf16_bytes());
+        ready_line += rmeta;
+        std::fputs(ready_line.c_str(), stdout);
+    }
     std::fflush(stdout);
 
     std::mutex q_mu;
@@ -645,6 +734,22 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
             eng.reset_state();
             eng.clear_turn_checkpoints();
             std::fputs("OK reset\n", stdout);
+            std::fflush(stdout);
+            continue;
+        }
+        if (line == "GET_STATS") {
+            eng.sample_vram_free_min();
+            std::printf(
+                "STATS {\"version\":\"%s\",\"eviction_guard\":%s,\"vram_free_mib\":%llu,"
+                "\"vram_free_min_mib\":%llu,\"xmx_w_bf16_bytes\":%llu,\"l1_slots\":%u,"
+                "\"spec_mode\":\"%s\"}\n",
+                kArchitecM5Version,
+                eng.eviction_guard_armed() ? "true" : "false",
+                (unsigned long long) eng.query_vram_free_mib(),
+                (unsigned long long) eng.vram_free_min_mib(),
+                (unsigned long long) eng.xmx_w_bf16_bytes(),
+                pl.l1_expert_slots,
+                archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()));
             std::fflush(stdout);
             continue;
         }
@@ -879,6 +984,11 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
             df.prompt_read = (int64_t) (st.prompt_tokens - st.reused_tokens);
             std::fputs(format_done_line(df).c_str(), stdout);
             std::fflush(stdout);
+            std::fprintf(stderr,
+                "[architec-m5 --serve done] gen=%u prompt=%u pp_ms=%.1f dec_ms=%.1f eviction_guard=%s vram_free_min_mib=%llu\n",
+                st.generated_tokens, st.prompt_tokens, st.prefill_ms, st.decode_ms,
+                eng.eviction_guard_armed() ? "true" : "false",
+                (unsigned long long) st.vram_free_min_mib);
             continue;
         }
         std::fputs("ERR unknown command\n", stdout);
@@ -893,6 +1003,7 @@ int run_m5_serve_loop(archi_m5::M5Engine& eng) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    archi_own::eviction_guard_b70::disable_console_quick_edit();
     // Default to Level Zero Immediate Command Lists for zero-batch-delay GPU/CPU overlap (unless explicitly overridden).
 #if defined(_WIN32)
     if (!std::getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS")) {
@@ -989,6 +1100,15 @@ int main(int argc, char** argv) {
         else if (a == "--max-think-frac") cfg.max_think_frac = (float) std::max(0.0, std::min(1.0, std::atof(need(i, "--max-think-frac").c_str())));
         else if (a == "--no-turn-checkpoint") cfg.enable_turn_checkpoint = false;
         else if (a == "--no-graph") cfg.use_graph = false;
+        else if (a == "--eviction-guard") {
+            const std::string v = need(i, "--eviction-guard");
+            if (v == "on" || v == "1" || v == "true") cfg.enable_eviction_guard = true;
+            else if (v == "off" || v == "0" || v == "false") cfg.enable_eviction_guard = false;
+            else {
+                std::fprintf(stderr, "architec-m5: --eviction-guard must be on or off (got '%s')\n", v.c_str());
+                return 2;
+            }
+        } else if (a == "--no-eviction-guard") cfg.enable_eviction_guard = false;
         else if (a == "--profile-stages") cfg.profile_stages = true;
         else if (a == "--pack-cache") cfg.pack_cache_path = need(i, "--pack-cache");
         else if (a == "--dynamic-l1") {
@@ -1081,7 +1201,7 @@ int main(int argc, char** argv) {
         } else if (a == "--out-json") {
             out_json_path = need(i, "--out-json");
         } else if (a == "--version" || a == "-V") {
-            std::printf("architec-m5-1.16.0 (ArcHitecture-M5 Mistral 5 Nano 95B-A7B MXFP4)\n");
+            std::printf("%s (ArcHitecture-M5 Mistral 5 Nano 95B-A7B MXFP4)\n", kArchitecM5Version);
             return 0;
         } else if (a == "--help" || a == "-h") {
             std::fprintf(stderr,
@@ -1092,6 +1212,8 @@ int main(int argc, char** argv) {
                 "  --l1-slots <N>         Override L1 VRAM MXFP4 expert slots (-1 = auto)\n"
                 "  --trunk-precision <p>  Trunk 2D linear precision: fp8 (default) or bf16\n"
                 "  --vram-min-free-mib N  Target free VRAM headroom in MiB (default 1250)\n"
+                "  --eviction-guard on|off Enable/disable B70 VRAM eviction guard & WS trim (default on)\n"
+                "  --no-eviction-guard    Alias for --eviction-guard off\n"
                 "  --expert-profile <p>   Load non-uniform MoE activation frequency JSON\n"
                 "  --dump-expert-freq <p> Dump per-layer MoE activation counts JSON\n"
                 "  --max-think-frac <f>   Thinking budget cap fraction of max_tokens (default 0.75, 0=off)\n"
@@ -1130,9 +1252,10 @@ int main(int argc, char** argv) {
     const auto& pl = eng.placement_plan();
     const char* graph_str = eng.use_graph() ? (eng.doorbell_enabled() ? "on(doorbell)" : "on") : "off";
     std::fprintf(stderr,
-        "[architec-m5] loaded in %.1f ms | dev=%s | xmx=%s | graph=%s | dyn_l1=%s | spec=%s | mtp=%s | pf_stage=%s | ccd_cores=%d | pack_cache=%s | trunk=%s(out=%s) | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
+        "[architec-m5] loaded in %.1f ms | ver=%s | dev=%s | xmx=%s | evict_guard=%s | w_bf16=%llu B | graph=%s | dyn_l1=%s | spec=%s | mtp=%s | pf_stage=%s | ccd_cores=%d | pack_cache=%s | trunk=%s(out=%s) | L1=%u/%u slots (%.2f GiB) | HostCold=%u (%.2f GiB) | "
         "HostEmbd=%.2f GiB | VRAM_free=%llu MiB | profile=%s | cvec=%s\n",
-        load_ms, eng.device_name().c_str(), eng.xmx_enabled() ? "on" : "off", graph_str,
+        load_ms, kArchitecM5Version, eng.device_name().c_str(), eng.xmx_enabled() ? "on" : "off",
+        eng.eviction_guard_armed() ? "on" : "off", (unsigned long long) eng.xmx_w_bf16_bytes(), graph_str,
         eng.dynamic_l1_enabled() ? "on" : "off",
         archi_own::m5_spec::m5_spec_mode_name(eng.effective_spec_mode()),
         eng.mtp_status().c_str(),
@@ -1306,6 +1429,9 @@ int main(int argc, char** argv) {
                << "  \"mean_accepted_len\": " << mean_acc << ",\n"
                << "  \"spec_geardown_steps\": " << st.spec_geardown_steps << ",\n"
                << "  \"temperature\": " << bench_temp << ",\n"
+               << "  \"eviction_guard\": " << (eng.eviction_guard_armed() ? "true" : "false") << ",\n"
+               << "  \"xmx_w_bf16_bytes\": " << eng.xmx_w_bf16_bytes() << ",\n"
+               << "  \"vram_free_min_mib\": " << st.vram_free_min_mib << ",\n"
                << "  \"vram_free_mib\": " << eng.query_vram_free_mib() << "\n"
                << "}\n";
         }
@@ -1468,6 +1594,9 @@ int main(int argc, char** argv) {
                << "  \"spec_geardown_steps\": " << st.spec_geardown_steps << ",\n"
                << "  \"cvec_on\": " << ((rcv && eng.has_cvec()) ? "true" : "false") << ",\n"
                << "  \"temperature\": " << rtemp << ",\n"
+               << "  \"eviction_guard\": " << (eng.eviction_guard_armed() ? "true" : "false") << ",\n"
+               << "  \"xmx_w_bf16_bytes\": " << eng.xmx_w_bf16_bytes() << ",\n"
+               << "  \"vram_free_min_mib\": " << st.vram_free_min_mib << ",\n"
                << "  \"vram_free_mib\": " << eng.query_vram_free_mib() << "\n"
                << "}\n";
         }
