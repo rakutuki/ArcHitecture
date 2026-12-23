@@ -385,8 +385,23 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
     const uint64_t uma_dev_max_alloc = uma_zc_slab ? O::core_device_info(0).total_bytes : 0;
     const int64_t uma_reserve_mib = archi_own::q4_uma::resolve_uma_reserve_mib();
     const int64_t uma_graph_res_mib = archi_own::q4_uma::estimate_uma_graph_reserve_mib(o.spec);
+    const archi_own::q4_uma::UmaDxgiSharedCap uma_dxgi_cap =
+        uma_mode ? archi_own::q4_uma::get_cached_dxgi_shared_cap() : archi_own::q4_uma::UmaDxgiSharedCap{};
+    uint64_t uma_all_experts_bytes = 0;
+    if (uma_zc_slab) {
+        const auto& elay_u = O::kernels_cpu_expert_layout();
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const uint64_t b = (uint64_t) ((elay_u.blob_bytes(l) + 255) / 256 * 256);
+            uma_all_experts_bytes += b * (uint64_t) g.n_expert;
+        }
+    }
+    const uint64_t uma_mtp_bind_bytes =
+        (uma_zc_slab && !o.mtp.empty() && native_head.loaded())
+            ? (uint64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+            : 0ull;
     archi_own::q4_vram::VramBudgetResult vb_last{};
     archi_own::q4_uma::UmaBudgetResult uma_vb_last{};
+    bool uma_allres_logged = false;
     auto log_vram_budget = [&](const archi_own::q4_vram::VramBudgetResult& vb) {
         std::fprintf(stderr, "architec generate: vram_budget_mib=%lld fixed_used_mib=%llu effective_free_mib=%llu clamped=%d\n",
                      (long long) vb.budget_mib, (unsigned long long) (vb.fixed_used_bytes >> 20),
@@ -404,27 +419,68 @@ inline int run_xcache_init(V&& init_vars, Tail&& tail_) {
             const auto osm = archi_own::q4_uma::query_os_memory();
             const uint64_t vram_res_b = ((uint64_t) std::max(0, o.vram_reserve_mib) << 20);
             const int64_t uma_vis_res_mib = o.vision ? archi_own::q4_uma::kDefaultUmaVisionSidecarReserveMiB : 0;
+            const auto ar_plan = archi_own::q4_uma::plan_uma_all_resident_reserves(
+                uma_all_experts_bytes, uma_mtp_bind_bytes,
+                (uint64_t) start_free_b, (uint64_t) fb, osm.avail_phys_bytes, osm.valid,
+                budget_mib, uma_dev_max_alloc, osm.total_phys_bytes,
+                uma_reserve_mib, uma_graph_res_mib, uma_vis_res_mib,
+                uma_dxgi_cap.shared_system_bytes, uma_dxgi_cap.qvmi_budget_bytes);
+            const int64_t eff_os_res_mib = ar_plan.eff_os_reserve_mib;
+            const int64_t eff_graph_res_mib = ar_plan.eff_graph_reserve_mib;
             const auto ub = archi_own::q4_uma::plan_uma_cache_budget(
                 (uint64_t) start_free_b, (uint64_t) fb, osm.avail_phys_bytes, osm.valid,
-                budget_mib, vram_res_b, uma_reserve_mib, uma_graph_res_mib,
+                budget_mib, vram_res_b, eff_os_res_mib, eff_graph_res_mib,
                 uma_zc_slab, uma_dev_max_alloc, osm.total_phys_bytes,
-                archi::env::get(archi_own::q4_uma::kUmaWddmCapMibEnv), uma_vis_res_mib);
+                archi::env::get(archi_own::q4_uma::kUmaWddmCapMibEnv), uma_vis_res_mib,
+                uma_dxgi_cap.shared_system_bytes, uma_dxgi_cap.qvmi_budget_bytes,
+                /*allow_dxgi_extended_cap=*/ar_plan.eligible);
             uma_vb_last = ub;
             eff = (size_t) ub.effective_free_bytes;
             if (log) {
                 std::fprintf(stderr,
                              "architec: uma_budget: zc_slab=%d sycl_free=%lluMiB dev_max=%lluMiB avail_phys=%lluMiB "
-                             "os_reserve=%lldMiB graph_res=%lldMiB vision_res=%lldMiB wddm_cap=%lluMiB phys_cache_cap=%lluMiB "
-                             "effective_free=%lluMiB uma_clamped=%d\n",
+                             "os_reserve=%lldMiB graph_res=%lldMiB vision_res=%lldMiB wddm_total=%lldMiB(dxgi=%d) "
+                             "wddm_cap=%lluMiB phys_cache_cap=%lluMiB effective_free=%lluMiB uma_clamped=%d all_res_ready=%d\n",
                              uma_zc_slab ? 1 : 0,
                              (unsigned long long) (ub.sycl_free_bytes >> 20),
                              (unsigned long long) (uma_dev_max_alloc >> 20),
                              (unsigned long long) (ub.avail_phys_bytes >> 20),
-                             (long long) uma_reserve_mib, (long long) uma_graph_res_mib, (long long) uma_vis_res_mib,
+                             (long long) eff_os_res_mib, (long long) eff_graph_res_mib, (long long) uma_vis_res_mib,
+                             (long long) ub.wddm_total_mib, ub.dxgi_cap_used ? 1 : 0,
                              (unsigned long long) (ub.wddm_cache_cap_bytes >> 20),
                              (unsigned long long) (ub.phys_cache_cap_bytes >> 20),
                              (unsigned long long) (ub.effective_free_bytes >> 20),
-                             ub.uma_clamped ? 1 : 0);
+                             ub.uma_clamped ? 1 : 0, ar_plan.eligible ? 1 : 0);
+                if (!uma_allres_logged && uma_zc_slab && uma_all_experts_bytes > 0) {
+                    uma_allres_logged = true;
+                    const int64_t total_exp = g.n_layers * g.n_expert;
+                    if (ar_plan.eligible) {
+                        std::fprintf(stderr,
+                                     "architec: uma_all_resident: auto-enabled (dxgi_shared=%.2fGiB, wddm_total=%lldMiB, "
+                                     "avail_phys=%.2fGiB -> %lld/%lld L1 all-resident exec_res_ ready, L2=0, hotswap=off)\n",
+                                     uma_dxgi_cap.valid ? (double) uma_dxgi_cap.shared_system_bytes / 1073741824.0 : 0.0,
+                                     (long long) ub.wddm_total_mib,
+                                     (double) osm.avail_phys_bytes / 1073741824.0,
+                                     (long long) total_exp, (long long) total_exp);
+                    } else if (ar_plan.shared_cap_sufficient && !ar_plan.ram_sufficient) {
+                        std::fprintf(stderr,
+                                     "architec: uma_all_resident: partial fallback (dxgi_shared=%.2fGiB OK, "
+                                     "avail_phys=%.2fGiB; free +%llu MiB more RAM to unlock %lld/%lld all-resident exec_res_)\n",
+                                     uma_dxgi_cap.valid ? (double) uma_dxgi_cap.shared_system_bytes / 1073741824.0 : 0.0,
+                                     (double) osm.avail_phys_bytes / 1073741824.0,
+                                     (unsigned long long) ar_plan.missing_ram_mib,
+                                     (long long) total_exp, (long long) total_exp);
+                    } else if (!ar_plan.shared_cap_sufficient) {
+                        std::fprintf(stderr,
+                                     "architec: uma_all_resident: partial fallback (dxgi_shared=%.2fGiB / wddm_total=%lldMiB "
+                                     "< 22.5 GiB all-resident threshold; raise Intel Graphics shared GPU cap to 24 GB "
+                                     "and keep +%llu MiB free RAM to unlock %lld/%lld exec_res_)\n",
+                                     uma_dxgi_cap.valid ? (double) uma_dxgi_cap.shared_system_bytes / 1073741824.0 : 0.0,
+                                     (long long) ub.wddm_total_mib,
+                                     (unsigned long long) ar_plan.missing_ram_mib,
+                                     (long long) total_exp, (long long) total_exp);
+                    }
+                }
             }
         }
         return eff;

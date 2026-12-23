@@ -58,6 +58,8 @@
 #include "q4_vram_budget.hpp"
 #include "q4_uma_policy_q4.hpp"
 #include "q4_selective_spirv_q4.hpp"
+#include "../../memory/native_dense_plan_b70.hpp"
+#include "../../runtime/verify_ext_b70.hpp"
 #include "../weights/mtp_gguf_q4.hpp"
 #include "../../runtime/adapt_tier_b70.hpp"
 #include "../../runtime/batch_scheduler_b70.hpp"
@@ -958,10 +960,32 @@ inline int run_startup_init(B& init_b, Tail&& tail_) {
                 o.mtp_max_t = ud.mtp_max_t;
                 o.vram_reserve_mib = ud.vram_reserve_mib;
                 const auto osm = archi_own::q4_uma::query_os_memory();
+                // Phase Q-UMA1 (4-Layer Safety Layer 3A): hard stop at startup when OS avail_phys < 3.0 GiB on UMA
+                // to prevent WDDM virtual-memory exhaustion and system freeze before any weights or slabs allocate.
+                if (!archi_own::q4_uma::uma_startup_ram_ok(osm.avail_phys_bytes, osm.valid)) {
+                    std::fprintf(stderr,
+                                 "architec: uma_safety_guard: FATAL startup aborted — OS available physical RAM "
+                                 "(%.2f GiB) is below the 3.00 GiB UMA hard safety floor. Close background apps or "
+                                 "wait for previous process memory reclamation before launching.\n",
+                                 (double) osm.avail_phys_bytes / 1073741824.0);
+                    return 1;
+                }
+                // Phase Q-UMA1 (4-Layer Safety Layer 3B): arm pre-capture graph guard (avail_phys < 2.0 GiB -> degrade T).
+                archi_own::verify_ext_b70::set_uma_graph_capture_guard(&archi_own::q4_uma::uma_graph_capture_ram_ok_live);
+                const auto dxgi_cap = archi_own::q4_uma::query_uma_dxgi_shared_cap();
+                archi_own::q4_uma::set_cached_dxgi_shared_cap(dxgi_cap);
+                // Phase Q-UMA1: on UMA iGPU (especially 24 GiB+ extended shared cap), prefer ARCHI_HC_Q8=Auto -> Q8_0
+                // so side-loaded BF16 HC projections (~0.62 GiB) are reliably freed back to the expert cache.
+                archi_own::native_dense_plan_b70::set_uma_auto_hc_q8(
+                    !dxgi_cap.valid || dxgi_cap.shared_system_bytes >= archi_own::q4_uma::kUmaAllResidentSharedMinBytes ||
+                    archi_own::q4_uma::uma_zerocopy_slab_enabled(gi.integrated));
                 std::fprintf(stderr,
-                             "architec: uma_policy: active=1 device=%s avail_phys=%.2fGiB reserve=%lldMiB "
-                             "graph_res=%lldMiB pool_workers=%d pcie_frac=%.2f spec=%d suffix=%d chain=%d direct_io=1\n",
+                             "architec: uma_policy: active=1 device=%s avail_phys=%.2fGiB dxgi_shared=%.2fGiB "
+                             "dxgi_budget=%.2fGiB reserve=%lldMiB graph_res=%lldMiB pool_workers=%d pcie_frac=%.2f "
+                             "spec=%d suffix=%d chain=%d direct_io=1\n",
                              gi.name.c_str(), osm.valid ? (double) osm.avail_phys_bytes / 1073741824.0 : 0.0,
+                             dxgi_cap.valid ? (double) dxgi_cap.shared_system_bytes / 1073741824.0 : 0.0,
+                             dxgi_cap.valid ? (double) dxgi_cap.qvmi_budget_bytes / 1073741824.0 : 0.0,
                              (long long) ud.os_safety_reserve_mib, (long long) ud.graph_reserve_mib,
                              o.pool_workers, o.pcie_frac, o.spec, o.suffix_draft, o.lookup_chain);
             }

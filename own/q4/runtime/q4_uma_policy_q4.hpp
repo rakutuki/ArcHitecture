@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -68,6 +69,22 @@ inline constexpr const char* kUmaHotswapMinGainEnv = "ARCHI_UMA_HOTSWAP_MIN_GAIN
 
 /// Default OS physical RAM safety reserve kept free on UMA devices (3.0 GiB = 3072 MiB).
 inline constexpr int64_t kDefaultUmaSafetyReserveMiB = 3072;
+/// Phase Q-UMA1 (4-Layer Safety): OS physical RAM safety reserve when 24 GiB+ shared GPU cap allows 100% all-resident
+/// L1 (`exec_res_`). Strict 2048 + 1024 = 3072 MiB margin required before unlocking 24 GB DXGI cap (tight tier removed).
+inline constexpr int64_t kAllResidentUmaSafetyReserveMiB = 2048;
+/// Phase Q-UMA1 (4-Layer Safety): SYCL Graph reserve for zero-doorbell all-resident single graphs `exec_res_[1..4]`.
+inline constexpr int64_t kAllResidentUmaGraphReserveMiB = 1024;
+/// Phase Q-UMA1 (4-Layer Safety): Partial-resident segmented graph reserve at W=4 (40-layer segmented graphs take ~2.5-3.0 GiB).
+inline constexpr int64_t kPartialUmaGraphReserveW4MiB = 3072;
+/// Phase Q-UMA1 (4-Layer Safety): Hard physical RAM safety floors on UMA.
+inline constexpr uint64_t kUmaStartupHardFloorBytes = 3072ull << 20;   ///< 3.0 GiB: abort startup immediately
+inline constexpr uint64_t kUmaGraphCaptureFloorBytes = 2048ull << 20;  ///< 2.0 GiB: refuse new graph capture (T > 1)
+inline constexpr uint64_t kUmaL2DropFloorBytes = 1536ull << 20;        ///< 1.5 GiB: release L2 cache during decode
+inline constexpr uint64_t kUmaRuntimeAbortFloorBytes = 768ull << 20;   ///< 768 MiB: abort active generation safely
+/// Phase Q-UMA1: minimum DXGI SharedSystemMemory (22.5 GiB = 23040 MiB) to treat an iGPU as 24 GB extended UMA.
+inline constexpr uint64_t kUmaAllResidentSharedMinBytes = 23040ull << 20;
+/// Phase Q-UMA1: WDDM internal overhead margin subtracted from DXGI SharedSystemMemory (1.0 GiB = 1024 MiB).
+inline constexpr uint64_t kUmaDxgiWddmMarginBytes = 1024ull << 20;
 /// Extra physical RAM reserve when `--vision` is enabled on UMA (`architec-vision.exe` + `mmproj-Q8_0` sidecar ~950 MiB).
 inline constexpr int64_t kDefaultUmaVisionSidecarReserveMiB = 1024;
 /// Extra L2 auto-sizing floor when `--vision` is enabled on UMA (covers lazy `architec-vision.exe` + post-init graph capture).
@@ -158,6 +175,221 @@ inline OsMemorySnapshot query_os_memory() {
     return s;
 }
 
+/// Phase Q-UMA1: Dynamic DXGI shared GPU memory cap snapshot (zero static dxgi.dll PE import).
+struct UmaDxgiSharedCap {
+    uint64_t shared_system_bytes = 0;  ///< DXGI_ADAPTER_DESC1::SharedSystemMemory (e.g. 23.96 GiB on 24 GB cap)
+    uint64_t qvmi_budget_bytes = 0;    ///< max(NON_LOCAL.Budget, LOCAL.Budget) from IDXGIAdapter3::QueryVideoMemoryInfo
+    uint64_t dedicated_vram_bytes = 0; ///< DXGI_ADAPTER_DESC1::DedicatedVideoMemory
+    uint32_t vendor_id = 0;
+    bool valid = false;
+};
+
+#ifdef _WIN32
+namespace detail_dxgi_uma {
+
+struct MinimalAdapterDesc1 {
+    wchar_t Description[128];
+    UINT VendorId;
+    UINT DeviceId;
+    UINT SubSysId;
+    UINT Revision;
+    SIZE_T DedicatedVideoMemory;
+    SIZE_T DedicatedSystemMemory;
+    SIZE_T SharedSystemMemory;
+    LUID AdapterLuid;
+    UINT Flags;
+};
+
+struct MinimalQueryVideoMemoryInfo {
+    UINT64 Budget;
+    UINT64 CurrentUsage;
+    UINT64 AvailableForReservation;
+    UINT64 CurrentReservation;
+};
+
+struct MinimalAdapter1Vtbl {
+    HRESULT(STDMETHODCALLTYPE* QueryInterface)(void*, REFIID, void**);
+    ULONG(STDMETHODCALLTYPE* AddRef)(void*);
+    ULONG(STDMETHODCALLTYPE* Release)(void*);
+    HRESULT(STDMETHODCALLTYPE* SetPrivateData)(void*, REFGUID, UINT, const void*);
+    HRESULT(STDMETHODCALLTYPE* SetPrivateDataInterface)(void*, REFGUID, const void*);
+    HRESULT(STDMETHODCALLTYPE* GetPrivateData)(void*, REFGUID, UINT*, void*);
+    HRESULT(STDMETHODCALLTYPE* GetParent)(void*, REFIID, void**);
+    HRESULT(STDMETHODCALLTYPE* EnumOutputs)(void*, UINT, void**);
+    HRESULT(STDMETHODCALLTYPE* GetDesc)(void*, void*);
+    HRESULT(STDMETHODCALLTYPE* CheckInterfaceSupport)(void*, REFGUID, LARGE_INTEGER*);
+    HRESULT(STDMETHODCALLTYPE* GetDesc1)(void*, MinimalAdapterDesc1*);
+};
+
+struct MinimalAdapter1 {
+    MinimalAdapter1Vtbl* lpVtbl;
+};
+
+struct MinimalAdapter3Vtbl {
+    HRESULT(STDMETHODCALLTYPE* QueryInterface)(void*, REFIID, void**);
+    ULONG(STDMETHODCALLTYPE* AddRef)(void*);
+    ULONG(STDMETHODCALLTYPE* Release)(void*);
+    HRESULT(STDMETHODCALLTYPE* SetPrivateData)(void*, REFGUID, UINT, const void*);
+    HRESULT(STDMETHODCALLTYPE* SetPrivateDataInterface)(void*, REFGUID, const void*);
+    HRESULT(STDMETHODCALLTYPE* GetPrivateData)(void*, REFGUID, UINT*, void*);
+    HRESULT(STDMETHODCALLTYPE* GetParent)(void*, REFIID, void**);
+    HRESULT(STDMETHODCALLTYPE* EnumOutputs)(void*, UINT, void**);
+    HRESULT(STDMETHODCALLTYPE* GetDesc)(void*, void*);
+    HRESULT(STDMETHODCALLTYPE* CheckInterfaceSupport)(void*, REFGUID, LARGE_INTEGER*);
+    HRESULT(STDMETHODCALLTYPE* GetDesc1)(void*, MinimalAdapterDesc1*);
+    HRESULT(STDMETHODCALLTYPE* GetDesc2)(void*, void*);
+    HRESULT(STDMETHODCALLTYPE* RegisterHardwareContentProtectionTeardownStatusEvent)(void*, HANDLE, DWORD*);
+    void(STDMETHODCALLTYPE* UnregisterHardwareContentProtectionTeardownStatus)(void*, DWORD);
+    HRESULT(STDMETHODCALLTYPE* QueryVideoMemoryInfo)(void*, UINT, UINT, MinimalQueryVideoMemoryInfo*);
+};
+
+struct MinimalAdapter3 {
+    MinimalAdapter3Vtbl* lpVtbl;
+};
+
+struct MinimalFactory1Vtbl {
+    HRESULT(STDMETHODCALLTYPE* QueryInterface)(void*, REFIID, void**);
+    ULONG(STDMETHODCALLTYPE* AddRef)(void*);
+    ULONG(STDMETHODCALLTYPE* Release)(void*);
+    HRESULT(STDMETHODCALLTYPE* SetPrivateData)(void*, REFGUID, UINT, const void*);
+    HRESULT(STDMETHODCALLTYPE* SetPrivateDataInterface)(void*, REFGUID, const void*);
+    HRESULT(STDMETHODCALLTYPE* GetPrivateData)(void*, REFGUID, UINT*, void*);
+    HRESULT(STDMETHODCALLTYPE* GetParent)(void*, REFIID, void**);
+    HRESULT(STDMETHODCALLTYPE* EnumAdapters)(void*, UINT, void**);
+    HRESULT(STDMETHODCALLTYPE* MakeWindowAssociation)(void*, HWND, UINT);
+    HRESULT(STDMETHODCALLTYPE* GetWindowAssociation)(void*, HWND*);
+    HRESULT(STDMETHODCALLTYPE* CreateSwapChain)(void*, void*, void*, void**);
+    HRESULT(STDMETHODCALLTYPE* CreateSoftwareAdapter)(void*, HMODULE, void**);
+    HRESULT(STDMETHODCALLTYPE* EnumAdapters1)(void*, UINT, MinimalAdapter1**);
+};
+
+struct MinimalFactory1 {
+    MinimalFactory1Vtbl* lpVtbl;
+};
+
+inline const GUID kIidDxgiFactory1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+inline const GUID kIidDxgiAdapter3 = {0x645967a4, 0x1392, 0x4310, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
+
+}  // namespace detail_dxgi_uma
+#endif
+
+/// Dynamically probe the integrated GPU's DXGI SharedSystemMemory and QueryVideoMemoryInfo budget.
+/// Uses LoadLibraryW(L"dxgi.dll") + GetProcAddress("CreateDXGIFactory1") so zero static dxgi.dll PE import is added.
+/// Note: On Windows WDDM UMA iGPUs (e.g. Arc 140V), QueryVideoMemoryInfo reports the unified GPU budget under
+/// DXGI_MEMORY_SEGMENT_GROUP_LOCAL (0) while NON_LOCAL (1) is 0; we query both and take the larger non-zero budget.
+inline UmaDxgiSharedCap query_uma_dxgi_shared_cap() {
+    UmaDxgiSharedCap out{};
+#ifdef _WIN32
+    using PfnCreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+    HMODULE h_dxgi = ::LoadLibraryW(L"dxgi.dll");
+    if (h_dxgi == nullptr) return out;
+    auto fn = reinterpret_cast<PfnCreateDXGIFactory1>(reinterpret_cast<void*>(::GetProcAddress(h_dxgi, "CreateDXGIFactory1")));
+    if (fn != nullptr) {
+        detail_dxgi_uma::MinimalFactory1* fac = nullptr;
+        if (SUCCEEDED(fn(detail_dxgi_uma::kIidDxgiFactory1, reinterpret_cast<void**>(&fac))) && fac != nullptr) {
+            UmaDxgiSharedCap best_intel_igpu{};
+            UmaDxgiSharedCap best_any_hw{};
+            for (UINT idx = 0; idx < 16; ++idx) {
+                detail_dxgi_uma::MinimalAdapter1* ad = nullptr;
+                if (FAILED(fac->lpVtbl->EnumAdapters1(fac, idx, &ad)) || ad == nullptr) break;
+                detail_dxgi_uma::MinimalAdapterDesc1 desc{};
+                if (SUCCEEDED(ad->lpVtbl->GetDesc1(ad, &desc))) {
+                    const bool is_sw = (desc.Flags & 2u) != 0u;  // DXGI_ADAPTER_FLAG_SOFTWARE
+                    if (!is_sw && desc.SharedSystemMemory > 0) {
+                        UmaDxgiSharedCap cur{};
+                        cur.shared_system_bytes = static_cast<uint64_t>(desc.SharedSystemMemory);
+                        cur.dedicated_vram_bytes = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+                        cur.vendor_id = static_cast<uint32_t>(desc.VendorId);
+                        cur.valid = true;
+                        detail_dxgi_uma::MinimalAdapter3* ad3 = nullptr;
+                        if (SUCCEEDED(ad->lpVtbl->QueryInterface(ad, detail_dxgi_uma::kIidDxgiAdapter3,
+                                                                 reinterpret_cast<void**>(&ad3))) &&
+                            ad3 != nullptr) {
+                            detail_dxgi_uma::MinimalQueryVideoMemoryInfo nl{};
+                            detail_dxgi_uma::MinimalQueryVideoMemoryInfo loc{};
+                            uint64_t best_b = 0;
+                            if (SUCCEEDED(ad3->lpVtbl->QueryVideoMemoryInfo(ad3, 0, 1 /*NON_LOCAL*/, &nl))) {
+                                best_b = std::max(best_b, static_cast<uint64_t>(nl.Budget));
+                            }
+                            if (SUCCEEDED(ad3->lpVtbl->QueryVideoMemoryInfo(ad3, 0, 0 /*LOCAL*/, &loc))) {
+                                best_b = std::max(best_b, static_cast<uint64_t>(loc.Budget));
+                            }
+                            cur.qvmi_budget_bytes = best_b;
+                            ad3->lpVtbl->Release(ad3);
+                        }
+                        if (!best_any_hw.valid) best_any_hw = cur;
+                        const bool is_intel_igpu =
+                            (cur.vendor_id == 0x8086u && cur.dedicated_vram_bytes < (2ull << 30));
+                        if (is_intel_igpu &&
+                            (!best_intel_igpu.valid || cur.shared_system_bytes > best_intel_igpu.shared_system_bytes)) {
+                            best_intel_igpu = cur;
+                        }
+                    }
+                }
+                ad->lpVtbl->Release(ad);
+            }
+            fac->lpVtbl->Release(fac);
+            out = best_intel_igpu.valid ? best_intel_igpu : best_any_hw;
+        }
+    }
+    ::FreeLibrary(h_dxgi);
+#endif
+    return out;
+}
+
+inline std::atomic<uint64_t>& cached_dxgi_shared_slot() {
+    static std::atomic<uint64_t> v{0};
+    return v;
+}
+inline std::atomic<uint64_t>& cached_dxgi_budget_slot() {
+    static std::atomic<uint64_t> v{0};
+    return v;
+}
+inline void set_cached_dxgi_shared_cap(const UmaDxgiSharedCap& c) {
+    cached_dxgi_shared_slot().store(c.valid ? c.shared_system_bytes : 0ull, std::memory_order_relaxed);
+    cached_dxgi_budget_slot().store(c.valid ? c.qvmi_budget_bytes : 0ull, std::memory_order_relaxed);
+}
+inline UmaDxgiSharedCap get_cached_dxgi_shared_cap() {
+    UmaDxgiSharedCap c{};
+    c.shared_system_bytes = cached_dxgi_shared_slot().load(std::memory_order_relaxed);
+    c.qvmi_budget_bytes = cached_dxgi_budget_slot().load(std::memory_order_relaxed);
+    c.valid = c.shared_system_bytes > 0;
+    return c;
+}
+
+/// Resolve total WDDM GPU USM ceiling in MiB (0 = unlimited).
+/// Priority:
+///   1. Explicit `ARCHI_UMA_WDDM_CAP_MIB` environment variable (always wins; 0 disables cap).
+///   2. Dynamic DXGI SharedSystemMemory minus 1024 MiB WDDM margin (bounded by QVMI budget when available),
+///      preserving the legacy `total_phys / 2 + 1024 MiB` floor on default 50%-cap 32 GiB hosts so 18 GiB / default
+///      hosts never regress expert slots while 24 GiB+ extended UMA unlocks ~22.96 GiB (23,509 MiB).
+///   3. Legacy fallback `total_phys / 2 + 1024 MiB` when DXGI probe is unavailable.
+inline int64_t resolve_uma_wddm_total_mib(uint64_t total_phys_bytes, const char* wddm_cap_env,
+                                          uint64_t dxgi_shared_bytes = 0, uint64_t dxgi_budget_bytes = 0,
+                                          bool* dxgi_used_out = nullptr) {
+    if (dxgi_used_out != nullptr) *dxgi_used_out = false;
+    if (wddm_cap_env != nullptr && wddm_cap_env[0] != '\0') {
+        return archi_own::q4_vram::detail::parse_nonneg(wddm_cap_env);
+    }
+    const int64_t fallback_mib =
+        total_phys_bytes > 0 ? ((int64_t) ((total_phys_bytes >> 20) / 2) + 1024) : -1;
+    if (dxgi_shared_bytes > 0) {
+        const uint64_t shared_eff_b = dxgi_shared_bytes > kUmaDxgiWddmMarginBytes
+                                          ? (dxgi_shared_bytes - kUmaDxgiWddmMarginBytes)
+                                          : 0ull;
+        const uint64_t dxgi_eff_b =
+            (dxgi_budget_bytes > 0) ? std::min(shared_eff_b, dxgi_budget_bytes) : shared_eff_b;
+        const int64_t dxgi_mib = (int64_t) (dxgi_eff_b >> 20);
+        // On extended shared-cap configurations (e.g. 24 GB Intel Graphics Center override -> 23.96 GiB) or whenever
+        // DXGI reports a higher safe cap than the 50% heuristic, use the DXGI-derived ceiling directly.
+        if (dxgi_mib > 0 && (dxgi_shared_bytes >= kUmaAllResidentSharedMinBytes || fallback_mib <= 0 || dxgi_mib > fallback_mib)) {
+            if (dxgi_used_out != nullptr) *dxgi_used_out = true;
+            return dxgi_mib;
+        }
+    }
+    return fallback_mib;
+}
+
 /// Resolve OS safety reserve in MiB (default 3072 MiB = 3.0 GiB; ARCHI_UMA_RESERVE_MIB overrides, clamped to [512, 16384]).
 inline int64_t resolve_uma_reserve_mib(const char* env_val = archi::env::get(kUmaReserveMibEnv)) {
     const int64_t v = detail::parse_nonneg_i64(env_val, kDefaultUmaSafetyReserveMiB);
@@ -170,18 +402,46 @@ inline int resolve_uma_max_spec(const char* env_val = archi::env::get(kUmaMaxSpe
     return (int) std::clamp<int64_t>(v, 1, 8);
 }
 
-/// Estimate SYCL Graph capture reserve in MiB for the effective spec width on UMA.
-/// Segmented graphs cost ~250-350 MiB/window; zero-doorbell single graphs cost ~200-350 MiB/window.
+/// Estimate SYCL Graph capture reserve in MiB for the effective spec width on UMA partial residency (segmented graphs).
+/// Phase Q-UMA1 (4-Layer Safety): 40-layer segmented graphs consume ~2.5-3.0 GiB across W=1..4 on WDDM UMA, so
+/// reserve 3072 MiB at W=4 (1536 at W<=2, 2304 at W=3, 768*W for W>4) to prevent virtual-memory exhaustion.
 inline int64_t estimate_uma_graph_reserve_mib(int effective_spec,
                                               const char* env_val = archi::env::get(kUmaGraphReserveMibEnv)) {
     const int64_t override_v = archi_own::q4_vram::detail::parse_nonneg(env_val);
     if (override_v >= 0) return std::clamp<int64_t>(override_v, 0, 8192);
     const int win = std::clamp(effective_spec > 0 ? effective_spec : 2, 1, 8);
-    // T=1..2: 640 MiB, T=3: 896 MiB, T=4: 1152 MiB, T>4: 320 MiB/win
-    if (win <= 2) return 640;
-    if (win == 3) return 896;
-    if (win == 4) return 1152;
-    return (int64_t) win * 320;
+    if (win <= 2) return 1536;
+    if (win == 3) return 2304;
+    if (win == 4) return kPartialUmaGraphReserveW4MiB;
+    return (int64_t) win * 768;
+}
+
+/// Phase Q-UMA1 (4-Layer Safety): Layer 3 runtime physical RAM guards.
+enum class UmaRamPressure { Ok, DropL2, AbortRequest };
+
+inline bool uma_startup_ram_ok(uint64_t avail_phys_bytes, bool avail_valid) {
+    return !avail_valid || avail_phys_bytes >= kUmaStartupHardFloorBytes;
+}
+
+inline bool uma_graph_capture_ram_ok(uint64_t avail_phys_bytes, bool avail_valid) {
+    return !avail_valid || avail_phys_bytes >= kUmaGraphCaptureFloorBytes;
+}
+
+inline bool uma_graph_capture_ram_ok_live() {
+    const auto osm = query_os_memory();
+    return uma_graph_capture_ram_ok(osm.avail_phys_bytes, osm.valid);
+}
+
+inline UmaRamPressure evaluate_uma_ram_pressure(uint64_t avail_phys_bytes, bool avail_valid) {
+    if (!avail_valid) return UmaRamPressure::Ok;
+    if (avail_phys_bytes < kUmaRuntimeAbortFloorBytes) return UmaRamPressure::AbortRequest;
+    if (avail_phys_bytes < kUmaL2DropFloorBytes) return UmaRamPressure::DropL2;
+    return UmaRamPressure::Ok;
+}
+
+inline UmaRamPressure evaluate_uma_ram_pressure_live() {
+    const auto osm = query_os_memory();
+    return evaluate_uma_ram_pressure(osm.avail_phys_bytes, osm.valid);
 }
 
 struct UmaPresetInput {
@@ -308,6 +568,8 @@ inline UmaPresetDecision resolve_uma_preset(const UmaPresetInput& in,
 
 struct UmaBudgetResult {
     bool uma_clamped = false;            ///< OS real-time avail_phys or WDDM residency cap clamped the cache budget
+    bool dxgi_cap_used = false;          ///< true when dynamic DXGI shared GPU cap determined wddm_total_mib
+    int64_t wddm_total_mib = 0;          ///< resolved total GPU USM ceiling in MiB (0 = unlimited)
     uint64_t sycl_free_bytes = 0;
     uint64_t avail_phys_bytes = 0;
     uint64_t os_reserve_bytes = 0;
@@ -319,9 +581,9 @@ struct UmaBudgetResult {
 
 /// Compute real-time physical-RAM-bounded effective_free_bytes for the expert cache on UMA.
 /// Ensures that after allocating `cache_bytes + graph_reserve_bytes`, the OS retains at least `os_reserve_mib`
-/// (default 3.0 GiB) of real physical RAM, AND on Windows WDDM stays within the empirical GPU residency ceiling
-/// (`total_phys / 2 + 1024 MiB` total GPU USM, minus fixed device allocations and 512 MiB post-cache headroom)
-/// so `verify: the device arena` never fails with UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY (39).
+/// (default 3.0 GiB, or 1.75 GiB when all-resident `exec_res_` mode fits safely) of real physical RAM, AND on
+/// Windows WDDM stays within the GPU residency ceiling (dynamic DXGI SharedSystemMemory when available, falling back
+/// to `total_phys / 2 + 1024 MiB`) so `verify: the device arena` never fails with UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY.
 ///
 /// Override WDDM cap via `ARCHI_UMA_WDDM_CAP_MIB` (`0` disables the WDDM cap; positive sets total GPU USM cap in MiB).
 inline UmaBudgetResult plan_uma_cache_budget(uint64_t start_free_b, uint64_t sycl_cur_free_b,
@@ -331,7 +593,10 @@ inline UmaBudgetResult plan_uma_cache_budget(uint64_t start_free_b, uint64_t syc
                                              bool use_usm_host_slab = false, uint64_t device_max_alloc_b = 0,
                                              uint64_t total_phys_bytes = 0,
                                              const char* wddm_cap_env = archi::env::get(kUmaWddmCapMibEnv),
-                                             int64_t vision_reserve_mib = 0) {
+                                             int64_t vision_reserve_mib = 0,
+                                             uint64_t dxgi_shared_bytes = 0,
+                                             uint64_t dxgi_budget_bytes = 0,
+                                             bool allow_dxgi_extended_cap = true) {
     UmaBudgetResult r;
     r.sycl_free_bytes = sycl_cur_free_b;
     r.avail_phys_bytes = cur_avail_phys_b;
@@ -341,7 +606,7 @@ inline UmaBudgetResult plan_uma_cache_budget(uint64_t start_free_b, uint64_t syc
 
     // When allocating the expert cache in `usm_host` on UMA (Stage S1-2), bypass the legacy 50% WDDM `apply_uma_limit`
     // cap embedded in `sycl_cur_free_b` and bound instead by `device_max_alloc_b` (22.08 GiB on Arc 140V), real-time
-    // OS physical RAM availability, and the empirical WDDM total GPU residency ceiling.
+    // OS physical RAM availability, and the WDDM total GPU residency ceiling.
     uint64_t base_free = sycl_cur_free_b;
     if (use_usm_host_slab && device_max_alloc_b > 0) {
         base_free = std::max(sycl_cur_free_b, device_max_alloc_b);
@@ -369,16 +634,18 @@ inline UmaBudgetResult plan_uma_cache_budget(uint64_t start_free_b, uint64_t syc
         r.phys_cache_cap_bytes = std::min(r.phys_cache_cap_bytes, device_max_alloc_b);
     }
 
-    // Empirical Windows WDDM GPU residency ceiling (258V 32 GB hardware sweep: 17.10 GiB PASS, 17.50 GiB OOM-39).
-    // Default total GPU USM ceiling = total_phys / 2 + 1024 MiB (16.76 GiB on 32 GB -> ~12.0-12.4 GiB cache;
-    // 33.0 GiB on 64 GB -> fits full 16.25 GiB all-resident zero-doorbell single graph automatically).
+    // Windows WDDM GPU residency ceiling:
+    // Phase Q-UMA1 (4-Layer Safety): Unlock the extended 24 GiB DXGI ceiling ONLY when `allow_dxgi_extended_cap` is
+    // true (100% all-resident exec_res_ qualified). On partial-resident fallback, cap strictly at legacy
+    // `total_phys / 2 + 1024 MiB` so partial segmented graphs never overcommit WDDM virtual memory.
     if (use_usm_host_slab && explicit_budget_mib <= 0) {
-        int64_t wddm_total_mib = -1;
-        if (wddm_cap_env != nullptr && wddm_cap_env[0] != '\0') {
-            wddm_total_mib = archi_own::q4_vram::detail::parse_nonneg(wddm_cap_env);
-        } else if (total_phys_bytes > 0) {
-            wddm_total_mib = (int64_t) ((total_phys_bytes >> 20) / 2) + 1024;
-        }
+        bool dxgi_used = false;
+        const uint64_t eff_dxgi_shared = allow_dxgi_extended_cap ? dxgi_shared_bytes : 0ull;
+        const uint64_t eff_dxgi_budget = allow_dxgi_extended_cap ? dxgi_budget_bytes : 0ull;
+        const int64_t wddm_total_mib =
+            resolve_uma_wddm_total_mib(total_phys_bytes, wddm_cap_env, eff_dxgi_shared, eff_dxgi_budget, &dxgi_used);
+        r.dxgi_cap_used = dxgi_used;
+        r.wddm_total_mib = wddm_total_mib > 0 ? wddm_total_mib : 0;
         if (wddm_total_mib > 0) {
             const uint64_t wddm_total_b = (uint64_t) wddm_total_mib << 20;
             const uint64_t fixed_gpu_b = start_free_b > sycl_cur_free_b ? (start_free_b - sycl_cur_free_b) : 0;
@@ -397,6 +664,81 @@ inline UmaBudgetResult plan_uma_cache_budget(uint64_t start_free_b, uint64_t syc
     r.effective_free_bytes = std::min(base_free, uma_effective);
     r.uma_clamped = r.effective_free_bytes < base_free;
     return r;
+}
+
+/// Phase Q-UMA1: Pre-check whether a 24 GiB+ UMA host can fit 100% of all model experts in L1 safely with
+/// zero-doorbell `exec_res_` reserves (1792 MiB OS + 768 MiB graph), without overriding explicit user env vars.
+struct UmaAllResidentPlan {
+    bool eligible = false;               ///< true -> auto-activate all-resident reserves & L2=0 / hotswap=off
+    bool env_overridden = false;         ///< true -> user set ARCHI_UMA_RESERVE_MIB or ARCHI_UMA_GRAPH_RESERVE_MIB
+    bool shared_cap_sufficient = false;  ///< true -> WDDM shared GPU ceiling fits fixed + all experts + headroom
+    bool ram_sufficient = false;         ///< true -> real-time avail_phys fits all experts + safe all-resident reserves
+    int64_t eff_os_reserve_mib = kDefaultUmaSafetyReserveMiB;
+    int64_t eff_graph_reserve_mib = kDefaultUmaGraphReserveMiB;
+    uint64_t missing_ram_mib = 0;        ///< additional free RAM (MiB) needed to reach 100% all-resident exec_res_
+    uint64_t missing_wddm_mib = 0;       ///< additional shared GPU cap (MiB) needed when WDDM cap is the bottleneck
+};
+
+inline UmaAllResidentPlan plan_uma_all_resident_reserves(
+    uint64_t total_experts_bytes, uint64_t extra_reserved_bytes,
+    uint64_t start_free_b, uint64_t sycl_cur_free_b,
+    uint64_t cur_avail_phys_b, bool avail_phys_valid,
+    int64_t explicit_budget_mib, uint64_t device_max_alloc_b,
+    uint64_t total_phys_bytes, int64_t base_os_reserve_mib, int64_t base_graph_reserve_mib,
+    int64_t vision_reserve_mib = 0,
+    uint64_t dxgi_shared_bytes = 0, uint64_t dxgi_budget_bytes = 0,
+    const char* reserve_env = archi::env::get(kUmaReserveMibEnv),
+    const char* graph_res_env = archi::env::get(kUmaGraphReserveMibEnv),
+    const char* wddm_cap_env = archi::env::get(kUmaWddmCapMibEnv)) {
+    UmaAllResidentPlan p;
+    p.eff_os_reserve_mib = base_os_reserve_mib;
+    p.eff_graph_reserve_mib = base_graph_reserve_mib;
+    if (total_experts_bytes == 0 || explicit_budget_mib > 0 || !avail_phys_valid) return p;
+
+    const bool has_res_env = (reserve_env != nullptr && reserve_env[0] != '\0');
+    const bool has_gres_env = (graph_res_env != nullptr && graph_res_env[0] != '\0');
+    p.env_overridden = has_res_env || has_gres_env;
+
+    const int64_t target_os_mib = has_res_env ? base_os_reserve_mib : kAllResidentUmaSafetyReserveMiB;
+    const int64_t target_graph_mib = has_gres_env ? base_graph_reserve_mib : kAllResidentUmaGraphReserveMiB;
+    const uint64_t need_cache_b = total_experts_bytes + extra_reserved_bytes;
+    // Strict 2048 + 1024 = 3072 MiB margin required right before expert cache allocation (no tight tier).
+    const uint64_t need_phys_b =
+        need_cache_b + (((uint64_t) std::max<int64_t>(0, target_os_mib + target_graph_mib + vision_reserve_mib)) << 20);
+
+    bool dxgi_used = false;
+    const int64_t wddm_total_mib =
+        resolve_uma_wddm_total_mib(total_phys_bytes, wddm_cap_env, dxgi_shared_bytes, dxgi_budget_bytes, &dxgi_used);
+    const uint64_t fixed_gpu_b = start_free_b > sycl_cur_free_b ? (start_free_b - sycl_cur_free_b) : 0;
+    constexpr uint64_t kPostCacheDevHeadroom = 512ull << 20;
+    uint64_t wddm_cap_b = (device_max_alloc_b > 0) ? device_max_alloc_b : UINT64_MAX;
+    if (wddm_total_mib > 0) {
+        const uint64_t wt_b = (uint64_t) wddm_total_mib << 20;
+        const uint64_t used_h = fixed_gpu_b + kPostCacheDevHeadroom;
+        const uint64_t c_b = wt_b > used_h ? (wt_b - used_h) : 0ull;
+        wddm_cap_b = std::min(wddm_cap_b, c_b);
+    }
+
+    p.shared_cap_sufficient = (wddm_cap_b >= need_cache_b) &&
+                              (wddm_total_mib == 0 || wddm_total_mib >= 22528 ||
+                               dxgi_shared_bytes >= kUmaAllResidentSharedMinBytes);
+    if (!p.shared_cap_sufficient && need_cache_b > wddm_cap_b) {
+        p.missing_wddm_mib = (need_cache_b - wddm_cap_b + (1ull << 20) - 1) >> 20;
+    }
+
+    p.ram_sufficient = (cur_avail_phys_b >= need_phys_b);
+    if (!p.ram_sufficient) {
+        p.missing_ram_mib = (need_phys_b - cur_avail_phys_b + (1ull << 20) - 1) >> 20;
+    }
+
+    if (p.shared_cap_sufficient && p.ram_sufficient) {
+        p.eligible = true;
+        if (!p.env_overridden) {
+            p.eff_os_reserve_mib = target_os_mib;
+            p.eff_graph_reserve_mib = target_graph_mib;
+        }
+    }
+    return p;
 }
 
 /// Decide whether `segmented_` should default to ON on an integrated GPU when ARCHI_VERIFY_SEGMENTED is unset.
@@ -462,6 +804,18 @@ inline bool uma_l1_hotswap_enabled(bool device_is_integrated,
                                    const char* force_env = archi::env::get(kUmaForceEnv)) {
     if (!uma_zerocopy_slab_enabled(device_is_integrated, slab_env, disable_env, force_env)) return false;
     if (hotswap_env != nullptr && hotswap_env[0] != '\0') return std::strcmp(hotswap_env, "0") != 0;
+    return true;
+}
+
+/// Phase Q-UMA1: Residency-aware hot-swap gate. When every expert is already resident in L1 (`all_resident == true`),
+/// automatically turns hot-swap OFF unless explicitly forced via `ARCHI_UMA_L1_HOTSWAP=1`.
+inline bool uma_l1_hotswap_enabled_for_residency(bool device_is_integrated, bool all_resident,
+                                                 const char* hotswap_env = archi::env::get(kUmaL1HotswapEnv),
+                                                 const char* slab_env = archi::env::get(kUmaZeroCopySlabEnv),
+                                                 const char* disable_env = archi::env::get(kUmaDisableEnv),
+                                                 const char* force_env = archi::env::get(kUmaForceEnv)) {
+    if (!uma_l1_hotswap_enabled(device_is_integrated, hotswap_env, slab_env, disable_env, force_env)) return false;
+    if (all_resident && (hotswap_env == nullptr || hotswap_env[0] == '\0')) return false;
     return true;
 }
 

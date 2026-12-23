@@ -558,7 +558,11 @@ bool load_dense(Ops& ops, DenseMembers& mem, TableMap& table_map, const std::vec
             size_t free_b = 0, total_b = 0;
             const double share = Ops::mem_info(&free_b, &total_b) && free_b + q8_bytes > 0
                                      ? (double) q8_bytes / (double) (free_b + q8_bytes) : 1.0;
-            if (!mem.hc_side && share > 0.05) {
+            if (mem.hc_side && ndp::uma_auto_hc_q8()) {
+                // Phase Q-UMA1: on UMA iGPU with side-loaded BF16 HC projections, keeping Q8_0 frees ~0.62 GiB back
+                // to the expert cache (critical for 10,240/10,240 all-resident exec_res_ on 24 GiB shared UMA).
+                std::fprintf(stderr, "architec: ARCHI_HC_Q8: UMA auto-enabled (side BF16 projections will be freed back to expert cache)\n");
+            } else if (!mem.hc_side && share > 0.05) {
                 std::fprintf(stderr, "architec: ARCHI_HC_Q8: the Q8_0 hyper-connection projections would take %.1f%% "
                                      "of the free VRAM from the expert cache: the BF16 read (ARCHI_HC_Q8=1 keeps "
                                      "them)\n", 100.0 * share);

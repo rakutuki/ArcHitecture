@@ -3,6 +3,7 @@
 // own/runtime/verify_ext_b70.hpp - Phase 16 Wave 2 Track H2-A2: Verifier host extensions.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -152,12 +153,37 @@ inline bool pipelined_done_run(bool fl_active, int64_t fl_k, int64_t fl_total, i
     return st == PollState::Done;
 }
 
-// Window capture VRAM headroom check.
+/// Phase Q-UMA1 (4-Layer Safety): Optional process-wide UMA RAM guard hook checked before capturing a new
+/// SYCL Command Graph for window width `T > 1` (nullptr on discrete GPUs -> zero overhead / 100% invariant).
+using UmaGraphCaptureGuardFn = bool (*)();
+
+inline std::atomic<UmaGraphCaptureGuardFn>& uma_graph_capture_guard_slot() {
+    static std::atomic<UmaGraphCaptureGuardFn> fn{nullptr};
+    return fn;
+}
+
+inline void set_uma_graph_capture_guard(UmaGraphCaptureGuardFn fn) {
+    uma_graph_capture_guard_slot().store(fn, std::memory_order_relaxed);
+}
+
+inline UmaGraphCaptureGuardFn get_uma_graph_capture_guard() {
+    return uma_graph_capture_guard_slot().load(std::memory_order_relaxed);
+}
+
+// Window capture VRAM + UMA OS physical RAM headroom check.
 template <typename HasCapturedFn, typename MemInfoFn>
 inline bool window_fits_check(int T, int max_t, size_t graph_bytes_max, HasCapturedFn&& has_captured,
                               MemInfoFn&& mem_info) {
     if (T < 1 || T > max_t) return false;
-    if (has_captured(T) || graph_bytes_max == 0) return true;
+    if (has_captured(T)) return true;
+    // Phase Q-UMA1 Layer 3B: before capturing ANY new graph for T > 1 on UMA (even when graph_bytes_max == 0 on
+    // the first capture), refuse if OS avail_phys < 2.0 GiB so callers degrade gracefully to smaller / captured T.
+    if (T > 1) {
+        if (const UmaGraphCaptureGuardFn guard = get_uma_graph_capture_guard(); guard != nullptr && !guard()) {
+            return false;
+        }
+    }
+    if (graph_bytes_max == 0) return true;
     size_t free_b = 0, total_b = 0;
     if (!mem_info(&free_b, &total_b)) return true;
     return free_b >= graph_bytes_max / 2 * 3 + ((size_t) 64 << 20);

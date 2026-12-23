@@ -816,12 +816,16 @@ inline int run_serve_mode(B& b) {
                 std::fprintf(stderr, "architec serve: uma_policy: direct cold decode dispatch ON (GPU-only cold fetch, 0 MapViewOfFile WS bloat)\n");
             }
         }
-        // Wave 6 Stage S1-2: direct 1x unbuffered slab writer for UMA zero-copy host-USM cache (adapt / refill / regrow).
-        // Shares Verifier's bounded non-WDDM L2 LRU/Victim RAM cache when available, avoiding MapViewOfFile WS bloat.
+        // Wave 6 Stage S1-2 / Phase Q-UMA1: direct 1x unbuffered slab writer for UMA zero-copy host-USM cache
+        // (adapt / refill / regrow). Skipped when every expert is already resident (`ver.all_resident()`) so
+        // 24 GB all-resident `exec_res_` stays pure zero-L2, zero-hotswap unless explicitly forced.
+        const bool all_res_sub = !host_res.empty() &&
+                                 std::all_of(host_res.begin(), host_res.end(), [](int32_t s) { return s >= 0; });
         archi_own::q4_uma_io::DirectColdReader uma_slab_io_owned;
         std::string uma_arena_path;
         if (n_stages == 1 && srcp == &arena_src && !arena_src.arena_file_path().empty() &&
-            archi_own::q4_uma::uma_zerocopy_slab_enabled(O::device_info(0).integrated)) {
+            archi_own::q4_uma::uma_zerocopy_slab_enabled(O::device_info(0).integrated) &&
+            !all_res_sub) {
             if (ver.uma_cold_reader_active()) {
                 uma_arena_path = arena_src.arena_file_path();
             } else {
@@ -1754,8 +1758,9 @@ inline int run_serve_mode(B& b) {
         // overwritten at once; anything that gives a slot away (a K/V growth, the VRAM command) calls adapt_quiesce.
         const bool a_arena = srcp == &arena_src;
         const bool uma_direct_hotswap =
-            a_arena && !multi_gpu && uma_slab_io.is_open() && !uma_arena_path.empty() && o.pipeline_windows < 2 &&
-            archi_own::q4_uma::uma_l1_hotswap_enabled(O::device_info(0).integrated);
+            a_arena && !multi_gpu && !all_res_sub && uma_slab_io.is_open() && !uma_arena_path.empty() &&
+            o.pipeline_windows < 2 &&
+            archi_own::q4_uma::uma_l1_hotswap_enabled_for_residency(O::device_info(0).integrated, all_res_sub);
         // as the blocking tier's exchange buffers; the arena has none, so its rounds are as large as the blocking tier's
         const int64_t a_cap = uma_direct_hotswap ? archi_own::q4_uma::resolve_uma_hotswap_cap(o.adapt_swaps)
                             : a_arena ? o.adapt_swaps : std::min<int64_t>(o.adapt_swaps, 96);

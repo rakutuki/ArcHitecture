@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +32,15 @@ inline HcQ8Mode parse_hc_q8_env(const char* v) {
     if (v == nullptr || *v == 0) return HcQ8Mode::Auto;
     return std::strtol(v, nullptr, 10) != 0 ? HcQ8Mode::On : HcQ8Mode::Off;
 }
+
+/// Phase Q-UMA1: process-wide hint set on UMA iGPU startup (especially 24 GiB+ shared cap) so `ARCHI_HC_Q8=Auto`
+/// with `hc_side` unconditionally frees BF16 HC projections back to the expert cache (never overrides `ARCHI_HC_Q8=0`).
+inline std::atomic<bool>& uma_auto_hc_q8_slot() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+inline void set_uma_auto_hc_q8(bool v) { uma_auto_hc_q8_slot().store(v, std::memory_order_relaxed); }
+inline bool uma_auto_hc_q8() { return uma_auto_hc_q8_slot().load(std::memory_order_relaxed); }
 
 inline bool parse_env_on(const char* v, bool dflt) {
     return v == nullptr || *v == 0 ? dflt : std::strtol(v, nullptr, 10) != 0;

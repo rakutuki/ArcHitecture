@@ -11,8 +11,10 @@
 #include "runtime/q4_ephemeral_q4.hpp"
 #include "runtime/cli_options_b70.hpp"
 #include "memory/q4_uma_direct_loader.hpp"
+#include "memory/native_dense_plan_b70.hpp"
 #include "runtime/b70_startup_policy.hpp"
 #include "runtime/q4_draft_vocab_util.hpp"
+#include "runtime/verify_ext_b70.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -558,6 +560,158 @@ void test_w7_4_ephemeral_confidential_mode() {
     chk(secret_str.empty(), "secure_zero_string wipes and empties string");
 }
 
+void test_quma1_dxgi_shared_cap_and_all_resident() {
+    namespace u = archi_own::q4_uma;
+    namespace ndp = archi_own::native_dense_plan_b70;
+    constexpr uint64_t GiB = 1024ull << 20;
+    constexpr uint64_t MiB = 1ull << 20;
+    const uint64_t total_32g = 32276ull << 20;  // 31.52 GiB (Core Ultra 7 258V)
+
+    // 1. Dynamic DXGI SharedSystemMemory resolution (24 GB cap vs 18 GB cap vs default 50% vs fallback vs env override)
+    bool dxgi_used = false;
+    const uint64_t dxgi_24g = 24533ull << 20;   // 23.958 GiB measured on 258V 24 GB override
+    const uint64_t bud_24g  = 23765ull << 20;   // 23.208 GiB QVMI LOCAL.Budget
+    const int64_t cap24 = u::resolve_uma_wddm_total_mib(total_32g, nullptr, dxgi_24g, bud_24g, &dxgi_used);
+    chk(dxgi_used && cap24 == 23509, "24GB DXGI cap resolves to shared - 1024 MiB = 23509 MiB (22.96 GiB)");
+
+    // Tighter QVMI budget caps below shared - 1024 MiB safely
+    const int64_t cap24_bud = u::resolve_uma_wddm_total_mib(total_32g, nullptr, dxgi_24g, 22800ull << 20, &dxgi_used);
+    chk(dxgi_used && cap24_bud == 22800, "tighter QVMI budget bounds WDDM ceiling safely");
+
+    // 18 GB cap: 18432 - 1024 = 17408 MiB > legacy 17162 MiB
+    const int64_t cap18 = u::resolve_uma_wddm_total_mib(total_32g, nullptr, 18432ull << 20, 17664ull << 20, &dxgi_used);
+    chk(dxgi_used && cap18 == 17408, "18GB DXGI cap resolves to 17408 MiB");
+
+    // Default 50% cap (15.76 GiB): keeps legacy 17162 MiB floor (no regression on default hosts)
+    const int64_t cap50 = u::resolve_uma_wddm_total_mib(total_32g, nullptr, 16138ull << 20, 15370ull << 20, &dxgi_used);
+    chk(!dxgi_used && cap50 == (int64_t) ((total_32g >> 20) / 2) + 1024,
+        "default 50% DXGI cap preserves legacy total_phys/2 + 1024 MiB floor");
+
+    // DXGI probe unavailable (0) -> legacy fallback
+    const int64_t cap_fb = u::resolve_uma_wddm_total_mib(total_32g, nullptr, 0, 0, &dxgi_used);
+    chk(!dxgi_used && cap_fb == (int64_t) ((total_32g >> 20) / 2) + 1024, "DXGI unavailable falls back cleanly");
+
+    // Explicit ARCHI_UMA_WDDM_CAP_MIB always wins over DXGI
+    chk(u::resolve_uma_wddm_total_mib(total_32g, "20480", dxgi_24g, bud_24g, &dxgi_used) == 20480 && !dxgi_used,
+        "explicit ARCHI_UMA_WDDM_CAP_MIB overrides DXGI");
+    chk(u::resolve_uma_wddm_total_mib(total_32g, "0", dxgi_24g, bud_24g, &dxgi_used) == 0 && !dxgi_used,
+        "explicit ARCHI_UMA_WDDM_CAP_MIB=0 disables cap even with DXGI");
+
+    // 2. All-resident reserve pre-check (4-Layer Safety): strict 2048 + 1024 = 3072 MiB required (tight tier removed!)
+    const uint64_t all_exp_b = 16640ull * MiB;  // 10,240 UD-IQ4_XS experts = 16.25 GiB
+    const uint64_t mtp_bind_b = 56ull * MiB;
+    const uint64_t start_f = 19115ull * MiB;
+    const uint64_t cur_f = 15281ull * MiB;      // fixed_gpu = 3834 MiB
+    // Sufficient RAM: 16640 + 56 + 3072 = 19768 MiB -> 21425 MiB qualifies!
+    const auto ar_ok = u::plan_uma_all_resident_reserves(
+        all_exp_b, mtp_bind_b, start_f, cur_f, 21425ull * MiB, true,
+        0, 22610ull * MiB, total_32g, 3072, 3072, 0, dxgi_24g, bud_24g, nullptr, nullptr, nullptr);
+    chk(ar_ok.eligible && ar_ok.shared_cap_sufficient && ar_ok.ram_sufficient && ar_ok.missing_ram_mib == 0,
+        "24GB DXGI + 20.9 GiB avail_phys (>= 16.25G + mtp + 3.0G) unlocks all-resident exec_res_");
+    chk(ar_ok.eff_os_reserve_mib == 2048 && ar_ok.eff_graph_reserve_mib == 1024,
+        "all-resident mode applies strict 2048 MiB OS + 1024 MiB graph reserves (3072 MiB total)");
+
+    // 2b. Tight RAM (18,526 MiB < 19,768 MiB) MUST NOT unlock all-resident (tight tier removed!)
+    const auto ar_no_tight = u::plan_uma_all_resident_reserves(
+        all_exp_b, mtp_bind_b, start_f, cur_f, 18526ull * MiB, true,
+        0, 22610ull * MiB, total_32g, 3072, 3072, 0, dxgi_24g, bud_24g, nullptr, nullptr, nullptr);
+    chk(!ar_no_tight.eligible && ar_no_tight.shared_cap_sufficient && !ar_no_tight.ram_sufficient &&
+            ar_no_tight.missing_ram_mib == (19768 - 18526),
+        "tight tier removed: 18,526 MiB falls back safely to partial residency");
+    chk(ar_no_tight.eff_os_reserve_mib == 3072 && ar_no_tight.eff_graph_reserve_mib == 3072,
+        "partial fallback keeps 3072 MiB OS + 3072 MiB segmented graph(W=4) reserves");
+
+    // 2c. Layer 1: partial-resident fallback MUST NOT use 24GB DXGI cap -> caps at legacy total_phys/2 + 1024 MiB
+    const auto bud_partial = u::plan_uma_cache_budget(
+        start_f, cur_f, 18526ull * MiB, true, 0, 512 * MiB,
+        ar_no_tight.eff_os_reserve_mib, ar_no_tight.eff_graph_reserve_mib,
+        true, 22610ull * MiB, total_32g, nullptr, 0, dxgi_24g, bud_24g,
+        /*allow_dxgi_extended_cap=*/false);
+    chk(!bud_partial.dxgi_cap_used && bud_partial.wddm_total_mib == (int64_t) ((total_32g >> 20) / 2) + 1024,
+        "partial fallback caps at legacy total_phys/2 + 1024 MiB instead of 24GB DXGI cap");
+    chk(u::estimate_uma_graph_reserve_mib(4, nullptr) == 3072,
+        "partial-resident segmented graph_reserve(W=4) is raised to 3072 MiB");
+
+    const auto bud_ok = u::plan_uma_cache_budget(
+        start_f, cur_f, 21425ull * MiB, true, 0, 512 * MiB,
+        ar_ok.eff_os_reserve_mib, ar_ok.eff_graph_reserve_mib,
+        true, 22610ull * MiB, total_32g, nullptr, 0, dxgi_24g, bud_24g,
+        /*allow_dxgi_extended_cap=*/true);
+    chk(bud_ok.dxgi_cap_used && bud_ok.phys_cache_cap_bytes >= all_exp_b + mtp_bind_b,
+        "plan_uma_cache_budget with 24GB DXGI (all-resident eligible) grants >= 16.25 GiB + draft head");
+
+    // 3. 24 GB cap but tight free RAM (15.0 GiB): safely falls back to partial residency & reports exact missing RAM
+    const auto ar_low_ram = u::plan_uma_all_resident_reserves(
+        all_exp_b, mtp_bind_b, start_f, cur_f, 15 * GiB, true,
+        0, 22610ull * MiB, total_32g, 3072, 3072, 0, dxgi_24g, bud_24g, nullptr, nullptr, nullptr);
+    chk(!ar_low_ram.eligible && ar_low_ram.shared_cap_sufficient && !ar_low_ram.ram_sufficient &&
+            ar_low_ram.missing_ram_mib > 4000,
+        "low avail_phys falls back safely to partial residency and reports remaining RAM needed");
+    chk(ar_low_ram.eff_os_reserve_mib == 3072 && ar_low_ram.eff_graph_reserve_mib == 3072,
+        "partial fallback keeps conservative 3072 + 3072 MiB reserves");
+
+    // 3b. Layer 3 runtime physical RAM guards: startup < 3.0 GiB, capture < 2.0 GiB, decode < 1.5 GiB / < 768 MiB
+    chk(!u::uma_startup_ram_ok(2900 * MiB, true) && u::uma_startup_ram_ok(3072 * MiB, true),
+        "Layer 3A: startup hard stop triggers below 3.0 GiB");
+    chk(!u::uma_graph_capture_ram_ok(2000 * MiB, true) && u::uma_graph_capture_ram_ok(2048 * MiB, true),
+        "Layer 3B: pre-capture guard triggers below 2.0 GiB");
+    chk(u::evaluate_uma_ram_pressure(2048 * MiB, true) == u::UmaRamPressure::Ok,
+        "Layer 3C: >= 1.5 GiB -> Ok");
+    chk(u::evaluate_uma_ram_pressure(1200 * MiB, true) == u::UmaRamPressure::DropL2,
+        "Layer 3C: < 1.5 GiB and >= 768 MiB -> DropL2");
+    chk(u::evaluate_uma_ram_pressure(700 * MiB, true) == u::UmaRamPressure::AbortRequest,
+        "Layer 3C: < 768 MiB -> AbortRequest");
+
+    // 3c. Verify window_fits_check integration with UmaGraphCaptureGuardFn
+    {
+        namespace ve = archi_own::verify_ext_b70;
+        const auto saved_guard = ve::get_uma_graph_capture_guard();
+        ve::set_uma_graph_capture_guard([]() -> bool { return false; });
+        // Uncaptured T=4 must return false even when graph_bytes_max == 0; already-captured T=2 and T=1 stay true!
+        chk(!ve::window_fits_check(4, 4, 0, [](int t) { return t == 2; }, [](size_t*, size_t*) { return true; }),
+            "window_fits_check blocks uncaptured T=4 when UMA avail_phys < 2.0 GiB");
+        chk(ve::window_fits_check(2, 4, 0, [](int t) { return t == 2; }, [](size_t*, size_t*) { return true; }),
+            "window_fits_check still permits already-captured T=2 under UMA guard");
+        chk(ve::window_fits_check(1, 4, 0, [](int) { return false; }, [](size_t*, size_t*) { return true; }),
+            "window_fits_check always permits T=1 fallback");
+        ve::set_uma_graph_capture_guard(saved_guard);
+    }
+
+    // 4. 18 GB cap -> shared_cap_sufficient == false, partial fallback
+    const auto ar_18g = u::plan_uma_all_resident_reserves(
+        all_exp_b, mtp_bind_b, start_f, cur_f, 21425ull * MiB, true,
+        0, 22610ull * MiB, total_32g, 3072, 1152, 0, 18432ull * MiB, 17664ull * MiB, nullptr, nullptr, nullptr);
+    chk(!ar_18g.eligible && !ar_18g.shared_cap_sufficient && ar_18g.missing_wddm_mib > 0,
+        "18GB shared cap stays in partial residency safely");
+
+    // 5. Explicit reserve env var respected even when all-resident eligible
+    const auto ar_env = u::plan_uma_all_resident_reserves(
+        all_exp_b, mtp_bind_b, start_f, cur_f, 22000ull * MiB, true,
+        0, 22610ull * MiB, total_32g, 2048, 1152, 0, dxgi_24g, bud_24g, "2048", nullptr, nullptr);
+    chk(ar_env.env_overridden && ar_env.eff_os_reserve_mib == 2048,
+        "explicit ARCHI_UMA_RESERVE_MIB takes priority over automatic all-resident reserve");
+
+    // 6. Residency-aware hot-swap auto-disables on all-resident unless explicitly forced
+    chk(!u::uma_l1_hotswap_enabled_for_residency(true, /*all_resident=*/true, nullptr, nullptr, nullptr, nullptr),
+        "all-resident UMA auto-disables L1 hot-swap when ARCHI_UMA_L1_HOTSWAP is unset");
+    chk(u::uma_l1_hotswap_enabled_for_residency(true, /*all_resident=*/true, "1", nullptr, nullptr, nullptr),
+        "explicit ARCHI_UMA_L1_HOTSWAP=1 overrides all-resident auto-disable");
+    chk(u::uma_l1_hotswap_enabled_for_residency(true, /*all_resident=*/false, nullptr, nullptr, nullptr, nullptr),
+        "partial-resident UMA keeps L1 hot-swap ON by default");
+
+    // 7. UMA auto HC_Q8 toggle & live Windows DXGI probe sanity
+    const bool prev_hc = ndp::uma_auto_hc_q8();
+    ndp::set_uma_auto_hc_q8(true);
+    chk(ndp::uma_auto_hc_q8(), "set_uma_auto_hc_q8(true) enables UMA HC_Q8 auto-free");
+    ndp::set_uma_auto_hc_q8(prev_hc);
+
+#ifdef _WIN32
+    const auto live_dxgi = u::query_uma_dxgi_shared_cap();
+    chk(live_dxgi.valid && live_dxgi.shared_system_bytes > 0,
+        "dynamic LoadLibraryW(dxgi.dll) query_uma_dxgi_shared_cap() succeeds with zero static import");
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -569,6 +723,7 @@ int main() {
     test_wddm_residency_cap();
     test_w7_3_l1_hotswap_policy();
     test_w7_4_ephemeral_confidential_mode();
+    test_quma1_dxgi_shared_cap_and_all_resident();
     std::printf("archi_q4_uma_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
