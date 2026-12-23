@@ -421,12 +421,23 @@ public:
     MgVisionEncoder& operator=(const MgVisionEncoder&) = delete;
 
     /// Load mmproj GGUF onto the given in-order SYCL queue.
+    /// If `ondemand` is true (default on 258V UMA), validates headers and closes host mmap immediately
+    /// (0 B GPU VRAM, 0 B host RAM) until the first image request arrives.
     /// If `resident_weights` is true (default when free VRAM >= 5.5 GiB), keeps all 50 layers BF16 in VRAM.
     /// Otherwise automatically streams one layer at a time (~70 MiB VRAM).
-    bool load(sycl::queue& q, const std::string& mmproj_path, std::string& err, bool force_streaming = false) {
+    bool load(sycl::queue& q, const std::string& mmproj_path, std::string& err,
+              bool force_streaming = false, bool ondemand = false, bool release_after_encode = false) {
         release();
         q_ = &q;
-        if (!gguf_.load(mmproj_path, err)) return false;
+        mmproj_path_ = mmproj_path;
+        force_streaming_ = force_streaming;
+        ondemand_ = ondemand;
+        release_after_encode_ = release_after_encode;
+
+        if (!gguf_.load(mmproj_path, err)) {
+            release();
+            return false;
+        }
         const auto& cfg = gguf_.config();
 
         if (cfg.has_f16_weights) {
@@ -435,101 +446,26 @@ public:
                          "is recommended to avoid F16 GPU repetition artifacts.\n");
         }
 
-        // Precompute merged patch embedding weight (w0 + w1) for still images: [E, 3*P*P]
-        {
-            std::vector<float> w0, w1;
-            if (!detail_mg_vit::extract_vec_f32_host(gguf_.patch_embd_0(), w0, err)) { release(); return false; }
-            if (gguf_.patch_embd_1().valid()) {
-                if (!detail_mg_vit::extract_vec_f32_host(gguf_.patch_embd_1(), w1, err)) { release(); return false; }
-                if (w1.size() != w0.size()) {
-                    err = "mmproj: patch_embd.weight.1 size mismatch";
-                    release();
-                    return false;
-                }
-                for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
-            }
-            patch_w_merged_host_ = std::move(w0);
+        if (ondemand_) {
+            // Validate headers only; close host mmap so 0 B GPU VRAM and 0 B OS page-cache remain until an image arrives.
+            gguf_.release_mmap_keep_config();
+            weights_uploaded_ = false;
+            resident_layers_ = false;
+            vram_bytes_ = 0u;
+            loaded_ = true;
+            return true;
         }
-        if (!detail_mg_vit::extract_vec_f32_host(gguf_.position_embd(), pos_embd_host_, err)) { release(); return false; }
 
-        // Upload small global tensors (patch_w, pre_ln, post_ln, mm0/1/2)
-        auto upload_f32 = [&](const std::vector<float>& v, float*& dst) -> bool {
-            dst = sycl::malloc_device<float>(v.size(), *q_);
-            if (!dst) { err = "mg-vision: VRAM OOM (f32)"; return false; }
-            q_->memcpy(dst, v.data(), v.size() * sizeof(float)).wait();
-            vram_bytes_ += v.size() * sizeof(float);
-            return true;
-        };
-        auto upload_tv_f32 = [&](const MgTensorView& tv, float*& dst) -> bool {
-            std::vector<float> tmp;
-            if (!detail_mg_vit::extract_vec_f32_host(tv, tmp, err)) return false;
-            return upload_f32(tmp, dst);
-        };
-        auto upload_tv_bf16 = [&](const MgTensorView& tv, uint16_t*& dst) -> bool {
-            std::vector<uint16_t> tmp;
-            if (!detail_mg_vit::extract_matrix_bf16_host(tv, tmp, err)) return false;
-            dst = sycl::malloc_device<uint16_t>(tmp.size(), *q_);
-            if (!dst) { err = "mg-vision: VRAM OOM (bf16)"; return false; }
-            q_->memcpy(dst, tmp.data(), tmp.size() * sizeof(uint16_t)).wait();
-            vram_bytes_ += tmp.size() * sizeof(uint16_t);
-            return true;
-        };
-
-        if (!upload_f32(patch_w_merged_host_, d_patch_w_) ||
-            !upload_tv_f32(gguf_.pre_ln_w(), d_pre_ln_w_) ||
-            !upload_tv_f32(gguf_.pre_ln_b(), d_pre_ln_b_) ||
-            !upload_tv_f32(gguf_.post_ln_w(), d_post_ln_w_) ||
-            !upload_tv_f32(gguf_.post_ln_b(), d_post_ln_b_) ||
-            !upload_tv_bf16(gguf_.mm0_w(), d_mm0_w_) ||
-            !upload_tv_bf16(gguf_.mm1_w(), d_mm1_w_) ||
-            !upload_tv_bf16(gguf_.mm2_w(), d_mm2_w_)) {
+        if (!upload_weights_from_open_gguf(err)) {
             release();
             return false;
         }
-
-        // Decide resident vs layer-streaming based on estimated layer weight size vs free VRAM
-        const size_t per_layer_bf16_bytes =
-            (4ull * cfg.hidden_size * cfg.hidden_size + 2ull * cfg.hidden_size * cfg.ffn_size) * 2ull;
-        const size_t all_layers_bytes = per_layer_bf16_bytes * cfg.num_layers;
-
-        bool can_reside = !force_streaming;
-        if (can_reside) {
-            try {
-                const auto dev = q_->get_device();
-                if (dev.has(sycl::aspect::ext_intel_free_memory)) {
-                    const uint64_t free_b = dev.get_info<sycl::ext::intel::info::device::free_memory>();
-                    // Leave at least 2.0 GiB headroom for vision activations + AD-492 B70 safety floor
-                    if (free_b < all_layers_bytes + (2048ull << 20)) {
-                        can_reside = false;
-                    }
-                }
-            } catch (...) {}
-        }
-
-        resident_layers_ = can_reside;
-        const uint32_t alloc_layers = resident_layers_ ? cfg.num_layers : 1u;
-        dev_layers_.resize(alloc_layers);
-        for (uint32_t i = 0u; i < alloc_layers; ++i) {
-            auto& DL = dev_layers_[i];
-            const auto& HL = gguf_.layers()[i];
-            if (!upload_tv_f32(HL.ln1_w, DL.ln1_w) || !upload_tv_f32(HL.ln1_b, DL.ln1_b) ||
-                !upload_tv_f32(HL.attn_q_b, DL.q_b) || !upload_tv_f32(HL.attn_k_b, DL.k_b) ||
-                !upload_tv_f32(HL.attn_v_b, DL.v_b) || !upload_tv_f32(HL.attn_out_b, DL.o_b) ||
-                !upload_tv_f32(HL.ln2_w, DL.ln2_w) || !upload_tv_f32(HL.ln2_b, DL.ln2_b) ||
-                !upload_tv_f32(HL.ffn_up_b, DL.up_b) || !upload_tv_f32(HL.ffn_down_b, DL.down_b) ||
-                !upload_tv_bf16(HL.attn_q_w, DL.q_w) || !upload_tv_bf16(HL.attn_k_w, DL.k_w) ||
-                !upload_tv_bf16(HL.attn_v_w, DL.v_w) || !upload_tv_bf16(HL.attn_out_w, DL.o_w) ||
-                !upload_tv_bf16(HL.ffn_up_w, DL.up_w) || !upload_tv_bf16(HL.ffn_down_w, DL.down_w)) {
-                release();
-                return false;
-            }
-        }
-
         loaded_ = true;
         return true;
     }
 
-    void release() noexcept {
+    /// Release GPU weights & host mmap while keeping config & path ready for future on-demand reload.
+    void unload_weights_keep_config() noexcept {
         if (q_) {
             try { q_->wait(); } catch (...) {}
             auto sfree = [&](auto*& p) {
@@ -553,16 +489,29 @@ public:
         }
         patch_w_merged_host_.clear();
         pos_embd_host_.clear();
-        gguf_.close();
-        q_ = nullptr;
+        gguf_.release_mmap_keep_config();
         vram_bytes_ = 0u;
         resident_layers_ = false;
+        weights_uploaded_ = false;
+    }
+
+    void release() noexcept {
+        unload_weights_keep_config();
+        gguf_.close();
+        q_ = nullptr;
+        mmproj_path_.clear();
+        force_streaming_ = false;
+        ondemand_ = false;
+        release_after_encode_ = false;
         loaded_ = false;
     }
 
     bool is_loaded() const noexcept { return loaded_; }
     bool is_resident() const noexcept { return resident_layers_; }
+    bool is_ondemand() const noexcept { return ondemand_; }
+    bool is_weights_uploaded() const noexcept { return weights_uploaded_; }
     uint64_t vram_bytes() const noexcept { return vram_bytes_; }
+    size_t host_mapped_bytes() const noexcept { return gguf_.mapped_bytes(); }
     const MgVisionConfig& config() const noexcept { return gguf_.config(); }
 
     /// Encode an image file (PNG/JPEG/BMP/GIF/WebP via Win32 WIC, zero temp files).
@@ -588,6 +537,17 @@ public:
                     uint32_t max_tokens, MgVisionEncodeResult& out, std::string& err) {
         if (!loaded_ || !q_) { err = "mg-vision: encoder not loaded"; return false; }
         const auto t0 = std::chrono::steady_clock::now();
+        if (!weights_uploaded_) {
+            if (!ensure_weights_uploaded(err)) return false;
+        }
+        struct PostEncodeScope {
+            MgVisionEncoder* self;
+            ~PostEncodeScope() {
+                if (self && self->release_after_encode_) {
+                    self->unload_weights_keep_config();
+                }
+            }
+        } post_scope{this};
         const auto& cfg = gguf_.config();
         const uint32_t eff_max = (max_tokens > 0u) ? max_tokens : cfg.max_image_tokens;
 
@@ -852,8 +812,15 @@ public:
     /// Pure-CPU FP32 reference forward pass (for unit-test CPU vs Xe2 GPU parity verification).
     bool encode_rgb_cpu_ref(const uint8_t* rgb, uint32_t img_w, uint32_t img_h,
                             uint32_t max_tokens, MgVisionEncodeResult& out, std::string& err) const {
-        if (!gguf_.is_open()) { err = "mg-vision: gguf not open"; return false; }
-        const auto& cfg = gguf_.config();
+        std::unique_ptr<MgVisionGgufFile> tmp_g;
+        const MgVisionGgufFile* g = &gguf_;
+        if (!gguf_.is_open()) {
+            if (mmproj_path_.empty()) { err = "mg-vision: gguf not open"; return false; }
+            tmp_g = std::make_unique<MgVisionGgufFile>();
+            if (!tmp_g->load(mmproj_path_, err)) return false;
+            g = tmp_g.get();
+        }
+        const auto& cfg = g->config();
         const uint32_t eff_max = (max_tokens > 0u) ? max_tokens : cfg.max_image_tokens;
         const MgVisionGridSize grid = plan_mg_image_grid(img_w, img_h, cfg.patch_size, cfg.merge_size, eff_max);
         if (grid.n_patches() == 0u) { err = "mg-vision: invalid image size"; return false; }
@@ -951,12 +918,12 @@ public:
             std::memcpy(&x[static_cast<size_t>(t) * E], &x0[static_cast<size_t>(plan.sp_perm[t]) * E], E * sizeof(float));
         }
         // 3. pre_ln
-        if (!ln_cpu(x, gguf_.pre_ln_w(), gguf_.pre_ln_b(), x0)) return false;
+        if (!ln_cpu(x, g->pre_ln_w(), g->pre_ln_b(), x0)) return false;
         x = std::move(x0);
 
         const float scale = 1.0f / std::sqrt(static_cast<float>(Hd));
         for (uint32_t il = 0u; il < cfg.num_layers; ++il) {
-            const auto& L = gguf_.layers()[il];
+            const auto& L = g->layers()[il];
             std::vector<float> nrm, Q, K, V, A(static_cast<size_t>(T) * E, 0.0f), O, F1, F2;
             if (!ln_cpu(x, L.ln1_w, L.ln1_b, nrm)) return false;
             if (!linear_cpu(nrm, T, E, E, L.attn_q_w, &L.attn_q_b, Q)) return false;
@@ -1022,7 +989,7 @@ public:
 
         // post_ln + inv_perm
         std::vector<float> post, raster(static_cast<size_t>(T) * E);
-        if (!ln_cpu(x, gguf_.post_ln_w(), gguf_.post_ln_b(), post)) return false;
+        if (!ln_cpu(x, g->post_ln_w(), g->post_ln_b(), post)) return false;
         for (uint32_t t = 0u; t < T; ++t) {
             std::memcpy(&raster[static_cast<size_t>(t) * E], &post[static_cast<size_t>(plan.inv_perm[t]) * E], E * sizeof(float));
         }
@@ -1039,11 +1006,11 @@ public:
         }
 
         std::vector<float> ad0, ad1, proj;
-        if (!linear_cpu(merged, n_out, merged_d, ad_d, gguf_.mm0_w(), nullptr, ad0)) return false;
+        if (!linear_cpu(merged, n_out, merged_d, ad_d, g->mm0_w(), nullptr, ad0)) return false;
         for (float& v : ad0) v = 0.5f * v * (1.0f + std::erf(v * 0.70710678118654752440f));
-        if (!linear_cpu(ad0, n_out, ad_d, ad_d, gguf_.mm1_w(), nullptr, ad1)) return false;
+        if (!linear_cpu(ad0, n_out, ad_d, ad_d, g->mm1_w(), nullptr, ad1)) return false;
         for (float& v : ad1) v = 0.5f * v * (1.0f + std::erf(v * 0.70710678118654752440f));
-        if (!linear_cpu(ad1, n_out, ad_d, proj_d, gguf_.mm2_w(), nullptr, proj)) return false;
+        if (!linear_cpu(ad1, n_out, ad_d, proj_d, g->mm2_w(), nullptr, proj)) return false;
 
         out.n_tokens = n_out;
         out.out_w = grid.out_w;
@@ -1064,6 +1031,115 @@ private:
         uint16_t* up_w = nullptr; float* up_b = nullptr;
         uint16_t* down_w = nullptr; float* down_b = nullptr;
     };
+
+    bool upload_weights_from_open_gguf(std::string& err) {
+        const auto& cfg = gguf_.config();
+        {
+            std::vector<float> w0, w1;
+            if (!detail_mg_vit::extract_vec_f32_host(gguf_.patch_embd_0(), w0, err)) return false;
+            if (gguf_.patch_embd_1().valid()) {
+                if (!detail_mg_vit::extract_vec_f32_host(gguf_.patch_embd_1(), w1, err)) return false;
+                if (w1.size() != w0.size()) {
+                    err = "mmproj: patch_embd.weight.1 size mismatch";
+                    return false;
+                }
+                for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+            }
+            patch_w_merged_host_ = std::move(w0);
+        }
+        if (!detail_mg_vit::extract_vec_f32_host(gguf_.position_embd(), pos_embd_host_, err)) return false;
+
+        auto upload_f32 = [&](const std::vector<float>& v, float*& dst) -> bool {
+            dst = sycl::malloc_device<float>(v.size(), *q_);
+            if (!dst) { err = "mg-vision: VRAM OOM (f32)"; return false; }
+            q_->memcpy(dst, v.data(), v.size() * sizeof(float)).wait();
+            vram_bytes_ += v.size() * sizeof(float);
+            return true;
+        };
+        auto upload_tv_f32 = [&](const MgTensorView& tv, float*& dst) -> bool {
+            std::vector<float> tmp;
+            if (!detail_mg_vit::extract_vec_f32_host(tv, tmp, err)) return false;
+            return upload_f32(tmp, dst);
+        };
+        auto upload_tv_bf16 = [&](const MgTensorView& tv, uint16_t*& dst) -> bool {
+            std::vector<uint16_t> tmp;
+            if (!detail_mg_vit::extract_matrix_bf16_host(tv, tmp, err)) return false;
+            dst = sycl::malloc_device<uint16_t>(tmp.size(), *q_);
+            if (!dst) { err = "mg-vision: VRAM OOM (bf16)"; return false; }
+            q_->memcpy(dst, tmp.data(), tmp.size() * sizeof(uint16_t)).wait();
+            vram_bytes_ += tmp.size() * sizeof(uint16_t);
+            return true;
+        };
+
+        if (!upload_f32(patch_w_merged_host_, d_patch_w_) ||
+            !upload_tv_f32(gguf_.pre_ln_w(), d_pre_ln_w_) ||
+            !upload_tv_f32(gguf_.pre_ln_b(), d_pre_ln_b_) ||
+            !upload_tv_f32(gguf_.post_ln_w(), d_post_ln_w_) ||
+            !upload_tv_f32(gguf_.post_ln_b(), d_post_ln_b_) ||
+            !upload_tv_bf16(gguf_.mm0_w(), d_mm0_w_) ||
+            !upload_tv_bf16(gguf_.mm1_w(), d_mm1_w_) ||
+            !upload_tv_bf16(gguf_.mm2_w(), d_mm2_w_)) {
+            return false;
+        }
+
+        const size_t per_layer_bf16_bytes =
+            (4ull * cfg.hidden_size * cfg.hidden_size + 2ull * cfg.hidden_size * cfg.ffn_size) * 2ull;
+        const size_t all_layers_bytes = per_layer_bf16_bytes * cfg.num_layers;
+
+        bool can_reside = !force_streaming_;
+        if (can_reside) {
+            try {
+                const auto dev = q_->get_device();
+                if (dev.has(sycl::aspect::ext_intel_free_memory)) {
+                    const uint64_t free_b = dev.get_info<sycl::ext::intel::info::device::free_memory>();
+                    if (free_b < all_layers_bytes + (2048ull << 20)) {
+                        can_reside = false;
+                    }
+                }
+            } catch (...) {}
+        }
+
+        resident_layers_ = can_reside;
+        const uint32_t alloc_layers = resident_layers_ ? cfg.num_layers : 1u;
+        dev_layers_.resize(alloc_layers);
+        for (uint32_t i = 0u; i < alloc_layers; ++i) {
+            auto& DL = dev_layers_[i];
+            const auto& HL = gguf_.layers()[i];
+            if (!upload_tv_f32(HL.ln1_w, DL.ln1_w) || !upload_tv_f32(HL.ln1_b, DL.ln1_b) ||
+                !upload_tv_f32(HL.attn_q_b, DL.q_b) || !upload_tv_f32(HL.attn_k_b, DL.k_b) ||
+                !upload_tv_f32(HL.attn_v_b, DL.v_b) || !upload_tv_f32(HL.attn_out_b, DL.o_b) ||
+                !upload_tv_f32(HL.ln2_w, DL.ln2_w) || !upload_tv_f32(HL.ln2_b, DL.ln2_b) ||
+                !upload_tv_f32(HL.ffn_up_b, DL.up_b) || !upload_tv_f32(HL.ffn_down_b, DL.down_b) ||
+                !upload_tv_bf16(HL.attn_q_w, DL.q_w) || !upload_tv_bf16(HL.attn_k_w, DL.k_w) ||
+                !upload_tv_bf16(HL.attn_v_w, DL.v_w) || !upload_tv_bf16(HL.attn_out_w, DL.o_w) ||
+                !upload_tv_bf16(HL.ffn_up_w, DL.up_w) || !upload_tv_bf16(HL.ffn_down_w, DL.down_w)) {
+                return false;
+            }
+        }
+
+        // Phase MG-6C: When all layers reside on GPU on UMA/on-demand, immediately release host mmap to avoid double residency!
+        if (resident_layers_ && (ondemand_ || release_after_encode_)) {
+            gguf_.release_mmap_keep_config();
+        }
+        weights_uploaded_ = true;
+        return true;
+    }
+
+    bool ensure_weights_uploaded(std::string& err) {
+        if (weights_uploaded_) return true;
+        if (mmproj_path_.empty() || !q_) {
+            err = "mg-vision: missing mmproj path for on-demand load";
+            return false;
+        }
+        if (!gguf_.is_mapped()) {
+            if (!gguf_.load(mmproj_path_, err)) return false;
+        }
+        if (!upload_weights_from_open_gguf(err)) {
+            unload_weights_keep_config();
+            return false;
+        }
+        return true;
+    }
 
     bool stream_layer_to_device(uint32_t il, DevVitLayer& DL, std::string& err) {
         const auto& HL = gguf_.layers()[il];
@@ -1110,6 +1186,11 @@ private:
     uint64_t vram_bytes_ = 0u;
     bool resident_layers_ = false;
     bool loaded_ = false;
+    bool ondemand_ = false;
+    bool weights_uploaded_ = false;
+    bool force_streaming_ = false;
+    bool release_after_encode_ = false;
+    std::string mmproj_path_;
 };
 
 } // namespace archi_mg::vision

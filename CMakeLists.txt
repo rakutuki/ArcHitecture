@@ -1071,7 +1071,10 @@ if(ARCHI_BUILD_MG)
 
   if(ARCHI_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/mg_config_test.cpp")
     add_executable(mg_config_test tests/mg_config_test.cpp)
-    target_include_directories(mg_config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include_mg)
+    target_include_directories(mg_config_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include_mg
+      ${CMAKE_CURRENT_SOURCE_DIR}/own
+    )
     target_link_libraries(mg_config_test PRIVATE archi_warnings Threads::Threads)
     add_test(NAME mg_config_test COMMAND mg_config_test)
     set_tests_properties(mg_config_test PROPERTIES TIMEOUT 60)
@@ -1118,6 +1121,19 @@ if(ARCHI_BUILD_MG)
       target_link_libraries(archi_mg_dflash_test PRIVATE archi_sycl archi_warnings Threads::Threads)
       add_test(NAME archi_mg_dflash_test COMMAND archi_mg_dflash_test)
       set_tests_properties(archi_mg_dflash_test PROPERTIES TIMEOUT 180)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_mg_gsq_rco_quant_test.cpp")
+      add_executable(archi_mg_gsq_rco_quant_test tests/archi_mg_gsq_rco_quant_test.cpp)
+      target_include_directories(archi_mg_gsq_rco_quant_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include_mg
+        ${CMAKE_CURRENT_SOURCE_DIR}/own
+      )
+      target_link_libraries(archi_mg_gsq_rco_quant_test PRIVATE archi_sycl archi_warnings Threads::Threads)
+      if(WIN32)
+        target_link_libraries(archi_mg_gsq_rco_quant_test PRIVATE windowscodecs ole32)
+      endif()
+      add_test(NAME archi_mg_gsq_rco_quant_test COMMAND archi_mg_gsq_rco_quant_test)
+      set_tests_properties(archi_mg_gsq_rco_quant_test PROPERTIES TIMEOUT 240)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/archi_mg_launcher_test.cpp")
       add_executable(archi_mg_launcher_test tests/archi_mg_launcher_test.cpp)

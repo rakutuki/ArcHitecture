@@ -695,6 +695,27 @@ public:
     bool is_open() const noexcept { return map_base_ != nullptr; }
     const MgVisionConfig& config() const noexcept { return cfg_; }
     const MgTensorView& patch_embd_0() const noexcept { return patch_embd_0_; }
+    /// Phase MG-6C: Unmap host mmproj GGUF while keeping `cfg_` intact (for on-demand deferred Vision & post-upload UMA cleanup).
+    void release_mmap_keep_config() noexcept {
+#if defined(_WIN32)
+        if (map_base_) { UnmapViewOfFile(map_base_); map_base_ = nullptr; }
+        if (h_map_) { CloseHandle(h_map_); h_map_ = nullptr; }
+        if (h_file_ != INVALID_HANDLE_VALUE) { CloseHandle(h_file_); h_file_ = INVALID_HANDLE_VALUE; }
+#else
+        if (map_base_) { ::munmap(const_cast<uint8_t*>(map_base_), map_size_); map_base_ = nullptr; }
+        if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+#endif
+        map_size_ = 0u;
+        tensors_.clear();
+        layers_.clear();
+        patch_embd_0_ = patch_embd_1_ = position_embd_ = MgTensorView{};
+        pre_ln_w_ = pre_ln_b_ = post_ln_w_ = post_ln_b_ = MgTensorView{};
+        mm0_w_ = mm1_w_ = mm2_w_ = MgTensorView{};
+    }
+
+    bool is_mapped() const noexcept { return map_base_ != nullptr; }
+    size_t mapped_bytes() const noexcept { return map_size_; }
+
     const MgTensorView& patch_embd_1() const noexcept { return patch_embd_1_; }
     const MgTensorView& position_embd() const noexcept { return position_embd_; }
     const MgTensorView& pre_ln_w() const noexcept { return pre_ln_w_; }

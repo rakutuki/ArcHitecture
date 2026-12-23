@@ -58,9 +58,10 @@ namespace archi_mg {
 struct MgEngineConfig {
     std::string model_path;
     uint32_t max_ctx = 32768u;
-    uint32_t prefill_chunk = 1024u;
+    uint32_t prefill_chunk = 0u; // 0 = auto (1024 on dGPU, 512 on integrated UMA)
     bool use_graph = true;
     bool enable_eviction_guard = true;
+    bool keep_host_weights_for_cpu_check = false;   // Keep full host mmap for --check-cpu reference
     uint64_t max_bf16_scratch_bytes = 320ull << 20; // 320 MiB covers 19968 x 6656 BF16 (253.5 MiB)
     MgCvecHookConfig cvec_hook{};                   // Phase MG-2 reserved (disabled by default)
     MgDFlashTapHook dflash_hook{};                  // Phase MG-4 reserved (disabled by default)
@@ -126,6 +127,16 @@ public:
 #if defined(__clang__)
 #  pragma clang diagnostic pop
 #endif
+            // Phase MG-6C: Resolve UMA mode (Kill-Switch ARCHI_MG_UMA_DISABLE=1 / test ARCHI_MG_UMA_FORCE=1)
+            uma_mode_ = is_integrated_gpu_;
+            if (const char* dis = std::getenv("ARCHI_MG_UMA_DISABLE"); dis && std::atoi(dis) != 0) {
+                uma_mode_ = false;
+            } else if (const char* frc = std::getenv("ARCHI_MG_UMA_FORCE"); frc && std::atoi(frc) != 0) {
+                uma_mode_ = true;
+            }
+            if (cfg_.prefill_chunk == 0u) {
+                cfg_.prefill_chunk = uma_mode_ ? 512u : 1024u;
+            }
         } catch (const std::exception& ex) {
             err = std::string("SYCL device init failed: ") + ex.what();
             release();
@@ -225,6 +236,7 @@ public:
             sfree(d_attn_split_l_);
             sfree(d_attn_split_o_);
             sfree(d_x_q81_);
+            sfree(d_x_ggml_q81_);
             sfree(d_x_q8_qs_);
             sfree(d_x_q8_ds_);
             sfree(d_x_bf16_);
@@ -291,15 +303,25 @@ public:
     const MgHybridKvCache& kv() const noexcept { return kv_; }
     const std::string& device_name() const noexcept { return device_name_; }
     bool is_integrated_gpu() const noexcept { return is_integrated_gpu_; }
+    bool effective_uma_mode() const noexcept { return uma_mode_; }
+    bool is_uma_partial_mapped() const noexcept { return model_.is_uma_partial_mapped(); }
+    size_t host_mapped_bytes() const noexcept { return model_.mapped_bytes(); }
+    uint32_t prefill_chunk() const noexcept { return cfg_.prefill_chunk; }
+    /// Recommended initial M=16/M=8 verify ratio for 4-Gear hysteresis (B70 dGPU: 1.135, 258V UMA: 1.21).
+    double recommended_verify_ratio() const noexcept { return uma_mode_ ? 1.21 : 1.135; }
     uint64_t weight_vram_bytes() const noexcept { return weight_vram_bytes_; }
     bool eviction_guard_armed() const noexcept { return guard_ != nullptr; }
     bool is_vision_loaded() const noexcept { return vision_.is_loaded(); }
     bool vision_is_resident() const noexcept { return vision_.is_resident(); }
+    bool vision_is_ondemand() const noexcept { return vision_.is_ondemand(); }
+    bool vision_weights_uploaded() const noexcept { return vision_.is_weights_uploaded(); }
     uint64_t vision_vram_bytes() const noexcept { return vision_.vram_bytes(); }
+    void unload_vision_weights() noexcept { vision_.unload_weights_keep_config(); }
     const vision::MgVisionConfig& vision_config() const noexcept { return vision_.config(); }
     bool is_dflash_loaded() const noexcept { return dflash_.is_loaded(); }
     const MgDFlashConfig& dflash_config() const noexcept { return dflash_.config(); }
     uint64_t dflash_vram_bytes() const noexcept { return dflash_.vram_bytes(); }
+    size_t dflash_host_mapped_bytes() const noexcept { return dflash_.host_mapped_bytes(); }
     uint32_t dflash_kv_n_past() const noexcept {
         const uint32_t p_end = (pending_tap_count_ > 0u) ? (pending_tap_pos0_ + pending_tap_count_) : 0u;
         return (std::max)(dflash_.n_past(), p_end);
@@ -313,7 +335,7 @@ public:
     bool load_dflash(const std::string& dflash_path, std::string& err) {
         if (!loaded_ || !q_) { err = "engine not loaded"; return false; }
         GuardRequestScope scope(*this);
-        if (!dflash_.load(*q_, dflash_path, model_.config(), err)) {
+        if (!dflash_.load(*q_, dflash_path, model_.config(), err, uma_mode_)) {
             return false;
         }
         if (!allocate_dflash_verify_workspace(err)) {
@@ -338,10 +360,11 @@ public:
     }
 
     /// Load Muse Glimmer 1.5 BF16 mmproj ViT-G/14 encoder onto the shared in-order SYCL queue.
-    bool load_mmproj(const std::string& mmproj_path, std::string& err, bool force_streaming = false) {
+    bool load_mmproj(const std::string& mmproj_path, std::string& err,
+                     bool force_streaming = false, bool ondemand = false, bool release_after_encode = false) {
         if (!loaded_ || !q_) { err = "engine not loaded"; return false; }
         GuardRequestScope scope(*this);
-        return vision_.load(*q_, mmproj_path, err, force_streaming);
+        return vision_.load(*q_, mmproj_path, err, force_streaming, ondemand, release_after_encode);
     }
 
     bool encode_image_file(const std::string& img_path, uint32_t max_tokens,
@@ -1503,7 +1526,15 @@ public:
             err = "model not loaded or empty tokens";
             return false;
         }
-        const auto& hp = model_.config();
+        // If UMA partial-mmap released non-embedding host views, temporarily open full view for CPU reference.
+        std::unique_ptr<MgGgufModel> full_tmp;
+        const MgGgufModel* ref_m = &model_;
+        if (model_.is_uma_partial_mapped()) {
+            full_tmp = std::make_unique<MgGgufModel>();
+            if (!full_tmp->load(cfg_.model_path, err)) return false;
+            ref_m = full_tmp.get();
+        }
+        const auto& hp = ref_m->config();
         const uint32_t T = static_cast<uint32_t>(tokens.size());
         const uint32_t D = hp.hidden_size;
         const uint32_t FF = hp.intermediate_size;
@@ -1538,7 +1569,7 @@ public:
         std::vector<float> fh(static_cast<size_t>(T) * FF);
 
         for (uint32_t il = 0u; il < hp.num_hidden_layers; ++il) {
-            const auto& L = model_.layers()[il];
+            const auto& L = ref_m->layers()[il];
             std::vector<float> w_an, w_pan, w_qn, w_kn, w_fn, w_pfn;
             MgGgufModel::extract_1d_f32(L.attn_norm, w_an);
             MgGgufModel::extract_1d_f32(L.post_attention_norm, w_pan);
@@ -1627,12 +1658,12 @@ public:
         }
 
         std::vector<float> w_on;
-        MgGgufModel::extract_1d_f32(model_.output_norm(), w_on);
+        MgGgufModel::extract_1d_f32(ref_m->output_norm(), w_on);
         std::vector<float> final_h(D);
         kernels::mg_rmsnorm_cpu(x.data() + static_cast<size_t>(T - 1u) * D, w_on.data(), final_h.data(), 1u, D, hp.rms_norm_eps);
 
         out_last_logits.resize(hp.vocab_size);
-        const auto& oh = model_.output_head();
+        const auto& oh = ref_m->output_head();
         kernels::mg_linear_cpu(oh.data, oh.gtype, oh.row_bytes, final_h.data(), out_last_logits.data(), 1u, hp.vocab_size, D);
         kernels::mg_logit_scale_softcap_cpu(out_last_logits.data(), hp.vocab_size, hp.logit_scale, hp.final_logit_softcapping);
         return true;
@@ -1732,12 +1763,39 @@ private:
             if (!upload_matrix(HL.ffn_down, DL.ffn_down, err)) return false;
         }
         q_->wait();
+        // Phase MG-6C: On integrated UMA systems (e.g. Core Ultra 7 258V 32GB), unmap the full GGUF view
+        // after device weight upload and remap only the 64KiB-aligned token_embd subrange (~9-11 GiB RAM saved).
+        if (uma_mode_ && !cfg_.keep_host_weights_for_cpu_check) {
+            std::string uma_err;
+            if (!model_.release_device_uploaded_mmap_on_uma(uma_err)) {
+                std::fprintf(stderr, "[architec-mg] WARN uma partial-mmap fallback (keeping full view): %s\n",
+                             uma_err.c_str());
+            }
+        }
         return true;
     }
 
+    bool model_needs_ggml_q81() const noexcept {
+        auto uses = [](const MgDeviceMatrix& m) noexcept {
+            return kernels::mg_gtype_uses_ggml_q81(m.gtype);
+        };
+        if (uses(d_output_head_)) return true;
+        for (const auto& L : dev_layers_) {
+            if (uses(L.wq) || uses(L.wk) || uses(L.wv) || uses(L.wo) ||
+                uses(L.wgate) || uses(L.ffn_gate) || uses(L.ffn_up) || uses(L.ffn_down)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool model_needs_bf16_scratch() const noexcept {
-        auto needs_deq = [](const MgDeviceMatrix& m) noexcept {
-            return (m.gtype != kMgGgmlQ4_K || (m.K % 256u) != 0u) && (m.gtype != kMgGgmlBF16);
+        const bool has_i8_xmx = q_ && kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q_->get_device());
+        auto needs_deq = [&](const MgDeviceMatrix& m) noexcept {
+            if (m.gtype == kMgGgmlBF16) return false;
+            if (m.gtype == kMgGgmlQ4_K && (m.K % 256u) == 0u) return false;
+            if (has_i8_xmx && kernels::mg_gtype_has_zero_scratch_xmx(m.gtype, m.K)) return false;
+            return true;
         };
         for (const auto& L : dev_layers_) {
             if (needs_deq(L.wq) || needs_deq(L.wk) || needs_deq(L.wv) || needs_deq(L.wo) ||
@@ -1749,8 +1807,11 @@ private:
     }
 
     bool model_needs_bf16_x_scratch() const noexcept {
-        auto needs_xbf = [](const MgDeviceMatrix& m) noexcept {
-            return (m.gtype != kMgGgmlQ4_K || (m.K % 256u) != 0u);
+        const bool has_i8_xmx = q_ && kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q_->get_device());
+        auto needs_xbf = [&](const MgDeviceMatrix& m) noexcept {
+            if (m.gtype == kMgGgmlQ4_K && (m.K % 256u) == 0u) return false;
+            if (has_i8_xmx && kernels::mg_gtype_has_zero_scratch_xmx(m.gtype, m.K)) return false;
+            return true;
         };
         for (const auto& L : dev_layers_) {
             if (needs_xbf(L.wq) || needs_xbf(L.wk) || needs_xbf(L.wv) || needs_xbf(L.wo) ||
@@ -1799,6 +1860,10 @@ private:
             max_q81_tokens_ = C;
             const size_t q81_blk_toks = has_i8_xmx ? 16u : static_cast<size_t>(C);
             d_x_q81_   = sycl::malloc_device<kernels::detail_mg_q::MgQ81Block>(q81_blk_toks * ((max_k_dim + 31u) / 32u), *q_);
+            const bool need_ggml_q81 = model_needs_ggml_q81();
+            if (need_ggml_q81) {
+                d_x_ggml_q81_ = sycl::malloc_device<own::iq_ggml::block_q8_1>(q81_blk_toks * ((max_k_dim + 31u) / 32u), *q_);
+            }
             d_x_q8_qs_ = sycl::malloc_device<int8_t>(static_cast<size_t>(C) * max_k_dim, *q_);
             d_x_q8_ds_ = sycl::malloc_device<sycl::half2>(static_cast<size_t>(C) * ((max_k_dim + 31u) / 32u), *q_);
             const bool need_bf16_x = model_needs_bf16_x_scratch();
@@ -1815,7 +1880,7 @@ private:
             if (!d_embd_ || !d_x_ || !d_norm_ || !d_q_ || !d_k_ || !d_v_ || !d_gate_ ||
                 !d_attn_out_ || !d_proj_ || !d_ffn_g_ || !d_ffn_u_ || !d_ffn_h_ ||
                 !d_logits_ || !d_argmax_ || !d_pos_ || !d_attn_split_m_ || !d_attn_split_l_ || !d_attn_split_o_ ||
-                !d_x_q81_ || !d_x_q8_qs_ || !d_x_q8_ds_ || (need_bf16_x && !d_x_bf16_) ||
+                !d_x_q81_ || (need_ggml_q81 && !d_x_ggml_q81_) || !d_x_q8_qs_ || !d_x_q8_ds_ || (need_bf16_x && !d_x_bf16_) ||
                 !h_pin_embd_ || !h_pin_prefill_embd_ || !h_pin_logits_ || !h_pin_argmax_ || !h_pin_pos_) {
                 err = "workspace USM allocation failed";
                 return false;
@@ -1927,34 +1992,51 @@ private:
         // 2. Q / K / V / Attention-Gate projections from pre-attn hidden state `d_norm_`
         const bool use_soa_q8 = (T >= 2u) && kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q_->get_device());
         const kernels::detail_mg_q::MgQ81Block* q81_norm = nullptr;
+        const own::iq_ggml::block_q8_1* gq81_norm = nullptr;
         const int8_t* qs_norm = nullptr;
         const sycl::half2* ds_norm = nullptr;
         const uint16_t* bf16_norm = nullptr;
         const bool any_qkv_q4k = (DL.wq.gtype == kMgGgmlQ4_K || DL.wk.gtype == kMgGgmlQ4_K ||
                                   DL.wv.gtype == kMgGgmlQ4_K || DL.wgate.gtype == kMgGgmlQ4_K);
-        const bool any_qkv_non_q4k = (DL.wq.gtype != kMgGgmlQ4_K || DL.wk.gtype != kMgGgmlQ4_K ||
-                                      DL.wv.gtype != kMgGgmlQ4_K || DL.wgate.gtype != kMgGgmlQ4_K);
-        if (T <= max_q81_tokens_ && (D % 256u) == 0u && any_qkv_q4k) {
-            if (use_soa_q8) {
+        const bool any_qkv_ggml_q81 = (kernels::mg_gtype_uses_ggml_q81(DL.wq.gtype) ||
+                                       kernels::mg_gtype_uses_ggml_q81(DL.wk.gtype) ||
+                                       kernels::mg_gtype_uses_ggml_q81(DL.wv.gtype) ||
+                                       kernels::mg_gtype_uses_ggml_q81(DL.wgate.gtype));
+        const bool any_qkv_xmx = (kernels::mg_gtype_has_zero_scratch_xmx(DL.wq.gtype, D) ||
+                                  kernels::mg_gtype_has_zero_scratch_xmx(DL.wk.gtype, D) ||
+                                  kernels::mg_gtype_has_zero_scratch_xmx(DL.wv.gtype, D) ||
+                                  kernels::mg_gtype_has_zero_scratch_xmx(DL.wgate.gtype, D));
+        const bool any_qkv_non_xmx = (!kernels::mg_gtype_has_zero_scratch_xmx(DL.wq.gtype, D) ||
+                                      !kernels::mg_gtype_has_zero_scratch_xmx(DL.wk.gtype, D) ||
+                                      !kernels::mg_gtype_has_zero_scratch_xmx(DL.wv.gtype, D) ||
+                                      !kernels::mg_gtype_has_zero_scratch_xmx(DL.wgate.gtype, D));
+        if (use_soa_q8) {
+            if (T <= max_q81_tokens_ && (D % 32u) == 0u && any_qkv_xmx) {
                 kernels::launch_mg_quantize_q81_soa(*q_, d_norm_, d_x_q8_qs_, d_x_q8_ds_, T, D, d_active_m);
                 qs_norm = d_x_q8_qs_; ds_norm = d_x_q8_ds_;
-            } else {
+            }
+        } else {
+            if (T <= max_q81_tokens_ && (D % 256u) == 0u && any_qkv_q4k) {
                 kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, T, D, d_active_m);
                 q81_norm = d_x_q81_;
             }
+            if (T <= max_q81_tokens_ && (D % 32u) == 0u && any_qkv_ggml_q81 && d_x_ggml_q81_ != nullptr) {
+                kernels::launch_mg_quantize_ggml_q81(*q_, d_norm_, d_x_ggml_q81_, T, D, d_active_m);
+                gq81_norm = d_x_ggml_q81_;
+            }
         }
-        if (T >= 64u && any_qkv_non_q4k && d_x_bf16_ != nullptr) {
+        if (T >= 64u && any_qkv_non_xmx && d_x_bf16_ != nullptr) {
             kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, T, D);
             bf16_norm = d_x_bf16_;
         }
         if (T == 1u) {
-            kernels::launch_mg_gemv_t1_pair(*q_, DL.wq.ptr, DL.wq.gtype, d_q_, DL.wgate.ptr, DL.wgate.gtype, d_gate_, d_norm_, QD, D, q81_norm);
-            kernels::launch_mg_gemv_t1_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_, DL.wv.ptr, DL.wv.gtype, d_v_, d_norm_, KVD, D, q81_norm);
+            kernels::launch_mg_gemv_t1_pair(*q_, DL.wq.ptr, DL.wq.gtype, d_q_, DL.wgate.ptr, DL.wgate.gtype, d_gate_, d_norm_, QD, D, q81_norm, gq81_norm);
+            kernels::launch_mg_gemv_t1_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_, DL.wv.ptr, DL.wv.gtype, d_v_, d_norm_, KVD, D, q81_norm, gq81_norm);
         } else {
             kernels::launch_mg_gemm_multicol_pair(*q_, DL.wq.ptr, DL.wq.gtype, d_q_, DL.wgate.ptr, DL.wgate.gtype, d_gate_,
-                                                  d_norm_, T, QD, D, q81_norm, d_active_m, scratch, bf16_scratch_elems_, bf16_norm, d_x_bf16_, qs_norm, ds_norm);
+                                                  d_norm_, T, QD, D, q81_norm, d_active_m, scratch, bf16_scratch_elems_, bf16_norm, d_x_bf16_, qs_norm, ds_norm, gq81_norm);
             kernels::launch_mg_gemm_multicol_pair(*q_, DL.wk.ptr, DL.wk.gtype, d_k_, DL.wv.ptr, DL.wv.gtype, d_v_,
-                                                  d_norm_, T, KVD, D, q81_norm, d_active_m, scratch, bf16_scratch_elems_, bf16_norm, d_x_bf16_, qs_norm, ds_norm);
+                                                  d_norm_, T, KVD, D, q81_norm, d_active_m, scratch, bf16_scratch_elems_, bf16_norm, d_x_bf16_, qs_norm, ds_norm, gq81_norm);
         }
 
         // 3. Fused Per-Head QK-Norm (3.87 / 1.0) + Local Normal RoPE / Global NoPE + Hybrid KV Write
@@ -1990,62 +2072,86 @@ private:
         // 5. Gated Attention -> O-Proj -> Post-Attention Sandwich RMSNorm [+ Optional Branch-Write ProjectOrth] + Residual
         kernels::launch_mg_gated_attn_mul(*q_, d_attn_out_, d_gate_, static_cast<size_t>(T) * QD);
         const kernels::detail_mg_q::MgQ81Block* q81_ao = nullptr;
+        const own::iq_ggml::block_q8_1* gq81_ao = nullptr;
         const int8_t* qs_ao = nullptr;
         const sycl::half2* ds_ao = nullptr;
-        if (T <= max_q81_tokens_ && (QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
-            if (use_soa_q8) {
+        if (use_soa_q8) {
+            if (T <= max_q81_tokens_ && (QD % 32u) == 0u && kernels::mg_gtype_has_zero_scratch_xmx(DL.wo.gtype, QD)) {
                 kernels::launch_mg_quantize_q81_soa(*q_, d_attn_out_, d_x_q8_qs_, d_x_q8_ds_, T, QD, d_active_m);
                 qs_ao = d_x_q8_qs_; ds_ao = d_x_q8_ds_;
-            } else {
+            }
+        } else {
+            if (T <= max_q81_tokens_ && (QD % 256u) == 0u && DL.wo.gtype == kMgGgmlQ4_K) {
                 kernels::launch_mg_quantize_q81_batch(*q_, d_attn_out_, d_x_q81_, T, QD, d_active_m);
                 q81_ao = d_x_q81_;
+            } else if (T <= max_q81_tokens_ && (QD % 32u) == 0u && kernels::mg_gtype_uses_ggml_q81(DL.wo.gtype) && d_x_ggml_q81_ != nullptr) {
+                kernels::launch_mg_quantize_ggml_q81(*q_, d_attn_out_, d_x_ggml_q81_, T, QD, d_active_m);
+                gq81_ao = d_x_ggml_q81_;
             }
         }
-        kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_out_, d_proj_, T, D, QD, scratch, bf16_scratch_elems_, false, q81_ao, nullptr, d_x_bf16_, d_active_m, qs_ao, ds_ao);
+        kernels::launch_mg_linear(*q_, DL.wo.ptr, DL.wo.gtype, d_attn_out_, d_proj_, T, D, QD, scratch, bf16_scratch_elems_, false, q81_ao, nullptr, d_x_bf16_, d_active_m, qs_ao, ds_ao, gq81_ao);
         kernels::launch_mg_post_rmsnorm_cvec_residual_add(
             *q_, d_proj_, DL.post_attention_norm, d_x_, cvec_dev_.device_ctrl(), T, D, il, /*is_ffn=*/false, hp.post_norm_eps);
 
         // 6. Pre-FFN RMSNorm -> SwiGLU FFN -> Post-FFN Sandwich RMSNorm [+ Optional Dual-Mode CVec & Tap] + Residual
         kernels::launch_mg_rmsnorm(*q_, d_x_, DL.ffn_norm, d_norm_, T, D, hp.rms_norm_eps);
         const kernels::detail_mg_q::MgQ81Block* q81_fn = nullptr;
+        const own::iq_ggml::block_q8_1* gq81_fn = nullptr;
         const int8_t* qs_fn = nullptr;
         const sycl::half2* ds_fn = nullptr;
         const uint16_t* bf16_fn = nullptr;
         const bool any_ffn_q4k = (DL.ffn_gate.gtype == kMgGgmlQ4_K || DL.ffn_up.gtype == kMgGgmlQ4_K);
-        const bool any_ffn_non_q4k = (DL.ffn_gate.gtype != kMgGgmlQ4_K || DL.ffn_up.gtype != kMgGgmlQ4_K);
-        if (T <= max_q81_tokens_ && (D % 256u) == 0u && any_ffn_q4k) {
-            if (use_soa_q8) {
+        const bool any_ffn_ggml_q81 = (kernels::mg_gtype_uses_ggml_q81(DL.ffn_gate.gtype) ||
+                                       kernels::mg_gtype_uses_ggml_q81(DL.ffn_up.gtype));
+        const bool any_ffn_xmx = (kernels::mg_gtype_has_zero_scratch_xmx(DL.ffn_gate.gtype, D) ||
+                                  kernels::mg_gtype_has_zero_scratch_xmx(DL.ffn_up.gtype, D));
+        const bool any_ffn_non_xmx = (!kernels::mg_gtype_has_zero_scratch_xmx(DL.ffn_gate.gtype, D) ||
+                                      !kernels::mg_gtype_has_zero_scratch_xmx(DL.ffn_up.gtype, D));
+        if (use_soa_q8) {
+            if (T <= max_q81_tokens_ && (D % 32u) == 0u && any_ffn_xmx) {
                 kernels::launch_mg_quantize_q81_soa(*q_, d_norm_, d_x_q8_qs_, d_x_q8_ds_, T, D, d_active_m);
                 qs_fn = d_x_q8_qs_; ds_fn = d_x_q8_ds_;
-            } else {
+            }
+        } else {
+            if (T <= max_q81_tokens_ && (D % 256u) == 0u && any_ffn_q4k) {
                 kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, T, D, d_active_m);
                 q81_fn = d_x_q81_;
             }
+            if (T <= max_q81_tokens_ && (D % 32u) == 0u && any_ffn_ggml_q81 && d_x_ggml_q81_ != nullptr) {
+                kernels::launch_mg_quantize_ggml_q81(*q_, d_norm_, d_x_ggml_q81_, T, D, d_active_m);
+                gq81_fn = d_x_ggml_q81_;
+            }
         }
-        if (T >= 64u && any_ffn_non_q4k && d_x_bf16_ != nullptr) {
+        if (T >= 64u && any_ffn_non_xmx && d_x_bf16_ != nullptr) {
             kernels::launch_mg_convert_x_bf16(*q_, d_norm_, d_x_bf16_, T, D);
             bf16_fn = d_x_bf16_;
         }
         if (T == 1u) {
-            kernels::launch_mg_gemv_t1_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_norm_, FF, D, q81_fn);
+            kernels::launch_mg_gemv_t1_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_, d_norm_, FF, D, q81_fn, gq81_fn);
         } else {
             kernels::launch_mg_gemm_multicol_pair(*q_, DL.ffn_gate.ptr, DL.ffn_gate.gtype, d_ffn_g_, DL.ffn_up.ptr, DL.ffn_up.gtype, d_ffn_u_,
-                                                  d_norm_, T, FF, D, q81_fn, d_active_m, scratch, bf16_scratch_elems_, bf16_fn, d_x_bf16_, qs_fn, ds_fn);
+                                                  d_norm_, T, FF, D, q81_fn, d_active_m, scratch, bf16_scratch_elems_, bf16_fn, d_x_bf16_, qs_fn, ds_fn, gq81_fn);
         }
         kernels::launch_mg_swiglu(*q_, d_ffn_g_, d_ffn_u_, d_ffn_h_, static_cast<size_t>(T) * FF);
         const kernels::detail_mg_q::MgQ81Block* q81_fh = nullptr;
+        const own::iq_ggml::block_q8_1* gq81_fh = nullptr;
         const int8_t* qs_fh = nullptr;
         const sycl::half2* ds_fh = nullptr;
-        if (T <= max_q81_tokens_ && (FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
-            if (use_soa_q8) {
+        if (use_soa_q8) {
+            if (T <= max_q81_tokens_ && (FF % 32u) == 0u && kernels::mg_gtype_has_zero_scratch_xmx(DL.ffn_down.gtype, FF)) {
                 kernels::launch_mg_quantize_q81_soa(*q_, d_ffn_h_, d_x_q8_qs_, d_x_q8_ds_, T, FF, d_active_m);
                 qs_fh = d_x_q8_qs_; ds_fh = d_x_q8_ds_;
-            } else {
+            }
+        } else {
+            if (T <= max_q81_tokens_ && (FF % 256u) == 0u && DL.ffn_down.gtype == kMgGgmlQ4_K) {
                 kernels::launch_mg_quantize_q81_batch(*q_, d_ffn_h_, d_x_q81_, T, FF, d_active_m);
                 q81_fh = d_x_q81_;
+            } else if (T <= max_q81_tokens_ && (FF % 32u) == 0u && kernels::mg_gtype_uses_ggml_q81(DL.ffn_down.gtype) && d_x_ggml_q81_ != nullptr) {
+                kernels::launch_mg_quantize_ggml_q81(*q_, d_ffn_h_, d_x_ggml_q81_, T, FF, d_active_m);
+                gq81_fh = d_x_ggml_q81_;
             }
         }
-        kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, T, D, FF, scratch, bf16_scratch_elems_, false, q81_fh, nullptr, d_x_bf16_, d_active_m, qs_fh, ds_fh);
+        kernels::launch_mg_linear(*q_, DL.ffn_down.ptr, DL.ffn_down.gtype, d_ffn_h_, d_proj_, T, D, FF, scratch, bf16_scratch_elems_, false, q81_fh, nullptr, d_x_bf16_, d_active_m, qs_fh, ds_fh, gq81_fh);
         kernels::launch_mg_post_rmsnorm_cvec_residual_add(
             *q_, d_proj_, DL.post_ffw_norm, d_x_, cvec_dev_.device_ctrl(), T, D, il, /*is_ffn=*/true, hp.post_norm_eps);
 
@@ -2068,11 +2174,15 @@ private:
         const uint32_t D = hp.hidden_size;
         kernels::launch_mg_rmsnorm(*q_, d_last_hidden, d_output_norm_, d_norm_, 1u, D, hp.rms_norm_eps);
         const kernels::detail_mg_q::MgQ81Block* q81_oh = nullptr;
+        const own::iq_ggml::block_q8_1* gq81_oh = nullptr;
         if ((D % 256u) == 0u && d_output_head_.gtype == kMgGgmlQ4_K) {
             kernels::launch_mg_quantize_q81(*q_, d_norm_, d_x_q81_, D);
             q81_oh = d_x_q81_;
+        } else if ((D % 32u) == 0u && kernels::mg_gtype_uses_ggml_q81(d_output_head_.gtype) && d_x_ggml_q81_ != nullptr) {
+            kernels::launch_mg_quantize_ggml_q81(*q_, d_norm_, d_x_ggml_q81_, 1u, D, nullptr);
+            gq81_oh = d_x_ggml_q81_;
         }
-        kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false, q81_oh);
+        kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_, hp.vocab_size, D, false, q81_oh, gq81_oh);
         kernels::launch_mg_logit_scale_softcap(*q_, d_logits_, hp.vocab_size, hp.logit_scale, hp.final_logit_softcapping);
         kernels::launch_mg_argmax_t1(*q_, d_logits_, d_argmax_, hp.vocab_size);
     }
@@ -2083,22 +2193,28 @@ private:
         kernels::launch_mg_rmsnorm(*q_, d_hidden, d_output_norm_, d_norm_, T, D, hp.rms_norm_eps);
         const bool use_soa_q8 = (T >= 2u) && kernels::detail_mg_q::mg_device_supports_int8_xmx_cached(q_->get_device());
         const kernels::detail_mg_q::MgQ81Block* q81_oh = nullptr;
+        const own::iq_ggml::block_q8_1* gq81_oh = nullptr;
         const int8_t* qs_oh = nullptr;
         const sycl::half2* ds_oh = nullptr;
-        if ((D % 256u) == 0u && d_output_head_.gtype == kMgGgmlQ4_K) {
-            if (use_soa_q8) {
+        if (use_soa_q8) {
+            if ((D % 32u) == 0u && kernels::mg_gtype_has_zero_scratch_xmx(d_output_head_.gtype, D)) {
                 kernels::launch_mg_quantize_q81_soa(*q_, d_norm_, d_x_q8_qs_, d_x_q8_ds_, T, D, d_active_m);
                 qs_oh = d_x_q8_qs_; ds_oh = d_x_q8_ds_;
-            } else {
+            }
+        } else {
+            if ((D % 256u) == 0u && d_output_head_.gtype == kMgGgmlQ4_K) {
                 kernels::launch_mg_quantize_q81_batch(*q_, d_norm_, d_x_q81_, T, D, d_active_m);
                 q81_oh = d_x_q81_;
+            } else if ((D % 32u) == 0u && kernels::mg_gtype_uses_ggml_q81(d_output_head_.gtype) && d_x_ggml_q81_ != nullptr) {
+                kernels::launch_mg_quantize_ggml_q81(*q_, d_norm_, d_x_ggml_q81_, T, D, d_active_m);
+                gq81_oh = d_x_ggml_q81_;
             }
         }
         if (T == 1u) {
-            kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_m8_, hp.vocab_size, D, false, q81_oh);
+            kernels::launch_mg_gemv_t1(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_m8_, hp.vocab_size, D, false, q81_oh, gq81_oh);
         } else {
             kernels::launch_mg_linear(*q_, d_output_head_.ptr, d_output_head_.gtype, d_norm_, d_logits_m8_,
-                                      T, hp.vocab_size, D, nullptr, 0u, false, q81_oh, nullptr, nullptr, d_active_m, qs_oh, ds_oh);
+                                      T, hp.vocab_size, D, nullptr, 0u, false, q81_oh, nullptr, nullptr, d_active_m, qs_oh, ds_oh, gq81_oh);
         }
         kernels::launch_mg_logit_scale_softcap_batch(*q_, d_logits_m8_, d_active_m, T, hp.vocab_size, hp.logit_scale, hp.final_logit_softcapping);
         kernels::launch_mg_argmax_batch(*q_, d_logits_m8_, d_argmax_m8_, d_active_m, T, hp.vocab_size);
@@ -2245,6 +2361,7 @@ private:
     std::unique_ptr<sycl::queue> q_;
     std::string device_name_;
     bool is_integrated_gpu_ = false;
+    bool uma_mode_ = false;
     bool loaded_ = false;
     bool graph_usable_ = true;
     bool last_decode_used_graph_ = false;
@@ -2277,6 +2394,7 @@ private:
     float* d_attn_split_l_ = nullptr;
     float* d_attn_split_o_ = nullptr;
     kernels::detail_mg_q::MgQ81Block* d_x_q81_ = nullptr;
+    own::iq_ggml::block_q8_1* d_x_ggml_q81_ = nullptr;
     int8_t* d_x_q8_qs_ = nullptr;
     sycl::half2* d_x_q8_ds_ = nullptr;
     uint16_t* d_x_bf16_ = nullptr;

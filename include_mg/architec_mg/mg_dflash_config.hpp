@@ -125,6 +125,37 @@ public:
     static constexpr uint32_t kProbeInterval           = 48u;  // probe Gear 1 every 48 M=1 steps while in Gear 0
     static constexpr uint32_t kMinWarmupSpecCycles     = 2u;   // observe >=2 spec cycles before dropping to Gear 0
 
+    /// Phase MG-6C: Adapt Gear-3 (K=15/M=16) hysteresis thresholds from measured `r = T(M=16) / T(M=8)`.
+    /// Solves geometric break-even E[15](p*) / E[7](p*) = r via bisection so neither B70 (r~1.135)
+    /// nor 258V (r~1.18-1.24) suffers false Gear-3 promotion on T=1.0 Japanese dialogue.
+    void configure_for_verify_ratio(double r_m16_over_m8) noexcept {
+        if (!(r_m16_over_m8 > 1.01 && r_m16_over_m8 < 1.95)) return;
+        auto expected_len = [](double p, int k) noexcept -> double {
+            if (p <= 0.0) return 1.0;
+            if (p >= 0.999999) return static_cast<double>(k + 1);
+            return (1.0 - std::pow(p, k + 1)) / (1.0 - p);
+        };
+        double lo = 0.05, hi = 0.995;
+        for (int it = 0; it < 32; ++it) {
+            const double mid = 0.5 * (lo + hi);
+            const double ratio = expected_len(mid, 15) / expected_len(mid, 7);
+            if (ratio < r_m16_over_m8) lo = mid;
+            else                       hi = mid;
+        }
+        const double p_star = 0.5 * (lo + hi);
+        const double e15_star = expected_len(p_star, 15);
+        gear3_enter_threshold_ = (std::max)(kGear3EnterThreshold, e15_star + 0.03);
+        gear3_exit_threshold_  = (std::max)(kGear3ExitThreshold,  e15_star - 0.02);
+        // On slower ratio devices (r >= 1.20), require 3 consecutive 8/8 accepts before fast Gear-3 jump
+        gear2_full_streak_for_gear3_ = (r_m16_over_m8 >= 1.20) ? 3u : kGear2FullStreakForGear3;
+        calibrated_ratio_ = r_m16_over_m8;
+    }
+
+    double gear3_enter_threshold() const noexcept { return gear3_enter_threshold_; }
+    double gear3_exit_threshold() const noexcept { return gear3_exit_threshold_; }
+    uint32_t gear2_full_streak_for_gear3() const noexcept { return gear2_full_streak_for_gear3_; }
+    double calibrated_verify_ratio() const noexcept { return calibrated_ratio_; }
+
     void reset(MgDraftGearMode mode, uint32_t initial_gear_hint = 2u) noexcept {
         mode_ = mode;
         stats_ = MgDraftGearStats{};
@@ -225,18 +256,18 @@ public:
                 gear0_cooldown_ = 0u;
                 gear2_full_streak_ = 0u;
             } else if (stats_.current_gear == 3u) {
-                if (stats_.ema_accept_len < kGear3ExitThreshold) {
+                if (stats_.ema_accept_len < gear3_exit_threshold_) {
                     stats_.current_gear = (stats_.ema_accept_len < kGear1DemoteThreshold) ? 1u : 2u;
                 }
             } else if (stats_.current_gear == 2u) {
-                if (stats_.ema_accept_len >= kGear3EnterThreshold || gear2_full_streak_ >= kGear2FullStreakForGear3) {
+                if (stats_.ema_accept_len >= gear3_enter_threshold_ || gear2_full_streak_ >= gear2_full_streak_for_gear3_) {
                     stats_.current_gear = 3u;
                     gear2_full_streak_ = 0u;
                 } else if (stats_.ema_accept_len < kGear1DemoteThreshold) {
                     stats_.current_gear = 1u;
                 }
             } else {
-                if (stats_.ema_accept_len >= kGear3EnterThreshold) {
+                if (stats_.ema_accept_len >= gear3_enter_threshold_) {
                     stats_.current_gear = 3u;
                 } else if (stats_.ema_accept_len >= kGear2EnterThreshold) {
                     stats_.current_gear = 2u;
@@ -261,6 +292,10 @@ private:
     MgDraftGearStats stats_{};
     uint32_t gear0_cooldown_ = 0u;
     uint32_t gear2_full_streak_ = 0u;
+    double gear3_enter_threshold_ = kGear3EnterThreshold;
+    double gear3_exit_threshold_  = kGear3ExitThreshold;
+    uint32_t gear2_full_streak_for_gear3_ = kGear2FullStreakForGear3;
+    double calibrated_ratio_ = 1.135;
 };
 
 struct MgDFlashConfig {
@@ -630,6 +665,18 @@ public:
         loaded_ = true;
         return true;
     }
+
+    /// Phase MG-6C: Release host file mmap after all DFlash-2 weights have been uploaded to GPU
+    /// (keeps `cfg_` & `loaded_` intact so zero OS page-cache double residency remains on UMA).
+    void release_mmap_keep_config() noexcept {
+        file_.close();
+        tensors_.clear();
+        layers_.clear();
+        fc_ = enc_output_norm_ = output_norm_ = MgTensorView{};
+        selector_hidden_ = selector_prev_ = selector_next_ = MgTensorView{};
+    }
+
+    size_t mapped_bytes() const noexcept { return file_.mapped_bytes(); }
 
     void close() noexcept {
         file_.close();

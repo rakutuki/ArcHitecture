@@ -29,6 +29,7 @@
 
 #include "architec_mg/mg_config.hpp"
 #include "architec_mg/mg_gguf_loader.hpp"
+#include "mg_iq_kernels.hpp"
 
 #ifndef ARCHI_DEVICE_NOT_INTEL
 #  define ARCHI_DEVICE_NOT_INTEL 0
@@ -5476,11 +5477,12 @@ inline void launch_mg_q4k_coalesced_variant(sycl::queue& q,
     }
 }
 
-/// Launches Decode M=1 GEMV for one token (128B-coalesced Q4_K GEMV, Graph-capture safe).
+/// Launches Decode M=1 GEMV for one token (128B-coalesced Q4_K GEMV or pure-MIT 11-type GSQ-RCO MMVQ, Graph-capture safe).
 inline void launch_mg_gemv_t1(sycl::queue& q, const uint8_t* W, uint32_t gtype,
                               const float* X, float* Y,
                               uint32_t N, uint32_t K, bool accumulate = false,
-                              const detail_mg_q::MgQ81Block* d_xq81 = nullptr) {
+                              const detail_mg_q::MgQ81Block* d_xq81 = nullptr,
+                              const own::iq_ggml::block_q8_1* d_ggml_q81 = nullptr) {
     using namespace detail_mg_q;
     const int32_t acc = accumulate ? 1 : 0;
 
@@ -5504,6 +5506,12 @@ inline void launch_mg_gemv_t1(sycl::queue& q, const uint8_t* W, uint32_t gtype,
         });
         return;
     }
+    // Phase MG-6A: Pure-MIT MMVQ for all 11 GSQ-RCO types + IQ4_NL + Q8_0 when 36B GGML Q8_1 activations are ready
+    if (d_ggml_q81 != nullptr && mg_gtype_uses_ggml_q81(gtype)) {
+        if (launch_mg_iq_gemv_t1(q, W, gtype, d_ggml_q81, Y, N, K, accumulate)) {
+            return;
+        }
+    }
     constexpr size_t wg = 256u;
     const size_t gs = ((static_cast<size_t>(N) * 16u + wg - 1u) / wg) * wg;
     if (gtype == kMgGgmlQ5_K) {
@@ -5526,7 +5534,8 @@ inline void launch_mg_gemv_t1_pair(sycl::queue& q,
                                    const uint8_t* W1, uint32_t gtype1, float* Y1,
                                    const uint8_t* W2, uint32_t gtype2, float* Y2,
                                    const float* X, uint32_t N, uint32_t K,
-                                   const detail_mg_q::MgQ81Block* d_xq81 = nullptr) {
+                                   const detail_mg_q::MgQ81Block* d_xq81 = nullptr,
+                                   const own::iq_ggml::block_q8_1* d_ggml_q81 = nullptr) {
     if (gtype1 == kMgGgmlQ4_K && gtype2 == kMgGgmlQ4_K && (K % 256u) == 0u) {
         const uint32_t rows_all = 2u * N;
         if (d_xq81 != nullptr) {
@@ -5538,8 +5547,26 @@ inline void launch_mg_gemv_t1_pair(sycl::queue& q,
         }
         return;
     }
-    launch_mg_gemv_t1(q, W1, gtype1, X, Y1, N, K, false, d_xq81);
-    launch_mg_gemv_t1(q, W2, gtype2, X, Y2, N, K, false, d_xq81);
+    // Phase MG-6B: Homogeneous Q8_0 + Q8_0 dp4a pair fusion (all 52 layers of `wk + wv`)
+    if (gtype1 == kMgGgmlQ8_0 && gtype2 == kMgGgmlQ8_0 && (K % 32u) == 0u && d_ggml_q81 != nullptr) {
+        launch_mg_q80_gemv_t1_pair(q, W1, Y1, W2, Y2, d_ggml_q81, N, K);
+        return;
+    }
+    // Phase MG-6B: Homogeneous IQ4_XS + IQ4_XS split-K pair fusion (direct FmtIQ4XS<1> -> zero unused SPIR-V!)
+    if (gtype1 == kMgGgmlIQ4_XS && gtype2 == kMgGgmlIQ4_XS && (K % 256u) == 0u && d_ggml_q81 != nullptr) {
+        const int cfg = own::mmvq_b70::pick_cfg(static_cast<int>(kMgGgmlIQ4_XS), 0, static_cast<int>(K), static_cast<int>(N));
+        own::mmvq_b70::launch_var<own::mmvq_b70::FmtIQ4XS, 1>(q, W1, d_ggml_q81, Y1, static_cast<int>(K), static_cast<int>(N), cfg, W2, Y2);
+        return;
+    }
+    // Phase MG-6B: Optional WG-partitioned heterogeneous pair fusion (A/B controlled via ARCHI_MG_MIXED_PAIR)
+    if (d_ggml_q81 != nullptr && detail_mg_iq::mg_mixed_pair_mode() >= 1 &&
+        mg_gtype_uses_q81(gtype1) && mg_gtype_uses_q81(gtype2)) {
+        if (launch_mg_iq_gemv_t1_mixed_pair(q, W1, gtype1, Y1, W2, gtype2, Y2, d_ggml_q81, N, K)) {
+            return;
+        }
+    }
+    launch_mg_gemv_t1(q, W1, gtype1, X, Y1, N, K, false, d_xq81, d_ggml_q81);
+    launch_mg_gemv_t1(q, W2, gtype2, X, Y2, N, K, false, d_xq81, d_ggml_q81);
 }
 
 /// Expands a quantized weight matrix [N, K] into BF16 scratch [N, K] on GPU for XMX DPAS Prefill.
@@ -5591,6 +5618,9 @@ inline bool launch_mg_dequant_to_bf16(sycl::queue& q, const uint8_t* W, uint32_t
                 h.parallel_for(sycl::nd_range<1>(gs, wg), ConvertFloatToBf16Kernel<kMgGgmlF32>{W, dst_bf16, total});
             });
         }
+        return true;
+    }
+    if (launch_mg_iq_dequant_to_bf16(q, W, gtype, dst_bf16, N, K)) {
         return true;
     }
     return false;
@@ -5705,10 +5735,11 @@ inline void launch_mg_linear(sycl::queue& q, const uint8_t* W, uint32_t gtype,
                              uint16_t* d_x_bf16_scratch = nullptr,
                              const uint32_t* d_active_m = nullptr,
                              const int8_t* d_x_qs = nullptr,
-                             const sycl::half2* d_x_ds = nullptr) {
+                             const sycl::half2* d_x_ds = nullptr,
+                             const own::iq_ggml::block_q8_1* d_ggml_q81 = nullptr) {
     if (T == 0u || N == 0u || K == 0u) return;
     if (T == 1u) {
-        launch_mg_gemv_t1(q, W, gtype, X, Y, N, K, accumulate, d_xq81);
+        launch_mg_gemv_t1(q, W, gtype, X, Y, N, K, accumulate, d_xq81, d_ggml_q81);
         return;
     }
     // Phase MG-5 v7: Direct-2D-A GRF-128 SoA VNNI INT8 XMX for ALL Q4_K projections (T=2..16 Verify & T>=17 Prefill!)
@@ -5716,6 +5747,14 @@ inline void launch_mg_linear(sycl::queue& q, const uint8_t* W, uint32_t gtype,
         detail_mg_q::mg_device_supports_int8_xmx_cached(q.get_device())) {
         launch_mg_q4k_vnni_xmx_soa(q, W, nullptr, d_x_qs, d_x_ds, Y, nullptr, T, N, K, accumulate, d_active_m);
         return;
+    }
+    // Phase MG-6A: Zero-Scratch Dense INT8 XMX for all 11 GSQ-RCO types + Q8_0/Q5_K/Q6_K/Q5_0 (shares SoA d_x_qs / d_x_ds!)
+    if (gtype != kMgGgmlQ4_K && d_x_qs != nullptr && d_x_ds != nullptr &&
+        mg_gtype_has_zero_scratch_xmx(gtype, K) &&
+        detail_mg_q::mg_device_supports_int8_xmx_cached(q.get_device())) {
+        if (launch_mg_iq_vnni_xmx_soa(q, W, nullptr, gtype, d_x_qs, d_x_ds, Y, nullptr, T, N, K, accumulate, d_active_m)) {
+            return;
+        }
     }
     // Phase MG-5: On-the-fly VNNI INT8 XMX for ALL Q4_K projections (MgQ81Block fallback / legacy callers)
     if (gtype == kMgGgmlQ4_K && (K % 256u) == 0u && d_xq81 != nullptr) {
@@ -5733,13 +5772,19 @@ inline void launch_mg_linear(sycl::queue& q, const uint8_t* W, uint32_t gtype,
             const uint32_t tc = (t0 + 16u <= T) ? 16u : (T - t0);
             if (tc == 1u) {
                 launch_mg_gemv_t1(q, W, gtype, X + static_cast<size_t>(t0) * K, Y + static_cast<size_t>(t0) * N,
-                                  N, K, accumulate, d_xq81 + static_cast<size_t>(t0) * q8_stride);
+                                  N, K, accumulate, d_xq81 + static_cast<size_t>(t0) * q8_stride, nullptr);
             } else {
                 launch_mg_q4k_gemm_multicol_dp4a(q, W, nullptr, d_xq81 + static_cast<size_t>(t0) * q8_stride,
                                                  Y + static_cast<size_t>(t0) * N, nullptr, tc, N, K, accumulate, nullptr);
             }
         }
         return;
+    }
+    // Phase MG-6A: Non-XMX multi-column MMVQ fallback (up to 8 cols/pass, replaces T x T=1 host loop!)
+    if (gtype != kMgGgmlQ4_K && d_ggml_q81 != nullptr && mg_gtype_uses_ggml_q81(gtype) && d_active_m == nullptr) {
+        if (launch_mg_iq_multicol_fallback(q, W, gtype, d_ggml_q81, Y, T, N, K, accumulate)) {
+            return;
+        }
     }
     // Native BF16 weights: route T >= 5 to direct XMX BF16 GEMM (0 B weight scratch, cuts DFlash-2 conv_proj ~2x!)
     if (gtype == kMgGgmlBF16) {
@@ -5759,7 +5804,7 @@ inline void launch_mg_linear(sycl::queue& q, const uint8_t* W, uint32_t gtype,
             return;
         }
     }
-    // Non-Q4_K quantized full-weight BF16 expansion fallback -> XMX GEMM (custom GGUFs only, T >= 64u)
+    // Non-Q4_K quantized full-weight BF16 expansion fallback -> XMX GEMM (non-XMX / custom GGUFs only, T >= 64u)
     const size_t need_elems = static_cast<size_t>(N) * static_cast<size_t>(K);
     if (T >= 64u && d_bf16_scratch != nullptr && need_elems <= bf16_scratch_elems) {
         if (launch_mg_dequant_to_bf16(q, W, gtype, d_bf16_scratch, N, K)) {
@@ -5768,11 +5813,12 @@ inline void launch_mg_linear(sycl::queue& q, const uint8_t* W, uint32_t gtype,
             return;
         }
     }
-    // Fallback per-token quantized GEMV (synthetic non-Q4_K / small-K models)
+    // Fallback per-token quantized GEMV (synthetic small-K / non-quantized models)
     const size_t q8_stride = static_cast<size_t>(K >> 5);
     for (uint32_t t = 0u; t < T; ++t) {
         const detail_mg_q::MgQ81Block* xqt = (d_xq81 != nullptr) ? (d_xq81 + static_cast<size_t>(t) * q8_stride) : nullptr;
-        launch_mg_gemv_t1(q, W, gtype, X + static_cast<size_t>(t) * K, Y + static_cast<size_t>(t) * N, N, K, accumulate, xqt);
+        const own::iq_ggml::block_q8_1* gqt = (d_ggml_q81 != nullptr) ? (d_ggml_q81 + static_cast<size_t>(t) * q8_stride) : nullptr;
+        launch_mg_gemv_t1(q, W, gtype, X + static_cast<size_t>(t) * K, Y + static_cast<size_t>(t) * N, N, K, accumulate, xqt, gqt);
     }
 }
 
@@ -5788,12 +5834,21 @@ inline void launch_mg_gemm_multicol_pair(sycl::queue& q,
                                          const uint16_t* d_x_bf16_pre = nullptr,
                                          uint16_t* d_x_bf16_scratch = nullptr,
                                          const int8_t* d_x_qs = nullptr,
-                                         const sycl::half2* d_x_ds = nullptr) {
+                                         const sycl::half2* d_x_ds = nullptr,
+                                         const own::iq_ggml::block_q8_1* d_ggml_q81 = nullptr) {
     if (T >= 2u && gtype1 == kMgGgmlQ4_K && gtype2 == kMgGgmlQ4_K &&
         (K % 256u) == 0u && d_x_qs != nullptr && d_x_ds != nullptr &&
         detail_mg_q::mg_device_supports_int8_xmx_cached(q.get_device())) {
         launch_mg_q4k_vnni_xmx_soa(q, W1, W2, d_x_qs, d_x_ds, Y1, Y2, T, N, K, false, d_active_m);
         return;
+    }
+    // Phase MG-6B: Homogeneous pair fusion on Zero-Scratch INT8 XMX (covers all 52 layers of Q8_0 `wk+wv` + same-type IQ pairs!)
+    if (T >= 2u && gtype1 == gtype2 && gtype1 != kMgGgmlQ4_K &&
+        d_x_qs != nullptr && d_x_ds != nullptr && mg_gtype_has_zero_scratch_xmx(gtype1, K) &&
+        detail_mg_q::mg_device_supports_int8_xmx_cached(q.get_device())) {
+        if (launch_mg_iq_vnni_xmx_soa(q, W1, W2, gtype1, d_x_qs, d_x_ds, Y1, Y2, T, N, K, false, d_active_m)) {
+            return;
+        }
     }
     if (T >= 2u && gtype1 == kMgGgmlQ4_K && gtype2 == kMgGgmlQ4_K &&
         (K % 256u) == 0u && d_xq81 != nullptr) {
@@ -5806,8 +5861,8 @@ inline void launch_mg_gemm_multicol_pair(sycl::queue& q,
             return;
         }
     }
-    launch_mg_linear(q, W1, gtype1, X, Y1, T, N, K, d_bf16_scratch, bf16_scratch_elems, false, d_xq81, d_x_bf16_pre, d_x_bf16_scratch, d_active_m, d_x_qs, d_x_ds);
-    launch_mg_linear(q, W2, gtype2, X, Y2, T, N, K, d_bf16_scratch, bf16_scratch_elems, false, d_xq81, d_x_bf16_pre, d_x_bf16_scratch, d_active_m, d_x_qs, d_x_ds);
+    launch_mg_linear(q, W1, gtype1, X, Y1, T, N, K, d_bf16_scratch, bf16_scratch_elems, false, d_xq81, d_x_bf16_pre, d_x_bf16_scratch, d_active_m, d_x_qs, d_x_ds, d_ggml_q81);
+    launch_mg_linear(q, W2, gtype2, X, Y2, T, N, K, d_bf16_scratch, bf16_scratch_elems, false, d_xq81, d_x_bf16_pre, d_x_bf16_scratch, d_active_m, d_x_qs, d_x_ds, d_ggml_q81);
 }
 
 } // namespace archi_mg::kernels

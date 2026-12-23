@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "mg_config.hpp"
+#include "kernels/iq_ggml_grids_mit.hpp"
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -61,44 +62,74 @@ inline constexpr uint32_t kMgGgmlQ2_K  = 10u;
 inline constexpr uint32_t kMgGgmlQ3_K  = 11u;
 inline constexpr uint32_t kMgGgmlQ4_K  = 12u;
 inline constexpr uint32_t kMgGgmlQ5_K  = 13u;
-inline constexpr uint32_t kMgGgmlQ6_K  = 14u;
-inline constexpr uint32_t kMgGgmlBF16  = 30u;
+inline constexpr uint32_t kMgGgmlQ6_K    = 14u;
+inline constexpr uint32_t kMgGgmlIQ2_XXS = 16u;
+inline constexpr uint32_t kMgGgmlIQ2_XS  = 17u;
+inline constexpr uint32_t kMgGgmlIQ3_XXS = 18u;
+inline constexpr uint32_t kMgGgmlIQ1_S   = 19u;
+inline constexpr uint32_t kMgGgmlIQ4_NL  = 20u;
+inline constexpr uint32_t kMgGgmlIQ3_S   = 21u;
+inline constexpr uint32_t kMgGgmlIQ2_S   = 22u;
+inline constexpr uint32_t kMgGgmlIQ4_XS  = 23u;
+inline constexpr uint32_t kMgGgmlIQ1_M   = 29u;
+inline constexpr uint32_t kMgGgmlBF16    = 30u;
+inline constexpr uint32_t kMgGgmlQ2_0    = 42u;
 
 inline const char* mg_ggml_type_name(uint32_t gtype) noexcept {
     switch (gtype) {
-        case kMgGgmlF32:  return "F32";
-        case kMgGgmlF16:  return "F16";
-        case kMgGgmlQ4_0: return "Q4_0";
-        case kMgGgmlQ4_1: return "Q4_1";
-        case kMgGgmlQ5_0: return "Q5_0";
-        case kMgGgmlQ5_1: return "Q5_1";
-        case kMgGgmlQ8_0: return "Q8_0";
-        case kMgGgmlQ2_K: return "Q2_K";
-        case kMgGgmlQ3_K: return "Q3_K";
-        case kMgGgmlQ4_K: return "Q4_K";
-        case kMgGgmlQ5_K: return "Q5_K";
-        case kMgGgmlQ6_K: return "Q6_K";
-        case kMgGgmlBF16: return "BF16";
-        default:          return "UNKNOWN";
+        case kMgGgmlF32:     return "F32";
+        case kMgGgmlF16:     return "F16";
+        case kMgGgmlQ4_0:    return "Q4_0";
+        case kMgGgmlQ4_1:    return "Q4_1";
+        case kMgGgmlQ5_0:    return "Q5_0";
+        case kMgGgmlQ5_1:    return "Q5_1";
+        case kMgGgmlQ8_0:    return "Q8_0";
+        case kMgGgmlQ2_K:    return "Q2_K";
+        case kMgGgmlQ3_K:    return "Q3_K";
+        case kMgGgmlQ4_K:    return "Q4_K";
+        case kMgGgmlQ5_K:    return "Q5_K";
+        case kMgGgmlQ6_K:    return "Q6_K";
+        case kMgGgmlIQ2_XXS: return "IQ2_XXS";
+        case kMgGgmlIQ2_XS:  return "IQ2_XS";
+        case kMgGgmlIQ3_XXS: return "IQ3_XXS";
+        case kMgGgmlIQ1_S:   return "IQ1_S";
+        case kMgGgmlIQ4_NL:  return "IQ4_NL";
+        case kMgGgmlIQ3_S:   return "IQ3_S";
+        case kMgGgmlIQ2_S:   return "IQ2_S";
+        case kMgGgmlIQ4_XS:  return "IQ4_XS";
+        case kMgGgmlIQ1_M:   return "IQ1_M";
+        case kMgGgmlBF16:    return "BF16";
+        case kMgGgmlQ2_0:    return "Q2_0";
+        default:             return "UNKNOWN";
     }
 }
 
 inline bool mg_ggml_block_spec(uint32_t gtype, uint32_t& block_elems, uint32_t& block_bytes) noexcept {
     switch (gtype) {
-        case kMgGgmlF32:  block_elems = 1u;   block_bytes = 4u;   return true;
-        case kMgGgmlF16:  block_elems = 1u;   block_bytes = 2u;   return true;
-        case kMgGgmlBF16: block_elems = 1u;   block_bytes = 2u;   return true;
-        case kMgGgmlQ4_0: block_elems = 32u;  block_bytes = 18u;  return true;
-        case kMgGgmlQ4_1: block_elems = 32u;  block_bytes = 20u;  return true;
-        case kMgGgmlQ5_0: block_elems = 32u;  block_bytes = 22u;  return true;
-        case kMgGgmlQ5_1: block_elems = 32u;  block_bytes = 24u;  return true;
-        case kMgGgmlQ8_0: block_elems = 32u;  block_bytes = 34u;  return true;
-        case kMgGgmlQ2_K: block_elems = 256u; block_bytes = 84u;  return true;
-        case kMgGgmlQ3_K: block_elems = 256u; block_bytes = 110u; return true;
-        case kMgGgmlQ4_K: block_elems = 256u; block_bytes = 144u; return true;
-        case kMgGgmlQ5_K: block_elems = 256u; block_bytes = 176u; return true;
-        case kMgGgmlQ6_K: block_elems = 256u; block_bytes = 210u; return true;
-        default:          block_elems = 0u;   block_bytes = 0u;   return false;
+        case kMgGgmlF32:     block_elems = 1u;   block_bytes = 4u;   return true;
+        case kMgGgmlF16:     block_elems = 1u;   block_bytes = 2u;   return true;
+        case kMgGgmlBF16:    block_elems = 1u;   block_bytes = 2u;   return true;
+        case kMgGgmlQ4_0:    block_elems = 32u;  block_bytes = 18u;  return true;
+        case kMgGgmlQ4_1:    block_elems = 32u;  block_bytes = 20u;  return true;
+        case kMgGgmlQ5_0:    block_elems = 32u;  block_bytes = 22u;  return true;
+        case kMgGgmlQ5_1:    block_elems = 32u;  block_bytes = 24u;  return true;
+        case kMgGgmlQ8_0:    block_elems = 32u;  block_bytes = 34u;  return true;
+        case kMgGgmlQ2_K:    block_elems = 256u; block_bytes = 84u;  return true;
+        case kMgGgmlQ3_K:    block_elems = 256u; block_bytes = 110u; return true;
+        case kMgGgmlQ4_K:    block_elems = 256u; block_bytes = 144u; return true;
+        case kMgGgmlQ5_K:    block_elems = 256u; block_bytes = 176u; return true;
+        case kMgGgmlQ6_K:    block_elems = 256u; block_bytes = 210u; return true;
+        case kMgGgmlIQ2_XXS: block_elems = 256u; block_bytes = 66u;  return true;
+        case kMgGgmlIQ2_XS:  block_elems = 256u; block_bytes = 74u;  return true;
+        case kMgGgmlIQ3_XXS: block_elems = 256u; block_bytes = 98u;  return true;
+        case kMgGgmlIQ1_S:   block_elems = 256u; block_bytes = 50u;  return true;
+        case kMgGgmlIQ4_NL:  block_elems = 32u;  block_bytes = 18u;  return true;
+        case kMgGgmlIQ3_S:   block_elems = 256u; block_bytes = 110u; return true;
+        case kMgGgmlIQ2_S:   block_elems = 256u; block_bytes = 82u;  return true;
+        case kMgGgmlIQ4_XS:  block_elems = 256u; block_bytes = 136u; return true;
+        case kMgGgmlIQ1_M:   block_elems = 256u; block_bytes = 56u;  return true;
+        case kMgGgmlQ2_0:    block_elems = 64u;  block_bytes = 18u;  return true;
+        default:             block_elems = 0u;   block_bytes = 0u;   return false;
     }
 }
 
@@ -149,6 +180,17 @@ inline void mg_get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m)
         d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
         m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
     }
+}
+
+inline constexpr uint64_t mg_iq1s_grid_from_gpu(uint32_t packed) noexcept {
+    uint64_t out = 0u;
+    for (unsigned i = 0u; i < 4u; ++i) {
+        const int c_lo = static_cast<int>((packed >> (8u * i)) & 0xFu);
+        const int c_hi = static_cast<int>((packed >> (8u * i + 4u)) & 0xFu);
+        out |= (static_cast<uint64_t>(static_cast<uint8_t>(c_lo - 1))) << (8u * i);
+        out |= (static_cast<uint64_t>(static_cast<uint8_t>(c_hi - 1))) << (8u * (i + 4u));
+    }
+    return out;
 }
 
 /// Scalar CPU dequantization of one row (ne0 elements) for all supported MG GGML types.
@@ -390,6 +432,269 @@ inline bool mg_dequantize_row_cpu(const uint8_t* src, uint32_t gtype, uint32_t n
             }
             return true;
         }
+        case kMgGgmlIQ2_XXS: {
+            if ((ne0 % 256u) != 0u) return false;
+            const uint32_t nb = ne0 / 256u;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<size_t>(b) * 66u;
+                const float d = mg_fp16_to_f32(mg_read_u16_le(blk));
+                const uint8_t* qs = blk + 2u;
+                float* y = dst + static_cast<size_t>(b) * 256u;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    uint32_t aux32[2];
+                    std::memcpy(aux32, qs + 8 * ib32, 8u);
+                    const auto* aux8 = reinterpret_cast<const uint8_t*>(aux32);
+                    const float db = d * (0.5f + static_cast<float>(aux32[1] >> 28)) * 0.25f;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint64_t grid = own::iq_ggml::iq2xxs_grid[aux8[l]];
+                        const uint8_t signs = own::iq_ggml::ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127u];
+                        for (int j = 0; j < 8; ++j) {
+                            const float g = static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                            y[32 * ib32 + 8 * l + j] = db * ((signs & (1u << j)) ? -g : g);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        case kMgGgmlIQ2_XS: {
+            if ((ne0 % 256u) != 0u) return false;
+            const uint32_t nb = ne0 / 256u;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<size_t>(b) * 74u;
+                const float d = mg_fp16_to_f32(mg_read_u16_le(blk));
+                const uint8_t* qs = blk + 2u;
+                const uint8_t* scales = blk + 66u;
+                float* y = dst + static_cast<size_t>(b) * 256u;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    const float db[2] = {
+                        d * (0.5f + static_cast<float>(scales[ib32] & 0x0Fu)) * 0.25f,
+                        d * (0.5f + static_cast<float>(scales[ib32] >> 4)) * 0.25f,
+                    };
+                    for (int l = 0; l < 4; ++l) {
+                        const uint16_t v = mg_read_u16_le(qs + (4 * ib32 + l) * 2);
+                        const uint64_t grid = own::iq_ggml::iq2xs_grid[v & 511u];
+                        const uint8_t signs = own::iq_ggml::ksigns_iq2xs[v >> 9];
+                        const float dl = db[l / 2];
+                        for (int j = 0; j < 8; ++j) {
+                            const float g = static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                            y[32 * ib32 + 8 * l + j] = dl * ((signs & (1u << j)) ? -g : g);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        case kMgGgmlIQ2_S: {
+            if ((ne0 % 256u) != 0u) return false;
+            const uint32_t nb = ne0 / 256u;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<size_t>(b) * 82u;
+                const float d = mg_fp16_to_f32(mg_read_u16_le(blk));
+                const uint8_t* qs = blk + 2u;
+                const uint8_t* signs_base = qs + 32u;
+                const uint8_t* qh = blk + 66u;
+                const uint8_t* scales = blk + 74u;
+                float* y = dst + static_cast<size_t>(b) * 256u;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    const float db[2] = {
+                        d * (0.5f + static_cast<float>(scales[ib32] & 0x0Fu)) * 0.25f,
+                        d * (0.5f + static_cast<float>(scales[ib32] >> 4)) * 0.25f,
+                    };
+                    for (int l = 0; l < 4; ++l) {
+                        const uint32_t gidx = static_cast<uint32_t>(qs[4 * ib32 + l]) |
+                                              ((static_cast<uint32_t>(qh[ib32]) << (8 - 2 * l)) & 0x300u);
+                        const uint64_t grid = own::iq_ggml::iq2s_grid[gidx];
+                        const uint8_t sg = signs_base[4 * ib32 + l];
+                        const float dl = db[l / 2];
+                        for (int j = 0; j < 8; ++j) {
+                            const float g = static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                            y[32 * ib32 + 8 * l + j] = dl * ((sg & (1u << j)) ? -g : g);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        case kMgGgmlIQ3_XXS: {
+            if ((ne0 % 256u) != 0u) return false;
+            const uint32_t nb = ne0 / 256u;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<size_t>(b) * 98u;
+                const float d = mg_fp16_to_f32(mg_read_u16_le(blk));
+                const uint8_t* qs = blk + 2u;
+                const uint8_t* sc_s = qs + 64u;
+                float* y = dst + static_cast<size_t>(b) * 256u;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    uint32_t aux32 = 0u;
+                    std::memcpy(&aux32, sc_s + 4 * ib32, 4u);
+                    const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t signs = own::iq_ggml::ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+                        const uint32_t g1 = own::iq_ggml::iq3xxs_grid[qs[8 * ib32 + 2 * l + 0]];
+                        const uint32_t g2 = own::iq_ggml::iq3xxs_grid[qs[8 * ib32 + 2 * l + 1]];
+                        for (int j = 0; j < 4; ++j) {
+                            const float v1 = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                            const float v2 = static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+                            y[32 * ib32 + 8 * l + j]     = db * ((signs & (1u << j))       ? -v1 : v1);
+                            y[32 * ib32 + 8 * l + j + 4] = db * ((signs & (1u << (j + 4))) ? -v2 : v2);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        case kMgGgmlIQ3_S: {
+            if ((ne0 % 256u) != 0u) return false;
+            const uint32_t nb = ne0 / 256u;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<size_t>(b) * 110u;
+                const float d = mg_fp16_to_f32(mg_read_u16_le(blk));
+                const uint8_t* qs = blk + 2u;
+                const uint8_t* qh = blk + 66u;
+                const uint8_t* signs = blk + 74u;
+                const uint8_t* scales = blk + 106u;
+                float* y = dst + static_cast<size_t>(b) * 256u;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    const int nib = (ib32 & 1) ? (scales[ib32 / 2] >> 4) : (scales[ib32 / 2] & 0x0F);
+                    const float db = d * static_cast<float>(1 + 2 * nib);
+                    const uint32_t qhb = qh[ib32];
+                    for (int l = 0; l < 4; ++l) {
+                        const uint32_t g1 = own::iq_ggml::iq3s_grid[qs[8 * ib32 + 2 * l + 0] | ((qhb << (8 - 2 * l)) & 256u)];
+                        const uint32_t g2 = own::iq_ggml::iq3s_grid[qs[8 * ib32 + 2 * l + 1] | ((qhb << (7 - 2 * l)) & 256u)];
+                        const uint8_t sg = signs[4 * ib32 + l];
+                        for (int j = 0; j < 4; ++j) {
+                            const float v1 = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                            const float v2 = static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+                            y[32 * ib32 + 8 * l + j]     = db * ((sg & (1u << j))       ? -v1 : v1);
+                            y[32 * ib32 + 8 * l + j + 4] = db * ((sg & (1u << (j + 4))) ? -v2 : v2);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        case kMgGgmlIQ1_S: {
+            if ((ne0 % 256u) != 0u) return false;
+            const uint32_t nb = ne0 / 256u;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<size_t>(b) * 50u;
+                const float d = mg_fp16_to_f32(mg_read_u16_le(blk));
+                const uint8_t* qs = blk + 2u;
+                const uint8_t* qh_bytes = blk + 34u;
+                float* y = dst + static_cast<size_t>(b) * 256u;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint16_t qh = mg_read_u16_le(qh_bytes + 2 * ib);
+                    const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7u) + 1u);
+                    const float delta = (qh & 0x8000u) ? -own::iq_ggml::IQ1S_DELTA : own::iq_ggml::IQ1S_DELTA;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint32_t idx = static_cast<uint32_t>(qs[4 * ib + l]) |
+                                             ((static_cast<uint32_t>(qh >> (3 * l)) & 7u) << 8);
+                        const uint64_t g = mg_iq1s_grid_from_gpu(own::iq_ggml::iq1s_grid_gpu[idx]);
+                        for (int j = 0; j < 8; ++j) {
+                            const int8_t w = static_cast<int8_t>(static_cast<uint8_t>((g >> (8 * j)) & 0xFFu));
+                            y[32 * ib + 8 * l + j] = dl * (static_cast<float>(w) + delta);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        case kMgGgmlIQ1_M: {
+            if ((ne0 % 256u) != 0u) return false;
+            const uint32_t nb = ne0 / 256u;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<size_t>(b) * 56u;
+                const uint8_t* qs = blk;
+                const uint8_t* qh = blk + 32u;
+                uint16_t sc[4];
+                for (int k = 0; k < 4; ++k) sc[k] = mg_read_u16_le(blk + 48u + 2 * k);
+                const uint16_t su = static_cast<uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
+                                                          ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+                const float d = mg_fp16_to_f32(su);
+                float* y = dst + static_cast<size_t>(b) * 256u;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const float dl1 = d * static_cast<float>(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 7u) + 1u);
+                    const float dl2 = d * static_cast<float>(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7u) + 1u);
+                    const uint8_t* qsb = qs + 4 * ib;
+                    const uint8_t* qhb = qh + 2 * ib;
+                    const uint32_t idx[4] = {
+                        static_cast<uint32_t>(qsb[0]) | ((static_cast<uint32_t>(qhb[0]) << 8) & 0x700u),
+                        static_cast<uint32_t>(qsb[1]) | ((static_cast<uint32_t>(qhb[0]) << 4) & 0x700u),
+                        static_cast<uint32_t>(qsb[2]) | ((static_cast<uint32_t>(qhb[1]) << 8) & 0x700u),
+                        static_cast<uint32_t>(qsb[3]) | ((static_cast<uint32_t>(qhb[1]) << 4) & 0x700u),
+                    };
+                    const float delta[4] = {
+                        (qhb[0] & 0x08u) ? -own::iq_ggml::IQ1M_DELTA : own::iq_ggml::IQ1M_DELTA,
+                        (qhb[0] & 0x80u) ? -own::iq_ggml::IQ1M_DELTA : own::iq_ggml::IQ1M_DELTA,
+                        (qhb[1] & 0x08u) ? -own::iq_ggml::IQ1M_DELTA : own::iq_ggml::IQ1M_DELTA,
+                        (qhb[1] & 0x80u) ? -own::iq_ggml::IQ1M_DELTA : own::iq_ggml::IQ1M_DELTA,
+                    };
+                    for (int l = 0; l < 4; ++l) {
+                        const uint64_t g = mg_iq1s_grid_from_gpu(own::iq_ggml::iq1s_grid_gpu[idx[l]]);
+                        const float dl = (l < 2) ? dl1 : dl2;
+                        for (int j = 0; j < 8; ++j) {
+                            const int8_t w = static_cast<int8_t>(static_cast<uint8_t>((g >> (8 * j)) & 0xFFu));
+                            y[32 * ib + 8 * l + j] = dl * (static_cast<float>(w) + delta[l]);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        case kMgGgmlIQ4_NL: {
+            if ((ne0 % 32u) != 0u) return false;
+            const uint32_t nb = ne0 / 32u;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<size_t>(b) * 18u;
+                const float d = mg_fp16_to_f32(mg_read_u16_le(blk));
+                const uint8_t* qs = blk + 2u;
+                float* out = dst + static_cast<size_t>(b) * 32u;
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    out[j]       = d * static_cast<float>(own::iq_ggml::kvalues_iq4nl[qs[j] & 0x0Fu]);
+                    out[j + 16u] = d * static_cast<float>(own::iq_ggml::kvalues_iq4nl[qs[j] >> 4]);
+                }
+            }
+            return true;
+        }
+        case kMgGgmlIQ4_XS: {
+            if ((ne0 % 256u) != 0u) return false;
+            const uint32_t nb = ne0 / 256u;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<size_t>(b) * 136u;
+                const float d = mg_fp16_to_f32(mg_read_u16_le(blk));
+                const uint16_t scales_h = mg_read_u16_le(blk + 2u);
+                const uint8_t* scales_l = blk + 4u;
+                const uint8_t* qs = blk + 8u;
+                float* y = dst + static_cast<size_t>(b) * 256u;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = static_cast<int>((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0Fu) |
+                                   (static_cast<int>((scales_h >> (2 * ib)) & 3u) << 4);
+                    const float dl = d * static_cast<float>(ls - 32);
+                    const uint8_t* qsb = qs + 16 * ib;
+                    for (int j = 0; j < 16; ++j) {
+                        y[32 * ib + j]      = dl * static_cast<float>(own::iq_ggml::kvalues_iq4nl[qsb[j] & 0x0Fu]);
+                        y[32 * ib + j + 16] = dl * static_cast<float>(own::iq_ggml::kvalues_iq4nl[qsb[j] >> 4]);
+                    }
+                }
+            }
+            return true;
+        }
+        case kMgGgmlQ2_0: {
+            if ((ne0 % 64u) != 0u) return false;
+            const uint32_t nb = ne0 / 64u;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const uint8_t* blk = src + static_cast<size_t>(b) * 18u;
+                const float d = mg_fp16_to_f32(mg_read_u16_le(blk));
+                const uint8_t* qs = blk + 2u;
+                float* out = dst + static_cast<size_t>(b) * 64u;
+                for (uint32_t j = 0u; j < 64u; ++j) {
+                    const int code = static_cast<int>((qs[j >> 2] >> ((j & 3u) * 2u)) & 3u);
+                    out[j] = d * static_cast<float>(code - 1);
+                }
+            }
+            return true;
+        }
         default:
             return false;
     }
@@ -400,6 +705,7 @@ struct MgTensorView {
     const uint8_t* data = nullptr;
     size_t nbytes = 0u;
     size_t row_bytes = 0u;
+    size_t file_offset = 0u;
     uint32_t gtype = 0u;
     uint32_t n_dims = 0u;
     uint64_t ne[4] = {1u, 1u, 1u, 1u};
@@ -476,6 +782,8 @@ public:
             err = "MapViewOfFile failed for: " + path;
             return false;
         }
+        mapped_size_ = size_;
+        partial_mapped_ = false;
         return true;
 #else
         fd_ = ::open(path.c_str(), O_RDONLY);
@@ -497,6 +805,63 @@ public:
             return false;
         }
         data_ = static_cast<const uint8_t*>(p);
+        mapped_size_ = size_;
+        partial_mapped_ = false;
+        return true;
+#endif
+    }
+
+    /// Phase MG-6C: Replace the full-file mapping with a granularity-aligned subrange view covering
+    /// [byte_off, byte_off + byte_len). On failure, preserves the existing full view untouched.
+    bool remap_subrange(size_t byte_off, size_t byte_len, size_t& out_view_delta, std::string& err) noexcept {
+        if (!data_ || byte_len == 0u || byte_off > size_ || byte_len > size_ - byte_off) {
+            err = "remap_subrange: invalid range";
+            return false;
+        }
+#if defined(_WIN32)
+        if (!h_map_) {
+            err = "remap_subrange: file mapping handle closed";
+            return false;
+        }
+        SYSTEM_INFO si{};
+        ::GetSystemInfo(&si);
+        const size_t gran = (si.dwAllocationGranularity > 0u) ? static_cast<size_t>(si.dwAllocationGranularity) : 65536u;
+        const size_t aligned_off = (byte_off / gran) * gran;
+        const size_t delta = byte_off - aligned_off;
+        const size_t map_len = delta + byte_len;
+        const DWORD off_hi = static_cast<DWORD>((static_cast<uint64_t>(aligned_off) >> 32) & 0xFFFFFFFFull);
+        const DWORD off_lo = static_cast<DWORD>(static_cast<uint64_t>(aligned_off) & 0xFFFFFFFFull);
+        void* new_view = ::MapViewOfFile(h_map_, FILE_MAP_READ, off_hi, off_lo, map_len);
+        if (!new_view) {
+            err = "remap_subrange: MapViewOfFile partial view failed";
+            return false;
+        }
+        ::UnmapViewOfFile(data_);
+        data_ = static_cast<const uint8_t*>(new_view);
+        mapped_size_ = map_len;
+        partial_mapped_ = true;
+        out_view_delta = delta;
+        return true;
+#else
+        if (fd_ < 0) {
+            err = "remap_subrange: fd closed";
+            return false;
+        }
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        const size_t gran = (ps > 0) ? static_cast<size_t>(ps) : 4096u;
+        const size_t aligned_off = (byte_off / gran) * gran;
+        const size_t delta = byte_off - aligned_off;
+        const size_t map_len = delta + byte_len;
+        void* new_view = ::mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd_, static_cast<off_t>(aligned_off));
+        if (new_view == MAP_FAILED) {
+            err = "remap_subrange: partial mmap failed";
+            return false;
+        }
+        ::munmap(const_cast<uint8_t*>(data_), mapped_size_);
+        data_ = static_cast<const uint8_t*>(new_view);
+        mapped_size_ = map_len;
+        partial_mapped_ = true;
+        out_view_delta = delta;
         return true;
 #endif
     }
@@ -507,19 +872,25 @@ public:
         if (h_map_) { ::CloseHandle(h_map_); h_map_ = nullptr; }
         if (h_file_ != INVALID_HANDLE_VALUE) { ::CloseHandle(h_file_); h_file_ = INVALID_HANDLE_VALUE; }
 #else
-        if (data_) { ::munmap(const_cast<uint8_t*>(data_), size_); data_ = nullptr; }
+        if (data_) { ::munmap(const_cast<uint8_t*>(data_), mapped_size_); data_ = nullptr; }
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
 #endif
         size_ = 0u;
+        mapped_size_ = 0u;
+        partial_mapped_ = false;
     }
 
     const uint8_t* data() const noexcept { return data_; }
     size_t size() const noexcept { return size_; }
+    size_t mapped_bytes() const noexcept { return mapped_size_; }
+    bool is_partial_mapped() const noexcept { return partial_mapped_; }
 
 private:
     void move_from(MgMappedFile&& o) noexcept {
         data_ = o.data_; o.data_ = nullptr;
         size_ = o.size_; o.size_ = 0u;
+        mapped_size_ = o.mapped_size_; o.mapped_size_ = 0u;
+        partial_mapped_ = o.partial_mapped_; o.partial_mapped_ = false;
 #if defined(_WIN32)
         h_file_ = o.h_file_; o.h_file_ = INVALID_HANDLE_VALUE;
         h_map_ = o.h_map_; o.h_map_ = nullptr;
@@ -530,6 +901,8 @@ private:
 
     const uint8_t* data_ = nullptr;
     size_t size_ = 0u;
+    size_t mapped_size_ = 0u;
+    bool partial_mapped_ = false;
 #if defined(_WIN32)
     HANDLE h_file_ = INVALID_HANDLE_VALUE;
     HANDLE h_map_ = nullptr;
@@ -796,6 +1169,7 @@ public:
             tv.data = base + abs_off;
             tv.nbytes = nb;
             tv.row_bytes = rb;
+            tv.file_offset = abs_off;
             tv.gtype = td.gtype;
             tv.n_dims = td.n_dims;
             for (int d = 0; d < 4; ++d) tv.ne[d] = td.ne[d];
@@ -887,6 +1261,49 @@ public:
         loaded_ = true;
         return true;
     }
+
+    /// Phase MG-6C: On UMA systems, unmap the full GGUF view after all device weights are uploaded
+    /// and remap only the 64KiB-aligned `token_embd.weight` subrange to eliminate ~9-11 GiB double residency.
+    bool release_device_uploaded_mmap_on_uma(std::string& err) noexcept {
+        if (!loaded_ || !token_embd_.valid()) {
+            err = "model not loaded or token_embd invalid";
+            return false;
+        }
+        if (map_.is_partial_mapped()) return true;
+        size_t view_delta = 0u;
+        if (!map_.remap_subrange(token_embd_.file_offset, token_embd_.nbytes, view_delta, err)) {
+            return false;
+        }
+        // Invalidate all host pointers that were uploaded to GPU to prevent any accidental stale dereference.
+        for (auto& kv : tensors_) kv.second.data = nullptr;
+        output_norm_.data = nullptr;
+        output_head_.data = nullptr;
+        for (auto& L : layers_) {
+            L.attn_norm.data = nullptr;
+            L.post_attention_norm.data = nullptr;
+            L.attn_q.data = nullptr;
+            L.attn_k.data = nullptr;
+            L.attn_v.data = nullptr;
+            L.attn_output.data = nullptr;
+            L.attn_gate.data = nullptr;
+            L.attn_q_norm.data = nullptr;
+            L.attn_k_norm.data = nullptr;
+            L.ffn_norm.data = nullptr;
+            L.post_ffw_norm.data = nullptr;
+            L.ffn_gate.data = nullptr;
+            L.ffn_up.data = nullptr;
+            L.ffn_down.data = nullptr;
+        }
+        token_embd_.data = map_.data() + view_delta;
+        if (auto it = tensors_.find("token_embd.weight"); it != tensors_.end()) {
+            it->second.data = token_embd_.data;
+        }
+        return true;
+    }
+
+    bool is_uma_partial_mapped() const noexcept { return map_.is_partial_mapped(); }
+    size_t mapped_bytes() const noexcept { return map_.mapped_bytes(); }
+    size_t file_size_bytes() const noexcept { return map_.size(); }
 
     void close() noexcept {
         loaded_ = false;

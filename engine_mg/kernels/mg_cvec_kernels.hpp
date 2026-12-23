@@ -301,6 +301,7 @@ struct MgPostRmsNormCvecResidualAddKernel {
                 }
             }
             if (tap_on != 0u) {
+                sycl::group_barrier(it.get_group());
                 float* tap_dst = ctrl->d_tap_out + static_cast<size_t>(layer_idx) * D;
                 for (uint32_t d = lid; d < D; d += lsz) tap_dst[d] = rt[d];
             }
@@ -394,6 +395,7 @@ struct MgPostRmsNormCvecResidualAddKernel {
                 }
             }
             if (tap_on != 0u) {
+                sycl::group_barrier(it.get_group());
                 float* tap_dst = ctrl->d_tap_out + static_cast<size_t>(layer_idx) * D;
                 for (uint32_t d = lid; d < D; d += lsz) tap_dst[d] = rt[d];
             }
@@ -467,6 +469,7 @@ struct MgPostRmsNormCvecResidualAddKernel {
                 }
                 float dots[cvec::kMaxRank] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
                 if ((D & 3u) == 0u) {
+                    sycl::group_barrier(it.get_group());
                     const uint32_t D4 = D >> 2;
                     const auto* rt4 = reinterpret_cast<const sycl::float4*>(rt);
                     for (uint32_t d4 = lid; d4 < D4; d4 += lsz) {
@@ -524,6 +527,7 @@ struct MgPostRmsNormCvecResidualAddKernel {
 
         // On-Policy Pass-2 post-steering tap (after layer-end steering)
         if (tap_on != 0u && tap_with_cvec != 0u) {
+            sycl::group_barrier(it.get_group());
             float* tap_dst = ctrl->d_tap_out + static_cast<size_t>(layer_idx) * D;
             for (uint32_t d = lid; d < D; d += lsz) tap_dst[d] = rt[d];
         }

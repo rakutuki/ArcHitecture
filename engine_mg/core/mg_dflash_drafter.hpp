@@ -70,7 +70,8 @@ public:
     MgDFlashDrafter(const MgDFlashDrafter&) = delete;
     MgDFlashDrafter& operator=(const MgDFlashDrafter&) = delete;
 
-    bool load(sycl::queue& q, const std::string& gguf_path, const MgModelConfig& target_cfg, std::string& err) {
+    bool load(sycl::queue& q, const std::string& gguf_path, const MgModelConfig& target_cfg, std::string& err,
+              bool release_mmap_after_upload = false) {
         release();
         q_ = &q;
         if (!model_.load(gguf_path, target_cfg, err)) {
@@ -229,6 +230,9 @@ public:
                 return false;
             }
             q.wait();
+            if (release_mmap_after_upload) {
+                model_.release_mmap_keep_config();
+            }
         } catch (const std::exception& ex) {
             err = std::string("dflash load exception: ") + ex.what();
             release();
@@ -331,6 +335,7 @@ public:
     const MgDFlashConfig& config() const noexcept { return model_.config(); }
     uint32_t n_past() const noexcept { return n_past_; }
     uint64_t vram_bytes() const noexcept { return vram_bytes_; }
+    size_t host_mapped_bytes() const noexcept { return model_.mapped_bytes(); }
     uint64_t kv_bytes() const noexcept { return kv_bytes_; }
 
     /// Atomically resets DFlash-2 5-layer KV ring watermark (synchronized with target KV reset).

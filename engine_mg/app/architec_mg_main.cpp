@@ -483,7 +483,7 @@ int main(int argc, char** argv) {
     uint32_t max_ctx = 32768u;
     uint32_t prompt_len = 512u;
     uint32_t gen_tokens = 64u;
-    uint32_t prefill_chunk = 1024u;
+    uint32_t prefill_chunk = 0u; // 0 = auto (1024 on dGPU, 512 on 258V UMA)
     float temp = 0.0f;
     float top_p = 0.95f;
     uint32_t top_k = 64u;
@@ -493,6 +493,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> image_paths;
     uint32_t image_max_tokens = 4096u;
     bool vision_streaming = false;
+    int vision_ondemand_override = -1; // -1=auto (true on UMA, false on dGPU), 0=resident, 1=ondemand
+    bool vision_release_after_encode = false;
     std::string dflash_path;
     std::string draft_gear_str = "auto";
     archi_mg::MgDraftGearMode draft_gear = archi_mg::MgDraftGearMode::Auto;
@@ -538,6 +540,12 @@ int main(int argc, char** argv) {
             image_max_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (a == "--vision-streaming") {
             vision_streaming = true;
+        } else if (a == "--vision-ondemand") {
+            vision_ondemand_override = 1;
+        } else if (a == "--vision-resident") {
+            vision_ondemand_override = 0;
+        } else if (a == "--vision-release-after-encode") {
+            vision_release_after_encode = true;
         } else if (a == "--cvec-tap" && i + 1 < argc) {
             mode = "tap";
             model_path = argv[++i];
@@ -638,14 +646,17 @@ int main(int argc, char** argv) {
 
         if (!mmproj_path.empty()) {
             const auto tv0 = std::chrono::steady_clock::now();
-            if (!eng.load_mmproj(mmproj_path, err, vision_streaming)) {
+            const bool use_ondemand = (vision_ondemand_override >= 0) ? (vision_ondemand_override != 0) : eng.effective_uma_mode();
+            const bool rel_after = vision_release_after_encode || (use_ondemand && eng.effective_uma_mode());
+            if (!eng.load_mmproj(mmproj_path, err, vision_streaming, use_ondemand, rel_after)) {
                 std::fprintf(stderr, "[architec-mg] FAIL load_mmproj: %s\n", err.c_str());
                 return 1;
             }
             const double vload_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
-            std::fprintf(stderr, "[architec-mg] vision loaded: %s resident=%s vram=%.1f MiB (%.1f ms)\n",
+            std::fprintf(stderr, "[architec-mg] vision loaded: %s resident=%s ondemand=%s vram=%.1f MiB (%.1f ms)\n",
                          eng.vision_config().projector_type.c_str(),
                          eng.vision_is_resident() ? "true" : "false",
+                         eng.vision_is_ondemand() ? "true" : "false",
                          static_cast<double>(eng.vision_vram_bytes()) / (1024.0 * 1024.0), vload_ms);
         }
 
@@ -903,6 +914,7 @@ int main(int argc, char** argv) {
                     const bool r_greedy = (req_temp <= 0.0f);
                     const bool r_use_dflash = eng.is_dflash_loaded() && (draft_gear != archi_mg::MgDraftGearMode::Off);
                     archi_mg::MgDraftGearController r_gear;
+                    r_gear.configure_for_verify_ratio(eng.recommended_verify_ratio());
                     r_gear.reset(r_use_dflash ? draft_gear : archi_mg::MgDraftGearMode::Off, r_greedy ? 2u : 1u);
 
                     int32_t cur_tok = rsam.sample(req_logits.data());
@@ -1084,6 +1096,7 @@ int main(int argc, char** argv) {
         const bool fast_greedy = (temp <= 0.0f);
         const bool use_dflash = eng.is_dflash_loaded() && (draft_gear != archi_mg::MgDraftGearMode::Off);
         archi_mg::MgDraftGearController gear_ctrl;
+        gear_ctrl.configure_for_verify_ratio(eng.recommended_verify_ratio());
         gear_ctrl.reset(use_dflash ? draft_gear : archi_mg::MgDraftGearMode::Off);
 
         if (mode == "bench") {
@@ -1092,6 +1105,7 @@ int main(int argc, char** argv) {
             if (use_dflash) {
                 std::vector<int32_t> wtoks;
                 archi_mg::MgDraftGearController w_gear;
+                w_gear.configure_for_verify_ratio(eng.recommended_verify_ratio());
                 w_gear.reset(draft_gear);
                 for (uint32_t w = 0u; w < 2u; ++w) {
                     if (!eng.forward_speculative_step(next_tok, 16u, sampler, w_gear, wtoks, err, !use_graph)) {
@@ -1178,7 +1192,9 @@ int main(int argc, char** argv) {
                 "\"mean_accept_len\":%.3f,\"draft_accept_rate\":%.4f,\"draft_ms\":%.2f,\"verify_ms\":%.2f,\"inject_ms\":%.2f,\"dflash_vram_bytes\":%llu,"
                 "\"cvec\":\"%s\",\"cvec_scale\":%.3f,"
                 "\"eviction_guard\":%s,\"bf16_scratch_bytes\":%llu,\"vram_free_min_mib\":%llu,"
-                "\"kv_bytes\":%llu,\"weight_vram_bytes\":%llu}\n",
+                "\"kv_bytes\":%llu,\"weight_vram_bytes\":%llu,"
+                "\"uma_mode\":%s,\"uma_partial_mmap\":%s,\"host_mapped_bytes\":%llu,\"dflash_host_mapped_bytes\":%llu,"
+                "\"prefill_chunk\":%u,\"vision_ondemand\":%s,\"vision_vram_bytes\":%llu}\n",
                 kArchitecMgVersion, eng.device_name().c_str(), load_ms, expanded_prompt_tokens,
                 vision_ms, pf_ms, pf_tps, graph_warmup_ms, dec_steps, dc_ms, dc_tps,
                 (use_dflash ? (eng.last_verify_used_graph() || eng.last_decode_used_graph()) : eng.last_decode_used_graph()) ? "true" : "false",
@@ -1197,7 +1213,14 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(eng.bf16_scratch_bytes()),
                 static_cast<unsigned long long>(vram_min),
                 static_cast<unsigned long long>(eng.kv().total_bytes()),
-                static_cast<unsigned long long>(eng.weight_vram_bytes()));
+                static_cast<unsigned long long>(eng.weight_vram_bytes()),
+                eng.effective_uma_mode() ? "true" : "false",
+                eng.is_uma_partial_mapped() ? "true" : "false",
+                static_cast<unsigned long long>(eng.host_mapped_bytes()),
+                static_cast<unsigned long long>(eng.dflash_host_mapped_bytes()),
+                eng.prefill_chunk(),
+                eng.vision_is_ondemand() ? "true" : "false",
+                static_cast<unsigned long long>(eng.vision_vram_bytes()));
         } else {
             std::printf("[architec-mg] device=%s load=%.1fms vision=%.1fms prefill=%u tok (%.2f tok/s) decode=%u tok (%.2f tok/s) graph=%s dflash=%s(gear=%s tau=%.2f) vram_min=%llu MiB\n",
                         eng.device_name().c_str(), load_ms, vision_ms, expanded_prompt_tokens, pf_tps, dec_steps, dc_tps,
