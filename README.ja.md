@@ -28,13 +28,13 @@
 
 | プロファイル | 対応モデル（`--model`） | 推奨 PC 環境（RAM / VRAM） | 向いている用途・参考速度 ＆ Warm 起動時間 |
 |---|---|---|---|
-| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next`（`ud-iq4-xs`） | **64 GB RAM** / 32 GB VRAM | 日本語の自然さ・Tool Calling 精度重視・**252K** 長文運用（`v1.17.1` 適応窓加重 **80.88 tok/s**［`+33.60%`］、32K 交差 **81.8 tok/s**、Warm 起動 **4.4 s**） |
-| **`ArcHitecture-N`** | `Qwen3.8-Flash-Next`（`iq3-s` / Normal） | **64 GB RAM** / 32 GB VRAM | 高速・品質バランス標準（`GSQ-RCO-IQ3_S`、**252K** 文脈） |
+| **`ArcHitecture-H`** | `Qwen3.8-Flash-Next`（`ud-iq4-xs`） | **64 GB RAM** / 32 GB VRAM | 日本語の自然さ・Tool Calling 精度重視・**252K** 長文運用（`v1.18.0` 適応窓 短文 **84.1** / 32K **89.1** / 128K **78.3** / 252K **72.1 tok/s**・4 課題加重 **80.88 tok/s**、Warm 起動 **4.4 s**） |
+| **`ArcHitecture-N`** | `Qwen3.8-Flash-Next`（`iq3-s` / Normal） | **64 GB RAM** / 32 GB VRAM | 高速・品質バランス標準（`GSQ-RCO-IQ3_S`, `11,643` 枠常駐・**252K** 文脈・`v1.18.0` 適応窓 短文 **101.4 tok/s** / 32K **83.3 tok/s**・CPU 待ち **9.0%**） |
 | **`ArcHitecture-L`** | `Qwen3.8 Gyro-M`（`gyro-m`） | **32 GB RAM**（ページファイル 32 GB 以上）/ 32 GB VRAM | 32 GB RAM 環境で Qwen3.8 を **128K** コンテキスト運用（**74 tok/s**、Warm 起動 **5.6 s**） |
 | **`ArcHitecture-F`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b`） | **32 GB+ RAM** / **10〜32 GB VRAM** | 最高速度・並列処理（加重 **142.1 tok/s**・4 並列 **209.2 tok/s**；10 GB 模擬 **100.5 tok/s**、Warm 起動 **3.8 s**） |
 | **`ArcHitecture-F-loop`** | `Qwen4-35B-A3B` ＋ Loop アダプタ | **32 GB+ RAM** / **10–32 GB VRAM** | 数学・アルゴリズム等の難問に対する深思考モード（単発 **102.6 tok/s**・1×KV 省メモリ、Warm 起動 **3.8 s**） |
 | **`ArcHitecture-S`** | `Qwen4-35B-A3B`（`qwen4-35b-a3b-iq4-xs`） | **32 GB 統合メモリ**（Core Ultra 200V / Arc 140V） | **258V デュアル主力①（高速テキスト）**：24 GB 枠ゼロ環境変数全常駐 `exec_res_` **22.5 tok/s**・4 層安全ガード部分常駐 **17.5〜18.5 tok/s**・PL2 最大 **31.2 tok/s**・**32K / 64K**・`--ephemeral` |
-| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214`（748B / `architec-x-deepseek41`） | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | フラッグシップ 3 階層 748B MoE（Phase XT-9 ゼロスクラッチ XMX Prefill `-172 MiB`・L1 `2,607〜2,629` 枠・FP32 `WG=16` Verify `320/320`・4-Gear `480/480`・固定 L1 `json 19.06` / 動的 L1 `20.67 tok/s`・`5120d` CVec・`role: "developer"`） |
+| **`ArcHitecture-X`** | `DeepSeek-V4.1-Flash-1214`（748B / `architec-x-deepseek41`） | **64 GB RAM** / 32 GB VRAM / Dual-NVMe | フラッグシップ 3 階層 748B MoE（Phase XT-9 Zero-Scratch XMX Prefill 8K **295.3 tok/s**・純日本語 4 課題動的 L1 **10.6 tok/s**［最高 **11.8**］・構造化 `json` **20.7 tok/s**・Tool **8/8**・JSON **6/6**・純 CPU Vision **6/6**［VRAM `0 B`］・`5120d` CVec・`role: "developer"`） |
 | **`ArcHitecture-M5`** | `Mistral 5 Nano Preview`（`m5-nano` / `NemoChonk-Nano-95B-A7B-Preview` `MXFP4`） | **64 GB RAM**（実使用約 13〜26 GB で 35 GB+ 空き）/ 32 GB VRAM / NVMe | Phase M5-XT 高効率 95B-A7B MoE（`ja_prose` **82.3 tok/s**・Creative `T=0.85` CVec v4 ON **74.1 tok/s**・8 条件平均 **66.0 tok/s**・Greedy `52/52` 無損失・`w_bf16=0 B`・即答 TTFT **0.26 s**・Warm 起動 **15〜16 s**・テキスト専用） |
 | **`ArcHitecture-MG`** | `Meta Muse Glimmer 1.5`（`30B` Dense ＋ `ViT-G/14` Vision ＋ `DFlash-2`） | **32 GB VRAM（B70）** ／ **32 GB UMA（258V デュアル主力②）** | B70 `UD-Q4_K_XL`：W2 **169.0 tok/s**（`k15` **176.0**）・Tool JSON **97.1**・4K Prefill **1,175**・空き VRAM **11.04 GiB**／**258V UMA `GSQ-RCO-IQ3_XXS`**：WorkingSet **11.79 GiB**（`-9.2 GiB`）・W2 **17.8 tok/s**・4K Prefill **51.8**・オンデマンド Vision（解放後 VRAM `0 B`） |
 
