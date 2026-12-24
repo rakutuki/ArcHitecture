@@ -3195,7 +3195,7 @@ inline bool launch_grouped_ds4_gemv(sycl::queue& q, const uint8_t* W, size_t row
             return true;
         }
     }
-    if (T > 6u) return false;
+    if (T > 8u) return false;
     if (ggml_type != 8 && ggml_type != 14 && !(use_dense_opt && ggml_type == 13)) return false;
     switch (T) {
         case 1: return detail_ds4_moe::launch_grouped_gemv_n<1>(q, W, row_bytes, ggml_type, X, Y, G, N_g, K_g, x_stride, y_stride, use_dense_opt);
@@ -3204,17 +3204,27 @@ inline bool launch_grouped_ds4_gemv(sycl::queue& q, const uint8_t* W, size_t row
         case 4: return detail_ds4_moe::launch_grouped_gemv_n<4>(q, W, row_bytes, ggml_type, X, Y, G, N_g, K_g, x_stride, y_stride, use_dense_opt);
         case 5: return detail_ds4_moe::launch_grouped_gemv_n<5>(q, W, row_bytes, ggml_type, X, Y, G, N_g, K_g, x_stride, y_stride, use_dense_opt);
         case 6: return detail_ds4_moe::launch_grouped_gemv_n<6>(q, W, row_bytes, ggml_type, X, Y, G, N_g, K_g, x_stride, y_stride, use_dense_opt);
+        case 7: return detail_ds4_moe::launch_grouped_gemv_n<7>(q, W, row_bytes, ggml_type, X, Y, G, N_g, K_g, x_stride, y_stride, use_dense_opt);
+        case 8: return detail_ds4_moe::launch_grouped_gemv_n<8>(q, W, row_bytes, ggml_type, X, Y, G, N_g, K_g, x_stride, y_stride, use_dense_opt);
         default: return false;
     }
 }
 
-/// Phase DS-3.6 + XT-9B: Fused Shared Expert Gate + Up + P0-4 Asymmetric SwiGLU (3 launches -> 1 launch for T <= 8).
+/// Phase DS-3.6 + XT-9B + XT-10D: Fused Shared Expert Gate + Up + P0-4 Asymmetric SwiGLU (3 launches -> 1 launch for T <= 8).
 inline bool launch_fused_gate_up_swiglu(sycl::queue& q, const uint8_t* Wg, const uint8_t* Wu, size_t row_bytes,
                                         int32_t ggml_type, const float* X, float* Y, uint32_t T, uint32_t N, uint32_t K,
                                         uint32_t x_stride, uint32_t y_stride, float clamp_val = 10.0f,
                                         bool use_slm_xmx = false, bool use_dense_opt = false,
-                                        Ds4XmxScratch* xmx_scratch = nullptr, bool use_verify_dp4a = false) {
+                                        Ds4XmxScratch* xmx_scratch = nullptr, bool use_verify_dp4a = false,
+                                        bool force_fp32_sg16 = false) {
     if (T == 0u || T > 8u || N == 0u || K == 0u) return false;
+    // Phase XT-10D: Zero-quant-error FP32 1-SG WG=16 Zero-Barrier Fused Gate+Up+SwiGLU (M = 2..8, N >= 1024, Q6_K/Q5_K/Q8_0).
+    if (force_fp32_sg16 && T >= 2u && T <= 8u && N >= 1024u) {
+        if (archi_own::ds4_dp4a::launch_ds4_verify_fp32_sg16_fused_gu(
+                q, Wg, Wu, row_bytes, ggml_type, X, Y, T, N, K, x_stride, y_stride, clamp_val)) {
+            return true;
+        }
+    }
     // Phase XT-9B: Zero-W-SLM Q8_1 SoA INT8 dp4a Fused Gate+Up+SwiGLU (M = 2..8, Q6_K/Q5_K/Q8_0)
     if (use_verify_dp4a && !use_slm_xmx && T >= 2u && T <= 8u && xmx_scratch != nullptr) {
         const uint32_t T_pad = (T + 3u) & ~3u;
@@ -3420,16 +3430,16 @@ inline void launch_ds4_matmul(sycl::queue& q, const uint8_t* W, size_t row_bytes
                               uint32_t x_stride, uint32_t y_stride, bool accumulate,
                               Ds4XmxScratch* xmx_scratch, bool allow_xmx = true, bool use_slm_xmx = false,
                               bool use_dense_opt = false, bool use_verify_dp4a = false,
-                              bool force_fp32_sg16 = false) {
+                              bool force_fp32_sg16 = false, bool use_fp32_sg16_r2 = true) {
     if (T == 0u || N == 0u || K == 0u) return;
 
     const bool is_dense = (ggml_type == 0 || ggml_type == 1 || ggml_type == 30);
     const bool is_mxfp4 = (ggml_type == archi_own::ds4_mxfp4::kGgmlTypeMxfp4);
 
-    // Phase XT-9B: Optional zero-quant-error FP32 1-SG WG=16 fast path for sensitive/large-N Q6_K/Q5_K/Q8_0 projections.
-    if (force_fp32_sg16 && T >= 2u && T <= 8u && N >= 2048u) {
+    // Phase XT-9B + XT-10D: Zero-quant-error FP32 1-SG WG=16 (with RPerSg=2) fast path for Q6_K/Q5_K/Q8_0 (N >= 1024).
+    if (force_fp32_sg16 && T >= 2u && T <= 8u && N >= 1024u) {
         if (archi_own::ds4_dp4a::launch_ds4_verify_fp32_sg16(
-                q, W, row_bytes, ggml_type, X, Y, T, N, K, x_stride, y_stride, accumulate)) {
+                q, W, row_bytes, ggml_type, X, Y, T, N, K, x_stride, y_stride, accumulate, use_fp32_sg16_r2)) {
             return;
         }
     }

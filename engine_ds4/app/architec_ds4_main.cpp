@@ -2090,10 +2090,10 @@ int run_sycl_selftest() {
                                 if (!check_cos(yref, ygot, 0.9995, min_cos, "grouped_dp4a")) return 1;
                             }
 
-                            // Zero-quant-error FP32 1-SG WG=16 fallback check (Q6_K, Q5_K, Q8_0)
-                            if (N == 4096u && M == 6u) {
-                                archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_ref, M, N, K, K, N, false, nullptr, false, false, false, false, false);
-                                archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_got, M, N, K, K, N, false, nullptr, false, false, false, false, true);
+                            // Zero-quant-error FP32 1-SG WG=16 fallback check (Q6_K, Q5_K, Q8_0) + Phase XT-10D RPerSg=2 & FusedGU
+                            if (N == 4096u && (M == 4u || M == 6u || M == 8u)) {
+                                archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_ref, M, N, K, K, N, false, nullptr, false, false, false, false, false, false);
+                                archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_got, M, N, K, K, N, false, nullptr, false, false, false, false, true, false);
                                 q.wait();
                                 q.memcpy(yref.data(), d_ref, yref.size() * sizeof(float));
                                 q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
@@ -2104,7 +2104,62 @@ int run_sycl_selftest() {
                                 }
                                 const double rel = std::sqrt(nd) / (std::sqrt(nr) + 1e-12);
                                 if (rel > 1e-5) {
-                                    std::fprintf(stderr, "FAIL: Test 23b FP32 SG16 qt=%d fallback rel=%.3e\n", qt, rel);
+                                    std::fprintf(stderr, "FAIL: Test 23b FP32 SG16 R1 qt=%d M=%u rel=%.3e\n", qt, M, rel);
+                                    return 1;
+                                }
+                                // Phase XT-10D: RPerSg=2 parity vs legacy FP32 reference
+                                archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_got, M, N, K, K, N, false, nullptr, false, false, false, false, true, true);
+                                q.wait();
+                                q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
+                                nd = 0.0;
+                                for (size_t i = 0; i < yref.size(); ++i) {
+                                    const double d = (double) ygot[i] - (double) yref[i];
+                                    nd += d * d;
+                                }
+                                const double rel_r2 = std::sqrt(nd) / (std::sqrt(nr) + 1e-12);
+                                if (rel_r2 > 1e-5) {
+                                    std::fprintf(stderr, "FAIL: Test 23c XT-10D FP32 SG16 R2 qt=%d M=%u rel=%.3e\n", qt, M, rel_r2);
+                                    return 1;
+                                }
+                                // Phase XT-10D: Fused Gate+Up+AsymSwiGLU FP32 SG16 parity (M=4,6,8)
+                                {
+                                    float* d_g_ref = sycl::malloc_device<float>((size_t) M * N, q);
+                                    float* d_u_ref = sycl::malloc_device<float>((size_t) M * N, q);
+                                    archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_g_ref, M, N, K, K, N, false, nullptr, false, false, false, false, false, false);
+                                    archi_own::ds4_sycl::launch_ds4_matmul(q, d_w, rb, qt, d_x, d_u_ref, M, N, K, K, N, false, nullptr, false, false, false, false, false, false);
+                                    archi_own::ds4_sycl::launch_swiglu_asym(q, d_g_ref, d_u_ref, d_ref, (size_t) M * N, 10.0f);
+                                    const bool fok = archi_own::ds4_sycl::launch_fused_gate_up_swiglu(
+                                        q, d_w, d_w, rb, qt, d_x, d_got, M, N, K, K, N, 10.0f, false, false, nullptr, false, true);
+                                    q.wait();
+                                    sycl::free(d_g_ref, q);
+                                    sycl::free(d_u_ref, q);
+                                    if (!fok) {
+                                        std::fprintf(stderr, "FAIL: Test 23c XT-10D FP32 SG16 FusedGU qt=%d M=%u returned false\n", qt, M);
+                                        return 1;
+                                    }
+                                    q.memcpy(yref.data(), d_ref, yref.size() * sizeof(float));
+                                    q.memcpy(ygot.data(), d_got, ygot.size() * sizeof(float)).wait();
+                                    nd = 0.0; nr = 0.0;
+                                    for (size_t i = 0; i < yref.size(); ++i) {
+                                        const double d = (double) ygot[i] - (double) yref[i];
+                                        nd += d * d; nr += (double) yref[i] * (double) yref[i];
+                                    }
+                                    const double rel_fg = std::sqrt(nd) / (std::sqrt(nr) + 1e-12);
+                                    if (rel_fg > 1e-5) {
+                                        std::fprintf(stderr, "FAIL: Test 23c XT-10D FP32 SG16 FusedGU qt=%d M=%u rel=%.3e\n", qt, M, rel_fg);
+                                        return 1;
+                                    }
+                                }
+                            }
+                            // Phase XT-10D: Grouped GEMV T=7,8 support check
+                            if (N == 512u && M == 8u) {
+                                const uint32_t G = 4u, Ng = 128u, Kg = K / G;
+                                const size_t grb = own::cpu::traits::row_size(qt, (int64_t) Kg);
+                                const bool gok = archi_own::ds4_sycl::launch_grouped_ds4_gemv(
+                                    q, d_w, grb, qt, d_x, d_got, M, G, Ng, Kg, K, N, false, true, nullptr, false);
+                                q.wait();
+                                if (!gok) {
+                                    std::fprintf(stderr, "FAIL: Test 23c XT-10D Grouped GEMV T=8 qt=%d returned false\n", qt);
                                     return 1;
                                 }
                             }
@@ -2216,6 +2271,12 @@ void write_bench_json(std::ostream& f, const archi_ds4::Ds4BenchDecodeResult& br
       << "  \"dspark_verify_ms\": " << br.dspark_verify_ms << ",\n"
       << "  \"dspark_inject_ms\": " << br.dspark_inject_ms << ",\n"
       << "  \"dspark_vram_gib\": " << br.dspark_vram_gib << ",\n"
+      << "  \"dspark_host_pinned_gib\": " << br.dspark_host_pinned_gib << ",\n"
+      << "  \"dspark_experts_tier\": \"" << br.dspark_experts_tier << "\",\n"
+      << "  \"dspark_host_staging\": " << (br.dspark_host_staging ? "true" : "false") << ",\n"
+      << "  \"ds4_verify_fp32_r2_active\": " << (eng.ds4_verify_fp32_r2_active() ? "true" : "false") << ",\n"
+      << "  \"think_budget_triggered\": " << (br.think_budget_triggered ? "true" : "false") << ",\n"
+      << "  \"think_budget_used\": " << br.think_budget_used << ",\n"
       << "  \"l1_vram_gib\": " << br.l1_vram_gib << ",\n"
       << "  \"l2_ram_gib\": " << br.l2_ram_gib << ",\n"
       << "  \"ws_start_gib\": " << br.ws_start_gib << ",\n"
@@ -2324,7 +2385,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
     info.cvec_loaded = eng.has_cvec() ? 1 : 0;
     info.experts_ram = "ro_map";
     info.igc_workaround = "none";
-    info.engine = "architec-ds4-1.16.3";
+    info.engine = "architec-ds4-1.19.0";
     std::fputs(format_info(info).c_str(), stdout);
     std::fputs(format_ready((int64_t) ecfg.max_ctx).c_str(), stdout);
     std::fflush(stdout);
@@ -2424,6 +2485,14 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             bool ds4_vdp4a = ecfg.enable_ds4_verify_dp4a;
             bool ds4_lm_fp32 = ecfg.ds4_lmhead_fp32;
             bool ds4_vfp32 = ecfg.ds4_verify_fp32_sg16;
+            bool ds4_vfp32_r2 = ecfg.ds4_verify_fp32_r2;
+            bool g1_mini = ecfg.enable_gear1_minitree;
+            int32_t tb_toks = ecfg.max_think_tokens;
+            float tb_frac = ecfg.max_think_frac;
+            int32_t ts_id = ecfg.think_start_id;
+            int32_t te_id = ecfg.think_end_id;
+            bool set_tclose = false;
+            std::vector<int32_t> tclose_ids = ecfg.think_close_ids;
             bool prof_stages = ecfg.enable_profile_stages;
             bool single_ccd = ecfg.cpu_single_ccd;
             bool set_l2_split = false;
@@ -2465,6 +2534,13 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "ds4_verify_dp4a") ds4_vdp4a = (std::atoi(v.c_str()) != 0);
                 else if (k == "ds4_lmhead_fp32") ds4_lm_fp32 = (std::atoi(v.c_str()) != 0);
                 else if (k == "ds4_verify_fp32_sg16") ds4_vfp32 = (std::atoi(v.c_str()) != 0);
+                else if (k == "ds4_verify_fp32_r2") ds4_vfp32_r2 = (std::atoi(v.c_str()) != 0);
+                else if (k == "gear1_minitree") g1_mini = (std::atoi(v.c_str()) != 0);
+                else if (k == "think_budget" || k == "max_think_tokens") tb_toks = (int32_t) (std::max)(0, std::atoi(v.c_str()));
+                else if (k == "max_think_frac") tb_frac = (float) std::atof(v.c_str());
+                else if (k == "think_start_id") ts_id = (int32_t) std::atoi(v.c_str());
+                else if (k == "think_end_id") te_id = (int32_t) std::atoi(v.c_str());
+                else if (k == "think_close_ids") { archi_ds4::parse_csv_int32_list(v, tclose_ids); set_tclose = true; }
                 else if (k == "profile_stages") prof_stages = (std::atoi(v.c_str()) != 0);
                 else if (k == "cpu_single_ccd") single_ccd = (std::atoi(v.c_str()) != 0);
                 else if (k == "l2_gpu_split") { l2_split = std::atof(v.c_str()); set_l2_split = true; }
@@ -2477,9 +2553,11 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             eng.set_graph_options(dspark_g, ds4_g, ds4_db);
             eng.set_xt8b_options(ds4_xmx, dspark_xmx, ds4_moe_opt, prof_stages, ds4_dense_opt);
             eng.set_xt9b_options(ds4_vdp4a, ds4_lm_fp32, ds4_vfp32);
+            eng.set_xt10_options(ds4_vfp32_r2, g1_mini, tb_toks, tb_frac, ts_id, te_id,
+                                 set_tclose ? &tclose_ids : nullptr);
             eng.set_cpu_single_ccd(single_ccd);
             if (set_l2_split) eng.set_l2_gpu_split_ratio(l2_split);
-            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s tree_gear=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ds4_xmx=%d dspark_xmx=%d moe_opt=%d dense_opt=%d vdp4a=%d lmfp32=%d vfp32=%d pstages=%d ccd1=%d nt=%d l2split=%.2f scratch_mib=%.2f\n",
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s tree_gear=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ds4_xmx=%d dspark_xmx=%d moe_opt=%d dense_opt=%d vdp4a=%d lmfp32=%d vfp32=%d vfp32_r2=%d g1mini=%d tb=%d tb_frac=%.2f pstages=%d ccd1=%d nt=%d l2split=%.2f scratch_mib=%.2f\n",
                         dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pmax_lay, pcooldown, dt_scale,
                         eused, cmass, astart, emin, archi_own::ds4_tree::tree_mode_name(tmode),
                         archi_own::ds4_tree::tree_gear_policy_name(tgear),
@@ -2488,7 +2566,9 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                         eng.ds4_xmx_active() ? 1 : 0, eng.dspark_xmx_active() ? 1 : 0,
                         eng.ds4_moe_opt_active() ? 1 : 0, eng.ds4_dense_opt_active() ? 1 : 0,
                         eng.ds4_verify_dp4a_active() ? 1 : 0, eng.ds4_lmhead_fp32_active() ? 1 : 0,
-                        eng.ds4_verify_fp32_sg16_active() ? 1 : 0,
+                        eng.ds4_verify_fp32_sg16_active() ? 1 : 0, eng.ds4_verify_fp32_r2_active() ? 1 : 0,
+                        eng.config().enable_gear1_minitree ? 1 : 0,
+                        eng.config().max_think_tokens, eng.config().max_think_frac,
                         eng.profile_stages_active() ? 1 : 0,
                         eng.cpu_single_ccd_active() ? 1 : 0,
                         eng.cpu_pool_size(), eng.config().l2_gpu_split_ratio,
@@ -2677,6 +2757,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
         if (cmd.kind == CommandKind::BiasMeta) {
             std::string gerr;
             if (bias_registry.define_meta(cmd.text, (int64_t) hp.vocab_size, gerr)) {
+                eng.set_think_meta_defaults(-1, bias_registry.meta().think_end_id);
                 std::fputs("OK bias_meta\n", stdout);
             } else {
                 std::printf("ERR %s\n", gerr.c_str());
@@ -2744,6 +2825,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             const uint32_t max_new = (gh.max_new > 0) ? (uint32_t) std::min<long long>(gh.max_new, ecfg.max_ctx) : 0u;
             archi_ds4::Ds4Engine::ServeGenResult res;
             std::string gerr;
+            const int32_t req_te = (spec.think_end_id >= 0) ? spec.think_end_id : bias_registry.meta().think_end_id;
             const bool ok = eng.run_serve_generation(
                 prompt_ids, vl_ptr, image_token_id, max_new, use_dspark, eos_ids, stop_flag, sampler,
                 [&](int64_t done, int64_t total, double ms) {
@@ -2754,7 +2836,9 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                     std::fputs(format_token((int) tok).c_str(), stdout);
                     std::fflush(stdout);
                 },
-                res, gerr);
+                res, gerr,
+                spec.max_think_tokens, spec.think_start_id, req_te,
+                spec.think_close_ids.empty() ? nullptr : &spec.think_close_ids);
             if (!ok) {
                 std::fprintf(stderr, "[architec-ds4 --serve] generation error: %s\n", gerr.c_str());
                 std::printf("ERR %s\n", gerr.c_str());
@@ -2945,6 +3029,15 @@ int main(int argc, char** argv) {
         else if (a == "--ds4-verify-dp4a") cfg.enable_ds4_verify_dp4a = (std::atoi(need("--ds4-verify-dp4a").c_str()) != 0);
         else if (a == "--ds4-lmhead-fp32") cfg.ds4_lmhead_fp32 = (std::atoi(need("--ds4-lmhead-fp32").c_str()) != 0);
         else if (a == "--ds4-verify-fp32-sg16") cfg.ds4_verify_fp32_sg16 = (std::atoi(need("--ds4-verify-fp32-sg16").c_str()) != 0);
+        else if (a == "--ds4-verify-fp32-r2") cfg.ds4_verify_fp32_r2 = (std::atoi(need("--ds4-verify-fp32-r2").c_str()) != 0);
+        else if (a == "--gear1-minitree") cfg.enable_gear1_minitree = (std::atoi(need("--gear1-minitree").c_str()) != 0);
+        else if (a == "--dspark-experts-tier") cfg.dspark_experts_tier = archi_own::ds4_dspark::parse_dspark_experts_tier(need("--dspark-experts-tier"));
+        else if (a == "--dspark-host-staging") cfg.dspark_host_staging = (std::atoi(need("--dspark-host-staging").c_str()) != 0);
+        else if (a == "--max-think-tokens") cfg.max_think_tokens = (int32_t) (std::max)(0, std::atoi(need("--max-think-tokens").c_str()));
+        else if (a == "--max-think-frac") cfg.max_think_frac = (float) std::atof(need("--max-think-frac").c_str());
+        else if (a == "--think-start-id") cfg.think_start_id = (int32_t) std::atoi(need("--think-start-id").c_str());
+        else if (a == "--think-end-id") cfg.think_end_id = (int32_t) std::atoi(need("--think-end-id").c_str());
+        else if (a == "--think-close-ids") archi_ds4::parse_csv_int32_list(need("--think-close-ids"), cfg.think_close_ids);
         else if (a == "--ds4-fastload") cfg.enable_ds4_fastload = (std::atoi(need("--ds4-fastload").c_str()) != 0);
         else if (a == "--profile-stages") cfg.enable_profile_stages = (std::atoi(need("--profile-stages").c_str()) != 0);
         else if (a == "--pcie-split") cfg.enable_pcie_split = (std::atoi(need("--pcie-split").c_str()) != 0);
@@ -2969,7 +3062,7 @@ int main(int argc, char** argv) {
         else if (a == "--suite-out-dir") suite_out_dir = need("--suite-out-dir");
         else if (a == "--out-json") out_json = need("--out-json");
         else if (a == "--version") {
-            std::printf("architec-ds4-1.16.3 (ArcHitecture-X 3-Tier Serve+VL+DSpark+HybridTree+FastLoad+CVec5120d+XT9)\n");
+            std::printf("architec-ds4-1.19.0 (ArcHitecture-X 3-Tier Serve+VL+DSpark+ZVS+HybridTree+FastLoad+CVec5120d+XT10)\n");
             return 0;
         } else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());

@@ -178,6 +178,14 @@ def sampling_keys(s):
     teid = s.get("think_end_id")
     if teid is not None and int(teid) >= 0:
         k.append("think_end_id=%d" % int(teid))
+    tcids = s.get("think_close_ids")
+    if tcids:
+        if isinstance(tcids, (list, tuple)):
+            tc_s = ",".join(str(int(x)) for x in tcids if int(x) >= 0)
+        else:
+            tc_s = str(tcids).strip()
+        if tc_s:
+            k.append("think_close_ids=%s" % tc_s)
     return (" " + " ".join(k)) if k else ""
 
 

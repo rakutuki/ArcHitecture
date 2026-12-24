@@ -82,13 +82,36 @@ inline bool load_sve_concatenated(const std::string& path, int32_t expected_embd
     return true;
 }
 
-// ---- Extended per-request keys (adds top_nsigma on top of archi_own::serve_proto::SamplingSpec) ----
+// ---- Extended per-request keys (adds top_nsigma & XT-10E inline think_budget on top of SamplingSpec) ----
 struct Ds4ServeSampling {
     archi_own::serve_proto::SamplingSpec base{};
     float top_nsigma = -1.0f; // <= 0 means disabled
+    int32_t max_think_tokens = 0;       // Phase XT-10E: >0 enables native inline </think> budget close
+    int32_t think_start_id = -1;        // Optional explicit <think> token ID
+    int32_t think_end_id = -1;          // Optional explicit </think> token ID
+    std::vector<int32_t> think_close_ids; // Optional comma-separated close sequence (e.g. "\n</think>\n\n")
 };
 
-// Parse GEN/GENI key=value pairs including top_nsigma (which is not in base SamplingSpec).
+inline void parse_csv_int32_list(std::string_view v, std::vector<int32_t>& out) {
+    out.clear();
+    size_t pos = 0u;
+    while (pos <= v.size()) {
+        const size_t comma = v.find(',', pos);
+        const std::string_view item = (comma == std::string_view::npos) ? v.substr(pos) : v.substr(pos, comma - pos);
+        if (!item.empty()) {
+            const std::string s(item);
+            char* ep = nullptr;
+            const long long val = std::strtoll(s.c_str(), &ep, 10);
+            if (ep != s.c_str() && *ep == '\0' && val >= 0) {
+                out.push_back((int32_t) val);
+            }
+        }
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1u;
+    }
+}
+
+// Parse GEN/GENI key=value pairs including top_nsigma and XT-10E think budget keys.
 inline const char* parse_ds4_request_keys(const char* p, Ds4ServeSampling& out) {
     std::string ignored;
     for (;;) {
@@ -104,6 +127,17 @@ inline const char* parse_ds4_request_keys(const char* p, Ds4ServeSampling& out) 
         if (k == "top_nsigma") {
             const std::string vs(v);
             out.top_nsigma = std::strtof(vs.c_str(), nullptr);
+        } else if (k == "max_think_tokens" || k == "think_budget") {
+            const std::string vs(v);
+            out.max_think_tokens = (int32_t) (std::max)(0, std::atoi(vs.c_str()));
+        } else if (k == "think_start_id") {
+            const std::string vs(v);
+            out.think_start_id = (int32_t) std::atoi(vs.c_str());
+        } else if (k == "think_end_id") {
+            const std::string vs(v);
+            out.think_end_id = (int32_t) std::atoi(vs.c_str());
+        } else if (k == "think_close_ids") {
+            parse_csv_int32_list(v, out.think_close_ids);
         } else {
             archi_own::serve_proto::parse_sampling_kv(k, v, out.base, ignored);
         }

@@ -462,7 +462,7 @@ class Service:
         return matches_model_id(requested, self.model_name)
 
     def __init__(self, engine, tok, tmpl, model_name="default", vision=None, keepwarm=0.0, default_max_tokens=4096,
-                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None, default_temperature=None, default_enable_thinking=None, max_think_frac=0.75, default_reasoning_effort=None, m5_behavior_profile=None, m5_clean_system_prompt=None):
+                 reasoning_budget_tokens=0, keep_awake=None, lang_guard_cfg=None, engine_env=None, cvec_cfg=None, conversation_save_dir=None, api_key=None, top_nsigma_default=-1.0, ephemeral=False, protocol=None, default_temperature=None, default_enable_thinking=None, max_think_frac=0.75, default_reasoning_effort=None, m5_behavior_profile=None, m5_clean_system_prompt=None, explicit_max_think_frac=None):
         self.ephemeral = bool(ephemeral)
         self.top_nsigma_default = top_nsigma_default if top_nsigma_default and top_nsigma_default > 0.0 else -1.0
         self.default_temperature = resolve_default_temperature(default_temperature) if default_temperature is not None else None
@@ -474,6 +474,7 @@ class Service:
         else:
             self.m5_clean_system_prompt = bool(m5_clean_system_prompt)
         self.max_think_frac = float(max_think_frac) if max_think_frac is not None else 0.75
+        self._explicit_max_think_frac = bool(explicit_max_think_frac) if explicit_max_think_frac is not None else (max_think_frac is not None)
         self.engine, self.tok, self.tmpl, self.model_name, self.vision = engine, tok, tmpl, model_name, vision
         self.is_mg = mg_ipc.is_mg_config(None, protocol) or isinstance(engine, (mg_ipc.MgEngine, mg_ipc.MockMgEngine))
         self.is_ds41 = False if self.is_mg else ds41.is_deepseek41_model(tok, tmpl, {"protocol": protocol} if protocol else None)
@@ -573,6 +574,53 @@ class Service:
                 return min(self.reasoning_budget_tokens, max(1, int(max_new * self.max_think_frac)))
             return self.reasoning_budget_tokens
         if self.max_think_frac > 0.0 and max_new >= 256:
+            return max(1, int(max_new * self.max_think_frac))
+        return None
+
+    def _ds41_thinking_budget(self, req, max_new, thinking, *, reasoning_effort=None):
+        """Phase XT-10E: Resolve ArcHitecture-X (DeepSeek-V4.1) native inline thinking budget.
+
+        Priority:
+          1. Per-request explicit `thinking_budget` / `extra_body.thinking_budget` / `reasoning_budget_tokens` (0 disables)
+          2. Per-request `max_think_frac` (0.0 disables)
+          3. Server-level `reasoning_budget_tokens` (> 0)
+          4. Per-request `reasoning_effort` in ("low", "minimal") -> min(384, max(1, int(max_new * 0.5)))
+          5. Explicit server-level `max_think_frac` (> 0.0) when `max_new >= 64`
+        Returns None when no budget is configured (preserves existing default behavior with zero regressions).
+        """
+        if not thinking:
+            return None
+        explicit = None
+        req_mtf = None
+        if isinstance(req, dict):
+            for key in ("thinking_budget", "reasoning_budget_tokens"):
+                if key in req and req.get(key) is not None:
+                    explicit = req.get(key)
+                    break
+            if explicit is None:
+                eb = req.get("extra_body")
+                if isinstance(eb, dict) and eb.get("thinking_budget") is not None:
+                    explicit = eb.get("thinking_budget")
+            if "max_think_frac" in req and req.get("max_think_frac") is not None:
+                req_mtf = req.get("max_think_frac")
+            elif isinstance(req.get("extra_body"), dict) and req["extra_body"].get("max_think_frac") is not None:
+                req_mtf = req["extra_body"].get("max_think_frac")
+        if explicit is not None:
+            if isinstance(explicit, float) and explicit.is_integer():
+                explicit = int(explicit)
+            if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < 0:
+                raise ValueError(f"thinking_budget={explicit!r}: expected an integer >= 0")
+            return explicit if explicit > 0 else None
+        if req_mtf is not None:
+            if isinstance(req_mtf, bool) or not isinstance(req_mtf, (int, float)) or not (0.0 <= float(req_mtf) <= 1.0):
+                raise ValueError(f"max_think_frac={req_mtf!r}: expected a float in [0.0, 1.0]")
+            fval = float(req_mtf)
+            return max(1, int(max_new * fval)) if (fval > 0.0 and max_new >= 4) else None
+        if self.reasoning_budget_tokens > 0:
+            return self.reasoning_budget_tokens
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip().lower() in ("low", "minimal"):
+            return min(384, max(1, int(max_new * 0.5)))
+        if getattr(self, "_explicit_max_think_frac", False) and self.max_think_frac > 0.0 and max_new >= 64:
             return max(1, int(max_new * self.max_think_frac))
         return None
 
@@ -1055,6 +1103,29 @@ class Service:
                         budget = m5_tb
                 else:
                     budget = None
+            elif self.is_ds41 and not internal_keepwarm:
+                ds4_tb = self._ds41_thinking_budget(req, max_new, thinking, reasoning_effort=r_effort)
+                if ds4_tb is not None and ds4_tb > 0:
+                    if isinstance(self.engine, ArchitecEngine):
+                        sampling["max_think_tokens"] = int(ds4_tb)
+                        raw_tok = ds41._unwrap_tok(self.tok)
+                        ts_ids = self.tok.encode(ds41.THINK_START, parse_special=True) if hasattr(self.tok, "encode") else []
+                        te_ids = self.tok.encode(ds41.THINK_END, parse_special=True) if hasattr(self.tok, "encode") else []
+                        if len(ts_ids) == 1:
+                            sampling["think_start_id"] = int(ts_ids[0])
+                        if len(te_ids) == 1:
+                            sampling["think_end_id"] = int(te_ids[0])
+                        if hasattr(self.tok, "encode"):
+                            c_ids = self.tok.encode("\n" + ds41.THINK_END + "\n\n", parse_special=True)
+                            if c_ids:
+                                sampling["think_close_ids"] = [int(x) for x in c_ids]
+                        elif hasattr(raw_tok, "encode"):
+                            c_ids = raw_tok.encode("\n" + ds41.THINK_END + "\n\n", parse_special=True)
+                            if c_ids:
+                                sampling["think_close_ids"] = [int(x) for x in c_ids]
+                        budget = None  # Handled natively inside architec-ds4 with zero re-prefill
+                    else:
+                        budget = int(ds4_tb)
             tns = resolve_request_top_nsigma(req, self.top_nsigma_default)   # ValueError -> HTTP 400
             if tns > 0.0:
                 sampling["top_nsigma"] = tns    # absent when off: the GEN / BGEN line stays byte-identical
@@ -1911,6 +1982,7 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
     if rbt is not None and (isinstance(rbt, bool) or not isinstance(rbt, int) or rbt < 0):
         raise ValueError(f'"reasoning_budget_tokens" must be an integer >= 0, not {rbt!r}')
     mtf = cfg.get("_cli_max_think_frac")
+    mtf_explicit = (mtf is not None) or (cfg.get("max_think_frac") is not None)
     if mtf is None:
         mtf = cfg.get("max_think_frac")
     if mtf is None:
@@ -1956,7 +2028,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
                        ephemeral=eph, protocol=proto, default_temperature=def_temp,
                        default_enable_thinking=def_en_think, max_think_frac=mtf,
                        default_reasoning_effort=def_r_effort,
-                       m5_behavior_profile=m5_prof, m5_clean_system_prompt=m5_clean_sys)
+                       m5_behavior_profile=m5_prof, m5_clean_system_prompt=m5_clean_sys,
+                       explicit_max_think_frac=mtf_explicit)
     job = WinJob()
     raw_args = list(cfg.get("args", []))
     if mctx is not None:
@@ -2008,7 +2081,8 @@ def build_service(cfg, engine_kind="architec", tokenizer=None, keepwarm=None, la
                   ephemeral=eph, protocol=proto, default_temperature=def_temp,
                   default_enable_thinking=def_en_think, max_think_frac=mtf,
                   default_reasoning_effort=def_r_effort,
-                  m5_behavior_profile=m5_prof, m5_clean_system_prompt=m5_clean_sys)
+                  m5_behavior_profile=m5_prof, m5_clean_system_prompt=m5_clean_sys,
+                  explicit_max_think_frac=mtf_explicit)
     svc.winjob = job
     return svc
 

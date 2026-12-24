@@ -78,6 +78,7 @@ struct Ds4PackMetadata {
     }
     uint32_t expert_stride(int32_t layer) const noexcept { return layers[(size_t) layer].stride_bytes; }
     uint32_t expert_blob(int32_t layer) const noexcept { return layers[(size_t) layer].blob_bytes; }
+    std::string loaded_profile_path;
 };
 
 struct Ds4ArenaConfig {
@@ -247,16 +248,34 @@ public:
             }
         }
 
-        // 3. Load STRP v1 expert profile (expert-profile-init.bin or override)
-        const std::string prof_path =
-            !profile_override_path.empty() ? profile_override_path : (dir / "expert-profile-init.bin").string();
+        // 3. Load STRP v1 expert profile (explicit override > learned > ja-v1 > init)
         std::error_code ec;
+        std::string prof_path;
+        if (!profile_override_path.empty()) {
+            prof_path = profile_override_path;
+        } else {
+            const std::filesystem::path candidates[3] = {
+                dir / "expert-profile-learned.bin",
+                dir / "expert-profile-ja-v1.bin",
+                dir / "expert-profile-init.bin",
+            };
+            for (const auto& c : candidates) {
+                if (std::filesystem::is_regular_file(c, ec)) {
+                    prof_path = c.string();
+                    break;
+                }
+            }
+            if (prof_path.empty()) {
+                prof_path = (dir / "expert-profile-init.bin").string();
+            }
+        }
         if (std::filesystem::is_regular_file(prof_path, ec)) {
             int64_t slots = 0;
             if (!archi_own::expert_profile::read(prof_path, (int64_t) out.n_layers, (int64_t) out.n_expert, out.ranked,
                                                  slots, err)) {
                 return false;
             }
+            out.loaded_profile_path = prof_path;
         } else {
             // Deterministic fallback ordering if STRP file is absent in a synthetic test.
             out.ranked.reserve((size_t) out.n_layers * (size_t) out.n_expert);

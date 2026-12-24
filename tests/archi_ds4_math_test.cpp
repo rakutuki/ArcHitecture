@@ -914,6 +914,82 @@ void test8_xt9c_tree_gear_controller_and_l1_policy() {
     CHECK(effective_promote_hits(2u, true) == 3u);
 }
 
+void test9_xt10c_cold_recovery_and_m4_minitree() {
+    using namespace archi_own::ds4_tree;
+
+    // 1. Cold-L1 initial spike contamination recovery:
+    //    Suppose Gear 2 starts in cold L1 (300 ms, 1 accept) and drops to Gear 1.
+    //    Then L1 warms up so Gear 1 runs fast (~165 ms) with high acceptance (~80%).
+    //    With XT-10C staleness decay + periodic Gear 1 -> Gear 2 probe, Gear 2 MUST recover!
+    Ds4TreeGearController ctrl(7u);
+    CHECK(ctrl.current_gear() == 2u);
+    // Cold-L1 Gear 2 spike + low accept demotes Gear 2 -> Gear 1
+    for (int r = 0; r < 3 && ctrl.current_gear() == 2u; ++r) {
+        ctrl.observe_round(2u, 5u, 0u, 300.0);
+    }
+    CHECK(ctrl.current_gear() == 1u);
+    const double cold_g2_ms = ctrl.cycle_ms_ema(2u);
+    CHECK(cold_g2_ms > 280.0);
+
+    // Warm up on Gear 1: verify Gear 1 does NOT block accepted-path L1 promotion (`demoted_l1_guard == false`)
+    // and keeps default linear Gear 1 (empirical B70 winner) while recovering to Gear 2 via periodic probe.
+    bool saw_gear1 = false;
+    bool recovered_to_gear2 = false;
+    for (int r = 0; r < 24; ++r) {
+        const auto d = ctrl.decide();
+        if (d.gear == 1u) {
+            CHECK(!d.demoted_l1_guard);
+            CHECK(!d.lean_minitree);
+            CHECK(d.mode == Ds4TreeMode::Off);
+            CHECK(d.max_draft == 3u);
+            saw_gear1 = true;
+            // Warm Gear 1: 165 ms, 2..3 accepts out of 3 drafts (~83% acceptance)
+            ctrl.observe_round(1u, 3u, (r % 2 == 0) ? 3u : 2u, 165.0);
+        } else if (d.gear >= 2u) {
+            // Probed or promoted into Gear 2: warm L1 runs in ~188 ms with 4 accepts out of 5 drafts
+            ctrl.observe_round(d.gear, d.max_draft, 4u, 188.0);
+            if (ctrl.current_gear() >= 2u) {
+                recovered_to_gear2 = true;
+                break;
+            }
+        }
+    }
+    CHECK(saw_gear1);
+    CHECK(recovered_to_gear2);
+    CHECK(ctrl.cycle_ms_ema(2u) < 230.0);
+
+    // 2. Opt-in Kill-Switch test: enable_gear1_minitree = true unlocks M <= 4 Lean Mini-Tree in Gear 1.
+    Ds4TreeGearController::Config cfg_on{};
+    cfg_on.max_draft_cap = 7u;
+    cfg_on.enable_gear1_minitree = true;
+    Ds4TreeGearController ctrl_on(cfg_on);
+    for (int r = 0; r < 3 && ctrl_on.current_gear() == 2u; ++r) {
+        ctrl_on.observe_round(2u, 5u, 0u, 280.0);
+    }
+    CHECK(ctrl_on.current_gear() == 1u);
+    const auto d_mini = ctrl_on.decide();
+    CHECK(d_mini.gear == 1u);
+    CHECK(d_mini.mode == Ds4TreeMode::Auto);
+    CHECK(d_mini.lean_minitree);
+
+    // 3. M <= 4 1-chunk Lean Mini-Tree topology & in-place compaction invariants:
+    //    Root(0) + [n1(p=0), n2(p=0)] + [n3(p=1)] -> W = 4 nodes (fits single acc[4] verify chunk!)
+    static constexpr int8_t kMiniParents[4] = {-1, 0, 0, 1};
+    Ds4TreeMeta meta{};
+    CHECK(build_tree_meta_from_parents(kMiniParents, 4u, meta, true));
+    CHECK(meta.is_tree == 1u);
+    CHECK(meta.pos_off[0] == 0u && meta.pos_off[1] == 1u && meta.pos_off[2] == 1u && meta.pos_off[3] == 2u);
+    CHECK(meta.tree_mask[0] == 0x01u);
+    CHECK(meta.tree_mask[1] == 0x03u);
+    CHECK(meta.tree_mask[2] == 0x05u);  // root + n2 only (never sees sibling n1!)
+    CHECK(meta.tree_mask[3] == 0x0Bu);  // root + n1 + n3 only (never sees sibling n2!)
+    // Verify in-place compaction invariants for both primary path [0,1,3] and 2nd-branch rescue path [0,2].
+    const uint32_t path_primary[3] = {0u, 1u, 3u};
+    const uint32_t path_rescue[2] = {0u, 2u};
+    CHECK(check_in_place_compaction_invariant(path_primary, 3u, meta, 4u));
+    CHECK(check_in_place_compaction_invariant(path_rescue, 2u, meta, 4u));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -929,6 +1005,7 @@ int main(int argc, char** argv) {
     test6_shrunk_model_and_gold_roundtrip(dump_dir);
     test7_mixed_cpu_pcie_split();
     test8_xt9c_tree_gear_controller_and_l1_policy();
-    std::puts("archi_ds4_math_test: ALL 8 TEST GROUPS PASSED");
+    test9_xt10c_cold_recovery_and_m4_minitree();
+    std::puts("archi_ds4_math_test: ALL 9 TEST GROUPS PASSED");
     return 0;
 }

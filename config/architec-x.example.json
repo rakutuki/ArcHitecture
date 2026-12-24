@@ -1,5 +1,5 @@
 {
-  "_comment_origin": "Origin: own (ArcHitecture). Template config (v1.18.0 / architec-ds4-1.16.3) for ArcHitecture-X (DeepSeek-V4.1 748B UD-IQ1_S + MXFP8 Dual-NVMe, Phase XT-9 Zero-Scratch XMX Prefill + FP32 SG16 Verify + 4-Gear + EvictionGuard + OpenAI developer role). All paths are relative to the repository root.",
+  "_comment_origin": "Origin: own (ArcHitecture). Template config (v1.19.0 / architec-ds4-1.19.0) for ArcHitecture-X (DeepSeek-V4.1 748B UD-IQ1_S + MXFP8 Dual-NVMe, Phase XT-10 Zero-VRAM-Steal DSpark Active-Only DMA Staging + Hybrid JA/Base STRP v1 + 4-Gear Staleness Decay & Warm Probe + Fused FP32 SG16 RPerSg=2 + Inline Thinking Budget Close). All paths are relative to the repository root.",
   "exe": "bin/architec-ds4.exe",
   "cwd": ".",
   "protocol": "deepseek41",
@@ -22,6 +22,8 @@
     "data/models/deepseek-v4.1/engram-table.gguf",
     "--dspark-gguf",
     "data/models/deepseek-v4.1/dspark-drafter.gguf",
+    "--dspark-experts-tier",
+    "auto",
     "--dspark-tree-gear-policy",
     "dynamic",
     "--max-ctx",

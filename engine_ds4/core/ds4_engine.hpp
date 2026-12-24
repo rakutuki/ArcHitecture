@@ -388,6 +388,17 @@ struct Ds4EngineConfig {
     bool enable_ds4_verify_dp4a = false; // Phase XT-9B opt-in A/B switch: Q8_1 SoA INT8 dp4a Verify (40L quant drift vs FP32 baseline -> opt-in)
     bool ds4_lmhead_fp32 = false;        // Phase XT-9B opt-in: force FP32 1-SG WG=16 on LM head (default false uses faster dense_opt SIMT)
     bool ds4_verify_fp32_sg16 = true;    // Phase XT-9B default winner: zero-quant-error FP32 1-SG WG=16 Zero-WG-Barrier (320/320 exact + faster verify)
+    bool ds4_verify_fp32_r2 = true;      // Phase XT-10D empirical winner: 2-row-per-SG (RPerSg=2) FP32 SG16 halving X cache loads (Kill-Switch)
+    bool enable_gear1_minitree = false;  // Phase XT-10C opt-in Kill-Switch (B70 empirical winner: false = +0.50 tok/s; --gear1-minitree 1 enables M<=4 Mini-Tree)
+    // Phase XT-10A: Zero-VRAM-Steal DSpark (place 3-layer Routed Experts ~3.26 GiB in Pinned Host USM on discrete B70)
+    archi_own::ds4_dspark::DsparkExpertsTier dspark_experts_tier = archi_own::ds4_dspark::DsparkExpertsTier::Auto;
+    bool dspark_host_staging = true;     // Empirical B70 winner: Active-Only VRAM DMA Staging (~140 MiB VRAM, draft ~13 ms/r vs 49.6 ms/r zero-copy)
+    // Phase XT-10E: Native inline thinking budget close (zero re-prefill, zero restart)
+    int32_t max_think_tokens = 0;        // >0 forces inline </think> close once <think> tokens reach budget
+    float max_think_frac = 0.0f;         // >0 computes budget = int(max_new * max_think_frac) when max_think_tokens == 0
+    int32_t think_start_id = -1;         // <think> token ID (auto-detected via DeepSeek-V4.1 default or server bias_meta)
+    int32_t think_end_id = -1;           // </think> token ID (auto-detected via DeepSeek-V4.1 default or server bias_meta)
+    std::vector<int32_t> think_close_ids; // Optional inline close token sequence (e.g. "\n</think>\n\n"; fallback [think_end_id])
     bool enable_ds4_fastload = true;  // Phase XT-8B-3: FILE_FLAG_NO_BUFFERING double-buffered loader (0 OS page-cache pollution)
     bool enable_profile_stages = false;  // Phase XT-8B-2: 1-WI Pinned USM stage marker splitting prev_moe_gpu_ms vs dense_trunk_ms
     bool enable_pcie_split = true;    // Run L2 DDR5 experts on Zen 5 AVX-512 in parallel with L1 GPU during Decode/Verify
@@ -481,6 +492,12 @@ struct Ds4BenchDecodeResult {
     double dspark_verify_ms = 0.0;
     double dspark_inject_ms = 0.0;
     double dspark_vram_gib = 0.0;
+    double dspark_host_pinned_gib = 0.0;
+    std::string dspark_experts_tier = "vram";
+    bool dspark_host_staging = false;
+    bool ds4_verify_fp32_r2_active = false;
+    uint32_t think_budget_used = 0u;
+    bool think_budget_triggered = false;
     double l1_vram_gib = 0.0;
     double l2_ram_gib = 0.0;
     double ws_start_gib = 0.0;
@@ -599,10 +616,18 @@ public:
                 return false;
             }
             const size_t out_rb = own::cpu::traits::row_size(out_w->ggml_type, (int64_t) hp_.d_model);
+            // Phase XT-10A: Auto selects Host Pinned USM on discrete GPUs with large offloaded MoE packs (e.g. B70 32 GB),
+            // reclaiming ~3.55 GiB VRAM for +460..520 target L1 slots. Small synthetic tests & UMA stay on VRAM.
+            bool dspark_in_host = false;
+            if (cfg_.dspark_experts_tier == archi_own::ds4_dspark::DsparkExpertsTier::Host) {
+                dspark_in_host = true;
+            } else if (cfg_.dspark_experts_tier == archi_own::ds4_dspark::DsparkExpertsTier::Auto) {
+                dspark_in_host = (!is_integrated_gpu_) && (meta_.ranked.size() > 3500u);
+            }
             if (!dspark_.open(q_.get(), cfg_.dspark_gguf_path,
                               token_embd_host_.data(), token_embd_type_, token_embd_row_bytes_,
                               out_w->ptr, out_w->ggml_type, out_rb, hp_.vocab_size, err,
-                              cfg_.enable_ds4_fastload)) {
+                              cfg_.enable_ds4_fastload, dspark_in_host, cfg_.dspark_host_staging)) {
                 close();
                 return false;
             }
@@ -610,7 +635,8 @@ public:
             dspark_.set_xmx_enabled(cfg_.enable_dspark_xmx);
             dspark_.set_moe_opt_enabled(cfg_.enable_ds4_moe_opt);
             dspark_.set_dense_opt_enabled(cfg_.enable_ds4_dense_opt);
-            dspark_.set_verify_dp4a_enabled(cfg_.enable_ds4_verify_dp4a);
+            dspark_.set_verify_dp4a_enabled(cfg_.enable_ds4_verify_dp4a && !cfg_.ds4_verify_fp32_sg16);
+            dspark_.set_verify_fp32_sg16_enabled(cfg_.ds4_verify_fp32_sg16);
         }
         load_dspark_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dsp0).count();
 
@@ -642,9 +668,11 @@ public:
                                                : ((std::max<uint64_t>)(64ull, cfg_.engram_lru_mb) << 20);
                 const bool want_direct_pin =
                     (cfg_.l2_pinned_budget_gb > 0.0) || (!is_integrated_gpu_ && cfg_.l2_pinned_budget_gb < 0.0);
-                // Keep >= 3.5 GiB OS headroom when Direct Pinned USM is active (prevents AD-492 Stage-1 2.5 GiB
-                // soft-relief demotion jitter), or >= 2.8 GiB for RO-map-only mode.
-                const double base_res_gb = want_direct_pin ? 3.5 : 2.8;
+                // Phase XT-10A: When DSpark routed experts reside in Pinned Host USM (~3.55 GiB, already deducted
+                // from live `ms.ullAvailPhys` / `ms.ullAvailPageFile`), enforce >= 6.0 GiB physical RAM safety
+                // margin so 64 GB machines & 51.25 GiB autoslot Job Objects stay strictly OOM-free.
+                const bool dspark_host_active = (dspark_.host_pinned_bytes() > 0ull);
+                const double base_res_gb = dspark_host_active ? 6.0 : (want_direct_pin ? 3.5 : 2.8);
                 const uint64_t os_reserve = eng_lru_b + (uint64_t) (base_res_gb * 1024.0 * 1024.0 * 1024.0);
                 const uint64_t avail = (uint64_t) ms.ullAvailPhys;
                 load_avail_ram_gib_ = (double) avail / (1024.0 * 1024.0 * 1024.0);
@@ -656,20 +684,53 @@ public:
                     if (cfg_.verbose) {
                         std::fprintf(stderr,
                                      "[ds4-engine] L2 budget clamped by OS headroom: req=%.2f GiB -> safe=%.2f GiB "
-                                     "(avail_phys=%.2f GiB, reserve=%.2f GiB)\n",
+                                     "(avail_phys=%.2f GiB, reserve=%.2f GiB, dspark_host=%.2f GiB)\n",
                                      (double) req_l2_bytes / (1024.0 * 1024.0 * 1024.0),
                                      (double) safe_cap / (1024.0 * 1024.0 * 1024.0),
                                      (double) avail / (1024.0 * 1024.0 * 1024.0),
-                                     (double) os_reserve / (1024.0 * 1024.0 * 1024.0));
+                                     (double) os_reserve / (1024.0 * 1024.0 * 1024.0),
+                                     (double) dspark_.host_pinned_bytes() / (1024.0 * 1024.0 * 1024.0));
                     }
                     req_l2_bytes = safe_cap;
                 }
-                // Phase XT-4 Step 3: Safe Direct Pinned Host USM budget (guards both AvailPhys & AvailCommit
-                // accounting for upcoming L1 VRAM WDDM commit mirror so pagefile swap stays strictly 0 B!).
+                // Phase XT-4 Step 3 + XT-10A: Safe Direct Pinned Host USM budget (guards AvailPhys, System AvailCommit,
+                // AND Win32 Job Object Commit Limit such as 51.25 GiB autoslot wrappers, so upcoming L1 VRAM WDDM
+                // commit mirror + Engram VirtualAlloc never OOM; remaining L2 uses 0 B-commit RO file-mapping!).
                 if (want_direct_pin && req_l2_bytes > 0) {
-                    const uint64_t pin_phys_res = eng_lru_b + (uint64_t) (3.5 * 1024.0 * 1024.0 * 1024.0);
+                    const uint64_t pin_phys_res = eng_lru_b + (uint64_t) ((dspark_host_active ? 6.0 : 3.5) * 1024.0 * 1024.0 * 1024.0);
                     const uint64_t pin_phys_cap = (avail > pin_phys_res) ? ((avail - pin_phys_res) / half_gib) * half_gib : 0ull;
-                    const uint64_t avail_commit = (uint64_t) ms.ullAvailPageFile;
+                    uint64_t avail_commit = (uint64_t) ms.ullAvailPageFile;
+                    uint64_t job_commit_cap_raw = 0ull;
+                    uint64_t cur_proc_commit = 0ull;
+                    {
+                        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+                        DWORD jlen = 0;
+                        if (::QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &jeli,
+                                                        sizeof(jeli), &jlen)) {
+                            const DWORD fl = jeli.BasicLimitInformation.LimitFlags;
+                            if ((fl & JOB_OBJECT_LIMIT_PROCESS_MEMORY) && jeli.ProcessMemoryLimit > 0) {
+                                job_commit_cap_raw = (uint64_t) jeli.ProcessMemoryLimit;
+                            }
+                            if ((fl & JOB_OBJECT_LIMIT_JOB_MEMORY) && jeli.JobMemoryLimit > 0) {
+                                const uint64_t jm = (uint64_t) jeli.JobMemoryLimit;
+                                job_commit_cap_raw = (job_commit_cap_raw == 0ull) ? jm : (std::min)(job_commit_cap_raw, jm);
+                            }
+                        }
+                        if (job_commit_cap_raw > 0ull) {
+                            PROCESS_MEMORY_COUNTERS_EX pmc{};
+                            pmc.cb = sizeof(pmc);
+                            if (::GetProcessMemoryInfo(::GetCurrentProcess(),
+                                                       reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                                                       sizeof(pmc))) {
+                                cur_proc_commit = (uint64_t) pmc.PrivateUsage;
+                            }
+                            // Reserve 1.5 GiB for sibling processes inside the same Job Object (e.g. Python server).
+                            const uint64_t job_used = cur_proc_commit + (1536ull << 20);
+                            const uint64_t avail_job_commit =
+                                (job_commit_cap_raw > job_used) ? (job_commit_cap_raw - job_used) : 0ull;
+                            avail_commit = (std::min)(avail_commit, avail_job_commit);
+                        }
+                    }
                     const uint64_t pin_commit_res = l1_est_vram_bytes + eng_lru_b + (uint64_t) (6.0 * 1024.0 * 1024.0 * 1024.0);
                     const uint64_t pin_commit_cap = (avail_commit > pin_commit_res)
                                                         ? ((avail_commit - pin_commit_res) / half_gib) * half_gib
@@ -681,11 +742,14 @@ public:
                     if (cfg_.verbose) {
                         std::fprintf(stderr,
                                      "[ds4-engine] L2 Direct Pinned USM budget: %.2f GiB "
-                                     "(phys_cap=%.2f GiB, commit_cap=%.2f GiB, avail_commit=%.2f GiB, l1_est=%.2f GiB)\n",
+                                     "(phys_cap=%.2f GiB, commit_cap=%.2f GiB, avail_commit=%.2f GiB, "
+                                     "job_cap=%.2f GiB, proc_commit=%.2f GiB, l1_est=%.2f GiB)\n",
                                      (double) req_pin_bytes / (1024.0 * 1024.0 * 1024.0),
                                      (double) pin_phys_cap / (1024.0 * 1024.0 * 1024.0),
                                      (double) pin_commit_cap / (1024.0 * 1024.0 * 1024.0),
                                      (double) avail_commit / (1024.0 * 1024.0 * 1024.0),
+                                     (double) job_commit_cap_raw / (1024.0 * 1024.0 * 1024.0),
+                                     (double) cur_proc_commit / (1024.0 * 1024.0 * 1024.0),
                                      (double) l1_est_vram_bytes / (1024.0 * 1024.0 * 1024.0));
                     }
                 }
@@ -813,10 +877,16 @@ public:
             const double other_s = (std::max)(0.0, load_total_s_ - (load_dense_s_ + load_dspark_s_ + load_l2_s_ + load_l1_s_));
             std::fprintf(stderr,
                          "[DS4-LOAD] fastload=%d total_s=%.2f (dense_s=%.2f dspark_s=%.2f l2_s=%.2f l1_s=%.2f other_s=%.2f) "
-                         "avail_ram_gib=%.2f avail_commit_gib=%.2f l2_slots=%u l2_pinned_slots=%u l1_slots=%u\n",
+                         "avail_ram_gib=%.2f avail_commit_gib=%.2f l2_slots=%u l2_pinned_slots=%u l1_slots=%u "
+                         "dspark_tier=%s dspark_vram_gib=%.2f dspark_host_gib=%.2f dspark_stage=%d profile=%s\n",
                          cfg_.enable_ds4_fastload ? 1 : 0, load_total_s_, load_dense_s_, load_dspark_s_,
                          load_l2_s_, load_l1_s_, other_s, load_avail_ram_gib_, load_avail_commit_gib_,
-                         load_l2_slots_, load_l2_pinned_slots_, load_l1_slots_);
+                         load_l2_slots_, load_l2_pinned_slots_, load_l1_slots_,
+                         dspark_.experts_in_host() ? "host" : "vram",
+                         (double) dspark_.vram_bytes() / (1024.0 * 1024.0 * 1024.0),
+                         (double) dspark_.host_pinned_bytes() / (1024.0 * 1024.0 * 1024.0),
+                         dspark_.host_dma_staging() ? 1 : 0,
+                         meta_.loaded_profile_path.empty() ? "default" : meta_.loaded_profile_path.c_str());
             std::fprintf(stderr,
                          "[ds4-engine] READY: dense=%.2f GiB, scratch=%.2f GiB, dspark=%.2f GiB, "
                          "L1=%u (%.2f GiB), L2=%u (%.2f GiB; pin=%.2f GiB/%u; gpu=%u/cpu=%u), L3=%u (pinned4k=%zu), "
@@ -841,7 +911,7 @@ public:
                          cfg_.enable_ds4_moe_opt ? 1 : 0,
                          cfg_.enable_ds4_fastload ? 1 : 0,
                          cpu_pool_.size(), cpu_pool_.single_ccd() ? 1 : 0,
-                         cfg_.expert_profile_path.empty() ? "init" : cfg_.expert_profile_path.c_str());
+                         meta_.loaded_profile_path.empty() ? "default" : meta_.loaded_profile_path.c_str());
         }
 
         open_ = true;
@@ -1067,15 +1137,44 @@ public:
         cfg_.ds4_lmhead_fp32 = lmhead_fp32;
         cfg_.ds4_verify_fp32_sg16 = verify_fp32_sg16;
         dspark_.set_verify_dp4a_enabled(verify_dp4a && !verify_fp32_sg16);
+        dspark_.set_verify_fp32_sg16_enabled(verify_fp32_sg16);
         if (changed && open_) {
             if (q_) { try { q_->wait(); } catch (...) {} }
             clear_trunk_graphs();
             init_trunk_graph_slots();
         }
     }
+    // Phase XT-10 runtime controls (RPerSg=2, Gear-1 Mini-Tree, inline think_budget)
+    void set_xt10_options(bool verify_fp32_r2, bool gear1_minitree, int32_t max_think_tokens,
+                          float max_think_frac, int32_t think_start_id, int32_t think_end_id,
+                          const std::vector<int32_t>* think_close_ids = nullptr) {
+        const bool changed = (cfg_.ds4_verify_fp32_r2 != verify_fp32_r2);
+        cfg_.ds4_verify_fp32_r2 = verify_fp32_r2;
+        cfg_.enable_gear1_minitree = gear1_minitree;
+        cfg_.max_think_tokens = (std::max)(0, max_think_tokens);
+        cfg_.max_think_frac = (std::isfinite(max_think_frac) && max_think_frac >= 0.0f && max_think_frac <= 1.0f)
+                                  ? max_think_frac
+                                  : 0.0f;
+        if (think_start_id >= 0) cfg_.think_start_id = think_start_id;
+        if (think_end_id >= 0) cfg_.think_end_id = think_end_id;
+        if (think_close_ids != nullptr) cfg_.think_close_ids = *think_close_ids;
+        if (changed && open_) {
+            if (q_) { try { q_->wait(); } catch (...) {} }
+            clear_trunk_graphs();
+            init_trunk_graph_slots();
+        }
+    }
+    void set_think_meta_defaults(int32_t think_start_id, int32_t think_end_id) noexcept {
+        if (think_start_id >= 0 && cfg_.think_start_id < 0) cfg_.think_start_id = think_start_id;
+        if (think_end_id >= 0 && cfg_.think_end_id < 0) cfg_.think_end_id = think_end_id;
+    }
     bool ds4_verify_dp4a_active() const noexcept { return open_ && cfg_.enable_ds4_verify_dp4a; }
     bool ds4_lmhead_fp32_active() const noexcept { return open_ && cfg_.ds4_lmhead_fp32; }
     bool ds4_verify_fp32_sg16_active() const noexcept { return open_ && cfg_.ds4_verify_fp32_sg16; }
+    bool ds4_verify_fp32_r2_active() const noexcept { return open_ && cfg_.ds4_verify_fp32_sg16 && cfg_.ds4_verify_fp32_r2; }
+    uint64_t dspark_host_pinned_bytes() const noexcept { return dspark_.host_pinned_bytes(); }
+    bool dspark_experts_in_host() const noexcept { return dspark_.experts_in_host(); }
+    bool dspark_host_dma_staging() const noexcept { return dspark_.host_dma_staging(); }
     uint64_t xmx_scratch_bytes() const noexcept { return xmx_scratch_.bytes_allocated(); }
     bool ds4_xmx_active() const noexcept { return open_ && cfg_.enable_ds4_xmx; }
     bool dspark_xmx_active() const noexcept { return open_ && cfg_.enable_dspark_xmx; }
@@ -1452,7 +1551,11 @@ public:
                               OnPp&& on_pp,
                               OnToken&& on_token,
                               ServeGenResult& out,
-                              std::string& err) {
+                              std::string& err,
+                              int32_t req_max_think_tokens = 0,
+                              int32_t req_think_start_id = -1,
+                              int32_t req_think_end_id = -1,
+                              const std::vector<int32_t>* req_think_close_ids = nullptr) {
         out = ServeGenResult{};
         if (!open_) { err = "Ds4Engine: not open"; return false; }
         if (prompt_tokens.empty()) { err = "Ds4Engine: empty prompt"; return false; }
@@ -1644,6 +1747,114 @@ public:
 
         const uint32_t max_steps_ctx = (cfg_.max_ctx > (uint32_t) T) ? (cfg_.max_ctx - (uint32_t) T) : 1u;
         const uint32_t eff_max_new = (std::min)(max_new, max_steps_ctx);
+
+        // Phase XT-10E: Native inline thinking budget close state (zero re-prefill, zero restart).
+        int32_t eff_think_budget = (req_max_think_tokens > 0) ? req_max_think_tokens : cfg_.max_think_tokens;
+        if (eff_think_budget <= 0 && cfg_.max_think_frac > 0.0f && eff_max_new >= 4u) {
+            eff_think_budget = (std::max)(1, (int32_t) ((double) eff_max_new * (double) cfg_.max_think_frac));
+        }
+        const int32_t eff_think_start_id = (req_think_start_id >= 0) ? req_think_start_id : cfg_.think_start_id;
+        const int32_t eff_think_end_id = (req_think_end_id >= 0) ? req_think_end_id : cfg_.think_end_id;
+        std::vector<int32_t> eff_think_close_seq;
+        if (req_think_close_ids != nullptr && !req_think_close_ids->empty()) {
+            eff_think_close_seq = *req_think_close_ids;
+        } else if (!cfg_.think_close_ids.empty()) {
+            eff_think_close_seq = cfg_.think_close_ids;
+        } else if (eff_think_end_id >= 0) {
+            eff_think_close_seq.push_back(eff_think_end_id);
+        }
+        bool in_think = false;
+        bool think_closed = false;
+        int32_t think_tokens_emitted = 0;
+        if (eff_think_budget > 0 && eff_think_end_id >= 0 && !eff_think_close_seq.empty()) {
+            for (int32_t pt : prompt_tokens) {
+                if (eff_think_start_id >= 0 && pt == eff_think_start_id) {
+                    in_think = true;
+                } else if (pt == eff_think_end_id) {
+                    in_think = false;
+                }
+            }
+            if (eff_think_start_id >= 0 && next_tok == eff_think_start_id) {
+                in_think = true;
+            } else if (next_tok == eff_think_end_id) {
+                in_think = false;
+                think_closed = true;
+            } else if (in_think) {
+                ++think_tokens_emitted;
+            }
+        }
+        auto note_think_token = [&](int32_t tok) noexcept {
+            if (eff_think_budget <= 0 || eff_think_end_id < 0 || think_closed) return;
+            if (eff_think_start_id >= 0 && tok == eff_think_start_id) {
+                in_think = true;
+            } else if (tok == eff_think_end_id) {
+                in_think = false;
+                think_closed = true;
+            } else if (in_think) {
+                ++think_tokens_emitted;
+            }
+        };
+        auto think_budget_reached = [&]() noexcept -> bool {
+            return (eff_think_budget > 0 && in_think && !think_closed &&
+                    !eff_think_close_seq.empty() && think_tokens_emitted >= eff_think_budget);
+        };
+        auto perform_inline_think_close = [&](int32_t& pending_tok, bool inject_dspark_ctx, bool& hit_end) -> bool {
+            in_think = false;
+            think_closed = true;
+            const uint32_t rem_now = (eff_max_new > (uint32_t) out.generated)
+                                         ? (eff_max_new - (uint32_t) out.generated)
+                                         : 0u;
+            if (rem_now == 0u || stop_flag.load(std::memory_order_acquire)) {
+                hit_end = true;
+                return true;
+            }
+            const size_t n_close = (std::min<size_t>)(eff_think_close_seq.size(), (size_t) rem_now);
+            std::vector<int32_t> chunk_toks;
+            chunk_toks.reserve(1u + n_close);
+            chunk_toks.push_back(pending_tok);
+            for (size_t ci = 0u; ci < n_close; ++ci) {
+                const int32_t ct = eff_think_close_seq[ci];
+                chunk_toks.push_back(ct);
+                on_token(ct);
+                sampler.on_committed_token(ct);
+                recent_tokens.push_back(ct);
+                ++out.generated;
+            }
+            if ((uint32_t) out.generated >= eff_max_new || stop_flag.load(std::memory_order_acquire)) {
+                if (stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
+                hit_end = true;
+                return true;
+            }
+            const int32_t pos_c0 = cur_seq_pos_;
+            const uint32_t c_len = (uint32_t) chunk_toks.size();
+            if ((uint32_t) pos_c0 + c_len > cfg_.max_ctx) {
+                hit_end = true;
+                return true;
+            }
+            std::vector<int32_t> eval_last{ (int32_t) (c_len - 1u) };
+            std::vector<float> close_logits;
+            if (!forward_chunk(chunk_toks.data(), nullptr, c_len, pos_c0, false, 0, eval_last, close_logits,
+                               nullptr, err)) {
+                return false;
+            }
+            if (inject_dspark_ctx && dspark_.is_open() && last_dspark_feat_count_ > 0u) {
+                if (!dspark_.inject_context(dev_dspark_feats_, last_dspark_feat_pos0_, last_dspark_feat_count_, err)) {
+                    return false;
+                }
+            }
+            const int32_t body_tok = sampler.sample_one(close_logits.data(), recent_tokens);
+            on_token(body_tok);
+            sampler.on_committed_token(body_tok);
+            recent_tokens.push_back(body_tok);
+            ++out.generated;
+            pending_tok = body_tok;
+            if (is_eos(body_tok) || (uint32_t) out.generated >= eff_max_new ||
+                stop_flag.load(std::memory_order_acquire)) {
+                if (is_eos(body_tok) || stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
+                hit_end = true;
+            }
+            return true;
+        };
         const uint64_t dec_l1_0 = l1_hits_, dec_l2_0 = l2_hits_, dec_l3_0 = l3_hits_;
         const uint64_t dec_l1_prom_0 = l1_promotions_;
         prof_engram_ms_ = prof_gpu_layer_ms_ = prof_prev_moe_gpu_ms_ = prof_dense_trunk_ms_ = 0.0;
@@ -1716,6 +1927,13 @@ public:
                     out.finish = "stop";
                     break;
                 }
+                if (think_budget_reached()) {
+                    bool hit_end = false;
+                    if (!perform_inline_think_close(next_tok, false, hit_end)) return false;
+                    maybe_emit_tel(false);
+                    if (hit_end) break;
+                    continue;
+                }
                 const int32_t pos = cur_seq_pos_;
                 if (!forward_chunk(&next_tok, nullptr, 1u, pos, false, 0, single_eval, last_logits, nullptr, err)) {
                     return false;
@@ -1723,6 +1941,7 @@ public:
                 next_tok = sampler.sample_one(last_logits.data(), recent_tokens);
                 on_token(next_tok);
                 sampler.on_committed_token(next_tok);
+                note_think_token(next_tok);
                 recent_tokens.push_back(next_tok);
                 ++out.generated;
                 maybe_emit_tel(false);
@@ -1745,11 +1964,22 @@ public:
             const bool fast_greedy_tree = greedy_mode && !sampler.has_active_modifiers();
 
             const uint32_t dyn_gear_cap = (cfg_.dspark_draft_max >= 4u) ? 7u : cfg_.dspark_draft_max;
-            archi_own::ds4_tree::Ds4TreeGearController gear_ctrl(dyn_gear_cap);
+            archi_own::ds4_tree::Ds4TreeGearController::Config gear_cfg{};
+            gear_cfg.max_draft_cap = dyn_gear_cap;
+            gear_cfg.enable_gear1_minitree = cfg_.enable_gear1_minitree;
+            archi_own::ds4_tree::Ds4TreeGearController gear_ctrl(gear_cfg);
             while ((uint32_t) out.generated < eff_max_new) {
                 if (stop_flag.load(std::memory_order_acquire)) {
                     out.finish = "stop";
                     break;
+                }
+                if (think_budget_reached()) {
+                    bool hit_end = false;
+                    if (!perform_inline_think_close(anchor_tok, true, hit_end)) return false;
+                    maybe_snap_128();
+                    maybe_emit_tel(false);
+                    if (hit_end) break;
+                    continue;
                 }
                 const auto t_round0 = std::chrono::steady_clock::now();
                 const uint32_t rem = eff_max_new - (uint32_t) out.generated;
@@ -1820,8 +2050,13 @@ public:
                         tree_res.meta = archi_own::ds4_tree::make_linear_tree_meta(tree_res.W);
                         tree_res.topology = archi_own::ds4_tree::Ds4TreeTopology::T0_Linear;
                     } else if (fast_greedy_tree) {
+                        auto eff_thr = cfg_.dspark_tree_thr;
+                        if (use_dyn_gear && gear_dec.lean_minitree) {
+                            eff_thr.p_branch_min = (std::max)(eff_thr.p_branch_min, 0.22f);
+                            eff_thr.top2_trigger_prob = (std::max)(eff_thr.top2_trigger_prob, 0.24f);
+                        }
                         if (!dspark_.draft_tree(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
-                                                cfg_.dspark_p_min_decay, eff_tree_mode, cfg_.dspark_tree_thr,
+                                                cfg_.dspark_p_min_decay, eff_tree_mode, eff_thr,
                                                 tree_res, err)) {
                             return false;
                         }
@@ -1878,9 +2113,14 @@ public:
                                 }
                             }
                         };
+                        auto eff_thr_st = cfg_.dspark_tree_thr;
+                        if (use_dyn_gear && gear_dec.lean_minitree) {
+                            eff_thr_st.p_branch_min = (std::max)(eff_thr_st.p_branch_min, 0.22f);
+                            eff_thr_st.top2_trigger_prob = (std::max)(eff_thr_st.top2_trigger_prob, 0.24f);
+                        }
                         if (!dspark_.draft_tree_stochastic(anchor_tok, pos0_cur, n_draft_req, cfg_.dspark_p_min,
                                                            cfg_.dspark_p_min_decay, eff_tree_mode,
-                                                           cfg_.dspark_tree_thr, sample_node, tree_res, err)) {
+                                                           eff_thr_st, sample_node, tree_res, err)) {
                             return false;
                         }
                     }
@@ -1925,6 +2165,7 @@ public:
                         bonus_tok = sampler.sample_one(tgt_logits_u, recent_tokens);
                         on_token(bonus_tok);
                         sampler.on_committed_token(bonus_tok);
+                        note_think_token(bonus_tok);
                         recent_tokens.push_back(bonus_tok);
                         ++out.generated;
                         if (is_eos(bonus_tok) || (uint32_t) out.generated >= eff_max_new ||
@@ -1958,8 +2199,20 @@ public:
 
                     on_token(chosen_tok);
                     sampler.on_committed_token(chosen_tok);
+                    note_think_token(chosen_tok);
                     recent_tokens.push_back(chosen_tok);
                     ++out.generated;
+
+                    // Phase XT-10E: Stop accepting further speculative drafts once think_budget is met.
+                    if (think_budget_reached()) {
+                        bonus_tok = chosen_tok;
+                        if (is_eos(chosen_tok) || (uint32_t) out.generated >= eff_max_new ||
+                            stop_flag.load(std::memory_order_acquire)) {
+                            if (is_eos(chosen_tok) || stop_flag.load(std::memory_order_acquire)) out.finish = "stop";
+                            hit_stop_or_eos = true;
+                        }
+                        break;
+                    }
 
                     if (hit_ci >= 0) {
                         if (hit_ci > 0) ++out.tree_second_branch_rescues;
@@ -2549,10 +2802,88 @@ public:
             }
         };
 
+        // Phase XT-10E: Inline thinking budget close inside `run_bench_decode` (mirrors `--serve` zero-re-prefill close).
+        int32_t b_think_budget = cfg_.max_think_tokens;
+        if (b_think_budget <= 0 && cfg_.max_think_frac > 0.0f && decode_steps >= 4u) {
+            b_think_budget = (std::max)(1, (int32_t) ((double) decode_steps * (double) cfg_.max_think_frac));
+        }
+        const int32_t b_think_start = cfg_.think_start_id;
+        const int32_t b_think_end = cfg_.think_end_id;
+        std::vector<int32_t> b_close_seq = cfg_.think_close_ids;
+        if (b_close_seq.empty() && b_think_end >= 0) b_close_seq.push_back(b_think_end);
+        bool b_in_think = false;
+        bool b_think_closed = false;
+        int32_t b_think_emitted = 0;
+        if (b_think_budget > 0 && b_think_end >= 0 && !b_close_seq.empty()) {
+            for (int32_t pt : prompt_tokens) {
+                if (b_think_start >= 0 && pt == b_think_start) b_in_think = true;
+                else if (pt == b_think_end) b_in_think = false;
+            }
+            if (b_think_start >= 0 && next_tok == b_think_start) b_in_think = true;
+            else if (next_tok == b_think_end) { b_in_think = false; b_think_closed = true; }
+            else if (b_in_think) ++b_think_emitted;
+        }
+        auto b_note_think = [&](int32_t tok) noexcept {
+            if (b_think_budget <= 0 || b_think_end < 0 || b_think_closed) return;
+            if (b_think_start >= 0 && tok == b_think_start) b_in_think = true;
+            else if (tok == b_think_end) { b_in_think = false; b_think_closed = true; }
+            else if (b_in_think) ++b_think_emitted;
+        };
+        auto b_think_reached = [&]() noexcept -> bool {
+            return (b_think_budget > 0 && b_in_think && !b_think_closed &&
+                    !b_close_seq.empty() && b_think_emitted >= b_think_budget);
+        };
+        auto b_do_inline_close = [&](int32_t& pending_tok, bool inject_dsp) -> bool {
+            b_in_think = false;
+            b_think_closed = true;
+            out.think_budget_triggered = true;
+            out.think_budget_used = (uint32_t) b_think_emitted;
+            const size_t rem_now = (decode_steps > out.generated_tokens.size())
+                                       ? (decode_steps - out.generated_tokens.size())
+                                       : 0u;
+            if (rem_now == 0u) return true;
+            const size_t n_close = (std::min<size_t>)(b_close_seq.size(), rem_now);
+            std::vector<int32_t> chunk_toks;
+            chunk_toks.reserve(1u + n_close);
+            chunk_toks.push_back(pending_tok);
+            for (size_t ci = 0u; ci < n_close; ++ci) {
+                chunk_toks.push_back(b_close_seq[ci]);
+                out.generated_tokens.push_back(b_close_seq[ci]);
+            }
+            if (out.generated_tokens.size() >= decode_steps) return true;
+            const int32_t pos_c0 = cur_seq_pos_;
+            const uint32_t c_len = (uint32_t) chunk_toks.size();
+            if ((uint32_t) pos_c0 + c_len > cfg_.max_ctx) return true;
+            std::vector<int32_t> eval_last{ (int32_t) (c_len - 1u) };
+            std::vector<float> close_logits;
+            if (!forward_chunk(chunk_toks.data(), nullptr, c_len, pos_c0, false, 0, eval_last, close_logits,
+                               nullptr, err)) {
+                return false;
+            }
+            if (inject_dsp && dspark_.is_open() && last_dspark_feat_count_ > 0u) {
+                if (!dspark_.inject_context(dev_dspark_feats_, last_dspark_feat_pos0_, last_dspark_feat_count_, err)) {
+                    return false;
+                }
+            }
+            pending_tok = argmax_ptr(close_logits.data());
+            if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(pending_tok);
+            ++out.dspark_rounds;
+            return true;
+        };
+
         if (!active_dspark) {
             const std::vector<int32_t> single_eval{0};
-            for (uint32_t s = 1; s < decode_steps; ++s) {
-                const int32_t pos = (int32_t) (T + s - 1u);
+            while (out.generated_tokens.size() < decode_steps) {
+                if (b_think_reached()) {
+                    if (!b_do_inline_close(next_tok, false)) {
+                        SyclDs4Ops::progress().busy.store(false);
+                        eviction_guard_->request_end();
+                        return false;
+                    }
+                    maybe_take_128_snap();
+                    continue;
+                }
+                const int32_t pos = cur_seq_pos_;
                 if (!forward_chunk(&next_tok, nullptr, 1u, pos, false, 0, single_eval, last_logits, nullptr, err)) {
                     SyclDs4Ops::progress().busy.store(false);
                     eviction_guard_->request_end();
@@ -2560,6 +2891,7 @@ public:
                 }
                 next_tok = argmax_ptr(last_logits.data());
                 out.generated_tokens.push_back(next_tok);
+                b_note_think(next_tok);
                 ++out.dspark_rounds;
                 maybe_take_128_snap();
             }
@@ -2569,8 +2901,20 @@ public:
             std::vector<float> win_logits;
 
             const uint32_t dyn_gear_cap = (cfg_.dspark_draft_max >= 4u) ? 7u : cfg_.dspark_draft_max;
-            archi_own::ds4_tree::Ds4TreeGearController gear_ctrl(dyn_gear_cap);
+            archi_own::ds4_tree::Ds4TreeGearController::Config gear_cfg{};
+            gear_cfg.max_draft_cap = dyn_gear_cap;
+            gear_cfg.enable_gear1_minitree = cfg_.enable_gear1_minitree;
+            archi_own::ds4_tree::Ds4TreeGearController gear_ctrl(gear_cfg);
             while (out.generated_tokens.size() < decode_steps) {
+                if (b_think_reached()) {
+                    if (!b_do_inline_close(anchor_tok, true)) {
+                        SyclDs4Ops::progress().busy.store(false);
+                        eviction_guard_->request_end();
+                        return false;
+                    }
+                    maybe_take_128_snap();
+                    continue;
+                }
                 const auto t_round0 = std::chrono::steady_clock::now();
                 const uint32_t rem = decode_steps - (uint32_t) out.generated_tokens.size();
                 const int32_t pos0 = cur_seq_pos_;
@@ -2596,8 +2940,13 @@ public:
                 tree_res.topology = archi_own::ds4_tree::Ds4TreeTopology::T0_Linear;
                 if (n_draft_req > 0u) {
                     const auto td0 = std::chrono::steady_clock::now();
+                    auto eff_thr = cfg_.dspark_tree_thr;
+                    if (use_dyn_gear && gear_dec.lean_minitree) {
+                        eff_thr.p_branch_min = (std::max)(eff_thr.p_branch_min, 0.22f);
+                        eff_thr.top2_trigger_prob = (std::max)(eff_thr.top2_trigger_prob, 0.24f);
+                    }
                     if (!dspark_.draft_tree(anchor_tok, pos0, n_draft_req, cfg_.dspark_p_min,
-                                            cfg_.dspark_p_min_decay, eff_tree_mode, cfg_.dspark_tree_thr,
+                                            cfg_.dspark_p_min_decay, eff_tree_mode, eff_thr,
                                             tree_res, err)) {
                         SyclDs4Ops::progress().busy.store(false);
                         eviction_guard_->request_end();
@@ -2642,6 +2991,12 @@ public:
                     int hit_ci = -1;
                     for (uint32_t ci = 0u; ci < n_ch; ++ci) {
                         if (tree_res.win_toks[children[ci]] == tgt) { hit_ci = (int) ci; break; }
+                    }
+                    b_note_think(tgt);
+                    if (b_think_reached()) {
+                        bonus_tok = tgt;
+                        if (out.generated_tokens.size() < decode_steps) out.generated_tokens.push_back(bonus_tok);
+                        break;
                     }
                     if (hit_ci >= 0) {
                         if (hit_ci > 0) ++out.tree_second_branch_rescues;
@@ -2742,6 +3097,10 @@ public:
         out.prof_l3_submit_ms = prof_l3_submit_ms_;
         out.prof_lm_head_ms = prof_lm_head_ms_;
         for (size_t i = 0; i < 6u; ++i) out.moe_nt_hist[i] = prof_moe_nt_hist_[i];
+        out.dspark_host_pinned_gib = (double) dspark_.host_pinned_bytes() / (1024.0 * 1024.0 * 1024.0);
+        out.dspark_experts_tier = dspark_.experts_in_host() ? "host" : "vram";
+        out.dspark_host_staging = dspark_.host_dma_staging();
+        out.ds4_verify_fp32_r2_active = ds4_verify_fp32_r2_active();
         out.dual_queue_dma = cfg_.enable_dual_queue_dma;
         out.dspark_graph_active = dspark_graph_active();
         out.ds4_graph_active = ds4_graph_active();
@@ -2898,7 +3257,10 @@ public:
             std::vector<int32_t> eval_local;
             std::vector<float> win_logits;
             const uint32_t dyn_gear_cap = (cfg_.dspark_draft_max >= 4u) ? 7u : cfg_.dspark_draft_max;
-            archi_own::ds4_tree::Ds4TreeGearController gear_ctrl(dyn_gear_cap);
+            archi_own::ds4_tree::Ds4TreeGearController::Config gear_cfg{};
+            gear_cfg.max_draft_cap = dyn_gear_cap;
+            gear_cfg.enable_gear1_minitree = cfg_.enable_gear1_minitree;
+            archi_own::ds4_tree::Ds4TreeGearController gear_ctrl(gear_cfg);
             while (out.generated_tokens.size() < decode_steps) {
                 const auto t_round0 = std::chrono::steady_clock::now();
                 const uint32_t rem = decode_steps - (uint32_t) out.generated_tokens.size();
@@ -2925,8 +3287,13 @@ public:
                 tree_res.topology = archi_own::ds4_tree::Ds4TreeTopology::T0_Linear;
                 if (n_draft_req > 0u) {
                     const auto td0 = std::chrono::steady_clock::now();
+                    auto eff_thr = cfg_.dspark_tree_thr;
+                    if (use_dyn_gear && gear_dec.lean_minitree) {
+                        eff_thr.p_branch_min = (std::max)(eff_thr.p_branch_min, 0.22f);
+                        eff_thr.top2_trigger_prob = (std::max)(eff_thr.top2_trigger_prob, 0.24f);
+                    }
                     if (!dspark_.draft_tree(anchor_tok, pos0, n_draft_req, cfg_.dspark_p_min,
-                                            cfg_.dspark_p_min_decay, eff_tree_mode, cfg_.dspark_tree_thr,
+                                            cfg_.dspark_p_min_decay, eff_tree_mode, eff_thr,
                                             tree_res, err)) {
                         SyclDs4Ops::progress().busy.store(false);
                         eviction_guard_->request_end();
@@ -3811,7 +4178,7 @@ private:
         const bool use_dp4a = cfg_.enable_ds4_verify_dp4a && !use_fp32_sg;
         launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, x_stride, y_stride, acc,
                           &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill, cfg_.enable_ds4_xmx,
-                          cfg_.enable_ds4_dense_opt, use_dp4a, use_fp32_sg);
+                          cfg_.enable_ds4_dense_opt, use_dp4a, use_fp32_sg, cfg_.ds4_verify_fp32_r2);
         return true;
     }
 
@@ -4187,7 +4554,7 @@ private:
         const bool use_dp4a = cfg_.enable_ds4_verify_dp4a && !use_fp32_sg;
         launch_ds4_matmul(*q_, dt->ptr, rb, dt->ggml_type, X, Y, T, N, K, x_stride, y_stride, acc,
                           &xmx_scratch_, allow_xmx && cfg_.enable_xmx_prefill, cfg_.enable_ds4_xmx,
-                          cfg_.enable_ds4_dense_opt, use_dp4a, use_fp32_sg);
+                          cfg_.enable_ds4_dense_opt, use_dp4a, use_fp32_sg, cfg_.ds4_verify_fp32_r2);
         return true;
     }
 
@@ -4589,7 +4956,7 @@ private:
                                                            ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
                                                            D, hp_.d_ff, hp_.swiglu_clamp, cfg_.enable_ds4_xmx,
                                                            cfg_.enable_ds4_dense_opt, &xmx_scratch_,
-                                                           cfg_.enable_ds4_verify_dp4a);
+                                                           cfg_.enable_ds4_verify_dp4a, cfg_.ds4_verify_fp32_sg16);
                 }
                 if (!fused_ok) {
                     if (!dense_mm_ptr(sg, ffn_h_norm, dev_exp_gate_, cur_tc, hp_.d_ff, D,
