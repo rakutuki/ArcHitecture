@@ -1,10 +1,10 @@
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: MIT -->
-# ArcHitecture-core — CLI Guide & Command Reference (v1.18.0)
+# ArcHitecture-core — CLI Guide & Command Reference (v1.19.0)
 
 **English** | [日本語](CLI.ja.md)
 
-This document lists all CLI entry points, batch scripts, canonical example configs (`config/*.example.json`), server options, all 5 inference engine flags (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`, `architec-m5.exe`, `architec-mg.exe`), Vision runners, GUI launcher, utility tools, HTTP API endpoints (including OpenAI `role: "developer"`), and environment variables / Kill-Switches in **ArcHitecture-core v1.18.0**.
+This document lists all CLI entry points, batch scripts, canonical example configs (`config/*.example.json`), server options, all 5 inference engine flags (`architec.exe`, `architec-q4.exe`, `architec-ds4.exe`, `architec-m5.exe`, `architec-mg.exe`), Vision runners, GUI launcher, utility tools, HTTP API endpoints (including OpenAI `role: "developer"` and `ArcHitecture-X` inline thinking budget controls), and environment variables / Kill-Switches in **ArcHitecture-core v1.19.0**.
 
 
 ## 1. Root Batch Scripts & Canonical Example Configs (Windows)
@@ -20,7 +20,7 @@ Run from the repository or extracted binary bundle root:
 
 **Canonical example config templates (`config/*.example.json`, repository-relative paths)**:
 - `config/architec.example.json`: Desktop B70 `ArcHitecture-H` / `N` (397B, `--mtp-adaptive-window auto`)
-- `config/architec-x.example.json`: Desktop B70 `ArcHitecture-X` (DeepSeek-V4.1 748B Dual-NVMe, `--dspark-tree-gear-policy dynamic`)
+- `config/architec-x.example.json`: Desktop B70 `ArcHitecture-X` (DeepSeek-V4.1 748B Dual-NVMe, `--dspark-experts-tier auto`, `--dspark-tree-gear-policy dynamic`)
 - `config/architec-m5.example.json`: Desktop B70 `ArcHitecture-M5` (Mistral 5 Nano 95B-A7B, `--m5-gear-policy dynamic`, `--eviction-guard`)
 - `config/architec-mg.example.json`: Desktop B70 `ArcHitecture-MG` (Muse Glimmer 1.5 30B `UD-Q4_K_XL` + ViT-G/14 Vision + DFlash-2 `Q4_K`, `prefill_chunk=1024`)
 - `config/architec-258v-s-24gb.example.json`: 258V 24 GB UMA `ArcHitecture-S` (`Qwen4-35B-A3B UD-IQ4_XS`, **`env: {}` zero manual env vars all-resident**)
@@ -108,7 +108,7 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 
 | Executable | Key Flags | Purpose |
 |---|---|---|
-| `architec-ds4.exe` | `--serve`, `--pack-dir <dir>`, `--mirror-experts <file>`, `--engram-gguf <file>`, `--dspark-gguf <file>`, `--dspark-tree-gear-policy <dynamic\|legacy>`, `--l2-gb <G>`, `--vram-reserve-gb <G>`, `--max-ctx <N>`, `--no-l1-dynamic-promote`, `--control-vector-scaled <gguf:scale>`, `--eviction-guard`, `--selftest` | Standalone 3-tier **`ArcHitecture-X`** (`DeepSeek-V4.1-Flash-1214` 748B, `architec-ds4-1.16.3`) engine (Phase XT-9 Zero-Scratch XMX Prefill, zero-error FP32 `1-SG WG=16` Verify, 4-Gear hysteresis, `5120d` CVec, `EvictionGuard`) |
+| `architec-ds4.exe` | `--serve`, `--pack-dir <dir>`, `--mirror-experts <file>`, `--engram-gguf <file>`, `--dspark-gguf <file>`, `--dspark-experts-tier <auto\|vram\|host>` (default `auto`), `--dspark-host-staging <0\|1>` (default `1`), `--dspark-tree-gear-policy <dynamic\|legacy>`, `--ds4-verify-fp32-r2 <0\|1>` (default `1`), `--gear1-minitree <0\|1>` (default `0`), `--max-think-tokens <N>`, `--max-think-frac <f>`, `--think-start-id <id>`, `--think-end-id <id>`, `--think-close-ids <csv>`, `--l2-gb <G>`, `--vram-reserve-gb <G>`, `--max-ctx <N>`, `--no-l1-dynamic-promote`, `--control-vector-scaled <gguf:scale>`, `--eviction-guard`, `--selftest` | Standalone 3-tier **`ArcHitecture-X`** (`DeepSeek-V4.1-Flash-1214` 748B, `architec-ds4-1.19.0`) engine (Phase XT-10 Zero-VRAM-Steal DSpark Active-Only DMA Staging, Win32 Job Object Full-L2 guard, automatic `STRP v1` discovery `learned → ja-v1 → init`, zero-error FP32 `1-SG WG=16 RPerSg=2` & Fused Gate+Up+SwiGLU, 4-Gear cold-L1 recovery, zero-reprefill Inline Thinking Budget Close [incl. IPC `SET_OPT think_budget=<N>`], `5120d` CVec, `EvictionGuard`) |
 | `architec-ds4-vision.exe` | `--serve`, `--selftest`, `--mmproj <gguf>`, `--model <gguf>`, `--threads <N>` | Pure-CPU `DeepSeek-ViT` multimodal image encoder for `ArcHitecture-X` (`0 B` resident VRAM) |
 | `architec-ds4-quant.exe` | `--help`, `--selftest` | Pure-CPU quantization & pack helper for `ArcHitecture-X` (`0` GPU DLLs) |
 | `architec-m5.exe` | `--serve`, `--model <gguf>`, `--max-context <N>` (`32768`), `--trunk-precision <fp8\|bf16>`, `--vram-min-free-mib <M>` (`1250`), `--prefill-chunk <N>` (`512`), `--m5-gear-policy <dynamic\|legacy>` (default `dynamic`), `--eviction-guard` / `--no-eviction-guard`, `--pack-cache <path>`, `--expert-profile <json>`, `--dump-expert-freq <json>`, `--max-think-frac <f>` (`0.75`), `--no-graph`, `--control-vector-scaled <gguf:scale>`, `--selftest` | Standalone MIT **`ArcHitecture-M5`** (`Mistral 5 Nano Preview` 95B-A7B `MXFP4`, text-only, `architec-m5-1.17.0`) engine (Phase M5-XT Zero-Weight-Scratch FP8 XMX Prefill, `WG=16 R2` Verify, 4-Gear hysteresis, Hybrid `blk.40` MTP-3, `EvictionGuard`) |
@@ -132,6 +132,7 @@ python tools\calibrate_mg_cvec.py --engine bin\architec-mg.exe --model data\mode
 | Script | Key Flags | Purpose |
 |---|---|---|
 | `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs,m5-nano}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}`, `--draft-vocab <path\|off>`, `--loop-adapter`, `--cvec-from <path>`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only` | Resumable model shard downloader, expert packer, `mmproj` converter, UMA `draft_vocab` builder, and `config\architec.json` writer |
+| `tools/calibrate_ds4_ja_profile.py` | `--ds4-exe <exe>`, `--pack-dir <dir>`, `--out-profile <bin>`, `--base-profile <init.bin>`, `--blend-ja-weight <0.65>`, `--blend-k <600>`, `--blend-only <raw.bin>`, `--no-blend`, `--dry-run` | Clean disjoint 24-prompt Japanese + Practical `STRP v1` profile calibrator for `ArcHitecture-X` with RRF hybrid blending against `expert-profile-init.bin` (auto-discovered by `architec-ds4.exe` in order `learned → ja-v1 → init`) |
 | `tools/calibrate_cvec.py` | `--engine <exe>`, `--pack <dir>`, `--tokenizer <dir>`, `--model-family {auto,m5,ds4}`, `--preset {over_refusal,ja_natural,composite,creative_v4,custom}`, `--rank {auto,1..6}`, `--basis-mode`, `--apply-target`, `--pass2-on-policy` / `--no-pass2-on-policy`, `--output <gguf>` | Pure-stdlib single-model self-calibrated Control Vector generator (auto-routes Qwen3.8 `2560d`, Qwen4 `2048d`, DS4 `5120d`, and M5 `3072d` v4) |
 | `tools/calibrate_mg_cvec.py` / `tools/import_mg_cvec_recipe.py` / `tools/inspect_mg_gguf.py` | `--engine <exe>`, `--model <gguf>`, `--out <gguf>`, `--seed-gguf <gguf>` | `ArcHitecture-MG` `6656d` Dual-Mode CVec self-calibration, recipe import, and MG GGUF QAT/quant lineage auditor |
 | `tools/import_m5_cvec_recipe.py` | `--recipe <json>`, `--out <gguf>` | Lightweight public CVec v4 recipe conversion & orthogonal hybrid synthesis for `ArcHitecture-M5` |
@@ -147,7 +148,7 @@ python tools\calibrate_mg_cvec.py --engine bin\architec-mg.exe --model data\mode
 | `GET /metrics` | Engine version, `expert_slots`, `vram_free_mib`, `batch_slots`, `active_slots`, `uptime_s`, `vision`, `runtime_control`, `conversations`, `structured_outputs`, `engine_failure` |
 | `GET /v1/models` / `GET /v1/models/<id>` | OpenAI-compatible model listing & lookup (supports canonical `architec-*` and legacy `xe-strata-*` aliases) |
 | `GET /v1/internal/cvec` / `POST /v1/internal/cvec` | Inspect or dynamically update runtime Control Vector state (`scale`, `scale2`) without restart |
-| `POST /v1/chat/completions` | Chat completions: **OpenAI `role: "developer"`** (mapped cleanly to canonical system instructions across `DS4.1` / `ChatML` / `Qwen` / `M5` / `MG`), `stream: true` (SSE), `tools` (incl. parallel tool calls), `image_url` (`data:` Vision), `response_format` (`json_object` & strict `json_schema`), `top_nsigma`, `reasoning_effort`, `cvec_scale` / `cvec_scale2` |
+| `POST /v1/chat/completions` | Chat completions: **OpenAI `role: "developer"`** (mapped cleanly to canonical system instructions across `DS4.1` / `ChatML` / `Qwen` / `M5` / `MG`), `stream: true` (SSE), `tools` (incl. parallel tool calls), `image_url` (`data:` Vision), `response_format` (`json_object` & strict `json_schema`), `top_nsigma`, `reasoning_effort` (`low`/`minimal` auto-engages native Inline Thinking Budget Close on `ArcHitecture-X`), `thinking_budget` / `reasoning_budget_tokens`, `cvec_scale` / `cvec_scale2` |
 | `POST /v1/tokenize` (alias `/tokenize`) | Tokenize input text and return `{count, tokens}` |
 | `GET /v1/conversations` / `DELETE /v1/conversations/<id>` | List or delete saved conversation snapshots (physical disk paths hidden) |
 

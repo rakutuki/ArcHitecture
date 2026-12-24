@@ -1039,7 +1039,12 @@ def test_package_requires_ds4_quant_pure_cpu_tool():
         "config/architec-258v-mg-iq3xxs.example.json",
     ):
         assert ex_cfg in pr.BUNDLE_FILES
-    for mg_tool in ("tools/calibrate_mg_cvec.py", "tools/import_mg_cvec_recipe.py", "tools/inspect_mg_gguf.py"):
+    for mg_tool in (
+        "tools/calibrate_mg_cvec.py",
+        "tools/import_mg_cvec_recipe.py",
+        "tools/inspect_mg_gguf.py",
+        "tools/calibrate_ds4_ja_profile.py",
+    ):
         assert mg_tool in pr.BUNDLE_FILES
     m5_cfg = pm.make_config(str(Path(__file__).resolve().parent.parent), True, "m5-nano")
     assert m5_cfg["protocol"] == "mistral5"

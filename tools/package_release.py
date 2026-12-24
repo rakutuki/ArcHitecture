@@ -44,6 +44,7 @@ BUNDLE_FILES = (
     "tools/build_pack.py", "tools/prepare_model.py", "tools/make_draft_vocab.py", "tools/audit_zero_deps.py", "tools/package_release.py",
     "tools/calibrate_cvec.py", "tools/import_m5_cvec_recipe.py", "tools/diagnose_pc.py", "tools/profile_m5_experts.py",
     "tools/calibrate_mg_cvec.py", "tools/import_mg_cvec_recipe.py", "tools/inspect_mg_gguf.py",
+    "tools/calibrate_ds4_ja_profile.py",
     "tools/generate_launcher_icon.py",
     "assets/icon_master.svg", "assets/favicon.svg", "assets/m5-expert-profile-factory.json",
     "config/architec.example.json", "config/architec-x.example.json", "config/architec-m5.example.json",

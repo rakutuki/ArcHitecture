@@ -1,10 +1,10 @@
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: MIT -->
-# ArcHitecture-core — CLI 説明書・コマンドリスト（v1.18.0）
+# ArcHitecture-core — CLI 説明書・コマンドリスト（v1.19.0）
 
 [English](CLI.md) | **日本語**
 
-本ドキュメントは **ArcHitecture-core v1.18.0** の全 CLI エントリポイント、バッチスクリプト、規範サンプル設定（`config/*.example.json`）、API サーバー引数、全 5 推論エンジンオプション（`architec.exe`・`architec-q4.exe`・`architec-ds4.exe`・`architec-m5.exe`・`architec-mg.exe`）、Vision ランナー、GUI ランチャー、補助ツール、HTTP API エンドポイント（OpenAI `role: "developer"` 対応含む）、および環境変数／Kill-Switch の一覧です。
+本ドキュメントは **ArcHitecture-core v1.19.0** の全 CLI エントリポイント、バッチスクリプト、規範サンプル設定（`config/*.example.json`）、API サーバー引数、全 5 推論エンジンオプション（`architec.exe`・`architec-q4.exe`・`architec-ds4.exe`・`architec-m5.exe`・`architec-mg.exe`）、Vision ランナー、GUI ランチャー、補助ツール、HTTP API エンドポイント（OpenAI `role: "developer"` および `ArcHitecture-X` インライン思考予算制御含む）、および環境変数／Kill-Switch の一覧です。
 
 
 ## 1. ルート・バッチスクリプト ＆ 規範サンプル設定（Windows）
@@ -20,7 +20,7 @@
 
 **規範サンプル設定テンプレート（`config/*.example.json`、相対パス統一）**:
 - `config/architec.example.json`: Desktop B70 `ArcHitecture-H` / `N`（397B, `--mtp-adaptive-window auto`）
-- `config/architec-x.example.json`: Desktop B70 `ArcHitecture-X`（DeepSeek-V4.1 748B Dual-NVMe, `--dspark-tree-gear-policy dynamic`）
+- `config/architec-x.example.json`: Desktop B70 `ArcHitecture-X`（DeepSeek-V4.1 748B Dual-NVMe, `--dspark-experts-tier auto`, `--dspark-tree-gear-policy dynamic`）
 - `config/architec-m5.example.json`: Desktop B70 `ArcHitecture-M5`（Mistral 5 Nano 95B-A7B, `--m5-gear-policy dynamic`, `--eviction-guard`）
 - `config/architec-mg.example.json`: Desktop B70 `ArcHitecture-MG`（Muse Glimmer 1.5 30B `UD-Q4_K_XL` + ViT-G/14 Vision + DFlash-2 `Q4_K`, `prefill_chunk=1024`）
 - `config/architec-258v-s-24gb.example.json`: 258V 24 GB UMA `ArcHitecture-S`（`Qwen4-35B-A3B UD-IQ4_XS`, **`env: {}` 手動環境変数ゼロ全常駐**）
@@ -108,7 +108,7 @@ python own\serve\server.py --engine architec --config config\architec.json --por
 
 | 実行ファイル | 主なフラグ | 用途 |
 |---|---|---|
-| `architec-ds4.exe` | `--serve`, `--pack-dir <dir>`, `--mirror-experts <file>`, `--engram-gguf <file>`, `--dspark-gguf <file>`, `--dspark-tree-gear-policy <dynamic\|legacy>`, `--l2-gb <G>`, `--vram-reserve-gb <G>`, `--max-ctx <N>`, `--no-l1-dynamic-promote`, `--control-vector-scaled <gguf:scale>`, `--eviction-guard`, `--selftest` | 独立 3 階層 **`ArcHitecture-X`**（`DeepSeek-V4.1-Flash-1214` 748B、`architec-ds4-1.16.3`）推論エンジン（Phase XT-9 Zero-Scratch XMX Prefill・ゼロ誤差 FP32 `1-SG WG=16` Verify・4-Gear ヒステリシス・`5120d` CVec・`EvictionGuard`） |
+| `architec-ds4.exe` | `--serve`, `--pack-dir <dir>`, `--mirror-experts <file>`, `--engram-gguf <file>`, `--dspark-gguf <file>`, `--dspark-experts-tier <auto\|vram\|host>`（既定 `auto`）, `--dspark-host-staging <0\|1>`（既定 `1`）, `--dspark-tree-gear-policy <dynamic\|legacy>`, `--ds4-verify-fp32-r2 <0\|1>`（既定 `1`）, `--gear1-minitree <0\|1>`（既定 `0`）, `--max-think-tokens <N>`, `--max-think-frac <f>`, `--think-start-id <id>`, `--think-end-id <id>`, `--think-close-ids <csv>`, `--l2-gb <G>`, `--vram-reserve-gb <G>`, `--max-ctx <N>`, `--no-l1-dynamic-promote`, `--control-vector-scaled <gguf:scale>`, `--eviction-guard`, `--selftest` | 独立 3 階層 **`ArcHitecture-X`**（`DeepSeek-V4.1-Flash-1214` 748B、`architec-ds4-1.19.0`）推論エンジン（Phase XT-10 Zero-VRAM-Steal DSpark Active-Only DMA Staging・Win32 Job Object Full-L2 ガード・`STRP v1` 自動探索 `learned → ja-v1 → init`・ゼロ誤差 FP32 `1-SG WG=16 RPerSg=2` ＆ Fused Gate+Up+SwiGLU・4-Gear コールド回復・再 Prefill ゼロ Inline Thinking Budget Close［IPC `SET_OPT think_budget=<N>` 対応］・`5120d` CVec・`EvictionGuard`） |
 | `architec-ds4-vision.exe` | `--serve`, `--selftest`, `--mmproj <gguf>`, `--model <gguf>`, `--threads <N>` | `ArcHitecture-X` 専用純 CPU `DeepSeek-ViT` マルチモーダル画像エンコーダ（常駐 VRAM `0 B`） |
 | `architec-ds4-quant.exe` | `--help`, `--selftest` | `ArcHitecture-X` 専用純 CPU 量子化・変換補助ツール（GPU DLL `0`） |
 | `architec-m5.exe` | `--serve`, `--model <gguf>`, `--max-context <N>`（`32768`）, `--trunk-precision <fp8\|bf16>`, `--vram-min-free-mib <M>`（`1250`）, `--prefill-chunk <N>`（`512`）, `--m5-gear-policy <dynamic\|legacy>`（既定 `dynamic`）, `--eviction-guard` / `--no-eviction-guard`, `--pack-cache <path>`, `--expert-profile <json>`, `--dump-expert-freq <json>`, `--max-think-frac <f>`（`0.75`）, `--no-graph`, `--control-vector-scaled <gguf:scale>`, `--selftest` | 独立 MIT **`ArcHitecture-M5`**（`Mistral 5 Nano Preview` 95B-A7B `MXFP4`・テキスト専用、`architec-m5-1.17.0`）推論エンジン（Phase M5-XT ゼロ重みスクラッチ FP8 XMX Prefill・`WG=16 R2` Verify・4-Gear ヒステリシス・Hybrid `blk.40` MTP-3・`EvictionGuard`） |
@@ -132,6 +132,7 @@ python tools\calibrate_mg_cvec.py --engine bin\architec-mg.exe --model data\mode
 | スクリプト | 主なフラグ | 用途 |
 |---|---|---|
 | `tools/prepare_model.py` | `--model {auto,ud-iq4-xs,iq3-s,gyro-m,qwen4-35b-a3b,qwen4-35b-a3b-iq4-xs,m5-nano}`, `--list-models`, `--list-gpu-presets`, `--gpu-preset {b570-10gb,b580-12gb,pro-b50-16gb,pro-b60-24gb,pro-b65-32gb,pro-b70-32gb,arc-140v-uma-32gb}`, `--draft-vocab <path\|off>`, `--loop-adapter`, `--cvec-from <path>`, `--vram-budget-mib <N>`, `--write-config-only`, `--skip-download`, `--no-vision`, `--check-only` | モデルシャード取得・エキスパートパック変換・`mmproj` 変換・UMA `draft_vocab` 自動生成・`config\architec.json` 生成 |
+| `tools/calibrate_ds4_ja_profile.py` | `--ds4-exe <exe>`, `--pack-dir <dir>`, `--out-profile <bin>`, `--base-profile <init.bin>`, `--blend-ja-weight <0.65>`, `--blend-k <600>`, `--blend-only <raw.bin>`, `--no-blend`, `--dry-run` | `ArcHitecture-X` 向けクリーン 24 課題日本語＋実務 `STRP v1` プロファイル較正＆`expert-profile-init.bin` RRF ハイブリッド合成（`architec-ds4.exe` は `learned → ja-v1 → init` 順で自動検出） |
 | `tools/calibrate_cvec.py` | `--engine <exe>`, `--pack <dir>`, `--tokenizer <dir>`, `--model-family {auto,m5,ds4}`, `--preset {over_refusal,ja_natural,composite,creative_v4,custom}`, `--rank {auto,1..6}`, `--basis-mode`, `--apply-target`, `--pass2-on-policy` / `--no-pass2-on-policy`, `--output <gguf>` | 純標準ライブラリ単一モデル自己校正 Control Vector 生成（Qwen3.8 `2560d` / Qwen4 `2048d` / DS4 `5120d` / M5 `3072d` v4 自動ルーティング） |
 | `tools/calibrate_mg_cvec.py` / `tools/import_mg_cvec_recipe.py` / `tools/inspect_mg_gguf.py` | `--engine <exe>`, `--model <gguf>`, `--out <gguf>`, `--seed-gguf <gguf>` | `ArcHitecture-MG` 専用 `6656d` Dual-Mode CVec 自己校正・軽量レシピ取込・MG GGUF QAT/量子化系統検査 |
 | `tools/import_m5_cvec_recipe.py` | `--recipe <json>`, `--out <gguf>` | `ArcHitecture-M5` 向け公開軽量 CVec v4 レシピ変換＆直交ハイブリッド合成 |
@@ -147,7 +148,7 @@ python tools\calibrate_mg_cvec.py --engine bin\architec-mg.exe --model data\mode
 | `GET /metrics` | エンジンバージョン・`expert_slots`・`vram_free_mib`・`batch_slots`・`active_slots`・`uptime_s`・`vision`・`runtime_control`・`conversations`・`structured_outputs`・`engine_failure` |
 | `GET /v1/models` / `GET /v1/models/<id>` | OpenAI 互換モデル一覧・個別参照（正規 `architec-*` および旧 `xe-strata-*` エイリアス両対応） |
 | `GET /v1/internal/cvec` / `POST /v1/internal/cvec` | Control Vector 状態取得および再起動なしでの実行時スケール（`scale`, `scale2`）動的更新 |
-| `POST /v1/chat/completions` | チャット推論：**OpenAI `role: "developer"`**（`DS4.1` / `ChatML` / `Qwen` / `M5` / `MG` 全系統で正規システム命令へ安全マッピング）・`stream: true`（SSE）・`tools`（並列 Tool Calling 含む）・`image_url`（`data:` Vision）・`response_format`（`json_object` / 厳格 `json_schema`）・`top_nsigma`・`reasoning_effort`・`cvec_scale` / `cvec_scale2` |
+| `POST /v1/chat/completions` | チャット推論：**OpenAI `role: "developer"`**（`DS4.1` / `ChatML` / `Qwen` / `M5` / `MG` 全系統で正規システム命令へ安全マッピング）・`stream: true`（SSE）・`tools`（並列 Tool Calling 含む）・`image_url`（`data:` Vision）・`response_format`（`json_object` / 厳格 `json_schema`）・`top_nsigma`・`reasoning_effort`（`ArcHitecture-X` では `low`/`minimal` 指定時にネイティブ Inline Thinking Budget Close を自動起動）・`thinking_budget` / `reasoning_budget_tokens`・`cvec_scale` / `cvec_scale2` |
 | `POST /v1/tokenize`（別名 `/tokenize`） | テキストのトークン数およびトークン ID 列を返却 |
 | `GET /v1/conversations` / `DELETE /v1/conversations/<id>` | 保存済み会話スナップショット一覧取得（物理パス非露出）・指定 ID 削除 |
 
