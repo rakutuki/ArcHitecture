@@ -157,12 +157,14 @@ public:
 
     /// Parse index.txt (v4), native_experts.txt (v6), and optional expert-profile-init.bin (STRP v1).
     static bool parse_pack_metadata(const std::string& pack_dir, Ds4PackMetadata& out, std::string& err,
-                                    const std::string& profile_override_path = "") {
+                                    const std::string& profile_override_path = "",
+                                    const std::string& dense_index_override_path = "") {
         out = Ds4PackMetadata{};
         const std::filesystem::path dir(pack_dir);
 
-        // 1. Parse index.txt v4 (optional only if missing? No, spec requires index.txt v4 in pack/)
-        const std::filesystem::path idx_path = dir / "index.txt";
+        // 1. Parse index.txt v4 (honoring optional Phase XT-11C --dense-index override)
+        const std::filesystem::path idx_path =
+            dense_index_override_path.empty() ? (dir / "index.txt") : std::filesystem::path(dense_index_override_path);
         {
             std::ifstream f(idx_path);
             if (!f) {

@@ -2173,6 +2173,199 @@ int run_sycl_selftest() {
                 std::fprintf(stderr, "[ds4-selftest] [PASS] Test 23b: Phase XT-9B Zero-W-SLM dp4a Verify (Q6_K/Q5_K/Q8_0 x M=2..8 x N=512/4096 + FusedGU + Grouped + FP32 SG16, min_cos=%.7f fused_min_cos=%.7f)\n",
                              min_cos, min_cos_fg);
             }
+
+            // Test 24: Phase XT-11C Full Q4_K (ggml_type == 12) SYCL kernel suite vs exact CPU reference
+            {
+                constexpr int32_t kQ4K = 12;
+                constexpr uint32_t N = 2048u, K = 1024u;
+                const size_t rb = own::cpu::traits::row_size(kQ4K, (int64_t) K);
+                const size_t nsb = K / 256u;
+                std::vector<uint8_t> h_wg((size_t) N * rb), h_wu((size_t) N * rb);
+                uint32_t rng = 0x514B11Cu;
+                auto next_u32 = [&]() -> uint32_t {
+                    rng = rng * 1664525u + 1013904223u;
+                    return rng;
+                };
+                auto fill_q4k = [&](std::vector<uint8_t>& buf) {
+                    for (uint32_t r = 0u; r < N; ++r) {
+                        auto* blks = reinterpret_cast<own::iq_ggml::block_q4_K*>(buf.data() + (size_t) r * rb);
+                        for (size_t b = 0; b < nsb; ++b) {
+                            const float d = 0.002f + 0.006f * (float) (next_u32() & 255u) / 255.0f;
+                            const float dmin = 0.001f + 0.004f * (float) (next_u32() & 255u) / 255.0f;
+                            blks[b].dm = sycl::half2(sycl::half(d), sycl::half(dmin));
+                            for (int i = 0; i < 12; ++i) blks[b].scales[i] = (uint8_t) (next_u32() & 0x3Fu);
+                            for (int i = 0; i < 128; ++i) blks[b].qs[i] = (uint8_t) (next_u32() & 0xFFu);
+                        }
+                    }
+                };
+                fill_q4k(h_wg);
+                fill_q4k(h_wu);
+
+                // Dequantize CPU reference matrices
+                std::vector<float> wf_g((size_t) N * K), wf_u((size_t) N * K);
+                for (uint32_t r = 0u; r < N; ++r) {
+                    own::cpu::traits::to_float(kQ4K, h_wg.data() + (size_t) r * rb, wf_g.data() + (size_t) r * K, (int64_t) K);
+                    own::cpu::traits::to_float(kQ4K, h_wu.data() + (size_t) r * rb, wf_u.data() + (size_t) r * K, (int64_t) K);
+                }
+
+                uint8_t* d_wg = sycl::malloc_device<uint8_t>(h_wg.size(), q);
+                uint8_t* d_wu = sycl::malloc_device<uint8_t>(h_wu.size(), q);
+                q.memcpy(d_wg, h_wg.data(), h_wg.size());
+                q.memcpy(d_wu, h_wu.data(), h_wu.size()).wait();
+
+                auto check_vec = [&](const char* tag, const std::vector<float>& got, const std::vector<float>& ref,
+                                     double max_rel, double min_cos_req) -> bool {
+                    double dot = 0.0, na = 0.0, nb = 0.0, nd = 0.0;
+                    for (size_t i = 0; i < ref.size(); ++i) {
+                        const double a = (double) got[i], b = (double) ref[i];
+                        dot += a * b; na += a * a; nb += b * b;
+                        nd += (a - b) * (a - b);
+                    }
+                    const double rel = std::sqrt(nd) / (std::sqrt(nb) + 1e-12);
+                    const double cos_v = dot / (std::sqrt(na * nb) + 1e-12);
+                    if (!(rel <= max_rel) || !(cos_v >= min_cos_req)) {
+                        std::fprintf(stderr, "FAIL: Test 24 Q4_K %s rel=%.3e (max %.3e) cos=%.7f (min %.7f)\n",
+                                     tag, rel, max_rel, cos_v, min_cos_req);
+                        return false;
+                    }
+                    return true;
+                };
+
+                // 24a: M=1 Decode, M=4/8 FP32 SG16 R1 & R2, M=4 SLM-X Multi-Row, M=1/4/8 Fused Gate+Up+SwiGLU
+                for (uint32_t M : {1u, 4u, 8u}) {
+                    std::vector<float> hx((size_t) M * K);
+                    for (float& v : hx) v = ((float) (next_u32() & 1023u) / 512.0f - 1.0f) * 0.4f;
+                    std::vector<float> yref((size_t) M * N, 0.0f), yref_fg((size_t) M * N, 0.0f);
+                    for (uint32_t m = 0u; m < M; ++m) {
+                        for (uint32_t r = 0u; r < N; ++r) {
+                            double sg_v = 0.0, su_v = 0.0;
+                            const float* xp = hx.data() + (size_t) m * K;
+                            const float* gp = wf_g.data() + (size_t) r * K;
+                            const float* up = wf_u.data() + (size_t) r * K;
+                            for (uint32_t k = 0u; k < K; ++k) {
+                                sg_v += (double) xp[k] * (double) gp[k];
+                                su_v += (double) xp[k] * (double) up[k];
+                            }
+                            yref[(size_t) m * N + r] = (float) sg_v;
+                            float gv = (float) sg_v, uv = (float) su_v;
+                            if (gv > 10.0f) gv = 10.0f;
+                            if (uv > 10.0f) uv = 10.0f;
+                            if (uv < -10.0f) uv = -10.0f;
+                            yref_fg[(size_t) m * N + r] = (gv / (1.0f + std::exp(-gv))) * uv;
+                        }
+                    }
+
+                    float* d_x = sycl::malloc_device<float>(hx.size(), q);
+                    float* d_y = sycl::malloc_device<float>(yref.size(), q);
+                    q.memcpy(d_x, hx.data(), hx.size() * sizeof(float)).wait();
+                    std::vector<float> ygot(yref.size());
+
+                    if (M == 1u) {
+                        archi_own::ds4_sycl::launch_ds4_matmul(q, d_wg, rb, kQ4K, d_x, d_y, M, N, K, K, N, false, nullptr, false, false, true, false, false, false);
+                        q.memcpy(ygot.data(), d_y, ygot.size() * sizeof(float)).wait();
+                        if (!check_vec("M=1_SplitK", ygot, yref, 1e-4, 0.999999)) return 1;
+
+                        const bool fok = archi_own::ds4_sycl::launch_fused_gate_up_swiglu(
+                            q, d_wg, d_wu, rb, kQ4K, d_x, d_y, M, N, K, K, N, 10.0f, false, true, nullptr, false, false);
+                        q.memcpy(ygot.data(), d_y, ygot.size() * sizeof(float)).wait();
+                        if (!fok || !check_vec("M=1_FusedGU", ygot, yref_fg, 1e-4, 0.999999)) return 1;
+                    } else {
+                        // SLM-X Multi-Row (M=4 only, since launch_quant_gemv_n takes <= 6 chunks)
+                        if (M == 4u) {
+                            archi_own::ds4_sycl::launch_ds4_matmul(q, d_wg, rb, kQ4K, d_x, d_y, M, N, K, K, N, false, nullptr, false, false, true, false, false, false);
+                            q.memcpy(ygot.data(), d_y, ygot.size() * sizeof(float)).wait();
+                            if (!check_vec("M=4_SlmX_MultiRow", ygot, yref, 1e-4, 0.999999)) return 1;
+                        }
+                        // FP32 SG16 RPerSg=1
+                        archi_own::ds4_sycl::launch_ds4_matmul(q, d_wg, rb, kQ4K, d_x, d_y, M, N, K, K, N, false, nullptr, false, false, false, false, true, false);
+                        q.memcpy(ygot.data(), d_y, ygot.size() * sizeof(float)).wait();
+                        if (!check_vec(M == 4u ? "M=4_FP32_R1" : "M=8_FP32_R1", ygot, yref, 1e-4, 0.999999)) return 1;
+
+                        // FP32 SG16 RPerSg=2
+                        archi_own::ds4_sycl::launch_ds4_matmul(q, d_wg, rb, kQ4K, d_x, d_y, M, N, K, K, N, false, nullptr, false, false, false, false, true, true);
+                        q.memcpy(ygot.data(), d_y, ygot.size() * sizeof(float)).wait();
+                        if (!check_vec(M == 4u ? "M=4_FP32_R2" : "M=8_FP32_R2", ygot, yref, 1e-4, 0.999999)) return 1;
+
+                        // FP32 SG16 Fused Gate+Up+SwiGLU
+                        const bool fok = archi_own::ds4_sycl::launch_fused_gate_up_swiglu(
+                            q, d_wg, d_wu, rb, kQ4K, d_x, d_y, M, N, K, K, N, 10.0f, false, true, nullptr, false, true);
+                        q.memcpy(ygot.data(), d_y, ygot.size() * sizeof(float)).wait();
+                        if (!fok || !check_vec(M == 4u ? "M=4_FP32_FusedGU" : "M=8_FP32_FusedGU", ygot, yref_fg, 1e-4, 0.999999)) return 1;
+                    }
+                    sycl::free(d_x, q);
+                    sycl::free(d_y, q);
+                }
+
+                // 24b: Grouped Q4_K GEMV (G=4, N_g=128, K_g=256, M=1,4,8)
+                {
+                    constexpr uint32_t G = 4u, Ng = 128u, Kg = 256u;
+                    const size_t grb = own::cpu::traits::row_size(kQ4K, (int64_t) Kg);
+                    std::vector<float> wfg((size_t) G * Ng * Kg);
+                    for (uint32_t gr = 0u; gr < G * Ng; ++gr) {
+                        own::cpu::traits::to_float(kQ4K, h_wg.data() + (size_t) gr * grb, wfg.data() + (size_t) gr * Kg, (int64_t) Kg);
+                    }
+                    for (uint32_t M : {1u, 4u, 8u}) {
+                        std::vector<float> hx((size_t) M * G * Kg);
+                        for (float& v : hx) v = ((float) (next_u32() & 1023u) / 512.0f - 1.0f) * 0.4f;
+                        std::vector<float> yref((size_t) M * G * Ng, 0.0f), ygot((size_t) M * G * Ng, 0.0f);
+                        for (uint32_t m = 0u; m < M; ++m) {
+                            for (uint32_t g = 0u; g < G; ++g) {
+                                for (uint32_t r = 0u; r < Ng; ++r) {
+                                    double s = 0.0;
+                                    const float* xp = hx.data() + (size_t) m * G * Kg + (size_t) g * Kg;
+                                    const float* wp = wfg.data() + ((size_t) g * Ng + r) * Kg;
+                                    for (uint32_t k = 0u; k < Kg; ++k) s += (double) xp[k] * (double) wp[k];
+                                    yref[(size_t) m * G * Ng + (size_t) g * Ng + r] = (float) s;
+                                }
+                            }
+                        }
+                        float* d_x = sycl::malloc_device<float>(hx.size(), q);
+                        float* d_y = sycl::malloc_device<float>(yref.size(), q);
+                        q.memcpy(d_x, hx.data(), hx.size() * sizeof(float)).wait();
+                        const bool gok = archi_own::ds4_sycl::launch_grouped_ds4_gemv(
+                            q, d_wg, grb, kQ4K, d_x, d_y, M, G, Ng, Kg, G * Kg, G * Ng, false, true, nullptr, false);
+                        q.memcpy(ygot.data(), d_y, ygot.size() * sizeof(float)).wait();
+                        sycl::free(d_x, q);
+                        sycl::free(d_y, q);
+                        if (!gok || !check_vec("Grouped_Q4K", ygot, yref, 1e-4, 0.999999)) return 1;
+                    }
+                }
+
+                // 24c: M=32 On-the-Fly XMX Prefill (Ds4OnTheFlyPrefill128XmxKernel<12>)
+                {
+                    constexpr uint32_t Mp = 32u;
+                    archi_own::ds4_sycl::Ds4XmxScratch xsc;
+                    if (!xsc.alloc(q, 64u, K)) {
+                        std::fprintf(stderr, "FAIL: Test 24c XMX scratch alloc failed\n");
+                        return 1;
+                    }
+                    std::vector<float> hx((size_t) Mp * K);
+                    for (float& v : hx) v = ((float) (next_u32() & 1023u) / 512.0f - 1.0f) * 0.4f;
+                    std::vector<float> yref((size_t) Mp * N, 0.0f), ygot((size_t) Mp * N, 0.0f);
+                    for (uint32_t m = 0u; m < Mp; ++m) {
+                        for (uint32_t r = 0u; r < N; ++r) {
+                            double s = 0.0;
+                            const float* xp = hx.data() + (size_t) m * K;
+                            const float* wp = wf_g.data() + (size_t) r * K;
+                            for (uint32_t k = 0u; k < K; ++k) s += (double) xp[k] * (double) wp[k];
+                            yref[(size_t) m * N + r] = (float) s;
+                        }
+                    }
+                    float* d_x = sycl::malloc_device<float>(hx.size(), q);
+                    float* d_y = sycl::malloc_device<float>(yref.size(), q);
+                    q.memcpy(d_x, hx.data(), hx.size() * sizeof(float)).wait();
+                    archi_own::ds4_sycl::launch_ds4_matmul(q, d_wg, rb, kQ4K, d_x, d_y, Mp, N, K, K, N, false, &xsc, true, false, false, false, false, false);
+                    q.memcpy(ygot.data(), d_y, ygot.size() * sizeof(float)).wait();
+                    sycl::free(d_x, q);
+                    sycl::free(d_y, q);
+                    xsc.free(q);
+                    if (!check_vec("M=32_XMX_Prefill", ygot, yref, 5e-3, 0.9999)) return 1;
+                }
+
+                sycl::free(d_wg, q);
+                sycl::free(d_wu, q);
+                std::fprintf(stderr, "[ds4-selftest] [PASS] Test 24: Phase XT-11C Full Q4_K (type 12) Suite (M=1 SplitK + M=4 SLM-X + M=4/8 FP32 SG16 R1/R2 + FusedGU + Grouped M=1/4/8 + M=32 XMX Prefill vs CPU ref)\n");
+            }
         }
 
         std::fprintf(stderr, "[ds4-selftest] ALL SYCL KERNEL SELF-TESTS PASSED\n");
@@ -2385,7 +2578,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
     info.cvec_loaded = eng.has_cvec() ? 1 : 0;
     info.experts_ram = "ro_map";
     info.igc_workaround = "none";
-    info.engine = "architec-ds4-1.19.0";
+    info.engine = "architec-ds4-1.20.0";
     std::fputs(format_info(info).c_str(), stdout);
     std::fputs(format_ready((int64_t) ecfg.max_ctx).c_str(), stdout);
     std::fflush(stdout);
@@ -2467,6 +2660,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             uint32_t pmax_rnd = ecfg.l1_max_promotes_per_round;
             uint32_t pmax_lay = ecfg.l1_max_promotes_per_layer;
             uint32_t pcooldown = ecfg.l1_promote_cooldown_rounds;
+            bool dt_auto = ecfg.dspark_draft_temp_scale_auto;
             float dt_scale = ecfg.dspark_draft_temp_scale;
             uint32_t eused = ecfg.expert_used_override;
             float cmass = ecfg.expert_cum_mass;
@@ -2511,7 +2705,9 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                 else if (k == "max_promotes_round") pmax_rnd = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
                 else if (k == "max_promotes_layer") pmax_lay = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
                 else if (k == "promote_cooldown") pcooldown = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
-                else if (k == "draft_temp_scale") dt_scale = (float) std::atof(v.c_str());
+                else if (k == "draft_temp_scale") {
+                    archi_own::ds4_tree::parse_dspark_draft_temp_scale(v, dt_auto, dt_scale);
+                }
                 else if (k == "expert_used") eused = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
                 else if (k == "cum_mass") cmass = (float) std::atof(v.c_str());
                 else if (k == "adapt_start") astart = (uint32_t) (std::max)(0, std::atoi(v.c_str()));
@@ -2547,6 +2743,7 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
             }
             eng.set_runtime_turbo_options(dyn_l1, phits, pl3, eused, cmass, astart, emin,
                                           pmargin, pmax_rnd, pcooldown, dt_scale, pmax_lay);
+            eng.set_dspark_draft_temp_scale(dt_auto, dt_scale);
             eng.set_dspark_tree_mode(tmode);
             eng.set_dspark_tree_gear_policy(tgear);
             eng.set_dspark_tree_thresholds(tthr);
@@ -2557,8 +2754,9 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                                  set_tclose ? &tclose_ids : nullptr);
             eng.set_cpu_single_ccd(single_ccd);
             if (set_l2_split) eng.set_l2_gpu_split_ratio(l2_split);
-            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s tree_gear=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ds4_xmx=%d dspark_xmx=%d moe_opt=%d dense_opt=%d vdp4a=%d lmfp32=%d vfp32=%d vfp32_r2=%d g1mini=%d tb=%d tb_frac=%.2f pstages=%d ccd1=%d nt=%d l2split=%.2f scratch_mib=%.2f\n",
-                        dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pmax_lay, pcooldown, dt_scale,
+            std::printf("OK set_opt dyn_l1=%d hits=%u l3=%d margin=%u max_rnd=%u max_lay=%u cd=%u dt_auto=%d dt_scale=%.3f used=%u cm=%.3f start=%u min=%u tree_mode=%s tree_gear=%s dspark_g=%d ds4_g=%d db=%d gcnt=%u ds4_xmx=%d dspark_xmx=%d moe_opt=%d dense_opt=%d vdp4a=%d lmfp32=%d vfp32=%d vfp32_r2=%d g1mini=%d tb=%d tb_frac=%.2f pstages=%d ccd1=%d nt=%d l2split=%.2f scratch_mib=%.2f\n",
+                        dyn_l1 ? 1 : 0, phits, pl3 ? 1 : 0, pmargin, pmax_rnd, pmax_lay, pcooldown,
+                        dt_auto ? 1 : 0, dt_scale,
                         eused, cmass, astart, emin, archi_own::ds4_tree::tree_mode_name(tmode),
                         archi_own::ds4_tree::tree_gear_policy_name(tgear),
                         eng.dspark_graph_active() ? 1 : 0, eng.ds4_graph_active() ? 1 : 0,
@@ -2634,7 +2832,11 @@ int run_ds4_serve_loop(archi_ds4::Ds4Engine& eng, bool use_dspark, int32_t image
                     br.dspark_draft_max = br.dspark_enabled ? ecfg.dspark_draft_max : 0u;
                     br.dspark_p_min = br.dspark_enabled ? ecfg.dspark_p_min : 0.0f;
                     br.dspark_p_min_decay = br.dspark_enabled ? ecfg.dspark_p_min_decay : 1.0f;
-                    br.dspark_draft_temp_scale = br.dspark_enabled ? ecfg.dspark_draft_temp_scale : 1.0f;
+                    br.dspark_draft_temp_scale =
+                        br.dspark_enabled
+                            ? archi_own::ds4_tree::resolve_dspark_draft_temp_scale(
+                                  b_temp, ecfg.dspark_draft_temp_scale_auto, ecfg.dspark_draft_temp_scale)
+                            : 1.0f;
                     br.dspark_tree_mode = archi_own::ds4_tree::tree_mode_name(ecfg.dspark_tree_mode);
                     br.tree_t0_rounds = sres.tree_t0_rounds;
                     br.tree_t1_rounds = sres.tree_t1_rounds;
@@ -2959,13 +3161,23 @@ int main(int argc, char** argv) {
             (void) need(a.c_str());  // accepted for tools/calibrate_cvec.py CLI compatibility
         }
         else if (a == "--expert-profile") cfg.expert_profile_path = need("--expert-profile");
+        else if (a == "--dense-bin") cfg.dense_bin_path = need("--dense-bin");
+        else if (a == "--dense-index") cfg.dense_index_path = need("--dense-index");
+        else if (a == "--dump-dspark-calib") cfg.dump_dspark_calib_path = need("--dump-dspark-calib");
         else if (a == "--expert-profile-save") expert_profile_save = need("--expert-profile-save");
         else if (a == "--dump-router-stats") dump_router_stats_path = need("--dump-router-stats");
         else if (a == "--dspark-gguf" || a == "--dspark" || a == "--dspark-model") cfg.dspark_gguf_path = need(a.c_str());
         else if (a == "--dspark-draft-max") cfg.dspark_draft_max = (uint32_t) std::atoi(need("--dspark-draft-max").c_str());
         else if (a == "--dspark-p-min") cfg.dspark_p_min = (float) std::atof(need("--dspark-p-min").c_str());
         else if (a == "--dspark-p-min-decay") cfg.dspark_p_min_decay = (float) std::atof(need("--dspark-p-min-decay").c_str());
-        else if (a == "--dspark-draft-temp-scale") cfg.dspark_draft_temp_scale = (float) std::atof(need("--dspark-draft-temp-scale").c_str());
+        else if (a == "--dspark-draft-temp-scale") {
+            const std::string v = need("--dspark-draft-temp-scale");
+            if (!archi_own::ds4_tree::parse_dspark_draft_temp_scale(
+                    v, cfg.dspark_draft_temp_scale_auto, cfg.dspark_draft_temp_scale)) {
+                std::fprintf(stderr, "Invalid --dspark-draft-temp-scale '%s' (expected auto or positive float)\n", v.c_str());
+                return 2;
+            }
+        }
         else if (a == "--dspark-tree-mode") cfg.dspark_tree_mode = archi_own::ds4_tree::parse_tree_mode(need("--dspark-tree-mode"));
         else if (a == "--dspark-tree-gear-policy") cfg.dspark_tree_gear_policy = archi_own::ds4_tree::parse_tree_gear_policy(need("--dspark-tree-gear-policy"));
         else if (a == "--dspark-tree-conf-hi") cfg.dspark_tree_thr.conf_linear_hi = (float) std::atof(need("--dspark-tree-conf-hi").c_str());
@@ -3062,7 +3274,7 @@ int main(int argc, char** argv) {
         else if (a == "--suite-out-dir") suite_out_dir = need("--suite-out-dir");
         else if (a == "--out-json") out_json = need("--out-json");
         else if (a == "--version") {
-            std::printf("architec-ds4-1.19.0 (ArcHitecture-X 3-Tier Serve+VL+DSpark+ZVS+HybridTree+FastLoad+CVec5120d+XT10)\n");
+            std::printf("architec-ds4-1.20.0 (ArcHitecture-X 3-Tier Serve+VL+DSpark+ZVS+HybridTree+FastLoad+CVec5120d+XT11)\n");
             return 0;
         } else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
@@ -3531,7 +3743,11 @@ int main(int argc, char** argv) {
                 br.dspark_draft_max = br.dspark_enabled ? cfg.dspark_draft_max : 0u;
                 br.dspark_p_min = br.dspark_enabled ? cfg.dspark_p_min : 0.0f;
                 br.dspark_p_min_decay = br.dspark_enabled ? cfg.dspark_p_min_decay : 1.0f;
-                br.dspark_draft_temp_scale = br.dspark_enabled ? cfg.dspark_draft_temp_scale : 1.0f;
+                br.dspark_draft_temp_scale =
+                    br.dspark_enabled
+                        ? archi_own::ds4_tree::resolve_dspark_draft_temp_scale(
+                              bench_temp, cfg.dspark_draft_temp_scale_auto, cfg.dspark_draft_temp_scale)
+                        : 1.0f;
                 br.dspark_tree_mode = archi_own::ds4_tree::tree_mode_name(cfg.dspark_tree_mode);
                 br.tree_t0_rounds = sres.tree_t0_rounds;
                 br.tree_t1_rounds = sres.tree_t1_rounds;

@@ -806,4 +806,35 @@ inline uint64_t select_single_ccd_physical_mask(uint64_t ccd0_mask,
     return out_mask;
 }
 
+/// Phase XT-11A: Pure C++20 helper for lossless T>0 DSpark Draft Proposal Temperature Sharpening.
+/// When `auto_mode` is true:
+///   - T <= 0.15 -> 1.0f (Greedy T=0.0 and ultra-low temperature are bit-identical to legacy)
+///   - 0.15 < T < 0.40 -> linear interpolation from 1.0f down to 0.65f
+///   - T >= 0.40 -> 0.65f (empirical sweet spot for Japanese + Code lossless rejection sampling)
+inline float resolve_dspark_draft_temp_scale(float temperature, bool auto_mode, float fixed_scale) noexcept {
+    if (!auto_mode) {
+        return (std::isfinite(fixed_scale) && fixed_scale > 0.0f) ? fixed_scale : 1.0f;
+    }
+    if (!std::isfinite(temperature) || temperature <= 0.15f) return 1.0f;
+    if (temperature >= 0.40f) return 0.65f;
+    return 1.0f - ((temperature - 0.15f) / 0.25f) * 0.35f;
+}
+
+/// Parse `--dspark-draft-temp-scale auto|<float>` or IPC `draft_temp_scale=auto|<float>`.
+inline bool parse_dspark_draft_temp_scale(const std::string& val, bool& out_auto, float& out_scale) noexcept {
+    if (val == "auto" || val == "AUTO" || val == "Auto") {
+        out_auto = true;
+        out_scale = 1.0f;
+        return true;
+    }
+    char* endp = nullptr;
+    const float f = std::strtof(val.c_str(), &endp);
+    if (endp == val.c_str() || !std::isfinite(f) || f <= 0.0f) {
+        return false;
+    }
+    out_auto = false;
+    out_scale = f;
+    return true;
+}
+
 }  // namespace archi_own::ds4_tree

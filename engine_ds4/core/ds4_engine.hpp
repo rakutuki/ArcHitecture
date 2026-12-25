@@ -354,10 +354,13 @@ struct SyclDs4Ops {
 
 struct Ds4EngineConfig {
     std::string pack_dir;
+    std::string dense_bin_path;       // Phase XT-11C: optional dense.bin override (empty = pack_dir/dense.bin)
+    std::string dense_index_path;     // Phase XT-11C: optional index.txt override (empty = pack_dir/index.txt)
     std::string mirror_experts_path;
     std::string engram_gguf_path;
     std::string expert_profile_path;  // Optional STRP v1 learned profile override (empty = pack_dir/expert-profile-init.bin)
     std::string dspark_gguf_path;     // Optional DSpark (dflash) GGUF path (empty = DSpark disabled)
+    std::string dump_dspark_calib_path; // Phase XT-11B: optional offline DSpark head calibration trace dump path (empty = OFF)
     int32_t l1_slots = -1;            // -1 = auto from VRAM free margin, 0 = none, >0 = explicit
     double l2_budget_gb = 47.0;       // Host DDR5 L2 budget in GiB (Direct Pinned USM + RO file-map fallback)
     double l2_pinned_budget_gb = -1.0; // Phase XT-4 Step 3: Direct Pinned Host USM L2 budget (-1 = auto, 0 = RO-map only)
@@ -371,7 +374,8 @@ struct Ds4EngineConfig {
     uint32_t dspark_draft_max = 4u;   // Draft tokens per DSpark round (4 -> verify window W=5; max block_size=5 -> W=6)
     float dspark_p_min = 0.35f;       // DSpark confidence head early-truncation threshold (default 0.35; CLI overridable)
     float dspark_p_min_decay = 1.0f;  // per-slot threshold decay: thr_i = p_min * decay^i (1.0 = legacy constant threshold)
-    float dspark_draft_temp_scale = 1.0f; // Phase XT-7A: draft proposal temp multiplier for T>0 lossless rejection sampling
+    bool dspark_draft_temp_scale_auto = true; // Phase XT-11A: auto T>0 lossless draft sharpening (T<=0.15->1.0, T>=0.40->0.65)
+    float dspark_draft_temp_scale = 1.0f; // Phase XT-7A/XT-11A: fixed draft proposal temp multiplier when auto==false
     // Phase XT-7B: Adaptive Hybrid Chain/Tree Speculative Decoding (W <= 6, 100% lossless, 0 B extra VRAM)
     archi_own::ds4_tree::Ds4TreeMode dspark_tree_mode = archi_own::ds4_tree::Ds4TreeMode::Auto;
     archi_own::ds4_tree::Ds4TreeGearPolicy dspark_tree_gear_policy = archi_own::ds4_tree::Ds4TreeGearPolicy::Dynamic;
@@ -594,8 +598,9 @@ public:
             return false;
         }
 
-        // 2. Parse pack metadata & model_config.json (honoring optional STRP v1 learned profile override).
-        if (!Ds4ArenaSource::parse_pack_metadata(cfg_.pack_dir, meta_, err, cfg_.expert_profile_path)) return false;
+        // 2. Parse pack metadata & model_config.json (honoring optional STRP v1 & Phase XT-11C --dense-index overrides).
+        if (!Ds4ArenaSource::parse_pack_metadata(cfg_.pack_dir, meta_, err,
+                                                 cfg_.expert_profile_path, cfg_.dense_index_path)) return false;
         parse_hparams(cfg_.pack_dir);
 
         // 3. Load dense.bin tensors (token_embd -> host RAM, all others -> B70 VRAM).
@@ -914,11 +919,38 @@ public:
                          meta_.loaded_profile_path.empty() ? "default" : meta_.loaded_profile_path.c_str());
         }
 
+        if (!cfg_.dump_dspark_calib_path.empty()) {
+            dspark_calib_file_.open(cfg_.dump_dspark_calib_path, std::ios::binary | std::ios::trunc);
+            if (!dspark_calib_file_) {
+                err = "Ds4Engine: cannot open --dump-dspark-calib output: " + cfg_.dump_dspark_calib_path;
+                close();
+                return false;
+            }
+            const char magic[4] = {'D', 'S', '4', 'C'};
+            const uint32_t hdr[3] = {1u, hp_.d_model, 32u};
+            dspark_calib_file_.write(magic, 4);
+            dspark_calib_file_.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+            dspark_calib_file_.flush();
+            dspark_calib_records_ = 0u;
+            if (cfg_.verbose) {
+                std::fprintf(stderr, "[ds4-engine] Phase XT-11B DSpark calib trace dump armed: %s (D=%u, topK=32)\n",
+                             cfg_.dump_dspark_calib_path.c_str(), hp_.d_model);
+            }
+        }
+
         open_ = true;
         return true;
     }
 
     void close() {
+        if (dspark_calib_file_.is_open()) {
+            dspark_calib_file_.flush();
+            dspark_calib_file_.close();
+            if (cfg_.verbose) {
+                std::fprintf(stderr, "[ds4-engine] Phase XT-11B DSpark calib trace closed (%llu records)\n",
+                             (unsigned long long) dspark_calib_records_);
+            }
+        }
         open_ = false;
         cpu_pool_.stop();
         eviction_guard_.reset();
@@ -1066,6 +1098,11 @@ public:
         cfg_.expert_cum_mass = expert_cum_mass;
         cfg_.expert_adapt_start_layer = expert_adapt_start_layer;
         cfg_.expert_min_used = (std::max)(1u, expert_min_used);
+    }
+
+    void set_dspark_draft_temp_scale(bool auto_mode, float fixed_scale) noexcept {
+        cfg_.dspark_draft_temp_scale_auto = auto_mode;
+        cfg_.dspark_draft_temp_scale = (std::isfinite(fixed_scale) && fixed_scale > 0.0f) ? fixed_scale : 1.0f;
     }
 
     void set_dspark_tree_mode(archi_own::ds4_tree::Ds4TreeMode mode) noexcept {
@@ -2021,10 +2058,8 @@ public:
                         } else {
                             draft_recent = recent_tokens;
                             const float t_target = sampler.temperature();
-                            const float draft_scale = (std::isfinite(cfg_.dspark_draft_temp_scale) &&
-                                                       cfg_.dspark_draft_temp_scale > 0.0f)
-                                                          ? cfg_.dspark_draft_temp_scale
-                                                          : 1.0f;
+                            const float draft_scale = archi_own::ds4_tree::resolve_dspark_draft_temp_scale(
+                                t_target, cfg_.dspark_draft_temp_scale_auto, cfg_.dspark_draft_temp_scale);
                             const float t_draft = (draft_scale != 1.0f)
                                                       ? (std::max)(0.05f, t_target * draft_scale)
                                                       : -1.0f;
@@ -2064,10 +2099,8 @@ public:
                         // Phase XT-7B: Lossless Stochastic (or modifier-aware Greedy) Hybrid Chain/Tree drafting.
                         // Uses exact ancestor-path `recent_tokens` (never mixes sibling tokens!) and without-replacement Q^(2).
                         const float t_target = sampler.temperature();
-                        const float draft_scale = (std::isfinite(cfg_.dspark_draft_temp_scale) &&
-                                                   cfg_.dspark_draft_temp_scale > 0.0f)
-                                                      ? cfg_.dspark_draft_temp_scale
-                                                      : 1.0f;
+                        const float draft_scale = archi_own::ds4_tree::resolve_dspark_draft_temp_scale(
+                            t_target, cfg_.dspark_draft_temp_scale_auto, cfg_.dspark_draft_temp_scale);
                         const float t_draft = (!greedy_mode && draft_scale != 1.0f)
                                                   ? (std::max)(0.05f, t_target * draft_scale)
                                                   : -1.0f;
@@ -2184,6 +2217,16 @@ public:
                             if (tree_res.win_toks[children[ci]] == chosen_tok) {
                                 hit_ci = (int) ci;
                                 break;
+                            }
+                        }
+                        if (dspark_calib_file_.is_open() && n_ch > 0u) {
+                            const uint32_t c0 = children[0];
+                            const uint32_t i_beg = dspark_.hparams().sample_from_anchor ? 0u : 1u;
+                            const uint32_t depth_c0 = (uint32_t) tree_res.meta.pos_off[c0];
+                            if (depth_c0 >= 1u) {
+                                dump_dspark_calib_record(tree_res.win_toks[u], tree_res.win_toks[c0], chosen_tok,
+                                                         (tree_res.win_toks[c0] == chosen_tok) ? 1u : 0u,
+                                                         i_beg + depth_c0 - 1u, tree_res.node_confs[c0]);
                             }
                         }
                     } else {
@@ -2992,6 +3035,16 @@ public:
                     for (uint32_t ci = 0u; ci < n_ch; ++ci) {
                         if (tree_res.win_toks[children[ci]] == tgt) { hit_ci = (int) ci; break; }
                     }
+                    if (dspark_calib_file_.is_open() && n_ch > 0u) {
+                        const uint32_t c0 = children[0];
+                        const uint32_t i_beg = dspark_.hparams().sample_from_anchor ? 0u : 1u;
+                        const uint32_t depth_c0 = (uint32_t) tree_res.meta.pos_off[c0];
+                        if (depth_c0 >= 1u) {
+                            dump_dspark_calib_record(tree_res.win_toks[u], tree_res.win_toks[c0], tgt,
+                                                     (tree_res.win_toks[c0] == tgt) ? 1u : 0u,
+                                                     i_beg + depth_c0 - 1u, tree_res.node_confs[c0]);
+                        }
+                    }
                     b_note_think(tgt);
                     if (b_think_reached()) {
                         bonus_tok = tgt;
@@ -3331,6 +3384,16 @@ public:
                     for (uint32_t ci = 0u; ci < n_ch; ++ci) {
                         if (tree_res.win_toks[children[ci]] == tgt) { hit_ci = (int) ci; break; }
                     }
+                    if (dspark_calib_file_.is_open() && n_ch > 0u) {
+                        const uint32_t c0 = children[0];
+                        const uint32_t i_beg = dspark_.hparams().sample_from_anchor ? 0u : 1u;
+                        const uint32_t depth_c0 = (uint32_t) tree_res.meta.pos_off[c0];
+                        if (depth_c0 >= 1u) {
+                            dump_dspark_calib_record(tree_res.win_toks[u], tree_res.win_toks[c0], tgt,
+                                                     (tree_res.win_toks[c0] == tgt) ? 1u : 0u,
+                                                     i_beg + depth_c0 - 1u, tree_res.node_confs[c0]);
+                        }
+                    }
                     if (hit_ci >= 0) {
                         if (hit_ci > 0) ++out.tree_second_branch_rescues;
                         ++n_accept;
@@ -3540,7 +3603,9 @@ private:
     }
 
     bool load_dense_weights(std::string& err) {
-        const std::string dense_path = (std::filesystem::path(cfg_.pack_dir) / "dense.bin").string();
+        const std::string dense_path =
+            cfg_.dense_bin_path.empty() ? (std::filesystem::path(cfg_.pack_dir) / "dense.bin").string()
+                                        : cfg_.dense_bin_path;
         archi_own::ds4_io::Ds4FastFileReader fast_rd;
         archi_own::ds4_io::Ds4FastFileReader::DoubleBufH2D fast_db;
         bool fast_ok = false;
@@ -7534,6 +7599,34 @@ private:
     bool l1_gear_demoted_ = false;
     uint32_t pending_verify_tc_ = 0u;
     std::vector<int32_t> pending_verify_rids_;
+    std::ofstream dspark_calib_file_;
+    uint64_t dspark_calib_records_ = 0u;
+    std::vector<uint16_t> dspark_calib_conf_buf_;
+
+    void dump_dspark_calib_record(int32_t prev_tok, int32_t draft_tok, int32_t teacher_tok,
+                                  uint8_t accepted, uint32_t slot_idx, float orig_conf) {
+        if (!dspark_calib_file_.is_open()) return;
+        int32_t topk_ids[32];
+        float topk_logits[32];
+        if (!dspark_.extract_calib_slot(slot_idx, teacher_tok, draft_tok, dspark_calib_conf_buf_, topk_ids, topk_logits)) {
+            return;
+        }
+        if (dspark_calib_conf_buf_.size() != (size_t) hp_.d_model) return;
+        const uint8_t meta_u8[2] = {accepted, (uint8_t) slot_idx};
+        const uint16_t flags = 0u;
+        dspark_calib_file_.write(reinterpret_cast<const char*>(&prev_tok), 4);
+        dspark_calib_file_.write(reinterpret_cast<const char*>(&draft_tok), 4);
+        dspark_calib_file_.write(reinterpret_cast<const char*>(&teacher_tok), 4);
+        dspark_calib_file_.write(reinterpret_cast<const char*>(meta_u8), 2);
+        dspark_calib_file_.write(reinterpret_cast<const char*>(&flags), 2);
+        dspark_calib_file_.write(reinterpret_cast<const char*>(&orig_conf), 4);
+        dspark_calib_file_.write(reinterpret_cast<const char*>(dspark_calib_conf_buf_.data()),
+                                 (std::streamsize) (dspark_calib_conf_buf_.size() * sizeof(uint16_t)));
+        dspark_calib_file_.write(reinterpret_cast<const char*>(topk_ids), sizeof(topk_ids));
+        dspark_calib_file_.write(reinterpret_cast<const char*>(topk_logits), sizeof(topk_logits));
+        ++dspark_calib_records_;
+        if ((dspark_calib_records_ & 63u) == 0u) dspark_calib_file_.flush();
+    }
     void begin_speculative_verify_l1_tracking(bool active, uint32_t tc, bool gear_demoted) {
         l1_gear_demoted_ = gear_demoted;
         if (!active || !cfg_.enable_l1_dynamic_promote || tc <= 1u || tc > 8u) {

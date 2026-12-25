@@ -1140,6 +1140,78 @@ public:
         return true;
     }
 
+    /// Phase XT-11B: Extract compact offline calibration features for a single draft slot after backbone+draft.
+    /// Zero overhead when unused (only called when `--dump-dspark-calib` is active).
+    /// Copies `conf_inp[slot_idx]` (D floats -> BF16) and top-32 `base_logits[slot_idx]` (guaranteed to include
+    /// both `teacher_tok` and `draft_tok`).
+    bool extract_calib_slot(uint32_t slot_idx, int32_t teacher_tok, int32_t draft_tok,
+                            std::vector<uint16_t>& out_conf_bf16,
+                            int32_t out_ids[32], float out_logits[32]) {
+        if (!open_ || !q_ || !dev_conf_inp_ || !dev_base_logits_) return false;
+        if (slot_idx >= hp_.block_size || vocab_size_ == 0u) return false;
+        const uint32_t D = hp_.d_model;
+        if (h_pin_draft_logits_ == nullptr) {
+            h_pin_draft_logits_ = sycl::malloc_host<float>(vocab_size_, *q_);
+            if (!h_pin_draft_logits_) return false;
+        }
+        std::vector<float> conf_f32(D, 0.0f);
+        q_->memcpy(conf_f32.data(), dev_conf_inp_ + (size_t) slot_idx * D, (size_t) D * sizeof(float));
+        q_->memcpy(h_pin_draft_logits_, dev_base_logits_ + (size_t) slot_idx * vocab_size_,
+                   (size_t) vocab_size_ * sizeof(float));
+        q_->wait();
+
+        // Round-to-nearest-even FP32 -> BF16
+        out_conf_bf16.resize(D);
+        for (uint32_t d = 0u; d < D; ++d) {
+            uint32_t u = 0u;
+            std::memcpy(&u, &conf_f32[d], 4);
+            const uint32_t lsb = (u >> 16) & 1u;
+            u += 0x7FFFu + lsb;
+            out_conf_bf16[d] = (uint16_t) (u >> 16);
+        }
+
+        // Extract top-32 base_logits entries in O(V) with a tiny sorted buffer of size 32.
+        constexpr int kTopK = 32;
+        float top_v[kTopK];
+        int32_t top_i[kTopK];
+        for (int k = 0; k < kTopK; ++k) {
+            top_v[k] = -1e38f;
+            top_i[k] = 0;
+        }
+        float min_v = -1e38f;
+        for (uint32_t v = 0u; v < vocab_size_; ++v) {
+            const float lv = h_pin_draft_logits_[v];
+            if (lv > min_v) {
+                int pos = kTopK - 1;
+                while (pos > 0 && lv > top_v[pos - 1]) {
+                    top_v[pos] = top_v[pos - 1];
+                    top_i[pos] = top_i[pos - 1];
+                    --pos;
+                }
+                top_v[pos] = lv;
+                top_i[pos] = (int32_t) v;
+                min_v = top_v[kTopK - 1];
+            }
+        }
+
+        auto ensure_present = [&](int32_t tok, int fallback_slot) {
+            if (tok < 0 || (uint32_t) tok >= vocab_size_) return;
+            for (int k = 0; k < kTopK; ++k) {
+                if (top_i[k] == tok) return;
+            }
+            top_i[fallback_slot] = tok;
+            top_v[fallback_slot] = h_pin_draft_logits_[tok];
+        };
+        ensure_present(teacher_tok, kTopK - 1);
+        ensure_present(draft_tok, (top_i[kTopK - 1] == teacher_tok) ? (kTopK - 2) : (kTopK - 1));
+
+        for (int k = 0; k < kTopK; ++k) {
+            out_ids[k] = top_i[k];
+            out_logits[k] = top_v[k];
+        }
+        return true;
+    }
+
     /// Output of Adaptive Hybrid Chain/Tree drafting (W <= 6, topological order `parent[w] < w`).
     struct DsparkTreeDraftResult {
         uint32_t W = 1u;  // Total window nodes including anchor_tok at index 0 (1..6)

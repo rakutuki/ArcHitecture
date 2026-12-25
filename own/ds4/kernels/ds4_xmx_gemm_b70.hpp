@@ -814,6 +814,49 @@ struct Ds4OnTheFlyPrefill128XmxKernel {
                     *reinterpret_cast<sycl::vec<sycl::half, 4>*>(slm_w + (size_t) (off_hi + k) * LDN + r4) =
                         sycl::vec<sycl::half, 4>(vhi[k][0], vhi[k][1], vhi[k][2], vhi[k][3]);
                 }
+            } else if constexpr (TYPE == 12) {
+                const int64_t sb = (int64_t) (ch >> 1);
+                const uint32_t half_id = ch & 1u;
+                const uint32_t j = lane >> 3;         // 0 or 1
+                const uint32_t l0 = (lane & 7u) * 4u; // 0, 4, ..., 28
+                const uint32_t chunk = half_id * 2u + j;
+                const int is = (int) (chunk * 2u);
+                const auto* b0 = (bn + r4 + 0u < N) ? (reinterpret_cast<const own::iq_ggml::block_q4_K*>(W + (size_t) (bn + r4 + 0u) * row_bytes) + sb) : nullptr;
+                const auto* b1 = (bn + r4 + 1u < N) ? (reinterpret_cast<const own::iq_ggml::block_q4_K*>(W + (size_t) (bn + r4 + 1u) * row_bytes) + sb) : nullptr;
+                const auto* b2 = (bn + r4 + 2u < N) ? (reinterpret_cast<const own::iq_ggml::block_q4_K*>(W + (size_t) (bn + r4 + 2u) * row_bytes) + sb) : nullptr;
+                const auto* b3 = (bn + r4 + 3u < N) ? (reinterpret_cast<const own::iq_ggml::block_q4_K*>(W + (size_t) (bn + r4 + 3u) * row_bytes) + sb) : nullptr;
+                sycl::half vlo[4][4], vhi[4][4];
+                auto dec_q4 = [&](const own::iq_ggml::block_q4_K* b, int qi) {
+                    if (!b) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) { vlo[k][qi] = z; vhi[k][qi] = z; }
+                        return;
+                    }
+                    const float dall = (float) b->dm[0];
+                    const float dmin = (float) b->dm[1];
+                    uint8_t sc0, m0s, sc1, m1s;
+                    get_q5k_scale_min(is, b->scales, sc0, m0s);
+                    get_q5k_scale_min(is + 1, b->scales, sc1, m1s);
+                    const float d0 = dall * (float) sc0, mn0 = dmin * (float) m0s;
+                    const float d1 = dall * (float) sc1, mn1 = dmin * (float) m1s;
+                    const uint8_t* q = b->qs + chunk * 32u + l0;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint8_t qb = q[k];
+                        vlo[k][qi] = f32_to_safe_half(d0 * (float) (qb & 0x0Fu) - mn0);
+                        vhi[k][qi] = f32_to_safe_half(d1 * (float) (qb >> 4)    - mn1);
+                    }
+                };
+                dec_q4(b0, 0); dec_q4(b1, 1); dec_q4(b2, 2); dec_q4(b3, 3);
+                const uint32_t off_lo = j * 64u + l0;
+                const uint32_t off_hi = off_lo + 32u;
+#pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    *reinterpret_cast<sycl::vec<sycl::half, 4>*>(slm_w + (size_t) (off_lo + k) * LDN + r4) =
+                        sycl::vec<sycl::half, 4>(vlo[k][0], vlo[k][1], vlo[k][2], vlo[k][3]);
+                    *reinterpret_cast<sycl::vec<sycl::half, 4>*>(slm_w + (size_t) (off_hi + k) * LDN + r4) =
+                        sycl::vec<sycl::half, 4>(vhi[k][0], vhi[k][1], vhi[k][2], vhi[k][3]);
+                }
             } else if constexpr (TYPE == 8) {
                 const uint32_t qb_sub = lane >> 2;    // 0..3 (4 blocks = 128 elems)
                 const uint32_t q_part = lane & 3u;    // 0..3 (8 elems each)
@@ -1387,6 +1430,7 @@ inline bool launch_ds4_onthefly_prefill_xmx(sycl::queue& q, const uint8_t* W, si
         switch (ggml_type) {
             case 14: return detail_xmx::submit_onthefly_prefill_128<14>(q, W, row_bytes, X_f16, row_scales, Y, T, N, K, y_stride, accumulate);
             case 13: return detail_xmx::submit_onthefly_prefill_128<13>(q, W, row_bytes, X_f16, row_scales, Y, T, N, K, y_stride, accumulate);
+            case 12: return detail_xmx::submit_onthefly_prefill_128<12>(q, W, row_bytes, X_f16, row_scales, Y, T, N, K, y_stride, accumulate);
             case 8:  return detail_xmx::submit_onthefly_prefill_128<8>(q, W, row_bytes, X_f16, row_scales, Y, T, N, K, y_stride, accumulate);
             case 39: return detail_xmx::submit_onthefly_prefill_128<39>(q, W, row_bytes, X_f16, row_scales, Y, T, N, K, y_stride, accumulate);
             case 0:  return detail_xmx::submit_onthefly_prefill_32<0>(q, W, row_bytes, X_f16, row_scales, Y, T, N, K, y_stride, accumulate);

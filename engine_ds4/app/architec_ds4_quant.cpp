@@ -10,6 +10,7 @@
 // Compiled with generic x86-64-v3 flags (0 AVX-512 instructions, 0 SYCL dependency).
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "kernels/iq_ggml_grids_mit.hpp"
@@ -253,6 +255,625 @@ inline void dequant_block_iq2_s_ref(const block_iq2_s& blk, float out[QK_K]) noe
             }
         }
     }
+}
+
+// ---- Phase XT-11D: High-SNR L2-optimal Q4_K (ggml_type == 12, 144 B / 256 elems) quantizer & ref dequant ----
+
+inline void get_scale_min_k4_host(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
+    if (j < 4) {
+        d = (uint8_t) (q[j] & 63u);
+        m = (uint8_t) (q[j + 4] & 63u);
+    } else {
+        d = (uint8_t) ((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        m = (uint8_t) ((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+inline void dequant_block_q4_K_ref(const block_q4_K& blk, float out[QK_K]) noexcept {
+    const float dall = fp16_to_fp32(blk.data.d);
+    const float dmin = fp16_to_fp32(blk.data.dmin);
+    for (int il = 0; il < 4; ++il) {
+        uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+        get_scale_min_k4_host(2 * il + 0, blk.scales, sc0, m0);
+        get_scale_min_k4_host(2 * il + 1, blk.scales, sc1, m1);
+        const float d1 = dall * (float) sc0, mn1 = dmin * (float) m0;
+        const float d2 = dall * (float) sc1, mn2 = dmin * (float) m1;
+        const uint8_t* q = blk.qs + 32 * il;
+        float* y = out + 64 * il;
+        for (int l = 0; l < 32; ++l) {
+            y[l]      = d1 * (float) (q[l] & 0x0Fu) - mn1;
+            y[l + 32] = d2 * (float) (q[l] >> 4)    - mn2;
+        }
+    }
+}
+
+inline void quantize_block_q4_K(const float x[QK_K], block_q4_K& out) noexcept {
+    std::memset(&out, 0, sizeof(out));
+    float sb_d[8] = {0.0f};
+    float sb_m[8] = {0.0f};
+    float max_d = 0.0f;
+    float max_m = 0.0f;
+
+    // Pass 1: Per 32-element subblock L2-optimal (d_j >= 0, m_j >= 0) via multi-clip init + closed-form ALS
+    constexpr float kClipAlphas[4] = {1.00f, 0.96f, 0.92f, 0.88f};
+    for (int j = 0; j < 8; ++j) {
+        const float* xb = x + 32 * j;
+        float xmin = xb[0], xmax = xb[0];
+        float sum_x = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            if (xb[i] < xmin) xmin = xb[i];
+            if (xb[i] > xmax) xmax = xb[i];
+            sum_x += xb[i];
+        }
+        if (xmax - xmin <= 1e-30f) {
+            sb_d[j] = 0.0f;
+            sb_m[j] = (xmin < 0.0f) ? -xmin : 0.0f;
+            if (sb_m[j] > max_m) max_m = sb_m[j];
+            continue;
+        }
+
+        float best_err = std::numeric_limits<float>::max();
+        float best_d = (xmax - (xmin < 0.0f ? xmin : 0.0f)) / 15.0f;
+        float best_m = (xmin < 0.0f) ? -xmin : 0.0f;
+
+        for (float alpha : kClipAlphas) {
+            const float lo = (xmin < 0.0f) ? (xmin * alpha) : 0.0f;
+            const float hi = (xmax > 0.0f) ? (xmax * alpha) : 0.0f;
+            float m = -lo;
+            float d = (hi - lo) / 15.0f;
+            if (!(d > 1e-30f)) d = 1e-30f;
+
+            uint8_t q[32];
+            for (int it = 0; it < 3; ++it) {
+                const float inv_d = 1.0f / d;
+                float sq = 0.0f, sq2 = 0.0f, sxq = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    int qi = (int) std::lround((xb[i] + m) * inv_d);
+                    if (qi < 0) qi = 0;
+                    else if (qi > 15) qi = 15;
+                    q[i] = (uint8_t) qi;
+                    const float qf = (float) qi;
+                    sq += qf;
+                    sq2 += qf * qf;
+                    sxq += xb[i] * qf;
+                }
+                const float det = 32.0f * sq2 - sq * sq;
+                if (det > 1e-12f) {
+                    const float d_new = (32.0f * sxq - sq * sum_x) / det;
+                    const float m_new = (sq * sxq - sq2 * sum_x) / det;
+                    if (d_new > 1e-30f && m_new >= 0.0f) {
+                        d = d_new;
+                        m = m_new;
+                    } else if (sq2 > 1e-12f) {
+                        m = 0.0f;
+                        d = (sxq > 1e-30f) ? (sxq / sq2) : d;
+                    }
+                }
+            }
+            const float inv_d = 1.0f / d;
+            float err = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                int qi = (int) std::lround((xb[i] + m) * inv_d);
+                if (qi < 0) qi = 0;
+                else if (qi > 15) qi = 15;
+                const float diff = xb[i] - (d * (float) qi - m);
+                err += diff * diff;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_d = d;
+                best_m = m;
+            }
+        }
+        sb_d[j] = (best_d > 0.0f) ? best_d : 0.0f;
+        sb_m[j] = (best_m > 0.0f) ? best_m : 0.0f;
+        if (sb_d[j] > max_d) max_d = sb_d[j];
+        if (sb_m[j] > max_m) max_m = sb_m[j];
+    }
+
+    if (max_d <= 0.0f && max_m <= 0.0f) return;
+
+    auto fit_6bit_scales = [](const float vals[8], float max_v, uint16_t& out_h, uint8_t out_q[8]) {
+        if (!(max_v > 0.0f)) {
+            out_h = 0u;
+            for (int j = 0; j < 8; ++j) out_q[j] = 0u;
+            return;
+        }
+        const float d_init = max_v / 63.0f;
+        constexpr float kMults[7] = {0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.12f};
+        float best_err = std::numeric_limits<float>::max();
+        uint16_t best_h = fp32_to_fp16(d_init);
+        uint8_t best_q[8] = {0};
+        for (float mul : kMults) {
+            float d = d_init * mul;
+            uint8_t q[8];
+            for (int it = 0; it < 2; ++it) {
+                float num = 0.0f, den = 0.0f;
+                const float inv = (d > 1e-30f) ? (1.0f / d) : 0.0f;
+                for (int j = 0; j < 8; ++j) {
+                    int qi = (int) std::lround(vals[j] * inv);
+                    if (qi < 0) qi = 0;
+                    else if (qi > 63) qi = 63;
+                    q[j] = (uint8_t) qi;
+                    num += vals[j] * (float) qi;
+                    den += (float) (qi * qi);
+                }
+                if (den > 0.0f && num > 0.0f) d = num / den;
+            }
+            const uint16_t dh = fp32_to_fp16(d);
+            const float df = fp16_to_fp32(dh);
+            float err = 0.0f;
+            for (int j = 0; j < 8; ++j) {
+                int qi = (df > 1e-30f) ? (int) std::lround(vals[j] / df) : 0;
+                if (qi < 0) qi = 0;
+                else if (qi > 63) qi = 63;
+                q[j] = (uint8_t) qi;
+                const float diff = vals[j] - df * (float) qi;
+                err += diff * diff;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_h = dh;
+                for (int j = 0; j < 8; ++j) best_q[j] = q[j];
+            }
+        }
+        out_h = best_h;
+        for (int j = 0; j < 8; ++j) out_q[j] = best_q[j];
+    };
+
+    uint8_t sc[8] = {0}, mn[8] = {0};
+    fit_6bit_scales(sb_d, max_d, out.data.d, sc);
+    fit_6bit_scales(sb_m, max_m, out.data.dmin, mn);
+
+    for (int j = 0; j < 4; ++j) {
+        out.scales[j]     = (uint8_t) ((sc[j] & 63u) | ((sc[j + 4] >> 4) << 6));
+        out.scales[j + 4] = (uint8_t) ((mn[j] & 63u) | ((mn[j + 4] >> 4) << 6));
+        out.scales[j + 8] = (uint8_t) ((sc[j + 4] & 0x0Fu) | ((mn[j + 4] & 0x0Fu) << 4));
+    }
+
+    const float dall = fp16_to_fp32(out.data.d);
+    const float dmin = fp16_to_fp32(out.data.dmin);
+    for (int il = 0; il < 4; ++il) {
+        const float d0 = dall * (float) sc[2 * il + 0];
+        const float m0 = dmin * (float) mn[2 * il + 0];
+        const float d1 = dall * (float) sc[2 * il + 1];
+        const float m1 = dmin * (float) mn[2 * il + 1];
+        const float inv0 = (d0 > 1e-30f) ? (1.0f / d0) : 0.0f;
+        const float inv1 = (d1 > 1e-30f) ? (1.0f / d1) : 0.0f;
+        const float* xlo = x + 64 * il;
+        const float* xhi = xlo + 32;
+        uint8_t* qdst = out.qs + 32 * il;
+        for (int l = 0; l < 32; ++l) {
+            int ql = (inv0 > 0.0f) ? (int) std::lround((xlo[l] + m0) * inv0) : 0;
+            int qh = (inv1 > 0.0f) ? (int) std::lround((xhi[l] + m1) * inv1) : 0;
+            if (ql < 0) ql = 0; else if (ql > 15) ql = 15;
+            if (qh < 0) qh = 0; else if (qh > 15) qh = 15;
+            qdst[l] = (uint8_t) ((ql & 0x0Fu) | ((qh & 0x0Fu) << 4));
+        }
+    }
+}
+
+// ---- Phase XT-11B: Zero-Dependency Multi-Threaded DSpark Head Self-Distillation Solver --------------------------
+
+inline float bf16_to_f32_host(uint16_t u) noexcept {
+    const uint32_t bits = (uint32_t) u << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+inline uint16_t f32_to_bf16_host(float f) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t) ((u + 0x7FFFu + lsb) >> 16);
+}
+
+struct CalibRecord {
+    int32_t prev_tok = 0;
+    int32_t draft_tok = 0;
+    int32_t teacher_tok = 0;
+    uint8_t accepted = 0;
+    uint8_t slot_idx = 0;
+    float orig_conf = 0.0f;
+    std::vector<uint16_t> conf_bf16;
+    int32_t topk_ids[32] = {};
+    float topk_logits[32] = {};
+};
+
+int run_calib_dspark_head(const std::string& trace_path, const std::string& gguf_path,
+                          const std::string& out_dir, const std::string& mode,
+                          uint64_t conf_off, uint64_t w1_off, uint64_t w2_off,
+                          uint32_t D, uint32_t R, uint32_t V,
+                          const std::string& ascii_mask_path,
+                          float lambda_conf, float lambda_markov_ja, float lambda_markov_ascii,
+                          int epochs_markov, int epochs_conf, int n_threads) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::ifstream tf(trace_path, std::ios::binary);
+    if (!tf) {
+        std::fprintf(stderr, "Cannot open trace: %s\n", trace_path.c_str());
+        return 1;
+    }
+    char magic[4] = {};
+    uint32_t hdr[3] = {};
+    tf.read(magic, 4);
+    tf.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!tf || std::memcmp(magic, "DS4C", 4) != 0 || hdr[0] != 1u || hdr[1] != D || hdr[2] != 32u) {
+        std::fprintf(stderr, "Invalid DS4C trace header in %s (got ver=%u D=%u K=%u)\n",
+                     trace_path.c_str(), hdr[0], hdr[1], hdr[2]);
+        return 1;
+    }
+
+    std::vector<CalibRecord> recs;
+    std::vector<uint8_t> obs_w1(V, 0u), obs_w2(V, 0u);
+    while (true) {
+        CalibRecord rec;
+        uint8_t meta_u8[2] = {};
+        uint16_t flags = 0;
+        if (!tf.read(reinterpret_cast<char*>(&rec.prev_tok), 4)) break;
+        tf.read(reinterpret_cast<char*>(&rec.draft_tok), 4);
+        tf.read(reinterpret_cast<char*>(&rec.teacher_tok), 4);
+        tf.read(reinterpret_cast<char*>(meta_u8), 2);
+        tf.read(reinterpret_cast<char*>(&flags), 2);
+        tf.read(reinterpret_cast<char*>(&rec.orig_conf), 4);
+        rec.conf_bf16.resize(D);
+        tf.read(reinterpret_cast<char*>(rec.conf_bf16.data()), (std::streamsize) (D * sizeof(uint16_t)));
+        tf.read(reinterpret_cast<char*>(rec.topk_ids), sizeof(rec.topk_ids));
+        tf.read(reinterpret_cast<char*>(rec.topk_logits), sizeof(rec.topk_logits));
+        if (!tf) break;
+        rec.accepted = meta_u8[0];
+        rec.slot_idx = meta_u8[1];
+        if (rec.prev_tok >= 0 && (uint32_t) rec.prev_tok < V) obs_w1[(size_t) rec.prev_tok] = 1u;
+        for (int k = 0; k < 32; ++k) {
+            if (rec.topk_ids[k] >= 0 && (uint32_t) rec.topk_ids[k] < V) obs_w2[(size_t) rec.topk_ids[k]] = 1u;
+        }
+        recs.push_back(std::move(rec));
+    }
+    if (recs.empty()) {
+        std::fprintf(stderr, "No records in trace %s\n", trace_path.c_str());
+        return 1;
+    }
+
+    std::vector<uint8_t> ascii_mask(V, 0u);
+    if (!ascii_mask_path.empty()) {
+        std::ifstream mf(ascii_mask_path, std::ios::binary);
+        if (mf) mf.read(reinterpret_cast<char*>(ascii_mask.data()), (std::streamsize) V);
+    }
+
+    std::ifstream gf(gguf_path, std::ios::binary);
+    if (!gf) {
+        std::fprintf(stderr, "Cannot open source GGUF: %s\n", gguf_path.c_str());
+        return 1;
+    }
+    std::vector<float> conf_w0((size_t) D + R);
+    gf.seekg((std::streamoff) conf_off, std::ios::beg);
+    gf.read(reinterpret_cast<char*>(conf_w0.data()), (std::streamsize) (conf_w0.size() * sizeof(float)));
+
+    std::vector<uint16_t> w1_bf16((size_t) V * R);
+    gf.seekg((std::streamoff) w1_off, std::ios::beg);
+    gf.read(reinterpret_cast<char*>(w1_bf16.data()), (std::streamsize) (w1_bf16.size() * sizeof(uint16_t)));
+
+    std::vector<uint16_t> w2_bf16((size_t) V * R);
+    gf.seekg((std::streamoff) w2_off, std::ios::beg);
+    gf.read(reinterpret_cast<char*>(w2_bf16.data()), (std::streamsize) (w2_bf16.size() * sizeof(uint16_t)));
+    if (!gf) {
+        std::fprintf(stderr, "Short read from source GGUF %s\n", gguf_path.c_str());
+        return 1;
+    }
+
+    std::vector<int32_t> w1_row_to_idx(V, -1), w2_row_to_idx(V, -1);
+    std::vector<uint32_t> w1_idx_to_row, w2_idx_to_row;
+    for (uint32_t v = 0; v < V; ++v) {
+        if (obs_w1[v]) { w1_row_to_idx[v] = (int32_t) w1_idx_to_row.size(); w1_idx_to_row.push_back(v); }
+        if (obs_w2[v]) { w2_row_to_idx[v] = (int32_t) w2_idx_to_row.size(); w2_idx_to_row.push_back(v); }
+    }
+    const size_t nw1 = w1_idx_to_row.size();
+    const size_t nw2 = w2_idx_to_row.size();
+    std::vector<float> w1_0(nw1 * R), w1_cur(nw1 * R);
+    std::vector<float> w2_0(nw2 * R), w2_cur(nw2 * R);
+    for (size_t i = 0; i < nw1; ++i) {
+        const size_t row = w1_idx_to_row[i];
+        for (uint32_t r = 0; r < R; ++r) {
+            const float f = bf16_to_f32_host(w1_bf16[row * R + r]);
+            w1_0[i * R + r] = f;
+            w1_cur[i * R + r] = f;
+        }
+    }
+    for (size_t i = 0; i < nw2; ++i) {
+        const size_t row = w2_idx_to_row[i];
+        for (uint32_t r = 0; r < R; ++r) {
+            const float f = bf16_to_f32_host(w2_bf16[row * R + r]);
+            w2_0[i * R + r] = f;
+            w2_cur[i * R + r] = f;
+        }
+    }
+
+    const size_t N = recs.size();
+    const size_t n_train = (std::max<size_t>)(1u, (N * 85u) / 100u);
+    const size_t n_val = (n_train < N) ? (N - n_train) : N;
+    const size_t val_start = (n_train < N) ? n_train : 0u;
+
+    auto eval_markov = [&](size_t beg, size_t cnt, const std::vector<float>& cw1, const std::vector<float>& cw2,
+                           double& out_ce) -> double {
+        size_t hits = 0;
+        double ce = 0.0;
+        for (size_t ni = 0; ni < cnt; ++ni) {
+            const auto& rec = recs[beg + ni];
+            const int32_t i1 = (rec.prev_tok >= 0 && (uint32_t) rec.prev_tok < V) ? w1_row_to_idx[rec.prev_tok] : -1;
+            if (i1 < 0) continue;
+            const float* u = cw1.data() + (size_t) i1 * R;
+            float sc[32];
+            float mx = -1e38f;
+            int best_k = 0;
+            int teach_k = -1;
+            for (int k = 0; k < 32; ++k) {
+                const int32_t vid = rec.topk_ids[k];
+                const int32_t i2 = (vid >= 0 && (uint32_t) vid < V) ? w2_row_to_idx[vid] : -1;
+                float dot = 0.0f;
+                if (i2 >= 0) {
+                    const float* wv = cw2.data() + (size_t) i2 * R;
+                    for (uint32_t r = 0; r < R; ++r) dot += u[r] * wv[r];
+                }
+                sc[k] = rec.topk_logits[k] + dot;
+                if (sc[k] > mx) { mx = sc[k]; best_k = k; }
+                if (vid == rec.teacher_tok) teach_k = k;
+            }
+            if (rec.topk_ids[best_k] == rec.teacher_tok) ++hits;
+            if (teach_k >= 0) {
+                double z = 0.0;
+                for (int k = 0; k < 32; ++k) z += std::exp((double) (sc[k] - mx));
+                ce += (double) (mx - sc[teach_k]) + std::log(z + 1e-12);
+            }
+        }
+        out_ce = ce / (double) (std::max<size_t>)(1u, cnt);
+        return (double) hits / (double) (std::max<size_t>)(1u, cnt);
+    };
+
+    double tr_ce_b = 0.0, va_ce_b = 0.0;
+    const double tr_top1_before = eval_markov(0, n_train, w1_cur, w2_cur, tr_ce_b);
+    const double va_top1_before = eval_markov(val_start, n_val, w1_cur, w2_cur, va_ce_b);
+    double tr_top1_after = tr_top1_before, va_top1_after = va_top1_before;
+    double va_ce_after = va_ce_b;
+
+    if ((mode == "both" || mode == "markov_only") && epochs_markov > 0) {
+        std::vector<float> best_w1 = w1_cur, best_w2 = w2_cur;
+        double best_va_score = va_top1_before - 0.05 * va_ce_b;
+        std::vector<float> m1(nw1 * R, 0.0f), v1(nw1 * R, 0.0f);
+        std::vector<float> m2(nw2 * R, 0.0f), v2(nw2 * R, 0.0f);
+        std::vector<float> g1(nw1 * R, 0.0f), g2(nw2 * R, 0.0f);
+        const float inv_n = 1.0f / (float) n_train;
+        const float base_lr = 0.015f;
+
+        for (int ep = 1; ep <= epochs_markov; ++ep) {
+            std::fill(g1.begin(), g1.end(), 0.0f);
+            std::fill(g2.begin(), g2.end(), 0.0f);
+            for (size_t ni = 0; ni < n_train; ++ni) {
+                const auto& rec = recs[ni];
+                const int32_t i1 = (rec.prev_tok >= 0 && (uint32_t) rec.prev_tok < V) ? w1_row_to_idx[rec.prev_tok] : -1;
+                if (i1 < 0) continue;
+                const float* u = w1_cur.data() + (size_t) i1 * R;
+                float sc[32];
+                float mx = -1e38f;
+                int32_t i2s[32];
+                for (int k = 0; k < 32; ++k) {
+                    const int32_t vid = rec.topk_ids[k];
+                    const int32_t i2 = (vid >= 0 && (uint32_t) vid < V) ? w2_row_to_idx[vid] : -1;
+                    i2s[k] = i2;
+                    float dot = 0.0f;
+                    if (i2 >= 0) {
+                        const float* wv = w2_cur.data() + (size_t) i2 * R;
+                        for (uint32_t r = 0; r < R; ++r) dot += u[r] * wv[r];
+                    }
+                    sc[k] = rec.topk_logits[k] + dot;
+                    if (sc[k] > mx) mx = sc[k];
+                }
+                float ex[32], z = 0.0f;
+                for (int k = 0; k < 32; ++k) {
+                    const float d = sc[k] - mx;
+                    ex[k] = (d > -40.0f) ? std::exp(d) : 0.0f;
+                    z += ex[k];
+                }
+                const float inv_z = 1.0f / (z + 1e-12f);
+                float* g1p = g1.data() + (size_t) i1 * R;
+                for (int k = 0; k < 32; ++k) {
+                    const int32_t i2 = i2s[k];
+                    if (i2 < 0) continue;
+                    const float prob = ex[k] * inv_z;
+                    const float target = (rec.topk_ids[k] == rec.teacher_tok) ? 1.0f : 0.0f;
+                    const float diff = (prob - target) * inv_n;
+                    const float* wv = w2_cur.data() + (size_t) i2 * R;
+                    float* g2p = g2.data() + (size_t) i2 * R;
+                    for (uint32_t r = 0; r < R; ++r) {
+                        g1p[r] += diff * wv[r];
+                        g2p[r] += diff * u[r];
+                    }
+                }
+            }
+
+            const float lr = base_lr * (0.5f + 0.5f * std::cos(3.14159265f * (float) (ep - 1) / (float) (std::max)(1, epochs_markov)));
+            const float b1 = 0.9f, b2 = 0.999f;
+            const float bc1 = 1.0f / (1.0f - std::pow(b1, (float) ep));
+            const float bc2 = 1.0f / (1.0f - std::pow(b2, (float) ep));
+            auto apply_adam = [&](size_t nrows, const std::vector<uint32_t>& idx2row,
+                                  std::vector<float>& w, const std::vector<float>& w0,
+                                  const std::vector<float>& g, std::vector<float>& m, std::vector<float>& v) {
+                for (size_t i = 0; i < nrows; ++i) {
+                    const float lam = ascii_mask[idx2row[i]] ? lambda_markov_ascii : lambda_markov_ja;
+                    const size_t base = i * R;
+                    double n0 = 0.0, nd = 0.0;
+                    for (uint32_t r = 0; r < R; ++r) {
+                        const float gr = g[base + r] + lam * (w[base + r] - w0[base + r]);
+                        m[base + r] = b1 * m[base + r] + (1.0f - b1) * gr;
+                        v[base + r] = b2 * v[base + r] + (1.0f - b2) * gr * gr;
+                        const float mh = m[base + r] * bc1;
+                        const float vh = v[base + r] * bc2;
+                        w[base + r] -= lr * mh / (std::sqrt(vh) + 1e-6f);
+                        const float dw = w[base + r] - w0[base + r];
+                        n0 += (double) w0[base + r] * (double) w0[base + r];
+                        nd += (double) dw * (double) dw;
+                    }
+                    const double max_d = 0.35 * std::sqrt(n0) + 0.05;
+                    const double cur_d = std::sqrt(nd);
+                    if (cur_d > max_d) {
+                        const float sc_c = (float) (max_d / cur_d);
+                        for (uint32_t r = 0; r < R; ++r) {
+                            w[base + r] = w0[base + r] + (w[base + r] - w0[base + r]) * sc_c;
+                        }
+                    }
+                }
+            };
+            apply_adam(nw1, w1_idx_to_row, w1_cur, w1_0, g1, m1, v1);
+            apply_adam(nw2, w2_idx_to_row, w2_cur, w2_0, g2, m2, v2);
+
+            double va_ce = 0.0;
+            const double va_acc = eval_markov(val_start, n_val, w1_cur, w2_cur, va_ce);
+            const double score = va_acc - 0.05 * va_ce;
+            if (score > best_va_score) {
+                best_va_score = score;
+                best_w1 = w1_cur;
+                best_w2 = w2_cur;
+            }
+        }
+        w1_cur = std::move(best_w1);
+        w2_cur = std::move(best_w2);
+        double tr_ce_a = 0.0;
+        tr_top1_after = eval_markov(0, n_train, w1_cur, w2_cur, tr_ce_a);
+        va_top1_after = eval_markov(val_start, n_val, w1_cur, w2_cur, va_ce_after);
+
+        for (size_t i = 0; i < nw1; ++i) {
+            const size_t row = w1_idx_to_row[i];
+            for (uint32_t r = 0; r < R; ++r) w1_bf16[row * R + r] = f32_to_bf16_host(w1_cur[i * R + r]);
+        }
+        for (size_t i = 0; i < nw2; ++i) {
+            const size_t row = w2_idx_to_row[i];
+            for (uint32_t r = 0; r < R; ++r) w2_bf16[row * R + r] = f32_to_bf16_host(w2_cur[i * R + r]);
+        }
+    }
+
+    const uint32_t DR = D + R;
+    std::vector<float> y_conf(N, 0.0f);
+    for (size_t ni = 0; ni < N; ++ni) {
+        const auto& rec = recs[ni];
+        const int32_t i1 = (rec.prev_tok >= 0 && (uint32_t) rec.prev_tok < V) ? w1_row_to_idx[rec.prev_tok] : -1;
+        if (i1 < 0) { y_conf[ni] = rec.accepted ? 1.0f : 0.0f; continue; }
+        const float* u = w1_cur.data() + (size_t) i1 * R;
+        float mx = -1e38f;
+        int best_k = 0;
+        for (int k = 0; k < 32; ++k) {
+            const int32_t vid = rec.topk_ids[k];
+            const int32_t i2 = (vid >= 0 && (uint32_t) vid < V) ? w2_row_to_idx[vid] : -1;
+            float dot = 0.0f;
+            if (i2 >= 0) {
+                const float* wv = w2_cur.data() + (size_t) i2 * R;
+                for (uint32_t r = 0; r < R; ++r) dot += u[r] * wv[r];
+            }
+            const float s = rec.topk_logits[k] + dot;
+            if (s > mx) { mx = s; best_k = k; }
+        }
+        y_conf[ni] = (rec.topk_ids[best_k] == rec.teacher_tok) ? 1.0f : 0.0f;
+    }
+
+    std::vector<float> X_conf(N * DR, 0.0f);
+    for (size_t ni = 0; ni < N; ++ni) {
+        float* row = X_conf.data() + ni * DR;
+        for (uint32_t d = 0; d < D; ++d) row[d] = bf16_to_f32_host(recs[ni].conf_bf16[d]);
+        const int32_t i1 = (recs[ni].prev_tok >= 0 && (uint32_t) recs[ni].prev_tok < V) ? w1_row_to_idx[recs[ni].prev_tok] : -1;
+        if (i1 >= 0) {
+            std::memcpy(row + D, w1_cur.data() + (size_t) i1 * R, (size_t) R * sizeof(float));
+        }
+    }
+
+    auto eval_bce = [&](size_t beg, size_t cnt, const std::vector<float>& w) -> double {
+        double tot = 0.0;
+        for (size_t ni = 0; ni < cnt; ++ni) {
+            const float* z = X_conf.data() + (beg + ni) * DR;
+            double lg = 0.0;
+            for (uint32_t j = 0; j < DR; ++j) lg += (double) w[j] * (double) z[j];
+            if (lg > 30.0) lg = 30.0; else if (lg < -30.0) lg = -30.0;
+            const double p = 1.0 / (1.0 + std::exp(-lg));
+            const double y = (double) y_conf[beg + ni];
+            tot += -(y * std::log((std::max)(1e-7, p)) + (1.0 - y) * std::log((std::max)(1e-7, 1.0 - p)));
+        }
+        return tot / (double) (std::max<size_t>)(1u, cnt);
+    };
+
+    const double va_bce_before = eval_bce(val_start, n_val, conf_w0);
+    std::vector<float> cw = conf_w0, best_cw = conf_w0;
+    double best_bce = va_bce_before;
+    std::vector<float> cm(DR, 0.0f), cv(DR, 0.0f);
+    const int w_th = (std::max)(1, (std::min)(n_threads, (int) n_train));
+    std::vector<std::vector<double>> th_grads((size_t) w_th, std::vector<double>(DR, 0.0));
+    const double inv_nc = 1.0 / (double) n_train;
+
+    for (int ep = 1; ep <= epochs_conf; ++ep) {
+        std::vector<std::thread> pool;
+        pool.reserve((size_t) w_th);
+        for (int ti = 0; ti < w_th; ++ti) {
+            const size_t i0 = (n_train * (size_t) ti) / (size_t) w_th;
+            const size_t i1 = (n_train * (size_t) (ti + 1)) / (size_t) w_th;
+            pool.emplace_back([&, ti, i0, i1]() {
+                auto& lg_v = th_grads[(size_t) ti];
+                std::fill(lg_v.begin(), lg_v.end(), 0.0);
+                for (size_t ni = i0; ni < i1; ++ni) {
+                    const float* z = X_conf.data() + ni * DR;
+                    double dot = 0.0;
+                    for (uint32_t j = 0; j < DR; ++j) dot += (double) cw[j] * (double) z[j];
+                    if (dot > 30.0) dot = 30.0; else if (dot < -30.0) dot = -30.0;
+                    const double diff = (1.0 / (1.0 + std::exp(-dot)) - (double) y_conf[ni]) * inv_nc;
+                    for (uint32_t j = 0; j < DR; ++j) lg_v[j] += diff * (double) z[j];
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+
+        const float lr = 0.01f * (0.5f + 0.5f * std::cos(3.14159265f * (float) (ep - 1) / (float) (std::max)(1, epochs_conf)));
+        const float b1 = 0.9f, b2 = 0.999f;
+        const float bc1 = 1.0f / (1.0f - std::pow(b1, (float) ep));
+        const float bc2 = 1.0f / (1.0f - std::pow(b2, (float) ep));
+        for (uint32_t j = 0; j < DR; ++j) {
+            double g = (double) lambda_conf * (double) (cw[j] - conf_w0[j]);
+            for (int ti = 0; ti < w_th; ++ti) g += th_grads[(size_t) ti][j];
+            const float gf_v = (float) g;
+            cm[j] = b1 * cm[j] + (1.0f - b1) * gf_v;
+            cv[j] = b2 * cv[j] + (1.0f - b2) * gf_v * gf_v;
+            cw[j] -= lr * (cm[j] * bc1) / (std::sqrt(cv[j] * bc2) + 1e-6f);
+        }
+        const double vb = eval_bce(val_start, n_val, cw);
+        if (vb < best_bce) {
+            best_bce = vb;
+            best_cw = cw;
+        }
+    }
+
+    auto write_bin = [](const std::string& p, const void* data, size_t nbytes) -> bool {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f.write(reinterpret_cast<const char*>(data), (std::streamsize) nbytes);
+        return (bool) f;
+    };
+    if (mode != "markov_only") {
+        if (!write_bin(out_dir + "/conf_proj.f32", best_cw.data(), best_cw.size() * sizeof(float))) {
+            std::fprintf(stderr, "Failed writing conf_proj.f32 in %s\n", out_dir.c_str());
+            return 1;
+        }
+    }
+    if (mode == "both" || mode == "markov_only") {
+        if (!write_bin(out_dir + "/markov_w1.bf16", w1_bf16.data(), w1_bf16.size() * sizeof(uint16_t)) ||
+            !write_bin(out_dir + "/markov_w2.bf16", w2_bf16.data(), w2_bf16.size() * sizeof(uint16_t))) {
+            std::fprintf(stderr, "Failed writing markov_w1/w2.bf16 in %s\n", out_dir.c_str());
+            return 1;
+        }
+    }
+
+    const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const bool upd_m = (mode == "both" || mode == "markov_only");
+    std::printf(
+        "{\"solver\":\"cpp20_mt\",\"mode\":\"%s\",\"n_records\":%zu,\"train_top1_before\":%.6f,\"train_top1_after\":%.6f,"
+        "\"val_top1_before\":%.6f,\"val_top1_after\":%.6f,\"val_ce_before\":%.6f,\"val_ce_after\":%.6f,"
+        "\"val_conf_bce_before\":%.6f,\"val_conf_bce_after\":%.6f,\"updated_w1_rows\":%zu,\"updated_w2_rows\":%zu,\"elapsed_s\":%.2f}\n",
+        mode.c_str(), N, tr_top1_before, tr_top1_after, va_top1_before, va_top1_after, va_ce_b, va_ce_after,
+        va_bce_before, (mode == "markov_only") ? va_bce_before : best_bce, upd_m ? nw1 : 0u, upd_m ? nw2 : 0u, dt_s);
+    return 0;
 }
 
 // ---- High-SNR L2-optimal block quantizers -----------------------------------------------------------------------
@@ -800,6 +1421,19 @@ int run_selftest() {
                         return false;
                     }
                 }
+            } else if (dst_type == 12) {
+                std::vector<block_q4_K> qrow(nblk);
+                for (size_t b = 0; b < nblk; ++b) quantize_block_q4_K(row + b * QK_K, qrow[b]);
+                for (size_t b = 0; b < nblk; ++b) dequant_block_q4_K_ref(qrow[b], dec.data() + b * QK_K);
+                std::vector<float> dec_traits(kCols);
+                own::cpu::traits::to_float(12, qrow.data(), dec_traits.data(), (int64_t) kCols);
+                for (uint32_t c = 0; c < kCols; ++c) {
+                    if (std::fabs(dec[c] - dec_traits[c]) > 1e-6f) {
+                        std::fprintf(stderr, "FAIL: %s ref vs traits mismatch at c=%u (%g vs %g)\n",
+                                     name, c, dec[c], dec_traits[c]);
+                        return false;
+                    }
+                }
             } else {
                 std::vector<block_iq1_s> qrow(nblk);
                 for (size_t b = 0; b < nblk; ++b) quantize_block_iq1_s(row + b * QK_K, qrow[b], tbl1);
@@ -835,6 +1469,7 @@ int run_selftest() {
     if (!eval_type(16, "IQ2_XXS", 0.94)) return 1;
     if (!eval_type(19, "IQ1_S", 0.89)) return 1;
     if (!eval_type(22, "IQ2_S", 0.96)) return 1;
+    if (!eval_type(12, "Q4_K", 0.991)) return 1;
     std::printf("[ds4-quant-selftest] PASS\n");
     return 0;
 }
@@ -843,12 +1478,21 @@ int run_selftest() {
 
 int main(int argc, char** argv) {
     bool selftest = false;
+    bool calib_dspark = false;
     std::string in_path;
     std::string out_path;
+    std::string trace_path;
+    std::string ascii_mask_path;
+    std::string calib_mode = "both";
     uint64_t in_offset = 0;
     uint64_t out_offset = 0;
+    uint64_t conf_off = 0, w1_off = 0, w2_off = 0;
+    uint32_t calib_D = 5120u, calib_R = 256u, calib_V = 129280u;
+    float lambda_conf = 1.0f, lambda_markov_ja = 0.5f, lambda_markov_ascii = 5.0f;
+    int epochs_markov = 25, epochs_conf = 120;
     uint64_t n_rows = 0;
     uint32_t k_cols = 0;
+    std::string src_type_str = "MXFP4";
     std::string dst_type_str;
     int threads = 0;
 
@@ -862,16 +1506,32 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--selftest") selftest = true;
+        else if (a == "--calib-dspark-head") calib_dspark = true;
+        else if (a == "--trace") trace_path = need("--trace");
+        else if (a == "--mode") calib_mode = need("--mode");
+        else if (a == "--conf-off") conf_off = std::strtoull(need("--conf-off").c_str(), nullptr, 10);
+        else if (a == "--w1-off") w1_off = std::strtoull(need("--w1-off").c_str(), nullptr, 10);
+        else if (a == "--w2-off") w2_off = std::strtoull(need("--w2-off").c_str(), nullptr, 10);
+        else if (a == "--d-model") calib_D = (uint32_t) std::strtoul(need("--d-model").c_str(), nullptr, 10);
+        else if (a == "--rank") calib_R = (uint32_t) std::strtoul(need("--rank").c_str(), nullptr, 10);
+        else if (a == "--vocab") calib_V = (uint32_t) std::strtoul(need("--vocab").c_str(), nullptr, 10);
+        else if (a == "--ascii-mask") ascii_mask_path = need("--ascii-mask");
+        else if (a == "--lambda-conf") lambda_conf = (float) std::atof(need("--lambda-conf").c_str());
+        else if (a == "--lambda-markov-ja") lambda_markov_ja = (float) std::atof(need("--lambda-markov-ja").c_str());
+        else if (a == "--lambda-markov-ascii") lambda_markov_ascii = (float) std::atof(need("--lambda-markov-ascii").c_str());
+        else if (a == "--epochs-markov") epochs_markov = std::atoi(need("--epochs-markov").c_str());
+        else if (a == "--epochs-conf") epochs_conf = std::atoi(need("--epochs-conf").c_str());
         else if (a == "--in") in_path = need("--in");
         else if (a == "--out") out_path = need("--out");
         else if (a == "--in-offset") in_offset = std::strtoull(need("--in-offset").c_str(), nullptr, 10);
         else if (a == "--out-offset") out_offset = std::strtoull(need("--out-offset").c_str(), nullptr, 10);
         else if (a == "--rows") n_rows = std::strtoull(need("--rows").c_str(), nullptr, 10);
         else if (a == "--cols") k_cols = (uint32_t) std::strtoul(need("--cols").c_str(), nullptr, 10);
+        else if (a == "--src-type") src_type_str = need("--src-type");
         else if (a == "--dst-type") dst_type_str = need("--dst-type");
         else if (a == "--threads") threads = std::atoi(need("--threads").c_str());
         else if (a == "--version") {
-            std::printf("architec-ds4-quant-1.12.0\n");
+            std::printf("architec-ds4-quant-1.20.0\n");
             return 0;
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", a.c_str());
@@ -881,12 +1541,33 @@ int main(int argc, char** argv) {
 
     if (selftest) return run_selftest();
 
+    const int n_threads = (threads > 0) ? threads : (int) (std::max)(1u, std::thread::hardware_concurrency());
+    if (calib_dspark) {
+        return run_calib_dspark_head(trace_path, in_path, out_path, calib_mode, conf_off, w1_off, w2_off,
+                                     calib_D, calib_R, calib_V, ascii_mask_path,
+                                     lambda_conf, lambda_markov_ja, lambda_markov_ascii,
+                                     epochs_markov, epochs_conf, n_threads);
+    }
+
+    int32_t src_type = 39;
+    if (src_type_str == "MXFP4" || src_type_str == "mxfp4" || src_type_str == "39") src_type = 39;
+    else if (src_type_str == "Q6_K" || src_type_str == "q6_k" || src_type_str == "14") src_type = 14;
+    else if (src_type_str == "Q5_K" || src_type_str == "q5_k" || src_type_str == "13") src_type = 13;
+    else if (src_type_str == "Q8_0" || src_type_str == "q8_0" || src_type_str == "8") src_type = 8;
+    else if (src_type_str == "F32" || src_type_str == "f32" || src_type_str == "0") src_type = 0;
+    else if (src_type_str == "BF16" || src_type_str == "bf16" || src_type_str == "30") src_type = 30;
+    else {
+        std::fprintf(stderr, "Unsupported --src-type '%s' (expected MXFP4, Q6_K, Q5_K, Q8_0, F32, BF16)\n", src_type_str.c_str());
+        return 2;
+    }
+
     int32_t dst_type = 0;
     if (dst_type_str == "IQ2_XXS" || dst_type_str == "iq2_xxs" || dst_type_str == "16") dst_type = 16;
     else if (dst_type_str == "IQ1_S" || dst_type_str == "iq1_s" || dst_type_str == "19") dst_type = 19;
     else if (dst_type_str == "IQ2_S" || dst_type_str == "iq2_s" || dst_type_str == "22") dst_type = 22;
+    else if (dst_type_str == "Q4_K" || dst_type_str == "q4_k" || dst_type_str == "12") dst_type = 12;
     else {
-        std::fprintf(stderr, "Unsupported --dst-type '%s' (expected IQ2_XXS, IQ1_S or IQ2_S)\n", dst_type_str.c_str());
+        std::fprintf(stderr, "Unsupported --dst-type '%s' (expected IQ2_XXS, IQ1_S, IQ2_S or Q4_K)\n", dst_type_str.c_str());
         return 2;
     }
     if (in_path.empty() || out_path.empty() || n_rows == 0 || k_cols == 0 || (k_cols % QK_K) != 0) {
@@ -894,11 +1575,12 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    const int n_threads = (threads > 0) ? threads : (int) (std::max)(1u, std::thread::hardware_concurrency());
-    const size_t src_rb = mxfp4_row_bytes(k_cols);
+    const size_t src_rb = (src_type == 39) ? mxfp4_row_bytes(k_cols)
+                                           : own::cpu::traits::row_size(src_type, (int64_t) k_cols);
     const size_t nblk = k_cols / QK_K;
     const size_t dst_rb = (dst_type == 16) ? (nblk * sizeof(block_iq2_xxs))
                         : (dst_type == 22) ? (nblk * sizeof(block_iq2_s))
+                        : (dst_type == 12) ? (nblk * sizeof(block_q4_K))
                                            : (nblk * sizeof(block_iq1_s));
 
     std::unique_ptr<Iq2XxsTables> tbl2;
@@ -906,7 +1588,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<Iq2STables> tbl2s;
     if (dst_type == 16) tbl2 = std::make_unique<Iq2XxsTables>();
     else if (dst_type == 22) tbl2s = std::make_unique<Iq2STables>();
-    else tbl1 = std::make_unique<Iq1STables>();
+    else if (dst_type == 19) tbl1 = std::make_unique<Iq1STables>();
 
     std::ifstream fin(in_path, std::ios::binary);
     if (!fin) {
@@ -964,7 +1646,11 @@ int main(int argc, char** argv) {
                 for (uint64_t r = r0; r < r1; ++r) {
                     const uint8_t* sptr = in_buf.data() + (size_t) r * src_rb;
                     uint8_t* dptr = out_buf.data() + (size_t) r * dst_rb;
-                    dequantize_row_mxfp4_cpu(sptr, frow.data(), k_cols);
+                    if (src_type == 39) {
+                        dequantize_row_mxfp4_cpu(sptr, frow.data(), k_cols);
+                    } else {
+                        own::cpu::traits::to_float(src_type, sptr, frow.data(), (int64_t) k_cols);
+                    }
                     const bool sample_snr = (((done_rows + r) & 63ull) == 0ull);
                     if (dst_type == 16) {
                         auto* qblk = reinterpret_cast<block_iq2_xxs*>(dptr);
@@ -984,6 +1670,16 @@ int main(int argc, char** argv) {
                         if (sample_snr) {
                             for (size_t b = 0; b < nblk; ++b) {
                                 dequant_block_iq2_s_ref(qblk[b], dec.data() + b * QK_K);
+                            }
+                        }
+                    } else if (dst_type == 12) {
+                        auto* qblk = reinterpret_cast<block_q4_K*>(dptr);
+                        for (size_t b = 0; b < nblk; ++b) {
+                            quantize_block_q4_K(frow.data() + b * QK_K, qblk[b]);
+                        }
+                        if (sample_snr) {
+                            for (size_t b = 0; b < nblk; ++b) {
+                                dequant_block_q4_K_ref(qblk[b], dec.data() + b * QK_K);
                             }
                         }
                     } else {

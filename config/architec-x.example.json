@@ -26,6 +26,8 @@
     "auto",
     "--dspark-tree-gear-policy",
     "dynamic",
+    "--dspark-draft-temp-scale",
+    "auto",
     "--max-ctx",
     "262144",
     "--l2-gb",

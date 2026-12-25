@@ -926,7 +926,7 @@ static void test11_dynamic_l1_promote_demote_and_backing() {
 }
 
 static void test12_stochastic_draft_temp_scale_lossless() {
-    std::puts("[12] Phase XT-7A: Lossless stochastic draft_temp_scale (0.3, 0.5, 1.0) Rejection Sampling TV & Chi-Sq");
+    std::puts("[12] Phase XT-7A/XT-11A: Lossless stochastic draft_temp_scale (0.3, 0.5, 0.65, 1.0) Rejection Sampling TV & Chi-Sq");
     archi_own::lang_guard::BiasGroupRegistry reg;
     std::string gerr;
 
@@ -942,10 +942,10 @@ static void test12_stochastic_draft_temp_scale_lossless() {
     const std::vector<int32_t> empty_recent;
 
     const float t_target = 0.6f;
-    const float scales[3] = {0.30f, 0.50f, 1.00f};
-    double max_q_peak[3] = {0.0, 0.0, 0.0};
+    const float scales[4] = {0.30f, 0.50f, 0.65f, 1.00f};
+    double max_q_peak[4] = {0.0, 0.0, 0.0, 0.0};
 
-    for (int si = 0; si < 3; ++si) {
+    for (int si = 0; si < 4; ++si) {
         const float sc = scales[si];
         archi_ds4::Ds4ServeSampling sp{};
         sp.base.temperature = t_target;
@@ -1001,7 +1001,7 @@ static void test12_stochastic_draft_temp_scale_lossless() {
         CHECK(chi2 < chi2_limit);
     }
     // Sharper draft temperature must monotonically increase top-1 proposal mass
-    CHECK(max_q_peak[0] > max_q_peak[1] && max_q_peak[1] > max_q_peak[2]);
+    CHECK(max_q_peak[0] > max_q_peak[1] && max_q_peak[1] > max_q_peak[2] && max_q_peak[2] > max_q_peak[3]);
 }
 
 static void test13_l1_hysteresis_policy() {

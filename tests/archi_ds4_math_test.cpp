@@ -990,6 +990,30 @@ void test9_xt10c_cold_recovery_and_m4_minitree() {
     CHECK(check_in_place_compaction_invariant(path_rescue, 2u, meta, 4u));
 }
 
+void test10_xt11a_auto_draft_temp_scale() {
+    using namespace archi_own::ds4_tree;
+    // Boundary & linear interpolation checks for auto=true
+    CHECK(std::fabs(resolve_dspark_draft_temp_scale(0.00f, true, 0.50f) - 1.00f) < 1e-6f);
+    CHECK(std::fabs(resolve_dspark_draft_temp_scale(0.10f, true, 0.50f) - 1.00f) < 1e-6f);
+    CHECK(std::fabs(resolve_dspark_draft_temp_scale(0.15f, true, 0.50f) - 1.00f) < 1e-6f);
+    // Midpoint T=0.275 -> 1.0 - 0.5 * 0.35 = 0.825
+    CHECK(std::fabs(resolve_dspark_draft_temp_scale(0.275f, true, 0.50f) - 0.825f) < 1e-6f);
+    CHECK(std::fabs(resolve_dspark_draft_temp_scale(0.40f, true, 0.50f) - 0.65f) < 1e-6f);
+    CHECK(std::fabs(resolve_dspark_draft_temp_scale(0.60f, true, 0.50f) - 0.65f) < 1e-6f);
+    CHECK(std::fabs(resolve_dspark_draft_temp_scale(1.00f, true, 0.50f) - 0.65f) < 1e-6f);
+    // Explicit override (auto=false)
+    CHECK(std::fabs(resolve_dspark_draft_temp_scale(0.60f, false, 0.50f) - 0.50f) < 1e-6f);
+    CHECK(std::fabs(resolve_dspark_draft_temp_scale(0.60f, false, 1.00f) - 1.00f) < 1e-6f);
+    // Parser checks
+    bool is_auto = false;
+    float sc = 0.0f;
+    CHECK(parse_dspark_draft_temp_scale("auto", is_auto, sc) && is_auto && std::fabs(sc - 1.0f) < 1e-6f);
+    CHECK(parse_dspark_draft_temp_scale("0.65", is_auto, sc) && !is_auto && std::fabs(sc - 0.65f) < 1e-6f);
+    CHECK(!parse_dspark_draft_temp_scale("0.0", is_auto, sc));
+    CHECK(!parse_dspark_draft_temp_scale("-0.5", is_auto, sc));
+    CHECK(!parse_dspark_draft_temp_scale("bogus", is_auto, sc));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1006,6 +1030,7 @@ int main(int argc, char** argv) {
     test7_mixed_cpu_pcie_split();
     test8_xt9c_tree_gear_controller_and_l1_policy();
     test9_xt10c_cold_recovery_and_m4_minitree();
-    std::puts("archi_ds4_math_test: ALL 9 TEST GROUPS PASSED");
+    test10_xt11a_auto_draft_temp_scale();
+    std::puts("archi_ds4_math_test: ALL 10 TEST GROUPS PASSED");
     return 0;
 }
