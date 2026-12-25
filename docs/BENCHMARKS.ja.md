@@ -1,6 +1,6 @@
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: MIT -->
-# ArcHitecture-core — 実測ベンチマーク結果（v1.19.0）
+# ArcHitecture-core — 実測ベンチマーク結果（v1.20.0）
 
 [English](BENCHMARKS.md) | **日本語**
 
@@ -32,11 +32,11 @@
   - 推論カーネル同一性が検証された長尺・多問ベンチマーク（300 問日本語純度、24 問推論、6,000〜6,400 トークン耐久、4 並列スループット、温 JIT 交差 Prefill 等）は、同一プリセットの確定一次実測値を継承しています。
   - 当該プリセット単体での実測が存在しない項目に限り、同系エンジン・同系モデルの他プリセット実測値をセル内に `参考（同系 F 実測: ...）` のように明示して併記しています（当該プリセット実測とは厳密に区別しています）。
 
-## 2. 全系統・全 5 推論エンジン横断総括比較（`v1.19.0` 確定実測）
+## 2. 全系統・全 5 推論エンジン横断総括比較（`v1.20.0` 確定実測）
 
-### 2.0 `v1.19.0` 全系統最新ヘッドライン比較（Desktop B70 ＆ Laptop 258V 32 GB UMA）
+### 2.0 `v1.20.0` 全系統最新ヘッドライン比較（Desktop B70 ＆ Laptop 258V 32 GB UMA）
 
-| 系統 / プロファイル | 対象モデル・量子化 | バイナリ（確定版・サイズ） | 基準環境 | 常駐枠 / メモリ指標 | 最新代表 Decode 速度（一次実測） | 主な強化（`v1.16.4〜v1.19.0`） |
+| 系統 / プロファイル | 対象モデル・量子化 | バイナリ（確定版・サイズ） | 基準環境 | 常駐枠 / メモリ指標 | 最新代表 Decode 速度（一次実測） | 主な強化（`v1.16.4〜v1.20.0`） |
 |---|---|---|---|---|---|---|
 | **`ArcHitecture-H`** | `Qwen3.8-Flash-Next` (`UD-IQ4_XS`) | `architec.exe` (`core-1.14.0`, `28.86 MiB`) | B70 32 GB + 64 GB | `9,331〜9,355` 枠 / 空き `1,101 MiB` | 短文 **`84.05`** / 32K **`89.07`** / 64K **`82.04`** / 128K **`78.34`** / 252K **`72.06 tok/s`**（4 課題加重 `80.88`） | `partial_resident_cold` 適応窓（CPU 待ち `49%→20–30%`）、`EvictionGuard` |
 | **`ArcHitecture-N`** | `Qwen3.8-Flash-Next` (`GSQ-RCO-IQ3_S`) | `architec.exe` (`core-1.14.0`, `28.86 MiB`) | B70 32 GB + 64 GB | **`11,643`** 枠 / 空き `1,023 MiB` | 短文 **`101.40`** / 32K **`83.32`** / 252K **`77–80 tok/s`**（CPU 待ち **`9.0%`**） | `partial_resident_cold` 適応窓で 397B 短文 100 tok/s 突破、`EvictionGuard` |
@@ -48,7 +48,7 @@
 | **`ArcHitecture-M5`** | `Mistral 5 Nano` (`95B-A7B MXFP4`) | `architec-m5.exe` (`m5-1.17.0`, `2.68 MiB`) | B70 32 GB + 64 GB（実使用 13–26 GB） | `L1=8,038` / 空き `1,363 MiB` / `w_bf16=0 B` | `ja_prose` **`82.32`** / Creative **`74.12`** / `tool_json` **`66.08`** / 8 条件平均 **`66.00 tok/s`**（`+11.80%`） | Phase M5-XT：ゼロスクラッチ FP8 XMX Prefill、`WG=16 R2` Verify、4-Gear、Greedy `52/52`、`EvictionGuard` |
 | **`ArcHitecture-MG`（B70）** | `Muse Glimmer 1.5 30B`（`UD-Q4_K_XL` / `IQ3_XXS`） | `architec-mg.exe` (`mg-1.16.4`, `4.17 MiB`) | B70 32 GB | 空き `11,303 MiB` (`Q4`) / `21,902 MiB` (`IQ3`) | `Q4_K_XL`: W2 **`169.03`** / W1 **`97.11`**<br/>`IQ3_XXS`: W2 **`79.21`** / W1 **`44.67 tok/s`** | Phase MG-6/6.1：純 MIT GSQ-RCO 全 15 型 SLM `KC=128 GRF-128` XMX＋DFlash `Q6_K` XMX、スピル `0 B` |
 | **`ArcHitecture-MG`（258V UMA）** | `Muse Glimmer 1.5 30B` (`GSQ-RCO-IQ3_XXS`) | `architec-mg.exe` (`mg-1.16.4`, `4.17 MiB`) | 258V 32 GB UMA（18/24 GB 枠） | WorkingSet **`11.791 GiB`**（`-9.2 GiB`） / オンデマンド Vision `0 B` 解放 | PL1 W2 **`17.83`** / W1 **`9.57`** / 4K Prefill **`51.80 tok/s`** | 258V 部分 `MapViewOfFile` 二重常駐解消、オンデマンド Vision、`S ⇄ MG` デュアル主力 |
-| **`ArcHitecture-X`** | `DeepSeek-V4.1` (`748B UD-IQ1_S + MXFP8`) | `architec-ds4.exe` (`ds4-1.19.0`, `6.53 MiB`) | B70 32 GB + 64 GB + Dual-NVMe | **`L1=3,116〜3,123`** 枠（`+464`）＋ **`Full L2=5,356`** 枠（`37.49 GiB`, **`66.2%`** 常駐） | 純日本語 4 課題 OFF（動的 L1）：**`13.19 tok/s`**（Full L2 純 JA, `12.03–14.12`）／ **`12.73 tok/s`**（Full L2 RRF, C++ `12.49`・JSON `13.72`）／ **`12.31 tok/s`**（16 GiB L2）；Thinking ON 512 tok **`10.60 tok/s`**（`4/4` 全閉鎖） | **Phase XT-10**：Zero-VRAM-Steal DSpark（Active-Only DMA Staging）・Win32 Job Object Full-L2 ガード・JA/RRF `STRP v1`・`FP32 SG16 R2`/FusedGU・Greedy **`640/640`**・Inline Thinking Budget Close・Tool `8/8`・JSON `6/6`・Vision `6/6` |
+| **`ArcHitecture-X`** | `DeepSeek-V4.1` (`748B UD-IQ1_S + MXFP8`) | `architec-ds4.exe` (`ds4-1.20.0`, `6.98 MiB`) | B70 32 GB + 64 GB + Dual-NVMe | **`L1=3,113〜3,123`** 枠（`+464`）＋ **`Full L2=5,356`** 枠（`37.49–39.50 GiB`, **`66.2%`** 常駐） | **XT-11A `auto`（既定 ON・無損失）**: `JA4 T=0.6` **`13.304 tok/s`**（`+15.9%` vs `11.480`）・`eval_cpp` **`11.247`**（`+11.0%`）・`eval_json` **`14.676`**（`+5.6%`）・`T=0.0` `13.088–13.308`（`eff scale=1.0`, `TV=0.00193`）；Thinking ON 512 tok **`10.60 tok/s`**（`4/4` 全閉鎖） | **Phase XT-11**：数学的無損失 `--dspark-draft-temp-scale auto` 既定 ON・フルネイティブ `Q4_K` カーネル内蔵（`ocloc bmg 962/962 0 B` スピル）・オプトイン DSpark/Dense ツール同梱（原本 `dense.bin`/`dspark` 既定維持）＋ XT-10 Zero-VRAM-Steal DSpark・Greedy **`640/640`**・Tool `8/8`・JSON `6/6`・Vision `6/6` |
 
 ### 2.1 メインラインナップ（`H / N / L / F / F-loop / S`）最新統一比較（`v1.18.0` 確定バイナリ）
 
@@ -396,24 +396,24 @@ Desktop Arc Pro B70 側では dGPU 判定により UMA パスは自動非活性�
 | W4 日本語自由対話（`T=1.0`, `g3=0`） | `12.98` | **`15.83 tok/s`** | **`+22.0%`** | `3.29` | **`4.07 tok/s`**（PL2 `4.52`） | **`+23.7%`**（PL2 `+38.7%`） |
 | 4K Prefill | `429.10` | **`464.15 tok/s`** | `+8.2%` | `21.40` | **`51.80 tok/s`** | **`+142.1%`** |
 
-## 10. `ArcHitecture-X`（`DeepSeek-V4.1-Flash-1214` 748B `UD-IQ1_S + MXFP8` Dual-NVMe / Phase XT-10）
+## 10. `ArcHitecture-X`（`DeepSeek-V4.1-Flash-1214` 748B `UD-IQ1_S + MXFP8` Dual-NVMe / Phase XT-10 ＆ XT-11）
 
 ### 10.1 共通 12 項目スコアカード（Desktop B70 32 GB + 64 GB DDR5 + Dual-NVMe）
 
-| 項目 | 実測値・仕様（`architec-ds4-1.19.0` / `v1.19.0` 確定バイナリ） |
+| 項目 | 実測値・仕様（`architec-ds4-1.20.0` / `v1.20.0` 確定バイナリ） |
 |---|---|
-| 1. モデル・バイナリ | `DeepSeek-V4.1-Flash-1214`（748B `UD-IQ1_S` P320 + `MXFP8` Engram + Compact DSpark `IQ2_XXS`） / `architec-ds4.exe`（`architec-ds4-1.19.0`, `6,848,512 B` / `6.53 MiB`, `MIT`, SPIR-V `9` イメージ, `3,729,400 B`, `435` エントリ, `CO=0, NC=0`, `ocloc bmg` 全 `878` カーネルスピル `0 B`）＋ 純 CPU `architec-ds4-vision.exe`（`338,944 B`, VRAM `0 B`） |
+| 1. モデル・バイナリ | `DeepSeek-V4.1-Flash-1214`（748B `UD-IQ1_S` P320 + `MXFP8` Engram + Compact DSpark `IQ2_XXS`） / `architec-ds4.exe`（`architec-ds4-1.20.0`, `7,318,528 B` / `6.98 MiB`, `MIT`, SPIR-V `9` イメージ, `4,049,372 B`, `477` エントリ, `CO=0, NC=0`, `ocloc bmg` 全 `962` カーネルスピル `0 B`）＋ `architec-ds4-quant.exe`（`architec-ds4-quant-1.20.0`, `292,352 B`）＋ 純 CPU `architec-ds4-vision.exe`（`338,944 B`, VRAM `0 B`） |
 | 2. 機材・電力枠 | Desktop AMD Zen 5 + 64 GB DDR5 + Intel Arc Pro B70 32 GB + 別物理 Dual-NVMe（電力上限なし） |
 | 3. コンテキスト・KV | 最大 252K（262,144 tok, `csa2_fp4` 圧縮 KV キャッシュ）；Prefill 実測確認済み短文〜8K（`--prefill-chunk 2048`） |
 | 4. 起動速度 | 16 GiB L2 Fast-Load Engine Init **`21.70–23.77 s`**・Warm API Ready **`24.39 s`**（HTTP CVec+Vision 込）；Full L2（`37.49 GiB`, `5,356` 枠）Engine Init **`31.82 s`**（Wall Ready **`32.27 s`**） |
 | 5. メモリ常駐 | **`L1` VRAM 常駐**: **`3,116〜3,123` 枠**（Zero-VRAM-Steal DSpark Active-Only DMA Staging `0.88 GiB` VRAM + `3.26 GiB` Host Pinned USM により旧 `2,659` 枠から **`+464` 枠** 拡張）、`Ds4XmxScratch` `4.00 MiB`、空き VRAM **`1,398 MiB`**（HTTP 実測）<br/>**`L2` DDR5 常駐**: Full L2（`--l2-gb 42.5` → OS/Job Object ガード実効 `37.49 GiB`）**`5,356` 枠**（L1+L2 計 `8,479/12,800`＝**`66.2%` 常駐**、起動後空き物理 RAM **`6.183 GiB`**）／ 16 GiB 制約構成 `2,303` 枠（起動後空き物理 RAM `27.56–27.66 GiB`） |
 | 6. コンテキスト長別 Prefill TTFT | 短文（`64 tok`） **`3.99 s`**（`16.05 tok/s`）、**`1K` (`1,024 tok`) `6.72 s`（`152.40 tok/s`）**、**`4K` (`4,096 tok`) `15.36 s`（`266.70 tok/s`）**、**`8K` (`8,192 tok`) `27.74 s`（`295.28 tok/s`）**（XT-9A 継承） |
-| 7. 単発 Decode 速度 | **純日本語 4 課題 OFF（256 tok, 動的 L1）**: Full L2 純 JA 較正 **平均 `13.19 tok/s`**（`12.03〜14.12`, `v1.18.0` `10.60` 比 **`+24.4%`**）／ Full L2 RRF 汎用較正 **平均 `12.73 tok/s`**（`11.37〜13.45`, C++ **`12.49`**・JSON **`13.72 tok/s`**）／ 16 GiB L2 同一条件 **平均 `12.31 tok/s`**（**`+16.1%`**, 固定 L1 **`11.11 tok/s`** [`+22.4%`]）<br/>**Thinking ON（512 tok, Inline Close `think_budget=224`）**: Full L2 **平均 `10.60 tok/s`**（**`+25.7%`**, `4/4` 全閉鎖＆日本語完走）／ 16 GiB L2 **平均 `9.46 tok/s`**（`4/4` 全閉鎖＆日本語完走） |
+| 7. 単発 Decode 速度 | **Phase XT-11A（`--dspark-draft-temp-scale auto` 既定 ON・原本 `dense.bin`/`dspark` 無損失）**: `JA4 T=0.6` **`11.480 → 13.304 tok/s`（`+15.9%`**, `13.37 / 13.73 / 13.07 / 13.04`）、`eval_cpp` **`10.135 → 11.247 tok/s`（`+11.0%`）**、`eval_json` **`13.896 → 14.676 tok/s`（`+5.6%`）**、`JA4 T=0.0` `13.088 tok/s`（`eff scale=1.0`, `TV=0.00193 < 0.006`）<br/>**純日本語 4 課題 OFF（`T=0.0`, 256 tok, 動的 L1, XT-10 基準）**: Full L2 純 JA 較正 **平均 `13.19 tok/s`**（`12.03〜14.12`, `v1.18.0` `10.60` 比 **`+24.4%`**）／ Full L2 RRF 汎用較正 **平均 `12.73 tok/s`**（`11.37〜13.45`, C++ **`12.49`**・JSON **`13.72 tok/s`**）／ 16 GiB L2 同一条件 **平均 `12.31 tok/s`**（**`+16.1%`**, 固定 L1 **`11.11 tok/s`** [`+22.4%`]）<br/>**Thinking ON（512 tok, Inline Close `think_budget=224`）**: Full L2 **平均 `10.60 tok/s`**（**`+25.7%`**, `4/4` 全閉鎖＆日本語完走）／ 16 GiB L2 **平均 `9.46 tok/s`**（`4/4` 全閉鎖＆日本語完走） |
 | 8. DSpark 受理率・前進数 $\tau$ | 純日本語 OFF 動的 L1（Full L2 純 JA）：受理率 **`72.91%`**・$\tau = \mathbf{2.379}$ tok/round（16 GiB L2：`73.37%`・$\tau = 2.481$）；Thinking ON 動的 L1（Full L2）：受理率 `67.77%`・$\tau = 2.229$；RRF 汎用 C++/JSON：$\tau = 3.49 / 4.47$ |
 | 9. Verify 最適化・不変性・4-Gear | ゼロ誤差 FP32 `1-SG WG=16 RPerSg=2` ＋ `Fused Gate+Up+SwiGLU`（`M=2..8, N >= 1024`）：Strict Greedy Parity（DSpark OFF vs XT-10 ON）**`640/640`（`100.0%` 完全一致）**；Full L2 純 JA 動的 L1 Verify **`166.21 ms/r`**（`dense_trunk 75.44 ms` / MoE+DMA **`90.77 ms/r`** [`-31.4%` vs `v1.18.0` `132.38 ms/r`] / `draft 13.78 ms` / L1 **`83.15%`** / L2 `10.82%` / L3 **`6.03%`**） |
 | 10. 長文出力・安定性 | 純日本語 `2,048 tok`（`3,006 文字`, `temp=0`, Thinking OFF）：`word4 = 1.0000`、`ja_seg4 = 1.0000`、`line4 = 1.0000`、`win32 = 1.0000`、無限ループ `0`、文字化け `0`、`</think>` 露出 `0`、`EvictionGuard` ＋ Win32 Job Object コミットガード統合 |
 | 11. 日本語純度 | 日本語代表 30 問サブセット（10 カテゴリ × 3 問、`lang_guard=auto`）：**未意図異言語混入 `0/30 (0.00%)`**（`29/30` 厳密クリーン、`v1.18.0` 継承） |
-| 12. エージェント契約・5120d CVec 影響 | HTTP E2E（`architec-ds4-1.19.0`）：OpenAI **`role: "developer"` PASS**、Thinking ON 512 tok（`reasoning_effort="low"`）**`4/4 PASS`**、標準 Tool Calling **`8/8 (100%)`** ＋ 並列 `｜DSML｜` 3 同時呼出 **PASS**、厳格 `json_schema` / `json_object` **`6/6 (100%)`**、実画像純 CPU Vision **`6/6 (100%)`**（Slot 2 スモーク `3/3 PASS`、VRAM 増分 `0 B`）；`5120d` Rank-2 CVec 交互 2 回速度影響 **`-2.13%`** |
+| 12. エージェント契約・5120d CVec 影響 | HTTP E2E（`architec-ds4-1.20.0` / `1.19.0`）：OpenAI **`role: "developer"` PASS**、Thinking ON 512 tok（`reasoning_effort="low"`）**`4/4 PASS`**、標準 Tool Calling **`8/8 (100%)`** ＋ 並列 `｜DSML｜` 3 同時呼出 **PASS**、厳格 `json_schema` / `json_object` **`6/6 (100%)`**、実画像純 CPU Vision **`6/6 (100%)`**（Slot 2 スモーク `3/3 PASS`、VRAM 増分 `0 B`）；`5120d` Rank-2 CVec 交互 2 回速度影響 **`-2.13%`** |
 
 ### 10.2 純日本語 4 課題スイート比較（`v1.18.0` vs `v1.19.0` 16 GiB L2 vs `v1.19.0` Full L2 `37.49 GiB`、B70 実測）
 
@@ -459,7 +459,24 @@ Desktop Arc Pro B70 側では dGPU 判定により UMA パスは自動非活性�
 | `r2=0, mt=0` | `11.00 tok/s` | `12.68 tok/s` | `11.84 tok/s` | `75.73 ms/r` | `r2=1` が一貫優位 |
 | `r2=0, mt=1` / `r2=1, mt=1` | `10.59` / `10.56` | `12.72` / `12.18` | `11.66` / `11.37` | `76.37` / `75.53` | `mt=1` は `--gear1-minitree 1` オプトイン温存 |
 
-> **帯域上限に関する技術注記**: Phase XT-10 により純日本語動的 L1 の MoE+DMA 処理時間は **`132.4 ms/r → 90.8 ms/r`（`-31.4%`）** へ大幅に短縮されました。残る Verify 時間の約半分（**`~75.2–75.4 ms/r`**）は全 40 層合計 **`6.76 GiB`** の Dense Trunk 重み（Attention / Shared Expert / Router）を Arc Pro B70 の GDDR6 メモリ帯域から毎ラウンド読み出す物理下限に近づいており、これ以上の大幅短縮は量子化ビット幅削減やさらなるドラフト受理長 $\tau$ 向上の領域となります。なお、Phase XT-10 の全最適化適用状態でも DSpark OFF 対 ON の厳密 Greedy Parity は **`640/640`（`100.0%` 完全一致）** を維持しています。
+> **帯域上限に関する技術注記**: Phase XT-10 により純日本語動的 L1 の MoE+DMA 処理時間は **`132.4 ms/r → 90.8 ms/r`（`-31.4%`）** へ大幅に短縮されました。残る Verify 時間の約半分（**`~75.2–75.4 ms/r`**）は全 40 層合計 **`6.76 GiB`** の Dense Trunk 重み（Attention / Shared Expert / Router）を Arc Pro B70 の GDDR6 メモリ帯域から毎ラウンド読み出す物理下限に近づいており、これ以上の大幅短縮は量子化ビット幅削減やさらなるドラフト受理長 $\tau$ 向上の領域となります。なお、Phase XT-10/XT-11 の全最適化適用状態でも DSpark OFF 対 ON の厳密 Greedy Parity は **`640/640`（`100.0%` 完全一致）** を維持しています。
+
+### 10.4 Phase XT-11 実測アブレーション・物理帯域知見 ＆ 既定無損失裁定（B70 実測）
+
+Phase XT-11（`architec-ds4-1.20.0` / `architec-ds4-quant-1.20.0`）では、数学的無損失の `T>0` ドラフト鋭敏化（XT-11A）、DSpark 出力段日本語自己蒸留（XT-11B）、およびフルネイティブ `Q4_K` Dense Trunk 量子化（XT-11C/D）の 4 アーム比較および Q1〜Q6 品質ハードゲート監査を Desktop B70 上で実施しました。品質劣化ゼロを最優先し、**`v1.20.0` では XT-11A（`--dspark-draft-temp-scale auto`）を既定 ON、原本 `dense.bin`（`7,099,482,112 B`）および原本 `dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf`（`4,261,023,712 B`）を無改変の既定維持** と裁定しています。
+
+**1. XT-11A 既定 ON（数学的無損失 `--dspark-draft-temp-scale auto`）＆ XT-11C/D 4 アーム比較（Full L2 `39.50 GiB`, 動的 L1, 原本 DSpark）**
+
+| Arm | 構成 | L1 枠 | `JA4 T=0.0` 平均 | `trunk` | `JA4 T=0.6` 平均（vs Arm 0） | `T=0.6` 内訳（`prose / sum / rev / logic`） | `eval_cpp` | `eval_json` | 既定採否 |
+|---|---|---:|---:|---:|---:|---|---:|---:|---|
+| **Arm 0** | `v1.19.0` 基準（`sc=1.0`, 原本 dense） | `3,113` | `13.308 tok/s` | `75.28 ms/r` | `11.480 tok/s`（基準） | `12.34 / 12.98 / 10.77 / 9.84` | `10.135` | `13.896` | 旧基準 |
+| **Arm 1** | **XT-11A `auto`（原本 dense, 既定 ON）** | `3,113` | `13.088 tok/s`（`eff scale=1.0`） | `75.10 ms/r` | **`13.304 tok/s`（`+15.9%`）** | **`13.37 / 13.73 / 13.07 / 13.04`** | **`11.247`（`+11.0%`）** | **`14.676`（`+5.6%`）** | **既定採用（`TV=0.00193 < 0.006`）** |
+| **Arm 2** | XT-11A + `tier1_shexp`（`-476.54 MB`） | `3,184`（`+71`） | `12.990 tok/s` | `75.17 ms/r` | `13.281 tok/s`（`+15.7%`） | `12.94 / 13.48 / 12.46 / 14.24` | `10.324`（`+1.9%`） | `14.107`（`+1.5%`） | オプトイン（Q1〜Q6 全 PASS） |
+| **Arm 3** | XT-11A + `tier2_shexp_mla`（`-1,484.88 MB`） | `3,293`（`+180`） | `13.825 tok/s` | `72.48 ms/r`（`-2.80`） | `14.297 tok/s`（`+24.5%`） | `14.65 / 15.21 / 12.47 / 14.87` | `10.998`（`+8.5%`） | `14.816`（`+6.6%`） | **既定不採用（Q1 反復ループ FAIL）** |
+
+- **XT-11A 数学的無損失の根拠**: `--dspark-draft-temp-scale auto`（`T <= 0.15 -> 1.0`, `0.15..0.40` 線形補間, `T >= 0.40 -> 0.65`）は目標検証分布を厳密に不偏維持（実測 `TV=0.00193 < 0.006`、`T=0.0` 時は実効 `eff scale=1.0`）したまま、`JA4 T=0.6` **`11.480 -> 13.304 tok/s (+15.9%)`**、`eval_cpp` **`10.135 -> 11.247 (+11.0%)`**、`eval_json` **`13.896 -> 14.676 (+5.6%)`** の大幅高速化を実現します。
+- **XT-11B オプトイン知見（`tools/calibrate_ds4_dspark_ja_head.py`）**: 日本語自己蒸留済み `dspark-*-ja-v1.gguf`（`both`：`conf`+`markov`）は `JA4 T=0.6` で **`14.287 tok/s`**（`ja_summary 15.35`）に達したものの、`eval_cpp` が **`9.747`（`-3.8%`）** となり `-3%` Kill-Switch に抵触したため既定不採用とし、原本 DSpark 維持＋オプトインツール同梱としました。
+- **XT-11C/D 物理知見 ＆ 注意事項（`tools/ds4_quantize_dense_trunk.py`）**: Arc Pro B70 の GDDR6 実効帯域 `~400 GB/s` 環境では、`tier2_shexp_mla`（`-1,484.88 MB`）でも `trunk` 時間短縮は **`75.28 -> 72.48 ms/r`（`-2.80 ms/r`）** に留まります。さらに Slot 2c の **Q1 2,048-tok 日本語長文 Greedy（`T=0.0, lang_guard=off`）で `tier2_shexp_mla` は反復ループ FAIL（`loop=1, char4=0.162021`）** を起こしたため既定不採用としました（`tier1_shexp` `-476.54 MB` は Q1〜Q6 全 PASS、`loop=0, char4=0.862438`, `fffd=0, leaks=0`）。`architec-ds4.exe` 自体はフルネイティブ `Q4_K` カーネル（`ocloc bmg` `962/962` スピル `0 B`、Greedy `640/640` 完全一致）および `--dense-bin` / `--dense-index` オプトイン上書き機能を内蔵しています。
 
 ## 11. ランタイム制御・マルチモーダル共通性能
 

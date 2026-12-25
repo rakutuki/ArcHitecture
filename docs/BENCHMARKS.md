@@ -1,6 +1,6 @@
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: MIT -->
-# ArcHitecture-core — Verified Benchmarks (v1.19.0)
+# ArcHitecture-core — Verified Benchmarks (v1.20.0)
 
 **English** | [日本語](BENCHMARKS.ja.md)
 
@@ -32,11 +32,11 @@ Low-RAM (32 GB) scaling uses controlled host memory ballooning, and 10–24 GB V
   - For long-horizon and multi-question benchmarks (300-prompt Japanese purity, 24-question reasoning, 6,000–6,400-token endurance, 4-way parallel throughput, and warm-JIT interleaved Prefill) where inference-kernel equivalence has been verified, primary measurements from the same profile are carried forward directly into the tables.
   - Only where a profile has no standalone measurement for a specific cell is a measurement from a closely related profile (same engine/model family) shown explicitly as `Ref. (F measured: ...)` so it is never confused with a native measurement of that profile.
 
-## 2. Executive Cross-Engine & Cross-Profile Comparison (`v1.19.0` Verified)
+## 2. Executive Cross-Engine & Cross-Profile Comparison (`v1.20.0` Verified)
 
-### 2.0 `v1.19.0` Full-Fleet Headline Summary (Desktop B70 & Laptop 258V 32 GB UMA)
+### 2.0 `v1.20.0` Full-Fleet Headline Summary (Desktop B70 & Laptop 258V 32 GB UMA)
 
-| Profile | Model & Quant | Binary (Frozen Version & Size) | Reference Hardware | Residency / Memory | Headline Decode Throughput (Primary Measured) | Key Advances (`v1.16.4–v1.19.0`) |
+| Profile | Model & Quant | Binary (Frozen Version & Size) | Reference Hardware | Residency / Memory | Headline Decode Throughput (Primary Measured) | Key Advances (`v1.16.4–v1.20.0`) |
 |---|---|---|---|---|---|---|
 | **`ArcHitecture-H`** | `Qwen3.8-Flash-Next` (`UD-IQ4_XS`) | `architec.exe` (`core-1.14.0`, `28.86 MiB`) | B70 32 GB + 64 GB | `9,331–9,355` slots / `1,101 MiB` free | Short **`84.05`** / 32K **`89.07`** / 64K **`82.04`** / 128K **`78.34`** / 252K **`72.06 tok/s`** (4-prompt weighted `80.88`) | `partial_resident_cold` adaptive window (CPU wait `49%→20–30%`), `EvictionGuard` |
 | **`ArcHitecture-N`** | `Qwen3.8-Flash-Next` (`GSQ-RCO-IQ3_S`) | `architec.exe` (`core-1.14.0`, `28.86 MiB`) | B70 32 GB + 64 GB | **`11,643`** slots / `1,023 MiB` free | Short **`101.40`** / 32K **`83.32`** / 252K **`77–80 tok/s`** (CPU wait **`9.0%`**) | `partial_resident_cold` adaptive window breaks 100 tok/s on 397B short decode, `EvictionGuard` |
@@ -48,7 +48,7 @@ Low-RAM (32 GB) scaling uses controlled host memory ballooning, and 10–24 GB V
 | **`ArcHitecture-M5`** | `Mistral 5 Nano` (`95B-A7B MXFP4`) | `architec-m5.exe` (`m5-1.17.0`, `2.68 MiB`) | B70 32 GB + 64 GB (13–26 GB used) | `L1=8,038` / `1,363 MiB` free / `w_bf16=0 B` | `ja_prose` **`82.32`** / Creative **`74.12`** / `tool_json` **`66.08`** / 8-cond mean **`66.00 tok/s`** (`+11.80%`) | Phase M5-XT: Zero-Scratch FP8 XMX Prefill, `WG=16 R2` Verify, 4-Gear, Greedy `52/52`, `EvictionGuard` |
 | **`ArcHitecture-MG` (B70)** | `Muse Glimmer 1.5 30B` (`UD-Q4_K_XL` / `IQ3_XXS`) | `architec-mg.exe` (`mg-1.16.4`, `4.17 MiB`) | B70 32 GB | `11,303 MiB` (`Q4`) / `21,902 MiB` (`IQ3`) free | `Q4_K_XL`: W2 **`169.03`** / W1 **`97.11`**<br/>`IQ3_XXS`: W2 **`79.21`** / W1 **`44.67 tok/s`** | Phase MG-6/6.1: Pure-MIT GSQ-RCO all 15 types SLM `KC=128 GRF-128` XMX + DFlash `Q6_K` XMX, `0 B` spill |
 | **`ArcHitecture-MG` (258V UMA)** | `Muse Glimmer 1.5 30B` (`GSQ-RCO-IQ3_XXS`) | `architec-mg.exe` (`mg-1.16.4`, `4.17 MiB`) | 258V 32 GB UMA (18/24 GB cap) | WorkingSet **`11.791 GiB`** (`-9.2 GiB`) / On-demand Vision `0 B` release | PL1 W2 **`17.83`** / W1 **`9.57`** / 4K Prefill **`51.80 tok/s`** | Partial `MapViewOfFile` eliminating double residency, on-demand Vision, `S ⇄ MG` dual flagship |
-| **`ArcHitecture-X`** | `DeepSeek-V4.1` (`748B UD-IQ1_S + MXFP8`) | `architec-ds4.exe` (`ds4-1.19.0`, `6.53 MiB`) | B70 32 GB + 64 GB + Dual-NVMe | **`L1=3,116–3,123`** slots (`+464`) + **`Full L2=5,356`** slots (`37.49 GiB`, **`66.2%`** resident) | Pure-JA 4-task OFF (dynamic L1): **`13.19 tok/s`** (Full L2 pure-JA, `12.03–14.12`) / **`12.73 tok/s`** (Full L2 RRF; C++ `12.49`, JSON `13.72`) / **`12.31 tok/s`** (16 GiB L2); Thinking ON 512 tok **`10.60 tok/s`** (`4/4` closed) | **Phase XT-10**: Zero-VRAM-Steal DSpark (Active-Only DMA Staging), Win32 Job Object Full-L2 guard, JA/RRF `STRP v1`, `FP32 SG16 R2`/FusedGU, **`640/640`** Greedy, Inline Thinking Budget Close, Tool `8/8`, JSON `6/6`, Vision `6/6` |
+| **`ArcHitecture-X`** | `DeepSeek-V4.1` (`748B UD-IQ1_S + MXFP8`) | `architec-ds4.exe` (`ds4-1.20.0`, `6.98 MiB`) | B70 32 GB + 64 GB + Dual-NVMe | **`L1=3,113–3,123`** slots (`+464`) + **`Full L2=5,356`** slots (`37.49–39.50 GiB`, **`66.2%`** resident) | **XT-11A `auto` (default ON, lossless)**: `JA4 T=0.6` **`13.304 tok/s`** (`+15.9%` vs `11.480`), `eval_cpp` **`11.247`** (`+11.0%`), `eval_json` **`14.676`** (`+5.6%`), `T=0.0` `13.088–13.308` (`eff scale=1.0`, `TV=0.00193`); Thinking ON 512 tok **`10.60 tok/s`** (`4/4` closed) | **Phase XT-11**: Mathematically lossless `--dspark-draft-temp-scale auto` default ON, built-in native `Q4_K` kernels (`ocloc bmg 962/962 0 B` spill), opt-in DSpark/Dense tools bundled (original `dense.bin`/`dspark` kept default) + XT-10 Zero-VRAM-Steal DSpark, **`640/640`** Greedy, Tool `8/8`, JSON `6/6`, Vision `6/6` |
 
 ### 2.1 Main Lineup (`H / N / L / F / F-loop / S`) Unified Comparison (`v1.18.0` Verified Binaries)
 
@@ -396,24 +396,24 @@ Verified on **Desktop Intel Arc Pro B70 32 GB** and **Laptop Core Ultra 7 258V (
 | W4 Japanese Free Chat (`T=1.0`, `g3=0`) | `12.98` | **`15.83 tok/s`** | **`+22.0%`** | `3.29` | **`4.07 tok/s`** (PL2 `4.52`) | **`+23.7%`** (PL2 `+38.7%`) |
 | 4K Prefill | `429.10` | **`464.15 tok/s`** | `+8.2%` | `21.40` | **`51.80 tok/s`** | **`+142.1%`** |
 
-## 10. `ArcHitecture-X` (`DeepSeek-V4.1-Flash-1214` 748B `UD-IQ1_S + MXFP8` Dual-NVMe / Phase XT-10)
+## 10. `ArcHitecture-X` (`DeepSeek-V4.1-Flash-1214` 748B `UD-IQ1_S + MXFP8` Dual-NVMe / Phase XT-10 & XT-11)
 
 ### 10.1 Common 12-Item Scorecard (Desktop B70 32 GB + 64 GB DDR5 + Dual-NVMe)
 
-| Item | Verified Measurement / Specification (`architec-ds4-1.19.0` / `v1.19.0` Verified Binary) |
+| Item | Verified Measurement / Specification (`architec-ds4-1.20.0` / `v1.20.0` Verified Binary) |
 |---|---|
-| 1. Model & Binary | `DeepSeek-V4.1-Flash-1214` (748B `UD-IQ1_S` P320 + `MXFP8` Engram + Compact DSpark `IQ2_XXS`) / `architec-ds4.exe` (`architec-ds4-1.19.0`, `6,848,512 B` / `6.53 MiB`, `MIT`, `9` SPIR-V images, `3,729,400 B`, `435` entries, `CO=0, NC=0`, `0 B` `ocloc bmg` spill across all `878` kernels) + pure-CPU `architec-ds4-vision.exe` (`338,944 B`, `0 B` VRAM) |
+| 1. Model & Binary | `DeepSeek-V4.1-Flash-1214` (748B `UD-IQ1_S` P320 + `MXFP8` Engram + Compact DSpark `IQ2_XXS`) / `architec-ds4.exe` (`architec-ds4-1.20.0`, `7,318,528 B` / `6.98 MiB`, `MIT`, `9` SPIR-V images, `4,049,372 B`, `477` entries, `CO=0, NC=0`, `0 B` `ocloc bmg` spill across all `962` kernels) + `architec-ds4-quant.exe` (`architec-ds4-quant-1.20.0`, `292,352 B`) + pure-CPU `architec-ds4-vision.exe` (`338,944 B`, `0 B` VRAM) |
 | 2. Hardware & Power | Desktop AMD Zen 5 + 64 GB DDR5 + Intel Arc Pro B70 32 GB + Dual Physical NVMe (unconstrained desktop power) |
 | 3. Context & KV | Up to 252K (`262,144` tok, `csa2_fp4` compressed KV cache); Prefill sweep verified short through 8K (`--prefill-chunk 2048`) |
 | 4. Startup Speed | 16 GiB L2 Fast-Load Engine Init **`21.70–23.77 s`**, Warm API Ready **`24.39 s`** (HTTP w/ CVec + Vision); Full L2 (`37.49 GiB`, `5,356` slots) Engine Init **`31.82 s`** (Wall Ready **`32.27 s`**) |
 | 5. Memory Footprint | **`L1` VRAM Resident**: **`3,116–3,123` slots** (**`+464` slots** vs `2,659` via Zero-VRAM-Steal DSpark Active-Only DMA Staging: `0.88 GiB` VRAM + `3.26 GiB` Pinned Host USM), `Ds4XmxScratch` `4.00 MiB`, free VRAM **`1,398 MiB`** (HTTP measured)<br/>**`L2` DDR5 Resident**: Full L2 (`--l2-gb 42.5` → OS/Job Object guard `37.49 GiB`) **`5,356` slots** (`L1+L2 = 8,479/12,800` = **`66.2%` resident**, post-boot free physical RAM **`6.183 GiB`**) / 16 GiB constrained `2,303` slots (`27.56–27.66 GiB` free physical RAM) |
 | 6. Context-Length Prefill TTFT | Short (`64 tok`) **`3.99 s`** (`16.05 tok/s`), **`1K` (`1,024 tok`) `6.72 s` (`152.40 tok/s`)**, **`4K` (`4,096 tok`) `15.36 s` (`266.70 tok/s`)**, **`8K` (`8,192 tok`) `27.74 s` (`295.28 tok/s`)** (inherited XT-9A) |
-| 7. Single Decode Speed | **Pure-Japanese 4-Task OFF (256 tok, Dynamic L1)**: Full L2 pure-JA **mean `13.19 tok/s`** (`12.03–14.12`, **`+24.4%`** vs `v1.18.0` `10.60`) / Full L2 RRF hybrid **mean `12.73 tok/s`** (`11.37–13.45`, C++ **`12.49`** & JSON **`13.72 tok/s`**) / identical 16 GiB L2 **mean `12.31 tok/s`** (**`+16.1%`**, Fixed L1 **`11.11 tok/s`** [`+22.4%`])<br/>**Thinking ON (512 tok, Inline Close `think_budget=224`)**: Full L2 **mean `10.60 tok/s`** (**`+25.7%`**, `4/4` closed & answered in Japanese) / 16 GiB L2 **mean `9.46 tok/s`** (`4/4` closed & answered) |
+| 7. Single Decode Speed | **Phase XT-11A (`--dspark-draft-temp-scale auto` Default ON, Lossless Original `dense.bin`/`dspark`)**: `JA4 T=0.6` **`11.480 → 13.304 tok/s` (`+15.9%`**, `13.37 / 13.73 / 13.07 / 13.04`), `eval_cpp` **`10.135 → 11.247 tok/s` (`+11.0%`)**, `eval_json` **`13.896 → 14.676 tok/s` (`+5.6%`)**, `JA4 T=0.0` `13.088 tok/s` (`eff scale=1.0`, `TV=0.00193 < 0.006`)<br/>**Pure-Japanese 4-Task OFF (`T=0.0`, 256 tok, Dynamic L1, XT-10 Baseline)**: Full L2 pure-JA **mean `13.19 tok/s`** (`12.03–14.12`, **`+24.4%`** vs `v1.18.0` `10.60`) / Full L2 RRF hybrid **mean `12.73 tok/s`** (`11.37–13.45`, C++ **`12.49`** & JSON **`13.72 tok/s`**) / identical 16 GiB L2 **mean `12.31 tok/s`** (**`+16.1%`**, Fixed L1 **`11.11 tok/s`** [`+22.4%`])<br/>**Thinking ON (512 tok, Inline Close `think_budget=224`)**: Full L2 **mean `10.60 tok/s`** (**`+25.7%`**, `4/4` closed & answered in Japanese) / 16 GiB L2 **mean `9.46 tok/s`** (`4/4` closed & answered) |
 | 8. DSpark Acceptance & Mean Advance $\tau$ | Pure-JA OFF dynamic L1 (Full L2 pure-JA): acceptance **`72.91%`**, $\tau = \mathbf{2.379}$ tok/round (16 GiB L2: `73.37%`, $\tau = 2.481$); Thinking ON dynamic L1 (Full L2): acceptance `67.77%`, $\tau = 2.229$; RRF C++/JSON: $\tau = 3.49 / 4.47$ |
 | 9. Verify Optimization, Invariance & 4-Gear | Zero-error FP32 `1-SG WG=16 RPerSg=2` + `Fused Gate+Up+SwiGLU` (`M=2..8, N >= 1024`): Strict Greedy Parity (DSpark OFF vs XT-10 ON) **`640/640` (`100.0%` exact)**; Full L2 pure-JA dynamic L1 Verify **`166.21 ms/r`** (`dense_trunk 75.44 ms` / MoE+DMA **`90.77 ms/r`** [`-31.4%` vs `v1.18.0` `132.38 ms/r`] / `draft 13.78 ms` / L1 **`83.15%`** / L2 `10.82%` / L3 **`6.03%`**) |
 | 10. Long Output & Stability | Pure-Japanese `2,048 tok` (`3,006 chars`, `temp=0`, Thinking OFF): `word4 = 1.0000`, `ja_seg4 = 1.0000`, `line4 = 1.0000`, `win32 = 1.0000`, infinite loops `0`, replacement chars `0`, `</think>` leakage `0`, `EvictionGuard` + Win32 Job Object commit guard integrated |
 | 11. Japanese Purity | Representative Japanese 30Q subset (10 categories × 3, `lang_guard=auto`): **unintended foreign-script leakage `0/30 (0.00%)`** (`29/30` strict clean, inherited `v1.18.0`) |
-| 12. Agent Contract & 5120d CVec Impact | HTTP E2E (`architec-ds4-1.19.0`): OpenAI **`role: "developer"` PASS**, Thinking ON 512 tok (`reasoning_effort="low"`) **`4/4 PASS`**, standard Tool Calling **`8/8 (100%)`** + parallel `｜DSML｜` 3-call **PASS**, strict `json_schema` / `json_object` **`6/6 (100%)`**, real-image pure-CPU Vision **`6/6 (100%)`** (Slot 2 smoke `3/3 PASS`, `0 B` VRAM delta); `5120d` Rank-2 CVec alternating 2× speed impact **`-2.13%`** |
+| 12. Agent Contract & 5120d CVec Impact | HTTP E2E (`architec-ds4-1.20.0` / `1.19.0`): OpenAI **`role: "developer"` PASS**, Thinking ON 512 tok (`reasoning_effort="low"`) **`4/4 PASS`**, standard Tool Calling **`8/8 (100%)`** + parallel `｜DSML｜` 3-call **PASS**, strict `json_schema` / `json_object` **`6/6 (100%)`**, real-image pure-CPU Vision **`6/6 (100%)`** (Slot 2 smoke `3/3 PASS`, `0 B` VRAM delta); `5120d` Rank-2 CVec alternating 2× speed impact **`-2.13%`** |
 
 ### 10.2 Pure-Japanese 4-Task Suite Comparison (`v1.18.0` vs `v1.19.0` 16 GiB L2 vs `v1.19.0` Full L2 `37.49 GiB`, B70 Measured)
 
@@ -459,7 +459,24 @@ Apples-to-apples comparison across the four representative pure-Japanese tasks (
 | `r2=0, mt=0` | `11.00 tok/s` | `12.68 tok/s` | `11.84 tok/s` | `75.73 ms/r` | `r2=1` consistently faster |
 | `r2=0, mt=1` / `r2=1, mt=1` | `10.59` / `10.56` | `12.72` / `12.18` | `11.66` / `11.37` | `76.37` / `75.53` | `mt=1` retained as `--gear1-minitree 1` opt-in |
 
-> **GDDR6 Bandwidth Floor Note**: Phase XT-10 cuts MoE + DMA latency on pure-Japanese Dynamic-L1 rounds by **`-31.4%`** (`132.4 → 90.8 ms/r`). Roughly half of the remaining Verify cycle (**`~75.2–75.4 ms/r`**) is now bound by streaming the **`6.76 GiB`** of 40-layer Dense Trunk weights (Attention, Shared Experts, and Routers) from Arc Pro B70 GDDR6 memory every round; further major gains require narrower dense quantization or higher mean acceptance $\tau$. With all XT-10 defaults active, strict DSpark OFF vs ON Greedy Parity remains **`640/640` (`100.0%` exact)**.
+> **GDDR6 Bandwidth Floor Note**: Phase XT-10 cuts MoE + DMA latency on pure-Japanese Dynamic-L1 rounds by **`-31.4%`** (`132.4 → 90.8 ms/r`). Roughly half of the remaining Verify cycle (**`~75.2–75.4 ms/r`**) is now bound by streaming the **`6.76 GiB`** of 40-layer Dense Trunk weights (Attention, Shared Experts, and Routers) from Arc Pro B70 GDDR6 memory every round; further major gains require narrower dense quantization or higher mean acceptance $\tau$. With all XT-10/XT-11 defaults active, strict DSpark OFF vs ON Greedy Parity remains **`640/640` (`100.0%` exact)**.
+
+### 10.4 Phase XT-11 Empirical Ablations, Physical Bandwidth Findings & Lossless Default Verdict (B70 Measured)
+
+Phase XT-11 (`architec-ds4-1.20.0` / `architec-ds4-quant-1.20.0`) evaluated mathematically lossless `T > 0` draft proposal sharpening (XT-11A), DSpark output-head Japanese self-distillation (XT-11B), and full native `Q4_K` Dense Trunk quantization (XT-11C/D) across a 4-arm ablation and Q1–Q6 hard quality gates on Desktop B70. Prioritizing zero quality degradation, **`v1.20.0` enables XT-11A (`--dspark-draft-temp-scale auto`) by default while keeping the original `dense.bin` (`7,099,482,112 B`) and original `dspark-DeepSeek-V4.1-Flash-1214-IQ2_XXS.gguf` (`4,261,023,712 B`) untouched as the 100% lossless default**.
+
+**1. XT-11A Default ON (Lossless `--dspark-draft-temp-scale auto`) & XT-11C/D 4-Arm Ablation (Full L2 `39.50 GiB`, Dynamic L1, Original DSpark)**
+
+| Arm | Configuration | L1 Slots | `JA4 T=0.0` Mean | `trunk` | `JA4 T=0.6` Mean (vs Arm 0) | `T=0.6` Breakdown (`prose / sum / rev / logic`) | `eval_cpp` | `eval_json` | Default Verdict |
+|---|---|---:|---:|---:|---:|---|---:|---:|---|
+| **Arm 0** | `v1.19.0` baseline (`sc=1.0`, original dense) | `3,113` | `13.308 tok/s` | `75.28 ms/r` | `11.480 tok/s` (baseline) | `12.34 / 12.98 / 10.77 / 9.84` | `10.135` | `13.896` | Prior baseline |
+| **Arm 1** | **XT-11A `auto` (original dense, Default ON)** | `3,113` | `13.088 tok/s` (`eff scale=1.0`) | `75.10 ms/r` | **`13.304 tok/s` (`+15.9%`)** | **`13.37 / 13.73 / 13.07 / 13.04`** | **`11.247` (`+11.0%`)** | **`14.676` (`+5.6%`)** | **Default ON (`TV=0.00193 < 0.006`)** |
+| **Arm 2** | XT-11A + `tier1_shexp` (`-476.54 MB`) | `3,184` (`+71`) | `12.990 tok/s` | `75.17 ms/r` | `13.281 tok/s` (`+15.7%`) | `12.94 / 13.48 / 12.46 / 14.24` | `10.324` (`+1.9%`) | `14.107` (`+1.5%`) | Opt-in (Q1–Q6 ALL PASS) |
+| **Arm 3** | XT-11A + `tier2_shexp_mla` (`-1,484.88 MB`) | `3,293` (`+180`) | `13.825 tok/s` | `72.48 ms/r` (`-2.80`) | `14.297 tok/s` (`+24.5%`) | `14.65 / 15.21 / 12.47 / 14.87` | `10.998` (`+8.5%`) | `14.816` (`+6.6%`) | **Excluded from default (Q1 loop FAIL)** |
+
+- **XT-11A Mathematically Lossless Guarantee**: `--dspark-draft-temp-scale auto` (`T <= 0.15 -> 1.0`, linear interpolation over `0.15..0.40`, `T >= 0.40 -> 0.65`) preserves the exact target verification distribution (`TV=0.00193 < 0.006`, `T=0.0` effective `eff scale=1.0`) while delivering `JA4 T=0.6` **`11.480 -> 13.304 tok/s (+15.9%)`**, `eval_cpp` **`10.135 -> 11.247 (+11.0%)`**, and `eval_json` **`13.896 -> 14.676 (+5.6%)`**.
+- **XT-11B Opt-In Finding (`tools/calibrate_ds4_dspark_ja_head.py`)**: Japanese self-distilled `dspark-*-ja-v1.gguf` (`both`: `conf`+`markov`) reaches **`14.287 tok/s`** (`ja_summary 15.35`) on `JA4 T=0.6`, but drops `eval_cpp` to **`9.747` (`-3.8%`)**, tripping the `-3%` Kill-Switch; excluded from default and bundled strictly as an opt-in tool.
+- **XT-11C/D Physical Bandwidth Finding & Caution (`tools/ds4_quantize_dense_trunk.py`)**: On Arc Pro B70 (`~400 GB/s` GDDR6), even `tier2_shexp_mla` (`-1,484.88 MB`) trims `trunk` latency by only **`-2.80 ms/r`** (`75.28 -> 72.48 ms/r`). Moreover, in Slot 2c **Q1 2,048-tok JA Greedy (`T=0.0, lang_guard=off`), `tier2_shexp_mla` fails with a repetition loop (`loop=1, char4=0.162021`)**, so it is excluded from default (`tier1_shexp` `-476.54 MB` passes Q1–Q6 with `loop=0, char4=0.862438, fffd=0, leaks=0`). `architec-ds4.exe` ships full native `Q4_K` kernels (`ocloc bmg` `962/962` kernels `0 B` spill, `640/640` Greedy parity) and non-destructive `--dense-bin` / `--dense-index` opt-in overrides.
 
 ## 11. Runtime Controls & Multimodal Common Performance
 

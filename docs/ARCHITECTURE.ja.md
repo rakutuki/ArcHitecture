@@ -1,10 +1,10 @@
 <!-- Origin: own (ArcHitecture) -->
 <!-- SPDX-License-Identifier: MIT -->
-# ArcHitecture-core — アーキテクチャ・技術詳細（v1.19.0）
+# ArcHitecture-core — アーキテクチャ・技術詳細（v1.20.0）
 
 [English](ARCHITECTURE.md) | **日本語**
 
-本ドキュメントでは、**ArcHitecture-core v1.19.0** の内部アーキテクチャ、全 13 バイナリ構成、全 5 推論エンジン共通の `EvictionGuard`・Zero-Scratch XMX Prefill・実測サイクル比マルチギア／3 プロファイル適応窓、258V 32 GB UMA デュアル主力（`S` ＋ `MG`）省メモリ／4 層安全ガード機構、`ArcHitecture-X` Phase XT-10（Zero-VRAM-Steal DSpark・Job Object Full-L2 安全ガード・日本語/RRF ハイブリッド `STRP v1`・インライン思考予算閉鎖）、ランタイム制御、およびリポジトリ構造を解説します。基本的な使い方や導入手順はトップページの [README.ja.md](../README.ja.md) を参照してください。
+本ドキュメントでは、**ArcHitecture-core v1.20.0** の内部アーキテクチャ、全 13 バイナリ構成、全 5 推論エンジン共通の `EvictionGuard`・Zero-Scratch XMX Prefill・実測サイクル比マルチギア／3 プロファイル適応窓、258V 32 GB UMA デュアル主力（`S` ＋ `MG`）省メモリ／4 層安全ガード機構、`ArcHitecture-X` Phase XT-10/XT-11（Zero-VRAM-Steal DSpark・Job Object Full-L2 安全ガード・日本語/RRF ハイブリッド `STRP v1`・インライン思考予算閉鎖・無損失 `auto` Draft Temp-Scale ＆ フルネイティブ `Q4_K` カーネル）、ランタイム制御、およびリポジトリ構造を解説します。基本的な使い方や導入手順はトップページの [README.ja.md](../README.ja.md) を参照してください。
 
 ## 1. エンジンスイートと全 13 バイナリ構成
 
@@ -14,12 +14,12 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 |---|---|---:|---|---|
 | `architec.exe` | `architec-core-1.14.0` | 約 28.86 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 本線 `Qwen3.8-Flash-Next` エンジン（`ArcHitecture-H` / `N` / `L`）。SPIR-V 92 個（`13,358,940 B`）、`partial_resident_cold` MTP 適応窓ヒステリシス（加重 `+33.60%`）、`EvictionGuard`、Control Vector v4 対応。 |
 | `architec-q4.exe` | `architec-q4-1.12.0` | 約 29.74 MiB | `LGPL-3.0-or-later`（+ GPLv3 Sec. 7） | 専用 `Qwen4-35B-A3B` エンジン（`ArcHitecture-F` / `F-loop` / `S`）。`engine_q4/` 分離構成（SPIR-V 96 個、`13,458,524 B`）、動的 DXGI 共有 GPU 上限検出＋4 層 UMA RAM 安全ガード＋3 プロファイル適応窓（`uma_all_resident` / `dgpu_all_resident` / `partial_resident_cold`）、Direct-I/O `blk.40` MTP、4 並列、Adaptive Looped、`EvictionGuard` 対応。 |
-| `architec-ds4.exe` | `architec-ds4-1.19.0` | 約 6.53 MiB | `MIT` | 独立 3 階層 `DeepSeek-V4.1-Flash-1214`（748B `UD-IQ1_S + MXFP8` Dual-NVMe）エンジン（`ArcHitecture-X`）。SPIR-V 9 個（`3,729,400 B`, `435` エントリ, `CO=0`, `NC=0`, `bmg` スピル `0 B`）、Phase XT-10 Zero-VRAM-Steal DSpark（Pinned Host USM `3.26 GiB`＋Active-Only DMA Staging `~140 MiB`、`L1 +464` 枠）・Win32 Job Object Full-L2 ガード・ゼロ誤差 FP32 `1-SG WG=16 RPerSg=2` ＆ Fused Gate+Up+SwiGLU・4-Gear コールド回復・再 Prefill ゼロ Inline Thinking Budget Close・`5120d` CVec・`EvictionGuard` 対応。 |
+| `architec-ds4.exe` | `architec-ds4-1.20.0` | 約 6.98 MiB | `MIT` | 独立 3 階層 `DeepSeek-V4.1-Flash-1214`（748B `UD-IQ1_S + MXFP8` Dual-NVMe）エンジン（`ArcHitecture-X`）。SPIR-V 9 個（`4,049,372 B`, `477` エントリ, `CO=0`, `NC=0`, `ocloc bmg` 全 `962` カーネルスピル `0 B`）、Phase XT-11 数学的無損失 `--dspark-draft-temp-scale auto`（既定 ON）・フルネイティブ `Q4_K` (`ggml_type == 12`) カーネル群＆非破壊 `--dense-bin`/`--dense-index` 上書き＋ Phase XT-10 Zero-VRAM-Steal DSpark（`L1 +464` 枠）・Win32 Job Object Full-L2 ガード・ゼロ誤差 FP32 `1-SG WG=16 RPerSg=2` ＆ Fused Gate+Up+SwiGLU・4-Gear コールド回復・再 Prefill ゼロ Inline Thinking Budget Close・`5120d` CVec・`EvictionGuard` 対応。 |
 | `architec-m5.exe` | `architec-m5-1.17.0` | 約 2.68 MiB | `MIT` | 独立 `Mistral 5 Nano Preview`（`95B-A7B MXFP4`・テキスト専用）エンジン（`ArcHitecture-M5`）。SPIR-V 6 個（`1,270,156 B`, `CO=0`, スピル `0 B`）、Phase M5-XT ゼロ重みスクラッチ FP8 XMX Prefill（`w_bf16=0 B`）・受理限定 `dynamic_l1`・`1-SG WG=16 RPerSg=2` Verify・B70 校正 4-Gear ヒステリシス・Hybrid `blk.40` MTP-3・`3072d` ControlVector v4・`EvictionGuard` 対応。 |
 | `architec-mg.exe` | `architec-mg-1.16.4` | 約 4.17 MiB | `MIT` | 独立 `Meta Muse Glimmer 1.5`（`30B` Dense 52 層＋内蔵 BF16 `ViT-G/14` Vision＋`DFlash-2`）エンジン（`ArcHitecture-MG`）。SPIR-V 7/10 個（`2.41〜2.81 MB`, `CO=0`, スピル `0 B`）、純 MIT GSQ-RCO 全 15 量子化型・SLM コードブック＆ゼロバンク衝突 `KC=128 GRF-128` XMX・DFlash `Q6_K` XMX 4-Gear・258V UMA 部分 `MapViewOfFile`（`-9.2 GiB`）＆オンデマンド Vision（解放後 VRAM `0 B`）・`6656d` Dual-Mode Zero-Regraph CVec・`EvictionGuard` 対応。 |
 | `architec-vision.exe` | `architec-vision-core-1.3.0` | 約 298.0 KiB | `MIT` | 純 CPU マルチモーダル Vision エンコーダ（Qwen3.8 / Qwen4 両 `mmproj` 対応）。3 ISA 自動選択（`avx512` / `avxvnni` / `avx2`）、GPU DLL 0、常駐 VRAM 0。 |
 | `architec-ds4-vision.exe` | `architec-ds4-vision-1.12.0` | 約 331.0 KiB | `MIT` | `ArcHitecture-X` 専用純 CPU `DeepSeek-ViT` マルチモーダル画像エンコーダ（`Q8_0` 重み × `FP32` 活性、常駐 VRAM `0 B`）。 |
-| `architec-ds4-quant.exe` | `architec-ds4-quant-1.12.0` | 約 190 KiB | `MIT` | `ArcHitecture-X` 専用純 CPU 量子化・変換補助ツール（GPU DLL 0）。 |
+| `architec-ds4-quant.exe` | `architec-ds4-quant-1.20.0` | 約 285.5 KiB | `MIT` | `ArcHitecture-X` 専用純 CPU 高 SNR `Q4_K` 量子化器・DSpark 出力段自己蒸留ソルバ（`--calib-dspark-head`）＆変換補助ツール（GPU DLL 0）。 |
 | `architec-launcher.exe` | `architec-launcher-1.3.0` | 約 1.46 MiB | `MIT` | 純 C++20＋Win32 ネイティブ GUI ランチャー（全 7 初期プロファイル `X/H/N/M5/L/S/MG`、258V デュアル主力診断＆DXGI `Shared GPU Cap` 表示、UMA `GSQ-RCO-IQ3_XXS` 自動優先、5120d/6656d/3072d/2560d/2048d CVec 較正、GPU DLL 0）。 |
 | `architec-device.exe`, `architec-gguf.exe`, `architec-dequant.exe`, `architec-plan.exe` | — | 約 74〜871 KiB | `LGPL-3.0+` / `MIT` | SYCL/CPU 機能診断、オフライン GGUF ヘッダ検査、逆量子化単体検証、VRAM 配置計画試算用の独立 CLI ツール群（計 4 個）。 |
 
@@ -71,8 +71,9 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 - **258V 32 GB UMA 部分 `MapViewOfFile` ＆ オンデマンド Vision**: UMA 検出時は GGUF 全ファイル常駐を解除し、64 KiB アラインの `token_embd` のみ部分再マップ（`2.50 GiB`, DFlash マップ `0 B`）することで WorkingSet を **`11.791 GiB`（`-9.2 GiB` 削減）** へ圧縮。Vision（`--mmproj`）は画像入力時のみオンデマンド展開して推論終了後に VRAM を **`0 B`** へ即時解放するため、258V 上で `ArcHitecture-S` と並ぶ **デュアル主力（高速テキスト `S` ⇄ マルチモーダル 30B Dense `MG`）** として稼働します。
 - **`6656d` Dual-Mode Zero-Regraph Control Vector**: `strict_guard`（`additive_rms`, `L20..42`, `s=0.35`）と `creative`（`project_orth`, `L08..46`, `s=1.00`）の 4 プロファイル動的切替を SYCL Command Graph 再録画 **`0 回`** で実行します。
 
-### 2.8 `ArcHitecture-X`（`DeepSeek-V4.1-Flash-1214` 748B：`engine_ds4/` ＆ `own/ds4/` / Phase XT-10）
-748B MoE（`UD-IQ1_S` P320 + `MXFP8` + Engram + Compact DSpark・Dual-NVMe 3 階層・64 GB RAM + B70 32 GB）向けの独立 MIT エンジン（`architec-ds4-1.19.0`）：
+### 2.8 `ArcHitecture-X`（`DeepSeek-V4.1-Flash-1214` 748B：`engine_ds4/` ＆ `own/ds4/` / Phase XT-10 ＆ XT-11）
+748B MoE（`UD-IQ1_S` P320 + `MXFP8` + Engram + Compact DSpark・Dual-NVMe 3 階層・64 GB RAM + B70 32 GB）向けの独立 MIT エンジン（`architec-ds4-1.20.0`）：
+- **数学的無損失 `T>0` Draft Proposal Sharpening 既定 ON（XT-11A）＆ フルネイティブ `Q4_K` カーネル内蔵（XT-11C）**: `--dspark-draft-temp-scale auto`（`T<=0.15 -> 1.0`, `0.15..0.40` 線形補間, `T>=0.40 -> 0.65`）を既定 ON とし、検証分布の不偏性を保ったまま（`TV=0.00193 < 0.006`, `T=0.0` 実効 `1.0`）実運用チャット速度を引き上げます（`JA4 T=0.6 +15.9%` / `eval_cpp +11.0%` / `eval_json +5.6%`）。さらに `ggml_type == 12` (`Q4_K`) の Verify / Decode / On-the-Fly XMX Prefill カーネル群（`ocloc bmg 962/962 0 B` スピル）および非破壊 `--dense-bin` / `--dense-index` 上書きを内蔵しつつ、既定構成は原本 `dense.bin` と原本 `dspark` を無改変維持します。
 - **Zero-VRAM-Steal DSpark（Active-Only VRAM DMA Staging）＆ Win32 Job Object Full-L2 ガード（XT-10A）**: 3 層 DSpark の Routed Experts（`3.26 GiB`）を 64 B 整列 Pinned Host USM へ配置し、各層で選択された活性 Top-3 のみを約 `140 MiB` の VRAM ステージング領域へ DMA 転送することで `3.13 GiB` の VRAM を Target L1 へ還元（`2,659 → 3,123` スロット、**`+464` 枠**、`draft 13.23 ms/r`）。さらに Win32 `QueryInformationJobObject`＋`GetProcessMemoryInfo` で Job Object コミット残量を動的検出し、超過分の L2 スラブを `0 B` コミットの `PAGE_READONLY` ファイルマップへ自動退避することで、`50 GiB` Job Object 下でも **`37.50 GiB` Full L2（`5,356` 枠、L1+L2=`66.2%` 常駐）＋ Engram `512 MiB`** が OOM ゼロ（空き RAM `>= 6.18 GiB`）で安定起動します。
 - **日本語／RRF ハイブリッド `STRP v1` ＆ コールド L1 回復 4-Gear（XT-10B / XT-10C）**: `tools/calibrate_ds4_ja_profile.py` によるクリーン 24 課題較正＋`expert-profile-init.bin` との RRF ハイブリッドブレンド（自動探索順 `learned → ja-v1 → init`）、Gear 1 受理経路 L1 昇格解禁（`demoted_l1_guard = (gear_ == 0u)`）、および `Ds4TreeGearController` の未観測ギア Staleness 減衰＋周期的 Gear `1 → 2` Warm Probe により、初期コールド L1 汚染からの高速回復を実現します（Gear 1 `M <= 4` Lean Mini-Tree は `--gear1-minitree 1` オプトイン Kill-Switch 温存）。
 - **ゼロ誤差 FP32 `1-SG WG=16 RPerSg=2` ＆ Fused Gate+Up+SwiGLU（XT-10D）**: Zero-Scratch XMX Prefill（`-172 MiB`）に加え、Verify 向けに `Ds4VerifyFp32Sg16R2ZeroBarrierKernel`（`RPerSg=2`, X キャッシュ読込半減）および `Ds4FusedGateUpSwigluFp32Sg16ZeroBarrierKernel`（`M=2..8, N >= 1024`, 厳密 P0-4 SwiGLU）を導入（`ocloc bmg` 全 878 カーネルスピル `0 B`、Greedy **`640/640` 100% 完全一致**）。
@@ -102,8 +103,8 @@ ArcHitecture-core は **外部ライブラリリンク 0**・**`FetchContent` 0*
 - `engine_ds4/`, `engine_m5/`, `include_mg/`, `engine_mg/`: 独立 MIT 推論エンジン群（`architec-ds4.exe`, `architec-m5.exe`, `architec-mg.exe`）。
 - `config/`: 個人パスを含まない規範設定テンプレート 6 種（`architec.example.json`, `architec-x.example.json`, `architec-m5.example.json`, `architec-mg.example.json`, `architec-258v-s-24gb.example.json`, `architec-258v-mg-iq3xxs.example.json`）。
 - `assets/`: 自作 MIT ベクターアイコンマスター（`icon_master.svg`, `favicon.svg`）および `m5-expert-profile-factory.json`。
-- `docs/`: 日英ユーザーガイド、CLI リファレンス、ビルド手順、実測ベンチマーク（`v1.19.0`）、技術詳細ドキュメント、AI エージェント最適化マニュアル。
-- `tests/`: 自己完結型 C++/SYCL（CTest `69` ターゲット）および Python（`pytest` `574` 件以上）テストスイート。
-- `tools/`: 20 ゲート準拠・ISA 監査（`audit_zero_deps.py`, `audit_avx512_isa.py`）、モデル導入（`prepare_model.py`, `build_pack.py`）、`ArcHitecture-X` 日本語／RRF `STRP v1` 較正（`calibrate_ds4_ja_profile.py`）、Control Vector 自己校正・検査（`calibrate_cvec.py`, `calibrate_mg_cvec.py`, `import_m5_cvec_recipe.py`, `import_mg_cvec_recipe.py`, `inspect_mg_gguf.py`）、`draft_vocab` 生成（`make_draft_vocab.py`）、再現可能リリース梱包（`package_release.py`）。
+- `docs/`: 日英ユーザーガイド、CLI リファレンス、ビルド手順、実測ベンチマーク（`v1.20.0`）、技術詳細ドキュメント、AI エージェント最適化マニュアル。
+- `tests/`: 自己完結型 C++/SYCL（CTest `69` ターゲット）および Python（`pytest` `581` 件以上）テストスイート。
+- `tools/`: 20 ゲート準拠・ISA 監査（`audit_zero_deps.py`, `audit_avx512_isa.py`）、モデル導入（`prepare_model.py`, `build_pack.py`）、`ArcHitecture-X` 日本語／RRF `STRP v1` 較正・オプトイン DSpark/Dense 量子化ツール（`calibrate_ds4_ja_profile.py`, `calibrate_ds4_dspark_ja_head.py`, `ds4_quantize_dense_trunk.py`）、Control Vector 自己校正・検査（`calibrate_cvec.py`, `calibrate_mg_cvec.py`, `import_m5_cvec_recipe.py`, `import_mg_cvec_recipe.py`, `inspect_mg_gguf.py`）、`draft_vocab` 生成（`make_draft_vocab.py`）、再現可能リリース梱包（`package_release.py`）。
 
 関連ドキュメント：[README.ja.md](../README.ja.md) | [GUI 説明書](GUI.ja.md) | [CLI 説明書・コマンドリスト](CLI.ja.md) | [ビルド手順](BUILD.ja.md) | [ベンチマーク結果](BENCHMARKS.ja.md)
